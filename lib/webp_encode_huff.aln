@@ -9,6 +9,7 @@
           build-code-lengths build-canonical-codes write-huff-tree
           build-and-write-group emit-tokens-single-sb emit-tokens-op-packed-sb emit-tokens-alpha-packed-sb
           emit-op-exact-sb emit-op-exact-sb-at emit-alpha-exact-sb emit-alpha-exact-sb-at
+          emit-pal-riff
           emit-tokens-meta-sb emit-tokens-meta-hb-sb emit-subimage-bw
           hist-tokens-single! build-meta-huff build-meta-huff-opts)
 
@@ -423,28 +424,23 @@
       acc
       (count-run lens (fx+ i 1) limit val (fx+ acc 1))))
 
-  ;; RLE-encodes lens[0..limit) in a single affine pass without copying, writing count into rle[limit].
+  ;; RLE-encodes lens[0..limit) in a single affine pass (single tail call, compact -Os), writing count into rle[limit].
   (def- rle-encode-fast! ((lens u8-vec) (i i64) (limit i64) (prev i64) (k i64) (rle !i32-vec)) -> i32-vec
     (if (fx>= i limit)
       (i32-vec-set rle limit k)
       (let* ((v (u8-vec-ref lens i))
-             (run (count-run lens i limit v 0)))
-        (cond
-          ((fx= v 0)
-           (cond
-             ((fx>= run 11)
-              (let ((take (if (fx> run 138) 138 run)))
-                (rle-encode-fast! lens (fx+ i take) limit prev (fx+ k 1)
-                                  (i32-vec-set rle k (fxor 18 (fxshl (fx- take 11) 5))))))
-             ((fx>= run 3)
-              (rle-encode-fast! lens (fx+ i run) limit prev (fx+ k 1)
-                                (i32-vec-set rle k (fxor 17 (fxshl (fx- run 3) 5)))))
-             (t (rle-encode-fast! lens (fx+ i 1) limit prev (fx+ k 1) (i32-vec-set rle k 0)))))
-          ((and (fx= v prev) (fx>= run 3))
-           (let ((take (if (fx> run 6) 6 run)))
-             (rle-encode-fast! lens (fx+ i take) limit v (fx+ k 1)
-                               (i32-vec-set rle k (fxor 16 (fxshl (fx- take 3) 5))))))
-          (t (rle-encode-fast! lens (fx+ i 1) limit v (fx+ k 1) (i32-vec-set rle k v)))))))
+             (run (count-run lens i limit v 0))
+             (take (cond
+                     ((and (fx= v 0) (fx>= run 11)) (if (fx> run 138) 138 run))
+                     ((and (fx= v 0) (fx>= run 3)) run)
+                     ((and (not (fx= v 0)) (fx= v prev) (fx>= run 3)) (if (fx> run 6) 6 run))
+                     (t 1)))
+             (w (cond
+                  ((and (fx= v 0) (fx>= run 11)) (fxor 18 (fxshl (fx- take 11) 5)))
+                  ((and (fx= v 0) (fx>= run 3)) (fxor 17 (fxshl (fx- take 3) 5)))
+                  ((and (not (fx= v 0)) (fx= v prev) (fx>= run 3)) (fxor 16 (fxshl (fx- take 3) 5)))
+                  (t v))))
+        (rle-encode-fast! lens (fx+ i take) limit (if (fx= v 0) prev v) (fx+ k 1) (i32-vec-set rle k w)))))
 
   ;; Counts frequencies of actual RLE-encoded CL symbols (0..18) across rle[0..cnt).
   (def- hist-rle! ((rle i32-vec) (i i64) (cnt i64) (h !i32-vec)) -> !i32-vec
@@ -679,7 +675,7 @@
                        (be (i32-vec-ref ctab (fx+ 536 (fxand tk 255))))
                        (ae (if alpha? (i32-vec-ref ctab (fx+ 9024 (fxand (fxshr tk 24) 255))) 0)))
                   (pack4-bits bb nb (fxshr ge 4) (fxand ge 15) (fxshr re 4) (fxand re 15)
-                              (fxshr be 4) (fxand be 15) (if alpha? (fxshr ae 4) 0) (if alpha? (fxand ae 15) 0))))
+                              (fxshr be 4) (fxand be 15) (fxshr ae 4) (fxand ae 15))))
               (let ((nwr (fx+ wr (fxshl cnt 2))))
                 (if (fx> nwr cap) ""
                   (emit-tok-safe (push-words! out cnt w0 w1) nwr cap b1 m1 tok ctab ni ntok alpha?)))))))))
@@ -696,12 +692,14 @@
              (use-fast (and (or alpha? (fx>= ntok 4096)) (fx<= ntok avail)))
              (ctab (pack-ctab-noa gc (or alpha? use-fast) alpha?)))
         (if (and use-fast (fx>= (i32-vec-len ctab) (if alpha? 9280 9024)))
-          (let* ((pfx (strbuf-to-str out)) (plen (len pfx))
+          (let* ((pfx (strbuf-to-str out)) (plen (len pfx)) (by (fxshr nb 3))
                  (bsz (fx+ plen (fx+ (fxshl ntok 3) (if alpha? 24 16))))
-                 ((u0 !u8-vec) (u8-vec-copy-str (u8-vec-make bsz 0) 0 pfx)))
+                 ((u0 !u8-vec) (u8-vec-copy-str (u8-vec-make bsz 0) 0 pfx))
+                 ((o0 !u8-vec) (if (fx> by 0) (u8-vec-set-u32 u0 plen bb) u0))
+                 (b0 (fxand (fxshr bb (fxshl by 3)) 255)))
             (if alpha?
-              (launch-tok-u8 emit-tok-alpha-u8 u0 plen bb nb tok ctab 0 ntok)
-              (launch-tok-u8 emit-tok-op-u8 u0 plen bb nb tok ctab 0 ntok)))
+              (emit-tok-alpha-u8 o0 tok ctab 0 ntok (fx+ plen by) b0 (fxand nb 7))
+              (emit-tok-op-u8 o0 tok ctab 0 ntok (fx+ plen by) b0 (fxand nb 7))))
           (emit-tok-safe out wr cap bb nb tok ctab 0 ntok alpha?)))
       ""))
 
@@ -750,27 +748,39 @@
       (let* ((s (car xs)) (np (fx- pos (len s))))
         (copy-bw-u8! (u8-vec-copy-str dst np s) (cdr xs) np))))
 
-  ;; Flushes remaining 0..31 partial bits directly into !u8-vec at byte offset pos and returns exact slice as str.
+  ;; Flushes remaining 0..31 partial bits directly into !u8-vec at byte offset pos and zero-copy freezes to str.
+  ;; When out carries the 20-byte RIFF/WEBPVP8L signature, patches chunk sizes and even-length pad byte in place (0 extra copy!).
   (def- finish-bits-u8 ((out !u8-vec) (pos i64) (bb i64) (nb i64)) -> str
-    (if (fx<= nb 0) (bytes-from-tvec out 0 pos)
-      (finish-bits-u8 (u8-vec-set out pos (fxand bb 255)) (fx+ pos 1) (fxshr bb 8) (fx- nb 8))))
+    (cond
+      ((fx> nb 0)
+       (finish-bits-u8 (u8-vec-set out pos (fxand bb 255)) (fx+ pos 1) (fxshr bb 8) (fx- nb 8)))
+      ((and (fx>= pos 20) (fx= (u8-vec-u32-at out 0) 1179011410)
+            (fx= (u8-vec-u32-at out 8) 1346520407) (fx= (u8-vec-u32-at out 12) 1278758998))
+       (let* ((sn (fx- pos 20))
+              (pad (fxand sn 1))
+              ((o1 !u8-vec) (u8-vec-set-u32 out 4 (fx+ (fx+ sn pad) 12)))
+              ((o2 !u8-vec) (u8-vec-set-u32 o1 16 sn))
+              ((o3 !u8-vec) (if (fx= pad 0) o2 (u8-vec-set o2 pos 0))))
+         (bytes-from-tvec o3 0 (fx+ pos pad))))
+      (t (bytes-from-tvec out 0 pos))))
 
   ;; Zero-call inline u64-to-fixnum conversion when mask < 2^60 proves the value fits in a 61-bit fixnum.
   (defmacro u64-fx (x mask)
     `(let ((m# (u64-and ,x ,mask))) (if (fixnump m#) m# 0)))
 
   ;; Unboxed 3-channel RGB13 combined LUT lookup (G in [-16..+15], R,B in [-8..+7]) for opaque literal token tk (0 on miss).
+  ;; Outer (fxand ... 8191) lets Loop-BCE prove index in [832..9023] and hoist one ctab_len >= 9024 check before the loop.
   (defmacro rgb12-op (ctab tk)
     `(let ((t# (fxxor (fx+ (fxand ,tk 8355711) 528392) (fxand ,tk 8421504))))
        (if (fx= (fxand t# 15786224) 0)
-         (i32-vec-ref ,ctab (fx+ 832 (fxor (fxand (fxshr t# 7) 7680) (fxor (fxand (fxshr t# 4) 496) (fxand t# 15)))))
+         (i32-vec-ref ,ctab (fx+ 832 (fxand (fxor (fxand (fxshr t# 7) 7680) (fxor (fxand (fxshr t# 4) 496) (fxand t# 15))) 8191)))
          0)))
 
   ;; Unboxed 4-channel (A==0 + RGB13) combined LUT lookup for alpha literal token tk (auto-rejects ESC=-2^31 via A!=0).
   (defmacro rgb12-al (ctab tk)
     `(let ((t# (fxxor (fx+ (fxand ,tk 8355711) 528392) (fxand ,tk 8421504))))
        (if (fx= (fxor (fxand ,tk -16777216) (fxand t# 15786224)) 0)
-         (i32-vec-ref ,ctab (fx+ 832 (fxor (fxand (fxshr t# 7) 7680) (fxor (fxand (fxshr t# 4) 496) (fxand t# 15)))))
+         (i32-vec-ref ,ctab (fx+ 832 (fxand (fxor (fxand (fxshr t# 7) 7680) (fxor (fxand (fxshr t# 4) 496) (fxand t# 15))) 8191)))
          0)))
 
   ;; Branchless overlapping-u64 bit-writer tail step keeping (pos, bb, nb) unpacked in registers (zero pnb pack/unpack).
@@ -778,15 +788,6 @@
     `(let* ((__w ,w) (__n ,n) (__by (fxshr __n 3))
             (__bb (u64-fx (u64-shr __w (fxshl __by 3)) 255)))
        (,fn (u8-vec-set-u64 ,out ,pos __w) ,tok ,ctab ,ni ,ntok (fx+ ,pos __by) __bb (fxand __n 7))))
-
-  ;; Drains initial 0..31-bit bb into out at pos so overlapping-u64 emitters enter with nb in [0..7].
-  (defmacro launch-tok-u8 (fn out pos bb nb tok ctab i0 ntok)
-    `(let* ((__by (fxshr ,nb 3)) (__pos ,pos) (__bb ,bb))
-       (if (and (fx> __by 0) (fx> (fx+ __pos 4) (u8-vec-len ,out)))
-         ""
-         (let* (((__o0 !u8-vec) (if (fx> __by 0) (u8-vec-set-u32 ,out __pos __bb) ,out))
-                (__b0 (if (fx> __by 0) (fxand (fxshr __bb (fxshl __by 3)) 255) (fxand __bb 255))))
-           (,fn __o0 ,tok ,ctab ,i0 ,ntok (fx+ __pos __by) __b0 (fxand ,nb 7))))))
 
   ;; Branchless overlapping-u64 match emission (shared by emit-tok-op-u8 and emit-tok-alpha-u8; binds m once, -16 LOC).
   (defmacro u8-emit-match (fn out tok ctab ni ntok pos bb nb m)
@@ -821,13 +822,13 @@
                             0)))
                  (if (fx> e1 0)
                    (let* ((l01 (fx+ l0 (fxand e1 31)))
-                          (b01 (fxor (fxshr e0 5) (fxshl (fxshr e1 5) l0)))
+                          (b01 (u64-or (u64-shr e0 5) (u64-shl (u64-shr e1 5) l0)))
                           (e2 (if (and (fx<= l01 30) (fx< (fx+ i 2) ntok))
                                 (let ((tk2 (i32-vec-ref tok (fx+ i 2)))) (if (fx>= tk2 0) (rgb12-op ctab tk2) 0))
                                 0)))
                      (if (fx> e2 0)
                        (u8-emit-step emit-tok-op-u8 out tok ctab (fx+ i 3) ntok pos
-                                     (u64-or bb (u64-shl (fxor b01 (fxshl (fxshr e2 5) l01)) nb))
+                                     (u64-or bb (u64-shl (u64-or b01 (u64-shl (u64-shr e2 5) l01)) nb))
                                      (fx+ nb (fx+ l01 (fxand e2 31))))
                        (u8-emit-step emit-tok-op-u8 out tok ctab (fx+ i 2) ntok pos
                                      (u64-or bb (u64-shl b01 nb)) (fx+ nb l01))))
@@ -858,12 +859,12 @@
                   (e1 (if (fx< (fx+ i 1) ntok) (rgb12-al ctab (i32-vec-ref tok (fx+ i 1))) 0)))
              (if (fx> e1 0)
                (let* ((l01 (fx+ l0 (fxand e1 31)))
-                      (b01 (fxor (fxshr e0 5) (fxshl (fxshr e1 5) l0)))
+                      (b01 (u64-or (u64-shr e0 5) (u64-shl (u64-shr e1 5) l0)))
                       (e2 (if (and (fx<= l01 30) (fx< (fx+ i 2) ntok))
                             (rgb12-al ctab (i32-vec-ref tok (fx+ i 2))) 0)))
                  (if (fx> e2 0)
                    (u8-emit-step emit-tok-alpha-u8 out tok ctab (fx+ i 3) ntok pos
-                                 (u64-or bb (u64-shl (fxor b01 (fxshl (fxshr e2 5) l01)) nb))
+                                 (u64-or bb (u64-shl (u64-or b01 (u64-shl (u64-shr e2 5) l01)) nb))
                                  (fx+ nb (fx+ l01 (fxand e2 31))))
                    (u8-emit-step emit-tok-alpha-u8 out tok ctab (fx+ i 2) ntok pos
                                  (u64-or bb (u64-shl b01 nb)) (fx+ nb l01))))
@@ -903,42 +904,66 @@
             (fx>= (i32-vec-len (groupcodes-b ,gc)) 256) (fx>= (i32-vec-len (groupcodes-a ,gc)) 256)
             (fx>= (i32-vec-len (groupcodes-d ,gc)) 40))))
 
-  ;; Shared exact-sized !strbuf emitter for packed opaque (alpha?=nil) or ESC-alpha (alpha?=t) token streams.
-  (def- emit-packed-exact-sb ((bw BitW) (hist i32-vec) (hoff i64) (tok i32-vec) (i0 i64) (ntok i64)
-                              (gc GroupCodes) (cap i64) (alpha? bool)) -> str
-    (if (exact-sb-valid? bw hist hoff tok i0 ntok gc cap)
-      (let* ((wr (bitw-written bw))
-             (nb (bitw-nb bw))
-             (exact-b (exact-stream-bytes hist hoff gc wr nb)))
-        (if (and (fx>= exact-b wr) (fx<= exact-b cap) (fx= (bw-acc-len (bitw-acc bw) 0) wr))
-          (let* ((ctab (pack-ctab-noa gc t alpha?))
-                 ((u0 !u8-vec) (copy-bw-u8! (u8-vec-make (fx+ exact-b 16) 0) (bitw-acc bw) wr))
-                 (s0 (if alpha?
-                       (launch-tok-u8 emit-tok-alpha-u8 u0 wr (bitw-bb bw) nb tok ctab i0 ntok)
-                       (launch-tok-u8 emit-tok-op-u8 u0 wr (bitw-bb bw) nb tok ctab i0 ntok)))
-                 (s (if (and (fx= (len s0) 0) (fx> ntok i0))
-                      (emit-tok-safe (bitw-to-strbuf bw (fx+ exact-b 64)) wr cap (bitw-bb bw) nb tok ctab i0 ntok alpha?)
-                      s0)))
-            (if (fx> (len s) cap) "" s))
-          ""))
-      ""))
+  ;; Non-acyclic exact-sized !u8-vec allocator with optional 20-byte RIFF/WEBPVP8L prefix + reversed BitW copy + partial-bit drain.
+  ;; Shared by emit-packed-exact-sb and emit-pal-riff (-450 B A64/Wasm32).
+  (def- prep-exact-u8! ((bw BitW) (wr i64) (exact-b i64) (riff? bool)) -> !u8-vec
+    (if (fx< wr -1) (prep-exact-u8! bw 0 0 nil)
+      (let* ((pos (if riff? (fx+ 20 wr) wr))
+             (by (fxshr (bitw-nb bw) 3))
+             ((u0 !u8-vec)
+              (if riff?
+                (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-make (fx+ exact-b 40) 0)
+                                                                0 1179011410)
+                                                8 1346520407)
+                                12 1278758998)
+                (u8-vec-make (fx+ exact-b 16) 0)))
+             ((u1 !u8-vec) (copy-bw-u8! u0 (bitw-acc bw) pos)))
+        (if (fx> by 0) (u8-vec-set-u32 u1 pos (bitw-bb bw)) u1))))
 
-  ;; Builds exact-sized !strbuf from bw + (hist, gc) and streams opaque packed tokens from tok[0..ntok).
+  ;; Shared exact-sized emitter for packed opaque (alpha?=nil) or ESC-alpha (alpha?=t) tokens.
+  ;; Negative cap encodes direct-to-RIFF framing with effective payload cap (-1 - cap), eliminating a second full-stream copy.
+  (def- emit-packed-exact-sb ((bw BitW) (hist i32-vec) (hoff i64) (tok i32-vec) (i0 i64) (ntok i64)
+                              (gc GroupCodes) (cap-in i64) (alpha? bool)) -> str
+    (let ((riff? (fx< cap-in 0))
+          (cap (if (fx< cap-in 0) (fx- -1 cap-in) cap-in)))
+      (if (exact-sb-valid? bw hist hoff tok i0 ntok gc cap)
+        (let* ((wr (bitw-written bw))
+               (nb (bitw-nb bw))
+               (bb (bitw-bb bw))
+               (exact-b (exact-stream-bytes hist hoff gc wr nb)))
+          (if (and (fx>= exact-b wr) (fx<= exact-b cap) (fx= (bw-acc-len (bitw-acc bw) 0) wr))
+            (let* ((ctab (pack-ctab-noa gc t alpha?))
+                   (pos (fx+ (if riff? 20 0) wr))
+                   (by (fxshr nb 3))
+                   ((o0 !u8-vec) (prep-exact-u8! bw wr exact-b riff?))
+                   (b0 (fxand (fxshr bb (fxshl by 3)) 255))
+                   (s0 (if alpha?
+                         (emit-tok-alpha-u8 o0 tok ctab i0 ntok (fx+ pos by) b0 (fxand nb 7))
+                         (emit-tok-op-u8 o0 tok ctab i0 ntok (fx+ pos by) b0 (fxand nb 7))))
+                   (s (if (and (fx= (len s0) 0) (fx> ntok i0))
+                        (emit-tok-safe (bitw-to-strbuf bw (fx+ exact-b 64)) wr cap bb nb tok ctab i0 ntok alpha?)
+                        s0))
+                   (lim (if (and riff? (fx>= (len s) 20) (fx= (byte s 0) 82)) (fx+ cap 21) cap)))
+              (if (fx> (len s) lim) "" s))
+            ""))
+        "")))
+
+  ;; Builds exact-sized output from bw + (hist, gc) and streams opaque packed tokens from tok[0..ntok) (rejects cap < 0).
   (def emit-op-exact-sb ((bw BitW) (hist i32-vec) (hoff i64) (tok i32-vec) (ntok i64)
                          (gc GroupCodes) (cap i64)) -> str
-    (emit-packed-exact-sb bw hist hoff tok 0 ntok gc cap nil))
+    (if (fx< cap 0) "" (emit-packed-exact-sb bw hist hoff tok 0 ntok gc cap nil)))
 
-  ;; Builds exact-sized !strbuf from bw + (hist, gc) and streams opaque packed tokens from tok[i0..ntok).
+  ;; Streams opaque packed tokens from tok[i0..ntok); negative cap encodes direct-to-RIFF framing with payload cap (-1 - cap).
   (def emit-op-exact-sb-at ((bw BitW) (hist i32-vec) (hoff i64) (tok i32-vec) (i0 i64) (ntok i64)
                             (gc GroupCodes) (cap i64)) -> str
     (emit-packed-exact-sb bw hist hoff tok i0 ntok gc cap nil))
 
-  ;; Builds exact-sized !strbuf from bw + (hist, gc) and streams ESC-encoded alpha tokens from tok[0..ntok).
+  ;; Builds exact-sized output from bw + (hist, gc) and streams ESC-encoded alpha tokens from tok[0..ntok) (rejects cap < 0).
   (def emit-alpha-exact-sb ((bw BitW) (hist i32-vec) (hoff i64) (tok i32-vec) (ntok i64)
                             (gc GroupCodes) (cap i64)) -> str
-    (emit-packed-exact-sb bw hist hoff tok 0 ntok gc cap t))
+    (if (fx< cap 0) "" (emit-packed-exact-sb bw hist hoff tok 0 ntok gc cap t)))
 
-  ;; Builds exact-sized !strbuf from bw + (hist, gc) and streams ESC-encoded alpha tokens from tok[i0..ntok).
+  ;; Streams ESC-encoded alpha tokens from tok[i0..ntok); negative cap encodes direct-to-RIFF framing with payload cap (-1 - cap).
   (def emit-alpha-exact-sb-at ((bw BitW) (hist i32-vec) (hoff i64) (tok i32-vec) (i0 i64) (ntok i64)
                                (gc GroupCodes) (cap i64)) -> str
     (emit-packed-exact-sb bw hist hoff tok i0 ntok gc cap t))
@@ -953,124 +978,107 @@
       (pack4-bits bb nb (fxshr ge 4) (fxand ge 15) (fxshr re 4) (fxand re 15)
                   (fxshr be 4) (fxand be 15) (fxshr ae 4) (fxand ae 15))))
 
-  ;; Inner loop of emit-tokens-single-sb (non-palette fallback; 0-bit R/B/A uses emit-tok-pal-u8).
-  ;; Strictly self-tail-recursive (O(1) stack under --wasm-no-tail-call at both -O1 and -O2) with inlined literal/match fast paths.
+  ;; Inner loop of emit-tokens-single-sb (non-palette fallback; Preset-0 palette uses emit-pal-riff / emit-tok-pal-u8).
+  ;; Strictly self-tail-recursive with a single 14-param tail call (compact -Os/Wasm32).
   (def- emit-tok-s1 ((out !strbuf) (wr i64) (cap i64) (bb i64) (nb i64)
                      (tok-a i32-vec) (tok-b i32-vec) (ntok i64)
                      (gt i32-vec) (rt i32-vec) (bt i32-vec) (at0 i32-vec) (dt i32-vec) (i i64)) -> str
     (if (fx>= i ntok) (finish-bits-sb out wr cap bb nb)
       (let ((tb (i32-vec-ref tok-b i)))
-        (cond
-          ((fx= tb 0)
-           (let* ((px (i32-vec-ref tok-a i))
-                  (ge (i32-vec-ref gt (fxand (fxshr px 8) 255))) (re (i32-vec-ref rt (fxand (fxshr px 16) 255)))
-                  (be (i32-vec-ref bt (fxand px 255))) (ae (i32-vec-ref at0 (fxand (fxshr px 24) 255)))
-                  (gl (fxand ge 15)) (rl (fxand re 15)) (bl (fxand be 15)) (al (fxand ae 15))
-                  (tot (fx+ (fx+ gl rl) (fx+ bl al))))
-             (if (and (fx<= (fx+ wr 16) cap) (fx<= (fx+ nb tot) 60))
-               (let* ((grl (fx+ gl rl)) (grbl (fx+ grl bl))
-                      (grb (fxor (fxshr ge 4) (fxor (fxshl (fxshr re 4) gl) (fxshl (fxshr be 4) grl))))
-                      (all (if (fx= al 0) grb (fxor grb (fxshl (fxshr ae 4) grbl))))
-                      (w1 (fxor bb (fxshl all nb))) (n1 (fx+ nb tot)))
-                 (if (fx>= n1 32)
-                   (emit-tok-s1 (strbuf-push-u32! out (fxand w1 4294967295)) (fx+ wr 4) cap
-                                (fxshr w1 32) (fx- n1 32) tok-a tok-b ntok gt rt bt at0 dt (fx+ i 1))
-                   (emit-tok-s1 out wr cap w1 n1 tok-a tok-b ntok gt rt bt at0 dt (fx+ i 1))))
-               (bind ((cnt i64) (w0 i64) (w1 i64) (b1 i64) (m1 i64))
-                 (pack4-bits bb nb (fxshr ge 4) gl (fxshr re 4) rl (fxshr be 4) bl (fxshr ae 4) al)
-                 (let ((nwr (fx+ wr (fxshl cnt 2))))
-                   (if (fx> nwr cap) ""
-                     (emit-tok-s1 (push-words! out cnt w0 w1) nwr cap b1 m1 tok-a tok-b ntok gt rt bt at0 dt (fx+ i 1))))))))
-          ((fx< tb 0)
-           (let* ((ge (i32-vec-ref gt (fx+ 280 (fx- -1 tb))))
-                  (w1 (fxor bb (fxshl (fxshr ge 4) nb))) (n1 (fx+ nb (fxand ge 15))))
-             (if (fx>= n1 32)
-               (if (fx> (fx+ wr 4) cap) ""
-                 (emit-tok-s1 (strbuf-push-u32! out (fxand w1 4294967295)) (fx+ wr 4) cap
-                              (fxshr w1 32) (fx- n1 32) tok-a tok-b ntok gt rt bt at0 dt (fx+ i 1)))
-               (emit-tok-s1 out wr cap w1 n1 tok-a tok-b ntok gt rt bt at0 dt (fx+ i 1)))))
-          (t
-           (let* ((lp (pfx-enc-fn tb)) (ge (i32-vec-ref gt (fx+ 256 (fxshr lp 24))))
-                  (dp (pfx-enc-fn (i32-vec-ref tok-a i))) (de (i32-vec-ref dt (fxshr dp 24))))
-             (if (fx<= (fx+ wr 16) cap)
-               (let* ((gl (fxand ge 15))
-                      (w1 (fxor bb (fxshl (fxor (fxshr ge 4) (fxshl (fxand lp 524287) gl)) nb)))
-                      (n1 (fx+ nb (fx+ gl (fxand (fxshr lp 19) 31)))) (f1 (fx>= n1 32))
-                      ((o1 !strbuf) (if f1 (strbuf-push-u32! out (fxand w1 4294967295)) out))
-                      (wr1 (if f1 (fx+ wr 4) wr)) (b1 (if f1 (fxshr w1 32) w1)) (m1 (if f1 (fx- n1 32) n1))
-                      (w2 (fxor b1 (fxshl (fxshr de 4) m1))) (n2 (fx+ m1 (fxand de 15))) (f2 (fx>= n2 32))
-                      ((o2 !strbuf) (if f2 (strbuf-push-u32! o1 (fxand w2 4294967295)) o1))
-                      (wr2 (if f2 (fx+ wr1 4) wr1)) (b2 (if f2 (fxshr w2 32) w2)) (m2 (if f2 (fx- n2 32) n2))
-                      (w3 (fxor b2 (fxshl (fxand dp 524287) m2))) (n3 (fx+ m2 (fxand (fxshr dp 19) 31))))
-                 (if (fx>= n3 32)
-                   (emit-tok-s1 (strbuf-push-u32! o2 (fxand w3 4294967295)) (fx+ wr2 4) cap
-                                (fxshr w3 32) (fx- n3 32) tok-a tok-b ntok gt rt bt at0 dt (fx+ i 1))
-                   (emit-tok-s1 o2 wr2 cap w3 n3 tok-a tok-b ntok gt rt bt at0 dt (fx+ i 1))))
-               (bind ((cnt i64) (w0 i64) (w1 i64) (b1 i64) (m1 i64))
-                 (pack-match-gc bb nb tb (i32-vec-ref tok-a i) gt dt 0)
-                 (let ((nwr (fx+ wr (fxshl cnt 2))))
-                   (if (fx> nwr cap) ""
-                     (emit-tok-s1 (push-words! out cnt w0 w1) nwr cap b1 m1 tok-a tok-b ntok gt rt bt at0 dt (fx+ i 1))))))))))))
+        (bind ((cnt i64) (w0 i64) (w1 i64) (b1 i64) (m1 i64))
+          (cond
+            ((fx= tb 0) (pack-lit-gc bb nb (i32-vec-ref tok-a i) gt rt bt at0))
+            ((fx< tb 0)
+             (let ((ge (i32-vec-ref gt (fx+ 280 (fx- -1 tb)))))
+               (pack1-bit 0 0 0 bb nb (fxshr ge 4) (fxand ge 15))))
+            (t (pack-match-gc bb nb tb (i32-vec-ref tok-a i) gt dt 0)))
+          (let ((nwr (fx+ wr (fxshl cnt 2))))
+            (if (fx> nwr cap) ""
+              (emit-tok-s1 (push-words! out cnt w0 w1) nwr cap b1 m1 tok-a tok-b ntok gt rt bt at0 dt (fx+ i 1))))))))
 
-  ;; Overlapping-u64 step macro for emit-tok-pal-u8 (shares write+shift+recurse across literal/match arms).
+  ;; Overlapping-u64 step macro for 6-GP-param emit-tok-pal-u8 (packs (ntok<<26)|ni and (pos<<11)|(bb<<3)|nb).
   (defmacro pal-u8-step (out tok-a tok-b ctab ni ntok pos w n)
-    `(let* ((__w ,w) (__n ,n) (__by (fxshr __n 3)))
-       (emit-tok-pal-u8 (u8-vec-set-u64 ,out ,pos __w) ,tok-a ,tok-b ,ctab ,ni ,ntok
-                        (fx+ ,pos __by) (u64-fx (u64-shr __w (fxshl __by 3)) 255) (fxand __n 7))))
+    `(let* ((__w ,w) (__n ,n) (__by (fxshr __n 3))
+            (__bb (u64-fx (u64-shr __w (fxshl __by 3)) 255)))
+       (emit-tok-pal-u8 (u8-vec-set-u64 ,out ,pos __w) ,tok-a ,tok-b ,ctab
+                        (fxor (fxshl ,ntok 26) ,ni)
+                        (fxor (fxshl (fx+ ,pos __by) 11) (fxor (fxshl __bb 3) (fxand __n 7))))))
 
-  ;; Unpacked overlapping-u64 emitter for 0-bit R/B/A streams (palette): batches up to 2 literals per u64 write.
-  ;; ctab packs gt[0..280] | dt[280..320]; keeps (i, ntok, pos, bb, nb) unpacked in registers (zero pack/unpack).
-  (def- emit-tok-pal-u8 ((out !u8-vec) (tok-a i32-vec) (tok-b i32-vec) (ctab i32-vec) (i i64) (ntok i64)
-                         (pos i64) (bb i64) (nb i64)) -> str
-    (cond
-      ((fx>= i ntok)
-       (if (and (fx>= pos 0) (fx<= (fx+ pos 4) (u8-vec-len out))) (finish-bits-u8 out pos bb nb) ""))
-      ((or (fx< pos 0) (fx> (fx+ pos 16) (u8-vec-len out))) "")
-      (t
-       (let ((tb (i32-vec-ref tok-b i)))
-         (cond
-           ((fx= tb 0)
-            (let* ((g0 (i32-vec-ref ctab (fxand (fxshr (i32-vec-ref tok-a i) 8) 255)))
-                   (b0 (fxshr g0 4)) (l0 (fxand g0 15)) (i1 (fx+ i 1)))
-              (if (and (fx< i1 ntok) (fx= (i32-vec-ref tok-b i1) 0))
-                (let ((g1 (i32-vec-ref ctab (fxand (fxshr (i32-vec-ref tok-a i1) 8) 255))))
-                  (pal-u8-step out tok-a tok-b ctab (fx+ i 2) ntok pos
-                               (u64-or bb (u64-shl (fxor b0 (fxshl (fxshr g1 4) l0)) nb))
-                               (fx+ nb (fx+ l0 (fxand g1 15)))))
-                (pal-u8-step out tok-a tok-b ctab (fx+ i 1) ntok pos (u64-or bb (u64-shl b0 nb)) (fx+ nb l0)))))
-           ((fx< tb 0) "")
-           (t
-            (let* ((lp (pfx-enc-fn tb)) (ge (i32-vec-ref ctab (fx+ 256 (fxshr lp 24)))) (gl (fxand ge 15))
-                   (w1 (u64-or bb (u64-shl (u64-or (u64-shr ge 4) (u64-shl (fxand lp 524287) gl)) nb)))
-                   (n1 (fx+ nb (fx+ gl (fxand (fxshr lp 19) 31)))) (by1 (fxshr n1 3))
-                   ((o1 !u8-vec) (u8-vec-set-u64 out pos w1))
-                   (p1 (fx+ pos by1)) (bb1 (u64-shr w1 (fxshl by1 3))) (nb1 (fxand n1 7))
-                   (dp (pfx-enc-fn (i32-vec-ref tok-a i)))
-                   (de (i32-vec-ref ctab (fx+ 280 (fxshr dp 24)))) (dl (fxand de 15)))
-              (pal-u8-step o1 tok-a tok-b ctab (fx+ i 1) ntok p1
-                           (u64-or bb1 (u64-shl (u64-or (u64-shr de 4) (u64-shl (fxand dp 524287) dl)) nb1))
-                           (fx+ nb1 (fx+ dl (fxand (fxshr dp 19) 31)))))))))))
+  ;; 6-GP-param zero-TLS overlapping-u64 emitter for 0-bit R/B/A streams (palette): batches up to 2 literals per u64 write.
+  ;; ctab packs gt[0..280] | dt[280..320]; in = (ntok << 26) | i, pbn = (pos << 11) | (bb << 3) | nb.
+  (def- emit-tok-pal-u8 ((out !u8-vec) (tok-a i32-vec) (tok-b i32-vec) (ctab i32-vec) (in i64) (pbn i64)) -> str
+    (let ((i (fxand in 67108863)) (ntok (fxshr in 26))
+          (pos (fxshr pbn 11)) (bb (fxand (fxshr pbn 3) 255)) (nb (fxand pbn 7)))
+      (cond
+        ((fx>= i ntok)
+         (if (and (fx>= pos 0) (fx<= (fx+ pos 4) (u8-vec-len out))) (finish-bits-u8 out pos bb nb) ""))
+        ((or (fx< pos 0) (fx> (fx+ pos 16) (u8-vec-len out))) "")
+        (t
+         (let ((tb (i32-vec-ref tok-b i)))
+           (cond
+             ((fx= tb 0)
+              (let* ((g0 (i32-vec-ref ctab (fxand (fxshr (i32-vec-ref tok-a i) 8) 255)))
+                     (b0 (fxshr g0 4)) (l0 (fxand g0 15)) (i1 (fx+ i 1)))
+                (if (and (fx< i1 ntok) (fx= (i32-vec-ref tok-b i1) 0))
+                  (let ((g1 (i32-vec-ref ctab (fxand (fxshr (i32-vec-ref tok-a i1) 8) 255))))
+                    (pal-u8-step out tok-a tok-b ctab (fx+ i 2) ntok pos
+                                 (u64-or bb (u64-shl (fxor b0 (fxshl (fxshr g1 4) l0)) nb))
+                                 (fx+ nb (fx+ l0 (fxand g1 15)))))
+                  (pal-u8-step out tok-a tok-b ctab (fx+ i 1) ntok pos (u64-or bb (u64-shl b0 nb)) (fx+ nb l0)))))
+             ((fx< tb 0) "")
+             (t
+              (let* ((lp (pfx-enc-fn tb)) (ge (i32-vec-ref ctab (fx+ 256 (fxshr lp 24)))) (gl (fxand ge 15))
+                     (w1 (u64-or bb (u64-shl (u64-or (u64-shr ge 4) (u64-shl (fxand lp 524287) gl)) nb)))
+                     (n1 (fx+ nb (fx+ gl (fxand (fxshr lp 19) 31)))) (by1 (fxshr n1 3))
+                     ((o1 !u8-vec) (u8-vec-set-u64 out pos w1))
+                     (p1 (fx+ pos by1)) (bb1 (u64-shr w1 (fxshl by1 3))) (nb1 (fxand n1 7))
+                     (dp (pfx-enc-fn (i32-vec-ref tok-a i)))
+                     (de (i32-vec-ref ctab (fx+ 280 (fxshr dp 24)))) (dl (fxand de 15)))
+                (pal-u8-step o1 tok-a tok-b ctab (fx+ i 1) ntok p1
+                             (u64-or bb1 (u64-shl (u64-or (u64-shr de 4) (u64-shl (fxand dp 524287) dl)) nb1))
+                             (fx+ nb1 (fx+ dl (fxand (fxshr dp 19) 31))))))))))))
 
-  ;; Single-group token emitter: 0-bit R/B/A (palette) runs branchless u8-vec emit-tok-pal-u8; general falls through to emit-tok-s1.
+  ;; Fast 1-channel (G + length + distance) histogram for 0xFF00GG00 palette tokens (batches R=0/B=0/A=255 once at end).
+  (def- hist-pal-go! ((tok-a i32-vec) (tok-b i32-vec) (i i64) (ntok i64) (h !i32-vec) (nlit i64)) -> i32-vec
+    (if (fx>= i ntok)
+      (if (fx= nlit 0) h (i32-vec-set (i32-vec-set (i32-vec-set h 536 nlit) 792 nlit) 1303 nlit))
+      (let ((tb (i32-vec-ref tok-b i)))
+        (if (fx= tb 0)
+          (let ((g (fxand (fxshr (i32-vec-ref tok-a i) 8) 255)))
+            (hist-pal-go! tok-a tok-b (fx+ i 1) ntok (i32-vec-set h g (fx+ (i32-vec-ref h g) 1)) (fx+ nlit 1)))
+          (let* ((ls (fx+ 256 (prefix-sym tb)))
+                 (ds (fx+ 1304 (prefix-sym (i32-vec-ref tok-a i))))
+                 ((h1 !i32-vec) (i32-vec-set h ls (fx+ (i32-vec-ref h ls) 1))))
+            (hist-pal-go! tok-a tok-b (fx+ i 1) ntok (i32-vec-set h1 ds (fx+ (i32-vec-ref h1 ds) 1)) nlit))))))
+
+  ;; Direct-to-RIFF exact-sized palette token emitter: builds 1-channel hist + Huffman group + RIFF payload in one shot.
+  ;; R=0, B=0, A=255 are singleton 0-bit alphabets by construction, so emit-tok-pal-u8 always applies without extra scans.
+  (def emit-pal-riff ((bw2 BitW) (tok-a i32-vec) (tok-b i32-vec) (ntok i64) (cap i64)) -> str
+    (if (and (bitw-ok? bw2) (fx>= cap 0) (fx>= ntok 0) (fx<= ntok (i32-vec-len tok-a)) (fx<= ntok (i32-vec-len tok-b)))
+      (let* ((hist (hist-pal-go! tok-a tok-b 0 ntok (i32-vec-make 1344 0) 0))
+             (gr (build-and-write-group (bitw-put (bitw-put bw2 0 1) 0 1) hist 0 280))
+             (bw (car gr)) (gc (cdr gr)) (wr (bitw-written bw)) (nb (bitw-nb bw)) (bb (bitw-bb bw))
+             (exact-b (if (bitw-ok? bw) (exact-stream-bytes hist 0 gc wr nb) -1)))
+        (if (and (fx>= exact-b wr) (fx<= exact-b cap) (fx= (bw-acc-len (bitw-acc bw) 0) wr))
+          (let* ((pos (fx+ 20 wr)) (by (fxshr nb 3))
+                 ((u1 !u8-vec) (prep-exact-u8! bw wr exact-b t))
+                 (ctab (copy-ctab-seg! (groupcodes-d gc) 0 40 280
+                                       (copy-ctab-seg! (groupcodes-g gc) 0 280 0 (i32-vec-make 320 0))))
+                 (b0 (fxand (fxshr bb (fxshl by 3)) 255))
+                 (s (emit-tok-pal-u8 u1 tok-a tok-b ctab (fxshl ntok 26)
+                                     (fxor (fxshl (fx+ pos by) 11) (fxor (fxshl b0 3) (fxand nb 7))))))
+            (if (fx> (len s) (fx+ cap 21)) "" s))
+          ""))
+      ""))
+
+  ;; Single-group token emitter for general streams (preset 0 palette uses direct-to-RIFF emit-pal-riff).
   (def emit-tokens-single-sb ((out !strbuf) (wr i64) (cap i64) (bb i64) (nb i64)
                               (tok-a i32-vec) (tok-b i32-vec) (ntok i64) (gc GroupCodes) (i i64)) -> str
     (let ((gt (groupcodes-g gc)) (rt (groupcodes-r gc)) (bt (groupcodes-b gc))
           (at0 (groupcodes-a gc)) (dt (groupcodes-d gc)))
       (if (and (fx>= nb 0) (fx<= nb 31) (fx>= (i32-vec-len gt) 256) (fx>= (i32-vec-len rt) 256)
                (fx>= (i32-vec-len bt) 256) (fx>= (i32-vec-len at0) 256) (fx>= (i32-vec-len dt) 40))
-        (if (and (fx= (i32-vec-len gt) 280) (fx>= ntok i) (fx<= ntok (i32-vec-len tok-a)) (fx<= ntok (i32-vec-len tok-b))
-                 (fx>= wr 0) (fx<= (fx+ wr (fxshl (fx- ntok i) 3)) (fx- cap 16))
-                 (fx= (fxand (i32-vec-ref rt 0) 15) 0) (fx= (fxand (i32-vec-ref bt 0) 15) 0)
-                 (fx= (sum-huff-bits rt 0 rt 0 256 0) 0) (fx= (sum-huff-bits bt 0 bt 0 256 0) 0)
-                 (fx= (sum-huff-bits at0 0 at0 0 256 0) 0))
-          (let* ((pfx (strbuf-to-str out)) (plen (len pfx)) (by (fxshr nb 3))
-                 ((u0 !u8-vec) (u8-vec-copy-str (u8-vec-make (fx+ plen (fx+ (fxshl (fx- ntok i) 3) 16)) 0) 0 pfx))
-                 (ctab (copy-ctab-seg! dt 0 40 280 (copy-ctab-seg! gt 0 280 0 (i32-vec-make 320 0))))
-                 ((u1 !u8-vec) (if (fx> by 0) (u8-vec-set-u32 u0 plen bb) u0))
-                 (b0 (if (fx> by 0) (fxand (fxshr bb (fxshl by 3)) 255) (fxand bb 255)))
-                 (s (emit-tok-pal-u8 u1 tok-a tok-b ctab i ntok (fx+ plen by) b0 (fxand nb 7))))
-            (if (fx> (len s) cap) "" s))
-          (emit-tok-s1 out wr cap bb nb tok-a tok-b ntok gt rt bt at0 dt i))
+        (emit-tok-s1 out wr cap bb nb tok-a tok-b ntok gt rt bt at0 dt i)
         "")))
 
   ;; Advances (x, y) by step pixels across raster width w, returning (y << 16) | x.
@@ -1079,7 +1087,7 @@
       (if (fx< nx w) (fxor (fxshl y 16) nx)
         (let ((dy (fx/ nx w))) (fxor (fxshl (fx+ y dy) 16) (fx- nx (fx* dy w)))))))
 
-  ;; Meta-Huffman token emitter with shared packers across literal, cache, and match tokens.
+  ;; Meta-Huffman token emitter with single 13-param tail call across literal, cache, and match tokens (compact -Os).
   (def- emit-tok-meta-go ((out !strbuf) (wr i64) (cap i64) (bb i64) (nb i64)
                           (tok-a i32-vec) (tok-b i32-vec) (ntok i64) (geom i64)
                           (meta i32-vec) (groups (vec GroupCodes)) (i i64) (xy i64)) -> str
@@ -1088,26 +1096,21 @@
              (gid (fxand (fxshr (i32-vec-ref meta (fx+ (fx* (fxshr (fxshr xy 16) hbits) tw)
                                                        (fxshr (fxand xy 65535) hbits))) 8) 255))
              (gc (at groups gid))
-             (nxy (advance-xy (fxand xy 65535) (fxshr xy 16) (if (fx> tb 0) tb 1) (fxand geom 65535)))
-             (ni (fx+ i 1)))
-        (if (fx< tb 0)
-          (let* ((ge (i32-vec-ref (groupcodes-g gc) (fx+ 280 (fx- -1 tb))))
-                 (w1 (fxor bb (fxshl (fxshr ge 4) nb))) (n1 (fx+ nb (fxand ge 15))))
-            (if (fx>= n1 32)
-              (if (fx> (fx+ wr 4) cap) ""
-                (emit-tok-meta-go (strbuf-push-u32! out (fxand w1 4294967295)) (fx+ wr 4) cap
-                                  (fxshr w1 32) (fx- n1 32) tok-a tok-b ntok geom meta groups ni nxy))
-              (emit-tok-meta-go out wr cap w1 n1 tok-a tok-b ntok geom meta groups ni nxy)))
-          (bind ((cnt i64) (w0 i64) (w1 i64) (b1 i64) (m1 i64))
-            (if (fx= tb 0)
-              (pack-lit-gc bb nb (i32-vec-ref tok-a i) (groupcodes-g gc) (groupcodes-r gc) (groupcodes-b gc) (groupcodes-a gc))
-              (pack-match-gc bb nb tb (i32-vec-ref tok-a i) (groupcodes-g gc) (groupcodes-d gc) 0))
-            (let ((nwr (fx+ wr (fxshl cnt 2))))
-              (if (fx> nwr cap) ""
-                (emit-tok-meta-go (push-words! out cnt w0 w1) nwr cap b1 m1
-                                  tok-a tok-b ntok geom meta groups ni nxy))))))))
+             (nxy (advance-xy (fxand xy 65535) (fxshr xy 16) (if (fx> tb 0) tb 1) (fxand geom 65535))))
+        (bind ((cnt i64) (w0 i64) (w1 i64) (b1 i64) (m1 i64))
+          (cond
+            ((fx= tb 0)
+             (pack-lit-gc bb nb (i32-vec-ref tok-a i) (groupcodes-g gc) (groupcodes-r gc) (groupcodes-b gc) (groupcodes-a gc)))
+            ((fx< tb 0)
+             (let ((ge (i32-vec-ref (groupcodes-g gc) (fx+ 280 (fx- -1 tb)))))
+               (pack1-bit 0 0 0 bb nb (fxshr ge 4) (fxand ge 15))))
+            (t (pack-match-gc bb nb tb (i32-vec-ref tok-a i) (groupcodes-g gc) (groupcodes-d gc) 0)))
+          (let ((nwr (fx+ wr (fxshl cnt 2))))
+            (if (fx> nwr cap) ""
+              (emit-tok-meta-go (push-words! out cnt w0 w1) nwr cap b1 m1
+                                tok-a tok-b ntok geom meta groups (fx+ i 1) nxy)))))))
 
-  ;; Multi-group token emitter for Meta-Huffman with configurable tile shift hbits (5 or 6) and inlined fast-path flushing.
+  ;; Multi-group token emitter for Meta-Huffman with configurable tile shift hbits (5 or 6) and compact single-tail flushing.
   ;; Strictly self-tail-recursive (O(1) stack under --wasm-no-tail-call at both -O1 and -O2).
   (def emit-tokens-meta-hb-sb ((out !strbuf) (wr i64) (cap i64) (bb i64) (nb i64)
                                (tok-a i32-vec) (tok-b i32-vec) (ntok i64) (w i64) (tw i64) (hbits i64)
@@ -1128,25 +1131,22 @@
   (def- bitw-put-e ((bw BitW) (e i64)) -> BitW
     (bitw-put bw (fxshr e 4) (fxand e 15)))
 
-  ;; Writes sub-image tokens into BitW (cache_bits = 0, single group).
+  ;; Writes sub-image tokens into BitW (cache_bits = 0, single group, compact -Os).
   (def- emit-sub-tokens-bw ((bw BitW) (tok-a i32-vec) (tok-b i32-vec) (ntok i64) (gc GroupCodes) (i i64)) -> BitW
-    (if (or (fx>= i ntok) (not (bitw-ok? bw)))
-      bw
-      (let ((tb (i32-vec-ref tok-b i)))
-        (if (fx= tb 0)
-          (let* ((px (i32-vec-ref tok-a i))
-                 (b1 (bitw-put-e bw (i32-vec-ref (groupcodes-g gc) (fxand (fxshr px 8) 255))))
-                 (b2 (bitw-put-e b1 (i32-vec-ref (groupcodes-r gc) (fxand (fxshr px 16) 255))))
-                 (b3 (bitw-put-e b2 (i32-vec-ref (groupcodes-b gc) (fxand px 255)))))
-            (emit-sub-tokens-bw (bitw-put-e b3 (i32-vec-ref (groupcodes-a gc) (fxand (fxshr px 24) 255)))
-                                tok-a tok-b ntok gc (fx+ i 1)))
-          (let* ((lp (pfx-enc-fn tb))
-                 (dp (pfx-enc-fn (i32-vec-ref tok-a i)))
-                 (b1 (bitw-put (bitw-put-e bw (i32-vec-ref (groupcodes-g gc) (fx+ 256 (fxshr lp 24))))
-                               (fxand lp 524287) (fxand (fxshr lp 19) 31)))
-                 (b2 (bitw-put (bitw-put-e b1 (i32-vec-ref (groupcodes-d gc) (fxshr dp 24)))
-                               (fxand dp 524287) (fxand (fxshr dp 19) 31))))
-            (emit-sub-tokens-bw b2 tok-a tok-b ntok gc (fx+ i 1)))))))
+    (if (or (fx>= i ntok) (not (bitw-ok? bw))) bw
+      (let ((tb (i32-vec-ref tok-b i)) (gt (groupcodes-g gc)) (ta (i32-vec-ref tok-a i)))
+        (emit-sub-tokens-bw
+          (if (fx= tb 0)
+            (let* ((b1 (bitw-put-e bw (i32-vec-ref gt (fxand (fxshr ta 8) 255))))
+                   (b2 (bitw-put-e b1 (i32-vec-ref (groupcodes-r gc) (fxand (fxshr ta 16) 255))))
+                   (b3 (bitw-put-e b2 (i32-vec-ref (groupcodes-b gc) (fxand ta 255)))))
+              (bitw-put-e b3 (i32-vec-ref (groupcodes-a gc) (fxand (fxshr ta 24) 255))))
+            (let* ((lp (pfx-enc-fn tb)) (dp (pfx-enc-fn ta))
+                   (b1 (bitw-put (bitw-put-e bw (i32-vec-ref gt (fx+ 256 (fxshr lp 24))))
+                                 (fxand lp 524287) (fxand (fxshr lp 19) 31))))
+              (bitw-put (bitw-put-e b1 (i32-vec-ref (groupcodes-d gc) (fxshr dp 24)))
+                        (fxand dp 524287) (fxand (fxshr dp 19) 31))))
+          tok-a tok-b ntok gc (fx+ i 1)))))
 
   ;; Emits a headerless VP8L sub-image (no color cache, no meta-huffman) directly into bw.
   (def emit-subimage-bw ((bw BitW) (tok-a i32-vec) (tok-b i32-vec) (ntok i64)) -> BitW
@@ -1359,50 +1359,38 @@
   (struct MetaCfg (lut str) (tok-a i32-vec) (tok-b i32-vec) (ntok i64) (w i64) (h i64)
                   (hbits i64) (tw i64) (th-rows i64) (gsz i64) (thresh i64))
 
-  ;; Streams tile bands across ty = 0..th-rows-1 and flushes tiles tx = 0..tw-1 in a single self-tail-recursive loop
-  ;; (O(1) stack under Wasm32 --wasm-no-tail-call), threading unique cstate and meta linearly before consolidating.
+  ;; Streams tile bands across ty = 0..th-rows-1 and flushes tiles tx = 0..tw-1 in a single self-tail-recursive loop.
   (def- meta-bands-go! ((mc MetaCfg) (ty i64) (i i64) (xy i64) (th i32-vec) (tt i32-vec)
                         (tx i64) (nk i64) (cstate !i64-vec) (meta !i32-vec) (rem i64)) -> MetaRes
     (let ((tw (metacfg-tw mc)) (th-rows (metacfg-th-rows mc))
           (gsz (metacfg-gsz mc)) (thresh (metacfg-thresh mc)) (lut (metacfg-lut mc)))
       (cond
         ((fx<= rem 0) (meta-fail lut rem))
+        ((fx>= tx tw) (meta-bands-go! mc (fx+ ty 1) i xy th tt -1 nk cstate meta rem))
         ((fx< tx 0)
          (if (fx>= ty th-rows)
            (consolidate-clusters! lut cstate meta (fx* tw th-rows) nk gsz thresh rem)
            (let* ((rem0 (fx- rem (fx* tw 1344)))
-                  (hbits (metacfg-hbits mc))
-                  (h (metacfg-h mc))
-                  (y-end (let ((ye (fxshl (fx+ ty 1) hbits))) (if (fx< ye h) ye h))))
-             (if (fx<= rem0 0)
-               (meta-fail lut rem0)
-               (let* ((ab (accum-band! (metacfg-tok-a mc) (metacfg-tok-b mc) (metacfg-ntok mc)
-                                       (metacfg-w mc) hbits y-end i (fxand xy 65535) (fxshr xy 16)
-                                       (i32-vec-make (fx* tw 1344) 0) (i32-vec-make (fx* tw 5) 0) rem0))
-                      (rem1 (vec-ref ab 5)))
-                 (if (fx<= rem1 0)
-                   (meta-fail lut rem1)
-                   (meta-bands-go! mc ty (vec-ref ab 0)
-                                   (fxor (fxshl (vec-ref ab 2) 16) (vec-ref ab 1))
-                                   (vec-ref ab 3) (vec-ref ab 4) 0 nk cstate meta rem1)))))))
-        ((fx>= tx tw)
-         (meta-bands-go! mc (fx+ ty 1) i xy th tt -1 nk cstate meta rem))
+                  (hbits (metacfg-hbits mc)) (h (metacfg-h mc))
+                  (ye (fxshl (fx+ ty 1) hbits))
+                  (ab (if (fx<= rem0 0) (vec 0 0 0 th tt rem0)
+                        (accum-band! (metacfg-tok-a mc) (metacfg-tok-b mc) (metacfg-ntok mc)
+                                     (metacfg-w mc) hbits (if (fx< ye h) ye h) i (fxand xy 65535) (fxshr xy 16)
+                                     (i32-vec-make (fx* tw 1344) 0) (i32-vec-make (fx* tw 5) 0) rem0))))
+             (meta-bands-go! mc ty (vec-ref ab 0) (fxor (fxshl (vec-ref ab 2) 16) (vec-ref ab 1))
+                             (vec-ref ab 3) (vec-ref ab 4) 0 nk cstate meta (vec-ref ab 5)))))
         (t
          (let ((rem1 (fx- rem (fx* (if (fx= nk 0) 1 nk) 1344))))
-           (if (fx<= rem1 0)
-             (meta-fail lut rem1)
+           (if (fx<= rem1 0) (meta-fail lut rem1)
              (let* (((s1 !i64-vec) (if (fx= nk 0)
                                      (i64-vec-set (i64-vec-set cstate 43169 0) 43170 (fx+ thresh 1))
                                      (best-cluster! lut cstate nk th tt tx gsz 0 0 1152921504606846975)))
-                    (bk (i64-vec-ref s1 43169))
-                    (bd (i64-vec-ref s1 43170))
-                    (open-new (or (fx= nk 0) (and (fx> bd thresh) (fx< nk 32))))
-                    (k (if open-new nk bk))
-                    (nk1 (if open-new (fx+ nk 1) nk))
+                    (open-new (or (fx= nk 0) (and (fx> (i64-vec-ref s1 43170) thresh) (fx< nk 32))))
+                    (k (if open-new nk (i64-vec-ref s1 43169)))
                     ((m1 !i32-vec) (i32-vec-set meta (fx+ (fx* ty tw) tx) (fxor -16777216 (fxshl k 8))))
                     ((s2 !i64-vec) (add-hist-flat! s1 (fx* k 1344) th (fx* tx 1344) 0))
                     ((s3 !i64-vec) (add-tots-flat! s2 (fx+ 43008 (fx* k 5)) tt (fx* tx 5))))
-               (meta-bands-go! mc ty i xy th tt (fx+ tx 1) nk1 s3 m1 rem1))))))))
+               (meta-bands-go! mc ty i xy th tt (fx+ tx 1) (if open-new (fx+ nk 1) nk) s3 m1 rem1))))))))
 
   ;; Configurable tile-row streaming Meta-Huffman clustering (hbits = 5 or 6, thresh Q8, K <= 32).
   (def build-meta-huff-opts ((lut str) (tok-a i32-vec) (tok-b i32-vec) (ntok i64) (w i64) (h i64)

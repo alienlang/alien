@@ -87,8 +87,15 @@
   (def- next-pow2 ((need i64) (cur i64)) -> i64
     (if (fx>= cur need) cur (next-pow2 need (fxshl cur 1))))
 
+  ;; Linear-probe search for an empty slot in packed i64-vec ht up to left steps; returns slot index or -1.
+  (def- idx-ht-find-empty ((ht &i64-vec) (h i64) (mask i64) (left i64)) -> i64
+    (cond
+      ((fx<= left 0) -1)
+      ((fx< (i64-vec-ref ht h) 0) h)
+      (t (idx-ht-find-empty ht (fxand (fx+ h 1) mask) mask (fx- left 1)))))
+
   ;; Single self-tail-recursive bucket-caching packed i64-vec hash builder over raw[1032 + i*20] and raw[o32 + i*4].
-  ;; bhi = (b << 24) | hi (reads fan[b..b+1] only 256 times instead of 2*cnt!); ms = (mask << 2) | st; defers s1/s2/s3!
+  ;; bhi = (b << 24) | hi (reads fan[b..b+1] only 256 times instead of 2*cnt!); ms = (mask << 2) | st; probes up to 64 slots!
   (def- idx-ht-build! ((ht !i64-vec) (raw str) (fan &i32-vec) (o32 i64) (i i64) (bhi i64) (ms i64) (prev-hi i64))
     -> (values i64-vec i64)
     (let ((hi (fxand bhi 16777215)) (b (fxshr bhi 24)))
@@ -118,13 +125,10 @@
                 (let ((s1 (fxand (fx+ h 1) mask)))
                   (if (fx< (i64-vec-ref ht s1) 0)
                     (idx-ht-build! (i64-vec-set ht s1 entry) raw fan o32 (fx+ i 1) bhi ms cur-hi)
-                    (let ((s2 (fxand (fx+ h 2) mask)))
-                      (if (fx< (i64-vec-ref ht s2) 0)
-                        (idx-ht-build! (i64-vec-set ht s2 entry) raw fan o32 (fx+ i 1) bhi ms cur-hi)
-                        (let ((s3 (fxand (fx+ h 3) mask)))
-                          (if (fx< (i64-vec-ref ht s3) 0)
-                            (idx-ht-build! (i64-vec-set ht s3 entry) raw fan o32 (fx+ i 1) bhi ms cur-hi)
-                            (idx-ht-build! ht raw fan o32 (fx+ i 1) bhi (fxor (fxand ms -4) 1) cur-hi))))))))))))))
+                    (let ((slot (idx-ht-find-empty ht (fxand (fx+ h 2) mask) mask 62)))
+                      (if (fx>= slot 0)
+                        (idx-ht-build! (i64-vec-set ht slot entry) raw fan o32 (fx+ i 1) bhi ms cur-hi)
+                        (idx-ht-build! ht raw fan o32 (fx+ i 1) bhi (fxor (fxand ms -4) 1) cur-hi))))))))))))
 
   ;; Build packed i64-vec hash index for canonical oid-off=1032 when 32 <= cnt <= 65536 and fan[256]==cnt (aborts cleanly to bsearch if unsorted/corrupt).
   (def- build-idx-ht ((raw str) (fan &i32-vec) (cnt i64) (oo i64) (o32 i64) (fok bool)) -> (values i64-vec i64 bool)
@@ -295,7 +299,7 @@
                ((res/Ok found) (res/Ok (if (fx< found 0) (res/None) (res/Some found)))))
              (let* ((mx (idx-oid-mix-w0 (bytes-u64-at oid20 0)))
                     (e (idx-ht-probe-packed (gitidxraw-raw idx) (gitidxraw-ht idx) oid20
-                                            (idx-mix-tag11 mx) (idx-mix-bucket mx mask) mask 4)))
+                                            (idx-mix-tag11 mx) (idx-mix-bucket mx mask) mask 64)))
                (cond
                  ((fx>= e 0) (res/Ok (res/Some (fxand (fxshr e 32) 65535))))
                  ((gitidxraw-ht-complete idx) (res/Ok (res/None)))
@@ -324,7 +328,7 @@
       ((or (fx< i 0) (fx>= i (gitidxraw-count idx))) (res/Err "git: idx entry index out of range"))
       (t (idx-offset-unchecked idx i))))
 
-  ;; Fallback offset resolver for probes 2..3, tag collisions, 64-bit large offsets, or large (>65536) / non-canonical indexes.
+  ;; Fallback offset resolver for probes 3..63, tag collisions, 64-bit large offsets, or large (>65536) / non-canonical indexes.
   (def- idx-find-offset-slow ((idx GitIdx) (oid20 str) (tag11 i64) (h-start i64) (steps i64))
     -> (res/Result (res/Option i64) str)
     (let* ((mask (gitidxraw-ht-mask idx))
@@ -348,7 +352,7 @@
                   ((res/Ok off) (res/Ok (res/Some off)))))))))))
 
   ;; Look up raw 20-byte oid20 in idx and return its byte offset inside the companion packfile.
-  ;; Fast path probes slots 0..1 on one cache line with 11-bit tag filter + single straight-line 20-byte verify + packed off32.
+  ;; Fast path probes slots 0..2 on one cache line with 11-bit tag filter + single straight-line 20-byte verify + packed off32.
   (def idx-find-offset ((idx GitIdx) (oid20 str)) -> (res/Result (res/Option i64) str)
     (cond
       ((not (fx= (len oid20) 20)) (res/Err "git: oid must be 20 raw bytes"))
@@ -371,7 +375,11 @@
                                 (cond
                                   ((fx= (fxshr e1 48) tag11) e1)
                                   ((fx< e1 0) -1)
-                                  (t -2)))))))
+                                  (t (let ((e2 (i64-vec-ref ht (fxand (fx+ h0 2) mask))))
+                                       (cond
+                                         ((fx= (fxshr e2 48) tag11) e2)
+                                         ((fx< e2 0) -1)
+                                         (t -2))))))))))
                (cond
                  ((fx>= hit 0)
                   (let ((pos (fxand (fxshr hit 32) 65535)))
@@ -382,10 +390,10 @@
                           (match (idx-offset-unchecked idx pos)
                             ((res/Err m) (res/Err m))
                             ((res/Ok off) (res/Ok (res/Some off))))))
-                      (idx-find-offset-slow idx oid20 tag11 (fxand (fx+ h0 1) mask) 3))))
+                      (idx-find-offset-slow idx oid20 tag11 (fxand (fx+ h0 1) mask) 63))))
                  ((and (fx= hit -1) (gitidxraw-ht-complete idx)) (res/Ok (res/None)))
                  ((fx= hit -1) (idx-find-offset-slow idx oid20 tag11 0 0))
-                 (t (idx-find-offset-slow idx oid20 tag11 (fxand (fx+ h0 2) mask) 2)))))))))
+                 (t (idx-find-offset-slow idx oid20 tag11 (fxand (fx+ h0 3) mask) 61)))))))))
 
   ;; Return the raw 20-byte OID at 0-based entry i of idx.
   (def idx-oid-at ((idx GitIdx) (i i64)) -> (res/Result str str)
