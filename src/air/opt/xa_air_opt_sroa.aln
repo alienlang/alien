@@ -2086,9 +2086,11 @@
 (def xa-air-opt-dp-ov-put-vol (inv vol k v) (cons inv (xa-air-opt-dp-vol-put vol k v)))
 ;; Drop all volatile facts in strict O(1) by discarding the volatile overlay root (`vol -> nil`).
 (def xa-air-opt-dp-ov-clear (ov) (if (null (cdr ov)) ov (cons (car ov) nil)))
-;; True when dom-prop `add-m` key `k` is GC-/call-invariant (`"vl:"` or `"vb:"`).
+;; True when dom-prop `add-m` key `k` is GC-/call-invariant (`"vl:"`, `"@vl:"`, or `"vb:"`).
 (def- xa-air-opt-dp-add-inv-p (k)
-  (and (stringp k) (fx>= (len k) 3) (or (string-eq-at k 0 "vl:") (string-eq-at k 0 "vb:"))))
+  (and (stringp k) (fx>= (len k) 3)
+       (or (string-eq-at k 0 "vl:") (string-eq-at k 0 "vb:")
+           (and (fx>= (len k) 4) (string-eq-at k 0 "@vl:")))))
 ;; Route key `k -> v` into invariant `add-m` (`"vl:"`/`"vb:"`) or volatile overlay `vadd-m`.
 (def xa-air-opt-dp-put-add-ov (inv vol k v)
   (if (xa-air-opt-dp-add-inv-p k)
@@ -2108,22 +2110,26 @@
          (c2 (if (fx>= (len op) 3) (byte op 2) 0)))
     (if (not (equal dty "i64"))
       (if (and has-pm (fx= c2 102) (equal dty "val") (equal op "l.fix.word") (pairp args) (pairp (car args)) (eq (car (car args)) 'var))
-        (let ((h (get ptr-m (cat "lb8:" (cadr (car args)))))) (if (null h) ptr-m (put ptr-m (cat "lbv:" d0) h)))
+        (let ((h (get ptr-m (cat "lb8:" (cadr (car args)))))) (if (null h) ptr-m (xa-air-opt-dp-tag-put ptr-m "lbv:" d0 h valtbl)))
         ptr-m)
       (case c2
         (108
          (if (and (equal op "l.load") (pairp args) (pairp (cdr args)) (pairp (cddr args))
                   (pairp (cadr args)) (eq (car (cadr args)) 'var)
                   (let ((a2 (car (cddr args)))) (and (pairp a2) (eq (car a2) 'imm-i) (or (equal (cadr a2) 3) (equal (cadr a2) 6)))))
-           (let* ((v (cadr (cadr args))) (rv (if has-pm (xa-air-opt-dp-ref-get v ptr-m) v)) (off (cadr (car (cddr args)))))
+           (let* ((v (cadr (cadr args))) (rraw (if has-pm (xa-air-opt-dp-ref-raw v ptr-m) v))
+                  (ir (if (and (stringp rraw) (fx> (len rraw) 96)) (xa-air-opt-dp-intern rraw ptr-m valtbl) (cons rraw ptr-m)))
+                  (rm (car ir)) (pm0 (cdr ir)) (rv (if (vecp rm) (vec-ref rm 0) rm)) (off (cadr (car (cddr args))))
+                  (vx (if (and (vecp rm) (eq rv v)) rm v)))
              (if (or (xa-air-opt-licm-vec-len-args-p args valtbl)
                      (and has-pm (equal off 3)
-                          (or (has ptr-m (cat "s104:" v)) (has ptr-m (cat "s104:" rv))
-                              (has ptr-m (cat "pv:" v)) (has ptr-m (cat "pv:" rv))
-                              (and (not (equal rv v)) (xa-air-dp-packed-vec-kind-p (xa-air-v-val-facts rv valtbl))))))
-               (let ((p1 (put (put ptr-m (cat "lv:" d0) rv) (cat "lb:" d0) (cons rv 0))))
+                          (or (xa-air-opt-dp-tag-has pm0 "s104:" vx) (xa-air-opt-dp-tag-has pm0 "s104:" rm)
+                              (xa-air-opt-dp-tag-has pm0 "pv:" vx) (xa-air-opt-dp-tag-has pm0 "pv:" rm)
+                              (and (not (eq rv v)) (not (equal rv v))
+                                   (xa-air-dp-packed-vec-kind-p (if (vecp rm) (vec-ref rm 2) (xa-air-v-val-facts rv valtbl)))))))
+               (let ((p1 (put (put pm0 (cat "lv:" d0) rv) (cat "lb:" d0) (cons rv 0))))
                  (if rel-p (put (put p1 (cat "ge0:" d0) t) (cat "lo61:" d0) t) p1))
-               ptr-m))
+               pm0))
            ptr-m))
         (118
          (if (and has-pm (equal op "l.val.bits") (pairp args) (pairp (car args)) (eq (car (car args)) 'var))
@@ -2136,7 +2142,7 @@
                               (cond ((<= (cdr rg) 72057594037927935) (put p0a (cat "lo60a:" d0) t))
                                     ((<= (cdr rg) 288230376151711743) (put p0a (cat "lo61:" d0) t))
                                     (t p0a))) ptr-m))))
-                  (h (get p0 (cat "lbv:" vn))))
+                  (h (xa-air-opt-dp-tag-get p0 "lbv:" vn)))
              (if (null h) p0 (put p0 (cat "lb8:" d0) h)))
            ptr-m))
         (97

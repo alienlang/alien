@@ -244,32 +244,33 @@
   (and (not (xa-air-opt-gvn-special-attrs-p attrs))
        (or (equal op "l.store") (equal op "l.storex") (equal op "v.store"))))
 ;; True when GVN key `k` remains valid across a plain non-safepoint store (`val-st` true for `val`-base payload stores).
-(def- xa-air-opt-gvn-store-keep-p (k val-st valtbl)
-  (cond
-    ((not (xa-air-opt-gvn-key-mem-p k)) t)
-    ((not val-st) nil)
-    ((and (fx> (len k) 17) (or (string-eq-at k 0 "l.load:var:6:i64:") (string-eq-at k 0 "l.load:var:3:i64:")))
-     (let ((v (substring k 17 (len k))))
-       (and (xa-air-v-type-is-p (xa-air-v-val-type v valtbl) "val")
-            (if (fx= (byte k 11) 54) (xa-air-opt-licm-str-kind-p (xa-air-v-val-facts v valtbl)) (xa-air-opt-licm-pvec-kind-p (xa-air-v-val-facts v valtbl))))))
-    (t nil)))
+(def xa-air-opt-gvn-store-keep-p (k val-st valtbl)
+  (cond ((not (xa-air-opt-gvn-key-mem-p k)) t) ((not val-st) nil)
+        ((or (string-eq-at k 0 "l.load:@p3:i64:") (string-eq-at k 0 "l.load:@s6:i64:")) t)
+        ((and (fx> (len k) 17) (or (string-eq-at k 0 "l.load:var:6:i64:") (string-eq-at k 0 "l.load:var:3:i64:")))
+         (let ((v (substring k 17 (len k))))
+           (and (xa-air-v-type-is-p (xa-air-v-val-type v valtbl) "val")
+                (if (fx= (byte k 11) 54) (xa-air-opt-licm-str-kind-p (xa-air-v-val-facts v valtbl)) (xa-air-opt-licm-pvec-kind-p (xa-air-v-val-facts v valtbl))))))
+        (t nil)))
 ;; True when every key of `ks` survives a plain store, letting the caller reuse `av` without allocation.
 (def- xa-air-opt-gvn-store-all-p (ks val-st valtbl)
-  (cond ((null ks) t) ((xa-air-opt-gvn-store-keep-p (car ks) val-st valtbl) (xa-air-opt-gvn-store-all-p (cdr ks) val-st valtbl)) (t nil)))
+  (or (null ks) (and (xa-air-opt-gvn-store-keep-p (car ks) val-st valtbl) (xa-air-opt-gvn-store-all-p (cdr ks) val-st valtbl))))
 ;; Rebuilds a GVN pmap keeping only keys that survive a plain non-safepoint store.
 (def- xa-air-opt-gvn-store-rebuild (ks src val-st valtbl acc)
   (if (null ks) acc
-    (let* ((k (car ks)) (keep (xa-air-opt-gvn-store-keep-p k val-st valtbl)))
-      (xa-air-opt-gvn-store-rebuild (cdr ks) src val-st valtbl
-        (if keep (xa-air-opt-pmap-put acc k (get src k)) acc)))))
-;; Handles a GVN barrier in `xa-air-opt-gvn-insts`.
-(def xa-air-opt-gvn-on-barrier (op args attrs av vctx valtbl)
+    (let ((k (car ks))) (xa-air-opt-gvn-store-rebuild (cdr ks) src val-st valtbl (if (xa-air-opt-gvn-store-keep-p k val-st valtbl) (xa-air-opt-pmap-put acc k (get src k)) acc)))))
+;; Handles a GVN barrier in `xa-air-opt-gvn-insts` (O(1) via slots 6/7/8 for 9-slot `av`; `oargs`/`suid` avoid `> 96` B rehash).
+(def xa-air-opt-gvn-on-barrier (op args oargs suid attrs av vctx valtbl)
   (if (and (not (null vctx)) (xa-air-opt-gvn-store-only-p op attrs))
-    (let* ((m (vec-ref av 0)) (ks (map-keys m)) (vs (xa-air-opt-gvn-val-el-store-p op args valtbl)))
-      (if (xa-air-opt-gvn-store-all-p ks vs valtbl) av
-        (let ((pm (xa-air-opt-gvn-store-rebuild ks m vs valtbl (xa-air-opt-pmap-empty))))
-          (vec (vec-ref pm 0) (vec-ref pm 1) (vec-ref pm 2) (xa-air-opt-gvn-av-safe av)
-            (or (fx<= (vec-len av) 4) (vec-ref av 4))))))
+    (let ((val-st (xa-air-opt-gvn-val-el-store-c op args oargs suid valtbl)))
+      (if (fx> (vec-len av) 7)
+        (let ((dst (if val-st (vec-ref av 7) (vec-ref av 6))))
+          (if (eq (vec-ref dst 0) (vec-ref av 0)) av
+            (let ((vp (if val-st (vec-ref av 8) dst))) (vec (vec-ref dst 0) (vec-ref dst 1) (vec-ref dst 2) (xa-air-opt-gvn-av-safe av) (vec-ref av 4) vp (vec-ref av 6) dst vp))))
+        (let* ((m (vec-ref av 0)) (ks (map-keys m)))
+          (if (xa-air-opt-gvn-store-all-p ks val-st valtbl) av
+            (let ((pm (xa-air-opt-gvn-store-rebuild ks m val-st valtbl (xa-air-opt-pmap-empty))))
+              (vec (vec-ref pm 0) (vec-ref pm 1) (vec-ref pm 2) (xa-air-opt-gvn-av-safe av) (or (fx<= (vec-len av) 4) (vec-ref av 4))))))))
     (xa-air-opt-gvn-filter-pure av)))
 
 ;;; ============================================================================

@@ -2816,12 +2816,7 @@
 
 ;; True when `insts[i..k)` are strictly pure, non-allocating, non-trapping, non-side-effecting prefix ops (e.g. cold-sunk `l.fix.word`).
 (def- xa-air-ptw-fbox-prefix-ok-p (insts (i i64) (k i64)) -> bool
-  (cond
-    ((fx>= i k) t)
-    ((xa-air-ptw-fbox-prefix-op-p (xa-air-pwf-op (xa-air-v-inst-at insts i)))
-     (xa-air-ptw-fbox-prefix-ok-p insts (fx+ i 1) k))
-    (t nil)))
-
+  (or (fx>= i k) (and (xa-air-ptw-fbox-prefix-op-p (xa-air-pwf-op (xa-air-v-inst-at insts i))) (xa-air-ptw-fbox-prefix-ok-p insts (fx+ i 1) k))))
 ;; True when paramless cold non-handler jump block `blk` has 0..16 pure prefix ops followed by a trailing 2-inst u64 or 4-inst f32/f64 `fbox`.
 (def xa-air-ptw-fbox-blk-ok-p (blk uses) -> bool
   (let* ((at (xa-air-blk-attrs blk)) (insts (xa-air-blk-insts blk)) (ni (xa-air-v-ninsts insts))
@@ -2830,22 +2825,16 @@
                   (null (xa-air-blk-params blk)) (not (null term)) (equal (str (xa-air-term-op term)) "jump")
                   (pairp targs) (null (cdr targs)) (eq (xa-air-v-op-tag (car targs)) 'blk-ref)))
       nil
-      (let* ((k4 (fx- ni 4))
-             (m4 (if (and (fx>= k4 0) (fx<= k4 16)) (xa-air-ptw-match-fbox-at insts k4 ni uses) nil)))
-        (if (and (not (null m4)) (fx= (nth 5 m4) 4) (xa-air-ptw-fbox-prefix-ok-p insts 0 k4))
-          t
-          (let* ((k2 (fx- ni 2))
-                 (m2 (if (and (fx>= k2 0) (fx<= k2 16)) (xa-air-ptw-match-fbox-at insts k2 ni uses) nil)))
+      (let* ((k4 (fx- ni 4)) (m4 (if (and (fx>= k4 0) (fx<= k4 16)) (xa-air-ptw-match-fbox-at insts k4 ni uses) nil)))
+        (if (and (not (null m4)) (fx= (nth 5 m4) 4) (xa-air-ptw-fbox-prefix-ok-p insts 0 k4)) t
+          (let* ((k2 (fx- ni 2)) (m2 (if (and (fx>= k2 0) (fx<= k2 16)) (xa-air-ptw-match-fbox-at insts k2 ni uses) nil)))
             (and (not (null m2)) (fx= (nth 5 m2) 2) (xa-air-ptw-fbox-prefix-ok-p insts 0 k2))))))))
-
 ;; Cold hit handler for `xa-air-r5-uc-ops-bm`: increments `m[v]` when `v` is in `cset` and expands `blk-ref`/`sw-arm`.
 (def- xa-air-r5-uc-ops-hit (wl cset (bm i64) (m !map)) -> !map
   (let* ((a (car wl)) (rem (cdr wl)) (tg (car a)))
     (cond ((eq tg 'var)
            (let ((v (cadr a)))
-             (if (has cset v)
-               (let ((c (get m v))) (xa-air-r5-uc-ops-bm rem cset bm (put m v (if (null c) 1 (fx+ c 1)))))
-               (xa-air-r5-uc-ops-bm rem cset bm m))))
+             (xa-air-r5-uc-ops-bm rem cset bm (if (has cset v) (let ((c (get m v))) (put m v (if (null c) 1 (fx+ c 1)))) m))))
           ((eq tg 'blk-ref) (let ((as (nth 2 a))) (xa-air-r5-uc-ops-bm (if (null rem) as (xa-rev-prepend as rem)) cset bm m)))
           (t (xa-air-r5-uc-ops-bm (cons (nth 2 a) rem) cset bm m)))))
 ;; Zero-frame leaf Bloom-guarded `!map` SSA use-counter (`bm != -1`): skips misses in registers, tail-calling `-hit` on matches.
@@ -2864,11 +2853,7 @@
 (def- xa-air-r5-uc-ops-nobm (wl cset (m !map)) -> !map
   (if (null wl) m
     (let* ((a (car wl)) (rem (cdr wl)) (tg (if (pairp a) (car a) nil)))
-      (cond ((eq tg 'var)
-             (let ((v (cadr a)))
-               (if (has cset v)
-                 (let ((c (get m v))) (xa-air-r5-uc-ops-nobm rem cset (put m v (if (null c) 1 (fx+ c 1)))))
-                 (xa-air-r5-uc-ops-nobm rem cset m))))
+      (cond ((eq tg 'var) (let ((v (cadr a))) (xa-air-r5-uc-ops-nobm rem cset (if (has cset v) (let ((c (get m v))) (put m v (if (null c) 1 (fx+ c 1)))) m))))
             ((eq tg 'imm-i) (xa-air-r5-uc-ops-nobm rem cset m))
             ((eq tg 'blk-ref) (let ((as (nth 2 a))) (xa-air-r5-uc-ops-nobm (if (null rem) as (xa-rev-prepend as rem)) cset m)))
             ((eq tg 'sw-arm) (xa-air-r5-uc-ops-nobm (cons (nth 2 a) rem) cset m))
@@ -2918,31 +2903,58 @@
           ((not (xa-air-r5ua-any-cold-p blks b nb))
            (let ((u (if (fx= bm -1) (xa-air-r5-uc-blks-nobm blks b nb cset uc) (xa-air-r5-uc-blks-bm blks b nb cset bm uc)))) (cons u u)))
           (t (xa-air-r5ua-uc-both-cold blks b nb cset bm uc huc)))))
+;; Bloom-guarded single-var resolution: skips `xa-air-opt-subst-resolve` when `rep` misses `bm` or bit 32 certifies flat `> 96` B reps.
+(def- xa-air-opt-subst-rep-bm (rep subst (bm i64))
+  (if (and (pairp rep) (eq (car rep) 'var) (stringp (cadr rep))
+           (or (and (not (fx= (fxand bm 4294967296) 0)) (fx> (len (cadr rep)) 96))
+               (fx= (fxand bm (xa-air-opt-str-bit (cadr rep))) 0)))
+    rep (xa-air-opt-subst-resolve rep subst 1)))
+;; Bloom-guarded tail loop continuing operand substitution after the first hit (bit 32 = flat `> 96` B reps; bit 33 = zero `> 96` B keys).
+(def- xa-air-opt-subst-ops-bm-tail (ops subst (bm i64) acc)
+  (if (null ops) (reverse acc)
+    (let* ((op (car ops)) (tg (if (pairp op) (car op) nil)))
+      (xa-air-opt-subst-ops-bm-tail (cdr ops) subst bm
+        (cons (cond ((eq tg 'var)
+                     (let ((nm (cadr op)))
+                       (if (and (stringp nm)
+                                (or (and (not (fx= (fxand bm 8589934592) 0)) (fx> (len nm) 96))
+                                    (fx= (fxand bm (xa-air-opt-str-bit nm)) 0))) op
+                         (let ((rep (get subst nm))) (if (null rep) op (xa-air-opt-subst-rep-bm rep subst bm))))))
+                    ((eq tg 'blk-ref)
+                     (let* ((ba (nth 2 op)) (nb (if (null ba) ba (xa-air-opt-subst-ops-bm-go ba ba subst bm))))
+                       (if (eq nb ba) op (list 'blk-ref (cadr op) nb))))
+                    ((eq tg 'sw-arm)
+                     (let* ((br (nth 2 op)) (ba (if (and (pairp br) (eq (car br) 'blk-ref)) (nth 2 br) nil))
+                            (nb (if (null ba) ba (xa-air-opt-subst-ops-bm-go ba ba subst bm))))
+                       (if (eq nb ba) op (list 'sw-arm (cadr op) (list 'blk-ref (cadr br) nb)))))
+                    (t (xa-air-opt-subst-op op subst))) acc)))))
 ;; Cold hit handler for `xa-air-opt-subst-ops-bm-go`: handles Bloom hits, non-empty `blk-ref`/`sw-arm`, and `l*` `imm-fact`.
 (def- xa-air-opt-subst-ops-bm-hit (ops orig subst (bm i64))
   (let* ((op (car ops)) (tg (car op)))
     (cond ((eq tg 'var)
            (let ((rep (get subst (cadr op))))
              (if (null rep) (xa-air-opt-subst-ops-bm-go (cdr ops) orig subst bm)
-               (xa-air-opt-subst-ops (cdr ops) subst (cons (xa-air-opt-subst-resolve rep subst 1) (xa-x64-compact-tc-prefix orig ops nil))))))
+               (xa-air-opt-subst-ops-bm-tail (cdr ops) subst bm (cons (xa-air-opt-subst-rep-bm rep subst bm) (xa-x64-compact-tc-prefix orig ops nil))))))
           ((eq tg 'blk-ref)
            (let* ((bargs (nth 2 op)) (nb (xa-air-opt-subst-ops-bm-go bargs bargs subst bm)))
              (if (eq nb bargs) (xa-air-opt-subst-ops-bm-go (cdr ops) orig subst bm)
-               (xa-air-opt-subst-ops (cdr ops) subst (cons (list 'blk-ref (cadr op) nb) (xa-x64-compact-tc-prefix orig ops nil))))))
+               (xa-air-opt-subst-ops-bm-tail (cdr ops) subst bm (cons (list 'blk-ref (cadr op) nb) (xa-x64-compact-tc-prefix orig ops nil))))))
           ((eq tg 'sw-arm)
            (let* ((br (nth 2 op)) (bargs (nth 2 br)) (nb (xa-air-opt-subst-ops-bm-go bargs bargs subst bm)))
              (if (eq nb bargs) (xa-air-opt-subst-ops-bm-go (cdr ops) orig subst bm)
-               (xa-air-opt-subst-ops (cdr ops) subst (cons (list 'sw-arm (cadr op) (list 'blk-ref (cadr br) nb)) (xa-x64-compact-tc-prefix orig ops nil))))))
+               (xa-air-opt-subst-ops-bm-tail (cdr ops) subst bm (cons (list 'sw-arm (cadr op) (list 'blk-ref (cadr br) nb)) (xa-x64-compact-tc-prefix orig ops nil))))))
           (t (let ((next (xa-air-opt-subst-op op subst)))
                (if (eq op next) (xa-air-opt-subst-ops-bm-go (cdr ops) orig subst bm)
-                 (xa-air-opt-subst-ops (cdr ops) subst (cons next (xa-x64-compact-tc-prefix orig ops nil)))))))))
-;; Zero-frame leaf Bloom-guarded operand scanner (`bm != -1`): skips misses in pure registers, tail-calling `-hit` only on matches.
+                 (xa-air-opt-subst-ops-bm-tail (cdr ops) subst bm (cons next (xa-x64-compact-tc-prefix orig ops nil)))))))))
+;; Zero-frame leaf Bloom-guarded operand scanner (`bm != -1`; bit 33 = zero `> 96` B keys in `subst`): tail-calls `-hit` only on matches.
 (def- xa-air-opt-subst-ops-bm-go (ops orig subst (bm i64))
   (if (null ops) orig
     (let* ((op (car ops)) (tg (if (pairp op) (car op) nil)))
       (cond ((eq tg 'var)
              (let ((nm (cadr op)))
-               (if (and (stringp nm) (let ((nl (len nm))) (and (fx>= nl 2) (fx= (fxand bm (fxshl 1 (fxand (fxxor (byte nm (fx- nl 1)) (fxshl (byte nm (fx- nl 2)) 3)) 31))) 0))))
+               (if (and (stringp nm) (let ((nl (len nm)))
+                                       (or (and (not (fx= (fxand bm 8589934592) 0)) (fx> nl 96))
+                                           (and (fx>= nl 2) (fx= (fxand bm (fxshl 1 (fxand (fxxor (byte nm (fx- nl 1)) (fxshl (byte nm (fx- nl 2)) 3)) 31))) 0)))))
                  (xa-air-opt-subst-ops-bm-go (cdr ops) orig subst bm) (xa-air-opt-subst-ops-bm-hit ops orig subst bm))))
             ((eq tg 'imm-i) (xa-air-opt-subst-ops-bm-go (cdr ops) orig subst bm))
             ((eq tg 'blk-ref) (if (null (nth 2 op)) (xa-air-opt-subst-ops-bm-go (cdr ops) orig subst bm) (xa-air-opt-subst-ops-bm-hit ops orig subst bm)))

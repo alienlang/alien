@@ -1925,8 +1925,23 @@
            (pn (xa-air-v-param-name p))
            (ty (str (xa-air-v-param-type p)))
            (r (if (equal ty "i64") (xa-air-opt-l-dp-op-srng (car eargs) srng0) nil))
-           (s1 (if (null r) (if (has srng pn) (del srng pn) srng) (put srng pn r))))
+           (s1
+             (if (null r)
+               (cond
+                 ((fx<= (len pn) 96) (if (has srng pn) (del srng pn) srng))
+                 ((null (xa-air-opt-dp-srng-get srng pn)) srng)
+                 (t (xa-air-opt-dp-srng-put srng pn nil)))
+               (xa-air-opt-dp-srng-put srng pn r))))
       (xa-air-opt-l-dp-bind-params (cdr params) (cdr eargs) srng0 s1))))
+
+;; Clears `srng` entries for every block param in `params` (handling both `<= 96` B outer keys and `> 96` B `'srng-lg`).
+(def- xa-air-opt-dp-srng-del-params (params srng)
+  (if (null params) srng
+    (let ((pn (xa-air-v-param-name (car params))))
+      (xa-air-opt-dp-srng-del-params (cdr params)
+        (cond ((fx<= (len pn) 96) (if (has srng pn) (del srng pn) srng))
+              ((null (xa-air-opt-dp-srng-get srng pn)) srng)
+              (t (xa-air-opt-dp-srng-put srng pn nil)))))))
 
 ;; Computes the interval hull of two `(lo . hi)` intervals (nil = unbounded endpoint or top).
 (def- xa-air-opt-l-dp-rng-hull (r1 r2)
@@ -1940,20 +1955,29 @@
            (hi (cond ((or (null h1) (null h2)) nil) ((> h1 h2) h1) (t h2))))
       (if (and (null lo) (null hi)) nil (cons lo hi)))))
 
-;; Tail-recursive key walk joining two `srng` interval maps into their sound intersection hull.
+;; Tail-recursive key walk joining two `srng` interval maps into their sound intersection hull (skipping `'srng-lg`).
 (def- xa-air-opt-l-dp-srng-join-loop (ks s1 s2 acc)
   (if (null ks)
     acc
-    (let* ((k (car ks)) (h (if (has s2 k) (xa-air-opt-l-dp-rng-hull (get s1 k) (get s2 k)) nil)))
-      (xa-air-opt-l-dp-srng-join-loop (cdr ks) s1 s2 (if (null h) acc (put acc k h))))))
+    (let* ((k (car ks))
+           (h (if (and (stringp k) (has s2 k)) (xa-air-opt-l-dp-rng-hull (get s1 k) (get s2 k)) nil)))
+      (xa-air-opt-l-dp-srng-join-loop (cdr ks) s1 s2 (if (null h) acc (xa-air-opt-dp-srng-put acc k h))))))
 
-;; Sound interval-map join across two predecessor CFG edges.
+;; Sound interval-map join across two predecessor CFG edges (including `'srng-lg` exact maps when both carry long keys).
 (def- xa-air-opt-l-dp-srng-join (s1 s2)
   (cond
     ((eq s1 s2) s1)
     ((or (fx= (map-len s1) 0) (fx= (map-len s2) 0)) (map))
-    ((fx<= (map-len s1) (map-len s2)) (xa-air-opt-l-dp-srng-join-loop (map-keys s1) s1 s2 (map)))
-    (t (xa-air-opt-l-dp-srng-join-loop (map-keys s2) s2 s1 (map)))))
+    (t (let* ((base (if (fx<= (map-len s1) (map-len s2))
+                      (xa-air-opt-l-dp-srng-join-loop (map-keys s1) s1 s2 (map))
+                      (xa-air-opt-l-dp-srng-join-loop (map-keys s2) s2 s1 (map))))
+              (lg1 (get s1 'srng-lg)) (lg2 (get s2 'srng-lg)))
+         (if (and (pairp lg1) (pairp lg2))
+           (let ((e1 (cdr lg1)) (e2 (cdr lg2)))
+             (if (fx<= (map-len e1) (map-len e2))
+               (xa-air-opt-l-dp-srng-join-loop (map-keys e1) e1 e2 base)
+               (xa-air-opt-l-dp-srng-join-loop (map-keys e2) e2 e1 base)))
+           base)))))
 
 ;; Collects all backedge predecessors of `tid` (predecessors other than `from-b`).
 (def xa-air-opt-l-dp-back-preds (ps from-b acc)
@@ -2061,10 +2085,10 @@
       ((and (equal top "br") (eq (xa-air-v-op-tag (car targs)) 'var))
        (let* ((cn (xa-air-v-op-arg1 (car targs)))
               (ci0 (xa-air-opt-l-dp-find-cmp-loop bi (fx- (vec-len bi) 1) cn))
-              (ci (if (null ci0) (get cmp-m cn) ci0))
+              (ci (if (null ci0) (xa-air-opt-dp-cmp-get cmp-m cn) ci0))
               (pol (equal (xa-air-v-op-arg1 (nth 1 targs)) tname))
               (sr1 (if (pairp ci) (xa-air-opt-l-dp-srng-edge ci pol valtbl base-srng) nil))
-              (r (if (null sr1) nil (get sr1 bav))))
+              (r (if (null sr1) nil (xa-air-opt-dp-srng-get sr1 bav))))
          (if (and (pairp r) (not (null (cdr r)))) (cdr r) nil)))
       ;; Case B: top-tested header guard `(br c body_blk exit)` with step `ba = (l.add pn K)`
       (t
@@ -2077,14 +2101,14 @@
            (let* ((hcn (xa-air-v-op-arg1 (car htargs)))
                   (hi (xa-air-blk-insts hblk))
                   (hci0 (xa-air-opt-l-dp-find-cmp-loop hi (fx- (vec-len hi) 1) hcn))
-                  (hci (if (null hci0) (get cmp-m hcn) hci0))
+                  (hci (if (null hci0) (xa-air-opt-dp-cmp-get cmp-m hcn) hci0))
                   (tid1 (get blkidx (xa-air-v-op-arg1 (nth 1 htargs))))
                   (fid1 (get blkidx (xa-air-v-op-arg1 (nth 2 htargs))))
                   (in-t (and (not (null tid1)) (has body-set tid1)))
                   (in-f (and (not (null fid1)) (has body-set fid1))))
              (if (or (null hci) (eq in-t in-f))
                nil
-               (let* ((sr1 (xa-air-opt-l-dp-srng-edge hci in-t valtbl base-srng)) (r (get sr1 pn)))
+               (let* ((sr1 (xa-air-opt-l-dp-srng-edge hci in-t valtbl base-srng)) (r (xa-air-opt-dp-srng-get sr1 pn)))
                  (if (and (pairp r) (not (null (cdr r))) (<= (cdr r) (- 4611686018427387903 step)))
                    (+ (cdr r) step)
                    nil))))))))))
@@ -2127,7 +2151,7 @@
                (sr1 (if (equal dty "i64") (xa-air-opt-l-dp-srng-inst d0 op as valtbl srng) srng))
                (cm1 (if (and (equal dty "b1") (xa-air-opt-l-cmp-op-p op) (pairp as) (pairp (cdr as))
                              (xa-air-opt-l-dp-i64-op-p (car as) valtbl) (xa-air-opt-l-dp-i64-op-p (nth 1 as) valtbl))
-                      (put cmp-m d0 (list op (car as) (nth 1 as)))
+                      (xa-air-opt-dp-cmp-put cmp-m d0 (list op (car as) (nth 1 as)))
                       cmp-m)))
           (xa-air-opt-l-dp-vfy-insts insts (fx+ i 1) n sr1 cm1 valtbl))
         (xa-air-opt-l-dp-vfy-insts insts (fx+ i 1) n srng cmp-m valtbl)))))
@@ -2179,7 +2203,7 @@
       (t
        (let* ((sblk (vec-ref blocks s))
               (es1 (if (has nest-m s)
-                     (xa-air-opt-l-sbpos-del-params (xa-air-blk-params sblk) esrng)
+                     (xa-air-opt-dp-srng-del-params (xa-air-blk-params sblk) esrng)
                      (xa-air-opt-l-dp-bind-params (xa-air-blk-params sblk) (xa-air-v-op-arg2 bref) esrng esrng)))
               (old (get in-m s))
               (jn (if (null old) es1 (xa-air-opt-l-dp-srng-join old es1))))
@@ -2212,7 +2236,7 @@
                (xa-air-opt-l-dp-vfy-walk (cdr rpo) tid params cand-m body-set nest-m cfg (car r) cm1 (cdr r) depth)))
             ((and (equal top "br") (pairp targs) (pairp (cdr targs)) (pairp (cdr (cdr targs)))
                   (eq (xa-air-v-op-tag (car targs)) 'var))
-             (let* ((ci (get cm1 (xa-air-v-op-arg1 (car targs)))) (is-disp (let ((ba (vec-ref blk 6))) (and (pairp ba) (or (pairp (car ba)) (pairp (cdr ba))) (xa-air-has-disp-p ba))))
+             (let* ((ci (xa-air-opt-dp-cmp-get cm1 (xa-air-v-op-arg1 (car targs)))) (is-disp (let ((ba (vec-ref blk 6))) (and (pairp ba) (or (pairp (car ba)) (pairp (cdr ba))) (xa-air-has-disp-p ba))))
                     (ev (if (pairp ci) (xa-air-opt-l-dp-eval-srng-cmp (car ci) (nth 1 ci) (nth 2 ci) sb1) nil))
                     (srt (if (pairp ci) (xa-air-opt-l-dp-srng-edge ci t valtbl sb1) sb1))
                     (srf (if (and (pairp ci) (not is-disp))
@@ -2261,7 +2285,7 @@
   (if (null ks)
     (cons srng ok-m)
     (let ((k (car ks)))
-      (xa-air-opt-l-dp-seed-cand (cdr ks) cand-m (put srng k (get cand-m k)) (put ok-m k t)))))
+      (xa-air-opt-l-dp-seed-cand (cdr ks) cand-m (xa-air-opt-dp-srng-put srng k (get cand-m k)) (put ok-m k t)))))
 
 ;; Filters `cand-m` to only the keys that stayed `t` in `ok-m`.
 (def- xa-air-opt-l-dp-keep-ok (ks cand-m ok-m acc)
@@ -2296,7 +2320,7 @@
   (let* ((blocks (at cfg 0)) (blkidx (at cfg 1)) (pred-cnt (at cfg 2)) (preds-m (at cfg 3))
          (idom (at cfg 4)) (valtbl (at cfg 5)) (rpo-pos (at cfg 6))
          (hblk (vec-ref blocks tid)) (tname (xa-air-blk-name hblk)) (params (xa-air-blk-params hblk))
-         (base (xa-air-opt-l-sbpos-del-params params srng))
+         (base (xa-air-opt-dp-srng-del-params params srng))
          (all-ps (xa-air-opt-dp-preds-at preds-m tid)) (bps (xa-air-opt-l-dp-back-preds all-ps from-b nil))
          (pc (xa-air-opt-dp-pc-at pred-cnt tid))
          (ebref (if (and (pairp params) (pairp bps) (not (null pc)) (fx= pc (xa-list-len all-ps)))
@@ -2575,7 +2599,7 @@
 (def- xa-air-ipa-lsub-merge-args (tgt all-args rem (j i64) st nrel chg)
   (if (null rem) (cons nrel chg)
     (let* ((a (car rem)) (k (cat tgt ":" (str j))) (old (get nrel k))
-           (lbv (if (eq (xa-air-v-op-tag a) 'var) (get st (cat "lbv:" (xa-air-v-op-arg1 a))) nil))
+           (lbv (if (eq (xa-air-v-op-tag a) 'var) (xa-air-opt-dp-tag-get st "lbv:" (xa-air-v-op-arg1 a)) nil))
            (si (if (pairp lbv) (xa-air-ipa-lsub-find-ref all-args 0 (car lbv) st) -1))
            (nv (if (eq lbv 'top) old (xa-air-ipa-lsub-meet old (if (fx>= si 0) (cons si (cdr lbv)) 'bot))))
            (c1 (not (equal old nv))))
@@ -2594,8 +2618,8 @@
            (fix-p (xa-air-v-has-fact-p (xa-air-v-param-facts p) "fix"))
            (sp (if (and fix-p (pairp v) (fx>= (car v) 0) (fx< (car v) (xa-list-len all-ps))) (nth (car v) all-ps) nil))
            (ok (and (not (null sp)) (let ((sfs (xa-air-v-param-facts sp))) (or (xa-air-opt-licm-str-kind-p sfs) (xa-air-opt-licm-pvec-kind-p sfs)))))
-           (st1 (cond (ok (put st (cat "lbv:" pn) (cons (xa-air-v-param-name sp) (cdr v))))
-                      ((and top-p fix-p (null v)) (put st (cat "lbv:" pn) 'top))
+           (st1 (cond (ok (xa-air-opt-dp-lbv-put st pn (cons (xa-air-v-param-name sp) (cdr v))))
+                      ((and top-p fix-p (null v)) (xa-air-opt-dp-lbv-put st pn 'top))
                       (t st))))
       (xa-air-ipa-lsub-seed-ps nm (cdr ps) (fx+ j 1) all-ps rel-m top-p st1))))
 
@@ -2607,8 +2631,8 @@
            (dty (if one (str (xa-air-v-param-type (car dsts))) ""))
            (st1 (cond ((not one) st)
                       ((and (equal op "h.refine") (pairp args) (eq (xa-air-v-op-tag (car args)) 'var))
-                       (let* ((av (xa-air-v-op-arg1 (car args))) (s1 (put st (cat "ref:" d0) (xa-air-opt-dp-ref-get av st)))
-                              (lb (get st (cat "lbv:" av)))) (if (null lb) s1 (put s1 (cat "lbv:" d0) lb))))
+                       (let* ((av (xa-air-v-op-arg1 (car args))) (s1 (xa-air-opt-dp-ref-put st d0 (xa-air-opt-dp-ref-raw av st)))
+                              (lb (xa-air-opt-dp-tag-get st "lbv:" av))) (if (null lb) s1 (xa-air-opt-dp-lbv-put s1 d0 lb))))
                       (t (xa-air-opt-dp-track-rel d0 dty op args valtbl st))))
            (mr (if (and (or (equal op "call") (equal op "call.u")) (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym))
                  (xa-air-ipa-lsub-site (str (xa-air-v-op-arg1 (car args))) (cdr args) cands st1 nrel chg) (cons nrel chg))))

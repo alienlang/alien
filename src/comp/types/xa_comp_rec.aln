@@ -1166,14 +1166,31 @@
 ;;; lengths (`+3`/`+6`), `l.load.imm`, and `l.tc.load:sandbox` survive. Slot 3
 ;;; (`safe-pm`) stays unchanged so safepoint barriers still swap in O(1).
 
-;; True when `l.store`/`l.storex`/`v.store` targets a `val` base at a canonical non-wrapping payload offset in `[11, 2^31-1]`.
-(def xa-air-opt-gvn-val-el-store-p (op args valtbl)
-  (let ((rem (if (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-type)) (cdr args) args)))
+;; True when store base operand `base` has `"val"` type, avoiding `> 96` B `valtbl` rehashing via `suid` when substituted.
+(def- xa-air-opt-gvn-store-base-val-p (base obase suid valtbl)
+  (if (not (eq (xa-air-v-op-tag base) 'var)) nil
+    (let ((bn (xa-air-v-op-arg1 base)))
+      (if (and (stringp bn) (fx> (len bn) 96) (not (null suid)) (pairp obase) (eq (car obase) 'var))
+        (let ((se (get suid (cadr obase))))
+          (if (and (pairp se) (eq (car (cdr se)) bn)) (fx>= (cdr (cdr (cdr se))) 2)
+            (xa-air-v-type-is-p (xa-air-v-val-type bn valtbl) "val")))
+        (xa-air-v-type-is-p (xa-air-v-val-type bn valtbl) "val")))))
+
+;; True when `l.store`/`l.storex`/`v.store` targets a `val` base at a canonical non-wrapping payload offset in `[11, 2^31-1]`,
+;; using `oargs`/`suid` when provided so substituted `> 96` B base names resolve in O(1).
+(def xa-air-opt-gvn-val-el-store-c (op args oargs suid valtbl)
+  (let* ((has-t (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-type)))
+         (rem (if has-t (cdr args) args))
+         (orem
+           (cond
+             ((null oargs) nil)
+             (has-t (cdr oargs))
+             (t oargs)))
+         (ob (if (pairp orem) (car orem) nil)))
     (cond
       ((and (equal op "l.storex") (fx= (xa-list-len rem) 5))
        (let ((base (nth 0 rem)) (idx (nth 1 rem)) (sc (nth 2 rem)) (disp (nth 3 rem)))
-         (and (eq (xa-air-v-op-tag base) 'var)
-              (xa-air-v-type-is-p (xa-air-v-val-type (xa-air-v-op-arg1 base) valtbl) "val")
+         (and (xa-air-opt-gvn-store-base-val-p base ob suid valtbl)
               (eq (xa-air-v-op-tag idx) 'imm-i) (eq (xa-air-v-op-tag sc) 'imm-i) (eq (xa-air-v-op-tag disp) 'imm-i)
               (let ((iv (xa-air-v-op-arg1 idx)) (sv (xa-air-v-op-arg1 sc)) (dv (xa-air-v-op-arg1 disp)))
                 (and (numberp iv) (numberp sv) (numberp dv)
@@ -1183,18 +1200,22 @@
                      (<= (+ dv (* iv sv)) 2147483647))))))
       ((and (or (equal op "l.store") (equal op "v.store")) (fx= (xa-list-len rem) 3))
        (let ((base (nth 0 rem)) (off-op (nth 1 rem)))
-         (and (eq (xa-air-v-op-tag base) 'var)
-              (xa-air-v-type-is-p (xa-air-v-val-type (xa-air-v-op-arg1 base) valtbl) "val")
+         (and (xa-air-opt-gvn-store-base-val-p base ob suid valtbl)
               (eq (xa-air-v-op-tag off-op) 'imm-i)
               (let ((off (xa-air-v-op-arg1 off-op)))
                 (and (numberp off) (>= off 11) (<= off 2147483647))))))
       (t nil))))
+
+;; True when `l.store`/`l.storex`/`v.store` targets a `val` base at a canonical non-wrapping payload offset in `[11, 2^31-1]`.
+(def xa-air-opt-gvn-val-el-store-p (op args valtbl)
+  (xa-air-opt-gvn-val-el-store-c op args nil nil valtbl))
 
 ;; True when memory GVN key `k` survives a `val`-base element store at offset >= 11 (immutable header/length/tc/imm loads).
 (def xa-air-opt-gvn-valel-mem-keep-p (k valtbl)
   (cond
     ((equal k "l.tc.load:sandbox") t)
     ((string-eq-at k 0 "l.load.imm:") t)
+    ((or (string-eq-at k 0 "l.load:@h5:i64:") (string-eq-at k 0 "l.load:@p3:i64:")) t)
     ((and (not (null valtbl)) (string-eq-at k 0 "l.load:var:-5:i64:") (fx> (len k) 18))
      (xa-air-v-type-is-p (xa-air-v-val-type (sub k 18 (len k)) valtbl) "val"))
     ((and (not (null valtbl)) (string-eq-at k 0 "l.load:var:3:i64:") (fx> (len k) 17))
@@ -1210,9 +1231,9 @@
     ((not val-el-p) nil)
     (t (xa-air-opt-gvn-valel-mem-keep-p k valtbl))))
 
-;; Filter GVN state across a plain store in strictly O(1) for 7-slot states via pre-maintained projections:
+;; Filter GVN state across a plain store in strictly O(1) for 7/9-slot states via pre-maintained projections:
 ;; slot 5 (`valel-pm`) survives `val-el` stores and slot 6 (`nonmem-pm`) survives all plain stores (zero map folds).
-(def xa-air-opt-gvn-filter-store (av op args valtbl)
+(def xa-air-opt-gvn-filter-store-c (av op args oargs suid valtbl)
   (let* ((m (vec-ref av 0))
          (spm (xa-air-opt-gvn-av-safe av))
          (sm (vec-ref spm 0))
@@ -1225,20 +1246,65 @@
       ((and has-ve (not (eq ve 'legacy)))
        (let* ((hp (vec-ref av 4))
               (nm (vec-ref av 6))
-              (val-el-p (xa-air-opt-gvn-val-el-store-p op args valtbl)))
+              (val-el-p (xa-air-opt-gvn-val-el-store-c op args oargs suid valtbl)))
          (cond
            (val-el-p
-            (if (eq (vec-ref ve 0) m) av (vec (vec-ref ve 0) (vec-ref ve 1) (vec-ref ve 2) spm hp ve nm)))
+            (cond
+              ((eq (vec-ref ve 0) m) av)
+              ((fx> n 7)
+               (vec (vec-ref ve 0) (vec-ref ve 1) (vec-ref ve 2) spm hp ve nm (vec-ref av 8) (vec-ref av 8)))
+              (t
+               (vec (vec-ref ve 0) (vec-ref ve 1) (vec-ref ve 2) spm hp ve nm))))
            ((eq (vec-ref nm 0) m) av)
-           (t (vec (vec-ref nm 0) (vec-ref nm 1) (vec-ref nm 2) spm hp nm nm)))))
+           (t (if (fx> n 7) (vec (vec-ref nm 0) (vec-ref nm 1) (vec-ref nm 2) spm hp nm nm nm nm)
+                (vec (vec-ref nm 0) (vec-ref nm 1) (vec-ref nm 2) spm hp nm nm))))))
       (t
-       (let* ((val-el-p (xa-air-opt-gvn-val-el-store-p op args valtbl))
+       (let* ((val-el-p (xa-air-opt-gvn-val-el-store-c op args oargs suid valtbl))
               (pm (map-fold (lambda (acc k ent)
                               (if (and (not (null ent)) (not (has sm k)) (xa-air-opt-gvn-store-keep-key-p k val-el-p valtbl))
                                 (xa-air-opt-pmap-add acc k ent) acc))
                     spm m)))
          (if (fx= (vec-ref pm 2) ml) av
            (vec (vec-ref pm 0) (vec-ref pm 1) (vec-ref pm 2) spm (or (fx<= n 4) (vec-ref av 4)))))))))
+
+;; Public store-barrier filter (delegates to `xa-air-opt-gvn-filter-store-c` without substitution metadata).
+(def xa-air-opt-gvn-filter-store (av op args valtbl)
+  (xa-air-opt-gvn-filter-store-c av op args nil nil valtbl))
+
+;; Appends `(key -> ent)` to pmap `pm`, eliding log node allocation when `no-log` is true.
+(def- xa-air-opt-pmap-step-9 ((pm vec) (key str) ent no-log) -> vec
+  (if no-log (vec (put (vec-ref pm 0) key ent) nil (fx+ (vec-ref pm 2) 1)) (xa-air-opt-pmap-add pm key ent)))
+
+;; 9-slot GVN state insert maintaining `safe`, `valel`, `nonmem`, `vstore`, and `pvec3` projections in O(1).
+(def xa-air-opt-gvn-av-add-9 ((av vec) (key str) ent no-log valtbl) -> vec
+  (let* ((av0 (vec-ref av 0)) (nm (put av0 key ent)) (d1 (fx+ (vec-ref av 2) 1))
+         (nlog (if no-log nil (vec key nm (vec-ref av 1))))
+         ((s0 vec) (vec-ref av 3))
+         (b0 (if (fx> (len key) 0) (byte key 0) 0))
+         (is-ar (fx= b0 35)) (is-q (fx= b0 63))
+         (hp (or is-q (vec-ref av 4)))
+         (safe-p (cond (is-ar nil)
+                       (is-q (and (xa-air-opt-gvn-entry-safe-across-call-p ent) (not (xa-air-opt-gvn-key-mem-p key))))
+                       (t (xa-air-opt-gvn-safe-p key ent))))
+         (s0m (vec-ref s0 0)) (s-eq (and safe-p (eq s0m av0))) (fv0 (if s-eq (vec nm nlog d1) nil))
+         (ns (if safe-p (if s-eq fv0 (xa-air-opt-pmap-step-9 s0 key ent no-log)) s0))
+         (mem-p (and (not is-ar) (not safe-p) (xa-air-opt-gvn-key-mem-p key)))
+         (ve-p (or (not mem-p) (xa-air-opt-gvn-valel-mem-keep-p key valtbl)))
+         (vs-p (or (not mem-p) (xa-air-opt-gvn-store-keep-p key t valtbl)))
+         (vp-p (and ve-p vs-p))
+         (ve0 (vec-ref av 5)) (nm0 (vec-ref av 6)) (vs0 (vec-ref av 7)) (vp0 (vec-ref av 8))
+         (ve0m (vec-ref ve0 0)) (nm0m (vec-ref nm0 0)) (vs0m (vec-ref vs0 0)) (vp0m (vec-ref vp0 0))
+         (fv (cond ((not (null fv0)) fv0)
+                   ((or (and ve-p (eq ve0m av0)) (and (not mem-p) (eq nm0m av0))
+                        (and vs-p (eq vs0m av0)) (and vp-p (eq vp0m av0))) (vec nm nlog d1)) (t nil)))
+         (nve (cond ((not ve-p) ve0) ((eq ve0m av0) fv) ((and safe-p (eq ve0m s0m)) ns) (t (xa-air-opt-pmap-step-9 ve0 key ent no-log))))
+         (nnm (cond (mem-p nm0) ((eq nm0m av0) fv) ((eq nm0m ve0m) nve) ((and safe-p (eq nm0m s0m)) ns) (t (xa-air-opt-pmap-step-9 nm0 key ent no-log))))
+         (nvs (cond ((not vs-p) vs0) ((eq vs0m av0) fv) ((and (not mem-p) (eq vs0m nm0m)) nnm)
+                    ((and ve-p (eq vs0m ve0m)) nve) ((and safe-p (eq vs0m s0m)) ns) (t (xa-air-opt-pmap-step-9 vs0 key ent no-log))))
+         (nvp (cond ((not vp-p) vp0) ((eq vp0m av0) fv) ((and (not mem-p) (eq vp0m nm0m)) nnm)
+                    ((and vs-p (eq vp0m vs0m)) nvs) ((and ve-p (eq vp0m ve0m)) nve) ((and safe-p (eq vp0m s0m)) ns)
+                    (t (xa-air-opt-pmap-step-9 vp0 key ent no-log)))))
+    (vec nm nlog d1 ns hp nve nnm nvs nvp)))
 
 ;; Accumulate SSA variable uses only for candidate names in `want-m` (zero puts for non-candidates).
 (def- xa-air-brs-ucnt-ops (ops want-m (uses-m !map)) -> !map
@@ -2885,3 +2951,32 @@
         ((and (eq ta 'var) (eq tb 'imm-i) (or (equal eop "l.le") (equal eop "l.lt")) (let ((c (xa-air-v-op-arg1 b))) (and (xa-air-s3-fixnum-p c) (fx>= c 0) (fx<= c 1073741823)))) (cons (put span-m (cat "hi30|" (xa-air-v-op-arg1 a)) t) sub-m))
         ((and (eq ta 'imm-i) (eq tb 'var) (or (equal eop "l.ge") (equal eop "l.gt")) (let ((c (xa-air-v-op-arg1 a))) (and (xa-air-s3-fixnum-p c) (fx>= c 0) (fx<= c 1073741823)))) (cons (put span-m (cat "hi30|" (xa-air-v-op-arg1 b)) t) sub-m))
         (t (cons span-m sub-m))))))
+
+;; Record `ref:`/`lbv:`/`pv:` on `d0` from `ref-src` for `h.refine`, `l.copy`, or length-preserving `call.rt` mutators.
+(def xa-air-opt-dp-bind-ref-inst (d0 op args ref-src ptr-m valtbl)
+  (if (null ref-src) ptr-m
+    (let* ((raw (xa-air-opt-dp-ref-raw ref-src ptr-m))
+           (ir (if (and (stringp raw) (fx> (len raw) 96)) (xa-air-opt-dp-intern raw ptr-m valtbl) (cons raw ptr-m)))
+           (rm (car ir)) (p0 (xa-air-opt-dp-ref-put (cdr ir) d0 rm))
+           (src-x (if (and (vecp rm) (eq (vec-ref rm 0) ref-src)) rm ref-src))
+           (lb (if (or (equal op "h.refine") (equal op "l.copy")) (xa-air-opt-dp-tag-get p0 "lbv:" src-x) nil))
+           (p1 (if (null lb) p0 (xa-air-opt-dp-tag-put p0 "lbv:" d0 lb valtbl)))
+           (is-pv (or (and (equal op "call.rt") (xa-air-opt-dp-len-pres-rt-p (xa-air-v-callee-name args)))
+                      (xa-air-opt-dp-tag-has p1 "pv:" src-x) (and (not (eq rm src-x)) (xa-air-opt-dp-tag-has p1 "pv:" rm))
+                      (xa-air-dp-packed-vec-kind-p (if (vecp src-x) (vec-ref src-x 2) (xa-air-v-val-facts ref-src valtbl))))))
+      (if is-pv (xa-air-opt-dp-tag-put p1 "pv:" d0 t valtbl) p1))))
+
+;; Record `"s104:"` for `v` (`meta` vec or `str`) in invariant dom-prop `ptr-m` using disjoint `"@s104:"` keys for interned roots.
+(def xa-air-opt-dp-sub104-put (ptr-m v)
+  (cond
+    ((null v) ptr-m)
+    ((vecp v) (put ptr-m (cat "@s104:" (vec-ref v 1)) t))
+    ((fx<= (len v) 96) (put ptr-m (cat "s104:" v) t))
+    (t (let ((m (xa-air-opt-dp-lg-get (get ptr-m 'rid-lg) v)))
+         (if (vecp m) (put ptr-m (cat "@s104:" (vec-ref m 1)) t) (put ptr-m (cat "s104:" v) t))))))
+
+;; Marks SSA name `nm` live in `!map` `live`, routing `> 96` B names to integer `skey` buckets.
+(def xa-air-opt-dce-live-put ((live !map) nm) -> !map
+  (cond ((and (stringp nm) (fx> (len nm) 96)) (xa-air-opt-dce-live-put-lg live nm))
+        ((has live nm) live)
+        (t (put live nm 1))))

@@ -251,11 +251,20 @@
         (let ((c (aos-perf-insns-line (s/split-lines (at r 2))))) (cons (at r 1) (if (fx> c 0) c -1)))
         (cons "" -2)))))
 
-;; True when `aos-perf-exec` result `r` exited 0 and printed a positive integer (bare or quoted) on line 1.
+;; True when every byte of `s[i..e)` is an ASCII decimal digit (`0..9`).
+(def- aos-digits-p ((s str) (i i64) (e i64)) -> bool
+  (cond
+    ((fx>= i e) t)
+    ((and (fx>= (byte s i) 48) (fx<= (byte s i) 57)) (aos-digits-p s (fx+ i 1) e))
+    (t nil)))
+
+;; True when `aos-perf-exec` result `r` exited 0 and printed only a positive integer (bare or quoted) on line 1.
 (def- aos-fast-ok-p ((r (pair str i64))) -> bool
   (and (not (fx= (cdr r) -2))
-       (let* ((s (line1 (car r))) (i0 (if (and (fx> (len s) 0) (fx= (byte s 0) 34)) 1 0)))
-         (fx> (aos-parse-uint s i0 (len s) 0 nil) 0))))
+       (let* ((s (line1 (car r))) (n (len s))
+              (q (and (fx>= n 2) (fx= (byte s 0) 34) (fx= (byte s (fx- n 1)) 34)))
+              (i0 (if q 1 0)) (e (if q (fx- n 1) n)))
+         (and (fx> e i0) (aos-digits-p s i0 e) (fx> (aos-parse-uint s i0 e 0 nil) 0)))))
 
 ;; Verify sub-quadratic net instruction ratio when all 3 counters are live (`> 0`).
 (def- aos-ratio-live-ok ((base i64) (lo i64) (hi i64) (max10 i64)) -> bool
@@ -523,13 +532,1307 @@
                         (aos-ratio-live-ok base-st (cdr r3-lo) (cdr r3-hi) 60)))))
     (and ok-m2f ok-m2p ok-m3f ok-m3p ok-m4f ok-m4p)))
 
-;; Verify all Wave 11 Big-O & boundary guards (M1, R3-M2, R4-M1, M2, M3, M4, R3-M1, M5, R3-M3, R4-M2, M6).
+;; Append `n` AIR-L instructions into `!strbuf` `sb` (`cands` `l.add` with immediate stride `st`, rest `h.const` word 0)
+;; so `nz <= 1536` exercises the active dense interest table across `ni = 1365 -> 5461` (`m = 2048 -> 8192`).
+(def- aos-w11b-gvn-seq ((sb !strbuf) (i i64) (n i64) (cands i64) (st i64)) -> !strbuf
+  (if (fx>= i n)
+    sb
+    (let* ((s (str i))
+           ((sb1 !strbuf)
+            (if (fx< i cands)
+              (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! sb "\n    (= (v") s) " i64) (l.add x (i ") (str (fx* (fx+ i 1) st))) ")))")
+              (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! sb "\n    (= (u") s) " val) (h.const (i 0)))"))))
+      (aos-w11b-gvn-seq sb1 (fx+ i 1) n cands st))))
+
+;; Build a 3-block AIR-L function (`entry`, `b1`, `b2`) with `n` instructions (`cands` `l.add` with stride `st`, rest `h.const`).
+(def- aos-w11b-gvn-mod ((n i64) (cands i64) (st i64)) -> str
+  (let* (((sb0 !strbuf) (strbuf-push-str! (strbuf-new (fx+ (fx* n 48) 256))
+                          "(air-module w11b_gvn (func f ((x i64) (c b1)) -> (i64) (attrs)\n  (block entry ((x i64) (c b1))"))
+         ((sb1 !strbuf) (aos-w11b-gvn-seq sb0 0 n cands st))
+         ((sb2 !strbuf) (strbuf-push-str! sb1
+                          (cat "\n    (br c b1 b2))\n  (block b1 () (ret v" (str (fx- cands 1)) "))\n  (block b2 () (ret x))))\n"))))
+    (strbuf-to-str sb2)))
+
+;; Append `n` chained AIR-H decided-join diamonds into `!strbuf` `sb`, then `n` shared uses in `last` (O(N) `jt-use-decs`).
+(def- aos-w11b-airh-use-mod ((n i64)) -> str
+  (let* (((sb0 !strbuf) (strbuf-push-str! (strbuf-new (fx+ (fx* n 220) 256))
+                          "(air-module w11b_h2 (func f ((c b1) (z val)) -> (val) (attrs)\n  (block entry ((c b1) (z val)) (jump p0))"))
+         ((sb1 !strbuf) (aos-w11b-airh-diamonds sb0 0 n))
+         ((sb2 !strbuf) (strbuf-push-str! sb1 "\n  (block last ()"))
+         ((sb3 !strbuf) (aos-w11b-airh-uses sb2 0 n))
+         ((sb4 !strbuf) (strbuf-push-str! sb3 "\n    (ret z))\n  (block out () (ret z))))\n")))
+    (strbuf-to-str sb4)))
+
+;; Helper appending `n` AIR-H join diamonds `p_i -> a_i/b_i -> j_i` into `!strbuf` `sb`.
+(def- aos-w11b-airh-diamonds ((sb !strbuf) (i i64) (n i64)) -> !strbuf
+  (if (fx>= i n)
+    sb
+    (let* ((s (str i))
+           (nxt (if (fx< (fx+ i 1) n) (cat "p" (str (fx+ i 1))) "last"))
+           ((sb1 !strbuf) (strbuf-push-str! sb
+                            (cat "\n  (block p" s " () (br c a" s " b" s "))"
+                                 "\n  (block a" s " () (= (ka" s " val) (h.const nil)) (jump (j" s " ka" s ")))"
+                                 "\n  (block b" s " () (= (kb" s " val) (h.const t)) (jump (j" s " kb" s ")))"
+                                 "\n  (block j" s " ((v" s " val)) (= (x" s " b1) (h.null? v" s ")) (br x" s " " nxt " out))"))))
+      (aos-w11b-airh-diamonds sb1 (fx+ i 1) n))))
+
+;; Helper appending `n` uses of `v_0 .. v_{n-1}` into one shared trailing AIR-H block `last`.
+(def- aos-w11b-airh-uses ((sb !strbuf) (i i64) (n i64)) -> !strbuf
+  (if (fx>= i n)
+    sb
+    (let* ((s (str i))
+           ((sb1 !strbuf) (strbuf-push-str! sb (cat "\n    (= (k" s " b1) (h.eq v" s " z))"))))
+      (aos-w11b-airh-uses sb1 (fx+ i 1) n))))
+
+;; Run `xa-air-opt-h-mod-file` on AIR-H `txt` under `perf stat`, returning `(stdout . insns)`.
+(def- aos-w11b-run-airh ((perf str) (st str) (tmp str) (tag str) (txt str)) -> (pair str i64) (!io !fs-rw !exec !try)
+  (let* ((ip (cat tmp "/" tag ".air"))
+         (op (cat tmp "/" tag ".out"))
+         (_ (write-file ip txt)))
+    (aos-perf-exec perf (list st "--call" "xa-air-opt-h-mod-file" "--arg" ip "--arg" op))))
+
+;; Append `n` repeated `(= (d_i i64) (l.add x y))` instructions into `!strbuf` `sb` for the shrinking-join O(N) guard.
+(def- aos-w11b-shrink-seq ((sb !strbuf) (i i64) (n i64)) -> !strbuf
+  (if (fx>= i n) sb
+    (aos-w11b-shrink-seq
+      (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! sb "\n    (= (d") (str i)) " i64) (l.add x y))")
+      (fx+ i 1) n)))
+
+;; Build a 2-predecessor AIR-L shrinking join containing `n` duplicate `l.add x y` instructions (`n > 64` aborts filter).
+(def- aos-w11b-shrink-mod ((n i64)) -> str
+  (let* (((sb0 !strbuf) (strbuf-push-str! (strbuf-new (fx+ (fx* n 36) 320))
+                          (cat "(air-module w11b_sh (func f ((x i64) (y i64)) -> (i64) (attrs)\n"
+                               "  (block entry ((x i64) (y i64)) (= (k b1) (l.eq x (i 0))) (br k (j x) alt))\n"
+                               "  (block alt () (= (av i64) (l.sub y x)) (jump (j av)))\n"
+                               "  (block j ((v i64))")))
+         ((sb1 !strbuf) (aos-w11b-shrink-seq sb0 0 n))
+         ((sb2 !strbuf) (strbuf-push-str! sb1
+                          "\n    (= (q b1) (l.eq v (i 0))) (br q yes no))\n  (block yes () (ret x))\n  (block no () (ret y))))\n")))
+    (strbuf-to-str sb2)))
+
+;; Append `p` predecessors (`q0..q{p-1}`) into a `(p+1)`-predecessor AIR-L fan-in (`qlast` added by caller) guarding
+;; O(P) edge-query byte-hash budgeting on a 5- or 6-inst shrinking join referencing a `(16*p+2)`-char SSA name.
+(def- aos-w11b-longname-preds ((sb !strbuf) (i i64) (p i64)) -> !strbuf
+  (if (fx>= i p) sb
+    (let* ((s (str i)) (nxt (if (fx< (fx+ i 1) p) (cat "q" (str (fx+ i 1))) "qlast"))
+           ((sb1 !strbuf) (strbuf-push-str! sb (cat "\n  (block q" s " () (l.store (type i64) ptr (i 0) x) (br c (j x) " nxt "))"))))
+      (aos-w11b-longname-preds sb1 (fx+ i 1) p))))
+
+;; Build a long SSA name `"zz" + 'a'*n` in O(N) time for the Wave 11B growing-fan-in / growing-name O(N) guard.
+(def- aos-w11b-rep-a ((sb !strbuf) (n i64)) -> !strbuf
+  (if (fx<= n 0) sb
+    (let ((k (if (fx>= n 16) 16 n)))
+      (aos-w11b-rep-a (strbuf-push-str! sb (if (fx= k 16) "aaaaaaaaaaaaaaaa" (substring "aaaaaaaaaaaaaaaa" 0 k))) (fx- n k)))))
+
+;; Build a `(p+1)`-predecessor fan-in AIR-L module with a `(16*p+2)`-char SSA parameter used in operand (`cond-mode`
+;; nil, 6-inst join) or branch-condition (`cond-mode` t, 5-inst join) position inside a shrinking join.
+(def- aos-w11b-longname-mod ((p i64) (cond-mode bool)) -> str
+  (let* ((ln (strbuf-to-str (aos-w11b-rep-a (strbuf-push-str! (strbuf-new (fx+ (fxshl p 4) 16)) "zz") (fxshl p 4))))
+         (pty (if cond-mode "b1" "i64"))
+         (jbody (if cond-mode
+                  (cat "(= (s0 i64) (l.add x v)) (l.store (type i64) ptr (i 8) s0) (l.store (type i64) ptr (i 16) s0) "
+                       "(l.store (type i64) ptr (i 24) s0) (l.store (type i64) ptr (i 32) s0) (br " ln " yes no))")
+                  (cat "(= (s0 i64) (l.add " ln " v)) (l.store (type i64) ptr (i 8) s0) (l.store (type i64) ptr (i 16) s0) "
+                       "(l.store (type i64) ptr (i 24) s0) (l.store (type i64) ptr (i 32) s0) (= (q b1) (l.eq v (i 0))) (br q yes no))")))
+         ((sb0 !strbuf) (strbuf-push-str! (strbuf-new (fx+ (fx* p 96) (fx+ (fxshl p 5) 512)))
+                          (cat "(air-module w11b_ln (func f ((x i64) (ptr ptr) (c b1) (" ln " " pty ")) -> (i64) (attrs (effects write))\n"
+                               "  (block entry ((x i64) (ptr ptr) (c b1) (" ln " " pty ")) (jump q0))")))
+         ((sb1 !strbuf) (aos-w11b-longname-preds sb0 0 p))
+         ((sb2 !strbuf) (strbuf-push-str! sb1
+                          (cat "\n  (block qlast () (= (diff i64) (l.sub x (i 1))) (jump (j diff)))"
+                               "\n  (block j ((v i64)) " jbody
+                               "\n  (block yes () (ret x))\n  (block no () (ret (i 0)))))\n"))))
+    (strbuf-to-str sb2)))
+
+;; Append `p-1` switch arms `((i 0) p0) ...` for the Wave 11B parameterless bare-join O(N) guard.
+(def- aos-w11b-bare-arms ((sb !strbuf) (i i64) (n i64)) -> !strbuf
+  (if (fx>= i n) sb
+    (let ((s (str i)))
+      (aos-w11b-bare-arms (strbuf-push-str! sb (cat " ((i " s ") p" s ")")) (fx+ i 1) n))))
+
+;; Append `p` predecessor blocks `p0..p{p-1}` jumping to parameterless join `j` (`mixed` gives even preds `l.sub`).
+(def- aos-w11b-bare-preds ((sb !strbuf) (i i64) (p i64) (mixed bool)) -> !strbuf
+  (if (fx>= i p) sb
+    (let* ((s (str i))
+           (rhs (if (and mixed (fx= (fxand i 1) 0)) "(l.sub k (i 9))" (cat "(l.select c k (i " s "))"))))
+      (aos-w11b-bare-preds
+        (strbuf-push-str! sb (cat "\n  (block p" s " () (= (s" s " i64) " rhs ") (jump j))"))
+        (fx+ i 1) p mixed))))
+
+;; Build a `p`-predecessor switch fan-in into a parameterless join `j ()` comparing two `(16*p+2)`-char SSA names with
+;; shared prefix: `mode` 0 all-bare, 1 mixed bare/non-bare (`l.sub`), 2 common available `l.sub` from `entry` + `yes`.
+(def- aos-w11b-bare-mod ((p i64) (mode i64)) -> str
+  (let* ((pref (strbuf-to-str (aos-w11b-rep-a (strbuf-new (fx+ (fxshl p 4) 16)) (fx+ (fxshl p 4) 1))))
+         (lx (cat pref "x")) (ly (cat pref "y"))
+         (hdr (cat "((k i64) (c b1) (" lx " i64) (" ly " i64))"))
+         (epre (if (fx= mode 2) "(= (cf0 i64) (l.sub k (i 9))) " ""))
+         (ybody (if (fx= mode 2) "(= (cf1 i64) (l.sub k (i 9))) (= (zr i64) (l.add z cf1)) (ret zr)" "(ret z)"))
+         ((sb0 !strbuf) (strbuf-push-str! (strbuf-new (fx+ (fx* p 112) (fx+ (fxshl p 6) 512)))
+                          (cat "(air-module w11b_bare (func f " hdr " -> (i64) (attrs)\n  (block entry " hdr " " epre "(switch k")))
+         ((sb1 !strbuf) (aos-w11b-bare-arms sb0 0 (fx- p 1)))
+         ((sb2 !strbuf) (strbuf-push-str! sb1 (cat " (default p" (str (fx- p 1)) ")))")))
+         ((sb3 !strbuf) (aos-w11b-bare-preds sb2 0 p (fx= mode 1)))
+         ((sb4 !strbuf) (strbuf-push-str! sb3
+                          (cat "\n  (block j () (= (z i64) (l.add k (i 13))) (= (q b1) (l.eq " lx " " ly ")) (br q yes no))"
+                               "\n  (block yes () " ybody ")\n  (block no () (ret k))))\n"))))
+    (strbuf-to-str sb4)))
+
+;; Verify Wave 11B AIR-L GVN prepass parity (CSE, complement fold, genuine `'retry`, `l.tc.load` sandbox CSE, shrinking
+;; join 5->4, folded duplicate edges, native colliding names, mixed non-bare JT, `ni > 5461` fallback) and O(N) scaling
+;; (dense `1365->5461`, aligned `2^42`, shrink4 `1024->4096`, long-name `512->2048` op/cond/bare/mixed/common, AIR-H `256->1024`).
+(def- aos-w11b-check-gvn-guards ((perf str)) -> bool (!io !fs-rw !exec !try)
+  (let* ((st (tk/resolve-selftest-compiler))
+         (tmp (cat "/tmp/aos_w11b_" (str (sys-time-ns))))
+         (_mk (sh/mkdir-p tmp))
+         (base-r (aos-w11-run-airl perf st tmp "core-fast" "base"
+                   "(air-module b (func f ((p val)) -> (val) (attrs) (block entry ((p val)) (ret p))))"))
+         (base-st (cdr base-r))
+         (par-mod
+           (cat "(air-module w11b_par (func f ((x i64) (y i64)) -> (i64) (attrs)\n"
+                "  (block entry ((x i64) (y i64)) (= (s1 i64) (l.add x y)) (= (c1 b1) (l.eq x (i 0))) (br c1 bt bf))\n"
+                "  (block bt () (= (c2 b1) (l.ne x (i 0))) (= (s2 i64) (l.add x y)) (br c2 bbad (j s2)))\n"
+                "  (block bf () (jump (j s1))) (block j ((p i64)) (= (c3 b1) (l.eq x (i 0))) (br c3 b1 b2))\n"
+                "  (block b1 () (ret p)) (block b2 () (ret s1)) (block bbad () (ret y))))\n"))
+         (retry-mod
+           (cat "(air-module w11b_ret (func f ((x i64) (y i64) (p ptr) (c b1) (v val (tag 0))) -> (i64) (attrs (effects write))\n"
+                "  (block entry ((x i64) (y i64) (p ptr) (c b1) (v val (tag 0))) (br c p1 p2))\n"
+                "  (block p1 () (= (k1 i64) (l.add x (i 1))) (l.store (type i64) p (i 0) k1) (jump j))\n"
+                "  (block p2 () (l.store (type i64) p (i 8) y) (jump j))\n"
+                "  (block j () (= (u i64) (l.val.bits v)) (= (cj b1) (l.eq u (i 1))) (br cj t1 t2))\n"
+                "  (block t1 () (l.store (type i64) p (i 16) x) (ret x))\n"
+                "  (block t2 () (l.store (type i64) p (i 24) y) (ret y))))\n"))
+         (sb-mod
+           (cat "(air-module w11b_sb (func f ((x i64) (c b1)) -> (i64) (attrs (effects read))\n"
+                "  (block entry ((x i64) (c b1)) (= (s0 i64) (l.tc.load (type i64) (sym sandbox))) (= (v0 i64) (l.add s0 x)) (br c g b))\n"
+                "  (block g () (= (s1 i64) (l.tc.load (type i64) (sym sandbox))) (= (v1 i64) (l.add s1 x)) (ret v1))\n"
+                "  (block b () (ret v0))))\n"))
+         (shr-mod
+           (cat "(air-module w11b_shr (func f ((x i64) (y i64)) -> (i64) (attrs)\n"
+                "  (block entry ((x i64) (y i64)) (= (k b1) (l.eq x (i 0))) (br k (j x) alt))\n"
+                "  (block alt () (= (av i64) (l.sub y x)) (jump (j av)))\n"
+                "  (block j ((v i64)) (= (b0 i64) (l.add x y)) (= (b1 i64) (l.add x y)) (= (b2 i64) (l.add x y)) (= (b3 i64) (l.add x y)) (= (q b1) (l.eq v (i 0))) (br q yes no))\n"
+                "  (block yes () (ret x)) (block no () (ret y))))\n"))
+         (dup-mod
+           (cat "(air-module w11b_dup (func f ((x i64) (y i64)) -> (i64) (attrs)\n"
+                "  (block entry ((x i64) (y i64)) (= (c0 b1) (l.lt x (i 0))) (br c0 p0 p2))\n"
+                "  (block p0 () (= (cp b1) (l.ne y (i 3))) (br cp p1 no))\n"
+                "  (block p1 () (= (c1 b1) (l.ne y (i 3))) (br c1 (j x) (j y)))\n"
+                "  (block p2 () (jump (j y))) (block j ((v i64)) (= (q b1) (l.lt v (i 0))) (br q yes no))\n"
+                "  (block yes () (ret x)) (block no () (ret y))))\n"))
+         (c1-mod
+           (cat "(air-module w11b_c1 (func f ((x i64) (y i64) (z i64) (c b1)) -> (i64) (attrs)\n"
+                "  (block entry ((x i64) (y i64) (z i64) (c b1)) (= (n21434 i64) (l.add x y)) (= (c1 i64) (l.add n21434 z)) (= (n21502 i64) (l.sub x y)) (br c g b))\n"
+                "  (block g () (= (c2 i64) (l.add n21434 z)) (= (r i64) (l.add c2 n21502)) (ret r)) (block b () (ret c1))))\n"))
+         (c2-mod
+           (cat "(air-module w11b_c2 (func f ((n21434 i64) (y i64) (z i64) (c b1)) -> (i64) (attrs)\n"
+                "  (block entry ((n21434 i64) (y i64) (z i64) (c b1)) (= (c1 i64) (l.add n21434 z)) (= (n21502 i64) (l.sub y z)) (br c g b))\n"
+                "  (block g () (= (c2 i64) (l.add n21434 z)) (= (r i64) (l.add c2 n21502)) (ret r)) (block b () (ret c1))))\n"))
+         (mthr-mod
+           (cat "(air-module w11b_mthr (func f ((k i64) (x i64) (c b1)) -> (i64) (attrs)\n"
+                "  (block entry ((k i64) (x i64) (c b1)) (switch k ((i 0) p0) ((i 1) p1) (default p2)))\n"
+                "  (block p0 () (= (s0 i64) (l.sub k (i 9))) (jump j))\n"
+                "  (block p1 () (= (s1 i64) (l.select c k (i 1))) (jump j))\n"
+                "  (block p2 () (= (k2 b1) (l.eq x (i 0))) (br k2 j no))\n"
+                "  (block j () (= (z i64) (l.add k (i 13))) (= (q b1) (l.eq x (i 0))) (br q yes no))\n"
+                "  (block yes () (ret x)) (block no () (ret k))))\n"))
+         (par-r (aos-w11-run-airl perf st tmp "core" "par" par-mod))
+         (ret-r (aos-w11-run-airl perf st tmp "core" "ret" retry-mod))
+         (sb-r (aos-w11-run-airl perf st tmp "core" "sb" sb-mod))
+         (shr-r (aos-w11-run-airl perf st tmp "core" "shr" shr-mod))
+         (dup-r (aos-w11-run-airl perf st tmp "core" "dup" dup-mod))
+         (c1-r (aos-w11-run-airl perf st tmp "core" "c1" c1-mod))
+         (c2-r (aos-w11-run-airl perf st tmp "core" "c2" c2-mod))
+         (mthr-r (aos-w11-run-airl perf st tmp "core" "mthr" mthr-mod))
+         (g-lo (aos-w11-run-airl perf st tmp "core-fast" "g1365" (aos-w11b-gvn-mod 1365 1000 1)))
+         (g-hi (aos-w11-run-airl perf st tmp "core-fast" "g5461" (aos-w11b-gvn-mod 5461 1000 1)))
+         (a-lo (aos-w11-run-airl perf st tmp "core-fast" "a1365" (aos-w11b-gvn-mod 1365 1365 4398046511104)))
+         (a-hi (aos-w11-run-airl perf st tmp "core-fast" "a5461" (aos-w11b-gvn-mod 5461 5461 4398046511104)))
+         (s-lo (aos-w11-run-airl perf st tmp "core-fast" "s1024" (aos-w11b-shrink-mod 1024)))
+         (s-hi (aos-w11-run-airl perf st tmp "core-fast" "s4096" (aos-w11b-shrink-mod 4096)))
+         (l-lo (aos-w11-run-airl perf st tmp "core-fast" "l512" (aos-w11b-longname-mod 512 nil)))
+         (l-hi (aos-w11-run-airl perf st tmp "core-fast" "l2048" (aos-w11b-longname-mod 2048 nil)))
+         (lc-lo (aos-w11-run-airl perf st tmp "core-fast" "lc512" (aos-w11b-longname-mod 512 t)))
+         (lc-hi (aos-w11-run-airl perf st tmp "core-fast" "lc2048" (aos-w11b-longname-mod 2048 t)))
+         (b-lo (aos-w11-run-airl perf st tmp "core-fast" "b512" (aos-w11b-bare-mod 512 0)))
+         (b-hi (aos-w11-run-airl perf st tmp "core-fast" "b2048" (aos-w11b-bare-mod 2048 0)))
+         (bm-lo (aos-w11-run-airl perf st tmp "core-fast" "bm512" (aos-w11b-bare-mod 512 1)))
+         (bm-hi (aos-w11-run-airl perf st tmp "core-fast" "bm2048" (aos-w11b-bare-mod 2048 1)))
+         (bc-lo (aos-w11-run-airl perf st tmp "core-fast" "bc512" (aos-w11b-bare-mod 512 2)))
+         (bc-hi (aos-w11-run-airl perf st tmp "core-fast" "bc2048" (aos-w11b-bare-mod 2048 2)))
+         (g-ov (aos-w11-run-airl perf st tmp "core-fast" "g5600" (aos-w11b-gvn-mod 5600 1000 1)))
+         (h-lo (aos-w11b-run-airh perf st tmp "h256" (aos-w11b-airh-use-mod 256)))
+         (h-hi (aos-w11b-run-airh perf st tmp "h1024" (aos-w11b-airh-use-mod 1024)))
+         (_rm (sh/rm-rf tmp))
+         (ok-f (check-ok "Wave 11B GVN prepass functional (CSE, complement, retry, tc.load, shrink4, dup-edge, name-collision, mixed-JT, >5461)"
+                 (and (aos-fast-ok-p base-r) (not (fx= (cdr par-r) -2)) (not (fx= (cdr ret-r) -2))
+                      (not (fx= (cdr sb-r) -2)) (not (fx= (cdr shr-r) -2)) (not (fx= (cdr dup-r) -2))
+                      (not (fx= (cdr c1-r) -2)) (not (fx= (cdr c2-r) -2)) (not (fx= (cdr mthr-r) -2))
+                      (fx< (string-find (car par-r) "(= (s2 i64) (l.add" 0) 0)
+                      (fx< (string-find (car par-r) "(block bbad" 0) 0)
+                      (fx>= (string-find (car ret-r) "(jump j)" 0) 0)
+                      (fx>= (string-find (car ret-r) "(jump t2)" 0) 0)
+                      (fx< (string-find (car sb-r) "(= (v1 i64) (l.add" 0) 0)
+                      (fx>= (string-find (car shr-r) "(br k yes alt)" 0) 0)
+                      (fx>= (string-find (car dup-r) "(br cp yes no)" 0) 0)
+                      (fx< (string-find (car c1-r) "(= (c2 i64) (l.add" 0) 0)
+                      (fx< (string-find (car c2-r) "(= (c2 i64) (l.add" 0) 0)
+                      (fx>= (string-find (car mthr-r) "(br k2 yes no)" 0) 0)
+                      (aos-fast-ok-p g-lo) (aos-fast-ok-p g-hi) (aos-fast-ok-p a-lo) (aos-fast-ok-p a-hi)
+                      (aos-fast-ok-p s-lo) (aos-fast-ok-p s-hi) (aos-fast-ok-p l-lo) (aos-fast-ok-p l-hi)
+                      (aos-fast-ok-p lc-lo) (aos-fast-ok-p lc-hi) (aos-fast-ok-p b-lo) (aos-fast-ok-p b-hi)
+                      (aos-fast-ok-p bm-lo) (aos-fast-ok-p bm-hi) (aos-fast-ok-p bc-lo) (aos-fast-ok-p bc-hi)
+                      (aos-fast-ok-p g-ov)
+                      (not (fx= (cdr h-lo) -2)) (not (fx= (cdr h-hi) -2)))))
+         (ok-p (aos-check-perf-guard "Wave 11B O(N) scaling (dense 1365->5461, aligned 2^42, shrink4 1024->4096, long-name 512->2048 op/cond/bare/mixed/common, AIR-H 256->1024)"
+                 (fx> (len perf) 0)
+                 (and (aos-w11b-pair-ok base-st (cdr g-lo) (cdr g-hi) 65)
+                      (aos-w11b-pair-ok base-st (cdr a-lo) (cdr a-hi) 65)
+                      (aos-w11b-pair-ok base-st (cdr s-lo) (cdr s-hi) 65)
+                      (aos-w11b-pair-ok base-st (cdr l-lo) (cdr l-hi) 65)
+                      (aos-w11b-pair-ok base-st (cdr lc-lo) (cdr lc-hi) 65)
+                      (aos-w11b-pair-ok base-st (cdr b-lo) (cdr b-hi) 65)
+                      (aos-w11b-pair-ok base-st (cdr bm-lo) (cdr bm-hi) 65)
+                      (aos-w11b-pair-ok base-st (cdr bc-lo) (cdr bc-hi) 65)
+                      (aos-w11b-pair-ok base-st (cdr h-lo) (cdr h-hi) 70)))))
+    (and ok-f ok-p)))
+
+;; Count non-overlapping occurrences of `sub` inside `s` starting at byte offset `pos`.
+(def- aos-w11b-count-sub ((s str) (sub str) (pos i64) (acc i64)) -> i64
+  (let ((i (string-find s sub pos)))
+    (if (fx< i 0) acc (aos-w11b-count-sub s sub (fx+ i (len sub)) (fx+ acc 1)))))
+
+;; Run `xa-air-opt-w11-bigo-text` with `ALIEN_GC_STATS=1` (and `perf stat` when non-empty) returning `#(ok insns alloc)`.
+(def- aos-w11b-run-both ((perf str) (st str) (tmp str) (tag str) (txt str)) -> vec (!io !fs-rw !exec !try)
+  (let* ((p (cat tmp "/" tag ".air")) (_w (write-file p txt))
+         (cmd (if (fx> (len perf) 0)
+                (list "env" "ALIEN_GC_STATS=1" perf "stat" "-x," "-e" "instructions:u" "--" st "--call" "xa-air-opt-w11-bigo-text" "--arg" "core-fast" "--file-arg" p)
+                (list "env" "ALIEN_GC_STATS=1" st "--call" "xa-air-opt-w11-bigo-text" "--arg" "core-fast" "--file-arg" p)))
+         (r (sh/exec-cmd cmd "")) (rc (at r 0)) (err (at r 2))
+         (ap (string-find err "ALLOC_BYTES=" 0))
+         (al (if (or (not (= rc 0)) (fx< ap 0)) -1 (aos-parse-uint err (fx+ ap 12) (len err) 0 nil)))
+         (ins (cond ((not (= rc 0)) -2) ((fx= (len perf) 0) -1) (t (aos-perf-insns-line (s/split-lines err))))))
+    (vec (aos-fast-ok-p (cons (at r 1) ins)) ins al (line1 (at r 1)))))
+
+;; Build Astra M1 / Opus L1 boundary fixture: `nlen`-byte join-local `L` substituted to short GVN rep `u` (with optional
+;; 120-byte `'flk` entry fact `extra-flk`), where `p0` must thread to `(br q0 yes no)`.
+(def- aos-w11b-r8-shrink-mod ((nlen i64) (extra-flk bool)) -> str
+  (let* ((lnm (strbuf-to-str (strbuf-push-str! (aos-w11b-rep-a (strbuf-new (fx+ nlen 8)) (fx- nlen 1)) "z")))
+         (bnm (strbuf-to-str (aos-w11b-rep-a (strbuf-push-str! (strbuf-new 128) "b") 119)))
+         (ps (cat "(k i64) (x i64) (y i64) (p ptr) (c i64)" (if extra-flk (cat " (" bnm " i64)") "")))
+         (ext (if extra-flk (cat "(= (z0 i64) (l.add " bnm " k)) ") ""))
+         (exu (if extra-flk "(= (z1 i64) (l.add z0 k)) " "")))
+    (cat "(air-module w11b_r8_sh (func f (" ps ") -> (i64) (attrs (effects write))\n"
+         "  (block entry (" ps ") " ext "(switch c ((i 0) p0) ((i 1) p1) ((i 2) p2) (default p3)))\n"
+         "  (block p0 () (= (u i64) (l.add k x)) (= (q0 b1) (l.eq u (i 42))) (br q0 (j x) no))\n"
+         "  (block p1 () (l.store (type i64) p (i 0) x) (jump (j y)))\n"
+         "  (block p2 () (l.store (type i64) p (i 8) y) (jump (j k)))\n"
+         "  (block p3 () (l.store (type i64) p (i 16) k) (jump (j x)))\n"
+         "  (block j ((v i64)) (= (" lnm " i64) (l.add k v)) (= (q b1) (l.eq " lnm " (i 42))) (br q yes no))\n"
+         "  (block yes () " exu "(ret (i 1)))\n  (block no () (ret (i 0)))))\n")))
+
+;; Append `n` single-fact predecessors `p0..p{n-1}` jumping to `j` for the Opus M1 shallow-`z` + deep-`g` guard.
+(def- aos-w11b-r8-opus-preds ((sb !strbuf) (i i64) (n i64)) -> !strbuf
+  (if (fx>= i n) sb
+    (let ((s (str i)))
+      (aos-w11b-r8-opus-preds (strbuf-push-str! sb (cat "\n  (block p" s " () (= (f" s " i64) (l.sub k (i " s "))) (jump j))")) (fx+ i 1) n))))
+
+;; Build Opus R7 M1 fixture: shallow pred `z` plus `n` preds under `g` (`n` live short facts) with a 130-char param.
+(def- aos-w11b-r8-opus-m1-mod ((n i64)) -> str
+  (let* ((xnm (strbuf-to-str (aos-w11b-rep-a (strbuf-push-str! (strbuf-new 140) "x") 129)))
+         (ps (cat "(" xnm " i64) (y i64) (k i64) (u b1) (sw i64)"))
+         ((sb0 !strbuf) (strbuf-push-str! (strbuf-new (fx+ (fx* n 160) 1024))
+                          (cat "(air-module w11b_om1 (func f (" ps ") -> (i64) (attrs)\n"
+                               "  (block entry (" ps ") (= (e0 i64) (l.add y (i 99999))) (br u z g))\n"
+                               "  (block z () (= (z0 i64) (l.sub k (i 99999))) (jump j))\n  (block g () ")))
+         ((sb1 !strbuf) (aos-w11b-cd-defs sb0 0 n "d"))
+         ((sb2 !strbuf) (aos-w11b-bare-arms (strbuf-push-str! sb1 "(switch sw") 0 (fx- n 1)))
+         ((sb3 !strbuf) (aos-w11b-r8-opus-preds (strbuf-push-str! sb2 (cat " (default p" (str (fx- n 1)) ")))")) 0 n))
+         ((sb4 !strbuf) (strbuf-push-str! sb3 (cat "\n  (block j () (= (w i64) (l.add " xnm " (i 13))) (= (q b1) (l.eq " xnm " (i 0))) (br q t1 t2))\n  (block t1 () ")))
+         ((sb5 !strbuf) (aos-w11b-cd-defs sb4 0 n "u")))
+    (strbuf-to-str (strbuf-push-str! sb5 (cat "(= (w2 i64) (l.add " xnm " (i 13))) (ret w2))\n  (block t2 () (ret w))))\n")))))
+
+;; Append `c` 3-pred stages passing `y` on 2 edges for Astra R7 M2 (`C * D` dynamic long-key hit).
+(def- aos-w11b-r8-m2-stages ((sb !strbuf) (j i64) (c i64) (xnm str)) -> !strbuf
+  (if (fx>= j c) sb
+    (let* ((s (str j)) (nxt (if (fx< (fx+ j 1) c) (cat "s" (str (fx+ j 1))) "fin"))
+           ((sb1 !strbuf) (strbuf-push-str! sb
+                            (cat "\n  (block s" s " () (switch k ((i 0) a" s ") ((i 1) b" s ") (default c" s ")))"
+                                 "\n  (block a" s " () (jump (j" s " y)))"
+                                 "\n  (block b" s " () (jump (j" s " y)))"
+                                 "\n  (block c" s " () (jump (j" s " k)))"
+                                 "\n  (block j" s " ((v" s " i64)) (= (w" s " i64) (l.sub " xnm " v" s ")) (= (q" s " b1) (l.eq w" s " (i " s "))) (br q" s " " nxt " no))"))))
+      (aos-w11b-r8-m2-stages sb1 (fx+ j 1) c xnm))))
+
+;; Build Astra R7 M2 fixture: `c` wide joins across `d` entry facts with a live dynamic long-key hit `(l.sub X y)`.
+(def- aos-w11b-r8-m2-mod ((c i64) (d i64)) -> str
+  (let* ((xnm (strbuf-to-str (aos-w11b-rep-a (strbuf-push-str! (strbuf-new 140) "x") 129)))
+         (hdr (cat "((" xnm " i64) (y i64) (k i64))"))
+         ((sb0 !strbuf) (strbuf-push-str! (strbuf-new (fx+ (fx* c 380) (fx* d 80)))
+                          (cat "(air-module w11b_r8_m2 (func f " hdr " -> (i64) (attrs)\n  (block entry " hdr " (= (lx0 i64) (l.sub " xnm " y)) ")))
+         ((sb1 !strbuf) (aos-w11b-cd-defs sb0 0 d "d"))
+         ((sb2 !strbuf) (aos-w11b-r8-m2-stages (strbuf-push-str! sb1 "(jump s0))") 0 c xnm))
+         ((sb3 !strbuf) (aos-w11b-cd-defs (strbuf-push-str! sb2 "\n  (block fin () ") 0 d "r")))
+    (strbuf-to-str (strbuf-push-str! sb3 (cat "(= (lx1 i64) (l.sub " xnm " y)) (ret lx1))\n  (block no () (ret (i 0)))))\n")))))
+
+;; Append `p` predecessors for Astra R7 M3 (repeated positive dynamic long-key hit, `p-1` edges passing `(i 7)`).
+(def- aos-w11b-r8-m3-preds ((sb !strbuf) (i i64) (p i64)) -> !strbuf
+  (if (fx>= i p) sb
+    (let ((s (str i)) (v (if (fx< i (fx- p 1)) "7" "8")))
+      (aos-w11b-r8-m3-preds (strbuf-push-str! sb (cat "\n  (block p" s " () (= (d" s " i64) (l.sub k (i " s "))) (jump (j (i " v "))))")) (fx+ i 1) p))))
+
+;; Build Astra R7 M3 fixture: `p` predecessors with `64*p + 2`-byte param `X` repeatedly hitting `(l.eq X (i 7))`.
+(def- aos-w11b-r8-m3-mod ((p i64)) -> str
+  (let* ((nl (fx+ (fxshl p 6) 1))
+         (xnm (strbuf-to-str (aos-w11b-rep-a (strbuf-push-str! (strbuf-new (fx+ nl 8)) "x") nl)))
+         (ps (cat "(" xnm " i64) (k i64) (sw i64)"))
+         ((sb0 !strbuf) (strbuf-push-str! (strbuf-new (fx+ (fx* p 96) (fx+ (fxshl nl 2) 512)))
+                          (cat "(air-module w11b_r8_m3 (func f (" ps ") -> (i64) (attrs)\n"
+                               "  (block entry (" ps ") (= (q0 b1) (l.eq " xnm " (i 7))) (br q0 swb no))\n  (block swb () (switch sw")))
+         ((sb1 !strbuf) (aos-w11b-bare-arms sb0 0 (fx- p 1)))
+         ((sb2 !strbuf) (aos-w11b-r8-m3-preds (strbuf-push-str! sb1 (cat " (default p" (str (fx- p 1)) ")))")) 0 p)))
+    (strbuf-to-str (strbuf-push-str! sb2 (cat "\n  (block j ((v i64)) (= (q b1) (l.eq " xnm " v)) (br q yes no))\n"
+                                              "  (block yes () (= (q2 b1) (l.eq " xnm " (i 7))) (ret (i 1)))\n  (block no () (ret (i 0)))))\n")))))
+
+;; Append switch arms `((i k) pk)` for `k` stepping by 2 (`i, i+2, ... < limit`) for Astra R7 M4 forked subtrees.
+(def- aos-w11b-r8-m4-arms ((sb !strbuf) (i i64) (lim i64)) -> !strbuf
+  (if (fx>= i lim) sb
+    (let ((s (str i)))
+      (aos-w11b-r8-m4-arms (strbuf-push-str! sb (cat " ((i " s ") p" s ")")) (fx+ i 2) lim))))
+
+;; Append `p` 4-delta predecessors for Astra R7 M4 forked sibling subtrees (`p0` proves `(l.eq lx ly)`).
+(def- aos-w11b-r8-m4-preds ((sb !strbuf) (i i64) (p i64) (lx str) (ly str)) -> !strbuf
+  (if (fx>= i p) sb
+    (let* ((s (str i)) (k0 (str (fx* i 4))) (k1 (str (fx+ (fx* i 4) 1))) (k2 (str (fx+ (fx* i 4) 2))) (k3 (str (fx+ (fx* i 4) 3)))
+           (dls (cat "(= (dl" s "_0 i64) (l.sub k (i " k0 "))) (= (dl" s "_1 i64) (l.sub k (i " k1 "))) "
+                     "(= (dl" s "_2 i64) (l.sub k (i " k2 "))) (= (dl" s "_3 i64) (l.sub k (i " k3 "))) "))
+           (line (if (fx= i 0)
+                   (cat "\n  (block p0 () (= (q0 b1) (l.eq " lx " " ly ")) " dls "(br q0 j no))")
+                   (cat "\n  (block p" s " () " dls "(jump j))"))))
+      (aos-w11b-r8-m4-preds (strbuf-push-str! sb line) (fx+ i 1) p lx ly))))
+
+;; Build Astra R7 M4 fixture: two sibling dispatch subtrees `left`/`right`, 4 local deltas/pred, `64*p + 2`-byte names.
+(def- aos-w11b-r8-m4-mod ((p i64)) -> str
+  (let* ((nl (fx+ (fxshl p 6) 1))
+         (pref (strbuf-to-str (aos-w11b-rep-a (strbuf-new (fx+ nl 16)) nl)))
+         (lx (cat pref "x")) (ly (cat pref "y"))
+         (ps (cat "(" lx " i64) (" ly " i64) (k i64) (c b1) (sw i64)"))
+         ((sb0 !strbuf) (strbuf-push-str! (strbuf-new (fx+ (fx* p 240) (fx+ (fxshl nl 3) 1024)))
+                          (cat "(air-module w11b_r8_m4 (func f (" ps ") -> (i64) (attrs)\n"
+                               "  (block entry (" ps ") (br c left right))\n  (block left () (= (xxl i64) (l.sub k (i 20001))) (switch sw")))
+         ((sb1 !strbuf) (aos-w11b-r8-m4-arms sb0 0 (fx- p 2)))
+         ((sb2 !strbuf) (strbuf-push-str! sb1 (cat " (default p" (str (fx- p 2)) ")))\n  (block right () (= (xxr i64) (l.sub k (i 20002))) (switch sw")))
+         ((sb3 !strbuf) (aos-w11b-r8-m4-arms sb2 1 (fx- p 1)))
+         ((sb4 !strbuf) (aos-w11b-r8-m4-preds (strbuf-push-str! sb3 (cat " (default p" (str (fx- p 1)) ")))")) 0 p lx ly)))
+    (strbuf-to-str (strbuf-push-str! sb4 (cat "\n  (block j () (= (q b1) (l.eq " lx " " ly ")) (br q yes no))\n"
+                                              "  (block yes () (= (q2 b1) (l.eq " lx " " ly ")) (ret (i 1)))\n  (block no () (ret (i 0)))))\n")))))
+
+;; Build a 95/96/97-byte predicate-key boundary fixture (`nlen` 87/88/89 -> keylen 95/96/97, qkeylen 96/97/98) with a
+;; populated ancestor cache at `disp` and 4 live predecessors that must all thread to `no`.
+(def- aos-w11b-m2-mod ((nlen i64)) -> str
+  (let* ((nm (strbuf-to-str (aos-w11b-rep-a (strbuf-push-str! (strbuf-new (fx+ nlen 8)) "v") (fx- nlen 1))))
+         (ny (strbuf-to-str (aos-w11b-rep-a (strbuf-push-str! (strbuf-new 120) "w") 109))))
+    (cat "(air-module w11b_m2 (func f ((k i64) (p ptr) (" nm " i64) (" ny " i64)) -> (i64) (attrs (effects write))\n"
+         "  (block entry ((k i64) (p ptr) (" nm " i64) (" ny " i64)) (= (u0 i64) (l.add k " ny ")) (= (c0 b1) (l.eq " nm " (i 0))) (br c0 disp dead))\n"
+         "  (block disp () (switch k ((i 0) p0) ((i 1) p1) ((i 2) p2) (default p3)))\n"
+         "  (block p0 () (= (s0 i64) (l.sub k (i 9))) (l.store (type i64) p (i 0) s0) (jump j))\n"
+         "  (block p1 () (= (s1 i64) (l.sub k (i 9))) (l.store (type i64) p (i 8) s1) (jump j))\n"
+         "  (block p2 () (= (s2 i64) (l.sub k (i 9))) (l.store (type i64) p (i 16) s2) (jump j))\n"
+         "  (block p3 () (= (s3 i64) (l.sub k (i 9))) (l.store (type i64) p (i 24) s3) (jump j))\n"
+         "  (block j () (= (z i64) (l.add k " ny ")) (= (q b1) (l.ne " nm " (i 0))) (br q yes no))\n"
+         "  (block yes () (= (u1 i64) (l.add k " ny ")) (= (yr i64) (l.add z u1)) (ret yr))\n"
+         "  (block no () (ret k))\n  (block dead () (l.store (type i64) p (i 32) k) (jump j))))\n")))
+
+;; Append `d` short `l.add y (i k)` defs with prefix `pfx` for the Opus M1 `C * D` guard.
+(def- aos-w11b-cd-defs ((sb !strbuf) (i i64) (d i64) (pfx str)) -> !strbuf
+  (if (fx>= i d) sb
+    (let ((s (str i)) (k (str (fx+ i 1))))
+      (aos-w11b-cd-defs (strbuf-push-str! sb (cat "(= (" pfx s " i64) (l.add y (i " k "))) ")) (fx+ i 1) d pfx))))
+
+;; Append `c` 3-pred switch stages referencing 130-char param `xnm` for the Opus M1 `C * D` guard.
+(def- aos-w11b-cd-stages ((sb !strbuf) (j i64) (c i64) (xnm str)) -> !strbuf
+  (if (fx>= j c) sb
+    (let* ((s (str j)) (nxt (if (fx< (fx+ j 1) c) (cat "s" (str (fx+ j 1))) "fin"))
+           (k1 (str (fx+ (fx* j 3) 1))) (k2 (str (fx+ (fx* j 3) 2))) (k3 (str (fx+ (fx* j 3) 3)))
+           ((sb1 !strbuf) (strbuf-push-str! sb
+                            (cat "\n  (block s" s " () (switch k ((i 0) a" s ") ((i 1) b" s ") (default g" s ")))"
+                                 "\n  (block a" s " () (= (qa" s " i64) (l.mul y (i " k1 "))) (jump (j" s " qa" s ")))"
+                                 "\n  (block b" s " () (= (qb" s " i64) (l.mul y (i " k2 "))) (jump (j" s " qb" s ")))"
+                                 "\n  (block g" s " () (= (qg" s " i64) (l.mul y (i " k3 "))) (jump (j" s " qg" s ")))"
+                                 "\n  (block j" s " ((v" s " i64)) (= (w" s " i64) (l.sub " xnm " v" s ")) (= (t" s " b1) (l.eq v" s " (i 0))) (br t" s " " nxt " out))"))))
+      (aos-w11b-cd-stages sb1 (fx+ j 1) c xnm))))
+
+;; Build `c` wide joins across `d` live entry facts with a 130-char param (guards O(C + D), zero per-join `map-fold`).
+(def- aos-w11b-opus-m1-mod ((c i64) (d i64)) -> str
+  (let* ((xnm (strbuf-to-str (aos-w11b-rep-a (strbuf-push-str! (strbuf-new 140) "x") 129)))
+         (hdr (cat "((k i64) (y i64) (" xnm " i64))"))
+         ((sb0 !strbuf) (strbuf-push-str! (strbuf-new (fx+ (fx* c 420) (fx* d 80)))
+                          (cat "(air-module w11b_cd (func f " hdr " -> (i64) (attrs)\n  (block entry " hdr " ")))
+         ((sb1 !strbuf) (aos-w11b-cd-defs sb0 0 d "d"))
+         ((sb2 !strbuf) (strbuf-push-str! sb1 "(jump s0))"))
+         ((sb3 !strbuf) (aos-w11b-cd-stages sb2 0 c xnm))
+         ((sb4 !strbuf) (strbuf-push-str! sb3 "\n  (block fin () "))
+         ((sb5 !strbuf) (aos-w11b-cd-defs sb4 0 d "r"))
+         ((sb6 !strbuf) (strbuf-push-str! sb5 "(ret r0))\n  (block out () (ret y))))\n")))
+    (strbuf-to-str sb6)))
+
+;; Append `p` predecessors for Round 7 M1-A/B/C/D scaling fixtures (`kind` 0=m1a, 1=m1b, 2=m1c-10delta, 3=m1d).
+(def- aos-w11b-r7-preds ((sb !strbuf) (i i64) (p i64) (kind i64)) -> !strbuf
+  (if (fx>= i p) sb
+    (let* ((s (str i)) (ab (if (fx= (fxand i 1) 0) "a" "b"))
+           (line (cond
+                   ((or (fx= kind 0) (fx= kind 3)) (cat "\n  (block p" s " () (= (s" s " i64) (l.select c k (i " s "))) (jump (j s" s ")))"))
+                   ((fx= kind 1) (cat "\n  (block p" s " () (= (u" s " i64) (l.val.bits " ab ")) (jump (j " ab ")))"))
+                   (t (cat "\n  (block p" s " () "
+                           "(= (d" s "_0 i64) (l.sub k (i 1))) (= (d" s "_1 i64) (l.sub k (i 2))) (= (d" s "_2 i64) (l.sub k (i 3))) "
+                           "(= (d" s "_3 i64) (l.sub k (i 4))) (= (d" s "_4 i64) (l.sub k (i 5))) (= (d" s "_5 i64) (l.sub k (i 6))) "
+                           "(= (d" s "_6 i64) (l.sub k (i 7))) (= (d" s "_7 i64) (l.sub k (i 8))) (= (d" s "_8 i64) (l.sub k (i 9))) "
+                           "(= (d" s "_9 i64) (l.sub k (i 10))) (jump j))")))))
+      (aos-w11b-r7-preds (strbuf-push-str! sb line) (fx+ i 1) p kind))))
+
+;; Build Round 7 M1-A/B/C/D fixtures (`kind` 0=long local, 1=ext GVN hit, 2=10-key delta LCA, 3=param+unrelated long).
+(def- aos-w11b-r7-mod ((p i64) (kind i64)) -> str
+  (let* ((nl (fx+ (fxshl p 4) 1))
+         (pref (strbuf-to-str (aos-w11b-rep-a (strbuf-new (fx+ nl 16)) nl)))
+         (lx (cat pref "x")) (ly (cat pref "y"))
+         (hdr (cond ((fx= kind 0) "((k i64) (c b1))")
+                    ((fx= kind 1) (cat "((k i64) (a val (tag 0)) (b val (tag 0)) (" lx " i64) (" ly " i64))"))
+                    (t (cat "((k i64) (c b1) (" lx " i64) (" ly " i64))"))))
+         (epre (cond ((fx= kind 2) (cat "(= (e0 i64) (l.add k (i 10))) (= (e1 i64) (l.add k (i 11))) (= (e2 i64) (l.add k (i 12))) "
+                                        "(= (e3 i64) (l.add k (i 13))) (= (e4 i64) (l.add k (i 14))) (= (e5 i64) (l.add k (i 15))) "
+                                        "(= (e6 i64) (l.add k (i 16))) (= (e7 i64) (l.add k (i 17))) (= (e8 i64) (l.add k (i 18))) "
+                                        "(= (e9 i64) (l.add k (i 19))) (= (e10 i64) (l.add k (i 20))) (= (e11 i64) (l.add k (i 21))) "))
+                     ((fx= kind 3) (cat "(= (u0 i64) (l.sub " ly " (i 7))) ")) (t "")))
+         ((sb0 !strbuf) (strbuf-push-str! (strbuf-new (fx+ (fx* p 420) (fx+ (fxshl nl 2) 1024)))
+                          (cat "(air-module w11b_r7 (func f " hdr " -> (i64) (attrs)\n  (block entry " hdr " " epre "(switch k")))
+         ((sb1 !strbuf) (aos-w11b-bare-arms sb0 0 (fx- p 1)))
+         ((sb2 !strbuf) (strbuf-push-str! sb1 (cat " (default p" (str (fx- p 1)) ")))")))
+         ((sb3 !strbuf) (if (fx= kind 2)
+                          (aos-w11b-r7-preds (strbuf-push-str! sb2 (cat "\n  (block p0 () (= (q0 b1) (l.eq " lx " " ly ")) (br q0 j no))")) 1 p 2)
+                          (aos-w11b-r7-preds sb2 0 p kind)))
+         (tail (cond ((fx= kind 0) (cat "\n  (block j ((v i64)) (= (" lx " i64) (l.add k v)) (= (q b1) (l.eq " lx " (i 42))) (br q yes no))\n  (block yes () (ret " lx "))\n  (block no () (ret (i 0)))))\n"))
+                     ((fx= kind 1) (cat "\n  (block j ((v val)) (= (z i64) (l.val.bits v)) (= (q b1) (l.eq " lx " " ly ")) (br q yes no))\n  (block yes () (ret z))\n  (block no () (ret k))))\n"))
+                     ((fx= kind 2) (cat "\n  (block j () (= (z i64) (l.add k (i 13))) (= (q b1) (l.eq " lx " " ly ")) (br q yes no))"
+                                        "\n  (block yes () (= (ye0 i64) (l.add k (i 10))) (= (ye1 i64) (l.add k (i 11))) (= (ye2 i64) (l.add k (i 12))) "
+                                        "(= (ye3 i64) (l.add k (i 13))) (= (ye4 i64) (l.add k (i 14))) (= (ye5 i64) (l.add k (i 15))) "
+                                        "(= (ye6 i64) (l.add k (i 16))) (= (ye7 i64) (l.add k (i 17))) (= (ye8 i64) (l.add k (i 18))) "
+                                        "(= (ye9 i64) (l.add k (i 19))) (= (ye10 i64) (l.add k (i 20))) (= (ye11 i64) (l.add k (i 21))) (ret k))\n  (block no () (ret k))))\n"))
+                     (t (cat "\n  (block j ((v i64)) (= (q b1) (l.eq " lx " v)) (br q yes no))\n  (block yes () (= (u1 i64) (l.sub " ly " (i 7))) (ret u1))\n  (block no () (ret k))))\n")))))
+    (strbuf-to-str (strbuf-push-str! sb3 tail))))
+
+;; Append `l` nested `if` levels each with a 3-pred join referencing 130-char param `xnm` (Opus R8 M1 guard).
+(def- aos-w11b-r9-nest-lvls ((sb !strbuf) (i i64) (l i64) (xnm str)) -> !strbuf
+  (if (fx>= i l) sb
+    (let* ((s (str i)) (nxt (if (fx< (fx+ i 1) l) (cat "b" (str (fx+ i 1))) "o1"))
+           (k1 (str (fx+ (fx* i 3) 1))) (k2 (str (fx+ (fx* i 3) 2))) (k3 (str (fx+ (fx* i 3) 3)))
+           ((sb1 !strbuf) (strbuf-push-str! sb
+                            (cat "\n  (block b" s " () (= (c" s " b1) (l.eq k (i " (str (fx+ i 100)) "))) (br c" s " s" s " " nxt "))"
+                                 "\n  (block s" s " () (switch k ((i 0) pa" s ") ((i 1) pb" s ") (default pc" s ")))"
+                                 "\n  (block pa" s " () (= (ma" s " i64) (l.mul y (i " k1 "))) (jump j" s "))"
+                                 "\n  (block pb" s " () (= (mb" s " i64) (l.mul y (i " k2 "))) (jump j" s "))"
+                                 "\n  (block pc" s " () (= (mc" s " i64) (l.mul y (i " k3 "))) (jump j" s "))"
+                                 "\n  (block j" s " () (= (w" s " i64) (l.sub " xnm " (i 5))) (= (t" s " b1) (l.eq " xnm " (i 0))) (br t" s " o1 o2))"))))
+      (aos-w11b-r9-nest-lvls sb1 (fx+ i 1) l xnm))))
+
+;; Append `l` matching `l.mul` uses in `o1` so Opus R8 M1 predecessor facts stay live.
+(def- aos-w11b-r9-nest-uses ((sb !strbuf) (i i64) (l i64)) -> !strbuf
+  (if (fx>= i l) sb
+    (aos-w11b-r9-nest-uses (strbuf-push-str! sb (cat "(= (ua" (str i) " i64) (l.mul y (i " (str (fx+ (fx* i 3) 1)) "))) ")) (fx+ i 1) l)))
+
+;; Build Opus R8 M1 nested-`if` fixture (`l` levels, 130-char param `X`) guarding total `blk-get` climb budget.
+(def- aos-w11b-r9-nest-mod ((l i64)) -> str
+  (let* ((xnm (strbuf-to-str (aos-w11b-rep-a (strbuf-push-str! (strbuf-new 140) "x") 129)))
+         (ps (cat "(" xnm " i64) (y i64) (k i64)"))
+         ((sb0 !strbuf) (strbuf-push-str! (strbuf-new (fx+ (fx* l 560) 1024))
+                          (cat "(air-module w11b_r9_nest (func f (" ps ") -> (i64) (attrs)\n  (block entry (" ps ") (= (z0 i64) (l.sub " xnm " (i 5))) (jump b0))")))
+         ((sb1 !strbuf) (aos-w11b-r9-nest-lvls sb0 0 l xnm))
+         ((sb2 !strbuf) (aos-w11b-r9-nest-uses (strbuf-push-str! sb1 "\n  (block o1 () ") 0 l)))
+    (strbuf-to-str (strbuf-push-str! sb2 (cat "(= (z1 i64) (l.sub " xnm " (i 5))) (ret z1))\n  (block o2 () (= (q2 b1) (l.eq " xnm " (i 0))) (ret k))))\n")))))
+
+;; Append `p` predecessors passing `v1` on `p-1` edges and `v2` on the last for Round 9 `l.fma` / `longrep` guards.
+(def- aos-w11b-r9-var-preds ((sb !strbuf) (i i64) (p i64) (v1 str) (v2 str)) -> !strbuf
+  (if (fx>= i p) sb
+    (let ((s (str i)) (v (if (fx< i (fx- p 1)) v1 v2)))
+      (aos-w11b-r9-var-preds (strbuf-push-str! sb (cat "\n  (block p" s " () (= (d" s " i64) (l.sub k (i " s "))) (jump (j " v ")))")) (fx+ i 1) p v1 v2))))
+
+;; Build Astra R8 M1 live-result ternary `l.fma` fixture (`p` preds, `64*p + 2`-byte param `X`).
+(def- aos-w11b-r9-fma-mod ((p i64)) -> str
+  (let* ((nl (fx+ (fxshl p 6) 1))
+         (xnm (strbuf-to-str (aos-w11b-rep-a (strbuf-push-str! (strbuf-new (fx+ nl 8)) "x") nl)))
+         (ps (cat "(" xnm " f64) (y f64) (z f64) (k i64) (sw i64)"))
+         ((sb0 !strbuf) (strbuf-push-str! (strbuf-new (fx+ (fx* p 96) (fx+ (fxshl nl 2) 512)))
+                          (cat "(air-module w11b_r9_fma (func f (" ps ") -> (f64) (attrs)\n  (block entry (" ps ") (= (f0 f64) (l.fma " xnm " y z)) (switch sw")))
+         ((sb1 !strbuf) (aos-w11b-bare-arms sb0 0 (fx- p 1)))
+         ((sb2 !strbuf) (aos-w11b-r9-var-preds (strbuf-push-str! sb1 (cat " (default p" (str (fx- p 1)) ")))")) 0 p "y" "z")))
+    (strbuf-to-str (strbuf-push-str! sb2 (cat "\n  (block j ((v f64)) (= (w f64) (l.fma " xnm " v z)) (= (q b1) (l.eq k (i 7))) (br q yes no))\n  (block yes () (ret w))\n  (block no () (ret f0))))\n")))))
+
+;; Build Astra R8 M2 long substituted GVN representative fixture (`p` preds, `64*p + 2`-byte rep `X = l.add k y`).
+(def- aos-w11b-r9-longrep-mod ((p i64)) -> str
+  (let* ((nl (fx+ (fxshl p 6) 1))
+         (xnm (strbuf-to-str (aos-w11b-rep-a (strbuf-push-str! (strbuf-new (fx+ nl 8)) "x") nl)))
+         (ps "(k i64) (y i64) (sw i64)")
+         ((sb0 !strbuf) (strbuf-push-str! (strbuf-new (fx+ (fx* p 96) (fx+ (fxshl nl 2) 512)))
+                          (cat "(air-module w11b_r9_lr (func f (" ps ") -> (i64) (attrs)\n"
+                               "  (block entry (" ps ") (= (" xnm " i64) (l.add k y)) (= (q0 b1) (l.eq " xnm " (i 42))) (br q0 swb no))\n  (block swb () (switch sw")))
+         ((sb1 !strbuf) (aos-w11b-bare-arms sb0 0 (fx- p 1)))
+         ((sb2 !strbuf) (aos-w11b-r9-var-preds (strbuf-push-str! sb1 (cat " (default p" (str (fx- p 1)) ")))")) 0 p "y" "k")))
+    (strbuf-to-str (strbuf-push-str! sb2 "\n  (block j ((v i64)) (= (w i64) (l.add k v)) (= (q b1) (l.eq w (i 42))) (br q yes no))\n  (block yes () (= (u1 i64) (l.add k y)) (ret u1))\n  (block no () (ret (i 0)))))\n"))))
+
+;; Build Astra R8 M3 reconvergent 2-predecessor-leaf fixture (`d0`/`d1` both switch to all `p` leaves, `64*p + 2` B `X`).
+(def- aos-w11b-r9-reconv-mod ((p i64)) -> str
+  (let* ((nl (fx+ (fxshl p 6) 1))
+         (xnm (strbuf-to-str (aos-w11b-rep-a (strbuf-push-str! (strbuf-new (fx+ nl 8)) "x") nl)))
+         (ps (cat "(" xnm " i64) (k i64) (c b1) (sw0 i64) (sw1 i64)"))
+         ((sb0 !strbuf) (strbuf-push-str! (strbuf-new (fx+ (fx* p 140) (fx+ (fxshl nl 2) 640)))
+                          (cat "(air-module w11b_r9_rc (func f (" ps ") -> (i64) (attrs)\n"
+                               "  (block entry (" ps ") (= (q0 b1) (l.eq " xnm " (i 7))) (br q0 fork no))\n  (block fork () (br c d0 d1))\n"
+                               "  (block d0 () (= (s0 i64) (l.sub k (i 9001))) (switch sw0")))
+         ((sb1 !strbuf) (aos-w11b-bare-arms sb0 0 (fx- p 1)))
+         ((sb2 !strbuf) (strbuf-push-str! sb1 (cat " (default p" (str (fx- p 1)) ")))\n  (block d1 () (= (s1 i64) (l.sub k (i 9002))) (switch sw1")))
+         ((sb3 !strbuf) (aos-w11b-bare-arms sb2 0 (fx- p 1)))
+         ((sb4 !strbuf) (aos-w11b-r8-m3-preds (strbuf-push-str! sb3 (cat " (default p" (str (fx- p 1)) ")))")) 0 p)))
+    (strbuf-to-str (strbuf-push-str! sb4 (cat "\n  (block j ((v i64)) (= (q b1) (l.eq " xnm " v)) (br q yes no))\n"
+                                              "  (block yes () (= (q2 b1) (l.eq " xnm " (i 7))) (ret (i 1)))\n  (block no () (ret (i 0)))))\n")))))
+
+;; Run `xa-air-opt-h-mod-file` with `ALIEN_GC_STATS=1` (and `perf stat` when non-empty), returning `#(ok insns alloc)`.
+(def- aos-w11b-run-airh-both ((perf str) (st str) (tmp str) (tag str) (txt str)) -> vec (!io !fs-rw !exec !try)
+  (let* ((ip (cat tmp "/" tag ".air")) (op (cat tmp "/" tag ".out")) (_w (write-file ip txt))
+         (cmd (if (fx> (len perf) 0)
+                (list "env" "ALIEN_GC_STATS=1" perf "stat" "-x," "-e" "instructions:u" "--" st "--call" "xa-air-opt-h-mod-file" "--arg" ip "--arg" op)
+                (list "env" "ALIEN_GC_STATS=1" st "--call" "xa-air-opt-h-mod-file" "--arg" ip "--arg" op)))
+         (r (sh/exec-cmd cmd "")) (rc (at r 0)) (err (at r 2))
+         (ap (string-find err "ALLOC_BYTES=" 0))
+         (al (if (or (not (= rc 0)) (fx< ap 0)) -1 (aos-parse-uint err (fx+ ap 12) (len err) 0 nil)))
+         (ins (cond ((not (= rc 0)) -2) ((fx= (len perf) 0) -1) (t (aos-perf-insns-line (s/split-lines err))))))
+    (vec (= rc 0) ins al)))
+
+;; Append `p` AIR-H distinct fixnum-const predecessors jumping to `(j d_i)` for Astra R9 M1 guard.
+(def- aos-w11b-r10-airh-preds ((sb !strbuf) (i i64) (p i64)) -> !strbuf
+  (if (fx>= i p) sb
+    (let ((s (str i)))
+      (aos-w11b-r10-airh-preds (strbuf-push-str! sb (cat "\n  (block p" s " () (= (d" s " val) (h.const (i " s ")) (facts fix)) (jump (j d" s ")))")) (fx+ i 1) p))))
+
+;; Build Astra R9 M1 AIR-H fixture (`p` distinct `h.fx.lt X d_i` edges, `|X| = 8*p + 1`) guarding composable AIR-H `key-fp`.
+(def- aos-w11b-r10-airh-fxlt-mod ((p i64)) -> str
+  (let* ((nl (fxshl p 3))
+         (xnm (strbuf-to-str (aos-w11b-rep-a (strbuf-push-str! (strbuf-new (fx+ nl 8)) "x") nl)))
+         (ps (cat "(" xnm " val (fix)) (z val (fix)) (sw i64)"))
+         ((sb0 !strbuf) (strbuf-push-str! (strbuf-new (fx+ (fx* p 110) (fx+ (fxshl nl 2) 512)))
+                          (cat "(air-module w11b_r10_hf (func f (" ps ") -> (val) (attrs (effects trap))\n"
+                               "  (block entry (" ps ") (= (q0 b1) (h.fx.lt " xnm " z)) (br q0 swb no))\n  (block swb () (switch sw")))
+         ((sb1 !strbuf) (aos-w11b-bare-arms sb0 0 (fx- p 1)))
+         ((sb2 !strbuf) (aos-w11b-r10-airh-preds (strbuf-push-str! sb1 (cat " (default p" (str (fx- p 1)) ")))")) 0 p)))
+    (strbuf-to-str (strbuf-push-str! sb2 (cat "\n  (block j ((v val (fix))) (= (q b1) (h.fx.lt " xnm " v)) (br q yes no))\n"
+                                              "  (block yes () (= (q2 b1) (h.fx.lt " xnm " z)) (ret " xnm "))\n  (block no () (ret z))))\n")))))
+
+;; Append `p` predecessors with 32 distinct `> 96` B `pargs` followed by `p - 33` `y` edges for Astra R9 M2 guard.
+(def- aos-w11b-r10-sat-preds ((sb !strbuf) (i i64) (p i64) (pad str)) -> !strbuf
+  (if (fx>= i p) sb
+    (let* ((s (str i))
+           (line (if (fx< i 32)
+                   (cat "\n  (block p" s " () (= (d" s "_" pad " i64) (l.sub k (i " s "))) (jump (j d" s "_" pad ")))")
+                   (cat "\n  (block p" s " () (= (d" s " i64) (l.sub k (i " s "))) (jump (j " (if (fx< i (fx- p 1)) "y" "k") ")))"))))
+      (aos-w11b-r10-sat-preds (strbuf-push-str! sb line) (fx+ i 1) p pad))))
+
+;; Build Astra R9 M2 `hpc` admission-starvation fixture (32 long `pargs` then `p - 33` hits on `64*p + 2` B rep `X`).
+(def- aos-w11b-r10-sat-mod ((p i64)) -> str
+  (let* ((nl (fx+ (fxshl p 6) 1))
+         (xnm (strbuf-to-str (aos-w11b-rep-a (strbuf-push-str! (strbuf-new (fx+ nl 8)) "x") nl)))
+         (pad (strbuf-to-str (aos-w11b-rep-a (strbuf-new 104) 100)))
+         (ps "(k i64) (y i64) (sw i64)")
+         ((sb0 !strbuf) (strbuf-push-str! (strbuf-new (fx+ (fx* p 110) (fx+ (fxshl nl 2) 4096)))
+                          (cat "(air-module w11b_r10_sat (func f (" ps ") -> (i64) (attrs)\n"
+                               "  (block entry (" ps ") (= (" xnm " i64) (l.add k y)) (= (q0 b1) (l.eq " xnm " (i 42))) (br q0 swb no))\n  (block swb () (switch sw")))
+         ((sb1 !strbuf) (aos-w11b-bare-arms sb0 0 (fx- p 1)))
+         ((sb2 !strbuf) (aos-w11b-r10-sat-preds (strbuf-push-str! sb1 (cat " (default p" (str (fx- p 1)) ")))")) 0 p pad)))
+    (strbuf-to-str (strbuf-push-str! sb2 "\n  (block j ((v i64)) (= (w i64) (l.add k v)) (= (q b1) (l.eq w (i 42))) (br q yes no))\n  (block yes () (= (u1 i64) (l.add k y)) (ret u1))\n  (block no () (ret (i 0)))))\n"))))
+
+;; Append switch arms `((i k) pfx<k>)` for `k = i..lim-1` with prefix `pfx`.
+(def- aos-w11b-r10-pfx-arms ((sb !strbuf) (i i64) (lim i64) (pfx str)) -> !strbuf
+  (if (fx>= i lim) sb
+    (let ((s (str i))) (aos-w11b-r10-pfx-arms (strbuf-push-str! sb (cat " ((i " s ") " pfx s ")")) (fx+ i 1) lim pfx))))
+
+;; Append `n` hub-predecessor blocks `h0..h{n-1}` jumping to `hub` (placed physically AFTER `hub`).
+(def- aos-w11b-r10-hub-preds ((sb !strbuf) (i i64) (n i64)) -> !strbuf
+  (if (fx>= i n) sb
+    (let ((s (str i)))
+      (aos-w11b-r10-hub-preds (strbuf-push-str! sb (cat "\n  (block h" s " () (= (hs" s " i64) (l.select c k (i " s "))) (jump hub))")) (fx+ i 1) n))))
+
+;; Append `n` 3-pred join stages under `hub` referencing 130-char param `xnm` for Opus M2 / Astra M3 guard.
+(def- aos-w11b-r10-hub-stages ((sb !strbuf) (i i64) (n i64) (xnm str)) -> !strbuf
+  (if (fx>= i n) sb
+    (let* ((s (str i)) (k1 (str (fx+ (fx* i 3) 1))) (k2 (str (fx+ (fx* i 3) 2))) (k3 (str (fx+ (fx* i 3) 3)))
+           ((sb1 !strbuf) (strbuf-push-str! sb
+                            (cat "\n  (block s" s " () (switch k ((i 0) a" s ") ((i 1) b" s ") (default g" s ")))"
+                                 "\n  (block a" s " () (= (ma" s " i64) (l.mul y (i " k1 "))) (jump j" s "))"
+                                 "\n  (block b" s " () (= (mb" s " i64) (l.mul y (i " k2 "))) (jump j" s "))"
+                                 "\n  (block g" s " () (= (mg" s " i64) (l.mul y (i " k3 "))) (jump j" s "))"
+                                 "\n  (block j" s " () (= (w" s " i64) (l.sub " xnm " (i 5))) (= (t" s " b1) (l.eq " xnm " (i 0))) (br t" s " o1 o2))"))))
+      (aos-w11b-r10-hub-stages sb1 (fx+ i 1) n xnm))))
+
+;; Build Opus R9 M2 / Astra R9 M3 reverse-ordered `hub` fixture (`hub` listed physically before its `2n` predecessors).
+(def- aos-w11b-r10-revhub-mod ((n i64)) -> str
+  (let* ((xnm (strbuf-to-str (aos-w11b-rep-a (strbuf-push-str! (strbuf-new 140) "x") 129)))
+         (ps (cat "(" xnm " i64) (y i64) (k i64) (c b1) (sw1 i64) (sw2 i64)"))
+         (n2 (fxshl n 1))
+         ((sb0 !strbuf) (strbuf-push-str! (strbuf-new (fx+ (fx* n 720) 1024))
+                          (cat "(air-module w11b_r10_hub (func f (" ps ") -> (i64) (attrs)\n  (block entry (" ps ") (= (z0 i64) (l.sub " xnm " (i 5))) (switch sw1")))
+         ((sb1 !strbuf) (aos-w11b-r10-pfx-arms sb0 0 (fx- n2 1) "h"))
+         ((sb2 !strbuf) (strbuf-push-str! sb1 (cat " (default h" (str (fx- n2 1)) ")))\n  (block hub () (switch sw2")))
+         ((sb3 !strbuf) (aos-w11b-r10-pfx-arms sb2 0 (fx- n 1) "s"))
+         ((sb4 !strbuf) (aos-w11b-r10-hub-preds (strbuf-push-str! sb3 (cat " (default s" (str (fx- n 1)) ")))")) 0 n2))
+         ((sb5 !strbuf) (aos-w11b-r10-hub-stages sb4 0 n xnm))
+         ((sb6 !strbuf) (aos-w11b-r9-nest-uses (strbuf-push-str! sb5 "\n  (block o1 () ") 0 n)))
+    (strbuf-to-str (strbuf-push-str! sb6 (cat "(= (z1 i64) (l.sub " xnm " (i 5))) (ret z1))\n  (block o2 () (= (q2 b1) (l.eq " xnm " (i 0))) (ret k))))\n")))))
+
+;; Append `n` independent entry-switch arms `ep0..ep{n-1}`, each defining a distinct > 96 B `(l.add k y)` rep.
+(def- aos-w11b-r11-same-arms ((sb !strbuf) (i i64) (n i64) (pad str)) -> !strbuf
+  (if (fx>= i n) sb
+    (let ((s (str i)))
+      (aos-w11b-r11-same-arms (strbuf-push-str! sb (cat "\n  (block ep" s " () (= (ep" s "_" pad " i64) (l.add k y)) (jump (j y)))")) (fx+ i 1) n pad))))
+
+;; Build Astra R10 M1 fixture: 16 distinct > 96 B reps of the SAME expression `(l.add k y)` before `64*p + 2` B rep `X`.
+(def- aos-w11b-r11-same16-mod ((p i64)) -> str
+  (let* ((nl (fx+ (fxshl p 6) 1))
+         (xnm (strbuf-to-str (aos-w11b-rep-a (strbuf-push-str! (strbuf-new (fx+ nl 8)) "x") nl)))
+         (pad (strbuf-to-str (aos-w11b-rep-a (strbuf-new 104) 100)))
+         (ps "(k i64) (y i64) (esw i64) (sw i64)")
+         ((sb0 !strbuf) (strbuf-push-str! (strbuf-new (fx+ (fx* p 110) (fx+ (fxshl nl 2) 4096)))
+                          (cat "(air-module w11b_r11_s16 (func f (" ps ") -> (i64) (attrs)\n  (block entry (" ps ") (switch esw")))
+         ((sb1 !strbuf) (aos-w11b-r10-pfx-arms sb0 0 16 "ep"))
+         ((sb2 !strbuf) (aos-w11b-r11-same-arms (strbuf-push-str! sb1 " (default main)))") 0 16 pad))
+         ((sb3 !strbuf) (strbuf-push-str! sb2 (cat "\n  (block main () (= (" xnm " i64) (l.add k y)) (= (q0 b1) (l.eq " xnm " (i 42))) (br q0 swb no))\n  (block swb () (switch sw")))
+         ((sb4 !strbuf) (aos-w11b-bare-arms sb3 0 (fx- p 1)))
+         ((sb5 !strbuf) (aos-w11b-r9-var-preds (strbuf-push-str! sb4 (cat " (default p" (str (fx- p 1)) ")))")) 0 p "y" "k")))
+    (strbuf-to-str (strbuf-push-str! sb5 "\n  (block j ((v i64)) (= (w i64) (l.add k v)) (= (q b1) (l.eq w (i 42))) (br q yes no))\n  (block yes () (= (u1 i64) (l.add k y)) (ret u1))\n  (block no () (ret (i 0)))))\n"))))
+
+;; Append `n` branch-chain blocks `t<side>_0..t<side>_{n-1}` exiting on `c0` to `ret<side>` for Astra R10 M2 guard.
+(def- aos-w11b-r11-chain ((sb !strbuf) (i i64) (n i64) (side str)) -> !strbuf
+  (if (fx>= i n) sb
+    (let ((s (str i)))
+      (aos-w11b-r11-chain (strbuf-push-str! sb (cat " (br c0 t" side "_" s " ret" side "))\n  (block t" side "_" s " ()")) (fx+ i 1) n side))))
+
+;; Build Astra R10 M2 two-chain reconvergence fixture (`d0`/`d1` each followed by `p` `br c0` blocks before its switch).
+(def- aos-w11b-r11-chain2-mod ((p i64)) -> str
+  (let* ((nl (fx+ (fxshl p 6) 1))
+         (xnm (strbuf-to-str (aos-w11b-rep-a (strbuf-push-str! (strbuf-new (fx+ nl 8)) "x") nl)))
+         (ps (cat "(" xnm " i64) (k i64) (c b1) (c0 b1) (sw0 i64) (sw1 i64)"))
+         ((sb0 !strbuf) (strbuf-push-str! (strbuf-new (fx+ (fx* p 260) (fx+ (fxshl nl 2) 1024)))
+                          (cat "(air-module w11b_r11_c2 (func f (" ps ") -> (i64) (attrs)\n"
+                               "  (block entry (" ps ") (= (q0 b1) (l.eq " xnm " (i 7))) (br q0 fork no))\n  (block fork () (br c d0 d1))\n"
+                               "  (block d0 () (= (s0 i64) (l.sub k (i 9001)))")))
+         ((sb1 !strbuf) (aos-w11b-r11-chain sb0 0 p "0"))
+         ((sb2 !strbuf) (aos-w11b-bare-arms (strbuf-push-str! sb1 " (switch sw0") 0 (fx- p 1)))
+         ((sb3 !strbuf) (strbuf-push-str! sb2 (cat " (default p" (str (fx- p 1)) ")))\n  (block ret0 () (ret s0))\n  (block d1 () (= (s1 i64) (l.sub k (i 9002)))")))
+         ((sb4 !strbuf) (aos-w11b-r11-chain sb3 0 p "1"))
+         ((sb5 !strbuf) (aos-w11b-bare-arms (strbuf-push-str! sb4 " (switch sw1") 0 (fx- p 1)))
+         ((sb6 !strbuf) (aos-w11b-r8-m3-preds (strbuf-push-str! sb5 (cat " (default p" (str (fx- p 1)) ")))\n  (block ret1 () (ret s1))")) 0 p)))
+    (strbuf-to-str (strbuf-push-str! sb6 (cat "\n  (block j ((v i64)) (= (q b1) (l.eq " xnm " v)) (br q yes no))\n"
+                                              "  (block yes () (= (q2 b1) (l.eq " xnm " (i 7))) (ret (i 1)))\n  (block no () (ret (i 0)))))\n")))))
+
+;; Build Astra R11 M1 witness: `64*p + 2` B `X = (l.add k y)`, `short = (l.add k y)` substituted to `X` on `p-1` edge args.
+(def- aos-w11b-r12-alias-mod ((p i64)) -> str
+  (let* ((nl (fx+ (fxshl p 6) 1))
+         (xnm (strbuf-to-str (aos-w11b-rep-a (strbuf-push-str! (strbuf-new (fx+ nl 8)) "x") nl)))
+         (ps "(k i64) (y i64) (sw i64)")
+         ((sb0 !strbuf) (strbuf-push-str! (strbuf-new (fx+ (fx* p 100) (fx+ (fxshl nl 2) 1024)))
+                          (cat "(air-module w11b_r12_al (func f (" ps ") -> (i64) (attrs)\n"
+                               "  (block entry (" ps ") (= (" xnm " i64) (l.add k y)) (= (short i64) (l.add k y)) (= (q0 b1) (l.eq " xnm " (i 7))) (br q0 swb no))\n"
+                               "  (block swb () (switch sw")))
+         ((sb1 !strbuf) (aos-w11b-bare-arms sb0 0 (fx- p 1)))
+         ((sb2 !strbuf) (aos-w11b-r9-var-preds (strbuf-push-str! sb1 (cat " (default p" (str (fx- p 1)) ")))")) 0 p "short" "k")))
+    (strbuf-to-str (strbuf-push-str! sb2 (cat "\n  (block j ((v i64)) (= (q b1) (l.eq v (i 7))) (br q yes no))\n"
+                                              "  (block yes () (= (q2 b1) (l.eq " xnm " (i 7))) (ret (i 1)))\n  (block no () (ret (i 0)))))\n")))))
+
+;; Append `p` predecessors each running `(l.store (type i64) ptr (i 0) k)` before jumping to `j` for Astra R11 M2 guard.
+(def- aos-w11b-r12-storebar-preds ((sb !strbuf) (i i64) (p i64)) -> !strbuf
+  (if (fx>= i p) sb
+    (let ((s (str i)) (v (if (fx< (fx+ i 1) p) "7" "9")))
+      (aos-w11b-r12-storebar-preds
+        (strbuf-push-str! sb (cat "\n  (block p" s " () (= (d" s " i64) (l.sub k (i " s "))) (l.store (type i64) ptr (i 0) k) (jump (j (i " v "))))"))
+        (fx+ i 1) p))))
+
+;; Build Astra R11 M2 witness: `val0 = l.load buf 3` in `entry` + `l.store ptr 0 k` in every pred (store-filtered `av` log).
+(def- aos-w11b-r12-storebar-mod ((p i64)) -> str
+  (let* ((nl (fx+ (fxshl p 6) 1))
+         (xnm (strbuf-to-str (aos-w11b-rep-a (strbuf-push-str! (strbuf-new (fx+ nl 8)) "x") nl)))
+         (ps (cat "(" xnm " i64) (k i64) (sw i64) (buf val) (ptr ptr)"))
+         ((sb0 !strbuf) (strbuf-push-str! (strbuf-new (fx+ (fx* p 140) (fx+ (fxshl nl 2) 1024)))
+                          (cat "(air-module w11b_r12_sb (func f (" ps ") -> (i64) (attrs (effects read write))\n"
+                               "  (block entry (" ps ") (= (val0 i64) (l.load (type i64) buf (i 3))) (= (q0 b1) (l.eq " xnm " (i 7))) (br q0 swb no))\n"
+                               "  (block swb () (switch sw")))
+         ((sb1 !strbuf) (aos-w11b-bare-arms sb0 0 (fx- p 1)))
+         ((sb2 !strbuf) (aos-w11b-r12-storebar-preds (strbuf-push-str! sb1 (cat " (default p" (str (fx- p 1)) ")))")) 0 p)))
+    (strbuf-to-str (strbuf-push-str! sb2 (cat "\n  (block j ((v i64)) (= (q b1) (l.eq " xnm " v)) (br q yes no))\n"
+                                              "  (block yes () (= (q2 b1) (l.eq " xnm " (i 7))) (ret (i 1)))\n"
+                                              "  (block no () (l.store (type i64) ptr (i 8) val0) (ret (i 0)))))\n")))))
+
+;; Append `n` repeated fragments `(funcall f i)` to `!strbuf` `sb` (Wave 11B R13 fixture builder helper).
+(def- aos-w11b-r13-emit ((sb !strbuf) (i i64) (n i64) f) -> !strbuf
+  (if (fx>= i n) sb (aos-w11b-r13-emit (strbuf-push-str! sb (funcall f i)) (fx+ i 1) n f)))
+
+;; Build Astra R12 M2 (`many`) or M4 (`uses`) witness: one `64*n+2` B rep + short alias + `n` aliases/uses.
+(def- aos-w11b-r13-straight-mod ((many bool) (n i64)) -> str
+  (let* ((nl (fx+ (fxshl n 6) 1))
+         (xnm (strbuf-to-str (aos-w11b-rep-a (strbuf-push-str! (strbuf-new (fx+ nl 8)) "x") nl)))
+         (ps "(k i64) (y i64) (sw i64)")
+         ((sb0 !strbuf) (strbuf-push-str! (strbuf-new (fx+ (fx* n 48) (fx+ nl 256)))
+                          (cat "(air-module w11b_r13_st (func f (" ps ") -> (i64) (attrs)\n"
+                               "  (block entry (" ps ") (= (" xnm " i64) (l.add k y)) (= (short i64) (l.add k y))")))
+         ((sb1 !strbuf) (aos-w11b-r13-emit sb0 0 n
+                          (lambda ((i i64))
+                            (cat " (= (a" (str i) " i64) " (if many "(l.add k y)" (cat "(l.sub short (i " (str i) "))")) ")")))))
+    (strbuf-to-str (strbuf-push-str! sb1 (cat " (ret a" (str (fx- n 1)) "))))\n")))))
+
+;; Build Astra R12 M1 wide-arity substituted edge witness (`hi=nil` AIR-L `wide`, `hi=t` AIR-H `hwide`).
+(def- aos-w11b-r13-wide-mod ((hi bool) (n i64)) -> str
+  (let* ((xnm (strbuf-to-str (aos-w11b-rep-a (strbuf-push-str! (strbuf-new 104) "x") 96)))
+         (ty (if hi "val" "i64")) (expr (if hi "(h.car k)" "(l.add k y)"))
+         (vs (strbuf-to-str (aos-w11b-r13-emit (strbuf-new (fx* n 14)) 0 n (lambda ((i i64)) (cat (if (fx= i 0) "" " ") "(v" (str i) " " ty ")")))))
+         (as (strbuf-to-str (aos-w11b-r13-emit (strbuf-new (fx* n 7)) 0 n (lambda ((_i i64)) " short"))))
+         (bs (strbuf-to-str (aos-w11b-r13-emit (strbuf-new (fx* n 3)) 0 n (lambda ((_i i64)) " k"))))
+         (ps (if hi "(k val) (sw i64)" "(k i64) (y i64) (sw i64)"))
+         (hdr (if hi (cat "(air-module w11b_r13_hw (func f (" ps ") -> (val) (attrs (effects read trap))")
+                (cat "(air-module w11b_r13_wd (func f (" ps ") -> (i64) (attrs)")))
+         (pblks (strbuf-to-str
+                  (aos-w11b-r13-emit (strbuf-new (fx* n 24)) 0 3
+                    (lambda ((i i64))
+                      (let ((s (str i)))
+                        (cat "\n  (block p" s " () (= (d" s
+                             (if hi (cat " val) (h.const (i " s ")) (facts fix))") (cat " i64) (l.sub k (i " s ")))"))
+                             " (jump (j" (if (or hi (fx> i 0)) as bs) ")))")))))))
+    (cat hdr "\n  (block entry (" ps ") (= (" xnm " " ty ") " expr ") (= (short " ty ") " expr ") (switch sw ((i 0) p0) ((i 1) p1) (default p2)))"
+         pblks "\n  (block j (" vs ") (= (q b1) " (if hi "(h.null? v0)" "(l.eq v0 (i 7))")
+         ") (br q yes no))\n  (block yes () (ret k))\n  (block no () (ret " (if hi "short" "y") "))))\n")))
+
+;; Build Astra R12 M5 (`edge`) witness: `n` predecessors folding `(br q0 (j short) no)` on a `64*n+2` B predicate.
+(def- aos-w11b-r13-edge-mod ((n i64)) -> str
+  (let* ((nl (fx+ (fxshl n 6) 1))
+         (xnm (strbuf-to-str (aos-w11b-rep-a (strbuf-push-str! (strbuf-new (fx+ nl 8)) "x") nl)))
+         (ps "(k i64) (y i64) (sw i64)")
+         ((sb0 !strbuf) (strbuf-push-str! (strbuf-new (fx+ (fx* n 110) (fx+ (fxshl nl 2) 512)))
+                          (cat "(air-module w11b_r13_ed (func f (" ps ") -> (i64) (attrs)\n"
+                               "  (block entry (" ps ") (= (" xnm " i64) (l.add k y)) (= (short i64) (l.add k y)) (= (q0 b1) (l.eq " xnm " (i 7))) (br q0 swb no))\n"
+                               "  (block swb () (switch sw")))
+         ((sb1 !strbuf) (aos-w11b-bare-arms sb0 0 (fx- n 1)))
+         ((sb2 !strbuf) (aos-w11b-r13-emit (strbuf-push-str! sb1 (cat " (default p" (str (fx- n 1)) ")))")) 0 n
+                          (lambda ((i i64))
+                            (let ((s (str i)))
+                              (cat "\n  (block p" s " () (= (d" s " i64) (l.sub k (i " s "))) (br q0 (j " (if (fx= i (fx- n 1)) "k" "short") ") no))"))))))
+    (strbuf-to-str (strbuf-push-str! sb2 (cat "\n  (block j ((v i64)) (= (q b1) (l.eq v (i 7))) (br q yes no))\n"
+                                              "  (block yes () (= (q2 b1) (l.eq " xnm " (i 7))) (ret (i 1)))\n  (block no () (ret (i 0)))))\n")))))
+
+;; Build Astra R12 M6 (`dom`, `deep=t`) or M7 (`longpar`, `deep=nil`) decision-validation scaling witness.
+(def- aos-w11b-r13-dec-mod ((deep bool) (n i64)) -> str
+  (let* ((nl (fx+ (fxshl n 6) 1))
+         (vnm (if deep "v" (strbuf-to-str (aos-w11b-rep-a (strbuf-push-str! (strbuf-new (fx+ nl 8)) "x") nl))))
+         (ps "(k i64) (y i64) (sw i64) (c b1)")
+         ((sb0 !strbuf) (strbuf-push-str! (strbuf-new (fx+ (fx* n 160) (fx+ (fxshl nl 2) 512)))
+                          (cat "(air-module w11b_r13_dc (func f (" ps ") -> (i64) (attrs)\n  (block entry (" ps ") (switch sw")))
+         ((sb1 !strbuf) (aos-w11b-bare-arms sb0 0 (fx- n 1)))
+         ((sb2 !strbuf) (aos-w11b-r13-emit (strbuf-push-str! sb1 (cat " (default p" (str (fx- n 1)) ")))")) 0 n
+                          (lambda ((i i64))
+                            (let ((s (str i)))
+                              (cat "\n  (block p" s " () (= (d" s " i64) (l.sub k (i " s "))) (jump (j " (if (fx= i (fx- n 1)) "k" "(i 7)") ")))")))))
+         ((sb3 !strbuf) (strbuf-push-str! sb2 (cat "\n  (block j ((" vnm " i64)) (= (q b1) (l.eq " vnm " (i 7))) (br q yes t0))\n  (block yes () (ret y))")))
+         ((sb4 !strbuf) (if (not deep) sb3
+                          (aos-w11b-r13-emit sb3 0 n (lambda ((i i64)) (cat "\n  (block t" (str i) " () (br c t" (str (fx+ i 1)) " out))"))))))
+    (strbuf-to-str (strbuf-push-str! sb4 (cat "\n  (block t" (if deep (str n) "0") " () (ret " (if deep "v" "k") "))"
+                                              (if deep "\n  (block out () (ret k))" "") "))\n")))))
+
+;; Build Opus R12 M1 (`callbar-chain`) witness with `f` FIRST so `core-fast` times the real `n`-block chain (`n+4` blocks).
+(def- aos-w11b-r13-callchain-mod ((n i64)) -> str
+  (let* ((nl (fx- (fxshl n 6) 1))
+         (xnm (strbuf-to-str (aos-w11b-rep-a (strbuf-push-str! (strbuf-new (fx+ nl 8)) "x") nl)))
+         (ps (cat "(" xnm " i64) (k i64) (ww val)"))
+         ((sb0 !strbuf) (strbuf-push-str! (strbuf-new (fx+ (fx* n 160) (fx+ (fxshl nl 2) 512)))
+                          (cat "(air-module w11b_r13_cc (func f (" ps ") -> (i64) (attrs (effects write trap))\n"
+                               "  (block entry (" ps ") (= (q0 b1) (l.eq " xnm " (i 7))) (br q0 p0 no))")))
+         ((sb1 !strbuf) (aos-w11b-r13-emit sb0 0 n
+                          (lambda ((i i64))
+                            (let ((s (str i)) (nxt (if (fx< (fx+ i 1) n) (cat "p" (str (fx+ i 1))) "no"))
+                                  (v (if (fx< (fx+ i 1) n) "7" "9")))
+                              (cat "\n  (block p" s " () (= (cr" s " val) (call (sym g) ww)) (= (d" s " i64) (l.sub k (i " s
+                                   "))) (= (z" s " b1) (l.eq k (i " (str (fx+ i 100)) "))) (br z" s " (j (i " v ")) " nxt "))"))))))
+    (strbuf-to-str (strbuf-push-str! sb1 (cat "\n  (block j ((v i64)) (= (q b1) (l.eq " xnm " v)) (br q yes no))\n"
+                                              "  (block yes () (= (q2 b1) (l.eq " xnm " (i 7))) (ret (i 1)))\n  (block no () (ret (i 0))))\n"
+                                              "  (func g ((a val)) -> (val) (attrs (effects write trap)) (block entry ((a val)) (ret a))))\n")))))
+
+;; Build Opus R12 M2 (`joins3`) witness: `n` 3-pred joins sharing one `64*n` B GVN-substituted rep `X`.
+(def- aos-w11b-r13-joins3-mod ((n i64)) -> str
+  (let* ((nl (fx- (fxshl n 6) 1))
+         (xnm (strbuf-to-str (aos-w11b-rep-a (strbuf-push-str! (strbuf-new (fx+ nl 8)) "x") nl)))
+         (ps "(k i64) (y i64) (sw i64)")
+         ((sb0 !strbuf) (strbuf-push-str! (strbuf-new (fx+ (fx* n 340) (fx+ (fxshl nl 2) 512)))
+                          (cat "(air-module w11b_r13_j3 (func f (" ps ") -> (i64) (attrs)\n"
+                               "  (block entry (" ps ") (= (" xnm " i64) (l.add k y)) (= (short i64) (l.add k y)) (= (q0 b1) (l.eq " xnm " (i 7))) (br q0 swb no))\n"
+                               "  (block swb () (switch sw")))
+         ((sb1 !strbuf) (aos-w11b-r10-pfx-arms sb0 0 (fx- n 1) "s"))
+         ((sb2 !strbuf) (aos-w11b-r13-emit (strbuf-push-str! sb1 (cat " (default s" (str (fx- n 1)) ")))")) 0 n
+                          (lambda ((i i64))
+                            (let ((s (str i)))
+                              (cat "\n  (block s" s " () (switch k ((i 0) a" s ") ((i 1) b" s ") (default c" s ")))\n"
+                                   "  (block a" s " () (= (ma" s " i64) (l.mul k (i " (str (fx+ i 2)) "))) (jump (j" s " short)))\n"
+                                   "  (block b" s " () (= (mb" s " i64) (l.mul y (i " (str (fx+ i 2)) "))) (jump (j" s " short)))\n"
+                                   "  (block c" s " () (= (mc" s " i64) (l.mul k (i " (str (fx+ i 10000)) "))) (jump (j" s " k)))\n"
+                                   "  (block j" s " ((v" s " i64)) (= (q_" s " b1) (l.eq v" s " (i 7))) (br q_" s " yes no))"))))))
+    (strbuf-to-str (strbuf-push-str! sb2 (cat "\n  (block yes () (= (q2 b1) (l.eq " xnm " (i 7))) (ret (i 1)))\n  (block no () (ret (i 0)))))\n")))))
+
+;; Build Astra R13 M1 (`joins2big`, `k=2`) or M2 (`j3max256`, `k=3` with long `v0`) witness.
+(def- aos-w11b-r14-joins-mod ((two-p bool) (n i64)) -> str
+  (let* ((nl (fx- (fxshl n 8) 1))
+         (xnm (strbuf-to-str (aos-w11b-rep-a (strbuf-push-str! (strbuf-new (fx+ nl 8)) "x") nl)))
+         (v0nm (if two-p "v0" (strbuf-to-str (aos-w11b-rep-a (strbuf-push-str! (strbuf-new (fx+ nl 8)) "z") nl))))
+         (ps "(k i64) (y i64) (sw i64)")
+         ((sb0 !strbuf) (strbuf-push-str! (strbuf-new (fx+ (fx* n 340) (fx+ (fxshl nl 2) 512)))
+                          (cat "(air-module w11b_r14_jm (func f (" ps ") -> (i64) (attrs)\n"
+                               "  (block entry (" ps ") (= (" xnm " i64) (l.add k y)) (= (short i64) (l.add k y)) (= (q0 b1) (l.eq " xnm " (i 7))) (br q0 swb no))\n"
+                               "  (block swb () (switch sw")))
+         ((sb1 !strbuf) (aos-w11b-r10-pfx-arms sb0 0 (fx- n 1) "s"))
+         ((sb2 !strbuf) (aos-w11b-r13-emit (strbuf-push-str! sb1 (cat " (default s" (str (fx- n 1)) ")))")) 0 n
+                          (lambda ((i i64))
+                            (let ((s (str i)) (vn (if (fx= i 0) v0nm (cat "v" (str i)))))
+                              (if two-p
+                                (cat "\n  (block s" s " () (switch k ((i 0) a" s ") (default c" s ")))\n"
+                                     "  (block a" s " () (= (ma" s " i64) (l.mul k (i " (str (fx+ i 2)) "))) (jump (j" s " short)))\n"
+                                     "  (block c" s " () (= (mc" s " i64) (l.mul k (i " (str (fx+ i 10000)) "))) (jump (j" s " k)))\n"
+                                     "  (block j" s " ((" vn " i64)) (= (q_" s " b1) (l.eq " vn " (i 7))) (br q_" s " yes no))")
+                                (cat "\n  (block s" s " () (switch k ((i 0) a" s ") ((i 1) b" s ") (default c" s ")))\n"
+                                     "  (block a" s " () (= (ma" s " i64) (l.mul k (i " (str (fx+ i 2)) "))) (jump (j" s " short)))\n"
+                                     "  (block b" s " () (= (mb" s " i64) (l.mul y (i " (str (fx+ i 2)) "))) (jump (j" s " short)))\n"
+                                     "  (block c" s " () (= (mc" s " i64) (l.mul k (i " (str (fx+ i 10000)) "))) (jump (j" s " k)))\n"
+                                     "  (block j" s " ((" vn " i64)) (= (q_" s " b1) (l.eq " vn " (i 7))) (br q_" s " yes no))")))))))
+    (strbuf-to-str (strbuf-push-str! sb2 (cat "\n  (block yes () (= (q2 b1) (l.eq " xnm " (i 7))) (ret (i 1)))\n  (block no () (ret (i 0)))))\n")))))
+
+;; Build Astra R13 M3 (`wout2`) wide successor-argument forwarding witness (`n` live join parameters).
+(def- aos-w11b-r14-wout2-mod ((n i64)) -> str
+  (let* ((vs (strbuf-to-str (aos-w11b-r13-emit (strbuf-new (fx* n 16)) 0 n (lambda ((i i64)) (cat (if (fx= i 0) "" " ") "(v" (str i) " i64)")))))
+         (ws (strbuf-to-str (aos-w11b-r13-emit (strbuf-new (fx* n 16)) 0 n (lambda ((i i64)) (cat (if (fx= i 0) "" " ") "(w" (str i) " i64)")))))
+         (a7 (strbuf-to-str (aos-w11b-r13-emit (strbuf-new (fx* n 6)) 0 n (lambda ((_i i64)) " (i 7)"))))
+         (ak (strbuf-to-str (aos-w11b-r13-emit (strbuf-new (fx* n 3)) 0 n (lambda ((_i i64)) " k"))))
+         (av (strbuf-to-str (aos-w11b-r13-emit (strbuf-new (fx* n 8)) 0 n (lambda ((i i64)) (cat " v" (str i)))))))
+    (cat "(air-module w11b_r14_wo (func f ((k i64) (y i64) (sw i64)) -> (i64) (attrs)\n"
+         "  (block entry ((k i64) (y i64) (sw i64)) (switch sw ((i 0) p0) ((i 1) p1) ((i 2) p2) (default p3)))\n"
+         "  (block p0 () (jump (j" a7 ")))\n  (block p1 () (jump (j" a7 ")))\n  (block p2 () (jump (j" ak ")))\n"
+         "  (block p3 () (jump (yes" ak ")))\n  (block j (" vs ") (= (q b1) (l.eq v0 (i 7))) (br q (yes" av ") no))\n"
+         "  (block yes (" ws ") (ret w0))\n  (block no () (ret y))))\n")))
+
+;; Build Astra R13 M4 (`domne`) many-deep-uses witness (`n` chain blocks each reading join param `v`).
+(def- aos-w11b-r14-domne-mod ((n i64)) -> str
+  (let* ((ps "(k i64) (y i64) (sw i64)")
+         ((sb0 !strbuf) (strbuf-push-str! (strbuf-new (fx+ (fx* n 220) 512))
+                          (cat "(air-module w11b_r14_dn (func f (" ps ") -> (i64) (attrs)\n  (block entry (" ps ") (switch sw")))
+         ((sb1 !strbuf) (aos-w11b-bare-arms sb0 0 (fx- n 1)))
+         ((sb2 !strbuf) (aos-w11b-r13-emit (strbuf-push-str! sb1 (cat " (default p" (str (fx- n 1)) ")))")) 0 n
+                          (lambda ((i i64))
+                            (let ((s (str i)))
+                              (cat "\n  (block p" s " () (= (d" s " i64) (l.sub k (i " s "))) (jump (j " (if (fx= i (fx- n 1)) "k" "(i 7)") ")))")))))
+         ((sb3 !strbuf) (strbuf-push-str! sb2 "\n  (block j ((v i64)) (= (q b1) (l.eq v (i 7))) (br q yes t0))\n  (block yes () (ret y))"))
+         ((sb4 !strbuf) (aos-w11b-r13-emit sb3 0 n
+                          (lambda ((i i64))
+                            (let ((s (str i)))
+                              (cat "\n  (block t" s " () (= (c" s " b1) (l.ne v (i 1" s "))) (br c" s " t" (str (fx+ i 1)) " out))"))))))
+    (strbuf-to-str (strbuf-push-str! sb4 (cat "\n  (block t" (str n) " () (ret v))\n  (block out () (ret k))))\n")))))
+
+;; Build Astra R13 M5 (`refroot` with `loop-opt` vtrack=t) or M6 (`tcval` single-block tailcall / `unaa` dead block) witness.
+(def- aos-w11b-r14-m56-mod ((kind i64) (n i64)) -> str
+  (cond
+    ((fx= kind 0)
+     (let* ((nl (fx+ (fxshl n 6) 1))
+            (xnm (strbuf-to-str (aos-w11b-rep-a (strbuf-push-str! (strbuf-new (fx+ nl 8)) "x") nl)))
+            ((sb0 !strbuf) (strbuf-push-str! (strbuf-new (fx+ (fx* n 56) (fx+ nl 256)))
+                             (cat "(air-module w11b_r14_rr (func f ((" xnm " val)) -> (i64) (attrs loop-opt (effects read))\n"
+                                  "  (block entry ((" xnm " val)) (= (r val) (h.refine " xnm " (fact (kind i64-vec))) (facts (kind i64-vec)))")))
+            ((sb1 !strbuf) (aos-w11b-r13-emit sb0 0 n
+                             (lambda ((i i64)) (cat " (= (a" (str i) " i64) (l.load (type i64) r (i " (str (fx+ 16 (fxshl i 3))) ")))")))))
+       (strbuf-to-str (strbuf-push-str! sb1 (cat " (ret a" (str (fx- n 1)) "))))\n")))))
+    ((fx= kind 1)
+     (let* ((nl (fx+ (fxshl n 8) 1))
+            (xnm (strbuf-to-str (aos-w11b-rep-a (strbuf-push-str! (strbuf-new (fx+ nl 8)) "x") nl)))
+            (gps (strbuf-to-str (aos-w11b-r13-emit (strbuf-new (fx* n 14)) 0 n (lambda ((i i64)) (cat (if (fx= i 0) "" " ") "(a" (str i) " i64)")))))
+            (gas (strbuf-to-str (aos-w11b-r13-emit (strbuf-new (fx* n 7)) 0 n (lambda ((_i i64)) " short")))))
+       (cat "(air-module w11b_r14_tc (func f ((k i64) (y i64)) -> (i64) (attrs (effects trap))\n"
+            "  (block entry ((k i64) (y i64)) (= (" xnm " i64) (l.add k y)) (= (short i64) (l.add k y)) (tailcall (sym g)" gas ")))\n"
+            "  (func g (" gps ") -> (i64) (attrs) (block entry (" gps ") (ret a0))))\n")))
+    (t
+     (let* ((nl (fx+ (fxshl n 6) 1))
+            (xnm (strbuf-to-str (aos-w11b-rep-a (strbuf-push-str! (strbuf-new (fx+ nl 8)) "x") nl)))
+            (ps "(k i64) (y i64) (sw i64)")
+            ((sb0 !strbuf) (strbuf-push-str! (strbuf-new (fx+ (fx* n 48) (fx+ nl 256)))
+                             (cat "(air-module w11b_r14_un (func f (" ps ") -> (i64) (attrs)\n"
+                                  "  (block entry (" ps ") (= (" xnm " i64) (l.add k y)) (= (aa i64) (l.add k y))")))
+            ((sb1 !strbuf) (aos-w11b-r13-emit sb0 0 n (lambda ((i i64)) (cat " (= (a" (str i) " i64) (l.sub aa (i " (str i) ")))")))))
+       (strbuf-to-str (strbuf-push-str! sb1 (cat " (ret a" (str (fx- n 1)) "))\n  (block dead () (ret (i 0)))))\n")))))))
+
+;; Build Wave 11B R15-R17 Big-O fixtures: 0=long-ref, 1=v.store, 2=dead-blk, 3=rlg-mut, 4/5=one/rot-roots,
+;; 6=vbits, 7=lb1-long (live l.select), 8=branch-long (substituted br cond), 9=ref-src-live (DCE live source).
+(def- aos-w11b-r15-mod ((kind i64) (n i64)) -> str
+  (let* ((nl (fxshl n 7)) (ps "(base val) (other val) (p ptr) (vv (vec i8 16)) (c b1) (k i64)")
+         (end (cat " (br c yes no))\n  (block yes () (ret a" (str (fx- n 1)) "))\n  (block no () (ret k))))\n"))
+         (lg (lambda ((ch str)) (strbuf-to-str (aos-w11b-rep-a (strbuf-push-str! (strbuf-new (fx+ nl 8)) ch) nl)))))
+    (cond
+      ((fx= kind 0)
+       (let* (((sb0 !strbuf) (strbuf-push-str! (strbuf-new (fx+ (fx* n 56) (fx+ nl 384)))
+                               (cat "(air-module w11b_r15_lr (func f (" ps ") -> (i64) (attrs loop-opt (effects read write))\n  (block entry (" ps ") (= (r val) (h.refine other (fact (kind i64-vec))) (facts (kind i64-vec))) (= (" (lg "r") " val) (l.load (type val) base (i 11))) (= (short val) (l.load (type val) base (i 11)))")))
+              ((sb1 !strbuf) (aos-w11b-r13-emit sb0 0 n (lambda ((i i64)) (cat " (= (a" (str i) " i64) (l.load (type i64) short (i " (str (fx+ 11 (fxshl i 3))) ")))")))))
+         (strbuf-to-str (strbuf-push-str! sb1 end))))
+      ((fx= kind 1)
+       (let* ((vps "(pv val (kind i64-vec)) (sv val (kind string)) (p ptr) (vv (vec i8 16)) (c b1) (k i64)")
+              ((sb0 !strbuf) (strbuf-push-str! (strbuf-new (fx+ (fx* n 88) 512))
+                               (cat "(air-module w11b_r15_vs (func f (" vps ") -> (i64) (attrs loop-opt (effects read write))\n  (block entry (" vps ") (= (lp0 i64) (l.load (type i64) pv (i 3))) (= (ls0 i64) (l.load (type i64) sv (i 6))) (= (lm0 i64) (l.load (type i64) pv (i 16)))")))
+              ((sb1 !strbuf) (aos-w11b-r13-emit sb0 0 n (lambda ((i i64)) (cat " (= (a" (str i) " i64) (l.sub " (if (fx= i 0) "k" (cat "a" (str (fx- i 1)))) " (i " (str (fx+ (fx* i 3) 1)) "))) (v.store (type (vec i8 16)) pv (i 16) vv)")))))
+         (strbuf-to-str (strbuf-push-str! sb1
+                          (cat " (= (lp1 i64) (l.load (type i64) pv (i 3))) (= (ls1 i64) (l.load (type i64) sv (i 6))) (= (lm1 i64) (l.load (type i64) pv (i 16))) (= (u0 i64) (l.add lp0 lp1)) (= (u1 i64) (l.add ls0 ls1)) (= (u2 i64) (l.add lm0 lm1)) (= (u3 i64) (l.add u0 u1)) (= (u4 i64) (l.add u2 u3)) (= (u5 i64) (l.add u4 a" (str (fx- n 1)) ")) (br c yes no))\n  (block yes () (ret u5))\n  (block no () (ret k))))\n")))))
+      ((fx= kind 2)
+       (let* ((xnm (lg "x"))
+              ((sb0 !strbuf) (strbuf-push-str! (strbuf-new (fx+ (fx* n 48) (fx+ nl 384)))
+                               (cat "(air-module w11b_r15_db (func f ((k i64) (y i64)) -> (i64) (attrs)\n  (block entry ((k i64) (y i64)) (= (" xnm " i64) (l.add k y)) (= (aa i64) (l.add k y)) (= (q0 b1) (l.ult k y)) (br q0 t1 b0))\n  (block t1 () (= (q1 b1) (l.ult k y)) (br q1 ok dead))\n  (block dead ()")))
+              ((sb1 !strbuf) (aos-w11b-r13-emit sb0 0 n (lambda ((i i64)) (cat " (= (a" (str i) " i64) (l.sub aa (i " (str i) ")))")))))
+         (strbuf-to-str (strbuf-push-str! sb1 (cat " (ret a" (str (fx- n 1)) "))\n  (block ok () (ret " xnm "))\n  (block b0 () (ret k))))\n")))))
+      ((fx= kind 3)
+       (let* (((sb0 !strbuf) (strbuf-push-str! (strbuf-new (fx+ (fx* n 136) (fx+ (fxshl nl 1) 512)))
+                               (cat "(air-module w11b_r16_m1 (func f (" ps ") -> (i64) (attrs loop-opt (effects read write))\n  (block entry (" ps ") (= (" (lg "z") " val) (h.refine other (fact (kind i64-vec))) (facts (kind i64-vec))) (= (" (lg "r") " val) (l.load (type val) base (i 11))) (= (short val) (l.load (type val) base (i 11))) (jump b0))")))
+              ((sb1 !strbuf) (aos-w11b-r13-emit sb0 0 n (lambda ((i i64)) (cat " (block b" (str i) " () (= (q" (str i) " val) (h.refine other (fact (kind i64-vec))) (facts (kind i64-vec))) (= (a" (str i) " i64) (l.load (type i64) short (i " (str (fx+ 11 (fxshl i 3))) ")))" (if (fx< (fx+ i 1) n) (cat " (jump b" (str (fx+ i 1)) "))") ""))))))
+         (strbuf-to-str (strbuf-push-str! sb1 end))))
+      ((or (fx= kind 4) (fx= kind 5))
+       (let* ((aa (lg "a")) (bb (lg "b")) (rp (cat "(" aa " val) (" bb " val) (k i64) (c b1)")) (rot (fx= kind 5))
+              ((sb0 !strbuf) (strbuf-push-str! (strbuf-new (fx+ (fx* n 136) (fx+ (fxshl nl 2) 512)))
+                               (cat "(air-module w11b_r16_m2 (func f (" rp ") -> (i64) (attrs loop-opt (effects read))\n  (block entry (" rp ") (= (ra val) (h.refine " aa " (fact (kind i64-vec))) (facts (kind i64-vec))) (= (rb val) (h.refine " bb " (fact (kind i64-vec))) (facts (kind i64-vec))) (jump b0))")))
+              ((sb1 !strbuf) (aos-w11b-r13-emit sb0 0 n (lambda ((i i64)) (cat " (block b" (str i) " () (= (q" (str i) " val) (h.refine " (if (and rot (fx= (fxand i 1) 1)) "rb" "ra") " (fact (kind i64-vec))) (facts (kind i64-vec))) (= (a" (str i) " i64) (l.load (type i64) q" (str i) " (i " (str (fx+ 16 (fxshl i 3))) ")))" (if (fx< (fx+ i 1) n) (cat " (jump b" (str (fx+ i 1)) "))") ""))))))
+         (strbuf-to-str (strbuf-push-str! sb1 end))))
+      ((fx= kind 6)
+       (let* (((sb0 !strbuf) (strbuf-push-str! (strbuf-new (fx+ (fx* n 72) (fx+ nl 384)))
+                               (cat "(air-module w11b_r16_m3 (func f (" ps ") -> (i64) (attrs loop-opt (effects read write))\n  (block entry (" ps ") (= (r val) (h.refine other (fact (kind i64-vec))) (facts (kind i64-vec))) (= (" (lg "r") " val) (l.load (type val) base (i 11))) (= (short val) (l.load (type val) base (i 11)))")))
+              ((sb1 !strbuf) (aos-w11b-r13-emit sb0 0 n (lambda ((i i64)) (cat " (= (b" (str i) " i64) (l.val.bits short)) (= (a" (str i) " i64) (l.sub b" (str i) " (i " (str i) ")))")))))
+         (strbuf-to-str (strbuf-push-str! sb1 end))))
+      ((fx= kind 7)
+       (let* (((sb0 !strbuf) (strbuf-push-str! (strbuf-new (fx+ (fx* n 120) (fx+ nl 384)))
+                               (cat "(air-module w11b_r17_lb1 (func f (" ps ") -> (i64) (attrs loop-opt (effects read write))\n  (block entry (" ps ") (= (" (lg "L") " b1) (l.eq k (i 1)))")))
+              ((sb1 !strbuf) (aos-w11b-r13-emit sb0 0 n (lambda ((i i64)) (cat " (= (t" (str i) " b1) (l.eq k (i 1))) (= (q" (str i) " i64) (l.select t" (str i) " (i " (str (fx+ i 1)) ") (i 0))) (= (a" (str i) " i64) (l.add q" (str i) " " (if (fx= i 0) "k" (cat "a" (str (fx- i 1)))) "))")))))
+         (strbuf-to-str (strbuf-push-str! sb1 end))))
+      ((fx= kind 8)
+       (let* (((sb0 !strbuf) (strbuf-push-str! (strbuf-new (fx+ (fx* n 144) (fx+ nl 384)))
+                               (cat "(air-module w11b_r17_br (func f (" ps ") -> (i64) (attrs loop-opt (effects read write))\n  (block entry (" ps ") (= (" (lg "L") " b1) (l.eq k (i 1))) (= (dual b1) (l.eq k (i 1))) (jump b0))")))
+              ((sb1 !strbuf) (aos-w11b-r13-emit sb0 0 n (lambda ((i i64)) (let ((dst (if (fx< (fx+ i 1) n) (cat "b" (str (fx+ i 1))) "last"))) (cat " (block b" (str i) " () (br dual t" (str i) " e" (str i) ")) (block t" (str i) " () (l.store (type i64) p (i 0) k) (jump " dst ")) (block e" (str i) " () (jump " dst "))"))))))
+         (strbuf-to-str (strbuf-push-str! sb1 " (block last () (ret k))))\n"))))
+      ((fx= kind 9)
+       (let* (((sb0 !strbuf) (strbuf-push-str! (strbuf-new (fx+ (fx* n 160) (fx+ nl 384)))
+                               (cat "(air-module w11b_r17_dce (func f ((base val) (other val) (c b1) (k i64)) -> (i64) (attrs loop-opt (effects read))\n  (block entry ((base val) (other val) (c b1) (k i64)) (= (" (lg "L") " val) (l.load (type val) base (i 11))) (= (short val) (l.load (type val) base (i 11))) (jump b0))")))
+              ((sb1 !strbuf) (aos-w11b-r13-emit sb0 0 n (lambda ((i i64)) (cat " (block b" (str i) " () (= (q" (str i) " val) (h.refine short (fact (kind i64-vec))) (facts (kind i64-vec))) (= (x" (str i) " i64) (l.load (type i64) q" (str i) " (i " (str (fx+ 11 (fxshl i 3))) "))) (= (a" (str i) " i64) (l.add x" (str i) " " (if (fx= i 0) "k" (cat "a" (str (fx- i 1)))) "))" (if (fx< (fx+ i 1) n) (cat " (jump b" (str (fx+ i 1)) "))") ""))))))
+         (strbuf-to-str (strbuf-push-str! sb1 end))))
+      ((fx= kind 10)
+       (let* ((lnm (lg "L"))
+              ((sb0 !strbuf) (strbuf-push-str! (strbuf-new (fx+ (fx* n 160) (fx+ (fxshl nl 1) 384)))
+                               (cat "(air-module w11b_r18_bp (func f ((p ptr) (k i64) (c b1)) -> (i64) (attrs loop-opt (effects read write))\n  (block entry ((p ptr) (k i64) (c b1)) (= (" lnm " i64) (l.add k (i 1))) (= (dup i64) (l.add k (i 1))) (jump b0))")))
+              ((sb1 !strbuf) (aos-w11b-r13-emit sb0 0 n (lambda ((i i64)) (let ((dst (if (fx< (fx+ i 1) n) (cat "b" (str (fx+ i 1))) "last"))) (cat " (block b" (str i) " () (br c (t" (str i) " dup) (f" (str i) " dup))) (block t" (str i) " ((pt" (str i) " i64)) (l.store (type i64) p (i " (str (fxshl i 1)) ") pt" (str i) ") (jump " dst ")) (block f" (str i) " ((pf" (str i) " i64)) (l.store (type i64) p (i " (str (fx+ (fxshl i 1) 1)) ") pf" (str i) ") (jump " dst "))"))))))
+         (strbuf-to-str (strbuf-push-str! sb1 (cat " (block last () (ret " lnm "))))\n")))))
+      ((fx= kind 11)
+       (let* ((lnm (lg "L")) ((sb0 !strbuf) (strbuf-push-str! (strbuf-new (fx+ (fx* n 200) (fx+ (fxshl nl 1) 384))) (cat "(air-module w11b_r18_li (func f ((p ptr) (k i64) (c b1)) -> (i64) (attrs loop-opt (effects read write))\n  (block entry ((p ptr) (k i64) (c b1)) (= (" lnm " i64) (l.add k (i 1))) (= (dup i64) (l.add k (i 1))) (jump b0))")))
+              ((sb1 !strbuf) (aos-w11b-r13-emit sb0 0 n (lambda ((i i64)) (let ((dst (if (fx< (fx+ i 1) n) (cat "b" (str (fx+ i 1))) "last"))) (cat " (block b" (str i) " () (br c a" (str i) " (j" (str i) " (i 0)))) (block a" (str i) " () (l.store (type i64) p (i " (str (fxshl i 1)) ") k) (jump (j" (str i) " (i 1)))) (block j" (str i) " ((jp" (str i) " i64)) (= (s" (str i) " i64) (l.add dup jp" (str i) ")) (= (q" (str i) " b1) (l.lt s" (str i) " (i 10))) (br q" (str i) " (w" (str i) " s" (str i) ") (w" (str i) " k))) (block w" (str i) " ((wp" (str i) " i64)) (l.store (type i64) p (i " (str (fx+ (fxshl i 1) 1)) ") wp" (str i) ") (jump " dst "))"))))))
+         (strbuf-to-str (strbuf-push-str! sb1 (cat " (block last () (ret " lnm "))))\n")))))
+      (t
+       (let* (((sb0 !strbuf) (strbuf-push-str! (strbuf-new (fx+ (fx* n 220) 256)) "(air-module w11b_r19_pfd (func f ((p ptr) (k i64) (c b1)) -> (i64) (attrs loop-opt (effects read write))\n  (block entry ((p ptr) (k i64) (c b1)) (br c h0 c0))"))
+              ((sb1 !strbuf) (aos-w11b-r13-emit sb0 0 n (lambda ((i i64)) (let ((pv (if (fx= i 0) "k" (cat "jp" (str (fx- i 1))))) (s (str i))) (cat " (block h" s " () (= (ha" s " i64) (l.add " pv " (i " (str (fx+ i 3)) "))) (l.store (type i64) p (i " (str (fx+ (fxshl i 1) 1)) ") ha" s ") (jump (j" s " ha" s "))) (block c" s " () (= (ca" s " i64) (l.add " pv " (i " (str (fx+ i 6)) "))) (l.store (type i64) p (i " (str (fx+ (fxshl i 1) 2)) ") ca" s ") (jump (j" s " ca" s "))) (block j" s " ((jp" s " i64)) " (if (fx< (fx+ i 1) n) (cat "(br c h" (str (fx+ i 1)) " c" (str (fx+ i 1)) ")") (cat "(ret jp" s ")")) ")"))))))
+         (strbuf-to-str (strbuf-push-str! sb1 "))\n")))))))
+;; Build 2-bucket `cmp-lg` overflow AIR-L witness (`swap-p` selects A-then-B vs B-then-A spill order).
+(def- aos-w11b-r18-cmp-mod ((swap-p bool)) -> str
+  (let* ((a70 (strbuf-to-str (aos-w11b-rep-a (strbuf-new 72) 70))) (a53 (strbuf-to-str (aos-w11b-rep-a (strbuf-new 56) 53)))
+         (nm (lambda ((p str) (j i64)) (cat p a70 (str (fx+ 1000 j)) a53))) (p0 (if swap-p "B" "A")) (p1 (if swap-p "A" "B"))
+         ((sb0 !strbuf) (strbuf-push-str! (strbuf-new 8192) "(air-module r18cmp (func f ((k i64)) -> (i64) (attrs loop-opt (effects read))\n  (block entry ((k i64)) (= (s0 i64) (l.add k (i 0)))"))
+         ((sb1 !strbuf) (aos-w11b-r13-emit sb0 0 34 (lambda ((i i64)) (let ((v (cond ((fx< i 16) (nm p0 i)) ((fx< i 32) (nm p1 (fx- i 16))) ((fx= i 32) (nm p0 16)) (t (nm p1 16))))) (cat " (= (" v " b1) (l.lt k (i " (str (fx+ 100 i)) "))) (= (t" (str i) " i64) (l.select " v " (i 1) (i 0))) (= (s" (str (fx+ i 1)) " i64) (l.add s" (str i) " t" (str i) "))"))))))
+    (strbuf-to-str (strbuf-push-str! sb1 (cat " (br " (nm p1 0) " b1 b2))\n  (block b1 () (= (q2 b1) (l.lt k (i 117))) (br q2 b3 b2))\n  (block b3 () (ret s34)) (block b2 () (ret (i 0)))))\n")))))
+;; Run 512/2048 scaling pair for `aos-w11b-r15-mod` kinds `k..hi`, accumulating `(all-ok alloc-ok insn-ok)`.
+(def- aos-w11b-r15-pairs ((perf str) (st str) (tmp str) (b-ins i64) (b-al i64) (k i64) (hi i64) (ok-s bool) (ok-a bool) (ok-p bool)) (!io !fs-rw !exec !try)
+  (if (fx> k hi) (list ok-s ok-a ok-p)
+    (let* ((lo (aos-w11b-run-both perf st tmp (cat "r19k" (str k) "_512") (aos-w11b-r15-mod k 512))) (hi-r (aos-w11b-run-both perf st tmp (cat "r19k" (str k) "_2048") (aos-w11b-r15-mod k 2048))))
+      (aos-w11b-r15-pairs perf st tmp b-ins b-al (fx+ k 1) hi (and ok-s (at lo 0) (at hi-r 0)) (and ok-a (aos-w11b-pair-ok b-al (at lo 2) (at hi-r 2) 65)) (and ok-p (aos-w11b-pair-ok b-ins (at lo 1) (at hi-r 1) 65))))))
+;; Verify Wave 11B R15-R19 permanent guards (soundness, H1 lbv:, C1/H1 GVN >96B CSE, M1 97B loop range, cmp-lg spill, and 13 O(N) shapes <= 6.5x).
+(def- aos-w11b-check-jt-r15-guards ((perf str) (st str) (tmp str) (b-ins i64) (b-al i64)) -> bool (!io !fs-rw !exec !try)
+  (let* ((x97 (strbuf-to-str (aos-w11b-rep-a (strbuf-push-str! (strbuf-new 104) "x") 96))) (u97 (strbuf-to-str (aos-w11b-rep-a (strbuf-push-str! (strbuf-new 104) "u") 96)))
+         (jt2-neg (aos-w11-run-airl perf st tmp "core" "r15jt2n" (cat "(air-module j2n (func f ((" x97 " i64) (" u97 " i64) (@0 i64) (c b1) (c1 b1) (c2 b1)) -> (i64) (attrs loop-opt)\n  (block entry ((" x97 " i64) (" u97 " i64) (@0 i64) (c b1) (c1 b1) (c2 b1)) (= (q0 b1) (l.lt " x97 " " u97 ")) (br q0 sw no))\n  (block sw () (br c p0 p1)) (block p0 () (br c1 (j @0) no)) (block p1 () (br c2 (j " x97 ") no))\n  (block j ((v i64)) (= (q b1) (l.lt v " u97 ")) (br q yes no)) (block yes () (ret (i 1))) (block no () (ret (i 0)))))\n")))
+         (jt3-neg (aos-w11-run-airl perf st tmp "core" "r15jt3n" (cat "(air-module j3n (func f ((" x97 " i64) (" u97 " i64) (@0 i64) (sw i64) (c1 b1) (c2 b1) (c3 b1)) -> (i64) (attrs loop-opt)\n  (block entry ((" x97 " i64) (" u97 " i64) (@0 i64) (sw i64) (c1 b1) (c2 b1) (c3 b1)) (= (q0 b1) (l.lt " x97 " " u97 ")) (br q0 sb no))\n  (block sb () (switch sw ((i 0) p0) ((i 1) p1) (default p2))) (block p0 () (br c1 (j @0) no)) (block p1 () (br c2 (j " x97 ") no)) (block p2 () (br c3 (j " u97 ") no))\n  (block j ((v i64)) (= (q b1) (l.lt v " u97 ")) (br q yes no)) (block yes () (ret (i 1))) (block no () (ret (i 0)))))\n")))
+         (pi-neg (aos-w11-run-airl perf st tmp "core" "r16pin" (cat "(air-module pin (func f ((b val) (" x97 " ptr immutable) (k i64)) -> (i64) (attrs loop-opt (effects read write))\n  (block entry ((b val) (" x97 " ptr immutable) (k i64)) (= (x0 i64) (l.load (type i64) " x97 " (i -5))) (l.store (type i64) b (i 16) k) (= (x1 i64) (l.load (type i64) " x97 " (i -5))) (= (r i64) (l.add x0 x1)) (ret r))))\n")))
+         (vs-neg (aos-w11-run-airl perf st tmp "core" "r16vsn" (cat "(air-module vsn (func f ((" x97 " val (kind i64-vec)) (b val) (vv (vec i8 16))) -> (i64) (attrs loop-opt (effects read write))\n  (block entry ((" x97 " val (kind i64-vec)) (b val) (vv (vec i8 16))) (= (x0 i64) (l.load (type i64) " x97 " (i -5))) (v.store (type (vec i8 16)) b (i 16) vv) (= (x1 i64) (l.load (type i64) " x97 " (i -5))) (= (r i64) (l.add x0 x1)) (ret r))))\n")))
+         (vs-f (aos-w11-run-airl perf st tmp "core" "r15vsf" (aos-w11b-r15-mod 1 4))) (h1-src (cat tmp "/w11b_r18_h1.aln")) (dp0-p (cat tmp "/r18_dp0.L")) (lgb-p (cat tmp "/r18_lgb.L"))
+         (_ (write-file h1-src "(def- pick ((s str) (@n i64) (@@n i64) (k i64)) -> i64 (if (and (fx>= k 0) (fx< k @n)) (fx+ (byte s k) (pick s @n @@n (fx+ k 1))) (fxand @@n 1)))\n(def- go ((s str) (n i64) (k i64)) -> i64 (pick s n (len s) k))\n(def xa-cli-main () -> i64 (!io !try) (print (str (list (go (str 1234567) 5 1) (go (str 7654321) 3 0) (xa-try (lambda () (go (str 42) 40 0)))))) 0)\n"))
+         (hc (sh/exec-cmd (list "./build/alien" "--lib-dir" "lib" "--no-macro-cache" "--file" h1-src "-O2" "--bin" (cat tmp "/r18_h1_o2")) "")) (hr (if (= (at hc 0) 0) (sh/exec-cmd (list (cat tmp "/r18_h1_o2")) "") (list 1 "" "")))
+         (_ (write-file dp0-p (cat "(air-module r18d (func f ((v val ((kind u8-vec))) (" x97 " val (fix)) (@dp0 val (fix)) (k i64)) -> (i64) (attrs private loop-opt (effects read))\n  (block entry ((v val ((kind u8-vec))) (" x97 " val (fix)) (@dp0 val (fix)) (k i64)) (= (rf val) (h.refine " x97 " (fact fix))) (= (ln i64) (l.load (type i64) v (i 3))) (= (l8 i64) (l.shl ln (i 3))) (= (bt i64) (l.val.bits rf)) (= (j i64) (l.and k (i 255))) (= (bf b1) (l.lt j bt)) (br bf chk no))\n  (block chk () (= (in b1) (l.ult j l8)) (br in yes no)) (block yes () (ret (i 1))) (block no () (ret (i 0))))\n (func g ((v val ((kind u8-vec))) (ub val (fix)) (k i64)) -> (i64) (attrs loop-opt (effects read trap div))\n  (block entry ((v val ((kind u8-vec))) (ub val (fix)) (k i64)) (= (sz i64) (l.load (type i64) v (i 3))) (= (sm i64) (l.sub sz (i 1))) (= (tg i64) (l.shl sm (i 3))) (= (bd val) (l.fix.word tg) (facts fix)) (= (rs i64) (call (sym f) v ub bd k)) (ret rs))))\n")))
+         (_ (write-file lgb-p (cat "(air-module r18l (func f ((v val ((kind u8-vec))) (" x97 " val (fix)) (k i64)) -> (i64) (attrs private loop-opt (effects read))\n  (block entry ((v val ((kind u8-vec))) (" x97 " val (fix)) (k i64)) (= (ln i64) (l.load (type i64) v (i 3))) (= (l8 i64) (l.shl ln (i 3))) (= (bt i64) (l.val.bits " x97 ")) (= (j i64) (l.and k (i 255))) (= (bf b1) (l.lt j bt)) (br bf chk no))\n  (block chk () (= (in b1) (l.ult j l8)) (br in yes no)) (block yes () (ret (i 1))) (block no () (ret (i 0))))\n (func g ((v val ((kind u8-vec))) (k i64)) -> (i64) (attrs loop-opt (effects read trap div))\n  (block entry ((v val ((kind u8-vec))) (k i64)) (= (sz i64) (l.load (type i64) v (i 3))) (= (sm i64) (l.sub sz (i 1))) (= (tg i64) (l.shl sm (i 3))) (= (bd val) (l.fix.word tg) (facts fix)) (= (rs i64) (call (sym f) v bd k)) (ret rs))))\n")))
+         (dp0-r (sh/exec-cmd (list st "--call" "xa-air-opt-ipa-lr-text" "--file-arg" dp0-p "--raw") "")) (lgb-r (sh/exec-cmd (list st "--call" "xa-air-opt-ipa-lr-text" "--file-arg" lgb-p "--raw") ""))
+         (ca (aos-w11-run-airl perf st tmp "core" "r18cmpa" (aos-w11b-r18-cmp-mod nil))) (cb (aos-w11-run-airl perf st tmp "core" "r18cmpb" (aos-w11b-r18-cmp-mod t)))
+         (c1-gvn (aos-w11-run-airl perf st tmp "core" "r19c1" (cat "(air-module r19c1 (func f ((k i64) (y i64) (u b1)) -> (i64) (attrs)\n  (block e ((k i64) (y i64) (u b1)) (= (" x97 " i64) (l.add k y)) (= (" u97 " i64) (l.add k y)) (= (c i64) (l.mul " u97 " k)) (br u a b)) (block a () (= (d i64) (l.xor c " u97 ")) (ret d)) (block b () (= (g i64) (l.mul " x97 " c)) (ret g))))\n")))
+         (m1-lp (aos-w11-run-airl perf st tmp "core" "r19lp" (cat "(air-module r19lp (func f () -> (i64) (attrs loop-opt (effects trap div))\n  (block entry () (jump (head (i 0)))) (block head ((" x97 " i64)) (= (" u97 " b1) (l.lt " x97 " (i 8))) (br " u97 " chk exit)) (block chk () (= (ge b1) (l.ge " x97 " (i 0))) (br ge body bad)) (block body () (= (nx i64) (l.add " x97 " (i 1))) (jump (head nx))) (block exit () (ret " x97 ")) (block bad () (ret (i 99)))))\n")))
+         (pr (aos-w11b-r15-pairs perf st tmp b-ins b-al 0 12 t t t))
+         (ok-s (check-ok "Wave 11B R15-R19 soundness (JT @0, v.store, H1 lbv:, C1/H1 GVN >96B CSE, M1 97B loop range, cmp-lg spill)"
+                 (and (not (fx= (cdr jt2-neg) -2)) (fx= (aos-w11b-count-sub (car jt2-neg) "(br c2 yes no)" 0 0) 1) (fx= (aos-w11b-count-sub (car jt2-neg) "(br c1 (j @0) no)" 0 0) 1)
+                      (not (fx= (cdr jt3-neg) -2)) (fx= (aos-w11b-count-sub (car jt3-neg) "(br c2 yes no)" 0 0) 1) (fx= (aos-w11b-count-sub (car jt3-neg) "(br c1 (j @0) no)" 0 0) 1)
+                      (not (fx= (cdr pi-neg) -2)) (fx= (aos-w11b-count-sub (car pi-neg) "(l.load " 0 0) 2) (not (fx= (cdr vs-neg) -2)) (fx= (aos-w11b-count-sub (car vs-neg) "(l.load " 0 0) 2)
+                      (not (fx= (cdr vs-f) -2)) (fx= (aos-w11b-count-sub (car vs-f) "(l.load " 0 0) 4)
+                      (= (at hc 0) 0) (= (at hr 0) 0) (fx>= (string-find (at hr 1) "(207 163 #(err \"Index out of bounds" 0) 0)
+                      (= (at dp0-r 0) 0) (fx>= (string-find (at dp0-r 1) "(l.ult j l8)" 0) 0) (= (at lgb-r 0) 0) (fx< (string-find (at lgb-r 1) "(l.ult j l8)" 0) 0)
+                      (not (fx= (cdr ca) -2)) (fx< (string-find (car ca) "q2" 0) 0) (not (fx= (cdr cb) -2)) (fx< (string-find (car cb) "q2" 0) 0)
+                      (not (fx= (cdr c1-gvn) -2)) (fx< (string-find (car c1-gvn) u97 0) 0) (not (fx= (cdr m1-lp) -2)) (fx< (string-find (car m1-lp) "(i 99)" 0) 0) (at pr 0))))
+         (ok-a (check-ok "Wave 11B R15-R19 alloc O(N) scaling (all 13 shapes incl. br-parg, live-inst, pfd <= 6.5x)" (at pr 1)))
+         (ok-p (aos-check-perf-guard "Wave 11B R15-R19 insn O(N) scaling (all 13 shapes incl. br-parg, live-inst, pfd <= 6.5x)" (fx> (len perf) 0) (at pr 2))))
+    (and ok-s ok-a ok-p)))
+
+;; Verify Wave 11B R14 permanent guards: Opus/Neon/Astra `@0` compact-key injectivity (source -O1/-O2 + AIR-L/JT/AIR-H),
+;; Neon/Opus `-O2` `v.store` compact `pvec`/`string` load keep-p, and Astra R13 M1-M6 fail-closed O(N) scaling (<= 6.5x).
+(def- aos-w11b-check-jt-r14-guards ((perf str) (st str) (tmp str) (b-ins i64) (b-al i64)) -> bool (!io !fs-rw !exec !try)
+  (let* ((s100 (strbuf-to-str (aos-w11b-rep-a (strbuf-push-str! (strbuf-new 104) "s") 100)))
+         (i100 (strbuf-to-str (aos-w11b-rep-a (strbuf-push-str! (strbuf-new 104) "i") 100)))
+         (h1-src (cat tmp "/w11b_r14_h1.aln"))
+         (_ (write-file h1-src
+              (cat "(def f (" s100 " @0 " i100 " @1)\n  (if (< (byte " s100 " 0) 100)\n    (let* ((a (byte " s100 " @1)) (b (byte @0 " i100 ")))\n"
+                   "      (if (= a b) (list a b) (list b (byte @0 " i100 ") a (len " s100 ")))) nil))\n"
+                   "(def xa-cli-main () -> i64 (!io) (print (str (f \"abcdef\" \"uvwxyz\" 1 4))) 0)\n")))
+         (c1 (sh/exec-cmd (list "./build/alien" "--lib-dir" "lib" "--no-macro-cache" "--file" h1-src "-O1" "--bin" (cat tmp "/r14_h1_o1")) ""))
+         (c2 (sh/exec-cmd (list "./build/alien" "--lib-dir" "lib" "--no-macro-cache" "--file" h1-src "-O2" "--bin" (cat tmp "/r14_h1_o2")) ""))
+         (r1 (if (= (at c1 0) 0) (sh/exec-cmd (list (cat tmp "/r14_h1_o1")) "") (list 1 "" "")))
+         (r2 (if (= (at c2 0) 0) (sh/exec-cmd (list (cat tmp "/r14_h1_o2")) "") (list 1 "" "")))
+         (x97 (strbuf-to-str (aos-w11b-rep-a (strbuf-push-str! (strbuf-new 104) "x") 96)))
+         (min-r (aos-w11-run-airl perf st tmp "core" "r14min"
+                  (cat "(air-module m (func f ((" x97 " i64) (@0 i64)) -> (i64) (attrs)\n  (block entry ((" x97 " i64) (@0 i64)) (= (a i64) (l.sub " x97 " @0)) (= (b i64) (l.sub @0 " x97 ")) (= (r i64) (l.sub a b)) (ret r))))\n")))
+         (vs-p (aos-w11-run-airl perf st tmp "core" "r14vsp"
+                 (cat "(air-module vp (func f ((" x97 " val (kind i64-vec)) (p ptr) (vv (vec i8 16)) (c b1)) -> (i64) (attrs loop-opt (effects read write))\n"
+                      "  (block entry ((" x97 " val (kind i64-vec)) (p ptr) (vv (vec i8 16)) (c b1)) (= (vb i64) (l.val.bits " x97 ")) (= (n0 i64) (l.load (type i64) " x97 " (i 3))) (br c b1 b2))\n"
+                      "  (block b1 () (v.store (type (vec i8 16)) " x97 " (i 16) vv) (= (n1 i64) (l.load (type i64) " x97 " (i 3))) (= (r i64) (l.add n0 n1)) (= (r2 i64) (l.add r vb)) (ret r2))\n  (block b2 () (ret n0))))\n")))
+         (vs-s (aos-w11-run-airl perf st tmp "core" "r14vss"
+                 (cat "(air-module vs (func f ((" x97 " val (kind string)) (p ptr) (vv (vec i8 16)) (c b1)) -> (i64) (attrs loop-opt (effects read write))\n"
+                      "  (block entry ((" x97 " val (kind string)) (p ptr) (vv (vec i8 16)) (c b1)) (= (vb i64) (l.val.bits " x97 ")) (= (n0 i64) (l.load (type i64) " x97 " (i 6))) (br c b1 b2))\n"
+                      "  (block b1 () (v.store (type (vec i8 16)) " x97 " (i 16) vv) (= (n1 i64) (l.load (type i64) " x97 " (i 6))) (= (r i64) (l.add n0 n1)) (= (r2 i64) (l.add r vb)) (ret r2))\n  (block b2 () (ret n0))))\n")))
+         (j2-lo (aos-w11b-run-both perf st tmp "j2_512" (aos-w11b-r14-joins-mod t 512))) (j2-hi (aos-w11b-run-both perf st tmp "j2_2048" (aos-w11b-r14-joins-mod t 2048)))
+         (jm-lo (aos-w11b-run-both perf st tmp "jm_512" (aos-w11b-r14-joins-mod nil 512))) (jm-hi (aos-w11b-run-both perf st tmp "jm_2048" (aos-w11b-r14-joins-mod nil 2048)))
+         (wo-lo (aos-w11b-run-both perf st tmp "wo1024" (aos-w11b-r14-wout2-mod 1024))) (wo-hi (aos-w11b-run-both perf st tmp "wo4096" (aos-w11b-r14-wout2-mod 4096)))
+         (dn-lo (aos-w11b-run-both perf st tmp "dn1024" (aos-w11b-r14-domne-mod 1024))) (dn-hi (aos-w11b-run-both perf st tmp "dn4096" (aos-w11b-r14-domne-mod 4096)))
+         (rr-lo (aos-w11b-run-both perf st tmp "rr1024" (aos-w11b-r14-m56-mod 0 1024))) (rr-hi (aos-w11b-run-both perf st tmp "rr4096" (aos-w11b-r14-m56-mod 0 4096)))
+         (tc-lo (aos-w11b-run-both perf st tmp "tc256" (aos-w11b-r14-m56-mod 1 256))) (tc-hi (aos-w11b-run-both perf st tmp "tc1024" (aos-w11b-r14-m56-mod 1 1024)))
+         (un-lo (aos-w11b-run-both perf st tmp "un512" (aos-w11b-r14-m56-mod 2 512))) (un-hi (aos-w11b-run-both perf st tmp "un2048" (aos-w11b-r14-m56-mod 2 2048)))
+         (ok-s (check-ok "Wave 11B R14 soundness (@0 compact-key escape -O1/-O2 & AIR-L l.sub + -O2 v.store pvec/string load CSE)"
+                 (and (= (at c1 0) 0) (= (at c2 0) 0) (= (at r1 0) 0) (= (at r2 0) 0)
+                      (equal (line1 (at r1 1)) "(118 118 101 6)") (equal (line1 (at r2 1)) "(118 118 101 6)")
+                      (not (fx= (cdr min-r) -2)) (fx>= (string-find (car min-r) "(l.sub a b)" 0) 0)
+                      (not (fx= (cdr vs-p) -2)) (fx= (aos-w11b-count-sub (car vs-p) "(l.load " 0 0) 1)
+                      (not (fx= (cdr vs-s) -2)) (fx= (aos-w11b-count-sub (car vs-s) "(l.load " 0 0) 1)
+                      (at j2-lo 0) (at j2-hi 0) (at jm-lo 0) (at jm-hi 0) (at wo-lo 0) (at wo-hi 0)
+                      (at dn-lo 0) (at dn-hi 0) (at rr-lo 0) (at rr-hi 0) (at tc-lo 0) (at tc-hi 0) (at un-lo 0) (at un-hi 0))))
+         (ok-a (check-ok "Wave 11B R14 allocation O(N) scaling (joins2big, j3max256, wout2, domne, refroot-O2, tcval, unaa <= 6.5x)"
+                 (and (aos-w11b-pair-ok b-al (at j2-lo 2) (at j2-hi 2) 65) (aos-w11b-pair-ok b-al (at jm-lo 2) (at jm-hi 2) 65)
+                      (aos-w11b-pair-ok b-al (at wo-lo 2) (at wo-hi 2) 65) (aos-w11b-pair-ok b-al (at dn-lo 2) (at dn-hi 2) 65)
+                      (aos-w11b-pair-ok b-al (at rr-lo 2) (at rr-hi 2) 65) (aos-w11b-pair-ok b-al (at tc-lo 2) (at tc-hi 2) 65)
+                      (aos-w11b-pair-ok b-al (at un-lo 2) (at un-hi 2) 65))))
+         (ok-p (aos-check-perf-guard "Wave 11B R14 insn O(N) scaling (joins2big, j3max256, wout2, domne, refroot-O2, tcval, unaa <= 6.5x)"
+                 (fx> (len perf) 0)
+                 (and (aos-w11b-pair-ok b-ins (at j2-lo 1) (at j2-hi 1) 65) (aos-w11b-pair-ok b-ins (at jm-lo 1) (at jm-hi 1) 65)
+                      (aos-w11b-pair-ok b-ins (at wo-lo 1) (at wo-hi 1) 65) (aos-w11b-pair-ok b-ins (at dn-lo 1) (at dn-hi 1) 65)
+                      (aos-w11b-pair-ok b-ins (at rr-lo 1) (at rr-hi 1) 65) (aos-w11b-pair-ok b-ins (at tc-lo 1) (at tc-hi 1) 65)
+                      (aos-w11b-pair-ok b-ins (at un-lo 1) (at un-hi 1) 65)))))
+    (and ok-s ok-a ok-p (aos-w11b-check-jt-r15-guards perf st tmp b-ins b-al))))
+
+;; Verify Wave 11B R13 permanent guards (Opus M1 callbar-chain, M2 joins3; Astra M1 wide/hwide, M2 many, M4 uses,
+;; M5 edge, M6 dom, M7 longpar) with fail-closed O(N) insn & alloc bounds (<= 6.5x) plus threading parity.
+(def- aos-w11b-check-jt-r13-guards ((perf str) (st str) (tmp str) (b-ins i64) (b-al i64)) -> bool (!io !fs-rw !exec !try)
+  (let* ((hb (aos-w11b-run-airh-both perf st tmp "hb13" "(air-module hb (func f ((p val)) -> (val) (attrs) (block entry ((p val)) (ret p))))"))
+         (hb-ins (at hb 1)) (hb-al (at hb 2)) (perf-ok (fx> (len perf) 0))
+         (wd-lo (aos-w11b-run-both perf st tmp "wd2048" (aos-w11b-r13-wide-mod nil 2048))) (wd-hi (aos-w11b-run-both perf st tmp "wd8192" (aos-w11b-r13-wide-mod nil 8192)))
+         (hw-lo (aos-w11b-run-airh-both perf st tmp "hw2048" (aos-w11b-r13-wide-mod t 2048))) (hw-hi (aos-w11b-run-airh-both perf st tmp "hw8192" (aos-w11b-r13-wide-mod t 8192)))
+         (mn-lo (aos-w11b-run-both perf st tmp "mn512" (aos-w11b-r13-straight-mod t 512))) (mn-hi (aos-w11b-run-both perf st tmp "mn2048" (aos-w11b-r13-straight-mod t 2048)))
+         (us-lo (aos-w11b-run-both perf st tmp "us512" (aos-w11b-r13-straight-mod nil 512))) (us-hi (aos-w11b-run-both perf st tmp "us2048" (aos-w11b-r13-straight-mod nil 2048)))
+         (ed-f (aos-w11-run-airl perf st tmp "core" "edf" (aos-w11b-r13-edge-mod 8)))
+         (ed-lo (aos-w11b-run-both perf st tmp "ed512" (aos-w11b-r13-edge-mod 512))) (ed-hi (aos-w11b-run-both perf st tmp "ed2048" (aos-w11b-r13-edge-mod 2048)))
+         (dm-lo (aos-w11b-run-both perf st tmp "dm1024" (aos-w11b-r13-dec-mod t 1024))) (dm-hi (aos-w11b-run-both perf st tmp "dm4096" (aos-w11b-r13-dec-mod t 4096)))
+         (lp-lo (aos-w11b-run-both perf st tmp "lp1024" (aos-w11b-r13-dec-mod nil 1024))) (lp-hi (aos-w11b-run-both perf st tmp "lp4096" (aos-w11b-r13-dec-mod nil 4096)))
+         (cc-f (aos-w11-run-airl perf st tmp "core" "ccf" (aos-w11b-r13-callchain-mod 8)))
+         (cc-lo (aos-w11b-run-both perf st tmp "cc512" (aos-w11b-r13-callchain-mod 512))) (cc-hi (aos-w11b-run-both perf st tmp "cc2048" (aos-w11b-r13-callchain-mod 2048)))
+         (j3-f (aos-w11-run-airl perf st tmp "core" "j3f" (aos-w11b-r13-joins3-mod 8)))
+         (j3-lo (aos-w11b-run-both perf st tmp "j3_512" (aos-w11b-r13-joins3-mod 512))) (j3-hi (aos-w11b-run-both perf st tmp "j3_2048" (aos-w11b-r13-joins3-mod 2048)))
+         (ok-f (check-ok "Wave 11B R13 parity (edge 7/7, callbar-chain 7/7, joins3 16/16 threading + wide/hwide/many/uses/dom/longpar ok)"
+                 (and (at hb 0) (at wd-lo 0) (at wd-hi 0) (at hw-lo 0) (at hw-hi 0) (at mn-lo 0) (at mn-hi 0)
+                      (at us-lo 0) (at us-hi 0) (at ed-lo 0) (at ed-hi 0) (at dm-lo 0) (at dm-hi 0)
+                      (at lp-lo 0) (at lp-hi 0) (at cc-lo 0) (at cc-hi 0) (at j3-lo 0) (at j3-hi 0)
+                      (not (fx= (cdr ed-f) -2)) (not (fx= (cdr cc-f) -2)) (not (fx= (cdr j3-f) -2))
+                      (fx= (aos-w11b-count-sub (car ed-f) "(jump yes)" 0 0) 7)
+                      (fx>= (aos-w11b-count-sub (car cc-f) " yes " 0 0) 8)
+                      (equal (at cc-lo 3) "\"516\"") (equal (at cc-hi 3) "\"2052\"")
+                      (fx= (aos-w11b-count-sub (car j3-f) "(jump yes)" 0 0) 16))))
+         (ok-a (check-ok "Wave 11B R13 allocation O(N) scaling (wide, hwide, many, uses, edge, dom, longpar, callbar-chain, joins3 <= 6.5x)"
+                 (and (aos-w11b-pair-ok b-al (at wd-lo 2) (at wd-hi 2) 65) (aos-w11b-pair-ok hb-al (at hw-lo 2) (at hw-hi 2) 65) (aos-w11b-pair-ok b-al (at mn-lo 2) (at mn-hi 2) 65)
+                      (aos-w11b-pair-ok b-al (at us-lo 2) (at us-hi 2) 65) (aos-w11b-pair-ok b-al (at ed-lo 2) (at ed-hi 2) 65) (aos-w11b-pair-ok b-al (at dm-lo 2) (at dm-hi 2) 65)
+                      (aos-w11b-pair-ok b-al (at lp-lo 2) (at lp-hi 2) 65) (aos-w11b-pair-ok b-al (at cc-lo 2) (at cc-hi 2) 65) (aos-w11b-pair-ok b-al (at j3-lo 2) (at j3-hi 2) 65))))
+         (ok-p (aos-check-perf-guard "Wave 11B R13 insn O(N) scaling (wide, hwide, many, uses, edge, dom, longpar, callbar-chain, joins3 <= 6.5x)"
+                 perf-ok
+                 (and (aos-w11b-pair-ok b-ins (at wd-lo 1) (at wd-hi 1) 65) (aos-w11b-pair-ok hb-ins (at hw-lo 1) (at hw-hi 1) 65) (aos-w11b-pair-ok b-ins (at mn-lo 1) (at mn-hi 1) 65)
+                      (aos-w11b-pair-ok b-ins (at us-lo 1) (at us-hi 1) 65) (aos-w11b-pair-ok b-ins (at ed-lo 1) (at ed-hi 1) 65) (aos-w11b-pair-ok b-ins (at dm-lo 1) (at dm-hi 1) 65)
+                      (aos-w11b-pair-ok b-ins (at lp-lo 1) (at lp-hi 1) 65) (aos-w11b-pair-ok b-ins (at cc-lo 1) (at cc-hi 1) 65) (aos-w11b-pair-ok b-ins (at j3-lo 1) (at j3-hi 1) 65)))))
+    (and ok-f ok-a ok-p)))
+
+;; Verify Wave 11B R10-R12 JT guards (AIR-H distinct long keys, sat32, revhub, same16, chain2, GVN-substituted alias
+;; edge args, and store-filtered availability barrier projection) with fail-closed insn & alloc O(N) bounds.
+(def- aos-w11b-check-jt-r10-guards ((perf str) (st str) (tmp str) (b-ins i64) (b-al i64)) -> bool (!io !fs-rw !exec !try)
+  (let* ((hb (aos-w11b-run-airh-both perf st tmp "hb" "(air-module hb (func f ((p val)) -> (val) (attrs) (block entry ((p val)) (ret p))))"))
+         (hb-ins (at hb 1)) (hb-al (at hb 2)) (perf-ok (fx> (len perf) 0))
+         (hf-lo (aos-w11b-run-airh-both perf st tmp "hf512" (aos-w11b-r10-airh-fxlt-mod 512))) (hf-hi (aos-w11b-run-airh-both perf st tmp "hf2048" (aos-w11b-r10-airh-fxlt-mod 2048)))
+         (sat-f (aos-w11-run-airl perf st tmp "core" "satf" (aos-w11b-r10-sat-mod 40)))
+         (sat-lo (aos-w11b-run-both perf st tmp "sat512" (aos-w11b-r10-sat-mod 512))) (sat-hi (aos-w11b-run-both perf st tmp "sat2048" (aos-w11b-r10-sat-mod 2048)))
+         (hub-lo (aos-w11b-run-both perf st tmp "hub1000" (aos-w11b-r10-revhub-mod 1000))) (hub-hi (aos-w11b-run-both perf st tmp "hub4000" (aos-w11b-r10-revhub-mod 4000)))
+         (s16-f (aos-w11-run-airl perf st tmp "core" "s16f" (aos-w11b-r11-same16-mod 8)))
+         (s16-lo (aos-w11b-run-both perf st tmp "s16_512" (aos-w11b-r11-same16-mod 512))) (s16-hi (aos-w11b-run-both perf st tmp "s16_2048" (aos-w11b-r11-same16-mod 2048)))
+         (c2-f (aos-w11-run-airl perf st tmp "core" "c2f" (aos-w11b-r11-chain2-mod 8)))
+         (c2-lo (aos-w11b-run-both perf st tmp "c2_512" (aos-w11b-r11-chain2-mod 512))) (c2-hi (aos-w11b-run-both perf st tmp "c2_2048" (aos-w11b-r11-chain2-mod 2048)))
+         (al-f (aos-w11-run-airl perf st tmp "core" "alf" (aos-w11b-r12-alias-mod 8)))
+         (al-lo (aos-w11b-run-both perf st tmp "al_512" (aos-w11b-r12-alias-mod 512))) (al-hi (aos-w11b-run-both perf st tmp "al_2048" (aos-w11b-r12-alias-mod 2048)))
+         (sb-f (aos-w11-run-airl perf st tmp "core" "sbf" (aos-w11b-r12-storebar-mod 8)))
+         (sb-lo (aos-w11b-run-both perf st tmp "sb_512" (aos-w11b-r12-storebar-mod 512))) (sb-hi (aos-w11b-run-both perf st tmp "sb_2048" (aos-w11b-r12-storebar-mod 2048)))
+         (ok-f (check-ok "Wave 11B R10-R12 JT parity (sat32, same16, chain2, alias & storebar 7/7 threading + AIR-H & revhub ok)"
+                 (and (at hb 0) (at hf-lo 0) (at hf-hi 0)
+                      (not (fx= (cdr sat-f) -2)) (not (fx= (cdr s16-f) -2)) (not (fx= (cdr c2-f) -2)) (not (fx= (cdr al-f) -2)) (not (fx= (cdr sb-f) -2))
+                      (fx= (aos-w11b-count-sub (car sat-f) "(jump yes)" 0 0) 7) (fx= (aos-w11b-count-sub (car s16-f) "(jump yes)" 0 0) 7)
+                      (fx= (aos-w11b-count-sub (car c2-f) "(jump yes)" 0 0) 7) (fx= (aos-w11b-count-sub (car al-f) "(jump yes)" 0 0) 7) (fx= (aos-w11b-count-sub (car sb-f) "(jump yes)" 0 0) 7)
+                      (at sat-lo 0) (at sat-hi 0) (at hub-lo 0) (at hub-hi 0)
+                      (at s16-lo 0) (at s16-hi 0) (at c2-lo 0) (at c2-hi 0)
+                      (at al-lo 0) (at al-hi 0) (at sb-lo 0) (at sb-hi 0))))
+         (ok-a (check-ok "Wave 11B R10-R12 JT allocation O(N) scaling (AIR-H fxlt, sat32, revhub, same16, chain2, alias, storebar <= 6.5x)"
+                 (and (aos-w11b-pair-ok hb-al (at hf-lo 2) (at hf-hi 2) 65)
+                      (aos-w11b-pair-ok b-al (at sat-lo 2) (at sat-hi 2) 65)
+                      (aos-w11b-pair-ok b-al (at hub-lo 2) (at hub-hi 2) 65)
+                      (aos-w11b-pair-ok b-al (at s16-lo 2) (at s16-hi 2) 65)
+                      (aos-w11b-pair-ok b-al (at c2-lo 2) (at c2-hi 2) 65)
+                      (aos-w11b-pair-ok b-al (at al-lo 2) (at al-hi 2) 65)
+                      (aos-w11b-pair-ok b-al (at sb-lo 2) (at sb-hi 2) 65))))
+         (ok-p (aos-check-perf-guard "Wave 11B R10-R12 JT insn O(N) scaling (AIR-H fxlt, sat32, revhub, same16, chain2, alias, storebar <= 6.5x)"
+                 perf-ok
+                 (and (aos-w11b-pair-ok hb-ins (at hf-lo 1) (at hf-hi 1) 65)
+                      (aos-w11b-pair-ok b-ins (at sat-lo 1) (at sat-hi 1) 65)
+                      (aos-w11b-pair-ok b-ins (at hub-lo 1) (at hub-hi 1) 65)
+                      (aos-w11b-pair-ok b-ins (at s16-lo 1) (at s16-hi 1) 65)
+                      (aos-w11b-pair-ok b-ins (at c2-lo 1) (at c2-hi 1) 65)
+                      (aos-w11b-pair-ok b-ins (at al-lo 1) (at al-hi 1) 65)
+                      (aos-w11b-pair-ok b-ins (at sb-lo 1) (at sb-hi 1) 65)))))
+    (and ok-f ok-a ok-p)))
+
+;; True when both `lo` and `hi` exceed `base` (fail-closed on missing `-1` counters) and net ratio <= `max10 / 10`.
+(def- aos-w11b-pair-ok ((base i64) (lo i64) (hi i64) (max10 i64)) -> bool
+  (and (fx> base 0) (fx> lo base) (fx> hi base) (aos-ratio-live-ok base lo hi max10)))
+
+;; Verify Wave 11B R9 additional JT guards (Opus nested ifs, Astra ternary `l.fma`, long GVN rep, reconvergent leaves)
+;; with fail-closed positive-net instruction and allocation O(N) assertions plus threading parity.
+(def- aos-w11b-check-jt-r9-guards ((perf str) (st str) (tmp str) (b-ins i64) (b-al i64)) -> bool (!io !fs-rw !exec !try)
+  (let* ((lr-f (aos-w11-run-airl perf st tmp "core" "lrf" (aos-w11b-r9-longrep-mod 8)))
+         (rc-f (aos-w11-run-airl perf st tmp "core" "rcf" (aos-w11b-r9-reconv-mod 8)))
+         (ns-lo (aos-w11b-run-both perf st tmp "ns500" (aos-w11b-r9-nest-mod 500)))
+         (ns-hi (aos-w11b-run-both perf st tmp "ns2000" (aos-w11b-r9-nest-mod 2000)))
+         (fm-lo (aos-w11b-run-both perf st tmp "fm512" (aos-w11b-r9-fma-mod 512)))
+         (fm-hi (aos-w11b-run-both perf st tmp "fm2048" (aos-w11b-r9-fma-mod 2048)))
+         (lr-lo (aos-w11b-run-both perf st tmp "lr512" (aos-w11b-r9-longrep-mod 512)))
+         (lr-hi (aos-w11b-run-both perf st tmp "lr2048" (aos-w11b-r9-longrep-mod 2048)))
+         (rc-lo (aos-w11b-run-both perf st tmp "rc512" (aos-w11b-r9-reconv-mod 512)))
+         (rc-hi (aos-w11b-run-both perf st tmp "rc2048" (aos-w11b-r9-reconv-mod 2048)))
+         (ok-f (check-ok "Wave 11B R9 JT parity (long GVN rep 7/7 & reconvergent 2-pred 7/7 threading)"
+                 (and (not (fx= (cdr lr-f) -2)) (not (fx= (cdr rc-f) -2))
+                      (fx= (aos-w11b-count-sub (car lr-f) "(jump yes)" 0 0) 7)
+                      (fx= (aos-w11b-count-sub (car rc-f) "(jump yes)" 0 0) 7)
+                      (at ns-lo 0) (at ns-hi 0) (at fm-lo 0) (at fm-hi 0)
+                      (at lr-lo 0) (at lr-hi 0) (at rc-lo 0) (at rc-hi 0))))
+         (ok-a (check-ok "Wave 11B R9 JT allocation O(N) scaling (nested-if 500->2000, l.fma, longrep, reconv <= 6.5x)"
+                 (and (aos-w11b-pair-ok b-al (at ns-lo 2) (at ns-hi 2) 65)
+                      (aos-w11b-pair-ok b-al (at fm-lo 2) (at fm-hi 2) 65)
+                      (aos-w11b-pair-ok b-al (at lr-lo 2) (at lr-hi 2) 65)
+                      (aos-w11b-pair-ok b-al (at rc-lo 2) (at rc-hi 2) 65))))
+         (ok-p (aos-check-perf-guard "Wave 11B R9 JT insn O(N) scaling (nested-if 500->2000, l.fma, longrep, reconv <= 6.5x)"
+                 (fx> (len perf) 0)
+                 (and (aos-w11b-pair-ok b-ins (at ns-lo 1) (at ns-hi 1) 65)
+                      (aos-w11b-pair-ok b-ins (at fm-lo 1) (at fm-hi 1) 65)
+                      (aos-w11b-pair-ok b-ins (at lr-lo 1) (at lr-hi 1) 65)
+                      (aos-w11b-pair-ok b-ins (at rc-lo 1) (at rc-hi 1) 65)))))
+    (and ok-f ok-a ok-p)))
+
+;; Verify Wave 11B R7/R8/R9 JT guards: 95/96/97-byte `?key` parity, 96/97-byte long-local->short-rep parity (with/without
+;; `'flk`), 10-key delta & forked-subtree `p0 -> yes` parity, plus fail-closed instruction & allocation O(N) scaling
+;; across C*D, M1-A/B/C/D, Opus M1 (500->2000), M2-hit, M3-pos, M4-fork, nested-if, l.fma, longrep, and reconv.
+(def- aos-w11b-check-jt-r7-guards ((perf str)) -> bool (!io !fs-rw !exec !try)
+  (let* ((st (tk/resolve-selftest-compiler))
+         (tmp (cat "/tmp/aos_w11b_r9_" (str (sys-time-ns))))
+         (_mk (sh/mkdir-p tmp))
+         (tiny "(air-module b (func f ((p val)) -> (val) (attrs) (block entry ((p val)) (ret p))))")
+         (base-b (aos-w11b-run-both perf st tmp "base" tiny))
+         (b-ins (at base-b 1)) (b-al (at base-b 2))
+         (m95 (aos-w11-run-airl perf st tmp "core" "m95" (aos-w11b-m2-mod 87)))
+         (m96 (aos-w11-run-airl perf st tmp "core" "m96" (aos-w11b-m2-mod 88)))
+         (m97 (aos-w11-run-airl perf st tmp "core" "m97" (aos-w11b-m2-mod 89)))
+         (sh96 (aos-w11-run-airl perf st tmp "core" "sh96" (aos-w11b-r8-shrink-mod 96 nil)))
+         (sh97 (aos-w11-run-airl perf st tmp "core" "sh97" (aos-w11b-r8-shrink-mod 97 nil)))
+         (sh97f (aos-w11-run-airl perf st tmp "core" "sh97f" (aos-w11b-r8-shrink-mod 97 t)))
+         (c10-f (aos-w11-run-airl perf st tmp "core" "c10f" (aos-w11b-r7-mod 8 2)))
+         (m4-f (aos-w11-run-airl perf st tmp "core" "m4f" (aos-w11b-r8-m4-mod 8)))
+         (cd-lo (aos-w11b-run-both perf st tmp "cd250" (aos-w11b-opus-m1-mod 250 300)))
+         (cd-hi (aos-w11b-run-both perf st tmp "cd1000" (aos-w11b-opus-m1-mod 1000 1200)))
+         (m1a-lo (aos-w11b-run-both perf st tmp "m1a512" (aos-w11b-r7-mod 512 0)))
+         (m1a-hi (aos-w11b-run-both perf st tmp "m1a2048" (aos-w11b-r7-mod 2048 0)))
+         (m1b-lo (aos-w11b-run-both perf st tmp "m1b512" (aos-w11b-r7-mod 512 1)))
+         (m1b-hi (aos-w11b-run-both perf st tmp "m1b2048" (aos-w11b-r7-mod 2048 1)))
+         (m1c-lo (aos-w11b-run-both perf st tmp "m1c512" (aos-w11b-r7-mod 512 2)))
+         (m1c-hi (aos-w11b-run-both perf st tmp "m1c2048" (aos-w11b-r7-mod 2048 2)))
+         (m1d-lo (aos-w11b-run-both perf st tmp "m1d512" (aos-w11b-r7-mod 512 3)))
+         (m1d-hi (aos-w11b-run-both perf st tmp "m1d2048" (aos-w11b-r7-mod 2048 3)))
+         (om1-lo (aos-w11b-run-both perf st tmp "om500" (aos-w11b-r8-opus-m1-mod 500)))
+         (om1-hi (aos-w11b-run-both perf st tmp "om2000" (aos-w11b-r8-opus-m1-mod 2000)))
+         (m2-lo (aos-w11b-run-both perf st tmp "m2_250" (aos-w11b-r8-m2-mod 250 300)))
+         (m2-hi (aos-w11b-run-both perf st tmp "m2_1000" (aos-w11b-r8-m2-mod 1000 1200)))
+         (m3-lo (aos-w11b-run-both perf st tmp "m3_512" (aos-w11b-r8-m3-mod 512)))
+         (m3-hi (aos-w11b-run-both perf st tmp "m3_2048" (aos-w11b-r8-m3-mod 2048)))
+         (m4-lo (aos-w11b-run-both perf st tmp "m4_512" (aos-w11b-r8-m4-mod 512)))
+         (m4-hi (aos-w11b-run-both perf st tmp "m4_2048" (aos-w11b-r8-m4-mod 2048)))
+         (ok-r9 (aos-w11b-check-jt-r9-guards perf st tmp b-ins b-al))
+         (ok-r10 (aos-w11b-check-jt-r10-guards perf st tmp b-ins b-al))
+         (ok-r13 (aos-w11b-check-jt-r13-guards perf st tmp b-ins b-al))
+         (ok-r14 (aos-w11b-check-jt-r14-guards perf st tmp b-ins b-al))
+         (_rm (sh/rm-rf tmp))
+         (ok-f (check-ok "Wave 11B R8 JT parity (95/96/97B qkey, 96/97B long-local->short-rep, 10-delta & forked p0 threading)"
+                 (and (at base-b 0) (not (fx= (cdr m95) -2)) (not (fx= (cdr m96) -2)) (not (fx= (cdr m97) -2))
+                      (not (fx= (cdr sh96) -2)) (not (fx= (cdr sh97) -2)) (not (fx= (cdr sh97f) -2))
+                      (not (fx= (cdr c10-f) -2)) (not (fx= (cdr m4-f) -2))
+                      (fx= (aos-w11b-count-sub (car m95) "(jump no)" 0 0) 4)
+                      (fx= (aos-w11b-count-sub (car m96) "(jump no)" 0 0) 4)
+                      (fx= (aos-w11b-count-sub (car m97) "(jump no)" 0 0) 4)
+                      (fx>= (string-find (car sh96) "(br q0 yes no)" 0) 0)
+                      (fx>= (string-find (car sh97) "(br q0 yes no)" 0) 0)
+                      (fx>= (string-find (car sh97f) "(br q0 yes no)" 0) 0)
+                      (fx>= (string-find (car c10-f) "(br q0 yes no)" 0) 0)
+                      (fx>= (string-find (car m4-f) "(br q0 yes no)" 0) 0)
+                      (at cd-lo 0) (at cd-hi 0) (at m1a-lo 0) (at m1a-hi 0) (at m1b-lo 0) (at m1b-hi 0)
+                      (at m1c-lo 0) (at m1c-hi 0) (at m1d-lo 0) (at m1d-hi 0) (at om1-lo 0) (at om1-hi 0)
+                      (at m2-lo 0) (at m2-hi 0) (at m3-lo 0) (at m3-hi 0) (at m4-lo 0) (at m4-hi 0))))
+         (ok-a (check-ok "Wave 11B R8 JT allocation O(N) scaling (C*D, M1-A/B/C/D, Opus-M1, M2-hit, M3-pos, M4-fork <= 6.5x)"
+                 (and (aos-w11b-pair-ok b-al (at cd-lo 2) (at cd-hi 2) 65)
+                      (aos-w11b-pair-ok b-al (at m1a-lo 2) (at m1a-hi 2) 65)
+                      (aos-w11b-pair-ok b-al (at m1b-lo 2) (at m1b-hi 2) 65)
+                      (aos-w11b-pair-ok b-al (at m1c-lo 2) (at m1c-hi 2) 65)
+                      (aos-w11b-pair-ok b-al (at m1d-lo 2) (at m1d-hi 2) 65)
+                      (aos-w11b-pair-ok b-al (at om1-lo 2) (at om1-hi 2) 65)
+                      (aos-w11b-pair-ok b-al (at m2-lo 2) (at m2-hi 2) 65)
+                      (aos-w11b-pair-ok b-al (at m3-lo 2) (at m3-hi 2) 65)
+                      (aos-w11b-pair-ok b-al (at m4-lo 2) (at m4-hi 2) 65))))
+         (ok-p (aos-check-perf-guard "Wave 11B R8 JT insn O(N) scaling (C*D, M1-A/B/C/D, Opus-M1, M2-hit, M3-pos, M4-fork <= 6.5x)"
+                 (fx> (len perf) 0)
+                 (and (aos-w11b-pair-ok b-ins (at cd-lo 1) (at cd-hi 1) 65)
+                      (aos-w11b-pair-ok b-ins (at m1a-lo 1) (at m1a-hi 1) 65)
+                      (aos-w11b-pair-ok b-ins (at m1b-lo 1) (at m1b-hi 1) 65)
+                      (aos-w11b-pair-ok b-ins (at m1c-lo 1) (at m1c-hi 1) 65)
+                      (aos-w11b-pair-ok b-ins (at m1d-lo 1) (at m1d-hi 1) 65)
+                      (aos-w11b-pair-ok b-ins (at om1-lo 1) (at om1-hi 1) 65)
+                      (aos-w11b-pair-ok b-ins (at m2-lo 1) (at m2-hi 1) 65)
+                      (aos-w11b-pair-ok b-ins (at m3-lo 1) (at m3-hi 1) 65)
+                      (aos-w11b-pair-ok b-ins (at m4-lo 1) (at m4-hi 1) 65)))))
+    (and ok-f ok-a ok-p ok-r9 ok-r10 ok-r13 ok-r14)))
+
+;; Verify all Wave 11 & Wave 11B Big-O & boundary guards (M1..M6, R3-M1..R4-M2, GVN interest prepass, R7 JT guards).
 (def- aos-check-w11-bigo-guards () -> bool (!io !fs-rw !exec !try)
   (let* ((perf (aos-probe-perf))
          (ok1 (aos-w11-check-stream-guards))
          (ok2 (aos-w11-check-ra-guards perf))
-         (ok3 (aos-w11-check-airl-guards perf)))
-    (and ok1 ok2 ok3)))
+         (ok3 (aos-w11-check-airl-guards perf))
+         (ok4 (aos-w11b-check-gvn-guards perf))
+         (ok5 (aos-w11b-check-jt-r7-guards perf)))
+    (and ok1 ok2 ok3 ok4 ok5)))
 
 ;; Verify Pass 3 AIR-L soundness invariants: non-i64 wraparound BCE, 61-bit fx+ disp overflow, Wasm32 2^28 idx cap, attr barrier.
 (def- aos-check-airl-p3-guards () -> bool (!io !fs-ro !exec !try)

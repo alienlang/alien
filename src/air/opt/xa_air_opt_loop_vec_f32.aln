@@ -2314,7 +2314,7 @@
         (xa-air-opt-dp-join-i64-walk (cdr params) (fx+ j 1) evecs blocks valtbl dm srng)
         (let* ((dm1 (if (and (null valtbl) (eq dm 'unset)) (xa-air-opt-dp-i64-defs-u blocks 0 (vec-len blocks) (vec) 0 0 (map)) dm))
                (rg (xa-air-opt-dp-join-i64-param evecs j valtbl blocks dm1 nil)))
-          (xa-air-opt-dp-join-i64-walk (cdr params) (fx+ j 1) evecs blocks valtbl dm1 (if (null rg) srng (put srng (car p) rg))))))))
+          (xa-air-opt-dp-join-i64-walk (cdr params) (fx+ j 1) evecs blocks valtbl dm1 (if (null rg) srng (xa-air-opt-dp-srng-put srng (car p) rg))))))))
 ;; Build lazy `var -> inst` map for single-dst `i64` instructions across `blocks` (fallback only when `valtbl` is nil).
 (def- xa-air-opt-dp-i64-defs-u ((blocks vec) (b i64) (nb i64) (iv vec) (i i64) (ni i64) (dm !map)) -> !map
   (cond ((fx< i ni)
