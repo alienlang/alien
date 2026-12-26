@@ -4206,6 +4206,7 @@
       (rat run-pure-a64 "dns" "tests/stdlib/net/dns_test.aln")
       (ra run-modes "dns_r73_regress --strict-types --caps none" "tests/stdlib/net/dns_r73_regress_test.aln" strict "ALL_TESTS_PASSED" all)
       (rat run-pure-a64 "dns_r73_regress" "tests/stdlib/net/dns_r73_regress_test.aln")
+      (rat run-pure-wasm32-compact "dns_r73_regress" "tests/stdlib/net/dns_r73_regress_test.aln")
       (ra run-modes "dns_fastpath_fuzz --strict-types --caps none" "tests/stdlib/net/dns_fastpath_fuzz_test.aln" strict "ALL_TESTS_PASSED" all)
       (rat run-pure-a64 "dns_fastpath_fuzz" "tests/stdlib/net/dns_fastpath_fuzz_test.aln")
       (rat run-pure-wasm32-compact "dns_fastpath_fuzz" "tests/stdlib/net/dns_fastpath_fuzz_test.aln")

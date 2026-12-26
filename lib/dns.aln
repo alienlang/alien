@@ -13,16 +13,17 @@
 
 (module dns
   (import result :as res)
-  (import dns_fast :only (trunc-name fmt-wire-labels cmp-labels-rev
-                          parse-name-wire-loop labels-to-wire-str wire-labels-rev wire-ci-eq?
+  (import dns_fast :only (trunc-name fmt-wire-validated
+                          labels-to-wire-str wire-labels-rev wire-ci-eq?
+                          wire-cmp-canonical
                           dns-ipv4-parse-fast dns-ipv4-format-fast
                           dns-ipv6-parse-fast dns-ipv6-format-fast b64u-encode-wire b64u-decode-wire
                           dec-txt-fast txt-list-len emit-txt-strs
                           dns-frame-tcp-fast dns-unframe-tcp-at-fast dns-unframe-tcp-all-fast dns-unframe-tcp-fast dns-unframe-tcp-exact-fast enc-code-err
                           dns-type-name-fast dns-class-name-fast dns-rcode-name-fast
-                          valid-wire-labels-fast? pack-edns-ttl caa-tag-valid? pack-hdr-w0 str-eq-mode? str-list-eq?
+                          pack-edns-ttl caa-tag-valid? pack-hdr-w0 str-eq-mode? str-list-eq?
                           modeled-rtype? raw-txt-list-len check-txt-list clamp-u check-u dns-name-parse-wire dec-name-comp-wire
-                          CompTab comp-tab-new comp-plan-wire comp-record-wire emit-planned-name))
+                          CompTab comp-tab-new comp-plan-record emit-planned-name))
   (export DnsName dnsname-p DnsOpts dnsopts-p DnsHeader dnsheader-p DnsQuestion dnsquestion-p
           DnsOptOption dnsoptoption-p DnsRData dnsrdata-p
           DnsA DnsNS DnsCNAME DnsSOA DnsPTR DnsMX DnsTXT DnsAAAA DnsSRV DnsOPT DnsDS DnsRRSIG DnsDNSKEY DnsCAA DnsRaw
@@ -284,10 +285,8 @@
   ;; True when x is a structurally valid DnsName (guards against forged parse-lisp struct vectors).
   (def- (valid-dnsname? a) ((x a)) -> bool
     (and (dnsname-p x)
-         (let ((w (raw-slot x 1)))
-           (and (stringp w)
-                (let* ((s (as-str w)) (n (len s)))
-                  (and (fx>= n 1) (fx<= n 255) (valid-wire-labels-fast? s 0 n)))))))
+         (let ((w (box-slot x 1)))
+           (and (stringp w) (fx> (string-length (valid-owner-wire (as-str w))) 0)))))
   ;; Checks raw slots of a DnsOpts vector with a single cast.
   (def- (valid-opts-v a) ((v (vec a))) -> bool
     (and (in-u? (vec-ref v 1) 0 65535) (in-u? (vec-ref v 2) 0 65535) (in-u? (vec-ref v 3) 0 65535)
@@ -380,16 +379,25 @@
     (match (labels-to-wire-str labels (strbuf-new 64)) ((res/Err e) (res/Err e)) ((res/Ok w) (res/Ok (make-dnsname w)))))
   ;; Returns validated wire bytes of name, falling back to root 0x00 on forged DnsName structs.
   (def- safe-name-wire ((name DnsName)) -> str (if (valid-dnsname? name) (dnsname-wire name) (bytes-byte 0)))
-  ;; Formats a DnsName into canonical RFC 1035 presentation text with trailing dot ("." for root).
+  ;; Formats a DnsName into canonical RFC 1035 presentation text with trailing dot ("." for root; 1-pass validate+format).
   (def dns-name-format ((name DnsName)) -> str
-    (let ((w (safe-name-wire name))) (if (fx<= (len w) 1) "." (strbuf-to-str (fmt-wire-labels w 0 (strbuf-new (fx+ (len w) 8)))))))
+    (if (dnsname-p name)
+      (let ((r (box-slot name 1))) (if (stringp r) (fmt-wire-validated (as-str r)) "."))
+      "."))
   ;; Returns the list of raw byte labels of name (nil for root "." or forged structs).
   (def dns-name-labels ((name DnsName)) -> (list str) (reverse (wire-labels-rev (safe-name-wire name) 0 nil)))
   ;; Returns the exact uncompressed RFC 1035 wire bytes of name (ending in 0x00).
   (def dns-name-wire ((name DnsName)) -> str (safe-name-wire name))
-  ;; Returns the RFC 4034 Section 6.2 canonical ASCII-lowercased form of name (label lengths 0..63 never overlap A..Z).
+  ;; Returns the RFC 4034 Section 6.2 canonical ASCII-lowercased form of name (zero-alloc when already lowercase).
   (def dns-name-canonical ((name DnsName)) -> DnsName
-    (make-dnsname (bytes-ascii-downcase (safe-name-wire name))))
+    (if (dnsname-p name)
+      (let ((raw (box-slot name 1)))
+        (if (stringp raw)
+          (let ((w (valid-owner-wire (as-str raw))))
+            (if (fx= (string-length w) 0) (dns-root-name)
+              (let ((lo (bytes-ascii-downcase w))) (if (eq lo w) name (make-dnsname lo)))))
+          (dns-root-name)))
+      (dns-root-name)))
   ;; Fast RFC 4343 case-insensitive equality on two validated DnsName values (equal short-circuits matching case).
   (def- name-ci-eq? ((a DnsName) (b DnsName)) -> bool
     (let* ((wa (dnsname-wire a)) (wb (dnsname-wire b)) (na (len wa)))
@@ -407,9 +415,11 @@
       (match (resolve-name x)
         ((res/Err _) nil)
         ((res/Ok nx) (match (resolve-name y) ((res/Err _) nil) ((res/Ok ny) (name-ci-eq? nx ny)))))))
-  ;; RFC 4034 Section 6.1 canonical ordering between two DnsName values (-1, 0, or 1).
+  ;; RFC 4034 Section 6.1 canonical ordering between two DnsName values (-1, 0, or 1; 1-pass validate+pack, zero-alloc).
   (def dns-name-cmp ((a DnsName) (b DnsName)) -> i64
-    (cmp-labels-rev (wire-labels-rev (safe-name-wire a) 0 nil) (wire-labels-rev (safe-name-wire b) 0 nil)))
+    (let ((wa (if (dnsname-p a) (let ((r (box-slot a 1))) (if (stringp r) (as-str r) "")) ""))
+          (wb (if (dnsname-p b) (let ((r (box-slot b 1))) (if (stringp r) (as-str r) "")) "")))
+      (wire-cmp-canonical wa wb)))
 
   ;; === IPv4 / IPv6 address codecs for A and AAAA RDATA (delegated to dns_fast) ===
   ;; Converts a dotted-quad IPv4 string into its 4-byte A RDATA representation.
@@ -1821,7 +1831,7 @@
                           (q0-nm (if (fx> q0-len 0) q0-nm-cand nil)) (q0-qv (if (null q0-nm) nil (box-slot q0-h 2)))
                           (q0-qtqc (if (and (fixnump q0-qv) (fx= (fxshr (cast q0-qv) 32) 0)) (cast q0-qv) -1))
                           (q0-nxt (fx+ 16 q0-len)) (q0-fast (and (not (null q0-nm)) (fx>= q0-qtqc 0) (fx<= q0-nxt cap)))
-                          (est (fx+ 32 (fx* (fx+ qd (fx+ an (fx+ ns ar))) 54)))
+                          (est (fx+ 48 (fx* (fx+ qd (fx+ an (fx+ ns ar))) (fx+ q0-len 38))))
                           (c1 (if (fx> est cap) cap est)) (icap (if (fx< c1 64) 64 c1))
                           (h0 (u64-or (be32-le w0) (u64-shl (be32-le w1) 32))) (h1 (be32-le w2))
                           ((s0 !strbuf) (strbuf-push-u32! (strbuf-push-u64! (strbuf-new icap) h0) h1))
@@ -1879,10 +1889,9 @@
   ;; Plans one compressible domain RDATA with leading extra-bytes prefix (0 for NS/CNAME/PTR, 2 for MX).
   (def- plan-comp-dom ((base i64) (extra i64) (ct CompTab) (nm DnsName) (cap i64)) -> (values bool CompTab i64 i64 i64 i64)
     (let* ((w (dnsname-wire nm)) (wl (len w)))
-      (bind ((pre i64) (hit i64) (nh i64)) (comp-plan-wire ct w wl)
+      (bind ((ct1 CompTab) (pre i64) (hit i64)) (comp-plan-record ct w wl (fx+ base (fx+ 2 extra)))
         (let ((rl (fx+ extra (if (fx>= hit 0) (fx+ pre 2) wl))))
-          (if (fx> (fx+ base (fx+ 2 rl)) cap) (values nil ct 0 0 0 0)
-            (values t (comp-record-wire ct w wl pre hit nh (fx+ base (fx+ 2 extra))) pre hit 0 0))))))
+          (if (fx> (fx+ base (fx+ 2 rl)) cap) (values nil ct 0 0 0 0) (values t ct1 pre hit 0 0))))))
   ;; Plans compressed RDATA (without mutating sb), returning (values ok next-ct p1 h1 p2 h2): p1=-1 means plain emit.
   (def- plan-rr-rdata ((base i64) (ct CompTab) (rd DnsRData) (cap i64)) -> (values bool CompTab i64 i64 i64 i64)
     (match rd
@@ -1892,12 +1901,11 @@
       ((DnsMX _ nm) (plan-comp-dom base 2 ct nm cap))
       ((DnsSOA mn rn _ _ _ _ _)
        (let* ((w1 (dnsname-wire mn)) (l1 (len w1)) (w2 (dnsname-wire rn)) (l2 (len w2)))
-         (bind ((p1 i64) (h1 i64) (nh1 i64)) (comp-plan-wire ct w1 l1)
-           (let* ((n1 (if (fx>= h1 0) (fx+ p1 2) l1)) (ct1 (comp-record-wire ct w1 l1 p1 h1 nh1 (fx+ base 2))))
-             (bind ((p2 i64) (h2 i64) (nh2 i64)) (comp-plan-wire ct1 w2 l2)
+         (bind ((ct1 CompTab) (p1 i64) (h1 i64)) (comp-plan-record ct w1 l1 (fx+ base 2))
+           (let ((n1 (if (fx>= h1 0) (fx+ p1 2) l1)))
+             (bind ((ct2 CompTab) (p2 i64) (h2 i64)) (comp-plan-record ct1 w2 l2 (fx+ (fx+ base 2) n1))
                (let ((rl (fx+ n1 (fx+ (if (fx>= h2 0) (fx+ p2 2) l2) 20))))
-                 (if (fx> (fx+ base (fx+ 2 rl)) cap) (values nil ct 0 0 0 0)
-                   (values t (comp-record-wire ct1 w2 l2 p2 h2 nh2 (fx+ (fx+ base 2) n1)) p1 h1 p2 h2))))))))
+                 (if (fx> (fx+ base (fx+ 2 rl)) cap) (values nil ct 0 0 0 0) (values t ct2 p1 h1 p2 h2))))))))
       (_ (if (fx> (fx+ base (fx+ 2 (plain-rdlen rd))) cap) (values nil ct 0 0 0 0) (values t ct -1 0 0 0)))))
   ;; Emits pre-planned RDATA directly into affine !strbuf (zero bind over !strbuf).
   (def- emit-rr-rdata-planned ((sb !strbuf) (rt i64) (rd DnsRData) (p1 i64) (h1 i64) (p2 i64) (h2 i64)) -> !strbuf
@@ -1926,11 +1934,10 @@
             ((fx= stage 1) (emit-rrs-stage sb ct 2 adds nil nil cap))
             (t (strbuf-to-str sb)))
       (let* ((rr (car cur)) (w (dnsname-wire (dnsrr-name rr))) (wlen (len w)) (base (strbuf-len sb)))
-        (bind ((pre i64) (hit i64) (nh i64)) (comp-plan-wire ct w wlen)
+        (bind ((ct1 CompTab) (pre i64) (hit i64)) (comp-plan-record ct w wlen base)
           (let ((nlen (if (fx>= hit 0) (fx+ pre 2) wlen)))
             (if (fx> (fx+ base (fx+ nlen 8)) cap) nil
-              (let* ((ct1 (comp-record-wire ct w wlen pre hit nh base))
-                     (rd (dnsrr-rdata rr)) (rt (dnsrr-rtype rr)))
+              (let ((rd (dnsrr-rdata rr)) (rt (dnsrr-rtype rr)))
                 (bind ((ok bool) (ct2 CompTab) (p1 i64) (h1 i64) (p2 i64) (h2 i64))
                       (plan-rr-rdata (fx+ base (fx+ nlen 8)) ct1 rd cap)
                   (if (not ok) nil
@@ -1944,12 +1951,11 @@
                       (ans (list DnsRR)) (auths (list DnsRR)) (adds (list DnsRR)) (cap i64)) -> (? str)
     (if (null qs) (emit-rrs-stage sb ct 0 ans auths adds cap)
       (let* ((q (car qs)) (w (dnsname-wire (dnsquestion-name q))) (wlen (len w)) (base (strbuf-len sb)))
-        (bind ((pre i64) (hit i64) (nh i64)) (comp-plan-wire ct w wlen)
+        (bind ((ct1 CompTab) (pre i64) (hit i64)) (comp-plan-record ct w wlen base)
           (let ((nlen (if (fx>= hit 0) (fx+ pre 2) wlen)))
             (if (fx> (fx+ base (fx+ nlen 4)) cap) nil
               (let* (((s1 !strbuf) (emit-planned-name sb w pre hit))
-                     ((s2 !strbuf) (put-be32 s1 (fxor (fxshl (dnsquestion-qtype q) 16) (dnsquestion-qclass q))))
-                     (ct1 (comp-record-wire ct w wlen pre hit nh base)))
+                     ((s2 !strbuf) (put-be32 s1 (fxor (fxshl (dnsquestion-qtype q) 16) (dnsquestion-qclass q)))))
                 (emit-qs-comp s2 ct1 (cdr qs) ans auths adds cap))))))))
   ;; Encodes msg with RFC 1035 suffix compression under a byte cap and per-name pointer-hop budget (validate + emit).
   (def- (enc-comp-raw a) ((msg a) (cap i64) (strict-z bool) (hops i64)) -> (res/Result str str)

@@ -9,12 +9,31 @@
 ;;;         dns-unframe-tcp-all build 33.5M empty frames (1.6 GB peak heap, 24x the input).
 
 (import dns :as dns)
+(import dns_fast :as df)
 (import result :as res)
-(import net_test_helpers :as th)
+
+;; Builds a repeated byte string in O(n) total copying and O(log k) stack.
+(def- rep ((s str) (k i64)) -> str
+  (cond
+    ((fx<= k 0) "")
+    ((fx= k 1) s)
+    (t (let ((h (rep s (fxshr k 1)))) (if (fx= (fxand k 1) 0) (cat h h) (cat h h s))))))
+
+;; Accumulates failed assertion labels without changing order.
+(def- append-failure ((label str) (ok bool) (fails (list str))) -> (list str)
+  (if ok fails (cons label fails)))
+
+;; True when r is Err whose message contains needle.
+(def- (err-contains? a) ((r (res/Result a str)) (needle str)) -> bool
+  (match r ((res/Err e) (fx>= (string-find e needle 0) 0)) ((res/Ok _) nil)))
 
 ;; True when r is Ok.
 (def- (is-ok? a) ((r (res/Result a str))) -> bool
   (res/ok-p r))
+
+;; True when r is Err with exact message msg.
+(def- (err-eq? a) ((r (res/Result a str)) (msg str)) -> bool
+  (match r ((res/Err e) (equal e msg)) ((res/Ok _) nil)))
 
 ;; Builds n A records whose owner names nest one label deeper each time (l1.<base>, l2.l1.<base>, ...).
 (def- nested-a-rrs ((i i64) (n i64) (name str) (acc (list dns/DnsRR))) -> (list dns/DnsRR)
@@ -51,14 +70,14 @@
          (comp (res/ok-val (dns/dns-encode-compressed msg)))
          (o0 (dns/dnsopts-with-max-pointer-hops d 0)))
     (->> fails
-      (th/append-failure "R73-1 default compressed output decodes with default opts"
+      (append-failure "R73-1 default compressed output decodes with default opts"
            (match (dns/dns-decode comp) ((res/Ok m2) (dns/dns-message-equal? msg m2)) ((res/Err _) nil)))
-      (th/append-failure "R73-1 compression stays effective (< 1/3 of the uncompressed size)" (fx< (fx* 3 (len comp)) (len plain)))
-      (th/append-failure "R73-1 hop budgets 1, 2, 5, 16 and 255 round-trip"
+      (append-failure "R73-1 compression stays effective (< 1/3 of the uncompressed size)" (fx< (fx* 3 (len comp)) (len plain)))
+      (append-failure "R73-1 hop budgets 1, 2, 5, 16 and 255 round-trip"
            (and (comp-rt-ok? msg (dns/dnsopts-with-max-pointer-hops d 1)) (comp-rt-ok? msg (dns/dnsopts-with-max-pointer-hops d 2))
                 (comp-rt-ok? msg (dns/dnsopts-with-max-pointer-hops d 5)) (comp-rt-ok? msg d)
                 (comp-rt-ok? msg (dns/dnsopts-with-max-pointer-hops d 255))))
-      (th/append-failure "R73-1 hop budget 0 emits no pointers (uncompressed bytes)"
+      (append-failure "R73-1 hop budget 0 emits no pointers (uncompressed bytes)"
            (equal (res/ok-val (dns/dns-encode-compressed-opts msg o0)) plain)))))
 
 ;; Reads the constructor tag token of an ADT value from its printed vector form.
@@ -88,46 +107,374 @@
                                       " nil nil 0 0 1 0 0) nil (" (format-sexp f-rr) ") nil nil)"))))
          (real (res/ok-val (dns/dns-message hdr nil (list rr-ok) nil nil))))
     (->> fails
-      (th/append-failure "R73-2 dns-rr rejects wrong-arity forged rdata"
-           (and (th/err-contains? (dns/dns-rr "example.com" 1 1 60 f-a0) "DnsRData")
-                (th/err-contains? (dns/dns-rr "example.com" 1 1 60 f-a2) "DnsRData")
-                (th/err-contains? (dns/dns-rr "example.com" 15 1 60 f-mx1) "DnsRData")
-                (th/err-contains? (dns/dns-rr "example.com" 6 1 60 f-soa1) "DnsRData")
-                (th/err-contains? (dns/dns-rr "example.com" 99 1 60 f-raw3) "DnsRData")))
-      (th/append-failure "R73-2 message entry points reject a forged wrong-arity RR"
-           (and (th/err-contains? (dns/dns-message hdr nil (list f-rr) nil nil) "DnsRR")
-                (th/err-contains? (dns/dns-encode f-msg) "DnsMessage")
-                (th/err-contains? (dns/dns-encode-compressed f-msg) "DnsMessage")
+      (append-failure "R73-2 dns-rr rejects wrong-arity forged rdata"
+           (and (err-contains? (dns/dns-rr "example.com" 1 1 60 f-a0) "DnsRData")
+                (err-contains? (dns/dns-rr "example.com" 1 1 60 f-a2) "DnsRData")
+                (err-contains? (dns/dns-rr "example.com" 15 1 60 f-mx1) "DnsRData")
+                (err-contains? (dns/dns-rr "example.com" 6 1 60 f-soa1) "DnsRData")
+                (err-contains? (dns/dns-rr "example.com" 99 1 60 f-raw3) "DnsRData")))
+      (append-failure "R73-2 message entry points reject a forged wrong-arity RR"
+           (and (err-contains? (dns/dns-message hdr nil (list f-rr) nil nil) "DnsRR")
+                (err-contains? (dns/dns-encode f-msg) "DnsMessage")
+                (err-contains? (dns/dns-encode-compressed f-msg) "DnsMessage")
                 (not (dns/dns-message-equal? f-msg real))
-                (th/err-contains? (dns/dns-make-response f-msg 0 nil nil nil nil) "DnsMessage"))))))
+                (err-contains? (dns/dns-make-response f-msg 0 nil nil nil nil) "DnsMessage"))))))
 
 ;; R73-3: runt TCP frames (declared length < 12) fail closed in every framing helper.
 (def- test-runt-frames ((fails (list str))) -> (list str)
-  (let* ((hdr12 (th/rep "H" 12))
+  (let* ((hdr12 (rep "H" 12))
          (f12 (res/ok-val (dns/dns-frame-tcp hdr12)))
          (z2 (cat (bytes-byte 0) (bytes-byte 0)))
-         (z4m (th/rep z2 2097152))
-         (runt11 (cat (bytes-byte 0) (bytes-byte 11) (th/rep "R" 11))))
+         (z4m (rep z2 2097152))
+         (runt11 (cat (bytes-byte 0) (bytes-byte 11) (rep "R" 11))))
     (->> fails
-      (th/append-failure "R73-3 12-byte frames still round-trip"
+      (append-failure "R73-3 12-byte frames still round-trip"
            (and (equal (res/ok-val (dns/dns-unframe-tcp-exact f12)) hdr12)
                 (match (dns/dns-unframe-tcp-all (cat f12 f12 (bytes-byte 0)))
                   ((res/Ok p) (and (equal (car p) (list hdr12 hdr12)) (fx= (cdr p) 28))) ((res/Err _) nil))))
-      (th/append-failure "R73-3 zero-length and 11-byte frames rejected"
-           (and (th/err-contains? (dns/dns-unframe-tcp-all z2) "12-byte")
-                (th/err-contains? (dns/dns-unframe-tcp-all z4m) "12-byte")
-                (th/err-contains? (dns/dns-unframe-tcp-all (cat f12 runt11)) "12-byte")
-                (th/err-contains? (dns/dns-unframe-tcp-at z2 0) "12-byte")
-                (th/err-contains? (dns/dns-unframe-tcp-at (cat f12 runt11) 14) "12-byte")
-                (th/err-contains? (dns/dns-unframe-tcp runt11) "12-byte")
-                (th/err-contains? (dns/dns-unframe-tcp-exact z2) "12-byte")))
-      (th/append-failure "R73-3 runt length prefix rejected before its body arrives"
-           (th/err-contains? (dns/dns-unframe-tcp-all (cat f12 (bytes-byte 0) (bytes-byte 5) "ab")) "12-byte"))
-      (th/append-failure "R73-3 frame-tcp refuses payloads that cannot hold a DNS header"
-           (and (th/err-contains? (dns/dns-frame-tcp "") "12-byte") (th/err-contains? (dns/dns-frame-tcp (th/rep "a" 11)) "12-byte")
-                (is-ok? (dns/dns-frame-tcp (th/rep "a" 65535))))))))
+      (append-failure "R73-3 zero-length and 11-byte frames rejected"
+           (and (err-contains? (dns/dns-unframe-tcp-all z2) "12-byte")
+                (err-contains? (dns/dns-unframe-tcp-all z4m) "12-byte")
+                (err-contains? (dns/dns-unframe-tcp-all (cat f12 runt11)) "12-byte")
+                (err-contains? (dns/dns-unframe-tcp-at z2 0) "12-byte")
+                (err-contains? (dns/dns-unframe-tcp-at (cat f12 runt11) 14) "12-byte")
+                (err-contains? (dns/dns-unframe-tcp runt11) "12-byte")
+                (err-contains? (dns/dns-unframe-tcp-exact z2) "12-byte")))
+      (append-failure "R73-3 runt length prefix rejected before its body arrives"
+           (err-contains? (dns/dns-unframe-tcp-all (cat f12 (bytes-byte 0) (bytes-byte 5) "ab")) "12-byte"))
+      (append-failure "R73-3 frame-tcp refuses payloads that cannot hold a DNS header"
+           (and (err-contains? (dns/dns-frame-tcp "") "12-byte") (err-contains? (dns/dns-frame-tcp (rep "a" 11)) "12-byte")
+                (is-ok? (dns/dns-frame-tcp (rep "a" 65535))))))))
 
-;; Runs every round 73 regression.
+;; Scalar oracle: ASCII lowercase A..Z -> a..z.
+(def- oracle-lower ((b i64)) -> i64 (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))
+
+;; Scalar oracle: RFC 8659 CAA tag byte (ASCII alphanumeric).
+(def- oracle-alnum? ((b i64)) -> bool
+  (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122))))
+
+;; Scalar oracle: printable ASCII 32..126.
+(def- oracle-print? ((b i64)) -> bool (and (fx>= b 32) (fx<= b 126)))
+
+;; Scalar oracle: RFC 1035 clean label byte (33..126 except '.' and '\\').
+(def- oracle-fmt-clean? ((b i64)) -> bool
+  (and (fx>= b 33) (fx<= b 126) (not (fx= b 46)) (not (fx= b 92))))
+
+;; Scalar oracle: appends one RFC 1035 escaped byte to sb.
+(def- oracle-push-fmt! ((sb !strbuf) (b i64)) -> !strbuf
+  (cond
+    ((or (fx= b 46) (fx= b 92)) (strbuf-push-byte! (strbuf-push-byte! sb 92) b))
+    ((or (fx<= b 32) (fx>= b 127))
+     (let* ((d0 (fx/ b 100)) (r0 (fx- b (fx* d0 100))) (d1 (fx/ r0 10)) (d2 (fx- r0 (fx* d1 10))))
+       (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb 92) (fx+ 48 d0)) (fx+ 48 d1)) (fx+ 48 d2))))
+    (t (strbuf-push-byte! sb b))))
+
+;; Builds an 8-byte string with b0 at byte 0, b1 at byte 1, and clean ASCII bytes at 2..7.
+(def- mk-pair8 ((b0 i64) (b1 i64)) -> str
+  (strbuf-to-str (strbuf-push-u32! (strbuf-push-u32! (strbuf-new 8) (fxor b0 (fxor (fxshl b1 8) 1650524160))) 1717920867)))
+
+;; Exhaustively verifies all 5 carry-free SWAR scanners across all 65,536 adjacent byte pairs (b0, b1).
+(def- swar-65536-loop ((k i64)) -> bool
+  (if (fx>= k 65536) t
+    (let* ((b0 (fxshr k 8)) (b1 (fxand k 255))
+           (s8 (mk-pair8 b0 b1))
+           (lo8 (mk-pair8 (oracle-lower b0) (oracle-lower b1)))
+           (ci-ok (and (df/wire-ci-eq? s8 lo8 0 8)
+                       (let ((alt (mk-pair8 (fxxor b0 1) b1)))
+                         (equal (df/wire-ci-eq? s8 alt 0 8) (fx= (oracle-lower b0) (oracle-lower (fxxor b0 1)))))))
+           (caa-ok (equal (df/caa-tag-valid? s8 0 8) (and (oracle-alnum? b0) (oracle-alnum? b1))))
+           (san-exp (strbuf-to-str (strbuf-push-str! (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 8)
+                                     (if (oracle-print? b0) b0 63)) (if (oracle-print? b1) b1 63)) "abcdef")))
+           (san-ok (equal (df/sanitize-err-loop s8 0 8 (strbuf-new 8)) san-exp))
+           (wire10 (strbuf-to-str (strbuf-push-byte! (strbuf-push-str! (strbuf-push-byte! (strbuf-new 10) 8) s8) 0)))
+           (fmt-got (strbuf-to-str (df/fmt-wire-labels wire10 0 (strbuf-new 16))))
+           (fmt-exp (if (and (oracle-fmt-clean? b0) (oracle-fmt-clean? b1))
+                      (cat s8 ".")
+                      (strbuf-to-str (strbuf-push-str! (oracle-push-fmt! (oracle-push-fmt! (strbuf-new 16) b0) b1) "abcdef."))))
+           (fmt-ok (equal fmt-got fmt-exp))
+           (lbl-ok (if (or (fx= b0 92) (fx= b1 92)) t
+                     (bind ((err str) (nxt i64) (_lbl (? str)) (ll i64)) (df/parse-label-fast s8 0 0 8)
+                       (and (fx= (len err) 0)
+                            (cond ((fx= b0 46) (and (fx= ll 0) (fx= nxt 1)))
+                                  ((fx= b1 46) (and (fx= ll 1) (fx= nxt 2)))
+                                  (t (and (fx= ll 8) (fx= nxt 8)))))))))
+      (if (and ci-ok caa-ok san-ok fmt-ok lbl-ok) (swar-65536-loop (fx+ k 1)) nil))))
+
+;; Wave-7T: exhaustive 65,536-pair carry-free SWAR oracle, IPv4/IPv6 edge cases, >7-label cmp, and 64 KiB DoH b64u.
+(def- test-wave7t ((fails (list str))) -> (list str)
+  (let* ((blob64k (rep (cat (bytes-byte 0) (bytes-byte 1) (bytes-byte 127) (bytes-byte 128) (bytes-byte 254) (bytes-byte 255) "Az09-_") 5461))
+         (enc64k (df/b64u-encode-wire blob64k))
+         (dec64k (df/b64u-decode-wire enc64k 65536))
+         (n8a (res/ok-val (dns/dns-name-parse "a.b.c.d.e.f.g.h.example.com")))
+         (n8b (res/ok-val (dns/dns-name-parse "A.B.C.D.E.F.G.H.EXAMPLE.COM")))
+         (n8c (res/ok-val (dns/dns-name-parse "a.b.c.d.e.f.g.i.example.com")))
+         (l63 (rep "a" 63))
+         (l63-ok (dns/dns-name-parse (cat l63 ".com")))
+         (l64-err (dns/dns-name-parse (cat l63 "b.com")))
+         (l7-eof (dns/dns-name-parse "example")))
+    (->> fails
+      (append-failure "Wave-7T exhaustive 65,536-pair carry-free SWAR oracle" (swar-65536-loop 0))
+      (append-failure "Wave-7T 64 KiB DoH base64url round-trip and non-ASCII rejection"
+           (and (is-ok? dec64k) (equal (res/ok-val dec64k) blob64k)
+                (not (is-ok? (df/b64u-decode-wire (cat "AAAA" (bytes-byte 128) "AAA") 64)))
+                (not (is-ok? (df/b64u-decode-wire "AB" 64)))
+                (not (is-ok? (df/b64u-decode-wire "ABC" 64)))))
+      (append-failure "Wave-7T >7-label canonical cmp, 63B/64B label boundary, and 7B EOF label"
+           (and (fx= (dns/dns-name-cmp n8a n8b) 0) (fx< (dns/dns-name-cmp n8a n8c) 0) (fx> (dns/dns-name-cmp n8c n8a) 0)
+                (is-ok? l63-ok) (not (is-ok? l64-err))
+                (is-ok? l7-eof) (equal (dns/dns-name-format (res/ok-val l7-eof)) "example.")))
+      (append-failure "Wave-7T IPv4/IPv6 zero-alloc parser edge cases"
+           (and (equal (res/ok-val (dns/dns-ipv6-format (res/ok-val (dns/dns-ipv6-parse "::")))) "::")
+                (equal (res/ok-val (dns/dns-ipv6-format (res/ok-val (dns/dns-ipv6-parse "1::")))) "1::")
+                (equal (res/ok-val (dns/dns-ipv6-format (res/ok-val (dns/dns-ipv6-parse "::1")))) "::1")
+                (equal (res/ok-val (dns/dns-ipv6-format (res/ok-val (dns/dns-ipv6-parse "::ffff:192.0.2.128")))) "::ffff:192.0.2.128")
+                (equal (res/ok-val (dns/dns-ipv6-format (res/ok-val (dns/dns-ipv6-parse "1:2:3:4:5:6:192.0.2.1")))) "1:2:3:4:5:6:c000:201")
+                (not (is-ok? (dns/dns-ipv6-parse ":::")))
+                (not (is-ok? (dns/dns-ipv6-parse "1::2::3")))
+                (not (is-ok? (dns/dns-ipv6-parse "1:2:3:4:5:6:7::8")))
+                (not (is-ok? (dns/dns-ipv6-parse "1:2:3:4:5:6:7:8::")))
+                (not (is-ok? (dns/dns-ipv6-parse "192.0.2.1::1")))
+                (not (is-ok? (dns/dns-ipv6-parse ":1")))
+                (not (is-ok? (dns/dns-ipv6-parse "1:")))
+                (not (is-ok? (dns/dns-ipv4-parse "01.2.3.4")))
+                (not (is-ok? (dns/dns-ipv4-parse "1.2.3.256")))
+                (equal (res/ok-val (dns/dns-ipv4-format (res/ok-val (dns/dns-ipv4-parse "0.9.10.255")))) "0.9.10.255"))))))
+
+;; Builds an n-byte string of 'a' with byte b placed at offset lane.
+(def- mk-at-lane-go ((n i64) (lane i64) (b i64) (i i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (mk-at-lane-go n lane b (fx+ i 1) (strbuf-push-byte! sb (if (fx= i lane) b 97)))))
+
+(def- mk-at-lane ((n i64) (lane i64) (b i64)) -> str (mk-at-lane-go n lane b 0 (strbuf-new n)))
+
+;; Formats raw label string s via scalar RFC 1035 oracle with trailing dot.
+(def- oracle-fmt-label-go ((s str) (n i64) (i i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str (strbuf-push-byte! sb 46))
+    (oracle-fmt-label-go s n (fx+ i 1) (oracle-push-fmt! sb (byte s i)))))
+
+(def- oracle-fmt-label ((s str)) -> str (oracle-fmt-label-go s (len s) 0 (strbuf-new (fx+ (len s) 16))))
+
+;; Verifies production dns-name-equal?, dns-name-cmp, dns-name-format, dns-rdata-caa, and sanitize on (n, lane, b).
+(def- check-swar-lane-byte ((n i64) (lane i64) (b i64)) -> bool
+  (let* ((s (mk-at-lane n lane b))
+         (lo (mk-at-lane n lane (oracle-lower b)))
+         (alt (mk-at-lane n lane (fxxor b 1)))
+         (ns (res/ok-val (dns/dns-name-from-labels (list s))))
+         (nlo (res/ok-val (dns/dns-name-from-labels (list lo))))
+         (nalt (res/ok-val (dns/dns-name-from-labels (list alt))))
+         (eq-alt (fx= (oracle-lower b) (oracle-lower (fxxor b 1))))
+         (ci-ok (and (df/wire-ci-eq? s lo 0 n) (equal (df/wire-ci-eq? s alt 0 n) eq-alt)
+                     (dns/dns-name-equal? ns nlo) (fx= (dns/dns-name-cmp ns nlo) 0)
+                     (equal (dns/dns-name-equal? ns nalt) eq-alt)))
+         (fmt-ok (equal (dns/dns-name-format ns) (oracle-fmt-label s)))
+         (caa-ok (equal (is-ok? (dns/dns-rdata-caa 0 s "ca")) (oracle-alnum? b)))
+         (san-exp (mk-at-lane n lane (if (oracle-print? b) b 63)))
+         (san-ok (equal (df/sanitize-err-loop s 0 n (strbuf-new n)) san-exp)))
+    (and ci-ok fmt-ok caa-ok san-ok)))
+
+;; Sweeps boundary bytes across all lanes 0..n-1 for a given word width n (exercises swar8 lanes 0..7 and swar4 4..7B).
+(def- check-swar-lanes-for-len ((n i64) (lane i64) (bs (list i64))) -> bool
+  (cond
+    ((fx>= lane n) t)
+    ((null bs) (check-swar-lanes-for-len n (fx+ lane 1)
+                 '(0 1 31 32 33 45 46 47 48 57 58 64 65 90 91 92 93 96 97 122 123 126 127 128 192 254 255)))
+    ((check-swar-lane-byte n lane (car bs)) (check-swar-lanes-for-len n lane (cdr bs)))
+    (t nil)))
+
+;; Verifies dns-name-parse inline 8B SWAR dot/backslash scanner across all lanes 0..7 and backslash escape pairs.
+(def- check-parse-lanes ((lane i64)) -> bool
+  (if (fx>= lane 8) t
+    (let* ((pfx (rep "a" lane)) (sfx (rep "b" (fx- 7 lane)))
+           (dot-ok (cond
+                     ((fx= lane 0)
+                      (err-eq? (dns/dns-name-parse (cat "." sfx ".com"))
+                               (cat "dns: invalid domain name '." sfx ".com': empty leading label")))
+                     ((fx= lane 7)
+                      (let ((nm (res/ok-val (dns/dns-name-parse (cat pfx ".com")))))
+                        (equal (dns/dns-name-labels nm) (list pfx "com"))))
+                     (t (let ((nm (res/ok-val (dns/dns-name-parse (cat pfx "." sfx ".com")))))
+                          (equal (dns/dns-name-labels nm) (list pfx sfx "com"))))))
+           (bs-dot (res/ok-val (dns/dns-name-parse (cat pfx "\\." sfx ".com"))))
+           (bs-bs (res/ok-val (dns/dns-name-parse (cat pfx "\\\\" sfx ".com"))))
+           (bs-nul (res/ok-val (dns/dns-name-parse (cat pfx "\\000" sfx ".com")))))
+      (if (and dot-ok
+               (equal (dns/dns-name-labels bs-dot) (list (cat pfx "." sfx) "com"))
+               (equal (dns/dns-name-format bs-dot) (cat pfx "\\." sfx ".com."))
+               (equal (dns/dns-name-labels bs-bs) (list (cat pfx "\\" sfx) "com"))
+               (equal (dns/dns-name-format bs-bs) (cat pfx "\\\\" sfx ".com."))
+               (equal (dns/dns-name-labels bs-nul) (list (cat pfx (bytes-byte 0) sfx) "com"))
+               (equal (dns/dns-name-format bs-nul) (cat pfx "\\000" sfx ".com.")))
+        (check-parse-lanes (fx+ lane 1)) nil))))
+
+;; Wave-7T R2: production SWAR across all 8 lanes (0..7), 4..7B swar4 paths, backslash pairs, and inline parse scanner.
+(def- test-swar-lanes-and-4b ((fails (list str))) -> (list str)
+  (let* ((bs '(0 1 31 32 33 45 46 47 48 57 58 64 65 90 91 92 93 96 97 122 123 126 127 128 192 254 255))
+         (mix (res/ok-val (dns/dns-name-parse "a.bbb.cccc.ddddddd.eeeeeeee.fffffffff")))
+         (esc-hi (res/ok-val (dns/dns-name-parse "a\\255b.com"))))
+    (->> fails
+      (append-failure "Wave-7T SWAR 8-lane (0..7) production sweep" (check-swar-lanes-for-len 8 0 bs))
+      (append-failure "Wave-7T SWAR 4..7B (swar4-* + LUT tails) production sweep"
+           (and (check-swar-lanes-for-len 4 0 bs) (check-swar-lanes-for-len 5 0 bs)
+                (check-swar-lanes-for-len 6 0 bs) (check-swar-lanes-for-len 7 0 bs)))
+      (append-failure "Wave-7T dns-name-parse inline 8B SWAR lanes 0..7 & backslash pairs"
+           (and (check-parse-lanes 0)
+                (equal (dns/dns-name-labels mix) '("a" "bbb" "cccc" "ddddddd" "eeeeeeee" "fffffffff"))
+                (equal (dns/dns-name-labels esc-hi) (list (cat "a" (bytes-byte 255) "b") "com"))
+                (equal (dns/dns-name-format esc-hi) "a\\255b.com."))))))
+
+;; Wave-7T R2: exact Err string assertions across IPv4, IPv6, DoH base64url, CAA, and name-parse (competing errors + 63B+bs).
+(def- test-exact-errors ((fails (list str))) -> (list str)
+  (let ((l63 (rep "a" 63)))
+    (->> fails
+      (append-failure "Wave-7T exact IPv4 Err strings"
+           (and (err-eq? (dns/dns-ipv4-parse "01.2.3.4") "dns: invalid IPv4 address '01.2.3.4'")
+                (err-eq? (dns/dns-ipv4-parse "1.2.3.256") "dns: invalid IPv4 address '1.2.3.256'")
+                (err-eq? (dns/dns-ipv4-parse "1.2.3") "dns: invalid IPv4 address '1.2.3'")
+                (err-eq? (dns/dns-ipv4-parse "1.2.3.4.5") "dns: invalid IPv4 address '1.2.3.4.5'")
+                (err-eq? (dns/dns-ipv4-parse 42) "dns: IPv4 address must be a string")
+                (err-eq? (dns/dns-ipv4-format "abc") "dns: A RDATA must be exactly 4 bytes")))
+      (append-failure "Wave-7T exact IPv6 Err strings"
+           (and (err-eq? (dns/dns-ipv6-parse ":::") "dns: invalid IPv6 address ':::'")
+                (err-eq? (dns/dns-ipv6-parse "1::2::3") "dns: invalid IPv6 address '1::2::3'")
+                (err-eq? (dns/dns-ipv6-parse "1:2:3:4:5:6:7::8") "dns: invalid IPv6 address '1:2:3:4:5:6:7::8'")
+                (err-eq? (dns/dns-ipv6-parse "1:2:3:4:5:6:7:8::") "dns: invalid IPv6 address '1:2:3:4:5:6:7:8::'")
+                (err-eq? (dns/dns-ipv6-parse "192.0.2.1::1") "dns: invalid IPv6 address '192.0.2.1::1'")
+                (err-eq? (dns/dns-ipv6-parse ":1") "dns: invalid IPv6 address ':1'")
+                (err-eq? (dns/dns-ipv6-parse "1:") "dns: invalid IPv6 address '1:'")
+                (err-eq? (dns/dns-ipv6-parse "12345::1") "dns: invalid IPv6 address '12345::1'")
+                (err-eq? (dns/dns-ipv6-parse 42) "dns: IPv6 address must be a string")
+                (err-eq? (dns/dns-ipv6-format "short") "dns: AAAA RDATA must be exactly 16 bytes")))
+      (append-failure "Wave-7T exact DoH base64url Err strings"
+           (and (err-eq? (df/b64u-decode-wire (cat "AAAA" (bytes-byte 128) "AAA") 64) "dns: invalid DoH base64url character")
+                (err-eq? (df/b64u-decode-wire "AAA+AAAA" 64) "dns: invalid DoH base64url character")
+                (err-eq? (df/b64u-decode-wire (cat "AA" (bytes-byte 128) "A") 64) "dns: invalid DoH base64url character")
+                (err-eq? (df/b64u-decode-wire "AA/A" 64) "dns: invalid DoH base64url character")
+                (err-eq? (df/b64u-decode-wire "A" 64) "dns: invalid DoH base64url length")
+                (err-eq? (df/b64u-decode-wire "AB" 64) "dns: non-zero trailing bits in DoH base64url")
+                (err-eq? (df/b64u-decode-wire "ABC" 64) "dns: non-zero trailing bits in DoH base64url")
+                (err-eq? (df/b64u-decode-wire "A=" 64) "dns: invalid DoH base64url character")
+                (err-eq? (df/b64u-decode-wire "AB=" 64) "dns: invalid DoH base64url character")
+                (err-eq? (df/b64u-decode-wire "AAAAAAAA" 3) "dns: DoH parameter exceeds max-bytes")
+                (err-eq? (df/b64u-decode-wire 123 64) "dns: DoH parameter must be a string")))
+      (append-failure "Wave-7T exact CAA & name-parse Err strings (including 63B+backslash)"
+           (and (err-eq? (dns/dns-rdata-caa 0 "issue-wild" "ca") "dns: invalid CAA tag 'issue-wild'")
+                (err-eq? (dns/dns-rdata-caa 0 "abc_d" "ca") "dns: invalid CAA tag 'abc_d'")
+                (err-eq? (dns/dns-rdata-caa 0 (cat "aaaaaaa" (bytes-byte 128)) "ca") "dns: invalid CAA tag 'aaaaaaa?'")
+                (err-eq? (dns/dns-rdata-caa 0 "" "ca") "dns: invalid CAA tag ''")
+                (err-eq? (dns/dns-name-parse "") "dns: empty domain name")
+                (err-eq? (dns/dns-name-parse ".example.com") "dns: invalid domain name '.example.com': empty leading label")
+                (err-eq? (dns/dns-name-parse "a..com") "dns: invalid domain name 'a..com': empty label")
+                (err-eq? (dns/dns-name-parse (cat l63 "b.com")) (cat "dns: invalid domain name '" l63 "b...': label exceeds 63 bytes"))
+                (err-eq? (dns/dns-name-parse (cat l63 "\\")) (cat "dns: invalid domain name '" l63 "\\': trailing backslash escape"))
+                (err-eq? (dns/dns-name-parse (cat l63 "\\.")) (cat "dns: invalid domain name '" l63 "\\...': label exceeds 63 bytes"))
+                (err-eq? (dns/dns-name-parse (cat l63 "\\999")) (cat "dns: invalid domain name '" l63 "\\...': label exceeds 63 bytes"))
+                (err-eq? (dns/dns-name-parse "a\\999.com") "dns: invalid domain name 'a\\999.com': decimal escape exceeds 255")
+                (err-eq? (dns/dns-name-parse "a\\12.com") "dns: invalid domain name 'a\\12.com': incomplete decimal escape")
+                (err-eq? (dns/dns-name-parse "abc\\") "dns: invalid domain name 'abc\\': trailing backslash escape")
+                (err-eq? (dns/dns-name-parse (cat "ab" (bytes-byte 1) "cd..")) "dns: invalid domain name 'ab?cd..': empty label"))))))
+
+;; Wave-7T R2: dns-name-cmp (>=0x80, 7 vs 8 labels, >255B forged) and direct dns_fast entry-guard & MAX_FIXNUM tests.
+(def- test-cmp-and-guards ((fails (list str))) -> (list str)
+  (let* ((max-fx 1152921504606846975)
+         (near-max (fx- max-fx 3))
+         (n7f (res/ok-val (dns/dns-name-from-labels (list (cat "zzzzzzz" (bytes-byte 127))))))
+         (n80 (res/ok-val (dns/dns-name-from-labels (list (cat "zzzzzzz" (bytes-byte 128))))))
+         (nff (res/ok-val (dns/dns-name-from-labels (list (cat "zzzzzzz" (bytes-byte 255))))))
+         (n4-7f (res/ok-val (dns/dns-name-from-labels (list (cat "aaa" (bytes-byte 127))))))
+         (n4-80 (res/ok-val (dns/dns-name-from-labels (list (cat "aaa" (bytes-byte 128))))))
+         (n4-ff (res/ok-val (dns/dns-name-from-labels (list (cat "aaa" (bytes-byte 255))))))
+         (nb-80 (res/ok-val (dns/dns-name-from-labels (list (bytes-byte 128)))))
+         (nb-a0 (res/ok-val (dns/dns-name-from-labels (list (bytes-byte 160)))))
+         (n7 (res/ok-val (dns/dns-name-parse "b.c.d.e.f.g.h")))
+         (n8 (res/ok-val (dns/dns-name-parse "a.b.c.d.e.f.g.h")))
+         (n8u (res/ok-val (dns/dns-name-parse "A.B.C.D.E.F.G.H")))
+         (n7-hi (res/ok-val (dns/dns-name-parse "b.c.d.e.f.g.i")))
+         (root (res/ok-val (dns/dns-name-parse ".")))
+         (big1 (rep "a" 4096)) (big2 (rep "b" 4096))
+         (f-big1 (car (parse-lisp (cat "#(__struct_dns/dnsname \"" big1 "\")"))))
+         (f-big2 (car (parse-lisp (cat "#(__struct_dns/dnsname \"" big2 "\")"))))
+         (pl-bad1 (bind ((e str) (_n i64) (_l (? str)) (_ll i64)) (df/parse-label-fast "abcdefgh" -1 0 8) (equal e "invalid label bounds")))
+         (pl-bad2 (bind ((e str) (_n i64) (_l (? str)) (_ll i64)) (df/parse-label-fast "abcdefgh" 4 2 8) (equal e "invalid label bounds")))
+         (pl-bad3 (bind ((e str) (_n i64) (_l (? str)) (_ll i64)) (df/parse-label-fast "abcdefgh" 0 0 max-fx) (equal e "invalid label bounds")))
+         (pl-hi1 (bind ((e str) (nx i64) (_l (? str)) (ll i64)) (df/parse-label-fast "abcdefgh" 0 max-fx 8) (and (equal e "") (fx= nx max-fx) (fx= ll max-fx))))
+         (pl-hi2 (bind ((e str) (nx i64) (_l (? str)) (ll i64)) (df/parse-label-fast "abcdefgh" near-max near-max 8) (and (equal e "") (fx= nx near-max) (fx= ll 0)))))
+    (->> fails
+      (append-failure "Wave-7T dns-name-cmp unsigned >=0x80 bytes (8B lane 7, 4B lane 3, no 0x80/0xA0 folding)"
+           (and (fx< (dns/dns-name-cmp n7f n80) 0) (fx< (dns/dns-name-cmp n80 nff) 0) (fx> (dns/dns-name-cmp nff n7f) 0)
+                (fx< (dns/dns-name-cmp n4-7f n4-80) 0) (fx< (dns/dns-name-cmp n4-80 n4-ff) 0)
+                (fx< (dns/dns-name-cmp nb-80 nb-a0) 0) (not (dns/dns-name-equal? nb-80 nb-a0))))
+      (append-failure "Wave-7T dns-name-cmp 7 vs 8 labels & >255B forged names"
+           (and (fx< (dns/dns-name-cmp n7 n8) 0) (fx> (dns/dns-name-cmp n8 n7) 0)
+                (fx= (dns/dns-name-cmp n8 n8u) 0) (fx< (dns/dns-name-cmp n8 n7-hi) 0) (fx> (dns/dns-name-cmp n7-hi n8) 0)
+                (fx= (dns/dns-name-cmp f-big1 f-big1) 0) (fx= (dns/dns-name-cmp f-big1 f-big2) 0)
+                (fx= (dns/dns-name-cmp f-big1 root) 0) (fx< (dns/dns-name-cmp f-big1 n7) 0) (fx> (dns/dns-name-cmp n7 f-big1) 0)
+                (fx= (df/wire-cmp-canonical big1 big1) 0) (fx= (df/wire-cmp-canonical big1 big2) 0)
+                (fx< (df/wire-cmp-canonical big1 (dns/dns-name-wire n7)) 0)
+                (fx> (df/wire-cmp-canonical (dns/dns-name-wire n7) big1) 0)))
+      (append-failure "Wave-7T direct dns_fast entry-guard & MAX_FIXNUM wrap-freedom tests"
+           (and (err-eq? (df/parse-name-wire-loop "" 0 8 (strbuf-new 8)) "dns: invalid domain name '': invalid label bounds")
+                (err-eq? (df/parse-name-wire-loop "abc" -1 3 (strbuf-new 8)) "dns: invalid domain name 'abc': invalid label bounds")
+                (err-eq? (df/parse-name-wire-loop "abc" 0 max-fx (strbuf-new 8)) "dns: invalid domain name 'abc': invalid label bounds")
+                (equal (res/ok-val (df/parse-name-wire-loop "abcdefgh" max-fx 8 (strbuf-new 8))) (bytes-byte 0))
+                (equal (res/ok-val (df/parse-name-wire-loop "abcdefgh" near-max 8 (strbuf-new 8))) (bytes-byte 0))
+                pl-bad1 pl-bad2 pl-bad3 pl-hi1 pl-hi2
+                (not (df/caa-tag-valid? "abcdefgh" -1 8)) (not (df/caa-tag-valid? "abcdefgh" 0 max-fx))
+                (df/caa-tag-valid? "abcdefgh" max-fx 8) (df/caa-tag-valid? "abcdefgh" near-max 8) (df/caa-tag-valid? "" max-fx 0)
+                (not (df/wire-ci-eq? "abcdefgh" "abcdefgh" -1 8)) (not (df/wire-ci-eq? "abcdefgh" "abcdefgh" 0 max-fx))
+                (df/wire-ci-eq? "abcdefgh" "abcdefgh" max-fx 8) (df/wire-ci-eq? "abcdefgh" "abcdefgh" near-max 8)
+                (df/wire-ci-eq? "" "" max-fx 0))))))
+
+;; Drops n elements from a list of DnsRR values.
+(def- drop-rrs ((xs (list dns/DnsRR)) (n i64)) -> (list dns/DnsRR)
+  (if (or (fx<= n 0) (null xs)) xs (drop-rrs (cdr xs) (fx- n 1))))
+
+;; Builds k filler A RRs to push CompTab past 16 entries into HAMT mode, then appends extra RRs.
+(def- mk-hamt-rrs ((i i64) (k i64) (tail (list dns/DnsRR))) -> (list dns/DnsRR)
+  (if (fx> i k) tail
+    (let ((rr (res/ok-val (dns/dns-rr (cat "host" (str i) ".example.com") 1 1 60 (res/ok-val (dns/dns-rdata-a "192.0.2.1"))))))
+      (cons rr (mk-hamt-rrs (fx+ i 1) k tail)))))
+
+;; Wave-7T R2: compression hash collision regression (lane-0/lane-7 swap pair) confirming distinct hashes & exact pointers.
+(def- test-comp-hash-collision ((fails (list str))) -> (list str)
+  (let* ((c1 (res/ok-val (dns/dns-name-parse "aaaaaaabaaaaaac.example.com")))
+         (c1u (res/ok-val (dns/dns-name-parse "AAAAAAABAAAAAAC.EXAMPLE.COM")))
+         (c2 (res/ok-val (dns/dns-name-parse "aaaaaaacaaaaaab.example.com")))
+         (c2u (res/ok-val (dns/dns-name-parse "AAAAAAACAAAAAAB.EXAMPLE.COM")))
+         (w1 (dns/dns-name-wire c1)) (w1u (dns/dns-name-wire c1u))
+         (w2 (dns/dns-name-wire c2)) (w2u (dns/dns-name-wire c2u))
+         (h1 (df/suffix-hash-ci w1)) (h2 (df/suffix-hash-ci w2))
+         (r1 (res/ok-val (dns/dns-rr c1 1 1 60 (res/ok-val (dns/dns-rdata-a "192.0.2.10")))))
+         (r2 (res/ok-val (dns/dns-rr c2 1 1 60 (res/ok-val (dns/dns-rdata-a "192.0.2.20")))))
+         (r3 (res/ok-val (dns/dns-rr c1u 1 1 60 (res/ok-val (dns/dns-rdata-a "192.0.2.11")))))
+         (r4 (res/ok-val (dns/dns-rr c2u 1 1 60 (res/ok-val (dns/dns-rdata-a "192.0.2.21")))))
+         (hdr (res/ok-val (dns/dns-header 99 t 0 t nil t t nil nil nil 0)))
+         (msg (res/ok-val (dns/dns-message hdr nil (mk-hamt-rrs 1 20 (list r1 r2 r3 r4)) nil nil)))
+         (plain (res/ok-val (dns/dns-encode msg)))
+         (comp (res/ok-val (dns/dns-encode-compressed msg)))
+         (dec (res/ok-val (dns/dns-decode comp)))
+         (clen (len comp))
+         ;; Last two A RRs are 2B pointer + 10B RR header + 4B A RDATA = 16B each; owners sit at clen-32 and clen-16.
+         (p3 (bytes-u16be-at comp (fx- clen 32)))
+         (p4 (bytes-u16be-at comp (fx- clen 16)))
+         (off3 (fxand p3 16383)) (off4 (fxand p4 16383))
+         (tail4 (drop-rrs (dns/dnsmessage-answers dec) 20)))
+    (->> fails
+      (append-failure "Wave-7T suffix-hash-ci distinct on lane-0/lane-7 swap pair & case-insensitive"
+           (and (not (fx= h1 h2)) (fx= h1 (df/suffix-hash-ci w1u)) (fx= h2 (df/suffix-hash-ci w2u))))
+      (append-failure "Wave-7T HAMT compression exact output & distinct pointers on swap pair"
+           (and (dns/dns-message-equal? msg dec)
+                (fx< clen (len plain))
+                (fx= (fxand p3 49152) 49152) (fx= (fxand p4 49152) 49152)
+                (not (fx= off3 off4))
+                (equal (sub comp off3 (fx+ off3 16)) (sub w1 0 16))
+                (equal (sub comp off4 (fx+ off4 16)) (sub w2 0 16))
+                (equal (dns/dns-name-format (dns/dnsrr-name (car tail4))) "aaaaaaabaaaaaac.example.com.")
+                (equal (dns/dns-name-format (dns/dnsrr-name (car (cdr tail4)))) "aaaaaaacaaaaaab.example.com.")
+                (equal (dns/dns-name-format (dns/dnsrr-name (car (cdr (cdr tail4))))) "aaaaaaabaaaaaac.example.com.")
+                (equal (dns/dns-name-format (dns/dnsrr-name (car (cdr (cdr (cdr tail4)))))) "aaaaaaacaaaaaab.example.com."))))))
+
+;; Runs every round 73 and Wave-7T regression.
 (def main () -> str
-  (let ((fails (->> nil (test-hop-budget) (test-forged-arity) (test-runt-frames))))
+  (let ((fails (->> nil (test-hop-budget) (test-forged-arity) (test-runt-frames) (test-wave7t)
+                    (test-swar-lanes-and-4b) (test-exact-errors) (test-cmp-and-guards) (test-comp-hash-collision))))
     (if (null fails) "ALL_TESTS_PASSED" (error (cat "exp_dns_r73_regress failed: " (car fails))))))
