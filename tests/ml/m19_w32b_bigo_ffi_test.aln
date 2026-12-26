@@ -285,18 +285,10 @@
       "}")
     "\n"))
 
-;; Shim forwarders for DLPack overlap primitives, scratch/plan fixtures, and mock CUDA spies.
+;; Shim forwarders for DLPack scratch/plan fixtures and mock CUDA spies.
 (def- shim-dlp-src () -> str
   (string-join
     (list
-      "uint64_t w32b_dlp_interval_last(uint64_t a, size_t n) { return dlp_interval_last(a, n); }"
-      "int32_t w32b_dlp_ranges_overlap(uint64_t a, size_t an, uint64_t b, size_t bn) { return dlp_ranges_overlap(a, an, b, bn) ? 1 : 0; }"
-      "void w32b_dlp_mark_overlapping(RtDlpInterval *iv, size_t n_iv, bool *got, int32_t no) { dlp_mark_overlapping_outputs(iv, n_iv, got, no); }"
-      "void w32b_dlp_sort_intervals(RtDlpInterval *iv, size_t n) { dlp_sort_intervals(iv, n); }"
-      "size_t w32b_dlp_merge_sorted(RtDlpInterval *iv, size_t n) { return dlp_merge_sorted_intervals(iv, n); }"
-      "int32_t w32b_dlp_bsearch_overlap(const RtDlpInterval *iv, size_t n, uint64_t lo, uint64_t last) {"
-      "  return dlp_ranges_bsearch_overlap(iv, n, lo, last) ? 1 : 0;"
-      "}"
       "void *w32b_dlp_scratch_new(void) { return calloc(1, sizeof(RtDlpackScratch)); }"
       "void *w32b_plan_new(void) { return calloc(1, sizeof(RtCompiledPlan)); }"
       "void w32b_plan_set_cg_bind_enable(void *vp, int32_t en) { ((RtCompiledPlan *)vp)->cg_bind_enable = (en != 0); }"
@@ -375,8 +367,8 @@
       "  return (const uint64_t *)dlp_cg_patch_dsts((RtState *)st, (RtCompiledPlan *)pl, nin, (RtSlot **)in_p, nout, out_a, out_nb);"
       "}"
       "void w32b_plan_cg_reuse_dsts(void *st, void *pl, void *in_p, int32_t nin, void *out_p, uint64_t *rp, uint64_t *rc) {"
-      "  ffi_plan_cg_build_reuse_dsts((RtState *)st, (RtCompiledPlan *)pl, (RtSlot **)in_p, nin,"
-      "                               (RtSlot **)out_p, (CUdeviceptr *)rp, (CUdeviceptr *)rc);"
+      "  dlp_cg_patch_reuse_slots((RtState *)st, (RtCompiledPlan *)pl, (RtSlot **)in_p, nin,"
+      "                           (RtSlot **)out_p, (CUdeviceptr *)rp, (CUdeviceptr *)rc);"
       "}"
       "int32_t w32b_plan_validate_reuse_outs(void *st, int32_t nout, const int64_t *hs, void *out_s) {"
       "  return ffi_plan_validate_reuse_outs((RtState *)st, nout, hs, (RtSlot **)out_s);"

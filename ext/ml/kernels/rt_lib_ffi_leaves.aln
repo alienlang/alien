@@ -594,34 +594,6 @@
           (set! p (+ p 8)))
         (return cu)))))
 
-;; DLPack interval and mask transforms over caller-owned scratch.
-(def xa-c7a-ranges-src ()
-  '(
-    ;; Convert only the newly appended (base, size, tag) records to inclusive intervals.
-    ;; Saturate at UINT64_MAX, including for sizes with the high bit set.
-    (def c7a_ffi_finish_refs ((iv (slice u8 mut))) -> i64
-      (if (or (slice-null? iv) (u> (len iv) 786432) (!= (urem (len iv) 24) 0)) (return -1))
-      (let ((p i64 0))
-        (while (< p (len iv))
-          (let* ((lo i64 (load-u64 iv p)) (nb i64 (load-u64 iv (+ p 8)))
-                 (last i64 (+ lo (if (= nb 0) 0 (- nb 1)))))
-            (put-u64! iv (+ p 8) (if (u< last lo) -1 last)))
-          (set! p (+ p 24))))
-      (return 0))
-
-    ;; Fuse overlap exclusion with classification for the sparse reference fast path.
-    ;; -1 means none, -2 means several, otherwise the index of the sole survivor.
-    (def c7a_ffi_patch_survivors ((mask (slice u8 mut)) (hit (slice u8))) -> i64
-      (if (or (slice-null? mask) (u> (len mask) 4096)
-              (and (not (slice-null? hit)) (< (len hit) (len mask)))) (return -1))
-      (let ((j i64 0) (sole i64 -1))
-        (while (< j (len mask))
-          (if (and (not (slice-null? hit)) (!= (at hit j) 0))
-            (put! mask j 0)
-            (if (!= (at mask j) 0) (set! sole (if (= sole -1) j -2))))
-          (set! j (+ j 1)))
-        (return sole)))))
-
 ;; Context slot registry (FfiCtxSlot) and pinned host registry (FfiPinnedEntry) bookkeeping leaves.
 (def xa-c7a-reg-src ()
   '(

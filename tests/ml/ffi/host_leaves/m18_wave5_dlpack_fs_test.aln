@@ -1,11 +1,10 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/ffi
 ;;; tests/ml/ffi/host_leaves/m18_wave5_dlpack_fs_test.aln
-;;; Comprehensive Pure-Alien C-ABI unit and integration suite for ext/ml/kernels/rt_dlpack_leaves.aln
-;;; (zero-UND --lib --freestanding Typed Alien-S leaves for ext/ml/alien_ml_dlpack.c).
-;;; Exercises all 21 exported freestanding leaves directly via C-ABI (dtypes, alignment, range/overflow,
-;;; interval overlap/MSD radix sort/merge/bsearch, output overlap marking, candidate/ref/static planners,
-;;; direct-op & op-kind classification, MiB env parsing & pool-trim math, buffer/arg/DLPack validation,
-;;; ref compaction/capacity growth), asserts nm -u is 100% empty, and runs a live libalien_ml_rt.so
+;;; Comprehensive Pure-Alien C-ABI unit and integration suite for the freestanding DLPack leaves of ext/ml/alien_ml_dlpack.c:
+;;; the pool-trim export of ext/ml/kernels/rt_dlpack_leaves.aln and 10 validation and planning exports of rt_w7_dlpack_leaves.aln.
+;;; Exercises all 11 of these freestanding leaves directly via C-ABI (dtypes, alignment, range/overflow,
+;;; interval overlap/MSD radix sort/merge, candidate/ref/static planners, op-kind classification,
+;;; pool-trim math over MiB env strings, buffer/arg/DLPack validation, ref compaction/capacity growth), asserts nm -u is 100% empty, and runs a live libalien_ml_rt.so
 ;;; DLPack integration check when ext/ml/build/libalien_ml_rt.so is built.
 
 (import sh :as sh)
@@ -19,27 +18,22 @@
     (list
       "(extern-c c-calloc \"calloc\" ((n u64) (sz u64)) -> c-ptr)"
       "(extern-c c-free \"free\" ((p c-ptr)) -> void)"
-      "(extern-c c-dt \"dlp_as_dtype_from_dlpack\" ((code u32) (bits u32) (lanes u32)) -> i32)"
-      "(extern-c c-aligned \"dlp_as_ptr_aligned\" ((a u64) (nb u64) (el u64)) -> i32)"
-      "(extern-c c-range-ok \"dlp_as_ptr_range_ok\" ((a u64) (nb u64) (lim u64)) -> i32)"
-      "(extern-c c-overlap \"dlp_as_ranges_overlap\" ((a u64) (na u64) (b u64) (nb u64)) -> i32)"
-      "(extern-c c-iv-last \"dlp_as_interval_last\" ((b u64) (nb u64)) -> u64)"
-      "(extern-c c-iv-sort \"dlp_as_sort_intervals\" ((iv c-ptr) (n i64)) -> i32)"
-      "(extern-c c-iv-merge \"dlp_as_merge_sorted_intervals\" ((iv c-ptr) (n i64)) -> i64)"
-      "(extern-c c-iv-mark \"dlp_as_mark_overlapping_outputs\" ((iv c-ptr) (n i64) (oh c-ptr) (no i32)) -> i32)"
-      "(extern-c c-bsearch \"dlp_as_ranges_bsearch_overlap\" ((mg c-ptr) (m i64) (lo u64) (la u64)) -> i32)"
-      "(extern-c c-direct \"dlp_as_can_direct_output_op\" ((k i32)) -> i32)"
-      "(extern-c c-classify \"dlp_as_classify_plan_ops\" ((ks c-ptr) (n i32)) -> i32)"
-      "(extern-c c-parse-mb \"dlp_as_parse_mb_str\" ((env c-ptr) (def-mb u64) (mx u64) (ob c-ptr) (oe c-ptr)) -> i32)"
+      "(extern-c c-overlap \"w7dl_ranges_overlap\" ((a u64) (na u64) (b u64) (nb u64)) -> i64)"
+      "(extern-c x-mods \"w7dl_plan_modules\" ((op c-ptr) (on i64)) -> i64)"
+      "(extern-c x-args \"w7dl_check_ptr_args\" ((ar c-ptr) (an i64) (nb c-ptr) (nbn i64)) -> i64)"
+      "(extern-c x-tens \"w7dl_check_tensor\" ((dl c-ptr) (dn i64) (sh c-ptr) (shn i64) (sr c-ptr) (srn i64) (om c-ptr) (on i64)) -> i64)"
+      "(extern-c x-sm \"w7dl_iv_sort_merge\" ((iv c-ptr) (ivn i64) (n i64)) -> i64)"
+      "(extern-c x-cand \"w7dl_plan_candidates\" ((ir c-ptr) (irn i64) (or_ c-ptr) (orn i64) (cm c-ptr) (cmn i64) (iv c-ptr) (ivn i64)) -> i64)"
+      "(extern-c x-filt \"w7dl_filter_refs\" ((or_ c-ptr) (orn i64) (cm c-ptr) (cmn i64) (ri c-ptr) (rin i64) (fi c-ptr) (fin i64)) -> i64)"
+      "(extern-c x-stat \"w7dl_plan_static\" ((ir c-ptr) (irn i64) (or_ c-ptr) (orn i64) (sm c-ptr) (smn i64) (iv c-ptr) (ivn i64)) -> i64)"
+      "(extern-c x-cap \"w7dl_ref_compact_cap\" ((iv c-ptr) (ivn i64) (cap i64) (io c-ptr) (ion i64)) -> i64)"
+      "(extern-c c-admit \"w7dl_admit_tensor\" ((b u64) (off u64) (dt i64) (ne u64) (oa c-ptr) (oan i64)) -> i64)"
       "(extern-c c-trim-dec \"dlp_as_pool_trim_decision\" ((pb u64) (e1 c-ptr) (e2 c-ptr) (mx u64) (oc c-ptr)) -> i32)"
-      "(extern-c c-val-buf \"dlp_as_validate_buf\" ((dt i32) (ne u64) (a u64) (lim u64) (on c-ptr)) -> i32)"
-      "(extern-c c-val-args \"dlp_as_validate_ptr_args\" ((args c-ptr) (n i32) (lim u64) (on c-ptr) (ob c-ptr)) -> i32)"
-      "(extern-c c-val-pre \"dlp_as_validate_dlpack_pre\" ((ts c-ptr) (om c-ptr)) -> i32)"
-      "(extern-c c-val-addr \"dlp_as_validate_dlpack_addr\" ((b u64) (off u64) (dt i32) (ne u64) (oa c-ptr)) -> i32)"
-      "(extern-c c-plan-cand \"dlp_as_plan_candidates\" ((ir c-ptr) (ni i32) (or_ c-ptr) (no i32) (cm c-ptr) (iv c-ptr)) -> i32)"
-      "(extern-c c-filt-refs \"dlp_as_filter_refs\" ((or_ c-ptr) (no i32) (cm c-ptr) (ri c-ptr) (nr i64) (fi c-ptr)) -> i32)"
-      "(extern-c c-plan-stat \"dlp_as_plan_static_inputs\" ((ir c-ptr) (ni i32) (or_ c-ptr) (no i32) (sm c-ptr) (iv c-ptr)) -> i32)"
-      "(extern-c c-ref-cap \"dlp_as_ref_compact_cap\" ((iv c-ptr) (ion c-ptr) (cap u64) (onc c-ptr)) -> u64)"
+      ";; Element counts to the byte lengths the slice parameters take."
+      "(def- c-sm ((iv int) (n i64)) -> i64 !ffi (x-sm iv (fx* n 24) n))"
+      "(def- c-plan-cand ((ir int) (ni i64) (or_ int) (no i64) (cm int) (iv int)) -> i64 !ffi (x-cand ir (fx* ni 16) or_ (fx* no 16) cm no iv (fx* (fx+ ni no) 24)))"
+      "(def- c-filt-refs ((or_ int) (no i64) (cm int) (ri int) (nr i64) (fi int)) -> i64 !ffi (x-filt or_ (fx* no 16) cm no ri (fx* nr 24) fi (fx* no 24)))"
+      "(def- c-plan-stat ((ir int) (ni i64) (or_ int) (no i64) (sm int) (iv int)) -> i64 !ffi (x-stat ir (fx* ni 16) or_ (fx* no 16) sm ni iv (fx* (fx+ ni no) 24)))"
       "(def- chk! ((msg str) (ok bool)) -> bool !io (if ok t (error (cat \"FAIL: \" msg))))"
       "(def- umax () -> int (u64-not (u64 0)))"
       "(def- write-cstr! ((p int) (s str) (i i64) (n i64)) -> bool !ffi"
@@ -49,48 +43,58 @@
       "(def- set-rng! ((p int) (idx i64) (b int) (nb int)) -> bool !ffi"
       "  (let ((o (fxshl idx 4))) (ffi-write-u64 p o b) (ffi-write-u64 p (fx+ o 8) nb) t))"
       "(def- set-arg! ((p int) (idx i64) (ptr int) (nel int) (dt i64) (fl i64)) -> bool !ffi"
-      "  (let ((o (fx* idx 24))) (ffi-write-u64 p o ptr) (ffi-write-u64 p (fx+ o 8) nel) (ffi-write-i32 p (fx+ o 16) dt) (ffi-write-i32 p (fx+ o 20) fl) t))")
+      "  (let ((o (fx* idx 24))) (ffi-write-u64 p o ptr) (ffi-write-u64 p (fx+ o 8) nel) (ffi-write-i32 p (fx+ o 16) dt) (ffi-write-i32 p (fx+ o 20) fl) t))"
+      ";; One buffer checked as a one-entry argument array; the tensor check with the shape and strides that ts names; the module mask of"
+      ";; plan ops whose kinds are the n i32 at ks."
+      "(def- c-val-buf ((dt i64) (ne int) (a int) (on int)) -> i64 !ffi (let ((p (c-calloc 1 24))) (set-arg! p 0 a ne dt 0) (let ((rc (x-args p 24 on 8))) (c-free p) rc)))"
+      "(def- c-val-pre ((ts int) (om int)) -> i64 !ffi (let ((n (fx* 8 (ffi-read-i32 ts 16)))) (x-tens ts 48 (ffi-read-ptr ts 24) n (ffi-read-ptr ts 32) n om 16)))"
+      "(def- set-kinds! ((p int) (ks int) (i i64) (n i64)) -> bool !ffi (or (fx= i n) (progn (ffi-write-i32 p (fx* i 552) (ffi-read-i32 ks (fx* i 4))) (set-kinds! p ks (fx+ i 1) n))))"
+      "(def- c-classify ((ks int) (n i64)) -> i64 !ffi (let ((p (c-calloc (u64 n) 552))) (set-kinds! p ks 0 n) (let ((m (x-mods p (fx* n 552)))) (c-free p) m)))")
     "\n"))
 
-;; Tests DLPack dtype mapping, alignment, range, overlap, interval_last, and op classification.
+;; Tests DLPack dtype mapping, high-address alignment and range limits, overlap, and op classification.
 (def- driver-part1 () -> str
   (string-join
     (list
+      "(def- dt-of ((ts int) (om int) (c i64) (b i64) (l i64)) -> i64 !ffi"
+      "  (ffi-write-u8 ts 20 c) (ffi-write-u8 ts 21 b) (ffi-write-u16 ts 22 l)"
+      "  (let ((rc (c-val-pre ts om))) (if (fx= rc 0) (ffi-read-i64-fx om 0) rc)))"
+      ";; Element size of RtDtype dt; every dtype: 3 elements take 3 times that, and byte offset k is aligned iff the size divides k."
+      "(def- elem ((dt i64)) -> i64 (cond ((or (fx= dt 1) (fx= dt 4) (fx= dt 5)) 8) ((or (fx= dt 7) (fx= dt 8)) 2) ((or (fx= dt 6) (fx= dt 9)) 1) (t 4)))"
+      "(def- buf-sizes? ((om int) (c i64)) -> bool !ffi"
+      "  (let* ((dt (fxshr c 4)) (k (fxand c 15)))"
+      "    (or (fx= c 160) (and (fx= (c-val-buf dt (u64 3) (u64 (fx+ 4096 k)) om) (if (fx= (fxmod k (elem dt)) 0) 0 -4))"
+      "                         (or (not (fx= k 0)) (fx= (ffi-read-i64-fx om 0) (fx* 3 (elem dt)))) (buf-sizes? om (fx+ c 1))))))"
+      ";; Module mask of each single op kind from k to 63."
+      "(def- kind-masks? ((ks int) (k i64)) -> bool !ffi"
+      "  (or (fx= k 64)"
+      "    (let ((want (cond ((or (and (fx>= k 15) (fx<= k 19)) (fx= k 21) (fx= k 22) (and (fx>= k 54) (fx<= k 57))) 1)"
+      "                      ((or (fx= k 20) (and (fx>= k 24) (fx<= k 30)) (fx= k 32) (fx= k 41) (fx= k 43)) 2)"
+      "                      ((fx= k 11) 4) ((and (fx>= k 50) (fx<= k 52)) 8) (t 0))))"
+      "      (ffi-write-i32 ks 0 k) (and (fx= (c-classify ks 1) want) (kind-masks? ks (fx+ k 1))))))"
       "(def- test-dtypes-and-ranges! () -> bool (!io !ffi)"
-      "  (chk! \"dt f32\" (fx= (c-dt 2 32 1) 0))"
-      "  (chk! \"dt f64\" (fx= (c-dt 2 64 1) 1))"
-      "  (chk! \"dt i32\" (fx= (c-dt 0 32 1) 2))"
-      "  (chk! \"dt u32\" (fx= (c-dt 1 32 1) 3))"
-      "  (chk! \"dt i64\" (fx= (c-dt 0 64 1) 4))"
-      "  (chk! \"dt u64\" (fx= (c-dt 1 64 1) 5))"
-      "  (chk! \"dt bool\" (fx= (c-dt 6 8 1) 6))"
-      "  (chk! \"dt f16\" (fx= (c-dt 2 16 1) 7))"
-      "  (chk! \"dt bf16\" (fx= (c-dt 4 16 1) 8))"
-      "  (chk! \"dt u8\" (fx= (c-dt 1 8 1) 9))"
-      "  (chk! \"dt bad lanes\" (and (fx= (c-dt 2 32 0) -1) (fx= (c-dt 2 32 2) -1)))"
-      "  (chk! \"dt bad code/bits\" (and (fx= (c-dt 0 8 1) -1) (fx= (c-dt 4 32 1) -1) (fx= (c-dt 6 16 1) -1) (fx= (c-dt 5 32 1) -1)))"
-      "  (let ((hi8 (u64- (umax) (u64 7))) (hi4 (u64- (umax) (u64 3))))"
-      "    (chk! \"aligned empty\" (fx= (c-aligned (u64 3) (u64 0) (u64 8)) 1))"
-      "    (chk! \"aligned elem<=1\" (fx= (c-aligned (u64 3) (u64 16) (u64 1)) 1))"
-      "    (chk! \"aligned hi64\" (and (fx= (c-aligned hi8 (u64 8) (u64 8)) 1) (fx= (c-aligned hi4 (u64 8) (u64 8)) 0)))"
-      "    (chk! \"range ok/ovf\" (and (fx= (c-range-ok (umax) (u64 0) (umax)) 1)"
-      "                              (fx= (c-range-ok (u64- (umax) (u64 15)) (u64 15) (umax)) 1)"
-      "                              (fx= (c-range-ok (u64- (umax) (u64 15)) (u64 16) (umax)) 0)"
-      "                              (fx= (c-range-ok (u64 5000) (u64 10) (u64 4095)) 0)))"
+      "  (let ((ts (c-calloc 1 48)) (om (c-calloc 2 8)) (hi8 (u64- (umax) (u64 7))) (hi4 (u64- (umax) (u64 3))) (hi16 (u64- (umax) (u64 15))))"
+      "    (chk! \"dt all\" (and (fx= (dt-of ts om 2 32 1) 0) (fx= (dt-of ts om 2 64 1) 1) (fx= (dt-of ts om 0 32 1) 2)"
+      "                          (fx= (dt-of ts om 1 32 1) 3) (fx= (dt-of ts om 0 64 1) 4) (fx= (dt-of ts om 1 64 1) 5)"
+      "                          (fx= (dt-of ts om 6 8 1) 6) (fx= (dt-of ts om 2 16 1) 7) (fx= (dt-of ts om 4 16 1) 8) (fx= (dt-of ts om 1 8 1) 9)))"
+      "    (chk! \"dt bad lanes\" (and (fx= (dt-of ts om 2 32 0) -2) (fx= (dt-of ts om 2 32 2) -2)))"
+      "    (chk! \"dt bad code/bits\" (and (fx= (dt-of ts om 0 8 1) -2) (fx= (dt-of ts om 4 32 1) -2) (fx= (dt-of ts om 6 16 1) -2) (fx= (dt-of ts om 5 32 1) -2)))"
+      "    (chk! \"buf element sizes\" (buf-sizes? om 0))"
+      "    (chk! \"buf hi64 align\" (and (fx= (c-val-buf 1 (u64 1) hi16 om) 0) (fx= (c-val-buf 1 (u64 1) (u64+ hi16 (u64 4)) om) -4)"
+      "                                  (fx= (c-val-buf 1 (u64 0) (u64 3) om) 0)))"
+      "    (chk! \"buf hi64 range\" (and (fx= (c-val-buf 9 (u64 0) (umax) om) 0) (fx= (c-val-buf 9 (u64 15) hi16 om) 0)"
+      "                                  (fx= (c-val-buf 9 (u64 16) hi16 om) -5)))"
+      "    (c-free ts) (c-free om)"
       "    (chk! \"overlap edge\" (and (fx= (c-overlap (u64 0) (u64 16) (u64 0) (u64 16)) 0)"
       "                              (fx= (c-overlap (u64 100) (u64 0) (u64 100) (u64 16)) 0)"
       "                              (fx= (c-overlap (u64 100) (u64 10) (u64 110) (u64 10)) 0)"
       "                              (fx= (c-overlap (u64 100) (u64 10) (u64 109) (u64 10)) 1)"
       "                              (fx= (c-overlap (u64 109) (u64 10) (u64 100) (u64 10)) 1)"
-      "                              (fx= (c-overlap hi8 (u64 8) hi4 (u64 4)) 1)))"
-      "    (chk! \"iv last sat\" (and (u64= (c-iv-last (u64 100) (u64 16)) (u64 115))"
-      "                             (u64= (c-iv-last (u64 100) (u64 1)) (u64 100))"
-      "                             (u64= (c-iv-last hi8 (u64 100)) (umax)))))"
-      "  (chk! \"direct ops\" (and (fx= (c-direct 1) 1) (fx= (c-direct 9) 1) (fx= (c-direct 10) 1)"
-      "                          (fx= (c-direct 11) 1) (fx= (c-direct 32) 1) (fx= (c-direct 40) 1) (fx= (c-direct 43) 1)"
-      "                          (fx= (c-direct 0) 0) (fx= (c-direct 3) 0) (fx= (c-direct 41) 0) (fx= (c-direct -1) 0)))"
+      "                              (fx= (c-overlap hi8 (u64 8) hi4 (u64 4)) 1))))"
       "  (let ((ks (c-calloc 8 4)))"
       "    (ffi-write-i32 ks 0 15) (ffi-write-i32 ks 4 43) (ffi-write-i32 ks 8 11)"
+      "    (chk! \"classify each kind\" (kind-masks? ks 0))"
+      "    (ffi-write-i32 ks 0 15)"
       "    (chk! \"classify all\" (fx= (c-classify ks 3) 7))"
       "    (ffi-write-i32 ks 0 1) (chk! \"classify fill\" (fx= (c-classify ks 1) 0))"
       "    (ffi-write-i32 ks 0 15) (ffi-write-i32 ks 4 16)"
@@ -103,7 +107,7 @@
     "\n"))
 
 ;; Tests in-place O(n) MSD radix sort (including N=512 >2^63 + mixed high-bit keys across bit 63 and 16/17 cutoff),
-;; interval ends, merge, overlap marking, and binary search.
+;; merge, and the binary search and saturating interval ends of the reference filter.
 (def- driver-part2 () -> str
   (string-join
     (list
@@ -135,37 +139,51 @@
       "    (let* ((o (fx* i 24)) (lo (ffi-read-u64 p o)) (la (ffi-read-u64 p (fx+ o 8))) (ox (ffi-read-i32 p (fx+ o 16)))"
       "           (exp (mixed-key i)))"
       "      (if (and (u64= lo exp) (u64= la (u64+ exp (u64 7))) (fx= ox i)) (check-mixed-iv! p (fx+ i 1) n) nil))))"
+      ";; 1 when the byte range (b, nb) touches one of the m merged intervals."
+      "(def- hit ((iv int) (m i64) (rg int) (cm int) (b int) (nb int)) -> i64 !ffi"
+      "  (set-rng! rg 0 b nb) (ffi-write-u8 cm 0 1) (fx- 1 (c-filt-refs rg 1 cm iv m (u64+ rg (u64 16)))))"
+      ";; Consecutive keys 4096 .. 4095 + n in scrambled order, one byte each: sorted runs of every length, down to the lowest bit."
+      "(def- fill-dense! ((p int) (i i64) (n i64)) -> bool !ffi"
+      "  (or (fx= i n) (let* ((k (fxmod (fx* i 97) n)) (lo (u64 (fx+ 4096 k)))) (set-iv! p i lo lo k) (fill-dense! p (fx+ i 1) n))))"
+      "(def- dense-sorted? ((p int) (i i64) (n i64)) -> bool !ffi"
+      "  (or (fx= i n) (and (u64= (ffi-read-u64 p (fx* i 24)) (u64 (fx+ 4096 i))) (fx= (ffi-read-i32 p (fx+ (fx* i 24) 16)) i) (dense-sorted? p (fx+ i 1) n))))"
+      "(def- sorts-dense? ((p int) (n i64)) -> bool !ffi"
+      "  (or (fx= n 97) (and (fill-dense! p 0 n) (fx= (c-sm p n) n) (dense-sorted? p 0 n) (sorts-dense? p (fx+ n 1)))))"
+      ";; n records that alternate between the one-byte buffers 4097 and 4096."
+      "(def- fill-pair! ((p int) (i i64) (n i64)) -> bool !ffi"
+      "  (or (fx= i n) (let ((lo (u64 (fx- 4097 (fxand i 1))))) (set-iv! p i lo lo -1) (fill-pair! p (fx+ i 1) n))))"
+      ";; Keys that rise as signed words but not as unsigned ones: n/2 from 2^63 up, then n/2 from 4096."
+      "(def- fill-signed! ((p int) (i i64) (n i64)) -> bool !ffi"
+      "  (or (fx= i n) (let* ((h (fx/ n 2)) (lo (if (fx< i h) (u64+ (u64-shl (u64 1) (u64 63)) (u64 (fx* i 32))) (u64 (fx+ 4096 (fx* (fx- i h) 32))))))"
+      "    (set-iv! p i lo lo i) (fill-signed! p (fx+ i 1) n))))"
       "(def- test-intervals! () -> bool (!io !ffi)"
-      "  (let ((iv (c-calloc 512 24)) (oh (c-calloc 16 1)))"
+      "  (let ((iv (c-calloc 512 24)) (rg (c-calloc 4 16)) (cm (c-calloc 16 1)))"
       "    (fill-rev-iv! iv 0 512)"
-      "    (c-iv-sort iv 512)"
-      "    (chk! \"MSD radix sort 512 >2^63\" (check-sorted-iv! iv 0 512))"
-      "    (fill-mixed-iv! iv 0 16) (c-iv-sort iv 16)"
-      "    (chk! \"MSD radix mixed-64b n=16 (isort cutoff)\" (check-mixed-iv! iv 0 16))"
-      "    (fill-mixed-iv! iv 0 17) (c-iv-sort iv 17)"
-      "    (chk! \"MSD radix mixed-64b n=17 (radix path)\" (check-mixed-iv! iv 0 17))"
+      "    (chk! \"MSD radix sort 512 >2^63\" (and (fx= (c-sm iv 512) 512) (check-sorted-iv! iv 0 512)))"
+      "    (chk! \"sort already sorted\" (and (fx= (c-sm iv 512) 512) (check-sorted-iv! iv 0 512)))"
+      "    (fill-mixed-iv! iv 0 16)"
+      "    (chk! \"MSD radix mixed-64b n=16 (isort cutoff)\" (and (fx= (c-sm iv 16) 16) (check-mixed-iv! iv 0 16)))"
+      "    (fill-mixed-iv! iv 0 17)"
+      "    (chk! \"MSD radix mixed-64b n=17 (radix path)\" (and (fx= (c-sm iv 17) 17) (check-mixed-iv! iv 0 17)))"
+      "    (chk! \"sort 1 .. 96 consecutive keys\" (sorts-dense? iv 1))"
+      "    (fill-pair! iv 0 40)"
+      "    (chk! \"40 records of 2 adjacent keys\" (and (fx= (c-sm iv 40) 2) (u64= (ffi-read-u64 iv 0) (u64 4096)) (u64= (ffi-read-u64 iv 24) (u64 4097))))"
+      "    (fill-signed! iv 0 20)"
+      "    (chk! \"20 records across 2^63\" (and (fx= (c-sm iv 20) 20) (u64= (ffi-read-u64 iv 0) (u64 4096)) (u64= (ffi-read-u64 iv 240) (u64-shl (u64 1) (u64 63)))))"
+      "    (chk! \"sort bad count\" (and (fx= (x-sm iv 47 2) 0) (fx= (c-sm iv 0) 0) (fx= (x-sm (u64 0) 24 1) 0)))"
       "    (set-iv! iv 0 (u64 100) (u64 150) -1) (set-iv! iv 1 (u64 120) (u64 200) -1)"
       "    (set-iv! iv 2 (u64 200) (u64 250) -1) (set-iv! iv 3 (u64 251) (u64 260) -1)"
       "    (set-iv! iv 4 (u64- (umax) (u64 10)) (umax) -1)"
-      "    (c-iv-sort iv 5)"
-      "    (let ((m (c-iv-merge iv 5)))"
+      "    (let ((m (c-sm iv 5)))"
       "      (chk! \"merge count=3\" (fx= m 3))"
       "      (chk! \"merge[0]=[100,250]\" (and (u64= (ffi-read-u64 iv 0) (u64 100)) (u64= (ffi-read-u64 iv 8) (u64 250))))"
       "      (chk! \"merge[1]=[251,260]\" (and (u64= (ffi-read-u64 iv 24) (u64 251)) (u64= (ffi-read-u64 iv 32) (u64 260))))"
-      "      (chk! \"bsearch edges\" (and (fx= (c-bsearch iv m (u64 1) (u64 99)) 0)"
-      "                                 (fx= (c-bsearch iv m (u64 99) (u64 100)) 1)"
-      "                                 (fx= (c-bsearch iv m (u64 250) (u64 250)) 1)"
-      "                                 (fx= (c-bsearch iv m (u64 261) (u64- (umax) (u64 11))) 0)"
-      "                                 (fx= (c-bsearch iv m (umax) (umax)) 1)"
-      "                                 (fx= (c-bsearch iv 0 (u64 100) (u64 200)) 0))))"
-      "    ;; Two overlapping inputs + 4 outputs: out0 overlaps in0, out1 disjoint, out2 & out3 overlap each other."
-      "    (set-iv! iv 0 (u64 100) (u64 140) -1) (set-iv! iv 1 (u64 120) (u64 160) -1)"
-      "    (set-iv! iv 2 (u64 150) (u64 170) 0)  (set-iv! iv 3 (u64 200) (u64 220) 1)"
-      "    (set-iv! iv 4 (u64 300) (u64 330) 2)  (set-iv! iv 5 (u64 320) (u64 350) 3)"
-      "    (c-iv-mark iv 6 oh 4)"
-      "    (chk! \"mark overlaps\" (and (fx= (ffi-read-u8 oh 0) 1) (fx= (ffi-read-u8 oh 1) 0)"
-      "                               (fx= (ffi-read-u8 oh 2) 1) (fx= (ffi-read-u8 oh 3) 1)))"
-      "    (c-free iv) (c-free oh)) t)")
+      "      (chk! \"bsearch edges\" (and (fx= (hit iv m rg cm (u64 1) (u64 99)) 0) (fx= (hit iv m rg cm (u64 99) (u64 2)) 1)"
+      "                                 (fx= (hit iv m rg cm (u64 250) (u64 1)) 1) (fx= (hit iv m rg cm (u64 261) (u64- (umax) (u64 271))) 0)"
+      "                                 (fx= (hit iv m rg cm (umax) (u64 1)) 1) (fx= (hit iv 0 rg cm (u64 100) (u64 101)) 0)))"
+      "      (chk! \"interval end saturates\" (and (fx= (hit iv m rg cm (u64- (umax) (u64 40)) (u64 30)) 0)"
+      "                                          (fx= (hit iv m rg cm (u64- (umax) (u64 40)) (umax)) 1))))"
+      "    (c-free iv) (c-free rg) (c-free cm)) t)")
     "\n"))
 
 ;; Tests MiB env parsing, pool-trim decision math, buffer/arg/DLPack validation, planners, and ref compact.
@@ -173,23 +191,18 @@
   (string-join
     (list
       "(def- test-env-and-val! () -> bool (!io !ffi)"
-      "  (let ((sb (c-calloc 128 1)) (s2 (c-calloc 128 1)) (ob (c-calloc 4 8)) (oe (c-calloc 8 1)))"
-      "    (chk! \"mb null\" (and (fx= (c-parse-mb (u64 0) (u64 64) (umax) ob oe) 1)"
-      "                         (u64= (ffi-read-u64 ob 0) (u64-shl (u64 64) (u64 20))) (fx= (ffi-read-u8 oe 0) 0)))"
-      "    (chk! \"mb null ob\" (fx= (c-parse-mb (u64 0) (u64 64) (umax) (u64 0) oe) 0))"
+      "  (let ((sb (c-calloc 128 1)) (s2 (c-calloc 128 1)) (ob (c-calloc 4 8)))"
+      "    ;; MiB strings as the soft cap: default 2048, leading blanks and sign, -0, negative, trailing text and overflow."
+      "    (chk! \"mb null ob\" (fx= (c-trim-dec (umax) (u64 0) (u64 0) (umax) (u64 0)) 0))"
+      "    (chk! \"mb default\" (and (fx= (c-trim-dec (umax) (u64 0) (u64 0) (umax) ob) 1) (u64= (ffi-read-u64 ob 0) (u64-shl (u64 2048) (u64 20)))))"
       "    (write-cstr! sb \"  +128\" 0 6)"
-      "    (chk! \"mb +128\" (and (fx= (c-parse-mb sb (u64 64) (umax) ob oe) 1)"
-      "                         (u64= (ffi-read-u64 ob 0) (u64-shl (u64 128) (u64 20))) (fx= (ffi-read-u8 oe 0) 1)))"
+      "    (chk! \"mb +128\" (and (fx= (c-trim-dec (umax) sb (u64 0) (umax) ob) 1) (u64= (ffi-read-u64 ob 0) (u64-shl (u64 128) (u64 20)))))"
       "    (write-cstr! sb \"-0\" 0 2)"
-      "    (chk! \"mb -0\" (and (fx= (c-parse-mb sb (u64 64) (umax) ob oe) 1)"
-      "                       (u64= (ffi-read-u64 ob 0) (u64 0)) (fx= (ffi-read-u8 oe 0) 1)))"
-      "    (write-cstr! sb \"-1\" 0 2)"
-      "    (chk! \"mb -1\" (and (fx= (c-parse-mb sb (u64 64) (umax) ob oe) 0) (fx= (ffi-read-u8 oe 0) 1)))"
+      "    (chk! \"mb -0\" (and (fx= (c-trim-dec (u64 1) sb (u64 0) (umax) ob) 1) (u64= (ffi-read-u64 ob 0) (u64 0))))"
       "    (write-cstr! sb \"42 \" 0 3)"
-      "    (chk! \"mb trail ws fallback\" (and (fx= (c-parse-mb sb (u64 64) (umax) ob oe) 1)"
-      "                                      (u64= (ffi-read-u64 ob 0) (u64-shl (u64 64) (u64 20))) (fx= (ffi-read-u8 oe 0) 0)))"
+      "    (chk! \"mb trail ws fallback\" (and (fx= (c-trim-dec (umax) sb (u64 0) (umax) ob) 1) (u64= (ffi-read-u64 ob 0) (u64-shl (u64 2048) (u64 20)))))"
       "    (write-cstr! sb \"99999999999999999999999\" 0 23)"
-      "    (chk! \"mb huge ovf\" (and (fx= (c-parse-mb sb (u64 64) (umax) ob oe) 0) (fx= (ffi-read-u8 oe 0) 1)))"
+      "    (chk! \"mb huge ovf\" (fx= (c-trim-dec (umax) sb (u64 0) (umax) ob) 0))"
       "    ;; Pool trim decisions: under soft -> 0, explicit 0 -> 1, above hard -> 1, mid -> 2."
       "    (write-cstr! sb \"-1\" 0 2)"
       "    (chk! \"trim disabled\" (fx= (c-trim-dec (u64-shl (u64 4096) (u64 20)) sb (u64 0) (umax) ob) 0))"
@@ -201,18 +214,73 @@
       "                               (u64= (ffi-read-u64 ob 8) (u64-shl (u64 2048) (u64 20)))))"
       "    (chk! \"trim >6x -> 1\" (fx= (c-trim-dec (u64-shl (u64 7000) (u64 20)) sb s2 (umax) ob) 1))"
       "    ;; Buffer & RtDlPtrArg validation."
-      "    (chk! \"buf ok\" (and (fx= (c-val-buf 0 (u64 4) (u64 256) (umax) ob) 0) (u64= (ffi-read-u64 ob 0) (u64 16))))"
-      "    (chk! \"buf bad dt/neg\" (and (fx= (c-val-buf 10 (u64 1) (u64 8) (umax) ob) -1)"
-      "                                (fx= (c-val-buf 0 (u64-shl (u64 1) (u64 63)) (u64 8) (umax) ob) -1)))"
-      "    (chk! \"buf >64GiB\" (fx= (c-val-buf 9 (u64+ (u64-shl (u64 64) (u64 30)) (u64 1)) (u64 8) (umax) ob) -2))"
-      "    (chk! \"buf null/align/rng\" (and (fx= (c-val-buf 0 (u64 1) (u64 0) (umax) ob) -3)"
-      "                                    (fx= (c-val-buf 0 (u64 1) (u64 258) (umax) ob) -4)"
-      "                                    (fx= (c-val-buf 9 (u64 4) (u64- (umax) (u64 2)) (umax) ob) -5)))"
-      "    (let ((args (c-calloc 3 24)) (bad (c-calloc 1 4)))"
+      "    (chk! \"buf ok\" (and (fx= (c-val-buf 0 (u64 4) (u64 256) ob) 0) (u64= (ffi-read-u64 ob 0) (u64 16))))"
+      "    (chk! \"buf bad dt/neg\" (and (fx= (c-val-buf 10 (u64 1) (u64 8) ob) -1)"
+      "                                (fx= (c-val-buf 0 (u64-shl (u64 1) (u64 63)) (u64 8) ob) -1)))"
+      "    (chk! \"buf >64GiB\" (fx= (c-val-buf 9 (u64+ (u64-shl (u64 64) (u64 30)) (u64 1)) (u64 8) ob) -2))"
+      "    (chk! \"buf exactly 64 GiB\" (and (fx= (c-val-buf 9 (u64 68719476736) (u64 8) ob) 0) (u64= (ffi-read-u64 ob 0) (u64 68719476736))"
+      "                                  (fx= (c-val-buf 0 (u64 17179869184) (u64 8) ob) 0) (fx= (c-val-buf 0 (u64 17179869185) (u64 8) ob) -2)))"
+      "    (chk! \"buf null/align/rng\" (and (fx= (c-val-buf 0 (u64 1) (u64 0) ob) -3)"
+      "                                    (fx= (c-val-buf 0 (u64 1) (u64 258) ob) -4)"
+      "                                    (fx= (c-val-buf 9 (u64 4) (u64- (umax) (u64 2)) ob) -5)))"
+      "    (let ((args (c-calloc 3 24)))"
       "      (set-arg! args 0 (u64 256) (u64 8) 0 0) (set-arg! args 1 (u64 514) (u64 4) 0 0)"
-      "      (chk! \"args bad idx=1\" (and (fx= (c-val-args args 2 (umax) ob bad) -4) (fx= (ffi-read-i32 bad 0) 1)))"
-      "      (c-free args) (c-free bad))"
-      "    (c-free sb) (c-free s2) (c-free ob) (c-free oe)) t)")
+      "      (chk! \"args bad idx=1\" (and (fx= (x-args args 48 ob 16) -12) (fx= (x-args args 24 ob 8) 0) (fx= (x-args args 0 ob 0) 0)))"
+      "      (set-arg! args 0 (u64 0) (u64 0) 0 0) (chk! \"args bad entry after an empty one\" (fx= (x-args args 48 ob 16) -12))"
+      "      (c-free args))"
+      "    (c-free sb) (c-free s2) (c-free ob)) t)")
+    "\n"))
+
+;; Helpers of driver-part4: exhaustive mask, one-byte edge and element-size cases.
+(def- driver-part4-cases () -> str
+  (string-join
+    (list
+      ";; Every candidate mask against every subset of outputs a reference touches by one byte (first byte for 0 and 1, last for 2 and 3)."
+      "(def- refs-of! ((iv int) (h i64) (j i64) (m i64)) -> i64 !ffi"
+      "  (cond ((fx= j 4) m) ((fx= (fxand (fxshr h j) 1) 0) (refs-of! iv h (fx+ j 1) m))"
+      "        (t (progn (set-iv! iv m (u64 (fx+ (if (fx< j 2) 4000 4351) (fx* j 4096))) (u64 (fx+ (if (fx< j 2) 4096 4400) (fx* j 4096))) -1) (refs-of! iv h (fx+ j 1) (fx+ m 1))))))"
+      "(def- mask-in! ((cm int) (or_ int) (m i64) (j i64)) -> bool !ffi"
+      "  (or (fx= j 4) (progn (set-rng! or_ j (u64 (fx+ 4096 (fx* j 4096))) (u64 256)) (ffi-write-u8 cm j (fxand (fxshr m j) 1)) (mask-in! cm or_ m (fx+ j 1)))))"
+      "(def- mask-is? ((cm int) (m i64) (j i64)) -> bool !ffi (or (fx= j 4) (and (fx= (ffi-read-u8 cm j) (fxand (fxshr m j) 1)) (mask-is? cm m (fx+ j 1)))))"
+      "(def- mask-cases? ((cm int) (or_ int) (iv int) (fi int) (cs i64)) -> bool !ffi"
+      "  (let* ((m (fxand cs 15)) (h (fxshr cs 4)) (left (fxand m (fx- 15 h))) (bits (fx+ (fxand left 1) (fx+ (fxand (fxshr left 1) 1) (fx+ (fxand (fxshr left 2) 1) (fxshr left 3))))))"
+      "    (or (fx= cs 256) (progn (mask-in! cm or_ m 0) (and (fx= (c-filt-refs or_ 4 cm iv (refs-of! iv h 0 0) fi) bits) (mask-is? cm left 0) (mask-cases? cm or_ iv fi (fx+ cs 1)))))))"
+      ";; Compacts 8 records of which the last 9 - m share bytes, then checks the merged count m. Returns the bytes to allocate."
+      "(def- chain-iv! ((iv int) (m i64) (i i64)) -> bool !ffi"
+      "  (or (fx= i 8) (let ((b (fx* 100 (if (fx< i m) i (fx- m 1))))) (set-iv! iv i (u64 (fx+ b 10)) (u64 (fx+ b 20)) -1) (chain-iv! iv m (fx+ i 1)))))"
+      "(def- merge-to! ((iv int) (ion int) (m i64)) -> i64 !ffi"
+      "  (chain-iv! iv m 0) (ffi-write-i64 ion 0 8) (let ((r (x-cap iv 192 8 ion 16))) (if (fx= (ffi-read-i64-fx ion 0) m) r -2)))"
+      ";; Dtype dt accepts byte offset k iff its element size divides k."
+      "(def- admit-sizes? ((meta int) (c i64)) -> bool !ffi"
+      "  (let* ((dt (fxshr c 4)) (k (fxand c 15)) (es (elem dt)))"
+      "    (or (fx= c 160) (and (fx= (c-admit (u64 4096) (u64 k) dt (u64 1) meta 8) (if (fx= (fxmod k es) 0) 0 -7)) (admit-sizes? meta (fx+ c 1))))))"
+      ";; Outputs [4096, 4096 + n) and [4352, 4608) both keep, or both lose, their place; the unaligned output [8193, 8449) never has one."
+      "(def- pair? ((ir int) (or_ int) (cm int) (iv int) (n i64) (keep i64)) -> bool !ffi"
+      "  (set-rng! ir 0 (u64 1048576) (u64 16)) (set-rng! or_ 0 (u64 4096) (u64 n)) (set-rng! or_ 1 (u64 4352) (u64 256)) (set-rng! or_ 2 (u64 8193) (u64 256)) (set-rng! or_ 3 (u64 16384) (u64 1))"
+      "  (ffi-write-i32 cm 0 16843009)"
+      "  (and (fx= (c-plan-cand ir 1 or_ 4 cm iv) -2) (fx= (ffi-read-u8 cm 0) keep) (fx= (ffi-read-u8 cm 1) keep) (fx= (ffi-read-u8 cm 2) 0) (fx= (ffi-read-u8 cm 3) 1)))"
+      "(def- ones! ((p int) (i i64)) -> bool !ffi (or (fx= i 8) (progn (ffi-write-u64 p (fx* i 8) (u64 1)) (ones! p (fx+ i 1)))))"
+      ";; One buffer [ab, ab + an) against [bb, bb + bn) and a far second pair: every planner must see an overlap iff hit."
+      "(def- edge? ((ir int) (or_ int) (cm int) (iv int) (ab i64) (an i64) (bb i64) (bn i64) (hit bool)) -> bool !ffi"
+      "  (let ((keep (if hit 0 1)))"
+      "    (set-rng! ir 0 (u64 ab) (u64 an)) (set-rng! ir 1 (u64 1048576) (u64 16)) (set-rng! or_ 0 (u64 bb) (u64 bn)) (set-rng! or_ 1 (u64 2097152) (u64 256))"
+      "    (ffi-write-u8 cm 0 1) (ffi-write-u8 cm 1 1)"
+      "    (and (fx= (c-plan-cand ir 2 or_ 2 cm iv) -2) (fx= (ffi-read-u8 cm 0) keep) (fx= (ffi-read-u8 cm 1) 1)"
+      "         (progn (ffi-write-u8 cm 0 1) (ffi-write-u8 cm 1 1) (fx= (c-plan-stat ir 2 or_ 2 cm iv) (fx+ 1 keep))) (fx= (ffi-read-u8 cm 0) keep) (fx= (ffi-read-u8 cm 1) 1)"
+      "         (progn (ffi-write-u8 cm 0 1) (fx= (c-plan-cand ir 1 or_ 1 cm iv) (if hit -1 0)))"
+      "         (progn (ffi-write-u8 cm 0 1) (fx= (c-plan-stat ir 1 or_ 1 cm iv) keep))"
+      "         (fx= (c-overlap (u64 ab) (u64 an) (u64 bb) (u64 bn)) (if hit 1 0)) (fx= (c-overlap (u64 bb) (u64 bn) (u64 ab) (u64 an)) (if hit 1 0)))))"
+      "(def- far-ivs! ((p int) (i i64) (n i64)) -> bool !ffi (or (fx= i n) (let ((lo (u64 (fx* (fx+ i 1) 4096)))) (set-iv! p i lo lo -1) (far-ivs! p (fx+ i 1) n))))"
+      ";; The largest accepted inputs: 4096 arguments, 32768 references and 16384 ops, where the last reference and the last op decide."
+      "(def- test-limits! () -> bool (!io !ffi)"
+      "  (let ((ar (c-calloc 4096 24)) (nb (c-calloc 4096 8)) (iv (c-calloc 32768 24)) (rg (c-calloc 2 16)) (cm (c-calloc 2 1)) (fi (c-calloc 2 24)) (op (c-calloc 16384 552)))"
+      "    (set-arg! ar 4095 (u64 514) (u64 4) 0 0)"
+      "    (chk! \"4096 arguments, bad last one\" (fx= (x-args ar 98304 nb 32768) (fx- -4 (fx* 4095 8))))"
+      "    (far-ivs! iv 0 32768) (set-rng! rg 0 (u64 (fx* 32768 4096)) (u64 1)) (set-rng! rg 1 (u64 (fx* 32769 4096)) (u64 1)) (ffi-write-u8 cm 0 1) (ffi-write-u8 cm 1 1)"
+      "    (chk! \"32768 references\" (and (fx= (c-filt-refs rg 2 cm iv 32768 fi) 1) (fx= (ffi-read-u8 cm 0) 0) (fx= (ffi-read-u8 cm 1) 1)))"
+      "    (chk! \"no records to sort\" (fx= (x-sm iv 96 0) 0))"
+      "    (ffi-write-i32 op (fx* 16383 552) 11) (chk! \"16384 ops\" (fx= (x-mods op 9043968) 4))"
+      "    (c-free ar) (c-free nb) (c-free iv) (c-free rg) (c-free cm) (c-free fi) (c-free op)) t)")
     "\n"))
 
 ;; Tests DLPack tensor validation, candidate/ref/static planners, and ref compaction.
@@ -228,6 +296,10 @@
       "    (ffi-write-u64 strd 0 (u64 3)) (ffi-write-u64 strd 8 (u64 1))"
       "    (chk! \"dlp pre ok\" (and (fx= (c-val-pre ts meta) 0) (u64= (ffi-read-u64 meta 0) (u64 0)) (u64= (ffi-read-u64 meta 8) (u64 6))))"
       "    (ffi-write-u64 strd 0 (u64 4)) (chk! \"dlp non-contig\" (fx= (c-val-pre ts meta) -4))"
+      "    (ffi-write-u64 shp 0 (u64 1)) (chk! \"dlp stride of a size-1 dimension is free\" (and (fx= (c-val-pre ts meta) 0) (u64= (ffi-read-u64 meta 8) (u64 3))))"
+      "    (ffi-write-u64 shp 0 (u64 2)) (ffi-write-u64 shp 8 (u64- (u64 0) (u64 1))) (chk! \"dlp negative dimension\" (fx= (c-val-pre ts meta) -3))"
+      "    (ffi-write-u64 shp 0 (u64 0)) (chk! \"dlp negative dimension after 0\" (fx= (c-val-pre ts meta) -3)) (ffi-write-u64 shp 0 (u64 2)) (ffi-write-u64 shp 8 (u64 3))"
+      "    (ffi-write-i32 ts 16 -1) (chk! \"dlp negative ndim\" (fx= (c-val-pre ts meta) -1)) (ffi-write-i32 ts 16 2)"
       "    (ffi-write-u64 shp 0 (u64 0)) (chk! \"dlp 0-elem skips strides\" (and (fx= (c-val-pre ts meta) 0) (u64= (ffi-read-u64 meta 8) (u64 0))))"
       "    (ffi-write-u64 shp 0 (u64-shl (u64 1) (u64 31))) (ffi-write-u64 shp 8 (u64-shl (u64 1) (u64 32)))"
       "    (chk! \"dlp i64 prod ovf 2^31*2^32\" (fx= (c-val-pre ts meta) -3))"
@@ -241,21 +313,30 @@
       "    (ffi-write-u64 shp 0 (u64-shl (u64 1) (u64 62))) (ffi-write-u64 shp 8 (u64-shl (u64 1) (u64 30)))"
       "    (chk! \"dlp i64 prod ovf 2^62*2^30\" (fx= (c-val-pre ts meta) -3))"
       "    (ffi-write-u8 ts 20 9) (chk! \"dlp bad dt\" (fx= (c-val-pre ts meta) -2))"
-      "    (ffi-write-i32 ts 16 9) (chk! \"dlp bad ndim\" (fx= (c-val-pre ts meta) -1))"
-      "    (chk! \"dlp addr ok/ovf/align\" (and (fx= (c-val-addr (u64 1024) (u64 16) 0 (u64 4) meta) 0)"
-      "                                       (u64= (ffi-read-u64 meta 0) (u64 1040))"
-      "                                       (fx= (c-val-addr (u64 0) (u64 0) 0 (u64 4) meta) -1)"
-      "                                       (fx= (c-val-addr (u64- (umax) (u64 3)) (u64 8) 0 (u64 4) meta) -2)"
-      "                                       (fx= (c-val-addr (u64 1024) (u64 2) 0 (u64 4) meta) -3)))"
+      "    (ffi-write-u8 ts 20 2) (ffi-write-i32 ts 16 8) (ffi-write-u64 ts 32 (u64 0)) (let ((s8 (c-calloc 8 8)))"
+      "      (ones! s8 0) (ffi-write-u64 s8 56 (u64 5)) (ffi-write-u64 ts 24 s8) (chk! \"dlp 8 dimensions\" (and (fx= (c-val-pre ts meta) 0) (u64= (ffi-read-u64 meta 8) (u64 5)))) (c-free s8))"
+      "    (ffi-write-u64 ts 24 shp) (ffi-write-i32 ts 16 9) (chk! \"dlp bad ndim\" (fx= (c-val-pre ts meta) -1))"
+      "    ;; Data pointer: null, then byte_offset overflow, then alignment. Empty tensors skip null and alignment."
+      "    (chk! \"admit ok\" (and (fx= (c-admit (u64 1024) (u64 16) 0 (u64 4) meta 8) 0) (u64= (ffi-read-u64 meta 0) (u64 1040))))"
+      "    (chk! \"admit element sizes\" (admit-sizes? meta 0))"
+      "    (chk! \"admit empty\" (and (fx= (c-admit (u64 1024) (u64 2) 0 (u64 0) meta 8) 0) (u64= (ffi-read-u64 meta 0) (u64 1026)) (fx= (c-admit (u64 0) (u64 0) 0 (u64 0) meta 8) 0)))"
+      "    (chk! \"admit offset overflow\" (fx= (c-admit (u64- (umax) (u64 3)) (u64 8) 0 (u64 4) meta 8) -6))"
+      "    (chk! \"admit null\" (and (fx= (c-admit (u64 0) (umax) 0 (u64 4) meta 8) -5) (fx= (c-admit (u64 1024) (u64 0) 0 (umax) meta 8) -5)))"
+      "    (chk! \"admit bad dtype\" (fx= (c-admit (u64 1024) (u64 0) 10 (u64 4) meta 8) -7))"
       "    (c-free ts) (c-free shp) (c-free strd) (c-free meta))"
       "  ;; Candidate planner (0, 1, >=2), ref filter (O(n+m) sweep), static inputs (O(n+m) sweep), and ref compact/grow."
       "  (let ((ir (c-calloc 64 16)) (or_ (c-calloc 64 16)) (cm (c-calloc 64 1)) (iv (c-calloc 128 24))"
-      "        (fi (c-calloc 64 24)) (ion (c-calloc 2 8)) (onc (c-calloc 2 8)))"
+      "        (fi (c-calloc 64 24)) (ion (c-calloc 2 8)))"
       "    (set-rng! ir 0 (u64 4096) (u64 256))"
       "    (set-rng! or_ 0 (u64 8192) (u64 256)) (ffi-write-u8 cm 0 1)"
       "    (chk! \"cand=1 disjoint\" (fx= (c-plan-cand ir 1 or_ 1 cm iv) 0))"
       "    (set-rng! or_ 0 (u64 4096) (u64 256)) (ffi-write-u8 cm 0 1)"
       "    (chk! \"cand=1 overlaps in\" (and (fx= (c-plan-cand ir 1 or_ 1 cm iv) -1) (fx= (ffi-read-u8 cm 0) 0)))"
+      "    (chk! \"one shared byte before\" (and (edge? ir or_ cm iv 4352 256 4096 257 t) (edge? ir or_ cm iv 4352 256 4096 256 nil)))"
+      "    (chk! \"input over the last output byte\" (and (edge? ir or_ cm iv 268435711 16 268435456 256 t) (edge? ir or_ cm iv 268435712 16 268435456 256 nil)))"
+      "    (chk! \"output over the next output's first byte\" (and (pair? ir or_ cm iv 257 0) (pair? ir or_ cm iv 256 1)))"
+      "    (chk! \"one shared byte after\" (and (edge? ir or_ cm iv 4352 257 4608 256 t) (edge? ir or_ cm iv 4352 256 4608 256 nil)))"
+      "    (chk! \"one-byte buffers\" (and (edge? ir or_ cm iv 4096 1 4096 1 t) (edge? ir or_ cm iv 4095 1 4096 1 nil) (edge? ir or_ cm iv 4097 1 4096 1 nil)))"
       "    ;; >=2 candidates: out0 overlaps in0, out1 disjoint, out2 overlaps unaligned out3, out4 disjoint -> ref knocks out4."
       "    (set-rng! or_ 0 (u64 4096) (u64 256)) (set-rng! or_ 1 (u64 8192) (u64 256))"
       "    (set-rng! or_ 2 (u64 12288) (u64 256)) (set-rng! or_ 3 (u64 12300) (u64 16))"
@@ -264,9 +345,15 @@
       "    (chk! \"cand>=2 mode=-2\" (fx= (c-plan-cand ir 1 or_ 5 cm iv) -2))"
       "    (chk! \"cand>=2 mask\" (and (fx= (ffi-read-u8 cm 0) 0) (fx= (ffi-read-u8 cm 1) 1)"
       "                              (fx= (ffi-read-u8 cm 2) 0) (fx= (ffi-read-u8 cm 3) 0) (fx= (ffi-read-u8 cm 4) 1)))"
+      "    ;; An output past the end of the last input but inside a longer earlier one still overlaps."
+      "    (set-rng! ir 1 (u64 25600) (u64 10240)) (set-rng! ir 2 (u64 26112) (u64 256)) (ffi-write-u8 cm 0 1) (ffi-write-u8 cm 1 1)"
+      "    (set-rng! or_ 0 (u64 35584) (u64 256)) (set-rng! or_ 1 (u64 35840) (u64 256))"
+      "    (chk! \"cand running max end\" (and (fx= (c-plan-cand ir 3 or_ 2 cm iv) -2) (fx= (ffi-read-u8 cm 0) 0) (fx= (ffi-read-u8 cm 1) 1)))"
+      "    (set-rng! or_ 0 (u64 4096) (u64 256)) (set-rng! or_ 1 (u64 8192) (u64 256)) (ffi-write-u8 cm 0 0) (ffi-write-u8 cm 1 1)"
       "    (set-iv! iv 0 (u64 16384) (u64 16639) -1)"
       "    (chk! \"filt refs kept=1\" (and (fx= (c-filt-refs or_ 5 cm iv 1 fi) 1)"
       "                                  (fx= (ffi-read-u8 cm 1) 1) (fx= (ffi-read-u8 cm 4) 0)))"
+      "    (chk! \"filt refs all masks\" (mask-cases? cm or_ iv fi 0))"
       "    ;; Multi-ref two-pointer sweep: forces advancing past ref0 and ref1 before hitting ref1 and ref2."
       "    (set-iv! iv 0 (u64 2048) (u64 2303) -1) (set-iv! iv 1 (u64 8192) (u64 8447) -1) (set-iv! iv 2 (u64 24576) (u64 24831) -1)"
       "    (set-rng! or_ 0 (u64 24640) (u64 64)) (set-rng! or_ 1 (u64 4096) (u64 64))"
@@ -294,20 +381,27 @@
       "    (set-iv! iv 0 (u64 100) (u64 200) -1) (set-iv! iv 1 (u64 150) (u64 250) -1)"
       "    (set-iv! iv 2 (u64 120) (u64 180) -1) (set-iv! iv 3 (u64 200) (u64 300) -1)"
       "    (ffi-write-u64 ion 0 (u64 4))"
-      "    (chk! \"ref compact no grow\" (and (u64= (c-ref-cap iv ion (u64 4) onc) (u64 0)) (u64= (ffi-read-u64 ion 0) (u64 1))))"
+      "    (chk! \"ref compact no grow\" (and (fx= (x-cap iv 96 4 ion 16) 0) (u64= (ffi-read-u64 ion 0) (u64 1))))"
       "    (set-iv! iv 0 (u64 10) (u64 19) -1) (set-iv! iv 1 (u64 30) (u64 39) -1)"
       "    (set-iv! iv 2 (u64 50) (u64 59) -1) (set-iv! iv 3 (u64 70) (u64 79) -1)"
       "    (ffi-write-u64 ion 0 (u64 4))"
-      "    (chk! \"ref disjoint grow\" (and (u64= (c-ref-cap iv ion (u64 4) onc) (u64 192)) (u64= (ffi-read-u64 onc 0) (u64 8))))"
-      "    (ffi-write-u64 ion 0 (u64-shl (u64 1) (u64 62)))"
-      "    (chk! \"ref cap ovf\" (u64= (c-ref-cap iv ion (u64-shl (u64 1) (u64 62)) onc) (umax)))"
-      "    (c-free ir) (c-free or_) (c-free cm) (c-free iv) (c-free ion) (c-free onc)) t)"
+      "    (chk! \"ref disjoint grow\" (and (fx= (x-cap iv 96 4 ion 16) 192) (u64= (ffi-read-u64 ion 8) (u64 8))))"
+      "    ;; Eight records that merge to m: a buffer of 8 is kept while m <= 6 and doubles from 7."
+      "    (chk! \"ref compact keeps a quarter free\" (and (fx= (merge-to! iv ion 5) 0) (fx= (merge-to! iv ion 6) 0) (fx= (merge-to! iv ion 7) 384) (fx= (merge-to! iv ion 8) 384)))"
+      "    (set-iv! iv 0 (u64 10) (u64 19) -1) (ffi-write-i64 ion 0 1)"
+      "    (chk! \"a full buffer of 1 doubles\" (and (fx= (x-cap iv 24 1 ion 16) 48) (u64= (ffi-read-u64 ion 8) (u64 2)) (u64= (ffi-read-u64 ion 0) (u64 1))))"
+      "    (ffi-write-i64 ion 0 0) (chk! \"an empty buffer grows to 32\" (and (fx= (x-cap (u64 0) 0 0 ion 16) 768) (u64= (ffi-read-u64 ion 8) (u64 32))))"
+      "    ;; 48 bytes per old record: the largest capacity whose size fits in 64 bits, then the next one."
+      "    (ffi-write-i64 ion 0 384307168202282326) (ffi-write-i64 ion 8 7)"
+      "    (chk! \"ref cap ovf\" (and (fx= (x-cap iv 96 384307168202282325 ion 16) -16) (fx= (x-cap iv 96 384307168202282326 ion 16) -1)))"
+      "    (c-free ir) (c-free or_) (c-free cm) (c-free iv) (c-free ion)) t)"
       "(def main () -> i64 (!io !ffi)"
       "  (test-dtypes-and-ranges!)"
       "  (test-intervals!)"
       "  (test-env-and-val!)"
       "  (test-dlpack-and-planners!)"
-      "  (print \"[PASS] m18_wave5_dlpack_fs: all 21 freestanding leaves verified\") 0)")
+      "  (test-limits!)"
+      "  (print \"[PASS] m18_wave5_dlpack_fs: all 11 freestanding leaves verified\") 0)")
     "\n"))
 
 ;; Live integration driver exercising alien_ml_dlpack_* through libalien_ml_rt.so.
@@ -391,6 +485,10 @@
       "          (chk! \"plan_run_ptrs cpu ok\" (fx= (dlp-run st pid (u64 0) 2 ia 1 oa 0) 0))"
       "          (chk! \"plan_run_ptrs val[0]=4.5\" (fx= (ffi-read-i32 out0 0) (f64->f32-bits 4.5)))"
       "          (chk! \"plan_run_ptrs val[1]=6.5\" (fx= (ffi-read-i32 out0 4) (f64->f32-bits 6.5)))"
+      "          (ffi-write-u64 ia 24 (u64+ in1 (u64 2)))"
+      "          (chk! \"plan_run_ptrs misaligned input[1]\" (fx= (dlp-run st pid (u64 0) 2 ia 1 oa 0) -1))"
+      "          (chk-err! \"err input index\" \"ERR_INVALID_ARG misaligned pointer on input[1]\")"
+      "          (ffi-write-u64 ia 24 in1)"
       "          (ffi-write-u64 oa 0 (u64+ out0 (u64 2)))"
       "          (chk! \"plan_run_ptrs misaligned\" (fx= (dlp-run st pid (u64 0) 2 ia 1 oa 0) -1))"
       "          (chk-err! \"err ptr misaligned\" \"ERR_INVALID_ARG misaligned pointer on output[0]\")))"
@@ -415,7 +513,7 @@
          (print "[PASS] m18_wave5_dlpack_fs: 0 leaked dlp_as_* dynsyms in libalien_ml_rt.so")
          t)))))
 
-;; Compiles rt_dlpack_leaves.o (--hidden), checks nm -u is 100% empty, runs the direct C-ABI leaf suite,
+;; Compiles both leaf objects, checks nm -u of rt_dlpack_leaves.o is 100% empty, runs the direct C-ABI leaf suite,
 ;; and runs the live libalien_ml_rt.so integration check (failing closed if ALIEN_ML_RT_LIBDIR is set and missing).
 (def- run-all! ((cc-cmd (list str)) (alien str) (tmp str)) -> bool (!io !fs !fs-ro !exec)
   (let* ((target (ch/host-target))
@@ -431,13 +529,18 @@
                   (if (and (fx= (at rn 0) 0) (fx= (len (s/trim (at rn 1))) 0))
                     (print "[PASS] m18_wave5_dlpack_fs: nm -u rt_dlpack_leaves.o is 100% empty")
                     (error (cat "FAIL: rt_dlpack_leaves.o has undefined symbols: " (at rn 1)))))))
+         (w7-o (sh/path-join tmp "rt_w7_dlpack_leaves.o"))
+         (r5 (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                                "--src" "ext/ml/kernels/rt_w7_dlpack_leaves.aln" "--quoted-def" "auto" "--out" w7-o
+                                "--alien" alien "--verifier" "build/alien-ir-verify") ""))
+         (_c5 (if (fx= (at r5 0) 0) t (error (cat "build rt_w7_dlpack_leaves.o failed: " (at r5 1) (at r5 2)))))
          (drv-aln (sh/path-join tmp "dlpack_fs_drv.aln"))
          (drv-o (sh/path-join tmp "dlpack_fs_drv.o"))
          (drv-bin (sh/path-join tmp "dlpack_fs_drv"))
-         (_w1 (write-file drv-aln (string-join (list (driver-preamble) (driver-part1) (driver-part2) (driver-part3) (driver-part4)) "\n")))
+         (_w1 (write-file drv-aln (string-join (list (driver-preamble) (driver-part1) (driver-part2) (driver-part3) (driver-part4-cases) (driver-part4)) "\n")))
          (r2 (sh/exec-cmd (list alien "--target" target "-O2" "--lib-dir" "lib" "--file" drv-aln "--out-obj" drv-o) ""))
          (_c2 (if (fx= (at r2 0) 0) t (error (cat "compile drv failed: " (at r2 1) (at r2 2)))))
-         (r3 (sh/exec-cmd (append cc-cmd (list "-O2" drv-o leaf-o "-lpthread" "-ldl" "-lm" "-o" drv-bin)) ""))
+         (r3 (sh/exec-cmd (append cc-cmd (list "-O2" drv-o leaf-o w7-o "-lpthread" "-ldl" "-lm" "-o" drv-bin)) ""))
          (_c3 (if (fx= (at r3 0) 0) t (error (cat "link drv failed: " (at r3 1) (at r3 2)))))
          (r4 (sh/exec-cmd (list drv-bin) "")))
     (if (fx> (len (at r4 1)) 0) (print (s/trim-right (at r4 1))) nil)

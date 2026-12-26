@@ -5,11 +5,11 @@
 ;;;           when -DALIEN_ML_HAVE_W7_DLPACK_FEAT_LEAVES is unset.
 ;;;   Gate 2: Dual-target (x86-64-none ELF64 + aarch64-none Mach-O 64) freestanding builds via
 ;;;           build_fs_leaf_obj.aln --quoted-def auto --visibility hidden, fail-closed Pure-Alien
-;;;           ELF64 + Mach-O 64 binary parsers (zero readelf), exact 19+13+3=35 export manifest,
+;;;           ELF64 + Mach-O 64 binary parsers (zero readelf), exact 29+13+3=45 export manifest,
 ;;;           14 automated negative mutated-object self-tests, determinism, 0 leaked dynsyms in
-;;;           libalien_ml_rt.{so,dylib}, and 35/35 W7 + 18/18 Wave 5 dlp_as_* production liveness
+;;;           libalien_ml_rt.{so,dylib}, and 45/45 W7 + 1/1 Wave 5 dlp_as_* production liveness
 ;;;           in alien_ml_rt_lib.o at both -O2 and -O2 -march=native.
-;;;   Gate 3: Host-native direct Pure-Alien C-ABI parity across ALL 35 exported leaves, M2 metadata
+;;;   Gate 3: Host-native direct Pure-Alien C-ABI parity across ALL 45 exported leaves, M2 metadata
 ;;;           bounds regressions, L1 128-bit w7fp_split overflow tests, L3/Astra-L1 unsigned
 ;;;           last_use_epoch parity, non-NULL hostile overflow regressions, C2 4-phase policy,
 ;;;           k==1 + DAZ + O(N) radix quantiles, O(N)/O(N + k log N) heap pool eviction, 200x seeded
@@ -92,13 +92,15 @@
          (sb (strbuf-push-byte! sb (fxand (fxshr v 24) 255))))
     (cat (sub b 0 off) (strbuf-to-str sb) (sub b (fx+ off 4) (len b)))))
 
-;; Exact sorted global symbol manifest for each of the 3 Wave 7 leaf objects (19 + 13 + 3 = 35).
+;; Exact sorted global symbol manifest for each of the 3 Wave 7 leaf objects (29 + 13 + 3 = 45).
 (def- want-dl-syms () -> (list str)
-  (list "w7dl_alloc_ext_slot" "w7dl_cg_check_outputs" "w7dl_cg_detach_all" "w7dl_cg_transfer_pool"
-        "w7dl_check_eager_out" "w7dl_fill_plan_stats" "w7dl_fill_run_slots" "w7dl_plan_run_policy"
-        "w7dl_pool_evict_to_cap" "w7dl_prearm_static" "w7dl_prep_cap_in" "w7dl_prep_eager"
-        "w7dl_prep_patch" "w7dl_rebind_ext_slot" "w7dl_ref_collect_arr" "w7dl_ref_collect_ops"
-        "w7dl_ref_probe_arr" "w7dl_ref_probe_ops" "w7dl_stream_switch_plan"))
+  (list "w7dl_admit_tensor" "w7dl_alloc_ext_slot" "w7dl_cg_check_outputs" "w7dl_cg_detach_all"
+        "w7dl_cg_transfer_pool" "w7dl_check_eager_out" "w7dl_check_ptr_args" "w7dl_check_tensor"
+        "w7dl_fill_plan_stats" "w7dl_fill_run_slots" "w7dl_filter_refs" "w7dl_iv_sort_merge"
+        "w7dl_plan_candidates" "w7dl_plan_modules" "w7dl_plan_run_policy" "w7dl_plan_static"
+        "w7dl_pool_evict_to_cap" "w7dl_prearm_static" "w7dl_prep_cap_in" "w7dl_prep_eager" "w7dl_prep_patch"
+        "w7dl_ranges_overlap" "w7dl_rebind_ext_slot" "w7dl_ref_collect_arr" "w7dl_ref_collect_ops"
+        "w7dl_ref_compact_cap" "w7dl_ref_probe_arr" "w7dl_ref_probe_ops" "w7dl_stream_switch_plan"))
 
 (def- want-fp-syms () -> (list str)
   (list "w7fp_fastdiv_init" "w7fp_hash_plan" "w7fp_hex_decode" "w7fp_load_feature_check"
@@ -109,14 +111,8 @@
 (def- want-in-syms () -> (list str)
   (list "w7in_batch_range" "w7in_choose_threads" "w7in_compute_dims"))
 
-;; Exact sorted Wave 5 dlp_as_* C-callable leaves expected live in production alien_ml_rt_lib.o (18/18).
-(def- want-w5-dlp-syms () -> (list str)
-  (list "dlp_as_can_direct_output_op" "dlp_as_classify_plan_ops" "dlp_as_filter_refs"
-        "dlp_as_interval_last" "dlp_as_mark_overlapping_outputs" "dlp_as_merge_sorted_intervals"
-        "dlp_as_plan_candidates" "dlp_as_plan_static_inputs" "dlp_as_pool_trim_decision"
-        "dlp_as_ptr_aligned" "dlp_as_ranges_bsearch_overlap" "dlp_as_ranges_overlap"
-        "dlp_as_ref_compact_cap" "dlp_as_sort_intervals" "dlp_as_validate_buf"
-        "dlp_as_validate_dlpack_addr" "dlp_as_validate_dlpack_pre" "dlp_as_validate_ptr_args"))
+;; Exact sorted Wave 5 dlp_as_* C-callable leaves expected live in production alien_ml_rt_lib.o (1/1).
+(def- want-w5-dlp-syms () -> (list str) (list "dlp_as_pool_trim_decision"))
 
 ;; Gate 1: verifies each target C11 file fails closed with #error without -DALIEN_ML_HAVE_W7_DLPACK_FEAT_LEAVES.
 (def- test-gate1-fail-closed! ((cc str) (tmp str)) -> bool (!io !fs !fs-ro !exec)
@@ -538,7 +534,7 @@
         (find-missing-sym (cdr ks) live)
         k))))
 
-;; Checks nm -u output of compiled prod_lib obj for 35/35 W7 and 18/18 Wave 5 dlp_as_* live refs.
+;; Checks nm -u output of compiled prod_lib obj for 45/45 W7 and 1/1 Wave 5 dlp_as_* live refs.
 (def- check-prod-liveness-obj! ((obj str) (tag str) (want-w7 (list str)) (want-w5 (list str))) -> bool (!io !fs-ro !exec)
   (let* ((nm (sh/which "nm"))
          (_n0 (chk! "nm required for production liveness audit" (stringp nm)))
@@ -574,7 +570,7 @@
       (chk! (cat fmt " Pure-Alien audit failed for " name ": " (str (cdr res))) (eq (car res) 'ok)))
     out-o))
 
-;; Audits that libalien_ml_rt.so/.dylib exports 0 of the 35 W7 leaf symbols and 0 of the 18 Wave 5 dlp_as_* symbols.
+;; Audits that libalien_ml_rt.so/.dylib exports 0 of the 45 W7 leaf symbols and 0 of the 1 Wave 5 dlp_as_* symbols.
 (def- audit-so-no-leaks! ((want-w7 (list str)) (want-w5 (list str))) -> bool (!io !fs-ro !exec)
   (let* ((is-mac (darwin-host-p))
          (so "ext/ml/build/libalien_ml_rt.so")
@@ -591,7 +587,7 @@
            (n-w7 (length want-w7))
            (leaked-w7 (find-leaked-sym want-w7 exp-syms))
            (leaked-w5 (find-leaked-sym want-w5 exp-syms)))
-      (chk! (cat "expected exact 35 defined globals across W7 leaves, got " (str n-w7)) (fx= n-w7 35))
+      (chk! (cat "expected exact 45 defined globals across W7 leaves, got " (str n-w7)) (fx= n-w7 45))
       (chk! (cat lib " leaks W7 leaf symbol: " leaked-w7) (fx= (len leaked-w7) 0))
       (chk! (cat lib " leaks Wave 5 dlp_as_* symbol: " leaked-w5) (fx= (len leaked-w5) 0))
       t)))
@@ -627,17 +623,17 @@
     (chk! "rt_w7_interact_leaves.o determinism" (equal (file-sha256 in-x64) (file-sha256 in-x64-b)))
     (test-negative-mutated-objects! in-x64 in-a64 "w7in_" win)
     (audit-so-no-leaks! w7-all w5-all)
-    (print "[PASS] Gate 2: Pure-Alien ELF64 + Mach-O 64 parsers, exact 19+13+3=35 exports, 0 UND, 0 relocs, deterministic, 0 leaked dynsyms")
+    (print "[PASS] Gate 2: Pure-Alien ELF64 + Mach-O 64 parsers, exact 29+13+3=45 exports, 0 UND, 0 relocs, deterministic, 0 leaked dynsyms")
     (if (darwin-host-p) (list dl-a64 fp-a64 in-a64) (list dl-x64 fp-x64 in-x64))))
 
-;; Direct Pure-Alien C-ABI driver extern declarations (all 19 w7dl_* leaves).
+;; Direct Pure-Alien C-ABI driver extern declarations (w7dl_* leaves).
 (def- driver-externs-a () -> str
   (string-join
     (list
       "(extern-c c-calloc \"calloc\" ((n u64) (sz u64)) -> c-ptr)"
       "(extern-c c-free \"free\" ((p c-ptr)) -> void)"
-      "(extern-c dl-alloc \"w7dl_alloc_ext_slot\" ((sl c-ptr) (sn i64) (sm c-ptr) (mn i64) (ep i64) (dt i64) (ne i64) (nb i64) (cu i64) (p i64) (fn i64) (cx i64) (ce i64)) -> i64)"
-      "(extern-c dl-rebind \"w7dl_rebind_ext_slot\" ((sb c-ptr) (sn i64) (ac c-ptr) (an i64) (dp i64) (ne i64) (nb i64)) -> i64)"
+      "(extern-c dl-alloc \"w7dl_alloc_ext_slot\" ((sl c-ptr) (sn i64) (sm c-ptr) (mn i64) (ep i64) (dt i64) (ne i64) (cu i64) (p i64) (fn i64) (cx i64) (ce i64)) -> i64)"
+      "(extern-c dl-rebind \"w7dl_rebind_ext_slot\" ((sb c-ptr) (sn i64) (ac c-ptr) (an i64) (dp i64) (ne i64)) -> i64)"
       "(extern-c dl-fill \"w7dl_fill_run_slots\" ((in c-ptr) (in_n i64) (inb c-ptr) (inbn i64) (ni i64) (ds c-ptr) (dn i64) (cu i64) (db c-ptr)) -> i64)"
       "(extern-c dl-patch \"w7dl_prep_patch\" ((pl c-ptr) (pn i64) (ds c-ptr) (dn i64) (ou c-ptr) (on i64) (nb c-ptr) (nbn i64) (pk c-ptr) (pkn i64) (no i64) (nbuf i64)) -> i64)"
       "(extern-c dl-chk \"w7dl_cg_check_outputs\" ((pl c-ptr) (pn i64) (ou c-ptr) (on i64) (nb c-ptr) (nbn i64) (pk c-ptr) (pkn i64) (cd c-ptr) (cdn i64) (no i64) (nbuf i64)) -> i64)"
@@ -650,7 +646,17 @@
       "(extern-c dl-rpa \"w7dl_ref_probe_arr\" ((ar c-ptr) (an i64) (n u64) (st i64) (ro u64) (ao i64) (sl c-ptr) (sn i64) (sg i64) (ce i64) (b i64) (nb i64)) -> i64)"
       "(extern-c dl-rco \"w7dl_ref_collect_ops\" ((ops c-ptr) (on i64) (no i64) (sl c-ptr) (sn i64) (sg i64) (ce i64) (iv c-ptr) (ivn i64) (cn i64) (cap i64) (cu c-ptr) (csz i64)) -> i64)"
       "(extern-c dl-rca \"w7dl_ref_collect_arr\" ((ar c-ptr) (an i64) (n u64) (st i64) (ro u64) (ao i64) (sl c-ptr) (sn i64) (sg i64) (ce i64) (iv c-ptr) (ivn i64) (cn i64) (cap i64) (cu c-ptr) (csz i64)) -> i64)"
-      "(extern-c dl-peag \"w7dl_prep_eager\" ((ds c-ptr) (dn i64) (or_ c-ptr) (orn i64) (ou c-ptr) (oun i64) (onb c-ptr) (onbn i64) (nops i64) (no i64) (ph i64)) -> i64)"
+      "(extern-c dl-cht \"w7dl_check_tensor\" ((dl c-ptr) (dn i64) (sh c-ptr) (shn i64) (sr c-ptr) (srn i64) (om c-ptr) (on i64)) -> i64)"
+      "(extern-c dl-cpa \"w7dl_check_ptr_args\" ((ar c-ptr) (an i64) (nb c-ptr) (nbn i64)) -> i64)"
+      "(extern-c dl-mods \"w7dl_plan_modules\" ((op c-ptr) (on i64)) -> i64)"
+      "(extern-c dl-adm \"w7dl_admit_tensor\" ((b i64) (off i64) (dt i64) (ne i64) (o c-ptr) (on i64)) -> i64)"
+      "(extern-c dl-ism \"w7dl_iv_sort_merge\" ((iv c-ptr) (ivn i64) (n i64)) -> i64)"
+      "(extern-c dl-rcc \"w7dl_ref_compact_cap\" ((iv c-ptr) (ivn i64) (cap i64) (io c-ptr) (ion i64)) -> i64)"
+      "(extern-c dl-rov \"w7dl_ranges_overlap\" ((a i64) (na i64) (b i64) (nb i64)) -> i64)"
+      "(extern-c dl-pca \"w7dl_plan_candidates\" ((ir c-ptr) (irn i64) (or_ c-ptr) (orn i64) (cm c-ptr) (cmn i64) (iv c-ptr) (ivn i64)) -> i64)"
+      "(extern-c dl-frf \"w7dl_filter_refs\" ((or_ c-ptr) (orn i64) (cm c-ptr) (cmn i64) (ri c-ptr) (rin i64) (iv c-ptr) (ivn i64)) -> i64)"
+      "(extern-c dl-pst \"w7dl_plan_static\" ((ir c-ptr) (irn i64) (or_ c-ptr) (orn i64) (sm c-ptr) (smn i64) (iv c-ptr) (ivn i64)) -> i64)"
+      "(extern-c dl-peag \"w7dl_prep_eager\" ((ds c-ptr) (dn i64) (or_ c-ptr) (orn i64) (ou c-ptr) (oun i64) (onb c-ptr) (onbn i64) (op c-ptr) (opn i64) (nops i64) (no i64) (ph i64)) -> i64)"
       "(extern-c dl-ceag \"w7dl_check_eager_out\" ((rh c-ptr) (rhn i64) (sl c-ptr) (sn i64) (or_ c-ptr) (orn i64) (ou c-ptr) (oun i64) (oi i64) (onb i64) (nops i64) (cu i64) (ce u64) (os c-ptr) (osn i64)) -> i64)"
       "(extern-c dl-sw \"w7dl_stream_switch_plan\" ((cs i64) (cur i64) (sv i64) (act i64) (op c-ptr) (opn i64)) -> i64)"
       "(extern-c dl-pol \"w7dl_plan_run_policy\" ((pl c-ptr) (pn i64) (rf i64) (ph i64) (cm i64) (mp i64)) -> i64)"
@@ -690,19 +696,40 @@
       "  (if (fx>= i n) 0 (let ((sz (fx* (fx+ 1 (fxand (fx* i 37) 1023)) 256)))"
       "    (ffi-write-u64 p (fx* i 24) sz) (ffi-write-u64 p (fx+ (fx* i 24) 8) (fx+ 4096 (fx* i 256)))"
       "    (fx+ sz (fill-pool! p (fx+ i 1) n)))))"
+      ";; Op kinds -2 .. 69: only FILL, the GEMM family, GEMM_EPI, ALLOC and LT_GEMM write their output in place."
+      "(def- direct-kinds? ((ds int) (regs int) (args int) (nb int) (ops int) (k i64)) -> bool !ffi"
+      "  (if (fx= k 70) (progn (ffi-write-i32 ops 552 0) (ffi-write-i32 regs 0 0) t)"
+      "    (let ((want (if (or (fx= k 1) (fx= k 9) (fx= k 10) (fx= k 11) (fx= k 32) (fx= k 40) (fx= k 43)) 1 0)))"
+      "      (ffi-write-i32 regs 0 1) (ffi-write-i32 ops 552 k) (ffi-write-u8 ds 491520 9)"
+      "      (and (fx= (dl-peag ds 3493888 regs 4 args 24 nb 8 ops 1104 2 1 0) want) (fx= (ffi-read-u8 ds 491520) want)"
+      "           (fx= (ffi-read-i32 ds 2412548) -1) (fx= (dl-peag ds 3493888 regs 4 0 0 0 0 0 0 2 1 1) want)"
+      "           (fx= (ffi-read-i32 ds 2412548) (fx- want 1)) (direct-kinds? ds regs args nb ops (fx+ k 1))))))"
+      ";; Collected intervals end at their last byte, or at UINT64_MAX when base + size wraps: sizes 0 .. 511 at 256 bytes below the top."
+      "(def- collect-ends? ((ops int) (sl int) (iv int) (cu int) (i i64)) -> bool !ffi"
+      "  (if (fx= i 512) t"
+      "    (progn (ffi-write-i64 sl 328 -256) (ffi-write-i64 sl 256 i) (ffi-write-i32 sl 440 0) (ffi-write-i64 cu 0 0) (ffi-write-i64 cu 8 0) (ffi-write-i64 iv 8 7)"
+      "      (and (fx= (dl-rco ops 552 1 sl 448 9 7 iv 24 0 1 cu 24) (if (fx= i 0) 0 1))"
+      "           (fx= (ffi-read-i64 iv 8) (cond ((fx= i 0) 7) ((fx>= i 256) -1) (t (fx- i 257))))"
+      "           (or (fx= i 0) (and (fx= (ffi-read-i64 iv 0) -256) (fx= (ffi-read-i32 iv 16) -1))) (collect-ends? ops sl iv cu (fx+ i 1))))))"
       "(def- test-dlpack! () -> bool (!io !ffi)"
       "  (let* ((sl (c-calloc 16 224)) (sm (c-calloc 7 8)) (pl (c-calloc 1 905736))"
-      "         (ds (c-calloc 1 3563520)) (om (c-calloc 8 8)) (pool (c-calloc 1024 24))"
+      "         (ds (c-calloc 1 3493888)) (om (c-calloc 8 8)) (pool (c-calloc 1024 24))"
       "         (ev (c-calloc 1024 8)) (ops (c-calloc 4 552)) (or4 (c-calloc 4 4))"
       "         (rh (c-calloc 4 8)) (fs (c-calloc 4 4)) (args (c-calloc 4 24))"
       "         (nb (c-calloc 4 8)) (pk (c-calloc 8 1)) (iv (c-calloc 8 24)) (cu (c-calloc 4 8)))"
       "    (ffi-write-u64 sm 16 100)"
-      "    (must! \"alloc ext ok\" (fx= (dl-alloc sl 3584 sm 56 1 0 16 64 1 4096 0 0 7) 0))"
+      "    (must! \"alloc ext ok\" (fx= (dl-alloc sl 3584 sm 56 1 0 16 1 4096 0 0 7) 0))"
       "    (let ((h1 (ffi-read-u64 sm 48)))"
       "      (must! \"alloc handle slot=1\" (= (u64-and h1 32767) 1))"
-      "      (must! \"alloc null nonzero\" (fx= (dl-alloc sl 3584 sm 56 1 0 16 64 1 0 0 0 7) -3))"
-      "      (must! \"rebind ok\" (fx= (dl-rebind (+ sl 224) 224 (+ sm 32) 16 8192 32 128) 0))"
-      "      (must! \"rebind null nonzero\" (fx= (dl-rebind (+ sl 224) 224 (+ sm 32) 16 0 4 16) -3))"
+      "      (must! \"alloc null nonzero\" (fx= (dl-alloc sl 3584 sm 56 1 0 16 1 0 0 0 7) -3))"
+      "      (must! \"alloc bad buffers\" (and (fx= (dl-alloc sl 3584 sm 56 1 10 16 1 4096 0 0 7) -1) (fx= (dl-alloc sl 3584 sm 56 1 -1 16 1 4096 0 0 7) -1)"
+      "                                      (fx= (dl-alloc sl 3584 sm 56 1 0 -1 1 4096 0 0 7) -1) (fx= (dl-alloc sl 3584 sm 56 1 1 8589934593 1 4096 0 0 7) -2)"
+      "                                      (fx= (dl-alloc sl 3584 sm 56 1 1 1 1 4100 0 0 7) -4) (fx= (dl-alloc sl 3584 sm 56 1 0 2 1 -4 0 0 7) -5)"
+      "                                      (= (ffi-read-u64 sm 48) h1)))"
+      "      (must! \"rebind ok\" (fx= (dl-rebind (+ sl 224) 224 (+ sm 32) 16 8192 32) 0))"
+      "      (must! \"rebind size and refusals\" (and (= (ffi-read-u64 (+ sl 224) 32) 128) (= (ffi-read-u64 (+ sl 224) 104) 8192) (fx= (dl-rebind (+ sl 224) 224 (+ sm 32) 16 8194 4) -4)"
+      "                                            (fx= (dl-rebind (+ sl 224) 224 (+ sm 32) 16 8192 -1) -1) (= (ffi-read-u64 (+ sl 224) 104) 8192)))"
+      "      (must! \"rebind null nonzero\" (fx= (dl-rebind (+ sl 224) 224 (+ sm 32) 16 0 4) -3))"
       "      ;; L3 + Astra-L1: w7dl_lookup_off updates last_use_epoch unconditionally (including u64 >= 2^63) before rejecting optim."
       "      (ffi-write-u8 (+ sl 224) 56 1) (ffi-write-u64 (+ sl 224) 160 1)"
       "      (ffi-write-i32 or4 0 0) (ffi-write-u64 rh 0 h1)"
@@ -714,32 +741,34 @@
       "      (ffi-write-u8 (+ sl 224) 56 0)"
       "      ;; Clamp max_slots <= 32768 even if len(slots) exceeds 32768*224."
       "      (ffi-write-u64 sm 0 0) (ffi-write-u64 sm 8 32767)"
-      "      (must! \"alloc clamp <=32768\" (fx= (dl-alloc sl (fx* 40000 224) sm 56 1 0 4 16 1 4096 0 0 7) -6))"
+      "      (must! \"alloc clamp <=32768\" (fx= (dl-alloc sl (fx* 40000 224) sm 56 1 0 4 1 4096 0 0 7) -6))"
       "      ;; w7dl_cg_detach_all deduplicates aliased slots and matches outputs-then-scratch order."
       "      (ffi-write-u64 sm 0 0) (ffi-write-u64 sm 8 1)"
-      "      (must! \"alloc slot2\" (fx= (dl-alloc sl 3584 sm 56 1 0 4 16 1 16384 0 0 7) 0))"
+      "      (must! \"alloc slot2\" (fx= (dl-alloc sl 3584 sm 56 1 0 4 1 16384 0 0 7) 0))"
       "      (let ((h2 (ffi-read-u64 sm 48)))"
       "        (ffi-write-i32 pl 8 2) (ffi-write-i32 pl 12 3)"
       "        (ffi-write-i32 or4 0 2) (ffi-write-i32 or4 4 0)"
       "        (ffi-write-u64 rh 0 h1) (ffi-write-u64 rh 8 h1) (ffi-write-u64 rh 16 h2)"
-      "        (let ((dr (dl-detach pl 905736 ds 3563520 sl 3584 or4 8 rh 24 fs 16 7 0 99)))"
+      "        (let ((dr (dl-detach pl 905736 ds 3493888 sl 3584 or4 8 rh 24 fs 16 7 0 99)))"
       "          (must! \"detach aliased nf==2\" (fx= dr 2))"
       "          (must! \"detach order out0=slot2\" (= (ffi-read-i32 fs 0) 2))"
       "          (must! \"detach order out1=slot1\" (= (ffi-read-i32 fs 4) 1)))))"
       "    ;; Exercise fill_run_slots, prep_patch, cg_check_outputs, prearm, cap_in, tpool, refs, eager, stream."
       "    (ffi-write-u64 args 0 4096) (ffi-write-u64 args 8 4) (ffi-write-i32 args 16 0) (ffi-write-i32 args 20 1)"
       "    (ffi-write-u64 nb 0 16)"
-      "    (must! \"fill run slots\" (fx= (dl-fill args 24 nb 8 1 ds 3563520 1 ds) 1))"
+      "    (must! \"fill run slots\" (fx= (dl-fill args 24 nb 8 1 ds 3493888 1 ds) 1))"
       "    (ffi-write-u8 pk 0 1) (ffi-write-u8 pk 1 1)"
-      "    (must! \"prep patch\" (fx>= (dl-patch pl 905736 ds 3563520 args 24 nb 8 pk 2 1 2) 0))"
+      "    (must! \"prep patch\" (fx>= (dl-patch pl 905736 ds 3493888 args 24 nb 8 pk 2 1 2) 0))"
       "    (must! \"cg check outputs\" (fx<= (dl-chk pl 905736 args 24 nb 8 pk 2 om 8 1 2) 1))"
-      "    (must! \"prearm static\" (fx>= (dl-prearm pl 905736 ds 3563520 args 24 (+ ds 2478080) 224 args 24 nb 8 (fxor (fxshl 1 32) 1) 2) 0))"
-      "    (must! \"prep cap in\" (fx= (dl-capin pl 905736 ds 3563520 (+ ds 2478080) 224 1 ds) 1))"
+      "    (must! \"prearm static\" (fx>= (dl-prearm pl 905736 ds 3493888 args 24 (+ ds 2478080) 224 args 24 nb 8 (fxor (fxshl 1 32) 1) 2) 0))"
+      "    (must! \"prep cap in\" (fx= (dl-capin pl 905736 ds 3493888 (+ ds 2478080) 224 1 ds) 1))"
       "    (must! \"cg transfer pool\" (fx= (dl-tpool pl 905736 pool 24 0) 0))"
       "    (must! \"ref probe ops\" (fx= (dl-rpo ops 1104 2 sl 3584 5 7 4096 16) 0))"
       "    (must! \"ref collect ops\" (fx= (dl-rco ops 1104 2 sl 3584 6 7 iv 192 0 8 cu 24) 0))"
-      "    (ffi-write-u8 (+ ds 491520) 0 1)"
-      "    (must! \"prep eager\" (fx= (dl-peag ds 3563520 or4 4 args 24 nb 8 2 1 0) 1))"
+      "    (let ((s1 (c-calloc 2 224)) (o1 (c-calloc 1 552)))"
+      "      (ffi-write-u8 s1 224 1) (ffi-write-i64 s1 232 1) (ffi-write-u8 s1 272 1) (ffi-write-u8 o1 32 3) (ffi-write-i64 o1 40 32769)"
+      "      (must! \"collected interval ends\" (collect-ends? o1 s1 iv cu 0)) (c-free s1) (c-free o1))"
+      "    (must! \"prep eager direct kinds\" (direct-kinds? ds or4 args nb ops -2))"
       "    (must! \"stream switch set\" (fx= (dl-sw 999 100 0 0 om 24) 1))"
       "    (must! \"stream switch target\" (= (ffi-read-u64 om 0) 999))"
       "    (must! \"stream switch restore\" (fx= (dl-sw -1 999 100 1 om 24) 1))"
@@ -836,7 +865,61 @@
       "    (c-free dm) (c-free br) t))")
     "\n"))
 
-;; Direct C-ABI driver: non-NULL C1/M2 hostile overflow regressions + 200x seeded hostile fuzz over all 35 leaves.
+;; Direct C-ABI driver: the DLPack validation and planning leaves with one slice bad at a time and the others exact.
+(def- driver-body-dl-hostile () -> str
+  (string-join
+    (list
+      ";; Bad form k of slice (p, n): 0 NULL, 1 eight bytes short, 2 empty, 3 length -24, 4 length INT64_MIN, 5 length INT64_MAX."
+      "(def- bp ((p int) (k i64)) -> int (if (fx= k 0) (u64 0) p))"
+      "(def- bn ((n i64) (k i64)) -> int"
+      "  (cond ((fx= k 1) (fx- n 8)) ((fx= k 2) 0) ((fx= k 3) -24) ((fx= k 4) -9223372036854775808) ((fx= k 5) 9223372036854775807) (t n)))"
+      ";; Expected result for form k. 99 marks a length that is large enough as far as the leaf can tell: not called."
+      "(def- pick ((k i64) (a i64) (b i64) (c i64) (d i64) (e i64) (f i64)) -> i64"
+      "  (cond ((fx= k 0) a) ((fx= k 1) b) ((fx= k 2) c) ((fx= k 3) d) ((fx= k 4) e) (t f)))"
+      ";; Result expected from case c, form k."
+      "(def- hostile-want ((c i64) (k i64)) -> i64"
+      "  (cond ((fx= c 0) (pick k -1 -1 -2 -1 -1 -1)) ((or (fx= c 1) (fx= c 2)) -1) ((fx= c 3) (pick k -1 -1 -1 -1 -1 99))"
+      "        ((or (fx= c 4) (fx= c 5)) 0) ((fx= c 6) (pick k 2 2 2 2 2 0)) ((fx= c 7) (pick k 0 0 0 0 0 99))"
+      "        ((fx= c 8) 0) ((fx= c 9) (pick k 0 0 2 0 0 0)) ((fx= c 10) 0) ((fx= c 11) (pick k 0 0 0 0 0 99))"
+      "        ((or (fx= c 12) (fx= c 13) (fx= c 15)) (pick k -1 -1 -1 -1 -1 99)) ((fx= c 14) (pick k 0 -4 -4 -4 -4 99))"
+      "        ((fx= c 16) (pick k -1 0 0 -1 -1 -1)) ((fx= c 17) (pick k -1 -1 -1 -1 -1 99)) ((fx= c 18) (pick k 0 0 0 0 0 99))"
+      "        ((fx= c 19) (pick k 192 192 192 192 192 99)) ((fx= c 20) (pick k -1 -1 -1 -1 -1 99)) (t 0)))"
+      ";; Calls the leaf of case c with form k of one slice."
+      "(def- hostile-call ((c i64) (k i64) (ir int) (or_ int) (cm int) (iv int) (ar int) (nb int) (dl int) (sh int) (sr int) (om int) (op int)) -> i64 !ffi"
+      "  (cond ((fx= c 0) (dl-pca (bp ir k) (bn 32 k) or_ 32 cm 2 iv 96)) ((fx= c 1) (dl-pca ir 32 (bp or_ k) (bn 32 k) cm 2 iv 96))"
+      "        ((fx= c 2) (dl-pca ir 32 or_ 32 (bp cm k) (bn 2 k) iv 96)) ((fx= c 3) (dl-pca ir 32 or_ 32 cm 2 (bp iv k) (bn 96 k)))"
+      "        ((fx= c 4) (dl-frf (bp or_ k) (bn 32 k) cm 2 ir 24 iv 48)) ((fx= c 5) (dl-frf or_ 32 (bp cm k) (bn 2 k) ir 24 iv 48))"
+      "        ((fx= c 6) (dl-frf or_ 32 cm 2 (bp ir k) (bn 24 k) iv 48)) ((fx= c 7) (dl-frf or_ 32 cm 2 ir 24 (bp iv k) (bn 48 k)))"
+      "        ((fx= c 8) (dl-pst (bp ir k) (bn 32 k) or_ 32 cm 2 iv 96)) ((fx= c 9) (dl-pst ir 32 (bp or_ k) (bn 32 k) cm 2 iv 96))"
+      "        ((fx= c 10) (dl-pst ir 32 or_ 32 (bp cm k) (bn 2 k) iv 96)) ((fx= c 11) (dl-pst ir 32 or_ 32 cm 2 (bp iv k) (bn 96 k)))"
+      "        ((fx= c 12) (dl-cht (bp dl k) (bn 48 k) sh 16 sr 16 om 16)) ((fx= c 13) (dl-cht dl 48 (bp sh k) (bn 16 k) sr 16 om 16))"
+      "        ((fx= c 14) (dl-cht dl 48 sh 16 (bp sr k) (bn 16 k) om 16)) ((fx= c 15) (dl-cht dl 48 sh 16 sr 16 (bp om k) (bn 16 k)))"
+      "        ((fx= c 16) (dl-cpa (bp ar k) (bn 48 k) nb 16)) ((fx= c 17) (dl-cpa ar 48 (bp nb k) (bn 16 k))) ((fx= c 18) (dl-ism (bp iv k) (bn 48 k) 2))"
+      "        ((fx= c 19) (progn (ffi-write-i64 om 0 4) (dl-rcc (bp iv k) (bn 96 k) 4 om 16))) ((fx= c 20) (progn (ffi-write-i64 om 0 4) (dl-rcc iv 96 4 (bp om k) (bn 16 k))))"
+      "        (t (dl-mods (bp op k) (bn 552 k)))))"
+      ";; 22 cases, 6 forms: 2 inputs and 2 outputs that overlap nothing, a 2 x 3 tensor, 2 empty arguments, 1 op, 4 far intervals."
+      "(def- hostile-loop! ((ck i64) (ir int) (or_ int) (cm int) (iv int) (ar int) (nb int) (dl int) (sh int) (sr int) (om int) (op int)) -> bool (!io !ffi)"
+      "  (if (fx= ck 132) t"
+      "    (let* ((c (fx/ ck 6)) (k (fxmod ck 6)) (want (hostile-want c k)))"
+      "      (ffi-write-u8 cm 0 1) (ffi-write-u8 cm 1 1)"
+      "      (if (fx>= c 18) (progn (ffi-write-i64 iv 0 1) (ffi-write-i64 iv 8 1) (ffi-write-i64 iv 24 9) (ffi-write-i64 iv 32 9) (ffi-write-i64 iv 48 17) (ffi-write-i64 iv 56 17) (ffi-write-i64 iv 72 25) (ffi-write-i64 iv 80 25)) nil)"
+      "      (if (fx= want 99) nil"
+      "        (let ((got (hostile-call c k ir or_ cm iv ar nb dl sh sr om op))) (must! (cat \"hostile slice case \" (str c) \" form \" (str k) \" got \" (str got)) (fx= got want))))"
+      "      (hostile-loop! (fx+ ck 1) ir or_ cm iv ar nb dl sh sr om op))))"
+      "(def- test-dlpack-hostile! () -> bool (!io !ffi)"
+      "  (let ((ir (c-calloc 2 16)) (or_ (c-calloc 2 16)) (cm (c-calloc 2 1)) (iv (c-calloc 4 24)) (ar (c-calloc 2 24)) (nb (c-calloc 2 8)) (dl (c-calloc 1 48))"
+      "        (sh (c-calloc 2 8)) (sr (c-calloc 2 8)) (om (c-calloc 2 8)) (op (c-calloc 1 552)))"
+      "    (ffi-write-i64 ir 0 4096) (ffi-write-i64 ir 8 5000) (ffi-write-i64 ir 16 40960) (ffi-write-i64 ir 24 256)"
+      "    (ffi-write-i64 or_ 0 12288) (ffi-write-i64 or_ 8 256) (ffi-write-i64 or_ 16 16384) (ffi-write-i64 or_ 24 256) (ffi-write-i32 op 0 15)"
+      "    (ffi-write-i32 dl 16 2) (ffi-write-u8 dl 20 2) (ffi-write-u8 dl 21 32) (ffi-write-u8 dl 22 1) (ffi-write-i64 sh 0 2) (ffi-write-i64 sh 8 3) (ffi-write-i64 sr 0 3) (ffi-write-i64 sr 8 1)"
+      "    (must! \"hostile slice controls\" (and (fx= (dl-cht dl 48 sh 16 sr 16 om 16) 0) (fx= (dl-cpa ar 48 nb 16) 0) (fx= (dl-mods op 552) 1)))"
+      "    (must! \"argument arrays: at most 4096 entries, two bad lengths\""
+      "      (and (fx= (dl-cpa ar 98328 nb 9223372036854775807) -1) (fx= (dl-cpa ar -24 nb 9223372036854775807) -1)))"
+      "    (hostile-loop! 0 ir or_ cm iv ar nb dl sh sr om op)"
+      "    (c-free ir) (c-free or_) (c-free cm) (c-free iv) (c-free ar) (c-free nb) (c-free dl) (c-free sh) (c-free sr) (c-free om) (c-free op)) t)")
+    "\n"))
+
+;; Direct C-ABI driver: non-NULL C1/M2 hostile overflow regressions + 200x seeded hostile fuzz over all 45 leaves.
 (def- driver-body-hostile () -> str
   (string-join
     (list
@@ -868,8 +951,8 @@
       "    (let* ((s1 (xs64 seed)) (s2 (xs64 s1)) (s3 (xs64 s2))"
       "           (u1 (fxand s1 1152921504606846975))"
       "           (nlen (fx- 0 (fx+ 1 (fxand s1 4095)))))"
-      "      (dl-alloc 0 nlen 0 nlen s1 s2 s3 s1 s2 s3 s1 s2 s3)"
-      "      (dl-rebind 0 nlen 0 nlen s1 s2 s3)"
+      "      (dl-alloc 0 nlen 0 nlen s1 s2 s3 s1 s2 s3 s1 s2)"
+      "      (dl-rebind 0 nlen 0 nlen s1 s2) (dl-cht 0 nlen 0 nlen 0 nlen 0 nlen) (dl-cpa 0 nlen 0 nlen) (dl-mods 0 nlen) (dl-mods 0 552)"
       "      (dl-fill 0 nlen 0 nlen s1 0 nlen s3 0)"
       "      (dl-patch 0 nlen 0 nlen 0 nlen 0 nlen 0 nlen s1 s2)"
       "      (dl-chk 0 nlen 0 nlen 0 nlen 0 nlen 0 nlen s1 s2)"
@@ -879,7 +962,9 @@
       "      (dl-evict 0 nlen s1 s2 s3 s1 0 nlen 0 nlen)"
       "      (dl-rpo 0 nlen s1 0 nlen s2 s3 s1 s2) (dl-rpa 0 nlen u1 s2 u1 s1 0 nlen s2 s3 s1 s2)"
       "      (dl-rco 0 nlen s1 0 nlen s2 s3 0 nlen s1 s2 0 nlen) (dl-rca 0 nlen u1 s2 u1 s1 0 nlen s2 s3 0 nlen s1 s2 0 nlen)"
-      "      (dl-peag 0 nlen 0 nlen 0 nlen 0 nlen s1 s2 s3) (dl-ceag 0 nlen 0 nlen 0 nlen 0 nlen s1 s2 s3 s1 u1 0 nlen)"
+      "      (dl-peag 0 nlen 0 nlen 0 nlen 0 nlen 0 nlen s1 s2 s3) (dl-ceag 0 nlen 0 nlen 0 nlen 0 nlen s1 s2 s3 s1 u1 0 nlen)"
+      "      (dl-adm s1 s2 s3 s1 0 nlen) (dl-ism 0 nlen s1) (dl-rcc 0 nlen s1 0 nlen) (dl-rov s1 s2 s3 s1)"
+      "      (dl-pca 0 nlen 0 nlen 0 nlen 0 nlen) (dl-frf 0 nlen 0 nlen 0 nlen 0 nlen) (dl-pst 0 nlen 0 nlen 0 nlen 0 nlen)"
       "      (dl-sw s1 s2 s3 s1 0 nlen) (dl-pol 0 nlen s1 s2 s3 s1) (dl-sts 0 nlen s1 s2 0 nlen)"
       "      (fp-fd s1 0 nlen) (fp-sp u1 u1 u1)"
       "      (fp-tcap u1 s2 s3) (fp-vval 0 nlen s1 s2)"
@@ -894,6 +979,7 @@
       "  (test-featprep!)"
       "  (test-interact!)"
       "  (test-c1-hostile-nonnull!)"
+      "  (test-dlpack-hostile!)"
       "  (fuzz-hostile! 200 13371337)"
       "  (print \"W7_CABI_PARITY_AND_FUZZ_OK\")"
       "  0)")
@@ -907,7 +993,7 @@
          (drv-bin (sh/path-join tmp "w7_cabi_drv"))
          (_w (write-file drv-src (cat (driver-externs-a) "\n" (driver-externs-b) "\n"
                                       (driver-body-dl) "\n" (driver-body-fp-in) "\n"
-                                      (driver-body-hostile) "\n")))
+                                      (driver-body-dl-hostile) "\n" (driver-body-hostile) "\n")))
          (cr (sh/exec-cmd (list al "-O2" "--lib-dir" "lib" "--file" drv-src "--out-obj" drv-o) ""))
          (_c1 (chk! (cat "compile C-ABI driver failed: " (at cr 1) (at cr 2)) (fx= (at cr 0) 0)))
          (lr (sh/exec-cmd (append (list cc "-O2" drv-o) (append objs (list "-o" drv-bin "-lm"))) ""))
@@ -921,8 +1007,8 @@
                                    "--errors-for-leak-kinds=definite,indirect" drv-bin) "")))
         (chk! (cat "Valgrind Memcheck failed rc=" (str (at vr 0)) ": " (at vr 2))
               (and (fx= (at vr 0) 0) (s/contains (at vr 1) "W7_CABI_PARITY_AND_FUZZ_OK")))
-        (print "[PASS] Gate 3: all 35 W7 leaves direct C-ABI parity + M2/L1/L3/Astra-L1/C1 hostile tests + 200x fuzz + Valgrind (0 errors, 0 leaks)"))
-      (print "[PASS] Gate 3: all 35 W7 leaves direct C-ABI parity + M2/L1/L3/Astra-L1/C1 hostile tests + 200x fuzz (valgrind not installed)"))
+        (print "[PASS] Gate 3: all 45 W7 leaves direct C-ABI parity + M2/L1/L3/Astra-L1/C1 hostile tests + 200x fuzz + Valgrind (0 errors, 0 leaks)"))
+      (print "[PASS] Gate 3: all 45 W7 leaves direct C-ABI parity + M2/L1/L3/Astra-L1/C1 hostile tests + 200x fuzz (valgrind not installed)"))
     t))
 
 ;; Gate 4 runtime includes, CUDA stubs and graph patch policy checks.
@@ -1359,7 +1445,7 @@
     (check-par-results! pres)
     (check-prod-liveness-obj! o2-obj "o2" w7-all w5-all)
     (if x64 (check-prod-liveness-obj! nat-obj "o2_native" w7-all w5-all) nil)
-    (print "[PASS] Gate 2c: 35/35 live W7 + 18/18 live Wave 5 dlp_as_* exports in production alien_ml_rt_lib.o (-O2 & -O2 -march=native)")
+    (print "[PASS] Gate 2c: 45/45 live W7 + 1/1 live Wave 5 dlp_as_* exports in production alien_ml_rt_lib.o (-O2 & -O2 -march=native)")
     (if (not (stringp cl))
       (progn (print "[SKIP] Gate 4: clang not found") t)
       (let ((r4 (sh/exec-cmd (list ubin) "")))

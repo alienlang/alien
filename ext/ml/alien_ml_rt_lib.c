@@ -2256,13 +2256,6 @@ RT_FFI_API int32_t alien_ml_ffi_ext_multi(RtFfiState *handle, const char *cmds, 
 static void dlp_cg_patch_reuse_slots(RtState *st, const RtCompiledPlan *pl, RtSlot *const *in_slots, int32_t n_in,
                                      RtSlot *const *reuse_slots, CUdeviceptr *patch_dst, CUdeviceptr *copy_dst);
 
-/* Builds safe CG_PATCH output targets (patch_dst[j] = 0 falls back to staged copy) and final copy
- * destinations (copy_dst[j]) for REUSE_OUTS, sharing dlp_cg_patch_dsts safety & complexity rules. */
-static void ffi_plan_cg_build_reuse_dsts(RtState *st, const RtCompiledPlan *pl, RtSlot *const *in_slots, int32_t n_in,
-                                         RtSlot *const *reuse_slots, CUdeviceptr *patch_dst, CUdeviceptr *copy_dst) {
-    dlp_cg_patch_reuse_slots(st, pl, in_slots, n_in, reuse_slots, patch_dst, copy_dst);
-}
-
 /* In-process async CUDA Graph replay invariant (M5):
  * Unlike the daemon's rt_plan_async_allowed() (which disables async for is_inproc), in-process
  * plan_run_handles / plan_run_repeat / plan_sync_io intentionally allow unjoined async replay on
@@ -2381,7 +2374,7 @@ static int ffi_plan_try_cg_replay(RtState *st, RtCompiledPlan *pl, RtSlot **in_s
             *rc_out = crc;
             return 1;
         }
-        ffi_plan_cg_build_reuse_dsts(st, pl, in_slots, n_in, reuse_slots, patch_dst, copy_dst);
+        dlp_cg_patch_reuse_slots(st, pl, in_slots, n_in, reuse_slots, patch_dst, copy_dst);
     } else {
         for (int j = 0; j < pl->cg_n_out; ++j) {
             if (rt_alloc_slot(st, pl->cg_out_dtype[j], pl->cg_out_numel[j], &alloc_hs[j], errbuf, sizeof(errbuf)) < 0) {
