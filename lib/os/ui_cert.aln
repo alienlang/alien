@@ -333,10 +333,9 @@
     (cat
       "-- The table is bound to the wire bytes here; the SHA-256 conjunct only records the pinned value, which\n"
       "-- tests/run_os_ui_access_test.aln recomputes over the same bytes (Lean never evaluates SHA-256).\n"
-      "set_option maxRecDepth 100000 in\n"
       "theorem manifest_aosd1_digest_pinned :\n"
       "    encProfile demoParams demoRows demoCeils = aosd1Wire /\\ aosd1Wire.length = 993 /\\\n"
-      "    aosd1_demo_sha256 = \"6b929548896448ed7813e72fb87a847b696e8ab0f4173b92d51122515e042977\" := by decide\n\n"
+      "    aosd1_demo_sha256 = \"6b929548896448ed7813e72fb87a847b696e8ab0f4173b92d51122515e042977\" := by decide +kernel\n\n"
       "theorem manifest_display_media_unique :\n"
       "    (demoRows.filter (fun r => r.holder == 0)).length = 1 /\\ (demoRows.filter (fun r => r.holder == 2)).length = 1 /\\\n"
       "    (demoRows.filter (fun r => r.holder == 4)).length = 1 := by decide\n\n"
@@ -385,7 +384,6 @@
   ;; The name, budget, ceiling, cross-certificate and confinement theorems of Section 4.5.
   (def- cert-theorems-b () -> str
     (cat
-      "set_option maxRecDepth 100000 in\n"
       "-- Demo uniqueness and fit, then the worst case for any valid names (at most 16 glyphs) with any approved tag\n"
       "-- (at most 9 glyphs after a space): Keys row, secure row 2 with both tags, the system row 2, an indicator\n"
       "-- slot and the title bar at the minimum widths.\n"
@@ -410,7 +408,6 @@
       "    simp only [systemRow2, String.length_append]\n"
       "    rfl\n"
       "  omega\n\n"
-      "set_option maxRecDepth 100000 in\n"
       "theorem manifest_reserved_names :\n"
       "    demoRows.all nameAllowed = true := by decide\n\n"
       "theorem manifest_quota_partition :\n"

@@ -1073,7 +1073,7 @@
 
 ;; The reviewed AlienOsDesktopCert.lean text (Section 4.5): every proposition, restated definition and datum.
 (def- cert-pin-ok-p ((txt str)) -> bool
-  (equal (prof/os-ui-prof-bytes-to-hex (sha256 txt)) "16d26d81d766ec78a29f34277194bfea1464ef4bf5b4f6214759f3e643fe92ee"))
+  (equal (prof/os-ui-prof-bytes-to-hex (sha256 txt)) "6339530b118cb1325425b3c18f88b64e283b8cc77a8c3909d7c33fe3efcb3e99"))
 
 ;; 2d. The certificate is pinned independently of its emitter, so a claim weakened in lib/os/ui_cert.aln and
 ;; regenerated (which the freshness check accepts) fails here until it is re-reviewed; the negative weakens one

@@ -363,10 +363,9 @@ def aosp1Spaces : List SpaceRec := [
 
 -- The table is bound to the wire bytes here; the SHA-256 conjunct only records the pinned value, which
 -- tests/run_os_ui_access_test.aln recomputes over the same bytes (Lean never evaluates SHA-256).
-set_option maxRecDepth 100000 in
 theorem manifest_aosd1_digest_pinned :
     encProfile demoParams demoRows demoCeils = aosd1Wire /\ aosd1Wire.length = 993 /\
-    aosd1_demo_sha256 = "6b929548896448ed7813e72fb87a847b696e8ab0f4173b92d51122515e042977" := by decide
+    aosd1_demo_sha256 = "6b929548896448ed7813e72fb87a847b696e8ab0f4173b92d51122515e042977" := by decide +kernel
 
 theorem manifest_display_media_unique :
     (demoRows.filter (fun r => r.holder == 0)).length = 1 /\ (demoRows.filter (fun r => r.holder == 2)).length = 1 /\
@@ -420,7 +419,6 @@ theorem manifest_param_bounds :
     1 <= demoParams.consent_global_max_per_min /\ demoParams.consent_global_max_per_min <= 60 /\
     1 <= demoParams.sak_chord /\ demoParams.sak_chord <= 2 /\ demoParams.privacy_led_class <= 2 := by decide
 
-set_option maxRecDepth 100000 in
 -- Demo uniqueness and fit, then the worst case for any valid names (at most 16 glyphs) with any approved tag
 -- (at most 9 glyphs after a space): Keys row, secure row 2 with both tags, the system row 2, an indicator
 -- slot and the title bar at the minimum widths.
@@ -446,7 +444,6 @@ theorem manifest_names_unique_and_fit :
     rfl
   omega
 
-set_option maxRecDepth 100000 in
 theorem manifest_reserved_names :
     demoRows.all nameAllowed = true := by decide
 
