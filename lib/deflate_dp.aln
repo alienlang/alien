@@ -38,12 +38,14 @@
     `(let ((__h (u64-shr (u64* (u64 (bytes-u32-at ,s ,q)) (u64 11400714782827872256)) 47)))
        (fx+ 65536 (if (fixnump __h) __h 0))))
 
-  ;; Computes 13-bit 3-byte hash slot in hp3[32768..40959] (K=32768 -> 0-BCE).
-  (defmacro h3-slot (k32) `(fx+ 32768 (fxand (fxshr (fx* (fxand ,k32 16777215) 2654435761) 19) 8191)))
+  ;; Computes 13-bit 3-byte hash slot in hp3[32768..40959] from u64 word w64 (K=32768 -> 0-BCE, hoisted u64 mul!).
+  (defmacro h3-slot-u (w64)
+    `(let ((__h (u64-shr (u64* (u64-and ,w64 (u64 16777215)) (u64 11400714782827872256)) 51)))
+       (fx+ 32768 (if (fixnump __h) __h 0))))
 
-  ;; Returns true when all 4 bytes of 32-bit word v are identical (3 insns: (v ^ (v >> 8)) & 0xffffff == 0!).
+  ;; Returns true when all 4 bytes of 32-bit word v are identical (evaluates v once: (v ^ (v >> 8)) & 0xffffff == 0!).
   (defmacro rle4? (v)
-    `(fx= (fxand (fxxor ,v (fxshr ,v 8)) 16777215) 0))
+    `(let ((__v ,v)) (fx= (fxand (fxxor __v (fxshr __v 8)) 16777215) 0)))
 
   ;; Branchless 1-compare distance-aware match acceptance when bd > 0 (replaces 4 short-circuit branches with 1 compare!).
   ;; Exact identity for 1 <= d, bd <= 32768: ((ml - bl) << 20) + ((bd << 3) - d) > 1048576 (8x distance threshold: ml==bl+1 iff d < 8*bd).
@@ -180,13 +182,31 @@
            (build-links-4-tail! s hp1 (fx+ q0 (fxand (fx- bend q0) -8)) bend)))
         (t (build-links-4-tail! s hp q bend)))))
 
-  ;; Phase 1 (binary): builds 3-byte hash-links over [q..bend) into hp3[0..40959].
+  ;; Inserts one 3-byte hash link at position q + off into prev3 ring p0 + off and 13-bit head3 table hp3[32768..40959].
+  (defmacro link3-step! (s hp3 q p0 off)
+    `(let* ((__h (h3-slot-u (u64 (bytes-u32-at ,s (fx+ ,q ,off))))) (__o (i32-vec-ref ,hp3 __h)))
+       (i32-vec-set (i32-vec-set ,hp3 (fx+ ,p0 ,off) __o) __h (fx+ ,q ,(fx+ off 1)))))
+
+  ;; Phase 1 (binary) inner 2x-unrolled 0-BCE 3-byte link builder (q 2-aligned so p0+1 stays inside 32K ring).
+  (def- build-links-3-go! ((s str) (hp3 !i32-vec) (q i64) (bend2 i64)) -> !i32-vec
+    (if (fx> q bend2)
+      hp3
+      (let* ((p0 (fxand q 32766))
+             ((t1 !i32-vec) (link3-step! s hp3 q p0 0)))
+        (build-links-3-go! s (link3-step! s t1 q p0 1) (fx+ q 2) bend2))))
+
+  ;; Phase 1 (binary): builds 3-byte hash-links over [q..bend) into 0-BCE hp3[0..40959] (2x unrolled when aligned).
   (def- build-links-3! ((s str) (hp3 !i32-vec) (q i64) (bend i64)) -> !i32-vec
-    (if (fx>= q bend) hp3
-      (let* ((k0 (bytes-u32-at s q)) (h3 (h3-slot k0)) (o3 (i32-vec-ref hp3 h3))
-             (v0 (fxand (fx+ q 1) 2147483647))
-             ((t1 !i32-vec) (i32-vec-set (i32-vec-set hp3 (fxand q 32767) o3) h3 v0)))
-        (build-links-3! s t1 (fx+ q 1) bend))))
+    (let* ((sn (len s)) (lim (fx- bend 2)))
+      (cond
+        ((fx< (i32-vec-len hp3) 40960) (error "deflate_dp: undersized hp3 workspace"))
+        ((and (fx>= sn 6) (fx>= q 0) (fx= (fxand q 1) 0) (fx<= q lim) (fx< lim 536870900) (fx<= lim (fx- sn 6)))
+         (let* (((t1 !i32-vec) (build-links-3-go! s hp3 q lim))
+                (qn (fx+ q (fxand (fx- bend q) -2))))
+           (if (fx< qn bend) (build-links-3! s t1 qn bend) t1)))
+        ((fx>= q bend) hp3)
+        (t (let* ((h3 (h3-slot-u (u64 (bytes-u32-at s q)))) (o3 (i32-vec-ref hp3 h3)))
+             (build-links-3! s (i32-vec-set (i32-vec-set hp3 (fxand q 32767) o3) h3 (fxand (fx+ q 1) 536870911)) (fx+ q 1) bend))))))
 
   ;; Call-free 4x-unrolled tail-chain scan from cand >= min-cand: first link whose match start holds k32, else 0.
   ;; Probes hops (bits 10+ of d1-hops) links rounded up to a multiple of 4. Loads each link only after a miss, so no spills.
@@ -248,11 +268,11 @@
          (if (fx= __th 0) ,best (tj-on-hit ,s ,prev __th ,pos ,nbc ,k32)))))
 
   ;; Lean 6-param hit-only refinement loop using 0-BCE ml-in36 (proves 0 <= pos <= len(s) - 36 once so pos+4..pos+35 need no checks/spills!).
-  ;; bc = bd(0..15) | bl(16..24) | hops(25..34) | delta(35..43). A longer match re-anchors on its own tail unless that is a run.
+  ;; bc = bd(0..15) | bl(16..24) | hops(25..34) | delta(35..40, 6-bit). A longer match re-anchors on its own tail unless run.
   (def- tj-on-hit ((s str) (prev &i32-vec) (hc i64) (pos i64) (bc i64) (k32 i64)) -> i64
     (if (or (fx< (i32-vec-len prev) 65536) (fx< pos 0) (fx> pos (fx- (len s) 36)))
       0
-      (let* ((delta (fxand (fxshr bc 35) 511)) (anc (fx+ pos delta))
+      (let* ((delta (fxand (fxshr bc 35) 63)) (anc (fx+ pos delta))
              (pt (fx- hc 1)) (d (fx- anc pt))
              (bl (fxand (fxshr bc 16) 511)) (bd (fxand bc 65535))
              (nhops (fx- (fxand (fxshr bc 25) 1023) 1))
@@ -280,30 +300,31 @@
   (defmacro tj-hops (bl) `(fx- 14 (fxand (if (fx< ,bl 12) ,bl 12) 12)))
 
   ;; Reuse the original packed match on a tail-chain miss. Three probes and one refinement run inline before any call.
-  ;; Keeps candidates and packed match in untagged u64 so probes emit zero shl 3 / sar 3 tag shifts.
+  ;; Keeps bl, bd, del, anc, candidates, and packed match in untagged u64 so the hot miss path avoids stack spills and tag shifts.
   (defmacro tj-ext-once (s prev pos k32 match)
-    `(let* ((__m ,match) (__bl (u64-fx (u64-shr __m 16) 511)) (__bd (u64-fx __m 65535)) (__pos ,pos) (__k32 ,k32)
-            (__del (fx- __bl 3)) (__anc (fx+ __pos __del))
-            (__t32 (bytes-u32-at ,s __anc)))
+    `(let* ((__m ,match) (__bl (u64-and (u64-shr __m 16) 511)) (__bd (u64-and __m 65535)) (__pos ,pos) (__k32 ,k32)
+            (__del (u64- __bl 3)) (__anc (u64+ (u64 __pos) __del))
+            (__t32 (bytes-u32-at ,s (u64-fx __anc 536870911))))
        (if (rle4? __t32)
-         (let ((__c0 (i32-vec-ref ,prev (fxand (fx- __pos __bd) 65535)))
-               (__fh (if (fx< __bl 8) 8 (tj-hops __bl))))
+         (let* ((__blf (u64-fx __bl 511))
+                (__c0 (i32-vec-ref ,prev (u64-fx (u64- (u64 __pos) __bd) 65535)))
+                (__fh (if (fx< __blf 8) 8 (tj-hops __blf))))
            (u64 (tj-fallback ,s ,prev __c0 __pos (fxor (u64-fx __m 33554431) (fxshl __fh 25)) __k32)))
-         (let* ((__c0a (u64 (i32-vec-ref ,prev (fxand __anc 65535))))
-                (__mc (u64- (u64 __anc) 32767))
-                (__c0 (if (u64= __c0a (u64+ (u64- (u64 __anc) (u64 __bd)) 1))
+         (let* ((__c0a (u64 (i32-vec-ref ,prev (u64-fx __anc 65535))))
+                (__mc (u64- __anc 32767))
+                (__c0 (if (u64= __c0a (u64+ (u64- __anc __bd) 1))
                         (u64 (i32-vec-ref ,prev (u64-fx (u64- __c0a 1) 65535)))
                         __c0a)))
            (if (u64< __c0 __mc)
              __m
-             (let* ((__d1 (u64 (fx+ __del 1)))
+             (let* ((__d1 (u64+ __del 1))
                     (__hit (if (fx= (bytes-u32-at ,s (u64-fx (u64- __c0 __d1) 536870911)) __k32)
                              __c0
                              (let ((__c1 (u64 (i32-vec-ref ,prev (u64-fx (u64- __c0 1) 65535)))))
                                (if (u64< __c1 __mc) (u64 0)
                                  (if (fx= (bytes-u32-at ,s (u64-fx (u64- __c1 __d1) 536870911)) __k32)
                                    __c1
-                                   (if (fx>= __bl 12) (u64 0)
+                                   (if (not (u64< __bl 12)) (u64 0)
                                      (let ((__c2 (u64 (i32-vec-ref ,prev (u64-fx (u64- __c1 1) 65535)))))
                                        (if (u64< __c2 __mc) (u64 0)
                                          (if (fx= (bytes-u32-at ,s (u64-fx (u64- __c2 __d1) 536870911)) __k32)
@@ -311,27 +332,28 @@
                                            (let ((__c3 (u64 (i32-vec-ref ,prev (u64-fx (u64- __c2 1) 65535)))))
                                              (if (u64< __c3 __mc) (u64 0)
                                                (u64 (tj-scan-hit ,s ,prev (u64-fx __c3 536870911) (u64-fx __mc 536870911)
-                                                                 (fxor (fx+ __del 1) (if (fx< __bl 8) 7168 3072)) __k32))))))))))))))
+                                                                 (fxor (u64-fx __d1 1023) (if (u64< __bl 8) 7168 3072)) __k32))))))))))))))
                (if (u64= __hit 0)
                  __m
-                 (let* ((__pt (u64-fx (u64- __hit 1) 536870911)) (__d (fx- __anc __pt))
-                        (__m1 (if (and (not (fx= __d __bd)) (fx= (bytes-u32-at ,s __pt) __t32))
-                                (let ((__ml (ml-in36 ,s (fx- __pt __del) __pos)))
-                                  (if (beats-m-nz? __ml __d __bl __bd) (u64-or (u64-shl (u64 __ml) 16) (u64 __d)) (u64 0)))
+                 (let* ((__pt (u64- __hit 1)) (__d (u64- __anc __pt))
+                        (__blf (u64-fx __bl 511)) (__bdf (u64-fx __bd 65535)) (__delf (u64-fx __del 511))
+                        (__m1 (if (and (not (u64= __d __bd)) (fx= (bytes-u32-at ,s (u64-fx __pt 536870911)) __t32))
+                                (let ((__ml (ml-in36 ,s (u64-fx (u64- __pt __del) 536870911) __pos)) (__df (u64-fx __d 65535)))
+                                  (if (beats-m-nz? __ml __df __blf __bdf) (u64-or (u64-shl (u64 __ml) 16) __d) (u64 0)))
                                 (u64 0)))
-                        (__nh (fx- (tj-hops __bl) 1)))
+                        (__nh (fx- (tj-hops __blf) 1)))
                    (cond
                      ((u64= __m1 0)
-                      (let ((__cn (i32-vec-ref ,prev (fxand __pt 65535)))
+                      (let ((__cn (i32-vec-ref ,prev (u64-fx __pt 65535)))
                             (__mf (u64-fx __m 33554431)))
-                        (u64 (tj-next ,s ,prev __pos __k32 __cn (u64-fx __mc 536870911) __del __nh __mf
-                                      (fxor __mf (fxor (fxshl __nh 25) (fxshl __del 35)))))))
+                        (u64 (tj-next ,s ,prev __pos __k32 __cn (u64-fx __mc 536870911) __delf __nh __mf
+                                      (fxor __mf (fxor (fxshl __nh 25) (fxshl __delf 35)))))))
                      ((not (u64< __m1 2359296)) __m1)
                      (t
-                      (let* ((__nd0 (fx- (u64-fx (u64-shr __m1 16) 511) 3))
+                      (let* ((__nd0 (fx- (u64-fx (u64-shr __m1 16) 63) 3))
                              (__run (rle4? (bytes-u32-at ,s (fx+ __pos __nd0))))
-                             (__nd (if __run __del __nd0)) (__na (fx+ __pos __nd))
-                             (__nc (i32-vec-ref ,prev (fxand (if __run __pt __na) 65535)))
+                             (__nd (if __run __delf __nd0)) (__na (fx+ __pos __nd))
+                             (__nc (i32-vec-ref ,prev (fxand (if __run (u64-fx __pt 536870911) __na) 65535)))
                              (__mc2 (fx- __na 32767))
                              (__m1f (u64-fx __m1 33554431)))
                         (u64 (tj-next ,s ,prev __pos __k32 __nc __mc2 __nd __nh __m1f
@@ -378,8 +400,8 @@
                                  (fxor bd (fxor (fxshl bl 16) (fxor (fxshl hops 25) (fxshl del 35))))
                                  k32)))))))))))
 
-  ;; Zero-call 3-hop Break-on-First Direct-Tail Lazy-1 probe (loads next link only after a miss; lo?=nil assumes pos >= 32768).
-  ;; Keeps candidates and packed return match in untagged u64 so probes emit zero shl 3 / sar 3 tag shifts.
+  ;; Zero-call (when lo?=nil) 3-hop Break-on-First Direct-Tail Lazy-1 probe in untagged u64 (lo?=nil assumes pos >= 32768).
+  ;; Caller guarantees 4 <= pl <= 17 so __del = pl - 3 <= 14 and __anc = pos + __del <= len(s) - 20 (0-BCE, no mask).
   (defmacro lazy1-bof-gen (s prev pos pl pd lo?)
     `(let* ((__pos ,pos) (__pl ,pl) (__del (fx- __pl 3)) (__anc (fx+ __pos __del))
             (__c0 (u64 (i32-vec-ref ,prev (fxand __anc 65535))))
@@ -398,12 +420,12 @@
            (if (u64= __hc 0) (u64 0)
              (let ((__pt (u64-fx (u64- __hc 1) 536870911)) (__p (u64-fx (u64- __hc __d1) 536870911)))
                (if (fx= (bytes-u32-at ,s __pt) (bytes-u32-at ,s __anc))
-                 (let ((__ml (ml-in36 ,s __p __pos)) (__d (fx- __anc __pt)))
+                 (let ((__ml ,(if lo? `(ml4-lean ,s __p __pos) `(ml-in36 ,s __p __pos))) (__d (fx- __anc __pt)))
                    (if (beats-m-nz? __ml __d __pl ,pd) (u64-or (u64-shl (u64 __ml) 16) (u64 __d)) (u64 0)))
                  (u64 0))))))))
 
-  ;; Zero-call 1-hop inline Break-on-First Direct-Tail Lazy-2 probe (0 bend checks: built >= n2+32; lo?=nil assumes n2 >= 32768).
-  ;; Keeps candidate and packed return match in untagged u64.
+  ;; Zero-call (when lo?=nil) 1-hop inline Break-on-First Direct-Tail Lazy-2 probe (0 bend checks: built >= n2+32; lo?=nil assumes n2 >= 32768).
+  ;; Keeps candidate and packed return match in untagged u64; caller guarantees 4 <= pl <= 10 so __del = pl - 2 <= 8 (0-BCE).
   (defmacro lazy2-bof-gen (s prev n2 pl lo?)
     `(let* ((__n2 ,n2) (__del (fx- ,pl 2)) (__a2 (fx+ __n2 __del))
             (__c0 (u64 (i32-vec-ref ,prev (fxand __a2 65535))))
@@ -412,7 +434,7 @@
          (let ((__p (u64-fx (u64- __c0 (u64 (fx+ __del 1))) 536870911)))
            (if (and (fx= (bytes-u32-at ,s __p) (bytes-u32-at ,s __n2))
                     (fx= (bytes-u32-at ,s (u64-fx (u64- __c0 1) 536870911)) (bytes-u32-at ,s __a2)))
-             (let ((__ml (ml-in36 ,s __p __n2)))
+             (let ((__ml ,(if lo? `(ml4-lean ,s __p __n2) `(ml-in36 ,s __p __n2))))
                (if (fx>= __ml (fx+ ,pl 2)) (u64-or (u64-shl (u64 __ml) 16) (u64 (fx- __n2 __p))) (u64 0)))
              (u64 0))))))
 
@@ -496,7 +518,7 @@
                                     ((u64< (u64 c2) mc) -1)
                                     ((fx= (bytes-u32-at s (fxand (fx- c2 1) 536870911)) k32) (fx- c2 1))
                                     (t (find-hit4 s prev (i32-vec-ref prev (fxand (fx- c2 1) 65535)) (u64-fx mc 536870911) k32 14)))))
-                         (if (fx< p1 0) (u64 0) (u64-or (u64-shl (u64 (ml-in36 s (fxand p1 536870911) i)) 16) (u64 (fx- i p1))))))))
+                         (if (fx< p1 0) (u64 0) (u64-or (u64-shl (u64 (ml4-lean s (fxand p1 536870911) i)) 16) (u64 (fx- i p1))))))))
             (if (u64= m0 0)
               (scan-chunk-txt! s (i32-vec-set w (fxand ns 32767) (utok-lit (fxand k32 255)))
                                prev (fxand (fx+ i 1) 536870911) (fx+ ns 1) bend)
