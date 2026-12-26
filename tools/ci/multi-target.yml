@@ -29,9 +29,9 @@
 #                             (Trusted-toolchain PR enforcement lives in `tools/ci/pre-push-gate.yml`.)
 #   linux-perf-guard-opt-hot  downloads `linux-x64-build`: Perf Guard v3 quick host-independent size/RSS/LOC/
 #                             Valgrind budgets (`--allow-unbudgeted`) + dual-target `@opt-hot` `--fail-on-opt-fallback` gate.
-#   linux-domain-suites       downloads `linux-x64-build`: 20 parallel CPU domain shards covering `test-dw`,
+#   linux-domain-suites       downloads `linux-x64-build`: 22 parallel CPU domain shards covering `test-dw`,
 #                             `test-db`, `test-db-mobile`, `test-web`, `test-mvc`, `test-surface`, `test-browser`,
-#                             `test-game`, `test-media`, `test-audio-rt`, `test-touch`, `test-ml-cpu`, `test-ml-mobile`,
+#                             `test-game`, `test-media`, `test-audio-rt`, `test-touch`, 3-way sharded `test-ml-cpu`, `test-ml-mobile`,
 #                             `test-ml-*`, `test-moe`, `test-otel*`, `test-pgo`, `test-sanitizers`, `test-tv*` (with
 #                             pinned Lean 4.36.0), `test-multicore`, `test-alienfs*`, `test-os-*`, `test-quick`, and
 #                             4-way sharded `test-lib` (enforced fail-closed by `tools/ci/check_ci_coverage.aln`).
@@ -815,14 +815,14 @@ jobs:
           if-no-files-found: ignore
 
   linux-domain-suites:
-    name: Linux x86-64 CPU domain suites (shard ${{ matrix.shard }}/20)
+    name: Linux x86-64 CPU domain suites (shard ${{ matrix.shard }}/22)
     runs-on: ubuntu-24.04
     needs: [bootstrap-and-crossbuild]
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21]
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -973,7 +973,7 @@ jobs:
             esac
           done
 
-      - name: Run CPU domain suites (shard ${{ matrix.shard }}/20)
+      - name: Run CPU domain suites (shard ${{ matrix.shard }}/22)
         shell: bash
         run: |
           set -euo pipefail
@@ -1003,7 +1003,30 @@ jobs:
               ;;
             3)
               echo "::group::make test-web"
+              yama_prev=""
+              restore_yama_on_exit() {
+                if [ -n "$yama_prev" ]; then
+                  sudo sysctl -w "kernel.yama.ptrace_scope=$yama_prev" >/dev/null || true
+                  yama_prev=""
+                fi
+              }
+              if [ -r /proc/sys/kernel/yama/ptrace_scope ]; then
+                yama_prev="$(cat /proc/sys/kernel/yama/ptrace_scope)"
+                if [ "$yama_prev" != "0" ]; then
+                  trap restore_yama_on_exit EXIT
+                  sudo sysctl -w kernel.yama.ptrace_scope=0
+                else
+                  yama_prev=""
+                fi
+              fi
               if ! make test-web WEB_TEST_ARGS="-j 4"; then FAILED+=("test-web"); fi
+              if [ -n "$yama_prev" ]; then
+                if ! sudo sysctl -w "kernel.yama.ptrace_scope=$yama_prev" >/dev/null; then
+                  FAILED+=("restore-yama")
+                fi
+                yama_prev=""
+                trap - EXIT
+              fi
               echo "::endgroup::"
               ;;
             4)
@@ -1039,8 +1062,11 @@ jobs:
               echo "::endgroup::"
               ;;
             8)
-              echo "::group::make test-ml-cpu"
-              if ! make test-ml-cpu ML_TEST_JOBS=4; then FAILED+=("test-ml-cpu"); fi
+              echo "::group::make test-ml-cpu (cpu_a)"
+              if ! make test-ml-cpu ML_TEST_JOBS=2 ML_TEST_SUITE=cpu_a ML_TEST_TAIL=0; then FAILED+=("test-ml-cpu-a"); fi
+              echo "::endgroup::"
+              echo "::group::make test-ml-cpu (cpu_b)"
+              if ! make test-ml-cpu ML_TEST_JOBS=2 ML_TEST_SUITE=cpu_b ML_TEST_TAIL=0; then FAILED+=("test-ml-cpu-b"); fi
               echo "::endgroup::"
               ;;
             9)
@@ -1173,13 +1199,26 @@ jobs:
               if ! make test-quick QUICK_TEST_JOBS=4; then FAILED+=("test-quick"); fi
               echo "::endgroup::"
               ;;
+            20)
+              echo "::group::make test-ml-cpu (cpu_c)"
+              if ! make test-ml-cpu ML_TEST_JOBS=2 ML_TEST_SUITE=cpu_c ML_TEST_TAIL=0; then FAILED+=("test-ml-cpu-c"); fi
+              echo "::endgroup::"
+              echo "::group::make test-ml-cpu (cpu_d)"
+              if ! make test-ml-cpu ML_TEST_JOBS=2 ML_TEST_SUITE=cpu_d ML_TEST_TAIL=0; then FAILED+=("test-ml-cpu-d"); fi
+              echo "::endgroup::"
+              ;;
+            21)
+              echo "::group::make test-ml-cpu (cpu_e + tail)"
+              if ! make test-ml-cpu ML_TEST_JOBS=2 ML_TEST_SUITE=cpu_e ML_TEST_TAIL=1; then FAILED+=("test-ml-cpu-e"); fi
+              echo "::endgroup::"
+              ;;
             *)
               echo "FAIL: unexpected shard ${{ matrix.shard }}" >&2
               exit 1
               ;;
           esac
           if [ "${#FAILED[@]}" -gt 0 ]; then
-            echo "FAIL: shard ${{ matrix.shard }}/20 had ${#FAILED[@]} failed target(s): ${FAILED[*]}" >&2
+            echo "FAIL: shard ${{ matrix.shard }}/22 had ${#FAILED[@]} failed target(s): ${FAILED[*]}" >&2
             exit 1
           fi
 

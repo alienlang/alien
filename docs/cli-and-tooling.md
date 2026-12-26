@@ -3148,7 +3148,8 @@ All major subsystem and formal-verification runners support parallel execution a
     lint gate; standalone `make check-pure-aln-gpu`)
   - **Parallelism & Tier Knobs:** `ML_TEST_JOBS=8`, `ML_TEST_ARGS='--fast\|--full --jobs N'`,
     `ML_TEST_SUITE=cpu` (`cpu_a` .. `cpu_e` runs one balanced fifth of the workers, while the default runs them all; any
-    other `run_ml_tests.aln` section name works too)
+    other `run_ml_tests.aln` section name works too), `ML_TEST_TAIL=1` (`0` skips the 5 trailing checks on non-final CI
+    shards so they run once)
   - **Runtime binaries:** builds `make ml-runtime` first (when a C compiler is present). Tests that need a daemon tuned
     to the host get `ext/ml/build/alien-ml-rt-native` from `rt-build-daemon`, which leaves the packed
     `ext/ml/build/alien-ml-rt` alone

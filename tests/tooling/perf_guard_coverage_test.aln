@@ -14,7 +14,9 @@
 ;; Environment that hides the user's git setup and any enclosing repository from the scratch repository.
 (def- git-env () -> (list (pair str (? str)))
   (list (cons "GIT_DIR" nil) (cons "GIT_INDEX_FILE" nil) (cons "GIT_WORK_TREE" nil) (cons "GIT_CONFIG_GLOBAL" "/dev/null")
-        (cons "GIT_CONFIG_PARAMETERS" nil) (cons "GIT_CONFIG_COUNT" nil) (cons "GIT_PREFIX" nil) (cons "GIT_CONFIG_NOSYSTEM" "1")))
+        (cons "GIT_CONFIG_PARAMETERS" nil) (cons "GIT_CONFIG_COUNT" nil) (cons "GIT_PREFIX" nil) (cons "GIT_CONFIG_NOSYSTEM" "1")
+        (cons "GIT_AUTHOR_NAME" nil) (cons "GIT_AUTHOR_EMAIL" nil) (cons "GIT_COMMITTER_NAME" nil) (cons "GIT_COMMITTER_EMAIL" nil)
+        (cons "EMAIL" nil)))
 
 ;; Runs git in `td`, raising when it fails.
 (def- git-ok ((td str) (args (list str))) -> str !exec
@@ -48,7 +50,10 @@
                    (wr td (cov/rollup-path) "{\"per_suite\":{\"zstd\":{\"workloads\":1}},\"suites_skipped_schema\":[]}\n")
                    (wr td "bench/perf_guard/awfy/Queens.aln" ";; q\n") (wr td "bench/perf_guard/domain.aln" ";; d\n") (wr td "bench/verify/A.lean" "-- a\n")
                    (wr td "bench/awfy/a.aln" ";; a\n") (wr td "bench/rattle/r.aln" ";; r\n") (wr td "bench/zstd/z.c" "/* z */\n")))
-         (_i (git-ok td (list "init" "-q"))) (_a (git-ok td (list "add" "-A"))))
+         (_i (git-ok td (list "init" "-q")))
+         (_un (git-ok td (list "config" "user.name" "Test Dev")))
+         (_ue (git-ok td (list "config" "user.email" "dev@open.example")))
+         (_a (git-ok td (list "add" "-A"))))
     (git-ok td (list "commit" "-q" "-m" "seed"))))
 
 ;; Runs the gate CLI in directory `td` and checks its exit status and that its output holds `want`.
@@ -248,7 +253,9 @@
                    (wr td "tools/os_unified_extract.aln" ";; stub\n") (wr td "tools/os_whole_audit.aln" ";; stub\n")
                    (wr td "tools/scripts/sync-doc-links.aln" "(def xa-cli-main () -> i64 0)\n")
                    (wr td "tests/browser/check_browser_extraction.aln" ";; stub\n")))
-         (_i (git-ok td (list "init" "-q"))))
+         (_i (git-ok td (list "init" "-q")))
+         (_un (git-ok td (list "config" "user.name" "Test Dev")))
+         (_ue (git-ok td (list "config" "user.email" "dev@open.example"))))
     (commit-all td "seed trusted hook repo")))
 
 ;; Verifies one protected path requires unanimous 3-LLM review (fails with 1-LLM, passes with 3-LLM).
