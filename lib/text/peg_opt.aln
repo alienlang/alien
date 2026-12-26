@@ -13,9 +13,7 @@
           fastplan-cap-names fastplan-rule-pcs fastplan-start-rule fastplan-has-lr
           compile-fast-plan)
 
-  ;; ---------------------------------------------------------------------------
-  ;; Stride-4 FastPlan opcodes (0..31) and capture-log sentinel tags
-  ;; ---------------------------------------------------------------------------
+  ;; --- Stride-4 FastPlan opcodes (0..31) and capture-log sentinel tags ---
 
   (defmacro fop-end () 0)
   (defmacro fop-char () 1)
@@ -128,19 +126,17 @@
     (cap-mode sym)
     (nr i64))
 
-  ;; ---------------------------------------------------------------------------
-  ;; 256-bit byte-set classification (hardware-accelerated span dispatch)
-  ;; ---------------------------------------------------------------------------
+  ;; --- 256-bit byte-set classification (hardware-accelerated span dispatch) ---
 
   ;; Checks whether bs equals a single contiguous byte range [lo..hi], returning (lo<<8)|hi or -1.
   (def- bset-range-loop ((bs i32-vec) (b i64) (lo i64) (hi i64) (state i64)) -> i64
-    (if (fx>= b 256)
-      (if (fx>= state 1) (fxor (fxshl lo 8) hi) -1)
-      (let ((on (syn/bset-has? bs b)))
-        (cond
-          ((fx= state 0) (if on (bset-range-loop bs (fx+ b 1) b b 1) (bset-range-loop bs (fx+ b 1) lo hi 0)))
-          ((fx= state 1) (if on (bset-range-loop bs (fx+ b 1) lo b 1) (bset-range-loop bs (fx+ b 1) lo hi 2)))
-          (t (if on -1 (bset-range-loop bs (fx+ b 1) lo hi 2)))))))
+    (cond
+      ((fx>= b 256) (if (fx>= state 1) (fxor (fxshl lo 8) hi) -1))
+      ((syn/bset-has? bs b)
+       (if (fx= state 2) -1 (bset-range-loop bs (fx+ b 1) (if (fx= state 0) b lo) b 1)))
+      ;; Outside the range. An empty 32-bit word is skipped at once.
+      (t (bset-range-loop bs (fx+ b (if (and (fx= (fxand b 31) 0) (fx= (i32-vec-ref bs (fxshr b 5)) 0)) 32 1))
+                          lo hi (if (fx= state 1) 2 state)))))
 
   ;; Classifies a 256-bit byte set into packed (extra<<4)|kind for fast runtime scanning.
   ;; Kinds: 0=lut, 1=json-ws, 2=json-ascii-str, 3=range[lo..hi], 4=not-byte(c), 5=ascii, 6=not-html.
@@ -163,9 +159,7 @@
              (let ((rg (bset-range-loop bs 0 0 0 0)))
                (if (fx>= rg 0) (fxor (fxshl rg 4) 3) 0))))))))
 
-  ;; ---------------------------------------------------------------------------
-  ;; PegExpr -> OptExpr conversion & structural queries
-  ;; ---------------------------------------------------------------------------
+  ;; --- PegExpr -> OptExpr conversion & structural queries ---
 
   ;; Flattens nested OSeq nodes and drops OEmpty elements.
   (def- flat-seq ((xs (list OptExpr)) (acc (list OptExpr))) -> (list OptExpr)
@@ -186,7 +180,7 @@
                  (match (car acc) ((OLit _) t) (_ nil)))
           (let ((s1 (match (car acc) ((OLit a) a) (_ "")))
                 (s2 (match h ((OLit b) b) (_ ""))))
-            (if (fx<= (fx+ (len s1) (len s2)) 64)
+            (if (fx<= (fx+ (string-length s1) (string-length s2)) 64)
               (merge-seq-lits (cdr xs) (cons (OLit (cat s1 s2)) (cdr acc)))
               (merge-seq-lits (cdr xs) (cons h acc))))
           (merge-seq-lits (cdr xs) (cons h acc))))))
@@ -197,12 +191,13 @@
       (cond ((null ys) (OEmpty)) ((null (cdr ys)) (car ys)) (t (OSeq ys)))))
 
   ;; Flattens nested OChoice nodes only when inner choices contain no OCut (preserving cut scope).
+  ;; @opt-hot
   (def- flat-choice ((xs (list OptExpr)) (acc (list OptExpr))) -> (list OptExpr)
     (if (null xs)
       (reverse acc)
       (match (car xs)
         ((OChoice ys)
-         (if (any-opt? ys opt-has-cut?)
+         (if (opt-has-flag? nil ys 0)
            (flat-choice (cdr xs) (cons (OChoice ys) acc))
            (flat-choice (append ys (cdr xs)) acc)))
         (h (flat-choice (cdr xs) (cons h acc))))))
@@ -222,7 +217,7 @@
       ((syn/PEmpty) (OEmpty))
       ((syn/PAny) (OAny))
       ((syn/PCut) (OCut))
-      ((syn/PLit s) (if (fx= (len s) 0) (OEmpty) (OLit s)))
+      ((syn/PLit s) (if (fx= (string-length s) 0) (OEmpty) (OLit s)))
       ((syn/PClass bits _)
        (let ((sb (syn/bset-singleton-byte bits)))
          (cond ((fx>= sb 0) (OLit (bytes-byte sb)))
@@ -238,35 +233,26 @@
       ((syn/PRef nm) (ORef (map-get-or rmap nm 0)))
       ((syn/PCap nm x) (OCap nm (conv-expr x rmap)))))
 
-  ;; True iff any expression in xs satisfies predicate pred.
-  (def- any-opt? ((xs (list OptExpr)) (pred (fn (OptExpr) bool))) -> bool
-    (cond ((null xs) nil) ((pred (car xs)) t) (t (any-opt? (cdr xs) pred))))
-
-  ;; True iff OptExpr contains an OCut operator.
-  (def- opt-has-cut? ((e OptExpr)) -> bool
-    (match e
-      ((OCut) t)
-      ((OSeq xs) (any-opt? xs opt-has-cut?))
-      ((OChoice xs) (any-opt? xs opt-has-cut?))
-      ((OStar x) (opt-has-cut? x)) ((OPlus x) (opt-has-cut? x)) ((OOpt x) (opt-has-cut? x))
-      ((OAnd x) (opt-has-cut? x)) ((ONot x) (opt-has-cut? x))
-      ((OCap _ x) (opt-has-cut? x)) ((OWrap _ x) (opt-has-cut? x))
-      ((ODirectLr b s _ _) (or (opt-has-cut? b) (opt-has-cut? s)))
-      ((ODelimFast _ _ _ _ sl) (opt-has-cut? sl))
-      (_ nil)))
-
-  ;; True iff OptExpr contains any ORef.
-  (def- opt-has-ref? ((e OptExpr)) -> bool
-    (match e
-      ((ORef _) t)
-      ((OSeq xs) (any-opt? xs opt-has-ref?))
-      ((OChoice xs) (any-opt? xs opt-has-ref?))
-      ((OStar x) (opt-has-ref? x)) ((OPlus x) (opt-has-ref? x)) ((OOpt x) (opt-has-ref? x))
-      ((OAnd x) (opt-has-ref? x)) ((ONot x) (opt-has-ref? x))
-      ((OCap _ x) (opt-has-ref? x)) ((OWrap _ x) (opt-has-ref? x))
-      ((ODirectLr b s _ _) (or (opt-has-ref? b) (opt-has-ref? s)))
-      ((ODelimFast _ _ _ _ sl) (opt-has-ref? sl))
-      (_ nil)))
+  ;; Zero-alloc structural predicate over OptExpr e (or list xs when e is nil): kind 0=OCut, 1=ORef, 2=top-level OWrap.
+  ;; Kind 2 looks only through sequences and choices, so every other node answers nil without a walk.
+  (def- opt-has-flag? ((e (? OptExpr)) (xs (list OptExpr)) (kind i64)) -> bool
+    (if (null e)
+      (and (pairp xs) (or (opt-has-flag? (car xs) nil kind) (opt-has-flag? nil (cdr xs) kind)))
+      (match e
+        ((OSeq ys) (opt-has-flag? nil ys kind))
+        ((OChoice ys) (opt-has-flag? nil ys kind))
+        ((OWrap _ x) (or (fx= kind 2) (opt-has-flag? x nil kind)))
+        (_
+         (if (fx= kind 2) nil
+           (match e
+             ((OCut) (fx= kind 0))
+             ((ORef _) (fx= kind 1))
+             ((OStar x) (opt-has-flag? x nil kind)) ((OPlus x) (opt-has-flag? x nil kind))
+             ((OOpt x) (opt-has-flag? x nil kind)) ((OAnd x) (opt-has-flag? x nil kind))
+             ((ONot x) (opt-has-flag? x nil kind)) ((OCap _ x) (opt-has-flag? x nil kind))
+             ((ODirectLr b s _ _) (or (opt-has-flag? b nil kind) (opt-has-flag? s nil kind)))
+             ((ODelimFast _ _ _ _ sl) (opt-has-flag? sl nil kind))
+             (_ nil)))))))
 
   ;; Sums OptExpr node counts over xs.
   (def- opt-list-size ((xs (list OptExpr)) (acc i64)) -> i64
@@ -297,7 +283,7 @@
     (match e
       ((OEmpty) t) ((OCut) t) ((OAnd _) t) ((ONot _) t) ((OStar _) t) ((OOpt _) t)
       ((OAny) nil) ((OClass _) nil) ((ODelimFast _ _ _ _ _) nil)
-      ((OLit s) (fx= (len s) 0))
+      ((OLit s) (fx= (string-length s) 0))
       ((OPlus x) (opt-nul? x nul)) ((OCap _ x) (opt-nul? x nul)) ((OWrap _ x) (opt-nul? x nul))
       ((OSeq xs) (opt-all-nul? xs nul)) ((OChoice xs) (opt-any-nul? xs nul))
       ((ORef idx) (not (fx= (i32-vec-ref nul idx) 0)))
@@ -322,7 +308,7 @@
     (match e
       ((OEmpty) (syn/bset-empty)) ((OCut) (syn/bset-empty)) ((OAnd _) (syn/bset-empty)) ((ONot _) (syn/bset-empty))
       ((OAny) (syn/bset-all))
-      ((OLit s) (if (fx= (len s) 0) (syn/bset-empty) (syn/bset-single (byte s 0))))
+      ((OLit s) (if (fx= (string-length s) 0) (syn/bset-empty) (syn/bset-single (byte s 0))))
       ((OClass bits) bits)
       ((ODelimFast _ c1 _ _ _) (syn/bset-single c1))
       ((OStar x) (opt-first x nul fsets)) ((OPlus x) (opt-first x nul fsets)) ((OOpt x) (opt-first x nul fsets))
@@ -332,29 +318,27 @@
       ((ORef idx) (rule-fset fsets idx 0 (i32-vec-make 8 0)))
       ((ODirectLr b _ _ _) (opt-first b nul fsets))))
 
-  ;; ---------------------------------------------------------------------------
-  ;; Pass 1: General-purpose Direct Left-Recursion -> Iterative Seed+Suffix Loop
-  ;; ---------------------------------------------------------------------------
+  ;; --- Pass 1: General-purpose Direct Left-Recursion -> Iterative Seed+Suffix Loop ---
 
   ;; Counts how many rules share left-recursion SCC id scc.
   (def- count-scc ((lr i32-vec) (scc i64) (i i64) (n i64) (acc i64)) -> i64
     (if (fx>= i n) acc
       (count-scc lr scc (fx+ i 1) n (if (fx= (i32-vec-ref lr i) scc) (fx+ acc 1) acc))))
 
-  ;; True iff rule rid is reachable at offset 0 of any element in xs.
-  (def- seq-left-calls-rid? ((xs (list OptExpr)) (rid i64) (nul i32-vec)) -> bool
+  ;; True iff rule rid is reachable at offset 0 of xs (seq? stops at first non-nullable element).
+  (def- seq-left-calls-rid? ((xs (list OptExpr)) (rid i64) (nul i32-vec) (seq? bool)) -> bool
     (cond
       ((null xs) nil)
       ((expr-left-calls-rid? (car xs) rid nul) t)
-      ((opt-nul? (car xs) nul) (seq-left-calls-rid? (cdr xs) rid nul))
+      ((or (not seq?) (opt-nul? (car xs) nul)) (seq-left-calls-rid? (cdr xs) rid nul seq?))
       (t nil)))
 
   ;; True iff rule rid appears at offset 0 of expression e (including inside lookaheads).
   (def- expr-left-calls-rid? ((e OptExpr) (rid i64) (nul i32-vec)) -> bool
     (match e
       ((ORef idx) (fx= idx rid))
-      ((OSeq xs) (seq-left-calls-rid? xs rid nul))
-      ((OChoice xs) (any-opt? xs (lambda ((x OptExpr)) -> bool (expr-left-calls-rid? x rid nul))))
+      ((OSeq xs) (seq-left-calls-rid? xs rid nul t))
+      ((OChoice xs) (seq-left-calls-rid? xs rid nul nil))
       ((OStar x) (expr-left-calls-rid? x rid nul)) ((OPlus x) (expr-left-calls-rid? x rid nul))
       ((OOpt x) (expr-left-calls-rid? x rid nul)) ((OAnd x) (expr-left-calls-rid? x rid nul))
       ((ONot x) (expr-left-calls-rid? x rid nul)) ((OCap _ x) (expr-left-calls-rid? x rid nul))
@@ -391,19 +375,11 @@
           ((null sufs) nil)
           (t (cons (reverse sufs) xs))))))
 
-  ;; True iff any arm in xs contains OWrap.
-  (def- has-wrap? ((e OptExpr)) -> bool
-    (match e
-      ((OWrap _ _) t)
-      ((OSeq xs) (any-opt? xs has-wrap?))
-      ((OChoice xs) (any-opt? xs has-wrap?))
-      (_ nil)))
-
   ;; Eliminates direct singleton-SCC left recursion on rule i when all soundness preconditions hold.
   (def- try-elim-direct-lr ((e OptExpr) (rid i64) (rname str) (lr i32-vec) (nul i32-vec)
                             (nr i64) (cap-mode sym)) -> (? OptExpr)
     (let ((scc (i32-vec-ref lr rid)))
-      (if (or (fx= scc 0) (not (fx= (count-scc lr scc 0 nr 0) 1)) (opt-has-cut? e))
+      (if (or (fx= scc 0) (not (fx= (count-scc lr scc 0 nr 0) 1)) (opt-has-flag? e nil 0))
         nil
         (match e
           ((OChoice xs)
@@ -417,25 +393,24 @@
                    nil
                    (let* ((suf-e (mk-choice sufs))
                           (rcap (if (eq cap-mode 'rules) rname ""))
-                          (nmark (or (fx> (len rcap) 0) (has-wrap? suf-e))))
+                          (nmark (or (fx> (string-length rcap) 0) (opt-has-flag? suf-e nil 2))))
                      (ODirectLr base-e suf-e rcap nmark)))))))
           (_ nil)))))
 
   ;; Runs Pass 1 across all rules, returning (transformed-rules . remaining-lr-vec).
+  ;; @opt-hot
   (def- elim-all-lr ((rules (vec OptExpr)) (rnames (vec str)) (lr i32-vec) (nul i32-vec)
-                     (cap-mode sym) (i i64) (nr i64) (out (list OptExpr)) (rlr !i32-vec))
+                     (cap-mode sym) (i i64) (nr i64) (out (list OptExpr)) (cleared (list (pair i64 i64))) (rlr !i32-vec))
                      -> (pair (vec OptExpr) i32-vec)
     (if (fx>= i nr)
-      (cons (apply vec (reverse out)) rlr)
+      (cons (apply vec (reverse out)) (apply-fpatches rlr cleared))
       (let* ((e (vec-ref rules i))
              (tr (try-elim-direct-lr e i (vec-ref rnames i) lr nul nr cap-mode)))
         (if (null tr)
-          (elim-all-lr rules rnames lr nul cap-mode (fx+ i 1) nr (cons e out) rlr)
-          (elim-all-lr rules rnames lr nul cap-mode (fx+ i 1) nr (cons tr out) (i32-vec-set rlr i 0))))))
+          (elim-all-lr rules rnames lr nul cap-mode (fx+ i 1) nr (cons e out) cleared rlr)
+          (elim-all-lr rules rnames lr nul cap-mode (fx+ i 1) nr (cons tr out) (cons (cons i 0) cleared) rlr)))))
 
-  ;; ---------------------------------------------------------------------------
-  ;; Pass 2: Acyclic Leaf Inlining, Common-Prefix Left-Factoring & DelimFast
-  ;; ---------------------------------------------------------------------------
+  ;; --- Pass 2: Acyclic Leaf Inlining, Common-Prefix Left-Factoring & DelimFast ---
 
   ;; Appends all direct ORef target rule indices in xs onto worklist acc.
   (def- push-orefs-list ((xs (list OptExpr)) (acc (list i64))) -> (list i64)
@@ -455,6 +430,7 @@
       (_ acc)))
 
   ;; Iterative O(V+E) reachability check using a single unique !i32-vec visited table (immune to DAG bombs).
+  ;; @opt-hot
   (def- reaches-wl? ((wl (list i64)) (target i64) (rules (vec OptExpr)) (vis !i32-vec)) -> bool
     (if (null wl)
       nil
@@ -462,75 +438,42 @@
         (cond
           ((fx= u target) t)
           ((not (fx= (i32-vec-ref vis u) 0)) (reaches-wl? rest target rules vis))
-          (t (reaches-wl? (push-orefs (vec-ref rules u) rest) target rules (i32-vec-set vis u 1)))))))
+          (t (let (((v1 !i32-vec) (i32-vec-set vis u 1)))
+               (reaches-wl? (push-orefs (vec-ref rules u) rest) target rules v1)))))))
 
   ;; True iff rule target is transitively reachable from e in O(V+E) time.
   (def- reaches-rule? ((e OptExpr) (target i64) (rules (vec OptExpr)) (nr i64)) -> bool
     (reaches-wl? (push-orefs e nil) target rules (i32-vec-make nr 0)))
 
-  ;; Counts total ORef nodes inside xs.
-  (def- total-orefs-list ((xs (list OptExpr)) (acc i64)) -> i64
-    (if (null xs) acc (total-orefs-list (cdr xs) (fx+ acc (total-orefs (car xs))))))
-
-  ;; Counts total ORef nodes inside e (used to prevent exponential fanout when inlining multi-use rules).
-  (def- total-orefs ((e OptExpr)) -> i64
-    (match e
-      ((ORef _) 1)
-      ((OSeq xs) (total-orefs-list xs 0))
-      ((OChoice xs) (total-orefs-list xs 0))
-      ((OStar x) (total-orefs x)) ((OPlus x) (total-orefs x)) ((OOpt x) (total-orefs x))
-      ((OAnd x) (total-orefs x)) ((ONot x) (total-orefs x))
-      ((OCap _ x) (total-orefs x)) ((OWrap _ x) (total-orefs x))
-      ((ODirectLr b s _ _) (fx+ (total-orefs b) (total-orefs s)))
-      ((ODelimFast _ _ _ _ sl) (total-orefs sl))
-      (_ 0)))
-
-  ;; Counts ORef occurrences across xs into indeg vector.
-  (def- count-orefs-list ((xs (list OptExpr)) (ind !i32-vec)) -> !i32-vec
-    (if (null xs) ind (count-orefs-list (cdr xs) (count-orefs (car xs) ind))))
-
-  ;; Counts ORef occurrences in e into indeg vector.
-  (def- count-orefs ((e OptExpr) (ind !i32-vec)) -> !i32-vec
-    (match e
-      ((ORef idx) (i32-vec-set ind idx (fx+ (i32-vec-ref ind idx) 1)))
-      ((OSeq xs) (count-orefs-list xs ind))
-      ((OChoice xs) (count-orefs-list xs ind))
-      ((OStar x) (count-orefs x ind)) ((OPlus x) (count-orefs x ind)) ((OOpt x) (count-orefs x ind))
-      ((OAnd x) (count-orefs x ind)) ((ONot x) (count-orefs x ind))
-      ((OCap _ x) (count-orefs x ind)) ((OWrap _ x) (count-orefs x ind))
-      ((ODirectLr b s _ _) (count-orefs s (count-orefs b ind)))
-      ((ODelimFast _ _ _ _ sl) (count-orefs sl ind))
-      (_ ind)))
+  ;; Adds one to ind[idx] for every rule index in refs.
+  (def- count-refs! ((ind !i32-vec) (refs (list i64))) -> !i32-vec
+    (if (null refs) ind
+      (let ((i (car refs))) (count-refs! (i32-vec-set ind i (fx+ (i32-vec-ref ind i) 1)) (cdr refs)))))
 
   ;; Accumulates ORef in-degrees across all rules.
   (def- compute-oindeg ((rules (vec OptExpr)) (i i64) (nr i64) (ind !i32-vec)) -> i32-vec
-    (if (fx>= i nr) ind (compute-oindeg rules (fx+ i 1) nr (count-orefs (vec-ref rules i) ind))))
+    (if (fx>= i nr) ind (compute-oindeg rules (fx+ i 1) nr (count-refs! ind (push-orefs (vec-ref rules i) nil)))))
 
-  ;; True iff every direct ORef inside xs targets a pure zero-ref rule.
-  (def- all-refs-leaf-list? ((xs (list OptExpr)) (rules (vec OptExpr))) -> bool
-    (cond ((null xs) t) ((not (all-refs-leaf? (car xs) rules)) nil) (t (all-refs-leaf-list? (cdr xs) rules))))
+  ;; True iff every rule index in refs names a rule without references of its own.
+  (def- refs-leaf? ((refs (list i64)) (rules (vec OptExpr))) -> bool
+    (or (null refs) (and (not (opt-has-flag? (vec-ref rules (car refs)) nil 1)) (refs-leaf? (cdr refs) rules))))
 
-  ;; True iff every direct ORef inside e targets a pure zero-ref leaf rule (prevents multi-level DAG blowup).
-  (def- all-refs-leaf? ((e OptExpr) (rules (vec OptExpr))) -> bool
-    (match e
-      ((ORef idx) (fx= (total-orefs (vec-ref rules idx)) 0))
-      ((OSeq xs) (all-refs-leaf-list? xs rules))
-      ((OChoice xs) (all-refs-leaf-list? xs rules))
-      ((OStar x) (all-refs-leaf? x rules)) ((OPlus x) (all-refs-leaf? x rules)) ((OOpt x) (all-refs-leaf? x rules))
-      ((OAnd x) (all-refs-leaf? x rules)) ((ONot x) (all-refs-leaf? x rules))
-      ((OCap _ x) (all-refs-leaf? x rules)) ((OWrap _ x) (all-refs-leaf? x rules))
-      ((ODirectLr b s _ _) (and (all-refs-leaf? b rules) (all-refs-leaf? s rules)))
-      ((ODelimFast _ _ _ _ sl) (all-refs-leaf? sl rules))
-      (_ t)))
+  ;; Prepends OptExpr list xs onto worklist wl in O(|xs|) without reversing.
+  (def- push-opts ((xs (list OptExpr)) (wl (list OptExpr))) -> (list OptExpr)
+    (if (null xs) wl (push-opts (cdr xs) (cons (car xs) wl))))
 
   ;; True iff the worklist (or a rule it reaches) loops: duplicating such a rule rescans input canonical memoizes.
+  ;; @opt-hot
   (def- loopy-wl? ((wl (list OptExpr)) (rules (vec OptExpr)) (vis !i32-vec)) -> bool
     (if (null wl) nil
       (match (car wl)
-        ((ORef i) (if (fx= (i32-vec-ref vis i) 0) (loopy-wl? (cons (vec-ref rules i) (cdr wl)) rules (i32-vec-set vis i 1))
+        ((ORef i) (if (fx= (i32-vec-ref vis i) 0)
+                    (let (((v1 !i32-vec) (i32-vec-set vis i 1)))
+                      (loopy-wl? (cons (vec-ref rules i) (cdr wl)) rules v1))
                     (loopy-wl? (cdr wl) rules vis)))
         ((OStar _) t) ((OPlus _) t) ((ODirectLr _ _ _ _) t) ((ODelimFast _ _ _ _ _) t)
-        ((OSeq xs) (loopy-wl? (append xs (cdr wl)) rules vis)) ((OChoice xs) (loopy-wl? (append xs (cdr wl)) rules vis))
+        ((OSeq xs) (loopy-wl? (push-opts xs (cdr wl)) rules vis))
+        ((OChoice xs) (loopy-wl? (push-opts xs (cdr wl)) rules vis))
         ((OOpt x) (loopy-wl? (cons x (cdr wl)) rules vis)) ((OAnd x) (loopy-wl? (cons x (cdr wl)) rules vis))
         ((ONot x) (loopy-wl? (cons x (cdr wl)) rules vis)) ((OCap _ x) (loopy-wl? (cons x (cdr wl)) rules vis))
         ((OWrap _ x) (loopy-wl? (cons x (cdr wl)) rules vis)) (_ (loopy-wl? (cdr wl) rules vis)))))
@@ -545,25 +488,23 @@
       (t nil)))
 
   ;; Marks acyclic cut-free rules safe to inline without DAG fanout or re-running a scan canonical memoizes (cinl).
+  ;; @opt-hot
   (def- mark-acyclic-inline ((rules (vec OptExpr)) (indeg i32-vec) (cinl i32-vec) (cap-mode sym)
-                             (i i64) (nr i64) (out !i32-vec)) -> i32-vec
+                             (i i64) (nr i64) (marked (list (pair i64 i64))) (out !i32-vec)) -> i32-vec
     (if (or (eq cap-mode 'rules) (fx>= i nr))
-      out
-      (let* ((e (vec-ref rules i))
-             (sz (opt-size e))
-             (nref (total-orefs e))
-             (ind (i32-vec-ref indeg i))
-             (no-cut (not (opt-has-cut? e)))
+      (apply-fpatches out marked)
+      (let* ((e (vec-ref rules i)) (sz (opt-size e)) (refs (push-orefs e nil)) (nref (len refs))
+             (ind (i32-vec-ref indeg i)) (no-cut (not (opt-has-flag? e nil 0)))
              (leaf-ok (and no-cut (fx= nref 0) (fx<= sz 28)))
              (single-ok (and no-cut (fx= ind 1) (fx<= sz 140)))
              (chain-ok (and no-cut (fx<= ind 4) (fx<= nref 1) (fx<= sz 28)))
-             (small-fan (and no-cut (fx<= ind 4) (fx<= nref 4) (fx<= sz 16) (all-refs-leaf? e rules)))
+             (small-fan (and no-cut (fx<= ind 4) (fx<= nref 4) (fx<= sz 16) (refs-leaf? refs rules)))
              (dup-ok (or (fx<= ind 1) (not (fx= (i32-vec-ref cinl i) 0)) (not (loopy-wl? (list e) rules (i32-vec-make nr 0)))))
              (dag-ok (or (not (reaches-rule? e i rules nr))
-                         (and single-ok (refs-acyclic-lt? (push-orefs e nil) i rules nr))))
+                         (and single-ok (refs-acyclic-lt? refs i rules nr))))
              (is-dlr (match e ((ODirectLr _ _ _ _) t) (_ nil)))
              (ok (and (not is-dlr) (or leaf-ok single-ok chain-ok small-fan) dup-ok dag-ok)))
-        (mark-acyclic-inline rules indeg cinl cap-mode (fx+ i 1) nr (if ok (i32-vec-set out i 1) out)))))
+        (mark-acyclic-inline rules indeg cinl cap-mode (fx+ i 1) nr (if ok (cons (cons i 1) marked) marked) out))))
 
   ;; Recursively substitutes inlined acyclic rules into xs under a strict total node budget.
   (def- inline-list ((xs (list OptExpr)) (rules (vec OptExpr)) (inl i32-vec) (d i64) (bud i64)
@@ -616,7 +557,7 @@
   (def- pure-prefix? ((e OptExpr)) -> bool
     (match e
       ((OStar x) (match x ((OClass _) t) (_ nil)))
-      ((OLit s) (fx> (len s) 0))
+      ((OLit s) (fx> (string-length s) 0))
       ((OClass _) t)
       (_ nil)))
 
@@ -663,7 +604,7 @@
            ((OLit s1)
             (match (car (cddr xs))
               ((OLit s2)
-               (if (and (fx= (len s1) 1) (fx= (len s2) 1))
+               (if (and (fx= (string-length s1) 1) (fx= (string-length s2) 1))
                  (match (cadr xs)
                    ((OStar star-b)
                     (match star-b
@@ -677,7 +618,7 @@
                                       (slow (mk-choice (cdr arms)))
                                       (sf (opt-first slow nul fsets)))
                                  (if (and (not (opt-nul? slow nul))
-                                          (not (opt-has-cut? slow))
+                                          (not (opt-has-flag? slow nil 0))
                                           (not (syn/bset-has? cbits c2))
                                           (not (syn/bset-has? sf c2))
                                           (syn/bset-disjoint? cbits sf))
@@ -704,7 +645,7 @@
             (match pb
               ((OClass cbits)
                (let* ((slow (mk-choice (cdr arms))) (sf (opt-first slow nul fsets)))
-                 (if (and (not (opt-nul? slow nul)) (not (opt-has-cut? slow)) (syn/bset-disjoint? cbits sf))
+                 (if (and (not (opt-nul? slow nul)) (not (opt-has-flag? slow nil 0)) (syn/bset-disjoint? cbits sf))
                    (mk-seq (list (OStar (OClass cbits)) (OStar (mk-seq (list slow (OStar (OClass cbits)))))))
                    (OStar x))))
               (_ (OStar x))))
@@ -746,9 +687,7 @@
              (e2 (simp-expr e1 nul fsets)))
         (opt-all-rules rules inl nul fsets (fx+ i 1) nr (cons e2 acc)))))
 
-  ;; ---------------------------------------------------------------------------
-  ;; Pass 3: Sound Backtrack-Free Memo-Elision & LL(1) Disjoint-Continuation Analysis
-  ;; ---------------------------------------------------------------------------
+  ;; --- Pass 3: Sound Backtrack-Free Memo-Elision & LL(1) Disjoint-Continuation Analysis ---
 
   ;; Extracts (ws-key . guard-bset) if e starts with optional SPAN(ws) followed by a non-nullable terminal-first guard
   ;; with zero ORefs before that guard; returns nil otherwise.
@@ -772,7 +711,7 @@
   ;; Extracts a non-nullable terminal-only FIRST set when e requires matching a byte before any ORef.
   (def- leading-guard-no-ws ((e OptExpr) (nul i32-vec) (fsets i32-vec)) -> (? i32-vec)
     (match e
-      ((OLit s) (if (fx> (len s) 0) (syn/bset-single (byte s 0)) nil))
+      ((OLit s) (if (fx> (string-length s) 0) (syn/bset-single (byte s 0)) nil))
       ((OClass bits) bits)
       ((OAny) (syn/bset-all))
       ((ODelimFast _ c1 _ _ _) (syn/bset-single c1))
@@ -813,14 +752,14 @@
   ;; Inspects the O(1) leading prefix of continuation stack c, returning (ws-bits-or-nil . guard-bset) or nil.
   (def- cont-lead-info ((c (list (list OptExpr))) (nul i32-vec) (fsets i32-vec)) -> (? (pair (? i32-vec) i32-vec))
     (let ((p0 (cont-next c)))
-      (if (or (null p0) (opt-has-cut? (car p0)))
+      (if (or (null p0) (opt-has-flag? (car p0) nil 0))
         nil
         (match (car p0)
           ((OStar sw)
            (match sw
              ((OClass ws-bits)
               (let ((p1 (cont-next (cdr p0))))
-                (if (or (null p1) (opt-has-cut? (car p1)))
+                (if (or (null p1) (opt-has-flag? (car p1) nil 0))
                   nil
                   (let ((g1 (leading-guard-no-ws (car p1) nul fsets)))
                     (if (null g1) nil (cons ws-bits g1))))))
@@ -866,7 +805,7 @@
   (def- follow-from-list ((rest (list OptExpr)) (caller-f FollowInfo) (nul i32-vec) (fsets i32-vec)) -> FollowInfo
     (cond
       ((null rest) caller-f)
-      ((and (null (cdr rest)) (opt-nul? (car rest) nul) (not (opt-has-ref? (car rest))) (fx= (followinfo-kind caller-f) 0))
+      ((and (null (cdr rest)) (opt-nul? (car rest) nul) (not (opt-has-flag? (car rest) nil 1)) (fx= (followinfo-kind caller-f) 0))
        caller-f)
       (t
        (let ((li (cont-lead-info (list rest) nul fsets)))
@@ -974,9 +913,9 @@
        (let* ((e1 (car xs)) (suf (car sufs)) (nr (car suf)) (fr (cdr suf))
               (n1 (opt-nul? e1 nul))
               (f1 (if n1 (syn/bset-all) (opt-first e1 nul fsets)))
-              (disj (and (not n1) (not nr) (not (opt-has-cut? e1))
+              (disj (and (not n1) (not nr) (not (opt-has-flag? e1 nil 0))
                          (not (syn/bset-empty? f1)) (syn/bset-disjoint? f1 fr))))
-         (and (or disj (not (opt-has-ref? e1)))
+         (and (or disj (not (opt-has-flag? e1 nil 1)))
               (memo-free-expr? e1 (if disj k nil) rfol nul fsets)
               (memo-free-choice? (cdr xs) (cdr sufs) k rfol nul fsets))))))
 
@@ -996,26 +935,26 @@
        (memo-free-choice? xs (opt-choice-sufs (reverse xs) nul fsets nil (syn/bset-empty) nil) k rfol nul fsets))
       ((OStar x)
        (let ((disj (if (null (cont-next k)) (follow-disjoint? x rfol nul fsets) (ll1-ws-disjoint? x k nul fsets))))
-         (and (or (not (opt-has-ref? x)) disj)
+         (and (or (not (opt-has-flag? x nil 1)) disj)
               (memo-free-expr? x (if disj (cont-push1 (OStar x) k) nil) rfol nul fsets))))
       ((OPlus x)
        (let ((disj (if (null (cont-next k)) (follow-disjoint? x rfol nul fsets) (ll1-ws-disjoint? x k nul fsets))))
-         (and (or (not (opt-has-ref? x)) disj)
+         (and (or (not (opt-has-flag? x nil 1)) disj)
               (memo-free-expr? x (if disj (cont-push1 (OStar x) k) nil) rfol nul fsets))))
       ((OOpt x)
        (let ((disj (if (null (cont-next k)) (follow-disjoint? x rfol nul fsets) (ll1-ws-disjoint? x k nul fsets))))
-         (and (or (not (opt-has-ref? x)) disj)
+         (and (or (not (opt-has-flag? x nil 1)) disj)
               (memo-free-expr? x (if disj k nil) rfol nul fsets))))
-      ((OAnd x) (not (opt-has-ref? x)))
-      ((ONot x) (not (opt-has-ref? x)))
+      ((OAnd x) (not (opt-has-flag? x nil 1)))
+      ((ONot x) (not (opt-has-flag? x nil 1)))
       ((OCap _ x) (memo-free-expr? x k rfol nul fsets))
       ((OWrap _ x) (memo-free-expr? x k rfol nul fsets))
       ((ODirectLr b s _ _)
        (let ((disj (if (null (cont-next k)) (follow-disjoint? s rfol nul fsets) (ll1-ws-disjoint? s k nul fsets))))
-         (and (or (not (opt-has-ref? s)) disj)
+         (and (or (not (opt-has-flag? s nil 1)) disj)
               (memo-free-expr? b (cont-push1 (OStar s) k) rfol nul fsets)
               (memo-free-expr? s (if disj (cont-push1 (OStar s) k) nil) rfol nul fsets))))
-      ((ODelimFast _ _ _ _ sl) (not (opt-has-ref? sl)))
+      ((ODelimFast _ _ _ _ sl) (not (opt-has-flag? sl nil 1)))
       (_ t)))
 
   ;; Checks whether every rule in the grammar is provably memo-free (and no LR rule remains).
@@ -1027,9 +966,7 @@
       ((not (memo-free-expr? (vec-ref rules i) nil (vec-ref fvec i) nul fsets)) nil)
       (t (all-rules-memo-free? rules rlr fvec nul fsets (fx+ i 1) nr))))
 
-  ;; ---------------------------------------------------------------------------
-  ;; Pass 4: Stride-4 Bytecode Emitter, Superinstructions & 256-Entry Jump Tables
-  ;; ---------------------------------------------------------------------------
+  ;; --- Pass 4: Stride-4 Bytecode Emitter, Superinstructions & 256-Entry Jump Tables ---
 
   ;; Creates an empty FastEmit with instruction lane cap max-insns * 4.
   (def- make-femit ((max-insns i64)) -> FastEmit
@@ -1102,7 +1039,7 @@
 
   ;; Emits a literal match (len 1 -> FOP_CHAR, len 2..7 -> FOP_LIT_INLINE, else FOP_LIT).
   (def- compile-flit ((s str) (cap-id i64) (fe FastEmit)) -> FastEmit
-    (let ((n (len s)))
+    (let ((n (string-length s)))
       (cond
         ((fx= n 0) fe)
         ((and (fx= n 1) (fx< cap-id 0)) (femit fe (fop-char) (byte s 0) 0 0))
@@ -1146,8 +1083,8 @@
              (f1 (if n1 (syn/bset-all) (opt-first e (fastctx-nul ctx) (fastctx-fsets ctx)))))
         (cond
           ((null (cdr xs))
-           (if (and (not n1) (not (opt-has-cut? e)) (not (syn/bset-empty? f1))) (fx+ cnt 1) cnt))
-          ((and (not n1) (not nr) (not (opt-has-cut? e))
+           (if (and (not n1) (not (opt-has-flag? e nil 0)) (not (syn/bset-empty? f1))) (fx+ cnt 1) cnt))
+          ((and (not n1) (not nr) (not (opt-has-flag? e nil 0))
                 (not (syn/bset-empty? f1)) (syn/bset-disjoint? f1 fr))
            (count-disjoint-prefix (cdr xs) (cdr sufs) ctx (fx+ cnt 1)))
           (t cnt)))))
@@ -1161,12 +1098,12 @@
        (match body
          ((OSeq xs)
           (if (and (pairp xs) (pairp (cdr xs)))
-            (let ((c1 (match (car xs) ((OOpt ox) (match ox ((OLit s1) (if (fx= (len s1) 1) (byte s1 0) -1)) (_ -1))) (_ -1))))
+            (let ((c1 (match (car xs) ((OOpt ox) (match ox ((OLit s1) (if (fx= (string-length s1) 1) (byte s1 0) -1)) (_ -1))) (_ -1))))
               (if (fx>= c1 0)
                 (match (cadr xs)
                   ((OChoice chs)
                    (if (and (pairp chs) (pairp (cdr chs)) (null (cddr chs)))
-                     (let ((c2 (match (car chs) ((OLit s2) (if (fx= (len s2) 1) (byte s2 0) -1)) (_ -1))))
+                     (let ((c2 (match (car chs) ((OLit s2) (if (fx= (string-length s2) 1) (byte s2 0) -1)) (_ -1))))
                        (if (and (fx>= c2 0) (not (fx= c1 c2)))
                          (let* ((rest (cadr chs)) (fr (opt-first rest nul fsets)))
                            (if (and (not (opt-nul? rest nul)) (not (syn/bset-empty? fr))
@@ -1278,7 +1215,7 @@
   ;; Emits a consuming test guard (FOP_TEST_CHAR) when arm begins with single byte c, returning (peeled? . (pc . fe)).
   (def- peel-first-char ((e OptExpr) (ch i64)) -> (? OptExpr)
     (match e
-      ((OLit s) (if (and (fx> (len s) 0) (fx= (byte s 0) ch)) (if (fx= (len s) 1) (OEmpty) (OLit (sub s 1 (len s)))) nil))
+      ((OLit s) (if (and (fx> (string-length s) 0) (fx= (byte s 0) ch)) (if (fx= (string-length s) 1) (OEmpty) (OLit (sub s 1 (string-length s)))) nil))
       ((OSeq xs)
        (if (null xs) nil
          (let ((p (peel-first-char (car xs) ch)))
@@ -1293,7 +1230,7 @@
       ((or (null xs) (fastemit-err fe)) (fpatch-all fe end-ps 1 (fastemit-pc fe)))
       ((null (cdr xs))
        (let ((last-e (car xs)))
-         (if (opt-has-cut? last-e)
+         (if (opt-has-flag? last-e nil 0)
            (let* ((ch-pc (fastemit-pc fe))
                   (fe1 (femit fe (fop-choice) 0 0 0))
                   (fe2 (compile-fexpr last-e ctx nil nil inlining fe1))
@@ -1309,7 +1246,7 @@
        (let* ((e1 (car xs)) (suf (car sufs)) (nr (car suf)) (fr (cdr suf))
               (n1 (opt-nul? e1 (fastctx-nul ctx)))
               (f1 (if n1 (syn/bset-all) (opt-first e1 (fastctx-nul ctx) (fastctx-fsets ctx))))
-              (has-cut (opt-has-cut? e1)))
+              (has-cut (opt-has-flag? e1 nil 0)))
          (if (and (not n1) (not nr) (not has-cut) (not (syn/bset-empty? f1)) (syn/bset-disjoint? f1 fr))
            (let* ((sb (syn/bset-singleton-byte f1))
                   (peeled (if (fx>= sb 0) (peel-first-char e1 sb) nil))
@@ -1344,7 +1281,7 @@
       ((OSeq xs)
        (if (and (pairp xs) (pairp (cdr xs)))
          (let ((ws-bits (match (car xs) ((OStar sw) (match sw ((OClass b) b) (_ nil))) (_ nil)))
-               (ch (match (cadr xs) ((OLit s) (if (fx= (len s) 1) (byte s 0) -1)) (_ -1))))
+               (ch (match (cadr xs) ((OLit s) (if (fx= (string-length s) 1) (byte s 0) -1)) (_ -1))))
            (if (and (not (null ws-bits)) (fx>= ch 0) (not (syn/bset-has? ws-bits ch)))
              (let* ((r2 (cddr xs)) (has-tr (and (pairp r2) (pure-prefix-eq? (car xs) (car r2)))))
                (vec ws-bits ch has-tr (mk-seq (if has-tr (cdr r2) r2))))
@@ -1357,7 +1294,7 @@
     (match e
       ((OClass bits) (compile-fspan bits fe))
       ((OLit s)
-       (if (fx= (len s) 1)
+       (if (fx= (string-length s) 1)
          (compile-fspan (syn/bset-single (byte s 0)) fe)
          (compile-fstar-gen e ctx cont inlining fe)))
       (_ (compile-fstar-gen e ctx cont inlining fe))))
@@ -1365,7 +1302,7 @@
   ;; General loop lowering for `e*` with separate shared-WS (FOP_SPAN_TEST_CHAR) and direct-FIRST LL(1) guards.
   (def- compile-fstar-gen ((e OptExpr) (ctx FastCtx) (cont (list (list OptExpr))) (inlining i32-vec) (fe FastEmit)) -> FastEmit
     (let* ((nul (fastctx-nul ctx)) (fsets (fastctx-fsets ctx))
-           (no-cut (not (opt-has-cut? e)))
+           (no-cut (not (opt-has-flag? e nil 0)))
            (wsc (if (and no-cut (ll1-ws-disjoint? e cont nul fsets)) (match-ws-char-body e) nil))
            (ll1 (and (null wsc) no-cut (ll1-direct-disjoint? e cont nul fsets)))
            (lk (cont-push1 (OStar e) cont)))
@@ -1422,7 +1359,7 @@
     (match e
       ((OSeq xs)
        (if (and (pairp xs) (pairp (cdr xs)) (null (cddr xs)))
-         (let ((ch (match (car xs) ((OLit s) (if (fx= (len s) 1) (byte s 0) -1)) (_ -1)))
+         (let ((ch (match (car xs) ((OLit s) (if (fx= (string-length s) 1) (byte s 0) -1)) (_ -1)))
                (ke (match (cadr xs) ((OPlus pb) (match pb ((OClass bits) (classify-bset bits)) (_ 0))) (_ 0))))
            (if (and (fx>= ch 0) (fx= (fxand ke 15) 3))
              (let ((rg (fxshr ke 4))) (vec ch (fxshr rg 8) (fxand rg 255)))
@@ -1437,7 +1374,7 @@
         (femit fe (fop-opt-char-range) (vec-ref ocr 0) (vec-ref ocr 1) (vec-ref ocr 2))
         (match e
           ((OLit s)
-           (if (fx= (len s) 1)
+           (if (fx= (string-length s) 1)
              (femit fe (fop-test-char) (byte s 0) (fx+ (fastemit-pc fe) 4) 0)
              (compile-fopt-gen e ctx cont inlining fe)))
           ((OClass bits)
@@ -1448,7 +1385,7 @@
   ;; General optional lowering for `e?` using direct-FIRST LL(1) guard and resetting cont inside backtracking CHOICE.
   (def- compile-fopt-gen ((e OptExpr) (ctx FastCtx) (cont (list (list OptExpr))) (inlining i32-vec) (fe FastEmit)) -> FastEmit
     (let* ((nul (fastctx-nul ctx)) (fsets (fastctx-fsets ctx))
-           (no-cut (not (opt-has-cut? e)))
+           (no-cut (not (opt-has-flag? e nil 0)))
            (ll1 (and no-cut (ll1-direct-disjoint? e cont nul fsets))))
       (if ll1
         (let* ((f1 (opt-first e nul fsets)) (pp (emit-fpeek f1 fe))
@@ -1477,14 +1414,14 @@
        (if (null xs) nil
          (match (car xs)
            ((OLit s)
-            (if (fx= (len s) 1)
+            (if (fx= (string-length s) 1)
               (let* ((ch (byte s 0)) (r1 (cdr xs))
                      (has-tr (and (pairp r1) (pure-prefix-eq? ws (car r1))))
                      (rest (mk-seq (if has-tr (cdr r1) r1))))
                 (vec ch has-tr rest))
               nil))
            (_ nil))))
-      ((OLit s) (if (fx= (len s) 1) (vec (byte s 0) nil (OEmpty)) nil))
+      ((OLit s) (if (fx= (string-length s) 1) (vec (byte s 0) nil (OEmpty)) nil))
       (_ nil)))
 
   ;; Checks whether all arms in xs are distinct single-char-prefixed suffix arms sharing the same trail-ws flag.
@@ -1521,7 +1458,7 @@
   ;; True iff every branch of suffix e ends in a single non-nested OWrap preceded only by 0-node prefixes.
   (def- all-wrapped-ok? ((e OptExpr) (ncv &i32-vec)) -> bool
     (match e
-      ((OWrap _ x) (not (has-wrap? x)))
+      ((OWrap _ x) (not (opt-has-flag? x nil 2)))
       ((OChoice xs) (all-wrapped-list? xs ncv))
       ((OSeq xs) (all-wrapped-seq? xs ncv))
       (_ nil)))
@@ -1549,10 +1486,10 @@
       ((OStar x) (let ((v (opt-nc x ncv))) (cond ((fx= v 0) 0) ((fx< v 0) -1) (t 2))))
       ((OPlus x) (let ((v (opt-nc x ncv))) (cond ((fx= v 0) 0) ((fx< v 0) -1) (t 2))))
       ((OOpt x) (let ((v (opt-nc x ncv))) (cond ((fx= v 0) 0) ((fx< v 0) -1) (t 2))))
-      ((OWrap _ x) (if (has-wrap? x) 2 (opt-nc x ncv)))
+      ((OWrap _ x) (if (opt-has-flag? x nil 2) 2 (opt-nc x ncv)))
       ((ODirectLr b s rcap nmark)
        (cond
-         ((fx> (len rcap) 0) 1)
+         ((fx> (string-length rcap) 0) 1)
          (nmark
           (let ((nb (opt-nc b ncv)))
             (cond ((fx= nb 2) 2) ((fx< nb 0) -1) ((and (fx= nb 1) (all-wrapped-ok? s ncv)) 1) (t 2))))
@@ -1560,16 +1497,28 @@
           (let ((nb (opt-nc b ncv)) (ns (opt-nc s ncv)))
             (cond ((or (fx= nb 2) (fx= ns 2)) 2) ((and (fx= nb 0) (fx= ns 0)) 0) ((or (fx< nb 0) (fx< ns 0)) -1) (t 2))))))))
 
-  ;; Runs one monotone fixed-point sweep updating per-rule node counts in ncv (slot nr tracks changes).
-  (def- nc-sweep ((rules (vec OptExpr)) (i i64) (nr i64) (ncv !i32-vec)) -> !i32-vec
-    (if (fx>= i nr) ncv
+  ;; Finds the next rule index >= i whose opt-nc differs from ncv[i], returning (i | ((nv + 1) << 24)) or -1 if unchanged.
+  ;; Invariant: peg_syntax caps max-rules <= 8,192 (< 2^24), so i fits losslessly in the low 24 bits.
+  ;; @opt-hot
+  (def- nc-find-diff ((rules (vec OptExpr)) (i i64) (nr i64) (ncv &i32-vec)) -> i64
+    (if (fx>= i nr) -1
       (let* ((old (i32-vec-ref ncv i))
              (nv (opt-nc (vec-ref rules i) ncv)))
         (if (fx= nv old)
-          (nc-sweep rules (fx+ i 1) nr ncv)
-          (nc-sweep rules (fx+ i 1) nr (i32-vec-set (i32-vec-set ncv i nv) nr 1))))))
+          (nc-find-diff rules (fx+ i 1) nr ncv)
+          (fxor i (fxshl (fx+ nv 1) 24))))))
+
+  ;; Runs one exact in-place Gauss-Seidel fixed-point sweep over rules[i..nr), updating ncv in-place (slot nr = changed).
+  ;; @opt-hot
+  (def- nc-sweep ((rules (vec OptExpr)) (i i64) (nr i64) (idx i64) (nv i64) (ncv !i32-vec)) -> !i32-vec
+    (let* (((n1 !i32-vec) (if (fx>= idx 0) (i32-vec-set (i32-vec-set ncv idx nv) nr 1) ncv))
+           (hit (nc-find-diff rules i nr n1)))
+      (if (fx< hit 0) n1
+        (let ((ni (fxand hit 16777215)) (nnv (fx- (fxshr hit 24) 1)))
+          (nc-sweep rules (fx+ ni 1) nr ni nnv n1)))))
 
   ;; Replaces remaining unvisited -1 entries with 2 (unknown) after fixed-point convergence.
+  ;; @opt-hot
   (def- nc-finalize ((ncv !i32-vec) (i i64) (nr i64)) -> i32-vec
     (if (fx>= i nr) ncv
       (nc-finalize (if (fx< (i32-vec-ref ncv i) 0) (i32-vec-set ncv i 2) ncv) (fx+ i 1) nr)))
@@ -1578,7 +1527,7 @@
   (def- compute-node-counts ((rules (vec OptExpr)) (nr i64) (cap-mode sym) (iters i64) (ncv !i32-vec)) -> i32-vec
     (if (or (eq cap-mode 'none) (fx>= iters (syn/min-i64 (fx+ nr 4) 32)))
       (i32-vec-make (fx+ nr 1) 2)
-      (let* (((n1 !i32-vec) (nc-sweep rules 0 nr (i32-vec-set ncv nr 0))))
+      (let* (((n1 !i32-vec) (nc-sweep rules 0 nr -1 0 (i32-vec-set ncv nr 0))))
         (if (fx= (i32-vec-ref n1 nr) 0)
           (nc-finalize n1 0 nr)
           (compute-node-counts rules nr cap-mode (fx+ iters 1) n1)))))
@@ -1588,7 +1537,7 @@
     (if (null arms) t
       (match (cdr (car arms))
         ((OWrap _ inner)
-         (and (not (has-wrap? inner)) (fx= (opt-nc inner ncv) 1) (lr-arms-wrap2-ok? (cdr arms) ncv)))
+         (and (not (opt-has-flag? inner nil 2)) (fx= (opt-nc inner ncv) 1) (lr-arms-wrap2-ok? (cdr arms) ncv)))
         (_ nil))))
 
   ;; Compiles fused FOP_SPAN_SWITCH arms for a DirectLr rule's left-factored suffix loop (wrap2 emits mode-4 WRAP2).
@@ -1615,7 +1564,7 @@
 
   ;; Appends rule-level OWrap around each arm when cap-mode is 'rules.
   (def- wrap-lr-rule-cap ((rcap str) (e OptExpr)) -> OptExpr
-    (if (fx= (len rcap) 0) e (OWrap rcap e)))
+    (if (fx= (string-length rcap) 0) e (OWrap rcap e)))
 
   ;; Compiles ODirectLr using zero-MARK WRAP2 when statically exact-1-node, else MARK/UNMARK + FOP_SPAN_SWITCH.
   (def- compile-direct-lr ((base OptExpr) (suf OptExpr) (rcap str) (nmark bool) (tail bool)
@@ -1637,11 +1586,11 @@
                    nil))
                (_ nil)))
            (ncv (fastctx-nc ctx))
-           (wrap2 (and nmark (fx= (len rcap) 0) (not (null sw-spec))
+           (wrap2 (and nmark (fx= (string-length rcap) 0) (not (null sw-spec))
                        (fx= (opt-nc base ncv) 1) (lr-arms-wrap2-ok? (vec-ref sw-spec 2) ncv)))
            (fe0 (if (and nmark (not wrap2)) (femit fe (fop-mark-wrap) 0 0 0) fe))
            (fe1 (compile-fexpr base ctx nil (list (list (OStar suf))) inlining fe0))
-           (fe2 (if (fx> (len rcap) 0)
+           (fe2 (if (fx> (string-length rcap) 0)
                   (let ((cp (fintern-cap fe1 rcap))) (femit (cdr cp) (fop-mark-wrap) 1 (car cp) 0))
                   fe1)))
       (if (not (null sw-spec))
@@ -1729,7 +1678,7 @@
        (let ((h (car xs)) (t1 (cadr xs)) (r2 (cddr xs)))
          ;; Fusion 1: SPAN(ws) + CHAR(c) [+ SPAN(ws)] -> FOP_SPAN_CHAR_SPAN (only when c is not in ws!).
          (let ((ws-bits (match h ((OStar sw) (match sw ((OClass b) b) (_ nil))) (_ nil)))
-               (ch (match t1 ((OLit s) (if (fx= (len s) 1) (byte s 0) -1)) (_ -1))))
+               (ch (match t1 ((OLit s) (if (fx= (string-length s) 1) (byte s 0) -1)) (_ -1))))
            (if (and (not (null ws-bits)) (fx>= ch 0) (not (syn/bset-has? ws-bits ch)))
              (let* ((has-tr (and (pairp r2) (pure-prefix-eq? h (car r2))))
                     (next-xs (if has-tr (cdr r2) r2))
@@ -1738,7 +1687,7 @@
                     (fe1 (femit (cdr sp) (fop-span-char-span) (car sp) ke (fxor ch (if has-tr 256 0)))))
                (compile-fseq next-xs ctx tail cont inlining fe1))
              ;; Fusion 2: CHAR(c) + SPAN(ws) -> FOP_SPAN_CHAR_SPAN with no-lead bit (512)!
-             (let ((ch0 (match h ((OLit s) (if (fx= (len s) 1) (byte s 0) -1)) (_ -1)))
+             (let ((ch0 (match h ((OLit s) (if (fx= (string-length s) 1) (byte s 0) -1)) (_ -1)))
                    (ws1 (match t1 ((OStar sw) (match sw ((OClass b) b) (_ nil))) (_ nil))))
                (if (and (fx>= ch0 0) (not (null ws1)))
                  (let* ((ke (classify-bset ws1)) (wk (fxand ke 15))
@@ -1784,7 +1733,7 @@
          (match x
            ((OClass bits) (compile-fspan-plus bits -1 fe))
            ((OLit s)
-            (if (fx= (len s) 1)
+            (if (fx= (string-length s) 1)
               (compile-fspan-plus (syn/bset-single (byte s 0)) -1 fe)
               (compile-fstar x ctx cont inlining (compile-fexpr x ctx nil (cont-push1 (OStar x) cont) inlining fe))))
            (_ (compile-fstar x ctx cont inlining (compile-fexpr x ctx nil (cont-push1 (OStar x) cont) inlining fe)))))
@@ -1827,20 +1776,20 @@
            (compile-delim-fast cap c1 c2 fb sl ctx tail inlining fe))))))
 
   ;; Marks rules eligible for codegen-time inlining without exponential DAG fanout.
+  ;; @opt-hot
   (def- mark-cg-inline ((rules (vec OptExpr)) (indeg i32-vec) (cap-mode sym)
-                        (i i64) (nr i64) (out !i32-vec)) -> i32-vec
+                        (i i64) (nr i64) (marked (list (pair i64 i64))) (out !i32-vec)) -> i32-vec
     (if (or (eq cap-mode 'rules) (fx>= i nr))
-      out
+      (apply-fpatches out marked)
       (let* ((e (vec-ref rules i)) (sz (opt-size e)) (ind (i32-vec-ref indeg i))
-             (nref (total-orefs e))
-             (no-cut (not (opt-has-cut? e)))
+             (nref (len (push-orefs e nil))) (no-cut (not (opt-has-flag? e nil 0)))
              (is-dlr (match e ((ODirectLr _ _ _ _) t) (_ nil)))
              (ok (and no-cut (not is-dlr)
                       (or (and (fx= ind 1) (fx<= sz 120))
                           (and (fx= nref 0) (fx<= sz 48))
                           (and (fx<= ind 2) (fx<= nref 1) (fx<= sz 96))
                           (and (fx<= ind 4) (fx<= nref 2) (fx<= sz 32))))))
-        (mark-cg-inline rules indeg cap-mode (fx+ i 1) nr (if ok (i32-vec-set out i 1) out)))))
+        (mark-cg-inline rules indeg cap-mode (fx+ i 1) nr (if ok (cons (cons i 1) marked) marked) out))))
 
   ;; Compiles all rule bodies sequentially into FastEmit and records entry PCs.
   (def- compile-frules-loop ((i i64) (nr i64) (ctx FastCtx) (rpcs !i32-vec) (fe FastEmit)) -> (pair i32-vec FastEmit)
@@ -1867,14 +1816,17 @@
         (compile-frules-loop (fx+ i 1) nr ctx rpcs2 fe5))))
 
   ;; Materializes reversed instruction list into a unique !i32-vec.
+  ;; @opt-hot
   (def- fill-rev ((xs (list i64)) (i i64) (dst !i32-vec)) -> !i32-vec
     (if (null xs) dst (fill-rev (cdr xs) (fx- i 1) (i32-vec-set dst i (car xs)))))
 
   ;; Applies deferred (lane . val) patches to code.
+  ;; @opt-hot
   (def- apply-fpatches ((code !i32-vec) (ps (list (pair i64 i64)))) -> !i32-vec
     (if (null ps) code (let ((p (car ps))) (apply-fpatches (i32-vec-set code (car p) (cdr p)) (cdr ps)))))
 
   ;; Resolves negative rule-index call/tail-jmp targets (-(rid + 1)) into concrete entry PCs.
+  ;; @opt-hot
   (def- patch-fcalls ((code !i32-vec) (pc i64) (end i64) (rpcs i32-vec)) -> !i32-vec
     (if (fx>= pc end) code
       (let ((op (i32-vec-ref code pc)) (a (i32-vec-ref code (fx+ pc 1))))
@@ -1883,6 +1835,7 @@
           (patch-fcalls code (fx+ pc 4) end rpcs)))))
 
   ;; Expands one 8-word bitset into 256 u8 bytes at out[dbase..dbase+255].
+  ;; @opt-hot
   (def- expand-one-set ((bs i32-vec) (dbase i64) (b i64) (out !u8-vec)) -> !u8-vec
     (if (fx>= b 256) out
       (expand-one-set bs dbase (fx+ b 1) (u8-vec-set out (fx+ dbase b) (if (syn/bset-has? bs b) 1 0)))))
@@ -1923,19 +1876,19 @@
                (cp (conv-all-rules rules0 rmap 0 nr nil nil))
                (orules0 (car cp)) (rnames (cdr cp))
                ;; Pass 1: Direct singleton-SCC LR elimination.
-               (lr-res (elim-all-lr orules0 rnames lr0 nul cap-mode 0 nr nil (copy-i32-fresh lr0 nr)))
+               (lr-res (elim-all-lr orules0 rnames lr0 nul cap-mode 0 nr nil nil (copy-i32-fresh lr0 nr)))
                (orules1 (car lr-res)) (rlr (cdr lr-res)))
           (if (not (all-zero-i32? rlr 0 nr))
             nil
             (let* ((ind1 (compute-oindeg orules1 0 nr (i32-vec-make nr 0)))
-                   (ainl (mark-acyclic-inline orules1 ind1 cinl cap-mode 0 nr (i32-vec-make nr 0)))
+                   (ainl (mark-acyclic-inline orules1 ind1 cinl cap-mode 0 nr nil (i32-vec-make nr 0)))
                    (orules2 (opt-all-rules orules1 ainl nul fsets 0 nr nil))
                    ((f0 (!vec FollowInfo)) (vec-make (fx+ nr 1) (make-followinfo 0 "" (syn/bset-empty))))
                    (fvec (compute-follows orules2 nr nul fsets 0 f0)))
               (if (or (null fvec) (not (all-rules-memo-free? orules2 rlr fvec nul fsets 0 nr)))
                 nil
                 (let* ((ind2 (compute-oindeg orules2 0 nr (i32-vec-make nr 0)))
-                       (cginl (mark-cg-inline orules2 ind2 cap-mode 0 nr (i32-vec-make nr 0)))
+                       (cginl (mark-cg-inline orules2 ind2 cap-mode 0 nr nil (i32-vec-make nr 0)))
                        (ncv (compute-node-counts orules2 nr cap-mode 0 (i32-vec-make (fx+ nr 1) -1)))
                        (ctx (make-fastctx orules2 rnames nul fsets cginl ncv cap-mode nr))
                        (fe0 (femit (femit (make-femit max-insns) (fop-call) (fx- -1 sidx) 0 0) (fop-end) 0 0 0))
@@ -1983,6 +1936,7 @@
           (t (rules-depth-ok? rules (fx+ i 1) nr lim))))
 
   ;; Copies n lanes of src into a fresh unique !i32-vec.
+  ;; @opt-hot
   (def- copy-i32-fresh-loop ((src i32-vec) (dst !i32-vec) (i i64) (n i64)) -> !i32-vec
     (if (fx>= i n) dst (copy-i32-fresh-loop src (i32-vec-set dst i (i32-vec-ref src i)) (fx+ i 1) n)))
 

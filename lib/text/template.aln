@@ -486,7 +486,7 @@
             (__t2 (fx+ (fxxor (fxor __lo7 33686018) 1044266558) __c7f)))
        (fxand (fxxor (fxor (fxand (fxand __t0 __t1) __t2) __w) -1) 2155905152)))
 
-  ;; Carry-free 16B/8B SWAR loop finding next attribute special byte in s[i..n), or n when clean.
+  ;; @opt-hot 16B/8B SWAR loop finding next attribute special byte in s[i..n), or n when clean.
   (def- scan-attr-swar ((s str) (i i64) (n i64)) -> i64
     (cond
       ((fx<= 16 (fx- n i))
@@ -507,7 +507,7 @@
            i (scan-attr-swar s (fx+ i 1) n))))
       (t n)))
 
-  ;; Carry-free 8B/4B SWAR loop finding next HTML special byte in s[i..n), or n when clean (overlapping n-8/n-4 tail).
+  ;; @opt-hot 8B/4B SWAR loop finding next HTML special byte in s[i..n), or n when clean (overlapping n-8/n-4 tail).
   (def- find-html-swar ((s str) (i i64) (n i64)) -> i64
     (cond
       ((fx<= 8 (fx- n i))
@@ -524,7 +524,7 @@
          (if (and (fx>= b 34) (fx<= b 62) (fx= (fxand (fxshr 335544369 (fx- b 34)) 1) 1)) i (find-html-swar s (fx+ i 1) n))))
       (t n)))
 
-  ;; Fast HTML-special scanner over s[i..n): inline 8B/4B SWAR for short spans (< 16 B), SIMD for >= 16 B spans.
+  ;; @opt-hot Fast HTML-special scanner over s[i..n): inline 8B/4B SWAR for short spans (< 16 B), SIMD for >= 16 B spans.
   (def- find-html-fast ((s str) (i i64) (n i64)) -> i64
     (cond
       ((fx>= i n) n)
@@ -615,7 +615,7 @@
          (fx+ (fx* 3 ,dc) (fx+ (i64-popcnt (u64->i64 st--a)) (i64-popcnt (u64->i64 st--b)))))))
 
   ;; Exact HTML/attr special-byte and extra-byte counter for s[i..n): two 8B windows per step, zero strbuf-len.
-  ;; Clean HTML pairs hand over to SIMD find-html-fast; attr stays in the 16B unrolled SWAR loop.
+  ;; @opt-hot Clean HTML pairs hand over to SIMD find-html-fast; attr stays in the 16B unrolled SWAR loop.
   (def- count-spec-swar ((s str) (i i64) (n i64) (attr? bool) (acc i64) (ex i64)) -> (values i64 i64)
     (cond
       ((fx<= 16 (fx- n i))
@@ -680,7 +680,7 @@
                      (fxor pe--lo 15104))))))))
 
   ;; Window-mask HTML/attr escaper: m marks the unescaped specials of s[w0..w0+8), s[rs..) is not yet copied.
-  ;; Every special in a window costs one mask step; a clean 8-byte window moves on to find-spec.
+  ;; @opt-hot Every special in a window costs one mask step; a clean 8-byte window moves on to find-spec.
   (def- push-esc-win! ((out !strbuf) (s str) (rs i64) (w0 i64) (m int) (n i64) (attr? bool)) -> !strbuf
     (if (not (u64= m 0))
       (let* ((p (fx+ w0 (fxshr (i64-ctz m) 3))) ((o1 !strbuf) (push-run! out s rs p)))
@@ -857,7 +857,7 @@
                                     (u64+ (u64-xor __lo7 9114861777597660798) __c7f)))))
        (u64-and (u64-or (u64-not (u64-or (u64-or __alp __dig) (u64-or __dd __ut))) __w) 9259542123273814144)))
 
-  ;; Carry-free 8B u64 SWAR scanner finding next byte requiring RFC 3986 percent-encoding in s[i..n) (overlapping n-8 tail).
+  ;; @opt-hot 8B u64 SWAR scanner finding next byte requiring RFC 3986 percent-encoding in s[i..n) (overlapping n-8 tail).
   (def- urlenc-scan ((s str) (i i64) (n i64)) -> i64
     (cond
       ((fx<= 8 (fx- n i))
@@ -872,7 +872,7 @@
            (urlenc-scan s (fx+ i 1) n) i)))
       (t n)))
 
-  ;; Zero-alloc direct RFC 3986 percent-encoder into out starting at already-found byte j (out at param 0 -> __pwf!).
+  ;; @opt-hot Zero-alloc direct RFC 3986 percent-encoder into out starting at already-found byte j (out at param 0 -> __pwf!).
   (def- push-urlenc! ((out !strbuf) (s str) (j i64) (n i64)) -> !strbuf
     (let* ((b (byte s j)) (hi (fxshr b 4)) (lo (fxand b 15))
            (d0 (fx+ hi (if (fx< hi 10) 48 55))) (d1 (fx+ lo (if (fx< lo 10) 48 55)))
@@ -883,7 +883,7 @@
                ((o2 !strbuf) (if (fx= j2 nx) o1 (strbuf-push-slice! o1 s nx j2))))
           (if (fx>= j2 n) o2 (push-urlenc! o2 s j2 n))))))
 
-  ;; Pre-checks urlencode byte/step budgets on tight-budget paths without allocating or mutating any !strbuf.
+  ;; @opt-hot Pre-checks urlencode byte/step budgets on tight-budget paths without allocating or mutating any !strbuf.
   (def- urlenc-budget ((s str) (j i64) (n i64) (bytes i64) (steps i64)) -> (values i64 i64 i64)
     (let ((s1 (fx- steps 1)))
       (cond
@@ -957,7 +957,7 @@
                           (and (fx= b 240) (fx< b1 144)) (and (fx= b 244) (fx> b1 143))) 0)
                      (t 4))))))
 
-  ;; Skips ASCII runs natively, then validates each multibyte scalar once.
+  ;; @opt-hot Skips ASCII runs natively, then validates each multibyte scalar once.
   (def- valid-utf8? ((s str) (i i64) (n i64)) -> bool
     (let ((j (bytes-find-non-ascii s i)))
       (or (fx= j n)
@@ -968,7 +968,7 @@
   (def- json-rep-len ((b i64)) -> i64
     (case b ((34 92 8 9 10 12 13) 2) (else 6)))
 
-  ;; Finds the next JSON-escapable byte (< 32, '"' or '\') while passing valid UTF-8 (>= 128) through unchanged.
+  ;; @opt-hot Finds the next JSON-escapable byte (< 32, '"' or '\') while passing valid UTF-8 (>= 128) through unchanged.
   (def- json-find-esc ((s str) (i i64) (n i64)) -> i64
     (let ((j (bytes-find-json-special s i n)))
       (if (or (fx>= j n) (fx< (byte s j) 128)) j (json-find-esc s (fx+ j 1) n))))
@@ -989,7 +989,7 @@
             (__j6n11 (u64+ (u64-xor __j6l 795741901218843403) __j6c7f)))
        (u64-and __j6mc (u64-not (u64-and __j6in __j6n11)))))
 
-  ;; Exact JSON escape and extra-byte counter for s[i..n); clean 16B pairs hand over to SIMD bytes-find-json-special.
+  ;; @opt-hot Exact JSON escape and extra-byte counter for s[i..n); clean 16B pairs hand over to SIMD bytes-find-json-special.
   (def- count-json-swar ((s str) (i i64) (n i64) (acc i64) (ex i64)) -> (values i64 i64)
     (cond
       ((fx<= 16 (fx- n i))
@@ -1020,7 +1020,7 @@
        (if (fx= je--e 117) (push-hex2! (strbuf-push-str! ,out "\\u00") "0123456789abcdef" je--c)
          (strbuf-push-u16! ,out (fx+ 92 (fxshl je--e 8))))))
 
-  ;; Window-mask JSON escaper with the push-esc-win! contract; a clean 8-byte window hands over to SIMD.
+  ;; @opt-hot Window-mask JSON escaper with the push-esc-win! contract; a clean 8-byte window hands over to SIMD.
   (def- push-json-win! ((out !strbuf) (s str) (rs i64) (w0 i64) (m int) (n i64)) -> !strbuf
     (if (not (u64= m 0))
       (let* ((p (fx+ w0 (fxshr (i64-ctz m) 3))) ((o1 !strbuf) (push-run! out s rs p)))
@@ -1067,7 +1067,7 @@
                                   ((fx= ec 1) (jstr-err "template: output byte budget exceeded"))
                                   (t (jstr-err "template: render step budget exceeded")))))))))))))))))
 
-  ;; Appends s as a quoted JSON string whose first escape is j0 (len(s) when clean).
+  ;; @opt-hot Appends s as a quoted JSON string whose first escape is j0 (len(s) when clean).
   (def- push-json-str! ((out !strbuf) (s str) (j0 i64)) -> !strbuf
     (let ((n (string-length s)))
       (if (fx= n 0) (strbuf-push-u16! out 8738)
