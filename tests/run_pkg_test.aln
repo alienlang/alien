@@ -5187,7 +5187,8 @@
     ;; and serializer, which never call html-decode-until-lt), the u64 entity decoder differential (main-u64) on Wasm32
     ;; compact at -O1 and -O2, the html5_ent hot-kernel -O2 --fail-on-opt-fallback gate, the hostile suite in every mode and on
     ;; AArch64, the 60,000-mutant fuzz at -O2 and GC64K, the adversarial-review and round-72 regressions in every mode and
-    ;; on AArch64, and the bench/html5 C baseline under ASan/LSan/UBSan.
+    ;; on AArch64, the css_selector_parse_w8m Wave-8M SWAR/Bloom/O(1)-stack parity suite in every mode, on AArch64 and on
+    ;; Wasm32 compact, and the bench/html5 C baseline under ASan/LSan/UBSan.
     (sec "html5" '((rat run-pdf-compiles
                      ("html5_ent" "html5_tags" "html5_tok" "html5_dom" "html5_body" "html5_tree" "html5_table" "html5" "html5_sanitize"
                        "css_selector_parse" "css_selector"))
@@ -5217,6 +5218,10 @@
       (rat run-caps-a64 "html5_r72_regress" "tests/stdlib/formats/markup/html5_r72_regress_test.aln" "io,try")
       (ra run-modes-call "html5_hostile 60,000 document/selector mutants: 0 raises" "tests/stdlib/formats/markup/html5_hostile_test.aln"
         ("--strict-types" "--caps" "io,fs-ro,try") "fuzz60k" nil "FUZZ60K_PASSED" (o2 o2gc))
+      (ra run-modes "css_selector_parse_w8m Wave-8M SWAR/Bloom/O(1)-stack parity --strict-types --caps none"
+        "tests/stdlib/formats/markup/css_selector_parse_w8m_test.aln" strict "ALL_TESTS_PASSED" all)
+      (rat run-pure-a64 "css_selector_parse_w8m" "tests/stdlib/formats/markup/css_selector_parse_w8m_test.aln")
+      (rat run-pure-wasm32-compact "css_selector_parse_w8m" "tests/stdlib/formats/markup/css_selector_parse_w8m_test.aln")
       (rat run-html5-c-sanitizer)))
     (section-row-jsonschema)
     (datalog-section-row)
