@@ -604,7 +604,7 @@
                         `(let ((,fl-v 0)) ,body))))
            (bind-sid (lambda (body) `(let* ((sid0# (u64->i64 (u64-and h1# 2147483647))) (,sid-v (if (fixnump sid0#) sid0# 0))) ,body)))
            (err-branch (lambda (code-e) (bind-fl `(let ((,ps-v 0) (,pl-v 0) (,aux-v ,code-e) (,next-v nx#)) ,on-err))))
-           (data-ps (if (used? used? ps-v on-data) `(if (u64= (u64-and h1# 34359738368) 0) p# (fx+ p# 1)) 0))
+           (data-ps (if (used? used? ps-v on-data) `(if (fx= d# 0) p# (fx+ p# 1)) 0))
            (hdr-fast (and (not (used? used? pl-v on-headers)) (not (used? used? ps-v on-headers)) (not (used? used? aux-v on-headers))))
            (hdr-aux (if (used? used? aux-v on-headers)
                       `(if (fx>= n# (fx+ pbit# 4))
@@ -655,10 +655,10 @@
                       `(let ((,ty-v 0))
                          (if (fx= ,sid-v 0)
                            ,(err-branch 1)
-                           (let ((pl# (if (u64= (u64-and h1# 34359738368) 0) n#
-                                        (if (fx= n# 0) -2 (let ((pad# (byte b# p#))) (if (fx>= pad# n#) -1 (fx- (fx- n# 1) pad#)))))))
-                             (if (fx< pl# 0) ,(err-branch `(if (fx= pl# -2) 6 1))
-                               ,(bind-fl `(let ((,ps-v ,data-ps) (,pl-v pl#) (,aux-v n#) (,next-v nx#)) ,on-data))))))))
+                           (let ((d# (if (u64= (u64-and h1# 34359738368) 0) 0
+                                       (if (fx= n# 0) -2 (let ((pad# (byte b# p#))) (if (fx>= pad# n#) -1 (fx+ pad# 1)))))))
+                             (if (fx< d# 0) ,(err-branch `(if (fx= d# -2) 6 1))
+                               ,(bind-fl `(let ((,ps-v ,data-ps) (,pl-v (fx- n# d#)) (,aux-v n#) (,next-v nx#)) ,on-data))))))))
                   ((1) ,(bind-sid hdr-arm))
                   ((2)
                    ,(bind-sid
