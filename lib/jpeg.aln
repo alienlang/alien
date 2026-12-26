@@ -42,7 +42,10 @@
           jpeg-parse-prog-for-region jpeg-parse-prog-for-region-lenient jpeg-decode-prog-scaled-r5
           jpeg-probe-sof-layout jpeg-probe-sof-layout-work
           jpeg-decode jpeg-decode-lenient jpeg-decode-opts jpeg-decode-image jpeg-decode-image-opts
-          jpeg-decode-image-opts-work jpeg-check-table-seg)
+          jpeg-decode-image-opts-work jpeg-check-table-seg
+          jpeg-decode-opts-par jpeg-decode-par jpeg-decode-image-opts-par jpeg-decode-image-par
+          jpeg-decode-batch-opts-par jpeg-decode-batch-par
+          jpeg-decode-image-batch-opts-par jpeg-decode-image-batch-par)
 
   (import result :as res)
   (import image :as img)
@@ -1893,4 +1896,105 @@
   ;; Parses a progressive SOF2 JPEG strictly through EOI under (max-w, max-h, mwb, max-work) for bounded-RAM region rendering.
   (def jpeg-parse-prog-for-region ((data str) (max-w i64) (max-h i64) (mwb i64)
                                    (max-work i64)) -> (res/Result JpegProgParsed str)
-    (jpeg-parse-prog-for-region-lenient data max-w max-h mwb max-work nil)))
+    (jpeg-parse-prog-for-region-lenient data max-w max-h mwb max-work nil))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Parallel single-image (DRI 4:2:0) and wave-bounded batch JPEG decode (pmap-vec)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Attempts parallel Baseline 4:2:0 DRI R5 decode; returns (Err "") to fall back cleanly to sequential jpeg-decode-opts.
+  (def- try-decode-dri-par ((data str) (opts JpegOpts) (threads i64)) -> (res/Result JpegDecoded str)
+    (let* ((lim (jpegopts-limits opts)) (n (len data)))
+      (if (or (fx< threads 2) (not (soi-ok? data)) (jpegopts-allow-missing-eoi opts))
+        (jerr "")
+        (match (jpeg-parse-header data (img/imagelimits-max-width lim) (img/imagelimits-max-height lim)
+                                  (img/imagelimits-max-bytes lim) (fx+ (fxshl n 1) 1048576))
+          ((res/Err _) (jerr ""))
+          ((res/Ok hpr)
+           (let* ((hdr (car hpr)) (w (jpegheader-w hdr)) (h (jpegheader-h hdr))
+                  (nf (jpegheader-ncomp hdr)) (dri (jpegheader-dri hdr)) (ns (jpegheader-ns hdr))
+                  (hs (jpegheader-comp-h hdr)) (vs (jpegheader-comp-v hdr))
+                  (si (jpegheader-sc-idx hdr)) (td (jpegheader-sc-td hdr)) (ta (jpegheader-sc-ta hdr))
+                  (cqt (jpegheader-comp-qt hdr)))
+             (if (or (not (fx= nf 3)) (not (fx= ns 3)) (fx<= dri 0) (not (eq (resolve-colorspace hdr) 'ycbcr))
+                     (not (fx= (i64-vec-ref hs 0) 2)) (not (fx= (i64-vec-ref vs 0) 2)) (not (chroma-1x1? hs vs))
+                     (not (fx= (i64-vec-ref si 0) 0)) (not (fx= (i64-vec-ref si 1) 1)) (not (fx= (i64-vec-ref si 2) 2))
+                     (not (fx= (i64-vec-ref td 1) (i64-vec-ref td 2))) (not (fx= (i64-vec-ref ta 1) (i64-vec-ref ta 2)))
+                     (not (fx= (i64-vec-ref cqt 1) (i64-vec-ref cqt 2)))
+                     (res/err-p (img/image-check-dims w h 3 8 lim)))
+               (jerr "")
+               (let* ((dcs (jpegheader-dc-tabs hdr)) (acs (jpegheader-ac-tabs hdr)) (qts (jpegheader-qts hdr)))
+                 (match (jcol/decode-420-r5-dri-par
+                          data (jpegheader-sos-pos hdr) n w h dri
+                          (vec-ref dcs (i64-vec-ref td 0)) (vec-ref acs (i64-vec-ref ta 0))
+                          (vec-ref dcs (i64-vec-ref td 1)) (vec-ref acs (i64-vec-ref ta 1))
+                          (vec-ref qts (i64-vec-ref cqt 0)) (vec-ref qts (i64-vec-ref cqt 1)) threads)
+                   ((res/Err _) (jerr ""))
+                   ((res/Ok pr)
+                    (match (img/image-make-cs w h 3 8 'rgb (car pr))
+                      ((res/Err e) (jerr (jpeg-err e)))
+                      ((res/Ok im0)
+                       (let* ((ori (jpegheader-orientation hdr))
+                              (apply? (and (jpegopts-apply-orientation opts) (fx> ori 1)))
+                              (swap? (and apply? (fx>= ori 5) (fx<= ori 8))))
+                         (match (if swap? (img/image-check-dims h w 3 8 lim) (res/Ok 0))
+                           ((res/Err e) (jerr (jpeg-err e)))
+                           ((res/Ok _)
+                            (res/Ok (make-jpegdecoded (if apply? (img/image-apply-orientation im0 ori) im0)
+                                                      ori nil 's420 (jpegheader-adobe-transform hdr))))))))))))))))))
+
+  ;; Parallel JPEG decoder under explicit JpegOpts (DRI 4:2:0 parallel bands, 100% bit-exact with jpeg-decode-opts).
+  (def jpeg-decode-opts-par ((data str) (opts JpegOpts) (threads i64)) -> (res/Result JpegDecoded str)
+    (cond
+      ((or (fx< threads 1) (fx> threads 256)) (jerr "jpeg: threads out of range (1..256)"))
+      ((fx<= threads 1) (jpeg-decode-opts data opts))
+      (t (match (try-decode-dri-par data opts threads)
+           ((res/Ok d) (res/Ok d))
+           ((res/Err e) (if (fx> (len e) 0) (jerr e) (jpeg-decode-opts data opts)))))))
+
+  ;; Parallel JPEG decoder under default options (100% bit-exact with jpeg-decode).
+  (def jpeg-decode-par ((data str) (threads i64)) -> (res/Result JpegDecoded str)
+    (jpeg-decode-opts-par data (jpeg-default-opts) threads))
+
+  ;; Parallel JPEG decoder returning Image directly under explicit JpegOpts.
+  (def jpeg-decode-image-opts-par ((data str) (opts JpegOpts) (threads i64)) -> (res/Result img/Image str)
+    (match (jpeg-decode-opts-par data opts threads)
+      ((res/Err e) (jerr e)) ((res/Ok d) (res/Ok (jpegdecoded-image d)))))
+
+  ;; Parallel JPEG decoder returning Image directly under default options.
+  (def jpeg-decode-image-par ((data str) (threads i64)) -> (res/Result img/Image str)
+    (jpeg-decode-image-opts-par data (jpeg-default-opts) threads))
+
+  ;; Placeholder JpegDecoded value used solely to pre-size the affine batch output vector before filling all slots.
+  (def- empty-jpeg-dec () -> JpegDecoded
+    (match (img/image-make 1 1 1 8 (u8-vec-make 1 0))
+      ((res/Ok im) (make-jpegdecoded im 0 nil 'gray -1)) ((res/Err _) (empty-jpeg-dec))))
+
+  ;; Parallel wave-bounded batch JPEG decoder under explicit JpegOpts (bit-exact, exact first-error order).
+  (def jpeg-decode-batch-opts-par ((datas (vec str)) (opts JpegOpts) (threads i64)) -> (res/Result (vec JpegDecoded) str)
+    (let ((lim (jpegopts-limits opts)))
+      (jcol/jdec-batch-waves
+        datas (img/imagelimits-max-width lim) (img/imagelimits-max-height lim)
+        (img/imagelimits-max-pixels lim) (img/imagelimits-max-bytes lim) threads
+        (lambda ((d str)) -> (res/Result JpegDecoded str) (jpeg-decode-opts d opts))
+        (lambda ((d str) (t1 i64)) -> (res/Result JpegDecoded str) (jpeg-decode-opts-par d opts t1))
+        (empty-jpeg-dec))))
+
+  ;; Parallel wave-bounded batch JPEG decoder under default options.
+  (def jpeg-decode-batch-par ((datas (vec str)) (threads i64)) -> (res/Result (vec JpegDecoded) str)
+    (jpeg-decode-batch-opts-par datas (jpeg-default-opts) threads))
+
+  ;; Projects a vector of JpegDecoded into a vector of Images.
+  (def- proj-jdec-imgs ((ds (vec JpegDecoded)) (i i64) (n i64) (out (!vec img/Image))) -> (vec img/Image)
+    (if (fx>= i n) out (proj-jdec-imgs ds (fx+ i 1) n (vec-set out i (jpegdecoded-image (vec-ref ds i))))))
+
+  ;; Parallel wave-bounded batch JPEG decoder returning Images directly under explicit JpegOpts.
+  (def jpeg-decode-image-batch-opts-par ((datas (vec str)) (opts JpegOpts) (threads i64)) -> (res/Result (vec img/Image) str)
+    (match (jpeg-decode-batch-opts-par datas opts threads)
+      ((res/Err e) (jerr e))
+      ((res/Ok ds) (let ((n (vec-len ds)))
+                     (if (fx= n 0) (res/Ok (vec)) (res/Ok (proj-jdec-imgs ds 0 n (vec-make n (jpegdecoded-image (vec-ref ds 0))))))))))
+
+  ;; Parallel wave-bounded batch JPEG decoder returning Images directly under default options.
+  (def jpeg-decode-image-batch-par ((datas (vec str)) (threads i64)) -> (res/Result (vec img/Image) str)
+    (jpeg-decode-image-batch-opts-par datas (jpeg-default-opts) threads)))

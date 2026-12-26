@@ -20,6 +20,8 @@
           jpegencopts-with-max-output-bytes
           jpeg-encode jpeg-encode-fast jpeg-encode-opts jpeg-encode-raw jpeg-encode-fast-raw
           jpeg-encode-u8 jpeg-encode-fast-u8 jpeg-encode-u8-opts
+          jpeg-encode-opts-par jpeg-encode-par jpeg-encode-fast-par
+          jpeg-encode-batch-opts-par jpeg-encode-batch-par jpeg-encode-fast-batch-par
           HuffTbl hufftbl-p hufftbl-bits hufftbl-huffval hufftbl-codes hufftbl-lens
           jpeg-enc-build-dqt jpeg-enc-validate-dht)
 
@@ -1753,4 +1755,235 @@
 
   ;; Encodes a packed 8-bit Gray8 (ch=1) or RGB8 (ch=3) u8-vec (up to 256 MiB) with 1-pass Annex K Huffman tables, zero-copy.
   (def jpeg-encode-fast-u8 ((raw u8-vec) (w i64) (h i64) (ch i64) (quality i64)) -> (res/Result str str)
-    (jpeg-encode-u8-opts raw w h ch (make-jpegencopts quality 'auto nil 0 67108864))))
+    (jpeg-encode-u8-opts raw w h ch (make-jpegencopts quality 'auto nil 0 67108864)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Parallel single-image and wave-bounded batch JPEG encoder (pmap-vec, bit-exact)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Shared body applying up to 3 DC boundary patches at patches[base..base+6) while emitting tokens via emit-fn.
+  (defmacro emit-patched-m (self emit-fn buf end-tok patches base pi cur htab hu8 out)
+    `(cond
+       ((or (fx>= ,cur ,end-tok) (not (fx= (u8-vec-u32-at ,out 24) 0))) ,out)
+       ((fx>= ,pi 3) (,emit-fn ,buf ,cur ,end-tok ,htab ,hu8 ,out))
+       (t (let ((pp (i64-vec-ref ,patches (fx+ ,base (fxshl ,pi 1)))) (pt (i64-vec-ref ,patches (fx+ ,base (fx+ (fxshl ,pi 1) 1)))))
+            (if (or (fx< pp ,cur) (fx>= pp ,end-tok)) (,self ,buf ,end-tok ,patches ,base (fx+ ,pi 1) ,cur ,htab ,hu8 ,out)
+              (,self ,buf ,end-tok ,patches ,base (fx+ ,pi 1) (fx+ pp 1) ,htab ,hu8
+                (emit-tok-safe! (if (fx> pp ,cur) (,emit-fn ,buf ,cur pp ,htab ,hu8 ,out) ,out) ,htab pt)))))))
+
+  ;; Emits u8-vec R5 strip tb[1040..end-tok) applying up to 3 DC boundary patches.
+  (def- emit-u8-patched! ((tb u8-vec) (end-tok i64) (patches i64-vec) (base i64) (pi i64) (cur i64) (htab i32-vec) (hu8 u8-vec) (out !u8-vec)) -> !u8-vec
+    (emit-patched-m emit-u8-patched! emit-tok-u8-r5! tb end-tok patches base pi cur htab hu8 out))
+
+  ;; Emits portable i32-vec strip toks[16..end-tok) applying up to 3 DC boundary patches.
+  (def- emit-i32-patched! ((toks i32-vec) (end-tok i64) (patches i64-vec) (base i64) (pi i64) (cur i64) (htab i32-vec) (hu8 u8-vec) (out !u8-vec)) -> !u8-vec
+    (emit-patched-m emit-i32-patched! emit-tok-range-r5! toks end-tok patches base pi cur htab hu8 out))
+
+  ;; Emits all nk portable i32-vec strips into affine out with zero strip cloning.
+  (def- emit-i32-strips-all! ((strips (vec (pair i32-vec i64-vec))) (patches i64-vec) (k i64) (nk i64) (htab i32-vec) (hu8 u8-vec) (out !u8-vec)) -> !u8-vec
+    (if (or (fx>= k nk) (not (fx= (u8-vec-u32-at out 24) 0))) out
+      (let ((toks (car (vec-ref strips k))))
+        (emit-i32-strips-all! strips patches (fx+ k 1) nk htab hu8 (emit-i32-patched! toks (i32-vec-ref toks 0) patches (fx* k 6) 0 16 htab hu8 out)))))
+
+  ;; Parallel Pass-2 entropy emitter for one row-aligned DRI band: returns frozen !u8-vec [64B header | entropy].
+  (def- emit-dri-band-u8 ((toks i32-vec) (rst0 i64) (last? bool) (max-out i64) (htab i32-vec) (hu8 u8-vec)) -> u8-vec
+    (let* ((nt (i32-vec-ref toks 0)) (c0 (fx+ 4096 (fxshl (fx- nt 16) 1))) (cap (if (fx> c0 2097152) 2097152 c0))
+           ((o0 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-make (fx+ 64 cap) 0) 0 64) 4 (fx+ 64 cap)))
+           ((o1 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 o0 8 (fx+ 64 max-out)) 44 (fxand rst0 7)))
+           ((o2 !u8-vec) (emit-tok-range-r5! toks 16 nt htab hu8 o1)))
+      (freeze-u8-enc (if last? (put-marker! (flush-bits! o2) 217) o2))))
+
+  ;; Parallel portable tokenized encoder: Pass 1 over ranges; Pass 2 parallel when unit > 0 (row-aligned DRI), arena-scoped.
+  (def- encode-i32-bands-par ((cfg1 EncCfg) (opt bool) (ranges (vec (pair i64 i64))) (unit i64)) -> (res/Result str str)
+    (with-arena
+      (let* ((nk (vec-len ranges)) (mrows (enccfg-mcu-rows cfg1))
+             (strips (pmap-vec (lambda ((rg (pair i64 i64))) -> (pair i32-vec i64-vec)
+                                 (if (fx>= (car rg) (cdr rg)) (cons (i32-vec-make 16 0) (i64-vec-make 0 0))
+                                   (let ((br (encode-band-worker cfg1 (car rg) (cdr rg) opt))) (cons (bandres-toks br) (bandres-hist br)))))
+                               (fdct/jenc-pad-ranges ranges)))
+             (st (fdct/jenc-stitch-i32-strips strips nk (enccfg-sub cfg1) opt)) (mhist (car st)) (serr (i64-vec-ref mhist 1024)))
+        (if (not (fx= serr 0)) (fdct/jenc-r5-err serr)
+          (match (if opt (build-opt-huff-4 cfg1 mhist 0 512 256 768) (resolve-std-huff cfg1))
+            ((res/Err e) (je-err e))
+            ((res/Ok hts)
+             (let* ((dc0 (huffset-dc0 hts)) (ac0 (huffset-ac0 hts)) (dc1 (huffset-dc1 hts)) (ac1 (huffset-ac1 hts))
+                    (htab (build-packed-htab dc0 ac0 dc1 ac1)) (hu8 (pack-htab-u8 htab)))
+               (if (fx<= unit 0)
+                 (finish-jpeg-out! (emit-i32-strips-all! strips (cdr st) 0 nk htab hu8 (init-jpeg-out! cfg1 dc0 ac0 dc1 ac1 4096 1048576 (enccfg-dri cfg1))))
+                 (let* ((mo (enccfg-max-out cfg1)) (bidxs (fdct/jenc-split-ranges 0 nk nk 0 nil))
+                        (segs (pmap-vec (lambda ((rg (pair i64 i64))) -> u8-vec
+                                          (let ((k (car rg)))
+                                            (if (fx>= k (cdr rg)) (u8-vec-make 0 0)
+                                              (emit-dri-band-u8 (car (vec-ref strips k)) (fx/ (car (vec-ref ranges k)) unit) (fx= (cdr (vec-ref ranges k)) mrows) mo htab hu8))))
+                                        (fdct/jenc-pad-ranges bidxs)))
+                        ((hdr !u8-vec) (init-jpeg-out! cfg1 dc0 ac0 dc1 ac1 2048 2048 (enccfg-dri cfg1))))
+                   (fdct/jenc-join-dri-segs hdr (fx- (u8-vec-u32-at hdr 0) 64) segs nk mo))))))))))
+
+  ;; Parallel Pass-2 entropy emitter for one R5 u8-vec strip starting at bit offset rem (0..7) -> [64B hdr | bytes].
+  (def- emit-u8-band-seg ((tb u8-vec) (patches i64-vec) (base i64) (rem i64) (max-out i64)
+                          (htab i32-vec) (hu8 u8-vec)) -> u8-vec
+    (let* ((end-tok (fxshr (u8-vec-u32-at tb 0) 2))
+           (c0 (fx+ 4096 (fx- end-tok 1040))) (cap (if (fx> c0 524288) 524288 c0))
+           ((o0 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-make (fx+ 64 cap) 0) 0 64) 4 (fx+ 64 cap)))
+           ((o1 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 o0 8 (fx+ 64 max-out)) 20 rem)))
+      (fdct/jenc-trim-u8 (freeze-u8-enc (emit-u8-patched! tb end-tok patches base 0 1040 htab hu8 o1)) 0)))
+
+  ;; Hard-capped Pass-1 R5 strip tokenizer for parallel waves (sets err=3 when exceeding cap-lim; never alters scalar).
+  (def- encode-opt-rows-r5-par! ((cfg EncCfg) (my i64) (mrows i64) (mode i64) (etab u8-vec)
+                                 (tok-lim i64) (cap-lim i64) (strip !u8-vec) (tb !u8-vec)) -> !u8-vec
+    (if (or (fx>= my mrows) (not (fx= (u8-vec-u32-at tb 24) 0))) tb
+      (let* ((mc (enccfg-mcu-cols cfg)) (pw (enccfg-pad-w cfg)) (im (enccfg-im cfg))
+             (sh (if (fx= mode 4) 3 4)) (y0 (fxshl my sh)) (stride (if (fx= mode 4) pw (enccfg-row-b cfg)))
+             (zc (and (fx= (img/image-chunk-rows im) 0) (fx= (enccfg-w cfg) pw) (fx<= (fx+ y0 (fxshl 1 sh)) (enccfg-h cfg))))
+             (need (fx+ 1600 (fx* mc (if (fx= mode 5) 1600 280)))) (pos (u8-vec-u32-at tb 0)))
+        (cond
+          ((fx> pos tok-lim) (u8-vec-set-u32 tb 24 1))
+          ((fx> (fx+ pos need) cap-lim) (u8-vec-set-u32 tb 24 3))
+          ((and (not zc) (not (or (fx= mode 4) (fx< (fx+ y0 8) (enccfg-h cfg)))))
+           (let* ((cfg1 (ensure-cat-lut cfg))
+                  ((s1 !u8-vec) (prep-strip-any! cfg1 mode y0 (if (fx= (u8-vec-len strip) 0) (fdct/make-strip-buf (enccfg-sub cfg1) pw) strip)))
+                  ((tb1 !u8-vec) (encode-opt-row-fallback! cfg1 s1 my cap-lim tb)))
+             (encode-opt-rows-r5-par! cfg1 (fx+ my 1) mrows mode etab tok-lim cap-lim s1 tb1)))
+          (t (let* (((s1 !u8-vec) (if zc strip (prep-strip-any! cfg mode y0 (if (fx= (u8-vec-len strip) 0) (fdct/make-strip-buf (enccfg-sub cfg) pw) strip))))
+                    ((tb1 !u8-vec) (grow-tok-u8! tb need cap-lim)))
+               (if (not (fx= (u8-vec-u32-at tb1 24) 0)) tb1
+                 (let* (((tb2 !u8-vec) (if zc (call-r5-enc-rows (if (fx= mode 4) 4 15) tb1 stride (img/image-bytes im) (fx* y0 stride) etab 0 mc)
+                                         (call-r5-enc-rows mode tb1 pw s1 0 etab 0 mc))))
+                   (cond
+                     ((not (fx= (u8-vec-u32-at tb2 24) 0)) tb2)
+                     ((fx= (u8-vec-u32-at tb2 56) mc) (encode-opt-rows-r5-par! cfg (fx+ my 1) mrows mode etab tok-lim cap-lim s1 tb2))
+                     (t (u8-vec-set-u32 tb2 24 3)))))))))))
+
+  ;; Runs parallel R5 Pass-1 tokenization for MCU rows [wy0..wy1) bounded to per-cap bytes per strip (trimmed to active/max-pos bytes).
+  (def- r5-wave-strips ((cfg EncCfg) (mode i64) (etab u8-vec) (wy0 i64) (wy1 i64) (nc i64) (per-cap i64) (tok-lim i64) (trim-lim i64)) -> (vec u8-vec)
+    (let ((mc (enccfg-mcu-cols cfg)))
+      (pmap-vec (lambda ((rg (pair i64 i64))) -> u8-vec
+                  (let ((y0 (car rg)) (y1 (cdr rg)))
+                    (if (fx>= y0 y1) (u8-vec-make 0 0)
+                      (let* ((e0 (fx+ 4160 (fx* (fx* mc (fx- y1 y0)) (if (fx= mode 5) 384 96))))
+                             (ic (if (fx< e0 16384) 16384 (if (fx> e0 per-cap) per-cap e0)))
+                             ((tb0 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-make ic 0) 0 4160) 4 ic))
+                             ((tb1 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set-u32 tb0 28 2048) 32 2048) 36 2048)))
+                        (fdct/jenc-trim-u8 (freeze-u8-enc (encode-opt-rows-r5-par! cfg y0 y1 mode etab tok-lim per-cap (u8-vec-make 0 0) tb1)) trim-lim)))))
+                (fdct/jenc-pad-ranges (fdct/jenc-split-ranges wy0 wy1 nc 0 nil)))))
+
+  ;; Wave-bounded Pass-1 histogram loop for high-entropy opt Huffman (returns only 5.7 KiB/worker via trim-lim=5760).
+  (def- r5-hist-waves ((cfg EncCfg) (mode i64) (etab u8-vec) (wy0 i64) (mrows i64) (wrows i64) (nc i64)
+                       (per-cap i64) (tok-lim i64) (dc0 i64) (dc1 i64) (dc2 i64) (ghist !i64-vec)) -> i64-vec
+    (if (fx>= wy0 mrows) ghist
+      (let* ((wy1 (let ((t1 (fx+ wy0 wrows))) (if (fx< t1 mrows) t1 mrows)))
+             (nk (if (fx< nc (fx- wy1 wy0)) nc (fx- wy1 wy0)))
+             (wh (with-arena (car (fdct/jenc-stitch-u8-strips (r5-wave-strips cfg mode etab wy0 wy1 nk per-cap tok-lim 5760)
+                                                              nk (enccfg-sub cfg) t dc0 dc1 dc2))))
+             (err (i64-vec-ref wh 1024)))
+        (if (not (fx= err 0)) (i64-vec-set ghist 1024 err)
+          (r5-hist-waves cfg mode etab wy1 mrows wrows nc per-cap tok-lim
+                         (i64-vec-ref wh 1025) (i64-vec-ref wh 1026) (i64-vec-ref wh 1027) (fdct/jenc-merge-hist! wh ghist))))))
+
+  ;; Emits nk R5 u8-vec strips in parallel via pmap-vec using precomputed patches and starting bit offsets.
+  (def- emit-u8-segs-par ((strips (vec u8-vec)) (patches i64-vec) (sbits i64-vec) (nk i64) (max-out i64) (htab i32-vec) (hu8 u8-vec)) -> (vec u8-vec)
+    (pmap-vec (lambda ((rg (pair i64 i64))) -> u8-vec
+                (let ((k (car rg))) (if (fx>= k (cdr rg)) (u8-vec-make 0 0) (emit-u8-band-seg (vec-ref strips k) patches (fx* k 6) (i64-vec-ref sbits k) max-out htab hu8))))
+              (fdct/jenc-pad-ranges (fdct/jenc-split-ranges 0 nk nk 0 nil))))
+
+  ;; Resolves Huffman tables + emits either pre-tokenized strips (single wave) or multi-wave R5 pass.
+  (def- r5-emit-with-huff ((cfg EncCfg) (opt bool) (mode i64) (etab u8-vec) (mhist i64-vec) (strips (vec u8-vec)) (patches i64-vec) (nk i64) (nc i64) (wrows i64) (per-cap i64) (tok-lim i64)) -> (res/Result str str)
+    (match (if opt (build-opt-huff-4 cfg mhist 0 512 256 768) (resolve-std-huff cfg))
+      ((res/Err e) (je-err e))
+      ((res/Ok hts)
+       (let* ((dc0 (huffset-dc0 hts)) (ac0 (huffset-ac0 hts)) (dc1 (huffset-dc1 hts)) (ac1 (huffset-ac1 hts))
+              (htab (build-packed-htab dc0 ac0 dc1 ac1)) (hu8 (pack-htab-u8 htab)) (mo (enccfg-max-out cfg)))
+         (if (and opt (fx> (fx+ (est-opt-scan-bytes mhist htab 0 0) 4) mo)) (fdct/jenc-r5-err 1)
+           (let* (((hdr !u8-vec) (init-jpeg-out! cfg dc0 ac0 dc1 ac1 2048 2048 0)) (hlen (fx- (u8-vec-u32-at hdr 0) 64)))
+             (cond
+               ((fx> nk 0)
+                (let* ((sbits (fdct/jenc-strip-start-bits strips patches htab nk 0))
+                       (res (fdct/jenc-stitch-ent-segs hdr hlen (emit-u8-segs-par strips patches sbits nk mo htab hu8) sbits nk mo)))
+                  (if (fx= (car res) 0) (res/Ok (cdr res)) (fdct/jenc-r5-err (car res)))))
+               ((not (fx= (u8-vec-u32-at hdr 24) 0)) (fdct/jenc-r5-err 1))
+               (t
+                (let ((res (fdct/jenc-emit-waves
+                             (enccfg-sub cfg) htab 0 (enccfg-mcu-rows cfg) wrows nc 0 0 0 0 0 (fx- mo hlen) (bytes-from-tvec hdr 64 hlen) (strbuf-new 0)
+                             (lambda ((a i64) (b i64) (k i64)) -> (vec u8-vec) (r5-wave-strips cfg mode etab a b k per-cap tok-lim 0))
+                             (lambda ((st (vec u8-vec)) (pt i64-vec) (sb1 i64-vec) (k i64) (rm i64)) -> (vec u8-vec) (emit-u8-segs-par st pt sb1 k rm htab hu8)))))
+                  (if (fx= (car res) 0) (res/Ok (cdr res)) (fdct/jenc-r5-err (car res))))))))))))
+
+  ;; Runs single-wave (wrows==0, <= 16 MiB shared token cap) or multi-wave (wrows>0, <= 8 MiB/wave) R5 parallel encode.
+  (def- encode-r5-run ((cfg EncCfg) (opt bool) (mode i64) (etab u8-vec) (nc i64) (wrows i64)) -> (res/Result str str)
+    (let* ((mrows (enccfg-mcu-rows cfg)) (mc (enccfg-mcu-cols cfg)) (tok-lim (fx+ 4160 (fxshl (enccfg-max-out cfg) 5))))
+      (if (fx<= wrows 0)
+        (with-arena
+          (let* ((nk (if (fx< nc mrows) nc mrows)) (per-cap (let ((c (fx/ 16777216 nk))) (if (fx< c 65536) 65536 c)))
+                 (strips (r5-wave-strips cfg mode etab 0 mrows nk per-cap tok-lim 0)) (st (fdct/jenc-stitch-u8-strips strips nk (enccfg-sub cfg) opt 0 0 0)) (serr (i64-vec-ref (car st) 1024)))
+            (if (not (fx= serr 0)) (fdct/jenc-r5-err serr) (r5-emit-with-huff cfg opt mode etab (car st) strips (cdr st) nk nc 0 per-cap tok-lim))))
+        (let* ((need (fx+ 1600 (fx* mc (if (fx= mode 5) 1600 280)))) (pc0 (fx/ 8388608 nc)) (per-cap (if (fx< pc0 (fx+ need 65536)) (fx+ need 65536) pc0))
+               (mhist (if opt (r5-hist-waves cfg mode etab 0 mrows wrows nc per-cap tok-lim 0 0 0 (i64-vec-make 1025 0)) (i64-vec-make 1025 0))) (serr (i64-vec-ref mhist 1024)))
+          (if (not (fx= serr 0)) (fdct/jenc-r5-err serr) (r5-emit-with-huff cfg opt mode etab mhist (vec) (i64-vec-make 0 0) 0 nc wrows per-cap tok-lim))))))
+
+  ;; Parallel R5 flt=15 encoder (dri=0, Gray8/Y420) with strict arena-bounded waves. Returns (Err "") on bail.
+  (def- encode-r5-par ((cfg EncCfg) (opt bool) (nc i64)) -> (res/Result str str)
+    (let* ((mode (if (eq (enccfg-sub cfg) 'gray) 4 5)) (mrows (enccfg-mcu-rows cfg)) (mc (enccfg-mcu-cols cfg))
+           (etab (build-r5-enc-tab cfg (u8-vec-make 0 0))) (wr0 (fx/ 1572864 (fx* mc (if (fx= mode 5) 1536 280))))
+           (wcap (if (fx< wr0 4) 4 wr0)) (nc1 (if (and (fx> mrows wr0) (fx< wcap nc)) wcap nc)) (wrows (if (fx< wr0 nc1) nc1 wr0)))
+      (cond
+        ((not (r5-opt-hw-ok? etab)) (je-err ""))
+        ((fx<= mrows wrows) (encode-r5-run cfg opt mode etab nc 0))
+        (opt
+         (match (encode-r5-run cfg t mode etab nc 0) ((res/Ok bs) (res/Ok bs))
+           ((res/Err e0) (if (fx> (len e0) 0) (je-err e0) (encode-r5-run cfg t mode etab nc1 wrows)))))
+        (t (encode-r5-run cfg opt mode etab nc1 wrows)))))
+
+  ;; Parallel Baseline DCT JPEG encoder with explicit JpegEncOpts and thread count (100% bit-identical to jpeg-encode-opts).
+  (def jpeg-encode-opts-par ((im img/Image) (opts JpegEncOpts) (threads i64)) -> (res/Result str str)
+    (cond
+      ((or (fx< threads 1) (fx> threads 256)) (je-err "jpeg: threads out of range (1..256)"))
+      ((fx<= threads 1) (jpeg-encode-opts im opts))
+      (t (match (validate-cfg im opts)
+           ((res/Err e) (je-err e))
+           ((res/Ok cfg)
+            (let* ((opt (jpegencopts-optimize-huffman opts)) (sub (enccfg-sub cfg)) (mc (enccfg-mcu-cols cfg))
+                   (mrows (enccfg-mcu-rows cfg)) (tot (fx* mc mrows)) (dri (enccfg-dri cfg))
+                   (bpm (cond ((eq sub 'y420) 6) ((eq sub 'y444) 3) (t 1))) (wtb (fx* tot (fx+ (fx* bpm 256) 4)))
+                   (nc0 (if (fx> threads 16) 16 threads)) (nc (if (fx< nc0 mrows) nc0 mrows)) (w16 (fxand (enccfg-w cfg) 15))
+                   (r5-ok (and (fx= dri 0) (fx>= (enccfg-max-out cfg) 4096) (or (eq sub 'gray) (and (eq sub 'y420) (or (fx= w16 0) (fx> w16 8)))))))
+              (cond
+                ((fx> (fx+ (fxshr (fx* tot bpm) 2) 4) (enccfg-max-out cfg)) (fdct/jenc-r5-err 1))
+                ((or (fx< nc 2) (fx< tot 64) (and (not opt) (fx= dri 0) (fx<= threads 3))) (encode-opts-inner im opts))
+                ((and (fx> dri 0) (fx= (fxmod dri mc) 0) (fx<= tot 65536) (fx>= (enccfg-max-out cfg) 65536) (fx<= wtb 33554432))
+                 (let* ((unit (fx/ dri mc)) (rgs (fdct/jenc-split-aligned mrows unit nc)))
+                   (if (fx< (vec-len rgs) 2) (encode-opts-inner im opts) (encode-i32-bands-par (ensure-cat-lut cfg) opt rgs unit))))
+                (t (match (if r5-ok (encode-r5-par cfg opt nc) (je-err ""))
+                     ((res/Ok bs) (res/Ok bs))
+                     ((res/Err e0)
+                      (cond
+                        ((fx> (len e0) 0) (je-err e0))
+                        ((and (fx<= tot 65536) (fx>= (enccfg-max-out cfg) 65536) (fx<= wtb 33554432))
+                         (encode-i32-bands-par (ensure-cat-lut cfg) opt (fdct/jenc-split-ranges 0 mrows nc 0 nil) 0))
+                        (t (encode-opts-inner im opts)))))))))))))
+
+  ;; Parallel Baseline DCT JPEG encoder using quality (1..100), 'auto subsampling, and 2-pass optimal Huffman (bit-exact).
+  (def jpeg-encode-par ((im img/Image) (quality i64) (threads i64)) -> (res/Result str str) (jpeg-encode-opts-par im (make-jpegencopts quality 'auto t 0 67108864) threads))
+
+  ;; Parallel Baseline DCT JPEG encoder using quality (1..100), 'auto subsampling, and 1-pass Annex K Huffman (bit-exact).
+  (def jpeg-encode-fast-par ((im img/Image) (quality i64) (threads i64)) -> (res/Result str str) (jpeg-encode-opts-par im (make-jpegencopts quality 'auto nil 0 67108864) threads))
+
+  ;; Builds working-set estimate vector (4 * w * h * ch bytes) for wave-bounded JPEG batch encoding.
+  (def- jenc-est-vec ((imgs (vec img/Image)) (i i64) (n i64) (dst !i64-vec)) -> i64-vec
+    (if (fx>= i n) dst
+      (let* ((im (vec-ref imgs i)) (w (img/image-width im)) (h (img/image-height im)) (ch (img/image-channels im))
+             (e (if (or (fx<= w 0) (fx<= h 0) (fx<= ch 0) (fx> w 65535) (fx> h 65535)) 4096
+                  (let ((b (fxshl (fx* (fx* w h) ch) 2))) (if (fx> b 4096) b 4096)))))
+        (jenc-est-vec imgs (fx+ i 1) n (i64-vec-set dst i e)))))
+
+  ;; Parallel wave-bounded batch JPEG encoder with explicit JpegEncOpts (bit-exact, exact first-error order).
+  (def jpeg-encode-batch-opts-par ((images (vec img/Image)) (opts JpegEncOpts) (threads i64)) -> (res/Result (vec str) str)
+    (let* ((n (vec-len images)) (est (if (or (fx<= threads 1) (fx= n 0)) (i64-vec-make n 0) (jenc-est-vec images 0 n (i64-vec-make n 0)))))
+      (fdct/jenc-batch-waves images est threads
+        (lambda ((im img/Image)) -> (res/Result str str) (jpeg-encode-opts im opts))
+        (lambda ((im img/Image) (t1 i64)) -> (res/Result str str) (jpeg-encode-opts-par im opts t1)))))
+
+  ;; Parallel wave-bounded batch JPEG encoder using quality (1..100) and 2-pass optimal Huffman.
+  (def jpeg-encode-batch-par ((images (vec img/Image)) (quality i64) (threads i64)) -> (res/Result (vec str) str) (jpeg-encode-batch-opts-par images (make-jpegencopts quality 'auto t 0 67108864) threads))
+
+  ;; Parallel wave-bounded batch JPEG encoder using quality (1..100) and 1-pass Annex K Huffman.
+  (def jpeg-encode-fast-batch-par ((images (vec img/Image)) (quality i64) (threads i64)) -> (res/Result (vec str) str) (jpeg-encode-batch-opts-par images (make-jpegencopts quality 'auto nil 0 67108864) threads)))

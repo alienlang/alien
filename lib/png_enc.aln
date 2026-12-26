@@ -2,7 +2,7 @@
 ;;; Internal shard imported by png; compiles with --caps none --strict-types.
 
 (module png_enc
-  (export png-encode-raw png-encode-adaptive-raw)
+  (export png-encode-raw png-encode-adaptive-raw png-encode-raw-par)
 
   (import result :as res)
   (import deflate_enc :as denc)
@@ -423,4 +423,195 @@
         ((res/Err e) (err-r e))
         ((res/Ok pr)
          (if (fx< (car pr) 0) (res/Ok (cdr pr))
-           (wrap-png-idat w h depth (car pr) (zlib-compress-png (cdr pr) lv (not (fx= fmode 0))))))))))
+           (wrap-png-idat w h depth (car pr) (zlib-compress-png (cdr pr) lv (not (fx= fmode 0)))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Parallel row-strip PNG encoder (pmap-vec, bit-exact with png-encode-raw)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Freezes affine !u8-vec into immutable u8-vec for pmap-vec strip handoff.
+  (def- freeze-u8-png ((v !u8-vec)) -> u8-vec v)
+
+  ;; Emits one filtered row into a local strip !u8-vec at relative row index (y - y0).
+  (def- emit-strip-row! ((out !u8-vec) (ry i64) (rb i64) (ft i64) (src &u8-vec) (soff i64)) -> !u8-vec
+    (let ((op (fx* ry (fx+ rb 1))))
+      (u8-vec-copy (u8-vec-set out op ft) (fx+ op 1) src soff rb)))
+
+  ;; Self-tail-recursive adaptive filter for row strip [y0..y1) into local !u8-vec out (bit-exact with filter-adaptive-rows).
+  (def- filter-adaptive-strip! ((out !u8-vec) (bytes u8-vec) (chunks (vec u8-vec)) (crows i64) (rb i64)
+                                (bpp i64) (bb !u8-vec) (cb !u8-vec) (sc !u8-vec) (c128 u8-vec)
+                                (y0 i64) (y i64) (y1 i64) (step i64) (bft i64) (bc i64)) -> u8-vec
+    (if (fx>= y y1)
+      (freeze-u8-png out)
+      (let* ((cur (row-buf bytes chunks crows y)) (coff (row-off crows rb y)) (hp (fx> y 0))
+             (ry (fx- y y0)) (simd? (fx<= rb 65536)) (rb128 (fxshl rb 7)))
+        (cond
+          ((fx= step 0)
+           (let* (((sc0 !u8-vec) (if simd? (fill-abs-cost sc c128 cur coff rb) sc))
+                  (c0 (if simd? (fx- rb128 (u8-vec-sum sc0)) (score-abs-scalar cur coff (fx+ coff rb) 0))))
+             (if (fx= c0 0)
+               (filter-adaptive-strip! (emit-strip-row! out ry rb 0 cur coff)
+                                       bytes chunks crows rb bpp bb cb sc0 c128 y0 (fx+ y 1) y1 0 0 0)
+               (filter-adaptive-strip! out bytes chunks crows rb bpp bb cb sc0 c128 y0 y y1 1 0 c0))))
+          (t
+           (let* ((prev (if hp (row-buf bytes chunks crows (fx- y 1)) cur))
+                  (poff (if hp (row-off crows rb (fx- y 1)) coff))
+                  ((cb1 !u8-vec)
+                   (cond
+                     ((fx= step 1) (fill-sub cb cur coff rb bpp))
+                     ((fx= step 2) (fill-up cb cur coff prev poff rb))
+                     ((fx= step 3) (fill-avg cb cur coff prev poff hp rb bpp))
+                     (t (fill-paeth cb cur coff prev poff rb bpp (fx= crows 0)))))
+                  ((sc1 !u8-vec) (if simd? (fill-abs-cost sc c128 cb1 0 rb) sc))
+                  (c1 (if simd? (fx- rb128 (u8-vec-sum sc1)) (score-abs-scalar cb1 0 rb 0)))
+                  (done? (or (fx= step 4) (and (fx= step 3) (not hp))))
+                  (nxt (if (and (fx= step 1) (not hp)) 3 (fx+ step 1))))
+             (cond
+               ((or (fx= c1 0) (and done? (fx< c1 bc)))
+                (filter-adaptive-strip! (emit-strip-row! out ry rb step cb1 0)
+                                        bytes chunks crows rb bpp cb1 bb sc1 c128 y0 (fx+ y 1) y1 0 0 0))
+               (done?
+                (let (((o1 !u8-vec) (if (fx= bft 0) (emit-strip-row! out ry rb 0 cur coff) (emit-strip-row! out ry rb bft bb 0))))
+                  (filter-adaptive-strip! o1 bytes chunks crows rb bpp bb cb1 sc1 c128 y0 (fx+ y 1) y1 0 0 0)))
+               ((fx< c1 bc) (filter-adaptive-strip! out bytes chunks crows rb bpp cb1 bb sc1 c128 y0 y y1 nxt step c1))
+               (t (filter-adaptive-strip! out bytes chunks crows rb bpp bb cb1 sc1 c128 y0 y y1 nxt bft bc)))))))))
+
+  ;; Self-tail-recursive fixed-mode filter for row strip [y0..y1) into local !u8-vec out (bit-exact with filter-fixed-rows).
+  (def- filter-fixed-strip! ((out !u8-vec) (bytes u8-vec) (chunks (vec u8-vec)) (crows i64) (rb i64)
+                             (bpp i64) (fmode i64) (cb !u8-vec) (y0 i64) (y i64) (y1 i64)) -> u8-vec
+    (if (fx>= y y1)
+      (freeze-u8-png out)
+      (let* ((cur (row-buf bytes chunks crows y)) (coff (row-off crows rb y))
+             (hp (fx> y 0)) (ry (fx- y y0))
+             (prev (if hp (row-buf bytes chunks crows (fx- y 1)) cur))
+             (poff (if hp (row-off crows rb (fx- y 1)) coff)))
+        (if (or (fx= fmode 0) (and (fx= fmode 2) (not hp)))
+          (filter-fixed-strip! (emit-strip-row! out ry rb fmode cur coff)
+                               bytes chunks crows rb bpp fmode cb y0 (fx+ y 1) y1)
+          (let (((cb1 !u8-vec)
+                 (cond
+                   ((or (fx= fmode 1) (and (fx= fmode 4) (not hp))) (fill-sub cb cur coff rb bpp))
+                   ((fx= fmode 2) (fill-up cb cur coff prev poff rb))
+                   ((fx= fmode 3) (fill-avg cb cur coff prev poff hp rb bpp))
+                   (t (fill-paeth cb cur coff prev poff rb bpp (fx= crows 0))))))
+            (filter-fixed-strip! (emit-strip-row! out ry rb fmode cb1 0)
+                                 bytes chunks crows rb bpp fmode cb1 y0 (fx+ y 1) y1))))))
+
+  ;; Filters row strip [y0..y1) into a tight local u8-vec of (y1 - y0) * (rb + 1) bytes.
+  (def- filter-strip-u8 ((bytes u8-vec) (chunks (vec u8-vec)) (crows i64) (rb i64)
+                          (bpp i64) (fmode i64) (y0 i64) (y1 i64)) -> u8-vec
+    (let* ((tlen (if (fx<= rb 65536) rb 65536))
+           (blen (fx+ rb 1))
+           ((out !u8-vec) (u8-vec-make (fx* (fx- y1 y0) (fx+ rb 1)) 0)))
+      (if (fx< fmode 0)
+        (filter-adaptive-strip! out bytes chunks crows rb bpp
+                                (u8-vec-make blen 0) (u8-vec-make blen 0)
+                                (u8-vec-make tlen 0) (u8-vec-make tlen 128) y0 y0 y1 0 0 0)
+        (filter-fixed-strip! out bytes chunks crows rb bpp fmode
+                             (u8-vec-make (if (fx= fmode 0) 1 blen) 0) y0 y0 y1))))
+
+  ;; Splits [lo..hi) into nc balanced non-empty (y0 . y1) row ranges.
+  (def- png-split-rows ((lo i64) (hi i64) (nc i64) (ci i64) (acc (list (pair i64 i64)))) -> (vec (pair i64 i64))
+    (if (or (fx>= ci nc) (fx>= lo hi))
+      (apply vec (reverse acc))
+      (let* ((rem (fx- hi lo)) (left (fx- nc ci))
+             (step (fx/ (fx+ rem (fx- left 1)) left))
+             (ny (let ((t1 (fx+ lo step))) (if (fx< t1 hi) t1 hi))))
+        (png-split-rows ny hi nc (fx+ ci 1) (cons (cons lo ny) acc)))))
+
+  ;; Pads 2..3 active ranges to length 4 with (0 . 0) no-ops so rt_b_pmap_vec forks cleanly for T=2 and T=3.
+  (def- png-pad-ranges ((ranges (vec (pair i64 i64)))) -> (vec (pair i64 i64))
+    (let ((n (vec-len ranges)))
+      (cond
+        ((fx= n 2) (vec (vec-ref ranges 0) (vec-ref ranges 1) (cons 0 0) (cons 0 0)))
+        ((fx= n 3) (vec (vec-ref ranges 0) (vec-ref ranges 1) (vec-ref ranges 2) (cons 0 0)))
+        (t ranges))))
+
+  ;; Copies filtered strip u8-vecs into flat scanline !u8-vec or streams them directly into an L0 PNG !u8-vec.
+  (def- blit-png-strips! ((out !u8-vec) (ranges (vec (pair i64 i64))) (strips (vec u8-vec))
+                          (k i64) (nk i64) (raw-row i64) (l0? bool)) -> !u8-vec
+    (if (fx>= k nk)
+      out
+      (let* ((rg (vec-ref ranges k))
+             (y0 (car rg))
+             (y1 (cdr rg))
+             (st (vec-ref strips k))
+             (slen (u8-vec-len st)))
+        (cond
+          ((or (fx>= y0 y1) (fx= slen 0))
+           (blit-png-strips! out ranges strips (fx+ k 1) nk raw-row l0?))
+          (l0?
+           (let* ((m (fx- (u8-vec-len out) 24))
+                  (op (u8-vec-u32-at out m)) (bs (u8-vec-u32-at out (fx+ m 4)))
+                  (br (u8-vec-u32-at out (fx+ m 8))) (rm (u8-vec-u32-at out (fx+ m 12)))
+                  (ad (u8-vec-u32-at out (fx+ m 16)))
+                  ((o1 !u8-vec) (l0-push-span! out op bs br rm ad -1 st 0 slen)))
+             (blit-png-strips! o1 ranges strips (fx+ k 1) nk raw-row t)))
+          (t
+           (blit-png-strips! (u8-vec-copy out (fx* y0 raw-row) st 0 slen)
+                             ranges strips (fx+ k 1) nk raw-row nil))))))
+
+  ;; Executes wave-bounded parallel row-strip filtering (<= 16 MiB live parallel strips per wave).
+  (def- filter-rows-par-waves! ((out !u8-vec) (bytes u8-vec) (chunks (vec u8-vec)) (crows i64) (rb i64)
+                                (bpp i64) (fmode i64) (wy0 i64) (h i64) (wave-rows i64)
+                                (max-nc i64) (l0? bool)) -> str
+    (if (fx>= wy0 h)
+      (if l0? (finish-png-l0! out) (bytes-from-tvec out 0 (fx* h (fx+ rb 1))))
+      (let* ((wy1 (let ((t1 (fx+ wy0 wave-rows))) (if (fx< t1 h) t1 h)))
+             (wrows (fx- wy1 wy0))
+             (nc (if (fx< max-nc wrows) max-nc wrows))
+             (raw-row (fx+ rb 1)))
+        (if (fx< nc 2)
+          (let* ((st (filter-strip-u8 bytes chunks crows rb bpp fmode wy0 wy1))
+                 ((o1 !u8-vec) (blit-png-strips! out (vec (cons wy0 wy1)) (vec st) 0 1 raw-row l0?)))
+            (filter-rows-par-waves! o1 bytes chunks crows rb bpp fmode wy1 h wave-rows max-nc l0?))
+          (let* ((ranges (png-split-rows wy0 wy1 nc 0 nil))
+                 (nk (vec-len ranges))
+                 (strips (pmap-vec
+                           (lambda ((rg (pair i64 i64))) -> u8-vec
+                             (let ((y0 (car rg)) (y1 (cdr rg)))
+                               (if (fx>= y0 y1)
+                                 (u8-vec-make 0 0)
+                                 (filter-strip-u8 bytes chunks crows rb bpp fmode y0 y1))))
+                           (png-pad-ranges ranges)))
+                 ((o1 !u8-vec) (blit-png-strips! out ranges strips 0 nk raw-row l0?)))
+            (filter-rows-par-waves! o1 bytes chunks crows rb bpp fmode wy1 h wave-rows max-nc l0?))))))
+
+  ;; Parallel row-strip PNG encoder (100% bit-identical to png-encode-raw, wave-bounded <= 16 MiB extra RSS).
+  (def png-encode-raw-par ((w i64) (h i64) (ch i64) (depth i64) (cs sym) (bytes u8-vec) (chunks (vec u8-vec))
+                           (crows i64) (level i64) (filter-mode sym) (threads i64)) -> (res/Result str str)
+    (if (or (fx< threads 1) (fx> threads 256))
+      (err-r "png: threads out of range (1..256)")
+      (let* ((fmode (parse-filter-mode filter-mode)) (lv (denc/norm-level level))
+             (ct (cs-to-png-ct cs))
+             (want-ch (if (fx< ct 0) -1 (fx+ 1 (fx+ (fxand ct 2) (fxshr ct 2))))))
+        (cond
+          ((fx< ct 0) (err-r "png: encoder supports gray, gray-alpha, rgb, and rgba only"))
+          ((not (fx= ch want-ch)) (err-r "png: channel count does not match colorspace"))
+          ((not (or (fx= depth 8) (fx= depth 16))) (err-r "png: encoder supports depth 8 or 16 only"))
+          ((fx< fmode -1) (err-r "png: invalid filter mode (expected 'adaptive, 'none, 'sub, 'up, 'avg, or 'paeth)"))
+          ((or (fx<= w 0) (fx<= h 0) (fx> w 2147483647) (fx> h 2147483647))
+           (err-r "png: invalid dimensions for PNG encoding"))
+          (t
+           (let* ((bpp (fx* ch (fxshr depth 3))) (rb (fx* w bpp)) (raw-row (fx+ 1 rb)))
+             (cond
+               ((fx> h (fx/ 67084288 raw-row)) (err-r "png: filtered image exceeds 64 MiB encoder buffer limit"))
+               ((not (valid-backing? bytes chunks crows rb h)) (err-r "png: pixel buffer shorter than image dimensions"))
+               ((or (fx<= threads 1) (fx= fmode 0) (fx< h 2) (fx< (fx* h rb) 32768))
+                (png-encode-raw w h ch depth cs bytes chunks crows level filter-mode))
+               (t
+                (let* ((max-nc (if (fx> threads 16) 16 threads))
+                       (wr0 (fx/ 16777216 raw-row))
+                       (wave-rows (if (fx< wr0 1) 1 wr0)))
+                  (if (fx= lv 0)
+                    (let* ((raw-len (fx* h raw-row))
+                           (nblk (fx/ (fx+ raw-len 65534) 65535))
+                           (zlen (fx+ 6 (fx+ raw-len (fx* nblk 5))))
+                           (total (fx+ 57 zlen)))
+                      (if (fx> total 67108864)
+                        (err-r "png: encoded PNG exceeds 64 MiB string limit")
+                        (res/Ok (filter-rows-par-waves! (init-png-l0-buf! w h depth ct raw-len zlen total)
+                                                        bytes chunks crows rb bpp fmode 0 h wave-rows max-nc t))))
+                    (let ((raw (filter-rows-par-waves! (u8-vec-make (fx* h raw-row) 0)
+                                                       bytes chunks crows rb bpp fmode 0 h wave-rows max-nc nil)))
+                      (wrap-png-idat w h depth ct (zlib-compress-png raw lv (not (fx= fmode 0))))))))))))))))

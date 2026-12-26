@@ -11,7 +11,9 @@
           decode-420-scaled-r5-direct decode-444-scaled-r5-direct
           prog-idct-r5-hw-ok? prog-ac-r5-scan prog-dc-r5-scan prog-dc-scatter-r5!
           prog-render-420-r5 prog-render-420-r5-i32 prog-render-420-r5-into! prog-render-420-scaled-r5
-          prog-budget-end prog-skip-ac prog-skip-ac-count prog-scatter-dc! prog-copy-dc! prog-render-dc8 prog-dc8-memory-ok?)
+          prog-budget-end prog-skip-ac prog-skip-ac-count prog-scatter-dc! prog-copy-dc! prog-render-dc8 prog-dc8-memory-ok?
+          decode-420-r5-dri-par
+          jdec-pad-ranges jdec-wave-end jdec-bal-ranges jdec-peek-work-bytes jdec-batch-waves)
 
   (import result :as res)
   (import image_ops :as ops)
@@ -1302,4 +1304,339 @@
               (not (prog-plane-safe-i32? c1 qt1 0 n1))
               (not (prog-plane-safe-i32? c2 qt2 0 n1)))
         (u8-vec-make 0 0)
-        (prog-render-420-r5-core! (u8-vec-make (fx* (fx* w h) 3) 0) w h c0 c1 c2 qt0 qt1 qt2 bw0 bh0 bw1 bh1)))))
+        (prog-render-420-r5-core! (u8-vec-make (fx* (fx* w h) 3) 0) w h c0 c1 c2 qt0 qt1 qt2 bw0 bh0 bw1 bh1))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Parallel JPEG band decoder (DRI 4:2:0) & batch wave helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Splits [lo..hi) into up to nc balanced non-empty (a . b) ranges.
+  (def- jdec-split-ranges ((lo i64) (hi i64) (nc i64) (ci i64) (acc (list (pair i64 i64)))) -> (vec (pair i64 i64))
+    (if (or (fx>= ci nc) (fx>= lo hi))
+      (apply vec (reverse acc))
+      (let* ((rem (fx- hi lo)) (left (fx- nc ci))
+             (step (fx/ (fx+ rem (fx- left 1)) left))
+             (ny (let ((t1 (fx+ lo step))) (if (fx< t1 hi) t1 hi))))
+        (jdec-split-ranges ny hi nc (fx+ ci 1) (cons (cons lo ny) acc)))))
+
+  ;; Pads 2..3 ranges to 4 with (0 . 0) no-ops so rt_b_pmap_vec forks cleanly for T=2 and T=3.
+  (def jdec-pad-ranges ((ranges (vec (pair i64 i64)))) -> (vec (pair i64 i64))
+    (let ((n (vec-len ranges)))
+      (cond
+        ((fx= n 2) (vec (vec-ref ranges 0) (vec-ref ranges 1) (cons 0 0) (cons 0 0)))
+        ((fx= n 3) (vec (vec-ref ranges 0) (vec-ref ranges 1) (vec-ref ranges 2) (cons 0 0)))
+        (t ranges))))
+
+  ;; Finds wave end index and exact cumulative weight keeping working-set bytes <= cap.
+  (def jdec-wave-end ((est i64-vec) (idx i64) (n i64) (j i64) (acc i64) (cap i64)) -> (pair i64 i64)
+    (if (fx>= j n) (cons j acc)
+      (let ((e (i64-vec-ref est j)))
+        (if (and (fx> j idx) (fx> (fx+ acc e) cap)) (cons j acc)
+          (jdec-wave-end est idx n (fx+ j 1) (fx+ acc e) cap)))))
+
+  ;; Advances one balanced range boundary toward target weight.
+  (def- jdec-bal-step ((est i64-vec) (lo i64) (hi i64) (max-end i64) (nc i64) (ci i64)
+                       (rem i64) (target i64) (j i64) (cur i64)
+                       (acc (list (pair i64 i64)))) -> (vec (pair i64 i64))
+    (if (or (fx>= j max-end) (fx>= cur target))
+      (jdec-bal-ranges est j hi nc (fx+ ci 1) (fx- rem cur) (cons (cons lo j) acc))
+      (jdec-bal-step est lo hi max-end nc ci rem target (fx+ j 1) (fx+ cur (i64-vec-ref est j)) acc)))
+
+  ;; Splits [lo..hi) into up to nc work-balanced non-empty index ranges.
+  (def jdec-bal-ranges ((est i64-vec) (lo i64) (hi i64) (nc i64) (ci i64) (rem i64)
+                        (acc (list (pair i64 i64)))) -> (vec (pair i64 i64))
+    (cond
+      ((or (fx>= ci nc) (fx>= lo hi)) (apply vec (reverse acc)))
+      ((fx= (fx+ ci 1) nc) (apply vec (reverse (cons (cons lo hi) acc))))
+      (t
+       (let* ((left (fx- nc ci)) (max-end (fx- hi (fx- left 1))) (target (fx/ rem left)))
+         (jdec-bal-step est lo hi max-end nc ci rem target (fx+ lo 1) (i64-vec-ref est lo) acc)))))
+
+  ;; Zero-alloc bounded SOF marker peek estimating decoded working-set bytes for wave RSS bounding.
+  (def- peek-sof-loop ((data str) (n i64) (pos i64) (steps i64) (mw i64) (mh i64) (mp i64) (mb i64) (min-b i64)) -> i64
+    (cond
+      ((or (fx>= steps 64) (fx>= (fx+ pos 2) n)) min-b)
+      ((not (fx= (byte data pos) 255)) min-b)
+      (t
+       (let ((mk (byte data (fx+ pos 1))))
+         (cond
+           ((fx= mk 255) (peek-sof-loop data n (fx+ pos 1) (fx+ steps 1) mw mh mp mb min-b))
+           ((or (fx= mk 216) (fx= mk 1) (and (fx>= mk 208) (fx<= mk 215)))
+            (peek-sof-loop data n (fx+ pos 2) (fx+ steps 1) mw mh mp mb min-b))
+           ((or (fx= mk 217) (fx= mk 218) (fx= mk 0) (fx>= (fx+ pos 4) n)) min-b)
+           (t
+            (let* ((slen (fxor (fxshl (byte data (fx+ pos 2)) 8) (byte data (fx+ pos 3))))
+                   (nxt (fx+ (fx+ pos 2) slen)))
+              (cond
+                ((or (fx< slen 2) (fx> nxt n)) min-b)
+                ((or (fx= mk 192) (fx= mk 193) (fx= mk 194))
+                 (if (fx< slen 8)
+                   min-b
+                   (let ((h (fxor (fxshl (byte data (fx+ pos 5)) 8) (byte data (fx+ pos 6))))
+                         (w (fxor (fxshl (byte data (fx+ pos 7)) 8) (byte data (fx+ pos 8))))
+                         (nf (byte data (fx+ pos 9))))
+                     (if (or (fx<= w 0) (fx<= h 0) (fx> w mw) (fx> h mh) (fx< nf 1) (fx> nf 4) (fx> w (fx/ mp h)))
+                       min-b
+                       (let* ((mult (if (fx= mk 194) 6 2))
+                              (est (fx* (fx* w h) (fx* nf mult)))
+                              (c1 (if (fx> est mb) mb est)))
+                         (if (fx> c1 min-b) c1 min-b))))))
+                (t (peek-sof-loop data n nxt (fx+ steps 1) mw mh mp mb min-b))))))))))
+
+  ;; Estimates decoded JPEG working-set bytes via zero-alloc SOF peek (bounded to 64 markers).
+  (def jdec-peek-work-bytes ((data str) (mw i64) (mh i64) (mp i64) (mb i64)) -> i64
+    (let* ((n (len data))
+           (min-b (if (fx> (fxshl n 1) 4096) (fxshl n 1) 4096)))
+      (if (or (fx< n 4) (not (fx= (byte data 0) 255)) (not (fx= (byte data 1) 216)))
+        min-b
+        (peek-sof-loop data n 2 0 mw mh mp mb min-b))))
+
+  ;; SIMD pre-scans all nseg restart segment start offsets seg[0..nseg) for row-aligned DRI. Returns empty i64-vec on mismatch.
+  (def- scan-rst-starts ((data str) (end i64) (s i64) (nseg i64) (p i64) (dst !i64-vec)) -> i64-vec
+    (if (fx>= s nseg)
+      dst
+      (let ((p1 (find-rst-r5 data p end (fx+ 208 (fxand (fx- s 1) 7)) -1)))
+        (if (or (fx<= p1 p) (fx>= p1 end))
+          (i64-vec-make 0 0)
+          (scan-rst-starts data end (fx+ s 1) nseg p1 (i64-vec-set dst s p1))))))
+
+  ;; Copies row 0 of Y and row 0 of Cb/Cr from cur-s into dst[off .. off + pw + 2*cw) (top band seam).
+  (def- save-420-top-seam! ((dst !u8-vec) (off i64) (cur-s &u8-vec) (pw i64) (cw i64)) -> !u8-vec
+    (let* ((cb-base (fxshl pw 4)) (cr-base (fx+ cb-base (fxshl cw 3)))
+           ((d1 !u8-vec) (u8-vec-copy dst off cur-s 0 pw))
+           ((d2 !u8-vec) (u8-vec-copy d1 (fx+ off pw) cur-s cb-base cw)))
+      (u8-vec-copy d2 (fx+ (fx+ off pw) cw) cur-s cr-base cw)))
+
+  ;; Copies row 15 of Y and row 7 of Cb/Cr from cur-s into dst[off .. off + pw + 2*cw) (bottom band seam).
+  (def- save-420-bot-seam! ((dst !u8-vec) (off i64) (cur-s &u8-vec) (pw i64) (cw i64)) -> !u8-vec
+    (let* ((cb-base (fxshl pw 4)) (cr-base (fx+ cb-base (fxshl cw 3)))
+           ((d1 !u8-vec) (u8-vec-copy dst off cur-s (fx* 15 pw) pw))
+           ((d2 !u8-vec) (u8-vec-copy d1 (fx+ off pw) cur-s (fx+ cb-base (fx* 7 cw)) cw)))
+      (u8-vec-copy d2 (fx+ (fx+ off pw) cw) cur-s (fx+ cr-base (fx* 7 cw)) cw)))
+
+  ;; Renders one MCU row my inside band [my0..my1) into tight local band buffer dst (row offset my-my0), saving boundary seams.
+  (def- render-420-band-step! ((dst !u8-vec) (bpx i64) (seam-len i64) (w i64) (h i64) (pw i64) (cw i64)
+                               (mrows i64) (my0 i64) (my i64) (my1 i64)
+                               (prev-seam &u8-vec) (s6 &u8-vec) (cp1 &u8-vec) (cp2 &u8-vec)) -> !u8-vec
+    (let* ((ly (fxshl (fx- my my0) 4))
+           (rem-y (fx- h (fxshl my 4)))
+           (rend (if (fx< (fx+ my 1) mrows) (imin 15 rem-y) (imin 16 rem-y)))
+           ((d0 !u8-vec) (if (and (fx= my my0) (fx> my0 0)) (save-420-top-seam! dst bpx s6 pw cw) dst))
+           ((d1 !u8-vec)
+            (if (fx> my my0)
+              (let (((da !u8-vec) (apply-flt10-row! d0 (fx- ly 1) w prev-seam 0 cp1)))
+                (if (fx> rend 1)
+                  (apply-flt10-strip! (apply-flt10-row! da ly w s6 0 cp2) (fx+ ly 1) w s6 1 rend 0 pw prev-seam cw)
+                  (apply-flt10-strip! da ly w s6 0 rend 1 pw prev-seam cw)))
+              (let ((rstart (if (fx> my0 0) 1 0)))
+                (if (fx< rstart rend)
+                  (apply-flt10-strip! d0 rstart w s6 rstart rend 0 pw prev-seam cw)
+                  d0)))))
+      (if (and (fx= (fx+ my 1) my1) (fx< my1 mrows))
+        (save-420-bot-seam! d1 (fx+ bpx seam-len) s6 pw cw)
+        d1)))
+
+  ;; Decodes DRI 4:2:0 band [my0..my1) via R5 flt=16+10 into tight flat u8-vec [pixels | top-seam | bot-seam | status(8) | eoi(8)].
+  (def- jdec-420-r5-band-loop ((cfg JdecR5Cfg) (my0 i64) (my i64) (my1 i64) (unit i64) (ridx i64)
+                               (exp-next i64) (bpx i64) (seam-len i64)
+                               (prev-seam !u8-vec) (cur-s !u8-vec) (cpack1 !u8-vec) (cpack2 !u8-vec)
+                               (dst !u8-vec)) -> u8-vec
+    (let ((st-off (jdecr5cfg-st-off cfg)) (mrows (jdecr5cfg-mrows cfg)))
+      (if (fx>= my my1)
+        (if (fx< my1 mrows)
+          (let ((p-next (find-rst-r5 (jdecr5cfg-data cfg) (get-s64-le cur-s st-off)
+                                     (jdecr5cfg-end cfg) (fx+ 208 ridx) -1)))
+            (ops/freeze-u8-local
+              (put-s64-le! dst (fx+ bpx (fxshl seam-len 1)) (if (fx= p-next exp-next) 0 1))))
+          (let* ((pos (get-s64-le cur-s st-off)) (bc (get-s64-le cur-s (fx+ st-off 16)))
+                 (p-back (fx- pos (fxshr bc 3)))
+                 (eoi-c (check-eoi-cost (jdecr5cfg-data cfg) (jdecr5cfg-end cfg) p-back pos))
+                 (meta (fx+ bpx (fxshl seam-len 1))))
+            (ops/freeze-u8-local
+              (if (fx>= eoi-c 2)
+                (put-s64-le! (put-s64-le! dst meta 0) (fx+ meta 8) (fx+ p-back eoi-c))
+                (put-s64-le! dst meta 1)))))
+        (let* ((pw (jdecr5cfg-pw cfg)) (cw (jdecr5cfg-cw cfg)) (mc (jdecr5cfg-mc cfg))
+               (w (jdecr5cfg-w cfg)) (h (jdecr5cfg-h cfg)) (cw-img (fxshr (fx+ w 1) 1))
+               ((s6 !u8-vec) (u8-vec-png-unfilter-row 16 0 cur-s pw (jdecr5cfg-data cfg)
+                                                      (jdecr5cfg-end cfg) (jdecr5cfg-tab cfg) st-off mc))
+               (done (get-s64-le s6 (fx+ st-off 48))) (stat (get-s64-le s6 (fx+ st-off 56))))
+          (if (or (not (fx= done mc)) (not (fx= stat 0)))
+            (ops/freeze-u8-local (put-s64-le! dst (fx+ bpx (fxshl seam-len 1)) 1))
+            (let* (((cp1 !u8-vec) (if (fx> my my0) (pack-seam-cpack! cpack1 pw cw cw-img prev-seam s6) cpack1))
+                   ((cp2 !u8-vec) (if (fx> my my0) (pack-cur0-cpack! cpack2 pw cw cw-img prev-seam s6) cpack2))
+                   ((d1 !u8-vec) (render-420-band-step! dst bpx seam-len w h pw cw mrows my0 my my1 prev-seam s6 cp1 cp2))
+                   (nmy (fx+ my 1))
+                   ((ps1 !u8-vec) (if (fx< nmy my1) (save-420-seam! prev-seam s6 pw cw) prev-seam))
+                   (do-rst (and (fx< nmy my1) (fx= (fxmod nmy unit) 0))))
+              (if do-rst
+                (let ((p-next (find-rst-r5 (jdecr5cfg-data cfg) (get-s64-le s6 st-off)
+                                           (jdecr5cfg-end cfg) (fx+ 208 ridx) -1)))
+                  (if (fx< p-next 0)
+                    (ops/freeze-u8-local (put-s64-le! d1 (fx+ bpx (fxshl seam-len 1)) 1))
+                    (let (((r1 !u8-vec) (put-s64-le! (u8-vec-fill s6 (fx+ st-off 8) 40 0) st-off p-next)))
+                      (jdec-420-r5-band-loop cfg my0 nmy my1 unit (fxand (fx+ ridx 1) 7)
+                                             exp-next bpx seam-len ps1 r1 cp1 cp2 d1))))
+                (jdec-420-r5-band-loop cfg my0 nmy my1 unit ridx exp-next bpx seam-len ps1 s6 cp1 cp2 d1))))))))
+
+  ;; Copies nk decoded 4:2:0 band u8-vecs into dst and renders the 2*(nk-1) exact fancy-upsampled boundary seam rows.
+  (def- stitch-420-bands! ((dst !u8-vec) (bands (vec u8-vec)) (brgs (vec (pair i64 i64)))
+                           (k i64) (nk i64) (w i64) (h i64) (pw i64) (cw i64)
+                           (seam-len i64) (cpack !u8-vec)) -> !u8-vec
+    (if (fx>= k nk)
+      dst
+      (let* ((rg (vec-ref brgs k)) (my0 (car rg)) (my1 (cdr rg))
+             (y0 (fxshl my0 4)) (y1 (imin h (fxshl my1 4)))
+             (bpx (fx* (fx* (fx- y1 y0) w) 3))
+             (b (vec-ref bands k))
+             ((d1 !u8-vec) (u8-vec-copy dst (fx* y0 (fx* w 3)) b 0 bpx)))
+        (if (fx= k 0)
+          (stitch-420-bands! d1 bands brgs (fx+ k 1) nk w h pw cw seam-len cpack)
+          (let* ((prg (vec-ref brgs (fx- k 1))) (py0 (fxshl (car prg) 4)) (py1 (imin h (fxshl (cdr prg) 4)))
+                 (pbpx (fx* (fx* (fx- py1 py0) w) 3))
+                 (pb (vec-ref bands (fx- k 1)))
+                 (boff (fx+ pbpx seam-len))
+                 (cw-img (fxshr (fx+ w 1) 1))
+                 ;; Row y0 - 1 uses pb.bot-seam (Y15, Cb7, Cr7) + b.top-seam (Cb0, Cr0).
+                 ((cp1 !u8-vec) (pack-420-cpack! cpack cw-img pb (fx+ boff pw) b (fx+ bpx pw)
+                                                 pb (fx+ (fx+ boff pw) cw) b (fx+ (fx+ bpx pw) cw)))
+                 ((d2 !u8-vec) (apply-flt10-row! d1 (fx- y0 1) w pb boff cp1))
+                 ;; Row y0 uses b.top-seam (Y0, Cb0, Cr0) + pb.bot-seam (Cb7, Cr7).
+                 ((cp2 !u8-vec) (pack-420-cpack! cp1 cw-img b (fx+ bpx pw) pb (fx+ boff pw)
+                                                 b (fx+ (fx+ bpx pw) cw) pb (fx+ (fx+ boff pw) cw)))
+                 ((d3 !u8-vec) (apply-flt10-row! d2 y0 w b bpx cp2)))
+            (stitch-420-bands! d3 bands brgs (fx+ k 1) nk w h pw cw seam-len cp2))))))
+
+  ;; Verifies all nk band trailers carry status==0; returns post-eoi of final band or -1 on any band failure.
+  (def- check-420-bands-ok ((bands (vec u8-vec)) (k i64) (nk i64)) -> i64
+    (if (fx>= k nk)
+      0
+      (let* ((b (vec-ref bands k))
+             (n (u8-vec-len b)))
+        (cond
+          ((or (fx< n 16) (not (fx= (get-s64-le b (fx- n 16)) 0))) -1)
+          ((fx= (fx+ k 1) nk) (get-s64-le b (fx- n 8)))
+          (t (check-420-bands-ok bands (fx+ k 1) nk))))))
+
+  ;; Converts segment ranges [s0..s1) to MCU-row ranges [my0..my1).
+  (def- seg-to-mcu-ranges ((srgs (vec (pair i64 i64))) (i i64) (nk i64) (unit i64) (mrows i64)
+                           (acc (list (pair i64 i64)))) -> (vec (pair i64 i64))
+    (if (fx>= i nk)
+      (apply vec (reverse acc))
+      (let* ((rg (vec-ref srgs i))
+             (my0 (fx* (car rg) unit))
+             (my1 (imin mrows (fx* (cdr rg) unit))))
+        (seg-to-mcu-ranges srgs (fx+ i 1) nk unit mrows (cons (cons my0 my1) acc)))))
+
+  ;; Parallel Baseline 4:2:0 DRI R5 decoder (100% bit-identical to decode-420-r5-direct-work; returns (Err "") on fallback).
+  (def decode-420-r5-dri-par ((data str) (pos i64) (end i64) (w i64) (h i64) (dri i64)
+                              (dc0 i64-vec) (ac0 i64-vec) (dc1 i64-vec) (ac1 i64-vec)
+                              (qy i64-vec) (qc i64-vec) (threads i64)) -> (res/Result (pair u8-vec i64) str)
+    (if (or (fx< threads 2) (fx<= dri 0) (not (r5-ycc-tabs-ok? data pos end w h 32 16 dc0 ac0 dc1 ac1 qy qc)))
+      (jc-err "")
+      (let* ((mc (fxshr (fx+ w 15) 4)) (mrows (fxshr (fx+ h 15) 4))
+             (pw (fxshl mc 4)) (cw (fxshr pw 1)) (ch (fxshr (fx+ h 1) 1))
+             (tot (fx* (fx* w h) 3)) (st-off (fx* pw 24)))
+        (if (or (fx< cw (fxshr (fx+ w 1) 1)) (fx> tot (ops/max-u8-vec-bytes))
+                (fx> tot 50331648) (not (fx= (fxmod dri mc) 0)))
+          (jc-err "")
+          (let* ((unit (fx/ dri mc)) (nseg (fx/ (fx+ mrows (fx- unit 1)) unit)))
+            (if (fx< nseg 2)
+              (jc-err "")
+              (let ((segs (scan-rst-starts data end 1 nseg pos (i64-vec-set (i64-vec-make nseg 0) 0 pos))))
+                (if (fx= (i64-vec-len segs) 0)
+                  (jc-err "")
+                  (let* ((tab (build-jdec-r5-tab dc0 ac0 dc1 ac1 qy qc))
+                         (cfg (make-jdecr5cfg data end w h pw cw ch mc mrows st-off tab))
+                         (nc0 (if (fx> threads 16) 16 threads))
+                         (nc (if (fx< nc0 nseg) nc0 nseg))
+                         (srgs (jdec-split-ranges 0 nseg nc 0 nil))
+                         (nk (vec-len srgs))
+                         (brgs (seg-to-mcu-ranges srgs 0 nk unit mrows nil))
+                         (seam-len (fx+ pw (fxshl cw 1)))
+                         (bands (pmap-vec
+                                  (lambda ((rg (pair i64 i64))) -> u8-vec
+                                    (let ((s0 (car rg)) (s1 (cdr rg)))
+                                      (if (fx>= s0 s1)
+                                        (u8-vec-make 0 0)
+                                        (let* ((my0 (fx* s0 unit)) (my1 (imin mrows (fx* s1 unit)))
+                                               (y0 (fxshl my0 4)) (y1 (imin h (fxshl my1 4)))
+                                               (bpx (fx* (fx* (fx- y1 y0) w) 3))
+                                               (exp-next (if (fx< s1 nseg) (i64-vec-ref segs s1) end)))
+                                          (jdec-420-r5-band-loop
+                                            cfg my0 my0 my1 unit (fxand s0 7) exp-next bpx seam-len
+                                            (u8-vec-make seam-len 0) (init-r5-cur st-off (i64-vec-ref segs s0))
+                                            (u8-vec-make (fxshl cw 2) 0) (u8-vec-make (fxshl cw 2) 0)
+                                            (u8-vec-make (fx+ (fx+ bpx (fxshl seam-len 1)) 16) 0))))))
+                                  (jdec-pad-ranges srgs)))
+                         (peoi (check-420-bands-ok bands 0 nk)))
+                    (if (fx< peoi 0)
+                      (jc-err "")
+                      (let (((dst !u8-vec) (stitch-420-bands! (u8-vec-make tot 0) bands brgs 0 nk w h pw cw
+                                                              seam-len (u8-vec-make (fxshl cw 2) 0))))
+                        (res/Ok (cons (ops/freeze-u8-local dst) (fx- peoi pos))))))))))))))
+
+  ;; Decodes chunk datas[i..hi) via f-seq stopping at exact first error.
+  (def- (jdec-chunk-fn a) ((datas (vec str)) (f-seq (fn (str) (res/Result a str)))
+                           (i i64) (hi i64) (acc (list a))) -> (res/Result (list a) str)
+    (if (fx>= i hi) (res/Ok (reverse acc))
+      (match (f-seq (vec-ref datas i))
+        ((res/Err e) (jc-err e)) ((res/Ok d) (jdec-chunk-fn datas f-seq (fx+ i 1) hi (cons d acc))))))
+
+  ;; Stores decoded list xs into affine out starting at idx.
+  (def- (jdec-store-list! a) ((xs (list a)) (idx i64) (out (!vec a))) -> (!vec a)
+    (if (null xs) out (jdec-store-list! (cdr xs) (fx+ idx 1) (vec-set out idx (car xs)))))
+
+  ;; Collects one wave's decoded chunks in ascending order (exact first-error order), tail-calling jdec-waves-go.
+  (def- (jdec-collect-fn a) ((datas (vec str)) (f-seq (fn (str) (res/Result a str)))
+                             (f-par (fn (str i64) (res/Result a str))) (est i64-vec) (wend i64) (n i64) (max-nc i64)
+                             (ranges (vec (pair i64 i64))) (parts (vec (res/Result (list a) str)))
+                             (k i64) (nk i64) (out (!vec a))) -> (res/Result (vec a) str)
+    (if (fx>= k nk) (jdec-waves-go datas f-seq f-par est wend n max-nc out)
+      (let ((lo (car (vec-ref ranges k))))
+        (if (fx>= lo (cdr (vec-ref ranges k)))
+          (jdec-collect-fn datas f-seq f-par est wend n max-nc ranges parts (fx+ k 1) nk out)
+          (match (vec-ref parts k)
+            ((res/Err e) (jc-err e))
+            ((res/Ok xs)
+             (jdec-collect-fn datas f-seq f-par est wend n max-nc ranges parts (fx+ k 1) nk
+                              (jdec-store-list! xs lo out))))))))
+
+  ;; Executes wave-bounded parallel batch decode (<= 48 MiB live working-set/wave, exact first-error order).
+  (def- (jdec-waves-go a) ((datas (vec str)) (f-seq (fn (str) (res/Result a str)))
+                           (f-par (fn (str i64) (res/Result a str))) (est i64-vec) (idx i64) (n i64)
+                           (max-nc i64) (out (!vec a))) -> (res/Result (vec a) str)
+    (if (fx>= idx n) (res/Ok out)
+      (let* ((e0 (i64-vec-ref est idx))
+             (wpr (if (or (fx<= max-nc 1) (fx>= e0 25165824)) (cons (fx+ idx 1) e0)
+                    (jdec-wave-end est idx n idx 0 50331648)))
+             (wend (car wpr)) (wtot (cdr wpr))
+             (cnt (fx- wend idx)) (nc (if (fx< max-nc cnt) max-nc cnt)))
+        (if (fx< nc 2)
+          (match (if (fx<= max-nc 1) (f-seq (vec-ref datas idx)) (f-par (vec-ref datas idx) max-nc))
+            ((res/Err e) (jc-err e))
+            ((res/Ok d) (jdec-waves-go datas f-seq f-par est (fx+ idx 1) n max-nc (vec-set out idx d))))
+          (let* ((ranges (jdec-bal-ranges est idx wend nc 0 wtot nil))
+                 (parts (pmap-vec (lambda ((rg (pair i64 i64))) -> (res/Result (list a) str)
+                                    (if (fx>= (car rg) (cdr rg)) (res/Ok nil)
+                                      (jdec-chunk-fn datas f-seq (car rg) (cdr rg) nil)))
+                                  (jdec-pad-ranges ranges))))
+            (jdec-collect-fn datas f-seq f-par est wend n max-nc ranges parts 0 (vec-len ranges) out))))))
+
+  ;; Populates working-set byte estimates for batch JPEG decode.
+  (def- jdec-fill-est ((datas (vec str)) (mw i64) (mh i64) (mp i64) (mb i64) (i i64) (n i64) (v !i64-vec)) -> i64-vec
+    (if (fx>= i n) v
+      (jdec-fill-est datas mw mh mp mb (fx+ i 1) n
+                     (i64-vec-set v i (jdec-peek-work-bytes (vec-ref datas i) mw mh mp mb)))))
+
+  ;; Generic wave-bounded parallel batch JPEG decoder (<= 48 MiB/wave, T=2/3 padded, exact first-error order).
+  (def (jdec-batch-waves a) ((datas (vec str)) (mw i64) (mh i64) (mp i64) (mb i64) (threads i64)
+                             (f-seq (fn (str) (res/Result a str))) (f-par (fn (str i64) (res/Result a str)))
+                             (empty-val a)) -> (res/Result (vec a) str)
+    (let ((n (vec-len datas)))
+      (cond
+        ((or (fx< threads 1) (fx> threads 256)) (jc-err "jpeg: threads out of range (1..256)"))
+        ((fx= n 0) (res/Ok (vec)))
+        (t (let ((est (if (fx<= threads 1) (i64-vec-make n 0)
+                        (jdec-fill-est datas mw mh mp mb 0 n (i64-vec-make n 0)))))
+             (jdec-waves-go datas f-seq f-par est 0 n (if (fx> threads 16) 16 threads) (vec-make n empty-val))))))))

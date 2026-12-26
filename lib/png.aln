@@ -9,7 +9,10 @@
   (export PngDecoded pngdecoded-p pngdecoded-image pngdecoded-gamma pngdecoded-gamma-f64
           pngdecoded-srgb-intent pngdecoded-interlaced pngdecoded-color-type pngdecoded-bit-depth
           png-decode png-decode-opts png-decode-image png-decode-image-opts
-          png-encode png-encode-opts)
+          png-decode-batch-opts-par png-decode-batch-par
+          png-decode-image-batch-opts-par png-decode-image-batch-par
+          png-encode png-encode-opts png-encode-par png-encode-opts-par
+          png-encode-batch-opts-par png-encode-batch-par)
 
   (import result :as res)
   (import image :as img)
@@ -68,4 +71,161 @@
 
   ;; Encodes an Image to PNG bytes using adaptive row filtering and deflate level 6.
   (def png-encode ((image img/Image)) -> (res/Result str str)
-    (png-encode-opts image 6 'adaptive)))
+    (png-encode-opts image 6 'adaptive))
+
+  ;; Parallel wave-bounded batch PNG decoder under explicit ImageLimits (bit-exact, exact first-error order).
+  (def png-decode-batch-opts-par ((datas (vec str)) (lim img/ImageLimits) (threads i64)) -> (res/Result (vec PngDecoded) str)
+    (pd/png-decode-batch-opts-par datas lim threads))
+
+  ;; Parallel wave-bounded batch PNG decoder under default ImageLimits.
+  (def png-decode-batch-par ((datas (vec str)) (threads i64)) -> (res/Result (vec PngDecoded) str)
+    (pd/png-decode-batch-par datas threads))
+
+  ;; Parallel wave-bounded batch PNG decoder returning Images directly under explicit ImageLimits.
+  (def png-decode-image-batch-opts-par ((datas (vec str)) (lim img/ImageLimits) (threads i64)) -> (res/Result (vec img/Image) str)
+    (pd/png-decode-image-batch-opts-par datas lim threads))
+
+  ;; Parallel wave-bounded batch PNG decoder returning Images directly under default ImageLimits.
+  (def png-decode-image-batch-par ((datas (vec str)) (threads i64)) -> (res/Result (vec img/Image) str)
+    (pd/png-decode-image-batch-par datas threads))
+
+  ;; Parallel row-strip PNG encoder with explicit level (0..9), filter mode, and thread count (bit-identical to png-encode-opts).
+  (def png-encode-opts-par ((image img/Image) (level i64) (filter-mode sym) (threads i64)) -> (res/Result str str)
+    (enc/png-encode-raw-par (img/image-width image) (img/image-height image) (img/image-channels image)
+                            (img/image-depth image) (img/image-colorspace image)
+                            (img/image-bytes image) (img/image-chunks image) (img/image-chunk-rows image)
+                            level filter-mode threads))
+
+  ;; Parallel row-strip PNG encoder using adaptive filtering and deflate level 6 (bit-identical to png-encode).
+  (def png-encode-par ((image img/Image) (threads i64)) -> (res/Result str str)
+    (png-encode-opts-par image 6 'adaptive threads))
+
+  ;; Estimates per-image PNG encode working-set bytes (pixels + filtered + deflate state) for wave RSS bounding.
+  (def- png-enc-est-one ((im img/Image)) -> i64
+    (let* ((w (img/image-width im)) (h (img/image-height im))
+           (ch (img/image-channels im)) (d (img/image-depth im)))
+      (if (or (fx<= w 0) (fx<= h 0) (fx<= ch 0) (not (or (fx= d 8) (fx= d 16)))
+              (fx> w 65536) (fx> h 65536))
+        4096
+        (let* ((b (fx* (fx* w h) (fx* ch (fxshr d 3))))
+               (e (fx+ (fx* b 3) 524288)))
+          (if (fx> e 4096) e 4096)))))
+
+  ;; Builds working-set estimate vector for PNG encode batch.
+  (def- png-enc-est-vec ((imgs (vec img/Image)) (i i64) (n i64) (dst !i64-vec)) -> i64-vec
+    (if (fx>= i n) dst
+      (png-enc-est-vec imgs (fx+ i 1) n (i64-vec-set dst i (png-enc-est-one (vec-ref imgs i))))))
+
+  ;; Finds wave end index and exact cumulative weight keeping working-set bytes <= cap.
+  (def- png-enc-wave-end ((est i64-vec) (idx i64) (n i64) (j i64) (acc i64) (cap i64)) -> (pair i64 i64)
+    (if (fx>= j n) (cons j acc)
+      (let ((e (i64-vec-ref est j)))
+        (if (and (fx> j idx) (fx> (fx+ acc e) cap)) (cons j acc)
+          (png-enc-wave-end est idx n (fx+ j 1) (fx+ acc e) cap)))))
+
+  ;; Splits [lo..hi) into up to nc work-balanced non-empty index ranges.
+  (def- png-enc-bal-ranges ((est i64-vec) (lo i64) (hi i64) (nc i64) (ci i64) (rem i64)
+                            (acc (list (pair i64 i64)))) -> (vec (pair i64 i64))
+    (cond
+      ((or (fx>= ci nc) (fx>= lo hi)) (apply vec (reverse acc)))
+      ((fx= (fx+ ci 1) nc) (apply vec (reverse (cons (cons lo hi) acc))))
+      (t
+       (let* ((left (fx- nc ci)) (max-end (fx- hi (fx- left 1))) (target (fx/ rem left)))
+         (png-enc-bal-step est lo hi max-end nc ci rem target (fx+ lo 1) (i64-vec-ref est lo) acc)))))
+
+  ;; Advances one balanced range boundary toward target weight.
+  (def- png-enc-bal-step ((est i64-vec) (lo i64) (hi i64) (max-end i64) (nc i64) (ci i64)
+                          (rem i64) (target i64) (j i64) (cur i64)
+                          (acc (list (pair i64 i64)))) -> (vec (pair i64 i64))
+    (if (or (fx>= j max-end) (fx>= cur target))
+      (png-enc-bal-ranges est j hi nc (fx+ ci 1) (fx- rem cur) (cons (cons lo j) acc))
+      (png-enc-bal-step est lo hi max-end nc ci rem target (fx+ j 1) (fx+ cur (i64-vec-ref est j)) acc)))
+
+  ;; Pads 2..3 ranges to 4 with (0 . 0) no-op sentinels so rt_b_pmap_vec forks cleanly for T=2 and T=3.
+  (def- png-enc-pad-ranges ((ranges (vec (pair i64 i64)))) -> (vec (pair i64 i64))
+    (let ((n (vec-len ranges)))
+      (cond
+        ((fx= n 2) (vec (vec-ref ranges 0) (vec-ref ranges 1) (cons 0 0) (cons 0 0)))
+        ((fx= n 3) (vec (vec-ref ranges 0) (vec-ref ranges 1) (vec-ref ranges 2) (cons 0 0)))
+        (t ranges))))
+
+  ;; Encodes images[i..hi) sequentially inside per-item arenas, stopping at the exact first error.
+  (def- png-enc-chunk ((imgs (vec img/Image)) (lv i64) (fm sym) (i i64) (hi i64)
+                       (acc (list str))) -> (res/Result (list str) str)
+    (if (fx>= i hi)
+      (res/Ok (reverse acc))
+      (match (with-arena (png-encode-opts (vec-ref imgs i) lv fm))
+        ((res/Err e) (res/Err e))
+        ((res/Ok bs) (png-enc-chunk imgs lv fm (fx+ i 1) hi (cons bs acc))))))
+
+  ;; Stores encoded strings into affine output vector out starting at idx.
+  (def- png-enc-store! ((xs (list str)) (idx i64) (out (!vec str))) -> (!vec str)
+    (if (null xs) out (png-enc-store! (cdr xs) (fx+ idx 1) (vec-set out idx (car xs)))))
+
+  ;; Collects one wave's PNG encode chunk results in ascending order (exact first-error order), then tail-calls png-enc-waves.
+  (def- png-enc-collect ((imgs (vec img/Image)) (lv i64) (fm sym) (est i64-vec) (wend i64) (n i64) (max-nc i64)
+                         (ranges (vec (pair i64 i64))) (parts (vec (res/Result (list str) str)))
+                         (k i64) (nk i64) (out (!vec str))) -> (res/Result (vec str) str)
+    (if (fx>= k nk)
+      (png-enc-waves imgs lv fm est wend n max-nc out)
+      (let* ((rg (vec-ref ranges k)) (lo (car rg)) (hi (cdr rg)))
+        (if (fx>= lo hi)
+          (png-enc-collect imgs lv fm est wend n max-nc ranges parts (fx+ k 1) nk out)
+          (match (vec-ref parts k)
+            ((res/Err e) (res/Err e))
+            ((res/Ok xs)
+             (png-enc-collect imgs lv fm est wend n max-nc ranges parts (fx+ k 1) nk
+                              (png-enc-store! xs lo out))))))))
+
+  ;; Sequential PNG batch encode loop preserving exact first-error order.
+  (def- png-enc-batch-seq ((imgs (vec img/Image)) (lv i64) (fm sym) (i i64) (n i64)
+                           (out (!vec str))) -> (res/Result (vec str) str)
+    (if (fx>= i n)
+      (res/Ok out)
+      (match (png-encode-opts (vec-ref imgs i) lv fm)
+        ((res/Err e) (res/Err e))
+        ((res/Ok bs) (png-enc-batch-seq imgs lv fm (fx+ i 1) n (vec-set out i bs))))))
+
+  ;; Executes wave-bounded parallel PNG batch encode (<= 48 MiB live working-set per wave).
+  (def- png-enc-waves ((imgs (vec img/Image)) (lv i64) (fm sym) (est i64-vec) (idx i64) (n i64)
+                       (max-nc i64) (out (!vec str))) -> (res/Result (vec str) str)
+    (if (fx>= idx n)
+      (res/Ok out)
+      (let* ((e0 (i64-vec-ref est idx))
+             (wpr (if (fx>= e0 25165824) (cons (fx+ idx 1) e0) (png-enc-wave-end est idx n idx 0 50331648)))
+             (wend (car wpr))
+             (wtot (cdr wpr))
+             (cnt (fx- wend idx))
+             (nc (if (fx< max-nc cnt) max-nc cnt)))
+        (if (fx< nc 2)
+          (match (with-arena (png-encode-opts-par (vec-ref imgs idx) lv fm max-nc))
+            ((res/Err e) (res/Err e))
+            ((res/Ok bs) (png-enc-waves imgs lv fm est (fx+ idx 1) n max-nc (vec-set out idx bs))))
+          (let* ((ranges (png-enc-bal-ranges est idx wend nc 0 wtot nil))
+                 (nk (vec-len ranges))
+                 (parts (pmap-vec
+                          (lambda ((rg (pair i64 i64))) -> (res/Result (list str) str)
+                            (let ((lo (car rg)) (hi (cdr rg)))
+                              (if (fx>= lo hi) (res/Ok nil) (png-enc-chunk imgs lv fm lo hi nil))))
+                          (png-enc-pad-ranges ranges))))
+            (png-enc-collect imgs lv fm est wend n max-nc ranges parts 0 nk out))))))
+
+  ;; Parallel wave-bounded batch PNG encoder with explicit level, filter mode, and thread count (bit-exact, exact first-error order).
+  (def png-encode-batch-opts-par ((images (vec img/Image)) (level i64) (filter-mode sym) (threads i64)) -> (res/Result (vec str) str)
+    (let ((n (vec-len images)))
+      (cond
+        ((or (fx< threads 1) (fx> threads 256)) (res/Err "png: threads out of range (1..256)"))
+        ((fx= n 0) (res/Ok (vec)))
+        ((fx<= threads 1) (png-enc-batch-seq images level filter-mode 0 n (vec-make n "")))
+        ((fx= n 1)
+         (match (png-encode-opts-par (vec-ref images 0) level filter-mode threads)
+           ((res/Err e) (res/Err e))
+           ((res/Ok bs) (res/Ok (vec bs)))))
+        (t
+         (let ((est (png-enc-est-vec images 0 n (i64-vec-make n 0)))
+               (max-nc (if (fx> threads 16) 16 threads)))
+           (png-enc-waves images level filter-mode est 0 n max-nc (vec-make n "")))))))
+
+  ;; Parallel wave-bounded batch PNG encoder using adaptive filtering and deflate level 6.
+  (def png-encode-batch-par ((images (vec img/Image)) (threads i64)) -> (res/Result (vec str) str)
+    (png-encode-batch-opts-par images 6 'adaptive threads)))

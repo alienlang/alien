@@ -34,6 +34,7 @@
           Canvas canvas-p canvas-width canvas-height canvas-pixels canvas-clip canvas-limits
           canvas-new canvas-new-limits canvas-pixel-at canvas-set-clip canvas-clear-clip
           canvas-clear canvas-fill-path canvas-stroke-path canvas-render-scene make-canvas-u8
+          canvas-fill-path-par canvas-stroke-path-par canvas-render-scene-par
           buf-make buf-clear buf-fill-path buf-stroke-path buf-to-canvas buf-to-image buf-to-png
           canvas-to-image canvas-to-png canvas-to-png-opts)
 
@@ -439,4 +440,267 @@
   ;; Encodes Canvas to PNG bytes via png_enc using default adaptive filtering and level 6 deflate.
   (def canvas-to-png ((cv Canvas)) -> (res/Result str str)
     (canvas-to-png-opts cv 6 'adaptive))
-)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Parallel horizontal-band 2D vector rasterizer (pmap-vec, 0-ULP bit-exact)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Splits [lo..hi) into up to nc balanced non-empty (y0 . y1) horizontal band ranges.
+  (def- raster-split-bands ((lo i64) (hi i64) (nc i64) (ci i64) (acc (list (pair i64 i64)))) -> (vec (pair i64 i64))
+    (if (or (fx>= ci nc) (fx>= lo hi))
+      (apply vec (reverse acc))
+      (let* ((rem (fx- hi lo)) (left (fx- nc ci))
+             (step (fx/ (fx+ rem (fx- left 1)) left))
+             (ny (let ((t1 (fx+ lo step))) (if (fx< t1 hi) t1 hi))))
+        (raster-split-bands ny hi nc (fx+ ci 1) (cons (cons lo ny) acc)))))
+
+  ;; Pads 2..3 band ranges to 4 with (0 . 0) no-ops so rt_b_pmap_vec forks cleanly for T=2 and T=3.
+  (def- raster-pad-bands ((rgs (vec (pair i64 i64)))) -> (vec (pair i64 i64))
+    (let ((n (vec-len rgs)))
+      (cond
+        ((fx= n 2) (vec (vec-ref rgs 0) (vec-ref rgs 1) (cons 0 0) (cons 0 0)))
+        ((fx= n 3) (vec (vec-ref rgs 0) (vec-ref rgs 1) (vec-ref rgs 2) (cons 0 0)))
+        (t rgs))))
+
+  ;; Copies nk rendered band u8-vecs into destination RGBA !u8-vec at exact row offsets.
+  (def- blit-raster-bands! ((dst !u8-vec) (rgs (vec (pair i64 i64))) (bands (vec u8-vec))
+                            (k i64) (nk i64) (row-b i64)) -> !u8-vec
+    (if (fx>= k nk)
+      dst
+      (let* ((rg (vec-ref rgs k)) (y0 (car rg)) (y1 (cdr rg)) (b (vec-ref bands k)) (blen (u8-vec-len b)))
+        (if (or (fx>= y0 y1) (fx= blen 0))
+          (blit-raster-bands! dst rgs bands (fx+ k 1) nk row-b)
+          (blit-raster-bands! (u8-vec-copy dst (fx* y0 row-b) b 0 blen) rgs bands (fx+ k 1) nk row-b)))))
+
+  ;; Packs RGBA slice src[boff .. boff + 4*n) into a tight packed affine !i32-vec of length n.
+  (def- ras-u8-slice-px32 ((src u8-vec) (boff i64) (i i64) (n i64) (dst !i32-vec)) -> !i32-vec
+    (if (fx>= i n) dst
+      (let* ((o (fx+ boff (fxshl i 2)))
+             (a (u8-vec-ref src (fx+ o 3)))
+             (w (fxor (u8-vec-ref src o)
+                      (fxor (fxshl (u8-vec-ref src (fx+ o 1)) 8)
+                            (fxor (fxshl (u8-vec-ref src (fx+ o 2)) 16)
+                                  (fxshl (fx- (fxxor a 128) 128) 24))))))
+        (ras-u8-slice-px32 src boff (fx+ i 1) n (i32-vec-set dst i w)))))
+
+  ;; Renders one band of a pre-existing canvas pixel buffer with one FillOp, returning tight w*(y1-y0)*4 u8-vec.
+  (def- render-existing-band ((src u8-vec) (w i64) (h i64) (y0 i64) (y1 i64) (ops (list sc/FillOp))) -> u8-vec
+    (let* ((bh (fx- y1 y0)) (npx (fx* w bh)) (boff (fxshl (fx* y0 w) 2))
+           ((bpx !i32-vec) (ras-u8-slice-px32 src boff 0 npx (i32-vec-make npx 0)))
+           ((bpx1 !i32-vec) (sc/px32-fill-ops-band bpx w h y0 y1 ops)))
+      (sc/px32-to-u8vec bpx1)))
+
+  ;; Wave-bounded parallel band rasterizer over existing canvas pixels for [wy0..end-y) (<= 4 MiB live band pixels/wave).
+  (def- fill-existing-waves! ((dst !u8-vec) (src u8-vec) (w i64) (h i64) (ops (list sc/FillOp))
+                              (wy0 i64) (end-y i64) (wave-rows i64) (max-nc i64)) -> !u8-vec
+    (if (fx>= wy0 end-y)
+      dst
+      (let* ((wy1 (let ((t1 (fx+ wy0 wave-rows))) (if (fx< t1 end-y) t1 end-y)))
+             (wrows (fx- wy1 wy0)) (nc (if (fx< max-nc wrows) max-nc wrows)) (row-b (fxshl w 2)))
+        (if (fx< nc 2)
+          (let* ((b (render-existing-band src w h wy0 wy1 ops))
+                 ((d1 !u8-vec) (blit-raster-bands! dst (vec (cons wy0 wy1)) (vec b) 0 1 row-b)))
+            (fill-existing-waves! d1 src w h ops wy1 end-y wave-rows max-nc))
+          (let* ((rgs (raster-split-bands wy0 wy1 nc 0 nil)) (nk (vec-len rgs))
+                 (bands (pmap-vec
+                          (lambda ((rg (pair i64 i64))) -> u8-vec
+                            (if (fx>= (car rg) (cdr rg)) (u8-vec-make 0 0)
+                              (render-existing-band src w h (car rg) (cdr rg) ops)))
+                          (raster-pad-bands rgs)))
+                 ((d1 !u8-vec) (blit-raster-bands! dst rgs bands 0 nk row-b)))
+            (fill-existing-waves! d1 src w h ops wy1 end-y wave-rows max-nc))))))
+
+  ;; Freezes affine !u8-vec into shared u8-vec.
+  (def- freeze-u8-ras ((v !u8-vec)) -> u8-vec v)
+
+  ;; Clamps finite/non-finite f64 floor into [lo, hi] before integer conversion (matches raster_scan/loc-floor-i).
+  (def- ras-clamp-floor-i ((x f64) (lo i64) (hi i64)) -> i64
+    (cond
+      ((not (f64> x (f64 lo))) lo)
+      ((not (f64< x (f64 hi))) hi)
+      (t (let* ((ti0 (f64->int (f64* x 1.0)))
+                (ti (if (fixnump ti0) (fx+ ti0 0) 0))
+                (fi (if (f64< x (f64 ti)) (fx- ti 1) ti)))
+           (cond ((fx< fi lo) lo) ((fx> fi hi) hi) (t fi))))))
+
+  ;; Clamps finite/non-finite f64 ceil into [lo, hi] before integer conversion (matches raster_scan/loc-ceil-i).
+  (def- ras-clamp-ceil-i ((x f64) (lo i64) (hi i64)) -> i64
+    (cond
+      ((not (f64> x (f64 lo))) lo)
+      ((not (f64< x (f64 hi))) hi)
+      (t (let* ((ti0 (f64->int (f64* x 1.0)))
+                (ti (if (fixnump ti0) (fx+ ti0 0) 0))
+                (ci (if (f64> x (f64 ti)) (fx+ ti 1) ti)))
+           (cond ((fx< ci lo) lo) ((fx> ci hi) hi) (t ci))))))
+
+  ;; Parallel horizontal-band rasterization of pre-flattened Edges onto existing Canvas cv (bit-exact).
+  (def- fill-edges-canvas-par ((cv Canvas) (ed Edges) (fill-rule sym) (paint Paint) (threads i64)) -> Canvas
+    (let* ((w (canvas-width cv))
+           (h (canvas-height cv))
+           (cl (canvas-clip cv))
+           (src (canvas-pixels cv))
+           (cy0 (let ((a (cliprect-y0 cl))) (if (fx< a 0) 0 a)))
+           (cy1 (let ((b (cliprect-y1 cl))) (if (fx> b h) h b)))
+           (ecnt (rp/edges-count ed)))
+      (if (or (fx<= ecnt 0) (fx>= cy0 cy1))
+        cv
+        (let* ((ey0 (ras-clamp-floor-i (rp/edges-min-y ed) cy0 cy1))
+               (ey1 (ras-clamp-ceil-i (rp/edges-max-y ed) cy0 cy1))
+               (row-b (fxshl w 2))
+               (tot-b (fx* h row-b))
+               (max-nc (if (fx> threads 16) 16 threads))
+               (wr0 (fx/ 4194304 row-b))
+               (wave-rows (if (fx< wr0 1) 1 wr0)))
+          (if (or (fx>= ey0 ey1) (fx< (fx- ey1 ey0) 2) (fx< (fx* w (fx- ey1 ey0)) 4096) (fx> w 33554429))
+            (let* (((buf !u8-vec) (clone-u8 src))
+                   ((buf1 !u8-vec) (sc/raster-fill-edges-buf buf w h cl ed fill-rule paint)))
+              (canvas-with-pixels cv (freeze-u8-ras buf1)))
+            (let* (((dst0 !u8-vec) (u8-vec-make tot-b 0))
+                   ((dst1 !u8-vec) (if (fx> ey0 0) (u8-vec-copy dst0 0 src 0 (fx* ey0 row-b)) dst0))
+                   ((dst2 !u8-vec) (if (fx< ey1 h) (u8-vec-copy dst1 (fx* ey1 row-b) src (fx* ey1 row-b) (fx* (fx- h ey1) row-b)) dst1))
+                   ((dst3 !u8-vec) (fill-existing-waves! dst2 src w h (list (sc/make-fillop ed fill-rule paint cl))
+                                                         ey0 ey1 wave-rows max-nc)))
+              (canvas-with-pixels cv (freeze-u8-ras dst3))))))))
+
+  ;; Parallel horizontal-band path fill onto cv (100% bit-identical to canvas-fill-path).
+  (def canvas-fill-path-par ((cv Canvas) (p Path) (fill-rule sym) (paint Paint) (threads i64)) -> (res/Result Canvas str)
+    (cond
+      ((or (fx< threads 1) (fx> threads 256)) (res/Err "raster: threads out of range (1..256)"))
+      ((fx<= threads 1) (canvas-fill-path cv p fill-rule paint))
+      ((not (canvas-buf-valid? cv)) (res/Err "raster: canvas buffer size mismatch"))
+      (t (match (rp/path-flatten-edges p 0.15 (canvas-limits cv))
+           ((res/Err e) (res/Err e))
+           ((res/Ok ed) (res/Ok (fill-edges-canvas-par cv ed fill-rule paint threads)))))))
+
+  ;; Parallel horizontal-band path stroke onto cv (100% bit-identical to canvas-stroke-path).
+  (def canvas-stroke-path-par ((cv Canvas) (p Path) (style StrokeStyle) (paint Paint) (threads i64)) -> (res/Result Canvas str)
+    (cond
+      ((or (fx< threads 1) (fx> threads 256)) (res/Err "raster: threads out of range (1..256)"))
+      ((fx<= threads 1) (canvas-stroke-path cv p style paint))
+      ((not (canvas-buf-valid? cv)) (res/Err "raster: canvas buffer size mismatch"))
+      (t (match (rs/stroke-path-edges p style (canvas-limits cv))
+           ((res/Err e) (res/Err e))
+           ((res/Ok ed) (res/Ok (fill-edges-canvas-par cv ed 'nonzero paint threads)))))))
+
+  ;; Flattens or stroke-expands one DrawCmd into either (Ok nil) for DrawClear or (Ok FillOp) for fill/stroke.
+  (def- prep-one-cmd ((cmd DrawCmd) (full-clip ClipRect) (lim RasterLimits)) -> (res/Result (? sc/FillOp) str)
+    (match cmd
+      ((DrawClear _) (res/Ok nil))
+      ((DrawFill p fr pt cl)
+       (match (rp/path-flatten-edges p 0.15 lim)
+         ((res/Err e) (res/Err e))
+         ((res/Ok ed) (res/Ok (sc/make-fillop ed fr pt (if (null cl) full-clip cl))))))
+      ((DrawStroke p st pt cl)
+       (match (rs/stroke-path-edges p st lim)
+         ((res/Err e) (res/Err e))
+         ((res/Ok ed) (res/Ok (sc/make-fillop ed 'nonzero pt (if (null cl) full-clip cl))))))))
+
+  ;; Prepares cmds[i..hi) sequentially, stopping at exact first error.
+  (def- prep-cmds-chunk ((cvec (vec DrawCmd)) (full-clip ClipRect) (lim RasterLimits)
+                         (i i64) (hi i64) (acc (list (? sc/FillOp)))) -> (res/Result (list (? sc/FillOp)) str)
+    (if (fx>= i hi) (res/Ok (reverse acc))
+      (match (prep-one-cmd (vec-ref cvec i) full-clip lim)
+        ((res/Err e) (res/Err e))
+        ((res/Ok mo) (prep-cmds-chunk cvec full-clip lim (fx+ i 1) hi (cons mo acc))))))
+
+  ;; Finds the last DrawClear color and collects active FillOps after it from prepped chunk list (exact sequential semantics).
+  (def- collect-prepped-ops ((cvec (vec DrawCmd)) (xs (list (? sc/FillOp))) (idx i64)
+                             (bg Color) (ops-rev (list sc/FillOp))) -> (pair Color (list sc/FillOp))
+    (if (null xs)
+      (cons bg ops-rev)
+      (match (vec-ref cvec idx)
+        ((DrawClear c) (collect-prepped-ops cvec (cdr xs) (fx+ idx 1) c nil))
+        (_ (let ((mo (car xs)))
+             (collect-prepped-ops cvec (cdr xs) (fx+ idx 1) bg (if (null mo) ops-rev (cons mo ops-rev))))))))
+
+  ;; Collects prepped cmd chunks in ascending order (preserving exact sequential first-error order & last DrawClear).
+  (def- collect-prep-chunks ((cvec (vec DrawCmd)) (rgs (vec (pair i64 i64)))
+                             (parts (vec (res/Result (list (? sc/FillOp)) str)))
+                             (k i64) (nk i64) (bg Color)
+                             (ops-rev (list sc/FillOp))) -> (res/Result (pair Color (list sc/FillOp)) str)
+    (if (fx>= k nk)
+      (res/Ok (cons bg (reverse ops-rev)))
+      (let ((lo (car (vec-ref rgs k))))
+        (if (fx>= lo (cdr (vec-ref rgs k)))
+          (collect-prep-chunks cvec rgs parts (fx+ k 1) nk bg ops-rev)
+          (match (vec-ref parts k)
+            ((res/Err e) (res/Err e))
+            ((res/Ok xs)
+             (let ((pr (collect-prepped-ops cvec xs lo bg ops-rev)))
+               (collect-prep-chunks cvec rgs parts (fx+ k 1) nk (car pr) (cdr pr)))))))))
+
+  ;; Prepares all DrawCmds (parallel via pmap-vec when ncmds >= 4) returning (Ok (final-bg . active-ops)) or exact first Err.
+  (def- prep-scene-cmds ((cmds (list DrawCmd)) (bg Color) (full-clip ClipRect) (lim RasterLimits)
+                         (max-nc i64)) -> (res/Result (pair Color (list sc/FillOp)) str)
+    (let* ((cvec (apply vec cmds)) (n (vec-len cvec)))
+      (cond
+        ((fx= n 0) (res/Ok (cons bg nil)))
+        ((or (fx< n 4) (fx< max-nc 2))
+         (match (prep-cmds-chunk cvec full-clip lim 0 n nil)
+           ((res/Err e) (res/Err e))
+           ((res/Ok xs)
+            (let ((pr (collect-prepped-ops cvec xs 0 bg nil)))
+              (res/Ok (cons (car pr) (reverse (cdr pr))))))))
+        (t
+         (let* ((nc (if (fx< max-nc n) max-nc n))
+                (rgs (raster-split-bands 0 n nc 0 nil)) (nk (vec-len rgs))
+                (parts (pmap-vec
+                         (lambda ((rg (pair i64 i64))) -> (res/Result (list (? sc/FillOp)) str)
+                           (if (fx>= (car rg) (cdr rg)) (res/Ok nil)
+                             (prep-cmds-chunk cvec full-clip lim (car rg) (cdr rg) nil)))
+                         (raster-pad-bands rgs))))
+           (collect-prep-chunks cvec rgs parts 0 nk bg nil))))))
+
+  ;; Renders one scene band [y0..y1) initialized to bg with active FillOps, returning tight w*(y1-y0)*4 u8-vec.
+  (def- render-scene-band ((w i64) (h i64) (bg Color) (ops (list sc/FillOp)) (y0 i64) (y1 i64)) -> u8-vec
+    (let* ((bh (fx- y1 y0))
+           ((bpx !i32-vec) (sc/px32-make w bh bg))
+           ((bpx1 !i32-vec) (sc/px32-fill-ops-band bpx w h y0 y1 ops)))
+      (sc/px32-to-u8vec bpx1)))
+
+  ;; Wave-bounded parallel band scene rasterizer (<= 4 MiB live band pixels per wave).
+  (def- render-scene-waves! ((dst !u8-vec) (w i64) (h i64) (bg Color) (ops (list sc/FillOp))
+                             (wy0 i64) (wave-rows i64) (max-nc i64)) -> !u8-vec
+    (if (fx>= wy0 h)
+      dst
+      (let* ((wy1 (let ((t1 (fx+ wy0 wave-rows))) (if (fx< t1 h) t1 h)))
+             (wrows (fx- wy1 wy0)) (nc (if (fx< max-nc wrows) max-nc wrows)) (row-b (fxshl w 2)))
+        (if (fx< nc 2)
+          (let* ((b (render-scene-band w h bg ops wy0 wy1))
+                 ((d1 !u8-vec) (blit-raster-bands! dst (vec (cons wy0 wy1)) (vec b) 0 1 row-b)))
+            (render-scene-waves! d1 w h bg ops wy1 wave-rows max-nc))
+          (let* ((rgs (raster-split-bands wy0 wy1 nc 0 nil)) (nk (vec-len rgs))
+                 (bands (pmap-vec
+                          (lambda ((rg (pair i64 i64))) -> u8-vec
+                            (if (fx>= (car rg) (cdr rg)) (u8-vec-make 0 0)
+                              (render-scene-band w h bg ops (car rg) (cdr rg))))
+                          (raster-pad-bands rgs)))
+                 ((d1 !u8-vec) (blit-raster-bands! dst rgs bands 0 nk row-b)))
+            (render-scene-waves! d1 w h bg ops wy1 wave-rows max-nc))))))
+
+  ;; Parallel horizontal-band scene renderer (100% bit-identical to canvas-render-scene, exact first-error order, <= 4 MiB/wave).
+  (def canvas-render-scene-par ((w i64) (h i64) (bg Color) (cmds (list DrawCmd))
+                                (lim RasterLimits) (threads i64)) -> (res/Result Canvas str)
+    (cond
+      ((or (fx< threads 1) (fx> threads 256)) (res/Err "raster: threads out of range (1..256)"))
+      ((or (fx<= threads 1) (fx< h 2) (fx> w 33554429)) (canvas-render-scene w h bg cmds lim))
+      (t
+       (match (rp/raster-check-canvas-dims w h lim)
+         ((res/Err e) (res/Err e))
+         ((res/Ok nbytes)
+          (let* ((full-clip (clip-full w h))
+                 (max-nc (if (fx> threads 16) 16 threads)))
+            (match (prep-scene-cmds cmds bg full-clip lim max-nc)
+              ((res/Err e) (res/Err e))
+              ((res/Ok pr)
+               (let ((fbg (car pr)) (ops (cdr pr)))
+                 (cond
+                   ((null ops) (res/Ok (make-canvas w h (freeze-u8-ras (sc/raster-clear-buf (u8-vec-make nbytes 0) fbg)) full-clip lim)))
+                   ((fx< (fx* w h) 4096)
+                    (let (((px !i32-vec) (sc/px32-fill-ops-band (sc/px32-make w h fbg) w h 0 h ops)))
+                      (res/Ok (make-canvas w h (sc/px32-to-u8vec px) full-clip lim))))
+                   (t
+                    (let* ((row-b (fxshl w 2))
+                           (wr0 (fx/ 4194304 row-b)) (wave-rows (if (fx< wr0 1) 1 wr0))
+                           ((dst !u8-vec) (render-scene-waves! (u8-vec-make nbytes 0) w h fbg ops 0 wave-rows max-nc)))
+                      (res/Ok (make-canvas w h (freeze-u8-ras dst) full-clip lim)))))))))))))))
