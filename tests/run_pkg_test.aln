@@ -2427,6 +2427,10 @@
       (run-pdf-compiles repo-dir alien tmp-dir (list "pdf_obj" "pdf_filter" "pdf_enc" "pdf_afm" "pdf_read" "pdf_text" "pdf_write" "pdf_layout" "pdf"))
       (run-modes repo-dir alien "pdf --strict-types --caps none" "tests/stdlib/formats/pdf_test.aln" (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
       (run-pure-a64 repo-dir alien tmp-dir "pdf" "tests/stdlib/formats/pdf_test.aln")
+      (run-modes repo-dir alien "pdf_filter_w8j Wave-8J SWAR/0-idiv/O(1)-stack parity --strict-types --caps none"
+        "tests/stdlib/formats/pdf_filter_w8j_test.aln" (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
+      (run-pure-a64 repo-dir alien tmp-dir "pdf_filter_w8j" "tests/stdlib/formats/pdf_filter_w8j_test.aln")
+      (run-pure-wasm32-compact repo-dir alien tmp-dir "pdf_filter_w8j" "tests/stdlib/formats/pdf_filter_w8j_test.aln")
       (run-modes repo-dir alien "pdf_hostile crafted inputs (no raise, < 5 ms)" "tests/stdlib/formats/pdf_hostile_test.aln"
         (list "--strict-types" "--caps" "io,try,fs-ro") "ALL_TESTS_PASSED" (all-modes))
       (run-a64-file repo-dir alien tmp-dir nil "[SKIP] pdf_hostile aarch64 -O2: qemu-aarch64 not found" "pdf_hostile_a64" "pdf_hostile build aarch64 -O2" (list "-O2" "--target" "aarch64-linux" "--strict-types" "--caps" "io,try,fs-ro") "tests/stdlib/formats/pdf_hostile_test.aln" "pdf_hostile aarch64 -O2 (qemu-aarch64)" "main-emulated" "ALL_TESTS_PASSED")

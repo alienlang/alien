@@ -1,0 +1,552 @@
+;;; Wave-8J differential, carry-free SWAR, 0-idiv, wrap-free bounds, and O(1)-stack Wasm32 parity test for pdf_filter.
+
+(import pdf_filter :as pf)
+(import pdf_obj :as po)
+(import result :as r)
+
+;; Raises on failed assertion so every backend exits non-zero on mismatch.
+(def- assert-eq ((ok bool) (msg str)) -> i64
+  (if ok 0 (error (cat "pdf_filter_w8j_test FAIL: " msg))))
+
+;; Converts a binary byte string to lowercase hex.
+(def- hex-str ((s str) (i i64) (out !strbuf)) -> str
+  (if (fx>= i (len s))
+    (strbuf-to-str out)
+    (let ((b (byte s i)) (d "0123456789abcdef"))
+      (hex-str s (fx+ i 1) (strbuf-push-byte! (strbuf-push-byte! out (byte d (fxshr b 4))) (byte d (fxand b 15)))))))
+
+;; Deterministic LCG byte generator of length n starting from seed.
+(def- gen-bytes ((n i64) (seed i64) (sb !strbuf)) -> str
+  (if (fx<= n 0)
+    (strbuf-to-str sb)
+    (let ((ns (fxand (fx+ (fx* seed 1103515245) 12345) 2147483647)))
+      (gen-bytes (fx- n 1) ns (strbuf-push-byte! sb (fxand (fxshr ns 16) 255))))))
+
+;; Repeats byte b k times into sb.
+(def- rep-byte ((b i64) (k i64) (sb !strbuf)) -> str
+  (if (fx<= k 0) (strbuf-to-str sb) (rep-byte b (fx- k 1) (strbuf-push-byte! sb b))))
+
+;; Builds a string of all 256 byte values 0..255.
+(def- all-256 ((i i64) (sb !strbuf)) -> str
+  (if (fx>= i 256) (strbuf-to-str sb) (all-256 (fx+ i 1) (strbuf-push-byte! sb i))))
+
+;; Reference ASCII hex digit predicate for carry-free SWAR checks.
+(def- ref-hex? ((b i64)) -> bool
+  (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 65) (fx<= b 70)) (and (fx>= b 97) (fx<= b 102))))
+
+;; Reference PDF whitespace predicate (NUL, HT, LF, FF, CR, SP).
+(def- ref-ws? ((b i64)) -> bool
+  (or (fx= b 0) (fx= b 9) (fx= b 10) (fx= b 12) (fx= b 13) (fx= b 32)))
+
+;; Reference outcome for ASCIIHexDecode on an 8-byte word with pair (b0, b1) followed by valid hex.
+(def- ref-ahx-ok? ((b0 i64) (b1 i64)) -> bool
+  (cond
+    ((fx= b0 62) t)
+    ((not (or (ref-hex? b0) (ref-ws? b0))) nil)
+    ((fx= b1 62) t)
+    (t (or (ref-hex? b1) (ref-ws? b1)))))
+
+;; Exhaustively verifies all 65,536 byte pairs (b0, b1) for carry-free 8B ASCIIHex SWAR across lanes 0..1, 3..4, 6..7.
+(def- check-ahx-pairs ((b0 i64) (b1 i64)) -> i64
+  (cond
+    ((fx>= b0 256) 0)
+    ((fx>= b1 256) (check-ahx-pairs (fx+ b0 1) 0))
+    (t (let* ((want (ref-ahx-ok? b0 b1))
+              (ps (cat (bytes-byte b0) (bytes-byte b1)))
+              (ok0 (match (pf/asciihex-decode (cat ps "012345>") 16) ((r/Ok _) t) ((r/Err _) nil)))
+              (ok3 (match (pf/asciihex-decode (cat "012" ps "345>") 16) ((r/Ok _) t) ((r/Err _) nil)))
+              (ok6 (match (pf/asciihex-decode (cat "012345" ps ">") 16) ((r/Ok _) t) ((r/Err _) nil))))
+         (if (and (eq ok0 want) (eq ok3 want) (eq ok6 want))
+           (check-ahx-pairs b0 (fx+ b1 1))
+           (error (cat "ahx pair mismatch at " (str b0) "," (str b1))))))))
+
+;; Reference outcome for ASCII85Decode on "!!<b0><b1>!<sfx>" (k=2 before b0) where sfx is "87cUR~>".
+(def- ref-a85-mid-ok? ((b0 i64) (b1 i64)) -> bool
+  (cond
+    ((fx= b0 126) (fx= b1 62))
+    ((not (or (ref-ws? b0) (and (fx>= b0 33) (fx<= b0 117)))) nil)
+    ((fx= b1 126) nil)
+    (t (or (ref-ws? b1) (and (fx>= b1 33) (fx<= b1 117))))))
+
+;; Exhaustively verifies all 65,536 byte pairs (b0, b1) for carry-free 5B ASCII85 SWAR at lanes 2..3 and lane-5 isolation.
+(def- check-a85-pairs ((b0 i64) (b1 i64)) -> i64
+  (cond
+    ((fx>= b0 256) 0)
+    ((fx>= b1 256) (check-a85-pairs (fx+ b0 1) 0))
+    (t (let* ((want (ref-a85-mid-ok? b0 b1))
+              (s (cat "!!" (bytes-byte b0) (bytes-byte b1) "!87cUR~>"))
+              (got (match (pf/ascii85-decode s 32) ((r/Ok _) t) ((r/Err _) nil))))
+         (if (eq got want)
+           (check-a85-pairs b0 (fx+ b1 1))
+           (error (cat "a85 pair mismatch at " (str b0) "," (str b1))))))))
+
+;; Verifies lane-5 isolation on all 256 bytes at byte 5 of an 8-byte ASCII85 load ("87cUR" + b5 + "0000~>").
+(def- check-a85-lane5 ((b5 i64)) -> i64
+  (if (fx>= b5 256)
+    (assert-eq (equal (match (pf/ascii85-decode "87cUR~>!" 32) ((r/Ok o) o) ((r/Err _) "")) "Hell")
+               "a85 lane5 eod prefix")
+    (let* ((s (cat "87cUR" (bytes-byte b5) "0000~>"))
+           ;; "s0000" <= 0xffffffff while "t0000"/"u0000" overflow 32-bit ASCII85.
+           (want (or (ref-ws? b5) (fx= b5 122) (and (fx>= b5 33) (fx<= b5 115))))
+           (ok (match (pf/ascii85-decode s 32)
+                 ((r/Ok out) (and want (fx>= (len out) 4) (equal (sub out 0 4) "Hell")))
+                 ((r/Err _) (not want)))))
+      (if ok
+        (check-a85-lane5 (fx+ b5 1))
+        (error (cat "a85 lane5 mismatch at " (str b5)))))))
+
+;; Builds two 65,536-byte rows (a = k >> 8, b = (k + rot) & 255) to rotate every pair across PNG Up u32 lanes.
+(def- mk-up-rows ((k i64) (rot i64) (r0 !strbuf) (r1 !strbuf)) -> (pair str str)
+  (if (fx>= k 65536)
+    (cons (strbuf-to-str r0) (strbuf-to-str r1))
+    (mk-up-rows (fx+ k 1) rot (strbuf-push-byte! r0 (fxshr k 8)) (strbuf-push-byte! r1 (fxand (fx+ k rot) 255)))))
+
+;; Verifies every byte of the 65,536-pair PNG Up output at lane rotation rot equals (a + b) & 255.
+(def- verify-up-64k ((out str) (k i64) (rot i64)) -> i64
+  (if (fx>= k 65536)
+    0
+    (let* ((a (fxshr k 8)) (b (fxand (fx+ k rot) 255))
+           (ok0 (fx= (byte out k) a))
+           (ok1 (fx= (byte out (fx+ 65536 k)) (fxand (fx+ a b) 255))))
+      (if (and ok0 ok1)
+        (verify-up-64k out (fx+ k 1) rot)
+        (error (cat "png up 64k mismatch at rot=" (str rot) " k=" (str k)))))))
+
+;; Exhaustively verifies all 65,536 (a, b) byte pairs in every lane 0..3 of carry-free 4B u32 SWAR PNG Up.
+(def- check-png-up-64k ((rot i64)) -> i64
+  (if (fx>= rot 4)
+    0
+    (let* ((rows (mk-up-rows 0 rot (strbuf-new 65536) (strbuf-new 65536)))
+           (stream (cat (bytes-byte 0) (car rows) (bytes-byte 2) (cdr rows))))
+      (match (pf/png-unpredict stream 65536 1 8 131072)
+        ((r/Ok out)
+         (if (fx= (len out) 131072)
+           (let ((_ (verify-up-64k out 0 rot))) (check-png-up-64k (fx+ rot 1)))
+           (error "png up 64k bad len")))
+        ((r/Err e) (error (cat "png up 64k err: " e)))))))
+
+;; Packs a 32-bit unsigned integer v as a 4-byte big-endian string.
+(def- be4 ((v i64)) -> str
+  (strbuf-to-str
+    (strbuf-push-byte!
+      (strbuf-push-byte!
+        (strbuf-push-byte!
+          (strbuf-push-byte! (strbuf-new 4) (fxand (fxshr v 24) 255))
+          (fxand (fxshr v 16) 255))
+        (fxand (fxshr v 8) 255))
+      (fxand v 255))))
+
+;; Reference ASCII85 encoding for a single 32-bit unsigned word v (with "~>").
+(def- ref-a85-u32 ((v i64)) -> str
+  (if (fx= v 0)
+    "z~>"
+    (let* ((d4 (fxmod v 85)) (v1 (fx/ v 85))
+           (d3 (fxmod v1 85)) (v2 (fx/ v1 85))
+           (d2 (fxmod v2 85)) (v3 (fx/ v2 85))
+           (d1 (fxmod v3 85)) (d0 (fx/ v3 85)))
+      (strbuf-to-str
+        (strbuf-push-str!
+          (strbuf-push-byte!
+            (strbuf-push-byte!
+              (strbuf-push-byte!
+                (strbuf-push-byte!
+                  (strbuf-push-byte! (strbuf-new 7) (fx+ d0 33))
+                  (fx+ d1 33))
+                (fx+ d2 33))
+              (fx+ d3 33))
+            (fx+ d4 33))
+          "~>")))))
+
+;; Verifies 0-idiv ascii85-encode + decode round-trip across critical 32-bit division boundaries.
+(def- check-a85-div85 ((vs (list i64))) -> i64
+  (if (null vs)
+    0
+    (let* ((v (car vs)) (raw (be4 v)) (want (ref-a85-u32 v)) (got (pf/ascii85-encode raw))
+           (dec (match (pf/ascii85-decode got 16) ((r/Ok s) s) ((r/Err _) ""))))
+      (if (and (equal got want) (equal dec raw))
+        (check-a85-div85 (cdr vs))
+        (error (cat "a85 div85 mismatch at " (str v) " got=" got " want=" want))))))
+
+;; Verifies wrap-free bounds, saturating caps (> 64 MiB), error precedence, and O(1)-stack large payloads.
+(def- check-edges-and-o1 () -> i64
+  (let* ((_ (assert-eq (equal (match (pf/asciihex-decode "4142434445464748ZZ" 2) ((r/Err e) e) ((r/Ok _) ""))
+                              "pdf: decoded stream exceeds limit") "ahx cap precedence"))
+         (_ (assert-eq (equal (match (pf/asciihex-decode "4142434445464748ZZ" 10) ((r/Err e) e) ((r/Ok _) ""))
+                              "pdf: invalid ASCIIHexDecode digit") "ahx bad digit"))
+         (_ (assert-eq (equal (match (pf/ascii85-decode "s8W-\"~>" 2) ((r/Err e) e) ((r/Ok _) ""))
+                              "pdf: invalid ASCII85Decode group") "a85 overflow precedence"))
+         (_ (assert-eq (equal (match (pf/asciihex-decode "4142>" 100000000) ((r/Ok s) s) ((r/Err _) "")) "AB")
+                       "ahx >64MiB cap clamp"))
+         (_ (assert-eq (equal (match (pf/ascii85-decode "87cUR~>" 100000000) ((r/Ok s) s) ((r/Err _) "")) "Hell")
+                       "a85 >64MiB cap clamp"))
+         (_ (assert-eq (equal (match (pf/runlength-decode (cat (bytes-byte 253) "A" (bytes-byte 128)) 100000000)
+                                ((r/Ok s) s) ((r/Err _) "")) "AAAA") "rl >64MiB cap clamp"))
+         (big (gen-bytes 32768 12345 (strbuf-new 32768)))
+         (ahx (pf/asciihex-encode big))
+         (_ (assert-eq (equal (match (pf/asciihex-decode ahx 65536) ((r/Ok s) s) ((r/Err _) "")) big) "o1 ahx 32K"))
+         (a85 (pf/ascii85-encode big))
+         (_ (assert-eq (equal (match (pf/ascii85-decode a85 65536) ((r/Ok s) s) ((r/Err _) "")) big) "o1 a85 32K"))
+         (rl-in (rep-byte 0 0 (strbuf-new 1)))
+         (rl-stream (mk-rl-big 256 (strbuf-new 4096)))
+         (_ (assert-eq (fx= (match (pf/runlength-decode rl-stream 65536) ((r/Ok s) (len s)) ((r/Err _) -1)) 32768)
+                       "o1 rl 32K"))
+         (png-in (mk-png-stream 64 256 0 19 0 (strbuf-new 17000)))
+         (_ (assert-eq (fx= (match (pf/png-unpredict png-in 256 1 8 65536) ((r/Ok s) (len s)) ((r/Err _) -1)) 16384)
+                       "o1 png 16K"))
+         (_ (assert-eq (fx= (len (pf/tiff-unpredict (sub big 0 16384) 256 1 8)) 16384) "o1 tiff8 16K"))
+         (_ (assert-eq (fx= (len (pf/tiff-unpredict (sub big 0 16384) 128 1 16)) 16384) "o1 tiff16 16K"))
+         (_ (assert-eq (fx= (len rl-in) 0) "empty helper")))
+    0))
+
+;; Builds a 32 KiB RunLength stream (256 repeats of 128 bytes each) for O(1)-stack Wasm32 no-tail-call stress.
+(def- mk-rl-big ((k i64) (sb !strbuf)) -> str
+  (if (fx<= k 0)
+    (strbuf-to-str (strbuf-push-byte! sb 128))
+    (mk-rl-big (fx- k 1) (strbuf-push-byte! (strbuf-push-byte! sb 129) (fxand k 255)))))
+
+;; Encodes a (r/Result str str) deterministically into st = (sb . cnt) and increments cnt by 1.
+(def- push-res ((st (pair strbuf i64)) (res (r/Result str str))) -> (pair strbuf i64)
+  (let ((out (car st)) (cnt (fx+ (cdr st) 1)))
+    (match res
+      ((r/Ok s)
+       (cons (strbuf-push-byte! (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! out "OK:") (str (len s))) (cat ":" s)) 30) cnt))
+      ((r/Err e) (cons (strbuf-push-byte! (strbuf-push-str! (strbuf-push-str! out "ER:") e) 30) cnt)))))
+
+;; Encodes a plain string case deterministically into st = (sb . cnt) and increments cnt by 1.
+(def- push-str-case ((st (pair strbuf i64)) (s str)) -> (pair strbuf i64)
+  (cons (strbuf-push-byte! (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! (car st) "ST:") (str (len s))) (cat ":" s)) 30)
+        (fx+ (cdr st) 1)))
+
+;; Encodes a (r/Result str str) + cost deterministically into st = (sb . cnt) and increments cnt by 1.
+(def- push-res-cost ((st (pair strbuf i64)) (res (r/Result str str)) (cost i64)) -> (pair strbuf i64)
+  (push-res (cons (strbuf-push-byte! (strbuf-push-str! (car st) (str cost)) 58) (cdr st)) res))
+
+;; Appends 0..33 lengths of asciihex-encode and round-trip decode (136 cases).
+(def- cases-ahx-rt ((k i64) (st (pair strbuf i64))) -> (pair strbuf i64)
+  (if (fx> k 33)
+    st
+    (let* ((raw (gen-bytes k (fx+ 101 (fx* k 17)) (strbuf-new k)))
+           (enc (pf/asciihex-encode raw))
+           (s1 (push-str-case st enc))
+           (s2 (push-res s1 (pf/asciihex-decode enc 1024)))
+           (s3 (push-res s2 (pf/asciihex-decode enc (fx- k 1))))
+           (s4 (push-res s3 (pf/asciihex-decode enc k))))
+      (cases-ahx-rt (fx+ k 1) s4))))
+
+;; Sweeps rotated probe bytes (b + lane) across lanes 0..7 in asciihex-decode covering all 0..255 (256 cases).
+(def- cases-ahx-lanes ((lane i64) (b i64) (st (pair strbuf i64))) -> (pair strbuf i64)
+  (cond
+    ((fx>= lane 8) st)
+    ((fx>= b 256) (cases-ahx-lanes (fx+ lane 1) 0 st))
+    (t (let* ((pfx (rep-byte 65 lane (strbuf-new 8)))
+              (sfx (rep-byte 97 (fx- 15 lane) (strbuf-new 16)))
+              (inp (cat "01234567" pfx (bytes-byte (fx+ b lane)) sfx ">")))
+         (cases-ahx-lanes lane (fx+ b 8) (push-res st (pf/asciihex-decode inp 64)))))))
+
+;; Applies asciihex-decode across all caps for one input.
+(def- ahx-caps ((inp str) (caps (list i64)) (st (pair strbuf i64))) -> (pair strbuf i64)
+  (if (null caps) st (ahx-caps inp (cdr caps) (push-res st (pf/asciihex-decode inp (car caps))))))
+
+;; Cross-product of inputs x caps for asciihex-decode.
+(def- ahx-grid ((inps (list str)) (caps (list i64)) (st (pair strbuf i64))) -> (pair strbuf i64)
+  (if (null inps) st (ahx-grid (cdr inps) caps (ahx-caps (car inps) caps st))))
+
+;; Specific asciihex edge cases: odd digits, ws, caps, error precedence, > termination (223 cases).
+(def- cases-ahx-edges ((st (pair strbuf i64))) -> (pair strbuf i64)
+  (let* ((a256 (all-256 0 (strbuf-new 256)))
+         (e256 (pf/asciihex-encode a256))
+         (inputs (list "" ">" "4" "4>" "41" "41>" "414" "414>" " 41 42 >"
+                       (cat "\t\r\n" (bytes-byte 12) (bytes-byte 0) " 6162636465666768>")
+                       "4142434445464748ZZ" "41424344454647ZZ" "4142ZZ" "414243ZZ"
+                       "0123456789abcdefABCDEF0123456789>" "deadBEEF00ff807f>"
+                       (cat "41424344" (bytes-byte 128) "45464748>")
+                       (cat "41424344" (bytes-byte 255) "45464748>")
+                       (cat "41424344" (bytes-byte 0) "45464748>")
+                       (cat "41424344" (bytes-byte 62) "ZZINVALID")))
+         (caps (list -1 0 1 2 3 4 5 7 8 16 1000))
+         (s1 (ahx-grid inputs caps st))
+         (s2 (push-str-case s1 e256))
+         (s3 (push-res s2 (pf/asciihex-decode e256 256))))
+    (push-res s3 (pf/asciihex-decode e256 255))))
+
+;; Appends 0..33 lengths of ascii85-encode and round-trip decode (170 cases).
+(def- cases-a85-rt ((k i64) (st (pair strbuf i64))) -> (pair strbuf i64)
+  (if (fx> k 33)
+    st
+    (let* ((raw (gen-bytes k (fx+ 503 (fx* k 29)) (strbuf-new k)))
+           (enc (pf/ascii85-encode raw))
+           (s1 (push-str-case st enc))
+           (s2 (push-res s1 (pf/ascii85-decode enc 1024)))
+           (s3 (push-res s2 (pf/ascii85-decode (cat " \t<~" enc) 1024)))
+           (s4 (push-res s3 (pf/ascii85-decode enc (fx- k 1))))
+           (s5 (push-res s4 (pf/ascii85-decode enc k))))
+      (cases-a85-rt (fx+ k 1) s5))))
+
+;; Sweeps rotated probe bytes (b + lane) across lanes 0..7 in ascii85-decode covering all 0..255 (256 cases).
+(def- cases-a85-lanes ((lane i64) (b i64) (st (pair strbuf i64))) -> (pair strbuf i64)
+  (cond
+    ((fx>= lane 8) st)
+    ((fx>= b 256) (cases-a85-lanes (fx+ lane 1) 0 st))
+    (t (let* ((pfx (rep-byte 33 lane (strbuf-new 8)))
+              (sfx (rep-byte 65 (fx- 9 lane) (strbuf-new 10)))
+              (inp (cat "87cUR" pfx (bytes-byte (fx+ b lane)) sfx "~>")))
+         (cases-a85-lanes lane (fx+ b 8) (push-res st (pf/ascii85-decode inp 64)))))))
+
+;; Encodes and round-trips a list of raw strings through ascii85.
+(def- a85-enc-list ((rs (list str)) (st (pair strbuf i64))) -> (pair strbuf i64)
+  (if (null rs)
+    st
+    (let* ((e (pf/ascii85-encode (car rs)))
+           (s1 (push-str-case st e)))
+      (a85-enc-list (cdr rs) (push-res s1 (pf/ascii85-decode e 1024))))))
+
+;; Applies ascii85-decode across all caps for one input.
+(def- a85-caps ((inp str) (caps (list i64)) (st (pair strbuf i64))) -> (pair strbuf i64)
+  (if (null caps) st (a85-caps inp (cdr caps) (push-res st (pf/ascii85-decode inp (car caps))))))
+
+;; Cross-product of inputs x caps for ascii85-decode.
+(def- a85-grid ((inps (list str)) (caps (list i64)) (st (pair strbuf i64))) -> (pair strbuf i64)
+  (if (null inps) st (a85-grid (cdr inps) caps (a85-caps (car inps) caps st))))
+
+;; Specific ascii85 encode/decode boundaries (322 cases).
+(def- cases-a85-edges ((st (pair strbuf i64))) -> (pair strbuf i64)
+  (let* ((a256 (all-256 0 (strbuf-new 256)))
+         (raws (list "" (bytes-byte 0) (cat (bytes-byte 0) (bytes-byte 0))
+                     (cat (bytes-byte 0) (bytes-byte 0) (bytes-byte 0))
+                     (rep-byte 0 4 (strbuf-new 4)) (rep-byte 0 8 (strbuf-new 8)) (rep-byte 0 9 (strbuf-new 9))
+                     (rep-byte 255 4 (strbuf-new 4)) (rep-byte 255 5 (strbuf-new 5)) (rep-byte 128 8 (strbuf-new 8))
+                     a256))
+         (decs (list "" "~>" "<~~>" " \t\n<~87cURD_*#4DfTZ)+T~>" "z~>" "zzz~>" "zz@:E^~>"
+                     "s8W-!~>" "s8W-\"~>" "uuuuu~>" "s8W-~>" "a~>" "ab~>" "abc~>" "abcd~>"
+                     "87cUR~x" "87cUR~" "87cUR" "a z~>" "87cUR z 87cUR~>"
+                     (cat "87cUR" (bytes-byte 128) "87cUR~>") (cat "87cUR" (bytes-byte 32) "87cUR~>")
+                     (cat "87cUR" (bytes-byte 118) "87cUR~>") (cat "87cUR" (bytes-byte 117) "!!!!~>")
+                     "s8W-\"87cUR~>"))
+         (caps (list -1 0 1 2 3 4 5 7 8 11 12 1000)))
+    (a85-grid decs caps (a85-enc-list raws st))))
+
+;; Applies runlength-decode across all caps for one input.
+(def- rl-caps ((inp str) (caps (list i64)) (st (pair strbuf i64))) -> (pair strbuf i64)
+  (if (null caps) st (rl-caps inp (cdr caps) (push-res st (pf/runlength-decode inp (car caps))))))
+
+;; Cross-product of inputs x caps for runlength-decode.
+(def- rl-grid ((inps (list str)) (caps (list i64)) (st (pair strbuf i64))) -> (pair strbuf i64)
+  (if (null inps) st (rl-grid (cdr inps) caps (rl-caps (car inps) caps st))))
+
+;; RunLengthDecode test cases (112 cases).
+(def- cases-rl ((st (pair strbuf i64))) -> (pair strbuf i64)
+  (let* ((s0 "")
+         (s1 (bytes-byte 128))
+         (s2 (cat (bytes-byte 0) "A" (bytes-byte 255) "B" (bytes-byte 129) "Z" (bytes-byte 128) "TAIL"))
+         (s3 (cat (bytes-byte 127) (gen-bytes 128 77 (strbuf-new 128)) (bytes-byte 130) (bytes-byte 255)))
+         (s4 (cat (bytes-byte 5) "ab"))
+         (s5 (bytes-byte 200))
+         (s6 (cat (bytes-byte 240) (bytes-byte 0) (bytes-byte 240) (bytes-byte 128) (bytes-byte 240) (bytes-byte 255) (bytes-byte 128)))
+         (s7 (cat (bytes-byte 129) "X" (bytes-byte 129) "Y" (bytes-byte 129) "Z"))
+         (inps (list s0 s1 s2 s3 s4 s5 s6 s7))
+         (caps (list -1 0 1 2 7 8 15 16 127 128 129 255 256 1000)))
+    (rl-grid inps caps st)))
+
+;; Builds a PNG-filtered stream of rows with alternating filter bytes 0..4 and optional short tail.
+(def- mk-png-stream ((rows i64) (rb i64) (short i64) (seed i64) (r i64) (sb !strbuf)) -> str
+  (if (fx>= r rows)
+    (strbuf-to-str sb)
+    (let* ((ft (fxmod (fx+ r seed) 5))
+           (rlen (if (and (fx= r (fx- rows 1)) (fx> short 0)) short rb))
+           (row (gen-bytes rlen (fx+ seed (fx* r 31)) (strbuf-new rlen))))
+      (mk-png-stream rows rb short seed (fx+ r 1) (strbuf-push-str! (strbuf-push-byte! sb ft) row)))))
+
+;; Runs png-unpredict on each (cols colors bpc rows short) spec and several caps.
+(def- png-specs ((specs (list (list i64))) (st (pair strbuf i64))) -> (pair strbuf i64)
+  (if (null specs)
+    st
+    (let* ((sp (car specs)) (cols (nth 0 sp)) (colors (nth 1 sp)) (bpc (nth 2 sp)) (rows (nth 3 sp)) (sh (nth 4 sp))
+           (rb (fxshr (fx+ (fx* (fx* cols colors) bpc) 7) 3))
+           (s (mk-png-stream rows rb sh (fx+ (fx* cols 7) colors) 0 (strbuf-new (fx* rows (fx+ rb 1)))))
+           (tot (fx* rows rb))
+           (s1 (push-res st (pf/png-unpredict s cols colors bpc tot)))
+           (s2 (push-res s1 (pf/png-unpredict s cols colors bpc (fx- tot 1))))
+           (s3 (push-res s2 (pf/png-unpredict s cols colors bpc -1))))
+      (png-specs (cdr specs) s3))))
+
+;; Tests PNG unpredict across bpp 1..16, bpc 1..16, filters 0..4, short tails, bad filters, invalid parms, caps (69 cases).
+(def- cases-png ((st (pair strbuf i64))) -> (pair strbuf i64)
+  (let* ((specs (list (list 1 1 8 4 0) (list 7 1 8 5 0) (list 8 1 8 5 0) (list 19 1 8 6 0) (list 19 1 8 6 5)
+                      (list 17 2 8 5 0) (list 17 3 8 6 0) (list 17 3 8 6 7) (list 16 4 8 6 0) (list 13 4 8 5 3)
+                      (list 9 5 8 4 0) (list 9 6 8 4 0) (list 7 7 8 4 0) (list 7 8 8 4 0) (list 5 12 8 3 0)
+                      (list 15 1 1 4 0) (list 15 3 2 4 0) (list 11 3 4 4 0) (list 9 3 16 4 0) (list 7 4 16 4 3)))
+         (s1 (png-specs specs st))
+         (s2 (push-res s1 (pf/png-unpredict "" 10 3 8 100)))
+         (s3 (push-res s2 (pf/png-unpredict "" 10 3 8 -1)))
+         (s4 (push-res s3 (pf/png-unpredict "abc" 0 1 8 100)))
+         (s5 (push-res s4 (pf/png-unpredict "abc" 16777217 1 8 100)))
+         (s6 (push-res s5 (pf/png-unpredict "abc" 1 17 8 100)))
+         (s7 (push-res s6 (pf/png-unpredict "abc" 1 1 17 100)))
+         (s8 (push-res s7 (pf/png-unpredict (cat (bytes-byte 0) "ab") 10 1 8 100)))
+         (s9 (push-res s8 (pf/png-unpredict (cat (bytes-byte 5) "abcdefgh") 8 1 8 100))))
+    (push-res s9 (pf/png-unpredict (cat (bytes-byte 255) "abcdefgh") 8 1 8 100))))
+
+;; Runs tiff-unpredict on each spec.
+(def- tiff-specs ((specs (list (list i64))) (st (pair strbuf i64))) -> (pair strbuf i64)
+  (if (null specs)
+    st
+    (let* ((sp (car specs)) (cols (nth 0 sp)) (colors (nth 1 sp)) (bpc (nth 2 sp)) (rows (nth 3 sp)) (sh (nth 4 sp))
+           (rb (if (and (fx>= cols 1) (fx>= colors 1) (fx>= bpc 1)) (fxshr (fx+ (fx* (fx* cols colors) bpc) 7) 3) 4))
+           (n (if (fx> sh 0) (fx+ (fx* (fx- rows 1) rb) sh) (fx* rows rb)))
+           (s (gen-bytes n (fx+ (fx* cols 13) bpc) (strbuf-new n))))
+      (tiff-specs (cdr specs) (push-str-case st (pf/tiff-unpredict s cols colors bpc))))))
+
+;; Tests tiff-unpredict across bpc 1, 2, 4, 8, 16, unsupported bpc, colors 1..8, short tails, invalid parms (21 cases).
+(def- cases-tiff ((st (pair strbuf i64))) -> (pair strbuf i64)
+  (let* ((specs (list (list 1 1 8 4 0) (list 17 1 8 5 0) (list 17 1 8 5 7) (list 13 2 8 4 0)
+                      (list 19 3 8 5 0) (list 19 3 8 5 11) (list 16 4 8 5 0) (list 11 5 8 4 0)
+                      (list 11 6 8 4 0) (list 9 8 8 4 0) (list 13 1 16 4 0) (list 9 3 16 4 5)
+                      (list 7 4 16 3 0) (list 17 1 1 4 0) (list 13 3 2 4 0) (list 15 3 4 4 3)
+                      (list 10 3 3 2 0) (list 0 1 8 1 0) (list 10 0 8 1 0) (list 10 17 8 1 0)))
+         (s1 (tiff-specs specs st)))
+    (push-str-case s1 (pf/tiff-unpredict "" 10 3 8))))
+
+;; Bit-packs LZW codes into sb using a recursive byte flusher.
+(def- lzw-pack ((codes (list (pair i64 i64))) (acc i64) (nb i64) (sb !strbuf)) -> str
+  (cond
+    ((fx>= nb 8)
+     (let ((sh (fx- nb 8)))
+       (lzw-pack codes (fxand acc (fx- (fxshl 1 sh) 1)) sh (strbuf-push-byte! sb (fxand (fxshr acc sh) 255)))))
+    ((null codes)
+     (strbuf-to-str (if (fx> nb 0) (strbuf-push-byte! sb (fxand (fxshl acc (fx- 8 nb)) 255)) sb)))
+    (t (let ((c (car (car codes))) (w (cdr (car codes))))
+         (lzw-pack (cdr codes) (fxor (fxshl acc w) c) (fx+ nb w) sb)))))
+
+;; Builds a synthetic valid LZW stream that grows past 9->10->11 bits and exercises KwKwK + clear code.
+(def- mk-lzw-growing ((i i64) (lim i64) (early i64) (size i64) (acc i64) (nb i64) (sb !strbuf)) -> str
+  (cond
+    ((fx>= nb 8)
+     (let ((sh (fx- nb 8)))
+       (mk-lzw-growing i lim early size (fxand acc (fx- (fxshl 1 sh) 1)) sh (strbuf-push-byte! sb (fxand (fxshr acc sh) 255)))))
+    ((fx> i lim)
+     (strbuf-to-str (if (fx> nb 0) (strbuf-push-byte! sb (fxand (fxshl acc (fx- 8 nb)) 255)) sb)))
+    ((fx= i lim)
+     (let* ((t1 (fx+ size early))
+            (w (cond ((fx< t1 512) 9) ((fx< t1 1024) 10) ((fx< t1 2048) 11) (t 12))))
+       (mk-lzw-growing (fx+ i 1) lim early size (fxor (fxshl acc w) 257) (fx+ nb w) sb)))
+    (t (let* ((t1 (fx+ size early))
+              (w (cond ((fx< t1 512) 9) ((fx< t1 1024) 10) ((fx< t1 2048) 11) (t 12)))
+              (c (cond ((fx= i 0) 256)
+                       ((fx= i 5) size)
+                       ((fx= i 600) 256)
+                       ((fx= (fxmod i 7) 0) (if (fx> size 260) (fx+ 258 (fxmod i (fx- size 258))) (fx+ 65 (fxmod i 26))))
+                       (t (fx+ 65 (fxmod i 26)))))
+              (ns (cond ((fx= c 256) 258)
+                        ((or (fx= i 1) (fx= i 601)) size)
+                        ((fx< size 4096) (fx+ size 1))
+                        (t size))))
+         (mk-lzw-growing (fx+ i 1) lim early ns (fxor (fxshl acc w) c) (fx+ nb w) sb)))))
+
+;; Applies lzw-decode across all caps for one input.
+(def- lzw-caps ((inp str) (early i64) (caps (list i64)) (st (pair strbuf i64))) -> (pair strbuf i64)
+  (if (null caps) st (lzw-caps inp early (cdr caps) (push-res st (pf/lzw-decode inp early (car caps))))))
+
+;; Cross-product of inputs x caps for lzw-decode at a given EarlyChange.
+(def- lzw-grid ((inps (list str)) (early i64) (caps (list i64)) (st (pair strbuf i64))) -> (pair strbuf i64)
+  (if (null inps) st (lzw-grid (cdr inps) early caps (lzw-caps (car inps) early caps st))))
+
+;; Tests LZWDecode (131 cases).
+(def- cases-lzw ((st (pair strbuf i64))) -> (pair strbuf i64)
+  (let* ((s-spec (cat (bytes-byte 128) (bytes-byte 11) (bytes-byte 96) (bytes-byte 80) (bytes-byte 34)
+                      (bytes-byte 12) (bytes-byte 12) (bytes-byte 133) (bytes-byte 1)))
+         (s-grow1 (mk-lzw-growing 0 1100 1 258 0 0 (strbuf-new 2048)))
+         (s-grow0 (mk-lzw-growing 0 1100 0 258 0 0 (strbuf-new 2048)))
+         (s-bad1 (lzw-pack (list (cons 256 9) (cons 258 9) (cons 257 9)) 0 0 (strbuf-new 8)))
+         (s-bad2 (lzw-pack (list (cons 256 9) (cons 65 9) (cons 300 9) (cons 257 9)) 0 0 (strbuf-new 8)))
+         (s-kw (lzw-pack (list (cons 256 9) (cons 65 9) (cons 258 9) (cons 259 9) (cons 257 9)) 0 0 (strbuf-new 8)))
+         (inps (list "" s-spec s-grow1 s-grow0 s-bad1 s-bad2 s-kw (sub s-grow1 0 17)))
+         (caps (list -1 0 1 5 10 50 500 100000))
+         (s1 (lzw-grid inps 1 caps st))
+         (s2 (lzw-grid inps 0 caps s1))
+         (s3 (push-res s2 (pf/lzw-decode s-spec -1 100)))
+         (s4 (push-res s3 (pf/lzw-decode s-spec 2 100))))
+    (push-res s4 (pf/lzw-decode s-spec 9999 100))))
+
+;; Records canonical-filter and image-filter? outputs.
+(def- name-loop ((ns (list str)) (st (pair strbuf i64))) -> (pair strbuf i64)
+  (if (null ns)
+    st
+    (let ((nm (car ns)))
+      (name-loop (cdr ns) (push-str-case st (cat (pf/canonical-filter nm) ":" (if (pf/image-filter? nm) "1" "0")))))))
+
+;; Tests canonical-filter, image-filter?, flate, and decode-chain / decode-chain-cost (25 cases).
+(def- cases-chains ((st (pair strbuf i64))) -> (pair strbuf i64)
+  (let* ((names (list "AHx" "A85" "LZW" "Fl" "RL" "CCF" "DCT" "JPXDecode" "JBIG2Decode" "Crypt" "Unknown" ""))
+         (s1 (name-loop names st))
+         (raw (gen-bytes 240 999 (strbuf-new 240)))
+         (z (pf/flate-encode raw 6))
+         (z-eol (cat z "\r\n " (bytes-byte 0)))
+         (z-bad-adler (cat (sub z 0 (fx- (len z) 1)) "X"))
+         (z-raw (sub z 2 (len z)))
+         (a85z (pf/ascii85-encode z))
+         (ahxz (pf/asciihex-encode z))
+         (p-png (po/PDict (list (cons "Predictor" (po/PInt 12)) (cons "Columns" (po/PInt 20)) (cons "Colors" (po/PInt 3)))))
+         (p-tiff (po/PDict (list (cons "Predictor" (po/PInt 2)) (cons "Columns" (po/PInt 20)) (cons "Colors" (po/PInt 3)))))
+         (p-crypt-ok (po/PDict (list (cons "Name" (po/PName "Identity")))))
+         (p-crypt-no (po/PDict (list (cons "Name" (po/PName "StdCF")))))
+         (png-z (pf/flate-encode (mk-png-stream 4 60 0 7 0 (strbuf-new 244)) 6))
+         (tiff-z (pf/flate-encode raw 6)))
+    (bind ((r0 (r/Result str str)) (w0 i64)) (pf/flate-decode-cost z 1000)
+      (bind ((r1 (r/Result str str)) (w1 i64)) (pf/flate-decode-cost z-eol 1000)
+        (bind ((r2 (r/Result str str)) (w2 i64)) (pf/flate-decode-cost z-bad-adler 1000)
+          (bind ((r3 (r/Result str str)) (w3 i64)) (pf/flate-decode-cost z-raw 1000)
+            (bind ((r4 (r/Result str str)) (w4 i64)) (pf/flate-decode-cost z 100)
+              (bind ((r5 (r/Result str str)) (w5 i64)) (pf/flate-decode-cost z -1)
+                (bind ((r6 (r/Result str str)) (w6 i64)) (pf/decode-chain-cost a85z (list (cons "A85" (po/PNull)) (cons "Fl" (po/PNull))) 1000)
+                  (bind ((r7 (r/Result str str)) (w7 i64)) (pf/decode-chain-cost ahxz (list (cons "AHx" (po/PNull)) (cons "FlateDecode" (po/PNull))) 1000)
+                    (bind ((r8 (r/Result str str)) (w8 i64)) (pf/decode-chain-cost png-z (list (cons "FlateDecode" p-png)) 1000)
+                      (bind ((r9 (r/Result str str)) (w9 i64)) (pf/decode-chain-cost tiff-z (list (cons "FlateDecode" p-tiff)) 1000)
+                        (bind ((r10 (r/Result str str)) (w10 i64)) (pf/decode-chain-cost "hi" (list (cons "Crypt" p-crypt-ok)) 100)
+                          (bind ((r11 (r/Result str str)) (w11 i64)) (pf/decode-chain-cost "hi" (list (cons "Crypt" p-crypt-no)) 100)
+                            (bind ((r12 (r/Result str str)) (w12 i64)) (pf/decode-chain-cost "hi" (list (cons "Bogus" (po/PNull))) 100)
+                              (let* ((s2 (push-res-cost s1 r0 w0))
+                                     (s3 (push-res-cost s2 r1 w1))
+                                     (s4 (push-res-cost s3 r2 w2))
+                                     (s5 (push-res-cost s4 r3 w3))
+                                     (s6 (push-res-cost s5 r4 w4))
+                                     (s7 (push-res-cost s6 r5 w5))
+                                     (s8 (push-res-cost s7 r6 w6))
+                                     (s9 (push-res-cost s8 r7 w7))
+                                     (s10 (push-res-cost s9 r8 w8))
+                                     (s11 (push-res-cost s10 r9 w9))
+                                     (s12 (push-res-cost s11 r10 w10))
+                                     (s13 (push-res-cost s12 r11 w11)))
+                                (push-res-cost s13 r12 w12)))))))))))))))))
+
+;; Computes the golden SHA-256 differential parity digest and exact record count pinned against bad627e20849.
+(def- compute-golden-digest () -> (pair str i64)
+  (let* ((s1 (cases-ahx-rt 0 (cons (strbuf-new 65536) 0)))
+         (s2 (cases-ahx-lanes 0 0 s1))
+         (s3 (cases-ahx-edges s2))
+         (s4 (cases-a85-rt 0 s3))
+         (s5 (cases-a85-lanes 0 0 s4))
+         (s6 (cases-a85-edges s5))
+         (s7 (cases-rl s6))
+         (s8 (cases-png s7))
+         (s9 (cases-tiff s8))
+         (s10 (cases-lzw s9))
+         (s11 (cases-chains s10)))
+    (cons (hex-str (sha256 (strbuf-to-str (car s11))) 0 (strbuf-new 64)) (cdr s11))))
+
+;; Entrypoint running all Wave-8J carry-free SWAR, 0-idiv, O(1)-stack, bounds, and 1,721-case golden-digest checks.
+(def main () -> str
+  (let* ((_ (check-ahx-pairs 0 0))
+         (_ (check-a85-pairs 0 0))
+         (_ (check-a85-lane5 0))
+         (_ (check-png-up-64k 0))
+         (_ (check-a85-div85 (list 0 1 84 85 86 7224 7225 7226 614124 614125 614126
+                                   52200624 52200625 52200626 2147483647 2147483648
+                                   2593187735 3000000000 4294967294 4294967295)))
+         (_ (check-edges-and-o1))
+         (gd (compute-golden-digest))
+         (dg (car gd))
+         (cnt (cdr gd))
+         (_ (assert-eq (fx= cnt 1721) (cat "golden record count mismatch: got " (str cnt))))
+         (_ (assert-eq (equal dg "a3e3e290555772c711d907751150278e703aeacc7932382831af4f8799111877")
+                       (cat "golden digest mismatch (" (str cnt) " records): got " dg))))
+    "ALL_TESTS_PASSED"))
