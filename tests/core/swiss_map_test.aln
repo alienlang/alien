@@ -564,6 +564,84 @@
          ((m sm/SwissMapI64) (sm/put! (sm/new) big 1)))
     (sm/sm-len m)))
 
+;; Insert collider keys [i..n) homed on grp into builtin map oracle (mirrors wrap-put-sm).
+(def- wrap-put-ref ((ref (map i64 i64)) (i i64) (n i64) (grp i64) (tag i64)) -> (map i64 i64)
+  (if (fx>= i n)
+    ref
+    (wrap-put-ref (map-put ref (collider-key i grp) (fx+ (fx* i 29) tag)) (fx+ i 1) n grp tag)))
+
+;; Insert collider keys [i..n) homed on grp into SwissMapI64 (mirrors wrap-put-ref).
+(def- wrap-put-sm ((m sm/SwissMapI64) (i i64) (n i64) (grp i64) (tag i64)) -> sm/SwissMapI64
+  (if (fx>= i n)
+    m
+    (wrap-put-sm (sm/put! m (collider-key i grp) (fx+ (fx* i 29) tag)) (fx+ i 1) n grp tag)))
+
+;; Verify collider keys [i..n) homed on grp against builtin map oracle via Dual-Body check-key.
+(def- wrap-check-range ((m &sm/SwissMapI64) (ref (map i64 i64)) (i i64) (n i64) (grp i64)) -> i64
+  (if (fx>= i n)
+    0
+    (let* ((k (collider-key i grp)) (has-r (map-has ref k)) (val-r (if has-r (map-get-or ref k 0) 0)))
+      (check-key m k has-r val-r)
+      (wrap-check-range m ref (fx+ i 1) n grp))))
+
+;; Delete selected collider indices ks homed on grp from builtin map oracle.
+(def- wrap-del-ref ((ref (map i64 i64)) (ks (list i64)) (grp i64)) -> (map i64 i64)
+  (if (null ks) ref (wrap-del-ref (map-del ref (collider-key (car ks) grp)) (cdr ks) grp)))
+
+;; Delete selected collider indices ks homed on grp from SwissMapI64.
+(def- wrap-del-sm ((m sm/SwissMapI64) (ks (list i64)) (grp i64)) -> sm/SwissMapI64
+  (if (null ks) m (wrap-del-sm (sm/del! m (collider-key (car ks) grp)) (cdr ks) grp)))
+
+;; Verify group-1 wraparound from last group (gmask = 3, base = 48 in cap 64) into group 0 (base = 0):
+;; covers inline group-1 insert, hit/miss lookup, delete, tombstone reuse, and overwrite vs builtin map.
+;; Seeds slot 0 with value 128 (0x80 == EMPTY byte) so an unmasked base1=64 read into KV bytes catches put! bugs.
+(def- test-group1-wraparound () -> i64
+  (let* ((k0 (collider-key 0 0))
+         ((m0 sm/SwissMapI64) (sm/put! (sm/with-capacity 56) k0 128))
+         (r0 (map-put (make-map) k0 128))
+         ((m1 sm/SwissMapI64) (wrap-put-sm m0 0 24 3 11))
+         (r1 (wrap-put-ref r0 0 24 3 11))
+         (_ (assert-eq (sm/sm-cap m1) 64 "wraparound setup cap == 64 (gmask == 3)"))
+         (_ (assert-eq (sm/sm-len m1) 25 "wraparound inserted 1 seed + 24 last-group keys"))
+         (_ (check-invariants m1))
+         ;; Keys 16..23 must wrap from full last group 3 (slots 48..63) into group 0 (slots 1..8 after seed slot 0).
+         (_ (assert-eq (sm/ctrl-at m1 1) 16 "wraparound key 16 lands at slot 1"))
+         (_ (assert-eq (sm/ctrl-at m1 8) 23 "wraparound key 23 lands at slot 8"))
+         (_ (check-key m1 k0 t 128))
+         (_ (wrap-check-range m1 r1 0 24 3))
+         (_ (check-key m1 (collider-key 99 3) nil 0))
+         (_ (check-key m1 (collider-key 100 3) nil 0))
+         ;; Delete 4 keys in full last group 3 (DELETED tombstones) and 3 wrapped keys in group 0 (EMPTY).
+         (gl1 (sm/sm-growth-left m1))
+         (dels (list 0 5 10 15 16 19 22))
+         ((m2 sm/SwissMapI64) (wrap-del-sm m1 dels 3))
+         (r2 (wrap-del-ref r1 dels 3))
+         (_ (check-invariants m2))
+         (_ (assert-eq (sm/sm-len m2) 18 "wraparound len drops to 18 after 7 deletes"))
+         (_ (assert-eq (sm/sm-growth-left m2) (fx+ gl1 3) "group-0 deletes reclaim 3 EMPTY, group-3 leave DELETED"))
+         (_ (wrap-check-range m2 r2 0 24 3))
+         ;; Insert 4 fresh last-group keys (reuse the 4 DELETED tombstones in group 3 -> gl unchanged).
+         ((m3 sm/SwissMapI64) (wrap-put-sm m2 40 44 3 71))
+         (r3 (wrap-put-ref r2 40 44 3 71))
+         (_ (check-invariants m3))
+         (_ (assert-eq (sm/sm-cap m3) 64 "tombstone reuse keeps cap == 64"))
+         (_ (assert-eq (sm/sm-growth-left m3) (fx+ gl1 3) "4 last-group tombstones reused without consuming gl"))
+         ;; Insert 2 more last-group keys (group 3 full again -> wrap into group 0 EMPTY) + overwrite wrapped key.
+         ((m4 sm/SwissMapI64) (wrap-put-sm m3 44 46 3 71))
+         (r4 (wrap-put-ref r3 44 46 3 71))
+         (kw (collider-key 17 3))
+         (kh (collider-key 1 3))
+         ((m5 sm/SwissMapI64) (sm/put! (sm/put! m4 kw 919191) kh 818181))
+         (r5 (map-put (map-put r4 kw 919191) kh 818181))
+         (_ (check-invariants m5))
+         (_ (assert-eq (sm/sm-cap m5) 64 "post-wraparound cap remains 64"))
+         (_ (assert-eq (sm/sm-len m5) (map-len r5) "post-wraparound len matches builtin map"))
+         (_ (check-key m5 k0 t 128))
+         (_ (wrap-check-range m5 r5 0 24 3))
+         (_ (wrap-check-range m5 r5 40 46 3))
+         (_ (check-key m5 (collider-key 101 3) nil 0)))
+    (sm/sm-len m5)))
+
 ;; Pure test entry point following tests/run_pkg_test.aln convention (no top-level call).
 (def main () -> str
   (let* ((c0 (test-simd-and-caps))
@@ -572,8 +650,10 @@
          (c3 (test-deleted-reuse-and-colliders))
          (c3m (test-multi-home-overflow-cursors))
          (c3d (test-del-slow-regression))
+         (c3w (test-group1-wraparound))
          (c4 (test-deletion-storm))
          (dsum (diff-loop (sm/new) (make-map) 0 20000 31415926535 0 0 0 0 0 0 0)))
     (cat "ALL_TESTS_PASSED swiss_map hash_pairs=" (str c0)
          " unit=" (str c1) " cap=" (str c2) " colliders=" (str c3)
-         " multi_home=" (str c3m) " del_slow=" (str c3d) " storm_cap=" (str c4) " " dsum)))
+         " multi_home=" (str c3m) " del_slow=" (str c3d) " wrap=" (str c3w)
+         " storm_cap=" (str c4) " " dsum)))
