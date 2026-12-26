@@ -221,9 +221,9 @@
   (def- min-seen-di ((w &i32-vec) (d i64)) -> i64
     (cond ((fx>= d 30) 0) ((fx> (i32-vec-ref w (fx+ 14366 d)) 0) d) (t (min-seen-di w (fx+ d 1)))))
 
-  ;; Populates stream-constant len_info (13312) and len_tok (14464) LUTs (only 256 iters; dist uses branchless clz).
+  ;; Populates stream-constant len_info (13312) and len_tok (14464) LUTs (only 256 iters, 0-BCE; dist uses branchless clz).
   (def- init-l1-luts! ((w !i32-vec) (k i64)) -> !i32-vec
-    (if (fx>= k 256) w
+    (if (or (fx>= k 256) (fx< k 0) (fx< (i32-vec-len w) 14723)) w
       (let* ((ln (fx+ k 3))
              (li (cond ((fx<= ln 10) k) ((fx= ln 258) 28)
                        (t (let ((e (fx- 61 (i64-clz k))))
@@ -237,7 +237,7 @@
   ;; Builds per-block pre-combined len_emit[3..258] (12800) and 512-entry dist_emit[0..511] (13568), whose entries pack
   ;; (dcode << 8) | (dcl << 4) | ex. The extra bits are the low ex bits of dist - 1, so no base is stored.
   (def- build-emit-luts! ((w !i32-vec) (k i64)) -> !i32-vec
-    (if (fx>= k 256) w
+    (if (or (fx>= k 256) (fx< k 0) (fx< (i32-vec-len w) 14080)) w
       (let* ((li-x (i32-vec-ref w (fx+ 13312 (fxand k 255))))
              (li (fxshr li-x 8)) (lex (fxand li-x 255))
              (le (i32-vec-ref w (fx+ 593 (fxand li 31))))
@@ -331,9 +331,9 @@
                (scan-train-tag s (i32-vec-set w1 (fx+ 4608 (fxand ns 8191)) (utok-lit (u64-fx w64 255))) (fx+ i 1) (fx+ ns 1) lim n max-toks)))
            (scan-train-tag s (i32-vec-set w1 (fx+ 4608 (fxand ns 8191)) (utok-lit (u64-fx w64 255))) (fx+ i 1) (fx+ ns 1) lim n max-toks))))))
 
-  ;; Tallies training tokens w[4608+k..4608+ns) into w[16..331] and marks observed symbols in w[14080..14395].
+  ;; Tallies training tokens w[4608+k..4608+ns) into w[16..331] and marks observed symbols in w[14080..14395] (0-BCE).
   (def- tally-train! ((w !i32-vec) (k i64) (ns i64)) -> !i32-vec
-    (if (fx>= k ns) w
+    (if (or (fx>= k ns) (fx< (i32-vec-len w) 14600)) w
       (let* ((v (i32-vec-ref w (fx+ 4608 (fxand k 8191))))
              (ls (fxand (fxshr v 23) 511))
              (di (fxand (fxshr v 13) 31))
@@ -449,15 +449,20 @@
               (hm0 (h5-mul w0))
               (sl0 (h5-slot hm0))
               (ent0 (h5-ent hm0 i))
+              (w1v (u64-shr w0 8))
+              (hm1 (h5-mul w1v))
+              (sl1 (h5-slot hm1))
+              (i1 (fx+ i 1))
+              (ent1 (h5-ent hm1 i1))
               (old0 (i32-vec-ref w sl0))
               ((w1 !i32-vec) (i32-vec-set w sl0 ent0))
+              (old1 (i32-vec-ref w1 sl1))
               (d0 (fxand (fx- ent0 old0) 2147483647)))
          (if (u64< (u64- (u64 d0) 1) 32768)
            (let* ((p0 (fx- i d0))
                   (x0 (u64-xor (bytes-u64-at s p0) w0)))
              (if (u64= (u64-and x0 4294967295) 0)
-               (let* ((hm1 (h5-mul (u64-shr w0 8)))
-                      ((w2 !i32-vec) (i32-vec-set w1 (h5-slot hm1) (h5-ent hm1 (fx+ i 1))))
+               (let* (((w2 !i32-vec) (i32-vec-set w1 sl1 ent1))
                       (x1 (u64-xor (bytes-u64-at s (fx+ p0 8)) (bytes-u64-at s (fx+ i 8))))
                       (bl (if (not (u64= (u64-or x0 x1) 0))
                             (ctz16 x0 x1)
@@ -470,16 +475,10 @@
                       (b1 (u64-or (u64 bb) (u64-shl (u64 (fxshr e0 9)) bc)))
                       (c1 (fx+ bc (fxand e0 31)))
                       ((o1 !u8-vec) (u8-vec-set-u32 out opos (u64-fx b1 4294967295))))
-                 (scan-direct-leaf s w1 (fxand (fx+ i 1) 134217727) lim o1
+                 (scan-direct-leaf s w1 (fxand i1 134217727) lim o1
                                    (fxand (fx+ opos (u64-fx (u64-shr (u64 c1) 3) 7)) 4294967295)
                                    (u64-fx (u64-shr b1 (fxand c1 56)) 255) (fxand c1 7) olim))))
-           (let* ((w1v (u64-shr w0 8))
-                  (hm1 (h5-mul w1v))
-                  (sl1 (h5-slot hm1))
-                  (i1 (fx+ i 1))
-                  (ent1 (h5-ent hm1 i1))
-                  (old1 (i32-vec-ref w1 sl1))
-                  ((w2 !i32-vec) (i32-vec-set w1 sl1 ent1))
+           (let* (((w2 !i32-vec) (i32-vec-set w1 sl1 ent1))
                   (d1 (fxand (fx- ent1 old1) 2147483647)))
              (if (u64< (u64- (u64 d1) 1) 32768)
                (let* ((e0 (i32-vec-ref w2 (fx+ 336 (u64-fx w0 255))))
