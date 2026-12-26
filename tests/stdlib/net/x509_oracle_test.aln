@@ -8,7 +8,9 @@
 ;;;   2. Fresh OpenSSL-generated 3-level Ed25519, ECDSA P-256, RSA-2048 PKCS#1 v1.5, and
 ;;;      RSA-2048 RSA-PSS chains, PKCS#8 keys, PKCS#10 CSRs, plus 7 negative security chains.
 ;;;   3. Alien-built X.509 v3 Ed25519/P-256 chains verified cleanly by openssl verify.
-;;; Prints [SKIP] cleanly if openssl is absent.
+;;;   4. Embedded copies of the two public Trustwave Global ECC roots, whose KeyUsage BIT STRING keeps untrimmed
+;;;      trailing zero bits (03 03 07 06 00), parsed and verified without host files or OpenSSL, then against OpenSSL.
+;;; Prints [SKIP] cleanly if openssl is absent (after check 4's OpenSSL-free half has run).
 
 (import result :as r)
 (import crypto :as crypto)
@@ -247,6 +249,90 @@
            (ok1 (match (x509/x509-verify-self-signed c) ((r/Ok v) (if v 1 0)) ((r/Err _) 0))))
       (check-ca-list (cdr certs) (cdr recs) (fx+ idx 1) (fx+ ss-ok ok1) f1))))
 
+;; Trustwave Global ECC P256 and P384 roots as one PEM bundle. Both encode KeyUsage as 03 03 07 06 00.
+(def- trustwave-roots-pem () -> str
+  (cat
+    "-----BEGIN CERTIFICATE-----\n"
+    "MIICYDCCAgegAwIBAgIMDWpfCD8oXD5Rld9dMAoGCCqGSM49BAMCMIGRMQswCQYD\n"
+    "VQQGEwJVUzERMA8GA1UECBMISWxsaW5vaXMxEDAOBgNVBAcTB0NoaWNhZ28xITAf\n"
+    "BgNVBAoTGFRydXN0d2F2ZSBIb2xkaW5ncywgSW5jLjE6MDgGA1UEAxMxVHJ1c3R3\n"
+    "YXZlIEdsb2JhbCBFQ0MgUDI1NiBDZXJ0aWZpY2F0aW9uIEF1dGhvcml0eTAeFw0x\n"
+    "NzA4MjMxOTM1MTBaFw00MjA4MjMxOTM1MTBaMIGRMQswCQYDVQQGEwJVUzERMA8G\n"
+    "A1UECBMISWxsaW5vaXMxEDAOBgNVBAcTB0NoaWNhZ28xITAfBgNVBAoTGFRydXN0\n"
+    "d2F2ZSBIb2xkaW5ncywgSW5jLjE6MDgGA1UEAxMxVHJ1c3R3YXZlIEdsb2JhbCBF\n"
+    "Q0MgUDI1NiBDZXJ0aWZpY2F0aW9uIEF1dGhvcml0eTBZMBMGByqGSM49AgEGCCqG\n"
+    "SM49AwEHA0IABH77bOYj43MyCMpg5lOcunSNGLB4kFKA3TjASh3RqMyTpJcGOMoN\n"
+    "FWLGjgEqZZ2q3zSRLoHB5DOSMcT9CTqmP62jQzBBMA8GA1UdEwEB/wQFMAMBAf8w\n"
+    "DwYDVR0PAQH/BAUDAwcGADAdBgNVHQ4EFgQUo0EGrJBt0UrrdaVKEJmzsaGLSvcw\n"
+    "CgYIKoZIzj0EAwIDRwAwRAIgB+ZU2g6gWrKuEZ+Hxbb/ad4lvvigtwjzRM4q3wgh\n"
+    "DDcCIC0mA6AFvWvR9lz4ZcyGbbOcNEhjhAnFjXca4syc4XR7\n"
+    "-----END CERTIFICATE-----\n"
+    "-----BEGIN CERTIFICATE-----\n"
+    "MIICnTCCAiSgAwIBAgIMCL2Fl2yZJ6SAaEc7MAoGCCqGSM49BAMDMIGRMQswCQYD\n"
+    "VQQGEwJVUzERMA8GA1UECBMISWxsaW5vaXMxEDAOBgNVBAcTB0NoaWNhZ28xITAf\n"
+    "BgNVBAoTGFRydXN0d2F2ZSBIb2xkaW5ncywgSW5jLjE6MDgGA1UEAxMxVHJ1c3R3\n"
+    "YXZlIEdsb2JhbCBFQ0MgUDM4NCBDZXJ0aWZpY2F0aW9uIEF1dGhvcml0eTAeFw0x\n"
+    "NzA4MjMxOTM2NDNaFw00MjA4MjMxOTM2NDNaMIGRMQswCQYDVQQGEwJVUzERMA8G\n"
+    "A1UECBMISWxsaW5vaXMxEDAOBgNVBAcTB0NoaWNhZ28xITAfBgNVBAoTGFRydXN0\n"
+    "d2F2ZSBIb2xkaW5ncywgSW5jLjE6MDgGA1UEAxMxVHJ1c3R3YXZlIEdsb2JhbCBF\n"
+    "Q0MgUDM4NCBDZXJ0aWZpY2F0aW9uIEF1dGhvcml0eTB2MBAGByqGSM49AgEGBSuB\n"
+    "BAAiA2IABGvaDXU1CDFHBa5FmVXxERMuSvgQMSOjfoPTfygIOiYaOs+Xgh+AtycJ\n"
+    "j9GOMMQKmw6sWASr9zZ9lCOkmwqKi6vr/TklZvFe/oyujUF5nQlgziip04pt89ZF\n"
+    "1PKYhDhloKNDMEEwDwYDVR0TAQH/BAUwAwEB/zAPBgNVHQ8BAf8EBQMDBwYAMB0G\n"
+    "A1UdDgQWBBRVqYSJ0sEyvRjLbKYHTsjnnb6CkDAKBggqhkjOPQQDAwNnADBkAjA3\n"
+    "AZKXRRJ+oPM+rRk6ct30UJMDEr5E0k9BpIycnR+j9sKS50gU/k6bpZFXrsY3crsC\n"
+    "MGclCrEMXu6pY5Jv5ZAL/mYiykf9ijH3g/56vxC+GCsej/YpHpRZ744hN8tRmKVu\n"
+    "Sw==\n"
+    "-----END CERTIFICATE-----\n"))
+
+;; Replace the only occurrence of old in s with new, or return "" when old is absent or repeated.
+(def- splice-one ((s str) (old str) (new str)) -> str
+  (let ((i (string-find s old 0)))
+    (if (or (fx< i 0) (fx>= (string-find s old (fx+ i 1)) 0))
+      ""
+      (cat (sub s 0 i) new (sub s (fx+ i (len old)) (len s))))))
+
+;; True iff a Trustwave root whose KeyUsage payload is replaced by ku-hex fails to parse with an error containing want.
+(def- trustwave-ku-rejected? ((der str) (ku-hex str) (want str)) -> bool
+  (match (crypto/hex-decode ku-hex)
+    ((r/Err _) nil)
+    ((r/Ok ku)
+     (let ((bad (splice-one der (bytes-concat (list (bytes-byte 3) (bytes-byte 3) (bytes-byte 7) (bytes-byte 6) (bytes-byte 0))) ku)))
+       (and (fx> (len bad) 0)
+            (match (x509/x509-parse-der bad) ((r/Err e) (s/contains e want)) ((r/Ok _) nil)))))))
+
+;; Check one embedded Trustwave root: KeyUsage mask, self-signature, pinned-root chain, and hostile KeyUsage variants.
+(def- check-trustwave-root ((c xext/X509Cert) (fp str) (fails (list str))) -> (list str)
+  (let* ((der (xext/x509cert-raw-der c))
+         (n (len der))
+         (exts (xext/x509cert-extensions c))
+         (now 1750000000)
+         (tampered (cat (sub der 0 (fx- n 1)) (bytes-byte (fxxor (byte der (fx- n 1)) 1)))))
+    (->> fails
+      (chk (equal (x509/x509-cert-fingerprint-sha256-hex c) fp) (cat "trustwave " fp ": fingerprint"))
+      (chk (fx= (xext/x509extensions-key-usage-bits exts) (fxor (xext/ku-key-cert-sign) (xext/ku-crl-sign)))
+        (cat "trustwave " fp ": KeyUsage must be exactly keyCertSign and cRLSign"))
+      (chk (match (x509/x509-verify-self-signed c) ((r/Ok v) v) ((r/Err _) nil)) (cat "trustwave " fp ": self-signature"))
+      (chk (r/ok-p (x509/x509-verify-chain c nil (list c) (x509/x509-verify-opts now))) (cat "trustwave " fp ": pinned root"))
+      (chk (r/err-p (x509/x509-verify-chain c nil (list c) (x509/x509-verify-opts 2400000000))) (cat "trustwave " fp ": expired"))
+      (chk (match (x509/x509-parse-der tampered)
+             ((r/Err _) t)
+             ((r/Ok bad) (match (x509/x509-verify-self-signed bad) ((r/Ok v) (not v)) ((r/Err _) t))))
+        (cat "trustwave " fp ": tampered signature rejected"))
+      (chk (trustwave-ku-rejected? der "0303070601" "padding") (cat "trustwave " fp ": nonzero KeyUsage padding rejected"))
+      (chk (trustwave-ku-rejected? der "0303070000" "at least one bit") (cat "trustwave " fp ": all-zero KeyUsage rejected")))))
+
+;; Parse the embedded Trustwave roots as one bundle and check each one, without host files or OpenSSL.
+(def- test-trustwave-roots ((fails (list str))) -> (list str)
+  (match (x509/x509-parse-pem-bundle (trustwave-roots-pem))
+    ((r/Err e) (cons (cat "trustwave bundle: parse failed: " e) fails))
+    ((r/Ok certs)
+     (if (not (fx= (len certs) 2))
+       (cons "trustwave bundle: expected 2 certificates" fails)
+       (->> fails
+         (check-trustwave-root (nth 0 certs) "945bbc825ea554f489d1fd51a73ddf2ea624ac7019a05205225c22a78ccfa8b4")
+         (check-trustwave-root (nth 1 certs) "55903859c8c0c3ebb8759ece4e2557225ff5758bbd38ebd48276601e1bd58097"))))))
+
 ;; Locate the host system CA bundle path, or return nil if absent.
 (def- find-ca-bundle () -> (? str) !fs-ro
   (cond
@@ -254,28 +340,32 @@
     ((sh/file-p "/etc/ssl/certs/ca-certificates.crt") "/etc/ssl/certs/ca-certificates.crt")
     (t nil)))
 
+;; Cross-check every certificate of one PEM bundle (named what in messages) against OpenSSL.
+(def- check-bundle-oracle ((ossl str) (td str) (what str) (txt str) (fails (list str)))
+                          -> (pair i64 (list str)) (!io !fs !exec)
+  (match (x509/x509-parse-pem-bundle txt)
+    ((r/Err e) (cons 0 (cons (cat what ": parse failed: " e) fails)))
+    ((r/Ok certs)
+     (let* ((n (write-ca-pems certs td 0))
+            (script (cat "i=0; while [ $i -lt " (str n) " ]; do f=\"" td "/ca_$i.pem\"; "
+                         "\"" ossl "\" x509 -in \"$f\" -noout -fingerprint -sha256 -serial -dates -subject -issuer -nameopt RFC2253,-esc_msb -text; "
+                         "if OPENSSL_ENABLE_SHA1_SIGNATURES=1 \"" ossl "\" verify -no-CApath -no-CAstore -check_ss_sig -CAfile \"$f\" \"$f\" >/dev/null 2>&1; then echo SELFVERIFY=OK; else echo SELFVERIFY=FAIL; fi; "
+                         "echo '===CA_REC_END==='; i=$((i+1)); done")))
+       (match (run-ok (list "/bin/sh" "-c" script))
+         ((r/Err e) (cons n (cons (cat what ": openssl batch failed: " e) fails)))
+         ((r/Ok out)
+          (let* ((recs (s/split-str out "===CA_REC_END==="))
+                 (res (check-ca-list certs recs 0 0 fails)))
+            (print (cat "  [OK] " what ": parsed=" (str n) "/" (str n)
+                        " openssl-parity=100% self-verified=" (str (car res)) "/" (str n)))
+            (cons n (cdr res)))))))))
+
 ;; Run Section 1: cross-check all real Root CAs in the host CA bundle against OpenSSL.
 (def- test-ca-bundle-oracle ((ossl str) (td str) (fails (list str))) -> (pair i64 (list str)) (!io !fs !exec)
   (let ((bundle-path (find-ca-bundle)))
     (if (null bundle-path)
       (progn (print "[SKIP] ca-bundle oracle: system CA bundle not found") (cons 0 fails))
-      (let ((txt (read-file bundle-path)))
-        (match (x509/x509-parse-pem-bundle txt)
-          ((r/Err e) (cons 0 (cons (cat "ca-bundle: parse failed: " e) fails)))
-          ((r/Ok certs)
-           (let* ((n (write-ca-pems certs td 0))
-                  (script (cat "i=0; while [ $i -lt " (str n) " ]; do f=\"" td "/ca_$i.pem\"; "
-                               "\"" ossl "\" x509 -in \"$f\" -noout -fingerprint -sha256 -serial -dates -subject -issuer -nameopt RFC2253,-esc_msb -text; "
-                               "if OPENSSL_ENABLE_SHA1_SIGNATURES=1 \"" ossl "\" verify -no-CApath -no-CAstore -check_ss_sig -CAfile \"$f\" \"$f\" >/dev/null 2>&1; then echo SELFVERIFY=OK; else echo SELFVERIFY=FAIL; fi; "
-                               "echo '===CA_REC_END==='; i=$((i+1)); done")))
-             (match (run-ok (list "/bin/sh" "-c" script))
-               ((r/Err e) (cons n (cons (cat "ca-bundle: openssl batch failed: " e) fails)))
-               ((r/Ok out)
-                (let* ((recs (s/split-str out "===CA_REC_END==="))
-                       (res (check-ca-list certs recs 0 0 fails)))
-                  (print (cat "  [OK] system CA bundle: parsed=" (str n) "/" (str n)
-                              " openssl-parity=100% self-verified=" (str (car res)) "/" (str n)))
-                  (cons n (cdr res))))))))))))
+      (check-bundle-oracle ossl td "system CA bundle" (read-file bundle-path) fails))))
 
 ;; Generate one 3-level OpenSSL chain (Root -> Inter -> Leaf) plus CSR and PKCS#8 keys via OpenSSL CLI.
 (def- gen-openssl-chains-script ((ossl str) (td str)) -> str
@@ -507,16 +597,20 @@
 
 ;; Main entry point running all real-world OpenSSL differential oracle checks.
 (def main () -> i64 (!io !fs !exec)
-  (let ((ossl (find-tool "/usr/bin/openssl" "openssl")))
-    (if (null ossl)
-      (progn
-        (print "[SKIP] exp_x509_oracle: openssl not found")
-        (print "X509_ORACLE_SKIP")
-        0)
+  (let ((ossl (find-tool "/usr/bin/openssl" "openssl"))
+        (tw (test-trustwave-roots nil)))
+    (cond
+      ((and (null ossl) (null tw))
+       (print "[SKIP] exp_x509_oracle: openssl not found")
+       (print "X509_ORACLE_SKIP")
+       0)
+      ((null ossl) (print (cat "X509_ORACLE_FAIL " (str (reverse tw)))) 1)
+      (t
       (let ((td (sh/mktemp-dir "x509_oracle")))
         (if (null td)
           (progn (print "[FAIL] exp_x509_oracle: failed to create temp directory") 1)
-          (let* ((f0 (test-openssl-pk-tag-selfcheck nil))
+          (let* ((f0 (cdr (check-bundle-oracle ossl td "embedded Trustwave roots" (trustwave-roots-pem)
+                             (test-openssl-pk-tag-selfcheck tw))))
                  (ca-res (test-ca-bundle-oracle ossl td f0))
                  (ca-n (car ca-res))
                  (f1 (cdr ca-res))
@@ -528,4 +622,4 @@
                 0)
               (progn
                 (print (cat "X509_ORACLE_FAIL count=" (str (len f2)) " " (str (reverse f2))))
-                1))))))))
+                1)))))))))
