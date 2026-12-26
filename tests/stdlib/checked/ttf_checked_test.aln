@@ -1,5 +1,5 @@
 ;;; tests/stdlib/checked/ttf_checked_test.aln -- OpenType / TrueType SFNT Checked Codec (#34)
-;;; Anti-CVE Validator, Canonical Minimal SFNT Encoder, lib/ttf.aln Interop,
+;;; Anti-CVE Validator, Canonical Minimal SFNT Encoder, lib/graphics_mods/ttf.aln Interop,
 ;;; Zero-Alloc Reuse & Multi-Target Test Suite
 ;;; (`--caps none --strict-types --fail-on-opt-fallback`).
 ;;; Clean-room checked-wire pattern inspired by anthropics/rattle
@@ -44,7 +44,7 @@
       (fx+ p 2) (fxand (fxshr v 8) 255))
     (fx+ p 3) (fxand v 255)))
 
-;; Convert u8-vec[i..end) to a binary string for lib/ttf.aln interop.
+;; Convert u8-vec[i..end) to a binary string for lib/graphics_mods/ttf.aln interop.
 (def- u8-to-str-loop ((buf u8-vec) (i i64) (end i64) (acc (list str))) -> str
   (if (fx>= i end)
     (bytes-concat (reverse acc))
@@ -329,7 +329,7 @@
            ((m1 !i64-vec) (tc/ttf-validate-into b1 0 296 31 64 65536 64 meta)))
       (spin-zero-alloc (fx+ i 1) n b1 m1))))
 
-;; Test 0xAA-filled non-zero-wp=7 encoder canary, all 10 meta slots, stale clear, and real lib/ttf.aln interop.
+;; Test 0xAA-filled non-zero-wp=7 encoder canary, all 10 meta slots, stale clear, and real lib/graphics_mods/ttf.aln interop.
 (def- test-0xaa-meta-and-ttf-interop () -> bool
   (let* ((enc7 (tc/ttf-encode-minimal-into 1000 500 (u8-vec-make 310 170) 7))
          ((m0 !i64-vec) (tc/ttf-validate-into enc7 7 303 31 64 65536 64 (tc/ttf-meta-new)))
@@ -343,7 +343,7 @@
          ;; 500-iteration zero-alloc reuse spin
          ((m2 !i64-vec) (spin-zero-alloc 0 500 (u8-vec-make 296 170) m1))
          (rc2 (tc/ttf-meta-rc m2))
-         ;; Real lib/ttf.aln interop: parse encoded 296-byte minimal TrueType SFNT font
+         ;; Real lib/graphics_mods/ttf.aln interop: parse encoded 296-byte minimal TrueType SFNT font
          (font-str (u8-to-str-loop enc7 7 303 nil))
          (interop-ok
            (match (ttf/ttf-parse font-str)
@@ -370,7 +370,7 @@
       (fx= e0 -2) (fx= e1 -1) (fx= e8 -1) (fx= e9 -1)
       ;; Zero-alloc spin succeeds
       (fx= rc2 296)
-      ;; Real lib/ttf.aln interop succeeds
+      ;; Real lib/graphics_mods/ttf.aln interop succeeds
       interop-ok)))
 
 ;; Test strict alignment physical zero-pad/bounds, exact head.len==54 & loca.len==need,
@@ -466,7 +466,7 @@
       (fx= (tc/ttf-encode-minimal-check 1000 max-fx 296 0) -1)
       (fx= (tc/ttf-encode-minimal-check 1000 500 max-fx max-fx) -12))))
 
-;; Real system font (DejaVuSans.ttf) bidirectional ttf_checked (flags=31) + lib/ttf.aln interop.
+;; Real system font (DejaVuSans.ttf) bidirectional ttf_checked (flags=31) + lib/graphics_mods/ttf.aln interop.
 (def real-system-font ((font-str str)) -> str
   (let* ((n (len font-str))
          (buf (str-to-u8-loop font-str 0 n (u8-vec-make n 0)))

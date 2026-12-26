@@ -52,7 +52,7 @@ Whenever building, updating, or deploying any interactive web or GitHub Pages Wa
   remote agent sessions. Never fabricate timings.
 - **Interactive Showcase GIFs (`docs/assets/<project>-showcase.gif`):** Every interactive UI/Wasm showcase
   (AlienTouch/AlienPic, AlienGames, AlienOS Desktop, AlienBrowser) must ship a pure-Alien generator
-  (`lib/gif_encode.aln` + `lib/png.aln`) with a fail-closed `--check` gate verifying GIF89a magic,
+  (`lib/image_mods/gif_encode.aln` + `lib/image_mods/png.aln`) with a fail-closed `--check` gate verifying GIF89a magic,
   dimensions (`640x400` default or clean `640x360`-`800x500` UI aspect ratio), frame count, and size cap
   (`<= 1.5 MiB` / `1,572,864 B` single-panel default; explicit cap for stacked multi-device captures).
   Visually inspect real keyframes and embed in BOTH `README.md` (icon-table row AND pillar section with a

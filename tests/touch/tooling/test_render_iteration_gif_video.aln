@@ -8,9 +8,9 @@
 ;;;   1. render_iteration_gif.aln --check exits 0
 ;;;   2. Live --combine in BOTH --layout stack (800x1216) and --layout 3pane (968x620)
 ;;;      on real committed docs/assets/showcases/touch-iteration-{ios,android}.gif with
-;;;      ALIENTOUCH_SIG: comment and lib/gif round-trip decode
+;;;      ALIENTOUCH_SIG: comment and lib/image_mods/gif round-trip decode
 ;;;   3. Live --platform ios and --platform android rendering from synthetic PNGs
-;;;      generated via lib/png + timing JSONs -> valid 860x700 GIF89a round-trip
+;;;      generated via lib/image_mods/png + timing JSONs -> valid 860x700 GIF89a round-trip
 ;;;   4. Live render_iteration_video.aln compiled with build/alien -O2 -> valid
 ;;;      1440x1080 RGB24 frames (4,665,600 B/frame, non-zero pixels, exit 0)
 ;;;      plus negative CLI/range/JSON/overflow/dangling-flag rejection checks.
@@ -39,7 +39,7 @@
            ((b3 !u8-vec) (u8-vec-set b2 (fx+ i 2) b)))
       (fill-rgb-loop b3 (fx+ i 3) n r g b))))
 
-;; Generate a solid w x h PNG file at path via lib/png.
+;; Generate a solid w x h PNG file at path via lib/image_mods/png.
 (def- write-synth-png ((path str) (w i64) (h i64) (r i64) (g i64) (b i64)) -> bool (!fs !try)
   (let ((rgb (fill-rgb-loop (u8-vec-make (fx* (fx* w h) 3) 0) 0 (fx* (fx* w h) 3) r g b)))
     (match (img/image-make w h 3 8 rgb)
@@ -59,7 +59,7 @@
                                (fxand (fx+ base-b (fx* i 7)) 255))))
       (if ok (write-seq8-pngs dir pfx (fx+ i 1) base-r base-g base-b) nil))))
 
-;; Populate synthetic 3-Act PhotoGram PNG frame directory (35 PNGs) via lib/png.
+;; Populate synthetic 3-Act PhotoGram PNG frame directory (35 PNGs) via lib/image_mods/png.
 (def- make-photo-frames-dir ((dir str)) -> bool (!fs !try)
   (let ((_ (sh/mkdir-p dir)))
     (and (write-seq8-pngs dir "a_s" 0 30 140 110)
@@ -70,7 +70,7 @@
          (write-synth-png (sh/path-join dir "n_restart.png") 60 120 245 158 11)
          (write-synth-png (sh/path-join dir "n_after.png") 60 120 239 68 68))))
 
-;; Populate synthetic classic 6-frame iOS PNG directory via lib/png.
+;; Populate synthetic classic 6-frame iOS PNG directory via lib/image_mods/png.
 (def- make-classic-ios-dir ((dir str)) -> bool (!fs !try)
   (let ((_ (sh/mkdir-p dir)))
     (and (write-synth-png (sh/path-join dir "ios_alien_before.png") 60 120 50 60 180)
@@ -80,7 +80,7 @@
          (write-synth-png (sh/path-join dir "ios_swiftui_restarting.png") 60 120 245 158 11)
          (write-synth-png (sh/path-join dir "ios_swiftui_after.png") 60 120 239 68 68))))
 
-;; Decode GIF at path via lib/gif and verify dimensions, min frame count, and optional comment substring.
+;; Decode GIF at path via lib/image_mods/gif and verify dimensions, min frame count, and optional comment substring.
 (def- verify-gif-roundtrip ((path str) (exp-w i64) (exp-h i64) (min-frames i64) (need-sig str))
     -> (pair bool str) (!fs-ro !try)
   (if (not (sh/file-p path))

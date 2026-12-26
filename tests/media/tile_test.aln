@@ -1170,7 +1170,7 @@
     (check-bad-png-types good-png lim bad-types))
   0)
 
-;; Regression: WebP VP8X reserved bits (matching lib/webp.aln parity), duplicate VP8X, single-dimension canvas
+;; Regression: WebP VP8X reserved bits (matching lib/webp_mods/webp.aln parity), duplicate VP8X, single-dimension canvas
 ;; mismatches, non-square stills, animated malformed VP8/VP8L, and BMP DIB sizes + planes checks.
 (def- test-container-parity-webp-bmp () -> i64 (!io)
   (let* ((lim (mt/tile-default-limits))

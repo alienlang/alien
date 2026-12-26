@@ -1,5 +1,5 @@
 ;;; bench/touch/render_iteration_combine.aln -- Dual-GIF lockstep combiner
-;;; supporting both --layout stack and --layout 3pane, built 100% on lib/gif
+;;; supporting both --layout stack and --layout 3pane, built 100% on lib/image_mods/gif
 ;;; streaming decode, render_iteration_draw, and render_iteration_codec.
 
 (module render_iteration_combine

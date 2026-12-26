@@ -1,6 +1,6 @@
 ;;; tests/stdlib/media/webp_checked_test.aln -- RFC 9649 WebP Anti-CVE Checked Validator,
-;;; Canonical 1x1 VP8L RGBA Encoder, Bidirectional lib/webp.aln + lib/webp_encode.aln
-;;; + lib/webp_vp8_enc.aln + lib/webp_anim_enc.aln Interop, Zero-Alloc Reuse &
+;;; Canonical 1x1 VP8L RGBA Encoder, Bidirectional lib/webp_mods/webp.aln + lib/webp_mods/webp_encode.aln
+;;; + lib/webp_mods/webp_vp8_enc.aln + lib/webp_mods/webp_anim_enc.aln Interop, Zero-Alloc Reuse &
 ;;; Multi-Target Test Suite (`--caps none --strict-types --fail-on-opt-fallback`).
 ;;; Clean-room checked-wire pattern inspired by anthropics/rattle
 ;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
@@ -23,7 +23,7 @@
 (def- u8-from-str ((s str)) -> u8-vec
   (str-to-u8-loop (u8-vec-make (len s) 0) s 0 (len s)))
 
-;; Copy `buf[pos..pos+n)` into `!strbuf` for `lib/webp.aln` decoding.
+;; Copy `buf[pos..pos+n)` into `!strbuf` for `lib/webp_mods/webp.aln` decoding.
 (def- u8-slice-to-str-loop ((sb !strbuf) (buf u8-vec) (i i64) (end i64)) -> !strbuf
   (if (fx>= i end)
     sb
@@ -496,25 +496,25 @@
            (fx= (u8-vec-ref bs 0) r) (fx= (u8-vec-ref bs 1) g)
            (fx= (u8-vec-ref bs 2) b) (fx= (u8-vec-ref bs 3) a)))))
 
-;; Test real bidirectional interop with `lib/webp.aln`, `lib/webp_encode.aln`,
-;; `lib/webp_vp8_enc.aln`, and `lib/webp_anim_enc.aln`.
+;; Test real bidirectional interop with `lib/webp_mods/webp.aln`, `lib/webp_mods/webp_encode.aln`,
+;; `lib/webp_mods/webp_vp8_enc.aln`, and `lib/webp_mods/webp_anim_enc.aln`.
 (def- test-lib-webp-interop () -> bool
   (let* ((im1 (make-solid-img 8 6 24 180 96 255))
          (im2 (make-solid-img 8 6 210 40 160 200))
-         ;; Direction A1: lib/webp_encode.aln (VP8L lossless) -> webp_checked
+         ;; Direction A1: lib/webp_mods/webp_encode.aln (VP8L lossless) -> webp_checked
          (r-ll (webp_enc/encode im1 t (ic/codec-default-limits)))
          (b-ll (if (res/ok-p r-ll) (u8-from-str (res/ok-val r-ll)) (u8-vec-make 0 0)))
          ((m-ll !i64-vec) (webp/webp-validate-into b-ll 0 (u8-vec-len b-ll) 0 64 4096 8 4096 64 (webp/webp-meta-new)))
          (rc-ll (webp/webp-meta-rc m-ll)) (k-ll (i64-vec-ref m-ll 1))
          (w-ll (i64-vec-ref m-ll 2)) (h-ll (i64-vec-ref m-ll 3))
-         ;; Direction A2: lib/webp_vp8_enc.aln (VP8 lossy) -> webp_checked
+         ;; Direction A2: lib/webp_mods/webp_vp8_enc.aln (VP8 lossy) -> webp_checked
          (im-rgb (make-solid-rgb-img 8 6 24 180 96))
          (r-v8 (webp_vp8/webp-encode-vp8 im-rgb 75))
          (b-v8 (if (res/ok-p r-v8) (u8-from-str (res/ok-val r-v8)) (u8-vec-make 0 0)))
          ((m-v8 !i64-vec) (webp/webp-validate-into b-v8 0 (u8-vec-len b-v8) 0 64 4096 8 4096 64 m-ll))
          (rc-v8 (webp/webp-meta-rc m-v8)) (k-v8 (i64-vec-ref m-v8 1))
          (w-v8 (i64-vec-ref m-v8 2)) (h-v8 (i64-vec-ref m-v8 3))
-         ;; Direction A3: lib/webp_anim_enc.aln (2-frame VP8X/ANIM/ANMF) -> webp_checked
+         ;; Direction A3: lib/webp_mods/webp_anim_enc.aln (2-frame VP8X/ANIM/ANMF) -> webp_checked
          (f1 (webp_anim/anim-frame-spec im1 0 0 100 nil nil nil 75))
          (f2 (webp_anim/anim-frame-spec im2 0 0 120 t nil nil 75))
          (r-an (webp_anim/webp-encode-anim (list f1 f2) (webp_anim/webp-anim-enc-default-opts 8 6)))
@@ -522,12 +522,12 @@
          ((m-an !i64-vec) (webp/webp-validate-into b-an 0 (u8-vec-len b-an) 0 64 4096 8 4096 64 m-v8))
          (rc-an (webp/webp-meta-rc m-an)) (k-an (i64-vec-ref m-an 1))
          (w-an (i64-vec-ref m-an 2)) (h-an (i64-vec-ref m-an 3)) (fc-an (i64-vec-ref m-an 4))
-         ;; Direction B1: webp_checked opaque 1x1 VP8L at wp=7 -> lib/webp.aln & lib/webp_lossless.aln
+         ;; Direction B1: webp_checked opaque 1x1 VP8L at wp=7 -> lib/webp_mods/webp.aln & lib/webp_mods/webp_lossless.aln
          (e1 (webp/webp-encode-vp8l-1x1-into 77 155 233 255 (u8-vec-make 45 170) 7))
          (s1 (u8-slice-to-str e1 7 32))
          (d1a (webp_ref/webp-decode s1))
          (d1b (webp_ll/webp-lossless-decode s1))
-         ;; Direction B2: webp_checked translucent 1x1 VP8L at wp=5 -> lib/webp.aln & lib/webp_lossless.aln
+         ;; Direction B2: webp_checked translucent 1x1 VP8L at wp=5 -> lib/webp_mods/webp.aln & lib/webp_mods/webp_lossless.aln
          (e2 (webp/webp-encode-vp8l-1x1-into 19 137 241 128 (u8-vec-make 40 170) 5))
          (s2 (u8-slice-to-str e2 5 32))
          (d2a (webp_ref/webp-decode s2))
@@ -581,6 +581,6 @@
     ((not (test-errors-1-to-5)) (error "webp_checked_test: errors -1..-5 failed"))
     ((not (test-errors-6-and-7)) (error "webp_checked_test: errors -6..-7 failed"))
     ((not (test-errors-8-to-12)) (error "webp_checked_test: errors -8..-12 failed"))
-    ((not (test-lib-webp-interop)) (error "webp_checked_test: lib/webp.aln bidirectional interop failed"))
+    ((not (test-lib-webp-interop)) (error "webp_checked_test: lib/webp_mods/webp.aln bidirectional interop failed"))
     ((not (test-meta-reuse)) (error "webp_checked_test: meta reuse failed"))
     (t "WEBP_CHECKED_OK ALL_TESTS_PASSED")))

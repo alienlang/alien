@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; tests/tv/tv_real_lib_cert_test.aln -- Real Stdlib (`lib/`) `--verify-compile --lib --out-obj` Certification Suite
 ;;; Live-certifies four real pure OSS library kernels imported directly from `lib/` under `--lib-dir lib`:
-;;;   1. `lib/webp_riff_geom.aln` (`webp_riff_geom/riff-chunk-next`) on x86-64 (-O1, -O2) and AArch64 (-O2)
+;;;   1. `lib/webp_mods/webp_riff_geom.aln` (`webp_riff_geom/riff-chunk-next`) on x86-64 (-O1, -O2) and AArch64 (-O2)
 ;;;   2. `lib/db_mobile/segment.aln` (`db_mobile.segment/adms-v2-block-count`) on x86-64 (-O1, -O2) and AArch64 (-O2)
 ;;;   3. `lib/crypto_mlkem_ntt.aln` (`crypto_mlkem_ntt/barrett-reduce`) on x86-64 (-O2) and AArch64 (-O2)
 ;;;   4. `lib/crypto_mldsa_ntt.aln` (`crypto_mldsa_ntt/reduce32`) on x86-64 (-O2) and AArch64 (-O2)
@@ -168,7 +168,7 @@
        (error (cat label ": tv_report.sexp missing exact artifact SHA-256 " sha)))
       (t 0))))
 
-;; Thin wrapper source importing real `lib/webp_riff_geom.aln`.
+;; Thin wrapper source importing real `lib/webp_mods/webp_riff_geom.aln`.
 (def- wrap-webp-riff-src () -> str
   (cat
     "(import webp_riff_geom :as wr)\n"
@@ -201,7 +201,7 @@
     "  (fx+ (fxshl (mldsa/reduce32 x) 8) (i64-popcnt x)))\n"
     "(export-c \"real_mldsa_reduce32_mix\" real-mldsa-reduce32-mix ((x i64)) -> i64)\n"))
 
-;; C caller verifying `lib/webp_riff_geom.aln` exports against concrete RFC 9649 chunk vectors.
+;; C caller verifying `lib/webp_mods/webp_riff_geom.aln` exports against concrete RFC 9649 chunk vectors.
 (def- c-harness-webp () -> str
   (cat
     "#include <stdio.h>\n#include <stdint.h>\n"
@@ -379,7 +379,7 @@
          (_w2 (write-file w-dbm (wrap-dbm-seg-src)))
          (_w3 (write-file w-mlkem (wrap-mlkem-src)))
          (_w4 (write-file w-mldsa (wrap-mldsa-src)))
-         ;; 1-3: Real lib/webp_riff_geom.aln (x86-64 -O2, x86-64 -O1, AArch64 -O2)
+         ;; 1-3: Real lib/webp_mods/webp_riff_geom.aln (x86-64 -O2, x86-64 -O1, AArch64 -O2)
          (p1 (certify-real-lib-obj root td lean "webp_riff_x64_o2" w-webp (list "-O2") "X64_ELF64_OBJ_BIN_AND_LEAN_TCB" t))
          (_c1 (maybe-link-and-run-c cc td "webp_riff_x64_o2" (c-harness-webp) (car p1) "WEBP_REAL_OK"))
          (p2 (certify-real-lib-obj root td lean "webp_riff_x64_o1" w-webp (list "-O1") "X64_ELF64_OBJ_BIN_AND_LEAN_TCB" nil))

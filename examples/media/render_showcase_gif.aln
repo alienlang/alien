@@ -399,7 +399,7 @@
 (def- read-u16le ((s str) (off i64)) -> i64
   (fx+ (byte s off) (fxshl (byte s (fx+ off 1)) 8)))
 
-;; Verifies GIF89a header, exact 640x400 dimensions, decoded frame count via lib/gif, and 1.5 MiB cap.
+;; Verifies GIF89a header, exact 640x400 dimensions, decoded frame count via lib/image_mods/gif, and 1.5 MiB cap.
 (def- verify-gif-bytes ((bytes str) (expected-frames i64)) -> bool
   (let* ((n (len bytes))
          (hdr-ok (and (fx> n 32) (fx<= n 1572864) (string-eq-at bytes 0 "GIF89a")))

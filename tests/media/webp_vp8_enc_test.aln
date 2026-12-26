@@ -40,7 +40,7 @@
            (f5 (chk (let ((r (eg/vp8-enc-bool-step-range rng 255 1))) (and (fx>= r 1) (fx< r rng))))))
       (fx+ (fx+ (fx+ f0 f1) (fx+ f2 f3)) (fx+ (fx+ f4 f5) (check-bool-step-grid (fx+ rng 17)))))))
 
-;; Verifies P16 scalar predicates in lib/webp_vp8_enc_geom.aln.
+;; Verifies P16 scalar predicates in lib/webp_mods/webp_vp8_enc_geom.aln.
 (def- test-geom () -> i64
   (let* ((f-dim (fx+ (chk (eg/vp8-enc-dims-ok 1 1))
                      (fx+ (chk (eg/vp8-enc-dims-ok 16383 16383))

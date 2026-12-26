@@ -5,7 +5,7 @@
 ;;; `audio_rt.sched` to produce real audio waveforms and band energies, rasterizes a crisp 640x360
 ;;; dark-rack Studio UI (live oscilloscope, 24-band spectrum, animated keyboard, Dual-Filter AEC
 ;;; 50.8 dB ERLE convergence meter, 3D Binaural HRTF azimuth sweep, and verified footprint/GC telemetry),
-;;; and encodes `docs/assets/showcases/alien-audio-dsp-showcase.gif` via `lib/gif_encode` (zero external tools).
+;;; and encodes `docs/assets/showcases/alien-audio-dsp-showcase.gif` via `lib/image_mods/gif_encode` (zero external tools).
 ;;; Usage:
 ;;;   ./build/alien-run --lib-dir lib examples/audio_rt/studio/render_showcase_gif.aln
 ;;;   ./build/alien-run --lib-dir lib examples/audio_rt/studio/render_showcase_gif.aln -- --check

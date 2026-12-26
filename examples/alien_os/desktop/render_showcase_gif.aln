@@ -3,7 +3,7 @@
 ;;;
 ;;; Decodes live Headless Chromium PNG frames listed in <frames-dir>/manifest.txt,
 ;;; downscales cleanly (default 2x: 1280x800 -> 640x400 via area averaging), encodes a
-;;; compact infinite-loop GIF89a with per-frame delays via lib/gif_encode, and provides
+;;; compact infinite-loop GIF89a with per-frame delays via lib/image_mods/gif_encode, and provides
 ;;; a self-contained --check gate verifying magic, dimensions, frame count, and size cap.
 
 (import result :as res)

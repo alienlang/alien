@@ -78,4 +78,4 @@ Keep `README.md` concise and human-friendly (highlights, verified runnable examp
   badges, `14.5px` labels, `16.5px` titles), wrap long subtitles onto 2 lines, and verify zero text/box
   overflows under wider fallback fonts. Implement generated-SVG changes in
   `tools/scripts/update-bench-docs.aln` and chart generators, never by hand-editing generated SVGs.
-- **Interactive Showcase GIFs:** Follow [`docs/agents/mobile-embedded.md`](mobile-embedded.md) and [`docs/writing-style-guide.md`](../writing-style-guide.md) for live-captured pure-Alien GIF generators (`lib/gif_encode.aln` + `lib/png.aln`), fail-closed `--check` gates, keyframe inspection, and placement in both `README.md` (icon row + pillar section) and the owning guide.
+- **Interactive Showcase GIFs:** Follow [`docs/agents/mobile-embedded.md`](mobile-embedded.md) and [`docs/writing-style-guide.md`](../writing-style-guide.md) for live-captured pure-Alien GIF generators (`lib/image_mods/gif_encode.aln` + `lib/image_mods/png.aln`), fail-closed `--check` gates, keyframe inspection, and placement in both `README.md` (icon row + pillar section) and the owning guide.

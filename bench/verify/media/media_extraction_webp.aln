@@ -1,5 +1,5 @@
 ;;; bench/verify/media/media_extraction_webp.aln -- Universal-dominance + wire-provenance caller-drift checks
-;;; and negative mutation self-tests for P24 (webp_riff_geom) and P25 (webp_lossless_geom) across lib/webp*.aln.
+;;; and negative mutation self-tests for P24 (webp_riff_geom) and P25 (webp_lossless_geom) across lib/webp_mods/webp*.aln.
 
 (module media_extraction_webp
   (export check-webp-p24-p25-caller-links)
@@ -550,7 +550,7 @@
     (ast/str-in-list? hd (list "i32-vec-set" "u8-vec-set" "u8-vec-set-u32"
                                "fill-match-i32" "u8-vec-fill-u32" "u8-vec-copy" "rep-bytes!")))
 
-  ;; True iff call head hd is an allowlisted pixel-buffer mutator or verified continuation in lib/webp_pixels.aln.
+  ;; True iff call head hd is an allowlisted pixel-buffer mutator or verified continuation in lib/webp_mods/webp_pixels.aln.
   (def- cc-buf-call? ((hd str)) -> bool
     (ast/str-in-list? hd (list "i32-vec-set" "u8-vec-set-u32" "put-i64-u8!" "put-u8-ok!" "rep-bytes!"
                                "copy-match-cc-d4" "copy-match-cc" "leaf-exit-plain" "tail-loop"
@@ -1493,7 +1493,7 @@
          (all-live-tail-calls-arg-eq? arm "walk-anmf-inner" 3 "end" 'err)
          (all-live-tail-calls-arg-eq? arm "walk-anmf-inner" 6 st-e 'err)))
 
-  ;; Verifies parse-riff and walk-vp8x P24/P25 call sites + closed case arms + tail value flow in lib/webp.aln.
+  ;; Verifies parse-riff and walk-vp8x P24/P25 call sites + closed case arms + tail value flow in lib/webp_mods/webp.aln.
   (def- check-webp-riff-links ((wb-defs (map str any))) -> (list str)
     (let* ((f-pr (ast/mod-def-get wb-defs "parse-riff"))
            (pr-prot (list "s" "lim" "max-frames"))
@@ -1620,7 +1620,7 @@
                                        "st" (list "cons" (list "cons" "data" "stop") "anmfs")))))))
       (collect-missing checks nil)))
 
-  ;; Verifies trailing-riff-ok?, walk-anmf-inner, and decode-vp8l-rgba P24/P25 call sites in lib/webp.aln.
+  ;; Verifies trailing-riff-ok?, walk-anmf-inner, and decode-vp8l-rgba P24/P25 call sites in lib/webp_mods/webp.aln.
   (def- check-webp-anmf-links ((wb-defs (map str any))) -> (list str)
     (let* ((f-tr (ast/mod-def-get wb-defs "trailing-riff-ok?"))
            (f-wa (ast/mod-def-get wb-defs "walk-anmf-inner"))
@@ -1686,7 +1686,7 @@
   (def- mod-no-local-shadows? ((defs (map str any))) -> bool
     (map-fold (lambda ((ok bool) (_ str) (f any)) (and ok (not (ast/def-shadows-mod? f defs)))) t defs))
 
-  ;; Verifies all P24/P25 container call sites in lib/webp.aln (single-pass AST module parse + import/shadow/hygiene).
+  ;; Verifies all P24/P25 container call sites in lib/webp_mods/webp.aln (single-pass AST module parse + import/shadow/hygiene).
   (def- check-webp-container-links ((wb-src str)) -> (list str)
     (let* ((wb (ast/strip-aln wb-src 0 (len wb-src) nil nil (strbuf-new (len wb-src))))
            (wb-mod (ast/parse-mod-defs wb nil))
@@ -1708,7 +1708,7 @@
   (def- cc-u8-write ((vec-var str) (base-var str) (val-var str)) -> any
     (list "u8-vec-set-u32" vec-var (list "fxshl" (list "fx+" base-var (list "wlg/vp8l-color-cache-hash" val-var "cb")) "2") val-var))
 
-  ;; Verifies all 18 color-cache write sites in lib/webp_pixels.aln write directly through wlg/vp8l-color-cache-hash
+  ;; Verifies all 18 color-cache write sites in lib/webp_mods/webp_pixels.aln write directly through wlg/vp8l-color-cache-hash
   ;; in value position with zero hash-inl duplication, exact cb/base/buffer provenance, and zero lexical shadowing.
   (def- check-webp-pixels-hashes ((wp str) (wp-defs (map str any))) -> (list str)
     (let* ((f-d4 (ast/mod-def-get wp-defs "copy-match-cc-d4"))

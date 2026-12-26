@@ -1,5 +1,5 @@
 ;;; tests/stdlib/media/gif_checked_test.aln -- GIF87a/GIF89a Anti-CVE Checked Validator,
-;;; Canonical Encoder (1x1 + multi-sub-block rect), Bidirectional lib/gif.aln
+;;; Canonical Encoder (1x1 + multi-sub-block rect), Bidirectional lib/image_mods/gif.aln
 ;;; Bit-Exact Interop, Zero-Alloc Reuse & Multi-Target Test Suite
 ;;; (`--caps none --strict-types --fail-on-opt-fallback`).
 ;;; Clean-room checked-wire pattern inspired by anthropics/rattle
@@ -18,7 +18,7 @@
 (def- u8-from-str ((s str)) -> u8-vec
   (str-to-u8-loop (u8-vec-make (len s) 0) s 0 (len s)))
 
-;; Copy `buf[pos..pos+n)` into `!strbuf` for `lib/gif.aln` decoding.
+;; Copy `buf[pos..pos+n)` into `!strbuf` for `lib/image_mods/gif.aln` decoding.
 (def- u8-slice-to-str-loop ((sb !strbuf) (buf u8-vec) (i i64) (end i64)) -> !strbuf
   (if (fx>= i end)
     sb
@@ -334,7 +334,7 @@
 (def- check-decoded-pixels ((bs u8-vec) (pixels u8-vec) (n i64) (c0 i64) (c1 i64)) -> bool
   (u8-eq? bs (fill-expected-rgba (u8-vec-make (fx* n 4) 0) pixels 0 n c0 c1)))
 
-;; Build a solid RGBA `img/Image` of size `w x h` for `lib/gif.aln` encoding.
+;; Build a solid RGBA `img/Image` of size `w x h` for `lib/image_mods/gif.aln` encoding.
 (def- fill-rgba-loop ((out !u8-vec) (i i64) (n i64) (r i64) (g i64) (b i64)) -> !u8-vec
   (if (fx>= i n)
     out
@@ -349,9 +349,9 @@
          (ir (img/image-make w h 4 8 bs)))
     (if (res/ok-p ir) (res/ok-val ir) (error "make-solid-img failed"))))
 
-;; Test bidirectional round-trip interop with production `lib/gif.aln`.
+;; Test bidirectional round-trip interop with production `lib/image_mods/gif.aln`.
 (def- test-lib-gif-interop () -> bool
-  (let* (;; Direction A: lib/gif.aln encodes real 1-frame & 2-frame GIFs -> gif_checked validates
+  (let* (;; Direction A: lib/image_mods/gif.aln encodes real 1-frame & 2-frame GIFs -> gif_checked validates
          (im1 (make-solid-img 6 4 12 180 90))
          (im2 (make-solid-img 6 4 220 40 160))
          (r-enc1 (gif_ref/gif-encode im1))
@@ -362,7 +362,7 @@
          (rc1 (gif/gif-meta-rc m1)) (w1 (i64-vec-ref m1 2)) (h1 (i64-vec-ref m1 3)) (f1 (i64-vec-ref m1 4))
          ((ma !i64-vec) (gif/gif-validate-into ba 0 (u8-vec-len ba) 0 64 4096 8 4096 65536 256 m1))
          (rca (gif/gif-meta-rc ma)) (fa (i64-vec-ref ma 4)) (fseena (i64-vec-ref ma 8))
-         ;; Direction B1: gif_checked 1x1 into 0xAA-filled buffer at wp=7 -> lib/gif.aln decodes bit-exact
+         ;; Direction B1: gif_checked 1x1 into 0xAA-filled buffer at wp=7 -> lib/image_mods/gif.aln decodes bit-exact
          (e1 (gif/gif-encode-1x1-into 77 155 233 (u8-vec-make 45 170) 7))
          (d1 (gif_ref/gif-decode (u8-slice-to-str e1 7 35)))
          (ok-d1 (if (res/ok-p d1)
@@ -432,6 +432,6 @@
     ((not (test-primitives-and-errors-1-to-6)) (error "gif_checked_test: primitives / errors -1..-6 failed"))
     ((not (test-errors-7-to-12)) (error "gif_checked_test: errors -7..-12 failed"))
     ((not (test-boundaries-and-0xaa-encoders)) (error "gif_checked_test: boundaries / 0xAA encoders failed"))
-    ((not (test-lib-gif-interop)) (error "gif_checked_test: lib/gif.aln bidirectional interop failed"))
+    ((not (test-lib-gif-interop)) (error "gif_checked_test: lib/image_mods/gif.aln bidirectional interop failed"))
     ((not (test-meta-reuse)) (error "gif_checked_test: meta reuse failed"))
     (t "GIF_CHECKED_OK ALL_TESTS_PASSED")))

@@ -12,31 +12,31 @@
 Every new and modified `.aln` file obeys Wave R0 caps (`<= 2,000` LOC per file, `<= 150` LOC per `def`/`def-`), compiles cleanly with `--caps none --strict-types` (except the four thin opt-in `!ffi` entry shims `lib/media_ffi_*_{native,wasm}.aln`), and passes `./build/alien-fmt --check`.
 
 - **Clean decode-only splits (zero transitive edges to any enumerated prohibited encoder or camera-pipeline module, zero breaking changes to existing callers):**
-  - **`lib/png_decode.aln`:** Extracts PNG decode out of `lib/png.aln` with ZERO import of `lib/png_enc.aln`. Existing `lib/png.aln` re-exports `lib/png_decode.aln` + `png-encode-raw`.
-  - **`lib/gif_decode.aln`:** Extracts GIF decode out of `lib/gif.aln` with ZERO import of `lib/gif_encode.aln` (`lib/gif_quant.aln`). Existing `lib/gif.aln` re-exports `lib/gif_decode.aln` + `gif-encode*`.
-  - **`lib/bmp_decode.aln`:** Extracts BMP/PNM decode out of `lib/bmp.aln` with ZERO `bmp-encode`/`pnm-encode` functions. Existing `lib/bmp.aln` re-exports `lib/bmp_decode.aln` + `bmp-encode*`/`pnm-encode*`.
+  - **`lib/image_mods/png_decode.aln`:** Extracts PNG decode out of `lib/image_mods/png.aln` with ZERO import of `lib/image_mods/png_enc.aln`. Existing `lib/image_mods/png.aln` re-exports `lib/image_mods/png_decode.aln` + `png-encode-raw`.
+  - **`lib/image_mods/gif_decode.aln`:** Extracts GIF decode out of `lib/image_mods/gif.aln` with ZERO import of `lib/image_mods/gif_encode.aln` (`lib/image_mods/gif_quant.aln`). Existing `lib/image_mods/gif.aln` re-exports `lib/image_mods/gif_decode.aln` + `gif-encode*`.
+  - **`lib/image_mods/bmp_decode.aln`:** Extracts BMP/PNM decode out of `lib/image_mods/bmp.aln` with ZERO `bmp-encode`/`pnm-encode` functions. Existing `lib/image_mods/bmp.aln` re-exports `lib/image_mods/bmp_decode.aln` + `bmp-encode*`/`pnm-encode*`.
   - **`lib/media_decode_core.aln`:** Extracts `MediaLimits`, `DecodedMedia`, `decode-image-raster-limits-only-opts`, and `decode-image-raster-limits-only` out of `lib/media_decode.aln`, importing `png_decode`, `webp`, `jpeg`, `gif_decode`, `bmp_decode`, `media_exif`, `media_frame`, and `media_image`.
-    It has zero transitive edges to the prohibited encoder or camera-pipeline modules listed below (`lib/image_pnm.aln` and `lib/image_ops.aln` remain pre-existing shared dependencies of `lib/image.aln`, incurring `0 B` net bloat from Wave 11). Existing `lib/media_decode.aln` re-exports `media_decode_core` plus `thumbnail` (which imports `media_resize`).
+    It has zero transitive edges to the prohibited encoder or camera-pipeline modules listed below (`lib/image_mods/image_pnm.aln` and `lib/image_mods/image_ops.aln` remain pre-existing shared dependencies of `lib/image.aln`, incurring `0 B` net bloat from Wave 11). Existing `lib/media_decode.aln` re-exports `media_decode_core` plus `thumbnail` (which imports `media_resize`).
 - **Four thin opt-in FFI entry shims (matching `ext/db_mobile/` native vs zero-import Wasm32 split):**
   - `lib/media_ffi_decode_native.aln` & `lib/media_ffi_full_native.aln`: Native `--out-obj --lib --strict-types --strict-c-abi --lib-prefix amm_` entrypoints using `(extern-c amm_host_alloc ...)` for single-pass C-owned output allocation.
   - `lib/media_ffi_decode_wasm.aln` & `lib/media_ffi_full_wasm.aln`: **Zero-import Wasm32** (`--target wasm32-web --lib --strict-types --strict-c-abi`, ZERO `(extern-c ...)` declarations) writing strictly into caller-owned pre-allocated exchange buffers.
 - **Consolidate & reuse first:**
   - `lib/media_exif.aln` is the single canonical TIFF IFD0 orientation parser; `jpeg_color/parse-exif-orientation` delegates directly to `lib/media_exif.aln`.
-  - `lib/webp.aln` adds `exif-start` / `exif-end` to `RiffLayout` and exports `(webp-parse-riff-layout (data str) (lim ic/CodecLimits) (max-frames i64)) -> (res/Result RiffLayout str)`, reused directly by `exif-webp-orientation-opts` and `media_decode_core` (zero duplicated RIFF walker).
+  - `lib/webp_mods/webp.aln` adds `exif-start` / `exif-end` to `RiffLayout` and exports `(webp-parse-riff-layout (data str) (lim ic/CodecLimits) (max-frames i64)) -> (res/Result RiffLayout str)`, reused directly by `exif-webp-orientation-opts` and `media_decode_core` (zero duplicated RIFF walker).
   - `lib/media_frame.aln` (`frame-orient`) and `lib/image.aln` (`image-apply-orientation`) share the single pure `D4` mapping in `lib/media_exif_geom.aln`.
-  - `lib/webp_vp8_enc.aln` reuses Wave 8's shared tables and predictors (`lib/webp_vp8_tables.aln`, `lib/webp_vp8_pred.aln` including 8-arg `vp8-dequant-factors`, `vp8-wht-off!`, and `vp8-idct-add-16!`).
+  - `lib/webp_mods/webp_vp8_enc.aln` reuses Wave 8's shared tables and predictors (`lib/webp_mods/webp_vp8_tables.aln`, `lib/webp_mods/webp_vp8_pred.aln` including 8-arg `vp8-dequant-factors`, `vp8-wht-off!`, and `vp8-idct-add-16!`).
 - **Strict opt-in isolation (full transitive closure + exact Wasm32 export allowlist + unstripped link audit):**
   - All **14** decode-only roots (`png_decode`, `gif_decode`, `bmp_decode`, `webp`, `webp_lossless_decode`, `webp_vp8_decode`, `jpeg`, `jpeg_scan`, `jpeg_color`, `media_exif_tiff`, `media_exif`, `media_decode_core`, `media_ffi_decode_native`, `media_ffi_decode_wasm`) have **ZERO** transitive edges to ANY prohibited module.
-    `lib/webp_lossless.aln` is preserved as the backward-compatible facade re-exporting `webp_lossless_decode` + `webp_encode`, so it is not a decode-only root.
-    The prohibited modules are `lib/png_enc.aln`, `lib/gif_encode.aln`, `lib/gif_quant.aln`, `lib/bmp.aln`, `lib/webp_encode*.aln`, `lib/jpeg_enc*.aln`, `lib/jpeg_fdct.aln`, `lib/webp_vp8_enc*.aln`, `lib/media_lut.aln`, `lib/media_pipeline.aln`, `lib/media_filter.aln`, `lib/media_resize.aln`, and `lib/media_ffi_full_*.aln`, enforced by full transitive closure in `check-media-extraction.aln`.
+    `lib/webp_mods/webp_lossless.aln` is preserved as the backward-compatible facade re-exporting `webp_lossless_decode` + `webp_encode`, so it is not a decode-only root.
+    The prohibited modules are `lib/image_mods/png_enc.aln`, `lib/image_mods/gif_encode.aln`, `lib/image_mods/gif_quant.aln`, `lib/image_mods/bmp.aln`, `lib/webp_mods/webp_encode*.aln`, `lib/image_mods/jpeg_enc*.aln`, `lib/image_mods/jpeg_fdct.aln`, `lib/webp_mods/webp_vp8_enc*.aln`, `lib/media_lut.aln`, `lib/media_pipeline.aln`, `lib/media_filter.aln`, `lib/media_resize.aln`, and `lib/media_ffi_full_*.aln`, enforced by full transitive closure in `check-media-extraction.aln`.
   - **Exact Wasm32 export allowlist (matching the 14 runtime helpers emitted unconditionally by `src/be/wasm/xa_be_wasm.aln:2136-2172`):**
     - Compiler runtime helper set (14 exports): `alien_wasm_alloc`, `alien_wasm_free`, `alien_wasm_reset`, `alien_abi_version`, `alien_last_error`, `alien_wasm_gc_stress`, `alien_wasm_gc_stress_count`, `alien_out_ptr`, `alien_out_len`, `alien_out_reset`, `alien_exit_code`, `alien_lib_init`, `alien_lib_thread_detach`, `alien_lib_shutdown`.
     - `alien_media_decode.wasm`: `memory` + 14 runtime helpers + `amm_profile_level`, `amm_wasm_exif_orient`, `amm_wasm_decode`, `amm_wasm_last_error_len`, `amm_wasm_last_error_copy` (`20` exact exports).
     - `alien_media_full.wasm`: adds ONLY `amm_wasm_encode` and `amm_wasm_camera_grade` (`22` exact exports).
     - Unstripped `wasm32-wasi`, `wasm32-web`, and native `.o` decode-only artifacts audited via `nm` / Wasm `name` + `export` + `data` checks for zero prohibited symbols/tables, verified by a negative contaminated-build test.
-  - **Lean-extracted geometry separation:** `lib/media_exif_geom.aln` (P15, ~120 LOC) and `lib/webp_vp8_enc_geom.aln` (P16, ~120 LOC, never imported by any decode root).
+  - **Lean-extracted geometry separation:** `lib/media_exif_geom.aln` (P15, ~120 LOC) and `lib/webp_mods/webp_vp8_enc_geom.aln` (P16, ~120 LOC, never imported by any decode root).
   - **Settled stripped Wasm32 footprint (`--wasm-strip --wasm-min-pages 16 --wasm-max-pages 4096`, `gzip -9n`, 0 imports):** `alien_media_decode.wasm` = `1,308,440 B` raw / `497,668 B` gzip (`20` exact exports), `alien_media_full.wasm` = `1,964,528 B` raw / `757,152 B` gzip (`22` exact exports).
-    `--wasm-compact` reduces Wasm32 shadow stack to `192 KiB` (`128 KiB` usable), which is insufficient for `lib/webp_vp8_decode.aln` (measured `430.6 KiB` decode / `658.1 KiB` full gzip under `--wasm-compact`), so release `build_web.aln` ships `--wasm-strip` with full `1 MiB` shadow stack and `0` VP8 stack traps.
+    `--wasm-compact` reduces Wasm32 shadow stack to `192 KiB` (`128 KiB` usable), which is insufficient for `lib/webp_mods/webp_vp8_decode.aln` (measured `430.6 KiB` decode / `658.1 KiB` full gzip under `--wasm-compact`), so release `build_web.aln` ships `--wasm-strip` with full `1 MiB` shadow stack and `0` VP8 stack traps.
 
 ---
 
@@ -56,12 +56,12 @@ Every new and modified `.aln` file obeys Wave R0 caps (`<= 2,000` LOC per file, 
   4. Scans `0 .. count - 1`; on the **first** `0x0112` entry requires TIFF type `3` (`SHORT`), count `1`, inline unsigned 16-bit value in `[1, 8]` (else `(res/Err "exif: invalid orientation tag")`). Absence of `0x0112` returns `Ok 0` in `-opt` (mapped to `Ok 1` in `exif-parse-tiff-orientation`).
 - **Unified JPEG APP1 selection & explicit strict-vs-lenient boundary:**
   - `exif-jpeg-orientation` (strict probe): requires SOI `FF D8`, skips `0xFF` fill bytes and standalone markers (`0x01`, `0xD0..0xD7`, `0xD8`), rejects segment length `< 2` or truncated segment (`Err`), stops cleanly with `(res/Ok 1)` on `SOS` (`0xDA`) or `EOI` (`0xD9`), enforces `<= 256` segments and `<= 1,048,576` scanned header bytes (`Err` if exceeded), skips non-EXIF `APP1` (e.g. XMP), and on the **first** `"Exif\0\0"` `APP1` returns `exif-parse-tiff-orientation(...)`.
-  - `lib/jpeg_color.aln` (`parse-exif-orientation`) delegates directly to `exif-parse-tiff-orientation-opt` (preserving `0` when absent or corrupt for legacy `JpegDecoded.orientation`).
-  - `lib/jpeg.aln` (`parse-app`) honors EXIF APP1 ONLY **before the first `SOS`** (`not seen-sos`), inspects ONLY the **first** `"Exif\0\0"` `APP1` (`seen-exif-app1`), and stops inspecting EXIF once `256` pre-SOS segments or `1,048,576` pre-SOS header bytes have been scanned.
+  - `lib/image_mods/jpeg_color.aln` (`parse-exif-orientation`) delegates directly to `exif-parse-tiff-orientation-opt` (preserving `0` when absent or corrupt for legacy `JpegDecoded.orientation`).
+  - `lib/image_mods/jpeg.aln` (`parse-app`) honors EXIF APP1 ONLY **before the first `SOS`** (`not seen-sos`), inspects ONLY the **first** `"Exif\0\0"` `APP1` (`seen-exif-app1`), and stops inspecting EXIF once `256` pre-SOS segments or `1,048,576` pre-SOS header bytes have been scanned.
   - **Explicit strict-probe vs lenient-decode difference:** There are exactly three input classes where strict `exif-jpeg-orientation` returns `Err` while raster decode still succeeds leniently with `ori = 1` (legacy `JpegDecoded.orientation = 0`), and all three are explicitly tested:
     (1) a malformed first `"Exif\0\0"` APP1 or invalid TIFF/tag, (2) more than `256` pre-SOS segments before EXIF (e.g., 257 COM segments), and (3) more than `1,048,576` pre-SOS header bytes before EXIF (e.g., 17 near-maximal APP2 ICC segments).
-- **Unified WebP EXIF walk (`lib/webp.aln` `webp-parse-riff-layout`):**
-  - `exif-webp-orientation-opts` calls `webp/webp-parse-riff-layout(data, lim, max-frames)` directly (reusing exact `VP8X` first-position/10-byte/duplicate/flag validation and `lib/webp.aln:142` odd-pad skipping with zero duplication). If `exif-end == 0` returns `(res/Ok 1)`; else strips optional `"Exif\0\0"` prefix and calls `exif-parse-tiff-orientation`.
+- **Unified WebP EXIF walk (`lib/webp_mods/webp.aln` `webp-parse-riff-layout`):**
+  - `exif-webp-orientation-opts` calls `webp/webp-parse-riff-layout(data, lim, max-frames)` directly (reusing exact `VP8X` first-position/10-byte/duplicate/flag validation and `lib/webp_mods/webp.aln:142` odd-pad skipping with zero duplication). If `exif-end == 0` returns `(res/Ok 1)`; else strips optional `"Exif\0\0"` prefix and calls `exif-parse-tiff-orientation`.
 
 ### 2.2 Single Authoritative Auto-Orient Policy, Backward-Compatible `max_frames` & Lossless `D4` `frame-orient` (`lib/media_frame.aln`, `lib/media_decode_core.aln`)
 - **Backward-compatible `MediaLimits` (preserving exact live signature & legacy behavior):**
@@ -70,7 +70,7 @@ Every new and modified `.aln` file obeys Wave R0 caps (`<= 2,000` LOC per file, 
   - **`max_frames` semantics (total source container frames, preserving legacy callers):** Existing `webp-decode`, `webp-decode-opts`, and `decode-image-raster-limits-only` preserve exact legacy WebP frame-0 acceptance (`enforce-frame-cap = nil`).
     New `(decode-image-raster-limits-only-opts data mlim orient-mode enforce-frame-cap)` (called by `ext/media_mobile/` with `orient-mode = 'all` or `'none` and `enforce-frame-cap = t`) passes `max-frames` into `webp/webp-parse-riff-layout`.
     It reuses that exact parsed `RiffLayout` (passed directly into internal `webp-decode-with-layout`) for BOTH EXIF orientation extraction and frame-count admission.
-    A 65-frame WebP with orientation 6 and `max_frames = 65` therefore passes, while a 2-frame WebP or 2-frame GIF fails when `max_frames = 1` (`lib/gif_decode.aln` checks total source frame count against `max-frames`).
+    A 65-frame WebP with orientation 6 and `max_frames = 65` therefore passes, while a 2-frame WebP or 2-frame GIF fails when `max_frames = 1` (`lib/image_mods/gif_decode.aln` checks total source frame count against `max-frames`).
 - **Zero double-rotation & asymmetric `FrameLimits` (`lib/media_decode_core.aln`):**
   - Export `(struct DecodedMedia (frame mf/Frame) (orientation i64) (orientation-applied bool))` and `(decode-image-raster-limits-only-opts (data str) (mlim MediaLimits) (orient-mode sym) (enforce-frame-cap bool)) -> (res/Result DecodedMedia str)` where `orient-mode` is one of `'none`, `'jpeg-only`, or `'all`.
     Existing `(decode-image-raster-limits-only data mlim) -> (res/Result mf/Frame str)` calls `-opts` with `orient-mode = 'jpeg-only` and `enforce-frame-cap = nil` and unwraps `DecodedMedia.frame`, preserving legacy return type, JPEG-only auto-orient, and WebP frame-0 behavior.
@@ -89,9 +89,9 @@ Extracted via `alien-lean` into `MediaExtracted.lean`; `check-media-extraction.a
 
 ---
 
-## 3. Part B: Opt-In Pure-Alien VP8 Lossy WebP Encoder (`lib/webp_vp8_enc*.aln`)
+## 3. Part B: Opt-In Pure-Alien VP8 Lossy WebP Encoder (`lib/webp_mods/webp_vp8_enc*.aln`)
 
-### 3.1 Public API, Exact Clamped-Doubling & Staging Working-Memory Admission (`lib/webp_vp8_enc.aln`)
+### 3.1 Public API, Exact Clamped-Doubling & Staging Working-Memory Admission (`lib/webp_mods/webp_vp8_enc.aln`)
 - `(struct Vp8EncOpts (quality i64) (filter-strength i64) (sharpness i64) (max-output-bytes i64) (max-working-bytes i64))`
   - Default `(vp8-enc-default-opts)`: `quality = 75`, `filter-strength = -1`, `sharpness = 0`, `max-output-bytes = 67108864` (64 MiB), `max-working-bytes = 268435456` (256 MiB).
 - Entry points: `(webp-encode-vp8 (im img/Image) (quality i64)) -> (res/Result str str)` and `(webp-encode-vp8-opts (im img/Image) (opts Vp8EncOpts)) -> (res/Result str str)`.
@@ -107,16 +107,16 @@ Extracted via `alien-lean` into `MediaExtracted.lean`; `check-media-extraction.a
       - Requires `max(growth_peak, final_peak) <= max_working_bytes`, else `(res/Err "webp-vp8: working memory exceeds max-working-bytes")`.
 
 ### 3.2 Exact RFC 6386 Bitstream, `FTransform_C` Forward DCT, Closed-Loop Reconstruction & Section 7.3 Bool Writer
-- **Color conversion (studio-range BT.601 matching Wave 8 `lib/webp_vp8_yuv.aln`):** RGB8 -> `Y = ((66*R + 129*G + 25*B + 128) >> 8) + 16`; 2x2 RGB average (`(sum + 2) >> 2`, edge-replicated) -> `Cb = ((-38*r_a - 74*g_a + 112*b_a + 128) >> 8) + 128`, `Cr = ((112*r_a - 94*g_a - 18*b_a + 128) >> 8) + 128`; Gray8 -> `Y = ((220*g + 128) >> 8) + 16`, `Cb = 128`, `Cr = 128`.
+- **Color conversion (studio-range BT.601 matching Wave 8 `lib/webp_mods/webp_vp8_yuv.aln`):** RGB8 -> `Y = ((66*R + 129*G + 25*B + 128) >> 8) + 16`; 2x2 RGB average (`(sum + 2) >> 2`, edge-replicated) -> `Cb = ((-38*r_a - 74*g_a + 112*b_a + 128) >> 8) + 128`, `Cr = ((112*r_a - 94*g_a - 18*b_a + 128) >> 8) + 128`; Gray8 -> `Y = ((220*g + 128) >> 8) + 16`, `Cb = 128`, `Cr = 128`.
 - **Exact uncompressed & Partition 0 bit sequence:**
   - 10-byte uncompressed keyframe header: `frame_tag = 0 | (0 << 1) | (1 << 4) | (part0_compressed_len << 5)`, `part0_compressed_len <= 524,287` strictly excluding the 10-byte header; `9D 01 2A`; 16-bit LE `w & 0x3FFF` [hscale=0], `h & 0x3FFF` [vscale=0].
   - Partition 0 compressed header: `color_space=0`, `clamping_type=0`, `segmentation_enabled=0`, `filter_type=0`, 6b `loop_filter_level` [explicit `0..63` or auto `clamp((qindex * 3) >> 3, 0, 63)`], 3b `sharpness_level`, `loop_filter_adj_enable=0`, 2b `log2_nbr_of_dct_partitions=0`, 7b `y_ac_qi=qindex` [Alien curve `Q=100->0, 75->32, 50->64, 0->127`].
     It ends with 5 zero q-delta flags, `refresh_entropy_probs=0`, **all `1,056` zero `vp8-coeff-update-proba` flags**, `mb_no_skip_coeff=0`, and raster-order `I16x16` + single joint `UV` mode trees.
-- **Exact `FTransform_C` (`2217`/`5352`), WHT & zero-drift reconstruction:** Top border `127`, left border `129` (`lib/webp_vp8_pred.aln:225-293`), unfiltered reconstructed borders; 8-arg `pred/vp8-dequant-factors` (`lib/webp_vp8_pred.aln:49`).
+- **Exact `FTransform_C` (`2217`/`5352`), WHT & zero-drift reconstruction:** Top border `127`, left border `129` (`lib/webp_mods/webp_vp8_pred.aln:225-293`), unfiltered reconstructed borders; 8-arg `pred/vp8-dequant-factors` (`lib/webp_mods/webp_vp8_pred.aln:49`).
   - `fdct4x4` is verbatim `libwebp` `FTransform_C`: `t0=(a0+a1)*8`, `t1=(a2*2217+a3*5352+1812)>>9`, `t2=(a0-a1)*8`, `t3=(a3*2217-a2*5352+937)>>9`; `o0=(a0+a1+7)>>4`, `o4=((a2*2217+a3*5352+12000)>>16)+(a3!=0)`, `o8=(a0-a1+7)>>4`, `o12=(a3*2217-a2*5352+51000)>>16`.
-  - `fwht4x4`, `[-2047, 2047]` clamp, `vp8-s16(level * dq)`, `pred/vp8-wht-off!` (mathematically identical to `lib/webp_vp8_decode.aln:809-813`), and `pred/vp8-idct-add-16!` complete reconstruction.
+  - `fwht4x4`, `[-2047, 2047]` clamp, `vp8-s16(level * dq)`, `pred/vp8-wht-off!` (mathematically identical to `lib/webp_mods/webp_vp8_decode.aln:809-813`), and `pred/vp8-idct-add-16!` complete reconstruction.
 - **Exact RFC 6386 residual token state machine:** `Y2` (`1`, `k=0`), 16x `Y1` (`0`, `k=1`), 4x `U` (`2`, `k=0`), 4x `V` (`2`, `k=0`); Wave 8 `vp8-zigzag`, `vp8-coeff-bands`, `default_coef_probs`; `skip_eob = 1` omits `p[0]` immediately after `0`; `ctx` updates (`0`, `1`, `2`); `CAT1..CAT6` extra bits + sign (prob 128); `top_nz`/`left_nz` 9-bit update & row-start reset.
-- **Exact RFC 6386 Section 7.3 Bool Encoder (`lib/webp_vp8_enc_bool.aln`, verbatim single reference) & single-charge budget:**
+- **Exact RFC 6386 Section 7.3 Bool Encoder (`lib/webp_mods/webp_vp8_enc_bool.aln`, verbatim single reference) & single-charge budget:**
   - Initial state: `range = 255`, `bottom = 0` (`[0, 2^32 - 1]`), `bit_count = 24`.
   - `vp8-bool-enc-bit!(prob, bit)`:
     1. `split = 1 + (((range - 1) * prob) >> 8)`.
@@ -129,7 +129,7 @@ Extracted via `alien-lean` into `MediaExtracted.lean`; `check-media-extraction.a
   - Termination (`vp8-bool-enc-flush!`, libvpx `vp8_stop_encode`): call `vp8-bool-enc-bit!(128, 0)` exactly `32` times.
   - Single-charge aggregate output budget: reserve `30` fixed framing bytes (`rem_budget = max_output_bytes - 30`), debit `1` per emitted/flush byte across both partitions, verify `12 + 8 + vp8-enc-riff-padded-len(10 + len(p0) + len(p1)) <= max_output_bytes`.
 
-### 3.3 Lean 4 Proof Obligations P16 (`lib/webp_vp8_enc_geom.aln` -> `bench/verify/media/MediaProofs.lean`)
+### 3.3 Lean 4 Proof Obligations P16 (`lib/webp_mods/webp_vp8_enc_geom.aln` -> `bench/verify/media/MediaProofs.lean`)
 - `p16_vp8_enc_dims_ok`, `p16_vp8_enc_qindex_range`, `p16_vp8_enc_bool_step_range`, and `p16_vp8_enc_final_caps_safe` (both axes, `part0-len <= 524287`, even RIFF padding, `12 + 8 + padded <= max-out <= 67108864`). Multi-byte `0xFF` carry chains, pre-shift bit-31 carry, 24x `(bit=1, prob=128)` `0xFE`/`0x00FFFF02`, and 32-step `vp8_stop_encode` flush are verified by reference-vector tests.
 
 ---
@@ -214,7 +214,7 @@ Extracted via `alien-lean` into `MediaExtracted.lean`; `check-media-extraction.a
 
 ## 5. Verification, Independent Oracles, Benchmarks & Landing Gates
 
-1. **Lean 4 formal verification (`make verify-media`):** Wire `lib/media_exif_geom.aln` (P15) and `lib/webp_vp8_enc_geom.aln` (P16) into `bench/verify/run_verify.aln`, `MediaExtracted.lean`, `MediaProofs.lean`, `MediaContract.txt`, and `check-media-extraction.aln`.
+1. **Lean 4 formal verification (`make verify-media`):** Wire `lib/media_exif_geom.aln` (P15) and `lib/webp_mods/webp_vp8_enc_geom.aln` (P16) into `bench/verify/run_verify.aln`, `MediaExtracted.lean`, `MediaProofs.lean`, `MediaContract.txt`, and `check-media-extraction.aln`.
    `check-media-extraction.aln` covers live-argument caller checks, `exif-ifd-hdr-ok` dominance on both `str`/`u8-vec`, full transitive decode-only closure including `gif_encode`/`bmp`/`png_enc`/`media_resize`, and negative guard-bypass + contaminated-root self-tests.
    `0 sorry`, `0 axiom`. Update Lean totals in `docs/verification-and-security.md` & `docs/cli-and-tooling.md`.
 2. **Part A EXIF & `frame-orient` (`tests/media/exif_test.aln`):**

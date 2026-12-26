@@ -3004,7 +3004,7 @@
             nil "ALL_TESTS_PASSED" t1)
           t1)))))
 
-;; Runs bidirectional ttf_checked (flags=31) + lib/ttf.aln interop on DejaVuSans.ttf ([SKIP] if absent).
+;; Runs bidirectional ttf_checked (flags=31) + lib/graphics_mods/ttf.aln interop on DejaVuSans.ttf ([SKIP] if absent).
 (def- run-ttf-checked-real-font ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
   (let ((font "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf"))
     (if (not (sh/file-p font))
@@ -3014,7 +3014,7 @@
                    (list alien "-O2" "--strict-types" "--caps" "none" "--lib-dir" "lib"
                          "--file" "tests/stdlib/checked/ttf_checked_test.aln" "--bin" bin) nil nil tally)))
         (if (sh/file-p bin)
-          (run-marker-check repo-dir "ttf_checked real-system-font DejaVuSans.ttf (flags=31) + lib/ttf.aln interop"
+          (run-marker-check repo-dir "ttf_checked real-system-font DejaVuSans.ttf (flags=31) + lib/graphics_mods/ttf.aln interop"
             (list bin "--call" "real-system-font" "--file-arg" font)
             nil "TTF_CHECKED_REAL_FONT_OK" t1)
           t1)))))
@@ -4418,7 +4418,7 @@
       (rat run-pure-a64 "jpeg" "tests/stdlib/media/jpeg_test.aln")
       (ra run-modes "image_scale JPEG fixtures (incl. 256x256 prog 4:2:0), DRI/H3 gates" "tests/stdlib/media/image_scale_test.aln"
         ("--strict-types" "--caps" "io,fs" "--args" "(\"jpeg\")") "JPEG_SCALE_OK" (o2))
-      (ra run-opt-fallback-dual "jpeg_color" "lib/jpeg_color.aln") (ra run-opt-fallback-dual "jpeg_thumb" "lib/jpeg_thumb.aln")))
+      (ra run-opt-fallback-dual "jpeg_color" "lib/image_mods/jpeg_color.aln") (ra run-opt-fallback-dual "jpeg_thumb" "lib/image_mods/jpeg_thumb.aln")))
     (sec (list "jpeg" "jpeg_checked") '((rat run-checked-codec "jpeg_checked" "tests/stdlib/media/jpeg_checked_test.aln"
                                           "JPEG_CHECKED_OK ALL_TESTS_PASSED")))
     ;; Section image: zero-caps strict compile of image, pure suite across all modes and AArch64, plus resize/normalize scale gate.
@@ -4745,7 +4745,7 @@
     ;; Section gif: zero-caps strict compiles of all 13 GIF/VP8L/BMP/PNM modules, pure conformance suite,
     ;; crafted hostile bombs + 60,000-mutant fuzzer across all modes and AArch64, live Go image/gif oracle,
     ;; gif_checked, and webp_checked.
-    (sec "gif" '((ra run-opt-fallback-dual "webp_huffman" "lib/webp_huffman.aln")
+    (sec "gif" '((ra run-opt-fallback-dual "webp_huffman" "lib/webp_mods/webp_huffman.aln")
       (rat run-pdf-compiles
                    ("image_codec" "image_pnm" "bmp_rle" "bmp" "gif_lzw" "gif_quant" "gif_encode" "gif" "webp_huffman" "webp_pixels" "webp_transform"
                      "webp_encode" "webp_lossless"))
@@ -4755,8 +4755,8 @@
         "IMAGE_FUZZ_OK" all)
       (rat run-pure-a64-marker "gif_webp_hostile" "tests/stdlib/media/gif_webp_hostile_test.aln" "IMAGE_FUZZ_OK") (ra run-gif-oracle-mode o2 "main")
       (ra run-gif-oracle-mode o1 "main-fast") (ra run-gif-oracle-mode o2gc "main-fast") (rat run-gif-oracle-a64) (rat run-named-checked-codec "gif_checked")
-      (rat run-named-checked-codec "webp_checked") (ra run-opt-fallback-dual "webp_pixels" "lib/webp_pixels.aln")
-      (ra run-opt-fallback-dual "webp_vp8_decode" "lib/webp_vp8_decode.aln") (ra run-opt-fallback-dual "webp_vp8_enc" "lib/webp_vp8_enc.aln")))
+      (rat run-named-checked-codec "webp_checked") (ra run-opt-fallback-dual "webp_pixels" "lib/webp_mods/webp_pixels.aln")
+      (ra run-opt-fallback-dual "webp_vp8_decode" "lib/webp_mods/webp_vp8_decode.aln") (ra run-opt-fallback-dual "webp_vp8_enc" "lib/webp_mods/webp_vp8_enc.aln")))
     (only "gif_checked" '((rat run-named-checked-codec "gif_checked")))
     (only (list "webp_checked" "webp") '((rat run-named-checked-codec "webp_checked")))
     ;; Verifies the exact byte oracles and the zero-raise FM snapshot mutation sweep.

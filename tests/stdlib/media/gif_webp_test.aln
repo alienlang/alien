@@ -2356,11 +2356,11 @@
          (bg-body (m2h-enc-vp8l-body 80 80 bg80 t))
          (pal-rgba (m2h-fill-pal64! 0 4096 (u8-vec-make 16384 0)))
          (pal-body (m2h-enc-vp8l-body 64 64 pal-rgba t))
-         ;; Verify pal-body genuinely encodes single transform kind=3 with pal_n=64 (shift=0 -> lib/webp_transform.aln:608).
+         ;; Verify pal-body genuinely encodes single transform kind=3 with pal_n=64 (shift=0 -> lib/webp_mods/webp_transform.aln:608).
          (pal-hdr-ok (and (fx= (fxand (byte pal-body 5) 7) 7)
                           (fx= (fxand (fxor (fxshr (byte pal-body 5) 3) (fxshl (byte pal-body 6) 5)) 255) 63)))
          (sg-pair (m2h-mk-subgreen-64)) (sg-body (car sg-pair)) (sg-rgba (cdr sg-pair))
-         ;; Verify sg-body genuinely encodes single transform kind=2 (subtract-green -> lib/webp_transform.aln:603).
+         ;; Verify sg-body genuinely encodes single transform kind=2 (subtract-green -> lib/webp_mods/webp_transform.aln:603).
          (sg-hdr-ok (fx= (fxand (byte sg-body 5) 15) 5))
          (wb (m2h-riff (cat (m2h-vp8x 18 80 80) (m2h-anim 0 0)
                             (m2h-anmf 4 4 64 64 20 1 1 (m2h-chunk "VP8L" pal-body))

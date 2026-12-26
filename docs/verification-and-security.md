@@ -1109,16 +1109,16 @@ the approved recovery process.
     GIF87a/89a LZW/interlace/canvas-tile bounds and BMP DIB/INT32_MIN-safe height/RLE/bitfield-mask
     disjointness & contiguity/channel-scaling bounds, and P24-P25 WebP RIFF/VP8X chunk-stepping/canvas/ANMF
     bounds and VP8L dimensions/subsampling/palette/tile/color-cache/Huffman bounds directly over
-    `alien-lean`-extracted [`lib/png_geom.aln`](../lib/png_geom.aln),
-    [`lib/media_geom.aln`](../lib/media_geom.aln), [`lib/jpeg_enc_geom.aln`](../lib/jpeg_enc_geom.aln),
+    `alien-lean`-extracted [`lib/image_mods/png_geom.aln`](../lib/image_mods/png_geom.aln),
+    [`lib/media_geom.aln`](../lib/media_geom.aln), [`lib/image_mods/jpeg_enc_geom.aln`](../lib/image_mods/jpeg_enc_geom.aln),
     [`lib/media_exif_geom.aln`](../lib/media_exif_geom.aln),
-    [`lib/webp_vp8_enc_geom.aln`](../lib/webp_vp8_enc_geom.aln),
-    [`lib/webp_anim_enc_geom.aln`](../lib/webp_anim_enc_geom.aln),
+    [`lib/webp_mods/webp_vp8_enc_geom.aln`](../lib/webp_mods/webp_vp8_enc_geom.aln),
+    [`lib/webp_mods/webp_anim_enc_geom.aln`](../lib/webp_mods/webp_anim_enc_geom.aln),
     [`lib/media_meta_geom.aln`](../lib/media_meta_geom.aln),
     [`lib/media_tile_geom.aln`](../lib/media_tile_geom.aln),
-    [`lib/jpeg_thumb_geom.aln`](../lib/jpeg_thumb_geom.aln), [`lib/gif_geom.aln`](../lib/gif_geom.aln),
-    [`lib/bmp_geom.aln`](../lib/bmp_geom.aln), [`lib/webp_riff_geom.aln`](../lib/webp_riff_geom.aln), and
-    [`lib/webp_lossless_geom.aln`](../lib/webp_lossless_geom.aln), imports `AlienPrelude.lean` + frozen
+    [`lib/image_mods/jpeg_thumb_geom.aln`](../lib/image_mods/jpeg_thumb_geom.aln), [`lib/image_mods/gif_geom.aln`](../lib/image_mods/gif_geom.aln),
+    [`lib/image_mods/bmp_geom.aln`](../lib/image_mods/bmp_geom.aln), [`lib/webp_mods/webp_riff_geom.aln`](../lib/webp_mods/webp_riff_geom.aln), and
+    [`lib/webp_mods/webp_lossless_geom.aln`](../lib/webp_mods/webp_lossless_geom.aln), imports `AlienPrelude.lean` + frozen
     `MediaContract.txt` + [`check-media-extraction.aln`](../bench/verify/media/check-media-extraction.aln)
     structural caller drift & 14-root decode-only isolation gate; regenerate with
     `./bench/verify/run_verify.aln --media-extract`)
@@ -2720,7 +2720,7 @@ the approved recovery process.
     empty stream, truncation, `max-lzw-bytes` total-LZW cap, and sub-block storm hardening (`-8`/`-11`;
     validates framing, `min_code_size`, sub-block bounds, and canvas/pixel/LZW caps while LZW decompression
     and decoded palette-index bounds remain the downstream decoder's responsibility in
-    [`lib/gif.aln`](../lib/gif.aln); `gif_lzw_subblocks_empty_trunc_cap_storm_universal`), frame-count,
+    [`lib/image_mods/gif.aln`](../lib/image_mods/gif.aln); `gif_lzw_subblocks_empty_trunc_cap_storm_universal`), frame-count,
     `FLAG-FORBID-ANIMATION`, and total-pixels decompression bomb caps `-9`
     (`gif_frame_count_and_total_pixels_bomb_universal`), extension policy, strict GIF87a extension
     prohibition, and unknown label `-10` (`gif_ext_policy_and_unknown_label_universal`), GCE
@@ -2833,7 +2833,7 @@ the approved recovery process.
     (`witness_encode_rgb24_roundtrip`, `witness_bmp32_v4_bitfields_accepted`,
     `witness_rle8_stream_accepted`, `witness_rle4_stream_accepted`). **Scope notes:** uncompressed indexed
     `BI_RGB` pixel bytes are not scanned here (palette index bounds for uncompressed `BI_RGB` remain
-    validated by `lib/bmp.aln`), and trailing slack bytes after RLE EOB inside `bfSize` are permitted
+    validated by `lib/image_mods/bmp.aln`), and trailing slack bytes after RLE EOB inside `bfSize` are permitted
     (matching uncompressed `bfSize` slack). 100% `#print axioms`-audited, plus 100/100 target-pinned
     real-production source mutant kills and 500,000-iteration
     decorrelated fuzzing (`0` violations) via
@@ -2898,7 +2898,7 @@ the approved recovery process.
     scope:** `lib/webp_checked.aln` validates the outer RIFF/WebP container, odd-size chunk pad alignment,
     simple `VP8 `/`VP8L` headers, extended `VP8X`/`ICCP`/`ANIM`/`ANMF`/`ALPH`/`EXIF`/`XMP ` structure,
     `ANMF` canvas containment, `ALPH` bounds, and dimension/pixel/frame/chunk caps, while full VP8
-    boolean/DCT and VP8L Huffman/LZ77 entropy decoding remain in [`lib/webp.aln`](../lib/webp.aln).
+    boolean/DCT and VP8L Huffman/LZ77 entropy decoding remain in [`lib/webp_mods/webp.aln`](../lib/webp_mods/webp.aln).
     100% `#print axioms`-audited;
     [`webp mutants`](../bench/verify/webp_checked/mutants.sexp) verifies `101/101`
     target-pinned Lean 4 kills across `23/23` public theorems plus 500,000-iteration decorrelated
@@ -3302,9 +3302,9 @@ the approved recovery process.
     shared-subtable offset deduplication, and cumulative non-deduplicated subtable byte budget
     `<= clen - cdir`), and optional OpenType per-table & whole-font `0xB1B0AFBA` checksums over
     `[pos..end)`; `ttf-encode-minimal-into` emits a minimal 7-table TrueType framing fixture (accepted by
-    `ttf_checked`, `lib/ttf.aln`, and FreeType `fc-scan`, omitting the OpenType-required tables `name`,
+    `ttf_checked`, `lib/graphics_mods/ttf.aln`, and FreeType `fc-scan`, omitting the OpenType-required tables `name`,
     `post`, and `OS/2`, with `maxp.maxZones = 0`); glyph outline rasterization and shaping live in
-    [`lib/ttf.aln`](../lib/ttf.aln). 100% `#print axioms`-audited, plus `500,000`-iteration decorrelated
+    [`lib/graphics_mods/ttf.aln`](../lib/graphics_mods/ttf.aln). 100% `#print axioms`-audited, plus `500,000`-iteration decorrelated
     differential/property fuzzing (`0` violations) and `100/100` target-pinned Lean 4 kills across all
     `24/24` public proof theorems via
     [`ttf mutants`](../bench/verify/ttf_checked/mutants.sexp); clean-room checked-wire

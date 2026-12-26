@@ -2,7 +2,7 @@
 
 - **Status:** Approved v1 (unanimous 3/3 design review; AlienBrowser 5-profile Wasm32 size/soak and 17-gate V12 suite enforced before landing).
 - **Parent design:** [`docs/designs/media/alien-mobile-media-design.md`](alien-mobile-media-design.md) (Sections 4.3, 6.4, 7.2, 9.3, 9.5, 10.2 W4, 11, 13). **Target module:** [`lib/deflate.aln`](../../../lib/deflate.aln) (`--caps none --strict-types`).
-- **Direct downstream importers (`lib/`):** `lib/png_zlib.aln`, `lib/png_enc.aln`, `lib/inflate_stream.aln`, `lib/compress/archive.aln`, `lib/binfmt.aln`, `lib/browser/{aml_bin,aml_bin_enc,decode,net,net_live,storage}.aln`, `lib/dw/format.aln`, `lib/git/git_{obj,pack}.aln`, `lib/http/http2_frame.aln`, `lib/data/parquet_pages.aln`, `lib/document_mods/pdf_filter.aln`, `lib/web/{aln_rpc,compress_core,compress_req,compress_static,compress_stream,compress_stream_io,mw}.aln`, `lib/compress/xz_wire.aln`
+- **Direct downstream importers (`lib/`):** `lib/image_mods/png_zlib.aln`, `lib/image_mods/png_enc.aln`, `lib/inflate_stream.aln`, `lib/compress/archive.aln`, `lib/binfmt.aln`, `lib/browser/{aml_bin,aml_bin_enc,decode,net,net_live,storage}.aln`, `lib/dw/format.aln`, `lib/git/git_{obj,pack}.aln`, `lib/http/http2_frame.aln`, `lib/data/parquet_pages.aln`, `lib/document_mods/pdf_filter.aln`, `lib/web/{aln_rpc,compress_core,compress_req,compress_static,compress_stream,compress_stream_io,mw}.aln`, `lib/compress/xz_wire.aln`
 
 ## 1. Motivation, Scope Split, and Baseline Measurements
 
@@ -15,13 +15,13 @@
 
 ### 1.2 Baseline Breakdown on `main` (`7e0966eee`)
 
-- [`lib/png_zlib.aln`](../../../lib/png_zlib.aln#L573) calls `deflate/zlib-decompress-limit` when **both** combined IDAT and expected scanlines are `<= 64 MiB`. Per `bench/media/alien_arm.aln png-stages` / `dec-png` (CPU 4, `-O2`), `inflate` is **32.9% to 64.6%** of whole-PNG decode, and Alien trails libpng 1.00x-1.70x (`photo1080_rgb8.png` 1.26x, `photo12mp_rgb8.png` 1.31x, `ui840_pal8.png` 1.70x).
+- [`lib/image_mods/png_zlib.aln`](../../../lib/image_mods/png_zlib.aln#L573) calls `deflate/zlib-decompress-limit` when **both** combined IDAT and expected scanlines are `<= 64 MiB`. Per `bench/media/alien_arm.aln png-stages` / `dec-png` (CPU 4, `-O2`), `inflate` is **32.9% to 64.6%** of whole-PNG decode, and Alien trails libpng 1.00x-1.70x (`photo1080_rgb8.png` 1.26x, `photo12mp_rgb8.png` 1.31x, `ui840_pal8.png` 1.70x).
 - Bottlenecks in `lib/deflate.aln`:
   - Pure-Alien `adler-loop4` (14.7x slower than the R3 `adler32-update` builtin) and slicing-by-4 `crc32-update` (8 KiB dynamic table per gzip stream, plus an `(import archive_crc :as crc)` 8 KiB static table used once in `gz-wrap`).
   - 4 KiB initial `strbuf` hint in `zlib-decompress-limit` (via `zlib-decompress-at-limit`, `init-cap = 4096`) and `gzip-decompress-limit`: 11 to 14 doublings on megapixel PNGs.
   - Recursive `rev-bits` in `hb-widths`, `hb-fast`, `hc-assign`; `hb-build` scans `roots` even when `mx <= fb`.
   - 11..15-bit litlen (`e0 < 0`) and 10..15-bit distance (`de < 0`) codes exit `inf-codes` -> `exit-inf-slow` -> `inf-codes-slow` -> `enter-inf-codes` despite `>= 49` clean unread bits.
-- **Strict Wave 4A implementation scope:** edits `lib/deflate.aln` only (plus tests, benchmark harness/artifacts, docs); zero edits to `src/`, `lib/browser/`, `lib/touch/`, `lib/png*.aln`, or crypto files; zero new `lib/` modules.
+- **Strict Wave 4A implementation scope:** edits `lib/deflate.aln` only (plus tests, benchmark harness/artifacts, docs); zero edits to `src/`, `lib/browser/`, `lib/touch/`, `lib/image_mods/png*.aln`, or crypto files; zero new `lib/` modules.
 
 ## 2. Public API, Compatibility, Memory Semantics, and Sandbox Contract
 

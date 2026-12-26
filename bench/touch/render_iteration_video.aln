@@ -44,7 +44,7 @@
   (show-overlay bool) (use-n-restart bool) (use-n-after bool)
   (build-t f64) (stage str))
 
-;; Load and decode a PNG file into RGB24 RgbImg via lib/png, rejecting > 64 MiB before allocating payload.
+;; Load and decode a PNG file into RGB24 RgbImg via lib/image_mods/png, rejecting > 64 MiB before allocating payload.
 (def- load-png-file ((path str)) -> (res/Result dr/RgbImg str) (!fs-ro !fs !try)
   (match (dr/read-file-bounded path 67108864)
     ((res/Err e) (res/Err (cat "render_iteration_video: " e)))

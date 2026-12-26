@@ -167,7 +167,7 @@
                    (d (f64- v v)))
               (if (f64= d d) (res/Ok v) (res/Err "non-finite float"))))))))
 
-  ;; Decode raw PNG bytes into a contiguous 8-bit RGB24 RgbImg via lib/png + lib/image.
+  ;; Decode raw PNG bytes into a contiguous 8-bit RGB24 RgbImg via lib/image_mods/png + lib/image.
   (def decode-png-rgb ((raw str)) -> (res/Result RgbImg str)
     (let ((lim (img/image-limits-i64 8192 8192 67108864 268435456)))
       (match (png/png-decode-image-opts raw lim)

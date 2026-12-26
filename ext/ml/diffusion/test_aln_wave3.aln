@@ -1,7 +1,7 @@
 ;;; ext/ml/diffusion/test_aln_wave3.aln -- Pure-Alien Wave 3 CPU test suite.
 ;;; Verifies Unicode 16.0 UAX #15 NFC/NFKC, CLIP BPE tokenizer, T5 Unigram Viterbi
 ;;; tokenizer (ordered normalizer/pre_tokenizer, Metaspace split, Strip JSON booleans,
-;;; fail-closed Precompiled/unknown ops), and lib/png RGB8 round-trip.
+;;; fail-closed Precompiled/unknown ops), and lib/image_mods/png RGB8 round-trip.
 
 (import str :as s)
 (import image :as img)

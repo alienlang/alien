@@ -27,7 +27,7 @@ AlienDiffusion (`ext/ml/diffusion/`, stripped single binary `alien-diffusion-str
 ## 2. Two-Layer System Architecture and Public C-ABI
 
 - **Layer 1 (`ext/ml/diffusion/*.aln`, `--lib-dir ../../../lib -O2 --out-obj` ):** `alien_diffusion.aln` (CLI `generate` /`bench`/`parity`/`inspect`), `diff_scheduler.aln` (exact `FlowMatchEuler` /`DDIM`/`DPM2M` scalar tables), `diff_slab.aln` (authoritative 256 B-aligned phase-partitioned static VRAM planner), `diff_tokenizer.aln` (100% token-ID parity with HuggingFace `CLIPTokenizer` & `T5TokenizerFast` ), `diff_image.aln`
-  (Philox-4x32-10 Gaussian noise, PPM, `lib/png.aln` ).
+  (Philox-4x32-10 Gaussian noise, PPM, `lib/image_mods/png.aln` ).
 - **Layer 2 (`libalien_diffusion_cuda.a`, `nvcc -O3 -std=c++17` `sm_80` + `sm_90a`):** `alien_diffusion_cuda.{h,cu}`, `ad_{safetensors,kernels,flash_attn,vae_kernels,text_kernels}.cuh`.
 - **Public C-ABI (`alien_diffusion_cuda.h`, `AD_ABI_VERSION = 1`):**
   - Status codes `AD_OK (0)`, `INVALID_ARG (-1)` .. `STATE (-8)`. Single-threaded opaque `int64_t handle` (`UNPREPARED -> PREPARED -> FAILED`), unified input/readback validity flags (`cond_valid`, `z0_valid`, `lat_valid`, `dpm_history_valid_for_step`), atomic `ad_ffi_prepare_run`, sticky CUDA fault -> `FAILED`, event-fenced pinned staging (`staging_done_event` + drain fallback).

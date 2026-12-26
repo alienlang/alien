@@ -1,4 +1,4 @@
-;;; tests/media/jpeg_enc_test.aln -- Comprehensive unit, wire-format, restart, and round-trip tests for lib/jpeg_enc.aln.
+;;; tests/media/jpeg_enc_test.aln -- Comprehensive unit, wire-format, restart, and round-trip tests for lib/image_mods/jpeg_enc.aln.
 ;;; Compiles with `--caps none --strict-types` and runs under both `-O2` and `--gc-size 65536`.
 
 (import result :as res)

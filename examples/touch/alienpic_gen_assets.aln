@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; examples/touch/alienpic_gen_assets.aln -- Deterministic AlienPic photo generator (640x480).
 ;;; Renders all 6 alien-world PNG scenes using single-pass Bezier polyline signed-distance fields
-;;; and pure lib/png encoding (zero cc, zero zlib).
+;;; and pure lib/image_mods/png encoding (zero cc, zero zlib).
 
 (import result :as res)
 (import image :as img)

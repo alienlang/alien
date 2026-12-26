@@ -37,7 +37,7 @@ For full architectural contracts, invariants, and proof specifications, see [ALI
     normalizer/pre-tokenizer op), zero-allocation byte-Trie longest-match `added_tokens`, `min_score - 10.0`
     unknown fallback, consecutive `<unk>` fusion, and length 512 padding.
   - `diff_ffi.aln`: Bounds-checked direct `extern-c` bindings to `libalien_diffusion_cuda.so` validating `int32` narrowing and overflow invariants across every FFI call, with zero C bridge glue.
-  - `diff_cli.aln`: Standalone native CLI supporting text-to-image, class-conditional DiT generation, deterministic PRNG latent sampling (MINSTD `z0` for standalone CLI runs; matched `.safetensors` `--cond` `z0` for Gate A parity and Gate B benchmarks), `--tokenize-only` verification, [`lib/png.aln`](../lib/png.aln) RGB8 PNG output, and built-in timed benchmarking (`--bench-include-rgb8`).
+  - `diff_cli.aln`: Standalone native CLI supporting text-to-image, class-conditional DiT generation, deterministic PRNG latent sampling (MINSTD `z0` for standalone CLI runs; matched `.safetensors` `--cond` `z0` for Gate A parity and Gate B benchmarks), `--tokenize-only` verification, [`lib/image_mods/png.aln`](../lib/image_mods/png.aln) RGB8 PNG output, and built-in timed benchmarking (`--bench-include-rgb8`).
 - **Pure-Alien GPU Engine (`lib/diffusion_ptx_*.aln`, `ext/ml/diffusion/ad_*.aln`, `ext/ml/diffusion/ad_exports.map`)**:
   - **Zero `nvcc`, zero `libcudart`, zero `.cu`/`.cuh` files (`-10,967` CUDA LOC retired):** All 67 GPU kernels (63 `sm_80` PTX 7.0 + 4 `sm_90a` PTX 8.5) are emitted by 11 `--caps none` pure modules in flat `lib/diffusion_ptx_*.aln` (`core` 38 kernels, `vae_text` 20 kernels, `flash` 5 kernels, `sm90` 4 kernels) and verified under `ptxas -O3` with `0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads`.
   - **Pure-Alien Host Engine (`ext/ml/diffusion/ad_*.aln`):** Reuses shared `ext/ml/hopper/h100_cu_driver.c`
@@ -72,7 +72,7 @@ For full architectural contracts, invariants, and proof specifications, see [ALI
     NFC/NFKC combining-mark reordering and Hangul composition, full official Unicode 16.0.0 UAX #29
     `GraphemeBreakTest.txt` conformance 1,093/1,093 cases with 0 failures, exact Unicode 16.0 CLIP BPE
     including `Nd`/`Po`/`Ll`/`Lu`/`Zs` checks, ordered serialized T5 byte-Trie Unigram Viterbi, and
-    `lib/png.aln` round-trip).
+    `lib/image_mods/png.aln` round-trip).
 - **PTX Register Spills (`make -C ext/ml/diffusion ptx-check`, `ptxas -O3 -v`)**:
   - All 67 Pure-Alien emitted kernels (63 `sm_80` compiled for both `sm_80` and `sm_90a` + 4 native `sm_90a` WGMMA FA3/probe kernels = 130 `ptxas` instances) report `0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads`.
 - **Compute Sanitizer & Live GPU Verification ([`ext/ml/diffusion/test_gpu_gates.aln`](../ext/ml/diffusion/test_gpu_gates.aln) on NVIDIA A100 and H100; `libalien_diffusion_cuda.so` E2E on NVIDIA A100)**:

@@ -2,8 +2,8 @@
 
 - **Status:** Approved v1 (unanimous 3-way adversarial design review per `docs/design-review.md`; resolves `R5-1`).
 - **Parent design:** [`docs/designs/media/alien-mobile-media-design.md`](alien-mobile-media-design.md) (Sections 0, 2.5, 4.4, 7.1, 7.2, 7.4, 9.3, 9.4, 10.2 Wave 7).
-- **Owned files in scope:** [`lib/webp_huffman.aln`](../../../lib/webp_huffman.aln), [`lib/webp_pixels.aln`](../../../lib/webp_pixels.aln), [`lib/webp_transform.aln`](../../../lib/webp_transform.aln), [`lib/webp_lossless.aln`](../../../lib/webp_lossless.aln), and an additive WebP-only limit constructor in [`lib/image_codec.aln`](../../../lib/image_codec.aln).
-- **Out of scope:** `lib/webp_encode.aln` (Wave 9), VP8 lossy / `ALPH` / animation (Wave 8), `lib/deflate.aln` (Wave 4), `src/`, and existing `codec-limits` / `codec-default-limits` clamps (preserved at 8,388,608 pixels / 32 MiB so no GIF, BMP, `media_decode`, or `browser/decode` caller widens).
+- **Owned files in scope:** [`lib/webp_mods/webp_huffman.aln`](../../../lib/webp_mods/webp_huffman.aln), [`lib/webp_mods/webp_pixels.aln`](../../../lib/webp_mods/webp_pixels.aln), [`lib/webp_mods/webp_transform.aln`](../../../lib/webp_mods/webp_transform.aln), [`lib/webp_mods/webp_lossless.aln`](../../../lib/webp_mods/webp_lossless.aln), and an additive WebP-only limit constructor in [`lib/image_mods/image_codec.aln`](../../../lib/image_mods/image_codec.aln).
+- **Out of scope:** `lib/webp_mods/webp_encode.aln` (Wave 9), VP8 lossy / `ALPH` / animation (Wave 8), `lib/deflate.aln` (Wave 4), `src/`, and existing `codec-limits` / `codec-default-limits` clamps (preserved at 8,388,608 pixels / 32 MiB so no GIF, BMP, `media_decode`, or `browser/decode` caller widens).
 
 ---
 
@@ -11,13 +11,13 @@
 
 - All three scored fixtures use multi-group Huffman (`meta = 1, meta_shift = 5`, 32x32 tiles), two with color caches (`cache_bits = 10` on `sticker1024_ll`, `cache_bits = 3` on `ui840_ll`); shipped `fast-pixels` / `fast-pixels-const-a` require `meta_shift == 0` and `cache_bits == 0`, so they hit **0%** of the corpus.
 - Alien vs `libwebp 1.6.0`: `photo1080_ll` `3.37x` (entropy `54%`, transforms `40%`, RGBA pack + double copy `6%`), `sticker1024_ll` `3.17x` (`58%` / `39%` / `3%`), `ui840_ll` `2.93x` (`color-indexing`, 247 colors, `bundle_bits = 0`; `62%` / `25%` / `13%`).
-- Root causes in `lib/webp_{huffman,pixels,transform,lossless}.aln`: `webp_pixels/pixel-loop` calls `group-at` per pixel (`(fx/ i w)` 2.07M times per 1080p frame) plus 4 to 5 `h/read-symbol` calls.
+- Root causes in `lib/webp_mods/webp_{huffman,pixels,transform,lossless}.aln`: `webp_pixels/pixel-loop` calls `group-at` per pixel (`(fx/ i w)` 2.07M times per 1080p frame) plus 4 to 5 `h/read-symbol` calls.
   - `webp_huffman` uses a 9-bit flat table with bit-by-bit `match-code` fallback for 10..15-bit codes; `webp_transform` allocates a fresh 8 MiB `i32-vec` per inverse transform (`undo-color`, `undo-predict`, `undo-green`), does 3 `(fx/ ... 32)` per pixel in `undo-color`, per-pixel tile lookups, ~15 `p/*` calls.
   - `webp_lossless` packs via 8 MiB `strbuf` -> `str` -> `u8-vec` instead of R1 `u8-vec-set-u32`.
 
 ---
 
-## 2. Adaptive Two-Level Pre-Checked Huffman Tables & CVE-2023-4863 Safety (`lib/webp_huffman.aln`)
+## 2. Adaptive Two-Level Pre-Checked Huffman Tables & CVE-2023-4863 Safety (`lib/webp_mods/webp_huffman.aln`)
 
 ### 2.1 Public Boundary Validation & Representation
 
@@ -29,7 +29,7 @@
   - **Primary leaf** (`len in 1..root_bits`): `(sym << 4) | len`; `0 <= sym <= 2327`, `1 <= len <= 10`, so value in `[1, 37242]`, positive `i32`, `(e & 15) > 0`.
   - **Primary link to secondary subtable** (only when `max_len > 10`, so `root_bits == 10`, `root_size == 1024`): `(sub_off << 8) | (sub_bits << 4)` with `(e & 15) == 0`, `sub_bits = (e >> 4) & 15` in `1..5`, `sub_off = e >> 8` in `[1024, total - (1 << sub_bits)]`; `total <= 33792` gives `sub_off << 8 <= 8,650,752 < 2,147,483,647`, no sign-extension hazard.
   - **Secondary leaf** (`len in 11..15`): `(sym << 4) | (len - 10)`; `nb2 = e2 & 15` in `1..5`, total length `10 + nb2`.
-- **Export compatibility (`huff-lut` vs `huff-table`):** `lib/webp_pixels.aln` is the sole `huff-lut` caller; unchanged signatures for `BitInput`, `make-bitinput`, `bitinput-data`, `bitinput-end`, `Huff`, `huff-single`, `read-bits`, `read-symbol`, `read-tree`, `span-bits`; new `huff-root-bits`, `huff-mask`, `huff-table`, `read-tree-budget`.
+- **Export compatibility (`huff-lut` vs `huff-table`):** `lib/webp_mods/webp_pixels.aln` is the sole `huff-lut` caller; unchanged signatures for `BitInput`, `make-bitinput`, `bitinput-data`, `bitinput-end`, `Huff`, `huff-single`, `read-bits`, `read-symbol`, `read-tree`, `span-bits`; new `huff-root-bits`, `huff-mask`, `huff-table`, `read-tree-budget`.
   - `huff-lut` returns an empty `i32-vec` for singletons (`single >= 0`) and a 512-entry 9-bit flat view (`0` for codes > 9 bits) for non-singletons, materialized only when called (zero decoder cost).
 
 ### 2.2 Exact `read-symbol` Ordering, Singleton Policy, & Truncation Guard
@@ -57,7 +57,7 @@
 
 ---
 
-## 3. Division-Free Multi-Group & Color-Cache Interior Pixel Loop (`lib/webp_pixels.aln`)
+## 3. Division-Free Multi-Group & Color-Cache Interior Pixel Loop (`lib/webp_mods/webp_pixels.aln`)
 
 ### 3.1 Tile-Coherent State, Completion-First Exit, & Zero Divisions
 
@@ -85,11 +85,11 @@
 
 ---
 
-## 4. Legal Affine In-Place, Tile-Hoisted, Division-Free Inverse Transforms (`lib/webp_transform.aln`)
+## 4. Legal Affine In-Place, Tile-Hoisted, Division-Free Inverse Transforms (`lib/webp_mods/webp_transform.aln`)
 
 ### 4.1 Type-Legal Single-Owner Affine Handoff & Deferred Raster Allocation
 
-- `!T` is allowed only on top-level parameters and returns (passing consumes; nested `!` in `pair`, `Result`, `values` is rejected). For zero-copy FBIP transforms under `--caps none --strict-types` with **deferred raster allocation** (no raster until cache header, entropy sub-image, group count, and all Huffman tables validate), `lib/webp_pixels.aln` exports `decode-pixels-owned` (`decode-pixels` and `decode-pixels-lim` unchanged):
+- `!T` is allowed only on top-level parameters and returns (passing consumes; nested `!` in `pair`, `Result`, `values` is rejected). For zero-copy FBIP transforms under `--caps none --strict-types` with **deferred raster allocation** (no raster until cache header, entropy sub-image, group count, and all Huffman tables validate), `lib/webp_mods/webp_pixels.aln` exports `decode-pixels-owned` (`decode-pixels` and `decode-pixels-lim` unchanged):
   - `(def decode-pixels-owned ((in h/BitInput) (p i64) (w i64) (height i64) (main bool) (limit i64) (max-pixels i64) (rem-huff i64)) -> !i32-vec)`
   - **Phase 1 (zero raster allocation & strict argument bounds):** before any allocation or bit read, reject `w <= 0`, `height <= 0`, `max-pixels <= 0`, `max-pixels > 16,777,216`, `w > max-pixels / height`, `bitinput-end > 2,147,483,647` (no `next_bit` `i32` overflow on >256 MiB strings), `p < 0`, `p > bitinput-end`, `rem-huff < 0`, `rem-huff > 8,388,608`.
     - Then validate the cache header, recursive entropy sub-image (via `decode-pixels-owned`, threading `rem-huff`), group count and `20 * count <= span-bits`, and build all tables under `rem-huff`.
@@ -108,7 +108,7 @@
 
 ### 4.2 Tile-Hoisted `undo-predict!` & Edge Exactness (RFC 9649 Section 3.5.1)
 
-- Inline channel arithmetic (`add-components`, `avg`, `sad`, `clamp-mix`, `signed32-pixel`, unpack/pack) via hygienic `#` macros in `lib/webp_transform.aln` (zero cross-module calls per pixel).
+- Inline channel arithmetic (`add-components`, `avg`, `sad`, `clamp-mix`, `signed32-pixel`, unpack/pack) via hygienic `#` macros in `lib/webp_mods/webp_transform.aln` (zero cross-module calls per pixel).
 - Replace `clamp-mix` division `(if (fx< d 0) (fx- 0 (fx/ (fx- 0 d) 2)) (fx/ d 2))` with `(fxshr (fx+ d (if (fx< d 0) 1 0)) 1)` (identical for all `d in [-255, 255]`).
 - **Border & tile-hoisting structure (handles `w == 1` and `height == 1` cleanly):** `valid-modes` still validates ALL tile modes (`0..13`) in `read-spatial`, incl. border-only tiles when `w == 1` or `height == 1`. Row `y = 0`: pixel `0` adds `0xFF000000`; `x = 1..w-1` add `buf[i - 1]` (empty when `w == 1`).
   - Rows `y = 1..height-1` (empty when `height == 1`): `x = 0` at `row_base = y * w` adds `buf[row_base - w]`; if `w > 1`, per tile column `tx = 0..tw-1`, `x0 = (if (fx= tx 0) 1 (fxshl tx shift))`, `x1 = min(w, (tx + 1) << shift)`; if `x0 < x1`, read `mode = (tab[ty * tw + tx] >> 8) & 255` ONCE and run `pred-run-0!` .. `pred-run-13!` over `[row_base + x0, row_base + x1)`.
@@ -122,19 +122,19 @@
 
 ---
 
-## 5. Direct R1 `u8-vec-set-u32` RGBA Output Pack (`lib/webp_lossless.aln`)
+## 5. Direct R1 `u8-vec-set-u32` RGBA Output Pack (`lib/webp_mods/webp_lossless.aln`)
 
 - Replace `rgba-buf` / `rgba-green-buf` (`strbuf-push-u32!` -> `strbuf-to-str` -> `u8-vec-copy-str`) with direct R1 `u8-vec-set-u32` writes into `(u8-vec-make (fx* 4 pixel_count) 0)` (`rgba-u8!`, `rgba-green-u8!`), removing the 8 MiB `strbuf` and 8 MiB string copy on 1080p.
 - Packs `R | (G << 8) | (B << 16) | (A << 24)` little-endian at byte `4 * i` for `i in 0..pixel_count-1`, applying deferred subtract-green when `cdr pixels` is true, without gating RGB on alpha (straight-alpha RGB kept at `A == 0`).
 
 ---
 
-## 6. Explicit WebP 16 Mi-Pixel Opt-In Without Widening Existing Callers (`lib/image_codec.aln`, `lib/webp_lossless.aln`)
+## 6. Explicit WebP 16 Mi-Pixel Opt-In Without Widening Existing Callers (`lib/image_mods/image_codec.aln`, `lib/webp_mods/webp_lossless.aln`)
 
-- **Zero widening of existing callers:** `c/codec-limits` and `c/codec-default-limits` stay **unchanged** at `8,388,608` pixels (`8 Mi`) and `33,554,432` bytes (`32 MiB`), so `webp-lossless-decode`, `lib/media_decode.aln` (`media-codec-limits`), `lib/browser/decode.aln`, `lib/gif*.aln`, `lib/bmp*.aln` see zero limit or work-budget change.
-- **Additive WebP-only opt-in:** `lib/image_codec.aln` exports `codeclimits-max-pixels` and `codec-limits-webp` (clamping `max-pixels` to `16,777,216` (`16 Mi`) and `max-bytes` to `67,108,864` (`64 MiB`); `codec-limits` untouched).
-  - `lib/webp_lossless.aln` exports `webp-16mp-limits` = `(c/codec-limits-webp 16384 16384 16777216 67108864 67108864 2048 524288)` (covers 12 MP `4032x3024` = `12,192,768` pixels / `46.51 MiB` RGBA8, up to `16 Mi` pixels / `64 MiB`).
-  - `decode-pixels-lim` (`lib/webp_pixels.aln`) and `decode-transforms-for-rgba-lim` (`lib/webp_transform.aln`) take explicit `max-pixels` (clamped to `[0, 16777216]`, rejecting `max-pixels <= 0`, threaded through `decode-model`'s recursive entropy sub-image); `decode-pixels`, `decode-transforms`, `decode-transforms-for-rgba` delegate with `8,388,608`. `decode-chunk` passes `(c/codeclimits-max-pixels lim)` to `decode-transforms-for-rgba-lim`.
+- **Zero widening of existing callers:** `c/codec-limits` and `c/codec-default-limits` stay **unchanged** at `8,388,608` pixels (`8 Mi`) and `33,554,432` bytes (`32 MiB`), so `webp-lossless-decode`, `lib/media_decode.aln` (`media-codec-limits`), `lib/browser/decode.aln`, `lib/image_mods/gif*.aln`, `lib/image_mods/bmp*.aln` see zero limit or work-budget change.
+- **Additive WebP-only opt-in:** `lib/image_mods/image_codec.aln` exports `codeclimits-max-pixels` and `codec-limits-webp` (clamping `max-pixels` to `16,777,216` (`16 Mi`) and `max-bytes` to `67,108,864` (`64 MiB`); `codec-limits` untouched).
+  - `lib/webp_mods/webp_lossless.aln` exports `webp-16mp-limits` = `(c/codec-limits-webp 16384 16384 16777216 67108864 67108864 2048 524288)` (covers 12 MP `4032x3024` = `12,192,768` pixels / `46.51 MiB` RGBA8, up to `16 Mi` pixels / `64 MiB`).
+  - `decode-pixels-lim` (`lib/webp_mods/webp_pixels.aln`) and `decode-transforms-for-rgba-lim` (`lib/webp_mods/webp_transform.aln`) take explicit `max-pixels` (clamped to `[0, 16777216]`, rejecting `max-pixels <= 0`, threaded through `decode-model`'s recursive entropy sub-image); `decode-pixels`, `decode-transforms`, `decode-transforms-for-rgba` delegate with `8,388,608`. `decode-chunk` passes `(c/codeclimits-max-pixels lim)` to `decode-transforms-for-rgba-lim`.
 - **Wasm32 256 MiB envelope honesty (aligned with W5 Addendum Section 6.4):** at `4032x3024`, ARGB + RGBA rasters are `93.02 MiB` (`2 x 46.51 MiB`), excluding input, transform maps, Huffman tables (`<= 32 MiB`), and GC to-space; the `wasm32` semi-space GC caps a semi-space below `128 MiB` (`pages 2398` = `149.9 MiB` incl. stack/static), so a bare `(u8-vec-make 48771072 0)` fails on a second call under `--wasm-max-pages 4096` while `<= 32 MiB` rasters repeat cleanly.
   - W7 does **not** claim arbitrary `16 Mi`-pixel + `64 MiB`-input streams or repeated `46.51 MiB` allocations fit current `wasm32` semi-space limits.
   - W7 gates named fixtures under `--wasm-max-pages 4096` on pinned Node `v24.19.0` and Bun `1.3.11`: (a) multi-group + 15-bit secondary + color-cache + 4-transform parity probe (`webp_w7_parity`).

@@ -1389,7 +1389,7 @@
     (let ((delta (fx- (img/image-byte-at small i) (at want i))))
       (and (fx>= delta -1) (fx<= delta 1) (photo-colors-match small want (fx+ i 1))))))
 
-;; Decode through lib/png so filtering and compression choices are not part of the golden.
+;; Decode through lib/image_mods/png so filtering and compression choices are not part of the golden.
 (def- photo-matches ((raw str) (want (vec i64))) -> bool
   (match (png/png-decode-image raw)
     ((res/Err _) nil)

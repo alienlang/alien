@@ -214,11 +214,11 @@ Run it directly with `alien-run`:
 
 ## 3. Codec and Container Matrix
 
-- **PNG ([`lib/png.aln`](../lib/png.aln), [`lib/png_decode.aln`](../lib/png_decode.aln), [`lib/png_enc.aln`](../lib/png_enc.aln), [`lib/png_zlib.aln`](../lib/png_zlib.aln)):**
+- **PNG ([`lib/image_mods/png.aln`](../lib/image_mods/png.aln), [`lib/image_mods/png_decode.aln`](../lib/image_mods/png_decode.aln), [`lib/image_mods/png_enc.aln`](../lib/image_mods/png_enc.aln), [`lib/image_mods/png_zlib.aln`](../lib/image_mods/png_zlib.aln)):**
   - **Decode:** All color types (0, 2, 3, 4, 6), bit depths 1/2/4/8/16, Adam7 interlacing, `tRNS`, CRC verification, `gAMA`/`sRGB` metadata, and zero-allocation preflight admission (`media_decode/png-admit-budget`).
   - **Strict RFC 2083 Chunk Ordering (`PLTE`/`tRNS`/`gAMA`/`sRGB`):** Fails closed on out-of-order or illegal `PLTE`, `tRNS`, `gAMA`, and `sRGB` chunks rather than silently tolerating them, rejecting `PLTE` after `tRNS` or `IDAT`, duplicate `PLTE`/`tRNS`, `PLTE` on grayscale color types 0/4, `tRNS` on alpha color types 4/6, `tRNS` before `PLTE` or exceeding palette entry count on indexed color type 3, and `gAMA`/`sRGB` after `PLTE` or `IDAT`.
   - **Encode:** Lossless DEFLATE + adaptive Paeth/Sub/Up/Average row filtering (`png/png-encode`).
-- **WebP ([`lib/webp.aln`](../lib/webp.aln), [`lib/webp_vp8_decode.aln`](../lib/webp_vp8_decode.aln), [`lib/webp_vp8_enc.aln`](../lib/webp_vp8_enc.aln), [`lib/webp_encode.aln`](../lib/webp_encode.aln)):**
+- **WebP ([`lib/webp_mods/webp.aln`](../lib/webp_mods/webp.aln), [`lib/webp_mods/webp_vp8_decode.aln`](../lib/webp_mods/webp_vp8_decode.aln), [`lib/webp_mods/webp_vp8_enc.aln`](../lib/webp_mods/webp_vp8_enc.aln), [`lib/webp_mods/webp_encode.aln`](../lib/webp_mods/webp_encode.aln)):**
   - **Decode:** Lossless VP8L (RFC 9649), lossy VP8 keyframes (RFC 6386), animated `ANIM`/`ANMF`/`ALPH` canvas compositing with `O(1)`-stack span blending and fast Huffman/transform paths, and embedded `EXIF` chunk orientation.
   - **Encode:** Lossless VP8L with palette, predictor/color/subtract-green transforms, LZ77, and color cache
     (`webp_encode/encode`), plus lossy VP8 keyframe encoding (`webp_vp8_enc/webp-encode-vp8`,
@@ -231,7 +231,7 @@ Run it directly with `alien-run`:
     (including 24 MP `6000x4000` at `72 MB` / `68.7 MiB` and 48 MP `8000x6000` at `144 MB` / `137.3 MiB`)
     without hitting the `64 MiB` `str` ceiling, while enforcing the 19-bit Partition 0 cap (`524,287 B`) and
     `max-output-bytes` (`1024..67108864 B`).
-- **JPEG ([`lib/jpeg.aln`](../lib/jpeg.aln), [`lib/jpeg_enc.aln`](../lib/jpeg_enc.aln), [`lib/jpeg_fdct.aln`](../lib/jpeg_fdct.aln), [`lib/jpeg_idct.aln`](../lib/jpeg_idct.aln)):**
+- **JPEG ([`lib/image_mods/jpeg.aln`](../lib/image_mods/jpeg.aln), [`lib/image_mods/jpeg_enc.aln`](../lib/image_mods/jpeg_enc.aln), [`lib/image_mods/jpeg_fdct.aln`](../lib/image_mods/jpeg_fdct.aln), [`lib/image_mods/jpeg_idct.aln`](../lib/image_mods/jpeg_idct.aln)):**
   - **Decode:** Baseline and progressive DCT, grayscale and YCbCr subsampling, restart markers, and APP1 EXIF orientation.
   - **Strict `DHT`/`DQT` Fail-Closed Policy:** Alien's JPEG decoder intentionally fails closed on JPEGs missing a `DHT` segment (such as MJPEG or webcam frames where `libjpeg` falls back to standard Annex K tables) and on `DQT` entries equal to `0`.
   - **Host `pthread` Stack Sizing:** On `pthread` hosts, `-Os` JPEG decode (and all non-JPEG codecs) fit within a `16 KiB` thread stack, while `-O2` baseline and progressive JPEG decode can exceed `16 KiB` (`>= 20 KiB` recommended; `18 KiB` passed all tested files).
@@ -243,10 +243,10 @@ Run it directly with `alien-run`:
     `68.7 MiB` and 48 MP `8000x6000` at `144 MB` / `137.3 MiB`) with periodic token-budget projection and
     without hitting the `64 MiB` `str` ceiling, failing closed when compressed output exceeds
     `max-output-bytes` (`1024..67108864 B`).
-- **GIF ([`lib/gif.aln`](../lib/gif.aln), [`lib/gif_encode.aln`](../lib/gif_encode.aln)):**
+- **GIF ([`lib/image_mods/gif.aln`](../lib/image_mods/gif.aln), [`lib/image_mods/gif_encode.aln`](../lib/image_mods/gif_encode.aln)):**
   - **Decode:** GIF87a and GIF89a still images and multi-frame disposal-aware animations.
   - **Encode:** GIF89a animation writer with local palettes, delta-box cropping, and bounded LZW output (`gif_encode/encode`).
-- **BMP ([`lib/bmp.aln`](../lib/bmp.aln)):**
+- **BMP ([`lib/image_mods/bmp.aln`](../lib/image_mods/bmp.aln)):**
   - **Decode:** Uncompressed RGB/RGBA and indexed BMP rasters under strict dimension and byte limits.
 - **EXIF D4 Orientation ([`lib/media_exif.aln`](../lib/media_exif.aln), [`lib/media_exif_tiff.aln`](../lib/media_exif_tiff.aln), [`lib/media_exif_geom.aln`](../lib/media_exif_geom.aln)):**
   - **Parsing:** Little-endian (`II`) and big-endian (`MM`) TIFF IFD0 tag `0x0112` parsing for JPEG APP1 and WebP EXIF chunks with bounded offset validation.
@@ -336,7 +336,7 @@ python3 -m http.server 8080 --directory examples/media/studio/dist
 ```
 
 - **Reproducible Showcase GIF ([`examples/media/render_showcase_gif.aln`](../examples/media/render_showcase_gif.aln)):**
-  - Pure-Alien generator using `lib/gif_encode` plus live `lib/jpeg_enc`, [`lib/media_decode`](../lib/media_decode.aln), `lib/media_exif`, `lib/media_pipeline`, `lib/webp_vp8_enc`, `lib/webp_encode`, and `lib/png` outputs.
+  - Pure-Alien generator using `lib/image_mods/gif_encode` plus live `lib/image_mods/jpeg_enc`, [`lib/media_decode`](../lib/media_decode.aln), `lib/media_exif`, `lib/media_pipeline`, `lib/webp_mods/webp_vp8_enc`, `lib/webp_mods/webp_encode`, and `lib/image_mods/png` outputs.
   - Regenerate or run the fail-closed freshness and structural gate (`GIF89a`, `640x400`, 18 frames, `<= 1.5 MiB`):
 
 ```bash

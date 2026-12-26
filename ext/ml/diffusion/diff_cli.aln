@@ -147,7 +147,7 @@
          (let ((ms (ffi/ad-get-stat-f64 h (ffi/ad-stat-e2e-ms))))
            (run-bench-go h (fx- k 1) inc-rgb8 rgb-bytes (cons ms acc))))))))
 
-;; Convert raw RGB8 byte string into u8-vec for lib/image + lib/png
+;; Convert raw RGB8 byte string into u8-vec for lib/image + lib/image_mods/png
 (def- str-to-u8vec-go ((bs str) (i i64) (n i64) (uv !u8-vec)) -> u8-vec
   (if (fx>= i n) uv
     (str-to-u8vec-go bs (fx+ i 1) n (u8-vec-set uv i (byte bs i)))))

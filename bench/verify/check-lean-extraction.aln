@@ -354,18 +354,18 @@
 ;; Watched source and caller paths for MediaExtracted + structural caller drift checks.
 (def- media-watched-paths () -> (list str)
   (list
-    "lib/png_geom.aln" "lib/media_geom.aln" "lib/jpeg_enc_geom.aln" "lib/media_exif_geom.aln"
-    "lib/webp_vp8_enc_geom.aln" "lib/webp_anim_enc_geom.aln" "lib/media_meta_geom.aln"
-    "lib/media_tile_geom.aln" "lib/jpeg_thumb_geom.aln" "lib/gif_geom.aln" "lib/bmp_geom.aln"
-    "lib/webp_riff_geom.aln" "lib/webp_lossless_geom.aln"
-    "lib/png_filter.aln" "lib/png_unfilter.aln" "lib/png_decode.aln" "lib/image.aln" "lib/image_ops.aln"
+    "lib/image_mods/png_geom.aln" "lib/media_geom.aln" "lib/image_mods/jpeg_enc_geom.aln" "lib/media_exif_geom.aln"
+    "lib/webp_mods/webp_vp8_enc_geom.aln" "lib/webp_mods/webp_anim_enc_geom.aln" "lib/media_meta_geom.aln"
+    "lib/media_tile_geom.aln" "lib/image_mods/jpeg_thumb_geom.aln" "lib/image_mods/gif_geom.aln" "lib/image_mods/bmp_geom.aln"
+    "lib/webp_mods/webp_riff_geom.aln" "lib/webp_mods/webp_lossless_geom.aln"
+    "lib/image_mods/png_filter.aln" "lib/image_mods/png_unfilter.aln" "lib/image_mods/png_decode.aln" "lib/image.aln" "lib/image_mods/image_ops.aln"
     "lib/media_frame.aln" "lib/media_row.aln" "lib/media_yuv.aln" "lib/media_lut.aln" "lib/media_resize.aln"
-    "lib/jpeg.aln" "lib/jpeg_scan.aln" "lib/jpeg_color.aln" "lib/jpeg_idct.aln" "lib/jpeg_huff.aln"
-    "lib/media_decode.aln" "lib/media_decode_core.aln" "lib/jpeg_enc.aln" "lib/media_exif_tiff.aln"
-    "lib/media_d4_buf.aln" "lib/webp_vp8_enc.aln" "lib/webp_vp8_enc_bool.aln" "lib/jpeg_thumb.aln"
-    "lib/media_tile.aln" "lib/webp_vp8_tile.aln" "lib/gif_lzw.aln" "lib/gif_decode.aln"
-    "lib/bmp_rle.aln" "lib/bmp_decode.aln" "lib/webp.aln" "lib/webp_pixels.aln"
-    "lib/webp_transform.aln" "lib/webp_huffman.aln" "lib/media_ffi_decode_wasm.aln"
+    "lib/image_mods/jpeg.aln" "lib/image_mods/jpeg_scan.aln" "lib/image_mods/jpeg_color.aln" "lib/image_mods/jpeg_idct.aln" "lib/image_mods/jpeg_huff.aln"
+    "lib/media_decode.aln" "lib/media_decode_core.aln" "lib/image_mods/jpeg_enc.aln" "lib/media_exif_tiff.aln"
+    "lib/media_d4_buf.aln" "lib/webp_mods/webp_vp8_enc.aln" "lib/webp_mods/webp_vp8_enc_bool.aln" "lib/image_mods/jpeg_thumb.aln"
+    "lib/media_tile.aln" "lib/webp_mods/webp_vp8_tile.aln" "lib/image_mods/gif_lzw.aln" "lib/image_mods/gif_decode.aln"
+    "lib/image_mods/bmp_rle.aln" "lib/image_mods/bmp_decode.aln" "lib/webp_mods/webp.aln" "lib/webp_mods/webp_pixels.aln"
+    "lib/webp_mods/webp_transform.aln" "lib/webp_mods/webp_huffman.aln" "lib/media_ffi_decode_wasm.aln"
     "bench/verify/media/MediaProofs.lean" "bench/verify/media/MediaContract.txt"
     "bench/verify/media/media_extraction_ast.aln" "bench/verify/media/media_extraction_fold.aln"
     "bench/verify/media/media_extraction_webp.aln"))
@@ -390,7 +390,7 @@
     "lib/browser/web_v17.aln" "lib/browser/web_v15f.aln" "lib/browser/web_v18.aln"
     "lib/browser/render_rich.aln" "lib/browser/web_paint_v11.aln" "lib/browser/web_grid_table.aln"
     "lib/browser/glyph_atlas.aln" "lib/browser/web_style.aln" "lib/browser/web_v13.aln"
-    "lib/browser/sec_url.aln" "lib/browser/layout.aln" "lib/raster_scan.aln"
+    "lib/browser/sec_url.aln" "lib/browser/layout.aln" "lib/graphics_mods/raster_scan.aln"
     "lib/common_util.aln" "lib/browser/limits.aln" "bench/verify/browser/render_closure.aln"))
 
 ;; DB, media, touch, game, browser, audio-rt, privacy/MVC, ml-mobile, web vectors, and interlock checks.

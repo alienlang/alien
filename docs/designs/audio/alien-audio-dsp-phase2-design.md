@@ -101,7 +101,7 @@ separated `web_worklet_duplex_live`.
 
 ### 5.3 Reproducible Pure-Alien Showcase GIF (`AGENTS.md` Rule 14)
 
-`examples/audio_rt/studio/render_showcase_gif.aln` (using `lib/gif_encode` + `lib/png`) renders deterministic `docs/assets/showcases/alien-audio-dsp-showcase.gif` (`640x400`, `<= 1.5 MiB`, `--check` gated).
+`examples/audio_rt/studio/render_showcase_gif.aln` (using `lib/image_mods/gif_encode` + `lib/image_mods/png`) renders deterministic `docs/assets/showcases/alien-audio-dsp-showcase.gif` (`640x400`, `<= 1.5 MiB`, `--check` gated).
 
 ## 6. Formal Verification Plan and Optimizer Soundness
 

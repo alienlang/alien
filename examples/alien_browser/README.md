@@ -23,7 +23,7 @@ Compiled to `wasm32-web` with **0 Wasm imports** (universal `--wasm-strip --wasm
   - Lazy media and tools (`alien_browser_media.wasm`): `517.5 KiB`.
   - Unified full build (`alien_browser.wasm`): `1,069.7 KiB`.
 - **Real URL loading & forgiving HTML5/CSS4/JS-DOM engine (`browser.web_engine`):** Enter real `https://` URLs (`example.com`, `info.cern.ch`, `lite.cnn.com`, `text.npr.org`, `en.wikipedia.org/wiki/...`) or `aml://home`, with `sec_url` SSRF auditing, sleek top loading progress indicator, clickable links with hover preview, smooth wheel/touch scroll, and graceful ignore of unknown tags/CSS/ES2024 syntax.
-- **Crisp Retina HiDPI TrueType typography:** Pure-Alien `lib/ttf.aln` + `browser.glyph_atlas` rendering SIL OFL 1.1 subsetted `sans.ttf`, `bold.ttf`, and `mono.ttf` (`51 KiB` gz total) at exact `devicePixelRatio` physical pixels (`8.3 ms` 1600x1000 scroll repaint), plus opt-in slot 3 fallback chaining via `ttf/ttf-with-fallback`.
+- **Crisp Retina HiDPI TrueType typography:** Pure-Alien `lib/graphics_mods/ttf.aln` + `browser.glyph_atlas` rendering SIL OFL 1.1 subsetted `sans.ttf`, `bold.ttf`, and `mono.ttf` (`51 KiB` gz total) at exact `devicePixelRatio` physical pixels (`8.3 ms` 1600x1000 scroll repaint), plus opt-in slot 3 fallback chaining via `ttf/ttf-with-fallback`.
 - **Live Markup (`</>`) & DevTools (`⚙`) drawers:** Edit HTML, CSS, JS, or AML live with immediate keystroke rerendering, plus read-only DevTools security/DOM inspection (**850** public / **871** total Lean 4.36.0 `0 sorry` proofs, **1,729/1,729** security assertions, **25.0M** fuzz trials, **180** offline corpus pages covering authored fixtures and real-world layouts, **285/285** Gate 25 WPT/html5lib/Acid2/layout-snapshot checks).
 
 ```sh

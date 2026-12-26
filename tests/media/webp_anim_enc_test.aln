@@ -117,7 +117,7 @@
 ;; 1. Geometry & Lean P17 predicate unit tests + 61-bit wrap probes
 ;; ---------------------------------------------------------------------------
 
-;; Tests all 6 predicates in lib/webp_anim_enc_geom.aln including 61-bit wrap boundaries.
+;; Tests all 6 predicates in lib/webp_mods/webp_anim_enc_geom.aln including 61-bit wrap boundaries.
 (def- test-geom () -> i64
   (let* ((max61 1152921504606846975)
          (min61 -1152921504606846976)

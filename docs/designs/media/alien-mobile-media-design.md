@@ -6,7 +6,7 @@ Wave-gated reviewed addenda: PNG Phase P2 + deflate (W4), camera filter/YUV/admi
 
 ## 0. Scope and Ownership
 
-- **Owned:** `lib/png*.aln`, `lib/webp*.aln`, `lib/image*.aln`, new `lib/media_*.aln`, `lib/gif_quant.aln` (maintenance only), `tests/media/`, `tests/data/media/`, `bench/media/`, `bench/verify/media/`, and media stdlib tests ([`png_test.aln`](../../../tests/stdlib/media/png_test.aln), [`image_test.aln`](../../../tests/stdlib/media/image_test.aln) , [`image_scale_test.aln`](../../../tests/stdlib/media/image_scale_test.aln) ,
+- **Owned:** `lib/image_mods/png*.aln`, `lib/webp_mods/webp*.aln`, `lib/image*.aln`, new `lib/media_*.aln`, `lib/image_mods/gif_quant.aln` (maintenance only), `tests/media/`, `tests/data/media/`, `bench/media/`, `bench/verify/media/`, and media stdlib tests ([`png_test.aln`](../../../tests/stdlib/media/png_test.aln), [`image_test.aln`](../../../tests/stdlib/media/image_test.aln) , [`image_scale_test.aln`](../../../tests/stdlib/media/image_scale_test.aln) ,
   [`gif_webp_test.aln`](../../../tests/stdlib/media/gif_webp_test.aln) , [`gif_webp_hostile_test.aln`](../../../tests/stdlib/media/gif_webp_hostile_test.aln) ).
 - **Kept stable:** Downstream consumers (`jpeg`, `gif*`, `bmp`, `qr.qr_render`, `raster`, `raytrace`, `vision.*`, `browser`). Untouched: `src/`, `lib/touch/`, `ext/touch/`, `lib/browser/`, `lib/deflate.aln` (hand-off in Section 6.4), crypto.
 - **Announced shared wiring:** `Makefile` (`MEDIA_LEAN_FILES`, `VERIFY_DOMAIN_FILES`, `test-media`, `bench-media` ), [`tests/run_pkg_test.aln`](../../../tests/run_pkg_test.aln) , [`tools/xa_run_tests_lib.aln`](../../../tools/xa_run_tests_lib.aln) , [`tools/scripts/check-test-hygiene.aln`](../../../tools/scripts/check-test-hygiene.aln) , [`bench/verify/run_verify.aln`](../../../bench/verify/run_verify.aln) ,
@@ -35,15 +35,15 @@ Make Alien's pure, memory-safe PNG/WebP codecs and camera pipelines faster than 
 - **Method:** Shared AMD EPYC Genoa host (`taskset` 1 core, 3 rotated rounds, Alien `-O2` @ `e3913f7c2` vs Clang 23.1.3 `-O3` libpng 1.6.59 + zlib 1.3.1, Wuffs `0.4.0-alpha.12`, libwebp 1.6.0, libyuv `71532fd` ), fixtures derived from [`examples/alienpic/assets/photos/`](../../../examples/alienpic/assets/photos/) and [`docs/assets/showcases/touch-iteration-ios.gif`](../../assets/showcases/touch-iteration-ios.gif) , 100% byte-exact
   parity checked.
 - **PNG decode & phases:** Alien trailed libpng `1.41x` (ui RGBA8 `10.0 vs 7.12 ms` ) to `2.00x-2.18x` (photo 1080p `83.8 vs 42.0 ms`, 12 MP `556.7 vs 255.5 ms`, Adam7 `114.8 vs 53.2 ms` ) to `3.38x` (palette8 `7.25 vs 2.14 ms` ); Wuffs ran `1.12x-2.34x` faster than libpng. Phase split: non-inflate/non-CRC remainder was `45%-61%` (`50.0 ms` on 1080p, dominated by Paeth on `1046/1080` rows), inflate `30.5 vs 26.0 ms`, CRC-32
-  `2.83 vs 0.61 ms` (`4.7x` slower). Root causes in [`lib/png_filter.aln`](../../../lib/png_filter.aln) / [`paeth`](../../../lib/png_geom.aln#L139) / [`png-decode-direct-str`](../../../lib/png_filter.aln#L256) / [`unpack-plte-row`](../../../lib/png_filter.aln#L598) / [`zlib-decompress-limit`](../../../lib/deflate.aln#L1683) : temporary 8 B row strings, branchy Paeth, generic `bpp=1` path, per-row copies, per-pixel palette lookup, 4 KiB
+  `2.83 vs 0.61 ms` (`4.7x` slower). Root causes in [`lib/image_mods/png_filter.aln`](../../../lib/image_mods/png_filter.aln) / [`paeth`](../../../lib/image_mods/png_geom.aln#L139) / [`png-decode-direct-str`](../../../lib/image_mods/png_filter.aln#L256) / [`unpack-plte-row`](../../../lib/image_mods/png_filter.aln#L598) / [`zlib-decompress-limit`](../../../lib/deflate.aln#L1683) : temporary 8 B row strings, branchy Paeth, generic `bpp=1` path, per-row copies, per-pixel palette lookup, 4 KiB
   growing inflate buffer.
-- **PNG encode & WebP:** PNG encode `1266 vs 686 ms` (1080p photo, `+1.47%` size); VP8L decode `145.4 vs 41.3 ms` (1080p photo, [`find-chunk`](../../../lib/webp_lossless_decode.aln#L17) , [`dispatch-tile`](../../../lib/webp_pixels.aln#L681) , [`codec-limits`](../../../lib/image_codec.aln#L23) , [`decode-pixels`](../../../lib/webp_pixels.aln#L951) ); VP8L encode `1.30x-2.51x` faster than libwebp preset 0 (`42.0 vs 98.3 ms`) but
+- **PNG encode & WebP:** PNG encode `1266 vs 686 ms` (1080p photo, `+1.47%` size); VP8L decode `145.4 vs 41.3 ms` (1080p photo, [`find-chunk`](../../../lib/webp_mods/webp_lossless_decode.aln#L17) , [`dispatch-tile`](../../../lib/webp_mods/webp_pixels.aln#L681) , [`codec-limits`](../../../lib/image_mods/image_codec.aln#L23) , [`decode-pixels`](../../../lib/webp_mods/webp_pixels.aln#L951) ); VP8L encode `1.30x-2.51x` faster than libwebp preset 0 (`42.0 vs 98.3 ms`) but
   `2.00x-2.83x` larger (`5.33 vs 2.13 MB`).
 
 ### 2.6 Camera building blocks (1080p RGBA8)
 
-Directional throughput vs libyuv (reused dest / fresh alloc): bilinear 1080p->720p Alien `46.1 ms` vs libyuv `0.70 / 1.64 ms`; box 1080p->480x270 `34.4 vs 0.30 / 0.50 ms`; RGBA->gray `12.2 vs 0.16 / 0.65 ms`; NV21->RGBA missing vs `0.34 / 1.99 ms`. Scalar C `-O3` tetrahedral 33-pt 3D LUT took `28.5 ms` (`~7.1 ms` on 4 cores), proving scalar Alien ([`image_ops`](../../../lib/image_ops.aln)
-[`read-sample`](../../../lib/image_ops.aln#L53) /[`write-sample`](../../../lib/image_ops.aln#L59)/[`bilin-px-ch`](../../../lib/image_ops.aln#L386)) needs vector primitives for G5.
+Directional throughput vs libyuv (reused dest / fresh alloc): bilinear 1080p->720p Alien `46.1 ms` vs libyuv `0.70 / 1.64 ms`; box 1080p->480x270 `34.4 vs 0.30 / 0.50 ms`; RGBA->gray `12.2 vs 0.16 / 0.65 ms`; NV21->RGBA missing vs `0.34 / 1.99 ms`. Scalar C `-O3` tetrahedral 33-pt 3D LUT took `28.5 ms` (`~7.1 ms` on 4 cores), proving scalar Alien ([`image_ops`](../../../lib/image_mods/image_ops.aln)
+[`read-sample`](../../../lib/image_mods/image_ops.aln#L53) /[`write-sample`](../../../lib/image_mods/image_ops.aln#L59)/[`bilin-px-ch`](../../../lib/image_mods/image_ops.aln#L386)) needs vector primitives for G5.
 
 ## 3. Design Principles
 
@@ -59,7 +59,7 @@ Directional throughput vs libyuv (reused dest / fresh alloc): bilinear 1080p->72
 
 - **4.1 Frame model (`lib/media_frame.aln`):** Backing `vec` of `u8-vec` + validated plane descriptors (`rgba8`, `bgra8`, `rgba8-premul` [from `premultiply` only], `rgb8`, `gray8`, `nv12`, `nv21`, `i420`, `yuv420-888` strides 1/2). Single validating constructor `frame-make` checks `FrameLimits`, plane spans, non-overlapping Y/U/V intervals, and slot union budget. `PipelineLimits` bounds working bytes & work units. `img/Image`
   conversions live in `media_image` so Wasm32 pipeline builds avoid importing `image`.
-- **4.2-4.3 PNG decode Phase P1 (W2) & Phase P2 (W4 addendum):** W2 keeps inflate unchanged ([`zlib-inflate-png-slices`](../../../lib/png_zlib.aln#L1655), [`zlib-decompress-budget`](../../../lib/deflate.aln#L1901) , [`lib/png.aln`](../../../lib/png.aln) , [`lib/png_zlib.aln`](../../../lib/png_zlib.aln) , [`lib/store/crdt_rga.aln`](../../../lib/store/crdt_rga.aln) parity), validates `PngSpec` & `png-expected-bytes`, specializes `bpp 1..4` with
+- **4.2-4.3 PNG decode Phase P1 (W2) & Phase P2 (W4 addendum):** W2 keeps inflate unchanged ([`zlib-inflate-png-slices`](../../../lib/image_mods/png_zlib.aln#L1655), [`zlib-decompress-budget`](../../../lib/deflate.aln#L1901) , [`lib/image_mods/png.aln`](../../../lib/image_mods/png.aln) , [`lib/image_mods/png_zlib.aln`](../../../lib/image_mods/png_zlib.aln) , [`lib/store/crdt_rga.aln`](../../../lib/store/crdt_rga.aln) parity), validates `PngSpec` & `png-expected-bytes`, specializes `bpp 1..4` with
   `strbuf-push-u32!/u16!`, 4-lane SWAR Up/Average, branchless Paeth, image-level palette & 256-entry sub-byte LUTs, and immediate Adam7 scatter. W4 adds incremental streaming inflate (separate 32 KiB filtered-byte history) only if `>= 10%` faster on 12 MP.
 - **4.4-4.5 WebP (W7-W9 addenda):** W7 unifies VP8L color-cache + multi-group Huffman fast loop, exact pre-allocation Huffman table bounds (CVE-2023-4863 class), and 12 MP support; W8 specifies RFC 6386 VP8 lossy decoder (bit-exact YUV + pinned C RGB), RFC 9649 container, `ALPH`, and bounded animation fold; W9 specifies staged VP8L & PNG encoders.
 
@@ -119,7 +119,7 @@ Pre-allocation count-only preflights enforce input, chunk/block, raster, represe
 
 ### 8.1 Mechanism
 
-`alien-lean` extracts pure integer `_typed` shards (`lib/png_geom.aln`, `lib/media_geom.aln`) into `bench/verify/media/MediaExtracted.lean`; hand-written theorems live in `bench/verify/media/MediaProofs.lean` (`0 sorry`, `#print axioms`, wired into `Makefile` `MEDIA_LEAN_FILES` / `VERIFY_DOMAIN_FILES` / `make verify`). `check-media-extraction.aln --check` enforces byte-exact extraction freshness without requiring `lean`.
+`alien-lean` extracts pure integer `_typed` shards (`lib/image_mods/png_geom.aln`, `lib/media_geom.aln`) into `bench/verify/media/MediaExtracted.lean`; hand-written theorems live in `bench/verify/media/MediaProofs.lean` (`0 sorry`, `#print axioms`, wired into `Makefile` `MEDIA_LEAN_FILES` / `VERIFY_DOMAIN_FILES` / `make verify`). `check-media-extraction.aln --check` enforces byte-exact extraction freshness without requiring `lean`.
 
 - **8.2-8.3 Obligations (`P1..P8`) & not proved:** `P1` scanline bytes (`png-expected-bytes`), `P2` Adam7 bijection & scatter bounds, `P3` branchless Paeth equality over `0..255^3`, `P4` `image-check-dims` bounds, `P5` bilinear (`sum = 2^14`) & area (`sum = n_src`) tap bounds, `P6` `frame-make` plane row bounds, `P7` Alien YUV Q14 range & `<= 1` error, `P8` 3D LUT indices/weights (`sum = 256`)/identity exactness. Parser control flow, inflate/Huffman,
   SWAR, and runtime primitives are tested rather than proved.
@@ -145,7 +145,7 @@ Linux x86-64/AArch64: `taskset` pinned, load `< 0.10 * cpus`, CV `<= 3%`. Apple 
 
 ### 10.2 Waves
 
-1. **W1:** `bench/media/`, tests, proof spike, Wasm32 check (`ec623cec1`), [`png-decode-pixels-str`](../../../lib/png_filter.aln#L961) phase timing.
+1. **W1:** `bench/media/`, tests, proof spike, Wasm32 check (`ec623cec1`), [`png-decode-pixels-str`](../../../lib/image_mods/png_filter.aln#L961) phase timing.
 2. **W2:** PNG decode P1 + `png_geom` (`P1..P3`), `>= 1.20x` speedup gate, G1 on UI PNGs.
 3. **W3:** Adopt R1/R2/R3 as landed.
 4. **W4:** Inflate split into Wave 4A ([`alien-mobile-media-w4-addendum.md`](alien-mobile-media-w4-addendum.md)) and Phase P2 streaming.
