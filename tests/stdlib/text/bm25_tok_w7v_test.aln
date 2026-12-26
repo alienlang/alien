@@ -365,6 +365,34 @@
          (equal (tok/normalize-token "hers" o-stem-only) "her")
          (equal (tok/normalize-token "yours" o-stem-only) "your"))))
 
+;; Sweeps separator and token boundaries across both SWAR words, including exact-width folded tokens.
+(def- check-token-lanes ((i i64)) -> bool
+  (if (fx= i 16) t
+    (let* ((gap (rep-byte 45 (fx+ i 16) (strbuf-new 32)))
+           (word (sub "aBCDEFGHIJKLMNOP0123456789" 0 (fx+ i 1)))
+           (s (cat gap word gap "Q Ab1Z Ab2Z34Cd" gap)))
+      (and (equal (tok/tokenize s) (ref-tok-ascii s 0 (len s) nil))
+           (check-token-lanes (fx+ i 1))))))
+
+;; Pins full casefold expansions, marks, Unicode numbers, malformed replacement, and folded length bounds.
+(def- check-mixed-lanes ((i i64)) -> bool
+  (if (fx= i 16) t
+    (let* ((gap (rep-byte 33 (fx+ i 16) (strbuf-new 32)))
+           (sharp-s (cat (bytes-byte 195) (bytes-byte 159)))
+           (dotted-I (cat (bytes-byte 196) (bytes-byte 176)))
+           (dot (cat (bytes-byte 204) (bytes-byte 135)))
+           (number (cat (bytes-byte 194) (bytes-byte 178)))
+           (emoji (bytes-u32 2157486064))
+           (bad (cat (bytes-byte 226) (bytes-byte 130)))
+           (connector (cat (bytes-byte 226) (bytes-byte 128) (bytes-byte 191)))
+           (s (cat gap "ABCDEFGH01234567" "Stra" sharp-s "e" emoji gap dotted-I "X" number bad "The" connector "Running"))
+           (long (list "abcdefgh01234567strasse" (cat "i" dot "x" number) "the" "running")))
+      (and (equal (tok/tokenize s) long)
+           (equal (tok/tokenize-opts s (tok/make-tokopts nil nil 4 7)) (list (cat "i" dot "x" number) "running"))
+           (equal (tok/tokenize-opts s (tok/english-tok-opts))
+                  (list "abcdefgh01234567strasse" (cat "i" dot "x" number) "run"))
+           (check-mixed-lanes (fx+ i 1))))))
+
 ;; Builds a large 16 KiB repeated ASCII document to verify O(1)-stack tail recursion under --wasm-no-tail-call.
 (def- build-large-doc ((k i64) (sb !strbuf)) -> str
   (if (fx<= k 0)
@@ -402,13 +430,15 @@
                          (check-wrap-bounds))
                     t7c))
          (t8b (check "tok-edge-cases-and-opts" (check-tok-edge-cases) t8))
+         (t8c (check "ascii-token-lanes-0-15" (check-token-lanes 0) t8b))
+         (t8d (check "mixed-token-lanes-0-15" (check-mixed-lanes 0) t8c))
          (t9 (check "unicode-tokenize"
                     (let ((ea (cat (bytes-byte 195) (bytes-byte 169)))
                           (up (cat (bytes-byte 206) (bytes-byte 145) (bytes-byte 206) (bytes-byte 146) (bytes-byte 206) (bytes-byte 147)))
                           (lo (cat (bytes-byte 206) (bytes-byte 177) (bytes-byte 206) (bytes-byte 178) (bytes-byte 206) (bytes-byte 179))))
                       (equal (tok/tokenize (cat "Caf" ea " " up " 123"))
                              (list (cat "caf" ea) lo "123")))
-                    t8b))
+                    t8d))
          (big (build-large-doc 220 (strbuf-new 16384)))
          (big-def (tok/tokenize big))
          (big-eng (tok/tokenize-opts big (tok/english-tok-opts)))
