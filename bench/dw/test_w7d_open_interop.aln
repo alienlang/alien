@@ -1,16 +1,36 @@
-;;; bench/dw/test_w7d_open_interop.aln -- Wave 7D Cross-Engine Parquet/Arrow/Iceberg Interop Driver (Pure AQL!)
+#!/usr/bin/env alien-run
+;;; bench/dw/test_w7d_open_interop.aln -- Wave 7D Cross-Engine Parquet/Arrow/Iceberg Interop Test (Pure AQL!)
+;;; PyArrow, DuckDB and ClickHouse (chdb) run in test_w7d_open_interop.py, which only calls them; every check is here.
+;;; Usage: test_w7d_open_interop.aln [--python PATH]   (default: the first python3 on PATH; a [SKIP] only
+;;; when an engine is absent, and a failure when an engine is there but does not import)
 (import result :as res)
 (import dw.schema :as s)
 (import dw.aql :as aql)
 (import dw.aql_session :as ss)
+(import sh :as sh)
+(import sjson :as sj)
+(import testkit :as tk)
 
 (def- must ((sess ss/DwAqlSession) (form str)) -> (pair ss/DwAqlSession aql/DwAqlResult) (!io !fs !fs-ro !actors !try)
   (match (ss/dw-aql-session-exec sess form)
     ((res/Ok pr) pr) ((res/Err e) (error (cat "AQL err [" form "]: " (s/dw-err-msg e))))))
 
-(def main () -> i64 (!io !fs !fs-ro !actors !try)
-  (let* ((dir "/tmp/alien-dw-w7/interop")
-         (s0 (ss/dw-aql-session-new 4))
+;; Test for the (count, sum) row (4, 100.0) that all three queries below return.
+(def- agg-ok-p ((r (pvec s/DwVal))) -> bool
+  (and (equal (s/dw-val-to-str (pvec-ref r 0)) "4") (equal (s/dw-val-to-str (pvec-ref r 1)) "100.0")))
+
+;; Write rows as "a,b;c,d", so a whole table AlienDW read can be compared with the one that was written.
+(def- row-text ((r (pvec s/DwVal)) (i i64) (acc (list str))) -> str
+  (if (fx>= i (pvec-len r)) (string-join (reverse acc) ",")
+    (row-text r (fx+ i 1) (cons (s/dw-val-to-str (pvec-ref r i)) acc))))
+
+(def- rows-text ((rs (list (pvec s/DwVal))) (acc (list str))) -> str
+  (if (null rs) (string-join (reverse acc) ";") (rows-text (cdr rs) (cons (row-text (car rs) 0 nil) acc))))
+
+;; Write and read AlienDW files in dir, print what AlienDW reads back, and check it. The caller puts dir
+;; under /tmp, because Iceberg rejects locations with quotes or backslashes and a caller's TMPDIR may hold them.
+(def- alien-side ((dir str)) -> bool (!io !fs !fs-ro !actors !try)
+  (let* ((s0 (ss/dw-aql-session-new 4))
          (p1 (must s0 "(create-table items ((id i64 not-null) (grp i32 not-null) (price f64 not-null) (name str not-null)))"))
          (p2 (must (car p1) "(insert items ((1 10 12.5 \"alpha\") (2 20 25.0 \"beta\") (3 10 7.5 \"gamma\") (4 30 55.0 \"delta\")))"))
          (p3 (must (car p2) (cat "(save-parquet items \"" dir "/alien_out.parquet\")")))
@@ -25,8 +45,82 @@
          (r10 (car (aql/dwaqlresult-rows (cdr p10))))
          (p11 (must (car p10) (cat "(load-iceberg ic_in \"" dir "/alien_iceberg\")")))
          (p12 (must (car p11) "(query :from ic_in :select ((count *) (sum price)))"))
-         (r12 (car (aql/dwaqlresult-rows (cdr p12)))))
+         (r12 (car (aql/dwaqlresult-rows (cdr p12))))
+         (p13 (must (car p12) "(query :from pq_in :select (id val tag) :order ((asc id)))"))
+         (p14 (must (car p13) "(query :from ar_in :select (id val tag) :order ((asc id)))"))
+         (p15 (must (car p14) "(query :from ic_in :select (id grp price name) :order ((asc id)))")))
     (print "ALIEN_READ_PYARROW_PARQUET=" (s/dw-val-to-str (pvec-ref r8 0)) "," (s/dw-val-to-str (pvec-ref r8 1)))
     (print "ALIEN_READ_PYARROW_ARROW=" (s/dw-val-to-str (pvec-ref r10 0)) "," (s/dw-val-to-str (pvec-ref r10 1)))
     (print "ALIEN_READ_ICEBERG=" (s/dw-val-to-str (pvec-ref r12 0)) "," (s/dw-val-to-str (pvec-ref r12 1)))
-    0))
+    (let ((in "1,10.0,a;2,20.5,b;3,30.5,c;4,40.0,d;5,9.0,e"))
+      (and (agg-ok-p r8) (agg-ok-p r10) (agg-ok-p r12)
+           (equal (rows-text (aql/dwaqlresult-rows (cdr p13)) nil) in)
+           (equal (rows-text (aql/dwaqlresult-rows (cdr p14)) nil) in)
+           (equal (rows-text (aql/dwaqlresult-rows (cdr p15)) nil)
+                  "1,10,12.5,alpha;2,20,25.0,beta;3,10,7.5,gamma;4,30,55.0,delta")))))
+
+;; What the engines must read back from the files of alien-side, as the worker prints it.
+(def- expected-reads () -> str
+  (let ((items "{\"id\":[1,2,3,4],\"grp\":[10,20,10,30],\"price\":[12.5,25.0,7.5,55.0],\"name\":[\"alpha\",\"beta\",\"gamma\",\"delta\"]}"))
+    (cat "{\"pyarrow_parquet\":" items ",\"pyarrow_arrow\":" items
+         ",\"duckdb\":[[2,20.0]],\"clickhouse\":\"2\\t20\"}")))
+
+(def- worker! ((py str) (op str) (dir str) (stdin str)) -> str (!io !exec)
+  (let ((r (sh/exec-cmd (list py (sh/path-join (sh/dirname (sh/getenv-or "ALIEN_SCRIPT_PATH" "")) "test_w7d_open_interop.py") op dir) stdin)))
+    (if (fx= (at r 0) 0) (at r 1) (tk/fail! (cat "interop worker " op ": " (at r 2))))))
+
+;; Test that AlienDW's Iceberg metadata is strict JSON for format version 2 with a snapshot.
+(def- iceberg-meta-p ((dir str)) -> bool (!fs-ro !try)
+  (let ((r (sj/decode (sh/read-file-or (cat dir "/alien_iceberg/metadata/v1.metadata.json") ""))))
+    (and (eq (car r) 'ok) (equal (sj/jget-int (cdr r) "format-version" 0) 2)
+         (fx>= (len (sj/jget-vec (cdr r) "snapshots" (vec))) 1))))
+
+(def- run-interop ((py str) (dir str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((_w (worker! py "write" dir "{\"id\":[1,2,3,4,5],\"val\":[10.0,20.5,30.5,40.0,9.0],\"tag\":[\"a\",\"b\",\"c\",\"d\",\"e\"]}"))
+         (alien-ok (alien-side dir))
+         (reads (worker! py "read" dir "")))
+    (cond
+      ((not alien-ok) (tk/fail! "AlienDW read back wrong values"))
+      ((not (equal (sj/decode reads) (sj/decode (expected-reads)))) (tk/fail! (cat "engines read " reads)))
+      (t (tk/finish! (iceberg-meta-p dir) "OPEN_FORMAT_CROSS_ENGINE_INTEROP_PASS|engines=AlienDW,PyArrow,DuckDB,ClickHouse,IcebergV2"
+                     "bad Iceberg metadata")))))
+
+;; First python3 on the caller's PATH, so an active virtual environment wins; sh/which prefers a system Python. Empty and
+;; relative entries never select a file in the current directory.
+(def- find-python () -> (? str) !exec
+  (let ((r (sh/exec-cmd (list "/bin/sh" "-c"
+                              "set -f; IFS=:; for d in $PATH; do p=$d/python3; case $d in /*) [ -f \"$p\" ] && [ -x \"$p\" ] && { printf %s \"$p\"; exit; };; esac; done; exit 1")
+                        nil)))
+    (if (fx= (at r 0) 0) (at r 1) nil)))
+
+;; Tell whether py has the engines. The probe first records which packages are present, then imports every
+;; present one, so a broken engine can't hide behind a missing one. Any exception during import, SystemExit
+;; included, exits 4. Only a probe that ran to its end and named an absent package may skip.
+(def- engines-present-p ((py str)) -> bool (!io !exec)
+  (let* ((probe (cat "import importlib, importlib.util, sys, traceback\n"
+                     "names = ('pyarrow', 'duckdb', 'chdb')\n"
+                     "try: present = [m for m in names if importlib.util.find_spec(m)]\n"
+                     "except BaseException: traceback.print_exc(); sys.exit(4)\n"
+                     "todo = present + (['pyarrow.ipc', 'pyarrow.parquet'] if 'pyarrow' in present else [])\n"
+                     "for m in todo:\n"
+                     "    try: importlib.import_module(m)\n"
+                     "    except BaseException: traceback.print_exc(); sys.exit(4)\n"
+                     "print('absent' if len(present) < 3 else 'present')\n"))
+         (r (sh/exec-cmd (list py "-c" probe) nil)))
+    (cond ((and (fx= (at r 0) 0) (equal (at r 1) "present\n")) t)
+          ((and (fx= (at r 0) 0) (equal (at r 1) "absent\n")) nil)
+          (t (tk/fail! (cat "engines in " py " do not import (exit " (str (at r 0)) "): " (at r 2)))))))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((args (cdr (sys-argv)))
+         (named (and (pairp args) (equal (car args) "--python") (pairp (cdr args)) (null (cddr args)))))
+    (cond
+      ((not (or (null args) named))
+       (progn (print-err "usage: test_w7d_open_interop.aln [--python PATH]") 2))
+      (t
+       (let ((py (if named (cadr args) (find-python))))
+         (cond
+           ((null py) (progn (tk/skip-suite! "w7d_open_interop" "python3 not found on PATH") 0))
+           ((engines-present-p py) (sh/with-temp-dir-in "/tmp" "alien-dw-interop" (lambda (dir) (run-interop py dir))))
+           (named (tk/fail! (cat "named Python " py " lacks pyarrow, duckdb or chdb")))
+           (t (progn (tk/skip-suite! "w7d_open_interop" "python3 on PATH lacks pyarrow, duckdb or chdb") 0))))))))

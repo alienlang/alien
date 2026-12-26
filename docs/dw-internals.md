@@ -279,7 +279,7 @@ distributed, and 8x A100 GPU suites below retain their checked-in harness baseli
 
 ### Cross-Engine Open-Format Interop & Standalone Tooling
 
-- **Open-format interop (`bench/dw/test_w7d_open_interop.py`):** Verified bidirectional Parquet and Arrow IPC value/aggregate parity with **PyArrow 26.0.1**, read parity on AlienDW-written Parquet in **DuckDB 2.0.1** and **ClickHouse (`chdb` 4.5.1)**, and AlienDW **Apache Iceberg v2** metadata/snapshot round-trip.
+- **Open-format interop ([`bench/dw/test_w7d_open_interop.aln`](../bench/dw/test_w7d_open_interop.aln)):** AlienDW checks every row it reads from PyArrow-written Parquet and Arrow IPC, and PyArrow reads every column back from the files AlienDW wrote, with **PyArrow 27.0.0**. **DuckDB 2.0.1** and **ClickHouse (`chdb` 4.6.0)** check only a count and a sum over AlienDW-written Parquet, so their side is an aggregate check, while AlienDW reads back every row of the **Apache Iceberg v2** table it wrote, and the test checks the format version and that a snapshot exists. The test skips only when the engines are absent, because an installed engine that does not import is a failure.
 - **Standalone AQL CLI / REPL (`tools/dw/alien_dw.aln`)**: Batch (`-e`, `-f`) and interactive stdin REPL supporting schema DDL, inserts, Parquet/Arrow/CSV/Iceberg load/save, parallel AlienQL queries, and parameterized `(render-sql :postgres|:duckdb|:sqlite ...)` export.
 - **Zero-Clang AArch64 AOT**: Pure AlienDW (`--target aarch64-linux --strict-types --caps none`) compiles directly to static AArch64 ELF64 binaries and passes all differential regressions under `qemu-aarch64`.
 

@@ -129,6 +129,12 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   limit too: it tests that a result is consistent with the plan, not that it came from a real Windows run, so a
   receipt is only as trustworthy as whoever ran `run`.
 
+- In the [AlienDW](dw-internals.md) open-format interop test, Python now only calls PyArrow, DuckDB and
+  ClickHouse (`bench/dw/test_w7d_open_interop.py`, 60 -> 23 LOC). Alien checks every row it reads, every column
+  that PyArrow reads back, and a count and a sum from DuckDB and ClickHouse. `make test-dw` runs the test, which
+  prints a `[SKIP]` only for engines that are absent, because an installed engine that does not import fails. The
+  query fuzzer keeps its Python DuckDB checker, since reading DuckDB through command-line text output would lose
+  result types and corrupt some strings.
 - AlienOS retired four assembly files. The embedded audit's result record is now Typed Alien-S static data
   (`examples/alien_os/embedded/freestanding/result.als`), checked by strict MIR and object verification on x86-64 and
   AArch64, and `.aln` emitters build the `boot_x64` user entry, fault probes and `boot_probe` entry. Program headers
