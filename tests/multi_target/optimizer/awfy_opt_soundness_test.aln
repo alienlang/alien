@@ -1574,27 +1574,47 @@
          (= (at r-lst 0) 0) (equal (line1 (at r-lst 1)) "99")
          (aos-check-fexp-miss-p r-mis miss-msg))))
 
-;; Build and execute lower-level production counted-table (`xa-emit-exports-table-for`) + binary-search
-;; (`xa-comp-rt-host-find-export-rform`) standalone ELFs for `N=0`, `N=1`, and `N=16` on `arch` (`"x64"` or `"a64"`).
-(def- aos-check-w6-fexp-ll-sizes ((tmp str) (arch str) (q (? str))) -> bool (!io !fs !exec !try)
-  (let* ((b0 (cat tmp "/w6_ll_fexp_n0_" arch))
-         (b1 (cat tmp "/w6_ll_fexp_n1_" arch))
-         (b16 (cat tmp "/w6_ll_fexp_n16_" arch))
-         (c0 (sh/exec-cmd (list "./build/alien-compiler-selftest" "--call" "xa-air-rt-w6-ll-fexp-elf" "--out-elf" b0 "--" arch "0") ""))
-         (c1 (sh/exec-cmd (list "./build/alien-compiler-selftest" "--call" "xa-air-rt-w6-ll-fexp-elf" "--out-elf" b1 "--" arch "1") ""))
-         (c16 (sh/exec-cmd (list "./build/alien-compiler-selftest" "--call" "xa-air-rt-w6-ll-fexp-elf" "--out-elf" b16 "--" arch "16") ""))
-         (_ (if (= (at c0 0) 0) (sh/exec-cmd (list "chmod" "+x" b0) "") (list 1 "" "")))
-         (_ (if (= (at c1 0) 0) (sh/exec-cmd (list "chmod" "+x" b1) "") (list 1 "" "")))
-         (_ (if (= (at c16 0) 0) (sh/exec-cmd (list "chmod" "+x" b16) "") (list 1 "" "")))
-         (r0 (sh/exec-cmd (if (null q) (list b0) (list q b0)) ""))
-         (r1 (sh/exec-cmd (if (null q) (list b1) (list q b1)) ""))
-         (r16 (sh/exec-cmd (if (null q) (list b16) (list q b16)) "")))
-    (and (= (at c0 0) 0) (= (at c1 0) 0) (= (at c16 0) 0)
-         (= (at r0 0) 0) (= (at r1 0) 0) (= (at r16 0) 0))))
+;; Execute a production lookup fixture and check both compile and program exit statuses.
+(def- aos-check-w6-fexp-ll ((tmp str) (arch str) (q (? str)) (n str)) -> bool (!io !fs !exec !try)
+  (let* ((bin (cat tmp "/w6_ll_" arch "_" n))
+         (c (sh/exec-cmd (list "./build/alien-compiler-selftest" "--call" "xa-air-rt-w6-ll-fexp-elf" "--out-elf" bin "--" arch n) "")))
+    (and (= (at c 0) 0)
+         (= (at (sh/exec-cmd (list "chmod" "+x" bin) "") 0) 0)
+         (= (at (sh/exec-cmd (if (null q) (list bin) (list q bin)) "") 0) 0))))
+
+;; Count 24-byte export records preceding BTBL3 by checking their name and closure pointers against the RW segment.
+(def- aos-count-live-exp24-loop ((img str) (pos i64) (off i64) (va i64) (acc i64)) -> i64
+  (if (fx< pos (fx+ off 24))
+    acc
+    (let* ((np (+ off (- (bytes-u64-at img (fx- pos 24)) va)))
+           (cp (+ off (- (bytes-u64-at img (fx- pos 16)) va)))
+           (ar (bytes-u64-at img (fx- pos 8))))
+      (if (and (>= np off) (< np pos) (>= cp off) (<= (+ cp 40) pos) (>= ar 0) (< ar 64)
+               (= (bytes-u64-at img cp) 10272) (= (bytes-u64-at img (fx+ cp 16)) ar))
+        (aos-count-live-exp24-loop img (fx- pos 24) off va (fx+ acc 1))
+        acc))))
+
+;; Verify a JIT-using `--compiler-host` ELF shakes unreferenced `xclo_*` so 24B `xa_exports_table` entries < total exports.
+(def- aos-check-w6-jit-host-shaken ((tmp str) (call-fn str) (tag str) (q (? str))) -> bool (!io !fs !exec !try)
+  (let* ((src (cat tmp "/w6_jhost_" tag ".aln")) (bin (cat tmp "/w6_jhost_" tag))
+         (_ (write-file src
+              (cat "(def xa-daemon-prefix () \"u\")\n(def xa-daemon-compile (x) x)\n"
+                   "(def use-jit (s) !jit (xa-jit-call s \"f00\" nil))\n"
+                   "(def keep-f00 () f00)\n(def f00 () -> i64 100)\n(def f01 () -> i64 101)\n")))
+         (c (sh/exec-cmd (list "./build/alien-compiler" "--call" call-fn "--aln-file-arg" src "--out-elf" bin "--" "--compiler-host") ""))
+         (_ (if (= (at c 0) 0) (sh/exec-cmd (list "chmod" "+x" bin) "") (list 1 "" "")))
+         (img (if (= (at c 0) 0) (read-file bin) ""))
+         (sent (cat (bytes-u64 0) (cat (bytes-u64 1112817988) (bytes-u64 0))))
+         (off (if (fx>= (len img) 144) (bytes-u64-at img 128) 0))
+         (va (if (fx>= (len img) 144) (bytes-u64-at img 136) 0))
+         (spos (string-find img sent off))
+         (live24 (aos-count-live-exp24-loop img spos off va 0))
+         (r (sh/exec-cmd (append (if (null q) (list bin) (list q bin)) (list "--call" "f01")) "")))
+    (and (= (at c 0) 0) (= live24 1) (= (at r 0) 0) (equal (line1 (at r 1)) "101"))))
 
 ;; Compile and verify end-to-end `--compiler-host` counted-table binary-search ELFs (with daemon exports enabling
 ;; `xa-comp-rt-host-crp-enabled-p`) for `N=2` (minimal host-gated table) and `N=16` (`2^4`, 14 exports + 2 daemon
-;; exports), plus lower-level production `N=0`, `N=1`, and `N=16` emitter+lookup ELFs on x86-64 and AArch64.
+;; exports), plus lower-level production `N=0, 1, 16, 72` emitter+lookup ELFs on x86-64 and AArch64.
 (def- aos-check-w6-fexp-sizes ((tmp str) (call-fn str) (tag str) (q (? str))) -> bool (!io !fs !exec !try)
   (let* ((s2 (cat tmp "/w6_fexp_n2.aln")) (b2 (cat tmp "/w6_fexp_n2_" tag))
          (s16 (cat tmp "/w6_fexp_n16.aln")) (b16 (cat tmp "/w6_fexp_n16_" tag))
@@ -1632,12 +1652,14 @@
          (= (at r16l 0) 0) (equal (line1 (at r16l 1)) "113")
          (= (at r16d 0) 0) (equal (line1 (at r16d 1)) "\"u\"")
          (aos-check-fexp-miss-p r16ma mmsg) (aos-check-fexp-miss-p r16mm mmsg) (aos-check-fexp-miss-p r16mz mmsg)
-         (aos-check-w6-fexp-ll-sizes tmp tag q))))
+         (aos-check-w6-fexp-ll tmp tag q "0") (aos-check-w6-fexp-ll tmp tag q "1")
+         (aos-check-w6-fexp-ll tmp tag q "16") (aos-check-w6-fexp-ll tmp tag q "72")
+         (aos-check-w6-jit-host-shaken tmp call-fn tag q))))
 
 ;; Regression for W6: (1) compiler-host binary-search `rt_find_export` hot-partition NUL tie (`xa-jit-compile` -> 88
 ;; ahead of `xa-jit-compile\0x` -> 77), ordinary NUL tie (`dup-a\0x` -> 10 ahead of `dup-a` -> 20 and `dup-a\0y` -> 30),
 ;; first/prefix/middle/last/missing (strict exit 1 + diagnostic), host-gated `N=2`/`N=16` ELFs, and lower-level
-;; production counted-table + binary-search ELFs for `N=0`, `N=1`, and `N=16` on x86-64 and AArch64;
+;; production counted-table + binary-search ELFs for `N=0, 1, 16, 72` on x86-64 and AArch64;
 ;; (2) end-to-end deterministic `--opt-notes --json` CLI output across repeated `-O2 --check-only` runs.
 (def- aos-check-w6-host-fexp-and-opt-notes ((tmp str) (q (? str))) -> bool (!io !fs !exec !try)
   (let* ((nul (strbuf-to-str (strbuf-push-byte! (strbuf-new 4) 0)))

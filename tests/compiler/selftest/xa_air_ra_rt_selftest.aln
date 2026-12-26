@@ -1222,41 +1222,52 @@
     (and (same (nth 0 ix) (nth 1 ix) (nth 2 ix) (nth 4 ix) (nth 6 ix))
          (same (nth 0 wix) (nth 1 wix) (nth 2 wix) (nth 3 wix) (nth 5 wix)))))
 
-;; Register `(nm fid)` entries into `(funs . funord)` for a synthetic compiler-host `cmod`.
+;; Register `(nm fid arity)` entries into `(funs . funord)` for a synthetic compiler-host `cmod` with varied arities 0..4.
 (def- xa-air-rt-w6-ll-reg-funs (names fid funs ford)
   (if (null names)
     (cons funs (reverse ford))
     (let ((nm (car names)))
       (xa-air-rt-w6-ll-reg-funs (cdr names) (fx+ fid 1)
-        (xa-sb-put nm (list fid 0) funs) (cons nm ford)))))
+        (xa-sb-put nm (list fid (fxmod fid 5)) funs) (cons nm ford)))))
 
-;; Build `(names hits misses)` fixture specification for lower-level production counted-table tests (`N=0, 1, 16`).
+;; Build `n` ascending two-digit synthetic names `("e00" "e01" ...)` for overflow saturation tests.
+(def- xa-air-rt-w6-ll-mk-names (i n acc)
+  (if (fx>= i n) (reverse acc)
+    (xa-air-rt-w6-ll-mk-names (fx+ i 1) n (cons (cat (if (fx< i 10) "e0" "e") (str i)) acc))))
+
+;; Build `(names hits misses)` fixture specification for lower-level production counted-table tests (`N=0, 1, 16, 72`).
 (def- xa-air-rt-w6-ll-fexp-spec (n)
   (cond
     ((fx= n 0) (list nil nil '("any" "")))
     ((fx= n 1) (list '("only-one") '("only-one") '("aaa" "zzz" "only-on" "only-one2")))
+    ((fx= n 72)
+     (let ((hs (xa-air-rt-w6-ll-mk-names 0 72 nil)))
+       (list (reverse hs) hs '("e" "e35a" "e99"))))
     (t (list '("f15" "f00" "f14" "f01" "f13" "f02" "f12" "f03" "f11" "f04" "f10" "f05" "f09" "f06" "f08" "f07")
              '("f00" "f01" "f02" "f03" "f04" "f05" "f06" "f07" "f08" "f09" "f10" "f11" "f12" "f13" "f14" "f15")
              '("f" "f07a" "f99")))))
 
-;; Verify normalized data stream from `xa-emit-exports-table-for` carries `(0 "xa_exports_count") (46 want-n) (0 "xa_exports_table")`.
+;; Verify normalized data stream from `xa-emit-exports-table-for` carries `(0 "xa_exports_count") (46 want-n) (0 "xa_exports_host_tab")`.
 (def- xa-air-rt-w6-ll-has-count-p (insts want-n)
   (cond
     ((or (null insts) (null (cdr insts)) (null (cddr insts))) nil)
     ((and (equal (car insts) '(0 "xa_exports_count"))
           (equal (cadr insts) (list 46 want-n))
-          (equal (car (cddr insts)) '(0 "xa_exports_table")))
+          (equal (car (cddr insts)) '(0 "xa_exports_host_tab")))
      t)
     (t (xa-air-rt-w6-ll-has-count-p (cdr insts) want-n))))
 
-;; Append `xen_<fid>` C-strings, `xclo_<fid>` 8B sentinel slots, and `pfx<i>` query C-strings onto reverse data acc.
+;; Append `xen_<fid>` C-strings, `xclo_<fid>` and `xfn_<fid>` 8B sentinel slots onto reverse data acc.
 (def- xa-air-rt-w6-ll-emit-exports-aux (names mod acc)
   (if (null names)
     (xa-asm acc (align8))
     (let* ((nm (car names)) (frec (cdr (xa-sb-get nm (xa-cmod-xcmfuns mod)))) (fid (car frec))
-           (elbl (xa-obj-sym "xen_" fid mod)) (clbl (xa-clo-lbl-of fid nm mod)))
+           (elbl (xa-obj-sym "xen_" fid mod)) (clbl (xa-clo-lbl-of fid nm mod))
+           (flbl (xa-fn-lbl-of fid nm mod)))
       (xa-air-rt-w6-ll-emit-exports-aux (cdr names) mod
-        (xa-asm (xa-rt-data-packed-cstr elbl nm acc) (align8) (label clbl) (quad-data (fx+ 1000 fid)))))))
+        (xa-asm (xa-rt-data-packed-cstr elbl nm acc) (align8)
+          (label clbl) (quad-data (fx+ 1000 fid))
+          (label flbl) (quad-data (fx+ 2000 fid)))))))
 
 ;; Emit query C-strings `pfx0`, `pfx1`, ... onto reverse data acc.
 (def- xa-air-rt-w6-ll-emit-qstrs (qs pfx idx acc)
@@ -1265,36 +1276,90 @@
     (xa-air-rt-w6-ll-emit-qstrs (cdr qs) pfx (fx+ idx 1)
       (xa-rt-data-packed-cstr (cat pfx (str idx)) (car qs) acc))))
 
-;; Build Alien-S assertion statements verifying `rt_find_export` hits (`mod` non-nil, `== xclo + 4`) or misses (`== 0`).
-(def- xa-air-rart-fexp-stmts (qs mod pfx code-base idx acc)
+;; Build a partial `live-m` containing the first `k` closure labels of `names` so `N=16` tests both live and on-demand paths.
+(def- xa-air-rt-w6-ll-half-live (names mod k m)
+  (if (or (null names) (fx<= k 0))
+    m
+    (let* ((nm (car names)) (frec (cdr (xa-sb-get nm (xa-cmod-xcmfuns mod)))))
+      (xa-air-rt-w6-ll-half-live (cdr names) mod (fx- k 1) (xa-sb-put (xa-clo-lbl-of (car frec) nm mod) t m)))))
+
+;; Build Alien-S assertions verifying `rt_find_export` hits (live `xclo + 4` or on-demand cached 40B closure + `rt_clo_name_in_table`) or misses (`== 0`).
+(def- xa-air-rart-fexp-stmts (qs mod live-m pfx code-base idx acc)
   (if (null qs)
     (reverse acc)
     (let* ((qlbl (cat pfx (str idx)))
-           (want (if (null mod)
-                   0
-                   (let ((frec (cdr (xa-sb-get (car qs) (xa-cmod-xcmfuns mod)))))
-                     (list '+ (list 'sym-addr (xa-clo-lbl-of (car frec) (car qs) mod)) 4))))
-           (st (list 'if (list '!= (list 'val->i64 (list 'call "rt_find_export" '(sym-addr "xa_exports_table") (list 'sym-addr qlbl)))
-                               want)
-                 (list 'sys-void 'exit_group (fx+ code-base idx)))))
-      (xa-air-rart-fexp-stmts (cdr qs) mod pfx code-base (fx+ idx 1) (cons st acc)))))
+           (st
+             (if (null mod)
+               (list 'if (list '!= (list 'val->i64 (list 'call "rt_find_export" '(sym-addr "xa_exports_table") (list 'sym-addr qlbl))) 0)
+                 (list 'sys-void 'exit_group (fx+ code-base idx)))
+               (let* ((nm (car qs)) (frec (cdr (xa-sb-get nm (xa-cmod-xcmfuns mod)))) (fid (car frec)) (arity (nth 1 frec))
+                      (elbl (xa-obj-sym "xen_" fid mod)) (clbl (xa-clo-lbl-of fid nm mod))
+                      (flbl (xa-fn-lbl-of fid nm mod)) (ec (fx+ code-base (fxmod idx 20))))
+                 (if (or (null live-m) (xa-sb-has-p clbl live-m))
+                   (list 'let (list (list 'c 'i64 (list 'val->i64 (list 'call "rt_find_export" '(sym-addr "xa_exports_table") (list 'sym-addr qlbl)))))
+                     (list 'if (list '!= 'c (list '+ (list 'sym-addr clbl) 4)) (list 'sys-void 'exit_group ec))
+                     (list 'if (list '!= (list 'call "rt_clo_name_in_table" 'c '(sym-addr "xa_exports_table")) (list 'sym-addr elbl))
+                       (list 'sys-void 'exit_group (fx+ ec 40))))
+                   (list 'let (list (list 'c1 'i64 (list 'val->i64 (list 'call "rt_find_export" '(sym-addr "xa_exports_table") (list 'sym-addr qlbl))))
+                                    (list 'c2 'i64 (list 'val->i64 (list 'call "rt_find_export" '(sym-addr "xa_exports_table") (list 'sym-addr qlbl)))))
+                     (list 'if (list 'or (list '!= (list 'and 'c1 7) 4) (list '!= 'c1 'c2)) (list 'sys-void 'exit_group ec))
+                     (list 'let '((p ptr (i64->ptr (- c1 4))))
+                       (list 'if (list 'or (list '!= '(load i64 p 0) 10272)
+                                   (list 'or (list '!= '(load i64 p 8) (list 'sym-addr flbl))
+                                     (list 'or (list '!= '(load i64 p 16) arity)
+                                       (list 'or (list '!= '(load i64 p 24) 0) (list '!= '(load i64 p 32) 7)))))
+                         (list 'sys-void 'exit_group (fx+ ec 20))))
+                     (list 'if (list '!= (list 'call "rt_clo_name_in_table" 'c1 '(sym-addr "xa_exports_table")) (list 'sym-addr elbl))
+                       (list 'sys-void 'exit_group (fx+ ec 40)))))))))
+      (xa-air-rart-fexp-stmts (cdr qs) mod live-m pfx code-base (fx+ idx 1) (cons st acc)))))
 
-;; Tag lowered AIR-L function `afn` with `"sv-nomv"` so bare-metal `_start` ELFs omit TLS/TC `mv_count` clears on x64 & a64.
+;; Bare `_start` fixtures have no thread context for multiple-value return bookkeeping.
 (def- xa-air-rt-w6-ll-sv-clean (afn)
   (xa-air-mk-fn (xa-air-fn-name afn) (xa-air-fn-params afn) (xa-air-fn-rets afn)
     (xa-air-fn-effects afn) (xa-air-fn-caps afn) (xa-air-fn-blocks afn)
     (xa-air-fn-valtbl afn) (xa-air-fn-valord afn) (xa-air-fn-blkidx afn)
     (cons "sv-nomv" (xa-air-fn-attrs afn))))
 
-;; Build a standalone x86-64 or AArch64 ELF linking the production `xa-emit-exports-table-for` counted table (`N=0, 1, 16`)
-;; with the production `(xa-comp-rt-host-find-export-rform)` binary-search lookup and a `_start` runtime verifier.
+;; Lower a list of Alien-S routine forms `rfs` with `sv-nomv` for bare-metal `_start` ELFs.
+(def- xa-air-rt-w6-ll-lower-rfs (rfs tstr sigs acc)
+  (if (null rfs)
+    (reverse acc)
+    (xa-air-rt-w6-ll-lower-rfs (cdr rfs) tstr sigs
+      (cons (xa-air-rt-w6-ll-sv-clean (xa-air-rt-lower-routine-sigs (car rfs) tstr sigs)) acc))))
+
+;; Compile a list of bare-metal Alien-S routines `afns` for `x64-p` (`t` = x86-64, `nil` = AArch64) into one IR list.
+(def- xa-air-rt-w6-ll-compile-afns (afns x64-p lbls cm acc)
+  (if (null afns)
+    acc
+    (let ((r (if x64-p
+               (xa-be-x64-compile-fn-legalized (car afns) lbls (map) cm nil nil (xa-air-ra-target-x64) nil nil nil 'local nil)
+               (xa-be-a64-compile-fn-with-tgt-sv-nhr (car afns) lbls (map) cm nil nil (xa-air-ra-target-a64) (map) nil))))
+      (if (xa-air-err-p r)
+        (error (cat "w6-ll-fexp compile failed: " (str r)))
+        (xa-air-rt-w6-ll-compile-afns (cdr afns) x64-p lbls (nth 1 (cdr r))
+          (xa-append-fast acc (if x64-p (xa-peephole-o2 (car (cdr r))) (car (cdr r)))))))))
+
+;; Save the first closure across all 72 lookups and prime the next slot as if a concurrent initializer paused.
+(def- xa-air-rt-w6-ll-recheck (stmts)
+  (append '(let* ((first i64 (val->i64 (call "rt_find_export" (sym-addr "xa_exports_table") (sym-addr "q_h_0"))))
+                  (next ptr (i64->ptr (+ (- first 4) 40))))
+             (store i64 next 32 7)
+             (if (!= (call "rt_clo_name_in_table" (+ first 40) (sym-addr "xa_exports_table")) 0)
+               (sys-void exit_group 97)))
+    (xa-append-fast stmts
+      '((if (!= first (val->i64 (call "rt_find_export" (sym-addr "xa_exports_table") (sym-addr "q_h_0"))))
+          (sys-void exit_group 98))))))
+
+;; Build a standalone x86-64 or AArch64 ELF exercising production export lookups for `N=0, 1, 16, 72`.
 (def xa-air-rt-w6-ll-fexp-build (arch n)
   (let* ((spec (xa-air-rt-w6-ll-fexp-spec n))
          (names (nth 0 spec)) (hits (nth 1 spec)) (misses (nth 2 spec))
          (rf (xa-air-rt-w6-ll-reg-funs (xa-append-fast '("xa-daemon-prefix" "xa-daemon-compile") names) 0 (map) nil))
          (cmod (xa-cmod-with-compiler-host (xa-cmod-upd (xa-cmod-new) :funs (car rf) :funord (cdr rf)) t))
          (_chk0 (if (xa-comp-rt-host-crp-enabled-p cmod) t (error "w6-ll-fexp: compiler-host gate not enabled")))
-         (tbl-rev (xa-emit-exports-table-for names cmod nil))
+         (many-p (fx= n 72))
+         (live-m (cond (many-p (map)) ((fx= n 16) (xa-air-rt-w6-ll-half-live hits cmod 8 (map))) (t nil)))
+         (tbl-rev (xa-emit-exports-table-for-live names cmod live-m nil))
          (tbl-norm (xa-norm-insts (reverse (xa-emit-exports-term-onto tbl-rev))))
          (_chk1 (if (xa-air-rt-w6-ll-has-count-p tbl-norm n) t (error "w6-ll-fexp: missing xa_exports_count header")))
          (dat-rev (xa-air-rt-w6-ll-emit-qstrs misses "q_m_" 0
@@ -1302,41 +1367,34 @@
                       (xa-air-rt-w6-ll-emit-exports-aux names cmod (xa-emit-exports-term-onto tbl-rev)))))
          (dat-x64 (xa-norm-insts (reverse dat-rev)))
          (cnt-st (list 'if (list '!= '(load i64 (i64->ptr (sym-addr "xa_exports_count")) 0) n) '(sys-void exit_group 10)))
+         (stmts (xa-append-fast (xa-air-rart-fexp-stmts hits cmod live-m "q_h_" 20 0 nil)
+                  (xa-air-rart-fexp-stmts misses nil nil "q_m_" 90 0 nil)))
          (start-r (append (list 'routine "_start" nil '-> nil '(attrs noguard) cnt-st)
-                    (xa-append-fast (xa-air-rart-fexp-stmts hits cmod "q_h_" 20 0 nil)
-                      (xa-append-fast (xa-air-rart-fexp-stmts misses nil "q_m_" 50 0 nil) '((sys-void exit_group 0))))))
-         (sigs (xa-sb-put "rt_find_export" '(val) (map)))
-         (lbls (xa-sb-put "_start" '("_start") (xa-sb-put "rt_find_export" '("rt_find_export") (map))))
+                    (xa-append-fast (if many-p (list (xa-air-rt-w6-ll-recheck stmts)) stmts) '((sys-void exit_group 0)))))
+         (sigs (xa-sb-put "rt_clo_name_in_table" '(i64) (xa-sb-put "rt_find_export" '(val) (map))))
+         (lbls (xa-sb-put "_start" '("_start")
+                 (xa-sb-put "rt_clo_name_in_table" '("rt_clo_name_in_table")
+                   (xa-sb-put "rt_find_export" '("rt_find_export") (map)))))
          (x64-p (equal arch "x64"))
          (tstr (if x64-p "x86-64" "aarch64"))
-         (af0 (xa-air-rt-w6-ll-sv-clean (xa-air-rt-lower-routine-sigs start-r tstr sigs)))
-         (af1 (xa-air-rt-w6-ll-sv-clean (xa-air-rt-lower-routine-sigs (xa-comp-rt-host-find-export-rform) tstr sigs))))
+         (rfs (list start-r (xa-comp-rt-host-find-export-rform) (xa-comp-rt-host-clo-name-rform)))
+         (afns (xa-air-rt-w6-ll-lower-rfs rfs tstr sigs nil))
+         (code (xa-air-rt-w6-ll-compile-afns afns x64-p lbls (xa-cmod-new) nil)))
     (if x64-p
-      (let* ((r0 (xa-be-x64-compile-fn-legalized af0 lbls (map) (xa-cmod-new) nil nil (xa-air-ra-target-x64) nil nil nil 'local nil))
-             (r1 (if (xa-air-err-p r0) r0
-                   (xa-be-x64-compile-fn-legalized af1 lbls (map) (nth 1 (cdr r0)) nil nil (xa-air-ra-target-x64) nil nil nil 'local nil))))
-        (if (or (xa-air-err-p r0) (xa-air-err-p r1))
-          (error (cat "w6-ll-fexp x64 compile failed: " (str (list r0 r1))))
-          (xa-emit-elf-packed (xa-append-fast (xa-peephole-o2 (car (cdr r0))) (xa-peephole-o2 (car (cdr r1)))) dat-x64 0)))
-      (let* ((c0 (xa-be-a64-compile-fn-with-tgt-sv-nhr af0 lbls (map) (xa-cmod-new) nil nil (xa-air-ra-target-a64) (map) nil))
-             (c1 (if (xa-air-err-p c0) c0
-                   (xa-be-a64-compile-fn-with-tgt-sv-nhr af1 lbls (map) (nth 1 (cdr c0)) nil nil (xa-air-ra-target-a64) (map) nil))))
-        (if (or (xa-air-err-p c0) (xa-air-err-p c1))
-          (error (cat "w6-ll-fexp a64 compile failed: " (str (list c0 c1))))
-          (xa-be-a64-emit-elf (xa-append-fast (car (cdr c0)) (car (cdr c1)))
-            (xa-be-a64-x86data-to-a64-loop dat-x64 nil) 0))))))
+      (xa-emit-elf-packed code dat-x64 0)
+      (xa-be-a64-emit-elf code (xa-be-a64-x86data-to-a64-loop dat-x64 nil) 0))))
 
-;; CLI `--out-elf` entry for `awfy_opt_soundness_test.aln`: `-- <x64|a64> <0|1|16>`.
+;; CLI `--out-elf` entry for `awfy_opt_soundness_test.aln`: `-- <x64|a64> <0|1|16|72>`.
 (def xa-air-rt-w6-ll-fexp-elf () (!io !try)
   (let* ((as (xa-cli-argv-after-dd))
          (arch (if (pairp as) (car as) "x64"))
          (ns (if (and (pairp as) (pairp (cdr as))) (cadr as) "0"))
-         (n (cond ((equal ns "1") 1) ((equal ns "16") 16) (t 0))))
+         (n (cond ((equal ns "1") 1) ((equal ns "16") 16) ((equal ns "72") 72) (t 0))))
     (xa-air-rt-w6-ll-fexp-build arch n)))
 
 ;; Verify two-pass linear group indexer drops stale `(entry ...)` aliases when a later layer overrides a routine,
 ;; preserves first-occurrence declaration order, matches independent merge-then-index across x86-64/AArch64/Wasm32,
-;; and builds verified production counted-table + binary-search `rt_find_export` ELFs for N=0, N=1, N=16 on x64 & a64.
+;; and builds verified production counted-table `rt_find_export` ELFs for N=0, 1, 16, and 72 on x64 and a64.
 (def xa-air-rt-selftest-group-override-invariants (errs)
   (let* ((g0 '((routine r_first ((x i64)) -> (i64) (ret x))
                (routine r_ovr ((x i64)) -> (i64) (attrs (entry "old_alias")) (ret x))
@@ -1355,7 +1413,7 @@
          (a64-ok (xa-air-rt-st-target-idx-eq-p "aarch64"))
          (w32-ok (xa-air-rt-st-target-idx-eq-p "wasm32"))
          (fexp-ok (lambda (arch n) (fx> (car (xa-air-rt-w6-ll-fexp-build arch n)) 0)))
-         (ll-ok (xa-air-rart-all fexp-ok ("x64" 0) ("x64" 1) ("x64" 16) ("a64" 0) ("a64" 1) ("a64" 16))))
+         (ll-ok (xa-air-rart-all fexp-ok ("x64" 0) ("x64" 1) ("x64" 16) ("x64" 72) ("a64" 0) ("a64" 1) ("a64" 16) ("a64" 72))))
     (xa-air-rart-check-errs errs
       (ovr-ok "group indexer leaked stale alias or wrong override order")
       (ll-ok "w6-ll-fexp counted-table ELF build failed")

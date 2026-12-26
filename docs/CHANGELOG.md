@@ -6,6 +6,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- **Smaller compiler ELF data:** Pack compiler-host exports into 12-byte records and materialize unreferenced closures in a sparse, lock-free cache on x86-64 and AArch64.
 - The [Win64 ACR COFF suite](../tests/multi_target/platforms/win64_acr_coff_test.aln) now verifies the complete runtime
   AIR before tree shaking, checks slab release operands and old-space mapping, and tests rejection of missing rewrite
   anchors and unauthorized entries into escape consumers. New COFF controls cover unwind code offsets, the 255-byte

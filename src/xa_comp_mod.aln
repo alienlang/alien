@@ -1201,13 +1201,19 @@
 ;; Reorder `names` with hot JIT/CLI host entrypoints first while preserving the relative order of all other exports.
 (def- xa-order-exports-hot (names) (xa-order-exports-hot-loop names names nil nil))
 
-;; Emit `xa_exports_table`, preceded by `xa_exports_count` with stably C-string-sorted entries for `--compiler-host`.
-(def xa-emit-exports-table-for (exps mod acc)
+;; Emit the compact compiler-host index and its lazy mapping pointer, keeping referenced closures in the legacy table.
+(def xa-emit-exports-table-for-live (exps mod live-m acc)
   (if (xa-comp-rt-host-crp-enabled-p mod)
-    (let ((ord (xa-comp-sort-exports-cstr (xa-order-exports-hot exps))))
-      (xa-emit-data-exports-body ord mod
-        (xa-asm acc (align8) (label "xa_exports_count") (quad-data (xa-list-len ord)) (label "xa_exports_table"))))
+    (let* ((ord (xa-comp-sort-exports-cstr (xa-order-exports-hot exps)))
+           (live-exps (if (null live-m) ord (xa-filter-live-clo-exps ord mod live-m nil)))
+           (a0 (xa-asm acc (align8) (label "xa_host_exp_cache") (quad-data 0)
+                 (label "xa_exports_count") (quad-data (xa-list-len ord)) (label "xa_exports_host_tab")))
+           (a1 (xa-emit-data-host-exports-body ord mod live-m a0)))
+      (xa-emit-data-exports-body live-exps mod (xa-asm a1 (align8) (label "xa_exports_table"))))
     (xa-emit-data-exports-body (xa-order-exports-hot exps) mod (xa-asm acc (label "xa_exports_table")))))
+
+;; Emit `xa_exports_table` retaining all static closures (`live-m = nil`).
+(def xa-emit-exports-table-for (exps mod acc) (xa-emit-exports-table-for-live exps mod nil acc))
 
 ;; Emit `(name-ptr, closure-ptr, arity)` triples for `xa_exports_table` without a trailing terminator.
 (def xa-emit-data-exports-body (names mod acc)
@@ -1585,11 +1591,12 @@
 ;; would copy the entire data spine twice, including both symbol and backtrace tables.
 (def xa-build-user-data-onto (mod pool-p btbl-p live-m suffix)
   (let* ((exps (xa-host-export-names-for mod))
-         (exp-m (if (null live-m) nil (xa-str-list-to-sb exps (map))))
+         (host-p (xa-comp-rt-host-crp-enabled-p mod))
+         (exp-m (cond ((null live-m) nil) (host-p (map)) (t (xa-str-list-to-sb exps (map)))))
          (d8b (xa-emit-user-data-prefix-live mod pool-p live-m))
          (d9a (xa-emit-data-fnclos-sel (xa-cmod-xcmfunord mod) mod exp-m live-m d8b))
          (d9 (xa-emit-data-lam-owner-xens (xa-cmod-xcmfunord mod) mod nil d9a))
-         (d11 (xa-emit-exports-table-for exps mod d9))
+         (d11 (xa-emit-exports-table-for-live exps mod live-m d9))
          (d12 (cond ((eq btbl-p 'btbl3) (xa-emit-data-btbl3 mod d11))
                     (btbl-p (xa-emit-data-btbl mod d11))
                     (t (xa-emit-exports-term-onto d11)))))
