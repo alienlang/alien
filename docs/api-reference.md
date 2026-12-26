@@ -3395,54 +3395,54 @@ Pure, strict JSON-RPC 2.0 frame parser, validator, dispatcher, and single-line/b
   - **Cap:** `pure`
   - **Description:** Encode a list of single-line JSON-RPC 2.0 object frame strings into a JSON array (`nil` when empty per JSON-RPC 2.0 section 6; `try-encode-batch` returns `(cons t str-or-nil)` or `(cons nil err-msg)`).
 
-### `brotli` ([`lib/brotli.aln`](../lib/brotli.aln))
+### `brotli` ([`lib/compressors_mods/brotli.aln`](../lib/compressors_mods/brotli.aln))
 
 Pure RFC 7932 Brotli decoder (`--caps none --strict-types`, `wasm32`-clean; depends on `result`, `brotli_huff`, `brotli_dict`, `brotli_xform`):
 - **Budgets:** Output `<= 64 MiB`, window `1 KiB..16 MiB` (`WBITS 10..24`), auxiliary table + scratch `<= 1,048,576` entries (`8 MiB`), empty/metadata blocks `0..64`, work `8 * len(s) + 4 * max-out + 65536`.
 - **Errors:** Large-window streams (`0x11` + bit 0 + 6-bit `10..30`) return `BrotliUnsupported "large-window"`; malformed headers return `BrotliCorrupt`.
 
-- **[`BrotliDict`](../lib/brotli.aln#L19) / [`BrotliOutcome`](../lib/brotli.aln#L22):**
+- **[`BrotliDict`](../lib/compressors_mods/brotli.aln#L19) / [`BrotliOutcome`](../lib/compressors_mods/brotli.aln#L22):**
   - **Signature:** Types
   - **Cap:** `pure`
   - **Description:** Opaque validated RFC 7932 static dictionary and typed decode outcome (`BrotliOk`, `BrotliOutputLimit`, `BrotliWindowLimit`, `BrotliWorkBudget`, `BrotliUnsupported`, `BrotliCorrupt`, `BrotliTrailing`).
-- **[`BROTLI-MAX-AUX-ENTRIES`](../lib/brotli.aln#L32):**
+- **[`BROTLI-MAX-AUX-ENTRIES`](../lib/compressors_mods/brotli.aln#L32):**
   - **Signature:** `(BROTLI-MAX-AUX-ENTRIES)`
   - **Cap:** `pure`
   - **Description:** Peak per-meta-block auxiliary-table + construction scratch entry ceiling (`1,048,576` entries, 8 MiB).
-- **[`brotli-dict-load`](../lib/brotli.aln#L35):**
+- **[`brotli-dict-load`](../lib/compressors_mods/brotli.aln#L35):**
   - **Signature:** `(brotli-dict-load)`
   - **Cap:** `pure`
   - **Description:** Decode the embedded 122,784-byte static dictionary and verify both dictionary and 121-transform canonical SHA-256 digests, returning `(res/Result BrotliDict str)`.
-- **[`brotli-decompress-limits`](../lib/brotli.aln#L1341):**
+- **[`brotli-decompress-limits`](../lib/compressors_mods/brotli.aln#L1341):**
   - **Signature:** `(brotli-decompress-limits d s max-out max-window)`
   - **Cap:** `pure`
   - **Description:** Decompress RFC 7932 stream `s` using dictionary `d` with explicit output and window limits (`max-empty = 8`).
-- **[`brotli-decompress-budget`](../lib/brotli.aln#L1336):**
+- **[`brotli-decompress-budget`](../lib/compressors_mods/brotli.aln#L1336):**
   - **Signature:** `(brotli-decompress-budget d s max-out max-window max-empty)`
   - **Cap:** `pure`
   - **Description:** Decompress RFC 7932 stream `s` with explicit output, window, and empty/metadata meta-block budgets.
-- **[`brotli-decompress-aux-cap`](../lib/brotli.aln#L1311):**
+- **[`brotli-decompress-aux-cap`](../lib/compressors_mods/brotli.aln#L1311):**
   - **Signature:** `(brotli-decompress-aux-cap d s max-out max-window max-empty max-aux)`
   - **Cap:** `pure`
   - **Description:** Decompress with an explicit lowered peak auxiliary-table + scratch cap (`0 <= max-aux <= BROTLI-MAX-AUX-ENTRIES`).
 
-### `inflate_stream` ([`lib/inflate_stream.aln`](../lib/inflate_stream.aln))
+### `inflate_stream` ([`lib/compressors_mods/inflate_stream.aln`](../lib/compressors_mods/inflate_stream.aln))
 
 Pure, resumable O(1)-memory RFC 1951 DEFLATE inflater (`--caps none --strict-types`, `wasm32`-clean; affine `!record` handle holding a 32 KiB sliding window and active block tables).
 
-- **[`InflateStep`](../lib/inflate_stream.aln#L15) / [`InflateStream`](../lib/inflate_stream.aln#L50):**
+- **[`InflateStep`](../lib/compressors_mods/inflate_stream.aln#L15) / [`InflateStream`](../lib/compressors_mods/inflate_stream.aln#L50):**
   - **Signature:** Types
   - **Cap:** `pure`
   - **Description:** Step outcome `(InflateStep bytes consumed done)` and affine `!record` streaming inflater handle.
-- **[`inflate-stream-new`](../lib/inflate_stream.aln#L269) / [`inflate-stream-init`](../lib/inflate_stream.aln#L281):**
+- **[`inflate-stream-new`](../lib/compressors_mods/inflate_stream.aln#L269) / [`inflate-stream-init`](../lib/compressors_mods/inflate_stream.aln#L281):**
   - **Signature:** `(inflate-stream-new max-out max-work max-empty)`
   - **Cap:** `pure`
   - **Description:** Create an affine streaming inflater enforcing cumulative output, unified work, and zero-output block limits.
-- **[`inflate-stream-step!`](../lib/inflate_stream.aln#L720):**
+- **[`inflate-stream-step!`](../lib/compressors_mods/inflate_stream.aln#L720):**
   - **Signature:** `(inflate-stream-step! s input off max-chunk)`
   - **Cap:** `pure`
   - **Description:** Consume `s` and advance decoding from `input[off..]` up to `max-chunk` (`<= 65536`) output bytes, returning the updated handle.
-- **[`inflate-stream-out`](../lib/inflate_stream.aln#L285) / [`inflate-stream-tail`](../lib/inflate_stream.aln#L290) / [`inflate-stream-done-p`](../lib/inflate_stream.aln#L294):**
+- **[`inflate-stream-out`](../lib/compressors_mods/inflate_stream.aln#L285) / [`inflate-stream-tail`](../lib/compressors_mods/inflate_stream.aln#L290) / [`inflate-stream-done-p`](../lib/compressors_mods/inflate_stream.aln#L294):**
   - **Signature:** Borrowed accessors
   - **Cap:** `pure`
   - **Description:** Read the last `(res/Result InflateStep DeflateErr)`, unread byte-aligned tail bytes after stream completion, or completion flag without consuming the handle.
@@ -3572,7 +3572,7 @@ Opt-in WebAuthn passkeys, TOTP MFA with recovery codes, and OIDC PKCE login for 
   - **Cap:** `!io !actors !try !fs-ro`
   - **Description:** The `/auth` routes and the app helpers of §5.7 (`auth-assurance-guard` is `!io !actors !try`, so it fits a `defadmin` `:guard`; the rotated context of `auth-account-created!` and `auth-set-role!` carries an empty CSRF token, refetched through `GET /auth/session`).
 
-### `deflate` ([`lib/deflate.aln`](../lib/deflate.aln))
+### `deflate` ([`lib/compressors_mods/deflate.aln`](../lib/compressors_mods/deflate.aln))
 
 Pure RFC 1950 zlib, RFC 1951 DEFLATE, and RFC 1952 gzip codec (`--caps none --strict-types`,
 `wasm32`-clean). Decoded output length is strictly bounded by `max-out` (`<= 64 MiB`, default `16 MiB`);
@@ -3581,7 +3581,7 @@ accumulate into a `!strbuf` seeded `<= max(32, lim)` (32 B runtime `strbuf-new` 
 power-of-two doubling (or bounded ratio-guided projection `<= lim` on exact-end streams) up to
 `max(32, < 2 * lim)` capacity during streaming.
 
-- **[`zlib-compress-filtered-level`](../lib/deflate.aln#L1948):**
+- **[`zlib-compress-filtered-level`](../lib/compressors_mods/deflate.aln#L1948):**
   - **Signature:** `(zlib-compress-filtered-level data level)` (`str i64 -> str`)
   - **Cap:** `pure`
   - **Description:** Compress filtered residual data (such as PNG scanlines) to an RFC 1950 zlib stream at level `0..9` using the `Z_FILTERED` strategy (level `0` emits stored blocks; levels `1..9` match 6+ byte spans with bounded dynamic Huffman trees).

@@ -3801,7 +3801,7 @@
         (alien "-O2" "--lib-dir" "lib" "--file" "bench/media/w4_deflate_bench.aln" "--bin" (tmp "w4_prod_drv")) nil nil)
       (r run-marker-check "deflate production-extracted rev15 (65,535 pairs) & builder-request hints"
         ((tmp "w4_prod_drv") "--check-prod" (tmp "w4_prod") alien) nil "W4_DEFLATE_PROD_OK rev15=65535 hints=7")
-      (ra run-deflate-ratio "ratio >= 3x (Alien source)" "ratio-file" "lib/deflate.aln")
+      (ra run-deflate-ratio "ratio >= 3x (Alien source)" "ratio-file" "lib/compressors_mods/deflate.aln")
       (ra run-deflate-ratio "ratio >= 3x (JSON)" "ratio-file" "bench/ml/results.json")
       (ra run-deflate-ratio "ratio >= 2.5x (English prose)" "ratio-prose" "docs/language-guide.md")
       (rat run-a64-file nil "[SKIP] deflate --strict-types --caps none aarch64-linux -O2: qemu-aarch64 not found" "deflate_a64"

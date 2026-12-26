@@ -1,6 +1,6 @@
 ;;; tests/stdlib/codec/zstd_checked_test.aln -- RFC 8878 Zstandard Frame Header, Window-Bomb Guard,
 ;;; Skippable Frames, Block-Chain Anti-CVE Validator, Canonical Raw Encoder,
-;;; Short-Meta Clearing, Zero-Alloc Reuse & Bidirectional lib/zstd.aln Interop Suite
+;;; Short-Meta Clearing, Zero-Alloc Reuse & Bidirectional lib/compressors_mods/zstd.aln Interop Suite
 ;;; (`--caps none --strict-types --fail-on-opt-fallback`).
 ;;; Clean-room checked-wire pattern inspired by anthropics/rattle
 ;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
@@ -32,7 +32,7 @@
     dst
     (copy-bytes (u8-vec-set dst (fx+ doff i) (u8-vec-ref src (fx+ soff i))) doff src soff (fx+ i 1) n)))
 
-;; Extract `buf[off..off+n)` as a `str` for `lib/zstd.aln` interop.
+;; Extract `buf[off..off+n)` as a `str` for `lib/compressors_mods/zstd.aln` interop.
 (def- u8-slice-str ((buf &u8-vec) (off i64) (n i64)) -> str
   (bytes-from-tvec (copy-bytes (u8-vec-make n 0) 0 buf off 0 n) 0 n))
 
@@ -240,7 +240,7 @@
       (fx= (zc/zstd-validate skip-trail 0 12 1 1024 1024 16) 11))))
 
 ;; Helper: encode `payload` at non-zero `wp` in `0xAA`-filled (`170`) buffer, verify canaries,
-;; validate with `zstd_checked`, and decompress byte-for-byte with `lib/zstd.aln`.
+;; validate with `zstd_checked`, and decompress byte-for-byte with `lib/compressors_mods/zstd.aln`.
 (def- roundtrip-raw-one ((n i64) (wp i64) (want-blocks i64)) -> bool
   (let* ((src (mk-pattern n))
          (sz (zc/zstd-encode-raw-size n))
@@ -263,7 +263,7 @@
       (res/ok-p dec)
       (equal (res/ok-val dec) src-s))))
 
-;; Test canonical encoder (-1/-12/0xAA canary) and full bidirectional `lib/zstd.aln` interop.
+;; Test canonical encoder (-1/-12/0xAA canary) and full bidirectional `lib/compressors_mods/zstd.aln` interop.
 (def- test-encoder-and-zstd-interop () -> bool
   (let* ((p5 (mk-pattern 5))
          ;; Real host `zstd -3` compressed frames (330 B payload, with and without 4B checksum)

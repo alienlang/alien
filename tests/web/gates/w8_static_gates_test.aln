@@ -65,8 +65,8 @@
   (list "lib/mvc/live_core.aln" "lib/mvc/live_diff.aln" "lib/mvc/live.aln" "lib/mvc/live_registry.aln" "lib/mvc/stream_live.aln"
         "lib/mvc/auth_cbor.aln" "lib/mvc/auth_core.aln" "lib/mvc/auth_mfa_core.aln" "lib/mvc/auth_flows.aln" "lib/mvc/auth_oidc.aln"
         "lib/mvc/auth_session.aln" "lib/mvc/admin_core.aln" "lib/mvc/admin.aln" "lib/web/client_core.aln" "lib/web/client.aln"
-        "lib/web/compress_stream.aln" "lib/web/compress_stream_io.aln" "lib/brotli.aln" "lib/brotli_huff.aln" "lib/brotli_dict.aln"
-        "lib/brotli_xform.aln" "lib/inflate_stream.aln"))
+        "lib/web/compress_stream.aln" "lib/web/compress_stream_io.aln" "lib/compressors_mods/brotli.aln" "lib/compressors_mods/brotli_huff.aln" "lib/compressors_mods/brotli_dict.aln"
+        "lib/compressors_mods/brotli_xform.aln" "lib/compressors_mods/inflate_stream.aln"))
 
 ;; Every lib/web and lib/mvc source: size cap, no static forms, no retired directory, no exp imports, monitor allowlist.
 (def- check-sources ((ps (list str)) (n i64)) -> i64 !fs-ro

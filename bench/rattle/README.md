@@ -194,7 +194,7 @@ Following Alien's explicit Perf-vs-Size Pareto discipline, both speed wins and e
   - **`sort_i64`:** `165,944 B` (`53,379 B` gz) / `66,207 B` (`26,911 B` gz) / **`56,433 B` (`22,926 B` gz)** / `59,416 B` (`23,976 B` gz).
   - **`hashmap_u64`:** `87,755 B` (`35,721 B` gz) / `82,898 B` (`33,396 B` gz) / **`60,043 B` (`26,713 B` gz)** / `63,437 B` (`28,109 B` gz).
   - **`rounding`:** `157,900 B` (`66,150 B` gz) / `120,754 B` (`56,611 B` gz) / **`108,860 B` (`54,010 B` gz)** / `112,212 B` (`55,328 B` gz).
-  - **`exprc` & `zlib` harnesses:** Not applicable to `wasm32-wasip1` because their benchmark drivers require host `fs-ro` capability (while `lib/deflate.aln` itself is verified in Wasm32 CI via `--wasm-compact`).
+  - **`exprc` & `zlib` harnesses:** Not applicable to `wasm32-wasip1` because their benchmark drivers require host `fs-ro` capability (while `lib/compressors_mods/deflate.aln` itself is verified in Wasm32 CI via `--wasm-compact`).
 
 ## Reproducibility Guide
 
@@ -210,4 +210,4 @@ Following Alien's explicit Perf-vs-Size Pareto discipline, both speed wins and e
    /tmp/rattle_measure --pin 114 --warmup 2 --reps 9 -- ./your_binary [args...]
    ```
    Pass `--parse-us KEY` to extract in-process `KEY=<microseconds>` timers (for example on AWFY or `exprc`) and `--bin PATH` when the executable being sized differs from `argv[0]`. Always pin measurements to quiet physical cores (`taskset -c`), interleave arms, verify bit-exact checksum parity across all runtimes before timing, and validate `results.json` with `python3 -m json.tool bench/rattle/results.json > /dev/null`.
-4. **Reproduce the `zlib` rows:** Build a `lib/deflate.aln` driver that reads `TASK LEVEL SIZE FILE [SIZE FILE]...` (`compress-zlib`, `decompress-zlib`, `compress-raw`, `decompress-raw`), times only each `-into!` codec call, writes the output bytes to stdout, and prints `<ns> <out_bytes>` per call to stderr; regenerate the corpora from the `L6` fixtures and verify their raw SHA-256 (`expected_raw_sha256` in `results.json`), then run 3 interleaved batches of 9 calls (2 warmup + 7 timed) per arm pinned with `taskset -c`.
+4. **Reproduce the `zlib` rows:** Build a `lib/compressors_mods/deflate.aln` driver that reads `TASK LEVEL SIZE FILE [SIZE FILE]...` (`compress-zlib`, `decompress-zlib`, `compress-raw`, `decompress-raw`), times only each `-into!` codec call, writes the output bytes to stdout, and prints `<ns> <out_bytes>` per call to stderr; regenerate the corpora from the `L6` fixtures and verify their raw SHA-256 (`expected_raw_sha256` in `results.json`), then run 3 interleaved batches of 9 calls (2 warmup + 7 timed) per arm pinned with `taskset -c`.

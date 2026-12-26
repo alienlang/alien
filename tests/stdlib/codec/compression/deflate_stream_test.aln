@@ -1,4 +1,4 @@
-;;; tests/stdlib/codec/compression/deflate_stream_test.aln -- Unit, differential, boundary, and error-precedence tests for lib/deflate_stream.aln
+;;; tests/stdlib/codec/compression/deflate_stream_test.aln -- Unit, differential, boundary, and error-precedence tests for lib/compressors_mods/deflate_stream.aln
 
 (import result :as res)
 (import deflate :as df)
@@ -400,7 +400,7 @@
          (bad-cl (bytes-of (list 120 1 5 0 0 0)))
          (r-cl-t (drain-loop (ds/zlib-stream-init-slices bad-cl (list (cons 0 (len bad-cl))) 16 -1 -1 t) 4096 16 (strbuf-new 4) 50))
          (r-cl-f (drain-loop (ds/zlib-stream-init-slices bad-cl (list (cons 0 (len bad-cl))) 16 -1 -1 nil) 4096 16 (strbuf-new 4) 50))
-         ;; Code-length repeat at start (78 01 05 00 02 24) under both large-compat?=nil and t (verbatim parity with lib/deflate.aln).
+         ;; Code-length repeat at start (78 01 05 00 02 24) under both large-compat?=nil and t (verbatim parity with lib/compressors_mods/deflate.aln).
          (rep-start (bytes-of (list 120 1 5 0 2 36)))
          (r-rs-f (drain-loop (ds/zlib-stream-init-slices rep-start (list (cons 0 (len rep-start))) 16 -1 -1 nil) 1 16 (strbuf-new 4) 50))
          (r-rs-t (drain-loop (ds/zlib-stream-init-slices rep-start (list (cons 0 (len rep-start))) 16 -1 -1 t) 1 16 (strbuf-new 4) 50))

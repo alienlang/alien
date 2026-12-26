@@ -3702,11 +3702,11 @@
     (rv-touch-extraction)
     (rv-touch-kit-extraction)
     (rv-game-extraction)
-    (vec "ZstdFseExtracted" 'extracted-typed "bench/verify/zstd/ZstdFseExtracted.lean" "lib/zstd_huff.aln"
+    (vec "ZstdFseExtracted" 'extracted-typed "bench/verify/zstd/ZstdFseExtracted.lean" "lib/compressors_mods/zstd_huff.aln"
          "@manifest:bench/verify/zstd/zstd_roots.txt")
-    (vec "ZstdFseTypedExtracted" 'extracted-typed "bench/verify/typed_pilot/ZstdFseTypedExtracted.lean" "lib/zstd_huff.aln"
+    (vec "ZstdFseTypedExtracted" 'extracted-typed "bench/verify/typed_pilot/ZstdFseTypedExtracted.lean" "lib/compressors_mods/zstd_huff.aln"
          "@manifest:bench/verify/zstd/zstd_roots.txt#ZstdFseExtracted")
-    (vec "ZstdFrameExtracted" 'extracted-typed "bench/verify/zstd/ZstdFrameExtracted.lean" "lib/zstd.aln"
+    (vec "ZstdFrameExtracted" 'extracted-typed "bench/verify/zstd/ZstdFrameExtracted.lean" "lib/compressors_mods/zstd.aln"
          "@manifest:bench/verify/zstd/zstd_roots.txt")
     (vec "CodecEmitExtracted" 'extracted-typed "bench/verify/codec/CodecEmitExtracted.lean" "lib/codec_emit.aln"
          "@manifest:bench/verify/codec/codec_roots.txt")
@@ -15513,7 +15513,7 @@
     (list "game-extract" 'flag nil nil "Regenerate the checked-in extracted AlienGames module bench/verify/game/GameExtracted.lean from the 21 lib/game/*.aln guard modules")
     (list "db-extract" 'flag nil nil "Regenerate the checked-in extracted AlienDB module bench/verify/db/AlienDbExtracted.lean from lib/db/*.aln")
     (list "db-mobile-extract" 'flag nil nil "Regenerate the checked-in extracted AlienDB Mobile module bench/verify/db_mobile/DbMobileExtracted.lean from lib/db_mobile/*.aln")
-    (list "zstd-extract" 'flag nil nil "Regenerate the checked-in extracted Zstd modules under bench/verify/zstd/ from lib/zstd*.aln")
+    (list "zstd-extract" 'flag nil nil "Regenerate the checked-in extracted Zstd modules under bench/verify/zstd/ from lib/compressors_mods/zstd*.aln")
     (list "typed-pilot-extract" 'flag nil nil "Regenerate the checked-in --typed pilot extracted modules under bench/verify/typed_pilot/")
     (list "alien-s-extract" 'flag nil nil "Verify Typed Alien-S extracted Lean 4 suites (byte-exact --check freshness, isolated LEAN_PATH, -DwarningAsError=true, Init-only import scan, 100% #print axioms audit)")
     (list "gen-w7-vectors" 'flag nil nil "Regenerate the marked W7 vector section in bench/verify/web/AlienWebWave7Safety.lean from tests/web/w7_vectors.sexp")

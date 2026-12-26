@@ -24,7 +24,7 @@ All measurements below were recorded on Lean `4.36.0` (`--tstack=8192 -DwarningA
   - Extracted `AlienNative`: `12` native defs, `10` automatic `*_aval_bridge` theorems, `2` unbridged, `0` omitted
   - Pilot theorem breakdown: `11` native-bridged/mixed, `7` legacy-extracted, `0` abstract-model
   - Reduction: **`3.08x`** handwritten proof LOC (`-700` LOC), **`2.37x`** bytes, `1.14x` faster proof check
-- **Pilot 2: Zstd FSE and Huffman (`lib/zstd_fse.aln`, `lib/zstd_huff.aln`):**
+- **Pilot 2: Zstd FSE and Huffman (`lib/compressors_mods/zstd_fse.aln`, `lib/compressors_mods/zstd_huff.aln`):**
   - Baseline (`bench/verify/zstd/ZstdFseHuffProof.lean`): `1,779` LOC (`102,035` B), `43` public theorems, `35.03 s` proof check (`1.76 s` extracted `.olean`)
   - Pilot (`bench/verify/typed_pilot/ZstdFseTypedPilot.lean`): `590` LOC (`48,752` B), `43/43` theorems kernel-parity-verified (all `35` pure/typed theorems proved unconditionally without `[AValModel]`), `34.92 s` proof check (`3.08 s` typed extracted `.olean`)
   - Extracted `AlienNative`: `20` native defs (incl. WF `compress_bytes_le_tail`), `10` automatic `*_aval_bridge` theorems, `8` unbridged, `5` omitted

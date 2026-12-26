@@ -24,9 +24,9 @@ AD_ENG_SRCS := ad_cuda_ffi.aln ad_json_strict.aln ad_validate.aln ad_safetensors
                ad_state.aln ad_weights.aln ad_cublaslt.aln ad_forward_dit.aln \
                ad_forward_vae_text.aln ad_graphs_io.aln ad_engine.aln ad_exports.map
 
-ALN_LIB_DEPS := $(ALIEN_LIB)/deflate_dp.aln $(ALIEN_LIB)/deflate_enc.aln \
-                $(ALIEN_LIB)/deflate_enc_ext.aln $(ALIEN_LIB)/deflate_huff.aln \
-                $(ALIEN_LIB)/deflate_l1.aln $(ALIEN_LIB)/image.aln \
+ALN_LIB_DEPS := $(ALIEN_LIB)/compressors_mods/deflate_dp.aln $(ALIEN_LIB)/compressors_mods/deflate_enc.aln \
+                $(ALIEN_LIB)/compressors_mods/deflate_enc_ext.aln $(ALIEN_LIB)/compressors_mods/deflate_huff.aln \
+                $(ALIEN_LIB)/compressors_mods/deflate_l1.aln $(ALIEN_LIB)/image.aln \
                 $(ALIEN_LIB)/image_mods/image_ops.aln $(ALIEN_LIB)/image_mods/image_pnm.aln \
                 $(ALIEN_LIB)/json.aln $(ALIEN_LIB)/json_scan.aln \
                 $(ALIEN_LIB)/media_d4_buf.aln $(ALIEN_LIB)/media_exif_geom.aln \

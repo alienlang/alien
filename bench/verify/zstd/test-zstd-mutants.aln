@@ -154,7 +154,7 @@
 
 ;; Build the ZstdFseExtracted / ZstdFseHuffProof.lean MutantSuite configuration.
 (def- make-fse-suite ((ms (list vm/MutantSpec))) -> vm/MutantSuite
-  (vm/make-MutantSuite "zstd_fse" "4.36.0" "bench/verify/AlienPrelude.lean" "lib/zstd_huff.aln"
+  (vm/make-MutantSuite "zstd_fse" "4.36.0" "bench/verify/AlienPrelude.lean" "lib/compressors_mods/zstd_huff.aln"
     (list "result.aln" "compress_bytes.aln" "compress_output.aln" "compress_xxh.aln" "zstd_fse.aln")
     "bench/verify/zstd/zstd_roots.txt" "ZstdFseExtracted" ""
     "ZstdFseExtracted" "bench/verify/zstd/ZstdFseHuffProof.lean" ""
@@ -162,7 +162,7 @@
 
 ;; Build the ZstdFrameExtracted / ZstdSeqFrameProof.lean MutantSuite configuration.
 (def- make-frame-suite ((ms (list vm/MutantSpec))) -> vm/MutantSuite
-  (vm/make-MutantSuite "zstd_frame" "4.36.0" "bench/verify/AlienPrelude.lean" "lib/zstd.aln"
+  (vm/make-MutantSuite "zstd_frame" "4.36.0" "bench/verify/AlienPrelude.lean" "lib/compressors_mods/zstd.aln"
     (list "result.aln" "compress_bytes.aln" "compress_output.aln" "compress_xxh.aln"
           "zstd_fse.aln" "zstd_huff.aln" "zstd_seq.aln")
     "bench/verify/zstd/zstd_roots.txt" "ZstdFrameExtracted" ""

@@ -1,5 +1,5 @@
 ;;; tests/stdlib/checked/brotli_checked_test.aln -- Comprehensive RFC 7932 Brotli Checked Codec
-;;; & Real `lib/brotli.aln` Interop Test Suite (`--caps none --strict-types`).
+;;; & Real `lib/compressors_mods/brotli.aln` Interop Test Suite (`--caps none --strict-types`).
 ;;; Clean-room pattern inspired by anthropics/rattle
 ;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
 
@@ -348,7 +348,7 @@
                    (= (i64-vec-ref m 6) 37) (= (i64-vec-ref m 9) need)))
          (chk "enc untouched on -12" (all-eq-loop untouched 0 (- need 1) 170)))))
 
-;; Helper: verify brotli_checked encoder -> lib/brotli.aln decoder roundtrip for arbitrary payload.
+;; Helper: verify brotli_checked encoder -> lib/compressors_mods/brotli.aln decoder roundtrip for arbitrary payload.
 (def- check-interop-roundtrip ((d br/BrotliDict) (label str) (plain str)) -> bool
   (let* (((src !u8-vec) (str-to-u8 plain))
          (plen (len plain))
@@ -363,12 +363,12 @@
          (dec (br/brotli-decompress-limits d enc-str (+ plen 16) 65536)))
     (and (chk (cat label " checked valid")
               (and (= (i64-vec-ref m 0) 0) (= (i64-vec-ref m 6) plen) (= (i64-vec-ref m 9) elen)))
-         (chk (cat label " lib/brotli.aln exact roundtrip")
+         (chk (cat label " lib/compressors_mods/brotli.aln exact roundtrip")
               (match dec
                 ((br/BrotliOk out) (equal out plain))
                 (_ nil))))))
 
-;; Real bidirectional interop with lib/brotli.aln (both uncompressed and q=11 compressed!).
+;; Real bidirectional interop with lib/compressors_mods/brotli.aln (both uncompressed and q=11 compressed!).
 (def- test-real-brotli-interop () -> bool
   (match (br/brotli-dict-load)
     ((res/Err msg) (error (cat "FAIL: brotli-dict-load: " msg)))
@@ -409,7 +409,7 @@
           (chk "q=11 compressed limit-wbits-16 -> -3" (= r-w16 -3))
           (chk "q=11 compressed bomb cap 1739 -> -11" (= r-bomb -11))
           (chk "q=11 compressed truncated header -> -2" (= r-trunc -2))
-          (chk "q=11 compressed lib/brotli.aln exact decode"
+          (chk "q=11 compressed lib/compressors_mods/brotli.aln exact decode"
                (match dec
                  ((br/BrotliOk out) (equal out sample-plain))
                  (_ nil)))
@@ -475,7 +475,7 @@
                            (= (i64-vec-ref m-uc 7) 1)
                            (= (i64-vec-ref m-uc 8) -1)
                            (= (i64-vec-ref m-uc 9) -1)))
-                 (chk "2 uncomp blocks lib/brotli.aln -> hiyo"
+                 (chk "2 uncomp blocks lib/compressors_mods/brotli.aln -> hiyo"
                       (match dec2u
                         ((br/BrotliOk out) (equal out "hiyo"))
                         (_ nil)))
@@ -630,7 +630,7 @@
     (bc/brotli-encode-uncompressed-into dst0 wp src src-off n)))
 
 ;; Encode, validate under strict flags (incl. FORBID-TRAILING), check canaries and raw chunk bytes,
-;; and return ONLY the encoded string so enc can be GC'd before lib/brotli.aln decodes.
+;; and return ONLY the encoded string so enc can be GC'd before lib/compressors_mods/brotli.aln decodes.
 (def- encode-and-validate-multichunk ((label str) (src-off i64) (wp i64) (n i64)
                                       (exp-size i64) (hlen2 i64)) -> str
   (let* ((c1 16777216)
@@ -660,13 +660,13 @@
       (bytes-from-tvec enc wp exp-size)
       (error (cat "FAIL: " label " encode/validate")))))
 
-;; Encode, validate, and lib/brotli.aln roundtrip-verify a >16 MiB payload.
+;; Encode, validate, and lib/compressors_mods/brotli.aln roundtrip-verify a >16 MiB payload.
 (def- check-multichunk-roundtrip ((d br/BrotliDict) (label str) (src-off i64) (wp i64)
                                   (n i64) (exp-size i64) (hlen2 i64)) -> bool
   (let* ((c1 16777216)
          (enc-str (encode-and-validate-multichunk label src-off wp n exp-size hlen2))
          (dec (br/brotli-decompress-limits d enc-str (+ n 16) 65536)))
-    (chk (cat label " lib/brotli.aln decoded exact byte-for-byte across chunks")
+    (chk (cat label " lib/compressors_mods/brotli.aln decoded exact byte-for-byte across chunks")
          (match dec
            ((br/BrotliOk out) (verify-multichunk-str out c1 n))
            (_ nil)))))

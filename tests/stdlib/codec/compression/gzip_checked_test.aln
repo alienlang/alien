@@ -1,6 +1,6 @@
 ;;; tests/stdlib/codec/compression/gzip_checked_test.aln -- RFC 1952 Gzip + RFC 1950 Zlib Container Framing
 ;;; Anti-CVE Validator, CRC-32, Adler-32, Stored-DEFLATE Encoders, 61-bit Overflow,
-;;; Zero-Alloc Reuse & Bidirectional lib/deflate.aln Interop Test Suite
+;;; Zero-Alloc Reuse & Bidirectional lib/compressors_mods/deflate.aln Interop Test Suite
 ;;; (`--caps none --strict-types --fail-on-opt-fallback`).
 ;;; Clean-room checked-wire pattern inspired by anthropics/rattle
 ;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
@@ -17,7 +17,7 @@
 (def- u8-str ((s str)) -> u8-vec
   (str-to-u8-loop (u8-vec-make (len s) 0) s 0 (len s)))
 
-;; Extract `buf[off..off+n)` as a `str` for `lib/deflate.aln` interop.
+;; Extract `buf[off..off+n)` as a `str` for `lib/compressors_mods/deflate.aln` interop.
 (def- u8-slice-str ((buf &u8-vec) (off i64) (n i64)) -> str
   (bytes-from-tvec (copy-bytes (u8-vec-make n 0) 0 buf off 0 n) 0 n))
 
@@ -326,7 +326,7 @@
       (fx= zrc 12) (fx= zcm 8) (fx= zcinfo 7) (fx= zfdict 1)
       (fx= zhe 6) (fx= zadler 1) (fx= zdict 305419896))))
 
-;; Test 0xAA-filled encoder buffers with non-zero wp AND bidirectional lib/deflate.aln round-trip interop!
+;; Test 0xAA-filled encoder buffers with non-zero wp AND bidirectional lib/compressors_mods/deflate.aln round-trip interop!
 (def- test-encoders-and-deflate-interop () -> bool
   (let* ((empty (u8-str ""))
          (msg (u8-str "Hello RFC 1952 Gzip & RFC 1950 Zlib!"))
@@ -353,7 +353,7 @@
          (zl1-sz (gz/zlib-encode-stored-size 256))
          (zl1-buf (gz/zlib-encode-stored-into pat 0 256 (u8-vec-make (fx+ zl1-sz 12) 170) 6))
          (zl1-dec (z/zlib-decompress (u8-slice-str zl1-buf 6 zl1-sz)))
-         ;; 4. Reverse interop: lib/deflate.aln gzip-compress-opts & zlib-compress -> validated by gzip_checked!
+         ;; 4. Reverse interop: lib/compressors_mods/deflate.aln gzip-compress-opts & zlib-compress -> validated by gzip_checked!
          (raw-s (u8-slice-str pat 0 256))
          (extra-s (cat "AB" (cat (bytes-byte 2) (cat (bytes-byte 0) "hi"))))
          (opts (z/make-gzipopts "demo.dat" "checked codec interop" extra-s 1700000000 t))
@@ -381,12 +381,12 @@
       (fx= gm1-fnlen 11)
       (gz/zlib-valid? zl0-buf 6 (fx+ 6 zl0-sz) 0)
       (gz/zlib-valid? zl1-buf 6 (fx+ 6 zl1-sz) 0)
-      ;; Forward interop: lib/deflate.aln decompresses our encoded gzip & zlib bit-exact!
+      ;; Forward interop: lib/compressors_mods/deflate.aln decompresses our encoded gzip & zlib bit-exact!
       (res/ok-p gz0-dec) (equal (res/ok-val gz0-dec) "")
       (res/ok-p gz1-dec) (equal (res/ok-val gz1-dec) raw-s)
       (res/ok-p zl0-dec) (equal (res/ok-val zl0-dec) "")
       (res/ok-p zl1-dec) (equal (res/ok-val zl1-dec) raw-s)
-      ;; Reverse interop: our validators accept lib/deflate.aln gzip-compress-opts & zlib-compress!
+      ;; Reverse interop: our validators accept lib/compressors_mods/deflate.aln gzip-compress-opts & zlib-compress!
       (fx= (gz/gzip-meta-rc gm2) (u8-vec-len d-gz))
       (fx= (i64-vec-ref gm2 2) 1700000000)
       (fx= (i64-vec-ref gm2 8) 256)
@@ -461,7 +461,7 @@
          (zl-bad-adler (set-be32 (copy-bytes (u8-vec-make zl-tot 0) 0 zl-2blk 0 0 zl-tot) 21 0))
          (zl-2blk-trail (copy-bytes (u8-vec-make (fx+ zl-tot 3) 77) 0 zl-2blk 0 0 zl-tot)))
     (and
-      ;; Multi-block stored Gzip valid + lib/deflate.aln roundtrip
+      ;; Multi-block stored Gzip valid + lib/compressors_mods/deflate.aln roundtrip
       (fx= gm-rc gz-tot) (fx= gm-dlen 19) (fx= gm-crc 3421780262) (fx= gm-isize 9)
       (res/ok-p gz-2blk-dec) (equal (res/ok-val gz-2blk-dec) "123456789")
       ;; Multi-block stored Gzip fail-closed rejections
@@ -471,7 +471,7 @@
       (fx= (gz/gzip-validate-single gz-2blk-trail 0 (fx+ gz-tot 5) 1 64 64 1024 10) gz-tot)
       (fx= (gz/gzip-validate-single gz-bad-crc 0 gz-tot 0 64 64 1024 10) -8)
       (fx= (gz/gzip-validate-single gz-bad-isize 0 gz-tot 0 64 64 1024 10) -8)
-      ;; Multi-block stored Zlib valid + lib/deflate.aln roundtrip
+      ;; Multi-block stored Zlib valid + lib/compressors_mods/deflate.aln roundtrip
       (fx= zm-rc zl-tot) (fx= zm-dlen 19) (fx= zm-adler 300286872)
       (res/ok-p zl-2blk-dec) (equal (res/ok-val zl-2blk-dec) "Wikipedia")
       ;; Multi-block stored Zlib fail-closed rejections

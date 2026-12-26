@@ -2,8 +2,8 @@
 ;;; tools/scripts/gen-brotli-dict.aln -- Generate or drift-check RFC 7932 Brotli static dictionary and transforms
 ;;;
 ;;; Usage:
-;;;   ./tools/scripts/gen-brotli-dict.aln --from <dictionary.bin> [--out-dir lib] [--check]
-;;;   ./tools/scripts/gen-brotli-dict.aln --check [--out-dir lib]
+;;;   ./tools/scripts/gen-brotli-dict.aln --from <dictionary.bin> [--out-dir lib/compressors_mods] [--check]
+;;;   ./tools/scripts/gen-brotli-dict.aln --check [--out-dir lib/compressors_mods]
 
 (import result :as res)
 (import crypto :as c)
@@ -22,7 +22,7 @@
 ;; Pinned SHA-256 hex digest of the 648-byte canonical Appendix B transform serialization.
 (def- XFORM-SHA256-HEX () -> str "bad4fa410b721ce1a8f4de70ba0d97067587043795c5abc18047585792739442")
 
-;; Peak auxiliary-table + scratch entry ceiling (8 MiB of i64 entries) enforced by lib/brotli.aln.
+;; Peak auxiliary-table + scratch entry ceiling (8 MiB of i64 entries) enforced by lib/compressors_mods/brotli.aln.
 (def- BROTLI-MAX-AUX-ENTRIES () -> i64 1048576)
 
 ;; Exact RFC 7932 maximum peak auxiliary entries with 8-bit root tables across all legal meta-block alphabets.
@@ -116,7 +116,7 @@
            ((sb2 !strbuf) (emit-dict-chunk-lines b64 start-ln end-ln sb1)))
       (emit-dict-chunks b64 (fx+ idx 1) (strbuf-push-str! sb2 "    )))\n\n")))))
 
-;; Render complete deterministic source of lib/brotli_dict.aln from validated dictionary bytes.
+;; Render complete deterministic source of lib/compressors_mods/brotli_dict.aln from validated dictionary bytes.
 (def- render-brotli-dict ((raw str)) -> str
   (let* ((b64 (c/base64-encode raw))
          ((sb1 !strbuf)
@@ -182,7 +182,7 @@
            (ncol (if (fx>= (fx+ col 1) 8) 0 (fx+ col 1))))
       (fmt-str-rows xs (fx+ i 1) n ncol (strbuf-push-str! sb (cat sep (aln-str (at xs i))))))))
 
-;; Render the static header and tables of lib/brotli_xform.aln.
+;; Render the static header and tables of lib/compressors_mods/brotli_xform.aln.
 (def- render-xform-tables () -> str
   (let ((pool (ps-pool)) (ta (xform-triples-a)) (tb (xform-triples-b)))
     (cat ";;; lib/brotli_xform.aln -- Generated RFC 7932 Appendix B Brotli transforms and dictionary tables\n"
@@ -214,7 +214,7 @@
          "  ;; Packed (prefix-idx type suffix-idx) triples for transforms 61..120.\n  (def- triples-b () -> (vec i64)\n"
          "    #(" (fmt-int-rows tb 0 (len tb) 0 (strbuf-new 1024)) ")\n\n")))
 
-;; Render the transform functions and self-check of lib/brotli_xform.aln.
+;; Render the transform functions and self-check of lib/compressors_mods/brotli_xform.aln.
 (def- render-xform-funcs () -> str
   (cat "  ;; Read field k (0=prefix, 1=type, 2=suffix) of transform id.\n  (def- xform-field ((id i64) (k i64)) -> i64\n"
        "    (if (fx< id 61) (at (triples-a) (fx+ (fx* id 3) k)) (at (triples-b) (fx+ (fx* (fx- id 61) 3) k))))\n\n"
@@ -320,7 +320,7 @@
 ;; Standalone CLI entrypoint for gen-brotli-dict.aln.
 (def xa-cli-main () -> i64 (!io !fs-ro !fs !try)
   (let* ((specs (list (list "from" 'str nil nil "Path to raw 122,784-byte RFC 7932 dictionary.bin")
-                      (list "out-dir" 'str nil "lib" "Output directory for brotli_dict.aln and brotli_xform.aln")
+                      (list "out-dir" 'str nil "lib/compressors_mods" "Output directory for brotli_dict.aln and brotli_xform.aln")
                       (list "check" 'flag nil nil "Verify generated files match without rewriting")))
          (parsed (cli/parse-args (cdr (sys-argv)) specs)))
     (cond
@@ -333,7 +333,7 @@
        (progn (print-err "ERROR: RFC max aux peak exceeds BROTLI-MAX-AUX-ENTRIES") 1))
       (t
        (let* ((opts (cdr parsed))
-              (out-dir (get-or opts "out-dir" "lib"))
+              (out-dir (get-or opts "out-dir" "lib/compressors_mods"))
               (check-p (get opts "check"))
               (dict-path (sh/path-join out-dir "brotli_dict.aln"))
               (xform-path (sh/path-join out-dir "brotli_xform.aln"))

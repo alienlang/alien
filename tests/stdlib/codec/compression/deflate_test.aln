@@ -1,4 +1,4 @@
-;;; tests/stdlib/codec/compression/deflate_test.aln -- Pure regression suite for lib/deflate.aln (run with --caps none --strict-types)
+;;; tests/stdlib/codec/compression/deflate_test.aln -- Pure regression suite for lib/compressors_mods/deflate.aln (run with --caps none --strict-types)
 ;;;
 ;;; Covers CRC-32 and Adler-32 reference vectors, round trips at every level for raw DEFLATE, zlib and gzip over
 ;;; empty, 1-byte, all-256-byte, pseudo-random, repetitive, text and JSON inputs, Python-made stored, fixed and
@@ -2973,7 +2973,7 @@
       "OOM_GATE_OK neon_l1_trunc"
       "FAIL neon_l1_trunc")))
 
-;; Regression coverage for lib/deflate_inf.aln fused 11-bit long-match inflate kernel and -into! parity.
+;; Regression coverage for lib/compressors_mods/deflate_inf.aln fused 11-bit long-match inflate kernel and -into! parity.
 (def- t-fused-inf-regress ((tl Tally)) -> Tally
   (let* ((rec "{\"id\":1048576,\"user\":\"alien_codec_test\",\"payload\":\"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ\",\"tags\":[\"fast\",\"pure\",\"verified\"],\"score\":99.5}\n")
          (big-json (rep rec 1200))

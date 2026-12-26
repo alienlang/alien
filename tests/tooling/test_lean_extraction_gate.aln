@@ -1879,7 +1879,7 @@
                    (vec (replace-once z "ZstdFrameExtracted|" "ZstdFseExtracted|") suite "duplicate module" "duplicate module rejected")
                    (vec (replace-once z "ZstdFrameExtracted.lean" "ZstdFseExtracted.lean") suite "duplicate or unexpected output"
                         "duplicate destination rejected")
-                   (vec (replace-once z "lib/zstd.aln" "../zstd.aln") suite bad "traversing entry path rejected")
+                   (vec (replace-once z "lib/compressors_mods/zstd.aln" "../zstd.aln") suite bad "traversing entry path rejected")
                    (vec first suite "missing output" "--suite zstd rejects missing second row")
                    (vec first (list "--files" rel) "missing output" "--files rejects missing second Zstd row"))))
     (bad-data-checks root wt env path z zcases f2)))

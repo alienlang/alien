@@ -7,7 +7,7 @@ Wave 8 adds three opt-in pillars to AlienWeb (`lib/web/`) and AlienMVC (`lib/mvc
 
 1. **Pillar 1, Track C (Wave 8A): AlienLive**: server-rendered UI via keyed `SafeHtml` diff patches on private `lv:` `mvc.stream` SSE channels, with a `<= 4,096`-byte browser applier (`lib/web/alien_live.js`).
 2. **Pillar 2, Track D (Wave 8B): Turnkey SaaS Auth Flows & Admin Console**: WebAuthn FIDO2 Level 2 passkeys (`ES256`/`EdDSA`), SHA-256 TOTP MFA + recovery codes, OIDC Authorization Code + PKCE (`S256`), assurance-tracked session rotation and step-up, `defadmin` consoles.
-3. **Pillar 3, Track E (Wave 8C): Resilient Outbound Client & Brotli**: SSRF-pinned, circuit-breaking, budget-bounded `web.client`, pure RFC 7932 Brotli decoder (`lib/brotli*.aln`), O(1)-memory resumable DEFLATE streaming and verified offline sidecars.
+3. **Pillar 3, Track E (Wave 8C): Resilient Outbound Client & Brotli**: SSRF-pinned, circuit-breaking, budget-bounded `web.client`, pure RFC 7932 Brotli decoder (`lib/compressors_mods/brotli*.aln`), O(1)-memory resumable DEFLATE streaming and verified offline sidecars.
 
 Pure cores compile under `--caps none --strict-types` and `--target wasm32 --out-obj`; I/O and actors live in `--acr` shells; apps that do not opt in are unchanged.
 
@@ -27,7 +27,7 @@ Pure cores compile under `--caps none --strict-types` and `--target wasm32 --out
 - **1.1 For AlienLive (Track C):** unmodified `web.html` (`SafeHtml` / `SafeHtmlFragment`, `html-patch-attr-ok-p`), `mvc.types` (`StreamAction`, `StreamOp`, `stream-op-make`), `mvc.stream` (per-channel sequence, ring replay, SSE writer, revoke hooks), `mvc.app` (`MvcStreamCfg`, CSRF / `Origin` / `Sec-Fetch-Site` checks), `defcontroller` `:before`, `web.ratelimit_core/gcra-decide`.
 - **1.2 For Track D:** `webauth` (`base32-*`, `totp-verify-sha256`, `pct-encode`, `url-parse`, `url-resolve`), `crypto_safe` (`gcm-siv256-key`, `aes256-gcm-siv-seal`/`-open`), `crypto` (`ct-eq`, `base64url-nopad-*`, `sha256`, `hmac-sha256`, `hkdf-sha256`, `ed25519-*`), `x509_crypto` (`p256-verify`, `ecdsa-sig-decode-der`), `json/parse-unique`, `web.oidc`.
   - `mvc.model` (`RowPrecondition`, `repo-write-batch-sync`, `repo-bump-user-epoch!`, `repo-revoke-sid!`), `mvc.session`, `mvc.schema` (`:secret t`).
-- **1.3 For Track E:** `acr_http_pool` (`HttpPoolDial`, pinned dispatch, holder-down lease reclaim), `web.webhook_core` (`SsrfPolicy`, `webhook-validate-url`, `webhook-backoff-ms`), `web.otel` (`traceparent`), `web.tls_trust/load-ca-or-system`, `acr_net/acr-dns-resolve`, `lib/deflate.aln` (`crc32-update`, `adler32-update`, block writer), `web.static_bundle`.
+- **1.3 For Track E:** `acr_http_pool` (`HttpPoolDial`, pinned dispatch, holder-down lease reclaim), `web.webhook_core` (`SsrfPolicy`, `webhook-validate-url`, `webhook-backoff-ms`), `web.otel` (`traceparent`), `web.tls_trust/load-ca-or-system`, `acr_net/acr-dns-resolve`, `lib/compressors_mods/deflate.aln` (`crc32-update`, `adler32-update`, block writer), `web.static_bundle`.
 - **1.4 For the Proof and Test Harness:** `Makefile` (`verify-wave8` under `verify:`), `bench/verify/run_verify.aln` + `bench/verify/rv_pins.aln`, `tests/web/run_web_tests.aln`, `tests/mvc/run_mvc_tests.aln`, `./tools/scripts/check-test-hygiene.aln`; zero new `tools/size_ratchet.sexp` entries.
 
 ## 2. Scope, Non-Goals and Global Invariants
@@ -44,7 +44,7 @@ Pure cores compile under `--caps none --strict-types` and `--target wasm32 --out
   3. `lib/mvc/router.aln`: `:live` clause expanding to 4 routes under `:scope`.
   4. `lib/mvc/model.aln` + `lib/db/{store,btree}.aln` + `lib/mvc/repo_fast.aln`: `SubIndexRangeAfter` keyset read, `OpAssertNotExpired` Writer-clock expiry check.
   5. `lib/mvc/schema.aln`: `<n>-changeset-update-only`, `<n>-pk-auto-p`.
-  6. `lib/deflate.aln`: `deflate-compress-chunk` (`DeflateChunk`, 0..7 carried bits).
+  6. `lib/compressors_mods/deflate.aln`: `deflate-compress-chunk` (`DeflateChunk`, 0..7 carried bits).
   7. `lib/web/compress_req.aln`, `lib/web/compress_static.aln`, `lib/web/static_bundle.aln`: opt-in `br` decoding, verified `br` variants, manifest gzip sidecar variants.
   8. `lib/acr_http_{pool,client,parse}.aln`: `http-pool-request-pinned-ex` (absolute deadline, cumulative wire head cap, raw header list, typed `HttpPoolErr`).
   9. `lib/mvc/prod.aln`: `mvc-serve-prod-wrapped` for unified-host Track D/admin apps.
@@ -153,13 +153,13 @@ Verifies wasm32 builds of all 13 pure modules, the acyclic DAG, `web.compress` e
   - Retries only `GET`/`HEAD`/`OPTIONS`/`PUT`/`DELETE` on `PoolErrConnect` (plaintext HTTP only), `PoolErrReset`, `429`/`502`/`503`/`504`, one shared budget (`attempts <= 1 + max-redirects + max-retries`). Per-origin `Breaker` (`BrClosed`/`BrOpen`/`BrHalfOpen`) uses monotonic integer ms and generation-checked `Probe` records; child `web.otel` `traceparent` spans when supplied.
 - **6.2 Part E1 ACR Shell (`lib/web/client.aln`, `--acr`):** `acr_http_pool/http-pool-request-pinned-ex` enforces one absolute deadline, cumulative `1xx` + final head cap (`101` -> `PoolErrProtocol`), raw header order, typed `HttpPoolErr` (every `acr-tls-connect-opts` `nil` -> non-retried `PoolErrTlsOrConnect`).
   - Fixed topology (1 gate + `workers` actors + 1 `acr_http_pool`): pre-enqueue byte admission (`CgReserve`/`CgCancel` handoff), per-hop SSRF URL/DNS/CIDR re-validation dialing only the validated IPv4 literal, backoff timers in gate state, per-credential-scope pool partitions, operation-sequenced `CgAck` / pinned `CgAckRetire` for wedged workers, single-owner `client-stop`.
-- **6.3 Part E2 Pure RFC 7932 Brotli Decoder (`lib/brotli.aln`, `lib/brotli_huff.aln`, `lib/brotli_dict.aln`, `lib/brotli_xform.aln`):** pure wasm32 modules; `brotli_dict` (Appendix A) and `brotli_xform` (Appendix B) are generated and SHA-256 self-checked by `tools/scripts/gen-brotli-dict.aln --check`.
+- **6.3 Part E2 Pure RFC 7932 Brotli Decoder (`lib/compressors_mods/brotli.aln`, `lib/compressors_mods/brotli_huff.aln`, `lib/compressors_mods/brotli_dict.aln`, `lib/compressors_mods/brotli_xform.aln`):** pure wasm32 modules; `brotli_dict` (Appendix A) and `brotli_xform` (Appendix B) are generated and SHA-256 self-checked by `tools/scripts/gen-brotli-dict.aln --check`.
   - Full conformance: `WBITS` 10..24 (large-window extension -> `BrotliUnsupported`), meta-block headers, simple/complex prefix codes, block switching, context maps + IMTF, stream-wide distance ring, static dictionary + 121 transforms, zero padding, trailing-byte rejection.
   - Safety (mirrors Wave 7 Section 3.6): `max-out` (`<= 64 MiB`), `max-window` (`<= 16 MiB`), `max-empty` (`<= 64`), input `<= 2^30`, pre-charged work budget `8 * len(s) + 4 * max-out + 65536`, auxiliary table cap `1,048,576` entries / 8 MiB checked before every allocation, one linearly threaded `!strbuf` outside `with-arena`.
 - **6.4 Wiring Verified `br`:** `web.compress_static/static-bundle-add-precompressed-br` round-trip verifies `.br` against identity bytes with `brotli-decompress-limits` and registers byte-hashed strong tags (unverified legacy `.br` deprecated); `web.compress_req` adds opt-in `CodingBr` to `ReqDecodeCfg.allow` (default unchanged); `web.compress` never imports `brotli`.
 - **6.5 Part E2 Bounded-Chunk Streaming Compression:**
   - `deflate-compress-chunk` + `web.compress_stream`: affine `!record` `CStream` (`cstream-new`, `cstream-push!` up to `65,535` B with 0..7 carried bits and per-chunk stored fallback, `cstream-finish!`), RFC 9112 `http-chunk-frame`, `compress-stream-decide` (`CompressPublic` + BREACH floor).
-  - `lib/inflate_stream.aln`: resumable affine `InflateStream` (`<= 800` LOC), 32 KiB window, output/work/empty-block budgets.
+  - `lib/compressors_mods/inflate_stream.aln`: resumable affine `InflateStream` (`<= 800` LOC), 32 KiB window, output/work/empty-block budgets.
   - `lib/web/compress_stream_io.aln` (`!fs`): offline `.gz` sidecars (temp write + `fdatasync` + rename, E4 digest); `compress-stream-register-sidecar` admits at boot (operator `SidecarPolicy` public prefixes, no symlinks, O(1)-memory streaming inflate whose output must match the identity file byte-for-byte, plus CRC32/ISIZE/E4 digest check) into `web.static_bundle/static-bundle-add-manifest-variant` (keeping bundle policy headers and weak variant ETags).
 
 ## 7. Threat Model
@@ -187,7 +187,7 @@ Verifies wasm32 builds of all 13 pure modules, the acyclic DAG, `web.compress` e
 - **9.1 File Map and Budgets:** every new/modified `lib/**/*.aln` file stays `<= 2,000` LOC (0 ratchet entries).
   - Track C: `lib/mvc/{live_core,live_diff,stream_live,live_registry,live}.aln`, `lib/mvc/stream.aln` (`<= 1,200`), `lib/mvc/types.aln`, `lib/mvc/router.aln`, `lib/web/alien_live.js` (`<= 4,096` B).
   - Track D: `lib/mvc/{auth_cbor,auth_core,auth_mfa_core,auth_oidc,auth_flows,admin_core,admin}.aln`, `lib/mvc/{model,repo_fast,schema,prod}.aln`, `lib/db/{store,btree}.aln`, `lib/web/alien_passkey.js` (`<= 2,048` B).
-  - Track E: `lib/web/{client_core,client,compress_stream,compress_stream_io}.aln`, `lib/{brotli,brotli_huff,brotli_dict,brotli_xform,inflate_stream}.aln`, `lib/deflate.aln`, `lib/web/{compress_req,compress_static,static_bundle}.aln`, `lib/acr_http_{pool,client,parse}.aln`, `tools/scripts/gen-brotli-dict.aln`.
+  - Track E: `lib/web/{client_core,client,compress_stream,compress_stream_io}.aln`, `lib/compressors_mods/{brotli,brotli_huff,brotli_dict,brotli_xform,inflate_stream}.aln`, `lib/compressors_mods/deflate.aln`, `lib/web/{compress_req,compress_static,static_bundle}.aln`, `lib/acr_http_{pool,client,parse}.aln`, `tools/scripts/gen-brotli-dict.aln`.
   - Verification: `bench/verify/web/AlienWebWave8Safety.{lean,pins}`, `tests/web/w8_vectors.sexp`, `tools/scripts/gen-w8-vectors.aln`, `bench/verify/{rv_pins,run_verify}.aln`.
 - **9.2 Phases:** W8.0 static gates, `BootCell` / live-ns spike (`S-8`), `http-pool-request-pinned-ex` spike (`S-5`), `verify-wave8` harness; W8.1 (Track C) AlienLive + `W8-M1`; W8.2 (Track E) `web.client`, Brotli, streaming + `W8-M4`/`W8-M5`; W8.3 (Track D part 1) passkeys, TOTP/recovery, OIDC, rotation + `W8-M2`; W8.4 (Track D part 2) `defadmin`, `SubIndexRangeAfter` + `W8-M3`; W8.5 `make verify-wave8`, `make test-web`, `make test-mvc`, hostile fuzzing, doc sync.
 

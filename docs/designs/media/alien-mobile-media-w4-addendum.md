@@ -1,14 +1,14 @@
 # Alien Mobile Media: Wave 4A Addendum (Shared `deflate` Flat-Path Inflate & Checksum Speedup)
 
 - **Status:** Approved v1 (unanimous 3/3 design review; AlienBrowser 5-profile Wasm32 size/soak and 17-gate V12 suite enforced before landing).
-- **Parent design:** [`docs/designs/media/alien-mobile-media-design.md`](alien-mobile-media-design.md) (Sections 4.3, 6.4, 7.2, 9.3, 9.5, 10.2 W4, 11, 13). **Target module:** [`lib/deflate.aln`](../../../lib/deflate.aln) (`--caps none --strict-types`).
-- **Direct downstream importers (`lib/`):** `lib/image_mods/png_zlib.aln`, `lib/image_mods/png_enc.aln`, `lib/inflate_stream.aln`, `lib/compress/archive.aln`, `lib/binfmt.aln`, `lib/browser/{aml_bin,aml_bin_enc,decode,net,net_live,storage}.aln`, `lib/dw/format.aln`, `lib/git/git_{obj,pack}.aln`, `lib/http/http2_frame.aln`, `lib/data/parquet_pages.aln`, `lib/document_mods/pdf_filter.aln`, `lib/web/{aln_rpc,compress_core,compress_req,compress_static,compress_stream,compress_stream_io,mw}.aln`, `lib/compress/xz_wire.aln`
+- **Parent design:** [`docs/designs/media/alien-mobile-media-design.md`](alien-mobile-media-design.md) (Sections 4.3, 6.4, 7.2, 9.3, 9.5, 10.2 W4, 11, 13). **Target module:** [`lib/compressors_mods/deflate.aln`](../../../lib/compressors_mods/deflate.aln) (`--caps none --strict-types`).
+- **Direct downstream importers (`lib/`):** `lib/image_mods/png_zlib.aln`, `lib/image_mods/png_enc.aln`, `lib/compressors_mods/inflate_stream.aln`, `lib/compress/archive.aln`, `lib/binfmt.aln`, `lib/browser/{aml_bin,aml_bin_enc,decode,net,net_live,storage}.aln`, `lib/dw/format.aln`, `lib/git/git_{obj,pack}.aln`, `lib/http/http2_frame.aln`, `lib/data/parquet_pages.aln`, `lib/document_mods/pdf_filter.aln`, `lib/web/{aln_rpc,compress_core,compress_req,compress_static,compress_stream,compress_stream_io,mw}.aln`, `lib/compress/xz_wire.aln`
 
 ## 1. Motivation, Scope Split, and Baseline Measurements
 
 ### 1.1 Split of Parent Wave 4 into Wave 4A and Wave 4B
 
-- Parent W4 (Sections 4.3, 6.4, 10.2) targets PNG goal **G1** (beat libpng on every scored PNG workload) with shared `deflate` work, including a resumable streaming interface. Split so all 22+ `lib/deflate.aln` consumers get zero-API-change wins first:
+- Parent W4 (Sections 4.3, 6.4, 10.2) targets PNG goal **G1** (beat libpng on every scored PNG workload) with shared `deflate` work, including a resumable streaming interface. Split so all 22+ `lib/compressors_mods/deflate.aln` consumers get zero-API-change wins first:
   - **Wave 4A (this addendum):** zero-API-change flat-path inflate and R2/R3 hardware checksums, authorized for Mobile Media, gated on AlienBrowser maintainer co-sign plus unanimous 3-way adversarial review.
   - **Wave 4B (deferred future addendum):** incremental/resumable streaming inflate cursor with a separate 32 KiB sliding history per parent Section 4.3 (keeps the `>= 10%` 12 MP adoption threshold, final Adler-32 validation before success, zero regressions on smaller images).
 - G1 and its honest fallback rule (parent Sections 10.2 W4, 11) are unchanged: any PNG gap vs libpng left after 4A is reported with measured numbers and forwarded to compiler/runtime owners or Wave 4B.
@@ -16,12 +16,12 @@
 ### 1.2 Baseline Breakdown on `main` (`7e0966eee`)
 
 - [`lib/image_mods/png_zlib.aln`](../../../lib/image_mods/png_zlib.aln#L573) calls `deflate/zlib-decompress-limit` when **both** combined IDAT and expected scanlines are `<= 64 MiB`. Per `bench/media/alien_arm.aln png-stages` / `dec-png` (CPU 4, `-O2`), `inflate` is **32.9% to 64.6%** of whole-PNG decode, and Alien trails libpng 1.00x-1.70x (`photo1080_rgb8.png` 1.26x, `photo12mp_rgb8.png` 1.31x, `ui840_pal8.png` 1.70x).
-- Bottlenecks in `lib/deflate.aln`:
+- Bottlenecks in `lib/compressors_mods/deflate.aln`:
   - Pure-Alien `adler-loop4` (14.7x slower than the R3 `adler32-update` builtin) and slicing-by-4 `crc32-update` (8 KiB dynamic table per gzip stream, plus an `(import archive_crc :as crc)` 8 KiB static table used once in `gz-wrap`).
   - 4 KiB initial `strbuf` hint in `zlib-decompress-limit` (via `zlib-decompress-at-limit`, `init-cap = 4096`) and `gzip-decompress-limit`: 11 to 14 doublings on megapixel PNGs.
   - Recursive `rev-bits` in `hb-widths`, `hb-fast`, `hc-assign`; `hb-build` scans `roots` even when `mx <= fb`.
   - 11..15-bit litlen (`e0 < 0`) and 10..15-bit distance (`de < 0`) codes exit `inf-codes` -> `exit-inf-slow` -> `inf-codes-slow` -> `enter-inf-codes` despite `>= 49` clean unread bits.
-- **Strict Wave 4A implementation scope:** edits `lib/deflate.aln` only (plus tests, benchmark harness/artifacts, docs); zero edits to `src/`, `lib/browser/`, `lib/touch/`, `lib/image_mods/png*.aln`, or crypto files; zero new `lib/` modules.
+- **Strict Wave 4A implementation scope:** edits `lib/compressors_mods/deflate.aln` only (plus tests, benchmark harness/artifacts, docs); zero edits to `src/`, `lib/browser/`, `lib/touch/`, `lib/image_mods/png*.aln`, or crypto files; zero new `lib/` modules.
 
 ## 2. Public API, Compatibility, Memory Semantics, and Sandbox Contract
 
@@ -35,7 +35,7 @@
   - Approved trade-off: mode-2 fuel/allocation may rise or fall vs the 4 KiB path; strict tiny-budget callers on untrusted streams pass a tight `max-out` or use `zlib-decompress-budget` / `gzip-decompress-single`. Differential test in Section 5.1.
 - **Non-goals:** changing encoder algorithms or bitstreams (`hc-assign` adopts `rev15`, `gz-wrap` adopts R2 `crc32`, byte-identical output gated); new `src/` intrinsics, `lib/` modules, or public `deflate` exports.
 
-## 3. Detailed Design Changes in `lib/deflate.aln`
+## 3. Detailed Design Changes in `lib/compressors_mods/deflate.aln`
 
 ### 3.1 W4-A: Hardware-Accelerated Checksums (R2 `crc32-ieee-str` and R3 `adler32-update`)
 
@@ -72,20 +72,20 @@
 
 ## 4. Browser Coordination and 5-Profile Wasm32 Size Gate
 
-- `lib/browser/{aml_bin,aml_bin_enc,decode,net,net_live,storage}.aln` import `lib/deflate.aln`; `tests/browser/run_browser_tests.aln` Gate 6 runs **five** zero-import Wasm32 profiles (deltas vs same-toolchain pre-Wave-4A baseline, zero host imports):
+- `lib/browser/{aml_bin,aml_bin_enc,decode,net,net_live,storage}.aln` import `lib/compressors_mods/deflate.aln`; `tests/browser/run_browser_tests.aln` Gate 6 runs **five** zero-import Wasm32 profiles (deltas vs same-toolchain pre-Wave-4A baseline, zero host imports):
   - **Core (`examples/alien_browser/browser_wasm_core.aln` -> `ab_core.wasm`, `strip_wasm.aln`):** baseline `538,051 B` on `7e0966eee`; `< 614,400 B` (600 KiB), `0 B` delta.
   - **Slim (`examples/alien_browser/browser_wasm_slim.aln` -> `ab_slim.wasm`, `strip_wasm.aln`):** baseline `1,081,879 B`; `< 1,258,291 B` (1.2 MiB), `<= +2,048 B` (target `0 B` or shrinkage).
   - **Split Web (`examples/alien_browser/browser_wasm_web.aln` -> `ab_web.wasm`, `--wasm-strip`):** `<= 3,600,000 B`, `<= +2,048 B`. **Split Media (`examples/alien_browser/browser_wasm_media.aln` -> `ab_media.wasm`, `--wasm-strip`):** `<= 2,400,000 B`, `<= +2,048 B`.
   - **Full (`examples/alien_browser/browser_wasm.aln` -> `ab.wasm`, `strip_wasm.aln`):** baseline `5,659,412 B`; adds `< 6,000,000 B` ceiling and `<= +2,048 B` (targeting shrinkage), 43/43 exports, 15-reload + 20-scroll soak (`peakMem < 96 MiB`, `memEnd <= mem3 + 4 MiB`).
 - **Enforcement rules:** Before/After builds MUST use the same `build/alien` and pinned strip commands, recording exact deltas; live Node Gate 6 is mandatory (a `[SKIP]` is **not** merge evidence).
 - **Browser Gate 17 exception:** `examples/touch/touch_cli.aln build ... --target ambc --release --aot-only --a11y-strict` fails identically on pre-4A `origin/main` (`e6be97f40`; AlienTouch Wave 19D `0ff435836` guard, outside Mobile Media) and is a recorded exception; Gates 1-16 and Gate 17 `test_browser_anet5_mock.aln`, `touch_cli.aln --target aot-c11 --aot-only --a11y-strict`, `touch_browser_demo.aln` pass.
-- **Co-sign requirement:** the AlienBrowser maintainer co-signs before Wave 4A edits `lib/deflate.aln`.
+- **Co-sign requirement:** the AlienBrowser maintainer co-signs before Wave 4A edits `lib/compressors_mods/deflate.aln`.
 
 ## 5. Verification Plan and Acceptance Gates
 
 ### 5.1 Correctness, Security, Allocation, Sandbox, and Downstream Matrix
 
-- **Deflate family suite (`./tests/run_pkg_test.aln deflate`):** `--caps none --strict-types` check, `-O1`/`-O2`, real-file ratios (`lib/deflate.aln`, `bench/ml/results.json`, `docs/language-guide.md`), `tests/stdlib/codec/compression/deflate_bomb_time.aln` (`BOMB_OK`, `< 5 ms`), AArch64 via `qemu-aarch64` (`--target aarch64-linux -O2`).
+- **Deflate family suite (`./tests/run_pkg_test.aln deflate`):** `--caps none --strict-types` check, `-O1`/`-O2`, real-file ratios (`lib/compressors_mods/deflate.aln`, `bench/ml/results.json`, `docs/language-guide.md`), `tests/stdlib/codec/compression/deflate_bomb_time.aln` (`BOMB_OK`, `< 5 ms`), AArch64 via `qemu-aarch64` (`--target aarch64-linux -O2`).
   - Without `qemu-aarch64`, mandatory native substitute (exit 0 each): `./build/alien -O2 --target aarch64-linux --lib-dir lib --file <test> --bin /tmp/<x>_a64 && /tmp/<x>_a64 --call <entry>` for `tests/stdlib/codec/compression/deflate_test.aln` (`deflate`, `main`, plus `--caps none --strict-types`, `ALL_TESTS_PASSED`), `tests/stdlib/codec/compression/deflate_bomb_time.aln` (`bomb`, `main`, `BOMB_OK`), `tests/media/golden_test.aln` (`golden`, `main`, `MEDIA_GOLDEN_OK`).
   - And `tests/media/png_mutants_test.aln` (`pngm`, `main-full`, `MEDIA_PNG_MUTANTS_OK`, 100,000 cases, transcript matching BOTH same-revision x86-64 `-O2` full tier AND the pre-4A digest).
   - This replaces only skipped `qemu-aarch64` cells; missing both blocks merge unless the Alien maintainer waives it in the merge review log.
@@ -101,7 +101,7 @@
 - **Mobile Media gates:** `make test-media` (`MEDIA_TESTS_OK`, 0 skips); `MEDIA_TIER=full make test-media` + identical `transcript`, `set`, `outcomes` SHA-256 on `png_mutants_test` (2,000 fast and 100,000 full x `-O2` and `GC64K`) vs pre-4A `main`; `ALIEN_MEDIA_DEPS_DIR=<deps> ./bench/media/run.aln --oracles --prebuilt-only <scratch-dir>` (`MEDIA_ORACLES_OK`, zero skips/unlisted divergences/ASan/UBSan); `make verify-media` (40 public Lean theorems, 0 drift).
 - **Browser and downstream suites:** `./build/alien-run tests/browser/run_browser_tests.aln` (17 V12 gates, 731/731 security, 66/66 corpus, live Gate 6 on 5 profiles); `./tests/run_pkg_test.aln png image archive git parquet pdf binfmt http2 bzip2xz dw` (`png_enc`, `archive`, `git.git_obj`/`git.git_pack`, `data/parquet_pages`, `pdf_filter`, `binfmt`, `http/http2_frame`, `xz_wire`, `dw/format`).
   - `./build/alien -O2 --lib-dir lib --file tests/stdlib/codec/compression/compression_r54_regress_test.aln --run main`, `tests/web/pure/w7_compress_req_pure_test.aln`, `tests/web/pure/w8_compress_stream_pure_test.aln`, `tests/web/pure/w7_static_conformance_test.aln`, `tests/web/pure/pure_web_test.aln`, `tests/web/fuzz/fuzz_w7_hostile_test.aln`, `tests/web/fuzz/fuzz_w8_hostile_test.aln`, `tests/stdlib/formats/pdf_r70_regress_test.aln`.
-- **Repository hygiene:** `./build/alien-test --only 0`, `make check-test-hygiene`, `./build/alien-fmt --check lib/deflate.aln tests/stdlib/codec/compression/deflate_test.aln tests/media/wasm_parity_test.aln bench/media/w4_deflate_bench.aln`, `./tools/scripts/sync-doc-links.aln --check`, `./bench/media/gen_charts.aln --check`, `IP_HITS=0`, `EXPANDED_IP_HITS=0`.
+- **Repository hygiene:** `./build/alien-test --only 0`, `make check-test-hygiene`, `./build/alien-fmt --check lib/compressors_mods/deflate.aln tests/stdlib/codec/compression/deflate_test.aln tests/media/wasm_parity_test.aln bench/media/w4_deflate_bench.aln`, `./tools/scripts/sync-doc-links.aln --check`, `./bench/media/gen_charts.aln --check`, `IP_HITS=0`, `EXPANDED_IP_HITS=0`.
 
 ### 5.2 Reproducible Performance Gate
 
@@ -116,5 +116,5 @@
 
 ## 6. Size Caps and File Inventory
 
-- `lib/deflate.aln`: 1,689 -> ~1,630 LOC (2,000-LOC cap, every top-level definition `<= 150` LOC, zero waivers). Also touched: `tests/stdlib/codec/compression/deflate_test.aln`, `tests/media/wasm_parity_test.aln`, `bench/media/w4_deflate_bench.aln` (in `tools/xa_run_tests_lib.aln`), `bench/media/results.json`, `docs/assets/bench/media/*.svg`, `docs/benchmarks.md`, `docs/designs/media/alien-mobile-media-design.md` (W4A/W4B split note, anchor sync).
+- `lib/compressors_mods/deflate.aln`: 1,689 -> ~1,630 LOC (2,000-LOC cap, every top-level definition `<= 150` LOC, zero waivers). Also touched: `tests/stdlib/codec/compression/deflate_test.aln`, `tests/media/wasm_parity_test.aln`, `bench/media/w4_deflate_bench.aln` (in `tools/xa_run_tests_lib.aln`), `bench/media/results.json`, `docs/assets/bench/media/*.svg`, `docs/benchmarks.md`, `docs/designs/media/alien-mobile-media-design.md` (W4A/W4B split note, anchor sync).
 - Zero new `lib/` modules, zero `src/` edits, zero `lib/browser/` edits, zero crypto edits.

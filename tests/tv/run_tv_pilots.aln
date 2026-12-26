@@ -6,7 +6,7 @@
 ;;;              plus partial-root `--verify-compile-fn`!
 ;;;   - Group 2: `lib/crypto_aes_ct.aln` (`aes-ct-sub-word`, 113-gate Boyar-Peralta S-box) across
 ;;;              ALL 3 targets (x86-64, AArch64, Wasm32 `--lib`)!
-;;;   - Group 3: `lib/zstd_fse.aln` (`fse-symbol`, `fse-width`, `fse-base`, `decorate-entry`) across
+;;;   - Group 3: `lib/compressors_mods/zstd_fse.aln` (`fse-symbol`, `fse-width`, `fse-base`, `decorate-entry`) across
 ;;;              x86-64, AArch64, Wasm32 `--lib`!
 ;;;   - Group 4: Standalone kernels K1 (self-TCO loop), K2 (Horner poly + bitpack + inlined helper),
 ;;;              K3 (framed recursion + multi-branch state kernel), K4 (Wasm32 export/mode matrix),
@@ -146,7 +146,7 @@
           "(export-c \"aes_sub\" aes_sub ((w i64)) -> i64)\n"
           (list "--verify-compile-fn" "aes_sub") t "i.exports.aes_sub(305419896n)" "3373838780")
 
-        ;; Pilot Group 3: REAL `lib/zstd_fse.aln` Tier A (`fse-symbol`, `fse-width`, `fse-base`)
+        ;; Pilot Group 3: REAL `lib/compressors_mods/zstd_fse.aln` Tier A (`fse-symbol`, `fse-width`, `fse-base`)
         ;; across ALL 3 targets (x86-64 + AArch64 + Wasm32 `--lib`) + `--verify-compile-fn`!
         (certify-3-targets-opts root td lean qemu node "g3_zstd_fse_all3"
           (cat "(import zstd_fse :as fse)\n"
