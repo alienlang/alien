@@ -1,0 +1,109 @@
+;;; lib/toml_line.aln -- Line, key and key-path helpers for the toml document parser
+;;;
+;;; Internal leaf sub-module imported by `toml`. Holds the pure helpers that never touch a `TomlVal`: whitespace and
+;;; bare-key scans, `=` and end-of-line handling, look-ahead tests, the key Bloom bit and shared key-path prefixes.
+
+(module toml_line
+  (export l-term? l-skip-ws l-scan-bare l-scan-dec looks-like-date? looks-like-time?
+          triple-quote? key-bloom-bit skip-eq-val parse-key-tail next-line fast-skip-blanks
+          skip-k-simple-lines fast-aot-candidate-at? path-lcp path-drop same-span?)
+
+  (import toml_lex :as lx)
+
+  ;; Returns t when b can legally terminate an unquoted TOML scalar value (common delimiters checked first).
+  (def- l-term? ((b i64)) -> bool
+    (or (fx= b 10) (fx= b 44) (fx= b 32) (fx= b 93) (fx= b 125) (fx= b 9) (fx= b 13) (fx= b 35)))
+  ;; Skips TOML horizontal whitespace (space and tab) starting at i without code-size inlining bloat.
+  (def- l-skip-ws ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (let ((b (byte s i))) (or (fx= b 32) (fx= b 9)))) (l-skip-ws s (fx+ i 1) n) i))
+  ;; Scans contiguous bare-key bytes [A-Za-z0-9_-] via the 1-byte LUT lut (cheaper than SWAR on short alphanumeric keys).
+  (def- l-scan-bare ((s str) (i i64) (n i64) (lut str)) -> i64
+    (if (and (fx< i n) (not (fx= (byte lut (byte s i)) 0))) (l-scan-bare s (fx+ i 1) n lut) i))
+  ;; Local single-pass 2-digit-unrolled decimal integer scanner after the first digit (1..17 digits fit in a fixnum).
+  (def- l-scan-dec ((s str) (i i64) (n i64) (acc i64) (digits i64) (prev-us bool)) -> (values i64 i64 str)
+    (if (fx>= i n)
+      (if prev-us (values 0 0 "toml: trailing underscore in number") (values i (if (fx<= digits 17) acc -1) ""))
+      (let* ((b (byte s i)) (d (fx- b 48)))
+        (cond
+          ((and (fx>= d 0) (fx<= d 9))
+           (if (and (fx< (fx+ i 1) n) (fx< digits 16))
+             (let ((d1 (fx- (byte s (fx+ i 1)) 48)))
+               (if (and (fx>= d1 0) (fx<= d1 9))
+                 (l-scan-dec s (fx+ i 2) n (fx+ (fx* acc 100) (fx+ (fx* d 10) d1)) (fx+ digits 2) nil)
+                 (l-scan-dec s (fx+ i 1) n (fx+ (fx* acc 10) d) (fx+ digits 1) nil)))
+             (l-scan-dec s (fx+ i 1) n (if (fx< digits 17) (fx+ (fx* acc 10) d) 0) (fx+ digits 1) nil)))
+          ((fx= b 95)
+           (if prev-us (values 0 0 "toml: invalid underscore placement in number")
+             (l-scan-dec s (fx+ i 1) n acc digits t)))
+          (t (if prev-us (values 0 0 "toml: trailing underscore in number") (values i (if (fx<= digits 17) acc -1) "")))))))
+  ;; Returns t when s[i..] looks like YYYY-... (4 digits followed by '-', 1-load carry-free 4B SWAR check).
+  (def- looks-like-date? ((s str) (i i64) (n i64)) -> bool
+    (and (fx<= 5 (fx- n i)) (fx= (byte s (fx+ i 4)) 45)
+         (let* ((w (bytes-u32-at s i)) (lo (fxand w 2139062143)))
+           (fx= (fxand (fxor (fxor w (fx+ lo 1179010630)) (fxxor (fx+ lo 1347440720) -1)) 2155905152) 0))))
+  ;; Returns t when s[i..] looks like HH:... (2 digits followed by ':').
+  (def- looks-like-time? ((s str) (i i64) (n i64)) -> bool
+    (and (fx<= 3 (fx- n i)) (fx= (byte s (fx+ i 2)) 58)
+         (let ((b0 (byte s i)) (b1 (byte s (fx+ i 1))))
+           (and (fx>= b0 48) (fx<= b0 57) (fx>= b1 48) (fx<= b1 57)))))
+  ;; Returns t when s[i..i+3) is three quote bytes q, opening a multi-line string.
+  (def- triple-quote? ((s str) (i i64) (n i64) (q i64)) -> bool
+    (and (fx<= 3 (fx- n i)) (fx= (byte s (fx+ i 1)) q) (fx= (byte s (fx+ i 2)) q)))
+  ;; Computes a 56-bit Bloom fingerprint bit (0..55, zero idiv) for key k (length kl, first byte kb0) for O(1) small-table uniqueness.
+  (def- key-bloom-bit ((k str) (kl i64) (kb0 i64)) -> i64
+    (let ((b (fxand (fxxor (fxshl kl 3) (fx+ kb0 (if (fx> kl 1) (fxshl (byte k (fx- kl 1)) 1) 0))) 63)))
+      (fxshl 1 (if (fx>= b 56) (fx- b 56) b))))
+  ;; Skips horizontal whitespace around '=' starting at p1: returns value offset >= 0 on '=', else -(p2 + 1).
+  (def- skip-eq-val ((s str) (p1 i64) (n i64)) -> i64
+    (let ((w (if (fx<= 4 (fx- n p1)) (bytes-u32-at s p1) 0)))
+      (cond
+        ((and (fx= (fxand w 16777215) 2112800) (fx> (fxshr w 24) 32)) (fx+ p1 3))
+        ((and (fx< (fx+ p1 1) n) (fx= (byte s p1) 61) (fx> (byte s (fx+ p1 1)) 32)) (fx+ p1 1))
+        (t (let ((p2 (l-skip-ws s p1 n)))
+             (if (and (fx< p2 n) (fx= (byte s p2) 61)) (l-skip-ws s (fx+ p2 1) n) (fx- 0 (fx+ p2 1))))))))
+  ;; Parses dotted key continuation after the first key segment k1 and '.' at dot-pos.
+  (def- parse-key-tail ((s str) (dot-pos i64) (n i64) (depth-lim i64) (k1 str) (no-del? bool)) -> (values bool (list str) str i64)
+    (if (fx< depth-lim 2) (values nil nil "toml: key path exceeds max-depth limit" 0)
+      (bind (ok rest err end) (lx/parse-key s (l-skip-ws s (fx+ dot-pos 1) n) n (fx- depth-lim 1) no-del?)
+        (if (not ok) (values nil nil err 0) (values t (cons k1 rest) "" end)))))
+  ;; Finishes the line at p after optional whitespace and a comment, returning the next line start, or -1 on error.
+  (def- next-line ((s str) (p i64) (n i64) (md i64)) -> i64
+    (let ((b (if (fx< p n) (byte s p) 0)))
+      (cond
+        ((fx= b 10) (fx+ p 1))
+        ((and (fx= b 35) (not (fx= (fxand md 4096) 0))) (let ((nl (lx/find-byte-swar s p n 10))) (if (fx< nl 0) n (fx+ nl 1))))
+        (t (bind (q err) (lx/expect-eol s p n) (if (fx> (len err) 0) -1 q))))))
+  ;; Helper skipping blank and `#`-comment lines inside clean-lf? input using 16B SWAR '\n' finder.
+  (def- fast-skip-blanks ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n) n
+      (let ((b (byte s i)))
+        (cond
+          ((fx= b 10) (fast-skip-blanks s (fx+ i 1) n))
+          ((fx= b 35)
+           (let ((nl (lx/find-byte-swar s i n 10))) (if (fx< nl 0) n (fast-skip-blanks s (fx+ nl 1) n))))
+          ((or (fx= b 32) (fx= b 9)) (fast-skip-blanks s (l-skip-ws s (fx+ i 1) n) n))
+          (t i)))))
+  ;; Advances p past k clean LF lines in s[p..n), returning -1 on EOF or multiline quotes (""" / ''').
+  (def- skip-k-simple-lines ((s str) (p i64) (n i64) (k i64)) -> i64
+    (if (fx<= k 0) p
+      (let ((nl (lx/find-byte-swar s p n 10)))
+        (if (or (fx< nl 0) (and (fx>= (fx- nl p) 3) (or (string-eq-at s (fx- nl 3) "\"\"\"") (string-eq-at s (fx- nl 3) "'''"))))
+          -1 (skip-k-simple-lines s (fx+ nl 1) n (fx- k 1))))))
+  ;; Bounded scan for '[[' AOT headers in [i, lim) so non-AOT docs skip speculative 20 KiB fast-toml-loop allocations.
+  (def- fast-aot-candidate-at? ((s str) (i i64) (lim i64) (n i64)) -> bool
+    (let ((p (bytes-find-byte-in s i lim 91)))
+      (cond ((or (fx< p 0) (fx>= (fx+ p 1) n)) nil)
+            ((fx= (byte s (fx+ p 1)) 91) t)
+            (t (fast-aot-candidate-at? s (fx+ p 1) lim n)))))
+  ;; Counts the leading keys shared by two paths.
+  (def- path-lcp ((a (list str)) (b (list str)) (acc i64)) -> i64
+    (if (or (null a) (null b) (not (equal (car a) (car b)))) acc (path-lcp (cdr a) (cdr b) (fx+ acc 1))))
+  ;; Drops the first k elements of a list.
+  (def- (path-drop a) ((xs (list a)) (k i64)) -> (list a) (if (or (fx<= k 0) (null xs)) xs (path-drop (cdr xs) (fx- k 1))))
+  ;; Returns t when the m bytes of s at a and b are equal (requires a < b and b + m <= len s).
+  (def- same-span? ((s str) (a i64) (b i64) (m i64)) -> bool
+    (cond
+      ((fx>= m 8) (if (u64= (bytes-u64-at s a) (bytes-u64-at s b)) (same-span? s (fx+ a 8) (fx+ b 8) (fx- m 8)) nil))
+      ((fx<= m 0) t)
+      ((fx= (byte s a) (byte s b)) (same-span? s (fx+ a 1) (fx+ b 1) (fx- m 1)))
+      (t nil))))

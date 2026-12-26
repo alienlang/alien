@@ -6,10 +6,14 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
-- Added a multi-level Zstandard compression benchmark in [`bench/zstd`](../bench/zstd/README.md#compression-benchmark).
-  It checks bidirectional SHA-256 parity against libzstd on the buffers its timed loops leave behind. The harness
-  won't publish a head-to-head ratio for a level above the encoder's effective ceiling, for a checksum mode the
-  Alien frame didn't use, or for a frame that repeats an earlier level on the same corpus.
+- **Faster TOML parsing:** the [TOML parser](../lib/document_mods/toml.aln) runs 1.3x faster on average across
+  [14 document shapes](../bench/textfmt/toml_shapes.aln) and allocates 40% less. Nested inline
+  tables gain 2.4x, runs of dotted keys 2.0x, services with sub-tables 1.4x and Cargo manifests 1.4x. Values, key order,
+  limits and error messages are unchanged.
+- **Faster TOML parsing:** the [TOML parser](../lib/document_mods/toml.aln) runs 1.3x faster on average across
+  [14 document shapes](../bench/textfmt/toml_shapes.aln) and allocates 40% less. Nested inline
+  tables gain 2.4x, runs of dotted keys 2.0x, services with sub-tables 1.4x and Cargo manifests 1.4x. Values, key order,
+  limits and error messages are unchanged.
 - XXH64 on x86-64 pipelines four 64-byte groups on AVX-512 for inputs of at least 512 bytes. Interleaved medians on
   one EPYC 9D64 (Zen 4) core rise 8.2% at 1 KiB, 12.6% at 4 KiB and 14.0% to 14.6% from 16 KiB to 4 MiB, which
   brings AVX-512 level with the existing AVX2 loop on that CPU. Inputs of 256 to 511 bytes now use the AVX2 loop
@@ -87,9 +91,6 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 - The AlienTrain ABBA and PyTorch references now share one Alien lookup for GPU architecture and dense BF16/FP8
   peaks, without guessing peaks for unknown GPUs. The PyTorch training reference resolves specs before warmup and
   can still use an explicit BF16 peak when the helper is unavailable.
-- The [structured JSON benchmark](ml-serve.md) for AlienServe is now pure Alien and needs no Python. It rejects truncated
-  streams and duplicate JSON keys, and tracks and stops server process trees via `/proc` even if the benchmark itself is
-  killed.
 - Ported the AlienGames G1/G2A benchmark harness ([`bench/games/bench_w4.aln`](../bench/games/bench_w4.aln)) to pure
   Alien with a `--caps none` core (`bench_w4_core.aln`), linear-time selection, exact binary64 rounding, and signed
   zeros kept apart across the worker wire so `+0` and `-0` don't pass as one checksum. The runner reuses the shared

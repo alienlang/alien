@@ -940,6 +940,76 @@
       (ck "lane7 aot switch >16 keys in last AOT" ok-gt16)
       (ck "lane7 aot switch max-depth=2 rejects [[a]][b][a.c]" ok-depth))))
 
+;; Appends one `pre<i>post` chunk to acc for each index i..n-1.
+(def- num-lines ((pre str) (post str) (i i64) (n i64) (acc str)) -> str
+  (if (fx>= i n) acc (num-lines pre post (fx+ i 1) n (cat acc pre (str i) post))))
+
+;; Verifies src parses and its canonical formatted output equals want.
+(def- ck-canon-w ((label str) (src str) (want str) (fails (list str))) -> (list str)
+  (let ((ok (match (toml/toml-parse src)
+              ((res/Err _) nil)
+              ((res/Ok v)
+               (match (toml/toml-format v)
+                 ((res/Err _) nil)
+                 ((res/Ok got) (equal got want)))))))
+    (ck label ok fails)))
+
+;; Verifies parse result r is Err whose message contains substring needle.
+(def- ck-err-w ((label str) (needle str) (r (res/Result toml/TomlVal str)) (fails (list str))) -> (list str)
+  (let ((ok (match r ((res/Ok _) nil) ((res/Err m) (fx>= (string-find m needle 0) 0)))))
+    (ck label ok fails)))
+
+;; Direct Wasm32 + native coverage for open-table reuse, insertion order, >16-key index switch,
+;; dotted lead-ins, nesting past the native container limit, and UTF-8 / bare-CR error ordering.
+(def- test-open-table-reuse ((fails (list str))) -> (list str)
+  (let* ((sibs (num-lines "[p.t" "]\nk = 1\n" 0 40 "[p]\nfirst = 0\n"))
+         (many (num-lines "k" " = 1\n" 0 40 ""))
+         (deep "a = [[1, [2, [3, [4, [5, {b = {c = {d = {e = [6]}}}}]]]]], [7], {f = [8]}]\n")
+         (e1 (cat (bytes-byte 195) (bytes-byte 169))))
+    (->> fails
+      (ck-canon-w "open-reuse values/dotted/values order" "a = 1\nb.x = 2\nc = 3\nb.y = 4\nd = 5\n"
+                  "a = 1\nc = 3\nd = 5\n\n[b]\nx = 2\ny = 4\n")
+      (ck-canon-w "open-reuse sub-table then parent then sibling" "[a.b]\nx = 1\n[a]\ny = 2\n[a.c]\nz = 3\n"
+                  "[a]\ny = 2\n\n[a.b]\nx = 1\n\n[a.c]\nz = 3\n")
+      (ck-canon-w "open-reuse AOT with sub-tables" "[[s]]\nn = 1\n[s.l]\nc = 1\n[[s]]\nn = 2\n[[s.m]]\nq = 1\n[[s.m]]\nq = 2\n[[s]]\n"
+                  "[[s]]\nn = 1\n\n[s.l]\nc = 1\n\n[[s]]\nn = 2\n\n[[s.m]]\nq = 1\n\n[[s.m]]\nq = 2\n\n[[s]]\n")
+      (ck-canon-w "open-reuse containers nested past native limit" deep
+                  "a = [[1, [2, [3, [4, [5, { b = { c = { d = { e = [6] } } } }]]]]], [7], { f = [8] }]\n")
+      (ck-canon-w "open-reuse dotted lead-in stops at deeper and quoted keys" "a.b.c = 1\na.b.d = 2\na.b.e.f = 3\na.b.\"g h\" = 4\na.b.i = 5\na.j = 6\n"
+                  "[a]\nj = 6\n\n[a.b]\nc = 1\nd = 2\n\"g h\" = 4\ni = 5\n\n[a.b.e]\nf = 3\n")
+      (ck "open-reuse reopened sibling keeps its place among 40"
+          (match (toml/toml-parse (cat sibs "[p.t3.sub]\nz = 9\n[q]\n[p.t40]\n[p.t5.sub]\n"))
+            ((res/Ok v)
+             (and (match (toml/toml-get-path v (list "p" "t3" "sub" "z")) ((res/Some (toml/TInt n)) (fx= (toml/tomlint-val n) 9)) (_ nil))
+                  (match (toml/toml-get-table v "p")
+                    ((res/Some kvs) (and (fx= (len kvs) 42) (equal (car (car kvs)) "first") (equal (car (nth 4 kvs)) "t3") (equal (car (nth 41 kvs)) "t40")))
+                    (_ nil))))
+            (_ nil)))
+      (ck-err-w "open-reuse closed sibling among 40 cannot redefine" "cannot redefine table" (toml/toml-parse (cat sibs "[q]\n[p.t3]\n")))
+      (ck-err-w "open-reuse open sibling among 40 cannot redefine" "cannot redefine table" (toml/toml-parse (cat sibs "[p.t39]\n")))
+      (ck-err-w "open-reuse value key blocks header after 40 keys" "cannot redefine existing value as table" (toml/toml-parse (cat "[p]\n" many "[p.s]\n[p.k7]\n")))
+      (ck-err-w "open-reuse 17th key duplicate" "duplicate key" (toml/toml-parse (cat (num-lines "k" " = 1\n" 0 16 "") "k3 = 2\n")))
+      (ck-err-w "open-reuse 18th key duplicate" "duplicate key" (toml/toml-parse (cat (num-lines "k" " = 1\n" 0 17 "") "k16 = 2\n")))
+      (ck-err-w "open-reuse duplicate loses to earlier value error" "invalid value" (toml/toml-parse "a = 1\na = ?\n"))
+      (ck-canon-w "open-reuse single dotted keys past 16 keys" (cat "v.w = true\n" (num-lines "k" " = 1\n" 0 17 "") "e.w = true\nv.x = 2\n")
+                  (cat (num-lines "k" " = 1\n" 0 17 "") "\n[v]\nw = true\nx = 2\n\n[e]\nw = true\n"))
+      (ck-err-w "open-reuse single dotted duplicate" "duplicate key" (toml/toml-parse "a.x = 1\nb.x = 1\na.x = 2\n"))
+      (ck-err-w "open-reuse single dotted through value" "through non-table" (toml/toml-parse "b.x = 1\na = 1\na.x = 2\n"))
+      (ck-err-w "open-reuse single dotted counts two keys" "max-keys" (toml/toml-parse-opts "b.x = 1\na.x = 2\n" (toml/make-tomlopts 64 3 1000)))
+      (ck "open-reuse single dotted fits exact limit" (res/ok-p (toml/toml-parse-opts "b.x = 1\na.x = 2\n" (toml/make-tomlopts 64 4 1000))))
+      (ck-err-w "open-reuse dotted lead-in duplicate" "duplicate key" (toml/toml-parse "a.b.c = 1\na.b.d = 2\na.b.c = 3\n"))
+      (ck-err-w "open-reuse dotted table closed by header stays closed" "cannot redefine table" (toml/toml-parse "a.b.c = 1\n[a.b]\n"))
+      (ck-err-w "open-reuse explicit table rejects dotted" "cannot redefine explicit table" (toml/toml-parse "[a.b]\nx = 1\n[a]\nb.y = 2\n"))
+      (ck-err-w "open-reuse nesting limit past native limit" "max-depth" (toml/toml-parse-opts deep (toml/make-tomlopts 8 1000 1000)))
+      (ck-err-w "open-reuse element limit in nested arrays" "max-keys" (toml/toml-parse-opts "a = [[1, 2], [3, 4]]\n" (toml/make-tomlopts 64 5 1000)))
+      (ck "open-reuse element limit counts nested once" (res/ok-p (toml/toml-parse-opts "a = [[1, 2], [3, 4]]\n" (toml/make-tomlopts 64 7 1000))))
+      (ck-err-w "open-reuse UTF-8 rejects DEL" "control character" (toml/toml-parse (cat "a = \"" e1 "\" # " (bytes-byte 127) "\n")))
+      (ck-err-w "open-reuse UTF-8 reports bad UTF-8" "invalid UTF-8" (toml/toml-parse (cat "a = \"" e1 "\"\n" (rep "# x\n" 20) (bytes-byte 195))))
+      (ck-err-w "open-reuse bad UTF-8 before bare CR" "invalid UTF-8" (toml/toml-parse (cat "a = \"" (bytes-byte 255) "\"\r\n\r")))
+      (ck-err-w "open-reuse truncated UTF-8 lead before bare CR" "invalid UTF-8" (toml/toml-parse (cat (bytes-byte 195) "\r" e1 "\n")))
+      (ck-err-w "open-reuse bare CR before bad UTF-8" "bare carriage return" (toml/toml-parse (cat "a = 1\r" (bytes-byte 255) "\n")))
+      (ck-err-w "open-reuse valid UTF-8 then bare CR then bad UTF-8" "bare carriage return" (toml/toml-parse (cat "a = \"" e1 "\"\r" (bytes-byte 255) "\n"))))))
+
 ;; Runs all Wave-7Y TOML tests.
 (def main () -> str
   (let ((fails (->> nil
@@ -956,7 +1026,8 @@
                  (test-lane7-swar-boundaries)
                  (test-lane7-clinger-and-bounds)
                  (test-lane7-tables-containers-dos)
-                 (test-lane7-aot-switch-hdr))))
+                 (test-lane7-aot-switch-hdr)
+                 (test-open-table-reuse))))
     (if (null fails)
       "ALL_TESTS_PASSED"
       (error (cat "toml_wave7y_test failed: " (car fails))))))

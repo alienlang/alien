@@ -783,6 +783,74 @@
                (_ nil)))
             ((res/Err _) nil))))))
 
+;; Asserts src parses and that its canonical formatting, which keeps insertion order, is exactly want.
+(def- ck-canon ((label str) (src str) (want str) (tl Tally)) -> Tally
+  (match (toml/toml-parse src)
+    ((res/Err m) (ck (cat label " (parse Err: " m ")") nil tl))
+    ((res/Ok v)
+     (match (toml/toml-format v)
+       ((res/Err m) (ck (cat label " (format Err: " m ")") nil tl))
+       ((res/Ok got) (ck (cat label " (got: " got ")") (equal got want) tl))))))
+
+;; Appends one `pre<i>post` chunk to acc for each index i..n-1.
+(def- num-lines ((pre str) (post str) (i i64) (n i64) (acc str)) -> str
+  (if (fx>= i n) acc (num-lines pre post (fx+ i 1) n (cat acc pre (str i) post))))
+
+;; Checks section, header, dotted-key and nested-container paths that reuse open tables: insertion order, reopened tables
+;; around the 16-key index switch, repeated dotted lead-ins, nesting past the native limit, and exact duplicate errors.
+(def- t-open-table-reuse ((tl Tally)) -> Tally
+  (let* ((sibs (num-lines "[p.t" "]\nk = 1\n" 0 40 "[p]\nfirst = 0\n"))
+         (many (num-lines "k" " = 1\n" 0 40 ""))
+         (deep (cat "a = [[1, [2, [3, [4, [5, {b = {c = {d = {e = [6]}}}}]]]]], [7], {f = [8]}]\n"))
+         (e1 (cat (bytes-byte 195) (bytes-byte 169))))
+    (->> tl
+      (ck-canon "values, then dotted keys, then values keep their order" "a = 1\nb.x = 2\nc = 3\nb.y = 4\nd = 5\n"
+                "a = 1\nc = 3\nd = 5\n\n[b]\nx = 2\ny = 4\n")
+      (ck-canon "sub-table after values, then a sibling and an implicit parent" "[a.b]\nx = 1\n[a]\ny = 2\n[a.c]\nz = 3\n"
+                "[a]\ny = 2\n\n[a.b]\nx = 1\n\n[a.c]\nz = 3\n")
+      (ck-canon "array of tables with sub-tables" "[[s]]\nn = 1\n[s.l]\nc = 1\n[[s]]\nn = 2\n[[s.m]]\nq = 1\n[[s.m]]\nq = 2\n[[s]]\n"
+                "[[s]]\nn = 1\n\n[s.l]\nc = 1\n\n[[s]]\nn = 2\n\n[[s.m]]\nq = 1\n\n[[s.m]]\nq = 2\n\n[[s]]\n")
+      (ck-canon "containers nested past the native limit" deep
+                "a = [[1, [2, [3, [4, [5, { b = { c = { d = { e = [6] } } } }]]]]], [7], { f = [8] }]\n")
+      (ck-canon "dotted lead-in reuse stops at deeper and quoted keys" "a.b.c = 1\na.b.d = 2\na.b.e.f = 3\na.b.\"g h\" = 4\na.b.i = 5\na.j = 6\n"
+                "[a]\nj = 6\n\n[a.b]\nc = 1\nd = 2\n\"g h\" = 4\ni = 5\n\n[a.b.e]\nf = 3\n")
+      (ck "reopened sibling keeps its place among 40"
+          (match (toml/toml-parse (cat sibs "[p.t3.sub]\nz = 9\n[q]\n[p.t40]\n[p.t5.sub]\n"))
+            ((res/Ok v)
+             (and (match (toml/toml-get-path v (list "p" "t3" "sub" "z")) ((res/Some (toml/TInt n)) (fx= (toml/tomlint-val n) 9)) (_ nil))
+                  (match (toml/toml-get-table v "p")
+                    ((res/Some kvs) (and (fx= (len kvs) 42) (equal (car (car kvs)) "first") (equal (car (nth 4 kvs)) "t3") (equal (car (nth 41 kvs)) "t40")))
+                    (_ nil))))
+            (_ nil)))
+      (ck-err-need "closed sibling among 40 cannot be redefined" "cannot redefine table" (toml/toml-parse (cat sibs "[q]\n[p.t3]\n")))
+      (ck-err-need "open sibling among 40 cannot be redefined" "cannot redefine table" (toml/toml-parse (cat sibs "[p.t39]\n")))
+      (ck-err-need "value key blocks a header after 40 keys" "cannot redefine existing value as table" (toml/toml-parse (cat "[p]\n" many "[p.s]\n[p.k7]\n")))
+      (ck-err-need "17th key duplicate" "duplicate key" (toml/toml-parse (cat (num-lines "k" " = 1\n" 0 16 "") "k3 = 2\n")))
+      (ck-err-need "18th key duplicate" "duplicate key" (toml/toml-parse (cat (num-lines "k" " = 1\n" 0 17 "") "k16 = 2\n")))
+      (ck-err-need "duplicate loses to an earlier value error on the same line" "invalid value" (toml/toml-parse "a = 1\na = ?\n"))
+      (ck-canon "single dotted keys between values, past 16 keys" (cat "v.w = true\n" (num-lines "k" " = 1\n" 0 17 "") "e.w = true\nv.x = 2\n")
+                (cat (num-lines "k" " = 1\n" 0 17 "") "\n[v]\nw = true\nx = 2\n\n[e]\nw = true\n"))
+      (ck-err-need "single dotted key duplicate" "duplicate key" (toml/toml-parse "a.x = 1\nb.x = 1\na.x = 2\n"))
+      (ck-err-need "single dotted key through a value" "through non-table" (toml/toml-parse "b.x = 1\na = 1\na.x = 2\n"))
+      (ck-err-need "single dotted key counts two keys" "max-keys" (toml/toml-parse-opts "b.x = 1\na.x = 2\n" (toml/make-tomlopts 64 3 1000)))
+      (ck "single dotted keys fit an exact key limit" (res/ok-p (toml/toml-parse-opts "b.x = 1\na.x = 2\n" (toml/make-tomlopts 64 4 1000))))
+      (ck-err-need "dotted lead-in duplicate" "duplicate key" (toml/toml-parse "a.b.c = 1\na.b.d = 2\na.b.c = 3\n"))
+      (ck-err-need "dotted table closed by a header stays closed" "cannot redefine table" (toml/toml-parse "a.b.c = 1\n[a.b]\n"))
+      (ck-err-need "explicit table rejects dotted keys" "cannot redefine explicit table" (toml/toml-parse "[a.b]\nx = 1\n[a]\nb.y = 2\n"))
+      (ck-err-need "nesting limit applies past the native limit" "max-depth" (toml/toml-parse-opts deep (toml/make-tomlopts 8 1000 1000)))
+      (ck-err-need "element limit applies in nested arrays" "max-keys" (toml/toml-parse-opts "a = [[1, 2], [3, 4]]\n" (toml/make-tomlopts 64 5 1000)))
+      (ck "element limit counts every nested element once" (res/ok-p (toml/toml-parse-opts "a = [[1, 2], [3, 4]]\n" (toml/make-tomlopts 64 7 1000))))
+      (ck-err-need "UTF-8 document rejects DEL" "control character" (toml/toml-parse (cat "a = \"" e1 "\" # " (bytes-byte 127) "\n")))
+      (ck-err-need "UTF-8 document reports bad UTF-8" "invalid UTF-8" (toml/toml-parse (cat "a = \"" e1 "\"\n" (rep "# x\n" 20) (bytes-byte 195))))
+      (ck-err-need "invalid UTF-8 before bare CR reports invalid UTF-8" "invalid UTF-8"
+                   (toml/toml-parse (cat "a = \"" (bytes-byte 255) "\"\r\n\r")))
+      (ck-err-need "truncated UTF-8 lead before bare CR reports invalid UTF-8" "invalid UTF-8"
+                   (toml/toml-parse (cat (bytes-byte 195) "\r" e1 "\n")))
+      (ck-err-need "bare CR before invalid UTF-8 reports bare CR" "bare carriage return"
+                   (toml/toml-parse (cat "a = 1\r" (bytes-byte 255) "\n")))
+      (ck-err-need "valid UTF-8 then bare CR then invalid UTF-8 reports bare CR" "bare carriage return"
+                   (toml/toml-parse (cat "a = \"" e1 "\"\r" (bytes-byte 255) "\n"))))))
+
 ;; Verifies 0..33B SWAR boundaries for basic, literal, multiline strings, control/DEL/UTF-8, and fmt-run with exact values.
 (def- swar16-toml-len-ok? ((k i64)) -> bool
   (if (fx> k 33) t
@@ -839,6 +907,7 @@
                (t-string-chunk-blocks)
                (t-wasm-stack)
                (t-fast-path-regressions)
+               (t-open-table-reuse)
                (ck "SWAR16 0..33B string/multiline/control/DEL/UTF-8 & fmt-run roundtrip" (swar16-toml-len-ok? 0))
                (ck "toml-equal? depth-40 shared TArray DAG runs in O(1)"
                    (and (toml/toml-equal? dag40 dag40)
