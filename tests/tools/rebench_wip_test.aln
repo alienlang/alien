@@ -1,0 +1,304 @@
+#!/usr/bin/env alien-run
+;;; tests/tools/rebench_wip_test.aln -- Regression tests for bench/rattle/rebench_wip.aln, the
+;;; partial Alien-only Rattle remeasurement tool.
+;;;
+;;; The live cases run against a fake checkout in private scratch: a tiny shell stub stands in
+;;; for build/alien and stamps out a measure stub that replays one canned JSON line, so the
+;;; whole suite proves preflight, provenance, validation and cleanup without compiling or
+;;; timing anything real. That canned line puts spoofed fields inside stdout ahead of the real
+;;; ones and reports peak_rss_kib 0, which covers both scanner traps in every live case.
+;;; Run with: ./build/alien-run --lib-dir lib tests/tools/rebench_wip_test.aln
+
+(import sh :as sh)
+(import str :as s)
+
+;; Walk up from dir until bench/rattle/rebench_wip.aln turns up, or return nil.
+(def- find-root ((dir (? str))) -> (? str) !fs-ro
+  (cond
+    ((or (null dir) (equal dir "")) nil)
+    ((sh/file-p (sh/path-join dir "bench/rattle/rebench_wip.aln")) dir)
+    (t (let ((p (sh/dirname dir)))
+         (if (or (equal p dir) (equal p "")) nil (find-root p))))))
+
+;; Print one case's outcome, with the child's output when it failed, and return 0 or 1.
+(def- report ((label str) (ok bool) (r (tuple i64 str str))) -> i64 !io
+  (if ok
+    (progn (print (cat "  [PASS] " label)) 0)
+    (progn
+      (print-err (cat "  [FAIL] " label ": rc=" (str (at r 0)) "\n" (at r 1) "\n" (at r 2)))
+      1)))
+
+;; True when a child failed closed: a non-zero exit, the expected error, and no such stdout.
+(def- failed? ((r (tuple i64 str str)) (fragment str) (forbidden str)) -> bool
+  (and (not (fx= (at r 0) 0))
+       (s/contains (cat (at r 1) "\n" (at r 2)) fragment)
+       (not (s/contains (at r 1) forbidden))))
+
+;; Check that a child failed closed with the expected error and without the forbidden stdout.
+(def- expect-fail ((label str) (r (tuple i64 str str)) (fragment str) (forbidden str)) -> i64 !io
+  (report label (failed? r fragment forbidden) r))
+
+;; Run rebench_wip through alien-run, with lib/ on its library path.
+(def- run-tool ((runner str) (root str) (args (list str))) -> (tuple i64 str str) !exec
+  (sh/exec-cmd (append (list runner "--lib-dir" (sh/path-join root "lib")
+                             (sh/path-join root "bench/rattle/rebench_wip.aln")) args) ""))
+
+;; Run one fixture command that has to succeed, because a broken fixture isn't a test result.
+(def- shell-ok ((argv (list str))) -> str !exec
+  (let ((r (sh/exec-cmd argv "")))
+    (if (fx= (at r 0) 0)
+      (at r 1)
+      (error (cat "rebench_wip_test: " (string-join argv " ") " failed: " (at r 2) (at r 1))))))
+
+;; Write a file and make it executable.
+(def- write-exec ((path str) (body str)) -> bool (!fs !exec)
+  (progn (write-file path body) (sh/chmod "755" path)))
+
+;; The SHA-256 of one fixture file, computed here so the document gets checked against reality.
+(def- sha256-of ((path str)) -> str !exec (sub (shell-ok (list "sha256sum" path)) 0 64))
+
+;; Bad arguments, a protected results.json and an unusable output all stop before any setup
+;; step prints, and the unwritable and unprobeable outputs don't even create a work directory.
+(def- flag-cases ((runner str) (root str) (work str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((out (sh/path-join work "partial.json"))
+         (dir (sh/path-join work "out-dir"))
+         (locked (sh/path-join work "locked"))
+         (wd-locked (sh/path-join work "wd-locked"))
+         (wd-probe (sh/path-join work "wd-probe"))
+         (_d (sh/mkdir-p dir))
+         (_l (sh/mkdir-p locked))
+         (_c (sh/chmod "555" locked))
+         (locked-r (run-tool runner root (list "--root" work "--host-tag" "test-host"
+                                               "--work-dir" wd-locked
+                                               "--out" (sh/path-join locked "partial.json"))))
+         (probe-r (run-tool runner root (list "--root" work "--host-tag" "test-host"
+                                              "--work-dir" wd-probe
+                                              "--out" (sh/path-join work (cat (s/repeat "a" 250) ".json"))))))
+    (+ (expect-fail "rebench refuses --out results.json"
+         (run-tool runner root (list "--root" work "--host-tag" "test-host"
+                                     "--out" (sh/path-join work "results.json")))
+         "refuses any results.json" "# setup:")
+       (expect-fail "rebench refuses --out results.json/"
+         (run-tool runner root (list "--root" work "--host-tag" "test-host"
+                                     "--out" (cat (sh/path-join work "results.json") "/")))
+         "not a path ending in /" "# setup:")
+       (expect-fail "rebench refuses an existing directory as --out"
+         (run-tool runner root (list "--root" work "--host-tag" "test-host" "--out" dir))
+         "not an existing directory" "# setup:")
+       (report "rebench rejects an unwritable parent before setup or benchmarks"
+         (and (failed? locked-r "parent directory doesn't exist or isn't writable" "# setup:")
+              (not (sh/exists-p wd-locked)))
+         locked-r)
+       (report "the probe rejects an output whose temporary can't be created, before setup"
+         (and (failed? probe-r "cannot create a probe file" "# setup:")
+              (not (sh/exists-p wd-probe)))
+         probe-r)
+       (expect-fail "rebench requires --host-tag for a live run"
+         (run-tool runner root (list "--root" work "--out" out))
+         "--host-tag is required" "# setup:")
+       (expect-fail "rebench rejects an unknown flag"
+         (run-tool runner root (list "--root" work "--out" out "--host-tag" "test-host" "--bogus"))
+         "unknown argument '--bogus'" "# setup:")
+       (expect-fail "rebench rejects --only zlib without a driver"
+         (run-tool runner root (list "--root" work "--out" out "--host-tag" "test-host" "--only" "zlib"))
+         "zlib rows need --zlib-driver" "# setup:"))))
+
+;; One canned measure.aln line. The stdout string comes first and mentions spoofed
+;; median_ms, peak_rss_kib and reps fields, while the real peak_rss_kib is 0.
+(def- measure-json ((line str)) -> str
+  (cat "{\"stdout\":\"spoof , \\\"median_ms\\\":999.000, \\\"peak_rss_kib\\\":777, \\\"reps\\\":99 " line
+       "\",\"min_ms\":2.000,\"q1_ms\":2.250,\"median_ms\":2.500,\"q3_ms\":2.750,\"iqr_ms\":0.500,"
+       "\"max_ms\":3.000,\"reps\":3,\"instructions\":123456,\"cycles\":65432,\"ipc\":1.887,"
+       "\"branches\":1000,\"branch_misses\":10,\"l1d_misses\":20,\"cache_misses\":5,"
+       "\"peak_rss_kib\":0,\"raw_bytes\":1024,\"stripped_bytes\":900,\"text_bytes\":512}\n"))
+
+;; Build the fake checkout: a committed .gitignore, ignored build/ stubs, and an ignored
+;; measure.json the cases rewrite. The fake compiler ignores sources and stamps the requested
+;; --out-elf as a stub replaying measure.json, after running an optional per-case hook.
+(def- make-fake-root ((work str)) -> str (!io !fs !exec)
+  (let ((dir (sh/path-join work "fake-root")))
+    (sh/mkdir-p (sh/path-join dir "build"))
+    (sh/mkdir-p (sh/path-join dir "lib"))
+    (write-file (sh/path-join dir ".gitignore") "/build/\n/measure.json\n")
+    (write-exec (sh/path-join dir "build/alien")
+      (cat "#!/bin/sh\n"
+           "root=$(CDPATH= cd -- \"$(dirname -- \"$0\")/..\" && pwd)\n"
+           "if [ -f \"$root/hook\" ]; then /bin/sh \"$root/hook\"; fi\n"
+           "out=\n"
+           "while [ $# -gt 0 ]; do\n"
+           "  if [ \"$1\" = \"--out-elf\" ]; then shift; out=$1; fi\n"
+           "  shift\n"
+           "done\n"
+           "[ -n \"$out\" ] || exit 1\n"
+           "printf '#!/bin/sh\\ncat \"%s/measure.json\"\\n' \"$root\" > \"$out\"\n"
+           "chmod +x \"$out\"\n"))
+    (write-exec (sh/path-join dir "build/alien-compiler") "fake compiler binary\n")
+    (shell-ok (list "git" "init" "-q" "--template=" dir))
+    (shell-ok (list "git" "-C" dir "add" ".gitignore"))
+    (shell-ok (list "git" "-C" dir "-c" "core.hooksPath=/dev/null" "-c" "user.name=Rebench Test"
+                    "-c" "user.email=test@example.invalid" "-c" "commit.gpgsign=false"
+                    "commit" "-q" "-m" "init"))
+    dir))
+
+;; One live run against the fake root, with three reps to match the canned measure line.
+(def- live-run ((runner str) (root str) (fake str) (out str) (wd str) (only str)
+                (extra (list str))) -> (tuple i64 str str) !exec
+  (run-tool runner root (append (list "--root" fake "--out" out "--host-tag" "test-host"
+                                      "--reps" "3" "--warmup" "0" "--work-dir" wd "--only" only)
+                                extra)))
+
+;; The output a successful run wrote, or the empty string so a failed run reports cleanly.
+(def- wrote ((r (tuple i64 str str)) (out str)) -> str !fs-ro
+  (if (and (fx= (at r 0) 0) (sh/file-p out)) (read-file out) ""))
+
+;; A checkout whose .git points nowhere fails in preflight, before the work directory exists.
+(def- bad-git-case ((runner str) (root str) (work str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((dir (sh/path-join work "bad-git"))
+         (wd (sh/path-join work "wd-bad-git"))
+         (out (sh/path-join work "bad-git.json"))
+         (_m (sh/mkdir-p dir))
+         (_g (write-file (sh/path-join dir ".git") "gitdir: /no-such-git-dir\n"))
+         (r (live-run runner root dir out wd "micros.hashmap_u64" nil)))
+    (report "rebench rejects bad git provenance before setup or benchmarks"
+      (and (failed? r "provenance: git rev-parse HEAD failed" "# setup:")
+           (not (sh/exists-p wd))
+           (not (sh/exists-p out)))
+      r)))
+
+;; A missing compiler binary can't hide behind the CLI digest, so preflight stops the run.
+(def- missing-compiler-case ((runner str) (root str) (work str) (fake str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((compiler (sh/path-join fake "build/alien-compiler"))
+         (hidden (sh/path-join fake "build/alien-compiler.hidden"))
+         (wd (sh/path-join work "wd-missing-compiler"))
+         (_m (sys-rename compiler hidden))
+         (r (live-run runner root fake (sh/path-join work "missing.json") wd "micros.hashmap_u64" nil))
+         (_b (sys-rename hidden compiler)))
+    (report "rebench rejects a missing compiler binary before setup or benchmarks"
+      (and (failed? r "couldn't SHA-256 both build/alien and build/alien-compiler" "# setup:")
+           (not (sh/exists-p wd)))
+      r)))
+
+;; The clean smoke run. Its output lives inside the fake root, so dirty false also proves the
+;; probe file was gone before git looked, and both hashes get checked against the real stubs.
+(def- clean-case ((runner str) (root str) (work str) (fake str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((out (sh/path-join fake "partial.json"))
+         (wd (sh/path-join work "wd-clean"))
+         (_j (write-file (sh/path-join fake "measure.json") (measure-json "checksum=1 verify=OK")))
+         (r (live-run runner root fake out wd "micros.hashmap_u64" nil))
+         (doc (wrote r out))
+         (cli (sha256-of (sh/path-join fake "build/alien")))
+         (compiler (sha256-of (sh/path-join fake "build/alien-compiler")))
+         (commit (s/trim (shell-ok (list "git" "-C" fake "rev-parse" "HEAD"))))
+         (_u (sys-unlink out)))
+    (+ (report "the smoke run pins the commit, dirty false and both binary hashes"
+         (and (fx= (at r 0) 0)
+              (not (equal cli compiler))
+              (s/contains doc (cat "\"commit\": \"" commit "\""))
+              (s/contains doc "\"dirty\": false")
+              (s/contains doc (cat "\"cli_sha256\": \"" cli "\""))
+              (s/contains doc (cat "\"compiler_sha256\": \"" compiler "\""))
+              (not (sh/exists-p wd)))
+         r)
+       (report "spoofed stdout fields lose, peak_rss_kib 0 passes, perf stays multiplexed"
+         (and (s/contains doc "\"median\": 2.500")
+              (not (s/contains doc "999.000"))
+              (s/contains doc "\"n\": 3")
+              (s/contains doc "\"peak_rss_kib\": 0")
+              (s/contains doc "\"non_multiplexed\": false"))
+         r))))
+
+;; An untracked file flips dirty to true, on the same row and canned line as the clean run.
+(def- dirty-case ((runner str) (root str) (work str) (fake str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((out (sh/path-join work "dirty.json"))
+         (wd (sh/path-join work "wd-dirty"))
+         (stray (sh/path-join fake "untracked.txt"))
+         (_s (write-file stray "dirty\n"))
+         (r (live-run runner root fake out wd "micros.hashmap_u64" nil))
+         (doc (wrote r out))
+         (_u (sys-unlink stray)))
+    (report "an untracked file makes the document say dirty true"
+      (and (fx= (at r 0) 0) (s/contains doc "\"dirty\": true") (not (sh/exists-p wd)))
+      r)))
+
+;; One decompress run across the fake driver and corpus, reporting the given out_bytes.
+(def- zlib-run ((runner str) (root str) (work str) (fake str) (name str) (out-bytes str)) -> (tuple i64 str str) (!fs !exec)
+  (let* ((corpus (sh/path-join work "corpus"))
+         (driver (sh/path-join work "zlib-driver"))
+         (sha "e5ab6bc1a88758b67471d07388221558b1b9bee05e0f2ee60906f17955e3fd79"))
+    (sh/mkdir-p corpus)
+    (write-file (sh/path-join corpus "text_4m_decompress-zlib_L1.in") "corpus\n")
+    (write-exec driver "#!/bin/sh\nexit 0\n")
+    (write-file (sh/path-join fake "measure.json")
+      (measure-json (cat "checksum=" sha " verify=OK out_bytes=" out-bytes)))
+    (live-run runner root fake (sh/path-join work (cat name ".json")) (sh/path-join work (cat "wd-" name))
+      "text_4m_decompress-zlib_L1" (list "--zlib-driver" driver "--corpus-dir" corpus))))
+
+;; A decompress row whose output matches raw_bytes lands, and one byte short doesn't. The
+;; failing run still removes its work directory and writes no document.
+(def- zlib-cases ((runner str) (root str) (work str) (fake str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((ok-r (zlib-run runner root work fake "zlib-ok" "4194304"))
+         (doc (wrote ok-r (sh/path-join work "zlib-ok.json")))
+         (bad-r (zlib-run runner root work fake "zlib-bad" "4194303")))
+    (+ (report "a decompress row with out_bytes equal to raw_bytes lands"
+         (and (fx= (at ok-r 0) 0)
+              (s/contains doc "\"raw_bytes\": 4194304")
+              (s/contains doc "\"out_bytes\": 4194304")
+              (s/contains doc "\"non_multiplexed\": false"))
+         ok-r)
+       (report "a decompress row one byte short fails and cleans its work directory"
+         (and (failed? bad-r "decompress out_bytes has to equal raw_bytes" "wrote ")
+              (not (sh/exists-p (sh/path-join work "wd-zlib-bad")))
+              (not (sh/exists-p (sh/path-join work "zlib-bad.json"))))
+         bad-r))))
+
+;; A hook turns the output into a directory after preflight, so the rename fails at publish
+;; time. The guard has to unlink the temporary anyway, and the work directory still goes.
+(def- publish-case ((runner str) (root str) (work str) (fake str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((dir (sh/path-join work "publish"))
+         (out (sh/path-join dir "partial.json"))
+         (wd (sh/path-join work "wd-publish"))
+         (hook (sh/path-join fake "hook"))
+         (_m (sh/mkdir-p dir))
+         (_j (write-file (sh/path-join fake "measure.json") (measure-json "checksum=1 verify=OK")))
+         (_h (write-file hook (cat "mkdir -p -- \"" out "\"\n")))
+         (r (live-run runner root fake out wd "micros.hashmap_u64" nil))
+         (left (shell-ok (list "ls" "-A" dir)))
+         (_u (sys-unlink hook)))
+    (report "a failed publish unlinks its temporary and cleans its work directory"
+      (and (failed? r "cannot publish" "wrote ")
+           (not (s/contains left ".tmp-"))
+           (not (sh/exists-p wd)))
+      r)))
+
+;; Every live case, in an order that lets the clean run come before anything dirties the root.
+(def- fake-cases ((runner str) (root str) (work str)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((fake (make-fake-root work)))
+    (+ (bad-git-case runner root work)
+       (missing-compiler-case runner root work fake)
+       (clean-case runner root work fake)
+       (dirty-case runner root work fake)
+       (zlib-cases runner root work fake)
+       (publish-case runner root work fake))))
+
+;; Entry point: find the checkout, run every case in private scratch, and say plainly whether one was skipped.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((sc (sh/getenv "ALIEN_SCRIPT_PATH"))
+         (root (or (if (null sc) nil (find-root (sh/dirname sc))) (find-root (sh/cwd)))))
+    (if (null root)
+      (progn (print-err "[FAIL] rebench_wip_test: could not find the checkout") 1)
+      (let* ((built (sh/path-join root "build/alien-run"))
+             (runner (if (sh/exec-p built) built (or (sh/which "alien-run") "alien-run")))
+             (tools (and (not (null (sh/which "git"))) (not (null (sh/which "sha256sum")))))
+             (fails (sh/with-temp-dir "rebench-wip"
+                      (lambda ((work str)) -> i64
+                        (+ (flag-cases runner root work)
+                           (if tools
+                             (fake-cases runner root work)
+                             (progn
+                               (print "[SKIP] fake-root smoke: git or sha256sum not found")
+                               0)))))))
+        (cond
+          ((fx> fails 0)
+           (progn (print (cat "[FAIL] rebench_wip_test: " (str fails) " FAILED")) 1))
+          (tools (progn (print "[PASS] rebench_wip_test: ALL PASSED") 0))
+          (t (progn (print "[PASS] rebench_wip_test: PASSED-WITH-SKIPS") 0)))))))
