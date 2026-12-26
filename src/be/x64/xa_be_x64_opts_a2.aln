@@ -887,16 +887,17 @@
           (let ((safe-m (xa-be-x64-nts-scan ir gc-floor m3 (map))))
             (if (fx= (map-len safe-m) 0) ir (xa-be-x64-nts-rw ir safe-m 0 ir nil))))))))
 
-;; Drop every lea fact `(d . (s . disp))` of alist `lm` that defines or reads register `r`.
+;; Drop every lea fact `(d . (s . disp))` or `(d . (list b ix sc disp))` of alist `lm` that defines or reads register `r`.
 (def- xa-be-x64-lcse-kill (lm r acc)
   (cond
     ((null lm) acc)
-    ((or (fx= (car (car lm)) r) (fx= (car (cdr (car lm))) r)) (xa-be-x64-lcse-kill (cdr lm) r acc))
+    ((let* ((e (car lm)) (v (cdr e)))
+       (or (fx= (car e) r) (fx= (car v) r) (and (pairp (cdr v)) (fx= (cadr v) r))))
+     (xa-be-x64-lcse-kill (cdr lm) r acc))
     (t (xa-be-x64-lcse-kill (cdr lm) r (cons (car lm) acc)))))
 
 ;; One pre-scan for the post-forward passes: returns `(list has-align16 lea-cse-worth jmp-targets)`, where
-;; lea-cse-worth is true once `n` register-based `lea d, [s + disp]` (d != s, the only shape `xa-be-x64-lea-cse`
-;; drops) have been seen and jmp-targets maps every label an unconditional `(7 L)` targets.
+;; lea-cse-worth is true once `n` register-based `lea` (`14` or `148`) eligible for `xa-be-x64-lea-cse` have been seen.
 (def xa-be-x64-ll-prescan (xs (n i64) a16 (jm !map))
   (if (null xs)
     (list a16 (fx<= n 0) jm)
@@ -904,24 +905,31 @@
       (cond
         ((fx= op 7) (xa-be-x64-ll-prescan (cdr xs) n a16 (put jm (nth 1 ins) t)))
         ((or (fx= op 51) (fx= op 191) (fx= op 267)) (xa-be-x64-ll-prescan (cdr xs) n t jm))
-        ((and (fx= op 14) (not (fx= (nth 1 ins) (nth 2 ins))) (not (fx= (nth 2 ins) 4)) (not (fx= (nth 2 ins) 5)))
+        ((or (and (fx= op 14) (not (fx= (nth 1 ins) (nth 2 ins))) (not (fx= (nth 2 ins) 4)) (not (fx= (nth 2 ins) 5)))
+             (and (fx= op 148) (not (fx= (nth 1 ins) (nth 2 ins))) (not (fx= (nth 1 ins) (nth 3 ins)))
+                  (not (fx= (nth 2 ins) 4)) (not (fx= (nth 2 ins) 5)) (not (fx= (nth 3 ins) 4)) (not (fx= (nth 3 ins) 5))))
          (xa-be-x64-ll-prescan (cdr xs) (fx- n 1) a16 jm))
         (t (xa-be-x64-ll-prescan (cdr xs) n a16 jm))))))
 
+;; Build `lea` (`14`/`148`) fact `(d . key)` for `xa-be-x64-lea-cse-loop`, or nil when unsafe/self-clobbering.
+(def- xa-be-x64-lcse-fact (ins (op i64))
+  (let ((d (nth 1 ins)) (b (nth 2 ins)))
+    (cond
+      ((or (fx= d b) (fx= b 4) (fx= b 5) (fx= d 4) (fx= d 5)) nil)
+      ((fx= op 14) (cons d (cons b (nth 3 ins))))
+      (t (let ((ix (nth 3 ins)))
+           (if (or (fx= d ix) (fx= ix 4) (fx= ix 5)) nil (cons d (list b ix (nth 4 ins) (nth 5 ins)))))))))
+
 ;; Zero-alloc pending-slice worker for `xa-be-x64-lea-cse`: skips opcode classification whenever `lm` is empty and
-;; `op != 14`, and shares the untouched input list whenever zero redundant `lea`s are dropped.
+;; `op` is neither `14` nor `148`, and shares the untouched input list whenever zero redundant `lea`s are dropped.
 (def- xa-be-x64-lea-cse-loop (xs ref lm pending acc orig)
   (if (null xs)
     (if (eq pending orig) orig (xa-rev-prepend acc pending))
     (let* ((ins (car xs)) (op (car ins)) (r1 (cdr xs)))
       (cond
         ((null lm)
-         (if (fx= op 14)
-           (let ((d (nth 1 ins)) (b (nth 2 ins)) (disp (nth 3 ins)))
-             (if (or (fx= d b) (fx= b 4) (fx= b 5) (fx= d 4) (fx= d 5))
-               (xa-be-x64-lea-cse-loop r1 ref nil pending acc orig)
-               (xa-be-x64-lea-cse-loop r1 ref (list (cons d (cons b disp))) pending acc orig)))
-           (xa-be-x64-lea-cse-loop r1 ref nil pending acc orig)))
+         (let ((f (if (or (fx= op 14) (fx= op 148)) (xa-be-x64-lcse-fact ins op) nil)))
+           (xa-be-x64-lea-cse-loop r1 ref (if f (list f) nil) pending acc orig)))
         ((or (fx= op 1) (fx= op 2) (fx= op 4))
          (xa-be-x64-lea-cse-loop r1 ref (xa-be-x64-lcse-kill lm (nth 1 ins) nil) pending acc orig))
         ((fx= op 3) (xa-be-x64-lea-cse-loop r1 ref lm pending acc orig))
@@ -931,15 +939,14 @@
            pending acc orig))
         ((case op ((5 6 10 13 22 28 263 51 191 267 91 416) t) (else nil))
          (xa-be-x64-lea-cse-loop r1 ref lm pending acc orig))
-        ((fx= op 14)
-         (let ((d (nth 1 ins)) (b (nth 2 ins)) (disp (nth 3 ins)))
-           (cond
-             ((and (not (fx= d b)) (not (fx= b 4)) (not (fx= b 5))
-                   (let ((h (xa-air-ra-alist-get-int d lm))) (and (pairp h) (fx= (car h) b) (equal (cdr h) disp))))
-              (xa-be-x64-lea-cse-loop r1 ref lm r1 (xa-be-x64-br-flush pending xs acc) orig))
-             ((or (fx= d b) (fx= b 4) (fx= b 5) (fx= d 4) (fx= d 5))
-              (xa-be-x64-lea-cse-loop r1 ref (xa-be-x64-lcse-kill lm d nil) pending acc orig))
-             (t (xa-be-x64-lea-cse-loop r1 ref (cons (cons d (cons b disp)) (xa-be-x64-lcse-kill lm d nil)) pending acc orig)))))
+        ((or (fx= op 14) (fx= op 148))
+         (let ((d (nth 1 ins)) (f (xa-be-x64-lcse-fact ins op)))
+           (if (null f)
+             (xa-be-x64-lea-cse-loop r1 ref (xa-be-x64-lcse-kill lm d nil) pending acc orig)
+             (let ((h (xa-air-ra-alist-get-int d lm)))
+               (if (and (pairp h) (equal h (cdr f)))
+                 (xa-be-x64-lea-cse-loop r1 ref lm r1 (xa-be-x64-br-flush pending xs acc) orig)
+                 (xa-be-x64-lea-cse-loop r1 ref (cons f (xa-be-x64-lcse-kill lm d nil)) pending acc orig))))))
         ((case op ((39 41 43 45 188 190 248 389 71 96 98 107 115 122 128 136 142 144 150 151 292 307 327 340) t) (else nil))
          (xa-be-x64-lea-cse-loop r1 ref lm pending acc orig))
         ((or (xa-be-x64-peep-single-gpr-def-p op) (fx= op 163))

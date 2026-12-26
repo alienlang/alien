@@ -1889,7 +1889,8 @@
          (let* ((has-next (and (fx< (fx+ i 1) n) (or (not has-rmw) (not (xa-be-x64-rmw-near-p ctx insts (fx+ i 1) (fx+ i 4) n)))))
                 (ins1 (if has-next (vec-ref insts (fx+ i 1)) nil))
                 (vfused (if (and has-next (fx= c0 118))
-                          (or (xa-be-x64-try-vload-widen ins ins1 ctx st) (xa-be-x64-try-vcmp-mask512 ins ins1 ctx st)
+                          (or (xa-be-x64-try-vload-widen ins ins1 ctx st)
+                              (xa-be-x64-try-vcmp-mask512-ex ins ins1 (xa-air-fn-valtbl air-fn) ctx st)
                               (xa-be-x64-try-vzero-sdot insts i n ins ins1 air-fn ctx st)
                               (and (equal opstr "v.broadcast") (xa-be-x64-try-bc-cse ins ins1 air-fn ctx st))) nil))
                 (vsum (if (and (null vfused) (fx< (fx+ i 1) n) (fx= c0 118) (equal opstr "v.sdot"))
@@ -1999,30 +2000,7 @@
                (ad (if (fx< dx 0) nil (xa-be-x64-v-addr (nth 0 rem0) (nth 1 rem0) (cdr (cdr rem0)) loc-map vmap fr st))))
           (if (null ad) nil (xa-be-x64-emit (list opc dx (nth 0 ad) (nth 1 ad)) (nth 2 ad))))))))
 
-;; Fuse adjacent 64-byte `(v.cmpeq|v.cmpgt a b)` + single-use `(v.movemask ... v)` directly into `vpcmpeqb/vpcmpgtb k1, zA, zB` + `kmovq rD, k1`.
-(def- xa-be-x64-try-vcmp-mask512 (ins0 ins1 ctx st)
-  (let ((op0 (str (xa-air-inst-op ins0))))
-    (if (not (and (or (equal op0 "v.cmpeq") (equal op0 "v.cmpgt")) (equal (str (xa-air-inst-op ins1)) "v.movemask")))
-      nil
-      (let* ((d0s (xa-air-inst-dsts ins0)) (d1s (xa-air-inst-dsts ins1))
-             (a0 (xa-air-inst-args ins0)) (a1 (xa-air-inst-args ins1))
-             (src1 (if (and (pairp a1) (eq (xa-air-v-op-tag (car a1)) 'imm-type)) (nth 1 a1) (car a1))))
-        (if (not (and (pairp d0s) (null (cdr d0s)) (pairp d1s) (null (cdr d1s)) (pairp a0) (pairp (cdr a0))
-                      (pairp src1) (eq (xa-air-v-op-tag src1) 'var)
-                      (equal (xa-air-v-op-arg1 src1) (xa-air-v-dst-name (car d0s)))
-                      (equal (xa-be-x64-use-cnt (at ctx 8) (xa-air-v-dst-name (car d0s))) 1)
-                      (let ((vty (xa-air-v-param-type (car d0s))))
-                        (and (fx= (xa-be-x64-v-bytes vty) 64) (equal (nth 0 (xa-be-x64-vec-info vty)) "i8")))))
-          nil
-          (let* ((loc-map (at ctx 2)) (vmap (at ctx 3)) (fr (at ctx 4))
-                 (ax (xa-be-x64-v-op-xid (nth 0 a0) loc-map vmap fr))
-                 (bx (xa-be-x64-v-op-xid (nth 1 a0) loc-map vmap fr))
-                 (d1x (xa-be-x64-vreg-loc (xa-air-v-dst-name (car d1s)) loc-map vmap fr))
-                 (dg (xa-be-x64-op-gpr-id d1x)))
-            (if (or (fx< ax 0) (fx< bx 0)) nil
-              (let ((s1 (xa-be-x64-emit (list (if (equal op0 "v.cmpeq") 379 380) ax bx) st)))
-                (if (fx>= dg 0) (xa-be-x64-emit (list 383 dg) s1)
-                  (->> s1 (xa-be-x64-emit (list 383 11)) (xa-be-x64-store-gpr d1x 11)))))))))))
+;; 64-byte `(v.cmpeq|v.cmpgt a b)` + single-use `(v.movemask ... v)` fusion lives in `xa_be_x64_priv.aln` (`xa-be-x64-try-vcmp-mask512-ex`).
 
 ;; Detect pure boolean-join trampoline blocks J(p) -> (br p T F) [with optional 1-insn b1-normalize/eq0/ne0]
 ;; Soundness: p (and optional q) have total function use-cnt == 1, so neither T nor F nor any block reads p/q.

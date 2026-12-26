@@ -628,7 +628,7 @@
 ;; allocator, or xa-be-x64-wide-unlowered-p: a spilled vector, or a load / store whose base and offset both spilled) is
 ;; allocated again with every select sent to its fallback arm (128-bit arm, or scalar loop for direct-to-scalar
 ;; `xa-lvf` arms with `min_dc >= w256`, via xa-air-opt-lv-avx2-strip-fn), so it never fails to compile.
-;; Single implementation of `xa-be-x64-ra-remat-ipra` with optional opt-notes (`on-p`): records exact Design §4.8
+;; Single implementation of `xa-be-x64-ra-remat-ipra` with optional opt-notes (`on-p`): records exact Design sec. 4.8
 ;; wide-SIMD codes (`x64_wide_fast_ra_stripped`, `x64_wide_vec_unallocated`, `x64_wide_inst_unlowered`) when `on-p` is truthy.
 ;; Single-pass 2-bit block-attribute check (`bit 0 = lv-avx512`, `bit 1 = lv-avx2`), skipping nil-attr blocks in O(1).
 (def- xa-be-x64-lv-dual-bits ((blocks vec) (b i64) (nb i64) (m i64)) -> i64
@@ -2361,16 +2361,16 @@
       (xa-cmod-xcmdata cmod) (xa-cmod-xcmcold cmod) nil)))
 ;; Chunk count for `n` functions: about three functions per chunk, between 8 and 24, so the 8-thread pool can balance.
 (def- xa-be-x64-jit-par-nchunks (n) (let ((k (fx/ n 3))) (cond ((fx< k 8) 8) ((fx> k 24) 24) (t k))))
-;; Compile AIR-L functions to peepholed x86-64 IR lists, returning (irs . cmod). From 24 functions, non-sandbox units
-;; fan out over parallel chunk workers whose deterministic merge yields the sequential loop's IRs and module tables up
-;; to label names (so the linked package bytes are identical); sandbox units and smaller lists stay sequential.
+;; Compile AIR-L functions to peepholed x86-64 IR lists, returning (irs . cmod), tagging `fn-lbl-map` with `'xa-jit-mode`.
+;; Non-sandbox units of >=24 functions fan out over parallel chunk workers with deterministic merge; others stay sequential.
 (def xa-be-x64-jit-compile-irs (funcs fn-lbl-map data-map cmod fast-ra-p check-p o2-peep-p target acc)
   (if (null funcs)
     (cons (reverse acc) cmod)
-    (let ((n (if (and (null acc) (null (xa-cmod-sandbox-p cmod))) (xa-list-len funcs) 0)))
+    (let ((flm (put (if (null fn-lbl-map) (map) fn-lbl-map) 'xa-jit-mode t))
+          (n (if (and (null acc) (null (xa-cmod-sandbox-p cmod))) (xa-list-len funcs) 0)))
       (if (fx>= n 24)
-        (xa-be-x64-jit-par-compile-irs funcs n fn-lbl-map data-map cmod fast-ra-p check-p o2-peep-p)
-        (xa-be-x64-jit-compile-irs-seq funcs fn-lbl-map data-map cmod fast-ra-p check-p o2-peep-p target
+        (xa-be-x64-jit-par-compile-irs funcs n flm data-map cmod fast-ra-p check-p o2-peep-p)
+        (xa-be-x64-jit-compile-irs-seq funcs flm data-map cmod fast-ra-p check-p o2-peep-p target
           (xa-be-x64-compute-nogc-fns-o2 funcs (xa-cmod-o2-strict-p cmod))
           (if fast-ra-p nil (xa-be-x64-mk-nhr-ctx-o2 funcs target (xa-cmod-o2-strict-p cmod))) acc)))))
 ;; Compile lowered AIR-L user and top-level function lists to x86-64 IR and emit the W^X JIT image; tail-called from
