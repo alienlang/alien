@@ -456,6 +456,79 @@
       (assert-equal "wide 5000-key object reparse ok + count" t (and (car wpo2) (fx= (len (cdr wpo2)) 5000)))
       (assert-equal "wide 5000-key object reparse all keys/vals" t (verify-wide-obj (cdr wpo2) 0 5000)))))
 
+
+;; Builds n records whose "a" member is member, with distinct ids.
+(def- cache-rows ((sb !strbuf) (i i64) (n i64) (member str)) -> !strbuf
+  (if (fx>= i n)
+    sb
+    (cache-rows (strbuf-push-str! sb (cat (if (fx= i 0) "[" ",") "{\"a\":" member ",\"id\":" (str i) "}")) (fx+ i 1) n member)))
+
+;; A closed array of n records sharing member, optionally followed by one raw extra record.
+(def- cache-doc ((n i64) (member str) (extra str)) -> str
+  (strbuf-to-str (strbuf-push-byte! (strbuf-push-str! (cache-rows (strbuf-new 4096) 0 n member) extra) 93)))
+
+;; Builds many small three-record arrays whose strings are long bracket runs.
+(def- hostile-rows ((sb !strbuf) (i i64) (n i64) (brackets str)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str (strbuf-push-byte! sb 125))
+    (let ((rec (cat "{\"a\":\"" brackets "\",\"b\":{\"x\":[1,2,3]}}")))
+      (hostile-rows
+        (strbuf-push-str! sb (cat (if (fx= i 0) "{" ",") "\"u" (str i) "\":[" rec "," rec "," rec "]"))
+        (fx+ i 1) n brackets))))
+
+;; Verifies exact repeated-container reuse in long arrays, its depth limits, and small hostile arrays.
+(def- test-container-cache () (!io)
+  (let* ((member "{\"color\":\"blue\",\"grade\":7,\"z\":1}")
+         (doc (cache-doc 520 member ",{\"a\":{\"color\":\"bluX\",\"grade\":7,\"z\":1},\"id\":20}"))
+         (r (sjson/decode doc))
+         (rows (cdr r))
+         (nested (get (at rows 519) "a")))
+    (assert-equal "cache doc ok" 'ok (car r))
+    (assert-equal "cache roundtrip" doc (sjson/encode rows))
+    ;; The last member shares its first seven and last four bytes with the cached one, so only
+    ;; the full byte compare can reject it.
+    (assert-equal "same head and tail, different middle" "bluX" (get (get (at rows 520) "a") "color"))
+    (assert-equal "cached member value" "blue" (get nested "color"))
+    (let ((mutated (put nested "color" "red")))
+      (assert-equal "persistent put result" "red" (get mutated "color"))
+      (assert-equal "persistent put leaves cached member" "blue" (get nested "color"))
+      (assert-equal "persistent put does not alias cached member" "blue"
+                    (get (get (at rows 518) "a") "color")))
+    (assert-equal "trailing garbage after cache hits" 'err (car (sjson/decode (cat doc " x"))))
+    (assert-equal "duplicate key after cache hits" 'err
+                  (car (sjson/decode (cache-doc 520 member ",{\"a\":{\"k\":1,\"k\":2},\"id\":20}"))))
+    (assert-equal "duplicate key inside repeated member" 'err
+                  (car (sjson/decode (cache-doc 520 "{\"k\":1,\"k\":2,\"z\":1}" "")))))
+  (let* ((tricky "{\"s\":\"{[\\\"}]\\\\\",\"t\":[1,2]}")
+         (doc (cache-doc 520 tricky ""))
+         (r (sjson/decode doc)))
+    (assert-equal "braces and escapes in cached strings ok" 'ok (car r))
+    (assert-equal "braces and escapes roundtrip" doc (sjson/encode (cdr r))))
+  ;; Repeated members at the shallow/deep parser boundary and at the overall depth limit.
+  ;; The outer array and record add two levels around each member.
+  (let* ((d13 (cache-doc 520 (cat (s/repeat "[" 12) "{\"x\":1}" (s/repeat "]" 12)) ""))
+         (d14 (cache-doc 520 (cat (s/repeat "[" 13) "{\"x\":1}" (s/repeat "]" 13)) ""))
+         (d125 (cache-doc 520 (cat (s/repeat "[" 125) "1" (s/repeat "]" 125)) ""))
+         (d126 (cache-doc 520 (cat (s/repeat "[" 125) "[1]" (s/repeat "]" 125)) ""))
+         (d127 (cache-doc 520 (cat (s/repeat "[" 127) "1" (s/repeat "]" 127)) "")))
+    (assert-equal "depth 15 repeated member" d13 (sjson/encode (cdr (sjson/decode d13))))
+    (assert-equal "depth 16 repeated member" d14 (sjson/encode (cdr (sjson/decode d14))))
+    (assert-equal "depth 127 repeated member ok" 'ok (car (sjson/decode d125)))
+    (assert-equal "depth 128 repeated member ok" 'ok (car (sjson/decode d126)))
+    (assert-equal "depth 129 repeated member rejected" 'err (car (sjson/decode d127))))
+  (assert-equal "invalid hex digit 0" 'err (car (sjson/decode "\"\\uG000\"")))
+  (assert-equal "invalid hex digit 1" 'err (car (sjson/decode "\"\\u0G00\"")))
+  (assert-equal "invalid hex digit 2" 'err (car (sjson/decode "\"\\u00G0\"")))
+  (assert-equal "invalid hex digit 3" 'err (car (sjson/decode "\"\\u000G\"")))
+  ;; Small arrays never seed containers, so bracket-filled strings in thousands of them stay linear.
+  (let* ((doc (hostile-rows (strbuf-new 1048576) 0 3000 (s/repeat "[" 400)))
+         (t0 (sys-time-ns))
+         (r (sjson/decode doc))
+         (ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+    (assert-equal "hostile bracket strings ok" 'ok (car r))
+    (assert-equal "hostile bracket strings count" 3000 (len (cdr r)))
+    (if (fx< ms 1000) t (error (cat "ASSERTION FAILED: hostile small arrays took " (str ms) " ms")))))
+
 ;; Runs every regression and returns the success marker.
 (def main () (!io !try)
   (progn
@@ -466,4 +539,5 @@
     (test-rfc8259-edges)
     (test-swar-u64-paths)
     (test-wave7r-regressions)
+    (test-container-cache)
     "ALL_TESTS_PASSED"))
