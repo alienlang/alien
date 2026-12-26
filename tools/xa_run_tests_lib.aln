@@ -332,6 +332,7 @@
       "tests/core/swiss_map_r1_test.aln"
       "tests/stdlib/formats/jsonschema_test.aln" "tests/stdlib/formats/jsonschema_hostile_test.aln"
       "tests/stdlib/formats/jsonschema_regress_test.aln" "tests/stdlib/formats/jsonschema_w8f_test.aln"
+      "tests/stdlib/formats/jmespath_parse_w8o_test.aln"
       "tests/stdlib/data/datalog_test.aln" "tests/stdlib/data/datalog_w8h_test.aln" "tests/stdlib/data/datalog_hostile_test.aln"
       "tests/stdlib/text/textidx_test.aln" "tests/stdlib/text/textidx_edge_test.aln"
       "tests/act_harness_common.aln" "tests/act_auth_check.aln" "tests/act_tcp_check.aln"
