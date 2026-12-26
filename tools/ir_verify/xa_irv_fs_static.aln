@@ -1627,6 +1627,13 @@
 ;; Interpret the block starting at `j` from its in-state; returns `(vec w err)`.
 (def- xav-sd-block ((j i64) (g vec) (w vec)) -> vec (xav-sd-walk j j (get (at w 0) j) t g w))
 
+;; True when `ins` at `j` is the `movzx r, r8` of an adjacent `setcc r8; movzx r, r8` pair on one register. `setcc` writes
+;; only the low byte and `movzx` drops every other bit, so `r` is exactly 0 or 1 and keeps nothing of its old value, even
+;; a static pointer. Jumps land on labels only, so `j - 1` is the sole predecessor of this non-label instruction.
+(def- xav-sd-setcc-zx-p ((im map) (j i64) (ins list) (x64 bool)) -> bool
+  (and x64 (equal (car ins) 141) (fx> j 0)
+       (let ((p (get im (fx- j 1)))) (and (equal (car p) 140) (fx= (xav-list-len p) 3) (equal (nth 2 p) (nth 1 ins))))))
+
 ;; Interpret instruction `j` (of the block starting at `b`) in state `st` and continue along the fall-through path.
 (def- xav-sd-walk ((b i64) (j i64) (st vec) (first bool) (g vec) (w vec)) -> vec
   (let* ((im (at g 0)) (n (at g 2)) (x64 (at g 3)))
@@ -1641,7 +1648,9 @@
           ((xav-sd-tail-p ins x64 g) (xav-sd-walk-call b j ins st g w t))
           ((if x64 (equal (car ins) 21) (eq (car ins) 'ret)) (xav-sd-exit st (vec (at g 5) j x64) g w))
           (t (let* ((ctx (vec (at g 5) j x64))
-                    (r (if x64 (xav-sd-x64-step st ins (at g 4) ctx) (xav-sd-a64-step st ins (at g 4) ctx))))
+                    (r (cond ((xav-sd-setcc-zx-p im j ins x64) (cons (xav-sd-cc (xav-sd-set st (nth 1 ins) (xav-sd-iv 0 1 nil)) nil) ""))
+                             (x64 (xav-sd-x64-step st ins (at g 4) ctx))
+                             (t (xav-sd-a64-step st ins (at g 4) ctx)))))
                (if (not (equal (cdr r) "")) (vec w (cdr r)) (xav-sd-ctl b j ins (car r) g w)))))))))
 
 ;; True when `ins` calls something other than the bounds trap.

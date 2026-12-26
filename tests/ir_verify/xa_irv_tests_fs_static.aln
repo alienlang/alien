@@ -638,12 +638,37 @@
             (xav-sd-x1 "(15 0 'xsd_b') (14 1 7 0) (22 1 7) (6 'ne' 2) (40 0 0 7) (163 0 0) (21) (0 2) (163 0 0) (21)" b)
             ok "provably inside [0, "))))
 
+;; `setcc r8; movzx r, r8` over a register that held a static pointer (`warm_open` of the warm KVM bench): the pair is
+;; exactly 0 or 1, while a lone half, another register, a write or a jump between the halves keeps the taint.
+(def- xav-sd-cases-setcc () -> list
+  (let* ((ok (xav-sd-ok)) (b (xav-sd-rb)) (bad "static-derived value with unknown row or offset passed to a call")
+         (g (list "g" "t" "(1 0 2) (21)"))
+         (m (lambda ((nm str) (body str) (want str)) -> list
+              (list nm (xav-sd-xm (list g (list "f" "t" (cat "(15 0 'xsd_b') (163 2 2) " body " (1 2 0) (9 'xfn:g') (163 0 0) (21)"))) b) ok want)))
+         (x (lambda ((nm str) (disp str) (want str)) -> list
+              (list nm (xav-sd-x1 (cat "(15 0 'xsd_b') (15 1 'xsd_b') (10 7 2) (140 'ge' 0) (141 0) (40 6 1 0 " disp ") (163 0 0) (163 1 1) (21)") b) ok want))))
+    (list
+      (funcall m "sd-setcc-pair-pos" "(10 7 2) (140 'ge' 0) (141 0)" "")
+      (funcall m "sd-setcc-join-pos" "(28 7 7) (6 'ne' 2) (163 0 0) (0 2) (10 7 2) (140 'ge' 0) (141 0)" "")
+      (funcall m "sd-setcc-join-nopair-neg" "(28 7 7) (6 'ne' 2) (163 0 0) (0 2) (10 7 2)" bad)
+      (funcall m "sd-setcc-no-movzx-neg" "(28 7 7) (6 'ne' 2) (163 0 0) (0 2) (10 7 2) (140 'ge' 0)" bad)
+      (funcall m "sd-setcc-no-setcc-neg" "(10 7 2) (141 0)" bad)
+      (funcall m "sd-setcc-cmp-same-reg-neg" "(22 7 0) (141 0)" bad)
+      (funcall m "sd-setcc-movsx-neg" "(10 7 2) (140 'ge' 0) (145 8 0 0)" bad)
+      (funcall m "sd-setcc-other-reg-neg" "(10 7 2) (140 'ge' 6) (141 0)" bad)
+      (funcall m "sd-setcc-rewrite-between-neg" "(10 7 2) (140 'ge' 0) (15 0 'xsd_b') (141 0)" bad)
+      (funcall m "sd-setcc-jump-between-neg" "(10 7 2) (6 'l' 3) (140 'ge' 0) (0 3) (141 0)" bad)
+      (funcall m "sd-setcc-repoint-neg" "(10 7 2) (140 'ge' 0) (141 0) (28 7 7) (6 'ne' 2) (15 0 'xsd_b') (0 2)" bad)
+      (funcall x "sd-setcc-index-pos" "14" "")
+      (funcall x "sd-setcc-index-low-neg" "-1" "provably inside [0, ")
+      (funcall x "sd-setcc-index-oob-neg" "15" "provably inside [0, "))))
+
 ;; Every self-test case `(label dump-text sdf want-substring)` ("" = must pass).
 (def- xav-sd-cases () -> list
   (append (xav-sd-cases-rows) (xav-sd-cases-basic) (xav-sd-cases-cmp) (xav-sd-cases-call) (xav-sd-cases-stack)
           (xav-sd-cases-frame) (xav-sd-cases-fp) (xav-sd-cases-rel) (xav-sd-cases-atomic) (xav-sd-cases-isr)
           (xav-sd-cases-r3) (xav-sd-cases-r4) (xav-sd-cases-r5) (xav-sd-cases-r6) (xav-sd-cases-r7)
-          (xav-sd-cases-modres)))
+          (xav-sd-cases-modres) (xav-sd-cases-setcc)))
 
 ;; Run every self-test case.
 (def- xav-sd-self-loop ((cs list) (n i64)) -> (pair bool str)
