@@ -5053,6 +5053,44 @@
         ("--strict-types" "--caps" "io") "SCICOMP_FUZZ_OK" 268435456 (o2 o2gc))
       (rat run-scicomp-parity) (ra run-scicomp-oracle)))))
 
+;; Section jsonschema: zero-caps strict compiles of JSON Schema, JSON Patch, and JMESPath, compliance/property/Wave-8F
+;; SWAR parity across all modes, AArch64, and Wasm32 compact/no-tail-call, regressions, and hostile fuzzing.
+(def- section-row-jsonschema () (!io !fs !exec !dyn)
+  (sec "jsonschema" '((rat run-pdf-compiles
+                        ("jtools.jsonpatch" "jsonschema_format" "jsonschema_dfa" "jsonschema_compile" "jsonschema_fast" "jsonschema" "query.jmespath_parse" "query.jmespath"))
+    (ra run-opt-fallback-dual "jsonschema_fast (13 @opt-hot)" "lib/document_mods/jsonschema_fast.aln")
+    (r run-marker-check "jsonschema/jsonpatch/jmespath hot kernels x86-64 -O2 --opt-notes --fail-on-opt-fallback"
+      (alien "-O2" "--target" "x86-64-linux" "--check-only" "--strict-types" "--caps" "none" "--opt-notes" "--fail-on-opt-fallback"
+        "--opt-notes-fn" "jsonschema/fd-obj-loop" "--opt-notes-fn" "jsonschema/fd-plan-obj" "--opt-notes-fn" "jsonschema/fd-plan-obj-found"
+        "--opt-notes-fn" "jsonschema/fd-plan-num-f64" "--opt-notes-fn" "jsonschema/fd-enum-s" "--opt-notes-fn" "jsonschema/fd-arr-str-loop"
+        "--opt-notes-fn" "jsonschema_dfa/run-class" "--opt-notes-fn" "jtools.jsonpatch/sdiff-fold-step" "--opt-notes-fn" "jtools.jsonpatch/ident-step-1"
+        "--opt-notes-fn" "jtools.jsonpatch/obj-ident-fold?" "--opt-notes-fn" "jtools.jsonpatch/apply-root-obj" "--opt-notes-fn" "query.jmespath/plan-filter-1pass-i"
+        "--opt-notes-fn" "query.jmespath/plan-filter-wide-i" "--opt-notes-fn" "query.jmespath/plan-len-filter-2i" "--opt-notes-fn" "query.jmespath/plan-sum-fx"
+        "--opt-notes-fn" "query.jmespath/plan-ext-flt" "--opt-notes-fn" "query.jmespath/plan-minby-flt" "--opt-notes-fn" "query.jmespath/eval-mhash-entry"
+        "--opt-notes-fn" "query.jmespath/eval-plan" "--opt-notes-fn" "query.jmespath/eval-plan-hi" "--lib-dir" "lib" "--file"
+        "tests/stdlib/formats/jsonschema_regress_test.aln") nil nil)
+    (r run-marker-check "jsonschema hot kernels aarch64 -O2 --opt-notes --fail-on-opt-fallback"
+      (alien "-O2" "--target" "aarch64-linux" "--check-only" "--strict-types" "--caps" "none" "--opt-notes" "--fail-on-opt-fallback"
+        "--opt-notes-fn" "jsonschema/fd-obj-loop" "--opt-notes-fn" "jsonschema/fd-plan-arr" "--opt-notes-fn" "jsonschema/fd-arr-str-loop"
+        "--lib-dir" "lib" "--file" "tests/stdlib/formats/jsonschema_regress_test.aln") nil nil)
+    (ra run-modes "jsonschema compliance + RFC 6902/7396 property + JMESPath suite --strict-types --caps none"
+      "tests/stdlib/formats/jsonschema_test.aln" strict "ALL_TESTS_PASSED" all)
+    (rat run-pure-a64 "jsonschema" "tests/stdlib/formats/jsonschema_test.aln")
+    (rat run-jsonschema-wasi-strict)
+    (ra run-modes "jsonschema_w8f Wave-8F SWAR/calendar/O(1)-stack parity --strict-types --caps none"
+      "tests/stdlib/formats/jsonschema_w8f_test.aln" strict "ALL_TESTS_PASSED" all)
+    (rat run-pure-a64 "jsonschema_w8f" "tests/stdlib/formats/jsonschema_w8f_test.aln")
+    (rat run-pure-wasm32-compact "jsonschema_w8f" "tests/stdlib/formats/jsonschema_w8f_test.aln")
+    (ra run-modes "jsonschema_regress review regressions C1 H1-H4 M1-M4 L1 L2 --strict-types --caps none"
+      "tests/stdlib/formats/jsonschema_regress_test.aln" strict "ALL_TESTS_PASSED" all)
+    (rat run-pure-a64 "jsonschema_regress" "tests/stdlib/formats/jsonschema_regress_test.aln")
+    (ra run-modes "jsonschema_hostile crafted attacks + 65,000 mutants (0 raises, < 250 ms each)" "tests/stdlib/formats/jsonschema_hostile_test.aln"
+      ("--strict-types" "--caps" "io,fs-ro") "ALL_TESTS_PASSED" (o2 o2gc))
+    (rat run-a64-file nil "[SKIP] jsonschema_hostile aarch64 -O2: qemu-aarch64 not found" "jsonschema_hostile_a64"
+      "jsonschema_hostile build aarch64 -O2" ("-O2" "--target" "aarch64-linux" "--strict-types" "--caps" "io,fs-ro")
+      "tests/stdlib/formats/jsonschema_hostile_test.aln" "jsonschema_hostile crafted + 6,000 mutants aarch64 -O2 (qemu-aarch64)" "main-quick"
+      "ALL_TESTS_PASSED"))))
+
 ;; Section rows, part 12 of 12, in `all` execution order (see section-table).
 (def- section-rows-10 () (!io !fs !exec !dyn)
   (list
@@ -5131,39 +5169,7 @@
       (ra run-modes-call "html5_hostile 60,000 document/selector mutants: 0 raises" "tests/stdlib/formats/markup/html5_hostile_test.aln"
         ("--strict-types" "--caps" "io,fs-ro,try") "fuzz60k" nil "FUZZ60K_PASSED" (o2 o2gc))
       (rat run-html5-c-sanitizer)))
-    ;; Section jsonschema: zero-caps strict compiles of the JSON Schema, JSON Patch and JMESPath modules, the compliance
-    ;; and property suite and the review regressions in every mode and on AArch64, and the hostile suite at -O2 and GC64K
-    ;; plus its quick AArch64 form.
-    (sec "jsonschema" '((rat run-pdf-compiles
-                          ("jtools.jsonpatch" "jsonschema_format" "jsonschema_dfa" "jsonschema_compile" "jsonschema_fast" "jsonschema" "query.jmespath_parse" "query.jmespath"))
-      (ra run-opt-fallback-dual "jsonschema_fast (13 @opt-hot)" "lib/document_mods/jsonschema_fast.aln")
-      (r run-marker-check "jsonschema/jsonpatch/jmespath hot kernels x86-64 -O2 --opt-notes --fail-on-opt-fallback"
-        (alien "-O2" "--target" "x86-64-linux" "--check-only" "--strict-types" "--caps" "none" "--opt-notes" "--fail-on-opt-fallback"
-          "--opt-notes-fn" "jsonschema/fd-obj-loop" "--opt-notes-fn" "jsonschema/fd-plan-obj" "--opt-notes-fn" "jsonschema/fd-plan-obj-found"
-          "--opt-notes-fn" "jsonschema/fd-plan-num-f64" "--opt-notes-fn" "jsonschema/fd-enum-s" "--opt-notes-fn" "jsonschema/fd-arr-str-loop"
-          "--opt-notes-fn" "jsonschema_dfa/run-class" "--opt-notes-fn" "jtools.jsonpatch/sdiff-fold-step" "--opt-notes-fn" "jtools.jsonpatch/ident-step-1"
-          "--opt-notes-fn" "jtools.jsonpatch/obj-ident-fold?" "--opt-notes-fn" "jtools.jsonpatch/apply-root-obj" "--opt-notes-fn" "query.jmespath/plan-filter-1pass-i"
-          "--opt-notes-fn" "query.jmespath/plan-filter-wide-i" "--opt-notes-fn" "query.jmespath/plan-len-filter-2i" "--opt-notes-fn" "query.jmespath/plan-sum-fx"
-          "--opt-notes-fn" "query.jmespath/plan-ext-flt" "--opt-notes-fn" "query.jmespath/plan-minby-flt" "--opt-notes-fn" "query.jmespath/eval-mhash-entry"
-          "--opt-notes-fn" "query.jmespath/eval-plan" "--opt-notes-fn" "query.jmespath/eval-plan-hi" "--lib-dir" "lib" "--file"
-          "tests/stdlib/formats/jsonschema_regress_test.aln") nil nil)
-      (r run-marker-check "jsonschema hot kernels aarch64 -O2 --opt-notes --fail-on-opt-fallback"
-        (alien "-O2" "--target" "aarch64-linux" "--check-only" "--strict-types" "--caps" "none" "--opt-notes" "--fail-on-opt-fallback"
-          "--opt-notes-fn" "jsonschema/fd-obj-loop" "--opt-notes-fn" "jsonschema/fd-plan-arr" "--opt-notes-fn" "jsonschema/fd-arr-str-loop"
-          "--lib-dir" "lib" "--file" "tests/stdlib/formats/jsonschema_regress_test.aln") nil nil)
-      (ra run-modes "jsonschema compliance + RFC 6902/7396 property + JMESPath suite --strict-types --caps none"
-        "tests/stdlib/formats/jsonschema_test.aln" strict "ALL_TESTS_PASSED" all)
-      (rat run-pure-a64 "jsonschema" "tests/stdlib/formats/jsonschema_test.aln")
-      (rat run-jsonschema-wasi-strict)
-      (ra run-modes "jsonschema_regress review regressions C1 H1-H4 M1-M4 L1 L2 --strict-types --caps none"
-        "tests/stdlib/formats/jsonschema_regress_test.aln" strict "ALL_TESTS_PASSED" all)
-      (rat run-pure-a64 "jsonschema_regress" "tests/stdlib/formats/jsonschema_regress_test.aln")
-      (ra run-modes "jsonschema_hostile crafted attacks + 65,000 mutants (0 raises, < 250 ms each)" "tests/stdlib/formats/jsonschema_hostile_test.aln"
-        ("--strict-types" "--caps" "io,fs-ro") "ALL_TESTS_PASSED" (o2 o2gc))
-      (rat run-a64-file nil "[SKIP] jsonschema_hostile aarch64 -O2: qemu-aarch64 not found" "jsonschema_hostile_a64"
-        "jsonschema_hostile build aarch64 -O2" ("-O2" "--target" "aarch64-linux" "--strict-types" "--caps" "io,fs-ro")
-        "tests/stdlib/formats/jsonschema_hostile_test.aln" "jsonschema_hostile crafted + 6,000 mutants aarch64 -O2 (qemu-aarch64)" "main-quick"
-        "ALL_TESTS_PASSED")))
+    (section-row-jsonschema)
     ;; Section datalog: zero-caps strict compiles of all 7 datalog/unify modules, 150-check exact semi-naive == naive
     ;; + stratification/safety + unification/SLD + review regressions with pinned SHA-256 parity across all modes + AArch64,
     ;; and crafted hostile + 60,000-mutant fuzz suite across all modes + AArch64.
