@@ -486,47 +486,54 @@
   (def- quad4-x2-no0-fn ((mo i64)) -> i64
     (quad4-x2-no0 mo))
 
-  ;; Single-branch counted do-while 4-stream X1 inner loop for depth == 9 (24 B/iter, constant sh=55, 0 `and 2047`, 0 BCE).
+  ;; Loads one depth-9 lane window: 8 bytes at byte cursor `k` with `q & 63` bits already used from the top. The sentinel in bit 0
+  ;; travels with every shift, so `i64-ctz` later returns the total number of used bits.
+  (defmacro d9-window (s k q) `(u64-shl (u64-or (bytes-u64-at ,s ,k) 1) (u64-or ,q 0)))
+
+  ;; Decodes the fifth depth-9 symbol from the top 9 bits of window `b` (its width and symbol still packed).
+  (defmacro d9-entry (tab b) `(i32-vec-ref ,tab (u64-to-fx (u64-shr ,b 55))))
+
+  ;; Recovers the biased bit cursor (`cursor - 57`) from a `(k, q)` lane.
+  (defmacro d9-cursor (k q) `(fx- (fx+ (fxshl ,k 3) 7) (fxand ,q 63)))
+
+  ;; Single-branch counted do-while 4-stream X1 inner loop for depth == 9 (20 B/iter, constant shift 55, 0 `and 2047`).
+  ;; Each lane carries `(k, q)`: a byte cursor and a residual shift. `k` advances once four widths are known, so the next window load
+  ;; overlaps the fifth lookup, whose raw entry is added to `q` afterwards (the shifts ignore its symbol bits above bit 7).
+  ;; On entry `(q & 63) <= 7 + 9 = 16`, so five codes of at most 9 bits end by bit `16 + 5 * 9 = 61` of the 64-bit window.
   (def- quad4-x1-d9 ((s str) (tab (&i32-vec 2048)) (n i64)
-                     (ap i64) (cp i64) (dp i64) (ep i64)
+                     (ka i64) (kc i64) (kd i64) (ke i64) (qa i64) (qc i64) (qd i64) (qe i64)
                      (oa i64) (oc i64) (od i64) (oe i64) (out !u8-vec)) -> !u8-vec
-    (let* ((bA0 (u64-shl (u64-or (bytes-u64-at s (fxshr ap 3)) 1) (u64-and (u64-xor (u64-or ap 0) 7) 7)))
-           (bC0 (u64-shl (u64-or (bytes-u64-at s (fxshr cp 3)) 1) (u64-and (u64-xor (u64-or cp 0) 7) 7)))
-           (bD0 (u64-shl (u64-or (bytes-u64-at s (fxshr dp 3)) 1) (u64-and (u64-xor (u64-or dp 0) 7) 7)))
-           (bE0 (u64-shl (u64-or (bytes-u64-at s (fxshr ep 3)) 1) (u64-and (u64-xor (u64-or ep 0) 7) 7))))
+    (let* ((bA0 (d9-window s ka qa)) (bC0 (d9-window s kc qc)) (bD0 (d9-window s kd qd)) (bE0 (d9-window s ke qe)))
       (decode-quad-x1-2 tab 55 out bA0 bC0 bD0 bE0 oa oc od oe 0 bA2 bC2 bD2 bE2 o2
         (decode-quad-x1-2 tab 55 o2 bA2 bC2 bD2 bE2 oa oc od oe 2 bA4 bC4 bD4 bE4 o4
-          (decode-quad-x1-2 tab 55 o4 bA4 bC4 bD4 bE4 oa oc od oe 4 bA6 bC6 bD6 bE6 o6
-            (let ((ap1 (fx- (fxor ap 7) (i64-ctz bA6))) (cp1 (fx- (fxor cp 7) (i64-ctz bC6)))
-                  (dp1 (fx- (fxor dp 7) (i64-ctz bD6))) (ep1 (fx- (fxor ep 7) (i64-ctz bE6)))
-                  (n1 (fx- n 1)))
-              (if (fx> n1 0)
-                (quad4-x1-d9 s tab n1 ap1 cp1 dp1 ep1 (fx+ oa 6) (fx+ oc 6) (fx+ od 6) (fx+ oe 6) o6)
-                (quad4-exit o6 ap1 cp1 dp1 ep1 (fxor (fx+ oa 6) (fxshl (fx+ oc 6) 27)) (fxor (fx+ od 6) (fxshl (fx+ oe 6) 27))))))))))
+          (let* ((tA (i64-ctz bA4)) (ka1 (fx- ka (fxshr tA 3))) (tC (i64-ctz bC4)) (kc1 (fx- kc (fxshr tC 3)))
+                 (tD (i64-ctz bD4)) (kd1 (fx- kd (fxshr tD 3))) (tE (i64-ctz bE4)) (ke1 (fx- ke (fxshr tE 3)))
+                 (eA (d9-entry tab bA4)) ((o5 !u8-vec) (u8-vec-set o4 (fx+ oa 4) (fxand (fxshr eA 8) 255))) (qa1 (fx+ (fxand tA 7) eA))
+                 (eC (d9-entry tab bC4)) ((o6 !u8-vec) (u8-vec-set o5 (fx+ oc 4) (fxand (fxshr eC 8) 255))) (qc1 (fx+ (fxand tC 7) eC))
+                 (eD (d9-entry tab bD4)) (qd1 (fx+ (fxand tD 7) eD)) ((o7 !u8-vec) (u8-vec-set o6 (fx+ od 4) (fxand (fxshr eD 8) 255)))
+                 (eE (d9-entry tab bE4)) ((o8 !u8-vec) (u8-vec-set o7 (fx+ oe 4) (fxand (fxshr eE 8) 255))) (qe1 (fx+ (fxand tE 7) eE))
+                 (n1 (fx- n 1)))
+            (if (fx> n1 0)
+              (quad4-x1-d9 s tab n1 ka1 kc1 kd1 ke1 qa1 qc1 qd1 qe1 (fx+ oa 5) (fx+ oc 5) (fx+ od 5) (fx+ oe 5) o8)
+              (quad4-exit o8 (d9-cursor ka1 qa1) (d9-cursor kc1 qc1) (d9-cursor kd1 qd1) (d9-cursor ke1 qe1)
+                          (fxor (fx+ oa 5) (fxshl (fx+ oc 5) 27)) (fxor (fx+ od 5) (fxshl (fx+ oe 5) 27)))))))))
 
-  ;; Bounds-checked 4-stream X1 depth-9 batch entry with explicit 20/30-bit range proofs matching `quad4-batch` so
-  ;; `quad4-x1-d9` gets full R5 IV-unboxing + `cntub|`/`cntlb|`/`ub3u|` 0-BCE (0 inner-loop bounds checks!).
+  ;; Range-checked depth-9 batch entry over `(k, q)` lanes: `o <= len - 16 - 16n` lets `quad4-x1-d9` store with 0 bounds checks, and
+  ;; `k >= 8n` keeps every window load in range (four codes move `k` back at most 6 bytes). A rejected batch keeps its cursors.
   (def- quad4-batch-d9 ((s str) (tab (&i32-vec 2048)) (n0 i64)
-                        (ap0 i64) (cp0 i64) (dp0 i64) (ep0 i64)
+                        (ka0 i64) (kc0 i64) (kd0 i64) (ke0 i64) (qa i64) (qc i64) (qd i64) (qe i64)
                         (oa0 i64) (oc0 i64) (od0 i64) (oe0 i64) (out !u8-vec)) -> !u8-vec
-    (if (or (not (fx= (fxshr (fxor ap0 (fxor cp0 (fxor dp0 ep0))) 30) 0))
-            (fx< n0 1) (fx> n0 1048575))
-      (quad4-exit out ap0 cp0 dp0 ep0
-                  (fxor (fxand oa0 134217727) (fxshl (fxand oc0 134217727) 27))
-                  (fxor (fxand od0 134217727) (fxshl (fxand oe0 134217727) 27)))
-      (let* ((n (fxand n0 1048575))
-             (ap (fxand ap0 1073741823)) (cp (fxand cp0 1073741823))
-             (dp (fxand dp0 1073741823)) (ep (fxand ep0 1073741823))
-             (oa (fxand oa0 134217727)) (oc (fxand oc0 134217727))
-             (od (fxand od0 134217727)) (oe (fxand oe0 134217727))
-             (lim (fx- (u8-vec-len out) 16)) (slim (fx- (len s) 8))
-             (slim64 (fxshl slim 3)) (n16 (fxshl n 4)) (n64 (fxshl n 6)) (olim (fx- lim n16)))
-        (if (or (fx< n 1) (fx> n 1048575) (fx< lim 0) (fx< slim 0)
-                (fx> oa olim) (fx> oc olim) (fx> od olim) (fx> oe olim)
-                (fx< ap n64) (fx< cp n64) (fx< dp n64) (fx< ep n64)
-                (fx> ap slim64) (fx> cp slim64) (fx> dp slim64) (fx> ep slim64))
-          (quad4-exit out ap cp dp ep (fxor oa (fxshl oc 27)) (fxor od (fxshl oe 27)))
-          (quad4-x1-d9 s tab n ap cp dp ep oa oc od oe out)))))
+    (let* ((n (fxand n0 1048575))
+           (ka (fxand ka0 134217727)) (kc (fxand kc0 134217727)) (kd (fxand kd0 134217727)) (ke (fxand ke0 134217727))
+           (oa (fxand oa0 134217727)) (oc (fxand oc0 134217727)) (od (fxand od0 134217727)) (oe (fxand oe0 134217727))
+           (lim (fx- (u8-vec-len out) 16)) (slim (fx- (len s) 8)) (n8 (fxshl n 3)) (olim (fx- lim (fxshl n 4))))
+      (if (or (fx< n 1) (fx> n 1048575) (fx< lim 0) (fx< slim 0)
+              (fx> oa olim) (fx> oc olim) (fx> od olim) (fx> oe olim)
+              (fx< ka n8) (fx< kc n8) (fx< kd n8) (fx< ke n8)
+              (fx> ka slim) (fx> kc slim) (fx> kd slim) (fx> ke slim))
+        (quad4-exit out (d9-cursor ka qa) (d9-cursor kc qc) (d9-cursor kd qd) (d9-cursor ke qe)
+                    (fxor oa (fxshl oc 27)) (fxor od (fxshl oe 27)))
+        (quad4-x1-d9 s tab n ka kc kd ke qa qc qd qe oa oc od oe out))))
 
   ;; Unified outer batch driver (~4 iters per 128 KiB block) feeding single-branch quad4-batch (X2 or X1).
   (def- quad4-driver ((s str) (has-x2 bool) (tab (&i32-vec 2048)) (sh i64)
@@ -542,11 +549,8 @@
            (rd (fx- (fx+ lb (fx* left 3)) od))
            (re (fx- (fx+ lb total) oe))
            (mo (b/min-size (b/min-size ra rc) (b/min-size rd re)))
-           (d9? (and (not has-x2) (fx= sh 55)))
            (lim (fx- (u8-vec-len out) 16))
-           (no0 (cond (has-x2 (quad4-x2-no0 mo))
-                      (d9? (fxshr (fx* mo 10922) 16))
-                      (t (fxshr (fx* mo 13107) 16))))
+           (no0 (if has-x2 (quad4-x2-no0 mo) (fxshr (fx* mo 13107) 16)))
            (no (b/min-size no0 (fxshr (fx- lim oe) 4)))
            (md (b/min-size (b/min-size (fx- ap af) (fx- cp cf)) (b/min-size (fx- dp df) (fx- ep ef))))
            (ma (b/min-size (b/min-size ap cp) (b/min-size dp ep)))
@@ -554,13 +558,14 @@
              (cond
                ((fx< md 0) 0)
                (has-x2 (fxshr md 6))
-               (d9? (b/min-size (fxshr ma 6) (fx+ 1 (fxshr (fx* md 1213) 16))))
                ((fx>= sh 56) (b/min-size (fxshr ma 6) (fx+ 1 (fxshr (fx* md (cond ((fx>= sh 60) 3276) ((fx>= sh 58) 2184) (t 1638))) 16))))
                (t (quad4-x1-nb md ma sh))))
            (n (b/min-size no nb)))
       (if (fx>= n 1)
-        (let* (((o0 !u8-vec) (if d9?
-                               (quad4-batch-d9 s tab n ap cp dp ep oa oc od oe out)
+        (let* (((o0 !u8-vec) (if (and (not has-x2) (fx= sh 55))
+                               (quad4-batch-d9 s tab n (fxshr ap 3) (fxshr cp 3) (fxshr dp 3) (fxshr ep 3)
+                                               (fxand (fxxor ap 7) 7) (fxand (fxxor cp 7) 7) (fxand (fxxor dp 7) 7) (fxand (fxxor ep 7) 7)
+                                               oa oc od oe out)
                                (quad4-batch s has-x2 tab sh n ap cp dp ep oa oc od oe out)))
                (u (u8-vec-len o0))
                (ap1 (fx- (u8-vec-u32-at o0 (fx- u 32)) 57))
@@ -584,7 +589,7 @@
            (end-off (fx+ lbase total))
            (ac (fxor a (fxshl c 28))) (de (fxor d (fxshl e 28)))
            (ed (fxor end (fxshl depth 28))) (ll (fxor left (fxshl last 25)))
-           (fl-off (if (or has-x2 (fx< a 15)) 7 (fx- (if (fx= depth 9) 54 (fx* depth 5)) 57)))
+           (fl-off (if (or has-x2 (fx< a 15)) 7 (fx- (fx* depth 5) 57)))
            (ac64 (fxor (fx+ (fxshl a 3) fl-off) (fxshl (fx+ (fxshl c 3) fl-off) 30)))
            (de64 (fxor (fx+ (fxshl d 3) fl-off) (fxshl (fx+ (fxshl e 3) fl-off) 30)))
            (oa0 lbase) (oc0 (fx+ lbase left))

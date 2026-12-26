@@ -1784,6 +1784,67 @@
 (def- wave20-regressions () -> bool
   (and (w20-zctx-lifecycle-ok?) (w20-zctx-dict-and-longmatch-ok?) (w20-wksp-suite-ok?) (w21-lane3-regressions) (fse-huff-fastpath-regressions)))
 
+;; Lists `cnt` one-literal sequences cycling through all nine `(m, dist)` pairs of `{63, 64, 65} x {63, 64, 65}` as `(l m dist)` rows.
+(def- w2-arm64-ops ((i i64) (cnt i64) (acc (list (list i64)))) -> (list (list i64))
+  (if (fx>= i cnt) (reverse acc)
+    (w2-arm64-ops (fx+ i 1) cnt (cons (list 1 (fx+ 63 (mod i 3)) (fx+ 63 (mod (fx/ i 3) 3))) acc))))
+
+;; Emits decode-order `(value width)` fields for `ops` (reversed for `w16-pack-vw`): offset code 6, match code 39, and literal-length
+;; states that walk the predefined table through code-1 entries only, so every sequence after the first stays in the fused leaf.
+(def- w2-arm64-bits ((ops (list (list i64))) (lt i64-vec) (st i64) (lex (list i64)) (acc (list (list i64)))) -> (list (list i64))
+  (let* ((q (car ops)) (e (i64-vec-ref lt st)) (w (zf/fse-width e)) (lo (zf/fse-base e))
+         (acc1 (cons lex (cons (list (fx- (nth 1 q) 59) 3) (cons (list (fx- (nth 2 q) 61) 6) acc)))))
+    (if (null (cdr ops)) acc1
+      (let ((nst (w16-find-fse-sym lt lo (fx+ lo (fxshl 1 w)) 1)))
+        (w2-arm64-bits (cdr ops) lt nst '(0 0) (cons (list (fx- nst lo) w) acc1))))))
+
+;; Workspace single-block frame crossing the direct 64-byte match arm: 256 distinct literals, then 299 short sequences.
+(def- w2-arm64-case () -> (tuple str i64 i64 z/Dictionary i64 i64 bool str)
+  (let* ((lt (zf/fse-tab (zf/default-fse 0))) (ops (cons '(256 63 64) (w2-arm64-ops 0 299 nil)))
+         (lits (w15-mk-lit 555 37 11)) (want (w15-oracle-seq lits ops)) (st0 (w16-find-fse-sym lt 0 64 27))
+         (bs (w16-pack-vw (append (w2-arm64-bits ops lt st0 '(0 8) nil) (list (list st0 6))) 0 0 nil))
+         (pay (cat (w15-bytes (list (fxor (fxshl (fxand 555 15) 4) 4) (fxshr 555 4))) lits (w15-bytes (list 129 44 20 6 39)) bs))
+         (fr (cat (hex "28b52ffd60") (w15-le-u16 (fx- (len want) 256)) (le24 (fxor (fxshl (len pay) 3) 5)) pay)))
+    (vec fr 0 (len fr) (z/empty-dictionary) 67108864 8388608 t want)))
+
+;; Depth-9 lane symbols: codes for 0..7 take 1..8 bits, 8 and 9 take 9. `hot = 14` makes 9-bit codes common, pushing the residual shift
+;; to its maximum of 16; `hot = 2` is mostly 1-bit codes, so the bit budget underestimates each batch and the driver re-enters the loop.
+(def- w2-d9-syms ((i i64) (n i64) (k i64) (hot i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i n) (reverse acc)
+    (let ((r (mod (fx+ (fx* i 7) k) 23)))
+      (w2-d9-syms (fx+ i 1) n k hot (cons (cond ((fx< r hot) (fx+ 8 (fxand r 1))) ((fx= hot 14) (fx- r 14)) (t 0)) acc)))))
+
+;; Encodes reversed depth-9 lane symbols into one reverse Huffman bitstream.
+(def- w2-d9-enc ((rs (list i64)) (c i64) (b i64) (acc (list i64))) -> str
+  (if (null rs) (w15-fin-bits c b acc)
+    (let ((s (car rs)))
+      (bind ((c1 i64) (b1 i64) (a1 (list i64))) (w15-push-bits (if (fx= s 8) 0 1) (if (fx< s 8) (fx+ s 1) 9) c b acc)
+        (w2-d9-enc (cdr rs) c1 b1 a1)))))
+
+;; Builds one depth-9 4-stream workspace case with `n` literals in lanes 1..3 and `n - 3` in lane 4.
+(def- w2-d9-case ((n i64) (hot i64)) -> (tuple str i64 i64 z/Dictionary i64 i64 bool str)
+  (let* ((a (w2-d9-syms 0 n 0 hot nil)) (c (w2-d9-syms 0 n 5 hot nil)) (d (w2-d9-syms 0 n 11 hot nil)) (e (w2-d9-syms 0 (fx- n 3) 17 hot nil))
+         (ea (w2-d9-enc (reverse a) 0 0 nil)) (ec (w2-d9-enc (reverse c) 0 0 nil))
+         (ed (w2-d9-enc (reverse d) 0 0 nil)) (ee (w2-d9-enc (reverse e) 0 0 nil))
+         (lits (cat (hex "889876543210") (w15-le-u16 (len ea)) (w15-le-u16 (len ec)) (w15-le-u16 (len ed)) ea ec ed ee))
+         (blk (cat (w15-le-u32 (fxor 10 (fxor (fxshl (fx- (fx* n 4) 3) 4) (fxshl (len lits) 18)))) lits (hex "00")))
+         (fr (cat (hex "28b52ffd0040") (le24 (fxor (fxshl (len blk) 3) 5)) blk)))
+    (vec fr 0 (len fr) (z/empty-dictionary) 65536 8388608 t (cat (w15-bytes a) (w15-bytes c) (w15-bytes d) (w15-bytes e)))))
+
+;; Maps lane lengths to one bit-heavy and one bit-light depth-9 case each.
+(def- w2-d9-cases ((ns (list i64))) -> (list (tuple str i64 i64 z/Dictionary i64 i64 bool str))
+  (if (null ns) nil (cons (w2-d9-case (car ns) 14) (cons (w2-d9-case (car ns) 2) (w2-d9-cases (cdr ns))))))
+
+;; Checks each `(frame ... want)` row through the stateless decoder as well as the reused workspace.
+(def- w2-stateless-ok? ((cases (list (tuple str i64 i64 z/Dictionary i64 i64 bool str)))) -> bool
+  (or (null cases)
+      (and (equal (z/decompress (at (car cases) 0)) (res/Ok (at (car cases) 7))) (w2-stateless-ok? (cdr cases)))))
+
+;; Direct 64-byte match arm boundaries, and depth-9 `(k, q)` lanes over every batch remainder modulo 5.
+(def- wave2-hot-loop-regressions () -> bool
+  (let ((cases (cons (w2-arm64-case) (w2-d9-cases '(64 696 697 698 699 700 1000)))))
+    (and (w2-stateless-ok? cases) (w20-wksp-check cases))))
+
 ;; Verifies parallel ZSTD multi-frame compress/decompress parity across T=1/2/3/4/8/16.
 (def- w3f4-zstd-parity ((data str) (lv i64) (fsz i64) (want-c str) (ts (list i64))) -> bool
   (if (null ts) t
@@ -1947,7 +2008,7 @@
 
 ;; Tests unsigned XXH64 values as well as parsing and history semantics.
 (def main () -> str
-  (if (and (frames) (entropy) (limits) (sequence-budget) (stream-budget) (paired-literals) (grouped-literals) (empty-fourth-stream) (hostile-offsets-and-d11-streams) (o1-stack-regressions) (seq-hint-bounds) (fse-huff-direct-guards) (single-seg-and-singleton-fse) (decompress-range-bounds) (prepared-dictionary-api) (fse-bits-at-bounds) (wave13-regressions) (dctx-and-fse1280-regressions) (wave3-huff-fse-dctx-regressions) (wave15-regressions) (wave16-regressions) (wave20-regressions) (w3f4-zstd-par-regressions) (w3f4-zstd-r3-mutants)
+  (if (and (frames) (entropy) (limits) (sequence-budget) (stream-budget) (paired-literals) (grouped-literals) (empty-fourth-stream) (hostile-offsets-and-d11-streams) (o1-stack-regressions) (seq-hint-bounds) (fse-huff-direct-guards) (single-seg-and-singleton-fse) (decompress-range-bounds) (prepared-dictionary-api) (fse-bits-at-bounds) (wave13-regressions) (dctx-and-fse1280-regressions) (wave3-huff-fse-dctx-regressions) (wave15-regressions) (wave16-regressions) (wave20-regressions) (wave2-hot-loop-regressions) (w3f4-zstd-par-regressions) (w3f4-zstd-r3-mutants)
            (= (z/xxh64 "") 17241709254077376921) (= (z/xxh64 "hello") 2794345569481354659)
            (= (z/xxh64 "123456789") 10139926970967174787)
            (= (z/xxh64 "0123456789abcdef0123456789abcdef:xxxxx") 12564517234210189167)
