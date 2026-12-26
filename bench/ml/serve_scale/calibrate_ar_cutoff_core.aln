@@ -1,0 +1,1184 @@
+;;; bench/ml/serve_scale/calibrate_ar_cutoff_core.aln -- Capability-free pure core for AlienServe-Scale
+;;; TP=2 empirical AUTO ar_cutoff_bytes calibration.
+;;;
+;;; Compiles strictly under `--strict-types --caps none -O2 --verify-ir`.
+;;; Implements:
+;;;   - Strict CLI parsing and domain validation (exit 2 on invalid/duplicate/overflow/dash-leading flags)
+;;;   - Deterministic linear-time worst-case O(n) selection (BFPRT median-of-medians 3-way partition)
+;;;   - Exact IEEE-754 binary64 round-half-to-even to tenths with -0.0 -> +0.0 normalization
+;;;   - Strict RFC 8259 JSON decoding (via sjson/decode) for model config.json and probe results
+;;;   - Exact calibration merging, winner tie-breaking, crossover discovery, and deterministic JSON/stdout rendering
+;;;   - Pure output-path validation and /proc/self/limits + /proc/self/fdinfo RLIMIT_FSIZE guards
+
+(module calibrate_ar_cutoff_core
+  (import result :as res)
+  (import sjson :as j)
+  (export
+    ;; Frozen C-ABI / protocol constants
+    as-max-batch as-max-tokens as-block-size as-tp-abi-version as-tp-max-ranks as-tp-max-fused-rows
+    as-tp-transport-auto as-tp-transport-dma as-tp-sched-fused as-tp-sched-dma-single as-tp-sched-dma-mb2
+    default-buckets default-modes default-models
+    ;; CLI types & entrypoints
+    Config make-config
+    config-models-dir config-so config-models config-modes config-buckets
+    config-prompt-len config-warmup config-steps config-repeats
+    config-tp-devices config-max-kv-blocks config-out
+    CliOutcome CliHelp CliBad CliRun
+    usage-text help-text parse-args
+    ;; Pure math, linear-time selection & formatting
+    f64-finite-p normalize-zero bfprt-select median-f64 percentile-idx-f64
+    round1-tenths format-tenths round1-f64 format-cell-line format-utc-iso
+    ;; Calibration domain logic
+    ModelMeta make-modelmeta modelmeta-max-fused-rows modelmeta-h modelmeta-kv-blocks
+    CellStats make-cellstats cellstats-b cellstats-sched cellstats-n
+    cellstats-med-t10 cellstats-p10-t10 cellstats-p90-t10 cellstats-med-raw
+    ModeRun make-moderun moderun-meta moderun-cells
+    MergedCell make-mergedcell mergedcell-med-t10 mergedcell-runs-t10 mergedcell-sched
+    TableRow make-tablerow tablerow-b tablerow-fused tablerow-mb2 tablerow-single tablerow-winner
+    ModelReport make-modelreport modelreport-meta modelreport-merged modelreport-table modelreport-cross
+    expected-sched gen-prompt-ids repeat-mode-order
+    parse-config-hidden-size summarize-cell parse-probe-run-json merge-model-runs
+    render-report-json render-summary-table-json
+    ;; Pure path & RLIMIT_FSIZE / fdinfo guards
+    validate-out-path parse-limits-fsize parse-fdinfo-pos-append fd-write-fits-limit-p
+    join-path-clean has-nul-p parse-i32-strict)
+
+  ;; ---- Frozen C-ABI & Default Constants ----
+
+  (def as-max-batch () -> i64 256)
+  (def as-max-tokens () -> i64 4096)
+  (def as-block-size () -> i64 16)
+  (def as-tp-abi-version () -> i64 1)
+  (def as-tp-max-ranks () -> i64 8)
+  (def as-tp-max-fused-rows () -> i64 64)
+  (def as-tp-transport-auto () -> i64 0)
+  (def as-tp-transport-dma () -> i64 3)
+  (def as-tp-sched-fused () -> i64 1)
+  (def as-tp-sched-dma-single () -> i64 2)
+  (def as-tp-sched-dma-mb2 () -> i64 3)
+
+  (def default-buckets () -> (list i64)
+    (list 1 2 4 8 12 16 24 32 48 64 96 128 192 256))
+
+  (def default-modes () -> (list str)
+    (list "FUSED" "MB2" "SINGLE"))
+
+  (def default-models () -> (list str)
+    (list "Qwen3-32B" "Qwen3-32B-AWQ"))
+
+  ;; ---- Data Types ----
+
+  (struct Config
+    (models-dir str)
+    (so str)
+    (models (list str))
+    (modes (list str))
+    (buckets (list i64))
+    (prompt-len i64)
+    (warmup i64)
+    (steps i64)
+    (repeats i64)
+    (tp-devices (list i64))
+    (max-kv-blocks i64)
+    (out str))
+
+  (data CliOutcome (CliHelp) (CliBad (msg str)) (CliRun (cfg Config)))
+
+  (struct ModelMeta (max-fused-rows i64) (h i64) (kv-blocks i64))
+
+  (struct CellStats
+    (b i64)
+    (sched i64)
+    (n i64)
+    (med-t10 int)
+    (p10-t10 int)
+    (p90-t10 int)
+    (med-raw f64))
+
+  (struct ModeRun (meta ModelMeta) (cells (map i64 CellStats)))
+
+  (struct MergedCell (med-t10 int) (runs-t10 (list int)) (sched i64))
+
+  (struct TableRow
+    (b i64)
+    (fused (? int))
+    (mb2 (? int))
+    (single (? int))
+    (winner (? str)))
+
+  (struct ModelReport
+    (meta ModelMeta)
+    (merged (map str (map i64 MergedCell)))
+    (table (list TableRow))
+    (cross (? i64)))
+
+  ;; ---- Low-level Pure String / Integer Helpers ----
+
+  ;; True when s contains a NUL byte (0x00).
+  (def has-nul-p ((s str)) -> bool
+    (fx>= (bytes-find-byte s 0 0) 0))
+
+  ;; True when b is an ASCII digit '0'..'9'.
+  (def- digit-p ((b i64)) -> bool
+    (and (fx>= b 48) (fx<= b 57)))
+
+  ;; True when b is an ASCII octal digit '0'..'7'.
+  (def- oct-digit-p ((b i64)) -> bool
+    (and (fx>= b 48) (fx<= b 55)))
+
+  ;; True when b is ASCII whitespace (space, tab, LF, VT, FF, CR).
+  (def- ascii-ws-p ((b i64)) -> bool
+    (or (fx= b 32) (and (fx>= b 9) (fx<= b 13))))
+
+  ;; Trim leading and trailing ASCII whitespace.
+  (def- trim-ascii-lo ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (ascii-ws-p (byte s i))) (trim-ascii-lo s (fx+ i 1) n) i))
+
+  (def- trim-ascii-hi ((s str) (lo i64) (hi i64)) -> i64
+    (if (and (fx> hi lo) (ascii-ws-p (byte s (fx- hi 1)))) (trim-ascii-hi s lo (fx- hi 1)) hi))
+
+  (def- trim-ascii ((s str)) -> str
+    (let* ((n (len s)) (lo (trim-ascii-lo s 0 n)) (hi (trim-ascii-hi s lo n)))
+      (sub s lo hi)))
+
+  ;; Split s on single byte delimiter sep, preserving empty fields (so "a,,b" yields ("a" "" "b")).
+  (def- split-byte-go ((s str) (sep i64) (start i64) (n i64) (acc (list str))) -> (list str)
+    (let ((pos (bytes-find-byte s start sep)))
+      (if (fx< pos 0)
+        (reverse (cons (sub s start n) acc))
+        (split-byte-go s sep (fx+ pos 1) n (cons (sub s start pos) acc)))))
+
+  (def- split-byte ((s str) (sep i64)) -> (list str)
+    (split-byte-go s sep 0 (len s) nil))
+
+  ;; Parse exact base-10 non-negative integer into arbitrary-precision int, or nil on invalid char/empty.
+  (def- parse-uint-go ((s str) (i i64) (n i64) (acc int)) -> (? int)
+    (if (fx>= i n)
+      acc
+      (let ((b (byte s i)))
+        (if (digit-p b)
+          (parse-uint-go s (fx+ i 1) n (+ (* acc 10) (fx- b 48)))
+          nil))))
+
+  (def- parse-uint-exact ((s str)) -> (? int)
+    (if (fx= (len s) 0) nil (parse-uint-go s 0 (len s) 0)))
+
+  ;; Strict signed 32-bit decimal integer parser: no whitespace, no '+', rejects overflow outside [-2^31, 2^31-1].
+  (def parse-i32-strict ((s str)) -> (? i64)
+    (let ((n (len s)))
+      (if (fx= n 0)
+        nil
+        (let* ((neg (fx= (byte s 0) 45))
+               (start (if neg 1 0))
+               (digits (sub s start n)))
+          (if (or (fx= (len digits) 0) (fx> (len digits) 10))
+            nil
+            (let ((u (parse-uint-exact digits)))
+              (if (null u)
+                nil
+                (let ((v (if neg (- 0 u) u)))
+                  (if (and (>= v -2147483648) (<= v 2147483647) (fixnump v)) v nil)))))))))
+
+  ;; Join two path components without duplicating '/'.
+  (def join-path-clean ((a str) (b str)) -> str
+    (cond
+      ((equal a "") b)
+      ((equal b "") a)
+      ((fx= (byte a (fx- (len a) 1)) 47) (cat a b))
+      (t (cat a "/" b))))
+
+  ;; ---- Strict CLI Argument Parsing ----
+
+  (def usage-text () -> str
+    (cat "usage: calibrate_ar_cutoff.aln [-h] [--models-dir MODELS_DIR] [--so SO]\n"
+         "                               [--models MODELS] [--modes MODES]\n"
+         "                               [--buckets BUCKETS] [--prompt-len PROMPT_LEN]\n"
+         "                               [--warmup WARMUP] [--steps STEPS]\n"
+         "                               [--repeats REPEATS] [--tp-devices TP_DEVICES]\n"
+         "                               [--max-kv-blocks MAX_KV_BLOCKS] --out OUT"))
+
+  (def help-text () -> str
+    (cat (usage-text)
+         "\n\nEmpirical AUTO ar_cutoff_bytes calibration for AlienServe-Scale TP=2.\n\n"
+         "options:\n"
+         "  -h, --help                     show this help message and exit\n"
+         "  --models-dir MODELS_DIR        Directory containing model subdirectories\n"
+         "  --so SO                        Path to libalien_serve_cuda.so\n"
+         "  --models MODELS                Comma-separated model names (default: Qwen3-32B,Qwen3-32B-AWQ)\n"
+         "  --modes MODES                  Comma-separated modes: FUSED,MB2,SINGLE\n"
+         "  --buckets BUCKETS              Comma-separated decode batch buckets in [1,256]\n"
+         "  --prompt-len PROMPT_LEN        Synthetic prompt length in [1,4096] (default: 128)\n"
+         "  --warmup WARMUP                Warmup steps >= 0 (default: 10)\n"
+         "  --steps STEPS                  Measured steps >= 1 (default: 60)\n"
+         "  --repeats REPEATS              mode-order ABC..CBA repeats >= 1 (default: 2)\n"
+         "  --tp-devices TP_DEVICES        Comma-separated CUDA device ordinals\n"
+         "  --max-kv-blocks MAX_KV_BLOCKS  Max KV cache blocks >= 0 (default: 6144)\n"
+         "  --out OUT                      Output report JSON path (required)\n\n"
+         "environment:\n"
+         "  ALIEN_CALIBRATE_TIMEOUT_MS     Per-probe timeout in ms (default: 600000 = 10 min)"))
+
+  ;; True when flag is one of the 12 value-taking options.
+  (def- known-value-opt-p ((k str)) -> bool
+    (or (equal k "--models-dir") (equal k "--so") (equal k "--models") (equal k "--modes")
+        (equal k "--buckets") (equal k "--prompt-len") (equal k "--warmup") (equal k "--steps")
+        (equal k "--repeats") (equal k "--tp-devices") (equal k "--max-kv-blocks") (equal k "--out")))
+
+  ;; Parse raw argv tokens into a map of option->value, catching duplicates, unknown flags, and dash-leading values.
+  (def- scan-argv ((args (list str)) (opts (map str str)) (saw-help bool)) -> (res/Result (pair bool (map str str)) str)
+    (if (null args)
+      (res/Ok (cons saw-help opts))
+      (let ((arg (car args))
+            (rest (cdr args)))
+        (cond
+          ((has-nul-p arg) (res/Err "argument contains embedded NUL byte"))
+          ((or (equal arg "-h") (equal arg "--help"))
+           (if saw-help
+             (res/Err "argument -h/--help: given more than once")
+             (scan-argv rest opts t)))
+          ((equal arg "--") (res/Err "unrecognized arguments: --"))
+          ((not (and (fx>= (len arg) 2) (string-eq-at arg 0 "--")))
+           (res/Err (cat "unrecognized arguments: " arg)))
+          (t
+           (let* ((eq-i (string-find arg "=" 0))
+                  (has-eq (fx>= eq-i 0))
+                  (key (if has-eq (sub arg 0 eq-i) arg)))
+             (cond
+               ((not (known-value-opt-p key))
+                (res/Err (cat "unrecognized arguments: " arg)))
+               ((has opts key)
+                (res/Err (cat "argument " key ": given more than once")))
+               (has-eq
+                (let ((val (sub arg (fx+ eq-i 1) (len arg))))
+                  (scan-argv rest (put opts key val) saw-help)))
+               ((null rest)
+                (res/Err (cat "argument " key ": expected one argument")))
+               (t
+                (let ((val (car rest)))
+                  (cond
+                    ((has-nul-p val) (res/Err (cat "argument " key ": contains embedded NUL byte")))
+                    ((and (fx> (len val) 0) (fx= (byte val 0) 45))
+                     (res/Err (cat "argument " key ": expected one argument (use " key "=VALUE for dash-leading values)")))
+                    (t (scan-argv (cdr rest) (put opts key val) saw-help))))))))))))
+
+  ;; Validate comma-separated model names (non-empty, unique, no path traversal).
+  (def- parse-models-list ((raw str) (items (list str)) (seen (map str bool)) (acc (list str))) -> (res/Result (list str) str)
+    (if (null items)
+      (if (null acc) (res/Err "--models must not be empty") (res/Ok (reverse acc)))
+      (let ((m (car items)))
+        (cond
+          ((equal m "") (res/Err (cat "invalid --models value (empty element): " raw)))
+          ((or (equal m ".") (equal m "..") (fx>= (bytes-find-byte m 0 47) 0))
+           (res/Err (cat "invalid model name in --models: " m)))
+          ((has seen m) (res/Err (cat "duplicate model in --models: " m)))
+          (t (parse-models-list raw (cdr items) (put seen m t) (cons m acc)))))))
+
+  ;; Validate comma-separated mode names in {FUSED, MB2, SINGLE}, unique, non-empty.
+  (def- valid-mode-p ((m str)) -> bool
+    (or (equal m "FUSED") (equal m "MB2") (equal m "SINGLE")))
+
+  (def- parse-modes-list ((raw str) (items (list str)) (seen (map str bool)) (acc (list str))) -> (res/Result (list str) str)
+    (if (null items)
+      (if (null acc) (res/Err "--modes must not be empty") (res/Ok (reverse acc)))
+      (let ((m (car items)))
+        (cond
+          ((not (valid-mode-p m)) (res/Err (cat "invalid mode in --modes (expected FUSED, MB2, or SINGLE): " m)))
+          ((has seen m) (res/Err (cat "duplicate mode in --modes: " m)))
+          (t (parse-modes-list raw (cdr items) (put seen m t) (cons m acc)))))))
+
+  ;; Validate comma-separated bucket integers in [1, AS_MAX_BATCH], unique, non-empty.
+  (def- parse-buckets-list ((items (list str)) (seen (map i64 bool)) (acc (list i64))) -> (res/Result (list i64) str)
+    (if (null items)
+      (if (null acc) (res/Err "--buckets must not be empty") (res/Ok (reverse acc)))
+      (let ((v (parse-i32-strict (car items))))
+        (cond
+          ((null v) (res/Err (cat "invalid integer in --buckets: " (car items))))
+          ((or (fx< v 1) (fx> v (as-max-batch)))
+           (res/Err (cat "bucket out of range [1, " (str (as-max-batch)) "]: " (str v))))
+          ((has seen v) (res/Err (cat "duplicate bucket in --buckets: " (str v))))
+          (t (parse-buckets-list (cdr items) (put seen v t) (cons v acc)))))))
+
+  ;; Validate optional comma-separated CUDA device IDs (matching gate_a_oracle.parse_device_ids + strict bounds).
+  (def- parse-devices-list ((items (list str)) (seen (map i64 bool)) (cnt i64) (acc (list i64))) -> (res/Result (list i64) str)
+    (if (null items)
+      (res/Ok (reverse acc))
+      (let ((item (trim-ascii (car items))))
+        (if (equal item "")
+          (res/Err "empty entry in --tp-devices")
+          (let ((v (parse-i32-strict item)))
+            (cond
+              ((null v) (res/Err (cat "invalid integer in --tp-devices: " item)))
+              ((fx< v 0) (res/Err (cat "negative device id in --tp-devices: " (str v))))
+              ((has seen v) (res/Err (cat "duplicate device id in --tp-devices: " (str v))))
+              ((fx>= cnt (as-tp-max-ranks))
+               (res/Err (cat "--tp-devices exceeds AS_TP_MAX_RANKS (" (str (as-tp-max-ranks)) ")")))
+              (t (parse-devices-list (cdr items) (put seen v t) (fx+ cnt 1) (cons v acc)))))))))
+
+  (def- parse-tp-devices ((raw str)) -> (res/Result (list i64) str)
+    (if (equal raw "")
+      (res/Ok nil)
+      (parse-devices-list (split-byte raw 44) (map) 0 nil)))
+
+  ;; Parse an optional integer flag with inclusive [lo, hi] bounds.
+  (def- parse-int-opt ((opts (map str str)) (key str) (dflt i64) (lo i64) (hi i64)) -> (res/Result i64 str)
+    (if (not (has opts key))
+      (res/Ok dflt)
+      (let* ((raw (get opts key))
+             (v (parse-i32-strict raw)))
+        (cond
+          ((null v) (res/Err (cat "argument " key ": invalid int value: '" raw "'")))
+          ((fx< v lo) (res/Err (cat key " must be >= " (str lo))))
+          ((fx> v hi) (res/Err (cat key " must be <= " (str hi))))
+          (t (res/Ok v))))))
+
+  ;; Parse and validate full CLI arguments.
+  (def parse-args ((argv (list str)) (default-models-dir str) (default-so str)) -> CliOutcome
+    (match (scan-argv argv (map) nil)
+      ((res/Err e) (CliBad e))
+      ((res/Ok pair)
+       (if (car pair)
+         (CliHelp)
+         (let ((opts (cdr pair)))
+           (if (not (has opts "--out"))
+             (CliBad "the following arguments are required: --out")
+             (let ((out (get opts "--out"))
+                   (mdir (map-get-or opts "--models-dir" default-models-dir))
+                   (so (map-get-or opts "--so" default-so)))
+               (cond
+                 ((equal out "") (CliBad "argument --out: must not be empty"))
+                 ((equal mdir "") (CliBad "argument --models-dir: must not be empty"))
+                 ((equal so "") (CliBad "argument --so: must not be empty"))
+                 (t
+                  (match (parse-int-opt opts "--prompt-len" 128 1 (as-max-tokens))
+                    ((res/Err e) (CliBad e))
+                    ((res/Ok plen)
+                     (match (parse-int-opt opts "--warmup" 10 0 2147483647)
+                       ((res/Err e) (CliBad e))
+                       ((res/Ok warm)
+                        (match (parse-int-opt opts "--steps" 60 1 2147483647)
+                          ((res/Err e) (CliBad e))
+                          ((res/Ok stp)
+                           (match (parse-int-opt opts "--repeats" 2 1 2147483647)
+                             ((res/Err e) (CliBad e))
+                             ((res/Ok reps)
+                              (match (parse-int-opt opts "--max-kv-blocks" 6144 0 2147483647)
+                                ((res/Err e) (CliBad e))
+                                ((res/Ok maxkv)
+                                 (let ((models-r (if (has opts "--models")
+                                                   (parse-models-list (get opts "--models") (split-byte (get opts "--models") 44) (map) nil)
+                                                   (res/Ok (default-models))))
+                                       (modes-r (if (has opts "--modes")
+                                                  (parse-modes-list (get opts "--modes") (split-byte (get opts "--modes") 44) (map) nil)
+                                                  (res/Ok (default-modes))))
+                                       (buckets-r (if (has opts "--buckets")
+                                                    (parse-buckets-list (split-byte (get opts "--buckets") 44) (map) nil)
+                                                    (res/Ok (default-buckets))))
+                                       (devs-r (parse-tp-devices (map-get-or opts "--tp-devices" ""))))
+                                   (match models-r
+                                     ((res/Err e) (CliBad e))
+                                     ((res/Ok models)
+                                      (match modes-r
+                                        ((res/Err e) (CliBad e))
+                                        ((res/Ok modes)
+                                         (match buckets-r
+                                           ((res/Err e) (CliBad e))
+                                           ((res/Ok buckets)
+                                            (match devs-r
+                                              ((res/Err e) (CliBad e))
+                                              ((res/Ok devs)
+                                               (CliRun (make-config mdir so models modes buckets plen warm stp reps devs maxkv out))))))))))))))))))))))))))))))
+
+  ;; ---- Pure Float Validation, Exact Rounding, and Linear-Time Selection ----
+
+  ;; True when x is a finite binary64 value (neither NaN nor +/-Inf).
+  (def f64-finite-p ((x f64)) -> bool
+    (let* ((raw (f64->bits x))
+           (bits (mod raw 9223372036854775808))
+           (e (/ bits 4503599627370496)))
+      (not (= e 2047))))
+
+  ;; Normalize signed zero (-0.0) to +0.0.
+  (def normalize-zero ((x f64)) -> f64
+    (if (f64= x 0.0) 0.0 x))
+
+  ;; Exact round-half-to-even of num / 2^shift (num >= 0).
+  (def- round-div-pow2 ((num int) (shift i64)) -> int
+    (cond
+      ((fx<= shift -50) (round-div-pow2 (* num 1125899906842624) (fx+ shift 50)))
+      ((fx<= shift 0) (* num (fxshl 1 (fx- 0 shift))))
+      ((fx> shift 1080) 0)
+      ((fx> shift 60)
+       ;; Shift > 60: split cleanly without overflowing fixnum shift.
+       (let* ((half (fx/ shift 2))
+              (d1 (pow2-int half))
+              (d2 (pow2-int (fx- shift half)))
+              (d (* d1 d2))
+              (q (/ num d))
+              (twice (* 2 (mod num d))))
+         (if (or (> twice d) (and (= twice d) (= (mod q 2) 1))) (+ q 1) q)))
+      (t
+       (let* ((d (pow2-int shift))
+              (q (/ num d))
+              (twice (* 2 (mod num d))))
+         (if (or (> twice d) (and (= twice d) (= (mod q 2) 1))) (+ q 1) q)))))
+
+  (def- pow2-int ((k i64)) -> int
+    (cond
+      ((fx<= k 0) 1)
+      ((fx<= k 50) (fxshl 1 k))
+      (t (* (fxshl 1 50) (pow2-int (fx- k 50))))))
+
+  ;; Exact binary64 round-half-to-even to integer tenths (matches Python 3 round(x, 1), with -0.0 normalized to 0).
+  (def round1-tenths ((x f64)) -> int
+    (let* ((xn (normalize-zero x))
+           (raw (f64->bits xn))
+           (neg (>= raw 9223372036854775808))
+           (bits (mod raw 9223372036854775808))
+           (e-int (/ bits 4503599627370496))
+           (frac (mod bits 4503599627370496)))
+      (cond
+        ((= e-int 2047) (error "round1-tenths: non-finite f64"))
+        ((= bits 0) 0)
+        ((= e-int 0)
+         ;; Subnormal: value = frac * 2^-1074
+         (let ((mag (round-div-pow2 (* frac 10) 1074)))
+           (if (or (not neg) (= mag 0)) mag (- 0 mag))))
+        (t
+         ;; Normal: value = (2^52 + frac) * 2^(e - 1075)
+         (let* ((e (if (fixnump e-int) e-int 0))
+                (sig (+ frac 4503599627370496))
+                (mag (round-div-pow2 (* sig 10) (fx- 1075 e))))
+           (if (or (not neg) (= mag 0)) mag (- 0 mag)))))))
+
+  ;; Format integer tenths as decimal string ("0.0", "12.5", "-3.4"; never "-0.0").
+  (def format-tenths ((t10 int)) -> str
+    (if (= t10 0)
+      "0.0"
+      (let* ((neg (< t10 0))
+             (mag (if neg (- 0 t10) t10))
+             (whole (/ mag 10))
+             (frac (mod mag 10)))
+        (cat (if neg "-" "") (str whole) "." (str frac)))))
+
+  ;; Rounded f64 matching Python 3 round(x, 1) with -0.0 normalized to +0.0.
+  (def round1-f64 ((x f64)) -> f64
+    (normalize-zero (f64 (format-tenths (round1-tenths x)))))
+
+  ;; ---- Deterministic Linear-Time Selection (BFPRT Median-of-Medians, Worst-Case O(n)) ----
+
+  ;; Insert x into a short ascending list (used only for groups of <= 5 and base cases <= 10).
+  (def- insert-f64 ((x f64) (xs (list f64))) -> (list f64)
+    (cond
+      ((null xs) (cons x nil))
+      ((or (f64< x (car xs)) (f64= x (car xs))) (cons x xs))
+      (t (cons (car xs) (insert-f64 x (cdr xs))))))
+
+  (def- isort-f64 ((xs (list f64)) (acc (list f64))) -> (list f64)
+    (if (null xs) acc (isort-f64 (cdr xs) (insert-f64 (car xs) acc))))
+
+  (def- nth-f64 ((xs (list f64)) (k i64)) -> f64
+    (if (fx<= k 0) (car xs) (nth-f64 (cdr xs) (fx- k 1))))
+
+  ;; Take up to 5 elements from xs, returning (group-list len-taken . rest).
+  (def- take5-go ((xs (list f64)) (rem i64) (cnt i64) (acc (list f64))) -> (tuple (list f64) i64 (list f64))
+    (if (or (null xs) (fx<= rem 0))
+      (vec acc cnt xs)
+      (take5-go (cdr xs) (fx- rem 1) (fx+ cnt 1) (cons (car xs) acc))))
+
+  ;; Collect the medians of every 5-element chunk of xs (tail-recursive).
+  (def- chunk-medians ((xs (list f64)) (cnt i64) (acc (list f64))) -> (pair (list f64) i64)
+    (if (null xs)
+      (cons acc cnt)
+      (let* ((tk (take5-go xs 5 0 nil))
+             (grp (isort-f64 (at tk 0) nil))
+             (glen (at tk 1))
+             (med (nth-f64 grp (fx/ glen 2))))
+        (chunk-medians (at tk 2) (fx+ cnt 1) (cons med acc)))))
+
+  ;; Tail-recursive 3-way partition around pivot: returns #(lt n-lt eq-cnt gt n-gt).
+  (def- part3 ((xs (list f64)) (piv f64) (lt (list f64)) (nlt i64) (eqc i64) (gt (list f64)) (ngt i64))
+      -> (tuple (list f64) i64 i64 (list f64) i64)
+    (if (null xs)
+      (vec lt nlt eqc gt ngt)
+      (let ((x (car xs)))
+        (cond
+          ((f64< x piv) (part3 (cdr xs) piv (cons x lt) (fx+ nlt 1) eqc gt ngt))
+          ((f64> x piv) (part3 (cdr xs) piv lt nlt eqc (cons x gt) (fx+ ngt 1)))
+          (t (part3 (cdr xs) piv lt nlt (fx+ eqc 1) gt ngt))))))
+
+  ;; Worst-case O(n) selection of 0-based k-th smallest finite f64 from list xs of length n.
+  (def- bfprt-list ((xs (list f64)) (n i64) (k i64)) -> f64
+    (if (fx<= n 10)
+      (nth-f64 (isort-f64 xs nil) k)
+      (let* ((cm (chunk-medians xs 0 nil))
+             (meds (car cm))
+             (m (cdr cm))
+             (piv (bfprt-list meds m (fx/ m 2)))
+             (p3 (part3 xs piv nil 0 0 nil 0))
+             (lt (at p3 0))
+             (nlt (at p3 1))
+             (eqc (at p3 2))
+             (gt (at p3 3))
+             (ngt (at p3 4)))
+        (cond
+          ((fx< k nlt) (bfprt-list lt nlt k))
+          ((fx< k (fx+ nlt eqc)) piv)
+          (t (bfprt-list gt ngt (fx- k (fx+ nlt eqc))))))))
+
+  ;; Validate every element in list xs is finite, normalizing -0.0 -> +0.0, returning (normalized-list . length).
+  (def- validate-finite-list ((xs (list f64)) (cnt i64) (acc (list f64))) -> (pair (list f64) i64)
+    (if (null xs)
+      (cons (reverse acc) cnt)
+      (let ((v (car xs)))
+        (if (not (f64-finite-p v))
+          (error "bfprt-select: non-finite element")
+          (validate-finite-list (cdr xs) (fx+ cnt 1) (cons (normalize-zero v) acc))))))
+
+  ;; Select the 0-based k-th smallest element of finite f64 list xs in guaranteed O(n) worst-case time.
+  (def bfprt-select ((xs (list f64)) (k i64)) -> f64
+    (let* ((vl (validate-finite-list xs 0 nil))
+           (lst (car vl))
+           (n (cdr vl)))
+      (if (or (fx<= n 0) (fx< k 0) (fx>= k n))
+        (error "bfprt-select: index out of range")
+        (normalize-zero (bfprt-list lst n k)))))
+
+  ;; Median of finite f64 list xs in O(n) worst-case time (matches Python statistics.median, normalizing -0.0 -> +0.0).
+  (def median-f64 ((xs (list f64))) -> f64
+    (let* ((vl (validate-finite-list xs 0 nil))
+           (lst (car vl))
+           (n (cdr vl)))
+      (cond
+        ((fx<= n 0) (error "median-f64: empty input"))
+        ((fx= (fxand n 1) 1) (normalize-zero (bfprt-list lst n (fx/ n 2))))
+        (t
+         (let ((lo (bfprt-list lst n (fx- (fx/ n 2) 1)))
+               (hi (bfprt-list lst n (fx/ n 2))))
+           (normalize-zero (f64* (f64+ lo hi) 0.5)))))))
+
+  ;; Exact k-th order statistic of finite f64 list xs in O(n) time (e.g. p10 = n/10, p90 = (n*9)/10).
+  (def percentile-idx-f64 ((xs (list f64)) (idx i64)) -> f64
+    (bfprt-select xs idx))
+
+  ;; ---- Formatting Helpers ----
+
+  ;; Pad string s on the right with ASCII spaces to at least width w.
+  (def- pad-right ((s str) (w i64)) -> str
+    (if (fx>= (len s) w) s (pad-right (cat s " ") w)))
+
+  ;; Pad string s on the left with ASCII spaces to at least width w.
+  (def- pad-left ((s str) (w i64)) -> str
+    (if (fx>= (len s) w) s (pad-left (cat " " s) w)))
+
+  ;; Exact match for Python: f"  {mode:6s} B={B:3d} sched={es} median={med:8.1f} us/step"
+  (def format-cell-line ((mode str) (b i64) (sched i64) (med f64)) -> str
+    (let ((med-s (format-tenths (round1-tenths med))))
+      (cat "  " (pad-right mode 6) " B=" (pad-left (str b) 3)
+           " sched=" (str sched) " median=" (pad-left med-s 8) " us/step")))
+
+  ;; Zero-pad non-negative integer to width w.
+  (def- zpad ((v i64) (w i64)) -> str
+    (let ((s (str v)))
+      (if (fx>= (len s) w) s (zpad-go s (fx- w (len s))))))
+
+  (def- zpad-go ((s str) (rem i64)) -> str
+    (if (fx<= rem 0) s (zpad-go (cat "0" s) (fx- rem 1))))
+
+  ;; Exact UTC ISO-8601 timestamp "YYYY-MM-DDTHH:MM:SSZ" from Unix epoch seconds (Howard Hinnant algorithm).
+  (def format-utc-iso ((epoch-sec i64)) -> str
+    (let* ((sec-day 86400)
+           (rem0 (mod epoch-sec sec-day))
+           (sod (if (fx< rem0 0) (fx+ rem0 sec-day) rem0))
+           (days (fx/ (fx- epoch-sec sod) sec-day))
+           (z (fx+ days 719468))
+           (era (fx/ (if (fx>= z 0) z (fx- z 146096)) 146097))
+           (doe (fx- z (fx* era 146097)))
+           (yoe (fx/ (fx- (fx+ (fx- doe (fx/ doe 1460)) (fx/ doe 36524)) (fx/ doe 146096)) 365))
+           (y0 (fx+ yoe (fx* era 400)))
+           (doy (fx- doe (fx- (fx+ (fx* 365 yoe) (fx/ yoe 4)) (fx/ yoe 100))))
+           (mp (fx/ (fx+ (fx* 5 doy) 2) 153))
+           (day (fx+ (fx- doy (fx/ (fx+ (fx* 153 mp) 2) 5)) 1))
+           (mon (fx+ mp (if (fx< mp 10) 3 -9)))
+           (yr (fx+ y0 (if (fx<= mon 2) 1 0)))
+           (hh (fx/ sod 3600))
+           (mm (fx/ (mod sod 3600) 60))
+           (ss (mod sod 60)))
+      (cat (zpad yr 4) "-" (zpad mon 2) "-" (zpad day 2) "T"
+           (zpad hh 2) ":" (zpad mm 2) ":" (zpad ss 2) "Z")))
+
+  ;; ---- Calibration Domain Logic ----
+
+  ;; Exact match for calibrate_ar_cutoff.py: expected_sched(mode, B, max_fused_rows).
+  (def expected-sched ((mode str) (b i64) (max-fused-rows i64)) -> (? i64)
+    (cond
+      ((equal mode "FUSED") (if (fx<= b max-fused-rows) (as-tp-sched-fused) nil))
+      ((equal mode "MB2")
+       (if (and (fx>= b 32) (fx= (fxand b 1) 0)) (as-tp-sched-dma-mb2) (as-tp-sched-dma-single)))
+      (t (as-tp-sched-dma-single))))
+
+  ;; Deterministic synthetic prompt: [(1000 + 37 * i) % 30000 + 100 for i in range(prompt_len)].
+  (def- gen-prompt-go ((i i64) (n i64) (acc (list i64))) -> (list i64)
+    (if (fx>= i n)
+      (reverse acc)
+      (gen-prompt-go (fx+ i 1) n (cons (fx+ (mod (fx+ 1000 (fx* 37 i)) 30000) 100) acc))))
+
+  (def gen-prompt-ids ((prompt-len i64)) -> (list i64)
+    (gen-prompt-go 0 prompt-len nil))
+
+  ;; Repeat mode order: even repeats use modes as given, odd repeats reverse modes.
+  (def repeat-mode-order ((modes (list str)) (rep i64)) -> (list str)
+    (if (fx= (fxand rep 1) 0) modes (reverse modes)))
+
+  ;; Summarize one bucket's per-step microsecond timings using linear-time selection and exact binary64 rounding.
+  (def- list-len-f64-chk ((xs (list f64)) (cnt i64)) -> (? i64)
+    (if (null xs)
+      cnt
+      (let ((v (car xs)))
+        (if (and (f64-finite-p v) (or (f64> v 0.0) (f64= v 0.0)))
+          (list-len-f64-chk (cdr xs) (fx+ cnt 1))
+          nil))))
+
+  (def summarize-cell ((b i64) (sched i64) (times (list f64))) -> (res/Result CellStats str)
+    (let ((n (list-len-f64-chk times 0)))
+      (cond
+        ((null n) (res/Err (cat "non-finite or negative timing for bucket B=" (str b))))
+        ((fx<= n 0) (res/Err (cat "empty timings for bucket B=" (str b))))
+        (t
+         (let* ((med (median-f64 times))
+                (p10 (percentile-idx-f64 times (fx/ n 10)))
+                (p90 (percentile-idx-f64 times (fx/ (fx* n 9) 10))))
+           (res/Ok (make-cellstats b sched n
+                                   (round1-tenths med) (round1-tenths p10) (round1-tenths p90) med)))))))
+
+  ;; ---- Strict JSON Decoding (Zero map-keys Abuse) ----
+
+  ;; Erase static type only at the heterogeneous sjson boundary.
+  (def- (jnode a b) ((x a)) -> b
+    (let ((i 1)) (vec-ref (vec 0 x) i)))
+
+  ;; Strict bounded fixnum extraction from decoded JSON object (rejects floats, BigInts, strings, bools, nulls).
+  (def- (jreq-i64 a) ((m a) (key str) (lo i64) (hi i64)) -> (res/Result i64 str)
+    (let ((mv (jnode m)))
+      (if (not (and (mapp mv) (has mv key)))
+        (res/Err (cat "missing JSON field: " key))
+        (let ((v (get mv key)))
+          (if (and (fixnump v) (not (f64p v)) (fx>= v lo) (fx<= v hi))
+            (res/Ok v)
+            (res/Err (cat "invalid integer JSON field '" key "' (expected integer in [" (str lo) ", " (str hi) "])")))))))
+
+  ;; Parse model config.json strictly and extract positive hidden_size.
+  (def parse-config-hidden-size ((json-text str)) -> (res/Result i64 str)
+    (let ((dec (j/decode json-text)))
+      (if (not (eq (car dec) 'ok))
+        (res/Err (cat "invalid config.json: " (str (cdr dec))))
+        (let ((obj (cdr dec)))
+          (if (not (mapp obj))
+            (res/Err "config.json top-level value must be a JSON object")
+            (jreq-i64 obj "hidden_size" 1 65536))))))
+
+  ;; Extract a single finite non-negative microsecond timing from either times_ns (int) or times_us (num).
+  (def- (decode-timing-ns a) ((raw a)) -> (res/Result f64 str)
+    (let ((rv (jnode raw)))
+      (if (and (fixnump rv) (not (f64p rv)) (fx>= rv 0))
+        (res/Ok (normalize-zero (f64/ (f64 rv) 1000.0)))
+        (res/Err "times_ns entry must be a non-negative integer"))))
+
+  (def- (decode-timing-us a) ((raw a)) -> (res/Result f64 str)
+    (let ((rv (jnode raw)))
+      (cond
+        ((and (fixnump rv) (not (f64p rv)) (fx>= rv 0))
+         (res/Ok (normalize-zero (f64 rv))))
+        ((f64p rv)
+         (let (((fv f64) rv))
+           (if (and (f64-finite-p fv) (or (f64> fv 0.0) (f64= fv 0.0)))
+             (res/Ok (normalize-zero fv))
+             (res/Err "times_us entry must be finite and >= 0"))))
+        (t (res/Err "times_us entry must be a finite non-negative number")))))
+
+  (def- (decode-timings-go a) ((arr (vec a)) (i i64) (n i64) (is-ns bool) (acc (list f64))) -> (res/Result (list f64) str)
+    (if (fx>= i n)
+      (res/Ok (reverse acc))
+      (let ((r (if is-ns (decode-timing-ns (at arr i)) (decode-timing-us (at arr i)))))
+        (match r
+          ((res/Err e) (res/Err e))
+          ((res/Ok v) (decode-timings-go arr (fx+ i 1) n is-ns (cons v acc)))))))
+
+  ;; True when bucket b is in the expected bucket list.
+  (def- i64-in-list-p ((b i64) (bs (list i64))) -> bool
+    (cond ((null bs) nil) ((fx= b (car bs)) t) (t (i64-in-list-p b (cdr bs)))))
+
+  ;; Parse and summarize all cell entries of a probe JSON run output.
+  (def- (parse-probe-cells a) ((arr (vec a)) (i i64) (n i64) (mode str) (buckets (list i64)) (mfr i64)
+                               (acc (map i64 CellStats))) -> (res/Result (map i64 CellStats) str)
+    (if (fx>= i n)
+      (res/Ok acc)
+      (let ((item (jnode (at arr i))))
+        (if (not (mapp item))
+          (res/Err "probe cell entry must be a JSON object")
+          (match (jreq-i64 item "B" 1 (as-max-batch))
+            ((res/Err e) (res/Err e))
+            ((res/Ok b)
+              (cond
+                ((not (i64-in-list-p b buckets))
+                 (res/Err (cat "probe returned unexpected bucket B=" (str b))))
+                ((has acc b)
+                 (res/Err (cat "probe returned duplicate bucket B=" (str b))))
+                (t
+                 (match (jreq-i64 item "sched" 0 4)
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok sched)
+                    (let ((es (expected-sched mode b mfr)))
+                      (if (or (null es) (not (fx= sched es)))
+                        (res/Err (cat "probe schedule mismatch for mode=" mode " B=" (str b) ": got " (str sched)))
+                        (let* ((has-ns (has item "times_ns"))
+                               (has-us (has item "times_us")))
+                          (cond
+                            ((and has-ns has-us)
+                             (res/Err (cat "probe cell B=" (str b) " specifies both times_ns and times_us")))
+                            ((not (or has-ns has-us))
+                             (res/Err (cat "probe cell B=" (str b) " missing times_ns/times_us")))
+                            (t
+                             (let ((tarr (get item (if has-ns "times_ns" "times_us"))))
+                               (if (not (vecp tarr))
+                                 (res/Err (cat "probe timings for B=" (str b) " must be a JSON array"))
+                                 (match (decode-timings-go tarr 0 (len tarr) has-ns nil)
+                                   ((res/Err e) (res/Err e))
+                                   ((res/Ok fvec)
+                                    (match (summarize-cell b sched fvec)
+                                      ((res/Err e) (res/Err e))
+                                      ((res/Ok cs)
+                                       (parse-probe-cells arr (fx+ i 1) n mode buckets mfr (put acc b cs)))))))))))))))))))))))
+
+  ;; Verify every bucket expected for (mode, mfr) is present in parsed cells.
+  (def- verify-expected-buckets ((mode str) (buckets (list i64)) (mfr i64) (cells (map i64 CellStats))) -> (res/Result bool str)
+    (if (null buckets)
+      (res/Ok t)
+      (let* ((b (car buckets))
+             (es (expected-sched mode b mfr)))
+        (if (and (not (null es)) (not (has cells b)))
+          (res/Err (cat "probe output missing expected bucket B=" (str b) " for mode=" mode))
+          (verify-expected-buckets mode (cdr buckets) mfr cells)))))
+
+  ;; Strictly parse a single probe mode-run JSON object:
+  ;; {"meta":{"max_fused_rows":...,"H":...,"kv_blocks":...},"cells":[{"B":...,"sched":...,"times_ns":[...]}, ...]}
+  (def parse-probe-run-json ((json-text str) (mode str) (buckets (list i64))) -> (res/Result ModeRun str)
+    (let ((dec (j/decode json-text)))
+      (if (not (eq (car dec) 'ok))
+        (res/Err (cat "invalid probe JSON: " (str (cdr dec))))
+        (let ((obj (cdr dec)))
+          (cond
+            ((not (mapp obj))
+             (res/Err "probe JSON top-level must be an object"))
+            ((not (and (has obj "meta") (has obj "cells")))
+             (res/Err "probe JSON missing meta or cells"))
+            (t
+             (let ((meta-o (get obj "meta"))
+                   (cells-o (get obj "cells")))
+               (if (not (and (mapp meta-o) (vecp cells-o)))
+                 (res/Err "probe JSON meta must be object and cells must be array")
+                 (match (jreq-i64 meta-o "max_fused_rows" 1 (as-tp-max-fused-rows))
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok mfr)
+                    (match (jreq-i64 meta-o "H" 1 65536)
+                      ((res/Err e) (res/Err e))
+                      ((res/Ok h)
+                       (match (jreq-i64 meta-o "kv_blocks" 0 2147483647)
+                         ((res/Err e) (res/Err e))
+                         ((res/Ok kvb)
+                          (match (parse-probe-cells cells-o 0 (len cells-o) mode buckets mfr (map))
+                            ((res/Err e) (res/Err e))
+                            ((res/Ok cells)
+                             (match (verify-expected-buckets mode buckets mfr cells)
+                               ((res/Err e) (res/Err e))
+                               ((res/Ok _ok)
+                                (res/Ok (make-moderun (make-modelmeta mfr h kvb) cells))))))))))))))))))))
+
+  ;; ---- Repeat Merging, Winner Tie-Breaking & Crossover Computation ----
+
+  ;; Collect per-repeat rounded us_med (as tenths int and f64) for bucket b across mode's runs.
+  (def- collect-bucket-runs ((runs (list ModeRun)) (b i64) (t10-acc (list int)) (f-acc (list f64)) (sched (? i64)))
+      -> (tuple (list int) (list f64) (? i64))
+    (if (null runs)
+      (vec (reverse t10-acc) (reverse f-acc) sched)
+      (let ((cells (moderun-cells (car runs))))
+        (if (has cells b)
+          (let* ((cs (get cells b))
+                 (t10 (cellstats-med-t10 cs))
+                 (fv (f64 (format-tenths t10)))
+                 (sc (if (null sched) (cellstats-sched cs) sched)))
+            (collect-bucket-runs (cdr runs) b (cons t10 t10-acc) (cons fv f-acc) sc))
+          (collect-bucket-runs (cdr runs) b t10-acc f-acc sched)))))
+
+  (def- merge-mode-buckets ((runs (list ModeRun)) (buckets (list i64)) (acc (map i64 MergedCell))) -> (map i64 MergedCell)
+    (if (null buckets)
+      acc
+      (let* ((b (car buckets))
+             (col (collect-bucket-runs runs b nil nil nil))
+             (t10s (at col 0))
+             (fvs (at col 1))
+             (sc (at col 2)))
+        (if (or (null t10s) (null sc))
+          (merge-mode-buckets runs (cdr buckets) acc)
+          (let ((med-t10 (round1-tenths (median-f64 fvs))))
+            (merge-mode-buckets runs (cdr buckets) (put acc b (make-mergedcell med-t10 t10s sc))))))))
+
+  (def- merge-all-modes ((modes (list str)) (buckets (list i64)) (runs-by-mode (map str (list ModeRun)))
+                         (acc (map str (map i64 MergedCell)))) -> (map str (map i64 MergedCell))
+    (if (null modes)
+      acc
+      (let* ((m (car modes))
+             (runs (map-get-or runs-by-mode m nil)))
+        (merge-all-modes (cdr modes) buckets runs-by-mode (put acc m (merge-mode-buckets runs buckets (map)))))))
+
+  ;; Look up merged us_med (in tenths) for (mode, b), or nil if absent.
+  (def- lookup-merged-t10 ((merged (map str (map i64 MergedCell))) (mode str) (b i64)) -> (? int)
+    (if (not (has merged mode))
+      nil
+      (let ((mm (get merged mode)))
+        (if (has mm b) (mergedcell-med-t10 (get mm b)) nil))))
+
+  ;; Minimum of two optional tenths values.
+  (def- min-opt-int ((a (? int)) (b (? int))) -> (? int)
+    (cond
+      ((null a) b)
+      ((null b) a)
+      ((< b a) b)
+      (t a)))
+
+  ;; Winner across (FUSED, MB2, SINGLE) with exact tie-breaking precedence: FUSED > MB2 > SINGLE.
+  (def- pick-winner ((f (? int)) (m2 (? int)) (sg (? int))) -> (? str)
+    (let* ((w0 (if (null f) nil "FUSED"))
+           (v0 f)
+           (beat-m2 (and (not (null m2)) (or (null v0) (< m2 v0))))
+           (w1 (if beat-m2 "MB2" w0))
+           (v1 (if beat-m2 m2 v0))
+           (beat-sg (and (not (null sg)) (or (null v1) (< sg v1)))))
+      (if beat-sg "SINGLE" w1)))
+
+  ;; Build table rows and find first_B_dma_beats_fused (smallest B where best PeerDMA beats FUSED).
+  ;; Matches deleted Python baseline (calibrate_ar_cutoff.py:218-224):
+  ;;   dma_best = min(v for v in (m2, sg) if v is not None) if (m2 or sg) else None
+  ;;   if cross is None and f is not None and dma_best is not None and dma_best < f: cross = B
+  (def- build-table-go ((buckets (list i64)) (merged (map str (map i64 MergedCell)))
+                        (cross (? i64)) (acc (list TableRow))) -> (pair (list TableRow) (? i64))
+    (if (null buckets)
+      (cons (reverse acc) cross)
+      (let* ((b (car buckets))
+             (f (lookup-merged-t10 merged "FUSED" b))
+             (m2 (lookup-merged-t10 merged "MB2" b))
+             (sg (lookup-merged-t10 merged "SINGLE" b))
+             (has-nonzero-dma (or (and (not (null m2)) (> m2 0)) (and (not (null sg)) (> sg 0))))
+             (dma-best (if has-nonzero-dma (min-opt-int m2 sg) nil))
+             (winner (pick-winner f m2 sg))
+             (row (make-tablerow b f m2 sg winner))
+             (next-cross (if (and (null cross) (not (null f)) (not (null dma-best)) (< dma-best f)) b cross)))
+        (build-table-go (cdr buckets) merged next-cross (cons row acc)))))
+
+  ;; Merge all repeat runs for one model into its ModelReport.
+  (def merge-model-runs ((modes (list str)) (buckets (list i64)) (meta ModelMeta)
+                         (runs-by-mode (map str (list ModeRun)))) -> (res/Result ModelReport str)
+    (let* ((merged (merge-all-modes modes buckets runs-by-mode (map)))
+           (tc (build-table-go buckets merged nil nil)))
+      (res/Ok (make-modelreport meta merged (car tc) (cdr tc)))))
+
+  ;; ---- Deterministic JSON Rendering (Matches Python json.dump indent=2 & indent=1) ----
+
+  (def- spaces ((n i64)) -> str
+    (if (fx<= n 0) "" (cat " " (spaces (fx- n 1)))))
+
+  (def- jstr ((s str)) -> str
+    (j/encode s))
+
+  (def- jopt-str ((v (? str))) -> str
+    (if (null v) "null" (jstr v)))
+
+  (def- jopt-i64 ((v (? i64))) -> str
+    (if (null v) "null" (str v)))
+
+  (def- jopt-tenths ((v (? int))) -> str
+    (if (null v) "null" (format-tenths v)))
+
+  (def- render-runs-t10 ((runs (list int)) (ind str)) -> str
+    (if (null runs)
+      "[]"
+      (cat "[\n" (render-runs-items runs (cat ind "  ") nil) "\n" ind "]")))
+
+  (def- render-runs-items ((runs (list int)) (ind str) (acc (list str))) -> str
+    (if (null runs)
+      (string-join (reverse acc) ",\n")
+      (render-runs-items (cdr runs) ind (cons (cat ind (format-tenths (car runs))) acc))))
+
+  (def- render-merged-buckets ((mm (map i64 MergedCell)) (buckets (list i64)) (ind str) (acc (list str))) -> str
+    (if (null buckets)
+      (if (null acc)
+        "{}"
+        (cat "{\n" (string-join (reverse acc) ",\n") "\n" ind "}"))
+      (let ((b (car buckets)))
+        (if (not (has mm b))
+          (render-merged-buckets mm (cdr buckets) ind acc)
+          (let* ((mc (get mm b))
+                 (i1 (cat ind "  "))
+                 (i2 (cat ind "    "))
+                 (entry (cat i1 (jstr (str b)) ": {\n"
+                             i2 "\"us_med\": " (format-tenths (mergedcell-med-t10 mc)) ",\n"
+                             i2 "\"runs\": " (render-runs-t10 (mergedcell-runs-t10 mc) i2) ",\n"
+                             i2 "\"sched\": " (str (mergedcell-sched mc)) "\n"
+                             i1 "}")))
+            (render-merged-buckets mm (cdr buckets) ind (cons entry acc)))))))
+
+  (def- render-merged-modes ((merged (map str (map i64 MergedCell))) (modes (list str)) (buckets (list i64))
+                             (ind str) (acc (list str))) -> str
+    (if (null modes)
+      (if (null acc)
+        "{}"
+        (cat "{\n" (string-join (reverse acc) ",\n") "\n" ind "}"))
+      (let* ((m (car modes))
+             (mm (map-get-or merged m (map)))
+             (i1 (cat ind "  "))
+             (entry (cat i1 (jstr m) ": " (render-merged-buckets mm buckets i1 nil))))
+        (render-merged-modes merged (cdr modes) buckets ind (cons entry acc)))))
+
+  (def- render-table-row ((r TableRow) (i1 str) (i2 str)) -> str
+    (cat i1 "{\n"
+         i2 "\"B\": " (str (tablerow-b r)) ",\n"
+         i2 "\"FUSED\": " (jopt-tenths (tablerow-fused r)) ",\n"
+         i2 "\"MB2\": " (jopt-tenths (tablerow-mb2 r)) ",\n"
+         i2 "\"SINGLE\": " (jopt-tenths (tablerow-single r)) ",\n"
+         i2 "\"winner\": " (jopt-str (tablerow-winner r)) "\n"
+         i1 "}"))
+
+  (def- render-table-rows ((rows (list TableRow)) (ind str) (step str) (acc (list str))) -> str
+    (if (null rows)
+      (if (null acc)
+        "[]"
+        (cat "[\n" (string-join (reverse acc) ",\n") "\n" ind "]"))
+      (let ((i1 (cat ind step)) (i2 (cat ind step step)))
+        (render-table-rows (cdr rows) ind step (cons (render-table-row (car rows) i1 i2) acc)))))
+
+  (def- render-model-entry ((mname str) (mr ModelReport) (modes (list str)) (buckets (list i64))) -> str
+    (let ((meta (modelreport-meta mr)))
+      (cat "    " (jstr mname) ": {\n"
+           "      \"meta\": {\n"
+           "        \"max_fused_rows\": " (str (modelmeta-max-fused-rows meta)) ",\n"
+           "        \"H\": " (str (modelmeta-h meta)) ",\n"
+           "        \"kv_blocks\": " (str (modelmeta-kv-blocks meta)) "\n"
+           "      },\n"
+           "      \"merged\": " (render-merged-modes (modelreport-merged mr) modes buckets "      " nil) ",\n"
+           "      \"table\": " (render-table-rows (modelreport-table mr) "      " "  " nil) ",\n"
+           "      \"first_B_dma_beats_fused\": " (jopt-i64 (modelreport-cross mr)) "\n"
+           "    }")))
+
+  (def- render-models-map ((order (list str)) (models (map str ModelReport)) (modes (list str)) (buckets (list i64))
+                           (acc (list str))) -> str
+    (if (null order)
+      (if (null acc)
+        "{}"
+        (cat "{\n" (string-join (reverse acc) ",\n") "\n  }"))
+      (let ((m (car order)))
+        (if (has models m)
+          (render-models-map (cdr order) models modes buckets
+                             (cons (render-model-entry m (get models m) modes buckets) acc))
+          (render-models-map (cdr order) models modes buckets acc)))))
+
+  ;; Deterministic 2-space indented report JSON matching Python json.dump(report, fo, indent=2).
+  (def render-report-json ((ts-utc str) (so-sha (? str)) (cfg Config)
+                           (model-order (list str)) (models-map (map str ModelReport))) -> str
+    (cat "{\n"
+         "  \"timestamp_utc\": " (jstr ts-utc) ",\n"
+         "  \"so_sha256\": " (jopt-str so-sha) ",\n"
+         "  \"prompt_len\": " (str (config-prompt-len cfg)) ",\n"
+         "  \"warmup\": " (str (config-warmup cfg)) ",\n"
+         "  \"steps\": " (str (config-steps cfg)) ",\n"
+         "  \"models\": " (render-models-map model-order models-map (config-modes cfg) (config-buckets cfg) nil) "\n"
+         "}"))
+
+  (def- render-summary-entries ((order (list str)) (models (map str ModelReport)) (acc (list str))) -> str
+    (if (null order)
+      (if (null acc) "{}" (cat "{\n" (string-join (reverse acc) ",\n") "\n}"))
+      (let ((m (car order)))
+        (if (has models m)
+          (let ((entry (cat " " (jstr m) ": " (render-table-rows (modelreport-table (get models m)) " " " " nil))))
+            (render-summary-entries (cdr order) models (cons entry acc)))
+          (render-summary-entries (cdr order) models acc)))))
+
+  ;; Deterministic 1-space indented summary table JSON matching Python json.dumps(..., indent=1).
+  (def render-summary-table-json ((model-order (list str)) (models-map (map str ModelReport))) -> str
+    (render-summary-entries model-order models-map nil))
+
+  ;; ---- Pure Output Path Validation & RLIMIT_FSIZE / fdinfo Guards ----
+
+  ;; Find the last '/' index in s, or -1 if absent.
+  (def- last-slash ((s str) (i i64)) -> i64
+    (cond
+      ((fx< i 0) -1)
+      ((fx= (byte s i) 47) i)
+      (t (last-slash s (fx- i 1)))))
+
+  ;; Validate --out path BEFORE walking or touching any parent directory.
+  ;; Rejects empty, embedded NUL, trailing '/', and leaf '.' or '..'. Returns (dir-prefix . leaf).
+  (def validate-out-path ((path str)) -> (res/Result (pair str str) str)
+    (let ((n (len path)))
+      (cond
+        ((fx= n 0) (res/Err "output path must not be empty"))
+        ((has-nul-p path) (res/Err "output path contains embedded NUL byte"))
+        ((fx= (byte path (fx- n 1)) 47) (res/Err (cat "output path must not end with '/': " path)))
+        (t
+         (let* ((sl (last-slash path (fx- n 1)))
+                (leaf (if (fx< sl 0) path (sub path (fx+ sl 1) n)))
+                (dir (cond ((fx< sl 0) ".") ((fx= sl 0) "/") (t (sub path 0 sl)))))
+           (if (or (equal leaf "") (equal leaf ".") (equal leaf ".."))
+             (res/Err (cat "output path must name a regular file (not '.' or '..'): " path))
+             (res/Ok (cons dir leaf))))))))
+
+  ;; True when b is horizontal ASCII whitespace (' ' or '\t').
+  (def- horiz-ws-p ((b i64)) -> bool
+    (or (fx= b 32) (fx= b 9)))
+
+  (def- skip-hws ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (horiz-ws-p (byte s i))) (skip-hws s (fx+ i 1) n) i))
+
+  (def- find-hws-end ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (not (horiz-ws-p (byte s i)))) (find-hws-end s (fx+ i 1) n) i))
+
+  ;; Parse one soft or hard RLIMIT_FSIZE field: "unlimited" -> Ok(nil), pure decimal <= max-lim -> Ok(int), else Err.
+  (def- parse-limit-field ((tok str) (kind str) (max-lim int) (bound-msg str)) -> (res/Result (? int) str)
+    (cond
+      ((equal tok "") (res/Err (cat "missing RLIMIT_FSIZE " kind " limit")))
+      ((equal tok "unlimited") (res/Ok nil))
+      (t
+       (let ((lim (parse-uint-exact tok)))
+         (cond
+           ((null lim) (res/Err (cat "malformed RLIMIT_FSIZE " kind " limit: " tok)))
+           ((> lim max-lim) (res/Err (cat "RLIMIT_FSIZE " kind " limit exceeds " bound-msg)))
+           (t (res/Ok lim)))))))
+
+  ;; Validate an entire column-0 "Max file size" row (LF already verified):
+  ;;   "Max file size" <hws+> <soft> <hws+> <hard> <hws+> "bytes" <hws*>
+  ;; Soft accepts <= INT64_MAX (kernel raises SIGXFSZ above); hard accepts Linux u64 rlim_t <= UINT64_MAX-1; soft <= hard.
+  (def- parse-limits-fsize-row ((line str) (llen i64)) -> (res/Result (? int) str)
+    (if (or (fx<= llen 13) (not (horiz-ws-p (byte line 13))))
+      (res/Err "malformed Max file size separator in /proc/self/limits")
+      (let* ((s0 (skip-hws line 13 llen))
+             (s1 (find-hws-end line s0 llen)))
+        (match (parse-limit-field (sub line s0 s1) "soft" 9223372036854775807 "INT64_MAX (kernel raises SIGXFSZ)")
+          ((res/Err e) (res/Err e))
+          ((res/Ok soft-val)
+           (if (or (fx>= s1 llen) (not (horiz-ws-p (byte line s1))))
+             (res/Err "missing hard limit on Max file size line")
+             (let* ((h0 (skip-hws line s1 llen))
+                    (h1 (find-hws-end line h0 llen)))
+               (match (parse-limit-field (sub line h0 h1) "hard" 18446744073709551614 "UINT64_MAX-1")
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok hard-val)
+                  (cond
+                    ((and (null soft-val) (not (null hard-val)))
+                     (res/Err "RLIMIT_FSIZE soft limit unlimited exceeds finite hard limit"))
+                    ((and (not (null soft-val)) (not (null hard-val)) (> soft-val hard-val))
+                     (res/Err "RLIMIT_FSIZE soft limit exceeds hard limit"))
+                    ((or (fx>= h1 llen) (not (horiz-ws-p (byte line h1))))
+                     (res/Err "missing units on Max file size line"))
+                    (t
+                     (let* ((u0 (skip-hws line h1 llen))
+                            (u1 (find-hws-end line u0 llen))
+                            (units (sub line u0 u1))
+                            (t0 (skip-hws line u1 llen)))
+                       (cond
+                         ((not (equal units "bytes"))
+                          (res/Err (cat "invalid RLIMIT_FSIZE units (expected bytes): " units)))
+                         ((not (fx= t0 llen))
+                          (res/Err "trailing garbage on Max file size line"))
+                         (t (res/Ok soft-val)))))))))))))))
+
+  ;; Scan /proc/self/limits line-by-line requiring complete LF-terminated lines, rejecting indented or
+  ;; duplicate Max file size rows, validating soft <= INT64_MAX, hard <= UINT64_MAX-1, soft <= hard, and "bytes".
+  (def- scan-limits-fsize ((txt str) (i i64) (n i64) (found bool) (val (? int))) -> (res/Result (? int) str)
+    (if (fx>= i n)
+      (if found
+        (res/Ok val)
+        (res/Err "Max file size line missing from /proc/self/limits"))
+      (let ((nl (bytes-find-byte txt i 10)))
+        (if (fx< nl 0)
+          (res/Err "unterminated line in /proc/self/limits")
+          (let* ((line (sub txt i nl))
+                 (llen (len line))
+                 (first-nb (trim-ascii-lo line 0 llen)))
+            (cond
+              ((and (fx> first-nb 0) (fx>= (fx- llen first-nb) 13) (string-eq-at line first-nb "Max file size"))
+               (res/Err "indented Max file size line in /proc/self/limits"))
+              ((and (fx>= llen 13) (string-eq-at line 0 "Max file size"))
+               (if found
+                 (res/Err "duplicate Max file size line in /proc/self/limits")
+                 (match (parse-limits-fsize-row line llen)
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok soft-val) (scan-limits-fsize txt (fx+ nl 1) n t soft-val)))))
+              (t (scan-limits-fsize txt (fx+ nl 1) n found val))))))))
+
+  ;; Parse the soft RLIMIT_FSIZE from /proc/self/limits.
+  ;; Returns Ok(nil) for "unlimited", Ok(bytes) for finite limit <= INT64_MAX, or Err on missing/malformed/> bounds.
+  (def parse-limits-fsize ((limits-text str)) -> (res/Result (? int) str)
+    (scan-limits-fsize limits-text 0 (len limits-text) nil nil))
+
+  ;; Parse non-empty unsigned 32-bit octal integer ('0'..'7', <= 037777777777 = 4294967295).
+  (def- parse-octal-go ((s str) (i i64) (n i64) (acc i64)) -> (? i64)
+    (if (fx>= i n)
+      acc
+      (let ((b (byte s i)))
+        (if (not (oct-digit-p b))
+          nil
+          (let ((next (fx+ (fxshl acc 3) (fx- b 48))))
+            (if (fx> next 4294967295)
+              nil
+              (parse-octal-go s (fx+ i 1) n next)))))))
+
+  (def- parse-octal-strict ((s str)) -> (? i64)
+    (if (fx= (len s) 0) nil (parse-octal-go s 0 (len s) 0)))
+
+  ;; Scan /proc/self/fdinfo/<fd> strictly requiring complete LF-terminated "pos:\t<dec>\n" and
+  ;; "flags:\t<oct>\n" lines with no trailing garbage and no duplicate rows (O_APPEND bit 02000 = 1024).
+  (def- scan-fdinfo ((txt str) (i i64) (n i64) (pos (? int)) (flags (? i64))) -> (res/Result (pair int bool) str)
+    (if (fx>= i n)
+      (if (or (null pos) (null flags))
+        (res/Err "fdinfo missing pos: or flags: line")
+        (res/Ok (cons pos (not (fx= (fxand flags 1024) 0)))))
+      (let ((nl (bytes-find-byte txt i 10)))
+        (if (fx< nl 0)
+          (res/Err "unterminated line in /proc/self/fdinfo")
+          (let* ((line (sub txt i nl))
+                 (llen (len line)))
+            (cond
+              ((and (fx>= llen 4) (string-eq-at line 0 "pos:"))
+               (cond
+                 ((not (null pos)) (res/Err "duplicate fdinfo pos: line"))
+                 ((not (and (fx>= llen 5) (fx= (byte line 4) 9)))
+                  (res/Err (cat "malformed fdinfo pos: line: " line)))
+                 (t
+                  (let ((v (parse-uint-exact (sub line 5 llen))))
+                    (if (or (null v) (> v 9223372036854775807))
+                      (res/Err (cat "malformed fdinfo pos: " line))
+                      (scan-fdinfo txt (fx+ nl 1) n v flags))))))
+              ((and (fx>= llen 6) (string-eq-at line 0 "flags:"))
+               (cond
+                 ((not (null flags)) (res/Err "duplicate fdinfo flags: line"))
+                 ((not (and (fx>= llen 7) (fx= (byte line 6) 9)))
+                  (res/Err (cat "malformed fdinfo flags: line: " line)))
+                 (t
+                  (let ((v (parse-octal-strict (sub line 7 llen))))
+                    (if (null v)
+                      (res/Err (cat "malformed fdinfo flags: " line))
+                      (scan-fdinfo txt (fx+ nl 1) n pos v))))))
+              (t (scan-fdinfo txt (fx+ nl 1) n pos flags))))))))
+
+  (def parse-fdinfo-pos-append ((fdinfo-text str)) -> (res/Result (pair int bool) str)
+    (scan-fdinfo fdinfo-text 0 (len fdinfo-text) nil nil))
+
+  ;; Decide whether writing nbytes to an open fd fits under soft-lim (nil = unlimited).
+  ;; Non-regular files (pipes, /dev/null, /dev/full, tty) are not subject to RLIMIT_FSIZE.
+  ;; Regular files write starting at file-size if O_APPEND is set, else at fdinfo pos.
+  (def fd-write-fits-limit-p ((is-reg bool) (file-size int) (pos int) (is-append bool)
+                              (soft-lim (? int)) (nbytes i64)) -> bool
+    (cond
+      ((fx< nbytes 0) nil)
+      ((not is-reg) t)
+      ((null soft-lim) t)
+      ((or (< file-size 0) (< pos 0) (< soft-lim 0) (> soft-lim 9223372036854775807)) nil)
+      (t (let ((start (if is-append file-size pos)))
+           (<= (+ start nbytes) soft-lim))))))
