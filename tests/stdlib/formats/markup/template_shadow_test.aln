@@ -1,0 +1,85 @@
+;;; tests/stdlib/formats/markup/template_shadow_test.aln -- text.template escaping and budgets under redefined builtins
+;;; A program's own definitions replace builtins inside imported modules. The type checker rejects this redefinition, so
+;;; the harness runs the file with --no-typecheck: neither a failing fixnump nor a zero strbuf-len may break escaping or caps.
+
+(import text.template :as tpl)
+(import result :as res)
+
+;; Says that no value is a fixnum.
+(def fixnump (x) nil)
+
+;; Returns zero for every string buffer length so budget accounting cannot rely on strbuf-len.
+(def strbuf-len ((sb &strbuf)) -> i64 0)
+
+;; Renders src with a = s and compares the text.
+(def- renders? ((src str) (s str) (want str)) -> bool
+  (match (tpl/tpl-render-str src (tpl/TMap (map "a" (tpl/TStr s))))
+    ((res/Ok out) (equal out want)) ((res/Err _) nil)))
+
+;; Compiles and renders with explicit output byte cap and step cap.
+(def- render-cap ((src str) (v tpl/TplVal) (bytes i64) (steps i64)) -> (res/Result str str)
+  (let ((opts (res/result-unwrap-or (tpl/tpl-opts 65536 bytes 64 steps 16 nil) (tpl/tpl-default-opts))))
+    (match (tpl/tpl-compile-opts src opts)
+      ((res/Err e) (res/Err e))
+      ((res/Ok t0) (tpl/tpl-render t0 v)))))
+
+;; Checks that render-cap succeeds with want at cap and fails with byte-budget error at cap - 1.
+(def- cap-exact? ((src str) (v tpl/TplVal) (want str) (cap i64)) -> bool
+  (and (match (render-cap src v cap 10000) ((res/Ok out) (equal out want)) ((res/Err _) nil))
+       (match (render-cap src v (fx- cap 1) 10000)
+         ((res/Err e) (equal e "template: output byte budget exceeded")) ((res/Ok _) nil))))
+
+;; Repeats s n times.
+(def- repeat ((s str) (n i64)) -> str (if (fx<= n 0) "" (cat s (repeat s (fx- n 1)))))
+
+;; Checks n copies of a tag, an attribute break-out and a quoted word under the text, attribute and JSON rules.
+(def- escapes? ((n i64)) -> bool
+  (or (fx> n 60)
+      (and (renders? "{{a}}" (repeat "<b>x</b>" n) (repeat "&lt;b&gt;x&lt;/b&gt;" n))
+           (renders? "{{a|attr}}" (repeat "abc\" onclick=x y" n) (repeat "abc&quot;&#x20;onclick&#x3d;x&#x20;y" n))
+           (renders? "{{{a|json}}}" (repeat "abc\"def\"" n) (cat "\"" (repeat "abc\\\"def\\\"" n) "\""))
+           (escapes? (fx+ n 1)))))
+
+;; Verifies that shadowing strbuf-len to 0 cannot bypass byte caps on TInt, raw JSON, JSON objects, dense HTML, or attr.
+(def- caps-hold? () -> bool
+  (let* ((v-int (tpl/TMap (map "a" (tpl/TInt 123) "b" (tpl/TStr "x"))))
+         (v-j-esc (tpl/TMap (map "a" (tpl/TStr "abc\nd") "b" (tpl/TStr "xy"))))
+         (v-j-clean (tpl/TMap (map "a" (tpl/TStr "abcdef") "b" (tpl/TStr "xy"))))
+         (v-j-ctrl (tpl/TMap (map "a" (tpl/TStr (cat "a" (bytes-byte 1) "b")) "b" (tpl/TStr "x"))))
+         (v-j-dense (tpl/TMap (map "a" (tpl/TStr (repeat "\"\n\\" 20)) "b" (tpl/TStr "x"))))
+         (w-j-dense (cat "\"" (repeat "\\\"\\n\\\\" 20) "\"x"))
+         (v-h-dense (tpl/TMap (map "a" (tpl/TStr (repeat "<&>" 20)) "b" (tpl/TStr "x"))))
+         (w-h-dense (cat (repeat "&lt;&amp;&gt;" 20) "x"))
+         (v-a-dense (tpl/TMap (map "a" (tpl/TStr (repeat " =<" 20)) "b" (tpl/TStr "x"))))
+         (w-a-dense (cat (repeat "&#x20;&#x3d;&lt;" 20) "x"))
+         (v-obj (tpl/TMap (map "a\"k" (tpl/TStr "v\n1") "k2" (tpl/TStr "ok"))))
+         (w-obj (res/result-unwrap-or (tpl/tpl-render-str "{{{.|json}}}" v-obj) ""))
+         (v-ue1 (tpl/TMap (map "a" (tpl/TStr "&"))))
+         (v-ue2 (tpl/TMap (map "a" (tpl/TStr "a&b c")))))
+    (and (fx= (strbuf-len (strbuf-push-str! (strbuf-new 8) "abc")) 0)
+         (cap-exact? "{{a}}{{b}}" v-int "123x" 4)
+         (cap-exact? "{{{a|json}}}{{{b}}}" v-j-esc "\"abc\\nd\"xy" 10)
+         (cap-exact? "{{{a|json}}}{{{b}}}" v-j-clean "\"abcdef\"xy" 10)
+         (cap-exact? "{{{a|json}}}{{{b}}}" v-j-ctrl "\"a\\u0001b\"x" 11)
+         (cap-exact? "{{{a|json}}}{{{b}}}" v-j-dense w-j-dense (len w-j-dense))
+         (cap-exact? "{{a}}{{b}}" v-h-dense w-h-dense (len w-h-dense))
+         (cap-exact? "{{a|attr}}{{b}}" v-a-dense w-a-dense (len w-a-dense))
+         (cap-exact? "{{a|urlencode}}!" v-ue1 "%26!" 4)
+         (cap-exact? "{{a|urlencode}}!" v-ue2 "a%26b%20c!" 10)
+         (cap-exact? "{{a|urlencode|html}}!" v-ue1 "%26!" 4)
+         (cap-exact? "{{a|urlencode|html}}!" v-ue2 "a%26b%20c!" 10)
+         (match (render-cap "{{a|urlencode|html}}!" v-ue1 64 8) ((res/Ok out) (equal out "%26!")) ((res/Err _) nil))
+         (match (render-cap "{{a|urlencode|html}}!" v-ue1 64 7)
+           ((res/Err e) (equal e "template: render step budget exceeded")) ((res/Ok _) nil))
+         (fx> (len w-obj) 0)
+         (cap-exact? "{{{.|json}}}" v-obj w-obj (len w-obj)))))
+
+;; Runs short strings, whose window is padded, 1 to 60 copies, and byte-cap checks under shadowed strbuf-len.
+(def main () -> str
+  (cond
+    ((fixnump 1) "FAIL: fixnump is not redefined")
+    ((not (and (renders? "{{a}}" "a<b" "a&lt;b") (renders? "{{a|attr}}" "a b<" "a&#x20;b&lt;")
+               (renders? "{{{a|json}}}" "a\"b" "\"a\\\"b\""))) "FAIL: short text is not escaped")
+    ((not (escapes? 1)) "FAIL: text is not escaped")
+    ((not (caps-hold?)) "FAIL: byte caps bypassed under shadowed strbuf-len")
+    (t "ALL_TESTS_PASSED")))
