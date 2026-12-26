@@ -479,48 +479,48 @@
     (if (fx= lines 1) (strbuf-push-byte! (strbuf-push-str! data first) 10) (strbuf-push-byte! data 10)))
 
   ;; Scans decoded SSE text in O(N) via monotonic CR/LF cursors (`data` arg 0 -> `__pwf`), zero-alloc first-line
-  ;; slice bounds `(d0, d1)`, inline u32/u16 field matching, and hoisted whole-stream NUL flag (`lflg` bit 2).
+  ;; slice bounds `(d0, d1)`, inline u32/u16 field matching, and zero-alloc reuse of unchanged `id:` values.
   (def- parse-events-scan ((data !strbuf) (s str) (pos i64) (n i64) (next-lf i64) (next-cr i64)
-                           (lflg i64) (d0 i64) (d1 i64) (ev-type str) (last-id str) (acc (list EventMap)))
+                           (lines i64) (d0 i64) (d1 i64) (ev-type str) (last-id str) (acc (list EventMap)))
     -> (list EventMap)
     (if (fx>= pos n) (reverse acc)
       (let ((lf (if (and (fx>= next-lf 0) (fx< next-lf pos)) (if (fx= (byte s pos) 10) pos (bytes-find-byte s pos 10)) next-lf))
             (cr (if (and (fx>= next-cr 0) (fx< next-cr pos)) (bytes-find-byte s pos 13) next-cr)))
         (if (and (fx< lf 0) (fx< cr 0)) (reverse acc)
           (let* ((use-cr (and (fx>= cr 0) (or (fx< lf 0) (fx< cr lf)))) (eol (if use-cr cr lf))
-                 (next-pos (if use-cr (if (fx= lf (fx+ cr 1)) (fx+ cr 2) (fx+ cr 1)) (fx+ lf 1)))
-                 (lines (fxand lflg 3)) (nul-bit (fxand lflg 4)))
+                 (next-pos (if use-cr (if (fx= lf (fx+ cr 1)) (fx+ cr 2) (fx+ cr 1)) (fx+ lf 1))))
             (if (fx= eol pos)
-              (if (fx= lines 0) (parse-events-scan data s next-pos n lf cr nul-bit 0 0 "" last-id acc)
+              (if (fx= lines 0) (parse-events-scan data s next-pos n lf cr 0 0 0 "" last-id acc)
                 (let* ((ev-name (if (fx= (len ev-type) 0) "message" ev-type))
                        (data-str (cond ((fx= lines 1) (sub s d0 d1))
                                        ((fx> (strbuf-len data) (max-str-bytes)) (str-limit-error))
                                        (t (strbuf-to-str data))))
                        ((cleared !strbuf) (if (fx= lines 1) data (strbuf-clear! data))))
-                  (parse-events-scan cleared s next-pos n lf cr nul-bit 0 0 "" last-id
+                  (parse-events-scan cleared s next-pos n lf cr 0 0 0 "" last-id
                                      (cons (map "event" ev-name "data" data-str "id" last-id) acc))))
-              (let ((b (byte s pos)))
-                (cond
-                  ((and (fx= b 100) (field-end-p s (fx+ pos 4) eol) (fx= (bytes-u32-at s pos) 1635017060))
+              (case (byte s pos)
+                ((100)
+                 (if (and (field-end-p s (fx+ pos 4) eol) (fx= (bytes-u32-at s pos) 1635017060))
                    (let ((start (field-start s (fx+ pos 4) eol)))
                      (cond
                        ((and (fx= lines 0) (not use-cr) (fx< next-pos n) (fx= (byte s next-pos) 10))
-                        (parse-events-scan data s (fx+ next-pos 1) n next-pos cr nul-bit 0 0 "" last-id
-                                           (cons (map "event" (if (fx= (len ev-type) 0) "message" ev-type)
-                                                      "data" (sub s start eol) "id" last-id) acc)))
-                       ((fx= lines 0) (parse-events-scan data s next-pos n lf cr (fxor nul-bit 1) start eol ev-type last-id acc))
-                       (t (let (((db !strbuf) (if (fx= lines 1)
-                                                (strbuf-push-byte! (strbuf-push-slice! data s d0 d1) 10)
-                                                (strbuf-push-byte! data 10))))
-                            (parse-events-scan (if (fx< start eol) (strbuf-push-slice! db s start eol) db)
-                                               s next-pos n lf cr (fxor nul-bit 2) 0 0 ev-type last-id acc))))))
-                  (t
-                   (let ((et1 (if (and (fx= b 101) (field-end-p s (fx+ pos 5) eol) (fx= (bytes-u32-at s pos) 1852143205) (fx= (byte s (fx+ pos 4)) 116))
-                                (field-value s (fx+ pos 5) eol) ev-type))
-                         (id1 (if (and (fx= b 105) (field-end-p s (fx+ pos 2) eol) (fx= (bytes-u16-at s pos) 25705))
-                                (let ((val (field-value s (fx+ pos 2) eol))) (if (or (not (fx= nul-bit 0)) (fx< (bytes-find-byte val 0 0) 0)) val last-id))
-                                last-id)))
-                     (parse-events-scan data s next-pos n lf cr lflg d0 d1 et1 id1 acc)))))))))))
+                        (parse-events-scan data s (fx+ next-pos 1) n next-pos cr 0 0 0 "" last-id
+                                           (cons (map "event" (if (fx= (len ev-type) 0) "message" ev-type) "data" (sub s start eol) "id" last-id) acc)))
+                       ((fx= lines 0) (parse-events-scan data s next-pos n lf cr 1 start eol ev-type last-id acc))
+                       (t (let (((db !strbuf) (if (fx= lines 1) (strbuf-push-byte! (strbuf-push-slice! data s d0 d1) 10) (strbuf-push-byte! data 10))))
+                            (parse-events-scan (if (fx< start eol) (strbuf-push-slice! db s start eol) db) s next-pos n lf cr 2 0 0 ev-type last-id acc)))))
+                   (parse-events-scan data s next-pos n lf cr lines d0 d1 ev-type last-id acc)))
+                ((105)
+                 (let ((id1 (if (and (field-end-p s (fx+ pos 2) eol) (fx= (bytes-u16-at s pos) 25705))
+                              (let* ((st (field-start s (fx+ pos 2) eol)) (vl (fx- eol st)))
+                                (cond ((and (fx= vl (len last-id)) (string-eq-at s st last-id)) last-id)
+                                      ((fx< (bytes-find-byte-in s st eol 0) 0) (sub s st eol)) (t last-id)))
+                              last-id)))
+                   (parse-events-scan data s next-pos n lf cr lines d0 d1 ev-type id1 acc)))
+                ((101) (parse-events-scan data s next-pos n lf cr lines d0 d1
+                                          (if (and (field-end-p s (fx+ pos 5) eol) (fx= (bytes-u32-at s pos) 1852143205) (fx= (byte s (fx+ pos 4)) 116))
+                                            (field-value s (fx+ pos 5) eol) ev-type) last-id acc))
+                (else (parse-events-scan data s next-pos n lf cr lines d0 d1 ev-type last-id acc)))))))))
 
   ;; Zero-copy O(1) FBIP freeze of `!u8-vec` prefix `out[0..olen)` into a `str`.
   ;; Non-acyclic guard keeps `pwf` from demoting `rt_fbip_bytes_from_tvec` on loop-carried buffers.
@@ -558,10 +558,10 @@
              (n (len clean)))
         (if (fx= n 0)
           nil
-          (parse-events-scan (strbuf-new 64) clean 0 n
+          ;; Minimum-capacity initial `!strbuf` avoids reserving 64 B on single-line events.
+          (parse-events-scan (strbuf-new 0) clean 0 n
                              (bytes-find-byte clean 0 10)
-                             (bytes-find-byte clean 0 13)
-                             (if (fx< (bytes-find-byte clean 0 0) 0) 4 0) 0 0 "" "" nil)))))
+                             (bytes-find-byte clean 0 13) 0 0 0 "" "" nil)))))
 
   ;; Creates an empty byte-chunk streaming SSE parser state handling split UTF-8, split BOM, and split CRLF.
   (def (sse-chunk-state-init v) () -> (SseMap v)
