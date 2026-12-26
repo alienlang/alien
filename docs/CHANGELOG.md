@@ -6,6 +6,14 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- Optimized AArch64 GC scanning, write barriers, remset compaction, sparse handle bitmaps, and weak-symbol
+  sweeping (`src/air/rt/xa_air_rt_w1_sys_gc.aln`, `src/air/rt/xa_air_rt_w1_sys_gc_b.aln`): zero-spill root/frame
+  leaves, 5-insn immediate-tag write-barrier fast exit (`rt_rem_slot`), `ctz` (`rbit+clz`) 62-bit handle
+  bitmap traversal, 64B NEON symbol-bucket sweep, and frameless call-free `rt_w1s_sbin_reindex`, shrinking
+  `hello_darwin_a64 -O2` by `-824 B` (`-752 B` `__text`), Linux `hello_pure -Os` by `-1,320 B`, and compiler RW
+  `.bss` by `-124,176 B` with `0` x86-64 template drift; verified by
+  `tests/multi_target/aarch64/a64_rt_sys_gc_test.aln`, `xa-air-rt-selftest`, `alien-ir-verify`, and AArch64
+  TV binding (68/68 tamper kills).
 - Compacted AArch64 Mach-O object emission and Darwin trampoline/epilogue codegen (`src/obj/xa_obj_macho.aln`,
   `src/be/a64/xa_be_a64_tramp.aln`, `src/air/rt/xa_air_rt_link_b.aln`): added intra-atom ADRP+ADD -> ADR+NOP,
   LDR-literal, and `ARM64_RELOC_ADDEND` folding with `-dead_strip` atom isolation, 5-bit packed `ALIEN_GC_STATS`
