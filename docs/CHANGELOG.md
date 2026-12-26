@@ -6,6 +6,10 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- AlienOS host baselines now run in Alien: the Linux loopback and socketpair arms make the same libc socket calls a C
+  program would make, with replies from a verified zero-GC leaf, and the syscall baseline times raw `getppid` and
+  `sched_yield` in a leaf. The layout header for the C twin is rendered at build time and checked against the leaf
+  constants, while the twin itself stays in C because it is the rival being measured.
 - Compiler helpers used by only one module are now private, which removes unused ones from the compiler binary.
 - **Faster TOML parsing:** the [TOML parser](../lib/document_mods/toml.aln) runs 1.3x faster on average across
   [14 document shapes](../bench/textfmt/toml_shapes.aln) and allocates 40% less. Nested inline

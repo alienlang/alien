@@ -70,7 +70,8 @@
         "k_kkeystore.o" "k_kkeystore_test.o"
         "mldsa65-leaf.x64.o" "k_kcapstone_pq.o" "k_kcapstone_pq_test.o" "k_ktpm_pq.o" "k_ktpm_pq_test.o"
         "entry.o" "user_images.o" "unified.elf" "unified_test.elf" "unified_pq.elf" "unified_pq_test.elf"
-        "kvm_unified_aln.o" "kvm_unified" "linux_baseline" "disk.img" "disk.map"))
+        "kvm_unified_aln.o" "kvm_unified" "linux_baseline" "linux_baseline.o" "linux_baseline_als.o"
+        "linux_baseline_als.airdump" "disk.img" "disk.map"))
 
 ;; Unlinks regular files and dangling symlinks across all outputs (sys-lstat sees dangling links), attempting
 ;; every entry even if one fails.
@@ -2085,7 +2086,8 @@
         (progn (print (cat "KVM-UAPI-LOCK PASS locks=" (str (uapi/uapi-lock-count)) " attach=160B")) t)
         nil))))
 
-;; Host programs: Pure-Alien VMM + verified freestanding VMM leaves + emitted host shims (zero C), and the C Linux baseline.
+;; Host programs: Pure-Alien VMM + verified freestanding VMM leaves + emitted host shims, and the Linux
+;; syscall baseline, whose measured loops are a verified leaf.
 (def- build-host ((work str) (cc str) (as str) (req-simd bool)) -> bool (!fs-ro !fs !io !exec)
   (let ((aln-o (cat work "/kvm_unified_aln.o"))
         (vmm-o (cat work "/kvm-vmm-leaves.o"))
@@ -2099,8 +2101,20 @@
                  120)
          (check-uapi-locks work cc)
          (run-ok (list cc "-pthread" aln-o vmm-o shm-o "-lm" "-o" (cat work "/kvm_unified")) 120)
-         (run-ok (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" (src "vmm/linux_baseline.c")
-                       "-o" (cat work "/linux_baseline"))
+         (run-ok (list "build/alien" "--alien-s" "-O2" "--verify-ir" "--trap-mode" "inline" "--target"
+                       "x86-64-none" "--allow-priv-isa" "--allow-syscall" "--file" (src "vmm/linux_baseline.als")
+                       "--out-obj" (cat work "/linux_baseline_als.o")
+                       "--emit-mir" (cat work "/linux_baseline_als.airdump"))
+                 120)
+         (run-ok (list "build/alien-ir-verify" "--strict-unpriv" "--target" "x86-64-none" "--allow-priv-isa"
+                       "--allow-syscall" "--air-file" (cat work "/linux_baseline_als.airdump")
+                       "--obj-file" (cat work "/linux_baseline_als.o"))
+                 120)
+         (run-ok (list "build/alien" "--lib" "--lib-tc=r15" "-O2" "--strict-types" "--verify-ir"
+                       "--out-obj" (cat work "/linux_baseline.o") "--file" (src "vmm/linux_baseline.aln"))
+                 120)
+         (run-ok (list cc "-Wl,--defsym=main=linux_baseline_main" (cat work "/linux_baseline.o")
+                       (cat work "/linux_baseline_als.o") "-lm" "-o" (cat work "/linux_baseline"))
                  120))))
 
 ;; Canonicalizes a work directory argument lexically and via readlink when possible; nil on invalid/root paths.

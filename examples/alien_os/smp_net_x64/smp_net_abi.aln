@@ -1,0 +1,97 @@
+;;; Layouts of the C -O3 twin (net_c.c), and the header build_smp_net.aln renders from them
+;;; into its work directory. The twin is the rival the Alien-S leaves are measured against, so
+;;; it stays in C and needs a C view of the layouts; nothing generated is checked in.
+;;;
+;;; Each row is (macro value leaf-constant), where the third field names the xa-sn-consts entry
+;;; in net_emit.aln that carries the same number, or "" when the leaves spell it where they use
+;;; it. Rendering checks every named pair against net_emit.aln itself, and check_uapi_pins.aln
+;;; pins the rendered macros a second time before anything links.
+
+(module smp_net_abi
+  (export smp-net-header)
+
+  ;; Net region: rings, buffers, header words, counters, port table and S1 capability tables.
+  (def- net-rows () -> (list (list any))
+    '(("NET_Q" 64 "k-q") ("NET_BUF" 2048 "k-buf") ("NET_FRAME_MAX" 1514 "") ("NET_RX_MAX" 1526 "k-rxmax")
+      ("NET_LEN" 274432 "k-netlen") ("NET_RXD" 4096 "k-rxd") ("NET_RXA" 5120 "k-rxa") ("NET_RXU" 6144 "k-rxu")
+      ("NET_TXD" 8192 "k-txd") ("NET_TXA" 9216 "k-txa") ("NET_TXU" 10240 "k-txu") ("NET_RXB" 12288 "k-rxb")
+      ("NET_TXB" 143360 "k-txb") ("H_BASE" 0 "k-h-base") ("H_RXLAST" 8 "k-h-rxlast") ("H_RXAV" 16 "k-h-rxav")
+      ("H_TXAV" 24 "k-h-txav") ("H_MAC" 40 "k-h-mac") ("H_IP" 48 "k-h-ip") ("H_IPID" 56 "k-h-ipid")
+      ("H_STOP" 64 "k-h-stop") ("C_RX" 128 "k-c-rx") ("C_TX" 136 "k-c-tx") ("C_ARP" 144 "k-c-arp")
+      ("C_ECHO" 152 "k-c-echo") ("C_HTTP" 160 "k-c-http") ("C_RPC" 168 "k-c-rpc") ("C_DETH" 176 "k-c-deth")
+      ("C_DCSUM" 184 "k-c-dcsum") ("C_DCAP" 192 "k-c-dcap") ("C_DOTHER" 200 "k-c-dother")
+      ("C_TXFULL" 208 "k-c-txfull") ("C_KICK" 216 "k-c-kick") ("C_NOKICK" 224 "k-c-nokick")
+      ("C_DPORT" 232 "k-c-dport") ("NET_PT" 256 "k-pt") ("NET_CAPS" 512 "k-caps") ("NET_OBJS" 768 "k-objs")
+      ("SVC_ECHO" 1 "") ("SVC_HTTP" 2 "") ("SVC_RPC" 3 "") ("RPC_STOP" 32767 "")))
+
+  ;; virtio-mmio v2 registers, with the net header the rings carry ahead of every frame.
+  (def- virtio-rows () -> (list (list any))
+    '(("VM_MAGIC" 0 "k-m-magic") ("VM_VERSION" 4 "k-m-ver") ("VM_DEVICE_ID" 8 "k-m-dev")
+      ("VM_DEV_FEAT" 16 "k-m-dfeat") ("VM_DEV_FEAT_SEL" 20 "k-m-dfsel") ("VM_DRV_FEAT" 32 "k-m-gfeat")
+      ("VM_DRV_FEAT_SEL" 36 "k-m-gfsel") ("VM_QUEUE_SEL" 48 "k-m-qsel") ("VM_QUEUE_NUM_MAX" 52 "k-m-qmax")
+      ("VM_QUEUE_NUM" 56 "k-m-qnum") ("VM_QUEUE_READY" 68 "k-m-qready") ("VM_QUEUE_NOTIFY" 80 "k-m-notify")
+      ("VM_STATUS" 112 "k-m-status") ("VM_QUEUE_DESC" 128 "k-m-qdesc") ("VM_QUEUE_DRIVER" 144 "k-m-qdrv")
+      ("VM_QUEUE_DEVICE" 160 "k-m-qdev") ("VM_CONFIG_GEN" 252 "k-m-cfggen") ("VM_CONFIG" 256 "k-m-cfg")
+      ("VIRTIO_NET_HDR_SIZE" 12 "")))
+
+  ;; Scheduler table: domain rows, per-CPU rows and the trap frame both of them carry.
+  (def- sched-rows () -> (list (list any))
+    '(("ST_LEN" 8192 "k-st-len") ("ST_ND" 16 "k-nd") ("ST_STOP" 6144 "k-st-stop") ("D_AFF" 4 "")
+      ("D_CPU" 8 "") ("D_RUNS" 16 "") ("D_PREEMPT" 24 "") ("D_MIGR" 32 "") ("D_FVEC" 48 "") ("D_FCPU" 52 "")
+      ("D_FCR2" 56 "") ("D_FRIP" 64 "") ("D_FERR" 72 "") ("D_CTX" 80 "") ("P_CUR" 0 "") ("P_LAST" 8 "")
+      ("P_TICKS" 16 "") ("P_SWITCH" 24 "") ("P_IDLE" 32 "") ("P_CR2" 40 "") ("P_CTX" 80 "")
+      ("DS_RUNNABLE" 1 "") ("DS_RUNNING" 2 "") ("DS_FAULTED" 3 "") ("CTX_BYTES" 176 "k-ctx")))
+
+  ;; TLB shootdown mailbox. MB_OTHERS holds the sender's all-other-CPUs mask, for the shorthand IPI.
+  (def- mbox-rows () -> (list (list any))
+    '(("MBOX_LEN" 512 "") ("MB_SEQ" 0 "") ("MB_VA" 8 "") ("MB_APIC" 16 "") ("MB_OTHERS" 24 "")))
+
+  ;; The digits at text[i..), or -1 when there are none.
+  (def- digits ((text str) (i i64) (acc i64) (seen bool)) -> i64
+    (let ((b (if (fx< i (len text)) (byte text i) 0)))
+      (cond
+        ((and (fx>= b 48) (fx<= b 57))
+         (digits text (fx+ i 1) (fx+ (fx* acc 10) (fx- b 48)) t))
+        (seen acc)
+        (t -1))))
+
+  ;; Decimal value of the `(name N)` entry in the leaf constants, or -1 when it is not there.
+  (def- leaf-value ((text str) (name str)) -> i64
+    (let* ((pat (cat "(" name " "))
+           (p (string-find text pat 0)))
+      (if (fx< p 0) -1 (digits text (fx+ p (len pat)) 0 nil))))
+
+  ;; First row whose value disagrees with the leaf constant it names, as a sentence, or "".
+  (def- drift ((text str) (rows (list (list any)))) -> str
+    (if (null rows) ""
+      (let* ((r (car rows))
+             (k (str (nth 2 r)))
+             (v (if (equal k "") (nth 1 r) (leaf-value text k))))
+        (if (equal v (nth 1 r)) (drift text (cdr rows))
+          (cat (str (car r)) " is " (str (nth 1 r)) " here and " k " is " (str v) " in net_emit.aln")))))
+
+  ;; `#define NAME value` for each row, in order.
+  (def- defines ((rows (list (list any))) (acc (list str))) -> str
+    (if (null rows) (bytes-concat (reverse acc))
+      (defines (cdr rows)
+        (cons (cat "#define " (str (car (car rows))) " " (str (nth 1 (car rows))) "\n") acc))))
+
+  ;; The twin's header, or "" with the drift in the second field when the layouts disagree.
+  ;; ST_CPU and MB_ACK stay function-like, because the twin indexes rows with them; the per-CPU
+  ;; base is checked against the leaves along with the rows.
+  (def smp-net-header ((net-emit str)) -> (vec str)
+    (let* ((bad (drift net-emit (append (net-rows) (append (virtio-rows) (append (sched-rows) (mbox-rows))))))
+           (cpu (leaf-value net-emit "k-st-cpu"))
+           (why (cond ((fx> (len bad) 0) bad)
+                      ((fx= cpu 4096) "")
+                      (t (cat "ST_CPU starts at 4096 here and k-st-cpu is " (str cpu) " in net_emit.aln")))))
+      (if (fx> (len why) 0) (vec "" why)
+        (vec (cat "/* Generated by build_smp_net.aln from smp_net_abi.aln; do not edit. */\n"
+                  "#ifndef SMP_NET_H\n#define SMP_NET_H\n\n"
+                  (defines (net-rows) nil) "\n"
+                  (defines (virtio-rows) nil) "\n"
+                  (defines (sched-rows) nil)
+                  "#define ST_CPU(c) (4096 + (c) * 256)\n\n"
+                  (defines (mbox-rows) nil)
+                  "#define MB_ACK(c) (64 + (c) * 64)\n\n#endif\n")
+             "")))))

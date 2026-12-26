@@ -1037,6 +1037,18 @@
                 (field (s/trim (at l 1)) "yield_cyc") " cycles (guest under KVM vs host kernel; informational)"))
     nil))
 
+;; The host syscall baseline needs no KVM either, and it is the figure the guest bench is read
+;; against, so both numbers have to be there and positive.
+(def- check-linux-baseline ((work str)) -> sym (!fs-ro !exec !io)
+  (let* ((r (sh/exec-timeout 60 nil (list (cat work "/linux_baseline") "20000") nil))
+         (ln (s/trim (at r 1)))
+         (d (sh/exec-timeout 60 nil (list (cat work "/linux_baseline") "0") nil))
+         (ok (and (fx= (at r 0) 0) (s/starts-with ln "linux syscall n=20000 ")
+                  (fx> (ifield ln "cyc_per_call") 0) (fx> (ifield ln "yield_cyc") 0)
+                  (fx= (at d 0) 0) (s/contains (at d 1) "n=100000 "))))
+    (report ok "Linux syscall baseline (raw getppid, sched_yield, default count)"
+            (if ok ln (cat (at r 1) (at r 2) (at d 1) (at d 2))))))
+
 ;; Checks that need no /dev/kvm: direct MIR + D4a dual verification, build MIR gate with tamper/fake-verifier cases,
 ;; stale-artifact cleanup, pre-KVM ELF64 guards, --script/--disk regular-file guards, CLI exit-2 and EXIT_NO_KVM(77).
 (def- host-checks ((work str) (build-out str)) -> (list sym) (!fs-ro !fs !exec !io)
@@ -1046,8 +1058,9 @@
          (ve (check-vmm-elf work))
          (sd (check-script-disk-inputs work))
          (va (check-vmm-args work))
-         (nk (check-no-kvm-77 work)))
-    (append v (list mg sc) ve sd (list va) nk)))
+         (nk (check-no-kvm-77 work))
+         (lb (check-linux-baseline work)))
+    (append v (list mg sc) ve sd (list va) nk (list lb))))
 
 ;; Every live /dev/kvm check on an already built work directory.
 (def- kvm-checks ((work str)) -> (list sym) (!fs-ro !fs !exec !io)
