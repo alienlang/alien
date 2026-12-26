@@ -15,7 +15,8 @@
     ;;   +256..320 shape[8]  (i64)
     ;;   +320..384 in_st[8]  (i64)
     ;;   +384..448 out_st[8] (i64)
-    ;; flags: bit0=allow_mmap, bit1=need_cuda, bit2=cpu_only, bit3=zero_init, bit4=is_w, bit5=bad_args_err.
+    ;; flags: bit0=allow_mmap, bit1=need_cuda, bit2=cpu_only, bit3=zero_init, bit4=is_w, bit5=bad_args_err,
+    ;; bits 8 and up=dtype of the scalar tokens f_tok0..2, plus one (0 when C reads them itself or there are none).
     ;; err_code: 0=ok, 1=ERR_PARSE, 2=BAD_ARGS, 3=ERR_INVALID_ARG, 4=ERR_NO_CUDA.
     ;; err_sub: 0=pre-ref, 1=post-ref (check handle liveness before reporting scalar parse error).
     (struct-layout W7CompReq
@@ -459,6 +460,7 @@
             (if (or (< dt 0) (= (call-leaf w7c_parse_iargs flat meta req 2 0 1) 0)) (return (call-leaf w7c_fail req 1 0)))
             (field-put! W7CompReq dtype req 0 dt)
             (field-put! W7CompReq f_tok0 req 0 3)
+            (field-put! W7CompReq flags req 0 (shl (+ dt 1) 8))
             (return 1))))
       (if (= op 3)
         (progn
@@ -469,6 +471,7 @@
               (return (call-leaf w7c_fail req 1 0)))
             (field-put! W7CompReq dtype req 0 dt)
             (field-put! W7CompReq f_tok0 req 0 4)
+            (field-put! W7CompReq flags req 0 256)
             (return 1))))
       (if (= op 4)
         (progn
@@ -649,7 +652,7 @@
           (if (= (call-leaf w7c_req_refs flat meta reg_h req 1 0 6 in_batch cur_op) 0) (return 0))
           (field-put! W7CompReq n_refs req 0 6)
           (field-put! W7CompReq f_tok0 req 0 12)
-          (field-put! W7CompReq flags req 0 32)
+          (field-put! W7CompReq flags req 0 288)
           (if (= (call-leaf w7c_parse_iargs flat meta req 7 0 5) 0) (return (call-leaf w7c_fail req 2 1)))
           (return 1)))
       (if (or (= op 28) (= op 29))
@@ -670,6 +673,7 @@
           (field-put! W7CompReq n_refs req 0 3)
           (if (= (call-leaf w7c_parse_iargs flat meta req 4 0 2) 0) (return (call-leaf w7c_fail req 1 1)))
           (field-put! W7CompReq f_tok0 req 0 6)
+          (field-put! W7CompReq flags req 0 512)
           (if (= nf 3) (progn (field-put! W7CompReq f_tok1 req 0 7) (field-put! W7CompReq f_tok2 req 0 8)))
           (return 1)))
       (return (call-leaf w7c_fail req 1 0)))))
@@ -689,6 +693,7 @@
             (field-put! W7CompReq dtype req 0 dt)
             (field-put! W7CompReq n_refs req 0 2)
             (field-put! W7CompReq f_tok0 req 0 7)
+            (field-put! W7CompReq flags req 0 (shl (+ dt 1) 8))
             (if (= (call-leaf w7c_parse_iargs flat meta req 4 0 3) 0) (return (call-leaf w7c_fail req 1 1)))
             (return 1))))
       (if (or (= op 33) (= op 42) (= op 43))
@@ -742,6 +747,7 @@
                   (= (call-leaf w7c_parse_iargs flat meta req (+ nr 9) 6 2) 0))
             (return (call-leaf w7c_fail req 1 1)))
           (field-put! W7CompReq f_tok0 req 0 (+ nr 8))
+          (field-put! W7CompReq flags req 0 512)
           (return 1)))
       (if (or (= op 40) (= op 41))
         (let ((nr i64 (if (= op 40) 4 5)))
@@ -860,6 +866,7 @@
           (field-put! W7CompReq n_refs req 0 3)
           (if (= (call-leaf w7c_parse_iargs flat meta req 4 0 2) 0) (return (call-leaf w7c_fail req 1 1)))
           (field-put! W7CompReq f_tok0 req 0 6)
+          (field-put! W7CompReq flags req 0 256)
           (if (= op 54)
             (progn
               (if (= (call-leaf w7c_parse_iargs flat meta req 7 2 1) 0) (return (call-leaf w7c_fail req 1 1)))

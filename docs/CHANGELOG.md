@@ -6,6 +6,10 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- **ML runtime daemon request path in Typed Alien-S:** Argument and state checks of the control verbs, their error replies,
+  `KERNEL_LOAD` checks and the whole `KERNEL_LIST` reply now come from the daemon leaves, and request parsers read the
+  tokens in place instead of copying them. This removes about 320 lines of C from `ext/ml/alien_ml_rt.c`. Replies are
+  unchanged, `INFO` runs about 40% fewer instructions, and the kernel verbs need about 27 KB less stack.
 - `(f64 x)` on a multi-value return slot that the callee body proves to be a fixnum now converts inline at `-O1`,
   `-Os`, and `-O2` on every target, instead of calling the generic conversion that links the string-to-number parser.
   String, BigInt, mixed and unproven slots keep the full conversion. The AlienBrowser cold web module no longer links

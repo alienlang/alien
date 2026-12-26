@@ -847,7 +847,7 @@
             (return has_in)))
         (return -1)))))
 
-;; Capacity growth, batch output init, GRAD_NORM grad validator, and Plan mmap input handle extractor.
+;; Capacity growth, batch output init, GRAD_NORM grad validator, and EPOCH_POP CUDA check.
 (def xa-w7b-aux-src ()
   '(
     ;; Computes next power-of-two capacity >= need clamped to max_cap, or -1 if need > max_cap.
@@ -901,27 +901,6 @@
                 (return -4))))
           (set! ti (+ ti 1)))
         (return gdt)))
-
-    ;; Extracts non-TBE input handles from toks[5..5+ni) where mask bit i is set into out_h[0..max_h*8).
-    ;; Returns count of extracted handles (>= 0), or -1 hostile slice.
-    (def w7rt_plan_mmap_extract_in ((flat (slice u8)) (meta (slice u8)) (ntoks i64)
-                                    (ni i64) (mask (slice u8)) (out_h (slice u8 mut))) -> i64
-      (if (or (!= (call-leaf w7b_bad_sl flat) 0) (!= (call-leaf w7b_bad_sl meta) 0)
-              (!= (call-leaf w7b_bad_sl mask) 0) (!= (call-leaf w7b_bad_sl out_h) 0)
-              (< ni 0) (> ni 4096) (< ntoks (+ 5 ni)) (> ntoks 4101)
-              (u> ntoks (shr (len meta) 3)) (< (len mask) 512) (< (len out_h) (shl ni 3)))
-        (return -1))
-      (let ((nh i64 0) (i i64 0))
-        (while (< i ni)
-          (let ((mw i64 (load-u64 mask (shl (shr i 6) 3))))
-            (if (!= (bit-and mw (shl 1 (bit-and i 63))) 0)
-              (let* ((tm i64 (load-u64 meta (shl (+ 5 i) 3)))
-                     (to i64 (shr tm 32))
-                     (tn i64 (bit-and tm 4294967295)))
-                (if (= (call-leaf w7b_parse_u64 flat to tn out_h (shl nh 3)) 1)
-                  (set! nh (+ nh 1))))))
-          (set! i (+ i 1)))
-        (return nh)))
 
     ;; Returns 1 if EPOCH_POP would free a live CUDA slot: in 1..last_slot, epoch >= cur_epoch, and not named by a
     ;; live handle in keep_h (u64[nkeep]). kept is a 4096-byte scratch bitmap. Returns 0 otherwise, -1 on hostile input.
