@@ -1,8 +1,8 @@
-# Pure-Alien Zstandard (`lib/zstd.aln`) vs C `libzstd`
+# Pure-Alien Zstandard (`lib/compressors_mods/zstd.aln`) vs C `libzstd`
 
 This benchmark compares in-process RFC 8878 decompression in pure Alien with system C `libzstd` 1.5.5.
 
-- **Alien arm:** [`lib/zstd.aln`](../../lib/zstd.aln) with the reusable `ZCtx` workspace from [`lib/zstd_wksp.aln`](../../lib/zstd_wksp.aln), compiled at `-O2 --strict-types`. The decoder has no C, FFI or syscall dependencies.
+- **Alien arm:** [`lib/compressors_mods/zstd.aln`](../../lib/compressors_mods/zstd.aln) with the reusable `ZCtx` workspace from [`lib/compressors_mods/zstd_wksp.aln`](../../lib/compressors_mods/zstd_wksp.aln), compiled at `-O2 --strict-types`. The decoder has no C, FFI or syscall dependencies.
 - **C arms:** a [driver](bench_libzstd.c) compiled with `-O3 -march=native` over the shared system library `/lib64/libzstd.so.1`. The library itself is the distribution build.
 - **Method:** seven balanced, rotated rounds on one pinned AMD EPYC-Genoa CPU. Each round runs three warmup and 15 timed iterations per arm.
 - **Correctness:** the [runner](run_bench.aln) stops unless every process reproduces the expected SHA-256 digest.
@@ -54,7 +54,7 @@ These timings exclude process startup. The [frame-decode suite](../xlang/README.
 
 ## Standalone decoder size
 
-These sizes are for one `zstd/decompress` caller, without benchmark inputs. Five of seven builds are smaller than at [`35e30cb8c5`](https://github.com/alienlang/alien/commit/35e30cb8c5c250ab4c3e6a8e7ab20df3b97c93e8). The x86-64 `-O2` build is effectively unchanged, and the AArch64 `-O2` build is larger. `lib/zstd.aln` and `lib/zstd_wksp.aln` did not change between the two commits, but the compiler and other library files did.
+These sizes are for one `zstd/decompress` caller, without benchmark inputs. Five of seven builds are smaller than at [`35e30cb8c5`](https://github.com/alienlang/alien/commit/35e30cb8c5c250ab4c3e6a8e7ab20df3b97c93e8). The x86-64 `-O2` build is effectively unchanged, and the AArch64 `-O2` build is larger. `lib/compressors_mods/zstd.aln` and `lib/compressors_mods/zstd_wksp.aln` did not change between the two commits, but the compiler and other library files did.
 
 - **x86-64 Linux (`-Os --lib-dir lib`):** **-1.60%** (`254,576 B` vs `258,712 B`).
 - **AArch64 Linux (`-Os --target aarch64-linux --lib-dir lib`):** **-0.87%** (`204,112 B` vs `205,904 B`).

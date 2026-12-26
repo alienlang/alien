@@ -2,7 +2,7 @@
 ;;; Encoder: dual-!u8-vec (__pwf-twinned, zero-strbuf, zero-COW, zero-sub, branchless short-seq emit) greedy block
 ;;; encoder with packed single-!u8-vec worker buckets (1 AVX2 bytes-from-tvec per worker) and early abort.
 ;;; Decoder: zero-sub, branchless u32-wide __pwf-twinned LZ4_FRAME range decoder with packed single-!u8-vec worker
-;;; buckets (1 AVX2 bytes-from-tvec + zero-copy m/Buf slices per worker), falling back to lib/lz4 for uncommon frames.
+;;; buckets (1 AVX2 bytes-from-tvec + zero-copy m/Buf slices per worker), falling back to lib/compressors_mods/lz4 for uncommon frames.
 (module data.arrow_ipc_lz4
   (import result :as r)
   (import lz4 :as lz4)

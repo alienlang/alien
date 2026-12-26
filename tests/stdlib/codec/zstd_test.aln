@@ -1140,7 +1140,7 @@
          ;; 6. `err == 10` output-limit precedence regression (`count = 3`, `lit-n = 20`, `max-out = 30`):
          ;;    Pre-check `20 + 3*3 = 29 <= 30` passes; Seq 1 (`sll14`: l=14, `sof0`: dist=1, `sml13`: m=16) runs in `seq-u8-leaf`,
          ;;    leaving `pos1 = 30 <= 30` and `pos1 + (lend - lp1) = 30 + 6 = 36 > max-out = 30`, then transitions to
-         ;;    `(sll34, sof15, sml51)` (`need = 62 > 57`, `err == 10`). Guard at `lib/zstd_seq.aln` MUST report `err 4`
+         ;;    `(sll34, sof15, sml51)` (`need = 62 > 57`, `err == 10`). Guard at `lib/compressors_mods/zstd_seq.aln` MUST report `err 4`
          ;;    ("compression: output exceeds limit") BEFORE `decode-seq-slow-vals` checks `l = 32768 > 6` (`err 3`)!
          (bs-e10cap (w16-pack-vw (list '(0 15) '(0 15) '(0 15) '(0 15) '(0 15)
                                        (list sof15 5) (list sml51 6) (list sll34 6)
@@ -1537,7 +1537,7 @@
          (equal mf-b-exp (cat "hello" lg6-dec))
          (w20-r2-check-start 0 raw-bs lg6-dec hs-x2 ht1 ht2)
          (w20-wksp-check cases))))
-;; Exercises `lib/zstd_wksp.aln` directly: multi-block (raw + RLE + 0-seq X2 + seq), multi-frame + skippables,
+;; Exercises `lib/compressors_mods/zstd_wksp.aln` directly: multi-block (raw + RLE + 0-seq X2 + seq), multi-frame + skippables,
 ;; `dict_4k` treeless X2 + partial-repeat (`mode=212`) + `mode=252`, cross-frame entropy isolation, and error recovery.
 (def- w20-wksp-suite-ok? () -> bool
   (let* ((ed (z/empty-dictionary))

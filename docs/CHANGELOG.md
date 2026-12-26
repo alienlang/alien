@@ -190,9 +190,9 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   `0` `f64-fma`, and `0` x86-64 template drift; verified by
   `tests/multi_target/aarch64/a64_peep_r5_opt_test.aln`, `a64_peep_opt_test.aln` (`5200/5200` fuzz),
   `xa-air-rt-selftest`, `alien-ir-verify`, and AArch64 TV binding (68/68 tamper kills).
-- Scaled Alien's pure-stdlib compression codecs (`lib/zstd.aln` / `lib/zstd_fse.aln`, `lib/deflate.aln` /
-  `lib/deflate_enc.aln` / `lib/deflate_inf.aln` / `lib/deflate_stream.aln`, `lib/lz4.aln`, and `lib/brotli.aln` /
-  `lib/brotli_huff.aln`) across `T=1, 2, 3, 4, 8, 16` cores via wave-bounded `pmap-vec` `-par` APIs with 100%
+- Scaled Alien's pure-stdlib compression codecs (`lib/compressors_mods/zstd.aln` / `lib/compressors_mods/zstd_fse.aln`, `lib/compressors_mods/deflate.aln` /
+  `lib/compressors_mods/deflate_enc.aln` / `lib/compressors_mods/deflate_inf.aln` / `lib/compressors_mods/deflate_stream.aln`, `lib/compressors_mods/lz4.aln`, and `lib/compressors_mods/brotli.aln` /
+  `lib/compressors_mods/brotli_huff.aln`) across `T=1, 2, 3, 4, 8, 16` cores via wave-bounded `pmap-vec` `-par` APIs with 100%
   RFC/CLI wire interop (`zstd -dc`, Python `compression.zstd`, `gzip -dc`, Python `gzip`, `lz4 -dc`, and Node
   `zlib.brotliDecompressSync` / `zlib.brotliCompressSync`), exact bit-for-bit determinism (`T1 == T2 == T3 == T4 ==
   T8 == T16`), strict `<= +64 MiB` extra parallel RSS at both `T=4` and `T=16` across all 14 isolated fresh-process
@@ -200,7 +200,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   empty-frame floods (`ALIEN_MAX_HEAP=50000000`; worst-case extra RSS `+40.2 MiB`), `+0 B` SHA-256 byte-identical
   scalar `-Os` binaries on BOTH x86-64 AND AArch64 (10/10 + `app_dw_x64 -O2`), zero new files in `lib/`, zero new
   `struct`/`data` types, zero `src/` or `budgets.json` edits, and `0` new `@opt-hot` fallbacks on x86-64 and AArch64:
-  - Zstandard (`lib/zstd.aln`, `lib/zstd_fse.aln`): added pure RFC 8878 LZ77 + predefined Appendix A FSE frame
+  - Zstandard (`lib/compressors_mods/zstd.aln`, `lib/compressors_mods/zstd_fse.aln`): added pure RFC 8878 LZ77 + predefined Appendix A FSE frame
     encoder (with per-block `with-arena` reclamation and 60-bit packed repeat offsets) and wave-bounded
     `zstd-compress-par`, `zstd-compress-level-par`, `zstd-compress-opts-par`, `zstd-decompress-par`, and
     `zstd-decompress-opts-par` (`<= 512 KiB`/worker non-LOS direct-leaf waves, O(N_frames) pre-scanned LOS `!u8-vec`
@@ -210,7 +210,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
     single-frame delegates at `+0.0 MiB`, `32 x 2 MiB` frames scale `1.91x` at `+61.6 MiB`); 128 MiB multi-frame
     bomb rejects in `29 ms` (`+13.2 MiB` at T4 / `+28.6 MiB` at T16); 16 MiB empty-frame flood under
     `ALIEN_MAX_HEAP=50000000` peaks at `16.5 MiB` (`-16.5 MiB` vs T1).
-  - GZIP / DEFLATE (`lib/deflate.aln`, `lib/deflate_enc.aln`, `lib/deflate_inf.aln`, `lib/deflate_stream.aln`): added
+  - GZIP / DEFLATE (`lib/compressors_mods/deflate.aln`, `lib/compressors_mods/deflate_enc.aln`, `lib/compressors_mods/deflate_inf.aln`, `lib/compressors_mods/deflate_stream.aln`): added
     deterministic multi-member RFC 1952 `gzip-compress-par`, `gzip-compress-level-par`, `gzip-compress-opts-par`,
     `gzip-decompress-par`, `gzip-decompress-opts-par` (supporting both `AL` and standard BGZF `BC` hints with
     `<= 512 KiB`/worker non-LOS direct-leaf waves, per-member `with-arena`, pre-scanned LOS `!u8-vec` output, and
@@ -219,7 +219,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
     (`701 -> 96 ms`, `-1.5 MiB` at T4 / `+25.5 MiB` at T16); gzip decompress `3.31x` at T16 (`195 -> 59 ms`,
     `-29.9 MiB` at T4 / `-7.1 MiB` at T16); 128 MiB bomb rejects in `31 ms` (`+24.8 MiB` at T4 / `+40.2 MiB` at
     T16); 16 MiB empty-member flood peaks at `16.5 MiB` (`-16.5 MiB` vs T1).
-  - LZ4 (`lib/lz4.aln`): added independent-block (`B.Indep = 1`) RFC LZ4 frame `lz4-compress-par`,
+  - LZ4 (`lib/compressors_mods/lz4.aln`): added independent-block (`B.Indep = 1`) RFC LZ4 frame `lz4-compress-par`,
     `lz4-compress-opts-par`, `lz4-decompress-par`, and `lz4-decompress-opts-par` supporting both independent-block
     frames and concatenated multi-frame streams (shared LOS `!u8-vec` output with zero-copy `bytes-from-tvec` freeze,
     direct-into-`dst` multi-block and scalar/linked tail frames, non-LOS `<= 240 KiB` chunked worker handoff for
@@ -230,8 +230,8 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
     indep), observed extra RSS peaks at `+53.0 MiB` at both T4 and T16 (strictly within the `<= +64.0 MiB` ceiling)
     with zero `gc-trim!`, and `64 x 1 MiB` frames with 10M live list cells run `1.7x-2.5x` faster than T1; 128 MiB
     multi-frame bomb `-27.7 MiB` T4/T16.
-  - Brotli (`lib/brotli.aln`, `lib/brotli_huff.aln`) & adaptive batch halving (`lib/deflate.aln`,
-    `lib/deflate_stream.aln`, `lib/brotli.aln`): added pure RFC 7932 LZ77 + canonical Huffman `brotli-compress`
+  - Brotli (`lib/compressors_mods/brotli.aln`, `lib/compressors_mods/brotli_huff.aln`) & adaptive batch halving (`lib/compressors_mods/deflate.aln`,
+    `lib/compressors_mods/deflate_stream.aln`, `lib/compressors_mods/brotli.aln`): added pure RFC 7932 LZ77 + canonical Huffman `brotli-compress`
     (per-64 KiB meta-block `with-arena` reclamation, exact RFC 7932 FIFO distance ring, uncompressed fallback, and
     explicit `67,043,328`-byte max input limit) plus O(N) wave-planned `brotli-compress-batch-par` (`<= 8 MiB`
     wave input cap; distinct `64 x 1 MiB` stdlib `6.28x` at `-3.0 MiB` T16, incompressible random `3.66x` at
