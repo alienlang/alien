@@ -9,31 +9,19 @@
 
 (module dw.aql_exec_fused_join
   (export
-    ;; 1. Identity PK index
-    DwIdIdx dwididx-k0 dwididx-nrows dwididx-csz dwididx-chs
-    dw-fj-id-idx-prep dw-fj-id-idx-check-slice
-    ;; 2. Row predicates & fused aggs
-    DwRowPred DwFusedAgg FaSumF64Profit dw-fj-compile-pred dw-fj-compile-aggs
-    ;; 3. Fused 1-way join+agg & base-table agg
-    DwFjState make-dwfjstate dwfjstate-fv dwfjstate-iv dwfjstate-cv dwfjstate-used dwfjstate-nslots dwfjstate-na
-    dw-fj1-global-slice dw-fj1-direct1-slice dw-fj1-rowid-slice dw-fj1-rowid-disjoint-topn-slice
-    dw-fj-match-m1m-cols dw-fj-unwrap-topn-parts dw-fj-band-merge-d1-topn dw-fj-list->pvec-fjs
-    dw-fj-base-slice dw-fj-base-state->table dw-fj-state-merge dw-fj-unwrap-states dw-fj-unwrap-opt-states dw-fj-all-true
-    dw-fj-fold-glob dw-fj-unwrap-grp dw-fj-unwrap-cd-raws dw-fj-check-cd-ja-3i32
-    dw-fj-unwrap-dict dw-fj-unwrap-cond dw-fj-unwrap-cd dw-fj-unwrap-bits
-    dw-fj-match-dict-pred-col dw-fj-eval-1row-join-topn
-    dw-fj-col-direct-range dw-fj-join-col-range dw-fj-mp-col-range dw-fj-build-roffs
-    dw-fj-rowid-gcols dw-fj-match-topn-keys dw-fj-plan-2k-agg
-    dw-fj-finalize-global dw-fj-finalize-direct1 dw-fj-finalize-rowid
-    dw-fj-finalize-direct1-topn dw-fj-finalize-rowid-topn dw-fj1-fin-rows
-    ;; 4. Fused multi-way join+filter+agg
-    dw-fj-mp-aggs-ok-p dw-fj-mp-slice dw-fj-finalize-direct2
-    ;; 5. Fused 2-key hash join + optional unique-key join + agg
-    Dw2KeyHT dw2keyht-next dw2keyht-nrows dw2keyht-has-dups dw-fj-build-2k-ht dw-fj-2k-slice
-    ;; 6. Single-use probe-CTE inlining & shared pure helpers
-    dw-fj-inline-probe-cte
-    dw-fj-list->pvec-grps dw-fj-merge-band-u8 dw-fj-merge-band-aggs
-    dw-fj-list->pvec-mpb dw-fj-mp-arrays dw-fj-filter-rows)
+    DwIdIdx dwididx-k0 dwididx-nrows dwididx-csz dwididx-chs dw-fj-id-idx-prep dw-fj-id-idx-check-slice DwRowPred
+    DwFusedAgg FaSumF64Profit dw-fj-compile-pred dw-fj-compile-aggs DwFjState make-dwfjstate dwfjstate-fv dwfjstate-iv
+    dwfjstate-cv dwfjstate-used dwfjstate-nslots dwfjstate-na dw-fj1-global-slice dw-fj1-direct1-slice
+    dw-fj1-rowid-slice dw-fj1-rowid-disjoint-topn-slice dw-fj-match-m1m-cols dw-fj-unwrap-topn-parts
+    dw-fj-band-merge-d1-topn dw-fj-list->pvec-fjs dw-fj-base-slice dw-fj-base-state->table dw-fj-state-merge
+    dw-fj-unwrap-states dw-fj-unwrap-opt-states dw-fj-all-true dw-fj-fold-glob dw-fj-unwrap-grp dw-fj-unwrap-cd-raws
+    dw-fj-check-cd-ja-3i32 dw-fj-unwrap-dict dw-fj-unwrap-cond dw-fj-unwrap-cd dw-fj-unwrap-bits
+    dw-fj-match-dict-pred-col dw-fj-eval-1row-join-topn dw-fj-col-direct-range dw-fj-join-col-range dw-fj-mp-col-range
+    dw-fj-build-roffs dw-fj-rowid-gcols dw-fj-match-topn-keys dw-fj-plan-2k-agg dw-fj-finalize-global
+    dw-fj-finalize-direct1 dw-fj-finalize-rowid dw-fj-finalize-direct1-topn dw-fj-finalize-rowid-topn dw-fj1-fin-rows
+    dw-fj-mp-aggs-ok-p dw-fj-mp-slice dw-fj-finalize-direct2 Dw2KeyHT dw2keyht-next dw2keyht-nrows dw2keyht-has-dups
+    dw-fj-build-2k-ht dw-fj-2k-slice dw-fj-inline-probe-cte dw-fj-list->pvec-grps dw-fj-merge-band-u8
+    dw-fj-merge-band-aggs dw-fj-list->pvec-mpb dw-fj-mp-arrays dw-fj-filter-rows)
 
   (import result :as res)
   (import common_util :as _cu)
@@ -61,6 +49,7 @@
     (chs (pvec c/DwChunk)))
 
   ;; Verify non-null ChunkI64 keys equal expected[0..nr).
+  ;; @opt-hot
   (def- id-chk-i64 ((d i64-vec) (r i64) (nr i64) (exp i64)) -> bool
     (cond
       ((fx>= r nr) t)
@@ -68,6 +57,7 @@
       (t (id-chk-i64 d (fx+ r 1) nr (fx+ exp 1)))))
 
   ;; Verify non-null ChunkI32 keys equal expected[0..nr).
+  ;; @opt-hot
   (def- id-chk-i32 ((d i32-vec) (r i64) (nr i64) (exp i64)) -> bool
     (cond
       ((fx>= r nr) t)
@@ -111,16 +101,6 @@
                      (let ((csz (c/dwchunk-rows (pvec-ref chs 0))))
                        (if (fx<= csz 0) nil (make-dwididx mn nr csz chs)))))))
               (_ nil)))))))
-
-  ;; Read column chunk at row pos from a DwIdIdx.
-  (def- id-col-at ((ix DwIdIdx) (pos i64) (ci i64)) -> c/DwColChunk
-    (let* ((csz (dwididx-csz ix))
-           (ch-i (if (fx= csz 2048) (fxshr pos 11) (fx/ pos csz))))
-      (pvec-ref (c/dwchunk-cols (pvec-ref (dwididx-chs ix) ch-i)) ci)))
-
-  (def- id-row-in-ch ((ix DwIdIdx) (pos i64)) -> i64
-    (let ((csz (dwididx-csz ix)))
-      (if (fx= csz 2048) (fxand pos 2047) (fxmod pos csz))))
 
   ;; ---------------------------------------------------------------------------
   ;; 2. Unboxed 3VL Row Predicates & Fused Aggregators
@@ -272,50 +252,49 @@
   (def- tri-not ((a i64)) -> i64
     (cond ((fx= a 0) 1) ((fx= a 1) 0) (t 2)))
 
-  ;; Read column ci from 1-way joined row (lcols@lr, rcols@br or id-ix@br).
-  (def- col1-chunk ((lcols (pvec c/DwColChunk)) (ln i64) (rcols (pvec c/DwColChunk)) (id-ix (? DwIdIdx))
-                    (br i64) (ci i64)) -> c/DwColChunk
-    (cond ((fx< ci ln) (pvec-ref lcols ci))
-          ((null id-ix) (pvec-ref rcols (fx- ci ln)))
-          (t (id-col-at id-ix br (fx- ci ln)))))
+  ;; Chunk and row that hold joined column ci, from one identity-index lookup.
+  (def- locate1 ((lcols (pvec c/DwColChunk)) (ln i64) (rcols (pvec c/DwColChunk)) (id-ix (? DwIdIdx))
+                 (lr i64) (br i64) (ci i64)) -> (values c/DwColChunk i64)
+    (cond
+      ((fx< ci ln) (values (pvec-ref lcols ci) lr))
+      ((null id-ix) (values (pvec-ref rcols (fx- ci ln)) br))
+      (t (let* ((sz (dwididx-csz id-ix)) (i (if (fx= sz 2048) (fxshr br 11) (fx/ br sz)))
+                (ch (pvec-ref (dwididx-chs id-ix) i)))
+           (values (pvec-ref (c/dwchunk-cols ch) (fx- ci ln)) (if (fx= sz 2048) (fxand br 2047) (fxmod br sz)))))))
 
-  (def- col1-row ((ln i64) (id-ix (? DwIdIdx)) (lr i64) (br i64) (ci i64)) -> i64
-    (cond ((fx< ci ln) lr) ((null id-ix) br) (t (id-row-in-ch id-ix br))))
-
-  (def- col1-valid-p ((lcols (pvec c/DwColChunk)) (ln i64) (rcols (pvec c/DwColChunk)) (id-ix (? DwIdIdx))
-                      (lr i64) (br i64) (ci i64)) -> bool
-    (c/dw-valid-get (c/dw-col-valid (col1-chunk lcols ln rcols id-ix br ci)) (col1-row ln id-ix lr br ci)))
-
-  (def- col1-i64 ((lcols (pvec c/DwColChunk)) (ln i64) (rcols (pvec c/DwColChunk)) (id-ix (? DwIdIdx))
-                  (lr i64) (br i64) (ci i64)) -> i64
-    (c/dw-col-i64-at (col1-chunk lcols ln rcols id-ix br ci) (col1-row ln id-ix lr br ci)))
-
-  (def- col1-f64 ((lcols (pvec c/DwColChunk)) (ln i64) (rcols (pvec c/DwColChunk)) (id-ix (? DwIdIdx))
-                  (lr i64) (br i64) (ci i64)) -> f64
-    (c/dw-col-f64-at (col1-chunk lcols ln rcols id-ix br ci) (col1-row ln id-ix lr br ci)))
+  ;; True iff row r of column chunk ch is non-NULL.
+  (defmacro row-valid-p (ch r) `(c/dw-valid-get (c/dw-col-valid ,ch) ,r))
 
   ;; Evaluate DwRowPred on a 1-way joined row (exact 3VL: 0=False, 1=True, 2=Unknown).
   (def- eval-rp1 ((rp DwRowPred) (lcols (pvec c/DwColChunk)) (ln i64) (rcols (pvec c/DwColChunk))
                   (id-ix (? DwIdIdx)) (lr i64) (br i64)) -> i64
     (match rp
-      ((RpTrue) 1)
-      ((RpFalse) 0)
       ((RpCmpColLit op ci lit)
-       (if (col1-valid-p lcols ln rcols id-ix lr br ci)
-         (eval-cmp-i64 op (col1-i64 lcols ln rcols id-ix lr br ci) lit) 2))
+       (bind ((ch c/DwColChunk) (r i64)) (locate1 lcols ln rcols id-ix lr br ci)
+         (if (row-valid-p ch r) (eval-cmp-i64 op (c/dw-col-i64-at ch r) lit) 2)))
       ((RpCmpColCol op c0 c1)
-       (if (and (col1-valid-p lcols ln rcols id-ix lr br c0) (col1-valid-p lcols ln rcols id-ix lr br c1))
-         (eval-cmp-i64 op (col1-i64 lcols ln rcols id-ix lr br c0) (col1-i64 lcols ln rcols id-ix lr br c1)) 2))
+       (bind ((ch0 c/DwColChunk) (r0 i64)) (locate1 lcols ln rcols id-ix lr br c0)
+         (if (not (row-valid-p ch0 r0)) 2
+           (bind ((ch1 c/DwColChunk) (r1 i64)) (locate1 lcols ln rcols id-ix lr br c1)
+             (if (row-valid-p ch1 r1)
+               (eval-cmp-i64 op (c/dw-col-i64-at ch0 r0) (c/dw-col-i64-at ch1 r1)) 2)))))
       ((RpBetween ci lo hi)
-       (if (col1-valid-p lcols ln rcols id-ix lr br ci)
-         (let ((v (col1-i64 lcols ln rcols id-ix lr br ci))) (if (and (fx>= v lo) (fx<= v hi)) 1 0)) 2))
-      ((RpAnd a b)
-       (let ((ta (eval-rp1 a lcols ln rcols id-ix lr br)))
-         (if (fx= ta 0) 0 (tri-and ta (eval-rp1 b lcols ln rcols id-ix lr br)))))
-      ((RpOr a b)
-       (let ((ta (eval-rp1 a lcols ln rcols id-ix lr br)))
-         (if (fx= ta 1) 1 (tri-or ta (eval-rp1 b lcols ln rcols id-ix lr br)))))
-      ((RpNot a) (tri-not (eval-rp1 a lcols ln rcols id-ix lr br)))))
+       (bind ((ch c/DwColChunk) (r i64)) (locate1 lcols ln rcols id-ix lr br ci)
+         (if (row-valid-p ch r)
+           (let ((v (c/dw-col-i64-at ch r))) (if (and (fx>= v lo) (fx<= v hi)) 1 0)) 2)))
+      (_
+       ;; The left side did not decide the result, so it is the right side's value or 2 (Unknown).
+       (match rp
+         ((RpAnd a b)
+          (let ((ta (eval-rp1 a lcols ln rcols id-ix lr br)))
+            (if (fx= ta 0) 0
+              (let ((tb (eval-rp1 b lcols ln rcols id-ix lr br))) (if (fx= ta 2) (if (fx= tb 0) 0 2) tb)))))
+         ((RpOr a b)
+          (let ((ta (eval-rp1 a lcols ln rcols id-ix lr br)))
+            (if (fx= ta 1) 1
+              (let ((tb (eval-rp1 b lcols ln rcols id-ix lr br))) (if (fx= ta 2) (if (fx= tb 1) 1 2) tb)))))
+         ((RpNot a) (let ((ta (eval-rp1 a lcols ln rcols id-ix lr br))) (if (fx= ta 2) 2 (fx- 1 ta))))
+         (_ (match rp ((RpTrue) 1) (_ 0)))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 3. Shared Accumulator State & Fused 1-Way Join+Agg Kernels (100% Affine FBIP)
@@ -330,7 +309,8 @@
     (nslots i64)
     (na i64))
 
-  ;; Frozen read-only context for 1-way fused join+agg (and base-table agg when lk < 0).
+  ;; Frozen read-only context for 1-way fused join+agg (and base-table agg when lk < 0). gcol is the Direct1 group
+  ;; column, -1 for one global group, or -2 to group by build row.
   (struct Fj1Ctx
     (lsc s/DwSchema)
     (ln i64)
@@ -342,166 +322,139 @@
     (probe-first bool)
     (post (? DwRowPred))
     (aggs (pvec DwFusedAgg))
-    (na i64)
-    (nslots i64)
-    (mode i64)
     (gcol i64)
     (gmin i64)
     (hi i64))
 
-  (def- lookup1 ((id-ix (? DwIdIdx)) (uix (? sj/DwUniqIdx)) (k i64)) -> i64
-    (cond
-      ((not (null id-ix))
-       (let ((pos (fx- k (dwididx-k0 id-ix))))
-         (if (and (fx>= pos 0) (fx< pos (dwididx-nrows id-ix))) pos -1)))
-      ((null uix) -1)
-      (t
-       (let ((bmin (sj/dwuniqidx-bmin uix)) (bmax (sj/dwuniqidx-bmax uix)))
-         (if (or (fx< k bmin) (fx> k bmax)) -1
-           (fx- (i32-vec-ref (sj/dwuniqidx-dir uix) (fx- k bmin)) 1))))))
-
-  (def- narrow1-chunk ((lsc s/DwSchema) (ch c/DwChunk) (spred (? p/DwPred)) (lk i64)
-                       (uix (? sj/DwUniqIdx)) (probe-first bool)) -> (res/Result (? c/DwSelVec) s/DwErr)
-    (let ((nr (c/dwchunk-rows ch)))
-      (cond
-        ((fx= nr 0) (res/Ok (c/make-dwselvec (i32-vec-make 1 0) 0)))
-        ((and probe-first (not (null uix)))
-         (sj/dw-mp-ix-filter-item lsc (pvec-push (pvec-empty) uix) (pvec-push (pvec-empty) lk) ch spred))
-        ((null spred) (res/Ok nil))
-        (t (es/dw-filter-chunk-all lsc ch spred)))))
-
-  ;; Self-tail chunk advancer returning next non-empty (lo lcols idx n) or nil at hi (O(1) stack on Wasm32 --wasm-no-tail-call).
-  (def- next-chunk1 ((ctx Fj1Ctx) (lo i64)) -> (res/Result (? (tuple i64 (pvec c/DwColChunk) (? i32-vec) i64)) s/DwErr)
+  ;; Self-tail chunk advancer: next non-empty (lo lcols idx n), nil at hi, or the failed slice result to pass on as it is.
+  (def- next-chunk1 ((ctx Fj1Ctx) (lo i64)) -> (values (? (res/Result DwFjState s/DwErr)) (? (tuple i64 (pvec c/DwColChunk) (? i32-vec) i64)))
     (if (fx>= lo (fj1ctx-hi ctx))
-      (res/Ok nil)
-      (let* ((it (pvec-ref (fj1ctx-work ctx) lo)) (ch (car it)) (spred (cdr it)) (lk (fj1ctx-lk ctx)))
-        (if (fx< lk 0)
-          (if (null spred)
-            (let ((n (c/dwchunk-rows ch)))
-              (if (fx= n 0) (next-chunk1 ctx (fx+ lo 1)) (res/Ok (vec lo (c/dwchunk-cols ch) nil n))))
-            (match (es/dw-filter-chunk-all (fj1ctx-lsc ctx) ch spred)
-              ((res/Err e) (res/Err e))
-              ((res/Ok sel)
-               (let ((n (c/dwselvec-len sel)))
-                 (if (fx= n 0) (next-chunk1 ctx (fx+ lo 1)) (res/Ok (vec lo (c/dwchunk-cols ch) (c/dwselvec-idx sel) n)))))))
-          (match (narrow1-chunk (fj1ctx-lsc ctx) ch spred lk (fj1ctx-uix ctx) (fj1ctx-probe-first ctx))
-            ((res/Err e) (res/Err e))
-            ((res/Ok msel)
-             (let ((n (if (null msel) (c/dwchunk-rows ch) (c/dwselvec-len msel)))
-                   (idx (if (null msel) nil (c/dwselvec-idx msel))))
-               (if (fx= n 0) (next-chunk1 ctx (fx+ lo 1)) (res/Ok (vec lo (c/dwchunk-cols ch) idx n))))))))))
+      (values nil nil)
+      (let* ((it (pvec-ref (fj1ctx-work ctx) lo)) (ch (car it)) (spred (cdr it)) (pf (fj1ctx-probe-first ctx)) (uix (fj1ctx-uix ctx)))
+        (bind ((er (? (res/Result DwFjState s/DwErr))) (sel (? c/DwSelVec)))
+          (cond
+            ((fx= (c/dwchunk-rows ch) 0) (values nil nil))
+            ((and pf (not (null uix)))
+             (match (sj/dw-mp-ix-filter-item (fj1ctx-lsc ctx) (pvec-push (pvec-empty) uix) (pvec-push (pvec-empty) (fj1ctx-lk ctx)) ch spred)
+               ((res/Err e) (values (res/Err e) nil)) ((res/Ok x) (values nil x))))
+            ((null spred) (values nil nil))
+            (t (match (es/dw-filter-chunk-all (fj1ctx-lsc ctx) ch spred)
+                 ((res/Err e) (values (res/Err e) nil)) ((res/Ok x) (values nil x)))))
+          (let ((n (if (null sel) (c/dwchunk-rows ch) (c/dwselvec-len sel))))
+            (cond
+              ((not (null er)) (values er nil))
+              ((fx= n 0) (next-chunk1 ctx (fx+ lo 1)))
+              (t (values nil (vec lo (c/dwchunk-cols ch) (if (null sel) nil (c/dwselvec-idx sel)) n)))))))))
 
   ;; Extracts non-null (i64, f64, f64) backing arrays for fast unboxed loops, or nil if any column differs/nullable.
   (def- take-i64-f64-f64 ((lcols (pvec c/DwColChunk)) (c0 i64) (c1 i64) (c2 i64)) -> (? (tuple i64-vec f64-vec f64-vec))
     (match (pvec-ref lcols c0) ((c/ChunkI64 a nil) (match (pvec-ref lcols c1) ((c/ChunkF64 b nil) (match (pvec-ref lcols c2) ((c/ChunkF64 c nil) (vec a b c)) (_ nil))) (_ nil))) (_ nil)))
 
+  ;; One row of a * (1 - b), or of a * f64(b) when cast, as (1, value, 0), or (0, 0.0, 0) when an operand is NULL.
+  (def- product1 ((lcols (pvec c/DwColChunk)) (ln i64) (rcols (pvec c/DwColChunk)) (id-ix (? DwIdIdx))
+                  (lr i64) (br i64) (ac i64) (bc i64) (cast bool)) -> (values i64 f64 i64)
+    (bind ((ca c/DwColChunk) (ra i64)) (locate1 lcols ln rcols id-ix lr br ac)
+      (if (not (row-valid-p ca ra)) (values 0 0.0 0)
+        (bind ((cb c/DwColChunk) (rb i64)) (locate1 lcols ln rcols id-ix lr br bc)
+          (if (row-valid-p cb rb)
+            (values 1 (f64* (c/dw-col-f64-at ca ra) (if cast (f64 (c/dw-col-i64-at cb rb)) (f64- 1.0 (c/dw-col-f64-at cb rb)))) 0)
+            (values 0 0.0 0))))))
+
   ;; Self-tail-recursive chunk+row+agg loop for base-table (lk<0) and 1-way join (lk>=0) (O(1) Wasm32 stack; ai=-1 picks next row).
-  (def- upd-aggs1-cont ((ctx Fj1Ctx) (lo i64) (lcols (pvec c/DwColChunk)) (idx (? i32-vec)) (i i64) (n i64)
+  (def- upd-aggs1-cont ((ctx Fj1Ctx) (rcols (pvec c/DwColChunk)) (aggs (pvec DwFusedAgg))
+                        (lo i64) (lcols (pvec c/DwColChunk)) (idx (? i32-vec)) (i i64) (n i64)
                         (lr i64) (br i64) (sl i64) (ai i64)
                         (fv !f64-vec) (iv !i64-vec) (cv !i64-vec) (us !u8-vec)) -> (res/Result DwFjState s/DwErr)
-    (let ((na (fj1ctx-na ctx)) (nslots (fj1ctx-nslots ctx)) (ln (fj1ctx-ln ctx))
-          (rcols (fj1ctx-rcols ctx)) (id-ix (fj1ctx-id-ix ctx)) (lk (fj1ctx-lk ctx)))
+    (let ((na (pvec-len aggs))
+          (nslots (u8-vec-len us))
+          (ln (fj1ctx-ln ctx))
+          (lk (fj1ctx-lk ctx)))
       (cond
         ((fx< ai 0)
          (if (fx>= i n)
-           (match (next-chunk1 ctx (fx+ lo 1))
-             ((res/Err e) (res/Err e))
-             ((res/Ok nxt)
-              (if (null nxt)
-                (res/Ok (make-dwfjstate fv iv cv us nslots na))
-                (upd-aggs1-cont ctx (vec-ref nxt 0) (vec-ref nxt 1) (vec-ref nxt 2) 0 (vec-ref nxt 3) 0 0 0 -1 fv iv cv us))))
-           (let ((r (if (null idx) i (i32-vec-ref idx i))))
-             (if (fx< lk 0)
+           (bind ((failed (? (res/Result DwFjState s/DwErr))) (nxt (? (tuple i64 (pvec c/DwColChunk) (? i32-vec) i64)))) (next-chunk1 ctx (fx+ lo 1))
+             (if (null nxt)
+               (if (null failed) (res/Ok (make-dwfjstate fv iv cv us nslots na)) failed)
+                (upd-aggs1-cont ctx rcols aggs (vec-ref nxt 0) (vec-ref nxt 1) (vec-ref nxt 2) 0 (vec-ref nxt 3) 0 0 0 -1 fv iv cv us)))
+           (let* ((r (if (null idx) i (i32-vec-ref idx i)))
+                  ;; br0 is the build row, 0 for a base table (lk < 0), or -1 for a NULL or unmatched key.
+                  (id-ix (fj1ctx-id-ix ctx))
+                  (post (fj1ctx-post ctx))
+                  (br0 (if (fx< lk 0) 0
+                         (let ((kcol (pvec-ref lcols lk)))
+                           (if (not (row-valid-p kcol r)) -1
+                               (let ((k (c/dw-col-i64-at kcol r)) (uix (fj1ctx-uix ctx)))
+                                 (cond
+                                   ((not (null id-ix))
+                                    (let ((pos (fx- k (dwididx-k0 id-ix))))
+                                      (if (and (fx>= pos 0) (fx< pos (dwididx-nrows id-ix))) pos -1)))
+                                   ((null uix) -1)
+                                   ((or (fx< k (sj/dwuniqidx-bmin uix)) (fx> k (sj/dwuniqidx-bmax uix))) -1)
+                                   (t (fx- (i32-vec-ref (sj/dwuniqidx-dir uix) (fx- k (sj/dwuniqidx-bmin uix))) 1)))))))))
+             (if (or (fx< br0 0) (and (not (null post)) (not (fx= (eval-rp1 post lcols ln rcols id-ix r br0) 1))))
+               (upd-aggs1-cont ctx rcols aggs lo lcols idx (fx+ i 1) n 0 0 0 -1 fv iv cv us)
                (let* ((gcol (fj1ctx-gcol ctx))
-                      (sl0 (cond ((fx< gcol 0) 0)
-                                 ((c/dw-valid-get (c/dw-col-valid (pvec-ref lcols gcol)) r)
-                                  (fx- (c/dw-col-i64-at (pvec-ref lcols gcol) r) (fj1ctx-gmin ctx)))
-                                 (t (fx- nslots 1)))))
-                 (upd-aggs1-cont ctx lo lcols idx i n r 0 sl0 0 fv iv cv us))
-               (let ((kcol (pvec-ref lcols lk)))
-                 (if (not (c/dw-valid-get (c/dw-col-valid kcol) r))
-                   (upd-aggs1-cont ctx lo lcols idx (fx+ i 1) n 0 0 0 -1 fv iv cv us)
-                   (let ((br0 (lookup1 id-ix (fj1ctx-uix ctx) (c/dw-col-i64-at kcol r))) (post (fj1ctx-post ctx)))
-                     (if (or (fx< br0 0) (and (not (null post)) (not (fx= (eval-rp1 post lcols ln rcols id-ix r br0) 1))))
-                       (upd-aggs1-cont ctx lo lcols idx (fx+ i 1) n 0 0 0 -1 fv iv cv us)
-                       (let* ((mode (fj1ctx-mode ctx)) (gcol (fj1ctx-gcol ctx))
-                              (sl0 (cond ((fx= mode 0) 0)
-                                         ((fx= mode 2) br0)
-                                         ((col1-valid-p lcols ln rcols id-ix r br0 gcol)
-                                          (fx- (col1-i64 lcols ln rcols id-ix r br0 gcol) (fj1ctx-gmin ctx)))
-                                         (t (fx- nslots 1)))))
-                         (upd-aggs1-cont ctx lo lcols idx i n r br0 sl0 0 fv iv cv us))))))))))
+                      (sl0 (cond ((fx= gcol -1) 0)
+                                 ((fx= gcol -2) br0)
+                                 (t (bind ((gc c/DwColChunk) (gr i64)) (locate1 lcols ln rcols id-ix r br0 gcol)
+                                      (if (row-valid-p gc gr)
+                                        (fx- (c/dw-col-i64-at gc gr) (fj1ctx-gmin ctx)) (fx- nslots 1)))))))
+                 (upd-aggs1-cont ctx rcols aggs lo lcols idx i n r br0 sl0 0 fv iv cv us))))))
         ((fx>= ai na)
-         (upd-aggs1-cont ctx lo lcols idx (fx+ i 1) n 0 0 0 -1 fv iv cv (u8-vec-set us sl 1)))
+         (upd-aggs1-cont ctx rcols aggs lo lcols idx (fx+ i 1) n 0 0 0 -1 fv iv cv (u8-vec-set us sl 1)))
         (t
-         (let ((off (fx+ (fx* ai nslots) sl)))
-           (match (pvec-ref (fj1ctx-aggs ctx) ai)
-             ((FaCountStar)
-              (upd-aggs1-cont ctx lo lcols idx i n lr br sl (fx+ ai 1)
-                              fv (i64-vec-set iv off (fx+ (i64-vec-ref iv off) 1)) (i64-vec-set cv off (fx+ (i64-vec-ref cv off) 1)) us))
-             ((FaSumF64M1M ac bc)
-              (if (and (col1-valid-p lcols ln rcols id-ix lr br ac) (col1-valid-p lcols ln rcols id-ix lr br bc))
-                (let ((v (f64* (col1-f64 lcols ln rcols id-ix lr br ac) (f64- 1.0 (col1-f64 lcols ln rcols id-ix lr br bc)))))
-                  (upd-aggs1-cont ctx lo lcols idx i n lr br sl (fx+ ai 1)
-                                  (f64-vec-set fv off (f64+ (f64-vec-ref fv off) v)) iv (i64-vec-set cv off (fx+ (i64-vec-ref cv off) 1)) us))
-                (upd-aggs1-cont ctx lo lcols idx i n lr br sl (fx+ ai 1) fv iv cv us)))
-             ((FaSumF64MulCast ac bc)
-              (if (and (col1-valid-p lcols ln rcols id-ix lr br ac) (col1-valid-p lcols ln rcols id-ix lr br bc))
-                (let ((v (f64* (col1-f64 lcols ln rcols id-ix lr br ac) (f64 (col1-i64 lcols ln rcols id-ix lr br bc)))))
-                  (upd-aggs1-cont ctx lo lcols idx i n lr br sl (fx+ ai 1)
-                                  (f64-vec-set fv off (f64+ (f64-vec-ref fv off) v)) iv (i64-vec-set cv off (fx+ (i64-vec-ref cv off) 1)) us))
-                (upd-aggs1-cont ctx lo lcols idx i n lr br sl (fx+ ai 1) fv iv cv us)))
-             ((FaSumF64Profit ac bc cc dc)
-              (if (and (col1-valid-p lcols ln rcols id-ix lr br ac) (col1-valid-p lcols ln rcols id-ix lr br bc)
-                       (col1-valid-p lcols ln rcols id-ix lr br cc) (col1-valid-p lcols ln rcols id-ix lr br dc))
-                (let ((v (f64- (f64* (col1-f64 lcols ln rcols id-ix lr br ac) (f64- 1.0 (col1-f64 lcols ln rcols id-ix lr br bc)))
-                               (f64* (col1-f64 lcols ln rcols id-ix lr br cc) (f64 (col1-i64 lcols ln rcols id-ix lr br dc))))))
-                  (upd-aggs1-cont ctx lo lcols idx i n lr br sl (fx+ ai 1)
-                                  (f64-vec-set fv off (f64+ (f64-vec-ref fv off) v)) iv (i64-vec-set cv off (fx+ (i64-vec-ref cv off) 1)) us))
-                (upd-aggs1-cont ctx lo lcols idx i n lr br sl (fx+ ai 1) fv iv cv us)))
-             ((FaSumF64Col ac)
-              (if (col1-valid-p lcols ln rcols id-ix lr br ac)
-                (upd-aggs1-cont ctx lo lcols idx i n lr br sl (fx+ ai 1)
-                                (f64-vec-set fv off (f64+ (f64-vec-ref fv off) (col1-f64 lcols ln rcols id-ix lr br ac)))
-                                iv (i64-vec-set cv off (fx+ (i64-vec-ref cv off) 1)) us)
-                (upd-aggs1-cont ctx lo lcols idx i n lr br sl (fx+ ai 1) fv iv cv us)))
-             ((FaSumI64Col ac)
-              (if (col1-valid-p lcols ln rcols id-ix lr br ac)
-                (upd-aggs1-cont ctx lo lcols idx i n lr br sl (fx+ ai 1)
-                                fv (i64-vec-set iv off (fx+ (i64-vec-ref iv off) (col1-i64 lcols ln rcols id-ix lr br ac)))
-                                (i64-vec-set cv off (fx+ (i64-vec-ref cv off) 1)) us)
-                (upd-aggs1-cont ctx lo lcols idx i n lr br sl (fx+ ai 1) fv iv cv us)))
-             ((FaSumCaseF64M1M rp ac bc)
-              (if (fx= (eval-rp1 rp lcols ln rcols id-ix lr br) 1)
-                (if (and (col1-valid-p lcols ln rcols id-ix lr br ac) (col1-valid-p lcols ln rcols id-ix lr br bc))
-                  (let ((v (f64* (col1-f64 lcols ln rcols id-ix lr br ac) (f64- 1.0 (col1-f64 lcols ln rcols id-ix lr br bc)))))
-                    (upd-aggs1-cont ctx lo lcols idx i n lr br sl (fx+ ai 1)
-                                    (f64-vec-set fv off (f64+ (f64-vec-ref fv off) v)) iv (i64-vec-set cv off (fx+ (i64-vec-ref cv off) 1)) us))
-                  (upd-aggs1-cont ctx lo lcols idx i n lr br sl (fx+ ai 1) fv iv cv us))
-                (upd-aggs1-cont ctx lo lcols idx i n lr br sl (fx+ ai 1)
-                                fv iv (i64-vec-set cv off (fx+ (i64-vec-ref cv off) 1)) us)))
-             ((FaSumCaseI64Lit rp v1 v0)
-              (let ((dv (if (fx= (eval-rp1 rp lcols ln rcols id-ix lr br) 1) v1 v0)))
-                (upd-aggs1-cont ctx lo lcols idx i n lr br sl (fx+ ai 1)
-                                fv (i64-vec-set iv off (fx+ (i64-vec-ref iv off) dv))
-                                (i64-vec-set cv off (fx+ (i64-vec-ref cv off) 1)) us)))))))))
+         (let ((off (fx+ (fx* ai nslots) sl)) (id-ix (fj1ctx-id-ix ctx)) (ag (pvec-ref aggs ai)))
+           (bind ((kind i64) (dv f64) (di i64))
+             (match ag
+               ((FaSumF64M1M ac bc) (product1 lcols ln rcols id-ix lr br ac bc nil))
+               ((FaSumF64MulCast ac bc) (product1 lcols ln rcols id-ix lr br ac bc t))
+               ((FaSumF64Profit ac bc cc dc)
+                (bind ((k1 i64) (v1 f64) (d1 i64)) (product1 lcols ln rcols id-ix lr br ac bc nil)
+                  (if (fx= k1 0) (values 0 0.0 0)
+                    (bind ((k2 i64) (v2 f64) (d2 i64)) (product1 lcols ln rcols id-ix lr br cc dc t)
+                      (values k2 (f64- v1 v2) 0)))))
+               (_
+                (match ag
+                  ((FaCountStar) (values 2 0.0 1))
+                  ((FaSumF64Col ac)
+                   (bind ((ca c/DwColChunk) (ra i64)) (locate1 lcols ln rcols id-ix lr br ac)
+                     (if (row-valid-p ca ra) (values 1 (c/dw-col-f64-at ca ra) 0) (values 0 0.0 0))))
+                  ((FaSumI64Col ac)
+                   (bind ((ca c/DwColChunk) (ra i64)) (locate1 lcols ln rcols id-ix lr br ac)
+                     (if (row-valid-p ca ra) (values 2 0.0 (c/dw-col-i64-at ca ra)) (values 0 0.0 0))))
+                  (_
+                   (match ag
+                     ((FaSumCaseF64M1M rp ac bc)
+                      (if (fx= (eval-rp1 rp lcols ln rcols id-ix lr br) 1)
+                        (product1 lcols ln rcols id-ix lr br ac bc nil) (values 3 0.0 0)))
+                     ((FaSumCaseI64Lit rp v1 v0)
+                      (values 2 0.0 (if (fx= (eval-rp1 rp lcols ln rcols id-ix lr br) 1) v1 v0)))
+                     (_ (values 0 0.0 0)))))))
+             (upd-aggs1-cont ctx rcols aggs lo lcols idx i n lr br sl (fx+ ai 1)
+                             (if (fx= kind 1) (f64-vec-set fv off (f64+ (f64-vec-ref fv off) dv)) fv)
+                             (if (fx= kind 2) (i64-vec-set iv off (fx+ (i64-vec-ref iv off) di)) iv)
+                             (if (fx= kind 0) cv (i64-vec-set cv off (fx+ (i64-vec-ref cv off) 1))) us)))))))
+
+  ;; Run the generic loop from row 0 of the chunk at lo (n = 0 starts with the chunk after it).
+  (def- upd-aggs1-from ((ctx Fj1Ctx) (lo i64) (lcols (pvec c/DwColChunk)) (idx (? i32-vec)) (n i64)
+                        (fv !f64-vec) (iv !i64-vec) (cv !i64-vec) (us !u8-vec)) -> (res/Result DwFjState s/DwErr)
+    (upd-aggs1-cont ctx (fj1ctx-rcols ctx) (fj1ctx-aggs ctx) lo lcols idx 0 n 0 0 0 -1 fv iv cv us))
 
   ;; Tight non-null fast loop for single FaSumF64M1M (Q3 / Q10): self-tail across chunks, O(1) Wasm32 stack.
+  ;; @opt-hot
   (def- fast-m1m-rows-r ((ctx Fj1Ctx) (lo i64) (ac i64) (bc i64) (kcol i64-vec) (ep f64-vec) (dc f64-vec) (idx (? i32-vec))
                          (i i64) (n i64) (dir i32-vec) (bmin i64) (bmax i64) (rgcol (? i64-vec)) (gmin i64)
                          (by-rowid bool) (fv !f64-vec) (iv !i64-vec) (cv !i64-vec) (us !u8-vec))
                         -> (res/Result DwFjState s/DwErr)
     (if (fx>= i n)
-      (match (next-chunk1 ctx (fx+ lo 1))
-        ((res/Err e) (res/Err e))
-        ((res/Ok nxt)
-         (if (null nxt)
-           (res/Ok (make-dwfjstate fv iv cv us (fj1ctx-nslots ctx) (fj1ctx-na ctx)))
+      (bind ((failed (? (res/Result DwFjState s/DwErr))) (nxt (? (tuple i64 (pvec c/DwColChunk) (? i32-vec) i64)))) (next-chunk1 ctx (fx+ lo 1))
+        (if (null nxt)
+          (if (null failed) (let ((ns (u8-vec-len us))) (res/Ok (make-dwfjstate fv iv cv us ns 1))) failed)
            (let ((t3 (take-i64-f64-f64 (vec-ref nxt 1) (fj1ctx-lk ctx) ac bc)))
              (if (null t3)
-               (upd-aggs1-cont ctx (vec-ref nxt 0) (vec-ref nxt 1) (vec-ref nxt 2) 0 (vec-ref nxt 3) 0 0 0 -1 fv iv cv us)
+               (upd-aggs1-from ctx (vec-ref nxt 0) (vec-ref nxt 1) (vec-ref nxt 2) (vec-ref nxt 3) fv iv cv us)
                (fast-m1m-rows-r ctx (vec-ref nxt 0) ac bc (vec-ref t3 0) (vec-ref t3 1) (vec-ref t3 2) (vec-ref nxt 2)
-                                0 (vec-ref nxt 3) dir bmin bmax rgcol gmin by-rowid fv iv cv us))))))
+                                0 (vec-ref nxt 3) dir bmin bmax rgcol gmin by-rowid fv iv cv us)))))
       (let* ((r (if (null idx) i (i32-vec-ref idx i)))
              (k (i64-vec-ref kcol r)))
         (if (and (fx>= k bmin) (fx<= k bmax))
@@ -517,6 +470,7 @@
           (fast-m1m-rows-r ctx lo ac bc kcol ep dc idx (fx+ i 1) n dir bmin bmax rgcol gmin by-rowid fv iv cv us)))))
 
   ;; Tight non-null fast loop for mode=0 DwIdIdx 2-agg CASE(< rcol, lit) M1M + M1M (Q14!): self-tail across chunks.
+  ;; @opt-hot
   (def- fast-q14-case-lt-lp ((ctx Fj1Ctx) (lo i64) (ac i64) (bc i64) (kd i64-vec) (ed f64-vec) (dd f64-vec) (idx (? i32-vec))
                              (i i64) (n i64) (k0 i64) (nr i64) (csz i64) (rchs (pvec c/DwChunk)) (rc i64) (lit i64)
                              (p0 f64) (t0 f64) (c0 i64) (fv !f64-vec) (iv !i64-vec) (cv !i64-vec) (us !u8-vec))
@@ -527,16 +481,14 @@
              ((fv1 !f64-vec) (f64-vec-set (f64-vec-set fv 0 f0) 1 f1))
              ((cv1 !i64-vec) (i64-vec-set (i64-vec-set cv 0 n0) 1 n1))
              ((us1 !u8-vec) (if (fx> c0 0) (u8-vec-set us 0 1) us)))
-        (match (next-chunk1 ctx (fx+ lo 1))
-          ((res/Err e) (res/Err e))
-          ((res/Ok nxt)
-           (if (null nxt)
-             (res/Ok (make-dwfjstate fv1 iv cv1 us1 (fj1ctx-nslots ctx) (fj1ctx-na ctx)))
+        (bind ((failed (? (res/Result DwFjState s/DwErr))) (nxt (? (tuple i64 (pvec c/DwColChunk) (? i32-vec) i64)))) (next-chunk1 ctx (fx+ lo 1))
+          (if (null nxt)
+            (upd-aggs1-from ctx (if (null failed) (fj1ctx-hi ctx) lo) (pvec-empty) nil 0 fv1 iv cv1 us1)
              (let ((t3 (take-i64-f64-f64 (vec-ref nxt 1) (fj1ctx-lk ctx) ac bc)))
                (if (null t3)
-                 (upd-aggs1-cont ctx (vec-ref nxt 0) (vec-ref nxt 1) (vec-ref nxt 2) 0 (vec-ref nxt 3) 0 0 0 -1 fv1 iv cv1 us1)
+                 (upd-aggs1-from ctx (vec-ref nxt 0) (vec-ref nxt 1) (vec-ref nxt 2) (vec-ref nxt 3) fv1 iv cv1 us1)
                  (fast-q14-case-lt-lp ctx (vec-ref nxt 0) ac bc (vec-ref t3 0) (vec-ref t3 1) (vec-ref t3 2) (vec-ref nxt 2)
-                                      0 (vec-ref nxt 3) k0 nr csz rchs rc lit 0.0 0.0 0 fv1 iv cv1 us1)))))))
+                                      0 (vec-ref nxt 3) k0 nr csz rchs rc lit 0.0 0.0 0 fv1 iv cv1 us1))))))
       (let* ((r (if (null idx) i (i32-vec-ref idx i)))
              (pos (fx- (i64-vec-ref kd r) k0)))
         (if (and (fx>= pos 0) (fx< pos nr))
@@ -551,33 +503,31 @@
                                  (if hit (f64+ p0 v) p0) (f64+ t0 v) (fx+ c0 1) fv iv cv us))
           (fast-q14-case-lt-lp ctx lo ac bc kd ed dd idx (fx+ i 1) n k0 nr csz rchs rc lit p0 t0 c0 fv iv cv us)))))
 
-  ;; One-shot entry dispatch for 1-way fused join+agg (no cyclic callback -> O(1) Wasm32 stack).
+  ;; One-shot entry dispatch for 1-way fused join+agg (no cyclic callback -> O(1) Wasm32 stack). kind 1 is the Q14
+  ;; CASE pair over an identity index, kind 2 one M1M sum over a unique index, and 0 the generic loop.
   (def- fj1-run-start ((ctx Fj1Ctx) (lo i64) (fv !f64-vec) (iv !i64-vec) (cv !i64-vec) (us !u8-vec)) -> (res/Result DwFjState s/DwErr)
-    (let ((ln (fj1ctx-ln ctx)) (uix (fj1ctx-uix ctx)) (id-ix (fj1ctx-id-ix ctx))
-          (mode (fj1ctx-mode ctx)) (gcol (fj1ctx-gcol ctx)) (lo0 (fx- lo 1)) (ei (i64-vec-make 0 0)) (ef (f64-vec-make 0 0.0)))
-      (cond
-        ((and (null (fj1ctx-post ctx)) (not (null id-ix)) (fx= mode 0) (fx= (fj1ctx-na ctx) 2))
-         (match (pvec-ref (fj1ctx-aggs ctx) 0)
-           ((FaSumCaseF64M1M (RpCmpColLit 2 rc0 lit) ac bc)
-            (match (pvec-ref (fj1ctx-aggs ctx) 1)
-              ((FaSumF64M1M ac2 bc2)
-               (if (and (fx= ac ac2) (fx= bc bc2) (fx< ac ln) (fx< bc ln) (fx>= rc0 ln))
-                 (fast-q14-case-lt-lp ctx lo0 ac bc ei ef ef nil 0 0 (dwididx-k0 id-ix) (dwididx-nrows id-ix)
-                                      (dwididx-csz id-ix) (dwididx-chs id-ix) (fx- rc0 ln) lit 0.0 0.0 0 fv iv cv us)
-                 (upd-aggs1-cont ctx lo0 (pvec-empty) nil 0 0 0 0 0 -1 fv iv cv us)))
-              (_ (upd-aggs1-cont ctx lo0 (pvec-empty) nil 0 0 0 0 0 -1 fv iv cv us))))
-           (_ (upd-aggs1-cont ctx lo0 (pvec-empty) nil 0 0 0 0 0 -1 fv iv cv us))))
-        ((and (null (fj1ctx-post ctx)) (null id-ix) (not (null uix)) (fx= (fj1ctx-na ctx) 1) (or (fx= mode 1) (fx= mode 2)))
-         (match (pvec-ref (fj1ctx-aggs ctx) 0)
-           ((FaSumF64M1M ac bc)
-            (let ((rg (if (or (fx>= ac ln) (fx>= bc ln) (and (fx= mode 1) (fx< gcol ln)) (fx= mode 2)) nil
-                        (match (pvec-ref (fj1ctx-rcols ctx) (fx- gcol ln)) ((c/ChunkI64 gd nil) gd) (_ nil)))))
-              (if (and (fx< ac ln) (fx< bc ln) (or (fx= mode 2) (not (null rg))))
-                (fast-m1m-rows-r ctx lo0 ac bc ei ef ef nil 0 0 (sj/dwuniqidx-dir uix) (sj/dwuniqidx-bmin uix)
-                                 (sj/dwuniqidx-bmax uix) rg (fj1ctx-gmin ctx) (fx= mode 2) fv iv cv us)
-                (upd-aggs1-cont ctx lo0 (pvec-empty) nil 0 0 0 0 0 -1 fv iv cv us))))
-           (_ (upd-aggs1-cont ctx lo0 (pvec-empty) nil 0 0 0 0 0 -1 fv iv cv us))))
-        (t (upd-aggs1-cont ctx lo0 (pvec-empty) nil 0 0 0 0 0 -1 fv iv cv us)))))
+    (let* ((ln (fj1ctx-ln ctx)) (uix (fj1ctx-uix ctx)) (id-ix (fj1ctx-id-ix ctx)) (aggs (fj1ctx-aggs ctx)) (na (pvec-len aggs))
+          (gcol (fj1ctx-gcol ctx)) (lo0 (fx- lo 1)) (ei (i64-vec-make 0 0)) (ef (f64-vec-make 0 0.0)))
+      (bind ((kind i64) (ac i64) (bc i64) (rc i64) (lit i64))
+        (if (or (not (null (fj1ctx-post ctx))) (fx< na 1) (fx> na 2)) (values 0 0 0 0 0)
+          (match (pvec-ref aggs 0)
+            ((FaSumCaseF64M1M (RpCmpColLit 2 r x) a b)
+             (match (pvec-ref aggs (fx- na 1))
+               ((FaSumF64M1M a2 b2)
+                (values (if (and (not (null id-ix)) (fx= gcol -1) (fx= a a2) (fx= b b2) (fx< a ln) (fx< b ln) (fx>= r ln)) 1 0) a b (fx- r ln) x))
+               (_ (values 0 0 0 0 0))))
+            ((FaSumF64M1M a b)
+             (values (if (and (null id-ix) (not (null uix)) (fx= na 1) (fx< a ln) (fx< b ln)) 2 0) a b (fx- gcol ln) 0))
+            (_ (values 0 0 0 0 0))))
+        (let ((rg (if (and (fx= kind 2) (fx>= rc 0)) (match (pvec-ref (fj1ctx-rcols ctx) rc) ((c/ChunkI64 gd nil) gd) (_ nil)) nil)))
+          (cond
+            ((and (fx= kind 1) (not (null id-ix)))
+             (fast-q14-case-lt-lp ctx lo0 ac bc ei ef ef nil 0 0 (dwididx-k0 id-ix) (dwididx-nrows id-ix)
+                                  (dwididx-csz id-ix) (dwididx-chs id-ix) rc lit 0.0 0.0 0 fv iv cv us))
+            ((and (fx= kind 2) (not (null uix)) (or (fx= gcol -2) (not (null rg))))
+             (fast-m1m-rows-r ctx lo0 ac bc ei ef ef nil 0 0 (sj/dwuniqidx-dir uix) (sj/dwuniqidx-bmin uix)
+                              (sj/dwuniqidx-bmax uix) rg (fj1ctx-gmin ctx) (fx= gcol -2) fv iv cv us))
+            (t (upd-aggs1-from ctx lo0 (pvec-empty) nil 0 fv iv cv us)))))))
 
   ;; Fused 1-way join + global aggregation slice over work[lo..hi).
   (def dw-fj1-global-slice ((lsc s/DwSchema) (work (pvec (pair c/DwChunk (? p/DwPred)))) (lk i64)
@@ -585,7 +535,7 @@
                             (post (? DwRowPred)) (aggs (pvec DwFusedAgg)) (lo i64) (hi i64))
                            -> (res/Result DwFjState s/DwErr)
     (let* ((na (pvec-len aggs))
-           (ctx (make-fj1ctx lsc (s/dw-schema-col-count lsc) work lk id-ix uix rcols probe-first post aggs na 1 0 0 0 hi)))
+           (ctx (make-fj1ctx lsc (s/dw-schema-col-count lsc) work lk id-ix uix rcols probe-first post aggs -1 0 hi)))
       (fj1-run-start ctx lo (f64-vec-make na 0.0) (i64-vec-make na 0) (i64-vec-make na 0) (u8-vec-make 1 0))))
 
   ;; True iff every fused agg only writes fv/cv (never iv), so iv can stay 1 element (0 old-gen waste!).
@@ -600,7 +550,7 @@
                              (lo i64) (hi i64)) -> (res/Result DwFjState s/DwErr)
     (let* ((na (pvec-len aggs)) (ns (fx+ span 1)) (tot (fx* na ns))
            (iv-sz (if (all-f64-aggs-p aggs 0 na) 1 tot))
-           (ctx (make-fj1ctx lsc (s/dw-schema-col-count lsc) work lk id-ix uix rcols probe-first post aggs na ns 1 gcol gmin hi)))
+           (ctx (make-fj1ctx lsc (s/dw-schema-col-count lsc) work lk id-ix uix rcols probe-first post aggs gcol gmin hi)))
       (fj1-run-start ctx lo (f64-vec-make tot 0.0) (i64-vec-make iv-sz 0) (i64-vec-make tot 0) (u8-vec-make ns 0))))
 
   ;; Fused 1-way unique-key join + 1-to-1 Build-RowID FD grouped aggregation slice over work[lo..hi).
@@ -610,98 +560,141 @@
                           -> (res/Result DwFjState s/DwErr)
     (let* ((na (pvec-len aggs)) (ns (if (fx< rnrows 1) 1 rnrows)) (tot (fx* na ns))
            (iv-sz (if (all-f64-aggs-p aggs 0 na) 1 tot))
-           (ctx (make-fj1ctx lsc (s/dw-schema-col-count lsc) work lk nil uix rcols probe-first post aggs na ns 2 0 0 hi)))
+           (ctx (make-fj1ctx lsc (s/dw-schema-col-count lsc) work lk nil uix rcols probe-first post aggs -2 0 hi)))
       (fj1-run-start ctx lo (f64-vec-make tot 0.0) (i64-vec-make iv-sz 0) (i64-vec-make tot 0) (u8-vec-make ns 0))))
 
-  ;; Tight non-null Direct1 FaSumF64M1M loop over base table (Q15 rev: self-tail across chunks, O(1) Wasm32 stack).
-  (def- base-d1-m1m-lp ((ctx Fj1Ctx) (lo i64) (ac i64) (bc i64) (gk i64-vec) (ed f64-vec) (dd f64-vec) (idx (? i32-vec))
-                        (gmin i64) (i i64) (n i64) (fv !f64-vec) (iv !i64-vec) (cv !i64-vec) (us !u8-vec))
-                       -> (res/Result DwFjState s/DwErr)
-    (if (fx>= i n)
-      (match (next-chunk1 ctx (fx+ lo 1))
-        ((res/Err e) (res/Err e))
-        ((res/Ok nxt)
-         (if (null nxt)
-           (res/Ok (make-dwfjstate fv iv cv us (fj1ctx-nslots ctx) (fj1ctx-na ctx)))
-           (let ((t3 (take-i64-f64-f64 (vec-ref nxt 1) (fj1ctx-gcol ctx) ac bc)))
-             (if (null t3)
-               (upd-aggs1-cont ctx (vec-ref nxt 0) (vec-ref nxt 1) (vec-ref nxt 2) 0 (vec-ref nxt 3) 0 0 0 -1 fv iv cv us)
-               (base-d1-m1m-lp ctx (vec-ref nxt 0) ac bc (vec-ref t3 0) (vec-ref t3 1) (vec-ref t3 2) (vec-ref nxt 2)
-                               gmin 0 (vec-ref nxt 3) fv iv cv us))))))
-      (let* ((r (if (null idx) i (i32-vec-ref idx i)))
-             (sl (fx- (i64-vec-ref gk r) gmin))
-             (v (f64* (f64-vec-ref ed r) (f64- 1.0 (f64-vec-ref dd r)))))
-        (base-d1-m1m-lp ctx lo ac bc gk ed dd idx gmin (fx+ i 1) n
-                        (f64-vec-set fv sl (f64+ (f64-vec-ref fv sl) v)) iv
-                        (i64-vec-set cv sl (fx+ (i64-vec-ref cv sl) 1)) (u8-vec-set us sl 1)))))
+  ;; Direct1 M1M sums of one non-null chunk in row order: fv[key - gmin] += a * (1 - b). Dense rows go two at a time,
+  ;; coalescing adjacent same-slot updates while preserving sequential ((fv[g] + x) + y) floating-point order.
+  ;; @opt-hot
+  (def- base-d1-m1m-lp ((gk i64-vec) (a f64-vec) (b f64-vec) (idx (? i32-vec)) (gmin i64) (i i64) (n i64) (fv !f64-vec)) -> !f64-vec
+    (cond
+      ((fx>= i n) fv)
+      ((and (null idx) (fx< (fx+ i 1) n))
+       (let* ((j (fx+ i 1)) (g (fx- (i64-vec-ref gk i) gmin)) (h (fx- (i64-vec-ref gk j) gmin))
+              (x (f64* (f64-vec-ref a i) (f64- 1.0 (f64-vec-ref b i))))
+              (y (f64* (f64-vec-ref a j) (f64- 1.0 (f64-vec-ref b j)))))
+         (if (fx= g h)
+           (base-d1-m1m-lp gk a b idx gmin (fx+ i 2) n (f64-vec-set fv g (f64+ (f64+ (f64-vec-ref fv g) x) y)))
+           (let (((fv1 !f64-vec) (f64-vec-set fv g (f64+ (f64-vec-ref fv g) x))))
+             (base-d1-m1m-lp gk a b idx gmin (fx+ i 2) n (f64-vec-set fv1 h (f64+ (f64-vec-ref fv1 h) y)))))))
+      (t
+       (let* ((r (if (null idx) i (i32-vec-ref idx i))) (g (fx- (i64-vec-ref gk r) gmin))
+              (x (f64* (f64-vec-ref a r) (f64- 1.0 (f64-vec-ref b r)))))
+         (base-d1-m1m-lp gk a b idx gmin (fx+ i 1) n (f64-vec-set fv g (f64+ (f64-vec-ref fv g) x)))))))
 
-  ;; Extracts non-null (i64, f64, i32) backing arrays for Direct1 MulCast fast loop, or nil on mismatch.
-  (def- take-i64-f64-i32 ((lcols (pvec c/DwColChunk)) (c0 i64) (c1 i64) (c2 i64)) -> (? (tuple i64-vec f64-vec i32-vec))
-    (match (pvec-ref lcols c0) ((c/ChunkI64 a nil) (match (pvec-ref lcols c1) ((c/ChunkF64 b nil) (match (pvec-ref lcols c2) ((c/ChunkI32 c nil) (vec a b c)) (_ nil))) (_ nil))) (_ nil)))
+  ;; Direct1 MulCast sums of one non-null chunk in row order: fv[key - gmin] += a * f64(b).
+  ;; @opt-hot
+  (def- base-d1-mulcast-lp ((gk i64-vec) (a f64-vec) (b i32-vec) (idx (? i32-vec)) (gmin i64) (i i64) (n i64) (fv !f64-vec)) -> !f64-vec
+    (cond
+      ((fx>= i n) fv)
+      ((and (null idx) (fx< (fx+ i 1) n))
+       (let* ((j (fx+ i 1)) (g (fx- (i64-vec-ref gk i) gmin)) (h (fx- (i64-vec-ref gk j) gmin))
+              (x (f64* (f64-vec-ref a i) (f64 (i32-vec-ref b i))))
+              (y (f64* (f64-vec-ref a j) (f64 (i32-vec-ref b j))))
+              ((fv1 !f64-vec) (f64-vec-set fv g (f64+ (f64-vec-ref fv g) x))))
+         (base-d1-mulcast-lp gk a b idx gmin (fx+ i 2) n (f64-vec-set fv1 h (f64+ (f64-vec-ref fv1 h) y)))))
+      (t
+       (let* ((r (if (null idx) i (i32-vec-ref idx i))) (g (fx- (i64-vec-ref gk r) gmin))
+              (x (f64* (f64-vec-ref a r) (f64 (i32-vec-ref b r)))))
+         (base-d1-mulcast-lp gk a b idx gmin (fx+ i 1) n (f64-vec-set fv g (f64+ (f64-vec-ref fv g) x)))))))
 
-  ;; Tight non-null Direct1 FaSumF64MulCast loop over base table (Q11 by_p: self-tail across chunks, O(1) Wasm32 stack).
-  (def- base-d1-mulcast-lp ((ctx Fj1Ctx) (lo i64) (ac i64) (bc i64) (gk i64-vec) (scv f64-vec) (qtv i32-vec) (idx (? i32-vec))
-                            (gmin i64) (i i64) (n i64) (fv !f64-vec) (iv !i64-vec) (cv !i64-vec) (us !u8-vec))
-                           -> (res/Result DwFjState s/DwErr)
-    (if (fx>= i n)
-      (match (next-chunk1 ctx (fx+ lo 1))
-        ((res/Err e) (res/Err e))
-        ((res/Ok nxt)
-         (if (null nxt)
-           (res/Ok (make-dwfjstate fv iv cv us (fj1ctx-nslots ctx) (fj1ctx-na ctx)))
-           (let ((t3 (take-i64-f64-i32 (vec-ref nxt 1) (fj1ctx-gcol ctx) ac bc)))
-             (if (null t3)
-               (upd-aggs1-cont ctx (vec-ref nxt 0) (vec-ref nxt 1) (vec-ref nxt 2) 0 (vec-ref nxt 3) 0 0 0 -1 fv iv cv us)
-               (base-d1-mulcast-lp ctx (vec-ref nxt 0) ac bc (vec-ref t3 0) (vec-ref t3 1) (vec-ref t3 2) (vec-ref nxt 2)
-                                   gmin 0 (vec-ref nxt 3) fv iv cv us))))))
-      (let* ((r (if (null idx) i (i32-vec-ref idx i)))
-             (sl (fx- (i64-vec-ref gk r) gmin))
-             (v (f64* (f64-vec-ref scv r) (f64 (i32-vec-ref qtv r)))))
-        (base-d1-mulcast-lp ctx lo ac bc gk scv qtv idx gmin (fx+ i 1) n
-                            (f64-vec-set fv sl (f64+ (f64-vec-ref fv sl) v)) iv
-                            (i64-vec-set cv sl (fx+ (i64-vec-ref cv sl) 1)) (u8-vec-set us sl 1)))))
+  ;; Row counts of the same chunk: cv[key - gmin] += 1. Dense rows coalesce adjacent same-slot increments.
+  (def- d1-count ((gk i64-vec) (idx (? i32-vec)) (gmin i64) (i i64) (n i64) (cv !i64-vec)) -> !i64-vec
+    (cond
+      ((fx>= i n) cv)
+      ((and (null idx) (fx< (fx+ i 1) n))
+       (let ((g (fx- (i64-vec-ref gk i) gmin)) (h (fx- (i64-vec-ref gk (fx+ i 1)) gmin)))
+         (if (fx= g h)
+           (d1-count gk idx gmin (fx+ i 2) n (i64-vec-set cv g (fx+ (i64-vec-ref cv g) 2)))
+           (let (((cv1 !i64-vec) (i64-vec-set cv g (fx+ (i64-vec-ref cv g) 1))))
+             (d1-count gk idx gmin (fx+ i 2) n (i64-vec-set cv1 h (fx+ (i64-vec-ref cv1 h) 1)))))))
+      (t
+       (let ((g (fx- (i64-vec-ref gk (if (null idx) i (i32-vec-ref idx i))) gmin)))
+         (d1-count gk idx gmin (fx+ i 1) n (i64-vec-set cv g (fx+ (i64-vec-ref cv g) 1)))))))
 
-  ;; One-shot base-table entry dispatch (no cyclic callback -> O(1) Wasm32 stack).
-  (def- base-run-start ((ctx Fj1Ctx) (lo i64) (fv !f64-vec) (iv !i64-vec) (cv !i64-vec) (us !u8-vec)) -> (res/Result DwFjState s/DwErr)
-    (let ((lo0 (fx- lo 1)) (gcol (fj1ctx-gcol ctx)) (ei (i64-vec-make 0 0)) (ef (f64-vec-make 0 0.0)))
-      (if (and (fx>= gcol 0) (fx= (fj1ctx-na ctx) 1))
-        (match (pvec-ref (fj1ctx-aggs ctx) 0)
-          ((FaSumF64M1M ac bc) (base-d1-m1m-lp ctx lo0 ac bc ei ef ef nil (fj1ctx-gmin ctx) 0 0 fv iv cv us))
-          ((FaSumF64MulCast ac bc) (base-d1-mulcast-lp ctx lo0 ac bc ei ef (i32-vec-make 0 0) nil (fj1ctx-gmin ctx) 0 0 fv iv cv us))
-          (_ (upd-aggs1-cont ctx lo0 (pvec-empty) nil 0 0 0 0 0 -1 fv iv cv us)))
-        (upd-aggs1-cont ctx lo0 (pvec-empty) nil 0 0 0 0 0 -1 fv iv cv us))))
+  ;; Mark every slot that counted a row.
+  (def- d1-used ((us !u8-vec) (cv &i64-vec) (i i64) (n i64)) -> !u8-vec
+    (if (fx>= i n) us (d1-used (if (fx= (i64-vec-ref cv i) 0) us (u8-vec-set us i 1)) cv (fx+ i 1) n)))
+
+  ;; Direct1 single product SUM over a base table, chunk by chunk (Q15 rev and Q11 by_p). Fully filtered chunks skip
+  ;; via next-chunk1 without falling back (preserving predicate errors); a kept nullable/other chunk hands off to generic.
+  (def- base-d1-lp ((ctx Fj1Ctx) (lo0 i64) (ac i64) (bc i64) (cast bool) (dirty bool) (fv !f64-vec) (iv !i64-vec) (cv !i64-vec) (us !u8-vec))
+                   -> (res/Result DwFjState s/DwErr)
+    (bind ((failed (? (res/Result DwFjState s/DwErr))) (nxt (? (tuple i64 (pvec c/DwColChunk) (? i32-vec) i64)))) (next-chunk1 ctx lo0)
+      (cond
+        ((not (null failed)) failed)
+        ((null nxt)
+         (let* ((ns (i64-vec-len cv)) ((u1 !u8-vec) (if dirty (d1-used us cv 0 ns) us)))
+           (res/Ok (make-dwfjstate fv iv cv u1 ns 1))))
+        (t
+         (let* ((lo (vec-ref nxt 0)) (cols (vec-ref nxt 1)) (idx (vec-ref nxt 2)) (n (vec-ref nxt 3))
+                (gmin (fj1ctx-gmin ctx)) (cb (pvec-ref cols bc))
+                (gk (match (pvec-ref cols (fj1ctx-gcol ctx)) ((c/ChunkI64 d nil) d) (_ nil)))
+                (a (match (pvec-ref cols ac) ((c/ChunkF64 d nil) d) (_ nil)))
+                (bf (match cb ((c/ChunkF64 d nil) d) (_ nil)))
+                (bi (match cb ((c/ChunkI32 d nil) d) (_ nil))))
+           (cond
+             ((or (null gk) (null a) (if cast (null bi) (null bf)))
+              (let (((u1 !u8-vec) (if dirty (d1-used us cv 0 (i64-vec-len cv)) us)))
+                (upd-aggs1-from ctx lo cols idx n fv iv cv u1)))
+             ;; A one-row chunk updates its slot in place, longer ones leave us to one closing d1-used pass.
+             ((fx= n 1)
+              (let* ((r (if (null idx) 0 (i32-vec-ref idx 0))) (g (fx- (i64-vec-ref gk r) gmin))
+                     (m (cond ((not (null bf)) (f64- 1.0 (f64-vec-ref bf r))) ((not (null bi)) (f64 (i32-vec-ref bi r))) (t 0.0)))
+                     (x (f64* (f64-vec-ref a r) m)))
+                (base-d1-lp ctx (fx+ lo 1) ac bc cast dirty (f64-vec-set fv g (f64+ (f64-vec-ref fv g) x)) iv
+                            (d1-count gk idx gmin 0 1 cv) (u8-vec-set us g 1))))
+             (t
+              (base-d1-lp ctx (fx+ lo 1) ac bc cast t
+                          (cond ((not (null bf)) (base-d1-m1m-lp gk a bf idx gmin 0 n fv))
+                                ((not (null bi)) (base-d1-mulcast-lp gk a bi idx gmin 0 n fv))
+                                (t fv))
+                          iv (d1-count gk idx gmin 0 n cv) us))))))))
 
   ;; Fused base-table Global (gcol < 0, span = 0) or Direct1 (gcol >= 0) agg slice.
   (def dw-fj-base-slice ((sc s/DwSchema) (work (pvec (pair c/DwChunk (? p/DwPred))))
                          (aggs (pvec DwFusedAgg)) (gcol i64) (gmin i64) (span i64) (lo i64) (hi i64))
                         -> (res/Result DwFjState s/DwErr)
     (let* ((na (pvec-len aggs)) (ns (if (fx< gcol 0) 1 (fx+ span 1))) (tot (fx* na ns))
-           (iv-sz (if (all-f64-aggs-p aggs 0 na) 1 tot))
-           (ctx (make-fj1ctx sc (s/dw-schema-col-count sc) work -1 nil nil (pvec-empty) nil nil aggs na ns 0 gcol gmin hi)))
-      (base-run-start ctx lo (f64-vec-make tot 0.0) (i64-vec-make iv-sz 0) (i64-vec-make tot 0) (u8-vec-make ns 0))))
+           (ctx (make-fj1ctx sc (s/dw-schema-col-count sc) work -1 nil nil (pvec-empty) nil nil aggs (if (fx< gcol 0) -1 gcol) gmin hi))
+           ((fv !f64-vec) (f64-vec-make tot 0.0)) ((iv !i64-vec) (i64-vec-make (if (all-f64-aggs-p aggs 0 na) 1 tot) 0))
+           ((cv !i64-vec) (i64-vec-make tot 0)) ((us !u8-vec) (u8-vec-make ns 0)))
+      (bind ((ac i64) (bc i64) (cast bool))
+        (if (or (fx< gcol 0) (not (fx= na 1))) (values -1 0 nil)
+          (match (pvec-ref aggs 0)
+            ((FaSumF64M1M a b) (values a b nil))
+            ((FaSumF64MulCast a b) (values a b t))
+            (_ (values -1 0 nil))))
+        (if (fx< ac 0) (upd-aggs1-from ctx (fx- lo 1) (pvec-empty) nil 0 fv iv cv us)
+          (base-d1-lp ctx lo ac bc cast nil fv iv cv us)))))
 
   ;; ---------------------------------------------------------------------------
   ;; 4. State Merging & Finalizers (Global, Direct1, Direct2, RowID-FD & Top-K)
   ;; ---------------------------------------------------------------------------
 
+  ;; @opt-hot
   (def- merge-f64-lp ((src f64-vec) (i i64) (n i64) (dst !f64-vec)) -> !f64-vec
     (if (fx>= i n) dst (merge-f64-lp src (fx+ i 1) n (f64-vec-set dst i (f64+ (f64-vec-ref dst i) (f64-vec-ref src i))))))
 
-  (def- merge-i64-lp ((src i64-vec) (i i64) (n i64) (dst !i64-vec)) -> !i64-vec
-    (if (fx>= i n) dst (merge-i64-lp src (fx+ i 1) n (i64-vec-set dst i (fx+ (i64-vec-ref dst i) (i64-vec-ref src i))))))
+  ;; @opt-hot
+  (def- merge-i64-lp ((dst !i64-vec) (src i64-vec) (i i64) (n i64)) -> !i64-vec
+    (if (fx>= i n) dst
+      (merge-i64-lp (i64-vec-set dst i (fx+ (i64-vec-ref src i) (i64-vec-ref dst i))) src (fx+ i 1) n)))
 
+  ;; @opt-hot
   (def- merge-u8-lp ((src u8-vec) (i i64) (n i64) (dst !u8-vec)) -> !u8-vec
     (if (fx>= i n) dst
       (merge-u8-lp src (fx+ i 1) n (if (fx= (u8-vec-ref src i) 1) (u8-vec-set dst i 1) dst))))
 
+  ;; @opt-hot
   (def- merge-states-lp ((sts (list DwFjState)) (tot i64) (iv-sz i64) (ns i64) (na i64)
                          (fv !f64-vec) (iv !i64-vec) (cv !i64-vec) (us !u8-vec)) -> DwFjState
     (if (null sts) (make-dwfjstate fv iv cv us ns na)
       (let ((st (car sts)))
         (merge-states-lp (cdr sts) tot iv-sz ns na
                          (merge-f64-lp (dwfjstate-fv st) 0 tot fv)
-                         (if (fx< iv-sz tot) iv (merge-i64-lp (dwfjstate-iv st) 0 iv-sz iv))
-                         (merge-i64-lp (dwfjstate-cv st) 0 tot cv)
+                         (if (fx< iv-sz tot) iv (merge-i64-lp iv (dwfjstate-iv st) 0 iv-sz))
+                         (merge-i64-lp cv (dwfjstate-cv st) 0 tot)
                          (merge-u8-lp (dwfjstate-used st) 0 ns us)))))
 
   ;; Deterministically merge worker DwFjStates in ascending worker order 0..W-1.
@@ -1156,6 +1149,7 @@
                             (i64-vec-make nr 0) (i64-vec-make nr 0) (i32-vec-make cap -1) (i32-vec-make nr -1)))))))))
 
   ;; Self-tail bucket-chain accumulator for 2-key hash join (early-exits on first match when keys are proven unique).
+  ;; @opt-hot
   (def- probe-2k-chain-acc ((ht Dw2KeyHT) (scv f64-vec) (a i64) (b i64) (b1 i64)
                             (ep-v f64) (qty-f f64) (acc f64) (cnt i64)) -> (pair f64 i64)
     (if (fx< b1 0) (cons acc cnt)
@@ -1583,7 +1577,12 @@
       (if (fx>= lo (disjridctx-hi ctx)) (res/Ok (vec ks us vs cap cnt))
         (let* ((it (pvec-ref (disjridctx-work ctx) lo)) (ch (car it)) (spred (cdr it))
                (uix (disjridctx-uix ctx)))
-          (match (narrow1-chunk (disjridctx-lsc ctx) ch spred (disjridctx-lk ctx) uix (disjridctx-probe-first ctx))
+          (match (cond
+                   ((fx= (c/dwchunk-rows ch) 0) (res/Ok nil))
+                   ((disjridctx-probe-first ctx)
+                    (sj/dw-mp-ix-filter-item (disjridctx-lsc ctx) (pvec-push (pvec-empty) uix) (pvec-push (pvec-empty) (disjridctx-lk ctx)) ch spred))
+                   ((null spred) (res/Ok nil))
+                   (t (es/dw-filter-chunk-all (disjridctx-lsc ctx) ch spred)))
             ((res/Err e) (res/Err e))
             ((res/Ok msel)
              (let ((n1 (if (null msel) (c/dwchunk-rows ch) (c/dwselvec-len msel)))
@@ -1724,14 +1723,17 @@
       (t (pack-d1-i32-f64 us cv fv gmin (fx+ sl 1) span out ks vs))))
 
   ;; Copy i64-vec slice [off..off+cn) into fresh i64-vec.
+  ;; @opt-hot
   (def- copy-i64-slice ((src i64-vec) (off i64) (cn i64) (i i64) (dst !i64-vec)) -> i64-vec
     (if (fx>= i cn) dst (copy-i64-slice src off cn (fx+ i 1) (i64-vec-set dst i (i64-vec-ref src (fx+ off i))))))
 
   ;; Copy i32-vec slice [off..off+cn) into fresh i32-vec.
+  ;; @opt-hot
   (def- copy-i32-slice ((src i32-vec) (off i64) (cn i64) (i i64) (dst !i32-vec)) -> i32-vec
     (if (fx>= i cn) dst (copy-i32-slice src off cn (fx+ i 1) (i32-vec-set dst i (i32-vec-ref src (fx+ off i))))))
 
   ;; Copy f64-vec slice [off..off+cn) into fresh f64-vec.
+  ;; @opt-hot
   (def- copy-f64-slice ((src f64-vec) (off i64) (cn i64) (i i64) (dst !f64-vec)) -> f64-vec
     (if (fx>= i cn) dst (copy-f64-slice src off cn (fx+ i 1) (f64-vec-set dst i (f64-vec-ref src (fx+ off i))))))
 
