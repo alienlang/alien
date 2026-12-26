@@ -438,8 +438,8 @@
 
   ;; Non-blocking read of a non-empty seekable file (1..64 MiB) via O_RDONLY|O_NONBLOCK, lseek, and pread,
   ;; also probing EOF at the sampled size to reject concurrent appends; returns (buf . len) or (0 . -1).
-  (def slurp-seekable-fd ((path str)) -> (pair int i64) (!ffi)
-    (let ((fd (fc/fd-open path (fc/o-rdonly-nonblock))))
+  (def slurp-seekable-fd ((path str)) -> (pair int i64) (!fs !ffi)
+    (let ((fd (fc/open-ro path)))
       (if (fx< fd 0)
         (cons 0 -1)
         (let ((sz (fc/fd-size fd)))

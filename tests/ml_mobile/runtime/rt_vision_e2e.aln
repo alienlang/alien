@@ -425,7 +425,7 @@
     ret))
 
 ;; Native binary entrypoint: `diff-ops <vectors.txt>`, `vision-e2e <pkg> <threads> [<other-pkg>]`, or `vision-fault <nan> <good>`.
-(def main () -> i64 (!io !ffi)
+(def main () -> i64 (!io !fs !ffi)
   (let* ((av (sys-argv))
          (ac (len av)))
     (cond

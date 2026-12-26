@@ -1,0 +1,22 @@
+;;; tests/ml_mobile/harness/rt_out.aln -- Raw stdout/stderr output shared by the hosted, freestanding AArch64 and
+;;; Wasm32 harnesses. It is a separate module because every extern-c here becomes an import of the Wasm module.
+
+(module rt_out
+  (export x-puts)
+
+  ;; libc on hosted builds, rt_nolibc.aln on freestanding AArch64 and wasm_harness.js on Wasm32.
+  (extern-c c-write "write" ((fd i32) (s c-str) (n u64)) -> i64)
+
+  ;; Bytes offered to one write: PIPE_BUF on Linux, so every harness message still goes out in a single call.
+  (def- chunk () -> i64 4096)
+  ;; Write s from off on. A resumed write copies at most one chunk, so short writes cost O(len), not O(len^2).
+  ;; Stop when the descriptor makes no progress.
+  (def- put-from ((fd i64) (s str) (off i64)) -> i64 !ffi
+    (let* ((left (fx- (len s) off)) (n (if (fx> left (chunk)) (chunk) left)))
+      (if (fx<= n 0)
+        0
+        (let ((w (c-write fd (if (fx= n (len s)) s (sub s off (fx+ off n))) n)))
+          (if (<= w 0) 0 (put-from fd s (fx+ off w)))))))
+
+  ;; Write all of s to fd 1 (stdout) or 2 (stderr) without buffering.
+  (def x-puts ((fd i64) (s str)) -> i64 !ffi (put-from fd s 0)))

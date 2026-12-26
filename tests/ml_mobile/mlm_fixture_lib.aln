@@ -565,7 +565,7 @@
         ((sh/file-p o) (cons o nil))
         ((equal tgt "") (cons "" (vec 1 "" "unsupported host alien target")))
         (t (let ((c (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "-O2" "--strict-types" "--verify-ir"
-                                       "--caps" "ffi,io" "--target" tgt "--file" aln "--out-obj" o) "")))
+                                       "--caps" "ffi,io,fs" "--target" tgt "--file" aln "--out-obj" o) "")))
              (if (fx= (at c 0) 0) (cons o nil) (cons "" c)))))))
 
   ;; Both validator objects are required for native, freestanding and mutation replays.
@@ -735,7 +735,7 @@
   (def- sentinel-probe-src () -> str
     (bytes-concat
       (list "(module sent\n"
-            "  (extern-c c-puts \"hx_puts\" ((fd i32) (s c-str)) -> void)\n"
+            "  (extern-c c-write \"write\" ((fd i32) (s c-str) (n u64)) -> i64)\n"
             "  (extern-c c-buf \"hx_wasm_buffer\" () -> c-ptr)\n"
             "  (extern-c c-cap \"hx_wasm_capacity\" () -> u32)\n"
             "  (extern-c c-sbase \"hx_scratch_base\" () -> u32)\n"
@@ -760,7 +760,7 @@
             "           (m1 (cat \"sentinel \" (cat s (cat \"MiB \" st))))\n"
             "           (msg (cat m1 (cat \" bad=\" (cat (str bad) \"\\n\"))))\n"
             "           (ok-all (and ok (fx= bad 0) (fx= (mod sb 16) 0) (> sb (+ ap 256)) (fx= flen -1))))\n"
-            "      (c-puts 1 msg) (if ok-all 0 1)))\n"
+            "      (c-write 1 msg (len msg)) (if ok-all 0 1)))\n"
             "  (export-c \"wasm_alloc_live\" wasm-alloc-live () -> i64)\n"
             "  (export-c \"aln_wasm_run_arg\" run-arg ((ap c-ptr) (flen i64)) -> i64))\n")))
 
@@ -824,12 +824,10 @@
                       (bytes-concat
                         (list "--no-entry --import-memory --global-base=67108864"
                               " -z stack-size=262144 --gc-sections"
-                              " --export=hx_puts --export=hx_wasm_buffer --export=hx_wasm_capacity"
+                              " --export=hx_wasm_buffer --export=hx_wasm_capacity"
                               " --export=hx_wasm_arg_buffer --export=hx_scratch_base --export=hx_scratch_cap"
                               " --export=hx_stack_low"
-                              " --export=hx_guarded --export=hx_guarded_lead --export=hx_guarded_free"
-                              " --export=hx_buf_alloc --export=hx_buf_free"
-                              " --export=hx_read_file --export=fh_wasm_arena --export=ampk_validate_plan_full"
+                              " --export=fh_wasm_arena --export=ampk_validate_plan_full"
                               " --export=ampk_validate_prefix --export=ampk_validate_tensors"))))
                   (c (if (fx= (at ca 0) 0)
                        (sh/exec-cmd (cons ld (append (tc/wasm-ld-no-stack-first-flags ld) lexp

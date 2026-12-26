@@ -1,7 +1,7 @@
 ;;; tests/ml_mobile/runtime/rt_hot_alloc.aln -- Native Alien FFI test harness retiring runtime_harness.c's
 ;;; --hot-alloc mode (GNU ld --wrap interposition canary, exact COPY/MAP open-time owned_bytes and
 ;;; PROT_READ file-mapping bounds, and 0-alloc / 0-map / 0-thread-create 4-thread hot interval).
-;;; Compiled natively with --strict-types --caps ffi,io,fs-ro on Linux and linked against
+;;; Compiled natively with --strict-types --caps ffi,io,fs on Linux and linked against
 ;;; ext/ml_mobile/*.o + tests/ml_mobile/runtime/alloc_interpose.c (-DAMPK_HAVE_INTERPOSE + -Wl,--wrap=...)
 ;;; by test_runtime.aln.
 
@@ -28,7 +28,7 @@
 (def- prot-read-flag () -> i64 1)
 
 ;; Compute ampk_budget for pkg with weight mode wmode and threads using a forward-only reader; returns t on success.
-(def- budget-for-mode ((pkg str) (wmode i64) (threads i64) (bi int) (err int)) -> bool (!fs-ro !ffi)
+(def- budget-for-mode ((pkg str) (wmode i64) (threads i64) (bi int) (err int)) -> bool (!fs !ffi)
   (let ((sf (fc/slurp-file pkg)))
     (if (= (car sf) 0)
       nil
@@ -62,7 +62,7 @@
 
 ;; Open pkg in MAP mode (2 threads) under open-time interposition and verify exact slab/owned/PROT_READ/thread bounds.
 (def- check-map-open-bounds ((pkg str) (opts int) (bi-map int) (out-m int) (err int) (o-peak int) (o-anon int)
-                             (o-fmap int) (o-fprot int) (o-thr int) (o-stk int)) -> (pair bool int) (!io !fs-ro !ffi)
+                             (o-fmap int) (o-fprot int) (o-thr int) (o-stk int)) -> (pair bool int) (!io !fs !ffi)
   (if (not (budget-for-mode pkg 1 2 bi-map err))
     (progn (print-err "[FAIL] hot-alloc MAP budget failed") (cons nil 0))
     (let ((map-own (ffi-read-u64 bi-map 8))
@@ -116,7 +116,7 @@
     (progn (ffi-write-i32 toks (fx* i 4) (fxmod i 256)) (fill-hot-toks toks (fx+ i 1) n))))
 
 ;; --hot-alloc mode: verify canary, exact COPY/MAP open-time bounds, and 0-alloc/0-map/0-thread-create hot interval.
-(def- run-hot-alloc ((pkg str)) -> i64 (!io !fs-ro !ffi)
+(def- run-hot-alloc ((pkg str)) -> i64 (!io !fs !ffi)
   (let* ((bi-copy (fc/xalloc 88))
          (bi-map (fc/xalloc 88))
          (opts (fc/xalloc 64))
@@ -240,7 +240,7 @@
   2)
 
 ;; Entrypoint: dispatch --hot-alloc mode.
-(def xa-cli-main () -> i64 (!io !fs-ro !ffi)
+(def xa-cli-main () -> i64 (!io !fs !ffi)
   (let* ((argv (sys-argv))
          (n (len argv)))
     (if (and (fx= n 3) (equal (at argv 1) "--hot-alloc"))

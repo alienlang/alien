@@ -1,0 +1,25 @@
+;;; tests/ml_mobile/runtime/rt_pool_callbacks.aln -- Typed Alien-S worker callbacks for the pool audit in
+;;; rt_runtime_state.aln (Section 7.4). Pool threads have no Alien thread context, so these leaves use no GC.
+;;; runtime_harness.c wraps each as an ampk_par_task_fn: int (void *ctx, uint32_t tid, uint32_t begin, uint32_t end).
+;;; A uint32_t argument leaves the upper register half undefined, so each leaf masks begin and end first.
+
+;; ctx is {u64 items, u64 calls, u64 total}: count calls, stop a runaway cursor and add this chunk's length.
+(def mlm_pool_huge ((ctx (ptr u64 mut)) (tid i64) (begin i64) (end i64)) -> i64
+  (let ((b i64 (bit-and begin 0xffffffff)) (e i64 (bit-and end 0xffffffff)))
+    (if (u> (atomic-xadd-u64! ctx 1 1 :relaxed) 2000) (return 1))
+    (if (or (< e b) (u> e (ptr-load-u64 ctx 2))) (return 1))
+    (let ((ignored i64 (atomic-xadd-u64! ctx 0 (- e b) :relaxed))) (return 0))))
+
+;; ctx is an optional u64 item counter.
+(def mlm_pool_noop ((ctx (ptr u64 mut)) (tid i64) (begin i64) (end i64)) -> i64
+  (if (ptr-null? ctx) (return 0))
+  (let ((ignored i64 (atomic-xadd-u64! ctx 0 (bit-and (- end begin) 0xffffffff) :relaxed))) (return 0)))
+
+;; ctx is {u32 seen[64], u32 total, u32 fail_item}: count every item once, or fail with AMPK_ERR_NONFINITE (5).
+(def mlm_pool_exact ((ctx (ptr u32 mut)) (tid i64) (begin i64) (end i64)) -> i64
+  (let ((i i64 (bit-and begin 0xffffffff)) (e i64 (bit-and end 0xffffffff)))
+    (if (or (< e i) (> e (ptr-load-u32 ctx 64)) (> e 64)) (return 1))
+    (while (< i e)
+      (if (= i (ptr-load-u32 ctx 65)) (return 5))
+      (let ((ignored i64 (atomic-xadd-u32! ctx i 1 :relaxed))) (set! i (+ i 1))))
+    (return 0)))

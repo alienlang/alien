@@ -47,7 +47,7 @@
                   nil)))))))))
 
 ;; Freestanding AArch64 vision E2E entry point (usage: vision_a64 <pkg> <tier>).
-(def main () -> i64 (!io !ffi)
+(def main () -> i64 (!io !fs !ffi)
   (let ((av (sys-argv)))
     (if (not (fx= (len av) 3))
       (progn (print-err "usage: vision_a64 <pkg> <tier>") 2)

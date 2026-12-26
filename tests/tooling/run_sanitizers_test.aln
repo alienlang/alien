@@ -110,8 +110,7 @@
 
 ;; The ml_mobile structural and plan validators with the harness that replays the container fixtures (Section 10.2).
 (def- mlm-format-srcs ((wd str)) -> (list str)
-  (append (mlm-validator-srcs wd) (list "-DAMPK_HOSTED_NO_MAIN"
-    "tests/ml_mobile/harness/format_bridge.c" "tests/ml_mobile/harness/harness_hosted.c")))
+  (append (mlm-validator-srcs wd) (list "tests/ml_mobile/harness/format_bridge.c")))
 
 ;; All harnesses that link the PLAN caller need its hidden Typed Alien-S geometry object.
 (def- mlm-validator-srcs ((wd str)) -> (list str)
@@ -130,9 +129,9 @@
           "ext/ml_mobile/ampk_tok.c" "ext/ml_mobile/ampk_pool.c" "ext/ml_mobile/ampk_open.c" "ext/ml_mobile/ampk_ffi.c"
           "ext/ml_mobile/ampk_metal_meta.c" "ext/ml_mobile/ampk_whisper.c")))
 
-;; The ml_mobile rt_runtime_state C sources (includes minimal C11 _Atomic pool-audit callback bridge).
+;; The ml_mobile rt_runtime_state C sources (includes the pool-audit callback table and its Typed Alien-S leaves).
 (def- mlm-rt-state-srcs ((wd str)) -> (list str)
-  (append (mlm-rt-common-srcs wd) (list "tests/ml_mobile/runtime_harness.c")))
+  (append (mlm-rt-common-srcs wd) (list "tests/ml_mobile/runtime_harness.c" (sh/path-join wd "mlm_rt_pool_callbacks.o"))))
 
 ;; The ml_mobile speech runtime units and Wave 5 speech harness (Section 10.2).
 (def- mlm-speech-srcs ((wd str)) -> (list str)
@@ -144,8 +143,7 @@
 
 ;; The ml_mobile tokenizer bridge sources (Section 7.8 & Section 10.2).
 (def- mlm-tok-srcs ((wd str)) -> (list str)
-  (list "-DAMPK_HOSTED_NO_MAIN" "ext/ml_mobile/ampk_tok.c" "tests/ml_mobile/harness/tok_bridge.c"
-        "tests/ml_mobile/harness/harness_hosted.c" (sh/path-join wd "mlm_ampk_view_s.o")
+  (list "ext/ml_mobile/ampk_tok.c" "tests/ml_mobile/harness/tok_bridge.c" (sh/path-join wd "mlm_ampk_view_s.o")
         (sh/path-join wd "mlm_tok_native.o")))
 
 ;; Resolve the Alien --target triple for the current host OS and architecture.
@@ -217,13 +215,13 @@
 (def- mlm-rt-rows () -> (list (list any))
   (list (list "runtime/rt_ffi_e2e" (list "--strict-types") "ffi,io")
         (list "runtime/rt_kernel_unit" (list "--strict-types") "ffi,io,fs-ro")
-        (list "runtime/rt_runtime_alien" (list "--strict-types") "ffi,io,fs-ro,actors")
+        (list "runtime/rt_runtime_alien" (list "--strict-types") "ffi,io,fs,actors")
         (list "runtime/rt_runtime_state" (list "--strict-types") "ffi,io,fs")
         (list "harness/rt_fenv_test" (list "-Os" "--strict-types" "--verify-ir") "ffi,io")
-        (list "harness/rt_format_harness" (list "-O2" "--strict-types" "--verify-ir") "ffi,io")
-        (list "harness/rt_tok_harness" (list "-O2" "--strict-types" "--verify-ir") "ffi,io")
-        (list "runtime/rt_vision_e2e" (list "-O2" "--strict-types") "ffi,io")
-        (list "runtime/rt_speech_e2e" (list "-O2" "--strict-types") "ffi,io")))
+        (list "harness/rt_format_harness" (list "-O2" "--strict-types" "--verify-ir") "ffi,io,fs")
+        (list "harness/rt_tok_harness" (list "-O2" "--strict-types" "--verify-ir") "ffi,io,fs")
+        (list "runtime/rt_vision_e2e" (list "-O2" "--strict-types") "ffi,io,fs")
+        (list "runtime/rt_speech_e2e" (list "-O2" "--strict-types") "ffi,io,fs")))
 
 ;; Compile job for one pure-Alien ml_mobile harness object mlm_<name>.o, where name is the file name of stem (shared
 ;; across sanitizer tiers).
@@ -926,7 +924,10 @@
                                                        "lib/ml_mobile_whisper_native.aln" "xa-mlm-whisper-e9-src"
                                                        "mlm_whisper_native.o")
                                (mlm-rt-specs wd (mlm-rt-rows)
-                               (append (list (mlm-fs-leaf-spec wd "ml_mobile xxh64_native.o build"
+                               (append (list (alien-s-leaf-job "ml_mobile rt_pool_callbacks.o build"
+                                               "tests/ml_mobile/runtime/rt_pool_callbacks.aln"
+                                               (sh/path-join wd "mlm_rt_pool_callbacks.o"))
+                                             (mlm-fs-leaf-spec wd "ml_mobile xxh64_native.o build"
                                                "lib/ml_mobile_xxh64_native.aln" "xa-mlm-xxh64-e11-src"
                                                "mlm_xxh64_native.o")
                                              (mlm-fs-leaf-spec wd "ml_mobile ampk_plan_s.o build"

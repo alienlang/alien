@@ -2,11 +2,9 @@
 ;;; for Pure-Alien tokenizer differential & stress harness (tests/ml_mobile/harness/rt_tok_core.aln).
 
 (import rt_tok_core :as tc)
+(import rt_io :only (x-buf-alloc x-buf-free x-read-file x-file-free))
+(import rt_out :only (x-puts))
 
-(extern-c x-puts "hx_puts" ((fd i32) (s c-str)) -> void)
-(extern-c x-read-file "hx_read_file" ((path c-str) (out-p c-ptr)) -> i64)
-(extern-c x-buf-alloc "hx_buf_alloc" ((bytes u32)) -> c-ptr)
-(extern-c x-buf-free "hx_buf_free" ((ptr c-ptr) (bytes u32)) -> void)
 (extern-c x-tokenize "ampk_tokenize"
   ((m c-ptr) (text c-ptr) (len u64) (flags u32) (out c-ptr) (cap i32) (out-n c-ptr) (err c-ptr)) -> i32)
 (extern-c x-has-ip "ampk_wb_has_interpose" () -> i32)
@@ -24,7 +22,7 @@
         (t (x-ip-arm (if (fx= op 1) 1 0)) 0)))
 
 ;; Entry: tok_harness FIXTURE_BIN.
-(def xa-cli-main () -> i64 (!io !ffi)
+(def xa-cli-main () -> i64 (!io !fs !ffi)
   (let ((argv (sys-argv)))
     (if (not (fx= (len argv) 2))
       (progn (x-puts 2 "usage: tok_harness FIXTURE_BIN\n") 2)
@@ -32,8 +30,10 @@
         (if (= box 0)
           (progn (x-puts 2 "[FAIL] tok_harness: scratch allocation failed\n") 2)
           (let* ((n (x-read-file (at argv 1) box))
-                 (p (if (fx<= n 0) 0 (ffi-read-ptr box 0))))
+                 (p (if (fx< n 0) 0 (ffi-read-ptr box 0)))
+                 (rc (if (fx<= n 0)
+                       (progn (x-puts 2 "[FAIL] cannot read fixture\n") 2)
+                       (tc/tok-harness-run x-buf-alloc x-buf-free tokenize interpose p n nil))))
+            (x-file-free p n)
             (x-buf-free box 8)
-            (if (or (fx<= n 0) (= p 0))
-              (progn (x-puts 2 "[FAIL] cannot read fixture\n") 2)
-              (tc/tok-harness-run tc/native-buf-alloc tc/native-buf-free tokenize interpose p n nil))))))))
+            rc))))))

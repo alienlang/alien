@@ -33,6 +33,7 @@
 ;; Suite inputs table audited by tools/scripts/check-test-hygiene.aln.
 (def- suite-inputs () -> (list (pair str (list str)))
   (list (cons "harness" (list "tests/ml_mobile/runtime_harness.c"))
+        (cons "pool-cb" (list "tests/ml_mobile/runtime/rt_pool_callbacks.aln"))
         (cons "interpose" (list "tests/ml_mobile/runtime/alloc_interpose.c"))
         (cons "rt-e2e" (list "tests/ml_mobile/runtime/rt_ffi_e2e.aln"))
         (cons "rt-unit" (list "tests/ml_mobile/runtime/rt_kernel_unit.aln"))
@@ -1289,7 +1290,7 @@
               (alno (cat dir "/a64_rt_aln.o"))
               (c2c (if (fx= (at c2b 0) 0)
                      (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "-Os" "--strict-types" "--verify-ir"
-                                        "--caps" "ffi,io" "--target" "aarch64-linux"
+                                        "--caps" "ffi,io,fs" "--target" "aarch64-linux"
                                         "--file" (input-of "a64-aln") "--out-obj" alno) "")
                      c2b))
               (mobj (cat dir "/a64_metal_meta_native.o"))
@@ -1312,7 +1313,10 @@
                     (car e10r))))
          (if (not (fx= (at c3 0) 0))
            (progn (print-err (cat "[FAIL] runtime AArch64 build: " (at c3 2))) 1)
-           (let* ((fg (if (car (run-expect-pass "a64 guards" (list qemu "-cpu" "max" bin "--check-guards"))) 0 1))
+           (let* ((lk (sh/exec-cmd (list qemu "-cpu" "max" bin "--leak") ""))
+                  (lk-ok (fx= (at lk 0) 99))
+                  (_ (if lk-ok nil (print-err (cat "[FAIL] a64 leak control: want exit 99, got " (str (at lk 0))))))
+                  (fg (if (and (car (run-expect-pass "a64 guards" (list qemu "-cpu" "max" bin "--check-guards"))) lk-ok) 0 1))
                   (f1 (fx+ fg
                            (fx+ (fx+ (check-e2e-sig "a64 llama scalar" (list qemu "-cpu" "max" bin llama-p "scalar")
                                ref-a)
@@ -1508,15 +1512,15 @@
          (op-ok (fx= (at op-r 0) 0))
          (_op-e (if op-ok nil (print-err (cat "[FAIL] open_native_{fits,proc}.o build: " (at op-r 2)))))
          (aobj (if (or (equal cl "") (equal tgt "") (not op-ok)) ""
-                 (compile-alien-obj "rt_runtime_alien" "ffi,io,fs-ro,actors" (input-of "rt-al") (cat dir
+                 (compile-alien-obj "rt_runtime_alien" "ffi,io,fs,actors" (input-of "rt-al") (cat dir
                      "/rt_runtime_alien.o") tgt)))
          (sobj (if (or (equal cl "") (equal tgt "") (not op-ok)) ""
                  (compile-alien-obj "rt_runtime_state" "ffi,io,fs" (input-of "rt-st") (cat dir
                      "/rt_runtime_state.o") tgt)))
          (hobj (if (or (not is-linux) (equal cl "") (equal tgt "") (not op-ok)) ""
-                 (compile-alien-obj "rt_hot_alloc" "ffi,io,fs-ro" (input-of "rt-hot") (cat dir "/rt_hot_alloc.o")
+                 (compile-alien-obj "rt_hot_alloc" "ffi,io,fs" (input-of "rt-hot") (cat dir "/rt_hot_alloc.o")
                      tgt)))
-         (pa-srcs (inputs-of "harness"))
+         (pa-srcs (if (equal sobj "") nil (list (input-of "harness") (tc/leaf-obj (input-of "pool-cb") tgt dir nil))))
          (ba-cl (if (equal aobj "") (cons nil "") (build-alien-rt-harness cl "-O2" nil nil nil aobj dir
              "clang_o2")))
          (ba-ub (if (equal aobj "") (cons nil "") (build-alien-rt-harness cl "-O2" ub-extra nil nil aobj dir

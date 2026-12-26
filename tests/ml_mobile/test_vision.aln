@@ -784,7 +784,7 @@
              (r0 (tc/build-open-native-pair (input-of "open-native") (input-of "metal-native") tgt dir))
              (r (if (fx= (at r0 0) 0)
                   (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "-O2" "--strict-types" "--verify-ir"
-                                     "--caps" "ffi,io" "--target" tgt
+                                     "--caps" "ffi,io,fs" "--target" tgt
                                      "--file" (input-of "rt-vis") "--out-obj" obj) "")
                   r0)))
         (if (fx= (at r 0) 0)
@@ -1152,7 +1152,7 @@
                 (alno (cat dir "/a64_vis_aln.o"))
                 (c2b (if (fx= (at c2 0) 0)
                        (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "-Os" "--strict-types" "--verify-ir"
-                                          "--caps" "ffi,io" "--target" "aarch64-linux"
+                                          "--caps" "ffi,io,fs" "--target" "aarch64-linux"
                                           "--file" (input-of "a64-aln") "--out-obj" alno) "")
                        c2))
                 (srcs (list "ext/ml_mobile/ampk_tier_scalar.c" "ext/ml_mobile/ampk_tier_neon.c"

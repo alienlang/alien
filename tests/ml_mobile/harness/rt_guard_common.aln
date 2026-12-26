@@ -3,6 +3,8 @@
 
 (module rt_guard_common
   (import ml.bin_codec :as bc)
+  (import rt_io :only (x-guarded x-guarded-lead x-guarded-free x-buf-alloc x-buf-free))
+  (import rt_out :only (x-puts))
   (export
     c-guarded c-guarded-lead c-guarded-free free-guarded free-ptr-table free-ptr-table-skew c-buf-alloc c-buf-free
     c-find-tier c-scalar-tier c-tier-name c-tier-valid c-has-op c-f32-to-f16 c-canary
@@ -12,14 +14,8 @@
     fail-at val-f32 fill-val-f32 fill-bytes-pat fill-bytes-lin fill-u32
     chk-u32-zero-refill eq-u32-span copy-ptrs f64-to-f16-bits)
 
-  ;; Guard-page/scratch allocators, canonical &ampk_tier_scalar, and I/O (ABI constants pinned in harness_io.h).
-  (extern-c x-guarded "hx_guarded" ((n u64)) -> c-ptr)
-  (extern-c x-guarded-lead "hx_guarded_lead" ((n u64)) -> c-ptr)
-  (extern-c x-guarded-free "hx_guarded_free" ((p c-ptr) (n u64) (lead i32)) -> void)
-  (extern-c x-buf-alloc "hx_buf_alloc" ((bytes u32)) -> c-ptr)
-  (extern-c x-buf-free "hx_buf_free" ((p c-ptr) (bytes u32)) -> void)
-  (extern-c x-puts "hx_puts" ((fd i32) (s c-str)) -> void)
-  (extern-c x-scalar-tier "hx_scalar_tier" () -> c-ptr)
+  ;; Canonical &ampk_tier_scalar from dispatch_bridge.c (ABI constants pinned in harness_io.h).
+  (extern-c x-scalar-tier "dt_scalar_tier" () -> c-ptr)
   ;; Direct AMPK tier lookup (ext/ml_mobile/ampk_kernels.h).
   (extern-c x-find-tier "ampk_find_tier" ((name c-str)) -> c-ptr)
 
@@ -48,7 +44,7 @@
           (progn (x-guarded-free p (fx+ base (fxand (fx+ i 1) 1)) 0) (ffi-write-ptr ap (fx* i 8) 0))
           nil)
         (free-ptr-table-skew ap (fx+ i 1) m base))))
-  ;; Allocate n zeroed scratch bytes via hx_buf_alloc.
+  ;; Allocate n zeroed scratch bytes via rt_io.aln.
   (def c-buf-alloc ((n i64)) -> int !ffi (x-buf-alloc n))
   ;; Release a scratch buffer acquired via c-buf-alloc (no-op for NULL).
   (def c-buf-free ((p int) (n i64)) -> i64 !ffi (if (not (= p 0)) (x-buf-free p n) nil) 0)

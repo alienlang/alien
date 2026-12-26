@@ -1,0 +1,26 @@
+;;; tests/ml_mobile/harness/rt_short_write.aln -- Typed Alien-S stand-in for write(2) in rt_out_test.aln. It takes at
+;;; most 1000 bytes per call and 8192 in all, then reports no progress. Single-threaded.
+
+(static-buf taken 8192)
+(static-i64 total 0)
+(static-i64 widest 0)
+
+;; ssize_t write(int, const void *, size_t).
+(def write ((fd i64) (p (ptr u8)) (n i64)) -> i64
+  (let ((k i64 (- 8192 (static-get total))) (i i64 0))
+    (if (> n (static-get widest)) (static-set! widest n))
+    (if (> k 1000) (set! k 1000))
+    (if (> k n) (set! k n))
+    (while (< i k)
+      (put! taken (+ (static-get total) i) (ptr-load-u8 p i))
+      (set! i (+ i 1)))
+    (static-set! total (+ (static-get total) k))
+    (return k)))
+
+;; Byte i taken so far, or the byte count for -1, the longest request for -2 and a reset for -3.
+(def short_write_state ((i i64)) -> i64
+  (if (= i -1) (return (static-get total)))
+  (if (= i -2) (return (static-get widest)))
+  (if (= i -3) (static-set! total 0))
+  (if (or (< i 0) (>= i 8192)) (return 0))
+  (return (at taken i)))

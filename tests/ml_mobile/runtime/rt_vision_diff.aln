@@ -512,7 +512,7 @@
               nil)))))))
 
   ;; Execute vision diff-ops vector file at path; returns 0 on bit-exact pass, 1 on failure.
-  (def cmd-diff-ops ((path str)) -> i64 (!io !ffi)
+  (def cmd-diff-ops ((path str)) -> i64 (!io !fs !ffi)
     (let* ((rd (md/slurp-seekable-fd path))
            (buf (car rd))
            (blen (cdr rd)))

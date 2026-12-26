@@ -3,11 +3,7 @@
 ;;; Links audited w7_lib_*.o (--lib), the AMPK tiers, ampk_fenv.c, and minimal w7_bridge.c across
 ;;; hosted x86-64 (clang/gcc) and freestanding zero-libc AArch64 (qemu-aarch64).
 
-(extern-c x-guarded "hx_guarded" ((n u64)) -> c-ptr)
-(extern-c x-guarded-free "hx_guarded_free" ((p c-ptr) (n u64) (lead i32)) -> void)
-(extern-c x-buf-alloc "hx_buf_alloc" ((bytes u32)) -> c-ptr)
-(extern-c x-buf-free "hx_buf_free" ((p c-ptr) (bytes u32)) -> void)
-(extern-c x-read-file "hx_read_file" ((path c-str) (out8 c-ptr)) -> i64)
+(import rt_io :only (x-guarded x-guarded-free x-buf-alloc x-buf-free x-read-file x-file-free))
 (extern-c x-lib-ctrl "w7b_lib_ctrl" ((op i32)) -> i32)
 (extern-c x-find-tier "ampk_find_tier" ((name c-str)) -> c-ptr)
 (extern-c x-max-nb-i32 "alien_q8_0_max_nb_i32" () -> i64)
@@ -402,11 +398,11 @@
 
 ;; Run the Wave 7 benchmarks and verify bit-exact parity against the tier and bench_want oracle.
 (def- run-benchmarks ((tr int) (bench-bin str) (emulated bool) (bench-want-ok bool) (bench-want int)
-                      (w-buf int) (a-buf int) (out-c int) (out-res int) (out-a int) (out-nc int)) -> i64 (!io !ffi)
+                      (w-buf int) (a-buf int) (out-c int) (out-res int) (out-a int) (out-nc int)) -> i64 (!io !fs !ffi)
   (let* ((p8 (x-buf-alloc 8)) (s8 (x-buf-alloc 8)) (zbuf (x-buf-alloc 16))
          (bufs-ok (and (not (= p8 0)) (not (= s8 0)) (not (= zbuf 0))))
          (nbytes (if bufs-ok (x-read-file bench-bin p8) -1))
-         (braw (if bufs-ok (ffi-read-ptr p8 0) 0))
+         (braw (if (fx< nbytes 0) 0 (ffi-read-ptr p8 0)))
          (wbytes 139264) (abytes 2304)
          (rc
            (if (or (= braw 0) (not (fx= nbytes (fx+ wbytes abytes))))
@@ -460,6 +456,7 @@
                                  (fx= (chk-u32-arr "bench_a" out-a out-c 0 64) 0)
                                  (fx= (chk-u32-arr "bench_nc" out-nc out-c 0 64) 0))))
                (if all-ok 0 (progn (print-err "[FAIL] benchmark output diverged from tier/Alien reference") 1))))))
+    (x-file-free braw nbytes)
     (if (not (= zbuf 0)) (x-buf-free zbuf 16) nil)
     (if (not (= s8 0)) (x-buf-free s8 8) nil)
     (if (not (= p8 0)) (x-buf-free p8 8) nil)
@@ -580,7 +577,7 @@
   0)
 
 ;; Entrypoint: parse CLI flags, run W7P1 parity + hostile fenv + benchmarks, and print exact PASS/FAIL.
-(def xa-cli-main () -> i64 (!io !ffi)
+(def xa-cli-main () -> i64 (!io !fs !ffi)
   (let* ((argv (sys-argv))
          (cli (parse-cli (if (pairp argv) (cdr argv) nil) (make-W7Cli "scalar" "" "" nil nil nil nil))))
     (if (W7Cli-bad cli)
@@ -596,10 +593,10 @@
             (if (= p8 0)
               (progn (print-err "[FAIL] w7_harness: scratch allocation failed") 2)
               (let* ((pack-len (x-read-file (W7Cli-pack cli) p8))
-                     (pack-raw (if (fx<= pack-len 0) 0 (ffi-read-ptr p8 0))))
+                     (pack-raw (if (fx< pack-len 0) 0 (ffi-read-ptr p8 0))))
                 (x-buf-free p8 8)
-                (if (or (fx<= pack-len 0) (= pack-raw 0))
-                  (progn (print-err "[FAIL] w7_pack: could not read W7P1 file") 1)
+                (if (fx<= pack-len 0)
+                  (progn (x-file-free pack-raw pack-len) (print-err "[FAIL] w7_pack: could not read W7P1 file") 1)
                   (let* ((want-row (x-buf-alloc 256)) (bench-want (x-buf-alloc 256)) (regs32 (x-buf-alloc (fe/bytes)))
                          (scr-ok (all-nonnull? (list want-row bench-want regs32)))
                          (w-buf (if scr-ok (x-guarded (k-w-cap)) 0))
@@ -639,4 +636,5 @@
                                                                " canonical DQ8 vectors) vs AMPK " tn htag)))
                                     0)))))))
                     (release-w7-bufs w-buf a-buf out-c out-res out-a out-nc want-row bench-want regs32)
+                    (x-file-free pack-raw pack-len)
                     rc))))))))))

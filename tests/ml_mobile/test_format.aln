@@ -28,8 +28,7 @@
 ;; The test files this suite executes, by group. The manifest audit (tools/scripts/check-test-hygiene.aln)
 ;; reads only this table, and the builds below take every tests/ml_mobile path from it through inputs-of.
 (def- suite-inputs () -> (list (pair str (list str)))
-  (list (cons "format-hosted" (list "tests/ml_mobile/harness/format_bridge.c" "tests/ml_mobile/harness/harness_hosted.c"
-                                    "tests/ml_mobile/harness/rt_format_harness.aln"))
+  (list (cons "format-hosted" (list "tests/ml_mobile/harness/format_bridge.c" "tests/ml_mobile/harness/rt_format_harness.aln"))
         (cons "mem" (list "tests/ml_mobile/harness/rt_freestanding_mem.aln"))
         (cons "io" (list "tests/ml_mobile/harness/rt_nolibc.aln"))
         (cons "format-nolibc" (list "tests/ml_mobile/harness/format_bridge.c" "tests/ml_mobile/harness/nolibc_start.c"
@@ -517,6 +516,15 @@
 
 ;;; ---- Guard canaries and mutation self-check ----
 
+;; A missing file and a directory must each be refused with exit 2 and the harness's own message.
+(def- run-unreadable ((label str) (dir str) (argv (list str))) -> i64 (!io !exec)
+  (let* ((r1 (sh/exec-cmd (append argv (list (cat dir "/no-such-fixture"))) ""))
+         (r2 (sh/exec-cmd (append argv (list dir)) ""))
+         (want "[FAIL] cannot read the fixture file"))
+    (if (and (fx= (at r1 0) 2) (s/contains (at r1 2) want) (fx= (at r2 0) 2) (s/contains (at r2 2) want))
+      (progn (print (cat "[PASS] format unreadable input " label ": missing file and directory refused")) 0)
+      (progn (print-err (cat "[FAIL] format unreadable input " label ": rc=" (str (at r1 0)) "," (str (at r2 0)))) 1))))
+
 ;; The guard canaries: leading and trailing guard pages must fault natively and on AArch64 under qemu.
 (def- run-canaries ((dir str)) -> i64 (!io !fs-ro !exec)
   (let ((cl (sh/sys-which "clang")) (lld (tc/find-lld)) (qemu (sh/find-qemu-aarch64)))
@@ -524,14 +532,16 @@
       (tc/skip "format guard canaries: clang not found")
       (let* ((bin (cat dir "/format-canary")) (c (fx/build-hosted cl (list "-O2") (fx/validator-srcs) (inputs-of "format-hosted") bin))
              (a64 (cat dir "/format-a64"))
-             (native (if (fx= (at c 0) 0) (fx+ (tc/canary-run "format" "native lead" dir (list bin "--canary" "lead"))
-                                               (tc/canary-run "format" "native trail" dir (list bin "--canary" "trail")))
+             (native (if (fx= (at c 0) 0) (+ (tc/canary-run "format" "native lead" dir (list bin "--canary" "lead"))
+                                               (tc/canary-run "format" "native trail" dir (list bin "--canary" "trail"))
+                                               (run-unreadable "native" dir (list bin)))
                        (progn (print-err (cat "[FAIL] format guard canaries build: " (at c 2))) 1))))
         (fx+ native
              (if (or (null lld) (null qemu) (not (sh/file-p a64)))
                (tc/skip "format guard canaries AArch64: ld.lld, qemu-aarch64 or the AArch64 harness missing")
-               (fx+ (tc/canary-run "format" "aarch64 lead" dir (list qemu "-cpu" "max" a64 "--canary" "lead"))
-                    (tc/canary-run "format" "aarch64 trail" dir (list qemu "-cpu" "max" a64 "--canary" "trail")))))))))
+               (+ (tc/canary-run "format" "aarch64 lead" dir (list qemu "-cpu" "max" a64 "--canary" "lead"))
+                    (tc/canary-run "format" "aarch64 trail" dir (list qemu "-cpu" "max" a64 "--canary" "trail"))
+                    (run-unreadable "aarch64" dir (list qemu "-cpu" "max" a64)))))))))
 
 ;; Source mutations of ext/ml_mobile/ampk_validate.c.
 (def- mutations () -> (list (pair str str))

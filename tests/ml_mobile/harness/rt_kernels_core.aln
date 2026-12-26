@@ -3,14 +3,9 @@
 ;;; tags across hosted x86-64, freestanding AArch64, and Wasm32 via tests/ml_mobile/harness/kernels_bridge.c.
 
 (module rt_kernels_core
-  (export kh-harness-run native-buf-alloc native-buf-free native-guarded-alloc native-guarded-free)
+  (export kh-harness-run)
+  (import rt_out :only (x-puts))
 
-  (extern-c x-puts "hx_puts" ((fd i32) (s c-str)) -> void)
-  ;; Fixed-width guard ABI on every target; Wasm passes its own scratch allocator instead.
-  (extern-c x-guarded "hx_guarded" ((bytes u64)) -> c-ptr)
-  (extern-c x-guarded-free "hx_guarded_free" ((ptr c-ptr) (bytes u64) (lead i32)) -> void)
-  (extern-c x-buf-alloc "hx_buf_alloc" ((bytes u32)) -> c-ptr)
-  (extern-c x-buf-free "hx_buf_free" ((ptr c-ptr) (bytes u32)) -> void)
   (extern-c x-find-tier "ampk_find_tier" ((name c-str)) -> c-ptr)
   (import rt_tier_calls :only (x-quant x-dot1 x-dot-l3 x-dot-l1 x-dot-mt))
   (import rt_fenv_bracket :as fe)
@@ -467,18 +462,6 @@
     (if (not (= yb 0)) (funcall in-free-fn yb 262144) 0)
     (if (not (= xb 0)) (funcall in-free-fn xb 262144) 0)
     0)
-
-  ;; Allocate one zeroed buffer via native hx_buf_alloc (calloc on hosted, mmap on AArch64).
-  (def native-buf-alloc ((n i64)) -> int !ffi (x-buf-alloc n))
-
-  ;; Release one buffer via native hx_buf_free (no-op for NULL).
-  (def native-buf-free ((p int) (n i64)) -> i64 !ffi (if (not (= p 0)) (x-buf-free p n) nil) 0)
-
-  ;; Allocate one trailing-guarded input buffer via native hx_guarded.
-  (def native-guarded-alloc ((n i64)) -> int !ffi (x-guarded n))
-
-  ;; Release one trailing-guarded input buffer via native hx_guarded_free (no-op for NULL).
-  (def native-guarded-free ((p int) (n i64)) -> i64 !ffi (if (not (= p 0)) (x-guarded-free p n 0) nil) 0)
 
   ;; Release all 10 individually allocated C-facing scratch buffers in reverse acquisition order.
   (def- release-scratch ((free-fn (fn (int i64) i64 !ffi)) (aux0 int) (aux1 int) (out-f int) (wq3 int) (wh3 int)

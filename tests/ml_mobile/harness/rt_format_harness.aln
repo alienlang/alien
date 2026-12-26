@@ -2,24 +2,105 @@
 ;;; for Pure-Alien format & plan validator harness (tests/ml_mobile/harness/rt_format_core.aln).
 
 (import rt_format_core :as fc)
+(import rt_io :only (x-guarded x-guarded-lead x-guarded-free x-buf-alloc x-buf-free x-read-file x-file-free))
+(import rt_out :only (x-puts))
 
-(extern-c x-alloc-untyped "hx_alloc_untyped" ((bytes u64)) -> c-ptr)
 (extern-c x-plan-full "ampk_validate_plan_full"
   ((plan c-ptr) (pllen u64) (mem c-ptr) (mlen u64) (ten c-ptr) (tlen u64) (pi c-ptr) (work c-ptr) (r1-ws u64)
    (diag c-ptr)) -> i32)
-
-;; Native staging storage: only the 4 MiB workspace (slot 6) is not a guarded or CLI buffer.
-(def- slot-alloc ((slot i64) (bytes i64)) -> int !ffi (if (fx= slot 6) (x-alloc-untyped bytes) 0))
 
 ;; LP64 ampk_validate_plan_full: size_t is u64.
 (def- plan-full ((plan int) (pllen i64) (mem int) (mlen i64) (ten int) (tlen i64) (pi int) (work int)
                  (r1-ws i64) (diag int)) -> i64 !ffi
   (x-plan-full plan pllen mem mlen ten tlen pi work r1-ws diag))
 
+;; One guarded span: address, bytes, and 0 for a trailing or 1 for a leading guard page.
+(struct Span (p int) (n i64) (lead i64))
+
+;; Release every span, newest first.
+(def- release-spans ((gs (list Span))) -> i64 !ffi
+  (if (null gs) 0
+    (progn (x-guarded-free (Span-p (car gs)) (Span-n (car gs)) (Span-lead (car gs))) (release-spans (cdr gs)))))
+
+;; Acquire each (bytes . lead) span in order, newest first in acc; release them all and return nil on failure.
+(def- guard-spans ((specs (list (pair i64 i64))) (acc (list Span))) -> (list Span) !ffi
+  (if (null specs)
+    acc
+    (let* ((n (car (car specs))) (lead (cdr (car specs))) (p (if (fx= lead 0) (x-guarded n) (x-guarded-lead n))))
+      (if (= p 0)
+        (progn (release-spans acc) nil)
+        (guard-spans (cdr specs) (cons (make-Span p n lead) acc))))))
+
+;; Trailing then leading placement of each section, then the workspace.
+(def- section-specs () -> (list (pair i64 i64))
+  (list (cons (fc/k-prefix-cap) 0) (cons (fc/k-prefix-cap) 1) (cons (fc/k-tensors-cap) 0) (cons (fc/k-tensors-cap) 1)
+        (cons (fc/k-plan-cap) 0) (cons (fc/k-plan-cap) 1) (cons (fc/k-memplan-cap) 0) (cons (fc/k-memplan-cap) 1)
+        (cons (fc/k-work-cap) 0)))
+
+;; The address of the i-th acquired span; gs holds the newest first.
+(def- span-at ((gs (list Span)) (i i64)) -> int (Span-p (nth (fx- (fx- (len gs) 1) i) gs)))
+
+;; Placeholder allocator: the native workspace is mapped up front.
+(def- no-alloc ((n i64)) -> int !ffi (if (fx< n 0) 0 0))
+
+;; Replay flen fixture bytes at raw from a trailing-guarded copy. scr holds the ampk_prefix_info pair and the
+;; ampk_diag pair, each its own calloc block; exp and elen are the expected verdicts when has-exp.
+(def- replay ((raw int) (flen i64) (has-exp bool) (exp int) (elen i64) (scr (list int))) -> i64 !ffi
+  (let ((gs (guard-spans (cons (cons flen 0) (section-specs)) nil)))
+    (if (null gs)
+      (progn (x-puts 2 "[FAIL] format harness: guard pages unavailable\n") 2)
+      (let* ((g (lambda ((i i64)) -> int (span-at gs i))) (fix (g 0))
+             (st (fc/make-FhState t (g 1) (g 2) (g 3) (g 4) (g 5) (g 6) (g 7) (g 8)
+                                  (nth 0 scr) (nth 1 scr) (nth 2 scr) (nth 3 scr) (g 9)))
+             (_ (if (fx> flen 0) (ffi-memcpy fix raw flen) 0))
+             (rc (car (fc/replay-loop no-alloc plan-full st (g 9) fix flen 0 0 has-exp exp elen 0))))
+        (release-spans gs)
+        rc))))
+
+;; Read the fixtures and the optional expected verdicts, then replay them.
+(def- run-files ((fixtures str) (expected (? str)) (box int) (scr (list int))) -> i64 (!io !fs !ffi)
+  (let* ((flen (x-read-file fixtures box)) (raw (if (fx< flen 0) 0 (ffi-read-ptr box 0)))
+         (elen (if (or (fx< flen 0) (null expected)) 0 (x-read-file expected box)))
+         (exp (if (or (fx< flen 0) (null expected) (fx< elen 0)) 0 (ffi-read-ptr box 0)))
+         (rc (cond
+               ((fx< flen 0) (x-puts 2 "[FAIL] cannot read the fixture file\n") 2)
+               ((fx< elen 0) (x-puts 2 "[FAIL] cannot read the expected verdicts\n") 2)
+               (t (replay raw flen (not (null expected)) exp elen scr)))))
+    (x-file-free exp elen)
+    (x-file-free raw flen)
+    rc))
+
+;; Allocate the scratch blocks, run, and release them so Memcheck sees no leak.
+(def- run-cli ((fixtures str) (expected (? str))) -> i64 (!io !fs !ffi)
+  (let* ((pi (fc/k-pi-size)) (d (fc/k-diag-size)) (box (x-buf-alloc 8))
+         (scr (list (x-buf-alloc pi) (x-buf-alloc pi) (x-buf-alloc d) (x-buf-alloc d)))
+         (ok (not (or (= box 0) (= (nth 0 scr) 0) (= (nth 1 scr) 0) (= (nth 2 scr) 0) (= (nth 3 scr) 0))))
+         (rc (if ok (run-files fixtures expected box scr) 2)))
+    (if ok 0 (x-puts 2 "[FAIL] format harness: scratch allocation failed\n"))
+    (x-buf-free (nth 3 scr) d) (x-buf-free (nth 2 scr) d) (x-buf-free (nth 1 scr) pi) (x-buf-free (nth 0 scr) pi)
+    (x-buf-free box 8)
+    rc))
+
+;; Read one byte past a deliberate leading (lead 1) or trailing (lead 0) guard: SIGSEGV unless the guard is missing.
+;; Printing the byte keeps the optimizer from dropping the read.
+(def- run-canary ((lead i64)) -> i64 !ffi
+  (let ((gs (guard-spans (list (cons 64 lead)) nil)))
+    (if (null gs)
+      (progn (x-puts 2 "[FAIL] format harness canary: no guard page\n") 2)
+      (let ((x (ffi-read-u8 (ffi-ptr-add (span-at gs 0) (if (fx= lead 0) 64 -1)) 0)))
+        (release-spans gs)
+        (x-puts 2 (cat "[FAIL] format harness canary: the guard page did not fault, it read " (str x) "\n"))
+        1))))
+
 ;; Entry: format_harness FIXTURES [EXPECTED] | format_harness --canary lead|trail.
-(def xa-cli-main () -> i64 (!io !ffi)
-  (let* ((argv (sys-argv))
-         (argc (len argv))
-         (a1 (if (fx>= argc 2) (at argv 1) ""))
-         (a2 (if (fx>= argc 3) (at argv 2) "")))
-    (fc/format-run-cli slot-alloc plan-full argc a1 a2)))
+(def xa-cli-main () -> i64 (!io !fs !ffi)
+  (let* ((argv (sys-argv)) (argc (len argv)))
+    (cond
+      ((and (fx= argc 3) (equal (at argv 1) "--canary"))
+       (cond
+         ((equal (at argv 2) "lead") (run-canary 1))
+         ((equal (at argv 2) "trail") (run-canary 0))
+         (t (x-puts 2 "usage: format_harness --canary lead|trail\n") 2)))
+      ((or (fx< argc 2) (fx> argc 3))
+       (x-puts 2 "usage: format_harness FIXTURES [EXPECTED] | format_harness --canary lead|trail\n") 2)
+      (t (run-cli (at argv 1) (if (fx= argc 3) (at argv 2) nil))))))

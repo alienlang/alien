@@ -192,7 +192,7 @@
                (r0 (tc/build-open-native-pair open-aln metal-aln tgt dir))
                (r (if (fx= (at r0 0) 0)
                     (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "-O2" "--strict-types" "--verify-ir"
-                                       "--caps" "ffi,io" "--target" tgt
+                                       "--caps" "ffi,io,fs" "--target" tgt
                                        "--file" rt-sp "--out-obj" obj) "")
                     r0)))
           (if (fx= (at r 0) 0)

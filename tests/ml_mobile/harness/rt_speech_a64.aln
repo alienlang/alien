@@ -276,7 +276,7 @@
     rc))
 
 ;; Freestanding AArch64 speech E2E entry point (usage: speech_a64 <whisper|vad> <pkg> <tier> | --check-fpcr).
-(def main () -> i64 (!io !ffi)
+(def main () -> i64 (!io !fs !ffi)
   (let ((av (sys-argv)))
     (cond
       ((and (fx= (len av) 2) (equal (a/nth-str av 1) "--check-fpcr")) (run-check-fpcr))

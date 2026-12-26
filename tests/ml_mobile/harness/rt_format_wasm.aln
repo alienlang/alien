@@ -2,9 +2,9 @@
 ;;; format & plan validator harness (tests/ml_mobile/harness/rt_format_core.aln).
 
 (import rt_format_core :as fc)
+(import rt_out :only (x-puts))
 (import rt_wasm_alloc :as wa)
 
-(extern-c x-puts "hx_puts" ((fd i32) (s c-str)) -> void)
 (extern-c x-wasm-buf "hx_wasm_buffer" () -> c-ptr)
 (extern-c x-arena "fh_wasm_arena" () -> c-ptr)
 (extern-c x-plan-full "ampk_validate_plan_full"

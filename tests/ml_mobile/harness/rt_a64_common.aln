@@ -9,12 +9,7 @@
     c-xxh-init c-xxh-update c-xxh-final c-prefill c-decode c-reset c-append
     c-logits-hash c-kv-hash hash-buf-hex
     lcg32 hex8 hex64-buf eq-u64-buf eq-u32-span nth-str)
-
-  ;; Guarded and scratch allocators from tests/ml_mobile/harness/nolibc_start.c.
-  (extern-c x-guarded "hx_guarded" ((n u64)) -> c-ptr)
-  (extern-c x-guarded-free "hx_guarded_free" ((ptr c-ptr) (bytes u64) (lead i32)) -> void)
-  (extern-c x-buf-alloc "hx_buf_alloc" ((bytes u32)) -> c-ptr)
-  (extern-c x-buf-free "hx_buf_free" ((ptr c-ptr) (bytes u32)) -> void)
+  (import rt_io :only (x-guarded x-guarded-free x-buf-alloc x-buf-free x-read-file x-file-free))
 
   ;; Direct AMPK C API declarations (ext/ml_mobile/ampk.h, ampk_kernels.h, ampk_rt_internal.h).
   (extern-c x-find-tier "ampk_find_tier" ((name c-str)) -> c-ptr)
@@ -28,9 +23,6 @@
   (extern-c x-append "ampk_append" ((m c-ptr) (tok i32) (err c-ptr)) -> i32)
   (extern-c x-logits "ampk_logits" ((m c-ptr) (out-v c-ptr)) -> c-ptr)
 
-  ;; Package reading and the untyped model mapping from tests/ml_mobile/harness/nolibc_start.c.
-  (extern-c x-read-file "hx_read_file" ((path c-str) (out c-ptr)) -> i64)
-  (extern-c x-alloc-untyped "hx_alloc_untyped" ((bytes u64)) -> c-ptr)
 
   ;; Loader steps shared with ampk_open.c. The two a64_* entries forward to static functions in ampk_meta_tail.h.
   (extern-c x-validate-prefix "ampk_validate_prefix"
@@ -56,7 +48,7 @@
   ;; Release every (ptr . bytes) trailing-guard entry in ps (no-op for NULL pointers).
   (def c-free-guarded ((ps (list (pair int i64)))) -> i64 !ffi
     (if (null ps) 0 (progn (c-guarded-free (car (car ps)) (cdr (car ps))) (c-free-guarded (cdr ps)))))
-  ;; Allocate n zeroed scratch bytes via hx_buf_alloc.
+  ;; Allocate n zeroed scratch bytes via rt_io.aln.
   (def c-buf-alloc ((n i64)) -> int !ffi (x-buf-alloc n))
   ;; Release a scratch buffer acquired via c-buf-alloc (no-op for NULL).
   (def c-buf-free ((p int) (n i64)) -> i64 !ffi (if (not (= p 0)) (x-buf-free p n) nil) 0)
@@ -209,7 +201,7 @@
   ;; Give own a fresh mapping and return its first 64 KiB boundary, or 0 with the old mapping still live. New
   ;; anonymous storage has no declared type (C11 6.5p6), so the validators may store any C object in it.
   (def- slab-remap ((own int)) -> int !ffi
-    (let ((map (x-alloc-untyped (+ (ffi-read-u64 own 8) 65536))))
+    (let ((map (x-guarded (+ (ffi-read-u64 own 8) 65536))))
       (if (= map 0)
         0
         (progn
@@ -281,14 +273,13 @@
            (fx= (x-loaded-sections m r1 end err) 0)
            (fx= (x-init-roles m err) 0))))
 
-  ;; Open path using the zeroed 976-byte scratch sc: ampk_prefix_info @0, ampk_layout @576, ampk_open_opts @872,
-  ;; ampk_diag @936, ampk_err @952 and the package pointer @968. R0 is sizeof(ampk_model) rounded up to 64.
-  (def- open-with ((path str) (tr int) (own int) (sc int)) -> int !ffi
-    (let* ((lay (ffi-ptr-add sc 576)) (opts (ffi-ptr-add sc 872)) (err (ffi-ptr-add sc 952))
-           (n (x-read-file path (ffi-ptr-add sc 968)))
-           (pkg (ffi-read-ptr sc 968)))
+  ;; Open the n-byte package pkg using the zeroed 976-byte scratch sc: ampk_prefix_info @0, ampk_layout @576,
+  ;; ampk_open_opts @872, ampk_diag @936, ampk_err @952. The model keeps no pointer into pkg.
+  ;; R0 is sizeof(ampk_model) rounded up to 64.
+  (def- open-with ((pkg int) (n i64) (tr int) (own int) (sc int)) -> int !ffi
+    (let* ((lay (ffi-ptr-add sc 576)) (opts (ffi-ptr-add sc 872)) (err (ffi-ptr-add sc 952)))
       (ffi-write-i32 opts 8 1)
-      (if (or (fx< n 1152) (= pkg 0)
+      (if (or (fx< n 1152)
               (not (fx= (x-validate-prefix pkg n 0 sc (ffi-ptr-add sc 936)) 0))
               (not (fx= (x-compute-layout sc opts 3840 65536 lay 0 err) 0))
               (> (ffi-read-u64 lay 104) (ffi-read-u64 own 8)))
@@ -301,9 +292,12 @@
               (if (model-valid-p m (bind-model m pkg sc lay tr) err) m 0)))))))
 
   ;; Open and validate an AMPK package into a fresh mapping of own, replacing any earlier model; 0 on failure.
-  (def c-open-pkg ((path str) (tr int) (own int)) -> int !ffi
+  (def c-open-pkg ((path str) (tr int) (own int)) -> int (!io !fs !ffi)
     (let* ((sc (x-buf-alloc 976))
-           (m (if (or (= sc 0) (= tr 0) (= own 0)) 0 (open-with path tr own sc))))
+           (n (if (or (= sc 0) (= tr 0) (= own 0)) -1 (x-read-file path (ffi-ptr-add sc 968))))
+           (pkg (if (fx< n 0) 0 (ffi-read-ptr sc 968)))
+           (m (if (= pkg 0) 0 (open-with pkg n tr own sc))))
+      (x-file-free pkg n)
       (c-buf-free sc 976)
       m))
 
@@ -313,7 +307,7 @@
 
   ;; True iff reopening through own fails for a slab capacity that is too small and for a missing file, and each
   ;; failure keeps the live model m. The capacity is restored because it also sizes the unmap.
-  (def c-reopen-self-check ((own int) (m int) (vocab i64) (path str) (tr int)) -> bool !ffi
+  (def c-reopen-self-check ((own int) (m int) (vocab i64) (path str) (tr int)) -> bool (!io !fs !ffi)
     (let* ((map (ffi-read-ptr own 0)) (cap (ffi-read-u64 own 8))
            (_ (ffi-write-u64 own 8 4096))
            (small (c-open-pkg path tr own))

@@ -5,15 +5,6 @@
 #define HX_FILE_MAX (32u << 20)
 static char g_file[HX_FILE_MAX + 1], g_arg[256];
 extern unsigned char __heap_base, __stack_low;
-__attribute__((import_module("env"), import_name("hx_js_write"))) void hx_js_write(int, const char *, size_t);
-
-void hx_puts(int fd, const char *s) { hx_js_write(fd, s, hx_len(s)); }
-int64_t hx_read_file(const char *path, char **out) { (void)path; (void)out; return -1; }
-void *hx_guarded(uint64_t n) { (void)n; return 0; }
-void *hx_guarded_lead(uint64_t n) { (void)n; return 0; }
-void hx_guarded_free(void *p, uint64_t n, int lead) { (void)p; (void)n; (void)lead; }
-void *hx_buf_alloc(uint32_t n) { (void)n; return 0; }
-void hx_buf_free(void *p, uint32_t n) { (void)p; (void)n; }
 
 char *hx_wasm_buffer(void) { return g_file; }
 size_t hx_wasm_capacity(void) { return HX_FILE_MAX; }

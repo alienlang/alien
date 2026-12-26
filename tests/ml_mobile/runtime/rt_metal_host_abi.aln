@@ -597,8 +597,8 @@
     0)
 
   ;; Compute ampk_budget on a path via an O(1)-memory seekable FD reader (reads only the prefix).
-  (def budget-for-path ((path str) (opts int) (bi int) (err int)) -> i64 (!ffi)
-    (let ((fd (fc/fd-open path (fc/o-rdonly-nonblock))))
+  (def budget-for-path ((path str) (opts int) (bi int) (err int)) -> i64 (!fs !ffi)
+    (let ((fd (fc/open-ro path)))
       (if (fx< fd 0)
         (k-err-format)
         (let* ((sc (fc/xalloc 32))

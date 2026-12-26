@@ -26,7 +26,7 @@
         (cons "lib-entry" (list "tests/ml_mobile/w7_lib_entry.aln"))
         (cons "gaps-src" (list "tests/ml_mobile/w7_compiler_gaps.aln"))
         (cons "vec-gen" (list "tests/ml_mobile/test_kernels_bitexact.aln"))
-        (cons "hosted-srcs" (list "tests/ml_mobile/w7_bridge.c" "tests/ml_mobile/harness/harness_hosted.c"))
+        (cons "hosted-srcs" (list "tests/ml_mobile/w7_bridge.c"))
         (cons "a64-main" (list "tests/ml_mobile/w7_bridge.c"))
         (cons "harness-aln" (list "tests/ml_mobile/harness/rt_w7_harness.aln"))
         (cons "mem" (list "tests/ml_mobile/harness/rt_freestanding_mem.aln"))
@@ -361,7 +361,7 @@
 ;; Compile Pure-Alien rt_w7_harness.aln for target tgt into out; returns 0 on success.
 (def- compile-w7-aln ((tgt str) (out str)) -> i64 (!io !fs-ro !exec)
   (let ((r (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "-O2" "--strict-types" "--verify-ir"
-                              "--caps" "ffi,io" "--target" tgt "--file" (input-of "harness-aln")
+                              "--caps" "ffi,io,fs" "--target" tgt "--file" (input-of "harness-aln")
                               "--out-obj" out) "")))
     (if (fx= (at r 0) 0) 0 (progn (print-err (cat "[FAIL] w7 alien harness compile: " (at r 2))) 1))))
 
@@ -480,7 +480,7 @@
                        (cat "[PASS] w7 aarch64 qemu parity+bench: bit-exact ULP=0 (2919 checks x 3"
                             " tiers + 8 corrupt-pack canaries) vs scalar, neon (cortex-a53 baseline),"
                             " and dotprod (--a64-dotprod sdot)")) 0)
-                   (progn (print-err (cat "[FAIL] w7 aarch64 qemu run: " (cat (at r1 2) (cat (at r2 2) (at r3 2)))))
+                   (progn (print-err (cat "[FAIL] w7 aarch64 qemu run (rc=" (str (at r1 0)) "," (str (at r2 0)) "," (str (at r3 0)) "): " (cat (at r1 2) (cat (at r2 2) (at r3 2)))))
                        1)))))))))))
 
 ;; Compile C11 ampk_tier_wasm.c to standalone wasm32 SIMD128 module.
