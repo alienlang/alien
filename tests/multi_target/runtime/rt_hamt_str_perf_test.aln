@@ -157,7 +157,38 @@
        "         (ok-edge (if (and (equal (get me 0.0) 'posz) (equal (get me '(1 2)) 'pair)\n"
        "                           (equal (get me #(3 4)) 'vec)\n"
        "                           (equal (get me (+ 999999999999999999999999999999 1)) 'bigp)\n"
-       "                           (equal (get me (- 0 (+ 999999999999999999999999999999 1))) 'bign)) 1 0))\n"
+       "                           (equal (get me (- 0 (+ 999999999999999999999999999999 1))) 'bign)\n"
+       "                           (let* ((k0 (mk-bytes-str 0 3)) (k1 (mk-bytes-str 1 3)) (k2 (mk-bytes-str 2 3))\n"
+       "                                  (k7 (mk-bytes-str 7 3)) (k8 (mk-bytes-str 8 3)) (k9 (mk-bytes-str 9 3))\n"
+       "                                  (k16 (mk-bytes-str 16 3)) (k17 (mk-bytes-str 17 3))\n"
+       "                                  (k32 (mk-bytes-str 32 3)) (k33 (mk-bytes-str 33 3))\n"
+       "                                  ((mb0 !map) (put (put (put (put (put (put (put (put (put (put (put (put (put (map)\n"
+       "                                                k0 100) k1 101) k2 102) k7 107) k8 108) k9 109) k16 116)\n"
+       "                                                k17 117) k32 132) k33 133) 0 200) nil 201) t 202))\n"
+       "                                  (k2b (mk-bytes-str 2 3)) (k8b (mk-bytes-str 8 3))\n"
+       "                                  (k9b (mk-bytes-str 9 3)) (k17b (mk-bytes-str 17 3))\n"
+       "                                  (k32b (mk-bytes-str 32 3)) (k33b (mk-bytes-str 33 3))\n"
+       "                                  ((mb1 !map) (put (put (put (put (put mb0 (mk-bytes-str 0 3) 199) k2b 202)\n"
+       "                                                k8b 808) k9b 909) k17b 717))\n"
+       "                                  (mb mb1)\n"
+       "                                  (mp1 (put (put (put (put mb (mk-bytes-str 0 3) 299) (mk-bytes-str 1 3) 111)\n"
+       "                                            k32b 322) k33b 333))\n"
+       "                                  (md0 (del mp1 (mk-bytes-str 0 3))))\n"
+       "                             (and (not (eq k2 k2b)) (not (eq k8 k8b)) (not (eq k9 k9b))\n"
+       "                                  (not (eq k17 k17b)) (not (eq k32 k32b)) (not (eq k33 k33b))\n"
+       "                                  (fx= (get mb (mk-bytes-str 0 3)) 199) (has mb (mk-bytes-str 0 3))\n"
+       "                                  (fx= (get mp1 (mk-bytes-str 0 3)) 299) (not (has md0 (mk-bytes-str 0 3)))\n"
+       "                                  (fx= (get (put md0 (mk-bytes-str 0 3) 399) (mk-bytes-str 0 3)) 399)\n"
+       "                                  (fx= (get mb (mk-bytes-str 1 3)) 101) (fx= (get mp1 (mk-bytes-str 1 3)) 111)\n"
+       "                                  (fx= (get mb (mk-bytes-str 2 3)) 202) (fx= (get mb (mk-bytes-str 7 3)) 107)\n"
+       "                                  (fx= (get mb (mk-bytes-str 8 3)) 808) (fx= (get mb (mk-bytes-str 9 3)) 909)\n"
+       "                                  (has mb (mk-bytes-str 9 3)) (fx= (get mb (mk-bytes-str 16 3)) 116)\n"
+       "                                  (fx= (get mb (mk-bytes-str 17 3)) 717) (fx= (get mb (mk-bytes-str 32 3)) 132)\n"
+       "                                  (fx= (get mp1 (mk-bytes-str 32 3)) 322) (fx= (get mb (mk-bytes-str 33 3)) 133)\n"
+       "                                  (fx= (get mp1 (mk-bytes-str 33 3)) 333)\n"
+       "                                  (not (has mb (mk-bytes-str 9 7))) (not (has mb (mk-bytes-str 8 7)))\n"
+       "                                  (fx= (get mb 0) 200) (has mb 0) (fx= (get mb nil) 201) (fx= (get mb t) 202)\n"
+       "                                  (not (has mb 999999))))) 1 0))\n"
        "         (ok-k (check-keys 620 mf 0)))\n"
        "    (fx+ ok-k (fx+ eq-pf (fx+ ok-alias (fx+ ok-d0s (fx+ ok-gc (fx+ ok-del (fx+ ok-mrg ok-edge)))))))))\n"))
 
@@ -368,6 +399,7 @@
     (lambda ((td str)) -> i64
       (let* ((core-aln (sh/path-join td "core.aln"))
              (stress-aln (sh/path-join td "stress.aln"))
+             (b-o0 (sh/path-join td "core_o0"))
              (b-o1 (sh/path-join td "core_o1"))
              (b-o2 (sh/path-join td "core_o2"))
              (b-a64 (sh/path-join td "core_a64"))
@@ -381,18 +413,20 @@
              (node-bin (sh/which "node")))
         (write-file core-aln (cat (src-core-part1) (src-core-part2) (src-core-part3) (src-core-part4)))
         (write-file stress-aln (src-host-stress))
+        (run-ok (list "./build/alien" "-O0" "--file" core-aln "--out-elf" b-o0) "compile x64 -O0")
         (run-ok (list "./build/alien" "-O1" "--file" core-aln "--out-elf" b-o1) "compile x64 -O1")
         (run-ok (list "./build/alien" "-O2" "--verify-ir" "--file" core-aln "--out-elf" b-o2) "compile x64 -O2 --verify-ir")
-        (let ((r1 (first-line (run-ok (list b-o1 "--call" "main") "run x64 -O1")))
+        (let ((r0 (first-line (run-ok (list b-o0 "--call" "main") "run x64 -O0")))
+              (r1 (first-line (run-ok (list b-o1 "--call" "main") "run x64 -O1")))
               (r2 (first-line (run-ok (list b-o2 "--call" "main") "run x64 -O2")))
               (r3 (first-line (run-ok (list b-o2 "--gc-size" "65536" "--call" "main") "run x64 GC64K")))
               (re (first-line (run-ok (list "./build/alien-eval" "--eval-file" core-aln "--call" "main") "run alien-eval")))
               (rs (first-line (run-ok (list "./build/alien-compiler" "--jit-aln" stress-aln "--call" "main") "run stress+sandbox"))))
-          (if (not (and (equal r1 want) (equal r2 want) (equal r3 want) (equal re want)))
-            (error (cat "core parity mismatch: want=" want " O1=" r1 " O2=" r2 " GC64K=" r3 " eval=" re)) t)
+          (if (not (and (equal r0 want) (equal r1 want) (equal r2 want) (equal r3 want) (equal re want)))
+            (error (cat "core parity mismatch: want=" want " O0=" r0 " O1=" r1 " O2=" r2 " GC64K=" r3 " eval=" re)) t)
           (if (not (equal rs "(1 1 1 1)"))
             (error (cat "host stress+sandbox failed: got=" rs)) t)
-          (print (cat "PASS x86-64 (-O1 == -O2 --verify-ir == GC64K == alien-eval = " want ") + 64KB/100k-pvec/traps/sandbox2")))
+          (print (cat "PASS x86-64 (-O0 == -O1 == -O2 --verify-ir == GC64K == alien-eval = " want ") + 64KB/100k-pvec/traps/sandbox2")))
         (run-ok (list "./build/alien" "--target" "aarch64-linux" "-O2" "--verify-ir" "--file" core-aln "--out-elf" b-a64) "compile a64")
         (run-ok (list "./build/alien" "--target" "wasm32-wasi" "-O2" "--file" core-aln "--out-obj" b-wasi) "compile wasi")
         (run-ok (list "./build/alien" "--target" "aarch64-apple-darwin" "-O2" "--file" core-aln "--out-obj" b-mac) "compile darwin .o")
