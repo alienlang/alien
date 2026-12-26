@@ -1014,7 +1014,7 @@
          "manifest_permanent_confinement (service-routing half) holds over os_ui_svc routing inventory" t)))
 
 ;; 2a. AOSN1 cross-certificates (Section 4.5), live now that the AlienNet certificate (AlienOsNetCert.lean, decoded
-;; from the canonical AOSN1 demo policies of lib/os/net_profiles.aln) is on main: no AOSN1 domain row for the
+;; from the canonical AOSN1 demo policies of lib/os/net_mods/net_profiles.aln) is on main: no AOSN1 domain row for the
 ;; desktop system domains 11, 14, 16, 17 and row 3 (`files`) has net_recv_ok = 0
 ;; (manifest_zero_net_system_domains), and no AOSN1 grant except AlienBrowser's (domain 5) carries META-GRANT
 ;; (bit 1, manifest_no_derivable_netcap), in every canonical demo policy.

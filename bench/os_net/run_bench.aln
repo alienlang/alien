@@ -14,6 +14,7 @@
 (import sh :as sh)
 (import str :as s)
 (import sjson :as j)
+(import devtools.mod_path :as mp)
 
 ;; Format an f64 with 1 decimal place.
 (def- fmt1 ((x f64)) -> str (s/fmt-f64-1 x))
@@ -1296,11 +1297,12 @@
     (and (vecp rows) (fx> (len rows) 0) (suite-statuses-valid-loop rows 0 (len rows)))))
 
 ;; True iff every repo path (any entry with a slash except Go module names) in a row's included_artifacts vector exists.
+;; A recorded row names a library file by its logical path, so a later move into a topic folder leaves the record alone.
 (def- artifacts-exist-p ((v (vec any)) (i i64)) -> bool !fs-ro
   (or (fx>= i (len v))
       (let ((a (at v i)))
         (and (stringp a)
-             (or (not (s/contains a "/")) (s/starts-with a "golang.org/") (sh/file-p a))
+             (or (not (s/contains a "/")) (s/starts-with a "golang.org/") (sh/file-p (mp/locate "." a)))
              (artifacts-exist-p v (fx+ i 1))))))
 
 ;; True iff every key in ks is one of allowed.
@@ -1848,7 +1850,7 @@
       (rival-lines "c_nghttp2" (cat "  - **C11 `nghttp2` v1.64.0 (`-O3 -march=native -DNDEBUG`, compiled directly from HPACK C sources, `h2_hpack_huffman`):** " (rate ng "ops/s") " (" (lat ng p1 "us") ", " (mibs ng) ", " (stripped ng) ")")
                    "C11 `nghttp2`" h2 ng t)
       (if (fx= (len v) 0) nil
-        (list (cat "  - **Current codec check (" (rounds-of v) " interleaved rounds, pinned, shared host):** the ranked row above predates the single-pass [Huffman encoder](../../lib/os/net_h2_huff.aln) and later codec tuning. On the codec at `"
+        (list (cat "  - **Current codec check (" (rounds-of v) " interleaved rounds, pinned, shared host):** the ranked row above predates the single-pass [Huffman encoder](../../lib/os/net_proto_mods/net_h2_huff.aln) and later codec tuning. On the codec at `"
                    (mget-str v "commit") "`, median throughput under host load is Alien " (kops "alien_ops_per_sec") " and nghttp2 " (kops "rival_ops_per_sec") ", with a median paired throughput ratio " (x2 "paired_ops_ratio")
                    " and a median paired p50 ratio " (x2 "paired_p50_ratio") ". " (h2-check-verdict v h2 ng) " A slow timing cluster hit Alien in `" (slow "alien_slow_rounds") "` rounds and nghttp2 in `" (slow "rival_slow_rounds") "`. The HTTP/3 row below also predates later codec tuning.")))
       (list (cat "- **HTTP/3 Static QPACK + 16 KiB DATA Frame (" (role-of doc s2 "alien_os_net_h3") ", unranked reference comparison: static non-Huffman vs Huffman + encoder history):**")

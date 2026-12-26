@@ -4775,7 +4775,7 @@ test-os-wasm: build/alien-compiler build/alien build/alien-run
 
 # Verify the AlienNet decision-kernel Lean 4 proofs (bench/verify/os/net/{OsNetAccessExtracted,OsNetAccessSafety,
 # OsNetAccessObligations,AlienOsNetCert,OsNetAccessBridge}.lean, bench/verify/os/net/OsNetWlV4CompExtracted.lean,
-# bench/verify/os/net/OsNetWlV4CompSafety.lean: 0-drift re-extraction from lib/os/net_access.aln and lib/os/whole_wl_v4_access.aln,
+# bench/verify/os/net/OsNetWlV4CompSafety.lean: 0-drift re-extraction from lib/os/net_mods/net_access.aln and lib/os/whole_wl_v4_access.aln,
 # byte-exact certificate freshness, N17 AlienFS provenance bridge, lean -DwarningAsError=true, 100% #print axioms,
 # mutation tests, constant-time lib/crypto_wl.aln --ct-check-all, plus the runtime kernel, URL, AOSN1, ABI, L2/L3/UDP,
 # DNS, NetBroker core, pipeline, FLOW, HTTP/1.1, host TLS/TCP, T2 host-loop, and modularity checks). FAILS, exit 1, if lean is missing.

@@ -8,8 +8,8 @@
 
 # AlienOS Wireless Networking User Guide
 
-**AlienOS Wireless Networking** (`lib/os/net_wl*.aln`, `lib/os/net_wpa3*.aln`, `lib/os/net_ble*.aln`,
-`lib/os/net_wpan*.aln`, `lib/os/net_wwan*.aln`) is a capability-isolated, modern-only wireless stack
+**AlienOS Wireless Networking** (`lib/os/net_wl_mods/net_wl*.aln`, `lib/os/net_radio_mods/net_wpa3*.aln`, `lib/os/net_radio_mods/net_ble*.aln`,
+`lib/os/net_radio_mods/net_wpan*.aln`, `lib/os/net_radio_mods/net_wwan*.aln`) is a capability-isolated, modern-only wireless stack
 spanning four radio families: **FullMAC Wi-Fi (WPA3-SAE-H2E, AKM 24 Group 20 GCMP-256, 802.11r FT-SAE fast
 roam, IPv6/IPv4 OWE, 802.11w PMF)**, **Bluetooth Low Energy 5.x (up to 4 concurrent peripherals, LESC
 Numeric Comparison, AlienKey Vault persistent bonding seam, ATT/GATT Robust Caching)**, **IEEE 802.15.4 +
@@ -94,14 +94,14 @@ cold-boot Wasm fetch).*
     scalar/scratch/SSWU/rejection wipe & forged-key probe in
     [`tests/os/net/run_os_net_wl_parity_test.aln`](../tests/os/net/run_os_net_wl_parity_test.aln).
 - **Lean 4.36.0 Formal Proofs (`203` public / `238` total, `0 sorry`, `0 axiom`):**
-  - [`OsNetWlExtracted.lean`](../bench/verify/os/net/OsNetWlExtracted.lean): mechanical `alien-lean` extraction of all 23 v3 roots of [`lib/os/net_wl_access.aln`](../lib/os/net_wl_access.aln).
+  - [`OsNetWlExtracted.lean`](../bench/verify/os/net/OsNetWlExtracted.lean): mechanical `alien-lean` extraction of all 23 v3 roots of [`lib/os/net_wl_mods/net_wl_access.aln`](../lib/os/net_wl_mods/net_wl_access.aln).
   - [`OsNetWlSafety.lean`](../bench/verify/os/net/OsNetWlSafety.lean) & [`OsNetWlObligations.lean`](../bench/verify/os/net/OsNetWlObligations.lean): universal `WL1..WL12` safety theorems + 46 executable root witnesses + 14 killed core mutants.
   - [`OsNetWlSmSafety.lean`](../bench/verify/os/net/OsNetWlSmSafety.lean): 20 v3 broker state-machine safety theorems (`WSM1..WSM20`).
   - [`AlienOsWlCert.lean`](../bench/verify/os/net/AlienOsWlCert.lean): byte-exact SHA-256 pins for all 5 canonical `AOSWL1` v1 demo policies and OWE/WWAN isolation certificates.
   - [`OsNetWlV4Extracted.lean`](../bench/verify/os/net/OsNetWlV4Extracted.lean),
     [`OsNetWlV4Safety.lean`](../bench/verify/os/net/OsNetWlV4Safety.lean) &
     [`OsNetWlV4SmSafety.lean`](../bench/verify/os/net/OsNetWlV4SmSafety.lean): mechanical extraction of all 13
-    additive v4 roots of [`lib/os/net_wl_v4_access.aln`](../lib/os/net_wl_v4_access.aln),
+    additive v4 roots of [`lib/os/net_wl_mods/net_wl_v4_access.aln`](../lib/os/net_wl_mods/net_wl_v4_access.aln),
     `WL4_S1..WL4_S13b` + 4 v3 refinement theorems (`WL4_REF_R11/R12/R13/R15`) + 26 witnesses + 10 v4
     stateful proofs (`WSM4_1..WSM4_10`) + 13 killed real source-code mutants.
   - [`OsNetWlV4CompExtracted.lean`](../bench/verify/os/net/OsNetWlV4CompExtracted.lean) & [`OsNetWlV4CompSafety.lean`](../bench/verify/os/net/OsNetWlV4CompSafety.lean): **47 public (55 total)** whole-OS v4 composition proofs over all 6 `AOSW3` roots (tightened 28-bit broker forbid mask & BLE-capable tiers `{5, 8, 9}`), `os.vault_ble_bridge` monotonic `WlVaultGateLock` & `VLT-KIND-OS-BLE-BOND=12`, and `os.boot_wl_v4_policy` joint `AOSWL1` v2 + `AOSN1POL` v7 validation.
@@ -125,14 +125,14 @@ cold-boot Wasm fetch).*
   - Scan results require an active, TCB-consented, time-bounded `AOSWLP1` permit (`88 B` canonical page) with a live top-strip indicator and expire-only renewal (`permit_gen++`, anti-revival).
   - Every published scan entry carries `CLS-SENSITIVE` provenance confinement so location-revealing BSSID/BLE advertisement lists cannot leak to untrusted sinks.
 - **Zero Inline Cryptography (`CRYPTO_HITS = 0`):**
-  - All wireless modules contain zero inline cryptographic primitives. Secret key material stays inside opaque, port-bound locked `SecretBuf` handles (`KeySlotId`) mediated by [`lib/os/net_wl_crypto_port.aln`](../lib/os/net_wl_crypto_port.aln).
+  - All wireless modules contain zero inline cryptographic primitives. Secret key material stays inside opaque, port-bound locked `SecretBuf` handles (`KeySlotId`) mediated by [`lib/os/net_wl_mods/net_wl_crypto_port.aln`](../lib/os/net_wl_mods/net_wl_crypto_port.aln).
   - **Live `C-WL1..C-WL6` cryptography (`lib/crypto_wl.aln` + `lib/crypto_wl_ecc.aln`):** Pure
     `--caps none --strict-types` constant-time RFC 4493 AES-128-CMAC, Bluetooth Core 5.4 LESC
     (`f4`/`f5`/`f6`/`g2`/`ah`/RPA), RFC 3610 AES-128-CCM*, hardware-accelerated AES-NI / ARMv8 AES
     ECB/CBC-MAC/CTR32BE (with portable CT fallback) + RFC 3394 AES-128/256 Key Wrap, RFC 4231 HMAC-SHA-384 /
     HKDF-SHA-384, IEEE 802.11 KDF-SHA-256/384, NIST P-256 & P-384 ECDH (`i64-vec-ecc` VM), and IEEE 802.11
     SAE-H2E Group 19 & Group 20 (`L=72 B`) wired into locked-`SecretBuf` `WlCryptoPort`
-    (`lib/os/net_wl_crypto_port.aln`) and verified against official vectors + live OpenSSL
+    (`lib/os/net_wl_mods/net_wl_crypto_port.aln`) and verified against official vectors + live OpenSSL
     ([`tests/run_crypto_wl_test.aln`](../tests/run_crypto_wl_test.aln),
     [`tests/os/net/run_os_net_wl_e2e_test.aln`](../tests/os/net/run_os_net_wl_e2e_test.aln),
     [`tools/scripts/interop/alien_wl_hwsim_interop.aln`](../tools/scripts/interop/alien_wl_hwsim_interop.aln)).
@@ -160,7 +160,7 @@ cold-boot Wasm fetch).*
 <a id="2-bluetooth-low-energy-5x-os_net_ble_hci-os_net_ble_lesc-os_net_ble_gatt-os_net_bled-os_net_ble_drv"></a>
 ### 2. Bluetooth Low Energy 5.x (`os.net_ble_hci`, `os.net_ble_lesc`, `os.net_ble_gatt`, `os.net_bled`, `os.net_ble_drv`)
 - **Scoped LESC (Single-Slot v3, Multi-Peripheral `<= 4` v4):** Enforces `MAX_BLE_CONNS = 1` in v3 and up to
-  `MAX_BLE_CONNS = 4` concurrent peripherals in v4 ([`lib/os/net_ble_v4.aln`](../lib/os/net_ble_v4.aln),
+  `MAX_BLE_CONNS = 4` concurrent peripherals in v4 ([`lib/os/net_radio_mods/net_ble_v4.aln`](../lib/os/net_radio_mods/net_ble_v4.aln),
   gated on `WL-QUAL-HCI-NO-EARLY-REALLOC`) with mandatory **LESC Numeric Comparison** (`SC = 1`, `MITM = 1`,
   `128-bit` key size, P-256 ECDH with peer X-coordinate non-equality and non-zero DHKey, Bluetooth 5.3+
   `HCI_Encryption_Change [v2]` `0x59`). Rejects Classic BR/EDR, Legacy Pairing, Just Works, and `0x08` v1
@@ -190,9 +190,9 @@ cold-boot Wasm fetch).*
 
 ## Certified Policies (`AOSWL1` & `AOSN1` v5)
 
-- **[`lib/os/net_wl_profiles.aln`](../lib/os/net_wl_profiles.aln) (`AOSWL1`):** Canonical binary wireless policy codec and 12-rule fail-closed validator (`WV1..WV12`) joining `AOSWL1`, `AOSN1` v5, and `AOSH1` v6 device attachments. Five canonical demo policies are pinned byte-for-byte by SHA-256 digest in [`bench/verify/os/net/AlienOsWlCert.lean`](../bench/verify/os/net/AlienOsWlCert.lean).
-- **[`lib/os/net_profiles_v5.aln`](../lib/os/net_profiles_v5.aln) (`AOSN1` v5):** Backwards-compatible v5 network policy extension adding `wl_ifc_flags` (`is_wireless`, `has_v4`, `has_v6`, `dynamic_wwan_ip`, `owe_unauth_ap`) and `V15` rules while keeping `0` wireless imports in wired `os.net_profiles`.
-- **Whole-OS Composition (`AOSW2`):** All 23 frozen decision roots in `lib/os/net_wl_access.aln` compose directly into Whole-OS Proven Access V2 ([`lib/os/whole_access.aln`](../lib/os/whole_access.aln), [`bench/verify/whole_v2/OsWholeSystemSafetyV2.lean`](../bench/verify/whole_v2/OsWholeSystemSafetyV2.lean)).
+- **[`lib/os/net_wl_mods/net_wl_profiles.aln`](../lib/os/net_wl_mods/net_wl_profiles.aln) (`AOSWL1`):** Canonical binary wireless policy codec and 12-rule fail-closed validator (`WV1..WV12`) joining `AOSWL1`, `AOSN1` v5, and `AOSH1` v6 device attachments. Five canonical demo policies are pinned byte-for-byte by SHA-256 digest in [`bench/verify/os/net/AlienOsWlCert.lean`](../bench/verify/os/net/AlienOsWlCert.lean).
+- **[`lib/os/net_mods/net_profiles_v5.aln`](../lib/os/net_mods/net_profiles_v5.aln) (`AOSN1` v5):** Backwards-compatible v5 network policy extension adding `wl_ifc_flags` (`is_wireless`, `has_v4`, `has_v6`, `dynamic_wwan_ip`, `owe_unauth_ap`) and `V15` rules while keeping `0` wireless imports in wired `os.net_profiles`.
+- **Whole-OS Composition (`AOSW2`):** All 23 frozen decision roots in `lib/os/net_wl_mods/net_wl_access.aln` compose directly into Whole-OS Proven Access V2 ([`lib/os/whole_access.aln`](../lib/os/whole_access.aln), [`bench/verify/whole_v2/OsWholeSystemSafetyV2.lean`](../bench/verify/whole_v2/OsWholeSystemSafetyV2.lean)).
 
 ---
 

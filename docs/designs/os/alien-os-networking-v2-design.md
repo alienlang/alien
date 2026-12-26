@@ -3,7 +3,7 @@
 
 - **Status:** Shipped / Archived Historical Design Record (v16.0, 100% landed across `anet-v2-0..4`; extended by [Networking v3](alien-os-networking-v3-design.md); live guide: [`docs/os-networking.md`](../../os-networking.md)).
 - **Builds On (Unmodified v1 Core Spine & Landed Foundations):**
-  - [v1](alien-os-networking-design.md) (`lib/os/net_access.aln`, `N1..N19`, `K1..K18`, `AOSN1` v3); [AlienFS](alien-fs-proven-access-design.md) (`ACC_MAX_ID`, 6-bit sink ABI, `DomainState`, `DomainProvLock`); [HW-HAL](alien-os-hw-hal-design.md) (`os.hal_core`, `os.hal_types`, `os.time`, `os.dev_access`); [Capstone](alien-os-capstone-design.md) (freestanding leaves & `C4b` bridge).
+  - [v1](alien-os-networking-design.md) (`lib/os/net_mods/net_access.aln`, `N1..N19`, `K1..K18`, `AOSN1` v3); [AlienFS](alien-fs-proven-access-design.md) (`ACC_MAX_ID`, 6-bit sink ABI, `DomainState`, `DomainProvLock`); [HW-HAL](alien-os-hw-hal-design.md) (`os.hal_core`, `os.hal_types`, `os.time`, `os.dev_access`); [Capstone](alien-os-capstone-design.md) (freestanding leaves & `C4b` bridge).
   - [`lib/browser/os_browser.aln`](../../../lib/browser/os_browser.aln) (`TabPolicy`), [`lib/browser/limits.aln`](../../../lib/browser/limits.aln), [`lib/browser/cors.aln`](../../../lib/browser/cors.aln), read-only [`docs/cryptography.md`](../../cryptography.md) / `acr_*` modules.
 
 ## 0. Status, Round 1 Resolution, Scope, Shared Spine Compatibility & Hard Boundaries
@@ -28,7 +28,7 @@
 - **1.3 Exact Profile Closures & Modularity Fixtures (v2):** `tests/os/net/run_os_net_modularity_test.aln`: `t1.txt` / `t1_hal.txt` keep `0 B` of virtio/TCP/IPv6/TLS/host/browser; `t1_tls.txt` keeps a `<= 128 KiB` static envelope; `t2_host_v2.txt` has no native/wasm modules.
 
 <a id="2-native-client-tcp-libos_net_tcp_accessaln-libos_net_tcpaln--lean-4-safety-proof-plan"></a>
-## 2. Native Client TCP (`lib/os/net_tcp_access.aln`, `lib/os/net_tcp.aln`) & Lean 4 Safety Proof Plan
+## 2. Native Client TCP (`lib/os/net_proto_mods/net_tcp_access.aln`, `lib/os/net_proto_mods/net_tcp.aln`) & Lean 4 Safety Proof Plan
 
 - **2.1 Closed Client-Only State Machine:** 9 states (`0 = TCP-CLOSED` .. `8 = TCP-TIME-WAIT`, no passive `LISTEN`/`SYN_RECEIVED`); entering `TCP-CLOSED` bumps monotonic `tcp_gen`; terminal/quarantined/revoked/down states emit zero segments except authorized `Permit 5` `TIME-WAIT` tombstone ACKs.
 - **2.2 Bounded Static Pools, Conserved Byte-Credit Ledger & `TIME-WAIT` Tombstones:**
@@ -41,30 +41,30 @@
   1. `Permit 1 (TCP-SETUP-CTRL)` (`conn_open == 0`, 0-payload setup/SYN/pre-Ready ACK); 2. `Permit 2 (TLS-HANDSHAKE-CT)` (`conn_open == 0`, birth class `CLS-TLS-HS`, `<= 32,768 B`).
   3. `Permit 3 (APP-PAYLOAD-TX)` (3a first claim `CLS-APP` via `os-net-tx-chunk-ok`, 3b deferred/retx via `os-net-tcp-claimed-tx-ok`); 4. `Permit 4 (SESSION-CTRL)` (4a 0-payload `os-net-tcp-ctrl-emit-ok`, 4b post-handshake TLS control `CLS-SESSION-CTL <= 256 B`).
   5. `Permit 5 (TW-TOMBSTONE-ACK)` (active-record-free `TIME-WAIT` kernel ACK under live lease/epoch). Terminal `net-close` and pre-reclamation `K17` publication keep stale completions out of reused slots.
-- **2.5 Lean 4 Safety Proof Plan (Wired Into `make verify-aliennet`):** `lib/os/net_tcp_access.aln` extracts into `bench/verify/os/net/OsNetTcpExtracted.lean`; `bench/verify/os/net/OsNetTcpSafety.lean` proves `NT1..NT8` (`NT4-Active`, `NT4-Tombstone`, `NT4-Total`) (**13 public / 31 total** theorems, `0 sorry`).
+- **2.5 Lean 4 Safety Proof Plan (Wired Into `make verify-aliennet`):** `lib/os/net_proto_mods/net_tcp_access.aln` extracts into `bench/verify/os/net/OsNetTcpExtracted.lean`; `bench/verify/os/net/OsNetTcpSafety.lean` proves `NT1..NT8` (`NT4-Active`, `NT4-Tombstone`, `NT4-Total`) (**13 public / 31 total** theorems, `0 sorry`).
 
 <a id="3-hw-hal-live-integration-os_net_hal_link-net-resume-timed-os_net_entropy_hal"></a>
 ## 3. HW-HAL Live Integration (`os.net_hal_link`, `net-resume`, `timed`, `os.net_entropy_hal`)
 
-- **3.1 Driver-Neutral Frame Service Loop (`lib/os/net_hal_link.aln`):** decouples `T1` and `T2`/`T3-HW` from `os.net_virtio` via HW-HAL `LinkQual` (`rx-prefix = 0`, `rx-span = 1,514`, oversize-drop, completion/drain qualification) and the 6-member `LinkBackend` contract with non-coherent `DMA-FROM-DEVICE`/`DMA-TO-DEVICE` sync.
-- **3.2 Fault Recovery Scaffold, Fail-Closed Interlock Gate, Path B Scope & Complete `net-ifc-on-hal-latch` (`lib/os/net_core_ifc.aln` + `lib/os/net_hal_link.aln`):** 7-state scaffold; automatic Path A/B resume fails closed (`net-ifc-supports-resume-p` returns `nil`) until v3's HW-HAL interlocks.
-- **3.3 `timed` (`dom = 33`) Roughtime-Only Support & `lib/os/net_timed.aln` (HW-HAL Section 5.2):** bounded authenticated Roughtime-only UDP (port 2002) interval feeds (`NetTimeInterval(quality, lo_ms, hi_ms)`) for `dom = 33`; unauthenticated port-123 NTP stays disabled.
-- **3.4 Qualified Native Entropy (`lib/os/net_entropy_hal.aln`, HW-HAL Section 5.3 Verbatim):** single-owner consume-once HAL source (`HalEntropyStateV2`, seqlock retries `<= 8`, health/qualification flags) failing closed with `ERR_NOSYS` / `ERR_STATE` when unqualified or exhausted.
+- **3.1 Driver-Neutral Frame Service Loop (`lib/os/net_mods/net_hal_link.aln`):** decouples `T1` and `T2`/`T3-HW` from `os.net_virtio` via HW-HAL `LinkQual` (`rx-prefix = 0`, `rx-span = 1,514`, oversize-drop, completion/drain qualification) and the 6-member `LinkBackend` contract with non-coherent `DMA-FROM-DEVICE`/`DMA-TO-DEVICE` sync.
+- **3.2 Fault Recovery Scaffold, Fail-Closed Interlock Gate, Path B Scope & Complete `net-ifc-on-hal-latch` (`lib/os/net_mods/net_core_ifc.aln` + `lib/os/net_mods/net_hal_link.aln`):** 7-state scaffold; automatic Path A/B resume fails closed (`net-ifc-supports-resume-p` returns `nil`) until v3's HW-HAL interlocks.
+- **3.3 `timed` (`dom = 33`) Roughtime-Only Support & `lib/os/net_mods/net_timed.aln` (HW-HAL Section 5.2):** bounded authenticated Roughtime-only UDP (port 2002) interval feeds (`NetTimeInterval(quality, lo_ms, hi_ms)`) for `dom = 33`; unauthenticated port-123 NTP stays disabled.
+- **3.4 Qualified Native Entropy (`lib/os/net_mods/net_entropy_hal.aln`, HW-HAL Section 5.3 Verbatim):** single-owner consume-once HAL source (`HalEntropyStateV2`, seqlock retries `<= 8`, health/qualification flags) failing closed with `ERR_NOSYS` / `ERR_STATE` when unqualified or exhausted.
 
 ## 4. IPv6 Data Path (Host AAAA / TCP6 + Native IPv6 / NDP Codec)
 
 - **4.1 Exact Zone Classification Reuse (`os-net-zone-v6`) & Family Normalization:** unmodified extracted `os-net-zone-v6` normalizes `::ffff:0:0/96` to IPv4 first, denies NAT64 `64:ff9b::/96` and IMDS (`fd00:ec2::254`, `fd20:ce::254`), and keeps `::1` as `ZONE-LOOPBACK (1)` (denied in v2).
   - Backend-aware `os-net-effective-zone-v6` reclassifies on-link certified prefixes to `ZONE-LAN`, denies off-link ULA, and routes off-link `ZONE-PUBLIC` via certified `gateway_ipv6`.
 - **4.2 Host AAAA DNS Resolution & IPv6 Dialing (`os.net_dns` + `os.net_tls_host`):** gated by `AOSN1` `global_flags` bit 3 (`allow_ipv6 = 1`); hardened `K11` QTYPE 28 (`AAAA`) queries; classified IPv6 literals dialed over `acr-tcp6-connect-opt`.
-- **4.3 Native IPv6 & NDP / ICMPv6 Pure Wire Codec (`lib/os/net_ipv6.aln`):** IPv6 header (rejects extension headers and zero UDP checksums) + NDP NS/NA with pending-only current-epoch NA completion; NDP is unauthenticated L2/L3 resolution, not peer auth (disclosed residual).
+- **4.3 Native IPv6 & NDP / ICMPv6 Pure Wire Codec (`lib/os/net_proto_mods/net_ipv6.aln`):** IPv6 header (rejects extension headers and zero UDP checksums) + NDP NS/NA with pending-only current-epoch NA completion; NDP is unauthenticated L2/L3 resolution, not peer auth (disclosed residual).
 
 <a id="5-duplex-tls-os_net_ws-os_net_alnr--host-quic--http3-os_net_h3-os_net_quic_host"></a>
 ## 5. Duplex TLS (`os.net_ws`, `os.net_alnr`) & Host QUIC / HTTP/3 (`os.net_h3`, `os.net_quic_host`)
 
 - **5.1 Shared Duplex TLS 1.3 Lane Contract (`wss://` and `alnr://`):** enforces `K1..K18`, per-direction credit bounds, and dual-lane key/connection scrubbing on close or invalidation.
-- **5.2 WebSocket Codec (`lib/os/net_ws_codec.aln`) & Adapter (`lib/os/net_ws.aln`):** pure RFC 6455 incremental fragmentation decoder (`<= 1 MiB` reassembly published in `<= 64 KiB` chunks, streaming UTF-8 validation, strict masking/control-frame bounds) bound to `wss://` (scheme bit 2).
-- **5.3 Typed `ALNR` RPC Codec (`lib/os/net_alnr_codec.aln`) & Adapter (`lib/os/net_alnr.aln`):** length-framed typed RPC codec bound to `alnr://` over the same lane.
-- **5.4 Host QUIC / HTTP/3 Client Lane (`lib/os/net_h3.aln` + `lib/os/net_quic_host.aln`):** pure HTTP/3 frame + static-table QPACK codec verified offline; live QUIC dialing in `os.net_quic_host` fails closed `ERR_NOSYS` in v2 (QUIC v1 lands in v3).
+- **5.2 WebSocket Codec (`lib/os/net_proto_mods/net_ws_codec.aln`) & Adapter (`lib/os/net_proto_mods/net_ws.aln`):** pure RFC 6455 incremental fragmentation decoder (`<= 1 MiB` reassembly published in `<= 64 KiB` chunks, streaming UTF-8 validation, strict masking/control-frame bounds) bound to `wss://` (scheme bit 2).
+- **5.3 Typed `ALNR` RPC Codec (`lib/os/net_mods/net_alnr_codec.aln`) & Adapter (`lib/os/net_mods/net_alnr.aln`):** length-framed typed RPC codec bound to `alnr://` over the same lane.
+- **5.4 Host QUIC / HTTP/3 Client Lane (`lib/os/net_proto_mods/net_h3.aln` + `lib/os/net_proto_mods/net_quic_host.aln`):** pure HTTP/3 frame + static-table QPACK codec verified offline; live QUIC dialing in `os.net_quic_host` fails closed `ERR_NOSYS` in v2 (QUIC v1 lands in v3).
 
 ## 6. AlienBrowser `TabPolicy` Per-Tab Fetch Adapter (`lib/browser/net_tab.aln`) & Service (`lib/browser/net_svc.aln`)
 
@@ -77,8 +77,8 @@
 ## 7. Native TLS (`TlsSansIoPort`, `os.net_tls_native`, `T1-TLS`) & Capstone V2 Freestanding Leaves
 
 - **7.1 Crypto-Owned `TlsSansIoPort` Interface Contract (`CRYPTO_HITS = 0`):** read-only sans-I/O TLS 1.3 port with caller-owned `16,656 B` record buffers, class-homogeneous ciphertext takes, explicit `AUTH_EOF` vs unauthenticated truncation (`ERR_NET_RESET`), and mandatory `TlsSansIoScrub`.
-- **7.2 Pure Native TLS Adapter (`lib/os/net_tls_native.aln`) & `T1-TLS` Profile `2`:** pure TLS 1.3 record/handshake state machine (`os.net_tls_native`) and `T1-TLS` PIN-only (`tls_mode = 3`) executor (`os.net_t1_tls_loop`, `109,040 B <= 128 KiB` static RAM, no `os.net_dns` dependency).
-- **7.3 Capstone V2 Freestanding Scalar Leaves (`lib/os/net_freestanding.aln`) & Lean 4 Bridge:** `os_net_zone_v4`, `os_net_zone_ok`, `os_net_prov_ok`, `os_net_dial_allowed_core`, `os_net_tx_chunk_ok`, `os_net_rx_chunk_ok`, verified via `OsNetFreestandingBridge.lean` (**9 public / 31 total** theorems, `0 sorry`) to discharge Capstone `C4b`.
+- **7.2 Pure Native TLS Adapter (`lib/os/net_proto_mods/net_tls_native.aln`) & `T1-TLS` Profile `2`:** pure TLS 1.3 record/handshake state machine (`os.net_tls_native`) and `T1-TLS` PIN-only (`tls_mode = 3`) executor (`os.net_t1_tls_loop`, `109,040 B <= 128 KiB` static RAM, no `os.net_dns` dependency).
+- **7.3 Capstone V2 Freestanding Scalar Leaves (`lib/os/net_mods/net_freestanding.aln`) & Lean 4 Bridge:** `os_net_zone_v4`, `os_net_zone_ok`, `os_net_prov_ok`, `os_net_dial_allowed_core`, `os_net_tx_chunk_ok`, `os_net_rx_chunk_ok`, verified via `OsNetFreestandingBridge.lean` (**9 public / 31 total** theorems, `0 sorry`) to discharge Capstone `C4b`.
 
 ## 8. `AOSN1` Policy Extensions & Backwards Compatibility (`V1..V15` + v2 Flags)
 
@@ -94,8 +94,8 @@
 
 ## Appendix A: Normative v2 Structs, Wire Encodings & Packing Layouts
 
-- **A.1 Native TCP Core Structs (`lib/os/net_tcp.aln`):** normative `TcpConn`, `TcpTwEntry`, `TcpOutCmd`, `TcpSeg` fields live in `lib/os/net_tcp.aln`.
-- **A.2 Native TCP Total Deterministic State Transition Table (9 States x All Events):** the complete 9-state (`0..8`) client-only table is implemented in `lib/os/net_tcp_access.aln` and verified by `NT1..NT8` in `bench/verify/os/net/OsNetTcpSafety.lean`.
-- **A.3 Wire Layouts for v2 Codecs (`WS` Envelope, `ALNR`, `AOSN1` v4 Interface Extension, Roughtime `timed`):** normative decoders in `lib/os/net_ws_codec.aln`, `lib/os/net_alnr_codec.aln`, `lib/os/net_profiles.aln`, `lib/os/net_timed.aln`.
-- **A.4 Freestanding Typed Alien-S Bounded-Slice Argument Buffers (`lib/os/net_freestanding.aln`):** fixed flat scalar argument buffer layouts matching `OsNetFreestandingBridge.lean`.
+- **A.1 Native TCP Core Structs (`lib/os/net_proto_mods/net_tcp.aln`):** normative `TcpConn`, `TcpTwEntry`, `TcpOutCmd`, `TcpSeg` fields live in `lib/os/net_proto_mods/net_tcp.aln`.
+- **A.2 Native TCP Total Deterministic State Transition Table (9 States x All Events):** the complete 9-state (`0..8`) client-only table is implemented in `lib/os/net_proto_mods/net_tcp_access.aln` and verified by `NT1..NT8` in `bench/verify/os/net/OsNetTcpSafety.lean`.
+- **A.3 Wire Layouts for v2 Codecs (`WS` Envelope, `ALNR`, `AOSN1` v4 Interface Extension, Roughtime `timed`):** normative decoders in `lib/os/net_proto_mods/net_ws_codec.aln`, `lib/os/net_mods/net_alnr_codec.aln`, `lib/os/net_mods/net_profiles.aln`, `lib/os/net_mods/net_timed.aln`.
+- **A.4 Freestanding Typed Alien-S Bounded-Slice Argument Buffers (`lib/os/net_mods/net_freestanding.aln`):** fixed flat scalar argument buffer layouts matching `OsNetFreestandingBridge.lean`.
 - **A.5 AlienBrowser `TabFetchTicket` & `TabPolicy` Bridge Error Mapping (`lib/browser/net_tab.aln`):** deterministic mapping of AlienNet `NetOutcome` error codes onto browser fetch error codes without leaking cross-origin metadata.

@@ -1645,7 +1645,7 @@
                                      (env (list (pair str (? str)))) (fails i64))
   -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((flat (sh/path-join wt "lib/os_net_freestanding.aln"))
-         (nested (sh/path-join wt "lib/os/net_freestanding.aln"))
+         (nested (sh/path-join wt "lib/os/net_mods/net_freestanding.aln"))
          (argv (list runner "--lib-dir" (sh/path-join wt "lib")
                      (sh/path-join root "bench/verify/check-lean-extraction.aln")
                      "--root" wt "--check-manifest"))
@@ -1687,7 +1687,7 @@
 ;; Run the trusted checks of the contract example, whose source is src, and of the TCP module on wt.
 (def- split-layout-run ((root str) (wt str) (runner str) (env (list (pair str (? str)))) (src str)) -> (vec any) (!io !fs-ro !exec !try)
   (trusted-gate-run wt env runner (sh/path-join root "lib") (sh/path-join root "bench/verify/check-lean-extraction.aln") root
-    (list "--files" (cat src ",lib/os/net_tcp_access.aln"))))
+    (list "--files" (cat src ",lib/os/net_proto_mods/net_tcp_access.aln"))))
 
 ;; True iff that run fails while file p has an extra line.
 (def- split-drift-p ((root str) (wt str) (runner str) (env (list (pair str (? str)))) (src str) (p str)) -> bool (!io !fs !fs-ro !exec !try)

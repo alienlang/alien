@@ -1082,7 +1082,7 @@
             (_ nil)))
          (ok (chk core-mid-ok
                   "S8 M2: 56x single-record core calls keep structured hs-frag-pieces (no flatten/hs-state copy) + finish" acc))
-         ;; 2. Live os_net_tls_native adapter (lib/os/net_tls_native.aln:788): 1 record per call keeps TlsCryptoCtx structured!
+         ;; 2. Live os_net_tls_native adapter (lib/os/net_proto_mods/net_tls_native.aln:788): 1 record per call keeps TlsCryptoCtx structured!
          (port (sans/acr-tls-sansio-port-v2))
          (ncfg (tls/make-tlssansioconfig 1 1 "c8.example" "h2c" (list der) nil nil nil 100))
          (iv (abi/make-nettimeinterval 3 1700000100000 1700000200000))

@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; tests/os/net/run_aliennet_pipe_test.aln -- Adversarial transition & race tests for AlienNet Phase 2A.
 ;;;
-;;; Verifies lib/os/net_core_ifc.aln and lib/os/net_core_pipe.aln against
+;;; Verifies lib/os/net_mods/net_core_ifc.aln and lib/os/net_mods/net_core_pipe.aln against
 ;;; docs/ALIEN-OS-NETWORKING-DESIGN.md Sections 4.1-4.3, 4.6, 4.9, 5.3, 5.4, 6.4, 6.6, 6.7, 7.2, 7.5.
 
 (import result :as res)

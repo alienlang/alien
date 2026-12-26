@@ -1,5 +1,5 @@
 #!/usr/bin/env alien-run
-;;; tests/os/net/run_aliennet_flow_test.aln -- Comprehensive pure planner & reference-model tests for lib/os/net_flow.aln.
+;;; tests/os/net/run_aliennet_flow_test.aln -- Comprehensive pure planner & reference-model tests for lib/os/net_mods/net_flow.aln.
 ;;;
 ;;; Covers Appendix A.3.6 golden vector, Section 6.4 flow-head serializer, Section 10.1 AlienPic
 ;;; flagship upload F0..F6 (including Section 4.5 FLOW label composition), Section 4.4 issued-key

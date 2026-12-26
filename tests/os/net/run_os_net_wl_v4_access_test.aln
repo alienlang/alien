@@ -1,8 +1,8 @@
 #!/usr/bin/env alien-run
 ;;; tests/os/net/run_os_net_wl_v4_access_test.aln -- AlienOS Wireless v4 Wave awl-v4-0 verification gate.
 ;;; Verifies:
-;;;   1. All 13 additive scalar roots of lib/os/net_wl_v4_access.aln + v3 refinement parity.
-;;;   2. 13 real source-code guard mutations of lib/os/net_wl_v4_access.aln killed in isolated temp dir.
+;;;   1. All 13 additive scalar roots of lib/os/net_wl_mods/net_wl_v4_access.aln + v3 refinement parity.
+;;;   2. 13 real source-code guard mutations of lib/os/net_wl_mods/net_wl_v4_access.aln killed in isolated temp dir.
 ;;;   3. Arbitrary v1 round-trip & boot-decision parity (valid + WV8/WV12 invalid fixtures).
 ;;;   4. Exact AOSWL1 v2 wire layout (no length prefix), dense/reserved/trailing rejections, WV1..WV16,
 ;;;      AOSVP1 v2 undeclared-slot rejection, and bidirectional IPv4 OWE / failover joint boot gate.
@@ -140,12 +140,12 @@
       src
       (cat (sub src 0 idx) (cat repl (sub src (fx+ idx (len needle)) (len src)))))))
 
-;; Compile and run 13 real source-code mutants of lib/os/net_wl_v4_access.aln in an isolated temp dir.
+;; Compile and run 13 real source-code mutants of lib/os/net_wl_mods/net_wl_v4_access.aln in an isolated temp dir.
 (def- test-13-real-source-mutants () -> bool (!io !fs !exec)
   (let ((tdir (sh/mktemp-dir "alien-wl-v4-mut")))
     (if (null tdir)
       (chk nil "mktemp-dir failed" nil)
-      (let* ((src (read-file "lib/os/net_wl_v4_access.aln"))
+      (let* ((src (read-file "lib/os/net_wl_mods/net_wl_v4_access.aln"))
              (muts (list
                (vec "M1-ble-slot-dup" "(not (fx= h0 hci-handle))" "t"
                     "(not (m/os-wl-v4-ble-slot-ok 4 2 100 100 101 -1 103 1 0 0 0))")

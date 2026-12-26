@@ -1046,7 +1046,7 @@
          (r2 (audit-optional-root-profile root "T2(server-hw)" (sh/path-join root "examples/alien_os/smp_net_x64/server_fs.aln")
                "[SKIP] T2(server-hw) deployment root: examples/alien_os/smp_net_x64/server_fs.aln not yet landed"
                (forbidden-t2) (required-t2) (list "lib/os/fs_query.aln" "lib/os/fs_sync.aln" "lib/os/fs_crypto.aln")
-               (root-paths root (list "lib/os/fs_core.aln" "lib/os/access_profiles.aln" "lib/os/net_access.aln"
+               (root-paths root (list "lib/os/fs_core.aln" "lib/os/access_profiles.aln" "lib/os/net_mods/net_access.aln"
                                       "lib/os/dev_access.aln" "lib/os/fs_service.aln"))
                (list "os.fs_core" "os.access_profiles" "os.net_access" "os.dev_access")))
          (r3w (audit-optional-root-profile root "T3-Wasm(desktop-wasm)" (sh/path-join root "examples/alien_os/fs_wasm.aln")

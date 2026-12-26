@@ -203,13 +203,13 @@
 ;; The kernel allowlist, after checking that every entry is an exported def of its kernel with a scalar signature
 ;; (nil when one is not, so the scan fails closed).
 (def- kernel-heads ((root str)) -> (list str) (!io !fs-ro !try)
-  (let* ((ks (list (list "acc" "lib/os/access.aln" "os.access") (list "net" "lib/os/net_access.aln" "os.net_access")
+  (let* ((ks (list (list "acc" "lib/os/access.aln" "os.access") (list "net" "lib/os/net_mods/net_access.aln" "os.net_access")
                    (list "ui" "lib/os/ui_access.aln" "os.ui_access") (list "dev" "lib/os/dev_access.aln" "os.dev_access")
                    (list "ba" "lib/os/boot_access.aln" "os.boot_access")
-                   (list "wl" "lib/os/net_wl_access.aln" "os.net_wl_access")
+                   (list "wl" "lib/os/net_wl_mods/net_wl_access.aln" "os.net_wl_access")
                    (list "vlt" "lib/os/vault_access.aln" "os.vault_access")
-                   (list "v6" "lib/os/net_ipv6_access.aln" "os.net_ipv6_access")
-                   (list "srv" "lib/os/net_tcp_srv_access.aln" "os.net_tcp_srv_access")
+                   (list "v6" "lib/os/net_proto_mods/net_ipv6_access.aln" "os.net_ipv6_access")
+                   (list "srv" "lib/os/net_proto_mods/net_tcp_srv_access.aln" "os.net_tcp_srv_access")
                    (list "vlt2" "lib/os/vault_v2_access.aln" "os.vault_v2_access")
                    (list "ui2" "lib/os/ui_v2_sm.aln" "os.ui_v2_sm")))
          (bad (kernel-sig-bad root ks (kernel-allow) nil)))
@@ -699,8 +699,8 @@
   (or (s/starts-with p "src/") (s/starts-with p ".github/workflows/")
       (s/starts-with p "lib/crypto") (s/starts-with p "lib/os/access") (s/starts-with p "lib/os/fs_")
       (s/starts-with p "lib/os/net_wl_") (s/starts-with p "lib/os/vault_") (s/starts-with p "bench/verify/vault/")
-      (member-p p (list "lib/os/net_access.aln" "lib/os/ui_access.aln" "lib/os/dev_access.aln" "lib/os/boot_access.aln"
-                        "lib/os/net_ipv6_access.aln" "lib/os/net_tcp_srv_access.aln" "lib/os/ui_v2_sm.aln"
+      (member-p p (list "lib/os/net_mods/net_access.aln" "lib/os/ui_access.aln" "lib/os/dev_access.aln" "lib/os/boot_access.aln"
+                        "lib/os/net_proto_mods/net_ipv6_access.aln" "lib/os/net_proto_mods/net_tcp_srv_access.aln" "lib/os/ui_v2_sm.aln"
                         "lib/os/sys.aln"))
       (s/starts-with p "examples/alien_os/embedded/")
       (and (s/starts-with p "bench/verify/os/")

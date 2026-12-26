@@ -8,8 +8,8 @@
 
 V2 (`AOSW2`, `lib/os/whole_access.aln`) composed seven kernels (`os.access`, `os.net_access`, `os.ui_access`, `os.dev_access`, `os.boot_access`, `os.net_wl_access`, `os.vault_access`) across 33 extracted roots and 64 public (`108` total) Init-only Lean 4.36.0 theorems. Four new zero-import scalar kernels landed since:
 
-- **AlienNet V3 IPv6 & NDP** ([`lib/os/net_ipv6_access.aln`](../../../lib/os/net_ipv6_access.aln), 302 LOC; `OsNetIpv6Safety.lean`).
-- **AlienNet V3 Bounded TCP Server & Loopback Confinement** ([`lib/os/net_tcp_srv_access.aln`](../../../lib/os/net_tcp_srv_access.aln), 468 LOC; `OsNetTcpSrvSafety.lean`).
+- **AlienNet V3 IPv6 & NDP** ([`lib/os/net_proto_mods/net_ipv6_access.aln`](../../../lib/os/net_proto_mods/net_ipv6_access.aln), 302 LOC; `OsNetIpv6Safety.lean`).
+- **AlienNet V3 Bounded TCP Server & Loopback Confinement** ([`lib/os/net_proto_mods/net_tcp_srv_access.aln`](../../../lib/os/net_proto_mods/net_tcp_srv_access.aln), 468 LOC; `OsNetTcpSrvSafety.lean`).
 - **AlienKey Vault V2 Portability, COSE Hardware Unlock, UV=1 Passkeys & `AOSVLTSYNC1` Sync** ([`lib/os/vault_v2_access.aln`](../../../lib/os/vault_v2_access.aln), 218 LOC; `bench/verify/vault/OsVaultV2Safety.lean`).
 - **Desktop Shell V2 Clipboard (`SYSTGT-CLIPBOARD = 8`), `TC-STORE` App Store (`dom 64..99`) & `MediaSlotState`** ([`lib/os/ui_v2_sm.aln`](../../../lib/os/ui_v2_sm.aln), 451 LOC; `OsUiV2SmSafety.lean`).
 
@@ -27,10 +27,10 @@ V3 (`AOSW3`) composes all **11 AlienOS decision kernels** in one pure scalar lay
 
 Every V3 root invokes exported functions of the four frozen kernels directly rather than restating their predicates; every helper is pure, non-recursive `fx*` scalar arithmetic with zero imports, already extracted by `build/alien-lean` into its `*Extracted.lean`:
 
-- **`lib/os/net_ipv6_access.aln` (`:as v6`):**
+- **`lib/os/net_proto_mods/net_ipv6_access.aln` (`:as v6`):**
   - Constants: `V6-MIN-PMTU = 1280`, `V6-MAX-ONLINK-MTU = 1500`, `V6-MIN-MSS = 1220`, `V6-HDR-OVERHEAD = 60`, `V6-NDP-MAX-ENTRIES = 256`, `V6-NDP-MAX-PENDING = 32`.
   - Roots: `os-net-v6-link-local-p`, `os-net-v6-hdr-ok`, `os-net-v6-icmp-type-ok`, `os-net-v6-wire-addr-ok`, `os-net-v6-wire-src-ok`, `os-net-v6-norm-family`, `os-net-v6-ifc-finalize`, `os-net-v6-ptb-admit-p`, `os-net-v6-pmtu-clamp`, `os-net-v6-mss-clamp`, `os-net-v6-ndp-cache-ok`, `os-net-v6-ndp-tx-ok`.
-- **`lib/os/net_tcp_srv_access.aln` (`:as srv`):**
+- **`lib/os/net_proto_mods/net_tcp_srv_access.aln` (`:as srv`):**
   - Constants: `SRV-MAX-LISTENERS = 8`, `SRV-MAX-SYN-BACKLOG = 32`, `SRV-MAX-ACCEPT-QUEUE = 16`, `SRV-MAX-SYN-PER-SRC = 4`, `SRV-MAX-SYN-PER-SEC = 64`, `SRV-ACCEPT-QUEUE-TTL-MS = 30000`, `SRV-MIN-MSS-V4 = 536`, `SRV-MIN-MSS-V6 = 1220`.
   - Roots: `os-net-tcp-srv-listen-ok`, `os-net-tcp-srv-syn-admit-ok`, `os-net-tcp-srv-accept-ok`, `os-net-tcp-srv-tx-ok`, `os-net-tcp-srv-rx-pub-ok`, `os-net-loopback-event-class-ok`, `os-net-loopback-join-ok`.
 - **`lib/os/vault_v2_access.aln` (`:as vlt2`):** roots `os-vlt-v2-import-ok` (`op = 128`), `os-vlt-v2-export-ok` (`op = 256`), `os-vlt-v2-restore-ok` (`op = 1024`), `os-vlt-v2-hw-unlock-ok`, `os-vlt-v2-pass-only-allowed-p`, `os-vlt-v2-passkey-uv1-admit-ok` (`op = 2048`), `os-vlt-v2-passkey-uv1-sign-ok`, `os-vlt-v2-sync-wire-admit-ok`, `os-vlt-v2-sync-merge-pick`, `os-vlt-v2-group-op-ok` (`op = 4096`), `os-vlt-v2-group-ctrl-recv-ok`.

@@ -4003,28 +4003,28 @@
          (rv-os-ui-v2-sm-roots))
     (vec "OsUiV2SmSafety" 'proof "bench/verify/os/ui/OsUiV2SmSafety.lean" nil nil)
     (vec "AlienOsDesktopEndToEnd" 'proof "bench/verify/os/ui/AlienOsDesktopEndToEnd.lean" nil nil)
-    (vec "OsNetAccessExtracted" 'extracted "bench/verify/os/net/OsNetAccessExtracted.lean" "lib/os/net_access.aln"
+    (vec "OsNetAccessExtracted" 'extracted "bench/verify/os/net/OsNetAccessExtracted.lean" "lib/os/net_mods/net_access.aln"
          (rv-os-net-access-roots))
     (vec "OsNetAccessSafety" 'proof "bench/verify/os/net/OsNetAccessSafety.lean" nil nil)
     (vec "OsNetAccessObligations" 'proof "bench/verify/os/net/OsNetAccessObligations.lean" nil nil)
     (vec "AlienOsNetCert" 'proof "bench/verify/os/net/AlienOsNetCert.lean" nil nil)
     (vec "OsNetAccessBridge" 'proof "bench/verify/os/net/OsNetAccessBridge.lean" nil nil)
-    (vec "OsNetTcpExtracted" 'extracted "bench/verify/os/net/OsNetTcpExtracted.lean" "lib/os/net_tcp_access.aln"
+    (vec "OsNetTcpExtracted" 'extracted "bench/verify/os/net/OsNetTcpExtracted.lean" "lib/os/net_proto_mods/net_tcp_access.aln"
          (rv-os-net-tcp-access-roots))
     (vec "OsNetTcpSafety" 'proof "bench/verify/os/net/OsNetTcpSafety.lean" nil nil)
-    (vec "OsNetIpv6Extracted" 'extracted "bench/verify/os/net/OsNetIpv6Extracted.lean" "lib/os/net_ipv6_access.aln"
+    (vec "OsNetIpv6Extracted" 'extracted "bench/verify/os/net/OsNetIpv6Extracted.lean" "lib/os/net_proto_mods/net_ipv6_access.aln"
          (rv-os-net-ipv6-access-roots))
     (vec "OsNetIpv6Safety" 'proof "bench/verify/os/net/OsNetIpv6Safety.lean" nil nil)
-    (vec "OsNetTcpSrvExtracted" 'extracted "bench/verify/os/net/OsNetTcpSrvExtracted.lean" "lib/os/net_tcp_srv_access.aln"
+    (vec "OsNetTcpSrvExtracted" 'extracted "bench/verify/os/net/OsNetTcpSrvExtracted.lean" "lib/os/net_proto_mods/net_tcp_srv_access.aln"
          (rv-os-net-tcp-srv-access-roots))
     (vec "OsNetTcpSrvSafety" 'proof "bench/verify/os/net/OsNetTcpSrvSafety.lean" nil nil)
-    (vec "OsNetTlsNativeExtracted" 'extracted "bench/verify/os/net/OsNetTlsNativeExtracted.lean" "lib/os/net_tls_access.aln"
+    (vec "OsNetTlsNativeExtracted" 'extracted "bench/verify/os/net/OsNetTlsNativeExtracted.lean" "lib/os/net_proto_mods/net_tls_access.aln"
          (rv-os-net-tls-access-roots))
     (vec "OsNetTlsNativeSafety" 'proof "bench/verify/os/net/OsNetTlsNativeSafety.lean" nil nil)
-    (vec "OsNetQuicExtracted" 'extracted "bench/verify/os/net/OsNetQuicExtracted.lean" "lib/os/net_quic_access.aln"
+    (vec "OsNetQuicExtracted" 'extracted "bench/verify/os/net/OsNetQuicExtracted.lean" "lib/os/net_proto_mods/net_quic_access.aln"
          (rv-os-net-quic-access-roots))
     (vec "OsNetQuicSafety" 'proof "bench/verify/os/net/OsNetQuicSafety.lean" nil nil)
-    (vec "OsNetH3Extracted" 'extracted "bench/verify/os/net/OsNetH3Extracted.lean" "lib/os/net_h3_access.aln"
+    (vec "OsNetH3Extracted" 'extracted "bench/verify/os/net/OsNetH3Extracted.lean" "lib/os/net_proto_mods/net_h3_access.aln"
          (rv-os-net-h3-access-roots))
     (vec "OsNetH3Safety" 'proof "bench/verify/os/net/OsNetH3Safety.lean" nil nil)
     (vec "OsNetBrowserTabExtracted" 'extracted "bench/verify/os/net/OsNetBrowserTabExtracted.lean"
@@ -4035,7 +4035,7 @@
 (def rv-modules-os-net-vault ()
   (list
     (vec "OsNetHardeningExtracted" 'extracted "bench/verify/os_net_extract/OsNetHardeningExtracted.lean"
-         "lib/os/net_quic_reasm.aln,lib/os/net_h2.aln,lib/os/net_tcp_srv.aln,lib/os/net_tcp_srv_access.aln"
+         "lib/os/net_proto_mods/net_quic_reasm.aln,lib/os/net_proto_mods/net_h2.aln,lib/os/net_proto_mods/net_tcp_srv.aln,lib/os/net_proto_mods/net_tcp_srv_access.aln"
          (cat "quic-reasm-max-segs,os-net-quic-compute-pto-from-rtt,"
               "h2-max-header-table-size,h2-max-header-list-size,h2-max-headers,"
               "hpack-entry-size,os-net-h2-hpack-dyn-new,"
@@ -4046,12 +4046,12 @@
                "  (def SRV-COOKIE-ROTATE-MS " "  (def SRV-MAX-CONSUMED-COOKIES "))
     (vec "OsNetHardeningSafety" 'proof "bench/verify/os/net/OsNetHardeningSafety.lean" nil nil)
     (vec "OsNetHardeningExtractionProofs" 'proof "bench/verify/os_net_extract/OsNetHardeningExtractionProofs.lean" nil nil)
-    (vec "OsNetWlExtracted" 'extracted "bench/verify/os/net/OsNetWlExtracted.lean" "lib/os/net_wl_access.aln"
+    (vec "OsNetWlExtracted" 'extracted "bench/verify/os/net/OsNetWlExtracted.lean" "lib/os/net_wl_mods/net_wl_access.aln"
          (rv-os-net-wl-access-roots))
     (vec "OsNetWlSafety" 'proof "bench/verify/os/net/OsNetWlSafety.lean" nil nil)
     (vec "OsNetWlObligations" 'proof "bench/verify/os/net/OsNetWlObligations.lean" nil nil)
     (vec "OsNetWlSmExtracted" 'extracted "bench/verify/os_net_extract/OsNetWlSmExtracted.lean"
-         "lib/os/net_wl_abi.aln,lib/os/net_wpan.aln"
+         "lib/os/net_wl_mods/net_wl_abi.aln,lib/os/net_radio_mods/net_wpan.aln"
          (cat "wl-radio-active,wl-radio-rfkill-reserved,wl-radio-requalifying,wl-radio-dead,"
               "wl-pub-seq-max,wl-gate-epoch-max,wl-pending-closes-max,wl-handle-epoch-max,wl-tx-gate-epoch-max,"
               "wl-pub-word-exhausted-p,wl-radio-state-project,wl-ble-handle-encrypted-p,wl-ble-live-sec-gen,"
@@ -4067,11 +4067,11 @@
     (vec "OsNetWlSmSafety" 'proof "bench/verify/os/net/OsNetWlSmSafety.lean" nil nil)
     (vec "OsNetWlSmExtractionProofs" 'proof "bench/verify/os_net_extract/OsNetWlSmExtractionProofs.lean" nil nil)
     (vec "AlienOsWlCert" 'proof "bench/verify/os/net/AlienOsWlCert.lean" nil nil)
-    (vec "OsNetWlV4Extracted" 'extracted "bench/verify/os/net/OsNetWlV4Extracted.lean" "lib/os/net_wl_v4_access.aln"
+    (vec "OsNetWlV4Extracted" 'extracted "bench/verify/os/net/OsNetWlV4Extracted.lean" "lib/os/net_wl_mods/net_wl_v4_access.aln"
          (rv-os-net-wl-v4-access-roots))
     (vec "OsNetWlV4Safety" 'proof "bench/verify/os/net/OsNetWlV4Safety.lean" nil nil)
     (vec "OsNetWlV4SmExtracted" 'extracted "bench/verify/os_net_extract/OsNetWlV4SmExtracted.lean"
-         "lib/os/net_wl_abi_v4.aln,lib/os/net_ble_v4.aln,lib/os/net_wl_failover.aln"
+         "lib/os/net_wl_mods/net_wl_abi_v4.aln,lib/os/net_radio_mods/net_ble_v4.aln,lib/os/net_wl_mods/net_wl_failover.aln"
          (cat "aoswl1-version-v2,max-ble-conns-v4,vlt-kind-os-ble-bond,"
               "ble-v4-slot-free,ble-v4-slot-active,ble-v4-slot-retiring,"
               "vlt-lock-unlocked,vlt-lock-locking,vlt-lock-locked,vlt-lock-terminal,"
@@ -4095,7 +4095,7 @@
          (rv-os-net-wl-v4-comp-roots))
     (vec "OsNetWlV4CompSafety" 'proof "bench/verify/os/net/OsNetWlV4CompSafety.lean" nil nil)
     (vec "ExtractedOsNetFreestanding" 'extracted "bench/verify/os/extract/ExtractedOsNetFreestanding.lean"
-         "lib/os/net_freestanding.aln" "os-net-freestanding")
+         "lib/os/net_mods/net_freestanding.aln" "os-net-freestanding")
     (vec "OsNetFreestandingBridge" 'proof "bench/verify/os/net/OsNetFreestandingBridge.lean" nil nil)
     (vec "OsVaultExtracted" 'extracted "bench/verify/vault/OsVaultExtracted.lean" "lib/os/vault_access.aln"
          (rv-os-vault-access-roots))
@@ -4256,7 +4256,7 @@
                            (list "rev-onto" "evq-ins" "evq-merge")))))
     (vec "OsIpcCapTypedProofs" 'proof "bench/verify/os/typed_extract/OsIpcCapTypedProofs.lean" nil nil)
     (vec "OsNetHardeningTypedExtracted" 'extracted-typed "bench/verify/os/typed_extract/OsNetHardeningTypedExtracted.lean"
-         "lib/os/net_quic_reasm.aln,lib/os/net_h2.aln,lib/os/net_wl_abi.aln,lib/os/net_wpan.aln,lib/os/net_wl_failover.aln"
+         "lib/os/net_proto_mods/net_quic_reasm.aln,lib/os/net_proto_mods/net_h2.aln,lib/os/net_wl_mods/net_wl_abi.aln,lib/os/net_radio_mods/net_wpan.aln,lib/os/net_wl_mods/net_wl_failover.aln"
          (cat "quic-reasm-max-segs,quic-max-alloc-bytes,os-net-quic-compute-pto-from-rtt,"
               "os-net-quic-replay-mark-fields,os-net-quic-record-tx-pkt,sum-pkts-loop,"
               "os-net-quic-sum-pkts,ack-credit-loop,os-net-quic-ack-credit-pkts,"
@@ -4275,18 +4275,18 @@
               "fo-ifc-up,fo-ifc-fencing,fo-ifc-down,fo-ifc-starting,fo-ifc-dead,"
               "valid-transition-p,compute-active-id,ctx-is-unauth-p")
          (cons 'parsed
-               (list (list "lib/os/net_quic_reasm.aln" "os.net_quic_reasm"
+               (list (list "lib/os/net_proto_mods/net_quic_reasm.aln" "os.net_quic_reasm"
                            (list "quic-reasm-max-segs" "quic-max-alloc-bytes"
                                  "os-net-quic-compute-pto-from-rtt" "os-net-quic-replay-mark-fields"
                                  "os-net-quic-record-tx-pkt" "sum-pkts-loop" "os-net-quic-sum-pkts"
                                  "ack-credit-loop" "os-net-quic-ack-credit-pkts"
                                  "ct-eq-bytes" "os-net-quic-ct-eq-str"))
-                     (list "lib/os/net_h2.aln" "os.net_h2"
+                     (list "lib/os/net_proto_mods/net_h2.aln" "os.net_h2"
                            (list "h2-max-header-table-size" "h2-max-header-list-size"
                                  "h2-max-headers" "h2-err-compression-error"
                                  "h2dyntable" "hpack-entry-size" "os-net-h2-hpack-dyn-new"
                                  "dyn-evict-rev" "dyn-evict" "os-net-h2-hpack-dyn-insert"))
-                     (list "lib/os/net_wl_abi.aln" "os.net_wl_abi"
+                     (list "lib/os/net_wl_mods/net_wl_abi.aln" "os.net_wl_abi"
                            (list "wl-radio-active" "wl-radio-rfkill-reserved"
                                  "wl-radio-requalifying" "wl-radio-dead"
                                  "wl-pub-seq-max" "wl-gate-epoch-max" "wl-pending-closes-max"
@@ -4294,13 +4294,13 @@
                                  "scanpubcommit" "radiogateword" "blehandleword" "bletxgateword"
                                  "wl-pub-word-exhausted-p" "wl-radio-state-project"
                                  "wl-ble-handle-encrypted-p" "wl-ble-live-sec-gen"))
-                     (list "lib/os/net_wpan.aln" "os.net_wpan"
+                     (list "lib/os/net_radio_mods/net_wpan.aln" "os.net_wpan"
                            (list "wpan-tx-fc-max" "wpan-rx-fc-max" "wpan-tx-block-stride"
                                  "wpan-op-trx-off-set" "wpan-op-phy-config-read"
                                  "wpan-op-rx-fifo-flush" "wpan-op-key-ram-init"
                                  "wpan-op-tx-enable" "wpan-op-rx-enable"
                                  "wpan-requal-init-op-allowed-p" "wpan-tag-len-for-sec-level"))
-                     (list "lib/os/net_wl_failover.aln" "os.net_wl_failover"
+                     (list "lib/os/net_wl_mods/net_wl_failover.aln" "os.net_wl_failover"
                            (list "fo-ifc-up" "fo-ifc-fencing" "fo-ifc-down"
                                  "fo-ifc-starting" "fo-ifc-dead" "dualstackifcctx"
                                  "valid-transition-p" "compute-active-id" "ctx-is-unauth-p")))))
@@ -4553,7 +4553,7 @@
        "os.ui_v2_sm/os-ui-v2-hw-media-retire-complete-ok"))
 
 ;; alien-lean roots of OsNetAccessExtracted: all 44 pure functions of the zero-import AlienNet decision kernel
-;; lib/os/net_access.aln (docs/ALIEN-OS-NETWORKING-DESIGN.md Section 3.3), extracted from the whole module.
+;; lib/os/net_mods/net_access.aln (docs/ALIEN-OS-NETWORKING-DESIGN.md Section 3.3), extracted from the whole module.
 (def rv-os-net-access-roots ()
   (cat "os-net-valid-id-p,os-net-valid-ts-p,os-net-flag-p,os-net-mask-p,os-net-bit-p,os-net-lease-ok,"
        "os-net-hop-ok,os-net-chain-alive,os-net-octet-p,os-net-v4-deny-p,os-net-v4-lan-p,os-net-zone-v4,"
@@ -4567,7 +4567,7 @@
        "os-net-admin-allowed-core"))
 
 ;; alien-lean roots of OsNetTcpExtracted: all 48 pure functions of the zero-import AlienNet v2 TCP decision kernel
-;; lib/os/net_tcp_access.aln (docs/ALIEN-OS-NETWORKING-V2-DESIGN.md Section 2.5), extracted from the whole module.
+;; lib/os/net_proto_mods/net_tcp_access.aln (docs/ALIEN-OS-NETWORKING-V2-DESIGN.md Section 2.5), extracted from the whole module.
 (def rv-os-net-tcp-access-roots ()
   (cat "os-net-tcp-valid-id-p,os-net-tcp-valid-ts-p,os-net-tcp-flag-p,os-net-tcp-lease-ok,"
        "os-net-tcp-u32,os-net-tcp-seq-diff,os-net-tcp-seq-lt,os-net-tcp-seq-le,os-net-tcp-seq-ge,"
@@ -4584,7 +4584,7 @@
        "os-net-tcp-reachable-tuple-p,os-net-tcp-classify-permit"))
 
 ;; alien-lean roots of OsNetIpv6Extracted: all 27 pure functions of the zero-import AlienNet v3 IPv6/NDP kernel
-;; lib/os/net_ipv6_access.aln (docs/ALIEN-OS-NETWORKING-V3-DESIGN.md Section 7.1).
+;; lib/os/net_proto_mods/net_ipv6_access.aln (docs/ALIEN-OS-NETWORKING-V3-DESIGN.md Section 7.1).
 (def rv-os-net-ipv6-access-roots ()
   (cat "os-net-v6-flag-p,os-net-v6-hextet-p,os-net-v6-addrs-valid-p,os-net-v6-zero80-p,os-net-v6-unspecified-p,"
        "os-net-v6-loopback-p,os-net-v6-multicast-p,os-net-v6-link-local-p,os-net-v6-mapped-v4-p,os-net-v6-nat64-p,"
@@ -4594,7 +4594,7 @@
        "os-net-v6-ndp-cache-ok,os-net-v6-ndp-tx-ok"))
 
 ;; alien-lean roots of OsNetTcpSrvExtracted: all 24 pure functions of the zero-import AlienNet v3 TCP server kernel
-;; lib/os/net_tcp_srv_access.aln (docs/ALIEN-OS-NETWORKING-V3-DESIGN.md Section 7.1).
+;; lib/os/net_proto_mods/net_tcp_srv_access.aln (docs/ALIEN-OS-NETWORKING-V3-DESIGN.md Section 7.1).
 (def rv-os-net-tcp-srv-access-roots ()
   (cat "os-net-tcp-srv-valid-id-p,os-net-tcp-srv-valid-ts-p,os-net-tcp-srv-flag-p,os-net-tcp-srv-u32,"
        "os-net-tcp-srv-seq-diff,os-net-tcp-srv-seq-lt,os-net-tcp-srv-zone-sink,os-net-tcp-srv-eff-conn-room,"
@@ -4605,7 +4605,7 @@
        "os-net-tcp-srv-mss-tw-ok"))
 
 ;; alien-lean roots of OsNetTlsNativeExtracted: all 20 pure functions of the zero-import AlienNet v3 native TLS 1.3 kernel
-;; lib/os/net_tls_access.aln (docs/ALIEN-OS-NETWORKING-V3-DESIGN.md Section 7.1).
+;; lib/os/net_proto_mods/net_tls_access.aln (docs/ALIEN-OS-NETWORKING-V3-DESIGN.md Section 7.1).
 (def rv-os-net-tls-access-roots ()
   (cat "os-net-tls-flag-p,os-net-tls-state-ok,os-net-tls-terminal-p,os-net-tls-state-step,"
        "os-net-tls-ready-ok,os-net-tls-ready-cut-ok,os-net-tls-app-tx-ok,os-net-tls-app-rx-ok,"
@@ -4615,7 +4615,7 @@
        "os-net-tls-abort-scrub-ok,os-net-tls-alert-post-ok"))
 
 ;; alien-lean roots of OsNetQuicExtracted: all 36 pure functions of the zero-import AlienNet v3 QUIC v1 client kernel
-;; lib/os/net_quic_access.aln (docs/ALIEN-OS-NETWORKING-V3-DESIGN.md Section 7.1).
+;; lib/os/net_proto_mods/net_quic_access.aln (docs/ALIEN-OS-NETWORKING-V3-DESIGN.md Section 7.1).
 (def rv-os-net-quic-access-roots ()
   (cat "os-net-quic-flag-p,os-net-quic-space-ok,os-net-quic-state-ok,os-net-quic-pn-valid-p,"
        "os-net-quic-pn-reconstruct,os-net-quic-replay-ok,os-net-quic-pn-replay-ok,"
@@ -4631,7 +4631,7 @@
        "os-net-quic-local-tx-ku-ok,os-net-quic-prev-key-retain-ok"))
 
 ;; alien-lean roots of OsNetH3Extracted: all 23 pure functions of the zero-import AlienNet v3 HTTP/3 & QPACK kernel
-;; lib/os/net_h3_access.aln (docs/ALIEN-OS-NETWORKING-V3-DESIGN.md Section 7.1).
+;; lib/os/net_proto_mods/net_h3_access.aln (docs/ALIEN-OS-NETWORKING-V3-DESIGN.md Section 7.1).
 (def rv-os-net-h3-access-roots ()
   (cat "os-net-h3-flag-p,os-net-h3-vlq-limbs-ok,os-net-h3-vlq-proj-len,os-net-h3-vlq-len-ok,"
        "os-net-h3-vlq-proj-stream-id,os-net-h3-vlq-id-ok,os-net-h3-vlq-proj-goaway,"
@@ -4642,7 +4642,7 @@
        "os-net-h3-settings-ok,os-net-h3-frame-reserved-acc-p,os-net-h3-frame-allowed-ok,"
        "os-net-h3-k7-credit-ok"))
 
-;; alien-lean roots of OsNetWlV4Extracted: all 13 additive pure roots of lib/os/net_wl_v4_access.aln.
+;; alien-lean roots of OsNetWlV4Extracted: all 13 additive pure roots of lib/os/net_wl_mods/net_wl_v4_access.aln.
 (def rv-os-net-wl-v4-access-roots ()
   (cat "os-wl-v4-ble-slot-ok,os-wl-v4-ble-bond-resume-ok,os-wl-v4-wifi-auth-ok,"
        "os-wl-v4-ft-roam-ok,os-wl-v4-failover-route-ok,os-wl-v4-usb-drain-fence-ok,"
@@ -4666,7 +4666,7 @@
        "browser-tab-ticket-custody-ok,browser-tab-ipc-prov-ok,browser-tab-publish-cut-ok"))
 
 ;; alien-lean roots of OsNetWlExtracted: all 23 pure functions of the zero-import AlienOS Wireless
-;; decision kernel lib/os/net_wl_access.aln (docs/ALIEN-OS-WIRELESS-DESIGN.md Section 7.1).
+;; decision kernel lib/os/net_wl_mods/net_wl_access.aln (docs/ALIEN-OS-WIRELESS-DESIGN.md Section 7.1).
 (def rv-os-net-wl-access-roots ()
   (cat "os-wl-valid-id-p,os-wl-valid-ts-p,os-wl-flag-p,os-wl-lease-ok,os-wl-rfkill-clear-p,"
        "os-wl-driver-role-ok,os-wl-fw-stage-ok,os-wl-scan-admit-ok,os-wl-scan-deliver-ok,"
@@ -11271,7 +11271,7 @@
         "Redundant_derive_allowed_core_child_scheme_class" "Redundant_derive_allowed_core_child_zones_le7"))
 
 ;; Required qualified theorem names for AlienOsNetCert.lean (the Section 9.3 certified properties and the
-;; two table-bound witnesses emitted by lib/os/net_cert.aln).
+;; two table-bound witnesses emitted by lib/os/net_mods/net_cert.aln).
 (def rv-aliennet-cert-required ()
   (rv-prefix-names "AlienOsNetCert."
     (list "manifest_aosn1_digests_pinned" "manifest_files_never_net" "manifest_alienpic_flow_only"
@@ -14790,7 +14790,7 @@
                            (t "")))
               (runner (rv-tool-path root "alien-run"))
               (ext (if (fx> (len sroot) 0) (sh/path-join sroot "tools/os_unified_extract.aln") ""))
-              (nested-rel "lib/os/net_freestanding.aln")
+              (nested-rel "lib/os/net_mods/net_freestanding.aln")
               (flat-rel "lib/os_net_freestanding.aln")
               (nested-p (sh/path-join root nested-rel))
               (flat-p (sh/path-join root flat-rel))
@@ -15551,7 +15551,7 @@
                "(OsAccessExtracted.lean from lib/os/access.aln, OsBootAccessExtracted.lean from "
                "lib/os/boot_access.aln, OsDevAccessExtracted.lean from lib/os/dev_access.aln, "
                "OsUiAccessExtracted.lean from lib/os/ui_access.aln, OsNetAccessExtracted.lean from "
-               "lib/os/net_access.aln)"))
+               "lib/os/net_mods/net_access.aln)"))
     (list "alienhal-extract" 'flag nil nil "Regenerate the checked-in extracted HW-HAL Proven Device Access module bench/verify/os/OsDevAccessExtracted.lean from lib/os/dev_access.aln")
     (list "media-extract" 'flag nil nil "Regenerate the checked-in extracted mobile-media module bench/verify/media/MediaExtracted.lean from lib/png_geom.aln")
     (list "touch-extract" 'flag nil nil "Regenerate the checked-in extracted AlienTouch module bench/verify/touch/TouchExtracted.lean from lib/touch/{proto_ids,aot_arm64_enc,layout_v2}.aln")

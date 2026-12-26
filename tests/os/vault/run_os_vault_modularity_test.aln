@@ -326,8 +326,8 @@
          (b3 (check-closure b2 "T0-boot" "lib/os/boot_access.aln" "os.vault" t))
          (b4 (check-closure b3 "T1-AlienFS" "lib/os/fs_core.aln" "os.vault" nil))
          (b5 (check-closure b4 "T1-Enc" "lib/os/fs_crypto.aln" "os.vault" nil))
-         (b6 (check-closure b5 "T1-TLS" "lib/os/net_t1_tls_loop.aln" "os.vault" nil))
-         (b7 (check-closure b6 "T1-UDP" "lib/os/net_core_t1.aln" "os.vault" nil))
+         (b6 (check-closure b5 "T1-TLS" "lib/os/net_proto_mods/net_t1_tls_loop.aln" "os.vault" nil))
+         (b7 (check-closure b6 "T1-UDP" "lib/os/net_mods/net_core_t1.aln" "os.vault" nil))
          (b8 (check-closure b7 "Browser-Cold" "examples/alien_browser/browser_wasm_web.aln" "os.vault" nil))
          ;; Verify BOTH v1 vaultd_wasm.aln AND v2 vaultd_v2_wasm.aln have ZERO transitive PQ (os.vault_pq_*) closure!
          (b8a (check-closure b8 "vaultd v1" "examples/alien_os/desktop/vaultd_wasm.aln" "os.vault_pq_" nil))

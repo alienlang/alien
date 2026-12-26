@@ -760,9 +760,9 @@
 ;; 8. Check 6 -- os.net_client Application Boundary Check
 ;; ---------------------------------------------------------------------------
 
-;; Verify lib/os/net_client.aln recursive closure is strictly {os.net_abi, os.net_client, result}.
+;; Verify lib/os/net_mods/net_client.aln recursive closure is strictly {os.net_abi, os.net_client, result}.
 (def- run-check6-client-boundary ((root str)) -> (list (pair str bool)) (!io !fs-ro)
-  (let* ((client-abs (sh/path-join root "lib/os/net_client.aln"))
+  (let* ((client-abs (sh/path-join root "lib/os/net_mods/net_client.aln"))
          (deps (file-import-closure root client-abs))
          (full (s/sort-strings (union-str (list "os.net_client") deps)))
          (want (list "os.net_abi" "os.net_client" "result"))
