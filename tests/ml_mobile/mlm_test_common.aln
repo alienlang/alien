@@ -918,7 +918,7 @@
                (cat "b.pl bfc bfi bfxil bic bl cbnz cbz ccmp cinc clz cmn cneg cmp csel cset csetm csinc csinv csneg "
                     (cat "eon eor extr ldp ldr ldrb ldrh ldrsb ldrsh ldrsw ldur ldurb ldurh lsl lsr madd mov "
                          (cat "movk movn movz msub mul mvn neg nop orr ret ror sbfx sdiv stp str strb strh stur "
-                              "sturb sturh sub subs sxtb sxth sxtw tbnz tbz tst ubfx udiv umaddl umulh uxth "))))
+                              "sturb sturh sub subs sxtb sxth sxtw tbnz tbz tst ubfiz ubfx udiv umaddl umulh uxth "))))
           pad))))
 
   ;; Skip non-whitespace characters from i in s0.
