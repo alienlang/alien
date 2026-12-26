@@ -1,0 +1,422 @@
+;;; bench/ml/vlm/verify_parity_core.aln -- Pure core of the Gate N VLM parity comparator (--caps none).
+;;; Command line, byte-exact NumPy RGB fixtures, parity metrics, thresholds and printed lines.
+;;; Reductions are compensated (Neumaier), and every float limit also demands a 1e-12 margin, because
+;;; compensated Alien arithmetic still isn't bit equality with NumPy and BLAS. A plain sum was off by
+;;; about 2e-11 on one KL case, so the margin alone wouldn't have caught it.
+
+(module verify_parity_core
+  (export StrList Cli Help Bad Settings parse-args help-text Plan plan-parity plan-py plan-script
+          plan-qwen plan-siglip plan-timeout-sec fixed sci-fixed
+          gen-siglip-rgb-b16 gen-qwen-img448-rgb gen-qwen-img224x448-rgb Tensor make-tensor tensor-cos
+          tensor-rel Tok make-tok tok-prefix tok-tf-match Qwen make-qwen qwen-vis448 qwen-vis224
+          qwen-logits elem-count metrics kl token-metrics
+          siglip-line check-siglip qwen-lines check-qwen pass-line worker-output)
+  (import result :as res)
+  (import run_a100_abba_core :as abba)
+  (import vision.vision_core :as vc)
+
+  (type StrList (list str))
+  (type StrMap (map str str))
+
+  ;; Checked settings: the Alien parity binary, the Python worker, both checkpoints and the step limit.
+  (struct Plan (parity str) (py str) (script str) (qwen str) (siglip str) (timeout-sec i64))
+
+  ;; Result of a command line.
+  (data Cli (Help) (Bad (msg str)) (Settings (plan Plan)))
+
+  ;; First required option that is missing, or nil.
+  (def- missing ((names StrList) (given StrMap)) -> (? str)
+    (cond ((null names) nil) ((has given (car names)) (missing (cdr names) given)) (t (car names))))
+
+  ;; Path that no program can mistake for an option.
+  (def- plain-path ((path str)) -> str
+    (if (string-eq-at path 0 "-") (cat "./" path) path))
+
+  ;; Collect "--name VALUE" and "--name=VALUE", last winning as argparse did; dash values need the joined form.
+  (def- scan-args ((args StrList) (given StrMap) (wants-help bool)) -> Cli
+    (if (null args)
+      (let* ((raw (map-get-or given "--step-timeout-sec" "3600"))
+             (secs (if (and (abba/count-p raw 86400) (fx>= (int raw) 1)) (int raw) -1))
+             (absent (missing (list "--parity-bin" "--qwen-dir" "--siglip-dir") given)))
+        (cond
+          ((fx< secs 1) (Bad (cat "invalid --step-timeout-sec " (format-sexp raw) ", want integer 1 to 86400")))
+          (wants-help (Help))
+          ((not (null absent)) (Bad (cat "missing required option " absent)))
+          (t (Settings (make-plan (plain-path (map-get-or given "--parity-bin" ""))
+                                  (plain-path (map-get-or given "--py-bin" "python3"))
+                                  (plain-path (map-get-or given "--hf-script" "bench/ml/vlm/verify_parity.py"))
+                                  (plain-path (map-get-or given "--qwen-dir" ""))
+                                  (plain-path (map-get-or given "--siglip-dir" "")) secs)))))
+      (let* ((arg (car args)) (rest (cdr args)) (eq-at (string-find arg "=" 0)) (joined (fx>= eq-at 0))
+             (flag (if joined (sub arg 0 eq-at) arg))
+             (value (if joined (sub arg (fx+ eq-at 1) (len arg)) (list-head-or rest ""))))
+        (cond
+          ((or (equal arg "--help") (equal arg "-h")) (scan-args rest given t))
+          ((null (member flag (list "--parity-bin" "--qwen-dir" "--siglip-dir"
+                                     "--py-bin" "--hf-script" "--step-timeout-sec")))
+           (Bad (cat "unknown argument " (format-sexp arg))))
+          ((or (equal value "") (and (not joined) (string-eq-at value 0 "-")))
+           (Bad (cat "missing value of " flag)))
+          (t (scan-args (if joined rest (cdr rest)) (put given flag value) wants-help))))))
+
+  ;; Parse the arguments after the program name.
+  (def parse-args ((args StrList)) -> Cli
+    (scan-args args (map) nil))
+
+  ;; Help text, promising only what the runner does.
+  (def help-text () -> str
+    (cat "usage: verify_parity.aln [-h] --parity-bin PROGRAM --qwen-dir DIR --siglip-dir DIR\n"
+         "                         [--py-bin PROGRAM] [--hf-script FILE] [--step-timeout-sec SECONDS]\n\n"
+         "Gate N parity: AlienVLM against the HuggingFace worker (SigLIP and Qwen2.5-VL-7B).\n\n"
+         "  -h, --help                  show this help and exit\n"
+         "  --parity-bin PROGRAM        compiled bench/ml/vlm/test_vlm_parity.cu\n"
+         "  --qwen-dir DIR              Qwen2.5-VL-7B checkpoint\n"
+         "  --siglip-dir DIR            SigLIP-SO400M-384 checkpoint\n"
+         "  --py-bin PROGRAM            Python for the reference worker (default: python3)\n"
+         "  --hf-script FILE            reference worker (default: bench/ml/vlm/verify_parity.py)\n"
+         "  --step-timeout-sec SECONDS  per-step limit, 1..86400 (default: 3600)\n\n"
+         "Stdout carries only the comparator's verdict, worker output goes to stderr, and the exit\n"
+         "status decides.\n\n"
+         "exit status: 0 parity verified; 1 a failed step or threshold; 2 a bad command line\n"))
+
+  ;; Python's f"{x:.Nf}": the ABBA core rounds exactly, and only a zero's sign needs putting back.
+  (def fixed ((x f64) (places i64)) -> str
+    (let ((s (abba/fixed x places)))
+      (if (and (vc/f64-finite? x) (not (string-eq-at s 0 "-"))
+               (or (f64< x 0.0) (and (f64= x 0.0) (not (= (f64->bits x) 0)))))
+        (cat "-" s)
+        s)))
+
+  ;; First index at or after i whose digit isn't zero, or the length.
+  (def- first-nonzero ((s str) (i i64)) -> i64
+    (if (or (fx>= i (len s)) (not (fx= (byte s i) 48))) i (first-nonzero s (fx+ i 1))))
+
+  ;; Python's f"{x:.Ne}", read off the exact decimal expansion fixed already produces. Expanding to
+  ;; 400 places past the point leaves far more digits than the rounding needs, ties included, since a
+  ;; value that sits exactly on a tie terminates there. The digits then round half to even.
+  (def sci-fixed ((x f64) (places i64)) -> str
+    (let ((pl (if (fx< places 0) 0 places)))
+      (cond
+        ((not (vc/f64-finite? x)) (fixed x pl))
+        ((f64= x 0.0) (cat (if (= (f64->bits x) 0) "" "-") (if (fx<= pl 0) "0" (cat "0." (sub (fixed 0.0 pl) 2 (fx+ pl 2)))) "e+00"))
+        (t
+         (let* ((a (vc/f64-abs x))
+                (s (fixed a (fx+ 400 pl)))
+                (dot (string-find s "." 0))
+                (digits (cat (sub s 0 dot) (sub s (fx+ dot 1) (len s))))
+                (first (first-nonzero digits 0)) (d0 (fx- (fx- dot 1) first))
+                (sig (sub digits first (len digits))) (k (fx+ pl 1))
+                (next (byte sig k))
+                (up (or (fx> next 53)
+                        (and (fx= next 53)
+                             (or (fx< (first-nonzero sig (fx+ k 1)) (len sig))
+                                 (fx= (fxand (byte sig (fx- k 1)) 1) 1)))))
+                (n (+ (string-to-number (sub sig 0 k)) (if up 1 0)))
+                (raw (str n)) (carry (fx> (len raw) k))
+                (ds (if carry (sub raw 0 k) raw)) (d (if carry (fx+ d0 1) d0))
+                (eabs (if (fx>= d 0) d (fx- 0 d))))
+           (cat (if (f64< x 0.0) "-" "") (sub ds 0 1)
+                (if (fx<= pl 0) "" (cat "." (sub ds 1 (len ds))))
+                "e" (if (fx>= d 0) "+" "-") (if (fx< eabs 10) (cat "0" (str eabs)) (str eabs))))))))
+
+  ;; NumPy default_rng PCG64 (XSL-RR 128/64) state with its buffered high 32-bit half.
+  (struct Pcg (state int) (has bool) (keep i64))
+
+  ;; Narrow an int known to be below 2^32.
+  (def- small ((x int)) -> i64
+    (if (fixnump x) x 0))
+
+  ;; Low word of the 64-bit pair (hi:lo) rotated right by k in 0..31.
+  (def- rotr-low ((lo i64) (hi i64) (k i64)) -> i64
+    (if (fx= k 0) lo (fxor (fxshr lo k) (fxshl (fxand hi (fx- (fxshl 1 k) 1)) (fx- 32 k)))))
+
+  ;; Next 32-bit word, low half first, matching NumPy pcg64_next32 (increment of default_rng(42)).
+  (def- pcg-next32 ((r Pcg)) -> (pair i64 Pcg)
+    (if (pcg-has r)
+      (cons (pcg-keep r) (make-pcg (pcg-state r) nil 0))
+      (let* ((s (mod (+ (* (pcg-state r) 47026247687942121848144207491837523525) 332724090758049132448979897138935081983)
+                     340282366920938463463374607431768211456))
+             (hi (/ s 18446744073709551616)) (lo (mod s 18446744073709551616)) (h1 (small (/ hi 4294967296)))
+             (x1 (fxxor h1 (small (/ lo 4294967296))))
+             (x0 (fxxor (small (mod hi 4294967296)) (small (mod lo 4294967296))))
+             (rot (fxshr h1 26)) (a1 (if (fx>= rot 32) x0 x1)) (a0 (if (fx>= rot 32) x1 x0)) (k (fxand rot 31)))
+        (cons (rotr-low a0 a1 k) (make-pcg s t (rotr-low a1 a0 k))))))
+
+  ;; Consecutive rng.integers(0, 255, n) calls by Lemire rejection, each call starting on a fresh word.
+  (def- noise-loop ((r Pcg) (frames i64) (n i64) (rem i64) (word i64) (left i64) (out !strbuf)) -> str
+    (cond
+      ((fx<= frames 0) (strbuf-to-str out))
+      ((fx<= rem 0) (noise-loop r (fx- frames 1) n n 0 0 out))
+      ((fx= left 0) (let ((w (pcg-next32 r))) (noise-loop (cdr w) frames n rem (car w) 4 out)))
+      (t
+       (let ((m (fx* (fxand word 255) 255)))
+         (if (fx= (fxand m 255) 0)
+           (noise-loop r frames n rem (fxshr word 8) (fx- left 1) out)
+           (noise-loop r frames n (fx- rem 1) (fxshr word 8) (fx- left 1) (strbuf-push-byte! out (fxshr m 8))))))))
+
+  ;; Append n bytes of rng.integers(-20, 21) + 20 using Lemire rejection on 32-bit words.
+  (def- grain-loop ((r Pcg) (n i64) (out !strbuf)) -> str
+    (if (fx<= n 0)
+      (strbuf-to-str out)
+      (let* ((w (pcg-next32 r)) (m (fx* (car w) 41)))
+        (if (fx< (fxand m 4294967295) 37)
+          (grain-loop (cdr w) n out)
+          (grain-loop (cdr w) (fx- n 1) (strbuf-push-byte! out (fxshr m 32)))))))
+
+  ;; np.linspace(0.0, 1.0, n)[i].
+  (def- linspace-at ((i i64) (n i64)) -> f64
+    (if (fx= i (fx- n 1)) 1.0 (f64* (f64 i) (f64/ 1.0 (f64 (fx- n 1))))))
+
+  ;; Clamp f64 channel value to [0.0, 255.0] and truncate to uint8 (matching np.clip(..., 0, 255).astype(np.uint8)).
+  (def- clip-u8 ((x f64)) -> i64
+    (cond ((vc/f64-le x 0.0) 0) ((vc/f64-ge x 255.0) 255) (t (f64->int x))))
+
+  ;; Single tail-recursive pixel loop filling the n x n 4-quadrant sinusoidal + grain RGB scene.
+  (def- scene-loop ((grain str) (y i64) (x i64) (n i64) (out !strbuf)) -> str
+    (cond
+      ((fx>= y n) (strbuf-to-str out))
+      ((fx>= x n) (scene-loop grain (fx+ y 1) 0 n out))
+      (t
+       (let* ((top (fx< y (fx/ n 2))) (left (fx< x (fx/ n 2)))
+              (br (cond ((and top left) 205.0) (top 50.0) (left 50.0) (t 215.0)))
+              (bg (cond ((and top left) 50.0) (top 185.0) (left 75.0) (t 195.0)))
+              (bb (cond ((and top left) 50.0) (top 55.0) (left 210.0) (t 50.0)))
+              (xx (linspace-at x n)) (yy (linspace-at y n))
+              (tex (f64+ (f64* (f64* 28.0 (vc/f64-sin (f64* (f64* xx (vc/pi)) 16.0))) (vc/f64-cos (f64* (f64* yy (vc/pi)) 16.0)))
+                         (f64* 18.0 (vc/f64-sin (f64* (f64* (f64+ xx yy) (vc/pi)) 24.0)))))
+              (off (fx* (fx+ (fx* y n) x) 3))
+              (gr (f64 (fx- (byte grain off) 20))) (gg (f64 (fx- (byte grain (fx+ off 1)) 20)))
+              (gb (f64 (fx- (byte grain (fx+ off 2)) 20)))
+              ((o1 !strbuf) (strbuf-push-byte! out (clip-u8 (f64+ (f64+ br tex) gr))))
+              ((o2 !strbuf) (strbuf-push-byte! o1 (clip-u8 (f64+ (f64+ bg tex) gg))))
+              ((o3 !strbuf) (strbuf-push-byte! o2 (clip-u8 (f64+ (f64+ bb tex) gb)))))
+         (scene-loop grain y (fx+ x 1) n o3)))))
+
+  ;; SigLIP fixture: 16 frames of 384x384x3 bytes, byte-identical to np.random.default_rng(42).integers(0, 255, ...).
+  (def gen-siglip-rgb-b16 () -> str
+    (noise-loop (make-pcg 274674114334540486603088602300644985544 nil 0) 16 442368 442368 0 0 (strbuf-new 7077888)))
+
+  ;; Qwen 448x448x3 textured 4-quadrant fixture; generator state is default_rng(42) after the 16 SigLIP frames.
+  (def gen-qwen-img448-rgb () -> str
+    (scene-loop (grain-loop (make-pcg 289264904230076344166659539178695988418 t 1988485483) 602112 (strbuf-new 602112))
+                0 0 448 (strbuf-new 602112)))
+
+  ;; Qwen 224x448x3 fixture; generator state is default_rng(42) after the 16 SigLIP frames and the 448x448 grain.
+  (def gen-qwen-img224x448-rgb () -> str
+    (noise-loop (make-pcg 18943739899568228951750293303005834434 t 2392211737) 1 301056 301056 0 0 (strbuf-new 301056)))
+
+  ;; Element count of a raw 32-bit buffer, or -1 when empty or truncated to a partial element.
+  (def elem-count ((raw str)) -> i64
+    (let ((n (len raw)))
+      (if (and (fx> n 0) (fx= (fxand n 3) 0)) (fxshr n 2) -1)))
+
+  ;; One little-endian float32 widened exactly to binary64, as astype(np.float64) did.
+  (def- f32-at ((raw str) (off i64)) -> f64
+    (f32-bits->f64 (bytes-u32-at raw off)))
+
+  ;; One little-endian signed 32-bit token id.
+  (def- i32-at ((raw str) (off i64)) -> i64
+    (let ((u (bytes-u32-at raw off)))
+      (if (fx>= u 2147483648) (fx- u 4294967296) u)))
+
+  ;; Compensated running sum: the total so far plus the low bits each addition rounded away.
+  (struct Sum (s f64) (c f64))
+
+  ;; Add one term, keeping what the rounded addition lost (Neumaier).
+  (def- sum-add ((a Sum) (x f64)) -> Sum
+    (let* ((s (sum-s a)) (t (f64+ s x))
+           (lost (if (vc/f64-ge (vc/f64-abs s) (vc/f64-abs x)) (f64+ (f64- s t) x) (f64+ (f64- x t) s))))
+      (make-sum t (f64+ (sum-c a) lost))))
+
+  ;; Finished sum, and the zero one.
+  (def- sum-done ((a Sum)) -> f64
+    (f64+ (sum-s a) (sum-c a)))
+
+  ;; One tensor pair, the token streams, and everything the Qwen verdict needs.
+  (struct Tensor (cos f64) (rel f64))
+  (struct Tok (got-len i64) (ref-len i64) (prefix i64) (tf-match i64))
+  (struct Qwen (vis448 Tensor) (vis224 Tensor) (logits Tensor) (kl f64) (toks Tok))
+
+  ;; The original's one nonfinite message, reused so a NaN anywhere reads the same.
+  (def- nonfinite () -> str
+    "[FAIL] Gate N: nonfinite tensor value detected")
+
+  ;; One pass over both buffers accumulating the dot product and the three squared norms.
+  (def- metrics-loop ((ref str) (got str) (off i64) (nbytes i64)
+                      (dot Sum) (na2 Sum) (nb2 Sum) (nd2 Sum)) -> (res/Result Tensor str)
+    (if (fx>= off nbytes)
+      (let* ((na (f64sqrt (sum-done na2))) (nb (f64sqrt (sum-done nb2)))
+             (cos (f64/ (sum-done dot) (f64+ (f64* na nb) 1.0e-18)))
+             (rel (f64/ (f64sqrt (sum-done nd2)) (f64+ na 1.0e-18))))
+        (if (and (vc/f64-finite? cos) (vc/f64-finite? rel))
+          (res/Ok (make-tensor cos rel))
+          (res/Err (nonfinite))))
+      (let ((a (f32-at ref off)) (b (f32-at got off)))
+        (if (not (and (vc/f64-finite? a) (vc/f64-finite? b)))
+          (res/Err (nonfinite))
+          (let ((d (f64- a b)))
+            (metrics-loop ref got (fx+ off 4) nbytes (sum-add dot (f64* a b))
+                          (sum-add na2 (f64* a a)) (sum-add nb2 (f64* b b)) (sum-add nd2 (f64* d d))))))))
+
+  ;; Metrics after the shape check flat files allow (element count, as the original's reshape did).
+  (def metrics ((ref str) (got str) (label str) (sep str)) -> (res/Result Tensor str)
+    (let ((rn (elem-count ref)) (gn (elem-count got)) (z (make-sum 0.0 0.0)))
+      (cond
+        ((or (fx<= rn 0) (fx<= gn 0))
+         (res/Err (cat "[FAIL] Gate N: " label "invalid f32 byte size: got=" (str (len got))
+                       " ref=" (str (len ref)))))
+        ((not (fx= rn gn)) (res/Err (cat "[FAIL] Gate N: " label (str gn) sep (str rn))))
+        (t (metrics-loop ref got 0 (len ref) z z z z)))))
+
+  ;; KL pass one: both maxima, rejecting any nonfinite logit on the way.
+  (def- kl-max-loop ((ref str) (got str) (off i64) (nbytes i64) (ma f64) (mb f64))
+      -> (res/Result (pair f64 f64) str)
+    (if (fx>= off nbytes)
+      (res/Ok (cons ma mb))
+      (let ((a (f32-at ref off)) (b (f32-at got off)))
+        (if (not (and (vc/f64-finite? a) (vc/f64-finite? b)))
+          (res/Err (nonfinite))
+          (kl-max-loop ref got (fx+ off 4) nbytes (if (f64> a ma) a ma) (if (f64> b mb) b mb))))))
+
+  ;; KL pass two: compensated softmax denominators, since many exp(-22) after 1.0 is where plain sums drift.
+  (def- kl-sum-loop ((ref str) (got str) (off i64) (nbytes i64) (ma f64) (mb f64) (sa Sum) (sb Sum))
+      -> (pair f64 f64)
+    (if (fx>= off nbytes)
+      (cons (sum-done sa) (sum-done sb))
+      (kl-sum-loop ref got (fx+ off 4) nbytes ma mb
+                   (sum-add sa (vc/f64-exp (f64- (f32-at ref off) ma)))
+                   (sum-add sb (vc/f64-exp (f64- (f32-at got off) mb))))))
+
+  ;; KL pass three: sum(pa * (log(pa + 1e-30) - log(pb + 1e-30))), the original formula term for term.
+  (def- kl-acc-loop ((ref str) (got str) (off i64) (nbytes i64) (ma f64) (mb f64)
+                     (sa f64) (sb f64) (acc Sum)) -> f64
+    (if (fx>= off nbytes)
+      (sum-done acc)
+      (let* ((pa (f64/ (vc/f64-exp (f64- (f32-at ref off) ma)) sa))
+             (pb (f64/ (vc/f64-exp (f64- (f32-at got off) mb)) sb))
+             (term (f64* pa (f64- (vc/f64-log (f64+ pa 1.0e-30)) (vc/f64-log (f64+ pb 1.0e-30))))))
+        (kl-acc-loop ref got (fx+ off 4) nbytes ma mb sa sb (sum-add acc term)))))
+
+  ;; Softmax KL(reference || candidate) over the prefill logits.
+  (def kl ((ref str) (got str)) -> (res/Result f64 str)
+    (let ((rn (elem-count ref)) (gn (elem-count got)) (z (make-sum 0.0 0.0)))
+      (cond
+        ((or (fx<= rn 0) (fx<= gn 0))
+         (res/Err (cat "[FAIL] Gate N: invalid logit f32 byte size: got=" (str (len got))
+                       " ref=" (str (len ref)))))
+        ((not (fx= rn gn))
+         (res/Err (cat "[FAIL] Gate N: logit shape mismatch: ref=(" (str rn) ",) got=(" (str gn) ",)")))
+        (t
+         (let ((a0 (f32-at ref 0)) (b0 (f32-at got 0)))
+           (if (not (and (vc/f64-finite? a0) (vc/f64-finite? b0)))
+             (res/Err (nonfinite))
+             (match (kl-max-loop ref got 4 (len ref) a0 b0)
+               ((res/Err e) (res/Err e))
+               ((res/Ok mm)
+                (let* ((sums (kl-sum-loop ref got 0 (len ref) (car mm) (cdr mm) z z))
+                       (v (kl-acc-loop ref got 0 (len ref) (car mm) (cdr mm) (car sums) (cdr sums) z)))
+                  (if (vc/f64-finite? v)
+                    (res/Ok v)
+                    (res/Err "[FAIL] Gate N: nonfinite KL divergence detected")))))))))))
+
+  ;; One token pass: the common prefix stops growing at the first difference, teacher-forced matches don't.
+  (def- token-loop ((ref str) (got str) (tf str) (i i64) (n i64) (prefix i64) (same bool) (tfm i64))
+      -> (pair i64 i64)
+    (if (fx>= i n)
+      (cons prefix tfm)
+      (let* ((off (fxshl i 2)) (g (i32-at got off))
+             (still (and same (fx< off (len ref)) (fx= (i32-at ref off) g))))
+        (token-loop ref got tf (fx+ i 1) n (if still (fx+ prefix 1) prefix) still
+                    (if (fx= (i32-at tf off) g) (fx+ tfm 1) tfm)))))
+
+  ;; Token metrics; teacher-forced argmax holds exactly one entry per token, not a slice of a longer file.
+  (def token-metrics ((ref str) (got str) (tf str)) -> (res/Result Tok str)
+    (let ((gn (elem-count got)) (rn (elem-count ref)) (tn (elem-count tf)))
+      (cond
+        ((or (fx< gn 1) (fx> gn 64))
+         (res/Err (cat "[FAIL] Gate N: invalid got_toks shape (" (str (if (fx< gn 0) 0 gn)) ",)")))
+        ((or (fx< rn 1) (fx> rn 64))
+         (res/Err (cat "[FAIL] Gate N: invalid ref_toks shape (" (str (if (fx< rn 0) 0 rn)) ",)")))
+        ((not (fx= tn gn))
+         (res/Err (cat "[FAIL] Gate N: invalid tf_argmax shape (" (str (if (fx< tn 0) 0 tn))
+                       ",) for " (str gn) " tokens")))
+        (t
+         (let ((pt (token-loop ref got tf 0 gn 0 t 0)))
+           (res/Ok (make-tok gn rn (car pt) (cdr pt))))))))
+
+  ;; One SigLIP line, batch right-aligned in two columns.
+  (def siglip-line ((batch i64) (m Tensor)) -> str
+    (cat "[Gate N] SigLIP B=" (if (fx< batch 10) (cat " " (str batch)) (str batch))
+         ": cos=" (fixed (tensor-cos m) 6) " rel_l2=" (fixed (tensor-rel m) 6) "\n"))
+
+  ;; SigLIP needs cosine >= 0.9995 and relative L2 <= 0.015, each with the 1e-12 rounding margin.
+  (def check-siglip ((batch i64) (m Tensor)) -> (res/Result bool str)
+    (if (and (vc/f64-finite? (tensor-cos m)) (vc/f64-finite? (tensor-rel m))
+             (vc/f64-ge (tensor-cos m) (f64+ 0.9995 1.0e-12)) (vc/f64-le (tensor-rel m) (f64- 0.015 1.0e-12)))
+      (res/Ok t)
+      (res/Err (cat "[FAIL] Gate N: SigLIP B=" (str batch) " parity fail: cos=" (fixed (tensor-cos m) 6)
+                    " rel=" (fixed (tensor-rel m) 6)))))
+
+  ;; The four Qwen lines. Logit relative L2 is printed but never gated, here or in the original.
+  (def qwen-lines ((q Qwen)) -> str
+    (let ((v (qwen-vis448 q)) (a (qwen-vis224 q)) (l (qwen-logits q)) (tk (qwen-toks q)))
+      (cat "[Gate N] Qwen2.5-VL-7B 448x448 ViT:    cos=" (fixed (tensor-cos v) 6)
+           " rel_l2=" (fixed (tensor-rel v) 6) "\n"
+           "[Gate N] Qwen2.5-VL-7B 224x448 ViT:    cos=" (fixed (tensor-cos a) 6)
+           " rel_l2=" (fixed (tensor-rel a) 6) "\n"
+           "[Gate N] Qwen2.5-VL-7B 448x448 Logits: cos=" (fixed (tensor-cos l) 6)
+           " rel_l2=" (fixed (tensor-rel l) 6) " KL=" (sci-fixed (qwen-kl q) 6) "\n"
+           "[Gate N] Qwen2.5-VL-7B greedy decode:  len=" (str (tok-got-len tk)) "/" (str (tok-ref-len tk))
+           " common_prefix=" (str (tok-prefix tk))
+           " teacher_forced=" (str (tok-tf-match tk)) "/" (str (tok-got-len tk))
+           " (" (fixed (f64* (f64/ (f64 (tok-tf-match tk)) (f64 (tok-got-len tk))) 100.0) 1) "%)\n")))
+
+  ;; Qwen thresholds in the original order, float limits with the margin; logit relative L2 isn't gated.
+  (def check-qwen ((q Qwen)) -> (res/Result bool str)
+    (let* ((v (qwen-vis448 q)) (a (qwen-vis224 q)) (l (qwen-logits q)) (tk (qwen-toks q)) (k (qwen-kl q)))
+      (cond
+        ((not (and (vc/f64-finite? (tensor-cos v)) (vc/f64-finite? (tensor-rel v))
+                   (vc/f64-finite? (tensor-cos a)) (vc/f64-finite? (tensor-rel a))
+                   (vc/f64-ge (tensor-cos v) (f64+ 0.997 1.0e-12)) (vc/f64-le (tensor-rel v) (f64- 0.07 1.0e-12))
+                   (vc/f64-ge (tensor-cos a) (f64+ 0.999 1.0e-12)) (vc/f64-le (tensor-rel a) (f64- 0.03 1.0e-12))))
+         (res/Err (cat "[FAIL] Gate N: ViT parity fail: 448=" (fixed (tensor-cos v) 6) "/" (fixed (tensor-rel v) 6)
+                       " 224=" (fixed (tensor-cos a) 6) "/" (fixed (tensor-rel a) 6))))
+        ((not (and (vc/f64-finite? (tensor-cos l)) (vc/f64-finite? k)
+                   (vc/f64-ge (tensor-cos l) (f64+ 0.9995 1.0e-12)) (vc/f64-le k (f64- 1.0e-3 1.0e-12))))
+         (res/Err (cat "[FAIL] Gate N: Logit parity fail: cos=" (fixed (tensor-cos l) 6)
+                       " KL=" (sci-fixed k 6))))
+        ((not (fx= (tok-ref-len tk) 64))
+         (res/Err (cat "[FAIL] Gate N: Reference fixture produced " (str (tok-ref-len tk)) " != 64 tokens")))
+        ((not (fx= (tok-got-len tk) 64))
+         (res/Err (cat "[FAIL] Gate N: AlienVLM decode produced " (str (tok-got-len tk)) " != 64 tokens")))
+        ((fx< (tok-prefix tk) 16)
+         (res/Err (cat "[FAIL] Gate N: Greedy common prefix too short: " (str (tok-prefix tk)) "/64")))
+        ((not (fx= (tok-tf-match tk) 64))
+         (res/Err (cat "[FAIL] Gate N: Teacher-forced per-step argmax agreement failed: "
+                       (str (tok-tf-match tk)) "/64 (need 64/64)")))
+        (t (res/Ok t)))))
+
+  ;; The banner only the comparator may print.
+  (def pass-line () -> str
+    "[PASS] Gate N HF numerical & token parity verified!\n")
+
+  ;; Copy s[i..end) into out with control bytes turned into spaces, so escapes can't erase the prefix.
+  (def- push-line ((s str) (i i64) (end i64) (out !strbuf)) -> !strbuf
+    (if (fx>= i end)
+      out
+      (push-line s (fx+ i 1) end (strbuf-push-byte! out (let ((b (byte s i))) (if (or (fx< b 32) (fx= b 127)) 32 b))))))
+
+  ;; Prefix each line of s from offset i with the step that produced it.
+  (def- worker-loop ((step str) (s str) (i i64) (out !strbuf)) -> str
+    (if (fx>= i (len s))
+      (strbuf-to-str out)
+      (let* ((nl (bytes-find-byte s i 10))
+             (end (if (fx< nl 0) (len s) nl))
+             ((o1 !strbuf) (strbuf-push-str! out (cat "[" step "] ")))
+             ((o2 !strbuf) (push-line s i end o1)))
+        (worker-loop step s (if (fx< nl 0) (len s) (fx+ nl 1)) (strbuf-push-byte! o2 10)))))
+
+  ;; What a worker printed, made safe for stderr: every line names its step, so a banner a worker
+  ;; prints can't look like the comparator's, on either stream or through a control sequence.
+  (def worker-output ((step str) (s str)) -> str
+    (worker-loop step s 0 (strbuf-new (len s)))))

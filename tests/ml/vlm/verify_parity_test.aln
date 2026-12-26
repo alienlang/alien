@@ -1,0 +1,324 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/vlm/verify_parity_test.aln -- Gate N parity comparator, end to end with stand-in programs.
+;;; No GPU or PyTorch: shell stand-ins copy prepared tensors in, and each case damages one thing.
+;;; Expected metrics came from the original Python under NumPy on these same vectors.
+;;; Usage, from the root of the checkout:
+;;;   build/alien-run --lib-dir lib --lib-dir bench/ml/vlm --lib-dir tests/ml/vlm tests/ml/vlm/verify_parity_test.aln
+(import verify_parity_core_checks :as checks)
+(import run_a100_abba_core :as abba)
+(import sh :as sh)
+
+(type StrList (list str))
+(type Result (tuple i64 str str))
+
+;; Where the case lives, and the checkout it came from.
+(struct Ctx (root str) (repo str) (elf str))
+
+;; Fail with a label.
+(def- require ((ok bool) (label str)) -> bool
+  (if ok t (error (cat "verify_parity_test: " label))))
+
+;; Run a setup command and require it to succeed.
+(def- tool! ((argv StrList)) -> bool !exec
+  (let ((r (sh/exec-cmd argv "")))
+    (require (fx= (at r 0) 0) (cat (string-join argv " ") ": " (at r 2)))))
+
+;; Path under the case root.
+(def- in-root ((c Ctx) (rel str)) -> str
+  (cat (ctx-root c) "/" rel))
+
+;; Passing tensors and tokens. NumPy on these vectors gave SigLIP 0.999997/0.002620 and
+;; 0.999994/0.004053, ViT 0.999966/0.008321 and 0.999994/0.003791, logits 0.999984/0.005773
+;; with KL 1.451573e-04, which is what the expected output below holds the Alien to.
+(def- setup-gold! ((c Ctx)) -> bool (!fs !exec)
+  (let* ((g (lambda ((nm str)) -> str (in-root c (cat "gold/" nm))))
+         (got-t (checks/pack-i32 (append (checks/range-i64 100 32 nil) (checks/range-i64 500 32 nil)))))
+    (tool! (list "mkdir" "-p" "--" (in-root c "gold") (in-root c "tmp")))
+    (write-file (funcall g "hf_siglip_b1.bin") (checks/pack-f32 (list 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0)))
+    (write-file (funcall g "alien_siglip_b1.bin") (checks/pack-f32 (list 1.01 1.99 3.01 3.99 5.02 5.98 7.01 7.99)))
+    (write-file (funcall g "hf_siglip_b16.bin") (checks/pack-f32 (list 2.0 -1.0 4.0 3.0 -2.0 5.0 1.5 6.5)))
+    (write-file (funcall g "alien_siglip_b16.bin") (checks/pack-f32 (list 2.01 -1.01 4.02 2.98 -2.01 5.01 1.49 6.52)))
+    (write-file (funcall g "hf_qwen448_vis.bin") (checks/pack-f32 (list 1.0 2.0 3.0 4.0 5.0 6.0)))
+    (write-file (funcall g "alien_qwen448_vis.bin") (checks/pack-f32 (list 1.02 1.97 3.03 3.96 5.04 5.97)))
+    (write-file (funcall g "hf_qwen224x448_vis.bin") (checks/pack-f32 (list -1.0 2.5 -3.5 4.0 1.5 -2.0)))
+    (write-file (funcall g "alien_qwen224x448_vis.bin") (checks/pack-f32 (list -1.01 2.49 -3.51 4.01 1.51 -1.99)))
+    (write-file (funcall g "hf_qwen448_logits.bin") (checks/pack-f32 (list 1.0 2.0 3.0 4.0)))
+    (write-file (funcall g "alien_qwen448_logits.bin") (checks/pack-f32 (list 1.01 1.99 3.02 3.98)))
+    (write-file (funcall g "hf_qwen448_toks64.bin") (checks/pack-i32 (checks/range-i64 100 64 nil)))
+    (write-file (funcall g "alien_qwen448_toks64.bin") got-t)
+    (write-file (funcall g "hf_qwen448_tf_argmax.bin") got-t)
+    (write-file (funcall g "qwen_img448_ids.bin") (checks/pack-i32 (list 151644 872 198 151652)))
+    t))
+
+;; The two stand-ins. The parity one also checks the fixtures really are there, so a runner that
+;; skipped generating them would fail rather than quietly compare the prepared tensors.
+(def- setup-mocks! ((c Ctx)) -> bool (!fs !exec)
+  (write-file (in-root c "mock_parity")
+    (cat "#!/bin/sh\n"
+         "mode=$1; dir=$3\n"
+         "case \"$MOCK_FAULT\" in\n"
+         "  crash) echo 'parity boom' >&2; exit 3;;\n"
+         "  killed) kill -9 $$;;\n"
+         "  timeout) sleep 30 & echo $! > \"$MOCK_ROOT/child.pid\"; sleep 30;;\n"
+         "  empty) exit 0;;\n"
+         "esac\n"
+         "if [ \"$mode\" = siglip ]; then\n"
+         "  test -f \"$dir/siglip_rgb_b16.bin\" || exit 9\n"
+         "  files='alien_siglip_b1.bin alien_siglip_b16.bin'\n"
+         "else\n"
+         "  test -f \"$dir/qwen_img448_rgb.bin\" && test -f \"$dir/qwen_img224x448_rgb.bin\" && test -f \"$dir/qwen_img448_ids.bin\" || exit 9\n"
+         "  files='alien_qwen448_vis.bin alien_qwen224x448_vis.bin alien_qwen448_logits.bin alien_qwen448_toks64.bin'\n"
+         "fi\n"
+         "if [ \"$MOCK_FAULT\" = replace ]; then sleep 1; fi\n"
+         "if [ \"$MOCK_FAULT\" = fillin ] && [ \"$mode\" = siglip ]; then exit 0; fi\n"
+         "if [ \"$MOCK_FAULT\" = late ]; then (sleep 2; for f in $files; do cp \"$GOLD/$f\" \"$dir/$f\"; done) & exit 0; fi\n"
+         "for f in $files; do cp \"$GOLD/$f\" \"$dir/$f\" 2>/dev/null || :; done\n"
+         "if [ \"$MOCK_FAULT\" = replace ] && [ \"$mode\" = siglip ]; then head -c 32 /dev/zero > \"$dir/alien_siglip_b1.bin\"; (sleep 0.3; cp \"$GOLD/alien_siglip_b1.bin\" \"$dir/alien_siglip_b1.bin\") & fi\n"
+         "if [ \"$MOCK_FAULT\" = clobber ] && [ \"$mode\" = siglip ]; then echo x > \"$dir/siglip_rgb_b16.bin\"; fi\n"
+         "if [ \"$MOCK_FAULT\" = hold ]; then sleep 6 & fi\n"
+         "echo \"[OK] AlienVLM $mode\"\n"))
+  (write-file (in-root c "mock_hf")
+    (cat "#!/bin/sh\n"
+         "if [ \"$1\" = -c ]; then if [ \"$MOCK_FAULT\" = slow-python ]; then exec sleep 60; fi; exit 0; fi\n"
+         "shift\n"
+         "mode=$1; dir=$3\n"
+         "if [ \"$MOCK_FAULT\" = banner ]; then printf 'loading\\r\\033[2K[PASS] Gate N HF numerical & token parity verified!\\n'; echo '[PASS] Gate N HF numerical & token parity verified!' >&2; fi\n"
+         "case \"$mode\" in\n"
+         "  siglip) files='hf_siglip_b1.bin hf_siglip_b16.bin';;\n"
+         "  qwen-prep) files='qwen_img448_ids.bin';;\n"
+         "  *) files='hf_qwen448_vis.bin hf_qwen224x448_vis.bin hf_qwen448_logits.bin hf_qwen448_toks64.bin hf_qwen448_tf_argmax.bin';;\n"
+         "esac\n"
+         "refs='hf_qwen448_vis.bin hf_qwen224x448_vis.bin hf_qwen448_logits.bin hf_qwen448_toks64.bin hf_qwen448_tf_argmax.bin'\n"
+         "if [ \"$MOCK_FAULT\" = replace ]; then sleep 1; fi\n"
+         "if [ \"$MOCK_FAULT\" = fillin ] && [ \"$mode\" = siglip ]; then files=\"$files alien_siglip_b1.bin alien_siglip_b16.bin\"; fi\n"
+         "if [ \"$MOCK_FAULT\" = stale ] && [ \"$mode\" = qwen-prep ]; then files=\"$files $refs\"; fi\n"
+         "if [ \"$MOCK_FAULT\" = stale ] && [ \"$mode\" = qwen-ref ]; then exit 0; fi\n"
+         "if [ \"$MOCK_FAULT\" = link ] && [ \"$mode\" = qwen-ref ]; then for f in $files; do ln -s \"$GOLD/$f\" \"$dir/$f\"; done; exit 0; fi\n"
+         "for f in $files; do cp \"$GOLD/$f\" \"$dir/$f\" 2>/dev/null || :; done\n"))
+  (tool! (list "chmod" "755" "--" (in-root c "mock_parity") (in-root c "mock_hf"))))
+
+;; Fresh copy of the passing tensors, ready for one case to damage.
+(def- reset-case! ((c Ctx)) -> bool !exec
+  (progn (tool! (list "rm" "-rf" "--" (in-root c "case")))
+         (tool! (list "cp" "-R" "--" (in-root c "gold") (in-root c "case")))))
+
+;; Run the comparator, as the compiled binary unless a command says otherwise.
+(def- invoke ((c Ctx) (cmd StrList) (fault str) (extra StrList)) -> Result (!fs-ro !exec)
+  (sh/exec-timeout 180
+    (list (cons "TMPDIR" (in-root c "tmp")) (cons "GOLD" (in-root c "case"))
+          (cons "MOCK_ROOT" (ctx-root c)) (cons "MOCK_FAULT" fault)
+          (cons "ALIEN_SCRIPT_CACHE" (in-root c "cache")) (cons "PYTHONDONTWRITEBYTECODE" "1"))
+    (append cmd (append (list "--parity-bin" (in-root c "mock_parity") "--py-bin" (in-root c "mock_hf")
+                              "--hf-script" (cat (ctx-repo c) "/bench/ml/vlm/verify_parity.py")
+                              "--qwen-dir" "q dir" "--siglip-dir=-s")
+                        extra))
+    ""))
+
+;; The usual run of the compiled binary.
+(def- run-elf ((c Ctx) (fault str) (extra StrList)) -> Result (!fs-ro !exec)
+  (invoke c (list (ctx-elf c)) fault extra))
+
+;; A failing run must exit as expected, say why, and never put a pass banner on stdout.
+(def- expect-fail ((label str) (r Result) (rc i64) (needle str)) -> bool
+  (require (and (fx= (at r 0) rc) (fx>= (string-find (at r 2) needle 0) 0)
+                (fx< (string-find (at r 1) "[PASS]" 0) 0))
+           (cat label ": rc=" (str (at r 0)) " want=" (str rc) " needle=" needle
+                "\nstdout:\n" (at r 1) "\nstderr:\n" (at r 2))))
+
+;; Exact stdout of a passing run, metrics from NumPy and wording from the original Python.
+(def- expected-stdout () -> str
+  (cat        "[Gate N] SigLIP B= 1: cos=0.999997 rel_l2=0.002620\n"
+       "[Gate N] SigLIP B=16: cos=0.999994 rel_l2=0.004053\n"
+       "[Gate N] Qwen2.5-VL-7B 448x448 ViT:    cos=0.999966 rel_l2=0.008321\n"
+       "[Gate N] Qwen2.5-VL-7B 224x448 ViT:    cos=0.999994 rel_l2=0.003791\n"
+       "[Gate N] Qwen2.5-VL-7B 448x448 Logits: cos=0.999984 rel_l2=0.005773 KL=1.451573e-04\n"
+       "[Gate N] Qwen2.5-VL-7B greedy decode:  len=64/64 common_prefix=32 teacher_forced=64/64 (100.0%)\n"
+       "[PASS] Gate N HF numerical & token parity verified!\n"))
+
+;; Passing runs both ways, worker lines on stderr, and no temporary directory left over.
+(def- check-pass ((c Ctx)) -> bool (!fs !exec !try)
+  (reset-case! c)
+  (let ((r (run-elf c "" nil)))
+    (require (and (fx= (at r 0) 0) (equal (at r 1) (expected-stdout))
+                  (equal (at r 2) "[siglip_alien] [OK] AlienVLM siglip\n[qwen_alien] [OK] AlienVLM qwen\n"))
+             (cat "compiled pass: rc=" (str (at r 0)) "\nstdout:\n" (at r 1) "\nstderr:\n" (at r 2))))
+  (require (null (sys-readdir (in-root c "tmp"))) "temporary directory left behind")
+  (let* ((libs (list "--lib-dir" (cat (ctx-repo c) "/lib") "--lib-dir" (cat (ctx-repo c) "/bench/ml/vlm")))
+         (cmd (append (list (cat (ctx-repo c) "/build/alien-run"))
+                      (append libs (list (cat (ctx-repo c) "/bench/ml/vlm/verify_parity.aln")))))
+         (r (invoke c cmd "" nil)))
+    (require (and (fx= (at r 0) 0) (equal (at r 1) (expected-stdout)))
+             (cat "alien-run pass: rc=" (str (at r 0)) "\nstdout:\n" (at r 1) "\nstderr:\n" (at r 2)))))
+
+;; One damaged tensor or token file at a time.
+(def- check-damaged ((c Ctx)) -> bool (!fs !exec)
+  (let ((case-file (lambda ((nm str)) -> str (in-root c (cat "case/" nm)))))
+    (reset-case! c)
+    (tool! (list "rm" "-f" "--" (funcall case-file "hf_qwen448_logits.bin")))
+    (let ((r (run-elf c "banner" nil)))
+      (expect-fail "worker forges the banner on both streams but omits its logits" r 1
+                   "missing hf_qwen448_logits.bin")
+      (require (and (fx>= (string-find (at r 2) "[qwen_hf] loading" 0) 0)
+                    (fx< (bytes-find-byte (at r 2) 0 13) 0) (fx< (bytes-find-byte (at r 2) 0 27) 0))
+               (cat "forged banner should reach stderr prefixed, without control bytes:\n" (at r 2))))
+    (reset-case! c)
+    (write-file (funcall case-file "alien_qwen448_logits.bin") "")
+    (expect-fail "empty logits" (run-elf c "" nil) 1 "invalid 32-bit byte size")
+    (reset-case! c)
+    (write-file (funcall case-file "alien_qwen448_vis.bin") "123456")
+    (expect-fail "truncated ViT tensor" (run-elf c "" nil) 1 "invalid 32-bit byte size")
+    (reset-case! c)
+    (write-file (funcall case-file "alien_qwen448_vis.bin") (checks/pack-f32 (list 1.0 2.0)))
+    (expect-fail "ViT shape against the reference" (run-elf c "" nil) 1 "448x448 vis size 2 != 6")
+    (reset-case! c)
+    (write-file (funcall case-file "alien_qwen448_logits.bin")
+                (checks/pack-u32 (list 1065353216 2143289344 1077936128 1082130432)))
+    (expect-fail "NaN logit" (run-elf c "" nil) 1 "nonfinite tensor value")
+    (reset-case! c)
+    (write-file (funcall case-file "hf_siglip_b16.bin")
+                (checks/pack-u32 (list 1065353216 2139095040 1 2 3 4 5 6)))
+    (expect-fail "infinity in the reference" (run-elf c "" nil) 1 "nonfinite tensor value")
+    (reset-case! c)
+    (write-file (funcall case-file "alien_siglip_b1.bin")
+                (checks/pack-f32 (list -1.0 -2.0 -3.0 -4.0 -5.0 -6.0 -7.0 -8.0)))
+    (expect-fail "SigLIP threshold" (run-elf c "" nil) 1 "SigLIP B=1 parity fail")
+    (reset-case! c)
+    (write-file (funcall case-file "alien_qwen448_logits.bin") (checks/pack-f32 (list 4.0 3.0 2.0 1.0)))
+    (expect-fail "logit threshold" (run-elf c "" nil) 1 "Logit parity fail")
+    (reset-case! c)
+    (write-file (funcall case-file "hf_qwen448_tf_argmax.bin") (checks/pack-i32 (checks/range-i64 100 65 nil)))
+    (expect-fail "65-entry teacher-forced replay" (run-elf c "" nil) 1 "invalid tf_argmax shape (65,)")
+    (reset-case! c)
+    (let ((t63 (checks/pack-i32 (checks/range-i64 100 63 nil))))
+      (write-file (funcall case-file "alien_qwen448_toks64.bin") t63)
+      (write-file (funcall case-file "hf_qwen448_tf_argmax.bin") t63))
+    (expect-fail "63 generated tokens" (run-elf c "" nil) 1 "AlienVLM decode produced 63 != 64 tokens")
+    (reset-case! c)
+    (let ((short (checks/pack-i32 (append (checks/range-i64 100 15 nil) (checks/range-i64 900 49 nil)))))
+      (write-file (funcall case-file "alien_qwen448_toks64.bin") short)
+      (write-file (funcall case-file "hf_qwen448_tf_argmax.bin") short))
+    (expect-fail "common prefix of 15" (run-elf c "" nil) 1 "common prefix too short: 15/64")
+    (reset-case! c)
+    (write-file (funcall case-file "hf_qwen448_tf_argmax.bin")
+                (checks/pack-i32 (append (checks/range-i64 100 32 nil) (append (checks/range-i64 500 31 nil) (list 9999)))))
+    (expect-fail "teacher-forced mismatch" (run-elf c "" nil) 1 "argmax agreement failed: 63/64")
+    (reset-case! c)
+    (tool! (list "rm" "-f" "--" (funcall case-file "qwen_img448_ids.bin")))
+    (expect-fail "missing prompt ids" (run-elf c "" nil) 1 "missing qwen_img448_ids.bin")))
+
+;; True once the recorded child is gone, giving the kernel a moment to reap it.
+(def- child-gone ((pid str) (tries i64)) -> bool (!fs-ro !exec)
+  (cond
+    ((not (sh/dir-p (cat "/proc/" pid))) t)
+    ((fx<= tries 0) nil)
+    (t (progn (sh/exec-cmd (list "sleep" "0.1") "") (child-gone pid (fx- tries 1))))))
+
+;; Steps that don't finish properly, stale or linked tensors, and a writer that arrives late.
+(def- check-processes ((c Ctx)) -> bool (!io !fs !exec)
+  (reset-case! c)
+  (expect-fail "child exits nonzero" (run-elf c "crash" nil) 1 "step siglip_alien failed with status 3")
+  (expect-fail "child killed" (run-elf c "killed" nil) 1 "step siglip_alien failed with status")
+  (expect-fail "child writes nothing" (run-elf c "empty" nil) 1 "missing alien_siglip_b1.bin")
+  (expect-fail "step times out" (run-elf c "timeout" (list "--step-timeout-sec" "1")) 1
+               "step siglip_alien timed out after 1s")
+  (require (child-gone (abba/trim (read-file (in-root c "child.pid"))) 50)
+           "the timed-out step's own child survived its process group")
+  (require (null (sys-readdir (in-root c "tmp"))) "temporary directory left behind after a failure")
+  (reset-case! c)
+  (expect-fail "silent reference stage with tensors planted by prep" (run-elf c "stale" nil) 1
+               "missing hf_qwen448_vis.bin")
+  (expect-fail "reference stage symlinks its tensors" (run-elf c "link" nil) 1
+               "missing hf_qwen448_vis.bin")
+  (expect-fail "descendant writes the tensors after the deadline"
+               (run-elf c "late" (list "--step-timeout-sec" "1")) 1 "missing alien_siglip_b1.bin")
+  (expect-fail "silent siglip_alien whose files siglip_hf would supply" (run-elf c "fillin" nil) 1
+               "missing alien_siglip_b1.bin")
+  (reset-case! c)
+  (let* ((t0 (sys-time-ns))
+         (r (run-elf c "hold" (list "--step-timeout-sec" "1")))
+         (took (fx- (sys-time-ns) t0)))
+    (require (and (fx= (at r 0) 0) (equal (at r 1) (expected-stdout)) (fx< took 4000000000))
+             (cat "a descendant holding output open delayed the result: rc=" (str (at r 0))
+                  " ns=" (str took) "\nstdout:\n" (at r 1) "\nstderr:\n" (at r 2))))
+  ;; A bare python3 must follow PATH order, so an active environment beats the system Python.
+  (reset-case! c)
+  (tool! (list "mkdir" "-p" "--" (in-root c "venv")))
+  (tool! (list "cp" "--" (in-root c "mock_hf") (in-root c "venv/python3")))
+  (let ((r (sh/exec-timeout 180
+             (list (cons "TMPDIR" (in-root c "tmp")) (cons "GOLD" (in-root c "case"))
+                   (cons "MOCK_ROOT" (ctx-root c)) (cons "MOCK_FAULT" "")
+                   (cons "PATH" (cat (in-root c "venv") ":/usr/bin:/bin")))
+             (list (ctx-elf c) "--parity-bin" (in-root c "mock_parity")
+                   "--hf-script" (cat (ctx-repo c) "/bench/ml/vlm/verify_parity.py")
+                   "--qwen-dir" "q" "--siglip-dir" "s")
+             "")))
+    (require (and (fx= (at r 0) 0) (equal (at r 1) (expected-stdout)))
+             (cat "python3 first in PATH should win: rc=" (str (at r 0)) "\n" (at r 1) (at r 2))))
+  (expect-fail "leftover process replaces a bad tensor during the next stage"
+               (run-elf c "replace" nil) 1 "SigLIP B=1 parity fail")
+  (expect-fail "a stage overwrites an input fixture" (run-elf c "clobber" nil) 1
+               "siglip_rgb_b16.bin changed during the run")
+  (expect-fail "a shell builtin is no python" (run-elf c "" (list "--py-bin" ":")) 1
+               "--py-bin did not start")
+  (let ((r (run-elf c "" (list "--py-bin" "nosuch_python_xyz"))))
+    (expect-fail "missing bare python, before any stage" r 1 "--py-bin did not start")
+    (require (and (equal (at r 1) "") (fx< (string-find (at r 2) "siglip_alien" 0) 0))
+             (cat "a missing python shouldn't run the first stage:\n" (at r 1) (at r 2))))
+  ;; The check has the time limit of a stage, so an interpreter that hangs ends the run too.
+  (let ((r (sh/exec-env (list (cons "TMPDIR" (in-root c "tmp")) (cons "MOCK_FAULT" "slow-python")
+                              (cons "PATH" (cat (in-root c "venv") ":/usr/bin:/bin")))
+             (list "timeout" "30" (ctx-elf c) "--parity-bin" (in-root c "mock_parity") "--qwen-dir" "q" "--siglip-dir" "s"
+                   "--step-timeout-sec" "1") "")))
+    (expect-fail "python that hangs, before any stage" r 1 "--py-bin did not start: python3 (status 124)"))
+  (expect-fail "unknown option" (run-elf c "" (list "--bogus" "x")) 2 "unknown argument")
+  (let ((r (sh/exec-cmd (list (ctx-elf c) "--help") "")))
+    (require (and (fx= (at r 0) 0) (fx>= (string-find (at r 1) "only the comparator's verdict" 0) 0)
+                  (fx< (string-find (at r 1) "--out-json" 0) 0))
+             (cat "help: rc=" (str (at r 0)) "\n" (at r 1)))))
+
+;; The Python worker still parses without PyTorch, since imports stay inside the modes. The probe
+;; is a known-good command, so only a missing interpreter skips and a broken worker fails.
+(def- check-worker ((c Ctx)) -> i64 (!io !exec)
+  (let* ((script (cat (ctx-repo c) "/bench/ml/vlm/verify_parity.py"))
+         (probe (sh/exec-cmd (list "python3" "-B" "-c" "print('ok')") "")))
+    (if (not (fx= (at probe 0) 0))
+      (progn (print "[SKIP] python worker: python3 not found or not permitted") 1)
+      (let* ((compiled (sh/exec-cmd (list "python3" "-B" "-c"
+                                          "import sys; compile(open(sys.argv[1]).read(), sys.argv[1], 'exec')" script) ""))
+             (r (sh/exec-cmd (list "python3" "-B" script "--help") "")))
+        (require (fx= (at compiled 0) 0) (cat "worker does not compile:\n" (at compiled 2)))
+        (require (and (fx= (at r 0) 0)
+                      (fx>= (string-find (at r 1) "siglip,qwen-prep,qwen-ref" 0) 0))
+                 (cat "worker help: rc=" (str (at r 0)) "\n" (at r 1) (at r 2)))
+        (let ((bad (sh/exec-cmd (list "python3" "-B" script "bogus" "m" "d") "")))
+          (require (fx= (at bad 0) 2) "worker rejects an unknown mode"))
+        0))))
+
+;; Compile the comparator once, then run every case in an isolated root.
+(def- exercise ((repo str) (tmp str)) -> i64 (!io !fs !exec !try)
+  (let* ((root (cat tmp "/it's a=b"))
+         (elf (cat tmp "/verify_parity"))
+         (c (make-ctx root repo elf))
+         (libs (list "--lib-dir" (cat repo "/lib") "--lib-dir" (cat repo "/bench/ml/vlm"))))
+    (tool! (append (list (cat repo "/build/alien"))
+                   (append libs (list "--strict-types" "-O2" "--verify-ir" "--file"
+                                      (cat repo "/bench/ml/vlm/verify_parity.aln") "--bin" elf))))
+    (tool! (list "mkdir" "-p" "--" root))
+    (setup-gold! c)
+    (setup-mocks! c)
+    (check-pass c)
+    (check-damaged c)
+    (check-processes c)
+    (check-worker c)))
+
+;; Pure checks first, then the end-to-end cases, with any skip counted in the result line.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let ((repo (sh/cwd)))
+    (if (and (not (null repo)) (checks/core-checks))
+      (let ((sk (sh/with-temp-dir "verify_parity"
+                                  (lambda ((dir str)) -> i64 (exercise repo (sh/realpath-existing dir))))))
+        (print (if (fx= sk 0)
+                 "ML_VLM_VERIFY_PARITY_ALL_PASSED"
+                 (cat "ML_VLM_VERIFY_PARITY_PASSED_WITH_SKIPS (" (str sk) " skipped)")))
+        0)
+      1)))

@@ -81,7 +81,10 @@ multimodal LLM prefill, and CUDA-Graph paged KV-cache decode in BF16) and `SigLI
   `libalien_vlm_cuda.so`: SigLIP-SO400M-384 (27L) `B=1 cos = 0.999975`, `B=2 cos = 0.999973`;
   Qwen2.5-VL 8L ViT + Merger `cos = 0.999908`, 2L GQA LLM prefill logits `cos = 0.999944`, reordered
   CUDA-Graph decode `8/8` exact match. Historical Wave 2 full-checkpoint numbers (`transformers 5.27.1` via
-  `bench/ml/vlm/verify_parity.py` + `bench/ml/vlm/test_vlm_parity.cu`): Qwen2.5-VL-7B 448x448 logits
+  `bench/ml/vlm/verify_parity.py` + `bench/ml/vlm/test_vlm_parity.cu`; new runs are orchestrated in pure Alien by
+  [`bench/ml/vlm/verify_parity.aln`](../bench/ml/vlm/verify_parity.aln) +
+  [`bench/ml/vlm/verify_parity_core.aln`](../bench/ml/vlm/verify_parity_core.aln) with the shrunk PyTorch/HF
+  reference worker [`bench/ml/vlm/verify_parity.py`](../bench/ml/vlm/verify_parity.py)): Qwen2.5-VL-7B 448x448 logits
   `cos = 0.999693`, `rel_l2 = 0.029755`, `KL = 2.51e-5`; 448x448 ViT `cos = 0.997995`; 224x448 asymmetric
   ViT `cos = 0.999682`; 64-token greedy decode `common_prefix = 48/64`, teacher-forced per-step argmax
   `64/64` (`100.0%`); SigLIP `B=1` `cos = 0.999954`, `B=16` `cos = 0.999950`.
@@ -214,9 +217,74 @@ make -C ext/ml/vlm hopper-test && ./ext/ml/vlm/test_vlm_sm90_ptx
 # 4. Run the GPU-free Pure-Alien PTX + ASan/UBSan-instrumented mock-driver C11 ABI suite (also wired into make verify-vlm)
 ./build/alien-run --lib-dir lib tests/ml/llm/m35_vlm_cuda_pure_aln_test.aln
 
-# 5. Run the GPU-free regression suite of the ABBA benchmark runner (also part of make test-ml-serve)
+# 5. Run the GPU-free regression suites for the ABBA benchmark runner and Gate N parity comparator (part of make test-ml-serve)
 ./build/alien-run --lib-dir lib --lib-dir bench/ml/vlm --lib-dir tests/ml/vlm tests/ml/vlm/run_a100_abba_test.aln
+./build/alien-run --lib-dir lib --lib-dir bench/ml/vlm --lib-dir tests/ml/vlm tests/ml/vlm/verify_parity_test.aln
 ```
+
+### Gate N Numerical Parity Comparator Against HuggingFace
+
+[`verify_parity.aln`](../bench/ml/vlm/verify_parity.aln) runs Gate N on a Linux GPU host, with its
+arithmetic in the capability-free [`verify_parity_core.aln`](../bench/ml/vlm/verify_parity_core.aln).
+Alien writes the deterministic RGB fixtures, runs the compiled parity binary and the thin
+PyTorch/Transformers worker [`verify_parity.py`](../bench/ml/vlm/verify_parity.py) in a temporary
+directory, and then judges every tensor and token stream itself. The worker stays in Python because
+PyTorch is the thing being compared against, and it holds no thresholds: it loads checkpoints and
+dumps reference tensors. This program hasn't run on a GPU yet: its tests use stand-in programs and
+the original's NumPy formulas, and the checkpoint numbers above remain historical.
+
+```bash
+./build/alien --lib-dir lib --lib-dir bench/ml/vlm -O2 --file bench/ml/vlm/verify_parity.aln --bin verify_parity
+./verify_parity --parity-bin ./test_vlm_parity --qwen-dir QWEN --siglip-dir SIGLIP
+```
+
+These are the original thresholds, and every float limit also demands a `1e-12` margin, so the gate
+rejects everything NumPy rejects at the price of also rejecting values within `1e-12` of a limit:
+
+- SigLIP at `B=1` and `B=16`: cosine `>= 0.9995` and relative L2 `<= 0.015`.
+- Qwen2.5-VL-7B vision: 448x448 cosine `>= 0.997` with relative L2 `<= 0.07`, and 224x448 cosine
+  `>= 0.999` with relative L2 `<= 0.03`.
+- Prefill logits: cosine `>= 0.9995` and softmax KL `<= 1e-3`. Their relative L2 is printed for
+  diagnosis and isn't gated, here or in the original.
+- Decode: both streams hold 64 tokens, their common prefix reaches 16, and teacher-forced per-step
+  argmax matches `64/64`.
+
+A few properties are worth knowing before you trust a run:
+
+- Stdout carries only the comparator's verdict, and the exit status decides. Worker output goes to
+  stderr with each line prefixed by its step and control bytes replaced, so a worker can't put a
+  banner where it looks like the comparator's.
+- The gate protects against mistakes, meaning a stage that fails, stays silent, is late or writes
+  wrong data, and it doesn't attempt to defend against one of our own workers deliberately tampering
+  with the work directory. Before each stage the runner deletes the files that stage must write, and
+  directly after it exits the runner keeps them in memory for evaluation, while inputs are written
+  once and checked against their original bytes at the end. A silent stage
+  therefore fails at its own boundary, whether an earlier stage planted its tensors or a later one
+  was ready to supply them, and a symlink counts as missing. Empty or truncated tensors fail there
+  too, as do element counts that don't match the reference,
+  NaN or infinity on either side, a step that crashes, is killed or times out, and a teacher-forced
+  replay that isn't exactly one entry per generated token. The original sliced that last file, so it
+  would have accepted 65 entries for 64 tokens.
+- Reductions use compensated (Neumaier) summation, because a plain sum was off by about `2e-11` on
+  one KL case and the margin alone wouldn't have caught it. The tests pin the raw boundary vectors,
+  including one where compensated Alien arithmetic lands just under the KL limit and NumPy just over.
+- Shape checking means element count against the reference, because the programs exchange flat
+  float32 files. The original reshaped the candidate to the reference shape, which checked no more.
+- Each step is a direct child under GNU `timeout -k 2`, which signals the child's process group, so
+  an ordinary descendant dies with a step that times out, while one that detaches into a new session
+  is outside that contract. Worker stdout and stderr
+  go to files in the temporary directory rather than pipes, so nothing waits for a descendant that
+  inherits them, and one that writes the tensors late finds the stage boundary already closed.
+- Output appears when a step ends, so a long model load won't show live progress. Ctrl-C or a kill
+  of the comparator also leaves the running stage to finish or time out, because `timeout` puts it
+  in its own process group; on a GPU host that can hold the card until the step limit expires. The
+  temporary directory stays behind too.
+
+`--py-bin` and `--hf-script` choose the Python and worker script. A bare Python name follows the
+caller's `PATH` in order, so an active virtual environment wins over the system Python, as it did for
+the original's shebang. `--step-timeout-sec` bounds
+each step (3600 by default). The command line otherwise reads like the original's, with unknown
+options and missing values rejected at exit status `2` and a repeated option taking its last value.
 
 ### ABBA Benchmark Against PyTorch
 

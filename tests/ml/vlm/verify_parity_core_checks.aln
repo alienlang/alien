@@ -1,0 +1,219 @@
+;;; tests/ml/vlm/verify_parity_core_checks.aln -- Pure checks of bench/ml/vlm/verify_parity_core.aln.
+;;; Every expected number below came from running the original Python's metrics and kl_logits under
+;;; NumPy, or from hashes of the fixtures its default_rng(42) produced, never from the Alien code.
+;;; Compiles with --caps none.
+(module verify_parity_core_checks
+  (export core-checks pack-f32 pack-i32 pack-u32 range-i64)
+  (import verify_parity_core :as core)
+  (import result :as res)
+  (import vision.vision_core :as vc)
+  (import crypto :as crypto)
+
+  ;; Fail with a label a reader can act on.
+  (def- chk ((ok bool) (label str)) -> bool
+    (if ok t (error (cat "verify_parity_core_checks: " label))))
+
+  ;; Pack raw 32-bit patterns, so NaN and infinity can be written exactly.
+  (def- pack-u32-loop ((xs (list i64)) (out !strbuf)) -> str
+    (if (null xs) (strbuf-to-str out) (pack-u32-loop (cdr xs) (strbuf-push-u32! out (car xs)))))
+
+  ;; Raw patterns as a file body.
+  (def pack-u32 ((xs (list i64))) -> str
+    (pack-u32-loop xs (strbuf-new (fx* (length xs) 4))))
+
+  ;; Pack numbers as float32, truncating each one the way a .bin writer would.
+  (def- pack-f32-loop ((xs (list f64)) (out !strbuf)) -> str
+    (if (null xs)
+      (strbuf-to-str out)
+      (pack-f32-loop (cdr xs) (strbuf-push-u32! out (f64->f32-bits (car xs))))))
+
+  ;; Float32 file body.
+  (def pack-f32 ((xs (list f64))) -> str
+    (pack-f32-loop xs (strbuf-new (fx* (length xs) 4))))
+
+  ;; Pack signed token ids.
+  (def- pack-i32-loop ((xs (list i64)) (out !strbuf)) -> str
+    (if (null xs)
+      (strbuf-to-str out)
+      (pack-i32-loop (cdr xs) (strbuf-push-u32! out (if (fx< (car xs) 0) (fx+ (car xs) 4294967296) (car xs))))))
+
+  ;; Int32 file body.
+  (def pack-i32 ((xs (list i64))) -> str
+    (pack-i32-loop xs (strbuf-new (fx* (length xs) 4))))
+
+  ;; The same float32 value n times, for the long boundary vectors.
+  (def- rep-f32 ((n i64) (x f64) (out !strbuf)) -> str
+    (if (fx<= n 0) (strbuf-to-str out) (rep-f32 (fx- n 1) x (strbuf-push-u32! out (f64->f32-bits x)))))
+
+  ;; Ascending token ids.
+  (def range-i64 ((start i64) (n i64) (acc (list i64))) -> (list i64)
+    (if (fx<= n 0) (reverse acc) (range-i64 (fx+ start 1) (fx- n 1) (cons start acc))))
+
+  ;; Closeness for values pinned from NumPy, with the tolerance stated at each use.
+  (def- near-p ((a f64) (b f64) (tol f64)) -> bool
+    (and (vc/f64-finite? a) (vc/f64-le (vc/f64-abs (f64- a b)) tol)))
+
+  ;; Command line: defaults, the joined dash form, help, and each way it can be wrong.
+  (def- check-cli () -> bool
+    (match (core/parse-args (list "--parity-bin" "p" "--qwen-dir" "q" "--siglip-dir" "s"))
+      ((core/Settings p)
+       (chk (and (equal (core/plan-parity p) "p") (equal (core/plan-py p) "python3")
+                 (equal (core/plan-script p) "bench/ml/vlm/verify_parity.py")
+                 (fx= (core/plan-timeout-sec p) 3600)) "defaults"))
+      (_ (chk nil "defaults")))
+    (match (core/parse-args (list "--parity-bin=-p" "--qwen-dir" "q" "--siglip-dir" "s"
+                                  "--step-timeout-sec=5" "--qwen-dir" "q2"))
+      ((core/Settings p)
+       (chk (and (equal (core/plan-parity p) "./-p") (equal (core/plan-qwen p) "q2")
+                 (fx= (core/plan-timeout-sec p) 5))
+            "joined dash value, last option wins"))
+      (_ (chk nil "joined")))
+    (let ((bad (lambda ((args core/StrList) (label str)) -> bool
+                 (match (core/parse-args args) ((core/Bad _m) t) (_ (chk nil label))))))
+      (funcall bad (list "--bogus" "x") "unknown")
+      (funcall bad (list "--out-json" "o.json") "no report option the original didn't have")
+      (funcall bad (list "positional") "positional")
+      (funcall bad (list "--parity-bin" "p") "missing required")
+      (funcall bad (list "--parity-bin") "missing value")
+      (funcall bad (list "--parity-bin" "-x" "--qwen-dir" "q" "--siglip-dir" "s") "dash value unjoined")
+      (funcall bad (list "--parity-bin" "p" "--qwen-dir" "q" "--siglip-dir" "s" "--step-timeout-sec" "0")
+               "timeout zero")
+      (funcall bad (list "--parity-bin" "p" "--qwen-dir" "q" "--siglip-dir" "s" "--step-timeout-sec" "1.5")
+               "timeout fractional")
+      (funcall bad (list "--help" "--bogus") "bad option wins over help"))
+    (match (core/parse-args (list "--help")) ((core/Help) t) (_ (chk nil "help")))
+    t)
+
+  ;; Formatting against Python's own f-string output, including the sign of a value rounding to zero.
+  (def- check-formatting () -> bool
+    (chk (and (equal (core/fixed 0.0 6) "0.000000")
+              (equal (core/fixed (f64* -1.0 0.0) 6) "-0.000000")
+              (equal (core/fixed -1.0e-9 6) "-0.000000")
+              (equal (core/fixed 0.5 0) "0") (equal (core/fixed 1.5 0) "2")
+              (equal (core/fixed 0.125 2) "0.12") (equal (core/fixed 1.005 2) "1.00")
+              (equal (core/fixed 100.0 1) "100.0")
+              (equal (core/sci-fixed 0.0 6) "0.000000e+00")
+              (equal (core/sci-fixed 2.51e-5 6) "2.510000e-05")
+              (equal (core/sci-fixed 9.9999996e-5 6) "1.000000e-04")
+              (equal (core/sci-fixed -1.25e-10 6) "-1.250000e-10")
+              (equal (core/sci-fixed (bits->f64 1) 6) "4.940656e-324")) "fixed and scientific"))
+
+  ;; The three fixtures, hashed against what NumPy default_rng(42) produced for the original.
+  (def- check-fixtures () -> bool
+    (let ((sig (core/gen-siglip-rgb-b16)) (q448 (core/gen-qwen-img448-rgb)) (q224 (core/gen-qwen-img224x448-rgb)))
+      (chk (and (fx= (len sig) 7077888) (fx= (len q448) 602112) (fx= (len q224) 301056)) "fixture sizes")
+      (chk (equal (crypto/sha256-hex sig) "a467eccc38e512012c4f38ff5f40140197083795c13c4eb97b9ecda732894b0d")
+           "siglip fixture bytes")
+      (chk (equal (crypto/sha256-hex q448) "b77ca4c62fa2ee561048f8c5b6f7790866c97c7a296ec3a2eb7d1ca7c5c6c90e")
+           "qwen 448 fixture bytes")
+      (chk (equal (crypto/sha256-hex q224) "e05945ff4fa2c4e627eb5357346411230d107638b0c8c176965927504ed280dd")
+           "qwen 224 fixture bytes")))
+
+  ;; Ordinary metrics, then the two inputs where a left-to-right sum passed what NumPy fails. The
+  ;; pinned values are NumPy's: relative L2 0.015000000000000206 against a 0.015 cutoff, and KL
+  ;; 0.001000000008000055 against 1e-3. Compensated sums land on the same side of both, and the check
+  ;; also holds them close to NumPy, so a cruder fix that merely flips the sign would not pass.
+  (def- check-metrics () -> bool
+    (let* ((ref (pack-f32 (list 1.0 2.0 3.0 4.0)))
+           (got (pack-f32 (list 1.01 1.99 3.02 3.98)))
+           (m (res/ok-val (core/metrics ref got "m " " != ")))
+           (k (res/ok-val (core/kl ref got))))
+      (chk (and (near-p (core/tensor-cos m) 0.999983801375965 1.0e-14)
+                (near-p (core/tensor-rel m) 0.005773497185855024 1.0e-14)
+                (near-p k 0.00014515725531122868 1.0e-14)
+                (equal (core/sci-fixed k 6) "1.451573e-04")) "golden metrics and KL")
+      (chk (near-p (res/ok-val (core/kl ref ref)) 0.0 1.0e-15) "identical logits have no KL"))
+    (let* ((r1 (cat (pack-f32 (list 200.0)) (rep-f32 1151 0.0 (strbuf-new 4604))))
+           (g1 (cat (pack-f32 (list 197.0)) (rep-f32 1151 (f64/ 1.0 67108864.0) (strbuf-new 4604))))
+           (m1 (res/ok-val (core/metrics r1 g1 "m " " != "))))
+      (chk (and (f64> (core/tensor-rel m1) 0.015)
+                (near-p (core/tensor-rel m1) 0.015000000000000206 1.0e-15)
+                (res/err-p (core/check-siglip 1 m1))) "SigLIP boundary the plain sum passed"))
+    (let* ((r2 (cat (pack-f32 (list 0.0)) (rep-f32 152063 -22.0 (strbuf-new 608252))))
+           (g2 (cat (pack-f32 (list 0.0 -6.9072113037109375 -20.619140625))
+                    (rep-f32 152061 -22.01 (strbuf-new 608244))))
+           (k2 (res/ok-val (core/kl r2 g2)))
+           (m2 (res/ok-val (core/metrics r2 g2 "m " " != "))))
+      (chk (and (f64> k2 1.0e-3) (near-p k2 0.001000000008000055 1.0e-14)
+                (near-p (core/tensor-cos m2) 0.9999984386929832 1.0e-14)
+                (near-p (core/tensor-rel m2) 0.0018241691726424462 1.0e-14))
+           "KL boundary the plain sum passed, cosine clearing its own cutoff"))
+    ;; A tighter KL vector where compensated Alien arithmetic lands just under 1e-3 and NumPy just
+    ;; over it, at 0.0010000000000018282. Only the 1e-12 margin rejects it, which is the point.
+    (let* ((r3 (cat (pack-f32 (list 0.0)) (rep-f32 152063 -22.0 (strbuf-new 608252))))
+           (g3 (cat (pack-f32 (list 0.0 -6.9072113037109375 -20.433380126953125))
+                    (rep-f32 152061 -22.009599685668945 (strbuf-new 608244))))
+           (k3 (res/ok-val (core/kl r3 g3)))
+           (m3 (res/ok-val (core/metrics r3 g3 "m " " != ")))
+           (good (core/make-tensor 1.0 0.0)))
+      (chk (and (f64< k3 1.0e-3) (near-p k3 0.0010000000000018282 1.0e-14)
+                (near-p (core/tensor-cos m3) 0.9999984349852782 1.0e-14)
+                (res/err-p (core/check-qwen (core/make-qwen good good m3 k3 (core/make-tok 64 64 64 64)))))
+           "KL within rounding error of the cutoff fails on the margin"))
+    t)
+
+  ;; Everything that must not pass: nonfinite values on either side, empty and truncated files, a
+  ;; shape that doesn't match the reference, and token streams of the wrong length.
+  (def- check-rejections () -> bool
+    (let* ((good (pack-f32 (list 1.0 2.0)))
+           (nanv (pack-u32 (list 1065353216 2143289344)))
+           (pinf (pack-u32 (list 1065353216 2139095040)))
+           (ninf (pack-u32 (list 1065353216 4286578688)))
+           (t64 (pack-i32 (range-i64 100 64 nil))))
+      (chk (and (res/err-p (core/metrics good nanv "m " " != "))
+                (res/err-p (core/metrics nanv good "m " " != "))
+                (res/err-p (core/metrics pinf good "m " " != "))
+                (res/err-p (core/metrics good ninf "m " " != "))
+                (res/err-p (core/kl good nanv)) (res/err-p (core/kl pinf good))
+                (res/err-p (core/metrics "" "" "m " " != "))
+                (res/err-p (core/metrics good "" "m " " != "))
+                (res/err-p (core/metrics good "abc" "m " " != "))
+                (res/err-p (core/metrics good (sub good 0 6) "m " " != "))
+                (res/err-p (core/metrics good (pack-f32 (list 1.0)) "m " " != "))
+                (res/err-p (core/kl good (pack-f32 (list 1.0 2.0 3.0))))) "tensor rejections")
+      (chk (and (res/err-p (core/token-metrics t64 "" t64))
+                (res/err-p (core/token-metrics t64 (pack-i32 (range-i64 0 65 nil)) t64))
+                (res/err-p (core/token-metrics t64 (sub t64 0 250) t64))
+                (res/err-p (core/token-metrics t64 t64 (pack-i32 (range-i64 100 65 nil))))
+                (res/err-p (core/token-metrics t64 t64 (pack-i32 (range-i64 100 63 nil)))))
+           "token rejections, including a 65-entry teacher-forced replay")
+      (let* ((got (pack-i32 (append (range-i64 100 20 nil) (range-i64 500 44 nil))))
+             (tk (res/ok-val (core/token-metrics t64 got got))))
+        (chk (and (fx= (core/tok-prefix tk) 20) (fx= (core/tok-tf-match tk) 64))
+             "token prefix and teacher forcing"))))
+
+  ;; Each threshold with its margin and at the bare cutoff, so none of them can quietly move.
+  (def- check-verdicts () -> bool
+    (let* ((ok-t (core/make-tok 64 64 16 64))
+           (k-ok (f64- 1.0e-3 1.0e-12))
+           (edge (core/make-qwen (core/make-tensor (f64+ 0.997 1.0e-12) (f64- 0.07 1.0e-12))
+                                 (core/make-tensor (f64+ 0.999 1.0e-12) (f64- 0.03 1.0e-12))
+                                 (core/make-tensor (f64+ 0.9995 1.0e-12) 0.5) k-ok ok-t))
+           (with (lambda ((v core/Tensor) (a core/Tensor) (l core/Tensor) (k f64) (tk core/Tok)) -> bool
+                   (res/err-p (core/check-qwen (core/make-qwen v a l k tk)))))
+           (v (core/qwen-vis448 edge)) (a (core/qwen-vis224 edge)) (l (core/qwen-logits edge)))
+      (chk (res/ok-p (core/check-qwen edge)) "every Qwen cutoff with its margin, logit relative L2 ungated")
+      (chk (and (res/ok-p (core/check-siglip 1 (core/make-tensor (f64+ 0.9995 1.0e-12) (f64- 0.015 1.0e-12))))
+                (res/err-p (core/check-siglip 1 (core/make-tensor 0.9995 0.015)))
+                (res/err-p (core/check-siglip 1 (core/make-tensor 0.99949 0.01)))
+                (res/err-p (core/check-siglip 1 (core/make-tensor 1.0 0.015001)))
+                (res/err-p (core/check-siglip 1 (core/make-tensor (f64/ 0.0 0.0) 0.01)))) "SigLIP cutoffs")
+      (chk (and (funcall with (core/make-tensor 0.997 0.01) a l k-ok ok-t)
+                (funcall with (core/make-tensor 1.0 0.07) a l k-ok ok-t)
+                (funcall with v (core/make-tensor 0.999 0.01) l k-ok ok-t)
+                (funcall with v (core/make-tensor 1.0 0.03) l k-ok ok-t)
+                (funcall with v a (core/make-tensor 0.9995 0.02) k-ok ok-t)
+                (funcall with v a l 1.0e-3 ok-t)
+                (funcall with v a l (f64/ 0.0 0.0) ok-t)
+                (funcall with v a l k-ok (core/make-tok 64 63 16 64))
+                (funcall with v a l k-ok (core/make-tok 63 64 16 63))
+                (funcall with v a l k-ok (core/make-tok 64 64 15 64))
+                (funcall with v a l k-ok (core/make-tok 64 64 16 63))) "Qwen cutoffs")
+      (chk (equal (core/worker-output "qwen_hf" (cat "loading" (bytes-byte 13) "[PASS] forged\nplain"))
+                  "[qwen_hf] loading [PASS] forged\n[qwen_hf] plain\n")
+           "worker lines carry their step, carriage returns and all")))
+
+  ;; All of it.
+  (def core-checks () -> bool
+    (and (check-cli) (check-formatting) (check-fixtures) (check-metrics)
+         (check-rejections) (check-verdicts))))
