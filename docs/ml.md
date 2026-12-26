@@ -443,7 +443,7 @@ Do not modify input files while a reader is open.
       - **`gpt-f32` (`EFFICIENT_ATTENTION` SDPA):** **1.053x** faster (`123.55 ms`, `85.1%` MFU vs same-host PyTorch `2.8.0+cu128` `130.05 ms`; `1.033x` vs retained PyTorch `2.15`, `3/3` exact FP32 reps PASS).
       - **7 retained BF16 cells (vs PyTorch `2.15.0+cu132`, FlashAttention-2):** **`1.089x-1.262x`** faster (`21/21` BF16 reps passing closed-loop, FP64-gold, matched-state step-5, and FP64 AdamW parity).
     - 4xB300 shared-weight CP=4 + DP=4 BF16 training passes strict loss (`<= 1%`) and grad-norm (`<= 5%`) parity.
-    - Multi-node IB RDMA remains open work (Hopper `sm_90a` WGMMA+TMA, Blackwell `sm_100`/`sm_103` `tcgen05` FA4 + FP4 + `multimem`, 4-stage SW128 RecSys pipeline, and cuBLASLt FP8 are landed in [`lib/ml/cuda_sm90a_wgmma.aln`](../lib/ml/cuda_sm90a_wgmma.aln), [`ext/ml/rt_cuda_flash_fa4_sm100.h`](../ext/ml/rt_cuda_flash_fa4_sm100.h), [`lib/ml/cuda_recsys_sm90a_pipe.aln`](../lib/ml/cuda_recsys_sm90a_pipe.aln), and [`lib/ml/cuda_fp8_lt.aln`](../lib/ml/cuda_fp8_lt.aln)).
+    - Multi-node IB RDMA remains open work (Hopper `sm_90a` WGMMA+TMA, Blackwell `sm_100`/`sm_103` `tcgen05` FA4 + FP4 + `multimem`, 4-stage SW128 RecSys pipeline, and cuBLASLt FP8 are landed in [`lib/ml/cuda_ops_mods/cuda_sm90a_wgmma.aln`](../lib/ml/cuda_ops_mods/cuda_sm90a_wgmma.aln), [`ext/ml/rt_cuda_flash_fa4_sm100.h`](../ext/ml/rt_cuda_flash_fa4_sm100.h), [`lib/ml/cuda_recsys_mods/cuda_recsys_sm90a_pipe.aln`](../lib/ml/cuda_recsys_mods/cuda_recsys_sm90a_pipe.aln), and [`lib/ml/cuda_ops_mods/cuda_fp8_lt.aln`](../lib/ml/cuda_ops_mods/cuda_fp8_lt.aln)).
 
 ---
 
@@ -963,7 +963,7 @@ Alien-ML extends its pure `--caps none` graph and kernel stack with end-to-end m
   - **Paired-`u32` native 16-bit fused PTX (`lib/ml/bf16_fuse.aln`)**:
     - When a fused elementwise group produces any `bf16` or `f16` output, `cuda_fuse_lower` emits a paired-`u32` Alien-S-GPU kernel processing two elements per thread on a `ceil(N / 2)` launch grid.
     - Uses one coalesced `u32` load/store for contiguous 16-bit buffers, `f32` register compute with `cvt.rn.{bf16,f16}.f32` rounding, safe odd-length tails, and `plan-half-view` for 16-bit strided transposes/slices inside `PLAN_RUN` and CUDA Graphs. Standalone `t-cast` stays unfused on native `CAST` to preserve exact NaN payloads.
-  - **Quad kernels and wired RecSys kernels ([`lib/ml/cuda_fuse_vec.aln`](../lib/ml/cuda_fuse_vec.aln), [`lib/ml/plan_recsys_wire.aln`](../lib/ml/plan_recsys_wire.aln))**:
+  - **Quad kernels and wired RecSys kernels ([`lib/ml/cuda_ops_mods/cuda_fuse_vec.aln`](../lib/ml/cuda_ops_mods/cuda_fuse_vec.aln), [`lib/ml/plan_recsys_wire.aln`](../lib/ml/plan_recsys_wire.aln))**:
     - When a fused group's buffers are all `f32` / `bf16` / `f16` (at least one 16-bit) and both element count and innermost dim are multiples of 4, a quad kernel replaces the paired-`u32` kernel (one `u64` word per 4 halves, bit-identical results).
     - CUDA lowering also runs concats, single-tensor tiled graph outputs, and `f32` LayerNorm as one launch each; see [ML.md section 6.3](designs/ml/ml-architecture-design.md#63-static-graph-capture--sound-kernel-fusion-graphaln-fusealn).
   - **Precision modes (`lib/ml/bf16_lower.aln`)**: `dlrm-forward` (16-bit TBE table), `mtml-forward` (MMoE), and `session-forward` (self-attention session ranker) accept a precision switch for inference and training:
@@ -974,12 +974,12 @@ Alien-ML extends its pure `--caps none` graph and kernel stack with end-to-end m
     - Helpers: `prec-half-dt`, `prec-pure-p`, `prec-legacy-p`, `prec-linear-keep`, and `prec-mlp-fwd-keep`.
     - `mtml-pack-params` packs per-expert, per-gate, and per-tower tensors from `init-mtml` into `bottom.{0,1}.{w,b}`, `experts.{w,b}`, `gates.{w,b}`, and `towers.{0,1}.{w,b}` (re-packing whenever per-component keys exist, reusing pre-stacked keys when absent).
     - `mtml-pack-params-dt` packs and casts weight matrices to `bf16`/`f16`/`f32` while keeping biases `f32`.
-  - **Fused MTML MMoE PTX kernels & CUDA-Graph plans ([`lib/ml/cuda_mmoe_fused.aln`](../lib/ml/cuda_mmoe_fused.aln))**:
+  - **Fused MTML MMoE PTX kernels & CUDA-Graph plans ([`lib/ml/cuda_rank_mods/cuda_mmoe_fused.aln`](../lib/ml/cuda_rank_mods/cuda_mmoe_fused.aln))**:
     - Pure (`--caps none`, zero `!dyn`) `sm_80+` PTX kernels for fused gate-softmax + weighted expert combine fwd/bwd (`dE` with optional ReLU + `d_b_exp`, `dG` with optional `d_b_gate`), compiled into CUDA-Graph-capturable plans via `mtml-fused-plan-compile!`.
     - Also fuses single-launch multi-task BCE fwd+bwd, 3D bias+ReLU, tower-1 GEMV fwd/bwd, and 2D dReLU+colsum.
     - For 16-bit inference (`train = nil`), pass pre-cast 16-bit weight matrices, `a.x`, and `LT_GEMM` biases (`bottom.{0,1}.b`, `experts.b`, `gates.b`) plus `f32` tower biases (`towers.0.b`, `towers.1.b`).
     - For training (`train = t`), pass `f32` master inputs and pair unscaled `f16` runs with dynamic loss scaling (`grad-scaler-*` in `lib/ml/mixed_precision.aln`) to avoid subnormal underflow on intermediate gradients.
-  - **Fused TensorCore DCN-V2 cross-layer GEMMs ([`lib/ml/cuda_dcn_tc_gemm.aln`](../lib/ml/cuda_dcn_tc_gemm.aln))**:
+  - **Fused TensorCore DCN-V2 cross-layer GEMMs ([`lib/ml/cuda_rank_mods/cuda_dcn_tc_gemm.aln`](../lib/ml/cuda_rank_mods/cuda_dcn_tc_gemm.aln))**:
     - Pure (`--caps none`, zero `!dyn`) `sm_80` `mma.sync.m16n8k16` + 3-stage `cp.async.cg` + `ldmatrix` 128x128x32 GEMMs with fused DCN-V2 cross epilogues, backward prep, odd-shape scalar fallbacks, and CUDA-Graph plan compilation via `dcn-tc-plan-compile!`.
     - See [ML.md section 6.3](designs/ml/ml-architecture-design.md#63-static-graph-capture--sound-kernel-fusion-graphaln-fusealn).
   - **Test & benchmark coverage**:

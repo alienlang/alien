@@ -1,5 +1,5 @@
 ;;; CR7-W1 ABBA: CR6 CUDA fusion (A, ml-compile-fast-x with the CR7 extensions off) vs CR7 forward +
-;;; backward pointwise fusion (B, lib/ml/cuda_fuse_bwd.aln) on RecSys forward and training graphs.
+;;; backward pointwise fusion (B, lib/ml/cuda_ops_mods/cuda_fuse_bwd.aln) on RecSys forward and training graphs.
 ;;; Build from the repo root:
 ;;;   build/alien -O2 --lib-dir lib --bin /tmp/bench-cr7 --file bench/ml/cr/bench_cr7_bwd_fusion.aln
 ;;; Run under your device lock and timeout:

@@ -527,7 +527,7 @@ The mock driver in `ext/ml/mock_libcuda.c` models these rules (recorded nodes, r
 
 On CUDA, [`ml.fuse_rt`](../lib/ml/fuse_rt.aln) exposes `ml-compile-fast-tbe!` to compile a graph and append one in-place, round-to-nearest `TBE_BWD_ADAGRAD` update:
 
-- A `TbeUpdate` from [`ml.cuda_fuse_recsys`](../lib/ml/cuda_fuse_recsys.aln) names the pooled-gradient output and sparse metadata inputs by zero-based position, plus optimizer scalars and pooling mode.
+- A `TbeUpdate` from [`ml.cuda_fuse_recsys`](../lib/ml/cuda_recsys_mods/cuda_fuse_recsys.aln) names the pooled-gradient output and sparse metadata inputs by zero-based position, plus optimizer scalars and pooling mode.
 - Pass the resident table and `f32` accumulator handles at compile time, and pass resident inputs (including the original table tensor in its input position) on each `ml-exec-compiled!` call; neither state handle may be aliased, replaced, or donated.
 - Each successful run returns the pre-update graph outputs; free the compiled plan before releasing its persistent state handles.
 
@@ -591,7 +591,7 @@ Build with `make ml-runtime` and link Alien programs against `libalien_ml_rt`.
 
 - [In-process plans](../lib/ml/runtime_ffi.aln) and [batched transfers](../lib/ml/rt_ffi_gpu.aln)
   accept up to 4,096 handles per input, donation, or output array.
-- [Jagged Tensor Core calls](../lib/ml/cuda_jagged_attn.aln) expose full and causal softmax and
+- [Jagged Tensor Core calls](../lib/ml/cuda_recsys_mods/cuda_jagged_attn.aln) expose full and causal softmax and
   HSTU SiLU attention, forward and backward, plus jagged-dense BMM. In-process callers use
   `rtf-jagged-attn-fwd!`, `rtf-jagged-attn-bwd!`, and `rtf-jagged-bmm!`. FP8 tensors carry
   `u8` storage and an explicit format tag; the calls complete eagerly and reject graph capture.
@@ -600,7 +600,7 @@ Build with `make ml-runtime` and link Alien programs against `libalien_ml_rt`.
   `ffi-gpu-stream-wait-event!` before the optimizer reads the reduced bucket. Submit in the same
   order on every rank; keep input and output handles live through completion. The RPC transport
   conservatively joins pending `RT_FFI_PLAN_ASYNC` replays on entry.
-- [Native optimizers](../lib/ml/cuda_optim_ffi.aln) expose AdamClippy V3, distributed Shampoo,
+- [Native optimizers](../lib/ml/cuda_ops_mods/cuda_optim_ffi.aln) expose AdamClippy V3, distributed Shampoo,
   and indexed RowwiseAdagrad with session tensor handles. These bindings finish CUDA updates
   on the active stream before returning. Create Shampoo state for the local
   rank and destroy it when finished; the runtime also releases it on session teardown.
@@ -923,19 +923,19 @@ These sit alongside the CUDA/Metal/Vulkan Alien modules under `lib/ml/` and GPU 
 </p>
 
 - **cuBLASLt Tensor Core Epilogues**:
-  - *C11 header (`ext/ml/`)*: `rt_cublaslt.h` · *Alien (`lib/ml/`)*: [`cuda_cublaslt.aln`](../lib/ml/cuda_cublaslt.aln)
+  - *C11 header (`ext/ml/`)*: `rt_cublaslt.h` · *Alien (`lib/ml/`)*: [`cuda_cublaslt.aln`](../lib/ml/cuda_ops_mods/cuda_cublaslt.aln)
   - *Capabilities*: Heuristic-cached BF16/F16/F32 GEMM + bias/GELU/ReLU epilogue fusion.
 - **FlashAttention-2 Fwd/Bwd/Train/Decode**:
-  - *C11 header*: `rt_cuda_flash_attn.h` (37 kernels) · *Alien*: [`cuda_flash_attn.aln`](../lib/ml/cuda_flash_attn.aln)
+  - *C11 header*: `rt_cuda_flash_attn.h` (37 kernels) · *Alien*: [`cuda_flash_attn.aln`](../lib/ml/cuda_attn_mods/cuda_flash_attn.aln)
   - *Capabilities*: Built-in `sm_80`/`sm_90` causal/non-causal FlashAttention-2 (`FLASH_ATTN_FWD`, `FLASH_ATTN_IEEE_FWD/BWD`, and BF16 `FLASH_ATTN_TRAIN_FWD/BWD` with optional token-major `bshd` layout) with CUDA Graph slot validation.
 - **Fused Transformer & Skinny-GEMM Ops**:
-  - *C11 headers*: `rt_cuda_xform_ops.h` (30 kernels), `rt_cuda_skinny_gemm.h` (5 kernels) · *Alien*: [`cuda_xform_ops.aln`](../lib/ml/cuda_xform_ops.aln)
+  - *C11 headers*: `rt_cuda_xform_ops.h` (30 kernels), `rt_cuda_skinny_gemm.h` (5 kernels) · *Alien*: [`cuda_xform_ops.aln`](../lib/ml/cuda_ops_mods/cuda_xform_ops.aln)
   - *Capabilities*: Fused RMSNorm/LayerNorm, Softmax/XEnt, SwiGLU, RoPE, KV-append, DecodeAttn, Embed, AdamW, two-pass argmax, skinny-M GEMM, and `ALIEN_ML_STATIC_WEIGHTS=1` FP32 K-major prefill tuning.
 - **GPU PagedAttention & W4A16/W8A16 Quant**:
-  - *C11 headers*: `rt_cuda_paged_attn.h`, `rt_cuda_quant.h`, `rt_cuda_quant_w4_turbo.h` · *Alien*: [`cuda_paged_attn.aln`](../lib/ml/cuda_paged_attn.aln), [`cuda_quant.aln`](../lib/ml/cuda_quant.aln), [`cuda_quant_w4_turbo.aln`](../lib/ml/cuda_quant_w4_turbo.aln)
+  - *C11 headers*: `rt_cuda_paged_attn.h`, `rt_cuda_quant.h`, `rt_cuda_quant_w4_turbo.h` · *Alien*: [`cuda_paged_attn.aln`](../lib/ml/cuda_attn_mods/cuda_paged_attn.aln), [`cuda_quant.aln`](../lib/ml/cuda_ops_mods/cuda_quant.aln), [`cuda_quant_w4_turbo.aln`](../lib/ml/cuda_ops_mods/cuda_quant_w4_turbo.aln)
   - *Capabilities*: Paged KV decode + W8A16/W4A16 Turbo GEMV kernels.
 - **On-GPU Sampling & Training Span Optim**:
-  - *C11 headers*: `rt_cuda_sampling.h` (23 kernels), `rt_cuda_optim.h` (12 kernels) · *Alien*: [`cuda_sampling.aln`](../lib/ml/cuda_sampling.aln), [`cuda_optim.aln`](../lib/ml/cuda_optim.aln)
+  - *C11 headers*: `rt_cuda_sampling.h` (23 kernels), `rt_cuda_optim.h` (12 kernels) · *Alien*: [`cuda_sampling.aln`](../lib/ml/cuda_attn_mods/cuda_sampling.aln), [`cuda_optim.aln`](../lib/ml/cuda_ops_mods/cuda_optim.aln)
   - *Capabilities*: Device-resident Philox Top-K/Top-P sampling, multi-tensor AdamW/grad-clip, and flat-layout training spans (`OPTIM_TRAIN_SPANS_*`, `OPTIM_TRAIN_SPAN_SUMSQ/ADAMW`, `OPTIM_TRAIN_EMBED_BWD/SUMSQ`, `OPTIM_TRAIN_SPLITK_REDUCE`).
 - **Fused Vision Transformer (`ViT-B/16`)**:
   - *C11 header*: `rt_cuda_vit_fused.h` (32 kernels). *Test*: [`tests/ml/framework_parity/m14_vit_parity_test.aln`](../tests/ml/framework_parity/m14_vit_parity_test.aln)
@@ -944,11 +944,11 @@ These sit alongside the CUDA/Metal/Vulkan Alien modules under `lib/ml/` and GPU 
   - *Pure slot planner*: `ml.cuda_mem_slots/mem-plan-reuse-slots` (`--caps none`, also re-exported by `ml.cuda_mem_plan`) plans a fixed workspace from tensor byte sizes and inclusive operation lifetimes, returning slot IDs and capacities (or `nil` on invalid inputs) with strict non-overlapping reuse.
   - *Allocation behavior*: uses an expiry heap to minimize slot count (not necessarily total reserved bytes); peak reserved bytes compare preallocated workspaces, and callers supply alignment-adjusted sizes and lifetimes covering all async uses.
   - *C11 headers*: `rt_cuda_graph.h`, `rt_cuda_streams.h`, `rt_cuda_kernels.h` (S15 HBM2e)
-  - *Alien*: [`cuda_fuse_lower.aln`](../lib/ml/cuda_fuse_lower.aln), [`cuda_mem_plan.aln`](../lib/ml/cuda_mem_plan.aln), [`cuda_checkpoint.aln`](../lib/ml/cuda_checkpoint.aln), [`cuda_streams.aln`](../lib/ml/cuda_streams.aln)
+  - *Alien*: [`cuda_fuse_lower.aln`](../lib/ml/cuda_ops_mods/cuda_fuse_lower.aln), [`cuda_mem_plan.aln`](../lib/ml/cuda_ops_mods/cuda_mem_plan.aln), [`cuda_checkpoint.aln`](../lib/ml/cuda_ops_mods/cuda_checkpoint.aln), [`cuda_streams.aln`](../lib/ml/cuda_ops_mods/cuda_streams.aln)
   - *Capabilities*: Automatic CUDA pointwise/view fusion, in-place buffer aliasing, activation checkpointing, multi-stream overlap, monotonic/safe CUDA Graph lifecycle, 64-bit grid-stride HBM2e kernels, 32k handle slots, and 4 GiB chunked streaming upload/download.
 - **RecSys v2, Flash-HSTU, CPU TBE & 4-GPU NCCL**:
   - *C11 headers*: `rt_cuda_recsys.h`, `rt_cuda_recsys_v2.h` (25 kernels), `rt_nccl_p2p.h`, `rt_tbe_ops.h`, `rt_hstu_ops.h`
-  - *Alien*: [`cuda_recsys_v2.aln`](../lib/ml/cuda_recsys_v2.aln), [`dist_4gpu.aln`](../lib/ml/dist_4gpu.aln), [`recsys_sharded_4gpu.aln`](../lib/ml/recsys_sharded_4gpu.aln), [`tbe.aln`](../lib/ml/tbe.aln), [`flash_hstu.aln`](../lib/ml/flash_hstu.aln)
+  - *Alien*: [`cuda_recsys_v2.aln`](../lib/ml/cuda_recsys_mods/cuda_recsys_v2.aln), [`dist_4gpu.aln`](../lib/ml/dist_4gpu.aln), [`recsys_sharded_4gpu.aln`](../lib/ml/recsys_sharded_4gpu.aln), [`tbe.aln`](../lib/ml/tbe.aln), [`flash_hstu.aln`](../lib/ml/flash_hstu.aln)
   - *Capabilities*: Mixed-precision BF16/F16 RecSys v2, deterministic TBE backward (`SET_DETERMINISTIC`), 4-GPU NCCL P2P / 1F1B / AllToAll sharded DLRM, jagged Flash-HSTU, and CPU INT8/INT4 quantized TBE + bucketed DDP.
 
 ### Measured NVIDIA A100-80GB 60-Cell Llama-3 Inference Scorecard

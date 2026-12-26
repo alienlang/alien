@@ -19,7 +19,7 @@ AlienAudio-GPU is a standalone, zero-Python, 100% Pure-Alien (`.aln -> PTX`) Whi
   aligned host allocations (`posix_memalign`), EINTR-retrying POSIX `pread`,
   `O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC` regular-file open, checked 64-bit unsigned reads (`[0, 2^60 - 1]`),
   and zero post-`READY` C-heap/CUDA allocations.
-- Programmatic Dual-Architecture Tensor-Core PTX emitters (`lib/audio_gpu_ptx_*.aln`, 100% pure `--caps none`, reusing `lib/ml/cuda_ptx_util.aln` and `lib/ml/cuda_hopper_sm90a_isa.aln`):
+- Programmatic Dual-Architecture Tensor-Core PTX emitters (`lib/audio_gpu_ptx_*.aln`, 100% pure `--caps none`, reusing `lib/ml/cuda_ptx_util.aln` and `lib/ml/cuda_ops_mods/cuda_hopper_sm90a_isa.aln`):
   - Ampere `sm_80` (`lib/audio_gpu_ptx_fa2_sm80.aln`): Register-resident FlashAttention-2 using `mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32` (`HMMA.168`), `cp.async.cg.shared.global` (`LDGSTS`) double-buffered KV (`46,080 B` SMEM), dynamic non-causal and causal interior-tile fast paths with tile-0 rescale skip, and shuffle-free `P@V` (`64` `HMMA.168` and `11` `LDGSTS` instructions per `ag_fa2_sm80_{0,1}` kernel, `0` stack / `0` spills across both CUDA 12.8 and 13.0 `ptxas`).
   - Hopper `sm_90a` (`lib/audio_gpu_ptx_fa3_sm90a.aln`): Warp-specialized persistent FlashAttention-3 using
     `cp.async.bulk.tensor.3d` (`UTMALDG`) TMA 3D bulk loads, 3-stage `mbarrier` KV ring (`114,752 B` SMEM),

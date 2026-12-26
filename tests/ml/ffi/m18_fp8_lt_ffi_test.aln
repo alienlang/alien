@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tests/ml/ffi/m18_fp8_lt_ffi_test.aln -- End-to-end C + Alien FFI tests for
-;;; ext/ml/rt_cublaslt_fp8.h, ext/ml/rt_ffi_fp8_lt.h, and lib/ml/cuda_fp8_lt.aln.
+;;; ext/ml/rt_cublaslt_fp8.h, ext/ml/rt_ffi_fp8_lt.h, and lib/ml/cuda_ops_mods/cuda_fp8_lt.aln.
 ;;;
 ;;; Run from the repository root:
 ;;;   ALIEN_BIN=build/alien build/alien-run --lib-dir lib tests/ml/ffi/m18_fp8_lt_ffi_test.aln

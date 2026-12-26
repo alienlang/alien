@@ -1,6 +1,6 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/recsys_perf
 ;;; M13 CR16-W1: 1-Pass 64 KiB Epilogue + 8-Warp SMEM-Reduced bwd-prep + LT_GEMM_ACC Backward
-;;; Verification Suite (lib/ml/cuda_dcn_tc_dyn.aln & lib/ml/cuda_dcn_tc_bwd.aln).
+;;; Verification Suite (lib/ml/cuda_rank_mods/cuda_dcn_tc_dyn.aln & lib/ml/cuda_rank_mods/cuda_dcn_tc_bwd.aln).
 ;;;
 ;;; Run from the repo root:
 ;;;   ./build/alien-run --lib-dir lib --lib-dir tests/ml/recsys_perf tests/ml/recsys_perf/dcn_dlrm/m13_cr16_dcn_tc_16sweep_test.aln

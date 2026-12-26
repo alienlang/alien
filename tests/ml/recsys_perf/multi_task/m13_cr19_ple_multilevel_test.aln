@@ -1,6 +1,6 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/recsys_perf
 ;;; M13 CR19-W21: Pure-.aln Multi-Level PLE (Progressive Layered Extraction, L=1..4)
-;;; Verification Suite (lib/ml/cuda_ple_multilevel.aln).
+;;; Verification Suite (lib/ml/cuda_rank_mods/cuda_ple_multilevel.aln).
 ;;;
 ;;; Run from the repo root:
 ;;;   ./build/alien-run --lib-dir lib --lib-dir tests/ml/recsys_perf tests/ml/recsys_perf/multi_task/m13_cr19_ple_multilevel_test.aln
@@ -37,9 +37,9 @@
 ;; Gate 1: --caps none, 0 !dyn, contracts, 24x ptxas -v, CPU FD gradcheck
 ;; ---------------------------------------------------------------------------
 
-;; Verifies lib/ml/cuda_ple_multilevel.aln passes --caps none with 0 !dyn.
+;; Verifies lib/ml/cuda_rank_mods/cuda_ple_multilevel.aln passes --caps none with 0 !dyn.
 (def- gate-caps! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
-  (let* ((src (read-file "lib/ml/cuda_ple_multilevel.aln"))
+  (let* ((src (read-file "lib/ml/cuda_rank_mods/cuda_ple_multilevel.aln"))
          (_nd (check "0 !dyn in cuda_ple_multilevel.aln"
                      (fx= (mh/count-code-lines (s/split-lines src) "!dyn" 0) 0)))
          (probe (cat dir "/caps_probe.aln"))

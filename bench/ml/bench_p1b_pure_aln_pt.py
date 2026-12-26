@@ -54,11 +54,20 @@ CANONICAL_PURE_ALN_SRCS = [
 ]
 
 
+def _check_repo_path(repo_root: pathlib.Path, rel: str) -> pathlib.Path:
+    p = repo_root / rel
+    if p.is_file() or not rel.startswith("lib/"):
+        return p
+    parent, name = rel.rsplit("/", 1)
+    hits = sorted((repo_root / parent).glob(f"*_mods/{name}"))
+    return hits[0] if len(hits) == 1 else p
+
+
 def compute_pure_aln_manifest(repo_root: pathlib.Path) -> Dict[str, Any]:
     def _hs(rels):
         out, h = {}, hashlib.sha256()
         for r in sorted(rels):
-            fh = hashlib.sha256((repo_root / r).read_bytes()).hexdigest()
+            fh = hashlib.sha256(_check_repo_path(repo_root, r).read_bytes()).hexdigest()
             out[r] = fh
             h.update(f"{r}:{fh}\n".encode())
         return out, h.hexdigest()
@@ -916,10 +925,14 @@ def _verify_manifest(
         raise AssertionError(
             f"Manifest closure_manifest_sha256 mismatch: expected={hc.hexdigest()} got={manifest.get('closure_manifest_sha256')}"
         )
-    if repo_root is not None and (repo_root / "lib/ml/cuda_pr1_ops.aln").exists():
+    in_checkout = (
+        repo_root is not None
+        and ((repo_root / ".git").exists() or ((repo_root / "lib").is_dir() and (repo_root / "bench").is_dir()))
+    )
+    if in_checkout:
         for rel, exp in cfiles.items():
-            p = repo_root / rel
-            if not p.exists():
+            p = _check_repo_path(repo_root, rel)
+            if not p.is_file():
                 raise AssertionError(f"Manifest closure file missing on disk: {p}")
             got = hashlib.sha256(p.read_bytes()).hexdigest()
             if got != exp:

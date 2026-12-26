@@ -894,8 +894,8 @@
                   (equal (nth 2 (s/split-ws (at scan 1))) (str (len apps))))) (error "DLRM claim coverage mismatch")
       (progn
         (sh/mkdir-p (cat dir "/lib/ml")) (sh/mkdir-p (cat dir "/bench/verify/ml")) (sh/mkdir-p (cat dir "/bench/verify/f32_math"))
-        (copy-files! dir (list "lib/TOPIC-FOLDERS" "lib/common_util.aln" "lib/str.aln" "lib/ml/cuda_ptx_util.aln" "lib/ml/cuda_dlrm_fused.aln"
-                               "lib/ml/cuda_dlrm_train_fused.aln" "lib/ml/cuda_dlrm_train_kernels.aln"
+        (copy-files! dir (list "lib/TOPIC-FOLDERS" "lib/common_util.aln" "lib/str.aln" "lib/ml/cuda_ptx_util.aln" "lib/ml/cuda_rank_mods/cuda_dlrm_fused.aln"
+                               "lib/ml/cuda_rank_mods/cuda_dlrm_train_fused.aln" "lib/ml/cuda_rank_mods/cuda_dlrm_train_kernels.aln"
                                "bench/verify/ml/check_dlrm_launch_plans.aln" "bench/verify/verif_targets.aln"
                                "bench/verify/ml/dlrm_launch_roots.txt" "bench/verify/ml/DlrmLaunchExtracted.lean"
                                "lib/f32_math.aln" "bench/verify/f32_math/f32_math_roots.txt" "bench/verify/f32_math/F32MathExtracted.lean"))

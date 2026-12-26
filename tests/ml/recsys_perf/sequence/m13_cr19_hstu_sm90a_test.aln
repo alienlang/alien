@@ -170,7 +170,7 @@
 ;; Verifies ml.cuda_hstu_sm90a compiles under --caps none with 0 !dyn and 0 bra.uni.
 (def- gate1a-caps! () -> bool (!io !fs-ro !exec !try)
   (let* ((alien (if (sh/exec-p "build/alien") "build/alien" "alien"))
-         (path "lib/ml/cuda_hstu_sm90a.aln")
+         (path "lib/ml/cuda_recsys_mods/cuda_hstu_sm90a.aln")
          (code (strip-comments (s/split-lines (read-file path)) nil))
          (_nd (check "zero !dyn in cuda_hstu_sm90a.aln" (fx= 0 (count-sub code "!dyn" 0 0))))
          (_nb (check "zero bra.uni in cuda_hstu_sm90a.aln" (fx= 0 (count-sub code "bra.uni" 0 0))))

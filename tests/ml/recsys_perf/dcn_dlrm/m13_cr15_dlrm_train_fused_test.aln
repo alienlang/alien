@@ -61,16 +61,16 @@
 
 ;; Verifies ml.cuda_dlrm_train_fused and ml.cuda_dlrm_train_kernels compile under --caps none with 0 !dyn and 0 bra.uni.
 (def- gate1a-caps! () -> bool (!io !fs-ro !exec !try)
-  (let* ((code1 (mh/strip-comments (s/split-lines (read-file "lib/ml/cuda_dlrm_train_fused.aln")) nil))
-         (code2 (mh/strip-comments (s/split-lines (read-file "lib/ml/cuda_dlrm_train_kernels.aln")) nil))
+  (let* ((code1 (mh/strip-comments (s/split-lines (read-file "lib/ml/cuda_rank_mods/cuda_dlrm_train_fused.aln")) nil))
+         (code2 (mh/strip-comments (s/split-lines (read-file "lib/ml/cuda_rank_mods/cuda_dlrm_train_kernels.aln")) nil))
          (_nd1 (check "zero !dyn in cuda_dlrm_train_fused.aln" (fx= 0 (mh/count-sub code1 "!dyn" 0 0))))
          (_nb1 (check "zero bra.uni in cuda_dlrm_train_fused.aln" (fx= 0 (mh/count-sub code1 "bra.uni" 0 0))))
          (_nd2 (check "zero !dyn in cuda_dlrm_train_kernels.aln" (fx= 0 (mh/count-sub code2 "!dyn" 0 0))))
          (_nb2 (check "zero bra.uni in cuda_dlrm_train_kernels.aln" (fx= 0 (mh/count-sub code2 "bra.uni" 0 0))))
          (alien (if (sh/exec-p "build/alien") "build/alien" "alien"))
-         (r1 (sh/exec-cmd (list alien "--file" "lib/ml/cuda_dlrm_train_fused.aln"
+         (r1 (sh/exec-cmd (list alien "--file" "lib/ml/cuda_rank_mods/cuda_dlrm_train_fused.aln"
                                 "--lib-dir" "lib" "--caps" "none" "--check-only") ""))
-         (r2 (sh/exec-cmd (list alien "--file" "lib/ml/cuda_dlrm_train_kernels.aln"
+         (r2 (sh/exec-cmd (list alien "--file" "lib/ml/cuda_rank_mods/cuda_dlrm_train_kernels.aln"
                                 "--lib-dir" "lib" "--caps" "none" "--check-only") "")))
     (check (cat "--caps none check-only failed (fused): " (at r1 2)) (fx= (at r1 0) 0))
     (check (cat "--caps none check-only failed (kernels): " (at r2 2)) (fx= (at r2 0) 0))

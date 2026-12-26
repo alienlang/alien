@@ -223,7 +223,7 @@
 
 ;; Gate 1a: pure --caps none compilation, zero dynamic effects, zero bra.uni in source & emitted PTX.
 (def- gate-1a! () -> bool (!io !fs !exec)
-  (let* ((src (read-file "lib/ml/cuda_recsys_fused_ln.aln"))
+  (let* ((src (read-file "lib/ml/cuda_recsys_mods/cuda_recsys_fused_ln.aln"))
          (b-uni (cat "bra" ".uni"))
          (dyn-tok (cat "!" "dyn")))
     (assert-true "g1a-no-bra-uni" (fx= (count-sub src b-uni 0 0) 0))
@@ -232,7 +232,7 @@
     (chk-no-bra-uni-ks (fln/fln-all-kernels-for "sm_90") b-uni)
     (assert-true "g1a-alien-bin" (sh/exec-p "build/alien"))
     (let ((r (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--file"
-                                "lib/ml/cuda_recsys_fused_ln.aln" "--caps" "none" "--check-only") "")))
+                                "lib/ml/cuda_recsys_mods/cuda_recsys_fused_ln.aln" "--caps" "none" "--check-only") "")))
       (assert-true (cat "g1a-caps-none: " (at r 2)) (fx= (at r 0) 0)))))
 
 ;; Gate 1b: fail-closed config/bounds/dim/norm/act/eps/arch validation & grid invariants.

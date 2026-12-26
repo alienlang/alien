@@ -1,7 +1,7 @@
 # Fused Transformer kernel pack: parity tests and A100 benchmarks
 
 These files exercise `ext/ml/rt_cuda_xform_ops.h`, the runtime's built-in PTX 7.0 Transformer kernel
-pack, through the Alien client `lib/ml/cuda_xform_ops.aln`.
+pack, through the Alien client `lib/ml/cuda_ops_mods/cuda_xform_ops.aln`.
 
 - **`parity_xform_pt.py`, `parity_xform.aln`:** Per-kernel fwd/bwd parity against PyTorch (f32 `< 1e-5`, bf16 `< 5e-3`)
 - **`gpt4l_ref_pt.py`, `bench_gpt4l_xform.aln`:** GPT-4L training step (fwd + bwd + clip + AdamW in one CUDA Graph), loss and parameter parity against PyTorch, timing

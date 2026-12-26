@@ -507,23 +507,23 @@
       (list "bench/verify/ml/RecSysServingKernelProofs.lean")
       "./bench/verify/ml/check-recsys-serving-extraction.aln --generate")
     (rv-entry "dcn-wide" "DcnWideExtracted" "bench/verify/ml/DcnWideExtracted.lean"
-      (list "lib/ml/cuda_dcn_tc_dyn.aln" "lib/ml/cuda_dcn_tc_bwd.aln" "lib/ml/cuda_dcn_tc_wide.aln"
-            "lib/ml/cuda_dcn_tc_dw.aln" "lib/ml/cuda_attn_util.aln" "lib/common_util.aln" "bench/verify/ml/dcn_wide_roots.txt")
+      (list "lib/ml/cuda_rank_mods/cuda_dcn_tc_dyn.aln" "lib/ml/cuda_rank_mods/cuda_dcn_tc_bwd.aln" "lib/ml/cuda_rank_mods/cuda_dcn_tc_wide.aln"
+            "lib/ml/cuda_rank_mods/cuda_dcn_tc_dw.aln" "lib/ml/cuda_attn_mods/cuda_attn_util.aln" "lib/common_util.aln" "bench/verify/ml/dcn_wide_roots.txt")
       (list "bench/verify/ml/DcnWideProofs.lean")
       "./bench/verify/run_verify.aln --emit-crypto-extraction DcnWideExtracted > bench/verify/ml/DcnWideExtracted.lean")
     (rv-entry "dlrm-launch" "DlrmLaunchExtracted" "bench/verify/ml/DlrmLaunchExtracted.lean"
-      (list "lib/ml/cuda_dlrm_train_fused.aln" "lib/ml/cuda_dlrm_fused.aln" "lib/ml/cuda_dlrm_train_kernels.aln"
+      (list "lib/ml/cuda_rank_mods/cuda_dlrm_train_fused.aln" "lib/ml/cuda_rank_mods/cuda_dlrm_fused.aln" "lib/ml/cuda_rank_mods/cuda_dlrm_train_kernels.aln"
             "lib/ml/cuda_ptx_util.aln" "lib/common_util.aln" "bench/verify/ml/dlrm_launch_roots.txt")
       (list "bench/verify/ml/DlrmLaunchProofs.lean")
       "./bench/verify/run_verify.aln --emit-crypto-extraction DlrmLaunchExtracted > bench/verify/ml/DlrmLaunchExtracted.lean")
     (rv-entry "flash-attn-launch" "FlashAttnLaunchExtracted" "bench/verify/ml/FlashAttnLaunchExtracted.lean"
-      (list "lib/ml/plan_pattern_fuse.aln" "lib/ml/cuda_flash_attn_plan.aln" "lib/ml/bin_codec.aln" "lib/ml/num.aln"
+      (list "lib/ml/plan_pattern_fuse.aln" "lib/ml/cuda_attn_mods/cuda_flash_attn_plan.aln" "lib/ml/bin_codec.aln" "lib/ml/num.aln"
             "lib/common_util.aln" "lib/str.aln" "bench/verify/ml/flash_attn_launch_roots.txt")
       (list "bench/verify/ml/FlashAttnLaunchProofs.lean")
       "./bench/verify/run_verify.aln --emit-crypto-extraction FlashAttnLaunchExtracted > bench/verify/ml/FlashAttnLaunchExtracted.lean")
     (rv-entry "dcn-launch" "DcnLaunchExtracted" "bench/verify/ml/DcnLaunchExtracted.lean"
-      (list "lib/ml/cuda_dcn_tc_gemm.aln" "lib/ml/cuda_dcn_tc_dyn.aln" "lib/ml/cuda_dcn_tc_bwd.aln"
-            "lib/ml/cuda_dcn_tc_wide.aln" "lib/ml/cuda_dcn_tc_dw.aln" "lib/ml/cuda_attn_util.aln"
+      (list "lib/ml/cuda_rank_mods/cuda_dcn_tc_gemm.aln" "lib/ml/cuda_rank_mods/cuda_dcn_tc_dyn.aln" "lib/ml/cuda_rank_mods/cuda_dcn_tc_bwd.aln"
+            "lib/ml/cuda_rank_mods/cuda_dcn_tc_wide.aln" "lib/ml/cuda_rank_mods/cuda_dcn_tc_dw.aln" "lib/ml/cuda_attn_mods/cuda_attn_util.aln"
             "lib/common_util.aln" "bench/verify/ml/dcn_launch_roots.txt")
       (list "bench/verify/ml/DcnLaunchProofs.lean")
       "./bench/verify/run_verify.aln --emit-crypto-extraction DcnLaunchExtracted > bench/verify/ml/DcnLaunchExtracted.lean")

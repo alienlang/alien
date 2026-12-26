@@ -1,6 +1,6 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/recsys_perf
 ;;; M13 CR19-W19: Pure-.aln Fused W8A16 & W4A16 Weight-Only Quantized DCN-V2
-;;; Cross-Network Serving Verification Suite (lib/ml/cuda_dcn_quant.aln).
+;;; Cross-Network Serving Verification Suite (lib/ml/cuda_rank_mods/cuda_dcn_quant.aln).
 ;;;
 ;;; Run from the repo root:
 ;;;   ./build/alien-run --lib-dir lib --lib-dir tests/ml/recsys_perf tests/ml/recsys_perf/dcn_dlrm/m13_cr19_dcn_quant_test.aln
@@ -27,9 +27,9 @@
 ;; Gate 1: Pure --caps none, 0 !dyn, 0 bra.uni, Contracts & 24/24 ptxas -v
 ;; ---------------------------------------------------------------------------
 
-;; Verifies lib/ml/cuda_dcn_quant.aln passes --caps none with 0 !dyn and 0 bra.uni.
+;; Verifies lib/ml/cuda_rank_mods/cuda_dcn_quant.aln passes --caps none with 0 !dyn and 0 bra.uni.
 (def- gate-caps! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
-  (let* ((src (read-file "lib/ml/cuda_dcn_quant.aln"))
+  (let* ((src (read-file "lib/ml/cuda_rank_mods/cuda_dcn_quant.aln"))
          (ls (s/split-lines src))
          (_nd (check "0 !dyn in cuda_dcn_quant.aln" (fx= (mh/count-code-lines ls "!dyn" 0) 0)))
          (_nb (check "0 bra.uni in cuda_dcn_quant.aln" (fx= (mh/count-code-lines ls "bra.uni" 0) 0)))

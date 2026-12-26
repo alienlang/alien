@@ -58,6 +58,15 @@ CANONICAL_CLOSURE_FILES = frozenset(set(CANONICAL_SOURCE_FILES) | {
     "bench/ml/test_p1b_b2b_pure_aln_cert.aln",
 })
 
+def _check_repo_path(repo_root: Path, rel: str) -> Path:
+    p = repo_root / rel
+    if p.is_file() or not rel.startswith("lib/"):
+        return p
+    parent, name = rel.rsplit("/", 1)
+    hits = sorted((repo_root / parent).glob(f"*_mods/{name}"))
+    return hits[0] if len(hits) == 1 else p
+
+
 CANONICAL_BINARY_FILES = frozenset({
     "alien-ml-rt",
     "bench_p1b_b2b_pipelines_pure_aln",
@@ -268,12 +277,12 @@ def _verify_manifest(bins_dir: Path, runner_path: Path, mode: str = "auto") -> D
             raise RuntimeError(f"Manifest integrity error: binary {bname} mismatch (live={got} want={want})")
 
     repo_root = runner_path.resolve().parents[2]
-    has_checkout = (repo_root / "lib/ml/cuda_ple.aln").is_file()
+    has_checkout = (repo_root / ".git").exists() or ((repo_root / "lib").is_dir() and (repo_root / "bench").is_dir())
     if mode == "checkout" and not has_checkout:
         raise RuntimeError(f"Manifest checkout verification requested, but checkout missing at {repo_root}")
     if has_checkout and mode in ("auto", "checkout"):
         for rel, want in cls_map.items():
-            fp = repo_root / rel
+            fp = _check_repo_path(repo_root, rel)
             if not fp.is_file():
                 raise RuntimeError(f"Manifest integrity error: missing closure file {fp}")
             got = _sha256_file(fp)

@@ -96,7 +96,7 @@ Target is all 7 gates green on both A100 (`sm_80`) and H100 (`sm_90a`):
 ## 8. Dual-Architecture Benchmark Methodology & Iterative H100 Tuning Plan
 
 - **Interleaved ABBA protocol:** Warmup `>= 20`, timed `>= 50` in `A-B-B-A` order, paired 95% bootstrap CIs, eager-vs-eager and graph-vs-graph, `>= 128 MB` L2 flush on decode.
-- **Tracks:** Track A (`alien_moe_forward`), Track B (`alien_moe_forward_routed` vs vLLM/SGLang/Triton/CUTLASS/DeepGEMM/Marlin/Machete), Track B-GEMM (internal grouped-GEMM vs `rt_cuda_sm90a_wgmma.h`), Track C (`alien_moe_gate_dispatch` vs legacy [`lib/ml/cuda_moe_gate_dispatch.aln`](../../../lib/ml/cuda_moe_gate_dispatch.aln)).
+- **Tracks:** Track A (`alien_moe_forward`), Track B (`alien_moe_forward_routed` vs vLLM/SGLang/Triton/CUTLASS/DeepGEMM/Marlin/Machete), Track B-GEMM (internal grouped-GEMM vs `rt_cuda_sm90a_wgmma.h`), Track C (`alien_moe_gate_dispatch` vs legacy [`lib/ml/cuda_ops_mods/cuda_moe_gate_dispatch.aln`](../../../lib/ml/cuda_ops_mods/cuda_moe_gate_dispatch.aln)).
 - **Certified scope & rescoped tracks (per [`docs/design-review.md`](../../design-review.md)):** Waves 3-4 certified Uniform/Zipf eager, matched CUDA Graph decode (`12/12`), `C == 1` 4-warp dispatch, and all 7 gates on A100/H100 (historical nvcc baseline in `results_{a100,h100}_alien_moe.json`; Pure-Alien PTX live re-certification and external third-party/FP8 comparative runs tracked under `active_wip_tracks`).
 
 ## 9. Implementation Wave Plan

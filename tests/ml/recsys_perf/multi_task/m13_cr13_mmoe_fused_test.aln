@@ -86,9 +86,9 @@
        "         (ks (mm/mtml-fused-kernels c)))\n"
        "    (if (and (mm/mmoe-cfg-ok-p c) (fx= (length ks) 8)) \"CR13_W2_CAPS_NONE_OK\" (error \"probe\"))))\n"))
 
-;; Verifies --caps none build and zero !dyn in lib/ml/cuda_mmoe_fused.aln.
+;; Verifies --caps none build and zero !dyn in lib/ml/cuda_rank_mods/cuda_mmoe_fused.aln.
 (def- gate1-caps! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
-  (check "0 !dyn in cuda_mmoe_fused" (fx= 0 (mh/count-sub (code-of (read-file "lib/ml/cuda_mmoe_fused.aln")) "!dyn" 0 0)))
+  (check "0 !dyn in cuda_mmoe_fused" (fx= 0 (mh/count-sub (code-of (read-file "lib/ml/cuda_rank_mods/cuda_mmoe_fused.aln")) "!dyn" 0 0)))
   (if (not (sh/exec-p "build/alien"))
     (progn (print "[SKIP] --caps none probe: build/alien not found") t)
     (let* ((src (sh/path-join dir "caps_probe.aln"))
