@@ -3361,7 +3361,7 @@ the approved recovery process.
     `align8(max_sec_raw_end)` contiguity + exact 8-byte-aligned `WIN_CERTIFICATE` framing, W^X and NX+ASLR
     PE header policy checks (note: W^X and NX/ASLR are PE header policy checks, and `FLAG-FORBID-WX` without
     `FLAG-REQUIRE-NX-ASLR` on PE32 does not enforce DEP), trailing overlay policy, and canonical minimal
-    PE32+ encoder; [`lib/pe.aln`](../lib/pe.aln) parses imports, exports, and COFF symbols (not relocation
+    PE32+ encoder; [`lib/binary_mods/pe.aln`](../lib/binary_mods/pe.aln) parses imports, exports, and COFF symbols (not relocation
     or resource directory payloads). 100% `#print axioms`-audited, plus the checked-in
     [`pe mutants`](../bench/verify/pe_checked/mutants.sexp) gate verifying `100/100`
     target-pinned real-production source mutants KILLED across all `28/28` `PeCheckedProof.lean` public
@@ -3484,7 +3484,7 @@ the approved recovery process.
     VM/file containment + single-pass `O(ncmds)` monotonic VM & file segment non-overlap, W^X (standard
     `aarch64-apple-darwin` `MH_OBJECT` `.o` files set `maxprot = 7`, passing `flags = 13` and rejecting `-8`
     under `FLAG-FORBID-WX`) and `MH_PIE` policies, and a minimal canonical Mach-O 64 encoder;
-    [`lib/macho.aln`](../lib/macho.aln) supports `FAT_MAGIC_64` tables and symbol/dylib parsing, while thin
+    [`lib/binary_mods/macho.aln`](../lib/binary_mods/macho.aln) supports `FAT_MAGIC_64` tables and symbol/dylib parsing, while thin
     32-bit Mach-O (`MH_MAGIC`), dyld-opcode execution, and cryptographic code-signature verification are out
     of scope. 100% `#print axioms`-audited, plus the checked-in
     [`macho mutants`](../bench/verify/macho_checked/mutants.sexp) gate verifying

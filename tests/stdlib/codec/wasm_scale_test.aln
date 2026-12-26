@@ -1,4 +1,4 @@
-;;; tests/stdlib/codec/wasm_scale_test.aln -- Wall-clock scale guard for lib/wasm.aln (run with --strict-types --caps io)
+;;; tests/stdlib/codec/wasm_scale_test.aln -- Wall-clock scale guard for lib/binary_mods/wasm.aln (run with --strict-types --caps io)
 ;;;
 ;;; Instantiates a module with a 100000-slot table and 2000 active element segments (each segment once copied the
 ;;; whole table: 1.07 s) and validates a function with 5000 nested blocks and a 60000-entry br_table to the outermost

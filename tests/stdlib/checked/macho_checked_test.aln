@@ -467,7 +467,7 @@
          ((bc !u8-vec) (put32e (put32e bb 296 320 nil) 300 1 nil)))
     (put32e (put32e bc 304 336 nil) 308 8 nil)))
 
-;; Bidirectional interop between lib/macho_checked.aln and lib/macho.aln.
+;; Bidirectional interop between lib/macho_checked.aln and lib/binary_mods/macho.aln.
 (def- test-lib-macho-interop () -> bool
   (let* ((code (make-arm64-code))
          (m-arm (make-min64 16777228 2))

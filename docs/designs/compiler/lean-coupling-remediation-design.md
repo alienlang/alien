@@ -1493,7 +1493,7 @@ Wave 8 pins cover selected web scenarios, not all earlier models. Require separa
 - Target: `lib/web/webhook_core.aln`.
 - Existing check: `tests/web/webhook_pure_test.aln`.
 - Exhaust the eight combinations of the three policy booleans. Drive `webhook-ssrf-ip-allowed-p` through
-  `lib/cidr.aln` on global, private, loopback and mapped addresses, prefix boundaries and explicit denials.
+  `lib/net_mods/cidr.aln` on global, private, loopback and mapped addresses, prefix boundaries and explicit denials.
   Require both test switches for loopback; drop one and detect it. Reopen only if extraction includes the
   real IP classification and normalization, not a truth table over assumed classification results.
 - References: `verify-wave6`, `verify-domains`; `docs/web-internals.md:50`; `docs/cli-and-tooling.md:687`.

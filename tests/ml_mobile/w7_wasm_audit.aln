@@ -1,7 +1,7 @@
 ;;; tests/ml_mobile/w7_wasm_audit.aln -- Pure Alien WebAssembly SIMD128/bloat binary auditor
 ;;; and Wave 7 Q8_0 reference test-vector generator (docs/ALIEN-ML-MOBILE-DESIGN.md, Section 12 Wave 7).
 ;;;
-;;; Reuses lib/wasm_bin.aln for canonical LEB128/UTF-8 decoding and lib/ml_mobile/ref_numerics.aln
+;;; Reuses lib/binary_mods/wasm_bin.aln for canonical LEB128/UTF-8 decoding and lib/ml_mobile/ref_numerics.aln
 ;;; for normative 0-ULP binary32 Q8_0 reference outputs so tests/ml_mobile/w7_wasm_test.aln + w7_wasm_shim.mjs stay
 ;;; a razor-thin Node/Bun WebAssembly instantiation and micro-timing bridge.
 

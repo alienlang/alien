@@ -494,7 +494,7 @@
       "bench/verify/ml_mobile/MlMobileControlTypedExtracted.lean" t
       (list "bench/verify/ml_mobile/check-ml-mobile-extraction.aln" "bench/verify/ml_mobile/check_manifest.aln"
             "bench/verify/ml_mobile/control_vectors.aln" "bench/verify/ml_mobile/control_probe.aln"
-            "lib/ml_mobile_whisper_native.aln" "lib/ml_mobile_tok_native.aln" "lib/ml_mobile_sample_native.aln")
+            "lib/ml_mobile_mods/ml_mobile_whisper_native.aln" "lib/ml_mobile_mods/ml_mobile_tok_native.aln" "lib/ml_mobile_mods/ml_mobile_sample_native.aln")
       (list "bench/verify/ml_mobile/MlMobileControlProofs.lean")
       (cat "./build/alien-lean --file bench/verify/ml_mobile/verify_control.aln --module MlMobileControlTypedExtracted"
            " --typed --import-prelude --out bench/verify/ml_mobile/MlMobileControlTypedExtracted.lean")
@@ -510,7 +510,7 @@
     (direct-entry "ml-mobile-vision" "bench/verify/ml_mobile/verify_vision.aln" "MlMobileVisionTypedExtracted"
       "bench/verify/ml_mobile/MlMobileVisionTypedExtracted.lean" t
       (list "bench/verify/ml_mobile/check-ml-mobile-extraction.aln" "bench/verify/ml_mobile/check_manifest.aln"
-            "bench/verify/ml_mobile/vision_replay.aln" "lib/ml_mobile_vision_native.aln")
+            "bench/verify/ml_mobile/vision_replay.aln" "lib/ml_mobile_mods/ml_mobile_vision_native.aln")
       (list "bench/verify/ml_mobile/MlMobileVisionTypedProofs.lean")
       (cat "./build/alien-lean --file bench/verify/ml_mobile/verify_vision.aln --module MlMobileVisionTypedExtracted"
            " --typed --import-prelude --out bench/verify/ml_mobile/MlMobileVisionTypedExtracted.lean")

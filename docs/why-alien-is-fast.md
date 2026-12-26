@@ -251,11 +251,11 @@ Alien's type system is not a separate linter bolted onto a dynamic runtime; it d
 All core codecs compile under `--caps none --strict-types` using one zero-GC toolkit: affine `!strbuf` with inline word pushes and zero-copy freeze, inline unboxed `bytes-u16/32/56-at` reads, AVX2/SSE2/NEON byte scanners, unboxed `(values ...)` multi-value register returns, flat `!i32-vec`/`!i64-vec` arenas, and scoped `(with-arena ...)`:
 
 - **JSON ([`json.aln`](../lib/json.aln), [`json_scan.aln`](../lib/json_scan.aln)):** AVX2/SSE2 `bytes-find-json-special` returns direct `sub` slices for unescaped UTF-8 strings, allocating a `!strbuf` only on backslash escapes.
-- **WebSocket ([`websocket.aln`](../lib/websocket.aln)):** `mask-28` masks 28 octets/iteration via four 7-byte SWAR `u56` XORs in 5 registers.
+- **WebSocket ([`websocket.aln`](../lib/net_mods/websocket.aln)):** `mask-28` masks 28 octets/iteration via four 7-byte SWAR `u56` XORs in 5 registers.
 - **ASN.1/DER ([`asn1.aln`](../lib/asn1.aln)):** Two-pass `Plan` computes exact lengths and DER SET sort order before emitting into one pre-sized `!strbuf`.
-- **Cron ([`cron.aln`](../lib/cron.aln)):** Compiles schedules into 5 raw 6-field `i64` bitmask structs for O(1) `fxand`/`fxshl` matching.
+- **Cron ([`cron.aln`](../lib/time_mods/cron.aln)):** Compiles schedules into 5 raw 6-field `i64` bitmask structs for O(1) `fxand`/`fxshl` matching.
 - **CDCL SAT ([`sat.aln`](https://github.com/alienlang/alien-sci/blob/main/lib/sat.aln), [`sat_arena.aln`](https://github.com/alienlang/alien-sci/blob/main/lib/sat_arena.aln)):** Packs the entire solver state (watch lists, trail, EVSIDS heap, clauses, DRAT log) into one flat affine `!i32-vec` with zero bytes allocated between conflicts.
-- **TSDB, Protobuf, DNS, HTTP/2, Raft & SQLite ([`tsdb.aln`](../lib/store/tsdb.aln), [`protobuf.aln`](../lib/data/protobuf.aln), [`dns.aln`](../lib/dns.aln), [`http2.aln`](../lib/http/http2.aln), [`raft.aln`](../lib/store/raft.aln), [`sqlite.aln`](../lib/store/sqlite.aln)):** 56-bit word-packed Gorilla bitstreams, bounded 16-entry `FieldOrder` spines, 61-bit wire fixnums, streaming zero-materialization B-tree cursor folds, and O(1) `!i64-vec` visited-page bitmaps.
+- **TSDB, Protobuf, DNS, HTTP/2, Raft & SQLite ([`tsdb.aln`](../lib/store/tsdb.aln), [`protobuf.aln`](../lib/data/protobuf.aln), [`dns.aln`](../lib/net_mods/dns.aln), [`http2.aln`](../lib/http/http2.aln), [`raft.aln`](../lib/store/raft.aln), [`sqlite.aln`](../lib/store/sqlite.aln)):** 56-bit word-packed Gorilla bitstreams, bounded 16-entry `FieldOrder` spines, 61-bit wire fixnums, streaming zero-materialization B-tree cursor folds, and O(1) `!i64-vec` visited-page bitmaps.
 
 ### Built-In Constant-Time SIMD Cryptography ([`cryptography.md`](cryptography.md))
 

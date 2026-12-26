@@ -3620,7 +3620,7 @@ See [`lib/SCRIPTING.md`](../lib/SCRIPTING.md) for the complete API, capability t
   - **Key Exports & Role:** Parallel fail-closed runner for `*_test.aln` directories (`run-suite-dir` / `run-wasm-suite-dir`): runs shebang scripts via `build/alien-run` and other suites in isolated temp dirs with allowlisted flags (`suite-flags-ok-p`, 300 s `timeout` cap or explicit `[SKIP]`).
   - **Checks & Summaries:** `suite-check-output`, `wasm-check-output` (Node `>= 20` WASI runner requiring `__ALIEN_WASM_DONE__:0` and fixnum `0`), `suite-skip-lines`, `suite-summary-line` (`PASSED-WITH-SKIPS`), `suite-script-p`, and `dispatch-self-check-p`.
 - **`san_probe`:**
-  - **File:** [`lib/san_probe.aln`](../lib/san_probe.aln)
+  - **File:** [`lib/audit_mods/san_probe.aln`](../lib/audit_mods/san_probe.aln)
   - **Capabilities (max):** `pure` + `!io !fs-ro !exec` (imports `sh`)
   - **Key Exports & Role:** Cached sanitizer compiler probe (`probe-sanitizer-cc`, `probe-sanitizer-flags`, `san-cc-or-skip!`, `sanitizer-flags`): finds a compiler that compiles, links and runs a sanitized program; see [`SCRIPTING.md`](../lib/SCRIPTING.md#safety-notes).
 - **`devtools.prof`:**

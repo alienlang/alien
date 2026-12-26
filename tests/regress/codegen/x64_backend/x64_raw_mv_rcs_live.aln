@@ -3,7 +3,7 @@
 ;; and cold-call-wrap: returning 4 GPR values (`rax`, `rdx`, `rcx`, `r8`) without TC writes must keep `rdx`/`rcx`/`r8`
 ;; live at `ret` across every x64 post-RA pass so `rbx` is never remapped onto a live return register.
 
-;; High-pressure 4-value `raw-mv` leaf modeled on `lib/wasm_num.aln`'s `ftrunc`: `neg` lives in `r8` across the shift arm.
+;; High-pressure 4-value `raw-mv` leaf modeled on `lib/binary_mods/wasm_num.aln`'s `ftrunc`: `neg` lives in `r8` across the shift arm.
 (def- ftrunc-4 ((lo i64) (hi i64)) -> (values i64 i64 i64 bool)
   (let* ((e (fxand (fxshr hi 20) 2047))
          (neg (fx>= hi 2147483648))

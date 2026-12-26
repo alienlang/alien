@@ -143,11 +143,11 @@
                                  (cat odir "/e10_sample_w32.o") (cat odir "/ampk_scalar_s.o")))
                 (r3 (if (= (+ (car r1) (car r2)) 0)
                       (build-mlm-e10-leaves "wasm32-none"
-                        (list (list "scalar.o" "lib/ml_mobile_scalar_native.aln"
+                        (list (list "scalar.o" "lib/ml_mobile_mods/ml_mobile_scalar_native.aln"
                                     "xa-mlm-scalar-e10-src" (nth 0 e10w-objs))
-                              (list "math.o" "lib/ml_mobile_math_native.aln"
+                              (list "math.o" "lib/ml_mobile_mods/ml_mobile_math_native.aln"
                                     "xa-mlm-math-e10-src" (nth 1 e10w-objs))
-                              (list "sample.o" "lib/ml_mobile_sample_native.aln"
+                              (list "sample.o" "lib/ml_mobile_mods/ml_mobile_sample_native.aln"
                                     "xa-mlm-sample-e10-src" (nth 2 e10w-objs))
                               (list "ampk_scalar_s.o" "ext/ml_mobile/ampk_scalar_s.aln"
                                     "xa-mlm-scalar-src" (nth 3 e10w-objs))))
@@ -171,12 +171,12 @@
                 (tok (cat odir "/tok_native.o"))
                 (tr (run "Build Wasm32 tokenizer"
                       (list "build/alien" "--alien-s" "--target" "wasm32-none" "--hidden" "--verify-ir" "-Os"
-                            "--file" "lib/ml_mobile_tok_native.aln" "--quoted-def" "xa-mlm-tok-e9-src"
+                            "--file" "lib/ml_mobile_mods/ml_mobile_tok_native.aln" "--quoted-def" "xa-mlm-tok-e9-src"
                             "--out-obj" tok)))
                 (xxh (cat odir "/xxh64_native.o"))
                 (xr (run "Build Wasm32 streaming XXH64"
                       (list "build/alien" "--alien-s" "--target" "wasm32-none" "--hidden" "--verify-ir" "-Os"
-                            "--file" "lib/ml_mobile_xxh64_native.aln" "--quoted-def" "xa-mlm-xxh64-e11-src"
+                            "--file" "lib/ml_mobile_mods/ml_mobile_xxh64_native.aln" "--quoted-def" "xa-mlm-xxh64-e11-src"
                             "--out-obj" xxh)))
                 (lrc (if (= (+ vr pr lr tr xr (car r1) (car r2) r3) 0)
                        (run "Link ml_mobile Wave 3 ampk_text_simd128.wasm"
@@ -513,18 +513,18 @@
                             (list (list "open_fits.o" "lib/ml_mobile/open_native.aln" "xa-mlm-open-fits-src" op-f)
                                   (list "open_proc.o" "lib/ml_mobile/open_native.aln" "xa-mlm-open-proc-src" op-p)
                                   (list "metal_meta.o" "lib/ml_mobile/metal_native.aln" "xa-mlm-metal-meta-src" op-m)
-                                  (list "metal_e3.o" "lib/ml_mobile_metal_native.aln" "xa-mlm-metal-e3-meta-src" op-m3)
-                                  (list "host_e3.o" "lib/ml_mobile_host_native.aln" "xa-mlm-host-e3-src" op-h3)
+                                  (list "metal_e3.o" "lib/ml_mobile_mods/ml_mobile_metal_native.aln" "xa-mlm-metal-e3-meta-src" op-m3)
+                                  (list "host_e3.o" "lib/ml_mobile_mods/ml_mobile_host_native.aln" "xa-mlm-host-e3-src" op-h3)
                                   (list "ampk_view_s.o" "ext/ml_mobile/ampk_view_s.aln" "xa-mlm-view-src" view)
                                   (list "ampk_plan_s.o" "ext/ml_mobile/ampk_plan_s.aln" "xa-mlm-ops-src" ops)
                                   (list "ampk_scalar_s.o" "ext/ml_mobile/ampk_scalar_s.aln" "xa-mlm-scalar-src" packed)
-                                  (list "tok_native.o" "lib/ml_mobile_tok_native.aln" "xa-mlm-tok-e9-src" tok)
-                                  (list "xxh64_native.o" "lib/ml_mobile_xxh64_native.aln" "xa-mlm-xxh64-e11-src" xxh))
+                                  (list "tok_native.o" "lib/ml_mobile_mods/ml_mobile_tok_native.aln" "xa-mlm-tok-e9-src" tok)
+                                  (list "xxh64_native.o" "lib/ml_mobile_mods/ml_mobile_xxh64_native.aln" "xa-mlm-xxh64-e11-src" xxh))
                             (darwin-minos-flags))
                           (build-mlm-e10-leaves (host-e10-target)
-                            (list (list "scalar.o" "lib/ml_mobile_scalar_native.aln" "xa-mlm-scalar-e10-src" e10-sc)
-                                  (list "math.o" "lib/ml_mobile_math_native.aln" "xa-mlm-math-e10-src" e10-ma)
-                                  (list "sample.o" "lib/ml_mobile_sample_native.aln" "xa-mlm-sample-e10-src" e10-sm))))
+                            (list (list "scalar.o" "lib/ml_mobile_mods/ml_mobile_scalar_native.aln" "xa-mlm-scalar-e10-src" e10-sc)
+                                  (list "math.o" "lib/ml_mobile_mods/ml_mobile_math_native.aln" "xa-mlm-math-e10-src" e10-ma)
+                                  (list "sample.o" "lib/ml_mobile_mods/ml_mobile_sample_native.aln" "xa-mlm-sample-e10-src" e10-sm))))
                        (build-studio-ml-host-objs (cat dir "/studio_ml_abi_shim.c") (cat dir "/studio_ml_host.o"))))
              (srcs (append (touch-core-srcs)
                            (append (ios-adapter dir)

@@ -625,12 +625,12 @@
 
   ;; Return Wave E10 (src qdef basename) specs for profile ("all", "shipping", "text", "scalar", "vision", "speech").
   (def- e10-specs-for ((prof str)) -> (list (list str))
-    (let ((sc (list "lib/ml_mobile_scalar_native.aln" "xa-mlm-scalar-e10-src" "scalar_e10_native.o"))
+    (let ((sc (list "lib/ml_mobile_mods/ml_mobile_scalar_native.aln" "xa-mlm-scalar-e10-src" "scalar_e10_native.o"))
           (packed (list "ext/ml_mobile/ampk_scalar_s.aln" "xa-mlm-scalar-src" "ampk_scalar_s.o"))
-          (sm (list "lib/ml_mobile_sample_native.aln" "xa-mlm-sample-e10-src" "sample_e10_native.o"))
-          (ma (list "lib/ml_mobile_math_native.aln" "xa-mlm-math-e10-src" "math_e10_native.o"))
-          (vi (list "lib/ml_mobile_vision_native.aln" "xa-mlm-vision-e10-src" "vision_e10_native.o"))
-          (sp (list "lib/ml_mobile_speech_native.aln" "xa-mlm-speech-e10-src" "speech_e10_native.o")))
+          (sm (list "lib/ml_mobile_mods/ml_mobile_sample_native.aln" "xa-mlm-sample-e10-src" "sample_e10_native.o"))
+          (ma (list "lib/ml_mobile_mods/ml_mobile_math_native.aln" "xa-mlm-math-e10-src" "math_e10_native.o"))
+          (vi (list "lib/ml_mobile_mods/ml_mobile_vision_native.aln" "xa-mlm-vision-e10-src" "vision_e10_native.o"))
+          (sp (list "lib/ml_mobile_mods/ml_mobile_speech_native.aln" "xa-mlm-speech-e10-src" "speech_e10_native.o")))
       (cond
         ((equal prof "scalar") (list sc ma packed))
         ((equal prof "text") (list sc ma sm packed))
@@ -738,10 +738,10 @@
 
   ;; Compile freestanding Typed Alien-S metal_e3_native.o (portable) or metal_apple_e3_native.o (Apple probes/ops).
   (def build-metal-e3-obj ((tgt str) (out str)) -> (vec any) (!io !fs-ro !exec)
-    (build-open-leaf-one "lib/ml_mobile_metal_native.aln" "xa-mlm-metal-e3-meta-src" tgt out))
+    (build-open-leaf-one "lib/ml_mobile_mods/ml_mobile_metal_native.aln" "xa-mlm-metal-e3-meta-src" tgt out))
   ;; Build the Apple-only Metal probes separately from the portable metadata leaf.
   (def build-metal-apple-e3-obj ((tgt str) (out str)) -> (vec any) (!io !fs-ro !exec)
-    (build-open-leaf-one "lib/ml_mobile_metal_native.aln" "xa-mlm-metal-e3-apple-src" tgt out))
+    (build-open-leaf-one "lib/ml_mobile_mods/ml_mobile_metal_native.aln" "xa-mlm-metal-e3-apple-src" tgt out))
 
   ;; Compile only the ten core portable freestanding Typed Alien-S native objects into dir for target tgt.
   (def build-fs-core-pair ((src str) (msrc str) (tgt str) (dir str)) -> (vec any) (!io !fs-ro !exec)
@@ -751,7 +751,7 @@
            (r3 (if (fx= (at r2 0) 0) (build-metal-native-obj msrc tgt (cat dir "/metal_meta_native.o")) r2))
            (r4 (if (fx= (at r3 0) 0) (build-metal-e3-obj tgt (cat dir "/metal_e3_native.o")) r3))
            (r5 (if (fx= (at r4 0) 0)
-                 (build-open-leaf-one "lib/ml_mobile_host_native.aln" "xa-mlm-host-e3-src"
+                 (build-open-leaf-one "lib/ml_mobile_mods/ml_mobile_host_native.aln" "xa-mlm-host-e3-src"
                    tgt (cat dir "/host_e3_native.o")) r4))
            (r6 (if (fx= (at r5 0) 0)
                  (build-open-leaf-one "ext/ml_mobile/ampk_view_s.aln" "xa-mlm-view-src" tgt (cat dir "/ampk_view_s.o"))
@@ -1494,10 +1494,10 @@
                (h-o (cat dir "/ds_host_drv.o"))
                (h-dy (cat dir "/ds_host.dylib"))
                (b1 (build-open-leaf-one src "xa-mlm-open-proc-src" "aarch64-apple-darwin" proc-o))
-               (b2 (build-open-leaf-one "lib/ml_mobile_host_native.aln" "xa-mlm-host-e3-src"
+               (b2 (build-open-leaf-one "lib/ml_mobile_mods/ml_mobile_host_native.aln" "xa-mlm-host-e3-src"
                                         "aarch64-apple-darwin" host-o))
                (b3 (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
-                                      "--src" "lib/ml_mobile_host_native.aln" "--quoted-def" "xa-mlm-host-e3-src"
+                                      "--src" "lib/ml_mobile_mods/ml_mobile_host_native.aln" "--quoted-def" "xa-mlm-host-e3-src"
                                       "--target" "x86-64-none" "--format" "macho64" "--visibility" "hidden"
                                       "--platform" "iossim" "--minos" "15.0" "--out" x64-o) "")))
           (if (or (not (fx= (at b1 0) 0)) (not (fx= (at b2 0) 0)) (not (fx= (at b3 0) 0))
@@ -1589,7 +1589,7 @@
              (r4 (if (fx= (at r3 0) 0) (build-metal-e3-obj t0 o4) r3))
              (r5 (if (fx= (at r4 0) 0) (build-metal-apple-e3-obj t0 o5) r4))
              (r6 (if (fx= (at r5 0) 0)
-                   (build-open-leaf-one "lib/ml_mobile_host_native.aln" "xa-mlm-host-e3-src" t0 o6) r5)))
+                   (build-open-leaf-one "lib/ml_mobile_mods/ml_mobile_host_native.aln" "xa-mlm-host-e3-src" t0 o6) r5)))
         (if (not (fx= (at r6 0) 0))
           (progn
             (print-err (cat "[FAIL] freestanding build " (cat src (cat " " (cat t0 (cat ": " (at r6 2)))))))
@@ -1597,14 +1597,14 @@
           (let* ((c1 (check-fs-obj src t0 o1 lnm gnm lod))
                  (c2 (check-fs-obj src t0 o2 lnm gnm lod))
                  (c3 (check-fs-obj msrc t0 o3 lnm gnm lod))
-                 (c4 (check-fs-obj "lib/ml_mobile_metal_native.aln" t0 o4 lnm gnm lod))
-                 (c5 (check-fs-obj "lib/ml_mobile_metal_native.aln" t0 o5 lnm gnm lod))
-                 (c6 (check-fs-obj "lib/ml_mobile_host_native.aln" t0 o6 lnm gnm lod))
+                 (c4 (check-fs-obj "lib/ml_mobile_mods/ml_mobile_metal_native.aln" t0 o4 lnm gnm lod))
+                 (c5 (check-fs-obj "lib/ml_mobile_mods/ml_mobile_metal_native.aln" t0 o5 lnm gnm lod))
+                 (c6 (check-fs-obj "lib/ml_mobile_mods/ml_mobile_host_native.aln" t0 o6 lnm gnm lod))
                  (s-bad (fx+ (fx+ (check-macho-subsec src t0 o1 t) (check-macho-subsec src t0 o2 nil))
                              (fx+ (fx+ (check-macho-subsec msrc t0 o3 t)
-                                       (check-macho-subsec "lib/ml_mobile_metal_native.aln" t0 o4 t))
-                                  (fx+ (check-macho-subsec "lib/ml_mobile_metal_native.aln" t0 o5 t)
-                                       (check-macho-subsec "lib/ml_mobile_host_native.aln" t0 o6 t))))))
+                                       (check-macho-subsec "lib/ml_mobile_mods/ml_mobile_metal_native.aln" t0 o4 t))
+                                  (fx+ (check-macho-subsec "lib/ml_mobile_mods/ml_mobile_metal_native.aln" t0 o5 t)
+                                       (check-macho-subsec "lib/ml_mobile_mods/ml_mobile_host_native.aln" t0 o6 t))))))
             (audit-fs-loop src msrc (cdr tgts) dir lnm gnm lod
                            (fx+ f-acc (fx+ s-bad
                                            (fx+ (fx+ (car c1) (car c2))

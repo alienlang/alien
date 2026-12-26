@@ -224,7 +224,7 @@
       (let ((k (pvec-ref fv (fx- (fx- depth 1) lbl))))
         (or (eq k 'catch) (eq k 'catch-all)))))
 
-  ;; Internal body scanner tracking structured block nesting `depth` and O(1)-indexed `fvec` (following `lib/wasm_comp.aln`)
+  ;; Internal body scanner tracking structured block nesting `depth` and O(1)-indexed `fvec` (following `lib/binary_mods/wasm_comp.aln`)
   ;; to fail closed in strict O(N) total time on out-of-range branch targets and non-catch `rethrow` labels.
   (def- scan-body-lp ((s str) (p i64) (end i64) names (nloc i64) (tot-fn i64) (chk-bad bool) (bad-sub str)
                       (targ-sub i64) (cnt i64) (hh bool) (hu bool) fvec (depth i64) (ldepth i64))

@@ -90,20 +90,20 @@ All CPU tiers match `lib/ml_mobile/ref_*.aln` bit-for-bit on successful calls.
     - 3 built directly via `build/alien --alien-s --hidden -Os --verify-ir` on Linux ELF, Apple Silicon Darwin
       (`Darwin-arm64`), and Wasm32 (Intel macOS runtime archives are excluded while FP/SIMD leaves target
       Apple Silicon Mach-O):
-      - `xxh64_native.o` from `lib/ml_mobile_xxh64_native.aln` (seed-zero streaming package and KV hashes).
+      - `xxh64_native.o` from `lib/ml_mobile_mods/ml_mobile_xxh64_native.aln` (seed-zero streaming package and KV hashes).
         `ampk_run.c` pins the 80-byte state and passes disjoint lane and buffer slices to the update leaf.
         Split stripes and complete input stripes use the same four-lane loop. Finalization is read-only.
-      - `tok_native.o` from `lib/ml_mobile_tok_native.aln` (tokenizer validation, special-token trie, vocab index,
+      - `tok_native.o` from `lib/ml_mobile_mods/ml_mobile_tok_native.aln` (tokenizer validation, special-token trie, vocab index,
         and bounded indexed-heap BPE; paired with Lean-verified `ampk_view_piece` in `ampk_view_s.o` and wrapped by
         thin C11 `ext/ml_mobile/ampk_tok.c`).
-      - `whisper_native.o` from `lib/ml_mobile_whisper_native.aln` (Whisper META tail validation, prompt grammar
+      - `whisper_native.o` from `lib/ml_mobile_mods/ml_mobile_whisper_native.aln` (Whisper META tail validation, prompt grammar
         DFA, and integer `LOGIT_RULES` prep; wrapped by thin C11 `ext/ml_mobile/ampk_whisper.c`).
   - 6 hidden freestanding FP/SIMD objects (`--allow-fp-simd`, `-Os`, `--verify-ir`):
     - `ampk_scalar_s.o` from `ext/ml_mobile/ampk_scalar_s.aln` quantizes A8 blocks and computes Q8_0, Q4_0,
       Q4_K and Q6_K dots. The C vtable adapter unwraps the activation pointer array one token at a time.
       Native builds use `build_fs_leaf_obj.aln` to verify a code-only object. Wasm checks the relocatable object.
     - `scalar_e10_native.o`, `math_e10_native.o`, `sample_e10_native.o`, `vision_e10_native.o`, and
-      `speech_e10_native.o` (`lib/ml_mobile_speech_native.aln`: finite scan, fused v128 RELU/SIGMOID,
+      `speech_e10_native.o` (`lib/ml_mobile_mods/ml_mobile_speech_native.aln`: finite scan, fused v128 RELU/SIGMOID,
       REFLECT_PAD, inline-sqrt MAGNITUDE, 400-pt 5*5*4*4 Stockham STFT_POWER + default twiddles, v128
       MEL_LOG max/scale, and batched v128 LSTM gates; wrapped by thin C11 `ext/ml_mobile/ampk_ops_speech.c`
       and excluded from standalone text and vision profiles).
@@ -117,7 +117,7 @@ All CPU tiers match `lib/ml_mobile/ref_*.aln` bit-for-bit on successful calls.
 - **Sampler (`ampk_sample.c`, oracle `ref_sample.aln`):** deterministic binary64 pipeline (repetition penalty -> greedy if `temp == 0` -> descending sort + `top_k` -> max-shifted `exp` softmax -> `top_p` -> `min_p` -> Philox-4x32-10 draw) entirely inside `SAMPLER_SCRATCH`.
 - **Tokenizer (`ampk_view_piece`, `tok_native.o`, `ampk_tok.c`):** Lean-verified `ampk_view_piece` in
   `ampk_view_s.o` selects piece boundaries for Llama 3, Qwen2/3, and SmolLM2 over package-embedded Unicode ranges;
-  `tok_native.o` (`lib/ml_mobile_tok_native.aln`) handles validation, the special-token trie (`<= 1,024` specials),
+  `tok_native.o` (`lib/ml_mobile_mods/ml_mobile_tok_native.aln`) handles validation, the special-token trie (`<= 1,024` specials),
   the MSD radix vocab index, binary-searched `(left, right)` merges, and the bounded indexed min-heap in
   `TOKENIZER_SCRATCH`, wrapped by thin C11 `ext/ml_mobile/ampk_tok.c`. Whisper is decode-only.
 - **Wasm32 host interface:** two-stage async open (`ampk_wasm_open_{begin,write,finish,abort}`, `8 MiB` staging buffer, single `memory.grow`, linear memory reused across opens; separate SIMD128 & relaxed-SIMD `.wasm` modules). `lib/ml_mobile/rt.aln` exposes fixnum-handle `!ffi` bindings with zero Alien-heap per-token allocation.

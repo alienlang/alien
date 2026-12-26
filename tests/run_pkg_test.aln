@@ -2346,7 +2346,7 @@
          (qemu (sh/find-qemu-aarch64))
          (a64 (sh/path-join tmp-dir "datetime_a64"))
          (t1 (run-marker-check repo-dir "datetime compiles with --caps none --strict-types -O2"
-               (list alien "-O2" "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file" "lib/datetime.aln"
+               (list alien "-O2" "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file" "lib/time_mods/datetime.aln"
                      "--bin" (sh/path-join tmp-dir "datetime_core")) nil nil tally))
          (t2 (run-modes repo-dir alien "datetime --strict-types --caps none" file flags "ALL_TESTS_PASSED" (all-modes) t1))
          (t3 (run-modes repo-dir alien "datetime leap and impossible cron jump latency" "tests/stdlib/text/datetime_cron_time.aln"
@@ -4132,7 +4132,7 @@
     ;; uri_checked conformance across -O1/-O2/GC64K, -O2 --fail-on-opt-fallback, AArch64, and Wasm32 compact.
     (sec "uri" '((rat run-pdf-compiles ("uri"))
       (r run-marker-check "uri -O2 --opt-notes --fail-on-opt-fallback"
-        (alien "-O2" "--check-only" "--strict-types" "--caps" "none" "--opt-notes" "--fail-on-opt-fallback" "--lib-dir" "lib" "--file" "lib/uri.aln")
+        (alien "-O2" "--check-only" "--strict-types" "--caps" "none" "--opt-notes" "--fail-on-opt-fallback" "--lib-dir" "lib" "--file" "lib/net_mods/uri.aln")
         nil nil)
       (ra run-modes "uri --strict-types --caps none" "tests/stdlib/net/uri_test.aln" strict "ALL_TESTS_PASSED" all)
       (ra run-modes "uri regressions (UTS46 numeric hosts, Errata 6937, undefined prefix composites)" "tests/stdlib/net/uri_regress_test.aln" strict
@@ -4391,10 +4391,10 @@
       (rat run-pure-a64 "dw_nimble_codec" "tests/dw/dw_nimble_codec_test.aln")
       (r run-marker-check "radix_sort x86-64 -O2 --fail-on-opt-fallback (37 @opt-hot)"
         (alien "-O2" "--target" "x86-64-linux" "--caps" "none" "--strict-types" "--check-only" "--fail-on-opt-fallback" "--lib-dir" "lib" "--file"
-          "lib/radix_sort.aln") nil nil)
+          "lib/algorithms_mods/radix_sort.aln") nil nil)
       (r run-marker-check "radix_sort aarch64 -O2 --fail-on-opt-fallback (37 @opt-hot)"
         (alien "-O2" "--target" "aarch64-linux" "--caps" "none" "--strict-types" "--check-only" "--fail-on-opt-fallback" "--lib-dir" "lib" "--file"
-          "lib/radix_sort.aln") nil nil)
+          "lib/algorithms_mods/radix_sort.aln") nil nil)
       (ra run-modes "radix_sort linear-time i64/i32/argsort/pair-sort --strict-types --caps none" "tests/core/radix_sort_test.aln" strict
         "ALL_TESTS_PASSED" all)
       (rat run-pure-a64 "radix_sort" "tests/core/radix_sort_test.aln")
@@ -4623,11 +4623,11 @@
         "BINFMT_ORACLE_OK" (o1 o2 o1gc o2gc))))
     ;; Section stack_depth: zero-caps strict checks of lib/stack_depth*.aln + CLI tool, and full stack_depth suite across modes.
     (sec "stack_depth" '((r run-marker-check "stack_depth_x64 --caps none --strict-types --check-only"
-                           (alien "--caps" "none" "--strict-types" "--check-only" "--lib-dir" "lib" "--file" "lib/stack_depth_x64.aln") nil nil)
+                           (alien "--caps" "none" "--strict-types" "--check-only" "--lib-dir" "lib" "--file" "lib/audit_mods/stack_depth_x64.aln") nil nil)
       (r run-marker-check "stack_depth_cfg --caps none --strict-types --check-only"
-        (alien "--caps" "none" "--strict-types" "--check-only" "--lib-dir" "lib" "--file" "lib/stack_depth_cfg.aln") nil nil)
+        (alien "--caps" "none" "--strict-types" "--check-only" "--lib-dir" "lib" "--file" "lib/audit_mods/stack_depth_cfg.aln") nil nil)
       (r run-marker-check "stack_depth --caps none --strict-types --check-only"
-        (alien "--caps" "none" "--strict-types" "--check-only" "--lib-dir" "lib" "--file" "lib/stack_depth.aln") nil nil)
+        (alien "--caps" "none" "--strict-types" "--check-only" "--lib-dir" "lib" "--file" "lib/audit_mods/stack_depth.aln") nil nil)
       (r run-marker-check "check_stack_depth CLI --strict-types --check-only"
         (alien "--strict-types" "--check-only" "--lib-dir" "lib" "--file" "tools/scripts/check_stack_depth.aln") nil nil)
       (ra run-modes-call "stack_depth verifier suite" "tests/tooling/check_stack_depth_test.aln" nil "xa-cli-main" nil "STACK_DEPTH_TESTS_PASSED" all)))))

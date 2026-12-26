@@ -2589,10 +2589,10 @@ ml-mobile-runtime: $(MLM_BUILD)/libampk.a
 $(MLM_BUILD)/libampk.a: $(if $(MLM_HOST_ERR),check-ampk-host) $(MLM_UNITS:%=$(MLM_DIR)/%.c) $(MLM_COLD_UNITS:%=$(MLM_DIR)/%.c) \
 	$(MLM_DIR)/ampk_tier_dotprod.c $(MLM_DIR)/ampk_tier_i8mm.c $(MLM_DIR)/ampk_fenv.c \
 	$(wildcard $(MLM_DIR)/*.h) lib/ml_mobile/open_native.aln lib/ml_mobile/metal_native.aln \
-	lib/ml_mobile_host_native.aln lib/ml_mobile_metal_native.aln $(MLM_DIR)/ampk_view_s.aln \
+	lib/ml_mobile_mods/ml_mobile_host_native.aln lib/ml_mobile_mods/ml_mobile_metal_native.aln $(MLM_DIR)/ampk_view_s.aln \
 	$(MLM_DIR)/ampk_plan_s.aln $(MLM_DIR)/ampk_scalar_s.aln \
 	$(MLM_FP_LEAVES:%=$(MLM_LEAF_DIR)ml_mobile_%_native.aln) \
-	lib/ml_mobile_tok_native.aln lib/ml_mobile_whisper_native.aln lib/ml_mobile_xxh64_native.aln \
+	lib/ml_mobile_mods/ml_mobile_tok_native.aln lib/ml_mobile_mods/ml_mobile_whisper_native.aln lib/ml_mobile_mods/ml_mobile_xxh64_native.aln \
 	ext/ml/kernels/build_fs_leaf_obj.aln build/alien build/alien-ir-verify build/alien-run Makefile
 	@if [ -n "$(MLM_HOST_ERR)" ]; then echo "ERROR: $(MLM_HOST_ERR)" >&2; exit 1; fi
 	mkdir -p $(MLM_BUILD)
@@ -2606,10 +2606,10 @@ $(MLM_BUILD)/libampk.a: $(if $(MLM_HOST_ERR),check-ampk-host) $(MLM_UNITS:%=$(ML
 	build/alien-run --lib-dir lib ext/ml/kernels/build_fs_leaf_obj.aln --src lib/ml_mobile/metal_native.aln \
 		--quoted-def xa-mlm-metal-meta-src --target $(MLM_FS_TARGET) --format $(MLM_FS_FORMAT) \
 		$(MLM_FS_MINOS) --visibility hidden --out $(MLM_BUILD)/metal_meta_native.o
-	build/alien-run --lib-dir lib ext/ml/kernels/build_fs_leaf_obj.aln --src lib/ml_mobile_metal_native.aln \
+	build/alien-run --lib-dir lib ext/ml/kernels/build_fs_leaf_obj.aln --src lib/ml_mobile_mods/ml_mobile_metal_native.aln \
 		--quoted-def xa-mlm-metal-e3-meta-src --target $(MLM_FS_TARGET) --format $(MLM_FS_FORMAT) \
 		$(MLM_FS_MINOS) --visibility hidden --out $(MLM_BUILD)/metal_e3_native.o
-	build/alien-run --lib-dir lib ext/ml/kernels/build_fs_leaf_obj.aln --src lib/ml_mobile_host_native.aln \
+	build/alien-run --lib-dir lib ext/ml/kernels/build_fs_leaf_obj.aln --src lib/ml_mobile_mods/ml_mobile_host_native.aln \
 		--quoted-def xa-mlm-host-e3-src --target $(MLM_FS_TARGET) --format $(MLM_FS_FORMAT) \
 		$(MLM_FS_MINOS) --visibility hidden --out $(MLM_BUILD)/host_e3_native.o
 	build/alien-run --lib-dir lib ext/ml/kernels/build_fs_leaf_obj.aln --src $(MLM_DIR)/ampk_view_s.aln \

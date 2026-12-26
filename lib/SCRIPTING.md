@@ -160,7 +160,7 @@ These scripting-focused modules are part of the broader **390+-module** opt-in `
   - **Capabilities (max across exports):** `pure` + `!io !fs !fs-ro !exec !actors !try` (imports `sh` and `testkit`, so importers need `sh`'s capabilities and cannot use `--strict-types`)
   - **Actual Exports & Role:** Parallel, fail-closed runner for a directory of `*_test.aln` suites (`run-suite-dir`): shebang script suites run with `build/alien-run`, others run `main` with the caller's allowlisted flags (capability-free only under `--caps none`), each in its own temporary directory under a 300 s limit (an explicit skip when no trusted `timeout` exists); allowlisted compiler flags (`suite-flags-ok-p`), result checks (`suite-check-output`, and `wasm-check-output` for `run-wasm-suite-dir`, which reruns the non-shebang suites as `wasm32-wasi` programs under Node), skip lines with repeats (`suite-skip-lines`) and `PASSED-WITH-SKIPS` summaries (`suite-summary-line`), and the shebang dispatch rule (`suite-script-p`, `dispatch-self-check-p`)
 - **`san_probe`:**
-  - **File:** [`lib/san_probe.aln`](san_probe.aln)
+  - **File:** [`lib/audit_mods/san_probe.aln`](audit_mods/san_probe.aln)
   - **Capabilities (max across exports):** `pure` + `!io !fs-ro !exec` (imports `sh`)
   - **Actual Exports & Role:** Cached sanitizer compiler probe (`probe-sanitizer-cc`, `probe-sanitizer-flags` `-> (pair sym str)`: `!fs-ro !exec`; `san-cc-or-skip!`: `!io !fs-ro !exec`; `sanitizer-flags`: pure)
 - **`devtools.prof`:**

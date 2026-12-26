@@ -259,7 +259,7 @@
 
 ;; Require uninstrumented clean controls on both sides of the mutation suite.
 (def- compare-native ((dir str) (v (list str))) -> i64 (!io !fs !fs-ro !exec)
-  (let* ((leaf (read-file "lib/ml_mobile_vision_native.aln")) (body (driver v nil)) (ms (mutants))
+  (let* ((leaf (read-file "lib/ml_mobile_mods/ml_mobile_vision_native.aln")) (body (driver v nil)) (ms (mutants))
          (guard "(<= (+ d 4) emb)")
          (paths (list (vec "pool-simd-bypass" guard "(< emb 0)" 0 43)
                       (vec "pool-simd-strict" guard "(< (+ d 4) emb)" 0 66))))

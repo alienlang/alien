@@ -196,11 +196,11 @@
 
 ;; Keep the pure, formatter and size suites in sync for flat freestanding leaves.
 (def- flat-modules () -> (list str)
-  (list "lib/ml_mobile_host_native.aln" "lib/ml_mobile_metal_native.aln"
-        "lib/ml_mobile_math_native.aln" "lib/ml_mobile_sample_native.aln"
-        "lib/ml_mobile_scalar_native.aln" "lib/ml_mobile_vision_native.aln"
-        "lib/ml_mobile_speech_native.aln" "lib/ml_mobile_whisper_native.aln"
-        "lib/ml_mobile_tok_native.aln" "lib/ml_mobile_xxh64_native.aln"))
+  (list "lib/ml_mobile_mods/ml_mobile_host_native.aln" "lib/ml_mobile_mods/ml_mobile_metal_native.aln"
+        "lib/ml_mobile_mods/ml_mobile_math_native.aln" "lib/ml_mobile_mods/ml_mobile_sample_native.aln"
+        "lib/ml_mobile_mods/ml_mobile_scalar_native.aln" "lib/ml_mobile_mods/ml_mobile_vision_native.aln"
+        "lib/ml_mobile_mods/ml_mobile_speech_native.aln" "lib/ml_mobile_mods/ml_mobile_whisper_native.aln"
+        "lib/ml_mobile_mods/ml_mobile_tok_native.aln" "lib/ml_mobile_mods/ml_mobile_xxh64_native.aln"))
 
 ;; Build the verification-only contracts just as strictly as the runtime and benchmark modules.
 (def- run-pure ((dir str)) -> i64 (!io !fs-ro !exec !try)
@@ -236,16 +236,16 @@
            (is-jni (equal m "lib/ml_mobile/jni_native.aln"))
            (is-open (equal m "lib/ml_mobile/open_native.aln"))
            (is-mtl (equal m "lib/ml_mobile/metal_native.aln"))
-           (is-h3 (equal m "lib/ml_mobile_host_native.aln"))
-           (is-m3 (equal m "lib/ml_mobile_metal_native.aln"))
-           (wt (cond ((equal m "lib/ml_mobile_xxh64_native.aln") "xa-mlm-xxh64-e11-src")
-                     ((equal m "lib/ml_mobile_whisper_native.aln") "xa-mlm-whisper-e9-src")
-                     ((equal m "lib/ml_mobile_tok_native.aln") "xa-mlm-tok-e9-src") (t nil)))
-           (fp (cond ((equal m "lib/ml_mobile_math_native.aln") "xa-mlm-math-e10-src")
-                     ((equal m "lib/ml_mobile_sample_native.aln") "xa-mlm-sample-e10-src")
-                     ((equal m "lib/ml_mobile_scalar_native.aln") "xa-mlm-scalar-e10-src")
-                     ((equal m "lib/ml_mobile_vision_native.aln") "xa-mlm-vision-e10-src")
-                     ((equal m "lib/ml_mobile_speech_native.aln") "xa-mlm-speech-e10-src") (t nil)))
+           (is-h3 (equal m "lib/ml_mobile_mods/ml_mobile_host_native.aln"))
+           (is-m3 (equal m "lib/ml_mobile_mods/ml_mobile_metal_native.aln"))
+           (wt (cond ((equal m "lib/ml_mobile_mods/ml_mobile_xxh64_native.aln") "xa-mlm-xxh64-e11-src")
+                     ((equal m "lib/ml_mobile_mods/ml_mobile_whisper_native.aln") "xa-mlm-whisper-e9-src")
+                     ((equal m "lib/ml_mobile_mods/ml_mobile_tok_native.aln") "xa-mlm-tok-e9-src") (t nil)))
+           (fp (cond ((equal m "lib/ml_mobile_mods/ml_mobile_math_native.aln") "xa-mlm-math-e10-src")
+                     ((equal m "lib/ml_mobile_mods/ml_mobile_sample_native.aln") "xa-mlm-sample-e10-src")
+                     ((equal m "lib/ml_mobile_mods/ml_mobile_scalar_native.aln") "xa-mlm-scalar-e10-src")
+                     ((equal m "lib/ml_mobile_mods/ml_mobile_vision_native.aln") "xa-mlm-vision-e10-src")
+                     ((equal m "lib/ml_mobile_mods/ml_mobile_speech_native.aln") "xa-mlm-speech-e10-src") (t nil)))
            (caps (cond
                    ((or is-jni is-open is-mtl is-h3 is-m3 wt fp) "strict-unpriv")
                    ((equal m "lib/ml_mobile/rt.aln") "ffi")

@@ -4,7 +4,7 @@
 ;;;      int64_col_l3, dict_4k) verified byte-exact against `zstd -d` on Wasm32 SIMD128 (-O2),
 ;;;      Wasm32 --wasm-no-simd (-O2), Wasm32 -Os, AArch64 (qemu-aarch64 -O2), and native x86-64 (-O2),
 ;;;      checking both one-shot output and timed reusable `ZCtx` output length + SHA-256 + memory <= 32 MiB.
-;;;   2. Pure-Alien Wasm32 bytecode inspector (via `lib/wasm_bin.aln`): `quad4-batch__pwf` 0-`__wasm_chk4` inlining +
+;;;   2. Pure-Alien Wasm32 bytecode inspector (via `lib/binary_mods/wasm_bin.aln`): `quad4-batch__pwf` 0-`__wasm_chk4` inlining +
 ;;;      dead `__pwf` pruning (fail-closed across full MVP/tail-call/bulk-mem/0xfc/0xfd SIMD128 opcodes).
 ;;;   3. AArch64 codegen gates (with capability-probed disassembler) + `alien-ir-verify` on BOTH AArch64 and x86-64.
 ;;;   4. Wave 17B compiler regression gates: `ptw_sb` hoisted-SSA preservation (`m_ptw5`), AArch64 `stp-pre` x16
@@ -154,7 +154,7 @@
     "process.stderr.write('MEM_BYTES=' + bytes + '\\n');\n"))
 
 ;;; ---------------------------------------------------------------------------
-;;; Pure-Alien Wasm32 Binary Inspector (reusing `lib/wasm_bin.aln`, zero JS)
+;;; Pure-Alien Wasm32 Binary Inspector (reusing `lib/binary_mods/wasm_bin.aln`, zero JS)
 ;;; ---------------------------------------------------------------------------
 
 ;; Skip one LEB128 immediate (signed or unsigned) in `s[p..end)`, returning next offset or -1 on truncation.

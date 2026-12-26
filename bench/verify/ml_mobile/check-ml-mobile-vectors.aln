@@ -663,7 +663,7 @@
 ;; Pin the native tensor and pool inputs independently of the scratch differential.
 (def- native-pins () -> (list (pair str str))
   (list (cons "ext/ml_mobile/ampk_view_s.aln" "155374edf36483d07abb98c914f021719fa46a8d221b9aa3aa328f82ac269f1b")
-        (cons "lib/ml_mobile_host_native.aln" "5f66685778afb3927122c5e36b3cf99cf7648f0d326df112480e6b8604fa00ea")))
+        (cons "lib/ml_mobile_mods/ml_mobile_host_native.aln" "5f66685778afb3927122c5e36b3cf99cf7648f0d326df112480e6b8604fa00ea")))
 
 ;; Pin Q8 through q8-0-dot-row-bits and all its callees, excluding unrelated GEMV and unpacked i32 paths.
 (def- pinned-source ((path str) (src str)) -> str
@@ -672,7 +672,7 @@
      (let ((end (string-find src "  ;; Row loop for q8-0-gemv!" 0))) (if (fx> end 0) (sub src 0 end) "")))
     ((equal path "lib/ml_mobile/ampk_defs.aln") (defs-source src))
     ((equal path "ext/ml_mobile/ampk_view_s.aln") (tensor-source src))
-    ((equal path "lib/ml_mobile_host_native.aln")
+    ((equal path "lib/ml_mobile_mods/ml_mobile_host_native.aln")
      (source-group src "(def ampk_pool_e11_plan " "(def ampk_pool_e11_plan " 2))
     (t src)))
 
@@ -716,7 +716,7 @@
                      ((not (car a)) a)
                      ((equal lf (plan-lean-path)) (audit-piece-pin pins (read-file "ext/ml_mobile/ampk_view_s.aln")))
                      ((equal lf (vision-lean-path))
-                      (audit-vision-pin pins (read-file "lib/ml_mobile_vision_native.aln")
+                      (audit-vision-pin pins (read-file "lib/ml_mobile_mods/ml_mobile_vision_native.aln")
                                        (read-file "bench/verify/ml_mobile/verify_vision.aln")))
                      ((equal lf (control-lean-path)) (cv/run (at (cdr (parse-pins pins)) 6) host self))
                      (t a))))
@@ -1877,7 +1877,7 @@
 (def- vision-pin-fixtures ((mver str)) -> i64 (!io !fs-ro)
   (let* ((pf (vision-pins-path)) (pins (read-file pf))
          (lf (vision-lean-path)) (proof (read-file lf))
-         (native (read-file "lib/ml_mobile_vision_native.aln"))
+         (native (read-file "lib/ml_mobile_mods/ml_mobile_vision_native.aln"))
          (contract (read-file "bench/verify/ml_mobile/verify_vision.aln")))
     (+ (expect-mutated-fail "24 (native Q22 drift)" native "(shr v 22)" "(shr v 21)"
          (lambda ((m str)) (audit-vision-pin pins m contract)) "piece-sha256 mismatch")

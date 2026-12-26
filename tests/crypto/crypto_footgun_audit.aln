@@ -31,7 +31,7 @@
       (s/starts-with p "lib/mvc/") (s/starts-with p "lib/db/") (s/starts-with p "lib/db_mobile/")
       (s/starts-with p "lib/dw/") (s/starts-with p "lib/browser/") (s/starts-with p "lib/privacy/")
       (s/starts-with p "lib/os") (s/starts-with p "lib/crypto")
-      (member p '("lib/ml/serve_gpu.aln" "lib/websocket.aln"
+      (member p '("lib/ml/serve_gpu.aln" "lib/net_mods/websocket.aln"
                   "lib/touch/dev_server.aln"))))
 ;; Recognize known auth operands and MAC producers without matching public ETags, JWT algs or key IDs.
 (def- auth-name-p ((n str)) -> bool
@@ -81,7 +81,7 @@
            (or (and (member fnm '("gs-cancel-pull" "gs-cancel-emit")) (equal x '(fx= (cdr w) token)))
                (and (member fnm '("gs-await-emit" "gs-await-pull")) (equal x '(fx= tok token)))))
       (and (equal p "lib/touch/app.aln") (member fnm '("app-commit" "app-abort")) (equal x '(= token (appruntime-pending-token rt))))
-      (and (equal p "lib/websocket.aln") (equal fnm "token-in") (equal x '(equal (trim-ows (sub s i e)) token)))
+      (and (equal p "lib/net_mods/websocket.aln") (equal fnm "token-in") (equal x '(equal (trim-ows (sub s i e)) token)))
       (and (equal p "lib/web/http_cond.aln")
            (or (and (equal fnm "coding-parse") (eq (arg x 0) 'equal) (eq (arg x 1) 's)
                     (member (arg x 2) '("identity" "gzip" "x-gzip" "deflate" "zstd" "br")))
@@ -89,7 +89,7 @@
       ;; Public JWT header base64url prefix ("{\"alg\":\"...\"}") check before signature verification.
       (and (equal p "lib/webauth.aln") (equal fnm "jwt-header-slice-p") (equal x '(string-eq-at token 0 expected)))
       ;; cron's mac is macro-expanded schedule text, not a message authentication code.
-      (and (equal p "lib/cron.aln") (equal fnm "cron-parse-opts") (equal x '(equal mac s)))
+      (and (equal p "lib/time_mods/cron.aln") (equal fnm "cron-parse-opts") (equal x '(equal mac s)))
       ;; Ethernet 6-byte IPv6 multicast MAC prefix (33:33::), not a message authentication code.
       (and (equal p "lib/os/net_l2l3.aln") (equal fnm "mac-ipv6-mcast-p")
            (member x '((fx= (byte mac 0) 51) (fx= (byte mac 1) 51))))
@@ -155,7 +155,7 @@
     ((equal p "lib/web/ws.aln")
      (or (and (equal fnm "ws-sha1") (equal n "bytes-sha1"))
          (and (equal fnm "ws-accept-key") (equal n "ws-sha1"))))
-    ((equal p "lib/websocket.aln") (and (equal fnm "ws-accept-key") (equal n "sha1-pair")))
+    ((equal p "lib/net_mods/websocket.aln") (and (equal fnm "ws-accept-key") (equal n "sha1-pair")))
     ((equal p "lib/os/net_ws.aln") (and (equal fnm "os-net-ws-compute-accept") (equal n "sha1")))
     ;; RFC 4226 / RFC 6238 HMAC-SHA1 OTP (PRF security, >= 128-bit key enforced in lib/webauth.aln).
     ((member n '("hotp-sha1" "totp-sha1" "totp-verify-sha1")) t)
@@ -323,10 +323,10 @@
                "string-eq-at" "bytes-span-eq" "string-compare" "bytes-compare" "member" "assoc"
                "starts-with" "ends-with")))
 
-;; True only for the exact 9-arg ELF64 stack-depth VerifyOpts copy-with-field form in lib/stack_depth.aln
+;; True only for the exact 9-arg ELF64 stack-depth VerifyOpts copy-with-field form in lib/audit_mods/stack_depth.aln
 ;; (unrelated to lib/x509_verify.aln's 7-arg X.509 VerifyOpts whose 7th slot is allow-sha1-leaf).
 (def- stack-depth-verifyopts-p ((p str) (fnm str) (x any)) -> bool
-  (and (equal p "lib/stack_depth.aln")
+  (and (equal p "lib/audit_mods/stack_depth.aln")
        (equal fnm "verifyopts-with-trust-alien-rt")
        (equal x '(make-verifyopts (verifyopts-max-bytes o) (verifyopts-require-guard o)
                    (verifyopts-allow-unguarded-cycles o) (verifyopts-allow-guarded-cycles o)
@@ -662,14 +662,14 @@
          (null (scan auth "(let ((a (hmac-sha256 secret msg))) (let ((a 0)) (= a 0)))"))
          (equal (scan tls "(make-tlsclientcfg sni pin pem t suites alpn nil \"\" 'none groups t)") "<top>: tls-default (make-tlsclientcfg)")
          (equal (scan "lib/x509_verify.aln" "(make-verifyopts time nil nil nil 10 1024 t)") "<top>: sha1-default (make-verifyopts)")
-         (null (scan "lib/stack_depth.aln"
+         (null (scan "lib/audit_mods/stack_depth.aln"
                  "(def verifyopts-with-trust-alien-rt (o v) (make-verifyopts (verifyopts-max-bytes o) (verifyopts-require-guard o) (verifyopts-allow-unguarded-cycles o) (verifyopts-allow-guarded-cycles o) (verifyopts-allow-external-calls o) (verifyopts-allow-indirect o) (verifyopts-allow-runtime-unwind o) (verifyopts-entry o) v))"))
-         (equal (scan "lib/stack_depth.aln" "(def verifyopts-with-trust-alien-rt (o v) (make-verifyopts time nil nil nil 10 1024 t))")
+         (equal (scan "lib/audit_mods/stack_depth.aln" "(def verifyopts-with-trust-alien-rt (o v) (make-verifyopts time nil nil nil 10 1024 t))")
                 "verifyopts-with-trust-alien-rt: sha1-default (make-verifyopts)")
-         (equal (scan "lib/stack_depth.aln"
+         (equal (scan "lib/audit_mods/stack_depth.aln"
                   "(def verifyopts-with-trust-alien-rt (o v) (x509/make-verifyopts (verifyopts-max-bytes o) (verifyopts-require-guard o) (verifyopts-allow-unguarded-cycles o) (verifyopts-allow-guarded-cycles o) (verifyopts-allow-external-calls o) (verifyopts-allow-indirect o) (verifyopts-allow-runtime-unwind o) (verifyopts-entry o) v))")
                 "verifyopts-with-trust-alien-rt: sha1-default (make-verifyopts)")
-         (equal (scan "lib/stack_depth.aln"
+         (equal (scan "lib/audit_mods/stack_depth.aln"
                   "(def other-fn (o v) (make-verifyopts (verifyopts-max-bytes o) (verifyopts-require-guard o) (verifyopts-allow-unguarded-cycles o) (verifyopts-allow-guarded-cycles o) (verifyopts-allow-external-calls o) (verifyopts-allow-indirect o) (verifyopts-allow-runtime-unwind o) (verifyopts-entry o) v))")
                 "other-fn: sha1-default (make-verifyopts)")
          (equal (scan "lib/x509_verify.aln"

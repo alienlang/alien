@@ -1,6 +1,6 @@
 ;;; tests/core/wire_checked_test.aln -- Pure conformance, malformed-wire rejection, and
 ;;; differential parity suite for lib/wasm_checked.aln and lib/hpack_checked.aln
-;;; against lib/wasm_bin.aln, lib/http/hpack.aln, and lib/http/http2_frame.aln
+;;; against lib/binary_mods/wasm_bin.aln, lib/http/hpack.aln, and lib/http/http2_frame.aln
 ;;; (`--caps none --strict-types`).
 ;;; Clean-room checked-wire pattern inspired by anthropics/rattle
 ;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).

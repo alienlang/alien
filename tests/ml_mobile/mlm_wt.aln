@@ -173,7 +173,7 @@
                    (let ((mp (cat dir "/math-aarch64-apple-darwin.o")))
                      (checked (list "build/alien" "--alien-s" "--allow-fp-simd" "--target" "aarch64-apple-darwin"
                                     "--hidden" "-Os" "--verify-ir" "--minos" "14.0" "--file"
-                                    "lib/ml_mobile_math_native.aln" "--quoted-def" "xa-mlm-math-e10-src"
+                                    "lib/ml_mobile_mods/ml_mobile_math_native.aln" "--quoted-def" "xa-mlm-math-e10-src"
                                     "--out-obj" mp))
                      (list mp))))
            (xexp (if x nil
@@ -394,7 +394,7 @@
            (obj (cat dir "/math-" etgt ".o"))
            (minos (if (equal etgt "aarch64-apple-darwin") (list "--minos" "14.0") nil)))
       (checked (append (list "build/alien" "--alien-s" "--allow-fp-simd" "--hidden" "-Os" "--verify-ir"
-                             "--target" etgt "--file" "lib/ml_mobile_math_native.aln"
+                             "--target" etgt "--file" "lib/ml_mobile_mods/ml_mobile_math_native.aln"
                              "--quoted-def" "xa-mlm-math-e10-src" "--out-obj" obj) minos))
       obj))
 

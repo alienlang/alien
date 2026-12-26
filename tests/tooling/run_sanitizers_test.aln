@@ -911,23 +911,23 @@
                                                        "lib/ml_mobile/metal_native.aln" "xa-mlm-metal-meta-src"
                                                        "mlm_metal_meta_native.o")
                                (cons (mlm-fs-leaf-spec wd "ml_mobile metal_e3_native.o build"
-                                                       "lib/ml_mobile_metal_native.aln" "xa-mlm-metal-e3-meta-src"
+                                                       "lib/ml_mobile_mods/ml_mobile_metal_native.aln" "xa-mlm-metal-e3-meta-src"
                                                        "mlm_metal_e3_native.o")
                                (cons (mlm-fs-leaf-spec wd "ml_mobile host_e3_native.o build"
-                                                       "lib/ml_mobile_host_native.aln" "xa-mlm-host-e3-src"
+                                                       "lib/ml_mobile_mods/ml_mobile_host_native.aln" "xa-mlm-host-e3-src"
                                                        "mlm_host_e3_native.o")
                                (cons (mlm-fs-leaf-spec wd "ml_mobile ampk_view_s.o build"
                                                        "ext/ml_mobile/ampk_view_s.aln" "xa-mlm-view-src"
                                                        "mlm_ampk_view_s.o")
                                (cons (mlm-fs-leaf-spec wd "ml_mobile tok_native.o build"
-                                                       "lib/ml_mobile_tok_native.aln" "xa-mlm-tok-e9-src"
+                                                       "lib/ml_mobile_mods/ml_mobile_tok_native.aln" "xa-mlm-tok-e9-src"
                                                        "mlm_tok_native.o")
                                (cons (mlm-fs-leaf-spec wd "ml_mobile whisper_native.o build"
-                                                       "lib/ml_mobile_whisper_native.aln" "xa-mlm-whisper-e9-src"
+                                                       "lib/ml_mobile_mods/ml_mobile_whisper_native.aln" "xa-mlm-whisper-e9-src"
                                                        "mlm_whisper_native.o")
                                (mlm-rt-specs wd (mlm-rt-rows)
                                (append (list (mlm-fs-leaf-spec wd "ml_mobile xxh64_native.o build"
-                                               "lib/ml_mobile_xxh64_native.aln" "xa-mlm-xxh64-e11-src"
+                                               "lib/ml_mobile_mods/ml_mobile_xxh64_native.aln" "xa-mlm-xxh64-e11-src"
                                                "mlm_xxh64_native.o")
                                              (mlm-fs-leaf-spec wd "ml_mobile ampk_plan_s.o build"
                                                "ext/ml_mobile/ampk_plan_s.aln" "xa-mlm-ops-src" "mlm_ampk_plan_s.o"))
