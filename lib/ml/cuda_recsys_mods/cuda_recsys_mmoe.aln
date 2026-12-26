@@ -114,7 +114,7 @@
   (def- ptx-hdr ((arch str) (nm str) (params (list str)) (mreg i64)) -> (list str)
     (let ((ver (cond ((equal arch "sm_120") ".version 8.7")
                      ((equal arch "sm_100") ".version 8.6")
-                     ((equal arch "sm_90a") ".version 8.0")
+                     ((equal arch "sm_90a") ".version 8.5")
                      (t ".version 7.8")))
           (tail (if (fx> mreg 0) (list ")" (cat ".maxnreg " (str mreg)) "{") (list ")" "{"))))
       (append (list ver (cat ".target " arch) ".address_size 64" ""

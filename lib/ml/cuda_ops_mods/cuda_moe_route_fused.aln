@@ -89,9 +89,9 @@
   (def dt-vec-w ((dt sym)) -> i64 (if (eq dt 'f32) 4 8))
   ;; Fails closed when dt is unsupported.
   (def check-dt! ((who str) (dt sym)) -> bool (if (moe-dt-ok-p dt) t (error (cat who ": unsupported dtype " (str dt)))))
-  ;; Fails closed when arch is neither "sm_80" nor "sm_90".
+  ;; Fails closed when arch is not "sm_80", "sm_90", or "sm_90a".
   (def check-arch! ((who str) (arch str)) -> bool
-    (if (or (equal arch "sm_80") (equal arch "sm_90")) t
+    (if (or (equal arch "sm_80") (equal arch "sm_90") (equal arch "sm_90a")) t
       (error (cat who ": unsupported arch " arch))))
 
   ;; True when c satisfies all Sparse MoE bounds, grid limits, and 32-bit index ceilings.

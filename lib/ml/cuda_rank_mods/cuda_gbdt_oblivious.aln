@@ -156,7 +156,7 @@
     (if (gbdt-cfg-ok-p c) c (error (cat who ": invalid GbdtCudaCfg"))))
   ;; Emits PTX module header for target SM architecture.
   (def- ptx-hdr ((arch str)) -> str
-    (let ((ver (if (equal arch "sm_100") "8.6" "7.8")))
+    (let ((ver (cond ((equal arch "sm_100") "8.6") ((equal arch "sm_90a") "8.5") (t "7.8"))))
       (cat ".version " ver "\n.target " arch "\n.address_size 64\n\n")))
   ;; Joins PTX lines in a single O(N) linear pass.
   (def- join-lines ((xs (list str))) -> str (string-join xs "\n"))

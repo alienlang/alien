@@ -83,9 +83,9 @@
     (or (fx= d 128) (fx= d 256) (fx= d 512) (fx= d 768)
         (fx= d 1024) (fx= d 2048) (fx= d 4096)))
 
-  ;; True when arch is a supported PTX target ("sm_80" or "sm_90").
+  ;; True when arch is a supported PTX target ("sm_80", "sm_90", or "sm_90a").
   (def fln-arch-ok-p ((arch any)) -> bool
-    (and (stringp arch) (or (equal arch "sm_80") (equal arch "sm_90"))))
+    (and (stringp arch) (or (equal arch "sm_80") (equal arch "sm_90") (equal arch "sm_90a"))))
 
   ;; True when x is finite and strictly positive after IEEE f32 rounding.
   (def- pos-finite-f32-p ((x f64)) -> bool
@@ -189,7 +189,7 @@
       (t (cat (car xs) "\n" (join-nl (cdr xs))))))
 
   (def- ptx-hdr ((arch str)) -> (list str)
-    (list ".version 8.0" (cat ".target " arch) ".address_size 64" ""))
+    (list (if (equal arch "sm_90a") ".version 8.5" ".version 8.0") (cat ".target " arch) ".address_size 64" ""))
 
   (def- scalar-params ((ps (list (pair str str)))) -> (list str)
     (if (null ps) nil

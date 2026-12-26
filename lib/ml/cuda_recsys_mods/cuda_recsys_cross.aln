@@ -42,7 +42,7 @@
           rc-bfm-bwd-merge-name rc-bfm-bwd-merge-grid rc-bfm-bwd-merge-ptx-for rc-bfm-bwd-merge-ptx
           rc-dcn-lr-layer-key rc-dcn-lr-fwd-input-keys rc-dcn-lr-train-input-keys
           rc-dcn-lr-fwd-kernels-for rc-dcn-lr-train-kernels-for
-          rc-dcn-lr-fwd-plan-build rc-dcn-lr-train-plan-build
+          rc-dcn-lr-fwd-plan-build rc-dcn-lr-fwd-saved-plan-build rc-dcn-lr-rebase-saved rc-dcn-lr-bwd-plan-build rc-dcn-lr-train-plan-build
           rc-dcn-lr-fwd-plan-compile-for! rc-dcn-lr-train-plan-compile-for!
           rc-dcn-lr-fwd-plan-compile! rc-dcn-lr-train-plan-compile!
           rc-bfm-fwd-input-keys rc-bfm-train-input-keys
@@ -775,6 +775,85 @@
            (p (car res)) (out-reg (fx- (mr/mpe-n p) 2)))
       (make-rcplan (reverse (mr/mpe-rev p)) (list out-reg) (list "out") (put (map) "out" out-reg))))
 
+  ;; Builds DCN-LR forward plan and returns (cons RcPlan saved-ref-map) for zero-recompute backward.
+  (def rc-dcn-lr-fwd-saved-plan-build ((c RcDcnLrCfg) (refs (map str str)) (kids (map str i64))) -> (pair RcPlan (map str str))
+    (let* ((_ok (check-dcn-cfg! "rc-dcn-lr-fwd-saved-plan-build" c))
+           (x0-r (mr/pe-ref-of "rc-plan" refs "x0"))
+           (res (dcn-fwd-layers-loop (mr/make-mpe nil 0) c refs kids 0 (rcdcnlrcfg-layers c) x0-r x0-r (map)))
+           (p (car res)) (sv (cdr res)) (out-reg (fx- (mr/mpe-n p) 2)))
+      (cons (make-rcplan (reverse (mr/mpe-rev p)) (list out-reg) (list "out") (put (map) "out" out-reg)) sv)))
+
+  ;; Parses a non-negative base-10 integer string bounded by 2147483647, returning -1 on malformed or overflow input.
+  (def- parse-uint-str ((s str) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n) (if (fx= n 0) -1 acc)
+      (let ((ch (byte s i)))
+        (if (and (fx>= ch 48) (fx<= ch 57))
+          (let ((d (fx- ch 48)))
+            (if (or (fx> acc 214748364) (and (fx= acc 214748364) (fx> d 7)))
+              -1
+              (parse-uint-str s (fx+ i 1) n (fx+ (fx* acc 10) d))))
+          -1))))
+
+  ;; Rebases one saved ref string ("r:<k>" -> "e:<k+off>", "p:<k>" and "e:<k>" unchanged) for outer-plan backward composition.
+  (def- rebase-saved-ref ((k str) (v str) (off i64)) -> str
+    (let ((pfx (if (fx> (len v) 2) (sub v 0 2) "")))
+      (cond
+        ((or (equal pfx "p:") (equal pfx "e:"))
+         (if (fx< (parse-uint-str (sub v 2 (len v)) 0 (fx- (len v) 2) 0) 0)
+           (error (cat "rc-dcn-lr-rebase-saved: malformed or overflowing reg ref " v " for " k))
+           v))
+        ((equal pfx "r:")
+         (let ((idx (parse-uint-str (sub v 2 (len v)) 0 (fx- (len v) 2) 0)))
+           (if (or (fx< idx 0) (fx> idx (fx- 2147483647 off)))
+             (error (cat "rc-dcn-lr-rebase-saved: malformed or overflowing reg ref " v " for " k))
+             (cat "e:" (str (fx+ idx off))))))
+        (t (error (cat "rc-dcn-lr-rebase-saved: expected r:<n>, e:<n>, or p:<n> for " k ", got " v))))))
+
+  ;; Rebases all saved forward activation refs from rc-dcn-lr-fwd-saved-plan-build by outer plan offset `off` (0..2147483647),
+  ;; emitting explicit "e:<n>" external-scope refs so rc-dcn-lr-bwd-plan-build fails closed on un-rebased "r:" refs.
+  (def rc-dcn-lr-rebase-saved ((c RcDcnLrCfg) (sv (map str str)) (off i64)) -> (map str str)
+    (let* ((_ok (check-dcn-cfg! "rc-dcn-lr-rebase-saved" c))
+           (_off (if (or (fx< off 0) (fx> off 2147483647))
+                   (error "rc-dcn-lr-rebase-saved: offset out of range") 0)))
+      (rc-dcn-lr-rebase-go sv 0 (rcdcnlrcfg-layers c) off (map))))
+
+  (def- rc-dcn-lr-rebase-go ((sv (map str str)) (l i64) (nl i64) (off i64) (acc (map str str))) -> (map str str)
+    (if (fx>= l nl) acc
+      (let* ((kx (rc-dcn-lr-layer-key l "x")) (kh (rc-dcn-lr-layer-key l "h")) (kz (rc-dcn-lr-layer-key l "z"))
+             (a1 (put (put (put acc kx (rebase-saved-ref kx (mr/pe-ref-of "rc-dcn-lr-rebase-saved" sv kx) off))
+                           kh (rebase-saved-ref kh (mr/pe-ref-of "rc-dcn-lr-rebase-saved" sv kh) off))
+                      kz (rebase-saved-ref kz (mr/pe-ref-of "rc-dcn-lr-rebase-saved" sv kz) off))))
+        (rc-dcn-lr-rebase-go sv (fx+ l 1) nl off a1))))
+
+  ;; Verifies a saved ref passed to rc-dcn-lr-bwd-plan-build is valid external ("e:<u64>" or "p:<u64>"), rejecting un-rebased "r:" refs.
+  (def- check-bwd-saved-ref ((sv (map str str)) (k str)) -> str
+    (let ((v (mr/pe-ref-of "rc-dcn-lr-bwd-plan-build" sv k)))
+      (if (and (fx> (len v) 2)
+               (or (equal (sub v 0 2) "e:") (equal (sub v 0 2) "p:"))
+               (fx>= (parse-uint-str (sub v 2 (len v)) 0 (fx- (len v) 2) 0) 0))
+        v
+        (error (cat "rc-dcn-lr-bwd-plan-build: invalid or un-rebased saved ref " v " for " k " (call rc-dcn-lr-rebase-saved)")))))
+
+  (def- rc-dcn-lr-check-saved-go ((sv (map str str)) (l i64) (nl i64)) -> i64
+    (if (fx>= l nl) 0
+      (let* ((_1 (check-bwd-saved-ref sv (rc-dcn-lr-layer-key l "x")))
+             (_2 (check-bwd-saved-ref sv (rc-dcn-lr-layer-key l "h")))
+             (_3 (check-bwd-saved-ref sv (rc-dcn-lr-layer-key l "z"))))
+        (rc-dcn-lr-check-saved-go sv (fx+ l 1) nl))))
+
+  ;; Zero-recompute DCN-LR backward plan reusing rebased saved forward activation refs `sv`.
+  (def rc-dcn-lr-bwd-plan-build ((c RcDcnLrCfg) (refs (map str str)) (sv (map str str)) (kids (map str i64))) -> RcPlan
+    (let* ((_ok (check-dcn-cfg! "rc-dcn-lr-bwd-plan-build" c))
+           (dt (rcdcnlrcfg-dt c)) (bb (rcdcnlrcfg-b-size c)) (dd (rcdcnlrcfg-d-dim c))
+           (nl (rcdcnlrcfg-layers c))
+           (_chk (rc-dcn-lr-check-saved-go sv 0 nl))
+           (dy-r (mr/pe-ref-of "rc-plan" refs "d_out"))
+           (pa (mr/pe-alloc (mr/make-mpe nil 0) dt (fx* bb dd) nil))
+           (dx0-r (mr/pe-rref (mr/pe-last-reg pa)))
+           (bres (dcn-bwd-layers-loop pa c refs kids sv (fx- nl 1) nl dy-r dx0-r nil nil nil (map)))
+           (pb (car bres)))
+      (make-rcplan (reverse (mr/mpe-rev pb)) (at bres 1) (at bres 2) (at bres 3))))
+
   (def- dcn-bwd-layers-loop ((p mr/Mpe) (c RcDcnLrCfg) (refs (map str str)) (kids (map str i64))
                              (sv (map str str)) (l i64) (nl i64) (dy-r str) (dx0-r str) (dx0-init bool)
                              (out-regs (list i64)) (out-names (list str)) (rmap (map str i64))) -> (list any)
@@ -785,9 +864,9 @@
            ;; Bit 0: += prior dx0; Bit 1: += dy_0 directly on l == 0 so LT_GEMM_ACC finishes dx0 in 0 add2 passes.
            (acc-mode (fx+ (if dx0-init 1 0) (if is-last 2 0)))
            (x0-r (mr/pe-ref-of "rc-plan" refs "x0"))
-           (xl-r (get sv (rc-dcn-lr-layer-key l "x")))
-           (hl-r (get sv (rc-dcn-lr-layer-key l "h")))
-           (zl-r (get sv (rc-dcn-lr-layer-key l "z")))
+           (xl-r (mr/pe-ref-of "rc-plan" sv (rc-dcn-lr-layer-key l "x")))
+           (hl-r (mr/pe-ref-of "rc-plan" sv (rc-dcn-lr-layer-key l "h")))
+           (zl-r (mr/pe-ref-of "rc-plan" sv (rc-dcn-lr-layer-key l "z")))
            (u-r (mr/pe-ref-of "rc-plan" refs (rc-dcn-lr-layer-key l "u")))
            (v-r (mr/pe-ref-of "rc-plan" refs (rc-dcn-lr-layer-key l "v")))
            (b-r (mr/pe-ref-of "rc-plan" refs (rc-dcn-lr-layer-key l "b")))

@@ -63,8 +63,9 @@
   (def lw-attn-layout-ok-p ((lo sym)) -> bool (or (eq lo 'bhld) (eq lo 'blhd)))
   ;; True when d is a supported head dimension (32, 64, 96, or 128).
   (def lw-attn-dim-ok-p ((d i64)) -> bool (or (fx= d 32) (fx= d 64) (fx= d 96) (fx= d 128)))
-  ;; True when arch is a supported PTX target ("sm_80" or "sm_90").
-  (def lw-attn-arch-ok-p ((arch str)) -> bool (or (equal arch "sm_80") (equal arch "sm_90")))
+  ;; True when arch is a supported PTX target ("sm_80", "sm_90", or "sm_90a").
+  (def lw-attn-arch-ok-p ((arch str)) -> bool
+    (or (equal arch "sm_80") (equal arch "sm_90") (equal arch "sm_90a")))
 
   ;; True when x is finite and strictly positive after rounding to binary32.
   (def- finite-pos-f64-p ((x f64)) -> bool
@@ -106,9 +107,12 @@
   (def- layout-code ((lo sym)) -> i64 (if (eq lo 'blhd) 1 0))
   ;; Emit n zero-initialization instructions for f32 registers %<pfx>0 .. %<pfx><n-1>.
   (def- zero-f32-regs ((pfx str) (n i64)) -> (list str) (au/for-range 0 n (lambda ((i i64)) (list (cat "  mov.f32 %" pfx (str i) ", 0f00000000;")))))
-  ;; Wrap entry block in a complete PTX module header for arch ("sm_80" or "sm_90").
+  ;; Wrap entry block in a complete PTX module header for arch ("sm_80", "sm_90", or "sm_90a").
   (def- ptx-mod ((arch str) (entry (list str))) -> str
-    (cat (au/join-nl (append (list (if (equal arch "sm_90") ".version 8.0" ".version 7.1") (if (equal arch "sm_90") ".target sm_90" ".target sm_80") ".address_size 64" "") entry)) "\n"))
+    (let ((ver (cond ((equal arch "sm_90a") ".version 8.5")
+                     ((equal arch "sm_90") ".version 8.0")
+                     (t ".version 7.1"))))
+      (cat (au/join-nl (append (list ver (cat ".target " arch) ".address_size 64" "") entry)) "\n")))
 
   ;; Declare PTX kernel parameters (each slice emits pointer + element-count _len).
   (def- decl-params ((ps (list any))) -> (list str)

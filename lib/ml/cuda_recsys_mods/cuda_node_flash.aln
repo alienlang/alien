@@ -38,8 +38,9 @@
   (def- ssum32 ((r str)) -> (list str) (u/shfl-sum32 r "%f60"))
   ;; Wrap one entry after the caller has checked arch, so it is never checked twice.
   (def- ptx-module-raw ((arch str) (entry (list str))) -> str
-    (let ((a (equal arch "sm_90")))
-      (string-join (cons (if a ".version 8.0" ".version 7.1") (cons (if a ".target sm_90" ".target sm_80") (cons ".address_size 64" (cons "" (append entry (list "")))))) "\n")))
+    (let ((v (cond ((equal arch "sm_90a") ".version 8.5") ((equal arch "sm_90") ".version 8.0") (t ".version 7.1")))
+          (tg (cat ".target " arch)))
+      (string-join (cons v (cons tg (cons ".address_size 64" (cons "" (append entry (list "")))))) "\n")))
 
   ;; Emits optional [B, M] tree dropout mask load and warp-lane-0 broadcast into dst.
   ;; @opt-hot

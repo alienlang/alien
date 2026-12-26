@@ -119,7 +119,8 @@
     (let ((ver (cond
                  ((equal arch "sm_120") ".version 8.7")
                  ((equal arch "sm_100") ".version 8.6")
-                 ((or (equal arch "sm_90") (equal arch "sm_90a")) ".version 8.1")
+                 ((equal arch "sm_90a") ".version 8.5")
+                 ((equal arch "sm_90") ".version 8.1")
                  (t ".version 7.8"))))
       (append (list ver (cat ".target " arch) ".address_size 64" ""
                     (cat ".visible .entry " nm "("))

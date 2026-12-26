@@ -78,13 +78,11 @@
   ;; Register name %<pfx><i>.
   (def rg ((pfx str) (i i64)) -> str (u/rg pfx i))
 
-  ;; Joins entry line lists into a PTX module for arch ("sm_80" -> PTX 7.4, "sm_90" -> PTX 8.0).
+  ;; Joins entry line lists into a PTX module for arch ("sm_80" -> PTX 7.4, "sm_90" -> PTX 8.0, "sm_90a" -> PTX 8.5).
   (def mmoe-packed-ptx-module-for ((arch str) (entries (list (list str)))) -> str
-    (let* ((_ (check-arch! "mmoe-packed-ptx-module-for" arch))
-           (hdr (if (equal arch "sm_90") ".version 8.0\n.target sm_90\n.address_size 64\n"
-                  ".version 7.4\n.target sm_80\n.address_size 64\n"))
-           (lines (cat-lines entries)))
-      (cat (string-join (cons hdr lines) "\n") "\n")))
+    (u/check-arch! "mmoe-packed-ptx-module-for" arch)
+    (let ((h (u/ptx-hdr-ver arch "7.4" "8.0")))
+      (cat (string-join (cons (sub h 0 (fx- (len h) 1)) (cat-lines entries)) "\n") "\n")))
 
   ;; Declares slice (ptr + len) and u32 scalar PTX kernel parameters.
   (def decl-params ((ps (list any))) -> (list str) (u/decl-params ps nil))

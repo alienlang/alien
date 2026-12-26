@@ -362,7 +362,7 @@
      (plan-c (fn (i64 (list i64) (list str)) (pair sym any) !e))
      (c RlLossCfg) (refs (map str str)) (n-ins i64) (focal bool)) -> (pair sym any) !e
     (cond
-      ((not (or (equal arch "sm_80") (equal arch "sm_90")))
+      ((not (or (equal arch "sm_80") (equal arch "sm_90") (equal arch "sm_90a")))
        (cons 'err (cat who ": unsupported arch " arch)))
       ((not (rl-cfg-ok-p c)) (cons 'err (cat who ": invalid RlLossCfg")))
       ((fx< n-ins 0) (cons 'err (cat who ": negative n-ins")))

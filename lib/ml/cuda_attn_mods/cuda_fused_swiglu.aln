@@ -48,7 +48,8 @@
   ;; True for a supported gate/up layout.
   (def fsg-layout-ok-p ((lay sym)) -> bool (or (eq lay 'packed) (eq lay 'split)))
   ;; True for a supported PTX target arch.
-  (def fsg-arch-ok-p ((arch str)) -> bool (or (equal arch "sm_80") (equal arch "sm_90")))
+  (def fsg-arch-ok-p ((arch str)) -> bool
+    (or (equal arch "sm_80") (equal arch "sm_90") (equal arch "sm_90a")))
   ;; Map activation symbol to numeric code.
   (def fsg-act-code ((act sym)) -> i64 (cond ((eq act 'swiglu) 0) ((eq act 'geglu) 1) (t 2)))
 
@@ -175,6 +176,12 @@
   (def- elem-common-chk () -> (list str)
     (au/raw-s "  ld.param.u32 %r4, [p_M]; ld.param.u32 %r5, [p_H]; ld.param.u32 %r6, [p_flags];|  mov.u32 %r0, %tid.x; mov.u32 %r1, %ctaid.x; mov.u32 %r2, %ctaid.y;|  mov.u32 %r40, %ntid.x; mov.u32 %r41, %ntid.y; mov.u32 %r42, %ntid.z;|  setp.ne.u32 %p0, %r40, 256;|  setp.ne.u32 %p1, %r41, 1; or.pred %p0, %p0, %p1;|  setp.ne.u32 %p1, %r42, 1; or.pred %p0, %p0, %p1;|  mov.u32 %r3, %nctaid.x;|  setp.eq.u32 %p1, %r3, 0; or.pred %p0, %p0, %p1;|  setp.gt.u32 %p1, %r3, 65535; or.pred %p0, %p0, %p1;|  mov.u32 %r40, %nctaid.y; setp.ne.u32 %p1, %r40, 1; or.pred %p0, %p0, %p1;|  mov.u32 %r40, %nctaid.z; setp.ne.u32 %p1, %r40, 1; or.pred %p0, %p0, %p1;|  setp.eq.u32 %p1, %r4, 0; or.pred %p0, %p0, %p1;|  setp.eq.u32 %p1, %r5, 0; or.pred %p0, %p0, %p1;|  and.b32 %r40, %r6, 3; setp.gt.u32 %p1, %r40, 2; or.pred %p0, %p0, %p1;|  setp.gt.u32 %p1, %r6, 15; or.pred %p0, %p0, %p1;|  setp.eq.u32 %p10, %r40, 0; setp.eq.u32 %p11, %r40, 1; setp.eq.u32 %p12, %r40, 2;|  and.b32 %r40, %r6, 4; setp.ne.u32 %p13, %r40, 0;|  and.b32 %r40, %r6, 8; setp.ne.u32 %p14, %r40, 0;|  mul.wide.u32 %rd34, %r4, %r5; shl.b64 %rd35, %rd34, 1;|  setp.gt.u64 %p1, %rd35, 2147483647; or.pred %p0, %p0, %p1;|  cvt.u64.u32 %rd36, %r5; shl.b64 %rd37, %rd36, 1;|  selp.u64 %rd30, %rd35, %rd34, %p13;"))
 
+  ;; PTX header supporting Hopper sm_90a (PTX 8.5) alongside sm_80/sm_90.
+  (def- fsg-ptx-hdr ((arch str)) -> (list str)
+    (if (equal arch "sm_90a")
+      (list ".version 8.5" ".target sm_90a" ".address_size 64" "")
+      (au/ptx-hdr-ver arch)))
+
   ;; Emit PTX module for fused SwiGLU/GEGLU/ReGLU forward.
   (def fsg-fwd-ptx ((arch str) (dt sym)) -> str
     (check-arch! arch) (check-dt! dt)
@@ -182,7 +189,7 @@
           (pnames (list "g_in" "u_in" "bg" "bu" "out")))
       (au/join-nl
         (au/cat-lines
-          (list (au/ptx-hdr-ver arch) (list (cat ".visible .entry " (fsg-fwd-name dt) "("))
+          (list (fsg-ptx-hdr arch) (list (cat ".visible .entry " (fsg-fwd-name dt) "("))
                 (ptr-params pnames) (scalar-params (list (cons "u32" "M") (cons "u32" "H") (cons "u32" "flags")))
                 (au/raw-s ")|{|  .reg .pred %p<20>;|  .reg .b16 %h<4>;|  .reg .b32 %v<4>;|  .reg .u32 %r<50>;|  .reg .u64 %rd<40>;|  .reg .f32 %f<40>;")
                 (ld-ptrs pnames 0 5) (elem-common-chk)
@@ -216,7 +223,7 @@
           (pnames (list "dy" "g_in" "u_in" "bg" "bu" "dg_out" "du_out")))
       (au/join-nl
         (au/cat-lines
-          (list (au/ptx-hdr-ver arch) (list (cat ".visible .entry " (fsg-bwd-name dt) "("))
+          (list (fsg-ptx-hdr arch) (list (cat ".visible .entry " (fsg-bwd-name dt) "("))
                 (ptr-params pnames) (scalar-params (list (cons "u32" "M") (cons "u32" "H") (cons "u32" "flags")))
                 (list ")" (if (eq dt 'f32) ".maxnreg 40" ".maxnreg 52"))
                 (au/raw-s "{|  .reg .pred %p<20>;|  .reg .b16 %h<4>;|  .reg .b32 %v<4>;|  .reg .u32 %r<50>;|  .reg .u64 %rd<40>;|  .reg .f32 %f<40>;")
@@ -256,7 +263,7 @@
     (let ((em (_cu/elem-mask dt)) (esh (_cu/elem-shift dt)))
       (au/join-nl
         (au/cat-lines
-          (list (au/ptx-hdr-ver arch) (list (cat ".visible .entry " (fsg-bias-s1-name dt) "("))
+          (list (fsg-ptx-hdr arch) (list (cat ".visible .entry " (fsg-bias-s1-name dt) "("))
                 (ptr-params (list "src" "part")) (scalar-params (list (cons "u32" "M") (cons "u32" "C") (cons "u32" "S")))
                 (au/raw-s ")|{|  .reg .pred %p<10>;|  .reg .b16 %h<4>;|  .reg .u32 %r<50>;|  .reg .u64 %rd<40>;|  .reg .f32 %f<8>;|  .reg .f64 %fd<4>;")
                 (ld-ptrs (list "src" "part") 0 2)
@@ -273,7 +280,7 @@
     (let ((em (_cu/elem-mask dt)) (esh (_cu/elem-shift dt)))
       (au/join-nl
         (au/cat-lines
-          (list (au/ptx-hdr-ver arch) (list (cat ".visible .entry " (fsg-bias-s2-name dt) "("))
+          (list (fsg-ptx-hdr arch) (list (cat ".visible .entry " (fsg-bias-s2-name dt) "("))
                 (ptr-params (list "part" "out")) (scalar-params (list (cons "u32" "C") (cons "u32" "S")))
                 (list ")" (if (eq dt 'f32) ".maxnreg 24" ".maxnreg 26"))
                 (au/raw-s "{|  .reg .pred %p<10>;|  .reg .b16 %h<4>;|  .reg .u32 %r<50>;|  .reg .u64 %rd<40>;|  .reg .f32 %f<8>;|  .reg .f64 %fd<4>;")
