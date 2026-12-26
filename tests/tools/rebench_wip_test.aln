@@ -140,12 +140,16 @@
                     "commit" "-q" "-m" "init"))
     dir))
 
+;; The flags for one live run against the fake root, with three reps to match the canned line.
+(def- live-args ((fake str) (out str) (wd str) (only str) (host str) (extra (list str))) -> (list str)
+  (append (list "--root" fake "--out" out "--host-tag" host
+                "--reps" "3" "--warmup" "0" "--work-dir" wd "--only" only)
+          extra))
+
 ;; One live run against the fake root, with three reps to match the canned measure line.
 (def- live-run ((runner str) (root str) (fake str) (out str) (wd str) (only str)
                 (extra (list str))) -> (tuple i64 str str) !exec
-  (run-tool runner root (append (list "--root" fake "--out" out "--host-tag" "test-host"
-                                      "--reps" "3" "--warmup" "0" "--work-dir" wd "--only" only)
-                                extra)))
+  (run-tool runner root (live-args fake out wd only "test-host" extra)))
 
 ;; The output a successful run wrote, or the empty string so a failed run reports cleanly.
 (def- wrote ((r (tuple i64 str str)) (out str)) -> str !fs-ro
@@ -270,6 +274,40 @@
            (not (sh/exists-p wd)))
       r)))
 
+;; A file-size limit cuts the publish write short. The tag lands in the document three
+;; times, so a long one puts the document well past ulimit -f 8 (4 KiB in 512-byte
+;; blocks, 8 KiB in 1 KiB blocks) while every setup file stays small, and ignoring
+;; XFSZ turns the limit into a write error instead of a signal. This case runs a
+;; compiled copy of the tool, because sys-exec restores SIGXFSZ to its default in
+;; the child alien-run would launch, and a cold script cache wouldn't fit either.
+;; The guard has to unlink the truncated temporary and leave the previous document
+;; untouched, which a rename of the partial file would not do.
+(def- partial-write-case ((root str) (work str) (fake str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((dir (sh/path-join work "partial"))
+         (out (sh/path-join dir "partial.json"))
+         (wd (sh/path-join work "wd-partial"))
+         (_m (sh/mkdir-p dir))
+         (_j (write-file (sh/path-join fake "measure.json") (measure-json "checksum=1 verify=OK")))
+         (_o (write-file out "previous document\n"))
+         (alien (if (sh/exec-p (sh/path-join root "build/alien"))
+                  (sh/path-join root "build/alien")
+                  (or (sh/which "alien") (error "rebench_wip_test: could not find the alien compiler"))))
+         (bin (sh/path-join work "rebench-wip-bin"))
+         (_b (shell-ok (list alien "-O2" "--lib-dir" (sh/path-join root "lib")
+                             "--file" (sh/path-join root "bench/rattle/rebench_wip.aln") "--out-elf" bin)))
+         (args (live-args fake out wd "micros.hashmap_u64" (s/repeat "h" 6000) nil))
+         (r (sh/exec-cmd (append (list "/bin/sh" "-c" "trap '' XFSZ; ulimit -f 8; exec \"$@\"" "sh" bin)
+                                 args) ""))
+         (left (shell-ok (list "ls" "-A" dir))))
+    (report "a truncated publish write exits 1, leaves no temporary and keeps the old output"
+      (and (fx= (at r 0) 1)
+           (s/contains (at r 1) "# micros.hashmap_u64: alien_flat")
+           (not (s/contains (at r 1) "wrote "))
+           (equal left "partial.json\n")
+           (equal (read-file out) "previous document\n")
+           (not (sh/exists-p wd)))
+      r)))
+
 ;; Every live case, in an order that lets the clean run come before anything dirties the root.
 (def- fake-cases ((runner str) (root str) (work str)) -> i64 (!io !fs !fs-ro !exec)
   (let ((fake (make-fake-root work)))
@@ -278,7 +316,8 @@
        (clean-case runner root work fake)
        (dirty-case runner root work fake)
        (zlib-cases runner root work fake)
-       (publish-case runner root work fake))))
+       (publish-case runner root work fake)
+       (partial-write-case root work fake))))
 
 ;; Entry point: find the checkout, run every case in private scratch, and say plainly whether one was skipped.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)

@@ -702,6 +702,95 @@
                    "zs-batch-par T16 5-of-16 oversized >= 3 halving threshold")
       5)))
 
+;; Emits the 19 code-length lengths that give code-length symbols 0..15 four bits each.
+(def- emit-cl-4bit ((w BitW) (i i64)) -> BitW
+  (if (fx>= i 19) w (emit-cl-4bit (bw-put w (if (fx< i 3) 0 4) 3) (fx+ i 1))))
+
+;; Literal code length for the 15-bit tree: EOB at 1 bit, symbols 1..13 at 2..14 bits,
+;; and 'A' and 'B' sharing the last two 15-bit codes, which makes the tree complete.
+(def- lit15-len ((i i64)) -> i64
+  (cond
+    ((fx= i 256) 1)
+    ((and (fx>= i 1) (fx<= i 13)) (fx+ i 1))
+    ((or (fx= i 65) (fx= i 66)) 15)
+    (t 0)))
+
+;; Emits 257 literal lengths for the 15-bit tree, then the single 1-bit distance length.
+(def- emit-lit15-lens ((w BitW) (i i64)) -> BitW
+  (if (fx>= i 257)
+    (bw-code w 1 4)
+    (emit-lit15-lens (bw-code w (lit15-len i) 4) (fx+ i 1))))
+
+;; Emits k "AB" pairs, where 'A' is code 32766 and 'B' is code 32767, both 15 bits long.
+(def- emit-lit15-pairs ((w BitW) (k i64)) -> BitW
+  (if (fx<= k 0) w (emit-lit15-pairs (bw-code (bw-code w 32766 15) 32767 15) (fx- k 1))))
+
+;; Builds a dynamic zlib stream whose only literals use 15-bit codes. Each literal shifts
+;; the bit phase by seven, so 64 pairs visit every phase a word refill could land on.
+(def- make-lit15-zlib () -> (pair str str)
+  (let* ((want (rep-str (strbuf-new 128) "AB" 64))
+         (w0 (bw-put (bw-put (bw-put (bw-put (make-bitw "" 0 0) 5 3) 0 5) 0 5) 15 4))
+         (w1 (emit-lit15-lens (emit-cl-4bit w0 0) 0))
+         (raw (bw-done (bw-code (emit-lit15-pairs w1 64) 0 1))))
+    (cons (wrap-zlib raw want) want)))
+
+;; Drains a stream while checking every step against its input budget, returning the
+;; output and the total consumed. A masked word refill that forgot the remaining budget
+;; would consume up to seven bytes here, whatever step-in said.
+(def- drain-bounded ((s ds/ZlibStream) (si i64) (so i64) (sb !strbuf) (cons-tot i64)
+                     (iters i64) (label str)) -> (pair str i64)
+  (if (fx<= iters 0)
+    (error (cat "ASSERT_FAIL: " label " iteration limit exceeded"))
+    (let* (((s1 ds/ZlibStream) (ds/zlib-stream-step! s si so))
+           (o (ds/zlib-stream-out s1))
+           (st (ds/zlibstep-status o))
+           (c (ds/zlibstep-consumed o))
+           (prod (ds/zlibstep-produced o))
+           ((sb1 !strbuf) (if (fx> prod 0) (strbuf-push-str! sb (ds/zlibstep-bytes o)) sb)))
+      (progn
+        (assert-true (and (fx>= c 0) (fx<= c si))
+                     (cat label " consumed " (str c) " with step-in " (str si)))
+        (assert-true (and (fx>= prod 0) (fx<= prod so))
+                     (cat label " produced " (str prod) " with step-out " (str so)))
+        (cond
+          ((fx= st 1) (cons (strbuf-to-str sb1) (fx+ cons-tot c)))
+          ((fx= st 0) (drain-bounded s1 si so sb1 (fx+ cons-tot c) (fx- iters 1) label))
+          (t (error (cat "ASSERT_FAIL: " label " status " (str st) " " (ds/zlibstep-err-msg o)))))))))
+
+;; Runs z as one contiguous slice at every step-in from si to 6, checking the output and
+;; the exact total each time. Split slices wouldn't do: a slice shorter than seven bytes
+;; takes the byte loop, so only one long slice reaches the masked word refill.
+(def- check-small-step-ins ((z str) (want str) (si i64) (label str)) -> i64
+  (if (fx> si 6)
+    0
+    (let ((r (drain-bounded (ds/zlib-stream-init-slices z (list (cons 0 (len z))) (len want) 65536 1024 nil)
+                            si 4096 (strbuf-new (len want)) 0 100000 label)))
+      (progn
+        (assert-eq-str (car r) want (cat label " output at step-in " (str si)))
+        (assert-eq-i64 (cdr r) (fx- (len z) 2) (cat label " total consumed at step-in " (str si)))
+        (fx+ 1 (check-small-step-ins z want (fx+ si 1) label))))))
+
+;; Every step stays inside step-in 1..6 on one contiguous slice, for a fixed match stream
+;; and for a dynamic stream built only from 15-bit literals, which also decodes exactly
+;; through the chunks and one-shot paths.
+(def- test-small-step-in-and-lit15 () -> i64
+  (let* ((pr15 (make-lit15-zlib))
+         (z15 (car pr15)) (w15 (cdr pr15))
+         (pr-fx (mk-zs-rep-stream 512))
+         (c15 (ds/zlib-stream-inflate-chunks z15 (list (cons 0 (len z15))) (len w15) 16))
+         (d15 (df/zlib-decompress-limit z15 (len w15))))
+    (progn
+      (assert-true
+        (match c15
+          ((res/Ok pt) (and (fx= (cdr pt) (len w15))
+                            (equal (chunks-to-str (car pt) 0 (vec-len (car pt)) (strbuf-new (len w15))) w15)))
+          ((res/Err _) nil))
+        "15-bit literal dynamic stream inflate-chunks")
+      (assert-true (match d15 ((res/Ok s) (equal s w15)) ((res/Err _) nil))
+                   "15-bit literal dynamic stream one-shot parity")
+      (fx+ 2 (fx+ (check-small-step-ins (car pr-fx) (cdr pr-fx) 1 "fixed matches")
+                  (check-small-step-ins z15 w15 1 "15-bit literals"))))))
+
 ;; Runs all deflate_stream tests and returns "ALL_TESTS_PASSED <count>".
 (def main () -> str
   (let* ((n1 (test-splits-and-steps))
@@ -713,5 +802,6 @@
          (n7 (test-forged-empty-handle))
          (n8 (test-cinfo-window))
          (n9 (test-zlib-stream-batch-par))
-         (n10 (test-zlib-stream-softcap-retry)))
-    (cat "ALL_TESTS_PASSED " (str (fx+ (fx+ (fx+ (fx+ n1 n2) (fx+ n3 n4)) (fx+ (fx+ n5 n6) (fx+ n7 n8))) (fx+ n9 n10))))))
+         (n10 (test-zlib-stream-softcap-retry))
+         (n11 (test-small-step-in-and-lit15)))
+    (cat "ALL_TESTS_PASSED " (str (fx+ (fx+ (fx+ (fx+ n1 n2) (fx+ n3 n4)) (fx+ (fx+ n5 n6) (fx+ n7 n8))) (fx+ (fx+ n9 n10) n11))))))
