@@ -5,6 +5,7 @@
 ;;; workspace sizing, tile-map planning, BF16 RNE pad-value bit packing, and launch geometry for all
 ;;; FLASH_ATTN_VARLEN_*, HSTU_ATTN_*, JAGGED_LAYERNORM_*, JAGGED_TO_PADDED, and PADDED_TO_JAGGED verbs.
 ;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--strict-unpriv --verify-ir --visibility hidden).
+;; @fs-prelude: dtype udiv urem
 
 ;; Shared flat struct layouts (pinned with _Static_assert in ext/ml/rt_cuda_jagged_attn.h).
 (def xa-jag-layout-src ()
@@ -34,24 +35,6 @@
 ;; Shared-memory calculators, workspace sizing, arithmetic, option-key matching, and slot helpers.
 (def xa-jag-util-a-src ()
   '(
-    ;; Exact unsigned 64-bit quotient a / b (returns 0 when b == 0 or a < b).
-    (def- jag_udiv ((a i64) (b i64)) -> i64
-      (if (or (= b 0) (u< a b)) (return 0))
-      (if (= (bit-and b (- b 1)) 0) (return (shr a (ctz b))))
-      (let ((q i64 0) (rem i64 a) (sh i64 (- (clz b) (clz a))))
-        (while (>= sh 0)
-          (let ((d i64 (shl b sh)))
-            (if (u>= rem d)
-              (progn (set! rem (- rem d)) (set! q (bit-or q (shl 1 sh))))))
-          (set! sh (- sh 1)))
-        (return q)))
-
-    ;; Exact unsigned 64-bit remainder a % b (requires b != 0).
-    (def- jag_urem ((a i64) (b i64)) -> i64
-      (if (= b 0) (return 0))
-      (if (= (bit-and b (- b 1)) 0) (return (bit-and a (- b 1))))
-      (return (- a (* (call-leaf jag_udiv a b) b))))
-
     ;; 256-byte alignment matching rt_jag_align; returns -1 (SIZE_MAX) on overflow.
     (def jag_as_align256 ((x i64)) -> i64
       (if (u> x -256) (return -1))
@@ -161,14 +144,6 @@
         (if (and (>= k 0) (!= (bit-and (shr allowed k) 1) 0)) (return k))
         (return -1)))
 
-    ;; Element byte width for RtDtype (mirrors rt_dtype_size).
-    (def- jag_dt_size ((dt i64)) -> i64
-      (if (or (= dt 0) (= dt 2) (= dt 3)) (return 4))
-      (if (or (= dt 1) (= dt 4) (= dt 5)) (return 8))
-      (if (or (= dt 7) (= dt 8)) (return 2))
-      (if (or (= dt 6) (= dt 9)) (return 1))
-      (return 0))
-
     ;; Returns 1 iff slot idx is present (dtype >= 0).
     (def- jag_has ((req (slice u8)) (idx i64)) -> i64
       (return (if (>= (field-get JagSlot dtype req (+ 160 (* idx 40))) 0) 1 0)))
@@ -230,7 +205,7 @@
         (if (and (!= qdt 0) (!= qdt 8)) (return -1))
         (if (or (!= (call-leaf jag_dt req ik) qdt) (!= (call-leaf jag_dt req iv) qdt)) (return -2))
         (if (and (!= dim 64) (!= dim 128)) (return -3))
-        (if (or (<= hq 0) (<= hkv 0) (> hq 65535) (!= (call-leaf jag_urem hq hkv) 0)) (return -4))
+        (if (or (<= hq 0) (<= hkv 0) (> hq 65535) (!= (call-leaf ml_urem hq hkv) 0)) (return -4))
         (let ((cqn i64 (call-leaf jag_num req icq)) (ckn i64 (call-leaf jag_num req ick)))
           (if (or (!= (call-leaf jag_dt req icq) 2) (!= (call-leaf jag_dt req ick) 2) (< cqn 1) (!= cqn ckn))
             (return -5))
@@ -240,10 +215,10 @@
                  (kn i64 (call-leaf jag_num req ik))
                  (vn i64 (call-leaf jag_num req iv)))
             (if (or (< qn 0) (< kn 0) (!= vn kn)
-                    (!= (call-leaf jag_urem qn rq) 0) (!= (call-leaf jag_urem kn rk) 0))
+                    (!= (call-leaf ml_urem qn rq) 0) (!= (call-leaf ml_urem kn rk) 0))
               (return -6))
-            (let* ((tq i64 (call-leaf jag_udiv qn rq))
-                   (tk i64 (call-leaf jag_udiv kn rk))
+            (let* ((tq i64 (call-leaf ml_udiv64 qn rq))
+                   (tk i64 (call-leaf ml_udiv64 kn rk))
                    (nb i64 (- cqn 1))
                    (l0 i64 (+ (shr (+ tq 63) 6) nb))
                    (l1 i64 (+ (shr (+ tk 63) 6) nb)))
@@ -345,12 +320,12 @@
              (ir i64 (bit-and (shr sp1 48) 255)) (eps_ok i64 (bit-and (shr sp1 56) 1))
              (xdt i64 (call-leaf jag_dt req ix)) (xn i64 (call-leaf jag_num req ix)))
         (if (and (!= xdt 0) (!= xdt 8)) (return -40))
-        (if (or (<= ncol 0) (< xn 0) (!= (call-leaf jag_urem xn ncol) 0) (> ncol 2147479551)) (return -41))
+        (if (or (<= ncol 0) (< xn 0) (!= (call-leaf ml_urem xn ncol) 0) (> ncol 2147479551)) (return -41))
         (if (or (and (!= (call-leaf jag_has req iu) 0) (or (!= (call-leaf jag_dt req iu) xdt) (!= (call-leaf jag_num req iu) xn)))
                 (and (!= (call-leaf jag_has req ig) 0) (or (!= (call-leaf jag_dt req ig) 0) (!= (call-leaf jag_num req ig) ncol)))
                 (and (!= (call-leaf jag_has req ib) 0) (or (!= (call-leaf jag_dt req ib) 0) (!= (call-leaf jag_num req ib) ncol))))
           (return -42))
-        (let* ((rows i64 (call-leaf jag_udiv xn ncol)) (blks i64 (shr (+ rows 7) 3)))
+        (let* ((rows i64 (call-leaf ml_udiv64 xn ncol)) (blks i64 (shr (+ rows 7) 3)))
           (if (> blks 2147483647) (return -43))
           (if (or (= (call-leaf jag_has req iy) 0) (!= (call-leaf jag_dt req iy) xdt) (!= (call-leaf jag_num req iy) xn)
                   (= eps_ok 0)
@@ -379,12 +354,12 @@
                          (field-get JagReqHdr d0 req 0)))
              (xdt i64 (call-leaf jag_dt req ix)) (xn i64 (call-leaf jag_num req ix)))
         (if (and (!= xdt 0) (!= xdt 8)) (return -40))
-        (if (or (<= ncol 0) (< xn 0) (!= (call-leaf jag_urem xn ncol) 0) (> ncol 2147479551)) (return -41))
+        (if (or (<= ncol 0) (< xn 0) (!= (call-leaf ml_urem xn ncol) 0) (> ncol 2147479551)) (return -41))
         (if (or (and (!= (call-leaf jag_has req iu) 0) (or (!= (call-leaf jag_dt req iu) xdt) (!= (call-leaf jag_num req iu) xn)))
                 (and (!= (call-leaf jag_has req ig) 0) (or (!= (call-leaf jag_dt req ig) 0) (!= (call-leaf jag_num req ig) ncol)))
                 (and (!= (call-leaf jag_has req ib) 0) (or (!= (call-leaf jag_dt req ib) 0) (!= (call-leaf jag_num req ib) ncol))))
           (return -42))
-        (let* ((rows i64 (call-leaf jag_udiv xn ncol))
+        (let* ((rows i64 (call-leaf ml_udiv64 xn ncol))
                (blks i64 (shr (+ rows 7) 3))
                (hdg i64 (call-leaf jag_has req idg))
                (hdb i64 (call-leaf jag_has req idb))
@@ -646,14 +621,14 @@
     (def- jag_plan_pad ((req (slice u8)) (out (slice u8 mut)) (tp i64)) -> i64
       (let* ((mlen i64 (field-get JagReqHdr d0 req 0)) (fdim i64 (field-get JagReqHdr d1 req 0))
              (iv i64 (if (!= tp 0) 0 2)) (ip i64 (if (!= tp 0) 2 0))
-             (vdt i64 (call-leaf jag_dt req iv)) (es i64 (call-leaf jag_dt_size vdt))
+             (vdt i64 (call-leaf jag_dt req iv)) (es i64 (call-leaf ml_rt_dtype_size vdt))
              (vn i64 (call-leaf jag_num req iv)) (pn i64 (call-leaf jag_num req ip))
              (cun i64 (call-leaf jag_num req 1)))
         (if (and (!= es 2) (!= es 4) (!= es 8)) (return -50))
         (if (!= (call-leaf jag_dt req ip) vdt) (return -51))
         (if (or (!= (call-leaf jag_dt req 1) 2) (< cun 1)) (return -52))
-        (if (or (< mlen 0) (<= fdim 0) (< vn 0) (!= (call-leaf jag_urem vn fdim) 0)) (return -53))
-        (let ((nb i64 (- cun 1)) (tot i64 (call-leaf jag_udiv vn fdim)))
+        (if (or (< mlen 0) (<= fdim 0) (< vn 0) (!= (call-leaf ml_urem vn fdim) 0)) (return -53))
+        (let ((nb i64 (- cun 1)) (tot i64 (call-leaf ml_udiv64 vn fdim)))
           (if (or (!= (umulh nb mlen) 0) (!= (umulh (* nb mlen) fdim) 0)) (return -54))
           (let ((bmf i64 (* (* nb mlen) fdim)))
             (if (or (< bmf 0) (!= pn bmf) (> tot 2147483647) (> nb 2147483647)) (return -54))

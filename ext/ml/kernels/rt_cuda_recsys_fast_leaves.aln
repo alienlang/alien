@@ -6,6 +6,7 @@
 ;;;
 ;;; Compiled standalone via ext/ml/kernels/build_fs_leaf_obj.aln (--quoted-def auto --strict-unpriv
 ;;; --verify-ir --visibility hidden; 0 UND, 0 relocs, 0 dead w3_* prelude helpers).
+;; @fs-prelude: udiv add-ok
 
 ;; Shared flat C-ABI struct layouts (pinned with _Static_assert on sizeof & every offsetof in C).
 (def xa-rcf-layout-src ()
@@ -74,11 +75,6 @@
 ;; Core overflow-safe arithmetic, IEEE-754 f32-bit predicates, grid helpers, and env mode parser.
 (def xa-rcf-core-src ()
   '(
-    ;; Returns 1 iff signed i64 addition a + b does not overflow.
-    (def- rcf_add_i64_ok ((a i64) (b i64)) -> i64
-      (let ((s i64 (+ a b)))
-        (return (if (< (bit-and (bit-xor s a) (bit-xor s b)) 0) 0 1))))
-
     ;; Returns 1 iff a >= 0, b >= 0, and a * b fits in signed i64 (<= INT64_MAX).
     (def- rcf_mul_i64_ok ((a i64) (b i64)) -> i64
       (if (or (< a 0) (< b 0)) (return 0))
@@ -91,12 +87,6 @@
       (let ((ab i64 (* a b)))
         (if (= (call-leaf rcf_mul_i64_ok ab c) 0) (return -1))
         (return (* ab c))))
-
-    ;; Fast unsigned division: 1-cycle shift for power-of-2 divisors, hardware udiv otherwise.
-    (def- rcf_udiv_fast ((n i64) (d i64)) -> i64
-      (if (= d 0) (return 0))
-      (if (= (bit-and d (- d 1)) 0) (return (shr n (ctz d))))
-      (return (udiv n d)))
 
     ;; 1-D CUDA grid block count matching rt_cuda_grid_1d (capped=0) and rt_cuda_grid_1d_capped (capped=1).
     (def- rcf_grid_1d ((work i64) (bx i64) (capped i64)) -> i64
@@ -222,19 +212,19 @@
                   (progn
                     (if (= (call-leaf rcf_mul_i64_ok bh nbl) 0) (return 0))
                     (let* ((row i64 (* bh nbl))
-                           (gmax i64 (if (> row 0) (call-leaf rcf_udiv_fast cap row) 0)))
+                           (gmax i64 (if (> row 0) (call-leaf ml_udiv64 cap row) 0)))
                       (if (< gmax 1) (return 0))
                       (if (> gx gmax) (set! gx gmax))
                       (set! scratch (* row gx))))
                   (if (and (= bm 2) (or (= dbb 0) (= dhb 0)))
                     (progn
                       (if (or (<= ntiles 0) (> ntiles 16384)) (return 0))
-                      (if (> bh (call-leaf rcf_udiv_fast 16384 ntiles)) (return 0))
+                      (if (> bh (call-leaf ml_udiv64 16384 ntiles)) (return 0))
                       (set! scratch (shl (* bh ntiles) 12)))))
                 (set! tail_off (bit-and (+ totO 3) -4))
                 (if (> scratch 0)
                   (progn
-                    (if (= (call-leaf rcf_add_i64_ok tail_off scratch) 0) (return 0))
+                    (if (= (call-leaf ml_add_ok tail_off scratch) 0) (return 0))
                     (set! alloc_n (+ tail_off scratch)))
                   (set! alloc_n totO))
                 (if (> nqkv 3074457345618258602) (return 0))
@@ -301,7 +291,7 @@
         ;; Rule B (bwd with bias, seq<=20, B*H<128) fall back to scalar kernel.
         (if (= fmode 1)
           (let* ((s i64 (if (and (> mS 0) (< mS totL)) mS totL))
-                 (m i64 (shl (+ (call-leaf rcf_udiv_fast (- totL 1) B) 1) 1))
+                 (m i64 (shl (+ (call-leaf ml_udiv64 (- totL 1) B) 1) 1))
                  (seq i64 (if (< m s) m s))
                  (bh_ok i64 (call-leaf rcf_mul_i64_ok B H))
                  (bh i64 (if (!= bh_ok 0) (* B H) 0))
@@ -314,7 +304,7 @@
                      (fwd i64 (call-leaf rcf_as_hstu_smem 0 v 0))
                      (base i64 (if (!= bwd 0) (if (> dq dkv) dq dkv) fwd))
                      (sm i64 (+ base 1024)))
-                (if (and (u<= (call-leaf rcf_udiv_fast smem_sm sm) 1) (or (!= big 0) (> blocks sms)))
+                (if (and (u<= (call-leaf ml_udiv64 smem_sm sm) 1) (or (!= big 0) (> blocks sms)))
                   (return 0))))
             (if (and (!= bwd 0) (and (!= bm 0) (and (<= seq 20) (and (= big 0) (< bh 128)))))
               (return 0))))
@@ -349,7 +339,7 @@
              (nb i64 (field-get RcfTbeReq nb req 0))
              (nt i64 (field-get RcfTbeReq nt req 0))
              (nd i64 (field-get RcfTbeReq nd req 0))
-             (nr i64 (if (and (> nd 0) (>= wn 0)) (call-leaf rcf_udiv_fast wn nd) 0))
+             (nr i64 (if (and (> nd 0) (>= wn 0)) (call-leaf ml_udiv64 wn nd) 0))
              (tb_ok i64 (if (and (> nb 0) (and (> nt 0) (!= (call-leaf rcf_mul_i64_ok nb nt) 0))) 1 0))
              (tb i64 (if (!= tb_ok 0) (* nb nt) 0))
              (hi i64 (if (= wdt 8) 0 (if (= wdt 7) 1 -1)))
@@ -419,7 +409,7 @@
                  (shc i64 (- 7 lg))
                  (ctas0 i64 (if (= runs 0) 0 (+ (shr (- runs 1) shc) 1)))
                  (ctas i64 (if (> ctas0 8192) 8192 ctas0))
-                 (s0 i64 (call-leaf rcf_udiv_fast 4096 nd))
+                 (s0 i64 (call-leaf ml_udiv64 4096 nd))
                  (stgs i64 (if (> s0 64) 64 s0))
                  (lc0 i64 (shr nl 7))
                  (lctas i64 (if (> lc0 216) 216 lc0)))
@@ -475,7 +465,7 @@
                   (or (< K 1) (or (> K 128) (or (< B 1) (> B 64)))))))
         (return 0))
       (let* ((pt i64 (if (= B 1) 64 (if (<= B 4) 32 (if (<= B 12) 18 (if (<= B 16) 16 (if (<= B 32) 8 4))))))
-             (pk i64 (call-leaf rcf_udiv_fast 4096 K))
+             (pk i64 (call-leaf ml_udiv64 4096 K))
              (pn i64 (shr N 9))
              (p0 i64 (if (< pt pk) pt pk))
              (P i64 (if (< p0 pn) p0 pn)))
@@ -484,10 +474,10 @@
                (tail i64 (bit-and (+ out_n 3) -4))
                (scrf i64 (shl (* (* B P) K) 1))
                (n4 i64 (shr (+ N 3) 2))
-               (ch32 i64 (shl (call-leaf rcf_udiv_fast (+ n4 (- P 1)) P) 2))
+               (ch32 i64 (shl (call-leaf ml_udiv64 (+ n4 (- P 1)) P) 2))
                (m32 i64 (* P K))
                (lg32 i64 (if (!= largest 0) 1 0)))
-          (if (= (call-leaf rcf_add_i64_ok tail scrf) 0) (return 0))
+          (if (= (call-leaf ml_add_ok tail scrf) 0) (return 0))
           (field-put! RcfTopkPlan parts out 0 P)
           (field-put! RcfTopkPlan out_numel out 0 out_n)
           (field-put! RcfTopkPlan tail_off out 0 tail)
@@ -747,7 +737,7 @@
             (if (or (<= d0 0) (or (<= d1 0) (or (<= d2 0) (or (< d3 0)
                     (= (field-get RcfSlot slot_ptr slots 120) (field-get RcfSlot slot_ptr slots 0))))))
               (progn (field-put! RcfRsPlan v0 out 0 10) (return -3)))
-            (let ((dp i64 (if (= (call-leaf rcf_add_i64_ok d2 d3) 0) -1 (+ d2 d3))))
+            (let ((dp i64 (if (= (call-leaf ml_add_ok d2 d3) 0) -1 (+ d2 d3))))
               (if (or (= (call-leaf rcf_slot_ok slots 0 0 (call-leaf rcf_mul3 d0 d1 d2) out) 0)
                       (or (= (call-leaf rcf_slot_ok slots 1 2 d3 out) 0)
                           (or (= (call-leaf rcf_slot_ok slots 2 2 d3 out) 0)
@@ -763,7 +753,7 @@
                             (= (field-get RcfSlot slot_ptr slots 80) (field-get RcfSlot slot_ptr slots 40)))))))))
               (progn (field-put! RcfRsPlan v0 out 0 11) (return -3)))
             (let ((bfd i64 (call-leaf rcf_mul3 d0 d1 d2))
-                  (dp i64 (if (= (call-leaf rcf_add_i64_ok d2 d3) 0) -1 (+ d2 d3))))
+                  (dp i64 (if (= (call-leaf ml_add_ok d2 d3) 0) -1 (+ d2 d3))))
               (if (or (= (call-leaf rcf_slot_ok slots 0 0 bfd out) 0)
                       (or (= (call-leaf rcf_slot_ok slots 1 0 (call-leaf rcf_mul3 d0 dp 1) out) 0)
                           (= (call-leaf rcf_slot_ok slots 2 0 bfd out) 0)))
@@ -912,8 +902,8 @@
             (let* ((sn0 i64 (call-leaf rcf_mul3 (- d0 1) d1 1))
                    (dn0 i64 (call-leaf rcf_mul3 (- d0 1) d3 1))
                    (sow i64 (+ d2 d5)) (dow i64 (+ d4 d5))
-                   (sn i64 (if (or (< sn0 0) (= (call-leaf rcf_add_i64_ok sn0 sow) 0)) -1 (+ sn0 sow)))
-                   (dn i64 (if (or (< dn0 0) (= (call-leaf rcf_add_i64_ok dn0 dow) 0)) -1 (+ dn0 dow))))
+                   (sn i64 (if (or (< sn0 0) (= (call-leaf ml_add_ok sn0 sow) 0)) -1 (+ sn0 sow)))
+                   (dn i64 (if (or (< dn0 0) (= (call-leaf ml_add_ok dn0 dow) 0)) -1 (+ dn0 dow))))
               (if (or (= (call-leaf rcf_slot_ok slots 0 0 sn out) 0)
                       (= (call-leaf rcf_slot_ok slots 1 0 dn out) 0))
                 (return -102))

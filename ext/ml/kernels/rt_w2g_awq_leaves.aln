@@ -12,6 +12,7 @@
 ;;; - GPTQ: qweight [K/8, N], qzeros [K/g, N/8] with an optional +1 bias, scales [K/g, N], optional g_idx [K].
 ;;; - Repacked: W4T L3 words plus [K/g, N_tot] f32 scales and u8 zeros. Rows stride by N_tot from row_off.
 ;;; - GEMM: (q - z) * s = (q - 8) * s + (8 - z) * s, with the second term taken from precomputed x group sums.
+;; @fs-prelude: dtype udiv
 
 ;; Pinned C layouts and launch adapters for split-K, repacking and projection batches.
 (def xa-w2ga-layout-src ()
@@ -350,14 +351,6 @@
 ;; Shared slot validation, overlap, and unsigned division helpers for AWQ/GPTQ leaves.
 (def xa-w2ga-util-src ()
   '(
-    ;; Element byte size for RtDtype (0=f32,1=f64,2=i32,3=u32,4=i64,5=u64,6=bool,7=f16,8=bf16,9=u8).
-    (def- w2ga_dt_es ((dt i64)) -> i64
-      (if (or (= dt 0) (= dt 2) (= dt 3)) (return 4))
-      (if (or (= dt 7) (= dt 8)) (return 2))
-      (if (or (= dt 6) (= dt 9)) (return 1))
-      (if (or (= dt 1) (= dt 4) (= dt 5)) (return 8))
-      (return 0))
-
     ;; Helper: returns 1 iff [base + off_elems*es, +need*es) fits inside present slot's numel and nbytes without wrap.
     (def- w2ga_span_ok ((slots (slice u8)) (off i64) (off_elems i64) (need i64) (es i64)) -> i64
       (let* ((m i64 (field-get W2gAwqSlot meta slots off))
@@ -379,14 +372,14 @@
     (def- w2ga_fits ((slots (slice u8)) (off i64) (dt i64) (need i64)) -> i64
       (let ((m i64 (field-get W2gAwqSlot meta slots off)))
         (if (!= (bit-and m 255) dt) (return 0))
-        (return (call-leaf w2ga_span_ok slots off 0 need (call-leaf w2ga_dt_es dt)))))
+        (return (call-leaf w2ga_span_ok slots off 0 need (call-leaf ml_rt_dtype_size dt)))))
 
     ;; Helper: returns 1 iff W2gAwqSlot at off is present with dtype == dt, numel == exact, and backing nbytes sufficient.
     (def- w2ga_fits_eq ((slots (slice u8)) (off i64) (dt i64) (exact i64)) -> i64
       (let ((m i64 (field-get W2gAwqSlot meta slots off)))
         (if (!= (bit-and m 255) dt) (return 0))
         (if (!= (field-get W2gAwqSlot numel slots off) exact) (return 0))
-        (return (call-leaf w2ga_span_ok slots off 0 exact (call-leaf w2ga_dt_es dt)))))
+        (return (call-leaf w2ga_span_ok slots off 0 exact (call-leaf ml_rt_dtype_size dt)))))
 
     ;; Helper: returns 1 iff present W2gAwqSlot at off_a overlaps present slot at off_b.
     (def- w2ga_slot_ov ((slots (slice u8)) (oa i64) (ob i64)) -> i64
@@ -452,19 +445,7 @@
             (return 1))
           (set! off (+ off 40))
           (set! mask (shr mask 1)))
-        (return 0)))
-
-    ;; Unsigned 64-bit div: returns q = a / d for d > 0 (fast shift for power-of-2, clz-tight O(log(a/d))).
-    (def- w2ga_u64_div ((a i64) (d i64)) -> i64
-      (if (or (= d 0) (u< a d)) (return 0))
-      (if (= (bit-and d (- d 1)) 0) (return (shr a (ctz d))))
-      (let ((q i64 0) (rem i64 a) (s i64 (- (clz d) (clz a))))
-        (while (>= s 0)
-          (let ((ds i64 (shl d s)))
-            (if (u>= rem ds)
-              (progn (set! rem (- rem ds)) (set! q (bit-or q (shl 1 s))))))
-          (set! s (- s 1)))
-        (return q)))))
+        (return 0)))))
 
 ;; Validation & planning leaves for AWQ_PLAN and AWQ_REPACK_*.
 (def xa-w2ga-ops-a-src ()
@@ -553,7 +534,7 @@
                            (= (call-leaf w2ga_fits slots 280 2 K) 0))
                     (return -3))))
               (let* ((so_num i64 (field-get W2gAwqSlot numel slots so_off))
-                     (ntot i64 (call-leaf w2ga_u64_div so_num uG)))
+                     (ntot i64 (call-leaf ml_udiv64 so_num uG)))
                 (if (or (!= (* ntot uG) so_num) (u> ntot 4294967295) (u> tot_n ntot)) (return -4))
                 ;; Both kernels stride by ntot, not the end of this projection. ntot <= UINT32_MAX,
                 ;; uG <= 2^25 and tot_n <= ntot bound the last exclusive element below 2^57.
@@ -764,7 +745,7 @@
                   (!= kc_n vc_n) (<= kc_n 0)
                   (!= ks_dt vs_dt) (and (!= ks_dt 7) (!= ks_dt 0)))
             (return -2))
-          (let* ((nblk i64 (call-leaf w2ga_u64_div kc_n be))
+          (let* ((nblk i64 (call-leaf ml_udiv64 kc_n be))
                  (sc_n i64 (* (* nblk Hkv) bs))
                  (nslots i64 (* nblk bs)))
             (if (or (!= (* nblk be) kc_n)

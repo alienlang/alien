@@ -4,6 +4,7 @@
 ;;;
 ;;; Compiled ahead of time via ext/ml/kernels/build_fs_leaf_obj.aln --visibility hidden
 ;;; with --target x86-64-none / aarch64-none --strict-unpriv --verify-ir (0 UND, 0 relocs).
+;; @fs-prelude: udiv
 
 ;; Returns the Typed Alien-S module forms for Wave 5A Distributed & FSDP leaves.
 (def xa-w5a-llama3-dist-leaves-src ()
@@ -27,20 +28,6 @@
     ;; -----------------------------------------------------------------------
     ;; Internal byte-token & arithmetic helpers (STB_LOCAL via def-)
     ;; -----------------------------------------------------------------------
-
-    ;; Unsigned 64-bit integer division (0 on den == 0).
-    (def- w5a_ld_udiv ((num i64) (den i64)) -> i64
-      (if (= den 0) (return 0))
-      (if (u< num den) (return 0))
-      (let ((r i64 num) (q i64 0) (sh i64 (- (clz den) (clz num))))
-        (while (>= sh 0)
-          (let ((dv i64 (shl den sh)))
-            (if (u>= r dv)
-              (let ()
-                (set! r (- r dv))
-                (set! q (bit-or q (shl 1 sh))))))
-          (set! sh (- sh 1)))
-        (return q)))
 
     ;; Matches up to 8 ASCII bytes packed little-endian into word w against buf[lo..lo+k).
     ;; Hardened against negative len, negative lo/k, k > 8, and (+ lo k) signed overflow.
@@ -179,7 +166,7 @@
         (if (and (!= idt 0) (!= idt 8)) (return 7))
         (if (<= w 0) (return 8))
         (if (= ag 0)
-          (let ((q i64 (call-leaf w5a_ld_udiv in_n w)))
+          (let ((q i64 (call-leaf ml_udiv64 in_n w)))
             (if (or (< in_n 0) (or (!= (* q w) in_n) (!= out_n q))) (return 9)))
           (let ()
             (if (or (< in_n 0) (or (!= (umulh in_n w) 0) (or (< (* in_n w) 0) (!= out_n (* in_n w)))))

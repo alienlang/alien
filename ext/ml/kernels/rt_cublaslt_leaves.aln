@@ -6,6 +6,7 @@
 ;;; self-validating hash+LRU cache lookup, O(N) open-addressing heuristic deduplication, family/
 ;;; sibling selection, and O(1) size-bucketed dead-graph transpose-scratch lease management.
 ;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--strict-unpriv --visibility hidden).
+;; @fs-prelude: algo
 
 ;; Shared flat struct layouts (pinned with _Static_assert in ext/ml/rt_cublaslt.h).
 (def xa-lt-layout-src ()
@@ -80,14 +81,6 @@
 ;; Epilogue predicates & parsers, strict env parsers, and handle+offset/view helpers.
 (def xa-lt-parse-src ()
   '(
-    ;; Element byte width for Lt dtypes (F32=0->4, F16=7->2, BF16=8->2, U8=9->1, F64/I64=1/4->8).
-    (def- lt_dtype_bytes ((dt i64)) -> i64
-      (if (or (= dt 0) (= dt 2) (= dt 3)) (return 4))
-      (if (or (= dt 7) (= dt 8)) (return 2))
-      (if (or (= dt 6) (= dt 9)) (return 1))
-      (if (or (= dt 1) (= dt 4) (= dt 5)) (return 8))
-      (return 0))
-
     ;; Returns epilogue property bitmask:
     ;; bits 0..15=native_ep, bit16=takes_bias, bit17=has_silu, bit18=is_forward,
     ;; bit19=has_bias, bit20=sym_ok, bit21=is_bgrad, bit22=bias_len_is_m,
@@ -282,7 +275,7 @@
              (num i64 (field-get LtSlot numel slot 0))
              (nb i64 (field-get LtSlot nbytes slot 0))
              (ptr i64 (field-get LtSlot dev_ptr slot 0))
-             (esz i64 (call-leaf lt_dtype_bytes (field-get LtSlot dtype slot 0))))
+             (esz i64 (call-leaf ml_rt_dtype_size (field-get LtSlot dtype slot 0))))
         (if (or (= (bit-and fl 2) 0) (< off 0) (> off num))
           (progn (field-put! LtViewOut err_code out 0 1) (return -1)))
         (if (or (= esz 0) (!= (umulh off esz) 0))
@@ -457,7 +450,7 @@
              (k i64 (sar (shl (field-get LtKey k key 0) 32) 32))
              (ta i64 (field-get LtKey ta key 0)) (tb i64 (field-get LtKey tb key 0))
              (ep i64 (field-get LtKey ep key 0))
-             (esz i64 (call-leaf lt_dtype_bytes (field-get LtKey dtype key 0)))
+             (esz i64 (call-leaf ml_rt_dtype_size (field-get LtKey dtype key 0)))
              (is_bm i64 (bit-and (shr (call-leaf lt_as_ep_info ep) 22) 1)))
         (if (or (<= m 0) (<= n 0) (<= k 0) (= esz 0)) (return -1))
         (if (and (= ep 256) (!= tb 0))
@@ -473,7 +466,7 @@
     ;; Overflow-checked 256B-aligned scratch size for n elements of dt (<= RT_MAX_SLOT_BYTES=64GiB), or -1.
     (def lt_as_tmp_bytes_checked ((dt i64) (n i64)) -> i64
       (if (< n 0) (return -1))
-      (let ((esz i64 (call-leaf lt_dtype_bytes dt)))
+      (let ((esz i64 (call-leaf ml_rt_dtype_size dt)))
         (if (or (= esz 0) (!= (umulh n esz) 0)) (return -1))
         (let ((raw i64 (* n esz)))
           (if (u> raw 68719476736) (return -1))
@@ -492,7 +485,7 @@
              (ta i64 (field-get LtKey ta key 0)) (tb i64 (field-get LtKey tb key 0))
              (dt i64 (field-get LtKey dtype key 0)) (ep i64 (field-get LtKey ep key 0))
              (acc i64 (field-get LtKey acc key 0))
-             (esz i64 (call-leaf lt_dtype_bytes dt)))
+             (esz i64 (call-leaf ml_rt_dtype_size dt)))
         (if (or (<= m 0) (<= n 0) (<= k 0) (<= lda 0) (<= ldb 0) (<= ldc 0) (= esz 0)) (return 0))
         (let* ((a_r i64 (if (!= ta 0) m k)) (a_c i64 (if (!= ta 0) k m))
                (b_r i64 (if (!= tb 0) k n)) (b_c i64 (if (!= tb 0) n k)))
@@ -588,7 +581,7 @@
                                   (or (and (!= acc 0) (= dt 0) (= tf32 0) (= ep 1))
                                       (and (!= (bit-and fl 16) 0) (= dt 8)))) 1 0))
              (ep_fwd i64 (bit-and (shr (call-leaf lt_as_ep_info ep) 18) 1))
-             (esz i64 (call-leaf lt_dtype_bytes dt)))
+             (esz i64 (call-leaf ml_rt_dtype_size dt)))
         (if (or (!= (bit-and fl 64) 0) (= ep_fwd 0) (= esz 0) (<= m 0) (<= n 0) (<= k 0) (<= ldc 0)
                 (!= (umulh m n) 0)
                 (and (>= (+ first 1) count) (= try_cl 0) (= try_sw 0)))
@@ -650,7 +643,7 @@
       (if (or (<= m 0) (<= n 0) (<= splits 2) (!= (umulh m n) 0)) (return 0))
       (let ((mn i64 (* m n)))
         (if (or (= mn 0) (u> mn 8388608)) (return 0))
-        (let ((fit i64 (call-leaf w3_udiv64 8388608 mn)))
+        (let ((fit i64 (call-leaf ml_udiv64 8388608 mn)))
           (if (u>= fit splits) (set! fit (- splits 1)))
           (return (if (< fit 2) 0 fit)))))
 
@@ -801,15 +794,7 @@
           (set! h (* (bit-xor h (load-u64 buf (+ off (shl i 3)))) 7046029254386353131))
           (set! h (bit-xor h (shr h 31)))
           (set! i (+ i 1)))
-        (return h)))
-
-    ;; Compares 64-byte RtLtAlgo at a[oa] vs b[ob].
-    (def- lt_algo_eq ((a (slice u8)) (oa i64) (b (slice u8)) (ob i64)) -> i64
-      (let ((i i64 0))
-        (while (< i 8)
-          (if (!= (load-u64 a (+ oa (shl i 3))) (load-u64 b (+ ob (shl i 3)))) (return 0))
-          (set! i (+ i 1)))
-        (return 1)))))
+        (return h)))))
 
 ;; Merge and compare representatives without sorting candidate lists.
 (def xa-lt-merge-src ()
@@ -844,10 +829,10 @@
                 (let ((ent i64 (load-u16 work (+ 32 (shl slot 1)))))
                   (if (= ent 0) (break))
                   (if (< ent 129)
-                    (if (!= (call-leaf lt_algo_eq out_buf (* (- ent 1) stride) extra_buf eb) 0)
+                    (if (!= (call-leaf ml_algo_eq out_buf (* (- ent 1) stride) extra_buf eb) 0)
                       (progn (set! dup 1) (break)))
                     (let ((ki i64 (load-u32 work (+ 544 (shl (- ent 129) 2)))))
-                      (if (!= (call-leaf lt_algo_eq extra_buf (* ki stride) extra_buf eb) 0)
+                      (if (!= (call-leaf ml_algo_eq extra_buf (* ki stride) extra_buf eb) 0)
                         (progn (set! dup 1) (break)))))
                   (set! slot (bit-and (+ slot 1) 255))))
               (if (= dup 0)
@@ -932,7 +917,7 @@
       (if (<= m 0) (return 0))
       (if (or (<= n 0) (<= k 0) (!= (umulh n k) 0)) (return 1))
       (let* ((nk i64 (* n k))
-             (cap i64 (if (!= nk 0) (call-leaf w3_udiv64 8589934592 nk) 1)))
+             (cap i64 (if (!= nk 0) (call-leaf ml_udiv64 8589934592 nk) 1)))
         (if (u< cap 1) (set! cap 1))
         (return (if (u> m cap) cap m))))))
 
@@ -1089,9 +1074,9 @@
         (if (and (= (field-get LtKey dtype key 0) 8) (!= (call-leaf lt_as_sm_ge_100 arch) 0))
           (set! fl (+ fl 1)))
         (if (!= (field-get LtKey tf32 key 0) 0) (set! fl (+ fl 2)))
-        (return (call-leaf lt_as_plain_tune_cfg (call-leaf w3_sext32 (field-get LtKey m key 0))
-                          (call-leaf w3_sext32 (field-get LtKey n key 0))
-                          (call-leaf w3_sext32 (field-get LtKey k key 0)) fl out))))
+        (return (call-leaf lt_as_plain_tune_cfg (call-leaf ml_sext32 (field-get LtKey m key 0))
+                          (call-leaf ml_sext32 (field-get LtKey n key 0))
+                          (call-leaf ml_sext32 (field-get LtKey k key 0)) fl out))))
 
     ;; A trial advances one driver operation at a time. State words: warmups, samples, reps, plain,
     ;; previous action, current sample and remaining launches. Feedback is zero for success.

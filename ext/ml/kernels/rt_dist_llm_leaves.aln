@@ -5,6 +5,7 @@
 ;;; Compiled ahead of time to an ELF64 / Mach-O 64 object via ext/ml/kernels/build_fs_leaf_obj.aln
 ;;; with --strict-unpriv --verify-ir (0 dead prelude helpers)
 ;;; --visibility hidden (25 GLOBAL HIDDEN dllm_as_* exports, 0 UND, 0 relocations, 0 libc).
+;; @fs-prelude: sext dtype udiv add nccl
 
 ;; Shared flat C-ABI struct layouts (pinned with _Static_assert in the 4 owning C headers).
 (def xa-dllm-layout-src ()
@@ -118,27 +119,9 @@
       (kfull i64) (k i64) (src_pitch i64) (dst_pitch i64)
       (width_bytes i64) (part_stride i64) (units i64) (grid i64))))
 
-;; Self-contained low-level primitives (zero --prelude, zero dead w3_* helpers in object).
+;; Low-level primitives (private @fs-prelude groups only, zero dead w3_* helpers in object).
 (def xa-dllm-prim-src ()
   '(
-    ;; Sign-extends a 32-bit value stored in the low 32 bits of an i64.
-    (def- dllm_sext32 ((v i64)) -> i64
-      (return (sar (shl v 32) 32)))
-
-    ;; Overflow-safe unsigned 64-bit integer division (returns 0 if d == 0).
-    (def- dllm_udiv64 ((a i64) (d i64)) -> i64
-      (if (= d 0) (return 0))
-      (if (u< a d) (return 0))
-      (let ((q i64 0) (r i64 a) (s i64 (- (clz d) (clz a))))
-        (while (>= s 0)
-          (let ((dv i64 (shl d s)))
-            (if (u>= r dv)
-              (progn
-                (set! r (- r dv))
-                (set! q (bit-or q (shl 1 s))))))
-          (set! s (- s 1)))
-        (return q)))
-
     ;; 64-bit FNV-1a over slice s[off..off+n) starting from seed; 8x unrolled, 0 inner bounds checks.
     (def- dllm_fnv1a64_at ((s (slice u8)) (off i64) (n i64) (seed i64)) -> i64
       (if (or (<= n 0) (< off 0) (> off (len s)) (> n (- (len s) off))) (return seed))
@@ -178,15 +161,7 @@
         (set! x (* (bit-xor x (bit-and (shr w 40) 255)) 1099511628211))
         (set! x (* (bit-xor x (bit-and (shr w 48) 255)) 1099511628211))
         (set! x (* (bit-xor x (shr w 56)) 1099511628211))
-        (return x)))
-
-    ;; RtDtype element size in bytes: F32/I32/U32=4, F64/I64/U64=8, F16/BF16=2, BOOL/U8=1, else 0.
-    (def- dllm_rt_dtype_size ((dt i64)) -> i64
-      (if (or (= dt 0) (= dt 2) (= dt 3)) (return 4))
-      (if (or (= dt 1) (= dt 4) (= dt 5)) (return 8))
-      (if (or (= dt 7) (= dt 8)) (return 2))
-      (if (or (= dt 6) (= dt 9)) (return 1))
-      (return 0))))
+        (return x)))))
 
 ;; Private shared math, range-overlap, unaligned ptr-u8 I/O, and parsing helpers.
 (def xa-dllm-util-a-src ()
@@ -195,14 +170,8 @@
     (def- dllm_umul_cap ((a i64) (b i64) (max_val i64)) -> i64
       (if (or (< a 0) (< b 0) (< max_val 0)) (return -1))
       (if (or (= a 0) (= b 0)) (return 0))
-      (if (u> a (call-leaf dllm_udiv64 max_val b)) (return -1))
+      (if (u> a (call-leaf ml_udiv64 max_val b)) (return -1))
       (return (* a b)))
-
-    ;; Overflow-safe addition of two non-negative signed i64 values; returns -1 on overflow.
-    (def- dllm_add_pos ((a i64) (b i64)) -> i64
-      (if (or (< a 0) (< b 0)) (return -1))
-      (if (> a (- 9223372036854775807 b)) (return -1))
-      (return (+ a b)))
 
     ;; Overflow-free unsigned byte-range overlap for [p0, p0+ba) and [p1, p1+bb); treats u64 wrap as overlapping (1).
     (def- dllm_u64_ranges_overlap ((p0 i64) (ba i64) (p1 i64) (bb i64)) -> i64
@@ -232,20 +201,7 @@
     (def- dllm_pu8_st64 ((p (ptr u8 mut)) (off i64) (v i64)) -> i64
       (call-leaf dllm_pu8_st32 p off (bit-and v 4294967295))
       (call-leaf dllm_pu8_st32 p (+ off 4) (bit-and (shr v 32) 4294967295))
-      (return 0))
-
-    ;; Maps RtDtype (0..9) to ncclDataType_t (1..9), or -1 if unsupported.
-    (def- dllm_dtype_to_nccl ((dt i64)) -> i64
-      (if (= dt 0) (return 7))
-      (if (= dt 1) (return 8))
-      (if (= dt 2) (return 2))
-      (if (= dt 3) (return 3))
-      (if (= dt 4) (return 4))
-      (if (= dt 5) (return 5))
-      (if (= dt 7) (return 6))
-      (if (= dt 8) (return 9))
-      (if (= dt 9) (return 1))
-      (return -1))))
+      (return 0))))
 
 ;; Private domain helpers for FX eligibility, ASCII u64 parsing, IEEE-754 f32, split-K, and grammar overlap.
 (def xa-dllm-util-b-src ()
@@ -253,34 +209,34 @@
     ;; Computes exact saturating payload bytes of a 32-byte DistPreflight at offset off in buf.
     ;; Returns -1 (UINT64_MAX) on overflow, 0 for poisoned/empty/invalid dtype records.
     (def- dllm_fx_pf_bytes_at ((buf (slice u8)) (off i64)) -> i64
-      (let* ((op i64 (call-leaf dllm_sext32 (field-get DllmPfRec op_code buf off)))
+      (let* ((op i64 (call-leaf ml_sext32 (field-get DllmPfRec op_code buf off)))
              (m1 i64 (field-get DllmPfRec meta1 buf off))
-             (m2 i64 (call-leaf dllm_sext32 (field-get DllmPfRec meta2 buf off))))
+             (m2 i64 (call-leaf ml_sext32 (field-get DllmPfRec meta2 buf off))))
         (if (or (< op 0) (<= m1 0) (< m2 0)) (return 0))
-        (let ((es i64 (call-leaf dllm_rt_dtype_size m2)))
+        (let ((es i64 (call-leaf ml_rt_dtype_size m2)))
           (if (= es 0) (return 0))
-          (if (u> m1 (call-leaf dllm_udiv64 -1 es)) (return -1))
+          (if (u> m1 (call-leaf ml_udiv64 -1 es)) (return -1))
           (return (* m1 es)))))
 
     ;; Returns 1 iff DistPreflight at buf[off..off+32) is inline-eligible for (w, inline_max).
     (def- dllm_fx_elig_at ((buf (slice u8)) (off i64) (w i64) (inl_max i64)) -> i64
       (if (= inl_max 0) (return 0))
-      (let* ((op i64 (call-leaf dllm_sext32 (field-get DllmPfRec op_code buf off)))
+      (let* ((op i64 (call-leaf ml_sext32 (field-get DllmPfRec op_code buf off)))
              (m1 i64 (field-get DllmPfRec meta1 buf off))
-             (m2 i64 (call-leaf dllm_sext32 (field-get DllmPfRec meta2 buf off)))
-             (m3 i64 (call-leaf dllm_sext32 (field-get DllmPfRec meta3 buf off)))
+             (m2 i64 (call-leaf ml_sext32 (field-get DllmPfRec meta2 buf off)))
+             (m3 i64 (call-leaf ml_sext32 (field-get DllmPfRec meta3 buf off)))
              (pb i64 (call-leaf dllm_fx_pf_bytes_at buf off)))
         (if (or (< op 0) (< m1 0) (u> pb inl_max)) (return 0))
         (if (= op 1)
           (let ((dt_ok i64 (if (or (= m2 0) (= m2 1) (= m2 7) (= m2 8) (= m2 2) (= m2 4)) 1 0)))
             (return (if (and (!= dt_ok 0) (>= m3 0) (<= m3 2)) 1 0))))
         (if (= op 7)
-          (if (and (> w 0) (>= (call-leaf dllm_dtype_to_nccl m2) 0))
-            (let ((q i64 (call-leaf dllm_udiv64 m1 w)))
+          (if (and (> w 0) (>= (call-leaf ml_dtype_to_nccl m2) 0))
+            (let ((q i64 (call-leaf ml_udiv64 m1 w)))
               (return (if (= (* q w) m1) 1 0)))
             (return 0)))
-        (if (= op 2) (return (if (>= (call-leaf dllm_dtype_to_nccl m2) 0) 1 0)))
-        (if (= op 4) (return (if (and (>= m3 0) (< m3 w) (>= (call-leaf dllm_dtype_to_nccl m2) 0)) 1 0)))
+        (if (= op 2) (return (if (>= (call-leaf ml_dtype_to_nccl m2) 0) 1 0)))
+        (if (= op 4) (return (if (and (>= m3 0) (< m3 w) (>= (call-leaf ml_dtype_to_nccl m2) 0)) 1 0)))
         (return 0)))
 
     ;; Validates strict ASCII unsigned decimal u64 on (ptr u8) span p[off..end); returns 1 ok, 0 invalid.
@@ -353,7 +309,7 @@
             (if (and (>= groups 128) (<= ctas 64))
               (set! sp 12)
               (progn
-                (set! sp (if (and (< ctas w4) (> ctas 0)) (call-leaf dllm_udiv64 w4 ctas) 1))
+                (set! sp (if (and (< ctas w4) (> ctas 0)) (call-leaf ml_udiv64 w4 ctas) 1))
                 (if (< sp 2) (set! sp 2))))
             (if (< maxsp 1) (set! maxsp 1))
             (if (> sp maxsp) (set! sp maxsp))
@@ -446,13 +402,13 @@
     (def dllm_as_fx_trusted_ok ((pf (slice u8)) (w i64) (trust_cap i64) (trust_n i64) (force_ver i64)) -> i64
       (if (< (len pf) 32) (return -1))
       (if (or (!= force_ver 0) (<= trust_cap 0) (< trust_n 0) (>= trust_n 64) (<= w 1)) (return 0))
-      (let ((op i64 (call-leaf dllm_sext32 (field-get DllmPfRec op_code pf 0)))
+      (let ((op i64 (call-leaf ml_sext32 (field-get DllmPfRec op_code pf 0)))
             (m1 i64 (field-get DllmPfRec meta1 pf 0)))
         (if (and (!= op 1) (!= op 7)) (return 0))
         (if (= op 7)
           (if (< m1 0)
             (return 0)
-            (let ((q i64 (call-leaf dllm_udiv64 m1 w)))
+            (let ((q i64 (call-leaf ml_udiv64 m1 w)))
               (if (!= (* q w) m1) (return 0)))))
         (let ((pb i64 (call-leaf dllm_fx_pf_bytes_at pf 0)))
           (return (if (u<= pb trust_cap) 1 0)))))
@@ -576,7 +532,7 @@
           (if (= kind 2)
             (progn
               (if (or (< rank 0) (>= rank w)) (return -1))
-              (set! cb (call-leaf dllm_udiv64 nb w))
+              (set! cb (call-leaf ml_udiv64 nb w))
               (let ((ro i64 (call-leaf dllm_umul_cap cb rank 9223372036854775679)))
                 (if (< ro 0) (return -1))
                 (set! in_off (+ 128 ro))))
@@ -623,7 +579,7 @@
         (while (< j w)
           (let* ((o i64 (shl j 7))
                  (mg i64 (field-get DllmFxHdr magic all o))
-                 (rk i64 (call-leaf dllm_sext32 (field-get DllmFxHdr rank all o)))
+                 (rk i64 (call-leaf ml_sext32 (field-get DllmFxHdr rank all o)))
                  (bc i64 (field-get DllmFxHdr block_cap all o))
                  (ck i64 (field-get DllmFxHdr check all o))
                  (ex i64 (call-leaf dllm_fnv1a64_at all o 120 1469598103934665603)))
@@ -672,7 +628,7 @@
             (if (= ot 0) (set! any_two0 1) (if (u> ot os_two) (set! os_two ot))))
           (set! j (+ j 1)))
         (let* ((loc_env i64 (field-get DllmFxVerifyCtx local_inline_env ctx 0))
-               (bud i64 (call-leaf dllm_udiv64 131072 w))
+               (bud i64 (call-leaf ml_udiv64 131072 w))
                (cur_cap i64 (field-get DllmFxVerifyCtx cur_mode_cap ctx 0))
                (cur_neg i64 (field-get DllmFxVerifyCtx cur_negotiated ctx 0))
                (cur_le i64 (field-get DllmFxVerifyCtx cur_lane_every ctx 0)))
@@ -713,15 +669,15 @@
         (let ((inl_max i64 (call-leaf dllm_fx_ver_negotiate all w ctx out))
               (j i64 0))
           (while (< j w)
-            (if (< (call-leaf dllm_sext32 (field-get DllmFxHdr pf_op all (shl j 7))) 0)
+            (if (< (call-leaf ml_sext32 (field-get DllmFxHdr pf_op all (shl j 7))) 0)
               (progn (field-put! DllmFxVerifyRes bad_rank out 0 j) (return 4)))
             (set! j (+ j 1)))
-          (let* ((l_pg i64 (call-leaf dllm_sext32 (field-get DllmFxHdr pf_pg loc 0)))
-                 (l_op i64 (call-leaf dllm_sext32 (field-get DllmFxHdr pf_op loc 0)))
+          (let* ((l_pg i64 (call-leaf ml_sext32 (field-get DllmFxHdr pf_pg loc 0)))
+                 (l_op i64 (call-leaf ml_sext32 (field-get DllmFxHdr pf_op loc 0)))
                  (l_seq i64 (field-get DllmFxHdr pf_seq loc 0))
                  (l_m1 i64 (field-get DllmFxHdr pf_m1 loc 0))
-                 (l_m2 i64 (call-leaf dllm_sext32 (field-get DllmFxHdr pf_m2 loc 0)))
-                 (l_m3 i64 (call-leaf dllm_sext32 (field-get DllmFxHdr pf_m3 loc 0)))
+                 (l_m2 i64 (call-leaf ml_sext32 (field-get DllmFxHdr pf_m2 loc 0)))
+                 (l_m3 i64 (call-leaf ml_sext32 (field-get DllmFxHdr pf_m3 loc 0)))
                  (l_fl i64 (field-get DllmFxHdr flags loc 0))
                  (chk1 i64 (field-get DllmFxVerifyCtx check_meta1 ctx 0))
                  (has_inl i64 (field-get DllmFxVerifyCtx has_inl ctx 0))
@@ -731,12 +687,12 @@
             (set! j 0)
             (while (< j w)
               (let* ((o i64 (shl j 7))
-                     (p_pg i64 (call-leaf dllm_sext32 (field-get DllmFxHdr pf_pg all o)))
-                     (p_op i64 (call-leaf dllm_sext32 (field-get DllmFxHdr pf_op all o)))
+                     (p_pg i64 (call-leaf ml_sext32 (field-get DllmFxHdr pf_pg all o)))
+                     (p_op i64 (call-leaf ml_sext32 (field-get DllmFxHdr pf_op all o)))
                      (p_seq i64 (field-get DllmFxHdr pf_seq all o))
                      (p_m1 i64 (field-get DllmFxHdr pf_m1 all o))
-                     (p_m2 i64 (call-leaf dllm_sext32 (field-get DllmFxHdr pf_m2 all o)))
-                     (p_m3 i64 (call-leaf dllm_sext32 (field-get DllmFxHdr pf_m3 all o)))
+                     (p_m2 i64 (call-leaf ml_sext32 (field-get DllmFxHdr pf_m2 all o)))
+                     (p_m3 i64 (call-leaf ml_sext32 (field-get DllmFxHdr pf_m3 all o)))
                      (p_fl i64 (field-get DllmFxHdr flags all o)))
                 (if (or (!= p_pg l_pg) (!= p_seq l_seq) (!= p_op l_op) (!= p_m2 l_m2) (!= p_m3 l_m3)
                         (< p_m1 0) (and (!= chk1 0) (!= p_m1 l_m1))
@@ -849,17 +805,17 @@
                 (if (= i 0) (progn (set! dt0 in_dt) (set! cu0 in_cu)))
                 (if (or (!= in_dt dt0) (!= out_dt dt0) (!= out_n in_n) (!= in_cu cu0) (!= out_cu cu0) (< in_n 0))
                   (progn (ptr-put-u64! out 12 i) (return -4)))
-                (let ((ntot i64 (call-leaf dllm_add_pos tot in_n)))
+                (let ((ntot i64 (call-leaf ml_add tot in_n)))
                   (if (< ntot 0) (return -5))
                   (set! tot ntot)))
               (set! i (+ i 1)))
             (let ((ar i64 (call-leaf dllm_nccl_check_aliases slots n ht out)))
               (if (!= ar 0) (return ar)))
-            (let ((ndt i64 (call-leaf dllm_dtype_to_nccl dt0)))
+            (let ((ndt i64 (call-leaf ml_dtype_to_nccl dt0)))
               (if (< ndt 0) (return -7))
-              (let ((es i64 (call-leaf dllm_rt_dtype_size dt0)))
+              (let ((es i64 (call-leaf ml_rt_dtype_size dt0)))
                 (ptr-put-u64! out 3 es)
-                (if (or (= es 0) (!= (* (call-leaf dllm_udiv64 16 es) es) 16)) (return -8))
+                (if (or (= es 0) (!= (* (call-leaf ml_udiv64 16 es) es) 16)) (return -8))
                 (let ((pad_b i64 0) (nd i64 0) (max_b i64 0)
                       (h i64 1469598103934665603))
                   (set! i 0)
@@ -876,7 +832,7 @@
                     (set! i (+ i 1)))
                   (let* ((sh29 i64 (bit-and (bit-xor h (shr h 29)) 536870911))
                          (meta3 i64 (bit-or (shl sh29 2) rop))
-                         (flat_n i64 (call-leaf dllm_udiv64 pad_b es)))
+                         (flat_n i64 (call-leaf ml_udiv64 pad_b es)))
                     (ptr-put-u64! out 0 rop)
                     (ptr-put-u64! out 1 ndt)
                     (ptr-put-u64! out 2 dt0)
@@ -954,7 +910,7 @@
                   (set! k (+ k 1)))))
             (set! i (+ i 1)))
           (let* ((g i64 (+ (shr max_bytes 12) (if (!= (bit-and max_bytes 4095) 0) 1 0)))
-                 (gcap i64 (call-leaf dllm_udiv64 4096 nd)))
+                 (gcap i64 (call-leaf ml_udiv64 4096 nd)))
             (if (> g gcap) (set! g gcap))
             (if (< g 1) (set! g 1))
             (ptr-put-u64! out_grid 0 g)
@@ -1045,10 +1001,10 @@
              (need i64 (field-get DllmGrArgReq need req 0)))
         (if (or (= is_cu 0) (< numel 0)) (return 0))
         (if (not (or (< dt1 0) (= dt dt1) (and (>= dt2 0) (= dt dt2)))) (return 0))
-        (let ((es i64 (call-leaf dllm_rt_dtype_size dt)))
+        (let ((es i64 (call-leaf ml_rt_dtype_size dt)))
           (if (= es 0) (return 0))
           (if (or (u> off numel) (u> need (- numel off))) (return 0))
-          (let ((lim i64 (call-leaf dllm_udiv64 -1 es)))
+          (let ((lim i64 (call-leaf ml_udiv64 -1 es)))
             (if (or (u> off lim) (u> need lim)) (return 0))
             (let ((boff i64 (* off es)) (blen i64 (* need es)))
               (if (u> boff (- -1 dp)) (return 0))
@@ -1215,7 +1171,7 @@
         (if (or (<= spec 0) (!= sh 0) (!= gr 0) (!= mic 0) (!= lam 0) (!= kvdt 0)
                 (<= w 0) (> w 8) (< rk 0) (>= rk w) (<= layers 0) (!= spe 0) (!= gme 0))
           (return -1))
-        (let ((per i64 (call-leaf dllm_udiv64 layers w)))
+        (let ((per i64 (call-leaf ml_udiv64 layers w)))
           (if (or (<= per 0) (!= (* per w) layers)) (return -1))
           (put-u64! out 0 per)
           (put-u64! out 8 (* rk per))
@@ -1261,10 +1217,10 @@
                (fuse_qkv i64 (bit-and (shr fl 1) 1))
                (fuse_gu i64 (bit-and (shr fl 2) 1))
                (fuse_off i64 (bit-and (shr fl 3) 1))
-               (kvw i64 (call-leaf dllm_udiv64 (* kv dh) w))
-               (qw i64 (call-leaf dllm_udiv64 dim w))
-               (fw i64 (call-leaf dllm_udiv64 ffn w))
-               (vw i64 (call-leaf dllm_udiv64 vocab w))
+               (kvw i64 (call-leaf ml_udiv64 (* kv dh) w))
+               (qw i64 (call-leaf ml_udiv64 dim w))
+               (fw i64 (call-leaf ml_udiv64 ffn w))
+               (vw i64 (call-leaf ml_udiv64 vocab w))
                (tp_qkv i64 (if (and (= (bit-and qw 15) 0) (= (bit-and kvw 15) 0) (= fuse_off 0)) 1 0))
                (tp_gu i64 (if (and (= (bit-and fw 15) 0) (= fuse_off 0)) 1 0)))
           (if (or (= use_l3 0) (!= tp_qkv fuse_qkv) (!= tp_gu fuse_gu)) (return -1))
@@ -1290,8 +1246,8 @@
               (if (< (call-leaf dllm_l3pp_acc_ws sf rows ffn out) 0) (return -2)))
             (if (< (call-leaf dllm_l3pp_acc_ws so rows dim out) 0) (return -2))
             (if (< (call-leaf dllm_l3pp_acc_ws sd rows dim out) 0) (return -2))
-            (let* ((kmax i64 (call-leaf dllm_udiv64 (if (> dim ffn) dim ffn) w))
-                   (chunks i64 (call-leaf dllm_udiv64 cap spec))
+            (let* ((kmax i64 (call-leaf ml_udiv64 (if (> dim ffn) dim ffn) w))
+                   (chunks i64 (call-leaf ml_udiv64 cap spec))
                    (part_b i64 (call-leaf dllm_umul_cap (* w rows) (shl dim 1) 9223372036854775807))
                    (sh_b i64 (call-leaf dllm_umul_cap rows (shl kmax 1) 9223372036854775807))
                    (rec_b i64 (call-leaf dllm_umul_cap chunks (shl (+ spec 1) 2) 9223372036854775807))
@@ -1352,7 +1308,7 @@
         (if (or (< n 1) (< r 1) (> r 65536) (< cap 1) (> cap 2147483647)
                 (= tv 0) (= tc 0) (!= tdt 2) (< tn n))
           (return -1))
-        (let* ((q i64 (call-leaf dllm_udiv64 (- n 1) r))
+        (let* ((q i64 (call-leaf ml_udiv64 (- n 1) r))
                (chunks i64 (+ q 1))
                (tot i64 (call-leaf dllm_umul_cap chunks r cap)))
           (if (< tot 0) (return -1))
@@ -1370,7 +1326,7 @@
                                      (rec_out (ptr u8 mut)) (rlen i64)) -> i64
       (if (or (< n 1) (< r_spec 1) (> r_spec 65536) (< vocab 1) (< ilen 0) (< rlen 0) (ptr-null? rec_out))
         (return -2))
-      (let* ((chunks i64 (+ (call-leaf dllm_udiv64 (- n 1) r_spec) 1))
+      (let* ((chunks i64 (+ (call-leaf ml_udiv64 (- n 1) r_spec) 1))
              (stride i64 (+ r_spec 1))
              (need_b i64 (call-leaf dllm_umul_cap chunks (shl stride 2) 9223372036854775807)))
         (if (or (< need_b 0) (< rlen need_b)) (return -2))
@@ -1391,7 +1347,7 @@
               (if (= stage 0)
                 (let ((j i64 0))
                   (while (and (< j r_spec) (< (+ base_tok j) n))
-                    (let ((tid i64 (call-leaf dllm_sext32 (call-leaf dllm_pu8_ld32 ids (shl (+ base_tok j) 2)))))
+                    (let ((tid i64 (call-leaf ml_sext32 (call-leaf dllm_pu8_ld32 ids (shl (+ base_tok j) 2)))))
                       (if (or (< tid 0) (>= tid vocab)) (return -1))
                       (call-leaf dllm_pu8_st32 rec_out (+ ro (shl (+ j 1) 2))
                                  (call-leaf dllm_u32_to_f32_bits tid)))
@@ -1405,7 +1361,7 @@
               (< dh 1) (> dh 65536) (< w 1) (> w 8) (< per 1) (> per 1024))
         (return -1))
       (let* ((nb i64 (+ (shr (- n 1) 4) 1))
-             (kvl i64 (call-leaf dllm_udiv64 kv w))
+             (kvl i64 (call-leaf ml_udiv64 kv w))
              (sl0 i64 (call-leaf dllm_umul_cap kvl (shl dh 5) 9223372036854775807))
              (pitch i64 (if (>= sl0 0) (call-leaf dllm_umul_cap sl0 w 9223372036854775807) -1))
              (reg i64 (if (>= sl0 0) (call-leaf dllm_umul_cap nb sl0 9223372036854775807) -1))
@@ -1426,7 +1382,7 @@
               (< ffn 1) (> ffn 1073741824) (< w 1) (> w 8))
         (return -1))
       (let* ((kfull i64 (if (!= is_o 0) dim ffn))
-             (k i64 (call-leaf dllm_udiv64 kfull w))
+             (k i64 (call-leaf ml_udiv64 kfull w))
              (sp i64 (shl kfull 1))
              (dp i64 (shl k 1))
              (pstr i64 (call-leaf dllm_umul_cap batch (shl dim 1) 9223372036854775807))

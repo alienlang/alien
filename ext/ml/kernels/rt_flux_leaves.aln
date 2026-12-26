@@ -5,6 +5,7 @@
 ;;; plan-cache lookup & LRU eviction, and full validation + grid/scratch planning for all 16
 ;;; FLUX.1 MMDiT and AutoencoderKL CUDA verbs.
 ;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--strict-unpriv --visibility hidden).
+;; @fs-prelude: udiv mod put32 get32
 
 ;; Shared flat struct layouts (pinned with _Static_assert in ext/ml/rt_cuda_flux.h).
 (def xa-flx-layout-src ()
@@ -33,35 +34,6 @@
 ;; Core utilities: u64 div/rem and O(1) open-addressing hash + doubly-linked LRU cache (160 entries, 512 buckets).
 (def xa-flx-util-src ()
   '(
-    ;; Unsigned 64-bit integer quotient a / b (b > 0).
-    (def- flx_u64_div ((a i64) (b i64)) -> i64
-      (if (or (= b 0) (u< a b)) (return 0))
-      (let ((sh i64 (- (clz b) (clz a))) (rem i64 a) (q i64 0))
-        (while (>= sh 0)
-          (let ((d i64 (shl b sh)))
-            (if (u>= rem d)
-              (progn (set! rem (- rem d)) (set! q (bit-or q (shl 1 sh))))))
-          (set! sh (- sh 1)))
-        (return q)))
-
-    ;; Unsigned 64-bit integer remainder a % b (b > 0).
-    (def- flx_u64_rem ((a i64) (b i64)) -> i64
-      (if (or (= b 0) (u< a b)) (return a))
-      (let ((sh i64 (- (clz b) (clz a))) (rem i64 a))
-        (while (>= sh 0)
-          (let ((d i64 (shl b sh)))
-            (if (u>= rem d) (set! rem (- rem d))))
-          (set! sh (- sh 1)))
-        (return rem)))
-
-    ;; Signed 32-bit load/store helpers for RtFlxCacheIdx (3984B: head/tail/free/inited, prev[160], next[160], hslot[160], htab[512]).
-    (def- flx_i32_get ((buf (slice u8)) (off i64)) -> i64
-      (return (sar (shl (load-u32 buf off) 32) 32)))
-
-    (def- flx_i32_put ((buf (slice u8 mut)) (off i64) (v i64)) -> i64
-      (put-u32! buf off (bit-and v 4294967295))
-      (return 0))
-
     ;; Hashes the 9 FlxPlanKey shape fields at keys[off..off+80) to bucket in [0, 512).
     (def- flx_key_hash ((keys (slice u8)) (off i64)) -> i64
       (let ((h i64 -3750763034362895579) (i i64 1))
@@ -83,44 +55,44 @@
 
     ;; Lazily initializes RtFlxCacheIdx when inited == 0.
     (def- flx_cache_init ((idx (slice u8 mut))) -> i64
-      (if (!= (call-leaf flx_i32_get idx 12) 0) (return 0))
+      (if (!= (call-leaf ml_get_i32 idx 12) 0) (return 0))
       (let ((ign i64 0) (i i64 0))
-        (set! ign (call-leaf flx_i32_put idx 0 -1))
-        (set! ign (call-leaf flx_i32_put idx 4 -1))
-        (set! ign (call-leaf flx_i32_put idx 8 0))
-        (set! ign (call-leaf flx_i32_put idx 12 1))
+        (set! ign (call-leaf ml_put_i32 idx 0 -1))
+        (set! ign (call-leaf ml_put_i32 idx 4 -1))
+        (set! ign (call-leaf ml_put_i32 idx 8 0))
+        (set! ign (call-leaf ml_put_i32 idx 12 1))
         (while (< i 160)
-          (set! ign (call-leaf flx_i32_put idx (+ 16 (shl i 2)) -1))
-          (set! ign (call-leaf flx_i32_put idx (+ 656 (shl i 2)) (if (< (+ i 1) 160) (+ i 1) -1)))
-          (set! ign (call-leaf flx_i32_put idx (+ 1296 (shl i 2)) -1))
+          (set! ign (call-leaf ml_put_i32 idx (+ 16 (shl i 2)) -1))
+          (set! ign (call-leaf ml_put_i32 idx (+ 656 (shl i 2)) (if (< (+ i 1) 160) (+ i 1) -1)))
+          (set! ign (call-leaf ml_put_i32 idx (+ 1296 (shl i 2)) -1))
           (set! i (+ i 1)))
         (set! i 0)
         (while (< i 512)
-          (set! ign (call-leaf flx_i32_put idx (+ 1936 (shl i 2)) -1))
+          (set! ign (call-leaf ml_put_i32 idx (+ 1936 (shl i 2)) -1))
           (set! i (+ i 1)))
         (return ign)))
 
     ;; O(1) unlink slot s from doubly-linked LRU list.
     (def- flx_lru_unlink ((idx (slice u8 mut)) (s i64)) -> i64
-      (let ((pr i64 (call-leaf flx_i32_get idx (+ 16 (shl s 2))))
-            (nx i64 (call-leaf flx_i32_get idx (+ 656 (shl s 2))))
+      (let ((pr i64 (call-leaf ml_get_i32 idx (+ 16 (shl s 2))))
+            (nx i64 (call-leaf ml_get_i32 idx (+ 656 (shl s 2))))
             (ign i64 0))
-        (if (and (>= pr 0) (< pr 160)) (set! ign (call-leaf flx_i32_put idx (+ 656 (shl pr 2)) nx))
-          (set! ign (call-leaf flx_i32_put idx 0 nx)))
-        (if (and (>= nx 0) (< nx 160)) (set! ign (call-leaf flx_i32_put idx (+ 16 (shl nx 2)) pr))
-          (set! ign (call-leaf flx_i32_put idx 4 pr)))
-        (set! ign (call-leaf flx_i32_put idx (+ 16 (shl s 2)) -1))
-        (set! ign (call-leaf flx_i32_put idx (+ 656 (shl s 2)) -1))
+        (if (and (>= pr 0) (< pr 160)) (set! ign (call-leaf ml_put_i32 idx (+ 656 (shl pr 2)) nx))
+          (set! ign (call-leaf ml_put_i32 idx 0 nx)))
+        (if (and (>= nx 0) (< nx 160)) (set! ign (call-leaf ml_put_i32 idx (+ 16 (shl nx 2)) pr))
+          (set! ign (call-leaf ml_put_i32 idx 4 pr)))
+        (set! ign (call-leaf ml_put_i32 idx (+ 16 (shl s 2)) -1))
+        (set! ign (call-leaf ml_put_i32 idx (+ 656 (shl s 2)) -1))
         (return ign)))
 
     ;; O(1) push slot s to MRU head of doubly-linked LRU list.
     (def- flx_lru_push_head ((idx (slice u8 mut)) (s i64)) -> i64
-      (let ((hd i64 (call-leaf flx_i32_get idx 0)) (ign i64 0))
-        (set! ign (call-leaf flx_i32_put idx (+ 16 (shl s 2)) -1))
-        (set! ign (call-leaf flx_i32_put idx (+ 656 (shl s 2)) hd))
-        (if (and (>= hd 0) (< hd 160)) (set! ign (call-leaf flx_i32_put idx (+ 16 (shl hd 2)) s))
-          (set! ign (call-leaf flx_i32_put idx 4 s)))
-        (set! ign (call-leaf flx_i32_put idx 0 s))
+      (let ((hd i64 (call-leaf ml_get_i32 idx 0)) (ign i64 0))
+        (set! ign (call-leaf ml_put_i32 idx (+ 16 (shl s 2)) -1))
+        (set! ign (call-leaf ml_put_i32 idx (+ 656 (shl s 2)) hd))
+        (if (and (>= hd 0) (< hd 160)) (set! ign (call-leaf ml_put_i32 idx (+ 16 (shl hd 2)) s))
+          (set! ign (call-leaf ml_put_i32 idx 4 s)))
+        (set! ign (call-leaf ml_put_i32 idx 0 s))
         (return ign)))))
 
 ;; O(1) hash table remove, cache lookup, and cache insert/evict (160 entries, 512 buckets).
@@ -128,12 +100,12 @@
   '(
     ;; O(1) expected backward-shift delete of slot s from open-addressing htab[512] (zero tombstones, bounded).
     (def- flx_htab_remove ((keys (slice u8)) (idx (slice u8 mut)) (s i64)) -> i64
-      (let ((pos i64 (call-leaf flx_i32_get idx (+ 1296 (shl s 2)))) (ign i64 0))
+      (let ((pos i64 (call-leaf ml_get_i32 idx (+ 1296 (shl s 2)))) (ign i64 0))
         (if (or (< pos 0) (>= pos 512)) (return 0))
-        (set! ign (call-leaf flx_i32_put idx (+ 1296 (shl s 2)) -1))
+        (set! ign (call-leaf ml_put_i32 idx (+ 1296 (shl s 2)) -1))
         (let ((i i64 pos) (j i64 (bit-and (+ pos 1) 511)) (step i64 0))
           (while (< step 512)
-            (let ((e i64 (call-leaf flx_i32_get idx (+ 1936 (shl j 2)))))
+            (let ((e i64 (call-leaf ml_get_i32 idx (+ 1936 (shl j 2)))))
               (if (< e 0) (break))
               (if (>= e 160) (return -1))
               (let* ((home i64 (call-leaf flx_key_hash keys (* e 80)))
@@ -141,12 +113,12 @@
                      (dj_i i64 (bit-and (- j i) 511)))
                 (if (>= dj_h dj_i)
                   (progn
-                    (set! ign (call-leaf flx_i32_put idx (+ 1936 (shl i 2)) e))
-                    (set! ign (call-leaf flx_i32_put idx (+ 1296 (shl e 2)) i))
+                    (set! ign (call-leaf ml_put_i32 idx (+ 1936 (shl i 2)) e))
+                    (set! ign (call-leaf ml_put_i32 idx (+ 1296 (shl e 2)) i))
                     (set! i j))))
               (set! j (bit-and (+ j 1) 511))
               (set! step (+ step 1))))
-          (set! ign (call-leaf flx_i32_put idx (+ 1936 (shl i 2)) -1))
+          (set! ign (call-leaf ml_put_i32 idx (+ 1936 (shl i 2)) -1))
           (return ign))))
 
     ;; O(1) lookup of key in 160-entry cache; promotes hit to MRU head and returns slot [0..160), or -1 on miss.
@@ -155,7 +127,7 @@
       (let ((ign i64 (call-leaf flx_cache_init idx))
             (pos i64 (call-leaf flx_key_hash key 0)) (step i64 0))
         (while (< step 512)
-          (let ((e i64 (call-leaf flx_i32_get idx (+ 1936 (shl pos 2)))))
+          (let ((e i64 (call-leaf ml_get_i32 idx (+ 1936 (shl pos 2)))))
             (if (< e 0) (return -1))
             (if (>= e 160) (return -1))
             (if (!= (call-leaf flx_key_eq keys (* e 80) key) 0)
@@ -171,15 +143,15 @@
     (def flx_as_cache_insert ((keys (slice u8 mut)) (idx (slice u8 mut)) (key (slice u8))) -> i64
       (if (or (< (len keys) 12800) (< (len idx) 3984) (< (len key) 80)) (return -1))
       (let ((ign i64 (call-leaf flx_cache_init idx))
-            (fh i64 (call-leaf flx_i32_get idx 8)) (s i64 -1) (ev i64 0))
+            (fh i64 (call-leaf ml_get_i32 idx 8)) (s i64 -1) (ev i64 0))
         (if (>= fh 0)
           (progn
             (if (>= fh 160) (return -1))
             (set! s fh)
-            (set! ign (call-leaf flx_i32_put idx 8 (call-leaf flx_i32_get idx (+ 656 (shl s 2)))))
-            (set! ign (call-leaf flx_i32_put idx (+ 656 (shl s 2)) -1)))
+            (set! ign (call-leaf ml_put_i32 idx 8 (call-leaf ml_get_i32 idx (+ 656 (shl s 2)))))
+            (set! ign (call-leaf ml_put_i32 idx (+ 656 (shl s 2)) -1)))
           (progn
-            (set! s (call-leaf flx_i32_get idx 4))
+            (set! s (call-leaf ml_get_i32 idx 4))
             (if (or (< s 0) (>= s 160)) (return -1))
             (set! ign (call-leaf flx_lru_unlink idx s))
             (if (< (call-leaf flx_htab_remove keys idx s) 0) (return -1))
@@ -191,10 +163,10 @@
             (set! k (+ k 1))))
         (let ((pos i64 (call-leaf flx_key_hash key 0)) (step i64 0))
           (while (< step 512)
-            (if (< (call-leaf flx_i32_get idx (+ 1936 (shl pos 2))) 0)
+            (if (< (call-leaf ml_get_i32 idx (+ 1936 (shl pos 2))) 0)
               (progn
-                (set! ign (call-leaf flx_i32_put idx (+ 1936 (shl pos 2)) s))
-                (set! ign (call-leaf flx_i32_put idx (+ 1296 (shl s 2)) pos))
+                (set! ign (call-leaf ml_put_i32 idx (+ 1936 (shl pos 2)) s))
+                (set! ign (call-leaf ml_put_i32 idx (+ 1296 (shl s 2)) pos))
                 (break)))
             (set! pos (bit-and (+ pos 1) 511))
             (set! step (+ step 1))))
@@ -481,9 +453,9 @@
           (progn
             (if (or (< d0 1) (> d0 67108864) (< d1 1) (> d1 67108864) (< d2 32) (> d2 2048)
                     (!= (bit-and d2 31) 0) (< d3 0) (> d3 1) (< d4 0) (> d4 1)
-                    (!= (call-leaf flx_u64_rem 256 (shr d2 3)) 0) (!= (call-leaf flx_u64_rem d0 d1) 0))
+                    (!= (call-leaf ml_rem_or_self 256 (shr d2 3)) 0) (!= (call-leaf ml_rem_or_self d0 d1) 0))
               (return -1))
-            (let* ((hh i64 (call-leaf flx_u64_div d0 d1))
+            (let* ((hh i64 (call-leaf ml_udiv64 d0 d1))
                    (rows i64 (if (!= d3 0) (+ (* (+ hh 2) (+ d1 2)) 8) d0)))
               (if (or (= (call-leaf flx_slot_ok slots 0 8 0 (* d0 d2)) 0)
                       (= (call-leaf flx_slot_ok slots 1 8 0 (* rows d2)) 0)
@@ -494,8 +466,8 @@
                       (!= (call-leaf flx_same_slot slots 1 3) 0)
                       (!= (bit-and (call-leaf flx_ptr_or slots 0 4) 15) 0))
                 (return -1))
-              (let* ((rpb i64 (call-leaf flx_u64_div 16384 d2))
-                     (nblk i64 (call-leaf flx_u64_div (+ (+ d0 rpb) -1) rpb))
+              (let* ((rpb i64 (call-leaf ml_udiv64 16384 d2))
+                     (nblk i64 (call-leaf ml_udiv64 (+ (+ d0 rpb) -1) rpb))
                      (sb i64 (shl (+ (* nblk 96) 256) 2))
                      (pn i64 (* (+ (+ (shl (+ d1 2) 1) (shl hh 1)) 8) (shr d2 3))))
                 (field-put! FlxPlan scratch_bytes plan 0 sb)

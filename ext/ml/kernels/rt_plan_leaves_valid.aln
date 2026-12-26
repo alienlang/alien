@@ -5,6 +5,7 @@
 ;;;
 ;;; Compiled ahead of time via ext/ml/kernels/build_fs_leaf_obj.aln --visibility hidden
 ;;; with --target x86-64-none / aarch64-none --strict-unpriv --verify-ir (0 UND, 0 relocs).
+;; @fs-prelude: format
 
 ;; Shared C ABI struct layouts pinned by _Static_assert in ext/ml/rt_plan.h.
 (def xa-w6v-layout-src ()
@@ -791,7 +792,6 @@
               (set! j (+ j 1)))
             (return 1)))))
 
-    ;; @fs-helpers: w6v_ fmt_u64_at
 
     ;; A short buffer keeps the least significant digits that fit, in decimal order. The runtime
     ;; always reserves at least 20 digits per handle, but smaller direct callers rely on this truncation.
@@ -828,7 +828,7 @@
                     (put-u32! st_slots (+ so 16) (bit-and ep 4294967295)))))
               (if (and (> i 0) (< pos lim)) (progn (put! out_buf pos 32) (set! pos (+ pos 1))))
               (if (>= (- lim pos) 20)
-                (set! pos (+ pos (call-leaf w6v_fmt_u64_at out_buf pos h)))
+                (set! pos (+ pos (call-leaf ml_fmt_u64_at out_buf pos h)))
                 (set! pos (call-leaf w6v_fmt_short out_buf pos lim h))))
             (set! i (+ i 1)))
           (put! out_buf pos 0)

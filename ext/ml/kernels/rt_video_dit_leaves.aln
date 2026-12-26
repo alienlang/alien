@@ -6,6 +6,7 @@
 ;;; UniPC step-order, implicit-GEMM 3D/sub-pixel conv geometry + DupUp3D residual validation, and launch
 ;;; validation/grid planning across all 24 VD_* verbs.
 ;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--strict-unpriv --verify-ir --visibility hidden).
+;; @fs-prelude: udiv urem
 
 ;; Shared flat struct layouts (pinned with _Static_assert in ext/ml/rt_cuda_video_dit.h).
 (def xa-vd-layout-src ()
@@ -42,24 +43,6 @@
 ;; Arithmetic, CRC-32, big-endian writers, pointer-token parser, and slot validation helpers.
 (def xa-vd-util-src ()
   '(
-    ;; Exact unsigned 64-bit quotient a / b (returns 0 when b == 0 or a < b).
-    (def- vd_udiv ((a i64) (b i64)) -> i64
-      (if (or (= b 0) (u< a b)) (return 0))
-      (if (= (bit-and b (- b 1)) 0) (return (shr a (ctz b))))
-      (let ((q i64 0) (rem i64 a) (sh i64 (- (clz b) (clz a))))
-        (while (>= sh 0)
-          (let ((d i64 (shl b sh)))
-            (if (u>= rem d)
-              (progn (set! rem (- rem d)) (set! q (bit-or q (shl 1 sh))))))
-          (set! sh (- sh 1)))
-        (return q)))
-
-    ;; Exact unsigned 64-bit remainder a % b.
-    (def- vd_urem ((a i64) (b i64)) -> i64
-      (if (= b 0) (return 0))
-      (if (= (bit-and b (- b 1)) 0) (return (bit-and a (- b 1))))
-      (return (- a (* (call-leaf vd_udiv a b) b))))
-
     ;; Parses unsigned decimal u64 from tok[lo..hi) into out[out_off]; span = lo | (hi << 8) | (out_off << 16).
     (def- vd_parse_u64_span ((tok (slice u8)) (out (slice u8 mut)) (span i64)) -> i64
       (let ((lo i64 (bit-and span 255)) (hi i64 (bit-and (shr span 8) 255)) (out_off i64 (shr span 16)))
@@ -105,7 +88,7 @@
 
     ;; Grid blocks ceil(threads / per), or 0 when > INT32_MAX (mirrors rt_vd_blocks).
     (def- vd_blocks ((threads i64) (per i64)) -> i64
-      (let ((b i64 (call-leaf vd_udiv (+ threads (- per 1)) per)))
+      (let ((b i64 (call-leaf ml_udiv64 (+ threads (- per 1)) per)))
         (return (if (u> b 2147483647) 0 b))))
 
     ;; Overflow-checked product of 4 unsigned factors (returns 0 on overflow or zero factor).
@@ -177,8 +160,8 @@
             (if (or (u< ws_sz fpx) (!= (umulh fpx 2) 0)) (return -1))
             (let ((fb_sz i64 (+ (shl fpx 1) 64)))
               (if (u< fb_sz (shl fpx 1)) (return -1))
-              (let* ((step i64 (+ (call-leaf vd_udiv npx 600000) 1))
-                     (ns i64 (call-leaf vd_udiv npx step)))
+              (let* ((step i64 (+ (call-leaf ml_udiv64 npx 600000) 1))
+                     (ns i64 (call-leaf ml_udiv64 npx step)))
                 (if (or (= ns 0) (u> ns 4294967295)) (return -1))
                 (put-u64! out 0 fpx) (put-u64! out 8 npx) (put-u64! out 16 trgb)
                 (put-u64! out 24 ws_sz) (put-u64! out 32 fb_sz)
@@ -331,9 +314,9 @@
                   (set! j (+ j 1)))
                 (if (> cnt 0)
                   (let ((half i64 (shr cnt 1)) (po i64 (* i 3)))
-                    (put! pal po (call-leaf vd_udiv (+ s0 half) cnt))
-                    (put! pal (+ po 1) (call-leaf vd_udiv (+ s1 half) cnt))
-                    (put! pal (+ po 2) (call-leaf vd_udiv (+ s2 half) cnt)))))
+                    (put! pal po (call-leaf ml_udiv64 (+ s0 half) cnt))
+                    (put! pal (+ po 1) (call-leaf ml_udiv64 (+ s1 half) cnt))
+                    (put! pal (+ po 2) (call-leaf ml_udiv64 (+ s2 half) cnt)))))
               (set! i (+ i 1))))
           (return nb))))))
 
@@ -428,7 +411,7 @@
       (let* ((w i64 (shr wh 32)) (h i64 (bit-and wh 4294967295)))
         (if (or (< (len fr) 0) (<= w 0) (> w 65535) (<= h 0) (> h 65535) (< (len ws) 311296)) (return -1))
         (let ((fpx i64 (* w h)))
-          (if (or (u> fpx (call-leaf vd_udiv (len fr) 3))
+          (if (or (u> fpx (call-leaf ml_udiv64 (len fr) 3))
                   (u> fpx (- (len ws) 311296)))
             (return -1))
           (let ((y i64 0) (p_off i64 0) (i_off i64 311296))
@@ -538,7 +521,7 @@
              (sc i64 (field-get VdBlitCfg sc cfg 0)) (x0 i64 (field-get VdBlitCfg x0 cfg 0))
              (y0 i64 (field-get VdBlitCfg y0 cfg 0)))
         (if (or (<= sw 0) (< f 0) (<= h 0) (<= w 0) (<= sc 0) (> sc 4) (< x0 0) (< y0 0)) (return -1))
-        (let ((fh i64 (call-leaf vd_udiv h sc)) (fw i64 (call-leaf vd_udiv w sc))
+        (let ((fh i64 (call-leaf ml_udiv64 h sc)) (fw i64 (call-leaf ml_udiv64 w sc))
               (f1 i64 (+ f 1)))
           (if (or (<= fh 0) (<= fw 0) (> fw sw) (> x0 (- sw fw))
                   (<= f1 0) (!= (umulh h w) 0))
@@ -563,7 +546,7 @@
                                     (set! dx (+ dx 1))))
                                 (set! dy (+ dy 1)))
                               (let ((doff i64 (+ (* (+ (* (+ y0 y) sw) (+ x0 x)) 3) c)))
-                                (put! strip doff (call-leaf vd_udiv (+ s half) sc2))))
+                                (put! strip doff (call-leaf ml_udiv64 (+ s half) sc2))))
                             (set! c (+ c 1))))
                         (set! x (+ x 1))))
                     (set! y (+ y 1)))
@@ -658,7 +641,7 @@
                 (< qo -1) (> qo 2147483647) (< ko -1) (> ko 2147483647) (< vo -1) (> vo 2147483647)
                 (and (< qo 0) (< ko 0))
                 (< nr 1) (> nr 2147483647) (< ns 1) (> ns 2147483647) (< nh 1) (> nh 24)
-                (!= (bit-and (* nh 16) 31) 0) (!= (call-leaf vd_urem nr ns) 0) (= eok 0))
+                (!= (bit-and (* nh 16) 31) 0) (!= (call-leaf ml_urem nr ns) 0) (= eok 0))
           (return -1))
         (let ((dim i64 (shl nh 7)))
           (if (or (and (>= qo 0) (or (!= (bit-and qo 7) 0) (> (+ qo dim) ld)))
@@ -791,7 +774,7 @@
           (return -1))
         (let ((n i64 (call-leaf vd_mul4 nc nt hl wl)))
           (if (or (= n 0) (u>= n 1099511627776)) (return -2))
-          (let* ((ns i64 (call-leaf vd_udiv n (shl nc 2)))
+          (let* ((ns i64 (call-leaf ml_udiv64 n (shl nc 2)))
                  (rm i64 (- (* nb ns) 1))
                  (c4 i64 (shl nc 2)))
             (if (!= (umulh rm ldp) 0) (return -2))
@@ -868,7 +851,7 @@
                   (!= (call-leaf vd_same req 2 0) 0) (!= (call-leaf vd_same req 2 1) 0)
                   (= (call-leaf vd_aligned16 req 3) 0))
             (return -2))
-          (return (call-leaf vd_set_launch out 9 (call-leaf vd_blocks (call-leaf vd_udiv no nc) 8) 1 256)))))
+          (return (call-leaf vd_set_launch out 9 (call-leaf vd_blocks (call-leaf ml_udiv64 no nc) 8) 1 256)))))
 
     ;; Verb 12: VD_CONV (d0..9: mode T H W Cin Cout cb rft rcin narrow_env; p0..4: in wt bias res out).
     ;; Populates RtVdConv at out[80..156) and selects kernel variant + grid + dynamic shared memory.
@@ -904,12 +887,12 @@
                  (in_n i64 (if (!= pad 0) (call-leaf vd_padded nt nh nw cin) (call-leaf vd_plain nt nh nw cin)))
                  (ho i64 (shl nh osh)) (wo i64 (shl nw osh))
                  (out_n i64 (call-leaf vd_plain tout ho wo cout)))
-            (if (or (= in_n 0) (= out_n 0) (!= (bit-and cb 31) 0) (!= (call-leaf vd_urem cin cb) 0)) (return -2))
+            (if (or (= in_n 0) (= out_n 0) (!= (bit-and cb 31) 0) (!= (call-leaf ml_urem cin cb) 0)) (return -2))
             (let ((rn i64 out_n))
               (if (!= rft 0)
                 (progn
                   (if (or (!= (bit-and ho 1) 0) (!= (bit-and wo 1) 0) (= rcin 0) (!= (bit-and rcin 7) 0)
-                          (!= (call-leaf vd_urem (* (* cout rft) 4) rcin) 0)
+                          (!= (call-leaf ml_urem (* (* cout rft) 4) rcin) 0)
                           (and (= rft 2) (= (bit-and tout 1) 0)))
                     (return -2))
                   (set! rn (call-leaf vd_plain (if (= rft 2) (shr (+ tout 1) 1) tout) (shr ho 1) (shr wo 1) rcin))))
@@ -990,7 +973,7 @@
              (cout i64 (field-get VdReqHdr d4 req 0)) (ft i64 (field-get VdReqHdr d5 req 0)))
         (if (or (< tin 1) (> tin 32768) (< nh 1) (> nh 32768) (< nw 1) (> nw 32768)
                 (< cin 1) (> cin 32768) (< cout 1) (> cout 32768) (!= (bit-and cout 7) 0)
-                (< ft 1) (> ft 2) (!= (call-leaf vd_urem (* (* cout ft) 4) cin) 0))
+                (< ft 1) (> ft 2) (!= (call-leaf ml_urem (* (* cout ft) 4) cin) 0))
           (return -1))
         (let* ((tout i64 (if (= ft 2) (+ 1 (shl (- tin 1) 1)) tin))
                (no i64 (call-leaf vd_plain tout (shl nh 1) (shl nw 1) cout))
@@ -1030,7 +1013,7 @@
                   (= (call-leaf vd_chk_ptr req 1 18 no) 0)
                   (= (call-leaf vd_chk_ptr req 2 1 no) 0))
             (return -2))
-          (return (call-leaf vd_set_launch out 14 (call-leaf vd_blocks (call-leaf vd_udiv no 3) 256) 1 256)))))
+          (return (call-leaf vd_set_launch out 14 (call-leaf vd_blocks (call-leaf ml_udiv64 no 3) 256) 1 256)))))
 
     ;; Verbs 17 (VD_WREORDER, ph=0) and 25 (VD_WPHASE, ph=1); p0=src, p1=dst.
     (def- vd_plan_weights ((req (slice u8)) (out (slice u8 mut)) (ph i64)) -> i64
@@ -1041,7 +1024,7 @@
         (if (or (< cout 1) (> cout 65536) (< cin 1) (> cin 65536) (< taps 1) (> taps 27)
                 (< cpad cin) (> cpad 65536) (< cb 0) (> cb 65536))
           (return -1))
-        (if (and (= ph 0) (!= cb 0) (or (!= (bit-and cb 31) 0) (!= (call-leaf vd_urem cpad cb) 0))) (return -1))
+        (if (and (= ph 0) (!= cb 0) (or (!= (bit-and cb 31) 0) (!= (call-leaf ml_urem cpad cb) 0))) (return -1))
         (let ((ns i64 (* (* cout cin) taps))
               (nd i64 (* (* cout cpad) (if (!= ph 0) 16 taps))))
           (if (or (= (call-leaf vd_chk_ptr req 0 16 ns) 0)
@@ -1097,7 +1080,7 @@
           (if (or (< f 1) (> f 4096) (< h 1) (> h 4096) (< w 1) (> w 4096) (< fps 1) (> fps 100) (!= cap 0)
                   (= (call-leaf vd_chk_ptr req 0 18 (* (* (* f h) w) 3)) 0))
             (return -1))
-          (let ((del i64 (call-leaf vd_udiv (+ 100 (shr fps 1)) fps)))
+          (let ((del i64 (call-leaf ml_udiv64 (+ 100 (shr fps 1)) fps)))
             (field-put! VdPlanOut aux0 out 0 (if (!= del 0) del 1))
             (return 0))))
       (if (= v 24)
@@ -1105,12 +1088,12 @@
                (w i64 (field-get VdReqHdr d2 req 0)) (cnt i64 (field-get VdReqHdr d3 req 0))
                (sc i64 (field-get VdReqHdr d4 req 0)) (cap i64 (field-get VdReqHdr d5 req 0)))
           (if (or (< f 1) (> f 4096) (< h 1) (> h 4096) (< w 1) (> w 4096) (< cnt 1) (> cnt 16) (> cnt f)
-                  (< sc 1) (> sc 4) (!= (call-leaf vd_urem h sc) 0) (!= (call-leaf vd_urem w sc) 0) (!= cap 0))
+                  (< sc 1) (> sc 4) (!= (call-leaf ml_urem h sc) 0) (!= (call-leaf ml_urem w sc) 0) (!= cap 0))
             (return -1))
           (let ((n i64 (* (* (* f h) w) 3)))
             (if (or (= (call-leaf vd_chk_ptr req 0 18 n) 0) (= (call-leaf vd_chk_ptr req 1 19 n) 0)) (return -2))
             (let* ((rows i64 (if (!= (field-get VdSlot slot_id req 152) 0) 2 1))
-                   (fw i64 (call-leaf vd_udiv w sc)) (fh i64 (call-leaf vd_udiv h sc)))
+                   (fw i64 (call-leaf ml_udiv64 w sc)) (fh i64 (call-leaf ml_udiv64 h sc)))
               (field-put! VdPlanOut aux0 out 0 (+ (* cnt fw) (shl (+ cnt 1) 3)))
               (field-put! VdPlanOut aux1 out 0 (+ (* rows fh) (shl (+ rows 1) 3)))
               (field-put! VdPlanOut aux2 out 0 fw)

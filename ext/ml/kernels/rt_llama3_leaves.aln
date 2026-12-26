@@ -5,6 +5,7 @@
 ;;; Compiled ahead of time to an ELF64 / Mach-O 64 object via ext/ml/kernels/build_fs_leaf_obj.aln
 ;;; with --target x86-64-none / aarch64-none --strict-unpriv --visibility hidden
 ;;; (zero undefined symbols, zero relocations, zero libc, zero dynamic allocation).
+;; @fs-prelude: dims w4t
 
 ;; Returns the Typed Alien-S module forms for ext/ml/rt_cuda_llama3.h.
 (def xa-w4b-llama3-leaves-src ()
@@ -25,24 +26,10 @@
       (bx u32) (aux0 u32) (aux1 u32) (aux2 u32)
       (ws_need u64) (ctas u64) (n_out u64) (pad u64))
 
-    ;; Total trap-free unsigned division for non-negative num and positive den.
-    (def- w4b_l3_udiv ((num i64) (den i64)) -> i64
-      (if (or (<= den 0) (< num 0)) (return 0))
-      (if (< num den) (return 0))
-      (let ((r i64 num) (q i64 0) (sh i64 (- (clz den) (clz num))))
-        (while (>= sh 0)
-          (let ((dv i64 (shl den sh)))
-            (if (>= r dv)
-              (let ()
-                (set! r (- r dv))
-                (set! q (bit-or q (shl 1 sh))))))
-          (set! sh (- sh 1)))
-        (return q)))
-
     ;; Returns num % den for non-negative num and positive den (0 if den <= 0).
     (def- w4b_l3_urem ((num i64) (den i64)) -> i64
       (if (or (<= den 0) (< num 0)) (return 0))
-      (let ((q i64 (call-leaf w4b_l3_udiv num den)))
+      (let ((q i64 (call-leaf ml_dim_div num den)))
         (return (- num (* q den)))))
 
     ;; Wave-balanced default K split for L3_W4_GEMM (N_cta = 128).
@@ -62,7 +49,7 @@
                 (if (and (>= groups 128) (<= ctas 64))
                   (set! sp 12)
                   (let ()
-                    (set! sp (if (and (< ctas w4) (> ctas 0)) (call-leaf w4b_l3_udiv w4 ctas) 1))
+                    (set! sp (if (and (< ctas w4) (> ctas 0)) (call-leaf ml_dim_div w4 ctas) 1))
                     (if (< sp 2) (set! sp 2))))
                 (if (< maxsp 1) (set! maxsp 1))
                 (if (> sp maxsp) (set! sp maxsp))
@@ -75,13 +62,13 @@
             (if (>= groups 48)
               (if (<= ctas 64)
                 (set! sp (if (>= groups 128) (if (<= m 8) 6 10)
-                           (if (> ctas 0) (call-leaf w4b_l3_udiv w4 ctas) 1)))
+                           (if (> ctas 0) (call-leaf ml_dim_div w4 ctas) 1)))
                 (if (<= ctas wave2)
                   (set! sp (if (<= m 8) 8 6))
                   (if (< ctas (* 3 sms)) (set! sp 4) (set! sp 1))))
               (if (< ctas target)
                 (let ()
-                  (set! sp (if (> ctas 0) (call-leaf w4b_l3_udiv (+ target (- ctas 1)) ctas) 1))
+                  (set! sp (if (> ctas 0) (call-leaf ml_dim_div (+ target (- ctas 1)) ctas) 1))
                   (if (and (= groups 16) (= ctas 64)) (set! sp 4)))
                 (let ((rem i64 (if (> wave2 0) (call-leaf w4b_l3_urem ctas wave2) 0)))
                   (set! sp (if (and (>= ctas wave2) (and (> rem 0) (and (< rem (shr sms 1)) (>= groups 16))))
@@ -93,7 +80,7 @@
                 (wave2 i64 (shl sms 1)))
             (if (< ctas target)
               (let ()
-                (set! sp (if (> ctas 0) (call-leaf w4b_l3_udiv (+ target (- ctas 1)) ctas) 1))
+                (set! sp (if (> ctas 0) (call-leaf ml_dim_div (+ target (- ctas 1)) ctas) 1))
                 (if (and (= groups 16) (= ctas 64)) (set! sp 4))
                 (if (and (<= m 32) (and (>= groups 128) (and (<= ctas 64) (< sp 8)))) (set! sp 8))
                 (if (and (<= m 32) (and (>= groups 48) (and (> ctas 64) (and (<= ctas wave2) (< sp 4))))) (set! sp 4)))
@@ -152,10 +139,6 @@
                   (set! im (bit-and im (- im 1))))))))
         (return 1)))
 
-    ;; Computes W4T packed u32 word count: ceil(N/16)*16*(K/8).
-    (def- w4b_l3_w4t_words ((n i64) (k i64)) -> i64
-      (return (* (shl (shr (+ n 15) 4) 4) (shr k 3))))
-
     ;; Plans L3_PLAN (op=1), L3_W4_DEQUANT (op=3), and L3_W4_LINEAR_PTR (op=14).
     (def- w4b_l3_plan_w4_aux ((op i64) (req (slice u8)) (out (slice u8 mut))) -> i64
       (let ((m i64 (field-get W4bL3Req p0 req 0))
@@ -187,7 +170,7 @@
             (if (or (< nn 8) (or (> nn 2147483647) (or (!= (bit-and nn 7) 0)
                     (or (< kk 128) (or (> kk 2147483647) (!= (bit-and kk 127) 0))))))
               (return -1))
-            (let ((words i64 (call-leaf w4b_l3_w4t_words nn kk)))
+            (let ((words i64 (call-leaf ml_w4t_words nn kk)))
               (if (or (= (field-get W4bL3Slot present req 64) 0)
                       (or (!= (field-get W4bL3Slot dtype req 64) 3)
                           (or (!= (field-get W4bL3Slot numel req 64) words)
@@ -280,7 +263,7 @@
     (def- w4b_l3_gemm_check ((req (slice u8)) (packed i64)) -> i64
       (if (= (call-leaf w4b_l3_fits req 0 8 (* (field-get W4bL3Req p0 req 0) (field-get W4bL3Req p2 req 0))) 0)
         (return -2))
-      (let ((words i64 (call-leaf w4b_l3_w4t_words (field-get W4bL3Req p1 req 0) (field-get W4bL3Req p2 req 0))))
+      (let ((words i64 (call-leaf ml_w4t_words (field-get W4bL3Req p1 req 0) (field-get W4bL3Req p2 req 0))))
         (if (or (= (field-get W4bL3Slot present req 104) 0)
                 (or (!= (field-get W4bL3Slot dtype req 104) 3)
                     (or (!= (field-get W4bL3Slot numel req 104) words)
@@ -387,10 +370,10 @@
                                           (or (< crn p0) (or (!= (call-leaf w4b_l3_urem crn p0) 0)
                                               (u> crn 4294966271)))))))))))
                 (return -2))
-              (let ((half i64 (call-leaf w4b_l3_udiv crn p0)))
+              (let ((half i64 (call-leaf ml_dim_div crn p0)))
                 (if (or (< half 1) (or (< ctn half) (!= (call-leaf w4b_l3_urem ctn half) 0)))
                   (return -2))
-                (let ((p_cnt i64 (call-leaf w4b_l3_udiv ctn half)))
+                (let ((p_cnt i64 (call-leaf ml_dim_div ctn half)))
                   (if (> p_cnt 2147483647) (set! p_cnt 2147483647))
                   (if (or (= (call-leaf w4b_l3_fits req 0 2 p0) 0)
                           (or (= (call-leaf w4b_l3_fits req 1 2 (* p0 p1)) 0)
@@ -526,7 +509,7 @@
                                               (or (!= kcn vcn) (or (<= kcn 0)
                                                   (!= (call-leaf w4b_l3_urem kcn blk) 0))))))))))
                 (return -2))
-              (let* ((nblk i64 (call-leaf w4b_l3_udiv kcn blk))
+              (let* ((nblk i64 (call-leaf ml_dim_div kcn blk))
                      (nsl i64 (* nblk p4))
                      (scf16 i64 0))
                 (if (> nsl 2147483647) (return -2))

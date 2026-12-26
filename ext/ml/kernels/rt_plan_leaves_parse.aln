@@ -4,6 +4,7 @@
 ;;;
 ;;; Compiled ahead of time via ext/ml/kernels/build_fs_leaf_obj.aln --visibility hidden
 ;;; with --target x86-64-none / aarch64-none --strict-unpriv --verify-ir (0 UND, 0 relocs).
+;; @fs-prelude: dtype packed
 
 ;; Shared C ABI struct layouts pinned by _Static_assert in ext/ml/rt_plan.h.
 (def xa-w6p-layout-src ()
@@ -65,23 +66,6 @@
         (if (!= (call-leaf w6p_pack8 buf off 8) w0) (return 0))
         (return (if (= (call-leaf w6p_pack8 buf (+ off 8) (- want_len 8)) w1) 1 0))))
 
-    ;; Strict unsigned decimal u64 parser over buf[off..off+k) (off_k packed) matching rt_parse_u64.
-    (def- w6p_parse_u64_sub ((buf (slice u8)) (off_k i64) (out (slice u8 mut)) (out_off i64)) -> i64
-      (let ((n i64 (len buf)) (on i64 (len out))
-            (off i64 (sar off_k 32)) (k i64 (sar (shl off_k 32) 32)))
-        (if (or (< n 0) (< on 8) (< off 0) (<= k 0) (> k n) (> off (- n k))
-                (< out_off 0) (> out_off (- on 8)))
-          (return 0))
-        (let ((v i64 0) (i i64 0) (max_div10 i64 1844674407370955161))
-          (while (< i k)
-            (let ((d i64 (- (at buf (+ off i)) 48)))
-              (if (or (< d 0) (> d 9)) (return 0))
-              (if (or (u> v max_div10) (and (= v max_div10) (> d 5))) (return 0))
-              (set! v (+ (* v 10) d))
-              (set! i (+ i 1))))
-          (put-u64! out out_off v)
-          (return 1))))
-
     ;; Strict signed decimal i64 parser over buf[off..off+k) (off_k packed) matching rt_parse_i64.
     (def- w6p_parse_i64_sub ((buf (slice u8)) (off_k i64) (out (slice u8 mut)) (out_off i64)) -> i64
       (let ((n i64 (len buf)) (on i64 (len out))
@@ -91,7 +75,7 @@
           (return 0))
         (let* ((neg i64 (if (= (at buf off) 45) 1 0))
                (pk i64 (bit-or (shl (+ off neg) 32) (bit-and (- k neg) 4294967295)))
-               (ok i64 (call-leaf w6p_parse_u64_sub buf pk out out_off)))
+               (ok i64 (call-leaf ml_parse_packed_u64 buf pk out out_off)))
           (if (= ok 0) (return 0))
           (let* ((v i64 (load-u64 out out_off))
                  (lim i64 (+ 9223372036854775807 neg)))
@@ -100,14 +84,6 @@
               (put-u64! out out_off (if (u> v 9223372036854775807) -9223372036854775808 (- 0 v)))
               (put-u64! out out_off v))
             (return 1)))))
-
-    ;; Returns element byte size for RtDtype (0..9), or 0 for unknown.
-    (def- w6p_dtype_size ((dt i64)) -> i64
-      (if (or (= dt 0) (= dt 2) (= dt 3)) (return 4))
-      (if (or (= dt 1) (= dt 4) (= dt 5)) (return 8))
-      (if (or (= dt 7) (= dt 8)) (return 2))
-      (if (or (= dt 6) (= dt 9)) (return 1))
-      (return 0))
 
     ;; Parses RtDtype ASCII name over buf[off..off+k), returning 0..9 or -1 on error.
     (def- w6p_parse_dtype_sub ((buf (slice u8)) (off i64) (k i64)) -> i64
@@ -168,7 +144,7 @@
                 (sub_pk i64 (bit-or (shl (+ off 2) 32) (bit-and (- k 2) 4294967295))))
             (if (= tag 114)
               (progn
-                (if (= (call-leaf w6p_parse_u64_sub buf sub_pk io 40) 0) (return 0))
+                (if (= (call-leaf ml_parse_packed_u64 buf sub_pk io 40) 0) (return 0))
                 (let ((r i64 (load-u64 io 40)))
                   (if (u>= r cur_op) (return 0))
                   (field-put! W6pRefCoreIo kind io 0 1)
@@ -181,7 +157,7 @@
                   (return 1))))
             (if (= tag 112)
               (progn
-                (if (= (call-leaf w6p_parse_u64_sub buf sub_pk io 40) 0) (return 0))
+                (if (= (call-leaf ml_parse_packed_u64 buf sub_pk io 40) 0) (return 0))
                 (let ((p i64 (load-u64 io 40)))
                   (if (u>= p n_inputs) (return 0))
                   (field-put! W6pRefCoreIo kind io 0 2)
@@ -190,7 +166,7 @@
                   (return 1))))
             (if (= tag 104)
               (progn
-                (if (= (call-leaf w6p_parse_u64_sub buf sub_pk io 40) 0) (return 0))
+                (if (= (call-leaf ml_parse_packed_u64 buf sub_pk io 40) 0) (return 0))
                 (field-put! W6pRefCoreIo kind io 0 3)
                 (field-put! W6pRefCoreIo idx io 0 0)
                 (return 1)))
@@ -313,7 +289,7 @@
             (if (or (!= nt0 2)
                     (= (call-leaf w6p_eq_w raw (field-get W6pSpan off work 2048)
                                   (field-get W6pSpan slen work 2048) 6 91621673684553) 0)
-                    (= (call-leaf w6p_parse_u64_sub raw
+                    (= (call-leaf ml_parse_packed_u64 raw
                                   (bit-or (shl (field-get W6pSpan off work 2056) 32)
                                           (field-get W6pSpan slen work 2056))
                                   hdr_out 0) 0)
@@ -323,7 +299,7 @@
             (if (or (< nt1 2)
                     (= (call-leaf w6p_eq_w raw (field-get W6pSpan off work 2048)
                                   (field-get W6pSpan slen work 2048) 7 23455148463641935) 0)
-                    (= (call-leaf w6p_parse_u64_sub raw
+                    (= (call-leaf ml_parse_packed_u64 raw
                                   (bit-or (shl (field-get W6pSpan off work 2056) 32)
                                           (field-get W6pSpan slen work 2056))
                                   hdr_out 8) 0))
@@ -338,7 +314,7 @@
                   (let* ((so i64 (+ 2048 (shl (+ oi 2) 3)))
                          (tpk i64 (bit-or (shl (field-get W6pSpan off work so) 32)
                                           (field-get W6pSpan slen work so)))
-                         (ok i64 (call-leaf w6p_parse_u64_sub raw tpk hdr_out 16)))
+                         (ok i64 (call-leaf ml_parse_packed_u64 raw tpk hdr_out 16)))
                     (if (= ok 0)
                       (progn (field-put! W6pHdrOut err_code hdr_out 0 7) (return 0)))
                     (let ((rv i64 (load-u64 hdr_out 16)))
@@ -354,7 +330,7 @@
                 (if (or (!= nt2 2)
                         (= (call-leaf w6p_eq_w raw (field-get W6pSpan off work 2048)
                                       (field-get W6pSpan slen work 2048) 4 1397772110) 0)
-                        (= (call-leaf w6p_parse_u64_sub raw
+                        (= (call-leaf ml_parse_packed_u64 raw
                                       (bit-or (shl (field-get W6pSpan off work 2056) 32)
                                               (field-get W6pSpan slen work 2056))
                                       hdr_out 16) 0))
@@ -444,7 +420,7 @@
       (let ((off i64 (sar off_k 32)) (k i64 (sar (shl off_k 32) 32)))
         (if (or (<= k 5) (= (call-leaf w6p_eq_w buf off 5 5 263828368755) 0)) (return 0))
         (let ((spk i64 (bit-or (shl (+ off 5) 32) (bit-and (- k 5) 4294967295))))
-          (if (= (call-leaf w6p_parse_u64_sub buf spk out out_off) 0) (return 0))
+          (if (= (call-leaf ml_parse_packed_u64 buf spk out out_off) 0) (return 0))
           (return (if (u<= (load-u64 out out_off) 4294967295) 1 0)))))
 
     ;; Maps plan verb ASCII token buf[off..off+k) to canonical id (1..57), or 0 if unknown.
@@ -590,8 +566,8 @@
                   (if (= code 0)
                     (let ((f2pk i64 (bit-or (shl (load-u32 io 1640) 32) (load-u32 io 1644))))
                       (if (or (!= nf 3)
-                              (= (call-leaf w6p_parse_u64_sub line f1pk io 1656) 0)
-                              (= (call-leaf w6p_parse_u64_sub line f2pk io 1664) 0))
+                              (= (call-leaf ml_parse_packed_u64 line f1pk io 1656) 0)
+                              (= (call-leaf ml_parse_packed_u64 line f2pk io 1664) 0))
                         (return -1))
                       (let ((a i64 (load-u64 io 1656)) (lay i64 (load-u64 io 1664)))
                         (if (or (u>= a n_inputs) (u> lay 3)) (return -1))
@@ -609,7 +585,7 @@
                         (set! n_lits (+ n_lits 1)))
                       (if (= code 2)
                         (progn
-                          (if (or (!= nf 2) (= (call-leaf w6p_parse_u64_sub line f1pk io 1656) 0)) (return -1))
+                          (if (or (!= nf 2) (= (call-leaf ml_parse_packed_u64 line f1pk io 1656) 0)) (return -1))
                           (let ((a i64 (load-u64 io 1656)) (sums i64 (+ (load-u64 io 1672) 1)))
                             (if (or (u>= a i) (> sums 2)) (return -1))
                             (let ((aoff i64 (+ 88 (shl a 5))))
@@ -641,8 +617,8 @@
                                (lso i64 (+ 1624 (shl (- nf 1) 3)))
                                (lpk i64 (bit-or (shl (load-u32 io lso) 32) (load-u32 io (+ lso 4)))))
                           (if (or (!= nf wnf)
-                                  (= (call-leaf w6p_parse_u64_sub line f1pk io 1656) 0)
-                                  (= (call-leaf w6p_parse_u64_sub line lpk io 1664) 0))
+                                  (= (call-leaf ml_parse_packed_u64 line f1pk io 1656) 0)
+                                  (= (call-leaf ml_parse_packed_u64 line lpk io 1664) 0))
                             (return -1))
                           (let ((a i64 (load-u64 io 1656)) (lay i64 (load-u64 io 1664)))
                             (if (or (u>= a i) (u> lay 3)) (return -1))
@@ -652,7 +628,7 @@
                                    (wide i64 (field-get W6pCfInsn wide io aoff)) (b i64 0))
                               (if (!= bin 0)
                                 (let ((f2pk i64 (bit-or (shl (load-u32 io 1640) 32) (load-u32 io 1644))))
-                                  (if (= (call-leaf w6p_parse_u64_sub line f2pk io 1656) 0) (return -1))
+                                  (if (= (call-leaf ml_parse_packed_u64 line f2pk io 1656) 0) (return -1))
                                   (set! b (load-u64 io 1656))
                                   (if (u>= b i) (return -1))
                                   (let ((boff i64 (+ 88 (shl b 5))))
@@ -794,7 +770,7 @@
                                   (field-get W6pSpan slen io 184)))
                 (s8pk i64 (bit-or (shl (field-get W6pSpan off io 192) 32)
                                   (field-get W6pSpan slen io 192))))
-            (if (or (= (call-leaf w6p_parse_u64_sub line s7pk io 72) 0)
+            (if (or (= (call-leaf ml_parse_packed_u64 line s7pk io 72) 0)
                     (= (call-leaf w6p_parse_i64_sub line s8pk io 64) 0))
               (return -2)))
           (let ((k i64 (load-u64 io 64)) (flags64 i64 (load-u64 io 72)))
@@ -916,7 +892,7 @@
             (if (and (!= ntoks 3) (!= ntoks 4)) (return -1))
             (let* ((dt i64 (call-leaf w6p_parse_dtype_sub line (field-get W6pSpan off io 648)
                                       (field-get W6pSpan slen io 648)))
-                   (es i64 (call-leaf w6p_dtype_size dt)))
+                   (es i64 (call-leaf ml_rt_dtype_size dt)))
               (if (or (< dt 0) (= es 0) (= (call-leaf w6p_op_i64 line io 2 0) 0)) (return -1))
               (let ((num i64 (load-u64 io 216)))
                 (if (or (< num 0) (!= (umulh num es) 0) (u> (* num es) 68719476736)) (return -1))
@@ -1033,7 +1009,7 @@
                 (let ((b i64 (load-u64 io 216)) (m i64 (load-u64 io 224))
                       (n i64 (load-u64 io 232)) (k i64 (load-u64 io 240))
                       (ta i64 (load-u64 io 248)) (tb i64 (load-u64 io 256))
-                      (es i64 (call-leaf w6p_dtype_size dt)))
+                      (es i64 (call-leaf ml_rt_dtype_size dt)))
                   (if (or (and (!= dt 0) (!= dt 8) (!= dt 7))
                           (< b 0) (< m 0) (< n 0) (< k 0)
                           (> b 2147483647) (> m 2147483647) (> n 2147483647) (> k 2147483647)
@@ -1161,7 +1137,7 @@
               (let ((s17pk i64 (bit-or (shl (field-get W6pSpan off io 776) 32)
                                        (field-get W6pSpan slen io 776))))
                 (if (or (= (call-leaf w6p_op_i64 line io 16 5) 0)
-                        (= (call-leaf w6p_parse_u64_sub line s17pk io 264) 0))
+                        (= (call-leaf ml_parse_packed_u64 line s17pk io 264) 0))
                   (return -1))
                 (let ((d5 i64 (load-u64 io 256))) (if (and (!= d5 0) (!= d5 1)) (return -1)))
                 (let* ((s18o i64 (field-get W6pSpan off io 784))
@@ -1176,7 +1152,7 @@
                       (put-u32! io 76 67346)
                       (if (= (call-leaf w6p_op_refs line lu io) 0) (return -1))
                       (put-u64! io 272 0))
-                    (if (= (call-leaf w6p_parse_u64_sub line (bit-or (shl s18o 32) s18l) io 272) 0)
+                    (if (= (call-leaf ml_parse_packed_u64 line (bit-or (shl s18o 32) s18l) io 272) 0)
                       (return -1))))))
             (if (or (= (call-leaf w6p_op_add_fs io 11 1 1) 0)
                     (= (call-leaf w6p_op_add_fs io 12 2 1) 0)

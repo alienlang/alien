@@ -5,6 +5,7 @@
 ;;; FNV-1a open-addressing writer hash index ops, JSON header sizing/validation/serialization (with 8B LE length prefix
 ;;; and 8B space padding), and SAFETENSORS_LIST / SAFETENSORS_INFO reply formatters.
 ;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--strict-unpriv --verify-ir --visibility hidden).
+;; @fs-prelude: st-width
 
 ;; Shared flat struct layouts (pinned with _Static_assert in ext/ml/rt_safetensors.h).
 (def xa-st-layout-src ()
@@ -120,14 +121,6 @@
       (if (= di 14) (return 1))
       (return -1))
 
-    ;; Maps safetensors dtype index (0..14) to byte width (1, 2, 4, 8), or 0.
-    (def- st_dtype_size ((di i64)) -> i64
-      (if (and (>= di 0) (<= di 4)) (return 1))
-      (if (and (>= di 5) (<= di 8)) (return 2))
-      (if (and (>= di 9) (<= di 11)) (return 4))
-      (if (and (>= di 12) (<= di 14)) (return 8))
-      (return 0))
-
     ;; Maps RtDtype to float kernel code (f32=0, bf16=1, f16=2), or -1.
     (def st_as_float_code ((dt i64)) -> i64
       (if (= dt 0) (return 0))
@@ -214,7 +207,7 @@
             (set! span (+ span cb))
             (if (u> span mrem) (return -2))))
         (if (= drb 0) (return -3))
-        (let ((mr i64 (call-leaf w3_udiv64 33554432 drb)))
+        (let ((mr i64 (call-leaf ml_udiv64 33554432 drb)))
           (if (= mr 0) (return -3))
           (return mr))))
 
@@ -322,7 +315,7 @@
               (if (or (u> nr 2147483647) (u> (+ N nr) 2147483647))
                 (progn (field-put! StQuantW4Plan err_code out 0 5) (return -5)))
               (set! N (+ N nr))
-              (let ((bytes i64 (* (* nr nc) (call-leaf st_dtype_size dt))))
+              (let ((bytes i64 (* (* nr nc) (call-leaf ml_st_width dt))))
                 (if (u> bytes max_b) (set! max_b bytes))))
             (set! i (+ i 1)))
           (if (or (= K 0) (!= (bit-and K (- grp 1)) 0) (u> N 2147483647) (u> K 2147483647))
@@ -402,7 +395,7 @@
                     (= (bit-and sf 256) 0) (!= (bit-and sf 255) 0) (!= snum nsc)
                     (!= (call-leaf st_as_slots_overlap cid cp cnb sid sp snb) 0))
               (progn (field-put! StQuantSlicePlan err_code out 0 5) (return -5)))
-            (let ((es i64 (call-leaf st_dtype_size tdt)))
+            (let ((es i64 (call-leaf ml_st_width tdt)))
               (if (or (= es 0) (!= (umulh nc es) 0) (!= (umulh ts1 es) 0))
                 (progn (field-put! StQuantSlicePlan err_code out 0 3) (return -3)))
               (let ((drb i64 (* nc es)) (srb i64 (* ts1 es)))
@@ -411,7 +404,7 @@
                 (let ((tot i64 (* nr drb)) (rcap i64 16777216))
                   (if (u< rcap drb) (set! rcap drb))
                   (if (u> rcap tot) (set! rcap tot))
-                  (let ((cr i64 (call-leaf w3_udiv64 rcap drb)))
+                  (let ((cr i64 (call-leaf ml_udiv64 rcap drb)))
                     (if (< cr 1) (set! cr 1))
                     (if (u> cr nr) (set! cr nr))
                     (field-put! StQuantSlicePlan es out 0 es)
@@ -442,9 +435,9 @@
         (if (or (!= trk 2) (< rt 0) (!= rt ddt) (= (bit-and df 1) 0))
           (progn (field-put! StLoadSlicePlan err_code out 0 2) (return -2)))
         (if (or (= nr 0) (= nc 0) (u> r0 ts0) (u> nr (- ts0 r0)) (u> c0 ts1) (u> nc (- ts1 c0))
-                (u> nr (call-leaf w3_udiv64 dnum nc)))
+                (u> nr (call-leaf ml_udiv64 dnum nc)))
           (progn (field-put! StLoadSlicePlan err_code out 0 3) (return -3)))
-        (let ((es i64 (call-leaf st_dtype_size tdt)))
+        (let ((es i64 (call-leaf ml_st_width tdt)))
           (if (or (= es 0) (!= (umulh ts1 es) 0) (!= (umulh nc es) 0))
             (progn (field-put! StLoadSlicePlan err_code out 0 3) (return -3)))
           (field-put! StLoadSlicePlan es out 0 es)
@@ -558,7 +551,7 @@
       (let ((ilen i64 (len idx)) (elen i64 (len ents)) (plen i64 (len pool)))
         (if (or (< ilen 20) (< elen 0) (< plen 0)) (return 0))
         (let* ((hcap i64 (shr (- ilen 16) 2))
-               (nt i64 (call-leaf w3_udiv64 elen 88))
+               (nt i64 (call-leaf ml_udiv64 elen 88))
                (mask i64 (- hcap 1))
                (koff i64 (load-u64 idx (- ilen 16)))
                (klen i64 (load-u64 idx (- ilen 8))))
@@ -585,7 +578,7 @@
     ;; Rehashes entries[0..n) into zeroed hash index idx[0..hcap*4) (bounded by hcap). Returns 0 ok, -1 invalid.
     (def st_as_writer_rehash ((idx (slice u8 mut)) (ents (slice u8)) (pool (slice u8))) -> i64
       (if (or (< (len idx) 4) (< (len ents) 0) (< (len pool) 0)) (return -1))
-      (let ((hcap i64 (shr (len idx) 2)) (nt i64 (call-leaf w3_udiv64 (len ents) 88)) (plen i64 (len pool)))
+      (let ((hcap i64 (shr (len idx) 2)) (nt i64 (call-leaf ml_udiv64 (len ents) 88)) (plen i64 (len pool)))
         (if (or (= hcap 0) (!= (bit-and hcap (- hcap 1)) 0) (>= nt hcap)) (return -1))
         (let ((z i64 0))
           (while (< z hcap) (put-u32! idx (shl z 2) 0) (set! z (+ z 1))))
@@ -608,7 +601,7 @@
     (def st_as_writer_put ((idx (slice u8 mut)) (ents (slice u8)) (pool (slice u8))) -> i64
       (if (or (< (len idx) 4) (< (len ents) 88) (< (len pool) 0)) (return -1))
       (let* ((hcap i64 (shr (len idx) 2))
-             (nt i64 (call-leaf w3_udiv64 (len ents) 88))
+             (nt i64 (call-leaf ml_udiv64 (len ents) 88))
              (plen i64 (len pool)))
         (if (or (= hcap 0) (= nt 0) (!= (bit-and hcap (- hcap 1)) 0)) (return -1))
         (let* ((ei i64 (- nt 1))
@@ -631,10 +624,10 @@
     ;; err_code: 0=ok, 1=stale handle, 2=bad dtype, 3=shape overflow, 4=numel mismatch, 5=header > 100 MiB.
     (def st_as_writer_plan_header ((ents (slice u8 mut)) (pool (slice u8)) (slots_plan (slice u8 mut))) -> i64
       (if (or (< (len ents) 0) (< (len pool) 0) (< (len slots_plan) 48)) (return -9))
-      (let ((nt i64 (call-leaf w3_udiv64 (len ents) 88))
+      (let ((nt i64 (call-leaf ml_udiv64 (len ents) 88))
             (plen i64 (len pool))
             (pl_off i64 (- (len slots_plan) 48)))
-        (if (u> nt (call-leaf w3_udiv64 pl_off 24)) (return -9))
+        (if (u> nt (call-leaf ml_udiv64 pl_off 24)) (return -9))
         (field-put! StWritePlan err_code slots_plan pl_off 0)
         (let ((hlen i64 51) (data_off i64 0) (i i64 0))
           (while (< i nt)
@@ -712,10 +705,10 @@
     ;; slots_pool packs StWriteSlot[n] at [0..n*24) and name_pool at [n*24..end)! Returns 8+header_len or -1.
     (def st_as_writer_emit_header ((ents (slice u8)) (slots_pool (slice u8)) (out (slice u8 mut))) -> i64
       (if (or (< (len ents) 0) (< (len slots_pool) 0) (< (len out) 64)) (return -1))
-      (let* ((nt i64 (call-leaf w3_udiv64 (len ents) 88))
+      (let* ((nt i64 (call-leaf ml_udiv64 (len ents) 88))
              (splen i64 (len slots_pool))
              (ocap i64 (len out)))
-        (if (u> nt (call-leaf w3_udiv64 splen 24)) (return -1))
+        (if (u> nt (call-leaf ml_udiv64 splen 24)) (return -1))
         (let ((pool_base i64 (* nt 24)))
           ;; Write JSON prefix starting at out[8..59)
           (put-u64! out 8 7022349239403356795)

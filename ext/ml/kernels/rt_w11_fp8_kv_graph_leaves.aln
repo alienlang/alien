@@ -8,45 +8,11 @@
 ;;; ext/ml/rt_cuda_kv_xfer.h, and ext/ml/rt_cuda_graph.h (19 hidden w11_fk_* exports).
 ;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--quoted-def auto --strict-unpriv
 ;;; --verify-ir --visibility hidden; strictly integer-only, zero UND, zero relocs).
+;; @fs-prelude: bytes read64 write32 read32
 
 ;; Shared little-endian slice helpers & strict signed decimal integer parser.
 (def xa-w11-fk-util-src ()
   '(
-    ;; Loads little-endian u32 (zero-extended) from immutable slice b at offset off.
-    (def- fk_ld_u32 ((b (slice u8)) (off i64)) -> i64
-      (return (bit-or (at b off)
-                      (bit-or (shl (at b (+ off 1)) 8)
-                              (bit-or (shl (at b (+ off 2)) 16)
-                                      (shl (at b (+ off 3)) 24))))))
-
-    ;; Loads little-endian signed i32 (sign-extended) from immutable slice b at offset off.
-    (def- fk_ld_i32 ((b (slice u8)) (off i64)) -> i64
-      (return (sar (shl (call-leaf fk_ld_u32 b off) 32) 32)))
-
-    ;; Loads little-endian u64 from immutable slice b at offset off.
-    (def- fk_ld_u64 ((b (slice u8)) (off i64)) -> i64
-      (let ((v i64 0) (k i64 0))
-        (while (< k 8)
-          (set! v (bit-or v (shl (at b (+ off k)) (shl k 3))))
-          (set! k (+ k 1)))
-        (return v)))
-
-    ;; Stores little-endian u32 to mutable slice b at offset off.
-    (def- fk_st_u32 ((b (slice u8 mut)) (off i64) (v i64)) -> i64
-      (put-u8! b off (bit-and v 255))
-      (put-u8! b (+ off 1) (bit-and (shr v 8) 255))
-      (put-u8! b (+ off 2) (bit-and (shr v 16) 255))
-      (put-u8! b (+ off 3) (bit-and (shr v 24) 255))
-      (return 0))
-
-    ;; Stores little-endian u64 to mutable slice b at offset off.
-    (def- fk_st_u64 ((b (slice u8 mut)) (off i64) (v i64)) -> i64
-      (let ((k i64 0))
-        (while (< k 8)
-          (put-u8! b (+ off k) (bit-and (shr v (shl k 3)) 255))
-          (set! k (+ k 1)))
-        (return 0)))
-
     ;; Validates signed 32-bit base-10 integer in b[off..off+n) within [lo, hi] (exact rt_xf_int parity:
     ;; optional leading '-', NO '+', arbitrary leading zeros, strict [INT32_MIN, INT32_MAX] range).
     ;; Returns 1 if valid, 0 otherwise.
@@ -97,16 +63,16 @@
         (return 0))
       (let ((best_i i64 first_i) (best_u i64 1900671690) (first_u i64 1900671690) (k i64 0))
         (while (< k n_top)
-          (let ((ci i64 (call-leaf fk_ld_i32 idx_arr (* k 4)))
-                (mu i64 (call-leaf fk_ld_u32 med_bits (* k 4))))
+          (let ((ci i64 (call-leaf ml_ld_i32 idx_arr (* k 4)))
+                (mu i64 (call-leaf ml_ld_u32 med_bits (* k 4))))
             (if (and (>= ci 0) (> mu 0) (< mu 2139095040))
               (progn
                 (if (= ci first_i) (set! first_u mu))
                 (if (< mu best_u) (progn (set! best_u mu) (set! best_i ci))))))
           (set! k (+ k 1)))
-        (call-leaf fk_st_u64 out 0 best_i)
-        (call-leaf fk_st_u64 out 8 best_u)
-        (call-leaf fk_st_u64 out 16 first_u)
+        (call-leaf ml_st_u64 out 0 best_i)
+        (call-leaf ml_st_u64 out 8 best_u)
+        (call-leaf ml_st_u64 out 16 first_u)
         (return 1)))
 
     ;; Maps RtFp8PlanOut.err_id -> packed (code_id | (clamped_eid << 8)).
@@ -131,16 +97,16 @@
         (while (< z 52)
           (put-u8! out z 0)
           (set! z (+ z 1)))
-        (call-leaf fk_st_u32 out 0 64)
-        (call-leaf fk_st_u32 out 4 64)
-        (call-leaf fk_st_u32 out 8 64)
-        (call-leaf fk_st_u32 out 12 a_dt)
-        (call-leaf fk_st_u32 out 16 b_dt)
-        (call-leaf fk_st_u32 out 20 d_dt)
-        (call-leaf fk_st_u32 out 24 d_dt)
-        (call-leaf fk_st_u32 out 28 14)
-        (call-leaf fk_st_u32 out 32 epi)
-        (call-leaf fk_st_u32 out 40 1)
+        (call-leaf ml_st_u32 out 0 64)
+        (call-leaf ml_st_u32 out 4 64)
+        (call-leaf ml_st_u32 out 8 64)
+        (call-leaf ml_st_u32 out 12 a_dt)
+        (call-leaf ml_st_u32 out 16 b_dt)
+        (call-leaf ml_st_u32 out 20 d_dt)
+        (call-leaf ml_st_u32 out 24 d_dt)
+        (call-leaf ml_st_u32 out 28 14)
+        (call-leaf ml_st_u32 out 32 epi)
+        (call-leaf ml_st_u32 out 40 1)
         (put-u8! out 44 1)
         (put-u8! out 45 1)
         (put-u8! out 47 1)
@@ -184,7 +150,7 @@
              (es i64 (if (and (!= async_err 0) (< err_since 0)) now err_since))
              (grace_hit i64 (if (and (<= es 9223372036854774807) (>= now (+ es 1000))) 1 0))
              (ae_fire i64 (if (and (!= async_err 0) (or (= grace_hit 1) (= expired 1))) 1 0)))
-        (call-leaf fk_st_u64 out 0 es)
+        (call-leaf ml_st_u64 out 0 es)
         (if (= ae_fire 1) (return 1))
         (return (if (= expired 1) 2 0))))
 
@@ -202,10 +168,10 @@
       (let ((v0 i64 0) (v1 i64 0) (v2 i64 0) (v3 i64 0)
             (v4 i64 0) (v5 i64 0) (v6 i64 0) (v7 i64 0) (i i64 0))
         (while (< i n)
-          (let ((off i64 (call-leaf fk_ld_u32 spans (* i 8)))
-                (tl i64 (call-leaf fk_ld_u32 spans (+ (* i 8) 4)))
-                (lo i64 (call-leaf fk_ld_u64 bounds (* i 16)))
-                (hi i64 (call-leaf fk_ld_u64 bounds (+ (* i 16) 8))))
+          (let ((off i64 (call-leaf ml_ld_u32 spans (* i 8)))
+                (tl i64 (call-leaf ml_ld_u32 spans (+ (* i 8) 4)))
+                (lo i64 (call-leaf ml_ld_u64 bounds (* i 16)))
+                (hi i64 (call-leaf ml_ld_u64 bounds (+ (* i 16) 8))))
             (if (= (call-leaf fk_scan_i32_bound tbuf off tl lo hi) 0) (return 0))
             (let ((tmp i64 (call-leaf fk_val_i32 tbuf off tl)))
               (if (= i 0) (set! v0 tmp)
@@ -216,14 +182,14 @@
                         (if (= i 5) (set! v5 tmp)
                           (if (= i 6) (set! v6 tmp) (set! v7 tmp))))))))))
           (set! i (+ i 1)))
-        (if (> n 0) (call-leaf fk_st_u32 out_i32 0 v0))
-        (if (> n 1) (call-leaf fk_st_u32 out_i32 4 v1))
-        (if (> n 2) (call-leaf fk_st_u32 out_i32 8 v2))
-        (if (> n 3) (call-leaf fk_st_u32 out_i32 12 v3))
-        (if (> n 4) (call-leaf fk_st_u32 out_i32 16 v4))
-        (if (> n 5) (call-leaf fk_st_u32 out_i32 20 v5))
-        (if (> n 6) (call-leaf fk_st_u32 out_i32 24 v6))
-        (if (> n 7) (call-leaf fk_st_u32 out_i32 28 v7))
+        (if (> n 0) (call-leaf ml_st_u32 out_i32 0 v0))
+        (if (> n 1) (call-leaf ml_st_u32 out_i32 4 v1))
+        (if (> n 2) (call-leaf ml_st_u32 out_i32 8 v2))
+        (if (> n 3) (call-leaf ml_st_u32 out_i32 12 v3))
+        (if (> n 4) (call-leaf ml_st_u32 out_i32 16 v4))
+        (if (> n 5) (call-leaf ml_st_u32 out_i32 20 v5))
+        (if (> n 6) (call-leaf ml_st_u32 out_i32 24 v6))
+        (if (> n 7) (call-leaf ml_st_u32 out_i32 28 v7))
         (return 1)))))
 
 ;; CUDA Graph begin/end/run/pin-budget/ws-fallback validation gates for ext/ml/rt_cuda_graph.h.

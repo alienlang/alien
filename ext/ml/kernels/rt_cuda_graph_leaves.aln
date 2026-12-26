@@ -6,6 +6,7 @@
 ;;;   - Replay embedding-history overflow check, COPY_INTO / CGRAPH_FREE / aux-stream / end-capture validators
 ;;;
 ;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln --strict-unpriv --visibility hidden.
+;; @fs-prelude: dims
 
 ;; Shared C ABI struct layouts pinned by _Static_assert in ext/ml/rt_cuda_graph.h.
 (def xa-cg-layout-src ()
@@ -25,18 +26,6 @@
 ;; Core math, capacity growth, upload policy, and monotonic slot/id helpers.
 (def xa-cg-core-src ()
   '(
-    ;; Total trap-free unsigned division for positive den and non-negative num.
-    (def- w4a_cg_udiv ((num i64) (den i64)) -> i64
-      (if (or (<= den 0) (< num 0)) (return 0))
-      (if (< num den) (return 0))
-      (let ((r i64 num) (q i64 0) (sh i64 (- (clz den) (clz num))))
-        (while (>= sh 0)
-          (let ((dv i64 (shl den sh)))
-            (if (>= r dv)
-              (let () (set! r (- r dv)) (set! q (bit-or q (shl 1 sh))))))
-          (set! sh (- sh 1)))
-        (return q)))
-
     ;; Returns 1 iff nbytes can be captured by memset nodes (0, 4B-aligned <= 1024, or <= 256).
     (def w4a_cg_upload_capturable ((nbytes i64)) -> i64
       (if (= nbytes 0) (return 1))
@@ -88,7 +77,7 @@
     ;; Maps monotonic graph id to slot index in [1, 257] (= id % 258), or 0 if invalid.
     (def w4a_cg_id_to_slot ((id i64)) -> i64
       (if (<= id 0) (return 0))
-      (let* ((q i64 (call-leaf w4a_cg_udiv id 258))
+      (let* ((q i64 (call-leaf ml_dim_div id 258))
              (slot i64 (- id (* q 258))))
         (if (or (<= slot 0) (>= slot 258)) (return 0))
         (return slot)))
@@ -101,7 +90,7 @@
         (while (and (< slot 258) (!= (at in_use slot) 0))
           (set! slot (+ slot 1)))
         (if (>= slot 258) (return -1))
-        (let ((max_ser i64 (call-leaf w4a_cg_udiv (- 2147483647 slot) 258)))
+        (let ((max_ser i64 (call-leaf ml_dim_div (- 2147483647 slot) 258)))
           (if (> serial max_ser) (return -1))
           (let ((id i64 (+ (* serial 258) slot)))
             (return (bit-or (shl id 16) slot))))))))

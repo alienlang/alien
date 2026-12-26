@@ -8,6 +8,7 @@
 ;;; capture-safe emit step & grid planners.
 ;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--prelude rt_w3_common_leaves.aln
 ;;; --strict-unpriv --verify-ir --visibility hidden).
+;; @fs-prelude: span
 
 ;; Shared flat struct layouts (pinned with _Static_assert in ext/ml/rt_dist_shm_dma.h).
 (def xa-w8c-dma-layout-src ()
@@ -88,18 +89,10 @@
 ;; Private integer parsing, span slicing, and byte-copy helpers.
 (def xa-w8c-dma-priv-src ()
   '(
-    ;; Validates u32 span (off, len) for token index idx in spans; returns 1 valid / 0 OOB.
-    (def- w8c_dma_span_ok ((buf (slice u8)) (spans (slice u8)) (idx i64)) -> i64
-      (if (or (< idx 0) (> idx 1048576) (< (len buf) 0) (< (len spans) (shl (+ idx 1) 3))) (return 0))
-      (let ((off i64 (load-u32 spans (shl idx 3)))
-            (slen i64 (load-u32 spans (+ (shl idx 3) 4))))
-        (if (or (< off 0) (< slen 0) (> off (len buf)) (> slen (- (len buf) off))) (return 0))
-        (return 1)))
-
     ;; Strictly parses signed decimal token at spans[idx] in [lo, hi] (matches rt_parse_i64: no '+'); writes to out[dst_off..dst_off+8).
     (def- w8c_dma_parse_i64_tok ((buf (slice u8)) (spans (slice u8)) (idx i64)
                                  (lo i64) (hi i64) (out (slice u8 mut)) (dst_off i64)) -> i64
-      (if (or (= (call-leaf w8c_dma_span_ok buf spans idx) 0) (< dst_off 0) (< (len out) (+ dst_off 8))) (return 0))
+      (if (or (= (call-leaf ml_span_ok buf spans idx) 0) (< dst_off 0) (< (len out) (+ dst_off 8))) (return 0))
       (let* ((off i64 (load-u32 spans (shl idx 3)))
              (slen i64 (load-u32 spans (+ (shl idx 3) 4)))
              (neg i64 0) (i i64 0))
@@ -122,7 +115,7 @@
     ;; Strictly parses unsigned 64-bit decimal token at spans[idx]; writes u64 to out[dst_off..dst_off+8).
     (def- w8c_dma_parse_u64_tok ((buf (slice u8)) (spans (slice u8)) (idx i64)
                                  (out (slice u8 mut)) (dst_off i64)) -> i64
-      (if (or (= (call-leaf w8c_dma_span_ok buf spans idx) 0) (< dst_off 0) (< (len out) (+ dst_off 8))) (return 0))
+      (if (or (= (call-leaf ml_span_ok buf spans idx) 0) (< dst_off 0) (< (len out) (+ dst_off 8))) (return 0))
       (let ((off i64 (load-u32 spans (shl idx 3)))
             (slen i64 (load-u32 spans (+ (shl idx 3) 4)))
             (i i64 0) (v i64 0))
@@ -233,7 +226,7 @@
                     (= (call-leaf w8c_dma_parse_i64_tok buf spans 4 imin imax out 32) 0)
                     (= (call-leaf w8c_dma_parse_i64_tok buf spans 5 imin imax out 40) 0))
               (return -3))
-            (if (!= (call-leaf w8c_dma_span_ok buf spans 3) 0)
+            (if (!= (call-leaf ml_span_ok buf spans 3) 0)
               (let ((oo i64 (load-u32 spans 24)) (ol i64 (load-u32 spans 28)))
                 (if (and (= ol 3) (= (at buf oo) 115) (= (at buf (+ oo 1)) 117) (= (at buf (+ oo 2)) 109))
                   (field-put! W8cDmaCmd a7 out 0 1)
@@ -353,7 +346,7 @@
           (if (or (< boff 0) (< bytes 0) (u> bytes (- 9223372036854775807 chsz))) (return -1))
           (let* ((min_b i64 (if (!= is_ar 0) 262144 1))
                  (udma i64 (if (and (>= w 2) (<= w 8) (u>= bytes min_b) (= (bit-and bytes 15) 0)) 1 0))
-                 (nch i64 (if (= bytes 0) 0 (call-leaf w3_udiv64 (+ bytes (- chsz 1)) chsz))))
+                 (nch i64 (if (= bytes 0) 0 (call-leaf ml_udiv64 (+ bytes (- chsz 1)) chsz))))
             (field-put! W8cDmaRsPlan nch out 0 nch)
             (field-put! W8cDmaRsPlan bytes out 0 bytes)
             (field-put! W8cDmaRsPlan byte_off out 0 boff)
@@ -571,13 +564,13 @@
                               (extra_ok i64) (out (slice u8 mut))) -> i64
       (if (or (< (len buf) 0) (< (len spans) 24) (< (len pci) 32) (< (len out) (sizeof W8cDmaCapPciOut))) (return 0))
       (let ((cap_off i64 0) (shwq i64 0) (force i64 0))
-        (if (!= (call-leaf w8c_dma_span_ok buf spans 0) 0)
+        (if (!= (call-leaf ml_span_ok buf spans 0) 0)
           (let ((o i64 (load-u32 spans 0)) (l i64 (load-u32 spans 4)))
             (if (and (= l 1) (= (at buf o) 48)) (set! cap_off 1))))
-        (if (!= (call-leaf w8c_dma_span_ok buf spans 1) 0)
+        (if (!= (call-leaf ml_span_ok buf spans 1) 0)
           (let ((o i64 (load-u32 spans 8)) (l i64 (load-u32 spans 12)))
             (if (> l 0) (set! shwq (call-leaf w8c_dma_parse_atoi_le1 buf o l)))))
-        (if (!= (call-leaf w8c_dma_span_ok buf spans 2) 0)
+        (if (!= (call-leaf ml_span_ok buf spans 2) 0)
           (let ((o i64 (load-u32 spans 16)) (l i64 (load-u32 spans 20)))
             (if (and (= l 1) (= (at buf o) 49)) (set! force 1))))
         (let* ((dom i64 (load-u64 pci 0)) (bus i64 (load-u64 pci 8))

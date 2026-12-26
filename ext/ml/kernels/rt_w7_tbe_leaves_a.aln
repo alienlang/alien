@@ -6,6 +6,7 @@
 ;;; range partitioning, f32 finiteness scanning, quant-mode parsing, Philox-4x32-10 PRNG,
 ;;; step-key derivation, and exact bit-level BF16/FP16 stochastic rounding + batch row packers.
 ;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--strict-unpriv --verify-ir --visibility hidden).
+;; @fs-prelude: mul
 
 ;; Shared flat struct layouts (pinned with _Static_assert in ext/ml/rt_tbe_ops.h).
 (def xa-w7ta-layout-src ()
@@ -44,14 +45,6 @@
 ;; Overflow helpers, prefetch env parser, thread chooser, range partitioner, finite check, and quant mode parser.
 (def xa-w7ta-util-src ()
   '(
-    ;; Checked signed non-negative multiplication: returns a * b or -1 on negative/overflow.
-    (def- w7ta_mul_pos ((a i64) (b i64)) -> i64
-      (if (or (< a 0) (< b 0)) (return -1))
-      (if (!= (umulh a b) 0) (return -1))
-      (let ((p i64 (* a b)))
-        (if (< p 0) (return -1))
-        (return p)))
-
     ;; Checked unsigned power-of-two capacity growth starting from init_cap; returns >= need or 0 on overflow.
     (def- w7ta_grow_cap ((cur i64) (need i64) (init_cap i64)) -> i64
       (if (u>= cur need) (return cur))
@@ -172,7 +165,7 @@
       (if (or (<= pool_max_threads 0) (< t_cap_off 0) (< sizeof_sc 0)
               (< (len sc) 8) (slice-null? sc))
         (return -1))
-      (let ((thr_bytes i64 (call-leaf w7ta_mul_pos pool_max_threads (sizeof W7TbeThreadArena))))
+      (let ((thr_bytes i64 (call-leaf ml_mul pool_max_threads (sizeof W7TbeThreadArena))))
         (if (or (< thr_bytes 0) (< (len sc) thr_bytes) (> t_cap_off (- (len sc) 8))) (return -1))
         (let* ((t_cap i64 (load-u64 sc t_cap_off))
                (total i64 (+ sizeof_sc (* t_cap 36)))
@@ -428,7 +421,7 @@
         (if (and (!= psw_p 0) (or (!= psw_dt 0) (< psw_n idx_len))) (return 4))
         (if (or (< nb 0) (< ntbl 0) (= ntbl 9223372036854775807)) (return 5))
         (let ((t1 i64 (+ ntbl 1))
-              (tb i64 (call-leaf w7ta_mul_pos ntbl nb)))
+              (tb i64 (call-leaf ml_mul ntbl nb)))
           (if (or (< tb 0) (= tb 9223372036854775807)) (return 5))
           (let ((tb1 i64 (+ tb 1)))
             (if (< ro_n t1) (return 6))
@@ -465,11 +458,11 @@
               (and (!= w_dt 0) (!= w_dt 8) (!= w_dt 7))
               (< dim 0) (and (!= mode 0) (!= mode 1)))
         (return 2))
-      (let* ((w_need i64 (call-leaf w7ta_mul_pos total_rows dim))
-             (tb i64 (call-leaf w7ta_mul_pos nb ntbl))
-             (out_n i64 (if (>= tb 0) (call-leaf w7ta_mul_pos tb dim) -1)))
+      (let* ((w_need i64 (call-leaf ml_mul total_rows dim))
+             (tb i64 (call-leaf ml_mul nb ntbl))
+             (out_n i64 (if (>= tb 0) (call-leaf ml_mul tb dim) -1)))
         (if (or (< w_need 0) (< w_numel w_need) (< tb 0) (< out_n 0)) (return 3))
-        (let* ((nnz_d i64 (call-leaf w7ta_mul_pos active_nnz dim))
+        (let* ((nnz_d i64 (call-leaf ml_mul active_nnz dim))
                (work i64 (if (and (>= nnz_d 0) (> nnz_d out_n)) nnz_d out_n)))
           (field-put! W7TbeFwdPlan w_needed out 0 w_need)
           (field-put! W7TbeFwdPlan tb out 0 tb)
@@ -487,9 +480,9 @@
         (return 2))
       (let* ((q_stride i64 (if (= bits 4) (+ (shr dim 1) (bit-and dim 1)) dim))
              (nparams i64 (if (= bits 9) 1 2))
-             (w_need i64 (call-leaf w7ta_mul_pos rows dim))
-             (q_num i64 (call-leaf w7ta_mul_pos rows q_stride))
-             (p_num i64 (call-leaf w7ta_mul_pos rows nparams)))
+             (w_need i64 (call-leaf ml_mul rows dim))
+             (q_num i64 (call-leaf ml_mul rows q_stride))
+             (p_num i64 (call-leaf ml_mul rows nparams)))
         (if (or (< w_need 0) (< w_numel w_need) (< q_num 0) (< p_num 0)) (return 3))
         (field-put! W7TbeQuantPlan q_stride out 0 q_stride)
         (field-put! W7TbeQuantPlan q_or_w_needed out 0 q_num)
@@ -519,13 +512,13 @@
           (return 3)))
       (let* ((q_stride i64 (if (= bits 4) (+ (shr dim 1) (bit-and dim 1)) dim))
              (nparams i64 (if (= bits 9) 1 2))
-             (q_need i64 (call-leaf w7ta_mul_pos total_rows q_stride))
-             (p_need i64 (call-leaf w7ta_mul_pos total_rows nparams))
-             (tb i64 (call-leaf w7ta_mul_pos nb ntbl))
-             (out_n i64 (if (>= tb 0) (call-leaf w7ta_mul_pos tb dim) -1)))
+             (q_need i64 (call-leaf ml_mul total_rows q_stride))
+             (p_need i64 (call-leaf ml_mul total_rows nparams))
+             (tb i64 (call-leaf ml_mul nb ntbl))
+             (out_n i64 (if (>= tb 0) (call-leaf ml_mul tb dim) -1)))
         (if (or (< q_need 0) (< q_numel q_need) (< p_need 0) (< p_numel p_need) (< tb 0) (< out_n 0))
           (return 4))
-        (let* ((nnz_d i64 (call-leaf w7ta_mul_pos active_nnz dim))
+        (let* ((nnz_d i64 (call-leaf ml_mul active_nnz dim))
                (work i64 (if (and (>= nnz_d 0) (> nnz_d out_n)) nnz_d out_n)))
           (field-put! W7TbeQuantPlan q_stride out 0 q_stride)
           (field-put! W7TbeQuantPlan q_or_w_needed out 0 q_need)

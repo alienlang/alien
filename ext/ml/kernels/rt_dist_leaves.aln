@@ -5,6 +5,7 @@
 ;;; (ring, NCCL all-gather, QComms), chunk bounds, AllGather/AllToAllv/QComms split planning & peer
 ;;; packet validation, and integer collective reductions.
 ;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--strict-unpriv --verify-ir --visibility hidden).
+;; @fs-prelude: udiv mul
 
 ;; Shared flat struct layouts (pinned with _Static_assert in ext/ml/rt_dist.h).
 (def xa-dist-layout-src ()
@@ -41,25 +42,6 @@
 ;; Core math, dtype and reduction parsing, group membership, and initialization checks.
 (def xa-dist-core-src ()
   '(
-    ;; Total unsigned 64-bit integer division (returns 0 when b == 0).
-    (def- dist_udiv64 ((a i64) (b i64)) -> i64
-      (if (or (= b 0) (u< a b)) (return 0))
-      (if (>= a 0) (return (/ a b)))
-      (let* ((sh i64 (- (clz b) (clz a)))
-             (d i64 (shl b sh))
-             (q i64 0)
-             (rem i64 a)
-             (k i64 sh))
-        (while (>= k 0)
-          (set! q (shl q 1))
-          (if (u>= rem d)
-            (progn
-              (set! rem (- rem d))
-              (set! q (bit-or q 1))))
-          (set! d (shr d 1))
-          (set! k (- k 1)))
-        (return q)))
-
     ;; Sign-extends low 32 bits of u into i64.
     (def- dist_sext32 ((u i64)) -> i64
       (return (if (>= u 2147483648) (- u 4294967296) u)))
@@ -141,9 +123,9 @@
     ;; Computes exact ring chunk start offset: r * (N / W) + (r * (N % W)) / W.
     (def dist_as_chunk_start ((n i64) (r i64) (w i64)) -> i64
       (if (or (<= n 0) (<= w 0) (<= r 0)) (return 0))
-      (let* ((q i64 (call-leaf dist_udiv64 n w))
+      (let* ((q i64 (call-leaf ml_udiv64 n w))
              (rem i64 (- n (* q w))))
-        (return (+ (* r q) (call-leaf dist_udiv64 (* r rem) w)))))
+        (return (+ (* r q) (call-leaf ml_udiv64 (* r rem) w)))))
 
     ;; Computes exact ring chunk end offset: (r + 1) * (N / W) + ((r + 1) * (N % W)) / W.
     (def dist_as_chunk_end ((n i64) (r i64) (w i64)) -> i64
@@ -187,7 +169,7 @@
     ;; Computes overflow-checked ring scratch sizes into out[0..16): [acc_bytes, tmp_bytes]; returns 0 ok / -1 ovf.
     (def dist_as_ring_buf_sizes ((numel i64) (w i64) (es i64) (is_lowp i64) (out (slice u8 mut))) -> i64
       (if (or (< numel 0) (<= w 0) (<= es 0) (< (len out) 16)) (return -1))
-      (let* ((q i64 (call-leaf dist_udiv64 numel w))
+      (let* ((q i64 (call-leaf ml_udiv64 numel w))
              (rem i64 (- numel (* q w)))
              (mc i64 (+ q (if (!= rem 0) 1 0)))
              (ew i64 (if (!= is_lowp 0) 4 es)))
@@ -394,28 +376,20 @@
             (return (if (< vote 0) -1 (+ peer (shl vote 8))))))
         (return (if (= (call-leaf dist_as_preflight_match local remote check) 0) -1 peer))))
 
-    ;; Checked unsigned multiply: returns -1 on overflow (result > INT64_MAX), else a * b.
-    (def- dist_mul_i64_ok ((a i64) (b i64)) -> i64
-      (if (or (< a 0) (< b 0)) (return -1))
-      (if (or (= a 0) (= b 0)) (return 0))
-      (if (!= (umulh a b) 0) (return -1))
-      (let ((p i64 (* a b)))
-        (return (if (< p 0) -1 p))))
-
     ;; Computes quantized wire bytes for nelem elements under qmode (1=bf16, 2=f16, 3=int8), or -1 on error.
     (def dist_as_quant_split_bytes ((nelem i64) (qmode i64) (row_dim i64)) -> i64
       (if (< nelem 0) (return -1))
       (if (= nelem 0) (return 0))
       (if (or (= qmode 1) (= qmode 2))
-        (return (call-leaf dist_mul_i64_ok nelem 2)))
+        (return (call-leaf ml_mul nelem 2)))
       (if (= qmode 3)
         (progn
           (if (<= row_dim 0) (return -1))
-          (let* ((nrows i64 (call-leaf dist_udiv64 nelem row_dim))
+          (let* ((nrows i64 (call-leaf ml_udiv64 nelem row_dim))
                  (rem i64 (- nelem (* nrows row_dim))))
             (if (!= rem 0) (return -1))
             (if (> row_dim (- 9223372036854775807 8)) (return -1))
-            (return (call-leaf dist_mul_i64_ok nrows (+ row_dim 8))))))
+            (return (call-leaf ml_mul nrows (+ row_dim 8))))))
       (return -1))
 
     ;; Emit send/receive offsets, wire counts and peer-only byte totals in one pass.
@@ -440,8 +414,8 @@
                    (rs i64 (load-u64 splits (+ wb so))))
               (if (or (< ss 0) (< rs 0)) (return -1))
               (if (= qm 3)
-                (let* ((qs i64 (call-leaf dist_udiv64 ss rdim))
-                       (qr i64 (call-leaf dist_udiv64 rs rdim)))
+                (let* ((qs i64 (call-leaf ml_udiv64 ss rdim))
+                       (qr i64 (call-leaf ml_udiv64 rs rdim)))
                   (if (or (<= rdim 0) (!= (* qs rdim) ss) (!= (* qr rdim) rs)) (return -2))))
               (put-u64! offs so st)
               (put-u64! offs (+ wb so) rt)
@@ -459,7 +433,7 @@
           (if (!= (load-u64 splits (shl r 3)) (load-u64 splits (+ wb (shl r 3)))) (return -5))
           (if (< qm 0)
             (let ((remote i64 (- st (load-u64 splits (shl r 3)))))
-              (set! wbytes (call-leaf dist_mul_i64_ok remote (field-get DistA2avCtx es ctx 0)))
+              (set! wbytes (call-leaf ml_mul remote (field-get DistA2avCtx es ctx 0)))
               (if (< wbytes 0) (return -6))))
           (field-put! DistA2avCtx out_recv_tot ctx 0 rt)
           (field-put! DistA2avCtx out_wire_bytes ctx 0 wbytes)
@@ -493,8 +467,8 @@
                 (if (> ps (- 9223372036854775807 ptot)) (return -1))
                 (set! ptot (+ ptot ps)))
               (set! j (+ j 1)))
-            (let ((pb i64 (call-leaf dist_mul_i64_ok ptot es))
-                  (pob i64 (call-leaf dist_mul_i64_ok poff es)))
+            (let ((pb i64 (call-leaf ml_mul ptot es))
+                  (pob i64 (call-leaf ml_mul poff es)))
               (if (or (< pb 0) (< pob 0)
                       (!= (load-u64 peer_splits (shl r 3)) expected_r_split)
                       (!= pb cur_payload_bytes))
@@ -543,7 +517,7 @@
     ;; Validates equal-split AllToAll (numel % W == 0) and fills splits[0..W) with chunk; returns chunk or -1.
     (def dist_as_a2a_equal_splits ((numel i64) (w i64) (splits (slice u8 mut))) -> i64
       (if (or (< numel 0) (<= w 0) (> w 256) (< (len splits) (shl w 3))) (return -1))
-      (let* ((q i64 (call-leaf dist_udiv64 numel w))
+      (let* ((q i64 (call-leaf ml_udiv64 numel w))
              (rem i64 (- numel (* q w))))
         (if (!= rem 0) (return -1))
         (let ((i i64 0))
@@ -555,7 +529,7 @@
     ;; Verifies all W entries in numels equal expect and returns total = sum(numels), or -1 if uneven/overflow.
     (def dist_as_ag_check_even ((numels (slice u8)) (w i64) (expect i64)) -> i64
       (if (or (<= w 0) (> w 256) (< expect 0) (< (len numels) (shl w 3))
-              (> expect (call-leaf dist_udiv64 9223372036854775807 w)))
+              (> expect (call-leaf ml_udiv64 9223372036854775807 w)))
         (return -1))
       (let ((tot i64 0) (i i64 0))
         (while (< i w)
@@ -574,7 +548,7 @@
             (let* ((sv i64 (call-leaf dist_sext32 (load-u32 dst i)))
                    (neg i64 (if (< sv 0) 1 0))
                    (mag i64 (if (= neg 1) (- 0 sv) sv))
-                   (q i64 (call-leaf dist_udiv64 mag w))
+                   (q i64 (call-leaf ml_udiv64 mag w))
                    (res i64 (if (= neg 1) (- 0 q) q)))
               (put-u32! dst i (bit-and res 4294967295)))
             (set! i (+ i 4)))
@@ -582,7 +556,7 @@
             (let* ((sv i64 (load-u64 dst i))
                    (neg i64 (if (< sv 0) 1 0))
                    (mag i64 (if (= neg 1) (- 0 sv) sv))
-                   (q i64 (call-leaf dist_udiv64 mag w))
+                   (q i64 (call-leaf ml_udiv64 mag w))
                    (res i64 (if (= neg 1) (- 0 q) q)))
               (put-u64! dst i res))
             (set! i (+ i 8))))

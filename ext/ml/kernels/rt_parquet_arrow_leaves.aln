@@ -8,6 +8,7 @@
 ;;; integer ID/mod/hash projection, projection token parser, hex path decoder, row-group binary search,
 ;;; and RPC verb classification.
 ;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--strict-unpriv --visibility hidden --prelude rt_w3_common_leaves.aln).
+;; @fs-prelude: fnv
 
 ;; The C header pins the shared schema, message, view and projection records. CSR uses a 12-word request.
 (def xa-pqa-layout-src ()
@@ -81,7 +82,7 @@
       (let ((n i64 (len m)))
         (if (or (u> pos n) (u> 4 (- n pos))) (return 0))
         (let* ((u i64 (load-u32 m pos))
-               (sh i64 (call-leaf w3_sext32 u)))
+               (sh i64 (call-leaf ml_sext32 u)))
           (if (or (= sh 0) (and (> sh 0) (u> sh pos))) (return 0))
           (let ((base i64 (if (> sh 0) (- pos sh) (+ pos (- 0 sh)))))
             (if (or (u> base n) (u> 4 (- n base))) (return 0))
@@ -326,14 +327,6 @@
 ;; Arrow O(C) unique-name validator, Schema parser, and File Footer parser.
 (def xa-pqa-fb-c-src ()
   '(
-    ;; Computes FNV-1a 64-bit hash over Arrow field name buf[off..off+n) for O(C) dedup.
-    (def- pqa_name_hash ((buf (slice u8)) (off i64) (n i64)) -> i64
-      (let ((h i64 -3750763034362895579) (i i64 0))
-        (while (< i n)
-          (set! h (* (bit-xor h (at buf (+ off i))) 1099511628211))
-          (set! i (+ i 1)))
-        (return h)))
-
     ;; O(C) validates uniqueness of Arrow column names in io[256..256+ncols*96) via 128-slot HT in io[112..240).
     (def- pqa_names_unique ((buf (slice u8)) (io (slice u8 mut)) (ncols i64)) -> i64
       (let ((stride i64 (sizeof PqaColDesc)) (z i64 0))
@@ -346,7 +339,7 @@
                    (ioff i64 (field-get PqaColDesc name_off io bi))
                    (ilen i64 (field-get PqaColDesc name_len io bi)))
               (if (= (call-leaf pqa_arrow_name_ok buf ioff ilen 0) 0) (return 0))
-              (let ((slot i64 (bit-and (call-leaf pqa_name_hash buf ioff ilen) 127))
+              (let ((slot i64 (bit-and (call-leaf ml_name_hash buf ioff ilen) 127))
                     (pr i64 0))
                 (while (< pr 128)
                   (let ((cur i64 (at io (+ 112 slot))))
@@ -412,7 +405,7 @@
           (if (or (= spos 0) (= (call-leaf pqa_fb_table meta spos io 112) 0)) (return 1))
           (if (and (!= ver 3) (!= ver 4)) (progn (field-put! PqaSchemaIO status io 0 10) (return 10)))
           (if (!= dlen 0) (progn (field-put! PqaSchemaIO status io 0 16) (return 16)))
-          (if (u> (call-leaf w3_udiv64 blen 24) 65536)
+          (if (u> (call-leaf ml_udiv64 blen 24) 65536)
             (progn (field-put! PqaSchemaIO status io 0 11) (return 11)))
           (field-put! PqaSchemaIO blocks_off io 0 boff)
           (field-put! PqaSchemaIO blocks_len io 0 blen)
@@ -766,7 +759,7 @@
           (let ((i i64 first))
             (while (< i last)
               (let* ((raw i64 (if (= w 4) (load-u32 data_buf (* i 4)) (load-u64 data_buf (* i 8))))
-                     (id i64 (if (= w 4) (call-leaf w3_sext32 raw) raw))
+                     (id i64 (if (= w 4) (call-leaf ml_sext32 raw) raw))
                      (out_v i64 id))
                 (if (= mode 5)
                   (set! out_v (call-leaf pqa_bucket (call-leaf pqa_hash_id alg id seed) buckets))
@@ -774,10 +767,10 @@
                     (if (!= pow2 0)
                       (set! out_v (bit-and id bmask))
                       (if (>= id 0)
-                        (let ((q i64 (call-leaf w3_udiv64 id buckets)))
+                        (let ((q i64 (call-leaf ml_udiv64 id buckets)))
                           (set! out_v (- id (* q buckets))))
                         (let* ((mag i64 (- 0 id))
-                               (q i64 (call-leaf w3_udiv64 mag buckets))
+                               (q i64 (call-leaf ml_udiv64 mag buckets))
                                (r i64 (- mag (* q buckets))))
                           (set! out_v (if (= r 0) 0 (- buckets r))))))))
                 (put-u64! out_vals (shl (- i first) 3) out_v))

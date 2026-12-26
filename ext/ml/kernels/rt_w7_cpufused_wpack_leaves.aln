@@ -4,6 +4,7 @@
 ;;; pure-integer byte/nibble/panel weight repacking workers, balanced panel range splitting, and
 ;;; packed QGEMM/Q80 scratch & dispatch planning (w7cf_*).
 ;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--strict-unpriv --verify-ir --visibility hidden).
+;; @fs-prelude: mul-ok sum-ok
 
 ;; Shared flat struct layouts (pinned with _Static_assert in ext/ml/rt_cpu_fused_ops.h).
 (def xa-w7w-layout-src ()
@@ -16,18 +17,6 @@
 ;; Format parsing, overflow-safe byte sizing, and worker panel range helpers.
 (def xa-w7w-size-src ()
   '(
-    ;; Returns 1 iff a >= 0, b >= 0, and a * b fits in signed i64 (<= INT64_MAX).
-    (def- w7w_mul_pos_ok ((a i64) (b i64)) -> i64
-      (if (or (< a 0) (< b 0)) (return 0))
-      (if (or (= a 0) (= b 0)) (return 1))
-      (if (!= (umulh a b) 0) (return 0))
-      (return (if (>= (* a b) 0) 1 0)))
-
-    ;; Returns 1 iff non-negative a + b fits in signed i64 (<= INT64_MAX).
-    (def- w7w_add_pos_ok ((a i64) (b i64)) -> i64
-      (if (or (< a 0) (< b 0)) (return 0))
-      (return (if (>= (+ a b) a) 1 0)))
-
     ;; Returns 1 iff m * n * k >= thresh for positive m, n, k (128-bit overflow-safe).
     (def- w7w_work3_ge ((m i64) (n i64) (k i64) (thresh i64)) -> i64
       (if (or (<= m 0) (<= n 0) (<= k 0)) (return 0))
@@ -75,35 +64,35 @@
       (if (or (<= n 0) (<= k 0)) (return -1))
       (let* ((g i64 (+ (shr (- n 1) 4) 1))
              (kq i64 (+ (shr (- k 1) 2) 1)))
-        (if (= (call-leaf w7w_mul_pos_ok g 16) 0) (return -1))
+        (if (= (call-leaf ml_mul_ok g 16) 0) (return -1))
         (let ((g16 i64 (shl g 4)))
-          (if (= (call-leaf w7w_mul_pos_ok g16 kq) 0) (return -1))
+          (if (= (call-leaf ml_mul_ok g16 kq) 0) (return -1))
           (let ((prod i64 (* g16 kq)))
-            (if (= (call-leaf w7w_mul_pos_ok prod 4) 0) (return -1))
+            (if (= (call-leaf ml_mul_ok prod 4) 0) (return -1))
             (return (shl prod 2))))))
 
     ;; Bytes of a q4_g32 pack (codes + f32 group scales; k % 32 == 0), or -1 on invalid/overflow.
     (def w7cf_wpack_q4_bytes ((n i64) (k i64)) -> i64
       (if (or (<= n 0) (<= k 0) (!= (bit-and k 31) 0)) (return -1))
       (let ((g i64 (+ (shr (- n 1) 4) 1)))
-        (if (= (call-leaf w7w_mul_pos_ok g 16) 0) (return -1))
+        (if (= (call-leaf ml_mul_ok g 16) 0) (return -1))
         (let ((g16 i64 (shl g 4))
               (hk i64 (shr k 1))
               (sg i64 (shl (shr k 5) 2)))
-          (if (or (= (call-leaf w7w_mul_pos_ok g16 hk) 0)
-                  (= (call-leaf w7w_mul_pos_ok g16 sg) 0))
+          (if (or (= (call-leaf ml_mul_ok g16 hk) 0)
+                  (= (call-leaf ml_mul_ok g16 sg) 0))
             (return -1))
           (let ((q i64 (* g16 hk)) (s i64 (* g16 sg)))
-            (if (= (call-leaf w7w_add_pos_ok q s) 0) (return -1))
+            (if (= (call-leaf ml_sum_ok q s) 0) (return -1))
             (return (+ q s))))))
 
     ;; Bytes of a q8_0 pack: ceil(n/32)*32 * k, or -1 on invalid/overflow.
     (def w7cf_wpack_q80_bytes ((n i64) (k i64)) -> i64
       (if (or (<= n 0) (<= k 0)) (return -1))
       (let ((p i64 (+ (shr (- n 1) 5) 1)))
-        (if (= (call-leaf w7w_mul_pos_ok p 32) 0) (return -1))
+        (if (= (call-leaf ml_mul_ok p 32) 0) (return -1))
         (let ((p32 i64 (shl p 5)))
-          (if (= (call-leaf w7w_mul_pos_ok p32 k) 0) (return -1))
+          (if (= (call-leaf ml_mul_ok p32 k) 0) (return -1))
           (return (* p32 k)))))
 
     ;; Computes exact floor((r * tv) / nt) for 0 <= r < nt <= INT64_MAX and 0 <= tv <= nt (overflow-free).
@@ -148,7 +137,7 @@
                (kq i64 (+ (shr (- k 1) 2) 1))
                (k4 i64 (shr k 2))
                (need_d i64 (call-leaf w7cf_wpack_q8_bytes n k)))
-          (if (or (> g1 ng16) (< need_d 0) (= (call-leaf w7w_mul_pos_ok n k) 0)
+          (if (or (> g1 ng16) (< need_d 0) (= (call-leaf ml_mul_ok n k) 0)
                   (< qlen (* n k)) (< dlen need_d))
             (return -1))
           (let ((cg i64 g0) (grp_bytes i64 (shl kq 6)))
@@ -199,9 +188,9 @@
                (hk i64 (shr k 1))
                (need_d i64 (call-leaf w7cf_wpack_q4_bytes n k)))
           (if (or (> g1 ng16) (< need_d 0)
-                  (= (call-leaf w7w_mul_pos_ok n hk) 0)
-                  (= (call-leaf w7w_mul_pos_ok n ngrp) 0)
-                  (= (call-leaf w7w_mul_pos_ok (* n ngrp) 4) 0)
+                  (= (call-leaf ml_mul_ok n hk) 0)
+                  (= (call-leaf ml_mul_ok n ngrp) 0)
+                  (= (call-leaf ml_mul_ok (* n ngrp) 4) 0)
                   (< qlen (* n hk)) (< slen (shl (* n ngrp) 2)) (< dlen need_d))
             (return -1))
           (let ((sc_off i64 (shl (* ng16 k8) 6))
@@ -257,7 +246,7 @@
         (if (= p0 p1) (return 0))
         (let* ((np i64 (+ (shr (- n 1) 5) 1))
                (need_d i64 (call-leaf w7cf_wpack_q80_bytes n k)))
-          (if (or (> p1 np) (< need_d 0) (= (call-leaf w7w_mul_pos_ok n k) 0)
+          (if (or (> p1 np) (< need_d 0) (= (call-leaf ml_mul_ok n k) 0)
                   (< qlen (* n k)) (< dlen need_d))
             (return -1))
           (let ((p i64 p0) (pbytes i64 (shl k 5)))
@@ -409,16 +398,16 @@
              (ka i64 (if (!= q4 0) k (shl kq 2)))
              (ngrp i64 (if (!= q4 0) (shr k 5) 0)))
         (if (or (< ka k)
-                (= (call-leaf w7w_mul_pos_ok m ka) 0)
-                (= (call-leaf w7w_mul_pos_ok m ngrp) 0)
-                (= (call-leaf w7w_mul_pos_ok (* m ngrp) 4) 0)
-                (= (call-leaf w7w_mul_pos_ok m 21) 0))
+                (= (call-leaf ml_mul_ok m ka) 0)
+                (= (call-leaf ml_mul_ok m ngrp) 0)
+                (= (call-leaf ml_mul_ok (* m ngrp) 4) 0)
+                (= (call-leaf ml_mul_ok m 21) 0))
           (return 0))
         (let ((b0 i64 (* m ka))
               (b1 i64 (shl (* m ngrp) 2))
               (b2 i64 (+ (* m 21) 64)))
-          (if (or (< b2 64) (= (call-leaf w7w_add_pos_ok b0 b1) 0)
-                  (= (call-leaf w7w_add_pos_ok (+ b0 b1) b2) 0))
+          (if (or (< b2 64) (= (call-leaf ml_sum_ok b0 b1) 0)
+                  (= (call-leaf ml_sum_ok (+ b0 b1) b2) 0))
             (return 0))
           (let* ((bytes i64 (+ (+ b0 b1) b2))
                  (m4 i64 (shl m 2))
@@ -487,9 +476,9 @@
         (if (= kind 0) (return 0))
         (if (or (< m min_m) (< n 1) (< k 1) (> k 65536)
                 (!= a_dt 0) (!= qw_dt 9) (!= sc_dt 0)
-                (= (call-leaf w7w_mul_pos_ok m k) 0)
-                (= (call-leaf w7w_mul_pos_ok n k) 0)
-                (= (call-leaf w7w_mul_pos_ok m n) 0))
+                (= (call-leaf ml_mul_ok m k) 0)
+                (= (call-leaf ml_mul_ok n k) 0)
+                (= (call-leaf ml_mul_ok m n) 0))
           (return 0))
         (let ((mk i64 (* m k)) (nk i64 (* n k)) (mn i64 (* m n)))
           (if (!= a_n mk) (return 0))

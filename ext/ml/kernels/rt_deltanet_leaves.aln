@@ -4,6 +4,7 @@
 ;;; verification, kernel/grid launch planning for all 16 DN_* verbs, verb-name dispatch matching, and
 ;;; O(1)-per-tensor MoE safetensors expert-name prefix parsing with zero libc, zero heap, and zero recursion.
 ;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--strict-unpriv --verify-ir --visibility hidden).
+;; @fs-prelude: udiv urem w4t
 
 ;; Shared flat struct layouts (pinned with _Static_assert in ext/ml/rt_cuda_deltanet.h).
 (def xa-dn-layout-src ()
@@ -40,30 +41,6 @@
     (def- dn_mul4_ovf ((a i64) (b i64) (c i64) (d i64)) -> i64
       (if (or (!= (umulh a b) 0) (!= (umulh c d) 0)) (return 1))
       (return (if (!= (umulh (* a b) (* c d)) 0) 1 0)))
-
-    ;; Exact unsigned 64-bit quotient a / b (returns 0 when b == 0 or a < b).
-    (def- dn_udiv ((a i64) (b i64)) -> i64
-      (if (or (= b 0) (u< a b)) (return 0))
-      (if (= (bit-and b (- b 1)) 0) (return (shr a (ctz b))))
-      (let ((q i64 0) (rem i64 a) (sh i64 (- (clz b) (clz a))))
-        (while (>= sh 0)
-          (let ((d i64 (shl b sh)))
-            (if (u>= rem d)
-              (progn
-                (set! rem (- rem d))
-                (set! q (bit-or q (shl 1 sh))))))
-          (set! sh (- sh 1)))
-        (return q)))
-
-    ;; Exact unsigned 64-bit remainder a % b (requires b != 0).
-    (def- dn_urem ((a i64) (b i64)) -> i64
-      (if (= b 0) (return 0))
-      (if (= (bit-and b (- b 1)) 0) (return (bit-and a (- b 1))))
-      (return (- a (* (call-leaf dn_udiv a b) b))))
-
-    ;; Packed u32 word count matching rt_w4t_packed_words(n, padded_k).
-    (def- dn_w4t_words ((n i64) (padded_k i64)) -> i64
-      (return (* (shl (shr (+ n 15) 4) 4) (shr padded_k 3))))
 
     ;; Returns 1 iff slot i is present (dtype >= 0).
     (def- dn_present ((req (slice u8)) (i i64)) -> i64
@@ -223,7 +200,7 @@
              (dv i64 (field-get DnReqHdr d4 req 0))
              (kc i64 (field-get DnReqHdr d5 req 0)))
         (if (or (< nb 1) (> nb 4096) (< hk 1) (> hk 128) (< hv hk) (> hv 256)
-                (!= (call-leaf dn_urem hv hk) 0)
+                (!= (call-leaf ml_urem hv hk) 0)
                 (< dk 1) (> dk 512) (< dv 1) (> dv 512) (< kc 1) (> kc 8))
           (return (call-leaf dn_fail out -1)))
         (let* ((kd i64 (* hk dk))
@@ -262,7 +239,7 @@
              (kc i64 (field-get DnReqHdr d6 req 0))
              (rst i64 (field-get DnReqHdr d7 req 0)))
         (if (or (< nb 1) (> nb 1024) (< ns 1) (> ns 262144) (< hk 1) (> hk 128) (< hv hk) (> hv 256)
-                (!= (call-leaf dn_urem hv hk) 0)
+                (!= (call-leaf ml_urem hv hk) 0)
                 (< dk 1) (> dk 512) (< dv 1) (> dv 512) (< kc 1) (> kc 8) (and (!= rst 0) (!= rst 1)))
           (return (call-leaf dn_fail out -1)))
         (let* ((kd i64 (* hk dk))
@@ -297,7 +274,7 @@
              (dv i64 (field-get DnReqHdr d5 req 0))
              (rst i64 (field-get DnReqHdr d6 req 0)))
         (if (or (< nb 1) (> nb 1024) (< ns 1) (> ns 262144) (< hk 1) (> hk 128) (< hv hk) (> hv 256)
-                (!= (call-leaf dn_urem hv hk) 0)
+                (!= (call-leaf ml_urem hv hk) 0)
                 (and (!= dk 32) (!= dk 64) (!= dk 128))
                 (< dv 8) (> dv 512) (!= (bit-and dv 7) 0) (and (!= rst 0) (!= rst 1)))
           (return (call-leaf dn_fail out -1)))
@@ -341,7 +318,7 @@
              (dv i64 (field-get DnReqHdr d4 req 0))
              (eps_ok i64 (field-get DnReqHdr d5 req 0)))
         (if (or (< ntok 1) (> ntok 1048576) (< hk 1) (> hk 128) (< hv hk) (> hv 256)
-                (!= (call-leaf dn_urem hv hk) 0)
+                (!= (call-leaf ml_urem hv hk) 0)
                 (< dk 1) (> dk 512) (< dv 1) (> dv 512) (= eps_ok 0))
           (return (call-leaf dn_fail out -1)))
         (let ((odt i64 (field-get DnSlot dtype req 72)))
@@ -380,7 +357,7 @@
              (eok i64 (if (!= prefill 0) (field-get DnReqHdr d7 req 0) (field-get DnReqHdr d6 req 0)))
              (bmax i64 (if (!= prefill 0) 1024 4096)))
         (if (or (< nb 1) (> nb bmax) (< ns 1) (> ns 262144) (< hq 1) (> hq 128) (< hkv 1) (> hkv hq)
-                (!= (call-leaf dn_urem hq hkv) 0)
+                (!= (call-leaf ml_urem hq hkv) 0)
                 (< dim 32) (> dim 512) (!= (bit-and dim 31) 0) (< rot 2) (> rot dim) (!= (bit-and rot 1) 0)
                 (< bs 1) (> bs 256) (= eok 0))
           (return (call-leaf dn_fail out -1)))
@@ -406,9 +383,9 @@
                     (= (call-leaf dn_fits req 5 2 ntok) 0)
                     (= (call-leaf dn_fits req 6 8 (* (* ntok hq) dim)) 0)
                     (!= kdt 8) (!= vdt 8) (<= knum 0) (!= knum vnum)
-                    (u< knum kv_blk) (!= (call-leaf dn_urem knum kv_blk) 0))
+                    (u< knum kv_blk) (!= (call-leaf ml_urem knum kv_blk) 0))
               (return (call-leaf dn_fail out -2)))
-            (let ((nsl i64 (call-leaf dn_udiv knum kv_ps)))
+            (let ((nsl i64 (call-leaf ml_udiv64 knum kv_ps)))
               (if (u> nsl 2147483647) (return (call-leaf dn_fail out -4)))
               (if (!= (call-leaf dn_alias_masks req 448 63) 0)
                 (return (call-leaf dn_fail out -3)))
@@ -428,7 +405,7 @@
              (msp i64 (field-get DnReqHdr d6 req 0))
              (sok i64 (field-get DnReqHdr d7 req 0)))
         (if (or (< nb 1) (> nb 1024) (< hq 1) (> hq 128) (< hkv 1) (> hkv hq)
-                (!= (call-leaf dn_urem hq hkv) 0)
+                (!= (call-leaf ml_urem hq hkv) 0)
                 (and (!= dim 64) (!= dim 128) (!= dim 256))
                 (< bs 1) (> bs 256) (< mbps 1) (> mbps 65536) (< msp 1) (> msp 32) (= sok 0))
           (return (call-leaf dn_fail out -1)))
@@ -453,7 +430,7 @@
             (if (or (= (call-leaf dn_fits req 0 8 nq) 0)
                     (and (!= hqkv 0) (= (call-leaf dn_fits req 1 8 (* (* nb qkv_h) dim)) 0))
                     (!= kdt 8) (!= vdt 8) (<= knum 0) (!= knum vnum)
-                    (u< knum kv_blk) (!= (call-leaf dn_urem knum kv_blk) 0)
+                    (u< knum kv_blk) (!= (call-leaf ml_urem knum kv_blk) 0)
                     (= (call-leaf dn_aligned16 req 0) 0)
                     (= (call-leaf dn_aligned16 req 2) 0)
                     (= (call-leaf dn_aligned16 req 3) 0)
@@ -464,7 +441,7 @@
                     (= (call-leaf dn_fits req 8 0 npm) 0)
                     (= (call-leaf dn_fits req 9 8 nq) 0))
               (return (call-leaf dn_fail out -2)))
-            (let ((mb i64 (call-leaf dn_udiv knum kv_blk)))
+            (let ((mb i64 (call-leaf ml_udiv64 knum kv_blk)))
               (if (or (u< mb 1) (u> mb 4294967295)) (return (call-leaf dn_fail out -4)))
               (if (!= (call-leaf dn_alias_masks req 960 63) 0)
                 (return (call-leaf dn_fail out -3)))
@@ -489,7 +466,7 @@
              (mbps i64 (field-get DnReqHdr d6 req 0))
              (sok i64 (field-get DnReqHdr d7 req 0)))
         (if (or (< nb 1) (> nb 1024) (< ns 1) (> ns 262144) (< hq 1) (> hq 128) (< hkv 1) (> hkv hq)
-                (!= (call-leaf dn_urem hq hkv) 0)
+                (!= (call-leaf ml_urem hq hkv) 0)
                 (and (!= dim 64) (!= dim 128) (!= dim 256))
                 (< bs 1) (> bs 256) (< mbps 1) (> mbps 65536) (u> ns (* mbps bs)) (= sok 0))
           (return (call-leaf dn_fail out -1)))
@@ -513,11 +490,11 @@
             (if (or (= (call-leaf dn_fits req 0 8 nq) 0)
                     (and (!= hqkv 0) (= (call-leaf dn_fits req 1 8 (* (* ntok qkv_h) dim)) 0))
                     (!= kdt 8) (!= vdt 8) (<= knum 0) (!= knum vnum)
-                    (u< knum kv_blk) (!= (call-leaf dn_urem knum kv_blk) 0)
+                    (u< knum kv_blk) (!= (call-leaf ml_urem knum kv_blk) 0)
                     (= (call-leaf dn_fits req 4 2 (* nb mbps)) 0)
                     (= (call-leaf dn_fits req 5 8 nq) 0))
               (return (call-leaf dn_fail out -2)))
-            (let ((mb i64 (call-leaf dn_udiv knum kv_blk)))
+            (let ((mb i64 (call-leaf ml_udiv64 knum kv_blk)))
               (if (or (u< mb 1) (u> mb 4294967295)) (return (call-leaf dn_fail out -4)))
               (if (!= (call-leaf dn_alias_masks req 32 31) 0)
                 (return (call-leaf dn_fail out -3)))
@@ -590,7 +567,7 @@
         (if (or (< ntok 1) (> ntok 65536) (< idim 8) (> idim 65536) (!= (bit-and idim 7) 0)
                 (< dim 128) (> dim 65536) (!= (bit-and dim 127) 0) (< nexp 1) (> nexp 512) (< ktop 1) (> ktop 16))
           (return (call-leaf dn_fail out -1)))
-        (let ((pe i64 (call-leaf dn_w4t_words (shl idim 1) dim)))
+        (let ((pe i64 (call-leaf ml_w4t_words (shl idim 1) dim)))
           (if (or (!= (call-leaf dn_mul_ovf nexp pe) 0)
                   (!= (call-leaf dn_mul3_ovf nexp (shl idim 1) (shr dim 7)) 0)
                   (!= (call-leaf dn_mul_ovf ntok dim) 0)
@@ -637,7 +614,7 @@
         (if (or (< ntok 1) (> ntok 65535) (< dim 16) (> dim 65536) (!= (bit-and dim 15) 0)
                 (< idim 128) (> idim 65536) (!= (bit-and idim 127) 0) (< nexp 1) (> nexp 512) (< ktop 1) (> ktop 16))
           (return (call-leaf dn_fail out -1)))
-        (let ((pe i64 (call-leaf dn_w4t_words dim idim)))
+        (let ((pe i64 (call-leaf ml_w4t_words dim idim)))
           (if (or (!= (call-leaf dn_mul_ovf nexp pe) 0)
                   (!= (call-leaf dn_mul3_ovf nexp dim (shr idim 7)) 0)
                   (!= (call-leaf dn_mul_ovf ntok ktop) 0)
@@ -684,8 +661,8 @@
         (if (or (< ly 0) (< nexp 1) (> nexp 512) (< idim 128) (> idim 65536) (!= (bit-and idim 127) 0)
                 (< dim 128) (> dim 65536) (!= (bit-and dim 127) 0))
           (return (call-leaf dn_fail out -1)))
-        (let* ((gu_w i64 (call-leaf dn_w4t_words (shl idim 1) dim))
-               (dn_w i64 (call-leaf dn_w4t_words dim idim))
+        (let* ((gu_w i64 (call-leaf ml_w4t_words (shl idim 1) dim))
+               (dn_w i64 (call-leaf ml_w4t_words dim idim))
                (gu_s i64 (* (shl idim 1) (shr dim 7)))
                (dn_s i64 (* dim (shr idim 7))))
           (if (or (!= (call-leaf dn_mul_ovf nexp gu_w) 0)

@@ -5,6 +5,7 @@
 ;;; MOE_EP_BWD), host All-to-All routing schedule & span-table planning, transfer byte accounting,
 ;;; buffer growth sizing, and grid planners (ep8_as_*).
 ;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--strict-unpriv --visibility hidden).
+;; @fs-prelude: urem
 
 ;; Shared flat struct layouts (pinned with _Static_assert in ext/ml/rt_cuda_ep8_train.h).
 (def xa-ep8-layout-src ()
@@ -63,11 +64,6 @@
 ;; Core helpers: division, verb classification, dims, slot fits/overlap, grid & buffer sizing.
 (def xa-ep8-util-src ()
   '(
-    ;; Unsigned 64-bit remainder num % den (den > 0).
-    (def- ep8_u64_rem ((num i64) (den i64)) -> i64
-      (if (= den 0) (return 0))
-      (return (- num (* (call-leaf w3_udiv64 num den) den))))
-
     ;; Classifies EP8T_* verb & checks ntoks == 3 + nargs.
     ;; Returns: 0 not EP8T_, -1 unknown EP8T_, -(100+nargs) arg count mismatch, 1..8 valid verb id.
     (def ep8_as_classify_verb ((v (slice u8)) (ntoks i64)) -> i64
@@ -341,14 +337,14 @@
         (if (or (< w 1) (> w 16) (< t_tok 1) (> t_tok 262144)
                 (< d 128) (> d 65536) (!= (bit-and d 127) 0)
                 (< inter 128) (> inter 65536) (!= (bit-and inter 127) 0)
-                (< e 1) (> e 256) (!= (call-leaf ep8_u64_rem e w) 0)
+                (< e 1) (> e 256) (!= (call-leaf ml_urem e w) 0)
                 (< k 1) (> k 16) (> k e) (< r 0) (> r 256)
                 (and (!= nt 0) (!= nt 1)) (!= fl 3))
           (return -1))
         (let* ((mx i64 (if (> d inter) d inter))
                (tk i64 (* t_tok k))
                (tkw i64 (* tk w))
-               (el i64 (call-leaf w3_udiv64 e w)))
+               (el i64 (call-leaf ml_udiv64 e w)))
           (if (or (!= (umulh tkw mx) 0) (!= (umulh (* tkw mx) 2) 0)
                   (u> (shl (* tkw mx) 1) 68719476736))
             (return -1))

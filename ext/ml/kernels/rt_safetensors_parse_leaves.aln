@@ -5,6 +5,7 @@
 ;;; flat parsing, overflow-checked size/tiling validation, O(N log N) bottom-up mergesorts by offset and name,
 ;;; duplicate-name detection, and HuggingFace model.safetensors.index.json prescan/parsing with O(1) FNV-1a shard dedup.
 ;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--strict-unpriv --verify-ir --visibility hidden).
+;; @fs-prelude: st-width
 
 ;; Shared flat struct layouts (pinned with _Static_assert in ext/ml/rt_safetensors.h).
 (def xa-stp-layout-src ()
@@ -105,14 +106,6 @@
       (let ((hlen i64 (load-u64 lenb 0)))
         (if (or (u< hlen 2) (u> hlen 104857600) (u> hlen (- fsize 8))) (return -1))
         (return hlen)))
-
-    ;; Returns element byte size for safetensors dtype index 0..14, or 0.
-    (def- stp_dtype_size ((dt i64)) -> i64
-      (if (and (>= dt 0) (<= dt 4)) (return 1))
-      (if (and (>= dt 5) (<= dt 8)) (return 2))
-      (if (and (>= dt 9) (<= dt 11)) (return 4))
-      (if (and (>= dt 12) (<= dt 14)) (return 8))
-      (return 0))
 
     ;; Maps packed LE dtype keyword (dlen, w0) to safetensors dtype index 0..14, or -1.
     (def- stp_match_dtype_kw ((dlen i64) (w0 i64)) -> i64
@@ -707,7 +700,7 @@
       (let ((data_len i64 (field-get StpParseDiag err_a diag 0))
             (nt i64 (field-get StpParseDiag err_b diag 0)))
         (field-put! StpParseDiag err_code diag 0 0)
-        (if (or (< nt 0) (u> nt (call-leaf w3_udiv64 (len recs) 112)) (u> nt (shr (len order) 3))) (return -72))
+        (if (or (< nt 0) (u> nt (call-leaf ml_udiv64 (len recs) 112)) (u> nt (shr (len order) 3))) (return -72))
         (let ((i i64 0))
           (while (< i nt)
             (let* ((ro i64 (* i 112))
@@ -722,7 +715,7 @@
                     (progn (field-put! StpParseDiag err_code diag 0 42) (return -42)))
                   (set! numel (* numel dim)))
                 (set! d (+ d 1)))
-              (let ((es i64 (call-leaf stp_dtype_size dt)))
+              (let ((es i64 (call-leaf ml_st_width dt)))
                 (if (!= (umulh numel es) 0)
                   (progn (field-put! StpParseDiag err_code diag 0 43) (return -43)))
                 (let ((nbytes i64 (* numel es))
@@ -798,7 +791,7 @@
     (def stp_as_sort_dedup_names ((recs (slice u8)) (names (slice u8)) (order (slice u8 mut))) -> i64
       (if (or (< (len recs) 0) (< (len names) 0) (< (len order) 0)) (return -72))
       (let ((nt i64 (shr (len order) 3)) (nlen i64 (len names)))
-        (if (u> nt (call-leaf w3_udiv64 (len recs) 112)) (return -72))
+        (if (u> nt (call-leaf ml_udiv64 (len recs) 112)) (return -72))
         (let ((vi i64 0))
           (while (< vi nt)
             (let* ((ro i64 (* vi 112))

@@ -4,6 +4,7 @@
 ;;; cache lookup/LRU eviction, finalist sorting, O(K log K) multi-tensor AdamW operand validation
 ;;; & interval-overlap sweep, and full validation + launch planning for all 11 ViT CUDA verbs.
 ;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--strict-unpriv --visibility hidden).
+;; @fs-prelude: udiv mod put32 get32
 
 ;; Shared flat struct layouts (pinned with _Static_assert in ext/ml/rt_cuda_vit_fused.h).
 (def xa-vit-layout-src ()
@@ -35,27 +36,6 @@
 ;; Core helpers: work sizing, epilogue parser, split-K gate, cache lookup, finalist sort, slot checks.
 (def xa-vit-util-src ()
   '(
-    ;; Unsigned 64-bit integer quotient a / b (b > 0).
-    (def- vit_u64_div ((a i64) (b i64)) -> i64
-      (if (or (= b 0) (u< a b)) (return 0))
-      (let ((sh i64 (- (clz b) (clz a))) (rem i64 a) (q i64 0))
-        (while (>= sh 0)
-          (let ((d i64 (shl b sh)))
-            (if (u>= rem d)
-              (progn (set! rem (- rem d)) (set! q (bit-or q (shl 1 sh))))))
-          (set! sh (- sh 1)))
-        (return q)))
-
-    ;; Unsigned 64-bit integer remainder a % b (b > 0).
-    (def- vit_u64_rem ((a i64) (b i64)) -> i64
-      (if (or (= b 0) (u< a b)) (return a))
-      (let ((sh i64 (- (clz b) (clz a))) (rem i64 a))
-        (while (>= sh 0)
-          (let ((d i64 (shl b sh)))
-            (if (u>= rem d) (set! rem (- rem d))))
-          (set! sh (- sh 1)))
-        (return rem)))
-
     ;; f32 elements of optional VIT_ATTN_FWD split-key workspace.
     (def vit_as_split_work ((b i64)) -> i64
       (return (* 3 (+ (* (* b 197) 768) (* (* (* 2 b) 12) 197)))))
@@ -159,14 +139,6 @@
 ;; O(1) open-addressing hash (1024 buckets, backward-shift delete) + O(1) doubly-linked LRU cache (512 entries).
 (def xa-vit-cache-src ()
   '(
-    ;; Signed 32-bit load/store helpers for RtVitCacheIdx (10256B: hdr[4], prev[512], next[512], hslot[512], htab[1024]).
-    (def- vit_i32_get ((buf (slice u8)) (off i64)) -> i64
-      (return (sar (shl (load-u32 buf off) 32) 32)))
-
-    (def- vit_i32_put ((buf (slice u8 mut)) (off i64) (v i64)) -> i64
-      (put-u32! buf off (bit-and v 4294967295))
-      (return 0))
-
     ;; Hashes the 9 VitGemmKey shape fields at keys[off+16..off+88) to bucket in [0, 1024).
     (def- vit_key_hash ((keys (slice u8)) (off i64)) -> i64
       (let ((h i64 -3750763034362895579) (i i64 2))
@@ -188,54 +160,54 @@
 
     ;; Lazily initializes RtVitCacheIdx when inited == 0.
     (def- vit_cache_init ((idx (slice u8 mut))) -> i64
-      (if (!= (call-leaf vit_i32_get idx 12) 0) (return 0))
+      (if (!= (call-leaf ml_get_i32 idx 12) 0) (return 0))
       (let ((ign i64 0) (i i64 0))
-        (set! ign (call-leaf vit_i32_put idx 0 -1))
-        (set! ign (call-leaf vit_i32_put idx 4 -1))
-        (set! ign (call-leaf vit_i32_put idx 8 0))
-        (set! ign (call-leaf vit_i32_put idx 12 1))
+        (set! ign (call-leaf ml_put_i32 idx 0 -1))
+        (set! ign (call-leaf ml_put_i32 idx 4 -1))
+        (set! ign (call-leaf ml_put_i32 idx 8 0))
+        (set! ign (call-leaf ml_put_i32 idx 12 1))
         (while (< i 512)
-          (set! ign (call-leaf vit_i32_put idx (+ 16 (shl i 2)) -1))
-          (set! ign (call-leaf vit_i32_put idx (+ 2064 (shl i 2)) (if (< (+ i 1) 512) (+ i 1) -1)))
-          (set! ign (call-leaf vit_i32_put idx (+ 4112 (shl i 2)) -1))
+          (set! ign (call-leaf ml_put_i32 idx (+ 16 (shl i 2)) -1))
+          (set! ign (call-leaf ml_put_i32 idx (+ 2064 (shl i 2)) (if (< (+ i 1) 512) (+ i 1) -1)))
+          (set! ign (call-leaf ml_put_i32 idx (+ 4112 (shl i 2)) -1))
           (set! i (+ i 1)))
         (set! i 0)
         (while (< i 1024)
-          (set! ign (call-leaf vit_i32_put idx (+ 6160 (shl i 2)) -1))
+          (set! ign (call-leaf ml_put_i32 idx (+ 6160 (shl i 2)) -1))
           (set! i (+ i 1)))
         (return ign)))
 
     ;; O(1) unlink slot s from doubly-linked LRU list.
     (def- vit_lru_unlink ((idx (slice u8 mut)) (s i64)) -> i64
-      (let ((pr i64 (call-leaf vit_i32_get idx (+ 16 (shl s 2))))
-            (nx i64 (call-leaf vit_i32_get idx (+ 2064 (shl s 2))))
+      (let ((pr i64 (call-leaf ml_get_i32 idx (+ 16 (shl s 2))))
+            (nx i64 (call-leaf ml_get_i32 idx (+ 2064 (shl s 2))))
             (ign i64 0))
-        (if (and (>= pr 0) (< pr 512)) (set! ign (call-leaf vit_i32_put idx (+ 2064 (shl pr 2)) nx))
-          (set! ign (call-leaf vit_i32_put idx 0 nx)))
-        (if (and (>= nx 0) (< nx 512)) (set! ign (call-leaf vit_i32_put idx (+ 16 (shl nx 2)) pr))
-          (set! ign (call-leaf vit_i32_put idx 4 pr)))
-        (set! ign (call-leaf vit_i32_put idx (+ 16 (shl s 2)) -1))
-        (set! ign (call-leaf vit_i32_put idx (+ 2064 (shl s 2)) -1))
+        (if (and (>= pr 0) (< pr 512)) (set! ign (call-leaf ml_put_i32 idx (+ 2064 (shl pr 2)) nx))
+          (set! ign (call-leaf ml_put_i32 idx 0 nx)))
+        (if (and (>= nx 0) (< nx 512)) (set! ign (call-leaf ml_put_i32 idx (+ 16 (shl nx 2)) pr))
+          (set! ign (call-leaf ml_put_i32 idx 4 pr)))
+        (set! ign (call-leaf ml_put_i32 idx (+ 16 (shl s 2)) -1))
+        (set! ign (call-leaf ml_put_i32 idx (+ 2064 (shl s 2)) -1))
         (return ign)))
 
     ;; O(1) push slot s to MRU head of doubly-linked LRU list.
     (def- vit_lru_push_head ((idx (slice u8 mut)) (s i64)) -> i64
-      (let ((hd i64 (call-leaf vit_i32_get idx 0)) (ign i64 0))
-        (set! ign (call-leaf vit_i32_put idx (+ 16 (shl s 2)) -1))
-        (set! ign (call-leaf vit_i32_put idx (+ 2064 (shl s 2)) hd))
-        (if (and (>= hd 0) (< hd 512)) (set! ign (call-leaf vit_i32_put idx (+ 16 (shl hd 2)) s))
-          (set! ign (call-leaf vit_i32_put idx 4 s)))
-        (set! ign (call-leaf vit_i32_put idx 0 s))
+      (let ((hd i64 (call-leaf ml_get_i32 idx 0)) (ign i64 0))
+        (set! ign (call-leaf ml_put_i32 idx (+ 16 (shl s 2)) -1))
+        (set! ign (call-leaf ml_put_i32 idx (+ 2064 (shl s 2)) hd))
+        (if (and (>= hd 0) (< hd 512)) (set! ign (call-leaf ml_put_i32 idx (+ 16 (shl hd 2)) s))
+          (set! ign (call-leaf ml_put_i32 idx 4 s)))
+        (set! ign (call-leaf ml_put_i32 idx 0 s))
         (return ign)))
 
     ;; O(1) expected backward-shift delete of slot s from open-addressing htab[1024] (zero tombstones, bounded).
     (def- vit_htab_remove ((keys (slice u8)) (idx (slice u8 mut)) (s i64)) -> i64
-      (let ((pos i64 (call-leaf vit_i32_get idx (+ 4112 (shl s 2)))) (ign i64 0))
+      (let ((pos i64 (call-leaf ml_get_i32 idx (+ 4112 (shl s 2)))) (ign i64 0))
         (if (or (< pos 0) (>= pos 1024)) (return 0))
-        (set! ign (call-leaf vit_i32_put idx (+ 4112 (shl s 2)) -1))
+        (set! ign (call-leaf ml_put_i32 idx (+ 4112 (shl s 2)) -1))
         (let ((i i64 pos) (j i64 (bit-and (+ pos 1) 1023)) (step i64 0))
           (while (< step 1024)
-            (let ((e i64 (call-leaf vit_i32_get idx (+ 6160 (shl j 2)))))
+            (let ((e i64 (call-leaf ml_get_i32 idx (+ 6160 (shl j 2)))))
               (if (< e 0) (break))
               (if (>= e 512) (return -1))
               (let* ((home i64 (call-leaf vit_key_hash keys (* e 88)))
@@ -243,12 +215,12 @@
                      (dj_i i64 (bit-and (- j i) 1023)))
                 (if (>= dj_h dj_i)
                   (progn
-                    (set! ign (call-leaf vit_i32_put idx (+ 6160 (shl i 2)) e))
-                    (set! ign (call-leaf vit_i32_put idx (+ 4112 (shl e 2)) i))
+                    (set! ign (call-leaf ml_put_i32 idx (+ 6160 (shl i 2)) e))
+                    (set! ign (call-leaf ml_put_i32 idx (+ 4112 (shl e 2)) i))
                     (set! i j))))
               (set! j (bit-and (+ j 1) 1023))
               (set! step (+ step 1))))
-          (set! ign (call-leaf vit_i32_put idx (+ 6160 (shl i 2)) -1))
+          (set! ign (call-leaf ml_put_i32 idx (+ 6160 (shl i 2)) -1))
           (return ign))))
 
     ;; O(1) lookup of key in 512-entry cache; promotes hit to MRU head and returns slot [0..512), or -1 on miss.
@@ -257,7 +229,7 @@
       (let ((ign i64 (call-leaf vit_cache_init idx))
             (pos i64 (call-leaf vit_key_hash key 0)) (step i64 0))
         (while (< step 1024)
-          (let ((e i64 (call-leaf vit_i32_get idx (+ 6160 (shl pos 2)))))
+          (let ((e i64 (call-leaf ml_get_i32 idx (+ 6160 (shl pos 2)))))
             (if (< e 0) (return -1))
             (if (>= e 512) (return -1))
             (if (!= (call-leaf vit_key_eq keys (* e 88) key) 0)
@@ -273,15 +245,15 @@
     (def vit_as_gemm_cache_insert ((keys (slice u8 mut)) (idx (slice u8 mut)) (key (slice u8))) -> i64
       (if (or (< (len keys) 45056) (< (len idx) 10256) (< (len key) 88)) (return -1))
       (let ((ign i64 (call-leaf vit_cache_init idx))
-            (fh i64 (call-leaf vit_i32_get idx 8)) (s i64 -1) (ev i64 0))
+            (fh i64 (call-leaf ml_get_i32 idx 8)) (s i64 -1) (ev i64 0))
         (if (>= fh 0)
           (progn
             (if (>= fh 512) (return -1))
             (set! s fh)
-            (set! ign (call-leaf vit_i32_put idx 8 (call-leaf vit_i32_get idx (+ 2064 (shl s 2)))))
-            (set! ign (call-leaf vit_i32_put idx (+ 2064 (shl s 2)) -1)))
+            (set! ign (call-leaf ml_put_i32 idx 8 (call-leaf ml_get_i32 idx (+ 2064 (shl s 2)))))
+            (set! ign (call-leaf ml_put_i32 idx (+ 2064 (shl s 2)) -1)))
           (progn
-            (set! s (call-leaf vit_i32_get idx 4))
+            (set! s (call-leaf ml_get_i32 idx 4))
             (if (or (< s 0) (>= s 512)) (return -1))
             (set! ign (call-leaf vit_lru_unlink idx s))
             (if (< (call-leaf vit_htab_remove keys idx s) 0) (return -1))
@@ -293,10 +265,10 @@
             (set! k (+ k 1))))
         (let ((pos i64 (call-leaf vit_key_hash key 0)) (step i64 0))
           (while (< step 1024)
-            (if (< (call-leaf vit_i32_get idx (+ 6160 (shl pos 2))) 0)
+            (if (< (call-leaf ml_get_i32 idx (+ 6160 (shl pos 2))) 0)
               (progn
-                (set! ign (call-leaf vit_i32_put idx (+ 6160 (shl pos 2)) s))
-                (set! ign (call-leaf vit_i32_put idx (+ 4112 (shl s 2)) pos))
+                (set! ign (call-leaf ml_put_i32 idx (+ 6160 (shl pos 2)) s))
+                (set! ign (call-leaf ml_put_i32 idx (+ 4112 (shl s 2)) pos))
                 (break)))
             (set! pos (bit-and (+ pos 1) 1023))
             (set! step (+ step 1))))
@@ -422,10 +394,10 @@
                (clsp i64 (field-get VitSlot present slots 144)) (posp i64 (field-get VitSlot present slots 192))
                (xop i64 (field-get VitSlot present slots 336)))
           (if (or (< d0 1) (> d0 1398101) (and (!= d1 0) (!= d1 1))) (return -1))
-          (if (and (!= d1 0) (or (!= (call-leaf vit_u64_rem d0 197) 0) (!= resp 0) (!= rbp 0) (= clsp 0) (= posp 0)))
+          (if (and (!= d1 0) (or (!= (call-leaf ml_rem_or_self d0 197) 0) (!= resp 0) (!= rbp 0) (= clsp 0) (= posp 0)))
             (return -1))
           (if (and (= d1 0) (or (!= clsp 0) (!= posp 0))) (return -1))
-          (let ((na i64 (if (!= d1 0) (* (* (call-leaf vit_u64_div d0 197) 196) 768) md)))
+          (let ((na i64 (if (!= d1 0) (* (* (call-leaf ml_udiv64 d0 197) 196) 768) md)))
             (if (or (= (call-leaf vit_need slots 0 1 3 na) 0) (= (call-leaf vit_need slots 1 0 3 md) 0)
                     (= (call-leaf vit_need slots 2 0 1 768) 0) (= (call-leaf vit_need slots 3 0 1 768) 0)
                     (= (call-leaf vit_need slots 4 0 1 np) 0) (= (call-leaf vit_need slots 5 1 1 768) 0)

@@ -7,6 +7,7 @@
 ;;;
 ;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln with --strict-unpriv --visibility hidden
 ;;; (zero undefined symbols, zero relocations, zero libc calls, zero FPU/SIMD, zero allocation).
+;; @fs-prelude: udiv urem mul overlap
 
 ;; Returns the Typed Alien-S module forms for FA4 sm_100, POSIX SHM ring, and RecSys quant leaves.
 (def xa-w4d-fa4-shm-rq-leaves-src ()
@@ -46,13 +47,6 @@
       (gx u64) (gy u64) (bx u64) (aux0 u64) (aux1 u64) (aux2 u64) (aux3 u64))
 
     ;; -----------------------------------------------------------------------
-    ;; Shared O(1) unsigned division, remainder, and overlap helpers
-    ;; -----------------------------------------------------------------------
-
-    ;; Shared pure-integer helpers spliced by build_fs_leaf_obj.aln (zero duplication, 0 UND).
-    ;; @fs-helpers: w4d_fsr_ udiv urem ovlp_rng mul2
-
-    ;; -----------------------------------------------------------------------
     ;; Part 3A: ext/ml/rt_cuda_flash_fa4_sm100.h TMA & launch planning
     ;; -----------------------------------------------------------------------
 
@@ -63,7 +57,7 @@
       (let ((bh i64 (* b hq)))
         (if (u> bh 2147483647) (return 0))
         (let* ((num i64 (+ seq (- tile 1)))
-               (nt i64 (if (u< num seq) 0 (call-leaf w4d_fsr_udiv num tile))))
+               (nt i64 (if (u< num seq) 0 (call-leaf ml_udiv64 num tile))))
           (if (or (= nt 0) (!= (umulh bh nt) 0)) (return 0))
           (let ((nw i64 (* bh nt)))
             (if (or (= nw 0) (u> nw 1073741823)) (return 0))
@@ -154,7 +148,7 @@
              (nsms i64 (field-get W4dFa4LaunchReq num_sms req 0)))
         (field-put! W4dFa4LaunchPlan variant out 0 0)
         (if (or (u> mode 2) (or (!= d 128) (or (< b 1) (or (< hq 1) (or (< hkv 1)
-              (or (!= (call-leaf w4d_fsr_urem hq hkv) 0)
+              (or (!= (call-leaf ml_urem hq hkv) 0)
                   (or (= (field-get W4dFa4LaunchReq ptr_req_nz req 0) 0)
                       (or (!= (bit-and (field-get W4dFa4LaunchReq ptr_or16 req 0) 15) 0)
                           (!= (bit-and (field-get W4dFa4LaunchReq ptr_or4 req 0) 3) 0)))))))))
@@ -398,7 +392,7 @@
                 (= (field-get W4dRqSlot present slots ob) 0)) (return 0))
         (let ((pa i64 (field-get W4dRqSlot ptr slots oa)) (pb i64 (field-get W4dRqSlot ptr slots ob)))
           (if (or (= pa 0) (= pb 0)) (return 0))
-          (return (call-leaf w4d_fsr_ovlp_rng
+          (return (call-leaf ml_ranges_overlap
                              pa (field-get W4dRqSlot nbytes slots oa)
                              pb (field-get W4dRqSlot nbytes slots ob))))))
 
@@ -430,7 +424,7 @@
             (p4 i64 (field-get W4dRqReq p4 req 0)) (p5 i64 (field-get W4dRqReq p5 req 0))
             (f0 i64 (field-get W4dRqReq f0 req 0)))
         (if (= op 0)
-          (let ((mk i64 (call-leaf w4d_fsr_mul2 p0 p1))
+          (let ((mk i64 (call-leaf ml_mul p0 p1))
                 (sb_p i64 (field-get W4dRqSlot present slots 48))
                 (sr_p i64 (field-get W4dRqSlot present slots 96))
                 (si_p i64 (field-get W4dRqSlot present slots 144))
@@ -466,7 +460,7 @@
               (field-put! W4dRqPlan bx out 0 256) (field-put! W4dRqPlan aux0 out 0 bf32)
               (return 0))))
         (if (= op 1)
-          (let ((mk i64 (call-leaf w4d_fsr_mul2 p0 p1))
+          (let ((mk i64 (call-leaf ml_mul p0 p1))
                 (sb_p i64 (field-get W4dRqSlot present slots 48))
                 (sr_p i64 (field-get W4dRqSlot present slots 96))
                 (odt i64 (field-get W4dRqSlot dtype slots 144))
@@ -505,17 +499,17 @@
                                 (or (and (!= odt 2) (!= odt 4))
                                     (!= (field-get W4dRqSlot dtype slots 240) 8))))))
               (return -1))
-            (let* ((tb i64 (call-leaf w4d_fsr_mul2 p1 p0))
-                   (tmp i64 (call-leaf w4d_fsr_mul2 p0 p3))
-                   (on i64 (call-leaf w4d_fsr_mul2 tmp p2))
+            (let* ((tb i64 (call-leaf ml_mul p1 p0))
+                   (tmp i64 (call-leaf ml_mul p0 p3))
+                   (on i64 (call-leaf ml_mul tmp p2))
                    (sqn i64 (field-get W4dRqSlot numel slots 0)))
               (if (or (< tb 0) (or (>= tb 9223372036854775807) (or (< on 0)
                     (or (< (field-get W4dRqSlot numel slots 96) (+ p1 1))
                         (or (< (field-get W4dRqSlot numel slots 192) (+ tb 1))
                             (or (< (field-get W4dRqSlot numel slots 240) on)
-                                (or (< sqn 0) (!= (call-leaf w4d_fsr_urem sqn p2) 0))))))))
+                                (or (< sqn 0) (!= (call-leaf ml_urem sqn p2) 0))))))))
                 (return -1))
-              (let ((trows i64 (call-leaf w4d_fsr_udiv sqn p2)))
+              (let ((trows i64 (call-leaf ml_udiv64 sqn p2)))
                 (if (or (< (field-get W4dRqSlot numel slots 48) trows)
                         (or (!= (call-leaf w4d_rq_ovlp slots 5 0) 0) (or (!= (call-leaf w4d_rq_ovlp slots 5 1) 0)
                             (or (!= (call-leaf w4d_rq_ovlp slots 5 2) 0) (or (!= (call-leaf w4d_rq_ovlp slots 5 3) 0)
@@ -531,7 +525,7 @@
                   (field-put! W4dRqPlan aux3 out 0 (if (= odt 4) 1 0))
                   (return 0))))))
         (if (= op 3)
-          (let ((mk i64 (call-leaf w4d_fsr_mul2 p0 p1))
+          (let ((mk i64 (call-leaf ml_mul p0 p1))
                 (sr_p i64 (field-get W4dRqSlot present slots 48))
                 (si_p i64 (field-get W4dRqSlot present slots 144))
                 (so_p i64 (field-get W4dRqSlot present slots 192))
@@ -575,9 +569,9 @@
             (p2 i64 (field-get W4dRqReq p2 req 0)) (p3 i64 (field-get W4dRqReq p3 req 0))
             (f0 i64 (bit-and (field-get W4dRqReq f0 req 0) 4294967295)))
         (if (= op 4)
-          (let* ((bf i64 (call-leaf w4d_fsr_mul2 p0 p1)) (bfd i64 (call-leaf w4d_fsr_mul2 bf p3))
-                 (bkr i64 (call-leaf w4d_fsr_mul2 p0 p2)) (bkrd i64 (call-leaf w4d_fsr_mul2 bkr p3))
-                 (fk i64 (call-leaf w4d_fsr_mul2 p1 p2)) (bfk i64 (call-leaf w4d_fsr_mul2 p0 fk)))
+          (let* ((bf i64 (call-leaf ml_mul p0 p1)) (bfd i64 (call-leaf ml_mul bf p3))
+                 (bkr i64 (call-leaf ml_mul p0 p2)) (bkrd i64 (call-leaf ml_mul bkr p3))
+                 (fk i64 (call-leaf ml_mul p1 p2)) (bfk i64 (call-leaf ml_mul p0 fk)))
             (if (or (< p0 1) (or (> p0 65535) (or (< p1 1) (or (< p2 1) (or (< p3 1)
                   (or (< bfd 0) (or (< bkrd 0) (or (< bfk 0)
                       (or (= (call-leaf w4d_rq_fits slots 0 8 bfd 2) 0)
@@ -587,7 +581,7 @@
               (return -1))
             (if (and (= (bit-and p1 15) 0) (and (= (bit-and p2 7) 0) (= (bit-and p3 15) 0)))
               (let* ((tpb i64 (* (shr p1 4) (shr p2 3)))
-                     (tw i64 (call-leaf w4d_fsr_mul2 p0 tpb))
+                     (tw i64 (call-leaf ml_mul p0 tpb))
                      (gx i64 (if (< tw 0) -1 (shr (+ tw 7) 3))))
                 (if (or (< gx 1) (u> gx 2147483647)) (return -1))
                 (field-put! W4dRqPlan gx out 0 gx) (field-put! W4dRqPlan gy out 0 1)
@@ -597,8 +591,8 @@
                 (field-put! W4dRqPlan gx out 0 gx) (field-put! W4dRqPlan gy out 0 p0)
                 (field-put! W4dRqPlan bx out 0 256) (return 0)))))
         (if (= op 5)
-          (let* ((bs i64 (call-leaf w4d_fsr_mul2 p0 p1)) (bsh i64 (call-leaf w4d_fsr_mul2 bs p2))
-                 (tot i64 (call-leaf w4d_fsr_mul2 bsh p3)) (sh i64 (call-leaf w4d_fsr_mul2 p1 p2)))
+          (let* ((bs i64 (call-leaf ml_mul p0 p1)) (bsh i64 (call-leaf ml_mul bs p2))
+                 (tot i64 (call-leaf ml_mul bsh p3)) (sh i64 (call-leaf ml_mul p1 p2)))
             (if (or (< p0 1) (or (> p0 65535) (or (< p1 1) (or (< p2 1) (or (< p3 1)
                   (or (< tot 0) (or (< sh 0)
                       (or (= (call-leaf w4d_rq_fits slots 0 8 tot 2) 0)
@@ -614,7 +608,7 @@
               (field-put! W4dRqPlan gx out 0 gx) (field-put! W4dRqPlan gy out 0 p0)
               (field-put! W4dRqPlan bx out 0 256) (return 0))))
         (if (= op 6)
-          (let ((mk i64 (call-leaf w4d_fsr_mul2 p0 p1))
+          (let ((mk i64 (call-leaf ml_mul p0 p1))
                 (sdb_p i64 (field-get W4dRqSlot present slots 144)))
             (if (or (< p0 1) (or (< p1 1) (or (< p2 0) (or (> p2 2) (or (< mk 0)
                   (or (= (call-leaf w4d_rq_fits slots 0 8 mk 2) 0)

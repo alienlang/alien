@@ -5,6 +5,7 @@
 ;;; (find/insert/match/release/invalidate/zero-clear/slot-handle/sizing), packed FP32
 ;;; 32-column panel transposition, B^T tail/padding packing, and panel-mask/worker planning.
 ;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--strict-unpriv --verify-ir --visibility hidden).
+;; @fs-prelude: mul-ok
 
 ;; Shared flat struct layouts (pinned with _Static_assert in ext/ml/rt_gemm.h).
 (def xa-gm-layout-src ()
@@ -38,12 +39,6 @@
 ;; Exact 128-bit overflow checks and work/coverage predicates.
 (def xa-gm-util-src ()
   '(
-    ;; Returns 1 iff a >= 0, b >= 0, and a * b fits in signed i64 (<= INT64_MAX).
-    (def- gm_mul_pos_ok ((a i64) (b i64)) -> i64
-      (if (or (< a 0) (< b 0)) (return 0))
-      (if (!= (umulh a b) 0) (return 0))
-      (return (if (>= (* a b) 0) 1 0)))
-
     ;; Returns 1 iff nb, m, n, k > 0 and nb * m * n * k >= min_work without 64-bit overflow.
     (def gemm_as_work_ge ((nb i64) (m i64) (n i64) (k i64) (min_work i64)) -> i64
       (if (or (<= nb 0) (<= m 0) (<= n 0) (<= k 0)) (return 0))
@@ -219,14 +214,14 @@
              (nb i64 (field-get GemmGridPlan nb plan 0))
              (exact i64 (field-get GemmGridPlan gm plan 0)))
         (if (or (<= nb 0) (<= m 0) (<= n 0) (<= k 0)) (return 0))
-        (if (or (= (call-leaf gm_mul_pos_ok m k) 0)
-                (= (call-leaf gm_mul_pos_ok k n) 0)
-                (= (call-leaf gm_mul_pos_ok m n) 0))
+        (if (or (= (call-leaf ml_mul_ok m k) 0)
+                (= (call-leaf ml_mul_ok k n) 0)
+                (= (call-leaf ml_mul_ok m n) 0))
           (return 0))
         (let ((mk i64 (* m k)) (kn i64 (* k n)) (mn i64 (* m n)))
-          (if (or (= (call-leaf gm_mul_pos_ok nb mk) 0)
-                  (= (call-leaf gm_mul_pos_ok nb kn) 0)
-                  (= (call-leaf gm_mul_pos_ok nb mn) 0))
+          (if (or (= (call-leaf ml_mul_ok nb mk) 0)
+                  (= (call-leaf ml_mul_ok nb kn) 0)
+                  (= (call-leaf ml_mul_ok nb mn) 0))
             (return 0))
           (let ((bmk i64 (* nb mk)) (bkn i64 (* nb kn)) (bmn i64 (* nb mn)))
             (if (!= exact 0)
@@ -514,9 +509,9 @@
     (def gemm_as_wpack_f32_bytes ((n i64) (k i64)) -> i64
       (if (or (<= n 0) (<= k 0) (> n 9223372036854775776)) (return -1))
       (let ((np i64 (shr (+ n 31) 5)))
-        (if (= (call-leaf gm_mul_pos_ok np k) 0) (return -1))
+        (if (= (call-leaf ml_mul_ok np k) 0) (return -1))
         (let ((pk i64 (* np k)))
-          (if (= (call-leaf gm_mul_pos_ok pk 128) 0) (return -1))
+          (if (= (call-leaf ml_mul_ok pk 128) 0) (return -1))
           (return (* pk 128)))))))
 
 ;; Packed f32 panel transposition, B^T tail/padding, panel masks, and worker partitioning.
@@ -575,8 +570,8 @@
         (let ((np i64 (shr (+ n 31) 5)))
           (if (> p1 np) (return -1))
           (if (= p0 p1) (return 0))
-          (if (or (= (call-leaf gm_mul_pos_ok n k) 0) (= (call-leaf gm_mul_pos_ok (* n k) 4) 0)
-                  (= (call-leaf gm_mul_pos_ok p1 k) 0) (= (call-leaf gm_mul_pos_ok (* p1 k) 128) 0))
+          (if (or (= (call-leaf ml_mul_ok n k) 0) (= (call-leaf ml_mul_ok (* n k) 4) 0)
+                  (= (call-leaf ml_mul_ok p1 k) 0) (= (call-leaf ml_mul_ok (* p1 k) 128) 0))
             (return -1))
           (if (or (< (len src) (shl (* n k) 2)) (< (len dst) (shl (* p1 k) 7))) (return -1))
           (let ((panel_b i64 (shl k 7)) (p i64 p0))
@@ -616,10 +611,10 @@
         (if (or (<= k 0) (< nc 0) (< kc 0) (< w 1) (> w 4) (> nc pad) (> kc k)) (return -1))
         (if (or (= nc 0) (= kc 0)) (return 0))
         (if (and (< nc pad) (<= nc (- pad 16))) (return -1))
-        (if (or (= (call-leaf gm_mul_pos_ok (- nc 1) k) 0)
+        (if (or (= (call-leaf ml_mul_ok (- nc 1) k) 0)
                 (> kc (- 9223372036854775807 (* (- nc 1) k)))
-                (= (call-leaf gm_mul_pos_ok (+ (* (- nc 1) k) kc) 4) 0)
-                (= (call-leaf gm_mul_pos_ok kc 256) 0))
+                (= (call-leaf ml_mul_ok (+ (* (- nc 1) k) kc) 4) 0)
+                (= (call-leaf ml_mul_ok kc 256) 0))
           (return -1))
         (if (or (< (len src) (shl (+ (* (- nc 1) k) kc) 2))
                 (< (len dst) (shl (+ (shl (- kc 1) 6) pad) 2)))

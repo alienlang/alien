@@ -43,6 +43,7 @@
 ;;; - PT_EMB_LAZY_FLUSH p m v sh last_step state hist D V b1 b2 eps max_hist.
 ;;; - PT_STREAM_FORK, PT_STREAM_USE 0|1 and PT_STREAM_JOIN switch between the compute and auxiliary streams.
 ;;; - PT_RESOURCES: live slot, graph, event, optimizer list and group counts plus epoch depth (leak checks).
+;; @fs-prelude: dtype
 
 ;; Pinned C layouts and launch adapters for stream scratch, normalization and loss.
 (def xa-w2gp-layout-src ()
@@ -143,14 +144,6 @@
     (def- w2gp_f64_gt1 ((bits i64)) -> i64
       (return (if (and (u> bits 4607182418800017408) (u< bits 9218868437227405312)) 1 0)))
 
-    ;; Returns byte width of RtDtype (0 on invalid).
-    (def- w2gp_dt_size ((dt i64)) -> i64
-      (if (or (= dt 0) (= dt 2) (= dt 3)) (return 4))
-      (if (or (= dt 1) (= dt 4) (= dt 5)) (return 8))
-      (if (or (= dt 7) (= dt 8)) (return 2))
-      (if (or (= dt 6) (= dt 9)) (return 1))
-      (return 0))
-
     ;; Returns XF_* bitmask for RtDtype (F32=1, BF16=2, I32=4, I64=8, F16=16).
     (def- w2gp_xf_dtmask ((dt i64)) -> i64
       (if (= dt 0) (return 1))
@@ -185,8 +178,8 @@
         (return 0))
       (let* ((pa i64 (field-get W2gPtArg ptr args off_a))
              (pb i64 (field-get W2gPtArg ptr args off_b))
-             (esa i64 (call-leaf w2gp_dt_size (field-get W2gPtArg dt args off_a)))
-             (esb i64 (call-leaf w2gp_dt_size (field-get W2gPtArg dt args off_b)))
+             (esa i64 (call-leaf ml_rt_dtype_size (field-get W2gPtArg dt args off_a)))
+             (esb i64 (call-leaf ml_rt_dtype_size (field-get W2gPtArg dt args off_b)))
              (ab i64 (if (!= (umulh na esa) 0) -1 (* na esa)))
              (bb i64 (if (!= (umulh nb esb) 0) -1 (* nb esb))))
         (return (call-leaf w2gp_as_bytes_overlap pa ab pb bb))))
@@ -522,7 +515,7 @@
           (if (!= rc 0) (return rc)))
         (let* ((dt i64 (field-get W2gPtArg dt x_arg 0))
                (px i64 (field-get W2gPtArg ptr x_arg 0))
-               (es i64 (call-leaf w2gp_dt_size dt))
+               (es i64 (call-leaf ml_rt_dtype_size dt))
                (nb i64 (if (!= (umulh n es) 0) -1 (* n es))))
           (if (!= (call-leaf w2gp_as_bytes_overlap px nb bptr 16) 0) (return -2))
           (let* ((blks i64 (shr (+ n 255) 8))

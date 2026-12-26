@@ -7,6 +7,7 @@
 ;;;
 ;;; Compiled ahead of time via ext/ml/kernels/build_fs_leaf_obj.aln with --strict-unpriv --visibility hidden
 ;;; (zero undefined symbols, zero relocations, zero libc calls, zero dynamic allocation).
+;; @fs-prelude: udiv w4t overlap divides limit
 
 ;; Returns the Typed Alien-S module forms for LoRA, MLA FP8, Llama-4, Omni Talker, and Sparse24 leaves.
 (def xa-w4e-cuda-ops-leaves-src ()
@@ -25,11 +26,8 @@
       (v0 u64) (v1 u64) (v2 u64) (v3 u64) (v4 u64) (v5 u64) (v6 u64) (v7 u64))
 
     ;; -----------------------------------------------------------------------
-    ;; Shared trap-free arithmetic, slot-fit, and overlap helpers
+    ;; Shared trap-free arithmetic, slot-fit, and overlap helpers (via @fs-prelude)
     ;; -----------------------------------------------------------------------
-
-    ;; Shared pure-integer helpers spliced by build_fs_leaf_obj.aln (zero duplication, 0 UND).
-    ;; @fs-helpers: w4e_c_ udiv divides umul_le ovlp_rng
 
     ;; Returns 1 iff non-negative signed a * b + c fits in signed i64 (0 <= a, b, c).
     (def- w4e_c_mad_ok ((a i64) (b i64) (c i64)) -> i64
@@ -81,10 +79,6 @@
         (if (!= (field-get W4eCSlot dtype slots off) wdt) (return 0))
         (let ((num i64 (field-get W4eCSlot numel slots off)))
           (return (if (or (< need 0) (< num need)) 0 1)))))
-
-    ;; W4T packed words: ceil_div(n, 16) * 16 * (padded_k / 8).
-    (def- w4e_c_w4t_words ((n i64) (pk i64)) -> i64
-      (return (* (shl (shr (+ n 15) 4) 4) (shr pk 3))))
 
     ;; -----------------------------------------------------------------------
     ;; Part E: rt_cuda_lora.h freestanding leaves
@@ -183,7 +177,7 @@
                 (or (<= w 0) (> w 2147483647)))))) (return -1))
         (if (and (!= r 8) (and (!= r 16) (and (!= r 32) (!= r 64)))) (return -1))
         (let ((ps i64 (* w r)))
-          (if (= (call-leaf w4e_c_umul_le ps ad 34359738368) 0) (return -2))
+          (if (= (call-leaf ml_umul_le ps ad 34359738368) 0) (return -2))
           (let ((low i64 (* b r)) (den i64 (* b w)))
             (if (or (= (call-leaf w4e_lora_slot_ok slots 1 (* ps ad) 1) 0)
                     (or (= (call-leaf w4e_lora_slot_ok slots 2 b 4) 0)
@@ -215,8 +209,8 @@
         (let ((esz i64 (if (= dt 9) 1 (if (or (= dt 2) (or (= dt 3) (= dt 0))) 4 0))))
           (if (or (= esz 0) (or (< num 0) (!= (umulh num esz) 0))) (return 0))
           (let ((bytes i64 (* num esz)))
-            (if (= (call-leaf w4e_c_divides bytes 10304) 0) (return 0))
-            (let ((n i64 (shl (call-leaf w4e_c_udiv bytes 10304) 4)))
+            (if (= (call-leaf ml_divides bytes 10304) 0) (return 0))
+            (let ((n i64 (shl (call-leaf ml_udiv64 bytes 10304) 4)))
               (return (if (u<= n 2147483647) n 0)))))))
 
     ;; Validates MLA ops 0..5: 0=KV_WRITE, 1=ATTN_DEC, 2=ATTN_SIMT, 3=ATTN_TC_BF16, 4=KV_GATHER, 5=PREFILL_ATTN.
@@ -231,7 +225,7 @@
           (let ((ns i64 (call-leaf w4e_mla_fp8_rows slots 8)))
             (if (or (< d0 1) (or (> d0 1048576) (or (< d1 16) (or (> d1 16384)
                     (or (!= (bit-and d1 7) 0) (or (< d2 1) (> d2 4194304))))))) (return -1))
-            (if (or (< ns 16) (= (call-leaf w4e_c_umul_le d0 (+ d1 576) -1) 0)) (return -2))
+            (if (or (< ns 16) (= (call-leaf ml_umul_le d0 (+ d1 576) -1) 0)) (return -2))
             (if (or (= (call-leaf w4e_c_ds_fits slots 0 8 (* d0 (+ d1 576))) 0)
                     (or (= (call-leaf w4e_c_ds_fits slots 1 8 d1) 0)
                         (or (= (call-leaf w4e_c_ds_fits slots 2 8 512) 0)
@@ -253,11 +247,11 @@
             (if (and (!= split 0) (or (= p8 0) (= p9 0))) (return -1))
             (let* ((ns i64 (if (= op 3)
                              (if (!= (call-leaf w4e_c_ds_fits slots 4 8 576) 0)
-                               (call-leaf w4e_c_udiv (field-get W4eCSlot numel slots 160) 576) 0)
+                               (call-leaf ml_udiv64 (field-get W4eCSlot numel slots 160) 576) 0)
                              (call-leaf w4e_mla_fp8_rows slots 4)))
                    (th i64 (* d0 d1)) (tsp i64 (* d0 d6)) (nlat i64 (shl th 9)) (nq i64 (* th 192))
                    (nbt i64 (* d3 d2)) (npo i64 (shl (* tsp d1) 9)) (npm i64 (shl (* tsp d1) 1)))
-              (if (or (= (call-leaf w4e_c_umul_le d5 d6 -1) 0) (u< (* d5 d6) (shl d2 4))) (return -2))
+              (if (or (= (call-leaf ml_umul_le d5 d6 -1) 0) (u< (* d5 d6) (shl d2 4))) (return -2))
               (if (or (< ns 1) (or (u> ns 2147483647)
                       (or (= (call-leaf w4e_c_ds_fits slots 0 8 nlat) 0)
                           (or (= (call-leaf w4e_c_ds_fits slots 1 8 nq) 0)
@@ -280,7 +274,7 @@
             (if (or (< d0 0) (or (> d0 1) (or (< d1 1) (or (> d1 1048576) (or (< d2 1) (> d2 16777216)))))) (return -1))
             (let ((ns i64 (if (!= d0 0) (call-leaf w4e_mla_fp8_rows slots 0)
                             (if (!= (call-leaf w4e_c_ds_fits slots 0 8 576) 0)
-                              (call-leaf w4e_c_udiv (field-get W4eCSlot numel slots 0) 576) 0))))
+                              (call-leaf ml_udiv64 (field-get W4eCSlot numel slots 0) 576) 0))))
               (if (or (< ns 1) (or (u> ns 2147483647) (or (u> d2 (shl d1 4))
                       (or (= (call-leaf w4e_c_ds_fits slots 1 2 d1) 0)
                           (or (= (call-leaf w4e_c_ds_fits slots 2 8 (shl d2 9)) 0)
@@ -320,7 +314,7 @@
                     (or (< d2 128) (or (> d2 65536) (or (!= (bit-and d2 127) 0)
                         (or (< d3 1) (or (> d3 512) (or (< d4 1) (> d4 16)))))))))))) (return -1))
             (let* ((tot i64 (* d0 d4)) (rows i64 (if (!= dn 0) d1 (shl d1 1)))
-                   (words i64 (* d3 (call-leaf w4e_c_w4t_words rows d2)))
+                   (words i64 (* d3 (call-leaf ml_w4t_words rows d2)))
                    (nsc i64 (* (* d3 rows) (shr d2 7)))
                    (oi i64 (if (!= dn 0) 5 4)) (pi i64 (if (!= dn 0) 6 5))
                    (odt i64 (field-get W4eCSlot dtype slots (* oi 40)))
@@ -355,7 +349,7 @@
                     (or (= (call-leaf w4e_c_ds_fits slots 0 sdt d0) 0)
                         (= (call-leaf w4e_c_ds_fits slots 1 sdt d0) 0)))) (return -2))
             (let ((tb i64 (* d1 esz)) (nb i64 (* d0 esz))
-                  (tiles i64 (call-leaf w4e_c_udiv (+ d0 (- d1 1)) d1)))
+                  (tiles i64 (call-leaf ml_udiv64 (+ d0 (- d1 1)) d1)))
               (if (or (!= (bit-and tb 15) 0) (or (u> tb 1048576) (or (!= (bit-and nb 15) 0) (u> tiles 4096)))) (return -2))
               (if (!= (call-leaf w4e_c_overlap slots 0 1) 0) (return -3))
               (field-put! CudaOpPlan v0 out 0 tiles) (field-put! CudaOpPlan v1 out 0 esz)
@@ -377,7 +371,7 @@
                      (ps i64 (+ s0 so_b)) (pd i64 (+ d0p do_b))
                      (pse i64 (+ ps nb)) (pde i64 (+ pd nb)))
                 (if (or (u< ps s0) (or (u< pd d0p) (or (u< pse ps) (u< pde pd)))) (return -2))
-                (if (and (> d2 0) (!= (call-leaf w4e_c_ovlp_rng ps nb pd nb) 0)) (return -3))
+                (if (and (> d2 0) (!= (call-leaf ml_ranges_overlap ps nb pd nb) 0)) (return -3))
                 (field-put! CudaOpPlan v0 out 0 ps) (field-put! CudaOpPlan v1 out 0 pd)
                 (field-put! CudaOpPlan v2 out 0 nb)
                 (return 0)))))
@@ -418,8 +412,8 @@
              (num i64 (field-get W4eCSlot numel slots off))
              (per i64 (shl hkv 11)))
         (if (or (= (bit-and fl 1) 0) (or (!= dt 8) (or (= per 0) (< num 0)))) (return 0))
-        (if (= (call-leaf w4e_c_divides num per) 0) (return 0))
-        (return (shl (call-leaf w4e_c_udiv num per) 4))))
+        (if (= (call-leaf ml_divides num per) 0) (return 0))
+        (return (shl (call-leaf ml_udiv64 num per) 4))))
 
     ;; Unified Llama-4 planner: op 1=ROPE_TABLE, 2=QKV_PREP, 3=CHUNK_TABLE, 4=ATTN, 5=ROUTE, 6=LOAD_W4.
     ;; Returns 0 ok, -1 bad dims, -2 bad slot/size/align, -3 alias.
@@ -439,7 +433,7 @@
         (if (= op 2) ;; QKV_PREP: d0=T d1=hq d2=hkv d3=P d4=flags; slots[0..7], outs={5,6,7}
           (let ()
             (if (or (< d0 1) (or (> d0 1048576) (or (< d1 1) (or (> d1 128) (or (< d2 1) (or (> d2 128)
-                    (or (= (call-leaf w4e_c_divides d1 d2) 0) (or (< d3 1) (or (> d3 4194304) (u> d4 7)))))))))) (return -1))
+                    (or (= (call-leaf ml_divides d1 d2) 0) (or (< d3 1) (or (> d3 4194304) (u> d4 7)))))))))) (return -1))
             (let ((ns i64 (call-leaf w4e_l4_pool_slots slots 6 d2))
                   (ns7 i64 (call-leaf w4e_l4_pool_slots slots 7 d2)))
               (if (or (= ns 0) (or (u> ns 2147483647) (or (!= ns7 ns)
@@ -468,7 +462,7 @@
         (if (= op 4) ;; ATTN: d0=T d1=hq d2=hkv d3=mbps d4=nseq d5=chunk; slots[0..6], out={6}
           (let ()
             (if (or (< d0 1) (or (> d0 4194304) (or (< d1 1) (or (> d1 128) (or (< d2 1) (or (> d2 128)
-                    (or (= (call-leaf w4e_c_divides d1 d2) 0) (or (< d3 1) (or (> d3 16777216)
+                    (or (= (call-leaf ml_divides d1 d2) 0) (or (< d3 1) (or (> d3 16777216)
                         (or (< d4 1) (or (> d4 4096) (or (< d5 0) (> d5 67108864))))))))))))) (return -1))
             (let ((ns i64 (call-leaf w4e_l4_pool_slots slots 1 d2))
                   (ns2 i64 (call-leaf w4e_l4_pool_slots slots 2 d2))
@@ -482,7 +476,7 @@
                               (or (= (call-leaf w4e_c_ds_fits slots 5 2 d0) 0)
                                   (= (call-leaf w4e_c_ds_fits slots 6 8 (shl (* d0 d1) 7)) 0))))) (return -2))
               (if (= (call-leaf w4e_c_disjoint_mask slots 7 64) 0) (return -3))
-              (let* ((g i64 (call-leaf w4e_c_udiv d1 d2)) (nw i64 (if (< g 8) g 8)))
+              (let* ((g i64 (call-leaf ml_udiv64 d1 d2)) (nw i64 (if (< g 8) g 8)))
                 (field-put! CudaOpPlan v0 out 0 (shr (+ d0 15) 4)) (field-put! CudaOpPlan v1 out 0 d2)
                 (field-put! CudaOpPlan v2 out 0 (shl nw 5)) (field-put! CudaOpPlan v3 out 0 (shr ns 4))
                 (return 0)))))
@@ -505,8 +499,8 @@
                         (or (< d5 128) (> d5 16384)))))))))))) (return -1))
             (if (or (!= (bit-and (bit-or d2 (bit-or d3 (bit-or d4 d5))) 127) 0) (> (+ d3 d2) d4)) (return -1))
             (let* ((cnt i64 (if (= d0 0) 1 d0))
-                   (guw i64 (call-leaf w4e_c_w4t_words (shl d2 1) d5))
-                   (dnw i64 (call-leaf w4e_c_w4t_words d5 d2))
+                   (guw i64 (call-leaf ml_w4t_words (shl d2 1) d5))
+                   (dnw i64 (call-leaf ml_w4t_words d5 d2))
                    (gus i64 (* (shl d2 1) (shr d5 7)))
                    (dns i64 (* d5 (shr d2 7)))
                    (cb i64 (shl (if (u> guw dnw) guw dnw) 2))
@@ -542,8 +536,8 @@
             (d4 i64 (field-get CudaOpReq d4 req 0)))
         (if (= op 0) ;; ATTN_DEC: d0=NH d1=NKV d2=max_slots d3=rope_max; slots[0..10], outs={1,2,3}
           (let ()
-            (if (or (< d1 1) (or (> d1 64) (or (< d0 d1) (or (> d0 256) (or (= (call-leaf w4e_c_divides d0 d1) 0)
-                    (or (> (call-leaf w4e_c_udiv d0 d1) 32) (or (< d2 16) (or (> d2 4096)
+            (if (or (< d1 1) (or (> d1 64) (or (< d0 d1) (or (> d0 256) (or (= (call-leaf ml_divides d0 d1) 0)
+                    (or (> (call-leaf ml_udiv64 d0 d1) 32) (or (< d2 16) (or (> d2 4096)
                         (or (!= (bit-and d2 15) 0) (or (< d3 1) (> d3 1048576))))))))))) (return -1))
             (let ((nq i64 (shl (+ d0 (shl d1 1)) 7)) (nc i64 (shl (* d2 d1) 7))
                   (no i64 (shl d0 7)) (nt i64 (shl d3 6)))
@@ -837,10 +831,10 @@
                      (and (>= k 1024) (and (!= hsk 0) (and (>= optin 52224) (and (> skel 0) (and (> sms 0) (> oel 0)))))))))
               (let* ((gxs i64 (shr n 7)) (gys i64 (shr (+ m 63) 6))
                      (bct i64 (* gxs gys)) (tct i64 (* sms 3))
-                     (msk_k i64 (shr k 8)) (msk_b i64 (call-leaf w4e_c_udiv skel oel))
+                     (msk_k i64 (shr k 8)) (msk_b i64 (call-leaf ml_udiv64 skel oel))
                      (msk0 i64 (if (u< msk_k msk_b) msk_k msk_b))
                      (msk i64 (if (u> msk0 16) 16 msk0))
-                     (sk0 i64 (if (> bct 0) (call-leaf w4e_c_udiv (+ tct (- bct 1)) bct) 1))
+                     (sk0 i64 (if (> bct 0) (call-leaf ml_udiv64 (+ tct (- bct 1)) bct) 1))
                      (sk i64 (if (u> sk0 msk) msk sk0)))
                 (if (u>= sk 2)
                   (let* ((fgx0 i64 (shr (+ (shr (+ oel 3) 2) 255) 8))

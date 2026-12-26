@@ -1597,9 +1597,13 @@ $(ML_HSOC_LEAVES_O): $(ML_RT_DIR)/kernels/rt_hopper_soc_leaves.aln build/alien M
 	if command -v nm >/dev/null 2>&1; then und=$$(nm -u "$$tmp"); if [ -n "$$und" ]; then echo "ERROR: undefined symbols in $@: $$und" >&2; exit 1; fi; else echo "[SKIP] nm not found; skipping UND symbol check for $@"; fi; \
 	mv -f -- "$$tmp" "$@"; trap - EXIT
 
+# Both explicit --prelude and source-selected @fs-prelude groups use the same file.
+ML_FS_PRELUDE = $(ML_RT_DIR)/kernels/rt_w3_common_leaves.aln
+
 # Freestanding Typed Alien-S CUDA runtime leaves for ext/ml/rt_cuda_kernels.h.
-$(ML_CK_LEAVES_O): $(ML_RT_DIR)/kernels/rt_cuda_kernels_leaves.aln $(ML_RT_DIR)/kernels/build_fs_leaf_obj.aln build/alien-compiler build/alien build/alien-run build/alien-ir-verify Makefile
+$(ML_CK_LEAVES_O): $(ML_RT_DIR)/kernels/rt_cuda_kernels_leaves.aln $(ML_FS_PRELUDE) $(ML_RT_DIR)/kernels/build_fs_leaf_obj.aln build/alien-compiler build/alien build/alien-run build/alien-ir-verify Makefile
 	@set -eu; $(ML_CHECK_NO_SYMLINK_BUILD_SH); \
+	if [ -L "$(ML_FS_PRELUDE)" ] || [ ! -f "$(ML_FS_PRELUDE)" ]; then echo "ERROR: symlinked or missing prelude refused" >&2; exit 1; fi; \
 	if [ -L "$@" ]; then echo "ERROR: symlinked leaf object refused: $@" >&2; exit 1; fi; \
 	mkdir -p $(ML_RT_BUILD); \
 	$(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib \
@@ -1609,8 +1613,9 @@ $(ML_CK_LEAVES_O): $(ML_RT_DIR)/kernels/rt_cuda_kernels_leaves.aln $(ML_RT_DIR)/
 		--visibility hidden --out $@ --alien build/alien --verifier build/alien-ir-verify
 
 # Freestanding Typed Alien-S Transformer op leaves for ext/ml/rt_cuda_xform_ops.h.
-$(ML_XF_LEAVES_O): $(ML_RT_DIR)/kernels/rt_cuda_xform_leaves.aln $(ML_RT_DIR)/kernels/build_fs_leaf_obj.aln build/alien-compiler build/alien build/alien-run build/alien-ir-verify Makefile
+$(ML_XF_LEAVES_O): $(ML_RT_DIR)/kernels/rt_cuda_xform_leaves.aln $(ML_FS_PRELUDE) $(ML_RT_DIR)/kernels/build_fs_leaf_obj.aln build/alien-compiler build/alien build/alien-run build/alien-ir-verify Makefile
 	@set -eu; $(ML_CHECK_NO_SYMLINK_BUILD_SH); \
+	if [ -L "$(ML_FS_PRELUDE)" ] || [ ! -f "$(ML_FS_PRELUDE)" ]; then echo "ERROR: symlinked or missing prelude refused" >&2; exit 1; fi; \
 	if [ -L "$@" ]; then echo "ERROR: symlinked leaf object refused: $@" >&2; exit 1; fi; \
 	mkdir -p $(ML_RT_BUILD); \
 	$(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib \
@@ -1620,8 +1625,9 @@ $(ML_XF_LEAVES_O): $(ML_RT_DIR)/kernels/rt_cuda_xform_leaves.aln $(ML_RT_DIR)/ke
 		--visibility hidden --out $@ --alien build/alien --verifier build/alien-ir-verify
 
 # Freestanding Typed Alien-S W2G leaves for rt_ffi_{shampoo,swish_ln,sm90a_wgmma}.h and rt_cuda_{moe,pretrain,awq_gptq}.h.
-$(ML_W2G_FFI_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w2g_ffi_leaves.aln $(ML_RT_DIR)/kernels/build_fs_leaf_obj.aln build/alien-compiler build/alien build/alien-run build/alien-ir-verify Makefile
+$(ML_W2G_FFI_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w2g_ffi_leaves.aln $(ML_FS_PRELUDE) $(ML_RT_DIR)/kernels/build_fs_leaf_obj.aln build/alien-compiler build/alien build/alien-run build/alien-ir-verify Makefile
 	@set -eu; $(ML_CHECK_NO_SYMLINK_BUILD_SH); \
+	if [ -L "$(ML_FS_PRELUDE)" ] || [ ! -f "$(ML_FS_PRELUDE)" ]; then echo "ERROR: symlinked or missing prelude refused" >&2; exit 1; fi; \
 	if [ -L "$@" ]; then echo "ERROR: symlinked leaf object refused: $@" >&2; exit 1; fi; \
 	mkdir -p $(ML_RT_BUILD); \
 	$(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib \
@@ -1630,8 +1636,9 @@ $(ML_W2G_FFI_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w2g_ffi_leaves.aln $(ML_RT_DIR)/
 		--quoted-def xa-w2gf-layout-src,xa-w2gf-codec-src,xa-w2gf-common-src,xa-w2gf-shampoo-a-src,xa-w2gf-shampoo-b-src,xa-w2gf-wgmma-a-src,xa-w2gf-wgmma-b-src,xa-w2gf-swish-a-src,xa-w2gf-swish-b-src \
 		--visibility hidden --out $@ --alien build/alien --verifier build/alien-ir-verify
 
-$(ML_W2G_MOE_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w2g_moe_leaves.aln $(ML_RT_DIR)/kernels/build_fs_leaf_obj.aln build/alien-compiler build/alien build/alien-run build/alien-ir-verify Makefile
+$(ML_W2G_MOE_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w2g_moe_leaves.aln $(ML_FS_PRELUDE) $(ML_RT_DIR)/kernels/build_fs_leaf_obj.aln build/alien-compiler build/alien build/alien-run build/alien-ir-verify Makefile
 	@set -eu; $(ML_CHECK_NO_SYMLINK_BUILD_SH); \
+	if [ -L "$(ML_FS_PRELUDE)" ] || [ ! -f "$(ML_FS_PRELUDE)" ]; then echo "ERROR: symlinked or missing prelude refused" >&2; exit 1; fi; \
 	if [ -L "$@" ]; then echo "ERROR: symlinked leaf object refused: $@" >&2; exit 1; fi; \
 	mkdir -p $(ML_RT_BUILD); \
 	$(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib \
@@ -1640,8 +1647,9 @@ $(ML_W2G_MOE_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w2g_moe_leaves.aln $(ML_RT_DIR)/
 		--quoted-def xa-w2gm-layout-src,xa-w2gm-core-a-src,xa-w2gm-core-b-src,xa-w2gm-batch-src,xa-w2gm-ep-src \
 		--visibility hidden --out $@ --alien build/alien --verifier build/alien-ir-verify
 
-$(ML_W2G_PT_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w2g_pretrain_leaves.aln $(ML_RT_DIR)/kernels/build_fs_leaf_obj.aln build/alien-compiler build/alien build/alien-run build/alien-ir-verify Makefile
+$(ML_W2G_PT_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w2g_pretrain_leaves.aln $(ML_FS_PRELUDE) $(ML_RT_DIR)/kernels/build_fs_leaf_obj.aln build/alien-compiler build/alien build/alien-run build/alien-ir-verify Makefile
 	@set -eu; $(ML_CHECK_NO_SYMLINK_BUILD_SH); \
+	if [ -L "$(ML_FS_PRELUDE)" ] || [ ! -f "$(ML_FS_PRELUDE)" ]; then echo "ERROR: symlinked or missing prelude refused" >&2; exit 1; fi; \
 	if [ -L "$@" ]; then echo "ERROR: symlinked leaf object refused: $@" >&2; exit 1; fi; \
 	mkdir -p $(ML_RT_BUILD); \
 	$(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib \
@@ -1650,8 +1658,9 @@ $(ML_W2G_PT_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w2g_pretrain_leaves.aln $(ML_RT_D
 		--quoted-def xa-w2gp-layout-src,xa-w2gp-core-src,xa-w2gp-gemm-src,xa-w2gp-norm-src,xa-w2gp-misc-src,xa-w2gp-rope-src,xa-w2gp-emb-src \
 		--visibility hidden --out $@ --alien build/alien --verifier build/alien-ir-verify
 
-$(ML_W2G_AWQ_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w2g_awq_leaves.aln $(ML_RT_DIR)/kernels/build_fs_leaf_obj.aln build/alien-compiler build/alien build/alien-run build/alien-ir-verify Makefile
+$(ML_W2G_AWQ_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w2g_awq_leaves.aln $(ML_FS_PRELUDE) $(ML_RT_DIR)/kernels/build_fs_leaf_obj.aln build/alien-compiler build/alien build/alien-run build/alien-ir-verify Makefile
 	@set -eu; $(ML_CHECK_NO_SYMLINK_BUILD_SH); \
+	if [ -L "$(ML_FS_PRELUDE)" ] || [ ! -f "$(ML_FS_PRELUDE)" ]; then echo "ERROR: symlinked or missing prelude refused" >&2; exit 1; fi; \
 	if [ -L "$@" ]; then echo "ERROR: symlinked leaf object refused: $@" >&2; exit 1; fi; \
 	mkdir -p $(ML_RT_BUILD); \
 	$(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib \
@@ -1742,9 +1751,10 @@ ML_SPACE := $(empty) $(empty)
 ML_COMMA := ,
 ML_W4_LEAF_MINOS_ARGS := $(if $(DARWIN_HOST),--minos $(MACOS_MINOS),)
 ML_W4_LEAF_COMP_DEPS := $(wildcard build/alien-compiler build/xa_stage2)
-ML_FS_LEAF_DEPS = $(ML_RT_DIR)/kernels/build_fs_leaf_obj.aln build/alien-compiler build/alien build/alien-run build/alien-ir-verify $(ML_RT_PACK_MODE) Makefile
+ML_FS_LEAF_DEPS = $(ML_RT_DIR)/kernels/build_fs_leaf_obj.aln $(ML_FS_PRELUDE) build/alien-compiler build/alien build/alien-run build/alien-ir-verify $(ML_RT_PACK_MODE) Makefile
 define ML_BUILD_FS_LEAF_CMD
 	@set -eu; $(ML_CHECK_NO_SYMLINK_BUILD_SH); \
+	if [ -L "$(ML_FS_PRELUDE)" ] || [ ! -f "$(ML_FS_PRELUDE)" ]; then echo "ERROR: symlinked or missing prelude refused" >&2; exit 1; fi; \
 	if [ -L "$@" ] || [ -d "$@" ]; then echo "ERROR: symlinked or directory leaf object refused: $@" >&2; exit 1; fi; \
 	mkdir -p $(ML_RT_BUILD); \
 	$(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib \
@@ -1866,17 +1876,17 @@ $(ML_W4C_Q3_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w4c_qwen3_dcn_leaves.aln $(ML_FS_
 	$(call ML_BUILD_FS_LEAF_CMD,xa-w4c-qwen3-dcn-leaves-src)
 
 # Freestanding Typed Alien-S Wave 3 (W3A/W3B/W3C/W3D) hidden-visibility leaf modules.
-ML_W3_LEAF_DEPS = $(ML_RT_DIR)/kernels/rt_w3_common_leaves.aln $(ML_FS_LEAF_DEPS)
+ML_W3_LEAF_DEPS = $(ML_FS_LEAF_DEPS)
 define ML_BUILD_W3_LEAF_CMD
 	@set -eu; $(ML_CHECK_NO_SYMLINK_BUILD_SH); \
 	if [ -L "$(ML_RT_DIR)/kernels" ] || [ -L "$<" ] || [ ! -f "$<" ]; then echo "ERROR: symlinked or missing leaf source refused: $<" >&2; exit 1; fi; \
-	if [ -L "$(ML_RT_DIR)/kernels/rt_w3_common_leaves.aln" ] || [ ! -f "$(ML_RT_DIR)/kernels/rt_w3_common_leaves.aln" ]; then echo "ERROR: symlinked or missing prelude refused" >&2; exit 1; fi; \
+	if [ -L "$(ML_FS_PRELUDE)" ] || [ ! -f "$(ML_FS_PRELUDE)" ]; then echo "ERROR: symlinked or missing prelude refused" >&2; exit 1; fi; \
 	if [ -L "$@" ] || [ -d "$@" ]; then echo "ERROR: symlinked or directory leaf object refused: $@" >&2; exit 1; fi; \
 	mkdir -p $(ML_RT_BUILD); \
 	$(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib \
 		$(ML_RT_DIR)/kernels/build_fs_leaf_obj.aln --visibility hidden --cache $(2) \
 		$(if $(DARWIN_HOST),--platform macos --minos $(MACOS_MINOS),) \
-		--prelude $(ML_RT_DIR)/kernels/rt_w3_common_leaves.aln \
+		--prelude $(ML_FS_PRELUDE) \
 		--src $< --quoted-def $(subst $(ML_SPACE),$(ML_COMMA),$(strip $(1))) \
 		--out $@ --alien build/alien --compiler build/alien-compiler --verifier build/alien-ir-verify; \
 	touch -c -h -- "$@"

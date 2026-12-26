@@ -5,6 +5,7 @@
 ;;; step, init policy, family bucket ordering / dedup / failure bitmasks, symbolic routing policy,
 ;;; launch/transpose planning, and unified LT_* verb classification + strict integer token parsing.
 ;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--strict-unpriv --verify-ir --visibility hidden).
+;; @fs-prelude: algo parse-token
 
 ;; Shared flat struct layouts pinned with _Static_assert in ext/ml/rt_cublaslt.h.
 (def xa-w8a-b-layout-src ()
@@ -52,14 +53,6 @@
 ;; Heuristic scanning, query planning, and entry commit/install leaves (4 exports + shared algo-eq helper).
 (def xa-w8a-b-heur-a-src ()
   '(
-    ;; Helper: compares 64-byte RtLtAlgo at a[oa] vs b[ob].
-    (def- w8a_b_algo_eq ((a (slice u8)) (oa i64) (b (slice u8)) (ob i64)) -> i64
-      (let ((i i64 0))
-        (while (< i 8)
-          (if (!= (load-u64 a (+ oa (shl i 3))) (load-u64 b (+ ob (shl i 3)))) (return 0))
-          (set! i (+ i 1)))
-        (return 1)))
-
     ;; Scans RtLtHeuristic[0..count) (96 B stride: algo@0, ws@64, state@72).
     ;; Writes first_valid, first_no_ws, max_valid_ws, valid_count; returns first_valid (-1 if none).
     (def w8a_lt_heur_scan ((hs (slice u8)) (count i64) (max_ws i64) (out (slice u8 mut))) -> i64
@@ -277,7 +270,7 @@
           (let ((off i64 (* i 96)))
             (if (u> (+ off 96) (len hs)) (break))
             (if (and (= (load-u32 hs (+ off 72)) 0) (u<= (load-u64 hs (+ off 64)) max_ws))
-              (if (or (= do_skip 0) (= (call-leaf w8a_b_algo_eq hs off skip_algo 0) 0))
+              (if (or (= do_skip 0) (= (call-leaf ml_algo_eq hs off skip_algo 0) 0))
                 (progn (put! out_idxs n (bit-and i 255)) (set! n (+ n 1))))))
           (set! i (+ i 1)))
         (return n)))
@@ -357,11 +350,11 @@
           (let ((bit i64 (shl 1 i)))
             (if (!= (bit-and pending bit) 0)
               (let ((ai i64 (+ 72 (shl i 6)))
-                    (dup i64 (call-leaf w8a_b_algo_eq fam (+ 72 (shl i 6)) e_algo 0))
+                    (dup i64 (call-leaf ml_algo_eq fam (+ 72 (shl i 6)) e_algo 0))
                     (j i64 0))
                 (while (and (< j 17) (= dup 0))
                   (if (and (!= (bit-and warmed (shl 1 j)) 0)
-                           (!= (call-leaf w8a_b_algo_eq fam (+ 72 (shl j 6)) fam ai) 0))
+                           (!= (call-leaf ml_algo_eq fam (+ 72 (shl j 6)) fam ai) 0))
                     (set! dup 1))
                   (set! j (+ j 1)))
                 (if (!= dup 0)
@@ -371,7 +364,7 @@
                     (let ((q i64 0))
                       (while (and (< q n) (= dup 0))
                         (let ((qi i64 (at out_idxs q)))
-                          (if (!= (call-leaf w8a_b_algo_eq fam (+ 72 (shl qi 6)) fam ai) 0)
+                          (if (!= (call-leaf ml_algo_eq fam (+ 72 (shl qi 6)) fam ai) 0)
                             (set! dup 1)))
                         (set! q (+ q 1))))
                     (if (!= dup 0)
@@ -473,25 +466,12 @@
         (field-put! W8aLaunchPlan tr_bytes out 0 tr_b)
         (return 1)))
 
-    ;; Helper: parses strict unsigned decimal u64 from buf[off..off+slen) matching rt_parse_u64.
-    (def- w8a_b_parse_u64 ((buf (slice u8)) (off i64) (slen i64) (out (slice u8 mut)) (ooff i64)) -> i64
-      (if (or (< off 0) (<= slen 0) (> slen (len buf)) (> off (- (len buf) slen))) (return 0))
-      (let ((i i64 0) (v i64 0))
-        (while (< i slen)
-          (let ((d i64 (- (at buf (+ off i)) 48)))
-            (if (or (< d 0) (> d 9)) (return 0))
-            (if (or (u> v 1844674407370955161) (and (= v 1844674407370955161) (> d 5))) (return 0))
-            (set! v (+ (* v 10) d)))
-          (set! i (+ i 1)))
-        (put-u64! out ooff v)
-        (return 1)))
-
     ;; Helper: parses strict signed decimal i32 from buf[off..off+slen) matching rt_parse_int.
     (def- w8a_b_parse_i32 ((buf (slice u8)) (off i64) (slen i64) (out (slice u8 mut)) (ooff i64)) -> i64
       (if (or (< off 0) (<= slen 0) (> slen (len buf)) (> off (- (len buf) slen))) (return 0))
       (let ((neg i64 (if (= (at buf off) 45) 1 0)))
         (if (= slen neg) (return 0))
-        (if (= (call-leaf w8a_b_parse_u64 buf (+ off neg) (- slen neg) out ooff) 0) (return 0))
+        (if (= (call-leaf ml_parse_token buf (+ off neg) (- slen neg) out ooff) 0) (return 0))
         (let ((v i64 (load-u64 out ooff))
               (lim i64 (+ 2147483647 neg)))
           (if (u> v lim) (return 0))
@@ -527,7 +507,7 @@
             (if (or (and (!= ntoks 4) (!= ntoks 5)) (< (len spans) 8)) (return -2))
             (let ((o0 i64 (field-get W8aTokSpan off spans 0))
                   (l0 i64 (field-get W8aTokSpan slen spans 0)))
-              (if (= (call-leaf w8a_b_parse_u64 tok_buf o0 l0 out 8) 0) (return -2)))
+              (if (= (call-leaf ml_parse_token tok_buf o0 l0 out 8) 0) (return -2)))
             (field-put! W8aVerbOut v1 out 0 0)
             (if (= ntoks 5)
               (progn

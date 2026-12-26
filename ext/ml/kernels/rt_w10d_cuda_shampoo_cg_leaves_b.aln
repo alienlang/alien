@@ -12,6 +12,7 @@
 ;;;   - w10d_cgp_retarget_nonkernel  : Atomic preflighted u64-wrap-safe MEMCPY/MEMSET retargeter
 ;;;
 ;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln --strict-unpriv --verify-ir --visibility hidden (0 FP/SIMD).
+;; @fs-prelude: sext
 
 ;; Shared C ABI struct layouts pinned by _Static_assert in ext/ml/rt_cuda_cg_patch.h.
 (def xa-w10d-cgp-layout-src ()
@@ -31,10 +32,6 @@
 ;; Private integer helpers.
 (def xa-w10d-cgp-priv-src ()
   '(
-    ;; Sign-extends low 32 bits of v to signed i64.
-    (def- w10d_cgp_sext32 ((v i64)) -> i64
-      (return (sar (shl v 32) 32)))
-
     ;; Validates power-of-two P in [1, 2^29].
     (def- w10d_cgp_pow2_ok ((P i64)) -> i64
       (if (or (<= P 0) (> P 536870912) (!= (bit-and P (- P 1)) 0)) (return 0))
@@ -116,7 +113,7 @@
       (let ((nbuf i64 (len ok)) (w i64 first) (s i64 first))
         (while (< s n_sites)
           (let* ((soff i64 (* s 24))
-                 (b i64 (call-leaf w10d_cgp_sext32 (field-get W10dCgpSite buf sites soff))))
+                 (b i64 (call-leaf ml_sext32 (field-get W10dCgpSite buf sites soff))))
             (if (and (>= b 0) (< b nbuf) (!= (at ok b) 0))
               (progn
                 (if (!= w s)
@@ -143,7 +140,7 @@
           (set! b (+ b 1))))
       (let ((s i64 0))
         (while (< s n_sites)
-          (let ((bi i64 (call-leaf w10d_cgp_sext32 (field-get W10dCgpSite buf sites (* s 24)))))
+          (let ((bi i64 (call-leaf ml_sext32 (field-get W10dCgpSite buf sites (* s 24)))))
             (if (and (>= bi 0) (< bi nbuf))
               (let ((co i64 (shl bi 2)))
                 (put-u32! count co (+ (load-u32 count co) 1)))))
@@ -173,12 +170,12 @@
         (let ((chk i64 first))
           (while (< chk end_s)
             (let* ((soff i64 (* chk 24))
-                   (ni i64 (call-leaf w10d_cgp_sext32 (field-get W10dCgpSite node sites soff)))
+                   (ni i64 (call-leaf ml_sext32 (field-get W10dCgpSite node sites soff)))
                    (wh i64 (field-get W10dCgpSite where sites soff))
                    (delta i64 (field-get W10dCgpSite delta sites soff)))
               (if (or (< ni 0) (>= ni nn) (u> target (- -1 delta))) (return -1))
               (let* ((noff i64 (* ni 344))
-                     (nt i64 (call-leaf w10d_cgp_sext32 (load-u32 nodes (+ noff 8)))))
+                     (nt i64 (call-leaf ml_sext32 (load-u32 nodes (+ noff 8)))))
                 (if (or (< nt 0) (> nt 2)
                         (and (= nt 0) (= (load-u64 nodes (+ noff 88)) 0))
                         (and (= nt 1) (> wh 1))
@@ -188,12 +185,12 @@
         (let ((has_k i64 0) (s i64 first))
           (while (< s end_s)
             (let* ((soff i64 (* s 24))
-                   (ni i64 (call-leaf w10d_cgp_sext32 (field-get W10dCgpSite node sites soff)))
+                   (ni i64 (call-leaf ml_sext32 (field-get W10dCgpSite node sites soff)))
                    (wh i64 (field-get W10dCgpSite where sites soff))
                    (delta i64 (field-get W10dCgpSite delta sites soff))
                    (v i64 (+ target delta))
                    (noff i64 (* ni 344))
-                   (nt i64 (call-leaf w10d_cgp_sext32 (load-u32 nodes (+ noff 8)))))
+                   (nt i64 (call-leaf ml_sext32 (load-u32 nodes (+ noff 8)))))
               (if (= nt 0)
                 (set! has_k 1)
                 (progn

@@ -5,6 +5,7 @@
 ;;; O(N log N) TTS_MEGA table role & aliasing validation, and full validation + launch planning
 ;;; across all 24 TTS host/device verbs.
 ;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--strict-unpriv --visibility hidden).
+;; @fs-prelude: udiv
 
 ;; Shared flat struct layouts (pinned with _Static_assert in ext/ml/rt_cuda_tts.h).
 (def xa-tts-layout-src ()
@@ -40,17 +41,6 @@
 ;; Core helpers: overflow-safe mad, grid blocks, slot fit/overlap, and PCM16 WAV / BF16 codecs.
 (def xa-tts-util-src ()
   '(
-    ;; Unsigned 64-bit integer quotient a / b (b > 0).
-    (def- tts_u64_div ((a i64) (b i64)) -> i64
-      (if (or (= b 0) (u< a b)) (return 0))
-      (let ((sh i64 (- (clz b) (clz a))) (rem i64 a) (q i64 0))
-        (while (>= sh 0)
-          (let ((d i64 (shl b sh)))
-            (if (u>= rem d)
-              (progn (set! rem (- rem d)) (set! q (bit-or q (shl 1 sh))))))
-          (set! sh (- sh 1)))
-        (return q)))
-
     ;; Signed overflow-safe need = a * b + c (all >= 0); returns 1 ok and writes out[0], else 0.
     (def tts_as_mad ((a i64) (b i64) (c i64) (out (slice u8 mut))) -> i64
       (if (or (< a 0) (< b 0) (< c 0) (< (len out) 8)) (return 0))
@@ -75,7 +65,7 @@
     ;; Computes ceil(n / per) capped at 0x7FFFFFFF (returns 0 on n == 0, per == 0, or overflow).
     (def tts_as_blocks ((n i64) (per i64)) -> i64
       (if (or (= n 0) (<= per 0)) (return 0))
-      (let ((b i64 (+ (call-leaf tts_u64_div (- n 1) per) 1)))
+      (let ((b i64 (+ (call-leaf ml_udiv64 (- n 1) per) 1)))
         (return (if (u> b 2147483647) 0 b))))
 
     ;; Checks slot at index idx in slots matches (dt, opt, need).

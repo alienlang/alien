@@ -524,6 +524,136 @@
     (print "[OK] SHA-256 content-addressed leaf cache (space path, same-second .o tamper + source edit)")
     t))
 
+;; Exercise the actual private helpers, including full-width inputs, overflow, u64 parse, and slot boundaries.
+(def- division-probe () -> str
+  (cat ";; @fs-prelude: udiv dims qdiv urem mod wide overflow parse device-slot slots\n"
+       "(def xa-probe-src () '((def check_pre_div ((in_b (slice u8)) (out_b (slice u8 mut)) (slots (slice u8))) -> i64\n"
+       "  (if (!= (call-leaf ml_udiv64 -1 0) 0) (return 71))\n"
+       "  (if (!= (call-leaf ml_udiv64 0 0) 0) (return 72))\n"
+       "  (if (!= (call-leaf ml_udiv64 9223372036854775807 3) 3074457345618258602) (return 73))\n"
+       "  (if (!= (call-leaf ml_udiv64 -1 1) -1) (return 74))\n"
+       "  (if (!= (call-leaf ml_udiv64 -1 2) 9223372036854775807) (return 75))\n"
+       "  (if (!= (call-leaf ml_udiv64 -1 3) 6148914691236517205) (return 76))\n"
+       "  (if (!= (call-leaf ml_udiv64 -1 -1) 1) (return 77))\n"
+       "  (if (!= (call-leaf ml_udiv64 -1 -9223372036854775808) 1) (return 78))\n"
+       "  (if (!= (call-leaf ml_dim_div -1 3) 0) (return 79))\n"
+       "  (if (!= (call-leaf ml_div_pos -1 -1) 0) (return 80))\n"
+       "  (if (!= (call-leaf ml_div_pos -1 3) 6148914691236517205) (return 81))\n"
+       "  (if (!= (call-leaf ml_urem -1 0) 0) (return 82))\n"
+       "  (if (!= (call-leaf ml_rem_or_self -1 0) -1) (return 83))\n"
+       "  (if (!= (call-leaf ml_udiv128_64 1 0 2) -9223372036854775808) (return 84))\n"
+       "  (if (!= (call-leaf ml_udiv128_64 -9223372036854775808 0 -1) -9223372036854775808) (return 85))\n"
+       "  (if (!= (call-leaf ml_smul_ovf -2 3) 0) (return 86))\n"
+       "  (if (!= (call-leaf ml_smul_ovf 3 -2) 0) (return 87))\n"
+       "  (if (!= (call-leaf ml_smul_ovf -9223372036854775808 1) 0) (return 88))\n"
+       "  (if (!= (call-leaf ml_smul_ovf -1 9223372036854775807) 0) (return 89))\n"
+       "  (if (!= (call-leaf ml_smul_ovf -9223372036854775808 -1) 1) (return 90))\n"
+       "  (if (!= (call-leaf ml_smul_ovf 9223372036854775807 -2) 1) (return 91))\n"
+       "  (if (!= (call-leaf ml_parse_u64 in_b 0 20 out_b 0) 1) (return 92))\n"
+       "  (if (!= (load-u64 out_b 0) -1) (return 93))\n"
+       "  (if (!= (call-leaf ml_parse_u64 in_b 20 20 out_b 0) 0) (return 94))\n"
+       "  (if (!= (call-leaf ml_parse_u64 in_b 0 21 out_b 0) 0) (return 95))\n"
+       "  (if (!= (call-leaf ml_slot_overlap slots 0 1) 0) (return 96))\n"
+       "  (if (!= (call-leaf ml_slot_overlap slots 1 0) 0) (return 97))\n"
+       "  (if (!= (call-leaf ml_slot_overlap slots 0 2) 1) (return 98))\n"
+       "  (if (!= (call-leaf ml_slot_overlap slots 2 0) 1) (return 99))\n"
+       "  (if (!= (call-leaf ml_slot_overlap slots 0 3) 0) (return 100))\n"
+       "  (if (!= (call-leaf ml_slot_overlap slots 0 4) 0) (return 101))\n"
+       "  (if (!= (call-leaf ml_slot_overlap slots 5 6) 1) (return 102))\n"
+       "  (return 0))))\n"))
+
+;; Returns the 0-based line index where Makefile defines ML_FS_PRELUDE, or -1.
+(def- find-prelude-def ((lines (list str)) (idx i64)) -> i64
+  (if (null lines) -1
+    (let ((ln (s/trim (car lines))))
+      (if (and (s/starts-with ln "ML_FS_PRELUDE") (s/contains ln "rt_w3_common_leaves.aln"))
+        idx
+        (find-prelude-def (cdr lines) (fx+ idx 1))))))
+
+;; True iff a Makefile rule line after def-idx declares target tgt depending on $(ML_FS_PRELUDE).
+(def- target-has-prelude-dep-p ((lines (list str)) (idx i64) (def-idx i64) (tgt str)) -> bool
+  (if (null lines) nil
+    (let* ((ln (s/trim (car lines)))
+           (colon (string-find ln ":" 0))
+           (is-assign (and (fx>= colon 0) (fx< (fx+ colon 1) (len ln))
+                           (equal (sub ln (fx+ colon 1) (fx+ colon 2)) "=")))
+           (hit (and (fx> idx def-idx) (fx> colon 0) (not is-assign)
+                     (not (s/starts-with ln "#")) (not (s/starts-with ln "@"))
+                     (not (s/contains (sub ln 0 colon) "="))
+                     (s/contains (sub ln 0 colon) tgt)
+                     (s/contains (sub ln (fx+ colon 1) (len ln)) "$(ML_FS_PRELUDE)"))))
+      (or hit (target-has-prelude-dep-p (cdr lines) (fx+ idx 1) def-idx tgt)))))
+
+;; Verifies each target in rem has a Makefile rule after def-idx depending on $(ML_FS_PRELUDE).
+(def- check-makefile-targets! ((lines (list str)) (def-idx i64) (rem (list str))) -> bool (!io)
+  (if (null rem) t
+    (progn
+      (wa/chk! (cat "Makefile missing $(ML_FS_PRELUDE) prerequisite after definition for " (car rem))
+               (target-has-prelude-dep-p lines 0 def-idx (car rem)))
+      (check-makefile-targets! lines def-idx (cdr rem)))))
+
+;; Verifies Makefile defines ML_FS_PRELUDE before all 6 W2D/W2G leaf rules and tracks it on every one.
+(def- audit-makefile-prelude! () -> bool (!io !fs-ro)
+  (let* ((lines (s/split-lines (read-file "Makefile")))
+         (def-idx (find-prelude-def lines 0))
+         (tgts (list "$(ML_CK_LEAVES_O)" "$(ML_XF_LEAVES_O)"
+                     "$(ML_W2G_FFI_LEAVES_O)" "$(ML_W2G_MOE_LEAVES_O)"
+                     "$(ML_W2G_PT_LEAVES_O)" "$(ML_W2G_AWQ_LEAVES_O)")))
+    (wa/chk! "Makefile missing ML_FS_PRELUDE definition" (fx>= def-idx 0))
+    (check-makefile-targets! lines def-idx tgts)
+    (print "[OK] Makefile declares $(ML_FS_PRELUDE) dependency for all 6 W2D/W2G leaf targets")
+    t))
+
+;; Reuse the cached output path: dropping the guard must invalidate the object and fail at runtime.
+(def- audit-division! ((tmp str) (cc str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((src (sh/path-join tmp "probe.aln")) (pre (sh/path-join tmp "prelude.aln"))
+         (obj (sh/path-join tmp "probe.o")) (exe (sh/path-join tmp "probe"))
+         (text (read-file "ext/ml/kernels/rt_w3_common_leaves.aln"))
+         (guard "(if (= d 0) (return 0))\n      (if (u< a d) (return 0))")
+         (start (string-find text "(def- ml_udiv64 " 0))
+         (pos (string-find text guard start))
+         (_guard (wa/chk! "udiv guard missing" (and (fx>= start 0) (fx> pos start) (fx< pos (string-find text "(return (udiv a d))" start)))))
+         (_src (write-file src (division-probe))) (_pre (write-file pre text))
+         (cmd (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                    "--src" src "--prelude" pre "--quoted-def" "auto" "--visibility" "hidden" "--cache" "--out" obj))
+         (driver (sh/path-join tmp "division_driver.aln")) (drv-obj (cat driver ".o"))
+         (_drv (write-file driver
+                 (string-join
+                   (list
+                     "(extern-c c-calloc \"calloc\" ((n u64) (sz u64)) -> c-ptr)"
+                     "(extern-c c-free \"free\" ((p c-ptr)) -> void)"
+                     "(extern-c probe \"check_pre_div\" ((in_b c-ptr) (in_n i64) (out_b c-ptr) (out_n i64) (sl c-ptr) (sl_n i64)) -> i64)"
+                     "(def- put-str! ((p int) (s str) (i i64) (n i64)) -> i64 !ffi"
+                     "  (if (fx>= i n) n (progn (ffi-write-u8 p i (byte s i)) (put-str! p s (fx+ i 1) n))))"
+                     "(def xa-cli-main () -> i64 !ffi"
+                     "  (let ((in_b (c-calloc 1 64)) (out_b (c-calloc 1 16)) (sl (c-calloc 7 32)))"
+                     "    (put-str! in_b \"1844674407370955161518446744073709551616\" 0 40)"
+                     "    (ffi-write-i64 sl 0 100) (ffi-write-i64 sl 8 64) (ffi-write-i32 sl 28 1)"
+                     "    (ffi-write-i64 sl 32 164) (ffi-write-i64 sl 40 64) (ffi-write-i32 sl 60 1)"
+                     "    (ffi-write-i64 sl 64 163) (ffi-write-i64 sl 72 64) (ffi-write-i32 sl 92 1)"
+                     "    (ffi-write-i64 sl 96 100) (ffi-write-i64 sl 104 0) (ffi-write-i32 sl 124 1)"
+                     "    (ffi-write-i64 sl 128 100) (ffi-write-i64 sl 136 64) (ffi-write-i32 sl 156 0)"
+                     "    (ffi-write-i64 sl 160 -16) (ffi-write-i64 sl 168 32) (ffi-write-i32 sl 188 1)"
+                     "    (ffi-write-i64 sl 192 -8) (ffi-write-i64 sl 200 4) (ffi-write-i32 sl 220 1)"
+                     "    (let ((rc (probe in_b 40 out_b 16 sl 224)))"
+                     "      (c-free in_b) (c-free out_b) (c-free sl) rc)))")
+                   "\n")))
+         (co (sh/exec-cmd (list "build/alien" "-O1" "--lib-dir" "lib" "--file" driver "--out-obj" drv-obj) ""))
+         (_co (wa/chk! (cat "compile division caller: " (at co 2)) (fx= (at co 0) 0)))
+         (link (list cc drv-obj obj "-o" exe "-lm" "-lpthread" "-ldl"))
+         (cold (sh/exec-cmd cmd ""))
+         (_cold (wa/chk! (cat "build division probe: " (at cold 2)) (fx= (at cold 0) 0)))
+         (_link (wa/chk! "link division probe" (fx= (at (sh/exec-cmd link "") 0) 0)))
+         (run (sh/exec-cmd (list exe) ""))
+         (_run (wa/chk! (cat "division probe exit " (str (at run 0))) (fx= (at run 0) 0)))
+         (_mut (write-file pre (cat (sub text 0 pos) (sub text (fx+ pos (len "(if (= d 0) (return 0))")) (len text)))))
+         (rebuilt (sh/exec-cmd cmd "")))
+    (wa/chk! (cat "build guard mutant: " (at rebuilt 2)) (fx= (at rebuilt 0) 0))
+    (wa/chk! "link guard mutant" (fx= (at (sh/exec-cmd link "") 0) 0))
+    (wa/chk! "expected guard mutant to fail on UINT64_MAX / 0" (fx= (at (sh/exec-cmd (list exe) "") 0) 71))
+    (print "[OK] private prelude helpers: udiv/udiv128 carry, smul_ovf, parse_u64 2^64, slot_overlap, guard mutant killed")
+    t))
+
 ;; Writes an executable POSIX wrapper script forwarding to real-bin with a distinct comment tag.
 (def- write-exec-wrap! ((path str) (real-bin str) (tag str)) -> bool (!fs !exec)
   (let* ((_w (write-file path (cat "#!/bin/sh\n# " tag "\nexec '" real-bin "' \"$@\"\n")))
@@ -645,6 +775,8 @@
                                                              (dma-abi-cases) "\n" (driver-dist-dma-dg-src) "\n")
                                                         objs "W2H_DIRECT_CABI_OK"))
                               (_ub (run-ubsan-host! tmp objs))
+                              (_mk (audit-makefile-prelude!))
+                              (_div (audit-division! tmp (str cc)))
                               (_sc (audit-sha256-cache! tmp))
                               (_tc (audit-toolchain-cache! tmp)))
                          (print "M18_W2H_COMMON_DIST_FS_OK")

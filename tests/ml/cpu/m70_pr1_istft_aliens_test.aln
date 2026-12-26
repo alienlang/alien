@@ -388,8 +388,13 @@
                       (run! (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
                                   "--batch-w2" "w7c" "--repo-root" "." "--out-dir" tmp "--alien" "build/alien"
                                   "--verifier" "build/alien-ir-verify") "rt_cpu_pr1_istft_leaves.o")
-                      (run! (list "build/alien" "--alien-s" "--allow-fp-simd" "--hidden" "-O2" "--file" "ext/ml/kernels/rt_cpu_pr1_istft_leaves.aln"
-                                  "--quoted-def" (cat "xa-pr1-istft-layout-src,xa-pr1-istft-util-src,xa-pr1-istft-plan-src,xa-pr1-istft-runtime-src,"
+                      ;; Header emission invokes the compiler directly, so include the same private groups as the object.
+                      (write-file (sh/path-join tmp "istft.aln")
+                        (cat (read-file "ext/ml/kernels/rt_w3_common_leaves.aln") "\n"
+                             (read-file "ext/ml/kernels/rt_cpu_pr1_istft_leaves.aln")))
+                      (run! (list "build/alien" "--alien-s" "--allow-fp-simd" "--hidden" "-O2" "--file" (sh/path-join tmp "istft.aln")
+                                  "--quoted-def" (cat "xa-ml-wide-src,xa-ml-split-src,xa-ml-mul-ok-src,xa-ml-add-ok-src,xa-ml-work-lt-src,"
+                                                      "xa-pr1-istft-layout-src,xa-pr1-istft-util-src,xa-pr1-istft-plan-src,xa-pr1-istft-runtime-src,"
                                                       "xa-pr1-istft-ext-a-src,xa-pr1-istft-ext-b-src,xa-pr1-istft-nola-src,xa-pr1-istft-bands-src")
                                   "--out-obj" (sh/path-join tmp "header_only.o") "--emit-header" (sh/path-join tmp "kernels.h")) "")
                       (write-file (sh/path-join tmp "m70.aln")

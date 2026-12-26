@@ -5,6 +5,7 @@
 ;;; dense-cover / coalescing / u32 magic-division planning, hwcaps cmdline state machine,
 ;;; ld.so.cache candidate scanning, and PTX entry parameter counting (ck_as_*).
 ;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--strict-unpriv --verify-ir --visibility hidden).
+;; @fs-prelude: udiv overflow space
 
 ;; Flat descriptor layouts and vector parameter binding. C pins only the shared fields.
 (def xa-ck-layout-src ()
@@ -134,21 +135,6 @@
       (if (or (= ok 0) (< major 1) (> major 99) (u> minor 9)) (return 0))
       (return (+ 65536 (+ (shl major 8) minor))))
 
-    ;; Total trap-free unsigned 64-bit integer division (O(1) shift on power-of-two den).
-    (def- ck_u64_div ((num i64) (den i64)) -> i64
-      (if (= den 0) (return 0))
-      (if (= (bit-and den (- den 1)) 0) (return (shr num (ctz den))))
-      (if (u< num den) (return 0))
-      (let ((rem i64 num) (q i64 0) (sh i64 (- (clz den) (clz num))))
-        (while (>= sh 0)
-          (let ((dv i64 (shl den sh)))
-            (if (u>= rem dv)
-              (progn
-                (set! rem (- rem dv))
-                (set! q (bit-or q (shl 1 sh))))))
-          (set! sh (- sh 1)))
-        (return q)))
-
     ;; O(1) power-of-2 / 256-byte allocation rounding matching rt_cuda_align_alloc.
     (def ck_as_align_alloc ((nbytes i64)) -> i64
       (if (u< nbytes 256) (return 256))
@@ -166,7 +152,7 @@
     ;; 1-D grid block count matching rt_cuda_grid_1d (capped=0) and rt_cuda_grid_1d_capped (capped=1).
     (def ck_as_grid_1d ((work i64) (bx i64) (capped i64)) -> i64
       (if (or (= work 0) (= bx 0)) (return 1))
-      (let ((blocks i64 (+ 1 (call-leaf ck_u64_div (- work 1) bx))))
+      (let ((blocks i64 (+ 1 (call-leaf ml_udiv64 (- work 1) bx))))
         (if (u> blocks 2147483647) (set! blocks 2147483647))
         (if (and (!= capped 0) (u> blocks 131072)) (set! blocks 131072))
         (return blocks)))
@@ -676,10 +662,6 @@
         (return 1))
       (return 0))
 
-    ;; Returns 1 if byte c is ASCII whitespace (space or 9..13).
-    (def- ck_ptx_ws_p ((c i64)) -> i64
-      (return (if (or (= c 32) (and (>= c 9) (<= c 13))) 1 0)))
-
     ;; Skips one line or block comment at p; returns new offset, or -1 on unterminated block comment.
     (def- ck_ptx_skip_cmt ((ptx (slice u8)) (p i64) (n i64)) -> i64
       (if (or (>= (+ p 1) n) (!= (at ptx p) 47)) (return p))
@@ -700,7 +682,7 @@
     (def- ck_ptx_skip_ws ((ptx (slice u8)) (p i64) (n i64)) -> i64
       (let ((cur i64 p))
         (while (< cur n)
-          (while (and (< cur n) (!= (call-leaf ck_ptx_ws_p (at ptx cur)) 0))
+          (while (and (< cur n) (!= (call-leaf ml_ascii_space (at ptx cur)) 0))
             (set! cur (+ cur 1)))
           (let ((q i64 (call-leaf ck_ptx_skip_cmt ptx cur n)))
             (if (< q 0) (return -1))
@@ -730,7 +712,7 @@
                          (= (load-u16 ptx (+ p 4)) 31090)
                          (or (= p 0) (= (call-leaf ck_ptx_id_p (at ptx (- p 1))) 0))
                          (< (+ p 6) n)
-                         (or (!= (call-leaf ck_ptx_ws_p (at ptx (+ p 6))) 0)
+                         (or (!= (call-leaf ml_ascii_space (at ptx (+ p 6))) 0)
                              (and (= (at ptx (+ p 6)) 47) (< (+ p 7) n)
                                   (or (= (at ptx (+ p 7)) 47) (= (at ptx (+ p 7)) 42)))))
                   (let ((np i64 (call-leaf ck_ptx_skip_ws ptx (+ p 6) n)))
@@ -1056,7 +1038,7 @@
     ;; Computes [start, end) work-item partition for thread tid of nthreads; writes {start, end} to out[0..16].
     (def ck_as_cpu_pool_range ((total i64) (tid i64) (nthreads i64) (out (slice u8 mut))) -> i64
       (if (or (<= nthreads 0) (< (len out) 16)) (return 0))
-      (let* ((base i64 (call-leaf ck_u64_div total nthreads))
+      (let* ((base i64 (call-leaf ml_udiv64 total nthreads))
              (rem i64 (- total (* base nthreads)))
              (start i64 (+ (* tid base) (if (u< tid rem) tid rem)))
              (cnt i64 (+ base (if (u< tid rem) 1 0))))
@@ -1094,7 +1076,7 @@
 
     ;; Finds first CudaPoolEntry (24B: alloc_bytes, dev_ptr, free_epoch) matching alloc; returns index or -1.
     (def ck_as_pool_find_match ((pool (slice u8)) (pool_len i64) (alloc i64)) -> i64
-      (let ((cap i64 (call-leaf ck_u64_div (len pool) 24)))
+      (let ((cap i64 (call-leaf ml_udiv64 (len pool) 24)))
         (if (or (<= pool_len 0) (u> pool_len cap)) (return -1))
         (let ((i i64 0))
           (while (< i pool_len)
@@ -1104,7 +1086,7 @@
 
     ;; Picks oldest-free CudaPoolEntry victim index (when target_bytes > 0) or last index (when target_bytes == 0).
     (def ck_as_pool_find_victim ((pool (slice u8)) (pool_len i64) (target_bytes i64)) -> i64
-      (let ((cap i64 (call-leaf ck_u64_div (len pool) 24)))
+      (let ((cap i64 (call-leaf ml_udiv64 (len pool) 24)))
         (if (or (<= pool_len 0) (u> pool_len cap)) (return -1))
         (if (= target_bytes 0) (return (- pool_len 1)))
         (let ((v i64 0) (best i64 (load-u64 pool 16)) (i i64 1))
@@ -1117,7 +1099,7 @@
     ;; Moves oldest-free victims to pool[pool_len-evict..pool_len) in O(N + K log N) via in-place min-heap.
     ;; Returns number of tail entries to free (0..pool_len), or -1 on invalid pool bounds.
     (def ck_as_pool_prepare_trim ((pool (slice u8 mut)) (pool_len i64) (pool_bytes i64) (target_bytes i64)) -> i64
-      (let ((cap i64 (call-leaf ck_u64_div (len pool) 24)))
+      (let ((cap i64 (call-leaf ml_udiv64 (len pool) 24)))
         (if (or (< pool_len 0) (u> pool_len cap)) (return -1))
         (if (or (= pool_len 0) (u<= pool_bytes target_bytes)) (return 0))
         (if (= target_bytes 0) (return pool_len))
@@ -1332,15 +1314,6 @@
       (local-buf unused 1)
       (return (call-leaf ck_as_half_launch plan 0 unused)))
 
-    ;; Signed 64-bit mul overflow check: returns 1 iff a * b overflows int64_t.
-    (def- ck_smul_ovf ((a i64) (b i64)) -> i64
-      (return (if (!= (mulh a b) (sar (* a b) 63)) 1 0)))
-
-    ;; Signed 64-bit add overflow check: returns 1 iff a + b overflows int64_t.
-    (def- ck_sadd_ovf ((a i64) (b i64)) -> i64
-      (let ((s i64 (+ a b)))
-        (return (if (< (bit-and (bit-xor a s) (bit-xor b s)) 0) 1 0))))
-
     ;; Exact rt_strided_dense_cover check on plan dims[152..216) and ost[280..344).
     (def- ck_dense_cover ((plan (slice u8)) (rank i64) (out_off i64) (out_numel i64) (iter_n i64)) -> i64
       (if (or (< rank 0) (> rank 8) (!= out_off 0) (< out_numel 0) (!= iter_n out_numel)) (return 0))
@@ -1377,13 +1350,13 @@
     ;; Coalesces contiguous inner dims, strips unit outer dims, and computes u32 magic division constants.
     (def- ck_plan_vec_copy_tail ((plan (slice u8 mut)) (rank i64) (iter_n i64)) -> i64
       (let* ((inner i64 (load-u64 plan (+ 152 (shl (- rank 1) 3))))
-             (outer i64 (call-leaf ck_u64_div iter_n inner))
+             (outer i64 (call-leaf ml_udiv64 iter_n inner))
              (r_out i64 (- rank 1)))
         (while (and (> r_out 0)
                     (= (load-u64 plan (+ 216 (shl (- r_out 1) 3))) inner)
                     (= (load-u64 plan (+ 280 (shl (- r_out 1) 3))) inner))
           (let* ((dm i64 (load-u64 plan (+ 152 (shl (- r_out 1) 3))))
-                 (next_o i64 (call-leaf ck_u64_div outer dm)))
+                 (next_o i64 (call-leaf ml_udiv64 outer dm)))
             (if (and (= next_o 1) (= r_out 1))
               (progn (set! inner (* inner dm)) (set! outer 1) (set! r_out 0) (break)))
             (if (< next_o 512) (break))
@@ -1417,7 +1390,7 @@
                 (let* ((dv i64 (load-u64 plan (+ 152 (shl d 3))))
                        (l i64 (- 64 (clz (- dv 1))))
                        (num i64 (shl (- (shl 1 l) dv) 32))
-                       (mult i64 (bit-and (+ (call-leaf ck_u64_div num dv) 1) 4294967295)))
+                       (mult i64 (bit-and (+ (call-leaf ml_udiv64 num dv) 1) 4294967295)))
                   (put-u32! plan (+ 344 (shl d 2)) dv)
                   (put-u32! plan (+ 376 (shl d 2)) mult)
                   (put-u32! plan (+ 408 (shl d 2)) (- l 1)))
@@ -1450,7 +1423,7 @@
           (while (< d rank)
             (let ((dm i64 (load-u64 plan (+ 152 (shl d 3)))))
               (if (< dm 0) (progn (field-put! CkStridedPlan err_code plan 0 2) (return 2)))
-              (if (!= (call-leaf ck_smul_ovf iter_n dm) 0)
+              (if (!= (call-leaf ml_smul_ovf iter_n dm) 0)
                 (progn (field-put! CkStridedPlan err_code plan 0 3) (return 3)))
               (set! iter_n (* iter_n dm)))
             (set! d (+ d 1)))
@@ -1465,22 +1438,22 @@
                   (if (> span 0)
                     (let ((isv i64 (load-u64 plan (+ 216 (shl d 3))))
                           (osv i64 (load-u64 plan (+ 280 (shl d 3)))))
-                      (if (or (!= (call-leaf ck_smul_ovf span isv) 0)
-                              (!= (call-leaf ck_smul_ovf span osv) 0))
+                      (if (or (!= (call-leaf ml_smul_ovf span isv) 0)
+                              (!= (call-leaf ml_smul_ovf span osv) 0))
                         (progn (field-put! CkStridedPlan err_code plan 0 5) (return 5)))
                       (let ((di i64 (* span isv)) (do_ i64 (* span osv)))
                         (if (< di 0)
-                          (if (!= (call-leaf ck_sadd_ovf in_min di) 0)
+                          (if (!= (call-leaf ml_sadd_ovf in_min di) 0)
                             (progn (field-put! CkStridedPlan err_code plan 0 5) (return 5))
                             (set! in_min (+ in_min di)))
-                          (if (!= (call-leaf ck_sadd_ovf in_max di) 0)
+                          (if (!= (call-leaf ml_sadd_ovf in_max di) 0)
                             (progn (field-put! CkStridedPlan err_code plan 0 5) (return 5))
                             (set! in_max (+ in_max di))))
                         (if (< do_ 0)
-                          (if (!= (call-leaf ck_sadd_ovf out_min do_) 0)
+                          (if (!= (call-leaf ml_sadd_ovf out_min do_) 0)
                             (progn (field-put! CkStridedPlan err_code plan 0 5) (return 5))
                             (set! out_min (+ out_min do_)))
-                          (if (!= (call-leaf ck_sadd_ovf out_max do_) 0)
+                          (if (!= (call-leaf ml_sadd_ovf out_max do_) 0)
                             (progn (field-put! CkStridedPlan err_code plan 0 5) (return 5))
                             (set! out_max (+ out_max do_))))))))
                 (set! d (+ d 1)))
@@ -1581,7 +1554,7 @@
                 (if (and (= w 30061) (= b2 108)) (set! oc 2))
                 (if (and (= w 26980) (= b2 118)) (set! oc 3))))
             (if (< oc 0) (return 2))
-            (if (!= (call-leaf ck_smul_ovf r c) 0) (return 3))
+            (if (!= (call-leaf ml_smul_ovf r c) 0) (return 3))
             (let ((tot i64 (* r c)) (bn i64 (field-get CkVecOpPlan b_numel plan 0)))
               (if (or (!= (field-get CkVecOpPlan a_numel plan 0) tot)
                       (and (= md 0) (!= bn 1)) (and (= md 1) (!= bn r)) (and (= md 2) (!= bn c)))
@@ -1616,7 +1589,7 @@
         (if (= k 3)
           (let ((s i64 (field-get CkVecOpPlan rows plan 0)))
             (if (< s 0) (return 1))
-            (if (!= (call-leaf ck_smul_ovf s s) 0) (return 3))
+            (if (!= (call-leaf ml_smul_ovf s s) 0) (return 3))
             (let* ((gx i64 (call-leaf ck_grid_256 s))
                    (gy i64 (if (u> s 65535) 65535 s)))
               (field-put! CkVecOpPlan total plan 0 (* s s))
@@ -1628,7 +1601,7 @@
           (let ((r i64 (field-get CkVecOpPlan rows plan 0))
                 (c i64 (field-get CkVecOpPlan cols plan 0)))
             (if (or (< r 0) (<= c 0)) (return 1))
-            (if (or (!= (call-leaf ck_smul_ovf r c) 0)
+            (if (or (!= (call-leaf ml_smul_ovf r c) 0)
                     (!= (field-get CkVecOpPlan a_numel plan 0) (* r c))) (return 3))
             (let ((gx i64 (if (u> r 131072) 131072 r)))
               (field-put! CkVecOpPlan total plan 0 (* r c))
@@ -1643,7 +1616,7 @@
                 (if (and (= w 30067) (= b2 109)) (set! oc 0))
                 (if (and (= w 24941) (= b2 120)) (set! oc 1))))
             (if (< oc 0) (return 2))
-            (if (or (!= (call-leaf ck_smul_ovf r c) 0)
+            (if (or (!= (call-leaf ml_smul_ovf r c) 0)
                     (< (field-get CkVecOpPlan a_numel plan 0) (* r c))) (return 3))
             (let ((gx i64 (if (u> r 131072) 131072 r)))
               (field-put! CkVecOpPlan op_code plan 0 oc)

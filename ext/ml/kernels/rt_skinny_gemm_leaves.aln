@@ -5,6 +5,7 @@
 ;;; planner, RoPE QKV BSHD & fused BF16 GEMM+SwiGLU planners, cuBLASLt descriptor geometry planner,
 ;;; ABBA burst-rep & 6-sample sort helpers, and scratch/plan/K-major cache lookups (sk_as_*).
 ;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--strict-unpriv --visibility hidden).
+;; @fs-prelude: work-ge
 
 ;; Shared flat struct layouts (pinned with _Static_assert in ext/ml/rt_cuda_skinny_gemm.h).
 (def xa-sk-layout-src ()
@@ -144,18 +145,10 @@
       (if (and (= m 8) (!= tb 0) (< k 512)) (return 0))
       (return 1))
 
-    ;; Returns 1 iff M*N*K >= thresh (all >= 0, overflow-safe via umulh).
-    (def- sk_mnk_ge ((m i64) (n i64) (k i64) (thresh i64)) -> i64
-      (if (or (<= m 0) (<= n 0) (<= k 0)) (return 0))
-      (if (!= (umulh m n) 0) (return 1))
-      (let ((mn i64 (* m n)))
-        (if (!= (umulh mn k) 0) (return 1))
-        (return (if (u>= (* mn k) thresh) 1 0))))
-
     ;; Returns ABBA burst rep count (3 if 2*M*N*K > 1.5e12, 5 if > 3.0e11, else 10).
     (def sk_as_abba_reps ((m i64) (n i64) (k i64)) -> i64
-      (if (!= (call-leaf sk_mnk_ge m n k 750000000001) 0) (return 3))
-      (if (!= (call-leaf sk_mnk_ge m n k 150000000001) 0) (return 5))
+      (if (!= (call-leaf ml_work_ge m n k 750000000001) 0) (return 3))
+      (if (!= (call-leaf ml_work_ge m n k 150000000001) 0) (return 5))
       (return 10))
 
     ;; Returns 1 iff BF16 sm_90 prefill GEMM qualifies for A-B-B-A head-to-head tuning (M*N*K >= 3.2e10).
@@ -164,7 +157,7 @@
       (if (or (!= (at arch 0) 115) (!= (at arch 1) 109) (!= (at arch 2) 95)
               (!= (at arch 3) 57) (!= (at arch 4) 48))
         (return 0))
-      (return (call-leaf sk_mnk_ge m n k 32000000000)))
+      (return (call-leaf ml_work_ge m n k 32000000000)))
 
     ;; Sorts 6 non-negative IEEE-754 f32 values (as u32s in 24-byte slice) ascending in place.
     (def sk_as_sort6_u32 ((vals (slice u8 mut))) -> i64
@@ -188,15 +181,15 @@
     (def sk_as_plan_argmax ((n i64) (v i64) (bf16 i64) (logits_ptr i64) (out (slice u8 mut))) -> i64
       (if (or (< (len out) (sizeof SkArgmaxPlan)) (< n 1) (> n 65535) (< v 2) (> v 2147483647)) (return 0))
       (let* ((l0 i64 (if (>= n 16) 8192 2048))
-             (c0 i64 (call-leaf w3_udiv64 (+ (- v 1) l0) l0))
+             (c0 i64 (call-leaf ml_udiv64 (+ (- v 1) l0) l0))
              (c1 i64 (if (> c0 64) 64 c0))
              ;; SK_DATA_BYTES = (2<<20) - (64<<10) = 2031616; SK_DATA_BYTES / 8 = 253952.
-             (cap i64 (call-leaf w3_udiv64 253952 n))
+             (cap i64 (call-leaf ml_udiv64 253952 n))
              (c2 i64 (if (> c1 cap) cap c1)))
         (if (< c2 2) (return 0))
-        (let* ((l_raw i64 (call-leaf w3_udiv64 (+ (- v 1) c2) c2))
+        (let* ((l_raw i64 (call-leaf ml_udiv64 (+ (- v 1) c2) c2))
                (l_step i64 (shl (shr (+ l_raw 7) 3) 3))
-               (c i64 (call-leaf w3_udiv64 (+ (- v 1) l_step) l_step))
+               (c i64 (call-leaf ml_udiv64 (+ (- v 1) l_step) l_step))
                (vec i64 (if (and (= (bit-and v 7) 0) (= (bit-and logits_ptr 15) 0)) 2 0))
                (dt i64 (bit-or (if (!= bf16 0) 1 0) vec))
                (pv_off i64 65536)
@@ -234,13 +227,13 @@
                    (nkb i64 (shr (+ (shr k 3) 3) 2))
                    (wide i64 (if (>= tiles 768) 1 0))
                    (t8 i64 (shl tiles 3))
-                   (w0 i64 (if (!= wide 0) 1 (call-leaf w3_udiv64 (+ 2559 t8) t8)))
+                   (w0 i64 (if (!= wide 0) 1 (call-leaf ml_udiv64 (+ 2559 t8) t8)))
                    (w1 i64 (if (> w0 8) 8 w0))
                    (nk8 i64 (shr nkb 3))
                    (want i64 (if (> w1 nk8) nk8 w1))
                    (per_sp i64 (shl tiles 9))
                    ;; SK_MAX_TILES = 16384, SK_DATA_BYTES = 2031616.
-                   (cap i64 (if (or (<= want 1) (> tiles 16384)) 1 (call-leaf w3_udiv64 2031616 per_sp)))
+                   (cap i64 (if (or (<= want 1) (> tiles 16384)) 1 (call-leaf ml_udiv64 2031616 per_sp)))
                    (max_sp i64 (if (> want cap) cap want))
                    (need_s i64 (if (and (> want 1) (<= tiles 16384) (> max_sp 1)) 1 0)))
               (field-put! SkGemmPlan fn_idx out 0 (if (!= wide 0) 2 3))
@@ -258,7 +251,7 @@
                (w0 i64 (shr (+ k 8191) 13))
                (want i64 (if (> w0 4) 4 w0))
                (per_sp i64 (shl tiles 8))
-               (cap i64 (if (or (<= want 1) (> tiles 16384)) 1 (call-leaf w3_udiv64 2031616 per_sp)))
+               (cap i64 (if (or (<= want 1) (> tiles 16384)) 1 (call-leaf ml_udiv64 2031616 per_sp)))
                (max_sp i64 (if (> want cap) cap want))
                (need_s i64 (if (and (> want 1) (<= tiles 16384) (> max_sp 1)) 1 0)))
           (field-put! SkGemmPlan fn_idx out 0 4)
@@ -354,7 +347,7 @@
             (return 1)))
         (if (!= has_128 0)
           (let* ((gm i64 (shr (+ m 127) 7))
-                 (gf i64 (call-leaf w3_udiv64 (+ f 79) 80))
+                 (gf i64 (call-leaf ml_udiv64 (+ f 79) 80))
                  (grid i64 (* gm gf)))
             (if (or (and (= (bit-and f 1) 0) (!= (bit-and y 3) 0)) (< grid 1) (> grid 2147483647))
               (return 0))

@@ -612,8 +612,9 @@
          (cpu-objs (cdr parts)))
     (chk! "space-dir returned 130 leaf .o paths (129 wave leaves + 1 cached W1C CPU leaf)"
           (fx= (len objs) 130))
-    (chk! "space-dir partitioned into exact 129 wave leaf .o paths including the TBE CPU leaf"
+    (chk! "space-dir partitioned into exact 129 wave leaf .o paths including the iSTFT and TBE CPU leaves"
           (and (fx= (len wave-objs) 129) (all-objs-exist-with wave-objs "/space dir/")
+               (regular-obj-p (sh/path-join sdir "rt_cpu_pr1_istft_leaves.o"))
                (regular-obj-p (sh/path-join sdir "rt_tbe_cpu_leaves.o"))))
     (chk! "space-dir partitioned into exact 1 cached W1C CPU leaf object (rt_ops_plan_leaves.o) existing as regular file"
           (and (fx= (len cpu-objs) 1)

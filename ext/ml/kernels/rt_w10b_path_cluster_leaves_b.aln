@@ -7,6 +7,7 @@
 ;;; lifecycle & telemetry accounting, and DistPreflight / PG validation for SET_BATCH.
 ;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--prelude rt_w3_common_leaves.aln
 ;;; --strict-unpriv --verify-ir --visibility hidden).
+;; @fs-prelude: eq24 prefix span
 
 ;; Shared flat struct layouts (pinned with _Static_assert in ext/ml/rt_cuda_cluster_migrate.h).
 (def xa-w10b-b-layout-src ()
@@ -34,39 +35,9 @@
 ;; Private ASCII word matching and strict decimal token parsing helpers.
 (def xa-w10b-b-priv-src ()
   '(
-    ;; Matches ASCII slice s of exact length n <= 24 against three LE u64 words.
-    (def- w10b_b_eq_str24 ((s (slice u8)) (n i64) (w0 i64) (w1 i64) (w2 i64)) -> i64
-      (if (!= (len s) n) (return 0))
-      (let ((i i64 0))
-        (while (< i n)
-          (let* ((w i64 (if (< i 8) w0 (if (< i 16) w1 w2)))
-                 (want i64 (bit-and (shr w (shl (bit-and i 7) 3)) 255)))
-            (if (!= (at s i) want) (return 0)))
-          (set! i (+ i 1)))
-        (return 1)))
-
-    ;; Returns 1 iff slice s starts with prefix of length n <= 16 given by (w0, w1).
-    (def- w10b_b_prefix16 ((s (slice u8)) (n i64) (w0 i64) (w1 i64)) -> i64
-      (if (< (len s) n) (return 0))
-      (let ((i i64 0))
-        (while (< i n)
-          (let* ((w i64 (if (< i 8) w0 w1))
-                 (want i64 (bit-and (shr w (shl (bit-and i 7) 3)) 255)))
-            (if (!= (at s i) want) (return 0)))
-          (set! i (+ i 1)))
-        (return 1)))
-
-    ;; Validates u32 span (off, len) at spans[idx] against buf; returns 1 valid / 0 invalid.
-    (def- w10b_b_span_ok ((buf (slice u8)) (spans (slice u8)) (idx i64)) -> i64
-      (if (or (< idx 0) (> idx 1048576) (< (len buf) 0) (< (len spans) (shl (+ idx 1) 3))) (return 0))
-      (let ((off i64 (load-u32 spans (shl idx 3)))
-            (slen i64 (load-u32 spans (+ (shl idx 3) 4))))
-        (if (or (< off 0) (< slen 0) (> off (len buf)) (> slen (- (len buf) off))) (return 0))
-        (return 1)))
-
     ;; Matches token spans[idx] in buf against exact ASCII string (len <= 8) encoded in w0.
     (def- w10b_b_tok_eq8 ((buf (slice u8)) (spans (slice u8)) (idx i64) (n i64) (w0 i64)) -> i64
-      (if (= (call-leaf w10b_b_span_ok buf spans idx) 0) (return 0))
+      (if (= (call-leaf ml_span_ok buf spans idx) 0) (return 0))
       (let ((off i64 (load-u32 spans (shl idx 3)))
             (slen i64 (load-u32 spans (+ (shl idx 3) 4))))
         (if (!= slen n) (return 0))
@@ -81,7 +52,7 @@
     ;; Writes result as i64 to out[dst_off..dst_off+8); returns 1 ok / 0 fail.
     (def- w10b_b_parse_int ((buf (slice u8)) (spans (slice u8)) (idx i64)
                             (lo i64) (hi i64) (out (slice u8 mut)) (dst_off i64)) -> i64
-      (if (or (= (call-leaf w10b_b_span_ok buf spans idx) 0)
+      (if (or (= (call-leaf ml_span_ok buf spans idx) 0)
               (< dst_off 0) (< (len out) (+ dst_off 8)) (> lo hi))
         (return 0))
       (let ((off i64 (load-u32 spans (shl idx 3)))
@@ -111,23 +82,23 @@
     ;;          7=SET_STEP, 8=RECLAIM, -1=capturing, -2=invalid verb or argc.
     (def w10b_mig_classify_verb ((verb (slice u8)) (ntoks i64) (is_capturing i64)) -> i64
       (let ((n i64 (len verb)) (argc i64 (- ntoks 3)))
-        (if (and (= n 12) (!= (call-leaf w10b_b_eq_str24 verb 12 4854655278890699852 1163087692 0) 0))
+        (if (and (= n 12) (!= (call-leaf ml_eq24 verb 12 4854655278890699852 1163087692 0) 0))
           (return (if (and (= ntoks 3) (= is_capturing 0)) 1 0)))
-        (if (= (call-leaf w10b_b_prefix16 verb 11 5575231219269979212 6244169) 0) (return 0))
+        (if (= (call-leaf ml_prefix16 verb 11 5575231219269979212 6244169) 0) (return 0))
         (if (!= is_capturing 0) (return -1))
-        (if (and (= n 15) (= argc 0) (!= (call-leaf w10b_b_eq_str24 verb 15 5575231219269979212 22313825212516169 0) 0))
+        (if (and (= n 15) (= argc 0) (!= (call-leaf ml_eq24 verb 15 5575231219269979212 22313825212516169 0) 0))
           (return 2))
-        (if (and (= n 15) (= argc 7) (!= (call-leaf w10b_b_eq_str24 verb 15 5575231219269979212 19226358074787657 0) 0))
+        (if (and (= n 15) (= argc 7) (!= (call-leaf ml_eq24 verb 15 5575231219269979212 19226358074787657 0) 0))
           (return 3))
-        (if (and (= n 15) (= argc 5) (!= (call-leaf w10b_b_eq_str24 verb 15 5575231219269979212 24280813010896713 0) 0))
+        (if (and (= n 15) (= argc 5) (!= (call-leaf ml_eq24 verb 15 5575231219269979212 24280813010896713 0) 0))
           (return 4))
-        (if (and (= n 22) (= argc 2) (!= (call-leaf w10b_b_eq_str24 verb 22 5575231219269979212 6869752246614050633 92673806257987) 0))
+        (if (and (= n 22) (= argc 2) (!= (call-leaf ml_eq24 verb 22 5575231219269979212 6869752246614050633 92673806257987) 0))
           (return 5))
-        (if (and (= n 20) (= argc 1) (!= (call-leaf w10b_b_eq_str24 verb 20 5575231219269979212 4782633986018985801 1212372033) 0))
+        (if (and (= n 20) (= argc 1) (!= (call-leaf ml_eq24 verb 20 5575231219269979212 4782633986018985801 1212372033) 0))
           (return 6))
-        (if (and (= n 19) (= argc 1) (!= (call-leaf w10b_b_eq_str24 verb 19 5575231219269979212 6007613084663760713 5260628) 0))
+        (if (and (= n 19) (= argc 1) (!= (call-leaf ml_eq24 verb 19 5575231219269979212 6007613084663760713 5260628) 0))
           (return 7))
-        (if (and (= n 18) (= argc 2) (!= (call-leaf w10b_b_eq_str24 verb 18 5575231219269979212 4705209675709105993 19785) 0))
+        (if (and (= n 18) (= argc 2) (!= (call-leaf ml_eq24 verb 18 5575231219269979212 4705209675709105993 19785) 0))
           (return 8))
         (return -2)))
 
@@ -220,7 +191,7 @@
                 (< last_tok 0) (> last_tok 4294967295)
                 (< wire_kv 0) (> wire_kv 4294967295))
           (return -1))
-        (let ((hkv_loc i64 (call-leaf w3_udiv64 kv_heads world)))
+        (let ((hkv_loc i64 (call-leaf ml_udiv64 kv_heads world)))
           (put-u32! out_hdr 0 1263949873)
           (put-u32! out_hdr 4 (bit-and layers 4294967295))
           (put-u32! out_hdr 8 (bit-and n_blocks 4294967295))
@@ -254,7 +225,7 @@
           (progn
             (if (!= a1 0) (return 1))
             (if (and (>= (len mg) 832) (= (load-u64 mg 0) a0))
-              (let ((mb i64 (call-leaf w3_sext32 (load-u32 mg 8))))
+              (let ((mb i64 (call-leaf ml_sext32 (load-u32 mg 8))))
                 (if (> mb 0) (return mb))))
             (return a2)))
         (if (< (len mg) 832) (return -1))
@@ -269,7 +240,7 @@
                   (progn
                     (put-u64! mg 0 a0)
                     (put-u32! mg 8 (bit-and a1 4294967295))))))
-            (return (call-leaf w3_sext32 (load-u32 mg 8)))))
+            (return (call-leaf ml_sext32 (load-u32 mg 8)))))
         (if (= op 2)
           (progn
             (if (or (< a0 0) (>= a0 64) (< a1 0)) (return -1))

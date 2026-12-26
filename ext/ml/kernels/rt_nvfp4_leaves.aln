@@ -4,6 +4,7 @@
 ;;; slot bounds / alignment / aliasing checks, and full kernel-selection & grid-planning for all
 ;;; 19 NVFP4 / Gemma-4 CUDA RPC operations.
 ;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--strict-unpriv --visibility hidden).
+;; @fs-prelude: udiv mod
 
 ;; Shared flat struct layouts (pinned with _Static_assert in ext/ml/rt_cuda_nvfp4.h).
 (def xa-nv-layout-src ()
@@ -30,27 +31,6 @@
 ;; Core helpers: exact IEEE-754 RNE f32->bf16, u64 division, slot fits, and interval overlap.
 (def xa-nv-util-src ()
   '(
-    ;; Unsigned 64-bit integer quotient a / b (b > 0); O(1) at most 64 iterations.
-    (def- nv_u64_div ((a i64) (b i64)) -> i64
-      (if (or (= b 0) (u< a b)) (return 0))
-      (let ((sh i64 (- (clz b) (clz a))) (rem i64 a) (q i64 0))
-        (while (>= sh 0)
-          (let ((d i64 (shl b sh)))
-            (if (u>= rem d)
-              (progn (set! rem (- rem d)) (set! q (bit-or q (shl 1 sh))))))
-          (set! sh (- sh 1)))
-        (return q)))
-
-    ;; Unsigned 64-bit integer remainder a % b (b > 0).
-    (def- nv_u64_rem ((a i64) (b i64)) -> i64
-      (if (or (= b 0) (u< a b)) (return a))
-      (let ((sh i64 (- (clz b) (clz a))) (rem i64 a))
-        (while (>= sh 0)
-          (let ((d i64 (shl b sh)))
-            (if (u>= rem d) (set! rem (- rem d))))
-          (set! sh (- sh 1)))
-        (return rem)))
-
     ;; Mirrors [max_pos, D/2] u16 values at front of buf in-place backwards into [max_pos, D].
     (def nv_as_rope_mirror_u16 ((buf (slice u8 mut)) (max_pos i64) (dim i64)) -> i64
       (if (or (< (len buf) 0) (< max_pos 1) (< dim 2) (!= (bit-and dim 1) 0) (!= (umulh max_pos dim) 0)) (return -1))
@@ -235,7 +215,7 @@
                              (if (<= m 16) 4 (if (<= m 32) 5 6))))
                    (bm i64 (if (<= m 16) 16 (if (<= m 32) 32 64)))
                    (gx i64 (if (!= bn8 0) (shr (+ n 7) 3) (shr (+ n 31) 5)))
-                   (gy i64 (call-leaf nv_u64_div (+ (+ m bm) -1) bm)))
+                   (gy i64 (call-leaf ml_udiv64 (+ (+ m bm) -1) bm)))
               (return (call-leaf nv_set_plan plan (bit-or (shl fn 16) 128) gx gy 1)))))))
 
     ;; Op 16: NVFP4_GATE_UP_GEGLU_BF16. Slots: 0=x, 1=gw, 2=gs1, 3=gs2, 4=uw, 5=us1, 6=us2, 7=out.
@@ -263,7 +243,7 @@
             (if (<= m 4) (return (call-leaf nv_set_plan plan 721024 (shr (+ n 3) 2) 1 1)))
             (let* ((fn i64 (if (<= m 16) 12 (if (<= m 32) 13 14)))
                    (bm i64 (if (<= m 16) 16 (if (<= m 32) 32 64)))
-                   (gy i64 (call-leaf nv_u64_div (+ (+ m bm) -1) bm)))
+                   (gy i64 (call-leaf ml_udiv64 (+ (+ m bm) -1) bm)))
               (return (call-leaf nv_set_plan plan (bit-or (shl fn 16) 128) (shr (+ n 31) 5) gy 1)))))))
 
     ;; Op 17: NVFP4_GEMM_SPLITK_BF16. Slots: 0=x, 1=w, 2=s1, 3=s2, 4=res(opt), 5=scratch, 6=out.
@@ -297,7 +277,7 @@
                 (return -1))
               (let* ((fn i64 (if (<= m 16) 15 (if (<= m 32) 16 17)))
                      (bm i64 (if (<= m 16) 16 (if (<= m 32) 32 64)))
-                     (gy i64 (call-leaf nv_u64_div (+ (+ m bm) -1) bm))
+                     (gy i64 (call-leaf ml_udiv64 (+ (+ m bm) -1) bm))
                      (ign i64 (call-leaf nv_set_plan plan (bit-or (shl fn 16) 256) (shr (+ n 63) 6) gy sp)))
                 (field-put! NvPlan fn_idx2 plan 0 18)
                 (field-put! NvPlan gx2 plan 0 (shr (+ (shr (+ mn 1) 1) 255) 8))
@@ -334,13 +314,13 @@
                (eptr i64 (field-get NvSlot dev_ptr slots 64))
                (optr i64 (field-get NvSlot dev_ptr slots 128)))
           (if (or (= (call-leaf nv_slot_fits_at slots 0 2 m 4) 0)
-                  (= ep 0) (!= edt 8) (< enum h) (!= (call-leaf nv_u64_rem enum h) 0)
+                  (= ep 0) (!= edt 8) (< enum h) (!= (call-leaf ml_rem_or_self enum h) 0)
                   (!= (bit-and eptr 1) 0)
                   (= (call-leaf nv_slot_fits_at slots 2 8 mh 2) 0)
                   (= (call-leaf nv_no_overlap_range slots 2 0 2 -1) 0)
                   (and (= (bit-and h 7) 0) (!= (bit-and (bit-or eptr optr) 15) 0)))
             (return -1))
-          (let ((vocab i64 (call-leaf nv_u64_div enum h)))
+          (let ((vocab i64 (call-leaf ml_udiv64 enum h)))
             (if (u> vocab 2147483647) (return -2))
             (field-put! NvPlan aux0 plan 0 vocab)
             (let ((gx i64 (shr (+ (shr (+ h 7) 3) 255) 8)))
@@ -511,7 +491,7 @@
              (ko i64 (field-get NvArgs d6 args 0)) (vo i64 (field-get NvArgs d7 args 0))
              (qs i64 (field-get NvArgs d8 args 0)) (kc i64 (field-get NvArgs d9 args 0))
              (fp8 i64 (field-get NvArgs d10 args 0)))
-        (if (or (< b 1) (< s 1) (< hq 1) (< hkv 1) (!= (call-leaf nv_u64_rem hq hkv) 0)
+        (if (or (< b 1) (< s 1) (< hq 1) (< hkv 1) (!= (call-leaf ml_rem_or_self hq hkv) 0)
                 (and (!= dim 256) (!= dim 512)) (< qo 0) (< ko 0) (< vo 0) (< kc 1)
                 (and (!= fp8 0) (!= fp8 1)) (< qs dim))
           (return -1))
@@ -534,7 +514,7 @@
                       (= (call-leaf nv_slot_fits_at slots 3 8 dim 2) 0)
                       (= (call-leaf nv_slot_fits_at slots 4 8 dim 2) 0)
                       (= (call-leaf nv_slot_fits_at slots 5 8 dim 2) 0)
-                      (!= ct_num st_num) (!= (call-leaf nv_u64_rem ct_num dim) 0)
+                      (!= ct_num st_num) (!= (call-leaf ml_rem_or_self ct_num dim) 0)
                       (= (call-leaf nv_slot_fits_at slots 6 kv_dt kv_n 1) 0)
                       (= (call-leaf nv_slot_fits_at slots 7 kv_dt kv_n 1) 0)
                       (and (!= pb_p 0) (= (call-leaf nv_slot_fits_at slots 8 2 b 4) 0))
@@ -542,7 +522,7 @@
                       (= (call-leaf nv_no_overlap_range slots 6 0 9 -1) 0)
                       (= (call-leaf nv_no_overlap_range slots 7 0 9 -1) 0))
                 (return -1))
-              (let ((maxp i64 (call-leaf nv_u64_div ct_num dim)))
+              (let ((maxp i64 (call-leaf ml_udiv64 ct_num dim)))
                 (if (or (u> maxp 4294967295) (u> bs 2147483647) (u> (+ hq hkv) 65535)) (return -2))
                 (field-put! NvPlan aux0 plan 0 maxp)
                 (let ((fn i64 (if (= dim 256) (if (!= fp8 0) 29 27) (if (!= fp8 0) 30 28))))
@@ -554,7 +534,7 @@
              (hq i64 (field-get NvArgs d2 args 0)) (hkv i64 (field-get NvArgs d3 args 0))
              (dim i64 (field-get NvArgs d4 args 0)) (kc i64 (field-get NvArgs d5 args 0))
              (win i64 (field-get NvArgs d6 args 0)) (fp8 i64 (field-get NvArgs d7 args 0)))
-        (if (or (< b 1) (< s 1) (< hq 1) (< hkv 1) (!= (call-leaf nv_u64_rem hq hkv) 0)
+        (if (or (< b 1) (< s 1) (< hq 1) (< hkv 1) (!= (call-leaf ml_rem_or_self hq hkv) 0)
                 (and (!= dim 256) (!= dim 512)) (< kc s) (< win 0) (and (!= fp8 0) (!= fp8 1)))
           (return -1))
         (if (or (!= (umulh b s) 0) (!= (umulh hq dim) 0) (!= (umulh b hq) 0) (!= (umulh b hkv) 0)) (return -1))
@@ -574,7 +554,7 @@
               (let* ((fn i64 (if (= dim 256) (if (!= fp8 0) 33 31) (if (!= fp8 0) 34 32)))
                      (bm i64 (if (= fp8 0) (if (= dim 256) 64 32) 16))
                      (sm i64 (if (= fp8 0) (if (= dim 256) 50688 74752) 0))
-                     (gx i64 (call-leaf nv_u64_div (+ (+ s bm) -1) bm)))
+                     (gx i64 (call-leaf ml_udiv64 (+ (+ s bm) -1) bm)))
                 (return (call-leaf nv_set_plan plan (bit-or (shl fn 16) 128) gx bhq (bit-or (shl sm 16) 1)))))))))
 
     ;; Op 11: G4_ATTN_DECODE. Slots: 0=q, 1=kc, 2=vc, 3=pb, 4=po_s(opt), 5=pml_s(opt), 6=out.
@@ -583,11 +563,11 @@
              (hkv i64 (field-get NvArgs d2 args 0)) (dim i64 (field-get NvArgs d3 args 0))
              (kc i64 (field-get NvArgs d4 args 0)) (win i64 (field-get NvArgs d5 args 0))
              (fp8 i64 (field-get NvArgs d6 args 0)) (sp i64 (field-get NvArgs d7 args 0)))
-        (if (or (< b 1) (< hq 1) (< hkv 1) (!= (call-leaf nv_u64_rem hq hkv) 0)
+        (if (or (< b 1) (< hq 1) (< hkv 1) (!= (call-leaf ml_rem_or_self hq hkv) 0)
                 (and (!= dim 256) (!= dim 512)) (< kc 1) (< win 0)
                 (and (!= fp8 0) (!= fp8 1)) (< sp 1) (> sp 256))
           (return -1))
-        (let ((grp i64 (call-leaf nv_u64_div hq hkv)))
+        (let ((grp i64 (call-leaf ml_udiv64 hq hkv)))
           (if (> grp 8) (return -1))
           (if (or (!= (umulh b hq) 0) (!= (umulh b hkv) 0)) (return -1))
           (let ((bhq i64 (* b hq)) (bhkv i64 (* b hkv)))

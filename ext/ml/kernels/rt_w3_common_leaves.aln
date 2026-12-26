@@ -1,27 +1,10 @@
-;;; ext/ml/kernels/rt_w3_common_leaves.aln -- Shared build-time freestanding Alien-S primitives for Wave 3 leaves.
-;;; Prepended via `build_fs_leaf_obj.aln --prelude` so udiv64, sext32, FNV-1a, hex, and RtDtype sizing live in
-;;; one place instead of being duplicated across the 14 Wave 3 leaf modules. All helpers are `def-` (private).
+;;; Shared freestanding Typed Alien-S primitives. Each leaf selects only its private groups
+;;; with @fs-prelude. The --prelude option also supplies these original W3 dependencies:
+;; @fs-prelude: sext udiv dtype
 
+;; Hex and hash primitives for the W3 wire formats.
 (def xa-w3-common-src ()
   '(
-    ;; Sign-extends a 32-bit value stored in the low 32 bits of an i64.
-    (def- w3_sext32 ((v i64)) -> i64
-      (return (sar (shl v 32) 32)))
-
-    ;; Overflow-safe unsigned 64-bit integer division (returns 0 if d == 0).
-    (def- w3_udiv64 ((a i64) (d i64)) -> i64
-      (if (= d 0) (return 0))
-      (if (u< a d) (return 0))
-      (let ((q i64 0) (r i64 a) (s i64 (- (clz d) (clz a))))
-        (while (>= s 0)
-          (let ((dv i64 (shl d s)))
-            (if (u>= r dv)
-              (progn
-                (set! r (- r dv))
-                (set! q (bit-or q (shl 1 s))))))
-          (set! s (- s 1)))
-        (return q)))
-
     ;; Hex nibble decoder: '0'..'9' -> 0..9, 'a'..'f'/'A'..'F' -> 10..15, else -1.
     (def- w3_hexval ((c i64)) -> i64
       (if (and (>= c 48) (<= c 57)) (return (- c 48)))
@@ -47,15 +30,7 @@
         (while (< i n)
           (set! h (* (bit-xor h (at s (+ off i))) 1099511628211))
           (set! i (+ i 1)))
-        (return h)))
-
-    ;; RtDtype element size in bytes: F32/I32/U32=4, F64/I64/U64=8, F16/BF16=2, BOOL/U8=1, else 0.
-    (def- w3_rt_dtype_size ((dt i64)) -> i64
-      (if (or (= dt 0) (= dt 2) (= dt 3)) (return 4))
-      (if (or (= dt 1) (= dt 4) (= dt 5)) (return 8))
-      (if (or (= dt 7) (= dt 8)) (return 2))
-      (if (or (= dt 6) (= dt 9)) (return 1))
-      (return 0))))
+        (return h)))))
 
 ;; Opt-in signed-decimal parser (strtoll whitespace/sign parity); included only by modules that call it.
 (def xa-w3-parse-i64-src ()
@@ -89,3 +64,862 @@
               (if (or (< v lo) (> v hi)) (return 0))
               (put-u64! out 0 v)
               (return 1))))))))
+
+;; Sign-extend the low 32 bits.
+(def xa-ml-sext-src ()
+  '(
+    (def- ml_sext32 ((v i64)) -> i64
+      (return (sar (shl v 32) 32)))))
+
+;; Runtime element width in bytes, or zero for an unknown dtype.
+(def xa-ml-dtype-src ()
+  '(
+    (def- ml_rt_dtype_size ((dt i64)) -> i64
+      (if (or (= dt 0) (= dt 2) (= dt 3)) (return 4))
+      (if (or (= dt 1) (= dt 4) (= dt 5)) (return 8))
+      (if (or (= dt 7) (= dt 8)) (return 2))
+      (if (or (= dt 6) (= dt 9)) (return 1))
+      (return 0))))
+
+;; Total unsigned quotient. Guard before ctz and checked division; keep the power-of-two fast path.
+(def xa-ml-udiv-src ()
+  '(
+    (def- ml_udiv64 ((a i64) (d i64)) -> i64
+      (if (= d 0) (return 0))
+      (if (u< a d) (return 0))
+      (if (= (bit-and d (- d 1)) 0) (return (shr a (ctz d))))
+      (return (udiv a d)))))
+
+;; Dimension planners reject negative numerators as well as nonpositive denominators.
+(def xa-ml-dims-src ()
+  '(
+    (def- ml_dim_div ((num i64) (den i64)) -> i64
+      (if (or (<= den 0) (< num 0)) (return 0))
+      (return (udiv num den)))))
+
+;; Zero is divisible by positive dimensions only; negative dimensions are invalid.
+(def xa-ml-divisible-src ()
+  '(
+    (def- ml_dim_divides ((h i64) (d i64)) -> i64
+      (if (or (<= d 0) (< h 0)) (return 0))
+      (let ((q i64 (udiv h d)))
+        (return (if (= (- h (* q d)) 0) 1 0))))))
+
+;; QDecode uses all numerator bits but requires a positive signed divisor.
+(def xa-ml-qdiv-src ()
+  '(
+    (def- ml_div_pos ((a i64) (d i64)) -> i64
+      (if (<= d 0) (return 0))
+      (return (udiv a d)))))
+
+;; Unsigned remainder; return zero on a zero divisor.
+(def xa-ml-urem-src ()
+  '(
+    (def- ml_urem ((a i64) (d i64)) -> i64
+      (if (= d 0) (return 0))
+      (if (u< a d) (return a))
+      (if (= (bit-and d (- d 1)) 0) (return (bit-and a (- d 1))))
+      (return (urem a d)))))
+
+;; Unsigned remainder; return the dividend on a zero divisor.
+(def xa-ml-mod-src ()
+  '(
+    (def- ml_rem_or_self ((a i64) (d i64)) -> i64
+      (if (= d 0) (return a))
+      (if (u< a d) (return a))
+      (if (= (bit-and d (- d 1)) 0) (return (bit-and a (- d 1))))
+      (return (urem a d)))))
+
+;; Divide hi:lo by d (hi < d). Track carry separately when doubling the remainder.
+(def xa-ml-wide-src ()
+  '(
+    (def- ml_udiv128_64 ((hi i64) (lo i64) (d i64)) -> i64
+      (if (= d 0) (return 0))
+      (if (= hi 0) (return (udiv lo d)))
+      (let ((r i64 hi) (q i64 0) (i i64 63))
+        (while (>= i 0)
+          (let* ((bit i64 (bit-and (shr lo i) 1))
+                 (carry i64 (shr r 63))
+                 (r2 i64 (bit-or (shl r 1) bit)))
+            (if (or (!= carry 0) (u>= r2 d))
+              (progn
+                (set! r (- r2 d))
+                (set! q (bit-or q (shl 1 i))))
+              (set! r r2)))
+          (set! i (- i 1)))
+        (return q)))))
+
+;; Exact partition boundary floor(tot * k / nt), without overflowing the intermediate product.
+(def xa-ml-split-src ()
+  '(
+    (def- ml_split_pt ((tot i64) (k i64) (nt i64)) -> i64
+      (if (= nt 0) (return 0))
+      (let* ((q i64 (udiv tot nt))
+             (rem i64 (- tot (* q nt)))
+             (plo i64 (* rem k))
+             (phi i64 (umulh rem k)))
+        (return (+ (* q k) (call-leaf ml_udiv128_64 phi plo nt)))))))
+
+;; Nonnegative size product, or -1 for a negative factor or signed overflow.
+(def xa-ml-mul-src ()
+  '(
+    (def- ml_mul ((a i64) (b i64)) -> i64
+      (if (or (< a 0) (< b 0)) (return -1))
+      (if (!= (umulh a b) 0) (return -1))
+      (let ((p i64 (* a b)))
+        (return (if (< p 0) -1 p))))))
+
+;; Check the intermediate product even if the final factor is zero.
+(def xa-ml-mul3-src ()
+  '(
+    (def- ml_mul3 ((a i64) (b i64) (c i64)) -> i64
+      (if (or (< a 0) (or (< b 0) (< c 0))) (return -1))
+      (if (!= (umulh a b) 0) (return -1))
+      (let ((ab i64 (* a b)))
+        (if (< ab 0) (return -1))
+        (if (!= (umulh ab c) 0) (return -1))
+        (let ((abc i64 (* ab c)))
+          (if (< abc 0) (return -1))
+          (return abc))))))
+
+;; Whether both operands and their product are nonnegative signed sizes.
+(def xa-ml-mul-ok-src ()
+  '(
+    (def- ml_mul_ok ((a i64) (b i64)) -> i64
+      (if (or (< a 0) (< b 0)) (return 0))
+      (if (!= (umulh a b) 0) (return 0))
+      (return (if (>= (* a b) 0) 1 0)))))
+
+;; Detect signed addition overflow from sign changes.
+(def xa-ml-add-ok-src ()
+  '(
+    (def- ml_add_ok ((a i64) (b i64)) -> i64
+      (let ((s i64 (+ a b)))
+        (return (if (< (bit-and (bit-xor s a) (bit-xor s b)) 0) 0 1))))))
+
+;; Return one on signed addition overflow.
+(def xa-ml-overflow-src ()
+  '(
+    (def- ml_sadd_ovf ((a i64) (b i64)) -> i64
+      (let ((s i64 (+ a b)))
+        (return (if (< (bit-and (bit-xor a s) (bit-xor b s)) 0) 1 0))))
+
+    ;; The high half of a fitting signed product is its sign extension.
+    (def- ml_smul_ovf ((a i64) (b i64)) -> i64
+      (return (if (!= (mulh a b) (sar (* a b) 63)) 1 0)))))
+
+;; Accept only nonnegative, representable signed sums.
+(def xa-ml-sum-ok-src ()
+  '(
+    (def- ml_sum_ok ((a i64) (b i64)) -> i64
+      (if (or (< a 0) (< b 0)) (return 0))
+      (return (if (>= (+ a b) a) 1 0)))))
+
+;; Nonnegative size sum, or -1 for invalid input or overflow.
+(def xa-ml-add-src ()
+  '(
+    (def- ml_add ((a i64) (b i64)) -> i64
+      (if (or (< a 0) (< b 0)) (return -1))
+      (if (> a (- 9223372036854775807 b)) (return -1))
+      (return (+ a b)))))
+
+;; Compare work against a threshold without overflowing a three-factor product.
+(def xa-ml-work-lt-src ()
+  '(
+    (def- ml_work_lt ((a i64) (b i64) (c i64) (thresh i64)) -> i64
+      (if (or (<= a 0) (<= b 0) (<= c 0)) (return 1))
+      (if (!= (umulh a b) 0) (return 0))
+      (let ((p i64 (* a b)))
+        (if (u>= p thresh) (return 0))
+        (if (!= (umulh p c) 0) (return 0))
+        (return (if (u< (* p c) thresh) 1 0))))))
+
+;; Test a positive three-factor workload against a threshold.
+(def xa-ml-work-ge-src ()
+  '(
+    (def- ml_work_ge ((m i64) (n i64) (k i64) (thresh i64)) -> i64
+      (if (or (<= m 0) (<= n 0) (<= k 0)) (return 0))
+      (if (!= (umulh m n) 0) (return 1))
+      (let ((mn i64 (* m n)))
+        (if (!= (umulh mn k) 0) (return 1))
+        (return (if (u>= (* mn k) thresh) 1 0))))))
+
+;; Count packed words after rounding rows up to a 16-row tile.
+(def xa-ml-w4t-src ()
+  '(
+    (def- ml_w4t_words ((n i64) (padded_k i64)) -> i64
+      (return (* (shl (shr (+ n 15) 4) 4) (shr padded_k 3))))))
+
+;; Test half-open unsigned ranges by subtraction, including empty ranges.
+(def xa-ml-overlap-src ()
+  '(
+    (def- ml_ranges_overlap ((a i64) (na i64) (b i64) (nb i64)) -> i64
+      (if (or (= na 0) (= nb 0)) (return 0))
+      (if (u<= a b)
+        (return (if (u< (- b a) na) 1 0))
+        (return (if (u< (- a b) nb) 1 0))))))
+
+;; Treat a wrapped end address as overlap; ignore nonpositive lengths.
+(def xa-ml-wrap-src ()
+  '(
+    (def- ml_overlap_or_wrap ((a i64) (la i64) (b i64) (lb i64)) -> i64
+      (if (or (<= la 0) (<= lb 0)) (return 0))
+      (if (or (u< (+ a la) a) (u< (+ b lb) b)) (return 1))
+      (return (if (u<= a b) (if (u< (- b a) la) 1 0) (if (u< (- a b) lb) 1 0))))))
+
+;; Compare a token with up to three packed little-endian words.
+(def xa-ml-eq24-src ()
+  '(
+    (def- ml_eq24 ((s (slice u8)) (n i64) (w0 i64) (w1 i64) (w2 i64)) -> i64
+      (if (!= (len s) n) (return 0))
+      (let ((i i64 0))
+        (while (< i n)
+          (let* ((w i64 (if (< i 8) w0 (if (< i 16) w1 w2)))
+                 (want i64 (bit-and (shr w (shl (bit-and i 7) 3)) 255)))
+            (if (!= (at s i) want) (return 0)))
+          (set! i (+ i 1)))
+        (return 1)))))
+
+;; Match a prefix of at most two little-endian words.
+(def xa-ml-prefix-src ()
+  '(
+    (def- ml_prefix16 ((s (slice u8)) (n i64) (w0 i64) (w1 i64)) -> i64
+      (if (< (len s) n) (return 0))
+      (let ((i i64 0))
+        (while (< i n)
+          (let* ((w i64 (if (< i 8) w0 w1))
+                 (want i64 (bit-and (shr w (shl (bit-and i 7) 3)) 255)))
+            (if (!= (at s i) want) (return 0)))
+          (set! i (+ i 1)))
+        (return 1)))))
+
+;; Recognize ASCII whitespace, including vertical tab.
+(def xa-ml-space-src ()
+  '(
+    (def- ml_ascii_space ((c i64)) -> i64
+      (return (if (or (= c 32) (and (>= c 9) (<= c 13))) 1 0)))))
+
+;; Convert a runtime dtype to its NCCL wire value.
+(def xa-ml-nccl-src ()
+  '(
+    (def- ml_dtype_to_nccl ((dt i64)) -> i64
+      (if (= dt 0) (return 7))
+      (if (= dt 1) (return 8))
+      (if (= dt 2) (return 2))
+      (if (= dt 3) (return 3))
+      (if (= dt 4) (return 4))
+      (if (= dt 5) (return 5))
+      (if (= dt 7) (return 6))
+      (if (= dt 8) (return 9))
+      (if (= dt 9) (return 1))
+      (return -1))))
+
+;; Byte width for a safetensors dtype index (not a runtime dtype).
+(def xa-ml-st-width-src ()
+  '(
+    (def- ml_st_width ((di i64)) -> i64
+      (if (and (>= di 0) (<= di 4)) (return 1))
+      (if (and (>= di 5) (<= di 8)) (return 2))
+      (if (and (>= di 9) (<= di 11)) (return 4))
+      (if (and (>= di 12) (<= di 14)) (return 8))
+      (return 0))))
+
+;; Compare the eight words of two algorithm descriptors.
+(def xa-ml-algo-src ()
+  '(
+    (def- ml_algo_eq ((a (slice u8)) (oa i64) (b (slice u8)) (ob i64)) -> i64
+      (let ((i i64 0))
+        (while (< i 8)
+          (if (!= (load-u64 a (+ oa (shl i 3))) (load-u64 b (+ ob (shl i 3)))) (return 0))
+          (set! i (+ i 1)))
+        (return 1)))))
+
+;; Hash a validated byte span using FNV-1a.
+(def xa-ml-fnv-src ()
+  '(
+    (def- ml_name_hash ((buf (slice u8)) (off i64) (n i64)) -> i64
+      (let ((h i64 -3750763034362895579) (i i64 0))
+        (while (< i n)
+          (set! h (* (bit-xor h (at buf (+ off i))) 1099511628211))
+          (set! i (+ i 1)))
+        (return h)))))
+
+;; Validate an offset-length pair in a token array with index limit 2^20.
+(def xa-ml-span-src ()
+  '(
+    (def- ml_span_ok ((buf (slice u8)) (spans (slice u8)) (idx i64)) -> i64
+      (if (or (< idx 0) (> idx 1048576) (< (len buf) 0) (< (len spans) (shl (+ idx 1) 3))) (return 0))
+      (let ((off i64 (load-u32 spans (shl idx 3)))
+            (slen i64 (load-u32 spans (+ (shl idx 3) 4))))
+        (if (or (< off 0) (< slen 0) (> off (len buf)) (> slen (- (len buf) off))) (return 0))
+        (return 1)))))
+
+;; Validate one of the first 65 token spans.
+(def xa-ml-span64-src ()
+  '(
+    (def- ml_span64_ok ((buf (slice u8)) (spans (slice u8)) (idx i64)) -> i64
+      (if (or (< idx 0) (> idx 64) (< (len buf) 0) (< (len spans) (shl (+ idx 1) 3))) (return 0))
+      (let ((off i64 (load-u32 spans (shl idx 3)))
+            (slen i64 (load-u32 spans (+ (shl idx 3) 4))))
+        (if (or (< off 0) (< slen 0) (> off (len buf)) (> slen (- (len buf) off))) (return 0))
+        (return 1)))))
+
+;; Parse an unsigned decimal span packed as offset:count.
+(def xa-ml-packed-src ()
+  '(
+    (def- ml_parse_packed_u64 ((buf (slice u8)) (off_k i64) (out (slice u8 mut)) (out_off i64)) -> i64
+      (let ((n i64 (len buf)) (on i64 (len out))
+            (off i64 (sar off_k 32)) (k i64 (sar (shl off_k 32) 32)))
+        (if (or (< n 0) (< on 8) (< off 0) (<= k 0) (> k n) (> off (- n k))
+                (< out_off 0) (> out_off (- on 8)))
+          (return 0))
+        (let ((v i64 0) (i i64 0) (max_d10 i64 1844674407370955161))
+          (while (< i k)
+            (let ((d i64 (- (at buf (+ off i)) 48)))
+              (if (or (< d 0) (> d 9)) (return 0))
+              (if (or (u> v max_d10) (and (= v max_d10) (> d 5))) (return 0))
+              (set! v (+ (* v 10) d))
+              (set! i (+ i 1))))
+          (put-u64! out out_off v)
+          (return 1))))))
+
+;; Parse a decimal token into a caller-validated output slot.
+(def xa-ml-parse-token-src ()
+  '(
+    (def- ml_parse_token ((buf (slice u8)) (off i64) (slen i64) (out (slice u8 mut)) (ooff i64)) -> i64
+      (if (or (< off 0) (<= slen 0) (> slen (len buf)) (> off (- (len buf) slen))) (return 0))
+      (let ((i i64 0) (v i64 0))
+        (while (< i slen)
+          (let ((d i64 (- (at buf (+ off i)) 48)))
+            (if (or (< d 0) (> d 9)) (return 0))
+            (if (or (u> v 1844674407370955161) (and (= v 1844674407370955161) (> d 5))) (return 0))
+            (set! v (+ (* v 10) d)))
+          (set! i (+ i 1)))
+        (put-u64! out ooff v)
+        (return 1)))))
+
+;; Append k bytes of a packed literal, returning the new cursor or -1.
+(def xa-ml-literal-src ()
+  '(
+    (def- ml_put_lit ((dst (slice u8 mut)) (pos i64) (lim i64) (w i64) (k i64)) -> i64
+      (if (or (< pos 0) (< k 0) (> k (- lim pos))) (return -1))
+      (let ((i i64 0) (v i64 w))
+        (while (< i k)
+          (put! dst (+ pos i) (bit-and v 255))
+          (set! v (shr v 8))
+          (set! i (+ i 1)))
+        (return (+ pos k))))))
+
+;; Write decimal digits up to a caller-validated limit, or fail with -1.
+(def xa-ml-decimal-src ()
+  '(
+    (def- ml_put_u64 ((dst (slice u8 mut)) (pos i64) (lim i64) (val i64)) -> i64
+      (if (or (< pos 0) (>= pos lim)) (return -1))
+      (let ((cur i64 val) (start i64 pos) (p i64 pos))
+        (while (= 1 1)
+          (if (>= p lim) (return -1))
+          (let* ((q i64 (shr (umulh cur -3689348814741910323) 3))
+                 (r i64 (- cur (* q 10))))
+            (put! dst p (+ 48 r))
+            (set! p (+ p 1))
+            (set! cur q)
+            (if (= cur 0) (break))))
+        (let ((lo i64 start) (hi i64 (- p 1)))
+          (while (< lo hi)
+            (let ((tmp i64 (at dst lo)))
+              (put! dst lo (at dst hi))
+              (put! dst hi tmp)
+              (set! lo (+ lo 1))
+              (set! hi (- hi 1)))))
+        (return p)))))
+
+;; Append a signed decimal integer, including INT64_MIN.
+(def xa-ml-signed-src ()
+  '(
+    (def- ml_put_i64 ((dst (slice u8 mut)) (pos i64) (lim i64) (val i64)) -> i64
+      (if (< val 0)
+        (progn
+          (if (or (< pos 0) (>= pos lim)) (return -1))
+          (put! dst pos 45)
+          (return (call-leaf ml_put_u64 dst (+ pos 1) lim (- 0 val))))
+        (return (call-leaf ml_put_u64 dst pos lim val))))))
+
+;; Sign-extend and format the low word in decimal.
+(def xa-ml-dec32-src ()
+  '(
+    (def- ml_put_dec32 ((out (slice u8 mut)) (pos i64) (cap i64) (v i64)) -> i64
+      (let ((x i64 (sar (shl v 32) 32)) (p i64 pos))
+        (if (< x 0)
+          (progn
+            (if (>= p cap) (return -1))
+            (put-u8! out p 45)
+            (set! p (+ p 1))
+            (set! x (- 0 x))))
+        (if (= x 0)
+          (progn
+            (if (>= p cap) (return -1))
+            (put-u8! out p 48)
+            (return (+ p 1))))
+        (let ((start i64 p) (tmp i64 x))
+          (while (> tmp 0)
+            (if (>= p cap) (return -1))
+            (let* ((q i64 (udiv tmp 10))
+                   (rem i64 (- tmp (* q 10))))
+              (put-u8! out p (+ 48 rem))
+              (set! p (+ p 1))
+              (set! tmp q)))
+          (let ((lo i64 start) (hi i64 (- p 1)))
+            (while (< lo hi)
+              (let ((a i64 (at out lo)) (b i64 (at out hi)))
+                (put-u8! out lo b)
+                (put-u8! out hi a)
+                (set! lo (+ lo 1))
+                (set! hi (- hi 1)))))
+          (return p))))))
+
+;; Validate the destination limit before appending decimal digits.
+(def xa-ml-fmt-src ()
+  '(
+    (def- ml_fmt_u64 ((dst (slice u8 mut)) (pos i64) (lim i64) (v i64)) -> i64
+      (if (or (< pos 0) (< lim pos) (> lim (len dst))) (return -1))
+      (if (= v 0)
+        (progn
+          (if (>= pos lim) (return -1))
+          (put! dst pos 48)
+          (return (+ pos 1))))
+      (let ((ds i64 pos) (cur i64 v))
+        (while (!= cur 0)
+          (if (>= pos lim) (return -1))
+          (let ((q i64 (shr (umulh cur -3689348814741910323) 3)))
+            (put! dst pos (+ 48 (- cur (* q 10))))
+            (set! pos (+ pos 1))
+            (set! cur q)))
+        (let ((l i64 ds) (r i64 (- pos 1)))
+          (while (< l r)
+            (let ((tmp i64 (at dst l)))
+              (put! dst l (at dst r))
+              (put! dst r tmp)
+              (set! l (+ l 1))
+              (set! r (- r 1)))))
+        (return pos)))))
+
+;; Store eight little-endian bytes at a validated byte offset.
+(def xa-ml-bytes-src ()
+  '(
+    (def- ml_st_u64 ((b (slice u8 mut)) (off i64) (v i64)) -> i64
+      (let ((k i64 0))
+        (while (< k 8)
+          (put-u8! b (+ off k) (bit-and (shr v (shl k 3)) 255))
+          (set! k (+ k 1)))
+        (return 0)))
+
+    ;; Load four little-endian bytes without alignment requirements.
+    (def- ml_ld_u32 ((b (slice u8)) (off i64)) -> i64
+      (return (bit-or (at b off)
+                      (bit-or (shl (at b (+ off 1)) 8)
+                              (bit-or (shl (at b (+ off 2)) 16)
+                                      (shl (at b (+ off 3)) 24))))))))
+
+;; Load an unaligned little-endian word from a validated offset.
+(def xa-ml-read64-src ()
+  '(
+    (def- ml_ld_u64 ((b (slice u8)) (off i64)) -> i64
+      (let ((v i64 0) (k i64 0))
+        (while (< k 8)
+          (set! v (bit-or v (shl (at b (+ off k)) (shl k 3))))
+          (set! k (+ k 1)))
+        (return v)))))
+
+;; Write the low word as four little-endian bytes.
+(def xa-ml-write32-src ()
+  '(
+    (def- ml_st_u32 ((b (slice u8 mut)) (off i64) (v i64)) -> i64
+      (put-u8! b off (bit-and v 255))
+      (put-u8! b (+ off 1) (bit-and (shr v 8) 255))
+      (put-u8! b (+ off 2) (bit-and (shr v 16) 255))
+      (put-u8! b (+ off 3) (bit-and (shr v 24) 255))
+      (return 0))))
+
+;; Sign-extend the little-endian word at a byte offset.
+(def xa-ml-read32-src ()
+  '(
+    (def- ml_ld_i32 ((b (slice u8)) (off i64)) -> i64
+      (return (sar (shl (call-leaf ml_ld_u32 b off) 32) 32)))))
+
+;; Store a truncated signed value at a validated byte offset.
+(def xa-ml-put32-src ()
+  '(
+    (def- ml_put_i32 ((buf (slice u8 mut)) (off i64) (v i64)) -> i64
+      (put-u32! buf off (bit-and v 4294967295))
+      (return 0))))
+
+;; Load a signed word by array index, not byte offset.
+(def xa-ml-index-src ()
+  '(
+    (def- ml_i32_at ((offs (slice u8)) (idx i64)) -> i64
+      (let ((u i64 (load-u32 offs (shl idx 2))))
+        (return (if (>= u 2147483648) (- u 4294967296) u))))))
+
+;; Accept finite nonnegative f32 bits, including negative zero.
+(def xa-ml-nonneg-src ()
+  '(
+    (def- ml_nonneg_f32 ((u_in i64)) -> i64
+      (let ((u i64 (bit-and u_in 4294967295)))
+        (return (if (or (= u 2147483648) (u< u 2139095040)) 1 0))))))
+
+;; Reject both infinities and NaNs in binary32.
+(def xa-ml-finite-src ()
+  '(
+    (def- ml_finite_f32 ((u i64)) -> i64
+      (return (if (< (bit-and u 2147483647) 2139095040) 1 0)))))
+
+;; Reject both infinities and NaNs in binary64.
+(def xa-ml-finite64-src ()
+  '(
+    (def- ml_finite_f64 ((bits i64)) -> i64
+      (return (if (= (bit-and (shr bits 52) 2047) 2047) 0 1)))))
+
+;; Shared range reduction and sine/cosine polynomials for audio tables.
+(def xa-ml-audio-src ()
+  '(
+    (def- ml_sincos ((x f64) (want_cos i64)) -> f64
+      (let* ((inv_pi2 f64 0.63661977236758134307553505349006)
+             (scaled f64 (f64* x inv_pi2))
+             (adj f64 (if (= (f64-ge scaled 0.0) 1) (f64+ scaled 0.5) (f64- scaled 0.5)))
+             (ki i64 (f64->i64 adj))
+             (kf f64 (i64->f64 ki))
+             (pi2_hi f64 (bits->f64 4609753056924401664))
+             (pi2_mid f64 (bits->f64 4454258360616747008))
+             (pi2_lo f64 (bits->f64 4297306550709743731))
+             (r f64 (f64- (f64- (f64- x (f64* kf pi2_hi)) (f64* kf pi2_mid)) (f64* kf pi2_lo)))
+             (r2 f64 (f64* r r))
+             (q0 i64 (bit-and ki 3))
+             (q i64 (if (!= want_cos 0) (bit-and (+ q0 1) 3) q0))
+             (use_cos i64 (bit-and q 1))
+             (neg i64 (bit-and (shr q 1) 1))
+             (p f64 0.0))
+        (if (= use_cos 0)
+          (progn
+            (set! p -7.6471637318198164759e-13)
+            (set! p (f64+ 1.6059043836821614599e-10 (f64* r2 p)))
+            (set! p (f64+ -2.5052108385441718775e-8 (f64* r2 p)))
+            (set! p (f64+ 2.7557319223985890653e-6 (f64* r2 p)))
+            (set! p (f64+ -0.00019841269841269841270 (f64* r2 p)))
+            (set! p (f64+ 0.0083333333333333333333 (f64* r2 p)))
+            (set! p (f64+ -0.16666666666666666667 (f64* r2 p)))
+            (set! p (f64* r (f64+ 1.0 (f64* r2 p)))))
+          (progn
+            (set! p 4.7794773323873852974e-14)
+            (set! p (f64+ -1.1470745597729724714e-11 (f64* r2 p)))
+            (set! p (f64+ 2.0876756987868098979e-9 (f64* r2 p)))
+            (set! p (f64+ -2.7557319223985890653e-7 (f64* r2 p)))
+            (set! p (f64+ 2.4801587301587301587e-5 (f64* r2 p)))
+            (set! p (f64+ -0.0013888888888888888889 (f64* r2 p)))
+            (set! p (f64+ 0.041666666666666666667 (f64* r2 p)))
+            (set! p (f64+ -0.5 (f64* r2 p)))
+            (set! p (f64+ 1.0 (f64* r2 p)))))
+        (return (if (!= neg 0) (f64-neg p) p))))
+
+    ;; Logarithm for positive normal audio table parameters.
+    (def- ml_ln ((x f64)) -> f64
+      (let* ((b i64 (f64->bits x))
+             (e i64 (- (shr b 52) 1023))
+             (mb i64 (bit-or (bit-and b 4503599627370495) 4607182418800017408))
+             (m0 f64 (bits->f64 mb))
+             (big i64 (f64-ge m0 1.41421356237309504880))
+             (m f64 (if (!= big 0) (f64* m0 0.5) m0))
+             (ek i64 (if (!= big 0) (+ e 1) e))
+             (tv f64 (f64/ (f64- m 1.0) (f64+ m 1.0)))
+             (t2 f64 (f64* tv tv))
+             (p f64 0.058823529411764705882))
+        (set! p (f64+ 0.066666666666666666667 (f64* t2 p)))
+        (set! p (f64+ 0.076923076923076923077 (f64* t2 p)))
+        (set! p (f64+ 0.090909090909090909091 (f64* t2 p)))
+        (set! p (f64+ 0.11111111111111111111 (f64* t2 p)))
+        (set! p (f64+ 0.14285714285714285714 (f64* t2 p)))
+        (set! p (f64+ 0.2 (f64* t2 p)))
+        (set! p (f64+ 0.33333333333333333333 (f64* t2 p)))
+        (set! p (f64+ 1.0 (f64* t2 p)))
+        (return (f64+ (f64* (f64* 2.0 tv) p) (f64* (i64->f64 ek) 0.69314718055994530941723212145818)))))
+
+    ;; Exponential for the bounded audio coefficient domain.
+    (def- ml_exp ((x f64)) -> f64
+      (let* ((inv_ln2 f64 1.44269504088896340735992468100189)
+             (sc f64 (f64* x inv_ln2))
+             (adj f64 (if (= (f64-ge sc 0.0) 1) (f64+ sc 0.5) (f64- sc 0.5)))
+             (ki i64 (f64->i64 adj))
+             (kf f64 (i64->f64 ki))
+             (ln2_hi f64 (bits->f64 4604418534311723008))
+             (ln2_lo f64 (bits->f64 4461442080421002358))
+             (r f64 (f64- (f64- x (f64* kf ln2_hi)) (f64* kf ln2_lo)))
+             (p f64 2.0876756987868098979e-9))
+        (if (< ki -1022) (return 0.0))
+        (if (> ki 1023) (return (bits->f64 9218868437227405312)))
+        (set! p (f64+ 2.5052108385441718775e-8 (f64* r p)))
+        (set! p (f64+ 2.7557319223985890653e-7 (f64* r p)))
+        (set! p (f64+ 2.7557319223985890653e-6 (f64* r p)))
+        (set! p (f64+ 2.4801587301587301587e-5 (f64* r p)))
+        (set! p (f64+ 0.00019841269841269841270 (f64* r p)))
+        (set! p (f64+ 0.0013888888888888888889 (f64* r p)))
+        (set! p (f64+ 0.0083333333333333333333 (f64* r p)))
+        (set! p (f64+ 0.041666666666666666667 (f64* r p)))
+        (set! p (f64+ 0.16666666666666666667 (f64* r p)))
+        (set! p (f64+ 0.5 (f64* r p)))
+        (set! p (f64+ 1.0 (f64* r p)))
+        (set! p (f64+ 1.0 (f64* r p)))
+        (return (f64* p (bits->f64 (shl (+ ki 1023) 52))))))))
+
+;; Validate the graph descriptor stride and live-flag offset.
+(def xa-ml-graph-src ()
+  '(
+    (def- ml_cg_meta_ok ((cgraphs (slice u8)) (cg_meta i64)) -> i64
+      (if (< (len cgraphs) 0) (return 0))
+      (let ((cg_st i64 (bit-and cg_meta 4294967295))
+            (iu_off i64 (shr cg_meta 32)))
+        (if (or (<= cg_st 0) (< iu_off 0) (>= iu_off cg_st)
+                (!= (umulh 258 cg_st) 0) (u> (* 258 cg_st) (len cgraphs)))
+          (return 0))
+        (return 1)))
+
+    ;; Read the live flag after descriptor validation.
+    (def- ml_cg_in_use ((cgraphs (slice u8)) (gid i64) (cg_meta i64)) -> i64
+      (let ((cg_st i64 (bit-and cg_meta 4294967295))
+            (iu_off i64 (shr cg_meta 32)))
+        (return (if (!= (at cgraphs (+ (* gid cg_st) iu_off)) 0) 1 0))))))
+
+;; Load a signed word by byte offset.
+(def xa-ml-get32-src ()
+  '(
+    (def- ml_get_i32 ((buf (slice u8)) (off i64)) -> i64
+      (return (sar (shl (load-u32 buf off) 32) 32)))))
+
+;; Strict decimal u64. Check input and output spans by subtraction before touching either.
+(def xa-ml-parse-src ()
+  '(
+    (def- ml_parse_u64 ((flat (slice u8)) (off i64) (n i64) (out (slice u8 mut)) (ooff i64)) -> i64
+      (let ((fl i64 (len flat)) (ol i64 (len out)))
+        (if (or (< fl 0) (< ol 8) (< off 0) (<= n 0) (> n fl) (> off (- fl n)) (< ooff 0) (> ooff (- ol 8)))
+          (return 0))
+        (let ((v i64 0) (i i64 0) (m10 i64 1844674407370955161))
+          (while (< i n)
+            (let ((d i64 (- (at flat (+ off i)) 48)))
+              (if (or (< d 0) (> d 9)) (return 0))
+              (if (or (u> v m10) (and (= v m10) (> d 5))) (return 0))
+              (set! v (+ (* v 10) d))
+              (set! i (+ i 1))))
+          (put-u64! out ooff v)
+          (return 1))))))
+
+;; Accept an optional minus and enforce the asymmetric signed bounds.
+(def xa-ml-parse-int-src ()
+  '(
+    (def- ml_parse_i64 ((flat (slice u8)) (off i64) (n i64) (out (slice u8 mut)) (ooff i64)) -> i64
+      (let ((fl i64 (len flat)))
+        (if (or (< fl 0) (< off 0) (<= n 0) (> n fl) (> off (- fl n))) (return 0))
+        (let ((neg i64 (if (= (at flat off) 45) 1 0)))
+          (if (= (call-leaf ml_parse_u64 flat (+ off neg) (- n neg) out ooff) 0) (return 0))
+          (let* ((v i64 (load-u64 out ooff))
+                 (lim i64 (+ 9223372036854775807 neg)))
+            (if (u> v lim) (return 0))
+            (if (= neg 1)
+              (put-u64! out ooff (if (u> v 9223372036854775807) (shl 1 63) (- 0 v))))
+            (return 1)))))))
+
+;; 32-byte device slot. Flag bits 0..2 mean present, CUDA-valid and same as slot 0.
+(def xa-ml-device-slot-src ()
+  '((struct-layout W4cSlot
+      (dev_ptr u64) (nbytes u64) (numel i64) (dtype u32) (flags u32))))
+
+;; Serve-Ext inserts its offset slot before W4cReq. Preserve generated header macro order.
+(def xa-ml-offset-slot-src ()
+  '((struct-layout W4cSvSlot
+      (ptr u64) (base u64) (nbytes u64) (avail u64) (dtype u32) (flags u32))))
+
+;; Common planner request and output, mirrored by the host.
+(def xa-ml-planner-src ()
+  '(
+    (struct-layout W4cReq
+      (op u64) (p0 i64) (p1 i64) (p2 i64) (p3 i64) (p4 i64) (p5 i64) (p6 i64)
+      (p7 i64) (p8 i64) (p9 i64) (p10 i64) (p11 i64) (p12 i64) (p13 i64) (p14 i64))
+
+    ;; Common planner output, mirrored by the host.
+    (struct-layout W4cPlan
+      (gx u64) (gy u64) (gz u64) (bx u64) (by u64) (smem u64)
+      (fn u64) (flags u64) (v0 u64) (v1 u64) (v2 u64) (v3 u64))))
+
+;; Test the presence bit of a validated slot.
+(def xa-ml-slots-src ()
+  '(
+    (def- ml_slot_present ((slots (slice u8)) (idx i64)) -> i64
+      (if (or (< (len slots) 0) (or (< idx 0) (u>= idx (shr (len slots) 5)))) (return 0))
+      (return (bit-and (field-get W4cSlot flags slots (shl idx 5)) 1)))
+
+    ;; Compare live device ranges with saturating end addresses.
+    (def- ml_slot_overlap ((slots (slice u8)) (i i64) (j i64)) -> i64
+      (if (< (len slots) 0) (return 0))
+      (let ((ns i64 (shr (len slots) 5)))
+        (if (or (< i 0) (or (< j 0) (or (u>= i ns) (u>= j ns)))) (return 0))
+        (let ((oi i64 (shl i 5)) (oj i64 (shl j 5)))
+          (if (or (= (bit-and (field-get W4cSlot flags slots oi) 1) 0)
+                  (= (bit-and (field-get W4cSlot flags slots oj) 1) 0))
+            (return 0))
+          (let* ((a0 i64 (field-get W4cSlot dev_ptr slots oi))
+                 (a1r i64 (+ a0 (field-get W4cSlot nbytes slots oi)))
+                 (a1 i64 (if (u< a1r a0) -1 a1r))
+                 (b0 i64 (field-get W4cSlot dev_ptr slots oj))
+                 (b1r i64 (+ b0 (field-get W4cSlot nbytes slots oj)))
+                 (b1 i64 (if (u< b1r b0) -1 b1r)))
+            (return (if (and (u< a0 b1) (u< b0 a1)) 1 0))))))))
+
+;; Check slot type and capacity; -2 permits either signed or unsigned 32-bit indices.
+(def xa-ml-fits-src ()
+  '(
+    (def- ml_slot_fits ((slots (slice u8)) (idx i64) (dt i64) (need i64)) -> i64
+      (if (or (< (len slots) 0) (or (< idx 0) (or (< need 0) (u>= idx (shr (len slots) 5))))) (return 0))
+      (let ((off i64 (shl idx 5)))
+        (let ((fl i64 (field-get W4cSlot flags slots off))
+              (sdt i64 (field-get W4cSlot dtype slots off))
+              (nel i64 (field-get W4cSlot numel slots off)))
+          (if (!= (bit-and fl 3) 3) (return 0))
+          (if (= dt -2)
+            (if (and (!= sdt 3) (!= sdt 2)) (return 0))
+            (if (and (>= dt 0) (!= sdt dt)) (return 0)))
+          (if (or (< nel 0) (< nel need)) (return 0))
+          (return 1))))
+
+    ;; Exclude the output itself when testing a range of inputs.
+    (def- ml_slot_overlaps_range ((slots (slice u8)) (out_i i64) (lo i64) (hi i64)) -> i64
+      (let ((k i64 lo))
+        (while (< k hi)
+          (if (and (!= k out_i) (!= (call-leaf ml_slot_overlap slots out_i k) 0))
+            (return 1))
+          (set! k (+ k 1)))
+        (return 0)))))
+
+;; Parse a validated decimal span four digits at a time, checking the last u64 digit.
+(def xa-ml-digits-src ()
+  '(
+    (def- ml_parse_u64_span ((s (slice u8)) (off i64) (n i64) (out (slice u8 mut))) -> i64
+      (let ((slen i64 (len s)))
+        (if (or (<= n 0) (< off 0) (< slen 0) (>= off slen) (> n (- slen off))
+                (slice-null? s) (slice-null? out) (< (len out) 8))
+          (return 0))
+        (if (= n 1)
+          (let ((d0 i64 (- (at s off) 48)))
+            (if (u> d0 9) (return 0))
+            (put-u64! out 0 d0)
+            (return 1)))
+        (let ((p i64 off) (end i64 (+ off n)) (v i64 0))
+          (if (> end slen) (return 0))
+          (if (<= n 19)
+            (progn
+              (let ((end4 i64 (- end 4)))
+                (while (<= p end4)
+                  (let ((d i64 (bit-xor (load-u32 s p) 808464432)))
+                    (if (!= (bit-and (bit-or (+ d 101058054) d) 4042322160) 0)
+                      (return 0))
+                    (let* ((d1 i64 (bit-and (shr (* d 2561) 8) 16711935))
+                           (cv i64 (bit-and (shr (* d1 6553601) 16) 65535)))
+                      (set! v (+ (* v 10000) cv))))
+                  (set! p (+ p 4))))
+              (while (< p end)
+                (let ((d i64 (- (at s p) 48)))
+                  (if (u> d 9) (return 0))
+                  (set! v (+ (* v 10) d)))
+                (set! p (+ p 1))))
+            (while (< p end)
+              (let ((d i64 (- (at s p) 48)))
+                (if (u> d 9) (return 0))
+                (if (u>= v 1844674407370955161)
+                  (if (or (u> v 1844674407370955161) (> d 5))
+                    (return 0)))
+                (set! v (+ (* v 10) d)))
+              (set! p (+ p 1))))
+          (put-u64! out 0 v)
+          (return 1))))))
+
+;; Write decimal digits to a 20-byte window and return the digit count.
+(def xa-ml-format-src ()
+  '(
+    (def- ml_fmt_u64_at ((dst (slice u8 mut)) (start i64) (v i64)) -> i64
+      (let ((dlen i64 (len dst)))
+        (if (or (slice-null? dst) (< dlen 20) (u> start (- dlen 20)))
+          (return 0))
+        (if (u< v 10)
+          (progn (put-u8! dst start (bit-and (+ 48 v) 255)) (return 1)))
+        (if (u< v 100)
+          (let* ((q i64 (shr (* v 205) 11))
+                 (r i64 (- v (* q 10))))
+            (put-u16! dst start (bit-and (bit-or (+ 48 q) (shl (+ 48 r) 8)) 65535))
+            (return 2)))
+        (let ((cur i64 v) (tail8 i64 0) (k8 i64 0) (mid4 i64 0) (has4 i64 0))
+          (if (u>= cur 100000000)
+            (let* ((q1 i64 (shr (umulh cur -6067343680855748867) 26))
+                   (r1 i64 (- cur (* q1 100000000))))
+              (set! tail8 r1)
+              (set! k8 1)
+              (set! cur q1)
+              (if (u>= cur 100000000)
+                (let* ((q2 i64 (shr (umulh cur -6067343680855748867) 26))
+                       (r2 i64 (- cur (* q2 100000000))))
+                  (set! tail8 (bit-or r2 (shl r1 32)))
+                  (set! k8 2)
+                  (set! cur q2)))))
+          (if (u>= cur 10000)
+            (let ((q3 i64 (shr (* cur 1759218605) 44)))
+              (set! mid4 (- cur (* q3 10000)))
+              (set! has4 1)
+              (set! cur q3)))
+          (let* ((h0 i64 (shr (* cur 5243) 19))
+                 (p0 i64 (bit-or h0 (shl (- cur (* h0 100)) 16)))
+                 (t0 i64 (bit-and (shr (* p0 205) 11) 983055))
+                 (b4 i64 (bit-or t0 (shl (- p0 (* t0 10)) 8)))
+                 (tz i64 (ctz b4))
+                 (lead i64 (- 4 (shr tz 3)))
+                 (w i64 (shr (bit-or b4 808464432) (bit-and tz -8))))
+            (if (and (= has4 0) (= k8 0))
+              (progn
+                (if (= lead 4)
+                  (progn (put-u32! dst start (bit-and w 4294967295)) (return 4)))
+                (put-u16! dst start (bit-and w 65535))
+                (put-u8! dst (+ start 2) (bit-and (shr w 16) 255))
+                (return lead)))
+            (put-u32! dst start (bit-and w 4294967295))
+            (let ((p i64 (+ start lead)))
+              (if (!= has4 0)
+                (let* ((hc i64 (shr (* mid4 5243) 19))
+                       (pc i64 (bit-or hc (shl (- mid4 (* hc 100)) 16)))
+                       (tc i64 (bit-and (shr (* pc 205) 11) 983055))
+                       (wc i64 (bit-or (bit-or tc (shl (- pc (* tc 10)) 8)) 808464432)))
+                  (put-u32! dst p (bit-and wc 4294967295))
+                  (set! p (+ p 4))))
+              (while (> k8 0)
+                (let* ((c8 i64 (bit-and tail8 4294967295))
+                       (rh i64 (shr (* c8 1759218605) 44))
+                       (rl i64 (- c8 (* rh 10000)))
+                       (hh i64 (shr (* rh 5243) 19))
+                       (lh i64 (shr (* rl 5243) 19))
+                       (pk i64 (bit-or (bit-or hh (shl (- rh (* hh 100)) 16))
+                                       (bit-or (shl lh 32) (shl (- rl (* lh 100)) 48))))
+                       (ts i64 (bit-and (shr (* pk 205) 11) 4222189076152335))
+                       (w8 i64 (bit-or (bit-or ts (shl (- pk (* ts 10)) 8)) 3472328296227680304)))
+                  (put-u64! dst p w8)
+                  (set! tail8 (shr tail8 32))
+                  (set! p (+ p 8))
+                  (set! k8 (- k8 1))))
+              (return (- p start)))))))))
+
+;; Unrestricted unsigned divisibility, excluding a zero divisor.
+(def xa-ml-divides-src ()
+  '(
+    (def- ml_divides ((num i64) (den i64)) -> i64
+      (if (= den 0) (return 0))
+      (let ((q i64 (call-leaf ml_udiv64 num den)))
+        (return (if (= (* q den) num) 1 0))))))
+
+;; Compare the full unsigned product against a limit.
+(def xa-ml-limit-src ()
+  '(
+    (def- ml_umul_le ((a i64) (b i64) (lim i64)) -> i64
+      (if (!= (umulh a b) 0) (return 0))
+      (return (if (u<= (* a b) lim) 1 0)))))
