@@ -221,10 +221,12 @@
   (let ((ok (xav-sd-ok)) (c (xav-sd-rc)))
     (list
       (list "sd-fp-movq" (xav-sd-x1 "(15 7 'xsd_c') (79 0 7) (80 0 0) (3 0 4096 6) (163 7 7) (21)" c) ok "moved into an FP/SIMD register")
+      (list "sd-fp-movq-xmm1" (xav-sd-x1 "(15 7 'xsd_c') (79 1 7) (163 7 7) (21)" c) ok "moved into an FP/SIMD register")
       (list "sd-fp-cvt" (xav-sd-x1 "(15 7 'xsd_c') (92 0 7) (163 7 7) (21)" c) ok "moved into an FP/SIMD register")
       (list "sd-fp-spill" (xav-sd-x1 "(18 5) (1 5 4) (15 1 'xsd_c') (3 5 -16 1) (95 0 5 -16) (163 1 1) (19 5) (21)" c) ok "FP/SIMD load of a frame slot")
       (list "sd-fp-pos" (xav-sd-x1 "(4 1 5) (79 0 1) (15 3 'xsd_c') (2 0 3 0) (21)" c) ok "")
       (list "sd-a64-fmov" (xav-sd-a1 "(adr-lbl 19 'xsd_c') (fmov-dx 0 19) (fmov-xd 1 0) (str-x 2 1 4096) (ret)" c) ok "moved into an FP/SIMD register")
+      (list "sd-a64-fmov-d1" (xav-sd-a1 "(adr-lbl 19 'xsd_c') (fmov-dx 1 19) (movz 19 0 0) (ret)" c) ok "moved into an FP/SIMD register")
       (list "sd-a64-scvtf" (xav-sd-a1 "(adr-lbl 19 'xsd_c') (scvtf-dx 0 19) (ret)" c) ok "moved into an FP/SIMD register"))))
 
 ;; x86-64 `-O2` compiler shapes of a guarded forward loop, a count-down loop, and a dynamic `slice-sub` access over a
@@ -663,12 +665,61 @@
       (funcall x "sd-setcc-index-low-neg" "-1" "provably inside [0, ")
       (funcall x "sd-setcc-index-oob-neg" "15" "provably inside [0, "))))
 
+;; Multi-value `raw-mv` return-lane and FP-only return scrub/leak regressions on x86-64 (`rax`/`rdx`) and
+;; AArch64 (`x0`/`x1`): clean overwritten return lanes pass without bogus scrubs, while direct leaks, interprocedural
+;; laundering through return lanes, unscrubbed non-return caller-saved regs, and unscrubbed FP-only `rax`/`x0` fail.
+(def- xav-sd-cases-mv-scrub () -> list
+  (let ((ok (xav-sd-ok)) (c (xav-sd-rc)) (b (xav-sd-rb))
+        (three-x64 (list "three" "t" "(148 0 7 6 0 0) (148 2 1 7 0 0) (21)"))
+        (mv-r10-leak (list "mvr" "t" "(1 10 2) (148 0 7 6 0 0) (148 2 1 7 0 0) (21)"))
+        (mv-r10-ok (list "mvr" "t" "(1 10 2) (148 0 7 6 0 0) (148 2 1 7 0 0) (163 10 10) (21)"))
+        (two-a64 (list "two_a64" "t" "(add-i 0 0 1) (add-r 1 2 0) (ret)"))
+        (mv-x16-leak (list "mva" "t" "(mov-rr 16 1) (add-i 0 0 1) (add-r 1 2 0) (ret)"))
+        (mv-x16-ok (list "mva" "t" "(mov-rr 16 1) (add-i 0 0 1) (add-r 1 2 0) (movz 16 0 0) (ret)")))
+    (list
+      (list "sd-mv-x64-pos"
+            (xav-sd-xm (list three-x64 (list "drive3" "t" "(12 4 8) (15 2 'xsd_b') (4 1 16) (9 'xfn:three') (77 0 0 1000) (23 0 2) (11 4 8) (21)")) b)
+            ok "")
+      (list "sd-mv-x64-leak-rdx-direct" (xav-sd-x1 "(4 0 12) (15 2 'xsd_c') (21)" c) ok "caller-saved register 2")
+      (list "sd-mv-x64-leak-rdx-pass"
+            (xav-sd-xm (list (list "three_bad" "t" "(148 0 7 6 0 0) (21)")
+                             (list "drive3" "t" "(12 4 8) (15 2 'xsd_b') (4 1 16) (9 'xfn:three_bad') (11 4 8) (21)")) b)
+            ok "caller-saved register 2")
+      (list "sd-mv-x64-leak-rdx-copy"
+            (xav-sd-xm (list (list "mv_copy" "t" "(1 2 7) (1 0 6) (21)")
+                             (list "drive" "t" "(12 4 8) (15 7 'xsd_b') (4 6 16) (9 'xfn:mv_copy') (163 7 7) (11 4 8) (21)")) b)
+            ok "caller-saved register 2")
+      (list "sd-mv-x64-leak-nonret-r10"
+            (xav-sd-xm (list mv-r10-leak (list "drive3" "t" "(12 4 8) (15 2 'xsd_b') (4 1 16) (9 'xfn:mvr') (77 0 0 1000) (23 0 2) (11 4 8) (21)")) b)
+            ok "caller-saved register 10")
+      (list "sd-mv-x64-scrub-nonret-r10-pos"
+            (xav-sd-xm (list mv-r10-ok (list "drive3" "t" "(12 4 8) (15 2 'xsd_b') (4 1 16) (9 'xfn:mvr') (77 0 0 1000) (23 0 2) (11 4 8) (21)")) b)
+            ok "")
+      (list "sd-mv-a64-pos"
+            (xav-sd-am (list two-a64 (list "drive2" "t" "(stp-pre 29 30 31 -2) (mov-rr 29 31) (adr-lbl 1 'xsd_b') (movz 2 16 0) (bl 'two_a64') (add-r 0 0 1) (ldp-post 29 30 31 2) (ret)")) b)
+            ok "")
+      (list "sd-mv-a64-leak-x1-direct" (xav-sd-a1 "(movz 0 12 0) (adr-lbl 1 'xsd_c') (ret)" c) ok "caller-saved register 1")
+      (list "sd-mv-a64-leak-x1-copy"
+            (xav-sd-am (list (list "mv_copy" "t" "(mov-rr 2 1) (mov-rr 1 0) (mov-rr 0 2) (ret)")
+                             (list "drive" "t" "(stp-pre 29 30 31 -2) (mov-rr 29 31) (adr-lbl 0 'xsd_b') (movz 1 16 0) (bl 'mv_copy') (ldp-post 29 30 31 2) (ret)")) b)
+            ok "caller-saved register 1")
+      (list "sd-mv-a64-leak-nonret-x16"
+            (xav-sd-am (list mv-x16-leak (list "drive2" "t" "(stp-pre 29 30 31 -2) (mov-rr 29 31) (adr-lbl 1 'xsd_b') (movz 2 16 0) (bl 'mva') (add-r 0 0 1) (ldp-post 29 30 31 2) (ret)")) b)
+            ok "caller-saved register 16")
+      (list "sd-mv-a64-scrub-nonret-x16-pos"
+            (xav-sd-am (list mv-x16-ok (list "drive2" "t" "(stp-pre 29 30 31 -2) (mov-rr 29 31) (adr-lbl 1 'xsd_b') (movz 2 16 0) (bl 'mva') (add-r 0 0 1) (ldp-post 29 30 31 2) (ret)")) b)
+            ok "")
+      (list "sd-fp-a64-leak-x0" (xav-sd-a1 "(adr-lbl 0 'xsd_c') (ldr-d 0 0 0) (ret)" c) ok "caller-saved register 0")
+      (list "sd-fp-a64-scrub-x0-pos" (xav-sd-a1 "(adr-lbl 0 'xsd_c') (ldr-d 0 0 0) (movz 0 0 0) (ret)" c) ok "")
+      (list "sd-fp-x64-leak-rax" (xav-sd-x1 "(15 0 'xsd_c') (95 0 0 0) (21)" c) ok "caller-saved register 0")
+      (list "sd-fp-x64-scrub-rax-pos" (xav-sd-x1 "(15 0 'xsd_c') (95 0 0 0) (163 0 0) (21)" c) ok ""))))
+
 ;; Every self-test case `(label dump-text sdf want-substring)` ("" = must pass).
 (def- xav-sd-cases () -> list
   (append (xav-sd-cases-rows) (xav-sd-cases-basic) (xav-sd-cases-cmp) (xav-sd-cases-call) (xav-sd-cases-stack)
           (xav-sd-cases-frame) (xav-sd-cases-fp) (xav-sd-cases-rel) (xav-sd-cases-atomic) (xav-sd-cases-isr)
           (xav-sd-cases-r3) (xav-sd-cases-r4) (xav-sd-cases-r5) (xav-sd-cases-r6) (xav-sd-cases-r7)
-          (xav-sd-cases-modres) (xav-sd-cases-setcc)))
+          (xav-sd-cases-modres) (xav-sd-cases-setcc) (xav-sd-cases-mv-scrub)))
 
 ;; Run every self-test case.
 (def- xav-sd-self-loop ((cs list) (n i64)) -> (pair bool str)

@@ -537,8 +537,9 @@ tables keep using `const-table` / `const-bytes` in `.rodata`.
 - Static pointers never escape to untracked memory, FP/SIMD registers (GPR-to-FP moves and FP reloads of spilled
   pointers fail), unknown or indirect callees, or any caller-saved register at a `ret`; the compiler zeroes the
   caller-saved registers a static-bearing leaf wrote with a static-derived value before each `ret` (and turns such
-  a leaf's x86-64 tail jumps into `call` + scrub + `ret`). A frame that held a static pointer may not have its
-  address escape.
+  a leaf's x86-64 tail jumps into `call` + scrub + `ret`). Declared GPR return lanes (`rax`/`rdx`, `x0`/`x1`) hold
+  results, so the compiler does not zero them; the verifier checks them for static addresses like every other
+  caller-saved register. A frame that held a static pointer may not have its address escape.
 - Functions are summarized bottom-up in Kahn order over the acyclic call graph (live-in registers, clobbers, and
   caller-frame reads, writes, and escapes over every path; cyclic call graphs are rejected fail-closed whenever
   `(sdata-table ...)` is present, so recursive functions cannot combine with module statics even under
