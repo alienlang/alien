@@ -5102,6 +5102,24 @@
       "tests/stdlib/formats/jsonschema_hostile_test.aln" "jsonschema_hostile crafted + 6,000 mutants aarch64 -O2 (qemu-aarch64)" "main-quick"
       "ALL_TESTS_PASSED"))))
 
+;; Section datalog: zero-caps compiles, opt-fallback dual checks, oracle + Wave-8H SWAR/O(1)-stack suites, and hostile fuzz.
+(def- datalog-section-row () (!io !fs !exec !dyn)
+  (sec "datalog" '((r run-catalog-count)
+    (rat run-pdf-compiles
+      ("query.datalog_ast" "query.datalog_parse" "query.datalog_arena" "query.datalog_agg" "query.datalog_eval" "query.datalog" "query.unify"))
+    (ra run-opt-fallback-dual "query.datalog_ast" "lib/query/datalog_ast.aln")
+    (ra run-opt-fallback-dual "query.datalog_parse" "lib/query/datalog_parse.aln")
+    (ra run-modes "datalog 62 oracles + unify + SLD --strict-types --caps none" "tests/stdlib/data/datalog_test.aln" strict
+      "ALL_TESTS_PASSED 150 checks DIGEST=5b04ee06e1218ddb919d609577529d9aa1538ba1a3ef7900f516b83bc2c3d5bd" all)
+    (rat run-a64-cases "datalog" "tests/stdlib/data/datalog_test.aln" ("main")
+      "ALL_TESTS_PASSED 150 checks DIGEST=5b04ee06e1218ddb919d609577529d9aa1538ba1a3ef7900f516b83bc2c3d5bd")
+    (ra run-modes "datalog_w8h --strict-types --caps none" "tests/stdlib/data/datalog_w8h_test.aln" strict "ALL_TESTS_PASSED" all)
+    (rat run-pure-a64 "datalog_w8h" "tests/stdlib/data/datalog_w8h_test.aln")
+    (rat run-pure-wasm32-compact "datalog_w8h" "tests/stdlib/data/datalog_w8h_test.aln")
+    (ra run-modes "datalog_hostile 11 attacks + 60,000 mutants --strict-types --caps io,fs-ro,try" "tests/stdlib/data/datalog_hostile_test.aln"
+      ("--strict-types" "--caps" "io,fs-ro,try") "DATALOG_HOSTILE_OK ALL_TESTS_PASSED" all)
+    (rat run-datalog-hostile-a64))))
+
 ;; Section rows, part 12 of 12, in `all` execution order (see section-table).
 (def- section-rows-10 () (!io !fs !exec !dyn)
   (list
@@ -5181,19 +5199,7 @@
         ("--strict-types" "--caps" "io,fs-ro,try") "fuzz60k" nil "FUZZ60K_PASSED" (o2 o2gc))
       (rat run-html5-c-sanitizer)))
     (section-row-jsonschema)
-    ;; Section datalog: zero-caps strict compiles of all 7 datalog/unify modules, 150-check exact semi-naive == naive
-    ;; + stratification/safety + unification/SLD + review regressions with pinned SHA-256 parity across all modes + AArch64,
-    ;; and crafted hostile + 60,000-mutant fuzz suite across all modes + AArch64.
-    (sec "datalog" '((r run-catalog-count)
-      (rat run-pdf-compiles
-        ("query.datalog_ast" "query.datalog_parse" "query.datalog_arena" "query.datalog_agg" "query.datalog_eval" "query.datalog" "query.unify"))
-      (ra run-modes "datalog 62 oracles + unify + SLD --strict-types --caps none" "tests/stdlib/data/datalog_test.aln" strict
-        "ALL_TESTS_PASSED 150 checks DIGEST=5b04ee06e1218ddb919d609577529d9aa1538ba1a3ef7900f516b83bc2c3d5bd" all)
-      (rat run-a64-cases "datalog" "tests/stdlib/data/datalog_test.aln" ("main")
-        "ALL_TESTS_PASSED 150 checks DIGEST=5b04ee06e1218ddb919d609577529d9aa1538ba1a3ef7900f516b83bc2c3d5bd")
-      (ra run-modes "datalog_hostile 11 attacks + 60,000 mutants --strict-types --caps io,fs-ro,try" "tests/stdlib/data/datalog_hostile_test.aln"
-        ("--strict-types" "--caps" "io,fs-ro,try") "DATALOG_HOSTILE_OK ALL_TESTS_PASSED" all)
-      (rat run-datalog-hostile-a64)))
+    (datalog-section-row)
     ;; Section vector: the db.vector pure suite and builtin trap checks in every mode, and the R57 regressions in every
     ;; mode and on AArch64.
     (sec "vector" '((ra run-opt-fallback-dual "db.vector" "lib/db/vector.aln")

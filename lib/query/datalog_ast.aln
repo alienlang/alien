@@ -35,34 +35,7 @@
           DlDb make-dldb dldb-p dldb-interner dldb-preds dldb-pred-map
           dldb-rels dldb-iters dldb-join-steps dldb-total-tuples
           dl-val-cmp dl-val-eq dl-format-val dl-bytes-hex
-          dl-sort-tuples dl-rel-sorted-rows dl-db-digest dl-format-db)
-
-  ;; Hard ceilings protecting Alien's 33,554,432-lane vector and 67,108,864-byte string limits.
-  (def- hard-max-source-bytes () -> i64 16777216)
-
-  ;; Hard ceiling on rules per program.
-  (def- hard-max-rules () -> i64 65536)
-
-  ;; Hard ceiling on distinct predicates per program.
-  (def- hard-max-preds () -> i64 65536)
-
-  ;; Hard ceiling on predicate arity.
-  (def- hard-max-arity () -> i64 64)
-
-  ;; Hard ceiling on literals plus conditions in one rule body.
-  (def- hard-max-body-lits () -> i64 128)
-
-  ;; Hard ceiling on total materialized tuples across all relations.
-  (def- hard-max-tuples () -> i64 4000000)
-
-  ;; Hard ceiling on semi-naive iterations per recursive stratum.
-  (def- hard-max-iters () -> i64 1000000)
-
-  ;; Hard ceiling on join probe steps per evaluation.
-  (def- hard-max-join-steps () -> i64 500000000)
-
-  ;; Hard ceiling on distinct interned domain atoms.
-  (def- hard-max-atoms () -> i64 4000000)
+          sort-tuples-chunked dl-sort-tuples dl-rel-sorted-rows dl-db-digest dl-format-db)
 
   ;; Resource budget policy enforced before allocations during parsing, validation, and evaluation.
   (struct DatalogLimits
@@ -231,15 +204,15 @@
                   (fx< nmt 0) (fx< nmi 0) (fx< nmj 0) (fx< nmat 0))
             (r/Err "datalog: limits must be non-negative")
             (r/Ok (make-dataloglimits
-                    (clamp-hi nmsb (hard-max-source-bytes))
-                    (clamp-hi nmr (hard-max-rules))
-                    (clamp-hi nmp (hard-max-preds))
-                    (clamp-hi nma (hard-max-arity))
-                    (clamp-hi nmb (hard-max-body-lits))
-                    (clamp-hi nmt (hard-max-tuples))
-                    (clamp-hi nmi (hard-max-iters))
-                    (clamp-hi nmj (hard-max-join-steps))
-                    (clamp-hi nmat (hard-max-atoms)))))))))
+                    (clamp-hi nmsb 16777216)
+                    (clamp-hi nmr 65536)
+                    (clamp-hi nmp 65536)
+                    (clamp-hi nma 64)
+                    (clamp-hi nmb 128)
+                    (clamp-hi nmt 4000000)
+                    (clamp-hi nmi 1000000)
+                    (clamp-hi nmj 500000000)
+                    (clamp-hi nmat 4000000))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Bidirectional atom interner
@@ -251,9 +224,10 @@
 
   ;; Interns a symbolic constant under max-atoms budget, returning (interner . id).
   (def intern-sym ((tab DlInterner) (name str) (max-atoms i64)) -> (r/Result (pair DlInterner i64) str)
-    (let ((sm (dlinterner-sym-ids tab)))
-      (if (has sm name)
-        (r/Ok (cons tab (get sm name)))
+    (let* ((sm (dlinterner-sym-ids tab))
+           (hit (get-or sm name -1)))
+      (if (fx>= hit 0)
+        (r/Ok (cons tab hit))
         (let ((id (dlinterner-count tab)))
           (if (fx>= id max-atoms)
             (r/Err "datalog: max-atoms exceeded")
@@ -267,9 +241,10 @@
 
   ;; Interns a string constant under max-atoms budget, returning (interner . id).
   (def intern-str ((tab DlInterner) (val str) (max-atoms i64)) -> (r/Result (pair DlInterner i64) str)
-    (let ((qm (dlinterner-str-ids tab)))
-      (if (has qm val)
-        (r/Ok (cons tab (get qm val)))
+    (let* ((qm (dlinterner-str-ids tab))
+           (hit (get-or qm val -1)))
+      (if (fx>= hit 0)
+        (r/Ok (cons tab hit))
         (let ((id (dlinterner-count tab)))
           (if (fx>= id max-atoms)
             (r/Err "datalog: max-atoms exceeded")
@@ -286,9 +261,10 @@
     (if (not (fixnump val))
       (r/Err "datalog: integer atom out of 61-bit fixnum range")
       (let* ((v (fx+ val 0))
-             (im (dlinterner-int-ids tab)))
-        (if (has im v)
-          (r/Ok (cons tab (get im v)))
+             (im (dlinterner-int-ids tab))
+             (hit (get-or im v -1)))
+        (if (fx>= hit 0)
+          (r/Ok (cons tab hit))
           (let ((id (dlinterner-count tab)))
             (if (fx>= id max-atoms)
               (r/Err "datalog: max-atoms exceeded")
@@ -320,90 +296,116 @@
   ;; Canonical value comparison, formatting, sorting, and SHA-256 digests
   ;; ---------------------------------------------------------------------------
 
-  ;; Returns canonical kind rank: DlInt=0, DlSym=1, DlStr=2.
-  (def- val-kind-rank ((v DlVal)) -> i64
-    (match v
-      ((DlInt _) 0)
-      ((DlSym _) 1)
-      ((DlStr _) 2)))
+  ;; Compile-time 8-byte little-endian splat of octet b into an unsigned 64-bit integer literal.
+  (defmacro dl-u64-splat (b)
+    (let ((go (lambda (me k acc) (if (= k 0) acc (me me (- k 1) (+ (* acc 256) b))))))
+      (go go 8 0)))
+
+  ;; Carry-free lane-exact 8-byte u64 SWAR hit mask for Datalog string escapes (", \, \n, \r, \t).
+  (defmacro esc8-hit (w)
+    `(let* ((e8--w ,w)
+            (e8--lo (u64-and e8--w (dl-u64-splat 127)))
+            (e8--m1 (u64-and (u64+ (u64-xor e8--lo (dl-u64-splat 34)) (dl-u64-splat 127))
+                             (u64+ (u64-xor e8--lo (dl-u64-splat 92)) (dl-u64-splat 127))))
+            (e8--m2 (u64-and (u64+ (u64-xor e8--lo (dl-u64-splat 10)) (dl-u64-splat 127))
+                             (u64-and (u64+ (u64-xor e8--lo (dl-u64-splat 13)) (dl-u64-splat 127))
+                                      (u64+ (u64-xor e8--lo (dl-u64-splat 9)) (dl-u64-splat 127))))))
+       (u64-and (u64-and (u64-not (u64-and e8--m1 e8--m2)) (u64-not e8--w)) (dl-u64-splat 128))))
+
+  ;; 8-byte u64 wide-read lexicographical comparison returning -1, 0, or 1.
+  (def- cmp-bytes-8 ((a str) (b str) (i i64) (m i64) (la i64) (lb i64)) -> i64
+    (cond
+      ((fx<= 8 (fx- m i))
+       (let ((d (u64-xor (bytes-u64-at a i) (bytes-u64-at b i))))
+         (if (u64= d 0)
+           (cmp-bytes-8 a b (fx+ i 8) m la lb)
+           (let ((k (fx+ i (fxshr (i64-ctz d) 3))))
+             (if (fx< (byte a k) (byte b k)) -1 1)))))
+      ((fx>= i m) (cond ((fx< la lb) -1) ((fx> la lb) 1) (t 0)))
+      (t (let ((ba (byte a i)) (bb (byte b i)))
+           (cond ((fx< ba bb) -1) ((fx> ba bb) 1) (t (cmp-bytes-8 a b (fx+ i 1) m la lb)))))))
 
   ;; Bytewise lexicographical comparison of two strings returning -1, 0, or 1.
   (def- cmp-bytes ((a str) (b str) (i i64) (la i64) (lb i64)) -> i64
-    (cond
-      ((and (fx>= i la) (fx>= i lb)) 0)
-      ((fx>= i la) -1)
-      ((fx>= i lb) 1)
-      (t (let ((ba (byte a i)) (bb (byte b i)))
-           (cond
-             ((fx< ba bb) -1)
-             ((fx> ba bb) 1)
-             (t (cmp-bytes a b (fx+ i 1) la lb)))))))
+    (if (eq a b) 0 (cmp-bytes-8 a b i (if (fx< la lb) la lb) la lb)))
 
   ;; Total order on DlVal (DlInt < DlSym < DlStr, then numeric or bytewise order).
   (def dl-val-cmp ((a DlVal) (b DlVal)) -> i64
-    (let ((ka (val-kind-rank a))
-          (kb (val-kind-rank b)))
-      (if (not (fx= ka kb))
-        (if (fx< ka kb) -1 1)
-        (match a
-          ((DlInt ia)
-            (match b
-              ((DlInt ib)
-                (cond
-                  ((< ia ib) -1)
-                  ((> ia ib) 1)
-                  (t 0)))
-              (_ 0)))
-          ((DlSym sa)
-           (match b
-             ((DlSym sb) (cmp-bytes sa sb 0 (len sa) (len sb)))
-             (_ 0)))
-          ((DlStr sa)
-           (match b
-             ((DlStr sb) (cmp-bytes sa sb 0 (len sa) (len sb)))
-             (_ 0)))))))
+    (match a
+      ((DlInt ia)
+       (match b
+         ((DlInt ib) (cond ((< ia ib) -1) ((> ia ib) 1) (t 0)))
+         (_ -1)))
+      ((DlSym sa)
+       (match b
+         ((DlInt _) 1)
+         ((DlSym sb) (cmp-bytes sa sb 0 (len sa) (len sb)))
+         ((DlStr _) -1)))
+      ((DlStr sa)
+       (match b
+         ((DlStr sb) (cmp-bytes sa sb 0 (len sa) (len sb)))
+         (_ 1)))))
 
   ;; Structural equality on DlVal.
   (def dl-val-eq ((a DlVal) (b DlVal)) -> bool
     (fx= (dl-val-cmp a b) 0))
 
-  ;; Escapes a quoted string literal into sb.
+  ;; Carry-free 8-byte u64 SWAR scan for the next escape byte in s[i..n).
+  (def- scan-esc-8 ((s str) (i i64) (n i64)) -> i64
+    (cond
+      ((fx<= 8 (fx- n i))
+       (let ((hit (esc8-hit (bytes-u64-at s i))))
+         (if (u64= hit 0)
+           (scan-esc-8 s (fx+ i 8) n)
+           (fx+ i (fxshr (i64-ctz hit) 3)))))
+      ((fx>= i n) n)
+      (t (let ((c (byte s i)))
+           (if (or (fx= c 34) (fx= c 92) (fx= c 10) (fx= c 13) (fx= c 9))
+             i
+             (scan-esc-8 s (fx+ i 1) n))))))
+
+  ;; Escapes a quoted string literal into sb using 8B SWAR scan and zero-alloc bulk push on clean strings.
   (def- push-escaped ((sb !strbuf) (s str) (i i64) (n i64)) -> !strbuf
     (if (fx>= i n)
       sb
-      (let ((c (byte s i)))
-        (cond
-          ((fx= c 34) (push-escaped (strbuf-push-str! sb "\\\"") s (fx+ i 1) n))
-          ((fx= c 92) (push-escaped (strbuf-push-str! sb "\\\\") s (fx+ i 1) n))
-          ((fx= c 10) (push-escaped (strbuf-push-str! sb "\\n") s (fx+ i 1) n))
-          ((fx= c 13) (push-escaped (strbuf-push-str! sb "\\r") s (fx+ i 1) n))
-          ((fx= c 9) (push-escaped (strbuf-push-str! sb "\\t") s (fx+ i 1) n))
-          (t (push-escaped (strbuf-push-byte! sb c) s (fx+ i 1) n))))))
+      (let ((p (scan-esc-8 s i n)))
+        (if (and (fx= i 0) (fx>= p n))
+          (strbuf-push-str! sb s)
+          (let (((s1 !strbuf) (if (fx> p i) (strbuf-push-str! sb (sub s i p)) sb)))
+            (if (fx>= p n)
+              s1
+              (let* ((c (byte s p))
+                     (es (cond ((fx= c 34) "\\\"") ((fx= c 92) "\\\\") ((fx= c 10) "\\n") ((fx= c 13) "\\r") (t "\\t"))))
+                (push-escaped (strbuf-push-str! s1 es) s (fx+ p 1) n))))))))
+
+  ;; Appends signed integer n directly into sb without temporary string allocation for 61-bit fixnums.
+  (def- push-int! ((sb !strbuf) (n int)) -> !strbuf
+    (if (fixnump n) (strbuf-push-i64! sb (fx+ n 0)) (strbuf-push-str! sb (str n))))
+
+  ;; Appends one DlVal in canonical Datalog surface syntax directly into sb without temporary strings.
+  (def- push-formatted-val ((sb !strbuf) (v DlVal)) -> !strbuf
+    (match v
+      ((DlInt n) (push-int! sb n))
+      ((DlSym s) (strbuf-push-str! sb s))
+      ((DlStr s) (strbuf-push-byte! (push-escaped (strbuf-push-byte! sb 34) s 0 (len s)) 34))))
 
   ;; Formats a DlVal in canonical Datalog surface syntax.
   (def dl-format-val ((v DlVal)) -> str
     (match v
       ((DlInt n) (str n))
       ((DlSym s) s)
-      ((DlStr s)
-       (let* (((sb0 !strbuf) (strbuf-new (fx+ (len s) 2)))
-              ((sb1 !strbuf) (strbuf-push-byte! sb0 34))
-              ((sb2 !strbuf) (push-escaped sb1 s 0 (len s)))
-              ((sb3 !strbuf) (strbuf-push-byte! sb2 34)))
-         (strbuf-to-str sb3)))))
+      ((DlStr s) (strbuf-to-str (push-formatted-val (strbuf-new (fx+ (len s) 2)) v)))))
 
-  ;; Converts raw bytes into a lowercase hexadecimal string.
+  ;; Converts raw bytes into a lowercase hexadecimal string without extra live LUT registers.
   (def- bytes-hex-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
     (if (fx>= i n)
       (strbuf-to-str sb)
       (let* ((b (byte s i))
              (hi (fxshr b 4))
              (lo (fxand b 15))
-             (ch-hi (if (fx< hi 10) (fx+ 48 hi) (fx+ 87 hi)))
-             (ch-lo (if (fx< lo 10) (fx+ 48 lo) (fx+ 87 lo)))
-             ((sb1 !strbuf) (strbuf-push-byte! sb ch-hi))
-             ((sb2 !strbuf) (strbuf-push-byte! sb1 ch-lo)))
-        (bytes-hex-loop s (fx+ i 1) n sb2))))
+             (ch-hi (fx+ hi (if (fx< hi 10) 48 87)))
+             (ch-lo (fx+ lo (if (fx< lo 10) 48 87))))
+        (bytes-hex-loop s (fx+ i 1) n (strbuf-push-byte! (strbuf-push-byte! sb ch-hi) ch-lo)))))
 
   ;; Encodes a raw byte string as lowercase hexadecimal.
   (def dl-bytes-hex ((raw str)) -> str
@@ -417,33 +419,103 @@
       (let ((c (dl-val-cmp (vec-ref a i) (vec-ref b i))))
         (if (not (fx= c 0)) c (cmp-val-row a b (fx+ i 1) n)))))
 
-  ;; Merges two sorted lists of DlVal tuple rows using cmp-val-row.
-  (def- merge-rows ((a (list (vec DlVal))) (b (list (vec DlVal))) (arity i64)
-                    (acc (list (vec DlVal)))) -> (list (vec DlVal))
+  ;; Merges sorted runs src[li..mid) and src[ri..hi) into dst[k..] using one cmp-val-row call site.
+  (def- merge-row-run ((src (&vec (vec DlVal))) (li i64) (mid i64) (ri i64) (hi i64)
+                       (arity i64) (dst (!vec (vec DlVal))) (k i64)) -> (!vec (vec DlVal))
     (cond
-      ((null a) (append (reverse acc) b))
-      ((null b) (append (reverse acc) a))
+      ((and (fx>= li mid) (fx>= ri hi)) dst)
+      ((fx>= li mid) (merge-row-run src li mid (fx+ ri 1) hi arity (vec-set dst k (vec-ref src ri)) (fx+ k 1)))
+      ((fx>= ri hi) (merge-row-run src (fx+ li 1) mid ri hi arity (vec-set dst k (vec-ref src li)) (fx+ k 1)))
+      (t (let ((lv (vec-ref src li)) (rv (vec-ref src ri)))
+           (if (fx<= (cmp-val-row lv rv 0 arity) 0)
+             (merge-row-run src (fx+ li 1) mid ri hi arity (vec-set dst k lv) (fx+ k 1))
+             (merge-row-run src li mid (fx+ ri 1) hi arity (vec-set dst k rv) (fx+ k 1)))))))
+
+  ;; Performs one bottom-up merge pass of width w from src into dst over [0..n).
+  (def- merge-row-pass ((src (&vec (vec DlVal))) (dst (!vec (vec DlVal))) (i i64) (w i64) (n i64)
+                        (arity i64)) -> (!vec (vec DlVal))
+    (if (fx>= i n)
+      dst
+      (let* ((mid (let ((m (fx+ i w))) (if (fx< m n) m n)))
+             (hi (let ((h (fx+ mid w))) (if (fx< h n) h n))))
+        (merge-row-pass src (merge-row-run src i mid mid hi arity dst i) hi w n arity))))
+
+  ;; Bottom-up O(1)-stack iterative mergesort on ping-pong vectors a and b of length n.
+  (def- sort-rows-vec-loop ((a (!vec (vec DlVal))) (b (!vec (vec DlVal))) (w i64) (n i64)
+                            (arity i64)) -> (vec (vec DlVal))
+    (if (fx>= w n)
+      a
+      (let (((b1 (!vec (vec DlVal))) (merge-row-pass a b 0 w n arity)))
+        (sort-rows-vec-loop b1 a (fxshl w 1) n arity))))
+
+  ;; Prepends elements of xs in reverse order onto tail in O(1) stack.
+  (def- rev-append-rows ((xs (list (vec DlVal))) (tail (list (vec DlVal)))) -> (list (vec DlVal))
+    (if (null xs) tail (rev-append-rows (cdr xs) (cons (car xs) tail))))
+
+  ;; Tail-recursively merges two sorted DlVal row lists in canonical ascending order.
+  (def- merge-row-lists ((a (list (vec DlVal))) (b (list (vec DlVal))) (arity i64)
+                         (acc (list (vec DlVal)))) -> (list (vec DlVal))
+    (cond
+      ((null a) (rev-append-rows acc b))
+      ((null b) (rev-append-rows acc a))
       ((fx<= (cmp-val-row (car a) (car b) 0 arity) 0)
-       (merge-rows (cdr a) b arity (cons (car a) acc)))
-      (t (merge-rows a (cdr b) arity (cons (car b) acc)))))
+       (merge-row-lists (cdr a) b arity (cons (car a) acc)))
+      (t (merge-row-lists a (cdr b) arity (cons (car b) acc)))))
 
-  ;; Splits list xs into two halves for bottom-up/top-down O(N log N) mergesort.
-  (def- split-rows ((xs (list (vec DlVal))) (n i64) (acc (list (vec DlVal))))
-    -> (pair (list (vec DlVal)) (list (vec DlVal)))
-    (if (or (fx<= n 0) (null xs))
-      (cons (reverse acc) xs)
-      (split-rows (cdr xs) (fx- n 1) (cons (car xs) acc))))
+  ;; Fills dst[i..k) from list xs in O(1) stack.
+  (def- fill-row-vec ((xs (list (vec DlVal))) (i i64) (k i64) (dst (!vec (vec DlVal)))) -> (!vec (vec DlVal))
+    (if (or (fx>= i k) (null xs)) dst (fill-row-vec (cdr xs) (fx+ i 1) k (vec-set dst i (car xs)))))
 
-  ;; Sorts a list of fixed-arity DlVal rows in canonical ascending order.
-  (def dl-sort-tuples ((rows (list (vec DlVal))) (arity i64)) -> (list (vec DlVal))
-    (let ((n (len rows)))
+  ;; Drops k leading elements from xs in O(1) stack.
+  (def- drop-rows ((xs (list (vec DlVal))) (k i64)) -> (list (vec DlVal))
+    (if (or (fx<= k 0) (null xs)) xs (drop-rows (cdr xs) (fx- k 1))))
+
+  ;; Converts row vector v[0..n) into a list preserving order.
+  (def- row-vec->list ((v (vec (vec DlVal))) (i i64) (acc (list (vec DlVal)))) -> (list (vec DlVal))
+    (if (fx< i 0) acc (row-vec->list v (fx- i 1) (cons (vec-ref v i) acc))))
+
+  ;; Balanced pairwise merges of sorted row-list runs in O(1) stack until at most one run remains.
+  (def- merge-runs ((runs (list (list (vec DlVal)))) (arity i64)
+                    (acc (list (list (vec DlVal))))) -> (list (vec DlVal))
+    (cond
+      ((null runs)
+       (cond
+         ((null acc) nil)
+         ((null (cdr acc)) (car acc))
+         (t (merge-runs (reverse acc) arity nil))))
+      ((null (cdr runs))
+       (if (null acc)
+         (car runs)
+         (merge-runs (reverse (cons (car runs) acc)) arity nil)))
+      (t (let ((r0 (car runs))
+               (rest (cdr runs)))
+           (merge-runs (cdr rest) arity (cons (merge-row-lists r0 (car rest) arity nil) acc))))))
+
+  ;; Splits rows into sorted chunks of size at most chunk, then merges runs via balanced pairwise passes.
+  (def- sort-tuples-chunks ((rows (list (vec DlVal))) (rem i64) (arity i64) (chunk i64)
+                            (runs (list (list (vec DlVal))))) -> (list (vec DlVal))
+    (if (or (fx<= rem 0) (null rows))
+      (merge-runs (reverse runs) arity nil)
+      (let* ((k (if (fx> rem chunk) chunk rem))
+             (z (vec))
+             ((a (!vec (vec DlVal))) (fill-row-vec rows 0 k (vec-make k z)))
+             (sv (if (fx<= k 1) a (sort-rows-vec-loop a (vec-make k z) 1 k arity)))
+             (r (row-vec->list sv (fx- k 1) nil)))
+        (if (fx<= rem k)
+          (merge-runs (reverse (cons r runs)) arity nil)
+          (sort-tuples-chunks (drop-rows rows k) (fx- rem k) arity chunk (cons r runs))))))
+
+  ;; Sorts rows in bounded vector chunks of size chunk, combining runs via balanced pairwise merges.
+  (def sort-tuples-chunked ((rows (list (vec DlVal))) (arity i64) (chunk i64)) -> (list (vec DlVal))
+    (let ((n (len rows))
+          (c (cond ((fx<= chunk 0) 1) ((fx> chunk 4000000) 4000000) (t chunk))))
       (if (fx<= n 1)
         rows
-        (let* ((half (fxshr n 1))
-               (sp (split-rows rows half nil))
-               (l (dl-sort-tuples (car sp) arity))
-               (r (dl-sort-tuples (cdr sp) arity)))
-          (merge-rows l r arity nil)))))
+        (sort-tuples-chunks rows n arity c nil))))
+
+  ;; Sorts a list of fixed-arity DlVal rows in canonical ascending order using O(1) stack.
+  (def dl-sort-tuples ((rows (list (vec DlVal))) (arity i64)) -> (list (vec DlVal))
+    (sort-tuples-chunked rows arity 4000000))
 
   ;; Verifies every atom ID in tups[0..n) lies strictly within [0, nvals) to prevent cross-DB OOB raises.
   (def- rel-ids-in-bounds? ((tups &i32-vec) (i i64) (n i64) (nvals i64)) -> bool
@@ -462,101 +534,120 @@
       (let ((id (i32-vec-ref tups (fx+ base i))))
         (decode-row tups base (fx+ i 1) arity vals (vec-set dst i (pvec-ref vals id))))))
 
-  ;; Decodes all count rows of rel into a list of DlVal vectors.
-  (def- decode-rel-rows ((tups &i32-vec) (row i64) (cnt i64) (arity i64) (vals (pvec DlVal))
-                         (acc (list (vec DlVal)))) -> (list (vec DlVal))
+  ;; Decodes all count rows of rel directly into a flat vector dst[0..cnt).
+  (def- decode-rel-vec ((tups &i32-vec) (row i64) (cnt i64) (arity i64) (vals (pvec DlVal))
+                        (dst (!vec (vec DlVal)))) -> (!vec (vec DlVal))
     (if (fx>= row cnt)
-      acc
+      dst
       (let* (((empty-row (!vec DlVal)) (vec-make arity (DlInt 0)))
              (rvec (decode-row tups (fx* row arity) 0 arity vals empty-row)))
-        (decode-rel-rows tups (fx+ row 1) cnt arity vals (cons rvec acc)))))
+        (decode-rel-vec tups (fx+ row 1) cnt arity vals (vec-set dst row rvec)))))
 
-  ;; Extracts a relation's tuples as a canonically sorted list of DlVal vectors (safe against cross-DB relations).
-  (def dl-rel-sorted-rows ((db DlDb) (rel DlRel)) -> (list (vec DlVal))
+  ;; Extracts a relation's tuples as a canonically sorted vector (wrap-free bounds check, O(1) stack).
+  (def- rel-sorted-vec ((db DlDb) (rel DlRel)) -> (vec (vec DlVal))
     (let* ((tab (dldb-interner db))
            (vals (dlinterner-vals tab))
            (nvals (dlinterner-count tab))
            (arity (dlrel-arity rel))
            (cnt (dlrel-count rel))
-           (tups (dlrel-tuples rel)))
-      (if (or (fx< arity 0) (fx< cnt 0) (fx> (fx* cnt arity) (i32-vec-len tups))
+           (tups (dlrel-tuples rel))
+           (tlen (i32-vec-len tups)))
+      (if (or (fx<= cnt 0) (fx> cnt 4000000) (fx< arity 0) (fx> arity 64)
+              (fx> (fx* cnt arity) tlen)
               (not (rel-ids-in-bounds? tups 0 (fx* cnt arity) nvals)))
-        nil
-        (dl-sort-tuples (decode-rel-rows tups 0 cnt arity vals nil) arity))))
+        (vec)
+        (let* ((z (vec))
+               ((a (!vec (vec DlVal))) (decode-rel-vec tups 0 cnt arity vals (vec-make cnt z))))
+          (if (fx<= cnt 1) a (sort-rows-vec-loop a (vec-make cnt z) 1 cnt arity))))))
 
-  ;; Compares two DlRel descriptors by predicate name for deterministic DB serialization.
-  (def- merge-rels ((a (list DlRel)) (b (list DlRel)) (acc (list DlRel))) -> (list DlRel)
+  ;; Extracts a relation's tuples as a canonically sorted list of DlVal vectors (safe against cross-DB relations).
+  (def dl-rel-sorted-rows ((db DlDb) (rel DlRel)) -> (list (vec DlVal))
+    (let ((sv (rel-sorted-vec db rel)))
+      (row-vec->list sv (fx- (vec-len sv) 1) nil)))
+
+  ;; Merges sorted DlRel runs src[li..mid) and src[ri..hi) stably into dst[k..] by predicate name.
+  (def- merge-rel-run ((src (&vec DlRel)) (li i64) (mid i64) (ri i64) (hi i64)
+                       (dst (!vec DlRel)) (k i64)) -> (!vec DlRel)
     (cond
-      ((null a) (append (reverse acc) b))
-      ((null b) (append (reverse acc) a))
-      ((fx<= (cmp-bytes (dlrel-pred (car a)) (dlrel-pred (car b)) 0
-               (len (dlrel-pred (car a))) (len (dlrel-pred (car b)))) 0)
-       (merge-rels (cdr a) b (cons (car a) acc)))
-      (t (merge-rels a (cdr b) (cons (car b) acc)))))
+      ((and (fx>= li mid) (fx>= ri hi)) dst)
+      ((fx>= li mid) (merge-rel-run src li mid (fx+ ri 1) hi (vec-set dst k (vec-ref src ri)) (fx+ k 1)))
+      ((fx>= ri hi) (merge-rel-run src (fx+ li 1) mid ri hi (vec-set dst k (vec-ref src li)) (fx+ k 1)))
+      (t (let* ((lv (vec-ref src li)) (rv (vec-ref src ri))
+                (lp (dlrel-pred lv)) (rp (dlrel-pred rv)))
+           (if (fx<= (cmp-bytes lp rp 0 (len lp) (len rp)) 0)
+             (merge-rel-run src (fx+ li 1) mid ri hi (vec-set dst k lv) (fx+ k 1))
+             (merge-rel-run src li mid (fx+ ri 1) hi (vec-set dst k rv) (fx+ k 1)))))))
 
-  ;; Splits a list of DlRels at count n.
-  (def- split-rels ((xs (list DlRel)) (n i64) (acc (list DlRel))) -> (pair (list DlRel) (list DlRel))
-    (if (or (fx<= n 0) (null xs))
-      (cons (reverse acc) xs)
-      (split-rels (cdr xs) (fx- n 1) (cons (car xs) acc))))
+  ;; Performs one stable bottom-up DlRel merge pass of width w from src into dst over [0..n).
+  (def- merge-rel-pass ((src (&vec DlRel)) (dst (!vec DlRel)) (i i64) (w i64) (n i64)) -> (!vec DlRel)
+    (if (fx>= i n)
+      dst
+      (let* ((mid (let ((m (fx+ i w))) (if (fx< m n) m n)))
+             (hi (let ((h (fx+ mid w))) (if (fx< h n) h n))))
+        (merge-rel-pass src (merge-rel-run src i mid mid hi dst i) hi w n))))
 
-  ;; Sorts relations alphabetically by predicate name.
-  (def- sort-rels ((xs (list DlRel))) -> (list DlRel)
-    (let ((n (len xs)))
-      (if (fx<= n 1)
-        xs
-        (let ((sp (split-rels xs (fxshr n 1) nil)))
-          (merge-rels (sort-rels (car sp)) (sort-rels (cdr sp)) nil)))))
+  ;; Stable bottom-up O(n log n) O(1)-stack iterative mergesort on ping-pong DlRel vectors.
+  (def- sort-rels-vec-loop ((a (!vec DlRel)) (b (!vec DlRel)) (w i64) (n i64)) -> (vec DlRel)
+    (if (fx>= w n)
+      a
+      (let (((b1 (!vec DlRel)) (merge-rel-pass a b 0 w n)))
+        (sort-rels-vec-loop b1 a (fxshl w 1) n))))
 
-  ;; Collects a vector of DlRels into a list.
-  (def- vec-to-rel-list ((v (vec DlRel)) (i i64) (acc (list DlRel))) -> (list DlRel)
-    (if (fx< i 0) acc (vec-to-rel-list v (fx- i 1) (cons (vec-ref v i) acc))))
+  ;; Stably sorts a vector of DlRels alphabetically by predicate name in O(n log n) with O(1) stack.
+  (def- sort-rels-vec ((rv (vec DlRel))) -> (vec DlRel)
+    (let ((n (vec-len rv)))
+      (if (fx<= n 1) rv
+        (let* ((z (vec-ref rv 0))
+               ((b1 (!vec DlRel)) (merge-rel-pass rv (vec-make n z) 0 1 n)))
+          (if (fx<= n 2) b1 (sort-rels-vec-loop b1 (vec-make n z) 2 n))))))
 
-  ;; Appends comma-separated formatted arguments of one row into sb.
+  ;; Appends comma-separated formatted arguments of one row directly into sb.
   (def- push-row-args ((sb !strbuf) (row (vec DlVal)) (i i64) (arity i64)) -> !strbuf
     (if (fx>= i arity)
       sb
       (let* (((sb1 !strbuf) (if (fx> i 0) (strbuf-push-str! sb ", ") sb))
-             ((sb2 !strbuf) (strbuf-push-str! sb1 (dl-format-val (vec-ref row i)))))
+             ((sb2 !strbuf) (push-formatted-val sb1 (vec-ref row i))))
         (push-row-args sb2 row (fx+ i 1) arity))))
 
   ;; Appends all sorted rows of one predicate into sb as "pred(a, b).\n".
-  (def- push-rel-text ((sb !strbuf) (pred str) (arity i64) (rows (list (vec DlVal)))) -> !strbuf
-    (if (null rows)
+  (def- push-rel-text ((sb !strbuf) (pred str) (arity i64) (rows (vec (vec DlVal))) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n)
       sb
-      (let* (((sb1 !strbuf) (strbuf-push-str! sb pred))
-             ((sb2 !strbuf) (strbuf-push-byte! sb1 40))
-             ((sb3 !strbuf) (push-row-args sb2 (car rows) 0 arity))
-             ((sb4 !strbuf) (strbuf-push-str! sb3 ").\n")))
-        (push-rel-text sb4 pred arity (cdr rows)))))
+      (let* (((sb1 !strbuf) (strbuf-push-byte! (strbuf-push-str! sb pred) 40))
+             ((sb2 !strbuf) (push-row-args sb1 (vec-ref rows i) 0 arity)))
+        (push-rel-text (strbuf-push-str! sb2 ").\n") pred arity rows (fx+ i 1) n))))
 
   ;; Appends all sorted relations in db into sb.
-  (def- push-db-text ((sb !strbuf) (db DlDb) (rels (list DlRel))) -> !strbuf
-    (if (null rels)
+  (def- push-db-text ((sb !strbuf) (db DlDb) (rels (vec DlRel)) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n)
       sb
-      (let* ((rel (car rels))
-             (rows (dl-rel-sorted-rows db rel))
-             ((sb1 !strbuf) (push-rel-text sb (dlrel-pred rel) (dlrel-arity rel) rows)))
-        (push-db-text sb1 db (cdr rels)))))
+      (let* ((rel (vec-ref rels i))
+             (rows (rel-sorted-vec db rel))
+             ((sb1 !strbuf) (push-rel-text sb (dlrel-pred rel) (dlrel-arity rel) rows 0 (vec-len rows))))
+        (push-db-text sb1 db rels (fx+ i 1) n))))
+
+  ;; Computes a bounded initial strbuf capacity from total tuple count without overflow.
+  (def- db-buf-est ((db DlDb)) -> i64
+    (let ((tc (dldb-total-tuples db)))
+      (fx+ 256 (fxshl (cond ((fx< tc 0) 0) ((fx> tc 65536) 65536) (t tc)) 4))))
 
   ;; Formats an entire database canonically (predicates sorted, tuples sorted per predicate).
   (def dl-format-db ((db DlDb)) -> str
-    (let* ((rv (dldb-rels db))
-           (sorted (sort-rels (vec-to-rel-list rv (fx- (vec-len rv) 1) nil)))
-           ((sb !strbuf) (push-db-text (strbuf-new 256) db sorted)))
+    (let* ((sorted (sort-rels-vec (dldb-rels db)))
+           ((sb !strbuf) (push-db-text (strbuf-new (db-buf-est db)) db sorted 0 (vec-len sorted))))
       (strbuf-to-str sb)))
+
+  ;; Appends one length-delimited tagged string (tag 'Y' or 'S') into sb for canonical hashing.
+  (def- push-digest-str ((sb !strbuf) (tag i64) (s str)) -> !strbuf
+    (strbuf-push-byte!
+      (strbuf-push-str! (strbuf-push-byte! (strbuf-push-i64! (strbuf-push-byte! sb tag) (len s)) 58) s) 59))
 
   ;; Appends one type-tagged, length-delimited DlVal for collision-free canonical digest serialization.
   (def- push-digest-val ((sb !strbuf) (v DlVal)) -> !strbuf
     (match v
-      ((DlInt n)
-       (strbuf-push-byte! (strbuf-push-str! (strbuf-push-str! sb "I:") (str n)) 59))
-      ((DlSym s)
-       (let* (((sb1 !strbuf) (strbuf-push-byte! (strbuf-push-str! (strbuf-push-str! sb "Y") (str (len s))) 58)))
-         (strbuf-push-byte! (strbuf-push-str! sb1 s) 59)))
-      ((DlStr s)
-       (let* (((sb1 !strbuf) (strbuf-push-byte! (strbuf-push-str! (strbuf-push-str! sb "S") (str (len s))) 58)))
-         (strbuf-push-byte! (strbuf-push-str! sb1 s) 59)))))
+      ((DlInt n) (strbuf-push-byte! (push-int! (strbuf-push-str! sb "I:") n) 59))
+      ((DlSym s) (push-digest-str sb 89 s))
+      ((DlStr s) (push-digest-str sb 83 s))))
 
   ;; Appends one row's type-tagged arguments into sb for canonical hashing.
   (def- push-digest-row ((sb !strbuf) (row (vec DlVal)) (i i64) (arity i64)) -> !strbuf
@@ -565,31 +656,31 @@
       (push-digest-row (push-digest-val sb (vec-ref row i)) row (fx+ i 1) arity)))
 
   ;; Appends all sorted rows of one relation into sb for canonical hashing.
-  (def- push-digest-rows ((sb !strbuf) (arity i64) (rows (list (vec DlVal)))) -> !strbuf
-    (if (null rows)
+  (def- push-digest-rows ((sb !strbuf) (arity i64) (rows (vec (vec DlVal))) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n)
       sb
-      (push-digest-rows (push-digest-row sb (car rows) 0 arity) arity (cdr rows))))
+      (push-digest-rows (push-digest-row sb (vec-ref rows i) 0 arity) arity rows (fx+ i 1) n)))
 
   ;; Appends all sorted non-empty relations with explicit length-prefixed headers into sb.
-  (def- push-db-digest ((sb !strbuf) (db DlDb) (rels (list DlRel))) -> !strbuf
-    (if (null rels)
+  (def- push-db-digest ((sb !strbuf) (db DlDb) (rels (vec DlRel)) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n)
       sb
-      (let* ((rel (car rels))
-             (rows (dl-rel-sorted-rows db rel)))
-        (if (null rows)
-          (push-db-digest sb db (cdr rels))
+      (let* ((rel (vec-ref rels i))
+             (rows (rel-sorted-vec db rel))
+             (nr (vec-len rows)))
+        (if (fx= nr 0)
+          (push-db-digest sb db rels (fx+ i 1) n)
           (let* ((pred (dlrel-pred rel))
                  (ar (dlrel-arity rel))
-                 ((sb1 !strbuf) (strbuf-push-byte! (strbuf-push-str! (strbuf-push-byte! sb 80) (str (len pred))) 58))
+                 ((sb1 !strbuf) (strbuf-push-byte! (strbuf-push-i64! (strbuf-push-byte! sb 80) (len pred)) 58))
                  ((sb2 !strbuf) (strbuf-push-byte! (strbuf-push-str! sb1 pred) 47))
-                 ((sb3 !strbuf) (strbuf-push-byte! (strbuf-push-str! sb2 (str ar)) 47))
-                 ((sb4 !strbuf) (strbuf-push-byte! (strbuf-push-str! sb3 (str (len rows))) 10))
-                 ((sb5 !strbuf) (push-digest-rows sb4 ar rows)))
-            (push-db-digest sb5 db (cdr rels)))))))
+                 ((sb3 !strbuf) (strbuf-push-byte! (strbuf-push-i64! sb2 ar) 47))
+                 ((sb4 !strbuf) (strbuf-push-byte! (strbuf-push-i64! sb3 nr) 10))
+                 ((sb5 !strbuf) (push-digest-rows sb4 ar rows 0 nr)))
+            (push-db-digest sb5 db rels (fx+ i 1) n))))))
 
   ;; Computes the deterministic, type-tagged, collision-free SHA-256 hex digest of a database.
   (def dl-db-digest ((db DlDb)) -> str
-    (let* ((rv (dldb-rels db))
-           (sorted (sort-rels (vec-to-rel-list rv (fx- (vec-len rv) 1) nil)))
-           ((sb !strbuf) (push-db-digest (strbuf-new 256) db sorted)))
+    (let* ((sorted (sort-rels-vec (dldb-rels db)))
+           ((sb !strbuf) (push-db-digest (strbuf-new (db-buf-est db)) db sorted 0 (vec-len sorted))))
       (dl-bytes-hex (sha256 (strbuf-to-str sb))))))
