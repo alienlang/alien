@@ -23,7 +23,29 @@
       (status i64) (nlaunch i64)
       (fn0 i64) (gx0 i64) (gy0 i64) (bx0 i64)
       (fn1 i64) (gx1 i64) (gy1 i64) (bx1 i64)
-      (aux0 i64) (aux1 i64) (aux2 i64) (aux3 i64) (aux4 i64) (aux5 i64))))
+      (aux0 i64) (aux1 i64) (aux2 i64) (aux3 i64) (aux4 i64) (aux5 i64))
+
+    ;; Classified DN verb metadata (40 bytes).
+    (struct-layout DnVerbSpec
+      (nargs i64) (nslots i64) (nints i64) (opt_mask i64) (flt_mode i64))
+
+    ;; One packed DeltaNet kernel launch header (40 bytes header + 18 x u64 args = 184 bytes).
+    (struct-layout DnLaunchStepHdr
+      (fn u64) (gx u64) (gy u64) (bx u64) (nargs u64))
+
+    ;; Per-expert safetensors validation & offset request for DN_LOAD_MOE_LAYER_W4 (192 bytes).
+    (struct-layout DnMoeExpIn
+      (e i64) (nexp i64) (idim i64) (dim i64)
+      (tg_rank i64) (tg_s0 i64) (tg_s1 i64) (sg_dt i64)
+      (tu_rank i64) (tu_s0 i64) (tu_s1 i64) (su_dt i64)
+      (td_rank i64) (td_s0 i64) (td_s1 i64) (sd_dt i64)
+      (pgu_base u64) (sgu_base u64) (pdn_base u64) (sdn_base u64)
+      (gu_words_e u64) (dn_words_e u64) (gu_sc_e u64) (dn_sc_e u64))
+
+    ;; Per-expert safetensors destination pointers & quant work counts (48 bytes).
+    (struct-layout DnMoeExpOut
+      (dst_pgu u64) (dst_sgu u64) (dst_pdn u64) (dst_sdn u64)
+      (gu_qwork u64) (dn_qwork u64))))
 
 ;; Unsigned overflow-checked arithmetic, division/remainder, slot helpers, and plan writers.
 (def xa-dn-util-src ()
@@ -691,8 +713,8 @@
             (field-put! DnPlanOut aux5 out 0 c_mx)
             (return 0)))))))
 
-;; Top-level planner entrypoint, verb matcher, and safetensors MoE expert tensor-name parser.
-(def xa-dn-entry-src ()
+;; Entry group: unified planner and MoE safetensors tensor-name parser.
+(def- xa-dn-entry-plan-src ()
   '(
     ;; Unified planner for all 16 DN_* verbs (returns 0 on success, negative error code on failure).
     (def dn_as_plan ((req (slice u8)) (out (slice u8 mut))) -> i64
@@ -782,3 +804,319 @@
                        (= (load-u16 name (+ p 12)) 29800))
                 (return (bit-or 131072 eid)))
               (return -1))))))))
+
+;; Entry group: verb classifier and launch-step packing helpers.
+(def- xa-dn-entry-verb-src ()
+  '(
+    ;; Writes classified verb spec and returns vi+1 if ntoks == 3+nargs, else -(10+nargs).
+    (def- dn_ret_verb ((out (slice u8 mut)) (vi i64) (ntoks i64) (na i64) (ns i64)
+                       (ni i64) (om i64) (fm i64)) -> i64
+      (if (!= ntoks (+ 3 na)) (return (- 0 (+ 10 na))))
+      (field-put! DnVerbSpec nargs out 0 na)
+      (field-put! DnVerbSpec nslots out 0 ns)
+      (field-put! DnVerbSpec nints out 0 ni)
+      (field-put! DnVerbSpec opt_mask out 0 om)
+      (field-put! DnVerbSpec flt_mode out 0 fm)
+      (return (+ vi 1)))
+
+    ;; Classifies DN_* verb and validates token count.
+    ;; Returns 0 not DN_, -1 unknown DN_ verb, -2 bad slice, -(10+nargs) bad arity, 1..17 ok (vi+1).
+    (def dn_as_classify_verb ((verb (slice u8)) (ntoks i64) (out (slice u8 mut))) -> i64
+      (if (or (slice-null? verb) (slice-null? out) (< (len verb) 0) (< (len out) (sizeof DnVerbSpec)))
+        (return -2))
+      (field-put! DnVerbSpec nargs out 0 0)
+      (field-put! DnVerbSpec nslots out 0 0)
+      (field-put! DnVerbSpec nints out 0 0)
+      (field-put! DnVerbSpec opt_mask out 0 0)
+      (field-put! DnVerbSpec flt_mode out 0 0)
+      (let ((n i64 (len verb)))
+        (if (or (< n 3) (!= (at verb 0) 68) (!= (at verb 1) 78) (!= (at verb 2) 95)) (return 0))
+        (if (and (= n 10) (= (load-u32 verb 3) 1346720336) (= (load-u16 verb 7) 21057) (= (at verb 9) 69))
+          (return (call-leaf dn_ret_verb out 0 ntoks 0 0 0 0 0)))
+        (if (and (= n 12) (= (load-u64 verb 3) 6147222482878549837) (= (at verb 11) 80))
+          (return (call-leaf dn_ret_verb out 13 ntoks 6 3 3 0 0)))
+        (if (and (= n 17) (= (load-u64 verb 3) 6076850487410642765)
+                 (= (load-u32 verb 11) 1330929477) (= (load-u16 verb 15) 19280))
+          (return (call-leaf dn_ret_verb out 12 ntoks 7 3 4 0 0)))
+        (if (= n 18)
+          (progn
+            (if (and (= (load-u64 verb 3) 5640004621922682194) (= (load-u32 verb 11) 1398752579)
+                     (= (load-u16 verb 15) 17748) (= (at verb 17) 80))
+              (return (call-leaf dn_ret_verb out 5 ntoks 14 7 7 64 0)))
+            (if (and (= (load-u64 verb 3) 4926714067231788877) (= (load-u32 verb 11) 1598969679)
+                     (= (load-u16 verb 15) 17217) (= (at verb 17) 67))
+              (return (call-leaf dn_ret_verb out 15 ntoks 14 9 5 224 0)))))
+        (if (and (= n 20) (= (load-u64 verb 3) 4994295583339532108)
+                 (= (load-u64 verb 11) 6295841261890915423) (= (at verb 19) 52))
+          (return (call-leaf dn_ret_verb out 16 ntoks 9 4 4 0 0)))
+        (if (= n 21)
+          (progn
+            (if (and (= (load-u64 verb 3) 5571589744435151937)
+                     (= (load-u64 verb 11) 5062713716815908435) (= (load-u16 verb 19) 13873))
+              (return (call-leaf dn_ret_verb out 1 ntoks 8 5 2 10 1)))
+            (if (and (= (load-u64 verb 3) 6007595406627589955)
+                     (= (load-u64 verb 11) 5711484912395439177) (= (load-u16 verb 19) 17732))
+              (return (call-leaf dn_ret_verb out 3 ntoks 11 5 6 16 0)))
+            (if (and (= (load-u64 verb 3) 5571620435836289351)
+                     (= (load-u64 verb 11) 5062713716815908435) (= (load-u16 verb 19) 13873))
+              (return (call-leaf dn_ret_verb out 6 ntoks 10 4 5 0 1)))))
+        (if (= n 22)
+          (progn
+            (if (and (= (load-u64 verb 3) 6007595406627589955) (= (load-u64 verb 11) 5063543861198277705)
+                     (= (load-u16 verb 19) 19529) (= (at verb 21) 76))
+              (return (call-leaf dn_ret_verb out 4 ntoks 12 4 8 0 0)))
+            (if (and (= (load-u64 verb 3) 5142886849345572685) (= (load-u64 verb 11) 6007608755536352321)
+                     (= (load-u16 verb 19) 19529) (= (at verb 21) 85))
+              (return (call-leaf dn_ret_verb out 14 ntoks 12 7 5 48 0)))))
+        (if (and (= n 23) (= (load-u64 verb 3) 6076850487410642765)
+                 (= (load-u64 verb 11) 6869763241545781829) (= (load-u32 verb 19) 909198914))
+          (return (call-leaf dn_ret_verb out 11 ntoks 6 3 3 0 0)))
+        (if (and (= n 26) (= (load-u64 verb 3) 6071238519496851792) (= (load-u64 verb 11) 4919430807319170644)
+                 (= (load-u32 verb 19) 1128612959) (= (load-u16 verb 23) 17487) (= (at verb 25) 69))
+          (return (call-leaf dn_ret_verb out 9 ntoks 18 10 7 2 2)))
+        (if (and (= n 28) (= (load-u64 verb 3) 4710567578707509571) (= (load-u64 verb 11) 4995689661458175060)
+                 (= (load-u64 verb 19) 5497002083730087748) (= (at verb 27) 76))
+          (return (call-leaf dn_ret_verb out 10 ntoks 14 6 7 2 2)))
+        (if (and (= n 31) (= (load-u64 verb 3) 5427223772783722823) (= (load-u64 verb 11) 5715719247335935822)
+                 (= (load-u64 verb 19) 4991219111269713232) (= (load-u32 verb 27) 1162104643))
+          (return (call-leaf dn_ret_verb out 7 ntoks 16 9 6 0 1)))
+        (if (and (= n 32) (= (load-u64 verb 3) 5427223772783722823) (= (load-u64 verb 11) 5715719247335935822)
+                 (= (load-u64 verb 19) 5931345533483304272) (= (load-u32 verb 27) 1279870533) (= (at verb 31) 76))
+          (return (call-leaf dn_ret_verb out 8 ntoks 17 9 7 0 1)))
+        (if (and (= n 34) (= (load-u64 verb 3) 4995689661457515585) (= (load-u64 verb 11) 4919428608311910212)
+                 (= (load-u64 verb 19) 5714596568737471071) (= (load-u32 verb 27) 1113541970)
+                 (= (load-u16 verb 31) 12614) (= (at verb 33) 54))
+          (return (call-leaf dn_ret_verb out 2 ntoks 11 8 2 92 1)))
+        (return -1)))
+
+    ;; Helper: reads slot i's dev_ptr from DnPlanReq.
+    (def- dn_p ((req (slice u8)) (i i64)) -> i64
+      (return (field-get DnSlot dev_ptr req (+ 72 (* i 40)))))
+
+    ;; Helper: reads dim i masked to u32 from DnPlanReq.
+    (def- dn_u ((req (slice u8)) (i i64)) -> i64
+      (return (bit-and (load-u64 req (+ 8 (shl i 3))) 4294967295)))
+
+    ;; Writes header for DnLaunchStep at byte offset off in out.
+    (def- dn_step_hdr ((out (slice u8 mut)) (off i64) (fn i64) (gx i64) (gy i64) (bx i64) (na i64)) -> i64
+      (field-put! DnLaunchStepHdr fn out off fn)
+      (field-put! DnLaunchStepHdr gx out off gx)
+      (field-put! DnLaunchStepHdr gy out off gy)
+      (field-put! DnLaunchStepHdr bx out off bx)
+      (field-put! DnLaunchStepHdr nargs out off na)
+      (return 0))
+
+    ;; Copies np consecutive slot dev_ptrs [0..np) and nu consecutive dims [0..nu) into step args at off.
+    (def- dn_pack_pu ((req (slice u8)) (out (slice u8 mut)) (off i64) (np i64) (nu i64)) -> i64
+      (let ((k i64 0) (a i64 (+ off 40)))
+        (while (< k np)
+          (put-u64! out (+ a (shl k 3)) (call-leaf dn_p req k))
+          (set! k (+ k 1)))
+        (let ((j i64 0))
+          (while (< j nu)
+            (put-u64! out (+ a (shl (+ np j) 3)) (call-leaf dn_u req j))
+            (set! j (+ j 1))))
+        (return (+ np nu))))))
+
+;; Entry group: launch steps for all validated single and dual-launch verbs.
+(def- xa-dn-entry-pack-src ()
+  '(
+    ;; Packs 1 or 2 kernel launch steps (2 x 184B DnLaunchStep) for validated verbs 1..15.
+    ;; Returns nlaunch (1 or 2) on success, -1 on invalid status/verb/bounds/slice (zeroes headers).
+    (def dn_as_pack_launches ((req (slice u8)) (plan (slice u8)) (flt_bits i64) (out (slice u8 mut))) -> i64
+      (if (or (slice-null? req) (slice-null? plan) (slice-null? out)
+              (< (len req) 472) (< (len plan) (sizeof DnPlanOut)) (< (len out) 368))
+        (return -1))
+      (call-leaf dn_step_hdr out 0 0 0 0 0 0) (call-leaf dn_step_hdr out 184 0 0 0 0 0)
+      (let* ((st i64 (field-get DnPlanOut status plan 0)) (nl i64 (field-get DnPlanOut nlaunch plan 0))
+             (vi i64 (field-get DnReqHdr verb req 0)) (fn0 i64 (field-get DnPlanOut fn0 plan 0))
+             (gx0 i64 (field-get DnPlanOut gx0 plan 0)) (gy0 i64 (field-get DnPlanOut gy0 plan 0))
+             (bx0 i64 (field-get DnPlanOut bx0 plan 0)) (fn1 i64 (field-get DnPlanOut fn1 plan 0))
+             (gx1 i64 (field-get DnPlanOut gx1 plan 0)) (gy1 i64 (field-get DnPlanOut gy1 plan 0))
+             (bx1 i64 (field-get DnPlanOut bx1 plan 0))
+             (ua0 i64 (bit-and (field-get DnPlanOut aux0 plan 0) 4294967295))
+             (flt i64 (bit-and flt_bits 4294967295)))
+        (if (or (!= st 0) (< vi 1) (> vi 15) (< nl 1) (> nl 2)
+                (< fn0 0) (>= fn0 28) (< gx0 1) (< gy0 1) (< bx0 1)
+                (and (= nl 2) (or (< fn1 0) (>= fn1 28) (< gx1 1) (< gy1 1) (< bx1 1))))
+          (return -1))
+        ;; Single-launch regular verbs 1..8, 10..13.
+        (if (or (<= vi 8) (and (>= vi 10) (<= vi 13)))
+          (progn
+            (if (!= nl 1) (return -1))
+            (if (= vi 1)
+              (progn (call-leaf dn_step_hdr out 0 fn0 gx0 gy0 bx0 8)
+                     (call-leaf dn_pack_pu req out 0 5 2) (put-u64! out 96 flt) (return 1)))
+            (if (= vi 2)
+              (progn (call-leaf dn_step_hdr out 0 fn0 gx0 gy0 bx0 11)
+                     (call-leaf dn_pack_pu req out 0 8 2) (put-u64! out 120 flt) (return 1)))
+            (if (= vi 3)
+              (progn (call-leaf dn_step_hdr out 0 fn0 gx0 gy0 bx0 11)
+                     (call-leaf dn_pack_pu req out 0 5 6) (return 1)))
+            (if (= vi 4)
+              (progn (call-leaf dn_step_hdr out 0 fn0 gx0 gy0 bx0 12)
+                     (call-leaf dn_pack_pu req out 0 4 8) (return 1)))
+            (if (= vi 5)
+              (progn (call-leaf dn_step_hdr out 0 fn0 gx0 gy0 bx0 15)
+                     (call-leaf dn_pack_pu req out 0 7 7) (put-u64! out 152 ua0) (return 1)))
+            (if (= vi 6)
+              (progn (call-leaf dn_step_hdr out 0 fn0 gx0 gy0 bx0 11)
+                     (call-leaf dn_pack_pu req out 0 4 5) (put-u64! out 112 flt) (put-u64! out 120 ua0) (return 1)))
+            (if (= vi 7)
+              (progn (call-leaf dn_step_hdr out 0 fn0 gx0 gy0 bx0 17)
+                     (call-leaf dn_pack_pu req out 0 9 6) (put-u64! out 160 ua0) (put-u64! out 168 flt) (return 1)))
+            (if (= vi 8)
+              (progn (call-leaf dn_step_hdr out 0 fn0 gx0 gy0 bx0 18)
+                     (call-leaf dn_pack_pu req out 0 9 7) (put-u64! out 168 ua0) (put-u64! out 176 flt) (return 1)))
+            (if (= vi 10)
+              (progn (call-leaf dn_step_hdr out 0 fn0 gx0 gy0 bx0 15)
+                     (call-leaf dn_pack_pu req out 0 6 7) (put-u64! out 144 ua0) (put-u64! out 152 flt) (return 1)))
+            (if (= vi 11)
+              (progn (call-leaf dn_step_hdr out 0 fn0 gx0 gy0 bx0 7)
+                     (call-leaf dn_pack_pu req out 0 3 3) (put-u64! out 88 ua0) (return 1)))
+            (if (= vi 12)
+              (progn (call-leaf dn_step_hdr out 0 fn0 gx0 gy0 bx0 7)
+                     (call-leaf dn_pack_pu req out 0 3 4) (return 1)))
+            (call-leaf dn_step_hdr out 0 fn0 gx0 gy0 bx0 6) (call-leaf dn_pack_pu req out 0 3 3)
+            (return 1)))
+        ;; Verb 9: DN_PAGED_ATTN_GATED_DECODE (2 launches).
+        (if (= vi 9)
+          (progn
+            (if (!= nl 2) (return -1))
+            (call-leaf dn_step_hdr out 0 fn0 gx0 gy0 bx0 17)
+            (put-u64! out 40 (call-leaf dn_p req 0))
+            (let ((k i64 2))
+              (while (< k 9)
+                (put-u64! out (+ 40 (shl (- k 1) 3)) (call-leaf dn_p req k))
+                (set! k (+ k 1))))
+            (let ((j i64 0))
+              (while (< j 7)
+                (put-u64! out (+ 104 (shl j 3)) (call-leaf dn_u req j))
+                (set! j (+ j 1))))
+            (put-u64! out 160 ua0) (put-u64! out 168 flt)
+            (call-leaf dn_step_hdr out 184 fn1 gx1 gy1 bx1 10)
+            (put-u64! out 224 (call-leaf dn_p req 6)) (put-u64! out 232 (call-leaf dn_p req 7))
+            (put-u64! out 240 (call-leaf dn_p req 8)) (put-u64! out 248 (call-leaf dn_p req 1))
+            (put-u64! out 256 (call-leaf dn_p req 9))
+            (put-u64! out 264 (call-leaf dn_u req 0)) (put-u64! out 272 (call-leaf dn_u req 1))
+            (put-u64! out 280 (call-leaf dn_u req 2)) (put-u64! out 288 (call-leaf dn_u req 3))
+            (put-u64! out 296 (call-leaf dn_u req 6)) (return 2)))
+        ;; Verb 14: DN_MOE_W4_GATE_UP_SILU (direct=1, grouped=2).
+        (if (= vi 14)
+          (progn
+            (if (= ua0 0)
+              (progn
+                (if (!= nl 1) (return -1))
+                (call-leaf dn_step_hdr out 0 fn0 gx0 gy0 bx0 10)
+                (put-u64! out 40 (call-leaf dn_p req 0)) (put-u64! out 48 (call-leaf dn_p req 1))
+                (put-u64! out 56 (call-leaf dn_p req 2)) (put-u64! out 64 (call-leaf dn_p req 3))
+                (put-u64! out 72 (call-leaf dn_p req 6))
+                (let ((j i64 0))
+                  (while (< j 5)
+                    (put-u64! out (+ 80 (shl j 3)) (call-leaf dn_u req j))
+                    (set! j (+ j 1))))
+                (return 1)))
+            (if (!= nl 2) (return -1))
+            (call-leaf dn_step_hdr out 0 fn0 gx0 gy0 bx0 6)
+            (put-u64! out 40 (call-leaf dn_p req 3)) (put-u64! out 48 (call-leaf dn_p req 4))
+            (put-u64! out 56 (call-leaf dn_p req 5)) (put-u64! out 64 (call-leaf dn_u req 0))
+            (put-u64! out 72 (call-leaf dn_u req 3)) (put-u64! out 80 (call-leaf dn_u req 4))
+            (call-leaf dn_step_hdr out 184 fn1 gx1 gy1 bx1 11)
+            (put-u64! out 224 (call-leaf dn_p req 0)) (put-u64! out 232 (call-leaf dn_p req 1))
+            (put-u64! out 240 (call-leaf dn_p req 2)) (put-u64! out 248 (call-leaf dn_p req 4))
+            (put-u64! out 256 (call-leaf dn_p req 5)) (put-u64! out 264 (call-leaf dn_p req 6))
+            (let ((j i64 0))
+              (while (< j 5)
+                (put-u64! out (+ 272 (shl j 3)) (call-leaf dn_u req j))
+                (set! j (+ j 1))))
+            (return 2)))
+        ;; Verb 15: DN_MOE_W4_DOWN_ACC (direct=1, grouped=2).
+        (if (= ua0 0)
+          (progn
+            (if (!= nl 1) (return -1))
+            (call-leaf dn_step_hdr out 0 fn0 gx0 gy0 bx0 11)
+            (put-u64! out 40 (call-leaf dn_p req 0)) (put-u64! out 48 (call-leaf dn_p req 1))
+            (put-u64! out 56 (call-leaf dn_p req 2)) (put-u64! out 64 (call-leaf dn_p req 3))
+            (put-u64! out 72 (call-leaf dn_p req 4)) (put-u64! out 80 (call-leaf dn_p req 8))
+            (let ((j i64 0))
+              (while (< j 5)
+                (put-u64! out (+ 88 (shl j 3)) (call-leaf dn_u req j))
+                (set! j (+ j 1))))
+            (return 1)))
+        (if (!= nl 2) (return -1))
+        (call-leaf dn_step_hdr out 0 fn0 gx0 gy0 bx0 12)
+        (put-u64! out 40 (call-leaf dn_p req 0)) (put-u64! out 48 (call-leaf dn_p req 1))
+        (put-u64! out 56 (call-leaf dn_p req 2)) (put-u64! out 64 (call-leaf dn_p req 4))
+        (put-u64! out 72 (call-leaf dn_p req 5)) (put-u64! out 80 (call-leaf dn_p req 6))
+        (put-u64! out 88 (call-leaf dn_p req 7))
+        (let ((j i64 0))
+          (while (< j 5)
+            (put-u64! out (+ 96 (shl j 3)) (call-leaf dn_u req j))
+            (set! j (+ j 1))))
+        (call-leaf dn_step_hdr out 184 fn1 gx1 gy1 bx1 5)
+        (put-u64! out 224 (call-leaf dn_p req 7)) (put-u64! out 232 (call-leaf dn_p req 8))
+        (put-u64! out 240 (call-leaf dn_u req 0)) (put-u64! out 248 (call-leaf dn_u req 1))
+        (put-u64! out 256 (call-leaf dn_u req 4))
+        (return 2)))))
+
+;; Entry group: MoE expert loading plan for safetensors layers.
+(def- xa-dn-entry-moe-src ()
+  '(
+    ;; Validates one expert's (gate, up, down) safetensors shapes/dtypes and computes overflow-safe
+    ;; destination pointers and quantize work counts for DN_LOAD_MOE_LAYER_W4.
+    ;; Returns 0 ok, -1 invalid shape/dtype/bounds/pointer wraparound (zeroes out).
+    (def dn_as_moe_expert_plan ((in (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (slice-null? in) (slice-null? out)
+              (< (len in) (sizeof DnMoeExpIn)) (< (len out) (sizeof DnMoeExpOut)))
+        (return -1))
+      (field-put! DnMoeExpOut dst_pgu out 0 0) (field-put! DnMoeExpOut dst_sgu out 0 0)
+      (field-put! DnMoeExpOut dst_pdn out 0 0) (field-put! DnMoeExpOut dst_sdn out 0 0)
+      (field-put! DnMoeExpOut gu_qwork out 0 0) (field-put! DnMoeExpOut dn_qwork out 0 0)
+      (let* ((e i64 (field-get DnMoeExpIn e in 0))
+             (nexp i64 (field-get DnMoeExpIn nexp in 0))
+             (idim i64 (field-get DnMoeExpIn idim in 0))
+             (dim i64 (field-get DnMoeExpIn dim in 0)))
+        (if (or (< e 0) (< nexp 1) (> nexp 512) (>= e nexp)
+                (< idim 128) (> idim 65536) (!= (bit-and idim 127) 0)
+                (< dim 128) (> dim 65536) (!= (bit-and dim 127) 0)
+                (!= (field-get DnMoeExpIn tg_rank in 0) 2)
+                (!= (field-get DnMoeExpIn tu_rank in 0) 2)
+                (!= (field-get DnMoeExpIn td_rank in 0) 2)
+                (< (field-get DnMoeExpIn sg_dt in 0) 0)
+                (< (field-get DnMoeExpIn su_dt in 0) 0)
+                (< (field-get DnMoeExpIn sd_dt in 0) 0)
+                (!= (field-get DnMoeExpIn tg_s0 in 0) idim)
+                (!= (field-get DnMoeExpIn tg_s1 in 0) dim)
+                (!= (field-get DnMoeExpIn tu_s0 in 0) idim)
+                (!= (field-get DnMoeExpIn tu_s1 in 0) dim)
+                (!= (field-get DnMoeExpIn td_s0 in 0) dim)
+                (!= (field-get DnMoeExpIn td_s1 in 0) idim))
+          (return -1))
+        (let* ((gw i64 (field-get DnMoeExpIn gu_words_e in 0))
+               (dw i64 (field-get DnMoeExpIn dn_words_e in 0))
+               (gs i64 (field-get DnMoeExpIn gu_sc_e in 0))
+               (ds i64 (field-get DnMoeExpIn dn_sc_e in 0))
+               (bpgu i64 (field-get DnMoeExpIn pgu_base in 0))
+               (bsgu i64 (field-get DnMoeExpIn sgu_base in 0))
+               (bpdn i64 (field-get DnMoeExpIn pdn_base in 0))
+               (bsdn i64 (field-get DnMoeExpIn sdn_base in 0)))
+          (if (or (!= (call-leaf dn_mul3_ovf e gw 4) 0) (!= (call-leaf dn_mul3_ovf e gs 4) 0)
+                  (!= (call-leaf dn_mul3_ovf e dw 4) 0) (!= (call-leaf dn_mul3_ovf e ds 4) 0))
+            (return -1))
+          (let ((opgu i64 (* (* e gw) 4)) (osgu i64 (* (* e gs) 4))
+                (opdn i64 (* (* e dw) 4)) (osdn i64 (* (* e ds) 4)))
+            (if (or (u> opgu (- -1 bpgu)) (u> osgu (- -1 bsgu))
+                    (u> opdn (- -1 bpdn)) (u> osdn (- -1 bsdn)))
+              (return -1))
+            (field-put! DnMoeExpOut dst_pgu out 0 (+ bpgu opgu))
+            (field-put! DnMoeExpOut dst_sgu out 0 (+ bsgu osgu))
+            (field-put! DnMoeExpOut dst_pdn out 0 (+ bpdn opdn))
+            (field-put! DnMoeExpOut dst_sdn out 0 (+ bsdn osdn))
+            (field-put! DnMoeExpOut gu_qwork out 0 (shl (* idim (shr dim 7)) 5))
+            (field-put! DnMoeExpOut dn_qwork out 0 (shl (* dim (shr idim 7)) 5))
+            (return 0)))))))
+
+;; Top-level planner entrypoint, verb matcher, and safetensors MoE expert tensor-name parser.
+;; Composes the private quoted groups above in source order, so auto-discovery sees this group once.
+(def xa-dn-entry-src ()
+  (append (xa-dn-entry-plan-src) (xa-dn-entry-verb-src) (xa-dn-entry-pack-src) (xa-dn-entry-moe-src)))
