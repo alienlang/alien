@@ -2501,7 +2501,7 @@
            (has-tt (and w4u-p (xa-be-wasm-p3-has-tee-tee-p crev nil)))
            (tmap (if has-tt (xa-be-wasm-p3-build-trap-map fwd) nil))
            (r (xa-be-wasm-pcp-ext-pass fwd np gcnt stub-m w4u-p has-tt nil 0 0 0 tmap (if has-tt (map) nil) nil nil)))
-      (if (not (cdr r)) (car r) (xa-be-wasm-pcp-ext-fix (xa-be-wasm-post-color-peep (car r)) np stub-m w4u-p (fx- fuel 1))))))
+      (if (not (cdr r)) (car r) (xa-be-wasm-pcp-ext-fix (xa-be-wasm-post-color-peep-o (car r) w4u-p) np stub-m w4u-p (fx- fuel 1))))))
 ;; Run extended post-coloring peepholes (and Wave-4U `if-c1`/`tee-tee-if`/tail-`return` elision when `w4u-p`) on `crev`.
 (def xa-be-wasm-pcp-ext-o (crev np stub-m ret-n w4u-p)
   (let ((r (xa-be-wasm-pcp-ext-fix crev np stub-m w4u-p 4)))

@@ -661,3 +661,160 @@
       "(jump _li0_entry_lf0_lu0 _li0_v34_lc0_lc1 _li0_n_lh0_lc1_lc1 _li0_ic_s_1_lc0_lc1)) (block els_6 () (= (v16 val) (h.const (i -1))"
       "(facts fix)) (ret v16)))"
     )))
+
+;; Accumulator worker for `xa-be-wasm-w4uc-nest-loop`: builds `d` prefix `(3 64)` pairs and suffix `11` bytes tail-recursively.
+(def- xa-be-wasm-w4uc-nest-loop-go (d mid pre suf)
+  (if (fx<= d 0)
+    (xa-append-fast pre (xa-append-fast mid suf))
+    (xa-be-wasm-w4uc-nest-loop-go (fx- d 1) mid (cons 3 (cons 64 pre)) (cons 11 suf))))
+
+;; Build `d`-deep nested `loop 64` stream around body `mid` for Wave-4U-C O(N) loop-hoisting selftest (tail-recursive).
+(def- xa-be-wasm-w4uc-nest-loop (d mid) (xa-be-wasm-w4uc-nest-loop-go d mid nil nil))
+
+;; True when any stub spec in `specs` registers a Wave-4U-C `__wasm_epi*_r64` epilogue stub (tail-recursive).
+(def- xa-be-wasm-w4uc-has-r64-p (specs)
+  (if (null specs)
+    nil
+    (let ((nm (car (car specs))))
+      (if (or (equal nm "__wasm_epi_r64") (equal nm "__wasm_epi_ssp_r64") (equal nm "__wasm_epi_ssp384_r64"))
+        t
+        (xa-be-wasm-w4uc-has-r64-p (cdr specs))))))
+
+;; Build reversed stream with `n` distinct repeated `i64.const (0x100000000 + i)` (4 uses each) for bounded top-8 selftest.
+(def- xa-be-wasm-w4uc-hc-rep (i n acc)
+  (if (fx>= i n)
+    acc
+    (let* ((k (+ 4294967296 i))
+           (c (xa-obj-wasm-i64-const k nil)))
+      (->> acc
+        (xa-append-fast c)
+        (xa-append-fast c)
+        (xa-append-fast c)
+        (xa-append-fast c)
+        (cons 124)
+        (cons 124)
+        (cons 124)
+        (cons 26)
+        (xa-be-wasm-w4uc-hc-rep (fx+ i 1) n)))))
+
+;; Build expected reversed prologue for top-8 hoisted `i64.const (0x100000000 + i)` (`0..7` -> `local.set (+ 2 i)`).
+(def- xa-be-wasm-w4uc-hc-pro (i n acc)
+  (if (fx>= i n)
+    acc
+    (let ((c (xa-obj-wasm-i64-const (+ 4294967296 i) nil)))
+      (xa-be-wasm-w4uc-hc-pro (fx+ i 1) n (cons (list 'loc 33 (fx+ 2 i)) (xa-append-fast c acc))))))
+
+;; Build expected reversed stream for `xa-be-wasm-w4uc-hc-rep` after top-8 hoisting (`0..7` hoisted, `8..9` literal).
+(def- xa-be-wasm-w4uc-hc-want (i n acc)
+  (if (fx>= i n)
+    acc
+    (let ((nxt (if (fx< i 8)
+                 (let ((g (list 'loc 32 (fx+ 2 i))))
+                   (cons 26 (cons 124 (cons 124 (cons 124 (cons g (cons g (cons g (cons g acc)))))))))
+                 (let ((c (xa-obj-wasm-i64-const (+ 4294967296 i) nil)))
+                   (->> acc
+                     (xa-append-fast c) (xa-append-fast c) (xa-append-fast c) (xa-append-fast c)
+                     (cons 124) (cons 124) (cons 124) (cons 26))))))
+      (xa-be-wasm-w4uc-hc-want (fx+ i 1) n nxt))))
+
+;; Unit selftest for Wave-4U-C map-backed passes: `-O1` gating (`clr-scan-aff` & stub registration), `addrx`/`spanx`,
+;; instruction-aligned `epi-cnt-fwd`, bounded O(K * cap) top-8 const hoist, and pinned nested-loop rewrite.
+(def xa-be-wasm-wave4uc-selftest ()
+  (let* ((a-o1 (cdr (xa-be-wasm-clr-scan-aff '((loc 34 1) (loc 34 2) (loc 34 3) (loc 33 4)) 1 0 -1 (map) (map) nil)))
+         (a-o2 (cdr (xa-be-wasm-clr-scan-aff '((loc 34 1) (loc 34 2) (loc 34 3) (loc 33 4)) 1 0 -1 (map) (map) t)))
+         (fn (car (xa-air-mod-funcs (xa-be-wasm-st-parse-verify-str
+                                      "(air-module m (func f ((b i64) (i i64)) -> (i64) (block e ((b i64) (i i64)) (ret b))))" t ""))))
+         (mc-o1 (xa-be-wasm-st-map "wo" (map)))
+         (mc-o2 (xa-be-wasm-st-map "wo" (xa-be-wasm-st-map "o2" t)))
+         (mc-os (xa-be-wasm-st-map "opt-size" t "wo" (xa-be-wasm-st-map "o2" t "compact" t)))
+         (mc-notc (xa-be-wasm-st-map "wo" (xa-be-wasm-st-map "o2" t "no-tail-call" t)))
+         (mc-rel (xa-be-wasm-st-map "wo" (xa-be-wasm-st-map "o2" t "reloc" t)))
+         (fx (xa-be-wasm-mk-fx fn nil nil nil mc-os))
+         (b (list 'var "b")) (ix (list 'var "i")) (sc (list 'imm-i 1))
+         (ax-o1 (xa-be-wasm-p3-addrx-direct b ix sc (list 'imm-i 4096) 8 fx mc-o1 nil))
+         (ax-o2-11 (xa-be-wasm-p3-addrx-direct b ix sc (list 'imm-i 11) 8 fx mc-o2 nil))
+         (ax-o2-4k (xa-be-wasm-p3-addrx-direct b ix sc (list 'imm-i 4096) 8 fx mc-o2 nil))
+         (ax-os-1 (xa-be-wasm-p3-addrx-direct b ix sc (list 'imm-i 1) 1 fx mc-os nil))
+         (ax-os-11 (xa-be-wasm-p3-addrx-direct b ix sc (list 'imm-i 11) 4 fx mc-os nil))
+         (ax-os-4095 (xa-be-wasm-p3-addrx-direct b ix sc (list 'imm-i 4095) 8 fx mc-os nil))
+         (ax-os-4096 (xa-be-wasm-p3-addrx-direct b ix sc (list 'imm-i 4096) 16 fx mc-os nil))
+         (ax-os-0 (xa-be-wasm-p3-addrx-direct b ix sc (list 'imm-i 0) 8 fx mc-os nil))
+         (ax-os-neg (xa-be-wasm-p3-addrx-direct b ix sc (list 'imm-i -4) 8 fx mc-os nil))
+         (ax-os-hi (xa-be-wasm-p3-addrx-direct b ix sc (list 'imm-i 4097) 8 fx mc-os nil))
+         (sx-o1 (xa-be-wasm-p3-spanx-direct b ix sc 11 16 (list 'imm-i 19) fx mc-o1 nil))
+         (sx-o2-11 (xa-be-wasm-p3-spanx-direct b ix sc 11 16 (list 'imm-i 19) fx mc-o2 nil))
+         (sx-os-ok (xa-be-wasm-p3-spanx-direct b ix sc 11 16 (list 'imm-i 19) fx mc-os nil))
+         (sx-os-k0 (xa-be-wasm-p3-spanx-direct b ix sc 0 16 (list 'imm-i 11) fx mc-os nil))
+         (sx-os-lt (xa-be-wasm-p3-spanx-direct b ix sc 11 16 (list 'imm-i 10) fx mc-os nil))
+         (sx-os-hi (xa-be-wasm-p3-spanx-direct b ix sc 11 16 (list 'imm-i 4097) fx mc-os nil))
+         (ec-cands (xa-be-wasm-st-map 20 t 20000 t))
+         (ec-strm '(68 16 20 15 0 0 0 0 0 2 64 16 160 156 1 15 11 6 64 16 20 15 7 0 11 16 20 15))
+         (ec-res (xa-be-wasm-p3-epi-cnt-fwd ec-strm ec-cands nil 0 (map)))
+         ;; Nested depth-20 loop hoisting: pin exact rewritten stream (outermost hoist of local 0; local 1 untouched).
+         (nl-fwd (xa-be-wasm-w4uc-nest-loop 20 '((loc 32 0) 167 26 (loc 32 1) 167 26 66 1 (loc 33 1))))
+         (nl-res (xa-be-wasm-p3-hoist-loop-inv (reverse nl-fwd) 2 '(126) nil nil nil))
+         (nl-want (xa-append-fast '((loc 32 0) 167 (loc 33 3))
+                    (xa-be-wasm-w4uc-nest-loop 20 '((loc 32 3) 26 (loc 32 1) 167 26 66 1 (loc 33 1)))))
+         ;; Bounded O(K * cap) top-8 `-O2` const hoist: pin all 8 winners (0..7) and both excluded constants (8..9).
+         (hc10 (xa-be-wasm-p3-hoist-consts (xa-be-wasm-w4uc-hc-rep 0 10 nil) 1 '(126) nil nil))
+         (hc10-want (xa-be-wasm-w4uc-hc-want 0 10 (xa-be-wasm-w4uc-hc-pro 0 8 nil))))
+    (and (fx= (map-len a-o1) 0) (not (null (get a-o2 1))) (not (null (get a-o2 2))) (not (null (get a-o2 4)))
+         (not (xa-be-wasm-w4uc-has-r64-p (xa-be-wasm-stub-specs mc-o1)))
+         (not (xa-be-wasm-w4uc-has-r64-p (xa-be-wasm-stub-specs mc-notc)))
+         (not (xa-be-wasm-w4uc-has-r64-p (xa-be-wasm-stub-specs mc-rel)))
+         (xa-be-wasm-w4uc-has-r64-p (xa-be-wasm-stub-specs mc-o2))
+         (xa-be-wasm-w4uc-has-r64-p (xa-be-wasm-stub-specs mc-os))
+         (null ax-o1) (null ax-o2-11) (equal (nth 2 ax-o2-4k) 4096)
+         (equal (nth 2 ax-os-1) 1) (equal (nth 2 ax-os-11) 11) (equal (nth 2 ax-os-4095) 4095) (equal (nth 2 ax-os-4096) 4096)
+         (null ax-os-0) (null ax-os-neg) (null ax-os-hi)
+         (null sx-o1) (null sx-o2-11) (equal (nth 2 sx-os-ok) 19) (equal (nth 2 sx-os-k0) 11)
+         (null sx-os-lt) (null sx-os-hi)
+         (null (get ec-res 20)) (equal (get ec-res 20000) 1)
+         (equal (cdr nl-res) '(126 127)) (equal (reverse (car nl-res)) nl-want)
+         (equal (cdr hc10) '(126 126 126 126 126 126 126 126 126))
+         (equal (car hc10) hc10-want))))
+
+;; Compile one AIR-L fixture function with `mc`, import remap `rm`, type index `ti`, and optional EH `try/catch`.
+(def- xa-be-wasm-airl-fx-fn (fn ti mc rm eh)
+  (let* ((fx (xa-be-wasm-mk-fx fn nil nil nil mc))
+         (r (xa-be-wasm-emit-body fn fx mc))
+         (pv (xa-be-wasm-param-vts (xa-air-fn-params fn) nil))
+         (rv (xa-be-wasm-res-vts (xa-air-fn-rets fn)))
+         (pp
+           (xa-obj-wasm-pp-body (reverse (car r))
+             (xa-list-len pv)
+             (reverse (get fx "ltypes"))
+             rv
+             (cond
+               ((xa-be-wasm-try-noeh-p mc) -1)
+               (eh 2)
+               (t 0))))
+         (b (xa-obj-wasm-pp-fix (nth 0 pp) rm (nth 3 pp) nil)))
+    (list ti (nth 2 pp)
+      (if (and eh (equal (str (xa-air-fn-name fn)) "eh_ld8_k11"))
+        (xa-append-fast '(6 126) (xa-append-fast b (reverse (xa-obj-wasm-end (xa-obj-wasm-i64-const -999 (xa-obj-wasm-catch 0 nil)))))) b))))
+
+;; Compile all AIR-L fixture functions `fs` starting at type `ti` / func `fi`, collecting types, bodies, exports, names.
+(def xa-be-wasm-airl-fx-loop (fs ti fi mc rm eh tys fns exps nms)
+  (if (null fs)
+    (list (reverse tys) (reverse fns) (reverse exps) (reverse nms))
+    (let* ((fn (car fs)) (nm (str (xa-air-fn-name fn)))
+           (pv (xa-be-wasm-param-vts (xa-air-fn-params fn) nil)) (rv (xa-be-wasm-res-vts (xa-air-fn-rets fn))))
+      (xa-be-wasm-airl-fx-loop (cdr fs) (fx+ ti 1) (fx+ fi 1) mc rm eh (cons (list pv rv) tys)
+        (cons (xa-be-wasm-airl-fx-fn fn ti mc rm eh) fns) (cons (list nm 0 fi) exps) (cons nm nms)))))
+
+;; CLI entry (`--call xa-be-wasm-airl-fixture-cli -- IN.air OUT.wasm [MODE]`) lowering AIR-L to a runnable `.wasm`.
+(def xa-be-wasm-airl-fixture-cli () (!io !fs)
+  (let* ((av (xa-obj-cli-after-dd (sys-argv))) (md (if (pairp (cddr av)) (nth 2 av) ""))
+         (eh (equal md "os-compact")) (ne (equal md "os-compact-noeh")) (os (or eh ne))
+         (fs (xa-air-mod-funcs (xa-be-wasm-st-parse-verify-str (read-file (nth 0 av)) t "")))
+         (mc (xa-be-wasm-st-map "nogc" (map) "opt-size" os "caps" (if os (xa-be-wasm-st-map "uses-try" t) nil)
+               "fns" (xa-be-wasm-st-map "rt_wasm_oob_trap" (if eh '(2) '(0)) "rt_div_zero" '(1))
+               "wo" (xa-be-wasm-st-map "o2" t "compact" os "no-eh" ne)))
+         (r (xa-be-wasm-airl-fx-loop fs 1 (if eh 3 2) mc (xa-be-wasm-st-map 0 0 1 1 2 2) eh '((nil nil))
+              (if eh '((0 nil (16 0 8 0))) nil) '(("memory" 2 0)) (if eh '("oob_throw" "host:div0" "host:trap") '("host:div0" "host:trap"))))
+         (bytes (xa-obj-wasm-emit
+                  (list (cons 'types (nth 0 r)) '(imports ("host" "trap" 0) ("host" "div0" 0)) (cons 'funcs (nth 1 r))
+                        (cons 'tags (if eh '(0) nil)) '(memory 2 2) (cons 'globals (xa-be-wasm-globals 126976 0 0 (map)))
+                        (cons 'exports (nth 2 r)) (cons 'names (nth 3 r))))))
+    (xa-obj-write-file (nth 1 av) bytes) 0))

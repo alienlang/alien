@@ -52,11 +52,9 @@
               (r (xa-be-wasm-unchecked-addrx base (car fk) sc (cdr fk) fx mc acc)))
          (list (car r) (cdr r) (xa-be-wasm-unchecked-moff (cdr fk)))))
       ((and (not (null spans)) (not (null (get spans key))))
-       (let* ((sp (get spans key)) (r (xa-be-wasm-span-addrx base idx sc (car sp) (cdr sp) fx mc acc)))
-         (list (car r) (cdr r) (+ 4096 (- (xa-air-v-op-arg1 off) (car sp))))))
+       (xa-be-wasm-p3-spanx-or base idx sc (get spans key) off fx mc acc))
       ((xa-be-wasm-inline-mem-p bi fx mc)
-       (let ((r (xa-be-wasm-addrx-inline base idx sc off nb fx mc acc)))
-         (list (car r) (cdr r) (xa-be-wasm-moff off))))
+       (xa-be-wasm-p3-addrx-or base idx sc off nb fx mc acc))
       (t
        (let ((r (xa-be-wasm-addrx-b base idx sc off nb fx mc acc)))
          (list (car r) (cdr r) (xa-be-wasm-moff off)))))))
@@ -2881,8 +2879,11 @@
                                        (ri (xa-be-wasm-ea-get32 (cadr rest) bm fx (cdr rb) (car rb))) (sh (nth 3 p)))
                                   (list (xa-obj-wasm-op 106 (if (fx= sh 0) (car ri) (xa-obj-wasm-op 116 (xa-obj-wasm-i32-const sh (car ri))))) (cdr ri) 0 k))
                                 (let* ((kmin (if (null sp) k (car sp))) (span (if (null sp) (xa-be-wasm-mem-width mty) (cdr sp)))
-                                       (r1 (xa-be-wasm-push-bidx (car rest) (cadr rest) (nth 2 rest) fx mc a0)))
-                                  (list (xa-be-wasm-chk-bias-tail kmin span fx (car r1)) (cdr r1) (- kmin 4096) (+ 4096 (- k kmin)))))))
+                                       (dr (xa-be-wasm-p3-spanx-direct (car rest) (cadr rest) (nth 2 rest) kmin span (list 'imm-i k) fx mc a0)))
+                                  (if (not (null dr))
+                                    (list (car dr) (cadr dr) 0 (nth 2 dr))
+                                    (let ((r1 (xa-be-wasm-push-bidx (car rest) (cadr rest) (nth 2 rest) fx mc a0)))
+                                      (list (xa-be-wasm-chk-bias-tail kmin span fx (car r1)) (cdr r1) (- kmin 4096) (+ 4096 (- k kmin)))))))))
                      (list (xa-obj-wasm-local-tee ti2 (car r0)) (cadr r0) (list ek (cadr p) (nth 2 p) (nth 2 r0)) (nth 3 r0)))))
              (rf (if load-p
                    (cons (xa-be-wasm-set-pre dn dsk (xa-be-wasm-mem-vt mty) fx

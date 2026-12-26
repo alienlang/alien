@@ -2193,7 +2193,7 @@
                    (let ((ei (xa-be-wasm-fn-info "__wasm_epi_ssp" mc))) (if (null ei) nil (nth 0 ei)))
                    nil)))
          (list 'ssp nat 0 0 pf ef (if (and (xa-be-wasm-o mc "o2") (null (get fx "sw-pro"))) (get fx "no-nat-lim") 0))))
-      ((and out-p (xa-be-wasm-o mc "compact"))
+      ((and out-p (or (xa-be-wasm-o mc "compact") (not (null (get mc "opt-size")))))
        (let ((rb0 (get fx "rb-alloca"))
              (pf (nth 0 (xa-be-wasm-fn-info (if ng "__wasm_pro_ng" "__wasm_pro") mc)))
              (pvi (xa-be-wasm-fn-info (if ng "__wasm_pro_v_ng" "__wasm_pro_v") mc)))
@@ -2531,26 +2531,26 @@
 ;; Record symmetric copy-affinity edge `a <-> b` in map `aff`.
 (def- xa-be-wasm-clr-add-aff (a b aff) (put (put aff a (cons b (get aff a))) b (cons a (get aff b))))
 ;; Scan forward `pp-body-rw` stream with identical `pos` steps to `xa-be-wasm-clr-scan`, returning `(pinfo . aff)`.
-(def xa-be-wasm-clr-scan-aff (xs np pos pg pinfo aff)
+(def xa-be-wasm-clr-scan-aff (xs np pos pg pinfo aff w4u-p)
   (if (null xs)
     (cons pinfo aff)
     (let ((x (car xs)))
       (cond
         ((pairp x)
          (cond
-           ((eq (car x) 'dbg) (xa-be-wasm-clr-scan-aff (cdr xs) np pos pg pinfo aff))
+           ((eq (car x) 'dbg) (xa-be-wasm-clr-scan-aff (cdr xs) np pos pg pinfo aff w4u-p))
            ((eq (car x) 'loc)
             (let* ((op (nth 1 x))
                    (v (nth 2 x))
                    (pi2 (if (fx< v np) (put pinfo v pos) pinfo))
-                   (aff2 (if (and (fx= op 33) (fx>= pg 0) (not (fx= pg v)))
+                   (aff2 (if (and (or (fx= op 33) (and w4u-p (fx= op 34))) (fx>= pg 0) (not (fx= pg v)))
                            (xa-be-wasm-clr-add-aff pg v aff) aff))
-                   (pg2 (if (fx= op 32) v -1)))
-              (xa-be-wasm-clr-scan-aff (cdr xs) np (fx+ pos 1) pg2 pi2 aff2)))
-           (t (xa-be-wasm-clr-scan-aff (cdr xs) np (fx+ pos 1) -1 pinfo aff))))
+                   (pg2 (if (or (fx= op 32) (and w4u-p (fx= op 34))) v -1)))
+              (xa-be-wasm-clr-scan-aff (cdr xs) np (fx+ pos 1) pg2 pi2 aff2 w4u-p)))
+           (t (xa-be-wasm-clr-scan-aff (cdr xs) np (fx+ pos 1) -1 pinfo aff w4u-p))))
         (t
          (let ((rest (car (xa-obj-wasm-pp-copy-imm x (cdr xs) nil))))
-           (xa-be-wasm-clr-scan-aff rest np (fx+ pos 1) -1 pinfo aff)))))))
+           (xa-be-wasm-clr-scan-aff rest np (fx+ pos 1) -1 pinfo aff w4u-p)))))))
 ;; Pre-seed initial color buckets `(end . param-idx)` for function parameters of valtype `vt`.
 (def- xa-be-wasm-clr-param-buckets (pvts idx vt pinfo loops acc)
   (if (null pvts)
