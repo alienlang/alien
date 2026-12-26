@@ -6,6 +6,10 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- `(f64 x)` on a multi-value return slot that the callee body proves to be a fixnum now converts inline at `-O1`,
+  `-Os`, and `-O2` on every target, instead of calling the generic conversion that links the string-to-number parser.
+  String, BigInt, mixed and unproven slots keep the full conversion. The AlienBrowser cold web module no longer links
+  the parser or the generic `+`, `-` and `*` helpers.
 - AArch64 ELF objects now enforce cross-module Typed Alien-S signatures with a real unreachable `JUMP26` branch in
   each calling leaf, matching Mach-O, because older LLD releases discard `R_AARCH64_NONE` and would link a mismatched
   slice. The compiler also got slightly smaller, while its multi-target checks now track the current SHA probe,

@@ -2351,12 +2351,15 @@
                   (func top ((x val)) -> (val) (attrs (effects div))
                     (block entry ((x val)) (= ((a val) (b val)) (call (sym mid) x) (attr mv-exact t)) (ret b))))"))
          (mo (if (car mp) (xa-air-opt-h-mod (cdr mp)) (cons nil nil)))
-         (mt (if (car mo) (xa-air-print-fn (nth 2 (xa-air-mod-funcs (cdr mo)))) "")))
+         (mt (if (car mo) (xa-air-print-fn (nth 2 (xa-air-mod-funcs (cdr mo)))) ""))
+         ;; The proven slot facts (slot 0 unknown, slot 1 `fix`) print and parse back unchanged.
+         (rt (if (car mo) (xa-air-parse-str (xa-air-print-mod (cdr mo))) (cons nil nil))))
     (and (fx>= (string-find z1 "(l.lt ib (i 80))" 0) 0) (fx>= (string-find z2 "(l.lt ib (i 80))" 0) 0)
          (fx>= (string-find z3 "(l.lt ib (i 80))" 0) 0) (fx>= (string-find zp "(l.lt ib (i 0))" 0) 0)
          (fx>= (string-find u1 "(l.sar x16 (i 3))" 0) 0) (fx>= (string-find b1 "(l.sar x16 (i 3))" 0) 0)
          (fx>= (string-find mt "(call (sym g)" 0) 0)
-         (fx>= (string-find mt "(attr mv-exact t)" 0) 0))))
+         (fx>= (string-find mt "(attr mv-exact (nil \"fix\"))" 0) 0)
+         (car rt) (equal (xa-air-print-fn (nth 2 (xa-air-mod-funcs (cdr rt)))) mt))))
 
 ;; Helper attaching `"mod-local"` in-memory on selected fixture functions (cannot be parsed from text).
 (def- xa-air-opt-kd-st-tag-local (fns names acc)

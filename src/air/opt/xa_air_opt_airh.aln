@@ -1965,100 +1965,71 @@
         u2 vt2 cnt2 (nth 3 cl) (fx+ next-bid 1)
         (put extra-blks-m next-bid (xa-air-mk-blk next-bid new-bn nbparams ninsts nterm battrs))))))
 
-;; Operand is provably "fix"-tagged: fixnum-fitting `imm-i`, or SSA `var` whose valtbl facts carry "fix".
-(def- xa-air-opt-h-op-proven-fix-p (opnd valtbl)
-  (let ((tag (xa-air-v-op-tag opnd)))
-    (cond
-      ((eq tag 'imm-i) (let ((v (xa-air-v-op-arg1 opnd))) (and (numberp v) (not (f64p v)) (xa-air-l-fixnum-fits v))))
-      ((eq tag 'var) (xa-air-v-has-fact-p (xa-air-v-val-facts (xa-air-v-op-arg1 opnd) valtbl) "fix"))
-      (t nil))))
-
-;; Builds a list of n booleans, all `v` (v=t seeds GFP all-true, v=nil marks unprovable exits).
+;; Prepends `n` copies of `v` to `acc`.
 (def xa-air-opt-h-mkbs (n v acc) (if (fx<= n 0) acc (xa-air-opt-h-mkbs (fx- n 1) v (cons v acc))))
 
-;; Pairwise-AND of two equal-length boolean lists.
-(def- xa-air-opt-h-and-bools (xs ys acc)
-  (cond
-    ((or (null xs) (null ys)) (reverse acc))
-    (t (xa-air-opt-h-and-bools (cdr xs) (cdr ys) (cons (and (car xs) (car ys)) acc)))))
+;; Value table `vt` with fact `fix` added to every SSA name of `ks`.
+(def- xa-air-opt-h-mv-add-fix (ks vt)
+  (if (null ks) vt
+    (let ((e (get vt (car ks))))
+      (xa-air-opt-h-mv-add-fix (cdr ks)
+        (put vt (car ks) (cons (car e) (cons (nth 1 e) (cons (cons "fix" (nth 2 e)) (cdr (cddr e))))))))))
 
-;; Per-slot fix booleans for a `ret` operand list; args shorter than nrets fill with nil.
-(def- xa-air-opt-h-ret-args-fix (args valtbl i nrets acc)
-  (if (fx>= i nrets)
-    (reverse acc)
-    (let ((a (if (fx< i (xa-list-len args)) (nth i args) nil)))
-      (xa-air-opt-h-ret-args-fix args valtbl (fx+ i 1) nrets
-        (cons (and (not (null a)) (xa-air-opt-h-op-proven-fix-p a valtbl)) acc)))))
+;; Analysis copies of the functions of `funcs` in `init`: the value table of each also carries `fix` on every block
+;; parameter that receives a proven fixnum on all its edges (every block counts as reachable, so none is skipped).
+(def- xa-air-opt-h-mv-cands (funcs init acc)
+  (if (null funcs) acc
+    (let ((fn (car funcs)))
+      (xa-air-opt-h-mv-cands (cdr funcs) init
+        (if (not (has init (xa-air-fn-name fn))) acc
+          (let* ((blks (xa-air-fn-blocks fn)) (nb (vec-len blks)))
+            (if (fx<= nb 1) (cons fn acc)
+              (let* ((vt (xa-air-fn-valtbl fn))
+                     (inc (xa-air-ipa-inc-blks blks 0 nb (map)))
+                     (bf0 (xa-air-rmv-seed-bfix blks 0 nb (xa-air-blk-params (vec-ref blks 0)) nil inc vt (map)))
+                     (bf (xa-air-rmv-bfix-loop blks nb nil inc vt bf0 8)))
+                (cons (if (fx= (map-len bf) 0) fn
+                        (xa-air-mk-fn (xa-air-fn-name fn) nil (xa-air-fn-rets fn) nil nil blks
+                          (xa-air-opt-h-mv-add-fix (map-keys bf) vt) nil nil nil))
+                      acc)))))))))
 
-;; Per-slot fix booleans for one exit (`ret` or direct `tailcall`/`tailcall.u`); nil if target unprovable.
-(def- xa-air-opt-h-ret-slot-fix (term valtbl fn-fix-map nrets)
-  (let* ((op (str (xa-air-term-op term))) (args (xa-air-term-args term)))
-    (cond
-      ((equal op "ret") (xa-air-opt-h-ret-args-fix args valtbl 0 nrets nil))
-      ((or (equal op "tailcall") (equal op "tailcall.u"))
-       (let* ((cn (if (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym))
-                    (str (xa-air-v-op-arg1 (car args))) nil))
-              (entry (if (null cn) nil (get fn-fix-map cn))))
-         (if (and (not (null entry)) (fx= (xa-list-len entry) nrets)) entry nil)))
-      (t nil))))
-
-;; Visits every block of one function AND-ing per-slot fix contributions across all exits. Internal
-;; terminators (jump/br/switch/null) contribute nothing; unknown exits (tailcall.clo etc.) force all-false.
-(def- xa-air-opt-h-fn-slot-fix-visit-blks (blocks b nb valtbl fn-fix-map nrets acc)
-  (if (fx>= b nb)
-    (if (null acc) (xa-air-opt-h-mkbs nrets nil nil) acc)
-    (let* ((blk (vec-ref blocks b))
-           (term (xa-air-blk-term blk))
-           (op (if (null term) nil (str (xa-air-term-op term)))))
-      (cond
-        ((or (null op) (equal op "jump") (equal op "br") (equal op "switch") (equal op "trap"))
-         (xa-air-opt-h-fn-slot-fix-visit-blks blocks (fx+ b 1) nb valtbl fn-fix-map nrets acc))
-        ((or (equal op "ret") (equal op "tailcall") (equal op "tailcall.u"))
-         (let* ((this (xa-air-opt-h-ret-slot-fix term valtbl fn-fix-map nrets))
-                (this2 (if (null this) (xa-air-opt-h-mkbs nrets nil nil) this))
-                (nacc (if (null acc) this2 (xa-air-opt-h-and-bools acc this2 nil))))
-           (xa-air-opt-h-fn-slot-fix-visit-blks blocks (fx+ b 1) nb valtbl fn-fix-map nrets nacc)))
-        (t (xa-air-opt-h-mkbs nrets nil nil))))))
-
-;; Seeds GFP with all-true booleans for every local fn with at least one return.
-(def- xa-air-opt-h-fn-slot-fix-init (funcs (acc !map)) -> !map
-  (if (null funcs)
-    acc
-    (let* ((fn (car funcs)) (nrets (xa-list-len (xa-air-fn-rets fn))))
-      (xa-air-opt-h-fn-slot-fix-init (cdr funcs)
-        (if (fx<= nrets 0) acc (put acc (xa-air-fn-name fn) (xa-air-opt-h-mkbs nrets t nil)))))))
-
-;; One GFP sweep: recomputes every fn's per-slot fix bool list using `prev-map` for tailcall lookups.
-(def- xa-air-opt-h-fn-slot-fix-iter (funcs (acc !map) chg prev-map)
-  (if (null funcs)
-    (cons acc chg)
-    (let* ((fn (car funcs)) (nrets (xa-list-len (xa-air-fn-rets fn))))
-      (if (fx<= nrets 0)
-        (xa-air-opt-h-fn-slot-fix-iter (cdr funcs) acc chg prev-map)
-        (let* ((bs (xa-air-opt-h-fn-slot-fix-visit-blks (xa-air-fn-blocks fn) 0
-                     (vec-len (xa-air-fn-blocks fn)) (xa-air-fn-valtbl fn) prev-map nrets nil))
-               (name (xa-air-fn-name fn))
-               (diff (not (equal (get prev-map name) bs))))
-          (xa-air-opt-h-fn-slot-fix-iter (cdr funcs) (put acc name bs) (or chg diff) prev-map))))))
-
-;; Bounded (<=8 sweeps) GFP of `fn-name -> (list bool_0 ...)`; AND across every returning exit so a slot's
-;; bool goes from t to nil as soon as any ret returns a non-proven-fix value or any tailcall targets a
-;; function whose matching slot is not proven fix.
-(def- xa-air-opt-h-fn-slot-fix-fp (funcs prev iter maxi)
-  (if (fx>= iter maxi) (map)
-    (let ((r (xa-air-opt-h-fn-slot-fix-iter funcs (map) nil prev)))
-      (if (not (cdr r)) (car r) (xa-air-opt-h-fn-slot-fix-fp funcs (car r) (fx+ iter 1) maxi)))))
-
-;; Public builder: returns the converged fn-slot-fix-map keyed by local fn name.
+;; Proven per-slot return facts `fn-name -> (fact-or-nil ...)` of the multi-value functions of `funcs`, a bounded
+;; greatest fixpoint over every returning exit. Functions without a proven slot are absent.
 (def xa-air-opt-h-fn-slot-fix-build (funcs)
-  (xa-air-opt-h-fn-slot-fix-fp funcs (xa-air-opt-h-fn-slot-fix-init funcs (map)) 0 8))
+  (let ((init (xa-air-opt-h-mv-init funcs (map))))
+    (if (fx= (map-len init) 0) init (xa-air-opt-h-mv-fp (xa-air-opt-h-mv-cands funcs init nil) init 0))))
 
-;; Translates per-slot fix booleans into a list of facts lists; only `val`-typed slots get `("fix")` when proven.
+;; Records the proven slot facts `mv-m` holds for each direct multi-value callee as the `mv-exact` value of its calls in
+;; `insts[i..n)` (H2L reads the `fix` slots, xa-air-h2l-mv-kinds). Returns `insts` itself when no callee is in `mv-m`.
+(def- xa-air-opt-h-mv-mark-insts ((insts vec) (i i64) (n i64) mv-m)
+  (if (fx>= i n) insts
+    (let* ((ins (vec-ref insts i)) (dsts (xa-air-inst-dsts ins)) (args (xa-air-inst-args ins)) (at (xa-air-inst-attrs ins))
+           (fs (if (and (pairp dsts) (pairp (cdr dsts)) (pairp args) (equal (str (xa-air-inst-op ins)) "call")
+                        (eq (xa-air-v-op-tag (car args)) 'imm-sym) (not (xa-air-v-has-attr-p at "ret-guard")))
+                 (get mv-m (str (xa-air-v-op-arg1 (car args)))) nil)))
+      (xa-air-opt-h-mv-mark-insts
+        (if (null fs) insts
+          (vec-set insts i
+            (xa-air-mk-inst dsts "call" args (xa-air-inst-facts ins) (xa-air-inst-src ins)
+              (if (and (xa-air-v-has-attr-p at "mv-exact") (fx= (xa-list-len fs) (xa-list-len dsts)))
+                (cons (list "mv-exact" fs) (xa-air-h2l-drop-attr at "mv-exact")) at))))
+        (fx+ i 1) n mv-m))))
+;; Marks the multi-value calls of `blocks[b..nb)` (xa-air-opt-h-mv-mark-insts), returning `blocks` itself without one.
+(def- xa-air-opt-h-mv-mark-blks ((blocks vec) (b i64) (nb i64) mv-m)
+  (if (fx>= b nb) blocks
+    (let* ((blk (vec-ref blocks b)) (iv (xa-air-blk-insts blk)) (niv (xa-air-opt-h-mv-mark-insts iv 0 (vec-len iv) mv-m)))
+      (xa-air-opt-h-mv-mark-blks
+        (if (eq niv iv) blocks
+          (vec-set blocks b (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk) niv
+                              (xa-air-blk-term blk) (xa-air-blk-attrs blk))))
+        (fx+ b 1) nb mv-m))))
+
+;; Translates per-slot facts into a list of facts lists; only `val`-typed slots get `("fix")` when proven.
 (def- xa-air-opt-h-inline-mv-slot-facts (fix-bs dsts acc)
   (if (null dsts) (reverse acc)
     (xa-air-opt-h-inline-mv-slot-facts
       (if (pairp fix-bs) (cdr fix-bs) nil) (cdr dsts)
-      (cons (if (and (pairp fix-bs) (car fix-bs) (equal (str (xa-air-v-param-type (car dsts))) "val"))
+      (cons (if (and (pairp fix-bs) (equal (car fix-bs) "fix") (equal (str (xa-air-v-param-type (car dsts))) "val"))
               (list "fix") nil)
             acc))))
 
