@@ -10,6 +10,8 @@
 ;;;   3. Alien-built X.509 v3 Ed25519/P-256 chains verified cleanly by openssl verify.
 ;;;   4. Embedded copies of the two public Trustwave Global ECC roots, whose KeyUsage BIT STRING keeps untrimmed
 ;;;      trailing zero bits (03 03 07 06 00), parsed and verified without host files or OpenSSL, then against OpenSSL.
+;;;   5. A private CA made with openssl x509 -req -signkey and no extension file, refused as an issuer by both sides, and the
+;;;      same CA recreated with basicConstraints=critical,CA:TRUE, accepted by both.
 ;;; Prints [SKIP] cleanly if openssl is absent (after check 4's OpenSSL-free half has run).
 
 (import result :as r)
@@ -546,6 +548,55 @@
                        ((r/Err e) (cons e f5))))
                     ((r/Err e) (cons e f5))))))))))))))
 
+;; Shell script for private CAs as people make them: "old" with openssl x509 -req -signkey and no extension file, and "new"
+;; recreated from the same key and name with basicConstraints=critical,CA:TRUE. One leaf, signed by old, serves both.
+(def- gen-private-ca-script ((ossl str) (td str)) -> str
+  (cat "set -e; cd \"" td "\"; O=\"" ossl "\"; "
+    "$O genpkey -algorithm EC -pkeyopt ec_paramgen_curve:prime256v1 -out pca.key 2>/dev/null; "
+    "$O req -new -key pca.key -subj '/CN=Private CA' -out pca.csr; "
+    "$O x509 -req -in pca.csr -signkey pca.key -days 365 -out pca_old.pem 2>/dev/null; "
+    "$O req -x509 -new -key pca.key -subj '/CN=Private CA' -days 365 -addext basicConstraints=critical,CA:TRUE "
+    "-addext keyUsage=critical,keyCertSign,cRLSign -out pca_new.pem; "
+    "printf 'subjectAltName=DNS:svc.example\\n' > pca.ext; $O req -new -key pca.key -subj /CN=svc.example -out pca_leaf.csr; "
+    "$O x509 -req -in pca_leaf.csr -CA pca_old.pem -CAkey pca.key -set_serial 7 -days 300 -extfile pca.ext -out pca_leaf.pem 2>/dev/null; "
+    "for r in old new; do for c in leaf $r; do "
+    "if $O verify -no-CApath -no-CAstore -CAfile pca_$r.pem pca_$c.pem >/dev/null 2>&1; then echo \"$r=OK\"; else echo \"$r=FAIL\"; fi; "
+    "done; done; date +%s"))
+
+;; Load one certificate written by gen-private-ca-script, raising when it does not parse.
+(def- load-private-ca ((td str) (name str)) -> xext/X509Cert !fs-ro
+  (match (load-cert (sh/path-join td (cat "pca_" name ".pem"))) ((r/Ok c) c) ((r/Err e) (error e))))
+
+;; Run Section 2b: a private CA made without extensions cannot issue but still verifies as itself, and the CA recreated from
+;; the same key works for the certificates the old one signed. Every verdict must also equal OpenSSL's.
+(def- test-private-ca-recreate ((ossl str) (td str) (fails (list str))) -> (list str) (!io !fs !exec)
+  (match (run-ok (list "/bin/sh" "-c" (gen-private-ca-script ossl td)))
+    ((r/Err e) (cons (cat "private CA gen failed: " e) fails))
+    ((r/Ok out)
+     (let* ((lines (s/split-lines (s/trim out)))
+            (now0 (s/parse-uint (nth 4 lines)))
+            (opts (x509/x509-verify-opts (if (null now0) 1796550000 now0)))
+            (old (load-private-ca td "old"))
+            (new (load-private-ca td "new"))
+            (leaf (load-private-ca td "leaf"))
+            (verdict (lambda ((c xext/X509Cert) (rt xext/X509Cert)) -> str
+                       (match (x509/x509-verify-chain c nil (list rt) opts) ((r/Ok _) "OK") ((r/Err e) e))))
+            (pf (lambda ((v str)) -> str (if (equal v "OK") "OK" "FAIL")))
+            (old-issues (funcall verdict leaf old))
+            ;; Older OpenSSL releases write this CA as v1, which may issue.
+            (old-want (if (fx= (xext/x509cert-version old) 1)
+                        "OK"
+                        "x509: root certificate is not a CA; recreate it with basicConstraints=critical,CA:TRUE")))
+       (print (cat "  [OK] private CA without extensions (v" (str (xext/x509cert-version old)) ") and recreated: old issues=" (funcall pf old-issues)
+                   " new issues=" (funcall pf (funcall verdict leaf new))))
+       (->> fails
+         (chk (equal old-issues old-want) (cat "private CA without extensions issuing: " old-issues))
+         (chk (equal (cat "old=" (funcall pf old-issues)) (nth 0 lines)) "private CA without extensions issuing: OpenSSL disagrees")
+         (chk (equal (cat "old=" (funcall pf (funcall verdict old old))) (nth 1 lines)) "private CA without extensions as itself: OpenSSL disagrees")
+         (chk (equal (funcall verdict old old) "OK") "private CA without extensions must verify as itself")
+         (chk (equal (funcall verdict leaf new) "OK") (cat "recreated private CA issuing: " (funcall verdict leaf new)))
+         (chk (equal (nth 2 lines) "new=OK") "recreated private CA issuing: OpenSSL disagrees"))))))
+
 ;; Run Section 3: build Alien X.509 v3 3-level chain (Ed25519 Root -> P-256 Inter -> Ed25519 Leaf) and verify with OpenSSL.
 (def- test-alien-to-openssl ((ossl str) (td str) (fails (list str))) -> (list str) (!io !fs !exec)
   (let* ((ed1-s "0123456789abcdef0123456789abcdef")
@@ -614,7 +665,7 @@
                  (ca-res (test-ca-bundle-oracle ossl td f0))
                  (ca-n (car ca-res))
                  (f1 (cdr ca-res))
-                 (f2 (test-alien-to-openssl ossl td (test-openssl-chains ossl td f1)))
+                 (f2 (test-alien-to-openssl ossl td (test-private-ca-recreate ossl td (test-openssl-chains ossl td f1))))
                  (_rm (sh/rm-rf td)))
             (if (null f2)
               (progn

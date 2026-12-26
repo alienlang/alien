@@ -1,0 +1,105 @@
+;;; lib/pki_mods/x509_name.aln -- Distinguished-name comparison with OpenSSL's X509_NAME_cmp semantics
+;;;
+;;; Compiles with `--caps none --strict-types`. Chain building compares names byte for byte. This looser comparison decides
+;;; only whether a version 1 root names itself, where the two names may differ in string type, letter case or spacing.
+
+(module x509_name
+  (import x509_ext :as xext)
+  (export x509-names-match?)
+
+  ;; Offset of the first content byte and of the end of the definite-length TLV at s[p..end), or (-1 . -1) when malformed.
+  (def- tlv-span ((s str) (p i64) (end i64)) -> (pair i64 i64)
+    (if (fx> (fx+ p 2) end)
+      (cons -1 -1)
+      (let* ((b (byte s (fx+ p 1)))
+             (k (if (fx< b 128) 0 (fx- b 128)))
+             (vs (fx+ (fx+ p 2) k)))
+        (if (or (fx= b 128) (fx> k 3) (fx> vs end))
+          (cons -1 -1)
+          (let ((ve (fx+ vs (if (fx= k 0) b (be-int s (fx+ p 2) vs 0)))))
+            (if (fx> ve end) (cons -1 -1) (cons vs ve)))))))
+
+  ;; Big-endian value of at most three bytes s[i..end).
+  (def- be-int ((s str) (i i64) (end i64) (acc i64)) -> i64
+    (if (fx>= i end) acc (be-int s (fx+ i 1) end (fxor (fxshl acc 8) (byte s i)))))
+
+  ;; True for the ASCII whitespace bytes that a comparison trims and collapses.
+  (def- space? ((c i64)) -> bool (or (fx= c 32) (and (fx>= c 9) (fx<= c 13))))
+
+  ;; Append the UTF-8 form of a Latin-1 byte when latin?, else the byte itself with ASCII letters in lower case.
+  (def- push-folded ((sb !strbuf) (c i64) (latin? bool)) -> !strbuf
+    (cond
+      ((and latin? (fx>= c 128))
+       (strbuf-push-byte! (strbuf-push-byte! sb (fxor 192 (fxshr c 6))) (fxor 128 (fxand c 63))))
+      ((and (fx>= c 65) (fx<= c 90)) (strbuf-push-byte! sb (fx+ c 32)))
+      (t (strbuf-push-byte! sb c))))
+
+  ;; Fold s[i..): drop outer whitespace, turn each inner run into one space, and lower-case ASCII. pending marks a run seen
+  ;; after some output.
+  (def- fold-loop ((s str) (i i64) (latin? bool) (any? bool) (pending bool) (sb !strbuf)) -> str
+    (if (fx>= i (len s))
+      (strbuf-to-str sb)
+      (let ((c (byte s i)))
+        (if (space? c)
+          (fold-loop s (fx+ i 1) latin? any? any? sb)
+          (let (((sb1 !strbuf) (if pending (strbuf-push-byte! sb 32) sb)))
+            (fold-loop s (fx+ i 1) latin? t nil (push-folded sb1 c latin?)))))))
+
+  ;; Comparison key of one attribute from its type OID bytes, value tag and decoded text. NumericString is not folded.
+  (def- attr-key ((oid str) (tag i64) (text str)) -> str
+    (let ((folded? (case tag ((12 19 20 22 26 28 30) t) (else nil))))
+      (cat (str (len oid)) ":" oid (if folded? "=" (cat "#" (str tag) "="))
+        (if folded? (fold-loop text 0 (case tag ((19 20 22 26) t) (else nil)) nil nil (strbuf-new (len text))) text))))
+
+  ;; Keys of one name: a list with one list of attribute keys per RDN, or nil when raw DER and decoded attributes disagree.
+  ;; rdn-end is the end of the current RDN and cur its keys so far.
+  (def- name-keys ((s str) (p i64) (end i64) (rdn-end i64) (attrs (list xext/RdnAttr)) (cur (list str))
+                   (acc (list (list str)))) -> (list (list str))
+    (cond
+      ((and (fx= p rdn-end) (fx= p end)) (if (null attrs) (reverse (if (null cur) acc (cons cur acc))) nil))
+      ((fx= p rdn-end)
+       (let ((rdn (tlv-span s p end)))
+         (if (or (fx< (car rdn) 0) (fx= (car rdn) (cdr rdn)))
+           nil
+           (name-keys s (car rdn) end (cdr rdn) attrs nil (if (null cur) acc (cons cur acc))))))
+      ((null attrs) nil)
+      (t
+       (let* ((atv (tlv-span s p rdn-end))
+              (oid (if (fx< (car atv) 0) atv (tlv-span s (car atv) (cdr atv)))))
+         (if (or (fx< (car oid) 0) (fx>= (cdr oid) (cdr atv)))
+           nil
+           (name-keys s (cdr atv) end rdn-end (cdr attrs)
+             (cons (attr-key (sub s (car oid) (cdr oid)) (byte s (cdr oid)) (xext/rdnattr-value (car attrs))) cur)
+             acc))))))
+
+  ;; Keys of name, or nil when it is empty or malformed.
+  (def- keys-of ((name xext/X509Name)) -> (list (list str))
+    (let* ((s (xext/x509name-raw-der name)) (seq (tlv-span s 0 (len s))))
+      (if (fx< (car seq) 0) nil (name-keys s (car seq) (cdr seq) (car seq) (xext/x509name-attrs name) nil nil))))
+
+  ;; xs without its first element equal to x, or nil in the car of the pair when there is none.
+  (def- remove-one ((x str) (xs (list str)) (seen (list str))) -> (pair bool (list str))
+    (cond
+      ((null xs) (cons nil nil))
+      ((equal x (car xs)) (cons t (append seen (cdr xs))))
+      (t (remove-one x (cdr xs) (cons (car xs) seen)))))
+
+  ;; True iff a and b hold the same keys in any order.
+  (def- same-set? ((a (list str)) (b (list str))) -> bool
+    (if (null a)
+      (null b)
+      (let ((r (remove-one (car a) b nil)))
+        (if (car r) (same-set? (cdr a) (cdr r)) nil))))
+
+  ;; True iff two key lists have the same RDNs in the same order.
+  (def- same-rdns? ((a (list (list str))) (b (list (list str)))) -> bool
+    (cond
+      ((or (null a) (null b)) (and (null a) (null b)))
+      ((same-set? (car a) (car b)) (same-rdns? (cdr a) (cdr b)))
+      (t nil)))
+
+  ;; True iff two names are the same to OpenSSL: equal DER, or equal attributes after folding.
+  (def x509-names-match? ((a xext/X509Name) (b xext/X509Name)) -> bool
+    (or (equal (xext/x509name-raw-der a) (xext/x509name-raw-der b))
+        (let ((ka (keys-of a)))
+          (and (not (null ka)) (same-rdns? ka (keys-of b)))))))

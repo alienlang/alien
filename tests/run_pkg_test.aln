@@ -5672,7 +5672,7 @@
 ;; and live CA/OpenSSL/SSH oracle.
 (def run-x509 ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec)
   (->> tally
-    (run-pdf-compiles repo-dir alien tmp-dir (list "pem" "x509_crypto" "x509_ext" "x509_verify" "x509" "x509_pqc"))
+    (run-pdf-compiles repo-dir alien tmp-dir (list "pem" "x509_crypto" "x509_ext" "x509_name" "x509_verify" "x509" "x509_pqc"))
     (run-modes repo-dir alien "pqc_x509 ML-DSA X.509 vs OpenSSL --strict-types"
       "tests/crypto/pqc/pqc_x509_ssh_test.aln" (list "--strict-types") "PQC_X509_SSH_OK" (all-modes))
     (run-modes repo-dir alien "x509 --strict-types --caps none" "tests/x509_test.aln"

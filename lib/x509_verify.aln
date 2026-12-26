@@ -12,6 +12,7 @@
   (import x509_crypto :as xcrypto)
   (import x509_ext :as xext)
   (import x509_pqc :as pqc)
+  (import x509_name :as xname)
   (export VerifyOpts make-verifyopts
           verifyopts-now-unix verifyopts-hostname verifyopts-required-eku
           verifyopts-strict-san-only verifyopts-max-chain-depth verifyopts-min-rsa-bits
@@ -247,7 +248,35 @@
             ((r/Err e) (r/Err e))
             ((r/Ok _) (check-nc-chain nc (cdr certs) nil)))))))
 
-  ;; Check CA constraints on an intermediate or trusted root anchor (is-root? allows v1 roots without BasicConstraints).
+  ;; True iff signature algorithm OID oid belongs to the key type of pub, so that a certificate signed with it could be
+  ;; self-signed. The lists include hashes that Alien never verifies, because old v1 roots use them.
+  (def- sig-oid-fits-key? ((oid str) (pub xext/X509PublicKey)) -> bool
+    (match pub
+      ((xext/PkRsa _n _e _bits)
+       (or (equal oid "1.2.840.113549.1.1.10")
+           (member oid '("1.2.840.113549.1.1.2" "1.2.840.113549.1.1.3" "1.2.840.113549.1.1.4" "1.2.840.113549.1.1.5"
+                         "1.2.840.113549.1.1.11" "1.2.840.113549.1.1.12" "1.2.840.113549.1.1.13" "1.2.840.113549.1.1.14"
+                         "2.16.840.1.101.3.4.3.13" "2.16.840.1.101.3.4.3.14" "2.16.840.1.101.3.4.3.15" "2.16.840.1.101.3.4.3.16"
+                         "1.3.36.3.3.1.2" "1.3.14.3.2.3" "1.3.14.3.2.15" "1.3.14.3.2.29"))))
+      ((xext/PkRsaPss _n _e _bits _pp) (equal oid "1.2.840.113549.1.1.10"))
+      ((xext/PkEcdsa _oid _curve _pt)
+       (member oid '("1.2.840.10045.4.1" "1.2.840.10045.4.3.1" "1.2.840.10045.4.3.2" "1.2.840.10045.4.3.3" "1.2.840.10045.4.3.4"
+                     "2.16.840.1.101.3.4.3.9" "2.16.840.1.101.3.4.3.10" "2.16.840.1.101.3.4.3.11" "2.16.840.1.101.3.4.3.12")))
+      ((xext/PkEd25519 _k) (equal oid "1.3.101.112"))
+      ((xext/PkMldsa lvl _k) (fx= (pqc/mldsa-oid->level oid) lvl))
+      ((xext/PkUnknown _oid _raw) nil)))
+
+  ;; Whether a trusted root without BasicConstraints may issue, following OpenSSL: a v1 certificate may when it names itself
+  ;; and its signature algorithm fits its own key. Otherwise KeyUsage must be present, and check-ca-constraints then requires
+  ;; keyCertSign in it.
+  (def- root-without-bc-may-issue? ((ca xext/X509Cert)) -> bool
+    (or (xext/x509extensions-has-key-usage? (xext/x509cert-extensions ca))
+        (and (fx= (xext/x509cert-version ca) 1)
+             (xname/x509-names-match? (xext/x509cert-issuer ca) (xext/x509cert-subject ca))
+             (sig-oid-fits-key? (xext/sigalg-oid (xext/x509cert-sig-alg ca)) (xext/x509cert-spki ca)))))
+
+  ;; Check CA constraints on an intermediate or trusted root anchor. Intermediates need BasicConstraints.cA = true; a root
+  ;; may instead qualify through root-without-bc-may-issue?. A pinned leaf checked as itself never reaches this function.
   (def- check-ca-constraints ((ca xext/X509Cert) (chain-rev (list xext/X509Cert)) (inter-count i64)
                               (opts VerifyOpts) (is-root? bool)) -> (r/Result bool str)
     (let* ((role (if is-root? "root" "intermediate"))
@@ -264,6 +293,8 @@
                (r/Err "x509: intermediate certificate is not a CA (BasicConstraints.cA != true)"))
               ((and is-root? (xext/basicconstraints-present? bc) (not (xext/basicconstraints-ca? bc)))
                (r/Err "x509: root certificate has BasicConstraints.cA = false"))
+              ((and is-root? (not (xext/basicconstraints-present? bc)) (not (root-without-bc-may-issue? ca)))
+               (r/Err "x509: root certificate is not a CA; recreate it with basicConstraints=critical,CA:TRUE"))
               ((and (xext/basicconstraints-present? bc) (xext/basicconstraints-has-path-len? bc)
                     (fx> inter-count (xext/basicconstraints-path-len bc)))
                (r/Err (cat "x509: " role " pathLenConstraint exceeded")))
