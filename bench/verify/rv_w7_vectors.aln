@@ -612,13 +612,123 @@
                              (str (nth 2 args)) " " (emit-tok (nth 3 args)) " " (cdr sh) " = " (emit-bool exp)))))))
       (t nil)))
 
-  ;; Render one `(vec n kind args expected)` form to `theorem vec_<n> : <eq> := by decide`.
+  ;; ---- Field types, checked in full before any text is emitted ----
+
+  ;; Types shared by several kinds, by name; nil for a primitive type.
+  (def- named-type (ty)
+    (case ty
+      (etag '(tup bool str))
+      (opt-etag '(or (is none) (tup (is some) etag)))
+      (iflist '(or enum (tup (is tags) (list etag))))
+      (cond-state '(or enum (tup (is present) opt-etag)))
+      (cond-obs '(or enum (tup (is row) nat opt-etag)))
+      (table-ident '(or enum (tup (is caller-pk) nat)))
+      (write-pin '(or enum (tup (is row-version) nat) (tup (is row-tag) str)))
+      (write-plan '(or (tup (is reject) nat) (tup (is write) write-pin)))
+      (col '(tup str enum bool bool))
+      (model '(tup str (list col)))
+      (schema '(tup str (list str) (list str)))
+      (shape '(or enum (tup (is json-object) str) (tup (is json-array) str)))
+      (t nil)))
+
+  ;; `(kind args-type expected-type)` of every vector kind. An `enum` is any symbol; its emitter rejects unknown ones.
+  (def- vec-types () -> (list any)
+    '((w1-eligible (tup enum nat nat bool bool bool bool bool bool bool bool enum bool bool bool bool nat) bool)
+      (w1-prefix-match (tup str str) bool)
+      (w1-vary-merge (tup (list str) (list str)) (list str))
+      (w1-ae-negotiate (tup (list (tup enum nat)) (or (is none) (tup (is some) nat)) (list enum) bool) enum)
+      (w1-head-select (tup enum bool enum bool iflist iflist bool bool enum bool) (tup nat bool bool))
+      (w1-req-decode (tup (list (list str)) nat nat) nat)
+      (w2-gcra (tup int int int int int) int)
+      (w2-idle-eq (tup int int int int int) bool)
+      (w2-reclaim-other-tenant (tup int) (tup bool nat))
+      (w2-spray-live (tup int) (or (is none) (tup (is some) int)))
+      (w2-shard-dom (tup int int int int) bool)
+      (w2-shard-caps (tup nat nat nat) (tup nat nat))
+      (w2-rate-key-distinct (tup str str str str str str) bool)
+      (w2-empty-peer (tup enum bool str bool) enum)
+      (w3-s3fifo-round1 (tup) (tup nat nat nat))
+      (w3-small-shard-ghost (tup nat nat) nat)
+      (w3-cache-evict-bounds (tup nat nat) (tup nat nat))
+      (w3-ghost-too-big (tup nat nat) nat)
+      (w3-cache-busy-trace (tup) bool)
+      (w3-cache-ghost-trim (tup) bool)
+      (w3-cache-put-get (tup nat nat int int) nat)
+      (w3-cache-purge-get (tup bool) nat)
+      (w3-key-roundtrip (tup str str str) bool)
+      (w3-key-distinct (tup str str str str str str) bool)
+      (w3-key-decode-bad (tup str) bool)
+      (w3-cond-eval (tup enum iflist iflist cond-state) enum)
+      (w3-write-plan (tup table-ident iflist iflist cond-obs) write-plan)
+      (w3-write-err-status (tup enum) nat)
+      (w4-secret-excluded (tup (list col) str) bool)
+      (w4-audit-extra (tup (list model) (list schema)) bool)
+      (w4-resp-ref-audit (tup (list model) (list schema) (list str)) bool)
+      (w4-schema-names-ok (tup (list model) (list schema)) bool)
+      (w4-patch-put-op-ids (tup str) (tup str str))
+      (w4-auth-view (tup bool (list str) str enum enum) (or (is none) (tup (is some) enum)))
+      (w4-shape-media-ok (tup bool enum nat str shape) bool)))
+
+  ;; Row of kind in rows, or nil.
+  (def- type-row (kind rows)
+    (cond ((null rows) nil) ((eq (car (car rows)) kind) (car rows)) (t (type-row kind (cdr rows)))))
+
+  ;; True iff x is an exact integer.
+  (def- int-p (x) -> bool (and (numberp x) (not (f64p x))))
+
+  ;; True iff x has type ty. A `tup` or `list` with a dotted tail never matches.
+  (def- typed-p (x ty) -> bool
+    (if (pairp ty)
+      (case (car ty)
+        (is (eq x (cadr ty)))
+        (or (any-typed-p x (cdr ty)))
+        (list (all-typed-p x (cadr ty)))
+        (tup (each-typed-p x (cdr ty)))
+        (t nil))
+      (case ty
+        (any t)
+        (nat (and (int-p x) (>= x 0)))
+        (int (int-p x))
+        (str (stringp x))
+        (bool (or (null x) (eq x t)))
+        (enum (and (symbolp x) (not (null x))))
+        (t (let ((named (named-type ty))) (and (not (null named)) (typed-p x named)))))))
+
+  ;; True iff x has one of the types tys.
+  (def- any-typed-p (x tys) -> bool
+    (cond ((null tys) nil) ((typed-p x (car tys)) t) (t (any-typed-p x (cdr tys)))))
+
+  ;; True iff xs is a proper list whose items all have type ty.
+  (def- all-typed-p (xs ty) -> bool
+    (cond ((null xs) t) ((not (pairp xs)) nil) ((typed-p (car xs) ty) (all-typed-p (cdr xs) ty)) (t nil)))
+
+  ;; True iff xs is a proper list with exactly one item of each type in tys, in order.
+  (def- each-typed-p (xs tys) -> bool
+    (cond
+      ((null tys) (null xs))
+      ((not (pairp xs)) nil)
+      ((typed-p (car xs) (car tys)) (each-typed-p (cdr xs) (cdr tys)))
+      (t nil)))
+
+  ;; True iff form is `(vec n kind args expected)`, optionally with a final `kernel`.
+  (def- vec-form-p (form) -> bool
+    (typed-p form '(or (tup (is vec) nat enum any any) (tup (is vec) nat enum any any (is kernel)))))
+
+  ;; Proof of one vector. `kernel` marks byte lists too long for the elaborator to evaluate at the default `maxRecDepth`,
+  ;; so only the Lean kernel evaluates them. It needs no extra axiom.
+  (def- vec-proof (form) -> str
+    (if (fx= (length form) 6) "by decide +kernel" "by decide"))
+
+  ;; Render one `(vec n kind args expected [kernel])` form to `theorem vec_<n> : <eq> := <vec-proof>`.
   (def- render-one-vec (form expected-idx)
     (cond
-      ((not (and (pairp form) (fx= (length form) 5) (eq (nth 0 form) 'vec)))
-       (cons 'err "expected (vec <n> <kind> <args> <expected>)"))
-      ((not (and (numberp (nth 1 form)) (fx= (nth 1 form) expected-idx)))
+      ((not (vec-form-p form))
+       (cons 'err "expected (vec <n> <kind> <args> <expected> [kernel])"))
+      ((not (equal (nth 1 form) expected-idx))
        (cons 'err (cat "expected sequential vector id " (str expected-idx))))
+      ((null (type-row (nth 2 form) (vec-types))) (cons 'err (cat "unknown W7 vector kind at vec_" (str expected-idx))))
+      ((not (each-typed-p (list (nth 3 form) (nth 4 form)) (cdr (type-row (nth 2 form) (vec-types)))))
+       (cons 'err (cat "vec_" (str expected-idx) ": a field of " (str (nth 2 form)) " is missing, extra or of the wrong type")))
       (t
        (let* ((n (nth 1 form))
               (kind (nth 2 form))
@@ -631,16 +741,19 @@
          (cond
            ((null r4) (cons 'err (cat "unknown W7 vector kind at vec_" (str n))))
            ((not (eq (car r4) 'ok)) (cons 'err (cat "vec_" (str n) ": " (cdr r4))))
-           (t (cons 'ok (cat "theorem vec_" (str n) " : " (cdr r4) " := by decide"))))))))
+           (t (cons 'ok (cat "theorem vec_" (str n) " : " (cdr r4) " := " (vec-proof form)))))))))
 
   ;; Render all vector forms in sequence into lines, checking sequential 1..N ids.
   (def- render-vecs-loop (forms idx acc)
-    (if (null forms)
-      (cons 'ok (cons (fx- idx 1) (if (null acc) "" (cat (string-join (reverse acc) "\n") "\n"))))
-      (let ((r (render-one-vec (car forms) idx)))
-        (if (eq (car r) 'ok)
-          (render-vecs-loop (cdr forms) (fx+ idx 1) (cons (cdr r) acc))
-          r))))
+    (cond
+      ((null forms)
+       (cons 'ok (cons (fx- idx 1) (if (null acc) "" (cat (string-join (reverse acc) "\n") "\n")))))
+      ((not (pairp forms)) (cons 'err "w7-vectors must be a proper list"))
+      (t
+       (let ((r (render-one-vec (car forms) idx)))
+         (if (eq (car r) 'ok)
+           (render-vecs-loop (cdr forms) (fx+ idx 1) (cons (cdr r) acc))
+           r)))))
 
   ;; Parse `w7_vectors.sexp` text and render the exact Lean vector region bytes.
   ;; Returns ('ok . (count . body-str)) or ('err . msg).
