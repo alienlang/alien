@@ -826,8 +826,6 @@
       (if (and (fx= nf (fx+ nh nc)) (pairp final-ord) (fx= (car final-ord) 0) (xa-pgo-idset-bijection-p final-ord oset (map) 0) (equal (xa-pgo-drop-n final-ord (fx- nf nc)) cold-ord)) (cons 'pgo-lo (cons final-ord (cdr lo))) nil))))
 ;; Extract `final-ord` from tagged `'pgo-lo` bundle or return stock `ord-in` unchanged.
 (def xa-pgo-x64-ord (ord-in) (if (and (pairp ord-in) (eq (car ord-in) 'pgo-lo)) (car (cdr ord-in)) ord-in))
-;; Unpack pre-rotated `(final-ord . align-m)` from `'pgo-lo` or invoke stock `xa-air-opt-loop-layout`.
-(def- xa-pgo-x64-layout (ord-in blks bmap) (if (and (pairp ord-in) (eq (car ord-in) 'pgo-lo)) (cdr ord-in) (xa-air-opt-loop-layout ord-in blks bmap nil nil)))
 ;; Wasm32 user-only 3-tier shake classifier (`rt_` excluded; caller enforces user index range `[r0, r1)`).
 (def xa-pgo-wasm-fn-tier (pgo nm)
   (if (or (not (xa-pgo-replay-p pgo)) (xa-pgo-rt-fn-p nil nm)) 1 (let ((bk (or (get (at pgo 1) nm) -1))) (cond ((and (fx>= bk 0) (xa-pgo-hot-fn-p pgo bk)) 0) ((and (fx= bk 0) (xa-pgo-cold-fn-p pgo 0)) 2) (t 1)))))

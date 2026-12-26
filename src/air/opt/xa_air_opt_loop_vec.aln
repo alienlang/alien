@@ -26,7 +26,7 @@
 ;;; legalizes into an unconditional baseline ARMv8.0 2x128-bit NEON loop with paired `ldp`/`stp q`
 ;;; (xa-be-a64-neon-w256-fn) and wasm32 strips back to the 128-bit loop.
 ;;; Loops no family here covers (source-unrolled two-latch loops, offset-indexed or deeper single-latch maps) go to
-;;; the hot-path trace / SLP family of xa_air_opt_loop_slp.aln (xa-air-opt-lv-u-try, xa-air-opt-lv-s-try).
+;;; the hot-path trace / SLP family of xa_air_opt_loop_slp.aln (xa-air-opt-lv-u-try-on, xa-air-opt-lv-s-try).
 ;;; Every vectorized main loop jumps to the untouched original scalar loop as its remainder epilogue so every trip
 ;;; count produces bit-identical results, and every rewrite is gated by `xa-air-opt-loop-fn-ok-p`.
 

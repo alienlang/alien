@@ -2590,10 +2590,6 @@
 (def xa-be-wasm-rt-data-tbl (bclo-refs bclo-tbl)
   (xa-append-fast (xa-air-m4b-rt-data-opts-tbl-live bclo-refs nil bclo-tbl t (map)) (xa-air-m4b-rt-data-pal)))
 
-;; Runtime `.data` forms of a wasm32 module: the portable M4b runtime data plus the PAL-only globals (perm slab head,
-;; library lifecycle state) that relocatable builds keep out of the static zero-libc table.
-(def- xa-be-wasm-rt-data (bclo-refs) (xa-be-wasm-rt-data-tbl bclo-refs nil))
-
 ;; WASI preview1 function imports (module field params results) of a wasm32-wasi module, none for wasm32-web.
 (def- xa-be-wasm-wasi-imports (wasi otel-p)
   (if (not wasi) nil

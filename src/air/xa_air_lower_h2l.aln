@@ -161,11 +161,11 @@
          (let ((a0 (car args)) (a1 (nth 1 args)))
            (cond
              ((equal op "l.shl")
-              (and (eq (xa-air-v-op-tag a1) 'imm-i) (xa-air-l-fixnum-fits (xa-air-v-op-arg1 a1))
+              (and (pairp a1) (eq (car a1) 'imm-i) (xa-air-l-fixnum-fits (xa-air-v-op-arg1 a1))
                    (fx>= (fxand (xa-air-v-op-arg1 a1) 63) 3)))
              ((or (equal op "l.and") (equal op "l.mul"))
-              (or (and (eq (xa-air-v-op-tag a1) 'imm-i) (= (mod (xa-air-v-op-arg1 a1) 8) 0))
-                  (and (eq (xa-air-v-op-tag a0) 'imm-i) (= (mod (xa-air-v-op-arg1 a0) 8) 0))))
+              (or (and (pairp a1) (eq (car a1) 'imm-i) (= (mod (xa-air-v-op-arg1 a1) 8) 0))
+                  (and (pairp a0) (eq (car a0) 'imm-i) (= (mod (xa-air-v-op-arg1 a0) 8) 0))))
              (t nil))))))
 ;; Before `dname` is defined by `(l.fix.word w)`, record it as a fixnum by construction when the instruction emitted
 ;; just before defines `w` that way (xa-air-h2l-tag0-def-p), as the inline word, byte and shift lowerings do; returns
@@ -340,7 +340,7 @@
   (let ((op (str (xa-air-inst-op ins))) (a (xa-air-inst-args ins)))
     (and (pairp a) (pairp (cdr a))
          (let ((c (nth 1 a)))
-           (and (eq (xa-air-v-op-tag c) 'imm-i) (numberp (xa-air-v-op-arg1 c)) (not (f64p (xa-air-v-op-arg1 c)))
+           (and (pairp c) (eq (car c) 'imm-i) (numberp (xa-air-v-op-arg1 c)) (not (f64p (xa-air-v-op-arg1 c)))
                 (or (and (equal op "l.and") (= (mod (xa-air-v-op-arg1 c) 8) 0))
                     (and (equal op "l.shl") (xa-air-l-fixnum-fits (xa-air-v-op-arg1 c))
                          (fx>= (fxand (xa-air-v-op-arg1 c) 63) 3))))))))
@@ -1193,7 +1193,7 @@
 ;; Resolve an SSA operand back to its compile-time 61-bit fixnum immediate `(t . n)` if defined by
 ;; `h.const`, else nil.
 (def xa-air-h2l-const-fixnum (opnd valtbl blocks)
-  (if (not (eq (xa-air-v-op-tag opnd) 'var))
+  (if (not (and (pairp opnd) (eq (car opnd) 'var)))
     nil
     (let ((ve (xa-air-v-val-entry (xa-air-v-op-arg1 opnd) valtbl)))
       (if (null ve)
@@ -1203,10 +1203,10 @@
             nil
             (let ((b (car def-site)) (i (car def-inst)))
               (if (and (fx>= b 0) (fx< b (vec-len blocks)) (fx>= i 0))
-                (let* ((insts (xa-air-blk-insts (vec-ref blocks b))))
+                (let* ((insts (vec-ref (vec-ref blocks b) 4)))
                   (if (fx< i (vec-len insts))
                     (let* ((inst (vec-ref insts i))
-                           (iargs (if (vecp inst) (vec-ref inst 3) (xa-air-inst-args inst))))
+                           (iargs (vec-ref inst 3)))
                       (if (and (pairp iargs) (eq (xa-air-v-op-tag (car iargs)) 'imm-i))
                         (let ((n (xa-air-v-op-arg1 (car iargs))))
                           (if (and (numberp n) (not (f64p n)) (xa-air-l-fixnum-fits n)) (cons t n) nil))
@@ -1809,8 +1809,8 @@
 (def- xa-air-wproof-struct-insts-p ((insts vec) i)
   (cond
     ((fx>= i (vec-len insts)) nil)
-    ((let* ((x (vec-ref insts i)) (a (car (xa-air-inst-args x))))
-       (and (equal (str (xa-air-inst-op x)) "h.const") (eq (xa-air-v-op-tag a) 'imm-sym) (string-eq-at (str (xa-air-v-op-arg1 a)) 0 "__struct_")))
+    ((let* ((x (vec-ref insts i)) (a (car (vec-ref x 3))))
+       (and (equal (str (vec-ref x 2)) "h.const") (pairp a) (eq (car a) 'imm-sym) (string-eq-at (str (xa-air-v-op-arg1 a)) 0 "__struct_")))
      t)
     (t (xa-air-wproof-struct-insts-p insts (fx+ i 1)))))
 ;; Map from each function of `fns` whose struct guards test a parameter to its `shape` needs.
@@ -2409,9 +2409,9 @@
 ;; Interval of operand `opnd` under `rng-m` (or nil).
 (def- xa-air-r2-op-iv (opnd rng-m)
   (cond
-    ((eq (xa-air-v-op-tag opnd) 'imm-i)
+    ((and (pairp opnd) (eq (car opnd) 'imm-i))
      (let ((k (xa-air-v-op-arg1 opnd))) (if (xa-air-s3-fixnum-p k) (xa-air-r2-mk-iv k k) nil)))
-    ((eq (xa-air-v-op-tag opnd) 'var) (get rng-m (xa-air-v-op-arg1 opnd)))
+    ((and (pairp opnd) (eq (car opnd) 'var)) (get rng-m (xa-air-v-op-arg1 opnd)))
     (t nil)))
 
 (def- xa-air-r2-iv-bnd-p (iv) (and (not (null iv)) (not (null (car iv))) (not (null (cdr iv)))))
@@ -2558,7 +2558,7 @@
                      (if (and (xa-air-v-type-is-p (xa-air-opt-licm-type-of vx vt) "i64")
                               (not (null lk)) (not (null ivx)) (not (null (car ivx))) (>= (car ivx) 0))
                        (let* ((um1 (put um (cat "ge:" (cat vx (cat ":" lk))) t))
-                              (rm1 (if (eq (xa-air-v-op-tag lim) 'imm-i)
+                              (rm1 (if (and (pairp lim) (eq (car lim) 'imm-i))
                                      (let ((ni (xa-air-r2-iv-inter ivx (cons (xa-air-v-op-arg1 lim) nil))))
                                        (if (null ni) rm (put rm vx ni))) rm)))
                          (list rm1 um1 wm))
@@ -2625,7 +2625,7 @@
 ;; Rewrite instructions of one block under `(rm um wm)`, updating `rm` with freshly defined intervals.
 (def- xa-air-r2-dom-insts ((insts vec) (i i64) (n i64) rm um wm len-m def-m vt acc chg)
   (if (fx>= i n) (list (if chg (xa-air-list-to-vec (reverse acc)) insts) rm chg)
-    (let* ((ins (vec-ref insts i)) (ds (xa-air-inst-dsts ins))
+    (let* ((ins (vec-ref insts i)) (ds (vec-ref ins 1))
            (one (and (pairp ds) (null (cdr ds)))))
       (if (not one)
         (xa-air-r2-dom-insts insts (fx+ i 1) n rm um wm len-m def-m vt (if chg (cons ins acc) acc) chg)
@@ -2634,12 +2634,12 @@
                (is-i64 (and (not is-b1) (or (eq dt0 'i64) (and (stringp dt0) (equal dt0 "i64"))))))
           (if (and (not is-b1) (not is-i64))
             (xa-air-r2-dom-insts insts (fx+ i 1) n rm um wm len-m def-m vt (if chg (cons ins acc) acc) chg)
-            (let* ((op0 (xa-air-inst-op ins)) (op (if (stringp op0) op0 (str op0))) (as (xa-air-inst-args ins))
+            (let* ((op0 (vec-ref ins 2)) (op (if (stringp op0) op0 (str op0))) (as (vec-ref ins 3))
                    (ev (if is-b1 (xa-air-r2-eval-cmp op as rm um wm len-m def-m) -1)))
               (if (fx>= ev 0)
                 (let* ((nins (xa-air-mk-inst ds "l.eq"
                                (if (fx= ev 1) (list (xa-air-iop 0) (xa-air-iop 0)) (list (xa-air-iop 0) (xa-air-iop 1)))
-                               (xa-air-inst-facts ins) (xa-air-inst-src ins) (xa-air-inst-attrs ins)))
+                               (vec-ref ins 4) (vec-ref ins 5) (vec-ref ins 6)))
                        (pre (if chg acc (xa-air-opt-gvn-prefix insts 0 i nil))))
                   (xa-air-r2-dom-insts insts (fx+ i 1) n rm um wm len-m def-m vt (cons nins pre) t))
                 (let* ((iv (if is-i64 (xa-air-r2-inst-iv op as rm vt) nil))

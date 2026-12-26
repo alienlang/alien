@@ -339,8 +339,6 @@
         ((eq tag 'imm-fact) (xa-air-opt-subst-imm-fact opnd subst))
         (t opnd)))))
 
-;; Reuses unchanged operands, copying the prefix only at the first replacement (delegates to `-bm` with mask `-1`).
-(def- xa-air-opt-subst-ops-if-changed (ops orig subst) (xa-air-opt-subst-ops-if-changed-bm ops orig subst -1))
 ;; Applies operand substitution across an instruction or terminator operand list in order.
 (def xa-air-opt-subst-ops (ops subst acc)
   (if (null ops)
@@ -557,9 +555,9 @@
 (def xa-air-opt-blk-succs-insts (insts i n blkidx acc seen cnt)
   (if (fx>= i n)
     acc
-    (let* ((ins (vec-ref insts i)) (op (xa-air-inst-op ins)))
+    (let* ((ins (vec-ref insts i)) (op (if (vecp ins) (vec-ref ins 2) (xa-air-inst-op ins))))
       (if (or (equal op "h.catch.enter") (eq op 'h.catch.enter) (equal op "h.case") (eq op 'h.case))
-        (let ((res (xa-air-opt-blk-succs-args (xa-air-inst-args ins) blkidx acc seen cnt)))
+        (let ((res (xa-air-opt-blk-succs-args (if (vecp ins) (vec-ref ins 3) (xa-air-inst-args ins)) blkidx acc seen cnt)))
           (xa-air-opt-blk-succs-insts insts (fx+ i 1) n blkidx (nth 0 res) (nth 1 res) (nth 2 res)))
         (xa-air-opt-blk-succs-insts insts (fx+ i 1) n blkidx acc seen cnt)))))
 
@@ -790,9 +788,6 @@
 
 ;; Number of reachable blocks recorded in a rank table.
 (def xa-air-opt-rn-count (rn) (if (i64-vecp rn) (i64-vec-ref rn (fx- (i64-vec-len rn) 1)) (map-len rn)))
-
-;; The block -> rank map of a rank table, for consumers outside this module (dominator construction).
-(def- xa-air-opt-rn-map (rpo rn) (if (i64-vecp rn) (xa-air-opt-build-rpo-num rpo 0 (map)) rn))
 
 ;; Successor list of block `s`: computed from the block when `succs` is nil, else read from the precomputed table (a
 ;; vector of successor lists indexed by block id, or a block -> successors map).
@@ -1352,7 +1347,7 @@
             (xa-air-opt-dp-join-param-pv-p (cdr gps) j valtbl)
             nil))))))
 
-;; Inner loop of `xa-air-opt-dp-join-refs` using pre-gathered `gps` (`(pm . ea-vec)` list) for O(1) param lookup.
+;; Bind `ref:<param> -> root` and `pv:<param> -> t` in `pm` for `val` parameters of a DAG join from pre-gathered `gps` (`(pm . ea-vec)` list) for O(1) param lookup.
 (def xa-air-opt-dp-join-refs-gps (params (j i64) gps pm am valtbl)
   (if (or (null params) (null gps))
     pm
@@ -1370,11 +1365,6 @@
                                   (xa-air-opt-dp-join-param-pv-p gps j valtbl))))
            (pm2 (if pv-ok (xa-air-opt-dp-tag-put pm1 "pv:" pn t valtbl) pm1)))
       (xa-air-opt-dp-join-refs-gps (cdr params) (fx+ j 1) gps pm2 am valtbl))))
-
-;; Bind `ref:<param> -> root` and `pv:<param> -> t` in `pm` for `val` parameters of DAG join `blk`.
-(def- xa-air-opt-dp-join-refs (params j ps tname blocks exit-m pm am valtbl)
-  (let ((gps (if (null params) nil (xa-air-opt-dp-join-gather ps tname blocks exit-m nil))))
-    (if (null gps) pm (xa-air-opt-dp-join-refs-gps params j gps pm am valtbl))))
 
 ;; `xa-air-opt-dp-bind-ref-inst` lives in `src/comp/xa_comp_rec.aln`.
 

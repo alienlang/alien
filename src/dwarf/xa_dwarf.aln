@@ -1847,7 +1847,6 @@
      (let ((ffi (if a64 (xa-dwa-ffi-fn-ops s off fnlen) (xa-dw-x64-ffi-fn-ops-rel s off fnlen rel-m))))
        (if (not (null ffi)) ffi (xa-dwc-fn-ops-rel s off fnlen seed-kind a64 rel-m))))
     (t (xa-dwc-fn-ops-rel s off fnlen seed-kind a64 rel-m))))
-(def- xa-dw-fn-ops (s off fnlen seed-kind a64) (xa-dw-fn-ops-rel s off fnlen seed-kind a64 nil))
 ;; Build `.debug_frame` FDEs using `xa-dw-fn-ops-rel`: `#(fde-bytes count failed relocs)`.
 (def- xa-dw-frames-loop-rel (s base funcs pos acc rel nf nbad a64 rel-m)
   (if (null funcs)
@@ -1861,8 +1860,6 @@
         (let ((fde (xa-dwc-fde (fx+ base off) flen ops)))
           (xa-dw-frames-loop-rel s base (cdr funcs) (fx+ pos (string-length fde)) (cons fde acc)
             (cons (cons (fx+ pos 8) off) rel) (fx+ nf 1) nbad a64 rel-m))))))
-(def- xa-dw-frames-loop (s base funcs pos acc rel nf nbad a64)
-  (xa-dw-frames-loop-rel s base funcs pos acc rel nf nbad a64 nil))
 ;; Assemble `.debug_frame` (including C callee-saved CFI for FFI wrappers): `#(section fde-count failed-count loc-relocs)`.
 (def xa-dw-debug-frame-rel (s base funcs a64 rel-m)
   (let* ((cie (xa-dwc-cie a64))
@@ -1899,14 +1896,11 @@
         (let ((fde (xa-dw-eh-fde (fx+ pos 4) flen ops)))
           (xa-dw-eh-frames-loop-rel s (cdr funcs) (fx+ pos (string-length fde)) (cons fde acc)
             (cons (list (fx+ pos 8) 2 'text off) rel) (fx+ nf 1) nbad a64 rel-m))))))
-(def- xa-dw-eh-frames-loop (s funcs pos acc rel nf nbad a64)
-  (xa-dw-eh-frames-loop-rel s funcs pos acc rel nf nbad a64 nil))
 ;; Assemble `.eh_frame` for ELF64 relocatable objects (Linux and Android): `#(section fde-count failed-count pc32-relocs)`.
 (def- xa-dw-eh-frame-rel (s funcs a64 rel-m)
   (let* ((cie (xa-dw-eh-cie a64))
          (r (xa-dw-eh-frames-loop-rel s funcs (string-length cie) nil nil 0 0 a64 rel-m)))
     (vec (bytes-concat (list cie (at r 0))) (at r 1) (at r 2) (at r 3))))
-(def- xa-dw-eh-frame (s funcs a64) (xa-dw-eh-frame-rel s funcs a64 nil))
 ;; Assemble Apple ARM64 Mach-O `__TEXT,__eh_frame` CIE (augmentation `"zR"`, `DW_EH_PE_pcrel` 0x10 = 8-byte PC-relative).
 (def- xa-dw-macho-eh-cie ()
   (let* ((body (reverse (list 0 0 0 0 1 122 82 0 4 120 30 1 16 12 31 0 8 30)))
@@ -1980,7 +1974,6 @@
       (xa-dw-eh-frame-rel s funcs a64 rel-m)
       (let ((r (xa-dw-eh-frames-pers-loop-rel s funcs (at pc 1) nil (at pc 2) 0 0 a64 (at pc 3) rel-m)))
         (vec (bytes-concat (list cie1 (at pc 0) (at r 0))) (at r 1) (at r 2) (at r 3))))))
-(def- xa-dw-eh-frame-pers (s funcs a64 pairs) (xa-dw-eh-frame-pers-rel s funcs a64 pairs nil))
 ;; Assemble Apple ARM64 Mach-O `__TEXT,__eh_frame` CIE with `"zPR"` personality at 8-byte PC-relative `pers-rel` (byte 18).
 (def- xa-dw-macho-eh-cie-pers (pers-rel)
   (let* ((pbytes (reverse (xa-obj-unpack-pk pers-rel 8 nil)))
@@ -2023,13 +2016,11 @@
       (xa-dw-macho-eh-frame-rel s funcs eh-addr rel-m)
       (let ((r (xa-dw-macho-eh-pers-loop-rel s funcs eh-addr (at pc 1) nil 0 0 (at pc 2) rel-m)))
         (vec (bytes-concat (list cie1 (at pc 0) (at r 0))) (at r 1) (at r 2))))))
-(def- xa-dw-macho-eh-frame-pers (s funcs eh-addr pairs) (xa-dw-macho-eh-frame-pers-rel s funcs eh-addr pairs nil))
 ;; Assemble Apple ARM64 Mach-O `__TEXT,__eh_frame` at virtual address `eh-addr`: `#(section fde-count failed-count)`.
 (def- xa-dw-macho-eh-frame-rel (s funcs eh-addr rel-m)
   (let* ((cie (xa-dw-macho-eh-cie))
          (r (xa-dw-macho-eh-loop-rel s funcs eh-addr (string-length cie) nil 0 0 rel-m)))
     (vec (bytes-concat (list cie (at r 0))) (at r 1) (at r 2))))
-(def- xa-dw-macho-eh-frame (s funcs eh-addr) (xa-dw-macho-eh-frame-rel s funcs eh-addr nil))
 ;; Section list of a `-g` static ELF: headers over the image's .text/.data/.bss, then the DWARF sections `dw`
 ;; (`#(info line ranges aranges)`), CFI, `.symtab`/`.strtab` and `.shstrtab` (filled in by `xa-dw-assemble`).
 ;; `lay` is `#(code-off code-end data-off data-size data-memsize data-vaddr)`, vbase 0x400000.

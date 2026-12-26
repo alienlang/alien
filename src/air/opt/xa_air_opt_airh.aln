@@ -130,7 +130,7 @@
              (f-ref (nth 2 targs))
              (t-name (xa-air-v-op-arg1 t-ref))
              (f-name (xa-air-v-op-arg1 f-ref)))
-        (if (and (eq (xa-air-v-op-tag c-op) 'var) (not (equal t-name f-name)))
+        (if (and (pairp c-op) (eq (car c-op) 'var) (not (equal t-name f-name)))
           (let ((ci (get cond-m (xa-air-v-op-arg1 c-op))))
             (cond
               ((null ci) fm)
@@ -858,8 +858,8 @@
            (c-op (nth 0 targs))
            (t-ref (nth 1 targs))
            (f-ref (nth 2 targs)))
-      (if (and (eq (xa-air-v-op-tag c-op) 'var) (eq (xa-air-v-op-tag t-ref) 'blk-ref)
-               (eq (xa-air-v-op-tag f-ref) 'blk-ref) (not (equal (xa-air-v-op-arg1 t-ref) (xa-air-v-op-arg1 f-ref))))
+      (if (and (pairp c-op) (eq (car c-op) 'var) (pairp t-ref) (eq (car t-ref) 'blk-ref)
+               (pairp f-ref) (eq (car f-ref) 'blk-ref) (not (equal (xa-air-v-op-arg1 t-ref) (xa-air-v-op-arg1 f-ref))))
         (let ((ci (get cond-m (xa-air-v-op-arg1 c-op))))
           (cond
             ((not (and (pairp ci) (eq (car ci) 'k))) nil)
@@ -1270,7 +1270,7 @@
 (def xa-air-opt-cfold-term (term cb1-m)
   (if (and (not (null term)) (equal (str (xa-air-term-op term)) "br"))
     (let* ((args (xa-air-term-args term)) (c-op (nth 0 args)))
-      (if (eq (xa-air-v-op-tag c-op) 'var)
+      (if (and (pairp c-op) (eq (car c-op) 'var))
         (let ((cv (get cb1-m (xa-air-v-op-arg1 c-op))))
           (if (null cv)
             term
@@ -1410,7 +1410,7 @@
           ((xa-air-v-any-call-op-p opstr) nil)
           ((equal opstr "h.refine")
            (let* ((a0 (if (pairp args) (car args) nil))
-                  (ty0 (if (and (not (null a0)) (eq (xa-air-v-op-tag a0) 'var)) (xa-air-v-op-type a0 valtbl) nil)))
+                  (ty0 (if (and (not (null a0)) (pairp a0) (eq (car a0) 'var)) (xa-air-v-op-type a0 valtbl) nil)))
              (and allow-refine-p (not (null ty0)) (equal (str ty0) "val") (not (xa-air-v-has-fact-p facts "unique"))
                   (not (xa-air-opt-h-inline-dsts-unique-p dsts valtbl)))))
           ((or (equal opstr "h.catch.enter") (equal opstr "h.catch.exit") (equal opstr "h.arena.enter")

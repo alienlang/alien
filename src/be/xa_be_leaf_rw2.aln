@@ -91,7 +91,7 @@
               (xa-be-leaf-rw-pass-idx-edge (cdr as) (cdr ps) pm (put seen nm t) bad pend deps))
              (t
               (let ((c (fx+ (if (has pend nm) (get pend nm) 0) 1))
-                    (ds (cons nm (if (has deps vn) (get deps vn) nil))))
+                    (ds (cons nm (get deps vn))))
                 (xa-be-leaf-rw-pass-idx-edge (cdr as) (cdr ps) pm (put seen nm t) bad (put pend nm c) (put deps vn ds)))))))))))
 ;; Index all outgoing block references `rs` of one block into `(seen bad pend deps)`, skipping edges into `entry`.
 (def- xa-be-leaf-rw-pass-idx-refs (ref rs entry pm seen bad pend deps)
@@ -127,7 +127,7 @@
   (if (null wl)
     (cons pset visits)
     (let* ((v (car wl))
-           (ds (if (has deps v) (get deps v) nil))
+           (ds (get deps v))
            (st (xa-be-leaf-rw-pass-wl-ds ds bad pend pm pset (cdr wl))))
       (xa-be-leaf-rw-pass-wl (nth 3 st) deps bad (nth 0 st) (nth 1 st) (nth 2 st) (fx+ visits 1)))))
 ;; Pass-through closure returning `(pset . visits)`: P grows by every non-entry block parameter receiving `(var q)` with
@@ -1087,7 +1087,7 @@
                      (t nil))))
       (if (null br) (xa-be-leaf-rw-idx-targs pbn (cdr os) targs)
         (let* ((tgt (nth 1 br)) (v (if pbn (cons pbn (nth 2 br)) (xa-air-list-to-vec (nth 2 br)))))
-          (xa-be-leaf-rw-idx-targs pbn (cdr os) (put targs tgt (cons v (if (has targs tgt) (get targs tgt) nil)))))))))
+          (xa-be-leaf-rw-idx-targs pbn (cdr os) (put targs tgt (cons v (get targs tgt)))))))))
 (def- xa-be-leaf-rw-r10p-dec-argvs (avs j uc zeros)
   (if (null avs) (cons uc zeros) (let* ((av (car avs))
            (v (if (fx< j (vec-len av)) (xa-be-leaf-rw-vname (vec-ref av j)) nil))) (if (and v (has uc v))
@@ -2830,12 +2830,12 @@
            (pseen1 (cdr tp))
            (pm-w (cond ((not pbn-ok) nil)
                        (hit-pm (get pmaps0 wbn))
-                       (t (let ((es (if (has trefs1 wbn) (get trefs1 wbn) nil)))
+                       (t (let ((es (get trefs1 wbn)))
                             (if (and (pairp es) (null (cdr es)))
                               (xa-be-leaf-rw-r16-zip-pm (xa-be-leaf-rb-params (xa-be-leaf-rw-blk ref wbn)) (cdr (car es)) (map))
                               'multi)))))
            (ref1 (if (and pbn-ok (not hit-pm)) (put ref "r16-e" (list trefs1 pseen1 (put pmaps0 wbn pm-w))) ref))
-           (z (cond ((mapp pm-w) (if (has pm-w y) (get pm-w y) nil))
+           (z (cond ((mapp pm-w) (get pm-w y))
                     ((and (pairp d) (not (eq (cdr d) 'param))) y)
                     (t nil)))
            (zd (if z (xa-be-leaf-rw-def ref1 z) nil))
@@ -2846,7 +2846,7 @@
             ref1))))
 ;; Cached `R16` query with no pending substitutions, returning `(x . ref1)`.
 (def xa-be-leaf-rw-r16-x-ext-c (ref w) (xa-be-leaf-rw-r16-x-ext-cs ref w nil))
-;; Single-query wrapper around `xa-be-leaf-rw-r16-x-ext-c` used by `xa-be-leaf-rw-r16-x`.
+;; Single-query wrapper around `xa-be-leaf-rw-r16-x-ext-c` returning only `x`.
 (def xa-be-leaf-rw-r16-x-ext (ref w) (car (xa-be-leaf-rw-r16-x-ext-c ref w)))
 ;; Replace `(var v)` operands via `subs` (`w -> x`) in one pass over an instruction's argument list.
 (def- xa-be-leaf-rw-r16-sub-ops (ops subs acc chg)
@@ -2885,7 +2885,7 @@
          (rf1 (map-fold
                 (lambda (r bn _v)
                   (let* ((b (xa-be-leaf-rw-blk r bn))
-                         (dset (if (has delm bn) (get delm bn) nil))
+                         (dset (get delm bn))
                          (mod-p (has modb bn))
                          (nis (xa-be-leaf-rw-r16-blk-is (xa-be-leaf-rb-insts b) dset subs mod-p nil))
                          (nb (xa-be-leaf-rb-mk bn (xa-be-leaf-rb-params b) nis (xa-be-leaf-rb-term b) (xa-be-leaf-rb-attrs b))))

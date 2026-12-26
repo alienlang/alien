@@ -1196,8 +1196,6 @@
                 (let* ((sm0 (nth 1 r2)) (n0 (map-len sm0)) (sm (if (fx= n0 0) sm0 (xa-air-r2m-flatten (map-keys sm0) sm0 (fx+ n0 2) (map)))))
                   (if (or (null sm) (and (fx> (map-len sm) 0) (not (xa-air-r2u-facts-clean-p f1 blks2 sm)))) (list f1 pri2 def-m2)
                     (list (xa-air-opt-l-cfg-dce (xa-air-opt-rebuild-fn f1 (if (fx= (map-len sm) 0) (nth 0 r2) (xa-air-opt-apply-subst-blks (nth 0 r2) 0 nb2 sm nil)))) nil nil)))))))))))
-;; Entry wrapper for R17-7 untagged select (`xa-air-opt-r17-untag-select-cx`) without shared context.
-(def- xa-air-opt-r17-untag-select-fn (fn) (nth 0 (xa-air-opt-r17-untag-select-cx fn nil nil)))
 ;; R17-8: Disjoint-Store Reordering for Cross-Edge STLF (`xa-air-opt-r17-stlf-sink-fn`).
 (def- xa-air-r17ss-hdr-load ((iv vec) (i i64) (n i64))
   (if (fx>= i n) nil
@@ -1507,10 +1505,10 @@
 (def- xa-air-r17ip-ops-back-p (ops (b i64) bi) -> bool
   (if (null ops) nil
     (let ((a (car ops)))
-      (cond ((eq (xa-air-v-op-tag a) 'blk-ref)
+      (cond ((and (pairp a) (eq (car a) 'blk-ref))
              (let ((tid (get bi (str (xa-air-v-op-arg1 a)))))
                (if (and (not (null tid)) (fx<= tid b)) t (xa-air-r17ip-ops-back-p (cdr ops) b bi))))
-            ((eq (xa-air-v-op-tag a) 'sw-arm) (xa-air-r17ip-ops-back-p (cons (nth 2 a) (cdr ops)) b bi))
+            ((and (pairp a) (eq (car a) 'sw-arm)) (xa-air-r17ip-ops-back-p (cons (nth 2 a) (cdr ops)) b bi))
             (t (xa-air-r17ip-ops-back-p (cdr ops) b bi))))))
 (def- xa-air-r17ip-has-loop-p ((blks vec) (b i64) (nb i64) bi) -> bool
   (if (fx>= b nb) nil

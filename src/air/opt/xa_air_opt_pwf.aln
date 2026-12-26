@@ -1011,8 +1011,8 @@
 (def- xa-air-sbf-any-p ((blocks vec) b nb i)
   (cond
     ((fx>= b nb) nil)
-    ((fx>= i (xa-air-v-ninsts (xa-air-blk-insts (vec-ref blocks b)))) (xa-air-sbf-any-p blocks (fx+ b 1) nb 0))
-    ((xa-air-sbf-site-p (xa-air-v-inst-at (xa-air-blk-insts (vec-ref blocks b)) i)) t)
+    ((fx>= i (xa-air-v-ninsts (vec-ref (vec-ref blocks b) 4))) (xa-air-sbf-any-p blocks (fx+ b 1) nb 0))
+    ((xa-air-sbf-site-p (xa-air-v-inst-at (vec-ref (vec-ref blocks b) 4) i)) t)
     (t (xa-air-sbf-any-p blocks b nb (fx+ i 1)))))
 
 ;; Operands whose value instruction `ins` may return: the operand of a check, a refinement or a copy, both arms of a
@@ -2396,13 +2396,13 @@
 ;; Collect constant integer values defined locally in a caller block (respecting destination width and l.fix.word tag masking).
 (def xa-air-opt-kd-caller-consts ((insts vec) (i i64) (n i64) cm)
   (if (fx>= i n) cm
-    (let* ((ins (vec-ref insts i)) (dsts (xa-air-inst-dsts ins)))
+    (let* ((ins (vec-ref insts i)) (dsts (vec-ref ins 1)))
       (if (or (null dsts) (not (null (cdr dsts))))
         (xa-air-opt-kd-caller-consts insts (fx+ i 1) n cm)
-        (let* ((op0 (xa-air-inst-op ins)) (op (if (stringp op0) op0 (str op0)))
+        (let* ((op0 (vec-ref ins 2)) (op (if (stringp op0) op0 (str op0)))
                (c0 (if (fx> (len op) 0) (byte op 0) 0))
                (dn (xa-air-v-dst-name (car dsts)))
-               (args (xa-air-inst-args ins))
+               (args (vec-ref ins 3))
                (ncm
                  (cond
                    ((fx= c0 104)
@@ -2422,7 +2422,7 @@
                        (let ((w (xa-air-opt-kb-wrap (xa-air-v-op-arg1 (nth 0 args))))) (put cm dn (cons w w))))
                       ((and (equal op "l.fix.word") (pairp args))
                        (let ((tg (xa-air-v-op-tag (car args)))
-                             (tag0-p (xa-air-opt-kd-attr-true-p (xa-air-inst-attrs ins) "tag0")))
+                             (tag0-p (xa-air-opt-kd-attr-true-p (vec-ref ins 6) "tag0")))
                          (cond
                            ((eq tg 'imm-i)
                             (let* ((w0 (xa-air-opt-kb-wrap (xa-air-v-op-arg1 (car args))))
@@ -2475,7 +2475,7 @@
 ;; Scan instructions of caller `self` for escapes and ALL direct calls (including self-calls, which are fresh activations).
 (def- xa-air-opt-kd-scan-call-insts ((insts vec) (i i64) (n i64) self cm esc-m seed-m)
   (if (fx>= i n) (cons esc-m seed-m)
-    (let* ((ins (vec-ref insts i)) (op0 (xa-air-inst-op ins)) (op (if (stringp op0) op0 (str op0))) (args (xa-air-inst-args ins)))
+    (let* ((ins (vec-ref insts i)) (op0 (vec-ref ins 2)) (op (if (stringp op0) op0 (str op0))) (args (vec-ref ins 3)))
       (if (and (fx= (len op) 4) (equal op "call") (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym))
         (xa-air-opt-kd-scan-call-insts insts (fx+ i 1) n self cm (xa-air-opt-kd-mark-esc-ops (cdr args) esc-m)
           (xa-air-opt-kd-add-seed (str (xa-air-v-op-arg1 (car args))) (xa-air-opt-kd-eval-cargs (cdr args) cm nil) seed-m))
@@ -2598,8 +2598,8 @@
 ;; Merge one call/tailcall site's `lbv:` bounds into candidate `tgt` (and its wproof partner if any).
 (def- xa-air-ipa-lsub-merge-args (tgt all-args rem (j i64) st nrel chg)
   (if (null rem) (cons nrel chg)
-    (let* ((a (car rem)) (k (cat tgt ":" (str j))) (old (get nrel k))
-           (lbv (if (eq (xa-air-v-op-tag a) 'var) (xa-air-opt-dp-tag-get st "lbv:" (xa-air-v-op-arg1 a)) nil))
+    (let* ((a (car rem)) (k (cat tgt ":" (xa-air-ipa-lr-idx-s j))) (old (get nrel k))
+           (lbv (if (and (pairp a) (eq (car a) 'var)) (xa-air-opt-dp-tag-get st "lbv:" (xa-air-v-op-arg1 a)) nil))
            (si (if (pairp lbv) (xa-air-ipa-lsub-find-ref all-args 0 (car lbv) st) -1))
            (nv (if (eq lbv 'top) old (xa-air-ipa-lsub-meet old (if (fx>= si 0) (cons si (cdr lbv)) 'bot))))
            (c1 (not (equal old nv))))

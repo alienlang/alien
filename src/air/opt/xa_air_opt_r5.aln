@@ -320,10 +320,10 @@
 (def- xa-air-r5ua-scan-u (rpo (blocks vec) vt (iv vec) (i i64) (ni i64) inv-rf i32f-m (sw-m !map) (ut-m !map))
   (cond
     ((fx< i ni)
-     (let* ((ins (vec-ref iv i)) (ds (xa-air-inst-dsts ins))
+     (let* ((ins (vec-ref iv i)) (ds (vec-ref ins 1))
             (one64 (and (pairp ds) (null (cdr ds)) (equal (str (xa-air-v-param-type (car ds))) "i64"))))
        (if (not one64) (xa-air-r5ua-scan-u rpo blocks vt iv (fx+ i 1) ni inv-rf i32f-m sw-m ut-m)
-         (let* ((d (xa-air-v-dst-name (car ds))) (o (xa-air-inst-op ins)) (op (if (stringp o) o (str o))) (as (xa-air-inst-args ins)))
+         (let* ((d (xa-air-v-dst-name (car ds))) (o (vec-ref ins 2)) (op (if (stringp o) o (str o))) (as (vec-ref ins 3)))
            (cond
              ((and (equal op "l.sext") (fx= (xa-list-len as) 2) (eq (xa-air-v-op-tag (nth 0 as)) 'imm-type)
                    (equal (str (xa-air-v-op-arg1 (nth 0 as))) "i64")
@@ -417,7 +417,7 @@
       (xa-air-r5ua-cs3-iv (xa-air-blk-insts (vec-ref blks b)) 0 (vec-len (xa-air-blk-insts (vec-ref blks b))) sw-m m))))
 (def- xa-air-r5ua-cs3-iv ((iv vec) (i i64) (n i64) sw-m m)
   (if (fx>= i n) m
-    (let* ((ins (vec-ref iv i)) (op (str (xa-air-inst-op ins))) (as (xa-air-inst-args ins)) (d (xa-air-sroa-dst1 ins)))
+    (let* ((ins (vec-ref iv i)) (op (let ((o0 (vec-ref ins 2))) (if (stringp o0) o0 (str o0)))) (as (vec-ref ins 3)) (d (xa-air-sroa-dst1 ins)))
       (if (and (not (null d)) (equal op "l.sar") (fx= (xa-list-len as) 2)
                (eq (xa-air-v-op-tag (nth 0 as)) 'var) (eq (xa-air-v-op-tag (nth 1 as)) 'imm-i)
                (equal (xa-air-v-op-arg1 (nth 1 as)) 3)
@@ -520,7 +520,7 @@
         (xa-air-r5ua-fold-ge0-blks blks (fx+ b 1) nb idom pc it ult-d
           (cons (xa-air-mk-blk b (xa-air-blk-name blk) (xa-air-blk-params blk) (car r) (xa-air-blk-term blk) (xa-air-blk-attrs blk)) acc) t)
         (xa-air-r5ua-fold-ge0-blks blks (fx+ b 1) nb idom pc it ult-d (cons blk acc) chg)))))
-;; In-place `!map` non-cold SSA use-counter for `xa-air-r5ua-hot-uc`.
+;; In-place `!map` SSA use-counter over non-cold blocks.
 (def- xa-air-r5ua-hot-uc-u ((blks vec) (b i64) (nb i64) (iv vec) (i i64) (ni i64) (m !map)) -> !map
   (cond ((fx< i ni) (xa-air-r5ua-hot-uc-u blks b nb iv (fx+ i 1) ni (xa-air-r5-uc-ops-u (vec-ref (vec-ref iv i) 3) m)))
         ((fx>= b nb) m)
@@ -529,8 +529,6 @@
                (let* ((is (vec-ref blk 4)) (tm (vec-ref blk 5))
                       ((m1 !map) (if (null tm) m (xa-air-r5-uc-ops-u (vec-ref tm 2) m))))
                  (xa-air-r5ua-hot-uc-u blks (fx+ b 1) nb is 0 (vec-len is) m1)))))))
-;; Count non-cold SSA variable uses across `blks[b..nb)` in `!map` `m`.
-(def- xa-air-r5ua-hot-uc ((blks vec) (b i64) (nb i64) (m !map)) -> !map (xa-air-r5ua-hot-uc-u blks b nb (vec) 0 0 m))
 ;; Build local substitution map and `(l.shl s 3)` rematerialization list for one cold block with monotone fresh IDs.
 (def- xa-air-r5ua-remat-pairs (ps vt (seq i64) sm ins-acc)
   (if (null ps) (list seq sm ins-acc)
@@ -848,7 +846,7 @@
                         (xa-air-r5sb-has-fix-p (nth 2 p)))))
       (xa-air-r5sb-fp-ps (cdr ps) (if is-fix (put m pnm t) m)))))
 (def xa-air-r5sb-has-fix-p (fs)
-  (cond ((null fs) nil) ((equal (str (car fs)) "fix") t) (t (xa-air-r5sb-has-fix-p (cdr fs)))))
+  (cond ((null fs) nil) ((and (not (pairp (car fs))) (equal (str (car fs)) "fix")) t) (t (xa-air-r5sb-has-fix-p (cdr fs)))))
 ;; Scan `iv[i..n)`: `sh-m` maps `x << k`, or the bits of a `fix`, to its multiple `2^k`, and `ac-m` maps `s + c` to `(s . c)`.
 ;; `ul-m` maps a condition `s + c < L` (unsigned) to `(s c L)`, and `eq-m` maps `s == K` or `s != K` to `(is-eq s K)`.
 (def- xa-air-r5sb-scan-iv ((iv vec) (i i64) (n i64) fix-m sh-m ac-m ul-m eq-m)
@@ -1837,8 +1835,8 @@
 (def- xa-air-r5scu-scan-iv ((iv vec) (i i64) (n i64) (b i64) (blks vec) (nb i64) idom ub-m frefs sink-m acc chg)
   (if (fx>= i n) (list (if chg (xa-air-list-to-vec (reverse acc)) iv) sink-m chg)
     (let* ((ins (vec-ref iv i)) (d (xa-air-sroa-dst1 ins))
-           (tbs (if (and (not (null d)) (null (xa-air-inst-facts ins)) (null (xa-air-inst-attrs ins))
-                         (xa-air-r5scu-pure-op-p (str (xa-air-inst-op ins))))
+           (tbs (if (and (not (null d)) (null (vec-ref ins 4)) (null (vec-ref ins 6))
+                         (xa-air-r5scu-pure-op-p (let ((o0 (vec-ref ins 2))) (if (stringp o0) o0 (str o0)))))
                   (get ub-m d) nil))
            (ok (and (pairp tbs) (not (eq tbs 'many))
                     (xa-air-r5scu-all-cold-dom tbs b blks nb idom) (not (has frefs d)))))
@@ -2045,7 +2043,7 @@
 ;; ============================================================================
 (def- xa-air-r6us-scan-iv ((iv vec) (i i64) (n i64) vt s32-m sh3-m sh6-m add6-m sub3-m sub3k-m)
   (if (fx>= i n) (list s32-m sh3-m sh6-m add6-m sub3-m sub3k-m)
-    (let* ((ins (vec-ref iv i)) (op (str (xa-air-inst-op ins))) (as (xa-air-inst-args ins)) (d (xa-air-sroa-dst1 ins)))
+    (let* ((ins (vec-ref iv i)) (op (let ((o0 (vec-ref ins 2))) (if (stringp o0) o0 (str o0)))) (as (vec-ref ins 3)) (d (xa-air-sroa-dst1 ins)))
       (cond
         ((null d) (xa-air-r6us-scan-iv iv (fx+ i 1) n vt s32-m sh3-m sh6-m add6-m sub3-m sub3k-m))
         ((and (or (equal op "l.sext") (equal op "l.zext")) (fx= (xa-list-len as) 2)
@@ -2062,31 +2060,31 @@
         ((and (or (equal op "l.add") (equal op "l.sub")) (fx= (xa-list-len as) 2))
          (let ((a0 (nth 0 as)) (a1 (nth 1 as)))
            (cond
-             ((and (equal op "l.add") (eq (xa-air-v-op-tag a0) 'var) (has sh6-m (xa-air-v-op-arg1 a0))
-                   (eq (xa-air-v-op-tag a1) 'imm-i) (xa-air-s3-fixnum-p (xa-air-v-op-arg1 a1))
+             ((and (equal op "l.add") (pairp a0) (eq (car a0) 'var) (has sh6-m (xa-air-v-op-arg1 a0))
+                   (pairp a1) (eq (car a1) 'imm-i) (xa-air-s3-fixnum-p (xa-air-v-op-arg1 a1))
                    (fx>= (xa-air-v-op-arg1 a1) -8388608) (fx<= (xa-air-v-op-arg1 a1) 8388608)
                    (fx= (fxand (xa-air-v-op-arg1 a1) 7) 0))
               (xa-air-r6us-scan-iv iv (fx+ i 1) n vt s32-m sh3-m sh6-m
                 (put add6-m d (cons (get sh6-m (xa-air-v-op-arg1 a0)) (/ (xa-air-v-op-arg1 a1) 8))) sub3-m sub3k-m))
-             ((and (equal op "l.add") (eq (xa-air-v-op-tag a1) 'var) (has sh6-m (xa-air-v-op-arg1 a1))
-                   (eq (xa-air-v-op-tag a0) 'imm-i) (xa-air-s3-fixnum-p (xa-air-v-op-arg1 a0))
+             ((and (equal op "l.add") (pairp a1) (eq (car a1) 'var) (has sh6-m (xa-air-v-op-arg1 a1))
+                   (pairp a0) (eq (car a0) 'imm-i) (xa-air-s3-fixnum-p (xa-air-v-op-arg1 a0))
                    (fx>= (xa-air-v-op-arg1 a0) -8388608) (fx<= (xa-air-v-op-arg1 a0) 8388608)
                    (fx= (fxand (xa-air-v-op-arg1 a0) 7) 0))
               (xa-air-r6us-scan-iv iv (fx+ i 1) n vt s32-m sh3-m sh6-m
                 (put add6-m d (cons (get sh6-m (xa-air-v-op-arg1 a1)) (/ (xa-air-v-op-arg1 a0) 8))) sub3-m sub3k-m))
-             ((and (eq (xa-air-v-op-tag a0) 'var) (has sh3-m (xa-air-v-op-arg1 a0))
-                   (eq (xa-air-v-op-tag a1) 'var) (has sh3-m (xa-air-v-op-arg1 a1)))
+             ((and (pairp a0) (eq (car a0) 'var) (has sh3-m (xa-air-v-op-arg1 a0))
+                   (pairp a1) (eq (car a1) 'var) (has sh3-m (xa-air-v-op-arg1 a1)))
               (xa-air-r6us-scan-iv iv (fx+ i 1) n vt s32-m sh3-m sh6-m add6-m
                 (put sub3-m d (list op (get sh3-m (xa-air-v-op-arg1 a0)) (get sh3-m (xa-air-v-op-arg1 a1)))) sub3k-m))
-             ((and (eq (xa-air-v-op-tag a0) 'var) (has sh3-m (xa-air-v-op-arg1 a0))
-                   (eq (xa-air-v-op-tag a1) 'imm-i) (xa-air-s3-fixnum-p (xa-air-v-op-arg1 a1))
+             ((and (pairp a0) (eq (car a0) 'var) (has sh3-m (xa-air-v-op-arg1 a0))
+                   (pairp a1) (eq (car a1) 'imm-i) (xa-air-s3-fixnum-p (xa-air-v-op-arg1 a1))
                    (fx>= (xa-air-v-op-arg1 a1) -8388608) (fx<= (xa-air-v-op-arg1 a1) 8388608)
                    (fx= (fxand (xa-air-v-op-arg1 a1) 7) 0))
               (let ((k (/ (xa-air-v-op-arg1 a1) 8)))
                 (xa-air-r6us-scan-iv iv (fx+ i 1) n vt s32-m sh3-m sh6-m add6-m sub3-m
                   (put sub3k-m d (cons (get sh3-m (xa-air-v-op-arg1 a0)) (if (equal op "l.sub") k (fx- 0 k)))))))
-             ((and (equal op "l.add") (eq (xa-air-v-op-tag a1) 'var) (has sh3-m (xa-air-v-op-arg1 a1))
-                   (eq (xa-air-v-op-tag a0) 'imm-i) (xa-air-s3-fixnum-p (xa-air-v-op-arg1 a0))
+             ((and (equal op "l.add") (pairp a1) (eq (car a1) 'var) (has sh3-m (xa-air-v-op-arg1 a1))
+                   (pairp a0) (eq (car a0) 'imm-i) (xa-air-s3-fixnum-p (xa-air-v-op-arg1 a0))
                    (fx>= (xa-air-v-op-arg1 a0) -8388608) (fx<= (xa-air-v-op-arg1 a0) 8388608)
                    (fx= (fxand (xa-air-v-op-arg1 a0) 7) 0))
               (xa-air-r6us-scan-iv iv (fx+ i 1) n vt s32-m sh3-m sh6-m add6-m sub3-m
@@ -2696,7 +2694,7 @@
            (if (fx> sh 0) (fx+ (fxand (cdr vp) (fx- (fxshl 1 sh) 1)) 1) 0)))))
     (t 0)))
 (def- xa-air-r7m-ref-iv ((iv vec) (i i64) (n i64) m)
-  (if (fx>= i n) m (let ((ins (vec-ref iv i))) (xa-air-r7m-ref-iv iv (fx+ i 1) n (if (xa-air-r3lp-nosym-op-p (xa-air-inst-op ins)) m (xa-air-r3lp-mark-syms (xa-air-inst-args ins) m))))))
+  (if (fx>= i n) m (let ((ins (vec-ref iv i))) (xa-air-r7m-ref-iv iv (fx+ i 1) n (if (xa-air-r3lp-nosym-op-p (vec-ref ins 2)) m (xa-air-r3lp-mark-syms (vec-ref ins 3) m))))))
 (def- xa-air-r7m-ref-blks ((blks vec) (b i64) (nb i64) m)
   (if (fx>= b nb) m
     (let* ((blk (vec-ref blks b)) (tm (xa-air-blk-term blk))

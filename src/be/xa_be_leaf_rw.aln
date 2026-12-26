@@ -84,9 +84,9 @@
 
 ;; Incremental index helpers: update `uc`/`useb` for one var use, operand lists, instructions, `defm`, and `pc`/`preds`.
 (def- xa-be-leaf-rw-idx-uop (st bn nm d)
-  (let* ((uc (car st)) (ub (cdr st)) (c (fx+ (if (has uc nm) (get uc nm) 0) d))
-         (uc1 (if (fx> c 0) (put uc nm c) (del uc nm))) (bm (if (has ub nm) (get ub nm) (map)))
-         (bc (fx+ (if (has bm bn) (get bm bn) 0) d)) (bm1 (if (fx> bc 0) (put bm bn bc) (del bm bn)))
+  (let* ((uc (car st)) (ub (cdr st)) (c0 (get uc nm)) (c (if c0 (fx+ c0 d) d))
+         (uc1 (if (fx> c 0) (put uc nm c) (del uc nm))) (bm0 (get ub nm)) (bm (if bm0 bm0 (map)))
+         (bc0 (if bm0 (get bm bn) nil)) (bc (if bc0 (fx+ bc0 d) d)) (bm1 (if (fx> bc 0) (put bm bn bc) (del bm bn)))
          (ub1 (if (fx> (map-len bm1) 0) (put ub nm bm1) (del ub nm)))) (cons uc1 ub1)))
 (def xa-be-leaf-rw-idx-ops (st bn os d)
   (cond ((null os) st) ((not (pairp (car os))) (xa-be-leaf-rw-idx-ops st bn (cdr os) d))
@@ -116,8 +116,8 @@
     (xa-be-leaf-rw-idx-defs-is (xa-be-leaf-rw-idx-defs-ds dm bn (car is) (xa-air-inst-dsts (car is)) add-p) bn (cdr is) add-p)))
 (def- xa-be-leaf-rw-idx-edges (st bn rs d)
   (if (null rs) st (let* ((pc (car st)) (pr (cdr st)) (tgt (nth 1 (car rs)))
-           (c (fx+ (if (has pc tgt) (get pc tgt) 0) d)) (pc1 (if (fx> c 0) (put pc tgt c) (del pc tgt)))
-           (pm (if (has pr tgt) (get pr tgt) (map))) (ec (fx+ (if (has pm bn) (get pm bn) 0) d))
+           (c0 (get pc tgt)) (c (if c0 (fx+ c0 d) d)) (pc1 (if (fx> c 0) (put pc tgt c) (del pc tgt)))
+           (pm0 (get pr tgt)) (pm (if pm0 pm0 (map))) (ec0 (get pm bn)) (ec (if ec0 (fx+ ec0 d) d))
            (pm1 (if (fx> ec 0) (put pm bn ec) (del pm bn)))
            (pr1 (if (fx> (map-len pm1) 0) (put pr tgt pm1) (del pr tgt))))
       (xa-be-leaf-rw-idx-edges (cons pc1 pr1) bn (cdr rs) d))))
@@ -147,19 +147,19 @@
         ((and (eq (car (car os)) 'var) (stringp (nth 1 (car os))))
          (let* ((nm (nth 1 (car os))) (usm (car st)) (sb (cdr st))
                 (usm1 (if (not (mapp usm)) usm (let* ((m0 (if (has usm nm) (get usm nm) (map)))
-                         (e0 (if (has m0 sk) (get m0 sk) nil))
+                         (e0 (get m0 sk))
                          (m1 (if sv
                                (let ((c (fx+ (if e0 (cdr e0) 0) d)))
                                  (if (fx> c 0) (put m0 sk (cons sv c)) (del m0 sk)))
                                (let* ((zm0 (if e0 (nth 2 (car e0)) (map)))
-                                      (ze0 (if (has zm0 zid) (get zm0 zid) nil))
+                                      (ze0 (get zm0 zid))
                                       (ic (fx+ (if ze0 (cdr ze0) 0) d))
                                       (zm1 (if (fx> ic 0) (put zm0 zid (cons ins ic)) (del zm0 zid)))
                                       (tc (fx+ (if e0 (cdr e0) 0) d)))
                                  (if (fx> (map-len zm1) 0) (put m0 sk (xa-cl3 bn 'z0 zm1 tc)) (del m0 sk))))))
                     (if (fx> (map-len m1) 0) (put usm nm m1) (del usm nm)))))
                 (sb1 (if (not (and (mapp sb) (has sb nm))) sb
-                       (let* ((df (if (has dm nm) (get dm nm) nil))
+                       (let* ((df (get dm nm))
                               (a (if (and (pairp df) (not (eq (cdr df) 'param))) (xa-be-leaf-rw-shl-amt (cdr df)) nil)))
                          (if (and a (or (null ins) (not (xa-be-leaf-rw-sar-g-inst-ok-p ins nm a))))
                            (put sb nm (fx+ (get sb nm) d)) sb)))))
@@ -263,7 +263,7 @@
       (t
        (let* ((zseq0 (if (mapp (get ref "zseq")) (get ref "zseq") (map)))
               (nxt0 (if (numberp (get ref "znxt")) (get ref "znxt") 1))
-              (ozs (if (has zseq0 bn) (get zseq0 bn) nil))
+              (ozs (get zseq0 bn))
               (sp (xa-be-leaf-rw-zseq-splice old-is ozs old news nxt0 nil))
               (oz (nth 0 sp))
               (nzs (nth 1 sp))
@@ -346,7 +346,7 @@
                 (xa-be-leaf-rb-term b) (xa-be-leaf-rb-attrs b)) acc)))))
 
 ;; Block record of name nm, or nil.
-(def xa-be-leaf-rw-blk (ref nm) (let ((m (get ref "blk"))) (if (has m nm) (get m nm) nil)))
+(def xa-be-leaf-rw-blk (ref nm) (let ((m (get ref "blk"))) (get m nm)))
 
 ;; Replace (or add) block record b, incrementally updating `defm`/`uc`/`useb`/`pc`/`preds` on changed parts only.
 (def xa-be-leaf-rw-put-blk (ref b)
@@ -450,7 +450,7 @@
     (t (xa-be-leaf-rw-count-ops (cdr os) nm n))))
 
 ;; Number of reads of SSA name nm anywhere in ref (O(1) via incremental `uc` index).
-(def xa-be-leaf-rw-nuses (ref nm) (let ((uc (get ref "uc"))) (if (has uc nm) (get uc nm) 0)))
+(def xa-be-leaf-rw-nuses (ref nm) (let ((n (get (get ref "uc") nm))) (if n n 0)))
 
 ;; Append exact `(bn 'inst ins)` sites across sorted integer `zid` keys `ks` of `zmap` onto `acc`.
 (def- xa-be-leaf-rw-zmap-emit (bn zm ks acc)
@@ -467,9 +467,9 @@
 (def xa-be-leaf-rw-sites-u (ref nm)
   (let ((usm (get ref "usm")))
     (if (mapp usm)
-      (let ((m (if (has usm nm) (get usm nm) nil)))
+      (let ((m (get usm nm)))
         (if (null m) nil (map-fold (lambda (acc _sk e) (xa-be-leaf-rw-usm-emit e acc nil)) nil m)))
-      (let* ((ub (get ref "useb")) (bm (if (has ub nm) (get ub nm) nil)))
+      (let* ((ub (get ref "useb")) (bm (get ub nm)))
         (if (null bm) nil
           (map-fold (lambda (acc bn _c)
                       (let* ((b (xa-be-leaf-rw-blk ref bn))
@@ -480,8 +480,8 @@
 ;; Use sites of nm: list of `(blkname kind inst)`; O(deg(nm) log deg(nm)) via `usm` when warmed, else `useb` scan.
 (def xa-be-leaf-rw-sites (ref nm)
   (let ((usm (get ref "usm"))) (if (mapp usm)
-      (let ((m (if (has usm nm) (get usm nm) nil))) (if (null m) nil (xa-be-leaf-rw-sites-mkeys m (map-keys m) nil)))
-      (let* ((ub (get ref "useb")) (bm (if (has ub nm) (get ub nm) nil)))
+      (let ((m (get usm nm))) (if (null m) nil (xa-be-leaf-rw-sites-mkeys m (map-keys m) nil)))
+      (let* ((ub (get ref "useb")) (bm (get ub nm)))
         (if (null bm) nil (xa-be-leaf-rw-sites-blks ref (map-keys bm) nm nil))))))
 ;; Collect site values from `m` in sorted key order `ks` (expanding `'z0` `zmap` buckets with exact live pointers).
 (def- xa-be-leaf-rw-sites-mkeys (m ks acc)
@@ -498,7 +498,7 @@
     (t (xa-be-leaf-rw-sites-insts bn (cdr is) nm acc))))
 
 ;; Defining `(blkname . inst)` of SSA name nm, `(blkname . 'param)` for a block parameter, or nil (O(1) via `defm`).
-(def xa-be-leaf-rw-def (ref nm) (let ((dm (get ref "defm"))) (if (and nm (has dm nm)) (get dm nm) nil)))
+(def xa-be-leaf-rw-def (ref nm) (if nm (get (get ref "defm") nm) nil))
 
 ;; Defining instruction of nm or nil.
 (def xa-be-leaf-rw-dinst (ref nm)
@@ -548,7 +548,7 @@
 
 ;; Replace every read of nm in ref by operand o, visiting only blocks in `useb[nm]`.
 (def xa-be-leaf-rw-subst (ref nm o)
-  (let* ((ub (get ref "useb")) (bm (if (has ub nm) (get ub nm) nil)))
+  (let* ((ub (get ref "useb")) (bm (get ub nm)))
     (if (null bm) ref (xa-be-leaf-rw-subst-blks ref (map-keys bm) nm o))))
 (def- xa-be-leaf-rw-subst-blks (ref names nm o)
   (if (null names) ref (let ((b (xa-be-leaf-rw-blk ref (car names)))) (xa-be-leaf-rw-subst-blks
@@ -663,7 +663,7 @@
 
 ;; Return the sole predecessor block name of `bn` iff `bn` has exactly one incoming CFG edge, else nil (strict O(1)).
 (def xa-be-leaf-rw-sole-pred (ref bn)
-  (let* ((pr (get ref "preds")) (pm (if (has pr bn) (get pr bn) nil)))
+  (let* ((pr (get ref "preds")) (pm (get pr bn)))
     (if (and (mapp pm) (fx= (map-len pm) 1))
       (map-fold (lambda (_a p0 cnt) (if (fx= cnt 1) p0 nil)) nil pm)
       nil)))
@@ -672,7 +672,7 @@
 ;; nm has 0 or 1 distinct predecessor via `preds[nm]` (scanned predecessor terminators and returned edges still cost
 ;; work), and scans `order` (O(V)) when nm has >= 2 distinct predecessor blocks to preserve block order.
 (def xa-be-leaf-rw-refs-to (ref nm)
-  (let* ((pr (get ref "preds")) (pm (if (has pr nm) (get pr nm) nil))) (cond ((null pm) nil)
+  (let* ((pr (get ref "preds")) (pm (get pr nm))) (cond ((null pm) nil)
       ((fx= (map-len pm) 1) (xa-be-leaf-rw-refs-to-blks ref (map-keys pm) nm nil))
       (t (xa-be-leaf-rw-refs-to-in ref (get ref "order") pm nm nil)))))
 (def- xa-be-leaf-rw-refs-to-blks (ref names nm acc)
@@ -925,7 +925,7 @@
 ;; True when SSA name nm is never read outside block bn (O(1) via incremental `useb` index: dead when absent from
 ;; `useb`, or strictly local when `useb[nm]` has exactly one entry, `bn`).
 (def xa-be-leaf-rw-local-name-p (ub bn nm)
-  (let ((bm (if (has ub nm) (get ub nm) nil))) (or (null bm) (and (fx= (map-len bm) 1) (has bm bn)))))
+  (let ((bm (get ub nm))) (or (null bm) (and (fx= (map-len bm) 1) (has bm bn)))))
 (def- xa-be-leaf-rw-local-names-p (ref bn names) (xa-be-leaf-rw-local-names-ub (get ref "useb") bn names))
 (def- xa-be-leaf-rw-local-names-ub (ub bn names)
   (cond ((null names) t)
@@ -1235,7 +1235,7 @@
 (def- xa-be-leaf-rw-r10-all-dead-uc-p (uc ns)
   (cond ((null ns) t) ((has uc (car ns)) nil) (t (xa-be-leaf-rw-r10-all-dead-uc-p uc (cdr ns)))))
 (def xa-be-leaf-rw-r10-batch-step (nm delm dm uc ub log)
-  (let* ((d (if (has dm nm) (get dm nm) nil)) (bn (if (and (pairp d) (not (eq (cdr d) 'param))) (car d) nil))
+  (let* ((d (get dm nm)) (bn (if (and (pairp d) (not (eq (cdr d) 'param))) (car d) nil))
          (ins (if bn (cdr d) nil))) (if (or (null ins) (not (xa-be-leaf-rw-pure-p ins))
             (not (xa-be-leaf-rw-r10-all-dead-uc-p uc (xa-be-x64-leaf-names (xa-air-inst-dsts ins) nil)))) 'fail
       (let* ((d0 (xa-be-leaf-rw-d0 ins)) (dm1 (xa-be-leaf-rw-idx-defs-ds dm bn ins (xa-air-inst-dsts ins) nil))
@@ -1302,7 +1302,7 @@
 (def- xa-be-leaf-rw-r10s-collect (ps as rp vb vb-chg sm)
   (if (or (null ps) (null as)) (list rp vb vb-chg sm)
     (let* ((pn (xa-air-v-param-name (car ps))) (an (xa-be-leaf-rw-vname (car as)))
-           (prp (if (has rp pn) (get rp pn) nil)) (arp (if (and an (has rp an)) (get rp an) nil)))
+           (prp (get rp pn)) (arp (if (and an (has rp an)) (get rp an) nil)))
       (if (or (and prp (null an)) (and prp arp (not (eq prp arp)))) 'fail
         (let* ((rp1 (if prp (del (if (null arp) (put rp an prp) rp) pn) rp)) (v-hit (and an (has vb pn)))
                (vb1 (if v-hit (put vb an t) vb)))
@@ -1501,7 +1501,7 @@
 
 ;; Follow invariant/single-pred non-entry block-parameter copies on SSA var `v` up to `fuel` hops to canonicalize aliases.
 (def- xa-be-leaf-rw-root-val (ref v fuel)
-  (if (or (fx<= fuel 0) (not (stringp v))) v (let* ((dm (get ref "defm")) (de (if (has dm v) (get dm v) nil))
+  (if (or (fx<= fuel 0) (not (stringp v))) v (let* ((dm (get ref "defm")) (de (get dm v))
            (e0 (car (get ref "order")))
            (bn (if (and (pairp de) (eq (cdr de) 'param) (not (equal (car de) e0))) (car de) nil))
            (b (if bn (xa-be-leaf-rw-blk ref bn) nil)) (ps (if b (xa-be-leaf-rb-params b) nil))
@@ -2368,7 +2368,7 @@
 
 ;; Push threshold candidate `v` onto `acc[ck]` skipping immediate duplicates.
 (def- xa-be-leaf-iv-thr-put (acc ck v)
-  (let ((cur (if (has acc ck) (get acc ck) nil)))
+  (let ((cur (get acc ck)))
     (if (and (pairp cur) (equal (car cur) v)) acc (put acc ck (cons v cur)))))
 
 ;; Record compare threshold against `lhs` (and its `addk` base when `lhs = base + off`) in block `bi`.
@@ -2781,9 +2781,6 @@
     (let* ((st1 (if (not (null r11s)) r11s (xa-be-x64-build-r11-state ir)))
            (r (xa-be-x64-him-loop ir nil (nth 0 st1) (nth 1 st1) (nth 2 st1) nil nil)))
       (cons (if (null r) ir r) st1))))
-
-;; Public O(N) MIR pass: hoist repeated `(142 base disp imm)` stores using dead/cached `r11` with exact CFG liveness.
-(def- xa-be-x64-hoist-imm-stores (ir) (car (xa-be-x64-hoist-imm-stores-st ir nil)))
 
 
 ;; Index `hot-ord` positions `bid -> pos` and block names `name -> bid` in one O(B) pass with linear `!map`s.

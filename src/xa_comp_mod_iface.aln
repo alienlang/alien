@@ -2664,10 +2664,6 @@
 ;; AIR-H module inline helper with explicit PGO debit `room` (`'auto` profile).
 (def- xa-air-opt-h-inline-mod-pgo-r (hmod allow-priv-p f64v-fl pgo room)
   (xa-air-opt-h-inline-mod-pgo-r-prof hmod allow-priv-p f64v-fl pgo room 'auto))
-;; Public AIR-H module inline entry (`keep-frames` preserves non-tail backtrace frames; `--wasm-compact` skips bloat).
-(def- xa-air-opt-h-inline-mod-pgo (hmod pgo)
-  (car (xa-air-opt-h-inline-mod-pgo-r hmod t nil pgo
-         (if (and (pairp hmod) (eq (car hmod) 'air-mod) (xa-pgo-replay-p pgo)) (xa-pgo-airh-init-room (xa-air-mod-funcs hmod)) 0))))
 
 ;;; ============================================================================
 ;;; 128-Bit Carry-Add (`l.add.c`) Canonicalization for `add`+`adc` Lowering

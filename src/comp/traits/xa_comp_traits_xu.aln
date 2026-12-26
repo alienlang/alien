@@ -2355,8 +2355,8 @@
     rm
     (let* ((a (nth 1 ci))
            (b (nth 2 ci))
-           (av (if (eq (xa-air-v-op-tag a) 'var) (xa-air-v-op-arg1 a) nil))
-           (bv (if (eq (xa-air-v-op-tag b) 'var) (xa-air-v-op-arg1 b) nil)))
+           (av (if (and (pairp a) (eq (car a) 'var)) (xa-air-v-op-arg1 a) nil))
+           (bv (if (and (pairp b) (eq (car b) 'var)) (xa-air-v-op-arg1 b) nil)))
       (if (and (null av) (null bv))
         rm
         (let* ((op0 (nth 0 ci))

@@ -22,8 +22,8 @@
 (def xa-be-a64-rcs-live-prep (rev-blks lbl-m (cs-mask i64) call-use-m (sv !i64-vec) (pos i64))
   (if (null rev-blks)
     (cons pos sv)
-    (let* ((blk (car rev-blks)) (bid (nth 0 blk)) (bu (nth 2 blk)) (nkill (fxxor 536870911 (nth 3 blk)))
-           (succ-lbls (nth 4 blk)) (exit-live (nth 5 blk)) (ft-bid (if (nth 6 blk) (fx+ bid 1) -1))
+    (let* ((blk (car rev-blks)) (bid (car blk)) (b2 (cddr blk)) (bu (car b2)) (b3 (cdr b2)) (nkill (fxxor 536870911 (car b3)))
+           (b4 (cdr b3)) (succ-lbls (car b4)) (b5 (cdr b4)) (exit-live (car b5)) (ft-bid (if (cadr b5) (fx+ bid 1) -1))
            (sl (if (null succ-lbls) nil (car succ-lbls))) (tbid0 (if (null sl) nil (get lbl-m sl)))
            (tgt-bid (if (null tbid0) -1 tbid0))
            (const-out
@@ -1830,13 +1830,6 @@
 ;; True when branch target `tgt` exits the function to a non-local noreturn trap or outlined epilogue (cannot reach a local label).
 (def- xa-be-a64-pro-nonlocal-exit-p (tgt) -> bool
   (and (stringp tgt) (or (xa-be-a64-str-pfx-p tgt "__xa_a64_epi_") (xa-set-has tgt (xa-be-a64-noreturn-traps)))))
-;; Branch target operand of a direct AArch64 branch instruction, or nil.
-(def- xa-be-a64-pro-br-tgt (ins)
-  (case (car ins)
-    ((b b-far) (nth 1 ins))
-    ((bcond bcond-far cbz cbz-far cbnz cbnz-far) (nth 2 ins))
-    ((tbz tbz-far tbnz tbnz-far) (nth 3 ins))
-    (else nil)))
 ;; Convert register list `rs` (`12..17`, `30`) into `(cons mask-12..17 check-30-p)`.
 (def- xa-be-a64-pro-rs-mask (rs (m i64) c30)
   (if (null rs)
@@ -2075,7 +2068,7 @@
   (if (null xs) (reverse acc)
     (let* ((i0 (car xs)) (r1 (cdr xs)) (al (xa-be-a64-noreturn-traps)))
       (cond
-        ((and (equal i0 '(stp-pre 29 30 31 -2)) (pairp r1) (equal (car r1) '(mov-rr 29 31))
+        ((and (eq (car i0) 'stp-pre) (equal i0 '(stp-pre 29 30 31 -2)) (pairp r1) (equal (car r1) '(mov-rr 29 31))
               (pairp (cdr r1)) (eq (car (cadr r1)) 'bl) (stringp (cadr (cadr r1))) (xa-set-has (cadr (cadr r1)) al)
               (pairp (cddr r1)) (equal (car (cddr r1)) '(brk 0)))
          (xa-be-a64-fold-lib-os-traps-fn (cdr (cddr r1)) (xa-cl2 'b (cadr (cadr r1)) acc)))

@@ -466,7 +466,7 @@
         (xa-jit-aln-canon (car fr) symalist jitvbase entry)))))
 
 ;; Function count from which `xa-jit-x64-from-cmod` fans its optimizer and codegen out over the worker pool
-;; (`xa-air-opt-hl-fns`, `xa-be-x64-jit-compile-irs`). A parallel map nested in a pool task runs inline, so a module
+;; (`xa-air-opt-hl-fns-opts`, `xa-be-x64-jit-compile-irs`). A parallel map nested in a pool task runs inline, so a module
 ;; this large compiles on the calling thread after the overlapped checks rather than inside one of their tasks (the
 ;; checks themselves, and the diagnostics lowering, are single-threaded).
 (def- xa-jit-aln-par-min () 24)

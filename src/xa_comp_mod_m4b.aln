@@ -650,7 +650,7 @@
     ((xa-air-m4b-full-runtime-ref-p (car cur)) t)
     (t (xa-air-m4b-any-full-rt-until-p (cdr cur) stop))))
 
-;; Single implementation of `xa-air-m4b-opt-l-fn-fused` with optional opt-notes (`on-p`), cross-chunk `lvsl` inlining, and outer AVX2 hoisting.
+;; Fused per-function AIR-L optimization with optional opt-notes (`on-p`), cross-chunk `lvsl` inlining, and outer AVX2 hoisting.
 (def xa-air-m4b-opt-l-fn-fused-on (ptw-p afn2 kd-ctx on-p)
   (let* ((loop-p (xa-air-opt-loop-enabled-p afn2))
          (lp (if (or (null kd-ctx) (not loop-p)) nil (get (car kd-ctx) '__lpres__)))
@@ -669,9 +669,6 @@
          (closed (and kd-ctx loop-p (get (car kd-ctx) '__nf32_closed__)))
          (out (if loop-p (xa-air-opt-l-f32k-fn (xa-air-opt-narrow-local-f32 (xa-air-opt-l-fold-sib-add-fn out1) closed) closed) out1)))
     (xa-on-ret out (xa-on-e res on-p) on-p)))
-
-;; Prescanned M4b fused AIR-L pipeline (wrapper over `xa-air-m4b-opt-l-fn-fused-on`).
-(def- xa-air-m4b-opt-l-fn-fused (ptw-p afn2 kd-ctx) (xa-air-m4b-opt-l-fn-fused-on ptw-p afn2 kd-ctx nil))
 
 ;; Lower and optimize one fused parallel M4b chunk with optional opt-notes (`on-p`), reusing pre-optimized `lvsl` leaves.
 (def- xa-air-m4b-par-fused-lower-loop-on (hfuncs data-kinds bclo-tbl jit-p bclo-seen bclo-acc rt-seen rt-acc pctx kd-ctx meta acc on-p ev)
@@ -1042,10 +1039,6 @@
     ((has keep (car names)) (xa-air-m4b-inline-sub-map (cdr names) m keep (put acc (car names) (get m (car names)))))
     (t (xa-air-m4b-inline-sub-map (cdr names) m keep acc))))
 
-;; Final candidate set for one compile: the private picks plus thin callees with their thin chains collapsed
-;; (relocated single core `xa-air-m4b-inline-final-cands-on` lives in `src/comp/xa_opt_notes.aln`).
-(def- xa-air-m4b-inline-final-cands (cands0 plan) (xa-air-m4b-inline-final-cands-on cands0 plan nil))
-
 ;; Pick an ordinary direct call whose result ABI agrees exactly with the normalized inlinee.
 (def- xa-air-m4b-inline-call-candidate (ins caller candidates)
   (let* ((args (xa-air-inst-args ins))
@@ -1155,10 +1148,6 @@
 (def xa-air-m4b-inline-air-one-on (fn candidates thin on-p)
   (xa-air-m4b-inline-air-one-res-on fn candidates thin nil on-p))
 
-;; Rewrite one caller with a small per-function expansion budget (`thin` names thin callees) and jump merging,
-;; skipping callers with zero matching `call` sites before allocating block-name maps.
-(def- xa-air-m4b-inline-air-one (fn candidates thin) (xa-air-m4b-inline-air-one-res-on fn candidates thin nil nil))
-
 ;; Rewrite callers under optional per-caller private reservation map `cres` (`nil` = unbounded up to 3/caller).
 (def xa-air-m4b-inline-air-fns-res (fns candidates thin cres acc)
   (if (null fns)
@@ -1166,11 +1155,6 @@
     (let ((fn (car fns)))
       (xa-air-m4b-inline-air-fns-res (cdr fns) candidates thin cres
         (cons (xa-air-m4b-inline-air-one-res-on fn candidates thin (xa-air-m4b-caller-res cres fn) nil) acc)))))
-
-;; Rewrite callers with a small per-function expansion budget (`thin` names the thin callees), retaining original
-;; exported definitions.
-(def- xa-air-m4b-inline-air-fns (fns candidates thin acc)
-  (xa-air-m4b-inline-air-fns-res fns candidates thin nil acc))
 
 ;; Count each terminator edge into a block (`blk-ref`, also inside `sw-arm`) in `cnt`.
 (def- xa-air-m4b-mj-count (ops cnt)
@@ -2474,10 +2458,6 @@
          (use-rc (not (null cr))) (chunks (if use-rc (car cr) (xa-air-lpt-partition (xa-air-weight-defs-loop defs nil) nchunks))))
     (list chunks use-rc (nth 0 lres) (nth 1 lres) (nth 2 lres) (if use-rc (cdr cr) nil))))
 
-;; Backwards-compatible wrapper running both `-O1` leaf prep and `_rmv` co-location.
-(def- xa-air-m4b-o1-par-prep (cmod0 fn-sigs defs top-defs top-fn pure-clo nchunks)
-  (xa-air-m4b-o1-par-prep-opts cmod0 fn-sigs defs top-defs top-fn pure-clo nchunks t))
-
 ;;; ----------------------------------------------------------------------------
 ;;; Raw `rt_clo_*` Worker Scanning & Prescanned Bit-Identical M4b AIR-L Driver
 ;;; ----------------------------------------------------------------------------
@@ -2611,14 +2591,14 @@
 ;; 128=l.load, 256=or/xor/trunc/bswap, 512=l.shl, 1024=l.lt/le/gt/ge, 2048=l.storex, 8192=rt_b_str/equal, 262144=lo32-cand.
 (def- xa-air-m4b-l-op-mask-insts ((insts vec) (i i64) (n i64) (m i64)) -> i64
   (if (or (fx>= i n) (fx= (fxand m 274428) 274428)) m
-    (let* ((ins (vec-ref insts i)) (op0 (xa-air-inst-op ins)) (op (if (stringp op0) op0 (str op0))) (ln (len op))
+    (let* ((ins (vec-ref insts i)) (op0 (vec-ref ins 2)) (op (if (stringp op0) op0 (str op0))) (ln (len op))
            (c0 (if (fx>= ln 4) (byte op 0) 0))
            (bit
              (cond
                ((and (fx= c0 108) (fx= (byte op 1) 46))
                 (case (byte op 2)
                   (97 (if (and (fx= (fxand m 262144) 0) (or (equal op "l.and") (equal op "l.add"))
-                               (let ((as (xa-air-inst-args ins)))
+                               (let ((as (vec-ref ins 3)))
                                  (and (pairp as) (pairp (cdr as))
                                       (or (and (eq (xa-air-v-op-tag (car as)) 'imm-i) (equal (xa-air-v-op-arg1 (car as)) 4294967295))
                                           (and (eq (xa-air-v-op-tag (cadr as)) 'imm-i) (equal (xa-air-v-op-arg1 (cadr as)) 4294967295))))))
@@ -2636,7 +2616,7 @@
                              "l.fmul" "l.fdiv" "l.fsqrt" "l.ffloor" "l.fceil" "l.ftrunc") 32 0))
                   (else 0)))
                ((and (fx= c0 99) (fx= ln 7) (fx= (fxand m 8192) 0) (equal op "call.rt"))
-                (let ((cn (xa-air-v-callee-name (xa-air-inst-args ins))))
+                (let ((cn (xa-air-v-callee-name (vec-ref ins 3))))
                   (if (or (equal cn "rt_b_str") (equal cn "rt_b_equal")) 8192 0)))
                ((and (fx= c0 104) (fx>= ln 9) (fx= (byte op 2) 102)
                      (or (equal op "h.f64.box") (equal op "h.f64.unbox"))) 32)

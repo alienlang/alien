@@ -1480,7 +1480,7 @@
 
 ;; Root SSA name of a `var` operand through the refine/check substitution map, else nil.
 (def xa-air-h2l-vs-root (op subst)
-  (if (eq (xa-air-v-op-tag op) 'var) (xa-air-h2l-resolve-var (xa-air-v-op-arg1 op) subst 0) nil))
+  (if (and (pairp op) (eq (car op) 'var)) (xa-air-h2l-resolve-var (xa-air-v-op-arg1 op) subst 0) nil))
 ;; Constant non-negative index `k` of an element-read index operand (a raw `i64` immediate or a constant fixnum).
 (def- xa-air-h2l-vs-const-idx (io valtbl blocks)
   (let ((is-i64 (equal (xa-air-v-op-type io valtbl) "i64")))
@@ -1603,7 +1603,7 @@
       (let* ((t3 (cdr (cdr (cdr ve)))) (vb (car t3)) (vi (car (cdr t3))))
         (if (or (not (numberp vb)) (not (numberp vi)) (fx< vb 0) (fx< vi 0) (fx>= vb (vec-len blocks)))
           nil
-          (let ((insts (xa-air-blk-insts (vec-ref blocks vb))))
+          (let ((insts (vec-ref (vec-ref blocks vb) 4)))
             (if (fx>= vi (vec-len insts)) nil (vec-ref insts vi))))))))
 ;; Relation of a comparison opcode on fixnums as 'ge/'gt/'le/'lt/'eq, else nil.
 (def- xa-air-h2l-vs-rel (op)
@@ -1663,7 +1663,7 @@
 ;; raises the minimum length, and a true `len == N` edge also pins the exact length under that kind (which folds
 ;; later length reads verifying the same kind, and proves constant indices in bounds).
 (def- xa-air-h2l-vs-cond-fact (c-op truth valtbl blocks lenof ml)
-  (let ((ins (if (eq (xa-air-v-op-tag c-op) 'var) (xa-air-h2l-vs-def-inst (xa-air-v-op-arg1 c-op) valtbl blocks) nil)))
+  (let ((ins (if (and (pairp c-op) (eq (car c-op) 'var)) (xa-air-h2l-vs-def-inst (xa-air-v-op-arg1 c-op) valtbl blocks) nil)))
     (if (null ins)
       ml
       (let* ((rel (xa-air-h2l-vs-rel (str (xa-air-inst-op ins)))) (args (xa-air-inst-args ins)))
@@ -1671,8 +1671,8 @@
           ml
           (let* ((a (nth 0 args))
                  (b (nth 1 args))
-                 (ra (if (eq (xa-air-v-op-tag a) 'var) (xa-sb-get-val (xa-air-v-op-arg1 a) lenof) nil))
-                 (rb (if (eq (xa-air-v-op-tag b) 'var) (xa-sb-get-val (xa-air-v-op-arg1 b) lenof) nil))
+                 (ra (if (and (pairp a) (eq (car a) 'var)) (xa-sb-get-val (xa-air-v-op-arg1 a) lenof) nil))
+                 (rb (if (and (pairp b) (eq (car b) 'var)) (xa-sb-get-val (xa-air-v-op-arg1 b) lenof) nil))
                  (kb (if (null ra) nil (xa-air-h2l-const-fixnum b valtbl blocks)))
                  (ka (if (or (not (null ra)) (null rb)) nil (xa-air-h2l-const-fixnum a valtbl blocks)))
                  (rp (if (null kb) rb ra))

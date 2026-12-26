@@ -1045,10 +1045,6 @@
       (xa-air-par-vhl-list-on (cdr fns) data-kinds vctx (cons (xa-on-v r3 on-p) acc) on-p
         (if on-p (xa-on-cat (xa-on-cat ev (xa-on-e r1 on-p)) (xa-on-e r3 on-p)) nil)))))
 
-;; Run AIR-H opt, optional AIR-H verification, H-to-L lowering, and AIR-L opt over one chunk of functions.
-(def- xa-air-par-vhl-list (fns data-kinds vctx acc)
-  (xa-air-par-vhl-list-on fns data-kinds vctx acc nil nil))
-
 ;; Partition `items` evenly across `nworkers` tasks with disjoint base IDs for `pmap-vec` execution.
 (def xa-air-split-chunks-loop (items k nworkers q r id0 id-step a1 a2 a3 a4 a5 acc)
   (if (>= k nworkers)

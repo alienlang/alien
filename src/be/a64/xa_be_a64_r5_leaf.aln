@@ -888,14 +888,14 @@
               (pairp (cdr xs)) (equal (cadr xs) '(mov-rr 29 31)))
          (xa-be-a64-pp-priv-frame-p (cddr xs) t t))
         ((or (and (eq op 'ldp-post) (equal (nth 1 ins) 29) (equal (nth 2 ins) 30) (equal (nth 3 ins) 31))
-             (equal ins '(mov-rr 31 29))
+             (and (eq op 'mov-rr) (equal (nth 1 ins) 31) (equal ins '(mov-rr 31 29)))
              (and (eq op 'cmp-sp) (equal (nth 1 ins) 31) (not (equal (nth 2 ins) 29)) (not (equal (nth 2 ins) 31)))
-             (and (case op ((add-i sub-i add-i12 sub-i12) t) (else nil))
-                  (equal (nth 1 ins) 31) (equal (nth 2 ins) 31)))
+             (and (equal (nth 1 ins) 31) (equal (nth 2 ins) 31) (case op ((add-i sub-i add-i12 sub-i12) t) (else nil))))
          (xa-be-a64-pp-priv-frame-p (cdr xs) has-pro seen-body))
         ((eq op 'lbl)
          (xa-be-a64-pp-priv-frame-p (cdr xs) has-pro t))
-        ((case op ((b b-far bcond bcond-far bl ret brk nop yield dmb-ish dsb-ish isb) t) (else nil))
+        ((case op ((b bcond bl b-far bcond-far ret brk nop yield dmb-ish dsb-ish isb) t) ((movz cmp-i cbz cbnz)
+           (not (or (equal (nth 1 ins) 29) (equal (nth 2 ins) 29) (equal (nth 3 ins) 29)))) (else nil))
          (xa-be-a64-pp-priv-frame-p (cdr xs) has-pro seen-body))
         ((case op ((ldr-x ldur-x ldr-w ldur-w ldrsw-x ldursw-x ldr-h ldur-h ldrsh-x ldursh-x
                     ldr-b ldur-b ldrsb-x ldursb-x ldr-d ldur-d ldr-s ldur-s ldr-q ldur-q) t) (else nil))
@@ -1062,18 +1062,13 @@
 ;; True when opcode `op` is a pure single-GPR-def whose operand 1 can be retargeted to an immediately following `mov-rr`.
 (def- xa-be-a64-pp-retgt-ok-op-p (op)
   (case op
-    ((movz movn add-i add-i12 sub-i sub-i12
-      add-r sub-r add-r-lsl add-r-lsr add-r-asr sub-r-lsl sub-r-lsr sub-r-asr
-      and-r bic-r orr-r eor-r orn-r and-r-lsl and-r-lsr and-r-asr orr-r-lsl orr-r-lsr orr-r-asr eor-r-lsl eor-r-lsr eor-r-asr
-      mul smulh umulh sdiv udiv udiv32 madd msub
-      and-bm and-bm0 orr-bm orr-bm0 eor-bm eor-bm0
-      lslv lsrv asrv rorv rorv32 ror-i32 ror-i64 ubfm sbfm rbit clz rev rev32 neg-r mvn-r mvn-w
-      cset csel csinc csinv csneg adr-lbl adr-lbl-add fmov-xd fmov-xs fcvtzs-xd
-      v-umov-b v-umov-h v-umov-s v-umov-d v-smov-b v-smov-h v-smov-s
-      ldr-x ldur-x ldr-w ldur-w ldrsw-x ldursw-x ldr-h ldur-h ldrsh-x ldursh-x
-      ldr-b ldur-b ldrsb-x ldursb-x
-      ldr-rx ldr-rw ldrsw-rx ldr-rh ldrsh-rx ldr-rb ldrsb-rx)
-     t)
+    ((mov-rr bcond cmp-i stur-x) nil) ((ldur-x movz and-bm) t) ((lbl bl ldp-off cmp-r stp-off str-x b tst-bm) nil)
+    ((add-i ubfm ldr-x sbfm sub-i add-r csel sub-r) t)
+    ((orr-r mul add-r-lsl cset orr-r-lsl add-i12 adr-lbl-add movn ldr-rb orr-bm lslv ldr-rx and-r ldr-rw madd asrv adr-lbl lsrv add-r-asr
+      eor-r msub udiv ldur-b neg-r csinc and-r-lsr sdiv ldur-w eor-bm sub-i12 and-r-lsl sub-r-lsl add-r-lsr bic-r ldrsb-rx orr-bm0 sub-r-lsr
+      and-r-asr eor-r-lsl ldrsw-rx ldr-rh ldursb-x rev32 csinv csneg eor-r-asr clz ldursw-x ldur-h sub-r-asr v-smov-b eor-r-lsr ldrsh-rx
+      rbit mvn-r smulh udiv32 orr-r-lsr ldr-b ldursh-x orn-r orr-r-asr umulh and-bm0 eor-bm0 rorv rorv32 ror-i32 ror-i64 rev mvn-w fmov-xd
+      fmov-xs fcvtzs-xd v-umov-b v-umov-h v-umov-s v-umov-d v-smov-h v-smov-s ldr-w ldrsw-x ldr-h ldrsh-x ldrsb-x) t)
     (else nil)))
 
 ;; Fold `(orr-bm/orr-bm0 r 31 immr imms)` + `(and-r/orr-r/eor-r/tst-r ...)` using `r` into 1-insn `*-bm`/`*-bm0`.
@@ -1682,16 +1677,14 @@
 ;; True when AArch64 IR opcode `op` never defines any GPR `0..28` (zero-alloc fast skip for `peep-live-ud`).
 (def- xa-be-a64-acse-nodef-p (op)
   (case op
-    ((lbl b b-far bcond bcond-far cbz cbz-far cbnz cbnz-far tbz tbz-far tbnz tbnz-far
-      cmp-i cmn-i cmp-i12 cmn-i12 cmp-r cmp-sp cmp-r-asr63 cmp-r-lsl cmp-r-lsr cmp-r-asr ccmp-i
-      tst-bm tst-bm0 tst-r tst-r-lsl tst-r-lsr tst-r-asr
-      str-x stur-x str-w stur-w str-h stur-h str-b stur-b str-rx str-rw str-rh str-rb stp-off
-      str-d stur-d str-s stur-s str-q stur-q str-rd str-rs str-rq stp-d-off stp-q-off
-      ldr-d ldur-d ldr-s ldur-s ldr-q ldur-q ldr-rd ldr-rs ldr-rq ldp-d-off ldp-q-off
-      fcmp-d fcmp-d0 fcmp-s fcmp-s0 fadd-d fsub-d fmul-d fdiv-d fsqrt-d fneg-d fabs-d fmadd-d fmsub-d fcsel-d fmov-dd fmov-dx scvtf-dx
-      fadd-s fsub-s fmul-s fdiv-s fsqrt-s fneg-s fabs-s fmadd-s fmsub-s fcsel-s fmov-ss fmov-sx fcvt-ds fcvt-sd
-      v-fmul-d2e v-fmul-s4e v-fmul-s2e
-      ret brk nop yield dmb-ish dmb-osh dmb-ishld dmb-oshld dsb-ish dsb-ishst dsb-sy isb) t)
+    ((mov-rr ldur-x movz) nil) ((bcond cmp-i stur-x lbl) t) ((and-bm add-i bl ldp-off ubfm ldr-x sbfm sub-i add-r csel) nil)
+    ((cmp-r stp-off str-x b tst-bm) t)
+    ((cmp-sp cbz cbnz ret brk cmp-r-asr tbnz ccmp-i stp-q-off cmp-i12 ldur-q stur-q str-rb tbz cmp-r-lsl str-rx str-rw cmn-i stur-b stur-w
+      cmp-r-lsr ldp-q-off ldr-rq dmb-ish str-rq str-b stur-h tst-r isb cmn-i12 str-rh fcmp-d ldur-d ldr-rd str-w ldr-q b-far bcond-far
+      cbz-far cbnz-far tbz-far tbnz-far cmp-r-asr63 tst-bm0 tst-r-lsl tst-r-lsr tst-r-asr str-h str-d stur-d str-s stur-s str-q str-rd
+      str-rs stp-d-off ldr-d ldr-s ldur-s ldr-rs ldp-d-off fcmp-d0 fcmp-s fcmp-s0 fadd-d fsub-d fmul-d fdiv-d fsqrt-d fneg-d fabs-d fmadd-d
+      fmsub-d fcsel-d fmov-dd fmov-dx scvtf-dx fadd-s fsub-s fmul-s fdiv-s fsqrt-s fneg-s fabs-s fmadd-s fmsub-s fcsel-s fmov-ss fmov-sx
+      fcvt-ds fcvt-sd v-fmul-d2e v-fmul-s4e v-fmul-s2e nop yield dmb-osh dmb-ishld dmb-oshld dsb-ish dsb-ishst dsb-sy) t)
     (else nil)))
 
 ;; 29-bit dependency bitmask (dst + optional src reg) of one available-expression entry `(d . e)`.

@@ -723,7 +723,7 @@
 ;; Single implementation of `xa-air-opt-l-inline-ro-loop-fns` (exact callsite capture when `on-p`, preserves `eq` on noop).
 (def xa-air-opt-l-inline-ro-loop-fns-on (fns on-p) (let ((cands (xa-air-l-inl-cands fns (xa-air-opt-ll-cnt-fns fns (map)) (map))))
     (if (fx= (map-len cands) 0) (xa-on-ret fns nil on-p) (xa-on-ll-map-fns fns fns cands 140 'roloop on-p nil (if on-p (list (xa-on-ev-snap 'roloop)) nil) nil))))
-;; Single implementation of `xa-air-opt-r16-inl-leaf-pwf-fns-ex` (monotone gross-work bounded in `xa_air_opt_twin.aln`).
+;; R16 leaf inlining and PWF over `fns` (monotone gross-work bounded in `xa_air_opt_twin.aln`).
 (def xa-air-opt-r16-inl-leaf-pwf-fns-ex-on (fns ptw-m bad0 snap on-p)
   (let ((r (xa-air-twin-r16il-ex-on fns ptw-m bad0 snap (map) on-p)))
     (xa-on-ret (nth 0 r) (nth 1 r) on-p)))
@@ -759,7 +759,7 @@
     (xa-on-ret (xa-air-opt-narrow-f32 f3 bad1 cw-ctx) ev1 on-p)))
 ;; Single implementation of `xa-air-opt-r5-post-mod-data` without closed-world context.
 (def xa-air-opt-r5-post-mod-data-on (fns mod-data on-p) (xa-air-opt-r5-post-mod-data-gw-on fns mod-data nil (map) on-p))
-;; Single implementation of `xa-air-opt-r4-post-mod-data` threading optional `cw-ctx` and shared `gw-m` to `r5`.
+;; R4 post-module-data stage threading optional `cw-ctx` and shared `gw-m` to `r5`.
 (def xa-air-opt-r4-post-mod-data-gw-on (fns0 mod-data cw-ctx gw0 on-p)
   (xa-air-opt-r5-post-mod-data-gw-on
     (xa-air-opt-r4-ge-leaf-spec-fns
@@ -782,7 +782,7 @@
          (r2 (xa-on-sl-iter v1u 4 t on-p (xa-on-e r1 on-p)))
          (v2 (xa-on-v r2 on-p)))
     (xa-on-ret (xa-air-opt-l-sl-post-alg v2 v2 nil nil) (xa-on-e r2 on-p) on-p)))
-;; Monotone-budgeted `xa-air-opt-r3-inl-pwf-fns` returning `(list fns' ev gw-out)` for shared R3->R16 ledger threading.
+;; Monotone-budgeted R3 inlining and PWF returning `(list fns' ev gw-out)` for shared R3->R16 ledger threading.
 (def xa-air-opt-r3-inl-pwf-fns-gw-on (fns cw-ctx mod-data gw-in on-p)
   (let* ((ptw-m (xa-air-r3-ptw-twins-map fns)) (has-p (fx> (map-len ptw-m) 0))
          (u0 (if has-p (xa-air-twin-r3-unroll-list fns fns nil ptw-m gw-in nil nil) (cons fns gw-in)))
@@ -805,10 +805,10 @@
          (f2s (if (eq f2u fns) f2u (xa-air-ptw-strip-dead-wraps f2u mod-data cw-ctx)))
          (out (if (or (eq f2s fns) (eq cw-ctx 'subset)) f2s (xa-air-ptw-prune-dead-callees f2s mod-data cw-ctx))))
     (list out (nth 1 r2) gw4)))
-;; Monotone-budgeted `xa-air-opt-r3-inl-pwf-fns` with optional `cw-ctx` (discards output `gw-m`).
+;; Monotone-budgeted R3 inlining and PWF with optional `cw-ctx` (discards output `gw-m`).
 (def- xa-air-opt-r3-inl-pwf-fns-cw-on (fns cw-ctx mod-data on-p)
   (let ((r (xa-air-opt-r3-inl-pwf-fns-gw-on fns cw-ctx mod-data (map) on-p))) (xa-on-ret (nth 0 r) (nth 1 r) on-p)))
-;; Single implementation of `xa-air-opt-r3-inl-pwf-fns` on a function subset (`cw-ctx = 'subset`, skips whole-module strip/prune).
+;; R3 inlining and PWF on a function subset (`cw-ctx = 'subset`, skips whole-module strip/prune).
 (def xa-air-opt-r3-inl-pwf-fns-on (fns on-p) (xa-air-opt-r3-inl-pwf-fns-cw-on fns 'subset nil on-p))
 ;; Single implementation of `xa-air-opt-r2-post-mod-data` threading optional `cw-ctx` and shared R3->R16 `gw-m`.
 (def xa-air-opt-r2-post-mod-data-cw-on (fns mod-data cw-ctx on-p) (cond ((not (xa-air-opt-par-any-loop-opt-p fns)) (xa-on-ret fns nil on-p))

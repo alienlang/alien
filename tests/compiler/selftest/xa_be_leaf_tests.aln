@@ -741,6 +741,8 @@
       ("r2-nested-inner-header-undecided" (xa-be-leaf-iv-decision ns (xa-be-leaf-iv-bidx ns "ih")) nil)
       ("r2-nested-no-stale-ef" (xa-be-leaf-iv-ef-stale (get ns "ef") (xa-be-leaf-iv-bidx ns "ih") nil) nil)
       ("r2-chk-rejects-stale-bot-ef" (xa-be-leaf-iv-chk-all (put ns "ef" (put (get ns "ef") (cat (str (xa-be-leaf-iv-bidx ns "ih")) ":1") 'bot)) (get ns "rpo")) nil)
+      ("r2-chk-rejects-forged-bot-env" (xa-be-leaf-iv-chk-all (put ns "env" (put (get ns "env") (xa-be-leaf-iv-bidx ns "ibody") 'bot)) (get ns "rpo")) nil)
+      ("r2-chk-rejects-forged-bot-hdr-env" (xa-be-leaf-iv-chk-all (put ns "env" (put (get ns "env") (xa-be-leaf-iv-bidx ns "ih") 'bot)) (get ns "rpo")) nil)
       ("r2-select-i32-top" (xa-be-leaf-iv-top-p (xa-be-leaf-iv-base sl "s")) t))))
 
 ;; Emit a P4 tag-0/tag-6 type-guard triple (`blk` -> `ok`/`orn` -> `ortr` type trap).

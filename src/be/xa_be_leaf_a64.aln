@@ -836,11 +836,11 @@
      (let* ((ins (vec-ref code p)) (op (car ins)))
        (cond
          ((eq op 'lbl)
-          (let* ((l (nth 1 ins)) (prev (if (has seen l) (get seen l) nil)) (st (cons cur sar-p)))
+          (let* ((l (nth 1 ins)) (prev (get seen l)) (st (cons cur sar-p)))
             (cond
               ((member st prev) t)
               ((or (fx= p 0) (and (not (has preds l)) (fx< (xa-be-leaf-mir-fall-pred code p "aarch64") 0))) nil)
-              (t (xa-be-a64-leaf-wpreds code preds (if (has preds l) (get preds l) nil) (xa-be-leaf-mir-fall-pred code p "aarch64")
+              (t (xa-be-a64-leaf-wpreds code preds (get preds l) (xa-be-leaf-mir-fall-pred code p "aarch64")
                    cur sar-p w zin ra-s (put seen l (cons st prev)) (fx- fuel 1))))))
          ((fx< cur 0)
           (cond
@@ -897,12 +897,12 @@
      (let* ((ins (vec-ref code p)) (op (car ins)))
        (cond
          ((eq op 'lbl)
-          (let* ((l (nth 1 ins)) (prev (if (has seen l) (get seen l) nil)) (fp (xa-be-leaf-mir-fall-pred code p "aarch64")))
+          (let* ((l (nth 1 ins)) (prev (get seen l)) (fp (xa-be-leaf-mir-fall-pred code p "aarch64")))
             (cond
               ((member r prev) t)
               ((fx= p 0) (and (not (has preds l)) (xa-be-x64-leaf-in-p r zin)))
               ((and (not (has preds l)) (fx< fp 0)) nil)
-              (t (xa-be-a64-leaf-zpreds code preds (if (has preds l) (get preds l) nil) fp r zin (put seen l (cons r prev)) (fx- fuel 1))))))
+              (t (xa-be-a64-leaf-zpreds code preds (get preds l) fp r zin (put seen l (cons r prev)) (fx- fuel 1))))))
          ((not (xa-be-a64-leaf-writes-p ins r)) (xa-be-a64-leaf-zwalk code preds (fx- p 1) r zin seen (fx- fuel 1)))
          ((not (equal (nth 1 ins) r)) nil)
          (t (xa-be-a64-leaf-zdef code preds p ins op r zin seen (fx- fuel 1) (fxshr fuel 1))))))))
@@ -996,7 +996,7 @@
          (let ((l (nth 1 ins)) (fp (xa-be-leaf-mir-fall-pred code p "aarch64")))
            (if (or (has seen l) (fx= p 0) (and (not (has preds l)) (fx< fp 0)))
              nil
-             (xa-be-a64-leaf-bpreds code preds (if (has preds l) (get preds l) nil) fp cur loc ra-s dirty (put seen l t) (fx- fuel 1))))
+             (xa-be-a64-leaf-bpreds code preds (get preds l) fp cur loc ra-s dirty (put seen l t) (fx- fuel 1))))
          (let ((c1 (xa-be-a64-leaf-chain-src code p ins cur loc ra-s)))
            (cond
              ((and (not dirty) (xa-be-a64-leaf-copy-into-loc-p ins cur loc ra-s)) t)

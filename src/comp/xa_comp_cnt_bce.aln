@@ -2664,9 +2664,9 @@
 ;; Collect single-dst pure-sinkable vars in non-cold blocks into linear `!map` `acc`.
 (def- xa-air-r1-cold-cands-iv ((iv vec) (i i64) (n i64) vt (acc !map)) -> !map
   (if (fx>= i n) acc
-    (let* ((ins (vec-ref iv i)) (ds (xa-air-inst-dsts ins))
-           (ok (and (pairp ds) (null (cdr ds)) (xa-air-r1-pure-sink-op-p (xa-air-opt-licm-opstr (xa-air-inst-op ins)))
-                    (xa-air-r1-no-val-args-p (xa-air-inst-args ins) vt))))
+    (let* ((ins (vec-ref iv i)) (ds (vec-ref ins 1))
+           (ok (and (pairp ds) (null (cdr ds)) (xa-air-r1-pure-sink-op-p (xa-air-opt-licm-opstr (vec-ref ins 2)))
+                    (xa-air-r1-no-val-args-p (vec-ref ins 3) vt))))
       (xa-air-r1-cold-cands-iv iv (fx+ i 1) n vt (if ok (put acc (xa-air-v-dst-name (car ds)) t) acc)))))
 
 ;; Collect all non-cold pure-sinkable candidate var names across `blocks[b..nb)` into `!map` `acc`.
@@ -2681,17 +2681,17 @@
 (def xa-air-r1-sbr-cands ((blocks vec) (b i64) (nb i64) (iv vec) (i i64) (ni i64) is-lh lh-m vt (cands !map) (lh-shl !map))
   (cond
     ((fx< i ni)
-     (let* ((ins (vec-ref iv i)) (ds (xa-air-inst-dsts ins)))
+     (let* ((ins (vec-ref iv i)) (ds (vec-ref ins 1)))
        (if (not (and (pairp ds) (null (cdr ds))))
          (xa-air-r1-sbr-cands blocks b nb iv (fx+ i 1) ni is-lh lh-m vt cands lh-shl)
-         (let* ((op (xa-air-opt-licm-opstr (xa-air-inst-op ins)))
-                (ok (and (xa-air-r1-pure-sink-op-p op) (xa-air-r1-no-val-args-p (xa-air-inst-args ins) vt)))
+         (let* ((op (xa-air-opt-licm-opstr (vec-ref ins 2)))
+                (ok (and (xa-air-r1-pure-sink-op-p op) (xa-air-r1-no-val-args-p (vec-ref ins 3) vt)))
                 (dn (if ok (xa-air-v-dst-name (car ds)) nil))
                 ((c1 !map) (if ok (put cands dn b) cands))
                 ((l1 !map) (if (and ok is-lh (fx= (len op) 5) (equal op "l.shl")) (put lh-shl dn b) lh-shl)))
            (xa-air-r1-sbr-cands blocks b nb iv (fx+ i 1) ni is-lh lh-m vt c1 l1)))))
     ((fx>= (fx+ b 1) nb) (cons cands lh-shl))
-    (t (let* ((nb1 (fx+ b 1)) (niv (xa-air-blk-insts (vec-ref blocks nb1))))
+    (t (let* ((nb1 (fx+ b 1)) (niv (vec-ref (vec-ref blocks nb1) 4)))
          (xa-air-r1-sbr-cands blocks nb1 nb niv 0 (vec-len niv) (has lh-m nb1) lh-m vt cands lh-shl)))))
 
 ;; Update linear `!map` LCA `lm` for `v` used in block `b`, skipping non-candidates and pinned `def-blk` LCAs.

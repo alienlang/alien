@@ -2350,9 +2350,6 @@
          (nr (if local-p rels-acc
                (cons (list (fx+ pos (if (fx= hi 1) 5 4)) 'x64-pc32 skind lbl 0 (fx+ pos sz)) rels-acc))))
     (cons nb nr)))
-;; Pass 2 for relocatable .text (delegates to xa-obj-x64-pass2-code-gc).
-(def- xa-obj-x64-pass2-code (insts pos text-m data-m bss-m ext-m bytes-acc rels-acc)
-  (xa-obj-x64-pass2-code-gc insts pos text-m data-m bss-m ext-m bytes-acc rels-acc nil nil nil))
 ;; Pass 2 for relocatable .data: emit raw data bytes and record 64-bit relocations for quad-label entries.
 (def xa-obj-x64-pass2-data (insts pos text-m data-m bss-m ext-m bytes-acc rels-acc)
   (if (null insts)

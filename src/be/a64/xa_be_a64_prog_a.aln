@@ -870,23 +870,20 @@
 ;; True when `op` does NOT write GPR `(nth 1 ins)` (stores, compares/tests, cache/sysreg writes, FP/SIMD-dst ops).
 (def- xa-be-a64-fsrx-no-gpr-dst1-p (op) -> bool
   (case op
-    ((str-x stur-x str-w stur-w str-h stur-h str-b stur-b str-rx str-rw str-rh str-rb
-      str-d stur-d str-s stur-s str-q stur-q str-rd str-rs str-rq stp-off stp-d-off stp-q-off stp-pre
-      stlr-x stlr-w stlr-h stlr-b adr-str-x
-      cmp-r cmp-r-lsl cmp-r-lsr cmp-r-asr cmp-r-asr63 cmp-sp cmp-i cmp-i12 cmn-i cmn-i12 ccmp-i
-      tst-r tst-r-lsl tst-r-lsr tst-r-asr tst-bm tst-bm0
-      dc-cvau dc-cvac dc-civac dc-ivac ic-ivau msr-tpidr msr-sysreg
-      nop dmb-oshld dmb-osh dmb-ishld dmb-ish dsb-ish dsb-ishst dsb-sy isb wfi yield clrex align8 align16 align32
-      ldr-d ldur-d ldr-s ldur-s ldr-q ldur-q ldr-rd ldr-rs ldr-rq ldp-d-off ldp-q-off
-      fadd-d fsub-d fmul-d fdiv-d fsqrt-d fneg-d fabs-d frintm-d frintp-d frintz-d fmadd-d fmsub-d fcmp-d fcmp-d0 fcsel-d fmov-dd fmov-dx fmov-di scvtf-dx
-      fadd-s fsub-s fmul-s fdiv-s fsqrt-s fneg-s fabs-s fmadd-s fmsub-s fcmp-s fcmp-s0 fcsel-s fmov-ss fmov-sx fmov-si fcvt-ds fcvt-sd fcvt-sh fcvt-hs
-      cnt-8b addv-8b v-mov v-movi0 v-movi-b16 v-fmov-s4 v-fmov-d2 v-add v-sub v-mul v-mla v-smin v-smax v-umin v-umax v-uqadd v-uqsub v-uabd v-cmeq v-cmgt
-      v-fadd v-fsub v-fmul v-fmul-d2e v-fmul-s4e v-fmul-s2e v-fdiv v-fsqrt v-fmla v-fmls v-fcmeq v-fcmgt v-orr v-and v-eor v-bsl v-rev32
-      v-sha1c v-sha1p v-sha1m v-sha1su0 v-sha1h v-sha1su1 v-sha256h v-sha256h2 v-sha256su0 v-sha256su1
-      v-smull-h8 v-smull2-h8 v-smull-s4 v-smull2-s4 v-addp-s4 v-saddlp-s4 v-uaddlp-h8 v-uaddlp-s4 v-uaddlp-d2 v-sdot-s4 v-zip1-d v-zip2-d v-tbl1-16b
-      v-ushr v-usra v-sshr v-shl v-addv v-sminv v-smaxv v-dup-gpr v-dup-elt v-dup-s v-dup-d
-      v-fcvtl v-fcvtl2 v-fcvtl-h v-fcvtl2-h v-fcvtn-h v-fcvtn2-h v-ins-b1-8 v-sxtl v-addp-d v-faddp-d)
-     t)
+    ((mov-rr ldur-x movz bcond) nil) ((cmp-i stur-x) t) ((lbl and-bm add-i bl ldp-off ubfm ldr-x sbfm sub-i add-r b csel) nil)
+    ((cmp-r stp-off str-x tst-bm) t)
+    ((stp-pre cmp-sp cmp-r-asr ccmp-i stp-q-off cmp-i12 ldur-q stur-q str-rb cmp-r-lsl str-rx v-dup-gpr stlr-x str-rw cmn-i stur-b stur-w
+      cmp-r-lsr ldp-q-off ldr-rq dmb-ish str-rq str-b stur-h tst-r v-cmeq clrex isb cmn-i12 str-rh adr-str-x fcmp-d v-add v-smaxv ldur-d
+      ldr-rd str-w ldr-q str-h str-d stur-d str-s stur-s str-q str-rd str-rs stp-d-off stlr-w stlr-h stlr-b cmp-r-asr63 tst-r-lsl tst-r-lsr
+      tst-r-asr tst-bm0 dc-cvau dc-cvac dc-civac dc-ivac ic-ivau msr-tpidr msr-sysreg nop dmb-oshld dmb-osh dmb-ishld dsb-ish dsb-ishst
+      dsb-sy wfi yield align8 align16 align32 ldr-d ldr-s ldur-s ldr-rs ldp-d-off fadd-d fsub-d fmul-d fdiv-d fsqrt-d fneg-d fabs-d frintm-d
+      frintp-d frintz-d fmadd-d fmsub-d fcmp-d0 fcsel-d fmov-dd fmov-dx fmov-di scvtf-dx fadd-s fsub-s fmul-s fdiv-s fsqrt-s fneg-s fabs-s
+      fmadd-s fmsub-s fcmp-s fcmp-s0 fcsel-s fmov-ss fmov-sx fmov-si fcvt-ds fcvt-sd fcvt-sh fcvt-hs cnt-8b addv-8b v-mov v-movi0 v-movi-b16
+      v-fmov-s4 v-fmov-d2 v-sub v-mul v-mla v-smin v-smax v-umin v-umax v-uqadd v-uqsub v-uabd v-cmgt v-fadd v-fsub v-fmul v-fmul-d2e
+      v-fmul-s4e v-fmul-s2e v-fdiv v-fsqrt v-fmla v-fmls v-fcmeq v-fcmgt v-orr v-and v-eor v-bsl v-rev32 v-sha1c v-sha1p v-sha1m v-sha1su0
+      v-sha1h v-sha1su1 v-sha256h v-sha256h2 v-sha256su0 v-sha256su1 v-smull-h8 v-smull2-h8 v-smull-s4 v-smull2-s4 v-addp-s4 v-saddlp-s4
+      v-uaddlp-h8 v-uaddlp-s4 v-uaddlp-d2 v-sdot-s4 v-zip1-d v-zip2-d v-tbl1-16b v-ushr v-usra v-sshr v-shl v-addv v-sminv v-dup-elt v-dup-s
+      v-dup-d v-fcvtl v-fcvtl2 v-fcvtl-h v-fcvtl2-h v-fcvtn-h v-fcvtn2-h v-ins-b1-8 v-sxtl v-addp-d v-faddp-d) t)
     (else nil)))
 
 ;; True when `ins` writes GPR `x29` or `sp` (`31`) in any destination position.
@@ -1327,52 +1324,66 @@
 ;; True when `ins` is a straight-line non-control instruction (incl. PC-rel `adr-lbl`/`adr-lbl-add`/`adr-ldr-x`) eligible for identical-`b`-tail dedup.
 (def- xa-be-a64-btail-op-ok-p (ins) -> bool
   (case (car ins)
-    ((mov-rr movz movn movk add-i sub-i add-i12 sub-i12 add-r sub-r
-      add-r-lsl add-r-lsr add-r-asr sub-r-lsl sub-r-lsr sub-r-asr
-      and-r bic-r orr-r eor-r orn-r and-bm and-bm0 orr-bm orr-bm0 eor-bm eor-bm0
-      ubfm sbfm neg-r mvn-r mvn-w mul madd msub lslv lsrv asrv rorv clz rbit rev rev32
-      ldr-x ldur-x ldr-w ldur-w ldrsw-x ldursw-x ldr-h ldur-h ldrsh-x ldursh-x ldr-b ldur-b ldrsb-x ldursb-x
-      ldr-rx ldr-rw ldrsw-rx ldr-rh ldrsh-rx ldr-rb ldrsb-rx ldp-off
-      str-x stur-x str-w stur-w str-h stur-h str-b stur-b str-rx str-rw str-rh str-rb stp-off
-      ldr-d ldur-d ldr-s ldur-s ldr-q ldur-q ldp-d-off ldp-q-off
-      str-d stur-d str-s stur-s str-q stur-q stp-d-off stp-q-off
-      fmov-dd fmov-ss fmov-di fmov-si fmov-dx fmov-xd fmov-sx fmov-xs v-mov v-movi0
-      adr-lbl adr-lbl-add adr-ldr-x
-      csel csinc csinv csneg cset cmp-i cmp-r cmn-i tst-bm tst-r) t)
+    ((mov-rr ldur-x movz cmp-i stur-x and-bm) t) (bcond nil) ((lbl bl b) nil)
+    ((add-i ldp-off cmp-r stp-off str-x ubfm ldr-x sbfm sub-i add-r tst-bm csel movk sub-r) t)
+    ((orr-r adr-ldr-x mul add-r-lsl cset add-i12 adr-lbl-add movn ldr-rb orr-bm lslv ldr-rx and-r ldr-rw madd stp-q-off asrv adr-lbl
+      ldur-q stur-q str-rb lsrv str-rx add-r-asr eor-r str-rw msub cmn-i stur-b ldur-b neg-r csinc ldur-w eor-bm sub-i12 stur-w
+      sub-r-lsl add-r-lsr bic-r ldrsb-rx orr-bm0 sub-r-lsr ldp-q-off ldrsw-rx ldr-rh str-b ldursb-x stur-h tst-r rev32 csinv csneg clz
+      ldursw-x str-rh ldur-h sub-r-asr ldur-d ldrsh-rx mvn-r rbit ldr-b ldursh-x str-w ldr-q orn-r and-bm0 eor-bm0 mvn-w rorv rev
+      ldr-w ldrsw-x ldr-h ldrsh-x ldrsb-x str-h ldr-d ldr-s ldur-s ldp-d-off str-d stur-d str-s stur-s str-q stp-d-off fmov-dd fmov-ss
+      fmov-di fmov-si fmov-dx fmov-xd fmov-sx fmov-xs v-mov v-movi0) t)
     (else nil)))
 
-;; Take first `k` instructions from reversed `buf`, verifying veneer safety (`x16`/`x17` not live-in); returns `(cons fwd-list key)` or nil.
-(def- xa-be-a64-btail-take (buf (k i64) tgt (u i64) acc)
+;; Take the `k` instructions ending just before a `(b tgt)` from reversed prefix `rev` (skipping `xdbg_*` markers, stopping
+;; at any ineligible op), verifying veneer safety (`x16`/`x17` not live-in, unless `raw-p`); returns `(cons fwd-list key)` or nil.
+(def- xa-be-a64-btail-take (rev (k i64) tgt (u i64) acc raw-p)
   (cond
     ((fx<= k 0)
-     (if (fx= (fxand u 196608) 0)
+     (if (or raw-p (fx= (fxand u 196608) 0))
        (cons acc (cat (if (stringp tgt) (cat "s:" tgt) (cat "i:" (str tgt))) (cat "\t" (str acc))))
        nil))
-    ((null buf) nil)
+    ((null rev) nil)
+    ((xa-be-a64-xdbg-lbl-p (car rev)) (xa-be-a64-btail-take (cdr rev) k tgt u acc raw-p))
+    ((not (xa-be-a64-btail-op-ok-p (car rev))) nil)
+    (raw-p (xa-be-a64-btail-take (cdr rev) (fx- k 1) tgt u (cons (car rev) acc) raw-p))
     (t
-     (let* ((ins (car buf)) (ud (xa-be-a64-peep-live-ud ins 0 0 nil)))
+     (let* ((ins (car rev)) (ud (xa-be-a64-peep-live-ud ins 0 0 nil)))
        (if (fx= ud 536870911) nil
          (let* ((iu (fxand ud 536870911))
                 (id0 (fxshr ud 29))
                 (id (if (eq (car ins) 'movk) (fxor id0 (xa-be-a64-peep-gbit (nth 1 ins))) id0))
                 (nu (fxor iu (fxand u (fxxor 536870911 id)))))
-           (xa-be-a64-btail-take (cdr buf) (fx- k 1) tgt nu (cons ins acc))))))))
+           (xa-be-a64-btail-take (cdr rev) (fx- k 1) tgt nu (cons ins acc) raw-p)))))))
 
-;; Pass 1 of identical-`b`-tail dedup: count occurrences of each veneer-safe `k`-insn `(b tgt)` suffix.
-(def- xa-be-a64-btail-cnt (xs (k i64) all1-p buf cnts)
-  (if (null xs) cnts
-    (let* ((ins (car xs)) (op (car ins)))
-      (cond
-        ((xa-be-a64-xdbg-lbl-p ins) (xa-be-a64-btail-cnt (cdr xs) k all1-p buf cnts))
-        ((and (eq op 'b) (not (null (nth 1 ins))) (or (fx> k 1) all1-p (xa-be-a64-cold-err-sym-p (nth 1 ins))))
-         (let ((tk (xa-be-a64-btail-take buf k (nth 1 ins) 0 nil)))
-           (if (null tk)
-             (xa-be-a64-btail-cnt (cdr xs) k all1-p nil cnts)
-             (let* ((ky (cdr tk)) (cm (car cnts))
-                    (nv (fx+ 1 (if (has cm ky) (get cm ky) 0))))
-               (xa-be-a64-btail-cnt (cdr xs) k all1-p nil (cons (put cm ky nv) (or (cdr cnts) (fx>= nv 2))))))))
-        ((xa-be-a64-btail-op-ok-p ins) (xa-be-a64-btail-cnt (cdr xs) k all1-p (cons ins buf) cnts))
-        (t (xa-be-a64-btail-cnt (cdr xs) k all1-p nil cnts))))))
+;; Count every `(b tgt)` target into `tm` (`1` or `2+`); nil unless some target is shared by two branches (`dup-p`).
+(def- xa-be-a64-btail-tgts (xs (tm !map) dup-p)
+  (if (null xs) (if dup-p tm nil)
+    (let* ((ins (car xs)) (tgt (if (eq (car ins) 'b) (nth 1 ins) nil)))
+      (if (null tgt) (xa-be-a64-btail-tgts (cdr xs) tm dup-p)
+        (let ((c (get tm tgt))) (xa-be-a64-btail-tgts (cdr xs) (put tm tgt (if (null c) 1 2)) (or dup-p (not (null c)))))))))
+
+;; Reversed-prefix sites `(tgt . rev-prefix)` of every shared-target `(b tgt)`, or nil when no two branches share a target.
+(def- xa-be-a64-btail-sites (ir)
+  (let ((tm (xa-be-a64-btail-tgts ir (map) nil)))
+    (if (null tm) nil (xa-be-a64-btail-sites-loop (reverse ir) tm nil))))
+
+;; Collect the shared-target sites of reversed instruction list `rev`.
+(def- xa-be-a64-btail-sites-loop (rev tm acc)
+  (if (null rev) acc
+    (let* ((ins (car rev)) (tgt (if (eq (car ins) 'b) (nth 1 ins) nil)))
+      (xa-be-a64-btail-sites-loop (cdr rev) tm
+        (if (and (not (null tgt)) (equal (get tm tgt) 2)) (cons (cons tgt (cdr rev)) acc) acc)))))
+
+;; Pass 1 of identical-`b`-tail dedup: count each eligible `k`-insn `(b tgt)` suffix over `sites`; nil when none repeats.
+(def- xa-be-a64-btail-cnt (sites (k i64) all1-p raw-p cnts dup-p)
+  (if (null sites) (if dup-p cnts nil)
+    (let ((tgt (car (car sites))))
+      (if (not (or (fx> k 1) all1-p (xa-be-a64-cold-err-sym-p tgt)))
+        (xa-be-a64-btail-cnt (cdr sites) k all1-p raw-p cnts dup-p)
+        (let ((tk (xa-be-a64-btail-take (cdr (car sites)) k tgt 0 nil raw-p)))
+          (if (null tk) (xa-be-a64-btail-cnt (cdr sites) k all1-p raw-p cnts dup-p)
+            (let ((c (get cnts (cdr tk))))
+              (xa-be-a64-btail-cnt (cdr sites) k all1-p raw-p (put cnts (cdr tk) (if (null c) 1 (fx+ c 1))) (or dup-p (not (null c)))))))))))
 
 ;; Drop `k` non-`xdbg_*` instructions from the front of reversed `acc`, preserving interleaved `xdbg_*` in `dbg-rev`.
 (def- xa-be-a64-btail-pop-acc (acc (k i64) dbg-rev)
@@ -1383,28 +1394,25 @@
     (t (xa-be-a64-btail-pop-acc (cdr acc) (fx- k 1) dbg-rev))))
 
 ;; Pass 2 of identical-`b`-tail dedup: label first copy of each duplicated `k`-insn `(b tgt)` tail and branch from others.
-(def- xa-be-a64-btail-rw (xs (k i64) all1-p pfx cnts lbls (nid i64) buf acc chg)
+(def- xa-be-a64-btail-rw (xs (k i64) all1-p pfx cnts lbls (nid i64) acc chg)
   (if (null xs)
     (if chg (reverse acc) nil)
-    (let* ((ins (car xs)) (op (car ins)))
-      (cond
-        ((xa-be-a64-xdbg-lbl-p ins) (xa-be-a64-btail-rw (cdr xs) k all1-p pfx cnts lbls nid buf (cons ins acc) chg))
-        ((and (eq op 'b) (not (null (nth 1 ins))) (or (fx> k 1) all1-p (xa-be-a64-cold-err-sym-p (nth 1 ins))))
-         (let* ((tk (xa-be-a64-btail-take buf k (nth 1 ins) 0 nil))
-                (ky (if (null tk) nil (cdr tk)))
-                (n (if (and (not (null ky)) (has cnts ky)) (get cnts ky) 0)))
-           (if (fx< n 2)
-             (xa-be-a64-btail-rw (cdr xs) k all1-p pfx cnts lbls nid nil (cons ins acc) chg)
-             (let* ((pop (xa-be-a64-btail-pop-acc acc k nil))
-                    (base (car pop)) (dbgs (cdr pop)))
-               (if (has lbls ky)
-                 (xa-be-a64-btail-rw (cdr xs) k all1-p pfx cnts lbls nid nil
-                   (xa-cl2 'b (get lbls ky) (xa-rev-prepend dbgs base)) t)
-                 (let ((nlbl (cat pfx (str nid))))
-                   (xa-be-a64-btail-rw (cdr xs) k all1-p pfx cnts (put lbls ky nlbl) (fx+ nid 1) nil
-                     (cons ins (xa-rev-prepend (car tk) (xa-cl2 'lbl nlbl (xa-rev-prepend dbgs base)))) t)))))))
-        ((xa-be-a64-btail-op-ok-p ins) (xa-be-a64-btail-rw (cdr xs) k all1-p pfx cnts lbls nid (cons ins buf) (cons ins acc) chg))
-        (t (xa-be-a64-btail-rw (cdr xs) k all1-p pfx cnts lbls nid nil (cons ins acc) chg))))))
+    (let ((ins (car xs)))
+      (if (not (and (eq (car ins) 'b) (not (null (nth 1 ins))) (or (fx> k 1) all1-p (xa-be-a64-cold-err-sym-p (nth 1 ins)))))
+        (xa-be-a64-btail-rw (cdr xs) k all1-p pfx cnts lbls nid (cons ins acc) chg)
+        (let* ((tk (xa-be-a64-btail-take acc k (nth 1 ins) 0 nil nil))
+               (ky (if (null tk) nil (cdr tk)))
+               (n0 (if (null ky) nil (get cnts ky))))
+          (if (or (null n0) (fx< n0 2))
+            (xa-be-a64-btail-rw (cdr xs) k all1-p pfx cnts lbls nid (cons ins acc) chg)
+            (let* ((pop (xa-be-a64-btail-pop-acc acc k nil))
+                   (base (car pop)) (dbgs (cdr pop)))
+              (if (has lbls ky)
+                (xa-be-a64-btail-rw (cdr xs) k all1-p pfx cnts lbls nid
+                  (xa-cl2 'b (get lbls ky) (xa-rev-prepend dbgs base)) t)
+                (let ((nlbl (cat pfx (str nid))))
+                  (xa-be-a64-btail-rw (cdr xs) k all1-p pfx cnts (put lbls ky nlbl) (fx+ nid 1)
+                    (cons ins (xa-rev-prepend (car tk) (xa-cl2 'lbl nlbl (xa-rev-prepend dbgs base)))) t))))))))))
 
 ;; Fast zero-alloc check: true when `xs` has at least two unconditional `(b tgt)` instructions.
 (def- xa-be-a64-has-2-b-p (xs (n i64)) -> bool
@@ -1414,26 +1422,23 @@
     ((and (eq (car (car xs)) 'b) (not (null (nth 1 (car xs))))) (xa-be-a64-has-2-b-p (cdr xs) (fx+ n 1)))
     (t (xa-be-a64-has-2-b-p (cdr xs) n))))
 
-;; Deduplicate identical veneer-safe `k`-insn `(b tgt)` tails inside one function (zero-alloc when none exist).
-(def- xa-be-a64-dedup-b-tails-k (ir fn-lbl (k i64) all1-p)
-  (let ((cp (xa-be-a64-btail-cnt ir k all1-p nil (cons (map) nil))))
-    (if (not (cdr cp))
-      ir
-      (let ((r (xa-be-a64-btail-rw ir k all1-p (cat ".Lbt" (cat (str k) (cat "_" (cat fn-lbl "_")))) (car cp) (map) 0 nil nil nil)))
-        (if (null r) ir r)))))
+;; Deduplicate identical veneer-safe `(b tgt)` tails inside one function for each length from `k` down to `kmin`.
+(def- xa-be-a64-dedup-b-tails-ks (ir fn-lbl (k i64) (kmin i64) all1-p sites)
+  (if (or (fx< k kmin) (null sites)) ir
+    (let* ((cnts (xa-be-a64-btail-cnt sites k all1-p nil (map) nil))
+           (r (if (null cnts) nil
+                (xa-be-a64-btail-rw ir k all1-p (cat ".Lbt" (cat (str k) (cat "_" (cat fn-lbl "_")))) cnts (map) 0 nil nil))))
+      (if (null r) (xa-be-a64-dedup-b-tails-ks ir fn-lbl (fx- k 1) kmin all1-p sites)
+        (xa-be-a64-dedup-b-tails-ks r fn-lbl (fx- k 1) kmin all1-p (xa-be-a64-btail-sites r))))))
 
 ;; Multi-length identical-`b`-tail dedup (`k=5,4,3`; plus `k=2` and cold-target `k=1` for `'cold`, or all `k=2,1` for `t`).
+;; A repeated `k`-insn suffix repeats its shortest suffix too, so one raw count at `kmin` rejects functions without any repeated tail.
 (def xa-be-a64-dedup-b-tails (ir fn-lbl short-mode)
   (if (or (null fn-lbl) (xa-be-a64-has-ladr-p ir) (not (xa-be-a64-has-2-b-p ir 0)))
     ir
-    (let* ((r5 (xa-be-a64-dedup-b-tails-k ir fn-lbl 5 nil))
-           (r4 (xa-be-a64-dedup-b-tails-k r5 fn-lbl 4 nil))
-           (r3 (xa-be-a64-dedup-b-tails-k r4 fn-lbl 3 nil)))
-      (if (null short-mode)
-        r3
-        (let* ((all-p (not (eq short-mode 'cold)))
-               (r2 (xa-be-a64-dedup-b-tails-k r3 fn-lbl 2 all-p)))
-          (xa-be-a64-dedup-b-tails-k r2 fn-lbl 1 all-p))))))
+    (let ((sites (xa-be-a64-btail-sites ir)) (kmin (if (null short-mode) 3 1)) (all1-p (not (eq short-mode 'cold))))
+      (if (or (null sites) (null (xa-be-a64-btail-cnt sites kmin t t (map) nil))) ir
+        (xa-be-a64-dedup-b-tails-ks ir fn-lbl 5 kmin all1-p sites)))))
 
 ;; Emit `stp-off 31 31 0 q` (and trailing `str-x 31 0 off` if odd) zero-storing `n` bytes (`8..64`, mult of 8) at `[x0]`.
 (def- xa-be-a64-czm-emit-zeros ((off i64) (rem i64) acc)
@@ -1763,6 +1768,7 @@
                  (t nil))))))
     (cond
       ((or skip-fsrx-p (null air-l-fn) vol-p leaf-cl-p (xa-be-a64-has-ladr-p d3)) d3)
+      ((and os-p (not (xa-be-a64-p3-padj-cand-p d3 0 nil 0))) d3)
       (os-p
        (let* ((meta (xa-be-a64-p3-scan-meta d3 t nil nil nil 0 0))
               (sp-fsz (if (nth 1 meta) (xa-be-a64-p3-fixed-sp-frame-sz d3) 0)))
@@ -1805,82 +1811,55 @@
 (def- xa-be-a64-vreg-ud (ins)
   (let ((op (car ins)))
     (case op
-      ;; Pure GPR / control / barrier instructions never touch V-registers.
-      ((lbl b b-far bcond bcond-far cbz cbz-far cbnz cbnz-far tbz tbz-far tbnz tbnz-far
-        mov-rr mov-sp movz movn movk add-i sub-i adds-i subs-i add-i12 sub-i12 add-ext sub-ext
-        add-r sub-r adds-r subs-r adcs adc
-        add-r-lsl add-r-lsr add-r-asr sub-r-lsl sub-r-lsr sub-r-asr
-        and-r bic-r orr-r eor-r orn-r and-r-lsl and-r-lsr and-r-asr orr-r-lsl orr-r-lsr orr-r-asr eor-r-lsl eor-r-lsr eor-r-asr
-        and-bm and-bm0 orr-bm orr-bm0 eor-bm eor-bm0 ubfm sbfm neg-r mvn-r mvn-w
-        mul madd msub smulh umulh sdiv udiv udiv32 lslv lsrv asrv rorv rorv32 ror-i32 ror-i64
-        clz rbit rev rev32 crc32cb crc32ch crc32cw crc32cx
-        cmp-i cmn-i cmp-i12 cmn-i12 cmp-r cmp-sp cmp-r-lsl cmp-r-lsr cmp-r-asr cmp-r-asr63 ccmp-i
-        tst-bm tst-bm0 tst-r tst-r-lsl tst-r-lsr tst-r-asr
-        cset csel csinc csinv csneg adr-lbl adr-lbl-add adr-ldr-x adr-str-x
-        ldr-x ldur-x ldr-w ldur-w ldrsw-x ldursw-x ldr-h ldur-h ldrsh-x ldursh-x ldr-b ldur-b ldrsb-x ldursb-x
-        ldr-rx ldr-rw ldrsw-rx ldr-rh ldrsh-rx ldr-rb ldrsb-rx ldp-off ldp-post
-        str-x stur-x str-w stur-w str-h stur-h str-b stur-b str-rx str-rw str-rh str-rb stp-off stp-pre
-        ldar-x ldar-w ldar-h ldar-b stlr-x stlr-w stlr-h stlr-b
-        ldaxr-x ldaxr-w ldaxr-h ldaxr-b stlxr-x stlxr-w stlxr-h stlxr-b
-        casal-x casal-w casal-h casal-b ldaddal-x ldaddal-w ldaddal-h ldaddal-b
-        swpal-x swpal-w swpal-h swpal-b ldsetal-x ldsetal-w ldclral-x ldclral-w
-        nop yield dmb-oshld dmb-osh dmb-ishld dmb-ish dsb-ish dsb-ishst dsb-sy isb clrex align8 align16 align32)
-       '(0 . 0))
-      (bl 'call)
-      ((ret brk) '(65535 . 0))
-      ;; V-register loads and immediate/GPR materialization (def nth 1, use 0).
-      ((ldr-d ldur-d ldr-s ldur-s ldr-q ldur-q ldr-rd ldr-rs ldr-rq
-        fmov-di fmov-si v-movi0 v-movi-b16 v-fmov-s4 v-fmov-d2 fmov-dx fmov-sx scvtf-dx)
-       (cons 0 (xa-be-a64-vbit (nth 1 ins))))
-      ((ldp-d-off ldp-q-off ldp-d-post ldp-q-post)
-       (cons 0 (fxor (xa-be-a64-vbit (nth 1 ins)) (xa-be-a64-vbit (nth 2 ins)))))
+      ((mov-rr ldur-x movz bcond cmp-i stur-x lbl and-bm) '(0 . 0)) (bl 'call)
+      ((add-i ldp-off cmp-r stp-off str-x ubfm ldr-x sbfm sub-i add-r b tst-bm csel ldp-post movk sub-r) '(0 . 0)) ((ret brk) '(65535 . 0))
       (v-dup-gpr (cons 0 (xa-be-a64-vbit (nth 2 ins))))
+      ;; Pure GPR / control / barrier instructions never touch V-registers.
+      ((stp-pre orr-r cmp-sp cbz adr-ldr-x mul add-r-lsl cbnz cset orr-r-lsl add-i12 adr-lbl-add movn ldr-rb cmp-r-asr orr-bm lslv ldr-rx
+        and-r ldr-rw madd subs-i tbnz ccmp-i asrv cmp-i12 adr-lbl str-rb tbz lsrv cmp-r-lsl str-rx add-r-asr eor-r stlr-x str-rw msub adds-i
+        ldar-x cmn-i udiv stur-b ldur-b neg-r csinc and-r-lsr sdiv ldur-w eor-bm sub-i12 and-r-lsl stur-w sub-r-lsl add-r-lsr bic-r
+        cmp-r-lsr ldrsb-rx ldaxr-x stlxr-x orr-bm0 sub-r-lsr dmb-ish and-r-asr eor-r-lsl ldrsw-rx ldr-rh str-b ldursb-x stur-h tst-r rev32
+        clrex csinv csneg eor-r-asr isb cmn-i12 clz ldursw-x str-rh subs-r ldur-h adr-str-x sub-r-asr eor-r-lsr ldrsh-rx mvn-r rbit smulh
+        udiv32 orr-r-lsr ldr-b ldursh-x str-w b-far bcond-far cbz-far cbnz-far tbz-far tbnz-far mov-sp add-ext sub-ext adds-r adcs adc orn-r
+        orr-r-asr and-bm0 eor-bm0 mvn-w umulh rorv rorv32 ror-i32 ror-i64 rev crc32cb crc32ch crc32cw crc32cx cmp-r-asr63 tst-bm0 tst-r-lsl
+        tst-r-lsr tst-r-asr ldr-w ldrsw-x ldr-h ldrsh-x ldrsb-x str-h ldar-w ldar-h ldar-b stlr-w stlr-h stlr-b ldaxr-w ldaxr-h ldaxr-b
+        stlxr-w stlxr-h stlxr-b casal-x casal-w casal-h casal-b ldaddal-x ldaddal-w ldaddal-h ldaddal-b swpal-x swpal-w swpal-h swpal-b
+        ldsetal-x ldsetal-w ldclral-x ldclral-w nop yield dmb-oshld dmb-osh dmb-ishld dsb-ish dsb-ishst dsb-sy align8 align16 align32) '(0 . 0))
+      ((stp-q-off fcmp-d stp-d-off stp-d-pre stp-q-pre fcmp-s) (cons (fxor (xa-be-a64-vbit (nth 1 ins)) (xa-be-a64-vbit (nth 2 ins))) 0))
       ;; V-register stores and V->GPR moves / compares (use only, def 0).
-      ((str-d stur-d str-s stur-s str-q stur-q str-rd str-rs str-rq fcmp-d0 fcmp-s0)
-       (cons (xa-be-a64-vbit (nth 1 ins)) 0))
-      ((stp-d-off stp-q-off stp-d-pre stp-q-pre fcmp-d fcmp-s)
-       (cons (fxor (xa-be-a64-vbit (nth 1 ins)) (xa-be-a64-vbit (nth 2 ins))) 0))
-      ((fmov-xd fmov-xs fcvtzs-xd v-umov-b v-umov-h v-umov-s v-umov-d v-smov-b v-smov-h v-smov-s)
-       (cons (xa-be-a64-vbit (nth 2 ins)) 0))
+      ((stur-q str-rq str-d stur-d str-s stur-s str-q str-rd str-rs fcmp-d0 fcmp-s0) (cons (xa-be-a64-vbit (nth 1 ins)) 0))
+      ;; V-register loads and immediate/GPR materialization (def nth 1, use 0).
+      ((ldur-q ldr-rq ldur-d ldr-rd ldr-q ldr-d ldr-s ldur-s ldr-rs fmov-di fmov-si v-movi0 v-movi-b16 v-fmov-s4 v-fmov-d2 fmov-dx fmov-sx
+        scvtf-dx) (cons 0 (xa-be-a64-vbit (nth 1 ins))))
+      ((ldp-q-off ldp-d-off ldp-d-post ldp-q-post) (cons 0 (fxor (xa-be-a64-vbit (nth 1 ins)) (xa-be-a64-vbit (nth 2 ins)))))
+      ;; Arranged binary V-ops: (op arr vd vn vm)
+      ((v-cmeq v-add v-sub v-mul v-smin v-smax v-umin v-umax v-uqadd v-uqsub v-uabd v-cmgt v-fadd v-fsub v-fmul v-fdiv v-fcmeq v-fcmgt
+        v-orr v-and) (cons (fxor (xa-be-a64-vbit (nth 3 ins)) (xa-be-a64-vbit (nth 4 ins))) (xa-be-a64-vbit (nth 2 ins))))
+      ;; Arranged unary V-ops: (op arr vd vn ...)
+      ((v-smaxv v-fsqrt v-ushr v-sshr v-shl v-addv v-sminv v-dup-elt) (cons (xa-be-a64-vbit (nth 3 ins)) (xa-be-a64-vbit (nth 2 ins))))
+      ((v-smov-b fmov-xd fmov-xs fcvtzs-xd v-umov-b v-umov-h v-umov-s v-umov-d v-smov-h v-smov-s) (cons (xa-be-a64-vbit (nth 2 ins)) 0))
       ;; Unary V-ops: (op vd vn ...)
-      ((fmov-dd fmov-ss fcvt-ds fcvt-sd fcvt-sh fcvt-hs
-        fsqrt-d fneg-d fabs-d frintm-d frintp-d frintz-d fsqrt-s fneg-s fabs-s
-        cnt-8b addv-8b v-mov v-fcvtl v-fcvtl2 v-fcvtl-h v-fcvtl2-h v-fcvtn-h v-sxtl
-        v-addp-d v-faddp-d v-rev32 v-rev64 v-rbit v-rev32-h v-rev64-s4
-        v-saddlp-s4 v-uaddlp-h8 v-uaddlp-s4 v-uaddlp-d2 v-dup-s v-dup-d v-shl-s4)
-       (cons (xa-be-a64-vbit (nth 2 ins)) (xa-be-a64-vbit (nth 1 ins))))
+      ((fmov-dd fmov-ss fcvt-ds fcvt-sd fcvt-sh fcvt-hs fsqrt-d fneg-d fabs-d frintm-d frintp-d frintz-d fsqrt-s fneg-s fabs-s cnt-8b
+        addv-8b v-mov v-fcvtl v-fcvtl2 v-fcvtl-h v-fcvtl2-h v-fcvtn-h v-sxtl v-addp-d v-faddp-d v-rev32 v-rev64 v-rbit v-rev32-h v-rev64-s4
+        v-saddlp-s4 v-uaddlp-h8 v-uaddlp-s4 v-uaddlp-d2 v-dup-s v-dup-d v-shl-s4) (cons (xa-be-a64-vbit (nth 2 ins)) (xa-be-a64-vbit (nth 1 ins))))
       ;; Unary RMW V-ops: preserve/read low/unwritten bits of vd (includes FCVTN2 Vd.8H, Vn.4S).
-      ((v-sri-s4 v-ins-s v-ins-b1-8 v-fcvtn2-h)
-       (let ((d (xa-be-a64-vbit (nth 1 ins)))) (cons (fxor d (xa-be-a64-vbit (nth 2 ins))) d)))
+      ((v-sri-s4 v-ins-s v-ins-b1-8 v-fcvtn2-h) (let ((d (xa-be-a64-vbit (nth 1 ins)))) (cons (fxor d (xa-be-a64-vbit (nth 2 ins))) d)))
       ;; Unarranged 3-operand RMW V-op: (v-sdot-s4 vd vn vm) reads & writes vd.
-      (v-sdot-s4
-       (let ((d (xa-be-a64-vbit (nth 1 ins))))
-         (cons (fxor d (fxor (xa-be-a64-vbit (nth 2 ins)) (xa-be-a64-vbit (nth 3 ins)))) d)))
+      (v-sdot-s4 (let ((d (xa-be-a64-vbit (nth 1 ins)))) (cons (fxor d (fxor (xa-be-a64-vbit (nth 2 ins)) (xa-be-a64-vbit (nth 3 ins)))) d)))
       ;; Binary V-ops: (op vd vn vm ...)
-      ((fadd-d fsub-d fmul-d fdiv-d fadd-s fsub-s fmul-s fdiv-s fcsel-d fcsel-s
-        v-fmul-d2e v-fmul-s4e v-fmul-s2e v-zip1-d v-zip2-d v-zip1-s4 v-zip2-s4 v-uzp1-s4
-        v-ext v-tbl1-16b v-pmull v-pmull2 v-smull-h8 v-smull2-h8 v-smull-s4 v-smull2-s4 v-umull-s2 v-smull-s2 v-addp-s4)
-       (cons (fxor (xa-be-a64-vbit (nth 2 ins)) (xa-be-a64-vbit (nth 3 ins))) (xa-be-a64-vbit (nth 1 ins))))
+      ((fadd-d fsub-d fmul-d fdiv-d fadd-s fsub-s fmul-s fdiv-s fcsel-d fcsel-s v-fmul-d2e v-fmul-s4e v-fmul-s2e v-zip1-d v-zip2-d
+        v-zip1-s4 v-zip2-s4 v-uzp1-s4 v-ext v-tbl1-16b v-pmull v-pmull2 v-smull-h8 v-smull2-h8 v-smull-s4 v-smull2-s4 v-umull-s2 v-smull-s2
+        v-addp-s4) (cons (fxor (xa-be-a64-vbit (nth 2 ins)) (xa-be-a64-vbit (nth 3 ins))) (xa-be-a64-vbit (nth 1 ins))))
       (v-eor
        (if (numberp (nth 1 ins))
          (cons (fxor (xa-be-a64-vbit (nth 2 ins)) (xa-be-a64-vbit (nth 3 ins))) (xa-be-a64-vbit (nth 1 ins)))
          (cons (fxor (xa-be-a64-vbit (nth 3 ins)) (xa-be-a64-vbit (nth 4 ins))) (xa-be-a64-vbit (nth 2 ins)))))
       ((fmadd-d fmsub-d fmadd-s fmsub-s)
-       (cons (fxor (xa-be-a64-vbit (nth 2 ins)) (fxor (xa-be-a64-vbit (nth 3 ins)) (xa-be-a64-vbit (nth 4 ins))))
-             (xa-be-a64-vbit (nth 1 ins))))
-      ;; Arranged unary V-ops: (op arr vd vn ...)
-      ((v-fsqrt v-ushr v-sshr v-shl v-addv v-sminv v-smaxv v-dup-elt)
-       (cons (xa-be-a64-vbit (nth 3 ins)) (xa-be-a64-vbit (nth 2 ins))))
-      (v-usra
-       (let ((d (xa-be-a64-vbit (nth 2 ins)))) (cons (fxor d (xa-be-a64-vbit (nth 3 ins))) d)))
-      ;; Arranged binary V-ops: (op arr vd vn vm)
-      ((v-add v-sub v-mul v-smin v-smax v-umin v-umax v-uqadd v-uqsub v-uabd v-cmeq v-cmgt
-        v-fadd v-fsub v-fmul v-fdiv v-fcmeq v-fcmgt v-orr v-and)
-       (cons (fxor (xa-be-a64-vbit (nth 3 ins)) (xa-be-a64-vbit (nth 4 ins))) (xa-be-a64-vbit (nth 2 ins))))
+       (cons (fxor (xa-be-a64-vbit (nth 2 ins)) (fxor (xa-be-a64-vbit (nth 3 ins)) (xa-be-a64-vbit (nth 4 ins)))) (xa-be-a64-vbit (nth 1 ins))))
+      (v-usra (let ((d (xa-be-a64-vbit (nth 2 ins)))) (cons (fxor d (xa-be-a64-vbit (nth 3 ins))) d)))
       ;; Arranged accumulating V-ops: (op arr vd vn vm) reads & writes vd
       ((v-mla v-fmla v-fmls v-bsl)
-       (let ((d (xa-be-a64-vbit (nth 2 ins))))
-         (cons (fxor d (fxor (xa-be-a64-vbit (nth 3 ins)) (xa-be-a64-vbit (nth 4 ins)))) d)))
+       (let ((d (xa-be-a64-vbit (nth 2 ins)))) (cons (fxor d (fxor (xa-be-a64-vbit (nth 3 ins)) (xa-be-a64-vbit (nth 4 ins)))) d)))
       (else nil))))
 
 ;; Zero-alloc gate: true iff `xs` has any NEON/FP optimization candidate (`dup`, `v-mov`, `fmov`, `v-dup-d`, `ldur/ldr/stur/str-q`).

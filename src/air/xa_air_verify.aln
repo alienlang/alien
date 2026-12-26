@@ -917,7 +917,7 @@
                     errs (xa-air-v-push-err errs fn-name blk-name src "l.tag must produce 1 val dst")))
               (e2 (if (and (not (null pty)) (xa-air-v-type-is-p pty "ptr"))
                     e1 (xa-air-v-push-err e1 fn-name blk-name src "l.tag arg0 must have type ptr"))))
-         (if (eq (xa-air-v-op-tag t-op) 'imm-i)
+         (if (and (pairp t-op) (eq (car t-op) 'imm-i))
            (let ((tg (xa-air-v-op-arg1 t-op)))
              (if (and (>= tg 1) (<= tg 6))
                e2
@@ -2047,11 +2047,6 @@
   (and (xa-air-v-rt-otel-pfx-p cname)
        (xa-air-v-tok-in-p cname
          "|rt_otel_span_enter|rt_otel_span_commit|rt_otel_span_end|rt_otel_span_end_mv|rt_otel_ctx_enter|rt_otel_ctx_exit|rt_otel_ctx_exit_mv|rt_otel_sync_op_enter|rt_otel_sync_op_exit|rt_otel_sync_op_exit_mv|")))
-
-;; True when runtime callee `cname` is one of the 3 OTel op-token-bound provider routines requiring a live top `SYNC_OP` slot.
-(def- xa-air-v-otel-op-rt-p (cname)
-  (and (xa-air-v-rt-otel-pfx-p cname)
-       (xa-air-v-tok-in-p cname "|rt_otel_ring_drain_op|rt_otel_ack_export_op|rt_otel_finish_shutdown_op|")))
 
 ;; True when runtime callee `cname` participates in the CFG OTel LIFO scope-token verifier (`feat-otel-scope` bit 7 = 128).
 (def- xa-air-v-otel-cfg-rt-p (cname)

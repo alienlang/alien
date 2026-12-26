@@ -891,7 +891,6 @@
          (m5 (if (cdr af) (put m4 "arena-no-nest" t) m4))
          (m6 (if (get m5 "uses-syms") (put m5 "uses-heap" t) m5)))
     (if reloc-p (del m6 "reloc-p") m6)))
-(def- xa-be-wasm-analyze-caps (lmod dm exps exts bclo-flbls) (xa-be-wasm-analyze-caps-opts lmod dm exps exts bclo-flbls nil))
 ;; Scan compiled record bodies for referenced `xsym_*`, `xbig_*`, and `xq_*` data labels into set `m`.
 (def- xa-be-wasm-rec-data-lbls (rev m)
   (if (null rev)

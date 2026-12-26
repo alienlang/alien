@@ -1159,7 +1159,7 @@
 (def- xa-air-r18rf-has-prng-p (ps) -> bool
   (and (pairp ps)
        (or (not (null (xa-air-r18rf-range-fact (xa-air-v-param-facts (car ps))))) (xa-air-r18rf-has-prng-p (cdr ps)))))
-;; Zero-alloc precheck for `xa-air-r18rf-rounds`: true iff `blks` has a `loop-header`, `l.{ult,sext,le,lt,ge,gt,uge}`, or `l.sar` with param range.
+;; Zero-alloc precheck for `xa-air-r18rf-rounds-cx`: true iff `blks` has a `loop-header`, `l.{ult,sext,le,lt,ge,gt,uge}`, or `l.sar` with param range.
 (def xa-air-r18rf-any-cand-p ((blks vec) (b i64) (nb i64) iv (i i64) (ni i64)) -> bool
   (xa-air-r18rf-any-cand-lp blks b nb (if (vecp iv) iv (vec)) i ni
     (if (fx> nb 0) (xa-air-r18rf-has-prng-p (xa-air-blk-params (vec-ref blks 0))) nil)))
@@ -1857,9 +1857,6 @@
     (t
       (let ((niv (xa-air-blk-insts (vec-ref blocks b))))
         (xa-air-bp-objlen-shl3-u blocks (fx+ b 1) nb niv 0 (vec-len niv) m0 m)))))
-;; Extend object-length map `m0` with shifted `(l.shl len 3)` definitions across all blocks.
-(def- xa-air-bp-objlen-shl3-blks ((blocks vec) (b i64) (nb i64) m0 m)
-  (xa-air-bp-objlen-shl3-u blocks b nb nil 0 0 m0 m))
 ;; Scan child block `iv[i..n)` for an `l.ult` check with base and lim available on entry to `b0` (O(1) Euler dominance).
 (def- xa-air-r3wg-child-iv ((iv vec) (i i64) (n i64) (b0 i64) dpos-m (tin i64-vec) (tout i64-vec) def-m len-m)
   (if (fx>= i n)
@@ -1909,12 +1906,6 @@
               nil
               (list (xa-air-opt-licm-sink-pfx (xa-air-blk-insts blk) 0 (vec-len (xa-air-blk-insts blk))) (nth 1 r)
                 (nth 2 r) (nth 3 r) t1 t2))))))))
-;; True when both arms of a branch execute checks guarded by the same window bound.
-(def- xa-air-r3wg-both-arms-p (blocks (t1 i64) (t2 i64) dch-m inst-tgts base lk def-m len-m)
-  (let ((d1 (xa-air-r3wg-dom-dfs blocks (list t1) dch-m inst-tgts (map) nil 0)))
-    (and (not (null d1)) (fx>= (nth 0 (xa-air-r3wg-scan-dom blocks (nth 1 d1) base lk def-m len-m 0 0 0)) 1)
-         (let ((d2 (xa-air-r3wg-dom-dfs blocks (list t2) dch-m inst-tgts (map) nil 0)))
-           (and (not (null d2)) (fx>= (nth 0 (xa-air-r3wg-scan-dom blocks (nth 1 d2) base lk def-m len-m 0 0 0)) 1))))))
 ;; Bit-exact fixnum `(l.sar x 3)` folding (`xa-air-opt-fix-sar3-fold-fn`).
 (def- xa-air-fsf-scan-u (rpo (blks vec) iv (i i64) (ni i64) vt (m8-m !map) (sar3-m !map) (addk-m !map))
   (cond
@@ -2523,7 +2514,7 @@
 ;; Fast zero-alloc block screen: true iff `iv` has an immediate `l.and` and an `l.sar`/`l.shr` with `k in 1..62`.
 (def- xa-air-sms-blk-has-p ((iv vec) (i i64) (n i64) (mask i64)) -> bool
   (if (fx>= i n) nil
-    (let* ((ins (vec-ref iv i)) (op (str (xa-air-inst-op ins))) (as (xa-air-inst-args ins))
+    (let* ((ins (vec-ref iv i)) (op (let ((o0 (vec-ref ins 2))) (if (stringp o0) o0 (str o0)))) (as (vec-ref ins 3))
            (m1 (cond
                  ((and (equal op "l.and") (pairp as) (pairp (cdr as))
                        (or (eq (xa-air-v-op-tag (car as)) 'imm-i) (eq (xa-air-v-op-tag (cadr as)) 'imm-i))) (fxor mask 1))

@@ -1123,8 +1123,6 @@
                    (xa-on-emit-spliced-ks (map-keys spl) (xa-air-fn-name fn) cand-prov snap ev) ev)))
        (xa-air-m4b-thin-pass-on (cdr fns) tc thin loops (if ok (fx- room d) room) (or changed ok)
          (cons (if ok nf fn) acc) cand-prov snap on-p ev1)))))
-;; One thin pass over `fns` (wrapper over `xa-air-m4b-thin-pass-on`).
-(def- xa-air-m4b-thin-pass (fns tc thin loops room changed acc) (xa-air-m4b-thin-pass-on fns tc thin loops room changed acc (map) nil nil nil))
 ;; Worker inner loop running `xa-air-opt-h-inline-fn-on` and optional inter-pass `-O2` fold on one LPT bucket.
 (def- xa-air-m4b-inl-chunk-loop-on (items cand-map fix-m fold-p on-p edits)
   (if (null items)
@@ -1220,17 +1218,17 @@
            (nf (xa-on-v ro on-p)))
       (xa-air-m4b-air-inl-chunk-loop-on (cdr items) cands thin cres on-p
         (if (eq nf fn) edits (cons (cons (car it) (if on-p (cons nf (map-keys (cdr ro))) nf)) edits))))))
-;; `pmap-vec` worker for parallel `xa-air-m4b-inline-air-fns` (notes-off).
+;; `pmap-vec` worker for parallel private inlining (notes-off).
 (def xa-air-m4b-air-inl-worker (task)
   (xa-air-m4b-air-inl-chunk-loop-on (nth 0 task) (nth 1 task) (nth 2 task) (if (fx> (xa-list-len task) 3) (nth 3 task) nil) nil nil))
-;; `pmap-vec` worker for parallel `xa-air-m4b-inline-air-fns` (notes-on: returns `(idx . (nf . spl-ks))`).
+;; `pmap-vec` worker for parallel private inlining (notes-on: returns `(idx . (nf . spl-ks))`).
 (def- xa-air-m4b-air-inl-worker-on (task)
   (xa-air-m4b-air-inl-chunk-loop-on (nth 0 task) (nth 1 task) (nth 2 task) (if (fx> (xa-list-len task) 3) (nth 3 task) nil) t nil))
 ;; Build parallel task vector of `(bucket cands thin cres)` quads for budgeted private inlining.
 (def- xa-air-m4b-mk-res-tasks (bks cands thin cres acc)
   (if (null bks) (xa-air-list-to-vec (reverse acc))
     (xa-air-m4b-mk-res-tasks (cdr bks) cands thin cres (cons (list (car bks) cands thin cres) acc))))
-;; Sequential `xa-air-m4b-inline-air-fns` loop emitting exact callsite `#('I-from ...)` events when `on-p`.
+;; Sequential private inlining loop emitting exact callsite `#('I-from ...)` events when `on-p`.
 (def xa-air-m4b-inline-air-seq-on (fns cands thin cres cand-prov snap acc ev)
   (if (null fns)
     (cons (reverse acc) ev)
@@ -1979,7 +1977,7 @@
     (t (xa-air-opt-l-range-singleton (cdr fs)))))
 ;; Extracts fixnum constant `k` when `opnd` is a `var` defined (possibly cross-block) by `(h.const (imm-i k))`, else nil.
 (def xa-air-opt-l-hconst-fix (opnd valtbl blocks)
-  (if (not (and (eq (xa-air-v-op-tag opnd) 'var) (not (null valtbl)) (not (null blocks))))
+  (if (not (and (pairp opnd) (eq (car opnd) 'var) (not (null valtbl)) (not (null blocks))))
     nil
     (let ((dins (xa-air-opt-def-inst0 (xa-air-v-op-arg1 opnd) blocks valtbl)))
       (if (and (not (null dins)) (equal (xa-air-opt-licm-opstr (xa-air-inst-op dins)) "h.const"))

@@ -957,10 +957,10 @@
 ;; Key for pure `l.add` of an `i64` var and a small integer immediate, else nil.
 (def- xa-air-opt-l-dp-add-key (args)
   (if (not (and (pairp args) (pairp (cdr args)))) nil (let ((a (car args)) (b (nth 1 args))) (cond
-        ((and (eq (xa-air-v-op-tag a) 'var) (eq (xa-air-v-op-tag b) 'imm-i)
+        ((and (pairp a) (eq (car a) 'var) (pairp b) (eq (car b) 'imm-i)
               (numberp (xa-air-v-op-arg1 b)) (not (f64p (xa-air-v-op-arg1 b))))
          (cat (str (xa-air-v-op-arg1 b)) ":" (xa-air-v-op-arg1 a)))
-        ((and (eq (xa-air-v-op-tag b) 'var) (eq (xa-air-v-op-tag a) 'imm-i)
+        ((and (pairp b) (eq (car b) 'var) (pairp a) (eq (car a) 'imm-i)
               (numberp (xa-air-v-op-arg1 a)) (not (f64p (xa-air-v-op-arg1 a))))
          (cat (str (xa-air-v-op-arg1 a)) ":" (xa-air-v-op-arg1 b))) (t nil)))))
 ;; Applies both global CSE substitutions (`gsubst`) and local path-conditioned substitutions (`lsubst`) to `ins`.
@@ -982,7 +982,7 @@
            (let ((sty (str (xa-air-v-op-type (nth 1 args) valtbl))))
              (or (equal sty "i32") (equal sty "i16") (equal sty "i8") (equal sty "b1"))))
       (and (equal op "l.and") (pairp args) (pairp (cdr args)) (let ((b (nth 1 args)))
-             (and (eq (xa-air-v-op-tag b) 'imm-i) (numberp (xa-air-v-op-arg1 b))
+             (and (pairp b) (eq (car b) 'imm-i) (numberp (xa-air-v-op-arg1 b))
                   (not (f64p (xa-air-v-op-arg1 b))) (>= (xa-air-v-op-arg1 b) 0)
                   (<= (xa-air-v-op-arg1 b) 4294967295))))))
 ;; Empty 11-slot dom-prop state `#(lsubst ubnd zext32 add1 ptr-m add-m cmp-m srng vptr-m vadd-m lbm)`.
@@ -2787,9 +2787,6 @@
         (let* ((r (xa-air-ufp-split-fns fns spm (list fm (map) nil 0) dk nil))
                (clones (nth 2 (cdr r))))
           (if (null clones) fns (xa-air-l-refresh-effects (xa-append-fast (car r) (reverse clones)) dk)))))))
-
-;; Standalone 3-arg wrapper over `xa-air-ufp-split-rmv-fns-ctx`.
-(def- xa-air-ufp-split-rmv-fns (fns cands dk) (xa-air-ufp-split-rmv-fns-ctx fns cands dk nil nil))
 
 ;; Runs the AIR-H module optimization pipeline with optional PGO sidecar `pgo` (`'auto` profile for legacy callers).
 (def- xa-air-opt-h-mod-opts-pgo (hmod no-inline-p pgo) (xa-air-opt-h-mod-opts-pgo-prof hmod no-inline-p pgo 'auto))

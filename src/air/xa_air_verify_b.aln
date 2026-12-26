@@ -1612,7 +1612,7 @@
              (equal opstr "l.store.sc") (equal opstr "l.store.wb"))
          (let* ((mops (xa-air-v-mem-operands args))
                 (base-op (nth 1 mops))
-                (bnm (if (eq (xa-air-v-op-tag base-op) 'var) (xa-air-v-op-arg1 base-op) nil))
+                (bnm (if (and (pairp base-op) (eq (car base-op) 'var)) (xa-air-v-op-arg1 base-op) nil))
                 (st (if (null bnm) nil (xa-sb-get-val bnm untagged))))
            (if (null st)
              (xa-air-v-step-alloc-insts insts (fx+ i 1) n rstk untagged valtbl data-map fn-map priv-p ordered-vars emit-p fn-name blk-name errs)
@@ -1623,12 +1623,12 @@
         ((equal opstr "l.tag")
          (let* ((p-op (if (pairp args) (car args) nil))
                 (t-op (if (and (pairp args) (pairp (cdr args))) (nth 1 args) nil))
-                (pname (if (eq (xa-air-v-op-tag p-op) 'var) (xa-air-v-op-arg1 p-op) nil))
+                (pname (if (and (pairp p-op) (eq (car p-op) 'var)) (xa-air-v-op-arg1 p-op) nil))
                 (st (if (null pname) nil (xa-sb-get-val pname untagged)))
                 (e1 (if (or (null emit-p) (null st))
                       errs
                       (let* ((hdr (car st))
-                             (e-tag (if (and (numberp hdr) (>= hdr 0) (= (mod hdr 8) 0) (eq (xa-air-v-op-tag t-op) 'imm-i))
+                             (e-tag (if (and (numberp hdr) (>= hdr 0) (= (mod hdr 8) 0) (pairp t-op) (eq (car t-op) 'imm-i))
                                       (let* ((kind (mod hdr 256))
                                              (exp-tg (xa-air-v-hdr-kind-tag kind))
                                              (got-tg (xa-air-v-op-arg1 t-op)))
@@ -1652,7 +1652,7 @@
         (t
          (let* ((wbase (if (and emit-p (null priv-p)) (xa-air-v-write-base-op opstr args) nil))
                 (e0 (if (and (not (null wbase))
-                             (eq (xa-air-v-op-tag wbase) 'var)
+                             (pairp wbase) (eq (car wbase) 'var)
                              (xa-sb-has-p (xa-air-v-op-arg1 wbase) untagged))
                       (xa-air-v-push-err errs fn-name blk-name src
                         (xa-cat3 "Illegal " opstr " on untagged l.alloc ptr before l.tag"))

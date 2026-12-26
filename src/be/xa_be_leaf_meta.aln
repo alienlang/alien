@@ -107,7 +107,7 @@
 
 ;; One record `#(name tier c-off c-len fast-off fast-len slow-off slow-len)` for export c-sym, or nil when an extent
 ;; cannot be derived exactly (the gate then reports the missing record).
-(def- xa-be-leaf-gm-record (c-sym tier defs globals text isa)
+(def- xa-be-leaf-gm-record (c-sym tier defs owners globals text isa)
   (let* ((tsz (string-length text))
          (c-off (xa-be-leaf-gm-goff globals c-sym))
          (f-off (if (fx> tier 0) (xa-be-leaf-md-off defs (xa-be-leaf-fast-lbl c-sym)) 0))
@@ -115,24 +115,24 @@
     (cond
       ((fx< c-off 0) nil)
       ((fx= tier 0)
-       (let ((ce (xa-be-leaf-gm-end text isa c-off (xa-be-leaf-md-next defs c-off tsz))))
+       (let ((ce (xa-be-leaf-gm-end text isa c-off (xa-be-leaf-md-next owners c-off tsz))))
          (if (fx<= ce c-off) nil (vec c-sym 0 c-off (fx- ce c-off) 0 0 0 0))))
       ((or (fx<= f-off c-off) (fx<= s-off f-off)) nil)
       (t
        (let ((ce (xa-be-leaf-gm-end text isa c-off f-off))
              (fe (xa-be-leaf-gm-end text isa f-off s-off))
-             (se (xa-be-leaf-gm-end text isa s-off (xa-be-leaf-md-next defs s-off tsz))))
-         (if (or (fx<= ce c-off) (fx<= fe f-off) (fx<= se s-off) (not (fx= (xa-be-leaf-md-next defs c-off tsz) f-off))
-                 (not (fx= (xa-be-leaf-md-next defs f-off tsz) s-off)))
+             (se (xa-be-leaf-gm-end text isa s-off (xa-be-leaf-md-next owners s-off tsz))))
+         (if (or (fx<= ce c-off) (fx<= fe f-off) (fx<= se s-off) (not (fx= (xa-be-leaf-md-next owners c-off tsz) f-off))
+                 (not (fx= (xa-be-leaf-md-next owners f-off tsz) s-off)))
            nil
            (vec c-sym tier c-off (fx- ce c-off) f-off (fx- fe f-off) s-off (fx- se s-off))))))))
 
 ;; Records of every export of exps (nil records dropped), sorted by c_off.
-(def- xa-be-leaf-gm-records (exps bodies defs globals text isa acc)
+(def- xa-be-leaf-gm-records (exps bodies defs owners globals text isa acc)
   (if (null exps)
     (xa-be-leaf-gm-sort acc)
-    (let* ((c (car exps)) (r (xa-be-leaf-gm-record c (xa-be-leaf-gm-tier bodies c isa) defs globals text isa)))
-      (xa-be-leaf-gm-records (cdr exps) bodies defs globals text isa (if (null r) acc (cons r acc))))))
+    (let* ((c (car exps)) (r (xa-be-leaf-gm-record c (xa-be-leaf-gm-tier bodies c isa) defs owners globals text isa)))
+      (xa-be-leaf-gm-records (cdr exps) bodies defs owners globals text isa (if (null r) acc (cons r acc))))))
 
 ;; Insertion sort of records by c_off.
 (def- xa-be-leaf-gm-sort (rs) (xa-be-leaf-gm-sort-loop rs nil))
@@ -185,8 +185,9 @@
     nil
     (let* ((locals (xa-obj-b-locals bundle)) (globals (xa-obj-b-globals bundle))
            (text (xa-obj-elf-payload-str (xa-obj-b-text bundle)))
-           (bodies (xa-be-leaf-md-bodies code isa nil)))
-      (xa-be-leaf-gm-encode (xa-be-leaf-gm-records exps bodies (xa-append-fast locals globals) globals text isa nil)))))
+           (bodies (xa-be-leaf-md-bodies code isa nil)) (defs (xa-append-fast locals globals)))
+      (xa-be-leaf-gm-encode
+        (xa-be-leaf-gm-records exps bodies defs (xa-be-leaf-md-owners defs nil) globals text isa nil)))))
 
 ;; The per-PC unwind descriptor bytes of a bundle (field 17, consumed only by the `-g` post-passes), or nil.
 (def xa-obj-b-leaf-unw (b)

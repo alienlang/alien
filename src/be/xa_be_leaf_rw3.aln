@@ -831,7 +831,7 @@
   (if (if bm (xa-be-leaf-rw-r5u64-op ref cm0 bm o) (xa-be-leaf-rw-r7b-op ref cm0 o)) st
     (let* ((rem (car st)) (dep (cdr st)) (vn (xa-be-leaf-rw-vname o))
            (r1 (put rem u (fx+ (if (has rem u) (get rem u) 0) 1)))
-           (d1 (if (and vn (has cands vn)) (put dep vn (cons u (if (has dep vn) (get dep vn) nil))) dep)))
+           (d1 (if (and vn (has cands vn)) (put dep vn (cons u (get dep vn))) dep)))
       (cons r1 d1))))
 ;; Pass 1 of `cm-grow`: collect all eligible `'sel` and non-entry `'param` candidates not already in `cm0` in O(B + P + I).
 (def- xa-be-leaf-rw-cm-cands (ref cm0 pc entry ns is ps cands)
@@ -880,7 +880,7 @@
     ((null wl) cm)
     ((has cm (car wl)) (xa-be-leaf-rw-cm-drain cands dep (cdr wl) nil rem cm))
     (t (let ((u (car wl)))
-         (xa-be-leaf-rw-cm-drain cands dep (cdr wl) (if (has dep u) (get dep u) nil) rem (put cm u (get cands u)))))))
+         (xa-be-leaf-rw-cm-drain cands dep (cdr wl) (get dep u) rem (put cm u (get cands u)))))))
 ;; Shared strict linear-time O(B + P + I + E_args) closure-growth fixpoint for R5u64 (`bm` non-nil) and R7b (`bm` nil).
 (def- xa-be-leaf-rw-cm-grow (ref bm cm0)
   (let* ((ord (get ref "order")) (pc (xa-be-leaf-rw-pred-counts ref))
@@ -1320,7 +1320,7 @@
 
 ;; Record dependency `u -> v` into `(dep . dead)` so dropping `u` from `cm` invalidates `v`.
 (def- xa-be-leaf-rw-cm-add-dep (st u v)
-  (let ((dep (car st))) (cons (put dep u (cons v (if (has dep u) (get dep u) nil))) (cdr st))))
+  (let ((dep (car st))) (cons (put dep u (cons v (get dep u))) (cdr st))))
 ;; Record producer operand `o` of member `v` in `(dep . dead)`: statically valid -> unchanged; `cm` var -> dep; else dead.
 (def- xa-be-leaf-rw-cm-pdep (ref bm cm st v o)
   (if (if bm (xa-be-leaf-rw-r5u64-op ref (map) bm o) (xa-be-leaf-rw-r7b-op ref (map) o)) st
@@ -1408,7 +1408,7 @@
     ((null wl) cm)
     ((not (has cm (car wl))) (xa-be-leaf-rw-cm-prune-drain dep (cdr wl) nil cm))
     (t (let ((u (car wl)))
-         (xa-be-leaf-rw-cm-prune-drain dep (cdr wl) (if (has dep u) (get dep u) nil) (del cm u))))))
+         (xa-be-leaf-rw-cm-prune-drain dep (cdr wl) (get dep u) (del cm u))))))
 ;; Shared closure-pruning fixpoint (O(B + P + I + E_args) graph/worklist traversal, lazy O(deg + m log m) witness-index
 ;; builds on cache miss, and O(1) / O(log k) cached lookups over k disjoint intervals) returning `(pruned-cm . final-mm)`.
 (def- xa-be-leaf-rw-cm-prune-mm (ref an bm cm mm0)
@@ -2437,7 +2437,7 @@
            (cond
              ((null b) nil)
              ((mapp bmap)
-              (let* ((info (if (has bmap dbn) (get bmap dbn) nil))
+              (let* ((info (get bmap dbn))
                      (pos (if (and info (has (nth 0 info) dn)) (get (nth 0 info) dn) nil)))
                 (and (numberp pos) (fx<= pos (nth 1 info)))))
              (t (and (not (has tch dbn)) (xa-be-leaf-rw-r9g-upto-ok-p ref1 an wm dbn (xa-be-leaf-rb-insts b) ins nil))))))
@@ -2459,7 +2459,7 @@
                   ((eq (cdr vd) 'param) t)
                   ((mapp bmap)
                    (let* ((info (get bmap vbn))
-                          (pos (if (has (nth 0 info) dv) (get (nth 0 info) dv) nil)))
+                          (pos (get (nth 0 info) dv)))
                      (and (numberp pos) (fx<= (fx+ pos 1) (nth 1 info)) (fx<= (fx+ pos 1) (nth 2 info)))))
                   (t (xa-be-leaf-rw-r9g-upto-ok-p ref1 an wm vbn (xa-be-leaf-rb-insts vb) (cdr vd) t)))))
          (if (not vbn-ok)
@@ -2591,8 +2591,6 @@
     (if x
       (xa-be-leaf-rw-dirty (xa-be-leaf-rw-log (xa-be-leaf-rw-del-def (xa-be-leaf-rw-subst r1 w (xa-air-vop x)) w 'R16) (list 'R16 w)))
       'fail)))
-;; The structurally `Z` fix.word operand x that R16 substitutes for word w, else nil (delegated to `xa-be-leaf-rw-r16-x-ext`).
-(def- xa-be-leaf-rw-r16-x (ref w) (xa-be-leaf-rw-r16-x-ext ref w))
 
 ;;; ============================================================================
 ;;; 6. R5a Fixed-Size Non-Escaping Stack-Scratch Promotion (<= 2048 B, compact loop init > 256 B)

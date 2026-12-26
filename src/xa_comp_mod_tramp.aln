@@ -1480,10 +1480,6 @@
       s
       (let ((c (xa-ffi-cstr-leaf-tramp-try d flbl fn-lbl-map idx td))) (if (null c) nil (cons c nil))))))
 
-;; Dispatch x86-64 `--lib` leaf trampoline: scalar/f64 leaf first, falling back to zero-copy borrowed `c-str`/`c-bytes`/shallow Tier-0 leaf.
-(def- xa-ffi-cstr-leaf-or-scalar (d flbl fn-lbl-map idx td)
-  (let ((r (xa-ffi-cstr-leaf-or-scalar-tags d flbl fn-lbl-map idx td))) (if (null r) nil (car r))))
-
 ;; Emit frameless TC-free x86-64 SysV CRC32C fast trampoline (`c-sym` -> `jmp xa_cz_<c-sym>_0`) with inline HW SSE4.2
 ;; `<= 64 B` (`crc32q/l/w/b`) and direct TC-free `jmp rt_crc32c_raw` for `> 64 B` or SW fallback (zero `rt_lib_enter`).
 (def- xa-ffi-crc32c-emit-tramp-x64 (c-sym flbl params ret-ty tc-r15-p on-err otel-p upd-p ptys fset)

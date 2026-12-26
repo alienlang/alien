@@ -398,8 +398,6 @@
                    (list blks1 lend nlbl stgts ilb (car ilp) (cdr ilp))))
                 ((null cand-pgo) nil)
                 (t (xa-be-wasm-scfg-plan-pgo blks nb has-hnd nil))))))))))
-;; Stock entry point delegating to `xa-be-wasm-scfg-plan-pgo` with `cand-pgo = nil`.
-(def- xa-be-wasm-scfg-plan (blks nb has-hnd) (xa-be-wasm-scfg-plan-pgo blks nb has-hnd nil))
 
 ;; Look up Wasm branch depth of `(cons kind target)` on label stack `lstack`, adding nesting offset `d`.
 (def xa-be-wasm-scfg-depth (kind target d lstack)

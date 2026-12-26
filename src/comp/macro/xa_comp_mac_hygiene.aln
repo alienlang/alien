@@ -637,9 +637,10 @@
         (let* ((curmod (nth 0 env))
                (defmap (nth 1 env))
                (typmap (nth 2 env))
-               (unqual (nth 4 env))
-               (aliases (nth 5 env))
-               (modmap (nth 6 env))
+               (e4 (cddr (cddr env)))
+               (unqual (car e4))
+               (aliases (cadr e4))
+               (modmap (car (cddr e4)))
                (sl0 (string-find nm "/" 0)))
           (cond
             ((fx>= sl0 0)

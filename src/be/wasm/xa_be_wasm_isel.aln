@@ -2639,9 +2639,6 @@
           (let ((kr (xa-obj-wasm-pp-hot-keep-dbg ordered remap nil nil nil)))
             (list (nth 0 kr) remap (nth 1 kr) (nth 2 kr) remap0))
           (list (xa-obj-wasm-pp-hot-keep ordered remap nil) remap nil nil remap0))))))
-;; Compact Wasm32 shaker with safe 2-pass ICF on non-exported functions (delegating to `xa-be-wasm-shake-compact-icf-pgo` with `pgo = nil`).
-(def- xa-be-wasm-shake-compact-icf (fs nimp roots exp-fidxs all-nms dbg-p)
-  (xa-be-wasm-shake-compact-icf-pgo fs nimp nimp nimp roots exp-fidxs all-nms dbg-p nil))
 ;;; ============================================================================
 ;;; 7. Intra-Block Effective-Address (`ea32`) CSE & Narrow i32 Loads
 ;;; ============================================================================

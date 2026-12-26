@@ -1252,7 +1252,7 @@
 (def xa-obj-x64-split-cz-exp (exp-ir)
   (xa-obj-x64-split-cz-loop exp-ir nil nil nil))
 
-;; Reject `quad-label` (op `47`) directives in `.text` user IR before streaming, matching `xa-obj-x64-pass2-code`.
+;; Reject `quad-label` (op `47`) directives in `.text` user IR before streaming, matching `xa-obj-x64-pass2-code-gc`.
 (def- xa-obj-x64-reject-qlabel-ir (ir)
   (if (null ir)
     t
@@ -2049,7 +2049,7 @@
 ;; True when `blks` contains at least one `h.arena.exit` instruction.
 (def- xa-lrt-has-aexit-p ((blks vec) (b i64) (i i64) (nb i64))
   (if (fx>= b nb) nil
-    (let* ((iv (xa-air-blk-insts (vec-ref blks b))) (ni (vec-len iv)))
+    (let* ((iv (vec-ref (vec-ref blks b) 4)) (ni (vec-len iv)))
       (cond ((fx>= i ni) (xa-lrt-has-aexit-p blks (fx+ b 1) 0 nb))
             ((equal (str (xa-air-inst-op (vec-ref iv i))) "h.arena.exit") t)
             (t (xa-lrt-has-aexit-p blks b (fx+ i 1) nb))))))

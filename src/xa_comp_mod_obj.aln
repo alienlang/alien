@@ -31,12 +31,7 @@
     (reverse acc)
     (let ((afn (string-downcase (str (nth 1 (car cbs))))))
       (xa-obj-cb-fn-names (cdr cbs) (cons afn acc)))))
-;; Prepare a cmod for multi-target --out-obj compilation with mt-opts attached and export-c, callback, and
-;; standalone C-main entry (`xa-cli-main`/`main` outside --lib) roots preserved; `&rest` calls are normalized before the
-;; `-O2` arity precheck and the `apply` proper-list guard prelude is kept, exactly as in `xa-air-prep-cmod-head`.
-(def- xa-air-prep-cmod-mt (forms caps-str shk o2 contracts tc-mode mt-opts) (!jit !try)
-  (xa-air-prep-cmod-mt-stash forms caps-str shk o2 contracts tc-mode mt-opts nil))
-;; `xa-air-prep-cmod-mt` with `allow-stash` admitting the host actor stash ops (`__xa_recv_stash_take` /
+;; Prepare a multi-target object module, with `allow-stash` admitting the host actor stash ops (`__xa_recv_stash_take` /
 ;; `__xa_recv_stash_put`) like `xa-compile-air-m4b-elf-eval`, for the trusted `tools/xa_eval_ext.aln` evaluator object.
 (def- xa-air-prep-cmod-mt-stash (forms caps-str shk o2 contracts tc-mode mt-opts allow-stash) (!jit !try)
   (xa-air-prep-cmod-mt-otel forms caps-str shk o2 contracts tc-mode mt-opts allow-stash nil))
@@ -1358,8 +1353,6 @@
           (cons "rt_w2s_jit_cli_cleanup"
             (xa-be-a64-collect-bclo-flbls (xa-air-rt-bclo-keys-for bclo-tbl otel-p) bclo-tbl (xa-rev-prepend (xa-air-rt-jit-syms) roots))))))
     roots))
-;; Backwards-compatible non-OTel wrapper over `xa-obj-a64-jit-roots-otel` for callers emitting the non-OTel closure set.
-(def- xa-obj-a64-jit-roots (uses-jit-p roots) (xa-obj-a64-jit-roots-otel uses-jit-p nil roots))
 ;; Add the labels of every IR list in `irs` to a membership map.
 (def- xa-obj-a64-irs-label-set (irs m)
   (if (null irs) m (xa-obj-a64-irs-label-set (cdr irs) (xa-obj-a64-label-set (car irs) m))))

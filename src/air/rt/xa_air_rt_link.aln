@@ -2193,8 +2193,6 @@
              (dup (if (null (xa-sb-get snm stbl)) t (error (cat "Alien-S: duplicate struct-layout " snm))))
              (desc (xa-air-rt-s-parse-fields (cdr after) packed-p 0 1 (map) stbl ptr-bytes)))
         (xa-sb-put snm desc stbl)))))
-;; Parses one `(struct-layout [:packed] Name (field ty) ...)` form (64-bit native pointer default) into `stbl`.
-(def- xa-air-rt-s-parse-struct (form stbl) (xa-air-rt-s-parse-struct-w form stbl 8))
 ;; Returns true if `s` starts with prefix `pfx`.
 (def xa-air-rt-s-pfx-p (s pfx) (let ((n (len pfx))) (and (fx>= (len s) n) (equal (substring s 0 n) pfx))))
 ;; Validates a module-level typed Alien-S leaf name, rejecting reserved runtime and assembler namespaces.

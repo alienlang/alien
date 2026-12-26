@@ -6,8 +6,8 @@
 
 (def- xa-air-r2ss-count-sels ((insts vec) (i i64) (n i64) (ns i64)) -> i64
   (if (fx>= i n) ns
-    (let* ((ins (vec-ref insts i)) (ds (xa-air-inst-dsts ins))
-           (hit (and (equal (str (xa-air-inst-op ins)) "l.select") (pairp ds) (null (cdr ds))
+    (let* ((ins (vec-ref insts i)) (ds (vec-ref ins 1))
+           (hit (and (equal (str (vec-ref ins 2)) "l.select") (pairp ds) (null (cdr ds))
                      (equal (str (xa-air-v-param-type (car ds))) "i64"))))
       (xa-air-r2ss-count-sels insts (fx+ i 1) n (if hit (fx+ ns 1) ns)))))
 (def- xa-air-r2ss-op-key (o)
@@ -1622,11 +1622,11 @@
                              (or (equal op "l.add") (equal op "l.sub")) (fx= (xa-list-len args) 2))
                       (let ((a0 (nth 0 args)) (a1 (nth 1 args)))
                         (cond
-                          ((and (eq (xa-air-v-op-tag a0) 'var) (eq (xa-air-v-op-tag a1) 'imm-i)
+                          ((and (pairp a0) (eq (car a0) 'var) (pairp a1) (eq (car a1) 'imm-i)
                                 (xa-air-s3-fixnum-p (xa-air-v-op-arg1 a1)))
                            (put addk-m d0 (cons (xa-air-v-op-arg1 a0)
                                                 (if (equal op "l.sub") (- 0 (xa-air-v-op-arg1 a1)) (xa-air-v-op-arg1 a1)))))
-                          ((and (equal op "l.add") (eq (xa-air-v-op-tag a1) 'var) (eq (xa-air-v-op-tag a0) 'imm-i)
+                          ((and (equal op "l.add") (pairp a1) (eq (car a1) 'var) (pairp a0) (eq (car a0) 'imm-i)
                                 (xa-air-s3-fixnum-p (xa-air-v-op-arg1 a0)))
                            (put addk-m d0 (cons (xa-air-v-op-arg1 a1) (xa-air-v-op-arg1 a0))))
                           (t addk-m)))
@@ -1786,12 +1786,12 @@
       (if (and (not (null m)) (equal (nth 1 m) ov-v)) m (xa-air-r2u64-find-mul8 iv (fx+ i 1) n ov-v)))))
 ;; Matches an `i64-vec-ref` overflow join diamond rooted at block `b`.
 (def- xa-air-r2u64-match-diamond ((blocks vec) (b i64) blkidx inst-tgts fact-m)
-  (let* ((blk (vec-ref blocks b)) (tm (xa-air-blk-term blk)) (tas (if (null tm) nil (xa-air-term-args tm))))
+  (let* ((blk (vec-ref blocks b)) (tm (vec-ref blk 5)) (tas (if (null tm) nil (xa-air-term-args tm))))
     (if (not (and (not (null tm)) (equal (str (xa-air-term-op tm)) "br") (fx= (xa-list-len tas) 3)
                   (eq (xa-air-v-op-tag (nth 0 tas)) 'var) (eq (xa-air-v-op-tag (nth 1 tas)) 'blk-ref)
                   (null (xa-air-v-op-arg2 (nth 1 tas))) (eq (xa-air-v-op-tag (nth 2 tas)) 'blk-ref)
                   (null (xa-air-v-op-arg2 (nth 2 tas))))) nil
-      (let* ((iv (xa-air-blk-insts blk)) (ni (vec-len iv)) (m8 (xa-air-r2u64-find-mul8 iv 0 ni (xa-air-v-op-arg1 (nth 0 tas))))
+      (let* ((iv (vec-ref blk 4)) (ni (vec-len iv)) (m8 (xa-air-r2u64-find-mul8 iv 0 ni (xa-air-v-op-arg1 (nth 0 tas))))
              (vec-v (if (null m8) nil (get (xa-air-r2u64-blk-lds iv 0 ni (map)) (nth 2 m8))))
              (cb (if (null vec-v) nil (get blkidx (str (xa-air-v-op-arg1 (nth 1 tas))))))
              (fb (if (null vec-v) nil (get blkidx (str (xa-air-v-op-arg1 (nth 2 tas))))))
@@ -1799,10 +1799,10 @@
                    (xa-air-r2u64-fast-fixw (vec-ref blocks fb) (nth 0 m8)) nil)) (jnm (if (null fw) nil (nth 1 fw)))
              (cr (if (or (null jnm) (has inst-tgts jnm)) nil (xa-air-r2u64-cold-ref (vec-ref blocks cb) vec-v jnm)))
              (jb (if (null cr) nil (get blkidx jnm)))) (if (null jb) nil
-          (let* ((jblk (vec-ref blocks jb)) (jps (xa-air-blk-params jblk))
+          (let* ((jblk (vec-ref blocks jb)) (jps (vec-ref jblk 3))
                  (slot (xa-air-r2u64-find-slot (nth 2 fw) (nth 0 fw) 0))
                  (cslot (xa-air-r2u64-find-slot (nth 2 cr) (nth 0 cr) 0)))
-            (if (or (fx< slot 0) (not (fx= slot cslot)) (xa-air-v-has-attr-p (xa-air-blk-attrs jblk) "handler")
+            (if (or (fx< slot 0) (not (fx= slot cslot)) (xa-air-v-has-attr-p (vec-ref jblk 6) "handler")
                     (fx> (xa-air-r2u64-occ (nth 2 fw) (nth 0 fw) 0) 1) (fx> (xa-air-r2u64-occ (nth 2 cr) (nth 0 cr) 0) 1)
                     (fx> (xa-air-r2u64-occ (nth 2 fw) (nth 0 m8) 0) 0)
                     (fx>= slot (xa-list-len jps)) (not (equal (str (xa-air-v-param-type (nth slot jps))) "val"))
@@ -2432,10 +2432,10 @@
 ;; Prescans all blocks for Sub-Pass 3 (`fit61-m`, `vb-u`, `def-m`, `mul8-e`, `fix-e`, `cand`, `has-lh`, `kt-m`).
 (def- xa-air-r2u64-f61-prescan ((blocks vec) (b i64) (nb i64) blkidx valtbl fit61-m vb-m s3-m vb-u def-m kt-m m8-e fx-e cand has-lh)
   (if (fx>= b nb) (list fit61-m vb-u def-m m8-e fx-e cand has-lh kt-m)
-    (let* ((blk (vec-ref blocks b)) (iv (xa-air-blk-insts blk)) (ni (vec-len iv)) (bat (xa-air-blk-attrs blk))
+    (let* ((blk (vec-ref blocks b)) (iv (vec-ref blk 4)) (ni (vec-len iv)) (bat (vec-ref blk 6))
            (hot-p (not (or (xa-air-v-has-attr-p bat "cold") (xa-air-v-has-attr-p bat "pwf-cold"))))
            (r (xa-air-r2u64-f61-pre-is iv 0 ni valtbl hot-p fit61-m vb-m s3-m vb-u def-m kt-m cand))
-           (tm (xa-air-blk-term blk)) (tas (if (null tm) nil (xa-air-term-args tm)))
+           (tm (vec-ref blk 5)) (tas (if (null tm) nil (xa-air-term-args tm)))
            (br-ok (and (not (null tm)) (equal (str (xa-air-term-op tm)) "br") (fx= (xa-list-len tas) 3)
                        (eq (xa-air-v-op-tag (nth 0 tas)) 'var)
                        (eq (xa-air-v-op-tag (nth 1 tas)) 'blk-ref) (eq (xa-air-v-op-tag (nth 2 tas)) 'blk-ref)))
@@ -2639,7 +2639,7 @@
          (let ((r (get raw-m (xa-air-v-op-arg1 (nth 0 as)))) (k (xa-air-v-op-arg1 (nth 1 as)))) (cond
              ((and (xa-air-s3-fixnum-p k) (fx= k 3))
               (xa-air-r2u64-f61-hot-is iv (fx+ i 1) n raw-m fx1 fit61-m sm0 (put subst d0 r) fact-m valtbl tid pfx t))
-             ((and (xa-air-s3-fixnum-p k) (fx> k 3) (fx<= k 63) (eq (xa-air-v-op-tag r) 'var))
+             ((and (xa-air-s3-fixnum-p k) (fx> k 3) (fx<= k 63) (pairp r) (eq (car r) 'var))
               (let ((ni (xa-air-mk-inst ds "l.sar" (list r (xa-air-iop (fx- k 3))) nil (xa-air-inst-src ins) nil)))
                 (xa-air-r2u64-f61-hot-is iv (fx+ i 1) n raw-m fx1 fit61-m sm0 subst fact-m valtbl tid (cons ni pfx) t)))
              (t (xa-air-r2u64-f61-hot-is iv (fx+ i 1) n raw-m fx1 fit61-m sm0 subst fact-m valtbl tid keep (or chg schg))))))

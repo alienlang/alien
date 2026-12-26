@@ -2177,9 +2177,9 @@
             (cond
               ((null opnd) nil)
               ((fx= ni 0)
-               (and (eq (xa-air-v-op-tag opnd) 'imm-i)
+               (and (pairp opnd) (eq (car opnd) 'imm-i)
                     (let ((k (xa-air-v-op-arg1 opnd))) (and (numberp k) (not (f64p k)) (< k 0)))))
-              (t (and (eq (xa-air-v-op-tag opnd) 'var) (equal (xa-air-v-op-arg1 opnd) cvar))))))))))
+              (t (and (pairp opnd) (eq (car opnd) 'var) (equal (xa-air-v-op-arg1 opnd) cvar))))))))))
 
 ;; True when `blk` is explicitly `cold`, a `bjoin-m` block, or a pure negative-error stub.
 (def- xa-be-x64-base-cold-p (bid blk bjoin-m)

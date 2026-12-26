@@ -611,8 +611,8 @@
 ;; Map `v -> u` for every `v = (l.fix.word x)` (`tag0`) where `x = (l.shl u 3)` and `u` has `sw-m[u] <= 36`.
 (def- xa-air-r10fm-scan-shl-iv ((iv vec) (i i64) (n i64) sw-m sm)
   (if (fx>= i n) sm
-    (let* ((ins (vec-ref iv i)) (d (xa-air-sroa-dst1 ins)) (as (xa-air-inst-args ins)))
-      (if (and (not (null d)) (equal (str (xa-air-inst-op ins)) "l.shl") (fx= (xa-list-len as) 2)
+    (let* ((ins (vec-ref iv i)) (d (xa-air-sroa-dst1 ins)) (as (vec-ref ins 3)))
+      (if (and (not (null d)) (equal (str (vec-ref ins 2)) "l.shl") (fx= (xa-list-len as) 2)
                (eq (xa-air-v-op-tag (nth 0 as)) 'var) (eq (xa-air-v-op-tag (nth 1 as)) 'imm-i)
                (equal (xa-air-v-op-arg1 (nth 1 as)) 3))
         (let* ((u (xa-air-v-op-arg1 (nth 0 as))) (wu (get sw-m u)))
@@ -1110,14 +1110,6 @@
 ;;   exposing `(l.shl (l.sar y 3) 3)` on values proven multiples of 8 (`m8`). Both identities are
 ;;   100% bit-exact for all values in domain and eliminate redundant `movslq` + `shl 3` on loop latches.
 ;; ============================================================================
-(def- xa-air-r11ss-x8-op-p (op x8-m)
-  (let ((tg (xa-air-v-op-tag op)))
-    (cond
-      ((eq tg 'var) (has x8-m (xa-air-v-op-arg1 op)))
-      ((eq tg 'imm-i)
-       (let ((v (xa-air-v-op-arg1 op)))
-         (and (xa-air-s3-fixnum-p v) (fx= (fxand v 7) 0) (fx>= v -17179869184) (fx<= v 17179869176))))
-      (t nil))))
 (def- xa-air-r11ss-i32f-param-p (p)
   (and (equal (str (xa-air-v-param-type p)) "val") (fx>= (xa-list-len p) 3)
        (xa-air-r5ua-i32f-facts (nth 2 p) nil nil)))
@@ -2761,8 +2753,6 @@
                     (xa-air-r2h-merge-cand (map-keys (xa-air-r2h-bp-gfp em t c0 (vec def-m idom nb rm0 udom edom sh3) blks lm 32)) 'i32 rm0))))
         (if (or (not do-sh3) (fx= (map-len sh3) 0)) rm1
           (xa-air-r2h-merge-cand (map-keys (xa-air-r2h-bp-gfp em nil c0 (vec def-m idom nb rm1 udom edom sh3) blks lm 32)) 'f59 rm1)))))))
-(def- xa-air-r2h-bp-refine ((blks vec) (nb i64) bi def-m idom rm udom edom sh3 lm)
-  (xa-air-r2h-bp-refine-ex blks nb bi (xa-air-dbp-inst-tgts-blks blks 0 nb (map)) def-m (xa-air-v-dom-euler idom nb) rm udom edom sh3 lm t t))
 ;; Return `vec-nm` when `lv` is an immutable packed-vector length `(l.load (type i64) vec (i 3))`, else nil.
 (def- xa-air-r6ni-len-vec (lv def-m vt)
   (let* ((li (get def-m lv)) (as (if (and (not (null li)) (equal (str (xa-air-inst-op li)) "l.load")) (xa-air-inst-args li) nil)))

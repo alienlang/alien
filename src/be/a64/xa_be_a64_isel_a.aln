@@ -995,10 +995,6 @@
       (t (->> st (xa-be-a64-emit-addr-add 16 op-base op-off loc-map vmap fr data-map)
            (xa-be-a64-load-from-mem-ex dst-xloc mty zext-p 16 0 fr))))))
 
-;; Lower `l.load*` without forced zero-extension via `xa-be-a64-emit-load-ex`.
-(def- xa-be-a64-emit-load (dst-xloc args dty atom-p loc-map vmap fr data-map st)
-  (xa-be-a64-emit-load-ex dst-xloc args dty atom-p nil loc-map vmap fr data-map st))
-
 ;; Encode an unsigned 32-bit IEEE-754 `f32` bit pattern as the 8-bit VFP immediate of `fmov Sd, #imm`, or `-1`.
 (def xa-be-a64-fmov-imm8-f32 (bits32)
   (if (not (fx= (fxand bits32 524287) 0))
