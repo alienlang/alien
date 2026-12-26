@@ -1,0 +1,135 @@
+;;; tests/acr/net/http2/t98_acr_hpack_table.aln -- The HPACK dynamic table against a plain list
+;;; Feeds seeded header blocks, written here byte by byte, to the decoder of lib/acr_h2_hpack.aln and compares its table
+;;; after each block with a newest-first list that follows RFC 7541:
+;;;   1. An entry counts its name, value and 32 bytes. The oldest entries leave until a new one fits (Section 4.4), and
+;;;      one that is larger than the table empties it.
+;;;   2. A size update evicts at once and may not exceed what the decoder allowed (Sections 4.2, 6.3). A lowered limit
+;;;      has to be followed by an update.
+;;;   3. An index names the static entries first and then the newest dynamic one (Section 2.3.3).
+;;; The encoder then sends seeded headers to a second decoder. Both sides must agree on headers and table throughout.
+
+(import acr_h2_hpack :as hp)
+
+;; Name and value.
+(type Hdr (pair str str))
+
+;; Abort with label unless ok holds.
+(def- check ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "t98_acr_hpack_table FAIL: " label))))
+
+;; Next state of the generator, 31 bits.
+(def- next-seed ((s i64)) -> i64
+  (fxand (fx+ (fx* s 1103515245) 12345) 2147483647))
+
+;; A number in [0, n) from generator state s.
+(def- pick ((s i64) (n i64)) -> i64
+  (fxmod (fxshr s 9) n))
+
+;; Size of a table by RFC 7541 Section 4.1.
+(def- size ((xs (list Hdr)) (acc i64)) -> i64
+  (if (null xs) acc (size (cdr xs) (fx+ acc (fx+ 32 (fx+ (len (car (car xs))) (len (cdr (car xs)))))))))
+
+;; The newest entries of xs that fit in room.
+(def- fit ((xs (list Hdr)) (room i64)) -> (list Hdr)
+  (if (null xs) nil
+    (let ((left (fx- room (size (list (car xs)) 0))))
+      (if (fx< left 0) nil (cons (car xs) (fit (cdr xs) left))))))
+
+;; An HPACK integer of n bits with the bits top set above it (Section 5.1).
+(def- pre-int ((top i64) (n i64) (v i64)) -> str
+  (let ((m (fx- (fxshl 1 n) 1)))
+    (if (fx< v m) (bytes-byte (fxor top v)) (cat (bytes-byte (fxor top m)) (rest-int (fx- v m))))))
+
+;; The remaining bytes of an integer, seven bits each, lowest first.
+(def- rest-int ((v i64)) -> str
+  (if (fx< v 128) (bytes-byte v) (cat (bytes-byte (fxor 128 (fxand v 127))) (rest-int (fxshr v 7)))))
+
+;; A literal that enters the table, name and value written out.
+(def- literal ((h Hdr)) -> str
+  (cat (pre-int 64 6 0) (pre-int 0 7 (len (car h))) (car h) (pre-int 0 7 (len (cdr h))) (cdr h)))
+
+;; n letters c.
+(def- letters ((c str) (n i64)) -> str
+  (if (fx= n 0) "" (cat c (letters c (fx- n 1)))))
+
+;; A header with one of six names and a value of up to 60 bytes, or of 300 one time in sixteen.
+(def- some-hdr ((s i64)) -> Hdr
+  (cons (cat "x-" (letters "n" (pick s 6)))
+        (letters (at (vec "a" "b" "c") (pick s 3)) (if (fx= (pick (next-seed s) 16) 0) 300 (pick (next-seed s) 60)))))
+
+;; Element i of xs.
+(def- nth-hdr ((xs (list Hdr)) (i i64)) -> Hdr
+  (if (fx= i 0) (car xs) (nth-hdr (cdr xs) (fx- i 1))))
+
+;; Require the table of ctx to be exactly xs under a limit of mx.
+(def- same-table ((label str) (ctx hp/HpackCtx) (xs (list Hdr)) (mx i64)) -> bool
+  (check (cat label ": entries") (equal (hp/hpackctx-entries ctx) xs))
+  (check (cat label ": size") (fx= (hp/hpackctx-size ctx) (size xs 0)))
+  (check (cat label ": limit") (and (fx= (hp/hpackctx-max-size ctx) mx) (fx<= (size xs 0) mx))))
+
+;; Decode block and require the headers want.
+(def- decode ((label str) (ctx hp/HpackCtx) (block str) (want (list Hdr))) -> hp/HpackCtx
+  (match (hp/hpack-decode-block ctx block)
+    ((hp/HpDecOk hs c) (check (cat label ": headers") (equal hs want)) c)
+    ((hp/HpDecErr e) (error (cat "t98_acr_hpack_table FAIL: " label ": " e)))))
+
+;; Require the decoder to refuse block.
+(def- refused ((label str) (ctx hp/HpackCtx) (block str)) -> bool
+  (match (hp/hpack-decode-block ctx block)
+    ((hp/HpDecOk _ _) (check label nil))
+    ((hp/HpDecErr _) t)))
+
+;; k blocks for a decoder that allows 400 bytes: a literal, an indexed field or a size update and a literal. xs is the
+;; table by the RFC and mx its limit.
+(def- blocks ((ctx hp/HpackCtx) (xs (list Hdr)) (mx i64) (s i64) (k i64)) -> i64
+  (same-table "after a block" ctx xs mx)
+  (let* ((s1 (next-seed s)) (s2 (next-seed s1)) (op (pick s1 10)) (h (some-hdr s2)) (n (len xs)))
+    (refused "an index past the table" ctx (pre-int 128 7 (fx+ 62 n)))
+    (refused "an update above what was allowed" ctx (pre-int 32 5 (fx+ 401 (pick s2 50))))
+    (cond
+      ((fx= k 0) n)
+      ((and (fx< op 3) (fx> n 0))
+       (let ((i (pick s2 n)))
+         (blocks (decode "an indexed field" ctx (pre-int 128 7 (fx+ 62 i)) (list (nth-hdr xs i))) xs mx s2 (fx- k 1))))
+      ((fx= op 3)
+       (let* ((mx1 (pick s2 401)) (ys (fit xs mx1)))
+         (blocks (decode "an update and a literal" ctx (cat (pre-int 32 5 mx1) (literal h)) (list h))
+           (fit (cons h ys) mx1) mx1 s2 (fx- k 1))))
+      (t (blocks (decode "a literal" ctx (literal h) (list h)) (fit (cons h xs) mx) mx s2 (fx- k 1))))))
+
+;; A limit lowered to 100 after the peer saw 400: the next block has to start with an update to at most 100.
+(def- lowered-limit () -> bool
+  (let* ((a (cons "x-a" (letters "a" 40))) (b (cons "x-b" (letters "b" 40)))
+         (c0 (decode "two literals" (hp/acr-h2-hpack-new 400) (cat (literal a) (literal b)) (list a b)))
+         (c1 (hp/acr-h2-hpack-set-decoder-proto-max c0 100)))
+    (refused "a field before the update" c1 (pre-int 128 7 62))
+    (refused "an update above the lowered limit" c1 (cat (pre-int 32 5 101) (pre-int 128 7 62)))
+    (same-table "after the update" (decode "the update" c1 (cat (pre-int 32 5 100) (pre-int 128 7 62)) (list b)) (list b) 100)))
+
+;; Up to four headers.
+(def- some-hdrs ((s i64) (k i64)) -> (list Hdr)
+  (if (fx= k 0) nil (cons (some-hdr s) (some-hdrs (next-seed (next-seed s)) (fx- k 1)))))
+
+;; k header lists from an encoder to a decoder, with the peer's limit moving between 0 and 400.
+(def- exchange ((enc hp/HpackCtx) (dec hp/HpackCtx) (s i64) (k i64)) -> bool
+  (if (fx= k 0) t
+    (let* ((s1 (next-seed s)) (hs (some-hdrs s1 (fx+ 1 (pick s 4))))
+           (enc1 (if (fx= (pick s1 7) 0) (hp/acr-h2-hpack-set-proto-max enc (pick (next-seed s1) 401)) enc))
+           (r (hp/acr-h2-hpack-encode enc1 hs (fx= (pick s 2) 0)))
+           (dec1 (decode "encoded headers" dec (car r) hs)) (xs (hp/hpackctx-entries dec1)))
+      (check "both sides hold the same table" (equal (hp/hpackctx-entries (cdr r)) xs))
+      (same-table "after encoded headers" dec1 xs (hp/hpackctx-max-size (cdr r)))
+      (exchange (cdr r) dec1 (next-seed (next-seed s1)) (fx- k 1)))))
+
+;; Both parts for the seeds k .. 1, adding up the final table lengths.
+(def- seeds ((k i64) (acc i64)) -> i64
+  (if (fx= k 0) acc
+    (progn
+      (exchange (hp/acr-h2-hpack-new 400) (hp/acr-h2-hpack-new 400) (fx* k 7919) 60)
+      (seeds (fx- k 1) (fx+ acc (blocks (hp/acr-h2-hpack-new 400) nil 400 (fx* k 104729) 60))))))
+
+;; Entry point.
+(def xa-cli-main () -> i64 !io
+  (lowered-limit)
+  (print (cat "PASS t98_acr_hpack_table: seeds=200 entries=" (str (seeds 200 0))))
+  0)

@@ -10,6 +10,8 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   replica actors on 2,100 seeded schedules, playing the network and the clocks, and checks the safety properties after
   every step. The other cuts and damages the write-ahead log at every byte, stops a snapshot between its files, fills
   the disk, and compares random logs with a table.
+- Added checks for limits of the [HTTP/2 and QUIC](acr.md) senders that no test noticed when they were removed: the
+  HTTP/2 connection window, the QUIC congestion window, and requests on even or finished HTTP/2 streams.
 
 - **Multi-target regression audits:** Keep Wave-4U WASI writes off Node's fast native callback, compare Mach-O branch targets using emitted DWARF spans without external tools, and verify AArch64 MV epilogue and NEON byte equality codegen.
 - Scaled pure `lib/flac*.aln` (RFC 9639 lossless audio) and `lib/webp*.aln` (VP8/VP8L still + animation) codecs

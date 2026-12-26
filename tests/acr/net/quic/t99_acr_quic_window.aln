@@ -1,0 +1,80 @@
+;;; tests/acr/net/quic/t99_acr_quic_window.aln -- A QUIC sender without acknowledgements stops at its congestion window
+;;; A relay between client and server passes everything until the handshake is over and then loses every packet. The
+;;; client has 200,000 bytes to send, which flow control allows, in 100 calls. Each call makes it look for room again.
+;;; What leaves the client may not exceed the congestion window by more than one datagram, apart from two probes for
+;;; each probe timeout, which go out although the window is full (RFC 9002 Sections 6.2.4 and 7).
+
+(import acr_net :as net)
+(import acr_quic :as q)
+(import acr_actor_helpers :only (sleep-ms))
+
+;; Abort with label unless ok holds.
+(def- check ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "t99_acr_quic_window FAIL: " label))))
+
+;; Requests to the relay, and its answer: datagrams and bytes that the client sent since the loss began.
+(data RelayMsg
+  (Lose)
+  (Report (to (pid Seen))))
+(data Seen (Seen (dgrams i64) (bytes i64)))
+
+;; Pass datagrams between the client on cfd and the server at sport behind sfd. Once losing, count the client's and drop
+;; all.
+(def- relay ((cfd i64) (sfd i64) (sport i64) (cport i64) (losing bool) (n i64) (bytes i64)) -> sym (!io !actors)
+  (let* ((up (net/acr-udp-recv-from-opt cfd 4096 1)) (down (net/acr-udp-recv-from-opt sfd 4096 1))
+         (cport1 (if (null up) cport (car (cdr (cdr up))))) (hit (and losing (not (null up)))))
+    (if (or losing (null up)) t (progn (net/acr-udp-send-to-opt sfd "127.0.0.1" sport (car up) 100) t))
+    (if (or losing (null down)) t (progn (net/acr-udp-send-to-opt cfd "127.0.0.1" cport1 (car down) 100) t))
+    (let ((n1 (if hit (fx+ n 1) n)) (b1 (if hit (fx+ bytes (len (car up))) bytes)))
+      (recv-match
+        ((Lose) (relay cfd sfd sport cport1 t 0 0))
+        ((Report to) (send to (Seen n1 b1)) 'done)
+        ((:after 0) (relay cfd sfd sport cport1 losing n1 b1))))))
+
+;; First n bytes of x repeated.
+(def- filled ((n i64) (x str)) -> str
+  (if (fx>= (len x) n) (sub x 0 n) (filled n (cat x x))))
+
+;; Give c the piece x on stream sid k times.
+(def- send-pieces ((c q/QuicConn) (sid i64) (x str) (k i64)) -> bool (!io !actors)
+  (if (fx= k 0) t
+    (progn (q/quic-stream-send c sid x nil) (send-pieces c sid x (fx- k 1)))))
+
+;; Congestion window of c.
+(def- window ((c q/QuicConn)) -> i64 (!io !actors)
+  (let ((st (q/quic-stats c)))
+    (if (null st) (error "t99_acr_quic_window FAIL: no statistics") (q/quicstats-cwnd st))))
+
+;; Send into the void for 700 ms and compare what left with the window.
+(def- run-lossy ((l q/QuicListener) (id q/QuicIdentity) (cfd i64) (cport i64) (sfd i64)) -> str (!io !actors !fs-ro)
+  (let* ((r (spawn relay (list cfd sfd (q/quic-listener-port l) 0 nil 0 0)))
+         (c (q/quic-connect "127.0.0.1" cport (q/quic-client-config (q/quicidentity-pub id) "t99") 10000)))
+    (if (null c) (error "t99_acr_quic_window FAIL: connect through the relay")
+      (let ((sid (q/quic-open-stream c t)))
+        (sleep-ms 300)
+        (let ((w (window c)))
+          (send r (Lose))
+          (sleep-ms 20)
+          (send-pieces c sid (filled 2000 "0123456789") 100)
+          (sleep-ms 700)
+          (send r (Report (self)))
+          (let ((seen (recv-match ((Seen n b) (cons n b)) ((:after 5000) (error "t99_acr_quic_window FAIL: relay")))))
+            (check "the window stays below what flow control allows" (fx< w 60000))
+            (check (cat "the sender fills its window: " (str (cdr seen)) " of " (str w)) (fx>= (cdr seen) (fx- w 2500)))
+            (check (cat "the sender stops at its window: " (str (cdr seen)) " bytes, window " (str w))
+              (fx<= (cdr seen) (fx+ w 24000)))
+            (check (cat "probes go out although the window is full: " (str (cdr seen)) " of " (str w)) (fx> (cdr seen) (fx+ w 1200)))
+            (q/quic-close c 0 "")
+            (cat "window=" (str w) " datagrams=" (str (car seen)) " bytes=" (str (cdr seen)))))))))
+
+;; Entry point.
+(def xa-cli-main () -> i64 (!io !actors !fs-ro)
+  (let* ((id (q/quic-new-identity)) (l (q/quic-listen "127.0.0.1" 0 (q/quic-server-config id "t99")))
+         (cb (net/acr-udp-bind-opt "127.0.0.1" 0)) (sb (net/acr-udp-bind-opt "127.0.0.1" 0)))
+    (if (or (null l) (null cb) (null sb)) (error "t99_acr_quic_window FAIL: setup")
+      (let ((line (run-lossy l id (car cb) (cdr cb) (car sb))))
+        (q/quic-listener-close l)
+        (net/acr-udp-close (car cb))
+        (net/acr-udp-close (car sb))
+        (print (cat "PASS t99_acr_quic_window: " line))
+        0))))
