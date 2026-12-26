@@ -3,8 +3,8 @@
 ;;;   1. Valid RFC 8446 §5.2/§5.4 padded record (16384B payload + 1B CT + 32B zero pad = 16417B inner,
 ;;;      16433B ciphertext <= 16640B) is accepted by acr-tls-read.
 ;;;   2. Encrypted Alert with invalid AlertLevel=0 or fatal AlertLevel=2 + desc=0 is rejected (not 'eof).
-;;;   3. Plaintext dummy CCS sent BEFORE ServerHello is rejected by acr-tls-connect.
-;;;   4. Plaintext dummy CCS injected BETWEEN encrypted EE and Certificate is rejected by acr-tls-connect.
+;;;   3. Plaintext dummy CCS sent BEFORE ServerHello is dropped by acr-tls-connect (RFC 8446 Section 5).
+;;;   4. Plaintext dummy CCS injected BETWEEN encrypted EE and Certificate is dropped by acr-tls-connect.
 ;;;   5. ServerHello carrying the RFC 8446 §4.1.3 HelloRetryRequest magic random is rejected.
 ;;;   6. acr-https-request rejects CRLF / whitespace request-line injection in path/method/host.
 
@@ -212,12 +212,12 @@
              ;; 2b. Encrypted alert with FATAL level=2, desc=0 MUST be rejected (nil, not 'eof)
              (fails (check-ok "reject-alert-level-2-close-notify"
                       (fx< (run-mode lfd port cert-der seed 'bad-alert-fatal t me) -1) fails))
-             ;; 3. Plaintext CCS BEFORE ServerHello MUST be rejected
-             (fails (check-ok "reject-ccs-before-server-hello"
-                      (fx= (run-mode lfd port cert-der seed 'ccs-before-sh nil me) -3) fails))
-             ;; 4. Plaintext CCS injected BETWEEN encrypted EE and Certificate MUST be rejected
-             (fails (check-ok "reject-ccs-mid-encrypted-flight"
-                      (fx= (run-mode lfd port cert-der seed 'ccs-mid-flight nil me) -3) fails))
+             ;; 3. One plaintext CCS BEFORE ServerHello MUST be dropped
+             (fails (check-ok "drop-ccs-before-server-hello"
+                      (fx= (run-mode lfd port cert-der seed 'ccs-before-sh nil me) 0) fails))
+             ;; 4. One plaintext CCS BETWEEN encrypted EE and Certificate MUST be dropped
+             (fails (check-ok "drop-ccs-mid-encrypted-flight"
+                      (fx= (run-mode lfd port cert-der seed 'ccs-mid-flight nil me) 0) fails))
              ;; 5. ServerHello with RFC 8446 Section 4.1.3 HelloRetryRequest magic random MUST be rejected
              (fails (check-ok "reject-hrr-magic-random-in-sh"
                       (fx= (run-mode lfd port cert-der seed 'hrr-random nil me) -3) fails))
