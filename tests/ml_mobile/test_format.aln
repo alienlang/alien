@@ -10,7 +10,7 @@
 ;;; checker (lib/ml_mobile/ampk_check.aln) must give the same verdict, rule and location for every fixture,
 ;;; natively at every level, under trapping UBSan and ASan+UBSan, on AArch64 under qemu and on wasm32 under node
 ;;; and bun; every source mutation in the tables below, of ext/ml_mobile/ampk_validate.c,
-;;; ext/ml_mobile/ampk_internal.h and ext/ml_mobile/ampk_view_s.aln (including the Alien-S prefix mutants),
+;;; ext/ml_mobile/include/ampk_internal.h and ext/ml_mobile/ampk_view_s.aln (including the Alien-S prefix mutants),
 ;;; must change some verdict; and leading/trailing guard canaries must fault.
 ;;; Usage: test_format.aln [--fast|--full] SCRATCH_DIR
 ;;;        test_format.aln --emit DIR   (writes DIR/format_fixtures.bin and DIR/format_expected.txt)
@@ -44,9 +44,9 @@
 ;; The single file of a one-file group.
 (def- input-of ((g str)) -> str (tc/input-from g (suite-inputs)))
 
-;;; ---- Constants checked against ext/ml_mobile/ampk_format.h ----
+;;; ---- Constants checked against ext/ml_mobile/include/ampk_format.h ----
 
-;; Container constants the packer and checker share with ext/ml_mobile/ampk_format.h.
+;; Container constants the packer and checker share with ext/ml_mobile/include/ampk_format.h.
 (def- shared-constants () -> (list (pair str i64))
   (list (cons "AMPK_MAGIC" 1263553857) (cons "AMPK_MAJOR" 1) (cons "AMPK_HEADER_BYTES" (af/header-bytes))
         (cons "AMPK_TABLE_OFFSET" 128) (cons "AMPK_META_OFFSET" (af/meta-offset)) (cons "AMPK_PREFIX_BYTES" (af/prefix-bytes))
@@ -60,14 +60,14 @@
         (cons "AMPK_DIM_MAX" 2147483647) (cons "AMPK_ROLE_COUNT_MAX" 32) (cons "AMPK_BUFFER_COUNT_MAX" 1024)
         (cons "AMPK_PROGRAM_COUNT_MAX" 8) (cons "AMPK_OP_COUNT_MAX" 65536) (cons "AMPK_VIEW_COUNT_MAX" 65536)))
 
-;; Every shared container constant and rule id must match ext/ml_mobile/ampk_format.h, and the public
+;; Every shared container constant and rule id must match ext/ml_mobile/include/ampk_format.h, and the public
 ;; ml_mobile.ampk_check/Verdict struct must support nominal pattern matching and u64-at; returns failures.
 (def- check-constants () -> i64 (!io !fs-ro)
   (let* ((v (ac/make-verdict 2 5 16))
          (pat-ok (match v ((ac/Verdict st ck w) (and (fx= st 2) (fx= ck 5) (fx= w 16))) (_ nil)))
          (u-ok (fx= (ac/u64-at (af/le64 123456789) 0) 123456789))
          (api-bad (if (and pat-ok u-ok) 0 (progn (print-err "[FAIL] format constants: ml_mobile.ampk_check Verdict pattern or u64-at broke") 1))))
-    (fx+ api-bad (tc/check-header-constants "format" (read-file "ext/ml_mobile/ampk_format.h") (shared-constants) (fx/format-rule-ids)))))
+    (fx+ api-bad (tc/check-header-constants "format" (read-file "ext/ml_mobile/include/ampk_format.h") (shared-constants) (fx/format-rule-ids)))))
 
 ;;; ---- Targeted container fixtures ----
 
@@ -683,7 +683,7 @@
                                 (read-file "ext/ml_mobile/ampk_view_s.aln") leaves))
              (bad (+ failed (fx/run-c-mutations "format" cc "ext/ml_mobile/ampk_validate.c" others hosted
                                                  (mutations) fix expected dir)
-                       (fx/run-hdr-mutations "format" cc "ext/ml_mobile/ampk_internal.h" "ext/ml_mobile/ampk_validate.c" others hosted (internal-mutations) fix expected dir))))
+                       (fx/run-hdr-mutations "format" cc "ext/ml_mobile/include/ampk_internal.h" "ext/ml_mobile/ampk_validate.c" others hosted (internal-mutations) fix expected dir))))
         (if (fx= bad 0)
           (print (cat "[PASS] format mutation self-check: every one of "
                       (cat (str (+ (len (mutations)) (len (internal-mutations)) (len leaves)))

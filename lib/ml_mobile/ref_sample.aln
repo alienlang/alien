@@ -34,7 +34,7 @@
   ;; Ordered f64 >= (false on NaN).
   (def- f64-ge ((a f64) (b f64)) -> bool (or (f64> a b) (f64= a b)))
 
-  ;; AMPK binary64 exponential mirroring `ampk_exp_f64` in `ext/ml_mobile/ampk_math.h` bit for bit: Cody-Waite range reduction + degree-13 Horner polynomial on [-ln(2)/2, ln(2)/2].
+  ;; AMPK binary64 exponential mirroring `ampk_exp_f64` in `ext/ml_mobile/include/ampk_math.h` bit for bit: Cody-Waite range reduction + degree-13 Horner polynomial on [-ln(2)/2, ln(2)/2].
   (def exp-f64 ((x f64)) -> f64
     (cond
       ((not (f64= x x)) x)

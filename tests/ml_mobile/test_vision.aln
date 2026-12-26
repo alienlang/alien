@@ -761,7 +761,7 @@
 ;; Pin ext/ml_mobile/ampk.h and ampk_vision_abi.h constants against tests/ml_mobile/runtime/rt_vision_e2e.aln.
 (def- check-vis-header-constants () -> i64 (!io !fs-ro)
   (let* ((hdr (s/split-lines (read-file "ext/ml_mobile/ampk.h")))
-         (vhdr (s/split-lines (read-file "ext/ml_mobile/ampk_vision_abi.h")))
+         (vhdr (s/split-lines (read-file "ext/ml_mobile/include/ampk_vision_abi.h")))
          (lines (s/split-lines (read-file (input-of "rt-vis"))))
          (c-cs (list (cons "AMPK_OK" 0) (cons "AMPK_ERR_ARG" 1) (cons "AMPK_ERR_UNSUPPORTED" 4)
                      (cons "AMPK_ERR_NONFINITE" 5) (cons "AMPK_WEIGHTS_COPY" 0)))

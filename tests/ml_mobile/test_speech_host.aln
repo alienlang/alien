@@ -166,7 +166,7 @@
   ;; Pin ext/ml_mobile/ampk.h & ampk_speech_abi.h constants against tests/ml_mobile/runtime/rt_speech_e2e.aln.
   (def check-speech-header-constants ((rt-sp str)) -> i64 (!io !fs-ro)
     (let* ((htxt (strip-c-comments (read-file "ext/ml_mobile/ampk.h")))
-           (stxt (strip-c-comments (read-file "ext/ml_mobile/ampk_speech_abi.h")))
+           (stxt (strip-c-comments (read-file "ext/ml_mobile/include/ampk_speech_abi.h")))
            (hdr (s/split-lines htxt))
            (shdr (s/split-lines stxt))
            (lines (s/split-lines (read-file rt-sp)))

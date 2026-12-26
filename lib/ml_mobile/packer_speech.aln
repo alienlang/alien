@@ -158,7 +158,7 @@
                         (cons (cat (ad/le32 off) (cat (ad/le32 sl) (ad/le32 0))) t-acc)
                         (cons s b-acc)))))))
 
-  ;; Build Whisper META variable tail containing keys 3 and 5..16 matching ext/ml_mobile/ampk_speech_abi.h.
+  ;; Build Whisper META variable tail containing keys 3 and 5..16 matching ext/ml_mobile/include/ampk_speech_abi.h.
   (def build-whisper-meta-tail ((wm rs/WhisperMeta)) -> str
     (let* ((e0 (list (cons 3 (ad/le32 (rs/whispermeta-eot wm))) (cons 5 (ad/le32 (rs/whispermeta-eot wm)))
                      (cons 6 (ad/le32 (rs/whispermeta-sot wm))) (cons 7 (ad/le32 (rs/whispermeta-prev wm)))

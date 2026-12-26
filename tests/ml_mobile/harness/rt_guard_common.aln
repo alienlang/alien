@@ -20,7 +20,7 @@
   (extern-c x-buf-free "hx_buf_free" ((p c-ptr) (bytes u32)) -> void)
   (extern-c x-puts "hx_puts" ((fd i32) (s c-str)) -> void)
   (extern-c x-scalar-tier "hx_scalar_tier" () -> c-ptr)
-  ;; Direct AMPK tier lookup (ext/ml_mobile/ampk_kernels.h).
+  ;; Direct AMPK tier lookup (ext/ml_mobile/include/ampk_kernels.h).
   (extern-c x-find-tier "ampk_find_tier" ((name c-str)) -> c-ptr)
 
   ;; Allocate bytes ending flush against a trailing PROT_NONE guard page.
@@ -166,7 +166,7 @@
         nil)
       0))
 
-  ;; Layout byte constants (_Static_assert-pinned in tests/ml_mobile/harness/harness_io.h against ext/ml_mobile/ampk_kernels.h).
+  ;; Layout byte constants (_Static_assert-pinned in tests/ml_mobile/harness/harness_io.h against ext/ml_mobile/include/ampk_kernels.h).
   (def k-a8-32 () -> i64 36)
   ;; A8_256 block byte width.
   (def k-a8-256 () -> i64 276)
