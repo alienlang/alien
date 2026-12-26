@@ -2427,14 +2427,34 @@
          "rt_w1r5_vp8_lpf" (mode dst doff stride cnt blh)))
       nil)))
 
-;; Assemble all raw Wave 13 R5 runtime entries into one flat list.
+;; Assemble all raw Wave 13 R5 runtime entries into one flat list (direct list construction, zero template walk).
 (def- xa-air-rt-w1r5-raw ()
-  (xa-air-rt-tmpl-subst
-    '($x0 ($@ $x1) $x2 $x3 $x4 $x5 $x6 $x7 $x8 $x9 $x10 $x11 $x12 $x13 $x14 $x15 $x16 $x17 $x18 $x19 $x20 $x21 $x22
-       $x23 $x24 $x25 $x26 $x27 $x28 $x29 $x30 $x31 $x32 $x33 $x34 $x35 $x36 $x37 $x38 $x39 $x40 $x41 $x42
-       $x43 $x44 $x45 $x46 $x47 $x48 $x49 $x50 $x51 $x52 $x53 $x54 $x55 $x56 $x57 ($@ $x58))
-    '($x0 $x1 $x2 $x3 $x4 $x5 $x6 $x7 $x8 $x9 $x10 $x11 $x12 $x13 $x14 $x15 $x16 $x17 $x18 $x19 $x20 $x21 $x22 $x23 $x24 $x25 $x26 $x27 $x28 $x29 $x30 $x31 $x32 $x33 $x34 $x35 $x36 $x37 $x38 $x39 $x40 $x41 $x42 $x43 $x44 $x45 $x46 $x47 $x48 $x49 $x50 $x51 $x52 $x53 $x54 $x55 $x56 $x57 $x58)
-    (list (xa-air-rt-w1r5-clone-i64v-routine) (xa-air-rt-w1r5-hw-stubs) (xa-air-rt-w1r5-png-sw-routine) (xa-air-rt-w1r5-box4x4-sw-routine) (xa-air-rt-w1r5-bilin32-sw-routine) (xa-air-rt-w1r5-media-ext-sw-routine) (xa-air-rt-w1r5-pal8-rows-routine) (xa-air-rt-w1r5-pal8-rows-ext-routine) (xa-air-rt-w1r5-alpha-splice-ext-routine) (xa-air-rt-w1r5-resize-row-ext-routine) (xa-air-rt-w1r5-media-row-ext-routine) (xa-air-rt-w1r5-media-ext-routine) (xa-air-rt-w1r5-color-sw-routine) (xa-air-rt-w1r5-color420-dir-sw-routine) (xa-air-rt-w1r5-color-strip420-routine) (xa-air-rt-w1r5-vp8-fancy-dir-sw-routine) (xa-air-rt-w1r5-vp8-fancy-strip-routine) (xa-air-rt-w1r5-color-strip-rgb420-routine) (xa-air-rt-w1r5-color-strip-ext-routine "rt_w1r5_color_strip420_ext" "rt_w1r5_color_strip420" 10 11 t) (xa-air-rt-w1r5-color-strip-ext-routine "rt_w1r5_vp8_fancy_strip_ext" "rt_w1r5_vp8_fancy_strip" 10 15 t) (xa-air-rt-w1r5-color-strip-ext-routine "rt_w1r5_color_strip_rgb420_ext" "rt_w1r5_color_strip_rgb420" 11 11 nil) (xa-air-rt-w1r5-color-row-ext-routine) (xa-air-rt-w1r5-color-ext-routine) (xa-air-rt-w1r5-inflate-ext-routine) (xa-air-rt-w1r5-jpeg-emit-ext-routine) (xa-air-rt-w1r5-jpeg-enc-row-ext-routine) (xa-air-rt-w1r5-jpeg-dec-ext-routine) (xa-air-rt-w1r5-vp8l-dec-ext-routine) (xa-air-rt-w1r5-vp8l-xform-u8-routine) (xa-air-rt-w1r5-jpeg-prog-dc-routine) (xa-air-rt-w1r5-jpeg-prog-dc-sc-routine) (xa-air-rt-w1r5-jpeg-prog-safe-routine) (xa-air-rt-w1r5-jpeg-prog-idct-red-routine) (xa-air-rt-w1r5-jpeg-prog-ext-routine) (xa-air-rt-w1r5-vp8-lpf-plane-routine) (xa-air-rt-w1r5-vp8-p0-row-routine) (xa-air-rt-w1r5-vp8-ext-routine) (xa-air-rt-w1r5-png-core-routine) (xa-air-rt-w1r5-png-routine) (xa-air-rt-w1r5-vp8l-avg2-routine) (xa-air-rt-w1r5-vp8l-add-routine) (xa-air-rt-w1r5-vp8l-sad-routine) (xa-air-rt-w1r5-vp8l-clamp-routine) (xa-air-rt-w1r5-vp8l-sw-routine) (xa-air-rt-w1r5-vp8l-routine) (xa-air-rt-w1r5-clamp255-routine) (xa-air-rt-w1r5-idct-sw-routine) (xa-air-rt-w1r5-idct-routine) (xa-air-rt-w1r5-quant1-routine) (xa-air-rt-w1r5-nat-to-zz-routine) (xa-air-rt-w1r5-fdct-sw-routine) (xa-air-rt-w1r5-fdct-chkq-sw-routine) (xa-air-rt-w1r5-fdct-routine) (xa-air-rt-w1r5-clamp-s8-routine) (xa-air-rt-w1r5-adiff-routine) (xa-air-rt-w1r5-vp8-lpf-line-routine) (xa-air-rt-w1r5-vp8-lpf-sw-routine) (xa-air-rt-w1r5-vp8-lpf-routine) (xa-air-rt-w1r5-entries))))
+  (cons (xa-air-rt-w1r5-clone-i64v-routine)
+    (xa-append-fast (xa-air-rt-w1r5-hw-stubs)
+      (xa-append-fast
+        (list (xa-air-rt-w1r5-png-sw-routine) (xa-air-rt-w1r5-box4x4-sw-routine) (xa-air-rt-w1r5-bilin32-sw-routine)
+              (xa-air-rt-w1r5-media-ext-sw-routine) (xa-air-rt-w1r5-pal8-rows-routine) (xa-air-rt-w1r5-pal8-rows-ext-routine)
+              (xa-air-rt-w1r5-alpha-splice-ext-routine) (xa-air-rt-w1r5-resize-row-ext-routine) (xa-air-rt-w1r5-media-row-ext-routine)
+              (xa-air-rt-w1r5-media-ext-routine) (xa-air-rt-w1r5-color-sw-routine) (xa-air-rt-w1r5-color420-dir-sw-routine)
+              (xa-air-rt-w1r5-color-strip420-routine) (xa-air-rt-w1r5-vp8-fancy-dir-sw-routine) (xa-air-rt-w1r5-vp8-fancy-strip-routine)
+              (xa-air-rt-w1r5-color-strip-rgb420-routine)
+              (xa-air-rt-w1r5-color-strip-ext-routine "rt_w1r5_color_strip420_ext" "rt_w1r5_color_strip420" 10 11 t)
+              (xa-air-rt-w1r5-color-strip-ext-routine "rt_w1r5_vp8_fancy_strip_ext" "rt_w1r5_vp8_fancy_strip" 10 15 t)
+              (xa-air-rt-w1r5-color-strip-ext-routine "rt_w1r5_color_strip_rgb420_ext" "rt_w1r5_color_strip_rgb420" 11 11 nil)
+              (xa-air-rt-w1r5-color-row-ext-routine) (xa-air-rt-w1r5-color-ext-routine) (xa-air-rt-w1r5-inflate-ext-routine)
+              (xa-air-rt-w1r5-jpeg-emit-ext-routine) (xa-air-rt-w1r5-jpeg-enc-row-ext-routine) (xa-air-rt-w1r5-jpeg-dec-ext-routine)
+              (xa-air-rt-w1r5-vp8l-dec-ext-routine) (xa-air-rt-w1r5-vp8l-xform-u8-routine) (xa-air-rt-w1r5-jpeg-prog-dc-routine)
+              (xa-air-rt-w1r5-jpeg-prog-dc-sc-routine) (xa-air-rt-w1r5-jpeg-prog-safe-routine) (xa-air-rt-w1r5-jpeg-prog-idct-red-routine)
+              (xa-air-rt-w1r5-jpeg-prog-ext-routine) (xa-air-rt-w1r5-vp8-lpf-plane-routine) (xa-air-rt-w1r5-vp8-p0-row-routine)
+              (xa-air-rt-w1r5-vp8-ext-routine) (xa-air-rt-w1r5-png-core-routine) (xa-air-rt-w1r5-png-routine)
+              (xa-air-rt-w1r5-vp8l-avg2-routine) (xa-air-rt-w1r5-vp8l-add-routine) (xa-air-rt-w1r5-vp8l-sad-routine)
+              (xa-air-rt-w1r5-vp8l-clamp-routine) (xa-air-rt-w1r5-vp8l-sw-routine) (xa-air-rt-w1r5-vp8l-routine)
+              (xa-air-rt-w1r5-clamp255-routine) (xa-air-rt-w1r5-idct-sw-routine) (xa-air-rt-w1r5-idct-routine)
+              (xa-air-rt-w1r5-quant1-routine) (xa-air-rt-w1r5-nat-to-zz-routine) (xa-air-rt-w1r5-fdct-sw-routine)
+              (xa-air-rt-w1r5-fdct-chkq-sw-routine) (xa-air-rt-w1r5-fdct-routine) (xa-air-rt-w1r5-clamp-s8-routine)
+              (xa-air-rt-w1r5-adiff-routine) (xa-air-rt-w1r5-vp8-lpf-line-routine) (xa-air-rt-w1r5-vp8-lpf-sw-routine)
+              (xa-air-rt-w1r5-vp8-lpf-routine))
+        (xa-air-rt-w1r5-entries)))))
 
 ;; Assemble all Wave 13 R5 runtime routines (eagerly expanded).
 (def xa-air-rt-w1r5-routines ()

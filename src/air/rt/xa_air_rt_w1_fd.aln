@@ -6,19 +6,24 @@
 ;;;   (xa-air-rt-w1f-data)     -> list of Alien-S v2 (data ...) forms
 ;;;   (xa-air-rt-w1f-routines) -> list of Alien-S v2 (routine ...) forms
 
+;; Returns static data forms for `w1_fd`, generating CRC/qrecip raw tables only when `vis` is nil or references them.
+(def xa-air-rt-w1f-data-for (vis)
+  (let* ((all (null vis))
+         (a0 (if (or all (has vis "rt_d_w1r5_qrecip")) (list (list 'data "rt_d_w1r5_qrecip" "raw" (xa-air-rt-w1r5-qrecip-bytes))) nil))
+         (a1 (if (or all (has vis "rt_d_w1f_crc32_ieee_s8")) (cons (list 'data "rt_d_w1f_crc32_ieee_s8" "raw" (xa-air-rt-w1f-crc-ieee-s8-bytes)) a0) a0))
+         (a2 (if (or all (has vis "rt_d_w1f_crc32_ieee_t0")) (cons (list 'data "rt_d_w1f_crc32_ieee_t0" "raw" (xa-air-rt-w1f-crc-ieee-t0-bytes)) a1) a1))
+         (a3 (if (or all (has vis "rt_d_w1f_crc32c_tab")) (cons (list 'data "rt_d_w1f_crc32c_tab" "raw" (xa-air-rt-w1f-crc-table-bytes)) a2) a2)))
+    (xa-append-fast
+      '((data "rt_d_w1f_bad_u8v" "string" "fd-*: expected u8-vec")
+        (data "rt_d_w1f_bad_adler_state" "string" "adler32-*: non-canonical state (expected a, b in 0..65520)")
+        (data "rt_d_w1f_bad_adler_len" "string" "adler32-combine: len2 must be non-negative")
+        (data "rt_d_w1f_no_hw_media" "string" "ALIEN_NO_HW_MEDIA")
+        (data "rt_d_w1f_a64_crc32" "string" "ALIEN_A64_CRC32"))
+      a3)))
+
 ;; Returns static data forms: fd/adler error messages, 4 KiB CRC32C table, 1 KiB wasm32 IEEE CRC-32 table,
 ;; and 8 KiB native slicing-by-8 IEEE CRC-32 table.
-(def xa-air-rt-w1f-data ()
-  (list
-    '(data "rt_d_w1f_bad_u8v" "string" "fd-*: expected u8-vec")
-    '(data "rt_d_w1f_bad_adler_state" "string" "adler32-*: non-canonical state (expected a, b in 0..65520)")
-    '(data "rt_d_w1f_bad_adler_len" "string" "adler32-combine: len2 must be non-negative")
-    '(data "rt_d_w1f_no_hw_media" "string" "ALIEN_NO_HW_MEDIA")
-    '(data "rt_d_w1f_a64_crc32" "string" "ALIEN_A64_CRC32")
-    (list 'data "rt_d_w1f_crc32c_tab" "raw" (xa-air-rt-w1f-crc-table-bytes))
-    (list 'data "rt_d_w1f_crc32_ieee_t0" "raw" (xa-air-rt-w1f-crc-ieee-t0-bytes))
-    (list 'data "rt_d_w1f_crc32_ieee_s8" "raw" (xa-air-rt-w1f-crc-ieee-s8-bytes))
-    (list 'data "rt_d_w1r5_qrecip" "raw" (xa-air-rt-w1r5-qrecip-bytes))))
+(def xa-air-rt-w1f-data () (xa-air-rt-w1f-data-for nil))
 
 ;; Fold 8 reflected CRC32C (polynomial 0x82F63B78) shift steps into c, for the build-time slicing table.
 (def- xa-air-rt-w1f-crc-steps (c k)

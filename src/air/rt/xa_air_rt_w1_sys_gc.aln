@@ -105,12 +105,13 @@
         (list 'let '((hdr i64 (load i64 (i64->ptr scan) 0))) (list 'if '(!= hdr 6152) gen-br pair-br)))
       '(ret (ptr->i64 to_p) 0))))
 
-;; Builds `rt_w1s_gc_scan_major_fast` (zero-spill 2x-MLP pair + generic scanner), its `rt_w1s_gc_scan_major_loop`
+;; Builds `rt_w1s_gc_scan_major_fast` (lazy shell when `lazy-p`), its `rt_w1s_gc_scan_major_loop`
 ;; driver, and the compact `-O0` `rt_w1s_gc_scan_major_loop_diet` driver reusing `rt_w1s_gc_scan_obj_2gen`.
-(def- xa-air-rt-w1s-rt-w1s-gc-scan-major-loop-forms ()
+(def- xa-air-rt-w1s-rt-w1s-gc-scan-major-loop-forms-opt (lazy-p)
   (list
-    (xa-air-rt-w1s-gc-wrap-major-fast "rt_w1s_gc_scan_major_fast"
-      (xa-air-rt-w1s-gc-major-fast-generic) (xa-air-rt-w1s-gc-major-fast-pair))
+    (if lazy-p
+      (xa-air-rt-w1s-gc-lazy-hdr "rt_w1s_gc_scan_major_fast" 6 '(i64 i64) 'major-fast)
+      (xa-air-rt-w1s-gc-expand-lazy 'major-fast))
     '(routine "rt_w1s_gc_scan_major_loop" ((scan_s i64) (to_p_in i64) (ns i64) (nsz i64) (os i64) (osz i64))
       -> (i64) (attrs noguard)
       (let ((scan i64 scan_s) (to_p i64 to_p_in) (tmp ptr (alloca 8)))
@@ -1947,12 +1948,8 @@
           (set! cur (+ cur 8)))
         (store i64 (i64->ptr to_slot) 0 (ptr->i64 to_p))))))
 
-;; Part 12 of the xa-air-rt-w1s-gc-arena-routines Alien-S routine bundle: `rt_w1s_gc_scan_major_fast` and its `rt_w1s_gc_scan_major_loop` driver.
-(def- xa-air-rt-w1s-gc-arena-routines-part-12 () (xa-air-rt-w1s-rt-w1s-gc-scan-major-loop-forms))
-
-;; Assembles the gc-arena-routines Alien-S v2 routine bundle by appending its 12 decomposed parts.
-;; Raw compacted GC arena routines.
-(def- xa-air-rt-w1s-gc-arena-raw ()
+;; Raw compacted GC arena routines (emitting lazy shells for 2-gen fast scanners when `lazy-p`).
+(def- xa-air-rt-w1s-gc-arena-raw-opt (lazy-p)
   (append
           (xa-air-rt-w1s-rem-compact-routines)
           (xa-air-rt-w1s-gc-arena-routines-part-01)
@@ -1973,16 +1970,16 @@
           (xa-air-rt-w1s-gc-arena-routines-part-09)
           (xa-air-rt-w1s-gc-arena-routines-part-10)
           (xa-air-rt-w1s-gc-arena-routines-part-11)
-          (xa-air-rt-w1s-gc-arena-routines-part-12)
-          (xa-air-rt-w1s-gc-arena-routines-b)))
+          (xa-air-rt-w1s-rt-w1s-gc-scan-major-loop-forms-opt lazy-p)
+          (xa-air-rt-w1s-gc-arena-routines-b-opt lazy-p)))
 
 ;; Public export assembling GC arena routines (eagerly expanded).
 (def xa-air-rt-w1s-gc-arena-routines ()
-  (xa-air-rt-w1n-expand-list (xa-air-rt-w1s-gc-arena-raw) nil (xa-air-rt-w1n-stmpl) nil))
+  (xa-air-rt-w1n-expand-list (xa-air-rt-w1s-gc-arena-raw-opt nil) nil (xa-air-rt-w1n-stmpl) nil))
 
-;; Lazy GC arena routines keeping compacted bodies unexpanded until reachable.
+;; Lazy GC arena routines keeping compacted bodies and 2-gen fast scanners unexpanded until reachable.
 (def xa-air-rt-w1s-gc-arena-routines-lazy ()
-  (xa-air-rt-w1n-lazy-list (xa-air-rt-w1s-gc-arena-raw) 'w2p nil nil))
+  (xa-air-rt-w1n-lazy-list (xa-air-rt-w1s-gc-arena-raw-opt t) 'w2p nil nil))
 
 ;;; Group 5: Adaptive Main Nursery (Soft Young-Space Limit)
 

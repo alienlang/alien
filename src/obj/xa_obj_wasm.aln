@@ -401,11 +401,10 @@
 
 ;; O(1) 256B ASCII LUT for immediate shape of opcode `op`: 0 none, 1 one LEB, 2 two LEBs, 3 one raw byte,
 ;; 4 and 8 raw bytes, 9 br_table, 10 the 0xFC prefix, 11 the 0xFD prefix, -1 unknown.
-(def- xa-obj-wasm-pp-shape (op)
-  (cond
-    ((and (fx>= op 69) (fx<= op 196)) 0)
-    ((or (fx< op 0) (fx>= op 256)) -1)
-    (t (fx- (byte "0011101111/011901212////1000////1111111/2222222222222222222222233114800000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000///////////301/////////////////////////////////////////:;//" op) 48))))
+(def- xa-obj-wasm-pp-shape ((op i64)) -> i64
+  (if (fx= (fxand op -256) 0)
+    (fx- (byte "0011101111/011901212////1000////1111111/2222222222222222222222233114800000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000///////////301/////////////////////////////////////////:;//" op) 48)
+    -1))
 ;; Zero-alloc single-value unsigned LEB128 decoder returning the exact decoded integer (arbitrary seeds & widths).
 (def xa-obj-wasm-pp-uleb-val (xs v sh)
   (let ((b (car xs)))
@@ -443,11 +442,11 @@
   (if (and (fx>= op 69) (fx<= op 196)) xs
     (let ((sh (xa-obj-wasm-pp-shape op)))
       (cond
-        ((fx= sh 0) xs)
         ((fx= sh 1) (if (fx< (car xs) 128) (cdr xs) (xa-obj-wasm-pp-skip-leb (cdr xs))))
         ((fx= sh 2)
          (let ((r0 (if (fx< (car xs) 128) (cdr xs) (xa-obj-wasm-pp-skip-leb (cdr xs)))))
            (if (fx< (car r0) 128) (cdr r0) (xa-obj-wasm-pp-skip-leb (cdr r0)))))
+        ((fx= sh 0) xs)
         ((fx= sh 3) (cdr xs)) ((or (fx= sh 4) (fx= sh 8)) (xa-obj-wasm-pp-skip-n xs sh))
         ((fx= sh 9) (xa-obj-wasm-pp-skip-lebs (xa-obj-wasm-pp-skip-leb xs) (fx+ (xa-obj-wasm-pp-uleb-val xs 0 1) 1)))
         ((fx>= sh 10)
@@ -463,13 +462,13 @@
   (if (and (fx>= op 69) (fx<= op 196)) (cons xs acc)
     (let ((sh (xa-obj-wasm-pp-shape op)))
       (cond
-        ((fx= sh 0) (cons xs acc))
         ((fx= sh 1) (let ((b (car xs))) (if (fx< b 128) (cons (cdr xs) (cons b acc)) (xa-obj-wasm-pp-copy-leb (cdr xs) (cons b acc)))))
         ((fx= sh 2)
          (let ((b0 (car xs)) (r0 (cdr xs)))
            (if (fx< b0 128)
              (let ((b1 (car r0))) (if (fx< b1 128) (cons (cdr r0) (cons b1 (cons b0 acc))) (xa-obj-wasm-pp-copy-leb (cdr r0) (cons b1 (cons b0 acc)))))
              (let ((r (xa-obj-wasm-pp-copy-leb r0 (cons b0 acc)))) (xa-obj-wasm-pp-copy-leb (car r) (cdr r))))))
+        ((fx= sh 0) (cons xs acc))
         ((fx= sh 3) (cons (cdr xs) (cons (car xs) acc))) ((or (fx= sh 4) (fx= sh 8)) (xa-obj-wasm-pp-copy-n xs sh acc))
         ((fx= sh 9) (let ((p (xa-obj-wasm-pp-copy-leb xs acc))) (xa-obj-wasm-pp-copy-lebs (car p) (fx+ (xa-obj-wasm-pp-uleb-val xs 0 1) 1) (cdr p))))
         ((fx>= sh 10)

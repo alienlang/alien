@@ -18,44 +18,52 @@
     ((eq (car keys) key) (cons t (car vals)))
     (t (xa-air-rt-tmpl-lookup key (cdr keys) (cdr vals)))))
 
+;; Build a symbol map `sym -> (t . val)` from parallel lists `keys`/`vals` for O(1) template substitution.
+(def- xa-air-rt-tmpl-kmap (keys vals (m !map)) -> !map
+  (if (or (null keys) (null vals))
+    m
+    (let ((k (car keys)))
+      (xa-air-rt-tmpl-kmap (cdr keys) (cdr vals) (if (has m k) m (put m k (cons t (car vals))))))))
+
 ;; Prepend reversed elements of `xs` onto `acc`.
 (def- xa-air-rt-tmpl-rev-push (xs acc)
   (if (null xs) acc (xa-air-rt-tmpl-rev-push (cdr xs) (cons (car xs) acc))))
 
-;; Explicit-stack tail-recursive walker for `xa-air-rt-tmpl-subst`.
-;; `mode == 0`: walk list spine `xs`, accumulating reversed results in `acc`.
-;; `mode == 1`: resume parent frame on `stk` with completed child value `xs`.
-(def- xa-air-rt-tmpl-subst-loop (mode xs keys vals acc stk)
+;; Explicit-stack tail-recursive walker for `xa-air-rt-tmpl-subst` using O(1) map `km` when `km` is non-nil.
+(def- xa-air-rt-tmpl-subst-loop (mode xs keys vals km acc stk)
   (cond
     ((eq mode 1)
      (if (null stk)
        xs
        (let ((fr (car stk)))
-         (xa-air-rt-tmpl-subst-loop 0 (car fr) keys vals (cons xs (cdr fr)) (cdr stk)))))
-    ((null xs) (xa-air-rt-tmpl-subst-loop 1 (reverse acc) keys vals nil stk))
+         (xa-air-rt-tmpl-subst-loop 0 (car fr) keys vals km (cons xs (cdr fr)) (cdr stk)))))
+    ((null xs) (xa-air-rt-tmpl-subst-loop 1 (reverse acc) keys vals km nil stk))
     ((not (pairp xs))
-     (let* ((hit (if (symbolp xs) (xa-air-rt-tmpl-lookup xs keys vals) nil))
+     (let* ((hit (if (symbolp xs) (if (null km) (xa-air-rt-tmpl-lookup xs keys vals) (get km xs)) nil))
             (tail (if (null hit) xs (cdr hit))))
-       (xa-air-rt-tmpl-subst-loop 1 (xa-air-rt-tmpl-rev-push acc tail) keys vals nil stk)))
+       (xa-air-rt-tmpl-subst-loop 1 (xa-air-rt-tmpl-rev-push acc tail) keys vals km nil stk)))
     (t
      (let ((h (car xs)) (tl (cdr xs)))
        (cond
          ((and (pairp h) (eq (car h) '$@) (pairp (cdr h)) (null (cddr h)))
-          (let ((hit (xa-air-rt-tmpl-lookup (cadr h) keys vals)))
+          (let ((hit (if (null km) (xa-air-rt-tmpl-lookup (cadr h) keys vals) (get km (cadr h)))))
             (if (null hit)
-              (xa-air-rt-tmpl-subst-loop 0 tl keys vals (cons h acc) stk)
-              (xa-air-rt-tmpl-subst-loop 0 tl keys vals (xa-air-rt-tmpl-rev-push (cdr hit) acc) stk))))
-         ((pairp h) (xa-air-rt-tmpl-subst-loop 0 h keys vals nil (cons (cons tl acc) stk)))
+              (xa-air-rt-tmpl-subst-loop 0 tl keys vals km (cons h acc) stk)
+              (xa-air-rt-tmpl-subst-loop 0 tl keys vals km (xa-air-rt-tmpl-rev-push (cdr hit) acc) stk))))
+         ((pairp h) (xa-air-rt-tmpl-subst-loop 0 h keys vals km nil (cons (cons tl acc) stk)))
          ((symbolp h)
-          (let ((hit (xa-air-rt-tmpl-lookup h keys vals)))
-            (xa-air-rt-tmpl-subst-loop 0 tl keys vals (cons (if (null hit) h (cdr hit)) acc) stk)))
-         (t (xa-air-rt-tmpl-subst-loop 0 tl keys vals (cons h acc) stk)))))))
+          (let ((hit (if (null km) (xa-air-rt-tmpl-lookup h keys vals) (get km h))))
+            (xa-air-rt-tmpl-subst-loop 0 tl keys vals km (cons (if (null hit) h (cdr hit)) acc) stk)))
+         (t (xa-air-rt-tmpl-subst-loop 0 tl keys vals km (cons h acc) stk)))))))
 
 ;; Instantiate static quoted S-expression template `tmpl` by replacing symbols in `keys` with corresponding
 ;; values in `vals` and splicing lists at `($@ key)` markers.
 (def xa-air-rt-tmpl-subst (tmpl keys vals)
   (cond
-    ((pairp tmpl) (xa-air-rt-tmpl-subst-loop 0 tmpl keys vals nil nil))
+    ((pairp tmpl)
+     (let ((km (if (and (pairp keys) (pairp (cdr keys)) (pairp (cdr (cdr keys))))
+                 (xa-air-rt-tmpl-kmap keys vals (map)) nil)))
+       (xa-air-rt-tmpl-subst-loop 0 tmpl keys vals km nil nil)))
     ((symbolp tmpl) (let ((hit (xa-air-rt-tmpl-lookup tmpl keys vals))) (if (null hit) tmpl (cdr hit))))
     (t tmpl)))
 
@@ -327,29 +335,41 @@
 (def xa-air-rt-w1d-msg-data ()
   (xa-air-rt-unpack-sdata "msg_not_map@Expected map\n~msg_not_slice@Expected slice\n~msg_depth@Maximum recursion depth exceeded\n~msg_i32_rng@i32 element out of range (expected -2147483648..2147483647)\n~msg_u8_rng@u8 element out of range (expected 0..255)\n~msg_f32add_len@f32-vec-add length mismatch\n~msg_i32add_len@i32-vec-add length mismatch\n~msg_nul@Path contains interior NUL byte\n~msg_map_odd@map expects even number of key/value arguments\n~fmt_map_pfx@#<map:~fmt_pid_pfx@#<pid:~fmt_fut@#<future>~fmt_f64v_pfx@#<f64-vec:~fmt_i64v_pfx@#<i64-vec:~fmt_f32v_pfx@#<f32-vec:~fmt_i32v_pfx@#<i32-vec:~fmt_u8v_pfx@#<u8-vec:~fmt_eb_pfx@#<ext-bytes len=~fmt_mb@#<mut-bytes>~msg_eb_nothash@ext-bytes: not-hashable\n~ef_strbuf@strbuf: expected builder, got ~fmt_gt@>~fmt_squote@'~fmt_dotch@.~fmt_bar@|~fmt_esc_nl@\\n~fmt_esc_tab@\\t~fmt_esc_cr@\\r~w1d_io@File I/O error\n" nil))
 
+;; Build the 32 single-bit masks `(1 2 4 ... 2^31)` in reverse without storing a 256-byte decimal literal in `.data`.
+(def- xa-air-rt-w1d-bit32-rev ((i i64) acc)
+  (if (fx< i 0) acc (xa-air-rt-w1d-bit32-rev (fx- i 1) (cons (fxshl 1 i) acc))))
+
+;; Return Wave 1 Data raw lookup/crypto tables, computing each table only when `vis` is nil or references its label.
+(def xa-air-rt-w1d-raw-tables-for (vis)
+  (let* ((all (null vis))
+         (sha-k-vals (if (or all (has vis "rt_d_sha_k") (has vis "rt_d_sha_k64")) (xa-rt-act-sha-k-list) nil))
+         (a0 (if (or all (has vis "rt_d_mask8_idx")) (list (list 'data "rt_d_mask8_idx" "raw" (xa-air-rt-w1d-mask8-bytes))) nil))
+         (a1 (if (or all (has vis "rt_d_crc32c_s8")) (cons (list 'data "rt_d_crc32c_s8" "raw" (xa-air-rt-w1d-crc32c-s8-bytes)) a0) a0))
+         (a2 (if (or all (has vis "rt_d_hmac_consts")) (cons (list 'data "rt_d_hmac_consts" "raw" (xa-air-rt-w1d-rep-rev 54 16 (xa-air-rt-w1d-rep-rev 92 16 (cons 128 (xa-air-rt-w1d-rep-rev 0 29 (list 3 0)))))) a1) a1))
+         (a3 (if (or all (has vis "rt_d_bit32")) (cons (list 'data "rt_d_bit32" "raw" (xa-air-rt-w1d-u32s-to-le (xa-air-rt-w1d-bit32-rev 31 nil))) a2) a2))
+         (a4 (if (or all (has vis "rt_d_simd_atom_k")) (cons (list 'data "rt_d_simd_atom_k" "raw" (xa-air-rt-w1d-splats32-rev (xa-std-parse-lisp "96 59 211") nil)) a3) a3))
+         (a5 (if (or all (has vis "rt_d_simd_hmask")) (cons (list 'data "rt_d_simd_hmask" "raw" (xa-air-rt-w1d-hmask-rev 32 nil)) a4) a4))
+         (a6 (if (or all (has vis "rt_d_simd_ws")) (cons (list 'data "rt_d_simd_ws" "raw" (xa-air-rt-w1d-splats32-rev (xa-std-parse-lisp "32 13 10 9") nil)) a5) a5))
+         (a7 (if (or all (has vis "rt_d_lut_delim")) (cons (list 'data "rt_d_lut_delim" "raw" (xa-air-rt-w1d-lut256-rev 255 (xa-std-parse-lisp "9 10 13 32 34 39 40 41 44 59 96") nil)) a6) a6))
+         (a8 (if (or all (has vis "rt_d_lut_ws")) (cons (list 'data "rt_d_lut_ws" "raw" (xa-air-rt-w1d-lut256-rev 255 (xa-std-parse-lisp "9 10 13 32") nil)) a7) a7))
+         (a9 (if (or all (has vis "rt_d_sha_k64")) (cons (list 'data "rt_d_sha_k64" "raw" (xa-air-rt-w1d-u32s-to-u64-le sha-k-vals)) a8) a8))
+         (a10 (if (or all (has vis "rt_d_sha_k")) (cons (list 'data "rt_d_sha_k" "raw" (xa-air-rt-w1d-u32s-to-le sha-k-vals)) a9) a9))
+         (a11 (if (or all (has vis "rt_d_sha_h0")) (cons (list 'data "rt_d_sha_h0" "raw" (xa-air-rt-w1d-u32s-to-le (xa-std-parse-lisp "1779033703 3144134277 1013904242 2773480762 1359893119 2600822924 528734635 1541459225"))) a10) a10))
+         (a12 (if (or all (has vis "rt_d_byte_strs")) (cons (list 'data "rt_d_byte_strs" "raw" (xa-air-rt-w1d-byte-strs-rev 255 nil)) a11) a11)))
+    (if (or all (has vis "rt_d_empty_map_raw"))
+      (cons '(data "rt_d_empty_map_raw" "raw" (168 24 0 0 0 0 0 0 0 0 0 0 0 0 0 0 7 0 0 0 0 0 0 0)) a12)
+      a12)))
+
+;; Return Wave 1 Data HTML/AEAD/crypto static data forms (deferred by shaken linkers when no unseen `rt_d_*` remains).
+(def xa-air-rt-w1d-crypto-data ()
+  (xa-air-rt-w1d-concat
+    (list (xa-air-rt-w1d-html-data) (xa-air-rt-w1d-aead-data)
+          (xa-air-rt-w1d-blake2b-data) (xa-air-rt-w1d-sha1-data)
+          (xa-air-rt-w1d-hmac-data) (xa-air-rt-w1d-modexp-data) (xa-air-rt-w1d-siv-data))))
+
 ;; SHA-256 H0/K tables, scanner LUTs, and data-structure error/formatting strings.
 (def xa-air-rt-w1d-data ()
-  (let* ((sha-k-vals (xa-std-parse-lisp "1116352408 1899447441 3049323471 3921009573 961987163 1508970993 2453635748 2870763221 3624381080 310598401 607225278 1426881987 1925078388 2162078206 2614888103 3248222580 3835390401 4022224774 264347078 604807628 770255983 1249150122 1555081692 1996064986 2554220882 2821834349 2952996808 3210313671 3336571891 3584528711 113926993 338241895 666307205 773529912 1294757372 1396182291 1695183700 1986661051 2177026350 2456956037 2730485921 2820302411 3259730800 3345764771 3516065817 3600352804 4094571909 275423344 430227734 506948616 659060556 883997877 958139571 1322822218 1537002063 1747873779 1955562222 2024104815 2227730452 2361852424 2428436474 2756734187 3204031479 3329325298"))
-         (raw-tables
-           (xa-air-rt-tmpl-p
-             "((data \"rt_d_empty_map_raw\" \"raw\" (168 24 0 0 0 0 0 0 0 0 0 0 0 0 0 0 7 0 0 0 0 0 0 0)) (data \"rt_d_byte_strs\" \"raw\" $x0) (data \"rt_d_sha_h0\" \"raw\" $x1) (data \"rt_d_sha_k\" \"raw\" $x2) (data \"rt_d_sha_k64\" \"raw\" $x3) (data \"rt_d_lut_ws\" \"raw\" $x4) (data \"rt_d_lut_delim\" \"raw\" $x5) (data \"rt_d_simd_ws\" \"raw\" $x6) (data \"rt_d_simd_hmask\" \"raw\" $x7) (data \"rt_d_simd_atom_k\" \"raw\" $x8) (data \"rt_d_bit32\" \"raw\" $x9) (data \"rt_d_hmac_consts\" \"raw\" $x10) (data \"rt_d_crc32c_s8\" \"raw\" $x11) (data \"rt_d_mask8_idx\" \"raw\" $x12))"
-             "$x0 $x1 $x2 $x3 $x4 $x5 $x6 $x7 $x8 $x9 $x10 $x11 $x12"
-             (list (xa-air-rt-w1d-byte-strs-rev 255 nil)
-               (xa-air-rt-w1d-u32s-to-le (xa-std-parse-lisp "1779033703 3144134277 1013904242 2773480762 1359893119 2600822924 528734635 1541459225"))
-               (xa-air-rt-w1d-u32s-to-le sha-k-vals) (xa-air-rt-w1d-u32s-to-u64-le sha-k-vals)
-               (xa-air-rt-w1d-lut256-rev 255 (xa-std-parse-lisp "9 10 13 32") nil)
-               (xa-air-rt-w1d-lut256-rev 255 (xa-std-parse-lisp "9 10 13 32 34 39 40 41 44 59 96") nil)
-               (xa-air-rt-w1d-splats32-rev (xa-std-parse-lisp "32 13 10 9") nil)
-               (xa-air-rt-w1d-hmask-rev 32 nil)
-               (xa-air-rt-w1d-splats32-rev (xa-std-parse-lisp "96 59 211") nil)
-               (xa-air-rt-w1d-u32s-to-le (xa-std-parse-lisp "1 2 4 8 16 32 64 128 256 512 1024 2048 4096 8192 16384 32768 65536 131072 262144 524288 1048576 2097152 4194304 8388608 16777216 33554432 67108864 134217728 268435456 536870912 1073741824 2147483648"))
-               (xa-air-rt-w1d-rep-rev 54 16 (xa-air-rt-w1d-rep-rev 92 16 (cons 128 (xa-air-rt-w1d-rep-rev 0 29 (list 3 0)))))
-               (xa-air-rt-w1d-crc32c-s8-bytes) (xa-air-rt-w1d-mask8-bytes))))
-         (strs (xa-air-rt-w1d-msg-data)))
-    (xa-air-rt-w1d-concat
-      (list raw-tables strs (xa-air-rt-w1d-html-data) (xa-air-rt-w1d-aead-data)
-            (xa-air-rt-w1d-blake2b-data) (xa-air-rt-w1d-sha1-data)
-            (xa-air-rt-w1d-hmac-data) (xa-air-rt-w1d-modexp-data) (xa-air-rt-w1d-siv-data)))))
+  (xa-air-rt-w1d-concat (list (xa-air-rt-w1d-raw-tables-for nil) (xa-air-rt-w1d-msg-data) (xa-air-rt-w1d-crypto-data))))
 
 ;;; Routines Group A: Shared Errors, Nursery Check & Numeric/Index Helpers
 
@@ -1996,6 +2016,19 @@
       (list (xa-air-rt-w1d-hmac-routines) (xa-air-rt-w1d-sha1-routines) (xa-air-rt-w1d-modexp-routines)
             (xa-air-rt-w1d-siv-routines) (xa-air-rt-w1d-zc-crypto-routines)))
     nil))
+
+;; Slim lazy Wave 1 Data routines omitting zero-override optional groups (HAMT map, beam/code-scan, HTML/RNG, and crypto/AEAD)
+;; for fast-tier Wasm32 shaking (falls back to full `xa-air-rt-w1d-routines-lazy` whenever any omitted symbol is reached).
+(def xa-air-rt-w1d-routines-lazy-slim ()
+  (->> (xa-air-rt-w1d-helper-routines-lazy)
+    (xa-append-fast (xa-air-rt-w1d-slice-routines-lazy))
+    (xa-append-fast (xa-air-rt-w1d-vec-make-routines-lazy))
+    (xa-append-fast (xa-air-rt-w1n-lazy-list (xa-air-rt-w1d-strbuf-freeze-routines) 'w2p nil nil))
+    (xa-append-fast (xa-air-rt-w1d-pvec-routines-lazy))
+    (xa-append-fast (xa-air-rt-w1d-u8-2d-routines-lazy))
+    (xa-append-fast (xa-air-rt-w1d-x64-simd-routines-lazy))
+    (xa-append-fast (xa-air-rt-w1d-bytes-routines-lazy))
+    (xa-append-fast (xa-air-rt-w1d-poly-routines-lazy))))
 
 ;; Lazy Wave 1 Data routines keeping compacted routine bodies unexpanded until actually reachable.
 (def xa-air-rt-w1d-routines-lazy ()

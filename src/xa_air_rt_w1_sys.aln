@@ -839,6 +839,17 @@
           (xa-air-rt-w1s-cli-routines)
           (xa-air-rt-w1n-expand-list (xa-air-rt-w1s-nursery-routines) nil (xa-air-rt-w1n-stmpl) nil)))
 
+;; Slim lazy Wave 1 System routines omitting zero-override OS/Unix/proc I/O groups for fast-tier Wasm32 shaking.
+(def xa-air-rt-w1s-routines-lazy-slim ()
+  (append (xa-air-rt-w1n-lazy-list (xa-air-rt-w1s-hof-raw) 'w2p nil nil)
+          (xa-air-rt-w1s-gc-arena-routines-lazy)
+          (xa-air-rt-w1n-lazy-list (xa-air-rt-w1s-os-io-routines-part-01) 'w2p nil nil)
+          (xa-air-rt-w1s-entropy-routines)
+          (xa-air-rt-w1s-defer-routines)
+          (xa-air-rt-w1s-lisp-io-routines-lazy)
+          (xa-air-rt-w1n-lazy-list (xa-air-rt-w1s-cli-raw) 'w2p nil nil)
+          (xa-air-rt-w1n-lazy-list (xa-air-rt-w1s-nursery-routines) 'w2p nil nil)))
+
 ;; Lazy Wave 1 System routines keeping compacted HOF, GC arena, OS I/O, Unix, proc, and CLI bodies unexpanded until reachable.
 (def xa-air-rt-w1s-routines-lazy ()
   (append (xa-air-rt-w1n-lazy-list (xa-air-rt-w1s-hof-raw) 'w2p nil nil)

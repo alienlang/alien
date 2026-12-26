@@ -1628,7 +1628,7 @@
 
 ;; Strip unreachable ext-bytes/mut-bytes arms, revert ext-bytes GC bitmasks, and rewrite static `rt_d_byte_strs`
 ;; refs to lazy BSS `rt_wasm_byte_tab` under `--wasm-compact` in one continuation-passing pass.
-(def- xa-be-wasm-strip-eb-expr (expr strip-eb strip-mb bs-p)
+(def xa-be-wasm-strip-eb-expr (expr strip-eb strip-mb bs-p)
   (xa-be-wasm-strip-eb-step expr strip-eb strip-mb bs-p nil))
 
 ;; Continuation trampoline for `xa-be-wasm-strip-eb-expr`.
@@ -1677,33 +1677,6 @@
     "rt_w1d_byte_str_init_ng" "rt_b_string_ref" "rt_w1d_substring_sb" "rt_w1d_substring_clamp"
     "rt_b_substring" "rt_w1d_copy_to_str"))
 
-;; Collect routine forms matching `eb-names`, `byte-str-names` (`compact-p`), or `rt_ffi_slab_alloc`, expanding lazy shells once.
-(def- xa-be-wasm-eb-collect-forms (forms compact-p acc cache)
-  (if (null forms) acc
-    (let ((f (car forms)))
-      (if (and (pairp f) (equal (xa-air-rt-kw-str (car f)) "routine") (pairp (cdr f)) (stringp (nth 1 f))
-               (or (xa-tgt-impl-has-p (xa-be-wasm-eb-names) (nth 1 f))
-                   (and compact-p (xa-tgt-impl-has-p (xa-be-wasm-byte-str-names) (nth 1 f)))
-                   (equal (nth 1 f) "rt_ffi_slab_alloc")))
-        (let ((ec (xa-air-rt-w1n-expand-if-lazy-cached f cache)))
-          (xa-be-wasm-eb-collect-forms (cdr forms) compact-p (put acc (nth 1 f) (car ec)) (cdr ec)))
-        (xa-be-wasm-eb-collect-forms (cdr forms) compact-p acc cache)))))
-
-;; Produce stripped Wasm32 overrides for shared routines containing kind-64/96 / code-22/23 arms or static `rt_d_byte_strs`.
-(def- xa-be-wasm-eb-zero-bloat-overrides (caps eb-fmap st-base compact-p)
-  (let* ((strip-eb (not (get caps "has-ext-bytes"))) (strip-mb (not (get caps "has-mut-bytes")))
-         (a0 (if (or strip-eb strip-mb) (xa-be-wasm-eb-zb-loop (xa-be-wasm-eb-names) eb-fmap (nth 4 st-base) strip-eb strip-mb nil nil nil) nil)))
-    (if compact-p (xa-be-wasm-eb-zb-loop (xa-be-wasm-byte-str-names) eb-fmap (nth 4 st-base) nil nil t nil a0) a0)))
-
-;; Lookup and strip each named routine in `nms` from `ovrmap` (preferred) or `base-fmap`, prepending to `acc`.
-(def- xa-be-wasm-eb-zb-loop (nms base-fmap ovrmap strip-eb strip-mb bs-p cache acc)
-  (if (null nms) acc
-    (let* ((nm (car nms)) (f0 (get ovrmap nm))
-           (ec (if (null f0) nil (xa-air-rt-w1n-expand-if-lazy-cached f0 cache)))
-           (f (if (null f0) (get base-fmap nm) (car ec))))
-      (xa-be-wasm-eb-zb-loop (cdr nms) base-fmap ovrmap strip-eb strip-mb bs-p (if (null f0) cache (cdr ec))
-        (if (null f) acc (cons (xa-be-wasm-strip-eb-expr f strip-eb strip-mb bs-p) acc))))))
-
 ;; Bulk-memory Wasm32 overrides for overlapping `rt_w1d_u8_move` (`memory.copy` has exact spec `memmove` semantics)
 ;; and 2D strided/contiguous `rt_w1d_blit2d_rows` (single overflow-free upfront bounds check + unchecked `memory.copy` loop).
 (def- xa-be-wasm-diet-u8-bulk-overrides ()
@@ -1731,7 +1704,7 @@
 ;; `(caps, vis-flags)` do not change after the first non-nil `vis` pass.
 (def- xa-be-wasm-rt-fixpoint
   (rem caps vis st0 rt-full-set base-roots td bclo-tbl compact-p o2-p
-   eb-fmap ffi-fix-p mcu-p ctc-p emb-p adapt-p peak-p max-b imp-p has-cug sbag)
+   base-fm ffi-fix-p mcu-p ctc-p emb-p adapt-p peak-p max-b imp-p has-cug sbag exp-m cache)
   (let* ((has-fs (and (not (null vis)) (not (null (get vis "rt_ffi_state_set")))))
          (has-sr (or has-fs (and (not (null vis)) (not (null (get vis "rt_b_cli_args"))))))
          (has-hash (and (not (null vis))
@@ -1742,19 +1715,21 @@
                   o2-p ffi-fix-p mcu-p ctc-p emb-p adapt-p peak-p max-b imp-p
                   vis has-sr has-hash has-cug (xa-wr-td-reloc-p td) sbag))
          (st-pre (xa-be-wasm-overlay-forms ovrs0 st0 t))
-         (zb0 (xa-be-wasm-eb-zero-bloat-overrides caps eb-fmap st-pre compact-p))
-         (zb (if emb-p (xa-be-wasm-eb-zb-loop '("rt_ffi_slab_alloc") eb-fmap (nth 4 st-pre) nil nil 'slab nil zb0) zb0))
-         (st (if (null zb) st-pre (xa-be-wasm-overlay-forms zb st-pre t)))
+         (strip-eb (not (get caps "has-ext-bytes"))) (strip-mb (not (get caps "has-mut-bytes")))
+         (st1 (if (or strip-eb strip-mb) (xa-air-rt-wasm-overlay-eb-lazy (xa-be-wasm-eb-names) base-fm st-pre strip-eb strip-mb nil) st-pre))
+         (st2 (if compact-p (xa-air-rt-wasm-overlay-eb-lazy (xa-be-wasm-byte-str-names) base-fm st1 nil nil t) st1))
+         (st (if emb-p (xa-air-rt-wasm-overlay-eb-lazy '("rt_ffi_slab_alloc") base-fm st2 nil nil 'slab) st2))
          (w (xa-be-wasm-rt-iter-roots base-roots caps vis))
-         (vis-next (xa-air-rt-raw-worklist-indexed w (map) (nth 1 st) (nth 0 st) td bclo-tbl nil))
+         (wr (xa-air-rt-raw-worklist-indexed-exp-reuse w (map) (nth 1 st) (nth 0 st) td bclo-tbl nil cache exp-m))
+         (vis-next (car wr)) (exp-m1 (car (cdr wr))) (cache1 (cdr (cdr wr)))
          (caps-next (xa-be-wasm-refine-caps-raw caps vis-next (nth 0 st) td bclo-tbl)))
     (cond
       ((and (not (null vis)) (xa-be-wasm-map-eq-p caps caps-next) (xa-be-wasm-map-eq-p vis vis-next))
-       (list caps-next vis-next st))
+       (list caps-next vis-next st exp-m1 cache1))
       ((fx<= rem 1) (error "xa-be-wasm: runtime capability/shaking fixpoint did not converge"))
       (t (xa-be-wasm-rt-fixpoint (fx- rem 1) caps-next vis-next st0 rt-full-set
-           base-roots td bclo-tbl compact-p o2-p eb-fmap ffi-fix-p mcu-p ctc-p emb-p
-           adapt-p peak-p max-b imp-p has-cug sbag)))))
+           base-roots td bclo-tbl compact-p o2-p base-fm ffi-fix-p mcu-p ctc-p emb-p
+           adapt-p peak-p max-b imp-p has-cug sbag exp-m1 cache1)))))
 
 ;; Collect exact `rt_ffi_*` param marshalers for export-c parameter list `ps` (`i32`/`u32`/`c-ptr` & unboxed `f64` inlined).
 (def- xa-be-wasm-exp-proots (ps fps acc)
@@ -1966,10 +1941,8 @@
                     (if compact-p (cons (xa-be-wasm-diet-byte-tab-routine) (xa-be-wasm-diet-compact-sha256-routine)) nil)
                     (xa-be-wasm-diet-strbuf-i64-routines) (xa-be-wasm-diet-crc32c-routines)
                     (xa-be-wasm-diet-sget-routines) (if (xa-wr-td-reloc-p td) (xa-wr-diet-reloc-routines) nil)))
-         (eb-nms (cons "rt_ffi_slab_alloc" (if compact-p (xa-append-fast (xa-be-wasm-eb-names) (xa-be-wasm-byte-str-names)) (xa-be-wasm-eb-names))))
-         (eb-fmap (xa-air-rt-wasm-eb-from-map eb-nms (nth 4 ix) (map) nil))
          (fp (xa-be-wasm-rt-fixpoint 16 caps0 nil st0 (nth 0 ix) base-roots td bclo-tbl compact-p o2-p
-               eb-fmap ffi-fix-p mcu-p ctc-p emb-p adapt-p peak-p max-b imp-p has-cug sbag)))
+               (nth 4 ix) ffi-fix-p mcu-p ctc-p emb-p adapt-p peak-p max-b imp-p has-cug sbag (map) nil)))
     (cons ix fp)))
 
 ;; General linear-`!map` Wasm32 runtime builder using the canonical target data/routine groups.
@@ -1989,12 +1962,13 @@
                                        "rt_wasm_bswap64" "rt_wasm_umulh" "rt_wasm_mulh") roots))
          (base-roots (if otel-p (xa-append-fast '("rt_otel_unwind_to_depth" "rt_otel_wasm_act_bump" "rt_otel_wasm_restore_imp" "rt_otel_wasm_idle_exit") base-roots0) base-roots0))
          (has-cug (and (not (null cmod)) (or (pairp (xa-cmod-xcmglobord cmod)) (pairp (xa-cmod-xcmquos cmod)) (pairp (xa-cmod-xcmsymord cmod)) (pairp (xa-cmod-xcmbigord cmod)))))
-         (dg (cons (xa-air-rt-target-data-groups td) (xa-air-rt-target-rt-groups td t otel-p)))
-         (res (xa-be-wasm-rt-run-dg dg sigs0 caps0 own-base1 base-roots td bclo-tbl compact-p o2-p ffi-fix-p mcu-p ctc-p emb-p adapt-p peak-p max-b imp-p has-cug))
-         (ix (car res)) (fp (cdr res)) (caps (nth 0 fp)) (vis (nth 1 fp)) (st (nth 2 fp))
-         (rt-mod-data (xa-air-rt-wasm-live-data-forms (nth 6 ix) vis nil))
-         (rfns-raw (xa-air-rt-wasm-pick-from-order (nth 5 ix) (nth 4 ix) vis (nth 5 st) nil nil))
-         (own-raw (xa-be-wasm-pick-own (map-keys (nth 5 st)) vis (nth 4 st) (map) nil))
+         (res0 (xa-be-wasm-rt-run-dg (cons nil (xa-air-rt-wasm-slim-rt-groups otel-p)) sigs0 caps0 own-base1 base-roots td bclo-tbl compact-p o2-p ffi-fix-p mcu-p ctc-p emb-p adapt-p peak-p max-b imp-p has-cug))
+         (res (if (xa-air-rt-wasm-slim-ok-p (nth 1 (cdr res0)) (nth 1 (nth 2 (cdr res0))) (nth 0 (cdr res0))) res0
+                (xa-be-wasm-rt-run-dg (cons nil (xa-air-rt-target-rt-groups td t otel-p)) sigs0 caps0 own-base1 base-roots td bclo-tbl compact-p o2-p ffi-fix-p mcu-p ctc-p emb-p adapt-p peak-p max-b imp-p has-cug)))
+         (ix (car res)) (fp (cdr res)) (caps (nth 0 fp)) (vis (nth 1 fp)) (st (nth 2 fp)) (exp-m (nth 3 fp)) (ecache (nth 4 fp))
+         (rt-mod-data (xa-air-rt-wasm-live-target-data vis (nth 1 st) (nth 6 ix)))
+         (rfns-raw (xa-air-rt-wasm-pick-from-order-exp (nth 5 ix) (nth 4 ix) vis (nth 5 st) exp-m ecache nil))
+         (own-raw (xa-air-rt-wasm-pick-own-exp (map-keys (nth 5 st)) vis (nth 4 st) (map) exp-m ecache nil))
          (rfns (xa-air-rt-lower-routines rfns-raw td (nth 2 st)))
          (own-fns (xa-air-rt-lower-routines own-raw td (nth 2 st)))
          (rt-mod (xa-air-mk-mod "xa_rt_full" rt-mod-data (xa-append-fast rfns own-fns) (list "privileged")))

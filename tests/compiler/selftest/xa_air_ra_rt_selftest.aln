@@ -861,10 +861,23 @@
          (wasm-forms (xa-append-fast (xa-air-rt-full-merged-forms-for-lazy (xa-tgt-lookup "wasm32-wasi"))
                        (xa-append-fast (xa-be-wasm-rt-override-routines) (xa-be-wasm-rt-sys-routines))))
          (wasm-m (xa-air-rt-st-index-routines wasm-forms (map)))
-         ;; Pin compact Wasm32 zero-bloat overrides: expand lazy `(parse-s ...)` shells and strip 6 KiB `rt_d_byte_strs`.
-         (eb-fmap (xa-be-wasm-eb-collect-forms wasm-forms t (map) nil))
-         (bs-ovrs (xa-be-wasm-eb-zero-bloat-overrides (map "has-ext-bytes" t "has-mut-bytes" t)
-                    eb-fmap (list nil nil nil nil (map)) t)))
+         ;; Pin compact Wasm32 lazy overlay path: expand `(xa-lazy-rt wasm-eb ...)` shells and strip 6 KiB `rt_d_byte_strs`.
+         (bs-nms (xa-be-wasm-byte-str-names))
+         (bs-st (xa-air-rt-wasm-overlay-eb-lazy bs-nms wasm-m (list (map) (map) (map) (map) (map) (map)) nil nil t))
+         (bs-ovrs (xa-air-rt-wasm-pick-own-exp bs-nms (xa-air-rt-st-keys-set bs-nms (map)) (nth 4 bs-st) (map) nil nil nil))
+         ;; Pin Wasm32 slim allowlist soundness (rejects native HW probes, unknown rt_wasm_*/rt_lib_* probes, and
+         ;; has-map+rt_b_put without HAMT map_put; accepts every real rt_* stub in xa-be-wasm-stub-specs).
+         (slim-ok-checks
+           (and (null (xa-air-rt-wasm-slim-ok-p (put (map) "rt_aead_hw_probe" t) (map) (map)))
+                (null (xa-air-rt-wasm-slim-ok-p (put (map) "rt_modexp_hw_probe" t) (map) (map)))
+                (null (xa-air-rt-wasm-slim-ok-p (put (map) "rt_wasm_l19_unknown_probe" t) (map) (map)))
+                (null (xa-air-rt-wasm-slim-ok-p (put (map) "rt_lib_l19_unknown_probe" t) (map) (map)))
+                (null (xa-air-rt-wasm-slim-ok-p (put (map) "rt_b_put" t) (put (map) "rt_b_put" "rt_b_put") (put (map) "has-map" t)))
+                (not (null (xa-air-rt-wasm-slim-ok-p (put (put (map) "rt_b_put" t) "rt_gc_entry" t)
+                             (put (map) "rt_b_put" "rt_b_put") (map))))
+                (not (null (xa-air-rt-wasm-slim-ok-p (put (put (map) "rt_wasm_memory_size" t) "rt_lib_run_init_on_tc" t)
+                             (map) (map))))
+                (null (xa-air-rt-st-check-wasm-slim-stubs (xa-be-wasm-stub-specs (map)))))))
     (xa-air-rart-check-errs e13
       ((and (null (cdr hdr-res)) (fx>= (car hdr-res) 350))
        (if (null (cdr hdr-res)) "parse-s header parity checked fewer than 350 shells" (cdr hdr-res)))
@@ -873,7 +886,72 @@
             (equal crc-got '("getauxval" "getenv")) pal-ok win-ok)
        "xa-air-rt-pal-ext-walk AST parity check failed on parse-s / bar-escape / mixed-case / rt_crc32c_raw / PAL / Win64")
       (:err-str (xa-air-rt-st-check-wasm-eb (xa-be-wasm-eb-names) wasm-m))
-      (:err-str (xa-air-rt-st-check-wasm-bs (xa-be-wasm-byte-str-names) (xa-air-rt-st-index-routines bs-ovrs (map)))))))
+      (:err-str (xa-air-rt-st-check-wasm-bs bs-nms (xa-air-rt-st-index-routines bs-ovrs (map))))
+      (:err-str (xa-air-rt-st-check-no-double-lazy (xa-air-rt-w1s-gc-arena-routines-lazy)))
+      (:err-str (xa-air-rt-st-check-w1s-gc-lazy "w1s-gc-arena-lazy"
+                  (xa-air-rt-st-index-routines (xa-air-rt-w1s-gc-arena-routines-lazy) (map))))
+      (:err-str (xa-air-rt-st-check-target-gc-lazy "aarch64-linux"))
+      (:err-str (xa-air-rt-st-check-target-gc-lazy "win64"))
+      (:err-str (xa-air-rt-st-check-target-gc-lazy "arm64-macos"))
+      (slim-ok-checks "xa-air-rt-wasm-slim-ok-p allowlist or has-map+rt_b_put fallback invariant failed"))))
+
+;; Verify every real `rt_*` backend stub in `specs` (`xa-be-wasm-stub-specs`) is accepted by `xa-air-rt-wasm-slim-ok-p`.
+(def- xa-air-rt-st-check-wasm-slim-stubs (specs)
+  (if (null specs)
+    nil
+    (let ((nm (nth 0 (car specs))))
+      (if (and (stringp nm) (fx>= (len nm) 3) (string-eq-at nm 0 "rt_")
+               (null (xa-air-rt-wasm-slim-ok-p (put (map) nm t) (map) (map))))
+        (cat "xa-air-rt-wasm-slim-ok-p rejected real Wasm32 stub " nm)
+        (xa-air-rt-st-check-wasm-slim-stubs (cdr specs))))))
+
+;; Verify no routine in `rs` is double-wrapped in `(xa-lazy-rt ...)` after one expansion step.
+(def- xa-air-rt-st-check-no-double-lazy (rs)
+  (if (null rs)
+    nil
+    (let* ((f (car rs))
+           (lt (xa-air-rt-w1n-form-lazy-tag f))
+           (ef (if (null lt) f (car (xa-air-rt-w1n-expand-lazy-tag-cached lt (map))))))
+      (if (not (null (xa-air-rt-w1n-form-lazy-tag ef)))
+        (cat "double-wrapped xa-lazy-rt on " (nth 1 f))
+        (xa-air-rt-st-check-no-double-lazy (cdr rs))))))
+
+;; Verify each named `w1s-gc` routine in `nms` is present in `fm`, is a `(xa-lazy-rt w1s-gc ...)` shell,
+;; and expands in one step to a non-lazy `(routine ...)` form.
+(def- xa-air-rt-st-check-w1s-gc-lazy-loop (label fm nms)
+  (if (null nms)
+    nil
+    (let* ((nm (car nms))
+           (f (get fm nm))
+           (lt (if (null f) nil (xa-air-rt-w1n-form-lazy-tag f))))
+      (cond
+        ((null f) (cat label ": missing expected w1s-gc routine " nm))
+        ((or (null lt) (not (eq (nth 1 lt) 'w1s-gc)))
+         (cat label ": expected (xa-lazy-rt w1s-gc ...) shell on " nm))
+        (t (let ((ef (car (xa-air-rt-w1n-expand-lazy-tag-cached lt (map)))))
+             (cond
+               ((or (not (pairp ef)) (not (eq (car ef) 'routine)))
+                (cat label ": w1s-gc expansion did not yield (routine ...) on " nm))
+               ((not (null (xa-air-rt-w1n-form-lazy-tag ef)))
+                (cat label ": double-wrapped xa-lazy-rt on " nm))
+               (t (xa-air-rt-st-check-w1s-gc-lazy-loop label fm (cdr nms))))))))))
+
+;; Verify all 4 deferred 2-gen GC fast-scanner shells exist in `fm` and expand cleanly in 1 step.
+(def- xa-air-rt-st-check-w1s-gc-lazy (label fm)
+  (xa-air-rt-st-check-w1s-gc-lazy-loop label fm
+    '("rt_w1s_gc_scan_major_fast" "rt_w1s_gc_scan_major_sbin_fast"
+      "rt_w1s_gc_scan_minor_fast_loop" "rt_w1s_gc_scan_remset_minor")))
+
+;; Verify `rt_w1s_gc_scan_major_fast` and its sibling 2-gen GC lazy shells exist and expand cleanly in 1 step for `tname`.
+(def- xa-air-rt-st-check-target-gc-lazy (tname)
+  (->> nil
+    (xa-air-rt-index-target-rt (xa-tgt-lookup tname))
+    (nth 5)
+    (xa-air-rt-st-check-w1s-gc-lazy tname)))
+
+;; Build a map `{k -> t}` from a list of string keys `ks`.
+(def- xa-air-rt-st-keys-set (ks m)
+  (if (null ks) m (xa-air-rt-st-keys-set (cdr ks) (put m (car ks) t))))
 
 ;; Unsigned 64-bit normalization for the Alien-S behavioral selftest micro-evaluator.
 (def- xa-air-rt-st-u64 (x) (if (< x 0) (+ x 18446744073709551616) x))
