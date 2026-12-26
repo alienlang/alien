@@ -3,7 +3,9 @@
 
 /* The S18 W4 format stores unsigned nibbles in [N,K/8] words and F32
  * scales and zero points in [N,ceil(K/group)]. Small or F32 projections
- * dequantize in the SIMT CTA. Tensor Core projections use session scratch. */
+ * dequantize in the SIMT CTA. Tensor Core projections use session scratch.
+ * Pure shape/slot/alias validation, TC/SIMT/SGMV schedule generation, and
+ * verb/sm_arch dispatch checks live in ext/ml/kernels/rt_w4e_cuda_ops_leaves.aln. */
 _Static_assert(DT_F32 == 0 && DT_F16 == 7 && DT_BF16 == 8, "LoRA PTX dtype constants");
 
 #if defined(ALIEN_ML_HAVE_GENERATED_PTX) && !defined(ALIEN_ML_HAVE_W4E_LEAVES)
@@ -89,23 +91,40 @@ typedef struct {
 typedef struct {
     uint64_t v[8];
 } RtLoraW4ePlan;
+typedef struct {
+    uint64_t use_tc, scratch, retry, alpha_bits;
+} RtLoraSchedCfg;
+typedef struct {
+    uint64_t kind, fn, gx, gy, bx, argc, a[19];
+} RtLoraStep;
+typedef struct {
+    uint64_t nsteps;
+    RtLoraStep steps[24];
+} RtLoraSchedule;
 
 _Static_assert(sizeof(RtLoraW4eSlot) == 40u && offsetof(RtLoraW4eSlot, dtype) == 32u &&
-                   offsetof(RtLoraW4eSlot, flags) == 36u,
-               "LoRA W4eCSlot ABI pin");
-_Static_assert(sizeof(RtLoraW4eReq) == 96u && offsetof(RtLoraW4eReq, d) == 16u, "LoRA CudaOpReq ABI pin");
-_Static_assert(sizeof(RtLoraW4ePlan) == 64u, "LoRA CudaOpPlan ABI pin");
+                   offsetof(RtLoraW4eSlot, flags) == 36u && sizeof(RtLoraW4eReq) == 96u &&
+                   offsetof(RtLoraW4eReq, d) == 16u && sizeof(RtLoraW4ePlan) == 64u &&
+                   sizeof(RtLoraSchedCfg) == 32u && sizeof(RtLoraStep) == 200u && offsetof(RtLoraStep, a) == 48u &&
+                   sizeof(RtLoraSchedule) == 4808u && offsetof(RtLoraSchedule, steps) == 8u &&
+                   RT_LORA_SCRATCH_MAX == 123731968u && RT_MAX_CGRAPHS == 258,
+               "LoRA W4e ABI pin");
 
-extern int64_t w4e_as_lora_grid256(int64_t count);
-extern int64_t w4e_as_lora_plan_qlora(const uint8_t *req, int64_t rlen, const uint8_t *slots, int64_t slen,
-                                      uint8_t *out, int64_t olen);
-extern int64_t w4e_as_lora_plan_sgmv(const uint8_t *req, int64_t rlen, const uint8_t *slots, int64_t slen, uint8_t *out,
-                                     int64_t olen);
+extern int64_t w4e_as_lora_plan_qlora(const uint8_t *req_base, int64_t req_len, const uint8_t *slots_base,
+                                      int64_t slots_len, uint8_t *out_base, int64_t out_len);
+extern int64_t w4e_as_lora_dispatch_check(const uint8_t *verb_base, int64_t verb_len, const uint8_t *sm_base,
+                                          int64_t sm_len, int64_t flags);
+extern int64_t w4e_as_lora_build_qlora_sched(const uint8_t *req_base, int64_t req_len, const uint8_t *slots_base,
+                                             int64_t slots_len, const uint8_t *plan_base, int64_t plan_len,
+                                             const uint8_t *cfg_base, int64_t cfg_len, uint8_t *out_base,
+                                             int64_t out_len);
+extern int64_t w4e_as_lora_scratch_policy(int64_t mode, int64_t bytes, int64_t cur_bytes, int64_t gid, int64_t flags);
+extern int64_t w4e_as_lora_build_sgmv_sched(const uint8_t *req_base, int64_t req_len, const uint8_t *slots_base,
+                                            int64_t slots_len, int64_t alpha_bits, uint8_t *out_base, int64_t out_len);
 
 static void rt_lora_pack_slot(RtLoraW4eSlot *o, const RtSlot *s) {
     memset(o, 0, sizeof(*o));
-    if (!s)
-        return;
+    if (!s) return;
     o->dev_ptr = (uint64_t)s->dev_ptr;
     o->numel = s->numel;
     o->nbytes = (uint64_t)s->nbytes;
@@ -115,8 +134,7 @@ static void rt_lora_pack_slot(RtLoraW4eSlot *o, const RtSlot *s) {
 }
 
 static bool rt_lora_load(RtState *st, char *code, char *error, size_t size) {
-    if (st->cu.lora_mod[0])
-        return true;
+    if (st->cu.lora_mod[0]) return true;
     if (st->cu.is_capturing) {
         rt_lora_error(code, error, size, "run LORA_WARMUP before CUDA Graph capture");
         return false;
@@ -149,23 +167,10 @@ static bool rt_lora_load(RtState *st, char *code, char *error, size_t size) {
     return true;
 failed:
     for (size_t i = 0; i < 2; ++i)
-        if (mods[i])
-            st->cu.cuModuleUnload(mods[i]);
+        if (mods[i]) st->cu.cuModuleUnload(mods[i]);
     strcpy(code, "ERR_CUDA");
     return false;
 #endif
-}
-
-static int rt_lora_launch(RtState *st, RtLoraFn fn, uint32_t gx, uint32_t gy, uint32_t bx, void **args, char *code,
-                          char *error, size_t size) {
-    CUresult rc = st->cu.cuLaunchKernel(st->cu.lora_fn[fn], gx, gy, 1, bx, 1, 1, 0, st->cu.stream, args, NULL);
-    if (rc == CUDA_SUCCESS) {
-        st->cuda_launches++;
-        return 1;
-    }
-    strcpy(code, "ERR_CUDA");
-    snprintf(error, size, "%s launch failed: %d", rt_lora_entries[fn], rc);
-    return -1;
 }
 
 /* Eager calls share one allocation. A stream change needs an ordering edge;
@@ -176,39 +181,35 @@ static bool rt_lora_scratch_edge(RtState *st, bool record, char *code, char *err
     CUresult rc;
     if (record) {
         rc = cu->cuEventRecord(cu->lora_scratch_done, cu->stream);
-        if (rc == CUDA_SUCCESS)
-            cu->lora_scratch_stream = cu->stream;
+        if (rc == CUDA_SUCCESS) cu->lora_scratch_stream = cu->stream;
     } else {
-        if (!cu->lora_scratch_stream || cu->lora_scratch_stream == cu->stream)
-            return true;
+        if (!cu->lora_scratch_stream || cu->lora_scratch_stream == cu->stream) return true;
         rc = ss && ss->cuStreamWaitEvent ? ss->cuStreamWaitEvent(cu->stream, cu->lora_scratch_done, 0)
                                          : cu->cuEventSynchronize(cu->lora_scratch_done);
     }
-    if (rc == CUDA_SUCCESS)
-        return true;
+    if (rc == CUDA_SUCCESS) return true;
     st->poisoned = true;
     strcpy(code, "ERR_SESSION_POISONED");
     snprintf(error, size, "LoRA scratch %s failed: %d", record ? "record" : "wait", rc);
     return false;
 }
 
+static inline int64_t rt_lora_cb_flags(const RtState *st) {
+    return ((st->cublas.loaded && st->cublas.handle && st->cublas.cublasGemmEx) ? 1 : 0) |
+           (st->cu.is_capturing ? 2 : 0);
+}
+
 /* Caps the eager allocation, independently of graph-private buffers. */
 static int rt_lora_reserve(RtState *st, uint64_t bytes, char *code, char *error, size_t size) {
-    if (!st->cublas.loaded || !st->cublas.handle || !st->cublas.cublasGemmEx || bytes > RT_LORA_SCRATCH_MAX)
-        return 0;
-    if (bytes <= st->cu.lora_scratch_bytes)
-        return 1;
-    if (st->cu.is_capturing)
-        return 0;
-    if (!st->cu.lora_scratch_done && st->cu.cuEventCreate(&st->cu.lora_scratch_done, 0x2u) != CUDA_SUCCESS)
-        return 0;
+    int64_t act = w4e_as_lora_scratch_policy(0, (int64_t)bytes, (int64_t)st->cu.lora_scratch_bytes, 0,
+                                             rt_lora_cb_flags(st));
+    if (act <= 1) return (int)act;
+    if (!st->cu.lora_scratch_done && st->cu.cuEventCreate(&st->cu.lora_scratch_done, 0x2u) != CUDA_SUCCESS) return 0;
     CUdeviceptr ptr = 0;
-    if (st->cu.cuMemAlloc_v2(&ptr, (size_t)bytes) != CUDA_SUCCESS || !ptr)
-        return 0;
+    if (st->cu.cuMemAlloc_v2(&ptr, (size_t)bytes) != CUDA_SUCCESS || !ptr) return 0;
     if (st->cu.lora_scratch) {
         CUresult rc = st->cu.cuEventSynchronize(st->cu.lora_scratch_done);
-        if (rc == CUDA_SUCCESS)
-            rc = st->cu.cuMemFree_v2(st->cu.lora_scratch);
+        if (rc == CUDA_SUCCESS) rc = st->cu.cuMemFree_v2(st->cu.lora_scratch);
         if (rc != CUDA_SUCCESS) {
             st->poisoned = true;
             strcpy(code, "ERR_SESSION_POISONED");
@@ -224,180 +225,75 @@ static int rt_lora_reserve(RtState *st, uint64_t bytes, char *code, char *error,
     return 1;
 }
 
-typedef struct {
-    RtState *st;
-    uint32_t dtype;
-    cudaDataType_t cublas_dtype;
-    CUdeviceptr scratch, retry;
-    char *code, *error;
-    size_t size;
-} RtLoraTc;
-
-/* Row-major C[M,N] = alpha op(A) op(B) + beta C. cuBLAS sees C^T. */
-static bool rt_lora_gemm(const RtLoraTc *tc, uint32_t m, uint32_t n, uint32_t k, CUdeviceptr a, bool ta, CUdeviceptr b,
-                         bool tb, CUdeviceptr c, cudaDataType_t ct, float alpha, float beta) {
-    RtState *st = tc->st;
-    cublasStatus_t rc = st->cublas.cublasGemmEx(
-        st->cublas.handle, tb ? CUBLAS_OP_T : CUBLAS_OP_N, ta ? CUBLAS_OP_T : CUBLAS_OP_N, (int)n, (int)m, (int)k,
-        &alpha, (const void *)(uintptr_t)b, tc->cublas_dtype, (int)(tb ? k : n), (const void *)(uintptr_t)a,
-        tc->cublas_dtype, (int)(ta ? m : k), &beta, (void *)(uintptr_t)c, ct, (int)n, CUBLAS_COMPUTE_32F,
-        CUBLAS_GEMM_DEFAULT_TENSOR_OP);
-    if (rc != CUBLAS_STATUS_SUCCESS) {
-        strcpy(tc->code, "ERR_CUDA");
-        snprintf(tc->error, tc->size, "LoRA cublasGemmEx failed (%ux%ux%u): %d", m, n, k, rc);
+/* Executes a leaf-built schedule of CUDA kernel launches, row-major cuBLAS GEMMs, and zero-alpha memsets. */
+static bool rt_lora_exec_schedule(RtState *st, const RtLoraSchedule *sc, cudaDataType_t cdt, char *code, char *error,
+                                  size_t size) {
+    if (!sc || sc->nsteps == 0 || sc->nsteps > 24u) {
+        rt_lora_error(code, error, size, "LoRA schedule invalid");
         return false;
     }
-    st->cublas_calls++;
+    for (uint64_t i = 0; i < sc->nsteps; ++i) {
+        const RtLoraStep *s = &sc->steps[i];
+        if (s->kind == 1u) {
+            if (s->fn >= RT_LORA_FN_COUNT || s->argc > 19u) {
+                rt_lora_error(code, error, size, "LoRA kernel step invalid");
+                return false;
+            }
+            void *args[19];
+            for (uint64_t j = 0; j < s->argc; ++j) args[j] = (void *)&s->a[j];
+            CUresult rc = st->cu.cuLaunchKernel(st->cu.lora_fn[s->fn], (uint32_t)s->gx, (uint32_t)s->gy, 1u,
+                                                (uint32_t)s->bx, 1u, 1u, 0u, st->cu.stream, args, NULL);
+            if (rc != CUDA_SUCCESS) {
+                strcpy(code, "ERR_CUDA");
+                snprintf(error, size, "%s launch failed: %d", rt_lora_entries[s->fn], rc);
+                return false;
+            }
+            st->cuda_launches++;
+        } else if (s->kind == 2u) {
+            uint32_t m = (uint32_t)s->gx, n = (uint32_t)s->gy, k = (uint32_t)s->bx;
+            bool ta = (s->argc & 1u) != 0, tb = (s->argc & 2u) != 0;
+            uint32_t ab = (uint32_t)s->a[3], bb = (uint32_t)s->a[4];
+            float alpha = 0.0f, beta = 0.0f;
+            memcpy(&alpha, &ab, sizeof(alpha));
+            memcpy(&beta, &bb, sizeof(beta));
+            /* Row-major C[M,N] = alpha op(A) op(B) + beta C. cuBLAS sees C^T. */
+            cublasStatus_t rc = st->cublas.cublasGemmEx(
+                st->cublas.handle, tb ? CUBLAS_OP_T : CUBLAS_OP_N, ta ? CUBLAS_OP_T : CUBLAS_OP_N, (int)n, (int)m,
+                (int)k, &alpha, (const void *)(uintptr_t)s->a[1], cdt, (int)(tb ? k : n),
+                (const void *)(uintptr_t)s->a[0], cdt, (int)(ta ? m : k), &beta, (void *)(uintptr_t)s->a[2],
+                s->fn ? CUDA_R_32F : cdt, (int)n, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+            if (rc != CUBLAS_STATUS_SUCCESS) {
+                strcpy(code, "ERR_CUDA");
+                snprintf(error, size, "LoRA cublasGemmEx failed (%ux%ux%u): %d", m, n, k, rc);
+                return false;
+            }
+            st->cublas_calls++;
+        } else if (s->kind == 3u) {
+            if (st->cu.cuMemsetD32Async((CUdeviceptr)s->a[0], 0u, (size_t)s->argc, st->cu.stream) != CUDA_SUCCESS) {
+                strcpy(code, "ERR_CUDA");
+                snprintf(error, size, "LoRA zero-alpha grad memset failed");
+                return false;
+            }
+        } else {
+            rt_lora_error(code, error, size, "LoRA schedule step kind invalid");
+            return false;
+        }
+    }
     return true;
 }
 
-static bool rt_lora_split(const RtLoraTc *tc, const RtSlot *src, CUdeviceptr dst, bool residual, uint32_t width) {
-    uint64_t count = (uint64_t)src->numel;
-    uint32_t input = src->dtype, output = tc->dtype, has_residual = residual;
-    float scale = output == DT_F16 ? 2048.0f : 1.0f;
-    CUdeviceptr ptr = src->dev_ptr, retry = tc->retry;
-    bool v4 = (input == DT_F32 && output == DT_BF16 && (count & 3u) == 0 && (width & 3u) == 0);
-    void *args[] = {&ptr, &dst, &count, &width, &input, &output, &has_residual, &scale, &retry};
-    return rt_lora_launch(tc->st, RT_LORA_SPLIT_FN, (uint32_t)w4e_as_lora_grid256((int64_t)(v4 ? (count >> 2) : count)),
-                          1, 256, args, tc->code, tc->error, tc->size) > 0;
-}
-
-/* A full-precision adapter participates in H and G without dropping its low
- * bits. Gradients likewise use the FP32 H/G via three 16-bit components. */
-static bool rt_lora_rank_gemm(const RtLoraTc *tc, uint32_t m, uint32_t n, uint32_t k, const RtSlot *a, bool ta,
-                              const RtSlot *b, bool tb, CUdeviceptr c, float alpha) {
-    bool split_left = a->dtype != tc->dtype;
-    if (!split_left && b->dtype == tc->dtype)
-        return rt_lora_gemm(tc, m, n, k, a->dev_ptr, ta, b->dev_ptr, tb, c, CUDA_R_32F, alpha, 0.0f);
-    const RtSlot *split = split_left ? a : b;
-    CUdeviceptr part = tc->scratch, out = part + (size_t)split->numel * 6;
-    uint32_t sw = split_left ? m : (tb ? 0 : n);
-    if (!rt_lora_split(tc, split, part, true, sw) ||
-        !rt_lora_gemm(tc, split_left ? m * 3 : m, split_left ? n : n * 3, k, split_left ? part : a->dev_ptr, ta,
-                      split_left ? b->dev_ptr : part, tb, out, CUDA_R_32F, 1.0f, 0.0f))
-        return false;
-    float unscale = tc->dtype == DT_F16 ? 1.0f / 2048.0f : 1.0f;
-    uint64_t count = (uint64_t)m * n;
-    uint32_t ow = split_left ? 0 : n;
-    bool v4 = ((count & 3u) == 0 && (ow & 3u) == 0);
-    void *args[] = {&out, &c, &count, &ow, &unscale, &alpha};
-    return rt_lora_launch(tc->st, RT_LORA_COMBINE_FN,
-                          (uint32_t)w4e_as_lora_grid256((int64_t)(v4 ? (count >> 2) : count)), 1, 256, args, tc->code,
-                          tc->error, tc->size) > 0;
-}
-
-/* The slot table owns non-overlapping buffers. Check write/read and
- * write/write pairs before any launch so malformed RPCs never mutate inputs.
- * Every staged extent includes the rank, a multiple of eight. */
-static bool rt_lora_tc_linear(const RtLoraTc *tc, uint32_t m, uint32_t n, uint32_t k, uint32_t groups, uint32_t shift,
-                              uint32_t r, float alpha, RtSlot *x, RtSlot *dy, RtSlot *const *weight, RtSlot *g,
-                              RtSlot *y, RtSlot *da, RtSlot *db) {
-    RtState *st = tc->st;
-    RtSlot *w = weight[0], *s = weight[1], *z = weight[2], *a = weight[3], *b = weight[4], *h = weight[5];
-    CUdeviceptr scratch = tc->scratch, retry = tc->retry;
-    uint64_t count = (uint64_t)w->numel;
-    uint32_t group_shift = shift - 3, pitch = k % (1u << shift) ? k / 8 : 0, dtype = tc->dtype;
-    void *dequant[] = {&w->dev_ptr, &s->dev_ptr, &z->dev_ptr,  &scratch, &count,
-                       &pitch,      &groups,     &group_shift, &dtype,   &retry};
-    if (rt_lora_launch(st, RT_LORA_DEQUANT_FN, (uint32_t)w4e_as_lora_grid256((int64_t)count), 1, 256, dequant, tc->code,
-                       tc->error, tc->size) < 0)
-        return false;
-    if (!rt_lora_gemm(tc, m, dy ? k : n, dy ? n : k, (dy ? dy : x)->dev_ptr, false, scratch, !dy, y->dev_ptr,
-                      tc->cublas_dtype, 1.0f, 0.0f))
-        return false;
-    /* Fast path when alpha == 0 (e.g. reference policy / frozen projections):
-     * base GEMM already wrote y (or dx); da and db are mathematically zero. */
-    if (alpha == 0.0f) {
-        if (!dy)
-            return true;
-        if (st->cu.cuMemsetD32Async(db->dev_ptr, 0, (size_t)db->numel, st->cu.stream) != CUDA_SUCCESS ||
-            st->cu.cuMemsetD32Async(da->dev_ptr, 0, (size_t)da->numel, st->cu.stream) != CUDA_SUCCESS) {
-            strcpy(tc->code, "ERR_CUDA");
-            snprintf(tc->error, tc->size, "LoRA zero-alpha grad memset failed");
-            return false;
-        }
-        return true;
-    }
-    if (!rt_lora_rank_gemm(tc, m, r, k, x, false, a, true, h->dev_ptr, 1.0f))
-        return false;
-    if (dy && !rt_lora_rank_gemm(tc, m, r, n, dy, false, b, false, g->dev_ptr, 1.0f))
-        return false;
-    {
-        RtSlot *low = dy ? g : h, *adapter = dy ? a : b;
-        CUdeviceptr aptr = adapter->dev_ptr;
-        if (!rt_lora_split(tc, low, scratch, false, 0))
-            return false;
-        if (adapter->dtype != dtype) {
-            aptr = scratch + (size_t)low->numel * 2;
-            if (!rt_lora_split(tc, adapter, aptr, false, 0))
-                return false;
-        }
-        if (!rt_lora_gemm(tc, m, dy ? k : n, r, scratch, false, aptr, !dy, y->dev_ptr, tc->cublas_dtype, alpha, 1.0f))
-            return false;
-    }
-    return !dy || (rt_lora_rank_gemm(tc, n, r, m, dy, true, h, false, db->dev_ptr, alpha) &&
-                   rt_lora_rank_gemm(tc, r, k, m, g, true, x, false, da->dev_ptr, alpha));
-}
-
-static int rt_lora_simt_linear(RtState *st, uint32_t m, uint32_t n, uint32_t k, uint32_t groups, uint32_t shift,
-                               uint32_t r, float alpha, uint32_t pgrid, uint32_t bgrid, RtSlot *x, RtSlot *dy,
-                               RtSlot *const *weight, RtSlot *g, RtSlot *y, RtSlot *da, RtSlot *db, CUdeviceptr retry,
-                               char *code, char *error, size_t size) {
-    RtSlot *w = weight[0], *s = weight[1], *z = weight[2], *a = weight[3], *b = weight[4], *h = weight[5];
-    uint32_t xt = x->dtype, at = a->dtype, bt = b->dtype, fwd = 0, bwd = 1;
-    void *proj_h[] = {&x->dev_ptr, &a->dev_ptr, &h->dev_ptr, &k, &r, &xt, &at, &fwd, &retry};
-    int res = rt_lora_launch(st, RT_LORA_PROJECT_FN, pgrid, 1, 128, proj_h, code, error, size);
-    if (res < 0)
-        return res;
-    RtSlot *left = x, *low = h, *adapter = b;
-    uint32_t lt = xt, adt = bt, mode = fwd;
-    if (dy) {
-        lt = dy->dtype;
-        void *proj_g[] = {&dy->dev_ptr, &b->dev_ptr, &g->dev_ptr, &n, &r, &lt, &bt, &bwd, &retry};
-        if ((res = rt_lora_launch(st, RT_LORA_PROJECT_FN, pgrid, 1, 128, proj_g, code, error, size)) < 0)
-            return res;
-        uint32_t nt = (n + 31) / 32, kt = (k + 31) / 32;
-        void *grad[] = {&x->dev_ptr, &dy->dev_ptr, &h->dev_ptr, &g->dev_ptr, &da->dev_ptr, &db->dev_ptr, &m,
-                        &n,          &k,           &r,          &xt,         &lt,          &alpha,       &retry};
-        if ((res = rt_lora_launch(st, RT_LORA_GRAD_FN, kt + nt, r, 256, grad, code, error, size)) < 0)
-            return res;
-        left = dy;
-        low = g;
-        adapter = a;
-        adt = at;
-        mode = bwd;
-    }
-    void *linear[] = {&left->dev_ptr,
-                      &w->dev_ptr,
-                      &s->dev_ptr,
-                      &z->dev_ptr,
-                      &low->dev_ptr,
-                      &adapter->dev_ptr,
-                      &y->dev_ptr,
-                      &m,
-                      &n,
-                      &k,
-                      &groups,
-                      &shift,
-                      &r,
-                      &lt,
-                      &adt,
-                      &xt,
-                      &mode,
-                      &alpha,
-                      &retry};
-    return rt_lora_launch(st, RT_LORA_LINEAR_FN, bgrid, 1, 256, linear, code, error, size);
-}
-
+/* The slot table owns non-overlapping buffers. Check write/read and write/write pairs before
+ * any launch so malformed RPCs never mutate inputs; every staged extent includes rank (8*k).
+ * Full-precision adapters participate in H/G via three 16-bit components without dropping
+ * low bits; alpha == 0 fast-paths da/db to zero memsets after the base GEMM. */
 static int rt_lora_qlora(RtState *st, char **arg, int nargs, bool reverse, char *code, char *error, size_t size) {
     int nslots = reverse ? 12 : 8;
     uint64_t m64, n64, k64, g64, r64;
     float alpha;
     if (nargs != nslots + 6 || !rt_parse_u64(arg[nslots], &m64) || !rt_parse_u64(arg[nslots + 1], &n64) ||
         !rt_parse_u64(arg[nslots + 2], &k64) || !rt_parse_u64(arg[nslots + 3], &g64) ||
-        !rt_parse_u64(arg[nslots + 4], &r64) || !rt_ext_parse_f32(arg[nslots + 5], &alpha) || !isfinite(alpha)) {
+        !rt_parse_u64(arg[nslots + 4], &r64) || !rt_ext_parse_f32(arg[nslots + 5], &alpha) || !isfinite(alpha))
         return rt_lora_error(code, error, size, "QLORA_LINEAR bad arguments");
-    }
     RtSlot *slots[12];
     RtLoraW4eSlot ds[12];
     memset(ds, 0, sizeof(ds));
@@ -414,24 +310,19 @@ static int rt_lora_qlora(RtState *st, char **arg, int nargs, bool reverse, char 
         return rt_lora_error(code, error, size,
                              prc == -1 ? "QLoRA invalid dims or grid limits"
                                        : "QLoRA needs device buffers matching dtype, size and write alias rules");
-    if (!rt_lora_load(st, code, error, size))
-        return -1;
-    uint32_t m = (uint32_t)m64, n = (uint32_t)n64, k = (uint32_t)k64, r = (uint32_t)r64;
-    uint32_t groups = (uint32_t)po.v[0], shift = (uint32_t)po.v[1], pgrid = (uint32_t)po.v[5],
-             bgrid = (uint32_t)po.v[6];
-    RtSlot *x = slots[0], *dy = reverse ? slots[1] : NULL, **weight = slots + (reverse ? 2 : 1);
-    RtSlot *g = reverse ? slots[8] : NULL, *y = reverse ? slots[9] : slots[7];
-    RtSlot *da = reverse ? slots[10] : NULL, *db = reverse ? slots[11] : NULL;
+    if (!rt_lora_load(st, code, error, size)) return -1;
+    uint32_t alpha_bits = 0;
+    memcpy(&alpha_bits, &alpha, sizeof(alpha_bits));
+    RtLoraSchedule sched;
     if (po.v[2]) {
-        bool f16 = x->dtype == DT_F16;
+        bool f16 = slots[0]->dtype == DT_F16;
         uint64_t need = po.v[3], bytes = po.v[4];
         CublasApi *cb = &st->cublas;
         CUdeviceptr scratch = 0, graph_ws = 0;
         if (st->cu.is_capturing) {
             int gid = st->cu.capturing_gid;
             /* A capture never depends on eager scratch. SIMT is the fallback if either lease fails. */
-            if (cb->loaded && cb->handle && cb->cublasGemmEx && need <= RT_LORA_SCRATCH_MAX && gid > 0 &&
-                gid < RT_MAX_CGRAPHS) {
+            if (w4e_as_lora_scratch_policy(1, (int64_t)need, 0, gid, rt_lora_cb_flags(st)) == 1) {
                 graph_ws = rt_cublaslt_classic_graph_workspace(st);
                 if (graph_ws) {
                     scratch = rt_cg_capture_stream_ws(st, gid, &st->cgraphs[gid].lora_ws, st->cu.stream, (size_t)need);
@@ -444,16 +335,13 @@ static int rt_lora_qlora(RtState *st, char **arg, int nargs, bool reverse, char 
             }
         } else {
             int ready = rt_lora_reserve(st, need, code, error, size);
-            if (ready < 0)
-                return -1;
-            if (ready)
-                scratch = st->cu.lora_scratch;
+            if (ready < 0) return -1;
+            if (ready) scratch = st->cu.lora_scratch;
         }
         if (scratch) {
             if (!graph_ws) {
                 rt_lt_warm_graph_workspace(st);
-                if (!rt_lora_scratch_edge(st, false, code, error, size))
-                    return -1;
+                if (!rt_lora_scratch_edge(st, false, code, error, size)) return -1;
             }
             cublasStatus_t mode = cb->cublasSetMathMode(cb->handle, CUBLAS_DEFAULT_MATH);
             if (mode != CUBLAS_STATUS_SUCCESS) {
@@ -472,7 +360,6 @@ static int rt_lora_qlora(RtState *st, char **arg, int nargs, bool reverse, char 
                 }
             }
             CUdeviceptr retry = f16 ? scratch + bytes : 0;
-            RtLoraTc tc = {st, x->dtype, f16 ? CUDA_R_16F : CUDA_R_16BF, scratch, retry, code, error, size};
             CUresult cleared = (f16 && ws == CUBLAS_STATUS_SUCCESS)
                                    ? st->cu.cuMemsetD32Async(retry, 0, 1, st->cu.stream)
                                    : CUDA_SUCCESS;
@@ -480,18 +367,17 @@ static int rt_lora_qlora(RtState *st, char **arg, int nargs, bool reverse, char 
                 strcpy(code, "ERR_CUDA");
                 snprintf(error, size, "LoRA FP16 reset failed: %d", cleared);
             }
-            bool ok = ws == CUBLAS_STATUS_SUCCESS && cleared == CUDA_SUCCESS &&
-                      rt_lora_tc_linear(&tc, m, n, k, groups, shift, r, alpha, x, dy, weight, g, y, da, db);
-            if (ok && f16) {
-                uint64_t count = (uint64_t)y->numel;
-                uint32_t grid = count > 262144 ? 1024 : (uint32_t)((count + 255) / 256);
-                void *args[] = {&y->dev_ptr, &retry, &count};
-                ok = rt_lora_launch(st, RT_LORA_CHECK_F16_FN, grid, 1, 256, args, code, error, size) > 0 &&
-                     rt_lora_simt_linear(st, m, n, k, groups, shift, r, alpha, pgrid, bgrid, x, dy, weight, g, y, da,
-                                         db, retry, code, error, size) > 0;
-            }
-            if (!graph_ws && !rt_lora_scratch_edge(st, true, code, error, size))
+            RtLoraSchedCfg cfg = {1u, (uint64_t)scratch, (uint64_t)retry, alpha_bits};
+            bool ok = ws == CUBLAS_STATUS_SUCCESS && cleared == CUDA_SUCCESS;
+            if (ok && w4e_as_lora_build_qlora_sched((const uint8_t *)&req, (int64_t)sizeof(req), (const uint8_t *)ds,
+                                                    (int64_t)sizeof(ds), (const uint8_t *)&po, (int64_t)sizeof(po),
+                                                    (const uint8_t *)&cfg, (int64_t)sizeof(cfg), (uint8_t *)&sched,
+                                                    (int64_t)sizeof(sched)) <= 0) {
+                rt_lora_error(code, error, size, "QLoRA schedule build failed");
                 ok = false;
+            }
+            if (ok) ok = rt_lora_exec_schedule(st, &sched, f16 ? CUDA_R_16F : CUDA_R_16BF, code, error, size);
+            if (!graph_ws && !rt_lora_scratch_edge(st, true, code, error, size)) ok = false;
             bool restored = !graph_ws || cb->cublasSetWorkspace_v2(cb->handle, (void *)(uintptr_t)original,
                                                                    RT_CUBLAS_WORKSPACE_BYTES) == CUBLAS_STATUS_SUCCESS;
             if (cb->cublasSetMathMode(cb->handle, CUBLAS_PEDANTIC_MATH) != CUBLAS_STATUS_SUCCESS || !restored) {
@@ -503,61 +389,53 @@ static int rt_lora_qlora(RtState *st, char **arg, int nargs, bool reverse, char 
             return ok ? 1 : -1;
         }
     }
-    return rt_lora_simt_linear(st, m, n, k, groups, shift, r, alpha, pgrid, bgrid, x, dy, weight, g, y, da, db, 0, code,
-                               error, size);
+    RtLoraSchedCfg cfg = {0u, 0u, 0u, alpha_bits};
+    if (w4e_as_lora_build_qlora_sched((const uint8_t *)&req, (int64_t)sizeof(req), (const uint8_t *)ds,
+                                      (int64_t)sizeof(ds), (const uint8_t *)&po, (int64_t)sizeof(po),
+                                      (const uint8_t *)&cfg, (int64_t)sizeof(cfg), (uint8_t *)&sched,
+                                      (int64_t)sizeof(sched)) <= 0)
+        return rt_lora_error(code, error, size, "QLoRA schedule build failed");
+    return rt_lora_exec_schedule(st, &sched, CUDA_R_32F, code, error, size) ? 1 : -1;
 }
 
 static int rt_lora_sgmv(RtState *st, char **arg, int nargs, bool expand, char *code, char *error, size_t size) {
     int dims = expand ? 5 : 4;
-    uint64_t b64, a64, w64, r64, base_id = 0;
+    uint64_t d[4], base_id = 0;
     float alpha = 0;
-    if (nargs != (expand ? 10 : 8) || !rt_parse_u64(arg[dims], &b64) || !rt_parse_u64(arg[dims + 1], &a64) ||
-        !rt_parse_u64(arg[dims + 2], &w64) || !rt_parse_u64(arg[dims + 3], &r64) ||
-        (expand && (!rt_ext_parse_f32(arg[9], &alpha) || !isfinite(alpha) || !rt_parse_u64(arg[3], &base_id)))) {
+    if (nargs != (expand ? 10 : 8) || !rt_parse_u64(arg[dims], &d[0]) || !rt_parse_u64(arg[dims + 1], &d[1]) ||
+        !rt_parse_u64(arg[dims + 2], &d[2]) || !rt_parse_u64(arg[dims + 3], &d[3]) ||
+        (expand && (!rt_ext_parse_f32(arg[9], &alpha) || !isfinite(alpha) || !rt_parse_u64(arg[3], &base_id))))
         return rt_lora_error(code, error, size, "LORA_SGMV invalid arguments");
-    }
-    RtSlot *in = rt_ext_slot(st, arg[0]), *pool = rt_ext_slot(st, arg[1]), *ids = rt_ext_slot(st, arg[2]);
-    RtSlot *out = rt_ext_slot(st, arg[dims - 1]), *base = (expand && base_id) ? rt_lookup_handle(st, base_id) : NULL;
     RtLoraW4eSlot ds[5];
-    rt_lora_pack_slot(&ds[0], in);
-    rt_lora_pack_slot(&ds[1], pool);
-    rt_lora_pack_slot(&ds[2], ids);
-    rt_lora_pack_slot(&ds[3], out);
-    rt_lora_pack_slot(&ds[4], base);
-    RtLoraW4eReq req = {
-        expand ? 1 : 0, 0, {(int64_t)b64, (int64_t)a64, (int64_t)w64, (int64_t)r64, base_id ? 1 : 0, 0, 0, 0, 0, 0}};
-    RtLoraW4ePlan po = {0};
-    int64_t prc = w4e_as_lora_plan_sgmv((const uint8_t *)&req, (int64_t)sizeof(req), (const uint8_t *)ds,
-                                        (int64_t)sizeof(ds), (uint8_t *)&po, (int64_t)sizeof(po));
-    if (prc != 0)
+    rt_lora_pack_slot(&ds[0], rt_ext_slot(st, arg[0]));
+    rt_lora_pack_slot(&ds[1], rt_ext_slot(st, arg[1]));
+    rt_lora_pack_slot(&ds[2], rt_ext_slot(st, arg[2]));
+    rt_lora_pack_slot(&ds[3], rt_ext_slot(st, arg[dims - 1]));
+    rt_lora_pack_slot(&ds[4], (expand && base_id) ? rt_lookup_handle(st, base_id) : NULL);
+    RtLoraW4eReq req = {expand ? 1 : 0, 0,
+                        {(int64_t)d[0], (int64_t)d[1], (int64_t)d[2], (int64_t)d[3], base_id ? 1 : 0}};
+    uint32_t alpha_bits = 0;
+    memcpy(&alpha_bits, &alpha, sizeof(alpha_bits));
+    RtLoraSchedule sched;
+    int64_t src = w4e_as_lora_build_sgmv_sched((const uint8_t *)&req, (int64_t)sizeof(req), (const uint8_t *)ds,
+                                               (int64_t)sizeof(ds), (int64_t)alpha_bits, (uint8_t *)&sched,
+                                               (int64_t)sizeof(sched));
+    if (src <= 0)
         return rt_lora_error(code, error, size,
-                             prc == -4 ? "SGMV output can alias only expand base"
+                             src == -4 ? "SGMV output can alias only expand base"
                                        : "SGMV invalid dims, dtype, or buffer size");
-    if (!rt_lora_load(st, code, error, size))
-        return -1;
-    uint32_t batch = (uint32_t)b64, adapters = (uint32_t)a64, width = (uint32_t)w64, rank = (uint32_t)r64;
-    uint32_t it = in->dtype, pt = pool->dtype, ot = out->dtype;
-    CUdeviceptr base_ptr = base ? base->dev_ptr : 0;
-    if (expand) {
-        void *args[] = {&in->dev_ptr, &pool->dev_ptr, &ids->dev_ptr, &base_ptr, &out->dev_ptr, &batch,
-                        &adapters,    &width,         &rank,         &pt,       &ot,           &alpha};
-        return rt_lora_launch(st, RT_LORA_EXPAND_FN, (uint32_t)po.v[0], (uint32_t)po.v[1], 128, args, code, error,
-                              size);
-    }
-    void *args[] = {&in->dev_ptr, &pool->dev_ptr, &ids->dev_ptr, &out->dev_ptr, &batch,
-                    &adapters,    &width,         &rank,         &it,           &pt};
-    return rt_lora_launch(st, RT_LORA_SHRINK_FN, (uint32_t)po.v[0], (uint32_t)po.v[1], 128, args, code, error, size);
+    if (!rt_lora_load(st, code, error, size)) return -1;
+    return rt_lora_exec_schedule(st, &sched, CUDA_R_32F, code, error, size) ? 1 : -1;
 }
 #endif
 
 static int rt_cuda_lora_try_dispatch(RtState *st, const char *verb, char **toks, int ntoks, char *code, char *error,
                                      size_t size) {
-    bool fwd = strcmp(verb, "QLORA_LINEAR_FWD") == 0, bwd = strcmp(verb, "QLORA_LINEAR_BWD") == 0;
-    bool shrink = strcmp(verb, "LORA_SGMV_SHRINK") == 0, expand = strcmp(verb, "LORA_SGMV_EXPAND") == 0;
-    bool warmup = strcmp(verb, "LORA_WARMUP") == 0;
-    if (!fwd && !bwd && !shrink && !expand && !warmup)
-        return 0;
 #ifndef ALIEN_ML_HAVE_W4E_LEAVES
+    if (strcmp(verb, "QLORA_LINEAR_FWD") != 0 && strcmp(verb, "QLORA_LINEAR_BWD") != 0 &&
+        strcmp(verb, "LORA_SGMV_SHRINK") != 0 && strcmp(verb, "LORA_SGMV_EXPAND") != 0 &&
+        strcmp(verb, "LORA_WARMUP") != 0)
+        return 0;
     (void)st;
     (void)toks;
     (void)ntoks;
@@ -565,30 +443,31 @@ static int rt_cuda_lora_try_dispatch(RtState *st, const char *verb, char **toks,
     snprintf(error, size, "LoRA requires generated PTX and ALIEN_ML_HAVE_W4E_LEAVES");
     return -1;
 #else
-    int arch;
-    if (!st->is_cuda || !st->cu.loaded || st->cu.is_mock || strncmp(st->sm_arch, "sm_", 3) != 0 ||
-        !rt_parse_int(st->sm_arch + 3, &arch) || arch < 80) {
+    int64_t fl = (st->is_cuda ? 1 : 0) | (st->cu.loaded ? 2 : 0) | (st->cu.is_mock ? 4 : 0);
+    int64_t vid = w4e_as_lora_dispatch_check((const uint8_t *)verb, verb ? (int64_t)strlen(verb) : 0,
+                                             (const uint8_t *)st->sm_arch, (int64_t)strlen(st->sm_arch), fl);
+    if (vid == 0) return 0;
+    if (vid < 0) {
         strcpy(code, "ERR_UNSUPPORTED");
         snprintf(error, size, "LoRA requires a CUDA device with sm_80 or later");
         return -1;
     }
-    if (warmup) {
+    if (vid == 5) {
         uint64_t bytes = 0;
-        if (ntoks != 3 && (ntoks != 4 || !rt_parse_u64(toks[3], &bytes) || bytes < 16 || bytes > RT_LORA_SCRATCH_MAX))
+        bool parsed = ntoks == 4 && rt_parse_u64(toks[3], &bytes);
+        int64_t wr = w4e_as_lora_scratch_policy(2, (int64_t)bytes, ntoks, 0, parsed ? 4 : 0);
+        if (wr < 0)
             return rt_lora_error(code, error, size, "LORA_WARMUP takes optional scratch bytes (16 to 118 MiB)");
-        if (!rt_lora_load(st, code, error, size))
-            return -1;
-        if (bytes) {
+        if (!rt_lora_load(st, code, error, size)) return -1;
+        if (wr == 1) {
             int result = rt_lora_reserve(st, bytes, code, error, size);
-            if (result < 0)
-                return result;
-            if (!result)
-                return rt_lora_error(code, error, size, "LoRA scratch unavailable for requested size");
+            if (result < 0) return result;
+            if (!result) return rt_lora_error(code, error, size, "LoRA scratch unavailable for requested size");
         }
         return 1;
     }
-    return (fwd || bwd) ? rt_lora_qlora(st, toks + 3, ntoks - 3, bwd, code, error, size)
-                        : rt_lora_sgmv(st, toks + 3, ntoks - 3, expand, code, error, size);
+    return vid <= 2 ? rt_lora_qlora(st, toks + 3, ntoks - 3, vid == 2, code, error, size)
+                    : rt_lora_sgmv(st, toks + 3, ntoks - 3, vid == 4, code, error, size);
 #endif
 }
 
