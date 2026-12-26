@@ -356,6 +356,318 @@
          (bad '((routine "rt_acr_wall_sec" () -> (i64) (attrs noguard no-tc) (ret)))))
     (wac-fails "acr-coff: invalid Windows overlay:" (xa-try (lambda () (xa-acr-win-check-overlay bad (nth 2 stock)))))))
 
+;; Count direct call targets (not address references) and any raw syscall in one instruction vector.
+(def- wac-air-calls (insts i counts)
+  (if (= i (vec-len insts)) counts
+    (let* ((ins (vec-ref insts i)) (op (str (xa-air-inst-op ins)))
+           (target (cond ((equal op "l.sys") 'sys)
+                         ((member op '("call" "call.rt" "call.u" "call.ext" "call.ext.raw"))
+                          (xa-air-v-callee-name (xa-air-inst-args ins)))
+                         (t nil))))
+      (wac-air-calls insts (+ i 1) (wac-count-target counts target)))))
+
+;; An absent direct edge has count zero.
+(def- wac-target-count (counts target) (or (get counts target) 0))
+
+;; Record a direct edge, ignoring non-call instructions and terminators.
+(def- wac-count-target (counts target)
+  (if target (put counts target (+ 1 (wac-target-count counts target))) counts))
+
+;; Count calls across all remaining AIR blocks, including direct tail transfers.
+(def- wac-air-call-blocks (blocks i counts)
+  (if (= i (vec-len blocks)) counts
+    (let* ((b (vec-ref blocks i)) (tm (xa-air-blk-term b)) (op (str (xa-air-term-op tm)))
+           (target (if (member op '("tailcall" "tailcall.rt" "tailcall.u"))
+                     (xa-air-v-callee-name (xa-air-term-args tm)) nil)))
+      (wac-air-call-blocks blocks (+ i 1)
+        (wac-air-calls (xa-air-blk-insts b) 0 (wac-count-target counts target))))))
+
+;; Count both syscall spellings before PAL lowering. Skip only literal false then-arms.
+(def- wac-live-munmaps (work acc)
+  (if (null work) acc
+    (let ((x (car work)) (rest (cdr work)))
+      (cond ((not (pairp x)) (wac-live-munmaps rest acc))
+            ((and (equal (str (car x)) "if") (equal (nth 1 x) '(== 1 0)))
+             (wac-live-munmaps (cons (nth 3 x) rest) acc))
+            ((and (member (str (car x)) '("sys" "sys-void")) (equal (str (nth 1 x)) "munmap"))
+             (wac-live-munmaps rest (cons x acc)))
+            (t (wac-live-munmaps (cons (car x) (cons (cdr x) rest)) acc))))))
+
+;; Collect the (base bytes) operands of every slab release in source order, whichever call spelling is used.
+(def- wac-releases (work acc)
+  (if (null work) (reverse acc)
+    (let ((x (car work)) (rest (cdr work)))
+      (cond ((not (pairp x)) (wac-releases rest acc))
+            ((and (member (str (car x)) '("call" "call-void" "tailcall")) (equal (nth 1 x) "rt_w2p_xf_blk_release"))
+             (wac-releases rest (cons (cddr x) acc)))
+            (t (wac-releases (cons (car x) (cons (cdr x) rest)) acc))))))
+
+;; Map each direct call target of a lowered routine to its call count after constant CFG cleanup.
+(def- wac-fn-calls (fn) (wac-air-call-blocks (xa-air-fn-blocks (xa-air-opt-l-fn-fast-cfg fn)) 0 (map)))
+
+;; Pin the only permitted whole-reservation releases and the (base bytes) operands of each slab release in the source
+;; form, then check the lowered call counts after constant CFG cleanup.
+(def- wac-heap-case (form fn allowed releases old-map-p)
+  (let* ((name (xa-air-fn-name fn)) (calls (wac-fn-calls fn)))
+    (wac-check (equal (wac-live-munmaps (list form) nil) allowed) (cat "unexpected munmap form in " name))
+    (wac-check (equal (wac-releases (list form) nil) releases) (cat "wrong slab release operands in " name))
+    ;; Both sys spellings become rt_pal_munmap on Win64; also reject direct bypasses to the native free.
+    (wac-check (and (= (wac-target-count calls 'sys) 0) (= (wac-target-count calls "rt_pal_munmap") (len allowed))
+                    (= (wac-target-count calls "rt_pal_munmap_raw") 0) (= (wac-target-count calls "VirtualFree") 0))
+      (cat "unexpected lowered release in " name))
+    (wac-check (= (wac-target-count calls "rt_w2p_xf_blk_release") (len releases)) (cat "wrong slab release routing in " name))
+    (if old-map-p
+      (wac-check (and (> (wac-target-count calls "rt_acr_win_old_map") 0)
+                      (= (wac-target-count calls "rt_w1s_mmap_or_drain") 0) (= (wac-target-count calls "rt_pal_sys_mmap") 0))
+        (cat "missing or bypassed Windows old-space ledger in " name))
+      t)))
+
+;; Index the actual unshaken forms and AIR functions so an absent or dropped routine cannot pass.
+(def- wac-air-index (xs key acc)
+  (if (null xs) acc (wac-air-index (cdr xs) key (put acc (key (car xs)) (car xs)))))
+
+;; Check exactly the ownership boundaries modified by the Windows heap overlay and stock patches.
+(def- wac-heap-cases (cases forms fns)
+  (if (null cases) t
+    (let* ((c (car cases)) (name (car c)) (form (get forms name)) (fn (get fns name)))
+      (wac-check (and form fn) (cat "missing Win64 AIR routine " name))
+      (wac-heap-case form fn (nth 1 c) (nth 2 c) (nth 3 c))
+      (wac-heap-cases (cdr cases) forms fns))))
+
+;; Swap base and byte count in one release at a time. The swapped routine still lowers with the same number of calls, so
+;; only the operand check can reject it.
+(def- wac-release-swaps (form lower allowed releases left) !try
+  (if (null left) t
+    (let* ((name (nth 1 form)) (args (car left)) (call (lambda (xs) (cons 'call-void (cons "rt_w2p_xf_blk_release" xs))))
+           (bad (car (xa-acr-win-rewrite (list form) (list (cons (call args) (call (reverse args))))))) (fn (lower bad)))
+      (wac-check (= (wac-target-count (wac-fn-calls fn) "rt_w2p_xf_blk_release") (len releases)) "operand swap changed the call count")
+      (wac-fails (cat "Windows ACR COFF: wrong slab release operands in " name)
+        (xa-try (lambda () (wac-heap-case bad fn allowed releases nil))))
+      (wac-release-swaps form lower allowed releases (cdr left)))))
+
+;; Run the swap control on every release of every pinned routine.
+(def- wac-swap-cases (cases forms lower) !try
+  (if (null cases) t
+    (let ((c (car cases)))
+      (wac-release-swaps (get forms (car c)) lower (nth 1 c) (nth 2 c) (nth 2 c))
+      (wac-swap-cases (cdr cases) forms lower))))
+
+;; Pair the clean source form with a lowering that contains one extra call, as if lowering or an optimizer added it.
+(def- wac-extra-calls (form lower releases cases) !try
+  (if (null cases) t
+    (let ((fn (lower (xa-append-fast form (list (cdr (car cases)))))))
+      (wac-fails (cat "Windows ACR COFF: " (caar cases) " in " (nth 1 form))
+        (xa-try (lambda () (wac-heap-case form fn nil releases nil))))
+      (wac-extra-calls form lower releases (cdr cases)))))
+
+;; Prove each wac-heap-case gate can fail, using relowered variants and the original stock routines as inputs.
+(def- wac-heap-neg (cases forms fns raw sigs) !try
+  (let* ((why "Windows ACR COFF: ") (rel "rt_w1s_fut_release_blk") (init "rt_w1s_old_try_init")
+         (form (get forms rel)) (fn (get fns rel)) (pairs (nth 2 (car cases)))
+         (lower-for (lambda (tgt f) (car (xa-air-rt-lower-routines (list f) (xa-tgt-lookup tgt) sigs))))
+         (lower (lambda (f) (lower-for "win64" f)))
+         (fails (lambda (msg f g allowed releases old)
+                  (wac-fails (cat why msg) (xa-try (lambda () (wac-heap-case f g allowed releases old)))))))
+    (wac-heap-case form (lower form) nil pairs nil)
+    (wac-swap-cases cases forms lower)
+    (wac-extra-calls form lower pairs
+      '(("unexpected lowered release" sys-void munmap blk 4096)
+        ("unexpected lowered release" call-void "rt_pal_munmap" blk 4096)
+        ("unexpected lowered release" call-void "rt_pal_munmap_raw" blk 4096)
+        ("unexpected lowered release" call-ext-raw-void "VirtualFree" 0 blk 0 32768)
+        ("wrong slab release routing" call-void "rt_w2p_xf_blk_release" blk 4096)))
+    ;; Stock routines that missed their rewrite fail on the source form, on the Win64 lowering, and as raw Linux syscalls.
+    (fails (cat "unexpected munmap form in " rel) (get raw rel) fn nil pairs nil)
+    (fails (cat "unexpected lowered release in " rel) form (lower (get raw rel)) nil pairs nil)
+    (fails (cat "unexpected lowered release in " rel) form (lower-for "x86-64-linux" (get raw rel)) nil pairs nil)
+    (fails (cat "missing or bypassed Windows old-space ledger in " init) (get raw init) (lower (get raw init))
+      '((sys-void munmap alt_s (- alt_e alt_s))) nil t)))
+
+;; Verify the complete pre-shake runtime in one namespace, including calls across the stock/manifest boundary.
+(def- wac-full-air () !try
+  (let* ((td (xa-tgt-lookup "win64"))
+         (pr (xa-acr-coff-prepare (xa-acr-win-full-manifest) (xa-acr-win-fiber-ir) td))
+         (v (car pr)) (stock (cadr pr)) (optional (nth 1 v)) (stock-forms (nth 1 stock))
+         (sigs (xa-acr-win-alias-rets optional (xa-acr-merge-map (nth 2 v) (nth 2 stock))))
+         (forms (xa-append-fast stock-forms optional))
+         ;; Compute transitive effects across the same stock/manifest boundary the verifier sees.
+         (fns (xa-air-l-fix-effects-opts (xa-air-rt-lower-routines forms td sigs) t))
+         (m (xa-air-mk-mod "win64_acr_full" (xa-append-fast (car stock) (car v)) fns '("privileged")))
+         (ver (xa-air-verify-mod-opts m t))
+         (key (lambda (form) (nth 1 form))) (form-ix (wac-air-index stock-forms key (map)))
+         (fn-ix (wac-air-index fns xa-air-fn-name (map)))
+         ;; Each case is (routine, permitted munmap forms, (base bytes) of each slab release, uses the old-space ledger).
+         (cases '(("rt_w1s_fut_release_blk" nil ((em eab) (blk bsz)) nil)
+                  ("rt_w1s_fut_drain_final" nil ((m bytes) (blk bsz)) nil)
+                  ("rt_w2p_xf_pack_graph_run" ((sys-void munmap (load i64 (i64->ptr st) 72) (shl (load i64 (i64->ptr st) 80) 3)))
+                   (((load i64 (i64->ptr st) 0) (load i64 (i64->ptr st) 8))
+                    ((load i64 (i64->ptr st) 24) (shl (load i64 (i64->ptr st) 32) 4))) nil)
+                  ("rt_w1s_old_try_init" ((sys-void munmap alt_s (- alt_e alt_s))) nil t)
+                  ("rt_w1s_old_map_to" nil nil t))))
+    (wac-check (= (xa-list-len fns) (xa-list-len forms)) "incomplete full Win64 AIR lowering")
+    (wac-check (equal ver '(t nil)) (cat "full Win64 AIR: " (xa-be-x64-join-errs (cadr ver))))
+    ;; Pack frees its separately mapped reference array; old init can free a whole alternate space.
+    ;; Neither exception permits releasing an interior page or trimming a reservation's tail.
+    (wac-heap-cases cases form-ix fn-ix)
+    (wac-heap-neg cases form-ix fn-ix (wac-air-index (xa-air-rt-full-merged-forms-for td) key (map)) sigs)))
+
+;; Build a minimal 16-field Win64 COFF ObjBundle for direct fail-closed emitter negative controls.
+(def- wac-mk-bundle (text data trelocs drelocs locals globals exts unw)
+  (list "x86-64" "windows" "coff64" nil "" 0 0 text data 0 trelocs drelocs locals globals exts unw))
+
+;; Prepend `n` copies of `x`, for long code payloads and unwind op lists.
+(def- wac-repeat (x n acc)
+  (if (<= n 0) acc (wac-repeat x (- n 1) (cons x acc))))
+
+;; Splice replacement bytes into `s` at byte offset `pos`.
+(def- wac-patch-bytes (s pos patch)
+  (cat (sub s 0 pos) patch (sub s (+ pos (len patch)) (len s))))
+
+;; The emitter must reject CodeOffsets outside the prologue, a prologue over 255 bytes or longer than its function, bad
+;; function ranges, misaligned operands and more than 255 slots. Unknown unwind ops and CodeOffset order are not covered.
+(def- wac-coff-unwind-neg () !try
+  (let* ((code '(85 72 131 236 32 232 0 0 0 0 72 131 196 32 93 195))
+         (syms '(("f" text 0 16 func)))
+         (emit (lambda (unw)
+                 (xa-try (lambda () (xa-obj-coff-emit (wac-mk-bundle code nil nil nil syms syms nil unw))))))
+         (ok (emit '(("f" 0 16 5 ((push-nonvol 1 5) (alloc 5 32))))))
+         (rng "xa-obj-coff-emit: Win64 unwind range out of order or out of .text bounds: ")
+         (pro "xa-obj-coff-emit: Win64 unwind prolog exceeds UNWIND_INFO limits: "))
+    (wac-check (eq (at ok 0) 'ok) "valid unwind bundle rejected")
+    (wac-unwind (wac-read (at ok 1)) "f")
+    ;; CodeOffset past the prologue or negative, and a prologue longer than its function.
+    (wac-fails (cat pro "f") (emit '(("f" 0 16 5 ((push-nonvol 6 5))))))
+    (wac-fails (cat pro "f") (emit '(("f" 0 16 5 ((push-nonvol -1 5))))))
+    (wac-fails (cat pro "f") (emit '(("f" 0 16 17 nil))))
+    ;; PrologSize is one byte. In a 300-byte function only that cap, not the function length, separates 255 from 256.
+    (let* ((long '(("f" text 0 300 func)))
+           (emit-long (lambda (n) (xa-try (lambda ()
+                        (xa-obj-coff-emit (wac-mk-bundle (wac-repeat 144 300 nil) nil nil nil long long nil (list (list "f" 0 300 n nil))))))))
+           (max (emit-long 255)))
+      (wac-check (eq (at max 0) 'ok) "255-byte prologue rejected")
+      (let ((o (wac-read (at max 1)))) (wac-check (wac-at (at o 6) (wac-unwind o "f") "01ff0000") "255-byte PrologSize encoding"))
+      (wac-fails (cat pro "f") (emit-long 256)))
+    ;; Out-of-order, overlapping, empty, and out-of-.text .pdata ranges.
+    (wac-fails (cat rng "g") (emit '(("f" 0 16 5 ((push-nonvol 1 5))) ("g" 8 16 0 nil))))
+    (wac-fails (cat rng "f") (emit '(("f" 0 32 5 ((push-nonvol 1 5))))))
+    (wac-fails (cat rng "f") (emit '(("f" 8 8 0 nil))))
+    ;; Misaligned unwind ops (alloc not 8-byte aligned / zero / negative; save-xmm128 not 16-byte aligned / negative).
+    (wac-fails "xa-obj-coff-emit: invalid Win64 unwind alloc size: 12" (emit '(("f" 0 16 5 ((alloc 5 12))))))
+    (wac-fails "xa-obj-coff-emit: invalid Win64 unwind alloc size: 0" (emit '(("f" 0 16 5 ((alloc 5 0))))))
+    (wac-fails "xa-obj-coff-emit: invalid Win64 unwind alloc size: -8" (emit '(("f" 0 16 5 ((alloc 5 -8))))))
+    (wac-fails "xa-obj-coff-emit: invalid Win64 unwind save-xmm128 offset: 24"
+      (emit '(("f" 0 16 5 ((save-xmm128 5 6 24))))))
+    (wac-fails "xa-obj-coff-emit: invalid Win64 unwind save-xmm128 offset: -16"
+      (emit '(("f" 0 16 5 ((save-xmm128 5 6 -16))))))
+    ;; More than 255 UNWIND_CODE slots (128 save-xmm128 ops = 256 slots).
+    (wac-fails "xa-obj-coff-emit: Win64 unwind code count exceeds 255: f"
+      (emit (list (list "f" 0 16 5 (wac-repeat '(save-xmm128 5 6 32) 128 nil)))))))
+
+;; Bad REL32 trailing counts, relocation targets, offsets and addends, and duplicate labels or symbols must fail closed.
+;; The emitter derives the COFF type from the trailing count; unknown .text relocation kinds are not covered here.
+(def- wac-coff-reloc-neg () !try
+  (let* ((code '(85 72 131 236 32 232 0 0 0 0 72 131 196 32 93 195))
+         (data '(0 0 0 0 0 0 0 0))
+         (locs '(("f" text 0 16 func) ("dsym" data 0 8 obj)))
+         (globs '(("f" text 0 16 func)))
+         (exts '("ext_fn"))
+         (emit (lambda (tr dr ls gs es)
+                 (xa-try (lambda () (xa-obj-coff-emit (wac-mk-bundle code data tr dr ls gs es nil))))))
+         ;; Trailing counts 0 and 5 are the limits of REL32 (4) through REL32_5 (9).
+         (ok (emit '((0 x64-rel32 text "f" 3 4) (6 x64-rel32 ext "ext_fn" 7 15)) '((0 text "f" 5)) locs globs exts)))
+    (wac-check (eq (at ok 0) 'ok) "valid relocation bundle rejected")
+    ;; Equality on the whole index pins the count as well as each offset, symbol index and type.
+    (let* ((s (at ok 1)) (syms (at (wac-read s) 1)) (tx (wac-section s ".text" 0)) (dt (wac-section s ".data" 0))
+           (base (at (get syms ".text") 2)) (ext (get syms "ext_fn")))
+      (wac-check (and (= base 0) (= (at ext 1) 0) (> (at ext 2) 0)) "relocation fixture symbols")
+      (wac-check (equal (at tx 1) (put (put (map) 0 (cons base 4)) 6 (cons (at ext 2) 9))) "exact .text relocation records")
+      (wac-check (equal (at dt 1) (put (map) 0 (cons base 1))) "exact .data relocation records")
+      (wac-check (and (= (xa-fs-rd-u32-le (at tx 0) 0) 3) (= (xa-fs-rd-u32-le (at tx 0) 6) 7) (= (xa-fs-rd-u64-le (at dt 0) 0) 5))
+        "inline relocation addends"))
+    ;; Trailing count above 5 and out-of-bounds offsets.
+    (wac-fails "xa-obj-coff-emit: unsupported COFF REL32 trailing byte count: 6"
+      (emit '((6 x64-rel32 ext "ext_fn" 0 16)) nil locs globs exts))
+    (wac-fails "xa-obj-coff-emit: .text reloc offset out of bounds: 13"
+      (emit '((13 x64-rel32 ext "ext_fn" 0 17)) nil locs globs exts))
+    (wac-fails "xa-obj-coff-emit: .text reloc offset out of bounds: -1"
+      (emit '((-1 x64-rel32 ext "ext_fn" 0 3)) nil locs globs exts))
+    ;; Bad .text relocation targets (undefined ext, undefined local, local section mismatch, addend overflow).
+    (wac-fails "xa-obj-coff-emit: undefined external symbol: no_such_ext"
+      (emit '((6 x64-rel32 ext "no_such_ext" 0 10)) nil locs globs exts))
+    (wac-fails "xa-obj-coff-emit: undefined local symbol: no_such_loc"
+      (emit '((6 x64-rel32 text "no_such_loc" 0 10)) nil locs globs exts))
+    (wac-fails "xa-obj-coff-emit: section mismatch for local symbol: f"
+      (emit '((6 x64-rel32 data "f" 0 10)) nil locs globs exts))
+    (wac-fails "xa-obj-coff-emit: 32-bit relocation addend out of range for ext_fn: 2147483648"
+      (emit '((6 x64-rel32 ext "ext_fn" 2147483648 10)) nil locs globs exts))
+    (wac-fails "xa-obj-coff-emit: 32-bit relocation addend out of range for ext_fn: -2147483649"
+      (emit '((6 x64-rel32 ext "ext_fn" -2147483649 10)) nil locs globs exts))
+    ;; Bad .data relocation offsets and targets.
+    (wac-fails "xa-obj-coff-emit: .data reloc offset out of bounds: 4"
+      (emit nil '((4 text "f" 0)) locs globs exts))
+    (wac-fails "xa-obj-coff-emit: undefined external .data symbol: no_such_dext"
+      (emit nil '((0 ext "no_such_dext" 0)) locs globs exts))
+    (wac-fails "xa-obj-coff-emit: undefined local .data symbol: no_such_dloc"
+      (emit nil '((0 text "no_such_dloc" 0)) locs globs exts))
+    (wac-fails "xa-obj-coff-emit: section mismatch for local .data symbol: dsym"
+      (emit nil '((0 text "dsym" 0)) locs globs exts))
+    ;; Duplicate global symbol, out-of-bounds symbol, and Win64 assembler duplicate label rejection.
+    (wac-fails "xa-obj-coff-emit: duplicate global symbol: f"
+      (emit nil nil locs '(("f" text 0 16 func) ("f" text 0 16 func)) exts))
+    (wac-fails "xa-obj-coff-emit: symbol out of section bounds: oob"
+      (emit nil nil locs '(("oob" text 8 16 func)) exts))
+    (wac-fails "xa-emit-x64-obj-bundle-opts: duplicate label definition: dup_lbl"
+      (xa-try (lambda ()
+        (xa-emit-x64-obj-bundle-opts '((0 "dup_lbl") (21) (0 "dup_lbl") (21)) nil 0 '("dup_lbl") nil
+          (list (cons 'tc-r15 t) (cons 'win64 t) (cons 'target (xa-tgt-lookup "win64")))))))))
+
+;; Mutate expected invariants in a real emitted Win64 ACR COFF object to prove each checker rejects them.
+(def- wac-invariant-mutations (man) (!jit !io !try)
+  (let* ((o (wac-read (wac-build '((def main () 0)) man nil)))
+         (text (at o 0)) (syms (at o 1)) (pd (at o 4)) (prs (at o 5)) (xd (at o 6))
+         (sched "rt_acr_win_scheduler_start")
+         (pc (wac-start o sched)) (u (wac-unwind o sched)) (p (get (at o 8) pc))
+         (xd-sym (at (get syms ".xdata") 2)) (tx-sym (at (get syms ".text") 2)))
+    ;; Mutate .xdata: bad CodeOffset on XMM15 and corrupted PrologSize byte in UNWIND_INFO header.
+    (wac-fails "Windows ACR COFF: XMM save 15"
+      (xa-try (lambda () (wac-callback text pc (wac-patch-bytes xd (+ u 4) (bytes-byte 0)) u))))
+    (wac-fails "Windows ACR COFF: callback allocation, FP image or GPR pushes"
+      (xa-try (lambda () (wac-callback text pc (wac-patch-bytes xd (+ u 1) (bytes-byte 255)) u))))
+    ;; Mutate .pdata: misaligned .xdata offset (low bits nonzero) and overlapping runtime function ranges.
+    (wac-fails (cat "Windows ACR COFF: invalid .pdata: " sched)
+      (xa-try (lambda () (wac-unwind (vec-set o 4 (wac-patch-bytes pd (+ p 8) (bytes-u32 (+ u 1)))) sched))))
+    (wac-fails "Windows ACR COFF: overlapping or invalid runtime function"
+      (xa-try (lambda () (wac-ranges (wac-patch-bytes pd 12 (sub pd 0 4)) 0 0 (len text) (map)))))
+    ;; Mutate .pdata relocations: wrong type (REL32=4 instead of ADDR32NB=3) and wrong target section (.text).
+    (wac-fails (cat "Windows ACR COFF: invalid .pdata: " sched)
+      (xa-try (lambda () (wac-unwind (vec-set o 5 (put prs (+ p 8) (cons xd-sym 4))) sched))))
+    (wac-fails (cat "Windows ACR COFF: invalid .pdata: " sched)
+      (xa-try (lambda () (wac-unwind (vec-set o 5 (put prs (+ p 8) (cons tx-sym 3))) sched))))
+    ;; Mutate .text relocation on SwitchToFiber call: wrong target symbol must fail wac-edge.
+    (let ((sw-call (wac-edge o "rt_acr_ctx_switch" "SwitchToFiber" 232 t)))
+      (wac-fails "Windows ACR COFF: rt_acr_ctx_switch -> SwitchToFiber"
+        (xa-try (lambda ()
+          (wac-edge (vec-set o 3 (put (at o 3) (+ sw-call 1) (cons tx-sym 4)))
+            "rt_acr_ctx_switch" "SwitchToFiber" 232 t)))))
+    ;; Mutate wah-patch inputs: unsupported relocation type (2) and undefined target symbol index (9999).
+    (wac-fails "Windows ACR COFF: unexpected relocation type"
+      (xa-try (lambda () (wah-patch (bytes-u64 0) 4096 '(0) (put (map) 0 (cons 0 2)) (put (map) 0 8192) 0 nil))))
+    (wac-fails "Windows ACR COFF: undefined symbol in the executable image"
+      (xa-try (lambda () (wah-patch (bytes-u64 0) 4096 '(0) (put (map) 0 (cons 9999 4)) (map) 0 nil))))))
+
+;; A successful first substitution must not hide a missing second required anchor in the same routine. These fixtures hold
+;; no `acr-no-node` arm: xa-acr-win-rewrite-req compares whole forms, so folding such an arm would count as a change even
+;; when the anchor is missing. Exact anchor tracking needs a src/ change.
+(def- wac-rewrite-req () !try
+  (let* ((stock '((routine "rt_fixture" () -> (i64) (ret (+ 1 2)))))
+         (present '(((+ 1 2) . (+ 1 3))))
+         (missing '(((+ 2 1) . (+ 1 4))))
+         (why "acr-coff: Windows stock rewrite missed: rt_fixture"))
+    (wac-check (equal (xa-acr-win-rewrite-req stock "rt_fixture" present)
+                      '(routine "rt_fixture" () -> (i64) (ret (+ 1 3)))) "required rewrite positive control")
+    (wac-fails why (xa-try (lambda () (xa-acr-win-rewrite-req stock "rt_fixture" missing))))
+    (wac-fails why (xa-try (lambda () (xa-acr-win-rewrite-req stock "rt_fixture" (xa-append-fast present missing)))))))
+
 ;; Valid direct and first-class self distinguish target/ABI failures from blanket hook rejection.
 (def- wac-hooks (man) (!jit !io !try)
   (let* ((direct '((def main () !actors (self)))) (closure '((def main () (!actors !dyn) self)))
@@ -798,6 +1110,21 @@
       (wae-verdict (loop '((9 "rt_acr_poll"))) nil))
     (wae-lowered)))
 
+;; Replace one ordinary return with a direct jump, fallthrough, or RIP-relative consumer reference.
+(def- wae-consumer-entry-cases () !try
+  (let ((verify (lambda (body)
+                  (xa-try (lambda ()
+                    (xa-acr-win-esc-verify
+                      (list (vec "rt" 'flat
+                              (cons '(0 "rt_ordinary")
+                                (xa-append-fast body '((0 "rt_win_take") (150 123008 0) (21))))))
+                      (map)))))))
+    (wac-check (eq (at (verify '((21))) 0) 'ok) "valid consumer-entry fixture rejected")
+    (wac-fails "acr-esc: unauthorized jump to consumer rt_win_take" (verify '((7 "rt_win_take"))))
+    (wac-fails "acr-esc: unauthorized fallthrough to consumer rt_win_take" (verify nil))
+    (wac-fails "acr-esc: unauthorized address of consumer rt_win_take" (verify '((15 0 "rt_win_take") (21))))
+    (wac-fails "acr-esc: unauthorized address of consumer rt_win_take" (verify '((16 0 "rt_win_take") (21))))))
+
 ;; Lower a loop whose slow poll escapes. Its stub gains a tag test, which only the returning CFG check accepts.
 (def- wae-lowered () !try
   (let* ((raw '((0 "xfn_f") (18 5) (1 5 4) (0 ".Ltop") (9 "rt_acr_poll") (10 0 7) (5 "ne" ".Ltop") (1 4 5) (19 5) (21)))
@@ -1089,6 +1416,11 @@
     (wac-object man t)
     (wac-many-quotes 128 man)
     (wac-overlay man)
+    (wac-full-air)
+    (wac-rewrite-req)
+    (wac-coff-unwind-neg)
+    (wac-coff-reloc-neg)
+    (wac-invariant-mutations man)
     (wac-asm forms)
     (wac-manifests forms man)
     (wac-hooks man)
@@ -1109,6 +1441,7 @@
     (wac-reject '((def main () (sha256 "abc"))) man "acr-coff: unavailable Windows leaf")
     (wae-liveness)
     (wae-verifier)
+    (wae-consumer-entry-cases)
     (wae-object nil)
     (wae-object t)
     (wae-native)
