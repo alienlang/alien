@@ -141,6 +141,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   visitors and grants, client workers that get old acknowledgements, and a host shutdown that has to report a part
   that did not end in time.
 
+- **AlienDB Mobile W3 benchmark in Alien:** Move the driver, workload, request encoding, decoding and report of the durable OLTP benchmark from C to Alien and Typed Alien-S. The hot read and insert loops stay in C, and both engines receive the same calls in the same timed regions. A self-test and pinned row digests now guard the shared generator and decoder. Cheaper row formatting and encoding lower the seed and batch times of both engines, those of AlienDB Mobile by more.
 - **Multi-target regression audits:** Keep Wave-4U WASI writes off Node's fast native callback, compare Mach-O branch targets using emitted DWARF spans without external tools, and verify AArch64 MV epilogue and NEON byte equality codegen.
 - Scaled pure `lib/flac*.aln` (RFC 9639 lossless audio) and `lib/webp_mods/webp*.aln` (VP8/VP8L still + animation) codecs
   across T=1, 2, 3, 4, 8, and 16 via statically separated `pmap-vec` `-par` APIs with 100% bit-exact parity

@@ -1,0 +1,635 @@
+;;; bench/db_mobile/w3_durable.aln -- Equal-work W3 durable OLTP benchmark of AlienDB Mobile and SQLite, built and run by
+;;; run_w3w4_bench.aln. Both engines hold the same 10,000-row table and flush every commit to disk: AlienDB Mobile through
+;;; its C API (adm_core.h, durability=full), SQLite in WAL mode with synchronous=FULL and no automatic checkpoints.
+;;;
+;;;   w3_durable <alien|sqlite> <work_dir>
+;;;   w3_durable self-test
+;;;
+;;; Measures, and prints as one JSON line: seeding in 1,000-row commits, 2,000 point reads and 500 50-row range scans by
+;;; key, 100 one-row commits, one 1,000-row commit, a reopen of the checkpointed database with one read, the first commit
+;;; after a reopen, and peak VmHWM. The digests cover every row read, so equal digests mean both engines read the same data.
+;;; The loops that an FFI call per step would slow down are in bench_w3_durable.c, the row format in w3_leaf_s.als.
+
+(import sh :as sh)
+(import result :as res)
+(import db_mobile.proto :as pr)
+
+(extern-c c-exit "_exit" ((code i32)) -> void)
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+
+;; bench_w3_durable.c and w3_leaf_s.als.
+(extern-c now-ns "w3_now_ns" () -> i64)
+(extern-c force-class "w3_force_class" ((shell c-ptr)) -> i32)
+(extern-c alien-points "w3_alien_points" ((db c-ptr) (resp c-ptr) (cap u64) (n i64) (lat c-ptr) (hash c-ptr)) -> i64)
+(extern-c pick "w3_pick" ((state c-ptr) (span i64)) -> i64)
+(extern-c sqlite-points "w3_sqlite_points" ((st c-ptr) (n i64) (lat c-ptr) (hash c-ptr)) -> i64)
+(extern-c sqlite-ranges "w3_sqlite_ranges" ((st c-ptr) (n i64) (lat c-ptr) (hash c-ptr)) -> i64)
+(extern-c sqlite-insert "w3_sqlite_insert" ((st c-ptr) (pk i64) (n i64) (text c-ptr)) -> i32)
+(extern-c sqlite-insert-row "w3_sqlite_insert_row" ((st c-ptr) (pk i64) (text c-ptr)) -> i32)
+(extern-c row-val "w3_row_val" ((pk i64)) -> i64)
+(extern-c row-body "w3_row_body" ((dst c-ptr) (cap i64) (off i64) (pk i64)) -> i64)
+(extern-c insert-request "w3_insert_request" ((dst c-ptr) (cap i64) (first i64) (n i64) (budget i64)) -> i64)
+(extern-c config "w3_config" ((dst c-ptr) (cap i64) (root c-ptr) (container c-ptr) (budget i64)) -> i64)
+(extern-c open-opts "w3_open_opts" ((dst c-ptr) (cap i64) (verify i64)) -> i64)
+(extern-c reply-ok "w3_reply_ok" ((buf c-ptr) (n i64) (crc i64)) -> i64)
+(extern-c is-row "w3_is_row" ((buf c-ptr) (n i64) (pk i64)) -> i64)
+(extern-c range-digest "w3_range_rows" ((buf c-ptr) (n i64) (lo i64) (hi i64) (hash c-ptr)) -> i64)
+(extern-c hash-row "w3_hash_row" ((h u64) (pk i64) (val i64) (body c-ptr) (n i64)) -> u64)
+(extern-c sort-i64s "w3_sort" ((xs c-ptr) (n i64)) -> i64)
+
+;; ext/db_mobile/core.
+(extern-c crc32c "adm_hc_crc32c_hw" ((p c-ptr) (n i64)) -> u32)
+(extern-c shell-create "adm_shell_create_direct" ((cfg c-ptr) (out c-ptr)) -> i32)
+(extern-c shell-mmap "adm_shell_set_mmap_enabled" ((shell c-ptr) (on bool)) -> i32)
+(extern-c shell-destroy "adm_shell_destroy" ((shell c-ptr)) -> i32)
+(extern-c db-create "adm_db_create"
+          ((shell c-ptr) (name c-str) (mode i32) (heap u64) (req c-ptr) (req-len u64) (resp c-ptr) (cap u64) (len c-ptr)) -> i32)
+(extern-c db-open "adm_db_open"
+          ((shell c-ptr) (name c-str) (writable i32) (db c-ptr) (is-writable c-ptr) (degraded c-ptr)) -> i32)
+(extern-c db-open2 "adm_db_open_with_opts2"
+          ((shell c-ptr) (name c-str) (opts c-ptr) (db c-ptr) (is-writable c-ptr) (degraded c-ptr)) -> i32)
+(extern-c db-close "adm_db_close" ((db c-ptr)) -> i32)
+(extern-c db-write "adm_db_write_raw"
+          ((db c-ptr) (req c-ptr) (req-len u64) (flush i32) (resp c-ptr) (cap u64) (len c-ptr)) -> i32)
+(extern-c db-get "adm_db_get_pk" ((db c-ptr) (table i64) (pk i64) (resp c-ptr) (cap u64) (len c-ptr)) -> i32)
+(extern-c db-range "adm_db_range_pk"
+          ((db c-ptr) (table i64) (lo i64) (hi i64) (limit i64) (resp c-ptr) (cap u64) (len c-ptr)) -> i32)
+(extern-c db-seg-format "adm_db_set_seg_format" ((db c-ptr) (version i32)) -> i32)
+(extern-c db-checkpoint "adm_db_maintain_checkpoint" ((db c-ptr) (resp c-ptr) (cap u64) (len c-ptr)) -> i32)
+
+(extern-c sq-open "sqlite3_open" ((path c-str) (db c-ptr)) -> i32)
+(extern-c sq-close "sqlite3_close" ((db c-ptr)) -> i32)
+(extern-c sq-errmsg "sqlite3_errmsg" ((db c-ptr)) -> c-ptr)
+(extern-c sq-exec "sqlite3_exec" ((db c-ptr) (sql c-str) (cb c-ptr) (arg c-ptr) (err c-ptr)) -> i32)
+(extern-c sq-prepare "sqlite3_prepare_v2" ((db c-ptr) (sql c-str) (n i32) (st c-ptr) (tail c-ptr)) -> i32)
+(extern-c sq-step "sqlite3_step" ((st c-ptr)) -> i32)
+(extern-c sq-finalize "sqlite3_finalize" ((st c-ptr)) -> i32)
+(extern-c sq-bind-i64 "sqlite3_bind_int64" ((st c-ptr) (i i32) (v i64)) -> i32)
+(extern-c sq-bind-text "sqlite3_bind_text" ((st c-ptr) (i i32) (p c-ptr) (n i32) (free c-ptr)) -> i32)
+(extern-c sq-col-i64 "sqlite3_column_int64" ((st c-ptr) (i i32)) -> i64)
+(extern-c sq-col-text "sqlite3_column_text" ((st c-ptr) (i i32)) -> c-ptr)
+(extern-c sq-col-bytes "sqlite3_column_bytes" ((st c-ptr) (i i32)) -> i32)
+(extern-c sq-checkpoint "sqlite3_wal_checkpoint_v2" ((db c-ptr) (name c-ptr) (mode i32) (log c-ptr) (done c-ptr)) -> i32)
+
+;; Workload sizes, of which bench_w3_durable.c repeats the seeded rows and the rows per scan.
+(def- seed-rows () -> i64 10000)
+(def- batch-rows () -> i64 1000)
+(def- point-reads () -> i64 2000)
+(def- range-scans () -> i64 500)
+(def- range-rows () -> i64 50)
+(def- single-commits () -> i64 100)
+;; The rows before the last commit; that commit adds one more.
+(def- all-rows () -> i64 (fx+ (seed-rows) (fx+ (single-commits) (batch-rows))))
+
+;; Capacity of the request buffer, which a 1,000-row insert must fit, and of the reply buffer.
+(def- req-cap () -> i64 262144)
+(def- resp-cap () -> i64 2097152)
+(def- mib ((n i64)) -> i64 (fx* n 1048576))
+;; FNV-1a offset basis, the digest of no rows.
+(def- hash-seed () -> int 14695981039346656037)
+
+;; Buffers lent to C: request, reply, 16 words of out-parameters, a row text for SQLite, the digests of the point, range and full
+;; reads, and the latencies of the three repeated workloads.
+(struct Bufs (req int) (resp int) (out int) (text int) (hash int) (points int) (ranges int) (singles int))
+
+;; Nanoseconds that each step took, and the digests of the rows read by the point, range and full scans.
+(struct Times (seed i64) (points i64) (ranges i64) (singles i64) (batch i64) (point-hash int) (range-hash int))
+(struct Reopen (open i64) (full i64) (commit i64) (digest int) (vmhwm i64))
+
+;; Ends the process with status 1 and message what unless ok.
+(def- check ((ok bool) (what str)) -> bool (!io !ffi)
+  (if ok t (progn (print-err (cat "[BENCH-FAIL] " what)) (c-exit 1) nil)))
+
+;; malloc() that ends the process on failure.
+(def- alloc ((n i64)) -> int (!io !ffi) (let ((p (c-malloc n))) (check (not (= p 0)) "OOM malloc") p))
+
+;; Slots for n latencies, each -1 until it is written.
+(def- latencies ((n i64)) -> int (!io !ffi) (let ((p (alloc (fx* 8 n)))) (ffi-memset p 255 (fx* 8 n)) p))
+
+;; Allocates the buffers. Pages that a run does not touch do not count towards VmHWM.
+(def- bufs-new () -> Bufs (!io !ffi)
+  (let ((hash (alloc 24)) (text (alloc 96)))
+    (ffi-memset text 0 96)
+    (ffi-write-u64 hash 0 (hash-seed))
+    (ffi-write-u64 hash 8 (hash-seed))
+    (ffi-write-u64 hash 16 (hash-seed))
+    (make-Bufs (alloc (req-cap)) (alloc (resp-cap)) (alloc 128) text hash
+               (latencies (point-reads)) (latencies (range-scans)) (latencies (single-commits)))))
+(def- bufs-free ((b Bufs)) -> bool !ffi
+  (c-free (Bufs-req b)) (c-free (Bufs-resp b)) (c-free (Bufs-out b)) (c-free (Bufs-text b)) (c-free (Bufs-hash b))
+  (c-free (Bufs-points b)) (c-free (Bufs-ranges b)) (c-free (Bufs-singles b))
+  t)
+
+;; The decimal number after any spaces at text[i..], added to acc.
+(def- number-at ((text str) (i i64) (acc i64)) -> i64
+  (let ((c (if (fx< i (len text)) (byte text i) 0)))
+    (cond ((and (fx>= c 48) (fx<= c 57)) (number-at text (fx+ i 1) (fx+ (fx* 10 acc) (fx- c 48))))
+          ((and (fx= acc 0) (or (fx= c 32) (fx= c 9))) (number-at text (fx+ i 1) 0))
+          (t acc))))
+
+;; Peak resident set in KiB from /proc/self/status, or 0 where there is none.
+(def- vmhwm-kb () -> i64 (!fs-ro !try)
+  (let* ((text (sh/read-file-or "/proc/self/status" "")) (at (string-find text "VmHWM:" 0)))
+    (if (fx< at 0) 0 (number-at text (fx+ at 6) 0))))
+
+;; Out word 0, cleared so that a call that does not write it cannot leave the result of an earlier one.
+(def- cleared ((b Bufs)) -> int !ffi (ffi-write-i64 (Bufs-out b) 0 0) (Bufs-out b))
+
+;; The reply length in out word 0, or -1 if it does not fit the reply buffer.
+(def- reply-len ((b Bufs)) -> i64 !ffi
+  (let ((n (ffi-read-i64 (Bufs-out b) 0))) (if (and (fixnump n) (fx>= n 0) (fx<= n (resp-cap))) n -1)))
+
+;; The total in ns that a loop of bench_w3_durable.c returned, which must not be 0, its failure value.
+(def- loop-ns ((ns i64) (what str)) -> i64 (!io !ffi) (check (fx> ns 0) what) ns)
+
+;; ---- AlienDB Mobile ----
+
+;; adm_core.h must report success.
+(def- adm-ok ((status i64) (what str)) -> bool (!io !ffi) (check (fx= status 0) what))
+
+;; Column definition of the create request: id, name, type, not nullable, whether it is limited and to how many bytes.
+(def- column ((id i64) (name str) (type i64) (limit i64)) -> pr/Mv
+  (pr/MvList (vec (pr/MvInt id) (pr/MvStr name) (pr/MvInt type) (pr/MvBool nil) (pr/MvBool (fx> limit 0)) (pr/MvInt limit)
+                  (pr/MvBool nil) (pr/MvInt 0) (pr/MvInt 0))))
+
+;; The bytes 1 to 8.
+(def- salt () -> str (strbuf-to-str (strbuf-push-u32! (strbuf-push-u32! (strbuf-new 8) 67305985) 134678021)))
+
+;; Create request for table 1, items(id, val, body), with full durability in class cls and a 64 MiB heap.
+(def- create-request ((cls i64)) -> str
+  (let ((table (pr/MvList (vec (pr/MvInt 1) (pr/MvStr "items") (pr/MvInt 1) (pr/MvStr "id") (pr/MvInt 0) (pr/MvInt 0)
+                               (pr/MvList (vec (column 1 "id" 0 0) (column 2 "val" 0 0) (column 3 "body" 3 256)))))))
+    (match (pr/admq-encode (pr/OP-CREATE)
+                           (pr/MvList (vec (pr/MvList (vec table)) (pr/MvInt 1) (pr/MvInt 2) (pr/MvInt cls) (pr/MvInt (mib 64))
+                                           (pr/MvInt 0) (pr/MvInt 1) (pr/MvBytes (salt)) (pr/MvInt 1))))
+      ((res/Ok req) req)
+      ((res/Err e) (error (pr/proto-err-msg e))))))
+
+;; True if the reply buffer holds a whole ADMR reply of n bytes with status 0.
+(def- good-reply? ((b Bufs) (n i64)) -> bool !ffi
+  (let ((resp (Bufs-resp b))) (and (fx>= n 21) (fx= (reply-ok resp n (crc32c resp (fx- n 4))) 1))))
+
+;; The last call must have left a good reply: some calls succeed and report a failure there.
+(def- replied ((b Bufs) (what str)) -> bool (!io !ffi) (check (good-reply? b (reply-len b)) what))
+
+;; Creates a direct shell over dir and the empty database w3_bench in it; returns the shell.
+(def- alien-create ((dir str) (b Bufs)) -> int (!io !ffi)
+  (let* ((root (cat dir "/AlienDB-Mobile-v1" (bytes-byte 0))) (home (cat dir (bytes-byte 0)))
+         (root-p (alloc (len root))) (home-p (alloc (len home))) (cfg (alloc 64)) (out (Bufs-out b)))
+    (ffi-write-bytes root-p (len root) root)
+    (ffi-write-bytes home-p (len home) home)
+    (config cfg 64 root-p home-p (mib 128))
+    (adm-ok (shell-create cfg (cleared b)) "adm_shell_create_direct")
+    (c-free cfg) (c-free home-p) (c-free root-p)
+    (let ((shell (ffi-read-ptr out 0)))
+      (adm-ok (shell-mmap shell t) "adm_shell_set_mmap_enabled")
+      (let* ((req (create-request (force-class shell))) (n (ffi-write-bytes (Bufs-req b) (req-cap) req)))
+        (adm-ok (db-create shell "w3_bench" 2 (mib 64) (Bufs-req b) n (Bufs-resp b) (resp-cap) (cleared b)) "adm_db_create")
+        (replied b "adm_db_create reply"))
+      shell)))
+
+;; The handle in out word 0 after an open, which must be writable and keep full durability.
+(def- opened ((status i64) (b Bufs) (what str)) -> int (!io !ffi)
+  (let ((out (Bufs-out b)))
+    (check (and (fx= status 0) (fx= (ffi-read-i32 out 8) 1) (fx= (ffi-read-i32 out 12) 0)) what)
+    (ffi-read-ptr out 0)))
+
+;; Reopens w3_bench with the options at opts.
+(def- alien-reopen ((shell int) (b Bufs) (opts int)) -> int (!io !ffi)
+  (let ((out (Bufs-out b)))
+    (opened (db-open2 shell "w3_bench" opts (cleared b) (ffi-ptr-add out 8) (ffi-ptr-add out 12)) b "adm_db_open_with_opts2")))
+
+;; Reopen options that verify checksums as given: 1 = all at open, 2 = each block when it is first read.
+(def- reopen-opts ((verify i64)) -> int (!io !ffi) (let ((p (alloc 64))) (open-opts p 64 verify) p))
+
+(def- alien-close ((db int)) -> bool (!io !ffi) (adm-ok (db-close db) "adm_db_close"))
+
+;; Encodes the insert of rows first..first+n-1 into the request buffer; returns its length.
+(def- encode-insert ((b Bufs) (first i64) (n i64) (budget i64)) -> i64 (!io !ffi)
+  (let* ((req (Bufs-req b)) (end (insert-request req (fx- (req-cap) 4) first n budget)))
+    (check (fx> end 0) "encode insert")
+    (ffi-write-i32 req end (crc32c req end))
+    (fx+ end 4)))
+
+;; Commits the encoded insert to disk.
+(def- commit ((db int) (b Bufs) (req-len i64)) -> bool (!io !ffi)
+  (adm-ok (db-write db (Bufs-req b) req-len 1 (Bufs-resp b) (resp-cap) (cleared b)) "adm_db_write_raw"))
+
+(def- alien-insert ((db int) (b Bufs) (first i64) (n i64)) -> bool (!io !ffi)
+  (commit db b (encode-insert b first n (mib 256)))
+  (replied b "adm_db_write_raw reply"))
+
+;; Inserts the seed rows from first on, 1,000 per commit.
+(def- alien-seed ((db int) (b Bufs) (first i64)) -> bool (!io !ffi)
+  (if (fx> first (seed-rows)) t (progn (alien-insert db b first (batch-rows)) (alien-seed db b (fx+ first (batch-rows))))))
+
+;; Commits rows seed-rows+1+i.. one at a time, storing each latency.
+(def- alien-singles ((db int) (b Bufs) (i i64)) -> bool (!io !ffi)
+  (if (fx= i (single-commits)) t
+    (let ((t0 (now-ns)))
+      (alien-insert db b (fx+ (seed-rows) (fx+ 1 i)) 1)
+      (ffi-write-i64 (Bufs-singles b) (fx* 8 i) (fx- (now-ns) t0))
+      (alien-singles db b (fx+ i 1)))))
+
+;; Reads the last row, and checks the reply.
+(def- alien-last ((db int) (b Bufs)) -> bool (!io !ffi)
+  (adm-ok (db-get db 1 (all-rows) (Bufs-resp b) (resp-cap) (cleared b)) "adm_db_get_pk reopen"))
+(def- alien-last-ok ((b Bufs)) -> bool (!io !ffi)
+  (check (fx= (is-row (Bufs-resp b) (reply-len b) (all-rows)) 1) "alien reopen verify failed"))
+
+;; Extends the digest at hash by rows lo..hi, which one range read with this limit must return in full.
+(def- alien-range ((db int) (b Bufs) (lo i64) (hi i64) (limit i64) (hash int)) -> bool (!io !ffi)
+  (adm-ok (db-range db 1 lo hi limit (Bufs-resp b) (resp-cap) (cleared b)) "adm_db_range_pk")
+  (check (fx= (range-digest (Bufs-resp b) (reply-len b) lo hi hash) 1) "adm_db_range_pk rows"))
+
+;; Scans i.. of the range workload, storing each latency and extending the digest at hash. The state of the key generator is at
+;; rng. Nothing in the timer may allocate: boxing the digest there raised the p99 latency by 15% to 19%.
+(def- alien-ranges ((db int) (b Bufs) (rng int) (i i64) (hash int)) -> bool (!io !ffi)
+  (if (fx= i (range-scans)) t
+    (let* ((lo (pick rng (fx- (seed-rows) (range-rows)))) (hi (fx+ lo (fx- (range-rows) 1))) (t0 (now-ns)))
+      (alien-range db b lo hi (range-rows) hash)
+      (ffi-write-i64 (Bufs-ranges b) (fx* 8 i) (fx- (now-ns) t0))
+      (alien-ranges db b rng (fx+ i 1) hash))))
+
+;; Extends the digest at hash by all rows from lo on, read 200 at a time.
+(def- alien-digest ((db int) (b Bufs) (lo i64) (hash int)) -> bool (!io !ffi)
+  (if (fx> lo (all-rows)) t
+    (let* ((end (fx+ lo 199)) (hi (if (fx< end (all-rows)) end (all-rows))))
+      (alien-range db b lo hi 200 hash)
+      (alien-digest db b (fx+ hi 1) hash))))
+
+;; Checkpoints to a version 2 row segment and closes the database, as sq-finish does for SQLite.
+(def- alien-finish ((db int) (b Bufs)) -> bool (!io !ffi)
+  (adm-ok (db-seg-format db 2) "adm_db_set_seg_format")
+  (adm-ok (db-checkpoint db (Bufs-resp b) (resp-cap) (cleared b)) "adm_db_maintain_checkpoint")
+  (replied b "adm_db_maintain_checkpoint reply")
+  (alien-close db))
+
+;; Times a reopen with one read, for both checksum modes, then the first commit after another reopen. The request of that
+;; commit is encoded before the clock starts, as SQLite's statement is prepared and bound.
+(def- alien-reopens ((shell int) (b Bufs)) -> Reopen (!io !ffi !fs-ro !try)
+  (let* ((lazy (reopen-opts 2)) (full (reopen-opts 1))
+         (t0 (now-ns)) (db (alien-reopen shell b lazy)) (_ok (alien-last db b)) (open-ns (fx- (now-ns) t0)))
+    (alien-last-ok b)
+    (let ((hash (ffi-ptr-add (Bufs-hash b) 16)))
+      (alien-digest db b 1 hash)
+      (alien-close db)
+      (let* ((t1 (now-ns)) (db (alien-reopen shell b full)) (_ok (alien-last db b)) (full-ns (fx- (now-ns) t1)))
+        (alien-last-ok b)
+        (alien-close db)
+        (let* ((db (alien-reopen shell b lazy)) (n (encode-insert b (fx+ (all-rows) 1) 1 (mib 100)))
+               (t2 (now-ns)) (_ok (commit db b n)) (commit-ns (fx- (now-ns) t2)) (kb (vmhwm-kb)))
+          (replied b "adm_db_write_raw reopen first commit reply")
+          (alien-close db)
+          (c-free lazy) (c-free full)
+          (make-Reopen open-ns full-ns commit-ns (ffi-read-u64 hash 0) kb))))))
+
+;; Runs the AlienDB Mobile side in dir and returns its JSON line.
+(def- run-alien ((dir str) (b Bufs)) -> str (!io !ffi !fs-ro !try)
+  (let* ((shell (alien-create dir b)) (out (Bufs-out b)) (rng (ffi-ptr-add out 64)) (_rng (ffi-write-i32 rng 0 3735928559))
+         (db (opened (db-open shell "w3_bench" 1 (cleared b) (ffi-ptr-add out 8) (ffi-ptr-add out 12)) b "adm_db_open"))
+         (t0 (now-ns)) (_seed (alien-seed db b 1)) (seed-ns (fx- (now-ns) t0))
+         (points-ns (loop-ns (alien-points db (Bufs-resp b) (resp-cap) (point-reads) (Bufs-points b) (Bufs-hash b)) "alien point read"))
+         (tr (now-ns)) (_ranges (alien-ranges db b rng 0 (ffi-ptr-add (Bufs-hash b) 8))) (ranges-ns (fx- (now-ns) tr))
+         (t1 (now-ns)) (_singles (alien-singles db b 0)) (singles-ns (fx- (now-ns) t1))
+         (t2 (now-ns)) (_batch (alien-insert db b (fx+ 1 (fx+ (seed-rows) (single-commits))) (batch-rows))) (batch-ns (fx- (now-ns) t2)))
+    (alien-finish db b)
+    (let ((r (alien-reopens shell b)))
+      (adm-ok (shell-destroy shell) "adm_shell_destroy")
+      (report-alien (make-Times seed-ns points-ns ranges-ns singles-ns batch-ns (ffi-read-u64 (Bufs-hash b) 0) (ffi-read-u64 (Bufs-hash b) 8)) b r))))
+
+;; ---- SQLite ----
+
+;; sqlite3 must have returned want.
+(def- sq-check ((db int) (rc i64) (want i64) (what str)) -> bool (!io !ffi)
+  (if (fx= rc want) t
+    (check nil (cat "sqlite " what " rc=" (str rc) " want=" (str want) " (" (or (ffi-read-cstr (sq-errmsg db) 4096) "") ")"))))
+(def- sq-ok ((db int) (rc i64) (what str)) -> bool (!io !ffi) (sq-check db rc 0 what))
+(def- sq-run ((db int) (sql str)) -> bool (!io !ffi) (sq-ok db (sq-exec db sql 0 0 0) sql))
+(def- sq-stmt ((db int) (b Bufs) (sql str)) -> int (!io !ffi)
+  (sq-ok db (sq-prepare db sql -1 (cleared b) 0) sql)
+  (ffi-read-ptr (Bufs-out b) 0))
+(def- sq-drop ((db int) (st int)) -> bool (!io !ffi) (sq-ok db (sq-finalize st) "finalize"))
+(def- sq-shut ((db int)) -> bool (!io !ffi) (sq-ok db (sq-close db) "close"))
+
+(def- sql-insert () -> str "INSERT INTO items(id, val, body) VALUES(?, ?, ?);")
+(def- sql-get () -> str "SELECT id, val, body FROM items WHERE id = ?;")
+
+;; Opens the database in WAL mode with an fsync per commit, AlienDB Mobile's mmap setting and no automatic checkpoints.
+(def- sq-connect ((path str) (b Bufs)) -> int (!io !ffi)
+  (let* ((rc (sq-open path (cleared b))) (db (ffi-read-ptr (Bufs-out b) 0)))
+    (sq-ok db rc "open")
+    (let ((st (sq-stmt db b "PRAGMA journal_mode=WAL;")))
+      (sq-check db (sq-step st) 100 "step PRAGMA journal_mode=WAL")
+      (check (equal (ffi-read-cstr (sq-col-text st 0) 64) "wal") "expected WAL journal_mode")
+      (sq-drop db st))
+    (sq-run db "PRAGMA synchronous=FULL;")
+    (sq-run db "PRAGMA mmap_size=67108864;")
+    (sq-run db "PRAGMA wal_autocheckpoint=0;")
+    db))
+
+;; Inserts rows first..first+n-1 in one transaction.
+(def- sq-insert ((db int) (st int) (b Bufs) (first i64) (n i64)) -> bool (!io !ffi)
+  (sq-run db "BEGIN IMMEDIATE;")
+  (sq-check db (sqlite-insert st first n (Bufs-text b)) 1 "insert")
+  (sq-run db "COMMIT;"))
+
+;; As alien-seed and alien-singles, except that the text of a single row is made before the clock starts.
+(def- sq-seed ((db int) (st int) (b Bufs) (first i64)) -> bool (!io !ffi)
+  (if (fx> first (seed-rows)) t (progn (sq-insert db st b first (batch-rows)) (sq-seed db st b (fx+ first (batch-rows))))))
+(def- sq-singles ((db int) (st int) (b Bufs) (i i64)) -> bool (!io !ffi)
+  (if (fx= i (single-commits)) t
+    (let ((pk (fx+ (seed-rows) (fx+ 1 i))) (text (Bufs-text b)))
+      (check (fx> (row-body text 96 0 pk) 0) "row text")
+      (let ((t0 (now-ns)))
+        (sq-run db "BEGIN IMMEDIATE;")
+        (sq-check db (sqlite-insert-row st pk text) 1 "insert")
+        (sq-run db "COMMIT;")
+      (ffi-write-i64 (Bufs-singles b) (fx* 8 i) (fx- (now-ns) t0))
+      (sq-singles db st b (fx+ i 1))))))
+
+;; Copies the whole write-ahead log into the database file, truncates it and closes the database.
+(def- sq-finish ((db int) (b Bufs)) -> bool (!io !ffi)
+  (let ((out (Bufs-out b)))
+    (ffi-write-i32 out 0 -1) (ffi-write-i32 out 4 -1)
+    (sq-ok db (sq-checkpoint db 0 3 out (ffi-ptr-add out 4)) "wal_checkpoint_v2")
+    (check (and (fx>= (ffi-read-i32 out 0) 0) (fx= (ffi-read-i32 out 0) (ffi-read-i32 out 4))) "sqlite3_wal_checkpoint_v2 left frames")
+    (sq-shut db)))
+
+;; Reads and checks the last row through st.
+(def- sq-last ((db int) (st int)) -> bool (!io !ffi)
+  (sq-ok db (sq-bind-i64 st 1 (all-rows)) "reopen bind")
+  (sq-check db (sq-step st) 100 "reopen get")
+  (check (and (fx= (sq-col-i64 st 0) (all-rows)) (fx= (sq-col-i64 st 1) (row-val (all-rows)))
+              (not (= (sq-col-text st 2) 0)) (fx> (sq-col-bytes st 2) 0))
+         "sqlite reopen verify failed"))
+
+;; Digest h extended by the rows that st still returns, which must have keys pk.. up to all-rows.
+(def- sq-digest ((db int) (st int) (pk i64) (h int)) -> int (!io !ffi)
+  (let ((rc (sq-step st)))
+    (if (fx= rc 100)
+      (let ((key (sq-col-i64 st 0)) (val (sq-col-i64 st 1)) (body (sq-col-text st 2)))
+        (check (and (fx= key pk) (not (= body 0))) "sqlite reopen digest row mismatch")
+        (sq-digest db st (fx+ pk 1) (hash-row h pk val body (sq-col-bytes st 2))))
+      (progn (sq-check db rc 101 "reopen digest done")
+             (check (fx= pk (fx+ (all-rows) 1)) "sqlite reopen digest row count")
+             h))))
+
+;; As alien-reopens, except that SQLite has no second checksum mode.
+(def- sq-reopens ((path str) (b Bufs)) -> Reopen (!io !ffi !fs-ro !try)
+  (let* ((t0 (now-ns)) (db (sq-connect path b)) (get (sq-stmt db b (sql-get))) (_ok (sq-last db get)) (open-ns (fx- (now-ns) t0))
+         (all (sq-stmt db b "SELECT id, val, body FROM items ORDER BY id ASC;")) (digest (sq-digest db all 1 (hash-seed))))
+    (sq-drop db all) (sq-drop db get) (sq-shut db)
+    (let* ((db (sq-connect path b)) (st (sq-stmt db b (sql-insert))) (pk (fx+ (all-rows) 1)) (text (Bufs-text b)))
+      (row-body text 96 0 pk)
+      (sq-ok db (sq-bind-i64 st 1 pk) "bind pk")
+      (sq-ok db (sq-bind-i64 st 2 (row-val pk)) "bind val")
+      (sq-ok db (sq-bind-text st 3 text -1 0) "bind body")
+      (let* ((t1 (now-ns)) (_ok (sq-check db (sq-step st) 101 "first commit")) (commit-ns (fx- (now-ns) t1)))
+        (sq-drop db st)
+        (let ((kb (vmhwm-kb)))
+          (sq-shut db)
+          (make-Reopen open-ns 0 commit-ns digest kb))))))
+
+;; Runs the SQLite side in dir and returns its JSON line.
+(def- run-sqlite ((dir str) (b Bufs)) -> str (!io !ffi !fs-ro !try)
+  (let* ((path (cat dir "/sqlite_w3.db")) (db (sq-connect path b)))
+    (sq-run db "CREATE TABLE items (id INTEGER PRIMARY KEY, val INTEGER NOT NULL, body TEXT NOT NULL);")
+    (let* ((ins (sq-stmt db b (sql-insert)))
+           (t0 (now-ns)) (_seed (sq-seed db ins b 1)) (seed-ns (fx- (now-ns) t0))
+           (get (sq-stmt db b (sql-get)))
+           (points-ns (loop-ns (sqlite-points get (point-reads) (Bufs-points b) (Bufs-hash b)) "sqlite point get"))
+           (rng (sq-stmt db b "SELECT id, val, body FROM items WHERE id >= ? AND id <= ? ORDER BY id LIMIT 50;"))
+           (ranges-ns (loop-ns (sqlite-ranges rng (range-scans) (Bufs-ranges b) (ffi-ptr-add (Bufs-hash b) 8)) "sqlite range scan"))
+           (t1 (now-ns)) (_singles (sq-singles db ins b 0)) (singles-ns (fx- (now-ns) t1))
+           (t2 (now-ns)) (_batch (sq-insert db ins b (fx+ 1 (fx+ (seed-rows) (single-commits))) (batch-rows))) (batch-ns (fx- (now-ns) t2)))
+      (sq-drop db ins) (sq-drop db get) (sq-drop db rng)
+      (sq-finish db b)
+      (let ((r (sq-reopens path b)))
+        (report-sqlite (make-Times seed-ns points-ns ranges-ns singles-ns batch-ns (ffi-read-u64 (Bufs-hash b) 0) (ffi-read-u64 (Bufs-hash b) 8)) b r)))))
+
+;; ---- Report ----
+
+;; Exact fraction (num . den) of f < 1, which must not be negative; doubling f and subtracting 1 are exact.
+(def- fraction ((f f64) (num int) (den int)) -> (pair int int)
+  (cond
+    ((f64= f 0.0) (cons num den))
+    ((f64< f 0.0) (error "negative number in the report"))
+    (t (let ((g (f64* f 2.0)))
+         (if (f64< g 1.0) (fraction g (* num 2) (* den 2)) (fraction (f64- g 1.0) (+ (* num 2) 1) (* den 2)))))))
+
+;; x >= 0 with 1 to 3 decimals, rounded from its exact value and half to even as printf("%.*f") does.
+(def- fixed ((x f64) (places i64)) -> str
+  (let* ((whole (f64->int x)) (fr (fraction (f64- x (f64 whole)) 0 1)) (den (cdr fr))
+         (scale (cond ((fx= places 1) 10) ((fx= places 2) 100) (t 1000)))
+         (num (* (+ (* whole den) (car fr)) scale)) (q (/ num den)) (twice (* 2 (- num (* q den))))
+         (n (if (or (> twice den) (and (= twice den) (= (mod q 2) 1))) (+ q 1) q)))
+    (cat (str (/ n scale)) "." (sub (str (+ scale (mod n scale))) 1 (fx+ places 1)))))
+
+;; Quantile q of the n sorted latencies at p, as the last sample at or below that rank: 2 decimals in us, or 3 in ms.
+(def- quantile ((p int) (n i64) (q f64) (ms bool)) -> str !ffi
+  (let ((us (f64/ (f64 (ffi-read-i64 p (fx* 8 (f64->int (f64* q (f64 (fx- n 1))))))) 1000.0)))
+    (if ms (fixed (f64/ us 1000.0) 3) (fixed us 2))))
+
+;; "<name>_p50_<unit>":..,"<name>_p99_<unit>":..,"<name>_ops_s":.., of the n latencies at p, which it sorts, and which took
+;; total ns together. Raises an error if one of them was never written.
+(def- latency-json ((name str) (p int) (n i64) (total i64) (ms bool)) -> str !ffi
+  (sort-i64s p n)
+  (let ((unit (if ms "_ms\":" "_us\":")))
+    (if (< (ffi-read-i64 p 0) 0) (error (cat "a " name " latency was not stored")) (cat "\"" name "_p50" unit (quantile p n 0.5 ms) ",\"" name "_p99" unit (quantile p n 0.99 ms)
+         ",\"" name "_ops_s\":" (fixed (f64/ (f64 n) (f64/ (f64 total) 1000000000.0)) 1) ","))))
+
+(def- ms ((ns i64)) -> f64 (f64/ (f64 ns) 1000000.0))
+
+;; The members of both reports from the seeding time to the reopen time.
+(def- times-json ((t0 Times) (b Bufs) (r Reopen)) -> str !ffi
+  (let ((batch-ms (ms (Times-batch t0))))
+    (cat "\"seed_rows\":" (str (seed-rows)) ",\"seed_ms\":" (fixed (ms (Times-seed t0)) 3) ","
+         (latency-json "point_get" (Bufs-points b) (point-reads) (Times-points t0) nil)
+         (latency-json "range50" (Bufs-ranges b) (range-scans) (Times-ranges t0) nil)
+         (latency-json "single_commit" (Bufs-singles b) (single-commits) (Times-singles t0) t)
+         "\"batch1000_commit_ms\":" (fixed batch-ms 3)
+         ",\"batch1000_rows_s\":" (fixed (f64/ (f64 (batch-rows)) (f64/ batch-ms 1000.0)) 1)
+         ",\"reopen_ms\":" (fixed (ms (Reopen-open r)) 3))))
+
+;; The members of both reports from the first commit after a reopen on.
+(def- tail-json ((t0 Times) (r Reopen)) -> str
+  (cat ",\"reopen_first_commit_ms\":" (fixed (ms (Reopen-commit r)) 3) ",\"reopen_ok\":true"
+       ",\"reopen_page_cache\":\"uncontrolled_warm\",\"reopen_digest\":\"" (str (Reopen-digest r)) "\",\"vmhwm_kb\":" (str (Reopen-vmhwm r))
+       ",\"point_hash\":\"" (str (Times-point-hash t0)) "\",\"range_hash\":\"" (str (Times-range-hash t0)) "\"}"))
+
+(def- report-alien ((t0 Times) (b Bufs) (r Reopen)) -> str !ffi
+  (cat "{\"engine\":\"alien_db_mobile\",\"durability\":\"full\",\"read_api\":\"direct_r1\",\"mmap_enabled\":true,"
+       "\"seg_format\":2,\"reopen_verify_mode\":\"lazy_block\"," (times-json t0 b r)
+       ",\"reopen_full_verify_ms\":" (fixed (ms (Reopen-full r)) 3) (tail-json t0 r)))
+(def- report-sqlite ((t0 Times) (b Bufs) (r Reopen)) -> str !ffi
+  (cat "{\"engine\":\"sqlite3_wal_full\",\"durability\":\"full\",\"mmap_size\":67108864," (times-json t0 b r) (tail-json t0 r)))
+
+;; ---- Self-test, for what equal digests of the two engines cannot show ----
+
+;; The bytes of ADMP lists in the reply buffer: a list of two rows as adm_db_range_pk returns them, with keys 7 and 8, or the
+;; first of them as adm_db_get_pk does. The rows are those of an insert request. Returns the length of the reply.
+(def- row-reply ((b Bufs) (point bool)) -> i64 (!io !ffi)
+  (let ((req (Bufs-req b)) (resp (Bufs-resp b)))
+    (check (fx= (insert-request req (req-cap) 7 2 0) 259) "self-test: request length")
+    (ffi-write-u8 resp 0 7)
+    (ffi-write-i32 resp 1 2)
+    (if point (ffi-write-u8 resp 5 2) nil)
+    ;; Each row is 112 bytes in the request: 23 bytes of operation, table and key pair, and the row itself.
+    (ffi-write-bytes (ffi-ptr-add resp (if point 6 5)) 89 (ffi-read-bytes (ffi-ptr-add req 49) 89))
+    (if point 95 (progn (ffi-write-bytes (ffi-ptr-add resp 94) 89 (ffi-read-bytes (ffi-ptr-add req 161) 89)) 183))))
+
+;; A point reply must be refused after a change to any byte i.. that is not part of the value or the text.
+(def- refuses-changes ((b Bufs) (i i64)) -> bool (!io !ffi)
+  (let ((resp (Bufs-resp b)))
+    (cond
+      ((fx= i 48) t)
+      ((and (fx>= i 35) (fx< i 43)) (refuses-changes b 43))
+      (t (let ((v (ffi-read-u8 resp i)))
+           (ffi-write-u8 resp i (fxxor v 1))
+           (check (fx= (is-row resp 95 7) 0) (cat "self-test: changed reply byte " (str i)))
+           (ffi-write-u8 resp i v)
+           (refuses-changes b (fx+ i 1)))))))
+
+;; Whether the first n bytes of the reply are accepted as the rows lo..hi.
+(def- ranges? ((b Bufs) (n i64) (lo i64) (hi i64)) -> bool !ffi (fx= (range-digest (Bufs-resp b) n lo hi (Bufs-hash b)) 1))
+
+;; Writes the latencies 1 .. n us in the order 1, 38, 75, 12 .., for n = 100.
+(def- put-shuffled ((p int) (i i64) (n i64)) -> bool !ffi
+  (if (fx= i n) t (progn (ffi-write-i64 p (fx* 8 i) (fx* 1000 (fx+ 1 (fxmod (fx* 37 i) n)))) (put-shuffled p (fx+ i 1) n))))
+
+;; Whether the latencies i.. of those are now in order.
+(def- in-order? ((p int) (i i64) (n i64)) -> bool !ffi
+  (or (fx= i n) (and (= (ffi-read-i64 p (fx* 8 i)) (fx* 1000 (fx+ i 1))) (in-order? p (fx+ i 1) n))))
+
+;; Whether the report accepts the latencies.
+(def- reports? ((b Bufs)) -> bool (!ffi !try)
+  (eq (at (xa-try (lambda () -> str (times-json (make-Times 1 1 1 1 1 0 0) b (make-Reopen 1 1 1 0 0)))) 0) 'ok))
+
+;; The report must refuse the latencies at p after one of the n is lost.
+(def- refuses-lost ((b Bufs) (p int) (n i64)) -> bool (!io !ffi !try)
+  (put-shuffled p 0 n)
+  (check (reports? b) "self-test: report")
+  (ffi-write-i64 p (fx* 8 (fx- n 1)) -1)
+  (check (not (reports? b)) "self-test: a latency that was not stored")
+  (put-shuffled p 0 n))
+
+;; Percentiles need sorted latencies.
+(def- test-latencies ((b Bufs)) -> bool (!io !ffi !try)
+  (let ((p (Bufs-singles b)) (n (single-commits)))
+    (check (not (reports? b)) "self-test: latencies that were not stored")
+    (put-shuffled (Bufs-points b) 0 (point-reads))
+    (put-shuffled (Bufs-ranges b) 0 (range-scans))
+    (refuses-lost b p n)
+    (refuses-lost b (Bufs-points b) (point-reads))
+    (refuses-lost b (Bufs-ranges b) (range-scans))
+    (check (equal (latency-json "x" p n 1000000000 nil) "\"x_p50_us\":50.00,\"x_p99_us\":99.00,\"x_ops_s\":100.0,") "self-test: us")
+    (check (in-order? p 0 n) "self-test: sort")
+    (check (equal (latency-json "x" p n 2000000000 t) "\"x_p50_ms\":0.050,\"x_p99_ms\":0.099,\"x_ops_s\":50.0,") "self-test: ms")))
+
+;; Puts an ADMR reply with this status in the reply buffer; returns its length.
+(def- put-reply ((b Bufs) (status i64)) -> i64 (!io !ffi)
+  (match (pr/admr-encode status (pr/MvInt 5))
+    ((res/Ok s) (ffi-write-bytes (Bufs-resp b) (resp-cap) s))
+    ((res/Err e) (error (pr/proto-err-msg e)))))
+
+;; A reply of n bytes must be refused after a change to any byte i...
+(def- refuses-damage ((b Bufs) (i i64) (n i64)) -> bool (!io !ffi)
+  (if (fx= i n) t
+    (let ((v (ffi-read-u8 (Bufs-resp b) i)))
+      (ffi-write-u8 (Bufs-resp b) i (fxxor v 1))
+      (check (not (good-reply? b n)) (cat "self-test: damaged ADMR byte " (str i)))
+      (ffi-write-u8 (Bufs-resp b) i v)
+      (refuses-damage b (fx+ i 1) n))))
+
+;; A reply of n bytes must be refused after a change to the header byte i, also if its CRC32C is right.
+(def- refuses-header ((b Bufs) (i i64) (n i64)) -> bool (!io !ffi)
+  (let ((resp (Bufs-resp b)) (v (ffi-read-u8 (Bufs-resp b) i)))
+    (ffi-write-u8 resp i (fxxor v 1))
+    (ffi-write-i32 resp (fx- n 4) (crc32c resp (fx- n 4)))
+    (check (not (good-reply? b n)) (cat "self-test: wrong ADMR header byte " (str i)))
+    (ffi-write-u8 resp i v)
+    (ffi-write-i32 resp (fx- n 4) (crc32c resp (fx- n 4)))
+    t))
+
+;; What reply-len makes of the reported length n.
+(def- len-of ((b Bufs) (n i64)) -> i64 !ffi (ffi-write-i64 (Bufs-out b) 0 n) (reply-len b))
+
+;; Only a whole, undamaged reply with status 0 may pass, of a length that fits the buffer.
+(def- test-replies ((b Bufs)) -> bool (!io !ffi)
+  (let ((n (put-reply b 1)))
+    (check (not (good-reply? b n)) "self-test: ADMR status 1")
+    (check (and (fx= (put-reply b 0) n) (good-reply? b n) (not (good-reply? b (fx- n 1))) (not (good-reply? b 0))) "self-test: ADMR length")
+    (refuses-damage b 0 n)
+    (refuses-header b 0 n) (refuses-header b 4 n) (refuses-header b 8 n) (refuses-header b 12 n)
+    (check (and (good-reply? b n) (fx= (len-of b (resp-cap)) (resp-cap)) (fx= (len-of b (fx+ (resp-cap) 1)) -1) (fx= (len-of b -5) -1))
+           "self-test: reply length")
+    (check (fx= (ffi-read-i64 (cleared b) 0) 0) "self-test: cleared")))
+
+;; Whether loop sqlite-ranges accepts one scan of rows row, for i from lo to one past hi, that ends with SQL tail.
+(def- scans? ((db int) (b Bufs) (row str) (tail str)) -> bool (!io !ffi)
+  (let* ((st (sq-stmt db b (cat "WITH RECURSIVE c(i) AS (SELECT ?1 UNION ALL SELECT i + 1 FROM c WHERE i <= ?2) SELECT " row
+                                " FROM c " tail)))
+         (ns (sqlite-ranges st 1 (Bufs-ranges b) (Bufs-hash b))))
+    (sq-finalize st)
+    (fx> ns 0)))
+
+;; Whether loop sqlite-points accepts row row for a lookup of ?1.
+(def- finds? ((db int) (b Bufs) (row str)) -> bool (!io !ffi)
+  (let* ((st (sq-stmt db b (cat "SELECT " row))) (ns (sqlite-points st 1 (Bufs-points b) (Bufs-hash b))))
+    (sq-finalize st)
+    (fx> ns 0)))
+
+;; The SQLite loops must fail on a missing, extra or wrong row and on an error, also one after the last row.
+(def- test-sqlite ((b Bufs)) -> bool (!io !ffi)
+  (let* ((rc (sq-open ":memory:" (cleared b))) (db (ffi-read-ptr (Bufs-out b) 0)))
+    (sq-ok db rc "open")
+    (check (and (scans? db b "i, 7, 'x'" "LIMIT 50") (finds? db b "?1, 7, 'x'")) "self-test: good SQLite rows")
+    (check (not (scans? db b "i, 7, 'x'" "LIMIT 49")) "self-test: SQLite scan one row short")
+    (check (not (scans? db b "i, 7, 'x'" "")) "self-test: SQLite scan one row long")
+    (check (not (scans? db b "i + (i = ?2), 7, 'x'" "LIMIT 50")) "self-test: SQLite scan with a wrong key")
+    (check (not (scans? db b "iif(i > ?2, abs(i - i - 9223372036854775807 - 1), i), 7, 'x'" "")) "self-test: SQLite scan that ends in an error")
+    (check (not (finds? db b "?1 + 1, 7, 'x'")) "self-test: SQLite lookup of a wrong key")
+    (check (not (or (scans? db b "i, 7, NULL" "LIMIT 50") (finds? db b "?1, 7, NULL"))) "self-test: SQLite row without a text")
+    (sq-run db "CREATE TABLE items (id INTEGER PRIMARY KEY, val INTEGER NOT NULL, body TEXT NOT NULL);")
+    (let ((st (sq-stmt db b (sql-insert))))
+      (check (and (fx= (sqlite-insert st 1 2 (Bufs-text b)) 1) (fx= (sqlite-insert st 2 1 (Bufs-text b)) 0)) "self-test: SQLite insert of a duplicate key")
+      (sq-finalize st))
+    (sq-shut db)))
+
+;; Checks number formatting, percentiles and the refusal of wrong replies and rows.
+(def- self-test ((b Bufs)) -> bool (!io !ffi !try)
+  (check (equal (cat (fixed 0.125 2) " " (fixed 0.375 2) " " (fixed 2.675 2) " " (fixed 0.0625 3) " " (fixed 0.9996 3) " " (fixed 1234567.25 1))
+                "0.12 0.38 2.67 0.062 1.000 1234567.2") "self-test: fixed")
+  (test-latencies b)
+  (test-replies b)
+  (test-sqlite b)
+  (let ((resp (Bufs-resp b)) (n (row-reply b t)))
+    (check (fx= (is-row resp n 7) 1) "self-test: point reply")
+    (check (and (fx= (is-row resp n 8) 0) (fx= (is-row resp (fx- n 1) 7) 0) (fx= (is-row resp (fx+ n 1) 7) 0))
+           "self-test: wrong key or length")
+    (ffi-write-i64 resp 35 (row-val 8))
+    (check (fx= (is-row resp n 8) 0) "self-test: wrong key with its value")
+    (check (fx= (is-row resp n 7) 0) "self-test: wrong value")
+    (ffi-write-i64 resp 35 (row-val 7))
+    (refuses-changes b 0)
+    (let ((n (row-reply b nil)))
+      (check (ranges? b n 7 8) "self-test: range reply")
+      (check (not (or (ranges? b n 6 7) (ranges? b n 8 9) (ranges? b n 7 9) (ranges? b n 7 7) (ranges? b (fx- n 1) 7 8) (ranges? b (fx+ n 1) 7 8)))
+             "self-test: wrong range")
+      (ffi-write-i32 resp 1 3)
+      (check (not (ranges? b n 7 8)) "self-test: wrong row count"))))
+
+;; Entry: runs one engine in an existing directory; exits with 2 on a usage error and 1 if the engine fails or misreads.
+(def main () -> i64 (!io !ffi !fs-ro !try)
+  (let* ((args (cdr (sys-argv))) (engine (if (null args) "" (car args))))
+    (cond
+      ((and (equal engine "self-test") (fx= (len args) 1)) (self-test (bufs-new)) (print "[PASS] w3_durable self-test") 0)
+      ((not (fx= (len args) 2)) (print-err "Usage: w3_durable <alien|sqlite> <work_dir> | self-test") 2)
+      ((and (not (equal engine "alien")) (not (equal engine "sqlite"))) (print-err (cat "Unknown engine: " engine)) 2)
+      (t
+       (let* ((b (bufs-new)) (dir (nth 1 args)) (line (if (equal engine "alien") (run-alien dir b) (run-sqlite dir b))))
+         (bufs-free b)
+         (print line)
+         0)))))

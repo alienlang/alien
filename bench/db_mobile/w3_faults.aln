@@ -1,0 +1,52 @@
+;;; bench/db_mobile/w3_faults.aln -- Fault test of the W3 driver, linked by run_w3w4_bench.aln into a second w3_durable only,
+;;; between the driver and the calls of adm_core.h that return a reply length (ld --wrap).
+;;;
+;;; W3_FAULT names one of them, and W3_FAULT_AT counts the calls of it to let pass first. The next one succeeds but leaves the
+;;; caller's length as it was, which the driver must treat as a failure and not as the length of an earlier reply. Only that one
+;;; call: a later failure would hide that the driver accepted it.
+
+(extern-c c-getenv "getenv" ((name c-str)) -> c-ptr)
+(extern-c c-setenv "setenv" ((name c-str) (value c-str) (overwrite i32)) -> i32)
+(extern-c c-calloc "calloc" ((n u64) (size u64)) -> c-ptr)
+(extern-c real-create "__real_adm_db_create"
+          ((shell c-ptr) (name c-ptr) (mode i32) (heap u64) (req c-ptr) (req-len u64) (resp c-ptr) (cap u64) (len c-ptr)) -> i32)
+(extern-c real-write "__real_adm_db_write_raw"
+          ((db c-ptr) (req c-ptr) (req-len u64) (flush i32) (resp c-ptr) (cap u64) (len c-ptr)) -> i32)
+(extern-c real-checkpoint "__real_adm_db_maintain_checkpoint" ((db c-ptr) (resp c-ptr) (cap u64) (len c-ptr)) -> i32)
+(extern-c real-get "__real_adm_db_get_pk" ((db c-ptr) (table i64) (pk i64) (resp c-ptr) (cap u64) (len c-ptr)) -> i32)
+(extern-c real-range "__real_adm_db_range_pk"
+          ((db c-ptr) (table i64) (lo i64) (hi i64) (limit i64) (resp c-ptr) (cap u64) (len c-ptr)) -> i32)
+
+(def- env ((name str)) -> str !ffi (or (ffi-read-cstr (c-getenv name) 64) ""))
+
+;; Where the call named name must write its length: at len, or into a block that nobody reads if this call is to fail.
+(def- length-at ((name str) (len int)) -> int !ffi
+  (if (not (equal (env "W3_FAULT") name))
+    len
+    (let ((left (env "W3_FAULT_AT")))
+      (c-setenv "W3_FAULT_AT"
+        (cond
+          ((equal left "0") "done")
+          ((equal left "done") left)
+          (t (str (- (int left) 1))))
+        1)
+      (if (equal left "0") (c-calloc 1 8) len))))
+
+(def create ((shell int) (name int) (mode i64) (heap int) (req int) (req-len int) (resp int) (cap int) (len int)) -> i64 !ffi
+  (real-create shell name mode heap req req-len resp cap (length-at "create" len)))
+(def write ((db int) (req int) (req-len int) (flush i64) (resp int) (cap int) (len int)) -> i64 !ffi
+  (real-write db req req-len flush resp cap (length-at "write" len)))
+(def checkpoint ((db int) (resp int) (cap int) (len int)) -> i64 !ffi (real-checkpoint db resp cap (length-at "checkpoint" len)))
+(def get-pk ((db int) (table int) (pk int) (resp int) (cap int) (len int)) -> i64 !ffi
+  (real-get db table pk resp cap (length-at "get" len)))
+(def range-pk ((db int) (table int) (lo int) (hi int) (limit int) (resp int) (cap int) (len int)) -> i64 !ffi
+  (real-range db table lo hi limit resp cap (length-at "range" len)))
+
+(export-c "w3_fault_adm_db_create" create
+          ((shell c-ptr) (name c-ptr) (mode i32) (heap u64) (req c-ptr) (req-len u64) (resp c-ptr) (cap u64) (len c-ptr)) -> i32)
+(export-c "w3_fault_adm_db_write_raw" write
+          ((db c-ptr) (req c-ptr) (req-len u64) (flush i32) (resp c-ptr) (cap u64) (len c-ptr)) -> i32)
+(export-c "w3_fault_adm_db_maintain_checkpoint" checkpoint ((db c-ptr) (resp c-ptr) (cap u64) (len c-ptr)) -> i32)
+(export-c "w3_fault_adm_db_get_pk" get-pk ((db c-ptr) (table i64) (pk i64) (resp c-ptr) (cap u64) (len c-ptr)) -> i32)
+(export-c "w3_fault_adm_db_range_pk" range-pk
+          ((db c-ptr) (table i64) (lo i64) (hi i64) (limit i64) (resp c-ptr) (cap u64) (len c-ptr)) -> i32)
