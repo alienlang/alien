@@ -16,6 +16,7 @@
     icbrt cubic-k-ms cubic-w-cubic cubic-new-cong cubic-on-path-change cubic-rtt-update
     cubic-on-ack cubic-on-loss cubic-burst-cap
     stream-sendable-delta stream-del-delta close-tx-drained conn-blocked-p wake-blocked hs-level
+    HsBuf hsbuf-n hsbuf-need hsbuf-msgs hsbuf-copied hsbuf-empty hsbuf-add hsbuf-split tickets-over-p
     PendQ pendq-n pendq-raised pendq-with-raised pendq-empty pendq-empty-p pendq-list pendq-push
     pendq-push-all pendq-requeue pendq-raise pendq-take pendq-cap credit-withheld)
   (import acr_quic_wire :as w)
@@ -445,6 +446,40 @@
   ;; from a lower space has been processed, so no CRYPTO data beyond them may arrive there.
   (def hs-level ((client bool) (step i64)) -> i64
     (let ((k (if client step (fx- step 10)))) (cond ((fx<= k 0) 0) ((fx< k (if client 5 2)) 1) (t 2))))
+
+  ;; Contiguous handshake bytes of one space that are not processed yet, as pieces newest first with n bytes in total; need is
+  ;; the total at which the next message (or its 4-byte header) is complete, msgs counts the messages taken so far and
+  ;; copied the bytes copied to join and split pieces. Joining only at need keeps the work linear for any split of the data.
+  (struct HsBuf (parts (list str)) (n i64) (need i64) (msgs i64) (copied i64))
+
+  ;; Nothing buffered or taken.
+  (def hsbuf-empty () -> HsBuf (make-hsbuf nil 0 4 0 0))
+
+  ;; Add the pieces xs, in order, in O(1) each.
+  (def hsbuf-add ((b HsBuf) (xs (list str))) -> HsBuf
+    (if (null xs) b
+      (hsbuf-add (make-hsbuf (cons (car xs) (hsbuf-parts b)) (fx+ (hsbuf-n b) (len (car xs))) (hsbuf-need b) (hsbuf-msgs b) (hsbuf-copied b)) (cdr xs))))
+
+  ;; Cut the complete messages off s from pos on (acc holds k earlier ones, newest first) and keep the rest in one copy.
+  ;; A message above 16384 bytes is never complete; need shows its size.
+  (def- hsbuf-cut ((s str) (pos i64) (acc (list str)) (k i64) (b HsBuf)) -> (pair (list str) HsBuf)
+    (let* ((left (fx- (len s) pos)) (need (if (fx< left 4) 4 (fx+ 4 (w/rd24 s (fx+ pos 1))))))
+      (if (or (fx> need left) (fx> need 16388))
+        (cons (reverse acc)
+          (make-hsbuf (if (fx= left 0) nil (list (if (fx= pos 0) s (sub s pos (len s))))) left need (fx+ (hsbuf-msgs b) k)
+            (fx+ (hsbuf-copied b) (if (fx= pos 0) 0 (len s)))))
+        (hsbuf-cut s (fx+ pos need) (cons (sub s pos (fx+ pos need)) acc) (fx+ k 1) b))))
+
+  ;; Take every complete handshake message, header included: (messages in order . what is left).
+  (def hsbuf-split ((b HsBuf)) -> (pair (list str) HsBuf)
+    (let ((ps (hsbuf-parts b)))
+      (cond ((fx< (hsbuf-n b) (hsbuf-need b)) (cons nil b))
+            ((null (cdr ps)) (hsbuf-cut (car ps) 0 nil 0 b))
+            (t (hsbuf-cut (bytes-concat (reverse ps)) 0 nil 0 (hsbuf-with-copied b (fx+ (hsbuf-copied b) (hsbuf-n b))))))))
+
+  ;; True when more than 128 messages or 64 KiB came in 1-RTT CRYPTO frames, rxo bytes in all. Only session tickets are legal
+  ;; there and a server has use for a few; without a limit it could keep us parsing them for ever.
+  (def tickets-over-p ((b HsBuf) (rxo i64)) -> bool (or (fx> (hsbuf-msgs b) 128) (fx> rxo 65536)))
 
   ;; ==========================================================================
   ;; 5. Queued control frames
