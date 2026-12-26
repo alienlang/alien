@@ -44,29 +44,21 @@
         ((eq op 'update) (if (eq k 'update) nil "expected update changeset"))
         ((and (eq op 'upsert) (or (eq k 'create) (eq k 'update))) nil)
         (t "expected create or update changeset"))))
-  ;; Candidate model value.
+  ;; Candidate data, errors, metadata, and per-field error queries.
   (def (cs-data a) ((cs (core/Changeset a))) -> a (core/changeset-data cs))
-  ;; All errors in insertion order.
   (def (cs-errors a) ((cs (core/Changeset a))) -> (list core/FieldErr) (core/changeset-errors cs))
-  ;; Model tag symbol.
   (def (cs-model-tag a) ((cs (core/Changeset a))) -> sym (core/changeset-model-tag cs))
-  ;; Operation kind ('create or 'update).
   (def (cs-op-kind a) ((cs (core/Changeset a))) -> sym (core/changeset-op-kind cs))
-  ;; Expected stored row version (0 for creates).
   (def (cs-expected-ver a) ((cs (core/Changeset a))) -> i64 (core/changeset-expected-ver cs))
-  ;; Messages recorded for field, in order.
   (def- errs-for-loop ((es (list core/FieldErr)) (field str) (acc (list str))) -> (list str)
     (cond ((null es) (reverse acc))
           ((equal (core/fielderr-field (car es)) field) (errs-for-loop (cdr es) field (cons (core/fielderr-msg (car es)) acc)))
           (t (errs-for-loop (cdr es) field acc))))
-  ;; Messages recorded for field, in order.
   (def (cs-errors-for a) ((cs (core/Changeset a)) (field str)) -> (list str) (errs-for-loop (core/changeset-errors cs) field nil))
-  ;; True iff es has an error on field with code.
   (def- has-error-loop ((es (list core/FieldErr)) (field str) (code str)) -> bool
     (cond ((null es) nil)
           ((and (equal (core/fielderr-field (car es)) field) (equal (core/fielderr-code (car es)) code)) t)
           (t (has-error-loop (cdr es) field code))))
-  ;; True iff field has an error with the given code.
   (def (cs-has-error-p a) ((cs (core/Changeset a)) (field str) (code str)) -> bool (has-error-loop (core/changeset-errors cs) field code))
   ;; == 2. Validators ==
   ;; True iff s[i..n) is all ASCII whitespace (1-compare fast reject for >32).
@@ -86,21 +78,21 @@
   ;; Byte length lo <= len(v) <= hi (fast inline bounds check skips check-length call when valid).
   (def (validate-length a) ((cs (core/Changeset a)) (field str) (v str) (lo i64) (hi i64)) -> (core/Changeset a)
     (let ((n (len v))) (if (and (fx>= n lo) (fx<= n hi)) cs (check-length cs field n lo hi " bytes"))))
-  ;; Byte length of the well-formed UTF-8 sequence at i (RFC 3629: no overlongs, surrogates or > U+10FFFF), or 0.
+  ;; Byte length of the well-formed UTF-8 sequence at i (RFC 3629: no overlongs, surrogates or > U+10FFFF; inline cont check), or 0.
   (def- utf8-seq-len ((s str) (i i64) (n i64)) -> i64
     (let ((b0 (byte s i)) (b1 (if (fx< (fx+ i 1) n) (byte s (fx+ i 1)) 0)))
       (cond
         ((fx< b0 128) 1)
-        ((and (fx>= b0 194) (fx<= b0 223) (_cu/utf8-cont-p b1)) 2)
-        ((and (fx>= b0 224) (fx<= b0 239) (fx< (fx+ i 2) n) (_cu/utf8-cont-p b1) (_cu/utf8-cont-p (byte s (fx+ i 2)))
+        ((and (fx>= b0 194) (fx<= b0 223) (fx= (fxand b1 192) 128)) 2)
+        ((and (fx>= b0 224) (fx<= b0 239) (fx< (fx+ i 2) n) (fx= (fxand b1 192) 128) (fx= (fxand (byte s (fx+ i 2)) 192) 128)
               (not (and (fx= b0 224) (fx< b1 160))) (not (and (fx= b0 237) (fx> b1 159)))) 3)
-        ((and (fx>= b0 240) (fx<= b0 244) (fx< (fx+ i 3) n) (_cu/utf8-cont-p b1) (_cu/utf8-cont-p (byte s (fx+ i 2)))
-              (_cu/utf8-cont-p (byte s (fx+ i 3))) (not (and (fx= b0 240) (fx< b1 144))) (not (and (fx= b0 244) (fx> b1 143)))) 4)
+        ((and (fx>= b0 240) (fx<= b0 244) (fx< (fx+ i 3) n) (fx= (fxand b1 192) 128) (fx= (fxand (byte s (fx+ i 2)) 192) 128)
+              (fx= (fxand (byte s (fx+ i 3)) 192) 128) (not (and (fx= b0 240) (fx< b1 144))) (not (and (fx= b0 244) (fx> b1 143)))) 4)
         (t 0))))
-  ;; Code point count of s[i..n) added to acc, or -1 at the first ill-formed sequence (SIMD ASCII skip on every ASCII run).
+  ;; Code point count of s[i..n) added to acc, or -1 at the first ill-formed sequence (direct non-ASCII check + SIMD ASCII skip).
   (def- utf8-count-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
     (if (fx>= i n) acc
-      (let ((k (bytes-find-non-ascii s i)))
+      (let ((k (if (fx>= (byte s i) 128) i (bytes-find-non-ascii s i))))
         (if (fx>= k n) (fx+ acc (fx- n i))
           (let ((m (utf8-seq-len s k n))) (if (fx= m 0) -1 (utf8-count-loop s (fx+ k m) n (fx+ (fx+ acc (fx- k i)) 1))))))))
   ;; Number of Unicode scalar values in s, or -1 if s is not well-formed UTF-8 (1..32B SWAR short-ASCII fast path + SIMD).
@@ -111,14 +103,10 @@
         ((fx< n 4) (if (fx= (fxand (fxor (byte s 0) (fxor (byte s (fx- n 1)) (byte s (fxshr n 1)))) 128) 0) n (utf8-count-loop s 0 n 0)))
         ((fx< n 8) (if (fx= (fxand (fxor (bytes-u32-at s 0) (bytes-u32-at s (fx- n 4))) 2155905152) 0) n (utf8-count-loop s 0 n 0)))
         ((fx<= n 16)
-         (if (u64= (u64-and (u64-or (bytes-u64-at s 0) (bytes-u64-at s (fx- n 8))) 9259542123273814144) (u64-or 0 0))
-           n (utf8-count-loop s 0 n 0)))
+         (if (u64= (u64-and (u64-or (bytes-u64-at s 0) (bytes-u64-at s (fx- n 8))) 9259542123273814144) (u64-or 0 0)) n (utf8-count-loop s 0 n 0)))
         ((fx<= n 32)
-         (if (u64= (u64-and (u64-or (u64-or (bytes-u64-at s 0) (bytes-u64-at s 8))
-                                    (u64-or (bytes-u64-at s (fx- n 16)) (bytes-u64-at s (fx- n 8))))
-                            9259542123273814144)
-                   (u64-or 0 0))
-           n (utf8-count-loop s 0 n 0)))
+         (if (u64= (u64-and (u64-or (u64-or (bytes-u64-at s 0) (bytes-u64-at s 8)) (u64-or (bytes-u64-at s (fx- n 16)) (bytes-u64-at s (fx- n 8))))
+                            9259542123273814144) (u64-or 0 0)) n (utf8-count-loop s 0 n 0)))
         (t (utf8-count-loop s 0 n 0)))))
   ;; Code point length lo <= n <= hi; ill-formed UTF-8 records error "utf8" (inline valid fast path).
   (def (validate-utf8-length a) ((cs (core/Changeset a)) (field str) (v str) (lo i64) (hi i64)) -> (core/Changeset a)
@@ -166,32 +154,26 @@
             ((fx<= (fx* 6 n) rem) (json/strbuf-push-json-str! sb s))
             ((fx< (json/json-escaped-slice-rem s 0 n rem) 0) (error "String length limit exceeded (limit 67108864 bytes)\n"))
             (t (json/strbuf-push-json-str! sb s)))))
-  ;; Append quoted messages joined by commas directly into sb (pre-checked before comma or escape growth).
   (def- push-msgs! ((sb !strbuf) (ms (list str)) (first bool)) -> !strbuf
     (if (null ms) sb (push-msgs! (cap-push-json-str! (if first sb (cap-push-byte! sb 44)) (car ms)) (cdr ms) nil)))
-  ;; Tail loop comparing a[i..m) and b[i..m) bytewise unsigned.
+  ;; Unsigned bytewise string comparison (-1 if a<b, 0 if a==b, 1 if a>b; pointer/first-byte fast path, matches map-keys).
   (def- str-cmp-at ((a str) (b str) (i i64) (m i64) (la i64) (lb i64)) -> i64
     (cond ((fx>= i m) (cond ((fx< la lb) -1) ((fx> la lb) 1) (t 0)))
           ((fx= (byte a i) (byte b i)) (str-cmp-at a b (fx+ i 1) m la lb))
           ((fx< (byte a i) (byte b i)) -1) (t 1)))
-  ;; Unsigned bytewise string comparison (-1 if a<b, 0 if a==b, 1 if a>b; pointer/first-byte fast path, matches map-keys).
   (def- str-cmp ((a str) (b str) (la i64) (lb i64)) -> i64
     (cond ((eq a b) 0) ((or (fx= la 0) (fx= lb 0)) (cond ((fx< la lb) -1) ((fx> la lb) 1) (t 0)))
           ((fx< (byte a 0) (byte b 0)) -1) ((fx> (byte a 0) (byte b 0)) 1)
           (t (str-cmp-at a b 1 (if (fx< la lb) la lb) la lb))))
-  ;; Push "{\"errors\":{" (11B) or "{\"errors\":{\"" (12B) inline via u64 + u16/u32 (zero push-str call).
-  (defmacro push-err-head! (sb)
-    `(strbuf-push-byte! (strbuf-push-u16! (strbuf-push-u64! ,sb (u64-or 1919230587 (u64-shl 1936879474 32))) 14882) 123))
-  (defmacro push-err-headq! (sb)
-    `(strbuf-push-u32! (strbuf-push-u64! ,sb (u64-or 1919230587 (u64-shl 1936879474 32))) 578501154))
-  ;; Inline JSON string body emitter (without surrounding quotes) for pre-verified <= 1 MiB payloads.
+  ;; Push "{\"errors\":{" (11B), "{\"errors\":{\"" (12B), or inline JSON string body (preserves straight-line !strbuf PWF chain).
+  (defmacro push-err-head! (sb) `(strbuf-push-byte! (strbuf-push-u16! (strbuf-push-u64! ,sb (u64-or 1919230587 (u64-shl 1936879474 32))) 14882) 123))
+  (defmacro push-err-headq! (sb) `(strbuf-push-u32! (strbuf-push-u64! ,sb (u64-or 1919230587 (u64-shl 1936879474 32))) 578501154))
   (defmacro push-jstr-body! (sb s)
     `(let* ((pj-s# ,s) (pj-n# (len pj-s#)))
        (if (fx= (bytes-find-json-special pj-s# 0 pj-n#) pj-n#) (strbuf-push-str! ,sb pj-s#) (json/strbuf-push-json-field-str-open! ,sb "" pj-s#))))
   ;; Single-pass scan for <= 16 small errors (<= 1 MiB raw bytes): returns (sz<<5)|((cnt-1)<<1)|sorted?, or -1 on overflow.
   (def- es-scan-small ((es (list core/FieldErr)) (cnt i64) (acc i64) (prev (? str)) (plen i64) (sorted bool)) -> i64
-    (cond ((null es) (fxor (fxshl acc 5) (fxor (fxshl (fx- cnt 1) 1) (if sorted 1 0))))
-          ((fx>= cnt 16) -1)
+    (cond ((null es) (fxor (fxshl acc 5) (fxor (fxshl (fx- cnt 1) 1) (if sorted 1 0)))) ((fx>= cnt 16) -1)
           (t (let* ((e (car es)) (f (core/fielderr-field e)) (fl (len f)) (nsz (fx+ acc (fx+ fl (len (core/fielderr-msg e))))))
                (if (fx> nsz 1048576) -1
                  (es-scan-small (cdr es) (fx+ cnt 1) nsz f fl (and sorted (or (null prev) (eq f prev) (fx>= (str-cmp f prev fl plen) 0)))))))))
@@ -215,7 +197,7 @@
                           (cond ((fx= c 0) (find-min-mask (cdr es) nb done be bf (fxor bmask bit)))
                                 ((fx< c 0) (find-min-mask (cdr es) nb done e f bit))
                                 (t (find-min-mask (cdr es) nb done be bf bmask))))))))))
-  ;; Push remaining error messages whose bits are set in rem in exact insertion order (pure bit tests, stops when rem == 0).
+  ;; Push remaining error messages whose bits are set in rem in exact insertion order (stops when rem == 0).
   (def- push-mask-msgs! ((sb !strbuf) (es (list core/FieldErr)) (bit i64) (rem i64)) -> !strbuf
     (cond ((or (fx= rem 0) (null es)) sb)
           ((not (fx= (fxand rem bit) 0))
@@ -234,7 +216,7 @@
                     (extra (fxand bmask (fx- bmask 1)))
                     ((s3 !strbuf) (if (fx= extra 0) s2 (push-mask-msgs! s2 es bit extra))) (done2 (fxor done bmask)))
                (if (fx= done2 all-mask) (strbuf-push-u32! s3 2105367842) (emit-mask-fields! s3 es bit done2 all-mask))))))))
-  ;; Append "field":[msgs] members for sorted map keys directly into sb (rare >16-error or >1 MiB path, skips 1-elem reverse).
+  ;; Append "field":[msgs] members for sorted map keys directly into sb (rare >16-error or >1 MiB path).
   (def- push-map-fields! ((sb !strbuf) (ks (list str)) (g (map str (list str))) (first bool)) -> !strbuf
     (if (null ks) sb
       (let* ((k (car ks)) (ms (get g k))
@@ -248,7 +230,7 @@
       ((null (cdr es))
        (let* ((e (car es)) (f (core/fielderr-field e)) (m (core/fielderr-msg e)) (sz (fx+ (len f) (len m))))
          (if (fx<= sz 1048576)
-           (strbuf-to-str (strbuf-push-u32! (push-jstr-body! (strbuf-push-u32! (push-jstr-body! (push-err-headq! (strbuf-new (fx+ sz 32))) f) 576404002) m) 2105367842))
+           (strbuf-to-str (strbuf-push-u32! (push-jstr-body! (strbuf-push-u32! (push-jstr-body! (push-err-headq! (strbuf-new (fx+ sz 24))) f) 576404002) m) 2105367842))
            (strbuf-to-str (cap-push-u16! (cap-push-byte! (cap-push-json-str! (cap-push-u16! (cap-push-json-str! (push-err-head! (strbuf-new 64)) f) 23354) m) 93) 32125)))))
       (t (let ((tag (es-scan-small es 0 0 nil 0 t)))
            (if (fx>= tag 0)
@@ -267,50 +249,35 @@
                  (t (strbuf-to-str (emit-mask-fields! sb0 es 1 0 (fx- (fxshl 1 cnt) 1))))))
              (let* ((g (group-errors es (map))) ((sb1 !strbuf) (push-map-fields! (push-err-head! (strbuf-new 128)) (map-keys g) g t)))
                (strbuf-to-str (cap-push-u16! sb1 32125))))))))
-  ;; Render the original validation messages for callers without secret inputs.
+  ;; Render validation messages (raw or secret-field redacted with zero-alloc fast reject when no error hits a secret).
   (def (cs-errors->json a) ((cs (core/Changeset a))) -> str (errors-json (core/changeset-errors cs)))
-  ;; Normalize one ASCII byte for secret-name matching (A..Z -> a..z, '-' -> '_').
   (def- norm-ch ((b i64)) -> i64 (cond ((and (fx>= b 65) (fx<= b 90)) (fx+ b 32)) ((fx= b 45) 95) (t b)))
-  ;; Normalize a field name for secret matching (ASCII lowercase, mapping '-' to '_').
   (def- norm-secret-key ((s str) (i i64) (n i64) (sb !strbuf)) -> str
     (if (fx>= i n) (strbuf-to-str sb) (norm-secret-key s (fx+ i 1) n (strbuf-push-byte! sb (norm-ch (byte s i))))))
-  ;; Zero-alloc normalized equality of raw field name f against raw secret name s0 (same length n; equal-byte fast path).
   (def- secret-eq-at? ((f str) (s0 str) (i i64) (n i64)) -> bool
-    (if (fx>= i n) t
-      (let ((a (byte f i)) (b (byte s0 i)))
-        (if (or (fx= a b) (fx= (norm-ch a) (norm-ch b))) (secret-eq-at? f s0 (fx+ i 1) n) nil))))
-  ;; True iff raw field name f matches raw secret s0 (length n0) after normalization, with strictly zero allocation.
+    (if (fx>= i n) t (let ((a (byte f i)) (b (byte s0 i))) (if (or (fx= a b) (fx= (norm-ch a) (norm-ch b))) (secret-eq-at? f s0 (fx+ i 1) n) nil))))
   (def- secret-eq? ((f str) (s0 str) (n0 i64)) -> bool (or (eq f s0) (and (fx= (len f) n0) (secret-eq-at? f s0 0 n0))))
-  ;; Build a normalized secret-name set once in O(S) so redaction checks run in O(1) per error.
   (def- norm-secret-set ((secrets (list str)) (acc (map str bool))) -> (map str bool)
-    (if (null secrets) acc
-      (let ((s (car secrets))) (norm-secret-set (cdr secrets) (put acc (norm-secret-key s 0 (len s) (strbuf-new (len s))) t)))))
-  ;; Replace both names and messages for secret fields matching sset.
+    (if (null secrets) acc (let ((s (car secrets))) (norm-secret-set (cdr secrets) (put acc (norm-secret-key s 0 (len s) (strbuf-new (len s))) t)))))
   (def- redact-errors ((es (list core/FieldErr)) (sset (map str bool)) (acc (list core/FieldErr))) -> (list core/FieldErr)
     (if (null es) (reverse acc)
       (let* ((e (car es)) (f (core/fielderr-field e)) (fk (norm-secret-key f 0 (len f) (strbuf-new (len f)))))
         (redact-errors (cdr es) sset (cons (if (has sset fk) (core/make-fielderr "_redacted" "invalid" "is invalid") e) acc)))))
-  ;; True iff any error in es matches secret name s0 (strictly zero allocation).
   (def- has-secret-err? ((es (list core/FieldErr)) (s0 str) (n0 i64)) -> bool
     (cond ((null es) nil) ((secret-eq? (core/fielderr-field (car es)) s0 n0) t) (t (has-secret-err? (cdr es) s0 n0))))
-  ;; True iff field f (length fl) matches any secret in ss (or ss has > rem secrets, forcing set fallback).
   (def- field-in-secrets? ((f str) (fl i64) (ss (list str)) (rem i64)) -> bool
     (cond ((null ss) nil) ((fx<= rem 0) t)
           ((let ((s0 (car ss))) (or (eq f s0) (and (fx= fl (len s0)) (secret-eq-at? f s0 0 fl)))) t)
           (t (field-in-secrets? f fl (cdr ss) (fx- rem 1)))))
-  ;; True iff any error in es matches any secret in ss (walks es once in outer loop, skipping repeated consecutive fields).
   (def- has-any-secret-err? ((es (list core/FieldErr)) (ss (list str)) (prev (? str))) -> bool
     (if (null es) nil
       (let ((f (core/fielderr-field (car es))))
-        (cond ((eq f prev) (has-any-secret-err? (cdr es) ss prev))
-              ((field-in-secrets? f (len f) ss 8) t)
+        (cond ((eq f prev) (has-any-secret-err? (cdr es) ss prev)) ((field-in-secrets? f (len f) ss 8) t)
               (t (has-any-secret-err? (cdr es) ss f))))))
-  ;; Rewrite matching errors for a single secret name s0 (called only when has-secret-err? holds).
   (def- redact-one ((es (list core/FieldErr)) (s0 str) (n0 i64) (acc (list core/FieldErr))) -> (list core/FieldErr)
     (if (null es) (reverse acc)
       (let ((e (car es)))
         (redact-one (cdr es) s0 n0 (cons (if (secret-eq? (core/fielderr-field e) s0 n0) (core/make-fielderr "_redacted" "invalid" "is invalid") e) acc)))))
-  ;; Render validation failures without revealing secret field names or their rejected values.
   (def (cs-errors->json-redacted a) ((cs (core/Changeset a)) (secret-names (list str))) -> str
     (let ((es (core/changeset-errors cs)))
       (cond
