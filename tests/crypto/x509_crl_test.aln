@@ -282,6 +282,73 @@
        ((r/Err e) e)
        ((r/Ok st) (match st ((crl/CrlGood) "good") ((crl/CrlRevoked _) "revoked")))))))
 
+;; OpenSSL-made P-256 fixtures: a test CA, a leaf that its CRL revokes for keyCompromise, a leaf it does not, and the CRL, whose
+;; issuingDistributionPoint (onlyContainsUserCerts) is not marked critical.
+(def- idpnc-ca-pem () -> str
+  (cat
+    "-----BEGIN CERTIFICATE-----\n"
+    "MIIBZzCCAQ6gAwIBAgIUKcdBa2xuakIhlhgj7+aKYkkH02UwCgYIKoZIzj0EAwIw\n"
+    "EjEQMA4GA1UEAwwHVGVzdCBDQTAeFw0yNTAxMDEwMDAwMDBaFw0zNTAxMDEwMDAw\n"
+    "MDBaMBIxEDAOBgNVBAMMB1Rlc3QgQ0EwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNC\n"
+    "AAS/39hWx/QYJ4mXfcWkrLqb49YISnBzks0uYeWp2Q/JbQ0jQymZOXPKIUDym3XD\n"
+    "UTrqkLN54GaaKAj68s7+JILFo0IwQDAPBgNVHRMBAf8EBTADAQH/MA4GA1UdDwEB\n"
+    "/wQEAwIBBjAdBgNVHQ4EFgQUGHRz/7YzUJBEWXRjUhi4Pi6WGhYwCgYIKoZIzj0E\n"
+    "AwIDRwAwRAIgQZtutGbhk9YNdRGLbjJbRKb0iZN2H0UROOmcNkdRX74CIB5kFWCM\n"
+    "QmSikIqMAd3LO2tVDjROfjqpMpMA4Bc4veKV\n"
+    "-----END CERTIFICATE-----\n"))
+(def- idpnc-revoked-pem () -> str
+  (cat
+    "-----BEGIN CERTIFICATE-----\n"
+    "MIIBWjCCAQGgAwIBAgICEAAwCgYIKoZIzj0EAwIwEjEQMA4GA1UEAwwHVGVzdCBD\n"
+    "QTAeFw0yNjEyMjYxOTExMTZaFw0yNzA0MDUxOTExMTZaMBcxFTATBgNVBAMMDGxl\n"
+    "YWYuZXhhbXBsZTBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABBTArJmnhX17Vut1\n"
+    "fkAxdSgFmhR9eysDUdyKMvtS+1HUNqe6gF2gnb72RKBWacu/R169++hzDb7Jw/36\n"
+    "CXOr4EGjQjBAMB0GA1UdDgQWBBRRraJ5ET1dP0+kT6aKJcbGb5jzPTAfBgNVHSME\n"
+    "GDAWgBQYdHP/tjNQkERZdGNSGLg+LpYaFjAKBggqhkjOPQQDAgNHADBEAiBqWtZA\n"
+    "/T71WL3pQlOCmshAtC/uM7+NLS3IxbsvpXl5jgIgZDEd4aHWGNWBuUwhx2onhdPJ\n"
+    "LehIZFBFMmmLH9nlUzI=\n"
+    "-----END CERTIFICATE-----\n"))
+(def- idpnc-good-pem () -> str
+  (cat
+    "-----BEGIN CERTIFICATE-----\n"
+    "MIIB2jCCAYGgAwIBAgIUPnnUDV0DD5DgXpd6A+L8bVuk+8UwCgYIKoZIzj0EAwIw\n"
+    "EjEQMA4GA1UEAwwHVGVzdCBDQTAeFw0yNTAxMDEwMDAwMDBaFw0zNTAxMDEwMDAw\n"
+    "MDBaMBcxFTATBgNVBAMMDGxlYWYuZXhhbXBsZTBZMBMGByqGSM49AgEGCCqGSM49\n"
+    "AwEHA0IABBTArJmnhX17Vut1fkAxdSgFmhR9eysDUdyKMvtS+1HUNqe6gF2gnb72\n"
+    "RKBWacu/R169++hzDb7Jw/36CXOr4EGjga8wgawwFwYDVR0RBBAwDoIMbGVhZi5l\n"
+    "eGFtcGxlMA4GA1UdDwEB/wQEAwIHgDATBgNVHSUEDDAKBggrBgEFBQcDATBNBgNV\n"
+    "HSMERjBEgBQYdHP/tjNQkERZdGNSGLg+LpYaFqEWpBQwEjEQMA4GA1UEAwwHVGVz\n"
+    "dCBDQYIUKcdBa2xuakIhlhgj7+aKYkkH02UwHQYDVR0OBBYEFFGtonkRPV0/T6RP\n"
+    "poolxsZvmPM9MAoGCCqGSM49BAMCA0cAMEQCIH30dpDbDTrO/btCXYtq2Sref3QM\n"
+    "sesUgj214uoLCAJ3AiBJNovuKICTGmqr/20CPTRqD3zREmkU2A5v4yxgmWy1Bw==\n"
+    "-----END CERTIFICATE-----\n"))
+(def- idpnc-crl-pem () -> str
+  (cat
+    "-----BEGIN X509 CRL-----\n"
+    "MIIBGTCBwQIBATAKBggqhkjOPQQDAjASMRAwDgYDVQQDDAdUZXN0IENBFw0yNjEy\n"
+    "MjYxOTExMTZaFw0yNzEyMjYxOTExMTZaMGAwIQICEAAXDTI2MTIyNjE5MTExNlow\n"
+    "DDAKBgNVHRUEAwoBATA7AgIQARcNMjYxMjI2MTkxMTE2WjAmMAoGA1UdFQQDCgEB\n"
+    "MBgGA1UdGAQRGA8yMDI2MDEwMTAwMDAwMFqgHDAaMAwGA1UdHAQFMAOBAf8wCgYD\n"
+    "VR0UBAMCAQQwCgYIKoZIzj0EAwIDRwAwRAIgd0Sg0QB+N7ZtsbJTKqwLHybP71Fz\n"
+    "vjYHkSQ1T1M0WkUCIB6pk6YKGFrFNClPfpFCBnsAfplEOjsyCMKUDaZCHG+i\n"
+    "-----END X509 CRL-----\n"))
+
+;; Check the OpenSSL-made CRL with a non-critical issuingDistributionPoint: the revoked entry must be found and scope enforced.
+(def- run-noncritical-idp-fixture ((n0 i64)) -> i64 !io
+  (let* ((ca (must (x509/x509-parse-pem (idpnc-ca-pem))))
+         (c (must (crl/x509-crl-parse-pem (idpnc-crl-pem))))
+         (status (lambda ((cert xext/X509Cert)) -> str
+                   (match (crl/x509-crl-check-cert c cert ca (crl/x509-crl-verify-opts 1800000000))
+                     ((r/Err e) e)
+                     ((r/Ok st) (match st ((crl/CrlGood) "good") ((crl/CrlRevoked e) (cat "revoked " (str (crl/crlentry-reason e)))))))))
+         (n (chk (equal (funcall status (must (x509/x509-parse-pem (idpnc-revoked-pem)))) "revoked 1")
+                 "OpenSSL CRL with non-critical IDP: revoked cert reported" n0))
+         (n (chk (equal (funcall status (must (x509/x509-parse-pem (idpnc-good-pem)))) "good")
+                 "OpenSSL CRL with non-critical IDP: other cert good" n))
+         (n (chk (equal (funcall status ca) "x509_crl: CRL IDP onlyContainsUserCerts cannot check a CA certificate")
+                 "OpenSSL CRL with non-critical IDP: CA cert out of scope" n)))
+    n))
+
 ;; RFC 5280 lets a CA sign CRLs with a separate certificate under its own name that asserts only cRLSign and has no cA. Such a
 ;; signer must keep working for CRLs, as in OpenSSL, although as a pinned root it cannot issue certificates.
 (def- run-dedicated-crl-signer-tests ((pki TestPki) (n0 i64)) -> i64 !io
@@ -372,6 +439,7 @@
          (n (chk (r/ok-p (parse-ext-crl pki (mk-idp t (hx "8303078080"))))
                  "wave5 M1: canonical 2-byte 9-bit IDP onlySomeReasons 07 80 80 accepted" n))
          (n (run-noncritical-idp-tests pki mk-idp n))
+         (n (run-noncritical-idp-fixture n))
          (n (run-dedicated-crl-signer-tests pki n))
          (n (chk (err-has? (parse-ext-crl pki (mk-idp t "")) "empty issuingDistributionPoint")
                  "wave5 M3: empty issuingDistributionPoint SEQUENCE rejected" n))
