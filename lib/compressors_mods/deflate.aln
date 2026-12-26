@@ -187,10 +187,10 @@
   (def- hb-maxlen ((c &i32-vec) (l i64)) -> i64
     (cond ((fx<= l 0) 0) ((fx> (i32-vec-ref c l) 0) l) (t (hb-maxlen c (fx- l 1)))))
 
-  ;; First canonical code per bit length 1..15 into nc[1..15].
+  ;; First canonical code per bit length l..15 (l >= 2) into nc[l..15], given the first code at l - 1.
   (def- hc-next ((c &i32-vec) (nc !i32-vec) (l i64) (code i64)) -> !i32-vec
     (if (fx> l 15) nc
-      (let ((cd (fxshl (fx+ code (if (fx= l 1) 0 (i32-vec-ref c (fx- l 1)))) 1)))
+      (let ((cd (fxshl (fx+ code (i32-vec-ref c (fx- l 1))) 1)))
         (hc-next c (i32-vec-set nc l cd) (fx+ l 1) cd))))
 
   ;; Fills u8-vec u32 word slots k, k+step, ... < lim with e.
@@ -250,25 +250,22 @@
                 (r5-fill-hi! kind lens off (fx+ i 1) n base lim maxp n1
                              (fill-u32! tab (fx+ so (fxshr rev maxp)) (fxshl 1 (fx- l maxp)) (fx+ so (fxshl 1 sb)) e)))))))))
 
-  ;; Periodic dt subtable size (64, 128, or 256 entries) from distance code-length histogram cd.
-  (def- r5-dt-sz ((cd &i32-vec)) -> i64 (let ((md (hb-maxlen cd 8))) (cond ((fx<= md 6) 64) ((fx= md 7) 128) (t 256))))
-
   ;; Builds R5 decode table: tab[0..12288) litlen primary+secondary, tab[12288..16384) 10-bit dist primary,
   ;; and tab[16384..24576) used first as 2-lit pack scratch when do-p2, then for O(1) 11..15-bit dist secondary tables.
   (def- r5-build-tab! ((lens &u8-vec) (nlen i64) (ndist i64) (cl &i32-vec) (cd &i32-vec) (cl-left i64) (cd-left i64) (do-p2 bool) (tab !u8-vec) (emp u8-vec)) -> !u8-vec
     (let* ((mx-l (hb-maxlen cl 15)) (mx-d (hb-maxlen cd 15)) (has-long-l (fx> mx-l 11)) (has-hi-l (fx> mx-l 8))
-           (has-long-d (fx> mx-d 10)) (has-hi-d (fx> mx-d 8)) (dsz (r5-dt-sz cd))
+           (has-long-d (fx> mx-d 10)) (has-hi-d (fx> mx-d 8)) (dsz (fxshl 1 (imax 6 (if (fx<= mx-d 8) mx-d (hb-maxlen cd 8)))))
            ((u0 !u8-vec) (if (not (fx= cl-left 0)) (fill-u32! tab 0 1 256 268435456) tab))
-           ((u1 !u8-vec) (r5-fill-lo! 0 lens 0 0 nlen 0 256 (hc-next cl (i32-vec-make 16 0) 1 0) u0))
+           ((u1 !u8-vec) (r5-fill-lo! 0 lens 0 0 nlen 0 256 (hc-next cl (i32-vec-make 16 0) 2 0) u0))
            ((u2 !u8-vec) (dup-u8! u1 0 1024 8192))
-           ((u3 !u8-vec) (if has-hi-l (let* (((nxl !i32-vec) (hc-next cl (i32-vec-make 16 0) 1 0))
+           ((u3 !u8-vec) (if has-hi-l (let* (((nxl !i32-vec) (hc-next cl (i32-vec-make 16 0) 2 0))
                                              ((u2b !u8-vec) (if has-long-l (r5-sec-links! cl nxl 11 0 2048 u2) u2)))
                                         (r5-fill-hi! 0 lens 0 0 nlen 0 2048 11 nxl u2b)) u2))
            ((u3b !u8-vec) (if do-p2 (let (((up !u8-vec) (u8-vec-copy u3 16384 u3 0 8192))) (u8-vec-png-unfilter-row 12 3 up 0 up 4096 emp 0 2048)) u3))
            ((u4 !u8-vec) (if (or (not (fx= cd-left 0)) has-long-d (fx= mx-d 0)) (u8-vec-fill u3b 12288 (fxshl dsz 2) 0) u3b))
-           ((u5 !u8-vec) (r5-fill-lo! 1 lens nlen 0 ndist 3072 (fx+ 3072 dsz) (hc-next cd (i32-vec-make 16 0) 1 0) u4))
+           ((u5 !u8-vec) (r5-fill-lo! 1 lens nlen 0 ndist 3072 (fx+ 3072 dsz) (hc-next cd (i32-vec-make 16 0) 2 0) u4))
            ((u6 !u8-vec) (dup-u8! u5 12288 (fxshl dsz 2) 4096)))
-      (if has-hi-d (let* (((nxd !i32-vec) (hc-next cd (i32-vec-make 16 0) 1 0)) ((u6b !u8-vec) (if has-long-d (r5-sec-links! cd nxd 10 3072 4096 u6) u6)))
+      (if has-hi-d (let* (((nxd !i32-vec) (hc-next cd (i32-vec-make 16 0) 2 0)) ((u6b !u8-vec) (if has-long-d (r5-sec-links! cd nxd 10 3072 4096 u6) u6)))
                      (r5-fill-hi! 1 lens nlen 0 ndist 3072 4096 10 nxd u6b)) u6)))
 
   ;; Builds a compact dynamic R5 decode table sized to actual code lengths (no 2-lit packing) for small dynamic blocks.
@@ -280,15 +277,15 @@
            (has-sec-d (fx> mx-d dt-bits)) (need-b (fxshl (fx+ dt-base (fx+ dt-sz (if has-sec-d 512 0))) 2))
            ((t0 !u8-vec) (if (fx>= (u8-vec-len tab) need-b) tab (u8-vec-make need-b 0)))
            ((u0 !u8-vec) (if (not (fx= cl-left 0)) (fill-u32! t0 0 1 lt-lo 268435456) t0))
-           ((u1 !u8-vec) (r5-fill-lo! 0 lens 0 0 nlen 0 lt-lo (hc-next cl (i32-vec-make 16 0) 1 0) u0))
+           ((u1 !u8-vec) (r5-fill-lo! 0 lens 0 0 nlen 0 lt-lo (hc-next cl (i32-vec-make 16 0) 2 0) u0))
            ((u2 !u8-vec) (if (fx> lt-sz 256) (dup-u8! u1 0 1024 (fxshl lt-sz 2)) u1))
-           ((u3 !u8-vec) (if (fx>= mx-l 9) (let* (((nxl !i32-vec) (hc-next cl (i32-vec-make 16 0) 1 0))
+           ((u3 !u8-vec) (if (fx>= mx-l 9) (let* (((nxl !i32-vec) (hc-next cl (i32-vec-make 16 0) 2 0))
                                                   ((u2b !u8-vec) (if has-sec-l (r5-sec-links! cl nxl lt-bits 0 lt-sz u2) u2)))
                                              (r5-fill-hi! 0 lens 0 0 nlen 0 lt-sz lt-bits nxl u2b)) u2))
            ((u4 !u8-vec) (if (or (not (fx= cd-left 0)) has-sec-d (fx= mx-d 0)) (u8-vec-fill u3 (fxshl dt-base 2) (fxshl dt-lo 2) 0) u3))
-           ((u5 !u8-vec) (r5-fill-lo! 1 lens nlen 0 ndist dt-base (fx+ dt-base dt-lo) (hc-next cd (i32-vec-make 16 0) 1 0) u4))
+           ((u5 !u8-vec) (r5-fill-lo! 1 lens nlen 0 ndist dt-base (fx+ dt-base dt-lo) (hc-next cd (i32-vec-make 16 0) 2 0) u4))
            ((u6 !u8-vec) (if (fx> dt-sz 256) (dup-u8! u5 (fxshl dt-base 2) 1024 (fxshl dt-sz 2)) u5)))
-      (if (fx>= mx-d 9) (let* (((nxd !i32-vec) (hc-next cd (i32-vec-make 16 0) 1 0))
+      (if (fx>= mx-d 9) (let* (((nxd !i32-vec) (hc-next cd (i32-vec-make 16 0) 2 0))
                                ((u6b !u8-vec) (if has-sec-d (r5-sec-links! cd nxd dt-bits dt-base (fx+ dt-base dt-sz) u6) u6)))
                           (r5-fill-hi! 1 lens nlen 0 ndist dt-base (fx+ dt-base dt-sz) dt-bits nxd u6b)) u6)))
 
@@ -299,14 +296,10 @@
            (dt-bits (cond ((fx= mx-d 0) 1) ((fx<= mx-d 8) mx-d) ((fx<= mx-d 13) 8) (t 10))))
       (fxor lt-bits (fxor (fxshl dt-bits 4) (fxor (fxshl dt-base 8) (fxor (fxshl cinfo 20) (if (fx> mx-d 0) 8388608 0)))))))
 
-  ;; Fills fixed Huffman code lengths (RFC 1951 3.2.6) into lens[0..320).
-  (def- fill-fixed-lens! ((v !u8-vec) (i i64)) -> !u8-vec
-    (cond ((fx>= i 320) v) ((fx>= i 288) (fill-fixed-lens! (u8-vec-set v i 5) (fx+ i 1)))
-          (t (fill-fixed-lens! (u8-vec-set v i (cond ((fx< i 144) 8) ((fx< i 256) 9) ((fx< i 280) 7) (t 8))) (fx+ i 1)))))
-
   ;; Builds immutable 16 KiB fixed R5 decode table (fixed literals are 8-9 bits, so no 2-lit pair fits in 11 bits).
+  ;; The RFC 1951 3.2.6 lengths are 8 everywhere except 144..255 = 9, 256..279 = 7 and the 288..319 distances = 5.
   (def- build-fixed-r5 () -> u8-vec
-    (let* ((lens (fill-fixed-lens! (u8-vec-make 320 0) 0))
+    (let* ((lens (u8-vec-fill (u8-vec-fill (u8-vec-fill (u8-vec-make 320 8) 144 112 9) 256 24 7) 288 32 5))
            ((cl !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-make 16 0) 7 24) 8 152) 9 112))
            ((cd !i32-vec) (i32-vec-set (i32-vec-make 16 0) 5 32)))
       (r5-build-tab! lens 288 32 cl cd 0 0 nil (u8-vec-make 16384 0) (u8-vec-make 0 0))))
@@ -879,7 +872,8 @@
         (inf-huff-run src end pos bb bc out olen lim t1 lens ndf))))
 
   ;; Self-tail-recursive DEFLATE block loop over !u8-vec, reusing one dynamic tab, one fused i32 tab, and header scratch.
-  ;; Carries the last non-empty block's size past empty blocks, and cinfo-fl bit 3 (hw-off) is only ever set, never cleared.
+  ;; The fused tab grows only after a dynamic header validates; the loop carries the last non-empty block's size past
+  ;; empty blocks, and cinfo-fl bit 3 (hw-off) is only ever set, never cleared.
   (def- inf-blocks ((src str) (end i64) (pos i64) (bb i64) (bc i64) (out !u8-vec) (olen i64)
                     (lim i64) (cinfo-fl i64) (cx DeflateCtx) (tab !u8-vec) (ftab !i32-vec) (emp u8-vec) (prev-bout i64)
                     (hlens !u8-vec) (hcl !i32-vec) (hcd !i32-vec)) -> !u8-vec
@@ -914,8 +908,7 @@
                        (cond ((fx< ws 0) (put-err! o1 2)) ((fx= ws 1) (put-final! o1 (fx- pn (fxshr cn 3)) ol1))
                              (t (inf-blocks src end pn bn cn o1 ol1 lim cf1 cx1 tab ftab emp pb1 hlens hcl hcd)))))))))
             ((fx= ty 2)
-             (let* ((need-ft (if (and (fx= cinfo 7) (not (dyn-small? fin (fx- end p1) prev-bout))) 8192 136))
-                    ((ft0 !i32-vec) (if (fx< (i32-vec-len ftab) need-ft) (i32-vec-make need-ft 0) ftab))
+             (let* (((ft0 !i32-vec) (if (fx< (i32-vec-len ftab) 136) (i32-vec-make 136 0) ftab))
                     ((ft0b !i32-vec) (cl-pack! src end p1 b2 c2 -1 0 0 0 0 ft0)) (cst (i32-vec-ref ft0b 128)))
                (if (fx< cst 0) (put-err! out (fx- 0 cst))
                  (let* ((nd (i32-vec-ref ft0b 129)) (nlen (fxand nd 1023)) (ndist (fxshr nd 10))
