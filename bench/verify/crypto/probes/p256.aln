@@ -3,15 +3,18 @@
 ;;; Every claim is in P256ExtractedProof.lean.
 
 (module probes.p256
+  (import str :as s)
   (import probes.core :only (Probe make-Probe))
-  (export probes-p256-field)
+  (export probes-p256-field probes-p256-helpers)
 
-  ;; Lean `let` prefix with no proof-module names: limbs below m and the radix-2^52 value.
+  ;; Lean `let` prefix with no proof-module names: limbs below m and the radix-2^52 value, then P or N where used.
   (def- let-pfx () -> str
     (cat "let lim := fun (m : Int) (x : Xalmv1) => (0 <= x.v0 /\\ x.v0 < m) /\\ (0 <= x.v1 /\\ x.v1 < m) /\\ "
          "(0 <= x.v2 /\\ x.v2 < m) /\\ (0 <= x.v3 /\\ x.v3 < m) /\\ (0 <= x.v4 /\\ x.v4 < m); "
          "let val := fun x : Xalmv1 => x.v0 + 2 ^ 52 * x.v1 + 2 ^ 104 * x.v2 + 2 ^ 156 * x.v3 + 2 ^ 208 * x.v4; "))
   (def- let-p () -> str (cat (let-pfx) "let p := 2 ^ 256 - 2 ^ 224 + 2 ^ 192 + 2 ^ 96 - 1; "))
+  (def- let-n () -> str
+    (cat (let-pfx) "let n := 115792089210356248762697446949407573529996955224135760342422259061068512044369; "))
 
   ;; Lean limbs of a value n < 2^52.
   (def- small ((n str)) -> str (cat "(Xalmv1.mk " n " 0 0 0 0)"))
@@ -66,4 +69,156 @@
 
   ;; The field wrappers and the two Montgomery conversions.
   (def probes-p256-field () -> (list Probe)
-    (append (probes-canonical) (probes-convert))))
+    (append (probes-canonical) (probes-convert)))
+
+  ;; A Lean five-limb literal, and the ten or five limb arguments of a call on a (and b).
+  (def- pt ((limbs str)) -> str (cat "(Xalmv1.mk " limbs ")"))
+  (def- args-a () -> str " a.v0 a.v1 a.v2 a.v3 a.v4")
+  (def- args-ab () -> str " a.v0 a.v1 a.v2 a.v3 a.v4 b.v0 b.v1 b.v2 b.v3 b.v4")
+
+  ;; The loose zero P, the top limb alone, and N - 1 and N - 37, whose product reduces to a value in [N, 2 N).
+  (def- limbs-p () -> str (pt "4503599627370495 17592186044415 0 68719476736 281474976645120"))
+  (def- limbs-top () -> str (pt "0 0 0 0 1"))
+  (def- limbs-n-less ((low str)) -> str
+    (pt (cat low " 3054930678533947 4503599622973178 68719476735 281474976645120")))
+
+  ;; Exported and internal Montgomery products: a swapped limb, a missing subtraction of N, and two missing reductions
+  ;; modulo P that return the loose zero P.
+  (def- probes-product () -> (list Probe)
+    (let ((p (limbs-p)) (one (pt "1 0 0 0 0")) (top (limbs-top))
+          (n1 (limbs-n-less "2756213597218128")) (n37 (limbs-n-less "2756213597218092")))
+      (list
+        (make-Probe "p256-scalar-mul-n" "P256Extracted" "crypto_p256"
+          "(sn-mul a0 a1 a2 a3 a4 b0 b1 b2 b3 b4))" "(sn-mul a0 a1 a2 a3 a4 b0 b1 b2 b3 a4))"
+          "scalar_mul_canonical" ""
+          (cat (let-n) "let a := " one "; let b := " top "; lim (2 ^ 52) a -> lim (2 ^ 52) b -> val a < 2 ^ 256 -> "
+               "val b < 2 ^ 256 -> (val (p256_scalar_mul_n_typed" (args-ab) ") * (2 ^ 130) ^ 2) % n = (val a * val b) % n")
+          (cat "intro _ _ _ _ _ ha hb hav hbv; exact (scalar_mul_canonical " one " " top " ha hb hav hbv).2.2.2"))
+        (make-Probe "p256-scalar-mul-n__sn-mul" "P256Extracted" "crypto_p256"
+          "nil n sn-sub-n-if-ge)" "nil n values)"
+          "sn_mul_montgomery" ""
+          (cat (let-n) "let a := " n1 "; let b := " n37 "; lim (2 ^ 53) a -> lim (2 ^ 53) b -> "
+               "val a * val b < (2 ^ 130) ^ 2 * n -> val (sn_mul_typed" (args-ab) ") < n")
+          (cat "intro _ _ _ _ _ ha hb hab; exact (sn_mul_montgomery " n1 " " n37 " ha hb hab).2.2.1"))
+        (make-Probe "p256-fe-mul" "P256Extracted" "crypto_p256"
+          "(fe-mul a0 a1 a2 a3 a4 b0 b1 b2 b3 b4)\n      (fe-canon c0 c1 c2 c3 c4))"
+          "(fe-mul a0 a1 a2 a3 a4 b0 b1 b2 b3 b4)\n      (values c0 c1 c2 c3 c4))"
+          "field_mul_canonical" ""
+          (cat (let-p) "let a := " p "; let b := " one "; lim (2 ^ 53) a -> lim (2 ^ 53) b -> val a < 4 * p -> "
+               "val b < 4 * p -> val (p256_fe_mul_typed" (args-ab) ") < p")
+          (cat "intro _ _ _ _ _ ha hb hav hbv; exact (field_mul_canonical " p " " one " ha hb hav hbv).2.2.1"))
+        (make-Probe "p256-fe-sqr" "P256Extracted" "crypto_p256"
+          "(fe-sqr a0 a1 a2 a3 a4)\n      (fe-canon c0 c1 c2 c3 c4))"
+          "(fe-sqr a0 a1 a2 a3 a4)\n      (values c0 c1 c2 c3 c4))"
+          "field_sqr_canonical" ""
+          (cat (let-p) "let a := " p "; lim (2 ^ 53) a -> val a < 4 * p -> val (p256_fe_sqr_typed" (args-a) ") < p")
+          (cat "intro _ _ _ _ ha hav; exact (field_sqr_canonical " p " ha hav).2.2.1")))))
+
+  ;; Limb helpers: a zero test that ignores the top limb, a range check that accepts P, a negation that drops the last
+  ;; borrow, and two sums or multiples with a wrong top limb.
+  (def- probes-limb () -> (list Probe)
+    (let ((p (limbs-p)) (top (limbs-top)) (zero (pt "0 0 0 0 0")) (borrow (pt "0 0 0 68719476736 0")))
+      (list
+        (make-Probe "ct-zero-mask" "P256Extracted" "crypto_p256"
+          "(fxor a2 (fxor a3 a4))" "(fxor a2 (fxor a3 a3))"
+          "ct_zero_mask_spec" ""
+          (cat (let-pfx) "let a := " top "; lim (2 ^ 52) a -> "
+               "ct_zero_mask_typed" (args-a) " = if val a = 0 then -1 else 0")
+          (cat "intro _ _ _ ha; exact ct_zero_mask_spec " top " ha"))
+        (make-Probe "fe-lt-p" "P256Extracted" "crypto_p256"
+          "(limbs-lt-bit a0 a1 a2 a3 a4 4503599627370495 17592186044415"
+          "(limbs-lt-bit a0 a1 a2 a3 a4 4503599627370495 17592186044416"
+          "fe_lt_p_spec" ""
+          (cat (let-p) "let a := " p "; lim (2 ^ 52) a -> fe_lt_p_typed" (args-a) " = if val a < p then 1 else 0")
+          (cat "intro _ _ _ _ ha; exact fe_lt_p_spec " p " ha"))
+        (make-Probe "sn-neg" "P256Extracted" "crypto_p256"
+          "(r4 (fx- (fx- 281474976645120 a4) b3)))" "(r4 (fx- 281474976645120 a4)))"
+          "sn_neg_spec" ""
+          (cat (let-n) "let a := " borrow "; lim (2 ^ 52) a -> val a <= n -> val (sn_neg_typed" (args-a) ") = n - val a")
+          (cat "intro _ _ _ _ ha hav; exact (sn_neg_spec " borrow " ha hav).2"))
+        (make-Probe "fe-addl" "P256Extracted" "crypto_p256"
+          "(values (fx+ a0 b0) (fx+ a1 b1) (fx+ a2 b2) (fx+ a3 b3) (fx+ a4 b4))"
+          "(values (fx+ a0 b0) (fx+ a1 b1) (fx+ a2 b2) (fx+ a3 b3) (fx+ a4 b3))"
+          "fe_addl_spec" ""
+          (cat (let-p) "let a := " zero "; let b := " top "; lim (2 ^ 52) a -> lim (2 ^ 52) b -> val a < 2 * p -> "
+               "val b < 2 * p -> val (fe_addl_typed" (args-ab) ") = val a + val b")
+          (cat "intro _ _ _ _ _ ha hb hav hbv; exact (fe_addl_spec " zero " " top " ha hb hav hbv).2.1"))
+        (make-Probe "fe-mulk" "P256Extracted" "crypto_p256"
+          "(fx* a3 k) (fx* a4 k))" "(fx* a3 k) (fx+ a4 k))"
+          "fe_mulk_spec" ""
+          (cat (let-p) "let a := " top "; lim (2 ^ 52) a -> val a < 2 * p -> "
+               "val (fe_mulk_typed" (args-a) " 2) % p = (val a * 2) % p")
+          (cat "intro _ _ _ _ ha hav; exact (fe_mulk_spec " top " 2 ha hav (by decide)).2.2.2")))))
+
+  ;; Lean limb lists of the Montgomery forms of 2, 4 and -1, and the boxed limb arguments of a call on x.
+  (def- two () -> str "32 3940649673949184 4503599627370495 4501400604114943 2097151")
+  (def- four () -> str "64 3377699720527872 4503599627370495 4499201580859391 4194303")
+  (def- minus-one () -> str "4503599627370479 299067162755071 0 1168231104512 281474975596544")
+  (def- boxed ((x str)) -> str
+    (cat " (AVal.int " x ".v0) (AVal.int " x ".v1) (AVal.int " x ".v2) (AVal.int " x ".v3) (AVal.int " x ".v4)"))
+
+  ;; Clause of an exponent fault: with a the loose Montgomery form of x, the call does not return what the faulty chain
+  ;; returns. The premises are those of the claim, so that its use needs no evaluation of a. There is no `let`, because
+  ;; Lean would then unfold the whole chain while it compares the two forms of the statement.
+  (def- limb-ok ((a str) (i str)) -> str (cat "(0 <= " a ".v" i " /\\ " a ".v" i " < 2 ^ 52)"))
+  (def- chain-clause ((a str) (x str) (call str) (limbs str)) -> str
+    (let ((val (cat "(" a ".v0 + 2 ^ 52 * " a ".v1 + 2 ^ 104 * " a ".v2 + 2 ^ 156 * " a ".v3 + 2 ^ 208 * " a ".v4)"))
+          (p "(2 ^ 256 - 2 ^ 224 + 2 ^ 192 + 2 ^ 96 - 1)"))
+      (cat "((" (limb-ok a "0") " /\\ " (limb-ok a "1") " /\\ " (limb-ok a "2") " /\\ " (limb-ok a "3") " /\\ " (limb-ok a "4")
+           ") /\\ " val " < 2 * " p " /\\ " val " % " p " = ((2 ^ 130) ^ 2 * " x ") % " p ") -> "
+           "Not (" call " = AVal.rawStruct 0 \"__struct_xalmv1\" [AVal.int " (s/replace-all limbs " " ", AVal.int ") "])")))
+
+  ;; Bind of an exponent fault: `pat` takes the result r and its residue fact hv from the claim, and the faulty limbs
+  ;; hold another residue.
+  (def- chain-bind ((claim str) (pat str) (end str)) -> str
+    (cat "intro ha h; exact match " claim " with\n"
+         "    | " pat " => by\n"
+         "      replace h := hr.symm.trans h; injection h with _ _ h; injection h with h0 h; injection h with h1 h; injection h with h2 h\n"
+         "      injection h with h3 h; injection h with h4 h; injection h0 with h0; injection h1 with h1\n"
+         "      injection h2 with h2; injection h3 with h3; injection h4 with h4; unfold value at hv\n"
+         "      rw [h0, h1, h2, h3, h4] at hv; " end))
+
+  ;; Exponent chains on the input 2, and the square root of 4. The faults change a repeat count. The x30 fault makes the
+  ;; exponent even instead and is seen on -1, since 2 ^ (2 ^ 30 - 1) is far too large for Lean to evaluate.
+  ;; The kernel runs all 253 squarings of the clean fe-sqrt at about a quarter second each, whatever the input. The fault
+  ;; drops the last 94, which at least shortens the faulty run.
+  (def- probes-chain () -> (list Probe)
+    (let* ((p2 (pt (two))) (p4 (pt (four))) (pm (pt (minus-one))) (args (boxed p2)) (absurd "exact absurd hv (by decide)")
+           (one-power "Exists.intro r (And.intro hr (And.intro _ (And.intro _ hv)))"))
+      (list
+        (make-Probe "fe-sqrs" "P256Extracted" "crypto_p256"
+          "(fe-sqrs b0 b1 b2 b3 b4 (fx- count 1))" "(fe-sqrs b0 b1 b2 b3 b4 (fx- count 2))"
+          "fe_sqrs_spec" "elt_sqrs"
+          (chain-clause p2 "2" (cat "fe_sqrs 3" args " (AVal.int 2)") (four))
+          (chain-bind (cat "fe_sqrs_spec 3 2 (by decide) (by decide) " p2 " 2 ha") one-power absurd))
+        (make-Probe "fe-pow-x30" "P256Extracted" "crypto_p256"
+          "(fe-mul s30 x15)))" "(fe-mul s30 s30)))"
+          "fe_pow_x30_spec" "x30_elt"
+          (chain-clause pm "-1" (cat "fe_pow_x30 16" (boxed pm))
+            "15 4239716836704256 4503599627370495 4502568835219455 281474977693695")
+          (chain-bind (cat "fe_pow_x30_spec 16 (by decide) " pm " (-1) ha") one-power
+            (cat "rw [show (2 ^ 30 - 1 : Nat) = 2 * (2 ^ 29 - 1) + 1 by decide, Int.pow_succ, Int.pow_mul,\n"
+                 "        show (-1 : Int) ^ 2 = 1 by decide, Int.one_pow] at hv\n      " absurd)))
+        (make-Probe "fe-pow-x32" "P256Extracted" "crypto_p256"
+          "(s32 (fe-sqrs x 2))" "(s32 (fe-sqrs x 3))"
+          "fe_pow_x32_spec" "x32_elt"
+          (chain-clause p2 "2" (cat "fe_pow_x32 4" args args)
+            "32768 0 4503599627370368 2251799813685247 2147483647")
+          (chain-bind (cat "fe_pow_x32_spec 4 (by decide) " p2 " " p2 " 2 2 ha ha")
+            "Exists.intro r (And.intro hr (And.intro (And.intro _ (And.intro _ hv)) _))" absurd))
+        (make-Probe "fe-sqrt" "P256Extracted" "crypto_p256"
+          "(fe-sqrs t2 94)" "(fe-sqrs t2 0)"
+          "fe_sqrt_of_square" "sqrt_elt"
+          (chain-clause p4 "4" (cat "fe_sqrt 97" (boxed p4))
+            "1669275193398203 2843855457823934 3220485588989176 4406324848948887 107130985634829")
+          (chain-bind (cat "fe_sqrt_of_square 97 (by decide) " p4 " 4 2 ha (by decide)")
+            "Exists.intro r (Exists.intro s (And.intro hr (And.intro (And.intro _ (And.intro _ hv)) (And.intro _ hs))))"
+            (cat "rw [Int.mul_emod] at hv\n"
+                 "      cases hs with\n"
+                 "      | inl hs => rw [hs] at hv; exact absurd hv (by decide)\n"
+                 "      | inr hs => rw [hs] at hv; exact absurd hv (by decide)"))))))
+
+  ;; The exported and scalar products, the limb helpers and the square root chain, plus sn-mul, which is not a root but
+  ;; holds the whole product modulo N.
+  (def probes-p256-helpers () -> (list Probe)
+    (append (probes-product) (append (probes-limb) (probes-chain)))))
