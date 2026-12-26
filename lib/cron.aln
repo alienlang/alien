@@ -34,36 +34,16 @@
   (def- sched-with-fl ((r Sched) (v i64)) -> Sched (sched-with-a r (pa-with-fl (sched-a r) v)))
   ;; Allowed seconds (bits 0..59).
   (def- sched-sec ((r Sched)) -> i64 (pa-sec (sched-a r)))
-  ;; Updates field sec.
-  (def- sched-with-sec ((r Sched) (v i64)) -> Sched (sched-with-a r (pa-with-sec (sched-a r) v)))
   ;; Allowed minutes (bits 0..59).
   (def- sched-mn ((r Sched)) -> i64 (pa-mn (sched-a r)))
-  ;; Updates field mn.
-  (def- sched-with-mn ((r Sched) (v i64)) -> Sched (sched-with-a r (pa-with-mn (sched-a r) v)))
   ;; Allowed hours (bits 0..23).
   (def- sched-hr ((r Sched)) -> i64 (pa-hr (sched-a r)))
-  ;; Updates field hr.
-  (def- sched-with-hr ((r Sched) (v i64)) -> Sched (sched-with-a r (pa-with-hr (sched-a r) v)))
   ;; Allowed months (bits 1..12).
   (def- sched-mon ((r Sched)) -> i64 (pa-mon (sched-a r)))
-  ;; Updates field mon.
-  (def- sched-with-mon ((r Sched) (v i64)) -> Sched (sched-with-a r (pa-with-mon (sched-a r) v)))
   ;; Plain days of the month (bits 1..31).
   (def- sched-dom ((r Sched)) -> i64 (pa-dom (sched-a r)))
-  ;; Updates field dom.
-  (def- sched-with-dom ((r Sched) (v i64)) -> Sched (sched-with-a r (pa-with-dom (sched-a r) v)))
-  ;; Days counted from the month end: bit 32-k is the k-th last day.
-  (def- sched-rneg ((r Sched)) -> i64 (pb-rneg (sched-b r)))
-  ;; Quartz nW days (bits 1..31).
-  (def- sched-near ((r Sched)) -> i64 (pb-near (sched-b r)))
   ;; Plain weekdays (bits 0..6, Sunday 0).
   (def- sched-dow ((r Sched)) -> i64 (pb-dow (sched-b r)))
-  ;; Updates field dow.
-  (def- sched-with-dow ((r Sched) (v i64)) -> Sched (sched-with-b r (pb-with-dow (sched-b r) v)))
-  ;; Month-relative k-th weekdays (bit w*5+k-1).
-  (def- sched-dpos ((r Sched)) -> i64 (pb-dpos (sched-b r)))
-  ;; Month-relative k-th last weekdays (bit w*5+k-1).
-  (def- sched-dnth ((r Sched)) -> i64 (pb-dnth (sched-b r)))
   ;; RRULE frequency 0 YEARLY .. 6 SECONDLY, -1 for cron.
   (def- sched-freq ((r Sched)) -> i64 (pb-freq (sched-b r)))
   ;; RRULE INTERVAL.
@@ -82,26 +62,8 @@
   (def- sched-wkst ((r Sched)) -> i64 (pc-wkst (sched-c r)))
   ;; RRULE COUNT, 0 when absent.
   (def- sched-cnt ((r Sched)) -> i64 (pc-cnt (sched-c r)))
-  ;; Packed 10-bit slots 0..5.
-  (def- sched-s0 ((r Sched)) -> i64 (pd-s0 (sched-d r)))
-  ;; Updates field s0.
-  (def- sched-with-s0 ((r Sched) (v i64)) -> Sched (sched-with-d r (pd-with-s0 (sched-d r) v)))
-  ;; Packed 10-bit slots 6..11.
-  (def- sched-s1 ((r Sched)) -> i64 (pd-s1 (sched-d r)))
-  ;; Updates field s1.
-  (def- sched-with-s1 ((r Sched) (v i64)) -> Sched (sched-with-d r (pd-with-s1 (sched-d r) v)))
-  ;; Packed 10-bit slots 12..17.
-  (def- sched-s2 ((r Sched)) -> i64 (pd-s2 (sched-d r)))
-  ;; Updates field s2.
-  (def- sched-with-s2 ((r Sched) (v i64)) -> Sched (sched-with-d r (pd-with-s2 (sched-d r) v)))
-  ;; Packed 10-bit slots 18..23.
-  (def- sched-s3 ((r Sched)) -> i64 (pd-s3 (sched-d r)))
-  ;; Packed 10-bit slots 24..29.
-  (def- sched-s4 ((r Sched)) -> i64 (pd-s4 (sched-d r)))
   ;; Number of year-relative BYDAY slots.
   (def- sched-nyo ((r Sched)) -> i64 (pd-nyo (sched-d r)))
-  ;; Updates field nyo.
-  (def- sched-with-nyo ((r Sched) (v i64)) -> Sched (sched-with-d r (pd-with-nyo (sched-d r) v)))
   ;; Number of BYSETPOS slots (stored from slot 18).
   (def- sched-nsp ((r Sched)) -> i64 (pe-nsp (sched-e r)))
   ;; RRULE UNTIL, -1 when absent.
@@ -109,9 +71,9 @@
   ;; Builds a schedule from its 26 field values.
   (def- mk-sched ((fl i64) (sec i64) (mn i64) (hr i64) (mon i64) (dom i64) (rneg i64) (near i64) (dow i64) (dpos i64) (dnth i64) (freq i64) (ivl i64) (dts i64) (last i64) (anc i64) (wkst i64) (cnt i64) (s0 i64) (s1 i64) (s2 i64) (s3 i64) (s4 i64) (nyo i64) (nsp i64) (unt i64)) -> Sched
     (make-sched (make-pa fl sec mn hr mon dom) (make-pb rneg near dow dpos dnth freq) (make-pc ivl dts last anc wkst cnt) (make-pd s0 s1 s2 s3 s4 nyo) (make-pe nsp unt)))
-  ;; Inline fixnum range check for raw-i64 struct slots (rejects BigInts from vec-set forgeries without rt_b_ge/rt_b_le).
+  ;; Inline single-load fixnum range check for raw-i64 struct slots (0 duplicate loads, 0 cast, rejects BigInts from vec-set forgeries!).
   (defmacro raw-in? (x lo hi)
-    `(and (fixnump ,x) (let (((rn# i64) (cast ,x))) (and (fx>= rn# ,lo) (fx<= rn# ,hi)))))
+    `(let ((rn# ,x)) (and (fixnump rn#) (fx>= rn# ,lo) (fx<= rn# ,hi))))
   ;; Monomorphic zero-spill single-call validator for all five raw parts of a Sched (sequential part checks -> 0 spills!).
   (def- sched-parts-ok? ((pa PA) (pb PB) (pc PC) (pd PD) (pe PE)) -> bool
     (let ((fl (pa-fl pa)))
@@ -275,7 +237,7 @@
         (ord-k (fxand g (fx- g 1)) d0 st dim (if (and (fx>= d 1) (fx<= d dim)) (fxor acc (bit d)) acc)))))
   ;; Reads packed 10-bit slot i (0..29).
   (def- slot ((r Sched) (i i64)) -> i64
-    (let ((f (case (fx/ i 6) (0 (sched-s0 r)) (1 (sched-s1 r)) (2 (sched-s2 r)) (3 (sched-s3 r)) (else (sched-s4 r)))))
+    (let* ((pd (sched-d r)) (f (case (fx/ i 6) (0 (pd-s0 pd)) (1 (pd-s1 pd)) (2 (pd-s2 pd)) (3 (pd-s3 pd)) (else (pd-s4 pd)))))
       (fxand (fxshr f (fx* 10 (fxmod i 6))) 1023)))
   ;; Year-relative BYDAY slots (w*128 + n+64) falling in month m of a year shape.
   (def- yord-days ((r Sched) (lp i64) (j1 i64) (m i64) (i i64) (acc i64)) -> i64
@@ -303,14 +265,9 @@
                (od (if (fx= (fxor pos neg) 0) 0 (ord-days pos neg w1 dim 0 0)))
                (wp (fxor (fxor (spread (pb-dow pb) w1) od) (if (fx= (fxand fl 32) 0) 0 (yord-days r lp j1 m 0 0)))))
           (if (fx= (fxand fl 4) 0) (fxand full (fxand dp wp)) (fxand full (fxor dp wp)))))))
-  ;; Matching days of month m (bit d) for a year with leap flag lp whose January 1 has weekday j1.
-  (def- dmask ((r Sched) (lp i64) (j1 i64) (m i64)) -> i64 (dmask-p r (sched-a r) (sched-b r) lp j1 m))
   ;; Day mask of a concrete civil month with pre-unpacked PA/PB (division-free mod 7).
   (def- ymask-p ((r Sched) (pa PA) (pb PB) (lp i64) (z i64) (m i64) (d i64)) -> i64
     (dmask-p r pa pb lp (mod7-fast (fx- (fx+ 371 (wday z)) (fx+ (cum lp m) (fx- d 1)))) m))
-  ;; Day mask of a concrete civil month.
-  (def- ymask ((r Sched) (lp i64) (z i64) (m i64) (d i64)) -> i64
-    (ymask-p r (sched-a r) (sched-b r) lp z m d))
   ;; True when month m in year shape (lp, j1) is reachable per reach masks (r0, r1, r2).
   (def- reachable3? ((r0 i64) (r1 i64) (r2 i64) (m i64) (lp i64) (j1 i64)) -> bool
     (let* ((m0 (fx- m 1))
@@ -980,8 +937,8 @@
             ((fx< c 0) (res/Err "cron: time out of range"))
             (t (let* (((r Sched) (cast e)) (pa (sched-a r)) (pb (sched-b r)) (w (plain-weekly-dow pa pb)))
                  (if (fx> w 0)
-                   (let ((sod (fxmod c 86400)))
-                     (res/Ok (and (bit? w (wday (fx/ c 86400)))
+                   (let* ((z (div-86400-m c)) (sod (fx- c (fx* z 86400))))
+                     (res/Ok (and (bit? w (wday z))
                                   (bit? (pa-hr pa) (fx/ sod 3600))
                                   (bit? (pa-mn pa) (fxmod (fx/ sod 60) 60))
                                   (bit? (pa-sec pa) (fxmod sod 60)))))
@@ -1351,34 +1308,37 @@
           (res/Ok (list (fxshr p 9) (fxand (fxshr p 5) 15) (fxand p 31) (fx/ sod 3600) (fxmod (fx/ sod 60) 60) (fxmod sod 60) (wday z)))))))
 
   ;; === RFC 5545 RRULE ===
-  ;; Start, end, and alignment of the frequency period containing c in a single cfd call: (values ps pe aligned?).
+  ;; Start, end, and alignment of the frequency period containing c in a single cfd call (division-free div-86400-m + iv=1 fast path!).
   (def- pbound-info ((r Sched) (c i64)) -> (values i64 i64 bool)
     (let* ((f (sched-freq r)) (pc (sched-c r)) (iv (pc-ivl pc)) (anc (pc-anc pc)))
       (cond
         ((fx= f 0)
-         (let* ((p (cfd (fx/ c 86400))) (y (fxshr p 9)))
-           (values (mstart (fx* 12 y)) (fx- (mstart (fx* 12 (fx+ y 1))) 1) (fx= (pmod (fx- y anc) iv) 0))))
+         (let* ((p (cfd (div-86400-m c))) (y (fxshr p 9)))
+           (values (mstart (fx* 12 y)) (fx- (mstart (fx* 12 (fx+ y 1))) 1) (or (fx= iv 1) (fx= (pmod (fx- y anc) iv) 0)))))
         ((fx= f 1)
-         (let* ((z (fx/ c 86400)) (p (cfd z)) (y (fxshr p 9)) (m (fxand (fxshr p 5) 15)) (d (fxand p 31))
+         (let* ((z (div-86400-m c)) (p (cfd z)) (y (fxshr p 9)) (m (fxand (fxshr p 5) 15)) (d (fxand p 31))
                 (mi (fx+ (fx* y 12) (fx- m 1))) (zs (fx- z (fx- d 1))) (dim (mdays (leap y) m)))
-           (values (fx* zs 86400) (fx- (fx* (fx+ zs dim) 86400) 1) (fx= (pmod (fx- mi anc) iv) 0))))
+           (values (fx* zs 86400) (fx- (fx* (fx+ zs dim) 86400) 1) (or (fx= iv 1) (fx= (pmod (fx- mi anc) iv) 0)))))
         ((fx= f 2)
          (let* ((base (fx* (fx- (pc-wkst pc) 4) 86400))
                 (w (fdiv (fx- c base) 604800))
                 (s (fx+ base (fx* 604800 w))))
-           (values s (fx+ s 604799) (fx= (pmod (fx- w anc) iv) 0))))
+           (values s (fx+ s 604799) (or (fx= iv 1) (fx= (pmod (fx- w anc) iv) 0)))))
         (else
-         (let* ((u (case f (3 86400) (4 3600) (5 60) (else 1))) (q (fx/ c u)) (ps (fx* u q)))
-           (values ps (fx+ ps (fx- u 1)) (fx= (pmod (fx- q anc) iv) 0)))))))
+         (let* ((u (case f (3 86400) (4 3600) (5 60) (else 1)))
+                (q (if (fx= f 3) (div-86400-m c) (fx/ c u))) (ps (fx* u q)))
+           (values ps (fx+ ps (fx- u 1)) (or (fx= iv 1) (fx= (pmod (fx- q anc) iv) 0))))))))
   ;; True when c lies in a frequency period selected by INTERVAL.
   (def- aligned? ((r Sched) (c i64)) -> bool
-    (let* ((f (sched-freq r)) (pc (sched-c r))
-           (u (case f
-                (0 (fxshr (cfd (fx/ c 86400)) 9))
-                (1 (let ((p (cfd (fx/ c 86400)))) (fx+ (fx* (fxshr p 9) 12) (fx- (fxand (fxshr p 5) 15) 1))))
-                (2 (fdiv (fx- c (fx* (fx- (pc-wkst pc) 4) 86400)) 604800))
-                (3 (fx/ c 86400)) (4 (fx/ c 3600)) (5 (fx/ c 60)) (else c))))
-      (fx= (pmod (fx- u (pc-anc pc)) (pc-ivl pc)) 0)))
+    (let* ((pc (sched-c r)) (iv (pc-ivl pc)))
+      (or (fx= iv 1)
+          (let* ((f (sched-freq r))
+                 (u (case f
+                      (0 (fxshr (cfd (div-86400-m c)) 9))
+                      (1 (let ((p (cfd (div-86400-m c)))) (fx+ (fx* (fxshr p 9) 12) (fx- (fxand (fxshr p 5) 15) 1))))
+                      (2 (fdiv (fx- c (fx* (fx- (pc-wkst pc) 4) 86400)) 604800))
+                      (3 (div-86400-m c)) (4 (fx/ c 3600)) (5 (fx/ c 60)) (else c))))
+            (fx= (pmod (fx- u (pc-anc pc)) iv) 0)))))
   ;; Index of the j-th (0-based) set bit of m, or -1.
   (def- nth-bit ((m i64) (j i64)) -> i64
     (cond ((fx<= j 0) (lowbit m)) ((fx< j 8) (nth-bit (fxand m (fx- m 1)) (fx- j 1))) (t (nth-narrow m j 0 32))))
@@ -1387,10 +1347,12 @@
     (if (fx= w 0) (if (fx= (fxand m 1) 1) base -1)
       (let* ((lo (fxand m (fx- (fxshl 1 w) 1))) (c (pop lo)))
         (if (fx< j c) (nth-narrow lo j base (fxshr w 1)) (nth-narrow (fxshr m w) (fx- j c) (fx+ base w) (fxshr w 1))))))
-  ;; Second of day of the q-th time of the hour x minute x second grid in ascending order.
+  ;; Second of day of the q-th time of the hour x minute x second grid in ascending order (O(1) q=0 fast path!).
   (def- tsel ((hm i64) (mm i64) (sm i64) (q i64)) -> i64
-    (let* ((ns (pop sm)) (nms (fx* (pop mm) ns)))
-      (fx+ (fx* 3600 (nth-bit hm (fx/ q nms))) (fx+ (fx* 60 (nth-bit mm (fx/ (fxmod q nms) ns))) (nth-bit sm (fxmod q ns))))))
+    (if (fx= q 0)
+      (fx+ (fx* 3600 (lowbit hm)) (fx+ (fx* 60 (lowbit mm)) (lowbit sm)))
+      (let* ((ns (pop sm)) (nms (fx* (pop mm) ns)))
+        (fx+ (fx* 3600 (nth-bit hm (fx/ q nms))) (fx+ (fx* 60 (nth-bit mm (fx/ (fxmod q nms) ns))) (nth-bit sm (fxmod q ns)))))))
   ;; Matching days of [z0, z1] as (month-start-day . day-mask) pairs, one per overlapping month.
   (def- day-masks ((r Sched) (pa PA) (pb PB) (z0 i64) (z1 i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
     (if (fx> z0 z1) acc
@@ -1405,37 +1367,43 @@
     (cond ((null ms) -1)
           ((fx< j (pop (cdr (car ms)))) (fx+ (car (car ms)) (fx- (nth-bit (cdr (car ms)) j) 1)))
           (t (mask-nth (cdr ms) (fx- j (pop (cdr (car ms))))))))
+  ;; Selects the k-th (0-based) timestamp from single-month (zs, mask) x (hm, mm, sm, tn) without idiv when tn=1 or highbit/lowbit at ends.
+  (def- sp-1m-at ((zs i64) (mask i64) (hm i64) (mm i64) (sm i64) (tn i64) (n i64) (k i64)) -> i64
+    (if (fx= tn 1)
+      (let ((db (cond ((fx= k 0) (lowbit mask)) ((fx= k (fx- n 1)) (highbit mask)) (t (nth-bit mask k)))))
+        (fx+ (fx* 86400 (fx+ zs (fx- db 1))) (fx+ (fx* 3600 (lowbit hm)) (fx+ (fx* 60 (lowbit mm)) (lowbit sm)))))
+      (let* ((di (fx/ k tn)) (db (cond ((fx= di 0) (lowbit mask)) ((fx= (fx+ di 1) (fx/ n tn)) (highbit mask)) (t (nth-bit mask di)))))
+        (fx+ (fx* 86400 (fx+ zs (fx- db 1))) (tsel hm mm sm (fxmod k tn))))))
   ;; Zero-alloc BYSETPOS picker for a single-month day mask (zs, mask) (MONTHLY/DAILY/HOURLY/MINUTELY/SECONDLY).
   (def- sp-pick-1m ((r Sched) (nsp i64) (zs i64) (mask i64) (hm i64) (mm i64) (sm i64) (tn i64) (n i64) (t0 i64) (i i64) (best i64)) -> i64
     (if (fx>= i nsp) best
       (let* ((p (fx- (slot r (fx+ 18 i)) 512)) (k (if (fx> p 0) (fx- p 1) (fx+ n p)))
-             (o (if (and (fx>= k 0) (fx< k n) (fx<= p 366) (fx>= p -366))
-                  (fx+ (fx* 86400 (fx+ zs (fx- (nth-bit mask (fx/ k tn)) 1))) (tsel hm mm sm (fxmod k tn)))
-                  -1)))
+             (o (if (and (fx>= k 0) (fx< k n) (fx<= p 366) (fx>= p -366)) (sp-1m-at zs mask hm mm sm tn n k) -1)))
         (sp-pick-1m r nsp zs mask hm mm sm tn n t0 (fx+ i 1) (if (and (fx>= o t0) (or (fx< best 0) (fx< o best))) o best)))))
   ;; Zero-alloc BYSETPOS list collector for a single-month day mask (zs, mask).
   (def- sp-list-1m ((r Sched) (nsp i64) (zs i64) (mask i64) (hm i64) (mm i64) (sm i64) (tn i64) (n i64)
                     (t0 i64) (lim i64) (i i64) (acc (list i64))) -> (list i64)
     (if (fx>= i nsp) acc
       (let* ((p (fx- (slot r (fx+ 18 i)) 512)) (k (if (fx> p 0) (fx- p 1) (fx+ n p)))
-             (o (if (and (fx>= k 0) (fx< k n) (fx<= p 366) (fx>= p -366))
-                  (fx+ (fx* 86400 (fx+ zs (fx- (nth-bit mask (fx/ k tn)) 1))) (tsel hm mm sm (fxmod k tn)))
-                  -1)))
+             (o (if (and (fx>= k 0) (fx< k n) (fx<= p 366) (fx>= p -366)) (sp-1m-at zs mask hm mm sm tn n k) -1)))
         (sp-list-1m r nsp zs mask hm mm sm tn n t0 lim (fx+ i 1)
           (if (and (fx>= o t0) (fx<= o lim)) (ins-uniq o acc) acc)))))
-  ;; Single-month day mask (zs, mask) for BYSETPOS aligned period [ps, pe] (MONTHLY/DAILY/HOURLY/MINUTELY/SECONDLY).
+  ;; Single-month day mask (zs, mask) for BYSETPOS aligned period [ps, pe] (division-free div-86400-m, skips dead z1 on MONTHLY!).
   (def- sp-1m-mask ((r Sched) (pa PA) (pb PB) (f i64) (ps i64) (pe i64)) -> (values i64 i64)
-    (let* ((z0 (fx/ ps 86400)) (z1 (fx/ pe 86400)) (p (cfd z0)) (y (fxshr p 9)) (m (fxand (fxshr p 5) 15))
+    (let* ((z0 (div-86400-m ps)) (p (cfd z0)) (y (fxshr p 9)) (m (fxand (fxshr p 5) 15))
            (d (fxand p 31)) (lp (leap y)) (dim (mdays lp m)) (zs (fx- z0 (fx- d 1)))
-           (hi (if (fx= f 1) dim (fx+ (fx- z1 zs) 1))))
+           (hi (if (fx= f 1) dim (fx+ (fx- (div-86400-m pe) zs) 1))))
       (values zs (if (bit? (pa-mon pa) m) (fxand (ymask-p r pa pb lp z0 m d) (fx- (fxshl 1 (fx+ hi 1)) (fxshl 1 d))) 0))))
-  ;; Time masks (hm, mm, sm, tn) for BYSETPOS aligned period starting at ps.
+  ;; Time masks (hm, mm, sm, tn) for BYSETPOS aligned period starting at ps (zero idiv for YEARLY/MONTHLY/WEEKLY/DAILY!).
   (def- sp-tmasks ((pa PA) (f i64) (ps i64)) -> (values i64 i64 i64 i64)
-    (let* ((sod (fxmod ps 86400))
-           (hm (if (fx>= f 4) (fxand (pa-hr pa) (bit (fx/ sod 3600))) (pa-hr pa)))
-           (mm (if (fx>= f 5) (fxand (pa-mn pa) (bit (fxmod (fx/ sod 60) 60))) (pa-mn pa)))
-           (sm (if (fx>= f 6) (fxand (pa-sec pa) (bit (fxmod sod 60))) (pa-sec pa))))
-      (values hm mm sm (fx* (pop hm) (fx* (pop mm) (pop sm))))))
+    (if (fx< f 4)
+      (let ((hm (pa-hr pa)) (mm (pa-mn pa)) (sm (pa-sec pa)))
+        (values hm mm sm (fx* (pop hm) (fx* (pop mm) (pop sm)))))
+      (let* ((z (div-86400-m ps)) (sod (fx- ps (fx* z 86400)))
+             (hm (fxand (pa-hr pa) (bit (fx/ sod 3600))))
+             (mm (if (fx>= f 5) (fxand (pa-mn pa) (bit (fxmod (fx/ sod 60) 60))) (pa-mn pa)))
+             (sm (if (fx>= f 6) (fxand (pa-sec pa) (bit (fxmod sod 60))) (pa-sec pa))))
+        (values hm mm sm (fx* (pop hm) (fx* (pop mm) (pop sm)))))))
   ;; Smallest BYSETPOS selection >= t0 of the aligned period [ps, pe], zero-alloc on single-month periods.
   (def- sp-pick ((r Sched) (ps i64) (pe i64) (t0 i64)) -> i64
     (let* ((pa (sched-a r)) (pb (sched-b r)) (f (pb-freq pb)))
@@ -1489,13 +1457,46 @@
   ;; Earliest BYSETPOS occurrence >= t0 within lim: tries t0's period when aligned, then later non-empty periods.
   (def- sp-geq ((r Sched) (t0 i64) (lim i64) (n i64)) -> (values i64 i64)
     (if (fx<= n 0) (values -2 0) (sp-geq-in r t0 lim n)))
-  ;; Body of sp-geq once the budget is known to be positive (single pbound-info call instead of 3 cfd calls).
+  ;; Evaluates one MONTHLY BYSETPOS month (zs, dim, lp, m) without re-running cfd or sp-tmasks; returns occurrence >= t0 or -1.
+  (def- sp-pick-mon ((r Sched) (pa PA) (pb PB) (lp i64) (zs i64) (m i64) (dim i64) (t0 i64)) -> i64
+    (let* ((hm (pa-hr pa)) (mm (pa-mn pa)) (sm (pa-sec pa))
+           (tn (fx* (pop hm) (fx* (pop mm) (pop sm)))))
+      (if (or (fx= tn 0) (not (bit? (pa-mon pa) m))) -1
+        (let ((mask (fxand (ymask-p r pa pb lp zs m 1) (fx- (fxshl 1 (fx+ dim 1)) 2))))
+          (if (fx= mask 0) -1
+            (let ((nsp (sched-nsp r)) (n (fx* (pop mask) tn)))
+              (if (fx= nsp 1)
+                (let* ((p (fx- (slot r 18) 512)) (k (if (fx> p 0) (fx- p 1) (fx+ n p))))
+                  (if (and (fx>= k 0) (fx< k n) (fx<= p 366) (fx>= p -366))
+                    (let ((o (sp-1m-at zs mask hm mm sm tn n k))) (if (fx>= o t0) o -1)) -1))
+                (sp-pick-1m r nsp zs mask hm mm sm tn n t0 0 -1))))))))
+  ;; Body of sp-geq once the budget is known to be positive (single-cfd fast path for MONTHLY BYSETPOS + 1-month lookahead!).
   (def- sp-geq-in ((r Sched) (t0 i64) (lim i64) (n i64)) -> (values i64 i64)
-    (bind ((ps i64) (pe i64) (al0 bool)) (pbound-info r t0)
-      (let* ((al (and (fx<= t0 lim) al0))
-             (b (if al (sp-pick r ps pe t0) -1))
-             (n1 (fx- n (if al (sp-cost r) 1))))
-        (if (fx>= b 0) (values (if (fx> b lim) -1 b) n1) (sp-scan r (fx+ pe 1) t0 lim n1)))))
+    (let* ((pa (sched-a r)) (pb (sched-b r)) (f (pb-freq pb)))
+      (if (and (fx= f 1) (fx<= t0 lim))
+        (let* ((pc (sched-c r)) (iv (pc-ivl pc)) (anc (pc-anc pc))
+               (z (div-86400-m t0)) (p (cfd z)) (y (fxshr p 9)) (m (fxand (fxshr p 5) 15)) (d (fxand p 31))
+               (lp (leap y)) (dim (mdays lp m)) (zs (fx- z (fx- d 1))) (zs2 (fx+ zs dim))
+               (pe (fx- (fx* zs2 86400) 1))
+               (al (or (fx= iv 1) (fx= (pmod (fx- (fx+ (fx* y 12) (fx- m 1)) anc) iv) 0)))
+               (sc (if al (sp-cost r) 1))
+               (b (if al (sp-pick-mon r pa pb lp zs m dim t0) -1))
+               (n1 (fx- n sc)))
+          (cond
+            ((fx>= b 0) (values (if (fx> b lim) -1 b) n1))
+            ((and (fx= iv 1) (fx<= (fx* zs2 86400) lim) (fx> n1 sc))
+             (let* ((y2 (if (fx= m 12) (fx+ y 1) y)) (m2 (if (fx= m 12) 1 (fx+ m 1)))
+                    (lp2 (if (fx= m 12) (leap y2) lp)) (dim2 (mdays lp2 m2)))
+               (if (fx> y2 9999) (values -1 n1)
+                 (let ((b2 (sp-pick-mon r pa pb lp2 zs2 m2 dim2 t0)) (n2 (fx- n1 sc)))
+                   (if (fx>= b2 0) (values (if (fx> b2 lim) -1 b2) n2)
+                     (sp-scan r (fx* (fx+ zs2 dim2) 86400) t0 lim n2))))))
+            (t (sp-scan r (fx+ pe 1) t0 lim n1))))
+        (bind ((ps i64) (pe i64) (al0 bool)) (pbound-info r t0)
+          (let* ((al (and (fx<= t0 lim) al0))
+                 (b (if al (sp-pick r ps pe t0) -1))
+                 (n1 (fx- n (if al (sp-cost r) 1))))
+            (if (fx>= b 0) (values (if (fx> b lim) -1 b) n1) (sp-scan r (fx+ pe 1) t0 lim n1)))))))
   ;; Scans to the next non-empty aligned period at or after c and selects within it (sp-cost units per period).
   (def- sp-scan ((r Sched) (c i64) (t0 i64) (lim i64) (n i64)) -> (values i64 i64)
     (bind ((c1 i64) (n1 i64)) (if (fx> c lim) (values -1 n) (scan r c lim 1 n))
@@ -1572,34 +1573,34 @@
         (21333 0) (19791 1) (21589 2) (22341 3) (21576 4) (18002 5) (21313 6) (else -1))))
   ;; Stores 10-bit value v in slot i.
   (def- slot-put ((r Sched) (i i64) (v i64)) -> Sched
-    (let ((b (fxshl v (fx* 10 (fxmod i 6)))))
-      (case (fx/ i 6)
-        (0 (sched-with-s0 r (fxor (sched-s0 r) b))) (1 (sched-with-s1 r (fxor (sched-s1 r) b)))
-        (2 (sched-with-s2 r (fxor (sched-s2 r) b)))
-        (3 (sched-with-d r (pd-with-s3 (sched-d r) (fxor (sched-s3 r) b))))
-        (else (sched-with-d r (pd-with-s4 (sched-d r) (fxor (sched-s4 r) b)))))))
+    (let ((b (fxshl v (fx* 10 (fxmod i 6)))) (pd (sched-d r)))
+      (sched-with-d r
+        (case (fx/ i 6)
+          (0 (pd-with-s0 pd (fxor (pd-s0 pd) b))) (1 (pd-with-s1 pd (fxor (pd-s1 pd) b)))
+          (2 (pd-with-s2 pd (fxor (pd-s2 pd) b))) (3 (pd-with-s3 pd (fxor (pd-s3 pd) b)))
+          (else (pd-with-s4 pd (fxor (pd-s4 pd) b)))))))
   ;; Marks a parse failure with an error code and the offending offset.
   (def- fail ((r Sched) (code i64) (at i64)) -> Sched (sched-with-anc (sched-with-last (sched-with-fl r 128) code) at))
   ;; Adds one list item s[i..e) of list rule part key.
   (def- add-item ((r Sched) (key i64) (s str) (i i64) (e i64)) -> Sched
     (let* ((v (snum s i e)) (pos? (and (fx>= v 0) (fx< i e) (not (fx= (byte s i) 43)) (not (fx= (byte s i) 45)))))
       (case key
-        (5 (if (and pos? (fx>= v 1) (fx<= v 12)) (sched-with-mon r (fxor (sched-mon r) (bit v))) (fail r key i)))
-        (6 (cond ((and (fx>= v 1) (fx<= v 31)) (sched-with-dom r (fxor (sched-dom r) (bit v))))
-                 ((and (fx<= v -1) (fx>= v -31)) (sched-with-b r (pb-with-rneg (sched-b r) (fxor (sched-rneg r) (bit (fx+ 32 v))))))
+        (5 (if (and pos? (fx>= v 1) (fx<= v 12)) (let ((pa (sched-a r))) (sched-with-a r (pa-with-mon pa (fxor (pa-mon pa) (bit v))))) (fail r key i)))
+        (6 (cond ((and (fx>= v 1) (fx<= v 31)) (let ((pa (sched-a r))) (sched-with-a r (pa-with-dom pa (fxor (pa-dom pa) (bit v))))))
+                 ((and (fx<= v -1) (fx>= v -31)) (let ((pb (sched-b r))) (sched-with-b r (pb-with-rneg pb (fxor (pb-rneg pb) (bit (fx+ 32 v)))))))
                  (t (fail r key i))))
         (7 (if (fx< (fx- e i) 2)
              (fail r key i)
              (let* ((w (wd-name s (fx- e 2) e)) (n (if (fx= (fx- e 2) i) 0 (snum s i (fx- e 2)))) (k (sched-nyo r)))
                (cond ((fx< w 0) (fail r key i))
-                     ((fx= n 0) (if (fx= (fx- e 2) i) (sched-with-dow r (fxor (sched-dow r) (bit w))) (fail r key i)))
+                     ((fx= n 0) (if (fx= (fx- e 2) i) (let ((pb (sched-b r))) (sched-with-b r (pb-with-dow pb (fxor (pb-dow pb) (bit w))))) (fail r key i)))
                      ((or (fx> n 53) (fx< n -53)) (fail r key i))
                      ((has-slot? r (fx+ (fx* w 128) (fx+ n 64)) 0 k 0) r)
                      ((fx>= k 18) (fail r key i))
-                     (t (sched-with-nyo (slot-put r k (fx+ (fx* w 128) (fx+ n 64))) (fx+ k 1)))))))
-        (8 (if (and pos? (fx<= v 23)) (sched-with-hr r (fxor (sched-hr r) (bit v))) (fail r key i)))
-        (9 (if (and pos? (fx<= v 59)) (sched-with-mn r (fxor (sched-mn r) (bit v))) (fail r key i)))
-        (10 (if (and pos? (fx<= v 59)) (sched-with-sec r (fxor (sched-sec r) (bit v))) (fail r key i)))
+                     (t (let ((r2 (slot-put r k (fx+ (fx* w 128) (fx+ n 64))))) (sched-with-d r2 (pd-with-nyo (sched-d r2) (fx+ k 1)))))))))
+        (8 (if (and pos? (fx<= v 23)) (let ((pa (sched-a r))) (sched-with-a r (pa-with-hr pa (fxor (pa-hr pa) (bit v))))) (fail r key i)))
+        (9 (if (and pos? (fx<= v 59)) (let ((pa (sched-a r))) (sched-with-a r (pa-with-mn pa (fxor (pa-mn pa) (bit v))))) (fail r key i)))
+        (10 (if (and pos? (fx<= v 59)) (let ((pa (sched-a r))) (sched-with-a r (pa-with-sec pa (fxor (pa-sec pa) (bit v))))) (fail r key i)))
         (else (let ((k (sched-nsp r)))
                 (cond ((or (fx= v 0) (fx> v 366) (fx< v -366)) (fail r key i))
                       ((has-slot? r (fx+ v 512) 0 k 18) r)
@@ -1689,11 +1690,12 @@
                             (10 "BYSECOND") (else "BYSETPOS"))))))
   ;; Moves month-relative BYDAY ordinals from slots into the per-weekday masks (|n| <= 5).
   (def- month-ords ((r Sched) (i i64)) -> Sched
-    (if (fx>= i (sched-nyo r)) (sched-with-nyo (sched-with-s2 (sched-with-s1 (sched-with-s0 r 0) 0) 0) 0)
+    (if (fx>= i (sched-nyo r))
+      (let ((pd (sched-d r))) (sched-with-d r (make-pd 0 0 0 (pd-s3 pd) (pd-s4 pd) 0)))
       (let* ((e (slot r i)) (w (fxshr e 7)) (n (fx- (fxand e 127) 64)) (b (bit (fx+ (fx* w 5) (fx- (if (fx< n 0) (fx- 0 n) n) 1)))))
         (cond ((or (fx> n 5) (fx< n -5)) (fail r 29 0))
-              ((fx> n 0) (month-ords (sched-with-b r (pb-with-dpos (sched-b r) (fxor (sched-dpos r) b))) (fx+ i 1)))
-              (t (month-ords (sched-with-b r (pb-with-dnth (sched-b r) (fxor (sched-dnth r) b))) (fx+ i 1)))))))
+              ((fx> n 0) (let ((pb (sched-b r))) (month-ords (sched-with-b r (pb-with-dpos pb (fxor (pb-dpos pb) b))) (fx+ i 1))))
+              (t (let ((pb (sched-b r))) (month-ords (sched-with-b r (pb-with-dnth pb (fxor (pb-dnth pb) b))) (fx+ i 1))))))))
   ;; Bits 0, g, 2g, ... below 60.
   (def- stride ((g i64) (i i64) (acc i64)) -> i64 (if (fx> i 59) acc (stride g (fx+ i g) (fxor acc (bit i)))))
   ;; True when an aligned period start (congruent to week-time w0 modulo g) of a DAILY or finer rule falls on an
@@ -1756,16 +1758,35 @@
         (t (fx<= min-p 1)))))
   ;; Applies DTSTART defaults, RFC 5545 restrictions, the period anchor and the never-fires analysis.
   (def- finish ((r0 Sched)) -> Sched
-    (let* ((sn (sched-anc r0)) (fq (sched-freq r0)) (dts (sched-dts r0)) (z (fx/ dts 86400)) (p (cfd z))
-           (sod (fxmod dts 86400)) (m0 (fxand (fxshr p 5) 15)) (bare (fx= (fxand sn 192) 0))
-           (r1 (sched-with-mon (sched-with-dom (sched-with-dow r0
-                 (cond ((and bare (fx= fq 2)) (bit (wday z))) ((bit? sn 7) (sched-dow r0)) (t 127)))
-                 (cond ((and bare (fx<= fq 1)) (bit (fxand p 31))) ((bit? sn 6) (sched-dom r0)) (t 4294967294)))
-                 (cond ((not (fx= (sched-mon r0) 0)) (sched-mon r0)) ((and bare (fx= fq 0)) (bit m0)) (t 8190))))
-           (r2 (sched-with-sec (sched-with-mn (sched-with-hr r1
-                 (if (bit? sn 8) (sched-hr r1) (if (fx< fq 4) (bit (fx/ sod 3600)) 16777215)))
-                 (if (bit? sn 9) (sched-mn r1) (if (fx< fq 5) (bit (fxmod (fx/ sod 60) 60)) (all60))))
-                 (if (bit? sn 10) (sched-sec r1) (if (fx< fq 6) (bit (fxmod sod 60)) (all60)))))
+    (let* ((sn (sched-anc r0))
+           (fq (sched-freq r0))
+           (dts (sched-dts r0))
+           (z (fx/ dts 86400))
+           (p (cfd z))
+           (sod (fxmod dts 86400))
+           (m0 (fxand (fxshr p 5) 15))
+           (bare (fx= (fxand sn 192) 0))
+           (pa0 (sched-a r0))
+           (pb0 (sched-b r0))
+           (dow (cond ((and bare (fx= fq 2)) (bit (wday z))) ((bit? sn 7) (pb-dow pb0)) (t 127)))
+           (dom (cond ((and bare (fx<= fq 1)) (bit (fxand p 31))) ((bit? sn 6) (pa-dom pa0)) (t 4294967294)))
+           (mon (cond ((not (fx= (pa-mon pa0) 0)) (pa-mon pa0)) ((and bare (fx= fq 0)) (bit m0)) (t 8190)))
+           (hr
+             (cond
+               ((bit? sn 8) (pa-hr pa0))
+               ((fx< fq 4) (bit (fx/ sod 3600)))
+               (t 16777215)))
+           (mn
+             (cond
+               ((bit? sn 9) (pa-mn pa0))
+               ((fx< fq 5) (bit (fxmod (fx/ sod 60) 60)))
+               (t (all60))))
+           (sec
+             (cond
+               ((bit? sn 10) (pa-sec pa0))
+               ((fx< fq 6) (bit (fxmod sod 60)))
+               (t (all60))))
+           (r2 (sched-with-b (sched-with-a r0 (make-pa (pa-fl pa0) sec mn hr mon dom)) (pb-with-dow pb0 dow)))
            (r3 (cond ((fx= (sched-nyo r2) 0) r2)
                      ((and (fx= fq 0) (not (bit? sn 5))) (sched-with-fl r2 (fxor (sched-fl r2) 32)))
                      (t (month-ords r2 0)))))
@@ -1805,13 +1826,14 @@
               (t (count-last r (fx+ o 1) (fx- k 1) o (fx- rem (fx- bn n2))))))))
   ;; Gap between occurrences when every aligned period holds exactly DTSTART's offset (no BYxxx filtering), else 0.
   (def- uniform-gap ((r Sched)) -> i64
-    (let* ((fq (sched-freq r)) (dts (sched-dts r)) (sod (fxmod dts 86400)) (u (case fq (2 604800) (3 86400) (4 3600) (5 60) (6 1) (else 0))))
-      (if (and (fx> u 0) (fx= (sched-mon r) 8190) (fx= (sched-dom r) 4294967294) (fx= (sched-rneg r) 0) (fx= (sched-near r) 0)
-               (fx= (fxor (sched-dpos r) (sched-dnth r)) 0) (fx= (sched-nyo r) 0) (fx= (sched-nsp r) 0)
-               (fx= (sched-dow r) (if (fx= fq 2) (bit (wday (fx/ dts 86400))) 127))
-               (fx= (sched-hr r) (if (fx>= fq 4) 16777215 (bit (fx/ sod 3600))))
-               (fx= (sched-mn r) (if (fx>= fq 5) (all60) (bit (fxmod (fx/ sod 60) 60))))
-               (fx= (sched-sec r) (if (fx>= fq 6) (all60) (bit (fxmod sod 60)))))
+    (let* ((pa (sched-a r)) (pb (sched-b r)) (fq (pb-freq pb)) (dts (sched-dts r)) (sod (fxmod dts 86400))
+           (u (case fq (2 604800) (3 86400) (4 3600) (5 60) (6 1) (else 0))))
+      (if (and (fx> u 0) (fx= (pa-mon pa) 8190) (fx= (pa-dom pa) 4294967294) (fx= (pb-rneg pb) 0) (fx= (pb-near pb) 0)
+               (fx= (fxor (pb-dpos pb) (pb-dnth pb)) 0) (fx= (sched-nyo r) 0) (fx= (sched-nsp r) 0)
+               (fx= (pb-dow pb) (if (fx= fq 2) (bit (wday (fx/ dts 86400))) 127))
+               (fx= (pa-hr pa) (if (fx>= fq 4) 16777215 (bit (fx/ sod 3600))))
+               (fx= (pa-mn pa) (if (fx>= fq 5) (all60) (bit (fxmod (fx/ sod 60) 60))))
+               (fx= (pa-sec pa) (if (fx>= fq 6) (all60) (bit (fxmod sod 60)))))
         (fx* u (sched-ivl r))
         0)))
   ;; Parses an RFC 5545 RRULE value (optionally prefixed by "RRULE:") anchored at DTSTART in Unix seconds.
@@ -1877,7 +1899,7 @@
             ((not (fx= nm mi)) (count-fast r z0 (fx/ (mstart nm) 86400) zx k tn q0 (fx- n 2)))
             ((fx>= (next-day r z) (fx+ z (fx- (mdays (leap y) m) (fx- d 1)))) (count-fast r z0 (next-day r z) zx k tn q0 (fx- n 2)))
             (t (let* ((lp (leap y)) (dim (mdays lp m)) (zs (fx- z (fx- d 1)))
-                      (mask (fxand (fxand (ymask r lp z m d) (aligned-days r zs dim)) (fx- 0 (fxshl 1 d))))
+                      (mask (fxand (fxand (ymask-p r (sched-a r) (sched-b r) lp z m d) (aligned-days r zs dim)) (fx- 0 (fxshl 1 d))))
                       (off (if (bit? mask (fx+ 1 (fx- z0 zs))) q0 0))
                       (cnt (fx- (fx* (pop mask) tn) off)))
                  (if (fx> k cnt) (count-fast r z0 (fx+ zs dim) zx (fx- k cnt) tn q0 (fx- n (fx+ 4 (fx* 2 (dcost r)))))
