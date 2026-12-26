@@ -1,0 +1,265 @@
+;;; Exercises literal sections against the production Huffman decoder and emits
+;;; the same cases in standard frames for the independent zstd CLI oracle.
+(import compress.zstd_huff_enc :as enc)
+(import zstd_huff :as dec)
+(import crypto :as c)
+
+;; Fixed nonzero offsets exercise subspan I/O rather than just whole vectors.
+(def- input-offset () -> i64 3)
+
+;; Leaves space for the raw header, a nonzero offset, and the size trailer.
+(def- output-end () -> i64 131083)
+
+;; Stable 32-bit PRNG. Higher bits choose symbol and independent bias.
+(def- fill-input ((dst !u8-vec) (p i64) (end i64) (seed i64) (alphabet i64) (flavor i64)) -> !u8-vec
+  (if (fx>= p end) dst
+    (let* ((seed (fxand (fx+ (fx* seed 1664525) 1013904223) 4294967295))
+           (x (fxshr seed 24)) (s (fxmod x alphabet))
+           (v (cond ((fx= flavor 0) 90) ((fx= flavor 1) (fxand p 255))
+                    ((fx= flavor 2) s) ((fx= flavor 4) (fxmod p 255))
+                    ((fx< (fxand (fxshr seed 16) 255) 175) 0) (t s))))
+      (fill-input (u8-vec-set dst p (fxand v 255)) (fx+ p 1) end seed alphabet flavor))))
+
+;; Allocates only in the test harness, never in the measured encoder loop.
+(def- sample ((n i64) (seed i64) (alphabet i64) (flavor i64)) -> !u8-vec
+  (fill-input (u8-vec-make (fx+ n 6) 255) (input-offset) (fx+ n (input-offset)) seed alphabet flavor))
+
+;; Consecutive Fibonacci counts produce an unconstrained tree deeper than 11.
+(def- fibonacci ((dst !u8-vec) (p i64) (sym i64) (a i64) (b i64)) -> !u8-vec
+  (if (fx>= sym 24) dst
+    (fibonacci (u8-vec-fill dst p a sym) (fx+ p a) (fx+ sym 1) b (fx+ a b))))
+
+;; Checks parsed type/format/size and exact regeneration through production code.
+(def- checked-tree ((wire str) (plain str) (prev dec/Huff) (want i64) (want-depth i64)) -> dec/Huff
+  (let* ((n (len plain)) (kind (fxand (byte wire 0) 3)) (fmt (fxand (fxshr (byte wire 0) 2) 3)))
+    (cond ((and (fx>= want 0) (not (fx= kind want))) (error (cat "unexpected literal mode, n=" (str n) " kind=" (str kind))))
+          ((and (fx>= kind 2) (not (equal (fx= fmt 0) (fx< n 1024)))) (error "unexpected stream count"))
+          (t (bind ((err str) (next i64) (tree dec/Huff) (bytes str) (start i64) (decoded i64))
+                   (dec/literals wire 0 (len wire) prev n "limit")
+               (if (and (equal err "") (fx= next (len wire)) (fx= start 0) (fx= decoded n) (equal bytes plain)
+                        (or (fx< want-depth 0) (fx= want-depth (dec/huff-depth tree)))) tree
+                 (error (cat "literal round trip failed: n=" (str n) " kind=" (str kind) " " err
+                          " wire=" (c/hex-encode (sub wire 0 (if (fx< (len wire) 64) (len wire) 64)))
+                          " count=" (str decoded) " next=" (str next)))))))))
+
+;; Packages a literal section with zero sequences; a full-size RAW section
+;; cannot fit that framing, so the enclosing block must itself be RAW.
+(def- append-block ((bag !strbuf) (wire str) (plain str) (last bool)) -> !strbuf
+  (let* ((n (fx+ (len wire) 1)) (raw (fx> n 131072))
+         (hdr (fxor (fxshl (if raw (len plain) n) 3) (fxor (if raw 0 4) (if last 1 0))))
+         ((bag !strbuf) (strbuf-push-slice! bag (bytes-u32 hdr) 0 3)))
+    (if raw (strbuf-push-str! bag plain)
+      (strbuf-push-byte! (strbuf-push-str! bag wire) 0))))
+
+;; Emits a frame with a 128 KiB window and no content size or checksum.
+(def- frame-start ((bag !strbuf)) -> !strbuf
+  (strbuf-push-u16! (strbuf-push-u32! bag 4247762216) 14336))
+
+;; Rejects unseen symbols, invalid spans, and capacity failure without
+;; disturbing the prior tree or any output byte outside the declared span.
+(def- check-rejections ((src u8-vec) (wk (&i32-vec 4096))) -> bool
+  (let* ((unknown (sample 131072 991 1 0))
+         ((d !u8-vec) (enc/huff-try-treeless-fast! unknown 3 131072 wk (u8-vec-make 24 219) 7 19))
+         (miss (fx= (enc/huff-size d) 0)) (guard (fxand (u8-vec-ref d 6) (u8-vec-ref d 19)))
+         ((d !u8-vec) (enc/huff-try-treeless-fast! src 3 131072 wk d 7 19))
+         (full (fx= (enc/huff-size d) 0))
+         ((d !u8-vec) (enc/huff-try-treeless-fast! src -1 131072 wk d 7 19)))
+    (and miss full (fx= guard 219) (fx= (enc/huff-size d) 0))))
+
+;; Calls the repeat path before commit, with known but unprofitable input,
+;; after discarding a new candidate, and again after resetting the frame.
+(def- check-repeat-state () -> bool
+  (let* ((n 65536) (end (fx+ n 16)) (src (sample n 31 256 3)) (uniform (sample n 1 256 1))
+         ((wk (!i32-vec 4096)) (enc/huff-plan! src 3 n (enc/huff-workspace)))
+         ((d !u8-vec) (enc/huff-try-treeless-fast! src 3 n wk (u8-vec-make (fx+ end 4) 0) 7 end))
+         (uncommitted (fx= (enc/huff-size d) 0))
+         ((d !u8-vec) (enc/huff-emit-planned! src 3 n wk d 7 end))
+         (fresh (and (fx> (enc/huff-size d) 0) (fx= (fxand (u8-vec-ref d 7) 3) 2)))
+         ((wk (!i32-vec 4096)) (enc/huff-commit-tree! wk))
+         ((d !u8-vec) (enc/huff-try-treeless-fast! uniform 3 n wk d 7 end))
+         (no-win (fx= (enc/huff-size d) 0))
+         ((wk (!i32-vec 4096)) (enc/huff-plan! uniform 3 n wk))
+         ((d !u8-vec) (enc/huff-try-treeless-fast! src 3 n wk d 7 end))
+         (retained (and (fx> (enc/huff-size d) 0) (fx= (fxand (u8-vec-ref d 7) 3) 3)))
+         ((wk (!i32-vec 4096)) (enc/huff-reset! wk))
+         ((d !u8-vec) (enc/huff-try-treeless-fast! src 3 n wk d 7 end)))
+    (and uncommitted fresh no-win retained (fx= (enc/huff-size d) 0))))
+
+;; Counts one symbol directly, as an oracle for the banked histogram.
+(def- count-byte ((src &u8-vec) (p i64) (end i64) (sym i64) (n i64)) -> i64
+  (if (fx>= p end) n (count-byte src (fx+ p 1) end sym (if (fx= (u8-vec-ref src p) sym) (fx+ n 1) n))))
+
+;; Compares every symbol count, including the ones that must be zero.
+(def- counts-match? ((src &u8-vec) (n i64) (wk (&i32-vec 4096)) (sym i64)) -> bool
+  (cond ((fx>= sym 256) t)
+        ((fx= (enc/huff-count wk sym) (count-byte src (input-offset) (fx+ n (input-offset)) sym 0))
+         (counts-match? src n wk (fx+ sym 1)))
+        (t nil)))
+
+;; Reuses one workspace across short and long counting loops and every tail.
+(def- check-histogram ((k i64) (wk (!i32-vec 4096))) -> bool
+  (if (fx>= k 24) t
+    (let* ((n (fx+ (if (fx= (fxand k 1) 0) 4090 8) k)) (src (sample n (fx+ k 77) 256 3))
+           ((wk (!i32-vec 4096)) (enc/huff-histogram! src (input-offset) n wk)))
+      (and (counts-match? src n wk 0) (check-histogram (fx+ k 1) wk)))))
+
+;; Places one unseen symbol at each offset of a single stream, covering every
+;; lane of the wide loop and the scalar tail. Each must reject the section.
+(def- check-lanes ((k i64) (n i64) (wk (&i32-vec 4096)) (dst !u8-vec)) -> bool
+  (if (fx>= k n) t
+    (let* ((src (u8-vec-set (sample n 5 40 3) (fx+ k (input-offset)) 255))
+           ((dst !u8-vec) (enc/huff-try-treeless-fast! src (input-offset) n wk dst 7 1000)))
+      (and (fx= (enc/huff-size dst) 0) (check-lanes (fx+ k 1) n wk dst)))))
+
+;; Emits a treeless span of one-bit symbol 23 with a chosen byte at p and three
+;; 11-bit symbol 15s after it, the shift that can push a missing symbol's
+;; sentinel out of the packed word, and reports the stamped size.
+(def- deep-section ((n i64) (p i64) (first i64) (wk (&i32-vec 4096))) -> i64
+  (let* ((src (u8-vec-fill (u8-vec-set (u8-vec-make (fx+ n 6) 23) (fx+ p (input-offset)) first)
+                           (fx+ p (fx+ (input-offset) 1)) 3 15))
+         ((dst !u8-vec) (enc/huff-try-treeless-fast! src (input-offset) n wk (u8-vec-make 4100 0) 7 4096)))
+    (enc/huff-size dst)))
+
+;; Probes that quartet at every lane of an eight-literal group, first in one
+;; 512-literal stream and then in each 512-literal segment of a four-stream
+;; section. Both lengths are multiples of eight, so the groups stay aligned
+;; to each segment and no probe can hide in the scalar tail.
+(def- check-deep-lanes ((i i64) (wk (&i32-vec 4096))) -> bool
+  (if (fx>= i 40) t
+    (let* ((single (fx< i 8)) (j (fx- i 8))
+           (n (if single 512 2048))
+           (p (if single (fx+ 256 i) (fx+ (fx+ (fxshl (fxshr j 3) 9) 256) (fxand j 7)))))
+      (and (fx= (deep-section n p 255 wk) 0) (check-deep-lanes (fx+ i 1) wk)))))
+
+;; Commits a tree without symbol 255 and probes all offsets of 67 literals,
+;; then commits the Fibonacci depth-11 tree (symbols 0 to 15 take 11 bits and
+;; symbol 23 takes one) for the sentinel probes. Controls with a fourth 11-bit
+;; symbol in place of the missing one must still encode, which shows that a
+;; zero below means rejection rather than a section that could not win anyway.
+(def- check-missing () -> bool
+  (let* ((n 67) (src (sample n 5 40 3))
+         ((wk (!i32-vec 4096)) (enc/huff-plan! src (input-offset) n (enc/huff-workspace)))
+         ((dst !u8-vec) (enc/huff-emit-planned! src (input-offset) n wk (u8-vec-make 1004 0) 7 1000))
+         (fresh (and (fx> (enc/huff-size dst) 0) (fx= (fxand (u8-vec-ref dst 7) 3) 2)))
+         ((wk (!i32-vec 4096)) (enc/huff-commit-tree! wk))
+         ((dst !u8-vec) (enc/huff-try-treeless-fast! src (input-offset) n wk dst 7 1000))
+         (shallow (and fresh (fx> (enc/huff-size dst) 0) (check-lanes 0 n wk dst)))
+         (fib (fibonacci (u8-vec-make 121398 0) (input-offset) 0 1 1))
+         ((wk (!i32-vec 4096)) (enc/huff-plan! fib (input-offset) 121392 (enc/huff-workspace)))
+         ((dst !u8-vec) (enc/huff-emit-planned! fib (input-offset) 121392 wk
+                          (u8-vec-make (fx+ (output-end) 4) 0) 7 (output-end)))
+         (deep (and (fx= (enc/huff-plan-depth wk) 11) (fx> (enc/huff-size dst) 0)
+                    (fx= (fxand (u8-vec-ref dst 7) 3) 2)))
+         ((wk (!i32-vec 4096)) (enc/huff-commit-tree! wk)))
+    (and shallow deep (fx> (deep-section 512 256 15 wk) 0)
+         (fx> (deep-section 2048 256 15 wk) 0) (check-deep-lanes 0 wk))))
+
+;; Plans and emits RAW and RLE sections over a committed tree, then tries to
+;; commit each one anyway. The uniform plan carries a real tree that emission
+;; rejects as unprofitable, so retaining a working treeless section for the
+;; original input is what proves the guard saw past the tree bytes.
+(def- check-commit-fallback () -> bool
+  (let* ((n 65536) (end (fx+ n 16)) (src (sample n 31 256 3))
+         (uniform (sample n 1 256 1)) (rle (sample n 1 1 0))
+         ((wk (!i32-vec 4096)) (enc/huff-plan! src 3 n (enc/huff-workspace)))
+         ((d !u8-vec) (enc/huff-emit-planned! src 3 n wk (u8-vec-make (fx+ end 4) 0) 7 end))
+         (fresh (and (fx> (enc/huff-size d) 0) (fx= (fxand (u8-vec-ref d 7) 3) 2)))
+         ((wk (!i32-vec 4096)) (enc/huff-commit-tree! wk))
+         ((wk (!i32-vec 4096)) (enc/huff-plan! uniform 3 n wk))
+         (candidate (fx> (enc/huff-plan-depth wk) 0))
+         ((d !u8-vec) (enc/huff-emit-planned! uniform 3 n wk d 7 end))
+         (raw (and (fx> (enc/huff-size d) 0) (fx= (fxand (u8-vec-ref d 7) 3) 0)))
+         ((wk (!i32-vec 4096)) (enc/huff-commit-tree! wk))
+         ((d !u8-vec) (enc/huff-try-treeless-fast! src 3 n wk d 7 end))
+         (kept-raw (and (fx> (enc/huff-size d) 0) (fx= (fxand (u8-vec-ref d 7) 3) 3)))
+         ((wk (!i32-vec 4096)) (enc/huff-plan! rle 3 n wk))
+         ((d !u8-vec) (enc/huff-emit-planned! rle 3 n wk d 7 end))
+         (run (and (fx> (enc/huff-size d) 0) (fx= (fxand (u8-vec-ref d 7) 3) 1)))
+         ((wk (!i32-vec 4096)) (enc/huff-commit-tree! wk))
+         ((d !u8-vec) (enc/huff-try-treeless-fast! src 3 n wk d 7 end)))
+    (and fresh candidate raw kept-raw run
+         (fx> (enc/huff-size d) 0) (fx= (fxand (u8-vec-ref d 7) 3) 3))))
+
+;; Adds a fresh, RAW, or RLE section, and a repeat block when a tree exists.
+(def- exercise ((src u8-vec) (n i64) (want i64) (header i64) (depth i64)
+                 (wk (!i32-vec 4096)) (dst !u8-vec) (bag !strbuf) (original !strbuf)) -> (values str str)
+  (let* ((plain (bytes-from-tvec src (input-offset) n))
+         ((wk (!i32-vec 4096)) (enc/huff-plan! src (input-offset) n (enc/huff-reset! wk)))
+         ((dst !u8-vec) (enc/huff-emit-planned! src (input-offset) n wk dst 7 (output-end)))
+         (size (enc/huff-size dst)))
+    (if (fx<= size 0) (error (cat "no section at n=" (str n)))
+      (let* (((dst !u8-vec) (enc/huff-emit-planned! src (input-offset) n wk dst 7 (fx+ 7 size)))
+             (exact-size (enc/huff-size dst)) (wire (bytes-from-tvec dst 7 exact-size))
+             (mode (if (fx> (len wire) 0) (fxand (byte wire 0) 3) -1))
+             (hs (cond ((fx< n 1024) 3) ((fx< n 16384) 4) (t 5)))
+             (tree (checked-tree wire plain (dec/no-huff) want depth)))
+        (cond ((not (fx= size (len wire))) (error "exact capacity mismatch"))
+              ((and (fx>= header 0) (or (not (fx= mode 2)) (not (fx= (if (fx>= (byte wire hs) 128) 1 0) header))))
+               (error (cat "wrong tree header at n=" (str n))))
+              ((fx= mode 2)
+               (let* (((wk (!i32-vec 4096)) (enc/huff-commit-tree! wk))
+                      (test (or (not (fx= depth 11)) (check-rejections src wk)))
+                      ((dst !u8-vec) (enc/huff-try-treeless-fast! src (input-offset) n wk
+                                        (u8-vec-make (fx+ (output-end) 4) 219) 7 (output-end)))
+                      (rep-size (enc/huff-size dst)) (rep (bytes-from-tvec dst 7 rep-size)))
+                 (if (or (not test) (fx= (len rep) 0)) (error "repeat tree rejected")
+                   (let ((_tree (checked-tree rep plain tree 3 depth)))
+                     (values (strbuf-to-str (append-block (append-block (frame-start bag) wire plain nil) rep plain t))
+                             (strbuf-to-str (strbuf-push-str! (strbuf-push-str! original plain) plain)))))))
+              (t (values (strbuf-to-str (append-block (frame-start bag) wire plain t))
+                         (strbuf-to-str (strbuf-push-str! original plain)))))))))
+
+;; Generates every small length and random larger blocks, plus pinned size,
+;; alphabet, mode, header, parity, FSE normalization and 11-bit limit cases.
+(def- run-cases ((i i64) (seed i64) (wire !strbuf) (plain !strbuf)) -> (values str str)
+  (if (fx>= i 1121) (values (strbuf-to-str wire) (strbuf-to-str plain))
+    (let* ((seed (fxand (fx+ (fx* seed 1664525) 1013904223) 4294967295))
+           (len-pins #(1023 1024 16383 16384 131071 131072 4095 4096 31 32 65535 65536 121392 4096 131072 4096 4096 4096 4096 4096 130050))
+           (j (fx- i 701)) (pin (and (fx>= j 0) (fx< j (len len-pins))))
+           (n (cond ((fx<= i 700) i) (pin (at len-pins j))
+                    (t (fxand (fxshr seed 8) 131071))))
+           (alpha (cond ((not pin) (fx+ 2 (fxmod (fxshr seed 24) 255)))
+                        ((fx= j 13) 255) ((fx= j 14) 256) ((fx= j 15) 129) ((fx= j 16) 130)
+                        ((fx= j 17) 31) ((fx= j 18) 30) ((fx= j 20) 255) (t 7)))
+           (flavor (cond ((and pin (or (fx= j 6) (fx= j 8))) 1)
+                         ((and pin (or (fx= j 7) (fx= j 9))) 0)
+                         ((and pin (fx= j 19)) 1) ((and pin (fx= j 20)) 4)
+                         (pin 3) (t (fxand (fxshr seed 23) 3))))
+           (want (cond ((fx= i 0) 0) ((not pin) -1) ((fx= flavor 1) 0) ((fx= flavor 0) 1) (t 2)))
+           (hdr (cond ((not (fx= want 2)) -1) ((fx> alpha 129) 0) (t 1)))
+           (depth (if (fx= j 12) 11 -1))
+           (src (if (fx= depth 11) (fibonacci (u8-vec-make (fx+ n 6) 0) (input-offset) 0 1 1) (sample n seed alpha flavor))))
+      (bind ((enc-wire str) (enc-plain str))
+            (exercise src n want hdr depth (enc/huff-workspace) (u8-vec-make (fx+ (output-end) 4) 219) (strbuf-new 0) (strbuf-new 0))
+        (run-cases (fx+ i 1) seed (strbuf-push-str! wire enc-wire) (strbuf-push-str! plain enc-plain))))))
+
+;; Verifies the generated sections and pin coverage using no capabilities.
+(def main () -> str
+  (bind ((wire str) (plain str)) (run-cases 0 95213 (strbuf-new 0) (strbuf-new 0))
+    (if (and (fx> (len wire) 0) (fx> (len plain) 0) (check-repeat-state)
+             (check-histogram 0 (enc/huff-workspace)) (check-missing) (check-commit-fallback))
+      "ZSTD_HUFF_ENCODER_OK" (error "empty corpus, repeat state, histogram, missing-symbol, or commit guard check"))))
+
+;; Writes the exact corpus for the independent native zstd -dc process.
+(def oracle ((wire-path str) (plain-path str)) -> str !fs
+  (bind ((wire str) (plain str)) (run-cases 0 95213 (strbuf-new 0) (strbuf-new 0))
+    (if (and (bytes-write-file wire wire-path 384) (bytes-write-file plain plain-path 384))
+      "ZSTD_HUFF_CORPUS_OK" (error "could not write oracle corpus"))))
+
+;; Reuses both buffers through timed histogram, planned, fresh and repeat calls.
+(def- bench-loop ((phase i64) (left i64) (src u8-vec) (wk (!i32-vec 4096)) (dst !u8-vec)) -> str
+  (if (fx<= left 0)
+    (if (and (fx> (enc/huff-size dst) 0) (fx> (enc/huff-count wk 0) 0)) "ZSTD_HUFF_BENCH_OK" (error "benchmark did not encode"))
+    (let* (((wk (!i32-vec 4096)) (cond ((fx= phase 0) (enc/huff-histogram! src 3 131072 wk))
+                                     ((or (fx= phase 2) (fx= phase 4)) (enc/huff-plan! src 3 131072 wk)) (t wk)))
+           ((dst !u8-vec) (cond ((fx= phase 0) dst)
+                               ((fx= phase 3) (enc/huff-try-treeless-fast! src 3 131072 wk dst 7 (output-end)))
+                               (t (enc/huff-emit-planned! src 3 131072 wk dst 7 (output-end))))))
+      (bench-loop phase (fx- left 1) src wk dst))))
+
+;; The same setup runs even at zero iterations, providing an allocation baseline.
+(def bench ((phase i64) (iterations i64)) -> str
+  (let* ((src (sample 131072 95213 (if (fx= phase 4) 256 97) 3))
+         ((wk (!i32-vec 4096)) (enc/huff-plan! src 3 131072 (enc/huff-workspace)))
+         ((dst !u8-vec) (enc/huff-emit-planned! src 3 131072 wk (u8-vec-make (fx+ (output-end) 4) 0) 7 (output-end))))
+    (bench-loop phase iterations src (enc/huff-commit-tree! wk) dst)))

@@ -6,6 +6,10 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- Added an opt-in Zstandard Huffman literals encoder (`compress.zstd_huff_enc`) with reusable
+  buffers and no warm per-block allocation. It emits RAW, RLE, and single- or four-stream
+  compressed sections with direct or FSE-compressed weights, and it reuses a tree treelessly
+  only after a genuinely compressed section commits that tree.
 - The pure-Alien Zstandard encoder gained its FSE sequence writer, covering all four RFC 8878 modes in
   every combination at about 105 million sequences per second for packed blocks, with 0 bytes allocated
   per warm block and no size change for decompress-only programs. Repeat tables commit only after a block

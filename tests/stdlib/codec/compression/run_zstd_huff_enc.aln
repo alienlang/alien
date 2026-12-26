@@ -1,0 +1,72 @@
+#!/usr/bin/env alien-run
+;;; Builds the literals test for both optimizer profiles, then checks both
+;;; decoders and allocation counters with normal and 64 KiB GC nurseries.
+(import sh :as sh)
+(import str :as s)
+(import testkit :as tk)
+
+;; Runs one bounded command and requires its exact stdout line if supplied.
+(def- check ((argv (list str)) (marker (? str))) -> str (!fs-ro !exec)
+  (let ((r (sh/exec-timeout 120 nil argv "")))
+    (if (and (fx= (at r 0) 0) (or (null marker) (tk/has-output-line (at r 1) marker)))
+      (cat (at r 1) (at r 2))
+      (error (cat "Huffman test failed: " (format-sexp argv) "\n" (at r 1) (at r 2))))))
+
+;; Parses the named GC counter, or returns -1 when the stats line is absent.
+(def- counter ((out str) (key str)) -> i64
+  (let ((p (s/index-of out key)))
+    (if (fx< p 0) -1
+      (let* ((tail (sub out (fx+ p (len key)) (len out))) (end (s/index-of tail " ")))
+        (if (fx< end 0) -1 (or (s/parse-uint (sub tail 0 end)) -1))))))
+
+;; Compares identical setup and command-line sizes with 0 vs 1000 iterations.
+(def- no-allocation ((bin str) (phase i64)) -> bool (!fs-ro !exec)
+  (if (fx>= phase 5) t
+    (let* ((base (list bin "--gc-size" "65536" "--gc-stats" "--call" "bench" "--args"))
+           (a (check (append base (list (cat "(" (str phase) " 0000)"))) "\"ZSTD_HUFF_BENCH_OK\""))
+           (b (check (append base (list (cat "(" (str phase) " 1000)"))) "\"ZSTD_HUFF_BENCH_OK\""))
+           (init (counter a "ALLOC_BYTES=")) (full (counter b "ALLOC_BYTES=")))
+      (if (and (fx> init 0) (fx= init full) (fx= (counter a "GC_COLLECTIONS=") 0) (fx= (counter b "GC_COLLECTIONS=") 0))
+        (no-allocation bin (fx+ phase 1))
+        (error (cat "Huffman per-block allocation in phase " (str phase) ": " (str init) " -> " (str full)))))))
+
+;; Runs the production decoder, then emits a frame corpus for the reference CLI.
+(def- profile ((bin str) (dir str) (gc bool) (zstd (? str)) (cmp (? str))) -> bool (!fs-ro !exec)
+  (let* ((argv (if gc (list bin "--gc-size" "65536") (list bin)))
+         (_main (check (append argv (list "--call" "main")) "\"ZSTD_HUFF_ENCODER_OK\"")))
+    (if (or (null zstd) (null cmp)) t
+      (let* ((wire (sh/path-join dir "wire.zst")) (plain (sh/path-join dir "plain")) (decoded (sh/path-join dir "decoded"))
+             (_write (check (append argv (list "--call" "oracle" "--args" (format-sexp (list wire plain)))) "\"ZSTD_HUFF_CORPUS_OK\""))
+             (_decode (check (list "sh" "-c" "\"$1\" -q -dc -- \"$2\" > \"$3\"" "zstd-decode" zstd wire decoded) nil))
+             (_cmp (check (list cmp "-s" decoded plain) nil)))
+        t))))
+
+;; Verifies the runner did not lose a parallel child's exit status or stderr.
+(def- builds-ok ((xs (list (tuple str i64 str str i64)))) -> bool
+  (if (null xs) t
+    (let ((r (car xs)))
+      (if (fx= (at r 1) 0) (builds-ok (cdr xs))
+        (error (cat "Huffman build failed: " (at r 0) "\n" (at r 2) (at r 3)))))))
+
+;; Compiles isolated binaries in parallel, then runs bounded correctness and
+;; exact allocation checks without depending on an external codec for setup.
+(def- suite ((alien str) (dir str) (zstd (? str)) (cmp (? str))) -> bool (!io !fs-ro !exec !actors !try)
+  (let* ((src "tests/stdlib/codec/compression/zstd_huff_enc_test.aln")
+         (args (list "--strict-types" "--caps" "fs" "--lib-dir" "lib" "--file" src "--bin"))
+         (b1 (sh/path-join dir "o1")) (b2 (sh/path-join dir "o2"))
+         (jobs (list (vec "-O1" (append (list alien "-O1") args (list b1)) nil nil 120)
+                     (vec "-O2" (append (list alien "-O2") args (list b2)) nil nil 120))))
+    (and (builds-ok (sh/run-parallel 2 jobs))
+         (profile b1 dir nil zstd cmp) (profile b1 dir t zstd cmp)
+         (profile b2 dir nil zstd cmp) (profile b2 dir t zstd cmp)
+         (no-allocation b1 0) (no-allocation b2 0))))
+
+;; CLI entry wired into the stdlib zstd package, with an explicit optional-oracle skip.
+(def xa-cli-main () -> i64 (!io !fs-ro !exec !actors !try)
+  (let ((args (cdr (sys-argv))) (zstd (sh/which "zstd")) (cmp (sh/which "cmp")))
+    (cond ((not (fx= (len args) 2)) (progn (print "usage: run_zstd_huff_enc.aln ALIEN SCRATCH") 2))
+          ((null (sh/which "timeout")) (progn (tk/skip-suite! "zstd Huffman encoder" "timeout not found") 0))
+          (t (let* ((_z (if (null zstd) (print "[SKIP] zstd -dc Huffman oracle: zstd not found") nil))
+                    (_c (if (null cmp) (print "[SKIP] zstd -dc Huffman oracle: cmp not found") nil))
+                    (ok (sh/with-temp-dir-in (car (cdr args)) "zstd-huff" (lambda ((dir str)) (suite (car args) dir zstd cmp)))))
+               (if ok (progn (print (if (and zstd cmp) "PASSED" "PASSED-WITH-SKIPS")) (print "ZSTD_HUFF_MATRIX_OK") 0) 1))))))

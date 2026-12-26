@@ -1772,9 +1772,14 @@
                    (if (equal kind "zstd") (list "zstd-many") (list "lz4-many" "lz4-past-128mib")) "COMPRESSION_R54_OK"))))
     (cond
       ((equal kind "zstd")
-       (run-named-checked-codec repo-dir alien tmp-dir "zstd_checked"
-         (run-zstd-fse-enc repo-dir alien tmp-dir
-           (run-pure-wasm32-compact repo-dir alien tmp-dir name file done))))
+       (->> done
+         (run-pure-wasm32-compact repo-dir alien tmp-dir name file)
+         (run-zstd-fse-enc repo-dir alien tmp-dir)
+         (run-named-checked-codec repo-dir alien tmp-dir "zstd_checked")
+         (run-line-check repo-dir "zstd Huffman encoder literal and allocation matrix"
+           (list (sh/path-join repo-dir "build/alien-run") "--lib-dir" "lib"
+                 "tests/stdlib/codec/compression/run_zstd_huff_enc.aln" alien tmp-dir)
+           nil "ZSTD_HUFF_MATRIX_OK")))
       ((equal kind "lz4") (run-named-checked-codec repo-dir alien tmp-dir "lz4_checked" done))
       (t done))))
 
