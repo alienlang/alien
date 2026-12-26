@@ -3,6 +3,7 @@
 ;;; Runs one warmup and one timed pass, as the recorded Wave-2 counters imply (2.00x one pass of 866,988,873 calls).
 ;;; Prints `checksum=... verify=OK`, then `elapsed_us=...` for measure.aln --parse-us; exits 1 on a wrong result.
 ;;; The original Wave-2 source was never checked in: this is a reconstruction, not that file.
+;;; Usage: fib42. It takes no arguments, and any argument is an error.
 
 ;; Doubly recursive Fibonacci with no memoization.
 (def- fib ((n i64)) -> i64
@@ -13,7 +14,7 @@
   (if (null (sys-argv)) 0 n))
 
 ;; Warm up once, time the second pass, and check both against F(42).
-(def xa-cli-main () -> i64 !io
+(def- run-timed () -> i64 !io
   (let* ((warm (fib (runtime-size 42)))
          (t0 (sys-time-ns))
          (r (fib (runtime-size 42)))
@@ -23,3 +24,12 @@
     (print (cat "checksum=" (str r) (if ok " verify=OK" " verify=FAIL")))
     (print (cat "elapsed_us=" (str us)))
     (if ok 0 1)))
+
+;; Take no arguments at all. That rejects every unknown flag, flag value, number and positional before a pass runs,
+;; just as the vec harnesses reject anything but their one optional word.
+(def xa-cli-main () -> i64 !io
+  (if (null (cdr (sys-argv)))
+    (run-timed)
+    (progn
+      (print "error: usage: fib42 (no arguments)")
+      1)))

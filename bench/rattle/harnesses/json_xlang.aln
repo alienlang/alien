@@ -4,6 +4,7 @@
 ;;; Runs one warmup and one timed round trip; generation and hashing are untimed. The output SHA-256 must equal the
 ;;; `json` golden in bench/xlang/goldens.json. Prints `checksum=... verify=OK`, then `elapsed_us=...` for --parse-us.
 ;;; The original Wave-2 source was never checked in: this reconstruction keeps its documented stdlib imports.
+;;; Usage: json_xlang. It takes no arguments, and any argument is an error.
 (import sjson :as json)
 (import crypto :as crypto)
 
@@ -26,7 +27,7 @@
   (if (null (sys-argv)) "" s))
 
 ;; Warm up once, time the second round trip, and check both outputs against the pinned digest.
-(def xa-cli-main () -> i64 !io
+(def- run-timed () -> i64 !io
   (let* ((input (json-text 0 65536 (strbuf-push-byte! (strbuf-new 12582912) 91)))
          (want "e97dc188c93c4da9fb13b657a10f17e779e5ca7208e25f032770126f6f29466a")
          (warm (crypto/sha256-hex (round-trip (runtime-input input))))
@@ -39,3 +40,12 @@
     (print (cat "checksum=" got (if ok " verify=OK" " verify=FAIL")))
     (print (cat "elapsed_us=" (str us)))
     (if ok 0 1)))
+
+;; Take no arguments at all. That rejects every unknown flag, flag value, number and positional before a pass runs,
+;; just as the vec harnesses reject anything but their one optional word.
+(def xa-cli-main () -> i64 !io
+  (if (null (cdr (sys-argv)))
+    (run-timed)
+    (progn
+      (print "error: usage: json_xlang (no arguments)")
+      1)))
