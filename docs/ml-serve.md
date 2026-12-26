@@ -137,9 +137,31 @@ Hopper H100 SXM5 80GB (`sm_90a`, 132 SMs, 228 KB SMEM) Native WGMMA + Outer-128 
 - `M=384..1024`: `17.44` to `29.93 ms / 32L` (`1.50x` to `2.35x` vs baseline, peaking at `477.5 TFLOPS` effective W4A16 including dequant at `M=1024`)
 - Hopper decode attention (`k_gqa_flash_decode_fused4w`, `kv=640`): `1.09x` to `1.30x` faster than split-K across `B=12..32`; zero-atomic fused epilogues `1.66x` to `1.81x` (`silu`) and `1.43x` to `1.51x` (`add_rmsnorm`) faster.
 
-## Pillar 2: GPU-Resident AlienFSM Structured JSON (`bench/ml/serve/bench_fsm_structured.py`)
+## Pillar 2: GPU-Resident AlienFSM Structured JSON (`bench/ml/serve/bench_fsm_structured.aln`)
 
 Completion-length disclosure: Because AlienFSM emits compact canonical JSON without pretty-printing whitespace, mean constrained completion lengths are shorter than vLLM/SGLang (Llama-3.1: AlienServe `54.1` tokens vs vLLM `86.7` and SGLang `86.8`; Qwen3-8B: AlienServe `70.3` tokens vs vLLM `82.5` and SGLang `82.5`). All throughput metrics are reported in generated output tokens per second on identical prompts and JSON schemas.
+
+[`bench/ml/serve/bench_fsm_structured.aln`](../bench/ml/serve/bench_fsm_structured.aln) launches a server, times the first
+two requests with the schema (cold and cached grammar), and streams completions with and without it for
+`B=1, 4, 16, 32, 64`. It checks each constrained completion against the schema, then stops the server and writes the report:
+
+```bash
+build/alien-run --lib-dir lib --lib-dir bench/ml/serve bench/ml/serve/bench_fsm_structured.aln \
+  --engine alien-serve --port 18151 --out fsm.json --launch-cmd "$SERVER --port 18151"
+```
+
+`--launch-cmd` takes quotes, backslashes and leading `NAME=value` words, but runs no shell. A completion that breaks the
+schema is counted in the report, while a failed request also makes the exit status `1`. The runner needs Linux: it starts
+the server stopped in its own session, waits for its guard process to acknowledge tracking the server's `(pid, starttime)`,
+session, and stdout/stderr pipe inodes via `/proc` before sending `SIGCONT`, excludes pre-existing children of the runner,
+keeps the guard alive from the preflight writability probe through atomic report publication (removing any armed probe or
+staged file on fatal signals, and stopping every tracked process afterward), and polls `/proc` (5 ms
+during startup, 250 ms steady-state once ready) so `exec env -i` servers and fast-exiting wrappers whose descendants retain
+the server's environment tag, session, or stdout/stderr pipe inode are stopped even if the runner is killed with `SIGKILL`
+during startup. Narrow Linux `/proc` boundary (without cgroups or a `PR_SET_CHILD_SUBREAPER` call in the runtime): at any
+time, including startup (between `/proc` polls, or inside a server's `SIGTERM` handler), a grandchild that simultaneously
+clears its environment (`env -i`), calls `setsid`, closes stdout/stderr (no tracked server pipe inode), and whose parent exits
+before the next `/proc` scan cannot be attributed via `/proc` alone.
 
 Llama-3.1-8B-Instruct BF16 Structured JSON (cold compile overhead `265.4 ms` vs vLLM `1,176.4 ms`, SGLang `132.5 ms`; `261/262` valid under `max_tokens=96`):
 

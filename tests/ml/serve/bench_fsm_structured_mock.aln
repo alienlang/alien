@@ -1,0 +1,212 @@
+;;; tests/ml/serve/bench_fsm_structured_mock.aln -- Mock of an OpenAI-compatible server for bench_fsm_structured_test.aln,
+;;; on loopback TCP sockets. It streams each answer as server-sent events. Usage, after a build with --acr:
+;;;   bench_fsm_structured_mock PORT DIR [MODE...]   (without arguments it prints a free port and exits)
+;;; It appends every request to DIR/requests. The first requests of a batch get no answer before as many of them have arrived
+;;; as the batch must run at a time, so a client that sends fewer at a time waits forever. If it sends more, that is noted in
+;;; DIR/excess. The first request with the schema waits 150 ms, and each text in the batches for B=1 follows 5 ms behind the
+;;; one before. The file DIR/models or DIR/stream, if it exists, is sent as it is instead of the response to GET, or to POST
+;;; except for the warmup. Every request is logged before it is answered, which takes long when the file system stalls. The
+;;; times that the test compares with those of the client contain that: DIR/cold_ms and DIR/warm_ms up to the first text, and
+;;; DIR/b1_ms and DIR/last_ms for the first and the last batch. Each starts before the log is written, and its own file is
+;;; written behind its end, but DIR/last_ms before the last answer ends, because the client then stops this server. Modes:
+;;;   loading    refuse connections for 300 ms, answer twice with status 503 (the body has no length), then list no model
+;;;   exit       exit with status 7 at once, with a last line on both outputs
+;;;   exit-post  exit with status 9 at the first POST    exit-batch  exit with status 5 in the batch for B=16
+;;;   broken     answer request 3 of the batches with the schema from B=4 on with status 503
+;;;   plain      send events without the chunked coding, with "\r\n", comments and other fields, 3 bytes per write
+;;;   stubborn   ignore SIGTERM                          chatty      first write 1 MiB to each output
+;;;   stray      start "sleep 300.PORT" in another session and with an empty environment
+;;;   slow       take 250 ms to log each of the first 8 requests with the schema, and to write each file with a time but the last
+(import acr_net :as net)
+(import sjson :as j)
+(import bench_fsm_structured_core :as core)
+(import bench_fsm_structured_core_checks :as checks)
+
+(type StrList (list str))
+
+;; Port, directory and modes.
+(struct Mock (port i64) (dir str) (modes StrList))
+
+;; What a connection may do next: answer a request, which is number n of the POST requests from 0 or -1 for others, or end.
+(data Turn (Go (n i64)) (Bye))
+
+;; What a connection reports: a request that has arrived, or that it is about to end its answer for POST number n.
+(data Report (Arrived (request str) (from (pid Turn))) (Leaving (n i64) (from (pid Turn))))
+
+;; True in a mode.
+(def- mode-p ((m Mock) (mode str)) -> bool
+  (not (null (member mode (mock-modes m)))))
+
+;; Sleep.
+(def- nap ((ms i64)) -> bool !actors
+  (recv-match ((:after ms) t)))
+
+;; Read a request up to the end of its body.
+(def- read-request ((fd i64) (text str)) -> str !io
+  (let* ((end (string-find text "\r\n\r\n" 0)) (at-size (string-find text "Content-Length: " 0))
+         (size (if (or (fx< end 0) (fx< at-size 0)) 0 (string-to-number (sub text (fx+ at-size 16) (string-find text "\r" at-size))))))
+    (if (and (fx>= end 0) (>= (len text) (+ (+ end 4) size)))
+      text
+      (let ((data (net/acr-tcp-read-opt fd 65536 5000)))
+        (if (or (null data) (equal data "")) text (read-request fd (cat text data)))))))
+
+;; Send a text with writes of step bytes.
+(def- send-text ((fd i64) (text str) (i i64) (step i64)) -> bool !io
+  (if (fx>= i (len text)) t
+    (progn (net/acr-tcp-write-opt fd (sub text i (if (fx< (fx+ i step) (len text)) (fx+ i step) (len text))) 5000)
+           (send-text fd text (fx+ i step) step))))
+
+;; Send an event.
+(def- send-event ((m Mock) (fd i64) (data str)) -> bool !io
+  (if (mode-p m "plain")
+    (send-text fd (cat ": ping\r\n\r\nid: 1\r\nevent: message\r\ndata:" data "\r\n\r\n") 0 3)
+    (let ((event (cat "data: " data "\n\n"))) (send-text fd (cat (checks/hex (len event)) "\r\n" event "\r\n") 0 1000000))))
+
+;; Send the pieces of a text, with a pause before each one but the first.
+(def- send-pieces ((m Mock) (fd i64) (parts StrList) (pause i64) (first bool)) -> bool (!io !actors)
+  (or (null parts)
+      (progn (if (not (or first (fx= pause 0))) (nap pause))
+             (send-event m fd (checks/delta (car parts)))
+             (send-pieces m fd (cdr parts) pause nil))))
+
+;; Milliseconds since a monotonic time in nanoseconds.
+(def- since ((start i64)) -> i64 !io
+  (fx/ (fx- (net/acr-monotonic-ns) start) 1000000))
+
+;; Write a time in milliseconds to a new file. An old one may be read-only, after a run with another umask.
+(def- write-ms ((m Mock) (name str) (ms i64)) -> bool (!fs !actors)
+  (let ((path (cat (mock-dir m) name)))
+    (if (and (mode-p m "slow") (not (equal name "/last_ms"))) (nap 250))
+    (fd-unlinkat -100 path 0)
+    (write-file path (str ms))
+    t))
+
+;; Stream the answer to POST request n, which arrived at the monotonic time t0 in ns. It counts as ended before the client
+;; can know that it has.
+(def- stream ((m Mock) (fd i64) (request str) (n i64) (t0 i64) (hub (pid Report))) -> bool (!io !fs !actors)
+  (let* ((body (cdr (j/decode (sub request (fx+ (string-find request "\r\n\r\n" 0) 4) (len request)))))
+         ((seed i64) (j/jget-int body "seed" 0)) (constrained (has body "response_format")) (text (checks/answer seed constrained))
+         ((me (pid Turn)) (self)))
+    (send-text fd (cat "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n" (if (mode-p m "plain") "\r\n" "Transfer-Encoding: chunked\r\n\r\n")) 0 1000000)
+    (send-event m fd "{\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"}}],\"usage\":null}")
+    (if (fx= n 2) (nap 150))
+    (let ((ms (since t0)))
+      (send-pieces m fd (checks/pieces text 0 60) (if (and (fx>= n 4) (fx< n 16)) 5 0) t)
+      (if (or (fx= n 2) (fx= n 3)) (write-ms m (if (fx= n 2) "/cold_ms" "/warm_ms") ms)))
+    (send-event m fd (checks/usage (checks/tokens seed)))
+    (send hub (Leaving n me))
+    (recv-match ((Bye) t))
+    (send-event m fd "[DONE]")
+    (if (mode-p m "plain") t (send-text fd "0\r\n\r\n" 0 100))))
+
+;; True for request 3 of a batch with the schema and more than one request at a time.
+(def- broken-p ((m Mock) (request str) (n i64)) -> bool
+  (and (mode-p m "broken") (fx>= n 16) (fx>= (string-find request "\"seed\": 1003" 0) 0) (fx>= (string-find request "\"response_format\"" 0) 0)))
+
+;; Answer a request, which arrived at the monotonic time t0 in ns, on its connection.
+(def- answer ((m Mock) (fd i64) (request str) (n i64) (t0 i64) (hub (pid Report))) -> bool (!io !fs !actors)
+  (let ((raw (cat (mock-dir m) (if (fx< n 0) "/models" "/stream"))) (body (checks/models-json)) ((me (pid Turn)) (self)))
+    (cond ((and (not (null (sys-stat raw))) (or (fx< n 0) (fx>= n 2))) (send-text fd (read-file raw) 0 1000000))
+          ((broken-p m request n)
+           (send hub (Leaving n me))
+           (recv-match ((Bye) t))
+           (send-text fd (cat "HTTP/1.1 503 Busy\r\nContent-Length: " (str (len (checks/busy-text))) "\r\n\r\n" (checks/busy-text)) 0 1000000))
+          ((fx>= n 0) (stream m fd request n t0 hub))
+          ((string-eq-at request 0 "GET /v1/models ")
+           (send-text fd (cat "HTTP/1.1 200 OK\r\nContent-Length: " (str (len body)) "\r\n\r\n" body) 0 1000000))
+          (t (send-text fd "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n" 0 1000)))))
+
+;; Serve one connection. The hub answers a GET request while the server loads with a turn of -2 or -3.
+(def- serve ((m Mock) (fd i64) (hub (pid Report))) -> bool (!io !fs !actors)
+  (let* ((request (read-request fd "")) (t0 (net/acr-monotonic-ns)) ((me (pid Turn)) (self)))
+    (if (not (equal request ""))
+      (progn
+        (send hub (Arrived request me))
+        (recv-match
+          ((Go n)
+           (cond ((fx= n -2) (send-text fd "HTTP/1.0 503 Loading\r\n\r\nloading" 0 100))
+                 ((fx= n -3) (send-text fd "HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\n{\"data\":[]}" 0 100))
+                 (t (answer m fd request n t0 hub)))))))
+    (net/acr-tcp-close fd)))
+
+;; Accept connections, each of which gets an actor.
+(def- accept ((m Mock) (listener i64) (hub (pid Report))) -> bool (!io !fs !actors)
+  (let ((fd (net/acr-tcp-accept-opt listener -1)))
+    (if (not (null fd)) (spawn (lambda () -> bool (serve m fd hub)) nil))
+    (accept m listener hub)))
+
+;; Requests at a time in the batch of POST request n, and the number of that request in the batch.
+(def- place ((n i64) (todo (list (pair i64 i64)))) -> (pair i64 i64)
+  (cond ((fx< n 2) (cons 1 n))
+        ((fx< n 4) (cons 1 (fx- n 2)))
+        (t (place-in (fx- n 4) todo))))
+
+;; The same behind the first 4 requests.
+(def- place-in ((n i64) (todo (list (pair i64 i64)))) -> (pair i64 i64)
+  (if (null todo) (cons 0 n)
+    (let ((total (cdr (car todo))))
+      (if (fx< n (fx* 2 total)) (cons (car (car todo)) (fxmod n total)) (place-in (fx- n (fx* 2 total)) (cdr todo))))))
+
+;; Let waiting requests go.
+(def- release ((waiting (list (pair i64 (pid Turn))))) -> bool !actors
+  (or (null waiting) (progn (send (cdr (car waiting)) (Go (car (car waiting)))) (release (cdr waiting)))))
+
+;; Coordinate all connections, and return the exit status. gets and posts count the requests, running those without an end,
+;; waiting holds the ones without an answer, and start holds the monotonic start ns of the first batch (post 4..9) or the last
+;; one (post 400..527).
+(def- hub ((m Mock) (gets i64) (posts i64) (running i64) (waiting (list (pair i64 (pid Turn)))) (start i64)) -> i64 (!io !fs !actors)
+  (recv-match
+    ((Leaving n from)
+     (let ((ms (since start)))
+       (if (and (fx= posts 528) (fx= running 1)) (write-ms m "/last_ms" ms))
+       (send from (Bye))
+       (if (fx= n 9) (write-ms m "/b1_ms" ms)))
+     (hub m gets posts (fx- running 1) waiting start))
+    ((Arrived request from)
+     (let* ((post (string-eq-at request 0 "POST /v1/chat/completions ")) (spot (place posts (core/batches)))
+            (size (car spot)) (all (cons (cons posts from) waiting))
+            (next-start (if (and post (or (fx= posts 4) (fx= posts 400))) (net/acr-monotonic-ns) start)))
+       (if (and (mode-p m "slow") (fx>= posts 2) (fx< posts 10)) (nap 250))
+       (append-file (cat (mock-dir m) "/requests") (cat request "\n"))
+       (cond
+         ((not post)
+          (send from (Go (if (and (mode-p m "loading") (fx< gets 4)) (if (fx< gets 2) -2 -3) -1)))
+          (hub m (fx+ gets 1) posts running waiting next-start))
+         ((mode-p m "exit-post") 9)
+         ((and (mode-p m "exit-batch") (fx= posts 70)) 5)
+         (t (if (fx>= running size) (append-file (cat (mock-dir m) "/excess") (cat (str posts) "\n")))
+            (if (fx< (cdr spot) (fx- size 1))
+              (hub m gets (fx+ posts 1) (fx+ running 1) all next-start)
+              (progn (release all) (hub m gets (fx+ posts 1) (fx+ running 1) nil next-start)))))))))
+
+;; Record own pid, session, parent pid, and parent session so tests can pin that the server ran under setsid.
+(def- record-session ((dir str)) -> bool (!fs !try)
+  (let ((me (core/parse-proc (read-file "/proc/self/stat"))))
+    (if (null me) nil
+      (let* ((ppid (core/proc-parent me))
+             (par (core/parse-proc (read-file (cat "/proc/" ppid "/stat"))))
+             (psid (if (null par) "" (core/proc-session par))))
+        (write-file (cat dir "/server_session") (cat (core/proc-pid me) " " (core/proc-session me) " " ppid " " psid))
+        t))))
+
+;; Listen, and act out the modes that concern the start.
+(def- start ((m Mock)) -> i64 (!io !fs !exec !try !actors)
+  (if (mode-p m "exit")
+    (progn (write-stdout "loading weights\n") (print-err "out of memory") 7)
+    (progn
+      (xa-try (lambda () -> bool (record-session (mock-dir m))))
+      (if (mode-p m "stubborn") (net/acr-signal-arm))
+      (if (mode-p m "stray") (proc-spawn (list "env" "-i" "setsid" "sleep" (cat "300." (str (mock-port m))))))
+      (if (mode-p m "chatty") (progn (write-stdout (checks/fill "noise\n" 1048576)) (print-err (checks/fill "noise\n" 1048576))))
+      (if (mode-p m "loading") (nap 300))
+      (let ((listener (car (or (net/acr-tcp-listen-opt (mock-port m)) (error "cannot listen")))) ((me (pid Report)) (self)))
+        (write-stdout "listening\n")
+        (spawn (lambda () -> bool (accept m listener me)) nil)
+        (hub m 0 0 0 nil 0)))))
+
+;; Entry.
+(def xa-cli-main () -> i64 (!io !fs !exec !try !actors)
+  (let ((args (cdr (sys-argv))))
+    (if (null args)
+      (progn (print (cdr (or (net/acr-tcp-listen-opt 0) (error "cannot listen")))) 0)
+      (start (make-mock (int (string-to-number (car args))) (cadr args) (cddr args))))))
