@@ -10,7 +10,8 @@
     desc-wrap-vec-theme2 desc-wrap-vec-theme3 desc-adt-st-a desc-adt-st-b
     desc-unused-i59 desc-list-i59 desc-rec-v1 desc-rec-v2 desc-mut-adt-v2 desc-mut-adt-wide-v2 desc-adt-struct-v2
     build-v2-schema build-v3-migrating build-v1-trap-view
-    build-theme-mod build-scalar-mod build-wrap-mod build-adt-mod build-counter-mod build-rec-mod build-ret-ambc
+    build-theme-mod build-scalar-mod build-nested-mod build-wrap-mod build-adt-mod build-counter-mod build-rec-mod
+    build-ret-ambc
     snap-take snap-assert-unchanged snap-free check-struct-i59-str
     amdp-hdr-init! amdp-append-fn)
 
@@ -196,6 +197,23 @@
       (bc/bc-emit-update-id! (bc/bc-fn b 2 8 1))
       (bc/bc-emit-box-view! (bc/bc-fn b 1 16 2) 100)
       (let ((out (bc/bc-build b))) (bc/bc-free b) out)))
+
+  ;; Build a module whose State is the i59 `v` inside `depth` one-element vecs. `extra` adds an unused named type, which
+  ;; changes the schema but not the State.
+  (def build-nested-mod ((depth i64) (v i64) (extra bool)) -> (pair int i64) (!io !ffi)
+    (let ((b (bc/bc-new)))
+      (bc/bc-desc-list! b (append (if extra (list 1 0 6 1 0 85 0 0) (list 0 0)) (nested-texpr depth)))
+      (let ((f (bc/bc-fn b 0 4 0)))
+        (bc/bc-ld! f 0 v)
+        (wrap-vecs! f depth)
+        (bc/bc-ret! f 0))
+      (bc/bc-emit-update-id! (bc/bc-fn b 2 8 1))
+      (bc/bc-emit-box-view! (bc/bc-fn b 1 16 2) 100)
+      (let ((out (bc/bc-build b))) (bc/bc-free b) out)))
+  (def- nested-texpr ((depth i64)) -> (list i64)
+    (if (fx= depth 0) (list 2) (cons 5 (nested-texpr (fx- depth 1)))))
+  (def- wrap-vecs! ((f (pair int i64)) (depth i64)) -> i64 (!io !ffi)
+    (if (fx= depth 0) 0 (progn (bc/bc-mkvec! f 0 0 1) (wrap-vecs! f (fx- depth 1)))))
 
   ;; Build Wrap{items: (vec Theme)} module using Theme2 or Theme3.
   (def build-wrap-mod ((use-t3 bool)) -> (pair int i64) (!io !ffi)

@@ -1,10 +1,14 @@
 #!/usr/bin/env alien-run
 ;;; Exercise the live C-ABI delta applicator over bounded AMBC/AMDP v1 inputs: parity, limit boundaries,
 ;;; exact-exit source mutants and a fail-closed 8-target object ABI audit at -O2 and -Os. The AMDP cursor and writer
-;;; and the AMSD migration walkers are also compared with an embedded C11 oracle on random and corrupted inputs.
+;;; and the AMSD migration walkers are also compared with an embedded C11 oracle on random and corrupted inputs. The
+;;; State migration itself runs under the pure-Alien driver reload_migrate_cases.aln, and a corpus it records is
+;;; replayed on AArch64 and in the Wasm interpreter.
 (import sh :as sh)
 (import str :as s)
 (import leaf_obj_audit :as oa)
+(import result :as r)
+(import wasm :as w)
 
 ;; Each record carries two wire buffers, the output cap, and the expected status.
 (def- row ((base str) (patch str) (cap i64) (rc i64)) -> str
@@ -908,6 +912,71 @@
     (vec "(< h (at hs i))" "(> h (at hs i))" 9)
     (vec "(set! changed 1)" "(set! changed 0)" 9)))
 
+;; One-site mutants of the State migration, each with the exit status of the reload_migrate_cases.aln family that must
+;; reject it: 1 pinned batches, 2 depth, 3 block size and tagged addresses, 4 wide structs, 5 edge cases, 7 default
+;; heights.
+(def- migrate-mutations () -> (list (tuple str str i64))
+  (list
+    (vec "(if (or (!= (bit-and w 65535) tag) (> n (- room p))) (return -1))"
+         "(if (or (!= (bit-and w 255) tag) (> n (- room p))) (return -1))" 1)
+    (vec "(return (if (= (bit-and n 7) 0) p -1))" "(return p)" 5)
+    (vec "(return (if (= n 16) p -1))" "(return (if (>= n 16) p -1))" 5)
+    (vec "(return (if (= (+ (shl (load-u32 h (+ p 12)) 3) 8) n) p -1))" "(return p)" 1)
+    (vec "(if (> e cap) (return -7))" "(if (>= e cap) (return -7))" 1)
+    (vec "(if (> e (len h)) (return -7))" "(if (>= e (len h)) (return -7))" 1)
+    (vec "(field-put! RlMig work st 0 (if (< left 0) 0 left))" "(field-put! RlMig work st 0 left)" 1)
+    (vec "(if (< left 0) (return -5))" "(if (<= left 0) (return -5))" 1)
+    ;; The name scan and the hash table.
+    (vec "(if (or (!= (bit-and w 65535) 2) (> (shr w 32)" "(if (or (!= (bit-and w 255) 2) (> (shr w 32)" 5)
+    (vec "(!= (bit-and (load-u64 h p) -4294901761) 68719476742) (< (- room p) 16)) (continue))"
+         "(!= (load-u64 h p) 68719476742) (< (- room p) 16)) (continue))" 5)
+    (vec "(> (shr w 32) (- room p))) -1 p)" "(> (shr w 32) room)) -1 p)" 5)
+    (vec "-4294901761) 68719476742) (< (- room p) 16)) (return -1))"
+         "-4294967041) 68719476742) (< (- room p) 16)) (return -1))" 5)
+    (vec "-4294901761) 68719476742) (< (- room p) 16)) (continue))"
+         "-4294967041) 68719476742) (< (- room p) 16)) (continue))" 5)
+    (vec "(slice-sub old h 0 (field-get RlMig old st 0))" "(slice-sub old h 0 (len h))" 5)
+    (vec "(slice-sub old h 0 (field-get RlMig old st 0))" "(slice-sub old h 0 (field-get RlMig used st 0))" 5)
+    (vec "(call-leaf rl_obj now base v 3)" "(call-leaf rl_obj live base v 3)" 5)
+    (vec "(!= (bit-and v 65535) 2) (!= (shr v 32) j)" "(!= (bit-and v 255) 2) (!= (shr v 32) j)" 5)
+    (vec "(!= (shr v 32) j)" "(< (shr v 32) j)" 1)
+    (vec "(if (!= (load-u64 nm (- j 8)) (load-u64 h (+ s j))) (break))" "(if (= 0 1) (break))" 1)
+    (vec "(if (!= (at nm (- j 1)) (at h (+ (+ s 7) j))) (break))" "(if (= 0 1) (break))" 5)
+    (vec "(set! s (bit-and (+ s 1) mask))" "(set! s (+ s 1))" 5)
+    (vec "(if (>= (call-leaf rl_scan nm live base src (- e 1) e) 0) (break))" "(if (= 0 1) (break))" 1)
+    (vec "          (set! uniq 0)\n          (set! s (call-leaf rl_key live base v))"
+         "          (set! s (call-leaf rl_key live base v))" 5)
+    (vec "(bit-and i 4294967295)) (set! uniq 0))" "(bit-and i 4294967295)) (set! uniq 1))" 1)
+    (vec "(if (and (>= e 0) (>= (field-get RlFrame next fr 0) 0))" "(if (>= e 0)" 5)
+    (vec "(if (and (> pn 4) (> n 1))" "(if (and (> pn 4) (> n 0))" 1)
+    (vec "(if (> pn 1048576) (return -9))" "(if (> pn 1048577) (return -9))" 4)
+    (vec "(if (> pn 1048576) (return -9))" "(if (>= pn 1048576) (return -9))" 4)
+    ;; Values, defaults and containers.
+    (vec "(put-u64! h (+ p 16) v)" "(put-u64! h (+ p 16) 1)" 1)
+    (vec "(call-leaf rl_new h st 6 16 0)" "(call-leaf rl_new h st 6 16 1)" 7)
+    (vec "(if (= (bit-and (- x 9) -9) 0) p -1)" "(if (= (bit-and (- x 9) -25) 0) p -1)" 1)
+    (vec "(u<= (+ (sar x 61) 1) 1)" "(u<= (+ (sar x 61) 1) 2)" 1)
+    (vec "(if (<= key 0) (return -1))" "(if (< key 0) (return -1))" 5)
+    (vec "(if (!= pos ty_pos)" "(if (= ty_pos -1)" 5)
+    (vec "(if (> k 5) -1 pos)" "(if (> k 6) -1 pos)" 1)
+    (vec "(if (!= idx (field-get RlMig ctor_type st 0))" "(if (= (field-get RlMig ctor_type st 0) -1)" 2)
+    (vec "      (field-put! RlMig flat st 0 -1)\n      (field-put! RlMig ctor_key" "      (field-put! RlMig ctor_key" 7)
+    (vec "(if (and (>= i 0) (>= left 0)" "(if (and (>= i 0) (>= 0 0)" 1)
+    (vec "(- -12 (shl n 3))" "(- -4 (shl n 3))" 1)
+    (vec "(if (> (at hs i) 2) (set! high 1))" "(if (> (at hs i) 3) (set! high 1))" 7)
+    (vec "(if (!= n 2) (set! v 1))" "(if (< n 2) (set! v 1))" 1)
+    (vec "(if (and (= kind 7) (!= n pn)) (return 0))" "(if (and (= kind 7) (> n pn)) (return 0))" 1)
+    (vec "(if (= (load-u64 h (+ p 8)) (bit-or key (shl n 32))) (set! defs (+ p 16)))"
+         "(if (= (bit-and (load-u64 h (+ p 8)) 4294967295) key) (set! defs (+ p 16)))" 1)
+    ;; Depth and the hand-off between frames.
+    (vec "(return (if (= depth 64) -9 -1))" "(return -1)" 2)
+    (vec "    (if (= depth 64) (return -9))\n    (set! k" "    (if (= depth 65) (return -9))\n    (set! k" 2)
+    (vec "(if (and (= (shr key 49) 1) (< depth 64))" "(if (and (= (shr key 49) 1) (< depth 65))" 1)
+    (vec "    (field-put! RlFrame wait fr 0 0)\n    (field-put! RlFrame next" "    (field-put! RlFrame next" 1)
+    (vec "(field-put! RlFrame wait fr 0 (if (< kind 8) op 0))" "(field-put! RlFrame wait fr 0 0)" 2)
+    (vec "(field-put! RlMig val st 0 v)\n        (return 2)"
+         "(field-put! RlMig val st 0 v)\n        (return (if (< v 0) v 2))" 3)))
+
 ;; Stop on any tool failure; in particular, a crashed test is not a semantic kill.
 (def- checked ((args (list str))) -> str (!io !exec)
   (let ((r (sh/exec-cmd args "")))
@@ -991,6 +1060,123 @@
           (error (cat "reload mutant " old " -> " (at m 1) " expected exit " (str want) ", got " (str (at r 0)) "\n"
                       (at r 1) (at r 2))))))))
 
+;; Compile the pure-Alien migration driver for the host; its only undefined symbols are the two leaves and libc.
+(def- migrate-driver ((dir str) (target str)) -> str (!io !exec !fs-ro)
+  (let ((obj (cat dir "/migrate_cases.o")))
+    (oa/need-absent (list obj))
+    (checked (list "build/alien" "--target" target "--lib-dir" "lib" "--strict-types" "--caps" "ffi,io,fs" "-O2"
+                   "--file" "tests/touch/leaf_s/reload_migrate_cases.aln" "--out-obj" obj))
+    (need-written (list obj))
+    obj))
+
+;; Compile core-leaf source `source` with the replay leaf appended.
+(def- replay-leaf ((source str) (target str) (opt str) (stem str)) -> str (!io !exec !fs !fs-ro)
+  (let ((path (cat stem ".als")) (obj (cat stem ".o")))
+    (oa/need-absent (list path obj))
+    (write-file path (cat source "\n" (read-file "tests/touch/leaf_s/reload_replay.als")))
+    (checked (list "build/alien" "--alien-s" "--hidden" "--target" target opt "--verify-ir" "--file" path
+                   "--out-obj" obj))
+    (need-written (list obj))
+    obj))
+
+;; Link the driver to one leaf object and run it, optionally under a checker; returns the exit triple.
+(def- migrate-run ((cc str) (driver str) (leaf str) (bin str) (vg (list str))) -> (vec any) (!io !exec !fs-ro)
+  (oa/need-absent (list bin))
+  (checked (list cc driver leaf "-o" bin))
+  (need-written (list bin))
+  (sh/exec-cmd (append vg (list bin)) ""))
+
+;; The unmodified leaf must reproduce every pinned digest and fixed answer.
+(def- migrate-ok ((cc str) (driver str) (leaf str) (bin str) (vg (list str))) -> i64 (!io !exec !fs-ro)
+  (let ((r (migrate-run cc driver leaf bin vg)))
+    (if (and (= (at r 0) 0) (equal (s/trim (at r 1)) "ok")) 0
+      (error (cat "State migration cases failed for " leaf ": exit " (str (at r 0)) "\n" (at r 1) (at r 2))))))
+
+;; Kill each migration mutant with the exact family that covers it.
+(def- migrate-mutate-loop ((dir str) (cc str) (target str) (source str) (driver str)
+                           (cases (list (tuple str str i64))) (k i64)) -> i64 (!io !exec !fs !fs-ro)
+  (if (null cases) k
+    (let* ((m (car cases)) (stem (cat dir "/migrate-" (str k))))
+      (if (not (= (len (s/split-str source (at m 0))) 2)) (error (cat "migration mutant site ambiguous: " (at m 0)))
+        nil)
+      (let ((r (migrate-run cc driver (replay-leaf (s/replace-all source (at m 0) (at m 1)) target "-Os" stem)
+                 (cat stem ".bin") nil)))
+        (if (= (at r 0) (at m 2)) (migrate-mutate-loop dir cc target source driver (cdr cases) (+ k 1))
+          (error (cat "migration mutant " (at m 0) " -> " (at m 1) " expected exit " (str (at m 2)) ", got "
+                      (str (at r 0)) "\n" (at r 1) (at r 2))))))))
+
+;; Run a Wasm call that must succeed, or stop with its message.
+(def- (wasm-ok a) ((x (r/Result a str))) -> a
+  (match x ((r/Ok v) v) ((r/Err e) (error e))))
+
+;; Digest of the 400 recorded migrations, as the replaced C code of f16cbb0510 computes it over the same corpus.
+(def- replay-digest () -> str "-5552815473019598266")
+
+;; Faults that each replay must notice: a hash-table lookup that finds nothing, and another hash constant.
+(def- replay-faults () -> (vec (tuple str str))
+  (vec (vec "(>= (call-leaf rl_scan nm h base src e (+ e 1)) 0) (return e))"
+             "(>= (call-leaf rl_scan nm h base src e (+ e 1)) 0) (return -1))")
+        (vec "16777619" "16777621")))
+
+;; Core-leaf source with fault `i`, or unchanged for -1.
+(def- faulty ((i i64)) -> str !fs-ro
+  (let ((source (read-file (cat (leaf-path t) ".aln"))))
+    (if (< i 0) source
+      (let ((f (at (replay-faults) i)))
+        (if (not (= (len (s/split-str source (at f 0))) 2)) (error (cat "replay fault site ambiguous: " (at f 0))) nil)
+        (s/replace-all source (at f 0) (at f 1))))))
+
+;; Replay the corpus with fault `i` in the repository's own Wasm interpreter, so it needs a linker but no JavaScript
+;; engine, and return the digest. Memory holds the corpus at 1 MiB, the arena at 2 MiB, and the migration block and
+;; type offsets above it.
+(def- wasm-digest ((dir str) (ld str) (data str) (i i64)) -> str (!io !exec !fs !fs-ro)
+  (let* ((stem (cat dir "/wasm" (str (+ i 1)))) (mod (cat stem ".wasm")))
+    (if (> (len data) 1048576) (error (cat "migration corpus overlaps the Wasm arena: " (str (len data)) " bytes")) nil)
+    (oa/need-absent (list mod))
+    (checked (list ld "--no-entry" "--export=reload_replay" "--initial-memory=4194304" "-o" mod
+                   (replay-leaf (faulty i) "wasm32-none" "-Os" stem)))
+    (need-written (list mod))
+    (let ((inst (wasm-ok (w/wasm-instantiate (wasm-ok (w/wasm-compile (read-file mod))) (map)))))
+      (w/wasm-vals-str
+        (w/wasmoutcome-vals
+          (wasm-ok (w/wasm-invoke-fuel (wasm-ok (w/wasm-memory-write inst 1048576 data)) "reload_replay"
+                     (list (w/wasm-i32 1048576) (w/wasm-i64 (len data)) (w/wasm-i32 2097152) (w/wasm-i64 262144)
+                           (w/wasm-i32 3145728) (w/wasm-i64 6760) (w/wasm-i32 3153920) (w/wasm-i32 0) (w/wasm-i64 -1))
+                     4000000000)))))))
+
+;; The intact leaf must reproduce the pinned digest on Wasm, and no faulty one may.
+(def- wasm-replay ((dir str) (data str)) -> i64 (!io !exec !fs !fs-ro)
+  (if-some (ld (oa/find-tool "wasm-ld"))
+    (let ((want (cat "i64:" (replay-digest))) (got (wasm-digest dir ld data -1)))
+      (if (not (equal got want)) (error (cat "State migration differs on Wasm: " got ", want " want)) nil)
+      (if (or (equal (wasm-digest dir ld data 0) want) (equal (wasm-digest dir ld data 1) want))
+        (error "the Wasm replay missed a planted fault") nil)
+      (print "[PASS] State migration Wasm32 replay: 400 cases give the pinned digest, 2 planted faults do not")
+      0)
+    (progn (print "[SKIP] State migration Wasm32 replay: wasm-ld not found") 0)))
+
+;; State migration at -Os and -O2 against the pins of the C code it replaced, under Valgrind, then on Wasm and its
+;; mutants. Leaves the corpus at `data` for the AArch64 run.
+(def- migrate-test ((dir str) (cc str) (target str) (data str)) -> i64 (!io !exec !fs !fs-ro)
+  (let* ((driver (migrate-driver dir target)) (source (read-file "lib/touch/am_core_reload_leaf_s.aln"))
+         (leaf (replay-leaf source target "-Os" (cat dir "/leaf-os"))))
+    (migrate-ok cc driver leaf (cat dir "/os") nil)
+    (migrate-ok cc driver (replay-leaf source target "-O2" (cat dir "/leaf-o2")) (cat dir "/o2") nil)
+    (print "[PASS] State migration: 40,000 pinned runs, depth, width, header and tagged-address cases at -Os and -O2")
+    (oa/need-absent (list data))
+    (let ((got (s/trim (checked (list (cat dir "/os") "corpus" data)))))
+      (if (not (equal got (replay-digest))) (error (cat "State migration corpus digest " got ", want " (replay-digest)))
+        nil))
+    (need-written (list data))
+    (wasm-replay dir (read-file data))
+    (if-some (vg (oa/find-tool "valgrind"))
+      (progn (migrate-ok cc driver leaf (cat dir "/vg") (list vg "-q" "--error-exitcode=99"))
+             (print "[PASS] State migration Valgrind: zero errors"))
+      (print "[SKIP] State migration Valgrind: valgrind not found"))
+    (print (cat "[PASS] State migration: " (str (migrate-mutate-loop dir cc target source driver (migrate-mutations) 0))
+                " exact-exit source mutants"))
+    0))
+
 ;; Verify the unmodified probe first, then require semantic (not crash) exits for all mutants.
 (def- mutation-test ((dir str) (cc str) (target str)) -> i64 (!io !exec !fs !fs-ro)
   (let* ((source (read-file "ext/touch/core/am_reload_leaf_s.aln"))
@@ -1024,7 +1210,7 @@
   (if core
     (vec "am_" (list "am_core_s_reload_auth_op" "am_reload_s_next" "am_reload_s_emit" "am_reload_s_hash"
                      "am_reload_s_skip_name" "am_reload_s_skip_texpr" "am_reload_s_name_eq" "am_reload_s_ctor"
-                     "am_reload_s_heights"))
+                     "am_reload_s_heights" "am_reload_s_migrate"))
     (vec "am_reload_s_" (list "am_reload_s_base" "am_reload_s_patch_words" "am_reload_s_consts"))))
 
 ;; Job for the shared 8-target object audit at one optimization level.
@@ -1042,13 +1228,16 @@
         ((equal tgt "aarch64-apple-darwin") "arm64-apple-macos14.0")
         (t "wasm32-unknown-unknown")))
 
-;; The production dev-ABI block of am_runtime.h (record and prototypes) without the visibility macro.
+;; The production dev-ABI block of am_runtime.h (record and prototypes) and the migration prototype of am_reload.c,
+;; without the visibility macro.
 (def- runtime-abi () -> str (!fs-ro)
-  (let* ((h (read-file "ext/touch/core/am_runtime.h"))
+  (let* ((h (read-file "ext/touch/core/am_runtime.h")) (c (read-file "ext/touch/core/am_reload.c"))
          (a (string-find h "typedef struct {\n    uint32_t const_count;" 0))
-         (b (if (< a 0) -1 (string-find h "#endif" a))))
-    (if (< b 0) (error "am_runtime.h AMDP ABI block not found")
-      (s/replace-all (sub h a b) "AM_CORE_LEAF_HIDDEN " ""))))
+         (b (if (< a 0) -1 (string-find h "#endif" a)))
+         (m (string-find c "AM_CORE_LEAF_HIDDEN int64_t am_reload_s_migrate(" 0))
+         (e (if (< m 0) -1 (string-find c ";" m))))
+    (if (or (< b 0) (< e 0)) (error "dev ABI block or migration prototype not found")
+      (s/replace-all (cat (sub h a b) (sub c m (+ e 1)) "\n") "AM_CORE_LEAF_HIDDEN " ""))))
 
 ;; Count llvm-readobj lines whose trimmed text is `want`.
 (def- count-lines ((ls (list str)) (want str) (n i64)) -> i64
@@ -1078,7 +1267,10 @@
         (cat "int64_t am_reload_s_ctor(const uint8_t *d_base, int64_t d_len, int64_t pos, const uint8_t *nm_base, "
              "int64_t nm_len, const uint8_t *hs_base, int64_t hs_len);")
         (cat "int64_t am_reload_s_heights(const uint8_t *d_base, int64_t d_len, const uint32_t *types, "
-             "uint8_t *hs_base, int64_t hs_len, const uint8_t *nm_base, int64_t nm_len);")))
+             "uint8_t *hs_base, int64_t hs_len, const uint8_t *nm_base, int64_t nm_len);")
+        (cat "int64_t am_reload_s_migrate(const uint8_t *d_base, int64_t d_len, const uint32_t *types, "
+             "uint8_t *h_base, int64_t h_len, const uint8_t *none_base, int64_t none_len, uint8_t *st_base, "
+             "int64_t st_len);")))
 
 ;; The three prototypes every generated delta-leaf header must declare, verbatim and in order.
 (def- delta-protos () -> (list str)
@@ -1102,6 +1294,12 @@
 (def- need-same-header ((core bool) (hdr str) (ref str)) -> bool !fs-ro
   (let* ((body (header-body (s/split-lines (read-file hdr)) nil)) (gen (if core "amreloadplan" "amreloadbase"))
          (fields (if core (append (layout-fields) (plan-fields)) (layout-fields))))
+    ;; am_reload.c allocates 13 words for the migration block and for each of its 64 frames.
+    (if (and core (not (and (s/contains body "#define rlmig_SIZEOF 104\n")
+                            (s/contains body "#define rlframe_SIZEOF 104\n")
+                            (s/contains (read-file "ext/touch/core/am_reload.c")
+                              "int64_t st[13U * (AM_AMST_MAX_DEPTH + 1U)];"))))
+      (error "migration block size differs between am_reload.c and its leaf") nil)
     (if (and (equal body ref) (s/contains body (layout-defines gen fields 0 ""))
              (= (len (s/split-str body (cat "#define " gen "_"))) (+ (len fields) 2)))
       t
@@ -1145,7 +1343,7 @@
       (if (not (= n 16)) (error (cat "AMDP ABI audit covered " (str n) "/16 objects")) nil)
       (print "[PASS]" (sh/basename (leaf-path core)) "16/16 8-target ABI audit (-O2, -Os):"
              (cat (str (len (at (leaf-set core) 1))) " hidden exports with identical prototypes, "
-                  (if core "19" "12") " layout constants, 0 UND, 0 x18/x28, C99/C11, Wasm32 0 B shadow stack"))
+                  (if core "47" "12") " layout constants, 0 UND, 0 x18/x28, C99/C11, Wasm32 0 B shadow stack"))
       0)
     (error "AMDP ABI audit requires llvm-readobj")))
 
@@ -1153,19 +1351,9 @@
 (def- bare-caller () -> str
   (cat "#include \"am_runtime.h\"\n"
        "extern const uint8_t cases[], cases_end[];\n"
-       "/* List(Nil | Cons(i64, List)): the default is Nil at height 1, and Cons sits one level above it. */\n"
-       "static int walkers(void) {\n"
-       "  static const uint8_t d[] = {7, 1, 0, 'L', 2, 0, 1, 0, 'N', 0, 0, 1, 0, 'C', 2, 0, 2, 8, 0, 0};\n"
-       "  static const uint32_t types[1] = {0U};\n"
-       "  uint8_t h[1] = {127U};\n"
-       "  if (am_reload_s_heights(d, sizeof(d), types, h, 1, NULL, -1) != 0 || h[0] != 1U) return 201;\n"
-       "  if (am_reload_s_ctor(d, sizeof(d), 0, NULL, -1, h, 1) != (1LL << 49 | 11)) return 202;\n"
-       "  if (am_reload_s_ctor(d, sizeof(d) - 1, 0, d + 13, 1, h, 1) != (2LL << 33 | 1LL << 17 | 16)) return 203;\n"
-       "  if (am_reload_s_ctor(d, sizeof(d) - 1, 0, NULL, -1, h, 1) != -1) return 204;\n"
-       "  if (am_reload_s_name_eq(d, sizeof(d), 11, d + 13, 1) != 1) return 205;\n"
-       "  if (am_reload_s_hash(d + 13, 1) != 0xC60BF9F2LL) return 206;\n"
-       "  return am_reload_s_skip_texpr(d, sizeof(d), 17) == 20 ? 0 : 207;\n"
-       "}\n"
+       "extern const uint8_t mig[], mig_end[];\n"
+       "int64_t reload_replay(const uint8_t *data, int64_t n, uint8_t *h, int64_t cap, uint8_t *st, int64_t st_len,\n"
+       "                      uint32_t *types, const uint8_t *none, int64_t none_len);\n"
        "static int run(void) {\n"
        "  const uint8_t *p = cases;\n"
        "  static uint8_t out[256];\n"
@@ -1182,7 +1370,10 @@
        "    for (size_t j = cap; j < sizeof(out); ++j) if (out[j] != 0xa5) return 254;\n"
        "    p += nb + np;\n"
        "  }\n"
-       "  return walkers();\n"
+       "  static uint8_t h[262144], st[6760] __attribute__((aligned(8)));\n"
+       "  static uint32_t types[64];\n"
+       "  int64_t x = reload_replay(mig, mig_end - mig, h, sizeof(h), st, sizeof(st), types, NULL, -1);\n"
+       "  return x == REPLAY_DIGEST ? 0 : 200;\n"
        "}\n"
        "void _start(void) {\n"
        "  register long x0 __asm__(\"x0\") = run();\n"
@@ -1191,27 +1382,38 @@
        "  __builtin_unreachable();\n"
        "}\n"))
 
-;; Run the same fixed results against the statically linked AArch64 ELF without a sysroot.
-(def- qemu-test ((dir str) (cc str)) -> i64 (!io !exec !fs !fs-ro)
+;; Link the bare caller to the core leaf with replay fault `i` and return its exit status: 200 for a wrong digest.
+(def- a64-exit ((dir str) (cc str) (lld str) (qemu str) (inputs (list str)) (i i64)) -> i64 (!io !exec !fs !fs-ro)
+  (let* ((stem (cat dir "/core" (str (+ i 1)))) (core (replay-leaf (faulty i) "aarch64-linux" "-Os" stem))
+         (bin (cat stem ".bin")))
+    (oa/need-absent (list bin))
+    (checked (append (list cc "--target=aarch64-linux-gnu" (cat "--ld-path=" lld) "-nostdlib" "-static" "-ffreestanding"
+                           "-fno-builtin" "-std=c11" "-O2" "-Wall" "-Wextra" "-Wpedantic" "-Werror" "-Wl,--gc-sections"
+                           "-ffunction-sections" "-fdata-sections" "-Iext/touch/core"
+                           (cat "-DREPLAY_DIGEST=(" (replay-digest) "LL)"))
+                     inputs (list core "-o" bin)))
+    (need-written (list bin))
+    (at (sh/exec-cmd (list qemu bin) "") 0)))
+
+;; Run the same fixed results and the recorded migrations against the statically linked AArch64 ELF without a sysroot.
+(def- qemu-test ((dir str) (cc str) (mig str)) -> i64 (!io !exec !fs !fs-ro)
   (let ((qemu (sh/find-qemu-aarch64)) (lld (oa/find-tool "ld.lld")))
     (if (and qemu lld)
-      (let* ((obj (build-leaf nil "aarch64-linux" "-Os" dir)) (core (build-leaf t "aarch64-linux" "-Os" dir))
-             (bin (cat dir "/a64"))
-             (src (cat dir "/bare.c")) (asm-file (cat dir "/cases.S")) (data (cat dir "/fixed")))
+      (let* ((src (cat dir "/bare.c")) (asm-file (cat dir "/cases.S")) (data (cat dir "/fixed"))
+             (inputs (list src asm-file "ext/touch/core/am_reload.c" (build-leaf nil "aarch64-linux" "-Os" dir))))
         (write-file data (corpus nil))
         (write-file src (bare-caller))
         (write-file asm-file (cat ".section .rodata\n.globl cases,cases_end\ncases:\n.incbin \"" data
-                                  "\"\ncases_end:\n.section .note.GNU-stack,\"\",@progbits\n"))
-        (oa/need-absent (list bin))
-        (checked (list cc "--target=aarch64-linux-gnu" (cat "--ld-path=" lld) "-nostdlib" "-static" "-ffreestanding"
-                       "-fno-builtin" "-std=c11" "-O2" "-Wall" "-Wextra" "-Wpedantic" "-Werror" "-Wl,--gc-sections"
-                       "-ffunction-sections" "-fdata-sections" "-Iext/touch/core" src asm-file
-                       "ext/touch/core/am_reload.c" obj core "-o" bin))
-        (need-written (list bin))
-        (checked (list qemu bin))
-        (print "[PASS] AMDP AArch64 QEMU: fixed corpus, output bounds and migration walkers")
+                                  "\"\ncases_end:\n.balign 8\n.globl mig,mig_end\nmig:\n.incbin \"" mig
+                                  "\"\nmig_end:\n.section .note.GNU-stack,\"\",@progbits\n"))
+        (let ((got (list (a64-exit dir cc lld qemu inputs -1) (a64-exit dir cc lld qemu inputs 0)
+                         (a64-exit dir cc lld qemu inputs 1))))
+          (if (not (equal got (list 0 200 200)))
+            (error (cat "AArch64 exits, intact and with two replay faults: " (str got) ", want (0 200 200)")) nil))
+        (print "[PASS] AMDP AArch64 QEMU: fixed corpus and output bounds")
+        (print "[PASS] State migration AArch64 replay: 400 cases give the pinned digest, 2 planted faults do not")
         0)
-      (progn (print "[SKIP] AMDP AArch64 QEMU: qemu-aarch64 or ld.lld not found") 0))))
+      (progn (print "[SKIP] AMDP and State migration AArch64 QEMU: qemu-aarch64 or ld.lld not found") 0))))
 
 ;; Direct-mode boundary rows (checked before any hash) on one built probe, optionally under Valgrind.
 (def- direct-rows ((bin str) (rows str) (vg (? str))) -> str (!io !exec)
@@ -1284,7 +1486,8 @@
       (direct-rows o2-bin rows nil))
     (print "[PASS] AMDP -Os/-O2 statuses, truncations, output bounds, limit boundaries and generated host header")
     (oracle-legs od (opt-dir dir "-O2") cc san-cc)
-    (qemu-test (subdir dir "qemu") cc)
+    (migrate-test (subdir dir "migrate") cc target (cat dir "/migrations"))
+    (qemu-test (subdir dir "qemu") cc (cat dir "/migrations"))
     (abi-gate nil (subdir dir "abi") cc (header-body (s/split-lines (read-file (cat od "/am_reload_leaf_s.h"))) nil))
     (abi-gate t (subdir dir "abi-core") cc
               (header-body (s/split-lines (read-file (cat od "/am_core_reload_leaf_s.h"))) nil))

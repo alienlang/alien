@@ -742,6 +742,11 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
     `<= 64 MiB` boundaries (`43,663 x 7 * 7 x 128` and `60k x 70k` deg=8 rejected to `ns=1`), `> 75%` dominant-row
     fallback, all-strip STFT power, all-row DCT-II, and long-kernel `nb >= 8` OLA coverage verified across `-O1`,
     `-O2`, `GC64K`, AArch64 QEMU, and `ALIEN_POOL_MAX_WORKERS=1,4,8,16`.
+- Moved the [AlienTouch](touch.md) hot-reload State migration from C to freestanding Typed Alien-S. The recursion is now
+  an explicit 64-level stack, and `ext/touch/core/am_reload.c` loses 234 lines. Migrating large lists and structs is up to
+  43% faster natively. The dev web engine grows by 7 KB (3.2 KB gzipped); release builds are byte-identical. A pure-Alien
+  driver checks results, arena layout and errors against digests of the replaced C code, and replays cases on AArch64
+  and Wasm.
 - Improved AArch64 NEON/FP code generation and media/checksum leaf kernels across `src/be/a64/` (`xa_be_a64_prog_a.aln`,
   `xa_be_a64_prog_b.aln`, `xa_be_a64_r5_leaf.aln`, `xa_be_a64_media_leaf.aln`, `xa_be_a64_api_b.aln`): added
   `v-dup-elt` CSE/hoisting, indexed `FMUL`/`FMLA` lane folding, Q-register `LDP`/`STP` pairing, `FADDP`/`FCVTL2`

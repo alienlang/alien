@@ -275,17 +275,650 @@
 ;; Lower the default tree heights `hs` of all types (all 127 on entry) to their fixed point in at most 64 rounds. `nm`
 ;; must be the negative-length span that selects default constructors. Returns 0, or -1 if a type is malformed.
 (def am_reload_s_heights ((d (slice u8)) (types (ptr u32)) (hs (slice u8 mut)) (nm (slice u8))) -> i64
-  (let ((round i64 64) (i i64 0) (changed i64 0))
+  (let ((round i64 64) (i i64 0) (changed i64 0) (high i64 0))
     (while (> round 0)
       (if (< i (len hs))
         (let* ((key i64 (call-leaf am_reload_s_ctor d (ptr-load-u32 types i) nm hs)) (h i64 (shr key 49)))
           (if (< key 0) (return -1))
           (if (and (!= key 0) (< h (at hs i)))
             (progn (put! hs i (bit-and h 127)) (set! changed 1)))
+          (if (> (at hs i) 2) (set! high 1))
           (set! i (+ i 1)))
         (progn
-          (if (= changed 0) (return 0))
+          ;; The first round finds every height of 1, so once all are 1 or 2 none can fall any further.
+          (if (or (= changed 0) (= high 0)) (return 0))
           (set! changed 0)
+          (set! high 0)
           (set! i 0)
           (set! round (- round 1)))))
+    (return 0)))
+
+;; Migration block at the start of `st`. am_reload.c fills the first nine words: the frame arena's address and used
+;; bytes, the work budget, the kept and defaulted counts, the old AMST value (replaced by the result), its default, the
+;; root type offset and the type count. `flat` is the last default block that can be copied, or -1, `old` the arena use
+;; before migration, and `ctor_key` the last default constructor, for type `ctor_type`.
+(struct-layout RlMig
+  (base i64)
+  (used i64)
+  (work i64)
+  (kept i64)
+  (dflt i64)
+  (val i64)
+  (def i64)
+  (root i64)
+  (types i64)
+  (flat i64)
+  (old i64)
+  (ctor_type i64)
+  (ctor_key i64))
+
+;; One open container; the frame of depth 1..64 starts at depth * (sizeof RlFrame) in `st`. Both structs have 13 words,
+;; like the array in am_reload.c. `src` is its old elements or name pairs (`pn` of them, in hash table `ht` or -1),
+;; `defs` its default fields or -1, `old` the current child's old value slot or -1, and `next` the pair to try first or
+;; -1. `kind` is the AMSD tag, plus 8 for a default being built. `wait` is 1 while the current child's default is built.
+(struct-layout RlFrame
+  (pos i64)
+  (i i64)
+  (n i64)
+  (vals i64)
+  (src i64)
+  (pn i64)
+  (ht i64)
+  (defs i64)
+  (tag i64)
+  (kind i64)
+  (old i64)
+  (wait i64)
+  (next i64))
+
+;; Offset of the object `v` points to, or -1 unless its tag, header and whole payload check out inside `h`, the used
+;; part of the frame arena (id 0) at address `base`. The same rules as am_val_obj; a new module's init() builds only
+;; frame objects.
+(def- rl_obj ((h (slice u8)) (base i64) (v i64) (tag i64)) -> i64
+  (if (< (len h) 8) (return -1))
+  (let ((p i64 (- (- v base) tag)) (room i64 (- (len h) 8)))
+    (if (or (!= (bit-and v 7) tag) (u> p room)) (return -1))
+    (let* ((w i64 (load-u64 h p)) (n i64 (shr w 32)))
+      (if (or (!= (bit-and w 65535) tag) (> n (- room p))) (return -1))
+      (if (= tag 2) (return p))
+      (if (= tag 3) (return (if (= (bit-and n 7) 0) p -1)))
+      (if (= tag 6) (return (if (= n 16) p -1)))
+      (if (< n 8) (return -1))
+      (return (if (= (+ (shl (load-u32 h (+ p 12)) 3) 8) n) p -1)))))
+
+;; Reserve `n` bytes of the arena, rounded up to 8. Returns their offset, or -7 when they do not fit.
+(def- rl_raw ((cap i64) (st (slice u8 mut)) (n i64)) -> i64
+  (if (< (len st) (sizeof RlMig)) (return -7))
+  (let* ((p i64 (field-get RlMig used st 0)) (e i64 (+ p (bit-and (+ n 7) -8))))
+    (if (> e cap) (return -7))
+    (field-put! RlMig used st 0 e)
+    (return p)))
+
+;; Charge 1 + `units` work, then allocate an object of `n` payload bytes. Returns its offset, -5 or -7.
+(def- rl_new ((h (slice u8 mut)) (st (slice u8 mut)) (tag i64) (n i64) (units i64)) -> i64
+  (if (or (< (len h) 8) (< (len st) (sizeof RlMig))) (return -7))
+  (let ((left i64 (- (- (field-get RlMig work st 0) 1) units)))
+    (field-put! RlMig work st 0 (if (< left 0) 0 left))
+    (if (< left 0) (return -5))
+    (let* ((p i64 (field-get RlMig used st 0)) (e i64 (+ p (bit-and (+ n 15) -8))))
+      (if (> e (len h)) (return -7))
+      (field-put! RlMig used st 0 e)
+      (put-u64! h p (bit-or tag (shl n 32)))
+      (return p))))
+
+;; Offset of the key string of the pair `v`, or -1 when either object is malformed: two rl_obj checks in one.
+(def- rl_key ((h (slice u8)) (base i64) (v i64)) -> i64
+  (if (< (len h) 8) (return -1))
+  (let ((room i64 (- (len h) 8)) (p i64 (- (- v base) 6)) (w i64 0))
+    ;; A 16-byte pair has the header 6 | 16 << 32, whatever its flags.
+    (if (or (!= (bit-and v 7) 6) (u> p room)) (return -1))
+    (if (or (!= (bit-and (load-u64 h p) -4294901761) 68719476742) (< (- room p) 16)) (return -1))
+    (set! w (load-u64 h (+ p 8)))
+    (set! p (- (- w base) 2))
+    (if (or (!= (bit-and w 7) 2) (u> p room)) (return -1))
+    (set! w (load-u64 h p))
+    (return (if (or (!= (bit-and w 65535) 2) (> (shr w 32) (- room p))) -1 p))))
+
+;; Value slot of the first pair keyed `nm` among vec elements `e` up to `n` of `src`, or -1. It repeats the checks of
+;; rl_key because every field lookup ends here.
+(def- rl_scan ((nm (slice u8)) (h (slice u8)) (base i64) (src i64) (e i64) (n i64)) -> i64
+  (if (or (< (len h) 8) (< (len nm) 0)) (return -1))
+  (let ((room i64 (- (len h) 8)) (i i64 e))
+    (while (< i n)
+      (let* ((v i64 (load-u64 h (+ src (shl i 3)))) (p i64 (- (- v base) 6)))
+        (set! i (+ i 1))
+        ;; A 16-byte pair has the header 6 | 16 << 32, whatever its flags.
+        (if (or (!= (bit-and v 7) 6) (u> p room)) (continue))
+        (if (or (!= (bit-and (load-u64 h p) -4294901761) 68719476742) (< (- room p) 16)) (continue))
+        (set! v (load-u64 h (+ p 8)))
+        (let ((s i64 (- (- v base) 2)) (j i64 (len nm)))
+          (if (or (!= (bit-and v 7) 2) (u> s room)) (continue))
+          (set! v (load-u64 h s))
+          (if (or (!= (bit-and v 65535) 2) (!= (shr v 32) j) (> j (- room s))) (continue))
+          (while (> j 7)
+            (if (!= (load-u64 nm (- j 8)) (load-u64 h (+ s j))) (break))
+            (set! j (- j 8)))
+          (if (< j 8)
+            (while (> j 0)
+              (if (!= (at nm (- j 1)) (at h (+ (+ s 7) j))) (break))
+              (set! j (- j 1))))
+          (if (= j 0) (return (+ p 16))))))
+    (return -1)))
+
+;; The same lookup through the hash table `ht` of `pn` pairs. Returns the index of the pair, or -1.
+(def- rl_probe ((nm (slice u8)) (h (slice u8)) (base i64) (src i64) (pn i64) (ht i64)) -> i64
+  ;; The table has the least power of two >= 2 * pn slots.
+  (let* ((mask i64 (shr -1 (clz (- (+ pn pn) 1)))) (slot i64 (bit-and (call-leaf am_reload_s_hash nm) mask)) (e i64 0))
+    (while (>= e 0)
+      (set! e (- (load-u32 h (+ ht (shl slot 2))) 1))
+      (if (>= e 0) (if (>= (call-leaf rl_scan nm h base src e (+ e 1)) 0) (return e)))
+      (set! slot (bit-and (+ slot 1) mask)))
+    (return -1)))
+
+;; Set `n` bytes at `o` to those of `w`, eight at a time.
+(def- rl_fill ((h (slice u8 mut)) (o i64) (n i64) (w i64)) -> i64
+  (if (< (len h) 8) (return -7))
+  (let ((i i64 0))
+    (while (< i n)
+      (if (>= (- n i) 8)
+        (progn (put-u64! h (+ o i) w) (set! i (+ i 8)))
+        (progn (put! h (+ o i) (bit-and w 255)) (set! i (+ i 1)))))
+    (return 0)))
+
+;; Index the names of `pn` > 4 pairs, keeping the first pair of each name and skipping malformed ones. Returns the
+;; offset of the table of pair index + 1, or -7. st.val is 1 if every pair has its own name and lies with its key in the
+;; first st.old bytes, which never change. Only then may a lookup try a pair without the table: a pair that was skipped
+;; here could become a match while its neighbors migrate.
+(def- rl_index ((h (slice u8 mut)) (st (slice u8 mut)) (src i64) (pn i64)) -> i64
+  (if (or (< (len h) 8) (< (len st) (sizeof RlMig))) (return -7))
+  (let* ((mask i64 (shr -1 (clz (- (+ pn pn) 1)))) (ht i64 (call-leaf rl_raw (len h) st (shl (+ mask 1) 2)))
+         (i i64 0) (s i64 0) (e i64 0) (v i64 0) (uniq i64 1) (base i64 (field-get RlMig base st 0)))
+    (if (< ht 0) (return ht))
+    (set! s (call-leaf rl_fill h ht (shl (+ mask 1) 2) 0))
+    (slice-sub old h 0 (field-get RlMig old st 0))
+    (slice-sub live h 0 (field-get RlMig used st 0))
+    (while (< i pn)
+      (set! v (load-u64 h (+ src (shl i 3))))
+      (set! i (+ i 1))
+      (set! s (call-leaf rl_key old base v))
+      (if (< s 0)
+        (progn
+          (set! uniq 0)
+          (set! s (call-leaf rl_key live base v))))
+      (if (>= s 0)
+        (progn
+          (slice-sub nm h (+ s 8) (load-u32 h (+ s 4)))
+          (set! s (bit-and (call-leaf am_reload_s_hash nm) mask))
+          (set! e (load-u32 h (+ ht (shl s 2))))
+          (while (!= e 0)
+            (if (>= (call-leaf rl_scan nm live base src (- e 1) e) 0) (break))
+            (set! s (bit-and (+ s 1) mask))
+            (set! e (load-u32 h (+ ht (shl s 2)))))
+          (if (= e 0) (put-u32! h (+ ht (shl s 2)) (bit-and i 4294967295)) (set! uniq 0)))))
+    (field-put! RlMig val st 0 uniq)
+    (return ht)))
+
+;; Build a container of `kind` from its `n` child values at `vals` and leave it in st.val. Returns 2, -5 or -7, never
+;; the value: it is negative when the arena address carries a tag in its top byte (Android heap tagging).
+(def- rl_build ((h (slice u8 mut)) (st (slice u8 mut)) (kind i64) (tag i64) (n i64) (vals i64)) -> i64
+  (if (or (< (len h) 8) (< (len st) (sizeof RlMig))) (return -7))
+  (let ((v i64 1) (i i64 0) (p i64 0))
+    (if (= kind 4)
+      (progn
+        (while (> n 0)
+          (set! n (- n 1))
+          (set! p (call-leaf rl_new h st 6 16 0))
+          (if (< p 0) (return p))
+          (put-u64! h (+ p 8) (load-u64 h (+ vals (shl n 3))))
+          (put-u64! h (+ p 16) v)
+          (set! v (+ (+ (field-get RlMig base st 0) p) 6)))
+        (field-put! RlMig val st 0 v)
+        (return 2)))
+    ;; A vec holds its elements right after the header; a struct first stores its type tag and field count.
+    (set! i (if (= kind 5) 3 4))
+    (set! p (call-leaf rl_new h st i (+ (shl n 3) (if (= kind 5) 0 8)) n))
+    (if (< p 0) (return p))
+    (field-put! RlMig val st 0 (+ (+ (field-get RlMig base st 0) p) i))
+    (set! p (+ p 8))
+    (if (!= kind 5)
+      (progn
+        (put-u64! h p (bit-or tag (shl n 32)))
+        (set! p (+ p 8))))
+    (set! p (- p vals))
+    (set! n (+ vals (shl n 3)))
+    (while (< vals n)
+      (put-u64! h (+ p vals) (load-u64 h vals))
+      (set! vals (+ vals 8)))
+    (return 2)))
+
+;; Value slot of the AMST scalar node `v` when it matches AMSD tag `k` (0..3), or -1. A nil node has no value. This
+;; repeats the struct checks of rl_obj because every scalar passes through them.
+(def- rl_scalar ((h (slice u8)) (base i64) (k i64) (v i64)) -> i64
+  (if (< (len h) 8) (return -1))
+  (let ((p i64 (- (- v base) 4)) (room i64 (- (len h) 8)) (n i64 0) (x i64 0))
+    (if (or (!= (bit-and v 7) 4) (u> p room)) (return -1))
+    (set! x (load-u64 h p))
+    (set! n (shr x 32))
+    (if (or (!= (bit-and x 65535) 4) (> n (- room p)) (< n 8)) (return -1))
+    ;; Constructor k of an AMST node, with a first field unless it is nil.
+    (set! x (load-u64 h (+ p 8)))
+    (if (or (!= (bit-and x 4294967295) (+ 2130706432 k)) (!= (+ (shl (shr x 32) 3) 8) n)) (return -1))
+    (if (= k 0) (return p))
+    (if (= n 8) (return -1))
+    (set! p (+ p 16))
+    (set! x (load-u64 h p))
+    ;; An i59 keeps its three tag bits clear and lies in the 59-bit range.
+    (if (= k 2) (return (if (and (= (bit-and x 7) 0) (u<= (+ (sar x 61) 1) 1)) p -1)))
+    ;; False is 9 and true is 17.
+    (if (= k 1) (return (if (= (bit-and (- x 9) -9) 0) p -1)))
+    (return (if (< (call-leaf rl_obj h base x 2) 0) -1 p))))
+
+;; Does the AMSD name at `pos` equal the string object at `s`? (1 or 0; a malformed name never matches.)
+(def- rl_named ((d (slice u8)) (pos i64) (h (slice u8)) (s i64)) -> i64
+  (if (or (< pos 0) (> (+ pos 2) (len d))) (return 0))
+  (let ((n i64 (load-u16 d pos)) (i i64 0))
+    (if (or (!= (load-u32 h (+ s 4)) n) (> (+ (+ pos 2) n) (len d))) (return 0))
+    (while (< i n)
+      (if (!= (at d (+ (+ pos 2) i)) (at h (+ (+ s 8) i))) (return 0))
+      (set! i (+ i 1)))
+    (return 1)))
+
+;; Offset of the type at `pos`, with the index of a named type << 17, or -1. am_reload_s_heights accepted every named
+;; type, so each is a struct or an ADT inside `d`.
+(def- rl_type ((d (slice u8)) (types (ptr u32)) (tc i64) (pos i64)) -> i64
+  (if (u>= pos (len d)) (return -1))
+  (let ((k i64 (at d pos)))
+    (if (!= k 8) (return (if (> k 5) -1 pos)))
+    (if (< (- (len d) pos) 3) (return -1))
+    (set! k (load-u16 d (+ pos 1)))
+    (return (if (>= k tc) -1 (bit-or (shl k 17) (ptr-load-u32 types k))))))
+
+;; am_reload_s_ctor key of the default constructor of type `idx` at `toff`. The last one is kept, because the elements
+;; of one vec share a type.
+(def- rl_default ((d (slice u8)) (none (slice u8)) (heights (slice u8)) (st (slice u8 mut)) (toff i64) (idx i64)) -> i64
+  (if (!= idx (field-get RlMig ctor_type st 0))
+    (progn
+      (field-put! RlMig ctor_type st 0 idx)
+      (field-put! RlMig flat st 0 -1)
+      (field-put! RlMig ctor_key st 0 (call-leaf am_reload_s_ctor d toff none heights))))
+  (return (field-get RlMig ctor_key st 0)))
+
+;; Migrate st.val as a scalar of AMSD tag `k`. Returns 2 when it was kept and 0 when st.def must replace it.
+(def- rl_keep ((h (slice u8)) (st (slice u8 mut)) (k i64)) -> i64
+  (if (= k 0) (field-put! RlMig def st 0 1))
+  (if (or (< (len h) 8) (< (len st) (sizeof RlMig))) (return 0))
+  (let ((v i64 (call-leaf rl_scalar h (field-get RlMig base st 0) k
+                 (field-get RlMig val st 0))))
+    (if (< v 0) (return 0))
+    (field-put! RlMig kept st 0 (+ (field-get RlMig kept st 0) 1))
+    (field-put! RlMig val st 0 (if (= k 0) 1 (load-u64 h v)))
+    (return 2)))
+
+;; Allocate an empty string or vec for AMSD tag `k` (3 or 5) into st.val. Returns 0, -5 or -7.
+(def- rl_empty ((h (slice u8 mut)) (st (slice u8 mut)) (k i64)) -> i64
+  (let* ((tag i64 (shr (+ k 1) 1)) (p i64 (call-leaf rl_new h st tag 0 0)))
+    (if (< p 0) (return p))
+    (field-put! RlMig val st 0 (+ (+ (field-get RlMig base st 0) p) tag))
+    (return 0)))
+
+;; Build the default for constructor `key` of a struct (`kind` 6) or ADT into st.val, when no field has a named type.
+;; Returns 2, -5 or -7. Without strings and vecs the staged fields and the struct are one block of 2n + 2 words that
+;; every default of the type repeats, so the next ones copy the block at st.flat.
+(def- rl_flat ((d (slice u8)) (h (slice u8 mut)) (st (slice u8 mut)) (kind i64) (key i64) (tag i64)) -> i64
+  (if (or (< (len h) 8) (< (len st) (sizeof RlMig))) (return -7))
+  (let* ((n i64 (bit-and (shr key 33) 65535)) (i i64 (field-get RlMig flat st 0))
+         (vals i64 (field-get RlMig used st 0)) (end i64 (+ vals (+ (shl n 4) 16)))
+         (left i64 (- (- (field-get RlMig work st 0) 1) n)) (pos i64 (bit-and key 131071)) (k i64 0) (v i64 0))
+    (if (and (>= i 0) (>= left 0) (<= end (len h)))
+      (progn
+        (field-put! RlMig work st 0 left)
+        (field-put! RlMig used st 0 end)
+        (field-put! RlMig val st 0 (+ (+ (field-get RlMig base st 0) end) (- -12 (shl n 3))))
+        (set! i (- i vals))
+        (while (< vals end)
+          (put-u64! h vals (load-u64 h (+ vals i)))
+          (set! vals (+ vals 8)))
+        (return 2)))
+    (set! vals (call-leaf rl_raw (len h) st (shl n 3)))
+    (if (< vals 0) (return vals))
+    (field-put! RlMig flat st 0 vals)
+    (set! i 0)
+    (while (< i n)
+      (if (= kind 6) (set! pos (call-leaf am_reload_s_skip_name d pos)))
+      (set! k (at d pos))
+      (set! pos (if (< k 4) (+ pos 1) (call-leaf am_reload_s_skip_texpr d pos)))
+      ;; nil, false, 0, "", nil and an empty vec.
+      (set! v 1)
+      (if (= k 1) (set! v 9))
+      (if (= k 2) (set! v 0))
+      (if (or (= k 3) (= k 5))
+        (progn
+          (field-put! RlMig flat st 0 -1)
+          (set! v (call-leaf rl_empty h st k))
+          (if (< v 0) (return v))
+          (set! v (field-get RlMig val st 0))))
+      (put-u64! h (+ vals (shl i 3)) v)
+      (set! i (+ i 1)))
+    (return (call-leaf rl_build h st 6 tag n vals))))
+
+;; Open frame `depth` for the container type `ty` (see rl_type) when st.val matches it; `kind` is its AMSD tag. Returns
+;; 0 when it does not match, 3 for an open frame, or a negative error.
+(def- rl_open ((d (slice u8)) (h (slice u8 mut)) (st (slice u8 mut)) (depth i64) (kind i64) (ty i64)) -> i64
+  (if (or (< (len h) 8) (< (len st) (sizeof RlMig))) (return -7))
+  (let* ((base i64 (field-get RlMig base st 0))
+         (pos i64 (+ (bit-and ty 131071) 1))
+         (p i64 0)
+         (v i64 0)
+         (n i64 0)
+         (key i64 0)
+         (src i64 0)
+         (pn i64 0)
+         (ht i64 -1)
+         (defs i64 -1)
+         (next i64 0)
+         (vals i64 0))
+    (slice-sub live h 0 (field-get RlMig used st 0))
+    ;; An AMST node of constructor `kind` with at least its 1, 2 (struct) or 3 (ADT) fields.
+    (set! p (call-leaf rl_obj live base (field-get RlMig val st 0) 4))
+    (if (< p 0) (return 0))
+    (set! n (load-u64 h (+ p 8)))
+    (if (!= (bit-and n 4294967295) (+ 2130706432 kind)) (return 0))
+    (set! n (shr n 32))
+    (if (< n (if (< kind 6) 1 (- kind 4))) (return 0))
+    (set! v (load-u64 h (+ p 16)))
+    (if (>= kind 6)
+      (let ((s i64 (call-leaf rl_obj live base v 2)))
+        (if (< s 0) (return 0))
+        (if (= (call-leaf rl_named d pos h s) 0) (return 0))
+        ;; The second field is a vec of (name . value) pairs, or the constructor name before a vec of fields.
+        (set! v (load-u64 h (+ p 24)))
+        (if (= kind 6)
+          (progn
+            ;; A struct is its own constructor. Without exactly two fields it has no pairs.
+            (set! pos (+ (+ pos 2) (load-u16 d pos)))
+            (if (> (+ pos 2) (len d)) (return -1))
+            (set! key (bit-or (shl (load-u16 d pos) 33) (+ pos 2)))
+            (if (!= n 2) (set! v 1)))
+          (progn
+            (set! s (call-leaf rl_obj live base v 2))
+            (if (< s 0) (return 0))
+            (slice-sub ctor h (+ s 8) (load-u32 h (+ s 4)))
+            (set! v (load-u64 h (+ p 32)))
+            (if (< (call-leaf rl_obj live base v 3) 0) (return 0))
+            (set! key (call-leaf am_reload_s_ctor d (- pos 1) ctor d))
+            (if (<= key 0) (return key))))))
+    (if (!= kind 6)
+      (progn
+        (set! p (call-leaf rl_obj live base v 3))
+        (if (< p 0) (return 0))
+        (set! src (+ p 8))
+        (set! n (shr (load-u32 h (+ p 4)) 3))))
+    (if (>= kind 6)
+      (progn
+        (set! pn n)
+        (set! n (bit-and (shr key 33) 65535))
+        (set! pos (bit-and key 131071))
+        (if (and (= kind 7) (!= n pn)) (return 0))
+        (set! key (+ (+ (bit-and (shr ty 1) -65536) 65536) (bit-and (shr key 17) 65535)))))
+    ;; The default's own fields, or its first element or list head for every new element.
+    (set! p
+      (call-leaf rl_obj
+        live
+        base
+        (field-get RlMig def st 0)
+        (cond
+          ((= kind 4) 6)
+          ((= kind 5) 3)
+          (t 4))))
+    (if (>= p 0)
+      (if (< kind 6)
+        (if (!= (load-u32 h (+ p 4)) 0) (set! defs (+ p 8)))
+        (if (= (load-u64 h (+ p 8)) (bit-or key (shl n 32))) (set! defs (+ p 16)))))
+    (set! vals (call-leaf rl_raw (len h) st (shl n 3)))
+    (if (< vals 0) (return vals))
+    (if (= kind 6)
+      (progn
+        (slice-sub now h 0 (field-get RlMig used st 0))
+        (set! p (call-leaf rl_obj now base v 3))
+        (set! pn 0)
+        (if (>= p 0)
+          (progn
+            (set! src (+ p 8))
+            (set! pn (shr (load-u32 h (+ p 4)) 3))))
+        (if (and (> pn 4) (> n 1))
+          (progn
+            (if (> pn 1048576) (return -9))
+            (set! ht (call-leaf rl_index h st src pn))
+            (if (< ht 0) (return ht))
+            (set! next (- (field-get RlMig val st 0) 1))))))
+    (slice-sub fr st (* depth (sizeof RlFrame)) (sizeof RlFrame))
+    (field-put! RlFrame pos fr 0 pos)
+    (field-put! RlFrame i fr 0 0)
+    (field-put! RlFrame n fr 0 n)
+    (field-put! RlFrame vals fr 0 vals)
+    (field-put! RlFrame src fr 0 src)
+    (field-put! RlFrame pn fr 0 pn)
+    (field-put! RlFrame ht fr 0 ht)
+    (field-put! RlFrame defs fr 0 defs)
+    (field-put! RlFrame tag fr 0 key)
+    (field-put! RlFrame kind fr 0 kind)
+    (field-put! RlFrame wait fr 0 0)
+    (field-put! RlFrame next fr 0 next)
+    (return 3)))
+
+;; Run the children of frame `depth` in order, scalars in place. With `turn` 2, first store the finished st.val as the
+;; current child, or take it as the default that child waits for. Returns 2 when the container is built into st.val, 0
+;; or 1 when the child at frame.pos needs a frame of its own (0: migrate st.val, 1: build its default), or an error.
+(def- rl_run ((d (slice u8)) (h (slice u8 mut)) (st (slice u8 mut)) (depth i64) (turn i64)) -> i64
+  (if (or (< (len h) 8) (< (len d) 3) (< (len st) (sizeof RlMig))) (return -1))
+  (slice-sub fr st (* depth (sizeof RlFrame)) (sizeof RlFrame))
+  (let* ((kind i64 (field-get RlFrame kind fr 0)) (pos i64 (field-get RlFrame pos fr 0))
+         (i i64 (field-get RlFrame i fr 0)) (n i64 (field-get RlFrame n fr 0))
+         (vals i64 (field-get RlFrame vals fr 0)) (src i64 (field-get RlFrame src fr 0))
+         (defs i64 (field-get RlFrame defs fr 0)) (base i64 (field-get RlMig base st 0)) (op i64 2) (old i64 0)
+         (k i64 0) (v i64 0))
+    (if (= turn 2)
+      (progn
+        (set! v (field-get RlMig val st 0))
+        (if (= (field-get RlFrame wait fr 0) 1)
+          (progn
+            (set! old (field-get RlFrame old fr 0))
+            (if (>= old 0)
+              (progn
+                (field-put! RlFrame wait fr 0 0)
+                (field-put! RlMig def st 0 v)
+                (field-put! RlMig val st 0 (load-u64 h old))
+                (return 0)))
+            (field-put! RlMig dflt st 0 (+ (field-get RlMig dflt st 0) 1))))
+        (put-u64! h (+ vals (shl i 3)) v)
+        (set! i (+ i 1))
+        (set! pos (call-leaf am_reload_s_skip_texpr d pos))))
+    (while (< i n)
+      (set! old (+ src (shl i 3)))
+      (if (= (bit-and kind 7) 6)
+        (let ((end i64 (+ pos 2)))
+          (if (or (< pos 0) (> end (len d))) (return -1))
+          (slice-sub name d end (load-u16 d pos))
+          (set! pos (+ end (len name)))
+          (if (= kind 6)
+            (progn
+              (slice-sub live h 0 (field-get RlMig used st 0))
+              ;; Up to four pairs are scanned. With a table and unique names, first try the pair after the last match:
+              ;; a schema change usually keeps the field order.
+              (let ((ht i64 (field-get RlFrame ht fr 0)) (e i64 (field-get RlFrame next fr 0)))
+                (set! old -1)
+                (if (u< e (field-get RlFrame pn fr 0))
+                  (set! old (call-leaf rl_scan name live base src e (if (< ht 0) (field-get RlFrame pn fr 0) (+ e 1)))))
+                (if (>= ht 0)
+                  (progn
+                    (if (< old 0)
+                      (progn
+                        (set! e (call-leaf rl_probe name live base src (field-get RlFrame pn fr 0) ht))
+                        (if (>= e 0) (set! old (- (+ (bit-and (load-u64 h (+ src (shl e 3))) -8) 16) base)))))
+                    (if (and (>= e 0) (>= (field-get RlFrame next fr 0) 0))
+                      (field-put! RlFrame next fr 0 (+ e 1))))))))))
+      ;; Only the root list or vec can run off the schema here, and its child would sit one level deeper.
+      (if (u>= pos (len d)) (return (if (= depth 64) -9 -1)))
+      (set! k (at d pos))
+      (if (>= defs 0)
+        (set! v (load-u64 h (+ defs (if (< kind 6) 0 (shl i 3)))))
+        (progn
+          (if (> k 5) (progn (set! op 1) (break)))
+          (if (= depth 64) (return -9))
+          ;; nil, false, 0, "", nil and an empty vec.
+          (set! v 1)
+          (if (= k 1) (set! v 9))
+          (if (= k 2) (set! v 0))
+          (if (or (= k 3) (= k 5))
+            (progn
+              (set! v (call-leaf rl_empty h st k))
+              (if (< v 0) (return v))
+              (set! v (field-get RlMig val st 0))))))
+      (if (< kind 8)
+        (progn
+          (if (>= old 0)
+            (progn
+              (if (or (> k 3) (= depth 64)) (progn (set! op 0) (break)))
+              (slice-sub live h 0 (field-get RlMig used st 0))
+              (set! old (call-leaf rl_scalar live base k (load-u64 h old)))
+              (if (= k 0) (set! v 1))))
+          (if (< old 0)
+            (field-put! RlMig dflt st 0 (+ (field-get RlMig dflt st 0) 1))
+            (progn
+              (field-put! RlMig kept st 0 (+ (field-get RlMig kept st 0) 1))
+              (if (> k 0) (set! v (load-u64 h old)))))))
+      (put-u64! h (+ vals (shl i 3)) v)
+      (set! i (+ i 1))
+      (if (>= kind 6) (set! pos (if (< k 4) (+ pos 1) (call-leaf am_reload_s_skip_texpr d pos)))))
+    (if (= op 2) (return (call-leaf rl_build h st kind (field-get RlFrame tag fr 0) n vals)))
+    (field-put! RlFrame pos fr 0 pos)
+    (field-put! RlFrame i fr 0 i)
+    (field-put! RlFrame old fr 0 old)
+    (field-put! RlFrame wait fr 0 (if (< kind 8) op 0))
+    (if (= op 0)
+      (progn
+        (field-put! RlMig def st 0 v)
+        (field-put! RlMig val st 0 (load-u64 h old))))
+    (return op)))
+
+;; Step the open list or vec frame `depth`, whose elements are containers: with `op` 2, first store the finished st.val
+;; or take it as the default its element waits for. Returns 0 or 1 for the next element's own frame (0: migrate st.val,
+;; 1: build its default), 2 when the list or vec is built into st.val, or an error.
+(def- rl_step ((d (slice u8)) (h (slice u8 mut)) (st (slice u8 mut)) (depth i64) (op i64)) -> i64
+  (if (or (< (len h) 8) (< (len st) (sizeof RlMig))) (return -7))
+  (slice-sub fr st (* depth (sizeof RlFrame)) (sizeof RlFrame))
+  (let ((i i64 (field-get RlFrame i fr 0)) (k i64 0) (defs i64 (field-get RlFrame defs fr 0)))
+    (if (= op 2)
+      (progn
+        (if (= (field-get RlFrame wait fr 0) 1)
+          (progn
+            (field-put! RlFrame wait fr 0 0)
+            (field-put! RlMig def st 0 (field-get RlMig val st 0))
+            (field-put! RlMig val st 0 (load-u64 h (field-get RlFrame old fr 0)))
+            (return 0)))
+        (put-u64! h (+ (field-get RlFrame vals fr 0) (shl i 3)) (field-get RlMig val st 0))
+        (set! i (+ i 1))
+        (field-put! RlFrame i fr 0 i)))
+    (if (= i (field-get RlFrame n fr 0))
+      (return (call-leaf rl_build h st (field-get RlFrame kind fr 0) 0 i (field-get RlFrame vals fr 0))))
+    (if (= depth 64) (return -9))
+    (set! k (at d (field-get RlFrame pos fr 0)))
+    (if (>= defs 0)
+      (field-put! RlMig def st 0 (load-u64 h defs))
+      (progn
+        (if (> k 5)
+          (progn
+            (field-put! RlFrame old fr 0 (+ (field-get RlFrame src fr 0) (shl i 3)))
+            (field-put! RlFrame wait fr 0 1)
+            (return 1)))
+        ;; nil or an empty vec.
+        (field-put! RlMig val st 0 1)
+        (if (= k 5)
+          (let ((rc i64 (call-leaf rl_empty h st 5)))
+            (if (< rc 0) (return rc))))
+        (field-put! RlMig def st 0 (field-get RlMig val st 0))))
+    (field-put! RlMig val st 0 (load-u64 h (+ (field-get RlFrame src fr 0) (shl i 3))))
+    (return 0)))
+
+;; Carry the old State over to a new schema: a matching AMST node keeps its data and rebuilds its children, anything
+;; else takes its default. `types` holds the type offsets, `h` is the whole frame arena (which already holds the old
+;; AMST root) and `none` the negative-length span that selects default constructors. An explicit stack in `st`
+;; replaces recursion; the 65th level gives -9. Returns 0 with the new State in st.val, or -1, -5 (work), -7 (arena
+;; full) or -9. The caller passes a schema that am_sd_index accepted (at least 3 bytes) and an arena of 8 bytes or more.
+(def am_reload_s_migrate ((d (slice u8)) (types (ptr u32)) (h (slice u8 mut)) (none (slice u8)) (st (slice u8 mut)))
+  -> i64
+  (if (or (< (len h) 8) (< (len d) 3) (< (len st) (* 65 (sizeof RlFrame)))) (return -1))
+  (field-put! RlMig old st 0 (field-get RlMig used st 0))
+  (let* ((tc i64 (field-get RlMig types st 0)) (hs i64 (call-leaf rl_raw (len h) st tc)) (op i64 0)
+         (depth i64 1) (pos i64 (field-get RlMig root st 0)) (k i64 0) (ty i64 0) (ty_pos i64 -1))
+    (if (< hs 0) (return hs))
+    (if (> tc 0) (set! op (call-leaf rl_fill h hs tc 9187201950435737471)))
+    (field-put! RlMig ctor_type st 0 -1)
+    (slice-sub heights h hs tc)
+    (if (> tc 0) (if (!= (call-leaf am_reload_s_heights d types heights none) 0) (return -1)))
+    (set! op 0)
+    (while (> depth 0)
+      (if (> depth 64) (return -9))
+      ;; The elements of a list or vec share one type expression.
+      (if (!= pos ty_pos) (set! ty (call-leaf rl_type d types tc pos)))
+      (if (< ty 0) (return -1))
+      (set! ty_pos pos)
+      (set! k (at d (bit-and ty 131071)))
+      (if (= op 1)
+        ;; Build a default for the named type at `pos`, at once when no field has a named type (height 1).
+        (let ((key i64 (call-leaf rl_default d none heights st (bit-and ty 131071) (shr ty 17)))
+              (tag i64 (+ (bit-and (shr ty 1) -65536) 65536)))
+          (if (<= key 0) (return -1))
+          (set! tag (bit-or tag (bit-and (shr key 17) 65535)))
+          (if (and (= (shr key 49) 1) (< depth 64))
+            (progn
+              (set! op (call-leaf rl_flat d h st k key tag))
+              ;; The child that waits for this default comes next, with the same type.
+              (slice-sub up st (* (- depth 1) (sizeof RlFrame)) (sizeof RlFrame))
+              (if (and (= op 2) (= (field-get RlFrame wait up 0) 1) (>= (field-get RlFrame old up 0) 0))
+                (progn
+                  (field-put! RlFrame wait up 0 0)
+                  (field-put! RlMig def st 0 (field-get RlMig val st 0))
+                  (field-put! RlMig val st 0 (load-u64 h (field-get RlFrame old up 0)))
+                  (set! op 0))))
+            (progn
+              (slice-sub fr st (* depth (sizeof RlFrame)) (sizeof RlFrame))
+              (field-put! RlFrame kind fr 0 (+ k 8))
+              (field-put! RlFrame tag fr 0 tag)
+              (field-put! RlFrame i fr 0 0)
+              (field-put! RlFrame n fr 0 (bit-and (shr key 33) 65535))
+              (field-put! RlFrame pos fr 0 (bit-and key 131071))
+              (field-put! RlFrame defs fr 0 -1)
+              (field-put! RlFrame src fr 0 0)
+              (set! op (call-leaf rl_raw (len h) st (shl (bit-and (shr key 33) 65535) 3)))
+              (field-put! RlFrame vals fr 0 op)
+              (if (>= op 0) (set! op 3))))))
+      ;; Migrate st.val for the type at `pos`, or take st.def.
+      (if (= op 0)
+        (progn
+          (if (> k 3)
+            (set! op (call-leaf rl_open d h st depth k ty))
+            (progn
+              (slice-sub live h 0 (field-get RlMig used st 0))
+              (set! op (call-leaf rl_keep live st k))))
+          (if (= op 0)
+            (progn
+              (field-put! RlMig dflt st 0 (+ (field-get RlMig dflt st 0) 1))
+              (field-put! RlMig val st 0 (field-get RlMig def st 0))
+              (set! op 2)))))
+      ;; 3: frame `depth` is open. 2: st.val is finished, so hand it to the parent. Go on until a child needs a frame.
+      (while (>= op 2)
+        (if (= op 2) (set! depth (- depth 1)))
+        (if (= depth 0) (return 0))
+        (slice-sub cur st (* depth (sizeof RlFrame)) (sizeof RlFrame))
+        (set! pos (field-get RlFrame pos cur 0))
+        (set! k 0)
+        (if (and (< (field-get RlFrame kind cur 0) 6) (u< pos (len d))) (set! k (at d pos)))
+        (if (> k 3)
+          (set! op (call-leaf rl_step d h st depth op))
+          (progn
+            (set! op (call-leaf rl_run d h st depth op))
+            (set! pos (field-get RlFrame pos cur 0)))))
+      (if (< op 0) (return op))
+      (set! depth (+ depth 1)))
     (return 0)))

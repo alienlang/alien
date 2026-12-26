@@ -1,0 +1,651 @@
+;;; Drive the State-migration leaf am_reload_s_migrate directly over random AMSD schemas, AMST trees and defaults, with
+;;; damaged bytes, forged pointers, small work budgets and full arenas. Each batch hashes every status, counter and
+;;; result, and the whole arena after a success. The pinned digests come from the C code the leaf replaced
+;;; (am_reload.c of f16cbb0510) run by this same driver. test_reload_leaf_s.aln builds, links and mutates it.
+;;; Usage: reload_migrate_cases [dump | corpus FILE]. `corpus` records random cases for reload_replay.als.
+
+(extern-c c-migrate "am_reload_s_migrate"
+  ((d c-ptr) (dl i64) (types c-ptr) (h c-ptr) (cap i64) (none c-ptr) (nl i64) (st c-ptr) (sl i64))
+  -> i64)
+(extern-c c-replay "reload_replay"
+  ((data c-ptr) (n i64) (h c-ptr) (hl i64) (st c-ptr) (sl i64) (types c-ptr) (none c-ptr) (nl i64)) -> i64)
+(extern-c c-mmap "mmap" ((addr u64) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+(extern-c c-mprotect "mprotect" ((addr c-ptr) (n u64) (prot i32)) -> i32)
+
+;; Arena bytes; the next page is a guard.
+(def- room () -> i64 262144)
+;; Bytes of the migration block and its 64 frames, exactly as am_reload.c allocates them.
+(def- block () -> i64 6760)
+
+;; Driver state: words rng, used, schema length, type count, node budget, value base, arena address and a spare, then
+;; the type offsets (64), the byte that fills the free arena (320), how many bytes past the used arena keep what the
+;; snapshot holds there (328), the migration block and its 64 frames (512), the schema (8192), the arena snapshot
+;; (24576), a copy (286720) and a block of ones (548864).
+(def- word ((w int) (i i64)) -> i64 !ffi (ffi-read-i64-fx w (fx* 8 i)))
+(def- word! ((w int) (i i64) (v i64)) -> i64 !ffi (progn (ffi-write-i64 w (fx* 8 i) v) 0))
+(def- schema ((w int)) -> int !ffi (ffi-ptr-add w 8192))
+;; Arenas are mapped at fixed addresses, so results that hold pointers hash the same in every run.
+(def- arena ((w int)) -> int !ffi (word w 6))
+
+;; The smaller, or larger, of two integers.
+(def- least ((a i64) (b i64)) -> i64 (if (< a b) a b))
+(def- most ((a i64) (b i64)) -> i64 (if (> a b) a b))
+
+;; Next xorshift32 value below `n`.
+(def- rnd ((w int) (n i64)) -> i64 !ffi
+  (let* ((a (word w 0)) (b (fxand (fxxor a (fxshl a 13)) 4294967295)) (c (fxxor b (fxshr b 17)))
+         (d (fxand (fxxor c (fxshl c 5)) 4294967295)))
+    (word! w 0 d)
+    (mod (fxshr d 4) n)))
+
+;; Append one schema byte, or a little-endian u16.
+(def- put8 ((w int) (v i64)) -> i64 !ffi
+  (let ((n (word w 2)))
+    (if (< n 16384) 0 (error "migration schema too long"))
+    (ffi-write-u8 (schema w) n (fxand v 255)) (word! w 2 (+ n 1)) 0))
+(def- put16 ((w int) (v i64)) -> i64 !ffi (progn (put8 w v) (put8 w (fxshr v 8))))
+
+;; Field, type and constructor names: short ones, a pair that differs in its last byte, and a prefix.
+(def- name-of ((i i64)) -> str
+  (at (vec "a" "b" "ab" "Nil" "Cons" "long_field_name" "long_field_namf" "c" "d" "e") i))
+
+;; Append a length-prefixed name.
+(def- put-name ((w int) (s str) (i i64)) -> i64 !ffi
+  (if (= i (len s)) 0 (progn (if (= i 0) (put16 w (len s)) 0) (put8 w (byte s i)) (put-name w s (+ i 1)))))
+
+;; Append a random type expression: up to three list or vec levels over a scalar or a named type.
+(def- put-texpr ((w int) (nest i64)) -> i64 !ffi
+  (cond ((> nest 0) (put8 w (+ 4 (rnd w 2))) (put-texpr w (- nest 1)))
+        ((or (= (word w 3) 0) (< (rnd w 5) 2)) (put8 w (rnd w 4)))
+        ;; One reference in forty names the type just past the last one.
+        (t (put8 w 8) (put16 w (if (= (rnd w 40) 0) (word w 3) (rnd w (word w 3)))))))
+
+;; Append `n` constructor fields; struct fields are named.
+(def- put-fields ((w int) (n i64) (named bool)) -> i64 !ffi
+  (if (= n 0) 0
+    (progn (if named (put-name w (name-of (rnd w 10)) 0) 0)
+           (put-texpr w (if (= (rnd w 4) 0) (+ 1 (rnd w 3)) 0))
+           (put-fields w (- n 1) named))))
+
+;; Append `n` constructors, one in five of them wide enough for a hashed name lookup.
+(def- put-ctors ((w int) (n i64) (named bool)) -> i64 !ffi
+  (if (= n 0) 0
+    (let ((fc (if (= (rnd w 5) 0) (rnd w 40) (rnd w 5))))
+      (put-name w (name-of (rnd w 10)) 0) (put16 w fc) (put-fields w fc named)
+      (put-ctors w (- n 1) named))))
+
+;; Append the named types and record their offsets.
+(def- put-types ((w int) (i i64)) -> i64 !ffi
+  (if (= i (word w 3)) 0
+    (let ((st (= (rnd w 2) 0)))
+      (ffi-write-i32 w (+ 64 (* 4 i)) (word w 2))
+      (put8 w (if st 6 7))
+      (if st 0 (put-name w (name-of (rnd w 10)) 0))
+      (let ((cc (if st 1 (+ 1 (rnd w 4))))) (if st 0 (put16 w cc)) (put-ctors w cc st))
+      (put-types w (+ i 1)))))
+
+;; Overwrite `n` schema bytes, mostly with small tag values.
+(def- damage ((w int) (n i64)) -> i64 !ffi
+  (if (= n 0) 0
+    (progn (ffi-write-u8 (schema w) (rnd w (word w 2)) (if (= (rnd w 2) 0) (rnd w 10) (rnd w 256)))
+           (damage w (- n 1)))))
+
+;; Write a random schema and return the offset of its root type.
+(def- gen-schema ((w int)) -> i64 !ffi
+  (progn
+    (word! w 2 0) (word! w 3 (if (= (rnd w 9) 0) 0 (+ 1 (rnd w 5))))
+    (put16 w (word w 3)) (put-types w 0)
+    (let ((root (word w 2)))
+      (if (and (> (word w 3) 0) (> (rnd w 4) 0)) (progn (put8 w 8) (put16 w (rnd w (word w 3))))
+        (put-texpr w (rnd w 3)))
+      (if (= (rnd w 10) 0) (damage w (+ 1 (rnd w 3))) 0)
+      (if (and (= (rnd w 20) 0) (> (word w 2) 3)) (progn (word! w 2 (+ 3 (rnd w (- (word w 2) 3)))) 0) 0)
+      root)))
+
+;; Schema byte, or u16, at `p`; 0 past the end.
+(def- d8 ((w int) (p i64)) -> i64 !ffi (if (< p (word w 2)) (ffi-read-u8 (schema w) p) 0))
+(def- d16 ((w int) (p i64)) -> i64 !ffi (+ (d8 w p) (* 256 (d8 w (+ p 1)))))
+;; Offset after the name, or type expression, at `p`.
+(def- skip-name ((w int) (p i64)) -> i64 !ffi (least (word w 2) (+ p 2 (d16 w p))))
+(def- skip-texpr ((w int) (p i64)) -> i64 !ffi
+  (let ((k (d8 w p)))
+    (cond ((>= p (word w 2)) p) ((or (= k 4) (= k 5)) (skip-texpr w (+ p 1))) ((= k 8) (+ p 3)) (t (+ p 1)))))
+
+;; Reserve an object with `n` payload bytes and return its value.
+(def- obj ((w int) (tag i64) (n i64)) -> int !ffi
+  (let* ((p (word w 1)) (a (arena w)))
+    (if (> (+ p n 16) (room)) (error "migration corpus overflows the arena") 0)
+    (word! w 1 (+ p 8 (fxand (+ n 7) -8)))
+    (ffi-write-i32 a p tag) (ffi-write-i32 a (+ p 4) n)
+    (+ (ffi-read-i64 w 40) p tag)))
+
+;; Payload word `i` of the newest object, whose payload has `n` bytes.
+(def- fill ((w int) (n i64) (i i64) (vs (list int))) -> i64 !ffi
+  (if (null vs) 0
+    (progn (ffi-write-i64 (arena w) (+ (- (word w 1) (fxand (+ n 7) -8)) (* 8 i)) (car vs))
+           (fill w n (+ i 1) (cdr vs)))))
+
+;; Strings, vecs, pairs and structs. A struct's first word packs its type tag and field count.
+(def- str-of ((w int) (s str)) -> int !ffi
+  (let ((v (obj w 2 (len s))))
+    (ffi-write-bytes (ffi-ptr-add (arena w) (- (word w 1) (fxand (+ (len s) 7) -8))) (len s) s)
+    v))
+(def- vec-of ((w int) (vs (list int))) -> int !ffi
+  (let* ((n (* 8 (len vs))) (v (obj w 3 n))) (fill w n 0 vs) v))
+(def- pair-of ((w int) (a int) (b int)) -> int !ffi (let ((v (obj w 6 16))) (fill w 16 0 (list a b)) v))
+(def- struct-of ((w int) (tag i64) (vs (list int))) -> int !ffi
+  (let* ((n (+ 8 (* 8 (len vs)))) (v (obj w 4 n))) (fill w n 0 (cons (+ tag (fxshl (len vs) 32)) vs)) v))
+;; An AMST node of constructor `k`.
+(def- node ((w int) (k i64) (vs (list int))) -> int !ffi (struct-of w (+ 2130706432 k) vs))
+
+;; An immediate (nil, false, true or an unknown one), an i59 inside or just outside the mobile range, a string or an
+;; empty vec.
+(def- scalar ((w int)) -> int !ffi
+  (case (rnd w 6)
+    (0 1)
+    (1 (+ 1 (* 8 (rnd w 5)))) (2 (* 8 (- (rnd w 1000) 500)))
+    (3 (* 8 (at (vec 288230376151711743 288230376151711744 -288230376151711744 -288230376151711745) (rnd w 4))))
+    (4 (str-of w (name-of (rnd w 10)))) (t (vec-of w nil))))
+
+;; A value that rarely fits its type: random bits, or a pointer with any tag into, before or past the used arena.
+(def- junk ((w int)) -> int !ffi
+  (let ((b (ffi-read-i64 w 40)) (u (word w 1)))
+    (case (rnd w 8)
+      (0 (* (rnd w 268435456) (rnd w 268435456))) (1 (+ b (* 8 (rnd w (+ (fxshr u 3) 4))) (rnd w 8)))
+      (2 (+ b -8 (rnd w 8))) (3 (+ b (if (= (rnd w 2) 0) u (room)) (rnd w 8))) (4 (+ b u -8 (rnd w 8)))
+      (t (scalar w)))))
+
+;; The name at schema offset `p` as a string value.
+(def- name-at ((w int) (p i64)) -> int !ffi
+  (str-of w (ffi-read-str (ffi-ptr-add (schema w) (+ p 2)) (most 0 (- (skip-name w p) p 2)))))
+
+;; `n` generated children: list and vec elements at the same type, or constructor fields one after another.
+(def- children ((w int) (old bool) (p i64) (n i64) (step bool) (depth i64) (acc (list int))) -> (list int) !ffi
+  (if (or (= n 0) (< (word w 4) 0) (>= p (word w 2))) (reverse acc)
+    (let ((v (if old (gen-old w p (+ depth 1)) (gen-default w p (+ depth 1)))))
+      (children w old (if step (skip-texpr w p) p) (- n 1) step depth (cons v acc)))))
+
+;; `n` more pairs with random names.
+(def- extra-pairs ((w int) (n i64) (acc (list int))) -> (list int) !ffi
+  (if (= n 0) acc
+    (extra-pairs w (- n 1) (cons (pair-of w (str-of w (name-of (rnd w 10))) (node w 2 (list (* 8 n)))) acc))))
+
+;; Name and value pairs of the struct fields at `p`, with some dropped, renamed, replaced by junk or doubled.
+(def- pairs ((w int) (p i64) (n i64) (depth i64) (acc (list int))) -> (list int) !ffi
+  (if (or (= n 0) (< (word w 4) 0) (>= p (word w 2)))
+    (let ((all (if (= (rnd w 8) 0) (extra-pairs w (rnd w 9) acc) acc))) (if (= (rnd w 3) 0) all (reverse all)))
+    (let* ((key (if (= (rnd w 20) 0) (str-of w (name-of (rnd w 10))) (name-at w p))) (q (skip-name w p))
+           (a (if (= (rnd w 8) 0) acc
+                (cons (if (= (rnd w 30) 0) (junk w) (pair-of w key (gen-old w q (+ depth 1)))) acc)))
+           (b (if (= (rnd w 8) 0) (cons (pair-of w (str-of w (name-of (rnd w 10))) (scalar w)) a) a)))
+      (pairs w (skip-texpr w q) (- n 1) depth b))))
+
+;; Skip `n` constructors at `p`.
+(def- skip-ctors ((w int) (p i64) (n i64)) -> i64 !ffi
+  (if (= n 0) p
+    (let ((q (skip-name w p))) (skip-ctors w (skip-fields w (+ q 2) (d16 w q)) (- n 1)))))
+(def- skip-fields ((w int) (p i64) (n i64)) -> i64 !ffi
+  (if (or (= n 0) (>= p (word w 2))) p (skip-fields w (skip-texpr w p) (- n 1))))
+
+;; An AMST tree for the type at `p`: usually its shape, sometimes another constructor, arity or tag.
+(def- gen-old ((w int) (p i64) (depth i64)) -> int !ffi
+  (progn
+    (word! w 4 (- (word w 4) 1))
+    (if (or (< (word w 4) 0) (>= p (word w 2)) (= (rnd w 40) 0)) (junk w)
+      (let ((k (if (= (rnd w 25) 0) (rnd w 9) (d8 w p))) (ok (> (rnd w 10) 0)))
+        (case k
+          (0 (node w 0 nil))
+          (1 (node w 1 (list (if ok (if (= (rnd w 2) 0) 9 17) (scalar w)))))
+          (2 (node w 2 (list (if ok (* 8 (rnd w 100)) (scalar w)))))
+          (3 (node w 3 (list (if ok (str-of w (name-of (rnd w 10))) (scalar w)))))
+          ((4 5) (let ((v (vec-of w (children w t (+ p 1) (rnd w 4) nil depth nil))))
+                   (node w (if (= (rnd w 20) 0) (- 9 k) k) (if (= (rnd w 30) 0) nil (list v)))))
+          (8 (if (>= (d16 w (+ p 1)) (word w 3)) (junk w)
+               (gen-named w (ffi-read-u32 w (+ 64 (* 4 (d16 w (+ p 1))))) depth)))
+          (t (junk w)))))))
+
+;; An AMST struct or ADT node for the named type at `q`.
+(def- gen-named ((w int) (q i64) (depth i64)) -> int !ffi
+  (let* ((nm (if (= (rnd w 30) 0) (str-of w (name-of (rnd w 10))) (name-at w (+ q 1)))) (r (skip-name w (+ q 1))))
+    (if (= (d8 w q) 6)
+      (let ((v (vec-of w (pairs w (+ r 2) (least 40 (d16 w r)) depth nil))))
+        (node w 6 (case (rnd w 24) (0 (list nm)) (1 (list nm v v)) (2 (list nm (junk w))) (t (list nm v)))))
+      (let* ((c (skip-ctors w (+ r 2) (rnd w (most 1 (least 8 (d16 w r)))))) (cn (name-at w c)) (f (skip-name w c))
+             (n (least 40 (if (= (rnd w 15) 0) (rnd w 5) (d16 w f))))
+             (v (vec-of w (children w t (+ f 2) n t depth nil))))
+        (node w 7 (if (= (rnd w 20) 0) (list nm cn) (list nm cn (if (= (rnd w 30) 0) (junk w) v))))))))
+
+;; A nil-terminated pair chain of `vs`, last element first.
+(def- list-of ((w int) (vs (list int)) (acc int)) -> int !ffi
+  (if (null vs) acc (list-of w (cdr vs) (pair-of w (car vs) acc))))
+
+;; A plain State value for the type at `p`, sometimes of the wrong constructor or arity.
+(def- gen-default ((w int) (p i64) (depth i64)) -> int !ffi
+  (progn
+    (word! w 4 (- (word w 4) 1))
+    (if (or (< (word w 4) 0) (>= p (word w 2)) (= (rnd w 40) 0)) (junk w)
+      (case (d8 w p)
+        (0 1) (1 17) (2 (* -8 (rnd w 100))) (3 (str-of w "def"))
+        (4 (list-of w (children w nil (+ p 1) (rnd w 3) nil depth nil) 1))
+        (5 (vec-of w (children w nil (+ p 1) (rnd w 3) nil depth nil)))
+        (8 (if (>= (d16 w (+ p 1)) (word w 3)) (junk w)
+             (default-named w (d16 w (+ p 1)) (ffi-read-u32 w (+ 64 (* 4 (d16 w (+ p 1))))) depth)))
+        (t (junk w))))))
+
+;; A State struct for named type `id` at `q`; struct field names are skipped.
+(def- default-named ((w int) (id i64) (q i64) (depth i64)) -> int !ffi
+  (let* ((st (= (d8 w q) 6)) (r (skip-name w (+ q 1))) (c (if st 0 (rnd w (most 1 (least 8 (d16 w r))))))
+         (f (if st r (skip-name w (skip-ctors w (+ r 2) c)))) (n (least 40 (d16 w f)))
+         (vs (if st (struct-defaults w (+ f 2) n depth nil) (children w nil (+ f 2) n t depth nil))))
+    (struct-of w (+ (* 65536 (+ id 1)) (if (= (rnd w 15) 0) (+ c 1) c)) vs)))
+(def- struct-defaults ((w int) (p i64) (n i64) (depth i64) (acc (list int))) -> (list int) !ffi
+  (if (or (= n 0) (< (word w 4) 0) (>= p (word w 2))) (reverse acc)
+    (let ((q (skip-name w p)))
+      (struct-defaults w (skip-texpr w q) (- n 1) depth (cons (gen-default w q (+ depth 1)) acc)))))
+
+;; Restore the arena snapshot of `used` bytes, run the leaf on it and return its status. The schema ends at a guard
+;; page.
+(def- run ((w int) (g int) (root int) (old int) (dv int) (used i64) (cap i64) (work i64)) -> int !ffi
+  (let ((a (arena w)) (st (ffi-ptr-add w 512)) (dl (word w 2)))
+    (ffi-memset a (word w 40) (room))
+    ;; Ones: a frame flag or counter that is read before it is set must not look unset.
+    (ffi-memcpy st (ffi-ptr-add w 548864) (block))
+    (ffi-memcpy a (ffi-ptr-add w 24576) (+ used (word w 41)))
+    (ffi-memcpy (ffi-ptr-add g (- 0 dl)) (schema w) dl)
+    (ffi-write-i64 st 0 (ffi-read-i64 w 40)) (ffi-write-i64 st 8 used) (ffi-write-i64 st 16 work)
+    (ffi-write-i64 st 24 0) (ffi-write-i64 st 32 0) (ffi-write-i64 st 40 old) (ffi-write-i64 st 48 dv)
+    (ffi-write-i64 st 56 root) (ffi-write-i64 st 64 (word w 3))
+    (c-migrate (ffi-ptr-add g (- 0 dl)) dl (ffi-ptr-add w 64) a cap (ffi-null-ptr) -1 st (block))))
+;; Flip a bit of, or overwrite, header or type-tag bytes of up to `n` random objects.
+(def- damage-objects ((w int) (n i64)) -> i64 !ffi
+  (if (= n 0) 0
+    (let* ((o (nth-object w (rnd w 200) 0)) (a (arena w))
+           (i (+ o (rnd w (if (= (ffi-read-u8 a o) 4) 16 8)))))
+      (ffi-write-u8 a i (if (= (rnd w 2) 0) (fxxor (ffi-read-u8 a i) (fxshl 1 (rnd w 8))) (rnd w 256)))
+      ;; A changed payload length would derail the object walk, so stop there.
+      (if (>= (- i o) 4) 0 (damage-objects w (- n 1))))))
+(def- nth-object ((w int) (n i64) (o i64)) -> i64 !ffi
+  (let ((next (+ o 8 (fxand (+ (ffi-read-u32 (arena w) (+ o 4)) 7) -8))))
+    (if (or (= n 0) (>= next (word w 1))) o (nth-object w (- n 1) next))))
+
+;; Every observable of one run: status, arena bytes used, work left, both counters, and the State after a success.
+(def- observed ((w int) (rc int)) -> str !ffi
+  (let ((st (ffi-ptr-add w 512)))
+    (cat (str rc) " " (str (ffi-read-i64 st 8)) " " (str (ffi-read-i64 st 16)) " " (str (ffi-read-i64 st 24)) " "
+         (str (ffi-read-i64 st 32)) " " (if (= rc 0) (str (ffi-read-i64 st 40)) "-"))))
+
+;; Generate one case; returns the root offset, the old AMST value and the default, with the arena saved in the state.
+(def- gen-case ((w int)) -> (list int) !ffi
+  (let ((root (gen-schema w)))
+    (ffi-memset (arena w) 0 (room))
+    (word! w 1 0) (word! w 4 (+ 60 (rnd w 200)))
+    (let* ((dv (gen-default w root 1)) (old (gen-old w root 1)))
+      (if (and (= (rnd w 3) 0) (> (word w 1) 0)) (damage-objects w (+ 1 (rnd w 8))) 0)
+      (ffi-memcpy (ffi-ptr-add w 24576) (arena w) (word w 1))
+      (list root old dv))))
+
+;; Hash a run into `h`. A success adds the whole used arena, whose bytes the replaced C code laid out the same way.
+(def- hash-run ((w int) (g int) (c (list int)) (cap i64) (work i64) (h str)) -> str !ffi
+  (let* ((rc (run w g (car c) (car (cdr c)) (car (cdr (cdr c))) (word w 1) cap work)) (used (word w 65)))
+    (sha256 (cat h (observed w rc) (if (= rc 0) (ffi-read-str (arena w) used) "")))))
+
+;; Hash `n` cases, each run with ample limits, with two random work budgets and with two nearly full arenas.
+(def- hash-cases ((w int) (g int) (n i64) (h str)) -> str !ffi
+  (if (= n 0) h
+    (let* ((c (gen-case w)) (u (word w 1)) (big 1048576)
+           (h1 (hash-run w g c (room) big h)) (h2 (hash-run w g c (room) (rnd w 200) h1))
+           (h3 (hash-run w g c (room) (rnd w 200) h2)) (h4 (hash-run w g c (most 16 (+ u (rnd w 64))) big h3)))
+      (hash-cases w g (- n 1) (hash-run w g c (most 16 (least (room) (+ u (rnd w 1024)))) big h4)))))
+
+;; One of twelve names. Five of them hash to neighbors of the last slot of a 16-slot table, so chains wrap around.
+(def- hashed-name ((i i64)) -> str
+  (at (vec "p" "P" "e" "E" "u" "U" "a" "q" "b" "r" "long_field_name" "long_field_namf") (mod i 12)))
+
+;; An i59 or string node, three times out of four of the wanted kind `k`.
+(def- hashed-value ((w int) (k i64)) -> int !ffi
+  (if (= (if (= (rnd w 4) 0) (- 5 k) k) 2) (node w 2 (list (* 8 (rnd w 1000)))) (node w 3 (list (scalar-str w)))))
+(def- scalar-str ((w int)) -> int !ffi (str-of w (hashed-name (rnd w 12))))
+
+;; `n` pairs whose names step through the twelve by `step`, so they are shuffled against the schema. One in eight takes
+;; a random name instead and may repeat another.
+(def- hashed-pairs ((w int) (n i64) (i i64) (step i64) (acc (list int))) -> (list int) !ffi
+  (if (= n 0) acc
+    (let ((key (str-of w (hashed-name (if (= (rnd w 8) 0) (rnd w 12) i)))))
+      (hashed-pairs w (- n 1) (+ i step) step (cons (pair-of w key (hashed-value w (+ 2 (rnd w 2)))) acc)))))
+(def- hashed-fields ((w int) (n i64) (i i64)) -> i64 !ffi
+  (if (= n 0) 0 (progn (put-name w (hashed-name i) 0) (put8 w (+ 2 (rnd w 2))) (hashed-fields w (- n 1) (+ i 5)))))
+
+;; A struct of 2 to 7 new fields against 5 to 12 old ones, which always looks fields up in the hash table.
+(def- gen-hashed ((w int)) -> (list int) !ffi
+  (let ((nf (+ 2 (rnd w 6))))
+    (word! w 1 0) (word! w 2 0) (word! w 3 1)
+    (put16 w 1) (ffi-write-i32 w 64 2) (put8 w 6) (put-name w "S" 0) (put16 w nf) (hashed-fields w nf (rnd w 12))
+    (put8 w 8) (put16 w 0)
+    (let* ((ps (hashed-pairs w (+ 5 (rnd w 8)) (rnd w 12) (at (vec 1 5 7 11) (rnd w 4)) nil))
+           (old (node w 6 (list (str-of w "S") (vec-of w ps)))))
+      (ffi-memcpy (ffi-ptr-add w 24576) (arena w) (word w 1))
+      (list (- (word w 2) 3) old 1))))
+
+;; Append `n` cases as reload_replay.als records. The last 100 use the hash table and succeed. The others are random, of
+;; up to 6,000 arena bytes, a third of them each with ample limits, a small work budget or a nearly full arena.
+(def- records ((w int) (n i64) (acc !strbuf)) -> str !ffi
+  (if (= n 0) (strbuf-to-str acc)
+    (let* ((hashed (<= n 100)) (c (if hashed (gen-hashed w) (gen-case w))) (u (word w 1)) (dl (word w 2))
+           (k (if hashed 0 (rnd w 3))) (st (ffi-ptr-add w 512))
+           (body (cat (ffi-read-str (ffi-ptr-add w 64) 256) (ffi-read-str (schema w) dl) (ffi-read-str (arena w) u))))
+      (if (> u 6000) (records w n acc)
+        (progn
+          (ffi-write-i64 st 0 (+ (len body) 104)) (ffi-write-i64 st 8 dl) (ffi-write-i64 st 16 u)
+          (ffi-write-i64 st 24 (if (= k 2) (most 16 (+ u (rnd w 256))) (+ u 4096)))
+          (ffi-write-i64 st 32 (ffi-read-i64 w 40)) (ffi-write-i64 st 40 u)
+          (ffi-write-i64 st 48 (if (= k 1) (rnd w 100) 9999)) (ffi-write-i64 st 56 0) (ffi-write-i64 st 64 0)
+          (ffi-write-i64 st 72 (car (cdr c))) (ffi-write-i64 st 80 (car (cdr (cdr c)))) (ffi-write-i64 st 88 (car c))
+          (ffi-write-i64 st 96 (word w 3))
+          (records w (- n 1) (strbuf-push-str! acc (cat (ffi-read-str st 104) body))))))))
+
+;; Write 400 cases to `path` and print the digest of their results here.
+(def- corpus ((w int) (path str)) -> i64 (!ffi !fs !io)
+  (word! w 0 77)
+  (let* ((data (records w 400 (strbuf-new 1048576))) (n (len data)) (buf (ffi-alloc-buf (+ n 8))))
+    (ffi-write-bytes buf n data)
+    (write-file path data)
+    (print (str (c-replay buf n (arena w) (room) (ffi-ptr-add w 512) (block) (ffi-ptr-add w 64) (ffi-null-ptr) -1)))
+    0))
+
+;; Lowercase hex of `s` from byte `i` on.
+(def- hex ((s str) (i i64) (acc str)) -> str
+  (if (= i (len s)) acc
+    (let ((digit (lambda ((d i64)) -> str (sub "0123456789abcdef" d (+ d 1)))))
+      (hex s (+ i 1) (cat acc (digit (fxshr (byte s i) 4)) (digit (fxand (byte s i) 15)))))))
+
+;; Digests of the replaced C code, one per batch of 1,000 cases and 5,000 runs.
+(def- pinned () -> (list str)
+  (list "5f51b3c613664b691eacb4fe6a35e6c9150491bc036a29a2d08867fe764edab6"
+        "7c9b15ce846c5eaf7035209ff2c0cbd2d426d27c170a12a00d03d6be2c89c4fc"
+        "bb5fae43a0fca29031ba7c621edbec53a59d109582cb7674556131fc0ca9b167"
+        "81f564539441b9b3a54c79cc14a496e50bc58512e772d1465efcbd5d492a554b"
+        "57541faa996ec520a9e4fe0d0da58d2cccfa68c270aeea304d198e7a6aac2f73"
+        "3beeeb71c014b02158ec23e6c60a3aca8f237848275a9fc91a4415300c83703b"
+        "c2451c3b1bb461ad3214e5cb9aaf35060cf0695b8d114b48d3ebdb18699f6bd6"
+        "7a935357d9696c5be346171bd5a994b0853729c30f2f6a0c2a62c1cff7dddf7d"))
+
+;; Print each batch digest, or compare it with its pin; returns the number of the first batch that differs, or 0.
+(def- batches ((w int) (g int) (k i64) (pins (list str)) (dump bool)) -> i64 (!ffi !io)
+  (if (null pins) 0
+    (progn
+      (word! w 0 (+ 2463534242 (* 7919 k)))
+      (let ((got (hex (hash-cases w g 1000 "") 0 "")))
+        (if dump (print got) nil)
+        (if (or dump (equal got (car pins))) (batches w g (+ k 1) (cdr pins) dump)
+          (progn (print (cat "batch " (str k) " case digest " got ", want " (car pins))) k))))))
+
+;; Do two arenas hold the same words, once each tagged address of the second loses its tag byte?
+(def- same-words ((a int) (b int) (i i64) (n i64)) -> bool !ffi
+  (or (>= i n)
+      (and (= (ffi-read-u32 a i) (ffi-read-u32 b i))
+           (let ((x (ffi-read-u32 a (+ i 4))) (y (ffi-read-u32 b (+ i 4)))) (or (= x y) (= (+ x 3019898880) y)))
+           (same-words a b (+ i 8) n))))
+
+;; Android tags heap addresses in their top byte, which makes every pointer value negative. Run `n` cases again with a
+;; tagged base over the same arena; the statuses, counters and words must not change.
+(def- tagged ((w int) (g int) (n i64)) -> bool !ffi
+  (or (= n 0)
+      (let* ((seed (word w 0)) (rc (run-case w g)) (seen (observed w -1)) (used (word w 65))
+             (words (ffi-ptr-add w 286720)))
+        (ffi-memcpy words (arena w) used)
+        (word! w 0 seed)
+        (ffi-write-i64 w 40 (- (word w 6) 5476377146882523136))
+        (let* ((rc2 (run-case w g))
+               (ok (and (= rc rc2) (equal seen (observed w -1))
+                        (or (not (= rc 0)) (same-words words (arena w) 0 used)))))
+          (ffi-write-i64 w 40 (word w 6))
+          (and ok (tagged w g (- n 1)))))))
+;; Generate and run one case with ample limits.
+(def- run-case ((w int) (g int)) -> int !ffi
+  (let ((c (gen-case w))) (run w g (car c) (car (cdr c)) (car (cdr (cdr c))) (word w 1) (room) 9999)))
+
+;; Types T0 { a: T1 } ... T(n-1) { a: i59 }, and a matching old tree or default built from the inside out.
+(def- chain-types ((w int) (i i64) (n i64)) -> i64 !ffi
+  (if (= i n) (word w 2)
+    (progn
+      (ffi-write-i32 w (+ 64 (* 4 i)) (word w 2))
+      (put8 w 6) (put-name w "a" 0) (put16 w 1) (put-name w "a" 0)
+      (if (= i (- n 1)) (put8 w 2) (progn (put8 w 8) (put16 w (+ i 1))))
+      (chain-types w (+ i 1) n))))
+(def- chain-old ((w int) (n i64) (v int)) -> int !ffi
+  (if (= n 0) v
+    (chain-old w (- n 1) (node w 6 (list (str-of w "a") (vec-of w (list (pair-of w (str-of w "a") v))))))))
+(def- chain-default ((w int) (n i64) (v int)) -> int !ffi
+  (if (= n 0) v (chain-default w (- n 1) (struct-of w (* 65536 n) (list v)))))
+
+;; Status and counters of an `n`-type chain, with a nil or a full default: its i59 sits at depth n + 1, and 64 is the
+;; last level.
+(def- chain ((w int) (g int) (n i64) (full bool)) -> str !ffi
+  (progn
+    (word! w 1 0) (word! w 2 0) (word! w 3 n)
+    (put16 w n)
+    (let ((root (chain-types w 0 n)))
+      (put8 w 8) (put16 w 0)
+      (let* ((old (chain-old w n (node w 2 (list 56)))) (dv (if full (chain-default w n 8) 1)))
+        (ffi-memcpy (ffi-ptr-add w 24576) (arena w) (word w 1))
+        (let ((rc (run w g root old dv (word w 1) (room) 1048576)))
+          (cat (str rc) " " (str (ffi-read-i64 w 536)) " " (str (ffi-read-i64 w 544))))))))
+
+;; An object at the very end of the used arena with room for `room` payload bytes that claims `n`.
+(def- cut-off ((w int) (tag i64) (space i64) (n i64)) -> int !ffi
+  (let ((v (obj w tag space))) (ffi-write-i32 (arena w) (- (word w 1) space 4) n) v))
+;; Byte offset of the object behind value `v`, and overwriting its payload word `i`.
+(def- offset-of ((w int) (v int)) -> i64 !ffi (progn (ffi-write-i64 w 56 v) (fxand (- (word w 7) (word w 6)) -8)))
+(def- patch ((w int) (v int) (i i64) (x int)) -> i64 !ffi
+  (progn (ffi-write-i64 (arena w) (+ (offset-of w v) 8 (* 8 i)) x) 0))
+
+;; The old value of edge case `k`. 0, 2 to 5 and 7: header checks at the end of the arena, where a skipped check reads
+;; past it. 1: headers that still match. 6: a pair that only becomes one while its neighbor migrates, so the table that
+;; skipped it must win. 8, 9, 12, 13: a key of another arena or below this one, scanned or indexed. 10: a chain that
+;; wraps around the hash table. 14, 15: a pair of another arena, scanned or indexed. 16: an indexed key cut off at the
+;; end of the arena. 17: a vec of pairs whose second element only fits once the new field is staged. 18: a node with no
+;; payload. 19: an ADT without constructors. 20: see late-pair.
+(def- edge-old ((w int) (k i64)) -> int !ffi
+  (let* ((nm (str-of w "S")) (i59 (lambda ((n i64)) -> int (node w 2 (list (* 8 n)))))
+         (pair (lambda ((key str) (v int)) -> int (pair-of w (str-of w key) v))))
+    (case k
+      (0 (node w 2 nil))
+      (4 (node w 7 (list nm (str-of w "C"))))
+      (5 (let* ((n (node w 4 (list 1))) (v (cut-off w 3 0 20))) (obj w 2 16) (patch w n 1 v) n))
+      (6 (let* ((ps (list (pair "a" (node w 4 (list (vec-of w (list (node w 3 (list (str-of w "b")))))))) 1
+                          (pair "b" (node w 0 nil)) (pair "c" 1) (pair "d" 1)))
+                (v (vec-of w ps)) (n (node w 6 (list nm v))))
+           ;; Heights (8 bytes), two staged fields, the 64-byte table, one staged element and its default string come
+           ;; before that pair.
+           (patch w v 1 (+ (ffi-read-i64 w 40) (word w 1) 8 16 64 8 8 6))
+           n))
+      ((12 13 15 16) (let* ((key (str-of w "a")) (p (pair-of w key (i59 7)))
+                      (ps (list p (pair "b" (i59 8)) (pair "c" 1) (pair "d" 1) (pair "e" 1)))
+                      (n (node w 6 (list nm (vec-of w ps)))))
+                 (case k
+                   (12 (ffi-write-u8 (arena w) (+ (offset-of w key) 1) 1))
+                   (13 (patch w p 0 (+ (ffi-read-i64 w 40) -6)))
+                   (15 (ffi-write-u8 (arena w) (+ (offset-of w p) 1) 1))
+                   ;; More than the heights, fields and table that follow it by then.
+                   (t (patch w p 0 (cut-off w 2 0 200))))
+                 n))
+      (18 (cut-off w 4 0 0))
+      (20 (late-pair w))
+      (10 (node w 6 (list nm (vec-of w (list (pair "p" (i59 1)) (pair "P" (i59 2)) (pair "b" 1) (pair "c" 1)
+                                             (pair "d" 1))))))
+      ((11 19) (node w 4 (list (vec-of w (list 1)))))
+      (t (let* ((key (str-of w "a")) (p (pair-of w key (i59 7))) (v (vec-of w (list p))) (n (node w 6 (list nm v)))
+                (a (arena w)))
+           (case k
+             (1 (ffi-write-u8 a (+ (offset-of w p) 2) 1) (ffi-write-u8 a (+ (offset-of w key) 3) 16))
+             (2 (patch w v 0 (cut-off w 6 0 16)))
+             (3 (patch w p 0 (cut-off w 2 0 40)))
+             (7 (let ((q (cut-off w 6 8 16))) (patch w q 0 key) (patch w v 0 q)))
+             (8 (ffi-write-u8 a (+ (offset-of w key) 1) 1))
+             (14 (ffi-write-u8 a (+ (offset-of w p) 1) 1))
+             (17 (patch w n 2 (cut-off w 3 0 16)) (late-word w 1 p))
+             (t (patch w p 0 (+ (ffi-read-i64 w 40) -6))))
+           n)))))
+
+;; Make word `i` past the used arena hold `x` before the run, as an earlier turn could have left it.
+(def- late-word ((w int) (i i64) (x int)) -> i64 !ffi
+  (progn (ffi-write-i64 w (+ 24576 (word w 1) (* 8 i)) x) (word! w 41 (most (word w 41) (* 8 (+ i 1))))))
+
+;; An outer struct O { x: S } around S { a: str, b: i59, z: i59 }. The third of the five old pairs of S is made of words
+;; that an earlier turn left behind the used arena, where O and S stage their fields. It is named m when the pairs are
+;; indexed, and z once the value of a, the string z, is staged over its key. The real z must still win.
+(def- late-pair ((w int)) -> int !ffi
+  (let* ((pair (lambda ((key str) (v int)) -> int (pair-of w (str-of w key) v))) (m (str-of w "m"))
+         (v (vec-of w (list (pair "a" (node w 3 (list (str-of w "z")))) (pair "b" (node w 2 (list 8))) 1
+                            (pair "z" (node w 2 (list 40))) (pair "c" 1))))
+         (inner (node w 6 (list (str-of w "S") v)))
+         (outer (node w 6 (list (str-of w "O") (vec-of w (list (pair "x" inner)))))))
+    (patch w v 2 (+ (ffi-read-i64 w 40) (word w 1) 8 6))
+    (late-word w 1 68719476742) (late-word w 2 m)
+    outer))
+
+;; Append literal schema bytes.
+(def- put-all ((w int) (bs (list i64))) -> i64 !ffi (if (null bs) 0 (progn (put8 w (car bs)) (put-all w (cdr bs)))))
+
+;; The schema of edge case `k`; returns its root offset.
+(def- edge-schema ((w int) (k i64)) -> i64 !ffi
+  (progn
+    (case k
+      ((0 18) (put-all w (list 0 0 2)))
+      (19 (put-all w (list 1 0 7 1 0 81 0 0 4 8 0 0)))
+      (20 (ffi-write-i32 w 68 20)
+          (put-all w (list 2 0 6 1 0 83 3 0 1 0 97 3 1 0 98 2 1 0 122 2 6 1 0 79 1 0 1 0 120 8 0 0 8 1 0)))
+      (4 (put-all w (list 1 0 7 1 0 83 1 0 1 0 67 0 0 8 0 0)))
+      ((5 11) (put-all w (list 0 0 4 2)))
+      (6 (put-all w (list 1 0 6 1 0 83 2 0 1 0 97 4 3 1 0 98 0 8 0 0)))
+      ((12 13 15 16) (put-all w (list 1 0 6 1 0 83 2 0 1 0 98 2 1 0 97 2 8 0 0)))
+      (10 (put-all w (list 1 0 6 1 0 83 2 0 1 0 80 2 1 0 112 2 8 0 0)))
+      (t (put-all w (list 1 0 6 1 0 83 1 0))
+         (put-name w (if (= k 3) "a_field_name_of_exactly_forty_characters" "a") 0)
+         (put-all w (list 2 8 0 0))))
+    (if (= (word w 3) 0) 2 (- (word w 2) (if (= k 19) 4 3)))))
+
+;; Its default: nil, except for a list pair that claims 24 bytes in case 11, which must not lend its head to the
+;; mismatched element, and a full O in case 20.
+(def- edge-default ((w int) (k i64)) -> int !ffi
+  (case k
+    (11 (let ((p (obj w 6 24))) (patch w p 0 72) p))
+    (20 (struct-of w 131072 (list (struct-of w 65536 (list (str-of w "") 0 0)))))
+    (t 1)))
+
+;; Start of the hex digest of the used arena.
+(def- digest ((w int)) -> str !ffi (sub (hex (sha256 (ffi-read-str (arena w) (word w 65))) 0 "") 0 6))
+
+;; Status, counters and the start of the used arena's digest for edge cases `k` up to 20, in order.
+(def- edges ((w int) (g int) (k i64) (acc (list str))) -> (list str) !ffi
+  (if (= k 21) (reverse acc)
+    (progn
+      (word! w 1 0) (word! w 2 0) (word! w 3 (case k ((0 5 11 18) 0) (20 2) (t 1))) (ffi-write-i32 w 64 2)
+      (let* ((root (edge-schema w k)) (dv (edge-default w k)) (old (edge-old w k)))
+        (ffi-memcpy (ffi-ptr-add w 24576) (arena w) (word w 1))
+        ;; A chain that ran past its table would find it followed by empty slots.
+        (word! w 40 0)
+        (let* ((rc (run w g root old dv (word w 1) (room) 100))
+               (v (digest w)))
+          (word! w 40 238) (word! w 41 0)
+          (edges w g (+ k 1)
+            (cons (cat (str rc) " " (str (ffi-read-i64 w 536)) " " (str (ffi-read-i64 w 544)) " " v) acc)))))))
+
+;; Status and work left for `n` nested lists around the schema bytes `tail`, against `n` one-element list nodes. Without
+;; a tail the schema ends before the innermost element type. The default is nil, or `n` one-element lists for `full`.
+(def- nested ((w int) (g int) (n i64) (tail (list i64)) (full bool)) -> str !ffi
+  (progn
+    (word! w 1 0) (word! w 2 0) (word! w 3 0)
+    (put16 w 0) (put-lists w n) (put-all w tail)
+    (let ((old (nest-lists w n (node w 2 (list 8)))) (dv (if full (nest-pairs w n 8) 1)))
+      (ffi-memcpy (ffi-ptr-add w 24576) (arena w) (word w 1))
+      (let ((rc (run w g 2 old dv (word w 1) (room) 9999))) (cat (str rc) " " (str (ffi-read-i64 w 528)))))))
+(def- put-lists ((w int) (n i64)) -> i64 !ffi (if (= n 0) 0 (progn (put8 w 4) (put-lists w (- n 1)))))
+(def- nest-pairs ((w int) (n i64) (v int)) -> int !ffi (if (= n 0) v (nest-pairs w (- n 1) (pair-of w v 1))))
+(def- nest-lists ((w int) (n i64) (v int)) -> int !ffi
+  (if (= n 0) v (nest-lists w (- n 1) (node w 4 (list (vec-of w (list v)))))))
+
+;; A struct with `n` pairs, all malformed but the last: 2^20 pairs are indexed and one more is too large.
+(def- wide ((w int) (g int) (n i64)) -> str !ffi
+  (progn
+    (word! w 1 0) (word! w 2 0) (word! w 3 1)
+    (put16 w 1) (ffi-write-i32 w 64 2)
+    (put-all w (list 6 1 0 83 2 0 1 0 97 2 1 0 98 2 8 0 0))
+    (let* ((p (pair-of w (str-of w "b") (node w 2 (list 72)))) (name (str-of w "S")) (at0 (word w 1))
+           (v (+ (word w 6) at0 3)) (a (arena w)) (st (ffi-ptr-add w 512)))
+      (ffi-write-i32 a at0 3) (ffi-write-i32 a (+ at0 4) (* 8 n))
+      (ffi-write-i64 a (+ at0 (* 8 n)) p)
+      (word! w 1 (+ at0 8 (* 8 n)))
+      (let ((old (+ (word w 6) (word w 1) 4)))
+        (ffi-write-i32 a (word w 1) 4) (ffi-write-i32 a (+ (word w 1) 4) 24)
+        (ffi-write-i32 a (+ (word w 1) 8) 2130706438) (ffi-write-i32 a (+ (word w 1) 12) 2)
+        (ffi-write-i64 a (+ (word w 1) 16) name) (ffi-write-i64 a (+ (word w 1) 24) v)
+        (ffi-write-i64 st 0 (word w 6)) (ffi-write-i64 st 8 (+ (word w 1) 32)) (ffi-write-i64 st 16 100)
+        (ffi-write-i64 st 24 0) (ffi-write-i64 st 32 0) (ffi-write-i64 st 40 old) (ffi-write-i64 st 48 1)
+        (ffi-write-i64 st 56 (- (word w 2) 3)) (ffi-write-i64 st 64 1)
+        (ffi-memcpy (ffi-ptr-add g (- 0 (word w 2))) (schema w) (word w 2))
+        (let ((rc (c-migrate (ffi-ptr-add g (- 0 (word w 2))) (word w 2) (ffi-ptr-add w 64) a 67108864
+                    (ffi-null-ptr) -1 st (block))))
+          (cat (str rc) " " (str (ffi-read-i64 st 24)) " " (str (ffi-read-i64 st 32))))))))
+
+;; Fill the block of ones.
+(def- ones ((w int) (i i64)) -> i64 !ffi
+  (if (= i (block)) 0 (progn (ffi-write-i64 w (+ 548864 i) 1) (ones w (+ i 8)))))
+
+;; Status, work left and arena digest for one new element of type T2 = C(T1) | D(T3), T1 = E(T0), T0 = T3 = F(i59).
+;; T2 has height 3 in the first round and 2 in the second, once T3 is known. Stopping early would build C(E(F(0))).
+(def- heights ((w int) (g int)) -> str !ffi
+  (progn
+    (word! w 1 0) (word! w 2 0) (word! w 3 4)
+    (ffi-write-i32 w 64 2) (ffi-write-i32 w 68 14) (ffi-write-i32 w 72 28) (ffi-write-i32 w 76 50)
+    (put-all w (list 4 0  7 1 0 80 1 0 1 0 70 1 0 2  7 1 0 81 1 0 1 0 69 1 0 8 0 0
+                     7 1 0 82 2 0 1 0 67 1 0 8 1 0 1 0 68 1 0 8 3 0  7 1 0 83 1 0 1 0 70 1 0 2  4 8 2 0))
+    (let ((old (node w 4 (list (vec-of w (list 1))))))
+      (ffi-memcpy (ffi-ptr-add w 24576) (arena w) (word w 1))
+      (let ((rc (run w g (- (word w 2) 4) old 1 (word w 1) (room) 100)))
+        (cat (str rc) " " (str (ffi-read-i64 w 528)) " " (digest w))))))
+
+;; Map `n` bytes at `addr` (0 for any address) followed by one guard page.
+(def- map-guarded ((addr i64) (n i64)) -> int !ffi
+  (let ((p (c-mmap addr (+ n 4096) 0 (if (= addr 0) 34 50) -1 0)))
+    (if (= (c-mprotect p n 3) 0) p (error "mmap failed"))))
+
+;; Fixed cases first, then the pinned batches. Exits with the number of the first failing family.
+(def main () -> i64 (!ffi !io !fs)
+  (let* ((w (ffi-alloc-buf 557056)) (g (ffi-ptr-add (map-guarded 0 16384) 16384)) (args (cdr (sys-argv)))
+         (dump (= (len args) 1)))
+    (ones w 0)
+    (map-guarded 8589934592 (room)) (map-guarded 17179869184 67108864)
+    (word! w 6 8589934592) (word! w 5 8589934592) (word! w 40 238) (word! w 41 0)
+    (cond
+      ((= (len args) 2) (corpus w (car (cdr args))))
+      ((differs (edges w g 0 nil) (list "0 0 1 f16a26" "0 1 0 7e479e" "0 0 1 a88f2d" "0 0 1 8a79a4"
+                                          "0 0 1 0e5d71" "0 0 1 4a8502" "0 2 0 c5d8b5" "0 0 1 25be29"
+                                          "0 0 1 da6a07" "0 0 1 ae88f5" "0 2 0 34e632" "0 0 1 5f0f32"
+                                          "0 1 1 aa0b2b" "0 1 1 92c5ac" "0 0 1 9da7c9" "0 1 1 b3dad3"
+                                          "0 1 1 ebdbee" "0 1 0 4c346c" "0 0 1 89928c" "-1 0 0 42ced1"
+                                          "0 3 0 e7d377")) 5)
+      ((differs (list (chain w g 63 nil) (chain w g 64 nil) (chain w g 63 t) (chain w g 64 t))
+                (list "0 1 0" "-9 0 0" "0 1 0" "-9 0 0")) 2)
+      ((differs (list (nested w g 63 nil nil) (nested w g 64 nil nil) (nested w g 64 nil t)
+                      (nested w g 64 (list 5 2) nil))
+                (list "-1 9999" "-9 9999" "-9 9999" "-9 9999")) 2)
+      ((differs (list (heights w g)) (list "0 95 1f9752")) 7)
+      ((> (batches w g 1 (pinned) dump) 0) 1)
+      ((differs (wides w g) (list "0 1 1" "-9 0 0")) 4)
+      ((not (= (c-migrate g 0 w (arena w) (room) (ffi-null-ptr) -1 (ffi-ptr-add w 512) (- (block) 8)) -1))
+       (print "short migration block") 3)
+      ((not (tagged w g 200)) (print "tagged address") 3)
+      (t (print "ok") 0))))
+
+;; Both wide structs, in the larger arena.
+(def- wides ((w int) (g int)) -> (list str) !ffi
+  (progn
+    (word! w 6 17179869184) (word! w 5 17179869184)
+    (let ((got (list (wide w g 1048576) (wide w g 1048577))))
+      (word! w 6 8589934592) (word! w 5 8589934592)
+      got)))
+
+;; Print and return true when results differ from the expected ones.
+(def- differs ((got (list str)) (want (list str))) -> bool !io
+  (if (equal got want) nil (progn (print (str got)) t)))

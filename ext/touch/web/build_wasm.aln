@@ -376,22 +376,12 @@
                "66d485ece7c69f2e4181b5b133c9302b1d3bd5966a63f39e05f8c578363deab0"
                "4fc67632ca3e0bf217c13e0946f65ba6b28de1f075e81560d9f62444036509a4"
                "3e0eebf3bb0fa9bea373739272f69abf31b7f0d3216f8376ed5d210c06a182ba")
-         "finish_turn" (every-column "b18ee115ff6eca61ee2a42f0162ed4caa0b6146f5b605896653a7a0971684b84")
+         "finish_turn" (every-column "0e96e6ee34e51ecbd8f2558a4710b625e767f386e2d6bc62a36baad0d2f92568")
          "lay_fill"
          (list "4e0829fed6bfe68f0afbe1a2a9a8789a92ace299bd4f3052afc0e40eedd7269f"
                "7f2bac081cf56000cc11a9ed36362096dafe9c4c70616af010014bf5f2a98d98"
                "6dd302a5d35b1fa465cd7e68f5a9eefd6e89cc026a45a9145efc73fdc89b201f"
-               "508cfc10858a729fefb7c4dd5bc51a72769702cf0c5f73afee572fc4ab61ef38")
-         "mig_synth_default"
-         (list "6cd4164706fba48c20ddd9800221a5a3b83ac0d282c40c5a2ce8f740b3add381"
-               "194b74549912430a90a3f48b0d550740b9e956f85f92c792a845f947098edeb2"
-               "6cd4164706fba48c20ddd9800221a5a3b83ac0d282c40c5a2ce8f740b3add381"
-               "6cd4164706fba48c20ddd9800221a5a3b83ac0d282c40c5a2ce8f740b3add381")
-         "mig_val"
-         (list "91a10528bf3d74f435d0a11021372985ee42bbb46cbc27ce4f8b07f4c2199790"
-               "9a00b03d4d40fad12719444a406ad941fe189db613731183448e5fc33d02cf0c"
-               "b186e6e0ceb9d60c95c79f68efd8df353ad70088a437867809ad31aa1c252c34"
-               "b312394a5c2c6e6dbf2ed225fa5a0085cf58db6410c5910f8a518069105a4d8b"))
+               "508cfc10858a729fefb7c4dd5bc51a72769702cf0c5f73afee572fc4ab61ef38"))
     (map "conf_val"
          (list "878eee42829c765fe919db151ac86a5087fb87027b79469dfbef28bac6277d28"
                "5f784cae7e937ec979cb544d8d35e1a6baa57cd8e15a11c5508e3250bf3db4cc"
@@ -476,7 +466,7 @@
 ;; frame. Walks without a local guard run only over the validated layout tree.
 (def- recursion-frames ((name str)) -> i64
   (cond
-    ((includes name '("conf_val" "enc_val" "dec_direct" "dec_generic" "mig_val" "mig_synth_default")) 66)
+    ((includes name '("conf_val" "enc_val" "dec_direct" "dec_generic")) 66)
     ((equal name "val_eq_rec") 258)
     ;; Both measurement rounds descend only to validated children, never into one another.
     ((includes name '("lay_fill" "lay_intrinsic" "lay_assign_w" "lay_assign_h")) 258)
@@ -487,14 +477,14 @@
 ;; Pin the traversal proofs, not compiler-dependent disassembly. Re-review the
 ;; depth constants, increment and guard order, and the validated-tree premise
 ;; before updating these digests (including when adopting the UI profile core).
-;; am_reload.c carries the depth-guarded mig_val / mig_synth_default recursion
-;; linked into the Dev engine.
+;; State migration in am_reload.c is not recursive: its leaf keeps an explicit stack
+;; that stops at 64 levels.
 (def- bound-sources () -> (list (tuple str str))
   (list (tuple "am_layout.c" "dd1352dfdd883eccd3b54dd0e6695627d9a298fd7ec20f41c1cee2153bea06a5")
         (tuple "am_reconcile.c" "96d0e74ee775075c5114467a252bc2d2f170d9509239d09eea131dae17aa1fd1")
         (tuple "am_vm.c" "14f19cbc0a12f56431dbf029e5ffc092a24d0c4f17a18dcd603aa44f59781572")
         (tuple "am_codec.c" "494b9dcd95604ea216321b4c2392aacd125891179923b4250272608f0c98824b")
-        (tuple "am_reload.c" "951a3deb99c625da2ba64ed6219459360b438d7cec2494b6a78145eb9b05eb7b")))
+        (tuple "am_reload.c" "436595ac51865cc006f1993b0c9818bc8ef3cb4aee3c3159dfe024e59a2bb673")))
 
 ;; Reject unreviewed source drift before relying on any finite recursion bound.
 (def- check-bound-sources ((core str) (pins (list (tuple str str)))) -> bool !fs-ro
