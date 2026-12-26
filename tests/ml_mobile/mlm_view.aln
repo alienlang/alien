@@ -38,7 +38,7 @@
       (checked (list "build/alien" "--alien-s" "--hidden" "-Os" "--verify-ir" "--target" target
                      "--file" src "--quoted-def" "xa-mlm-view-src" "--emit-header" h "--out-obj" obj))
       (let* ((header (read-file h)) (c (read-file "ext/ml_mobile/ampk_plan_ops.c"))
-             (h0 (read-file "ext/ml_mobile/ampk_internal.h")) (format (read-file "ext/ml_mobile/ampk_validate.c"))
+             (h0 (read-file "ext/ml_mobile/include/ampk_internal.h")) (format (read-file "ext/ml_mobile/ampk_validate.c"))
              (prefix "int64_t ampk_view_prefix(const uint8_t *p_base, int64_t p_len, int64_t observed, int64_t wasm);")
              (piece (cat "int64_t ampk_view_piece(const uint8_t *s_base, int64_t s_len, "
                          "const uint8_t *r_base, int64_t r_len, int64_t family);"))
@@ -56,7 +56,7 @@
         (if (and (s/contains header structure) (s/contains plan structure)
                  (s/contains header prefix) (s/contains format prefix)
                  (s/contains header piece) (s/contains tok piece)
-                 (s/contains header tail) (s/contains (read-file "ext/ml_mobile/ampk_meta_tail.h") tail)
+                 (s/contains header tail) (s/contains (read-file "ext/ml_mobile/include/ampk_meta_tail.h") tail)
                  (s/contains header tensors) (s/contains format tensors)
                  (s/contains header scratch) (s/contains c scratch) (s/contains header memory) (s/contains plan memory)
                  (s/contains header check) (s/contains h0 check)) obj

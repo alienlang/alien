@@ -334,9 +334,9 @@
 ;; Verify pinned Metal C-header constants match BOTH ext/ml_mobile headers (exact integer tokens via
 ;; tc/check-header-constants) AND tests/ml_mobile/runtime/rt_metal_host_abi.aln definitions.
 (def- check-metal-header-constants () -> i64 (!io !fs-ro)
-  (let* ((h-mtl (read-file "ext/ml_mobile/ampk_metal.h"))
-         (h-abi (read-file "ext/ml_mobile/ampk_metal_abi.h"))
-         (h-msl (read-file "ext/ml_mobile/ampk_metal_msl.h"))
+  (let* ((h-mtl (read-file "ext/ml_mobile/include/ampk_metal.h"))
+         (h-abi (read-file "ext/ml_mobile/include/ampk_metal_abi.h"))
+         (h-msl (read-file "ext/ml_mobile/include/ampk_metal_msl.h"))
          (h-pub (read-file "ext/ml_mobile/ampk.h"))
          (aln-abi (read-file (input-of "rt-metal-abi")))
          (c-hdr (cat h-pub (cat "\n" (cat h-mtl (cat "\n" h-abi)))))

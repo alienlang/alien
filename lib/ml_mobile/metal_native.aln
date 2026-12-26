@@ -16,7 +16,7 @@
       (eff_ctx u32) (eff_threads u32) (wasm_initial_extent u64) (wasm_retained_bytes u64))
     ;; ext/ml_mobile/ampk_metal_meta.c mtl_budget_params (24 B).
     (struct-layout MtlBudgetParams (allowance u64) (map_w u64) (opt_margin u64))
-    ;; ext/ml_mobile/ampk_metal.h ampk_metal_qual_entry (120 B, LP64).
+    ;; ext/ml_mobile/include/ampk_metal.h ampk_metal_qual_entry (120 B, LP64).
     (struct-layout MtlQualEntry
       (device_model_prefix u64) (gpu_family u64) (os_build u64) (msl_hash u64) (compile_opts_tag u64)
       (allowance_bytes u64) (profile u32) (highest_apple_gpu_family u32) (mtl_device_name u64)

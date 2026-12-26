@@ -1560,8 +1560,8 @@
                  (cat "state machine, admission, pool-audit, runtime E2E, opt-level, gqa5,"
                       " AArch64, evidence, cgroup & negatives: unsupported host target for Alien"
                       " native object link"))))
-             (rt-hdr (read-file "ext/ml_mobile/ampk_rt_internal.h"))
-             (fmt-hdr (read-file "ext/ml_mobile/ampk_format.h"))
+             (rt-hdr (read-file "ext/ml_mobile/include/ampk_rt_internal.h"))
+             (fmt-hdr (read-file "ext/ml_mobile/include/ampk_format.h"))
              (f-touch (fx+ (tc/check-header-constants "runtime stack touch" rt-hdr
                                                       (list (cons "AMPK_STACK_TOUCH_BYTES" 16384)
                                                             (cons "AMPK_MIN_WORKER_STACK" 65536)) nil)

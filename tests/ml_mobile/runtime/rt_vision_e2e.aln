@@ -52,7 +52,7 @@
 ;; Return total interposed hot-interval events and store per-kind counts in ca/cm/ct.
 (def- wb-interpose-total ((ca int) (cm int) (ct int)) -> int (!ffi) (md/ip-total ca cm ct))
 
-;; Mirrored from ext/ml_mobile/ampk.h and ext/ml_mobile/ampk_vision_abi.h (pinned in test_vision.aln & vision_harness.c).
+;; Mirrored from ext/ml_mobile/ampk.h and ext/ml_mobile/include/ampk_vision_abi.h (pinned in test_vision.aln & vision_harness.c).
 (def- k-ok () -> i64 0)
 (def- k-err-arg () -> i64 1)
 (def- k-err-unsup () -> i64 4)

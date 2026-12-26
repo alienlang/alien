@@ -19,17 +19,17 @@
   (extern-c c-ip-arm "ampk_interpose_arm" ((on i32)) -> void)
   (extern-c c-ip-total "ampk_interpose_total" ((ca c-ptr) (cm c-ptr) (ct c-ptr)) -> u64)
 
-  ;; AMPK_VIEW_TENSOR flag bit (0x80000000u) from ext/ml_mobile/ampk_plan.h.
+  ;; AMPK_VIEW_TENSOR flag bit (0x80000000u) from ext/ml_mobile/include/ampk_plan.h.
   (def k-view-tensor () -> i64 2147483648)
-  ;; AMPK_DT_F32 data type id (0) from ext/ml_mobile/ampk_format.h.
+  ;; AMPK_DT_F32 data type id (0) from ext/ml_mobile/include/ampk_format.h.
   (def k-dt-f32 () -> i64 0)
-  ;; AMPK_DT_F16 data type id (1) from ext/ml_mobile/ampk_format.h.
+  ;; AMPK_DT_F16 data type id (1) from ext/ml_mobile/include/ampk_format.h.
   (def k-dt-f16 () -> i64 1)
-  ;; AMPK_DT_Q8_0 data type id (8) from ext/ml_mobile/ampk_format.h.
+  ;; AMPK_DT_Q8_0 data type id (8) from ext/ml_mobile/include/ampk_format.h.
   (def k-dt-q8-0 () -> i64 8)
-  ;; AMPK_A8_32_BYTES row-block byte size (36) from ext/ml_mobile/ampk_numerics.h.
+  ;; AMPK_A8_32_BYTES row-block byte size (36) from ext/ml_mobile/include/ampk_numerics.h.
   (def k-a8-32-bytes () -> i64 36)
-  ;; AMPK_KIND_VISION model kind (4) from ext/ml_mobile/ampk_format.h.
+  ;; AMPK_KIND_VISION model kind (4) from ext/ml_mobile/include/ampk_format.h.
   (def k-kind-vision () -> i64 4)
 
   ;; Return AMPK_ERR_ARG constant pinned in tests/ml_mobile/runtime/mlm_mini_env.h.

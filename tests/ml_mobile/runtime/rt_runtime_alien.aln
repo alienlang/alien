@@ -44,7 +44,7 @@
 (extern-c c-ffi-last-err "ampk_ffi_last_err" () -> i32)
 (extern-c c-ffi-last-err-len "ampk_ffi_last_err_len" () -> i32)
 
-;; Worker stack touch floor (mirrors AMPK_STACK_TOUCH_BYTES in ext/ml_mobile/ampk_rt_internal.h, checked by test_runtime.aln).
+;; Worker stack touch floor (mirrors AMPK_STACK_TOUCH_BYTES in ext/ml_mobile/include/ampk_rt_internal.h, checked by test_runtime.aln).
 (def- ampk-stack-touch-bytes () -> i64 16384)
 
 ;; Single lowercase hex digit for 0..15.

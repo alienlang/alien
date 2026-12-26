@@ -1,7 +1,7 @@
 ;;; lib/ml_mobile/ref_vision.aln -- Normative pure-Alien bit-exact reference for AMPK vision preprocessing and ops
 ;;; (docs/ALIEN-ML-MOBILE-DESIGN.md, Sections 5.2, 5.5, 5.6, 6.1, 7.2 and 9.4).
 ;;;
-;;; Pure (--caps none --strict-types). Mirrors ext/ml_mobile/ampk_vision_abi.h and ext/ml_mobile/ampk_ops_vision.c
+;;; Pure (--caps none --strict-types). Mirrors ext/ml_mobile/include/ampk_vision_abi.h and ext/ml_mobile/ampk_ops_vision.c
 ;;; bit for bit: the AMPK-RS1 integer bicubic resize and centre crop into RGB_IN, IMAGE_NORM, PATCH_EMBED,
 ;;; CLS_PREPEND, POOL (class token, mean, attention probe), L2_NORM, the GELU variants with the executor's check
 ;;; points, LAYERNORM, and an interpreter that runs a package's IMAGE_ENCODE program on these references (with the

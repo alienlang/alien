@@ -42,16 +42,16 @@
 
 ;;; ---- Constants, kind sets and hand-computed Appendix A.6 role sizes ----
 
-;; PLAN and MEMPLAN constants shared with ext/ml_mobile/ampk_plan.h.
+;; PLAN and MEMPLAN constants shared with ext/ml_mobile/include/ampk_plan.h.
 (def- shared-constants () -> (list (pair str i64))
   (list (cons "AMPK_OP_MAX" 34) (cons "AMPK_ROLE_MAX" 13) (cons "AMPK_BUF_ALIGN_MIN" 6) (cons "AMPK_BUF_ALIGN_MAX" 14)
         (cons "AMPK_TOKENIZER_INPUT_CAP" 65536) (cons "AMPK_TOKENIZER_SCRATCH_PER_BYTE" 24)
         (cons "AMPK_ROLE_TOKENIZER_SCRATCH" 12) (cons "AMPK_PROG_IMAGE_ENCODE" 4)
         (cons "AMPK_BUF_MAX_OPS_PER_PROG" 256) (cons "AMPK_INIT_RECENT_WRITES" 16)))
 
-;; Every plan constant and rule id must match ext/ml_mobile/ampk_plan.h; returns failures.
+;; Every plan constant and rule id must match ext/ml_mobile/include/ampk_plan.h; returns failures.
 (def- check-constants () -> i64 (!io !fs-ro)
-  (tc/check-header-constants "plan" (read-file "ext/ml_mobile/ampk_plan.h") (shared-constants) (fx/plan-rule-ids)))
+  (tc/check-header-constants "plan" (read-file "ext/ml_mobile/include/ampk_plan.h") (shared-constants) (fx/plan-rule-ids)))
 
 ;; The plan checker's program and role sets must equal Appendix A.6's literal sets; returns failures.
 (def- check-kind-sets () -> i64 !io
@@ -557,7 +557,7 @@
                                      (list "ext/ml_mobile/ampk_validate.c" "ext/ml_mobile/ampk_plan.c")
                                      hosted (scratch-adapter) fix expected dir))
              (ops (view/kill-ops cc dir hosted (list fix expected) (plan-ops-mutations)))
-             (b3 (fx/run-hdr-mutations "plan" cc "ext/ml_mobile/ampk_internal.h" "ext/ml_mobile/ampk_plan.c"
+             (b3 (fx/run-hdr-mutations "plan" cc "ext/ml_mobile/include/ampk_internal.h" "ext/ml_mobile/ampk_plan.c"
                                        (list "ext/ml_mobile/ampk_validate.c" "ext/ml_mobile/ampk_plan_ops.c")
                                        hosted (internal-mutations) fix expected dir))
              (bad (+ b1 b2 b3 ops))

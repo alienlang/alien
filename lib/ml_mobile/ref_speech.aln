@@ -1,7 +1,7 @@
 ;;; lib/ml_mobile/ref_speech.aln -- Normative pure-Alien bit-exact reference for AMPK speech and VAD ops
 ;;; (docs/ALIEN-ML-MOBILE-DESIGN.md, Sections 5.2, 5.5, 5.6, 6.1, 7.2, 9.2 and 9.3).
 ;;;
-;;; Pure (--caps none --strict-types). Mirrors ext/ml_mobile/ampk_math.h, ext/ml_mobile/ampk_speech_abi.h
+;;; Pure (--caps none --strict-types). Mirrors ext/ml_mobile/include/ampk_math.h, ext/ml_mobile/include/ampk_speech_abi.h
 ;;; and ext/ml_mobile/ampk_ops_text.c bit for bit using single-rounded IEEE-754 binary32 operations.
 (module ml_mobile.ref_speech
   (import ml.math_pure :as mp)
@@ -76,7 +76,7 @@
                 (p (f32-round (f64+ (f32-round (f64* p r)) (f32-round 0.166666671633720))))
                 (p (f32-round (f64+ (f32-round (f64* (f32-round (f64+ (f32-round (f64* (f32-round (f64+ (f32-round (f64* p r)) 0.5)) r)) 1.0)) r)) 1.0))))
            (scale-pow2-f32 p k)))))
-  ;; Binary32 exponential mirroring ampk_exp_f32 in ext/ml_mobile/ampk_math.h bit for bit (zero f64->int -> PWF-clean!).
+  ;; Binary32 exponential mirroring ampk_exp_f32 in ext/ml_mobile/include/ampk_math.h bit for bit (zero f64->int -> PWF-clean!).
   (def exp32 ((x0 f64)) -> f64
     (let* ((x (rn/r32 x0)) (ux (rn/f32-bits x)))
       (if (fx> (fxand ux 2147483647) 2139095040) (qnan32) (exp32-fin x))))
@@ -153,7 +153,7 @@
   ;; Zero-alloc inline log10 for positive finite normal binary32 x >= 1e-10 (0 calls, 0 cons, PWF-clean, 0 ULP).
   (defmacro log10-pos32 (x)
     `(let ((u# (f64->f32-bits ,x))) (f32-round (f64* (log32-me-body (fxor (fxand u# 8388607) 8388608) (fx- (fxand (fxshr u# 23) 255) 127)) (f32-bits->f64 1054759897)))))
-  ;; Binary32 natural logarithm matching ext/ml_mobile/ampk_speech_abi.h AMPK_LOG_* constants bit for bit (0 cons on normals!).
+  ;; Binary32 natural logarithm matching ext/ml_mobile/include/ampk_speech_abi.h AMPK_LOG_* constants bit for bit (0 cons on normals!).
   (def log32 ((x0 f64)) -> f64
     (let* ((x (rn/r32 x0)) (u (f64->f32-bits x)))
       (cond ((fx= (fxand u 2147483647) 0) (ninf32))
