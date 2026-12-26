@@ -984,6 +984,9 @@ jobs:
               echo "::group::make test-dw"
               if ! make test-dw; then FAILED+=("test-dw"); fi
               echo "::endgroup::"
+              echo "::group::make test-repo-template"
+              if ! make test-repo-template; then FAILED+=("test-repo-template"); fi
+              echo "::endgroup::"
               ;;
             1)
               echo "::group::make test-db"

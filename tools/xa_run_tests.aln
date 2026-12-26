@@ -2191,6 +2191,7 @@
     (xrt-cmd-job "test_lean_extraction_gate" ""
       (xrt-aln-script repo "tests/tooling/test_lean_extraction_gate.aln" nil) env-s wd nil)
     (xrt-cmd-job "loc_hygiene_test" "" (xrt-aln-script repo "tests/tooling/loc_hygiene_test.aln" nil) env-s wd 60)
+    (xrt-cmd-job "repo_template_test" "" (xrt-aln-script repo "tests/repo_template/repo_template_test.aln" nil) env-s wd 120)
     (xrt-cmd-job "validate_results_a64_test" ""
       (xrt-aln-script repo "tests/multi_target/aarch64/validate_results_a64_test.aln" nil) env-s wd 300)
     (xrt-cmd-job "render_iteration_gif --check" ""
