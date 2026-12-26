@@ -916,10 +916,6 @@
          (accept-packet (commit-1rtt-ku c res st ku2 now) 2 h
            (make-qpacket (qtx/skuopenres-pn res) (qtx/skuopenres-payload res) (qtx/skuopenres-b0 res)) now)))))
 
-  ;; Total bytes currently held in pre-authentication early 1-RTT packet buffer.
-  (def- list-byte-sum ((xs (list str)) (acc i64)) -> i64
-    (if (null xs) acc (list-byte-sum (cdr xs) (fx+ acc (len (car xs))))))
-
   ;; Decrypt and process one packet (pkt starts at the packet; h parsed from it); a client drops server
   ;; Initials with a non-empty token (RFC 9000 Section 17.2.2).
   (def- on-packet ((c QConn) (pkt str) (h QHdr) (now i64)) -> QConn
@@ -931,7 +927,7 @@
           (cond
             ((and (fx= i 2) (not (qconn-client c)) (fx= (qconn-state c) 0))
              (if (and (fx< (len (qconn-early c)) 16) (fx<= (len pkt) 1500)
-                      (fx<= (fx+ (list-byte-sum (qconn-early c) 0) (len pkt)) 16384))
+                      (fx<= (fx+ (chunks-len (qconn-early c) 0) (len pkt)) 16384))
                (qconn-with-early c (append (qconn-early c) (list pkt))) c))
             ((and (fx= i 2) (qtx/sku-live-p (qconn-ku c))) (on-1rtt-packet c pkt h now))
             ((keys-ok (qspace-rx sp))
@@ -1008,10 +1004,11 @@
                                     c0)))
                          (accept-packet (qconn-with-path c1 (car pr)) 2 h up now)))))))))))))
 
-  ;; Entry point for a datagram from the network; closing connections answer with CONNECTION_CLOSE.
+  ;; Entry point for a datagram; a closing connection answers with CONNECTION_CLOSE, and a client MUST discard packets from
+  ;; an unknown server address (RFC 9000 Section 9) while a server follows its peer to a new one.
   (def- on-dgram ((c QConn) (d str) (ip str) (port i64) (now i64)) -> QConn
     (cond
-      ((not (and (equal ip (qconn-ip c)) (fx= port (qconn-port c)))) (on-mig-dgram c d ip port now))
+      ((not (and (equal ip (qconn-ip c)) (fx= port (qconn-port c)))) (if (qconn-client c) c (on-mig-dgram c d ip port now)))
       ((fx= (qconn-state c) 2)
        (let ((c1 (qconn-with-rx-bytes c (fx+ (qconn-rx-bytes c) (len d)))))
          (if (fx< (qconn-close-resends c1) 3) (qconn-with-close-due c1 t) c1)))
