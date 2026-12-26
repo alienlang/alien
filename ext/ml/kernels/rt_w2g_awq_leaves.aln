@@ -59,7 +59,8 @@
 
     ;; Compose validated W2G and W8F plans. Returns 0, or -1 for an invalid descriptor before any kernel or allocation.
     (def w2ga_as_gemm_launch ((in (slice u8)) (plan (slice u8)) (ptrs (slice u8)) (out (slice u8 mut))) -> i64
-      (if (or (< (len in) (sizeof W2gAwqIn)) (< (len plan) 64) (< (len ptrs) 48)
+      (if (or (slice-null? in) (slice-null? plan) (slice-null? ptrs) (slice-null? out)
+              (< (len in) (sizeof W2gAwqIn)) (< (len plan) 64) (< (len ptrs) 48)
               (< (len out) (sizeof W2gAwqLaunch))) (return -1))
       (let* ((m i64 (field-get W2gAwqIn p0 in 0)) (n i64 (field-get W2gAwqIn p1 in 0))
              (perm i64 (field-get W2gAwqIn p5 in 0))
@@ -92,7 +93,7 @@
 
     ;; Share the two-stage repack grid across direct and safetensors uploads. CUDA grid.x is signed-31.
     (def w2ga_as_repack_launch ((gptq i64) (groups i64) (gx1 i64) (gx2 i64) (out (slice u8 mut))) -> i64
-      (if (or (< (len out) 32) (< groups 1) (> groups 33554431) (and (= gptq 0) (> groups 65535))
+      (if (or (slice-null? out) (< (len out) 32) (< groups 1) (> groups 33554431) (and (= gptq 0) (> groups 65535))
               (< gx1 1) (> gx1 2147483647) (< gx2 1) (> gx2 2147483647)) (return -1))
       (field-put! W2gAwqOut v0 out 0 (if (= gptq 0) 0 2))
       (field-put! W2gAwqOut v1 out 0 gx1)
@@ -104,7 +105,8 @@
     ;; Modes 0/1 upload whole files, 2 uses host scales and separate W4 scratch, 3 uploads strided slices.
     ;; Every field is read before out is written, so in and out may share storage.
     (def w2ga_as_projection ((meta (slice u8)) (in (slice u8)) (mode i64) (out (slice u8 mut))) -> i64
-      (if (or (u> mode 3) (< (len meta) (sizeof W2gAwqStMeta)) (< (len in) 96) (< (len out) 64)) (return -1))
+      (if (or (slice-null? meta) (slice-null? in) (slice-null? out)
+              (u> mode 3) (< (len meta) (sizeof W2gAwqStMeta)) (< (len in) 96) (< (len out) 64)) (return -1))
       (local-buf desc 96)
       (let* ((sliced i64 (field-get W2gAwqIn p1 in 0)) (nr i64 (field-get W2gAwqIn p3 in 0))
              (nc i64 (field-get W2gAwqIn p5 in 0)) (wb i64 (field-get W2gAwqIn p9 in 0))
@@ -190,7 +192,9 @@
       (let* ((gb i64 (len g_idx))
              (k_dim i64 (shr gb 2))
              (n_grp i64 (shr k_dim 7)))
-        (if (or (<= gb 0) (!= (bit-and gb 511) 0) (< (len counts) 0) (u> n_grp (shr (len counts) 2)) (< (len perm_out) gb))
+        (if (or (slice-null? g_idx) (slice-null? counts) (slice-null? perm_out)
+                (<= gb 0) (!= (bit-and gb 511) 0) (< (len counts) 0)
+                (u> n_grp (shr (len counts) 2)) (< (len perm_out) gb))
           (return -4))
         (let ((ident i64 1) (ki i64 0))
           (while (< ki k_dim)
@@ -219,7 +223,9 @@
     ;; out_pfx (NUL-terminated) and writing slice fields to out_tok (48 B). Returns 1 ok, 0 invalid.
     (def w2ga_as_parse_sym_tok ((tok (slice u8)) (out_pfx (slice u8 mut)) (out_tok (slice u8 mut))) -> i64
       (let ((n i64 (len tok)) (psz i64 (len out_pfx)))
-        (if (or (<= n 0) (<= psz 1) (< (len out_tok) (sizeof W2gAwqTokOut))) (return 0))
+        (if (or (slice-null? tok) (slice-null? out_pfx) (slice-null? out_tok)
+                (<= n 0) (<= psz 1) (< (len out_tok) (sizeof W2gAwqTokOut)))
+          (return 0))
         (field-put! W2gAwqTokOut sliced out_tok 0 0)
         (field-put! W2gAwqTokOut r0 out_tok 0 0)
         (field-put! W2gAwqTokOut nr out_tok 0 0)
@@ -279,8 +285,11 @@
     ;; A fused batch has one permutation. Each later g_idx must assign every permuted column
     ;; to the same group as the validated first projection; an absent vector means identity.
     (def w2ga_as_perm_matches ((perm (slice u8)) (gi (slice u8)) (identity i64)) -> i64
+      (if (or (< (len gi) 0) (< (len perm) 0)) (return 0))
       (if (= (len gi) 0) (return (if (!= identity 0) 1 0)))
-      (if (or (<= (len gi) 0) (!= (len gi) (len perm)) (!= (bit-and (len gi) 511) 0)) (return 0))
+      (if (or (slice-null? perm) (slice-null? gi)
+              (!= (len gi) (len perm)) (!= (bit-and (len gi) 511) 0))
+        (return 0))
       (let ((i i64 0))
         (while (< i (len gi))
           (let ((src i64 (shl (load-u32 perm i) 2)))
@@ -288,10 +297,10 @@
           (set! i (+ i 4)))
         (return 1)))
 
-    ;; Optional safetensors g_idx: in=(rank, dtype, len, begin, end, data_off, c0, nc, whole). Returns 1 iff it is an I32
-    ;; vector whose bytes match len, covers [c0, c0 + nc) (exactly when whole) and has a non-wrapping shard offset.
+    ;; Optional safetensors g_idx: in=(rank, dtype, len, begin, end, data_off, c0, nc, whole).
+    ;; Returns 1 iff I32 vector matching len, covering [c0, c0 + nc) (exact when whole), non-wrapping offset.
     (def w2ga_as_gidx_covers ((in (slice u8))) -> i64
-      (if (< (len in) (sizeof W2gAwqIn)) (return 0))
+      (if (or (slice-null? in) (< (len in) (sizeof W2gAwqIn))) (return 0))
       (let* ((n i64 (field-get W2gAwqIn p2 in 0)) (begin i64 (field-get W2gAwqIn p3 in 0))
              (end i64 (field-get W2gAwqIn p4 in 0)) (c0 i64 (field-get W2gAwqIn p6 in 0))
              (nc i64 (field-get W2gAwqIn p7 in 0)) (bytes i64 (- end begin)))
@@ -303,7 +312,9 @@
 
     ;; Checks every u32 in zrow[0..nzcol) == 0x77777777 (2004318071); returns -1 if all ok, else failing index j.
     (def w2ga_as_check_sym_qzeros ((zrow (slice u8)) (nzcol i64)) -> i64
-      (if (or (< nzcol 0) (< (len zrow) 0) (u> nzcol (shr (len zrow) 2))) (return 0))
+      (if (or (< nzcol 0) (< (len zrow) 0) (and (> nzcol 0) (slice-null? zrow))
+              (u> nzcol (shr (len zrow) 2)))
+        (return 0))
       (let ((j i64 0))
         (while (< j nzcol)
           (if (!= (load-u32 zrow (shl j 2)) 2004318071) (return j))
@@ -312,7 +323,9 @@
 
     ;; Checks every i32 in gi[0..nc) == (c0 + k) >> 7; returns 0 if all ok, -1 on mismatch.
     (def w2ga_as_check_sym_gidx ((gi (slice u8)) (c0 i64) (nc i64)) -> i64
-      (if (or (< nc 0) (< (len gi) 0) (u> nc (shr (len gi) 2))) (return -1))
+      (if (or (< nc 0) (< (len gi) 0) (and (> nc 0) (slice-null? gi))
+              (u> nc (shr (len gi) 2)))
+        (return -1))
       (let ((k i64 0))
         (while (< k nc)
           (let ((got i64 (load-u32 gi (shl k 2)))
@@ -324,7 +337,7 @@
     ;; Transposes one scale row from f16(7)/bf16(8)/f32(0) into dst_f32[n * ng + g] and checks finiteness.
     ;; in=(nr, ng, g, rts). Returns 0=ok, -1=non-finite scale, -2=bounds error.
     (def w2ga_as_transpose_scales_row ((rowbuf (slice u8)) (dst_f32 (slice u8 mut)) (in (slice u8))) -> i64
-      (if (< (len in) (sizeof W2gAwqIn)) (return -2))
+      (if (or (slice-null? in) (< (len in) (sizeof W2gAwqIn))) (return -2))
       (let* ((nr i64 (field-get W2gAwqIn p0 in 0))
              (ng i64 (field-get W2gAwqIn p1 in 0))
              (g i64 (field-get W2gAwqIn p2 in 0))
@@ -332,6 +345,7 @@
         (if (and (!= rts 0) (!= rts 7) (!= rts 8)) (return -2))
         (let ((es i64 (if (= rts 0) 4 2)))
           (if (or (< nr 0) (<= ng 0) (< g 0) (>= g ng) (< (len rowbuf) 0) (< (len dst_f32) 0)
+                  (and (> nr 0) (or (slice-null? rowbuf) (slice-null? dst_f32)))
                   (!= (umulh nr es) 0) (!= (umulh nr ng) 0)
                   (u< (len rowbuf) (* nr es))
                   (u> (* nr ng) (shr (len dst_f32) 2)))
@@ -368,13 +382,13 @@
           (if (or (u< endb ob) (u> endb nb) (u< p base) (u> sb (- -1 p))) (return 0))
           (return 1))))
 
-    ;; Helper: returns 1 iff W2gAwqSlot at off is present with dtype == dt, numel >= need, and backing nbytes sufficient.
+    ;; Helper: returns 1 iff W2gAwqSlot at off is present with dtype == dt, numel >= need, and valid nbytes.
     (def- w2ga_fits ((slots (slice u8)) (off i64) (dt i64) (need i64)) -> i64
       (let ((m i64 (field-get W2gAwqSlot meta slots off)))
         (if (!= (bit-and m 255) dt) (return 0))
         (return (call-leaf w2ga_span_ok slots off 0 need (call-leaf ml_rt_dtype_size dt)))))
 
-    ;; Helper: returns 1 iff W2gAwqSlot at off is present with dtype == dt, numel == exact, and backing nbytes sufficient.
+    ;; Helper: returns 1 iff W2gAwqSlot at off is present with dtype == dt, numel == exact, and valid nbytes.
     (def- w2ga_fits_eq ((slots (slice u8)) (off i64) (dt i64) (exact i64)) -> i64
       (let ((m i64 (field-get W2gAwqSlot meta slots off)))
         (if (!= (bit-and m 255) dt) (return 0))
@@ -392,7 +406,7 @@
 
     ;; Fail before module loading or file lookup. W8F rechecks capacities once the batch shape is known.
     (def w2ga_as_st_destinations ((slots (slice u8)) (mode i64) (group i64) (bias i64)) -> i64
-      (if (or (< (len slots) 160) (u> mode 3) (and (!= mode 2) (!= group 128))
+      (if (or (slice-null? slots) (< (len slots) 160) (u> mode 3) (and (!= mode 2) (!= group 128))
               (and (= mode 1) (u> bias 1))) (return -1))
       (if (or (!= (bit-and (field-get W2gAwqSlot ptr slots 0) 15) 0)
               (and (= mode 3) (!= (bit-and (field-get W2gAwqSlot ptr slots 40) 3) 0))) (return -2))
@@ -409,7 +423,7 @@
     ;; Map logical [N,K] slices to storage rows for AWQ (0), GPTQ (1) weights, zeros and scales.
     ;; Keep the overflow checks in the shared strided planner. v4=rows, v5=contiguous, v6=column count.
     (def w2ga_as_storage_plan ((in (slice u8)) (out (slice u8 mut))) -> i64
-      (if (or (< (len in) 96) (< (len out) 64)) (return -1))
+      (if (or (slice-null? in) (slice-null? out) (< (len in) 96) (< (len out) 64)) (return -1))
       (local-buf desc 96)
       (let* ((kind i64 (field-get W2gAwqIn p0 in 0)) (gptq i64 (field-get W2gAwqIn p1 in 0))
              (r i64 (field-get W2gAwqIn p2 in 0)) (n i64 (field-get W2gAwqIn p3 in 0))
@@ -454,7 +468,7 @@
     ;; Exact AWQ_PLAN validation & sizing: writes out v0=ws_elems, v1=sem_elems, v2=xgsum_elems.
     ;; Returns 0=ok, -1=bad dims, -2=overflow.
     (def w2ga_as_plan ((M i64) (N i64) (K i64) (sp i64) (out (slice u8 mut))) -> i64
-      (if (or (< (len out) (sizeof W2gAwqOut))
+      (if (or (slice-null? out) (< (len out) (sizeof W2gAwqOut))
               (< M 1) (> M 1048576) (< N 8) (u> N 4294967295) (!= (bit-and N 7) 0)
               (< K 128) (u> K 4294967295) (!= (bit-and K 127) 0) (< sp 1))
         (return -1))
@@ -480,7 +494,9 @@
     ;; AWQ_REPACK_GPTQ (p0=1, slots[8]={qw,qz,sc,gidx,pk,so,zo,pout}).
     ;; in=(is_gptq, N, K, gsz, zbias, roff). Writes out v0=sdt, v1=uG, v2=uNtot, v3=gx1, v4=gx2.
     (def w2ga_as_repack_validate ((slots (slice u8)) (in (slice u8)) (out (slice u8 mut))) -> i64
-      (if (or (< (len in) (sizeof W2gAwqIn)) (< (len out) (sizeof W2gAwqOut))) (return -1))
+      (if (or (slice-null? slots) (slice-null? in) (slice-null? out)
+              (< (len in) (sizeof W2gAwqIn)) (< (len out) (sizeof W2gAwqOut)))
+        (return -1))
       (let* ((gptq i64 (field-get W2gAwqIn p0 in 0))
              (N i64 (field-get W2gAwqIn p1 in 0))
              (K i64 (field-get W2gAwqIn p2 in 0))
@@ -567,12 +583,18 @@
 
 ;; Validation & planning leaf for AWQ_W4_GEMM.
 (def xa-w2ga-ops-b-src ()
+  (append (xa-w2ga-ops-b-orig) (xa-w2ga-ops-b-ext)))
+
+(def xa-w2ga-ops-b-orig ()
   '(
     ;; Validates AWQ_W4_GEMM: slots[10]={x,pk,sc,zr,perm,res,out,ws,sem,xgsum}, in=(M,N,K,sp,def_sp).
-    ;; Writes out: v0=splits, v1=ctas, v2=ztiles, v3=sem_need, v4=fn_id(7..11), v5=mg, v6=mk, v7=flags(in_f32|out_f32<<1).
+    ;; Writes out: v0=splits, v1=ctas, v2=ztiles, v3=sem_need, v4=fn_id(7..11),
+    ;; v5=mg, v6=mk, v7=flags(in_f32|out_f32<<1).
     ;; Returns 0=ok, -1=bad dims, -2=dtype/overflow, -3=slot mismatch, -4=overlap, -5=f32 M>65535.
     (def w2ga_as_w4_gemm_validate ((slots (slice u8)) (in (slice u8)) (out (slice u8 mut))) -> i64
-      (if (or (< (len slots) 400) (< (len in) (sizeof W2gAwqIn)) (< (len out) (sizeof W2gAwqOut))) (return -1))
+      (if (or (slice-null? slots) (slice-null? in) (slice-null? out)
+              (< (len slots) 400) (< (len in) (sizeof W2gAwqIn)) (< (len out) (sizeof W2gAwqOut)))
+        (return -1))
       (let* ((M i64 (field-get W2gAwqIn p0 in 0))
              (N i64 (field-get W2gAwqIn p1 in 0))
              (K i64 (field-get W2gAwqIn p2 in 0))
@@ -677,12 +699,140 @@
                   (field-put! W2gAwqOut v7 out 0 (bit-or in_f32 (shl out_f32 1)))
                   (return 0))))))))))
 
+;; Formatting, dispatch error messages, and GEMM prep helpers.
+(def xa-w2ga-ops-b-ext ()
+  '(
+    ;; Appends byte b if 0 <= pos < lim; saturates at INT64_MAX.
+    (def- w2ga_emit_b ((dst (slice u8 mut)) (pos i64) (lim i64) (b i64)) -> i64
+      (if (< pos 0) (return pos))
+      (if (< pos lim) (put! dst pos b))
+      (return (if (= pos 9223372036854775807) pos (+ pos 1))))
+
+    ;; Appends packed little-endian u64 ASCII chunk (k bytes, 1..8) into dst[pos..lim).
+    (def- w2ga_emit_u64_lit ((dst (slice u8 mut)) (pos i64) (lim i64) (w i64) (k i64)) -> i64
+      (if (or (< pos 0) (<= k 0)) (return pos))
+      (let ((i i64 0))
+        (while (< i k)
+          (if (< pos lim) (put! dst pos (bit-and (shr w (shl i 3)) 255)))
+          (set! pos (if (= pos 9223372036854775807) pos (+ pos 1)))
+          (set! i (+ i 1)))
+        (return pos)))
+
+    ;; Appends slice s[0..n) into dst[pos..lim); stops immediately once pos >= lim (O(1) on INT64_MAX).
+    (def- w2ga_emit_slice ((dst (slice u8 mut)) (pos i64) (lim i64) (s (slice u8))) -> i64
+      (let ((n i64 (len s)))
+        (if (or (<= n 0) (slice-null? s) (< pos 0)) (return pos))
+        (let* ((rem i64 (if (< pos lim) (- lim pos) 0))
+               (take i64 (if (< n rem) n rem))
+               (i i64 0))
+          (while (< i take)
+            (put! dst (+ pos i) (at s i))
+            (set! i (+ i 1)))
+          (if (> n (- 9223372036854775807 pos)) (return 9223372036854775807))
+          (return (+ pos n)))))
+
+    ;; Appends unsigned 64-bit decimal v into dst[pos..lim).
+    (def- w2ga_put_u64_dec ((dst (slice u8 mut)) (pos i64) (lim i64) (v i64)) -> i64
+      (if (= v 0) (return (call-leaf w2ga_emit_b dst pos lim 48)))
+      (let ((pw i64 1) (x i64 v) (x10 i64 (call-leaf ml_udiv64 v 10)))
+        (while (and (u<= pw 1000000000000000000) (u>= x10 pw))
+          (set! pw (* pw 10)))
+        (while (u> pw 0)
+          (let ((d i64 (call-leaf ml_udiv64 x pw)))
+            (set! pos (call-leaf w2ga_emit_b dst pos lim (+ 48 d)))
+            (set! x (- x (* d pw)))
+            (set! pw (call-leaf ml_udiv64 pw 10))))
+        (return pos)))
+
+    ;; Appends signed 64-bit decimal v into dst[pos..lim).
+    (def- w2ga_put_i64_dec ((dst (slice u8 mut)) (pos i64) (lim i64) (v i64)) -> i64
+      (if (< v 0)
+        (progn
+          (set! pos (call-leaf w2ga_emit_b dst pos lim 45))
+          (return (call-leaf w2ga_put_u64_dec dst pos lim (- 0 v)))))
+      (return (call-leaf w2ga_put_u64_dec dst pos lim v)))
+
+    ;; Formats AWQ_PLAN reply: "<sp> <v0> <v1> <v2>\0". Returns byte len or -1.
+    (def w2ga_as_fmt_plan ((sp i64) (wo (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (slice-null? wo) (slice-null? out) (< (len wo) 24) (< (len out) 1)) (return -1))
+      (let ((lim i64 (- (len out) 1)) (p i64 0))
+        (set! p (call-leaf w2ga_put_u64_dec out p lim (bit-and sp 4294967295)))
+        (set! p (call-leaf w2ga_emit_b out p lim 32))
+        (set! p (call-leaf w2ga_put_u64_dec out p lim (field-get W2gAwqOut v0 wo 0)))
+        (set! p (call-leaf w2ga_emit_b out p lim 32))
+        (set! p (call-leaf w2ga_put_u64_dec out p lim (field-get W2gAwqOut v1 wo 0)))
+        (set! p (call-leaf w2ga_emit_b out p lim 32))
+        (set! p (call-leaf w2ga_put_u64_dec out p lim (field-get W2gAwqOut v2 wo 0)))
+        (put! out (if (< p lim) p lim) 0)
+        (return p)))
+
+    ;; Formats AWQ dispatch arity error into NUL-terminated out; returns formatted len or -1.
+    (def w2ga_as_dispatch_err ((verb (slice u8)) (nargs i64) (out (slice u8 mut))) -> i64
+      (if (or (slice-null? out) (< (len out) 1) (< (len verb) 0)
+              (and (> (len verb) 0) (slice-null? verb)))
+        (return -1))
+      (let ((n i64 (len verb)) (exp i64 -1))
+        (if (>= n 8)
+          (let ((w0 i64 (load-u64 verb 0)))
+            (if (and (= n 8) (= w0 5638872116524832577)) (set! exp 3))
+            (if (and (= n 11) (= w0 5784119801577297729) (= (load-u16 verb 8) 21057) (= (at verb 10) 69)) (set! exp 0))
+            (if (and (= n 11) (= w0 5142886849346361153) (= (load-u16 verb 8) 19781) (= (at verb 10) 77)) (set! exp 14))
+            (if (and (= n 14) (= w0 4706337830690969409) (= (load-u32 verb 8) 1096764227)
+                     (= (load-u16 verb 12) 20823))
+              (set! exp 10))
+            (if (and (= n 15) (= w0 4706337830690969409) (= (load-u32 verb 8) 1197427523)
+                     (= (load-u16 verb 12) 21584) (= (at verb 14) 81))
+              (set! exp 13))
+            (if (and (= n 14) (= w0 4926714067232577345) (= (load-u32 verb 8) 1096110405)
+                     (= (load-u16 verb 12) 21582))
+              (set! exp 7))
+            (if (and (= n 16) (= w0 5569072936550225729) (= (load-u64 verb 8) 5207098233700176735)) (set! exp 0))
+            (if (and (= n 23) (= w0 4918299457500567361) (= (load-u64 verb 8) 5860397282286457695)
+                     (= (load-u32 verb 16) 1162825055) (= (load-u16 verb 20) 22367) (= (at verb 22) 52)) (set! exp 12))
+            (if (and (= n 28) (= w0 5714587790043338561) (= (load-u64 verb 8) 6864981508610805074)
+                     (= (load-u64 verb 16) 4995698504662734411) (= (load-u32 verb 24) 944784991)) (set! exp 17))))
+        (let ((lim i64 (- (len out) 1)) (p i64 0))
+          (set! p (call-leaf w2ga_emit_slice out p lim verb))
+          (if (>= exp 0)
+            (progn
+              (set! p (call-leaf w2ga_emit_u64_lit out p lim 8319383698989933856 8))
+              (set! p (call-leaf w2ga_emit_b out p lim 32))
+              (set! p (call-leaf w2ga_put_u64_dec out p lim exp))
+              (set! p (call-leaf w2ga_emit_u64_lit out p lim 495656788256 5)))
+            (progn
+              (set! p (call-leaf w2ga_emit_u64_lit out p lim 2334956356755726394 8))
+              (set! p (call-leaf w2ga_emit_u64_lit out p lim 8389754676633367137 8))
+              (set! p (call-leaf w2ga_emit_u64_lit out p lim 2891438978537317152 8))
+              (set! p (call-leaf w2ga_put_i64_dec out p lim nargs))
+              (set! p (call-leaf w2ga_emit_b out p lim 41))))
+          (put! out (if (< p lim) p lim) 0)
+          (return p))))
+
+    ;; Validates AWQ_W4_GEMM slots & builds W2gAwqOut pi for w8f_awq_gemm_launch_plan in one call.
+    (def w2ga_as_gemm_prep ((slots (slice u8)) (in (slice u8))
+                            (out_wo (slice u8 mut)) (out_pi (slice u8 mut))) -> i64
+      (if (or (slice-null? slots) (slice-null? in) (slice-null? out_wo) (slice-null? out_pi)
+              (< (len slots) 400) (< (len out_pi) (sizeof W2gAwqOut)))
+        (return -1))
+      (let ((rc i64 (call-leaf w2ga_as_w4_gemm_validate slots in out_wo)))
+        (if (!= rc 0) (return rc))
+        (let ((p_res i64 (bit-and (shr (field-get W2gAwqSlot meta slots 200) 8) 1)))
+          (field-put! W2gAwqOut v0 out_pi 0 (bit-or (field-get W2gAwqOut v7 out_wo 0) (if (!= p_res 0) 4 0)))
+          (field-put! W2gAwqOut v1 out_pi 0 (field-get W2gAwqSlot ptr slots 0))
+          (field-put! W2gAwqOut v2 out_pi 0 (field-get W2gAwqSlot off_elems slots 0))
+          (field-put! W2gAwqOut v3 out_pi 0 (field-get W2gAwqSlot ptr slots 200))
+          (field-put! W2gAwqOut v4 out_pi 0 (field-get W2gAwqSlot off_elems slots 200))
+          (field-put! W2gAwqOut v5 out_pi 0 (field-get W2gAwqSlot ptr slots 240))
+          (field-put! W2gAwqOut v6 out_pi 0 (field-get W2gAwqSlot off_elems slots 240))
+          (field-put! W2gAwqOut v7 out_pi 0 (field-get W2gAwqOut v6 out_wo 0))
+          (return 0))))))
+
 ;; Validation & planning leaves for AWQ_W4_DEQUANT and QK-Norm FP8.
 (def xa-w2ga-ops-c-src ()
   '(
     ;; Validates AWQ_W4_DEQUANT: slots[5]={pk,sc,zr,perm,out}, N, K. Writes out v0=out_f32, v1=gx.
     (def w2ga_as_w4_dequant_validate ((slots (slice u8)) (N i64) (K i64) (out (slice u8 mut))) -> i64
-      (if (or (< (len slots) 200) (< (len out) (sizeof W2gAwqOut))
+      (if (or (slice-null? slots) (slice-null? out) (< (len slots) 200) (< (len out) (sizeof W2gAwqOut))
               (< N 8) (u> N 4294967295) (!= (bit-and N 7) 0)
               (< K 128) (u> K 4294967295) (!= (bit-and K 127) 0))
         (return -1))
@@ -712,7 +862,9 @@
     ;; Validates AWQ_QKNORM_ROPE_KV_WRITE_FP8: slots[11], in=(B, Hq, Hkv, D, bs, eps_f64_bits).
     ;; Writes out v0=nslots64, v1=sc_f16, v2=gx.
     (def w2ga_as_qknorm_rope_fp8_validate ((slots (slice u8)) (in (slice u8)) (out (slice u8 mut))) -> i64
-      (if (or (< (len slots) 440) (< (len in) (sizeof W2gAwqIn)) (< (len out) (sizeof W2gAwqOut))) (return -1))
+      (if (or (slice-null? slots) (slice-null? in) (slice-null? out)
+              (< (len slots) 440) (< (len in) (sizeof W2gAwqIn)) (< (len out) (sizeof W2gAwqOut)))
+        (return -1))
       (let* ((B i64 (field-get W2gAwqIn p0 in 0))
              (Hq i64 (field-get W2gAwqIn p1 in 0))
              (Hkv i64 (field-get W2gAwqIn p2 in 0))
@@ -774,11 +926,16 @@
 
 ;; Safetensors projection geometry, MoE SYMGPTQ geometry, and strided shard-offset planners.
 (def xa-w2ga-st-src ()
+  (append (xa-w2ga-st-orig) (xa-w2ga-st-ext)))
+
+(def xa-w2ga-st-orig ()
   '(
     ;; Validates SYMGPTQ_MOE_W4 geometry + 4 slots={pgu,sgu,pdn,sdn}:
     ;; in=(layer, E, e0, I, i0, If, D). Writes out v0=guw, v1=dnw, v2=gus, v3=dns, v4=gus_b, v5=dns_b.
     (def w2ga_as_symgptq_moe_plan ((slots (slice u8)) (in (slice u8)) (out (slice u8 mut))) -> i64
-      (if (or (< (len slots) 160) (< (len in) (sizeof W2gAwqIn)) (< (len out) (sizeof W2gAwqOut))) (return -1))
+      (if (or (slice-null? slots) (slice-null? in) (slice-null? out)
+              (< (len slots) 160) (< (len in) (sizeof W2gAwqIn)) (< (len out) (sizeof W2gAwqOut)))
+        (return -1))
       (let* ((layer i64 (field-get W2gAwqIn p0 in 0))
              (E i64 (field-get W2gAwqIn p1 in 0))
              (e0 i64 (field-get W2gAwqIn p2 in 0))
@@ -830,9 +987,12 @@
 
     ;; Validates one safetensors projection triplet + optional slice window.
     ;; in=(is_gptq, sliced, r0, nr, c0, nc, exp_n, exp_k, s_es).
-    ;; Writes out v0=nf, v1=kf, v2=wb, v3=zb, v4=sb, v5=sdt. Returns 0=ok, -1=bad rank/dt, -2=bad shape, -3=bad slice, -4=overflow.
+    ;; Writes out v0=nf, v1=kf, v2=wb, v3=zb, v4=sb, v5=sdt.
+    ;; Returns 0=ok, -1=bad rank/dt, -2=bad shape, -3=bad slice, -4=overflow.
     (def w2ga_as_st_proj_check ((meta (slice u8)) (in (slice u8)) (out (slice u8 mut))) -> i64
-      (if (or (< (len meta) (sizeof W2gAwqStMeta)) (< (len in) (sizeof W2gAwqIn)) (< (len out) (sizeof W2gAwqOut))) (return -1))
+      (if (or (slice-null? meta) (slice-null? in) (slice-null? out)
+              (< (len meta) (sizeof W2gAwqStMeta)) (< (len in) (sizeof W2gAwqIn)) (< (len out) (sizeof W2gAwqOut)))
+        (return -1))
       (let* ((gptq i64 (field-get W2gAwqIn p0 in 0))
              (sl i64 (field-get W2gAwqIn p1 in 0))
              (r0 i64 (field-get W2gAwqIn p2 in 0))
@@ -902,7 +1062,9 @@
     ;; in=(shape1, nr, r0, c0_row, es, data_off, begin).
     ;; Writes out v0=row_b, v1=copy_b, v2=col_b, v3=off. Returns 0=ok, -1=overflow.
     (def w2ga_as_strided_off_plan ((in (slice u8)) (out (slice u8 mut))) -> i64
-      (if (or (< (len in) (sizeof W2gAwqIn)) (< (len out) (sizeof W2gAwqOut))) (return -1))
+      (if (or (slice-null? in) (slice-null? out)
+              (< (len in) (sizeof W2gAwqIn)) (< (len out) (sizeof W2gAwqOut)))
+        (return -1))
       (let* ((s1 i64 (field-get W2gAwqIn p0 in 0))
              (nr i64 (field-get W2gAwqIn p1 in 0))
              (r0 i64 (field-get W2gAwqIn p2 in 0))
@@ -920,3 +1082,240 @@
             (field-put! W2gAwqOut v2 out 0 col_b)
             (field-put! W2gAwqOut v3 out 0 (+ base c0_b))
             (return 0)))))))
+
+;; Safetensors naming, MoE prefix formatting, unified SYMGPTQ projection planning, and error strings.
+(def xa-w2ga-st-ext ()
+  '(
+    ;; Formats PREFIX.{qweight,qzeros,scales[,g_idx]} (each NUL-terminated and < 560 B) into out_buf,
+    ;; writing starting offsets into out_offs (i64[4] = 32 B). Returns 3 or 4 on success, -1 on overflow.
+    (def w2ga_as_st_triplet_names ((pfx (slice u8)) (want_gidx i64)
+                                   (out_buf (slice u8 mut)) (out_offs (slice u8 mut))) -> i64
+      (if (or (slice-null? out_buf) (slice-null? out_offs) (< (len out_offs) 32)
+              (< (len pfx) 0) (and (> (len pfx) 0) (slice-null? pfx)))
+        (return -1))
+      (let ((pl i64 (len pfx)))
+        ;; Check pl < 552 BEFORE computing need to eliminate signed i64 overflow on INT64_MAX lengths.
+        (if (>= pl 552) (return -1))
+        (let* ((cnt i64 (if (!= want_gidx 0) 4 3))
+               (need i64 (+ (* (+ pl 1) cnt) (if (!= want_gidx 0) 28 22))))
+          (if (< (len out_buf) need) (return -1))
+          (let ((lim i64 (len out_buf)) (p i64 0))
+            ;; 0: .qweight
+            (put-u64! out_offs 0 p)
+            (set! p (call-leaf w2ga_emit_slice out_buf p lim pfx))
+            (set! p (call-leaf w2ga_emit_u64_lit out_buf p lim 8388068008349102382 8))
+            (set! p (call-leaf w2ga_emit_b out_buf p lim 0))
+            ;; 1: .qzeros
+            (put-u64! out_offs 8 p)
+            (set! p (call-leaf w2ga_emit_slice out_buf p lim pfx))
+            (set! p (call-leaf w2ga_emit_u64_lit out_buf p lim 32492159441203502 7))
+            (set! p (call-leaf w2ga_emit_b out_buf p lim 0))
+            ;; 2: .scales
+            (put-u64! out_offs 16 p)
+            (set! p (call-leaf w2ga_emit_slice out_buf p lim pfx))
+            (set! p (call-leaf w2ga_emit_u64_lit out_buf p lim 32481138486506286 7))
+            (set! p (call-leaf w2ga_emit_b out_buf p lim 0))
+            (if (!= want_gidx 0)
+              (progn
+                ;; 3: .g_idx
+                (put-u64! out_offs 24 p)
+                (set! p (call-leaf w2ga_emit_slice out_buf p lim pfx))
+                (set! p (call-leaf w2ga_emit_u64_lit out_buf p lim 132372659922734 6))
+                (set! p (call-leaf w2ga_emit_b out_buf p lim 0)))
+              (put-u64! out_offs 24 0))
+            (return cnt)))))
+
+    ;; Formats "model.layers.<layer>.mlp.experts.<ge>.<gate|up|down>_proj\0" into out.
+    ;; kind: 0=gate_proj, 1=up_proj, 2=down_proj. Returns length or -1.
+    (def w2ga_as_moe_proj_prefix ((layer i64) (ge i64) (kind i64) (out (slice u8 mut))) -> i64
+      (if (or (slice-null? out) (< (len out) 1) (< layer 0) (< ge 0) (u> kind 2)) (return -1))
+      (let ((lim i64 (- (len out) 1)) (p i64 0))
+        (set! p (call-leaf w2ga_emit_u64_lit out p lim 7020036962256187245 8))
+        (set! p (call-leaf w2ga_emit_u64_lit out p lim 199505372537 5))
+        (set! p (call-leaf w2ga_put_u64_dec out p lim layer))
+        (set! p (call-leaf w2ga_emit_u64_lit out p lim 8104338779582262574 8))
+        (set! p (call-leaf w2ga_emit_u64_lit out p lim 199505506917 5))
+        (set! p (call-leaf w2ga_put_u64_dec out p lim ge))
+        (set! p (call-leaf w2ga_emit_b out p lim 46))
+        (if (= kind 0)
+          (progn
+            (set! p (call-leaf w2ga_emit_u64_lit out p lim 8030604640581345639 8))
+            (set! p (call-leaf w2ga_emit_b out p lim 106)))
+          (if (= kind 1)
+            (set! p (call-leaf w2ga_emit_u64_lit out p lim 29958884833587317 7))
+            (progn
+              (set! p (call-leaf w2ga_emit_u64_lit out p lim 8030604640732540772 8))
+              (set! p (call-leaf w2ga_emit_b out p lim 106)))))
+        (put! out (if (< p lim) p lim) 0)
+        (return p)))
+
+    ;; Helper: copies 64-byte W2gAwqOut src into dst at byte offset off.
+    (def- w2ga_copy_out64 ((src (slice u8)) (dst (slice u8 mut)) (off i64)) -> i64
+      (put-u64! dst off (load-u64 src 0))
+      (put-u64! dst (+ off 8) (load-u64 src 8))
+      (put-u64! dst (+ off 16) (load-u64 src 16))
+      (put-u64! dst (+ off 24) (load-u64 src 24))
+      (put-u64! dst (+ off 32) (load-u64 src 32))
+      (put-u64! dst (+ off 40) (load-u64 src 40))
+      (put-u64! dst (+ off 48) (load-u64 src 48))
+      (put-u64! dst (+ off 56) (load-u64 src 56))
+      (return 0))
+
+    ;; Computes all 3-4 storage plans for one SYMGPTQ projection in one call:
+    ;; meta4 (128 B, 16 x i64): [0..3]=qw{s1,es,doff,beg}, [4..7]=qz{s1,es,doff,beg},
+    ;;   [8..11]=sc{s1,es,doff,beg}, [12..15]=gidx{present,doff,beg,unused}.
+    ;; sl_in (32 B, 4 x i64): {r0, nr, c0, nc}.
+    ;; out_plans (256 B, W2gAwqOut[4]): [0]=wp, [1]=zp, [2]=sp, [3]=gp (gp.v7 = max host row bytes).
+    ;; Returns -1 on bad slice args, else 4-bit overflow mask (bit0=qw, bit1=qz, bit2=sc, bit3=gidx; 0=all ok).
+    (def w2ga_as_sym_proj_plans ((meta4 (slice u8)) (sl_in (slice u8)) (out_plans (slice u8 mut))) -> i64
+      (if (or (slice-null? meta4) (slice-null? sl_in) (slice-null? out_plans)
+              (< (len meta4) 128) (< (len sl_in) 32) (< (len out_plans) 256))
+        (return -1))
+      (slice-memset! out_plans 0 0 256)
+      (local-buf di 96)
+      (local-buf po 64)
+      (let* ((r0 i64 (load-u64 sl_in 0)) (nr i64 (load-u64 sl_in 8))
+             (c0 i64 (load-u64 sl_in 16)) (nc i64 (load-u64 sl_in 24))
+             (emask i64 0) (k i64 0))
+        (while (< k 3)
+          (let ((mo i64 (shl k 5)))
+            (field-put! W2gAwqIn p0 di 0 k) (field-put! W2gAwqIn p1 di 0 1)
+            (field-put! W2gAwqIn p2 di 0 r0) (field-put! W2gAwqIn p3 di 0 nr)
+            (field-put! W2gAwqIn p4 di 0 c0) (field-put! W2gAwqIn p5 di 0 nc)
+            (field-put! W2gAwqIn p6 di 0 (load-u64 meta4 mo))
+            (field-put! W2gAwqIn p7 di 0 (load-u64 meta4 (+ mo 8)))
+            (field-put! W2gAwqIn p8 di 0 (load-u64 meta4 (+ mo 16)))
+            (field-put! W2gAwqIn p9 di 0 (load-u64 meta4 (+ mo 24)))
+            (if (= (call-leaf w2ga_as_storage_plan di po) 0)
+              (call-leaf w2ga_copy_out64 po out_plans (shl k 6))
+              (set! emask (bit-or emask (shl 1 k)))))
+          (set! k (+ k 1)))
+        (if (!= (load-u64 meta4 96) 0)
+          (progn
+            (field-put! W2gAwqIn p0 di 0 1) (field-put! W2gAwqIn p1 di 0 nc)
+            (field-put! W2gAwqIn p2 di 0 0) (field-put! W2gAwqIn p3 di 0 c0)
+            (field-put! W2gAwqIn p4 di 0 4)
+            (field-put! W2gAwqIn p5 di 0 (load-u64 meta4 104))
+            (field-put! W2gAwqIn p6 di 0 (load-u64 meta4 112))
+            (if (= (call-leaf w2ga_as_strided_off_plan di po) 0)
+              (call-leaf w2ga_copy_out64 po out_plans 192)
+              (set! emask (bit-or emask 8)))))
+        ;; Store max host row scratch across qzeros(pl[1].v1), scales(pl[2].v1), g_idx(pl[3].v1) at pl[3].v7.
+        (let* ((m0 i64 (load-u64 out_plans 72))
+               (m1 i64 (load-u64 out_plans 136))
+               (m2 i64 (load-u64 out_plans 200))
+               (mx0 i64 (if (u> m1 m0) m1 m0))
+               (mx i64 (if (u> m2 mx0) m2 mx0)))
+          (put-u64! out_plans 248 mx))
+        (return emask)))
+
+    ;; Formats MoE projection prefix and emits slice/offset descriptor into out_desc[0..80):
+    ;;   {exp_n, exp_k, r0, nr, c0, nc, sc_off_elems, pk_off_bytes, row_off, is_dn}.
+    ;; iv (56 B): {layer, E, e0, I, i0, If, D}. mo (64 B): W2gAwqOut from w8f_awq_moe_expert_offs.
+    (def w2ga_as_moe_proj_step ((iv (slice u8)) (mo (slice u8)) (e i64) (k i64)
+                                (out_pfx (slice u8 mut)) (out_desc (slice u8 mut))) -> i64
+      (if (or (slice-null? iv) (slice-null? mo) (slice-null? out_pfx) (slice-null? out_desc)
+              (< (len iv) 56) (< (len mo) 40) (< (len out_desc) 80) (< e 0) (u> k 2))
+        (return -1))
+      (let* ((layer i64 (load-u64 iv 0)) (e0 i64 (load-u64 iv 16))
+             (uI i64 (load-u64 iv 24)) (ui0 i64 (load-u64 iv 32))
+             (uIf i64 (load-u64 iv 40)) (uD i64 (load-u64 iv 48))
+             (dn i64 (if (= k 2) 1 0)))
+        (if (or (< e0 0) (> e (- 9223372036854775807 e0))) (return -1))
+        (if (< (call-leaf w2ga_as_moe_proj_prefix layer (+ e0 e) k out_pfx) 0) (return -1))
+        (put-u64! out_desc 0 (if (!= dn 0) uD uIf))
+        (put-u64! out_desc 8 (if (!= dn 0) uIf uD))
+        (put-u64! out_desc 16 (if (!= dn 0) 0 ui0))
+        (put-u64! out_desc 24 (if (!= dn 0) uD uI))
+        (put-u64! out_desc 32 (if (!= dn 0) ui0 0))
+        (put-u64! out_desc 40 (if (!= dn 0) uI uD))
+        (put-u64! out_desc 48 (if (!= dn 0) (load-u64 mo 24) (+ (load-u64 mo 16) (* k (load-u64 mo 32)))))
+        (put-u64! out_desc 56 (if (!= dn 0) (load-u64 mo 8) (load-u64 mo 0)))
+        (put-u64! out_desc 64 (if (!= dn 0) 0 (* k uI)))
+        (put-u64! out_desc 72 dn)
+        (return 0)))
+
+    ;; Runs one GPTQ permutation batch check step:
+    ;;   i > 0: checks w2ga_as_perm_matches(h_perm, h_gidx[present ? len : 0], is_ident) -> 10 ok, -10 mismatch.
+    ;;   i == 0 && present: runs w2ga_as_build_perm(h_gidx, counts, h_perm) -> returns build_perm rc (0|1|-1..-4).
+    (def w2ga_as_perm_step ((i i64) (present i64) (is_ident i64)
+                            (h_gidx (slice u8)) (counts (slice u8 mut)) (h_perm (slice u8 mut))) -> i64
+      (if (< i 0) (return -4))
+      (if (> i 0)
+        (progn
+          (if (= present 0) (return (if (!= is_ident 0) 10 -10)))
+          (if (or (slice-null? h_perm) (slice-null? h_gidx)) (return -10))
+          (return (if (!= (call-leaf w2ga_as_perm_matches h_perm h_gidx is_ident) 0) 10 -10))))
+      (if (= present 0) (return 10))
+      (if (or (slice-null? h_gidx) (slice-null? counts) (slice-null? h_perm)) (return -4))
+      (return (call-leaf w2ga_as_build_perm h_gidx counts h_perm)))
+
+    ;; Formats AWQ safetensors usage (kind=0, code=mode 0|1|3) or batch_plan error (kind=1, code=brc).
+    (def w2ga_as_st_err_msg ((kind i64) (code i64) (out (slice u8 mut))) -> i64
+      (if (or (slice-null? out) (< (len out) 1)) (return -1))
+      (let ((lim i64 (- (len out) 1)) (p i64 0))
+        (set! p (call-leaf w2ga_emit_u64_lit out p lim 4918299457500567361 8))
+        (if (= kind 0)
+          (progn
+            (set! p (call-leaf w2ga_emit_u64_lit out p lim 5640006764859577183 8))
+            (if (= code 3)
+              (progn
+                (set! p (call-leaf w2ga_emit_u64_lit out p lim 5861225317721591635 8))
+                (set! p (call-leaf w2ga_emit_u64_lit out p lim 2325059462924882783 8))
+                (set! p (call-leaf w2ga_emit_u64_lit out p lim 2338340601787873381 8))
+                (set! p (call-leaf w2ga_emit_u64_lit out p lim 8295748642940414310 8))
+                (set! p (call-leaf w2ga_emit_u64_lit out p lim 4049353030338486383 8))
+                (set! p (call-leaf w2ga_emit_u64_lit out p lim 3340298945253307424 8))
+                (set! p (call-leaf w2ga_emit_u64_lit out p lim 102496902018094 6)))
+              (if (= code 1)
+                (progn
+                  (set! p (call-leaf w2ga_emit_u64_lit out p lim 6075434372068167507 8))
+                  (set! p (call-leaf w2ga_emit_u64_lit out p lim 8386658464824631377 8))
+                  (set! p (call-leaf w2ga_emit_u64_lit out p lim 7741723375087001715 8))
+                  (set! p (call-leaf w2ga_emit_u64_lit out p lim 8079580301823537952 8))
+                  (set! p (call-leaf w2ga_emit_u64_lit out p lim 3616707368373285477 8))
+                  (set! p (call-leaf w2ga_emit_u64_lit out p lim 2914780489090474040 8))
+                  (set! p (call-leaf w2ga_emit_u64_lit out p lim 7310028428608109616 8))
+                  (set! p (call-leaf w2ga_emit_u64_lit out p lim 50775883016550 6)))
+                (progn
+                  (set! p (call-leaf w2ga_emit_u64_lit out p lim 5861225317721591635 8))
+                  (set! p (call-leaf w2ga_emit_u64_lit out p lim 8319383698989933856 8))
+                  (set! p (call-leaf w2ga_emit_u64_lit out p lim 2336084116147627552 8))
+                  (set! p (call-leaf w2ga_emit_u64_lit out p lim 3616707638917623667 8))
+                  (set! p (call-leaf w2ga_emit_u64_lit out p lim 8676578743003652152 8))
+                  (set! p (call-leaf w2ga_emit_u64_lit out p lim 3026478 3))))))
+          (if (= code -1)
+            (progn
+              (set! p (call-leaf w2ga_emit_u64_lit out p lim 7596553832753602618 8))
+              (set! p (call-leaf w2ga_emit_u64_lit out p lim 2318354796326756452 8))
+              (set! p (call-leaf w2ga_emit_u64_lit out p lim 8102082848043136623 8))
+              (set! p (call-leaf w2ga_emit_u64_lit out p lim 2338053340533321321 8))
+              (set! p (call-leaf w2ga_emit_u64_lit out p lim 7955443180985608557 8))
+              (set! p (call-leaf w2ga_emit_u64_lit out p lim 7598825350589604965 8))
+              (set! p (call-leaf w2ga_emit_u64_lit out p lim 8295751938406113646 8))
+              (set! p (call-leaf w2ga_emit_u64_lit out p lim 1937010540 4)))
+            (if (= code -2)
+              (progn
+                (set! p (call-leaf w2ga_emit_u64_lit out p lim 8386104323598000186 8))
+                (set! p (call-leaf w2ga_emit_u64_lit out p lim 8007482739960146019 8))
+                (set! p (call-leaf w2ga_emit_u64_lit out p lim 7596553832753602674 8))
+                (set! p (call-leaf w2ga_emit_u64_lit out p lim 7162247809296506980 8))
+                (set! p (call-leaf w2ga_emit_u64_lit out p lim 7883942713143290228 8))
+                (set! p (call-leaf w2ga_emit_u64_lit out p lim 32491047111323237 7)))
+              (if (= code -3)
+                (progn
+                  (set! p (call-leaf w2ga_emit_u64_lit out p lim 8391737126163521594 8))
+                  (set! p (call-leaf w2ga_emit_u64_lit out p lim 8247328338316977952 8))
+                  (set! p (call-leaf w2ga_emit_u64_lit out p lim 8458160461793140857 8))
+                  (set! p (call-leaf w2ga_emit_u64_lit out p lim 7235440063598322542 8))
+                  (set! p (call-leaf w2ga_emit_u64_lit out p lim 8028904877209317152 8))
+                  (set! p (call-leaf w2ga_emit_b out p lim 119)))
+                (progn
+                  (set! p (call-leaf w2ga_emit_u64_lit out p lim 7956018255697813562 8))
+                  (set! p (call-leaf w2ga_emit_u64_lit out p lim 8458358708842886241 8))
+                  (set! p (call-leaf w2ga_emit_u64_lit out p lim 8029764343331907174 8))
+                  (set! p (call-leaf w2ga_emit_u64_lit out p lim 8007519350211572512 8))
+                  (set! p (call-leaf w2ga_emit_u64_lit out p lim 2334956356755726450 8))
+                  (set! p (call-leaf w2ga_emit_u64_lit out p lim 435678704740 5)))))))
+        (put! out (if (< p lim) p lim) 0)
+        (return p)))))
