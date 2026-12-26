@@ -1,0 +1,81 @@
+;;; tests/stdlib/formats/toml/toml_shadow_compat_test.aln -- Source-compatibility with shadowed top-level helpers
+;;;
+;;; Verifies that importing `toml` compiles and parses accurately even when the caller defines
+;;; top-level `len`, 2-arg `get`, typed `length`, `map-len`, and 2-arg `map-get` helpers
+;;; (both typechecked and `--no-typecheck`).
+
+(import toml :as toml)
+(import result :as res)
+
+;; Caller-defined top-level `len` shadowing the polymorphic builtin on lists and maps.
+(def len (x)
+  (if (stringp x) (string-length x) 0))
+
+;; Caller-defined top-level 2-arg `get` shadowing map lookup.
+(def get (m k)
+  nil)
+
+;; Caller-defined typed `length` expecting str (must not collide with list lengths inside `toml`).
+(def length ((s str)) -> i64
+  (string-length s))
+
+;; Caller-defined `map-len` without borrow annotation (must not trigger borrow errors inside `toml`).
+(def map-len (m)
+  (len m))
+
+;; Caller-defined 2-arg `map-get` without borrow annotation (must not trigger borrow errors inside `toml`).
+(def map-get (m k)
+  (if (has m k) (get m k) nil))
+
+;; Appends n lines of `pre<i>post` to acc.
+(def- gen-lines ((pre str) (post str) (i i64) (n i64) (acc str)) -> str
+  (if (fx>= i n) acc (gen-lines pre post (fx+ i 1) n (cat acc pre (str i) post))))
+
+;; Builds a wide n-key inline table `{ k0 = 0, ..., k<n-1> = <n-1> }`.
+(def- gen-wide-it ((i i64) (n i64) (acc str)) -> str
+  (if (fx>= i n) (cat acc " }")
+    (gen-wide-it (fx+ i 1) n (cat acc (if (fx= i 0) "{ " ", ") "k" (str i) " = " (str i)))))
+
+;; Exercises >16-key flat sections, >24-key wide inline tables, open-table index promotion,
+;; reopened siblings, dotted keys, nested containers, formatting, and unordered equality while
+;; top-level `len`, `get`, `length`, `map-len`, and 2-arg `map-get` are all shadowed and live.
+(def main () -> str
+  (let* ((flat25 (gen-lines "k" " = 1\n" 0 25 ""))
+         (flat25-rev (gen-lines "k" " = 1\n" 0 25 ""))
+         (sibs25 (gen-lines "[p.t" "]\nx = 1\n" 0 25 "[p]\nfirst = 0\n"))
+         (wide-it (cat "wide = " (gen-wide-it 0 40 "") "\n"))
+         (doc (cat flat25 wide-it "a.b.c = 1\na.b.d = 2\narr = [[1, 2], { u = 3, v = 4 }]\n"
+                   sibs25 "[p.t3.sub]\nz = 9\n[q]\n[p.t25]\n"))
+         (doc-reord (cat wide-it "a.b.d = 2\na.b.c = 1\narr = [[1, 2], { v = 4, u = 3 }]\n"
+                         flat25-rev sibs25 "[p.t3.sub]\nz = 9\n[q]\n[p.t25]\n"))
+         (r1 (toml/toml-parse doc))
+         (r2 (toml/toml-parse doc-reord))
+         (dup-ok (res/err-p (toml/toml-parse (cat flat25 "k3 = 2\n"))))
+         (wdup-ok (res/err-p (toml/toml-parse (cat "bad = " (sub (gen-wide-it 0 30 "") 0 (fx- (string-length (gen-wide-it 0 30 "")) 1)) ", k5 = 99 }\n"))))
+         (redef-ok (res/err-p (toml/toml-parse (cat sibs25 "[q]\n[p.t3]\n"))))
+         (shadows-live (and (fx= (len "ab") 2) (fx= (length "abc") 3)
+                            (fx= (map-len (make-map)) 0)
+                            (null (get (make-map) "x"))
+                            (null (map-get (make-map) "x")))))
+    (match r1
+      ((res/Err m) (error (cat "toml_shadow_compat_test parse failed: " m)))
+      ((res/Ok v1)
+       (match r2
+         ((res/Err m) (error (cat "toml_shadow_compat_test parse2 failed: " m)))
+         ((res/Ok v2)
+          (let ((z-ok (match (toml/toml-get-path v1 (list "p" "t3" "sub" "z"))
+                        ((res/Some (toml/TInt ti)) (fx= (toml/tomlint-val ti) 9))
+                        (_ nil)))
+                (w-ok (match (toml/toml-get-path v1 (list "wide" "k39"))
+                        ((res/Some (toml/TInt ti)) (fx= (toml/tomlint-val ti) 39))
+                        (_ nil)))
+                (eq-ok (toml/toml-equal? v1 v2))
+                (rt-ok (match (toml/toml-format v1)
+                         ((res/Ok out)
+                          (match (toml/toml-parse out)
+                            ((res/Ok v3) (toml/toml-equal? v1 v3))
+                            ((res/Err _) nil)))
+                         ((res/Err _) nil))))
+            (if (and dup-ok wdup-ok redef-ok shadows-live z-ok w-ok eq-ok rt-ok)
+              "ALL_TESTS_PASSED"
+              (error "toml_shadow_compat_test assertion failed")))))))))

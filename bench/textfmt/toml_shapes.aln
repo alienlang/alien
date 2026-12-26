@@ -1,0 +1,198 @@
+;;; bench/textfmt/toml_shapes.aln -- Multi-shape TOML parser benchmark for A/B comparison of lib revisions
+;;; Build with: build/alien -O2 --lib-dir <lib> --file bench/textfmt/toml_shapes.aln --bin /tmp/toml_shapes
+;;; Run with:   taskset -c <core> /tmp/toml_shapes [--gc-stats] --call shapes-run -- SHAPE REPS
+;;; Prints "<shape> <input-bytes> <digest> <best-us> <mean-us>". The digest covers the canonical formatted document,
+;;; so two builds agree on it only when they parse the input to the same value.
+;;; Shapes: cargo lock services tables inline wide-inline strings nested-arrays numbers wide dotted unicode crlf comments.
+
+(import result :as res)
+(import str :as s)
+(import toml :as toml)
+
+;; Appends every string of xs to sb in order.
+(def- push-all ((sb !strbuf) (xs (list str))) -> !strbuf
+  (if (null xs) sb (push-all (strbuf-push-str! sb (car xs)) (cdr xs))))
+
+;; Renders i as exactly w decimal digits (i must fit).
+(def- pad ((i i64) (w i64)) -> str
+  (let ((t0 (str i))) (if (fx>= (len t0) w) t0 (s/pad-left t0 w "0"))))
+
+;; Returns a two-digit value in lo..lo+span-1 derived from i.
+(def- two ((i i64) (lo i64) (span i64)) -> str (pad (fx+ lo (fxmod i span)) 2))
+
+;; One Cargo.toml workspace member: package metadata, dependency tables, features and profile.
+(def- cargo-item ((sb !strbuf) (i i64)) -> !strbuf
+  (let ((id (pad i 4)))
+    (push-all sb
+      (list "# Member crate " id "\n[member-" id ".package]\nname = \"crate-" id "\"\nversion = \"0." (str (fxmod i 40)) ".1\"\n"
+            "edition.workspace = true\nauthors.workspace = true\nlicense = \"MIT OR Apache-2.0\"\ndescription = \"A small helper crate for the workspace\"\n"
+            "keywords = [\"parser\", \"config\", \"toml\"]\npublish = false\n\n[member-" id ".dependencies]\n"
+            "serde = { version = \"1.0." (str (fxmod i 200)) "\", features = [\"derive\", \"rc\"] }\nlibc = \"0.2\"\n"
+            "tokio = { version = \"1\", default-features = false, optional = true }\nlog = \"0.4\"\nregex = \"1.10\"\n\n"
+            "[member-" id ".features]\ndefault = [\"std\"]\nstd = []\nfull = [\n    \"std\",\n    \"serde/std\",  # re-export\n    \"tokio/full\",\n]\n\n"
+            "[member-" id ".profile.release]\nopt-level = 3\nlto = \"thin\"\ncodegen-units = 1\ndebug = false\n\n"))))
+
+;; One Cargo.lock package entry with a multi-line dependency array.
+(def- lock-item ((sb !strbuf) (i i64)) -> !strbuf
+  (let ((id (pad i 4)))
+    (push-all sb
+      (list "[[package]]\nname = \"crate-" id "\"\nversion = \"" (str (fxmod i 9)) "." (str (fxmod i 31)) ".0\"\n"
+            "source = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \""
+            (s/bytes-to-hex (sha256 id)) "\"\n"
+            (if (fx= (fxmod i 3) 0) ""
+              (cat "dependencies = [\n \"crate-" (pad (fxmod (fx* i 7) 1000) 4) "\",\n \"libc\",\n \"serde\",\n"
+                   (if (fx= (fxmod i 2) 0) " \"windows-sys 0.52.0\",\n" "") "]\n"))
+            "\n"))))
+
+;; One service entry of a uniform array of tables with a nested sub-table.
+(def- service-item ((sb !strbuf) (i i64)) -> !strbuf
+  (let ((id (pad i 4)))
+    (push-all sb
+      (list "[[services]]\nname = \"svc-" id "\"\nport = " (str (fx+ 8000 (fxmod i 1000))) "\nweight = 0." (two i 10 90)
+            "\nstarted = 2026-11-" (two i 1 28) "T" (two i 0 24) ":15:30Z\ntags = [\"edge\", \"tier-" (str (fxmod i 3)) "\"]\n"
+            "[services.limits]\ncpu = " (str (fxmod i 64)) "\nmemory_mb = " (str (fx* 128 (fx+ 1 (fxmod i 32)))) "\n\n"))))
+
+;; One plain [servers.x] table of short scalars.
+(def- table-item ((sb !strbuf) (i i64)) -> !strbuf
+  (push-all sb
+    (list "[servers.node" (str i) "]\nip = \"10.0." (str (fxmod i 256)) "." (str (fxmod (fx* i 7) 256)) "\"\nrole = \"backend\"\n"
+          "enabled = " (if (fx= (fxmod i 5) 0) "false" "true") "\nport = " (str (fx+ 1024 i)) "\nmax_connections = 5000\nratio = 0.75\n")))
+
+;; One row of inline tables inside a multi-line array.
+(def- inline-item ((sb !strbuf) (i i64)) -> !strbuf
+  (push-all sb
+    (list "  { x = " (str i) ", y = " (str (fx* i 3)) ", label = \"p" (str i) "\", on = true, pos = { lat = 1.5, lon = -2.25 } },\n")))
+
+;; Appends keys j..39 of one 40-key inline table to sb.
+(def- wide-inline-keys ((sb !strbuf) (row i64) (j i64)) -> !strbuf
+  (if (fx>= j 40) sb
+    (wide-inline-keys
+      (push-all sb
+        (list (if (fx= j 0) "" ", ") "k" (str j) " = "
+              (if (fx= (fxmod j 4) 0) (cat "\"v" (str (fx+ row j)) "\"") (str (fx+ (fx* row 40) j)))))
+      row (fx+ j 1))))
+
+;; One 40-key inline table row inside an array (exercises >24-key inline-table promotion).
+(def- wide-inline-item ((sb !strbuf) (i i64)) -> !strbuf
+  (strbuf-push-str! (wide-inline-keys (strbuf-push-str! sb "  { ") i 0) " },\n"))
+
+;; One table of long basic, literal, escaped and multi-line strings.
+(def- string-item ((sb !strbuf) (i i64)) -> !strbuf
+  (push-all sb
+    (list "[text." (str i) "]\nshort = \"plain value\"\nescaped = \"tab\\tquote\\\"slash\\\\nl\\n and \\u00e9 end\"\n"
+          "path = 'C:\\Users\\build\\output\\release\\bin'\n"
+          "long = \"The quick brown fox jumps over the lazy dog while the parser scans this ordinary sentence of prose\"\n"
+          "block = \"\"\"\nFirst line of a multi-line string with \"quotes\" inside.\nSecond line \\\n    joined to the third.\n\"\"\"\n"
+          "query = '''\nSELECT id, name FROM users\nWHERE state = 'active' ORDER BY id;\n'''\n")))
+
+;; One row of nested numeric arrays.
+(def- nested-item ((sb !strbuf) (i i64)) -> !strbuf
+  (push-all sb
+    (list "  [[" (str i) ", " (str (fx+ i 1)) "], [\"a" (str i) "\", \"b\"], [0.5, 1.25, -3.0]],\n")))
+
+;; One table of integers in every radix, floats, and all four date-time kinds.
+(def- number-item ((sb !strbuf) (i i64)) -> !strbuf
+  (push-all sb
+    (list "[num." (str i) "]\ndec = " (str (fx* i 7919)) "\nneg = -" (str (fx+ i 1)) "\nbig = 9_223_372_036_854_775_807\nhex = 0xDEAD_BEEF\n"
+          "oct = 0o755\nbin = 0b1101_0110\npi = 3.14159265358979\nexp = 6.626e-34\nneg_f = -0." (two i 10 90) "\n"
+          "samples = [1, 22, 333, 4444, 55555, 0.5, 1.5, 2.25]\n"
+          "odt = 1979-05-27T07:32:" (two i 0 60) ".999Z\noff = 1979-05-27 00:32:00-07:00\nldt = 1979-05-27T07:32:00\n"
+          "date = 2026-" (two i 1 12) "-" (two i 1 28) "\ntime = " (two i 0 24) ":32:00\n")))
+
+;; One key of a single very wide table.
+(def- wide-item ((sb !strbuf) (i i64)) -> !strbuf
+  (push-all sb (list "setting_" (str i) " = \"value " (str i) "\"\n")))
+
+;; One group of dotted keys sharing a prefix.
+(def- dotted-item ((sb !strbuf) (i i64)) -> !strbuf
+  (let ((k (cat "app.mod" (str (fxmod i 200)) ".opt" (str i))))
+    (push-all sb (list k ".enabled = true\n" k ".level = " (str (fxmod i 10)) "\n" k ".name = \"n" (str i) "\"\n"))))
+
+;; Builds a string from byte values, keeping this source ASCII.
+(def- u8 ((bs (list i64)) (acc str)) -> str (if (null bs) acc (u8 (cdr bs) (cat acc (bytes-byte (car bs))))))
+
+;; One table with UTF-8 values, a quoted key and a UTF-8 comment.
+(def- unicode-item ((sb !strbuf) (i i64)) -> !strbuf
+  (let* ((ue (u8 (list 195 188) "")) (oe (u8 (list 195 182) "")) (e1 (u8 (list 195 169) ""))
+         (ja (u8 (list 232 168 173 229 174 154 227 131 149 227 130 161 227 130 164 227 131 171) "")))
+    (push-all sb
+      (list "[i18n." (str i) "]\n# " ue "bersetzung f" ue "r Zeile\ntitle = \"Gr" oe "sse und Farbe w" ue "hlen\"\nja = \"" ja ja "\"\n"
+            "\"cl" e1 "\" = 'valeur litt" e1 "rale'\nplain = \"ascii only value\"\ncount = " (str i) "\n"))))
+
+;; One heavily commented key.
+(def- comment-item ((sb !strbuf) (i i64)) -> !strbuf
+  (push-all sb
+    (list "# Option " (str i) ": controls how the subsystem behaves under load, see the manual.\n#\n# Default: 10\n\n"
+          "option_" (str i) " = " (str (fxmod i 100)) "      # keep in sync with the deployment template\n")))
+
+;; Appends items i..n-1 of the named shape to sb.
+(def- items ((sb !strbuf) (shape str) (i i64) (n i64)) -> !strbuf
+  (if (fx>= i n) sb
+    (items
+      (cond
+        ((equal shape "cargo") (cargo-item sb i))
+        ((equal shape "lock") (lock-item sb i))
+        ((equal shape "services") (service-item sb i))
+        ((or (equal shape "tables") (equal shape "crlf")) (table-item sb i))
+        ((equal shape "inline") (inline-item sb i))
+        ((equal shape "wide-inline") (wide-inline-item sb i))
+        ((equal shape "strings") (string-item sb i))
+        ((equal shape "nested-arrays") (nested-item sb i))
+        ((equal shape "numbers") (number-item sb i))
+        ((equal shape "wide") (wide-item sb i))
+        ((equal shape "dotted") (dotted-item sb i))
+        ((equal shape "unicode") (unicode-item sb i))
+        ((equal shape "comments") (comment-item sb i))
+        (t (error (cat "unknown shape: " shape))))
+      shape (fx+ i 1) n)))
+
+;; Returns the item count that makes a shape roughly 300-600 KiB.
+(def- shape-count ((shape str)) -> i64
+  (cond ((equal shape "cargo") 600) ((equal shape "wide-inline") 800) ((equal shape "strings") 1000)
+        ((equal shape "numbers") 1000) ((equal shape "lock") 1600) ((equal shape "wide") 15000)
+        ((equal shape "dotted") 5000) (t 3000)))
+
+;; Builds the complete document for a shape.
+(def- shape-doc ((shape str)) -> str
+  (let* ((arr-shape? (or (equal shape "inline") (equal shape "wide-inline") (equal shape "nested-arrays")))
+         (open (cond ((equal shape "inline") "points = [\n") (arr-shape? "rows = [\n")
+                     (t "# Generated file\ntitle = \"bench\"\nversion = 3\n\n")))
+         (close (if arr-shape? "]\n" ""))
+         ((sb !strbuf) (strbuf-push-str! (strbuf-new 1048576) open))
+         (doc (strbuf-to-str (strbuf-push-str! (items sb shape 0 (shape-count shape)) close))))
+    (if (equal shape "crlf") (s/replace-all doc "\n" "\r\n") doc)))
+
+;; Parses doc once, failing loudly on a parse error, and returns the elapsed nanoseconds.
+(def- time-once ((doc str)) -> i64 !io
+  (let* ((t0 (sys-time-ns)) (r (toml/toml-parse doc)) (t1 (sys-time-ns)))
+    (match r ((res/Ok _) (fx- t1 t0)) ((res/Err e) (error (cat "parse failed: " e))))))
+
+;; Runs reps timed parses, returning (values best-ns total-ns).
+(def- time-loop ((doc str) (reps i64) (best i64) (total i64)) -> (values i64 i64) !io
+  (if (fx<= reps 0) (values best total)
+    (let ((ns (time-once doc)))
+      (time-loop doc (fx- reps 1) (if (or (fx< best 0) (fx< ns best)) ns best) (fx+ total ns)))))
+
+;; Hashes the canonical formatted text of doc's parsed value.
+(def- digest ((doc str)) -> str
+  (match (toml/toml-parse doc)
+    ((res/Err e) (error (cat "parse failed: " e)))
+    ((res/Ok v)
+     (match (toml/toml-format v)
+       ((res/Ok text) (sub (s/bytes-to-hex (sha256 text)) 0 16))
+       ((res/Err e) (error (cat "format failed: " e)))))))
+
+;; Returns the arguments after "--".
+(def- after-ddash ((xs (list str))) -> (list str)
+  (cond ((null xs) nil) ((equal (car xs) "--") (cdr xs)) (t (after-ddash (cdr xs)))))
+
+;; Entry point: times REPS parses of SHAPE; REPS 0 only builds the input (the allocation floor for --gc-stats).
+(def shapes-run () -> i64 !io
+  (let ((args (after-ddash (sys-argv))))
+    (if (fx< (len args) 2)
+      (progn (print-err "usage: toml_shapes --call shapes-run -- SHAPE REPS") 2)
+      (let* ((shape (car args)) (reps (s/parse-int-strict (cadr args))) (doc (shape-doc shape)))
+        (bind (best total) (time-loop doc reps -1 0)
+          (print (cat shape " " (str (len doc)) " " (if (fx> reps 0) (digest doc) "-") " " (str (fx/ best 1000)) " "
+                      (str (if (fx> reps 0) (fx/ (fx/ total reps) 1000) 0))))
+          0)))))

@@ -4182,6 +4182,8 @@
           "tests/stdlib/formats/toml/toml_test.aln" "--opt-notes" "--fail-on-opt-fallback" "--opt-notes-fn"
           "toml_lex/scan-clean-lf-swar,toml/fast-shape-kvs,toml/fast-comp-lookup") nil nil)
       (ra run-modes "toml --strict-types --caps none" "tests/stdlib/formats/toml/toml_test.aln" strict "ALL_TESTS_PASSED" all)
+      (ra run-modes "toml_shadow_compat --caps none" "tests/stdlib/formats/toml/toml_shadow_compat_test.aln" ("--caps" "none") "ALL_TESTS_PASSED" (o1 o2))
+      (ra run-modes "toml_shadow_compat --no-typecheck --caps none" "tests/stdlib/formats/toml/toml_shadow_compat_test.aln" ("--no-typecheck" "--caps" "none") "ALL_TESTS_PASSED" (o2))
       (ra run-modes "toml_wave7y --strict-types --caps none" "tests/stdlib/formats/toml/toml_wave7y_test.aln" strict "ALL_TESTS_PASSED" all)
       (rat run-pure-a64 "toml_wave7y" "tests/stdlib/formats/toml/toml_wave7y_test.aln")
       (rat run-pure-wasm32-compact "toml_wave7y" "tests/stdlib/formats/toml/toml_wave7y_test.aln")
