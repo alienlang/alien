@@ -251,8 +251,12 @@
          (s13 (mir-call-chk s12 comp f "MIR: v-dup-d + v-fcvtl stay adjacent for downstream fcvtl2 peephole"
                 "(((lbl \"t_fcvtl2\") (ldur-q 0 16 0) (v-dup-d 1 0 1) (v-fcvtl 2 1) (ldur-q 3 16 16) (ret)))"
                 "((lbl \"t_fcvtl2\") (ldur-q 0 16 0) (v-dup-d 1 0 1) (v-fcvtl 2 1) (ldur-q 3 16 16) (ret))"
+                strict))
+         (s14 (mir-call-chk s13 comp "xa-be-a64-p3-sched-walk" "MIR: TV popcnt (v31) and ctz (rbit+clz) stay contiguous under P3 scheduler"
+                "(((lbl \"t_tv_pop\") (eor-r 3 0 1) (sbfm 3 3 3 63) (fmov-dx 31 3) (cnt-8b 31 31) (addv-8b 31 31) (fmov-xd 3 31) (mul 4 5 6) (rbit 0 0) (clz 0 0) (add-r 4 4 2) (ret)) t 0 nil nil nil nil 0 nil nil)"
+                "((lbl \"t_tv_pop\") (eor-r 3 0 1) (sbfm 3 3 3 63) (fmov-dx 31 3) (cnt-8b 31 31) (addv-8b 31 31) (fmov-xd 3 31) (mul 4 5 6) (rbit 0 0) (clz 0 0) (add-r 4 4 2) (ret))"
                 strict)))
-    (mir-call-chk s13 comp "xa-be-a64-p3-fold-cset-cmp0-csel" "MIR: fold-cset-cmp0-csel rejects r==31 (XZR/SP)"
+    (mir-call-chk s14 comp "xa-be-a64-p3-fold-cset-cmp0-csel" "MIR: fold-cset-cmp0-csel rejects r==31 (XZR/SP)"
       "(((cset 31 \"eq\") (cmp-i 31 0) (csel 0 1 2 \"ne\")) (0 0 0) ((ret)) ((0 . t)))"
       "nil" strict)))
 

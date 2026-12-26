@@ -696,34 +696,85 @@
      (p2b-insns (cdr ls) (cons (p2b-resolve-adrp-reloc (car ls) (cdr ls)) acc)))
     (t (p2b-insns (cdr ls) acc))))
 
-;; True when some line is an `sxtw xN, w0` sign extension of a 32-bit C int result.
-(def p2b-sxtw-any-p ((ls (list str))) -> bool
-  (p2b-any-p (lambda (l) (and (has-substr-p l "\tsxtw\tx") (s/ends-with (s/trim-right l) ", w0"))) ls))
+;; True when `txt` contains register `x0` or `w0` as a standalone token (not `x00`, `w01`, etc.).
+(def- p2b-r0-p ((txt str) (i i64)) -> bool
+  (if (fx> (fx+ i 2) (len txt)) nil
+    (let ((c0 (at txt i)) (c1 (at txt (fx+ i 1)))
+          (ok (lambda ((k i64)) -> bool (or (fx< k 0) (fx>= k (len txt)) (let ((c (at txt k))) (not (or (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 48) (fx<= c 57)) (fx= c 95))))))))
+      (if (and (or (fx= c0 120) (fx= c0 119)) (fx= c1 48) (funcall ok (fx- i 1)) (funcall ok (fx+ i 2))) t (p2b-r0-p txt (fx+ i 1))))))
+
+;; Classify disassembly line `l` w.r.t. `x0`/`w0` -> `(list mn ops 'dead|'use|'neutral|'br|'cbr|'bl)`.
+(def- p2b-x0-eff ((l str)) -> (list any)
+  (let* ((c (s/trim (p2b-strip-cmt l))) (t1 (s/index-of c "\t")) (a (if (fx< t1 0) "" (substring c (fx+ t1 1) (len c))))
+         (t2 (s/index-of a "\t")) (mn (s/trim (if (fx< t2 0) a (substring a 0 t2))))
+         (ops (if (fx< t2 0) "" (s/trim (substring a (fx+ t2 1) (len a))))))
+    (list mn ops
+      (cond ((equal mn "bl") 'bl) ((equal mn "b") 'br) ((member mn '("ret" "br" "blr")) 'use)
+            ((or (s/starts-with mn "b.") (member mn '("cbz" "cbnz" "tbz" "tbnz"))) (if (p2b-r0-p ops 0) 'use 'cbr))
+            ((not (p2b-r0-p ops 0)) 'neutral)
+            ((not (member mn '("mov" "movz" "movn" "adr" "adrp" "ldr" "ldur" "ldrb" "ldurb" "ldrh" "ldurh" "ldrsw" "ldursw" "ldrsh" "ldursh" "ldrsb" "ldursb" "cset" "csetm" "fmov"))) 'use)
+            (t (let ((cm (s/index-of ops ",")))
+                 (if (fx< cm 0) 'use
+                   (let ((d (s/trim (substring ops 0 cm))))
+                     (if (and (or (equal d "x0") (equal d "w0")) (not (p2b-r0-p (substring ops (fx+ cm 1) (len ops)) 0))) 'dead 'use)))))))))
+
+;; Build O(1) PC -> raw-list-tail index map once per disassembly; extract last `0x...` target PC from branch `ops`.
+(def- p2b-pc-index ((xs (list str)) (m any)) -> any
+  (if (null xs) m (let ((pc (p2b-ins-pc (car xs)))) (p2b-pc-index (cdr xs) (if (and (fx> (len pc) 0) (null (get m pc))) (put m pc xs) m)))))
+(def- p2b-tgt-pc ((ops str)) -> str
+  (let ((p (s/index-of ops "0x")))
+    (if (fx< p 0) "" (let* ((s1 (substring ops (fx+ p 2) (len ops))) (p2 (s/index-of s1 "0x")) (raw (if (fx>= p2 0) (substring s1 (fx+ p2 2) (len s1)) s1)) (sp (s/index-of raw " "))) (p2b-norm-hex (if (fx>= sp 0) (substring raw 0 sp) raw))))))
+
+;; Check `x0`/`w0` is overwritten before any read along `ins` (raw lines with relocs; follows `b`, both sides of cond branches, and `bl ___error` in O(1) via `idx`).
+(def- p2b-x0-dead-p ((ins (list str)) (idx any) (steps i64) (hops i64)) -> bool
+  (cond ((or (null ins) (fx<= steps 0)) nil)
+        ((equal (p2b-ins-pc (car ins)) "") (p2b-x0-dead-p (cdr ins) idx steps hops))
+        (t (let* ((e (p2b-x0-eff (car ins))) (ops (nth 1 e)) (eff (nth 2 e))
+                  (go-tgt (lambda () -> bool (let* ((pc (if (fx<= hops 0) "" (p2b-tgt-pc ops))) (tl (if (fx> (len pc) 0) (get idx pc) nil))) (and (pairp tl) (p2b-x0-dead-p tl idx 12 (fx- hops 1)))))))
+             (cond ((eq eff 'dead) t) ((eq eff 'use) nil)
+                   ((eq eff 'bl) (if (and (pairp (cdr ins)) (has-substr-p (car (cdr ins)) "RELOC_")) (s/ends-with (s/trim-right (car (cdr ins))) "BRANCH26\t___error") (or (has-substr-p ops "___error") (funcall go-tgt))))
+                   ((eq eff 'br) (funcall go-tgt))
+                   ((eq eff 'cbr) (and (p2b-x0-dead-p (cdr ins) idx (fx- steps 1) hops) (funcall go-tgt)))
+                   (t (p2b-x0-dead-p (cdr ins) idx (fx- steps 1) hops)))))))
+
+;; True when `after` sign-extends untouched `w0` (`sxtw xN, w0`) or tests bit 31 (`tbz/tbnz w0, #0x1f/#31`) with `x0` dead on both paths.
+(def p2b-sxtw-any-p ((after (list str)) (idx any) (k i64)) -> bool
+  (cond ((or (null after) (fx<= k 0)) nil)
+        ((equal (p2b-ins-pc (car after)) "") (p2b-sxtw-any-p (cdr after) idx k))
+        (t (let* ((l (car after)) (e (p2b-x0-eff l)))
+             (cond ((and (has-substr-p l "\tsxtw\tx") (s/ends-with (s/trim-right l) ", w0")) t)
+                   ((or (has-substr-p l "\ttbz\tw0, #0x1f,") (has-substr-p l "\ttbnz\tw0, #0x1f,")
+                        (has-substr-p l "\ttbz\tw0, #31,") (has-substr-p l "\ttbnz\tw0, #31,"))
+                    (and (p2b-x0-dead-p (cdr after) idx 12 2)
+                         (p2b-x0-dead-p (list (cat "0:\tb\t" (nth 1 e))) idx 2 3)))
+                   ((not (eq (nth 2 e) 'neutral)) nil)
+                   (t (p2b-sxtw-any-p (cdr after) idx (fx- k 1))))))))
 
 ;; First k lines of ls.
 (def p2b-take ((ls (list str)) (k i64) (acc (list str))) -> (list str)
   (if (or (null ls) (fx<= k 0)) (reverse acc) (p2b-take (cdr ls) (fx- k 1) (cons (car ls) acc))))
 
-;; (calls sign-extended) over every `bl sym` site in relocated disassembly lines: a site is sign-extended when one of
-;; the next two instructions is `sxtw xN, w0`.
+;; Loop for `p2b-sxtw-count` over raw relocated disassembly `ls` using prebuilt O(1) PC index `idx`.
+(def- p2b-sxtw-go ((xs (list str)) (idx any) (pr str) (sym str) (c i64) (e i64)) -> (list i64)
+  (if (null xs) (list c e)
+    (let ((l (car xs)))
+      (if (and (s/ends-with (s/trim-right l) (cat "BRANCH26\t" sym)) (has-substr-p pr "\tbl\t"))
+        (p2b-sxtw-go (cdr xs) idx l sym (fx+ c 1) (if (p2b-sxtw-any-p (cdr xs) idx 2) (fx+ e 1) e))
+        (p2b-sxtw-go (cdr xs) idx l sym c e)))))
+
+;; (calls sign-extended) over every `bl sym` site in relocated disassembly `ls` (O(N) via `p2b-pc-index`).
 (def p2b-sxtw-count ((ls (list str)) (prev str) (sym str) (calls i64) (ext i64)) -> (list i64)
-  (if (null ls)
-    (list calls ext)
-    (let ((l (car ls)))
-      (if (and (s/ends-with (s/trim-right l) (cat "BRANCH26\t" sym)) (has-substr-p prev "\tbl\t"))
-        (p2b-sxtw-count (cdr ls) l sym (fx+ calls 1)
-          (if (p2b-sxtw-any-p (p2b-take (p2b-insns (cdr ls) nil) 2 nil)) (fx+ ext 1) ext))
-        (p2b-sxtw-count (cdr ls) l sym calls ext)))))
+  (p2b-sxtw-go ls (p2b-pc-index ls (map)) prev sym calls ext))
 
 ;; True when every call site of every listed int-returning symbol is sign-extended and at least min-calls sites exist.
-(def p2b-sxtw-all-p ((ls (list str)) (syms (list str)) (seen i64) (min-calls i64)) -> bool !io
-  (if (null syms)
-    (fx>= seen min-calls)
-    (let ((c (p2b-sxtw-count ls "" (car syms) 0 0)))
+(def- p2b-sxtw-all-go ((ls (list str)) (idx any) (syms (list str)) (seen i64) (min-calls i64)) -> bool !io
+  (if (null syms) (fx>= seen min-calls)
+    (let ((c (p2b-sxtw-go ls idx "" (car syms) 0 0)))
       (if (not (fx= (nth 0 c) (nth 1 c)))
-        (progn (print-err (cat "  [M1] " (car syms) ": " (str (nth 1 c)) "/" (str (nth 0 c)) " call sites sign-extended"))
-               nil)
-        (p2b-sxtw-all-p ls (cdr syms) (fx+ seen (nth 0 c)) min-calls)))))
+        (progn (print-err (cat "  [M1] " (car syms) ": " (str (nth 1 c)) "/" (str (nth 0 c)) " call sites sign-extended")) nil)
+        (p2b-sxtw-all-go ls idx (cdr syms) (fx+ seen (nth 0 c)) min-calls)))))
+(def p2b-sxtw-all-p ((ls (list str)) (syms (list str)) (seen i64) (min-calls i64)) -> bool !io
+  (p2b-sxtw-all-go ls (p2b-pc-index ls (map)) syms seen min-calls))
 
 ;; libSystem / pthread functions returning C int whose results the PAL and the ACR reactor consume (M1).
 (def p2b-int-syms () -> (list str)
@@ -2374,12 +2425,16 @@
           ("audit ACR fd-PAL: Darwin ACR flock identity uses rt_pal_fstat and syncs offload OP 24/25"
            (p2b-audit-acr-fd-ok b-rdacr n-rdacr c-rdacr))
           ;; M1: every int-returning libSystem call is sign-extended before its result is tested.
-          ("audit M1: every int-returning libSystem / pthread call site is sign-extended (sxtw xN, w0)"
-           (and b-ilib b-dlib b-racr b-rdacr
-                (p2b-sxtw-all-p (s/split-lines d-ilib) (p2b-int-syms) 0 10)
-                (p2b-sxtw-all-p (s/split-lines d-dlib) (p2b-int-syms) 0 10)
-                (p2b-sxtw-all-p (s/split-lines d-racr) (p2b-int-syms) 0 10)
-                (p2b-sxtw-all-p (s/split-lines d-rdacr) (p2b-int-syms) 0 10)))
+          ("audit M1: every int-returning libSystem / pthread call site is sign-extended (sxtw xN, w0) or dead-x0 tbz/tbnz w0, #0x1f"
+           (let ((neg (lambda ((xs (list str))) -> bool (equal (p2b-sxtw-count (cons "   10:\tbl\t0x0" (cons "\t\t0000000000000010:  ARM64_RELOC_BRANCH26\t_fcntl" xs)) "" "_fcntl" 0 0) '(1 0)))))
+             (and b-ilib b-dlib b-racr b-rdacr
+                  (p2b-sxtw-all-p (s/split-lines d-ilib) (p2b-int-syms) 0 10) (p2b-sxtw-all-p (s/split-lines d-dlib) (p2b-int-syms) 0 10)
+                  (p2b-sxtw-all-p (s/split-lines d-racr) (p2b-int-syms) 0 10) (p2b-sxtw-all-p (s/split-lines d-rdacr) (p2b-int-syms) 0 10)
+                  (funcall neg '("   14:\tldr\tw0, [x19]" "   18:\ttbnz\tw0, #0x1f, 0x20" "   1c:\tmov\tx0, #0x0" "   20:\tmov\tx0, #0x1")) (funcall neg '("   14:\ttbnz\tw0, #0x1f, 0x20" "   18:\tadd\tx1, x0, x2" "   20:\tmov\tx0, #0x1"))
+                  (funcall neg '("   14:\tmov\tx19, x0" "   18:\ttbnz\tw0, #0x1f, 0x20" "   1c:\tmov\tx0, #0x0" "   20:\tmov\tx0, #0x1")) (funcall neg '("   14:\ttbnz\tw0, #0x1f, 0x20" "   18:\tmov\tx0, #0x0" "   20:\tadd\tx1, x0, x2"))
+                  (funcall neg '("   14:\ttbnz\tw0, #0x1f, 0x20" "   18:\tbl\t0x0" "\t\t0000000000000018:  ARM64_RELOC_BRANCH26\t_foo" "   20:\tmov\tx0, #0x1")) (funcall neg '("   14:\ttbnz\tw0, #0x1f, 0x20" "   18:\tblr\tx0" "   20:\tmov\tx0, #0x1"))
+                  (funcall neg '("   14:\ttbnz\tw0, #0x1f, 0x20" "   18:\tmovk\tx0, #0x1" "   20:\tmov\tx0, #0x1")) (funcall neg '("   14:\ttbnz\tw0, #0x1f, 0x24" "   18:\tb.eq\t0x20" "   1c:\tmov\tx0, #0x0" "   20:\tret" "   24:\tmov\tx0, #0x1")) (funcall neg '("   14:\ttbnz\tw0, #0x1f, 0x20" "   18:\tbr\tx16" "   20:\tmov\tx0, #0x1")) (funcall neg '("   14:\ttbnz\tw0, #0x1f, 0x20" "   18:\tbl\t0x30" "   20:\tmov\tx0, #0x1" "   30:\tadd\tx1, x0, x2"))
+                  (equal (p2b-sxtw-count '("   10:\tbl\t0x0" "\t\t0000000000000010:  ARM64_RELOC_BRANCH26\t_fcntl" "   14:\tadd\tsp, sp, #0x10" "   18:\ttbnz\tw0, #0x1f, 0x24" "   1c:\tmov\tx0, #0x0" "   20:\tret" "   24:\tbl\t0x0" "\t\t0000000000000024:  ARM64_RELOC_BRANCH26\t___error") "" "_fcntl" 0 0) '(1 1)))))
           (:into p2b-audit-tail b-racr d-racr c-racr b-dlib d-dlib c-dlib b-gacr d-gacr b-mvacr c-mvacr pwait))))))
 
 ;; Check strict typing is enforced through the public ACR object route, then audit the signal and peer imports.
