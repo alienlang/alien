@@ -275,7 +275,7 @@
         (ir/SStore f32 "aec_sm" (ir/IConst 4)
                    (fc/safe-t f32 (ir/XSelect f32 (ir/XVar "main_reset") (fc/kf32 0.0) (ir/XVar "sm_dot"))))))))
 
-  ;; Emit Benesty NCC + trough double-talk detector, bounded `dt_cnt`/`div_cnt` matching `AdspWave345.lean`, and mutually-exclusive main/shadow step sizes (`mu_m` when `!dt_raw`, `mu_s` only when `dt_raw`).
+  ;; Emit Benesty NCC + trough double-talk detector, bounded `dt_cnt`/`div_cnt`, and mutually-exclusive main/shadow step sizes (`mu_m` when `!dt_raw`, `mu_s` only when `dt_raw`).
   (def- emit-aec-dtd () -> (list ir/Stmt)
     (let ((f32 (ir/TF32)) (i32 (ir/TI32)))
       (list
@@ -306,7 +306,7 @@
                  (ir/XSelect (ir/TMask) (ir/XVar "dt_ncc")
                              (ir/XICmp (ir/IEqI) i32 (fc/ki32 1) (fc/ki32 1))
                              (ir/XVar "dt_trough")))
-        ;; Bounded counters matching `AdspWave345.lean` (`aecDtNext` `0..24`, `aecDivNext` `0..6` with latch at 6).
+        ;; Bounded counters: `dt_cnt` in `0..24`, `div_cnt` in `0..6` with a latch at 6.
         (ir/SLet "dt_inc" i32
                  (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 (ir/XVar "dt_c0") (fc/ki32 24))
                              (ir/XIBin (ir/IAddW) i32 (ir/XVar "dt_c0") (fc/ki32 1)) (fc/ki32 24)))

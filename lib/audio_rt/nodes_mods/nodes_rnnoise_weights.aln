@@ -27,7 +27,7 @@
   ;; Total 4-byte-aligned `EI32` words holding all 12 RNNoise tensors (`87,503` int8 params + `5` zero pad bytes).
   (def RNNOISE-PACKED-WORDS () -> i64 21877)
 
-  ;; Frozen `(offset . words)` slices for all 12 packed tensors inside `rn_wpk[0..21876]`, matching `AdspPhase3.lean`.
+  ;; Frozen `(offset . words)` slices for all 12 packed tensors inside `rn_wpk[0..21876]`.
   (def RNNOISE-TENSOR-SLICES () -> (list (pair i64 i64))
     (list (cons 0 252) (cons 252 6) (cons 258 864) (cons 1122 18)
           (cons 1140 6) (cons 1146 1) (cons 1147 4968) (cons 6115 36)

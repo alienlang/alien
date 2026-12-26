@@ -108,6 +108,8 @@ separated `web_worklet_duplex_live`.
 - **Profile-bound Lean 4 certificates (`AdspCertificates.lean`):** Strict `(program_id, profile, layout_hash, payload_sha256, cert_digest)` binding with profile-qualified `<k>_fused_*` / `<k>_unfused_*` Lean theorem names (`verify-audio-rt`, `#print axioms`).
 - **Model-level helper proofs (`bench/verify/audio_rt/AdspPhase2.lean` + frozen `AdspPhase2Contract.txt` ):** Init-only Lean 4.36.0 (`0 sorry`, zero `bv_decide` /`native_decide`, standard 3 axioms only): `x64_safe32_bias_equiv`, `x64_pmin_pmax_order_equiv`, `x64_regalloc_disjoint_range`, `x64_mxcsr_mask_canonical`, `rnn_vad_weight_index_bounds`, `rnn_vad_tansig_lut_bounds`, `fft240_mixed_radix_bounds`, `hrtf_atlas_index_bounds`,
   `hrtf_xfade_weights_exact`, `pv_roi_bounds`, `sfor_interchange_sum_order`.
+  Superseded on 2026-12-26: the file and its contract were deleted, because they used no shipped code. The
+  [list per theorem](../compiler/lean-coupling-remediation-design.md#27-audio_rtadspphase2lean) names the suites that check the shipped code instead.
 - **Wave P2-1 optimizer soundness:** Segment `KState` register promotion (checked by `a64_audit`/`wasm_audit`/`x64_audit`) and closed whole-step independent-group `SFor` interchange (preserving exact left-to-right IEEE-754 fold order, with negative alias/loop-carry/biased-seed tests).
 
 ## 7. Benchmark Methodology, Live Certification Matrix & Wave Plan

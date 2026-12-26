@@ -2422,17 +2422,14 @@ test-audio-rt: build/alien-compiler build/alien build/alien-run build/alien-lean
 # Verify the audio_rt Lean 4 gate (docs/designs/audio/alien-audio-dsp-design.md section 6.4): the generated
 # bench/verify/audio_rt/AdspCertificates.lean must equal the audio_rt.cert rendering of
 # bench/verify/audio_rt/AdspModel.lean.in byte for byte, bench/verify/audio_rt/AdspHelpers.lean must match
-# the fresh alien-lean extraction of lib/audio_rt/voice_alloc.aln, and AdspCertificates.lean, AdspHelpers.lean,
-# AdspWave345.lean, AdspPhase2.lean, AdspPhase3.lean, and NativePlanProofs.lean must all pass run_verify.aln --verify-acr-file (0 sorry, every theorem
+# the fresh alien-lean extraction of lib/audio_rt/voice_alloc.aln, and AdspCertificates.lean, AdspHelpers.lean
+# and NativePlanProofs.lean must all pass run_verify.aln --verify-acr-file (0 sorry, every theorem
 # axiom-audited, exact Lean 4.36.0) with negative tests. FAILS, exit 1, if lean is missing.
 verify-audio-rt: build/alien-compiler build/alien build/alien-run build/alien-lean
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	test -f bench/verify/audio_rt/AdspCertificates.lean; \
 	test -f bench/verify/audio_rt/AdspHelpers.lean; \
-	test -f bench/verify/audio_rt/AdspWave345.lean; \
-	test -f bench/verify/audio_rt/AdspPhase2.lean; \
-	test -f bench/verify/audio_rt/AdspPhase3.lean; \
 	MUTANT_JOBS="$(MUTANT_JOBS)" build/alien-run --lib-dir lib --lib-dir tools/scripts tests/audio_rt/run_audio_rt_tests.aln --lean-only --require-lean
 
 # Run AlienDW warehouse regression suite.

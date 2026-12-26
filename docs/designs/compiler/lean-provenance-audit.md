@@ -159,14 +159,14 @@ Lean can show that a statement never reaches extracted code, but not that a stat
 
 ## Snapshot Inventory Summary
 
-- **Current `--provenance-audit` snapshot:** `478` files. Print it with `build/alien-run --lib-dir lib bench/verify/run_verify.aln --provenance-audit`, which fails when one of these three lines is stale.
+- **Current `--provenance-audit` snapshot:** `475` files. Print it with `build/alien-run --lib-dir lib bench/verify/run_verify.aln --provenance-audit`, which fails when one of these three lines is stale.
   - `166` generated: `113` `extracted-typed`, `43` `extracted-boxed`, `10` preludes and certificates. `2` support libraries. `14` negative fixtures.
-  - `296` proof files: `145` `proof-of-extracted`, `27` `proof-of-unshipped`, `5` `pinned-model`, `117` `design-model-only`, `2` support proofs. None is untagged or invalid. The counts include files that still use the older names.
+  - `293` proof files: `145` `proof-of-extracted`, `27` `proof-of-unshipped`, `5` `pinned-model`, `114` `design-model-only`, `2` support proofs. None is untagged or invalid. The counts include files that still use the older names.
   - The two support proofs are `bench/verify/os/net/AlienOsWlCert.lean` and `bench/verify/vault/AlienOsVaultCert.lean`. They check demo policies that are copied by hand, have a `support:*` role, and are not counted as bound.
 - **Theorem counts by class** live in the [verification inventory](../../verification-and-security.md#complete-lean-4-verification-inventory). The same audit fails when they are stale.
-- **[Proof value](../../../bench/verify/audit_proof_value.aln)** covers 480 Lean files, including the U64
+- **[Proof value](../../../bench/verify/audit_proof_value.aln)** covers 477 Lean files, including the U64
   benchmark and diffusion driver outside those two trees. This structural audit records 183 quarantined
-  extracts, 187 support files and 110 debt files. No claims qualify for Tier A, Tier B-TV or Tier B-DIFF.
+  extracts, 187 support files and 107 debt files. No claims qualify for Tier A, Tier B-TV or Tier B-DIFF.
   It reports 11 resource overrides across 7 files.
 - **[Extraction manifest](../../../bench/verify/check-lean-extraction.aln)**: `--check-manifest` reports
   170 checks covering all registered extraction targets.
@@ -317,11 +317,11 @@ Some models are compared with live code by a gate that the provenance checker ca
 - `bench/verify/interlock/InterlockFsm.lean`: its test compiles a copy of the shipped example.
 - `bench/verify/tv/`: tests run the definitions on compiler output.
 
-## Design Models That Were Already Tagged (16)
+## Design Models That Were Already Tagged (14)
 
 These files still use the old name `design-spec`. They formalize abstract protocol, architecture, or model-level security specifications rather than extracted `.aln` implementations or runtime-pinned hardware models.
 
-- **OS/XR** (14 files)
+- **OS/XR** (11 files)
   - Abstract specs over pinned `AlienOSModel`, with guards extracted in `OsRefKernelTypedProofs.lean` (live `lib/os/sys.aln` + `lib/os/vfs.aln`) and `OsSpecTypedProofs.lean` (Layer-0 spec-mirror from `bench/verify/os/os_spec_extract.aln`):
     - `bench/verify/os/CapProofs.lean`: capability attenuation, revocation, confinement (T1/T2); rights/counter guards (live) + epoch/clamping guards (spec-mirror)
     - `bench/verify/os/FrameProofs.lean`: physical-frame ownership and W^X exclusivity (T4/T5); spec-mirror bitmap/conservation/W^X guards
@@ -335,7 +335,6 @@ These files still use the old name `design-spec`. They formalize abstract protoc
     - `bench/verify/os/net/OsNetWlSmSafety.lean`: wireless v3 RadioGate, BLE handle/TX-gate, WPAN counter, WWAN sequence (WSM1..WSM20; `OsNetWlSmExtractionProofs.lean`)
     - `bench/verify/os/net/OsNetWlV4SmSafety.lean`: wireless v4 multi-peripheral BLE, vault bond, failover (WSM4_1..WSM4_10; `OsNetWlV4SmExtractionProofs.lean`)
   - `bench/verify/vault/OsVaultLockDag.lean`: Vault 5-lock DAG acyclicity and deadlock-freedom theorem
-  - Standalone parametric contract proofs: `bench/verify/audio_rt/AdspPhase2.lean` (RT audio ring, DSP scheduler), `bench/verify/audio_rt/AdspPhase3.lean` (RNNoise, Opus, Win64, CLAP, MPE, GEMV ABI), `bench/verify/audio_rt/AdspWave345.lean` (RT audio Wave 3-5 scheduler, lock-free)
 - **Mobile/Web/DB** (1 file): `bench/verify/browser/verify_sec_theorems.lean`: model-level AlienBrowser security proofs (capability lattice, pixel budget, BIPC stream bounds, V12 admission invariants)
 - **Translation validation** (1 file): [`TvElfObj.lean`](../../../bench/verify/tv/TvElfObj.lean).
 - **Core/ACR** (1 file): `bench/verify/acr/LifecycleWave2Safety.lean`: Issue #7 Wave 2 ACR lifecycle design models with negative controls (atomic spawn-link no-orphan and exit-reason propagation, amortized dead-watcher monitor sweep bound with descriptor-keyed registration identity, node creation epoch non-aliasing, packed (epoch, id) allocation with check-and-insert publication, per-actor node overflow isolation without byte-budget reservation)

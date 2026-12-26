@@ -916,6 +916,17 @@ Voice allocation and generated certificates do not prove FFT index permutations,
 duration selection or register choice. For crypto, preserve all checked codec, constant-time,
 known-answer and interoperability gates. Restrict claims to implementation correctness.
 
+Records 27 to 29 are done: the three audio models and their frozen contracts were deleted on 2026-12-26. Each record
+ends with a list of its public theorems and what checks the shipped code instead. Suites are under
+[`tests/audio_rt/`](../../../tests/audio_rt/) and run with `make test-audio-rt`.
+
+- **What was lost:** the theorems held for every number, but only about a hand copy of the code. The suites run the
+  shipped code on the stated inputs. They prove nothing about other inputs, or about traces of unlimited length.
+- **How the list was checked:** for every theorem outside the "design only" lines, at least one planted fault in the
+  shipped code makes a named suite fail, and the suite passes without it.
+- **What stays open:** the [verification guide](../../verification-and-security.md) names changes to this code that no
+  suite notices. The deleted models did not claim any of them either.
+
 #### 27. `audio_rt/AdspPhase2.lean`
 
 **DELETE** (302 lines). Anchor: `rnn_vad_fft240_stage_bounds` at line 123.
@@ -927,6 +938,40 @@ known-answer and interoperability gates. Restrict claims to implementation corre
   Swap two entries: exact equality fails even though bijection holds. Keep DFT error and bounds checks.
 - References: `verify-audio-rt`; `docs/audio-dsp.md:122`; `docs/verified-hardware-leaves.md:152`.
 
+Its 23 theorems:
+
+- **Loop exchange**
+  - `sfor_interchange_work_eq`: design only, dropped, because it says that multiplication commutes.
+  - `sfor_interchange_slot_disjoint`, `sfor_interchange_slot_bounds`: `opt_p21_test`. A loop is exchanged only when its
+    groups use separate state inside the region. For both matchers, the one for summed voices and the one for cascades,
+    the suite compares that rule with a cell by cell reference: loads and stores of one or two places, over a grid of
+    strides and offsets, in loops of four groups. Two places that do not meet may still be refused. The test came with
+    the deletion. Before, faults in the rule for a single place passed.
+- **x86-64 code**
+  - `x64_alloc_xmm_range`: `compiler/regpool_test`, random histories against a register table from the calling
+    convention.
+  - `x64_frame_align_16`: `compiler/x64_coff_ref_test` for the limit of 4,080 bytes. The object auditor refuses a
+    frame that is not aligned, and every emitted object passes through it, for example in `compiler/x64_oracle_test`.
+  - `x64_isa_gate_iff`: `compiler/x64_audit_test`, the order and masks of the emitted CPU probe.
+  - `x64_mxcsr_canonical`: `compiler/x64_audit_test`, wrong constant, wrong branch and missing restore.
+  - `x64_rip_reloc_addends`: `compiler/x64_enc_test` for the bytes and addends, `compiler/x64_coff_test` for linked
+    objects.
+- **RNN voice detector**
+  - `rnn_vad_fft480_factor`, `rnn_vad_fft240_stage_bounds`: `rnn_vad_test`, all bins against an exact transform.
+  - `rnn_vad_tansig_lut_bounds`: `rnn_vad_test`, with infinities, NaN and both ends of the table.
+  - `rnn_vad_dense_tile_bounds`, `rnn_vad_gru_tile_bounds`: `dsp/rnn_vad_ref_test`, plain matrix products on random
+    features.
+  - `rnn_vad_cepstral_ring_bounds`, `rnn_vad_step_sound`: `dsp/rnn_vad_ref_test`, the history of eight frames and
+    silent blocks.
+- **Spatial and studio nodes** (`dsp/spatial_ref_test`)
+  - `hrtf_atlas_bounds`: convolution with the response of the direction asked for, with 1, 2 and 4 partitions.
+  - `pv_fftshift_involution`: a click in the middle of the window has a real spectrum.
+  - `pv_nom_adv_period4`: the frequency of every bin from its phase advance.
+  - `pv_dry_step_bounded`, `pv_dry_trace_bounded`, `pv_dry_four_hop_exact`: the move between dry and shifted sound,
+    sample by sample, over chosen sequences of hops.
+  - `pv_roi_tiebreak_total_det`: the peak that wins a target, with equal distances and equal energies.
+  - `mbcomp3_latency_equal`: the first sound of each band after 32 frames.
+
 #### 28. `audio_rt/AdspPhase3.lean`
 
 **DELETE** (1,029 lines). Anchor: `opus_toc_packet_and_duration_ceiling` at line 187.
@@ -937,6 +982,63 @@ known-answer and interoperability gates. Restrict claims to implementation corre
   Opus duration table across stereo and frame codes. Test packet counts below, at and above 120 ms; reject
   an altered duration and a one-frame overrun. Retain packing, plugin ABI and malformed packet tests.
 - References: `verify-audio-rt`; `docs/audio-dsp.md:126`; `docs/verified-hardware-leaves.md:152`.
+
+Its 31 theorems:
+
+- **RNNoise**
+  - `int8_pack4_unpack_exact`, `int8_scale_256_exact_dyadic`: `dsp/rnnoise_ref_test`, all 87,508 stored numbers, not
+    every possible word.
+  - `rnnoise_fft960_stage_bounds`: `dsp/rnnoise_test` for the round trip and the place of a tone. Its radix-2 stage is
+    shared with `rnn_vad_test`.
+  - `rnnoise_erb22_bin_accumulation_bounds`: `dsp/rnnoise_ref_test`, band and slope of every bin. The model said that
+    bins 401 to 480 read the last band. The shipped code writes 0 there, and the suite checks that.
+  - `rnnoise_all12_tensor_slices_disjoint_and_in_bounds`: `dsp/rnnoise_ref_test`, the slices and the network that
+    reads them.
+- **Opus**
+  - `opus_toc_packet_and_duration_ceiling`: `dsp/opus_frame_test`, all 256 first bytes and both sides of every size
+    limit.
+  - `opus_rc_renorm_terminates_and_restores_rng`, `opus_rc_enc_write_and_done_safety`: `dsp/range_coder_test`, against
+    exact interval arithmetic, with buffers sized to the last bit.
+  - `opus_celt_ebands22_bounds`: `opus_test`, packets of the reference encoder and their pinned digests.
+  - `opus_ogg_page_and_continuation_cap`: `dsp/opus_frame_test`, both sides of the packet, segment and granule limits.
+- **Windows objects**
+  - `win64_frame_layout_disjoint_and_below_guard_page`: `compiler/x64_coff_ref_test` for the size limit,
+    `compiler/x64_coff_test` for the saved registers.
+  - `win64_prolog_bytes_and_unwind_slots_bound`: `compiler/x64_coff_test`, which unwinds the emitted functions in
+    software.
+  - `coff_nonproc_slab_provenance_and_store_safety`, `coff_vucomis_eflags_provenance_sound`,
+    `coff_div_idiv_dominating_guard_no_de`, `coff_pdata_addr32nb_and_prolog_non_reentry`:
+    `compiler/x64_coff_ref_test`, the last sequence that each auditor rule accepts and the first that it refuses.
+    `compiler/x64_coff_test` adds joined branches, indexed stores and unsigned division without a guard.
+- **Plugins**
+  - `clap_chunk_partition_and_pending_note_off_drain`: `plugin_shim_test`, long calls, the event scan limit and failed
+    pushes.
+  - `shadow_slot_mask_64_and_checked_timestamp_bounds`: `plugin_shim_test` for parameters kept through a full queue.
+    For the event times, `native_plan_ref_test` and, for every 64-bit input, `event_time_exact` and
+    `event_time_in_block` in [`NativePlanProofs.lean`](../../../bench/verify/audio_rt/NativePlanProofs.lean).
+  - `clap_note_batch_ring_push_n_atomic`: `plugin_shim_test`, notes pushed into a queue with too little room.
+- **Synthesizer and effects** (`dsp/synth_ref_test`, unless another suite is named)
+  - `wt_and_granular_wrap_bounds`: neighbours inside one frame, and grains past the end of their ring.
+  - `zdf_ladder_inductive_box_and_newton_denom_ge_one`: the solved loop from states at the edges of their range.
+  - `tape_sat_hb31_symmetry_delay_and_dc_pole`: the 31 coefficients, the 15 frames of delay and the DC blocker.
+  - `shimmer_hann_dual_tap_and_per_sample_fb_bound`: full feedback on a loud input.
+  - `midi2_piecewise_norm_exact_bounds`: `studio/synth_p3_test`, at both ends, at the center and next to it. The
+    values in between are not compared.
+  - `mpe_stamped_release_generation_safety`: a release with an old stamp does nothing, up to the limit of 2^50.
+- **Matrix-vector loops**
+  - `gemv_non_aliasing_preserves_input_vec`: design only, dropped, because it is about updates of a map at another
+    key. The shipped rule is one test in `match-gemv-stmt`: a sum with the name of the input is not matched. The compiler
+    accepts such a program, and no suite checks the test. It is redundant: the input is declared inside the loop, so it
+    has no register yet when the loop is matched, and a sum without a register is not matched either. Without the test,
+    seven such loops gave the same x86-64 and AArch64 objects. An input declared outside the loop as well is refused as
+    declared twice.
+  - `gemv_crossfade_remap_guard_preserves_inst_b`, `gemv_paired_chunking_exact_domain_and_no_oob`:
+    `compiler/gemv_ref_test`, read back from the emitted instructions.
+  - `gemv_sxtw_index_widening_and_stride_bounds`: `opt_p21_test`, where the object auditor refuses an address that it
+    cannot follow.
+- **Worklet** (`event_mirror_ref_test`)
+  - `worklet_mirror_cursor_monotonic_no_drop_no_dup`: every event once and in order, on random lists.
+  - `worklet_classify_event_unit_bounded_framing`: every stretch of random lists.
 
 #### 29. `audio_rt/AdspWave345.lean`
 
@@ -954,6 +1056,33 @@ known-answer and interoperability gates. Restrict claims to implementation corre
   against a queue, and AEC counters at their limits. These tests do not prove unbounded traces.
 - References: `verify-audio-rt`; `docs/audio-dsp.md:119`; `docs/cli-and-tooling.md:1135`;
   `docs/verification-and-security.md:953`.
+
+Its 27 theorems:
+
+- **Register pools** (`compiler/regpool_test`, unless another suite is named)
+  - `firstFreeBit_spec`: all 67,108,863 masks of pools up to 25 bits, with and without ones above the pool.
+  - `lp_alloc_v_range`, `lp_alloc_g_range`, `bitSet_setBit_self`, `bitSet_setBit_other`, `clearBit_setBit`,
+    `lp_reset_to_mono_s`, `lp_reset_to_mono_v`: random histories of allocations, releases and resets on both pools
+    against a list of the registers in use.
+  - `vconst_pin_zero_extra_spills`: `compiler/gemv_ref_test`, no vector of a loop goes to the stack.
+- **Transforms and filters**
+  - `fft_radix4_idx_lt`, `fft_radix4_legs_distinct`, `fft_radix2_idx_lt`: `dsp/spectral_test`, all seven sizes from 64
+    to 4,096.
+  - `w4_fdl_vec_bounds`, `w4_h_vec_bounds`: `dsp/spectral_test`, partitioned against direct convolution.
+  - `w4_3band_ext_align_and_bounds`, `w4_3band_stage_bounds`: `dsp/voice_ref_test`, the filter bank with the published
+    coefficients, in both directions.
+  - `freeverb_shared_cursor_bounds`: `dsp/voice_ref_test`, whole signals longer than the rings.
+- **Queue and duplex callback**
+  - `u32_wrap_push_preserves_inv`, `u32_wrap_pop_preserves_inv`, `fifo_trace_preserves_inv`, `bitmask_eq_mod_pow2`:
+    `native_plan_ref_test` with indexes that wrap at 2^32, also for the copy in the header that Windows builds use,
+    and `native_leaf_s_test` for a capacity that is not a power of two. No induction over all traces is left.
+  - `duplex_step_conserves`, `duplex_trace_conserves`: `native_plan_ref_test`, `duplex_shim_test` and, for every block
+    below 2^32 frames, `drift_plan_fills_block` in
+    [`NativePlanProofs.lean`](../../../bench/verify/audio_rt/NativePlanProofs.lean).
+  - `xrunDrain_bounded`: `duplex_shim_test`, a drain that never runs dry stops after 16 reads.
+- **Echo canceller**
+  - `aec_proj_rot_bounds`, `aec_dt_cnt_bounded`, `aec_div_cnt_bounded`: `dsp/voice_ref_test`, the counters and the
+    partition after every block of a plan, also from values far outside their range.
 
 #### 31. `crypto/MlDsaProofs.lean`
 
@@ -1989,7 +2118,7 @@ For every group:
   Preserve the other `run-verify-core` routes and all ten negative fixtures. Update the
   verification guide's workload and compiler sections and `README.md:1616-1617` if the
   summary changes. Do not remove a compiled `.olean` consumer as dead documentation.
-- **27-29:** replace the `AdspPhase{2,3}` and `AdspWave345` entries in `verify-audio-rt`, their matching
+- **27-29 (done):** replace the `AdspPhase{2,3}` and `AdspWave345` entries in `verify-audio-rt`, their matching
   `Contract.txt` files and `check-lean-extraction.aln` references. Map all 27 Wave345 statements. Migrate
   presence, axiom and negative checks in `tests/audio_rt/run_audio_rt_tests.aln` (including 561-645,886-887),
   the recipe guard in `tools/scripts/check-test-hygiene.aln:1240` and the two phase entries in

@@ -1070,6 +1070,11 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   worklet's event copy. The older suites missed many planted faults in this code. The new ones catch them, and they found
   no bug in the shipped runtime. The [verification guide](verification-and-security.md) names examples of what is still
   not covered.
+- Deleted three handwritten Lean models of the audio runtime (`AdspPhase2`, `AdspPhase3` and `AdspWave345`, 81 theorems)
+  with their frozen contracts and runner stages. They used no shipped code, so they stayed true whatever the code did,
+  and still counted as audio proofs. The [suites above check the shipped code](designs/compiler/lean-coupling-remediation-design.md#audio-and-cryptography),
+  theorem by theorem, with one gap closed on the way: the compiler must not exchange loops whose groups share state, and
+  a test now checks that for both kinds of loop that it exchanges. The audio gate now audits 175 theorems instead of 256.
 - Optimized AArch64 `-O2` bump allocation, cold-call shrink-wrapping, and `i32-vec` bounds-check codegen: enabled
   inline small-vector allocation (`vec-make-fast`) for spilled destinations with strictly ascending zero-overlap 16B
   `stp` fills (avoiding backward overlapping store-buffer stalls on Neoverse-V2), added post-pair straight-line

@@ -110,28 +110,18 @@
 
 - **Zero heap allocation, zero locks, zero syscalls on the audio thread**: every kernel operates on a single caller-provided, 128-byte aligned, prefaulted slab (`slab_bytes`, `slab_align`). Verified under Linux `LD_PRELOAD` RT interposer ([`ext/audio_rt/linux/adsp_rt_interpose.c`](../ext/audio_rt/linux/adsp_rt_interpose.c)), Valgrind memcheck, trap-mode UBSan, ASan+UBSan, and TSan.
 - **Static bounds, alignment, recurrence guards, and work ceilings**: [`audio_rt.bounds`](../lib/audio_rt/bounds.aln), [`audio_rt.check`](../lib/audio_rt/check.aln), [`audio_rt.guards`](../lib/audio_rt/guards.aln), and [`audio_rt.work`](../lib/audio_rt/work.aln) prove every memory access in bounds, every cyclic float state guarded and denormal-flushed, and every callback strictly bounded by `W_max` IR ops.
-- **Lean 4 formal verification (`make verify-audio-rt`)**: 256 verified Lean 4 theorems (0 `sorry`, 0
-  `sorryAx`). They are not all about code that ships: the per-kernel certificates cover six DSP kernels, and the others
-  cover shared, reference and design models. They are in
+- **Lean 4 formal verification (`make verify-audio-rt`)**: 175 verified Lean 4 theorems (0 `sorry`, 0
+  `sorryAx`). Only 5 are about functions that ship. The other 170 are certificates of six DSP kernels and theorems about
+  a shared model and a reference model. They are in
   [`bench/verify/audio_rt/AdspCertificates.lean`](../bench/verify/audio_rt/AdspCertificates.lean) (151
   shared-model + per-kernel `layout_ok`/`access_in_bounds`/`work_bound` certificates),
   [`bench/verify/audio_rt/AdspHelpers.lean`](../bench/verify/audio_rt/AdspHelpers.lean) (19 proofs
   over the extraction of [`audio_rt.voice_alloc`](../lib/audio_rt/voice_alloc.aln), a reference model that only tests
-  import),
-  [`bench/verify/audio_rt/AdspWave345.lean`](../bench/verify/audio_rt/AdspWave345.lean) (27 frozen-contract
-  transition-system and bounds proofs covering AArch64 register allocation, SIMD FFT/convolution/3-band DCT,
-  Freeverb, u32-wrapping SPSC FIFO, full-duplex callback conservation + bounded xrun drain, and W9 AEC state
-  bounds), [`bench/verify/audio_rt/AdspPhase2.lean`](../bench/verify/audio_rt/AdspPhase2.lean) (23 proofs
-  covering whole-step `SFor` interchange and disjoint `KState` indexing, x86-64 AVX2/FMA register allocator
-  / `MXCSR = 0x1F80` / ISA-probe bounds, RNN-VAD 480-pt FFT / LUT / Dense-GRU / cepstral-ring bounds, and
-  binaural HRTF / STFT Phase-Vocoder / 3-band LR4 multiband latency invariants), and
-  [`bench/verify/audio_rt/AdspPhase3.lean`](../bench/verify/audio_rt/AdspPhase3.lean) (31 frozen-contract
-  Init-only proofs covering `int8` `KConst` packing/unpacking, RNNoise tensor and `eBands` bounds, Opus framing
-  and range-coder rules, Win64 COFF prologue and auditor rules, plugin and worklet event rules, and synthesizer
-  bounds). The last three files are handwritten models that use no shipped code.
-  [`NativePlanProofs.lean`](../bench/verify/audio_rt/NativePlanProofs.lean) is not: its 5 claims are proved over the
-  clock and drift functions that the Audio Unit and Android shims call. The reference suites under
-  [`tests/audio_rt/`](../tests/audio_rt/) check the same ground on the shipped code, not every line of it; the
+  import), and [`NativePlanProofs.lean`](../bench/verify/audio_rt/NativePlanProofs.lean) (5 claims over the clock and
+  drift functions that the Audio Unit and Android shims call).
+- **Reference suites**: the suites under [`tests/audio_rt/`](../tests/audio_rt/) compare register allocation, FFTs,
+  filters, neural nodes, codecs, plugin adapters and the worklet with independent references, on the shipped code. They
+  replace three handwritten Lean models that used none of it. They do not check every line; the
   [verification guide](verification-and-security.md) names examples of what they miss.
 - **Decoded object auditors**: every emitted x86-64 ELF64, AArch64 ELF64/Mach-O, and `wasm32` binary is decoded and checked fail-closed against a closed opcode allowlist, ABI frame/register invariants (`MXCSR = 0x1F80` + `vzeroupper` + zero red-zone on x86-64; `x18` untouched + `x29` frame records intact on AArch64), and slab/relocation bounds before bytes are returned.
 
@@ -266,7 +256,7 @@ build/alien-run --lib-dir lib examples/audio_rt/emit_kernel.aln --kernel w6_comp
 # Pure dependency-light audio_rt suites (39 suites, --strict-types --caps none -O2)
 build/alien-run --lib-dir lib tests/run_pkg_test.aln audio_rt
 
-# Full audio_rt runner (71 suites: 39 pure and 32 effectful + Lean 4 gate over 256 theorems; make verify-audio-rt adds the source faults; pass --fast to skip long parity runs)
+# Full audio_rt runner (71 suites: 39 pure and 32 effectful + Lean 4 gate over 175 theorems; make verify-audio-rt adds the source faults; pass --fast to skip long parity runs)
 make test-audio-rt
 
 # Lean 4 certificate and helper proof gate only (fails closed without lean)
