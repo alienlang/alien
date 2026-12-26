@@ -306,19 +306,9 @@
 (def- sanitize-subject ((src str)) -> str
   (sanitize-subject-loop src 0 (len src) (strbuf-new (len src))))
 
-;; Normalizes a raw host string into a short canonical host_profile tag (e.g. "AMD EPYC-Genoa").
+;; Normalizes a raw host string into a short canonical host_profile tag (shared with bench_history_debt).
 (def- norm-host-tag ((raw str)) -> str
-  (cond
-    ((or (bh-contains? raw "AMD EPYC-Genoa") (bh-contains? raw "EPYC 9654")) "AMD EPYC-Genoa")
-    ((bh-contains? raw "8339HC") "Intel Xeon 8339HC")
-    (t
-     (let ((i1 (bh-index-of raw "|")))
-       (if (fx< i1 0)
-         (let ((tr (bh-trim raw))) (if (fx> (len tr) 0) tr "unknown"))
-         (let* ((rest (sub raw (fx+ i1 1) (len raw)))
-                (i2 (bh-index-of rest "|"))
-                (seg (bh-trim (if (fx< i2 0) rest (sub rest 0 i2)))))
-           (if (fx> (len seg) 0) seg "unknown")))))))
+  (bhd/norm-host-tag raw))
 
 ;; Extracts a short canonical host_profile tag from standard metadata locations in a benchmark JSON.
 (def- (extract-host-profile v) ((doc v) (fallback str)) -> str
@@ -1038,6 +1028,7 @@
                            (tput "sha" sha)
                            (tput "commit" full-sha)
                            (tput "source" source)
+                           (tput "values_kind" (if is-live "measured" "budget_ceiling"))
                            (tput "host_profile" host)
                            (tput "host_full" host-full)
                            (tput "workload_sha" wsha)
@@ -1225,6 +1216,10 @@
                     (tdel "parent_shas")
                     (tdel "subject")
                     (tdel "source")
+                    (tdel "values_kind")
+                    (tdel "cohort_series_root")
+                    (tdel "superseded_cohort")
+                    (tdel "debt_cap_waived")
                     (tdel "dirty")
                     (tdel "policy_resets")
                     (tdel "raises_sigs")
@@ -1994,11 +1989,14 @@
 (def- run-backfill-locked ((root str) (force bool)) -> i64 (!io !fs-ro !fs !exec !try)
   (let* ((ex-c (existing-ledger-recs-checked root "core_compile.jsonl" "core_compile"))
          (ex-s (existing-ledger-recs-checked root "suites_summary.jsonl" "suites_summary"))
-         (ex-p (existing-ledger-recs-checked root "perf_guard.jsonl" "perf_guard")))
+         (ex-p (existing-ledger-recs-checked root "perf_guard.jsonl" "perf_guard"))
+         (ex-db-ok (if (or force (not (eq (car ex-p) 'ok)) (null (cdr ex-p)))
+                     t
+                     (eq (car (bhd/compute-debt-bank-ex (cdr ex-p) t)) 'ok))))
     (if (and (not force)
-             (or (not (eq (car ex-c) 'ok)) (not (eq (car ex-s) 'ok)) (not (eq (car ex-p) 'ok))))
+             (or (not (eq (car ex-c) 'ok)) (not (eq (car ex-s) 'ok)) (not (eq (car ex-p) 'ok)) (not ex-db-ok)))
       (progn
-        (print-err "ERROR: existing bench/history/*.jsonl failed Schema v1 validation (pass --force to overwrite)")
+        (print-err "ERROR: existing bench/history/*.jsonl failed Schema v1 / Debt-Bank validation (pass --force to overwrite)")
         2)
       (let* ((suite-paths (list "bench/awfy/results.json" "bench/stdlib_summary.json"
                                 "bench/acr/conc_bench/results.json" "bench/rattle/results.json"
@@ -2142,17 +2140,18 @@
      t)
     (t (has-commit-suite-p (cdr recs) commit suite clean-only))))
 
-;; True iff any perf_guard record in recs already has matching (source, commit) and optional cohort key target-ck.
+;; True iff any perf_guard record in recs already has matching (source, commit), optional cohort key target-ck, and optional cohort_series_root.
 (def- (has-commit-source-p v) ((recs (list (map str v))) (commit str) (source str)
-                               (target-ck str) (clean-only bool)) -> bool
+                               (target-ck str) (clean-only bool) (req-sroot bool)) -> bool
   (cond
     ((null recs) nil)
     ((and (or (not clean-only) (not (rec-dirty-p (car recs))))
           (equal (j/jget-str (car recs) "commit" "") commit)
           (equal (j/jget-str (car recs) "source" "budgets_backfill") source)
+          (or (not req-sroot) (j/jget-bool (car recs) "cohort_series_root" nil))
           (or (fx= (len target-ck) 0) (equal (bhd/cohort-key-of (car recs)) target-ck)))
      t)
-    (t (has-commit-source-p (cdr recs) commit source target-ck clean-only))))
+    (t (has-commit-source-p (cdr recs) commit source target-ck clean-only req-sroot))))
 
 ;; Returns the maximum ts_utc seen in recs (or "" if empty).
 (def- (max-ts-utc-loop v) ((recs (list (map str v))) (best str)) -> str
@@ -2212,9 +2211,10 @@
            (rec-ck (if is-s2 (bhd/cohort-key-of rec) ""))
            (act-fc (if is-s2 (bhd/active-cohort-map existing) nil))
            (act-ck (if (mapp act-fc) (bhd/cohort-key-of act-fc) ""))
+           (is-sroot (j/jget-bool rec "cohort_series_root" nil))
            (same-act (or (not is-s2) (fx= (len act-ck) 0) (equal rec-ck act-ck))))
       (cond
-        ((and clean-only same-act (has-commit-source-p existing cm source rec-ck t)) nil)
+        ((and clean-only same-act (has-commit-source-p existing cm source rec-ck t is-sroot)) nil)
         ((and (not supersede) (equal source "budgets_backfill") same-sig (or (not has-resets) same-pr)) nil)
         (t (list (if dirty (tput "dirty" (j/json-bool t) rec) rec)))))))
 
@@ -2374,7 +2374,8 @@
           (vec)
           (list->vec (cdr toks)))))))
 
-;; Collects commit SHAs already present as schema: 2 live_run or cohort_bridge rows in perf_guard.jsonl.
+;; Collects commit SHAs already present as schema: 2 live_run or cohort_bridge rows in the active series of perf_guard.jsonl,
+;; resetting at each clean cohort_series_root boundary so pre-root cohorts never pollute 2-parent merge parent_shas resolution.
 (def- (collect-s2-commit-set-loop v) ((recs (list (map str v))) (acc (map str bool))) -> (map str bool)
   (if (null recs)
     acc
@@ -2382,10 +2383,14 @@
            (sc (get r "schema"))
            (src (j/jget-str r "source" ""))
            (cm (j/jget-str r "commit" "")))
-      (if (and (fixnump sc) (fx= sc 2) (fx> (len cm) 0)
-               (or (equal src "live_run") (equal src "cohort_bridge")))
-        (collect-s2-commit-set-loop (cdr recs) (put acc cm t))
-        (collect-s2-commit-set-loop (cdr recs) acc)))))
+      (cond
+        ((and (fixnump sc) (fx= sc 2) (fx> (len cm) 0)
+              (equal src "live_run") (not (rec-dirty-p r)) (j/jget-bool r "cohort_series_root" nil))
+         (collect-s2-commit-set-loop (cdr recs) (put (map) cm t)))
+        ((and (fixnump sc) (fx= sc 2) (fx> (len cm) 0)
+              (or (equal src "live_run") (equal src "cohort_bridge")))
+         (collect-s2-commit-set-loop (cdr recs) (put acc cm t)))
+        (t (collect-s2-commit-set-loop (cdr recs) acc))))))
 
 ;; Converts string vector into list of git arguments preserving order.
 (def- vec-to-args-loop ((v (vec str)) (i i64) (acc (list str))) -> (list str)
@@ -2404,18 +2409,10 @@
          git-ps
          (list->vec (bhd/find-recorded-frontier (bh-split-lines (at res 1)) git-ps rec-set)))))))
 
-;; Compares a decoded JSON vector of parent_shas against exact git parent strings element-by-element.
-(def- (vec-strs-equal-loop v) ((jv (vec v)) (sv (vec str)) (i i64) (n i64)) -> bool
-  (cond
-    ((fx>= i n) t)
-    ((let ((e (at jv i))) (and (stringp e) (equal e (at sv i))))
-     (vec-strs-equal-loop jv sv (fx+ i 1) n))
-    (t nil)))
-
 ;; Runs locked body of --record after lockfile acquisition.
 (def- run-record-locked ((root str) (sha str) (ts str) (subj str) (is-dirty bool) (dset (map str bool))
-                         (pg-json-path str) (allow-over-cap bool) (cohort-bridge bool) (quiet bool)
-                         (for-check bool))
+                         (pg-json-path str) (allow-over-cap bool) (cohort-bridge bool) (new-series bool)
+                         (quiet bool) (for-check bool))
   -> i64 (!io !fs-ro !fs !exec !try)
   (let* ((hdir (sh/path-join root "bench/history"))
          (r-core (read-jsonl-file (sh/path-join hdir "core_compile.jsonl")))
@@ -2426,11 +2423,12 @@
       (let* ((ex-core (cdr r-core))
              (ex-suites (cdr r-suites))
              (ex-pg (cdr r-pg))
+             (pg-only (or cohort-bridge new-series))
              (max-ts-c (max-ts-utc-loop ex-core ""))
              (max-ts-s (max-ts-utc-loop ex-suites ""))
              (max-ts-p (max-ts-utc-loop ex-pg "")))
-        (if (or (and (not cohort-bridge) (fx> (len max-ts-c) 0) (not (str-le max-ts-c ts)))
-                (and (not cohort-bridge) (fx> (len max-ts-s) 0) (not (str-le max-ts-s ts)))
+        (if (or (and (not pg-only) (fx> (len max-ts-c) 0) (not (str-le max-ts-c ts)))
+                (and (not pg-only) (fx> (len max-ts-s) 0) (not (str-le max-ts-s ts)))
                 (and (fx> (len max-ts-p) 0) (not (str-le max-ts-p ts))))
           (progn (print-err (cat "ERROR: non-monotonic ts_utc " ts " precedes existing ledger timestamp")) 2)
           (let* ((use-live-pg (fx> (len pg-json-path) 0))
@@ -2443,36 +2441,15 @@
                            (read-live-json root "bench/perf_guard/budgets.json"))))
             (if (and use-live-pg (null pg-doc))
               (progn (print-err (cat "ERROR: failed to read --perf-guard-json " pg-json-path)) 2)
-              (let* ((git-ps (if (and use-live-pg (not cohort-bridge)) (git-head-parents root) (vec)))
-                     (rec-set (if (and use-live-pg (not cohort-bridge)) (collect-s2-commit-set-loop ex-pg (map)) (map)))
+              (let* ((git-ps (if (and use-live-pg (not pg-only)) (git-head-parents root) (vec)))
+                     (rec-set (if (and use-live-pg (not pg-only)) (collect-s2-commit-set-loop ex-pg (map)) (map)))
                      (pg-dirty (or is-dirty (and use-live-pg (mapp pg-doc) (j/jget-bool pg-doc "git_dirty" nil))))
-                     (v2-err0 (if use-live-pg (bhd/validate-v2-report-fields pg-doc) nil))
-                     (v2-err
-                       (cond
-                         ((stringp v2-err0) v2-err0)
-                         ((and use-live-pg (mapp pg-doc)
-                               (not (equal (bh-trim (j/jget-str pg-doc "git_sha" "")) sha)))
-                          (cat "git_sha (" (bh-trim (j/jget-str pg-doc "git_sha" ""))
-                               ") does not match HEAD (" sha ")"))
-                         ((and cohort-bridge
-                               (or pg-dirty (and (mapp pg-doc) (not (j/jget-bool pg-doc "stage2_rss_ratchet_ok" t)))))
-                          "cohort_bridge requires clean report (git_dirty=false, clean bench/, stage2_rss_ratchet_ok!=false)")
-                         ((and cohort-bridge (mapp pg-doc) (has pg-doc "transitions")
-                               (mapp (get pg-doc "transitions")) (fx> (len (get pg-doc "transitions")) 0))
-                          "cohort_bridge forbids non-empty transitions")
-                         ((and cohort-bridge (mapp pg-doc)
-                               (or (has pg-doc "reconciled") (has pg-doc "post_merge_snapshot")))
-                          "cohort_bridge forbids reconciled/post_merge_snapshot")
-                         ((and use-live-pg (not cohort-bridge) (mapp pg-doc) (has pg-doc "parent_shas")
-                               (or (not (vecp (get pg-doc "parent_shas")))
-                                   (let ((rps (j/jget-vec pg-doc "parent_shas" (vec))))
-                                     (or (not (fx= (len rps) (len git-ps)))
-                                         (not (vec-strs-equal-loop rps git-ps 0 (len git-ps)))))))
-                          "parent_shas in --perf-guard-json disagrees with git HEAD parents")
-                         (t nil)))
+                     (v2-err (if use-live-pg (bhd/validate-v2-record-opts pg-doc sha git-ps pg-dirty cohort-bridge new-series) nil))
                      (pg-budgets (if use-live-pg (read-live-json root "bench/perf_guard/budgets.json") nil))
                      (p-rec0 (if (stringp v2-err) nil (extract-pg-record-src sha ts pg-source pg-doc pg-budgets)))
-                     (auto-ps (if (and use-live-pg (not cohort-bridge)) (resolve-record-parents root git-ps rec-set) (vec)))
+                     (auto-ps (if (and use-live-pg (not pg-only)) (resolve-record-parents root git-ps rec-set) (vec)))
+                     (cap-waived (or allow-over-cap
+                                     (and use-live-pg (mapp pg-doc) (j/jget-bool pg-doc "debt_cap_waived" nil))))
                      (p-rec1
                        (cond
                          ((not (mapp p-rec0)) p-rec0)
@@ -2481,9 +2458,14 @@
                             p-rec0
                             (let ((fc (bhd/active-cohort-map ex-pg)))
                               (if (mapp fc) (tput "from_cohort" fc p-rec0) p-rec0))))
+                         (new-series
+                          (let* ((sup (bhd/build-superseded-cohort ex-pg))
+                                 (sr0 (tput "cohort_series_root" (j/json-bool t) (tput "parent_shas" (vec) p-rec0)))
+                                 (sr1 (if (mapp sup) (tput "superseded_cohort" sup sr0) sr0)))
+                            (if cap-waived (tput "debt_cap_waived" (j/json-bool t) sr1) sr1)))
                          (use-live-pg (tput "parent_shas" auto-ps p-rec0))
                          (t p-rec0)))
-                     (need-syn (and use-live-pg (not cohort-bridge) (mapp p-rec1) (fx= (len auto-ps) 2)
+                     (need-syn (and use-live-pg (not pg-only) (mapp p-rec1) (fx= (len auto-ps) 2)
                                     (not (has p-rec1 "reconciled")) (not (has p-rec1 "post_merge_snapshot"))))
                      (syn-res (if need-syn
                                 (bhd/synthesize-merge-reconciled ex-pg (at auto-ps 0) (at auto-ps 1))
@@ -2497,18 +2479,18 @@
                                     (if (stringp v2-err) (cat " (" v2-err ")") " (must be alien-perf-guard-report/v2 with >=1 metric)")
                                     ": " pg-json-path))
                     2)
-                  (let* ((c-new (if cohort-bridge nil
+                  (let* ((c-new (if pg-only nil
                                   (let* ((c-rec (extract-core-record sha ts subj (read-live-json root "bench/results.json")))
                                          (c-seed (seed-running-stats-loop ex-core (map) (map))))
                                     (annotate-records-loop (filter-new-rec ex-core c-rec "" is-dirty) (car c-seed) (cdr c-seed) nil))))
-                         (mc-res (if cohort-bridge (cons 'ok (jnode nil)) (mc/load-live root sha ts subj)))
-                         (a64-res (if cohort-bridge (cons 'ok (jnode (vec nil ex-suites nil)))
+                         (mc-res (if pg-only (cons 'ok (jnode nil)) (mc/load-live root sha ts subj)))
+                         (a64-res (if pg-only (cons 'ok (jnode (vec nil ex-suites nil)))
                                     (a64/plan-live-update root ex-suites (not is-dirty) dset for-check)))
                          (a64-ok (eq (car a64-res) 'ok))
                          (a64-add (if a64-ok (at (cdr a64-res) 0) nil))
                          (a64-base (if a64-ok (at (cdr a64-res) 1) ex-suites))
                          (a64-rew (if a64-ok (at (cdr a64-res) 2) nil))
-                         (s-new (if (or cohort-bridge (not (eq (car mc-res) 'ok)) (not a64-ok)) nil
+                         (s-new (if (or pg-only (not (eq (car mc-res) 'ok)) (not a64-ok)) nil
                                   (let* ((s-cands (list (cons "awfy" (extract-awfy-record sha ts subj (read-live-json root "bench/awfy/results.json")))
                                                         (cons "stdlib" (extract-stdlib-record sha ts subj (read-live-json root "bench/stdlib_summary.json")))
                                                         (cons "acr" (extract-acr-record sha ts subj (read-live-json root "bench/acr/conc_bench/results.json")))
@@ -2523,9 +2505,7 @@
                          (p-new1 (collect-record-pg-cands root sha p-rec pg-source pg-doc ex-pg max-ts-p pg-dirty))
                          (p-seed (seed-running-stats-loop ex-pg (map) (map)))
                          (p-new (annotate-records-loop p-new1 (car p-seed) (cdr p-seed) nil))
-                         (cap-waived (or allow-over-cap
-                                         (and use-live-pg (mapp pg-doc) (j/jget-bool pg-doc "debt_cap_waived" nil))))
-                         (pre-db (if (pairp p-new)
+                         (pre-db (if (or (pairp p-new) (pairp ex-pg))
                                    (bhd/validate-append-debt-bank ex-pg p-new cap-waived)
                                    (cons 'ok (jnode t)))))
                     (cond
@@ -2553,7 +2533,7 @@
 
 ;; Executes --record reading live working-tree JSONs and appending changed HEAD entries under an exclusive lock.
 (def- run-record ((root str) (allow-dirty bool) (pg-json-path str) (allow-over-cap bool)
-                  (cohort-bridge bool) (quiet bool) (for-check bool)) -> i64 (!io !fs-ro !fs !exec !try)
+                  (cohort-bridge bool) (new-series bool) (quiet bool) (for-check bool)) -> i64 (!io !fs-ro !fs !exec !try)
   (if (not (sh/dir-p root))
     (progn (print-err (cat "ERROR: root directory does not exist: " root)) 2)
     (let ((head (git-head-info root)))
@@ -2574,7 +2554,7 @@
                     (let* ((res (xa-try (lambda () -> i64
                                           (run-record-locked root (at head 0) (at head 1) (at head 2)
                                                              is-dirty dset pg-json-path allow-over-cap
-                                                             cohort-bridge quiet for-check))))
+                                                             cohort-bridge new-series quiet for-check))))
                            (_ul (release-lock lock-path)))
                       (if (eq (at res 0) 'ok) (at res 1) 1))))))))))))
 
@@ -2801,13 +2781,6 @@
                                  (cons r acc)
                                  acc)))))
 
-;; Returns first forbidden cohort_bridge provenance error across recs, or nil when all rows are clean.
-(def- (first-cb-prov-err v) ((recs (list (map str v)))) -> (? str)
-  (if (null recs)
-    nil
-    (let ((err (bhd/validate-cb-provenance (car recs))))
-      (if (stringp err) err (first-cb-prov-err (cdr recs))))))
-
 ;; Executes --summary printing full trajectory highlights and every historical P0/P1/INFO step finding (fail-closed).
 (def- run-summary ((root str)) -> i64 (!io !fs-ro !try)
   (if (not (sh/dir-p root))
@@ -2823,9 +2796,9 @@
                                       ((not (eq (car r-suites) 'ok)) (cdr r-suites))
                                       (t (cdr r-pg)))))
           2)
-      (let ((cberr (first-cb-prov-err (cdr r-pg))))
-        (if (stringp cberr)
-          (progn (print-err (cat "ERROR: debt_bank integrity error: " cberr)) 2)
+      (let ((db-chk (bhd/compute-debt-bank-ex (cdr r-pg) t)))
+        (if (not (eq (car db-chk) 'ok))
+          (progn (print-err (cat "ERROR: debt_bank integrity error: " (cdr db-chk))) 2)
       (let* ((core (cdr r-core))
              (sparts (partition-by-suite-loop (cdr r-suites) (map)))
              (awfy (get-suite-list sparts "awfy"))
@@ -2888,6 +2861,7 @@
        "  --allow-over-cap          Allow --record to append an already-landed >=8% Debt-Bank breach\n"
        "  --perf-guard-json <path>  Optional live Perf-Guard JSON for --record (source: live_run)\n"
        "  --cohort-bridge           Stamp source: cohort_bridge (requires --record --perf-guard-json)\n"
+       "  --new-cohort-series       Start isolated schema: 2 live_run series on new unseen cohort (requires --record --perf-guard-json)\n"
        "  --check                   Check latest snapshots vs prev and all-time best (combinable with --record)\n"
        "  --summary                 Print longitudinal trajectory and all historical regressions\n"
        "  --root <dir>              Repository root directory (default: current directory)\n"
@@ -2913,6 +2887,7 @@
         ((equal a "--allow-dirty") (parse-cli-argv rest (put opts "allow-dirty" (jnode t))))
         ((equal a "--allow-over-cap") (parse-cli-argv rest (put opts "allow-over-cap" (jnode t))))
         ((equal a "--cohort-bridge") (parse-cli-argv rest (put opts "cohort-bridge" (jnode t))))
+        ((equal a "--new-cohort-series") (parse-cli-argv rest (put opts "new-cohort-series" (jnode t))))
         ((equal a "--check") (parse-cli-argv rest (put opts "check" (jnode t))))
         ((equal a "--summary") (parse-cli-argv rest (put opts "summary" (jnode t))))
         ((equal a "--json") (parse-cli-argv rest (put opts "json" (jnode t))))
@@ -2953,6 +2928,7 @@
              (nmodes (count-modes opts))
              (rec-chk (and (not (null (get opts "record"))) (not (null (get opts "check"))) (fx= nmodes 2)))
              (cb (not (null (get opts "cohort-bridge"))))
+             (ns (not (null (get opts "new-cohort-series"))))
              (pg-path (let ((p (get opts "perf-guard-json"))) (if (stringp p) p ""))))
         (cond
           ((get opts "help")
@@ -2962,9 +2938,14 @@
              (print-err "bench_history: specify exactly one of --backfill, --record, --check, or --summary (or --record --check)")
              (print-err (bh-usage))
              2))
-          ((and cb (or (not (get opts "record")) (fx= (len pg-path) 0)))
+          ((and cb (or ns (not (get opts "record")) (fx= (len pg-path) 0)))
            (progn
-             (print-err "bench_history: --cohort-bridge is only valid with --record --perf-guard-json <path>")
+             (print-err "bench_history: --cohort-bridge is only valid with --record --perf-guard-json <path> (and not --new-cohort-series)")
+             (print-err (bh-usage))
+             2))
+          ((and ns (or (not (get opts "record")) (fx= (len pg-path) 0)))
+           (progn
+             (print-err "bench_history: --new-cohort-series is only valid with --record --perf-guard-json <path>")
              (print-err (bh-usage))
              2))
           (t
@@ -2978,10 +2959,10 @@
                ((get opts "backfill") (run-backfill root (not (null (get opts "force")))))
                (rec-chk
                 (let* ((ad (not (null (get opts "allow-dirty"))))
-                       (rrc (run-record root ad pg-path (not (null (get opts "allow-over-cap"))) cb as-j t)))
+                       (rrc (run-record root ad pg-path (not (null (get opts "allow-over-cap"))) cb ns as-j t)))
                   (if (fx= rrc 0) (run-check root as-j fb ro ad) rrc)))
                ((get opts "record")
                 (run-record root (not (null (get opts "allow-dirty"))) pg-path
-                            (not (null (get opts "allow-over-cap"))) cb nil nil))
+                            (not (null (get opts "allow-over-cap"))) cb ns nil nil))
                ((get opts "check") (run-check root as-j fb ro nil))
                (t (run-summary root))))))))))
