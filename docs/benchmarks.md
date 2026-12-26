@@ -41,7 +41,7 @@ Also includes stack suites (**AlienDB**, **AlienWeb** + TechEmpower HTTP+DB, **A
 
 All combined and responsive Light/Dark charts plus auto-generated tables in Sections 2-7 (including built-in cryptography, AlienDB, AlienWeb, TechEmpower, AlienMVC, AlienDW, AlienOS, and Alien-ML A100/H100/B300 GPU) are built by [`tools/scripts/update-bench-docs.aln`](../tools/scripts/update-bench-docs.aln).
 
-The pure Alien updater checks 258 outputs in this checkout. Its main pass covers 12 combined SVGs, 120 responsive SVGs and four Markdown files. Suite-specific generators check another 122 charts.
+The pure Alien updater checks 266 outputs in this checkout. Its main pass covers 12 combined SVGs, 128 responsive SVGs and four Markdown files. Suite-specific generators check another 122 charts.
 
 - **Selected benchmark inputs**:
   - Core, concurrency & crypto: [`bench/results.json`](../bench/results.json), [`bench/acr/conc_bench/results.json`](../bench/acr/conc_bench/results.json), [`bench/crypto/results.json`](../bench/crypto/results.json).
@@ -666,6 +666,70 @@ On `AMD EPYC-Genoa Processor` (`8` threads, per-mode median of `5` trials, fork 
 - accelerates warm TTFT by **7.56x** with radix prefix caching (`0.07` vs `0.57 ms`).
 - speeds up CoW fork rollouts by **1.34x** (`1.05` vs `1.40 ms`).
 <!-- BENCH:ML_INFER_SUMMARY:END -->
+
+### README Overview Charts: Sources and Method
+
+The four `ml-overview` charts in the [README](../README.md#2-machine-learning-alien-ml) are computed from checked-in JSON by [`ml_overview_svg.aln`](../tools/scripts/bench_docs/ml_overview_svg.aln). No speedup is typed in by hand.
+
+- **Method:**
+  - Each bar is the geometric mean of rival time over Alien time, or of Alien rate over rival rate.
+  - "Fastest rival" means the smallest lead over any rival or PyTorch mode measured on that workload.
+  - The small range beside it is the lowest and highest cell. The number in parentheses is the cell count.
+  - Bars share one linear scale per chart. Training cold start has its own scale.
+  - Generation fails if a row does not have its expected number of cells, repeats one, or stores a class or total that disagrees with its cells.
+  - Speedups that compare two medians must match those medians. Speedups measured over paired runs are used as stored, because they can differ from the ratio of the separate medians.
+- **Which engine was measured:**
+  - The A100, live-serving and multi-GPU inference and training rows, all AlienTrain-GPU rows, both diffusion rows and the A100 embedding row predate the Pure-Alien PTX port. Most of their GPU kernels were compiled from CUDA C++ with `nvcc`, and some were generated or handwritten PTX. New runs on the current kernels are pending.
+  - The H100 inference and embedding rows, RecSys, vision-language and Whisper rows ran on Pure-Alien PTX kernels. Some of them also call NVIDIA cuBLASLt for matrix multiplies.
+- **LLM inference:**
+  - A100 vs [PyTorch](../bench/ml/results/results_a100_infer.json) in its fastest mode per cell, with synthetic weights. Both sides use the same CUDA-event timing and three processes.
+  - A100 vs [JAX, ONNX Runtime, vLLM and `llama.cpp`](../bench/ml/results_a100_oss_frameworks.json), with synthetic weights.
+    - These four rivals' timings were carried forward from an earlier capture on the same host, while Alien was timed again.
+    - Alien is timed with CUDA events around repeated graph runs. vLLM and `llama.cpp` are timed by the wall clock with their engine overhead, which matters most in the smallest cells.
+  - H100: [the fastest PyTorch mode per cell](../bench/ml/results_h100_oss_frameworks.json), on a synthetic fixed-KV forward pass. The summary box also counts wins over native PyTorch CUDA Graphs. The pass reuses one layer's weights for every layer. A tie is within 2%, or a lead that not every paired run or PyTorch mode confirms.
+  - 4xA100 live HTTP with real checkpoints: [70B](../bench/ml/results_msl_4gpu_live_serving_oss.json) and [235B MoE](../bench/ml/results_msl_4gpu_235b_live_serving_oss.json).
+    - The A100s are connected by PCIe only, without NVLink. Cold start runs from launch to a healthy server, with warm compile caches for every engine.
+    - All engines load the same 4-bit checkpoint. Alien keeps a BF16 copy of some weights for prefill.
+    - At 32 clients SGLang has the lowest p99 inter-token latency. Alien has the lowest p99.9. Each is compared with the fastest rival at that percentile.
+  - CPU: [GGUF vs `llama.cpp`](../bench/ml/results/results_qdecode_llamacpp.json) with real weights.
+- **Multi-GPU vs PyTorch,** in offline runs rather than live serving:
+  - 2xH100: [70B TP2 and 8B FSDP2](../bench/ml/results_msl_2xh100_sm90a_oss.json). The isolated kernels in the same file ran on one H100 at matched precision.
+  - 4xB300: [70B/405B TP4, DP4/CP4 training and the full suite](../bench/ml/results_msl_4xgb300_blackwell_oss.json).
+    - The full suite has 14 four-GPU cells and 24 single-GPU cells. The single-GPU cells are 9 model runs and 15 isolated kernels.
+    - DP4 training uses all 32 layers of the 8B model. CP4 uses 16 layers at 32K and 64K context, and 8 at 128K.
+    - FP8 attention is left out because PyTorch has no FP8 timing for it. If PyTorch runs out of memory in a cell, the chart leaves that cell out and says how many there are.
+  - 8xA100: [70B TP8](../bench/ml/results_8gpu_70b_oss.json), [FSDP8](../bench/ml/results_8gpu_train_oss.json) and [ring attention](../bench/ml/results_msl_8gpu_cp_ring_oss.json).
+    - FSDP8 runs the full 1B and 3B models. Its 8B cells use 16 of 32 layers.
+    - The ring runs use a 16-layer model of about 1B parameters.
+    - The TP8 batch-32 cell compares Alien wall time with PyTorch GPU events.
+    - In the ring runs both engines recompute activations to save memory. Alien keeps the attention outputs, so it is faster but uses more.
+  - 4xA100: [70B TP4](../bench/ml/results_4gpu_70b_oss.json) and [70B GRPO/DPO](../bench/ml/results_msl_4gpu_70b_grpo_oss.json).
+  - Weights are synthetic, except that Alien's GRPO/DPO runs load a real Llama-3.3-70B base.
+- **Training** ([A100 BF16](../bench/ml/train/results.json), [H100 BF16](../bench/ml/train/results_h100.json), [H100 FP8](../bench/ml/train/results_h100_fp8.json)):
+  - All bars compare with chunked-loss `torch.compile`, which computes the same loss as Alien. Throughput uses the paired speedup.
+  - The 8B GRPO workload is not matched in precision: Alien computes its output logits in FP32, while PyTorch computes them in BF16 and then widens them to FP32.
+  - PyTorch's standard loss is often slightly faster but was run once. The first two notes under the bars use the faster loss per workload: the average for each suite, then the range over all 15 workloads. A workload whose standard-loss run failed is left out, and the note gives the number compared.
+  - Models start from random weights.
+  - Cold start runs from launch to the first step. The bars use an empty compile cache.
+  - VRAM divides PyTorch's reserved memory by Alien's driver-level footprint. The notes repeat this for the standard loss, which reserves less than Alien uses in some workloads, and for PyTorch's allocated memory.
+- **ML beyond LLMs,** against the fastest rival measured on each workload:
+  - Diffusion: the stronger of PyTorch eager and the faster `torch.compile` mode, which is `torch.compile` in every workload so far. Results are on [A100](../bench/ml/diffusion/results.json) with real checkpoints, and on [H100](../bench/ml/diffusion/results_h100.json) with synthetic ones. One A100 workload is unresolved: its 95% interval includes parity.
+  - Embeddings: `torch.compile` or vLLM on [A100](../bench/ml/embed/results.json) with real checkpoints, and `torch.compile` on [H100](../bench/ml/embed/results_h100.json).
+    - The H100 runs time a synthetic stack of transformer blocks with the models' layer counts and input lengths, not the full embedding pipeline. The SigLIP2 case uses head size 64 instead of 72.
+    - vLLM was not installed on the H100 host.
+  - RecSys: [PyTorch CUDA Graphs](../bench/ml/results_a100_recsys_fullstack_v2.json), which beat eager mode in every cell.
+  - Vision-language: the faster of PyTorch eager and `torch.compile` on [A100](../bench/ml/vlm/results.json) and [H100](../bench/ml/vlm/results_h100.json), in the matched [AlienVLM](ml-vlm.md) runs with synthetic weights. Its real-checkpoint serving results stay unranked because each engine ran in its own setup.
+  - Whisper-large-v3: `torch.compile` or CTranslate2 on [A100](../bench/ml/audio_gpu/certified_a100_sm80.json) and [H100](../bench/ml/audio_gpu/certified_h100_sm90a.json). These runs turn precomputed features into a fixed 64 tokens with seeded random weights. They are not a test on real speech.
+  - GBDT is in a note, not a bar: [its tree kernels](../bench/ml/results_a100_gbdt_oblivious.json) are a specialized case whose range would flatten the other bars.
+- **Active WIP (optimization in progress):** every result on these charts where Alien trails.
+  - H100 inference: the losses and ties against the fastest PyTorch mode, counted in the summary box.
+  - H100 isolated kernels: the attention, matrix multiply and normalization cells below 1.0x.
+  - B300 full suite: the cells below 1.0x, counted in the summary box.
+  - Live serving: p99 inter-token latency at 32 clients against SGLang.
+  - Ring attention: memory use against PyTorch.
+  - Training: 1B BF16 throughput, and memory where PyTorch reserves or allocates less than Alien uses.
+  - Where Alien already leads on average, the work is to close these cells and broaden the lead.
+- **Proof count:** the public GPU/ML, serving, FSM, training, VLM, diffusion and MoE theorems in the [verification inventory](verification-and-security.md#complete-lean-4-verification-inventory).
 
 ### 5.1 NVIDIA A100-80GB 60-Cell Llama-3 Inference Scorecard
 

@@ -1371,8 +1371,8 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
 - **`make crypto-extract`:** Regenerates checked-in extracted crypto Lean 4 bridge modules (`bench/verify/crypto/*Extracted.lean`) from their `lib/` `.aln` sources via `run_verify.aln --crypto-extract`, then checks the ChaCha20/GHASH bridge with `check-chacha-ghash-extraction.aln --check`.
 - **`make air-m*-selftest` / `air-m6-selfhost`:** Individual AIR milestone self-test gates (`air-m2-selftest`, `air-m3-selftest`, `air-m4b-selftest`, `air-m4b-jit-selftest`, `air-m5a-selftest`, `air-m5b-selftest`, `air-m6-selftest`, `air-m6-selfhost`).
 - **`make update-bench-docs`:**
-  - [`update-bench-docs.aln`](../tools/scripts/update-bench-docs.aln) checks 258 outputs in this checkout. Use `--check` to report drift without rewriting files.
-    - The main pass generates 12 combined charts and 120 responsive SVGs.
+  - [`update-bench-docs.aln`](../tools/scripts/update-bench-docs.aln) checks 266 outputs in this checkout. Use `--check` to report drift without rewriting files.
+    - The main pass generates 12 combined charts and 128 responsive SVGs.
     - It updates marked sections of [`README.md`](../README.md), [`docs/benchmarks.md`](benchmarks.md), [`docs/concurrency-guide.md`](concurrency-guide.md) and [`docs/ml.md`](ml.md).
     - The other generators cover 122 charts, including 88 GPU charts from [`gen-recsys-svgs.aln`](../tools/scripts/gen-recsys-svgs.aln).
   - See [the benchmark guide](benchmarks.md) for links to the input JSON files.

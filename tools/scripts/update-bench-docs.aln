@@ -15,10 +15,12 @@
 ;;;   - bench/ml/results/results_a100_multigpu.json
 ;;;   - bench/alien_os/results/{results,kvm_md_results,density_results}.json
 ;;;   - bench/crypto/results.json
+;;;   - the 26 bench/ml JSON files listed in bench_docs/ml_overview_svg.aln, and docs/verification-and-security.md
+;;;     for its public theorem count
 ;;;
-;;; Generates 132 self-contained publication-grade SVG charts (12 combined under
-;;; docs/assets/charts/bench-*.svg + 120 responsive Light/Dark per-panel SVGs under
-;;; docs/assets/bench/<domain>/, README.md-linked panels flat in docs/assets/bench/) and updates 4 Markdown files (136 managed outputs total):
+;;; Generates 140 self-contained publication-grade SVG charts (12 combined under
+;;; docs/assets/charts/bench-*.svg + 128 responsive Light/Dark per-panel SVGs under
+;;; docs/assets/bench/<domain>/, README.md-linked panels flat in docs/assets/bench/) and updates 4 Markdown files (144 managed outputs total):
 ;;;
 ;;; Updates delimited BENCH:* marker blocks in README.md, docs/benchmarks.md,
 ;;; docs/concurrency-guide.md, and docs/ML-GUIDE.md. Validates every generated SVG as
@@ -36,6 +38,7 @@
 (import bench_docs.resp_svg :as bresp)
 (import bench_docs.os_svg :as bos)
 (import bench_docs.extra_svg :as bextra)
+(import bench_docs.ml_overview_svg :as bover)
 (import bench_docs.xml :as bxml)
 (import bench_docs.md :as bmd)
 
@@ -478,7 +481,63 @@
         r
         (load-optional-inputs (cdr specs) (put acc (at sp 0) (cdr r)))))))
 
-;; Generates all 132 SVG charts (12 combined + 120 responsive Light/Dark) and all 15 Markdown marker blocks purely (caller guards with single-depth xa-try).
+;; Returns the public theorem count that inventory txt gives for bench/verify/<suite>/, looking only between that
+;; suite's "Directory / Files" line and the next suite's. Raises when there is none.
+(def- proof-count-of (txt suite)
+  (let* ((head "**Directory / Files:**")
+         (mark "**Public Theorems:** ")
+         (dir (string-find txt (cat head " [`bench/verify/" suite "/`]") 0))
+         (next (if (fx< dir 0) -1 (string-find txt head (fx+ dir 1))))
+         (sect (if (fx< dir 0) "" (sub txt dir (if (fx< next 0) (len txt) next))))
+         (hit (string-find sect mark 0))
+         (st (fx+ hit (len mark)))
+         (end (if (fx< hit 0) -1 (bytes-find-byte sect st 10)))
+         (n (if (fx< end 0) nil (s/parse-int-strict (s/replace-all (sub sect st end) "," "")))))
+    (if (or (null n) (< n 0))
+      (error (cat "no public theorem count for bench/verify/" suite "/ in docs/verification-and-security.md"))
+      n)))
+
+;; Adds the public theorem counts of suites to acc.
+(def- sum-proof-counts (txt suites acc)
+  (if (null suites) acc (sum-proof-counts txt (cdr suites) (fx+ acc (proof-count-of txt (car suites))))))
+
+;; Formats the public Lean 4 GPU/ML theorem count from the text of the inventory that sync-doc-links checks against
+;; the live proof files.
+(def- ml-proof-count (txt)
+  (s/fmt-commas (sum-proof-counts txt '("ml" "serve_scale" "fsm" "train" "vlm" "diffusion" "moe") 0)))
+
+;; True when root must have the Alien-ML overview: it holds the generator module or any committed overview chart.
+(def- ml-overview-required-p (root) (!fs-ro !try)
+  (any-file-exist-p root
+    (cons "tools/scripts/bench_docs/ml_overview_svg.aln"
+      (chart-pair-paths '("ml-overview-1" "ml-overview-2" "ml-overview-3" "ml-overview-4") nil))))
+
+;; Expands chart stems into their Light and Dark paths.
+(def- chart-pair-paths (stems acc)
+  (if (null stems) acc
+    (let ((p (cat "docs/assets/bench/" (car stems))))
+      (chart-pair-paths (cdr stems) (cons (cat p "-light.svg") (cons (cat p "-dark.svg") acc))))))
+
+;; Loads the Alien-ML overview sources as (ok . (docs . inventory-text)). Only a partial root that needs no overview
+;; may lack sources: it skips the charts with (ok . nil).
+(def- load-ml-overview (root specs docs quiet) (!io !fs-ro !try)
+  (if (null specs)
+    (cons 'ok (cons docs (sh/read-file-or (sh/path-join root "docs/verification-and-security.md") "")))
+    (let* ((rel (at (car specs) 1))
+           (p (sh/path-join root rel)))
+      (cond
+        ((try-file-p p)
+         (let ((r (load-json-object p "Alien-ML overview results")))
+           (if (eq (car r) 'ok)
+             (load-ml-overview root (cdr specs) (put docs (at (car specs) 0) (cdr r)) quiet)
+             r)))
+        ((ml-overview-required-p root)
+         (cons 'err (cat "ERROR: Alien-ML overview results not found or not a regular file: " p)))
+        (t
+         (if (not quiet) (print (cat "[SKIP] Alien-ML overview charts: missing " rel " under --root")) nil)
+         (cons 'ok nil))))))
+
+;; Generates all 140 SVG charts (12 combined + 128 responsive Light/Dark) and all 15 Markdown marker blocks purely (caller guards with single-depth xa-try).
 (def- generate-all-artifacts (assets-dir results opt-maps)
   (let* ((verif (get opt-maps "verif"))
          (conc (get opt-maps "conc"))
@@ -487,6 +546,7 @@
          (web (get opt-maps "web"))
          (dw (get opt-maps "dw"))
          (ml-a100 (get opt-maps "ml_a100"))
+         (overview (get opt-maps "ml_overview"))
          (charts-dir (sh/path-join assets-dir "charts"))
          (combined-svgs
            (list
@@ -518,7 +578,10 @@
            (bresp/equalize-svg-panels
              (append (bresp/build-responsive-svgs assets-dir results opt-maps)
                (append (bos/build-os-responsive-svgs assets-dir opt-maps)
-                       (bextra/build-extra-responsive-svgs assets-dir results opt-maps)))))
+                 (append (bextra/build-extra-responsive-svgs assets-dir results opt-maps)
+                   (if (null overview) nil
+                     (bover/build-ml-overview-svgs (sh/path-join assets-dir "bench") (car overview)
+                       (ml-proof-count (cdr overview)))))))))
          (svg-outputs (append combined-svgs resp-svgs))
          (blocks
            (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (map)
@@ -703,6 +766,16 @@
                  check-mode quiet)))
       (if (fx= rc 0) (sync-simple-charts root (cdr specs) check-mode quiet) rc))))
 
+;; Loads the optional JSON inputs plus the Alien-ML overview sources (key "ml_overview"), or returns the first error.
+(def- load-all-inputs (root opt-specs quiet) (!io !fs-ro !try)
+  (let ((opts-r (load-optional-inputs opt-specs (map))))
+    (if (not (eq (car opts-r) 'ok))
+      opts-r
+      (let ((ov-r (load-ml-overview root (bover/ml-overview-sources) (map) quiet)))
+        (if (not (eq (car ov-r) 'ok))
+          ov-r
+          (cons 'ok (put (cdr opts-r) "ml_overview" (cdr ov-r))))))))
+
 ;; Executes the full benchmark doc/chart generation, validation, and check/write workflow.
 (def- run-update (root results-path opt-specs check-mode quiet) (!io !fs !exec !try)
   (if (not (try-file-p results-path))
@@ -712,7 +785,7 @@
     (let ((res-r (load-json-object results-path "benchmark results")))
       (if (not (eq (car res-r) 'ok))
         (progn (print-err (cdr res-r)) 1)
-        (let ((opts-r (load-optional-inputs opt-specs (map))))
+        (let ((opts-r (load-all-inputs root opt-specs quiet)))
           (if (not (eq (car opts-r) 'ok))
             (progn (print-err (cdr opts-r)) 1)
             (let* ((results (cdr res-r))

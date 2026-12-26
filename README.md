@@ -50,7 +50,7 @@ Explore the Alien Stack at a glance: click any pillar icon or link below to jump
     <td valign="middle">
       <strong><a href="#2-machine-learning-alien-ml">2. Machine Learning (Alien-ML)</a></strong> (<a href="docs/ml.md">Guide</a> · <a href="docs/ml-serve.md">AlienServe</a> · <a href="docs/ml-embed.md">AlienEmbed</a> · <a href="docs/ml-fsm.md">AlienFSM</a> · <a href="docs/ml-vlm.md">AlienVLM</a> · <a href="docs/ml-diffusion.md">AlienDiffusion</a> · <a href="docs/designs/ml/alien-moe-design.md">AlienMoE</a> · <a href="docs/ml-recsys.md">RecSys</a> · <a href="https://alienlang.github.io/alien/playground/">Live Playground</a>)<br>
       • A unified ML stack with pure autodiff, direct PTX GPU kernels, and LLM serving.<br>
-      • Up to <strong>4.32x</strong> PyTorch on A100 Llama-3 (60 wins, 0 ties, 0 losses), <strong>1.54x</strong> 8xA100 70B TP8, <strong>4.52x-6.03x</strong> faster live 70B cold start vs vLLM/SGLang, <strong>1,167</strong> public Lean proofs.
+      • Up to <strong>4.32x</strong> PyTorch on A100 Llama-3 (60 wins, 0 ties, 0 losses), <strong>1.54x</strong> 8xA100 70B TP8, <strong>4.52x-6.03x</strong> faster live 70B cold start vs vLLM/SGLang, <strong>1,388</strong> public Lean proofs.
     </td>
   </tr>
   <tr>
@@ -518,7 +518,7 @@ export function debitSafe(balance: bigint, spend: bigint): bigint {
     - `Gemma-4-31B` NVFP4 ([results](bench/ml/results_msl_gemma4_31b_nvfp4_oss.json)): **1.69x** faster (`1.95x` less VRAM)
     - `GPT-OSS-120B` MXFP4 ([results](bench/ml/results_msl_gpt_oss_120b_mxfp4_oss.json)): **2.06x** faster
   - **Multi-GPU (2xH100, 4x/8xA100, 4xB300 Blackwell):**
-    - `2xH100` 70B TP2 ([results](bench/ml/results_msl_2xh100_sm90a_oss.json)): **1.15x-1.29x** faster
+    - `2xH100` 70B TP2 ([results](bench/ml/results_msl_2xh100_sm90a_oss.json)): **1.15x-1.29x** faster decode, **1.02x-1.07x** prefill
     - `4xB300` TP4 70B/405B ([results](bench/ml/results_msl_4xgb300_blackwell_oss.json)): **1.37x-2.04x** faster
     - `8xA100` 70B TP8 ([results](bench/ml/results_8gpu_70b_oss.json)): **1.54x** faster
     - `4xA100` live HTTP/SSE vs vLLM & SGLang ([70B](bench/ml/results_msl_4gpu_live_serving_oss.json) | [235B MoE](bench/ml/results_msl_4gpu_235b_live_serving_oss.json)): **1.14x-1.52x** throughput (**4x-6x** faster cold start)
@@ -532,8 +532,8 @@ export function debitSafe(balance: bigint, spend: bigint): bigint {
     - **1.4x-7.2x** QPS vs PyTorch (up to **43x** less HBM)
   - **[`AlienFSM`](docs/ml-fsm.md) ([`results`](bench/ml/fsm/results.json)):** Structured-output grammar engine (`0.15-0.22 us` mask fill matching/beating C++20, `xgrammar`, and `llguidance`)
   - **[`AlienVLM`](docs/ml-vlm.md) ([`results`](bench/ml/vlm/results.json)):** `Qwen2.5-VL-7B`/`SigLIP2` multimodal engine:
-    - **2.2x** faster TTFT than vLLM
-    - **4.6x** faster E2E than PyTorch
+    - A100 ([matched synthetic-weight runs](bench/ml/vlm/results.json)): **1.04x-1.30x** faster than the best PyTorch mode
+    - H100 ([same runs](bench/ml/vlm/results_h100.json)): **1.02x-1.49x** faster
   - **[`AlienDiffusion`](docs/ml-diffusion.md) ([`A100`](bench/ml/diffusion/results.json) | [`H100`](bench/ml/diffusion/results_h100.json)):** `DiT-XL/2` & `FLUX.1-lite-8B`:
     - **1.5x-3.7x** faster than PyTorch eager (`6/6` H100 wins vs `torch.compile`)
     - **8.7x** faster cold start
@@ -544,7 +544,7 @@ export function debitSafe(balance: bigint, spend: bigint): bigint {
     - **1.2x-1.6x** faster than portable NEON `whisper.cpp` (beats Apple AMX at `t=8`; trails AMX at `t=1/4` under 0-ULP no-FMA contract)
 - **GPU Training, RL, RecSys & Tabular ([RecSys Guide](docs/ml-recsys.md) | [88-Chart Scorecard](docs/benchmarks.md#54-nvidia-a100-recsys--16-bit-sequence-op-benchmarks)):**
   - **[`AlienTrain-GPU`](docs/designs/ml/alien-train-gpu-design.md) & Multi-GPU Training** (vs PyTorch `torch.compile` + `torchao`):
-    - H100 FP8 ([`H100 FP8`](bench/ml/train/results_h100_fp8.json) | [`H100`](bench/ml/train/results_h100.json) | [`A100`](bench/ml/train/results.json)): **1.09x-1.20x** faster (**18x-188x** faster cold start; historical pre-port CUDA C++ baseline, Pure-Alien PTX multi-arm refresh pending)
+    - H100 FP8 ([`H100 FP8`](bench/ml/train/results_h100_fp8.json) | [`H100`](bench/ml/train/results_h100.json) | [`A100`](bench/ml/train/results.json)): **1.09x-1.20x** faster (**18x-187x** faster cold start; historical pre-port CUDA C++ baseline, Pure-Alien PTX multi-arm refresh pending)
     - `4xB300` DP4/CP4: **1.003x-1.81x** faster (`3/4` separated + `128K` overlapping; `4/4` lower default VRAM)
     - `2xH100`/`8xA100` FSDP & Ring Attention ([`results`](bench/ml/results_8gpu_train_oss.json)): **1.1x-2.4x** faster
     - `4xA100` 70B GRPO/DPO/real-corpus ([`GRPO`](bench/ml/results_msl_4gpu_70b_grpo_oss.json) | [`convergence`](bench/ml/results_msl_real_weights_convergence_oss.json)): **1.4x-3.2x** faster
@@ -555,9 +555,9 @@ export function debitSafe(balance: bigint, spend: bigint): bigint {
       - Training: **3x-218x** faster across the tested GBDT variants
       - Inference: **12x-74x** faster for 100 trees
     - Multimodal Whisper/Qwen3-VL/Flux vs PyTorch ([multimodal](bench/ml/results_a100_multimodal_oss.json)): **1.1x-22x** faster
-    - Pure-Alien `.aln -> PTX` Whisper-large-v3 ASR ([`A100`](bench/ml/audio_gpu/certified_a100_sm80.json) | [`H100`](bench/ml/audio_gpu/certified_h100_sm90a.json)):
-      - vs Hugging Face eager: **1.06x-5.70x** faster (`2.35x-5.70x` on A100)
-      - vs CTranslate2: **1.48x-2.50x** faster
+    - Pure-Alien `.aln -> PTX` Whisper-large-v3 with seeded weights, features to 64 tokens ([`A100`](bench/ml/audio_gpu/certified_a100_sm80.json) | [`H100`](bench/ml/audio_gpu/certified_h100_sm90a.json)):
+      - vs the faster of `torch.compile` and CTranslate2: **1.32x-3.97x** faster
+      - vs CTranslate2: **2.23x-3.97x** faster
 - **CPU Inference & Training ([Detailed CPU Benchmarks](docs/benchmarks.md#alien-ml-vs-pytorch-2160cpu-cpu-training-fusion--graph-compilation)):**
   - GGUF `Q4_0`/`Q8_0` vs `llama.cpp`:
     - Decode: **1.1x-1.8x** faster (roughly half the RSS on `Q4_0`)
@@ -566,14 +566,18 @@ export function debitSafe(balance: bigint, spend: bigint): bigint {
   - CPU RecSys (`39/39`), MiniGPT training, GPT-2 decode, and GEMM vs PyTorch oneDNN/`torch.compile`: **1.2x-2.7x** faster
 - **Direct Pure-Alien GPU Backends & Formal Safety ([Design](docs/designs/ml/alien-p1b-pure-aln-design.md) · [Verification](docs/ml-internals.md#full-stack-verifiability-and-turnkey-proof-certificates)):**
   - Pure `nn`, higher-order `autograd`, Metal/Vulkan, and **1,400+** zero-spill direct `.aln -> PTX` kernels across `sm_80`/`sm_90a`/`sm_103` (`0` `.cu`/`.cuh` runtime files and `0` frozen PTX manifest headers in `ext/`/`lib/`, enforced by `make check-pure-aln-gpu`, zero `torch.compile` warmup; [`A100`](bench/ml/results_a100_pr1_ops.json) | [`H100 provisional`](bench/ml/results_h100_pr1_ops.json) | [`Hopper`](bench/ml/results_hopper_soc_dual_arch_oss.json)).
-  - **1,167** public Lean 4 GPU/ML/Serve/FSM/Train/VLM/Diffusion/MoE proofs (`0 sorry`, zero skipped proof steps inside Lean; [`bench/verify/`](bench/verify/)).
+  - **1,388** public Lean 4 GPU/ML/Serve/FSM/Train/VLM/Diffusion/MoE proofs (`0 sorry`, zero skipped proof steps inside Lean; [`bench/verify/`](bench/verify/)).
 
 <p align="center">
-  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/ml-a100-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/ml-a100-1-light.svg"><img src="docs/assets/bench/ml-a100-1-light.svg" alt="Alien-ML A100-80GB: Decode B=1 (ms/tok)" width="390"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/ml-a100-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/ml-a100-2-light.svg"><img src="docs/assets/bench/ml-a100-2-light.svg" alt="Alien-ML A100-80GB: Prefill S=512 (ms)" width="390"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/ml-a100-3-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/ml-a100-3-light.svg"><img src="docs/assets/bench/ml-a100-3-light.svg" alt="Alien-ML A100-80GB: Batched Decode B=8 (ms/step)" width="390"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/ml-a100-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/ml-a100-4-light.svg"><img src="docs/assets/bench/ml-a100-4-light.svg" alt="Alien-ML 4xA100: Multi-GPU TP and FSDP Training (ms)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/ml-overview-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/ml-overview-1-light.svg"><img src="docs/assets/bench/ml-overview-1-light.svg" alt="Alien-ML inference speedup vs JAX, ONNX Runtime, vLLM, SGLang, llama.cpp and PyTorch" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/ml-overview-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/ml-overview-2-light.svg"><img src="docs/assets/bench/ml-overview-2-light.svg" alt="Alien-ML multi-GPU inference, training and RL speedup vs PyTorch on H100, B300 and A100" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/ml-overview-3-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/ml-overview-3-light.svg"><img src="docs/assets/bench/ml-overview-3-light.svg" alt="Alien-ML training throughput, cold start and VRAM vs PyTorch torch.compile and torchao" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/ml-overview-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/ml-overview-4-light.svg"><img src="docs/assets/bench/ml-overview-4-light.svg" alt="Alien-ML diffusion, embedding, RecSys, vision-language and Whisper speedup vs the fastest rival" width="390"></picture>
 </p>
+
+**Active WIP (optimization in progress):** Every result where Alien trails is being worked on. Where Alien already leads on average, the goal is to close the trailing cells and broaden the lead. [What is trailing](docs/benchmarks.md#readme-overview-charts-sources-and-method)
+
+**Chart details:** Starred rows and the multi-GPU and training charts were measured on kernels that predate the Pure-Alien PTX port. [Sources and method](docs/benchmarks.md#readme-overview-charts-sources-and-method) | [A100 latency charts](docs/benchmarks.md#stack-charts-nvidia-a100-gpu-aliendb-alienweb--aliendw) | [Full ML scorecards](docs/benchmarks.md#5-alien-ml-benchmarks-vs-pytorch--quantized-inference)
 
 **Start here:** **[Alien-ML User Guide](docs/ml.md)** · **[AlienServe](docs/ml-serve.md)** · **[AlienEmbed](docs/ml-embed.md)** · **[AlienFSM](docs/ml-fsm.md)** · **[AlienVLM](docs/ml-vlm.md)** · **[AlienDiffusion](docs/ml-diffusion.md)** · **[Alien-ML RecSys Guide](docs/ml-recsys.md)**
 

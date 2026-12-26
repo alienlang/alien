@@ -112,7 +112,7 @@ Every pillar section in `README.md` follows the exact same order with **zero rep
 4. **Visual showcase immediately following the bullets:**
    - A uniform **2x2 Light/Dark SVG benchmark grid** (`<p align="center">` with 4 `width="390"` cards):
      - **§1 Language (`3x2` grid):** compile time (`lang-compile`), runtime (`lang-parse`), concurrency (`conc-2`), aggregated stdlib vs. competition (`lang-stdlib`), Lean 4 proof effort (`lang-verif-lean`), and static verification hazards (`lang-verif-hazards`).
-     - **§2 Alien-ML:** 4 whole-model GPU inference and multi-GPU training charts.
+     - **Section 2 Alien-ML:** 4 overview charts (`ml-overview-1` to `-4`): inference vs OSS frameworks, multi-GPU speedup, training, and ML beyond LLMs. Show geomeans with ranges, near ties and losses, synthetic weights and results from an older engine. Mark trailing results `WIP`, and use the shared card palette with the teal summary box. Name the rival, and use the fastest work-matched one measured. Keep single-suite latency charts in [`benchmarks.md`](benchmarks.md).
    - Or for interactive pillars (**§3 Mobile / AlienTouch**, **§4 Games / AlienGames**, **§8 Operating System / AlienOS Desktop**, **§9 Browser / AlienBrowser**, and any future interactive UI/Wasm project), a live-captured showcase GIF (`docs/assets/<project>-showcase.gif` or `docs/assets/touch-iteration-combined.gif`) rendered by a pure-Alien generator with `--check` (and a crisp horizontal divider between stacked multi-device captures).
    - Optional collapsible `<details>` breakdown sits directly under the visual grid.
 5. **`**Start here:**` + Code samples:**

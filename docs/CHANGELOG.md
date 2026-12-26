@@ -573,6 +573,13 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   in `rt_w1s_parse_lisp_core`, and NEON `f64-vec` / HAMT / freeze copies (gated strictly off `-Os` with `-Os` `.text`
   shrank below baseline and `hello_darwin_a64` Gate 1/2 PASS); verified by
   `tests/multi_target/aarch64/a64_rt_gc_hash_test.aln` across `-O0`/`-O1`/`-O2`/`-Os`/`GC64K`.
+- Replaced the four A100 latency charts in the README's [Alien-ML section](../README.md#2-machine-learning-alien-ml)
+  with four overview charts: inference vs open-source frameworks, multi-GPU speedup, training, and ML beyond LLMs.
+  Each bar is a geometric mean with its range, computed from checked-in JSON. Trailing results are marked WIP, and
+  near ties, synthetic weights and results that predate the Pure-Alien PTX port are labeled. The A100 charts stay in
+  [Benchmarks](benchmarks.md#readme-overview-charts-sources-and-method), which also lists every source and limit. Also
+  corrected the README's Whisper and AlienVLM ranges, split 2xH100 70B decode from prefill, and updated the public
+  GPU/ML theorem count from 1,167 to 1,388 to match the checked proof inventory.
 - Added AArch64 ELF short-relocation folding and split-chunk compaction across `src/be/a64/xa_be_a64_elf.aln`,
   `src/be/a64/xa_be_a64_p3.aln`, and `src/obj/xa_obj_elf.aln`: folds intra-slice `ADRP+ADD` to `ADR` and `ADRP+LDR` to
   literal `LDR` in `ET_REL` objects (rejecting self-overlapping and relocated-load spans), compacts `B.cond+8; B` /

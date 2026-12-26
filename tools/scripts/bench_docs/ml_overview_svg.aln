@@ -1,0 +1,993 @@
+;;; tools/scripts/bench_docs/ml_overview_svg.aln -- README Alien-ML overview charts for update-bench-docs
+;;; Builds 4 Light/Dark cards of geometric-mean speedups. Every number is computed from checked-in bench/ml
+;;; JSON. Missing keys, scorecards that disagree with their own cells, and text that would overflow all raise.
+;;; Wording that depends on a result (faster, slower, near tie, parity counts) is chosen from the data.
+
+(module bench_docs.ml_overview_svg
+  (export ml-overview-sources build-ml-overview-svgs)
+  (import str :as s)
+  (import vision.vision_core :as math)
+  (import bench_docs.common)
+  (import bench_docs.resp_svg :as bresp)
+
+  ;; ===========================================================================
+  ;; Source JSON Inventory & Fail-Closed Accessors
+  ;; ===========================================================================
+
+  ;; Lists every source document as #(key repo-relative-path).
+  (def ml-overview-sources ()
+    (list
+      (vec "oss-a100" "bench/ml/results_a100_oss_frameworks.json")
+      (vec "pytorch-a100" "bench/ml/results/results_a100_infer.json")
+      (vec "oss-h100" "bench/ml/results_h100_oss_frameworks.json")
+      (vec "serve-70b" "bench/ml/results_msl_4gpu_live_serving_oss.json")
+      (vec "serve-235b" "bench/ml/results_msl_4gpu_235b_live_serving_oss.json")
+      (vec "cpu-gguf" "bench/ml/results/results_qdecode_llamacpp.json")
+      (vec "h100x2" "bench/ml/results_msl_2xh100_sm90a_oss.json")
+      (vec "b300x4" "bench/ml/results_msl_4xgb300_blackwell_oss.json")
+      (vec "a100x8-infer" "bench/ml/results_8gpu_70b_oss.json")
+      (vec "a100x4-infer" "bench/ml/results_4gpu_70b_oss.json")
+      (vec "a100x8-train" "bench/ml/results_8gpu_train_oss.json")
+      (vec "a100x8-ring" "bench/ml/results_msl_8gpu_cp_ring_oss.json")
+      (vec "a100x4-rl" "bench/ml/results_msl_4gpu_70b_grpo_oss.json")
+      (vec "train-a100" "bench/ml/train/results.json")
+      (vec "train-h100" "bench/ml/train/results_h100.json")
+      (vec "train-fp8" "bench/ml/train/results_h100_fp8.json")
+      (vec "recsys-a100" "bench/ml/results_a100_recsys_fullstack_v2.json")
+      (vec "diff-a100" "bench/ml/diffusion/results.json")
+      (vec "diff-h100" "bench/ml/diffusion/results_h100.json")
+      (vec "embed-a100" "bench/ml/embed/results.json")
+      (vec "embed-h100" "bench/ml/embed/results_h100.json")
+      (vec "asr-a100" "bench/ml/audio_gpu/certified_a100_sm80.json")
+      (vec "asr-h100" "bench/ml/audio_gpu/certified_h100_sm90a.json")
+      (vec "gbdt-a100" "bench/ml/results_a100_gbdt_oblivious.json")
+      (vec "vlm-a100" "bench/ml/vlm/results.json")
+      (vec "vlm-h100" "bench/ml/vlm/results_h100.json")))
+
+  ;; Raises a chart-generation error, which update-bench-docs reports before writing any file.
+  (def- ov-fail (msg) (error (cat "ML overview charts: " msg)))
+
+  ;; Raises msg unless ok holds.
+  (def- ov-require (ok msg) (if ok t (ov-fail msg)))
+
+  ;; Reads the value at key path ks, raising on the first absent key.
+  (def- jreq (m ks)
+    (if (null ks)
+      m
+      (let ((v (jget-raw m (car ks))))
+        (if (null v) (ov-fail (cat "missing JSON key " (car ks))) (jreq v (cdr ks))))))
+
+  ;; Reads a strictly positive finite number at key path ks.
+  (def- jnum (m ks)
+    (let ((v (valid-pos-float (jreq m ks))))
+      (if (null v) (ov-fail (cat "not a positive number: " (string-join ks "."))) v)))
+
+  ;; Reads a non-negative integer at key path ks.
+  (def- jcount (m ks)
+    (let ((v (valid-nonneg-int (jreq m ks))))
+      (if (null v) (ov-fail (cat "not a count: " (string-join ks "."))) v)))
+
+  ;; Raises unless the count stored at key path ks equals n, the count found in the cells.
+  (def- check-count (m ks n)
+    (ov-require (fx= (jcount m ks) n) (cat "stored total disagrees with its cells: " (string-join ks "."))))
+
+  ;; Collects vector elements from index i down to 0 in front of acc.
+  (def- vec-items (v i acc)
+    (if (fx< i 0) acc (vec-items v (fx- i 1) (cons (at v i) acc))))
+
+  ;; Reads the JSON array at key path ks as a list.
+  (def- jlist (m ks)
+    (let ((v (jreq m ks)))
+      (if (vecp v) (vec-items v (fx- (len v) 1) nil) (ov-fail (cat "not an array: " (string-join ks "."))))))
+
+  ;; Reads the JSON array of rows at key ks, raising when two rows share the same values for the id-keys.
+  (def- jrows (m ks id-keys)
+    (let ((rows (jlist m (list ks))))
+      (check-unique (lmap (lambda (r) (string-join (lmap (lambda (k) (str (jreq r (list k)))) id-keys) "/")) rows) (map))
+      rows))
+
+  ;; Raises on the first id already in seen.
+  (def- check-unique (ids seen)
+    (cond
+      ((null ids) t)
+      ((has seen (car ids)) (ov-fail (cat "duplicate row " (car ids))))
+      (t (check-unique (cdr ids) (put seen (car ids) t)))))
+
+  ;; Returns the stored speedup r after checking that it is within tol of raw, the ratio of the medians stored beside it,
+  ;; plus the rounding of a value stored to 3 decimals. The other docs publish the same stored values.
+  (def- paired (what r raw tol)
+    (ov-require (f64< (f64-abs (f64- raw r)) (f64+ (f64* tol r) 0.0006)) (cat what ": stored speedup disagrees with its timings"))
+    r)
+
+  ;; Reads the JSON object at key path ks as (key . value) pairs.
+  (def- jpairs (m ks)
+    (let ((o (jreq m ks)))
+      (if (mapp o)
+        (lmap (lambda (k) (cons k (get o k))) (map-keys o))
+        (ov-fail (cat "not an object: " (string-join ks "."))))))
+
+  ;; Keeps the elements of xs that satisfy pred.
+  (def- keep-if (pred xs) (lfilter-map (lambda (x) (if (funcall pred x) x nil)) xs))
+
+  ;; Concatenates a list of lists.
+  (def- flatten (xss) (if (null xss) nil (append (car xss) (flatten (cdr xss)))))
+
+  ;; Returns the first of keys present in m, or nil.
+  (def- first-key (m keys)
+    (cond
+      ((null keys) nil)
+      ((null (jget-raw m (car keys))) (first-key m (cdr keys)))
+      (t (car keys))))
+
+  ;; ===========================================================================
+  ;; Ratio Statistics & Formatting
+  ;; ===========================================================================
+
+  ;; Adds every number in xs to acc.
+  (def- sum-f64 (xs acc) (if (null xs) acc (sum-f64 (cdr xs) (f64+ acc (car xs)))))
+
+  ;; Returns the geometric mean of ratios rs, computed in log space so long lists cannot overflow.
+  (def- geomean (rs)
+    (math/f64-exp (f64/ (sum-f64 (lmap (lambda (r) (math/f64-log r)) rs) 0.0) (f64 (length rs)))))
+
+  ;; Summarizes speedup ratios as #(count geomean min max).
+  (def- stats (rs)
+    (ov-require (not (null rs)) "no ratios for a row")
+    (vec (length rs) (geomean rs) (list-min-f64 rs) (list-max-f64 rs)))
+
+  ;; Formats a ratio, with a third decimal within 1.5% of parity so a near tie never prints as 1.00x.
+  (def- fmt-r (r)
+    (cond
+      ((f64< (f64-abs (f64- r 1.0)) 0.015) (cat (fmt-f64-dec r 3 nil) "x"))
+      ((f64< r 9.995) (cat (fmt2 r) "x"))
+      ((f64< r 99.95) (cat (fmt1 r) "x"))
+      (t (cat (fmt0 r) "x"))))
+
+  ;; Formats a min-max ratio range.
+  (def- fmt-span (lo hi) (cat (fmt-r lo) "-" (fmt-r hi)))
+
+  ;; Formats the range of a stats vector.
+  (def- fmt-range (st) (fmt-span (at st 2) (at st 3)))
+
+  ;; Formats a range, or the single value when all are equal.
+  (def- fmt-span-or-one (st) (if (f64= (at st 2) (at st 3)) (fmt-r (at st 2)) (fmt-range st)))
+
+  ;; Formats a range plus the direction it supports: every value faster, slower or within 2% of parity. Any value
+  ;; below 1.0x also marks it as work in progress.
+  (def- fmt-verdict (st)
+    (cat (fmt-span-or-one st)
+         (let ((wip (f64< (at st 2) 1.0)))
+           (cond
+             ((f64> (at st 2) 1.02) " (faster)")
+             ((f64< (at st 3) 0.98) " (slower, WIP)")
+             ((and (f64-ge (at st 2) 0.98) (f64-le (at st 3) 1.02)) (if wip " (near tie, WIP)" " (near tie)"))
+             (t (if wip " (WIP)" ""))))))
+
+  ;; Formats one ratio, marking it as work in progress when Alien trails.
+  (def- fmt-wip-r (r) (cat (fmt-r r) (if (f64< r 1.0) " (WIP)" "")))
+
+  ;; Formats a range, marking it as work in progress when Alien trails in any cell.
+  (def- fmt-wip-range (st) (cat (fmt-range st) (if (f64< (at st 2) 1.0) " (WIP)" "")))
+
+  ;; Formats a range where higher is worse for Alien, marking it as work in progress when any value is above 1.0x.
+  (def- fmt-more (st)
+    (cat (fmt-range st)
+         (cond ((f64> (at st 2) 1.0) " (more, WIP)") ((f64> (at st 3) 1.0) " (WIP)") (t " (less)"))))
+
+  ;; Returns the smallest of the paired speedups rs: the lead over the fastest rival measured.
+  (def- vs-fastest (rs) (list-min-f64 rs))
+
+  ;; Counts ratios strictly above parity.
+  (def- count-wins (rs) (length (keep-if (lambda (r) (f64> r 1.0)) rs)))
+
+  ;; Raises unless the win total stored at key path ks fits ratios rs. Collectors count wins after rounding, and differ
+  ;; on whether 1.0x itself is one, so ratios within slack of parity may count either way.
+  (def- check-wins (m ks rs slack)
+    (let ((n (jcount m ks)))
+      (ov-require
+        (and (fx>= n (length (keep-if (lambda (r) (f64> r (f64+ 1.0 slack))) rs)))
+             (fx<= n (length (keep-if (lambda (r) (f64-ge r (f64- 1.0 slack))) rs))))
+        (cat "stored total disagrees with its cells: " (string-join ks ".")))))
+
+  ;; Formats "wins/total" for ratios rs.
+  (def- fmt-wins (rs) (cat (str (count-wins rs)) "/" (str (length rs))))
+
+  ;; ===========================================================================
+  ;; Per-Suite Ratios (rival time / Alien time, or Alien rate / rival rate)
+  ;; ===========================================================================
+
+  ;; A100 forward passes: speedups over one framework across every cell it ran, checked against the scorecard. The
+  ;; collector calls a cell a tie within 3%.
+  (def- oss-a100-ratios (doc fw)
+    (let* ((cells (lfilter-map
+                    (lambda (c)
+                      (let ((f (jget-raw (jreq c '("frameworks")) fw)))
+                        (if (null f) nil
+                          (cons (f64/ (jnum f '("median_ms")) (jnum c '("alien" "median_ms"))) (jreq f '("winner"))))))
+                    (jrows doc "cells" '("model" "precision" "phase" "cell"))))
+           (total (lambda (key) (list "scorecard" "per_framework" fw key)))
+           (won (lambda (w) (length (keep-if (lambda (c) (equal (cdr c) w)) cells)))))
+      (ov-require
+        (null (keep-if
+                (lambda (c)
+                  (let ((r (car c)) (w (cdr c)))
+                    (not (cond ((equal w "alien") (f64> r 1.029)) ((equal w "framework") (f64< r 0.972))
+                               ((equal w "tie") (and (f64> r 0.97) (f64< r 1.031))) (t nil)))))
+                cells))
+        (cat "an A100 " fw " winner disagrees with its timings"))
+      (check-count doc (funcall total "cells") (length cells))
+      (check-count doc (funcall total "alien_wins") (funcall won "alien"))
+      (check-count doc (funcall total "ties") (funcall won "tie"))
+      (check-count doc (funcall total "framework_wins") (funcall won "framework"))
+      (lmap (lambda (c) (car c)) cells)))
+
+  ;; A100 forward passes: speedups over the fastest PyTorch mode per model, precision, phase and cell.
+  (def- pytorch-a100-ratios (doc)
+    (let* ((cells (flatten (lmap (lambda (m) (flatten (lmap (lambda (dt) (pytorch-a100-cells (cdr dt))) (jpairs (cdr m) nil))))
+                             (jpairs doc '("head_to_head")))))
+           (n (lambda (k) (jcount doc (list "all_win_summary" k))))
+           (wins (fx+ (funcall n "decode_aln") (funcall n "prefill_aln"))))
+      (ov-require (and (fx= (length cells)
+                            (fx+ wins (fx+ (fx+ (funcall n "decode_pt") (funcall n "prefill_pt"))
+                                           (fx+ (funcall n "decode_tie") (funcall n "prefill_tie")))))
+                       (fx= wins (length (keep-if (lambda (c) (equal (cdr c) "aln")) cells))))
+        "A100 PyTorch summary disagrees with its cells")
+      (lmap (lambda (c) (car c)) cells)))
+
+  ;; Reads one precision of the A100 PyTorch suite as (speedup . winner) pairs.
+  (def- pytorch-a100-cells (prec)
+    (flatten
+      (lmap
+        (lambda (spec)
+          (lmap
+            (lambda (kv)
+              (let* ((al (jnum (cdr kv) (list (at spec 2))))
+                     (best (jnum (cdr kv) (list (at spec 1))))
+                     (graph (f64-min (jnum (cdr kv) '("pt_cg_ms")) (jnum (cdr kv) '("pt_compile_cg_ms"))))
+                     (r (paired "A100 PyTorch" (jnum (cdr kv) '("aln_vs_pt_best_speedup")) (f64/ best al) 0.002)))
+                (ov-require (f64= best graph) "an A100 PyTorch cell does not use its faster graph mode")
+                (cons (vs-fastest (list r (f64/ (jnum (cdr kv) '("pt_eager_ms")) al))) (jreq (cdr kv) '("winner")))))
+            (jpairs prec (list (at spec 0)))))
+        (list (vec "prefill" "pt_best_gpu_mean_ms" "aln_gpu_mean_ms")
+              (vec "decode" "pt_best_step_ms" "aln_step_ms")))))
+
+  ;; Tests class cls against a paired median speedup r and slowest pair m under the collector's rule. Stored values
+  ;; are rounded to 3 decimals, so each threshold allows half a unit in the last place.
+  (def- h100-class-ok-p (cls r m)
+    (cond
+      ((equal cls "win") (and (f64-ge r 1.0195) (f64-ge m 0.9995)))
+      ((equal cls "inconclusive_fast") (and (f64-ge r 1.0195) (f64-le m 1.0005)))
+      ((equal cls "tie") (and (f64-ge r 0.9795) (f64-le r 1.0205)))
+      ((equal cls "loss") (f64-le r 0.9805))
+      (t nil)))
+
+  ;; H100 forward passes: tests that one PyTorch arm's class follows from its speedups. Its own Alien timing is not stored.
+  (def- h100-arm-ok-p (arm)
+    (let ((r (jnum arm '("alien_speedup"))) (m (jnum arm '("min_pair_speedup"))))
+      (and (f64-le m r) (h100-class-ok-p (jreq arm '("classification")) r m))))
+
+  ;; Lists the PyTorch arms the collector requires for a precision and phase, in sorted order.
+  (def- h100-required-arms (prec phase)
+    (cond
+      ((equal prec "bf16") '("pytorch_compile_cg" "pytorch_native_cg"))
+      ((equal prec "w8a16") '("pytorch_dequant_mm_cg" "pytorch_gptfast_postscale_cg" "pytorch_native_cg"))
+      ((equal phase "prefill") '("pytorch_dequant_mm_cg" "pytorch_native_cg"))
+      (t '("pytorch_dequant_mm_cg" "pytorch_int4pack_compile_cg" "pytorch_native_cg"))))
+
+  ;; Raises unless cell c is on the collector's model, precision and cell grid with exactly its required arms.
+  ;; With 45 distinct cells, this makes the grid complete.
+  (def- h100-check-grid (c)
+    (let* ((arms (jreq c '("frameworks")))
+           (want (h100-required-arms (jreq c '("precision")) (jreq c '("phase")))))
+      (ov-require
+        (and (member (jreq c '("model")) '("llama3_1b" "llama3_3b" "llama3_8b"))
+             (member (jreq c '("precision")) '("bf16" "w8a16" "w4a16"))
+             (equal (jreq c '("phase"))
+                    (cond
+                      ((member (jreq c '("cell")) '("s128" "s512")) "prefill")
+                      ((member (jreq c '("cell")) '("b1" "b8" "b32")) "decode")
+                      (t nil)))
+             (fx= (len arms) (length want))
+             (null (keep-if (lambda (k) (not (has arms k))) want)))
+        "an H100 cell is not on the benchmark grid or lacks a required PyTorch arm")))
+
+  ;; Raises unless cell c names its fastest arm and repeats that arm's speedups and class. A win over the fastest arm
+  ;; is only conclusive when every other arm is beaten too.
+  (def- h100-check-cell (c)
+    (let* ((arms (lmap (lambda (kv) (cdr kv)) (jpairs c '("frameworks"))))
+           (best (jreq c (list "frameworks" (jreq c '("strongest_baseline")))))
+           (best-cls (jreq best '("classification")))
+           (wins (keep-if (lambda (a) (equal (jreq a '("classification")) "win")) arms)))
+      (ov-require
+        (and (null (keep-if (lambda (a) (not (h100-arm-ok-p a))) arms))
+             (f64= (jnum best '("median_ms")) (list-min-f64 (lmap (lambda (a) (jnum a '("median_ms"))) arms)))
+             (f64= (jnum c '("speedup_vs_strongest")) (jnum best '("alien_speedup")))
+             (f64= (jnum c '("min_pair_speedup_vs_strongest")) (jnum best '("min_pair_speedup")))
+             (equal (jreq c '("classification_vs_strongest"))
+                    (if (and (equal best-cls "win") (fx< (length wins) (length arms))) "inconclusive_fast" best-cls)))
+        "an H100 cell disagrees with its PyTorch arms")))
+
+  ;; H100 forward passes: classifies cell c over all of its PyTorch modes: any loss is a loss, and only a win over
+  ;; every mode is a win.
+  (def- h100-overall-class (c)
+    (let ((classes (lmap (lambda (kv) (jreq (cdr kv) '("classification"))) (jpairs c '("frameworks")))))
+      (cond
+        ((member "loss" classes) "loss")
+        ((null (keep-if (lambda (x) (not (equal x "win"))) classes)) "win")
+        (t "tie"))))
+
+  ;; H100 forward passes: the smallest paired speedup over any PyTorch mode, after checking every cell.
+  (def- oss-h100-ratios (doc)
+    (lmap (lambda (c) (h100-check-grid c) (h100-check-cell c)
+        (vs-fastest (lmap (lambda (kv) (jnum (cdr kv) '("alien_speedup"))) (jpairs c '("frameworks")))))
+      (jrows doc "cells" '("model" "precision" "cell"))))
+
+  ;; Counts classes as #(win tie loss). The H100 collector counts an inconclusive lead as a tie.
+  (def- class-counts (classes)
+    (let ((n (lambda (cls) (length (keep-if (lambda (x) (equal x cls)) classes)))))
+      (vec (funcall n "win") (fx+ (funcall n "tie") (funcall n "inconclusive_fast")) (funcall n "loss"))))
+
+  ;; Counts the classes found by get-cls over the H100 entries in rows, checking them against the totals under key.
+  (def- h100-tally (doc rows key get-cls)
+    (let ((tally (class-counts (lmap get-cls (jlist doc (list rows))))))
+      (check-count doc (list key "win") (at tally 0))
+      (check-count doc (list key "tie") (at tally 1))
+      (check-count doc (list key "loss") (at tally 2))
+      tally))
+
+  ;; Live HTTP serving: ratios of metric between Alien and rival over both models and all workloads.
+  (def- serve-ratios (docs rival metric rate-p)
+    (if (null docs)
+      nil
+      (append
+        (lmap
+          (lambda (kv)
+            (let ((al (jnum (cdr kv) (list "alien_ml" metric)))
+                  (rv (jnum (cdr kv) (list rival metric))))
+              (if rate-p (f64/ al rv) (f64/ rv al))))
+          (jpairs (car docs) '("results")))
+        (serve-ratios (cdr docs) rival metric rate-p))))
+
+  ;; Live HTTP serving: the rival with the lowest inter-token latency (key) in one saturated workload.
+  (def- serve-tail-rival (d key)
+    (let ((ms (lambda (rival) (jnum d (list "results" "http_c32_saturated" rival key)))))
+      (if (f64< (funcall ms "sglang") (funcall ms "vllm")) "sglang" "vllm")))
+
+  ;; Live HTTP serving: formats latency key at 32 clients against the fastest rival, named when both models agree.
+  ;; A clear lead needs no verdict beside its range.
+  (def- serve-tail-note (docs key)
+    (let ((rivals (lmap (lambda (d) (serve-tail-rival d key)) docs))
+          (rs (lmap
+                (lambda (d)
+                  (f64/ (jnum d (list "results" "http_c32_saturated" (serve-tail-rival d key) key))
+                        (jnum d (list "results" "http_c32_saturated" "alien_ml" key))))
+                docs)))
+      (cat (cond
+             ((not (equal (car rivals) (cadr rivals))) "fastest")
+             ((equal (car rivals) "sglang") "SGLang")
+             (t "vLLM"))
+           ": " (if (f64> (list-min-f64 rs) 1.02) (fmt-range (stats rs)) (fmt-verdict (stats rs))))))
+
+  ;; Live HTTP serving: process launch to first healthy response, rival over Alien.
+  (def- serve-cold-ratios (docs rival)
+    (lmap
+      (lambda (d)
+        (f64/ (jnum d (list "cold_start_and_memory" rival "cold_start_s"))
+              (jnum d '("cold_start_and_memory" "alien_ml" "cold_start_s"))))
+      docs))
+
+  ;; CPU GGUF inference: tokens/s ratios for key.
+  (def- cpu-ratios (doc key)
+    (lmap (lambda (c) (f64/ (jnum c (list "alien" key)) (jnum c (list "llamacpp" key))))
+      (jrows doc "cells" '("model" "threads"))))
+
+  ;; Suites with alien_ml and pytorch objects per cell: latency ratios for cells whose name satisfies pred.
+  (def- pair-ratios (doc pred)
+    (lmap
+      (lambda (kv)
+        (let* ((al (jreq (cdr kv) '("alien_ml")))
+               (k (first-key al '("ms_per_step" "ttft_ms" "total_step_ms" "reported"))))
+          (ov-require (not (null k)) (cat "no latency in " (car kv)))
+          (f64/ (jnum (cdr kv) (list "pytorch" k)) (jnum al (list k)))))
+      (keep-if (lambda (kv) (funcall pred (car kv))) (jpairs doc '("results")))))
+
+  ;; Reads every cell of a pair suite whose summary stores its win and cell totals under wins and total.
+  (def- summed-ratios (doc wins total)
+    (let ((rs (pair-ratios doc (lambda (_name) t))))
+      (check-wins doc (list "summary" wins) rs 0.0051)
+      (check-count doc (list "summary" total) (length rs))
+      rs))
+
+  ;; 8x A100 ring attention: Alien's peak memory over PyTorch's, which recomputes activations to save memory.
+  (def- ring-vram-ratios (doc)
+    (lmap
+      (lambda (kv)
+        (f64/ (jnum (cdr kv) '("alien_ml" "vram_peak_gib")) (jnum (cdr kv) '("pytorch" "vram_peak_gib"))))
+      (jpairs doc '("results"))))
+
+  ;; 2x H100 suites: latency ratios for the cells that have a PyTorch arm.
+  (def- h100x2-ratios (doc suite)
+    (lfilter-map
+      (lambda (kv)
+        (let ((k (first-key (cdr kv) '("pytorch_ms_per_step" "pytorch_ttft_ms"))))
+          (if (null k)
+            nil
+            (f64/ (jnum (cdr kv) (list k)) (jnum (cdr kv) (list (s/replace-all k "pytorch_" "alien_")))))))
+      (jpairs doc (list suite))))
+
+  ;; Isolated kernels from the 2x H100 capture, run on one of the GPUs: matched-precision ratios of the timings.
+  (def- h100-kernel-ratios (doc)
+    (flatten
+      (lmap
+        (lambda (grp)
+          (flatten
+            (lmap
+              (lambda (kv)
+                (lfilter-map
+                  (lambda (pair)
+                    (if (or (null (jget-raw (cdr kv) (car pair))) (null (jget-raw (cdr kv) (cdr pair))))
+                      nil
+                      (f64/ (jnum (cdr kv) (list (cdr pair))) (jnum (cdr kv) (list (car pair))))))
+                  '(("alien_ms" . "pytorch_ms") ("alien_bf16_ms" . "pytorch_bf16_ms")
+                    ("alien_bf16_ms" . "pytorch_sdpa_bf16_ms") ("alien_fp8_ms" . "pytorch_fp8_ms"))))
+              (jpairs (cdr grp) nil))))
+        (jpairs doc '("suite1_sm90a_kernels")))))
+
+  ;; Layer counts of the 8B-shaped training cells that use fewer than the model's 32 layers.
+  (def- reduced-8b-layers (b300 fsdp8)
+    (keep-if (lambda (n) (f64< n 32.0))
+      (append
+        (lfilter-map
+          (lambda (kv) (if (s/ends-with (car kv) "_train") (jnum (cdr kv) '("alien_ml" "layers")) nil))
+          (jpairs b300 '("results")))
+        (lfilter-map
+          (lambda (kv) (if (f64= (jnum (cdr kv) '("config" "d")) 4096.0) (jnum (cdr kv) '("config" "nl")) nil))
+          (jpairs fsdp8 '("results"))))))
+
+  ;; 4x B300: names of the cells for which the collector recorded that PyTorch could not run (out of memory).
+  (def- b300-unavailable (doc)
+    (lfilter-map (lambda (kv) (if (null (jget-raw (jreq (cdr kv) '("pytorch")) "unavailable")) nil (car kv)))
+      (jpairs doc '("results"))))
+
+  ;; 4x B300: every scored cell. The scorecard omits cells that PyTorch could not run, and the FP8 attention cell, which
+  ;; has no FP8 PyTorch rival. The suite has 39 cells in all.
+  (def- b300-scored-ratios (doc)
+    (let* ((unscored (cons "flash_attn_fp8_s8192" (b300-unavailable doc)))
+           (rs (pair-ratios doc (lambda (k) (not (member k unscored)))))
+           (g (at (stats rs) 1)))
+      (check-count doc '("summary" "cells_total") (length (expect "4x B300 suite" 39 (jpairs doc '("results")))))
+      (ov-require (and (fx= (length rs) (jcount doc '("summary" "cells_scored")))
+                       (f64< (f64-abs (f64- g (jnum doc '("summary" "geomean_speedup")))) 0.001))
+        "B300 scorecard disagrees with its cells")
+      (check-wins doc '("summary" "alien_wins") rs 0.0)
+      rs))
+
+  ;; Training suites: applies fn to each workload object.
+  (def- train-map (doc fn) (lmap (lambda (kv) (funcall fn (cdr kv))) (jpairs doc '("workloads"))))
+
+  ;; Training: paired-block step-time speedups over chunked-loss torch.compile.
+  (def- train-speed (doc) (train-map doc train-paired))
+
+  ;; Training: one workload's paired speedup, checked against its block interval (stored to 3 decimals).
+  (def- train-paired (w)
+    (let ((r (jnum w '("speedup_vs_pt_chunked"))) (ci (jlist w '("speedup_block_ci95"))))
+      (ov-require (and (f64-ge r (f64- (car ci) 0.0006)) (f64-le r (f64+ (cadr ci) 0.0006)))
+        "a training speedup is outside its interval")
+      r))
+
+  ;; Training: applies fn to each workload whose standard-loss PyTorch run finished. The collector makes one such run per
+  ;; workload and stores an error instead when it fails.
+  (def- train-std-map (doc fn)
+    (lfilter-map
+      (lambda (kv)
+        (if (null (jget-raw (jreq (cdr kv) '("pytorch_standard_ce_compiled")) "error")) (funcall fn (cdr kv)) nil))
+      (jpairs doc '("workloads"))))
+
+  ;; Training: speedups over the faster PyTorch loss variant, where both variants ran.
+  (def- train-fastest (doc)
+    (train-std-map doc
+      (lambda (w)
+        (f64-min (train-paired w)
+          (f64/ (jnum w '("pytorch_standard_ce_compiled" "step_ms")) (jnum w '("alien" "step_ms" "median")))))))
+
+  ;; Training: PyTorch's reserved memory with the standard loss over Alien's footprint, where that variant ran.
+  (def- train-std-vram (doc)
+    (train-std-map doc
+      (lambda (w) (f64/ (jnum w '("pytorch_standard_ce_compiled" "reserved_gib")) (jnum w '("alien" "driver_delta_gib"))))))
+
+  ;; Training: launch-to-first-step ratios from an empty (clean) or populated (warm) compile cache.
+  (def- train-cold (doc rival-path)
+    (train-map doc
+      (lambda (w)
+        (f64/ (jnum w (cons "pytorch_chunked_compiled" rival-path)) (jnum w '("alien" "cold_start_s" "median"))))))
+
+  ;; Training: memory of PyTorch loss variant arm under key over Alien's whole driver-level footprint.
+  (def- train-vram (doc arm key)
+    (train-map doc
+      (lambda (w) (f64/ (jnum w (list arm key)) (jnum w '("alien" "driver_delta_gib"))))))
+
+  ;; Diffusion: one PyTorch mode of workload w as #(ratio interval won), where won-p reads the collector's flag. The
+  ;; ratio must lie inside the 95% interval stored beside it, give or take the rounding of the stored medians, and never
+  ;; on the other side of parity from the whole interval. Medians that round to the same value are allowed.
+  (def- diffusion-arm (w rival-key alien-key ci-key won-p)
+    (let ((r (f64/ (jnum w (list rival-key)) (jnum w (list alien-key)))) (ci (jlist w (list ci-key))))
+      (ov-require (and (f64-le (car ci) (cadr ci)) (f64-ge r (f64- (car ci) 0.001)) (f64-le r (f64+ (cadr ci) 0.001))
+                       (or (f64-le r 1.0) (f64-ge (cadr ci) 1.0)) (or (f64-ge r 1.0) (f64-le (car ci) 1.0)))
+        (cat "the speedup of " (jreq w '("id")) " is outside its interval"))
+      (vec r ci (funcall won-p w))))
+
+  ;; Diffusion: the stronger rival of workload w: the faster torch.compile mode, or PyTorch eager if it leaves Alien a
+  ;; smaller lead over its own paired runs.
+  (def- diffusion-rival (w)
+    (let ((compiled (diffusion-arm w "pytorch_compile_ms" "alien_ms" "speedup_vs_compile_conditional_ci95"
+                      diffusion-win-p))
+          (eager (diffusion-arm w "pytorch_eager_ms"
+                   (or (first-key w '("alien_eager_ms" "alien_vs_eager_ms")) "alien_eager_ms")
+                   "speedup_vs_eager_conditional_ci95" (lambda (x) (eq (jget-bool-tri x "observed_faster_eager") 'true)))))
+      (if (f64< (at eager 0) (at compiled 0)) eager compiled)))
+
+  ;; Diffusion: one workload's checked latency ratio over its stronger rival.
+  (def- diffusion-ratio (w) (at (diffusion-rival w) 0))
+
+  ;; Diffusion: tests for the collector's winning verdict. Raises when its both-blocks flag is missing or says
+  ;; otherwise, or when Alien was slower in either run block. Blocks that round to the same time are allowed.
+  (def- diffusion-win-p (w)
+    (let ((win (equal (jreq w '("verdict_compile")) "observed_faster_both_blocks"))
+          (flag (jget-bool-tri w "observed_faster_compile_both_blocks"))
+          (al (jlist w '("alien_block_medians_ms")))
+          (pt (jlist w '("pytorch_compile_block_medians_ms"))))
+      (ov-require
+        (and (eq flag (if win 'true 'false)) (fx= (length al) 2) (fx= (length pt) 2)
+             (or (not win) (and (f64-le (car al) (car pt)) (f64-le (cadr al) (cadr pt)))))
+        (cat "the verdict of " (jreq w '("id")) " disagrees with its run blocks"))
+      win))
+
+  ;; Diffusion: every workload's checked latency ratio.
+  (def- diffusion-ratios (doc) (lmap diffusion-ratio (jrows doc "workloads" '("id"))))
+
+  ;; Diffusion: classifies one workload from the interval of its stronger rival. A lead also needs the collector's
+  ;; winning flag; any doubt leaves the workload "unresolved", so the chart keeps its caveat.
+  (def- diffusion-class (w)
+    (let* ((arm (diffusion-rival w)) (ci (at arm 1)))
+      (cond
+        ((f64< (cadr ci) 1.0) "slower")
+        ((and (at arm 2) (f64> (car ci) 1.0)) "faster")
+        (t "unresolved"))))
+
+  ;; Diffusion: ratios of the workloads in class cls.
+  (def- diffusion-class-ratios (doc cls)
+    (lfilter-map (lambda (w) (if (equal (diffusion-class w) cls) (diffusion-ratio w) nil))
+      (jlist doc '("workloads"))))
+
+  ;; Diffusion: one note for each class that Alien does not win, or nil.
+  (def- diffusion-notes (gpu doc)
+    (lmap
+      (lambda (cls)
+        (let ((rs (diffusion-class-ratios doc cls)))
+          (cond
+            ((null rs) nil)
+            ((equal cls "slower") (cat gpu " diffusion slower: " (fmt-span-or-one (stats rs)) " (WIP)"))
+            ((f64> (list-min-f64 rs) 1.02)
+             (cat gpu " diffusion unresolved: " (fmt-span-or-one (stats rs)) ", no clear win"))
+            (t (cat gpu " diffusion unresolved: " (fmt-verdict (stats rs)))))))
+      '("slower" "unresolved")))
+
+  ;; Vision-language: paired speedups over the faster of PyTorch eager and torch.compile. Certified matched runs
+  ;; only, without the Alien-only FP8 ablation.
+  (def- vlm-ratios (run)
+    (ov-require (eq (jget-bool-tri run "certified") 'true) "a vision-language run is not certified")
+    (lfilter-map
+      (lambda (kv)
+        (if (s/starts-with (car kv) "_")
+          nil
+          (f64-min (vlm-paired (jreq (cdr kv) '("vs_pt_eager"))) (vlm-paired (jreq (cdr kv) '("vs_pt_compile"))))))
+      (jpairs run '("workloads"))))
+
+  ;; Vision-language: one rival arm's paired speedup.
+  (def- vlm-paired (arm)
+    (jnum arm '("geomean_speedup")))
+
+  ;; Tree and RecSys rows: latency ratios over the faster of PyTorch eager and CUDA Graphs.
+  (def- tabular-ratios (doc)
+    (lmap
+      (lambda (r) (f64/ (f64-min (jnum r '("pt_eager_us")) (jnum r '("pt_cudagraph_us"))) (jnum r '("alien_us"))))
+      (jrows doc "rows" '("cell"))))
+
+  ;; A100 embeddings: throughput over the fastest rival arm of each offline workload.
+  (def- embed-a100-ratios (doc)
+    (lmap
+      (lambda (w)
+        (let* ((rate (lambda (arm)
+                       (jnum arm (list (first-key arm '("qps" "img_per_sec" "items_per_sec" "none"))))))
+               (rivals (keep-if (lambda (kv) (and (mapp (cdr kv)) (not (equal (car kv) "alien_embed"))))
+                         (jpairs w nil))))
+          (ov-require (not (null rivals)) "an embedding workload has no rival")
+          (f64/ (funcall rate (jreq w '("alien_embed")))
+                (list-max-f64 (lmap (lambda (kv) (funcall rate (cdr kv))) rivals)))))
+      (jrows doc "offline_workloads" '("workload"))))
+
+  ;; H100 embeddings: each PyTorch mode as #(summary-key speedup-path rival-ms-path alien-ms-path class-path).
+  (def- embed-h100-arms ()
+    '(#("summary_vs_padded_cg" ("speedup_vs_pytorch_padded_cg") ("pytorch_hf_padded_cg" "ms") ("alien_embed" "ms")
+        ("classification_vs_padded"))
+      #("summary_vs_sorted_cg" ("speedup_vs_pytorch_sorted_cg") ("pytorch_sorted_cg" "ms") ("alien_paired_sorted_ms")
+        ("classification_vs_sorted"))
+      #("summary_vs_sorted_compile_cg" ("pytorch_sorted_compile_cg" "speedup_x") ("pytorch_sorted_compile_cg" "ms")
+        ("pytorch_sorted_compile_cg" "alien_paired_ms") ("pytorch_sorted_compile_cg" "classification"))))
+
+  ;; H100 embeddings: paired speedups over the fastest PyTorch mode per workload, after checking each mode's class
+  ;; (ties are within 2%) and stored totals.
+  (def- embed-h100-ratios (doc)
+    (lmap (lambda (a) (h100-tally doc "offline_workloads" (at a 0) (lambda (w) (jreq w (at a 4))))) (embed-h100-arms))
+    (lmap
+      (lambda (w)
+        (vs-fastest
+          (lmap
+            (lambda (a)
+              (let ((r (paired "an H100 embedding workload" (jnum w (at a 1))
+                         (f64/ (jnum w (at a 2)) (jnum w (at a 3))) 0.002)))
+                (ov-require (h100-class-ok-p (jreq w (at a 4)) r r) "an H100 embedding class disagrees with its speedup")
+                r))
+            (embed-h100-arms))))
+      (jrows doc "offline_workloads" '("workload"))))
+
+  ;; Whisper: each workload's paired ratio against rival arm sfx.
+  (def- asr-ratio (doc wl sfx)
+    (let ((w (jreq doc (list "workloads" (cat wl "_vs_" sfx)))))
+      (jnum w '("ratio_med"))))
+
+  ;; Whisper: the fixed-length workloads of both scorecards.
+  (def- asr-workloads ()
+    '("W1_B1_beam1_64tok" "W2_B1_beam5_64tok" "W3_B8_beam1_64tok" "W4_B32_beam1_64tok"))
+
+  ;; Whisper: paired speedups over CTranslate2.
+  (def- asr-ct2-ratios (doc) (lmap (lambda (wl) (asr-ratio doc wl "CT2")) (asr-workloads)))
+
+  ;; Whisper: paired speedups over the fastest of torch.compile, CTranslate2 and PyTorch eager per workload.
+  (def- asr-fastest-ratios (doc)
+    (lmap
+      (lambda (wl) (vs-fastest (lmap (lambda (sfx) (asr-ratio doc wl sfx)) '("torch_compile" "CT2" "HF_eager"))))
+      (asr-workloads)))
+
+  ;; ===========================================================================
+  ;; Card Model: #(caption rows scale) Sections, Notes & Badge
+  ;; ===========================================================================
+
+  ;; Returns ratios rs after checking that they cover exactly n cells. The counts are pinned here because most sources
+  ;; store no total of their own, so a dropped measurement would otherwise just move the average.
+  (def- expect (what n rs)
+    (ov-require (fx= (length rs) n) (cat what ": expected " (str n) " cells, found " (str (length rs))))
+    rs)
+
+  ;; Builds a chart row #(label stats) from exactly n ratios, appending the cell count to the label.
+  (def- row (label n rs)
+    (vec (cat label " (" (str n) ")") (stats (expect label n rs))))
+
+  ;; Returns the largest value on scale, at least best (1.0 keeps the parity tick on the bar).
+  (def- scale-max (sections scale best)
+    (cond
+      ((null sections) best)
+      ((equal (at (car sections) 2) scale)
+       (scale-max (cdr sections) scale
+         (f64-max best (list-max-f64 (lmap (lambda (r) (at (at r 1) 1)) (at (car sections) 1))))))
+      (t (scale-max (cdr sections) scale best))))
+
+  ;; Returns txt when its conservative width estimate fits max-w, raising otherwise.
+  (def- fit (txt fs bold max-w)
+    (ov-require (f64-le (bresp/resp-est-w txt fs bold) max-w) (cat "text too wide: " txt))
+    txt)
+
+  ;; Greedily wraps words into lines no wider than max-w at font size fs.
+  (def- wrap-words (words line fs max-w acc)
+    (cond
+      ((null words) (reverse (if (equal line "") acc (cons (fit line fs nil max-w) acc))))
+      ((equal line "") (wrap-words (cdr words) (car words) fs max-w acc))
+      (t
+       (let ((nxt (cat line " " (car words))))
+         (if (f64-le (bresp/resp-est-w nxt fs nil) max-w)
+           (wrap-words (cdr words) nxt fs max-w acc)
+           (wrap-words words "" fs max-w (cons (fit line fs nil max-w) acc)))))))
+
+  ;; Renders one text element; attrs holds everything after the coordinates.
+  (def- text-el (x y attrs txt)
+    (cat "  <text x=\"" (fmt1 x) "\" y=\"" (fmt1 y) "\" " attrs ">" (xesc txt) "</text>"))
+
+  ;; Picks the bar color: teal for a lead, slate within 2% of parity, amber when the rival leads.
+  (def- bar-color (g)
+    (cond
+      ((f64-ge g 1.02) (arm-color "alien_pure"))
+      ((f64-ge g 0.98) (arm-color "c_o2"))
+      (t (arm-color "rust_o"))))
+
+  ;; Formats a range with two decimals, except within 0.5% of parity where that would print 1.00x.
+  (def- fmt-range-short (st)
+    (let ((f (lambda (r) (if (f64< (f64-abs (f64- r 1.0)) 0.005) (fmt-r r) (ml-fmt-x2 r)))))
+      (cat (funcall f (at st 2)) "-" (funcall f (at st 3)))))
+
+  ;; Picks the first #(label-font range-text) from tries whose label fits left of a range that ends at x, or raises.
+  (def- fit-row (label x tries)
+    (if (null tries)
+      (ov-fail (cat "text too wide: " label))
+      (let ((fs (at (car tries) 0)) (rng (at (car tries) 1)))
+        (if (f64-le (bresp/resp-est-w label fs t) (f64- (f64- x 20.0) (bresp/resp-est-w rng 13.0 nil)))
+          (car tries)
+          (fit-row label x (cdr tries))))))
+
+  ;; Emits one row: label, min-max range, geomean, linear bar and the amber 1.0x tick; returns (next-y . acc).
+  ;; Longer values take their space from the range, then from the label's font size, down to 13px.
+  (def- emit-row (r y vmax acc)
+    (let* ((st (at r 1))
+           (g (at st 1))
+           (rx (f64- 370.0 (f64-max 52.0 (f64+ 8.0 (bresp/resp-est-w (fmt-r g) 14.5 t)))))
+           (long (fmt-range st))
+           (short (fmt-range-short st))
+           (pick (fit-row (at r 0) rx
+                   (list (vec 14.5 long) (vec 14.5 short) (vec 13.5 short) (vec 13.0 short))))
+           (col (bar-color g))
+           (tx (f64+ 16.0 (f64/ 354.0 vmax)))
+           (by (f64+ y 7.0))
+           (rect (lambda (x yy w h attrs)
+                   (cat "  <rect x=\"" (fmt1 x) "\" y=\"" (fmt1 yy) "\" width=\"" (fmt1 w) "\" height=\"" (fmt1 h)
+                        "\" " attrs "/>"))))
+      (cons (f64+ y 35.0)
+        (push-lines
+          (list
+            (text-el 16.0 y (cat "font-size=\"" (fmt1 (at pick 0)) "\" font-weight=\"600\" fill=\"" (text-primary) "\"")
+              (at r 0))
+            (text-el rx y (cat "text-anchor=\"end\" font-size=\"13.0\" fill=\"" (text-secondary) "\"") (at pick 1))
+            (text-el 370.0 y (cat "text-anchor=\"end\" font-size=\"14.5\" font-weight=\"700\" fill=\"" col "\"")
+              (fmt-r g))
+            (funcall rect 16.0 by 354.0 11.0 (cat "rx=\"4\" fill=\"" (grid-color) "\""))
+            (funcall rect 16.0 by (f64* (f64/ g vmax) 354.0) 11.0 (cat "rx=\"4\" fill=\"" col "\""))
+            (funcall rect (f64- tx 2.0) (f64- by 2.0) 4.0 15.0 (cat "fill=\"" (panel-bg) "\""))
+            (funcall rect (f64- tx 1.0) (f64- by 2.0) 2.0 15.0 (cat "fill=\"" (arm-color "ml_pytorch") "\"")))
+          acc))))
+
+  ;; Emits rows in order, returning (next-y . acc).
+  (def- emit-rows (rows y vmax acc)
+    (if (null rows)
+      (cons y acc)
+      (let ((step (emit-row (car rows) y vmax acc))) (emit-rows (cdr rows) (car step) vmax (cdr step)))))
+
+  ;; Tests whether any cell behind the rows of section sec is below 1.0x.
+  (def- section-trails-p (sec) (not (null (keep-if (lambda (r) (f64< (at (at r 1) 2) 1.0)) (at sec 1)))))
+
+  ;; Formats the caption of section sec, marked WIP when any cell in it trails. The drawing and its description share it.
+  (def- section-caption (sec) (cat (at sec 0) (if (section-trails-p sec) " | WIP" "")))
+
+  ;; Emits every section below a caption, with a dashed rule between sections; returns (next-y . acc).
+  (def- emit-sections (sections all y first-p acc)
+    (if (null sections)
+      (cons y acc)
+      (let* ((sec (car sections))
+             (cy (if first-p y (f64+ y 5.0)))
+             (rule (cat "  <line x1=\"16.0\" y1=\"" (fmt1 (f64- y 12.0)) "\" x2=\"370.0\" y2=\"" (fmt1 (f64- y 12.0))
+                        "\" stroke=\"" (border-color) "\" stroke-width=\"1\" stroke-dasharray=\"3,2\"/>"))
+             (cap (text-el 16.0 cy (cat "font-size=\"13.0\" font-style=\"italic\" fill=\"" (text-secondary) "\"")
+                    (fit (section-caption sec) 13.0 nil 354.0)))
+             (acc1 (cons cap (if first-p acc (cons rule acc))))
+             (step (emit-rows (at sec 1) (f64+ cy 22.0) (scale-max all (at sec 2) 1.0) acc1)))
+        (emit-sections (cdr sections) all (car step) nil (cdr step)))))
+
+  ;; Emits wrapped note lines from baseline y, returning (next-y . acc).
+  (def- emit-notes (lines y acc)
+    (if (null lines)
+      (cons y acc)
+      (emit-notes (cdr lines) (f64+ y 17.0)
+        (cons (text-el 16.0 y (cat "font-size=\"13.0\" fill=\"" (text-secondary) "\"") (car lines)) acc))))
+
+  ;; Describes every row in words for screen readers.
+  (def- sections-text (sections)
+    (string-join
+      (lmap
+        (lambda (sec)
+          (cat (section-caption sec) ": "
+               (string-join
+                 (lmap (lambda (r) (cat (at r 0) " " (fmt-r (at (at r 1) 1)) " [" (fmt-range (at r 1)) "]")) (at sec 1))
+                 ", ")
+               "."))
+        sections)
+      " "))
+
+  ;; States the goal for averages where Alien already leads. with-goal extends it on cards that show a trailing result.
+  (def- goal-line () "WIP: broaden the lead")
+
+  ;; Rewrites the goal line in lines when any row of sections, or any note in notes, shows Alien trailing. Where a whole
+  ;; row trails on average, there is no lead to broaden.
+  (def- with-goal (lines sections notes)
+    (let* ((rows (flatten (lmap (lambda (sec) (at sec 1)) sections)))
+           (behind (keep-if (lambda (r) (f64< (at (at r 1) 1) 1.0)) rows))
+           (goal (cond
+                   ((not (null behind)) "WIP: close trailing cells")
+                   ((and (null (keep-if section-trails-p sections)) (null (keep-if (lambda (n) (s/contains n "WIP)")) notes)))
+                    (goal-line))
+                   (t "WIP: close trailing cells, broaden lead"))))
+      (lmap (lambda (l) (if (equal l (goal-line)) goal l)) lines)))
+
+  ;; Builds one Light/Dark card from #(stem title subtitle tick-text sections notes badge-lines).
+  (def- overview-pair (bench-dir card)
+    (let* ((title (fit (at card 1) 16.5 t 354.0)) (sections (at card 4)) (notes (keep-some (at card 5))))
+      (bresp/emit-pair bench-dir (at card 0)
+        (bresp/resp-wrap-card title (cat (at card 2) ". " (sections-text sections))
+          (lambda (acc)
+            (let* ((sub-attrs (cat "font-size=\"13.5\" fill=\"" (text-secondary) "\""))
+                   (head (push-lines
+                           (list
+                             (text-el 16.0 29.0
+                               (cat "font-size=\"16.5\" font-weight=\"700\" fill=\"" (text-primary) "\"") title)
+                             (text-el 16.0 48.0 sub-attrs (fit (at card 2) 13.5 nil 354.0))
+                             (text-el 16.0 65.0 sub-attrs (fit (at card 3) 13.5 nil 354.0)))
+                           acc))
+                   (body (emit-sections sections sections 88.0 t head))
+                   (lines (flatten (lmap (lambda (n) (wrap-words (s/split-ws n) "" 13.0 354.0 nil))
+                                   (with-goal notes sections notes))))
+                   (tail (emit-notes lines (f64+ (car body) 2.0) (cdr body)))
+                   (badge (lmap (lambda (b) (fit b 13.5 t 346.0)) (with-goal (at card 6) sections notes))))
+              (bresp/resp-emit-badge-lines t badge (car tail) (cdr tail))))))))
+
+  ;; ===========================================================================
+  ;; The Four Cards
+  ;; ===========================================================================
+
+  ;; Chart 1: single-GPU, live-serving and CPU inference against other open-source engines.
+  (def- card-inference (d)
+    (let* ((a100 (get d "oss-a100"))
+           (h100 (get d "oss-h100"))
+           (live (list (get d "serve-70b") (get d "serve-235b")))
+           (a100-rows (cons (vec "PyTorch" 60 (pytorch-a100-ratios (get d "pytorch-a100")))
+                        (lmap (lambda (f) (vec (nth 0 f) (nth 1 f) (oss-a100-ratios a100 (nth 2 f))))
+                          '(("JAX" 30 "jax") ("ONNX Runtime" 21 "onnxruntime") ("vLLM" 15 "vllm")
+                            ("llama.cpp" 45 "llamacpp")))))
+           (native (h100-tally h100 "cells" "summary_vs_pytorch_native_cg"
+                     (lambda (c) (jreq c '("frameworks" "pytorch_native_cg" "classification")))))
+           (_checked (h100-tally h100 "cells" "summary_vs_pytorch_strongest_cg"
+                       (lambda (c) (jreq c '("classification_vs_strongest")))))
+           (fastest (class-counts (lmap h100-overall-class (jlist h100 '("cells")))))
+           (sg (serve-ratios live "sglang" "agg_tok_per_s" t))
+           (vl (serve-ratios live "vllm" "agg_tok_per_s" t))
+           (cold (append (serve-cold-ratios live "vllm") (serve-cold-ratios live "sglang"))))
+      (vec "ml-overview-1" "LLM Inference vs OSS Frameworks" "Geomean speedup, min-max range, (n) cells"
+        "Amber tick = rival 1.0x | Higher is better"
+        (list
+          (vec (cat "1x A100*, synthetic | " (fmt-wins (flatten (lmap (lambda (r) (at r 2)) a100-rows))) " faster")
+               (lmap (lambda (r) (row (at r 0) (at r 1) (at r 2))) a100-rows) "x")
+          (vec "1x H100, synthetic fixed-KV forward pass" (list (row "Fastest PyTorch" 45 (oss-h100-ratios h100))) "x")
+          (vec (cat "4x A100* live tok/s, 70B+235B | " (fmt-wins (append sg vl)))
+               (list (row "SGLang" 6 sg) (row "vLLM" 6 vl)) "x")
+          (vec "AMD Genoa CPU, GGUF Q4_0 and Q8_0"
+               (list (row "llama.cpp decode" 6 (cpu-ratios (get d "cpu-gguf") "decode_tok_s_median"))
+                     (row "llama.cpp prefill" 6 (cpu-ratios (get d "cpu-gguf") "prefill_tok_s_median")))
+               "x"))
+        (list
+          "* Mostly pre-port CUDA C++; refresh pending"
+          "A100 vLLM and llama.cpp: full-engine wall time"
+          (cat "Warm-cache live start: " (fmt-verdict (stats cold)))
+          (cat "p99 ITL vs " (serve-tail-note live "itl_p99_ms"))
+          (cat "p99.9 vs " (serve-tail-note live "itl_p999_ms") "; both 32 clients"))
+        (list (cat "H100: " (str (at native 0)) "/" (str (fx+ (at native 0) (fx+ (at native 1) (at native 2))))
+                   " native PT, " (str (at fastest 0)) "W/" (str (at fastest 1)) "T/" (str (at fastest 2)) "L fastest")
+              (goal-line)))))
+
+  ;; Chart 2: multi-GPU inference, training and RL against PyTorch on three GPU generations.
+  (def- card-multi-gpu (d)
+    (let* ((h2 (get d "h100x2"))
+           (b4 (get d "b300x4"))
+           (b4-cells (lambda (pred) (pair-ratios b4 pred)))
+           (all-b4 (b300-scored-ratios b4))
+           (no-pt (b300-unavailable b4))
+           (rest (keep-if (lambda (r) (f64< r 1.0)) all-b4))
+           (even (length (keep-if (lambda (r) (f64= r 1.0)) all-b4)))
+           (cut (reduced-8b-layers b4 (get d "a100x8-train"))))
+      (vec "ml-overview-2" "Multi-GPU Speedup vs PyTorch" "Geomean speedup, min-max range, (n) cells"
+        "Amber tick = PyTorch 1.0x | Higher is better"
+        (list
+          (vec "Offline LLM inference, tensor parallel"
+               (list
+                 (row "2x H100 70B TP2" 10 (h100x2-ratios h2 "suite2_serving_70b_tp2_nv18"))
+                 (row "4x B300 70B/405B TP4" 6 (funcall b4-cells (lambda (k) (s/contains k "_tp4_"))))
+                 (row "8x A100 70B TP8" 5 (summed-ratios (get d "a100x8-infer") "alien_ml_wins" "total_cells"))
+                 (row "4x A100 70B TP4" 5 (summed-ratios (get d "a100x4-infer") "alien_ml_wins" "total_cells")))
+               "x")
+          (vec "Training, and GRPO/DPO RL"
+               (list
+                 (row "2x H100 8B FSDP2" 4 (h100x2-ratios h2 "suite3_training_8b_fsdp2_nv18"))
+                 (row "4x B300 8B DP4/CP4" 4 (funcall b4-cells (lambda (k) (s/ends-with k "_train"))))
+                 (row "8x A100 1B-8B FSDP8" 6
+                   (summed-ratios (get d "a100x8-train") "alien_ml_wins_vs_pt" "total_cells_vs_pt"))
+                 (row "8x A100 16K-128K ring" 5 (summed-ratios (get d "a100x8-ring") "alien_ml_wins" "total_cells"))
+                 (row "4x A100 70B RL" 5 (summed-ratios (get d "a100x4-rl") "all_alien_wins" "total_cells")))
+               "x")
+          (vec (if (null no-pt) "B300 suite with kernels, 1 and 4 GPUs"
+                 (cat "B300 suite, PyTorch could not run " (str (length no-pt))))
+               (list (row "All scored cells" (fx- 38 (length no-pt)) all-b4)) "x"))
+        (list
+          "Mostly pre-port CUDA C++; refresh pending"
+          "Offline runs, mostly with synthetic weights"
+          (if (null cut) nil
+            (cat "B300 CP4, A100 8B FSDP8: " (fmt0 (list-min-f64 cut)) "-" (fmt0 (list-max-f64 cut)) " of 32 layers"))
+          (cat "4x B300 128K training: "
+               (fmt-verdict (stats (funcall b4-cells (lambda (k) (equal k "llama3_8b_8l_cp4_s128k_bf16_train"))))))
+          (cat "Ring VRAM vs PyTorch: " (fmt-more (stats (ring-vram-ratios (get d "a100x8-ring")))))
+          (cat "1x H100 isolated kernels: " (fmt-wip-range (stats (expect "H100 kernels" 19 (h100-kernel-ratios h2))))))
+        (list (cat "B300 suite: " (fmt-wins all-b4) " cells above 1.0x"
+                   (if (fx> even 0) (cat ", " (str even) " tied") ""))
+              (if (null rest) (goal-line)
+                (cat (str (length rest)) (if (fx= (length rest) 1) " trails at " " trail at ") (fmt-span-or-one (stats rest))
+                     (if (f64< (geomean all-b4) 1.0) ": WIP, close the gap" ": WIP, broaden lead")))))))
+
+  ;; Chart 3: single-GPU training speed, launch time and memory against torch.compile and torchao.
+  (def- card-training (d)
+    (let* ((docs (list (get d "train-a100") (get d "train-h100") (get d "train-fp8")))
+           (rows (lambda (fn)
+                   (lmap (lambda (r) (row (car r) 5 (funcall fn (get d (cdr r)))))
+                     '(("A100 BF16" . "train-a100") ("H100 BF16" . "train-h100") ("H100 FP8, torchao" . "train-fp8")))))
+           (faster (lambda (doc) (let ((rs (train-fastest doc))) (if (null rs) "not run" (fmt-wip-r (geomean rs))))))
+           (std (flatten (lmap train-fastest docs)))
+           (n-std (length std))
+           (range-all (lambda (fn) (fmt-wip-range (stats (flatten (lmap fn docs)))))))
+      (vec "ml-overview-3" "LLM Training: Speed, Startup, VRAM" "Geomean vs chunked-loss torch.compile"
+        "Amber tick = PyTorch 1.0x | Higher is better"
+        (list
+          (vec "Training throughput, range, (n) cells" (funcall rows train-speed) "near")
+          (vec "Cold start, empty cache (own scale)"
+               (funcall rows (lambda (doc) (train-cold doc '("cold_start_clean_s")))) "cold")
+          (vec "Reserved VRAM saving, PyTorch / Alien"
+               (funcall rows (lambda (doc) (train-vram doc "pytorch_chunked_compiled" "reserved_gib"))) "near"))
+        (list
+          (cat "Speed vs PyTorch's faster loss: A100 " (funcall faster (nth 0 docs)) ", H100 " (funcall faster (nth 1 docs))
+               ", H100 FP8 " (funcall faster (nth 2 docs)))
+          (if (null std) nil
+            (cat (if (fx= n-std 15) "All 15" (cat (str n-std) " of 15")) " vs faster loss: " (fmt-wip-range (stats std))))
+          (cat "Cold start with a warm cache: "
+               (funcall range-all (lambda (doc) (train-cold doc '("cold_start_warm_s" "median")))))
+          (if (null std) nil (cat "VRAM saving vs std loss: " (funcall range-all train-std-vram)))
+          (cat "VRAM saving vs allocated: "
+               (funcall range-all (lambda (doc) (train-vram doc "pytorch_chunked_compiled" "alloc_gib")))))
+        (list "Pre-port CUDA C++ engine; refresh pending"
+              (goal-line)))))
+
+  ;; Chart 4: diffusion, embeddings, RecSys, vision-language and speech against the fastest rival per workload.
+  (def- card-beyond-llms (d proofs)
+    (let* ((h100-diff (diffusion-ratios (get d "diff-h100")))
+           (h100-embed (embed-h100-ratios (get d "embed-h100")))
+           (vlm-a100 (get d "vlm-a100"))
+           (ct2 (lambda (k) (fmt-wip-r (geomean (asr-ct2-ratios (get d k)))))))
+      (check-count (get d "diff-h100") '("summary" "total_workloads") (length h100-diff))
+      (check-count (get d "diff-h100") '("summary" "wins_vs_compile_both_blocks")
+        (length (keep-if diffusion-win-p (jlist (get d "diff-h100") '("workloads")))))
+      (ov-require (s/starts-with (jreq vlm-a100 '("a100_sxm4_80gb_abba" "protocol")) "Unranked")
+        "AlienVLM serving results are no longer marked unranked")
+      (vec "ml-overview-4" "ML Beyond LLMs vs Fastest Rival" "Geomean speedup, min-max range, (n) cells"
+        "Amber tick = rival 1.0x | Higher is better"
+        (list
+          (vec "Real model checkpoints"
+               (list (row "A100 diffusion*" 6 (diffusion-ratios (get d "diff-a100")))
+                     (row "A100 embeddings*" 6 (embed-a100-ratios (get d "embed-a100"))))
+               "x")
+          (vec "Synthetic weights"
+               (list (row "H100 diffusion*" 6 h100-diff)
+                     (row "H100 embed blocks" 6 h100-embed)
+                     (row "A100 RecSys" 5 (tabular-ratios (get d "recsys-a100")))
+                     (row "A100 vision-language" 7 (vlm-ratios (jreq vlm-a100 '("a100_pure_aln_dual_arch_abba"))))
+                     (row "H100 vision-language" 7 (vlm-ratios (get d "vlm-h100")))
+                     (row "A100 Whisper" 4 (asr-fastest-ratios (get d "asr-a100")))
+                     (row "H100 Whisper" 4 (asr-fastest-ratios (get d "asr-h100"))))
+               "x"))
+        (append
+          (list "Rivals: torch.compile, PyTorch eager and CUDA Graphs, vLLM, CTranslate2"
+                "* Pre-port CUDA C++ engine; refresh pending")
+          (diffusion-notes "A100" (get d "diff-a100"))
+          (diffusion-notes "H100" (get d "diff-h100"))
+          (list
+          (cat "Whisper vs CTranslate2: A100 " (funcall ct2 "asr-a100") ", H100 " (funcall ct2 "asr-h100"))
+          (cat "GBDT kernels vs PyTorch: " (fmt-wip-range (stats (expect "GBDT" 7 (tabular-ratios (get d "gbdt-a100"))))))
+          "AlienVLM real-weight serving is unranked"
+          (goal-line)))
+        (list (cat proofs " public Lean 4 GPU/ML proofs") "0 .cu/.cuh files in the current runtime"))))
+
+  ;; Builds all 8 overview SVGs as (path . svg) from docs (source key -> decoded JSON). proofs is the formatted
+  ;; public Lean 4 GPU/ML theorem count.
+  (def build-ml-overview-svgs (bench-dir docs proofs)
+    (flatten
+      (lmap (lambda (card) (overview-pair bench-dir card))
+        (list (card-inference docs) (card-multi-gpu docs) (card-training docs) (card-beyond-llms docs proofs))))))

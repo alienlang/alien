@@ -3,7 +3,7 @@
 (module bench_docs.resp_svg
   (export build-responsive-svgs svg-to-dark wrap-panel-svg emit-pair panel-dir stack-panel-pair
     stack-panel-pairs
-          resp-est-w resp-wrap-lines resp-wrap-card resp-emit-header resp-emit-badge
+          resp-est-w resp-wrap-lines resp-wrap-card resp-emit-header resp-emit-badge resp-emit-badge-lines
           resp-emit-bar-row resp-emit-verbal-row resp-equalize-group equalize-svg-panels)
   (import str :as s)
   (import sjson :as j)
@@ -76,7 +76,7 @@
   ;; repoints them (see the Wave 2B docs/assets reorganization); every other stem lives in a domain subdir.
   (def- readme-pinned-stem-p (stem)
     (or (s/starts-with stem "db-") (s/starts-with stem "dw-") (s/starts-with stem "ml-a100-")
-        (equal stem "lang-compile") (equal stem "lang-parse") (equal stem "conc-2")
+        (s/starts-with stem "ml-overview-") (equal stem "lang-compile") (equal stem "lang-parse") (equal stem "conc-2")
         (equal stem "mvc-1") (equal stem "mvc-3") (equal stem "te-1") (equal stem "te-5")
         (equal stem "web-2") (equal stem "web-3")
         (equal stem "os-den-1") (equal stem "os-den-3") (equal stem "os-kvm-1") (equal stem "os-kvm-3")))
@@ -295,32 +295,34 @@
   (def resp-emit-badge (badge y acc)
     (if (null badge)
       (cons (f64- y 6.0) acc)
-      (let* ((positive (if (pairp badge) (car badge) t))
-             (txt (if (pairp badge) (cdr badge) badge))
-             (bg (if positive (badge-bg) (grid-color)))
-             (bd (if positive (badge-border) (border-color)))
-             (fg (if positive (badge-text) (text-secondary)))
-             (lines (resp-wrap-lines txt 13.5 t 336.0))
-             (by (f64- y 6.0)))
-        (if (null (cdr lines))
-          (cons (f64+ by 42.0)
-            (push-lines
-              (list
-                (cat "  <rect x=\"16.0\" y=\"" (fmt1 by) "\" width=\"354.0\" height=\"30.0\" rx=\"6\" fill=\""
-                     bg "\" stroke=\"" bd "\" stroke-width=\"0.9\"/>")
-                (cat "  <text x=\"193.0\" y=\"" (fmt1 (f64+ by 19.5)) "\" text-anchor=\"middle\" font-size=\"13.5\" font-weight=\"700\" fill=\""
-                     fg "\">" (xesc (car lines)) "</text>"))
-              acc))
-          (cons (f64+ by 60.0)
-            (push-lines
-              (list
-                (cat "  <rect x=\"16.0\" y=\"" (fmt1 by) "\" width=\"354.0\" height=\"48.0\" rx=\"6\" fill=\""
-                     bg "\" stroke=\"" bd "\" stroke-width=\"0.9\"/>")
-                (cat "  <text x=\"193.0\" y=\"" (fmt1 (f64+ by 19.5)) "\" text-anchor=\"middle\" font-size=\"13.5\" font-weight=\"700\" fill=\""
-                     fg "\">" (xesc (car lines)) "</text>")
-                (cat "  <text x=\"193.0\" y=\"" (fmt1 (f64+ by 37.5)) "\" text-anchor=\"middle\" font-size=\"13.5\" font-weight=\"700\" fill=\""
-                     fg "\">" (xesc (cadr lines)) "</text>"))
-              acc))))))
+      (resp-emit-badge-lines (if (pairp badge) (car badge) t)
+        (resp-wrap-lines (if (pairp badge) (cdr badge) badge) 13.5 t 336.0) y acc)))
+
+  ;; Emits the badge pill around 1 or 2 already wrapped lines, returning (cons panel-h acc).
+  (def resp-emit-badge-lines (positive lines y acc)
+    (let ((bg (if positive (badge-bg) (grid-color)))
+          (bd (if positive (badge-border) (border-color)))
+          (fg (if positive (badge-text) (text-secondary)))
+          (by (f64- y 6.0)))
+      (if (null (cdr lines))
+        (cons (f64+ by 42.0)
+          (push-lines
+            (list
+              (cat "  <rect x=\"16.0\" y=\"" (fmt1 by) "\" width=\"354.0\" height=\"30.0\" rx=\"6\" fill=\""
+                   bg "\" stroke=\"" bd "\" stroke-width=\"0.9\"/>")
+              (cat "  <text x=\"193.0\" y=\"" (fmt1 (f64+ by 19.5)) "\" text-anchor=\"middle\" font-size=\"13.5\" font-weight=\"700\" fill=\""
+                   fg "\">" (xesc (car lines)) "</text>"))
+            acc))
+        (cons (f64+ by 60.0)
+          (push-lines
+            (list
+              (cat "  <rect x=\"16.0\" y=\"" (fmt1 by) "\" width=\"354.0\" height=\"48.0\" rx=\"6\" fill=\""
+                   bg "\" stroke=\"" bd "\" stroke-width=\"0.9\"/>")
+              (cat "  <text x=\"193.0\" y=\"" (fmt1 (f64+ by 19.5)) "\" text-anchor=\"middle\" font-size=\"13.5\" font-weight=\"700\" fill=\""
+                   fg "\">" (xesc (car lines)) "</text>")
+              (cat "  <text x=\"193.0\" y=\"" (fmt1 (f64+ by 37.5)) "\" text-anchor=\"middle\" font-size=\"13.5\" font-weight=\"700\" fill=\""
+                   fg "\">" (xesc (cadr lines)) "</text>"))
+            acc)))))
 
   ;; ===========================================================================
   ;; Mobile-First Single-Bar Stack Panel & Paired ML Panel Emitters
@@ -982,6 +984,7 @@
         ((s/starts-with stem "te-") "g5-te")
         ((or (equal stem "ml-1") (s/starts-with stem "ml-a100-")) "g6-ml")
         ((s/starts-with stem "ml-inf-") "g7-ml-inf")
+        ((s/starts-with stem "ml-overview-") "g14-ml-overview")
         ((s/starts-with stem "dw-") "g8-dw")
         ((or (s/starts-with stem "os-kvm-") (s/starts-with stem "os-den-")) "g9-os-kvm-den")
         ((s/starts-with stem "os-") "g10-os")
