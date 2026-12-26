@@ -6,6 +6,12 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- The pure-Alien Zstandard encoder gained its FSE sequence writer, covering all four RFC 8878 modes in
+  every combination at about 105 million sequences per second for packed blocks, with 0 bytes allocated
+  per warm block and no size change for decompress-only programs. Repeat tables commit only after a block
+  seals, so an overflow or a failed prepare cannot leave a decoder without the table a later block names.
+  The package tests decode 113 generated frames across the native modes, and they also hand every frame to
+  a live `zstd -dc` when that tool is installed.
 - AlienOS host baselines now run in Alien: the Linux loopback and socketpair arms make the same libc socket calls a C
   program would make, with replies from a verified zero-GC leaf, and the syscall baseline times raw `getppid` and
   `sched_yield` in a leaf. The layout header for the C twin is rendered at build time and checked against the leaf
