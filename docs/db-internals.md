@@ -2,29 +2,29 @@
 
 > **Looking for the developer quickstart, schema/AQL examples, durability, clusters, and mobile C-ABI guide?** Start with the **[AlienDB User Guide](db.md)** (and **[AlienDB Mobile Guide](db-mobile.md)**).
 
-This technical appendix holds the complete 64-module inventory, formal Lean 4 & ChaosDisk verification breakdown, and full 7-database head-to-head benchmark tables extracted verbatim from [`docs/db.md`](db.md).
+This appendix covers the top-level module inventory, Lean 4 and ChaosDisk verification, and detailed database benchmarks. See [AlienDB](db.md) for the user guide.
 
 ---
 
 ## 2. Module Map
 
-All AlienDB library code lives under `lib/db/` as **64 modules** (`41,730 LOC`; the largest files are `acr_dist_alnr_node.aln` at `1,998 LOC` and `vector.aln` at `1,858 LOC`, both within the `2,000 LOC` cap), split cleanly between a pure `--caps none --strict-types` core and thin host/ACR shells.
+The main AlienDB library under `lib/db/` has **64 top-level modules** and one [distributed protocol helper](../lib/db/dist_mods/protocol_guard.aln) (`41,768 LOC` in total; the largest files are `acr_dist_alnr_node.aln` at `2,000 LOC` and `vector.aln` at `1,858 LOC`, both within the `2,000 LOC` cap), split cleanly between a pure `--caps none --strict-types` core and thin host/ACR shells.
 
-- **Strict build & format gate (`64/64 PASS`):** every module builds under `--strict-types -O2` and passes `alien-fmt --check`:
+- **Strict build and format gate:** targets all 64 top-level modules with `--strict-types -O2` and `alien-fmt --check`. The distributed protocol helper is built as an imported dependency:
   - ACR modules build with `--acr` (with `acr_dist_alnr`, `acr_dist_aql_alnr`, `acr_dist_aql_join`, and `acr_dist_stream` built as `--acr` ELFs for `!exec`).
   - C-ABI and Wasm `--lib` modules (`embed_c`, `embed_reactive`, `embed_wasm`, `embed_lite_wasm`, `embed_lite_c`) build as stock `--strict-types -O2 --lib` objects and as `--acr -O2 --lib` objects (`embed_reactive_core` and `embed_lite_core` are export-free cores for `--acr` and `--out-elf` programs).
 - **Unified architecture:** the distributed stack runs over the multi-process TCP / mTLS `ALNR` engine (`acr_dist_alnr*`, `acr_raft_tcp`, `acr_dist_aql_{alnr,push,join}`, `acr_dist_stream`, `acr_mtls`), graph workloads use pure `graph` / `graph_sql`, release Wasm stripping uses native `--wasm-strip`, and the `ChaosDisk` simulator lives in `tests/db/fixtures/chaos_disk.aln`.
 
 ### Pay-For-What-You-Use Core vs Opt-In Modules
 
-AlienDB splits its 64 modules into two strict profiles so nothing outside the core is linked unless your program imports it:
+AlienDB splits its 64 top-level modules into two strict profiles so nothing outside the core is linked unless your program imports it:
 
-- **Core / lite** (27 modules, 17,766 LOC)
+- **Core / lite** (27 modules, 17,732 LOC)
   - **Engine & AQL:** `types`, `btree`, `cidx`, `store`, `dense`, `dsl`, `ssi`, `aql`, `aql_opt`
   - **Storage & pager:** `wal`, `wal_fast`, `storage`, `pager`, `pager_wb`, `pager_gap`, `pager_inline`, `pager_mmap`, `pager_schema`, `pitr`
   - **Embedding & network:** `embed_c`, `embed_reactive`, `embed_reactive_core`, `embed_wasm_accounts`, `embed_lite_core`, `embed_lite_wasm`, `embed_lite_c`, `acr_alnr_srv`
   - **Use it for:** Typed tables, MVCC, SI and SSI, composite indexes, AQL with the cost-based optimizer, WALs, the larger-than-RAM pager, PITR, lite embedding, and the `ALNR` v1 server
-- **Opt-in** (37 modules)
+- **Opt-in** (37 top-level modules, plus a distributed helper)
   - **Storage, RowPack, HTAP & edge:** `rowpack`, `backup_enc`, `pager_vacuum`, `dw_bridge`, `dw_live_bridge`, `dw_htap_delta`, `dw_dist_htap`, `embed_wasm`, `embed_wasm_host_rows`, `embed_wasm_wal`
   - **Multimodal & SQL export:** `aql_multi`, `branch`, `sql_render`, `graph`, `graph_sql`, `vector`, `vector_quant`, `vector_1m`, `vector_1m_io`, `fts`, `fts_codec`, `jsonb`, `jsonb_gin`, `ai_memory`, `pitr_multi`, `pager_schema_jsonb`
   - **Cluster (11 ACR modules):** `acr_raft_tcp`, `acr_mtls`, `acr_dist_alnr_node`, `acr_dist_alnr_side`, `acr_dist_alnr`, `acr_dist_aql_push`, `acr_dist_aql_alnr`, `acr_dist_aql_join`, `acr_dist_stream`, `acr_alnr_client`, `vector_acr`
@@ -234,7 +234,7 @@ AlienDB splits its 64 modules into two strict profiles so nothing outside the co
   - **Artifacts**: `tests/db/fuzz_db_test.aln`, `tests/db/storage/fuzz_storage_wire_test.aln`
   - **Scope & Guarantee**: **3,150+ seeded fuzz cases** testing packed B+Tree bulk delete/reinsert, 500 corrupt mutations + every-offset truncation across Manifest/Ckpt/WAL codecs (`xa-try` 0 traps), multi-table SI schedules, and SQL rendering quoting.
   - Also verifies AQL SIMD/index/scalar aggregate parity, 256-slot `fd-mmap-*` ABA exhaustion, and 1..128-entry `io_uring` batch boundaries under `--gc-size 65536`.
-- **Durability & Security Hardening Invariants (covered by the `66` suites of `make test-db`):**
+- **Durability & Security Hardening Invariants (covered by `make test-db`, which selects `67` suites):**
   - **Pager & `pager_schema`:** `sync=0` WAL `fdatasync` barrier before checkpoint publication, single-`pwrite` WAL block writes, per-file vacuum generation word to fence stale readers across online compaction, and `O_CREAT|O_EXCL|O_NOFOLLOW` temp staging for `schema.aps.tmp`.
   - **WAL & `wal_fast`:** 32 KiB batched checkpoint writes in `wal_fast`, streaming chunked WAL replay to bound recovery memory, and sticky `last-ckpt-err` latching so failed checkpoints never silently advance.
   - **Distributed 2PC & Raft:** 2PC payload digest verification and durable primary epoch fencing across `acr_dist_alnr*`, plus Raft torn-tail atomic truncation and corrupt-metadata fail-closed startup in `acr_raft_tcp`.
@@ -276,7 +276,7 @@ All comparisons use identical datasets, schemas, and strictly asserted bit-exact
 **`PROOFS & RELIABILITY`**
 
 - **Machine-checked proofs:** `434` public proofs (`356` model + `68` extracted-code across `11` modules + `10` `--verify`, `0 sorry`)
-- **Strict build gate:** `64/64` `lib/db` modules passing `--strict-types -O2` and `66` suites in `make test-db`
+- **Strict build gate:** checks the 64 top-level `lib/db` modules under `--strict-types -O2`. The default `make test-db` target selects `67` suites.
 - **Chaos testing:** `12,100+` chaos-swarm trials (`0` lingering processes)
 
 </blockquote>

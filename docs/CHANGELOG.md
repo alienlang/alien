@@ -661,11 +661,11 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   (`ml.cuda_ple`, `ml.cuda_node_tree`, `ml.cuda_node_flash_sm90a`), Histogram Leaf-Wise GBDT
   (`ml.cuda_gbdt_lw_sm90a`), and Multi-Task Vector-Leaf GBDT (`ml.cuda_gbdt_mt_sm90a`), added the dual-arch
   certification suite `tests/ml/recsys/cuda_layers/m46_p1b_tabular_gbdt_sm90a_cert_test.aln`
-  (`docs/designs/ml/alien-p1b-tabular-gbdt-sm90a-design.md`), and published certified H100 ABBA scorecards
+  (`docs/designs/ml/alien-p1b-tabular-gbdt-sm90a-design.md`), and published provisional dual-GPU scorecards
   (`bench/ml/results/h100/results_h100_tabular.json`, `bench/ml/results/h100/results_h100_gbdt_hist_leafwise.json`,
-  `bench/ml/results/h100/results_h100_gbdt_multitask.json`): 42/42 WIN across H100 (`sm_90a`, 8.65x geomean) and
-  A100 (`sm_80`, 9.01x geomean) vs best PyTorch per cell (8.83x combined geomean; matched inputs, exact 1st-tree
-  root splits on all 10 training cells, and sampled first-4 output parity verified across all 14 GBDT cells).
+  `bench/ml/results/h100/results_h100_gbdt_multitask.json`). Each GPU had 21 faster medians against the fastest
+  measured PyTorch arm per workload. GBDT checks sampled root splits and outputs against untimed eager PyTorch;
+  the tabular benchmark does not check output parity. See the [measurement limits](benchmarks.md#55-multi-gpu-70b-live-serving-rl-speculative-decoding-sparse-moe-ep4ep8--multimodal-scorecards).
 
 - Accelerated AArch64 core vector, string, and HAMT runtime kernels across `src/air/rt/` (`xa_air_rt_core.aln`,
   `xa_air_rt_core_str.aln`, `xa_air_rt_w1_data_hamt_b.aln`): added NEON 32B/16B `rt_b_vec` / `rt_w1d_alloc_nil_vec`

@@ -70,6 +70,10 @@ The pure Alien updater checks 266 outputs in this checkout. Its main pass covers
     [`bench/ml/recsys/results_h100_recsys_fullstack.json`](../bench/ml/recsys/results_h100_recsys_fullstack.json),
     [`bench/ml/recsys/results_h100_recsys_fullstack_v2.json`](../bench/ml/recsys/results_h100_recsys_fullstack_v2.json),
     [`bench/ml/recsys/results_h100_gbdt_oblivious.json`](../bench/ml/recsys/results_h100_gbdt_oblivious.json).
+  - Alien-ML H100 and A100 tabular, leaf-wise GBDT and multi-task GBDT (provisional):
+    [`bench/ml/results/h100/results_h100_tabular.json`](../bench/ml/results/h100/results_h100_tabular.json),
+    [`bench/ml/results/h100/results_h100_gbdt_hist_leafwise.json`](../bench/ml/results/h100/results_h100_gbdt_hist_leafwise.json),
+    [`bench/ml/results/h100/results_h100_gbdt_multitask.json`](../bench/ml/results/h100/results_h100_gbdt_multitask.json).
   - Alien-ML optimizer & transformer ops: [`bench/ml/results/results_a100_recsys_adamw_fused.json`](../bench/ml/results/results_a100_recsys_adamw_fused.json), [`bench/ml/results/results_a100_fused_swiglu.json`](../bench/ml/results/results_a100_fused_swiglu.json), [`bench/ml/results/results_a100_fused_qkv_rope.json`](../bench/ml/results/results_a100_fused_qkv_rope.json).
   - Alien-ML Pure-Alien Conv / SDPA / RoPE / Pad & `LT_GEMM_ACC` ops: [`bench/ml/results_a100_pr1_ops.json`](../bench/ml/results_a100_pr1_ops.json).
   - Stack suites: [`bench/db/results.json`](../bench/db/results.json), [`bench/web/results.json`](../bench/web/results.json), [`bench/web/techempower/results.json`](../bench/web/techempower/results.json), [`bench/web/mvc/results.json`](../bench/web/mvc/results.json), [`bench/dw/results.json`](../bench/dw/results.json).
@@ -720,14 +724,14 @@ The four `ml-overview` charts in the [README](../README.md#2-machine-learning-al
   - Vision-language: the faster of PyTorch eager and `torch.compile` on [A100](../bench/ml/vlm/results.json) and [H100](../bench/ml/vlm/results_h100.json), in the matched [AlienVLM](ml-vlm.md) runs with synthetic weights. Its real-checkpoint serving results stay unranked because each engine ran in its own setup.
   - Whisper-large-v3: `torch.compile` or CTranslate2 on [A100](../bench/ml/audio_gpu/certified_a100_sm80.json) and [H100](../bench/ml/audio_gpu/certified_h100_sm90a.json). These runs turn precomputed features into a fixed 64 tokens with seeded random weights. They are not a test on real speech.
   - GBDT is in a note, not a bar: [its tree kernels](../bench/ml/results_a100_gbdt_oblivious.json) are a specialized case whose range would flatten the other bars.
-- **Active WIP (optimization in progress):** every result on these charts where Alien trails.
+- **Benchmark gaps:** chart labels flag measured gaps, not which results have an active owner.
   - H100 inference: the losses and ties against the fastest PyTorch mode, counted in the summary box.
   - H100 isolated kernels: the attention, matrix multiply and normalization cells below 1.0x.
   - B300 full suite: the cells below 1.0x, counted in the summary box.
   - Live serving: p99 inter-token latency at 32 clients against SGLang.
   - Ring attention: memory use against PyTorch.
   - Training: 1B BF16 throughput, and memory where PyTorch reserves or allocates less than Alien uses.
-  - Where Alien already leads on average, the work is to close these cells and broaden the lead.
+  - A lead on average does not mean Alien leads in every cell.
 - **Proof count:** the public GPU/ML, serving, FSM, training, VLM, diffusion and MoE theorems in the [verification inventory](verification-and-security.md#complete-lean-4-verification-inventory).
 
 ### 5.1 NVIDIA A100-80GB 60-Cell Llama-3 Inference Scorecard
@@ -1466,6 +1470,7 @@ Overall across `43` cells (`3.0%` tie rule; faster in raw latency on all `43/43`
     - Provisional offline-host PyTorch captures (`benchmark_status: "provisional_offline_host_pytorch"`, quarantined pending rerun against a pinned public PyPI PyTorch wheel on an internet-connected GPU host):
       - Hopper RecSys ([`results_h100_recsys.json`](../bench/ml/results/results_h100_recsys.json)): **43/43 WIN (100.0%)**, `0` ties, `0` Active WIP (`32` cells `>= 1.03x`, `11` cells `1.00x-1.03x`).
       - Hopper full-stack RecSys and oblivious GBDT ([6-kernel](../bench/ml/recsys/results_h100_recsys_fullstack.json), [9-module](../bench/ml/recsys/results_h100_recsys_fullstack_v2.json), [GBDT](../bench/ml/recsys/results_h100_gbdt_oblivious.json)): **17/17 WIN**. These JSON files have no `benchmark_status` field; they are listed here because they use the same unverified `2.17.0a0` alpha build. Per-cell results follow the A100-40GB 9-module entry below.
+      - Dual-GPU [tabular](../bench/ml/results/h100/results_h100_tabular.json), [leaf-wise GBDT](../bench/ml/results/h100/results_h100_gbdt_hist_leafwise.json) and [multi-task GBDT](../bench/ml/results/h100/results_h100_gbdt_multitask.json): faster medians in all `21` cells on each GPU. These files also use `2.17.0a0` and have no `benchmark_status` field. Per-cell results follow the full-stack entry below.
       - Pure-Alien A100 core ML kernels ([`results_a100_p1b_pure_aln.json`](../bench/ml/results/results_a100_p1b_pure_aln.json)): **51/54 WIN**, `3` ties, `0` Active WIP; Hopper PR1 ops ([`results_h100_pr1_ops.json`](../bench/ml/results_h100_pr1_ops.json)): **23/24 WIN**, `1` tie, `0` Active WIP.
   - **[AlienDW-GPU Pure-Alien `.aln -> PTX` matrix](designs/ml/alien-dw-pure-aln-gpu-design.md) (A100 `sm_80` and H100 `sm_90`, provisional):**
     - At a Glance (relative gains across both GPUs):
@@ -1800,6 +1805,108 @@ Overall across `43` cells (`3.0%` tie rule; faster in raw latency on all `43/43`
     - Infer `100` trees, `N=1M`:
       - H100: **251.4 us** vs `2.89 ms`, **11.49x** faster (50.66x vs manual CUDA Graph, 76.44x vs eager)
       - A100: **428.1 us**, reported **9.116x** faster
+- **Provisional H100 (`sm_90a`) and A100 (`sm_80`) tabular, leaf-wise GBDT and multi-task GBDT (`7` cells per suite and GPU vs PyTorch `2.17.0a0`; [design](designs/ml/alien-p1b-tabular-gbdt-sm90a-design.md)):**
+  - **At a Glance (geometric mean vs the fastest PyTorch arm in each cell; three separate suites, not one combined score):**
+    - Tabular `PLE` / `NODE`:
+      - H100: **1.55x** faster (**1.25x-1.95x** per cell)
+      - A100: **2.53x** faster (**1.09x-9.49x** per cell)
+    - Leaf-wise GBDT:
+      - H100: **34.66x** faster (**3.83x-200.44x** per cell)
+      - A100: **27.16x** faster (**1.91x-134.28x** per cell)
+    - Multi-task GBDT:
+      - H100: **12.08x** faster (**7.12x-20.40x** per cell)
+      - A100: **10.67x** faster (**6.16x-16.48x** per cell)
+  - **Evidence:**
+    - Raw data for both GPUs: [tabular](../bench/ml/results/h100/results_h100_tabular.json), [leaf-wise](../bench/ml/results/h100/results_h100_gbdt_hist_leafwise.json) and [multi-task](../bench/ml/results/h100/results_h100_gbdt_multitask.json) JSON.
+    - Hardware: H100 with `95 GiB` and A100 (PG509-210) with `79 GiB`, both on PyTorch `2.17.0a0` with CUDA `13.3.0`.
+    - Each latency is the median of three interleaved ABBA rounds. Speedups are recomputed from the recorded medians on both GPUs.
+    - The fastest PyTorch arm is chosen per cell from eager, manual CUDA Graph and `torch.compile` + CUDA Graph. It is `torch.compile` + CUDA Graph unless a line below says otherwise.
+    - All three PyTorch arms are checked in, with an `--abba-elf` runner per suite:
+      - Tabular: [Alien](../bench/ml/recsys/bench_a100_tabular.aln), [PyTorch](../bench/ml/recsys/bench_a100_tabular_pt.py)
+      - Leaf-wise: [Alien](../bench/ml/recsys/bench_a100_gbdt_hist_leafwise.aln), [PyTorch](../bench/ml/recsys/bench_a100_gbdt_hist_leafwise_pt.py)
+      - Multi-task: [Alien](../bench/ml/recsys/bench_a100_gbdt_multitask.aln), [PyTorch](../bench/ml/recsys/bench_a100_gbdt_multitask_pt.py)
+    - Exact build and run commands are in each JSON file's `provenance` block.
+  - **Inputs and parity:**
+    - Both GBDT suites generate the same hashed `u8` bins and labels in each arm. Inference uses the same synthetic trees.
+    - Before timing, the GBDT harnesses compare the first training tree's root split against an untimed eager PyTorch reference in all `10` training workloads.
+    - They also compare the first four outputs in all `14` GBDT workloads (task `0` only for multi-task), not the independently timed compiled arm.
+    - The JSON provenance notes report maximum sampled differences of `2.98e-8` for leaf-wise and `5.96e-8` for multi-task. The files do not preserve the per-GPU parity samples.
+    - The tabular suite uses matching shapes and constant-filled inputs, but its harness has no output parity check. A separate [certification test](../tests/ml/recsys/cuda_layers/m46_p1b_tabular_gbdt_sm90a_cert_test.aln) covers the kernels.
+  - **Limits:**
+    - PyTorch `2.17.0a0` is an alpha build with no verified public PyPI wheel. All `42` results stay provisional until rerun on a pinned public wheel.
+    - The GBDT baselines are hand-written PyTorch implementations, not XGBoost, LightGBM or CatBoost.
+    - The JSON files hold medians only, with no per-round samples or source commit. The runner writes one file per GPU; the step that merged both GPUs is not checked in.
+    - Timed GBDT training keeps boosting from earlier trees. Warm-up and iteration counts differ between Alien and PyTorch, so later trees can differ.
+    - `PLE` adds separately timed Alien forward and backward plans. PyTorch times both in one step.
+    - A100 `PLE` `FP32` is near parity: the JSON notes about `1.0x-1.1x` across repeated runs.
+    - The two large A100 `PLE` `BF16` ratios are against manual CUDA Graph because `torch.compile` was slower there (`1.09 ms` and `1.10 ms`).
+    - No charts cover these files. The `ml-tabular-{1,2,7,8,9,10}` charts below use the separate A100-40GB / PyTorch `2.8.0+cu128` captures. Do not mix the two sets of ratios.
+  - **Tabular (`PLE`: `B=4096`, `D_in=128`, `K=8`, forward + backward; `Flash-NODE`: `B=2048`, `D_in=259`, `M=160`, depth `6`; `NODE`: `B=4096`, `D_in=256`, `M=128`, depth `6`):**
+    - `PLE` `FP32`:
+      - H100: **46.6 us** vs `58.0 us`, **1.25x** faster
+      - A100: **86.8 us** vs `94.3 us`, **1.09x** faster
+    - `PLE` `BF16`:
+      - H100: **47.0 us** vs `65.4 us`, **1.39x** faster
+      - A100: **70.7 us** vs `633.9 us` (manual CUDA Graph), **8.96x** faster
+    - `PLE` `BF16` with zero/one atoms:
+      - H100: **49.7 us** vs `68.9 us`, **1.39x** faster
+      - A100: **71.2 us** vs `675.7 us` (manual CUDA Graph), **9.49x** faster
+    - `Flash-NODE` `FP32` + AdamW:
+      - H100: **385.9 us** vs `584.2 us`, **1.51x** faster
+      - A100: **715.4 us** vs `994.8 us`, **1.39x** faster
+    - `Flash-NODE` `TF32` + AdamW:
+      - H100: **337.6 us** vs `550.5 us`, **1.63x** faster
+      - A100: **574.9 us** vs `875.6 us`, **1.52x** faster
+    - `Flash-NODE` `BF16`, no optimizer:
+      - H100: **318.7 us** vs `622.6 us`, **1.95x** faster
+      - A100: **542.6 us** vs `1.04 ms`, **1.92x** faster
+    - `NODE` `BF16`, no optimizer:
+      - H100: **501.6 us** vs `915.7 us`, **1.83x** faster
+      - A100: **836.9 us** vs `1.46 ms`, **1.75x** faster
+  - **Leaf-wise GBDT (`F=128`, up to `31` leaves and depth `8`):**
+    - Train one tree, `N=100k`, `32` bins:
+      - H100: **2.08 ms** vs `31.94 ms`, **15.38x** faster
+      - A100: **3.17 ms** vs `50.52 ms`, **15.94x** faster
+    - Train one tree, `N=500k`, `32` bins:
+      - H100: **5.63 ms** vs `390.85 ms`, **69.46x** faster
+      - A100: **10.03 ms** vs `587.27 ms`, **58.54x** faster
+    - Train one tree, `N=1M`, `32` bins:
+      - H100: **8.54 ms** vs `1,131.1 ms`, **132.43x** faster
+      - A100: **16.42 ms** vs `1,613.1 ms`, **98.22x** faster
+    - Train one tree, `N=1M`, `64` bins:
+      - H100: **8.68 ms** vs `1,001.5 ms`, **115.41x** faster
+      - A100: **16.18 ms** vs `1,571.3 ms`, **97.09x** faster
+    - Train one tree, `N=5M`, `32` bins:
+      - H100: **40.97 ms** vs `8,212.1 ms`, **200.44x** faster
+      - A100: **78.24 ms** vs `10,505.9 ms`, **134.28x** faster
+    - Infer `100` trees, `N=100k`:
+      - H100: **153.5 us** vs `735.9 us`, **4.79x** faster
+      - A100: **205.1 us** vs `981.3 us`, **4.78x** faster
+    - Infer `100` trees, `N=1M`:
+      - H100: **792.4 us** vs `3.03 ms`, **3.83x** faster
+      - A100: **2.46 ms** vs `4.69 ms`, **1.91x** faster
+  - **Multi-task GBDT (`F=64`, `32` bins, depth `6`, missing-value routing in training):**
+    - Train one tree, `N=100k`, `4` tasks:
+      - H100: **2.56 ms** vs `24.82 ms`, **9.70x** faster
+      - A100: **4.22 ms** vs `38.97 ms`, **9.23x** faster
+    - Train one tree, `N=500k`, `4` tasks:
+      - H100: **10.19 ms** vs `158.40 ms` (manual CUDA Graph), **15.55x** faster
+      - A100: **16.32 ms** vs `234.91 ms` (manual CUDA Graph), **14.39x** faster
+    - Train one tree, `N=500k`, `8` tasks:
+      - H100: **19.52 ms** vs `250.68 ms`, **12.84x** faster
+      - A100: **32.04 ms** vs `381.53 ms`, **11.91x** faster
+    - Train one tree, `N=1M`, `4` tasks:
+      - H100: **19.12 ms** vs `390.07 ms`, **20.40x** faster
+      - A100: **31.64 ms** vs `521.31 ms`, **16.48x** faster
+    - Train one tree, `N=1M`, `8` tasks:
+      - H100: **37.07 ms** vs `635.76 ms`, **17.15x** faster
+      - A100: **61.51 ms** vs `863.86 ms`, **14.04x** faster
+    - Infer `100` trees, `N=100k`, `8` tasks:
+      - H100: **118.5 us** vs `924.4 us`, **7.80x** faster
+      - A100: **218.5 us** vs `1.35 ms`, **6.16x** faster
+    - Infer `100` trees, `N=1M`, `8` tasks:
+      - H100: **942.9 us** vs `6.71 ms`, **7.12x** faster
+      - A100: **1.62 ms** vs `11.34 ms`, **6.99x** faster
 
 <p align="center">
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml/ml-tabular-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml/ml-tabular-1-light.svg"><img src="assets/bench/ml/ml-tabular-1-light.svg" alt="A100-40GB: Fused GPU PLE (us)" width="390"></picture>

@@ -79,9 +79,34 @@
     - The baseline is an offline-host PyTorch `2.17.0a0` alpha build with no verified public PyPI wheel. Results stay provisional until rerun on a pinned wheel.
     - The `torch.compile` harness is not checked in. The checked-in PyTorch scripts cover eager and manual CUDA Graph only.
     - The same files report A100 wins in `17/17` cells (**3.36x** geometric mean), but omit the PyTorch A100 latencies, so those ratios cannot be recomputed. They are separate from the A100-40GB / PyTorch `2.8.0+cu128` results above.
+- **Provisional dual-GPU tabular, leaf-wise GBDT and multi-task GBDT ([all cells, evidence and limits](benchmarks.md#55-multi-gpu-70b-live-serving-rl-speculative-decoding-sparse-moe-ep4ep8--multimodal-scorecards), [design](designs/ml/alien-p1b-tabular-gbdt-sm90a-design.md)):**
+  - These three suites are separate from the full-stack and oblivious GBDT result above. Do not combine their means.
+  - **At a Glance (geometric mean vs the fastest of three PyTorch arms per cell, `7` cells per suite):**
+    - [Tabular `PLE` / `NODE`](../bench/ml/results/h100/results_h100_tabular.json):
+      - H100: **1.55x** faster (**1.25x-1.95x** per cell)
+      - A100: **2.53x** faster (**1.09x-9.49x** per cell)
+    - [Leaf-wise GBDT](../bench/ml/results/h100/results_h100_gbdt_hist_leafwise.json):
+      - H100: **34.66x** faster (**3.83x-200.44x** per cell)
+      - A100: **27.16x** faster (**1.91x-134.28x** per cell)
+    - [Multi-task GBDT](../bench/ml/results/h100/results_h100_gbdt_multitask.json):
+      - H100: **12.08x** faster (**7.12x-20.40x** per cell)
+      - A100: **10.67x** faster (**6.16x-16.48x** per cell)
+  - **Absolute latency (H100):**
+    - Tabular: **46.6-501.6 us** per step vs `58.0-915.7 us`.
+    - Leaf-wise: **2.08-40.97 ms** per tree vs `31.94-8,212.14 ms` (`100k-5M` rows).
+    - Leaf-wise, `100` trees: **153.5-792.4 us** inference vs `735.9-3,032.0 us` (`100k-1M` rows).
+    - Multi-task: **2.56-37.07 ms** per tree vs `24.82-635.76 ms` (`100k-1M` rows, `4-8` tasks).
+    - Multi-task, `100` trees: **118.5-942.9 us** inference vs `924.4-6,711.6 us` (`100k-1M` rows, `8` tasks).
+  - **Limits:**
+    - The recorded comparator is PyTorch `2.17.0a0`, with no verified matching public wheel. Here all three PyTorch arms are checked in: [tabular](../bench/ml/recsys/bench_a100_tabular_pt.py), [leaf-wise](../bench/ml/recsys/bench_a100_gbdt_hist_leafwise_pt.py) and [multi-task](../bench/ml/recsys/bench_a100_gbdt_multitask_pt.py).
+    - GBDT checks the first tree's root split and samples four outputs against an untimed eager PyTorch reference (task `0` only for multi-task). This does not check the separately timed compiled arm.
+    - The tabular harness has no output parity check.
+    - The GBDT baselines are hand-written PyTorch, not XGBoost, LightGBM or CatBoost.
+    - The A100 has `79 GiB`. Do not mix these ratios with the A100-40GB / PyTorch `2.8.0+cu128` results above.
 - **Hardware Certification Scope:**
   - Unless marked provisional or H100, the single-GPU and 4-GPU live parity, sanitizer (`memcheck`, `synccheck`, `racecheck` `0/0/0`), and benchmark numbers above were measured on NVIDIA A100 (`sm_80`).
-  - The H100 full-stack and GBDT suites above ran live on Hopper `sm_90a`. The dual-architecture check is [`m45_p1b_recsys_gbdt_sm90a_cert_test.aln`](../tests/ml/recsys/cuda_layers/m45_p1b_recsys_gbdt_sm90a_cert_test.aln).
+  - The H100 full-stack and oblivious GBDT suites above ran live on Hopper `sm_90a`. The dual-architecture check is [`m45_p1b_recsys_gbdt_sm90a_cert_test.aln`](../tests/ml/recsys/cuda_layers/m45_p1b_recsys_gbdt_sm90a_cert_test.aln).
+  - The tabular, leaf-wise and multi-task suites ran live on both GPUs. Their dual-architecture check is [`m46_p1b_tabular_gbdt_sm90a_cert_test.aln`](../tests/ml/recsys/cuda_layers/m46_p1b_tabular_gbdt_sm90a_cert_test.aln).
   - The separate [43-cell H100 sweep](../bench/ml/results/results_h100_recsys.json) also ran live and is provisional.
   - Other Hopper (`sm_90a`, e.g. [`cuda_recsys_sm90a_pipe.aln`](../lib/ml/cuda_recsys_mods/cuda_recsys_sm90a_pipe.aln), `cuda_hstu_sm90a.aln`) and Blackwell (`sm_100`) PTX emitters are statically verified via `ptxas -v` (`0` stack / `0` spill / `0` warnings) and semantic PTX interpreters.
 
