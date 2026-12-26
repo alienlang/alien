@@ -3,6 +3,7 @@
 
 (module jtools.jsonl_par
   (import json :as json)
+  (import jtools.json_par :as jp)
   (export JsonlOpts jsonl-default-opts
           jsonl-opts-with-max-lines jsonl-opts-with-max-bytes jsonl-opts-with-max-depth
           jsonl-parse-par jsonl-parse-opts-par
@@ -459,7 +460,7 @@
       -> (pair i64 (pair i64 str))
     (if (fx>= i hi)
       (cons 0 (cons hi (strbuf-to-str out)))
-      (let* (((o1 !strbuf) (json/try-stringify-line-capped-into (vec-ref vals i) start-depth soft-cap out))
+      (let* (((o1 !strbuf) (jp/try-stringify-line-capped-into (vec-ref vals i) start-depth soft-cap out))
              (n1 (strbuf-len o1)))
         (if (fx= n1 1)
           (let ((code (byte (strbuf-to-str o1) 0)))
