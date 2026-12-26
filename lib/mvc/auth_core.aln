@@ -50,9 +50,9 @@
     (cat (u8be (fxshr n 56)) (u8be (fxshr n 48)) (u8be (fxshr n 40)) (u8be (fxshr n 32))
          (u8be (fxshr n 24)) (u8be (fxshr n 16)) (u8be (fxshr n 8)) (u8be n)))
 
-  ;; Big-endian value of the 8 bytes at off (callers only store values below 2^60; 0 when out of bounds).
+  ;; Big-endian value of the 8 bytes at off (values >= 2^60 or out-of-bounds return 0 without 61-bit wraparound).
   (def u64be-at ((s str) (off i64)) -> i64
-    (if (or (fx< off 0) (fx> off (fx- (len s) 8)))
+    (if (or (fx< off 0) (fx> off (fx- (len s) 8)) (fx>= (byte s off) 16))
       0
       (fxor (fxshl (bytes-u32be-at s off) 32) (bytes-u32be-at s (fx+ off 4)))))
 
@@ -155,20 +155,24 @@
   ;; The 6-byte authenticated header of an envelope under key id kid.
   (def auth-env-header ((kid i64)) -> str (cat "AW8E" (u8be 1) (u8be kid)))
 
-  ;; Seal pt under key (id kid) with nonce12; the AAD is the header followed by aad-tail.
+  ;; Seal pt under key (id kid in 1..255) with nonce12; the AAD is the header followed by aad-tail.
   (def auth-env-seal ((key cs/GcmSiv256Key) (kid i64) (nonce12 str) (aad-tail str) (pt str)) -> (res/Result str str)
-    (let ((h (auth-env-header kid)))
-      (match (cs/aes256-gcm-siv-seal key nonce12 (cat h aad-tail) pt)
-        ((res/Err _) (res/Err "auth: seal failed"))
-        ((res/Ok ct) (res/Ok (cat h nonce12 ct))))))
+    (if (or (fx< kid 1) (fx> kid 255))
+      (res/Err "auth: key id must be 1..255")
+      (let ((h (auth-env-header kid)))
+        (match (cs/aes256-gcm-siv-seal key nonce12 (cat h aad-tail) pt)
+          ((res/Err _) (res/Err "auth: seal failed"))
+          ((res/Ok ct) (res/Ok (cat h nonce12 ct)))))))
 
-  ;; Key id of a well-formed envelope header, or -1.
+  ;; Key id (1..255) of a well-formed envelope header, or -1.
   (def auth-env-kid ((env str)) -> i64
-    (if (and (fx>= (len env) 34) (string-eq-at env 0 "AW8E") (fx= (byte env 4) 1)) (byte env 5) -1))
+    (if (and (fx>= (len env) 34) (string-eq-at env 0 "AW8E") (fx= (byte env 4) 1) (fx>= (byte env 5) 1))
+      (byte env 5)
+      -1))
 
-  ;; Open env with key (id kid) and aad-tail; any header, length or tag failure is Err with no fallback.
+  ;; Open env with key (id kid in 1..255) and aad-tail; any header, length or tag failure is Err with no fallback.
   (def auth-env-open ((key cs/GcmSiv256Key) (kid i64) (env str) (aad-tail str)) -> (res/Result str str)
-    (if (not (fx= (auth-env-kid env) kid)) (res/Err "auth: envelope header")
+    (if (or (fx< kid 1) (fx> kid 255) (not (fx= (auth-env-kid env) kid))) (res/Err "auth: envelope header")
       (match (cs/aes256-gcm-siv-open key (sub env 6 18) (cat (sub env 0 6) aad-tail) (sub env 18 (len env)))
         ((res/Err _) (res/Err "auth: envelope open failed"))
         ((res/Ok pt) (res/Ok pt)))))
@@ -254,8 +258,8 @@
   ;; True iff SHA-256(presented) equals the stored digest (constant time).
   (def auth-chal-hash-ok-p ((presented str) (stored str)) -> bool (crypto/ct-eq (crypto/sha256 presented) stored))
 
-  ;; Counter shard 1 + (pk mod 16) of a challenge or session slot.
-  (def auth-shard ((pk i64)) -> i64 (fx+ 1 (fxmod pk 16)))
+  ;; Counter shard 1 + (pk mod 16) of a challenge or session slot (always in 1..16, even for negative pk).
+  (def auth-shard ((pk i64)) -> i64 (fx+ 1 (fxand pk 15)))
 
   ;; Identity index key SHA-256(u16be(len iss) || iss || u16be(len sub) || sub); Err beyond 65,535 bytes.
   (def auth-id-hash ((iss str) (sub str)) -> (res/Result str str)
@@ -273,9 +277,14 @@
   ;; Flow parameters fixed at begin and used by the finish (never the live configuration).
   (struct WaFlow (rp-id str) (origin str) (uv-required bool) (algs (list i64)) (purpose str) (uid i64) (epoch i64))
 
+  ;; Algorithm list as bytes (-7 -> 7, -8 -> 8) in O(N) via affine strbuf.
+  (def- algs-bytes-loop ((xs (list i64)) (sb !strbuf)) -> str
+    (if (null xs) (strbuf-to-str sb)
+      (algs-bytes-loop (cdr xs) (strbuf-push-byte! sb (fxand (fx- 0 (car xs)) 255)))))
+
   ;; Algorithm list as bytes (-7 -> 7, -8 -> 8).
-  (def- algs-bytes ((xs (list i64)) (acc str)) -> str
-    (if (null xs) acc (algs-bytes (cdr xs) (cat acc (u8be (fx- 0 (car xs)))))))
+  (def- algs-bytes ((xs (list i64))) -> str
+    (algs-bytes-loop xs (strbuf-new (if (null xs) 0 4))))
 
   ;; Algorithm list from bytes.
   (def- bytes-algs ((s str) (i i64) (acc (list i64))) -> (list i64)
@@ -284,17 +293,21 @@
   ;; Byte encoding of a WaFlow (version byte 1, length-prefixed fields).
   (def wa-flow-encode ((f WaFlow)) -> str
     (cat (u8be 1) (lp16 (waflow-rp-id f)) (lp16 (waflow-origin f)) (u8be (if (waflow-uv-required f) 1 0))
-         (lp16 (algs-bytes (waflow-algs f) "")) (lp16 (waflow-purpose f)) (u64be (waflow-uid f)) (u64be (waflow-epoch f))))
+         (lp16 (algs-bytes (waflow-algs f))) (lp16 (waflow-purpose f)) (u64be (waflow-uid f)) (u64be (waflow-epoch f))))
 
-  ;; Decode a WaFlow, or nil when malformed.
+  ;; Decode a WaFlow, or nil when malformed, non-canonical bool byte, or out-of-range 64-bit field (>= 2^60).
   (def wa-flow-decode ((s str)) -> (? WaFlow)
     (if (or (fx< (len s) 1) (not (fx= (byte s 0) 1))) nil
       (let* ((a (lp-read s 1)) (b (if (null a) nil (lp-read s (cdr a)))))
         (if (or (null a) (null b) (fx>= (cdr b) (len s))) nil
-          (let* ((uv (fx= (byte s (cdr b)) 1)) (c (lp-read s (fx+ (cdr b) 1))) (d (if (null c) nil (lp-read s (cdr c)))))
-            (if (or (null c) (null d) (not (fx= (fx+ (cdr d) 16) (len s)))) nil
-              (make-waflow (car a) (car b) uv (bytes-algs (car c) 0 nil) (car d)
-                (u64be-at s (cdr d)) (u64be-at s (fx+ (cdr d) 8)))))))))
+          (let ((uvb (byte s (cdr b))))
+            (if (and (not (fx= uvb 0)) (not (fx= uvb 1))) nil
+              (let* ((c (lp-read s (fx+ (cdr b) 1))) (d (if (null c) nil (lp-read s (cdr c)))))
+                (if (or (null c) (null d) (not (fx= (fx+ (cdr d) 16) (len s)))
+                        (fx>= (byte s (cdr d)) 16) (fx>= (byte s (fx+ (cdr d) 8)) 16))
+                  nil
+                  (make-waflow (car a) (car b) (fx= uvb 1) (bytes-algs (car c) 0 nil) (car d)
+                    (u64be-at s (cdr d)) (u64be-at s (fx+ (cdr d) 8)))))))))))
 
   ;; Parse decimal port value of s[i..n), returning -1 on any non-digit.
   (def- port-val ((s str) (i i64) (acc i64)) -> i64
@@ -418,7 +431,7 @@
               ((not (equal (obj-str obj "origin") origin)) (res/Err "webauthn: origin"))
               ((and (has obj "crossOrigin") (not (json/json-false-p (get obj "crossOrigin")))) (res/Err "webauthn: crossOrigin"))
               ((has obj "topOrigin") (res/Err "webauthn: topOrigin"))
-              ((null chal) (res/Err "webauthn: challenge"))
+              ((or (null chal) (fx= (len chal) 0)) (res/Err "webauthn: challenge"))
               (t (res/Ok chal))))))))
 
   ;; ---------------------------------------------------------------------------
@@ -490,14 +503,15 @@
   ;; A verified new credential (registration step 6 inputs).
   (struct WaNewCred (cred-id str) (alg i64) (pubkey str) (sign-count i64) (be bool) (bs bool) (uv bool))
 
-  ;; Check the attestation statement under the policy ('none-only or 'ignore-any).
+  ;; Check the attestation statement under the policy ('none-only or 'ignore-any); fail closed on unknown policy.
   (def- att-ok-p ((kvs (list (pair cb/CborV cb/CborV))) (policy sym)) -> bool
     (let ((fmt (cb/cbor-sub-text-of (cb/cbor-sub-get-text kvs "fmt"))) (st (cb/cbor-sub-get-text kvs "attStmt")))
       (and (cb/cbor-sub-text-keys-p kvs (list "fmt" "attStmt" "authData")) (not (null fmt)) (not (null st))
            (cb/cbor-sub-map-p st)
-           (if (eq policy 'ignore-any)
-             (and (fx>= (len fmt) 1) (fx<= (len fmt) 32))
-             (and (equal fmt "none") (null (cb/cbor-sub-entries st)))))))
+           (cond
+             ((eq policy 'none-only) (and (equal fmt "none") (null (cb/cbor-sub-entries st))))
+             ((eq policy 'ignore-any) (and (fx>= (len fmt) 1) (fx<= (len fmt) 32)))
+             (t nil)))))
 
   ;; Registration steps 3..5: attestationObject (<= 16 KiB), authData, credId == rawId, COSE key and offered alg.
   (def wa-check-registration ((flow WaFlow) (policy sym) (raw-id str) (att str)) -> (res/Result WaNewCred str)
@@ -542,9 +556,13 @@
       ((fx= alg -8) (and (fx= (len sig) 64) (eq (crypto/ed25519-verify pubkey msg sig) t)))
       (t nil)))
 
-  ;; Counter rule (step 6): 'ok when both are 0, 'advance when presented > stored, else 'regressed.
+  ;; Counter rule (step 6): 'ok when both are 0, 'advance when presented > stored >= 0, else 'regressed.
   (def wa-sign-count-outcome ((stored i64) (presented i64)) -> sym
-    (cond ((and (fx= stored 0) (fx= presented 0)) 'ok) ((fx> presented stored) 'advance) (t 'regressed)))
+    (cond
+      ((or (fx< stored 0) (fx< presented 0)) 'regressed)
+      ((and (fx= stored 0) (fx= presented 0)) 'ok)
+      ((fx> presented stored) 'advance)
+      (t 'regressed)))
 
   ;; Append WebAuthn {"type":"public-key","id":...} descriptors into an affine strbuf and close with "]".
   (def- descs-json-loop ((ids (list str)) (first bool) (sb !strbuf)) -> str
@@ -593,14 +611,31 @@
     (cat (u8be 1) (lp16 (str (factor-class f))) (lp16 (factor-cred f)) (u8be (if (factor-uv f) 1 0))
          (u8be (if (factor-regressed f) 1 0)) (u8be assurance)))
 
-  ;; Decode (factor . assurance), or nil when malformed or of an unknown class.
+  ;; Map a known factor class string to its symbol without interning untrusted strings.
+  (def- class-of-str ((s str)) -> (? sym)
+    (cond
+      ((equal s "password") 'password)
+      ((equal s "oidc") 'oidc)
+      ((equal s "passkey") 'passkey)
+      ((equal s "totp") 'totp)
+      ((equal s "recovery") 'recovery)
+      (t nil)))
+
+  ;; Decode (factor . assurance), or nil when malformed, unknown class, non-canonical bool byte, or assurance not in 1..2.
   (def auth-factor-decode ((s str)) -> (? (pair Factor i64))
     (if (or (fx< (len s) 1) (not (fx= (byte s 0) 1))) nil
       (let* ((a (lp-read s 1)) (b (if (null a) nil (lp-read s (cdr a)))))
         (if (or (null a) (null b) (not (fx= (fx+ (cdr b) 3) (len s)))) nil
-          (let ((c (sym (car a))))
-            (if (not (auth-class-sym-p c)) nil
-              (cons (make-factor c (car b) (fx= (byte s (cdr b)) 1) (fx= (byte s (fx+ (cdr b) 1)) 1)) (byte s (fx+ (cdr b) 2)))))))))
+          (let ((c (class-of-str (car a)))
+                (uvb (byte s (cdr b)))
+                (regb (byte s (fx+ (cdr b) 1)))
+                (asr (byte s (fx+ (cdr b) 2))))
+            (if (or (null c)
+                    (and (not (fx= uvb 0)) (not (fx= uvb 1)))
+                    (and (not (fx= regb 0)) (not (fx= regb 1)))
+                    (and (not (fx= asr 1)) (not (fx= asr 2))))
+              nil
+              (cons (make-factor c (car b) (fx= uvb 1) (fx= regb 1)) asr)))))))
 
   ;; The policy flags the table reads.
   (struct AuthPolicy (uv-is-mfa bool) (require-mfa bool))
