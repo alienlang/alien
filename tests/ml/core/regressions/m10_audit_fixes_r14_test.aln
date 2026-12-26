@@ -1417,7 +1417,7 @@
 ;; Gate R14-7: Ranking metrics tie-invariance, NDCG exp2 overflow & InfoNCE -inf guards
 ;; ---------------------------------------------------------------------------
 
-;; Verifies MEDIUM #9 in lib/ml/recsys_models.aln.
+;; Verifies MEDIUM #9 in lib/ml/recsys_core_mods/recsys_models.aln.
 (def- test-r14-7-metrics-and-infonce! () -> bool (!io !try)
   ;; 1. Constant scores across all 4 input permutations -> identical, never 1.0!
   (let ((s-const '(0.5 0.5 0.5 0.5))

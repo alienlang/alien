@@ -24,7 +24,7 @@ Explicit non-goals: zero PyTorch runtime interop, zero `src/` edits, zero breaki
 Built on three landed Wave 1 foundations:
 - `77c87f85f`: validated 256B-aligned `cuBLASLt` `<handle>+<elem_off>` sub-slicing (`rt_lt_parse_handle_off`), opt-in BF16 sweep (`ALIEN_ML_LT_BF16_SWEEP=1`), and stream-ordered pinned async DMA FFI.
 - `43b268454`: per-session `RtState`/`RtCudaCtx` scratch ownership and `O(n log n)` graph-patch overlap/segment-tree engine (`rt_cuda_cg_patch.h`).
-- `1d1a771e90` -> Wave 2B Pure-Alien port: hardened Hopper `sm_90a` Batch 1 kernels (`lib/ml/h100_b1_{qkv_rope,swiglu,flash_decode,fp8,fp8_wgmma,kvq}.aln`) with fail-closed `h100_cu_check_sm90a` guards.
+- `1d1a771e90` -> Wave 2B Pure-Alien port: hardened Hopper `sm_90a` Batch 1 kernels (`lib/ml/ptx_mods/h100_b1_{qkv_rope,swiglu,flash_decode,fp8,fp8_wgmma,kvq}.aln`) with fail-closed `h100_cu_check_sm90a` guards.
 
 ---
 
@@ -34,7 +34,7 @@ Modular C build rule: new C runtime code compiles as separate `.c`/`.o` translat
 
 ### 3.1 In-Process FFI Default, Session Registry, Exact-Shape Contract & Public API (`lib/ml/fast_infer.aln`)
 
-- `lib/ml/fast_infer.aln` is pure `!ffi` in-process zero-IPC FFI (up to `RT_FFI_MAX_CONTEXTS = 64` concurrent sessions, non-reusable monotonic 60-bit handle/model/ring IDs, `g_ffi_mu` serialization, exact-shape caching by default plus opt-in `lib/ml/graph_bucket.aln` bucketing).
+- `lib/ml/fast_infer.aln` is pure `!ffi` in-process zero-IPC FFI (up to `RT_FFI_MAX_CONTEXTS = 64` concurrent sessions, non-reusable monotonic 60-bit handle/model/ring IDs, `g_ffi_mu` serialization, exact-shape caching by default plus opt-in `lib/ml/gpu_mods/graph_bucket.aln` bucketing).
 - Drops `ml.cuda_graph_pool` to avoid daemon/socket/RecSys bloat; subprocess daemon execution lives in separate opt-in `lib/ml/fast_infer_daemon.aln` (`FastDaemonCtx`). Adds additive `rt-open-fast` / `ml-plan-*-fast!` to `lib/ml/exec_rt.aln`.
 
 ### 3.2 Single `RtCompiledPlan` Capture Transaction, Unique Boundary Storage, `REUSE_OUTS` Firewall & Closed Op Table

@@ -761,7 +761,7 @@
       (m8-pure-probe-src) "M8_PURE_CAPS_NONE_OK")
     (run-marker-check repo-dir
       "m8 pure --verify-native --caps none (verify_fusion_laws)"
-      (list alien "--verify-native" "--file" "lib/ml/verify_fusion_laws.aln" "--json")
+      (list alien "--verify-native" "--file" "lib/ml/gpu_mods/verify_fusion_laws.aln" "--json")
       nil "\"pure\":true,\"caps\":\"none\"")
     (run-mode-specs repo-dir alien (ml-modes)
       (ml-suites
@@ -1094,15 +1094,15 @@
 ;; Return the canonical list of all 10 formal ML modules verified by the turnkey verify target.
 (def verify-formal-modules () -> (list str)
   (list "lib/ml/shape.aln"
-        "lib/ml/verify_num.aln"
-        "lib/ml/verify_pytree.aln"
-        "lib/ml/verify_gpu.aln"
-        "lib/ml/verify_fusion_laws.aln"
-        "lib/ml/verify_paged_kv.aln"
-        "lib/ml/verify_infer.aln"
-        "lib/ml/verify_mem_plan.aln"
-        "lib/ml/verify_checkpoint.aln"
-        "lib/ml/verify_tbe_hstu.aln"))
+        "lib/ml/gpu_mods/verify_num.aln"
+        "lib/ml/gpu_mods/verify_pytree.aln"
+        "lib/ml/gpu_mods/verify_gpu.aln"
+        "lib/ml/gpu_mods/verify_fusion_laws.aln"
+        "lib/ml/gpu_mods/verify_paged_kv.aln"
+        "lib/ml/gpu_mods/verify_infer.aln"
+        "lib/ml/gpu_mods/verify_mem_plan.aln"
+        "lib/ml/gpu_mods/verify_checkpoint.aln"
+        "lib/ml/gpu_mods/verify_tbe_hstu.aln"))
 
 ;; Build env-pairs ensuring $HOME/.local/bin (Lean 4 / elan) is on PATH when present.
 (def verify-env-pairs () (!fs-ro !exec)
@@ -1265,7 +1265,7 @@
          (infer-status (if (and (equal (suite-status suites 3) "PASS") (equal (suite-status suites 4) "PASS")
                                 (equal (suite-status suites 5) "PASS") (equal (suite-status suites 6) "PASS"))
                          "PASS" "FAIL"))
-         (fl-rec (find-mod-rec mod-recs "lib/ml/verify_fusion_laws.aln"))
+         (fl-rec (find-mod-rec mod-recs "lib/ml/gpu_mods/verify_fusion_laws.aln"))
          (fl-status (if (and (equal (j/jget-str fl-rec "status" "FAIL") "PASS") dv-present (equal dv-status "PASS"))
                       "PASS" "FAIL")))
     (map "formal_theorems_and_vcs"

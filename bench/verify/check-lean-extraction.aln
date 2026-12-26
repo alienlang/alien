@@ -517,7 +517,7 @@
       "typed")
     (script-entry "recsys-serving" "bench/verify/ml/check-recsys-serving-extraction.aln" (list "--check")
       (list "bench/verify/ml/RecSysServingKernelExtracted.lean")
-      (list "lib/ml/recsys_serving_contracts.aln")
+      (list "lib/ml/recsys_serve_mods/recsys_serving_contracts.aln")
       (list "bench/verify/ml/RecSysServingKernelProofs.lean")
       "./bench/verify/ml/check-recsys-serving-extraction.aln --generate")
     (rv-entry "dcn-wide" "DcnWideExtracted" "bench/verify/ml/DcnWideExtracted.lean"
@@ -543,7 +543,7 @@
       "./bench/verify/run_verify.aln --emit-crypto-extraction DcnLaunchExtracted > bench/verify/ml/DcnLaunchExtracted.lean")
     (script-entry "ocp-mxfp-cdna4" "bench/verify/ml/check-ocp-mxfp-cdna4-extraction.aln" (list "--check")
       (list "bench/verify/ml/OcpMxfpCdna4Extracted.lean")
-      (list "lib/ml/ocp_mxfp_cdna4_contracts.aln")
+      (list "lib/ml/gpu_mods/ocp_mxfp_cdna4_contracts.aln")
       (list "bench/verify/ml/OcpMxfpCdna4Proofs.lean")
       "./bench/verify/ml/check-ocp-mxfp-cdna4-extraction.aln --generate")
     (script-entry "web-w7-vectors" "tools/scripts/gen-w7-vectors.aln" (list "--check")

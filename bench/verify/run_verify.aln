@@ -3675,7 +3675,7 @@
     (vec "MlMobileVisionTypedExtracted" 'extracted-typed "bench/verify/ml_mobile/MlMobileVisionTypedExtracted.lean"
       "bench/verify/ml_mobile/verify_vision.aln" nil)
     (vec "RecSysServingKernelExtracted" 'extracted-typed "bench/verify/ml/RecSysServingKernelExtracted.lean"
-         "lib/ml/recsys_serving_contracts.aln" nil)
+         "lib/ml/recsys_serve_mods/recsys_serving_contracts.aln" nil)
     (vec "DcnLaunchExtracted" 'extracted-typed "bench/verify/ml/DcnLaunchExtracted.lean"
          "lib/ml/cuda_rank_mods/cuda_dcn_tc_gemm.aln,lib/ml/cuda_rank_mods/cuda_dcn_tc_dyn.aln"
          "@manifest-slice-modules:bench/verify/ml/dcn_launch_roots.txt")
@@ -3686,7 +3686,7 @@
     (vec "FlashAttnLaunchExtracted" 'extracted-typed "bench/verify/ml/FlashAttnLaunchExtracted.lean"
          "lib/ml/plan_pattern_fuse.aln" "@manifest-slice-modules:bench/verify/ml/flash_attn_launch_roots.txt")
     (vec "OcpMxfpCdna4Extracted" 'extracted-typed "bench/verify/ml/OcpMxfpCdna4Extracted.lean"
-         "lib/ml/ocp_mxfp_cdna4_contracts.aln" nil)
+         "lib/ml/gpu_mods/ocp_mxfp_cdna4_contracts.aln" nil)
     (vec "AlienTypedPrelude" 'support-lib "bench/verify/AlienTypedPrelude.lean" nil nil)
     (vec "AlienSimp" 'tactic-pack "bench/verify/AlienSimp.lean" nil nil)
     (vec "Field25519Extracted" 'extracted-typed "bench/verify/crypto/Field25519Extracted.lean" "lib/crypto_field25519.aln"

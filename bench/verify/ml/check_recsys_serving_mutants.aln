@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; bench/verify/ml/check_recsys_serving_mutants.aln -- Tier A production fault gate
 ;;; Each case plants one semantic fault in a scratch copy of the shipped
-;;; lib/ml/recsys_serving_contracts.aln, re-runs build/alien --expand-macros and
+;;; lib/ml/recsys_serve_mods/recsys_serving_contracts.aln, re-runs build/alien --expand-macros and
 ;;; build/alien-lean --typed --import-prelude on that copy, then asks Lean two
 ;;; questions about the freshly extracted code. A concrete counterexample probe
 ;;; must compile, proving the mutant really admits the bad behavior, and the
@@ -15,7 +15,7 @@
 (import sh :as sh)
 
 ;; Shipped source the gate mutates in scratch copies.
-(def- source-path () -> str "lib/ml/recsys_serving_contracts.aln")
+(def- source-path () -> str "lib/ml/recsys_serve_mods/recsys_serving_contracts.aln")
 ;; Unchanged proof module compiled against each freshly extracted mutant.
 (def- proof-path () -> str "bench/verify/ml/RecSysServingKernelProofs.lean")
 

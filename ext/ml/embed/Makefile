@@ -13,10 +13,10 @@ EXTRA_LDFLAGS ?=
 CUDA_LIB_FLAGS ?= -lcuda -lcublasLt
 
 AE_PTX_SRCS := $(ALIEN_LIB_DIR)/common_util.aln $(ALIEN_LIB_DIR)/ml/cuda_ptx_util.aln \
-	$(ALIEN_LIB_DIR)/ml/ae_ptx_common.aln $(ALIEN_LIB_DIR)/ml/ae_ptx_flash.aln \
-	$(ALIEN_LIB_DIR)/ml/ae_ptx_norms.aln $(ALIEN_LIB_DIR)/ml/ae_ptx_ops.aln \
-	$(ALIEN_LIB_DIR)/ml/ae_ptx_pool.aln $(ALIEN_LIB_DIR)/ml/ae_ptx_vit.aln \
-	$(ALIEN_LIB_DIR)/ml/ae_ptx_all.aln
+	$(ALIEN_LIB_DIR)/ml/ptx_mods/ae_ptx_common.aln $(ALIEN_LIB_DIR)/ml/ptx_mods/ae_ptx_flash.aln \
+	$(ALIEN_LIB_DIR)/ml/ptx_mods/ae_ptx_norms.aln $(ALIEN_LIB_DIR)/ml/ptx_mods/ae_ptx_ops.aln \
+	$(ALIEN_LIB_DIR)/ml/ptx_mods/ae_ptx_pool.aln $(ALIEN_LIB_DIR)/ml/ptx_mods/ae_ptx_vit.aln \
+	$(ALIEN_LIB_DIR)/ml/ptx_mods/ae_ptx_all.aln
 AE_ENGINE_SRCS := ae_cuda_ffi.aln ae_safetensors.aln ae_gemm.aln ae_state.aln \
 	ae_loader.aln ae_forward.aln ae_validate.aln ae_engine.aln
 

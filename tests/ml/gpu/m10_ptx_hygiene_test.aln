@@ -926,16 +926,16 @@
   (list "lib/ml/shape.aln"
         "lib/ml/num.aln"
         "lib/ml/math_pure.aln"
-        "lib/ml/philox.aln"
+        "lib/ml/gpu_mods/philox.aln"
         "lib/ml/bin_codec.aln"
-        "lib/ml/verify_gpu.aln"
-        "lib/ml/verify_num.aln"
-        "lib/ml/verify_paged_kv.aln"
-        "lib/ml/verify_pytree.aln"
-        "lib/ml/verify_mem_plan.aln"
-        "lib/ml/verify_checkpoint.aln"
-        "lib/ml/verify_tbe_hstu.aln"
-        "lib/ml/featprep.aln"))
+        "lib/ml/gpu_mods/verify_gpu.aln"
+        "lib/ml/gpu_mods/verify_num.aln"
+        "lib/ml/gpu_mods/verify_paged_kv.aln"
+        "lib/ml/gpu_mods/verify_pytree.aln"
+        "lib/ml/gpu_mods/verify_mem_plan.aln"
+        "lib/ml/gpu_mods/verify_checkpoint.aln"
+        "lib/ml/gpu_mods/verify_tbe_hstu.aln"
+        "lib/ml/recsys_core_mods/featprep.aln"))
 
 ;; Locate the alien driver executable (prefer repo build/alien, fallback to PATH).
 (def- find-alien-exe () -> (? str) (!fs-ro !exec)

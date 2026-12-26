@@ -644,7 +644,7 @@
          (ab1 (parse-kv-i64 (cat (at rgc1 1) (at rgc1 2)) "ALLOC_BYTES="))
          (ab20 (parse-kv-i64 (cat (at rgc20 1) (at rgc20 2)) "ALLOC_BYTES="))
          (rgb (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "-O2" "--check-only" "--fail-on-opt-fallback" "--json"
-                                 "--opt-notes-fn" "ml.gbdt/scan-bins-for-leaf-log" "--file" "lib/ml/gbdt.aln") ""))
+                                 "--opt-notes-fn" "ml.gbdt/scan-bins-for-leaf-log" "--file" "lib/ml/recsys_core_mods/gbdt.aln") ""))
          (fem (check-public-emit-airl-scan-avoidance dir sf))
          (cwd0 (sh/cwd))
          (st-exe (if (stringp cwd0) (jp cwd0 "build/alien-compiler-selftest") ""))
@@ -668,7 +668,7 @@
                (cat "_rmv zero-alloc loop delta: ALLOC_BYTES(rep=20)=" (str ab20) " == ALLOC_BYTES(rep=1)=" (str ab1))
                (cat (at rgc1 2) (at rgc20 2))))
          (f6 (ck (and (fx= (at rgb 0) 0) (s/contains (at rgb 1) "\"bailout_count\":0"))
-               "lib/ml/gbdt.aln --fail-on-opt-fallback: ml.gbdt/scan-bins-for-leaf-log -> 0 bailouts" (cat (at rgb 1) (at rgb 2))))
+               "lib/ml/recsys_core_mods/gbdt.aln --fail-on-opt-fallback: ml.gbdt/scan-bins-for-leaf-log -> 0 bailouts" (cat (at rgb 1) (at rgb 2))))
          (f7 (ck (and (fx= (at rst 0) 0) (s/contains (at rst 1) "O2_R2_SELFTEST_OK:"))
                "pass-level selftest (live, fail-closed): tight-effect IRV + bf64 GFP + fmm + prof-iso (M1) + ptw gates (D2) + O(N) Big-O"
                (cat (at rst 1) (at rst 2))))

@@ -212,7 +212,7 @@
         (t (serve-imports (cdr forms) acc))))))
 
 ;; Collects the todo sources plus every ml.recsys_serve* module in their import closure;
-;; shells such as recsys_serve_cli that lib/ml/recsys_serve.aln never imports stay out.
+;; shells such as recsys_serve_cli that lib/ml/recsys_serve_mods/recsys_serve.aln never imports stay out.
 (def- recsys-serve-sources ((todo (list str)) (seen (map str bool)) (acc (list str)))
   -> (list str) (!fs-ro !try)
   (cond
@@ -273,8 +273,8 @@
          (_c (assert-eq (cat "caps-none --no-shake compile: " (at rc 2)) 0 (at rc 0)))
          (rr (sh/exec-cmd (list bin "--call" "main") ""))
          (_r (assert-eq (cat "caps-none probe run: " (at rr 2)) 0 (at rr 0))))
-    (let ((srcs (recsys-serve-sources (list "lib/ml/recsys_serve.aln") (map) nil)))
-      (assert-true "recsys_serve.aln is among the scanned sources" (has-str-p srcs "lib/ml/recsys_serve.aln"))
+    (let ((srcs (recsys-serve-sources (list "lib/ml/recsys_serve_mods/recsys_serve.aln") (map) nil)))
+      (assert-true "recsys_serve.aln is among the scanned sources" (has-str-p srcs "lib/ml/recsys_serve_mods/recsys_serve.aln"))
       (assert-true "recsys_serve helper sub-modules are scanned" (fx> (assert-no-dyn srcs 0) 1)))
     (assert-no-dyn (list "lib/ml/serve_pool.aln") 0)
     (print (cat "[PASS] Gate 0: recsys_serve + serve_pool compile and run under --caps none --no-shake with 0 !dyn"

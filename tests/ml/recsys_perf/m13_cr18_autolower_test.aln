@@ -156,8 +156,8 @@
            (_w (check "write pure probe" (sh/write-atomic pfile src 384)))
            (r (sh/exec-cmd (list "./build/alien" "--file" pfile "--caps" "none" "--lib-dir" "lib" "--check-only") "")))
       (check (cat "--caps none check: " (at r 1) (at r 2)) (fx= (at r 0) 0))
-      (check "0 !dyn in recsys_auto_lower" (not (has-code-dyn-p (s/split-lines (read-file "lib/ml/recsys_auto_lower.aln")))))
-      (check "0 !dyn in recsys_auto_graph" (not (has-code-dyn-p (s/split-lines (read-file "lib/ml/recsys_auto_graph.aln")))))
+      (check "0 !dyn in recsys_auto_lower" (not (has-code-dyn-p (s/split-lines (read-file "lib/ml/recsys_core_mods/recsys_auto_lower.aln")))))
+      (check "0 !dyn in recsys_auto_graph" (not (has-code-dyn-p (s/split-lines (read-file "lib/ml/recsys_core_mods/recsys_auto_graph.aln")))))
       (print "[PASS] Gate 1a: ml.recsys_auto_lower & ml.recsys_auto_graph pass --caps none with 0 !dyn")
       t)))
 
@@ -290,7 +290,7 @@
            (ok (rag/recsysroute-output-keys r-d32t))
            (fc (rag/recsysroute-cfg r-d32t))
            (pl (pdf/dcn-fused-plan fc '(1 2 3 4 5)))
-           (exec-src (read-file "lib/ml/recsys_auto_exec.aln")))
+           (exec-src (read-file "lib/ml/recsys_core_mods/recsys_auto_exec.aln")))
       (check "dcn-fuse L=2 input-keys match plan_dcn_fuse"
              (equal ik (list "x0" "w.0" "w.1" "b.0" "b.1" "head_w" "head_b" "y")))
       (check "dcn-fuse L=2 w.1 index == 2" (fx= (pdf/dcn-w-input fc 1) 2))

@@ -1,6 +1,6 @@
 ;;; tests/ml/recsys/m32_recsys_security_fuzz_test.aln -- Adversarial security hardening & deterministic fuzz suite
-;;; Covers lib/ml/recsys_serve_codec.aln, lib/ml/recsys_serve_bundle.aln, lib/ml/recsys_dataloader.aln,
-;;; lib/ml/recsys_serve_cli.aln, lib/ml/serve_pool.aln, lib/ml/recsys_serve_pool.aln, and live HTTP/1.1
+;;; Covers lib/ml/recsys_serve_mods/recsys_serve_codec.aln, lib/ml/recsys_serve_mods/recsys_serve_bundle.aln, lib/ml/recsys_serve_mods/recsys_dataloader.aln,
+;;; lib/ml/recsys_serve_mods/recsys_serve_cli.aln, lib/ml/serve_pool.aln, lib/ml/recsys_serve_mods/recsys_serve_pool.aln, and live HTTP/1.1
 ;;; loopback adversarial fuzzing against examples/ml/serve_recsys.aln.
 
 (import str :as strx)

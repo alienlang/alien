@@ -1,5 +1,5 @@
 ;;; tests/ml/recsys/m10_serve_recsys_e2e_test.aln -- Full live HTTP E2E test for production ACR
-;;; RecSys serving server (examples/ml/serve_recsys.aln) and pure core (lib/ml/recsys_serve.aln).
+;;; RecSys serving server (examples/ml/serve_recsys.aln) and pure core (lib/ml/recsys_serve_mods/recsys_serve.aln).
 ;;;
 ;;; Verifies:
 ;;;   1. Real --caps none --no-shake execution probe + pure codec/coalescer/telemetry/adversarial tests
@@ -382,10 +382,10 @@
     t))
 
 ;; ---------------------------------------------------------------------------
-;; Gate 1: Pure --caps none probe + unit & adversarial tests of lib/ml/recsys_serve.aln
+;; Gate 1: Pure --caps none probe + unit & adversarial tests of lib/ml/recsys_serve_mods/recsys_serve.aln
 ;; ---------------------------------------------------------------------------
 
-;; Verifies real --caps none --no-shake execution of lib/ml/recsys_serve.aln and tests pure codec/coalescer/telemetry.
+;; Verifies real --caps none --no-shake execution of lib/ml/recsys_serve_mods/recsys_serve.aln and tests pure codec/coalescer/telemetry.
 (def- test-pure-core! ((tmpdir str)) -> bool (!io !fs !fs-ro !exec !try)
   (let* ((probe-src (sh/path-join tmpdir "caps_none_probe.aln"))
          (probe-bin (sh/path-join tmpdir "caps_none_probe_bin")))

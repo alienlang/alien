@@ -1,5 +1,5 @@
 ;;; tests/ml/recsys/m32_recsys_http1_plain_test.aln -- Unit + live loopback RFC 9112 hardening tests
-;;; for lib/ml/recsys_http1_plain.aln (anti-smuggling, caps, Slowloris timeout, keep-alive, 0 FD leaks).
+;;; for lib/ml/recsys_serve_mods/recsys_http1_plain.aln (anti-smuggling, caps, Slowloris timeout, keep-alive, 0 FD leaks).
 ;;;
 ;;; Run:
 ;;;   ./build/alien --acr -O1 --lib-dir lib --file tests/ml/recsys/m32_recsys_http1_plain_test.aln --run main

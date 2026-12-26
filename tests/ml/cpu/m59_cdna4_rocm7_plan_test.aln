@@ -29,7 +29,7 @@
 (def- opt-in-dir ((dir str)) -> str (!io !fs-ro !exec !actors !try)
   (let* ((before (sys-readdir dir))
          (args (list "./build/alien" "--lib-dir" "lib" "--file"
-                     "lib/ml/cdna4_plan.aln" "-O2" "--check-only"
+                     "lib/ml/gpu_mods/cdna4_plan.aln" "-O2" "--check-only"
                      "--opt-notes" "--json" "--fail-on-opt-fallback"))
          (rs (sh/run-parallel 1 (list (vec "cdna4_plan" args
                                            (list (cons "TMPDIR" dir)) nil 180))))
