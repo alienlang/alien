@@ -1,0 +1,326 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; tests/multi_target/aarch64/a64_api_elf_opt_test.aln -- AArch64 API/RA/Terminator & ELF Compaction Gate
+;;; Validates:
+;;;   1. Static ELF64 chunk compactor (`xa-be-a64-ec-*` in `xa_be_a64_elf.aln`):
+;;;      - `LDUR X + LDUR X -> LDP X` (ascending & descending) + negative `t1==t2` / `t1==rn` guards
+;;;      - `MOVZ + LSLV/LSRV/RORV -> UBFM/UBFM/EXTR` + negative `k==64` guard
+;;;      - `TBZ/TBNZ +8; B lbl -> TBNZ/TBZ lbl` (`tbz14`/`tbz14-off`) inside +-32 KiB + OOB guard
+;;;      - Veneer-aware direct `cbr/b -> b26` redirection & dead-veneer collapse
+;;;   2. API/RA/Terminator optimizations (`xa_be_a64_api_{a,b}.aln`, `xa_be_a64_term.aln`):
+;;;      - `xa-be-a64-dedup-cold-stubs` folds duplicate framed `ccsw` trap bridges (`brk 0`)
+;;;      - `xa-be-a64-trim-frame` reclaims stack space down to exact GC-counted/uncounted floor
+;;;      - `xa-be-a64-dedup-tail-blks-ex` runs zero-overhead non-fallthrough suffix dedup at >=40 insns
+;;;      - End-to-end `-O2`/`-Os`/`-O2 -g`/`--verify-ir`/`--strict-binding` checks on sparse switches,
+;;;        dual-edge-copy branches, `f64` compound predicates, multi-return `-Os` shared epilogues,
+;;;        and late jump threading, plus live QEMU parity when available.
+;;; Usage: [ALIEN=...] [QEMU_AARCH64=...] [ALIEN_NO_SKIP=1] ./tests/multi_target/aarch64/a64_api_elf_opt_test.aln
+
+(import str :as s)
+(import sh :as sh)
+(import mt_test_helpers :only (env-or join-path find-qemu no-skip-strict-mode-p rd-u32 rd-u64))
+
+;; Record a PASS/FAIL assertion in `#(pass fail skip)` state `st`.
+(def- ao-chk ((st any) (ok bool) (label str) (detail str)) -> any !io
+  (if ok
+    (progn (print (cat "  [PASS] " label)) (vec (fx+ (at st 0) 1) (at st 1) (at st 2)))
+    (progn (print (cat "  [FAIL] " label ": " detail)) (vec (at st 0) (fx+ (at st 1) 1) (at st 2)))))
+
+;; Record a SKIP (or FAIL in strict no-skip mode) in `#(pass fail skip)`.
+(def- ao-skip ((st any) (msg str)) -> any (!io !exec)
+  (if (no-skip-strict-mode-p)
+    (ao-chk st nil msg "strict no-skip mode forbids skipping")
+    (progn (print (cat "  [SKIP] " msg)) (vec (at st 0) (at st 1) (fx+ (at st 2) 1)))))
+
+;; Count RX `PT_LOAD` size, `far-bc` pairs, `far-tbz` pairs, and `cbr->b` chains in a static AArch64 ELF64 binary.
+(def- audit-a64-exec ((path str)) -> any !fs-ro
+  (let* ((bs (read-file path))
+         (phoff (rd-u64 bs 32))
+         (phnum (fxand (rd-u32 bs 56) 65535))
+         (rx (find-rx-sz bs phoff 0 phnum 0))
+         (nw (fxshr (fx- rx 192) 2)))
+    (scan-exec-words bs 192 nw 0 0 0 0 rx)))
+
+;; Find RX `PT_LOAD` file size in ELF64 program header table.
+(def- find-rx-sz ((bs str) (phoff i64) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (let* ((o (fx+ phoff (fx* i 56)))
+           (pty (rd-u32 bs o))
+           (pflg (rd-u32 bs (fx+ o 4))))
+      (find-rx-sz bs phoff (fx+ i 1) n (if (and (fx= pty 1) (not (fx= (fxand pflg 1) 0))) (rd-u64 bs (fx+ o 32)) acc)))))
+
+;; Scan code words of a static AArch64 ELF64 RX segment for remaining far branches and `cbr->b` chains.
+(def- scan-exec-words ((bs str) (base i64) (nw i64) (i i64) (fbc i64) (ftbz i64) (cbrb i64) (rx i64)) -> any
+  (if (fx>= i nw) (vec rx fbc ftbz cbrb)
+    (let* ((w0 (rd-u32 bs (fx+ base (fxshl i 2))))
+           (has1 (fx< (fx+ i 1) nw))
+           (w1 (if has1 (rd-u32 bs (fx+ base (fxshl (fx+ i 1) 2))) 0))
+           (is-b1 (and has1 (fx= (fxand w1 4227858432) 335544320)))
+           (nfbc (if (and is-b1 (fx= (fxand w0 4294967280) 1409286208)) (fx+ fbc 1) fbc))
+           (nftbz (if (and is-b1 (fx= (fxand w0 2114453472) 905969728)) (fx+ ftbz 1) ftbz))
+           (is-cbr (or (fx= (fxand w0 4278190096) 1409286144) (fx= (fxand w0 4261412864) 3019898880)))
+           (d19 (if is-cbr (let ((u (fxand (fxshr w0 5) 524287))) (if (fx>= u 262144) (fx- u 524288) u)) 0))
+           (ti (fx+ i d19))
+           (ncbrb (if (and is-cbr (fx>= ti 0) (fx< ti nw) (not (fx= ti i))
+                           (fx= (fxand (rd-u32 bs (fx+ base (fxshl ti 2))) 4227858432) 335544320))
+                    (fx+ cbrb 1) cbrb)))
+      (scan-exec-words bs base nw (fx+ i 1) nfbc nftbz ncbrb rx))))
+
+;; Synthetic compiler-unit driver part 1: ELF64 chunk compactor positive, negative, veneer+cond, and tbz14-off tests.
+(def- unit-driver-part1 ((e-ok str) (e-neg str) (e-v1 str) (e-v2 str) (e-tbz str)) -> str
+  (cat
+    "(def ao-nops (n acc) (if (fx<= n 0) acc (ao-nops (fx- n 1) (cons '(nop) acc))))\n"
+    "(def ao-mk-chk (vbase ir)\n"
+    "  (xa-be-a64-stream-finish-chunk (xa-be-a64-stream-add-fn-ir ir vbase (list 0 (map) nil nil 0 nil))))\n"
+    "(def ao-run-units () (!io !fs !try)\n"
+    "  (let* ((vbase 4194304)\n"
+    "         (ir-c0 '((lbl \"_start\") (ldur-x 1 29 -16) (ldur-x 2 29 -8)\n"
+    "                  (ldur-x 4 29 -24) (ldur-x 3 29 -32)\n"
+    "                  (movz 16 5 0) (lslv 5 1 16)\n"
+    "                  (movz 16 7 0) (lsrv 6 2 16)\n"
+    "                  (movz 16 9 0) (rorv 7 3 16) (movz 16 0 0)\n"
+    "                  (tbz 1 3 \"ext_tgt\") (bcond \"eq\" \"ext_tgt\") (bcond \"ne\" \"ext_tgt\")\n"
+    "                  (movz 0 0 0) (ret)))\n"
+    "         (ir-c1 '((lbl \"ext_tgt\") (movz 0 42 0) (ret)))\n"
+    "         (elf0 (xa-be-a64-link-runtime-packed (list (ao-mk-chk vbase ir-c0) (ao-mk-chk vbase ir-c1)) nil nil nil))\n"
+    "         (_w0 (xa-obj-write-file \"" e-ok "\" (xa-chunks-to-bytes (cdr elf0))))\n"
+    "         (ir-n0 '((lbl \"_start\") (ldur-x 1 29 -16) (ldur-x 1 29 -8)\n"
+    "                  (ldur-x 2 2 -16) (ldur-x 3 2 -8)\n"
+    "                  (movz 16 64 0) (lslv 5 1 16)\n"
+    "                  (tbz 1 3 \"far_tgt\") (zeros 33000) (ret)))\n"
+    "         (ir-n1 '((lbl \"far_tgt\") (movz 0 1 0) (ret)))\n"
+    "         (elf1 (xa-be-a64-link-runtime-packed (list (ao-mk-chk vbase ir-n0) (ao-mk-chk vbase ir-n1)) nil nil nil))\n"
+    "         (_w1 (xa-obj-write-file \"" e-neg "\" (xa-chunks-to-bytes (cdr elf1))))\n"
+    "         (ir-v1a '((lbl \"_start\") (movz 0 0 0) (cmp-i 0 0) (bcond-far \"eq\" 98)\n"
+    "                   (movz 0 91 0) (movz 8 94 0) (svc 0)\n"
+    "                   (lbl \"c0_cbz\") (movz 0 0 0) (cmp-i 0 0) (cbz-far 0 99)\n"
+    "                   (movz 0 92 0) (movz 8 94 0) (svc 0)\n"
+    "                   (bcond \"eq\" 97) (lbl 98) (b \"ext_mid\") (lbl 97) (movz 0 99 0) (movz 8 94 0) (svc 0)\n"
+    "                   (bcond \"eq\" 96) (lbl 99) (b \"ext_ok\") (lbl 96) (movz 0 97 0) (movz 8 94 0) (svc 0)))\n"
+    "         (ir-v1b '((lbl \"ext_mid\") (b \"c0_cbz\") (lbl \"ext_ok\") (movz 0 42 0) (movz 8 94 0) (svc 0)))\n"
+    "         (elf-v1 (xa-be-a64-link-runtime-packed (list (ao-mk-chk vbase ir-v1a) (ao-mk-chk vbase ir-v1b)) nil '((align8) (lbl \"z\") (u64 0)) nil))\n"
+    "         (_wv1 (xa-obj-write-file \"" e-v1 "\" (xa-chunks-to-bytes (cdr elf-v1))))\n"
+    "         (ir-v2a '((lbl \"_start\") (movz 0 1 0) (cmp-i 0 1) (tbnz-far 0 0 99)\n"
+    "                   (movz 0 93 0) (movz 8 94 0) (svc 0)\n"
+    "                   (bcond \"eq\" 97) (lbl 99) (b \"ext_far_ok\") (lbl 97) (movz 0 99 0) (movz 8 94 0) (svc 0)))\n"
+    "         (ir-v2b '((zeros 34000) (lbl \"ext_far_ok\") (movz 0 42 0) (movz 8 94 0) (svc 0)))\n"
+    "         (elf-v2 (xa-be-a64-link-runtime-packed (list (ao-mk-chk vbase ir-v2a) (ao-mk-chk vbase ir-v2b)) nil '((align8) (lbl \"z\") (u64 0)) nil))\n"
+    "         (_wv2 (xa-obj-write-file \"" e-v2 "\" (xa-chunks-to-bytes (cdr elf-v2))))\n"
+    "         (ir-tbz (append '((lbl \"_start\") (movz 0 8 0) (tbnz-far 0 3 10)\n"
+    "                           (movz 0 91 0) (movz 8 94 0) (svc 0)\n"
+    "                           (lbl 20) (movz 0 42 0) (movz 8 94 0) (svc 0))\n"
+    "                         (ao-nops 8155 '((lbl 10) (tbnz-far 0 3 20)\n"
+    "                                         (movz 0 92 0) (movz 8 94 0) (svc 0)\n"
+    "                                         (tbnz-far 0 3 30)))\n"
+    "                         (ao-nops 8185 '((lbl 30) (movz 0 93 0) (movz 8 94 0) (svc 0)))))\n"
+    "         (elf-tbz (xa-be-a64-link-runtime-packed (list (ao-mk-chk vbase ir-tbz)) nil '((align8) (lbl \"z\") (u64 0)) nil))\n"
+    "         (_wtbz (xa-obj-write-file \"" e-tbz "\" (xa-chunks-to-bytes (cdr elf-tbz))))\n"))
+
+;; Synthetic compiler-unit driver part 2: framed ccsw trap dedup (+ negative guards), trim-frame floor, and >=40-insn tail dedup.
+(def- unit-driver-part2 () -> str
+  (cat
+    "         (tr-ir (append '((lbl \"xfn_t\") (cbz 0 10) (cbz 1 20) (movz 0 0 0) (ret)\n"
+    "                          (lbl 10) (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 48)\n"
+    "                          (movz 16 5 0) (stur-x 16 29 -8) (movz 16 7 0) (stp-off 16 16 29 -6)\n"
+    "                          (stp-off 16 16 29 -4) (stur-x 16 29 -16) (bl \"rt_err_type\") (brk 0)\n"
+    "                          (lbl 20) (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 48)\n"
+    "                          (movz 16 5 0) (stur-x 16 29 -8) (movz 16 7 0) (stp-off 16 16 29 -6)\n"
+    "                          (stp-off 16 16 29 -4) (stur-x 16 29 -16) (bl \"rt_err_type\") (brk 0))\n"
+    "                        (ao-nops 16 nil)))\n"
+    "         (n-brk (xa-be-a64-ir-count-op-loop (xa-be-a64-dedup-cold-stubs tr-ir) 'brk 0))\n"
+    "         (tr-big (append '((lbl \"xfn_tb\") (cbz 0 10) (cbz 1 20) (lbl 1) (movz 0 0 0) (ret)\n"
+    "                           (lbl 10) (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16)\n"
+    "                           (tbz 0 0 1) (bl \"rt_err_type\") (brk 0)\n"
+    "                           (lbl 20) (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16)\n"
+    "                           (tbz 0 0 1) (bl \"rt_err_type\") (brk 0))\n"
+    "                         (ao-nops 8020 nil)))\n"
+    "         (n-brk-big (xa-be-a64-ir-count-op-loop (xa-be-a64-dedup-cold-stubs tr-big) 'brk 0))\n"
+    "         (tr-esc (append '((lbl \"xfn_te\") (cbz 0 10) (cbz 1 20) (lbl 1) (movz 0 0 0) (ret)\n"
+    "                           (lbl 10) (stp-pre 29 30 31 -2) (mov-rr 29 31) (b 1) (brk 0)\n"
+    "                           (lbl 20) (stp-pre 29 30 31 -2) (mov-rr 29 31) (b 1) (brk 0))\n"
+    "                         (ao-nops 16 nil)))\n"
+    "         (n-brk-esc (xa-be-a64-ir-count-op-loop (xa-be-a64-dedup-cold-stubs tr-esc) 'brk 0))\n"
+    "         (fr-test (vec 0 t nil 0 0 2 0 0 0 0 0 0 0 0 0 0 64 0 nil 0 nil 0 0 0 48 nil 0))\n"
+    "         (tf-in '((lbl \"xfn_f\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 64)\n"
+    "                  (movz 16 2 0) (stur-x 16 29 -8) (movz 16 7 0) (stp-off 16 16 29 -3)\n"
+    "                  (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))\n"
+    "         (tf-out (xa-be-a64-trim-frame tf-in fr-test))\n"
+    "         (tf-ok (not (null (member '(sub-i 31 31 32) tf-out))))\n"
+    "         (dt-ir (append '((lbl \"xfn_d\") (cbz 0 10) (cbz 1 20) (movz 0 1 0) (add-i 0 0 8) (add-i 0 0 16) (b 30)\n"
+    "                          (lbl 10) (movz 0 2 0) (add-i 0 0 8) (add-i 0 0 16) (b 30)\n"
+    "                          (lbl 20) (add-i 0 0 8) (add-i 0 0 16) (b 30) (lbl 30) (ret))\n"
+    "                        (ao-nops 32 nil)))\n"
+    "         (dt-out (xa-be-a64-dedup-tail-blks-ex dt-ir \"xfn_d\" nil))\n"
+    "         (dt-ok (fx< (xa-list-len dt-out) (xa-list-len dt-ir))))\n"
+    "    (if (and (fx= n-brk 1) (fx= n-brk-big 2) (fx= n-brk-esc 2) tf-ok dt-ok) (print \"UNITS_OK\")\n"
+    "      (error (format-sexp (list 'unit-fail n-brk n-brk-big n-brk-esc tf-ok dt-ok))))))\n"))
+
+;; Combine synthetic compiler-unit driver parts.
+(def- unit-driver-src ((e-ok str) (e-neg str) (e-v1 str) (e-v2 str) (e-tbz str)) -> str
+  (cat (unit-driver-part1 e-ok e-neg e-v1 e-v2 e-tbz) (unit-driver-part2)))
+
+;; End-to-end AArch64 test program exercising sparse switches, boolean joins, dual-edge-copy branches,
+;; compound f64 comparisons (`ueq`/`one`), multi-return framed functions, and GC64K pressure.
+(def- e2e-src () -> str
+  (cat
+    "(def- sw-bool ((k i64)) -> bool\n"
+    "  (case k ((0 3 7 15) t) ((1 2 9) nil) (else (fx= (fxand k 1) 0))))\n"
+    "(def- dual-edge-loop ((i i64) (a i64) (b i64)) -> i64\n"
+    "  (if (fx<= i 0) (fx+ a b)\n"
+    "    (if (sw-bool i)\n"
+    "      (dual-edge-loop (fx- i 1) (fx+ b 3) (fx+ a 1))\n"
+    "      (dual-edge-loop (fx- i 1) (fx+ a 5) (fx- b 2)))))\n"
+    "(def- fp-cmp-mix ((x f64) (y f64)) -> i64\n"
+    "  (let ((a (if (or (f64= x y) (not (f64= x x))) 11 22))\n"
+    "        (b (if (and (f64= x x) (not (f64= x y))) 33 44)))\n"
+    "    (fx+ a b)))\n"
+    "(def- multi-ret-framed ((n i64) (xs any)) -> i64\n"
+    "  (cond\n"
+    "    ((fx< n 0) (fx+ 1 (len xs)))\n"
+    "    ((fx= n 0) (fx+ 2 (len (cons n xs))))\n"
+    "    ((fx= n 1) (fx+ 3 (len (cons 9 xs))))\n"
+    "    ((fx= n 2) (fx+ 4 (len (cons 8 (cons n xs)))))\n"
+    "    (t (fx+ (dual-edge-loop n 1 2) (len (cons n xs))))))\n"
+    "(def xa-cli-main () !io\n"
+    "  (let* ((r0 (multi-ret-framed 40 nil))\n"
+    "         (r1 (multi-ret-framed 0 (list 1 2)))\n"
+    "         (r2 (multi-ret-framed 2 (list 3 4 5)))\n"
+    "         (r3 (fp-cmp-mix 1.5 1.5))\n"
+    "         (r4 (fp-cmp-mix 1.5 2.5))\n"
+    "         (r5 (fp-cmp-mix (/ 0.0 0.0) 1.0)))\n"
+    "    (print (str (fx+ (fx+ r0 r1) (fx+ (fx+ r2 r3) (fx+ r4 r5)))))))\n"))
+
+;; Verify synthetic ELF64 positive & negative compaction machine words emitted by `unit-driver-src`.
+(def- check-synthetic-elfs ((st any) (e-ok str) (e-neg str)) -> any (!io !fs-ro)
+  (let* ((b0 (read-file e-ok))
+         (w0 (rd-u32 b0 192)) (w1 (rd-u32 b0 196))
+         (w2 (rd-u32 b0 200)) (w3 (rd-u32 b0 204)) (w4 (rd-u32 b0 208))
+         (w5 (rd-u32 b0 216)) (w6 (rd-u32 b0 220)) (w7 (rd-u32 b0 224))
+         ;; Expected compacted words at _start:
+         ;; w0: ldp x1, x2, [x29, #-16]  (imm7=-2=126)
+         ;; w1: ldp x3, x4, [x29, #-32]  (imm7=-4=124)
+         ;; w2: ubfm x5, x1, #59, #58    (lsl #5)
+         ;; w3: ubfm x6, x2, #7, #63     (lsr #7)
+         ;; w4: extr x7, x3, x3, #9      (ror #9)
+         ;; w5: tbz x1, #3, ext_tgt      (short tbz14!)
+         ;; w6: b.eq ext_tgt             (short br19, dead veneer collapsed!)
+         ;; w7: b.ne ext_tgt             (direct br19!)
+         (exp-w0 (fxor 2839543808 (fxor (fxshl 126 15) (fxor (fxshl 2 10) (fxor (fxshl 29 5) 1)))))
+         (exp-w1 (fxor 2839543808 (fxor (fxshl 124 15) (fxor (fxshl 4 10) (fxor (fxshl 29 5) 3)))))
+         (exp-w2 (fxor 3544186880 (fxor (fxshl 59 16) (fxor (fxshl 58 10) (fxor (fxshl 1 5) 5)))))
+         (exp-w3 (fxor 3544251392 (fxor (fxshl 7 16) (fxor (fxshl 2 5) 6))))
+         (exp-w4 (fxor 2478833664 (fxor (fxshl 3 16) (fxor (fxshl 9 10) (fxor (fxshl 3 5) 7)))))
+         (st (ao-chk st (and (fx= w0 exp-w0) (fx= w1 exp-w1))
+               "Static ELF LDUR+LDUR -> LDP (ascending & descending offsets)"
+               (cat "w0=" (str w0) "/" (str exp-w0) " w1=" (str w1) "/" (str exp-w1))))
+         (st (ao-chk st (and (fx= w2 exp-w2) (fx= w3 exp-w3) (fx= w4 exp-w4))
+               "Static ELF MOVZ + LSLV/LSRV/RORV -> UBFM/UBFM/EXTR"
+               (cat "w2=" (str w2) " w3=" (str w3) " w4=" (str w4))))
+         (st (ao-chk st (and (fx= (fxand w5 2113929216) 905969664)
+                             (fx= (fxand w6 4278190096) 1409286144) (fx= (fxand w6 15) 0)
+                             (fx= (fxand w7 4278190096) 1409286144) (fx= (fxand w7 15) 1))
+               "Static ELF TBZ+8;B -> short TBZ14 & veneer redirect + dead-veneer collapse"
+               (cat "w5=" (str w5) " w6=" (str w6) " w7=" (str w7))))
+         ;; Negative controls in e-neg: all 4 pairs stay unfused (LDUR t1==t2, LDUR t1==rn, MOVZ #64+LSLV, TBZ OOB)
+         (b1 (read-file e-neg))
+         (n0 (rd-u32 b1 192)) (n1 (rd-u32 b1 196))
+         (n2 (rd-u32 b1 200)) (n3 (rd-u32 b1 204))
+         (n4 (rd-u32 b1 208)) (n5 (rd-u32 b1 212))
+         (n6 (rd-u32 b1 216)) (n7 (rd-u32 b1 220)))
+    (ao-chk st (and (fx= (fxand n0 4292873216) 4164943872) (fx= (fxand n1 4292873216) 4164943872)
+                    (fx= (fxand n2 4292873216) 4164943872) (fx= (fxand n3 4292873216) 4164943872)
+                    (fx= (fxand n4 4292870144) 3531603968) (fx= (fxand n5 4292931584) 2596282368)
+                    (fx= (fxand n6 2114453472) 905969728) (fx= (fxand n7 4227858432) 335544320))
+      "Static ELF negative guards: LDUR t1==t2 / t1==rn, MOVZ #64+LSLV, TBZ >32KiB stay unfused"
+      (cat "n=(" (str n0) "," (str n2) "," (str n4) "," (str n6) ")"))))
+
+;; Verify `tbz14-off` forward/backward local-offset encoding & OOB guard, plus live QEMU runs for veneer+cond & `tbz14-off`.
+(def- check-veneer-and-tbz14-off ((st any) (e-v1 str) (e-v2 str) (e-tbz str) (qemu any)) -> any (!io !fs-ro !exec)
+  (let* ((bt (read-file e-tbz))
+         (wf (rd-u32 bt 196))
+         (df-u (fxand (fxshr wf 5) 16383))
+         (df (if (fx>= df-u 8192) (fx- df-u 16384) df-u))
+         (bi (fx+ 1 df))
+         (wb (rd-u32 bt (fx+ 192 (fxshl bi 2))))
+         (db-u (fxand (fxshr wb 5) 16383))
+         (db (if (fx>= db-u 8192) (fx- db-u 16384) db-u))
+         (wo0 (rd-u32 bt (fx+ 192 (fxshl (fx+ bi 4) 2))))
+         (wo1 (rd-u32 bt (fx+ 192 (fxshl (fx+ bi 5) 2))))
+         (st (ao-chk st (and (fx= (fxand wf 2113929216) 905969664) (fx= (fxand wf 16777216) 16777216)
+                             (fx= df 8162) (fx= (fxand wb 2113929216) 905969664) (fx= (fxand wb 16777216) 16777216)
+                             (fx= db -8158) (fx= (fxand wo0 2114453472) 905969728) (fx= (fxand wo1 4227858432) 335544320))
+               "Static ELF tbz14-off fwd/bwd local-offset boundaries (+8162/-8158) & OOB (+8185) guard"
+               (cat "wf=" (str wf) " df=" (str df) " wb=" (str wb) " db=" (str db) " wo0=" (str wo0) " wo1=" (str wo1)))))
+    (if (null qemu)
+      (ao-skip st "live qemu-aarch64 veneer+cond (in-range bcond/cbz + OOB tbz) & tbz14-off exit==42: qemu-aarch64 not found")
+      (let* ((_ch (sys-exec (list "/bin/chmod" "+x" e-v1 e-v2 e-tbz) ""))
+             (qv1 (sys-exec (list qemu e-v1) ""))
+             (qv2 (sys-exec (list qemu e-v2) ""))
+             (qtb (sys-exec (list qemu e-tbz) "")))
+        (ao-chk st (and (fx= (nth 0 qv1) 42) (fx= (nth 0 qv2) 42) (fx= (nth 0 qtb) 42))
+          "live qemu-aarch64 veneer+cond (bcond/cbz in-range & tbz >32KiB OOB) + tbz14-off fwd/bwd all exit 42"
+          (cat "rc=(" (str (nth 0 qv1)) "," (str (nth 0 qv2)) "," (str (nth 0 qtb)) ")"))))))
+
+;; Run full suite inside isolated temp dir `tmp`; returns `#(pass fail skip)`.
+(def- run-all-in-tmp ((tmp str) (alien str) (irv str) (qemu any)) -> any (!io !fs !exec !try)
+  (let* ((e-ok (join-path tmp "ec_ok.elf")) (e-neg (join-path tmp "ec_neg.elf"))
+         (e-v1 (join-path tmp "ec_v1.elf")) (e-v2 (join-path tmp "ec_v2.elf")) (e-tbz (join-path tmp "ec_tbz.elf"))
+         (drv (join-path tmp "drv.aln")) (drv-bin (join-path tmp "drv_bin"))
+         (src (join-path tmp "e2e.aln"))
+         (b-o1 (join-path tmp "e2e_o1")) (b-o2 (join-path tmp "e2e_o2"))
+         (b-o2g (join-path tmp "e2e_o2g")) (b-os (join-path tmp "e2e_os"))
+         (b-iv (join-path tmp "e2e_iv"))
+         (st (vec 0 0 0)))
+    (write-file drv (cat (read-file "build/xa_compiler_all.aln") "\n" (unit-driver-src e-ok e-neg e-v1 e-v2 e-tbz)))
+    (write-file src (e2e-src))
+    (let* ((rc-d (sys-exec (list alien "--file" drv "--out-elf" drv-bin) ""))
+           (r-d (if (fx= (nth 0 rc-d) 0) (sys-exec (list drv-bin "--call" "ao-run-units") "") rc-d))
+           (d-ok (and (fx= (nth 0 r-d) 0) (not (fx< (string-find (nth 1 r-d) "UNITS_OK" 0) 0))))
+           (st (ao-chk st d-ok
+                 "Compiler unit checks: framed ccsw trap dedup (+ >=8000/escape guards), trim-frame floor, >=40-insn tail dedup"
+                 (cat (nth 1 r-d) " " (nth 2 r-d))))
+           (st (if d-ok (check-synthetic-elfs st e-ok e-neg) st))
+           (st (if d-ok (check-veneer-and-tbz14-off st e-v1 e-v2 e-tbz qemu) st))
+           (r1 (sys-exec (list alien "--target" "aarch64-linux" "-O1" "--file" src "--out-elf" b-o1) ""))
+           (r2 (sys-exec (list alien "--target" "aarch64-linux" "-O2" "--file" src "--out-elf" b-o2) ""))
+           (rg (sys-exec (list alien "--target" "aarch64-linux" "-O2" "-g" "--file" src "--out-elf" b-o2g) ""))
+           (rs (sys-exec (list alien "--target" "aarch64-linux" "-Os" "--file" src "--out-elf" b-os) ""))
+           (st (ao-chk st (and (fx= (nth 0 r1) 0) (fx= (nth 0 r2) 0) (fx= (nth 0 rg) 0) (fx= (nth 0 rs) 0))
+                 "Compile AArch64 e2e program across -O1/-O2/-O2-g/-Os" (nth 2 r2)))
+           (a-o2 (audit-a64-exec b-o2)) (a-o2g (audit-a64-exec b-o2g)) (a-os (audit-a64-exec b-os))
+           (st (ao-chk st (and (fx< (at a-os 0) (at a-o2 0)) (fx<= (at a-o2 1) 2) (fx<= (at a-os 1) 2))
+                 (cat "AArch64 -Os shrinks RX below -O2 & compacts far branches (os="
+                      (str (at a-os 0)) " B < o2=" (str (at a-o2 0)) " B, far-bc="
+                      (str (at a-o2 1)) "/" (str (at a-os 1)) ")")
+                 (cat "os=" (str (at a-os 0)) " o2=" (str (at a-o2 0)))))
+           (bs2 (read-file b-o2)) (bs2g (read-file b-o2g))
+           (st (ao-chk st (and (fx= (at a-o2 0) (at a-o2g 0))
+                               (equal (sub bs2 192 (at a-o2 0)) (sub bs2g 192 (at a-o2g 0))))
+                 "AArch64 -O2 stripped vs -O2 -g exact byte-for-byte .text parity"
+                 (cat "rx=" (str (at a-o2 0)) "/" (str (at a-o2g 0)))))
+           (st (if (not (sh/exec-p irv))
+                 (ao-skip st "alien-ir-verify --arch aarch64 --strict-binding: build/alien-ir-verify not found")
+                 (let* ((riv1 (sys-exec (list alien "--target" "aarch64-linux" "-O2" "--verify-ir" "--file" src "--out-elf" b-iv) ""))
+                        (riv2 (sys-exec (list irv "--arch" "aarch64" "--strict-binding" "--file" src) "")))
+                   (ao-chk st (and (fx= (nth 0 riv1) 0) (fx= (nth 0 riv2) 0))
+                     "AArch64 -O2 --verify-ir & alien-ir-verify --arch aarch64 --strict-binding pass"
+                     (cat (nth 2 riv1) " " (nth 1 riv2) " " (nth 2 riv2)))))))
+      (if (null qemu)
+        (ao-skip st "live qemu-aarch64 -O1==-O2==-Os==GC64K parity: qemu-aarch64 not found on PATH/QEMU_AARCH64")
+        (let* ((q1 (sys-exec (list qemu b-o1) "")) (q2 (sys-exec (list qemu b-o2) ""))
+               (qs (sys-exec (list qemu b-os) "")) (qk (sys-exec (list qemu b-o2 "--gc-size" "65536") ""))
+               (v1 (s/trim (nth 1 q1))) (v2 (s/trim (nth 1 q2))) (vs (s/trim (nth 1 qs))) (vk (s/trim (nth 1 qk))))
+          (ao-chk st (and (fx= (nth 0 q1) 0) (fx= (nth 0 q2) 0) (fx= (nth 0 qs) 0) (fx= (nth 0 qk) 0)
+                          (fx> (len v1) 0) (equal v1 v2) (equal v1 vs) (equal v1 vk))
+            (cat "live qemu-aarch64 -O1==-O2==-Os==GC64K parity (val=" v1 ")")
+            (cat "vals=(" v1 "," v2 "," vs "," vk ")")))))))
+
+;; Entrypoint: allocate isolated temp dir via `sh/with-temp-dir` and print summary status.
+(def xa-cli-main () (!io !fs !exec !try)
+  (let* ((alien (env-or "ALIEN" "./build/alien"))
+         (irv (env-or "ALIEN_IR_VERIFY" "./build/alien-ir-verify"))
+         (qemu (find-qemu))
+         (st (sh/with-temp-dir "a64_api_elf_opt" (lambda (tmp) (run-all-in-tmp tmp alien irv qemu))))
+         (pass (at st 0)) (fail (at st 1)) (skip (at st 2)))
+    (print (cat "=== a64_api_elf_opt_test: PASS=" (str pass) " FAIL=" (str fail) " SKIP=" (str skip)
+                (if (and (fx= fail 0) (fx> skip 0)) " PASSED-WITH-SKIPS ===" " ===")))
+    (if (fx> fail 0) 1 0)))
