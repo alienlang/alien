@@ -179,6 +179,130 @@
     (check "abort with queued bytes: one RESET_STREAM" (and (fx= (count-of open 4 0) 1) (fx= (count-of open 5 0) 1)))
     (fx+ (len done) (len open))))
 
+;; Build n rapid peer bidi stream cancellations (STOP_SENDING + RESET_STREAM per stream).
+(def- rapid-reset-frames ((k i64) (n i64) (acc (list q/QFrame))) -> (list q/QFrame)
+  (if (fx>= k n) (reverse acc)
+    (rapid-reset-frames (fx+ k 1) n
+      (cons (q/FResetStream (fx* 4 k) 0 0) (cons (q/FStopSending (fx* 4 k) 0) acc)))))
+
+;; STREAM + RESET_STREAM frames for n peer unidirectional streams of 100 bytes each.
+(def- uni-reset-frames ((k i64) (n i64) (acc (list q/QFrame))) -> (list q/QFrame)
+  (if (fx>= k n) (reverse acc)
+    (let ((sid (fx+ 2 (fx* 4 k))))
+      (uni-reset-frames (fx+ k 1) n (cons (q/FResetStream sid 0 100) (cons (q/FStream sid 0 "x" nil) acc))))))
+
+;; Rapid stream reset (STOP_SENDING + RESET_STREAM) without a flush must not grow the queued 1-RTT frames without bound:
+;; from pendq-cap queued frames on, closed streams earn no new credit, so a peer that ignores its limit gets
+;; STREAM_LIMIT_ERROR (4). Limits raised many times are queued once each.
+(def- rapid-reset-pending-bound-check () -> i64
+  (let* ((cfg (q/make-quicconfig "" "" "w14b" 0 30000 1048576 262144 100))
+         (tiny (q/make-quicconfig "" "" "w14b" 0 30000 20000 262144 100))
+         (r1 (q/quic-debug-frames cfg nil 2 (rapid-reset-frames 0 1000 nil)))
+         (r4 (q/quic-debug-frames cfg nil 2 (rapid-reset-frames 0 4000 nil)))
+         (r16 (q/quic-debug-frames cfg nil 2 (rapid-reset-frames 0 16000 nil)))
+         (u4 (q/quic-debug-frames tiny nil 2 (uni-reset-frames 0 4000 nil)))
+         (e4 (nth 0 r4))
+         (p1 (nth 8 r1))
+         (p4 (nth 8 r4))
+         (most (fx+ (qcc/pendq-cap) 200)))
+    (check (cat "rapid stream reset must bound 1-RTT pending queue (<= 512) or close connection (N=1000 pending="
+                (str p1) ", N=4000 pending=" (str p4) " err=" (str e4) ")")
+      (or (fx>= e4 0) (fx<= p4 512)))
+    (check "the queue stays below the cap plus two frames per stream of the window at every size"
+      (and (fx<= p1 most) (fx<= p4 most) (fx<= (nth 8 r16) most)))
+    (check "streams beyond the withheld credit are STREAM_LIMIT_ERROR" (and (fx= e4 4) (fx= (nth 0 r16) 4)))
+    (check "4000 unidirectional resets queue MAX_DATA and MAX_STREAMS once each" (and (fx= (nth 0 u4) -1) (fx<= (nth 8 u4) 2)))
+    4))
+
+;; Take from q in packets of at most k frames until it is empty; returns the frames in order.
+(def- drain-pendq ((q (qcc/PendQ i64)) (k i64) (acc (list i64))) -> (list i64)
+  (if (qcc/pendq-empty-p q) acc
+    (let ((r (qcc/pendq-take q k)))
+      (check "the count follows what was taken" (fx= (qcc/pendq-n (cdr r)) (len (qcc/pendq-list (cdr r)))))
+      (drain-pendq (cdr r) k (append acc (reverse (car r)))))))
+
+;; Queued frame order across pushes, requeues and partly filled packets, and the credit earned while it was withheld.
+(def- pendq-checks () -> i64
+  (let* ((q (qcc/pendq-requeue (qcc/pendq-push (qcc/pendq-push-all (qcc/pendq-push (qcc/pendq-empty) 3) (list 4 5 6)) 7) (list 1 2)))
+         (half (qcc/pendq-take q 3))
+         (more (qcc/pendq-requeue (qcc/pendq-push (cdr half) 8) (list 0)))
+         (big (qcc/pendq-take q 0))
+         (fl (w/make-qflow 0 0 0 0 0 0 0 0 0 0 0 0 100 0 100 100 80 0 2 nil nil 1200))
+         (r (qcc/credit-withheld fl 100))
+         (r2 (qcc/credit-withheld (car r) 100)))
+    (check "queue order is requeued, then pushed" (and (equal (qcc/pendq-list q) (list 1 2 3 4 5 6 7)) (fx= (qcc/pendq-n q) 7)))
+    (check "queue drains in order for every packet size"
+      (and (equal (drain-pendq q 1 nil) (list 1 2 3 4 5 6 7)) (equal (drain-pendq q 2 nil) (list 1 2 3 4 5 6 7))
+           (equal (drain-pendq q 9 nil) (list 1 2 3 4 5 6 7))))
+    (check "a partly drained queue keeps its order" (equal (drain-pendq more 4 nil) (list 0 4 5 6 7 8)))
+    (check "taking no frame leaves the queue as it was" (and (null (car big)) (equal (qcc/pendq-list (cdr big)) (list 1 2 3 4 5 6 7))))
+    (check "a raised limit alone is something to send" (and (qcc/pendq-empty-p (qcc/pendq-empty)) (not (qcc/pendq-empty-p (qcc/pendq-raise (qcc/pendq-empty) 1)))
+           (not (qcc/pendq-empty-p (qcc/pendq-raise (qcc/pendq-raise (qcc/pendq-empty) 4) 4)))))
+    (check "withheld credit is granted once" (and (fx= (cdr r) 2) (fx= (w/qflow-our-max-bidi (car r)) 180) (fx= (w/qflow-our-max-uni (car r)) 100)
+                                                  (fx= (w/qflow-peer-bidi-closed (car r)) 80) (fx= (cdr r2) 0)))
+    6))
+
+;; Open and cancel n bidirectional streams, waiting while the peer's stream limit is used up; returns how many were opened
+;; before 5 seconds passed without a new one.
+(def- cancel-many ((c q/QuicConn) (n i64) (done i64) (idle i64)) -> i64 (!io !actors)
+  (if (or (fx>= done n) (fx>= idle 500)) done
+    (let ((sid (q/quic-open-stream c t)))
+      (if (fx< sid 0) (recv-match ((:after 10) (cancel-many c n done (fx+ idle 1))))
+        (progn (q/quic-stream-abort c sid 268) (cancel-many c n (fx+ done 1) 0))))))
+
+;; Open n bidirectional streams, sending nothing on them yet.
+(def- open-many ((c q/QuicConn) (n i64) (acc (list i64))) -> (list i64) (!io !actors)
+  (if (fx<= n 0) acc (open-many c (fx- n 1) (cons (q/quic-open-stream c t) acc))))
+
+;; Cancel every stream in ss.
+(def- cancel-all ((c q/QuicConn) (ss (list i64))) -> bool !actors
+  (if (null ss) t (progn (q/quic-stream-abort c (car ss) 268) (cancel-all c (cdr ss)))))
+
+;; Frames past the cap withhold the credit of closed streams, and sending them grants it: 600 of a window of 1000 streams
+;; closed leave the limit at 1000 while queued and raise it to 1600 afterwards.
+(def- withheld-credit-check () -> i64
+  (let* ((cfg (q/make-quicconfig "" "" "w14b" 0 30000 1048576 262144 1000))
+         (held (q/quic-debug-frames cfg nil 2 (rapid-reset-frames 0 600 nil)))
+         (sent (q/quic-debug-frames cfg nil 3 (rapid-reset-frames 0 600 nil))))
+    (check "credit is withheld while the frames are queued" (and (fx= (nth 0 held) -1) (fx= (nth 8 held) 600) (fx= (nth 10 held) 1000)))
+    (check "credit is granted once they were sent" (and (fx= (nth 0 sent) -1) (fx= (nth 8 sent) 0) (fx= (nth 10 sent) 1600)))
+    2))
+
+;; An ACK goes out even when the congestion window is full; the raised MAX_DATA and MAX_STREAMS limits, which cannot, must
+;; still be queued after it.
+(def- blocked-limits-check () -> i64
+  (let* ((cfg (q/make-quicconfig "" "" "w14b" 0 30000 20000 262144 100))
+         (fs (uni-reset-frames 0 400 nil))
+         (before (nth 8 (q/quic-debug-frames cfg nil 2 fs))))
+    (check "both limits are raised" (fx= before 2))
+    (check "an ACK sent at a full congestion window keeps the raised limits" (fx= (nth 8 (q/quic-debug-frames cfg nil 4 fs)) before))
+    (check "they are sent once the window opens" (fx= (nth 8 (q/quic-debug-frames cfg nil 3 fs)) 0))
+    3))
+
+;; A client that keeps to its stream limits can cancel far more streams than one window, and the connection still carries
+;; data afterwards.
+(def- live-cancel-check () -> i64 (!io !actors !fs-ro)
+  (let* ((id (q/quic-new-identity))
+         (l (need "cancel listen" (q/quic-listen "127.0.0.1" 0 (q/make-quicconfig (q/quicidentity-seed id) (q/quicidentity-pub id) "w14b" 0 30000 1048576 262144 1000))))
+         (c (need "cancel connect" (q/quic-connect "127.0.0.1" (q/quic-listener-port l) (q/quic-client-config (q/quicidentity-pub id) "w14b") 5000)))
+         (sc (need "cancel accept" (q/quic-accept l 5000)))
+         (ss (open-many c 1000 nil))
+         (_a (cancel-all c ss))
+         (n (cancel-many c 3000 0 0))
+         (sid (q/quic-open-send c nil "after" t))
+         (got (q/quic-stream-recv sc (accept-uni sc) 5000)))
+    (check "a whole window of streams opens" (fx>= (car ss) 0))
+    (check (cat "3000 more streams after a whole window was cancelled at once (" (str n) ")") (fx= n 3000))
+    (check "the connection works after the cancelled streams" (and (fx>= sid 0) (not (null got)) (equal (car got) "after")))
+    (q/quic-close c 0 "")
+    (check "cancel listener closed" (q/quic-listener-close l))
+    2))
+
+;; Next unidirectional stream the peer opened.
+(def- accept-uni ((c q/QuicConn)) -> i64 (!io !actors)
+  (let ((s (q/quic-accept-stream c 5000)))
+    (if (or (fx< s 0) (fx= (fxand s 2) 2)) s (accept-uni c))))
+
 ;; Frame type bytes of fs in queue order.
 (def- frame-types ((fs (list q/QFrame)) (acc (list i64))) -> (list i64)
   (if (null fs) (reverse acc) (frame-types (cdr fs) (cons (byte (q/quic-encode-frame (car fs)) 0) acc))))
@@ -798,6 +922,7 @@
          (big-rooms (room-case src (chunks src 40 64 8192) 1137))
          (edge (edge-checks src))
          (ab (abort-checks))
+         (pq (fx+ (rapid-reset-pending-bound-check) (fx+ (pendq-checks) (fx+ (withheld-credit-check) (fx+ (blocked-limits-check) (live-cancel-check))))))
          (sc (scaling-check src))
          (sn (sent-checks 11 60 0))
          (id (q/quic-new-identity))
@@ -805,7 +930,7 @@
          (hm (h3-checks id src))
          (cfc (close-fc-checks id src)))
     (print (cat "PASS t_w14b_quic_tx_chunked frames=" (str rooms) "," (str big-rooms)
-                " edge=" (str edge) " abort=" (str ab) " scale-x10=" (str sc)
+                " edge=" (str edge) " abort=" (str ab) " queue=" (str pq) " scale-x10=" (str sc)
                 " sent=" (str sn) " quic-ms=" (str qm) " h3-ms=" (str hm)
                 " close-fc=" (str cfc)))
     0))
