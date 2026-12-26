@@ -1,0 +1,99 @@
+;;; tests/web/pure/wh_guard_width_test.aln -- Output width cap of the playground query guard, for every operator that sets a width.
+;;; The guard promises at most 24 columns out of any operator. This suite checks 24 and 25 columns for scans,
+;;; projections, joins, windows and aggregates through wh_guard/guard-dw-plan, and grouped queries as AlienQL text
+;;; through the same parser, binder and guards that the playground calls.
+;;;   build/alien --lib-dir lib --lib-dir examples/alienpic/playground --strict-types --caps none -O2 \
+;;;     --file tests/web/pure/wh_guard_width_test.aln --run main
+(import result :as res)
+(import dw.schema :as dws)
+(import dw.column :as dwc)
+(import dw.plan :as dwp)
+(import dw.aql :as aql)
+(import wh_guard :as whg)
+
+;; Integer columns c<i>..c<n-1>, after the ones in acc. Column 0 is the join key user_id.
+(def- cols ((i i64) (n i64) (acc (pvec dws/DwColDef))) -> (pvec dws/DwColDef)
+  (if (fx>= i n) acc
+    (cols (fx+ i 1) n (pvec-push acc (dws/make-dwcoldef (if (fx= i 0) "user_id" (cat "c" (str i))) (dws/DwI64) nil)))))
+
+;; Table of n integer columns that claims 64 rows. The guard reads the row count, schema and stripes only.
+(def- table-of ((nm str) (n i64)) -> dwc/DwTable
+  (dwc/make-dwtable (dws/make-dwschema nm (cols 0 n (pvec-empty)) (pvec-empty) 0) (pvec-empty) 64 nil))
+
+;; Tables of 24, 25 and 12 columns, and users_dim with 6.
+(def- tables () -> (map str dwc/DwTable)
+  (put (put (put (put (map) "w24" (table-of "w24" 24)) "w25" (table-of "w25" 25)) "w12" (table-of "w12" 12)) "users_dim" (table-of "users_dim" 6)))
+
+;; The indices 0..n-1, taken modulo m.
+(def- idx ((i i64) (n i64) (m i64) (acc (pvec i64))) -> (pvec i64)
+  (if (fx>= i n) acc (idx (fx+ i 1) n m (pvec-push acc (fxmod i m)))))
+;; n column expressions and n names.
+(def- exprs ((i i64) (n i64) (acc (pvec dwp/DwExpr))) -> (pvec dwp/DwExpr)
+  (if (fx>= i n) acc (exprs (fx+ i 1) n (pvec-push acc (dwp/ExprCol (fxmod i 12))))))
+(def- names ((i i64) (n i64) (acc (pvec str))) -> (pvec str)
+  (if (fx>= i n) acc (names (fx+ i 1) n (pvec-push acc (cat "x" (str i))))))
+;; n row_number windows, and n row counts.
+(def- wins ((n i64) (acc (pvec dwp/DwWinSpec))) -> (pvec dwp/DwWinSpec)
+  (if (fx<= n 0) acc
+    (wins (fx- n 1) (pvec-push acc (dwp/make-dwwinspec (dwp/WinRowNumber) -1 (pvec-empty) (pvec-empty) -1 0 0 (dws/DwValNull) "w")))))
+(def- counts ((n i64) (acc (pvec dwp/DwAggSpec))) -> (pvec dwp/DwAggSpec)
+  (if (fx<= n 0) acc (counts (fx- n 1) (pvec-push acc (dwp/make-dwaggspec (dwp/AggCountStar) -1 nil "n")))))
+
+;; Plans with n output columns.
+(def- scan ((n i64)) -> dwp/DwPlan (dwp/PlanScan "w12" (idx 0 n 12 (pvec-empty)) nil))
+(def- project ((n i64)) -> dwp/DwPlan (dwp/PlanProject (scan 12) (exprs 0 n (pvec-empty)) (names 0 n (pvec-empty))))
+(def- join ((n i64)) -> dwp/DwPlan
+  (dwp/PlanHashJoin (dwp/JoinInner) (scan (fx- n 6)) (dwp/PlanScan "users_dim" (pvec-empty) nil) (idx 0 1 1 (pvec-empty)) (idx 0 1 1 (pvec-empty)) nil nil))
+(def- window ((n i64)) -> dwp/DwPlan (dwp/PlanWindow (scan (fx- n 4)) (wins 4 (pvec-empty))))
+(def- agg ((ng i64) (na i64)) -> dwp/DwPlan (dwp/PlanHashAgg (scan 12) (idx 0 ng 12 (pvec-empty)) (counts na (pvec-empty))))
+
+;; "" when the plan passes the guard, else its message.
+(def- refusal ((p dwp/DwPlan)) -> str
+  (match (whg/guard-dw-plan (tables) p) ((res/Ok _) "") ((res/Err e) e)))
+;; The plan passes, and the summary reports n columns, which is what an operator above it relies on.
+(def- pass ((label str) (n i64) (p dwp/DwPlan)) -> i64
+  (match (whg/guard-dw-plan (tables) p)
+    ((res/Ok s) (if (fx= (pvec-len (whg/plansummary-slot-str-max s)) n) 1 (error (cat "FAIL: wh_guard: " label " reports a wrong width"))))
+    ((res/Err e) (error (cat "FAIL: wh_guard: " label " refused: " e)))))
+;; The plan is refused with the given words.
+(def- fail ((label str) (want str) (e str)) -> i64
+  (cond ((equal e "") (error (cat "FAIL: wh_guard: " label " admitted")))
+        ((fx< (string-find e want 0) 0) (error (cat "FAIL: wh_guard: " label " refused for another reason: " e)))
+        (t 1)))
+;; Refused for its width.
+(def- wide ((label str) (p dwp/DwPlan)) -> i64 (fail label "exceeds cap of 24" (refusal p)))
+
+;; Both sides of the cap for one operator.
+(def- edge ((label str) (at-cap dwp/DwPlan) (above dwp/DwPlan)) -> i64 (fx+ (pass label 24 at-cap) (wide label above)))
+;; Whole tables take the width of their schema.
+(def- operators () -> i64
+  (fx+ (edge "table" (dwp/PlanScan "w24" (pvec-empty) nil) (dwp/PlanScan "w25" (pvec-empty) nil))
+    (fx+ (edge "scan" (scan 24) (scan 25)) (fx+ (edge "project" (project 24) (project 25)) (fx+ (edge "join" (join 24) (join 25)) (edge "window" (window 24) (window 25)))))))
+;; Group columns and aggregates count together, wherever the aggregate sits. The aggregate cap of 16 is separate.
+(def- aggregates () -> i64
+  (fx+ (edge "agg 8+16" (agg 8 16) (agg 9 16))
+    (fx+ (edge "agg 24+0" (agg 24 0) (agg 25 0))
+      (fx+ (fx+ (pass "agg 0+16" 16 (agg 0 16)) (fail "agg 0+17" "exceeds cap of 16" (refusal (agg 0 17))))
+        (fx+ (wide "distinct over agg" (dwp/PlanDistinct (agg 10 16)))
+          (wide "agg under a narrow projection" (dwp/PlanProject (agg 10 16) (exprs 0 2 (pvec-empty)) (names 0 2 (pvec-empty)))))))))
+
+;; "a b c" for columns i..n-1 of w24.
+(def- col-text ((i i64) (n i64) (acc str)) -> str (if (fx>= i n) acc (col-text (fx+ i 1) n (cat acc " c" (str i)))))
+;; n named counts.
+(def- count-text ((i i64) (n i64) (acc str)) -> str (if (fx>= i n) acc (count-text (fx+ i 1) n (cat acc " (as (count) n" (str i) ")"))))
+;; What the playground answers for a grouped query with ng group columns and na aggregates: "" when it would run.
+(def- ask ((ng i64) (na i64)) -> str
+  (match (aql/dw-aql-parse-sexp (cat "(query :from w24 :group (" (col-text 1 (fx+ ng 1) "") ") :select (" (count-text 0 na "") "))"))
+    ((res/Err e) (error (dws/dw-err-msg e)))
+    ((res/Ok sx)
+     (match (whg/guard-aql-sexp sx)
+       ((res/Err e) (cat "syntax: " e))
+       ((res/Ok _) (match (aql/dw-aql-bind-sexp (tables) sx) ((res/Err e) (error (dws/dw-err-msg e))) ((res/Ok b) (refusal (aql/dwaqlbound-plan b)))))))))
+;; Query text on both sides of the cap.
+(def- texts () -> i64
+  (if (not (equal (ask 8 16) "")) (error (cat "FAIL: wh_guard: grouped query of 24 columns: " (ask 8 16)))
+    (fx+ 1 (fx+ (fail "grouped query of 25 columns" "PlanHashAgg output column count 25 exceeds cap of 24" (ask 9 16)) (fail "grouped query of 26 columns" "exceeds cap of 24" (ask 10 16))))))
+
+;; Entry point: throws at the first disagreement.
+(def main () -> str
+  (cat "PASS wh_guard_width_test " (str (fx+ (operators) (fx+ (aggregates) (texts)))) " checks"))
