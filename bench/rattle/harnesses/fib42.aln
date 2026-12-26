@@ -1,0 +1,25 @@
+#!/usr/bin/env alien-run
+;;; bench/rattle/harnesses/fib42.aln -- Naive recursive fib(42) for the `fib42` and `compile_fib42` rows.
+;;; Runs one warmup and one timed pass, as the recorded Wave-2 counters imply (2.00x one pass of 866,988,873 calls).
+;;; Prints `checksum=... verify=OK`, then `elapsed_us=...` for measure.aln --parse-us; exits 1 on a wrong result.
+;;; The original Wave-2 source was never checked in: this is a reconstruction, not that file.
+
+;; Doubly recursive Fibonacci with no memoization.
+(def- fib ((n i64)) -> i64
+  (if (fx< n 2) n (fx+ (fib (fx- n 1)) (fib (fx- n 2)))))
+
+;; Pass n through an effectful argv read, so the optimizer can neither fold a pass nor merge the warmup with the timed one.
+(def- runtime-size ((n i64)) -> i64 !io
+  (if (null (sys-argv)) 0 n))
+
+;; Warm up once, time the second pass, and check both against F(42).
+(def xa-cli-main () -> i64 !io
+  (let* ((warm (fib (runtime-size 42)))
+         (t0 (sys-time-ns))
+         (r (fib (runtime-size 42)))
+         (t1 (sys-time-ns))
+         (us (fx/ (fx- t1 t0) 1000))
+         (ok (and (fx> us 0) (fx= warm 267914296) (fx= r 267914296))))
+    (print (cat "checksum=" (str r) (if ok " verify=OK" " verify=FAIL")))
+    (print (cat "elapsed_us=" (str us)))
+    (if ok 0 1)))

@@ -1,0 +1,86 @@
+#!/usr/bin/env alien-run
+;;; bench/rattle/harnesses/vec_f64_scalar.aln -- Element-by-element AXPY loop for the `vec_f64_scalar` row.
+;;; Initializes two 1,000,000-element f64 vectors, runs 100 AXPY passes, then sums both in order.
+;;; Usage: vec_f64_scalar [coupled]. The default repeats y += x/16. `coupled` alternates y += x/16 and x -= y/32. Any other argument is an error.
+;;; Runs one warmup and one timed pass; prints `checksum=... verify=OK`, then `elapsed_us=...` for --parse-us.
+;;; The original Wave-2 source was never checked in. Size and pass count are inferred from its recorded counters, which
+;;; cannot tell the two shapes apart. This matters: -O2 time-tiles only the `coupled` loop over `f64-vec-axpy`.
+
+;; Fill x with a repeating exact-binary ramp in [1, 2).
+(def- init-x ((v !f64-vec) (i i64) (n i64)) -> !f64-vec
+  (if (fx>= i n)
+    v
+    (init-x (f64-vec-set v i (f64+ (f64* (f64 (fxand i 1023)) 0.0009765625) 1.0)) (fx+ i 1) n)))
+
+;; Fill y with a permuted exact-binary ramp in [-0.5, 0.5).
+(def- init-y ((v !f64-vec) (i i64) (n i64)) -> !f64-vec
+  (if (fx>= i n)
+    v
+    (init-y (f64-vec-set v i (f64- (f64* (f64 (fxand (fx+ (fx* i 7) 3) 1023)) 0.0009765625) 0.5)) (fx+ i 1) n)))
+
+;; Sum y[i] + x[i] strictly in index order, so the checksum does not depend on vector width.
+(def- sum-xy ((y &f64-vec) (x &f64-vec) (i i64) (n i64) (acc f64)) -> f64
+  (if (fx>= i n)
+    acc
+    (sum-xy y x (fx+ i 1) n (f64+ acc (f64+ (f64-vec-ref y i) (f64-vec-ref x i))))))
+
+;; One AXPY pass written element by element: y[i] += a * x[i] (the compiler may vectorize it).
+(def- axpy-loop ((y !f64-vec) (x &f64-vec) (a f64) (i i64) (n i64)) -> !f64-vec
+  (if (fx>= i n)
+    y
+    (let ((e (f64+ (f64-vec-ref y i) (f64* a (f64-vec-ref x i)))))
+      (axpy-loop (f64-vec-set y i e) x a (fx+ i 1) n))))
+
+;; Repeat y += x/16 for r passes, then sum.
+(def- run-plain ((y !f64-vec) (x &f64-vec) (r i64) (n i64)) -> f64
+  (if (fx<= r 0)
+    (sum-xy y x 0 n 0.0)
+    (run-plain (axpy-loop y x 0.0625 0 n) x (fx- r 1) n)))
+
+;; Alternate y += x/16 on even passes with x -= y/32 on odd ones, then sum.
+(def- run-coupled ((y !f64-vec) (x !f64-vec) (r i64) (reps i64) (n i64)) -> f64
+  (cond
+    ((fx>= r reps) (sum-xy y x 0 n 0.0))
+    ((fx= (fxand r 1) 0)
+     (let (((y1 !f64-vec) (axpy-loop y x 0.0625 0 n)))
+       (run-coupled y1 x (fx+ r 1) reps n)))
+    (t
+     (let (((x1 !f64-vec) (axpy-loop x y -0.03125 0 n)))
+       (run-coupled y x1 (fx+ r 1) reps n)))))
+
+;; One full pass: allocate, initialize, reps AXPY passes, sum.
+(def- run-pass ((coupled? bool) (n i64) (reps i64)) -> f64
+  (let (((x !f64-vec) (init-x (f64-vec-make n 0.0) 0 n))
+        ((y !f64-vec) (init-y (f64-vec-make n 0.0) 0 n)))
+    (if coupled? (run-coupled y x 0 reps n) (run-plain y x reps n))))
+
+;; Pass n through an effectful argv read, so the optimizer can neither fold a pass nor merge the warmup with the timed one.
+(def- runtime-size ((n i64)) -> i64 !io
+  (if (null (sys-argv)) 0 n))
+
+;; True when r is within 1e-6 of want. Both comparisons fail for NaN, so a bad result cannot pass.
+(def- checksum-close? ((r f64) (want f64)) -> bool
+  (and (f64< (f64- r want) 0.000001) (f64< (f64- want r) 0.000001)))
+
+;; Warm up once and time the second pass. Both sums are pinned: plain is exact, while coupled rounds so it gets a 1e-6 tolerance.
+(def- run-timed ((coupled? bool)) -> i64 !io
+  (let* ((warm (run-pass coupled? (runtime-size 1000000) (runtime-size 100)))
+         (t0 (sys-time-ns))
+         (r (run-pass coupled? (runtime-size 1000000) (runtime-size 100)))
+         (t1 (sys-time-ns))
+         (us (fx/ (fx- t1 t0) 1000))
+         (ok (and (fx> us 0) (f64= r warm) (if coupled? (checksum-close? r 782000.3602254946) (f64= r 10870054.1796875)))))
+    (print (cat "checksum=" (f64->str r) (if ok " verify=OK" " verify=FAIL")))
+    (print (cat "elapsed_us=" (str us)))
+    (if ok 0 1)))
+
+;; Accept no argument or exactly "coupled", and reject anything else before running a pass.
+(def xa-cli-main () -> i64 !io
+  (let* ((args (cdr (sys-argv)))
+         (valid? (or (null args) (and (pairp args) (equal (car args) "coupled") (null (cdr args)))))
+         (coupled? (and (pairp args) (equal (car args) "coupled"))))
+    (cond
+      ((not valid?)
+       (print "error: usage: vec_f64_scalar [coupled]")
+       1)
+      (t (run-timed coupled?)))))
