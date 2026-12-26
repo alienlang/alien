@@ -3996,22 +3996,20 @@ def slotFree (mask i : Nat) : Nat := mask &&& (255 ^^^ (1 <<< i))
 def firstFreeSlot (mask : Nat) : Option Nat :=
   (List.range 8).find? (fun i => mask &&& (1 <<< i) == 0)
 
-set_option maxRecDepth 100000 in
 /-- Theorem 240 (Shell Slot Alloc/Free Bijection): freeing a freshly allocated slot restores the
     exact previous mask, and allocation marks exactly that slot busy. -/
 theorem shell_slot_alloc_free_roundtrip :
     ∀ m : Fin 256, ∀ i : Fin 8, (m.val &&& (1 <<< i.val)) = 0 →
       slotFree (slotAlloc m.val i.val) i.val = m.val ∧
       (slotAlloc m.val i.val &&& (1 <<< i.val)) ≠ 0 := by
-  decide
+  decide +kernel
 
-set_option maxRecDepth 100000 in
 /-- Theorem 241 (Shell First-Free Slot Soundness and Completeness): the chosen slot is in range and
     genuinely free, and a slot is found whenever the mask is not full. -/
 theorem shell_first_free_slot :
     ∀ m : Fin 256, (∀ i, firstFreeSlot m.val = some i → i < 8 ∧ (m.val &&& (1 <<< i)) = 0) ∧
       (m.val ≠ 255 → (firstFreeSlot m.val).isSome = true) := by
-  decide
+  decide +kernel
 
 /-- Browser shell slot table with per-slot generations (anti-ABA tokens). -/
 structure ShellSlots where
