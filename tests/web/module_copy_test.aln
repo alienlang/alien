@@ -1,13 +1,15 @@
 #!/usr/bin/env alien-run
 ;;; tests/web/module_copy_test.aln -- Runs parts of lib/web and lib/mvc that are not public, and limits with small
-;;; numbers. Each program below is built with a copy of one shipped module that differs in one line: a longer export
-;;; list, or a smaller number. The copy comes before lib/ in the search path. Every other line is the shipped one, and
+;;; numbers. Each program below is built with copies of shipped modules that differ in one line each: a longer export
+;;; list, or a smaller number. The copies come before lib/ in the search path. Every other line is the shipped one, and
 ;;; the script stops when the line is not where it was.
 ;;;   1. client_worker_program.aln: the worker loop of web.client against a gate that the program plays.
 ;;;   2. dev_hub_program.aln: the hub of web.dev_reload with clients that end in every way.
 ;;;   3. tls_cap_program.aln: how many connections an acceptor of web.tls_split holds, with a budget of 17 or 36
 ;;;      instead of 2,048 descriptors.
 ;;;   4. mvc_stop_program.aln: the orderly stop of mvc.app_unified when one of its parts does not end.
+;;;   5. late_head_program.aln: 408 of web.server and mvc.app for a head that does not end in time. In
+;;;      the copies the time is over once a part of the head was read, so the speed of the machine does not matter.
 ;;; First two compilers at a time build every program, each with a directory and one thread of its own. That gives the same
 ;;; bytes as more threads for less processor time. Other suites still compile --acr programs with all threads, such as
 ;;; server/acr_web_test.aln. After the last build the programs run one at a time, since they wait for events with limits of
@@ -104,8 +106,9 @@
 
 ;; Programs that a call without a name, or with the name only, has to build. No other name is good.
 (def- cases ((only (? str))) -> i64
-  (cond ((null only) 5) ((equal only "tls_cap_program") 2)
-        ((or (equal only "client_worker_program") (equal only "dev_hub_program") (equal only "mvc_stop_program")) 1)
+  (cond ((null only) 6) ((equal only "tls_cap_program") 2)
+        ((or (equal only "client_worker_program") (equal only "dev_hub_program") (equal only "mvc_stop_program")
+             (equal only "late_head_program")) 1)
         (t 0)))
 
 ;; Those of bs that build the program only, or all if only is empty.
@@ -128,6 +131,11 @@
               (make-edit "mvc/app.aln" "    MvcRuntimeHandle mvc-runtime-boot-no-listeners"
                 (cat "    mvcruntimehandle-with-jobs mvcruntimehandle-with-maintenance"
                      " MvcRuntimeHandle mvc-runtime-boot-no-listeners")))
+        opt "()")
+      (make-build "late_head_program"
+        (list (make-edit "web/server.aln" "(let ((rem-ms (fx/ (fx- dl-ns (__acr_rt_monotonic_ns 0)) 1000000)))"
+                "(let ((rem-ms (fx/ (fx- 0 (__acr_rt_monotonic_ns 0)) 1000000)))")
+              (make-edit "mvc/app.aln" "(left (millis-left until1))" "(left (millis-left (if (fx> tot 0) 0 until1)))"))
         opt "()")
       (make-build "client_worker_program"
         (list (make-edit "web/client.aln" "(export Client client-p"

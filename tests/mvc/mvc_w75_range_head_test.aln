@@ -1,6 +1,6 @@
 ;;; tests/mvc/mvc_w75_range_head_test.aln -- Wave 7.5 MVC HEAD framing and storage byte ranges
-;;; Covers: live MVC HEAD with the exact GET Content-Length (HTML, JSON, empty) and an omitted Content-Length for a
-;;; deferred HTML page (RFC 9110 8.6), Wave 7 head-certified and uncertified bodyless HEAD parity (no generated
+;;; Covers: a refused HEAD (status and length of GET, no body), live MVC HEAD with the exact GET Content-Length (HTML,
+;;; JSON, empty) and an omitted Content-Length for a deferred HTML page (RFC 9110 8.6), Wave 7 head-certified and uncertified bodyless HEAD parity (no generated
 ;;; ETag, no Content-Encoding, 200 on conditional requests), and storage-download-range! on LocalFsStore (a
 ;;; multi-MB blob served as a 64-byte pread slice, 206, 416, If-Range strong/weak, HEAD with zero bytes read),
 ;;; MemoryStore and S3SigV4Store against loopback mock origins (honest with lower/upper/mixed-case range units,
@@ -50,7 +50,7 @@
 ;; Row link of a deferred table page.
 (def- row-url ((i i64)) -> str (cat "/r/" (str i)))
 
-;; Fixture actions: bytes, HTML, a deferred page, an empty body and two bearer routes for HEAD certification.
+;; Fixture actions: bytes, HTML, a deferred page, an empty body, a failure and two bearer routes for HEAD certification.
 (ctrl/defcontroller W75Ctrl ((svc app/MvcServices))
   (:action page ((ctx mvc/MvcCtx)) -> mvc/MvcResp
     (ctrl/render-page ctx (html/html-render-safe (html/h-el 'p nil (list (html/h-text "hello head framing"))))))
@@ -60,6 +60,7 @@
     (mvc/mvc-resp-of (wt/resp-html-safe 200 nil
                        (html/html-render-table-page-safe "T" 0 40 (lambda ((i i64)) -> str (row-name i))
                          (lambda ((i i64)) -> str (row-url i)) "open"))))
+  (:action boom ((ctx mvc/MvcCtx)) -> mvc/MvcResp (error "boom"))
   (:action blank ((ctx mvc/MvcCtx)) -> mvc/MvcResp
     (mvc/mvc-resp-of (wt/resp-empty 200)))
   (:action bearer-etag ((ctx mvc/MvcCtx)) -> mvc/MvcResp
@@ -73,6 +74,7 @@
   (:get "/json" (W75Ctrl json) :as json)
   (:get "/deferred" (W75Ctrl deferred) :as deferred)
   (:get "/blank" (W75Ctrl blank) :as blank)
+  (:get "/boom" (W75Ctrl boom) :as boom)
   (:scope "/api" :auth :bearer
     (:get "/etag" (W75Ctrl bearer-etag) :as api-etag)
     (:get "/notag" (W75Ctrl bearer-notag) :as api-notag)))
@@ -132,11 +134,13 @@
 ;; 2. Live MVC HEAD framing
 ;; ---------------------------------------------------------------------------
 
-;; Read until EOF with a memory bound.
+;; Read until EOF with a memory bound. A server that stays silent or cuts the connection gives nil, and fails.
 (def- read-all ((fd i64) (acc str)) -> str !io
   (if (fx> (len acc) 262144) (error "oversized test response")
-    (let ((chunk (net/acr-tcp-read-opt fd 8192 3000)))
-      (if (or (null chunk) (equal chunk "")) acc (read-all fd (cat acc chunk))))))
+    (let ((chunk (net/acr-tcp-read-opt fd 8192 8000)))
+      (cond ((null chunk) (error (cat "mvc_w75_range_head_test FAIL: no end of the connection behind " acc)))
+            ((equal chunk "") acc)
+            (t (read-all fd (cat acc chunk)))))))
 
 ;; One raw exchange on a fresh connection.
 (def- raw ((port i64) (wire str)) -> str !io
@@ -170,6 +174,78 @@
            (equal (str (len (body-of g))) gcl) (equal (body-of h) "")
            (if omit (null (field h "content-length")) (equal (field h "content-length") gcl))))))
 
+;; Ask n times for the empty page, each time behind the last answer, and then send the pieces ps: the rest of the replies.
+;; The app has a loop of its own for the first two requests, for the third and for the ones behind it.
+(def- behind ((port i64) (n i64) (ps (list str))) -> str (!io !actors)
+  (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port 2000)))
+    (if (null fd) (error "connect failed")
+      (progn (warm fd port n) (write-pieces fd ps) (let ((out (read-all fd ""))) (net/acr-tcp-close fd) out)))))
+
+;; n good answers without a body, each read to the end of its fields.
+(def- warm ((fd i64) (port i64) (n i64)) -> bool !io
+  (or (fx<= n 0)
+      (progn (net/acr-tcp-write-opt fd (rq port "GET" "/blank" "" nil) 2000)
+             (let ((w (read-fields fd "")))
+               (chk (cat "MVC good answer in front " w) (and (string-eq-at w 0 "HTTP/1.1 200 ") (equal (body-of w) ""))))
+             (warm fd port (fx- n 1)))))
+
+;; Read one answer without a body through the empty line behind its fields, in however many pieces it comes.
+(def- read-fields ((fd i64) (acc str)) -> str !io
+  (if (fx>= (string-find acc "\r\n\r\n" 0) 0) acc
+    (let ((chunk (net/acr-tcp-read-opt fd 8192 3000)))
+      (if (or (null chunk) (equal chunk "")) (error (cat "mvc_w75_range_head_test FAIL: no end of the fields " acc))
+        (read-fields fd (cat acc chunk))))))
+
+;; Send the pieces ps with a pause between them.
+(def- write-pieces ((fd i64) (ps (list str))) -> bool (!io !actors)
+  (or (null ps)
+      (progn (net/acr-tcp-write-opt fd (car ps) 2000)
+             (if (null (cdr ps)) nil (recv-match ((:after 60) nil)))
+             (write-pieces fd (cdr ps)))))
+
+;; Fields of n bytes by method, and 431 for them behind each number of good answers: no body for HEAD. With end the end of
+;; the fields follows in the same read as the byte at n.
+(def- too-long ((port i64) (n i64) (end str) (warm i64)) -> bool (!io !actors)
+  (or (fx> warm 3)
+      (let* ((ask (lambda ((m str)) -> (list str)
+                    (let* ((w (cat m " /page HTTP/1.1\r\nHost: 127.0.0.1\r\nx-a: "))
+                           (all (cat w (bytes-concat (pad (fx- n (len w)) nil)) end)))
+                      (list (sub all 0 100) (sub all 100 (len all))))))
+             (g (behind port warm (funcall ask "GET"))) (h (behind port warm (funcall ask "HEAD"))))
+        (chk (cat "MVC 431 " (str n) end (str warm) g h)
+          (and (string-eq-at g 0 "HTTP/1.1 431 ") (fx> (len (body-of g)) 0) (equal h (sub g 0 (fx- (len g) (len (body-of g)))))))
+        (too-long port n end (fx+ warm 1)))))
+
+;; n bytes "a", one by one.
+(def- pad ((n i64) (acc (list str))) -> (list str) (if (fx<= n 0) acc (pad (fx- n 1) (cons "a" acc))))
+
+;; Requests that the app refuses, each with its status, without their method: HEAD gets the status and the length of GET
+;; without the body, also behind good answers on the same connection, one after the other or in one write.
+(def- refused-heads ((port i64) (cs (list (pair i64 str)))) -> bool (!io !actors)
+  (or (null cs)
+      (let* ((c (car cs)) (g (raw port (cat "GET" (cdr c)))) (h (raw port (cat "HEAD" (cdr c))))
+             (two (raw port (cat (rq port "GET" "/blank" "" nil) "HEAD" (cdr c)))) (gcl (field g "content-length"))
+             (refused (lambda ((w str)) -> bool
+                        (and (string-eq-at w 0 (cat "HTTP/1.1 " (str (car c)) " ")) (equal (body-of w) "")
+                             (not (null gcl)) (equal (field w "content-length") gcl)))))
+        (chk (cat "MVC refused HEAD " (str (car c)) (cdr c) g h)
+          (and (string-eq-at g 0 (cat "HTTP/1.1 " (str (car c)) " ")) (fx> (len (body-of g)) 0) (refused h)
+               (string-eq-at two 0 "HTTP/1.1 200 ") (refused (body-of two))
+               (refused (behind port 2 (list (cat "HEAD" (cdr c))))) (refused (behind port 3 (list (cat "HEAD" (cdr c)))))
+               (refused (body-of (behind port 3 (list (cat (rq port "GET" "/blank" "" nil) "HEAD" (cdr c))))))))
+        (refused-heads port (cdr cs)))))
+
+;; Refusals before and behind the parser of the head.
+(def- test-refused-heads ((p i64)) -> bool (!io !actors)
+  (let ((r (lambda ((path str) (extra str)) -> str (rq p "" path extra t))) (max (wt/WEB-MAX-HEADER-BYTES)))
+    (too-long p max "" 0)
+    (too-long p (fx+ max 4) "\r\n\r\n" 0)
+    (refused-heads p
+      (list (cons 400 (r "/page#f" "")) (cons 400 " /page HTTP/1.1\r\n\r\n") (cons 404 (r "/gone" ""))
+            (cons 500 (r "/boom" ""))
+            (cons 501 (r "/page" "Transfer-Encoding: chunked\r\n")) (cons 417 (r "/page" "Expect: more\r\n"))
+            (cons 400 (r "/page" "Content-Length: 5\r\n")) (cons 404 (r "/mvc/stream" ""))))))
+
 ;; Live framing on the plain app, including a pipelined HEAD with omitted length followed by a GET.
 (def- test-live-head () -> bool (!io !actors !fs !fs-ro !try)
   (match (HeadApp 0)
@@ -177,7 +253,7 @@
     ((res/Ok h)
      (let* ((p (app/mvc-app-port h))
             (ok (and (head-matches-get p "/page" nil) (head-matches-get p "/json" nil) (head-matches-get p "/blank" nil)
-                     (head-matches-get p "/deferred" t)
+                     (head-matches-get p "/deferred" t) (test-refused-heads p)
                      (let* ((pipe (raw p (cat (rq p "HEAD" "/deferred" "" nil) (rq p "GET" "/json" "" t))))
                             (cut (string-find pipe "\r\n\r\n" 0)))
                        (chk "MVC pipelined omitted-length HEAD keeps framing"

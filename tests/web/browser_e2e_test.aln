@@ -269,9 +269,17 @@
                   (equal (j/encode (j/jget-map cs "data" (map))) c1j)) "fanout counter delta"))
     "ok"))
 
+;; HEAD never opens a WebSocket, neither from a good host nor from a foreign one: the answer ends behind its fields.
+(def- check-head-upgrade ((port i64) (host str) (status str)) -> bool !io
+  (let ((w (raw-http-exchange port (cat "HEAD /ws HTTP/1.1\r\nHost: " host "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"))))
+    (h/chk (and (s/starts-with w (cat "HTTP/1.1 " status " ")) (s/ends-with w "\r\n\r\n")
+                (fx= (string-find w "\r\n\r\n" 0) (fx- (len w) 4))) (cat "HEAD upgrade: " w))))
+
 ;; Check 6: Host rebinding 403, POST Origin 403 / Content-Type 415, SSE evil Origin 403.
 (def- check-security ((port i64) (schema-hash str) (one-hex str)) -> str !io
   (let ((eo (cons "Origin" "https://evil.example")) (one-raw (or (s/hex-to-bytes one-hex) "")))
+    (check-head-upgrade port "localhost" "405")
+    (check-head-upgrade port "evil.example" "403")
     (h/chk-eq-i (httpresp-status (http-req port "POST" "/api/items" (list (cons "Content-Type" "text/plain")) "{\"title\":\"csrf-plain\"}")) 415 "text/plain 415")
     (h/chk-eq-i (httpresp-status (http-req port "POST" "/api/items" (list (cons "Content-Type" "application/json") eo) "{\"title\":\"csrf-origin\"}")) 403 "origin json 403")
     (h/chk-eq-i (httpresp-status (http-req port "POST" "/api/items" (list (cons "Content-Type" "text/plain") eo) "{\"title\":\"csrf-origin-plain\"}")) 403 "origin plain 403")

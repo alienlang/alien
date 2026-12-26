@@ -1,0 +1,197 @@
+;;; tests/web/server/head_error_test.aln -- An answer to HEAD has no body, also when the server itself refuses the request
+;;; Every error that a server gives on its own is asked for with GET and with HEAD, over HTTP/1.1, HTTP/2, HTTP/3 and the
+;;; development servers. head_error_acr_test.aln has the servers without web.server. HEAD must get the status and the fields of GET and nothing behind them (RFC 9110 9.3.2), and the
+;;; connection must stay in step. A request without a readable method gets a body and the end of the connection.
+;;; Run with (-O1 and -O2):
+;;;   build/alien --acr --strict-types -O2 --lib-dir lib --file tests/web/server/head_error_test.aln --run main
+
+(import result :as res)
+(import acr_tls :as tls)
+(import acr_grpc_tls :as gt)
+(import acr_h2 :as h2)
+(import acr_h3 :as h3)
+(import web.types :as wt)
+(import web.server :as srv)
+(import web.tls_split :as ts)
+(import web.h3_server :as h3s)
+(import web.dev_host :as dh)
+(import web.dev_reload :as dr)
+(import head_error_helpers :only (Peer make-peer chk need rep ask h1 ask-peer fields-len full same-fields each-refused in-step no-body endless late-end))
+
+;; ---------------------------------------------------------------------------
+;; 1. Handler and cases
+;; ---------------------------------------------------------------------------
+
+;; Answers that the server has to replace by an error of its own, and /plain and /missing, which it sends as they are.
+(def- reply ((req wt/WebReq) (_env wt/ReqEnv)) -> wt/WebResp
+  (let ((p (wt/webreq-path req)) (hello (wt/resp-text 200 "hello")))
+    (cond
+      ((equal p "/plain") hello)
+      ((equal p "/150") (wt/resp-text 150 "early"))
+      ((equal p "/crlf") (wt/resp-add-header hello "x-a" "b\r\nx-injected: 1"))
+      ((equal p "/cookies") (wt/resp-add-header (wt/resp-add-header hello "set-cookie" "a=1") "set-cookie" "b=2"))
+      ((equal p "/asset") (wt/make-webresp 200 nil nil (wt/RespAssetId "none") nil))
+      ((equal p "/file") (wt/make-webresp 200 (list (cons "x-a" "b\r\nx-injected: 1")) nil (wt/RespAssetId "file") nil))
+      ((equal p "/length") (wt/make-webresp 150 nil nil (wt/RespHeadLen 5) nil))
+      (t (wt/resp-text 404 "missing")))))
+
+;; Requests that every HTTP/1.1 server refuses, each with its status and without its method.
+(def- h1-refused () -> (list (pair i64 str))
+  (list (cons 400 (ask "/plain#f" "")) (cons 400 " /plain HTTP/1.1\r\n\r\n") (cons 400 (ask "/plain" "Host: b\r\n"))
+        (cons 411 (ask "/plain" "Transfer-Encoding: chunked\r\n"))
+        (cons 413 (ask "/plain" "Content-Length: 99999999\r\n"))
+        (cons 417 (ask "/plain" "Expect: more\r\n")) (cons 431 (ask "/plain" (rep "x-a: b\r\n" 101)))
+        (cons 500 (ask "/150" "")) (cons 500 (ask "/crlf" ""))
+        (cons 500 (ask "/length" ""))))
+
+;; ---------------------------------------------------------------------------
+;; 2. HTTP/1.1
+;; ---------------------------------------------------------------------------
+
+;; The answer behind a HEAD for a page that is missing.
+(def- behind-missing ((name str) (p Peer)) -> bool (!io !fs-ro !actors)
+  (let* ((two (ask-peer p (cat "HEAD" (ask "/gone" "") "GET" (ask "/plain" "Connection: close\r\n")))) (m (fields-len two)))
+    (chk (cat name " answer behind HEAD with 404")
+      (and (string-eq-at two 0 "HTTP/1.1 404 ") (string-eq-at two m "HTTP/1.1 200 ")
+           (string-eq-at two (fx- (len two) 9) "\r\n\r\nhello")))))
+
+;; Start the plain server with hdr ms for the fields and body ms for the rest, and one asset, "file".
+(def- h1-server ((hdr i64) (body i64)) -> srv/WebServer (!io !fs-ro !actors)
+  (match (srv/web-server-start-opts 0 (lambda ((q wt/WebReq) (e wt/ReqEnv)) -> wt/WebResp (reply q e))
+           (srv/make-webserveropts 1 100 hdr 400 body 1000 (wt/default-socket-budget)
+             (map "file" (match (wt/verified-asset-create "/nowhere" "/a.txt" "text/plain; charset=utf-8" 7 "\"a\"" nil)
+                           ((res/Ok a) a) ((res/Err e) (error e))))))
+    ((res/Ok s) s)
+    ((res/Err e) (error e))))
+
+;; Errors of the plain server. A body that stops gives 400, and 408 when its time was over before. The 408 for fields that
+;; come too late is in late_head_program.aln.
+(def- test-h1 () -> bool (!io !fs-ro !actors)
+  (let* ((s (h1-server 2000 400)) (one (make-peer (srv/web-server-port s) nil "")) (slow (make-peer (srv/web-server-port s) t ""))
+         (hasty (h1-server 2000 0)) (body (ask "/plain" "Content-Length: 5\r\n")) (max (wt/WEB-MAX-HEADER-BYTES)))
+    (each-refused "H1" one (h1-refused))
+    (chk "H1 endless fields" (same-fields (ask-peer one (endless "GET" max)) (ask-peer one (endless "HEAD" max)) 431))
+    (chk "H1 endless fields in pieces" (same-fields (ask-peer slow (endless "GET" max)) (ask-peer slow (endless "HEAD" max)) 431))
+    (chk "H1 end of the fields behind the limit" (let ((n (fx+ max 4)) (p (srv/web-server-port s)))
+                                                  (same-fields (h1 p (late-end "GET" n)) (h1 p (late-end "HEAD" n)) 431)))
+    (each-refused "H1 assets" one (list (cons 404 (ask "/asset" "")) (cons 500 (ask "/file" ""))))
+    (each-refused "H1 without all of the body" one (list (cons 400 body) (cons 400 (cat body "ab"))))
+    (each-refused "H1 in pieces" slow (h1-refused))
+    (each-refused "H1 too late for the body" (make-peer (srv/web-server-port hasty) nil "") (list (cons 408 body)))
+    (in-step "H1" one (ask "/plain#f" ""))
+    (behind-missing "H1" one)
+    (chk "H1 without a method" (and (full (ask-peer one "HEAD\t/plain HTTP/1.1\r\n\r\n") 400)
+                                    (full (ask-peer one (cat "head" (ask "/plain#f" ""))) 400)
+                                    (full (ask-peer one (cat "HEADER" (ask "/plain#f" ""))) 400)))
+    (srv/web-server-stop s)
+    (srv/web-server-stop hasty)
+    t))
+
+;; ---------------------------------------------------------------------------
+;; 3. HTTP/2
+;; ---------------------------------------------------------------------------
+
+;; Status, fields and body of one HTTP/2 request. The client gives up a stream with DATA in an answer to HEAD.
+(def- h2-req ((c h2/H2Client) (method str) (path str)) -> (tuple i64 (map str str) str) !actors
+  (match (h2/acr-h2-request c method path (map) "")
+    ((h2/H2Ok st hs body _ _) (vec st hs body))
+    (x (error (cat "head_error_test FAIL: H2 " method " " path " " (str x))))))
+
+;; HEAD gets the status st and the fields of GET without its body, and the next answer on the connection is whole.
+(def- h2-errors ((c h2/H2Client) (cs (list (pair i64 str)))) -> bool !actors
+  (or (null cs)
+      (let* ((p (cdr (car cs))) (g (h2-req c "GET" p)) (h (h2-req c "HEAD" p)) (next (h2-req c "GET" "/plain")))
+        (chk (cat "H2 " p)
+          (and (fx= (at g 0) (car (car cs))) (fx> (len (at g 2)) 0) (fx= (at h 0) (at g 0)) (equal (at h 1) (at g 1))
+               (equal (at h 2) "") (fx= (at next 0) 200) (equal (at next 2) "hello")))
+        (h2-errors c (cdr cs)))))
+
+;; HTTP/2 over TLS with the errors of its web server, and HTTP/2 alone with a handler that never looks at the method.
+(def- test-h2 () -> bool (!io !fs-ro !actors !try)
+  (let* ((ck (tls/acr-tls-self-signed-cert)) (pin (need "pin" (tls/acr-tls-cert-pubkey (car ck))))
+         (errs (list (cons 400 "/plain#f") (cons 500 "/cookies") (cons 500 "/150") (cons 500 "/crlf") (cons 501 "/asset")
+                     (cons 404 "/gone")))
+         (bare (need "h2c" (h2/acr-h2-start 0 (lambda ((q h2/H2ReqMap)) -> h2/H2RespMap
+                                                (if (equal (h2/acr-h2-req-path q) "/plain")
+                                                  (h2/acr-h2-response 200 (map) "hello")
+                                                  (h2/acr-h2-response 503 (map "x-a" "b") "busy"))))))
+         (bc (need "h2c client" (h2/acr-h2-connect "127.0.0.1" (h2/acr-h2-port bare)))))
+    (h2-errors bc (list (cons 503 "/busy")))
+    (h2/acr-h2-close bc)
+    (h2/acr-h2-stop bare)
+    (match (ts/tls-web-server-start 0 1 (car ck) (cdr ck) (lambda ((q wt/WebReq) (e wt/ReqEnv)) -> wt/WebResp (reply q e)))
+      ((res/Err e) (error e))
+      ((res/Ok s)
+       (let* ((c (need "h2 tls" (tls/acr-tls-connect-opts "127.0.0.1" (ts/tls-web-server-port s) "localhost"
+                                  (map 'pin pin 'alpn "h2"))))
+              (cl (need "h2 client" (h2/acr-h2-connect-transport (car (need "h2 split" (gt/tls-split c))) "localhost" "https"))))
+         (h2-errors cl errs)
+         (h2/acr-h2-close cl)
+         (ts/tls-web-server-stop s)
+         t)))))
+
+;; ---------------------------------------------------------------------------
+;; 4. HTTP/3
+;; ---------------------------------------------------------------------------
+
+;; One HTTP/3 request with body b.
+(def- h3-req ((c h3/H3Client) (method str) (path str) (b str)) -> h3/H3Response (!io !actors)
+  (need (cat "h3 " method " " path) (h3s/h3-client-req c method path nil b 20000)))
+
+;; The same for HTTP/3, whose answer to HEAD also gives the length of GET.
+(def- h3-errors ((c h3/H3Client) (cs (list (tuple i64 str str)))) -> bool (!io !actors)
+  (or (null cs)
+      (let* ((x (car cs)) (g (h3-req c "GET" (at x 1) (at x 2))) (h (h3-req c "HEAD" (at x 1) (at x 2)))
+             (next (h3-req c "GET" "/plain" "")))
+        (chk (cat "H3 " (at x 1))
+          (and (fx= (h3/h3response-status g) (at x 0)) (fx> (len (h3/h3response-body g)) 0)
+               (fx= (h3/h3response-status h) (at x 0)) (equal (h3/h3response-headers h) (h3/h3response-headers g))
+               (equal (h3/h3response-body h) "") (equal (h3/h3response-body next) "hello")))
+        (h3-errors c (cdr cs)))))
+
+;; Errors of the HTTP/3 server.
+(def- test-h3 () -> bool (!io !fs-ro !actors !try)
+  (match (h3s/h3-server-start (h3s/h3-default-cfg) (lambda ((q wt/WebReq) (e wt/ReqEnv)) -> wt/WebResp (reply q e)))
+    ((res/Err e) (error e))
+    ((res/Ok s)
+     (let ((c (need "h3 connect" (h3s/h3-client-connect "127.0.0.1" (h3s/h3-server-port s) (h3s/h3-server-pub s) 10000))))
+       (h3-errors c (list (vec 500 "/150" "") (vec 500 "/crlf" "") (vec 501 "/asset" "")
+                          (vec 413 "/plain" (rep "a" (fx+ (wt/WEB-DEFAULT-BODY-BYTES) 1)))))
+       (h3s/h3-client-close c)
+       (h3s/h3-server-stop s)
+       t))))
+
+;; ---------------------------------------------------------------------------
+;; 5. Development servers
+;; ---------------------------------------------------------------------------
+
+;; The host of static files refuses names of hosts, files and upgrades, the reload server refuses upgrades.
+(def- test-dev () -> bool (!io !fs-ro !actors)
+  (let ((up "Upgrade: websocket\r\nConnection: Upgrade\r\n"))
+    (match (dh/dev-host-ws-start 0 (dh/make-devhostcfg (map) (map) t t (list "http://localhost") "/ws"))
+      ((res/Err e) (error e))
+      ((res/Ok s)
+       (let* ((port (dh/dev-host-ws-port s)) (one (make-peer port nil "")))
+         (each-refused "dev host" one
+           (list (cons 404 (ask "/gone" "")) (cons 403 (cat " /ws HTTP/1.1\r\nHost: evil.example\r\n" up "\r\n"))))
+         (no-body "dev host upgrade" (ask-peer one (cat "HEAD" (ask "/ws" up))) 405)
+         (no-body "dev host 400" (ask-peer one (cat "HEAD" (ask "/ws#f" up))) 400)
+         (dh/dev-host-ws-stop s))))
+    (match (dr/dev-reload-start 0 "app")
+      ((res/Err e) (error e))
+      ((res/Ok s)
+       (let* ((port (dr/dev-reload-port s)) (one (make-peer port nil "")))
+         (chk "reload refuses GET" (full (ask-peer one (cat "GET" (ask "/" ""))) 404))
+         (each-refused "reload" one (list (cons 404 (ask "/" ""))))
+         (no-body "reload 400" (ask-peer one (cat "HEAD" (ask "/#f" up))) 400)
+         (dr/dev-reload-stop s))))
+    t))
+
+;; Entry point.
+(def main () -> i64 (!io !fs-ro !actors !try)
+  (test-h1)
+  (test-h2)
+  (test-h3)
+  (test-dev)
+  (print "PASS head_error_test")
+  0)

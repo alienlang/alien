@@ -38,6 +38,7 @@
   (import web.mw :as mw)
   (import web.proxy :as proxy)
   (import web.server :as srv)
+  (import web.h1 :as h1)
   (import web.static_bundle :as assets)
 
   ;; Deployment bind facts exposed read-only to actions after listener bind completes.
@@ -815,6 +816,15 @@
   ;; Frame and flush one response; ka selects the advertised and actual connection persistence. True iff written.
   (def- write-response ((fd i64) (w wt/WebResp) (head bool) (ka bool)) -> bool !io (fx>= (write-sized fd w head ka) 0))
 
+  ;; Answer a request that could not be read, unless its peer is gone.
+  (def- write-refusal ((fd i64) (e h1/Refusal)) -> bool !io
+    (let ((st (h1/refusal-status e)))
+      (and (fx> st 0) (write-response fd (wt/resp-text st (wt/http-status-reason st)) (h1/refusal-head e) nil))))
+
+  ;; Answer a request with head h whose handler failed.
+  (def- write-failure ((fd i64) (h srv/H1Head)) -> bool !io
+    (write-response fd (request-failure) (equal (srv/h1head-method h) "HEAD") nil))
+
   ;; Outcome of one request: the bytes pipelined behind it for the next request (nil to close) and bytes written.
   (struct Served (next (? str)) (bytes i64) (attached bool))
 
@@ -835,12 +845,12 @@
 
   ;; Read HTTP/1.1 request headers until "\r\n\r\n" in O(N) using chunk accumulation and a 3-byte overlap tail.
   (def- read-head-go ((fd i64) (xs (list str)) (probe str) (tot i64) (until i64) (idle bool) (prev-raw str)
-                      (prev-head (? srv/H1Head))) -> (res/Result (tuple srv/H1Head str str) i64) (!io !actors)
+                      (prev-head (? srv/H1Head))) -> (res/Result (tuple srv/H1Head str str) h1/Refusal) (!io !actors)
     (let* ((phit (if (fx> (len probe) 0) (string-find probe "\r\n\r\n" 0) -1)) (cap (wt/WEB-MAX-HEADER-BYTES)))
       (cond
         ((fx>= phit 0)
          (let ((at (fx+ (fx- tot (len probe)) phit)))
-           (if (fx> at cap) (res/Err 431)
+           (if (fx> at cap) (res/Err (h1/refuse-chunks 431 xs))
              (let ((buf (if (null (cdr xs)) (car xs) (bytes-concat (reverse xs)))))
                (match (srv/web-parse-h1-request-reuse buf at prev-raw prev-head)
                  ((res/Ok h)
@@ -848,19 +858,19 @@
                                      ((and (fx<= at 2048) (not (srv/h1head-chunked h)) (not (srv/h1head-expect-100 h))) (sub buf 0 at))
                                      (t ""))))
                     (res/Ok (vec h (sub buf (srv/h1head-body-start h) (len buf)) raw-h))))
-                 ((res/Err e) (res/Err e)))))))
-        ((fx>= tot cap) (res/Err 431))
+                 ((res/Err e) (res/Err (h1/refuse-chunks e xs))))))))
+        ((fx>= tot cap) (res/Err (h1/refuse-chunks 431 xs)))
         (t (let* ((until1 (if (fx= until 0) (fx+ (now-ms) 5000) until)) (left (millis-left until1)))
-             (if (fx<= left 0) (res/Err (if (and idle (fx= tot 0)) 0 408))
+             (if (fx<= left 0) (res/Err (h1/refuse-chunks (if (and idle (fx= tot 0)) 0 408) xs))
                (let ((chunk (read-slice fd left (fx= tot 0))))
                  (cond ((null chunk) (read-head-go fd xs probe tot until1 idle prev-raw prev-head))
-                       ((equal chunk "") (res/Err 0))
+                       ((equal chunk "") (res/Err (h1/make-refusal 0 nil)))
                        (t (let* ((pn (len probe)) (tail (if (fx> pn 3) (sub probe (fx- pn 3) pn) probe)))
                             (read-head-go fd (cons chunk xs) (if (equal tail "") chunk (cat tail chunk)) (fx+ tot (len chunk)) until1 idle prev-raw prev-head)))))))))))
 
   ;; Parse a bounded request head with the shared RFC 9112 parser, reusing prev-head on byte-identical keep-alive heads.
   (def- read-head ((fd i64) (buf str) (_scan i64) (until i64) (idle bool) (prev-raw str) (prev-head (? srv/H1Head)))
-      -> (res/Result (tuple srv/H1Head str str) i64) (!io !actors)
+      -> (res/Result (tuple srv/H1Head str str) h1/Refusal) (!io !actors)
     (read-head-go fd (if (equal buf "") nil (list buf)) buf (len buf) until idle prev-raw prev-head))
 
   ;; Accumulate fixed-length fragments without repeatedly copying a growing buffer. Never reads past the body, so
@@ -973,7 +983,7 @@
     (if (equal carry "")
       done
       (match (read-head fd carry 0 (fx+ (now-ms) 5000) t prev-raw prev-head)
-        ((res/Err st) (if (fx= st 0) 0 (progn (write-response fd (wt/resp-text st (wt/http-status-reason st)) nil nil) 0)))
+        ((res/Err e) (write-refusal fd e) 0)
         ((res/Ok p)
          (let ((h (at p 0)) (rest (at p 1)) (raw-h (at p 2)) (gen (proxy/drain-enter-req dc)))
            (if (null gen) (progn (write-response fd (proxy/drain-503-resp) (equal (srv/h1head-method h) "HEAD") nil) 0)
@@ -994,7 +1004,7 @@
                       ((equal next "") (fx+ done 1))
                       (t (drain-pipelined action ex-dir fd r dc slot seq (fx+ k 1) next p2
                            (if (equal raw-h "") "" raw-h) (if (equal raw-h "") nil h) (fx+ done 1))))))
-                 ((res/Err _) (write-response fd (request-failure) nil nil) -1)))))))))
+                 ((res/Err _) (write-failure fd h) -1)))))))))
 
   ;; True iff open-gate is alive (server is not draining).
   (def- open-gate-alive-p ((r Runtime)) -> bool !actors
@@ -1019,7 +1029,7 @@
              ((res/Err _) -3)))
           (t
            (match (read-head fd first 0 0 t prev-raw prev-head)
-             ((res/Err st) (if (fx= st 0) 0 (progn (write-response fd (wt/resp-text st (wt/http-status-reason st)) nil nil) 0)))
+             ((res/Err e) (write-refusal fd e) 0)
              ((res/Ok p)
               (let* ((h (at p 0)) (rest (at p 1)) (raw-h (at p 2)) (raw (sub eb eoff (fx+ eoff 64)))
                      (ka (and (srv/h1head-keep-alive h) (fx< (fx+ k 1) (MAX-CONN-REQS))))
@@ -1042,7 +1052,7 @@
                           (let ((d (drain-pipelined action ex-dir fd r dc slot seq (fx+ k 1) next (make-entpool eb (fx+ eoff 64))
                                      (if (equal raw-h "") "" raw-h) (if (equal raw-h "") nil h) (fx+ done 1))))
                             (if (fx> d 0) (fx- -100 d) -3)))))))
-                  ((res/Err _) (write-response fd (request-failure) nil nil) -1))))))))))
+                  ((res/Err _) (write-failure fd h) -1))))))))))
 
   ;; Serve 1..16 held turns from the connection's pool, or from a pool drawn inside this turn arena (a full pool,
   ;; or one 64-byte slice after a single-turn batch) so steady-state refills never grow the connection arena.
@@ -1069,7 +1079,7 @@
       (fd i64) (r Runtime) (dc proxy/DrainCoord) (slot i64) (seq i64) (k i64)
       (eb str) (eoff i64) (prev-raw str) (prev-head (? srv/H1Head))) -> i64 (!io !actors !try !fs-ro !fs)
     (match (read-head fd "" 0 (fx+ (now-ms) 5000) t prev-raw prev-head)
-      ((res/Err st) (if (fx= st 0) 0 (progn (write-response fd (wt/resp-text st (wt/http-status-reason st)) nil nil) 0)))
+      ((res/Err e) (write-refusal fd e) 0)
       ((res/Ok p)
        (let ((h (at p 0)) (rest (at p 1)) (raw-h (at p 2)) (gen (proxy/drain-enter-req dc)))
          (if (null gen) (progn (write-response fd (proxy/drain-503-resp) (equal (srv/h1head-method h) "HEAD") nil) 0)
@@ -1085,7 +1095,7 @@
                              (let ((d (drain-pipelined action ex-dir fd r dc slot seq (fx+ k 1) next (make-entpool eb (fx+ eoff 64))
                                         (if (equal raw-h "") "" raw-h) (if (equal raw-h "") nil h) 1)))
                                (if (fx> d 0) (fx- -100 d) 0)))))))
-               ((res/Err _) (proxy/drain-leave-req dc) (write-response fd (request-failure) nil nil) -1))))))))
+               ((res/Err _) (proxy/drain-leave-req dc) (write-failure fd h) -1))))))))
 
   ;; Acquire a fresh DrainCoord lease for one keep-alive turn (bypassing arena when body-decode is installed).
   (def- serve-ka-fresh-arena ((action (fn (MvcServices i64 mvc/MvcCtx) mvc/MvcResp (!io !actors !try !fs-ro !fs))) (ex-dir (? MvcExtOpts))
@@ -1140,7 +1150,7 @@
         (if (fx> lease-rem 0) (proxy/drain-leave-req dc) nil)
         (let ((head (read-head fd carry 0 (fx+ (now-ms) 5000) (fx> k 0) prev-raw prev-head)))
           (match head
-            ((res/Err st) (if (fx= st 0) t (progn (write-response fd (wt/resp-text st (wt/http-status-reason st)) nil nil) t)))
+            ((res/Err e) (write-refusal fd e) t)
             ((res/Ok p)
              (let ((h (at p 0)) (rest (at p 1)) (raw-h (at p 2)) (gen (proxy/drain-enter-req dc)))
                (if (null gen) (progn (write-response fd (proxy/drain-503-resp) (equal (srv/h1head-method h) "HEAD") nil) t)
@@ -1148,7 +1158,7 @@
                         (ka (and (srv/h1head-keep-alive h) (fx< (fx+ k 1) (MAX-CONN-REQS))))
                         (nraw (if (equal raw-h "") "" raw-h)) (nh (if (equal raw-h "") nil h)))
                    (if (not (pool-slice-p eb1 eoff1))
-                     (progn (proxy/drain-leave-req dc) (write-response fd (request-failure) nil nil) t)
+                     (progn (proxy/drain-leave-req dc) (write-failure fd h) t)
                      (let ((out (guarded Served (serve-head action ex-dir fd r dc h rest (ext/mvc-conn-nonce-slot slot seq) (ext/mvc-conn-nonce-seq seq k)
                                                   (sub eb1 eoff1 (fx+ eoff1 64)) ka))))
                        (proxy/drain-leave-req dc)
@@ -1157,7 +1167,7 @@
                           (let ((next (served-next s)))
                             (if (or (null next) (conn-stop-p)) t
                               (conn-loop action ex-dir fd r dc slot seq (fx+ k 1) next eb1 (fx+ eoff1 64) nraw nh 0))))
-                         ((res/Err _) (write-response fd (request-failure) nil nil) t)))))))))))))
+                         ((res/Err _) (write-failure fd h) t)))))))))))))
 
   ;; Serve one accepted connection with HTTP/1.1 keep-alive (bypassing connection arena when body-decode is installed).
   (def- serve-connection ((action (fn (MvcServices i64 mvc/MvcCtx) mvc/MvcResp (!io !actors !try !fs-ro !fs))) (ex-dir (? MvcExtOpts)) (fd i64) (r Runtime) (slot i64) (seq i64)) -> bool (!io !actors !try !fs-ro !fs)

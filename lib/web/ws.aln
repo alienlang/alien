@@ -10,7 +10,7 @@
     WsDecodeResult WsFrame WsNeedMore WsErr
     WsFragment ws-fragment-new ws-fragment-step ws-decode-message-frame
     ws-sha1 ws-base64 ws-base64-decode ws-accept-key
-    ws-upgrade-validate ws-upgrade-response-bytes ws-upgrade-error-response-bytes
+    ws-upgrade-validate ws-upgrade-response-bytes ws-upgrade-error-response-bytes ws-upgrade-refusal-bytes
     ws-encode-close-payload ws-encode-frame ws-encode-masked-frame ws-decode-frame ws-decode-server-frame)
 
   (import result :as res)
@@ -147,7 +147,13 @@
          accept-key "\r\n\r\n"))
 
   ;; Serialize an HTTP/1.1 WebSocket upgrade rejection response, including Sec-WebSocket-Version: 13 on version mismatch.
-  (def ws-upgrade-error-response-bytes ((e wt/WebErr)) -> str
+  (def ws-upgrade-error-response-bytes ((e wt/WebErr)) -> str (error-bytes e nil))
+
+  ;; The same as the answer to req, which has no body when req is a HEAD.
+  (def ws-upgrade-refusal-bytes ((req wt/WebReq) (e wt/WebErr)) -> str (error-bytes e (equal (wt/webreq-method req) "HEAD")))
+
+  ;; Rejection response for e, without its body when head is set.
+  (def- error-bytes ((e wt/WebErr) (head bool)) -> str
     (let* ((msg (wt/web-err-msg e))
            (ver-mismatch (fx>= (string-find msg "Sec-WebSocket-Version" 0) 0))
            (st (if ver-mismatch 426 (wt/web-err-status e)))
@@ -159,7 +165,7 @@
       (cat "HTTP/1.1 " (str st) " " reason "\r\n"
            extra-hdr
            "Content-Type: text/plain; charset=utf-8\r\nContent-Length: " (str (len msg))
-           "\r\nConnection: close\r\n\r\n" msg)))
+           "\r\nConnection: close\r\n\r\n" (if head "" msg))))
 
   ;; ---------------------------------------------------------------------------
   ;; 3. RFC 6455 Frame Encoder & Strict Frame Decoder

@@ -300,12 +300,12 @@
                                  (not (null (wt/req-header-get req "upgrade"))))))
                 (if is-ws
                   (if (not (req-host-ok-p req))
-                    (let ((wire (ws/ws-upgrade-error-response-bytes
+                    (let ((wire (ws/ws-upgrade-refusal-bytes req
                                   (wt/WebErrForbidden "Host not permitted by dev-host allowlist"))))
                       (dr/dev-write-all-tcp fd wire 0 (len wire) 2000))
                     (match (ws/ws-upgrade-validate req (devhostcfg-allowed-origins cfg))
                       ((res/Err e)
-                       (let ((wire (ws/ws-upgrade-error-response-bytes e)))
+                       (let ((wire (ws/ws-upgrade-refusal-bytes req e)))
                          (dr/dev-write-all-tcp fd wire 0 (len wire) 2000)))
                       ((res/Ok accept-key)
                        (let ((resp101 (ws/ws-upgrade-response-bytes accept-key))

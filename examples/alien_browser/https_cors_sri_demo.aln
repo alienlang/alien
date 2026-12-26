@@ -153,20 +153,138 @@
          "private-resource"))
       (t (http-wire "404 Not Found" "Content-Type: text/plain\r\n" "not-found")))))
 
-;; Keep-alive TLS 1.3 connection handler loop.
-(def- tls-conn-loop ((conn tls/TLSConnection)) -> sym (!io !actors !try)
-  (let ((rd (tls/acr-tls-read conn 3000)))
-    (if (or (null rd) (not (stringp (cdr rd))) (fx= (len (cdr rd)) 0))
-      (progn (tls/acr-tls-close (if (null rd) conn (car rd))) 'eof)
-      (let ((c2 (tls/acr-tls-write (car rd) (handle-route (cdr rd)))))
-        (if (null c2)
-          (progn (tls/acr-tls-close (car rd)) 'write-err)
-          (tls-conn-loop c2))))))
+;; Answer to req, which ends behind its fields for a HEAD (RFC 9110 9.3.2): the connection goes on.
+(def- answer ((req str)) -> str
+  (let ((w (handle-route req)))
+    (if (string-eq-at req 0 "HEAD ") (sub w 0 (fx+ (string-find w "\r\n\r\n" 0) 4)) w)))
+
+;; Send the pieces ps of requests over c, one record each, and read one record of n answers. A connection that the server
+;; ends gives "end" in place of an answer, and one that is cut or silent gives "no answer".
+(def- replies ((c (? tls/TLSConnection)) (ps (list str)) (n i64) (acc (list str))) -> (list str) !io
+  (cond
+    ((null c) (cons "no connection" acc))
+    ((not (null ps)) (replies (tls/acr-tls-write c (car ps)) (cdr ps) n acc))
+    ((fx= n 0) (tls/acr-tls-close c) (reverse acc))
+    (t (let ((rd (tls/acr-tls-read c 3000)))
+         (cond
+           ((null rd) (cons "no answer" acc))
+           ((not (stringp (cdr rd))) (tls/acr-tls-close (car rd)) (cons "end" acc))
+           (t (replies (car rd) nil (fx- n 1) (cons (cdr rd) acc))))))))
+
+;; A new connection to the server.
+(def- dial ((port i64) (pin str)) -> (? tls/TLSConnection) (!io !fs-ro)
+  (tls/acr-tls-connect-opts "127.0.0.1" port "localhost" (map 'pin pin 'alpn "http/1.1")))
+
+;; True when the pieces ps, a HEAD for a missing page and then the good request get, have their two answers: the fields of
+;; 404 without a body, and that of get.
+(def- two-answers ((port i64) (pin str) (get str) (ps (list str))) -> bool (!io !fs-ro)
+  (equal (replies (dial port pin) ps 2 nil)
+         (list (cat "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: 9\r\n"
+                    "Connection: keep-alive\r\n\r\n")
+               (handle-route get))))
+
+;; True when the server ends the connection behind the pieces ps and answers nothing.
+(def- refused ((port i64) (pin str) (ps (list str))) -> bool (!io !fs-ro)
+  (equal (replies (dial port pin) ps 1 nil) (list "end")))
+
+;; HEAD for a missing page whose head, with the empty line, has n bytes, in two pieces: the end is in the second.
+(def- long-head ((n i64)) -> (list str)
+  (let* ((a "HEAD /missing HTTP/1.1\r\nHost: localhost\r\nX-A: ")
+         (w (cat a (repeat-a (fx- n (fx+ (len a) 4)) (strbuf-new n)) "\r\n\r\n")))
+    (list (sub w 0 10000) (sub w 10000 n))))
+
+;; A HEAD for a missing page with the field line f.
+(def- head-with ((f str)) -> str (cat "HEAD /missing HTTP/1.1\r\nHost: localhost\r\n" f "\r\n\r\n"))
+
+;; True when a POST with each of the field lines fs, a body and a HEAD behind it, in one record, ends the connection.
+(def- no-posts ((port i64) (pin str) (fs (list str))) -> bool (!io !fs-ro)
+  (or (null fs)
+      (and (refused port pin (list (cat "POST /cors-ok HTTP/1.1\r\nHost: localhost\r\n" (car fs) "\r\n\r\nhello" (head-with "A: b"))))
+           (no-posts port pin (cdr fs)))))
+
+;; HEAD for a missing page in one record, and cut inside the method and inside the end of the fields. Then heads on both
+;; sides of the limit, requests with a body in front of a HEAD, and names that only begin like those of a body. The limit
+;; is a number here, so that a change of MAX-HEAD fails.
+(def- test-head ((port i64) (pin str)) -> bool (!io !fs-ro)
+  (let ((get "GET /cors-ok HTTP/1.1\r\nHost: localhost\r\n\r\n") (head "HEAD /missing HTTP/1.1\r\nHost: localhost\r\n\r\n"))
+    (check "0a. HEAD of a missing page has no body"
+      (and (two-answers port pin get (list head get))
+           (two-answers port pin get (list "HE" "AD /missing HTTP/1.1\r\nHost: localhost\r\n\r\n" get))
+           (two-answers port pin get (list "HEAD /missing HTTP/1.1\r\nHost: localhost\r\n\r" (cat "\n" get)))))
+    (check "0b. a head of 16 KiB has its answer" (two-answers port pin get (append (long-head 16384) (list get))))
+    (check "0c. a longer head ends the connection"
+      (and (refused port pin (long-head 16385)) (refused port pin (long-head 20480))))
+    (check "0d. a request with a body ends the connection"
+      (no-posts port pin (list "Content-Length: 5" "Transfer-Encoding: chunked" "cOnTeNt-LeNgTh: 5" "tRaNsFeR-eNcOdInG: chunked")))
+    (check "0e. a field line that is not well formed ends the connection"
+      (and (no-posts port pin (list "Content-Length : 5" "Transfer-Encoding\t: chunked" " Content-Length: 5"
+                                    "A: b\nContent-Length: 5" "A: b\rContent-Length: 5" "Content-Length" ": 5" "Content Length: 5"))
+           (refused port pin (list (cat "POST /cors-ok HTTP/1.1\nContent-Length: 5\r\nHost: localhost\r\n\r\nhello" head)))))
+    (check "0f. other names have their answer"
+      (and (two-answers port pin get (list (head-with "Content-Length-Hint: 0") get))
+           (two-answers port pin get (list (head-with "Transfer-Encoding-Hint: 0") get))
+           (two-answers port pin get (list (head-with "X-Content-Length: 5") get))))
+    (check "0g. NUL, VT or DEL in a value or in the first line ends the connection"
+      (and (refused port pin (list (head-with (cat "X-Note: a" (bytes-byte 0) "b")) get))
+           (refused port pin (list (head-with (cat "X-Note: a" (bytes-byte 11) "b")) get))
+           (refused port pin (list (head-with (cat "X-Note: a" (bytes-byte 127) "b")) get))
+           (refused port pin (list (cat "HEAD /missing" (bytes-byte 0) " HTTP/1.1\r\nHost: localhost\r\n\r\n") get))))
+    (check "0h. a tab and bytes from 0x80 on may be in a value"
+      (and (two-answers port pin get (list (head-with "X-Note: a\tb") get))
+           (two-answers port pin get (list (head-with (cat "X-Note: a" (bytes-byte 128) (bytes-byte 255) "b")) get))))))
+
+;; Longest request head, with the empty line behind it.
+(def- MAX-HEAD () -> i64 16384)
+
+;; Index behind the field name that begins at i in the lower-case head lo (RFC 9110 5.6.2). The end of the head stops it.
+(def- name-end ((lo str) (i i64)) -> i64
+  (if (fx< (string-find "abcdefghijklmnopqrstuvwxyz0123456789-!#$%&'*+.^_`|~" (sub lo i (fx+ i 1)) 0) 0) i
+    (name-end lo (fx+ i 1))))
+
+;; True when the lines of the lower-case head lo from i on announce a body, or one of them is not a name, a colon and a
+;; value: what is behind such a head is not certain to be a request.
+(def- body-or-bad-p ((lo str) (i i64)) -> bool
+  (let* ((e (string-find lo "\r\n" i)) (n (name-end lo i)) (name (sub lo i n)))
+    (cond
+      ((fx= e i) nil)
+      ((or (fx= n i) (not (fx= (byte lo n) 58)) (not (text-p lo (fx+ n 1) e))) t)
+      ((or (equal name "content-length") (equal name "transfer-encoding")) t)
+      (t (body-or-bad-p lo (fx+ e 2))))))
+
+;; True when s from i to e has no control character but a tab, so no CR or LF that stands alone. These are the bytes that
+;; valid-header-val-p of web.types allows. It is not called here, since its callers are listed with its proof.
+(def- text-p ((s str) (i i64) (e i64)) -> bool
+  (or (fx>= i e)
+      (let ((b (byte s i))) (and (or (fx= b 9) (and (fx>= b 32) (not (fx= b 127)))) (text-p s (fx+ i 1) e)))))
+
+;; body-or-bad-p for a whole request head. Its first line may have the bytes of a value.
+(def- refuse-p ((req str)) -> bool
+  (let ((e (string-find req "\r\n" 0)))
+    (or (not (text-p req 0 e)) (body-or-bad-p (bytes-ascii-downcase req) (fx+ e 2)))))
+
+;; Keep-alive TLS 1.3 connection handler loop. A record may hold a part of a request or more than one: buf is what was
+;; read and not answered yet. A head beyond MAX-HEAD ends the connection. So does a request with a body, even an empty one:
+;; no page here takes one, and the loop would read it as the start of the next request. A malformed field line may hide a
+;; body, so it ends the connection too.
+(def- tls-conn-loop ((conn tls/TLSConnection) (buf str)) -> sym (!io !actors !try)
+  (let* ((at (if (fx= (len buf) 0) -1 (string-find buf "\r\n\r\n" 0))) (n (if (fx< at 0) (fx+ (len buf) 1) (fx+ at 4))))
+    (cond
+      ((or (fx> n (MAX-HEAD)) (and (fx>= at 0) (refuse-p (sub buf 0 n)))) (tls/acr-tls-close conn) 'refused)
+      ((fx>= at 0)
+       (let ((c2 (tls/acr-tls-write conn (answer (sub buf 0 n)))))
+         (if (null c2)
+           (progn (tls/acr-tls-close conn) 'write-err)
+           (tls-conn-loop c2 (sub buf n (len buf))))))
+      (t
+       (let ((rd (tls/acr-tls-read conn 3000)))
+         (if (or (null rd) (not (stringp (cdr rd))) (fx= (len (cdr rd)) 0))
+           (progn (tls/acr-tls-close (if (null rd) conn (car rd))) 'eof)
+           (tls-conn-loop (car rd) (cat buf (cdr rd)))))))))
 
 ;; Per-connection TLS handshake + keep-alive handler actor (zero escaping closures).
 (def- tls-conn-actor ((fd i64) (cfg tls/TLSServerCfg)) -> sym (!io !fs-ro !actors !try)
   (let ((conn (tls/acr-tls-accept-fd-opts fd cfg 5000)))
-    (if (null conn) 'hs-fail (tls-conn-loop conn))))
+    (if (null conn) 'hs-fail (tls-conn-loop conn ""))))
 
 ;; Accept loop for loopback TLS 1.3 test server.
 (def- tls-accept-loop ((lfd i64) (cfg tls/TLSServerCfg)) -> sym (!io !fs-ro !actors !try)
@@ -199,6 +317,7 @@
              (sri-good (cors/sri-sha256-b64 aml-doc))
              (sri-bad (cors/sri-sha256-b64 "tampered-payload")))
         (spawn tls-accept-loop (list lfd cfg))
+        (test-head port pin)
 
         ;; 1. One-shot ACR Wave 13E DNS-rebind IP-pinned TLS 1.3 fetch with SNI + pin.
         (check "1a. net-live-fetch-tls 200 OK"

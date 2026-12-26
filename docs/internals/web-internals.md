@@ -93,6 +93,9 @@ Or run individual suites from the repository root. Pure suites build under `--ca
 - **[`w75_transport_rfc_test`](../../tests/web/w75_transport_rfc_test.aln)**
   - **Covers:** Live H1/H2/H3 RFC 9110 8.6 `HEAD` framing (`RespHeadLen` exact length and omitted `Content-Length`), RFC 8297 `103 Early Hints` (HTTP/1.1 keep-alive, HTTP/1.0 suppression, H2 interim `HEADERS`, CR/LF and trailing-space rejection), static-bundle `Range`/`If-Range`/`416` parity and repeated `Range` lines
   - **Command:** `./build/alien --acr --strict-types -O2 --lib-dir lib --file tests/web/w75_transport_rfc_test.aln --run main`
+- **[`head_error_test`](../../tests/web/server/head_error_test.aln)**
+  - **Covers:** Errors that a server gives on its own, asked for with `GET` and `HEAD` over H1, H2, H3 and the development servers: `HEAD` gets the status and fields of `GET` without a body, and the connection stays in step
+  - **Command:** `./build/alien --acr --strict-types -O2 --lib-dir lib --file tests/web/server/head_error_test.aln --run main`
 - **[`static_bundle_range_test`](../../tests/web/pure/static_bundle_range_test.aln)**
   - **Covers:** `206`/`416` ranges, empty-asset suffix ranges, `If-Range`, br/gzip negotiation, per-encoding ETags
   - **Command:** `./build/alien --strict-types --caps none --lib-dir lib --file tests/web/pure/static_bundle_range_test.aln --run main`
@@ -121,7 +124,7 @@ Or run individual suites from the repository root. Pure suites build under `--ca
   - **Covers:** Every length and place of the word-wise loops (escaping, routes, tokens), and rules over all small cases (JWT claims, token buckets, ranges, static files, answers to `HEAD`, WebSocket masks, outgoing requests)
   - **Command:** `./build/alien --strict-types --caps none --lib-dir lib --file tests/web/pure/web_words_test.aln --run main`
 - **[`module_copy_test`](../../tests/web/module_copy_test.aln)**
-  - **Covers:** Parts that are not public, built from copies of their modules with a longer export list: the client worker, the dev-reload hub, the connection limit, and a host stop with a part that does not end
+  - **Covers:** Parts that are not public, built from copies of their modules with a longer export list: the client worker, the dev-reload hub, the connection limit, a host stop with a part that does not end, and `408` to `GET` and `HEAD` for a head whose time is over, without a clock in the test
   - **Command:** `./build/alien-run --lib-dir lib tests/web/module_copy_test.aln`
 - **[`web_life_test`](../../tests/web/server/web_life_test.aln)**
   - **Covers:** Ends of read leases, repeated and missing change events, and the handles, limit and stop of TLS connections

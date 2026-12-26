@@ -631,6 +631,7 @@
       "tests/touch/touch_native_support.aln"
       "tests/touch/test_touch_cli.aln"
       "tests/touch/test_touch_dev_push_web.aln"
+      "tests/touch/test_touch_devtools_http.aln"
       "tests/touch/unit/test_phase0_contracts.aln"
       "tests/touch/unit/test_phase1_diff_fuzz.aln"
       "tests/touch/unit/test_dev_watch.aln"
@@ -2146,14 +2147,37 @@
          (f42 (desktop-suite (cat root "/desktop") assets)))
     (+ f8 (+ f8b (+ f8d (+ f23 (+ f37 f42)))))))
 
-;; Shard 6 (scratch root/native_codegen): CI with required host compilers runs the dedicated Make target.
-(def- run-shard-6 ((root str)) -> i64 (!io !exec)
-  (if (and (equal (sh/getenv "GITHUB_ACTIONS") "true")
-           (equal (sh/getenv "ALIEN_REQUIRE_HOST_COMPILERS") "1"))
-    (progn (print "[SKIP] Native codegen parity delegated to make test-touch-native-codegen") 0)
-    (run "Native Swift 6 + Kotlin/Compose codegen 4-engine ATOB parity & eject security"
-      (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/aot/test_native_codegen_parity.aln"
-            (cat root "/native_codegen")))))
+;; The DevTools HTTP server of the reference peer: HEAD gets the errors of GET without a body. The client has to end with
+;; status 0 and to say PASS_DEVTOOLS_HTTP.
+(def- devtools-http-suite ((root str)) -> i64 (!io !fs-ro !exec)
+  (let ((timeout (sh/sys-which "timeout")) (tool (cat root "/devtools-tool")) (driver (cat root "/devtools-driver")))
+    (cond
+      ((null timeout) (print "[SKIP] DevTools HTTP errors: timeout not found") 0)
+      ((not (= (run "DevTools HTTP server compile"
+                 (list "build/alien" "--acr" "--strict-types" "--lib-dir" "lib" "-O2" "--file" "examples/touch/touch_dev_posix.aln"
+                       "--bin" tool)) 0)) 1)
+      ((not (= (run "DevTools HTTP client compile"
+                 (list "build/alien" "--acr" "--strict-types" "--lib-dir" "lib" "-O2" "--file" "tests/touch/test_touch_devtools_http.aln"
+                       "--bin" driver)) 0)) 1)
+      (t (let* ((label "DevTools HTTP errors to GET and HEAD") (_ (print (cat "\n=== " label " ===")))
+                (r (sh/exec-timed (list timeout "-k" "2" "60" driver timeout tool) "")) (rc (at r 0)) (out (at r 1)))
+           (print out)
+           (print-err (at r 2))
+           (if (and (= rc 0) (s/contains out "PASS_DEVTOOLS_HTTP"))
+             (progn (print (cat "[PASS] " label " (" (str (at r 3)) " ms)")) 0)
+             (progn (print-err (cat "[FAIL] " label " (rc=" (str rc) ", " (str (at r 3)) " ms)")) 1)))))))
+
+;; Shard 6 (scratch root/native_codegen, root/devtools-*): DevTools HTTP errors and native codegen. CI with required host
+;; compilers runs the dedicated Make target for the second.
+(def- run-shard-6 ((root str)) -> i64 (!io !fs !fs-ro !exec)
+  (sh/mkdir-p root)
+  (+ (devtools-http-suite root)
+     (if (and (equal (sh/getenv "GITHUB_ACTIONS") "true")
+              (equal (sh/getenv "ALIEN_REQUIRE_HOST_COMPILERS") "1"))
+       (progn (print "[SKIP] Native codegen parity delegated to make test-touch-native-codegen") 0)
+       (run "Native Swift 6 + Kotlin/Compose codegen 4-engine ATOB parity & eject security"
+         (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/aot/test_native_codegen_parity.aln"
+               (cat root "/native_codegen"))))))
 
 ;; Print the SDK child's own verdict, including skips, without adding a generic PASS.
 (def- run-sdk-shard ((label str) (argv (list str))) -> i64 (!io !exec)

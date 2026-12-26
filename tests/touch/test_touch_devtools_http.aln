@@ -1,0 +1,54 @@
+;;; tests/touch/test_touch_devtools_http.aln -- Errors of the DevTools HTTP server to GET and to HEAD
+;;; Built with --acr and run by shard 6 of tests/touch/run_touch_tests.aln: DRIVER TIMEOUT TOOL.
+;;; TOOL is touch_dev_posix. HEAD gets the status and the fields of GET and no body (RFC 9110 9.3.2).
+
+(import acr_net :as net)
+
+;; Read until the server ends the connection. Silence for 8 s and a cut connection fail.
+(def- read-all ((fd i64) (acc str)) -> str !io
+  (let ((d (net/acr-tcp-read-opt fd 4096 8000)))
+    (cond ((null d) (error (cat "no end of the connection behind " acc)))
+          ((equal d "") acc)
+          (t (read-all fd (cat acc d))))))
+
+;; The whole reply to w.
+(def- ask ((port i64) (w str)) -> str !io
+  (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port 3000)))
+    (if (null fd) (error "devtools-http refused the connection")
+      (progn (net/acr-tcp-write-opt fd w 2000)
+             (let ((r (read-all fd ""))) (net/acr-tcp-close fd) r)))))
+
+;; Each request of cs, without its method, has its status, a body for GET, and the same fields and no body for HEAD.
+(def- each ((port i64) (cs (list (pair i64 str)))) -> bool !io
+  (or (null cs)
+      (let* ((c (car cs)) (g (ask port (cat "GET" (cdr c)))) (h (ask port (cat "HEAD" (cdr c))))
+             (n (fx+ (string-find g "\r\n\r\n" 0) 4)))
+        (if (and (string-eq-at g 0 (cat "HTTP/1.1 " (str (car c)) " ")) (fx> n 3) (fx> (len g) n) (equal h (sub g 0 n)))
+          (each port (cdr cs))
+          (error (cat "devtools-http " (str (car c)) (cdr c) " GET:" g " HEAD:" h))))))
+
+;; Fields without an end that fill the whole buffer of the server, 4,095 bytes, by method m: exactly so many that the
+;; server reads them all and ends the connection cleanly.
+(def- full-buffer ((m str)) -> str
+  (let ((w (cat m " / HTTP/1.1\r\nHost: 127.0.0.1\r\nX-A: "))) (cat w (pad (fx- 4095 (len w)) ""))))
+(def- pad ((n i64) (acc str)) -> str (if (fx<= n 0) acc (pad (fx- n 1) (cat acc "a"))))
+
+;; The refusal of too many fields has a body for GET and none for HEAD.
+(def- too-many ((port i64)) -> bool !io
+  (let* ((g (ask port (full-buffer "GET"))) (h (ask port (full-buffer "HEAD"))) (n (fx+ (string-find g "\r\n\r\n" 0) 4)))
+    (if (and (string-eq-at g 0 "HTTP/1.1 400 ") (fx> (len g) n) (equal h (sub g 0 n))) t
+      (error (cat "devtools-http too many fields GET:" g " HEAD:" h)))))
+
+;; Start TOOL on a free port and ask for a missing file, from a foreign host, without a host and without an end.
+(def xa-cli-main () -> i64 (!io !fs-ro !exec)
+  (let* ((args (cdr (sys-argv)))
+         (p (proc-spawn (list (nth 0 args) "-k" "2" "60" (nth 1 args) "devtools-http" "0" "/nonexistent.html" "/nonexistent.json")))
+         (l (or (proc-read-line p) ""))
+         (port (if (string-eq-at l 0 "LISTEN ") (int (sub l 7 (len l))) (error (cat "devtools-http said " l)))))
+    (each port (list (cons 404 " / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n") (cons 403 " / HTTP/1.1\r\nHost: evil.example\r\n\r\n")
+                     (cons 400 " / HTTP/1.1\r\n\r\n") (cons 400 " / HTTP/1.1\r\nHost: 127.0.0.1\r\n")))
+    (too-many port)
+    (proc-write p "Q\n")
+    (proc-wait p)
+    (print "PASS_DEVTOOLS_HTTP")
+    0))

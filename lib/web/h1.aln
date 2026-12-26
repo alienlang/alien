@@ -16,7 +16,8 @@
     web-parse-h1-request-reuse hc-update-req-memo hc-note-hdr-block sync-hc-kh try-fast-get-req try-fast-get-req-base
     web-serialize-h1-early-hints response-bytes push-head-prefix! resp-hdr-cache ka-cl-tail
     append-framing-tail! append-response-head! web-serialize-h1-response web-serialize-h1-parts
-    stream-doc stream-cut build-err-wire next-overlap-tail
+    stream-doc stream-cut build-err-wire err-wire-for head-line-p next-overlap-tail
+    Refusal make-refusal refusal-status refusal-head refuse-chunks
     H1-DEFAULT-CREDIT-BYTES H1-DEFAULT-CTRL-RESERVE H1-DEFAULT-MAX-HDR-BYTES H1-DEFAULT-MAX-BODY-BYTES
     H1-DEFAULT-MAX-RESP-BYTES H1-SLOT-OVERHEAD-BYTES H1-HDR-OVERHEAD-BYTES H1-CHUNK-NODE-OVERHEAD
     H1-PHASE-HEAD H1-PHASE-BODY H1-PHASE-CLOSED H1-PHASE-ABORTED H1-SMALL-TX-MAX h1-credit-fits h1-small-tx-ok h1-tx-credit-ok
@@ -1125,6 +1126,19 @@
       (match (web-serialize-h1-response resp nil nil)
         ((res/Ok w) w)
         ((res/Err _) "HTTP/1.1 500 Internal Server Error\r\ncontent-type: text/plain; charset=utf-8\r\nx-content-type-options: nosniff\r\ncontent-length: 21\r\nconnection: close\r\n\r\nInternal Server Error"))))
+  ;; Status line and fields of an answer without its body.
+  (def- fields-of ((wire str)) -> str (sub wire 0 (fx+ (string-find wire "\r\n\r\n" 0) 4)))
+  ;; build-err-wire for a request whose method is HEAD when head is set: the fields of GET, but no body (RFC 9110 9.3.2).
+  (def err-wire-for ((st i64) (msg str) (head bool)) -> str
+    (let ((w (build-err-wire st msg))) (if head (fields-of w) w)))
+  ;; True iff the request that starts at s[off] is a HEAD, whatever is wrong with the rest of it. A request without a
+  ;; readable method is none: its answer has a body, and the connection ends behind it.
+  (def head-line-p ((s str) (off i64)) -> bool (string-eq-at s off "HEAD "))
+  ;; Why a request was refused before it was parsed: the status (0: no answer) and whether it is a HEAD.
+  (struct Refusal (status i64) (head bool))
+  ;; Refusal with status st of the request that starts in chunks, newest first.
+  (def refuse-chunks ((st i64) (chunks (list str))) -> Refusal
+    (make-refusal st (and (fx> st 0) (head-line-p (bytes-concat (reverse chunks)) 0))))
   ;; Drain chunks via write-fn from off into (car chunks) in O(popped) time (status 0=all, 1=partial, -1=err).
   (def- (drain-chunks-loop !e) ((chunks (list str)) (off i64) (sent i64) (dropped i64) (cap bool) (out (list str))
                                 (write-fn (fn (str i64 i64) i64 !e)))
@@ -1174,8 +1188,7 @@
   (def- (emit-ctrl-reply !e) ((conn H1Conn) (credit H1Credit) (opts H1Opts) (now-ns i64) (reply str)
                               (close-after bool) (consumed i64) (prev-freed bool) (out (list str)) (hc i64)
                               (write-fn (fn (str i64 i64) i64 !e))) -> H1StepRes !e
-    (let* ((wire (if (and close-after (h1rxstate-head-only (h1conn-rx conn)))
-                   (sub reply 0 (fx+ (string-find reply "\r\n\r\n" 0) 4)) reply))
+    (let* ((wire (if (and close-after (h1rxstate-head-only (h1conn-rx conn))) (fields-of reply) reply))
            (old-hc (h1conn-held-credit conn)) (cap (h1opts-capture-tx opts))
            (cr0 (if close-after (credit-drop credit conn old-hc (conn-tx-held conn)) credit))
            (freed0 (or prev-freed (and close-after (fx> old-hc 0))))
