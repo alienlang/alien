@@ -4882,8 +4882,10 @@
 (def- section-rows-8b () (!io !fs !exec !dyn)
   (list
     ;; Section raster: zero-caps strict compiles of all 8 modules, deterministic conformance suite (all modes + AArch64),
-    ;; real bench SVG + TrueType PNG round-trip, crafted hostile + 50,000-mutant fuzz gates (-O2 & GC64K), and ttf_checked.
+    ;; real bench SVG + TrueType PNG round-trip, crafted hostile + 50,000-mutant fuzz gates (-O2 & GC64K),
+    ;; svg_parse_w8q Wave-8Q SWAR/color/decimal/O(1)-stack parity (all modes + AArch64 + Wasm32 compact), and ttf_checked.
     (sec "raster" '((rat run-pdf-compiles ("raster_math" "raster_path" "raster_stroke" "raster_scan" "raster" "ttf" "svg_parse" "svg"))
+      (ra run-opt-fallback-dual "svg_parse" "lib/document_mods/svg_parse.aln")
       (ra run-modes "raster --strict-types --caps none" "tests/stdlib/media/raster_test.aln" strict
         "PIXEL_SHA256=d28b7808ffddcf1559b36099dfd1d7cc45f6eec38502f94a308d039761d056ce ALL_TESTS_PASSED" all)
       (rat run-pure-a64 "raster" "tests/stdlib/media/raster_test.aln") (rat run-raster-real-assets)
@@ -4892,6 +4894,10 @@
       (rat run-caps-a64 "raster_hostile" "tests/stdlib/media/raster_hostile_test.aln" "io,try")
       (ra run-modes-call "raster_hostile 50,000 SVG/TTF mutants: 0 raises" "tests/stdlib/media/raster_hostile_test.aln"
         ("--strict-types" "--caps" "io,try") "fuzz50k" nil "FUZZ50K_PASSED" (o2 o2gc))
+      (ra run-modes "svg_parse_w8q Wave-8Q SWAR/color/decimal/O(1)-stack parity --strict-types --caps none"
+        "tests/stdlib/media/svg_parse_w8q_test.aln" strict "ALL_TESTS_PASSED" all)
+      (rat run-pure-a64 "svg_parse_w8q" "tests/stdlib/media/svg_parse_w8q_test.aln")
+      (rat run-pure-wasm32-compact "svg_parse_w8q" "tests/stdlib/media/svg_parse_w8q_test.aln")
       (rat run-ttf-checked)))
     (only "ttf_checked" run-ttf-checked) (sec "x509" run-x509)
     ;; Section gif: zero-caps strict compiles of all 13 GIF/VP8L/BMP/PNM modules, pure conformance suite,
