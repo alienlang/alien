@@ -224,6 +224,33 @@
      (l1-edge-sweep? src (fx+ lo 1) hi cx))
     (t nil)))
 
+;; Sweeps L1 tail lengths m = lo..hi appending a repeated-byte run (RLE) and repeated text copy (with 0..2 pad shifts
+;; so both probe 0 at i = n - 265 and probe 1 at i1 = n - 264 execute emit-long! with bl = 258).
+(def- l1-tail-sweep-go? ((pfx str) (blk str) (sep str) (m i64) (hi i64) (cx z/DeflateCtx)) -> bool
+  (cond
+    ((fx> m hi) t)
+    (t
+     (let* ((run-in (cat pfx (rep "Z" m)))
+            (cp0 (cat pfx blk sep (sub blk 0 m)))
+            (cp1 (cat pfx "!" blk sep (sub blk 0 m)))
+            (cp2 (cat pfx "!@" blk sep (sub blk 0 m))))
+       (if (and (level-roundtrip-ok? run-in 1 cx)
+                (level-roundtrip-ok? cp0 1 cx)
+                (level-roundtrip-ok? cp1 1 cx)
+                (level-roundtrip-ok? cp2 1 cx))
+         (l1-tail-sweep-go? pfx blk sep (fx+ m 1) hi cx)
+         nil)))))
+
+;; Checks L1 258-byte tail-boundary runs and repeated text copies across both u8-vec (<= 256 KiB) and str (> 256 KiB)
+;; direct-emit superblock paths (raw + zlib).
+(def- l1-tail-boundary-ok? ((txt64 str) (cx z/DeflateCtx)) -> bool
+  (let* ((blk (gen-text 0 320 1337 (strbuf-new 360)))
+         (sep (sub txt64 1024 512))
+         (pfx-u8 (sub txt64 0 49152))
+         (pfx-str (gen-text 0 480000 99 (strbuf-new 482000))))
+    (and (l1-tail-sweep-go? pfx-u8 blk sep 258 300 cx)
+         (l1-tail-sweep-go? pfx-str blk sep 258 275 cx))))
+
 ;; Checks that truncated Mode 1 db=25 stream fails cleanly across all 3 inflate APIs.
 (def- corrupt-m1-rejected? ((wire str) (cx z/DeflateCtx)) -> bool
   (let* ((trunc (sub wire 0 (fx- (len wire) 3)))
@@ -258,8 +285,9 @@
          (t8 (check "r2-m0-rle1-run-and-small-dist"
                     (and (level-roundtrip-ok? rle-mix 1 cx) (level-roundtrip-ok? rle-mix 6 cx)) t7))
          (t9 (check "r2-l1-edge-lengths-0..64" (l1-edge-sweep? txt64 0 64 cx) t8))
-         (t10 (check "r2-l1-edge-lengths-256..270" (l1-edge-sweep? txt64 256 270 cx) t9)))
-    t10))
+         (t10 (check "r2-l1-edge-lengths-256..270" (l1-edge-sweep? txt64 256 270 cx) t9))
+         (t11 (check "r2-l1-emit-long-tail-sweep" (l1-tail-boundary-ok? txt64 cx) t10)))
+    t11))
 
 ;; Formats failed check labels into a single space-separated string.
 (def- fmt-fails ((xs (list str)) (acc str)) -> str
