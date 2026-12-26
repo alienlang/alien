@@ -1,0 +1,469 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; tests/multi_target/optimizer/w4ud_wasm_opt_parity_test.aln -- Wave-4U-D Wasm32 backend optimization unit,
+;;; negative soundness, bytecode-audit, fault-ordering, and 5-mode WASI/native pinned-golden parity suite.
+
+(import sh :as sh)
+(import str :as s)
+
+;; True when strict no-skip mode is requested via `CI=1` or `ALIEN_NO_SKIP=1`.
+(def- strict-no-skip-p () -> bool (!io !exec)
+  (let ((ci (s/trim (or (sh/getenv "CI") "")))
+        (ns (s/trim (or (sh/getenv "ALIEN_NO_SKIP") ""))))
+    (or (equal ci "1") (equal ci "true") (equal ns "1") (equal ns "true"))))
+
+;; Discover `node` on PATH or vetted `$HOME/bin`, failing closed on invalid non-empty `ALIEN_NODE`.
+(def- find-node () -> (? str) (!io !fs-ro !exec)
+  (let ((ov (s/trim (or (sh/getenv "ALIEN_NODE") ""))))
+    (if (fx> (len ov) 0)
+      (if (sh/safe-exe-p ov) ov (error (cat "Wave-4U-D invalid ALIEN_NODE override: " ov)))
+      (let ((w (sh/which "node")))
+        (if (and (stringp w) (sh/safe-exe-p w))
+          w
+          (let* ((hm (sh/getenv "HOME"))
+                 (cand (if (and (stringp hm) (fx> (len hm) 0)) (cat hm "/bin/node") nil)))
+            (if (and (stringp cand) (sh/safe-exe-p cand)) cand nil)))))))
+
+;; Positive OS allowlist: only `Linux` and `Darwin` are recognized host OS names.
+(def- known-os-p ((os str)) -> bool
+  (or (equal os "Linux") (equal os "Darwin")))
+
+;; Positive architecture allowlist: only 64-bit x86 (`x86_64`/`amd64`) and ARM64 (`arm64`/`aarch64`) are recognized.
+(def- known-arch-p ((arch str)) -> bool
+  (or (equal arch "x86_64") (equal arch "amd64") (equal arch "arm64") (equal arch "aarch64")))
+
+;; Probe host `(os . arch)` from `uname -s` and `uname -m` (honoring vetted `UNAME` override when non-empty).
+(def- host-os-arch () -> (pair str str) (!io !fs-ro !exec)
+  (let* ((ov (s/trim (or (sh/getenv "UNAME") "")))
+         (uexe (if (fx> (len ov) 0)
+                 (let ((ap (sh/abs-path ov))) (if (and (stringp ap) (sh/safe-exe-p ap)) ap nil))
+                 "uname")))
+    (if (null uexe)
+      (cons (cat "invalid-UNAME:" ov) "")
+      (let* ((rs (sh/exec-cmd (list uexe "-s") ""))
+             (rm (sh/exec-cmd (list uexe "-m") ""))
+             (os (if (fx= (at rs 0) 0) (s/trim (at rs 1)) ""))
+             (arch (if (fx= (at rm 0) 0) (s/trim (at rm 1)) "")))
+        (cons os arch)))))
+
+;; Trim & fail-closed resolve `ALIEN_SELFTEST_COMPILER` / `SELFTEST_COMPILER` (Darwin lacks Linux-only default).
+(def- resolve-selftest-compiler ((is-darwin bool)) -> (? str) (!io !fs-ro !exec)
+  (let* ((ov1 (s/trim (or (sh/getenv "ALIEN_SELFTEST_COMPILER") "")))
+         (ov2 (s/trim (or (sh/getenv "SELFTEST_COMPILER") "")))
+         (ov (if (fx> (len ov1) 0) ov1 ov2)))
+    (cond
+      ((fx> (len ov) 0)
+       (let ((ap (sh/abs-path ov)))
+         (if (and (stringp ap) (sh/safe-exe-p ap))
+           ap
+           (error (cat "Wave-4U-D invalid selftest compiler override: " ov)))))
+      (is-darwin nil)
+      (t
+       (let ((ap (sh/abs-path "build/alien-compiler-selftest")))
+         (if (and (stringp ap) (sh/safe-exe-p ap)) ap nil))))))
+
+;; Vet a repo-relative build executable (`build/...`) through `sh/abs-path` + `sh/safe-exe-p`.
+(def- vet-build-exe ((rel str)) -> str (!fs-ro !exec)
+  (let ((ap (sh/abs-path rel)))
+    (if (and (stringp ap) (sh/safe-exe-p ap))
+      ap
+      (error (cat "Wave-4U-D executable failed sh/safe-exe-p: " rel)))))
+
+;; Run a compiler `--call` assertion against expected sexp stdout; fail loudly on mismatch.
+(def- assert-call ((comp str) (fn-nm str) (args-sexp str) (want str) (label str)) -> i64 !exec
+  (let* ((cmd (if (equal args-sexp "") (list comp "--call" fn-nm) (list comp "--call" fn-nm "--args" args-sexp)))
+         (r (sh/exec-cmd cmd ""))
+         (rc (at r 0))
+         (got (s/trim (at r 1))))
+    (if (and (fx= rc 0) (equal got want))
+      0
+      (error (cat "Wave-4U-D unit FAIL [" label "]: rc=" (str rc) " want=" want " got=" got " err=" (at r 2))))))
+
+;; Run a compiler `--call` expected to fail closed with non-zero exit code and error substring `want-sub`.
+(def- assert-call-err ((comp str) (fn-nm str) (args-sexp str) (want-sub str) (label str)) -> i64 !exec
+  (let* ((r (sh/exec-cmd (list comp "--call" fn-nm "--args" args-sexp) ""))
+         (rc (at r 0))
+         (err (cat (at r 1) (at r 2))))
+    (if (and (not (fx= rc 0)) (fx>= (string-find err want-sub 0) 0))
+      0
+      (error (cat "Wave-4U-D unit FAIL [" label "]: expected fail-closed rc!=0 with '" want-sub "', got rc=" (str rc) " out=" err)))))
+
+;; Run positive and negative compiler unit tests for all 5 Wave-4U-D Wasm32 optimizations and R2/R3 soundness fixes.
+(def- run-unit-tests ((comp str)) -> i64 !exec
+  (assert-call comp "xa-be-wasm-wave4ud-selftest" "" "t" "wave4ud-selftest")
+  (assert-call comp "xa-be-wasm-vpair-st1-selftest" "" "t" "vpair-st1-direct")
+  (assert-call comp "xa-be-wasm-st-finish-one-checks" "" "t" "finish-one-direct")
+  (assert-call comp "xa-be-wasm-p3-post-peep"
+    "((196 0 206 144 66))" "(0 206 144 66)" "sext32-in-range")
+  (assert-call comp "xa-be-wasm-p3-post-peep"
+    "((196 15 255 255 255 255 66))" "(127 66)" "sext32-u32max-to-m1")
+  (assert-call comp "xa-be-wasm-p3-post-peep"
+    "((9 13 82 0 206 144 66 196 (loc 34 3) 0 206 144 66))" "((loc 33 3) 0 206 144 66)" "dead-ext32-guard-drop")
+  (assert-call comp "xa-be-wasm-p3-post-peep"
+    "((9 13 82 8 128 128 128 128 66 196 (loc 34 3) 8 128 128 128 128 66))"
+    "(9 13 82 8 128 128 128 128 66 196 (loc 34 3) 8 128 128 128 128 66)" "live-ext32-guard-neg-2p31")
+  (assert-call comp "xa-be-wasm-p3-post-peep"
+    "((167 8 2 53))" "(8 2 40)" "narrow-i64-load32u-wrap")
+  (assert-call comp "xa-be-wasm-p3-post-peep"
+    "((4 2 62 173))" "(4 2 54)" "narrow-ext32u-store32")
+  (assert-call comp "xa-be-wasm-p3-precolor-opt"
+    "((11 (loc 32 2) 5 (loc 32 1) 126 4 69 (loc 32 0)) 3)"
+    "(27 (loc 32 0) (loc 32 1) (loc 32 2))" "if-sel-eqz-swap")
+  (assert-call comp "xa-be-wasm-p3-precolor-opt"
+    "((11 (loc 33 2) 7 66 5 64 4 81 (loc 32 1) (loc 32 0)) 3)"
+    "(11 (loc 33 2) 7 66 64 4 82 (loc 32 1) (loc 32 0))" "empty-then-if64-inv")
+  (assert-call comp "xa-be-wasm-p3-precolor-opt"
+    "((11 11 0 13 (loc 32 0) 11 (loc 33 2) 7 66 5 64 4 81 (loc 32 1) (loc 32 0) 64 3 64 2) 3)"
+    "(11 11 0 13 (loc 32 0) 11 (loc 33 2) 7 66 64 4 82 (loc 32 1) (loc 32 0) 64 3 64 2)" "empty-then-if64-loop-cstk")
+  (assert-call comp "xa-be-wasm-p3-drop-tail-ret-sig"
+    "(((call 16 10) (loc 32 0)) (126) ((10 . (1 . (126)))) t nil)"
+    "((call 18 10) (loc 32 0))" "trailing-call-promote")
+  (assert-call comp "xa-be-wasm-p3-drop-tail-ret-sig"
+    "(((call 16 10) (loc 32 0)) (126) ((10 . (1 . (126)))) nil nil)"
+    "((call 16 10) (loc 32 0))" "trailing-call-neg-notc")
+  (assert-call comp "xa-be-wasm-p3-patch-nat"
+    "(((call 16 8) 2 65 2 144 65) 0 0 (pro 256 0 0 8 9 nil))"
+    "nil" "patch-nat-pro-fail-closed")
+  (assert-call-err comp "xa-be-wasm-patch-nat"
+    "(((call 16 8) 2 65 2 144 65) 0 60 (pro 128 0 0 8 9 nil))"
+    "native stack reserve growth unpatchable" "patch-nat-grow-fail-closed"))
+
+;; Independently computed golden output for `e2e-fixture-src`: SIMD f64=31104.0, i32-consts=9999,
+;; quad-alloc=576, sel-mix=436, empty-then-loop=530, and 3 OOB/range soundness traps (`1:1:1`).
+(def- w4ud-golden () -> str "W4UD:31104.0:9999:576:436:530:1:1:1")
+
+;; E2E fixture exercising SIMD+scalar f64-vec span coalescing, constant i32-vec range guards (valid + OOB trap),
+;; multi-field heap allocation wrap-CSE, eqz-select, multi-iteration empty-then loop, and tail calls.
+(def- e2e-fixture-src () -> str
+  (string-join
+    (list
+      "(def- init-f64 ((v !f64-vec) (i i64) (n i64)) -> f64-vec"
+      "  (if (fx>= i n) v"
+      "    (init-f64 (f64-vec-set v i (f64 (fx+ (fx* i 3) 1))) (fx+ i 1) n)))"
+      "(def step-f64 ((v &f64-vec) (k i64) (acc f64)) -> f64"
+      "  (if (fx<= k 0) acc"
+      "    (let* ((x0 (f64-vec-ref v 0)) (y0 (f64-vec-ref v 1)) (z0 (f64-vec-ref v 2))"
+      "           (x1 (f64-vec-ref v 4)) (y1 (f64-vec-ref v 5)) (z1 (f64-vec-ref v 6))"
+      "           (x2 (f64-vec-ref v 8)) (y2 (f64-vec-ref v 9)) (z2 (f64-vec-ref v 10))"
+      "           (d01 (+ (* (- x0 x1) (- x0 x1)) (+ (* (- y0 y1) (- y0 y1)) (* (- z0 z1) (- z0 z1)))))"
+      "           (d12 (+ (* (- x1 x2) (- x1 x2)) (+ (* (- y1 y2) (- y1 y2)) (* (- z1 z2) (- z1 z2)))))"
+      "           (d02 (+ (* (- x0 x2) (- x0 x2)) (+ (* (- y0 y2) (- y0 y2)) (* (- z0 z2) (- z0 z2))))))"
+      "      (step-f64 v (fx- k 1) (+ acc (+ d01 (+ d12 d02)))))))"
+      "(def fill-i32-consts ((v !i32-vec)) -> i32-vec"
+      "  (let* ((v1 (i32-vec-set v 0 0))"
+      "         (v2 (i32-vec-set v1 1 1))"
+      "         (v3 (i32-vec-set v2 2 -1))"
+      "         (v4 (i32-vec-set v3 3 10000))"
+      "         (v5 (i32-vec-set v4 4 -2147483648))"
+      "         (v6 (i32-vec-set v5 5 2147483647)))"
+      "    v6))"
+      "(def- sum-i32 ((v &i32-vec) (i i64) (n i64) (acc i64)) -> i64"
+      "  (if (fx>= i n) acc (sum-i32 v (fx+ i 1) n (fx+ acc (i32-vec-ref v i)))))"
+      "(def- sum-i64 ((v &i64-vec) (i i64) (n i64) (acc i64)) -> i64"
+      "  (if (fx>= i n) acc (sum-i64 v (fx+ i 1) n (fx+ acc (i64-vec-ref v i)))))"
+      "(def empty-then-loop ((v !i64-vec) (i i64) (n i64)) -> i64"
+      "  (if (fx>= i n)"
+      "    (sum-i64 v 0 n 0)"
+      "    (empty-then-loop (if (fx= (fxand i 1) 0) v (i64-vec-set v i (fx+ (fx* i 5) 3))) (fx+ i 1) n)))"
+      "(def- build-quads ((i i64) (n i64) (acc (list any))) -> (list any)"
+      "  (if (fx>= i n) acc"
+      "    (build-quads (fx+ i 1) n (cons (list i (fx+ i 1) (fx+ i 2) (fx+ i 3)) acc))))"
+      "(def- sum-quads ((xs (list any)) (acc i64)) -> i64"
+      "  (if (null xs) acc"
+      "    (let ((q (car xs)))"
+      "      (sum-quads (cdr xs) (fx+ acc (fx+ (car q) (fx+ (nth 1 q) (fx+ (nth 2 q) (nth 3 q)))))))))"
+      "(def- sel-mix ((i i64) (n i64) (acc i64)) -> i64"
+      "  (if (fx>= i n) acc"
+      "    (let* ((z (fx= (fxand i 3) 0))"
+      "           (a (if (not z) (fx+ i 10) (fx+ i 1)))"
+      "           (b (if (fx= (fxand i 1) 0) 0 (fx* i 3))))"
+      "      (sel-mix (fx+ i 1) n (fx+ acc (fx+ a b))))))"
+      "(def xa-cli-main () -> i64 (!io !try)"
+      "  (let* ((fv (init-f64 (f64-vec-make 12 0.0) 0 12))"
+      "         (fs (step-f64 fv 12 0.0))"
+      "         (iv (fill-i32-consts (i32-vec-make 6 0)))"
+      "         (is (sum-i32 iv 0 6 0))"
+      "         (qs (sum-quads (build-quads 0 16 nil) 0))"
+      "         (sm (sel-mix 0 16 0))"
+      "         (el (empty-then-loop (i64-vec-make 20 0) 0 20))"
+      "         (t-oob (if (eq (vec-ref (xa-try (lambda () (f64-vec-ref fv 12))) 0) 'err) 1 0))"
+      "         (t-hi (if (eq (vec-ref (xa-try (lambda () (i32-vec-set (i32-vec-make 2 0) 0 2147483648))) 0) 'err) 1 0))"
+      "         (t-lo (if (eq (vec-ref (xa-try (lambda () (i32-vec-set (i32-vec-make 2 0) 0 -2147483649))) 0) 'err) 1 0)))"
+      "    (print (cat \"W4UD:\" (str fs) \":\" (str is) \":\" (str qs) \":\" (str sm) \":\" (str el)"
+      "                \":\" (str t-oob) \":\" (str t-hi) \":\" (str t-lo)))"
+      "    0))")
+    "\n"))
+
+;; Node.js WASI runner + per-fixture-function bytecode auditor scoped via the Wasm `name` section.
+(def- runner-js () -> str
+  (string-join
+    (list
+      "const fs = require('fs');"
+      "const { WASI } = require('wasi');"
+      "const [wasmPath, mode] = process.argv.slice(2);"
+      "const buf = fs.readFileSync(wasmPath);"
+      "if (!WebAssembly.validate(buf)) { console.error('INVALID_WASM'); process.exit(2); }"
+      "let p = 8;"
+      "const uleb = () => { let v = 0, s = 0; while (true) { const b = buf[p++]; v |= (b & 127) << s; if (!(b & 128)) return v >>> 0; s += 7; } };"
+      "const sleb = () => { let v = 0n, s = 0n; while (true) { const b = BigInt(buf[p++]); v |= (b & 127n) << s; s += 7n; if (!(b & 128n)) return v; } };"
+      "let nImpFns = 0; const names = new Map(); const bodies = new Map();"
+      "while (p < buf.length) {"
+      "  const id = buf[p++], len = uleb(), end = p + len;"
+      "  if (id === 2) {"
+      "    const cnt = uleb();"
+      "    for (let i = 0; i < cnt; i++) {"
+      "      let l = uleb(); p += l; l = uleb(); p += l; const k = buf[p++];"
+      "      if (k === 0) { uleb(); nImpFns++; }"
+      "      else if (k === 1) { p++; const f = buf[p++]; uleb(); if (f) uleb(); }"
+      "      else if (k === 2) { const f = buf[p++]; uleb(); if (f) uleb(); }"
+      "      else if (k === 3) p += 2;"
+      "      else if (k === 4) { p++; uleb(); }"
+      "    }"
+      "  } else if (id === 10) {"
+      "    const cnt = uleb();"
+      "    for (let fi = 0; fi < cnt; fi++) { const bl = uleb(), be = p + bl; bodies.set(nImpFns + fi, [p, be]); p = be; }"
+      "  } else if (id === 0) {"
+      "    const nl = uleb(); const snm = buf.slice(p, p + nl).toString('utf8'); p += nl;"
+      "    if (snm === 'name') {"
+      "      while (p < end) {"
+      "        const sid = buf[p++], slen = uleb(), send = p + slen;"
+      "        if (sid === 1) { const cnt = uleb(); for (let i = 0; i < cnt; i++) { const fi = uleb(), fl = uleb(); names.set(buf.slice(p, p + fl).toString('utf8'), fi); p += fl; } }"
+      "        p = send;"
+      "      }"
+      "    }"
+      "  }"
+      "  p = end;"
+      "}"
+      "const scanFn = (nm) => {"
+      "  const fi = names.get(nm);"
+      "  if (fi === undefined || !bodies.has(fi)) { console.error('MISSING_FIXTURE_FN=' + nm); process.exit(7); }"
+      "  const [bs, be] = bodies.get(fi); p = bs;"
+      "  const ng = uleb(); for (let k = 0; k < ng; k++) { uleb(); p++; }"
+      "  const ops = []; let retCall = 0, constExt32 = 0, nzMemarg = 0, dirLdMem = 0, loops = 0, lpBack = 0, depth = 0;"
+      "  const lpDepths = [];"
+      "  while (p < be) {"
+      "    const op = buf[p++];"
+      "    if (op === 18 || op === 19) retCall++;"
+      "    if (op === 196 && ops.length && ops[ops.length - 1] === 66) constExt32++;"
+      "    if (op === 2 || op === 4 || op === 6) { depth++; const bt = buf[p]; if (bt === 64 || (bt >= 123 && bt <= 127)) p++; else sleb(); }"
+      "    else if (op === 3) { depth++; loops++; lpDepths.push(depth); const bt = buf[p]; if (bt === 64 || (bt >= 123 && bt <= 127)) p++; else sleb(); }"
+      "    else if (op === 11) { if (lpDepths.length && lpDepths[lpDepths.length - 1] === depth) lpDepths.pop(); depth--; }"
+      "    else if ([7,8,9,12,13,16,18,24,32,33,34,35,36].includes(op)) {"
+      "      const imm = uleb();"
+      "      if ((op === 12 || op === 13) && imm === 0 && lpDepths.length && lpDepths[lpDepths.length - 1] === depth) lpBack++;"
+      "    }"
+      "    else if (op === 14) { const c = uleb(); for (let j = 0; j <= c; j++) uleb(); }"
+      "    else if (op === 17 || op === 19) { uleb(); uleb(); }"
+      "    else if (op === 28) { const c = uleb(); p += c; }"
+      "    else if (op >= 40 && op <= 62) { uleb(); const off = uleb(); if (off > 0) nzMemarg++; if (op <= 53 && off > 0 && off < 4096) dirLdMem++; }"
+      "    else if (op === 63 || op === 64) p++;"
+      "    else if (op === 65 || op === 66) sleb();"
+      "    else if (op === 67) p += 4;"
+      "    else if (op === 68) p += 8;"
+      "    else if (op === 252) { const sub = uleb(); if (sub === 8) { uleb(); p++; } else if (sub === 9 || sub === 13 || (sub >= 15 && sub <= 17)) uleb(); else if (sub === 10) p += 2; else if (sub === 11) p++; else if (sub === 12 || sub === 14) { uleb(); uleb(); } }"
+      "    else if (op === 253) { const sub = uleb(); if ((sub >= 0 && sub <= 11) || sub === 92 || sub === 93) { uleb(); const off = uleb(); if (off > 0) { nzMemarg++; if (sub <= 10) dirLdMem++; } } else if (sub === 12 || sub === 13) p += 16; else if (sub >= 21 && sub <= 34) p++; else if (sub >= 84 && sub <= 91) { uleb(); uleb(); p++; } }"
+      "    ops.push(op);"
+      "  }"
+      "  let rgSeq = 0;"
+      "  for (let i = 0; i + 5 < ops.length; i++) {"
+      "    if (ops[i] === 66 && ops[i+1] === 34 && ops[i+2] === 196 && ops[i+3] === 66 && ops[i+4] === 82 && ops[i+5] === 13) rgSeq++;"
+      "  }"
+      "  return { retCall, constExt32, rgSeq, nzMemarg, dirLdMem, loops, lpBack };"
+      "};"
+      "const pickFn = (base) => {"
+      "  for (const sfx of ['__fx__pwf', '__pwf', '__fx', '']) { if (names.has(base + sfx)) return base + sfx; }"
+      "  console.error('MISSING_FIXTURE_FN=' + base); process.exit(7);"
+      "};"
+      "const fTc = scanFn(pickFn('fill-i32-consts'));"
+      "const fMem = scanFn(pickFn('step-f64'));"
+      "const fEt = scanFn(pickFn('empty-then-loop'));"
+      "if ((mode === 'o1' || mode === 'oscntc') && fTc.retCall !== 0) { console.error('UNEXPECTED_RET_CALL=' + fTc.retCall); process.exit(3); }"
+      "if ((mode === 'o2' || mode === 'os' || mode === 'osc') && fTc.retCall <= 0) { console.error('MISSING_RET_CALL'); process.exit(5); }"
+      "if (mode === 'o1' && fTc.constExt32 <= 0) { console.error('MISSING_O1_CONST_EXT32'); process.exit(4); }"
+      "if (mode !== 'o1' && (fTc.constExt32 !== 0 || fTc.rgSeq !== 0)) { console.error('UNFOLDED_RG=' + fTc.constExt32 + ':' + fTc.rgSeq); process.exit(4); }"
+      "if (mode === 'o1' && fMem.dirLdMem !== 0) { console.error('UNEXPECTED_O1_DIR_MEMARG=' + fMem.dirLdMem); process.exit(6); }"
+      "if ((mode === 'o2' || mode === 'os') && fMem.dirLdMem <= 0) { console.error('MISSING_DIR_MEMARG'); process.exit(6); }"
+      "if (mode === 'osc' && fMem.nzMemarg <= 0) { console.error('MISSING_OSC_MEMARG'); process.exit(6); }"
+      "if (fEt.loops <= 0 || fEt.lpBack <= 0) { console.error('MISSING_ET_LOOP=' + fEt.loops + ':' + fEt.lpBack); process.exit(8); }"
+      "console.error('AUDIT mode=' + mode + ' bytes=' + buf.length + ' tc=' + fTc.retCall + ' ce=' + fTc.constExt32 + ' rg=' + fTc.rgSeq + ' dmem=' + fMem.dirLdMem + '/' + fMem.nzMemarg + ' et=' + fEt.loops + '/' + fEt.lpBack);"
+      "const wasi = new WASI({ version: 'preview1', args: ['w4ud.wasm'], env: {} });"
+      "const inst = new WebAssembly.Instance(new WebAssembly.Module(buf), wasi.getImportObject());"
+      "wasi.start(inst);")
+    "\n"))
+
+;; Node.js runner verifying SIMD `v.store` fault-ordering (`0/32` + adjacent `vpair` `0/16`), SIMD nonzero memarg,
+;; and `-O1` vs `-O2` range-guard (`66 34 196 66 82 13`) + empty-then `loop`+`br_if 0` per-function bytecode audit.
+(def- vstore-fo-js () -> str
+  (string-join
+    (list
+      "const fs = require('fs');"
+      "const buf = fs.readFileSync(process.argv[2]);"
+      "if (!WebAssembly.validate(buf)) { console.error('INVALID_VSTORE_WASM'); process.exit(2); }"
+      "let p = 8;"
+      "const uleb = () => { let v = 0, s = 0; while (true) { const b = buf[p++]; v |= (b & 127) << s; if (!(b & 128)) return v >>> 0; s += 7; } };"
+      "const sleb = () => { let v = 0n, s = 0n; while (true) { const b = BigInt(buf[p++]); v |= (b & 127n) << s; s += 7n; if (!(b & 128n)) return v; } };"
+      "const names = new Map(); const bodies = new Map();"
+      "while (p < buf.length) {"
+      "  const id = buf[p++], len = uleb(), end = p + len;"
+      "  if (id === 10) { const cnt = uleb(); for (let fi = 0; fi < cnt; fi++) { const bl = uleb(), be = p + bl; bodies.set(fi, [p, be]); p = be; } }"
+      "  else if (id === 0) {"
+      "    const nl = uleb(); const snm = buf.slice(p, p + nl).toString('utf8'); p += nl;"
+      "    if (snm === 'name') { while (p < end) { const sid = buf[p++], slen = uleb(), send = p + slen; if (sid === 1) { const cnt = uleb(); for (let i = 0; i < cnt; i++) { const fi = uleb(), fl = uleb(); names.set(buf.slice(p, p + fl).toString('utf8'), fi); p += fl; } } p = send; } }"
+      "  }"
+      "  p = end;"
+      "}"
+      "const scan = (nm) => {"
+      "  const fi = names.get(nm); if (fi === undefined || !bodies.has(fi)) { console.error('MISSING_AIRL_FN=' + nm); process.exit(10); }"
+      "  const [bs, be] = bodies.get(fi); p = bs;"
+      "  const ng = uleb(); for (let k = 0; k < ng; k++) { uleb(); p++; }"
+      "  const ops = []; let nzSimd = 0, loops = 0, brIf0 = 0, depth = 0; const lpD = [];"
+      "  while (p < be) {"
+      "    const op = buf[p++];"
+      "    if (op === 2 || op === 4 || op === 6) { depth++; const bt = buf[p]; if (bt === 64 || (bt >= 123 && bt <= 127)) p++; else sleb(); }"
+      "    else if (op === 3) { depth++; loops++; lpD.push(depth); const bt = buf[p]; if (bt === 64 || (bt >= 123 && bt <= 127)) p++; else sleb(); }"
+      "    else if (op === 11) { if (lpD.length && lpD[lpD.length - 1] === depth) lpD.pop(); depth--; }"
+      "    else if ([7,8,9,12,13,16,18,24,32,33,34,35,36].includes(op)) { const v = uleb(); if (op === 13 && v === 0 && lpD.length && lpD[lpD.length - 1] === depth) brIf0++; }"
+      "    else if (op === 14) { const c = uleb(); for (let j = 0; j <= c; j++) uleb(); }"
+      "    else if (op === 17 || op === 19) { uleb(); uleb(); }"
+      "    else if (op === 28) { const c = uleb(); p += c; }"
+      "    else if (op >= 40 && op <= 62) { uleb(); uleb(); }"
+      "    else if (op === 63 || op === 64) p++;"
+      "    else if (op === 65 || op === 66) sleb();"
+      "    else if (op === 67) p += 4;"
+      "    else if (op === 68) p += 8;"
+      "    else if (op === 253) { const sub = uleb(); if ((sub >= 0 && sub <= 11) || sub === 92 || sub === 93) { uleb(); if (uleb() > 0) nzSimd++; } else if (sub === 12 || sub === 13) p += 16; else if (sub >= 21 && sub <= 34) p++; else if (sub >= 84 && sub <= 91) { uleb(); uleb(); p++; } }"
+      "    ops.push(op);"
+      "  }"
+      "  let rgSeq = 0;"
+      "  for (let i = 0; i + 5 < ops.length; i++) { if (ops[i] === 66 && ops[i+1] === 34 && ops[i+2] === 196 && ops[i+3] === 66 && ops[i+4] === 82 && ops[i+5] === 13) rgSeq++; }"
+      "  return { rgSeq, nzSimd, loops, brIf0 };"
+      "};"
+      "const sLs = scan('vload_then_vstore'), sRg1 = scan('dead_rg_o1'), sRg2 = scan('dead_rg_o2'), sEt1 = scan('et_brif0_o1'), sEt2 = scan('et_brif0_o2');"
+      "if (sLs.nzSimd < 2) { console.error('MISSING_SIMD_MEMARG=' + sLs.nzSimd); process.exit(11); }"
+      "if (sRg1.rgSeq < 1 || sRg2.rgSeq !== 0) { console.error('BAD_RG_SEQ o1=' + sRg1.rgSeq + ' o2=' + sRg2.rgSeq); process.exit(12); }"
+      "if (sEt1.loops < 1 || sEt1.brIf0 < 1 || sEt2.loops < 1 || sEt2.brIf0 < 1) { console.error('BAD_ET_BRIF0'); process.exit(13); }"
+      "const ex = new WebAssembly.Instance(new WebAssembly.Module(buf), {}).exports;"
+      "const dv = new DataView(ex.memory.buffer);"
+      "const memLen = ex.memory.buffer.byteLength;"
+      "const want = 0x1122334455667788n;"
+      "const pTrap = memLen - 32;"
+      "if (dv.getBigInt64(pTrap, true) !== 0n || dv.getBigInt64(pTrap + 8, true) !== 0n) { console.error('DIRTY_INIT'); process.exit(3); }"
+      "let trapped = false;"
+      "try { ex.vstore_pair(BigInt(pTrap)); } catch (_) { trapped = true; }"
+      "if (!trapped) { console.error('NO_OOB_TRAP'); process.exit(4); }"
+      "const w0 = dv.getBigInt64(pTrap, true), w1 = dv.getBigInt64(pTrap + 8, true);"
+      "if (w0 !== want || w1 !== want) { console.error('FIRST_VSTORE_SUPPRESSED w0=' + w0 + ' w1=' + w1); process.exit(5); }"
+      "const pOk = memLen - 96;"
+      "if (ex.vstore_pair(BigInt(pOk)) !== 0n) { console.error('BAD_OK_RET'); process.exit(6); }"
+      "for (const off of [0, 8, 32, 40]) { if (dv.getBigInt64(pOk + off, true) !== want) { console.error('BAD_OK_MEM_' + off); process.exit(7); } }"
+      "const pAdjTrap = memLen - 16;"
+      "if (dv.getBigInt64(pAdjTrap, true) !== 0n || dv.getBigInt64(pAdjTrap + 8, true) !== 0n) { console.error('DIRTY_ADJ_INIT'); process.exit(14); }"
+      "let adjTrapped = false;"
+      "try { ex.vstore_adj(BigInt(pAdjTrap)); } catch (_) { adjTrapped = true; }"
+      "if (!adjTrapped) { console.error('NO_ADJ_OOB_TRAP'); process.exit(15); }"
+      "const a0 = dv.getBigInt64(pAdjTrap, true), a1 = dv.getBigInt64(pAdjTrap + 8, true);"
+      "if (a0 !== want || a1 !== want) { console.error('FIRST_ADJ_VSTORE_SUPPRESSED a0=' + a0 + ' a1=' + a1); process.exit(16); }"
+      "const pAdjOk = memLen - 160;"
+      "if (ex.vstore_adj(BigInt(pAdjOk)) !== 0n) { console.error('BAD_ADJ_OK_RET'); process.exit(17); }"
+      "for (const off of [0, 8, 16, 24]) { if (dv.getBigInt64(pAdjOk + off, true) !== want) { console.error('BAD_ADJ_MEM_' + off); process.exit(18); } }"
+      "if (ex.dead_rg_o1(7n) !== 10007n || ex.dead_rg_o2(7n) !== 10007n) { console.error('BAD_DEAD_RG_RUN'); process.exit(19); }"
+      "if (ex.et_brif0_o1(20n) !== 100n || ex.et_brif0_o2(20n) !== 100n) { console.error('BAD_ET_BRIF0_RUN'); process.exit(20); }"
+      "console.log('VSTORE_FAULT_ORDER_OK bytes=' + buf.length + ' simdMem=' + sLs.nzSimd + ' rg=' + sRg1.rgSeq + '->' + sRg2.rgSeq + ' etBrIf0=' + sEt1.brIf0 + '/' + sEt2.brIf0);")
+    "\n"))
+
+;; Compile and run one Wasm32 WASI mode against `want` golden output; returns emitted `.wasm` byte size.
+(def- run-wasm-mode ((alien str) (node str) (src str) (js str) (dir str) (tag str) (flags (list str)) (want str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((wpath (cat dir "/w4ud_" tag ".wasm"))
+         (ccmd (append (list alien "--target" "wasm32-wasi" "--lib-dir" "lib") (append flags (list "--file" src "--out-obj" wpath))))
+         (cr (sh/exec-cmd ccmd "")))
+    (if (not (fx= (at cr 0) 0))
+      (error (cat "Wave-4U-D compile FAIL [" tag "]: " (at cr 1) (at cr 2)))
+      (let* ((rr (sh/exec-cmd (list node "--single-threaded" "--no-warnings" js wpath tag) ""))
+             (got (s/trim (at rr 1))))
+        (if (and (fx= (at rr 0) 0) (equal got want))
+          (progn (print (cat "[w4ud_wasm_opt_parity_test] " (s/trim (at rr 2)))) (len (read-file wpath)))
+          (error (cat "Wave-4U-D run FAIL [" tag "]: rc=" (str (at rr 0)) " want=" want " got=" got " err=" (at rr 2))))))))
+
+;; Compile and execute the standalone `-O2` SIMD `v.store` fault-ordering + AIR-L audit Wasm module in Node.js.
+(def- run-vstore-fault-order ((comp str) (node str) (dir str)) -> i64 (!io !fs !exec)
+  (let* ((wpath (cat dir "/vstore_fo.wasm"))
+         (jpath (cat dir "/vstore_fo.js"))
+         (_wj (write-file jpath (vstore-fo-js)))
+         (cr (sh/exec-cmd (list comp "--call" "xa-be-wasm-w4ud-vstore-wasm-cli" "--" wpath) "")))
+    (if (not (fx= (at cr 0) 0))
+      (error (cat "Wave-4U-D vstore_fo emit FAIL: " (at cr 1) (at cr 2)))
+      (let* ((rr (sh/exec-cmd (list node "--single-threaded" "--no-warnings" jpath wpath) ""))
+             (out (s/trim (at rr 1))))
+        (if (fx= (at rr 0) 0)
+          (progn (print (cat "[w4ud_wasm_opt_parity_test] " out)) 0)
+          (error (cat "Wave-4U-D vstore_fo run FAIL: rc=" (str (at rr 0)) " out=" out " err=" (at rr 2))))))))
+
+;; Compile and verify native host parity oracle against `want` golden output.
+(def- run-native-oracle ((alien str) (src str) (dir str) (want str)) -> i64 (!io !fs !exec)
+  (let* ((bin (cat dir "/w4ud_native"))
+         (cr (sh/exec-cmd (list alien "-O2" "--lib-dir" "lib" "--file" src "--bin" bin) "")))
+    (if (not (fx= (at cr 0) 0))
+      (error (cat "Wave-4U-D native compile FAIL: " (at cr 1) (at cr 2)))
+      (let* ((rr (sh/exec-cmd (list bin) ""))
+             (got (s/trim (at rr 1))))
+        (if (and (fx= (at rr 0) 0) (equal got want))
+          0
+          (error (cat "Wave-4U-D native FAIL: rc=" (str (at rr 0)) " want=" want " got=" got " err=" (at rr 2))))))))
+
+;; Run all 5 Wasm32 modes + E2E byte-shrinkage assertions + optional SIMD `v.store` fault-order check.
+(def- run-all-wasm-modes ((alien str) (node str) (comp (? str)) (src str) (js str) (tdir str) (want str)) -> (list str) (!io !fs !fs-ro !exec)
+  (let ((sz-o1 (run-wasm-mode alien node src js tdir "o1" '("-O1") want))
+        (sz-o2 (run-wasm-mode alien node src js tdir "o2" '("-O2") want))
+        (sz-os (run-wasm-mode alien node src js tdir "os" '("-Os") want))
+        (sz-osc (run-wasm-mode alien node src js tdir "osc" '("-Os" "--wasm-compact") want))
+        (_sz-ntc (run-wasm-mode alien node src js tdir "oscntc" '("-Os" "--wasm-compact" "--wasm-no-tail-call") want)))
+    (cond
+      ((not (and (fx< sz-os sz-o1) (fx< sz-osc sz-o1) (fx< sz-osc sz-o2)))
+       (error (cat "Wave-4U-D E2E size-shrink FAIL: o1=" (str sz-o1) " o2=" (str sz-o2) " os=" (str sz-os) " osc=" (str sz-osc))))
+      ((null comp) (list "5-mode-wasm32"))
+      (t
+       (progn (run-vstore-fault-order comp node tdir) (list "5-mode-wasm32" "vstore-fault-order"))))))
+
+;; Run native oracle and 5-mode Wasm32 WASI parity inside a managed temporary directory (`sh/with-temp-dir`).
+(def- run-temp-phases ((alien str) (node (? str)) (comp (? str)) (no-skip bool) (unit-ran bool) (host str) (want str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (sh/with-temp-dir "w4ud_wasm_opt_"
+    (lambda ((tdir str))
+      (let ((src (cat tdir "/e2e.aln"))
+            (js (cat tdir "/run.js")))
+        (write-file src (e2e-fixture-src))
+        (write-file js (runner-js))
+        (run-native-oracle alien src tdir want)
+        (let* ((wphases (cond
+                          ((not (null node)) (run-all-wasm-modes alien node comp src js tdir want))
+                          (no-skip (error "Wave-4U-D FAIL: node missing under CI=1 / ALIEN_NO_SKIP=1"))
+                          (t (progn (print "[SKIP] w4ud_wasm_opt_parity_test: node not found; WASI parity skipped") nil))))
+               (phases (append (if unit-ran (list "unit" "native") (list "native")) wphases)))
+          (print (cat "[PASS] w4ud_wasm_opt_parity_test: host=" host " phases=" (string-join phases "+") " golden=" want))
+          0)))))
+
+;; Entry point: validate host OS/arch allowlist, then run compiler unit tests + native oracle + 5-mode Wasm32 WASI parity.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((oa (host-os-arch))
+         (os (car oa))
+         (arch (cdr oa)))
+    (if (not (and (known-os-p os) (known-arch-p arch)))
+      (progn
+        (print (cat "[FAIL] w4ud_wasm_opt_parity_test: unrecognized host os=" os " arch=" arch
+                    " (allowed OS: Linux|Darwin; arch: x86_64|amd64|arm64|aarch64); fails=1"))
+        1)
+      (let* ((is-darwin (equal os "Darwin"))
+             (host (cat os "/" arch))
+             (no-skip (strict-no-skip-p))
+             (comp (resolve-selftest-compiler is-darwin))
+             (unit-ran
+               (cond
+                 ((not (null comp)) (progn (run-unit-tests comp) t))
+                 (is-darwin
+                  (progn
+                    (print (cat "[N/A] w4ud_wasm_opt_parity_test: unit selftest N/A on " host " (Linux-only selftest compiler)"))
+                    nil))
+                 (no-skip (error "Wave-4U-D FAIL: build/alien-compiler-selftest missing under CI=1 / ALIEN_NO_SKIP=1"))
+                 (t (progn (print "[SKIP] w4ud_wasm_opt_parity_test: unit selftest skipped (no selftest compiler on host)") nil))))
+             (node (find-node))
+             (alien (vet-build-exe "build/alien"))
+             (want (w4ud-golden)))
+        (run-temp-phases alien node comp no-skip unit-ran host want)))))

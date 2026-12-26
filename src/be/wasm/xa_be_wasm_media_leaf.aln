@@ -2129,9 +2129,8 @@
                  (xa-be-wasm-vlh-chk-le span fx)
                  (xa-obj-wasm-op 113))))
       (xa-be-wasm-vlh-guard-specs (cdr specs) iv-op fx (cdr r2) a2))))
-;; Emit unchecked i32 address `wrap(base + off)` for a loop-hoisted proven-in-bounds SIMD access; returns `(list acc mc mo)`.
-;; Compute an already-proven-safe unchecked i32 address `(base + off)` for `v.load`/`v.store`, reusing hoisted
-;; `b32-map` locals and `mchk-span["aff"]` constant displacements when available so SIMD loops emit `i32.add` + `off=k`.
+;; Compute unchecked i32 address `(base + off)` for proven-safe `v.load`/`v.store` -> `(list acc mc mo)`,
+;; reusing hoisted `b32-map` locals and `mchk-span["aff"]` displacements so SIMD loops emit `i32.add` + `off=k`.
 (def xa-be-wasm-vmem-addr-unck (base off max-mo fx mc acc)
   (let* ((bm (get fx "b32-map"))
          (bl (if (and (not (null bm)) (eq (xa-air-v-op-tag base) 'var)) (get bm (str (xa-air-v-op-arg1 base))) nil))
@@ -2146,10 +2145,13 @@
                    (let ((rb (xa-be-wasm-op base 126 nil fx mc acc))) (cons (xa-obj-wasm-op 167 (car rb)) (cdr rb))))))
          (list (xa-obj-wasm-op 106 (xa-obj-wasm-local-get il (car r0))) (cdr r0) (cdr ap))))
       ((eq (xa-air-v-op-tag off) 'imm-i)
-       (let* ((k (xa-air-v-op-arg1 off)) (r0 (xa-be-wasm-op base 126 nil fx mc acc)))
+       (let ((k (xa-air-v-op-arg1 off)))
          (if (and (>= k 0) (<= k max-mo))
-           (list (xa-obj-wasm-op 167 (car r0)) (cdr r0) k)
-           (list (xa-obj-wasm-op 167 (xa-obj-wasm-op 124 (xa-obj-wasm-i64-const k (car r0)))) (cdr r0) 0))))
+           (if (not (null bl))
+             (list (xa-obj-wasm-local-get bl acc) mc k)
+             (let ((r0 (xa-be-wasm-op base 126 nil fx mc acc))) (list (xa-obj-wasm-op 167 (car r0)) (cdr r0) k)))
+           (let ((r0 (xa-be-wasm-op base 126 nil fx mc acc)))
+             (list (xa-obj-wasm-op 167 (xa-obj-wasm-op 124 (xa-obj-wasm-i64-const k (car r0)))) (cdr r0) 0)))))
       (t
        (let* ((r0 (xa-be-wasm-op base 126 nil fx mc acc))
               (r1 (xa-be-wasm-op off 126 nil fx (cdr r0) (car r0))))
@@ -2166,10 +2168,12 @@
          (unck (and (not (null skip)) (not (null (get skip key)))))
          (r0 (cond
                (unck (xa-be-wasm-vmem-addr-unck (nth 1 args) (nth 2 args) 4096 fx mc acc))
-               ((and (not (null spans)) (not (null (get spans key)))) (xa-air-sbce-wasm-vmem-span ins (get spans key) fx mc acc))
+               ((and (not (null spans)) (not (null (get spans key))))
+                (if (eq (xa-air-v-op-tag (nth 2 args)) 'imm-i)
+                  (xa-be-wasm-p3-span-or (nth 1 args) (get spans key) (nth 2 args) fx mc acc)
+                  (xa-air-sbce-wasm-vmem-span ins (get spans key) fx mc acc)))
                ((xa-be-wasm-inline-mem-p bi fx mc)
-                (let ((ri (xa-be-wasm-addr-inline (nth 1 args) (nth 2 args) 16 fx mc acc)))
-                  (list (car ri) (cdr ri) (xa-be-wasm-moff (nth 2 args)))))
+                (xa-be-wasm-p3-inline-or (nth 1 args) (nth 2 args) 16 fx mc acc))
                (t (xa-be-wasm-vmem-addr (nth 1 args) (nth 2 args) fx mc acc)))))
     (if store-p
       (let ((r1 (xa-be-wasm-op (nth 3 args) 123 nil fx (nth 1 r0) (car r0))))
@@ -2645,7 +2649,7 @@
 (def- xa-be-wasm-ufnl-rec-bad-p (rec has-call)
   (cond
     ((null rec) nil)
-    ((not (null (nth 5 rec))) t)
+    ((and (not (null (nth 5 rec))) (not (eq (car (nth 5 rec)) 'noframe))) t)
     ((not has-call) nil)
     (t (let* ((np (xa-list-len (nth 1 rec))) (np-pad (if (fx> np 4) (fx* 2 (fx- np 4)) 0)))
          (fx> (xa-be-wasm-native-reserve (fx+ np (fx+ np-pad (xa-list-len (nth 3 rec))))) 2048)))))

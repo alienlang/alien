@@ -763,13 +763,15 @@
              (ti (get fx "ti")) (bop (nth 1 a0)) (oop (nth 2 a0))
              (skip (get fx "mchk-skip")) (k0 (fx+ (fx* bi 4294967296) ii))
              (unck (and (not (null skip)) (not (null (get skip k0))) (not (null (get skip (fx+ k0 1))))))
+             (sk-p (xa-be-wasm-vpair-skip-p k0 fx))
              (r0 (cond
-                   ((xa-be-wasm-vpair-skip-p k0 fx)
+                   (sk-p
                     (let* ((rb (xa-be-wasm-op bop 126 nil fx mc acc))
                            (ro (xa-be-wasm-op oop 126 nil fx (cdr rb) (xa-obj-wasm-op 167 (car rb)))))
                       (list (xa-obj-wasm-op 106 (xa-obj-wasm-op 167 (car ro))) (cdr ro) 0)))
                    (unck (xa-be-wasm-vmem-addr-unck bop oop 4080 fx mc acc))
-                   (t (xa-be-wasm-vmem-addr32 bop oop fx mc acc))))
+                   ((equal op "v.load") (xa-be-wasm-vmem-addr32 bop oop fx mc acc))
+                   (t (xa-be-wasm-vmem-addr bop oop fx mc acc))))
              (mo (nth 2 r0)))
         (if (equal op "v.load")
           (let* ((d0 (xa-air-v-dst-name (car (xa-air-inst-dsts ins0))))
@@ -783,9 +785,12 @@
                       (xa-be-wasm-set d1 123 fx))))
             (cons a (nth 1 r0)))
           (let* ((r1 (xa-be-wasm-op (nth 3 a0) 123 nil fx (nth 1 r0) (xa-obj-wasm-local-tee ti (nth 0 r0))))
-                 (a-st0 (xa-obj-wasm-local-get ti (xa-be-wasm-store-ty-o "vec" mo (car r1))))
-                 (r2 (xa-be-wasm-op (nth 3 a1) 123 nil fx (cdr r1) a-st0)))
-            (cons (xa-be-wasm-store-ty-o "vec" (fx+ mo 16) (car r2)) (cdr r2))))))))
+                 (a0s (xa-be-wasm-store-ty-o "vec" mo (car r1)))
+                 (c2 (if (or sk-p unck)
+                       (list (xa-obj-wasm-local-get ti a0s) (cdr r1) (fx+ mo 16))
+                       (xa-be-wasm-vpair-st1-addr ti mo fx (cdr r1) a0s)))
+                 (r2 (xa-be-wasm-op (nth 3 a1) 123 nil fx (nth 1 c2) (nth 0 c2))))
+            (cons (xa-be-wasm-store-ty-o "vec" (nth 2 c2) (car r2)) (cdr r2))))))))
 
 ;; True when every predecessor `p` of loop header `h` is either a forward entry `< h` or the loop body `b`.
 (def- xa-be-wasm-nloop-preds-ok-p (ps h b)
