@@ -4875,6 +4875,9 @@
         "ROPECRDT_REGRESS_OK" all)
       (rat run-pure-a64 "rope_crdt_regress" "tests/stdlib/text/rope_crdt_regress_test.aln")
       (rat run-ropecrdt-wasm)
+      (ra run-modes "merge3_w8e --strict-types --caps none" "tests/stdlib/text/merge3_w8e_test.aln" strict "ALL_TESTS_PASSED" all)
+      (rat run-pure-a64 "merge3_w8e" "tests/stdlib/text/merge3_w8e_test.aln")
+      (rat run-pure-wasm32-compact "merge3_w8e" "tests/stdlib/text/merge3_w8e_test.aln")
       (ra run-modes "rope_crdt_hostile crafted + 64,000 mutated frame decodes (0 raises)" "tests/stdlib/text/rope_crdt_hostile_test.aln"
         ("--strict-types" "--caps" "io,fs-ro,try") "ALL_TESTS_PASSED" (o2 o2gc))
       (ra run-ropecrdt-oracle)))

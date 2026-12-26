@@ -65,17 +65,50 @@
     (let ((d (merge3-default-opts)))
       (mergeopts-with-favor (mergeopts-with-style d style) favor)))
 
-  ;; Largest string the runtime allocates (64 MiB).
-  (def- str-cap () -> i64
-    67108864)
-
   ;; Output cap of o clamped into [0, 64 MiB].
-  (def- out-cap ((o MergeOpts)) -> i64
-    (let ((x (df/difflimits-max-output-bytes (mergeopts-limits o))))
-      (cond ((fx< x 0) 0) ((fx> x (str-cap)) (str-cap)) (t x))))
+  (defmacro out-cap (o)
+    `(let ((__oc (df/difflimits-max-output-bytes (mergeopts-limits ,o))))
+       (cond ((fx< __oc 0) 0) ((fx> __oc 67108864) 67108864) (t __oc))))
 
   ;; ---------------------------------------------------------------------------
-  ;; Diff changes
+  ;; Carry-free 8B u64 SWAR scanners (wrap-free bounds, UTF-8 high-byte safe)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Carry-free lane-exact 8-byte u64 zero-byte detector: bit 7 set in lane k iff byte k == 0, bits 0..6 all 0.
+  (defmacro swar-zero8 (w)
+    `(let* ((__sz ,w) (__c7f 9187201950435737471))
+       (u64-not (u64-or (u64+ (u64-and __sz __c7f) __c7f) (u64-or __sz __c7f)))))
+
+  ;; Carry-free lane-exact 8-byte u64 ASCII [0-9A-Za-z] detector: bit 7 set in lane k iff byte k is ASCII alnum.
+  (defmacro swar-alnum8 (w)
+    `(let* ((__sa ,w)
+            (__c7f 9187201950435737471)
+            (__lo7 (u64-and __sa __c7f))
+            (__lc (u64-or __lo7 2314885530818453536))
+            (__dig (u64-and (u64+ __lo7 5787213827046133840) (u64-not (u64+ __lo7 5063812098665367110))))
+            (__let (u64-and (u64+ __lc 2242545357980376863) (u64-not (u64+ __lc 361700864190383365)))))
+       (u64-and (u64-and (u64-not __sa) (u64-or __dig __let)) (u64-not __c7f))))
+
+  ;; Counts lines in s[i..n) via carry-free 8B SWAR LF popcnt, returning -1 once count exceeds lim.
+  (def- count-lines-lim ((s str) (i i64) (n i64) (lim i64) (acc i64)) -> i64
+    (cond
+      ((fx> acc lim) -1)
+      ((fx<= 8 (fx- n i))
+       (let ((m (swar-zero8 (u64-xor (bytes-u64-at s i) 723401728380766730))))
+         (count-lines-lim s (fx+ i 8) n lim (fx+ acc (i64-popcnt (u64->i64 (u64-shr m 7)))))))
+      ((fx< i n)
+       (count-lines-lim s (fx+ i 1) n lim (if (fx= (byte s i) 10) (fx+ acc 1) acc)))
+      (t
+       (let ((tot (if (and (fx> n 0) (not (fx= (byte s (fx- n 1)) 10))) (fx+ acc 1) acc)))
+         (if (fx> tot lim) -1 tot)))))
+
+  ;; True when s has more than ml lines (O(1) fast path when 0 <= len(s) <= ml).
+  (def- lines-over ((s str) (ml i64)) -> bool
+    (let ((n (len s)))
+      (or (fx< ml 0) (and (fx> n ml) (fx< (count-lines-lim s 0 n ml 0) 0)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Diff changes and shared line splitting
   ;; ---------------------------------------------------------------------------
 
   ;; Changes of an edit script in order: each maximal run of deletes and inserts becomes one Chg.
@@ -95,17 +128,52 @@
       ((res/Err e) (res/Err (cat "merge3: " e)))
       ((res/Ok d) (res/Ok (changes (df/diff-edits d) nil nil)))))
 
+  ;; Pointer-identity fast-path equality for line strings (reused handles hit eq in 1 cycle).
+  (def- line-eq? ((a str) (b str)) -> bool
+    (or (eq a b) (equal a b)))
+
   ;; True when a[i..i+n) equals b[j..j+n).
   (def- same-lines ((a (vec str)) (i i64) (b (vec str)) (j i64) (n i64)) -> bool
-    (cond ((fx<= n 0) t) ((equal (vec-ref a i) (vec-ref b j)) (same-lines a (fx+ i 1) b (fx+ j 1) (fx- n 1))) (t nil)))
+    (cond
+      ((fx<= n 0) t)
+      ((line-eq? (vec-ref a i) (vec-ref b j)) (same-lines a (fx+ i 1) b (fx+ j 1) (fx- n 1)))
+      (t nil)))
 
-  ;; Vector of v[i..i+n).
-  (def- sub-vec ((v (vec str)) (i i64) (n i64)) -> (vec str)
-    (apply vec (sub-list v (fx+ i n) i nil)))
+  ;; Copies v[src+k..src+n) into dst[k..n) in place without allocating an intermediate list.
+  (def- copy-sub-vec ((v (vec str)) (src i64) (k i64) (n i64) (dst (!vec str))) -> (vec str)
+    (if (fx>= k n)
+      (let ((done dst)) done)
+      (copy-sub-vec v src (fx+ k 1) n (put dst k (vec-ref v (fx+ src k))))))
 
-  ;; v[s..e) as a list, built backwards from e.
-  (def- sub-list ((v (vec str)) (e i64) (s i64) (acc (list str))) -> (list str)
-    (if (fx<= e s) acc (sub-list v (fx- e 1) s (cons (vec-ref v (fx- e 1)) acc))))
+  ;; Fills fresh unique dst[idx..0] backwards from reversed string list acc in one zero-alloc pass.
+  (def- fill-rev-str ((acc (list str)) (dst (!vec str)) (idx i64)) -> (vec str)
+    (if (fx< idx 0)
+      (let ((done dst)) done)
+      (fill-rev-str (cdr acc) (put dst idx (car acc)) (fx- idx 1))))
+
+  ;; Compares s[si..si+(n-j)) against r[j..n) using 8B u64 loads with wrap-free bounds.
+  (def- slice-eq? ((s str) (si i64) (r str) (j i64) (n i64)) -> bool
+    (cond
+      ((fx<= 8 (fx- n j))
+       (and (u64= (bytes-u64-at s si) (bytes-u64-at r j)) (slice-eq? s (fx+ si 8) r (fx+ j 8) n)))
+      ((fx< j n)
+       (and (fx= (byte s si) (byte r j)) (slice-eq? s (fx+ si 1) r (fx+ j 1) n)))
+      (t t)))
+
+  ;; Splits s[i..n) into lines while sharing identical string handles from ref at aligned index cnt.
+  (def- split-share ((s str) (i i64) (n i64) (ref (vec str)) (nref i64) (miss i64)
+                      (acc (list str)) (cnt i64)) -> (vec str)
+    (if (fx>= i n)
+      (vec)
+      (let* ((k (bytes-find-byte s i 10))
+             (end (if (fx< k 0) n (fx+ k 1)))
+             (w (fx- end i))
+             (hit (and (fx< miss 16) (fx< cnt nref)
+                       (let ((r (vec-ref ref cnt))) (and (fx= (len r) w) (slice-eq? s i r 0 w)))))
+             (tok (if hit (vec-ref ref cnt) (sub s i end))))
+        (if (or (fx< k 0) (fx>= end n))
+          (fill-rev-str acc (vec-make (fx+ cnt 1) tok) (fx- cnt 1))
+          (split-share s end n ref nref (if hit 0 (fx+ miss 1)) (cons tok acc) (fx+ cnt 1))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Combining the two scripts (git xdl_do_merge)
@@ -139,35 +207,27 @@
         (make-ent 0 i0 (fx- c0 ffo) i1 (fx- c1 ffo) i2 c2)
         (make-ent 0 i0 c0 i1 c1 i2 (fx+ c2 ffo)))))
 
-  ;; True when overlapping changes a and b are the same change (level >= 1 suppresses the conflict).
-  (def- same-change ((fs Files) (lvl i64) (a Chg) (b Chg)) -> bool
-    (and (fx>= lvl 1) (fx= (chg-b a) (chg-b b)) (fx= (chg-bn a) (chg-bn b)) (fx= (chg-sn a) (chg-sn b))
-         (same-lines (files-ov fs) (chg-s a) (files-tv fs) (chg-s b) (chg-sn a))))
-
   ;; Walks both change lists in base order into merge entries (newest first in acc).
   (def- combine ((fs Files) (lvl i64) (x1 (list Chg)) (x2 (list Chg)) (acc (list Ent))) -> (list Ent)
     (cond
       ((and (null x1) (null x2)) (reverse acc))
-      ((null x2) (combine fs lvl (cdr x1) nil (push-ent acc (ours-ent (car x1) (fx- (len (files-tv fs)) (len (files-bv fs)))))))
-      ((null x1) (combine fs lvl nil (cdr x2) (push-ent acc (theirs-ent (car x2) (fx- (len (files-ov fs)) (len (files-bv fs)))))))
-      (t (let ((a (car x1)) (b (car x2)))
-           (cond
-             ((fx< (fx+ (chg-b a) (chg-bn a)) (chg-b b))
-              (combine fs lvl (cdr x1) x2 (push-ent acc (ours-ent a (fx- (chg-s b) (chg-b b))))))
-             ((fx< (fx+ (chg-b b) (chg-bn b)) (chg-b a))
-              (combine fs lvl x1 (cdr x2) (push-ent acc (theirs-ent b (fx- (chg-s a) (chg-b a))))))
-             (t (let* ((acc1 (if (same-change fs lvl a b) acc (push-ent acc (conflict-ent a b))))
-                       (e1 (fx+ (chg-b a) (chg-bn a)))
-                       (e2 (fx+ (chg-b b) (chg-bn b))))
-                  (combine fs lvl (if (fx>= e2 e1) (cdr x1) x1) (if (fx>= e1 e2) (cdr x2) x2) acc1))))))))
-
-  ;; Entry for an ours-only change; toff maps base lines to theirs lines at that point.
-  (def- ours-ent ((a Chg) (toff i64)) -> Ent
-    (make-ent 1 (chg-b a) (chg-bn a) (chg-s a) (chg-sn a) (fx+ (chg-b a) toff) (chg-bn a)))
-
-  ;; Entry for a theirs-only change; ooff maps base lines to ours lines at that point.
-  (def- theirs-ent ((b Chg) (ooff i64)) -> Ent
-    (make-ent 2 (chg-b b) (chg-bn b) (fx+ (chg-b b) ooff) (chg-bn b) (chg-s b) (chg-sn b)))
+      ((or (null x2) (and (pairp x1) (fx< (fx+ (chg-b (car x1)) (chg-bn (car x1))) (chg-b (car x2)))))
+       (let* ((a (car x1))
+              (toff (if (null x2) (fx- (len (files-tv fs)) (len (files-bv fs))) (fx- (chg-s (car x2)) (chg-b (car x2))))))
+         (combine fs lvl (cdr x1) x2
+           (push-ent acc (make-ent 1 (chg-b a) (chg-bn a) (chg-s a) (chg-sn a) (fx+ (chg-b a) toff) (chg-bn a))))))
+      ((or (null x1) (fx< (fx+ (chg-b (car x2)) (chg-bn (car x2))) (chg-b (car x1))))
+       (let* ((b (car x2))
+              (ooff (if (null x1) (fx- (len (files-ov fs)) (len (files-bv fs))) (fx- (chg-s (car x1)) (chg-b (car x1))))))
+         (combine fs lvl x1 (cdr x2)
+           (push-ent acc (make-ent 2 (chg-b b) (chg-bn b) (fx+ (chg-b b) ooff) (chg-bn b) (chg-s b) (chg-sn b))))))
+      (t (let* ((a (car x1)) (b (car x2))
+                (same (and (fx>= lvl 1) (fx= (chg-b a) (chg-b b)) (fx= (chg-bn a) (chg-bn b)) (fx= (chg-sn a) (chg-sn b))
+                           (same-lines (files-ov fs) (chg-s a) (files-tv fs) (chg-s b) (chg-sn a))))
+                (acc1 (if same acc (push-ent acc (conflict-ent a b))))
+                (e1 (fx+ (chg-b a) (chg-bn a)))
+                (e2 (fx+ (chg-b b) (chg-bn b))))
+           (combine fs lvl (if (fx>= e2 e1) (cdr x1) x1) (if (fx>= e1 e2) (cdr x2) x2) acc1)))))
 
   ;; ---------------------------------------------------------------------------
   ;; Conflict refinement (git xdl_refine_conflicts, xdl_simplify_non_conflicts, zdiff3 trimming)
@@ -175,38 +235,44 @@
 
   ;; Splits each conflict whose sides are both non-empty along the diff of its two sides (zealous levels): no change
   ;; marks it resolved (mode 4), and each change becomes a conflict keeping the original base region.
-  (def- refine ((fs Files) (lim df/DiffLimits) (es (list Ent)) (acc (list Ent))) -> (res/Result (list Ent) str)
-    (if (null es)
-      (res/Ok (reverse acc))
-      (let ((m (car es)))
-        (if (or (not (fx= (ent-mode m) 0)) (fx= (ent-c1 m) 0) (fx= (ent-c2 m) 0))
-          (refine fs lim (cdr es) (cons m acc))
-          (let-result ((cs (diff-chg lim (sub-vec (files-ov fs) (ent-i1 m) (ent-c1 m))
-                                 (sub-vec (files-tv fs) (ent-i2 m) (ent-c2 m)))))
-            (refine fs lim (cdr es)
-                    (if (null cs) (cons (ent-with-mode m 4) acc) (refined-ents m cs acc))))))))
+  (def- refine ((fs Files) (lim df/DiffLimits) (es (list Ent)) (cur (? Ent)) (cs (list Chg))
+                (acc (list Ent))) -> (res/Result (list Ent) str)
+    (cond
+      ((and (not (null cur)) (pairp cs))
+       (let ((c (car cs)))
+         (refine fs lim es cur (cdr cs)
+                 (cons (make-ent 0 (ent-i0 cur) (ent-c0 cur) (fx+ (ent-i1 cur) (chg-b c)) (chg-bn c)
+                                 (fx+ (ent-i2 cur) (chg-s c)) (chg-sn c))
+                       acc))))
+      ((null es) (res/Ok (reverse acc)))
+      (t
+       (let ((m (car es)))
+         (if (or (not (fx= (ent-mode m) 0)) (fx= (ent-c1 m) 0) (fx= (ent-c2 m) 0))
+           (refine fs lim (cdr es) nil nil (cons m acc))
+           (let* ((ov (files-ov fs))
+                  (tv (files-tv fs))
+                  (i1 (ent-i1 m))
+                  (c1 (ent-c1 m))
+                  (i2 (ent-i2 m))
+                  (c2 (ent-c2 m)))
+             (let-result ((rc (diff-chg lim (copy-sub-vec ov i1 1 c1 (vec-make c1 (vec-ref ov i1)))
+                                    (copy-sub-vec tv i2 1 c2 (vec-make c2 (vec-ref tv i2))))))
+               (if (null rc)
+                 (refine fs lim (cdr es) nil nil (cons (ent-with-mode m 4) acc))
+                 (refine fs lim (cdr es) m rc acc)))))))))
 
-  ;; The conflicts of the side-vs-side changes cs of conflict m, prepended to acc in order.
-  (def- refined-ents ((m Ent) (cs (list Chg)) (acc (list Ent))) -> (list Ent)
-    (if (null cs)
-      acc
-      (let ((c (car cs)))
-        (refined-ents m (cdr cs)
-                      (cons (make-ent 0 (ent-i0 m) (ent-c0 m) (fx+ (ent-i1 m) (chg-b c)) (chg-bn c)
-                                      (fx+ (ent-i2 m) (chg-s c)) (chg-sn c))
-                            acc)))))
-
-  ;; True when byte b is an ASCII letter or digit.
-  (def- alnum-p ((b i64)) -> bool
-    (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122))))
-
-  ;; True when s[i..) holds an ASCII letter or digit.
-  (def- str-alnum ((s str) (i i64)) -> bool
-    (cond ((fx>= i (len s)) nil) ((alnum-p (byte s i)) t) (t (str-alnum s (fx+ i 1)))))
-
-  ;; True when one of the lines v[i..e) holds an ASCII letter or digit.
-  (def- lines-alnum ((v (vec str)) (i i64) (e i64)) -> bool
-    (cond ((fx>= i e) nil) ((str-alnum (vec-ref v i) 0) t) (t (lines-alnum v (fx+ i 1) e))))
+  ;; True when any line in v[idx..e) holds an ASCII letter or digit (carry-free 8B u64 SWAR, wrap-free bounds).
+  (def- lines-alnum ((v (vec str)) (idx i64) (e i64) (s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx<= 8 (fx- n i))
+       (if (not (u64= (swar-alnum8 (bytes-u64-at s i)) 0)) t (lines-alnum v idx e s (fx+ i 8) n)))
+      ((fx< i n)
+       (let ((b (byte s i)))
+         (if (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122)))
+           t
+           (lines-alnum v idx e s (fx+ i 1) n))))
+      ((fx>= idx e) nil)
+      (t (let ((ns (vec-ref v idx))) (lines-alnum v (fx+ idx 1) e ns 0 (len ns))))))
 
   ;; Joins neighbouring conflicts with at most three ours lines (or, when alnum is set, only lines without letters
   ;; or digits) between them; the joined base region spans both.
@@ -216,7 +282,7 @@
       ((or (null acc) (not (fx= (ent-mode (car acc)) 0)) (not (fx= (ent-mode (car es)) 0)))
        (simplify ov alnum (cdr es) (cons (car es) acc)))
       (t (let* ((m (car acc)) (n (car es)) (b0 (fx+ (ent-i1 m) (ent-c1 m))) (e0 (ent-i1 n)))
-           (if (and (fx> (fx- e0 b0) 3) (or (not alnum) (lines-alnum ov b0 e0)))
+           (if (and (fx> (fx- e0 b0) 3) (or (not alnum) (lines-alnum ov b0 e0 "" 0 0)))
              (simplify ov alnum (cdr es) (cons n acc))
              (let ((be (if (fx> (fx+ (ent-i0 n) (ent-c0 n)) (fx+ (ent-i0 m) (ent-c0 m)))
                          (fx+ (ent-i0 n) (ent-c0 n))
@@ -226,37 +292,46 @@
                                          (ent-i2 m) (fx- (fx+ (ent-i2 n) (ent-c2 n)) (ent-i2 m)))
                                (cdr acc)))))))))
 
-  ;; Moves the lines common to the start and end of both conflict sides out of each conflict (zdiff3).
-  (def- zdiff3-trim ((fs Files) (es (list Ent)) (acc (list Ent))) -> (list Ent)
-    (if (null es)
-      (reverse acc)
-      (zdiff3-trim fs (cdr es) (cons (if (fx= (ent-mode (car es)) 0) (trim-tail fs (trim-head fs (car es))) (car es)) acc))))
-
-  ;; Conflict m without the leading lines both sides share.
-  (def- trim-head ((fs Files) (m Ent)) -> Ent
-    (if (and (fx> (ent-c1 m) 0) (fx> (ent-c2 m) 0) (equal (vec-ref (files-ov fs) (ent-i1 m)) (vec-ref (files-tv fs) (ent-i2 m))))
-      (trim-head fs (make-ent 0 (ent-i0 m) (ent-c0 m) (fx+ (ent-i1 m) 1) (fx- (ent-c1 m) 1) (fx+ (ent-i2 m) 1) (fx- (ent-c2 m) 1)))
-      m))
-
-  ;; Conflict m without the trailing lines both sides share.
-  (def- trim-tail ((fs Files) (m Ent)) -> Ent
-    (if (and (fx> (ent-c1 m) 0) (fx> (ent-c2 m) 0)
-             (equal (vec-ref (files-ov fs) (fx+ (ent-i1 m) (fx- (ent-c1 m) 1)))
-                    (vec-ref (files-tv fs) (fx+ (ent-i2 m) (fx- (ent-c2 m) 1)))))
-      (trim-tail fs (make-ent 0 (ent-i0 m) (ent-c0 m) (ent-i1 m) (fx- (ent-c1 m) 1) (ent-i2 m) (fx- (ent-c2 m) 1)))
-      m))
+  ;; Moves the lines common to the start and end of both conflict sides out of each conflict (zdiff3) without per-line Ent allocs.
+  (def- zdiff3-trim ((fs Files) (es (list Ent)) (cur (? Ent)) (i1 i64) (c1 i64) (i2 i64) (c2 i64)
+                     (acc (list Ent))) -> (list Ent)
+    (cond
+      ((not (null cur))
+       (let ((ov (files-ov fs)) (tv (files-tv fs)))
+         (cond
+           ((and (fx> c1 0) (fx> c2 0) (line-eq? (vec-ref ov i1) (vec-ref tv i2)))
+            (zdiff3-trim fs es cur (fx+ i1 1) (fx- c1 1) (fx+ i2 1) (fx- c2 1) acc))
+           ((and (fx> c1 0) (fx> c2 0) (line-eq? (vec-ref ov (fx+ i1 (fx- c1 1))) (vec-ref tv (fx+ i2 (fx- c2 1)))))
+            (zdiff3-trim fs es cur i1 (fx- c1 1) i2 (fx- c2 1) acc))
+           (t (zdiff3-trim fs es nil 0 0 0 0 (cons (make-ent 0 (ent-i0 cur) (ent-c0 cur) i1 c1 i2 c2) acc))))))
+      ((null es) (reverse acc))
+      (t
+       (let ((m (car es)))
+         (if (fx= (ent-mode m) 0)
+           (zdiff3-trim fs (cdr es) m (ent-i1 m) (ent-c1 m) (ent-i2 m) (ent-c2 m) acc)
+           (zdiff3-trim fs (cdr es) nil 0 0 0 0 (cons m acc)))))))
 
   ;; ---------------------------------------------------------------------------
-  ;; Output (git xdl_fill_merge_buffer)
+  ;; Single-pass output streaming (git xdl_fill_merge_buffer)
   ;; ---------------------------------------------------------------------------
 
-  ;; Concatenation of v[i..i+n).
-  (def- join-lines ((v (vec str)) (i i64) (n i64)) -> str
-    (if (fx<= n 0) "" (strbuf-to-str (join-loop v i (fx+ i n) (strbuf-new 64)))))
+  ;; Total byte length of v[s..s+n), stopping once past cap.
+  (def- lines-bytes-cap ((v (vec str)) (s i64) (n i64) (acc i64) (cap i64)) -> i64
+    (if (or (fx<= n 0) (fx> acc cap))
+      acc
+      (lines-bytes-cap v (fx+ s 1) (fx- n 1) (fx+ acc (len (at v s))) cap)))
 
   ;; Appends v[i..e) to sb.
   (def- join-loop ((v (vec str)) (i i64) (e i64) (sb !strbuf)) -> !strbuf
     (if (fx>= i e) sb (join-loop v (fx+ i 1) e (strbuf-push-str! sb (vec-ref v i)))))
+
+  ;; Concatenation of v[i..i+n) (zero-copy for n == 1, exact pre-sized strbuf for n >= 2).
+  (def- join-lines ((v (vec str)) (i i64) (n i64)) -> str
+    (cond
+      ((fx<= n 0) "")
+      ((fx= n 1) (vec-ref v i))
+      (t (let ((nb (lines-bytes-cap v i n 0 67108864)))
+           (strbuf-to-str (join-loop v i (fx+ i n) (strbuf-new (if (fx< nb 16) 16 nb))))))))
 
   ;; True when s ends in "\n".
   (def- nl-end ((s str)) -> bool
@@ -272,9 +347,8 @@
       (cond
         ((fx= n 0) -1)
         ((fx< i (fx- n 1)) (if (fx= (crlf-of (vec-ref v i)) 1) 1 0))
-        ((nl-end (vec-ref v (fx- n 1))) (crlf-of (vec-ref v (fx- n 1))))
-        ((fx= i 0) -1)
-        (t (if (fx= (crlf-of (vec-ref v (fx- n 2))) 1) 1 0)))))
+        (t (let ((c (crlf-of (vec-ref v (fx- n 1)))))
+             (cond ((fx>= c 0) c) ((fx= i 0) -1) (t (if (fx= (crlf-of (vec-ref v (fx- n 2))) 1) 1 0))))))))
 
   ;; True when the markers and added line ends of entry m use CRLF (git is_cr_needed).
   (def- cr-needed ((fs Files) (m Ent)) -> bool
@@ -282,43 +356,6 @@
            (b (if (fx= a 0) 0 (eol-crlf (files-tv fs) (if (fx> (ent-i2 m) 0) (fx- (ent-i2 m) 1) 0))))
            (c (if (fx= b 0) 0 (eol-crlf (files-bv fs) 0))))
       (fx= c 1)))
-
-  ;; Prepend nonempty clean text; adjacent clean fragments are joined only after sizing the whole result.
-  (def- push-clean ((acc (list MergeHunk)) (s str)) -> (list MergeHunk)
-    (if (fx= (len s) 0) acc (cons (MergeClean s) acc)))
-
-  ;; Collects one contiguous run of MergeClean fragments into sb, returning the combined hunk and remaining hunks.
-  (def- collect-clean ((hs (list MergeHunk)) (sb !strbuf)) -> (values MergeHunk (list MergeHunk))
-    (if (null hs) (values (MergeClean (strbuf-to-str sb)) nil)
-      (match (car hs)
-        ((MergeClean s) (collect-clean (cdr hs) (strbuf-push-str! sb s)))
-        (_ (values (MergeClean (strbuf-to-str sb)) hs)))))
-
-  ;; Recovers the public hunk invariant (one clean hunk per contiguous region) in O(1) stack on Wasm32.
-  (def- coalesce-clean ((hs (list MergeHunk)) (acc (list MergeHunk))) -> (list MergeHunk)
-    (if (null hs) (reverse acc)
-      (match (car hs)
-        ((MergeClean s)
-         (let ((tail (cdr hs)))
-           (if (null tail) (reverse (cons (car hs) acc))
-             (match (car tail)
-               ((MergeClean next)
-                (bind ((merged MergeHunk) (rest (list MergeHunk)))
-                      (collect-clean (cdr tail)
-                                     (strbuf-push-str! (strbuf-push-str! (strbuf-new (fx+ 1 (fx+ (len s) (len next)))) s) next))
-                  (coalesce-clean rest (cons merged acc))))
-               (_ (coalesce-clean tail (cons (car hs) acc)))))))
-        (_ (coalesce-clean (cdr hs) (cons (car hs) acc))))))
-
-  ;; s followed by a line end ("\r\n" when cr, else "\n") when non-empty and not already ending in "\n".
-  (def- with-nl ((s str) (cr bool)) -> str
-    (if (or (fx= (len s) 0) (nl-end s)) s (cat s (if cr "\r\n" "\n"))))
-
-  ;; Total byte length of v[s..s+n), stopping once past cap.
-  (def- lines-bytes-cap ((v (vec str)) (s i64) (n i64) (acc i64) (cap i64)) -> i64
-    (if (or (fx<= n 0) (fx> acc cap))
-      acc
-      (lines-bytes-cap v (fx+ s 1) (fx- n 1) (fx+ acc (len (at v s))) cap)))
 
   ;; Byte length of v[s..s+n) plus trailing EOL when non-empty and not ending in "\n", stopping once past cap.
   (def- span-nl-len ((v (vec str)) (s i64) (n i64) (cr bool) (cap i64)) -> i64
@@ -328,134 +365,126 @@
              (last (at v (fx+ s (fx- n 1)))))
         (if (or (fx> raw cap) (fx= raw 0) (nl-end last)) raw (fx+ raw (if cr 2 1))))))
 
-  ;; Exact rendered byte size of one conflict entry without allocating joined strings.
-  (def- entry-conflict-size ((o MergeOpts) (fs Files) (m Ent) (cap i64)) -> i64
-    (let* ((ms (mergeopts-marker-size o))
-           (cr (cr-needed fs m))
-           (os (span-nl-len (files-ov fs) (ent-i1 m) (ent-c1 m) cr cap))
-           (ts (span-nl-len (files-tv fs) (ent-i2 m) (ent-c2 m) cr cap))
-           (base-part (if (eq (mergeopts-style o) 'merge) 0
-                        (fx+ (marker-size ms (mergeopts-base-label o) cr)
-                             (span-nl-len (files-bv fs) (ent-i0 m) (ent-c0 m) cr cap)))))
-      (fx+ (fx+ (marker-size ms (mergeopts-ours-label o) cr) os)
-           (fx+ base-part (fx+ (fx+ (fx+ ms 1) (if cr 1 0)) (fx+ ts (marker-size ms (mergeopts-theirs-label o) cr)))))))
+  ;; Rendered size of one marker line: the marker bytes, a space, the label and the line end.
+  (def- marker-size ((ms i64) (label str) (cr bool)) -> i64
+    (fx+ (fx+ ms (fx+ 2 (len label))) (if cr 1 0)))
 
   ;; Exact rendered byte size of entries es plus acc without allocating strings, stopping once past cap.
+  ;; Mode 1 (ours-only) and mode 4 (resolved identical) keep ours lines contiguously, so skipping advances naturally.
   (def- entries-size ((o MergeOpts) (fs Files) (fv i64) (es (list Ent)) (i i64) (acc i64) (cap i64)) -> i64
     (cond
       ((fx> acc cap) acc)
       ((null es) (lines-bytes-cap (files-ov fs) i (fx- (len (files-ov fs)) i) acc cap))
       (t
        (let* ((m0 (car es))
-              (m (if (and (fx= (ent-mode m0) 0) (fx> fv 0)) (ent-with-mode m0 fv) m0))
-              (md (ent-mode m))
-              (ov (files-ov fs)))
-         (if (fx= md 4)
+              (md (let ((k (ent-mode m0))) (if (and (fx= k 0) (fx> fv 0)) fv k))))
+         (if (or (fx= md 1) (fx= md 4))
            (entries-size o fs fv (cdr es) i acc cap)
-           (let* ((a1 (lines-bytes-cap ov i (fx- (ent-i1 m) i) acc cap))
+           (let* ((ov (files-ov fs))
+                  (i1 (ent-i1 m0))
+                  (c1 (ent-c1 m0))
+                  (i2 (ent-i2 m0))
+                  (c2 (ent-c2 m0))
+                  (a1 (lines-bytes-cap ov i (fx- i1 i) acc cap))
                   (a2 (cond
                         ((fx> a1 cap) a1)
-                        ((fx= md 0) (fx+ a1 (entry-conflict-size o fs m cap)))
-                        ((fx= md 1) (lines-bytes-cap ov (ent-i1 m) (ent-c1 m) a1 cap))
-                        ((fx= md 2) (lines-bytes-cap (files-tv fs) (ent-i2 m) (ent-c2 m) a1 cap))
-                        (t (lines-bytes-cap (files-tv fs) (ent-i2 m) (ent-c2 m)
-                                            (fx+ a1 (span-nl-len ov (ent-i1 m) (ent-c1 m) (cr-needed fs m) cap)) cap)))))
-             (entries-size o fs fv (cdr es) (fx+ (ent-i1 m) (ent-c1 m)) a2 cap)))))))
+                        ((fx= md 0)
+                         (let* ((ms (mergeopts-marker-size o))
+                                (cr (cr-needed fs m0))
+                                (os (span-nl-len ov i1 c1 cr cap))
+                                (ts (span-nl-len (files-tv fs) i2 c2 cr cap))
+                                (bp (if (eq (mergeopts-style o) 'merge) 0
+                                      (fx+ (marker-size ms (mergeopts-base-label o) cr)
+                                           (span-nl-len (files-bv fs) (ent-i0 m0) (ent-c0 m0) cr cap)))))
+                           (fx+ a1 (fx+ (fx+ (marker-size ms (mergeopts-ours-label o) cr) os)
+                                        (fx+ bp (fx+ (fx+ (fx+ ms 1) (if cr 1 0))
+                                                     (fx+ ts (marker-size ms (mergeopts-theirs-label o) cr))))))))
+                        ((fx= md 2) (lines-bytes-cap (files-tv fs) i2 c2 a1 cap))
+                        (t (lines-bytes-cap (files-tv fs) i2 c2
+                                            (fx+ a1 (span-nl-len ov i1 c1 (cr-needed fs m0) cap)) cap)))))
+             (entries-size o fs fv (cdr es) (fx+ i1 c1) a2 cap)))))))
 
-  ;; Merge pieces of the entries es (favor fv applied to conflicts), sharing base strings across refined sub-conflicts.
-  (def- pieces ((fs Files) (fv i64) (es (list Ent)) (i i64) (bi0 i64) (bc0 i64) (bcache str) (acc (list MergeHunk)))
-      -> (list MergeHunk)
-    (if (null es)
-      (reverse (push-clean acc (join-lines (files-ov fs) i (fx- (len (files-ov fs)) i))))
-      (let* ((m0 (car es))
-             (m (if (and (fx= (ent-mode m0) 0) (fx> fv 0)) (ent-with-mode m0 fv) m0))
-             (md (ent-mode m))
-             (ov (files-ov fs)))
-        (if (fx= md 4)
-          (pieces fs fv (cdr es) i bi0 bc0 bcache acc)
-          (let* ((a1 (push-clean acc (join-lines ov i (fx- (ent-i1 m) i))))
-                 (os (join-lines ov (ent-i1 m) (ent-c1 m)))
-                 (ts (join-lines (files-tv fs) (ent-i2 m) (ent-c2 m)))
-                 (i0 (ent-i0 m))
-                 (c0 (ent-c0 m)))
-            (if (fx= md 0)
-              (let ((bs (if (and (fx= i0 bi0) (fx= c0 bc0)) bcache (join-lines (files-bv fs) i0 c0))))
-                (pieces fs fv (cdr es) (fx+ (ent-i1 m) (ent-c1 m)) i0 c0 bs
-                        (cons (MergeConflict os bs ts (cr-needed fs m)) a1)))
-              (let ((a2 (cond
-                          ((fx= md 1) (push-clean a1 os))
-                          ((fx= md 2) (push-clean a1 ts))
-                          (t (push-clean (push-clean a1 (with-nl os (cr-needed fs m))) ts)))))
-                (pieces fs fv (cdr es) (fx+ (ent-i1 m) (ent-c1 m)) bi0 bc0 bcache a2))))))))
-
-  ;; Rendered size of one marker line: the marker bytes, a space, the label and the line end.
-  (def- marker-size ((ms i64) (label str) (cr bool)) -> i64
-    (fx+ (fx+ ms (fx+ 2 (len label))) (if cr 1 0)))
-
-  ;; Rendered size of the pieces hs plus acc, stopping once past cap.
-  (def- render-size ((o MergeOpts) (hs (list MergeHunk)) (acc i64) (cap i64)) -> i64
-    (if (or (null hs) (fx> acc cap))
-      acc
-      (render-size o (cdr hs)
-                   (fx+ acc (match (car hs)
-                              ((MergeClean s) (len s))
-                              ((MergeConflict os bs ts cr) (conflict-size o os bs ts cr))))
-                   cap)))
-
-  ;; Rendered size of one conflict.
-  (def- conflict-size ((o MergeOpts) (os str) (bs str) (ts str) (cr bool)) -> i64
-    (let* ((ms (mergeopts-marker-size o))
-           (base-part (if (eq (mergeopts-style o) 'merge) 0
-                        (fx+ (marker-size ms (mergeopts-base-label o) cr) (len (with-nl bs cr))))))
-      (fx+ (fx+ (marker-size ms (mergeopts-ours-label o) cr) (len (with-nl os cr)))
-           (fx+ base-part (fx+ (fx+ (fx+ ms 1) (if cr 1 0)) (fx+ (len (with-nl ts cr)) (marker-size ms (mergeopts-theirs-label o) cr)))))))
-
-  ;; Appends n copies of byte b.
+  ;; Appends n copies of byte b into sb (2x unrolled for large marker-size, zero extra rodata strings).
   (def- push-rep ((sb !strbuf) (b i64) (n i64)) -> !strbuf
-    (if (fx<= n 0) sb (push-rep (strbuf-push-byte! sb b) b (fx- n 1))))
+    (cond
+      ((fx>= n 2) (push-rep (strbuf-push-byte! (strbuf-push-byte! sb b) b) b (fx- n 2)))
+      ((fx> n 0) (strbuf-push-byte! sb b))
+      (t sb)))
 
-  ;; Appends the line end ("\r\n" when cr).
+  ;; Appends the line end ("\r\n" when cr, else "\n").
   (def- push-eol ((sb !strbuf) (cr bool)) -> !strbuf
     (if cr (strbuf-push-str! sb "\r\n") (strbuf-push-byte! sb 10)))
+
+  ;; Appends s plus trailing EOL when non-empty and not already ending in "\n" (zero temp allocation).
+  (defmacro push-str-nl! (sb s cr)
+    `(let* ((__ps ,s) (__pcr ,cr) ((__ps1 !strbuf) (strbuf-push-str! ,sb __ps)))
+       (if (and (fx> (len __ps) 0) (not (fx= (byte __ps (fx- (len __ps) 1)) 10))) (push-eol __ps1 __pcr) __ps1)))
 
   ;; Appends a marker line: ms copies of b, a space, the label and the line end.
   (def- push-marker ((sb !strbuf) (b i64) (ms i64) (label str) (cr bool)) -> !strbuf
     (push-eol (strbuf-push-str! (strbuf-push-byte! (push-rep sb b ms) 32) label) cr))
 
-  ;; Appends the rendered pieces hs.
-  (def- render ((o MergeOpts) (sb !strbuf) (hs (list MergeHunk))) -> !strbuf
-    (if (null hs)
-      sb
-      (render o (match (car hs)
-                  ((MergeClean s) (strbuf-push-str! sb s))
-                  ((MergeConflict os bs ts cr) (render-conflict o sb os bs ts cr)))
-              (cdr hs))))
+  ;; Converts reversed deferred hunk list raw (pair of packed (lo<<28)|hi or conflict hunk) into MergeResult.
+  (def- finish-hunks ((text str) (raw (list (pair i64 (? MergeHunk)))) (nconf i64) (acc (list MergeHunk))) -> MergeResult
+    (if (null raw)
+      (make-mergeresult text nconf acc nil)
+      (let* ((it (car raw)) (h (cdr it)))
+        (if (null h)
+          (let ((sp (car it)))
+            (finish-hunks text (cdr raw) nconf (cons (MergeClean (sub text (fxshr sp 28) (fxand sp 268435455))) acc)))
+          (finish-hunks text (cdr raw) (fx+ nconf 1) (cons h acc))))))
 
-  ;; Appends one conflict with markers (and the base section in the diff3 styles).
-  (def- render-conflict ((o MergeOpts) (sb !strbuf) (os str) (bs str) (ts str) (cr bool)) -> !strbuf
-    (let* ((ms (mergeopts-marker-size o))
-           ((s1 !strbuf) (strbuf-push-str! (push-marker sb 60 ms (mergeopts-ours-label o) cr) (with-nl os cr)))
-           ((s2 !strbuf) (if (eq (mergeopts-style o) 'merge)
-                           s1
-                           (strbuf-push-str! (push-marker s1 124 ms (mergeopts-base-label o) cr) (with-nl bs cr))))
-           ((s3 !strbuf) (strbuf-push-str! (push-eol (push-rep s2 61 ms) cr) (with-nl ts cr))))
-      (push-marker s3 62 ms (mergeopts-theirs-label o) cr)))
-
-  ;; Number of conflicts among hs.
-  (def- count-conflicts ((hs (list MergeHunk)) (acc i64)) -> i64
-    (if (null hs) acc (count-conflicts (cdr hs) (match (car hs) ((MergeClean _s) acc) ((MergeConflict _o _b _t _c) (fx+ acc 1))))))
-
-  ;; MergeResult of the pieces hs rendered under o, sized before it is built.
-  (def- finish ((o MergeOpts) (hs (list MergeHunk))) -> (res/Result MergeResult str)
-    (let* ((cap (out-cap o)) (n (render-size o hs 0 cap)))
-      (if (fx> n cap)
-        (res/Err "merge3: output exceeds max-output-bytes")
-        (let ((pieces (coalesce-clean hs nil)))
-          (if (and (pairp pieces) (null (cdr pieces)))
-            (match (car pieces)
-              ((MergeClean s) (res/Ok (make-mergeresult s 0 pieces nil)))
-              (_ (res/Ok (make-mergeresult (strbuf-to-str (render o (strbuf-new (fx+ n 1)) pieces)) 1 pieces nil))))
-            (res/Ok (make-mergeresult (strbuf-to-str (render o (strbuf-new (fx+ n 1)) pieces)) (count-conflicts pieces 0) pieces nil)))))))
+  ;; Streams entries es directly into one pre-sized !strbuf (8 params fit in AArch64 regs, O(1) Wasm32 stack).
+  ;; Packs (i<<28)|cstart in ic and (i0<<28)|c0 in bkey (output offsets <= 2^26 = 67108864; line coords <= 16,777,215 < 2^24 from Myers, all within 28-bit fields).
+  (def- emit-entries ((o MergeOpts) (fs Files) (es (list Ent)) (ic i64)
+                      (bkey i64) (bcache str) (acc (list (pair i64 (? MergeHunk)))) (sb !strbuf)) -> MergeResult
+    (let* ((ov (files-ov fs))
+           (i (fxshr ic 28))
+           (cstart (fxand ic 268435455)))
+      (if (null es)
+        (let* ((text (strbuf-to-str (join-loop ov i (len ov) sb)))
+               (tlen (len text)))
+          (if (null acc)
+            (make-mergeresult text 0 (if (fx= tlen 0) nil (list (MergeClean text))) nil)
+            (finish-hunks text (if (fx> tlen cstart) (cons (cons (fxor (fxshl cstart 28) tlen) nil) acc) acc) 0 nil)))
+        (let* ((m (car es))
+               (fv (favor-mode (mergeopts-favor o)))
+               (md (let ((k (ent-mode m))) (if (and (fx= k 0) (fx> fv 0)) fv k))))
+          (if (or (fx= md 1) (fx= md 4))
+            (emit-entries o fs (cdr es) ic bkey bcache acc sb)
+            (let* ((i1 (ent-i1 m))
+                   (c1 (ent-c1 m))
+                   (i2 (ent-i2 m))
+                   (c2 (ent-c2 m))
+                   (next-i (fx+ i1 c1))
+                   ((s1 !strbuf) (join-loop ov i i1 sb)))
+              (if (fx= md 0)
+                (let* ((cur (strbuf-len s1))
+                       (acc1 (if (fx> cur cstart) (cons (cons (fxor (fxshl cstart 28) cur) nil) acc) acc))
+                       (os (join-lines ov i1 c1))
+                       (ts (join-lines (files-tv fs) i2 c2))
+                       (i0 (ent-i0 m))
+                       (c0 (ent-c0 m))
+                       (k0 (fxor (fxshl i0 28) c0))
+                       (bs (if (fx= k0 bkey) bcache (join-lines (files-bv fs) i0 c0)))
+                       (cr (cr-needed fs m))
+                       (ms (mergeopts-marker-size o))
+                       ((c-o !strbuf) (push-str-nl! (push-marker s1 60 ms (mergeopts-ours-label o) cr) os cr))
+                       ((c-b !strbuf) (if (eq (mergeopts-style o) 'merge) c-o
+                                        (push-str-nl! (push-marker c-o 124 ms (mergeopts-base-label o) cr) bs cr)))
+                       ((s2 !strbuf) (push-marker (push-str-nl! (push-eol (push-rep c-b 61 ms) cr) ts cr)
+                                                  62 ms (mergeopts-theirs-label o) cr)))
+                  (emit-entries o fs (cdr es) (fxor (fxshl next-i 28) (strbuf-len s2)) k0 bs
+                    (cons (cons 0 (MergeConflict os bs ts cr)) acc1) s2))
+                (let* (((s2 !strbuf)
+                        (if (fx= md 2)
+                          s1
+                          (let (((su !strbuf) (join-loop ov i1 next-i s1)))
+                            (if (and (fx> c1 0) (not (nl-end (vec-ref ov (fx- next-i 1)))))
+                              (push-eol su (cr-needed fs m))
+                              su)))))
+                  (emit-entries o fs (cdr es) (fxor (fxshl next-i 28) cstart) bkey bcache acc
+                    (join-loop (files-tv fs) i2 (fx+ i2 c2) s2))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Entry points
@@ -463,96 +492,99 @@
 
   ;; True when s holds a NUL byte in its first 8000 bytes (git's buffer_is_binary).
   (def merge3-binary-p ((s str)) -> bool
-    (let ((k (bytes-find-byte s 0 0)))
-      (and (fx>= k 0) (fx< k 8000))))
+    (let* ((n (len s)) (lim (if (fx< n 8000) n 8000)))
+      (and (fx> lim 0) (fx>= (bytes-find-byte-in s 0 lim 0) 0))))
 
   ;; Favor as git's entry mode: 0 none, 1 ours, 2 theirs, 3 union.
   (def- favor-mode ((f sym)) -> i64
     (cond ((eq f 'ours) 1) ((eq f 'theirs) 2) ((eq f 'union) 3) (t 0)))
 
-  ;; Err text for invalid options, else nil.
-  (def- check-opts ((o MergeOpts)) -> (? str)
-    (let ((st (mergeopts-style o)) (fv (mergeopts-favor o)) (ms (mergeopts-marker-size o)) (lv (mergeopts-level o)))
-      (cond
-        ((not (or (eq st 'merge) (eq st 'diff3) (eq st 'zdiff3))) "merge3: style must be merge, diff3 or zdiff3")
-        ((not (or (eq fv 'none) (eq fv 'ours) (eq fv 'theirs) (eq fv 'union))) "merge3: favor must be none, ours, theirs or union")
-        ((or (fx< ms 1) (fx> ms 1024)) "merge3: marker size must be in 1..1024")
-        ((or (fx< lv 0) (fx> lv 3)) "merge3: level must be in 0..3")
-        ((or (has-nl (mergeopts-ours-label o)) (has-nl (mergeopts-base-label o)) (has-nl (mergeopts-theirs-label o)))
-         "merge3: label contains a line end")
-        (t nil))))
-
   ;; True when s holds "\n" or "\r".
   (def- has-nl ((s str)) -> bool
     (or (fx>= (bytes-find-byte s 0 10) 0) (fx>= (bytes-find-byte s 0 13) 0)))
 
-  ;; Binary merge: identical or one-side-unchanged inputs merge cleanly; anything else keeps ours (theirs under
-  ;; favor theirs), as one conflict unless a favor is set.
-  (def- binary-merge ((o MergeOpts) (base str) (ours str) (theirs str)) -> (res/Result MergeResult str)
-    (let* ((fv (mergeopts-favor o))
-           (pick (cond ((equal ours theirs) ours) ((equal base ours) theirs) ((equal base theirs) ours) ((eq fv 'theirs) theirs) (t ours)))
-           (clean (or (equal ours theirs) (equal base ours) (equal base theirs) (eq fv 'ours) (eq fv 'theirs)))
-           (hs (if clean
-                 (if (fx= (len pick) 0) nil (list (MergeClean pick)))
-                 (list (MergeConflict ours base theirs nil)))))
-      (if (fx> (len pick) (out-cap o))
-        (res/Err "merge3: output exceeds max-output-bytes")
-        (res/Ok (make-mergeresult pick (if clean 0 1) hs t)))))
+  ;; Clean zero-copy result wrapping already-materialized string s after enforcing cap.
+  (def- clean-str-res ((s str) (cap i64) (bin bool)) -> (res/Result MergeResult str)
+    (if (fx> (len s) cap)
+      (res/Err "merge3: output exceeds max-output-bytes")
+      (res/Ok (make-mergeresult s 0 (if (fx= (len s) 0) nil (list (MergeClean s))) bin))))
 
-  ;; Sizes entries es against max-output-bytes before materializing any hunk strings.
-  (def- finish-entries ((o MergeOpts) (fs Files) (fv i64) (es (list Ent))) -> (res/Result MergeResult str)
-    (let ((cap (out-cap o)))
-      (if (fx> (entries-size o fs fv es 0 0 cap) cap)
-        (res/Err "merge3: output exceeds max-output-bytes")
-        (finish o (pieces fs fv es 0 -1 -1 "" nil)))))
-
-  ;; Line merge of the split inputs.
-  (def- text-merge ((o MergeOpts) (fs Files)) -> (res/Result MergeResult str)
+  ;; Full line merge of base, ours, and theirs with shared line handles and identical-side fast paths.
+  (def- text-merge ((o MergeOpts) (base str) (ours str) (theirs str)) -> (res/Result MergeResult str)
     (let* ((lim (mergeopts-limits o))
-           (st (mergeopts-style o))
+           (ml (df/difflimits-max-lines lim))
+           (md (df/difflimits-max-edit-d lim))
+           (mw (df/difflimits-max-work lim))
            (cap (out-cap o))
-           (fv (favor-mode (mergeopts-favor o)))
-           (lvl
+           (bo (equal base ours))
+           (bt (equal base theirs))
+           (both (and bo bt))
+           (lenb (len base))
+           (pick (if bo theirs ours))
+           (na (if (and (or bo bt) (not (and both (fx<= lenb 8388607) (fx> mw lenb))))
+                 (count-lines-lim base 0 lenb ml 0)
+                 0))
+           (fast
              (cond
-               ((eq st 'merge) (mergeopts-level o))
-               ((fx> (mergeopts-level o) 1) 1)
-               (t (mergeopts-level o)))))
-      (let-result ((x1 (diff-chg lim (files-bv fs) (files-ov fs)))
-               (x2 (diff-chg lim (files-bv fs) (files-tv fs))))
-        (cond
-          ((null x1)
-           (if (fx> (lines-bytes-cap (files-tv fs) 0 (len (files-tv fs)) 0 cap) cap)
-             (res/Err "merge3: output exceeds max-output-bytes")
-             (finish o (push-clean nil (join-lines (files-tv fs) 0 (len (files-tv fs)))))))
-          ((null x2)
-           (if (fx> (lines-bytes-cap (files-ov fs) 0 (len (files-ov fs)) 0 cap) cap)
-             (res/Err "merge3: output exceeds max-output-bytes")
-             (finish o (push-clean nil (join-lines (files-ov fs) 0 (len (files-ov fs)))))))
-          (t (let ((es (combine fs lvl x1 x2 nil)))
-               (cond
-                 ((eq st 'zdiff3) (finish-entries o fs fv (zdiff3-trim fs es nil)))
-                 ((fx< lvl 2) (finish-entries o fs fv es))
-                 (t (let-result ((rs (refine fs lim es nil)))
-                      (finish-entries o fs fv (simplify (files-ov fs) (fx> lvl 2) rs nil)))))))))))
-
-  ;; True when s has more than ml lines, counted without allocating (stops once past ml).
-  (def- lines-over ((s str) (i i64) (ml i64) (acc i64)) -> bool
-    (cond
-      ((fx> acc ml) t)
-      ((fx>= i (len s)) nil)
-      (t (let ((k (bytes-find-byte s i 10)))
-           (if (fx< k 0) (fx> (fx+ acc 1) ml) (lines-over s (fx+ k 1) ml (fx+ acc 1)))))))
+               (both (and (fx>= md 0) (fx<= na 8388607) (fx> mw na)))
+               ((or bo bt)
+                (let ((s (fx+ na (count-lines-lim pick 0 (len pick) ml 0))))
+                  (and (fx>= md s) (fx<= s 65536) (fx>= mw (fx* 6 (fx* (fx+ s 8) (fx+ s 8)))))))
+               (t nil))))
+      (cond
+        ((and both (fx> na 8388607)) (res/Err "merge3: diff: search exceeds max-work"))
+        (fast (clean-str-res pick cap nil))
+        (t
+         (let* ((bv (df/split-lines base))
+                (nb (len bv))
+                (ov (if bo bv (split-share ours 0 (len ours) bv nb 0 nil 0)))
+                (ot (and (not bo) (not bt) (equal ours theirs)))
+                (tv (cond (bt bv) (ot ov) (t (split-share theirs 0 (len theirs) bv nb 0 nil 0)))))
+           (let-result ((x1 (diff-chg lim bv ov))
+                        (x2 (if ot (res/Ok x1) (diff-chg lim bv tv))))
+             (cond
+               ((null x1) (clean-str-res theirs cap nil))
+               ((null x2) (clean-str-res ours cap nil))
+               (t (let* ((fs (make-files bv ov tv))
+                         (st (mergeopts-style o))
+                         (fv (favor-mode (mergeopts-favor o)))
+                         (lvl (cond ((eq st 'merge) (mergeopts-level o)) ((fx> (mergeopts-level o) 1) 1) (t (mergeopts-level o))))
+                         (es (combine fs lvl x1 x2 nil)))
+                    (let-result ((final-es
+                                   (cond
+                                     ((eq st 'zdiff3) (res/Ok (zdiff3-trim fs es nil 0 0 0 0 nil)))
+                                     ((fx< lvl 2) (res/Ok es))
+                                     (t (let-result ((rs (refine fs lim es nil nil nil)))
+                                          (res/Ok (simplify ov (fx> lvl 2) rs nil)))))))
+                      (let ((n (entries-size o fs fv final-es 0 0 cap)))
+                        (if (fx> n cap)
+                          (res/Err "merge3: output exceeds max-output-bytes")
+                          (res/Ok (emit-entries o fs final-es 0 -1 "" nil (strbuf-new (fx+ n 1))))))))))))))))
 
   ;; 3-way merge of ours and theirs against base under o; every input's line count is checked against max-lines
   ;; before any line vector is built.
   (def merge3-with ((o MergeOpts) (base str) (ours str) (theirs str)) -> (res/Result MergeResult str)
-    (let ((e (check-opts o)) (ml (df/difflimits-max-lines (mergeopts-limits o))))
+    (let ((st (mergeopts-style o)) (fv (mergeopts-favor o)) (ms (mergeopts-marker-size o))
+          (lv (mergeopts-level o)) (ml (df/difflimits-max-lines (mergeopts-limits o))))
       (cond
-        ((not (null e)) (res/Err e))
+        ((not (or (eq st 'merge) (eq st 'diff3) (eq st 'zdiff3))) (res/Err "merge3: style must be merge, diff3 or zdiff3"))
+        ((not (or (eq fv 'none) (eq fv 'ours) (eq fv 'theirs) (eq fv 'union))) (res/Err "merge3: favor must be none, ours, theirs or union"))
+        ((or (fx< ms 1) (fx> ms 1024)) (res/Err "merge3: marker size must be in 1..1024"))
+        ((or (fx< lv 0) (fx> lv 3)) (res/Err "merge3: level must be in 0..3"))
+        ((or (has-nl (mergeopts-ours-label o)) (has-nl (mergeopts-base-label o)) (has-nl (mergeopts-theirs-label o)))
+         (res/Err "merge3: label contains a line end"))
         ((and (not (mergeopts-text o)) (or (merge3-binary-p base) (merge3-binary-p ours) (merge3-binary-p theirs)))
-         (binary-merge o base ours theirs))
-        ((or (lines-over base 0 ml 0) (lines-over ours 0 ml 0) (lines-over theirs 0 ml 0)) (res/Err "merge3: input exceeds max-lines"))
-        (t (text-merge o (make-files (df/split-lines base) (df/split-lines ours) (df/split-lines theirs)))))))
+         (let* ((cap (out-cap o))
+                (ot (equal ours theirs))
+                (bo (equal base ours))
+                (bt (equal base theirs))
+                (pick (cond (ot ours) (bo theirs) (bt ours) ((eq fv 'theirs) theirs) (t ours))))
+           (cond
+             ((or ot bo bt (eq fv 'ours) (eq fv 'theirs)) (clean-str-res pick cap t))
+             ((fx> (len pick) cap) (res/Err "merge3: output exceeds max-output-bytes"))
+             (t (res/Ok (make-mergeresult pick 1 (list (MergeConflict ours base theirs nil)) t))))))
+        ((or (lines-over base ml) (lines-over ours ml) (lines-over theirs ml)) (res/Err "merge3: input exceeds max-lines"))
+        (t (text-merge o base ours theirs)))))
 
   ;; 3-way merge under the default options (`git merge-file -p -L ours -L base -L theirs`).
   (def merge3 ((base str) (ours str) (theirs str)) -> (res/Result MergeResult str)
