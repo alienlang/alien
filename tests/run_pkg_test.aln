@@ -613,9 +613,9 @@
   (run-check-with repo-dir desc argv env-pairs line t tally))
 
 ;; Runs strict zero-caps -O2 --opt-notes --fail-on-opt-fallback on module file for both x86-64-linux and aarch64-linux,
-;; optionally restricting to comma-separated --opt-notes-fn names when fns is a string.
+;; optionally restricting to comma-separated --opt-notes-fn names with --no-shake (keeping private def- kernels live) when fns is a string.
 (def- run-opt-fallback-dual-fn (repo-dir alien label file fns tally) (!io !exec)
-  (let ((extra (if (stringp fns) (list "--opt-notes-fn" fns) nil)))
+  (let ((extra (if (stringp fns) (list "--no-shake" "--opt-notes-fn" fns) nil)))
     (->> tally
       (run-marker-check repo-dir (cat label " x86-64 -O2 --opt-notes --fail-on-opt-fallback")
         (append (list alien "-O2" "--target" "x86-64-linux" "--strict-types" "--caps" "none" "--check-only"
