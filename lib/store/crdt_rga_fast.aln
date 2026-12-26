@@ -1832,7 +1832,7 @@
                                 (s i64) (k i64) (ser0 i64) (ser1 i64) (p0 u8-vec) (m0 i64) (p1 u8-vec) (m1 i64) (cmax i64)) -> SplitOut
     (if (fx< cmax 0) (finish-split-2way-build cs cv bi0 sbase bf0 bm0 cb0 wb0 wb1 wb2 wb3 wt0 wt1 wt2 wt3 whi wovl ci bi off r rsl s k ser0 ser1 p0 m0 p1 m1 64)
       (let* ((nc (vec-len cs)) (bs0 (vec-ref cs ci)) (olen (i32-vec-len bs0)) (sz0 (u8-vec-u32-at p0 4)) (e2 (fx+ off k)) (nser (fx+ ser1 1))
-             (nbs (vec-splice-2-sers bs0 bi ser0 ser1)) (g0 (fxand (fxshr (i64-vec-ref bi0 ser0) 25) 3))
+             (nbs (vec-splice-2-sers bs0 bi ser0 ser1)) (g0 (fxand (fxshr (fx+ (i64-vec-ref bi0 ser0) 0) 25) 3))
              (wovl1 (if (fx< g0 2) wovl (index-blk-wovl p1 0 (u8-vec-u32-at p1 4) (fxshl ser1 7) wovl)))
              (nbufs (vec-set (vec-set bf0 ser0 p0) ser1 p1)) (nbmeta (i64-vec-set (i64-vec-set bm0 ser0 m0) ser1 m1))
              (mv0 (fxshr m0 54)) (mv1 (fxshr m1 54)))

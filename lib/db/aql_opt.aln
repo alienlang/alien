@@ -507,6 +507,12 @@
   ;; O(1) dense PK lookup helper macro (0 HAMT hashing, 0 dbrow-vals unwrap!).
   (defmacro pkidx-get (lut base span k)
     `(let ((j# (fx- ,k ,base))) (if (and (fx>= j# 0) (fx< j# ,span)) (vec-ref ,lut j#) nil)))
+  ;; Inline fast DbInt == DbInt join-key check with cold ek-eq fallback (eliminates call + cfg spills in pipe-pk2-d6!).
+  (defmacro ek-eq-in (a b)
+    `(let ((a# ,a) (b# ,b))
+       (match a#
+         ((dbt/DbInt x#) (match b# ((dbt/DbInt y#) (fx= x# y#)) (_ (ek-eq a# b#))))
+         (_ (ek-eq a# b#)))))
   ;; Shared 2-step PK-probe join+project body used by both dense base=0 and sparse OrdTree walkers (0 duplication!).
   (defmacro pk2-join-step (r0 cfg bw lkp1 lkp2 acc emit-expr)
     `(match (vec-ref ,r0 (fxand (fxshr ,cfg 7) 127))
@@ -514,15 +520,15 @@
         (let ((r1 ,lkp1))
           (if (null r1) ,acc
             (let ((xl1 (fxand (fxshr ,cfg 14) 127)))
-              (if (and (fx> xl1 0) (not (ek-eq (vec-ref ,r0 (fx- xl1 1)) (vec-ref r1 (fx- (fxand (fxshr ,cfg 21) 127) 1))))) ,acc
+              (if (and (fx> xl1 0) (not (ek-eq-in (vec-ref ,r0 (fx- xl1 1)) (vec-ref r1 (fx- (fxand (fxshr ,cfg 21) 127) 1))))) ,acc
                 (let ((bc2 (fxand (fxshr ,cfg 28) 127)))
                   (match (if (fx< bc2 ,bw) (vec-ref ,r0 bc2) (vec-ref r1 (fx- bc2 ,bw)))
                     ((dbt/DbInt x2)
                      (let ((r2 ,lkp2))
                        (if (null r2) ,acc
                          (let ((xl2 (fxand (fxshr ,cfg 35) 127)))
-                           (if (and (fx> xl2 0) (not (ek-eq (if (fx<= xl2 ,bw) (vec-ref ,r0 (fx- xl2 1)) (vec-ref r1 (fx- (fx- xl2 1) ,bw)))
-                                                             (vec-ref r2 (fx- (fxand (fxshr ,cfg 42) 127) 1))))) ,acc
+                           (if (and (fx> xl2 0) (not (ek-eq-in (if (fx<= xl2 ,bw) (vec-ref ,r0 (fx- xl2 1)) (vec-ref r1 (fx- (fx- xl2 1) ,bw)))
+                                                                (vec-ref r2 (fx- (fxand (fxshr ,cfg 42) 127) 1))))) ,acc
                              (cons ,emit-expr ,acc))))))
                     (_ ,acc))))))))
        (_ ,acc)))
