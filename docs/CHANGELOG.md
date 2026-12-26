@@ -139,6 +139,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   `force` or join no longer runs unrelated work, and a future that runs `par-let` on its forcer no longer hangs when a
   pool worker waits for it. With 8 threads, `2x2x2` `par-let` trees and two futures (or branches) of four futures now
   run about 8x faster than with one thread, up from 4x.
+- **AlienDB Mobile Lean mutants:** Copy `lib/devtools`, which the verifier now imports, into the suite snapshots, so `make test-db-mobile` works again when Lean is installed.
 - [`pmap`, `pmap-vec` and `par-let`](internals.md#zero-copy-borrowed-fork-join-parallelism) now return strings and typed
   vectors of 64 KiB to 1 MiB without copying them once the caller has allocated 4 MiB. A caller with a large live heap or
   an open arena still gets copies, because freeing dead large objects would cost it a full collection.
