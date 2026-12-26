@@ -137,8 +137,8 @@
   (let* ((has-lean (not (null (sh/find-lean))))
          (self (run-aln root root "bench/verify/check-lean-pins.aln" (list "--self-test")))
          (passed (- (len (s/split-str (at self 1) "  [OK] ")) 1))
-         (f0 (fx+ (check-cmd "check-lean-pins --self-test passes (183/183)" self 0 "183/183 checks passed")
-                  (check "pin self-test assertion count matches summary" (fx= passed 183) (str passed))))
+         (f0 (fx+ (check-cmd "check-lean-pins --self-test passes (206/206)" self 0 "206/206 checks passed")
+                  (check "pin self-test assertion count matches summary" (fx= passed 206) (str passed))))
          (pins (sh/exec-cmd (list "git" "-C" root "ls-files" "--" "*.pins") ""))
          (expected (s/sort-strings (s/split-ws (at pins 1))))
          (all (run-aln root root "bench/verify/check-lean-pins.aln"
@@ -1875,6 +1875,146 @@
              (_k (sh/exec-cmd (list "rm" "-f" lnk) "")) (_r (sh/rm-rf tmp)) (_u (sh/rm-rf in)))
         (fx+ f0 (fx+ f1 (fx+ f2 f3)))))))
 
+;; Apply a list of file/delete/symlink edits inside repo tmp: (path . str), (path . nil), or ('sym path target).
+(def- apply-layout-edits ((tmp str) (edits (list any))) -> bool (!fs !exec)
+  (if (null edits)
+    t
+    (let ((e (car edits)))
+      (cond
+        ((and (pairp e) (eq (car e) 'sym))
+         (let ((dst (sh/path-join tmp (cadr e))))
+           (sh/mkdir-p (sh/dirname dst))
+           (sh/exec-cmd (list "ln" "-s" (nth 2 e) dst) "")
+           (apply-layout-edits tmp (cdr edits))))
+        ((null (cdr e))
+         (let ((dst (sh/path-join tmp (car e))))
+           (if (or (sh/file-p dst) (sh/symlink-p dst)) (sys-unlink dst) nil)
+           (apply-layout-edits tmp (cdr edits))))
+        (t
+         (let ((dst (sh/path-join tmp (car e))))
+           (sh/mkdir-p (sh/dirname dst))
+           (write-file dst (cdr e))
+           (apply-layout-edits tmp (cdr edits))))))))
+
+;; Run one git command in tmp and stop the test when it fails, so that no case passes on an unprepared tree.
+(def- git-must ((tmp str) (args (list str))) -> str !exec
+  (let ((r (sh/exec-in-dir tmp nil (cons "git" args) "")))
+    (if (fx= (at r 0) 0) (s/trim (at r 1)) (error (cat "git " (string-join args " ") ": " (at r 1) (at r 2))))))
+
+;; Commit edits on top of base-sha in tmp, run the ratchet on that commit, and check rc, output and refusal rule. A case that
+;; passes must show that the commit differs from its base and that the dependent proof was checked again.
+(def- pin-layout-case ((root str) (tmp str) (base-sha str) (label str) (edits (list any)) (want-rc i64) (want-sub str) (forbid-missing bool)) -> i64 (!io !fs !exec)
+  (let* ((_r (git-must tmp (list "reset" "--hard" "-q" base-sha))) (_c (git-must tmp (list "clean" "-q" "-f" "-d" "-x")))
+         (_e (apply-layout-edits tmp edits)) (_a (git-must tmp (list "add" "-A" "."))) (_m (git-must tmp (list "commit" "-q" "-m" (cat "test: " label))))
+         (moved (not (equal (git-must tmp (list "rev-parse" "HEAD^{tree}")) (git-must tmp (list "rev-parse" (cat base-sha "^{tree}"))))))
+         (res (run-aln root tmp "bench/verify/run_verify.aln" (list "--provenance-ratchet" base-sha "--head" "HEAD")))
+         (rc (at res 0)) (out (cat (at res 1) "\n" (at res 2)))
+         (ok (and moved (fx= rc want-rc) (s/contains out want-sub)
+                  (or (not forbid-missing) (not (s/contains out "missing file inside repository root")))
+                  (or (not (fx= want-rc 0)) (s/contains out "[OK] dependent lib/touch/verify_touch_theorems.lean")))))
+    (check label ok (cat "changed=" (str moved) " rc=" (str rc) " (want " (str want-rc) "), sub='" want-sub "', out=" (s/trim out)))))
+
+;; Real-commit provenance-ratchet tests for pinned library sources across both flat and topic-folder layouts.
+(def- test-pin-layout-commits ((root str)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((tmp (sh/mktemp-dir "pin_layout_commits")))
+    (if (null tmp)
+      (fail-unit)
+      (let* ((yml (read-file (sh/path-join root ".github/workflows/multi-target.yml")))
+             (tc "leanprover/lean4:v4.36.0\n")
+             (mark "lib/TOPIC-FOLDERS")
+             (flat "lib/touch/aot_native_common.aln")
+             (moved "lib/touch/aot_mods/aot_native_common.aln")
+             (other "lib/touch/other_mods/aot_native_common.aln")
+             (lrel "lib/touch/verify_touch_theorems.lean")
+             (prel "lib/touch/verify_touch_theorems.pins")
+             (src "(module touch.aot_native_common (def am-bc-max-consts () -> i64 65536))\n")
+             (src-cmt (cat ";; edited comment\n" src))
+             (src-bad "(module touch.aot_native_common (def am-bc-max-consts () -> i64 65535))\n")
+             (src-sha (crypto/sha256-hex src))
+             (lean-txt (cat "-- @alien-proof: pinned-model\n-- @alien-pins: " prel "\n"
+                            "namespace AlienTouch\ndef AM_BC_MAX_CONSTS : Nat := 65536\nend AlienTouch\n"))
+             (harness "lib/touch/aot_mods/h.aln") ; a script: the Makefile names this exact path
+             (pins-txt (cat "(lean-pins (lean-version \"4.36.0\") (lean-file \"" lrel "\") (diff-harness \"" harness "\")\n"
+                            "  (const \"" flat "\" \"am-bc-max-consts\" \"AlienTouch.AM_BC_MAX_CONSTS\" 65536)\n"
+                            "  (sha256 \"" flat "\" \"" src-sha "\"))\n"))
+             (lock-txt (cat "lean-toolchain contract:domain @surface " (crypto/sha256-hex tc) "\n"
+                            lrel " pinned:touch @surface " (crypto/sha256-hex lean-txt) "\n"
+                            prel " contract:domain @surface " (crypto/sha256-hex pins-txt) "\n"))
+             (_gi (sh/exec-in-dir tmp nil (list "git" "init" "-q") ""))
+             (_gn (sh/exec-in-dir tmp nil (list "git" "config" "user.name" "Test") ""))
+             (_ge (sh/exec-in-dir tmp nil (list "git" "config" "user.email" "test@alien.invalid") ""))
+             (_base (apply-layout-edits tmp
+                      (list (cons "lean-toolchain" tc)
+                            (cons "Makefile" (range-makefile "PRE_PUSH_BASE ?= origin/main\nexport PRE_PUSH_BASE\n"
+                                               (cat "\tbuild/alien-run --lib-dir lib " harness "; \\\n")))
+                            (cons harness (cat "(def xa-cli-main () -> i64 !fs-ro (if (equal (read-file \"" lrel "\") \"\") 1 0))\n"))
+                            (cons ".github/workflows/multi-target.yml" yml)
+                            (cons "tools/ci/multi-target.yml" yml)
+                            (cons "bench/verify/run_verify.aln" "; rv\n")
+                            (cons "bench/verify/verif_targets.aln" "; marker\n")
+                            (cons "bench/verify/rv_proof_value.aln" "; pv\n")
+                            (cons "bench/verify/audit_proof_value.aln" "; apv\n")
+                            (cons "bench/verify/proof_value.lock" lock-txt)
+                            (cons mark "alien-topic-folders 1\n")
+                            (cons lrel lean-txt)
+                            (cons prel pins-txt)
+                            (cons flat src)
+                            (cons "lib/touch/plain.aln" "(module touch.plain)\n")
+                            (cons "outside.aln" src))))
+             (_ga0 (git-must tmp (list "add" "-A" ".")))
+             (_cm0 (git-must tmp (list "commit" "-q" "-m" "base: flat pinned library source")))
+             (flat-sha (git-must tmp (list "rev-parse" "HEAD")))
+             ;; Layout 1: base commit has flat lib/touch/aot_native_common.aln
+             (f0 (pin-layout-case root tmp flat-sha "flat->moved: exact move passes with logical pin unchanged"
+                   (list (cons flat nil) (cons moved src)) 0 "[PASS]" nil))
+             (moved-sha (git-must tmp (list "rev-parse" "HEAD")))
+             (f1 (fx+ f0 (pin-layout-case root tmp flat-sha "flat->moved: move + edited comment fails sha256 on moved file"
+                           (list (cons flat nil) (cons moved src-cmt)) 1 "sha256 mismatch" nil)))
+             (f2 (fx+ f1 (pin-layout-case root tmp flat-sha "flat->moved: move + edited const fails const check on moved file"
+                           (list (cons flat nil) (cons moved src-bad)) 1 "const mismatch" nil)))
+             (f3 (fx+ f2 (pin-layout-case root tmp flat-sha "flat->moved: second copy (flat + topic) refused, never missing"
+                           (list (cons moved src)) 1 "two files hold one library module" t)))
+             (f4 (fx+ f3 (pin-layout-case root tmp flat-sha "flat->moved: move with missing TOPIC-FOLDERS marker refused, never missing"
+                           (list (cons flat nil) (cons moved src) (cons mark nil)) 1 "without a TOPIC-FOLDERS marker" t)))
+             (f5 (fx+ f4 (pin-layout-case root tmp flat-sha "flat->moved: symlinked moved module refused, never missing"
+                           (list (cons flat nil) (list 'sym moved "../../../outside.aln")) 1 "symlink" t)))
+             ;; Layout 2: base commit already has moved lib/touch/aot_mods/aot_native_common.aln
+             (f6 (fx+ f5 (pin-layout-case root tmp moved-sha "moved->flat: exact move back passes with logical pin unchanged"
+                           (list (cons moved nil) (cons flat src)) 0 "[PASS]" nil)))
+             (f7 (fx+ f6 (pin-layout-case root tmp moved-sha "moved->other: exact move between topic folders passes"
+                           (list (cons moved nil) (cons other src)) 0 "[PASS]" nil)))
+             (f8 (fx+ f7 (pin-layout-case root tmp moved-sha "moved->flat: move back + edit fails sha256 on flat file"
+                           (list (cons moved nil) (cons flat src-cmt)) 1 "sha256 mismatch" nil)))
+             (f9 (fx+ f8 (pin-layout-case root tmp moved-sha "moved: source-only edit at moved path caught by reverse dep index"
+                           (list (cons moved src-bad)) 1 "const mismatch" nil)))
+             (f10 (fx+ f9 (pin-layout-case root tmp moved-sha "moved: second copy in another topic folder refused, never missing"
+                            (list (cons other src)) 1 "two files hold one library module" t)))
+             (f11 (fx+ f10 (pin-layout-case root tmp moved-sha "moved: deleting TOPIC-FOLDERS marker alone refused, never missing"
+                             (list (cons mark nil)) 1 "without a TOPIC-FOLDERS marker" t)))
+             (f12 (new-file-cases root tmp (list flat-sha moved-sha)
+                    (list (vec "a copy in an upper-case topic folder" "lib/touch/aot_MODS/aot_native_common.aln" src-bad "lowercase name")
+                          (vec "a copy in nested topic folders" "lib/touch/a_mods/b_mods/aot_native_common.aln" src-bad "not a regular file")
+                          (vec "a copy below a topic folder" "lib/touch/new_mods/sub/aot_native_common.aln" src-bad "not a regular file")
+                          (vec "an invalid topic folder name" "lib/touch/1bad_mods/unrelated.aln" src-bad "invalid topic folder name")
+                          (vec "another file in an upper-case folder" "lib/touch/aot_MODS/note.txt" "n\n" "lowercase name")
+                          (vec "the pinned module as .als" "lib/touch/aot_native_common.als" src "two files hold one library module")
+                          (vec "a second copy of a module without a pin" "lib/touch/z_mods/plain.aln" "(module touch.plain)\n" "two files hold one library module")) f11))
+             (f13 (fx+ f12 (pin-layout-case root tmp moved-sha "moved: an edit of a harness in a topic folder checks its proof"
+                             (list (cons harness "(def xa-cli-main () -> i64 0)\n")) 1 "does not reference proof path" t)))
+             (_rm (sh/rm-rf tmp)))
+        f13))))
+
+;; Each file is #(label path text reason). Adding it alone, to either layout, must be refused for that reason.
+(def- new-file-cases ((root str) (tmp str) (bases (list str)) (files (list (vec str))) (fails i64)) -> i64 (!io !fs !exec)
+  (if (null bases) fails
+    (new-file-cases root tmp (cdr bases) files (new-file-loop root tmp (car bases) (if (null (cdr bases)) "moved: " "flat: ") files fails))))
+
+(def- new-file-loop ((root str) (tmp str) (base str) (pfx str) (files (list (vec str))) (fails i64)) -> i64 (!io !fs !exec)
+  (if (null files) fails
+    (let ((f (car files)))
+      (new-file-loop root tmp base pfx (cdr files)
+        (fx+ fails (pin-layout-case root tmp base (cat pfx (at f 0) " is refused") (list (cons (at f 1) (at f 2))) 1 (at f 3) t))))))
+
 (def xa-cli-main () -> i64 (!io !fs !exec)
   (let* ((script (sh/getenv "ALIEN_SCRIPT_PATH"))
          (root (or (find-repo-root (sh/cwd))
@@ -1882,7 +2022,7 @@
     (if (null root)
       (progn (print-err "[FAIL] lean_provenance_test: run from Alien repo root") 1)
       (let* ((t1 (test-toolchain-pin root))
-             (t2 (fx+ t1 (test-check-lean-pins root)))
+             (t2 (fx+ (fx+ t1 (test-pin-layout-commits root)) (test-check-lean-pins root)))
              (t3 (fx+ t2 (test-provenance-cli root)))
              (t4 (fx+ t3 (test-dup-selectors root)))
              (t5 (fx+ t4 (test-audit-symlink-case-build root)))
