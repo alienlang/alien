@@ -90,10 +90,20 @@
   (def- kcap-shims-b2 ((eb i64)) -> (list any)
     (list
       ;; cap_tlb_shoot_sync(edi=mask, rsi=va)
+      ;; Suppresses percpu[me].timer_on across the sti/shoot_lock window so VEC_TIMER/VEC_KICK
+      ;; can never preempt an idle/reaper/test stack (P_CUR == -1) while shoot_lock is held.
       (a/lbl "cap_tlb_shoot_sync")
-      (a/bs (list 83 65 84 65 85 65 86 65 87
-                137 251 73 137 244
-                156 65 93 251))
+      (a/x-push (a/RBX)) (a/x-push (a/RBP)) (a/x-push (a/R12))
+      (a/x-push (a/R13)) (a/x-push (a/R14)) (a/x-push (a/R15))
+      (a/x-sub-ri (a/RSP) 8)
+      (a/x-mov32-rr (a/RBX) (a/RDI)) (a/x-mov-rr (a/R12) (a/RSI))
+      (a/x-pushfq) (a/x-pop (a/R13)) (a/x-cli)
+      (a/x-call-sym (fx+ eb 20))
+      (a/x-mov32-rr (a/RBP) (a/RAX)) (a/x-shl-ri (a/RBP) 8)
+      (a/x-lea-rip (a/RCX) (fx+ eb 5) 0) (a/x-add-rr (a/RBP) (a/RCX))
+      (a/x-zero (a/RAX)) (a/x-lock-xchg64 (a/RBP) 56 (a/RAX))
+      (a/x-st64 (a/RSP) 0 (a/RAX))
+      (a/x-sti)
       (a/x-lea-rip-bs (list 72 141 61) (fx+ eb 8) 0) (a/x-call-sym (fx+ eb 14))
       (a/x-lea-rip-bs (list 72 141 61) (fx+ eb 4) 0) (a/x-mov-imm32 190 512)
       (a/x-mov-imm32 186 -18874368) (a/x-mov-imm32 185 4096)
@@ -113,11 +123,15 @@
       (a/x-call-sym (fx+ eb 19))
       (a/bs (list 73 137 199)) (a/x-jmp "ts_w")
       (a/lbl "ts_ul")
-      (a/x-lea-rip-bs (list 72 141 5) (fx+ eb 8) 0)
-      (a/bs (list 199 0 0 0 0 0 65 247 197 0 2 0 0)) (a/x-jne "ts_ret")
-      (a/bs (list 250))
+      (a/x-lea-rip (a/RAX) (fx+ eb 8) 0) (a/x-st32-imm (a/RAX) 0 0)
+      (a/x-cli)
+      (a/x-ld64 (a/RAX) (a/RSP) 0) (a/x-st64 (a/RBP) 56 (a/RAX))
+      (a/x-test32-ri (a/R13) 512) (a/x-je "ts_ret")
+      (a/x-sti)
       (a/lbl "ts_ret")
-      (a/bs (list 76 137 248 65 95 65 94 65 93 65 92 91 195))
+      (a/x-mov-rr (a/RAX) (a/R15)) (a/x-add-ri (a/RSP) 8)
+      (a/x-pop (a/R15)) (a/x-pop (a/R14)) (a/x-pop (a/R13))
+      (a/x-pop (a/R12)) (a/x-pop (a/RBP)) (a/x-pop (a/RBX)) (a/x-ret)
 
       ;; cap_tlb_shoot_dom(edi=slot, rsi=va)
       (a/lbl "cap_tlb_shoot_dom")
@@ -134,20 +148,10 @@
       (a/bs (list 137 209 190 1 0 0 0 211 230 255 206 33 240
                 68 137 233 190 1 0 0 0 211 230 247 214 33 240
                 133 192)) (a/x-je "td_z")
-      ;; eax=m, ebx=slot, r12=va, r13d=me
-      (a/bs (list 65 137 198 69 49 255 131 251 16)) (a/x-jb "td_call")
-      ;; pt = xchg(&percpu[me].timer_on, 0)  (percpu stride=256, timer_on@56)
-      (a/bs (list 68 137 238 72 193 230 8))
-      (a/x-lea-rip-bs (list 72 141 13) (fx+ eb 5) 0)
-      (a/bs (list 49 192 72 135 68 49 56 73 137 199))
-      (a/lbl "td_call")
-      (a/bs (list 68 137 247 76 137 230))
+      ;; eax=m, r12=va; cap_tlb_shoot_sync unconditionally suppresses percpu[me].timer_on
+      (a/x-mov32-rr (a/RDI) (a/RAX)) (a/x-mov-rr (a/RSI) (a/R12))
       (a/x-call-lbl "cap_tlb_shoot_sync")
-      (a/bs (list 72 193 232 63 65 137 198 131 251 16)) (a/x-jb "td_msg")
-      (a/bs (list 68 137 238 72 193 230 8))
-      (a/x-lea-rip-bs (list 72 141 13) (fx+ eb 5) 0)
-      (a/bs (list 76 137 124 49 56))
-      (a/lbl "td_msg")
+      (a/bs (list 72 193 232 63 65 137 198))
       (a/bs (list 69 133 246)) (a/x-je "td_ret")
       (a/x-lea-rip-bs (list 72 141 61) 1 34) (a/x-call-sym (fx+ eb 11))
       (a/lbl "td_ret")

@@ -187,8 +187,12 @@
             (if (= sp 0)
               (progn
                 (if (!= sel 1) (progn (put-u64! ctx 32 1) (return 15)))
-                (put-u64! ctx 184 (load-u64 aux (+ 4096 (shl s0 8))))
-                (if (!= s1 0) (progn (put-u64! ctx 24 1) (put-u64! ctx 40 1) (return 2)))
+                (let ((cur i64 (load-u64 aux (+ 4096 (shl s0 8)))))
+                  (put-u64! ctx 184 cur)
+                  (if (!= s1 0) (progn (put-u64! ctx 24 1) (put-u64! ctx 40 1) (return 2)))
+                  (if (and (= s0 0) (>= cur 0) (!= (load-u64 ctx 456) 0) (= (load-u64 ctx 224) 6) (!= (load-u64 ctx 208) 0)
+                           (or (> (load-u64 ctx 416) 1) (= (bit-and (load-u64 pc 176) 3) 0)))
+                    (progn (put-u64! ctx 24 2) (put-u64! ctx 40 25) (return 4))))
                 (put-u64! ctx 24 2) (put-u64! ctx 40 5) (put-u64! ctx 48 s0) (return 4)))
             (if (= sp 1)
               (progn
@@ -671,6 +675,7 @@
         (if (= op 121) (return (call-leaf kc4_pool_op a b (load-u64 c 0) (load-u64 c 8))))
         (if (= op 122) (return (call-leaf kc6_put_err a (load-u64 c 0) (load-u64 c 8))))
         (if (= op 123) (return (call-leaf kcore_leaf_owner_detach_batch a b (load-u64 c 0) (load-u64 c 8))))
+        (if (= op 124) (return (call-leaf kc3_kern_yield_bsp_idle a b)))
         (return -1)))
 
     ;; Packs kernel-map, GDT/TSS, or protection-audit metadata from kmeta[15] into ctx[256..440).

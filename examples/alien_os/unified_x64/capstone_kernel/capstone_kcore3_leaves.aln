@@ -1119,12 +1119,12 @@
           (return 0))))
 
     ;; Classifies trap vector and updates percpu[c].kicks/dirty_faults directly without a marshaling buffer.
-    ;; c_vec: c(0..3) | (vec<<8). Returns: 0=timer 1=spurious 2=shoot 3=kick 4..7=dev_irq 8=ignore 9=dom_fault -1=k_trap.
+    ;; c_vec: c(0..3) | (vec<<8). Returns: 0=timer 1=eoi 2=shoot 3=kick 4..7=dev_irq 8=spurious 9=dom_fault -1=k_trap.
     (def kc3_kern_trap_id ((pc (slice u8 mut)) (c_vec i64) (cs i64) (rf i64)) -> i64
       (if (< (len pc) 1024) (return -1))
       (let* ((c i64 (bit-and c_vec 3)) (v i64 (shr c_vec 8)) (po i64 (shl c 8)))
-        (if (= v 48) (return 0))
-        (if (= v 255) (return 1))
+        (if (= v 48) (return (if (!= (atomic-load-acq-u64 pc (+ po 56)) 0) 0 1)))
+        (if (= v 255) (return 8))
         (if (= v 64) (return 2))
         (if (= v 65)
           (progn (put-u64! pc (+ po 200) (+ (load-u64 pc (+ po 200)) 1)) (return 3)))
@@ -1134,6 +1134,26 @@
             (if (!= (bit-and rf 263168) 0)
               (put-u64! pc (+ po 232) (+ (load-u64 pc (+ po 232)) 1)))
             (return 9)))
+        (return -1)))
+
+    ;; Yields CPU 0 from a Ring-3 domain back to ST_IDLE(0) under sched_lock so Capstone's BSP
+    ;; housekeeping loop (reaper, NetBroker, test drivers) can never be starved by a busy-polling domain.
+    (def kc3_kern_yield_bsp_idle ((st (slice u8 mut)) (frame (slice u8 mut))) -> i64
+      (if (or (< (len st) 8192) (< (len frame) 176)) (return -2))
+      (let ((cur i64 (load-u64 st 4096)))
+        (if (or (< cur 0) (>= cur 16)) (return -2))
+        (put-u64! st 4112 (+ (load-u64 st 4112) 1))
+        (let ((doff i64 (shl cur 8)) (i i64 0))
+          (while (< i 176)
+            (put-u64! st (+ (+ doff 80) i) (load-u64 frame i))
+            (set! i (+ i 8)))
+          (if (= (load-u32 st doff) 2) (put-u32! st doff 1)))
+        (put-u64! st 4096 -1)
+        (put-u64! st 4120 (+ (load-u64 st 4120) 1))
+        (let ((j i64 0))
+          (while (< j 176)
+            (put-u64! frame j (load-u64 st (+ 4176 j)))
+            (set! j (+ j 8))))
         (return -1)))
 
     ;; Validates legacy syscall capability + argument check on caps_all[16384] and objs[1024].
@@ -1353,7 +1373,7 @@
             (progn (put-u64! out 16 0) (put-u64! out 24 0) (put-u64! out 32 512)))
           (return 0))))))
 
-;; Full Unified Kernel Core Wave-19C Typed Alien-S leaf module (48 leaves).
+;; Full Unified Kernel Core Wave-19C Typed Alien-S leaf module (49 leaves).
 (def xa-kcore3-mod-src ()
   (append (xa-kc3-time-src) (xa-kc3-kern-p1) (xa-kc3-kern-p2)
           (xa-kc3-kdev-p1) (xa-kc3-kdev-p2) (xa-kc3-kdev-p3) (xa-kc3-kdev-p4)

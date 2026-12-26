@@ -226,7 +226,7 @@
 
 ;; Part 3b: kernel.c act=4/act=5/act=6 routers (kc7_kern_xlat4, kc7_kern_step, kc7_shell_kern).
 (def xa-kc7-kern-src-p2 ()
-  '(;; Translates kernel act=4 (c0 = 3,4,9,10..24) into unified descriptor at ctx[1168..1264).
+  '(;; Translates kernel act=4 (c0 = 3,4,9,10..25) into unified descriptor at ctx[1168..1264).
     ;; ctx[1168]=fn_kind (0=kc6_leaf_call, 1=kc6_tri_call, 2=pass_c_act4), ctx[1176]=post_mode (0=raw, 1=ne0, 2=eq0, 3=eq1, 4=sq_copy).
     ;; ctx[1184..1256)=(b0,o0,l0, b1,o1,l1, b2,o2,l2). Reads sh from ctx[1144] and percpu_va from ctx[1280].
     (def kc7_kern_xlat4 ((pc (slice u8 mut)) (kctl (slice u8 mut)) (ctx (slice u8 mut))) -> i64
@@ -241,6 +241,13 @@
             (set! _ (call-leaf kc7_kern_tp ctx (call-leaf kc7_smap c1) 1184))
             (set! _ (call-leaf kc7_kern_tp ctx (call-leaf kc7_smap c2) 1208))
             (put-u64! ctx 1232 10) (put-u64! ctx 1240 (+ co 24)) (put-u64! ctx 1248 32)
+            (return 4)))
+        (if (= c0 25)
+          (progn
+            (set! _ (call-leaf kc7_kern_tp ctx 1 1184))
+            (set! _ (call-leaf kc7_kern_tp ctx 5 1208))
+            (put-u64! ctx 1256 124)
+            (put-u64! ctx 1232 10) (put-u64! ctx 1240 1256) (put-u64! ctx 1248 8)
             (return 4)))
         (if (= c0 3)
           (let ((ks i64 (call-leaf kc7_pack_meta_in ctx (bit-or 2 (shl c1 8)))))

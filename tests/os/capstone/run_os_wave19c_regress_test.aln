@@ -7,9 +7,9 @@
 (import str :as s)
 (import os_test_io :only (as-obj concat-files emit-and-verify-pair run-ok))
 
-;; All 11 isolated regression cases covering Wave-19C/20C unified_x64 leaf fixes.
+;; All 12 isolated regression cases covering Wave-19C/20C unified_x64 leaf fixes.
 (def- all-cases () -> (list str)
-  (list "kcore3-lapic-sched" "kcore3-vq-dev" "kcore3-cap-elf-sched"
+  (list "kcore3-lapic-sched" "kcore3-trap-timer-on" "kcore3-vq-dev" "kcore3-cap-elf-sched"
         "kcap3-reaper-def" "kcap3-retire-dos" "kcap3-snap-ipc-boot"
         "tpm2-crb-fresh" "ks2-gen-res-preload" "nb2-ticket-arm"
         "uapp-quota-boot" "vmm-all"))
@@ -59,6 +59,9 @@
                      "examples/alien_os/unified_x64/capstone_kernel/capstone_kcore2_leaves.aln"
                      "examples/alien_os/unified_x64/capstone_kernel/capstone_kcore3_leaves.aln"
                      "examples/alien_os/unified_x64/capstone_kernel/capstone_kcore4_leaves.aln"
+                     "examples/alien_os/unified_x64/capstone_kernel/capstone_kcore5_leaves.aln"
+                     "examples/alien_os/unified_x64/capstone_kernel/capstone_kcore6_leaves.aln"
+                     "examples/alien_os/unified_x64/capstone_kernel/capstone_kcore7_leaves.aln"
                      "examples/alien_os/unified_x64/capstone_kernel/capstone_kcap_leaves.aln"
                      "examples/alien_os/unified_x64/capstone_kernel/capstone_kcap2_leaves.aln"
                      "examples/alien_os/unified_x64/capstone_kernel/capstone_kcap3_leaves.aln"
@@ -77,7 +80,7 @@
 ;; Emits, verifies, assembles, and links all 8 leaf objects with the probe binary.
 (def- build-probe
   ((as-p str) (cc-p str) (work str) (exe str) (pobj str) (pbin str)) -> bool (!fs-ro !exec !io)
-  (and (emit-and-verify-pair exe "xa-kcore3-emit" "xa-kcore3-emit-a64-dump" work "kcore3")
+  (and (emit-and-verify-pair exe "xa-kcore7-all-emit" "xa-kcore7-all-emit-a64-dump" work "kcore3")
        (emit-and-verify-pair exe "xa-kcap3-emit" "xa-kcap3-emit-a64-dump" work "kcap3")
        (emit-and-verify-pair exe "xa-cap-boot-emit" "xa-cap-boot-emit-a64-dump" work "boot")
        (emit-and-verify-pair exe "xa-tpm-all-emit" "xa-tpm-all-emit-a64-dump" work "tpm")
@@ -100,7 +103,7 @@
                      (cat work "/nb.o") (cat work "/uapp.o") (cat work "/vmm.o")
                      "-o" pbin "-lm" "-lpthread" "-ldl") 60)))
 
-;; Main entry: builds emitter, verifies dual-arch MIR, links probe, runs all 11 cases.
+;; Main entry: builds emitter, verifies dual-arch MIR, links probe, runs all 12 cases.
 (def xa-cli-main () -> i64 (!fs-ro !fs !io !exec)
   (let* ((as-bin (sh/which "as"))
          (cc-bin (sh/which "cc")))

@@ -219,6 +219,62 @@
                (fx= (count-sub txt "kafs_s_policy_capmask" 0 0) 1))
           "x64_kcap3.o does not call kafs_s_policy_capmask with the expected arguments")))))
 
+;; Extracts (addr . normalized-insn) from one objdump instruction line, or nil for non-instruction lines.
+(def- dis-pair ((ln str)) -> any
+  (let ((k (string-find ln ":\t" 0)))
+    (if (fx< k 0) nil
+      (let* ((addr (s/trim (sub ln 0 k)))
+             (body (sub ln (fx+ k 2) (len ln)))
+             (h (string-find body "#" 0))
+             (norm (string-join (s/split-ws (if (fx>= h 0) (sub body 0 h) body)) " ")))
+        (if (equal norm "") nil (cons addr norm))))))
+
+;; Verifies that test $0x200,%r13d is immediately followed by `je <target> ...`, `sti`, and `<target>: mov %r15,%rax`.
+(def- je-skips-sti-ok ((lines (list str))) -> bool
+  (if (or (null lines) (null (cdr lines)) (null (cdr (cdr lines))) (null (cdr (cdr (cdr lines))))) nil
+    (let ((p0 (dis-pair (car lines))))
+      (if (and (not (null p0)) (equal (cdr p0) "test $0x200,%r13d"))
+        (let ((p1 (dis-pair (car (cdr lines))))
+              (p2 (dis-pair (car (cdr (cdr lines)))))
+              (p3 (dis-pair (car (cdr (cdr (cdr lines)))))))
+          (if (or (null p1) (null p2) (null p3)) nil
+            (let ((w1 (s/split-ws (str (cdr p1)))))
+              (and (fx>= (len w1) 2)
+                   (equal (car w1) "je")
+                   (equal (car (cdr w1)) (str (car p3)))
+                   (equal (cdr p2) "sti")
+                   (equal (cdr p3) "mov %r15,%rax")))))
+        (je-skips-sti-ok (cdr lines))))))
+
+;; cap_tlb_shoot_sync must atomically clear percpu[me].timer_on (offset 0x38) under cli before sti +
+;; spin_lock(&shoot_lock), and restore it under cli after releasing shoot_lock before restoring IF.
+(def- check-tlb-shoot-sync-guard ((work str) (od str)) -> bool (!fs-ro !fs !exec !io)
+  (let ((o (cat work "/x64_kcap_shims.o")))
+    (progn
+      (kcap/emit-kcap-shims-obj o)
+      (let* ((r (run (list od "-dr" "--no-show-raw-insn" "--disassemble=cap_tlb_shoot_sync" o)))
+             (raw-lines (s/split-lines (str (at r 1))))
+             (txt (string-join (dis-lines raw-lines nil) "|"))
+             (ip1 (string-find txt "pushf|pop %r13|cli|" 0))
+             (ip2 (string-find txt "pushfq|pop %r13|cli|" 0))
+             (ip (if (fx>= ip1 0) ip1 ip2))
+             (clr (string-join
+                    '("R_X86_64_PLT32 cpu_id-0x4" "mov %eax,%ebp" "shl $0x8,%rbp" "lea 0x0(%rip),%rcx"
+                      "R_X86_64_PC32 percpu-0x4" "add %rcx,%rbp" "xor %eax,%eax"
+                      "xchg %rax,0x38(%rbp)" "mov %rax,(%rsp)" "sti" "lea 0x0(%rip),%rdi"
+                      "R_X86_64_PC32 shoot_lock-0x4") "|"))
+             (ul (string-join
+                   '("lea 0x0(%rip),%rax" "R_X86_64_PC32 shoot_lock-0x4" "movl $0x0,(%rax)"
+                     "cli" "mov (%rsp),%rax" "mov %rax,0x38(%rbp)" "test $0x200,%r13d") "|"))
+             (ic (string-find txt clr 0))
+             (iu (string-find txt ul 0))
+             (is (string-find txt "R_X86_64_PLT32 spin_lock-0x4" 0))
+             (je-ok (je-skips-sti-ok raw-lines)))
+        (check "cap_tlb_shoot_sync suppresses percpu[me].timer_on across sti/shoot_lock"
+          (and (fx= (at r 0) 0) (fx>= ip 0) (fx> ic ip) (fx> is ic) (fx> iu is) je-ok)
+          (cat "rc=" (str (at r 0)) " ip=" (str ip) " ic=" (str ic) " is=" (str is)
+               " iu=" (str iu) " je_ok=" (if je-ok "1" "0")))))))
+
 ;; C harness: reference versions of both lookups over synthetic tables whose values differ from every default.
 (def- harness-c () -> str
   (cat "#include <stdint.h>\n#include <stdio.h>\ntypedef int64_t i64; typedef uint64_t u64; typedef uint32_t u32;\n"
@@ -275,6 +331,7 @@
                  (r4 (and (check-leaf-drift) (check-literals)))
                  (r5 (check-policy-lookups work c))
                  (r6 (check-capmask-binding work (cat od "")))
-                 (ok (and r1 r2 r3 r4 r5 r6)))
+                 (r7 (check-tlb-shoot-sync-guard work (cat od "")))
+                 (ok (and r1 r2 r3 r4 r5 r6 r7)))
             (print (if ok "UNIFIED-KABI: PASS" "UNIFIED-KABI: FAIL"))
             (if ok 0 1)))))))
