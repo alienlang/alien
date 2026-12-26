@@ -3,9 +3,9 @@
   (import query.graph_comm :as g)
   (import common_util :as _cu)
   (import result :as r)
-  (export Fiedler fiedler-value fiedler-vector fiedler-residual graph-fiedler
-    Cut cut-labels cut-conductance cut-eigenvalue graph-sweep-cut
-    Spectral spectral-labels spectral-eigenvalues spectral-residuals graph-spectral-cluster)
+  (export Fiedler fiedler-value fiedler-vector fiedler-residual graph-fiedler graph-fiedler-par
+    Cut cut-labels cut-conductance cut-eigenvalue graph-sweep-cut graph-sweep-cut-par
+    Spectral spectral-labels spectral-eigenvalues spectral-residuals graph-spectral-cluster graph-spectral-cluster-par)
 
   ;; Residual is the absolute L2 norm of Lv - lambda*v.
   (struct Fiedler (value f64) (vector f64-vec) (residual f64))
@@ -17,10 +17,45 @@
   (struct Spectral (labels i32-vec) (eigenvalues f64-vec) (residuals f64-vec))
 
   ;; Kernel data is shared across sparse matrix multiplies and the sweep.
-  (struct Kernel (off i32-vec) (adj i32-vec) (w f64-vec) (degree f64-vec) (inv f64-vec) (n i64))
+  (struct Kernel (off i32-vec) (adj i32-vec) (w f64-vec) (degree f64-vec) (inv f64-vec) (n i64)
+    (ranges (vec (pair i64 i64))))
 
   ;; Nullspace membership is based on graph connectivity, not a numeric threshold.
   (struct Basis (vectors (vec f64-vec)) (values f64-vec) (errors f64-vec))
+
+  ;; Binary searches monotone i32 prefix array off[lo..hi] for first index with off[idx] >= target.
+  (def- bsearch-off ((off i32-vec) (lo i64) (hi i64) (target i64)) -> i64
+    (if (fx>= lo hi) lo
+      (let ((mid (fxshr (fx+ lo hi) 1)))
+        (if (fx< (i32-vec-ref off mid) target)
+          (bsearch-off off (fx+ mid 1) hi target)
+          (bsearch-off off lo mid target)))))
+
+  ;; Packs non-empty nnz-balanced CSR vertex strips into <= nb (lo . hi) pairs.
+  (def- nnz-ranges-loop ((off i32-vec) (n i64) (total i64) (nb i64) (k i64) (prev i64)
+                         (cnt i64) (out (!vec (pair i64 i64)))) -> (values (vec (pair i64 i64)) i64)
+    (cond
+      ((fx>= prev n) (values out cnt))
+      ((fx>= k nb) (values (put out cnt (cons prev n)) (fx+ cnt 1)))
+      (t (let* ((tgt (fx/ (fx* k total) nb))
+                (hi0 (bsearch-off off prev n tgt))
+                (hi (if (fx<= hi0 prev) (fx+ prev 1) hi0)))
+           (if (fx>= hi n)
+             (values (put out cnt (cons prev n)) (fx+ cnt 1))
+             (nnz-ranges-loop off n total nb (fx+ k 1) hi (fx+ cnt 1) (put out cnt (cons prev hi))))))))
+
+  ;; Copies the leading cnt range pairs into an exact-length vector for pmap-vec.
+  (def- trim-ranges ((src (vec (pair i64 i64))) (i i64) (cnt i64) (dst (!vec (pair i64 i64)))) -> (vec (pair i64 i64))
+    (if (fx>= i cnt) dst (trim-ranges src (fx+ i 1) cnt (put dst i (at src i)))))
+
+  ;; Partitions [0, n) into at most nb (<= 16) non-empty nnz-balanced vertex strips.
+  (def- make-nnz-ranges ((off i32-vec) (n i64) (nb i64)) -> (vec (pair i64 i64))
+    (let ((total (i32-vec-ref off n)))
+      (if (or (fx<= n 0) (fx<= nb 1) (fx<= total 0))
+        (vec-make 1 (cons 0 n))
+        (bind ((tmp (vec (pair i64 i64))) (cnt i64))
+          (nnz-ranges-loop off n total nb 1 0 0 (vec-make nb (cons 0 0)))
+          (if (fx= cnt nb) tmp (trim-ranges tmp 0 cnt (vec-make cnt (cons 0 0))))))))
 
   ;; Assigns inverse square root zero to isolates rather than dividing by zero.
   (def- inv-sqrt ((d f64-vec) (u i64) (n i64) (out !f64-vec)) -> f64-vec
@@ -28,11 +63,19 @@
       (let* ((x (f64-vec-ref d u)) (a (if (f64= x 0.0) 0.0 (f64/ 1.0 (f64sqrt x)))))
         (inv-sqrt d (fx+ u 1) n (put out u a)))))
 
-  ;; Materializes strengths once for all eigensolver iterations.
-  (def- kernel ((g g/AnalyticsGraph) (n i64)) -> Kernel
+  ;; Materializes strengths and inverse square-root degrees for pure sequential spectral kernels (zero pool linkage).
+  (def- kernel-seq ((g g/AnalyticsGraph) (n i64)) -> Kernel
     (let ((d (g/graph-strengths g)))
-      (make-kernel (g/graph-offsets g) (g/graph-neighbors g) (g/graph-weights g) d
-        (inv-sqrt d 0 n (f64-vec-make n 0.0)) n)))
+      (make-kernel (g/graph-offsets g) (g/graph-neighbors g) (g/graph-weights g) d (inv-sqrt d 0 n (f64-vec-make n 0.0)) n (vec))))
+
+  ;; Materializes strengths and nnz-balanced parallel strips (when m >= 65,536, n >= 2,048) for -par spectral kernels.
+  (def- kernel-par ((g g/AnalyticsGraph) (n i64)) -> Kernel
+    (let* ((off (g/graph-offsets g)) (adj (g/graph-neighbors g)) (m (len adj))
+           (d (g/graph-strengths g))
+           (nb (if (fx>= m 524288) 16 8))
+           (rgs0 (if (and (fx>= m 65536) (fx>= n 2048)) (make-nnz-ranges off n nb) (vec)))
+           (rgs (if (fx>= (len rgs0) 4) rgs0 (vec))))
+      (make-kernel off adj (g/graph-weights g) d (inv-sqrt d 0 n (f64-vec-make n 0.0)) n rgs)))
 
   ;; True when sparse embedding workspaces fit the graph's policy and packed-vector limit.
   (def- admissible? ((g g/AnalyticsGraph) (n i64) (k i64) (tol f64) (steps i64)) -> bool
@@ -72,14 +115,60 @@
                     (f64* 0.5 (f64+ x (f64* iu s)))))))
         (shifted-loop (f64-vec-set out u y) k tvec a (fx+ u 1) n))))
 
+  ;; Evaluates I-L/2 over unweighted vertex strip [u, u1) into raw deferred-leaf out[0..u1-u0) using 5-param BCE apply-row-unit.
+  (def- shifted-strip-unit! ((out !f64-vec) (off &i32-vec) (adj i32-vec) (inv &f64-vec) (tvec &f64-vec) (a &f64-vec)
+                             (u0 i64) (u i64) (u1 i64) (lo i64)) -> f64-vec
+    (if (fx>= u u1) out
+      (let* ((hi (i32-vec-ref off (fx+ u 1))) (iu (f64-vec-ref inv u)) (x (f64-vec-ref a u))
+             (y (if (f64= iu 0.0) x (f64* 0.5 (f64+ x (f64* iu (apply-row-unit 0.0 adj tvec lo hi)))))))
+        (shifted-strip-unit! (f64-vec-set out (fx- u u0) y) off adj inv tvec a u0 (fx+ u 1) u1 hi))))
+
+  ;; Evaluates I-L/2 over weighted vertex strip [u, u1) into raw deferred-leaf out[0..u1-u0) using 6-param BCE apply-row-w.
+  (def- shifted-strip-w! ((out !f64-vec) (off &i32-vec) (adj i32-vec) (w f64-vec) (inv &f64-vec) (tvec &f64-vec)
+                          (a &f64-vec) (u0 i64) (u i64) (u1 i64) (lo i64)) -> f64-vec
+    (if (fx>= u u1) out
+      (let* ((hi (i32-vec-ref off (fx+ u 1))) (iu (f64-vec-ref inv u)) (x (f64-vec-ref a u))
+             (y (if (f64= iu 0.0) x (f64* 0.5 (f64+ x (f64* iu (apply-row-w 0.0 adj w tvec lo hi)))))))
+        (shifted-strip-w! (f64-vec-set out (fx- u u0) y) off adj w inv tvec a u0 (fx+ u 1) u1 hi))))
+
+  ;; Copies f64-vec strip src[i..cnt) into dst[pos+i..pos+cnt) in a PWF loop.
+  (def- copy-f64-into! ((dst !f64-vec) (src &f64-vec) (pos i64) (i i64) (cnt i64)) -> !f64-vec
+    (if (fx>= i cnt) dst
+      (copy-f64-into! (f64-vec-set dst (fx+ pos i) (f64-vec-ref src i)) src pos (fx+ i 1) cnt)))
+
+  ;; Concatenates raw deferred-leaf strip f64-vecs into dst[0..n).
+  (def- concat-f64-strips! ((strips (vec f64-vec)) (k i64) (pos i64) (dst !f64-vec)) -> !f64-vec
+    (if (fx>= k (len strips)) dst
+      (let* ((s (at strips k)) (sl (f64-vec-len s)))
+        (concat-f64-strips! strips (fx+ k 1) (fx+ pos sl) (copy-f64-into! dst s pos 0 sl)))))
+
+  ;; Parallel bit-exact I-L/2 SpMV over nnz-balanced vertex strips via pmap-vec into unique out.
+  (def- shifted-par! ((k Kernel) (tvec f64-vec) (a f64-vec) (out !f64-vec)) -> !f64-vec
+    (let* ((off (kernel-off k)) (adj (kernel-adj k)) (w (kernel-w k)) (inv (kernel-inv k))
+           (unit (fx= (len w) 0))
+           (strips (pmap-vec
+                     (lambda ((rg (pair i64 i64))) -> f64-vec
+                       (let ((u0 (car rg)) (u1 (cdr rg)))
+                         (if unit
+                           (shifted-strip-unit! (f64-vec-make (fx- u1 u0) 0.0) off adj inv tvec a u0 u0 u1 (i32-vec-ref off u0))
+                           (shifted-strip-w! (f64-vec-make (fx- u1 u0) 0.0) off adj w inv tvec a u0 u0 u1 (i32-vec-ref off u0)))))
+                     (kernel-ranges k))))
+      (concat-f64-strips! strips 0 0 out)))
+
   ;; Applies I-L/2 into unique out reusing caller scratch tmp for inv[v] * a[v] (zero per-iter allocations).
   (def- shifted-into ((k Kernel) (a &f64-vec) (n i64) (tmp &f64-vec) (out !f64-vec)) -> !f64-vec
     (shifted-loop out k tmp a 0 n))
 
-  ;; Applies I-L/2, pre-scaling inv * a once before the row loop.
-  (def- shifted ((k Kernel) (a f64-vec) (u i64) (n i64) (out !f64-vec)) -> f64-vec
+  ;; Applies I-L/2 sequentially, pre-scaling inv * a once before the row loop (zero pmap-vec reachability).
+  (def- shifted-seq ((k Kernel) (a f64-vec) (u i64) (n i64) (out !f64-vec)) -> f64-vec
+    (shifted-loop out k (scale-inv-a (f64-vec-make n 0.0) (kernel-inv k) a 0 n) a u n))
+
+  ;; Applies I-L/2 using parallel pmap-vec when kernel has strips, else sequential shifted-loop.
+  (def- shifted-par ((k Kernel) (a f64-vec) (u i64) (n i64) (out !f64-vec)) -> f64-vec
     (let ((tvec (scale-inv-a (f64-vec-make n 0.0) (kernel-inv k) a 0 n)))
-      (shifted-loop out k tvec a u n)))
+      (if (and (fx= u 0) (fx> (len (kernel-ranges k)) 0))
+        (shifted-par! k tvec a out)
+        (shifted-loop out k tvec a u n))))
 
   ;; Measures the residual of the original, unprojected eigenproblem over borrowed vectors.
   (def- residual ((sum f64) (rho f64) (a &f64-vec) (b &f64-vec) (u i64) (n i64)) -> f64
@@ -171,11 +260,35 @@
                 ((fx= steps 1) (r/Err "graph: spectral eigenpair did not converge"))
                 (t (power-loop k basis count proj v1 t1 tol (fx- steps 1))))))))
 
-  ;; Solves the projected equation more tightly than the final unprojected residual budget.
-  (def- power ((k Kernel) (basis (vec f64-vec)) (count i64) (x f64-vec) (tol f64) (steps i64)) -> (r/Result Fiedler str)
+  ;; Parallel projected power iteration using bit-exact nnz-balanced pmap-vec shifted SpMV.
+  (def- power-loop-par ((k Kernel) (basis (vec f64-vec)) (count i64) (x !f64-vec)
+                        (tol f64) (steps i64)) -> (r/Result Fiedler str)
+    (let* ((n (kernel-n k)) (norm (f64sqrt (dot-b 0.0 x x 0 n))))
+      (if (not (f64< 1e-15 norm)) (r/Err "graph: spectral iteration lost its search direction")
+        (let* ((v1 (scale-into (f64-vec-make n 0.0) (f64/ 1.0 norm) x 0 n))
+               (t1 (scale-inv-a (f64-vec-make n 0.0) (kernel-inv k) v1 0 n))
+               ((nxt !f64-vec) (shifted-par! k t1 v1 x))
+               (rho (f64/ (dot-b 0.0 nxt v1 0 n) (dot-b 0.0 v1 v1 0 n)))
+               ((proj !f64-vec) (if (fx= count 0) nxt
+                                  (orthogonalize-u basis 0 count n (orthogonalize-u basis 0 count n nxt))))
+               (err (residual 0.0 rho v1 proj 0 n)) (lam (f64* 2.0 (f64- 1.0 rho))))
+          (cond ((f64< err tol) (r/Ok (make-fiedler (if (f64< lam 0.0) 0.0 lam) v1 err)))
+                ((fx= steps 1) (r/Err "graph: spectral eigenpair did not converge"))
+                (t (power-loop-par k basis count proj tol (fx- steps 1))))))))
+
+  ;; Solves the projected equation sequentially without referencing parallel power loops.
+  (def- power-seq ((k Kernel) (basis (vec f64-vec)) (count i64) (x f64-vec) (tol f64) (steps i64)) -> (r/Result Fiedler str)
     (let ((n (kernel-n k)))
       (power-loop k basis count (clone-f64 x 0 n (f64-vec-make n 0.0))
         (f64-vec-make n 0.0) (f64-vec-make n 0.0) tol steps)))
+
+  ;; Solves the projected equation using parallel pmap-vec SpMV when strips are present.
+  (def- power-par ((k Kernel) (basis (vec f64-vec)) (count i64) (x f64-vec) (tol f64) (steps i64)) -> (r/Result Fiedler str)
+    (let ((n (kernel-n k)))
+      (if (fx> (len (kernel-ranges k)) 0)
+        (power-loop-par k basis count (clone-f64 x 0 n (f64-vec-make n 0.0)) tol steps)
+        (power-loop k basis count (clone-f64 x 0 n (f64-vec-make n 0.0))
+          (f64-vec-make n 0.0) (f64-vec-make n 0.0) tol steps))))
 
   ;; Builds a nullspace indicator of one component, grouping surplus components in the last mode.
   (def- null-vector ((d f64-vec) (labels i32-vec) (id i64) (last bool) (u i64) (n i64) (a !f64-vec)) -> f64-vec
@@ -184,34 +297,49 @@
              (x (if (or (fx= c id) (and last (fx> c id))) (if (f64= w 0.0) 1.0 (f64sqrt w)) 0.0)))
         (null-vector d labels id last (fx+ u 1) n (put a u x)))))
 
-  ;; Appends an exact nullspace direction or computes the next projected power mode (self-tail-recursive).
-  (def- modes ((k Kernel) (labels i32-vec) (components i64) (j i64) (count i64) (tol f64) (steps i64)
-               (vectors (!vec f64-vec))) -> (r/Result Basis str)
-    (let ((n (kernel-n k)))
-      (cond ((fx= j count) (finish-basis k vectors (_cu/imin components count) count tol))
-            ((fx< j components)
-             (let* ((a (null-vector (kernel-degree k) labels j (fx= j (fx- count 1)) 0 n (f64-vec-make n 0.0)))
-                    (v (combine (f64/ 1.0 (f64sqrt (dot 0.0 a a 0 n))) 0.0 a a 0 n (f64-vec-make n 0.0))))
-               (modes k labels components (fx+ j 1) count tol steps (put vectors j v))))
-            (t (let ((snap vectors))
-                 (match (numeric-mode k j count tol steps snap)
-                   ((r/Err e) (r/Err e))
-                   ((r/Ok v)
-                    (modes k labels components (fx+ j 1) count tol steps
-                      (copy-mode snap j v 0 count (vec-make count v))))))))))
-
-  ;; Computes one projected power mode against read-only basis snapshot vectors.
-  (def- numeric-mode ((k Kernel) (j i64) (count i64) (tol f64) (steps i64)
-                      (vectors (vec f64-vec))) -> (r/Result f64-vec str)
-    (let* ((n (kernel-n k)) (guess (seed j 0 n (f64-vec-make n 0.0)))
+  ;; Prepares the deterministic projected start vector and tightened inner tolerance for mode j.
+  (def- mode-start ((n i64) (j i64) (count i64) (tol f64) (vectors (vec f64-vec))) -> (values f64-vec f64)
+    (let* ((guess (seed j 0 n (f64-vec-make n 0.0)))
            (x (project guess vectors j n))
            (start (if (f64< (dot 0.0 x x 0 n) 1e-12)
                     (let ((i (canonical-direction vectors j 0 n 0 2.0)))
                       (project (put (f64-vec-make n 0.0) i 1.0) vectors j n)) x))
            (target (f64/ tol (f64 (fx* 4 count)))) (inner (if (f64< target 6e-16) 6e-16 target)))
-      (match (power k vectors j start inner steps)
-        ((r/Err e) (r/Err e))
-        ((r/Ok v) (r/Ok (fiedler-vector v))))))
+      (values start inner)))
+
+  ;; Appends an exact nullspace direction or computes the next projected power mode sequentially.
+  (def- modes-seq ((k Kernel) (labels i32-vec) (components i64) (j i64) (count i64) (tol f64) (steps i64)
+                   (vectors (!vec f64-vec))) -> (r/Result Basis str)
+    (let ((n (kernel-n k)))
+      (cond ((fx= j count) (finish-basis-seq k vectors (_cu/imin components count) count tol))
+            ((fx< j components)
+             (let* ((a (null-vector (kernel-degree k) labels j (fx= j (fx- count 1)) 0 n (f64-vec-make n 0.0)))
+                    (v (combine (f64/ 1.0 (f64sqrt (dot 0.0 a a 0 n))) 0.0 a a 0 n (f64-vec-make n 0.0))))
+               (modes-seq k labels components (fx+ j 1) count tol steps (put vectors j v))))
+            (t (let ((snap vectors))
+                 (bind ((start f64-vec) (inner f64)) (mode-start n j count tol snap)
+                   (match (power-seq k snap j start inner steps)
+                     ((r/Err e) (r/Err e))
+                     ((r/Ok v)
+                      (modes-seq k labels components (fx+ j 1) count tol steps
+                        (copy-mode snap j (fiedler-vector v) 0 count (vec-make count (fiedler-vector v))))))))))))
+
+  ;; Appends an exact nullspace direction or computes the next projected power mode with parallel SpMV.
+  (def- modes-par ((k Kernel) (labels i32-vec) (components i64) (j i64) (count i64) (tol f64) (steps i64)
+                   (vectors (!vec f64-vec))) -> (r/Result Basis str)
+    (let ((n (kernel-n k)))
+      (cond ((fx= j count) (finish-basis-par k vectors (_cu/imin components count) count tol))
+            ((fx< j components)
+             (let* ((a (null-vector (kernel-degree k) labels j (fx= j (fx- count 1)) 0 n (f64-vec-make n 0.0)))
+                    (v (combine (f64/ 1.0 (f64sqrt (dot 0.0 a a 0 n))) 0.0 a a 0 n (f64-vec-make n 0.0))))
+               (modes-par k labels components (fx+ j 1) count tol steps (put vectors j v))))
+            (t (let ((snap vectors))
+                 (bind ((start f64-vec) (inner f64)) (mode-start n j count tol snap)
+                   (match (power-par k snap j start inner steps)
+                     ((r/Err e) (r/Err e))
+                     ((r/Ok v)
+                      (modes-par k labels components (fx+ j 1) count tol steps
+                        (copy-mode snap j (fiedler-vector v) 0 count (vec-make count (fiedler-vector v))))))))))))
 
   ;; Copies the small vector of column handles while appending one completed column.
   (def- copy-mode ((a (vec f64-vec)) (j i64) (v f64-vec) (i i64) (n i64) (out (!vec f64-vec))) -> (!vec f64-vec)
@@ -224,11 +352,17 @@
              (x (f64* 2.0 (f64- (if (fx= i j) 1.0 0.0) ip))))
         (rayleigh-column basis a n base m j (fx+ i 1) (put (put h (fx+ (fx* j m) i) x) (fx+ (fx* i m) j) x)))))
 
-  ;; Constructs the small symmetric projection without a dense graph matrix.
-  (def- rayleigh ((k Kernel) (basis (vec f64-vec)) (base i64) (m i64) (j i64) (h !f64-vec)) -> !f64-vec
+  ;; Constructs the small symmetric projection sequentially without a dense graph matrix.
+  (def- rayleigh-seq ((k Kernel) (basis (vec f64-vec)) (base i64) (m i64) (j i64) (h !f64-vec)) -> !f64-vec
     (if (fx= j m) h
-      (let* ((n (kernel-n k)) (a (shifted k (at basis (fx+ base j)) 0 n (f64-vec-make n 0.0))))
-        (rayleigh k basis base m (fx+ j 1) (rayleigh-column basis a n base m j 0 h)))))
+      (let* ((n (kernel-n k)) (a (shifted-seq k (at basis (fx+ base j)) 0 n (f64-vec-make n 0.0))))
+        (rayleigh-seq k basis base m (fx+ j 1) (rayleigh-column basis a n base m j 0 h)))))
+
+  ;; Constructs the small symmetric projection using parallel SpMV when strips are available.
+  (def- rayleigh-par ((k Kernel) (basis (vec f64-vec)) (base i64) (m i64) (j i64) (h !f64-vec)) -> !f64-vec
+    (if (fx= j m) h
+      (let* ((n (kernel-n k)) (a (shifted-par k (at basis (fx+ base j)) 0 n (f64-vec-make n 0.0))))
+        (rayleigh-par k basis base m (fx+ j 1) (rayleigh-column basis a n base m j 0 h)))))
 
   ;; Initializes the orthogonal Jacobi rotation matrix.
   (def- eye ((a !f64-vec) (m i64) (i i64)) -> !f64-vec
@@ -282,47 +416,91 @@
       (let ((b (at basis (fx+ base i))) (c (f64-vec-ref q (fx+ (fx* i m) j))))
         (ritz-vector (axpy-u out c b 0 n) basis q base m j (fx+ i 1) n))))
 
-  ;; Emits sorted modes only if each eigenpair passes its unprojected residual check.
-  (def- certify-basis ((k Kernel) (basis (vec f64-vec)) (q f64-vec) (d f64-vec) (order i32-vec) (base i64)
-                       (i i64) (count i64) (tol f64) (out (!vec f64-vec)) (vals !f64-vec) (errs !f64-vec)) -> (r/Result Basis str)
+  ;; Emits sorted modes sequentially only if each eigenpair passes its unprojected residual check.
+  (def- certify-basis-seq ((k Kernel) (basis (vec f64-vec)) (q f64-vec) (d f64-vec) (order i32-vec) (base i64)
+                           (i i64) (count i64) (tol f64) (out (!vec f64-vec)) (vals !f64-vec) (errs !f64-vec)) -> (r/Result Basis str)
     (cond ((fx= i count) (r/Ok (make-basis out vals errs)))
-          ((fx< i base) (certify-basis k basis q d order base (fx+ i 1) count tol (put out i (at basis i)) vals errs))
+          ((fx< i base) (certify-basis-seq k basis q d order base (fx+ i 1) count tol (put out i (at basis i)) vals errs))
           (t (let* ((n (kernel-n k)) (m (len d)) (j (i32-vec-ref order (fx- i base))) (x (f64-vec-ref d j))
                     ((vals1 !f64-vec) (put vals i x))
                     (v (if (fx= m 1) (at basis base) (ritz-vector (f64-vec-make n 0.0) basis q base m j 0 n)))
-                    (a (shifted k v 0 n (f64-vec-make n 0.0))) (err (residual 0.0 (f64- 1.0 (f64* 0.5 x)) v a 0 n)))
+                    (a (shifted-seq k v 0 n (f64-vec-make n 0.0))) (err (residual 0.0 (f64- 1.0 (f64* 0.5 x)) v a 0 n)))
                (if (f64< err tol)
-                 (certify-basis k basis q d order base (fx+ i 1) count tol (put out i v) vals1 (put errs i err))
+                 (certify-basis-seq k basis q d order base (fx+ i 1) count tol (put out i v) vals1 (put errs i err))
                  (r/Err "graph: refined spectral eigenpair failed residual check"))))))
 
-  ;; Rayleigh-Ritz removes cross-mode contamination and puts repeated modes in spectral order.
-  (def- finish-basis ((k Kernel) (v (vec f64-vec)) (base i64) (count i64) (tol f64)) -> (r/Result Basis str)
+  ;; Emits sorted modes with parallel SpMV certification only if each eigenpair passes its residual check.
+  (def- certify-basis-par ((k Kernel) (basis (vec f64-vec)) (q f64-vec) (d f64-vec) (order i32-vec) (base i64)
+                           (i i64) (count i64) (tol f64) (out (!vec f64-vec)) (vals !f64-vec) (errs !f64-vec)) -> (r/Result Basis str)
+    (cond ((fx= i count) (r/Ok (make-basis out vals errs)))
+          ((fx< i base) (certify-basis-par k basis q d order base (fx+ i 1) count tol (put out i (at basis i)) vals errs))
+          (t (let* ((n (kernel-n k)) (m (len d)) (j (i32-vec-ref order (fx- i base))) (x (f64-vec-ref d j))
+                    ((vals1 !f64-vec) (put vals i x))
+                    (v (if (fx= m 1) (at basis base) (ritz-vector (f64-vec-make n 0.0) basis q base m j 0 n)))
+                    (a (shifted-par k v 0 n (f64-vec-make n 0.0))) (err (residual 0.0 (f64- 1.0 (f64* 0.5 x)) v a 0 n)))
+               (if (f64< err tol)
+                 (certify-basis-par k basis q d order base (fx+ i 1) count tol (put out i v) vals1 (put errs i err))
+                 (r/Err "graph: refined spectral eigenpair failed residual check"))))))
+
+  ;; Sequential Rayleigh-Ritz removes cross-mode contamination and puts repeated modes in spectral order.
+  (def- finish-basis-seq ((k Kernel) (v (vec f64-vec)) (base i64) (count i64) (tol f64)) -> (r/Result Basis str)
     (let* ((m (fx- count base)) (zero (f64-vec-make 0 0.0)))
       (if (fx= m 0) (r/Ok (make-basis v (f64-vec-make count 0.0) (f64-vec-make count 0.0)))
         (bind ((h f64-vec) (q f64-vec))
-          (jacobi (rayleigh k v base m 0 (f64-vec-make (fx* m m) 0.0)) (eye (f64-vec-make (fx* m m) 0.0) m 0) m 0 1 32 nil)
+          (jacobi (rayleigh-seq k v base m 0 (f64-vec-make (fx* m m) 0.0)) (eye (f64-vec-make (fx* m m) 0.0) m 0) m 0 1 32 nil)
           (let* ((d (diagonal h m 0 (f64-vec-make m 0.0))) (o (order d (identity-order (i32-vec-make m 0) 0 m) m 1)))
-            (certify-basis k v q d o base 0 count tol (vec-make count zero) (f64-vec-make count 0.0) (f64-vec-make count 0.0)))))))
+            (certify-basis-seq k v q d o base 0 count tol (vec-make count zero) (f64-vec-make count 0.0) (f64-vec-make count 0.0)))))))
 
-  ;; Gets exact connectivity before attempting the approximate nonzero modes.
-  (def- eigenspace ((g g/AnalyticsGraph) (k Kernel) (count i64) (tol f64) (steps i64)) -> (r/Result Basis str)
+  ;; Parallel Rayleigh-Ritz removes cross-mode contamination and puts repeated modes in spectral order.
+  (def- finish-basis-par ((k Kernel) (v (vec f64-vec)) (base i64) (count i64) (tol f64)) -> (r/Result Basis str)
+    (let* ((m (fx- count base)) (zero (f64-vec-make 0 0.0)))
+      (if (fx= m 0) (r/Ok (make-basis v (f64-vec-make count 0.0) (f64-vec-make count 0.0)))
+        (bind ((h f64-vec) (q f64-vec))
+          (jacobi (rayleigh-par k v base m 0 (f64-vec-make (fx* m m) 0.0)) (eye (f64-vec-make (fx* m m) 0.0) m 0) m 0 1 32 nil)
+          (let* ((d (diagonal h m 0 (f64-vec-make m 0.0))) (o (order d (identity-order (i32-vec-make m 0) 0 m) m 1)))
+            (certify-basis-par k v q d o base 0 count tol (vec-make count zero) (f64-vec-make count 0.0) (f64-vec-make count 0.0)))))))
+
+  ;; Gets exact connectivity before computing nonzero modes sequentially.
+  (def- eigenspace-seq ((g g/AnalyticsGraph) (k Kernel) (count i64) (tol f64) (steps i64)) -> (r/Result Basis str)
     (let ((n (kernel-n k)))
       (match (g/graph-leiden-refine g (i32-vec-make n 0))
         ((r/Err e) (r/Err e))
         ((r/Ok partition)
          (let ((components (g/community-count partition)))
-           (modes k (g/community-labels partition) (if (fixnump components) components 0) 0 count tol steps
+           (modes-seq k (g/community-labels partition) (if (fixnump components) components 0) 0 count tol steps
+             (vec-make count (f64-vec-make 0 0.0))))))))
+
+  ;; Gets exact connectivity before computing nonzero modes with parallel SpMV.
+  (def- eigenspace-par ((g g/AnalyticsGraph) (k Kernel) (count i64) (tol f64) (steps i64)) -> (r/Result Basis str)
+    (let ((n (kernel-n k)))
+      (match (g/graph-leiden-refine g (i32-vec-make n 0))
+        ((r/Err e) (r/Err e))
+        ((r/Ok partition)
+         (let ((components (g/community-count partition)))
+           (modes-par k (g/community-labels partition) (if (fixnump components) components 0) 0 count tol steps
              (vec-make count (f64-vec-make 0 0.0))))))))
 
   ;; Returns the second normalized Laplacian mode; disconnected graphs have exactly lambda2=0.
   (def (graph-fiedler a) ((raw a) (tol f64) (iterations int)) -> (r/Result Fiedler str)
-    (match (g/graph-validate raw) ((r/Err e) (r/Err e)) ((r/Ok g) (fiedler-checked g tol iterations))))
+    (match (g/graph-validate raw) ((r/Err e) (r/Err e)) ((r/Ok g) (fiedler-checked-seq g tol iterations))))
 
-  ;; Finds the second mode after accepting the CSR witness.
-  (def- fiedler-checked ((g g/AnalyticsGraph) (tol f64) (iterations int)) -> (r/Result Fiedler str)
+  ;; Parallel pmap-vec Fiedler mode (100% bit-exact f64->bits with graph-fiedler across all worker counts).
+  (def (graph-fiedler-par a) ((raw a) (tol f64) (iterations int)) -> (r/Result Fiedler str)
+    (match (g/graph-validate raw) ((r/Err e) (r/Err e)) ((r/Ok g) (fiedler-checked-par g tol iterations))))
+
+  ;; Finds the second mode sequentially after accepting the CSR witness.
+  (def- fiedler-checked-seq ((g g/AnalyticsGraph) (tol f64) (iterations int)) -> (r/Result Fiedler str)
     (let ((n (fx- (len (g/graph-offsets g)) 1)) (steps (if (fixnump iterations) iterations 0)))
       (if (not (admissible? g n 2 tol steps)) (r/Err "graph: invalid Fiedler parameters or workspace")
-        (match (eigenspace g (kernel g n) 2 tol steps)
+        (match (eigenspace-seq g (kernel-seq g n) 2 tol steps)
+          ((r/Err e) (r/Err e))
+          ((r/Ok b) (r/Ok (make-fiedler (f64-vec-ref (basis-values b) 1) (at (basis-vectors b) 1) (f64-vec-ref (basis-errors b) 1))))))))
+
+  ;; Finds the second mode in parallel after accepting the CSR witness.
+  (def- fiedler-checked-par ((g g/AnalyticsGraph) (tol f64) (iterations int)) -> (r/Result Fiedler str)
+    (let ((n (fx- (len (g/graph-offsets g)) 1)) (steps (if (fixnump iterations) iterations 0)))
+      (if (not (admissible? g n 2 tol steps)) (r/Err "graph: invalid Fiedler parameters or workspace")
+        (match (eigenspace-par g (kernel-par g n) 2 tol steps)
           ((r/Err e) (r/Err e))
           ((r/Ok b) (r/Ok (make-fiedler (f64-vec-ref (basis-values b) 1) (at (basis-vectors b) 1) (f64-vec-ref (basis-errors b) 1))))))))
 
@@ -413,23 +591,28 @@
 
   ;; Finds a Cheeger sweep cut and verifies its measured conductance against the computed eigenvalue.
   (def (graph-sweep-cut a) ((raw a) (tol f64) (iterations int)) -> (r/Result Cut str)
-    (match (g/graph-validate raw) ((r/Err e) (r/Err e)) ((r/Ok g) (sweep-checked g tol iterations))))
-
-  ;; Sweeps an already checked CSR so graph access cannot raise during sorting.
-  (def- sweep-checked ((g g/AnalyticsGraph) (tol f64) (iterations int)) -> (r/Result Cut str)
-    (match (fiedler-checked g tol iterations)
+    (match (g/graph-validate raw)
       ((r/Err e) (r/Err e))
-      ((r/Ok eig)
-       (let* ((v (fiedler-vector eig)) (n (len v)) (k (kernel g n))
-              (key (keys v (kernel-inv k) 0 n (f64-vec-make n 0.0)))
-              (ord (order key (identity-order (i32-vec-make n 0) 0 n) n 1))
-              (pos (positions ord 0 n (i32-vec-make n 0)))
-              (tails (suffix k ord (fx- n 1) 0 (vec-make n 0)))
-              (lam (fiedler-value eig)) (slack (f64+ 1e-12 (fiedler-residual eig))))
-         (bind ((split i64) (phi f64)) (sweep k ord pos tails 0 n 0 0 1 2 1)
-           (if (or (f64< (f64+ phi slack) (f64* 0.5 lam)) (f64< (f64sqrt (f64* 2.0 (f64+ lam slack))) phi))
-             (r/Err "graph: sweep failed the Cheeger bounds")
-             (r/Ok (make-cut (sides pos split 0 n (i32-vec-make n 0)) phi lam))))))))
+      ((r/Ok g) (match (fiedler-checked-seq g tol iterations) ((r/Err e) (r/Err e)) ((r/Ok eig) (sweep-finish g eig))))))
+
+  ;; Parallel pmap-vec Cheeger sweep cut (100% bit-exact with graph-sweep-cut across all worker counts).
+  (def (graph-sweep-cut-par a) ((raw a) (tol f64) (iterations int)) -> (r/Result Cut str)
+    (match (g/graph-validate raw)
+      ((r/Err e) (r/Err e))
+      ((r/Ok g) (match (fiedler-checked-par g tol iterations) ((r/Err e) (r/Err e)) ((r/Ok eig) (sweep-finish g eig))))))
+
+  ;; Runs exact dyadic Cheeger sweep over a certified Fiedler eigenpair.
+  (def- sweep-finish ((g g/AnalyticsGraph) (eig Fiedler)) -> (r/Result Cut str)
+    (let* ((v (fiedler-vector eig)) (n (len v)) (k (kernel-seq g n))
+           (key (keys v (kernel-inv k) 0 n (f64-vec-make n 0.0)))
+           (ord (order key (identity-order (i32-vec-make n 0) 0 n) n 1))
+           (pos (positions ord 0 n (i32-vec-make n 0)))
+           (tails (suffix k ord (fx- n 1) 0 (vec-make n 0)))
+           (lam (fiedler-value eig)) (slack (f64+ 1e-12 (fiedler-residual eig))))
+      (bind ((split i64) (phi f64)) (sweep k ord pos tails 0 n 0 0 1 2 1)
+        (if (or (f64< (f64+ phi slack) (f64* 0.5 lam)) (f64< (f64sqrt (f64* 2.0 (f64+ lam slack))) phi))
+          (r/Err "graph: sweep failed the Cheeger bounds")
+          (r/Ok (make-cut (sides pos split 0 n (i32-vec-make n 0)) phi lam))))))
 
   ;; Row lengths normalize the embedding before Euclidean clustering.
   (def- row-norm ((a (vec f64-vec)) (u i64) (j i64) (k i64) (s f64)) -> f64
@@ -473,22 +656,22 @@
       (t (let ((s (f64+ sum (f64-vec-ref d u))))
            (if (f64< roll s) u (sample-idx d labels n roll s (fx+ u 1) u))))))
 
-  ;; Seeds k-means++ centers iteratively in O(1) stack, then starts Lloyd refinement.
+  ;; Seeds k-means++ centers iteratively in O(1) stack and returns (centers, labels).
   (def- seed-loop ((a f64-vec) (n i64) (k i64) (d !f64-vec) (labels !i32-vec) (centers !f64-vec)
-                   (j i64) (state i64) (steps i64)) -> (r/Result i32-vec str)
-    (if (fx= j k) (lloyd a n k centers labels (fx+ steps 1))
+                   (j i64) (state i64)) -> (values f64-vec i32-vec)
+    (if (fx= j k) (values centers labels)
       (let* ((mass (sum-dist d 0 n 0.0)) (s (rng state))
              (roll (f64* mass (f64/ (f64 s) 4294967296.0)))
              (u (sample-idx d labels n roll 0.0 0 -1)) (p (fx* u k)))
         (seed-loop a n k (min-dist-update a n k u 0 d) (put labels u j)
-          (copy-row a p (fx* j k) (fx+ p k) centers) (fx+ j 1) s steps))))
+          (copy-row a p (fx* j k) (fx+ p k) centers) (fx+ j 1) s))))
 
-  ;; Records the initial seed and enters the self-tail-recursive k-means++ seeding loop.
+  ;; Records the initial seed and runs deterministic k-means++ seeding in O(1) stack.
   (def- install-seed ((a f64-vec) (n i64) (k i64) (u i64) (d !f64-vec) (labels !i32-vec) (centers !f64-vec)
-                      (j i64) (state i64) (steps i64)) -> (r/Result i32-vec str)
+                      (state i64)) -> (values f64-vec i32-vec)
     (let ((p (fx* u k)))
-      (seed-loop a n k (min-dist-update a n k u 0 d) (put labels u j)
-        (copy-row a p (fx* j k) (fx+ p k) centers) (fx+ j 1) state steps)))
+      (seed-loop a n k (min-dist-update a n k u 0 d) (put labels u 0)
+        (copy-row a p 0 (fx+ p k) centers) 1 state)))
 
   ;; Chooses a closest center, preferring the old label only on exact ties.
   (def- closest ((a f64-vec) (b f64-vec) (p i64) (end i64) (k i64) (j i64) (old i64) (best i64) (s f64)) -> i64
@@ -541,10 +724,48 @@
       (let ((base (fx* j k)))
         (divide-means counts (fx+ j 1) k (scale-row acc base (fx+ base k) (f64 (i32-vec-ref counts j)))))))
 
-  ;; Runs deterministic batch updates of all centroids in O(1) stack (self-tail-recursive).
-  (def- lloyd ((a f64-vec) (n i64) (k i64) (centers f64-vec) (labels !i32-vec) (steps i64)) -> (r/Result i32-vec str)
-    (let* (((next !i32-vec) (assign-labels a n k centers labels 0 (i32-vec-make n 0)))
-           (changed (labels-changed? labels next 0 n))
+  ;; Assigns vertex strip [u, u1) to closest centers into raw deferred-leaf i32-vec out[0..u1-u0).
+  (def- assign-strip ((a f64-vec) (k i64) (centers f64-vec) (old i32-vec) (u0 i64) (u i64) (u1 i64)
+                      (out !i32-vec)) -> i32-vec
+    (if (fx>= u u1) out
+      (let* ((p (fx* u k)) (o (i32-vec-ref old u)))
+        (assign-strip a k centers old u0 (fx+ u 1) u1
+          (i32-vec-set out (fx- u u0) (closest a centers p (fx+ p k) k 0 o 0 1e200))))))
+
+  ;; Copies i32-vec strip src[i..cnt) into dst[pos+i..pos+cnt) in a PWF loop.
+  (def- copy-i32-into! ((dst !i32-vec) (src &i32-vec) (pos i64) (i i64) (cnt i64)) -> !i32-vec
+    (if (fx>= i cnt) dst
+      (copy-i32-into! (i32-vec-set dst (fx+ pos i) (i32-vec-ref src i)) src pos (fx+ i 1) cnt)))
+
+  ;; Concatenates raw deferred-leaf i32-vec strips into dst[0..n).
+  (def- concat-i32-strips! ((strips (vec i32-vec)) (j i64) (pos i64) (dst !i32-vec)) -> !i32-vec
+    (if (fx>= j (len strips)) dst
+      (let* ((s (at strips j)) (sl (i32-vec-len s)))
+        (concat-i32-strips! strips (fx+ j 1) (fx+ pos sl) (copy-i32-into! dst s pos 0 sl)))))
+
+  ;; Builds balanced uniform vertex ranges over [0, n) for parallel Lloyd label assignment.
+  (def- uniform-ranges ((cur i64) (q i64) (rem i64) (i i64) (nb i64) (out (!vec (pair i64 i64)))) -> (vec (pair i64 i64))
+    (if (fx>= i nb) out
+      (let* ((sz (if (fx< i rem) (fx+ q 1) q)) (nxt (fx+ cur sz)))
+        (uniform-ranges nxt q rem (fx+ i 1) nb (put out i (cons cur nxt))))))
+
+  ;; Assigns every vertex to its closest center using pmap-vec strips when n >= 4,096 and n*k >= 65,536.
+  (def- assign-labels-par ((a f64-vec) (n i64) (k i64) (centers f64-vec) (old i32-vec)) -> !i32-vec
+    (if (and (fx>= n 4096) (fx>= (fx* n k) 65536))
+      (let* ((nb (if (fx>= (fx* n k) 262144) 16 8))
+             (rgs (uniform-ranges 0 (fx/ n nb) (fxmod n nb) 0 nb (vec-make nb (cons 0 0))))
+             (strips (pmap-vec
+                       (lambda ((rg (pair i64 i64))) -> i32-vec
+                         (let ((u0 (car rg)) (u1 (cdr rg)))
+                           (assign-strip a k centers old u0 u0 u1 (i32-vec-make (fx- u1 u0) 0))))
+                       rgs)))
+        (concat-i32-strips! strips 0 0 (i32-vec-make n 0)))
+      (assign-labels a n k centers old 0 (i32-vec-make n 0))))
+
+  ;; Runs deterministic sequential batch updates of all centroids in O(1) stack (zero pool linkage).
+  (def- lloyd-seq ((a f64-vec) (n i64) (k i64) (centers f64-vec) (old-ro i32-vec) (steps i64)) -> (r/Result i32-vec str)
+    (let* (((next !i32-vec) (assign-labels a n k centers old-ro 0 (i32-vec-make n 0)))
+           (changed (labels-changed? old-ro next 0 n))
            ((counts !i32-vec) (count-clusters next 0 n (i32-vec-make k 0))))
       (cond
         ((has-empty-cluster? counts 0 k) (r/Err "graph: spectral k-means produced an empty cluster"))
@@ -552,15 +773,33 @@
         ((fx= steps 1) (r/Err "graph: spectral k-means did not converge"))
         (t (let* (((acc !f64-vec) (sum-clusters a next 0 n k (f64-vec-make (fx* k k) 0.0)))
                   ((means !f64-vec) (divide-means counts 0 k acc)))
-             (lloyd a n k means next (fx- steps 1)))))))
+             (lloyd-seq a n k means next (fx- steps 1)))))))
+
+  ;; Runs deterministic batch updates of all centroids with parallel pmap-vec label assignment.
+  (def- lloyd-par ((a f64-vec) (n i64) (k i64) (centers f64-vec) (old-ro i32-vec) (steps i64)) -> (r/Result i32-vec str)
+    (let* (((next !i32-vec) (assign-labels-par a n k centers old-ro))
+           (changed (labels-changed? old-ro next 0 n))
+           ((counts !i32-vec) (count-clusters next 0 n (i32-vec-make k 0))))
+      (cond
+        ((has-empty-cluster? counts 0 k) (r/Err "graph: spectral k-means produced an empty cluster"))
+        ((not changed) (r/Ok next))
+        ((fx= steps 1) (r/Err "graph: spectral k-means did not converge"))
+        (t (let* (((acc !f64-vec) (sum-clusters a next 0 n k (f64-vec-make (fx* k k) 0.0)))
+                  ((means !f64-vec) (divide-means counts 0 k acc)))
+             (lloyd-par a n k means next (fx- steps 1)))))))
 
   ;; Embeds the lowest k normalized Laplacian modes and clusters the rows using seeded k-means++.
   (def (graph-spectral-cluster a) ((raw a) (clusters int) (tol f64) (iterations int) (random-seed int))
     -> (r/Result Spectral str)
-    (match (g/graph-validate raw) ((r/Err e) (r/Err e)) ((r/Ok g) (cluster-checked g clusters tol iterations random-seed))))
+    (match (g/graph-validate raw) ((r/Err e) (r/Err e)) ((r/Ok g) (cluster-checked-seq g clusters tol iterations random-seed))))
 
-  ;; Solves the checked graph; a single cluster requires no eigensolver or Lloyd updates.
-  (def- cluster-checked ((g g/AnalyticsGraph) (clusters int) (tol f64) (iterations int) (random-seed int)) -> (r/Result Spectral str)
+  ;; Parallel pmap-vec spectral clustering (100% bit-exact with graph-spectral-cluster across all worker counts).
+  (def (graph-spectral-cluster-par a) ((raw a) (clusters int) (tol f64) (iterations int) (random-seed int))
+    -> (r/Result Spectral str)
+    (match (g/graph-validate raw) ((r/Err e) (r/Err e)) ((r/Ok g) (cluster-checked-par g clusters tol iterations random-seed))))
+
+  ;; Solves the checked graph sequentially; a single cluster requires no eigensolver or Lloyd updates.
+  (def- cluster-checked-seq ((g g/AnalyticsGraph) (clusters int) (tol f64) (iterations int) (random-seed int)) -> (r/Result Spectral str)
     (let* ((n (fx- (len (g/graph-offsets g)) 1))
            (k (if (fixnump clusters) clusters 0))
            (steps (if (fixnump iterations) iterations 0))
@@ -571,11 +810,34 @@
         ((fx= k 1)
          (r/Ok (make-spectral (i32-vec-make n 0) (f64-vec-make 1 0.0) (f64-vec-make 1 0.0))))
         (t
-         (match (eigenspace g (kernel g n) k tol steps)
-         ((r/Err e) (r/Err e))
-         ((r/Ok b)
-          (let* ((a (embed (basis-vectors b) n k 0 -1 0.0 (f64-vec-make (fx* n k) 0.0))) (s1 (rng s)))
-            (match (install-seed a n k (fxmod s1 n) (f64-vec-make n 1e200)
-                     (i32-vec-make n -1) (f64-vec-make (fx* k k) 0.0) 0 s1 steps)
-              ((r/Err e) (r/Err e))
-              ((r/Ok labels) (r/Ok (make-spectral labels (basis-values b) (basis-errors b)))))))))))))
+         (match (eigenspace-seq g (kernel-seq g n) k tol steps)
+           ((r/Err e) (r/Err e))
+           ((r/Ok b)
+            (let* ((a (embed (basis-vectors b) n k 0 -1 0.0 (f64-vec-make (fx* n k) 0.0))) (s1 (rng s)))
+              (bind ((centers f64-vec) (labels i32-vec))
+                (install-seed a n k (fxmod s1 n) (f64-vec-make n 1e200) (i32-vec-make n -1) (f64-vec-make (fx* k k) 0.0) s1)
+                (match (lloyd-seq a n k centers labels (fx+ steps 1))
+                  ((r/Err e) (r/Err e))
+                  ((r/Ok fin) (r/Ok (make-spectral fin (basis-values b) (basis-errors b)))))))))))))
+
+  ;; Solves the checked graph with parallel SpMV and parallel Lloyd label assignment.
+  (def- cluster-checked-par ((g g/AnalyticsGraph) (clusters int) (tol f64) (iterations int) (random-seed int)) -> (r/Result Spectral str)
+    (let* ((n (fx- (len (g/graph-offsets g)) 1))
+           (k (if (fixnump clusters) clusters 0))
+           (steps (if (fixnump iterations) iterations 0))
+           (s (if (fixnump random-seed) random-seed -1)))
+      (cond
+        ((or (not (admissible? g n k tol steps)) (fx< s 0) (fx> s 4294967295))
+         (r/Err "graph: invalid spectral clustering parameters or workspace"))
+        ((fx= k 1)
+         (r/Ok (make-spectral (i32-vec-make n 0) (f64-vec-make 1 0.0) (f64-vec-make 1 0.0))))
+        (t
+         (match (eigenspace-par g (kernel-par g n) k tol steps)
+           ((r/Err e) (r/Err e))
+           ((r/Ok b)
+            (let* ((a (embed (basis-vectors b) n k 0 -1 0.0 (f64-vec-make (fx* n k) 0.0))) (s1 (rng s)))
+              (bind ((centers f64-vec) (labels i32-vec))
+                (install-seed a n k (fxmod s1 n) (f64-vec-make n 1e200) (i32-vec-make n -1) (f64-vec-make (fx* k k) 0.0) s1)
+                (match (lloyd-par a n k centers labels (fx+ steps 1))
+                  ((r/Err e) (r/Err e))
+                  ((r/Ok fin) (r/Ok (make-spectral fin (basis-values b) (basis-errors b))))))))))))))
