@@ -1,0 +1,483 @@
+;;; tests/stdlib/formats/markup/xml_swar_parity_test.aln -- Exhaustive XML SWAR pair & differential SHA-256 parity suite
+;;; Verifies 65,536 adjacent byte pairs across cross-word/intra-word offsets in text, double/single-quoted attrs,
+;;; comments, CDATA, and formatter escaping; 256x16 offset/UTF-8/carry-trap checks; direct exact-output escaping &
+;;; max-bytes cap-boundary/O(1) rejection checks; and a 1,112-case Ok + exact Err SHA-256 parity digest pinned to cce4cd3252a8.
+
+(import data.xml :as xml)
+(import result :as res)
+
+;; Independent scalar oracle: valid ASCII byte in XML 1.0 plain element text (no '<' or '&').
+(def- oracle-text-ascii? ((b i64)) -> bool
+  (and (fx< b 128)
+       (or (fx>= b 32) (fx= b 9) (fx= b 10) (fx= b 13))
+       (not (fx= b 60))
+       (not (fx= b 38))))
+
+;; Independent scalar oracle: valid ASCII byte in XML 1.0 plain quoted attribute (no '<', '&', or quote q).
+(def- oracle-attr-ascii? ((b i64) (q i64)) -> bool
+  (and (oracle-text-ascii? b) (not (fx= b q))))
+
+;; Independent scalar oracle: valid ASCII byte in XML 1.0 raw section (comment or CDATA).
+(def- oracle-raw-ascii? ((b i64)) -> bool
+  (and (fx< b 128) (or (fx>= b 32) (fx= b 9) (fx= b 10) (fx= b 13))))
+
+;; Independent scalar oracle: valid 2-byte UTF-8 sequence (U+0080..U+07FF, all valid XML 1.0 Char).
+(def- oracle-utf8-2b? ((b0 i64) (b1 i64)) -> bool
+  (and (fx>= b0 194) (fx<= b0 223) (fx>= b1 128) (fx<= b1 191)))
+
+;; Independent scalar oracle: valid (b0, b1) pair in XML element text between ASCII digits.
+(def- oracle-text-pair? ((b0 i64) (b1 i64)) -> bool
+  (or (and (oracle-text-ascii? b0) (oracle-text-ascii? b1)) (oracle-utf8-2b? b0 b1)))
+
+;; Independent scalar oracle: valid (b0, b1) pair in XML quoted attribute between ASCII digits.
+(def- oracle-attr-pair? ((b0 i64) (b1 i64) (q i64)) -> bool
+  (or (and (oracle-attr-ascii? b0 q) (oracle-attr-ascii? b1 q)) (oracle-utf8-2b? b0 b1)))
+
+;; Independent scalar oracle: valid (b0, b1) pair in XML comment between ASCII digits (forbids "--").
+(def- oracle-cmt-pair? ((b0 i64) (b1 i64)) -> bool
+  (and (not (and (fx= b0 45) (fx= b1 45)))
+       (or (and (oracle-raw-ascii? b0) (oracle-raw-ascii? b1)) (oracle-utf8-2b? b0 b1))))
+
+;; Independent scalar oracle: valid (b0, b1) pair in XML CDATA between ASCII digits.
+(def- oracle-cdata-pair? ((b0 i64) (b1 i64)) -> bool
+  (or (and (oracle-raw-ascii? b0) (oracle-raw-ascii? b1)) (oracle-utf8-2b? b0 b1)))
+
+;; Builds pre + byte(b0) + byte(b1) + suf in one strbuf.
+(def- pair-str ((pre str) (b0 i64) (b1 i64) (suf str)) -> str
+  (let* (((s0 !strbuf) (strbuf-new (fx+ (fx+ (len pre) (len suf)) 2)))
+         ((s1 !strbuf) (if (fx= (len pre) 0) s0 (strbuf-push-str! s0 pre)))
+         ((s2 !strbuf) (strbuf-push-byte! (strbuf-push-byte! s1 b0) b1)))
+    (strbuf-to-str (if (fx= (len suf) 0) s2 (strbuf-push-str! s2 suf)))))
+
+;; Builds pre + byte(b) + suf in one strbuf.
+(def- one-str ((pre str) (b i64) (suf str)) -> str
+  (let* (((s0 !strbuf) (strbuf-new (fx+ (fx+ (len pre) (len suf)) 1)))
+         ((s1 !strbuf) (if (fx= (len pre) 0) s0 (strbuf-push-str! s0 pre)))
+         ((s2 !strbuf) (strbuf-push-byte! s1 b)))
+    (strbuf-to-str (if (fx= (len suf) 0) s2 (strbuf-push-str! s2 suf)))))
+
+;; Expected XML 1.0 line-ending normalized text for pre + b0 + b1 + suf (CRLF -> LF, CR -> LF).
+(def- norm-text-pair ((pre str) (b0 i64) (b1 i64) (suf str)) -> str
+  (cond
+    ((and (fx= b0 13) (fx= b1 10)) (one-str pre 10 suf))
+    (t (pair-str pre (if (fx= b0 13) 10 b0) (if (fx= b1 13) 10 b1) suf))))
+
+;; Expected XML 1.0 normalized attribute value for pre + b0 + b1 + suf (CRLF -> SP, CR/LF/TAB -> SP).
+(def- norm-attr-pair ((pre str) (b0 i64) (b1 i64) (suf str)) -> str
+  (let ((n0 (if (or (fx= b0 9) (fx= b0 10) (fx= b0 13)) 32 b0))
+        (n1 (if (or (fx= b1 9) (fx= b1 10) (fx= b1 13)) 32 b1)))
+    (if (and (fx= b0 13) (fx= b1 10)) (one-str pre 32 suf) (pair-str pre n0 n1 suf))))
+
+;; Verifies parsed text matches expected string and xml-format round-trips cleanly.
+(def- check-text-doc? ((src str) (exp-ok bool) (want str)) -> bool
+  (match (xml/xml-parse src)
+    ((res/Err _) (not exp-ok))
+    ((res/Ok doc)
+     (if (not exp-ok) nil
+       (and (equal (xml/xml-text (xml/xmldoc-root doc)) want)
+            (match (xml/xml-format doc)
+              ((res/Err _) nil)
+              ((res/Ok f)
+               (match (xml/xml-parse f)
+                 ((res/Ok doc2) (xml/xml-equal? doc doc2))
+                 ((res/Err _) nil)))))))))
+
+;; Exhaustively verifies all 65,536 adjacent byte pairs (b0, b1) in XML text at cross-word (7..8) & intra-word (2..3) offsets.
+(def- check-text-pairs ((b0 i64) (b1 i64) (fails i64)) -> i64
+  (cond
+    ((fx>= b0 256) fails)
+    ((fx>= b1 256) (check-text-pairs (fx+ b0 1) 0 fails))
+    (t (let* ((exp (oracle-text-pair? b0 b1))
+              (s1 (pair-str "<r>0123456" b0 b1 "789abcdef</r>"))
+              (w1 (if exp (norm-text-pair "0123456" b0 b1 "789abcdef") ""))
+              (s2 (pair-str "<r>ab" b0 b1 "cdef0123</r>"))
+              (w2 (if exp (norm-text-pair "ab" b0 b1 "cdef0123") ""))
+              (ok (and (check-text-doc? s1 exp w1) (check-text-doc? s2 exp w2))))
+         (check-text-pairs b0 (fx+ b1 1) (if ok fails (fx+ fails 1)))))))
+
+;; Verifies parsed attribute matches expected string and xml-format round-trips cleanly.
+(def- check-attr-doc? ((src str) (exp-ok bool) (want str)) -> bool
+  (match (xml/xml-parse src)
+    ((res/Err _) (not exp-ok))
+    ((res/Ok doc)
+     (if (not exp-ok) nil
+       (and (equal (xml/xml-attr (xml/xmldoc-root doc) "a") (res/Some want))
+            (match (xml/xml-format doc)
+              ((res/Err _) nil)
+              ((res/Ok f)
+               (match (xml/xml-parse f)
+                 ((res/Ok doc2) (xml/xml-equal? doc doc2))
+                 ((res/Err _) nil)))))))))
+
+;; Exhaustively verifies all 65,536 adjacent byte pairs in double-quoted cross-word and single-quoted intra-word attributes.
+(def- check-attr-pairs ((b0 i64) (b1 i64) (fails i64)) -> i64
+  (cond
+    ((fx>= b0 256) fails)
+    ((fx>= b1 256) (check-attr-pairs (fx+ b0 1) 0 fails))
+    (t (let* ((exp-dq (oracle-attr-pair? b0 b1 34))
+              (exp-sq (oracle-attr-pair? b0 b1 39))
+              (s1 (pair-str "<r a=\"0123456" b0 b1 "789abcdef\"/>"))
+              (w1 (if exp-dq (norm-attr-pair "0123456" b0 b1 "789abcdef") ""))
+              (s2 (pair-str "<r a='ab" b0 b1 "cdef'/>"))
+              (w2 (if exp-sq (norm-attr-pair "ab" b0 b1 "cdef") ""))
+              (ok (and (check-attr-doc? s1 exp-dq w1) (check-attr-doc? s2 exp-sq w2))))
+         (check-attr-pairs b0 (fx+ b1 1) (if ok fails (fx+ fails 1)))))))
+
+;; Verifies parsed raw comment or CDATA section against expected validity and normalized content.
+(def- check-raw-doc? ((src str) (is-cmt bool) (exp-ok bool) (want str)) -> bool
+  (match (xml/xml-parse src)
+    ((res/Err _) (not exp-ok))
+    ((res/Ok doc)
+     (if (not exp-ok) nil
+       (let ((nd (if is-cmt (car (xml/xmldoc-before doc)) (car (xml/xml-children (xml/xmldoc-root doc))))))
+         (equal (xml/xml-content nd) (res/Some want)))))))
+
+;; Exhaustively verifies all 65,536 adjacent byte pairs in cross-word XML comments and CDATA sections.
+(def- check-raw-pairs ((b0 i64) (b1 i64) (fails i64)) -> i64
+  (cond
+    ((fx>= b0 256) fails)
+    ((fx>= b1 256) (check-raw-pairs (fx+ b0 1) 0 fails))
+    (t (let* ((exp-c (oracle-cmt-pair? b0 b1))
+              (exp-d (oracle-cdata-pair? b0 b1))
+              (sc (pair-str "<!--0123456" b0 b1 "789abcdef--><r/>"))
+              (wc (if exp-c (norm-text-pair "0123456" b0 b1 "789abcdef") ""))
+              (sd (pair-str "<r><![CDATA[0123456" b0 b1 "789abcdef]]></r>"))
+              (wd (if exp-d (norm-text-pair "0123456" b0 b1 "789abcdef") ""))
+              (ok (and (check-raw-doc? sc t exp-c wc) (check-raw-doc? sd nil exp-d wd))))
+         (check-raw-pairs b0 (fx+ b1 1) (if ok fails (fx+ fails 1)))))))
+
+;; Repeats ASCII byte c k times into a string.
+(def- rep-byte ((c i64) (k i64) (sb !strbuf)) -> str
+  (if (fx<= k 0) (strbuf-to-str sb) (rep-byte c (fx- k 1) (strbuf-push-byte! sb c))))
+
+;; Verifies all 256 single bytes across offsets 0..15 in text, attr, comment, CDATA, and xml-format (carry + alignment checks).
+(def- check-byte-offsets ((b i64) (off i64) (fails i64)) -> i64
+  (cond
+    ((fx>= b 256) fails)
+    ((fx>= off 16) (check-byte-offsets (fx+ b 1) 0 fails))
+    (t (let* ((pre (rep-byte 97 off (strbuf-new off)))
+              (suf (rep-byte 98 (fx- 16 off) (strbuf-new (fx- 16 off))))
+              (ok-t (check-text-doc? (one-str (cat "<r>" pre) b (cat suf "</r>"))
+                      (oracle-text-ascii? b) (if (oracle-text-ascii? b) (one-str pre (if (fx= b 13) 10 b) suf) "")))
+              (ok-a (check-attr-doc? (one-str (cat "<r a=\"" pre) b (cat suf "\"/>"))
+                      (oracle-attr-ascii? b 34)
+                      (if (oracle-attr-ascii? b 34) (one-str pre (if (or (fx= b 9) (fx= b 10) (fx= b 13)) 32 b) suf) "")))
+              (ok-c (check-raw-doc? (one-str (cat "<!--" pre) b (cat suf "--><r/>")) t
+                      (oracle-raw-ascii? b) (if (oracle-raw-ascii? b) (one-str pre (if (fx= b 13) 10 b) suf) "")))
+              (ok-d (check-raw-doc? (one-str (cat "<r><![CDATA[" pre) b (cat suf "]]></r>")) nil
+                      (oracle-raw-ascii? b) (if (oracle-raw-ascii? b) (one-str pre (if (fx= b 13) 10 b) suf) "")))
+              (bad (if (and ok-t ok-a ok-c ok-d) 0 1)))
+         (check-byte-offsets b (fx+ off 1) (fx+ fails bad))))))
+
+;; Verifies multi-byte UTF-8 (2/3/4-byte valid, overlong, surrogates, FFFE/FFFF) and 0x7F/0x80/0xFE/0xFF carry traps across offsets.
+(def- check-utf8-traps ((off i64) (fails i64)) -> i64
+  (if (fx>= off 16) fails
+    (let* ((pre (rep-byte 120 off (strbuf-new off)))
+           (suf (rep-byte 121 (fx- 16 off) (strbuf-new (fx- 16 off))))
+           (u2 (cat (bytes-byte 195) (bytes-byte 169)))
+           (u3 (cat (bytes-byte 226) (bytes-byte 130) (bytes-byte 172)))
+           (u4 (cat (bytes-byte 240) (bytes-byte 159) (bytes-byte 152) (bytes-byte 128)))
+           (del (bytes-byte 127))
+           (mix (cat pre del u2 u3 u4 del suf))
+           (over2 (cat (bytes-byte 192) (bytes-byte 175)))
+           (surr (cat (bytes-byte 237) (bytes-byte 160) (bytes-byte 128)))
+           (fffe (cat (bytes-byte 239) (bytes-byte 191) (bytes-byte 190)))
+           (ffff (cat (bytes-byte 239) (bytes-byte 191) (bytes-byte 191)))
+           (badfe (cat (bytes-byte 254) (bytes-byte 97)))
+           (badff (cat (bytes-byte 255) (bytes-byte 97)))
+           (ok-valid (and (check-text-doc? (cat "<r>" mix "</r>") t mix)
+                          (check-attr-doc? (cat "<r a=\"" mix "\"/>") t mix)
+                          (check-raw-doc? (cat "<!--" mix "--><r/>") t t mix)
+                          (check-raw-doc? (cat "<r><![CDATA[" mix "]]></r>") nil t mix)
+                          (match (xml/xml-parse (cat "<r a=\"" mix "\">" mix "</r>"))
+                            ((res/Ok d) (equal (xml/xml-parse-ns (cat "<r a=\"" mix "\">" mix "</r>")) (xml/xml-resolve-ns d)))
+                            ((res/Err _) nil))))
+           (ok-rej (and (res/err-p (xml/xml-parse (cat "<r>" pre over2 suf "</r>")))
+                        (res/err-p (xml/xml-parse (cat "<r>" pre surr suf "</r>")))
+                        (res/err-p (xml/xml-parse (cat "<r>" pre fffe suf "</r>")))
+                        (res/err-p (xml/xml-parse (cat "<r>" pre ffff suf "</r>")))
+                        (res/err-p (xml/xml-parse (cat "<r a=\"" pre badfe suf "\"/>")))
+                        (res/err-p (xml/xml-parse (cat "<r a=\"" pre badff suf "\"/>")))
+                        (res/err-p (xml/xml-parse-ns (cat "<r>" pre fffe suf "</r>")))
+                        (res/err-p (xml/xml-parse-ns (cat "<r a=\"" pre surr suf "\"/>"))))))
+      (check-utf8-traps (fx+ off 1) (if (and ok-valid ok-rej) fails (fx+ fails 1))))))
+
+;; Appends expanded XML name {uri}local or local to sb.
+(def- push-xname ((sb !strbuf) (nm xml/XmlName)) -> !strbuf
+  (let ((u (xml/xmlname-uri nm)) (l (xml/xmlname-local nm)))
+    (if (fx= (len u) 0)
+      (strbuf-push-str! sb l)
+      (strbuf-push-str! (strbuf-push-byte! (strbuf-push-str! (strbuf-push-byte! sb 123) u) 125) l))))
+
+;; Appends canonical dump of XmlNsAttr list to sb.
+(def- dump-ns-attrs ((sb !strbuf) (xs (list xml/XmlNsAttr))) -> !strbuf
+  (if (null xs) sb
+    (let* ((a (car xs))
+           ((s1 !strbuf) (push-xname (strbuf-push-byte! sb 32) (xml/xmlnsattr-name a))))
+      (dump-ns-attrs (strbuf-push-byte! (strbuf-push-str! (strbuf-push-str! s1 "=\"") (xml/xmlnsattr-value a)) 34) (cdr xs)))))
+
+;; Explicit worklist step for O(1)-stack canonical XmlNsElem dump.
+(data DumpStep (DElems (xs (list xml/XmlNsElem))) (DEnd))
+
+;; Self-tail-recursive canonical XmlNsElem dump into sb (O(1) Wasm32 stack).
+(def- dump-ns-loop ((st (list DumpStep)) (sb !strbuf)) -> !strbuf
+  (if (null st) sb
+    (let ((rest (cdr st)))
+      (match (car st)
+        ((DEnd) (dump-ns-loop rest (strbuf-push-str! sb "|/E")))
+        ((DElems xs)
+         (if (null xs) (dump-ns-loop rest sb)
+           (let* ((el (car xs)) (tl (cdr xs)) (next (if (null tl) rest (cons (DElems tl) rest)))
+                  ((s1 !strbuf) (dump-ns-attrs (push-xname (strbuf-push-str! sb "|E:") (xml/xmlnselem-name el)) (xml/xmlnselem-attrs el)))
+                  ((s2 !strbuf) (strbuf-push-str! (strbuf-push-str! s1 "|T:") (xml/xml-text (xml/xmlnselem-source el))))
+                  (kids (xml/xmlnselem-children el)))
+             (if (null kids)
+               (dump-ns-loop next (strbuf-push-str! s2 "|/E"))
+               (dump-ns-loop (cons (DElems kids) (cons (DEnd) next)) s2)))))))))
+
+;; Records exact Ok/Err outcome of xml-parse-opts + xml-format-opts + xml-resolve-ns + xml-parse-ns-opts for one case.
+(def- rec-xml-case ((sb !strbuf) (tag str) (src str) (opts xml/XmlOpts)) -> !strbuf
+  (let* (((s0 !strbuf) (strbuf-push-byte! (strbuf-push-str! sb tag) 58))
+         (p (xml/xml-parse-opts src opts))
+         (ns (xml/xml-parse-ns-opts src opts))
+         ((s1 !strbuf)
+          (match p
+            ((res/Err e) (strbuf-push-str! (strbuf-push-str! s0 "PERR:") e))
+            ((res/Ok doc)
+             (let* (((sa !strbuf)
+                     (match (xml/xml-format-opts doc opts)
+                       ((res/Err fe) (strbuf-push-str! (strbuf-push-str! s0 "FERR:") fe))
+                       ((res/Ok fs) (strbuf-push-str! (strbuf-push-str! s0 "FOK:") fs))))
+                    ((sb2 !strbuf) (strbuf-push-byte! sa 124)))
+               (match (xml/xml-resolve-ns doc)
+                 ((res/Err ne) (strbuf-push-str! (strbuf-push-str! sb2 "RERR:") ne))
+                 ((res/Ok r) (dump-ns-loop (list (DElems (list r))) (strbuf-push-str! sb2 "ROK:"))))))))
+         ((s2 !strbuf) (strbuf-push-byte! s1 124))
+         ((s3 !strbuf)
+          (match ns
+            ((res/Err e) (strbuf-push-str! (strbuf-push-str! s2 "NERR:") e))
+            ((res/Ok r) (dump-ns-loop (list (DElems (list r))) (strbuf-push-str! s2 "NOK:"))))))
+    (strbuf-push-byte! s3 10)))
+
+;; Builds a name+attr+PI test document containing byte b at name positions.
+(def- name-byte-doc ((b i64)) -> str
+  (let ((bs (bytes-byte b)))
+    (cat "<n" bs " a" bs "=\"v\"><?p" bs " d?></n" bs ">")))
+
+;; Records 1,024 single-byte differential cases (256 text + 256 attr + 256 comment/CDATA + 256 name/PI) into sb.
+(def- run-byte-diff ((b i64) (opts xml/XmlOpts) (sb !strbuf)) -> !strbuf
+  (if (fx>= b 256) sb
+    (let* ((k (str b))
+           ((s1 !strbuf) (rec-xml-case sb (cat "T" k) (one-str "<r>0123456" b "789abcdef</r>") opts))
+           ((s2 !strbuf) (rec-xml-case s1 (cat "A" k) (one-str "<r a=\"0123456" b "789abcdef\"/>") opts))
+           ((s3 !strbuf) (rec-xml-case s2 (cat "C" k)
+                           (cat (one-str "<!--0123456" b "789--><r><![CDATA[0123456") (bytes-byte b) "789]]></r>") opts))
+           ((s4 !strbuf) (rec-xml-case s3 (cat "N" k) (name-byte-doc b) opts)))
+      (run-byte-diff (fx+ b 1) opts s4))))
+
+;; Builds n repeated realistic XML service records for post-warmup hot-phase differential parity.
+(def- mk-hot-xml ((i i64) (n i64) (extra str) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str (strbuf-push-str! (strbuf-push-str! sb extra) "\n</catalog>"))
+    (let* ((si (str i))
+           (tier (cond ((fx= (fxmod i 3) 0) "edge") ((fx= (fxmod i 3) 1) "core") (t "batch")))
+           (rec (cat "\n  <!-- svc " si " -->\n"
+                     "  <service id=\"svc-" si "\" tier=\"" tier "\" m:own=\"t-" (str (fxmod i 4)) "\" active=\"true\" rep=\"" (str (fx+ 1 (fxmod i 5))) "\">\n"
+                     "    <name>svc-" si "</name>\n"
+                     "    <summary>A &amp; B &lt;C&gt; &quot;D&quot; &apos;E&apos; &#x2013; &#65; &#x1F600; " si "</summary>\n"
+                     "    <config t=\"30s\" r=\"3\" m:s=\"v2\">\n"
+                     "      <param key=\"ep\" value=\"https://x/v1/" si "?a=1&amp;b=2\"/>\n"
+                     "      <param key=\"mode\" value=\"fast\"/>\n"
+                     "      <param key=\"reg\" value=\"us\"/>\n"
+                     "    </config>\n"
+                     "    <script><![CDATA[x < " si " & ok]]></script>\n"
+                     "    <m:tags><m:tag>" tier "</m:tag></m:tags>\n"
+                     "  </service>")))
+      (mk-hot-xml (fx+ i 1) n extra (strbuf-push-str! sb rec)))))
+
+;; Records a list of (tag . src) differential cases under opts into sb.
+(def- rec-case-list ((xs (list (pair str str))) (opts xml/XmlOpts) (sb !strbuf)) -> !strbuf
+  (if (null xs) sb
+    (rec-case-list (cdr xs) opts (rec-xml-case sb (car (car xs)) (cdr (car xs)) opts))))
+
+;; Verifies exact-fit (cap == len) and one-byte-short (cap == len - 1) xml-format-opts behavior for src.
+(def- check-fmt-cap? ((src str) (want str)) -> bool
+  (match (xml/xml-parse src)
+    ((res/Err _) nil)
+    ((res/Ok doc)
+     (let ((n (len want)))
+       (and (equal (xml/xml-format doc) (res/Ok want))
+            (equal (xml/xml-format-opts doc (xml/xml-opts n 256 500000 256 t t t)) (res/Ok want))
+            (equal (xml/xml-format-opts doc (xml/xml-opts (fx- n 1) 256 500000 256 t t t))
+                   (res/Err "xml: output exceeds max-bytes")))))))
+
+;; Verifies direct exact-string xml-format escaping beside multi-byte UTF-8, cap boundaries, and O(1) 100 KiB cap rejection.
+(def- check-fmt-exact-and-caps? () -> bool
+  (let* ((u2 (cat (bytes-byte 195) (bytes-byte 169)))
+         (u3 (cat (bytes-byte 226) (bytes-byte 130) (bytes-byte 172)))
+         (u4 (cat (bytes-byte 240) (bytes-byte 159) (bytes-byte 152) (bytes-byte 128)))
+         ;; UTF-8 continuation bytes whose low 7 bits match &, <, >, ", ', CR, TAB, LF (0xA6/BC/BE/A2/A7/8D/89/8A).
+         (alias (bytes-concat (list (bytes-byte 194) (bytes-byte 166) (bytes-byte 194) (bytes-byte 188)
+                                    (bytes-byte 194) (bytes-byte 190) (bytes-byte 194) (bytes-byte 162)
+                                    (bytes-byte 194) (bytes-byte 167) (bytes-byte 195) (bytes-byte 141)
+                                    (bytes-byte 195) (bytes-byte 137) (bytes-byte 195) (bytes-byte 138))))
+         (lf (bytes-byte 10))
+         (tab (bytes-byte 9))
+         (swar-doc (cat "<r a=\"0123456" u2 "&lt;" u3 "&gt;" u4 "&amp;&quot;&apos;&#xD;&#xA;&#x9;" alias "\">"
+                        "0123456" u2 "&lt;" u3 "&gt;" u4 "&amp;&quot;&apos;&#xD;" lf tab alias "</r>"))
+         (tail-doc (cat "<r a=\"" u2 "&#x9;&#xA;&#xD;&lt;&gt;&amp;&quot;&apos;\">"
+                        u3 "&#xD;" lf tab "&lt;&gt;&amp;&quot;&apos;</r>"))
+         (big (rep-byte 97 102400 (strbuf-new 102400)))
+         (big-txt-ok (match (xml/xml-parse (cat "<r>" big "</r>"))
+                       ((res/Err _) nil)
+                       ((res/Ok d)
+                        (and (equal (xml/xml-format-opts d (xml/xml-opts 16 256 500000 256 t t t))
+                                    (res/Err "xml: output exceeds max-bytes"))
+                             (equal (xml/xml-format-opts d (xml/xml-opts 102406 256 500000 256 t t t))
+                                    (res/Err "xml: output exceeds max-bytes"))
+                             (res/ok-p (xml/xml-format-opts d (xml/xml-opts 102407 256 500000 256 t t t)))))))
+         (big-attr-ok (match (xml/xml-parse (cat "<r a=\"" big "\"/>"))
+                        ((res/Err _) nil)
+                        ((res/Ok d)
+                         (and (equal (xml/xml-format-opts d (xml/xml-opts 16 256 500000 256 t t t))
+                                     (res/Err "xml: output exceeds max-bytes"))
+                              (equal (xml/xml-format-opts d (xml/xml-opts 102408 256 500000 256 t t t))
+                                     (res/Err "xml: output exceeds max-bytes"))
+                              (res/ok-p (xml/xml-format-opts d (xml/xml-opts 102409 256 500000 256 t t t))))))))
+    (and (check-fmt-cap? swar-doc swar-doc)
+         (check-fmt-cap? tail-doc tail-doc)
+         (check-fmt-cap? "<r a=\"1\"/>" "<r a=\"1\"/>")
+         (check-fmt-cap? "<r><a/><b/><c/></r>" "<r><a/><b/><c/></r>")
+         (check-fmt-cap? "<!--c--><r><![CDATA[x]]></r><?p v?>" "<!--c--><r><![CDATA[x]]></r><?p v?>")
+         big-txt-ok
+         big-attr-ok)))
+
+;; Records 88 structured edge, entity, namespace, limit, error-precedence, and hot-phase differential parity cases.
+(def- run-edge-diff ((sb !strbuf)) -> !strbuf
+  (let* ((def-o (xml/xml-default-opts))
+         (drop-o (xml/xml-opts 67108864 256 500000 256 nil nil nil))
+         (tiny-b (xml/xml-opts 12 256 500000 256 t t t))
+         (tiny-d (xml/xml-opts 67108864 3 500000 256 t t t))
+         (tiny-n (xml/xml-opts 67108864 256 5 256 t t t))
+         (tiny-a (xml/xml-opts 67108864 256 500000 2 t t t))
+         (hdr "<?xml version=\"1.0\" encoding=\"UTF-8\"?><catalog xmlns=\"urn:c\" xmlns:m=\"urn:m\">")
+         (hot-ok (mk-hot-xml 0 26 "" (strbuf-push-str! (strbuf-new 32768) hdr)))
+         (hot-rb (mk-hot-xml 0 26 "\n  <wrap xmlns:m=\"urn:m2\"><service id=\"rb\" tier=\"edge\" m:own=\"t-0\" active=\"true\" rep=\"1\"></service></wrap>" (strbuf-push-str! (strbuf-new 32768) hdr)))
+         (hot-d4 (mk-hot-xml 0 26 "\n  <service id=\"d4\" tier=\"edge\" m:own=\"t-0\" active=\"true\" rep=\"1\"><config t=\"30s\" r=\"3\" m:s=\"v2\"><deep><leaf>v</leaf></deep></config></service>" (strbuf-push-str! (strbuf-new 32768) hdr)))
+         (hot-dup (mk-hot-xml 0 26 "\n  <service tier=\"dup\" tier=\"edge\" m:own=\"t-0\" active=\"true\" rep=\"1\"></service>" (strbuf-push-str! (strbuf-new 32768) hdr)))
+         (hot-bad (mk-hot-xml 0 26 "\n  <service id=\"bad\" tier=\"edge\" m:own=\"t-0\" active=\"true\" rep=\"1\"><name>x</wrong></service>" (strbuf-push-str! (strbuf-new 32768) hdr)))
+         (cases
+           (list
+             (cons "E01" "")
+             (cons "E02" "   \n\t  ")
+             (cons "E03" "<a/>")
+             (cons "E04" "<a></a>")
+             (cons "E05" "<?xml version=\"1.0\"?><a/>")
+             (cons "E06" "<?xml version=\"1.1\" encoding=\"UTF-8\" standalone=\"yes\"?><a/>")
+             (cons "E07" "<?xml version=\"2.0\"?><a/>")
+             (cons "E08" "<?xml version=\"1.0\" encoding=\"latin1\"?><a/>")
+             (cons "E09" "<!DOCTYPE html><a/>")
+             (cons "E10" "<!ENTITY x \"1\"><a/>")
+             (cons "E11" "<!BOGUS><a/>")
+             (cons "E12" "<a><b></a></b>")
+             (cons "E13" "<a><b/>")
+             (cons "E14" "<a/><b/>")
+             (cons "E15" "<a/> trailing")
+             (cons "E16" "<!-- bad -- comment --><a/>")
+             (cons "E17" "<!-- unterminated<a/>")
+             (cons "E18" "<a><![CDATA[unterminated</a>")
+             (cons "E19" "<a>foo]]>bar</a>")
+             (cons "E20" "<?xml pi?><a/>")
+             (cons "E21" "<?a:b data?><a/>")
+             (cons "E22" "<?pi unterminated")
+             (cons "E23" "<?piX?><a/>")
+             (cons "E24" "<a x=\"1\" x=\"2\"/>")
+             (cons "E25" "<a x=\"1\"y=\"2\"/>")
+             (cons "E26" "<a x=1/>")
+             (cons "E27" "<a x=\"unterminated/>")
+             (cons "E28" "<a x=\"a<b\"/>")
+             (cons "E29" "<a x=\"&unknown;\"/>")
+             (cons "E30" "<a x=\"&#0;\"/>")
+             (cons "E31" "<a x=\"&#xD800;\"/>")
+             (cons "E32" "<a x=\"&#xFFFE;\"/>")
+             (cons "E33" "<a x=\"&#x110000;\"/>")
+             (cons "E34" "<a>&amp;&lt;&gt;&quot;&apos;&#65;&#x41;&#x2013;&#x1F600;</a>")
+             (cons "E35" "<a>&amp;</a>")
+             (cons "E36" "<a>&</a>")
+             (cons "E37" "<a>&#;</a>")
+             (cons "E38" "<a>&#x;</a>")
+             (cons "E39" "<a>a\r\nb\rc\nd\te</a>")
+             (cons "E40" "<a k=\"a\r\nb\rc\nd\te\"/>")
+             (cons "E41" "<a k=\"a&#x9;b&#xA;c&#xD;d\"/>")
+             (cons "E42" "<p:a/>")
+             (cons "E43" "<a xmlns:p=\"\"/>")
+             (cons "E44" "<a xmlns:xmlns=\"urn:x\"/>")
+             (cons "E45" "<a xmlns:xml=\"urn:wrong\"/>")
+             (cons "E46" "<a xmlns:xml=\"http://www.w3.org/XML/1998/namespace\"/>")
+             (cons "E47" "<a xmlns:p=\"http://www.w3.org/XML/1998/namespace\"/>")
+             (cons "E48" "<a xmlns:p=\"http://www.w3.org/2000/xmlns/\"/>")
+             (cons "E49" "<a xmlns:p=\"urn:u\" xmlns:q=\"urn:u\" p:x=\"1\" q:x=\"2\"/>")
+             (cons "E50" "<a xmlns:p=\"urn:u\" p:x=\"1\" p:y=\"2\" x=\"3\"/>")
+             (cons "E51" "<a xmlns=\"urn:d\" xmlns:p=\"urn:p\"><b p:k=\"v\"><c xmlns=\"\">t</c></b></a>")
+             (cons "E52" "<a a:b:c=\"1\"/>")
+             (cons "E53" "<:a/>")
+             (cons "E54" "<a:/>")
+             (cons "E55" "<a xmlns:p=\"urn:p\" p:1=\"v\"/>")
+             (cons "E56" "<!--b--><?p1 v?><r><!--m--><![CDATA[c]]><?p2?></r><!--a--><?p3?>")
+             (cons "E57" (cat (bytes-byte 239) (bytes-byte 187) (bytes-byte 191) "<?xml version=\"1.0\"?><r>ok</r>"))
+             (cons "E58" (cat (bytes-byte 239) (bytes-byte 187) (bytes-byte 191) "<r/>"))
+             (cons "E59" "<r><a><b><c><d/></c></b></a></r>")
+             (cons "E60" "<r a=\"1\" b=\"2\" c=\"3\"/>")
+             (cons "E61" "<r><a/><b/><c/><d/><e/><f/></r>")
+             (cons "E62" "<r a=\"1\" b=\"2\" c=\"3\" d=\"4\" e=\"5\" f=\"6\" g=\"7\" h=\"8\" i=\"9\" j=\"10\"/>")
+             (cons "E63" "<r a=\"1\" b=\"2\" c=\"3\" d=\"4\" e=\"5\" f=\"6\" g=\"7\" h=\"8\" i=\"9\" a=\"10\"/>")
+             (cons "E64" "<a>x&amp;y<!--c--><![CDATA[z]]><?p?>w</a>")
+             (cons "E65" "<r>0123456789abcdef&amp;0123456789abcdef&lt;0123456789abcdef</r>")
+             (cons "E66" "<r a=\"0123456789abcdef&amp;0123456789abcdef\"/>")
+             (cons "E67" "<r a=\"0123456789abcdef&amp;x&lt;y&gt;z&quot;q&apos;p\"/>")
+             (cons "E68" hot-ok)
+             (cons "E69" hot-rb)
+             (cons "E70" hot-d4)
+             (cons "E71" hot-dup)
+             (cons "E72" hot-bad)))
+         ((s1 !strbuf) (rec-case-list cases def-o sb))
+         ((s2 !strbuf) (rec-case-list (list (cons "D56" "<!--b--><?p1 v?><r><!--m--><![CDATA[c]]><?p2?></r><!--a--><?p3?>")
+                                            (cons "D64" "<a>x&amp;y<!--c--><![CDATA[z]]><?p?>w</a>")
+                                            (cons "D21" "<?a:b data?><a/>")) drop-o s1))
+         ((s3 !strbuf) (rec-case-list (list (cons "LB1" "<a/>") (cons "LB2" "<a>12345</a>") (cons "LB3" "<a>123456</a>")
+                                            (cons "LB4" "<a>'\"'</a>") (cons "LB5" "<!DOCTYPE x><a/>")) tiny-b s2))
+         ((s4 !strbuf) (rec-case-list (list (cons "LD1" "<a><b><c/></b></a>") (cons "LD2" "<a><b><c><d/></c></b></a>")) tiny-d s3))
+         ((s5 !strbuf) (rec-case-list (list (cons "LN1" "<r><a/><b/><c/><d/></r>") (cons "LN2" "<r><a/><b/><c/><d/><e/></r>")
+                                            (cons "LN3" "<r a=\"1\" b=\"2\" c=\"3\" d=\"4\" e=\"5\"/>")) tiny-n s4))
+         ((s6 !strbuf) (rec-case-list (list (cons "LA1" "<r a=\"1\" b=\"2\"/>") (cons "LA2" "<r a=\"1\" b=\"2\" c=\"3\"/>")
+                                            (cons "LA3" "<r a=\"1\" b=\"2\" a=\"3\"/>")) tiny-a s5)))
+    s6))
+
+;; Lowercase hex encoding of raw bytes s[i..n) into sb.
+(def- to-hex ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (let ((b (byte s i)) (d "0123456789abcdef"))
+      (to-hex s (fx+ i 1) n (strbuf-push-byte! (strbuf-push-byte! sb (byte d (fxshr b 4))) (byte d (fxand b 15)))))))
+
+;; Runs 65,536-pair SWAR checks, 256x16 offset/UTF-8 checks, exact-output/cap checks, and 1,112-case SHA-256 parity digest.
+(def main () -> str
+  (let* ((f-text (check-text-pairs 0 0 0))
+         (f-attr (check-attr-pairs 0 0 0))
+         (f-raw (check-raw-pairs 0 0 0))
+         (f-off (check-byte-offsets 0 0 0))
+         (f-u8 (check-utf8-traps 0 0)))
+    (cond
+      ((fx> f-text 0) (cat "FAIL: text 65536-pair mismatches=" (str f-text)))
+      ((fx> f-attr 0) (cat "FAIL: attr 65536-pair mismatches=" (str f-attr)))
+      ((fx> f-raw 0) (cat "FAIL: raw 65536-pair mismatches=" (str f-raw)))
+      ((fx> f-off 0) (cat "FAIL: 256x16 offset mismatches=" (str f-off)))
+      ((fx> f-u8 0) (cat "FAIL: UTF-8/carry-trap mismatches=" (str f-u8)))
+      ((not (check-fmt-exact-and-caps?)) "FAIL: exact-output or max-bytes cap check failed")
+      (t (let* (((s0 !strbuf) (strbuf-new 262144))
+                ((s1 !strbuf) (run-byte-diff 0 (xml/xml-default-opts) s0))
+                ((s2 !strbuf) (run-edge-diff s1))
+                (raw (sha256 (strbuf-to-str s2)))
+                (dig (to-hex raw 0 (len raw) (strbuf-new 64)))
+                (want "4dc58c980348785b27c97c64cf40c9b21b8ab0aaf627bd29ee5c0c481c43860d"))
+           (if (equal dig want)
+             "ALL_TESTS_PASSED"
+             (cat "FAIL: parity digest mismatch got=" dig " want=" want)))))))
