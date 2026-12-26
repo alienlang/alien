@@ -2,7 +2,7 @@
 ;;; --e2e (synthetic/real-layout E2E bit-exact parity across path/fd/forward-reader, prefill/append/reset),
 ;;; --evidence (worker kernel stack depth & Linux RssAnon+VmSwap memory evidence), and --ffi (handle-table
 ;;; generation ABA, atomic prefill, sNaN FP-env invariance, error clearing, and 24-round concurrent race).
-;;; Compiled natively with --strict-types --caps ffi,io,fs-ro,actors and linked against ext/ml_mobile/*.o
+;;; Compiled natively with --strict-types --caps ffi,io,fs,actors and linked against ext/ml_mobile/*.o
 ;;; or libampk.a by test_runtime.aln, test_packer_rt.aln, and tests/tooling/run_sanitizers_test.aln.
 
 (import rt_ffi_common :as fc)
@@ -99,11 +99,11 @@
     (progn (ffi-write-i32 buf (fx* i 4) (fxmod (fx+ (fx* i 17) 3) 256)) (fill-e2e-toks buf (fx+ i 1) n))))
 
 ;; Open model via "path", "fd" (non-blocking open), or "reader"; returns ampk_open_* status code.
-(def- open-via-mode ((pkg str) (via str) (opts int) (rd int) (sc int) (out-m int) (err int)) -> i64 (!ffi)
+(def- open-via-mode ((pkg str) (via str) (opts int) (rd int) (sc int) (out-m int) (err int)) -> i64 (!fs !ffi)
   (cond
     ((equal via "path") (c-open-path pkg opts out-m err))
     ((equal via "fd")
-     (let ((fd (fc/fd-open pkg (fc/o-rdonly-nonblock))))
+     (let ((fd (fc/open-ro pkg)))
        (if (fx< fd 0)
          2
          (let ((rc (c-open-fd fd opts out-m err)))
@@ -215,7 +215,7 @@
     res))
 
 ;; --e2e mode: verify forward-only XXH64 hash, AMPK_M_VOCAB parity, and prefill/append/reset/decode parity.
-(def- run-e2e ((pkg str) (threads i64) (wmode i64) (via str)) -> i64 (!io !fs-ro !ffi)
+(def- run-e2e ((pkg str) (threads i64) (wmode i64) (via str)) -> i64 (!io !fs !ffi)
   (let ((sf (fc/slurp-file pkg)))
     (if (= (car sf) 0)
       (progn (print-err (cat "[FAIL] cannot read " pkg)) 1)
@@ -355,7 +355,7 @@
              (ev-prefill-loop m toks err sbuf t (fx+ done 8) eff-ctx (if (fx> cur peak) cur peak)))))))))
 
 ;; --evidence mode: verify worker kernel stack depth < AMPK_STACK_TOUCH_BYTES and Linux RssAnon+VmSwap delta vs B.
-(def- run-evidence ((pkg str)) -> i64 (!io !fs-ro !ffi)
+(def- run-evidence ((pkg str)) -> i64 (!io !fs !ffi)
   (let* ((sbuf (fc/xalloc 512))
          (sc (fc/xalloc 32))
          (rd (fc/xalloc 32))
@@ -594,7 +594,7 @@
     2))
 
 ;; Dispatch --e2e strictly on validated threads/wmode/open_via arguments.
-(def- dispatch-e2e ((args (list str))) -> i64 (!io !fs-ro !ffi)
+(def- dispatch-e2e ((args (list str))) -> i64 (!io !fs !ffi)
   (let* ((pkg (at args 2))
          (th (parse-u32-arg (at args 3) 1 64))
          (wm (parse-u32-arg (at args 4) 0 1))
@@ -604,7 +604,7 @@
       (print-usage))))
 
 ;; Entry point dispatching strictly on --e2e, --evidence, or --ffi.
-(def xa-cli-main () -> i64 (!io !fs-ro !ffi !actors)
+(def xa-cli-main () -> i64 (!io !fs !ffi !actors)
   (let* ((args (sys-argv))
          (n (len args)))
     (if (fx< n 2)

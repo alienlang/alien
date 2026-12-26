@@ -3,8 +3,8 @@
 ;;; rt_hot_alloc.aln, rt_metal_host*.aln, rt_jni_test.aln, rt_vision_e2e.aln, rt_speech_e2e.aln) to avoid helper duplication across harnesses.
 
 (module rt_ffi_common
-  (export xalloc xfree xalloc-cstr xalloc-bytes mem-copy access-r fd-open fd-close fd-size fclose-fp
-          host-sysname is-darwin-p is-darwin-arm64-p is-linux-p o-rdonly-nonblock close-model close-if-open
+  (export xalloc xfree xalloc-cstr xalloc-bytes mem-copy access-r open-ro fd-close fd-size fclose-fp
+          host-sysname is-darwin-p is-darwin-arm64-p is-linux-p close-model close-if-open
           err-msg slurp-file cb-mem-read-at cb-fd-read-at cb-seq-read cb-seq-size init-mem-reader
           init-fd-reader init-seq-reader write-open-opts write-sampling)
 
@@ -12,7 +12,6 @@
   (extern-c c-free "free" ((p c-ptr)) -> void)
   (extern-c c-memcpy "memcpy" ((dst c-ptr) (src c-ptr) (n u64)) -> c-ptr)
   (extern-c c-access "access" ((path c-str) (mode i32)) -> i32)
-  (extern-c c-open "open" ((path c-str) (flags i32)) -> i32)
   (extern-c c-close-fd "close" ((fd i32)) -> i32)
   (extern-c c-pread "pread" ((fd i32) (buf c-ptr) (n u64) (off i64)) -> i64)
   (extern-c c-lseek "lseek" ((fd i32) (off i64) (whence i32)) -> i64)
@@ -52,9 +51,10 @@
   (def access-r ((path str)) -> i64 (!ffi)
     (c-access path 4))
 
-  ;; Open a path with POSIX open(2) flags.
-  (def fd-open ((path str) (flags i64)) -> i64 (!ffi)
-    (c-open path flags))
+  ;; Open a path read-only, and non-blocking so that a FIFO cannot hang the open; -errno on failure. This is the
+  ;; builtin because open(2) is variadic, and extern-c does not set the %al the x86-64 ABI requires for that.
+  (def open-ro ((path str)) -> i64 (!fs)
+    (fd-open path 128 0))
 
   ;; Close a POSIX file descriptor when non-negative.
   (def fd-close ((fd i64)) -> i64 (!ffi)
@@ -100,10 +100,6 @@
   (def is-linux-p () -> bool (!ffi)
     (equal (host-sysname) "Linux"))
 
-  ;; Host O_RDONLY | O_NONBLOCK flag (0x0004 on Darwin, 0x0800 on Linux) to prevent FIFO open hangs.
-  (def o-rdonly-nonblock () -> i64 (!ffi)
-    (if (is-darwin-p) 4 2048))
-
   ;; Close an ampk_model handle when non-null.
   (def close-model ((m int)) -> i64 (!ffi)
     (if (= m 0) 0 (progn (c-ampk-close m) 0)))
@@ -119,14 +115,14 @@
       (if (= mp 0) "" (let ((s (ffi-read-cstr mp 512))) (if (null s) "" s)))))
 
   ;; Read entire regular readable file into exact-size calloc buffer; guards EACCES, non-regular files, and FIFO races.
-  (def slurp-file ((path str)) -> (pair int i64) (!fs-ro !ffi)
+  (def slurp-file ((path str)) -> (pair int i64) (!fs !ffi)
     (if (not (fx= (c-access path 4) 0))
       (cons 0 -1)
       (let ((st (sys-stat path)))
         (if (or (null st) (not (fx= (fxand (nth 2 st) 61440) 32768)) (fx< (nth 0 st) 0))
           (cons 0 -1)
           (let* ((sz (nth 0 st))
-                 (fd (c-open path (o-rdonly-nonblock))))
+                 (fd (open-ro path)))
             (if (fx< fd 0)
               (cons 0 -1)
               (let ((fp (c-fdopen fd "rb")))

@@ -266,7 +266,7 @@
                       (if ok10 0 (ma/fail-msg "t7 cross-profile tables")))))))))))))
 
 ;; Test 7: Exact vs comma-prefix matching ("Mac16,1" vs "Mac16,10"), cross-profile validation & STRICT priority.
-(def- test-model-matching-and-cross ((q-path str) (sp (vec int)) (cbox int)) -> i64 (!io !fs-ro !ffi)
+(def- test-model-matching-and-cross ((q-path str) (sp (vec int)) (cbox int)) -> i64 (!io !fs !ffi)
   (ma/reset-all-hooks cbox)
   (let ((allow (ma/default-metal-allow)) (is-mac (fc/is-darwin-p))
         (cnt (fc/xalloc 8)) (tab (fc/xalloc 240)) (opts (fc/xalloc 64)) (te (fc/xalloc 192))
@@ -322,7 +322,7 @@
 ;; Test 8 part B: invalid policy=2 across all open/budget APIs, bad profile/FTZ, and Step 9 device binding.
 (def- check-invalid-policy-and-step9 ((q-path str) (sp (vec int)) (cbox int) (allow int)
                                       (oe int) (opts int) (mtl-bi int) (pol-bi int)
-                                      (out-m int) (err int) (st int)) -> i64 (!io !ffi)
+                                      (out-m int) (err int) (st int)) -> i64 (!io !fs !ffi)
   ;; Invalid metal_profile_policy = 2 -> AMPK_ERR_ARG everywhere (even CPU backend!).
   (ffi-write-i32 opts 12 (ma/k-be-cpu))
   (ffi-write-i32 opts 56 2)
@@ -331,7 +331,7 @@
          (n-p (= (ffi-read-ptr out-m 0) 0)) (_ (fc/close-if-open out-m))
          (r-ne (ma/open-path "/nonexistent/ampk_policy_first.ampk" opts out-m err))
          (n-ne (= (ffi-read-ptr out-m 0) 0)) (_ (fc/close-if-open out-m))
-         (fd (fc/fd-open q-path (fc/o-rdonly-nonblock)))
+         (fd (fc/open-ro q-path))
          (r-fd (if (fx>= fd 0) (ma/open-fd fd opts out-m err) -1))
          (n-fd (= (ffi-read-ptr out-m 0) 0)) (_ (fc/close-if-open out-m))
          (sc (fc/xalloc 32)) (rd (fc/xalloc 32))
@@ -408,7 +408,7 @@
         (if (and ok-mac (ma/check-ledger-eq 0 0)) 0 (ma/fail-msg "t8 invalid policy / step9 bind"))))))
 
 ;; Test 8: Policy enforcement (ANY / STRICT_ONLY / invalid=2), active_profile, & Step 9 device binding.
-(def- test-policy-and-step9 ((q-path str) (sp (vec int)) (cbox int)) -> i64 (!io !fs-ro !ffi)
+(def- test-policy-and-step9 ((q-path str) (sp (vec int)) (cbox int)) -> i64 (!io !fs !ffi)
   (ma/reset-all-hooks cbox)
   (let ((allow (ma/default-metal-allow)) (oe (fc/xalloc 192)) (opts (fc/xalloc 64))
         (cpu-bi (fc/xalloc 88)) (mtl-bi (fc/xalloc 88)) (pol-bi (fc/xalloc 88))
@@ -1843,7 +1843,7 @@
     (if ok 0 (ma/fail-msg "t12 leaf boundaries and hook regressions"))))
 
 ;; Run all 12 Metal host suites sequentially, short-circuiting on first failure.
-(def- run-all-suites ((qp str) (f16p str) (f32p str) (vadp str) (sp (vec int)) (cbox int)) -> i64 (!io !fs-ro !ffi)
+(def- run-all-suites ((qp str) (f16p str) (f32p str) (vadp str) (sp (vec int)) (cbox int)) -> i64 (!io !fs !ffi)
   (let* ((f1 (mt/test-prefix-qualification qp sp cbox))
          (f2 (if (fx= f1 0) (mt/test-budget-and-step4 qp sp cbox) f1))
          (f3 (if (fx= f2 0) (mt/test-envelope-9-terms qp sp cbox) f2))
@@ -1859,7 +1859,7 @@
     f12))
 
 ;; CLI entry point: rt_metal_host <q_pkg> <f16mat_pkg> <f32log_pkg> <vad_pkg>.
-(def xa-cli-main () -> i64 (!io !fs-ro !ffi)
+(def xa-cli-main () -> i64 (!io !fs !ffi)
   (let ((args (sys-argv)))
     (if (not (fx= (len args) 5))
       (progn (print-err "usage: rt_metal_host <q_pkg> <f16mat_pkg> <f32log_pkg> <vad_pkg>") 2)

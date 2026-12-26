@@ -515,6 +515,10 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   `--wasm-compact` is 1.07-1.20x faster at the benchmark `thresh=50000` across 10K-200K and roughly neutral overall at
   ~0.99x geomean across 21 size/threshold combinations including 0.93-0.96x at 10K `thresh=0`, with `--wasm-compact`
   size `61,702 -> 63,343 B` raw (`+1,641 B`) and `26,817 -> 27,456 B` gzip-9 (`+639 B`)).
+- The native ml_mobile test harnesses now do their guard pages and file input in
+  [one Alien module](../tests/ml_mobile/harness/rt_io.aln) and their output in
+  [another](../tests/ml_mobile/harness/rt_out.aln). The no-libc AArch64 layer and the thread-pool audit callbacks are
+  Typed Alien-S, which removes about 220 lines of C.
 - The [online HTTP benchmark of AlienEmbed](ml-embed.md) against vLLM is now pure Alien and needs no Python client.
   It checks malformed AE01 frames and embeddings strictly, and leaves no server behind, even after `SIGKILL`.
 - The [AlienServe HTTP/SSE benchmark harness](ml-serve.md) now runs in pure Alien (`bench_harness_core.aln` with

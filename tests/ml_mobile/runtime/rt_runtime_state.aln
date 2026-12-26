@@ -64,6 +64,10 @@
 (extern-c c-pool-run-dyn "ampk_pool_run_dyn" ((pool c-ptr) (total u32) (fn c-ptr) (ctx c-ptr)) -> i32)
 (extern-c c-pool-destroy "ampk_pool_destroy" ((pool c-ptr)) -> void)
 (extern-c c-pool-audit-cb "mlm_pool_audit_cb" ((kind u32)) -> c-ptr)
+;; The pool-audit leaves behind those callbacks. The u64 types let a test put garbage above each uint32_t argument.
+(extern-c x-huge "mlm_pool_huge" ((ctx c-ptr) (tid u64) (begin u64) (end u64)) -> i32)
+(extern-c x-noop "mlm_pool_noop" ((ctx c-ptr) (tid u64) (begin u64) (end u64)) -> i32)
+(extern-c x-exact "mlm_pool_exact" ((ctx c-ptr) (tid u64) (begin u64) (end u64)) -> i32)
 (extern-c c-e3-hex-op "ampk_ffi_e3_hex_op"
   ((hex c-ptr) (hlen i64) (dst c-ptr) (dlen i64) (arg i64) (mode i64)) -> i64)
 (extern-c c-e3-slot-op "ampk_ffi_e3_slot_op"
@@ -507,7 +511,7 @@
     ok))
 
 ;; --state mode: execute all state-machine, force_tier, framing, tamper, FIFO, stub, and NaN recovery checks.
-(def- run-state ((good-path str) (nan-path str)) -> i64 (!io !fs-ro !ffi)
+(def- run-state ((good-path str) (nan-path str)) -> i64 (!io !fs !ffi)
   (let ((sf (fc/slurp-file good-path)))
     (cond
       ((= (car sf) 0)
@@ -558,7 +562,7 @@
     (build-mountinfo-text dummy (fx- n 1) (cons dummy acc))))
 
 ;; Verify mountinfo cgroup2 parsing when the entry crosses a 4096-byte read() chunk boundary (portable POSIX file FD).
-(def- check-mountinfo-cg2 ((pkg str)) -> bool (!io !ffi)
+(def- check-mountinfo-cg2 ((pkg str)) -> bool (!io !fs !ffi)
   (let* ((dummy "22 1 0:21 / /proc rw,nosuid - proc proc rw\n")
          (n-rep (fx/ 4070 (len dummy)))
          (txt (build-mountinfo-text dummy n-rep nil))
@@ -574,7 +578,7 @@
              ((not (write-raw-file mnt-path tbuf tlen))
               (progn (c-unlink mnt-path) (print-err "[FAIL] mountinfo temp file write failed") nil))
              (t
-              (let ((fd (fc/fd-open mnt-path 0)))
+              (let ((fd (fc/open-ro mnt-path)))
                 (c-unlink mnt-path)
                 (if (fx< fd 0)
                   (progn (print-err "[FAIL] mountinfo temp file open failed") nil)
@@ -866,7 +870,7 @@
     (if ok t (progn (print-err "[FAIL] open_native.aln boundary checks failed") nil))))
 
 ;; --admission mode: verify COPY/MAP budget invariants, ceiling enforcement, hook ledger accounting, and mountinfo regression.
-(def- run-admission ((pkg str)) -> i64 (!io !fs-ro !ffi)
+(def- run-admission ((pkg str)) -> i64 (!io !fs !ffi)
   (let ((sf (fc/slurp-file pkg)))
     (if (= (car sf) 0)
       (progn (print-err (cat "[FAIL] cannot read " pkg)) 1)
@@ -950,8 +954,8 @@
 ;; ampk_pool_run* observes every worker's seq_cst done_gen and executes an acquire fence before returning.
 (def- pool-check-huge-one ((mem int) (nt i64) (tot i64) (dyn i64) (cb-huge int) (hc int)) -> bool (!io !ffi)
   (ffi-memset hc 0 24)
-  (ffi-write-i32 hc 16 tot)
-  (let* ((w-ok (fx= (ffi-read-u32 hc 16) tot))
+  (ffi-write-u64 hc 16 tot)
+  (let* ((w-ok (= (ffi-read-u64 hc 16) tot))
          (rc (if (fx= dyn 1) (c-pool-run-dyn mem tot cb-huge hc) (c-pool-run mem tot cb-huge hc)))
          (got (ffi-read-u64 hc 0))
          (calls (ffi-read-u64 hc 8)))
@@ -961,6 +965,29 @@
         (print-err (cat "[FAIL] pool-audit: huge dyn=" (cat (str dyn) (cat " nt=" (cat (str nt)
                    (cat " total=" (cat (str tot) (cat " rc=" (cat (str rc) (cat " got=" (str got)))))))))))
         nil))))
+
+;; Call the leaves directly with garbage above every uint32_t argument, which both LP64 ABIs allow a C caller to pass:
+;; items [3, 9) of 10 are counted once, end > total and end < begin are refused, and fail_item stops the chunk.
+(def- pool-check-dirty-args ((hc int) (ec int) (post int)) -> bool (!io !ffi)
+  (ffi-memset hc 0 24) (ffi-write-u64 hc 16 10)
+  (ffi-memset ec 0 264) (ffi-write-i32 ec 256 10) (ffi-write-i32 ec 260 -1)
+  (ffi-write-u64 post 0 0)
+  (let* ((tid 18446744069414584321)
+         (b (lambda ((i i64)) -> int (+ i 90194313216)))
+         (e (lambda ((i i64)) -> int (+ i 188978561024)))
+         (hug (list (x-huge hc tid (b 3) (e 9)) (x-huge hc tid (b 3) (e 11)) (x-huge hc tid (b 9) (e 3))))
+         (nop (list (x-noop post tid (b 3) (e 9)) (x-noop 0 tid (b 3) (e 9))))
+         (exa (list (x-exact ec tid (b 3) (e 9)) (x-exact ec tid (b 3) (e 11)) (x-exact ec tid (b 9) (e 3))))
+         (seen (list (ffi-read-u32 ec 8) (ffi-read-u32 ec 12) (ffi-read-u32 ec 32) (ffi-read-u32 ec 36)))
+         (_ (ffi-write-i32 ec 260 4))
+         (bad (x-exact ec tid (b 3) (e 9))))
+    (if (and (equal hug (list 0 1 1)) (= (ffi-read-u64 hc 0) 6) (= (ffi-read-u64 hc 8) 3)
+             (equal nop (list 0 0)) (= (ffi-read-u64 post 0) 6)
+             (equal exa (list 0 1 1)) (equal seen (list 0 1 1 0))
+             (fx= bad 5) (fx= (ffi-read-u32 ec 12) 2) (fx= (ffi-read-u32 ec 16) 1))
+      t
+      (progn (print-err (cat "[FAIL] pool-audit: dirty uint32_t arguments " (str hug) (str nop) (str exa) (str seen)
+                             (str bad))) nil))))
 
 ;; Verify static + dynamic 64-bit cursors across all near-UINT32_MAX totals.
 (def- pool-check-huge-all ((mem int) (nt i64) (totals (list i64)) (cb-huge int) (hc int)) -> bool (!io !ffi)
@@ -1435,6 +1462,7 @@
              ((not (fx= (c-pool-run mem 16 (ffi-null-ptr) (ffi-null-ptr)) (err-arg)))
               (progn (print-err "[FAIL] pool-audit: NULL fn accepted") nil))
              (t (and (check-e3-host-leaves)
+                     (pool-check-dirty-args hc ec post)
                      (pool-check-nts mem (list 2 4 8) cb-huge cb-noop cb-ex hc ec post))))))
     (fc/xfree mem)
     (fc/xfree post)
@@ -1451,7 +1479,7 @@
   2)
 
 ;; Entrypoint: dispatch --state, --admission, and --pool-audit modes.
-(def xa-cli-main () -> i64 (!io !fs-ro !ffi)
+(def xa-cli-main () -> i64 (!io !fs !ffi)
   (let* ((argv (sys-argv))
          (n (len argv)))
     (cond

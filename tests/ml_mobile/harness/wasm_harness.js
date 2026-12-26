@@ -35,15 +35,16 @@ if (arg.length > 256) fail('CLI argument exceeds 255 bytes', 2);
 const memory = new WebAssembly.Memory({ initial: replay ? max : 2048, maximum: max });
 const decoder = new TextDecoder();
 let stdout, stderr;
-function hx_js_write(fd, ptr, len) {
-  const text = decoder.decode(new Uint8Array(memory.buffer, ptr, len));
+function write(fd, ptr, len) {
+  const text = decoder.decode(new Uint8Array(memory.buffer, ptr, Number(len)));
   if (!replay || fd === 2) (fd === 2 ? process.stderr : process.stdout).write(text);
   if (replay && fd === 2) stderr += text;
   if (replay && fd !== 2) stdout += text;
+  return len;
 }
 function load(path, imports) {
   const mod = new WebAssembly.Module(fs.readFileSync(path));
-  return new WebAssembly.Instance(mod, { env: { memory, hx_js_write, ...imports } }).exports;
+  return new WebAssembly.Instance(mod, { env: { memory, write, ...imports } }).exports;
 }
 const c = load(cPath, {}), a = load(aPath, c);
 a.alien_lib_init();

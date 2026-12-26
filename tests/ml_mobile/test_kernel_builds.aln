@@ -49,14 +49,14 @@
 ;; Test files this suite executes by group (read by check-test-hygiene.aln and consumed via inputs-of).
 (def- suite-inputs () -> (list (pair str (list str)))
   (list (cons "fenv-hosted" (list "tests/ml_mobile/fenv_test.c"))
-        (cons "dispatch-hosted" (list "tests/ml_mobile/harness/dispatch_bridge.c" "tests/ml_mobile/harness/harness_hosted.c"))
         (cons "fenv-main" (list "tests/ml_mobile/fenv_test.c"))
         (cons "fenv-aln" (list "tests/ml_mobile/harness/rt_fenv_test.aln"))
         (cons "dispatch-main" (list "tests/ml_mobile/harness/dispatch_bridge.c"))
         (cons "dispatch-aln" (list "tests/ml_mobile/harness/rt_dispatch_test.aln"))
         (cons "dispatch-wasm-aln" (list "tests/ml_mobile/harness/rt_dispatch_wasm.aln"))
-        (cons "guard-hosted" (list "tests/ml_mobile/harness/harness_hosted.c"))
         (cons "guard-aln" (list "tests/ml_mobile/harness/rt_guard_test.aln"))
+        (cons "out-aln" (list "tests/ml_mobile/harness/rt_out_test.aln"))
+        (cons "short-write" (list "tests/ml_mobile/harness/rt_short_write.aln"))
         (cons "mem" (list "tests/ml_mobile/harness/rt_freestanding_mem.aln"))
         (cons "io" (list "tests/ml_mobile/harness/rt_nolibc.aln"))
         (cons "nolibc" (list "tests/ml_mobile/harness/nolibc_start.c"))
@@ -482,6 +482,21 @@
     (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "-Os" "--strict-types" "--verify-ir" "--caps" "ffi,io"
                        "--target" tgt "--file" src "--out-obj" out) "")))
 
+;; Run rt_out.aln against a write(2) that takes only part of each request; returns failure count.
+(def- short-write-test ((dir str)) -> i64 (!io !fs-ro !exec)
+  (let ((cc (or (sh/sys-which "clang") (sh/sys-which "gcc"))) (tgt (tc/host-alien-target))
+        (obj (cat dir "/rt-out-test.o")) (bin (cat dir "/out-test")))
+    (if (or (null cc) (equal tgt ""))
+      (skip "harness output after short writes: no C compiler or unsupported host alien target")
+      (let* ((a (compile-alien-kobj tgt (input-of "out-aln") obj))
+             (leaf (tc/leaf-obj (input-of "short-write") tgt dir (list "--allow-static-mut")))
+             (l (if (fx= (at a 0) 0)
+                  (sh/exec-cmd (cons cc (append (list obj leaf) (append (tc/host-link-libs) (list "-o" bin)))) "") a))
+             (r (if (fx= (at l 0) 0) (sh/exec-cmd (list bin) "") l)))
+        (if (fx= (at r 0) 0)
+          (progn (print "[PASS] harness output after short writes: complete, in order, at most 4096 bytes a call") 0)
+          (progn (print-err (cat "[FAIL] harness output after short writes: rc " (str (at r 0)) " " (at r 2))) 1))))))
+
 ;; Link native FP-environment and dispatch tests against shipped libampk.a and run them; returns failure count.
 (def- archive-link-tests ((dir str)) -> i64 (!io !fs !fs-ro !exec)
   (let ((cc (or (sh/sys-which "clang") (sh/sys-which "gcc"))) (lib (cat dir "/shipped/libampk.a")))
@@ -498,7 +513,7 @@
                    (t (sh/exec-cmd (cons cc (append (base-flags) (cons "-O2" (append (host-isa nil) (append (inputs-of
                        "fenv-hosted") flink))))) ""))))
              (dc (cond ((equal tgt "") (vec 0 "" "")) ((not (fx= (at dac 0) 0)) dac)
-                   (t (let ((da (append (host-isa nil) (append (inputs-of "dispatch-hosted") dlink))))
+                   (t (let ((da (append (host-isa nil) (append (inputs-of "dispatch-main") dlink))))
                         (sh/exec-cmd (cons cc (append (base-flags) (cons "-O2" da))) ""))))))
         (fx+ (if (equal tgt "")
                (skip "FP environment test linked against libampk.a: unsupported host alien target")
@@ -654,7 +669,8 @@
                      (let ((fa (tc/audit-freestanding-targets (input-of "open-native") (input-of "metal-native")
                                  (list "x86-64-linux" "x86-64-linux-android" "aarch64-linux" "aarch64-linux-android"
                                        "aarch64-apple-darwin" "aarch64-apple-ios" "aarch64-apple-ios-sim") dir)))
-                       (fx+ (fx+ (car fa) (fx* (cdr fa) (tc/skip-mark))) (archive-link-tests dir)))))
+                       (fx+ (fx+ (car fa) (fx* (cdr fa) (tc/skip-mark)))
+                            (fx+ (short-write-test dir) (archive-link-tests dir))))))
                 (fx+ (fx+ (layout-fixtures) (if (null cl) 0 (decoded-canaries cl od dir)))
                 (cond
                   ((null cl) (skip "shipped-object audit canary: clang not found"))
@@ -1122,13 +1138,13 @@
                      (s/split-ws "--no-entry --import-memory --global-base=67108864 -z stack-size=262144")
                      (append (s/split-ws "--gc-sections --strip-all --compress-relocations -O2")
                        (pref-exp (s/split-ws (bytes-concat
-                         (list "hx_puts hx_wasm_buffer hx_wasm_capacity hx_wasm_arg_buffer hx_scratch_base"
+                         (list "hx_wasm_buffer hx_wasm_capacity hx_wasm_arg_buffer hx_scratch_base"
                                " hx_scratch_cap hx_stack_low dt_target_kind"
                                " dt_scalar_tier dt_detect_feats dt_select_detected dt_select_forced"
                                " ampk_find_tier dt_tier_supported dt_sym_count dt_sym_name dt_sym_addr"
                                " hx_ptr_width hx_quant hx_dot_f32 hx_dot_qa hx_dot_l3 hx_dot_l1 hx_dot_mt"
                                " dt_dot_q8_4r dt_dot_q8_l2_rg"
-                               " dt_dot_qk_mt dt_dot_qk_4r hx_buf_alloc hx_buf_free")))))))
+                               " dt_dot_qk_mt dt_dot_qk_4r")))))))
              (dw-s (cat dir "/dispatch-simd.wasm")) (dw-r (cat dir "/dispatch-rel.wasm"))
              (l1 (if (fx= (at ca 0) 0)
                    (sh/exec-cmd (cons ld (append lexp (append (list "-o" dw-s do-s mem) sc-w32 s-ob))) "") ca))
@@ -1350,13 +1366,13 @@
                        flink)))) ""))))
              (gbin (cat dir (cat "/guard-test-" name)))
              (glink (append (append e10s (list dp i8 obj gobj)) (append (tc/host-link-libs) (list "-lm" "-o" gbin))))
-             (gsrcs (cons "-DAMPK_GUARD_BRIDGE" (append (native-units) (append (inputs-of "guard-hosted") glink))))
+             (gsrcs (append (native-units) (append (inputs-of "dispatch-main") glink)))
              (c4 (cond ((not has-al) (vec 0 "" "")) ((not (fx= (at c1b 0) 0)) c1b) ((not (fx= (at gac 0) 0)) gac)
                    (t (sh/exec-cmd (cons cc (append base gsrcs)) ""))))
              (dbin (cat dir (cat "/dispatch-test-" name)))
              (dlink (append (append e10s (list dp i8 obj dobj)) (append (tc/host-link-libs) (list "-lm" "-o" dbin))))
              (c3 (cond ((not has-al) (vec 0 "" "")) ((not (fx= (at c1b 0) 0)) c1b) ((not (fx= (at dac 0) 0)) dac)
-                   (t (let ((da (append (native-units) (append (inputs-of "dispatch-hosted") dlink))))
+                   (t (let ((da (append (native-units) (append (inputs-of "dispatch-main") dlink))))
                         (sh/exec-cmd (cons cc (append base da)) ""))))))
         (fx+ (fx+ (if has-al
                     (fx+ (fenv-native-tiers name c2 bin (native-tiers))
@@ -1394,7 +1410,7 @@
 (def- fenv-report ((label str) (c (vec any)) (argv (list str))) -> i64 (!io !fs-ro !exec)
   (fenv-report-want label c argv ""))
 
-;; Link one freestanding AArch64 test program (static, no libc) with custom compiler flags and optional Alien .o.
+;; Link one freestanding AArch64 test program (static, no libc) with custom compiler flags and its Alien .o.
 (def- build-a64-test-flags ((cl str) (lld str) (main-src str) (extra (list str)) (aln-o str) (bin str)) -> (vec any)
     (!io !fs-ro !exec)
   (let* ((tgt (append (list "--target=aarch64-linux-gnu" "-march=armv8-a" "-ffreestanding" "-fno-stack-protector")
@@ -1408,12 +1424,11 @@
          (c3 (if (fx= (at c2 0) 0) (sh/exec-cmd (cons cl (append (base-flags) (append (list "--target=aarch64-linux-gnu"
              "-march=armv8.2-a+dotprod+i8mm" "-ffreestanding" "-fno-stack-protector") (append extra (list "-c"
              "ext/ml_mobile/ampk_tier_i8mm.c" "-o" i8))))) "") c2))
-         (nf (if (equal main-src "") (list "-DAMPK_GUARD_BRIDGE") nil))
          (e10a (cdr (tc/build-e10-leaves "aarch64-none" "scalar" (sh/dirname bin))))
-         (tail (append e10a (tc/nolibc-objs (input-of "mem") (input-of "io") (sh/dirname bin)) (if (equal aln-o "") (list (input-of "nolibc") dp i8 fenv "-o" bin)
-                              (append nf (list (input-of "nolibc") aln-o dp i8 fenv "-o" bin)))))
+         (tail (append e10a (tc/nolibc-objs (input-of "mem") (input-of "io") (sh/dirname bin))
+                       (list (input-of "nolibc") aln-o dp i8 fenv "-o" bin)))
          (srcs (append (cons "-nostdlib" (cons "-static" (cons (cat "--ld-path=" lld) (native-units))))
-                       (if (equal main-src "") tail (cons main-src tail)))))
+                       (cons main-src tail))))
     (if (not (fx= (at c3 0) 0)) c3
       (sh/exec-cmd (cons cl (append (base-flags) (append tgt srcs))) ""))))
 
@@ -1438,10 +1453,12 @@
                     "dispatch-main") da64 dbin) dac))
                 (ga64 (cat dir "/rt-guard-a64.o")) (gac (compile-alien-kobj "aarch64-linux" (input-of "guard-aln")
                     ga64))
-                (gbin (cat dir "/guard-test-a64")) (gc (if (fx= (at gac 0) 0) (build-a64-test cl lld "" ga64 gbin) gac))
+                (gbin (cat dir "/guard-test-a64")) (gc (if (fx= (at gac 0) 0) (build-a64-test cl lld (input-of
+                    "dispatch-main") ga64 gbin) gac))
                 (gubin (cat dir "/guard-test-a64-ubsan"))
                 (ubf (list "-O1" "-fsanitize=undefined" "-fsanitize-trap=undefined"))
-                (guc (if (fx= (at gac 0) 0) (build-a64-test-flags cl lld "" ubf ga64 gubin) gac)))
+                (guc (if (fx= (at gac 0) 0) (build-a64-test-flags cl lld (input-of "dispatch-main") ubf ga64
+                    gubin) gac)))
            (fx+ (fx+ (fx+ (fx+ (guard-tiers "guard test aarch64" gc (list qemu "-cpu" "max" gbin) (list "scalar" "neon"
                "dotprod" "i8mm"))
                                (guard-tiers "guard test aarch64 UBSan" guc (list qemu "-cpu" "max" gubin) (list "scalar"

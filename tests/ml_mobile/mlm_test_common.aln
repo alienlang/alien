@@ -18,7 +18,7 @@
           e10-prof-objs e10-shipping-objs e10-member-names fs-member-names fp-link-a64 fp-link-wasm
           build-metal-native-obj build-metal-e3-obj build-metal-apple-e3-obj open-native-objs
           audit-freestanding-targets obj-symtab-hidden-ok-p disasm-audit-ok-p find-llvm-bin view-obj plan-obj layout-obj
-          wt-obj runtime-leaves text-native-objs nolibc-objs wasm-mem-obj
+          wt-obj runtime-leaves text-native-objs nolibc-objs leaf-obj wasm-mem-obj
           strip-index first-diff at-list compare-verdicts
           canary-run mutate-source mutant-outcome memory-cap
           check-header-constants wasm-mem-grow-count wasm-opcode-counts
@@ -589,6 +589,9 @@
   (def nolibc-objs ((mem str) (io str) (dir str)) -> (list str) !exec
     (list (harness-obj mem "aarch64-linux" dir nil)
           (harness-obj io "aarch64-linux" dir (list "--allow-syscall" "--allow-static-mut"))))
+
+  ;; One Typed Alien-S test leaf file with the authority flags it needs.
+  (def leaf-obj ((src str) (tgt str) (dir str) (flags (list str))) -> str !exec (harness-obj src tgt dir flags))
 
   ;; Wasm32 shares the byte operations but needs neither syscall nor static authority.
   (def wasm-mem-obj ((src str) (dir str)) -> str !exec (harness-obj src "wasm32-none" dir nil))

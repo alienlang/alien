@@ -32,14 +32,6 @@ extern int64_t alien_q8_0_bench_gemv_resident(const uint8_t *w, const uint8_t *a
                                               int64_t iters, float *out);
 
 #if defined(AMPK_NOLIBC)
-extern int64_t hx_key_create(uint32_t *);
-extern int64_t hx_key_set(int64_t, void *);
-extern void *hx_key_get(int64_t);
-int pthread_key_create(unsigned *k, void (*dtor)(void *)) { (void)dtor; return (int)hx_key_create(k); }
-int pthread_key_delete(unsigned k) { hx_key_set(k, 0); return 0; }
-void *pthread_getspecific(unsigned k) { return hx_key_get(k); }
-int pthread_setspecific(unsigned k, const void *v) { return (int)hx_key_set(k, (void *)(uintptr_t)v); }
-int pthread_join(unsigned long t, void **ret) { (void)t; if (ret) *ret = 0; return 0; }
 typedef struct { long tv_sec, tv_nsec; } w7_timespec;
 static uint64_t now_ns(void) {
     w7_timespec ts = {0, 0};

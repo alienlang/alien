@@ -1,5 +1,5 @@
-/* Minimal I/O and guard-page helpers for Pure-Alien ml_mobile harnesses across hosted POSIX
- * (harness_hosted.c), freestanding AArch64 (nolibc_start.c), and Wasm32 (harness_wasm.c). */
+/* C ABI pins, typed tier calls and memset/memcmp adapters for the Pure-Alien ml_mobile harnesses on hosted POSIX,
+ * freestanding AArch64 (nolibc_start.c) and Wasm32 (harness_wasm.c). Their I/O is rt_io.aln and rt_out.aln. */
 #ifndef HARNESS_IO_H
 #define HARNESS_IO_H
 
@@ -59,36 +59,5 @@ extern int64_t hx_compare(const uint8_t *, const uint8_t *, size_t);
 void *memset(void *d, int v, size_t n) { return hx_fill(d, v, n); }
 int memcmp(const void *a, const void *b, size_t n) { return (int)hx_compare(a, b, n); }
 #endif
-
-/* String length (freestanding, no <string.h>). */
-static inline size_t hx_len(const char *s) {
-    size_t n = 0;
-    while (s[n]) n++;
-    return n;
-}
-
-/* Write a NUL-terminated string to fd 1 (stdout) or 2 (stderr). */
-void hx_puts(int fd, const char *s);
-
-/* Fixed-width Alien ABI on every target, including Wasm32: read a whole static-buffer file, or return -1. */
-int64_t hx_read_file(const char *path, char **out);
-
-/* bytes accessible bytes ending flush against a trailing PROT_NONE guard page (or NULL if unsupported). */
-void *hx_guarded(uint64_t bytes);
-
-/* bytes accessible bytes starting flush after a leading PROT_NONE guard page (or NULL if unsupported). */
-void *hx_guarded_lead(uint64_t bytes);
-
-/* Allocate untyped workspace storage (mmap on hosted/AArch64; unused on wasm32). */
-void *hx_alloc_untyped(size_t bytes);
-
-/* Release a mapping acquired via hx_guarded (lead=0), hx_guarded_lead (lead=1), or hx_alloc_untyped (lead=0). */
-void hx_guarded_free(void *ptr, uint64_t bytes, int lead);
-
-/* Allocate a zeroed C-facing scratch buffer (independent heap redzones on hosted builds). */
-void *hx_buf_alloc(uint32_t bytes);
-
-/* Release a buffer acquired via hx_buf_alloc. */
-void hx_buf_free(void *ptr, uint32_t bytes);
 
 #endif /* HARNESS_IO_H */

@@ -4,11 +4,9 @@
 ;;; through the minimal C11 bridge tests/ml_mobile/harness/dispatch_bridge.c.
 
 (module rt_dispatch_core
-  (export run-dispatch-test native-buf-alloc native-buf-free)
+  (export run-dispatch-test)
+  (import rt_out :only (x-puts))
 
-  (extern-c x-puts "hx_puts" ((fd i32) (s c-str)) -> void)
-  (extern-c x-buf-alloc "hx_buf_alloc" ((bytes u32)) -> c-ptr)
-  (extern-c x-buf-free "hx_buf_free" ((ptr c-ptr) (bytes u32)) -> void)
   (extern-c x-tgt-kind "dt_target_kind" () -> i32)
   (extern-c x-scalar-tier "dt_scalar_tier" () -> c-ptr)
   (extern-c x-feats "dt_detect_feats" () -> i32)
@@ -55,12 +53,6 @@
     (let ((slot (cond ((fx= op 0) 10) ((fx= op 1) 3) ((fx= op 2) 18) ((fx= op 3) 19) (t -1))))
       (if (and (fx>= slot 0) (not (= (x-slot psz tr slot) 0))) 1 0)))
 
-  ;; Allocate one zeroed buffer via native hx_buf_alloc (calloc on hosted, mmap on AArch64).
-  (def native-buf-alloc ((n i64)) -> int !ffi (x-buf-alloc n))
-
-  ;; Release one buffer via native hx_buf_free (no-op for NULL).
-  (def native-buf-free ((p int) (n i64)) -> i64 !ffi (if (not (= p 0)) (x-buf-free p n) nil) 0)
-
   ;; Release every (ptr . bytes) entry in ps using free-fn (caller passes reverse acquisition order).
   (def- free-bufs ((free-fn (fn (int i64) i64 !ffi)) (ps (list (pair int i64)))) -> i64 !ffi
     (if (null ps) 0
@@ -86,7 +78,7 @@
   ;; Extract pointer vector from an allocated (ptr . bytes) list.
   (def- ptrs-vec ((ps (list (pair int i64)))) -> (vec int) (ptrs-vec-loop ps (vec)))
 
-  ;; Write string to stdout (fd=1) or stderr (fd=2) via portable hx_puts (works on x64, AArch64, Wasm32).
+  ;; Write string to stdout (fd=1) or stderr (fd=2) via rt_out.aln (works on x64, AArch64, Wasm32).
   (def- puts ((fd i64) (s str)) -> i64 !ffi (x-puts fd s) 0)
 
   ;; Copy n bytes from src+so to dst+do.

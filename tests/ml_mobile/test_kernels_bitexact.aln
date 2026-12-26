@@ -1108,7 +1108,7 @@
 ;; The test files this suite executes, by group. The manifest audit (tools/scripts/check-test-hygiene.aln)
 ;; reads only this table, and the builds below take every tests/ml_mobile path from it through inputs-of.
 (def- suite-inputs () -> (list (pair str (list str)))
-  (list (cons "harness-hosted" (list "tests/ml_mobile/harness/kernels_bridge.c" "tests/ml_mobile/harness/harness_hosted.c"))
+  (list (cons "harness-hosted" (list "tests/ml_mobile/harness/kernels_bridge.c"))
         (cons "mem" (list "tests/ml_mobile/harness/rt_freestanding_mem.aln"))
         (cons "io" (list "tests/ml_mobile/harness/rt_nolibc.aln"))
         (cons "harness-nolibc" (list "tests/ml_mobile/harness/kernels_bridge.c" "tests/ml_mobile/harness/nolibc_start.c"))
@@ -1139,7 +1139,7 @@
     ((sh/file-p out) (vec 0 "" ""))
     ((equal tgt "") (vec 1 "" "unsupported host alien target"))
     (t (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "-O2" "--strict-types" "--verify-ir"
-                          "--caps" "ffi,io" "--target" tgt "--file" (input-of "harness-aln")
+                          "--caps" "ffi,io,fs" "--target" tgt "--file" (input-of "harness-aln")
                           "--out-obj" out) ""))))
 
 ;; Build the hosted harness with cc and extra flags into bin: the compile result #(rc out err).
@@ -1417,10 +1417,9 @@
              (bytes-concat
                (list "--no-entry --import-memory --global-base=67108864"
                      " -z stack-size=262144 --gc-sections"
-                     " --export=hx_puts --export=hx_wasm_buffer --export=hx_wasm_capacity"
+                     " --export=hx_wasm_buffer --export=hx_wasm_capacity"
                      " --export=hx_wasm_arg_buffer --export=hx_scratch_base --export=hx_scratch_cap"
-                     " --export=hx_stack_low --export=hx_guarded --export=hx_guarded_free"
-                     " --export=hx_buf_alloc --export=hx_buf_free"
+                     " --export=hx_stack_low"
                      " --export=ampk_find_tier"
                      " --export=ampk_fenv_enter --export=ampk_fenv_leave --export=ampk_fenv_read"
                      " --export=hx_set_hostile --export=hx_reset --export=hx_set_mode --export=hx_ptr_width"

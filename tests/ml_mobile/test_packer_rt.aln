@@ -1318,7 +1318,7 @@
                 (hobj (cat dir "/rt_runtime_alien.o"))
                 (hbin (cat dir "/rt_harness"))
                 (ha (if (fx= (at mkr 0) 0)
-                      (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--strict-types" "--caps" "ffi,io,fs-ro,actors"
+                      (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--strict-types" "--caps" "ffi,io,fs,actors"
                                          "--target" tgt "--file" (input-of "rt-al") "--out-obj" hobj) "")
                       mkr))
                 (hc (if (fx= (at ha 0) 0)

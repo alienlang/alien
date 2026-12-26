@@ -1,0 +1,25 @@
+;;; tests/ml_mobile/harness/rt_out_test.aln -- Checks rt_out.aln against a write(2) that accepts only part of each
+;;; request (rt_short_write.aln). It reports by exit status alone, because print may use the same write.
+
+(import rt_out :only (x-puts))
+(extern-c state "short_write_state" ((i i64)) -> i64)
+
+;; Byte i of the test message; the period 89 divides neither the write limit nor the chunk size.
+(def- pattern ((i i64)) -> i64 (fx+ 33 (fxmod (fx* i 7) 89)))
+;; The first n bytes of the message, built from the end.
+(def- message ((n i64) (acc (list str))) -> str
+  (if (fx= n 0) (bytes-concat acc) (message (fx- n 1) (cons (bytes-byte (pattern (fx- n 1))) acc))))
+;; True iff bytes i..n of the message were taken in order.
+(def- taken-p ((i i64) (n i64)) -> bool !ffi (or (fx>= i n) (and (fx= (state i) (pattern i)) (taken-p (fx+ i 1) n))))
+
+;; Each message arrives whole, or as its first 8192 bytes once write makes no progress. No request is longer than a
+;; 4096-byte chunk, which bounds what a resumed write copies.
+(def- lengths-ok ((ns (list i64))) -> bool !ffi
+  (or (null ns)
+      (let ((n (car ns)))
+        (state -3)
+        (x-puts 1 (message n nil))
+        (and (fx= (state -1) (if (fx> n 8192) 8192 n)) (taken-p 0 (state -1)) (lengths-ok (cdr ns))))))
+
+(def main () -> i64 !ffi
+  (if (and (lengths-ok (list 0 1 1000 1001 4096 4097 8192 9000)) (fx= (state -2) 4096)) 0 1))

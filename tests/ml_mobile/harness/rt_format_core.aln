@@ -1,38 +1,30 @@
 ;;; tests/ml_mobile/harness/rt_format_core.aln -- Shared Pure-Alien structural format & plan validator
 ;;; harness core (tests/ml_mobile/test_format.aln, test_plan.aln, tests/tooling/run_sanitizers_test.aln).
 ;;; Runs identically on hosted x86-64, freestanding AArch64, and Wasm32. format_bridge.c pins the C ABI, and each
-;;; entry point supplies slot-fn (staging storage by slot) and plan-fn (ampk_validate_plan_full, which takes a size_t).
+;;; entry point supplies plan-fn (ampk_validate_plan_full, which takes a size_t) and the staging storage: guard pages
+;;; from rt_format_harness.aln on native targets, a static arena from rt_format_wasm.aln on Wasm32.
 
 (module rt_format_core
-  (export format-run-buf format-run-cli)
+  (export format-run-buf replay-loop make-FhState FhState-has-guards FhState-work
+          k-prefix-cap k-tensors-cap k-plan-cap k-memplan-cap k-pi-size k-diag-size k-work-cap)
+  (import rt_out :only (x-puts))
 
-  (extern-c x-puts "hx_puts" ((fd i32) (s c-str)) -> void)
-  ;; Fixed-width guard ABI on every target. Wasm returns no mapping and uses static slots instead.
-  (extern-c x-trailing "hx_guarded" ((bytes u64)) -> c-ptr)
-  (extern-c x-leading "hx_guarded_lead" ((bytes u64)) -> c-ptr)
-  (extern-c x-guarded-free "hx_guarded_free" ((ptr c-ptr) (bytes u64) (lead i32)) -> void)
-  (extern-c x-buf-alloc "hx_buf_alloc" ((bytes u32)) -> c-ptr)
-  (extern-c x-buf-free "hx_buf_free" ((ptr c-ptr) (bytes u32)) -> void)
-  (extern-c x-read-file "hx_read_file" ((path c-str) (out8 c-ptr)) -> i64)
   (extern-c x-val-prefix "ampk_validate_prefix" ((pre c-ptr) (obs u64) (w32 i32) (pi c-ptr) (diag c-ptr)) -> i32)
   (extern-c x-val-tensors "ampk_validate_tensors" ((ten c-ptr) (tlen u64) (pi c-ptr) (diag c-ptr)) -> i32)
 
-  ;; Place the inaccessible page before or after the native buffer as requested by the canary.
-  (def- x-guarded ((n i64) (lead i64)) -> int !ffi (if (fx= lead 0) (x-trailing n) (x-leading n)))
-
   ;; Pinned prefix capacity (verified by _Static_assert in tests/ml_mobile/harness/format_bridge.c).
-  (def- k-prefix-cap () -> i64 1152)
+  (def k-prefix-cap () -> i64 1152)
   ;; Pinned TENSORS section capacity (verified by _Static_assert in tests/ml_mobile/harness/format_bridge.c).
-  (def- k-tensors-cap () -> i64 1064976)
+  (def k-tensors-cap () -> i64 1064976)
   ;; Pinned PLAN section capacity (verified by _Static_assert in tests/ml_mobile/harness/format_bridge.c).
-  (def- k-plan-cap () -> i64 6291600)
+  (def k-plan-cap () -> i64 6291600)
   ;; Pinned MEMPLAN section capacity (verified by _Static_assert in tests/ml_mobile/harness/format_bridge.c).
-  (def- k-memplan-cap () -> i64 33040)
+  (def k-memplan-cap () -> i64 33040)
   ;; sizeof(ampk_prefix_info) and sizeof(ampk_diag), equal on LP64 and ILP32 (pinned in format_bridge.c).
-  (def- k-pi-size () -> i64 576)
-  (def- k-diag-size () -> i64 16)
+  (def k-pi-size () -> i64 576)
+  (def k-diag-size () -> i64 16)
   ;; Pinned plan-validation workspace capacity (4 MiB).
-  (def- k-work-cap () -> i64 4194304)
+  (def k-work-cap () -> i64 4194304)
 
   ;; Held buffer state for trailing/leading guard placements plus diagnostics and workspace.
   (struct FhState
@@ -41,58 +33,21 @@
     (pl-tr int) (pl-ld int) (m-tr int) (m-ld int)
     (pi0 int) (pi1 int) (d0 int) (d1 int) (work int))
 
-  ;; Release every acquired guard-page mapping in reverse acquisition order; no-op for NULL slots.
-  (def- release-guards ((p-tr int) (p-ld int) (t-tr int) (t-ld int)
-                        (pl-tr int) (pl-ld int) (m-tr int) (m-ld int) (work int)) -> i64 !ffi
-    (if (not (= work 0)) (x-guarded-free work (k-work-cap) 0) nil)
-    (if (not (= m-ld 0)) (x-guarded-free m-ld (k-memplan-cap) 1) nil)
-    (if (not (= m-tr 0)) (x-guarded-free m-tr (k-memplan-cap) 0) nil)
-    (if (not (= pl-ld 0)) (x-guarded-free pl-ld (k-plan-cap) 1) nil)
-    (if (not (= pl-tr 0)) (x-guarded-free pl-tr (k-plan-cap) 0) nil)
-    (if (not (= t-ld 0)) (x-guarded-free t-ld (k-tensors-cap) 1) nil)
-    (if (not (= t-tr 0)) (x-guarded-free t-tr (k-tensors-cap) 0) nil)
-    (if (not (= p-ld 0)) (x-guarded-free p-ld (k-prefix-cap) 1) nil)
-    (if (not (= p-tr 0)) (x-guarded-free p-tr (k-prefix-cap) 0) nil)
-    0)
-
   ;; Validate PLAN and MEMPLAN with a deliberately misaligned workspace; AMPK_ERR_ARG (1) without one.
   (def- val-plan ((plan-fn (fn (int i64 int i64 int i64 int int i64 int) i64 !ffi))
                   (plan int) (pllen i64) (mem int) (mlen i64) (ten int) (tlen i64)
                   (pi int) (work int) (r1-ws i64) (diag int)) -> i64 !ffi
     (if (= work 0) 1 (funcall plan-fn plan pllen mem mlen ten tlen pi (ffi-ptr-add work 1) r1-ws diag)))
 
-  ;; Allocate staging buffers (guarded on native, slot-fn storage + lazy work on Wasm32); native passes pi/diag.
-  ;; Slots: 0 prefix, 1 TENSORS, 2 PLAN, 3 MEMPLAN, 4 ampk_prefix_info, 5 ampk_diag, 6 native workspace.
-  (def- init-state ((slot-fn (fn (i64 i64) int !ffi)) (need-guards bool)
-                    (pi0-in int) (pi1-in int) (d0-in int) (d1-in int)) -> (? FhState) !ffi
-    (let* ((p-tr (if need-guards (x-guarded (k-prefix-cap) 0) (funcall slot-fn 0 (k-prefix-cap))))
-           (p-ld (if need-guards (x-guarded (k-prefix-cap) 1) p-tr))
-           (t-tr (if need-guards (x-guarded (k-tensors-cap) 0) (funcall slot-fn 1 (k-tensors-cap))))
-           (t-ld (if need-guards (x-guarded (k-tensors-cap) 1) t-tr))
-           (pl-tr (if need-guards (x-guarded (k-plan-cap) 0) (funcall slot-fn 2 (k-plan-cap))))
-           (pl-ld (if need-guards (x-guarded (k-plan-cap) 1) pl-tr))
-           (m-tr (if need-guards (x-guarded (k-memplan-cap) 0) (funcall slot-fn 3 (k-memplan-cap))))
-           (m-ld (if need-guards (x-guarded (k-memplan-cap) 1) m-tr))
-           (work (if need-guards (funcall slot-fn 6 (k-work-cap)) 0))
-           (pi0 (if need-guards pi0-in (funcall slot-fn 4 (k-pi-size))))
-           (pi1 (if need-guards pi1-in pi0))
-           (d0 (if need-guards d0-in (funcall slot-fn 5 (k-diag-size))))
-           (d1 (if need-guards d1-in d0)))
-      (if (or (= p-tr 0) (= p-ld 0) (= t-tr 0) (= t-ld 0) (= pl-tr 0) (= pl-ld 0)
-              (= m-tr 0) (= m-ld 0) (= pi0 0) (= pi1 0) (= d0 0) (= d1 0) (and need-guards (= work 0)))
-        (progn
-          (if need-guards (release-guards p-tr p-ld t-tr t-ld pl-tr pl-ld m-tr m-ld work) nil)
-          nil)
-        (make-FhState need-guards p-tr p-ld t-tr t-ld pl-tr pl-ld m-tr m-ld pi0 pi1 d0 d1 work))))
-
-  ;; Release every guard-page mapping owned by FhState (no-op on Wasm32; caller owns native scratch buffers).
-  (def- free-state ((st FhState)) -> i64 !ffi
-    (if (FhState-has-guards st)
-      (release-guards (FhState-p-tr st) (FhState-p-ld st) (FhState-t-tr st) (FhState-t-ld st)
-                      (FhState-pl-tr st) (FhState-pl-ld st) (FhState-m-tr st) (FhState-m-ld st)
-                      (FhState-work st))
-      nil)
-    0)
+  ;; Static staging storage without guard pages: slots 0 prefix, 1 TENSORS, 2 PLAN, 3 MEMPLAN, 4 ampk_prefix_info
+  ;; and 5 ampk_diag serve both placements. The 4 MiB workspace is allocated on first use.
+  (def- static-state ((slot-fn (fn (i64 i64) int !ffi))) -> (? FhState) !ffi
+    (let* ((p (funcall slot-fn 0 (k-prefix-cap))) (ten (funcall slot-fn 1 (k-tensors-cap)))
+           (pl (funcall slot-fn 2 (k-plan-cap))) (m (funcall slot-fn 3 (k-memplan-cap)))
+           (pi (funcall slot-fn 4 (k-pi-size))) (d (funcall slot-fn 5 (k-diag-size))))
+      (if (or (= p 0) (= ten 0) (= pl 0) (= m 0) (= pi 0) (= d 0))
+        nil
+        (make-FhState nil p p ten ten pl pl m m pi pi d d 0))))
 
   ;; Print verdict "rc check where" on fd.
   (def- put-verdict ((fd i64) (rc i64) (chk i64) (wh int)) -> i64 !ffi
@@ -185,7 +140,7 @@
             (t (cons -1 w2)))))))
 
   ;; Replay all fixture records in fix[0..size), printing or checking against exp[0..elen); returns (rc . work).
-  (def- (replay-loop !e) ((alloc-fn (fn (i64) int !e)) (plan-fn (fn (int i64 int i64 int i64 int int i64 int) i64 !ffi))
+  (def (replay-loop !e) ((alloc-fn (fn (i64) int !e)) (plan-fn (fn (int i64 int i64 int i64 int int i64 int) i64 !ffi))
                           (st FhState) (work int) (fix int) (size i64)
                           (pos i64) (idx i64) (has-exp bool) (exp int) (elen i64) (epos i64))
     -> (pair i64 int) (!ffi !e)
@@ -246,89 +201,14 @@
                                (x-puts 2 ", unlike the expected verdict\n") (cons 1 w1))
                         (replay-loop alloc-fn plan-fn st w1 fix size (fx+ p1 tot) (fx+ idx 1) t exp elen e3)))))))))))))
 
-  ;; Trigger the deliberate leading (lead=1) or trailing (lead=0) guard-page SIGSEGV canary.
-  (def- run-canary ((lead i64)) -> i64 !ffi
-    (let ((p (x-guarded 64 lead)))
-      (if (= p 0)
-        (progn (x-puts 2 "[FAIL] format harness canary: no guard page\n") 2)
-        (let ((x (if (not (fx= lead 0)) (ffi-read-u8 (ffi-ptr-add p -1) 0) (ffi-read-u8 p 64))))
-          (x-guarded-free p 64 lead)
-          (x-puts 2 "[FAIL] format harness canary: the guard page did not fault\n")
-          (fx+ 1 (fxand x 0))))))
-
-  ;; Release individually allocated CLI scratch buffers (no-op for NULL slots).
-  (def- release-cli-bufs ((pbox int) (pi0 int) (pi1 int) (d0 int) (d1 int) (pi-sz i64) (d-sz i64)) -> i64 !ffi
-    (if (not (= d1 0)) (x-buf-free d1 d-sz) nil)
-    (if (not (= d0 0)) (x-buf-free d0 d-sz) nil)
-    (if (not (= pi1 0)) (x-buf-free pi1 pi-sz) nil)
-    (if (not (= pi0 0)) (x-buf-free pi0 pi-sz) nil)
-    (if (not (= pbox 0)) (x-buf-free pbox 8) nil)
-    0)
-
-  ;; Placeholder allocator for native CLI (guarded work is pre-allocated by init-state).
-  (def- no-alloc ((n i64)) -> int !ffi (if (fx< n 0) 0 0))
-
   ;; Run directly over an in-memory fixture buffer (used by Wasm32 entry with lazy workspace alloc/free).
   (def (format-run-buf !e) ((alloc-fn (fn (i64) int !e)) (free-fn (fn (int i64) i64 !ffi))
                             (slot-fn (fn (i64 i64) int !ffi))
                             (plan-fn (fn (int i64 int i64 int i64 int int i64 int) i64 !ffi))
                             (fix int) (flen i64)) -> i64 (!ffi !e)
-    (let ((st (init-state slot-fn nil 0 0 0 0)))
+    (let ((st (static-state slot-fn)))
       (if (null st)
         (progn (x-puts 2 "[FAIL] format harness: scratch allocation failed\n") 2)
         (let ((res (replay-loop alloc-fn plan-fn st (FhState-work st) fix flen 0 0 nil 0 0 0)))
           (if (not (= (cdr res) 0)) (funcall free-fn (cdr res) (k-work-cap)) 0)
-          (car res)))))
-
-  ;; Native / freestanding CLI entry: FIXTURES [EXPECTED] | --canary lead|trail.
-  (def format-run-cli ((slot-fn (fn (i64 i64) int !ffi))
-                       (plan-fn (fn (int i64 int i64 int i64 int int i64 int) i64 !ffi))
-                       (argc i64) (a1 str) (a2 str)) -> i64 !ffi
-    (cond
-      ((and (fx= argc 3) (equal a1 "--canary"))
-       (cond
-         ((equal a2 "lead") (run-canary 1))
-         ((equal a2 "trail") (run-canary 0))
-         (t (x-puts 2 "usage: format_harness --canary lead|trail\n") 2)))
-      ((or (fx< argc 2) (fx> argc 3))
-       (x-puts 2 "usage: format_harness FIXTURES [EXPECTED] | format_harness --canary lead|trail\n") 2)
-      (t
-       (let* ((has-exp (fx= argc 3))
-              (pi-sz (k-pi-size))
-              (d-sz (k-diag-size))
-              (pbox (x-buf-alloc 8))
-              (pi0 (x-buf-alloc pi-sz))
-              (pi1 (x-buf-alloc pi-sz))
-              (d0 (x-buf-alloc d-sz))
-              (d1 (x-buf-alloc d-sz)))
-         (if (or (= pbox 0) (= pi0 0) (= pi1 0) (= d0 0) (= d1 0))
-           (progn
-             (release-cli-bufs pbox pi0 pi1 d0 d1 pi-sz d-sz)
-             (x-puts 2 "[FAIL] format harness: scratch allocation failed\n") 2)
-           (let* ((flen (x-read-file a1 pbox))
-                  (rc
-                    (if (fx< flen 0)
-                      (progn (x-puts 2 "[FAIL] cannot read the fixture file\n") 2)
-                      (let* ((raw (ffi-read-ptr pbox 0))
-                             (fix (x-guarded flen 0))
-                             (st (if (= fix 0) nil (init-state slot-fn t pi0 pi1 d0 d1))))
-                        (if (or (= fix 0) (null st))
-                          (progn
-                            (if (not (null st)) (free-state st) 0)
-                            (if (not (= fix 0)) (x-guarded-free fix flen 0) nil)
-                            (x-puts 2 "[FAIL] format harness: guard pages unavailable\n") 2)
-                          (let ((r
-                                  (progn
-                                    (if (fx> flen 0) (ffi-memcpy fix raw flen) nil)
-                                    (if (not has-exp)
-                                      (car (replay-loop no-alloc plan-fn st (FhState-work st) fix flen 0 0 nil 0 0 0))
-                                      (let ((elen (x-read-file a2 pbox)))
-                                        (if (fx< elen 0)
-                                          (progn (x-puts 2 "[FAIL] cannot read the expected verdicts\n") 2)
-                                          (car (replay-loop no-alloc plan-fn st (FhState-work st) fix flen 0 0 t
-                                                            (ffi-read-ptr pbox 0) elen 0))))))))
-                            (free-state st)
-                            (x-guarded-free fix flen 0)
-                            r))))))
-             (release-cli-bufs pbox pi0 pi1 d0 d1 pi-sz d-sz)
-             rc)))))))
+          (car res))))))

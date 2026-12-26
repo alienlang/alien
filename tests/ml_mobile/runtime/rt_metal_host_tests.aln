@@ -39,7 +39,7 @@
 
   ;; Test 1 part B: bad MSL hash, bad/NULL compile_opts_tag, zero allowance, and iOS-on-Mac rejection.
   (def- check-prefix-override-cases ((q-path str) (sp (vec int)) (cbox int) (opts int)
-                                     (cpu-tot int) (out-m int) (err int) (st int)) -> i64 (!io !fs-ro !ffi)
+                                     (cpu-tot int) (out-m int) (err int) (st int)) -> i64 (!io !fs !ffi)
     (let ((oe (fc/xalloc 192)) (nt-bi (fc/xalloc 88)))
       (ma/write-override-env oe sp 16777216)
       ;; Bad MSL hash (lo32 ^ 1).
@@ -83,7 +83,7 @@
                 f7)))))))
 
   ;; Test 1: Step 4 qualification table, unlisted OS/device, MSL hash, tag, zero allowance, and iOS-on-Mac.
-  (def test-prefix-qualification ((q-path str) (sp (vec int)) (cbox int)) -> i64 (!io !fs-ro !ffi)
+  (def test-prefix-qualification ((q-path str) (sp (vec int)) (cbox int)) -> i64 (!io !fs !ffi)
     (ma/reset-all-hooks cbox)
     (let ((opts (fc/xalloc 64)) (cpu-bi (fc/xalloc 88)) (err (fc/xalloc 16))
           (out-m (fc/xalloc 8)) (tab (fc/xalloc 120)) (te (fc/xalloc 192)) (st (fc/xalloc 104)))
@@ -207,7 +207,7 @@
                         (t 0))))))))))))
 
   ;; Test 2: ampk_budget COPY/MAP non-double-counted B_cg, ceiling & injected available between B_cpu and B_metal.
-  (def test-budget-and-step4 ((q-path str) (sp (vec int)) (cbox int)) -> i64 (!io !fs-ro !ffi)
+  (def test-budget-and-step4 ((q-path str) (sp (vec int)) (cbox int)) -> i64 (!io !fs !ffi)
     (ma/reset-all-hooks cbox)
     (let ((allow 16777216) (oe (fc/xalloc 192)) (opts (fc/xalloc 64)) (err (fc/xalloc 16))
           (cpu-c (fc/xalloc 88)) (mtl-c (fc/xalloc 88)) (cpu-m (fc/xalloc 88)) (mtl-m (fc/xalloc 88))
@@ -292,7 +292,7 @@
                   (ma/fail-msg (cat "t3 env req term " (str term)))))))))))
 
   ;; Test 3: Exceed each of the 9 envelope limits one by one before any Metal object is created.
-  (def test-envelope-9-terms ((q-path str) (sp (vec int)) (cbox int)) -> i64 (!io !fs-ro !ffi)
+  (def test-envelope-9-terms ((q-path str) (sp (vec int)) (cbox int)) -> i64 (!io !fs !ffi)
     (ma/reset-all-hooks cbox)
     (let ((opts (fc/xalloc 64)) (err (fc/xalloc 16)) (out-m (fc/xalloc 8)) (gen (fc/xalloc 48))
           (dem (fc/xalloc 48)) (rej (fc/xalloc 4)) (cpu-copy (fc/xalloc 88)) (cpu-map (fc/xalloc 88))
@@ -331,7 +331,7 @@
 
   ;; Check one bad matrix dtype package (F16 or F32): preferred falls back with REJ_MATRIX_DTYPE, required UNSUPPORTED.
   (def- check-bad-dtype-pkg ((path str) (cbox int) (opts int) (cbi int) (out-m int)
-                             (err int) (st int) (tag str)) -> i64 (!io !fs-ro !ffi)
+                             (err int) (st int) (tag str)) -> i64 (!io !fs !ffi)
     (ffi-write-i32 opts 12 (ma/k-be-cpu))
     (if (not (fx= (ma/budget-for-path path opts cbi err) (ma/k-ok)))
       (ma/fail-msg (cat tag " cpu budget"))
@@ -356,7 +356,7 @@
                   0 (ma/fail-msg (cat tag " req"))))))))))
 
   ;; Test 4 (file-backed + max_pipelines=11): F16/F32 matrix weight rejection & subset plan pipeline-count check.
-  (def test-plan-dtype-files ((q-path str) (f16-path str) (f32-path str) (sp (vec int)) (cbox int)) -> i64 (!io !fs-ro !ffi)
+  (def test-plan-dtype-files ((q-path str) (f16-path str) (f32-path str) (sp (vec int)) (cbox int)) -> i64 (!io !fs !ffi)
     (ma/reset-all-hooks cbox)
     (let ((oe (fc/xalloc 192)) (opts (fc/xalloc 64)) (cbi (fc/xalloc 88)) (out-m (fc/xalloc 8))
           (err (fc/xalloc 16)) (st (fc/xalloc 104)) (p11 (fc/xalloc 48)) (pdem (fc/xalloc 48)) (rej (fc/xalloc 4)))
@@ -386,7 +386,7 @@
 
   ;; Test 5 part A: post-object-creation maxBufferLength=1024 rejection in COPY or MAP mode (keeps residual).
   (def- check-maxbuf-mode ((q-path str) (cbox int) (opts int) (cbi int) (mbi int)
-                           (out-m int) (err int) (st int) (wmode i64)) -> i64 (!io !fs-ro !ffi)
+                           (out-m int) (err int) (st int) (wmode i64)) -> i64 (!io !fs !ffi)
     (ffi-write-i32 opts 0 wmode)
     (ffi-write-i32 opts 12 (ma/k-be-cpu))
     (let ((r1 (ma/budget-for-path q-path opts cbi err)))
@@ -419,7 +419,7 @@
 
   ;; Test 5 part B: footprint retry success, persistent overrun, failed 2nd query, and fp_before failure.
   (def- check-footprint-cases ((q-path str) (cbox int) (opts int) (cbi int) (mbi int)
-                               (out-m int) (err int) (st int)) -> i64 (!io !fs-ro !ffi)
+                               (out-m int) (err int) (st int)) -> i64 (!io !fs !ffi)
     (let ((allow 16777216) (base 104857600) (fp (ma/make-fp-box)))
       (ffi-write-i32 opts 0 (ma/k-w-copy))
       (ffi-write-i32 opts 12 (ma/k-be-mtl-req))
@@ -483,7 +483,7 @@
                       (if (and ok6 (ma/check-ledger-eq 0 0)) 0 (ma/fail-msg "t5 footprint cases"))))))))))))
 
   ;; Test 5: Post-create maxBufferLength rejection (COPY & MAP) + footprint retry/overrun/failure.
-  (def test-post-create-maxbuf-and-fp ((q-path str) (sp (vec int)) (cbox int)) -> i64 (!io !fs-ro !ffi)
+  (def test-post-create-maxbuf-and-fp ((q-path str) (sp (vec int)) (cbox int)) -> i64 (!io !fs !ffi)
     (ma/reset-all-hooks cbox)
     (let ((oe (fc/xalloc 192)) (opts (fc/xalloc 64)) (cbi (fc/xalloc 88)) (mbi (fc/xalloc 88))
           (out-m (fc/xalloc 8)) (err (fc/xalloc 16)) (st (fc/xalloc 104)))

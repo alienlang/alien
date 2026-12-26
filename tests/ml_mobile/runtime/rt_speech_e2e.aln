@@ -1,5 +1,5 @@
 ;;; tests/ml_mobile/runtime/rt_speech_e2e.aln -- Pure-Alien hosted Whisper & Silero VAD v5 E2E/state harness.
-;;; Compiled via `build/alien --out-obj --strict-types --verify-ir -O2 --caps ffi,io` and linked against
+;;; Compiled via `build/alien --out-obj --strict-types --verify-ir -O2 --caps ffi,io,fs` and linked against
 ;;; libampk plus the minimal white-box bridge (speech_harness.c) and optional `alloc_interpose.c`.
 ;;; Includes a direct leaf ABI check alongside the differential and end-to-end subcommands.
 
@@ -217,8 +217,8 @@
 
 ;; Open path non-blocking, verify it is a seekable regular AMPK package (rejecting missing paths, directories, and FIFOs),
 ;; and pass that exact fd into ampk_open_fd; returns -2 on preflight failure, else ampk_open_fd's status code.
-(def- open-bad-meta-fd ((path str) (om int) (opts int) (err int) (hdr4 int)) -> i64 (!ffi)
-  (let ((fd (fc/fd-open path (fc/o-rdonly-nonblock))))
+(def- open-bad-meta-fd ((path str) (om int) (opts int) (err int) (hdr4 int)) -> i64 (!fs !ffi)
+  (let ((fd (fc/open-ro path)))
     (if (fx< fd 0)
       -2
       (let* ((sz (fc/fd-size fd))
@@ -734,7 +734,7 @@
     (t "")))
 
 ;; Verify every malformed Whisper META package in xs is a regular AMPK file rejected with its expected Whisper/META diagnostic.
-(def- check-bad-metas-loop ((xs (list str)) (idx i64) (om int) (opts int) (err int) (hdr4 int)) -> bool (!io !ffi)
+(def- check-bad-metas-loop ((xs (list str)) (idx i64) (om int) (opts int) (err int) (hdr4 int)) -> bool (!io !fs !ffi)
   (if (null xs)
     t
     (let* ((p (car xs))
@@ -798,7 +798,7 @@
              (not (= got 14498345527113276275)) (= got 12742161155006803586) (= got want))))))
 
 ;; Execute `whisper-state <en> <multi> <30s> <fault> <bad1> ... <bad7>`.
-(def- cmd-whisper-state ((av (list str)) (ac i64)) -> i64 (!io !ffi)
+(def- cmd-whisper-state ((av (list str)) (ac i64)) -> i64 (!io !fs !ffi)
   (let* ((omen (fc/xalloc 8)) (ommu (fc/xalloc 8)) (omb (fc/xalloc 8)) (info (fc/xalloc 36))
          (sp (fc/xalloc 48)) (tbuf (fc/xalloc 16)) (s0 (fc/xalloc 12)) (s1 (fc/xalloc 12))
          (h0 (fc/xalloc 96)) (h1 (fc/xalloc 96)) (err (fc/xalloc 16))
@@ -1029,7 +1029,7 @@
           (t (print "[PASS] speech direct leaves: slice caps, chunk bounds, mel_max signed zero and NaN") 0))))
 
 ;; Native binary entrypoint: direct leaf, differential and E2E checks.
-(def main () -> i64 (!io !ffi)
+(def main () -> i64 (!io !fs !ffi)
   (let* ((av (sys-argv))
          (ac (len av)))
     (cond

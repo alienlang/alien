@@ -4,11 +4,9 @@
 ;;; and Wasm32 (Node/Bun). tests/ml_mobile/harness/tok_bridge.c pins the C struct layouts used here.
 
 (module rt_tok_core
-  (export tok-harness-run native-buf-alloc native-buf-free)
+  (export tok-harness-run)
+  (import rt_out :only (x-puts))
 
-  (extern-c x-puts "hx_puts" ((fd i32) (s c-str)) -> void)
-  (extern-c x-buf-alloc "hx_buf_alloc" ((bytes u32)) -> c-ptr)
-  (extern-c x-buf-free "hx_buf_free" ((ptr c-ptr) (bytes u32)) -> void)
   (extern-c x-validate "ampk_validate_tokenizer"
             ((pi c-ptr) (sec c-ptr) (sec-n u64) (rank c-ptr) (rank-n u64) (trie c-ptr) (trie-n u64)
              (tok c-ptr) (err c-ptr)) -> i32)
@@ -333,12 +331,6 @@
                          (run-models tok-fn tb buf nlen p3 (fx+ mi 1) n-models (fx+ tot n-cases) t)
                          (cons 1 tot)))
                       (t (run-models tok-fn tb buf nlen p3 (fx+ mi 1) n-models (fx+ tot n-cases) stress-done))))))))))))
-
-  ;; Allocate one zeroed buffer via native hx_buf_alloc (calloc on hosted, mmap on AArch64).
-  (def native-buf-alloc ((n i64)) -> int !ffi (x-buf-alloc n))
-
-  ;; Release one buffer via native hx_buf_free (no-op for NULL).
-  (def native-buf-free ((p int) (n i64)) -> i64 !ffi (if (not (= p 0)) (x-buf-free p n) nil) 0)
 
   ;; Release every (ptr . bytes) entry in ps in order; callers pass reverse acquisition order.
   (def- free-bufs ((free-fn (fn (int i64) i64 !ffi)) (ps (list (pair int i64)))) -> i64 !ffi

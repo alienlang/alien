@@ -2,14 +2,16 @@
 ;;; for Pure-Alien KHV1 bit-exact kernel harness (tests/ml_mobile/harness/rt_kernels_core.aln).
 
 (import rt_kernels_core :as kc)
+(import rt_io :only (x-buf-alloc x-buf-free x-guarded x-guarded-free x-read-file x-file-free))
+(import rt_out :only (x-puts))
 
-(extern-c x-puts "hx_puts" ((fd i32) (s c-str)) -> void)
-(extern-c x-read-file "hx_read_file" ((path c-str) (out8 c-ptr)) -> i64)
-(extern-c x-buf-alloc "hx_buf_alloc" ((bytes u32)) -> c-ptr)
-(extern-c x-buf-free "hx_buf_free" ((ptr c-ptr) (bytes u32)) -> void)
+
+;; Trailing-guarded kernel inputs in the harness's (bytes) and (ptr bytes) allocator shapes.
+(def- input-alloc ((n i64)) -> int !ffi (x-guarded n))
+(def- input-free ((p int) (n i64)) -> i64 !ffi (x-guarded-free p n 0))
 
 ;; Entry: VECTOR_FILE [TIER [--hostile]], tier defaulting to "scalar".
-(def xa-cli-main () -> i64 (!io !ffi)
+(def xa-cli-main () -> i64 (!io !fs !ffi)
   (let* ((argv (sys-argv))
          (n (len argv))
          (hostile (and (fx= n 4) (equal (at argv 3) "--hostile"))))
@@ -19,10 +21,12 @@
         (if (= box 0)
           (progn (x-puts 2 "[FAIL] kernels harness: scratch allocation failed\n") 2)
           (let* ((flen (x-read-file (at argv 1) box))
-                 (buf (if (fx< flen 0) 0 (ffi-read-ptr box 0))))
+                 (buf (if (fx< flen 0) 0 (ffi-read-ptr box 0)))
+                 (rc (if (= buf 0)
+                       (progn (x-puts 2 "[FAIL] cannot read the vector file\n") 2)
+                       (kc/kh-harness-run x-buf-alloc x-buf-free input-alloc input-free
+                                          "[FAIL] guard pages for the vector inputs could not be set up\n" buf flen
+                                          (if (fx>= n 3) (at argv 2) "scalar") hostile nil))))
+            (x-file-free buf flen)
             (x-buf-free box 8)
-            (if (or (fx< flen 0) (= buf 0))
-              (progn (x-puts 2 "[FAIL] cannot read the vector file\n") 2)
-              (kc/kh-harness-run kc/native-buf-alloc kc/native-buf-free kc/native-guarded-alloc kc/native-guarded-free
-                                 "[FAIL] guard pages for the vector inputs could not be set up\n" buf flen
-                                 (if (fx>= n 3) (at argv 2) "scalar") hostile nil))))))))
+            rc))))))

@@ -1,0 +1,80 @@
+;;; tests/ml_mobile/harness/rt_io.aln -- Guard pages, scratch buffers and file input for the native ml_mobile
+;;; harnesses. The C calls come from libc on hosted builds and from rt_nolibc.aln on freestanding AArch64. None is
+;;; variadic: extern-c does not set %al, which the x86-64 ABI requires for a variadic call such as open(2).
+;;; Wasm32 must not import this module: rt_wasm_alloc.aln serves its storage.
+
+(module rt_io
+  (export x-guarded x-guarded-lead x-guarded-free x-buf-alloc x-buf-free x-read-file x-file-free)
+
+  (extern-c c-page "getpagesize" () -> i32)
+  (extern-c c-mmap "mmap" ((addr c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+  (extern-c c-munmap "munmap" ((addr c-ptr) (n u64)) -> i32)
+  (extern-c c-mprotect "mprotect" ((addr c-ptr) (n u64) (prot i32)) -> i32)
+  (extern-c c-calloc "calloc" ((n u64) (size u64)) -> c-ptr)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+
+  ;; Private zeroed pages, or 0. MAP_ANONYMOUS is 0x20 on Linux and 0x1000 on Darwin; without an anonymous flag
+  ;; the kernel wants a real descriptor, so the other system's value fails with EBADF instead of mapping.
+  (def- map-flags ((n int) (flags i64)) -> int !ffi
+    (let ((p (c-mmap 0 n 3 flags -1 0)))
+      (if (or (<= p 0) (>= p 18446744073709547520)) 0 p)))
+  ;; Try the Linux flag value, then the Darwin one.
+  (def- map-zero ((n int)) -> int !ffi
+    (let ((p (map-flags n 34))) (if (= p 0) (map-flags n 4098) p)))
+
+  ;; The whole pages behind an n-byte span (one for an empty span), or 0 when n plus the guard cannot be mapped.
+  (def- extent ((n int) (pg i64)) -> int
+    (cond
+      ((or (fx<= pg 0) (< n 0) (> n 9223372036854775807)) 0)
+      ((= n 0) pg)
+      (t (* pg (/ (+ n (- pg 1)) pg)))))
+
+  ;; Map n bytes against one inaccessible page: after them (lead 0) or before them (lead 1).
+  (def- map-guarded ((n int) (lead i64)) -> int !ffi
+    (let* ((pg (c-page)) (data (extent n pg)) (base (if (= data 0) 0 (map-zero (+ data pg)))))
+      (cond
+        ((= base 0) 0)
+        ((not (fx= (c-mprotect (if (fx= lead 0) (+ base data) base) pg 0) 0)) (c-munmap base (+ data pg)) 0)
+        ((fx= lead 0) (- (+ base data) n))
+        (t (+ base pg)))))
+
+  ;; n accessible bytes ending flush against a trailing guard page, or 0.
+  (def x-guarded ((n int)) -> int !ffi (map-guarded n 0))
+  ;; n accessible bytes starting flush after a leading guard page, or 0.
+  (def x-guarded-lead ((n int)) -> int !ffi (map-guarded n 1))
+  ;; Release an n-byte x-guarded (lead 0) or x-guarded-lead (lead 1) mapping; no-op for NULL.
+  (def x-guarded-free ((p int) (n int) (lead i64)) -> i64 !ffi
+    (let* ((pg (c-page)) (data (extent n pg)))
+      (if (or (= p 0) (= data 0)) 0
+        (c-munmap (if (fx= lead 0) (- p (- data n)) (- p pg)) (+ data pg)))))
+
+  ;; Zeroed scratch from calloc, so ASan and Memcheck put their own redzones around every hosted buffer.
+  (def x-buf-alloc ((n i64)) -> int !ffi (c-calloc 1 (if (fx> n 0) n 1)))
+  ;; Release a buffer acquired via x-buf-alloc; the size documents the caller's intent only.
+  (def x-buf-free ((p int) (n i64)) -> i64 !ffi (c-free p) 0)
+
+  ;; Largest file the harnesses accept (the vector files are about 12 MB today).
+  (def- file-cap () -> i64 67108864)
+  ;; Read fd to its end into p; -1 on a read error or once the cap is reached.
+  (def- read-all ((fd i64) (p int) (n i64)) -> i64 (!io !ffi)
+    (let ((r (if (fx>= n (file-cap)) -1 (sys-fd-read-ptr fd (+ p n) (fx- (file-cap) n)))))
+      (cond ((fx< r 0) -1) ((fx= r 0) n) (t (read-all fd p (fx+ n r))))))
+
+  ;; Guarded bytes that hold an n-byte file: 8 more than a multiple of 16, with room for at least one NUL.
+  (def- file-span ((n i64)) -> i64 (fx+ 8 (fx* 16 (fx/ (fx+ n 8) 16))))
+
+  ;; Read a whole file and store its address at out8; returns its length, or -1 with out8 unchanged. The copy is
+  ;; NUL-terminated and ends within 16 bytes of a guard page, so a parser that runs past it faults. It starts 8 bytes
+  ;; past a 16-byte boundary, so code that wrongly assumes 16-byte alignment is caught as well.
+  ;; The caller releases it with x-file-free.
+  (def x-read-file ((path str) (out8 int)) -> i64 (!io !fs !ffi)
+    (let* ((fd (fd-open path 0 0)) (tmp (if (fx< fd 0) 0 (map-zero (file-cap))))
+           (n (if (= tmp 0) -1 (read-all fd tmp 0)))
+           (dst (if (fx< n 0) 0 (x-guarded (file-span n)))))
+      (if (fx< fd 0) 0 (fd-close fd))
+      (if (or (= dst 0) (= n 0)) 0 (ffi-memcpy dst tmp n))
+      (if (= tmp 0) 0 (c-munmap tmp (file-cap)))
+      (if (= dst 0) -1 (progn (ffi-write-ptr out8 0 dst) n))))
+
+  ;; Release the mapping behind an n-byte x-read-file result; no-op for NULL or a failed read (n < 0).
+  (def x-file-free ((p int) (n i64)) -> i64 !ffi (if (fx< n 0) 0 (x-guarded-free p (file-span n) 0))))

@@ -20,6 +20,53 @@
 (extern-c x-expdiff-row "ampk_expdiff_row_f32" ((sc c-ptr) (m-t f32) (tlen u32)) -> void)
 (extern-c x-tokenize "ampk_tokenize"
   ((m c-ptr) (txt c-str) (len u64) (flags u32) (out c-ptr) (cap i32) (out-n c-ptr) (err c-ptr)) -> i32)
+;; Direct view of the no-libc leaves that rt_io.aln or the Alien runtime use only indirectly. Keys are declared as
+;; u64, so that a test can put garbage above a uint32_t argument as a C caller may.
+(extern-c x-key-create "pthread_key_create" ((key c-ptr) (dtor c-ptr)) -> i32)
+(extern-c x-key-set "pthread_setspecific" ((key u64) (value c-ptr)) -> i32)
+(extern-c x-key-get "pthread_getspecific" ((key u64)) -> c-ptr)
+(extern-c x-key-delete "pthread_key_delete" ((key u64)) -> i32)
+(extern-c x-join "pthread_join" ((thread u64) (ret c-ptr)) -> i32)
+(extern-c x-getattr "pthread_getattr_np" ((thread u64) (attr c-ptr)) -> i32)
+(extern-c x-getstack "pthread_attr_getstack" ((attr c-ptr) (addr c-ptr) (size c-ptr)) -> i32)
+(extern-c x-calloc "calloc" ((n u64) (size u64)) -> c-ptr)
+(extern-c x-free "free" ((p c-ptr)) -> void)
+(extern-c x-munmap "munmap" ((addr c-ptr) (n u64)) -> i32)
+
+;; Key k as a uint32_t argument with garbage in the upper register half.
+(def- dirty ((k i64)) -> int (+ k 16045690981097406464))
+
+;; Create keys above last until the table is full; returns the last one, or -1 unless each is new and below 16 and
+;; the refusal is EAGAIN (11) with *p unchanged.
+(def- exhaust-keys ((p int) (last i64)) -> i64 !ffi
+  (ffi-write-i32 p 0 -1)
+  (let* ((rc (x-key-create p 0)) (k (ffi-read-i32 p 0)))
+    (cond
+      ((and (fx= rc 0) (fx> k last) (fx< k 16)) (exhaust-keys p k))
+      ((and (fx= rc 11) (fx= k -1)) last)
+      (t -1))))
+
+;; True iff n blocks can be had one after another, each freed before the next: more than the 256 live ones allowed.
+(def- reuse-ok ((n i64)) -> bool !ffi
+  (or (fx= n 0) (let ((p (x-calloc 1 8))) (x-free p) (and (not (= p 0)) (reuse-ok (fx- n 1))))))
+
+;; Thread-local values are kept per key and refused out of range, all 16 keys can be created, calloc blocks are
+;; distinct, zeroed, reusable and reject an overflowing size, and only a whole live mapping can be unmapped.
+(def- nolibc-self-check () -> bool !ffi
+  (let* ((k (x-calloc 2 4)) (b (x-calloc 1 64)) (made (and (> k 0) (> b 0) (not (= k b)) (= (ffi-read-u64 b 56) 0)))
+         (r1 (if made (x-key-create k 0) -1)) (r2 (if made (x-key-create (ffi-ptr-add k 4) 0) -1))
+         (k1 (if made (dirty (ffi-read-u32 k 0)) 0)) (k2 (if made (ffi-read-u32 k 4) 0))
+         (ok (and made (fx= r1 0) (fx= r2 0) (not (= k1 (dirty k2))) (= (x-key-get k1) 0)
+                  (fx= (x-key-set k1 b) 0) (fx= (x-key-set k2 k) 0) (= (x-key-get k1) b) (= (x-key-get k2) k)
+                  (fx= (x-key-delete k1) 0) (= (x-key-get k1) 0) (= (x-key-get k2) k)
+                  (fx= (x-key-set (dirty 16) b) 22) (= (x-key-get (dirty 16)) 0) (fx= (exhaust-keys k k2) 15)
+                  (fx= (x-getattr 1 b) 38) (fx= (x-getstack b b 0) 22) (fx= (x-getstack b b k) 38)
+                  (progn (ffi-write-u64 b 0 1) (and (fx= (x-join 1 b) 0) (= (ffi-read-u64 b 0) 0) (fx= (x-join 1 0) 0)))
+                  (= (x-calloc 4294967297 4294967296) 0) (reuse-ok 300) (fx= (x-munmap 1 4096) -1)
+                  (fx= (x-munmap (ffi-ptr-add b 1048576) 64) -1) (fx= (x-munmap b 65) -1) (= (ffi-read-ptr b 0) 0))))
+    (x-free b) (x-free k)
+    ok))
+
 ;; Two extern C forwarders from tests/ml_mobile/harness/mlm_a64_bridge.c (-DAMPK_A64_BRIDGE_RUNTIME).
 (extern-c x-dot-f16 "a64_dot_f16_f32" ((w c-ptr) (x c-ptr) (n u64)) -> u32)
 (extern-c x-expdiff "a64_expdiff_f32" ((a u32) (b u32)) -> u32)
@@ -288,6 +335,8 @@
               (progn (print-err "[FAIL] a64 guards alloc") 1))
              ((not (a/c-tier-self-check))
               (progn (print-err "[FAIL] a64 tier self-check") 1))
+             ((not (nolibc-self-check))
+              (progn (print-err "[FAIL] a64 rt_nolibc.aln self-check") 1))
              (t
               (let* ((orig (a/c-fpcr-get))
                      (_ (fill-x384 x 0 1437217553))
@@ -337,7 +386,7 @@
 (def- slab-cap () -> i64 3145728)
 
 ;; True iff the loader self-checks pass on the live merge model m of own and m still tokenizes and prefills.
-(def- loader-checks-ok ((own int) (m int) (pkg str) (tr int) (out int) (out-n int)) -> bool !ffi
+(def- loader-checks-ok ((own int) (m int) (pkg str) (tr int) (out int) (out-n int)) -> bool (!io !fs !ffi)
   (and (merge-model-ok m out out-n)
        (a/c-meta32-self-check m 258)
        (a/c-reopen-self-check own m 258 pkg tr)
@@ -346,7 +395,7 @@
 ;; Open the merge fixture twice in one process, so the second open must release the first mapping and build the
 ;; vocabulary index again in fresh untyped storage. The first pointer is not used after the second open. The
 ;; second model then has to survive two failed opens.
-(def- run-check-merges ((pkg str)) -> i64 (!io !ffi)
+(def- run-check-merges ((pkg str)) -> i64 (!io !fs !ffi)
   (let* ((tr (a/c-find-tier "scalar")) (out (a/c-guarded 16)) (out-n (a/c-buf-alloc 4))
          (own (a/c-slab-new (slab-cap)))
          (rc (cond
@@ -364,10 +413,12 @@
     rc))
 
 ;; Freestanding AArch64 E2E entry (usage: runtime_a64_test <pkg> <tier> | --check-guards | --check-merges <pkg>).
-(def main () -> i64 (!io !ffi)
+(def main () -> i64 (!io !fs !ffi)
   (let ((av (sys-argv)))
     (cond
       ((and (fx= (len av) 2) (equal (a/nth-str av 1) "--check-guards")) (run-check-guards))
+      ;; Control for hx_exit: this mapping is never released, so the process must exit 99.
+      ((and (fx= (len av) 2) (equal (a/nth-str av 1) "--leak")) (if (= (x-calloc 1 64) 0) 1 0))
       ((and (fx= (len av) 3) (equal (a/nth-str av 1) "--check-merges")) (run-check-merges (a/nth-str av 2)))
       ((not (fx= (len av) 3)) (progn (print-err "usage: runtime_a64_test <pkg> <tier>") 2))
       (t
