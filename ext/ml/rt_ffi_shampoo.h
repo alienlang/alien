@@ -83,7 +83,6 @@ static inline void w2gf_pack_slot(W2gFfiSlot *dst, uint64_t h, const RtSlot *s) 
 #endif
 
 extern int64_t w2gf_as_validate_backing(const uint8_t *slot, int64_t slen);
-extern int64_t w2gf_as_slots_overlap(int64_t a0, int64_t an, int64_t a_cu, int64_t b0, int64_t bn, int64_t b_cu);
 extern int64_t w2gf_as_sid_find(const uint8_t *tbl, int64_t tlen, int64_t cnt, int64_t stride, int64_t sid);
 extern int64_t w2gf_as_shampoo_map_status(int64_t status);
 extern int64_t w2gf_as_shampoo_handle_make(int64_t idx, int64_t gen);
@@ -114,7 +113,6 @@ extern int64_t w8f_sh_cu_ensure_check(int64_t is_cuda, int64_t loaded, int64_t h
  * ------------------------------------------------------------------------- */
 
 #define FFI_SHAMPOO_MAX_STATES 4096u
-#define FFI_SHAMPOO_SLOT_MASK  UINT64_C(0xFFFF)
 #define FFI_SHAMPOO_GEN_SHIFT  16u
 #define FFI_SHAMPOO_GEN_MAX    ((UINT64_C(1) << 40) - 1u)
 
@@ -438,7 +436,7 @@ static int32_t ffi_shampoo_check_session(RtState *st, const char *op) {
 #endif
 }
 
-/* Shared slot backing validator and overlap helper used by rt_ffi_{shampoo,dist,swish_ln,sm90a_wgmma,fp8_lt}.h. */
+/* Shared slot backing validator used by rt_ffi_{shampoo,dist,swish_ln,sm90a_wgmma,fp8_lt}.h. */
 static int32_t ffi_common_validate_backing(const RtSlot *s, const char *pfx, const char *name) {
     W2gFfiSlot ws;
     w2gf_pack_slot(&ws, 0, s);
@@ -447,14 +445,6 @@ static int32_t ffi_common_validate_backing(const RtSlot *s, const char *pfx, con
     return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG %s %s %s", pfx, name,
                     v == 2 ? "misaligned or null CUDA buffer"
                            : (v == 3 ? "misaligned or null host buffer" : "has malformed tensor backing"));
-}
-
-static inline bool ffi_common_slots_overlap(const RtSlot *a, const RtSlot *b) {
-    if (!a || !b) return false;
-    uint64_t a0 = a->is_cuda ? (uint64_t)a->dev_ptr : (uint64_t)(uintptr_t)a->host_ptr;
-    uint64_t b0 = b->is_cuda ? (uint64_t)b->dev_ptr : (uint64_t)(uintptr_t)b->host_ptr;
-    return w2gf_as_slots_overlap((int64_t)a0, (int64_t)a->nbytes, a->is_cuda ? 1 : 0,
-                                 (int64_t)b0, (int64_t)b->nbytes, b->is_cuda ? 1 : 0) != 0;
 }
 
 /* Batch resolves and validates n optimizer tensor handles (optional slots skip lookup when handle == 0). */
