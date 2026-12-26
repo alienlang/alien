@@ -400,9 +400,9 @@
                         (border BorderMode)) -> u8-vec
     (if (and (fx= r 9) (eq border 'clamp) (fx> h 20) (fx< w 1073741823) (fx< h 1073741823))
       (let* ((hy0 (fx- y0 9)) (hend (fx+ hy0 (fx+ 18 (c/min-i64 64 (fx- y1 y0))))))
-        (gauss-r9-s264-go src (fxor (fxshl w 30) h) (c/min-i64 256 w) (fxor (fxshl y0 30) y1) y0 hy0
-          (fxshl hend 16) kh (f64-vec-make 274 0.0) (f64-vec-make 21648 0.0) (f64-vec-make 264 0.0)
-          (u8-vec-make (fx* (fx- y1 y0) w) 0)))
+        (gauss-r9-s648-go (u8-vec-make (fx* (fx- y1 y0) w) 0) src (fxor (fxshl w 30) h) (c/min-i64 512 w)
+          (fxor (fxshl y0 30) y1) y0 hy0 (fxshl hend 20) kh (c/make-u8-f64-lut)
+          (f64-vec-make 530 0.0) (f64-vec-make 53136 0.0) (f64-vec-make 520 0.0)))
       (let* ((all-fit (and (fx> r 0) (fx>= r h)))
              (slots (if all-fit h (fx+ (fxshl r 1) 1)))
              (step (choose-ring-cw w slots)))
@@ -1075,33 +1075,103 @@
              (mask (fxxor (fx- (fxshl 1 cnt) 1) (canny-lt-mask mbuf (fx+ rc x) 0 cnt low2 0))))
         (canny-nms-row (if (fx= mask 0) dst (canny-nms-bits dst bbuf br0 br1 br2 mbuf ru rc rd doff x mask high2))
           bbuf br0 br1 br2 mbuf ru rc rd doff xe w1 low2 high2))))
-  ;; Single-pass 8-wide ZMM 11-tap (r=5) vertical blur over 16-slot ring hbuf (exact IEEE-754 tree of seed3+acc3, ZERO cross-module pass!).
-  (def- vconv-sym6-ring ((dst !f64-vec) (hbuf &f64-vec) (doff i64) (x i64) (cw i64)
-                         (o0 i64) (m1 i64) (p1 i64) (m2 i64) (p2 i64)
-                         (m3 i64) (p3 i64) (m4 i64) (p4 i64) (m5 i64) (p5 i64)
-                         (k0 f64) (k1 f64) (k2 f64) (k3 f64) (k4 f64) (k5 f64)) -> !f64-vec
-    (if (fx>= x cw) dst
-      (let* ((a0 (f64* k0 (f64-vec-ref hbuf (fx+ o0 x))))
-             (b0 (f64* k1 (f64+ (f64-vec-ref hbuf (fx+ m1 x)) (f64-vec-ref hbuf (fx+ p1 x)))))
-             (d0 (f64+ (f64+ a0 (f64* k2 (f64+ (f64-vec-ref hbuf (fx+ m2 x)) (f64-vec-ref hbuf (fx+ p2 x))))) b0))
-             (c0 (f64+ d0 (f64* k4 (f64+ (f64-vec-ref hbuf (fx+ m4 x)) (f64-vec-ref hbuf (fx+ p4 x))))))
-             (c2 (f64+ (f64* k3 (f64+ (f64-vec-ref hbuf (fx+ m3 x)) (f64-vec-ref hbuf (fx+ p3 x))))
-                       (f64* k5 (f64+ (f64-vec-ref hbuf (fx+ m5 x)) (f64-vec-ref hbuf (fx+ p5 x)))))))
-        (vconv-sym6-ring (f64-vec-set dst (fx+ doff x) (f64+ c0 c2)) hbuf doff (fx+ x 1) cw
-          o0 m1 p1 m2 p2 m3 p3 m4 p4 m5 p5 k0 k1 k2 k3 k4 k5))))
-  ;; Power-of-2 (16-slot) clamp ring row offset helper (zero 35-cycle idiv!).
-  (def- clamp-slot16 ((yy i64) (h i64) (rst i64)) -> i64
-    (fx* (fxand (if (fx< yy 0) 0 (if (fx>= yy h) (fx- h 1) yy)) 15) rst))
-  (def- vconv-sym6-ring16-k ((dst !f64-vec) (hbuf &f64-vec) (doff i64) (cw i64) (rst i64) (y i64) (h i64) (kh f64-vec)) -> !f64-vec
-    (vconv-sym6-ring dst hbuf doff 0 cw
-      (clamp-slot16 y h rst) (clamp-slot16 (fx- y 1) h rst) (clamp-slot16 (fx+ y 1) h rst)
-      (clamp-slot16 (fx- y 2) h rst) (clamp-slot16 (fx+ y 2) h rst) (clamp-slot16 (fx- y 3) h rst)
-      (clamp-slot16 (fx+ y 3) h rst) (clamp-slot16 (fx- y 4) h rst) (clamp-slot16 (fx+ y 4) h rst)
-      (clamp-slot16 (fx- y 5) h rst) (clamp-slot16 (fx+ y 5) h rst)
-      (f64-vec-ref kh 0) (f64-vec-ref kh 1) (f64-vec-ref kh 2) (f64-vec-ref kh 3) (f64-vec-ref kh 4) (f64-vec-ref kh 5)))
-  ;; Strictly self-tail-recursive full-width streaming Canny frontend (16-slot zero-idiv ring + single-pass ZMM vconv-sym6 when r=5!).
+  ;; 8-wide ZMM 2-row squared Sobel magnitude at coprime stride 648 (648*8 mod 4096 = 17*64, gcd(17,64)=1 -> zero 4K aliasing!).
+  (def- canny-sobel-2row-s648 ((mbuf !f64-vec) (bbuf &f64-vec) (r0 i64) (m0 i64) (x i64) (w1 i64)) -> !f64-vec
+    (if (fx>= x w1) mbuf
+      (let* ((c (fx+ r0 x))
+             (a0 (f64-vec-ref bbuf (fx- c 1)))    (a1 (f64-vec-ref bbuf c))           (a2 (f64-vec-ref bbuf (fx+ c 1)))
+             (b0 (f64-vec-ref bbuf (fx+ c 647)))  (b1 (f64-vec-ref bbuf (fx+ c 648))) (b2 (f64-vec-ref bbuf (fx+ c 649)))
+             (c0 (f64-vec-ref bbuf (fx+ c 1295))) (c1 (f64-vec-ref bbuf (fx+ c 1296))) (c2 (f64-vec-ref bbuf (fx+ c 1297)))
+             (d0 (f64-vec-ref bbuf (fx+ c 1943))) (d1 (f64-vec-ref bbuf (fx+ c 1944))) (d2 (f64-vec-ref bbuf (fx+ c 1945)))
+             (gx0 (f64+ (f64+ (f64- a2 a0) (f64- c2 c0)) (f64* 2.0 (f64- b2 b0))))
+             (gy0 (f64+ (f64+ (f64- c0 a0) (f64- c2 a2)) (f64* 2.0 (f64- c1 a1))))
+             (mg0 (f64+ (f64* gx0 gx0) (f64* gy0 gy0)))
+             (gx1 (f64+ (f64+ (f64- b2 b0) (f64- d2 d0)) (f64* 2.0 (f64- c2 c0))))
+             (gy1 (f64+ (f64+ (f64- d0 b0) (f64- d2 b2)) (f64* 2.0 (f64- d1 b1))))
+             (mg1 (f64+ (f64* gx1 gx1) (f64* gy1 gy1)))
+             (mx (fx+ m0 x))
+             ((o1 !f64-vec) (f64-vec-set mbuf mx mg0)))
+        (canny-sobel-2row-s648 (f64-vec-set o1 (fx+ mx 648) mg1) bbuf r0 m0 (fx+ x 1) w1))))
+  ;; Computes rows [s .. send) of Sobel into mbuf (zeroing global border rows 0 and h-1) using 2-row ZMM batches (stride 648).
+  (def- canny-r5-sobel-go ((mbuf !f64-vec) (bbuf &f64-vec) (s i64) (send i64) (yb0 i64) (h i64) (bw i64)) -> !f64-vec
+    (if (fx>= s send) mbuf
+      (let ((gy (fx+ yb0 s)) (mo (fx* s 648)))
+        (cond
+          ((or (fx<= gy 0) (fx>= gy (fx- h 1)))
+           (canny-r5-sobel-go (c/fill-f64-span mbuf mo (fx+ mo bw) 0.0) bbuf (fx+ s 1) send yb0 h bw))
+          ((and (fx<= (fx+ s 2) send) (fx< (fx+ gy 1) (fx- h 1)))
+           (let* ((m1 (fx+ mo 648))
+                  ((a0 !f64-vec) (f64-vec-set (f64-vec-set mbuf mo 0.0) (fx+ mo (fx- bw 1)) 0.0))
+                  ((a1 !f64-vec) (f64-vec-set (f64-vec-set a0 m1 0.0) (fx+ m1 (fx- bw 1)) 0.0)))
+             (canny-r5-sobel-go (canny-sobel-2row-s648 a1 bbuf mo mo 1 (fx- bw 1)) bbuf (fx+ s 2) send yb0 h bw)))
+          (t (let (((a0 !f64-vec) (f64-vec-set (f64-vec-set mbuf mo 0.0) (fx+ mo (fx- bw 1)) 0.0)))
+               (canny-r5-sobel-go (canny-sobel-row a0 bbuf mo (fx+ mo 648) (fx+ mo 1296) mo 1 (fx- bw 1))
+                 bbuf (fx+ s 1) send yb0 h bw)))))))
+  ;; Runs 2-row ZMM r=5 vertical blur for bbuf slots [s .. send) over L1d-hot sub-strip [sx, se) (stride 648, oh=3240).
+  (def- canny-r5-vblur-sub ((bbuf !f64-vec) (hbuf &f64-vec) (s i64) (send i64) (sx i64) (se i64) (kh f64-vec)) -> !f64-vec
+    (if (fx>= s send) bbuf
+      (let* ((doff (fx* s 648)) (x0 (fx+ doff sx)) (xe (fx+ doff se))
+             ((b1 !f64-vec) (vconv6-2ra-s648 bbuf hbuf 3240 x0 xe (f64-vec-ref kh 0) (f64-vec-ref kh 1) (f64-vec-ref kh 2)))
+             ((b2 !f64-vec) (vconv6-2rb-s648 b1 hbuf 3240 x0 xe (f64-vec-ref kh 3) (f64-vec-ref kh 4) (f64-vec-ref kh 5))))
+        (canny-r5-vblur-sub b2 hbuf (fx+ s 2) send sx se kh))))
+  (def- canny-r5-vblur-go ((bbuf !f64-vec) (hbuf &f64-vec) (s i64) (send i64) (bw i64) (kh f64-vec)) -> !f64-vec
+    (let* ((mid (c/min-i64 256 bw))
+           ((b1 !f64-vec) (canny-r5-vblur-sub bbuf hbuf s send 0 mid kh)))
+      (if (fx< mid bw) (canny-r5-vblur-sub b1 hbuf s send mid bw kh) b1)))
+  ;; Runs Canny NMS for batch rows j in [0, cnt) reading L1d-hot bbuf/mbuf (stride 648) into dst.
+  (def- canny-r5-nms-go ((dst !u8-vec) (bbuf &f64-vec) (mbuf &f64-vec) (j i64) (cnt i64) (w i64) (doff0 i64)
+                         (nx0 i64) (nx1 i64) (low2 f64) (high2 f64)) -> !u8-vec
+    (if (fx>= j cnt) dst
+      (let* ((ru (fx* j 648)) (rc (fx+ ru 648)) (rd (fx+ rc 648))
+             ((d1 !u8-vec) (canny-nms-row dst bbuf rc rd (fx+ rd 648) mbuf ru rc rd (fx+ doff0 (fx* j w)) nx0 nx1 low2 high2)))
+        (canny-r5-nms-go d1 bbuf mbuf (fx+ j 1) cnt w doff0 nx0 nx1 low2 high2))))
+  ;; Compact 16-param coprime stride-648 (0.8% halo = 4 tiles on 2048, B=32, dst param 0!) 2-row ZMM Canny frontend for r=5.
+  ;; geom=(w<<30)|h, yspan=(y0<<30)|yb, xpack=(ox0<<30)|(bx0<<10)|bw, npack=(nx0<<10)|nx1, st=(hs<<1)|first.
+  (def- canny-r5-tile-y ((dst !u8-vec) (src u8-vec) (geom i64) (yspan i64) (y i64) (xpack i64) (npack i64) (st i64)
+                         (kh f64-vec) (lut &f64-vec) (low2 f64) (high2 f64)
+                         (rbuf !f64-vec) (hbuf !f64-vec) (bbuf !f64-vec) (mbuf !f64-vec)) -> !u8-vec
+    (let* ((w (fxshr geom 30)) (h (fxand geom 1073741823))
+           (y0 (fxshr yspan 30)) (yb (fxand yspan 1073741823))
+           (ox0 (fxshr xpack 30)) (bx0 (fxand (fxshr xpack 10) 1048575)) (bw (fxand xpack 1023))
+           (hs (fxshr st 1)) (first? (fx= (fxand st 1) 1)))
+      (cond
+        ((fx>= y yb)
+         (let ((nox0 (fx+ ox0 512)))
+           (if (fx>= nox0 (fx- w 1)) dst
+             (let* ((nox1 (c/min-i64 (fx- w 1) (fx+ nox0 512)))
+                    (nbx0 (fx- nox0 2)) (nbx1 (c/min-i64 w (fx+ nox1 2))) (nbw (fx- nbx1 nbx0)))
+               (canny-r5-tile-y dst src geom yspan (c/max-i64 1 y0)
+                 (fxor (fxshl nox0 30) (fxor (fxshl nbx0 10) nbw))
+                 (fxor (fxshl (fx- nox0 nbx0) 10) (fx- nox1 nbx0)) -1
+                 kh lut low2 high2 rbuf hbuf bbuf mbuf)))))
+        ((fx< hs 0)
+         (let* (((h0 !f64-vec) (if first? hbuf (copy-row-f64! hbuf 20736 0 0 9072)))
+                ((b0 !f64-vec) (if first? bbuf (copy-row-f64! bbuf 20736 0 0 2592)))
+                ((m0 !f64-vec) (if first? mbuf (copy-row-f64! mbuf 20736 0 0 1296))))
+           (canny-r5-tile-y dst src geom yspan y xpack npack (fxor (fxshl (if first? 0 14) 1) (if first? 1 0))
+             kh lut low2 high2 rbuf h0 b0 m0)))
+        (t
+         (let ((cnt (c/min-i64 32 (fx- yb y))))
+           (if (fx< hs (fx+ cnt 14))
+             (let ((gy (fx+ (fx- y 7) hs)))
+               (if (and (fx> hs 0) (or (fx<= gy 0) (fx>= gy h)))
+                 (let ((ho (fx* hs 648)))
+                   (canny-r5-tile-y dst src geom yspan y xpack npack (fx+ st 2)
+                     kh lut low2 high2 rbuf (copy-row-f64! hbuf (fx- ho 648) ho 0 bw) bbuf mbuf))
+                 (let* ((cy (c/clamp-i64 gy 0 (fx- h 1)))
+                        ((r1 !f64-vec) (pad-clamp-row! rbuf src lut (fx* cy w) w bx0 bw 5))
+                        ((h1 !f64-vec) (hconv-sym6-zk hbuf r1 (fx* hs 648) bw kh)))
+                   (canny-r5-tile-y dst src geom yspan y xpack npack (fx+ st 2)
+                     kh lut low2 high2 r1 h1 bbuf mbuf))))
+             (let* ((nx0 (fxshr npack 10)) (nx1 (fxand npack 1023))
+                    ((b1 !f64-vec) (canny-r5-vblur-go bbuf hbuf (if first? 0 4) (fx+ cnt 4) bw kh))
+                    ((m1 !f64-vec) (canny-r5-sobel-go mbuf b1 (if first? 0 2) (fx+ cnt 2) (fx- y 1) h bw))
+                    ((d1 !u8-vec) (canny-r5-nms-go dst b1 m1 0 cnt w (fx+ (fx* (fx- y y0) w) bx0) nx0 nx1 low2 high2)))
+               (canny-r5-tile-y d1 src geom yspan (fx+ y cnt) xpack npack -2
+                 kh lut low2 high2 rbuf hbuf b1 m1))))))))
+  ;; Strictly self-tail-recursive full-width streaming Canny frontend for non-r=5 radii.
   (def- canny-stream-go ((src u8-vec) (w i64) (rst i64) (h i64) (y0 i64) (y i64) (yb i64)
-                         (hn i64) (bn i64) (mn i64) (all-fit bool) (slots i64) (kh f64-vec) (r i64)
+                         (hn i64) (bn i64) (mn i64) (all-fit bool) (slots i64) (kh f64-vec) (r i64) (lut &f64-vec)
                          (low2 f64) (high2 f64) (rbuf !f64-vec) (hbuf !f64-vec) (bbuf !f64-vec)
                          (mbuf !f64-vec) (dst !u8-vec)) -> !u8-vec
     (cond
@@ -1111,14 +1181,12 @@
          (if (fx< bn bneed)
            (let ((hneed (if all-fit h (c/min-i64 h (fx+ (fx+ bn r) 1)))))
              (if (fx< hn hneed)
-               (let* (((r1 !f64-vec) (pad-clamp-row! rbuf src (fx* hn w) w 0 w r))
-                      (hoff (fx* (if (fx= slots 16) (fxand hn 15) (fxmod hn slots)) rst))
-                      ((h1 !f64-vec) (if (fx= r 5) (hconv-sym6-zk hbuf r1 hoff w kh) (hconv-sym-row-at r1 0 hbuf hoff w kh r))))
-                 (canny-stream-go src w rst h y0 y yb (fx+ hn 1) bn mn all-fit slots kh r low2 high2 r1 h1 bbuf mbuf dst))
-               (let (((b1 !f64-vec) (if (and (fx= r 5) (fx= slots 16))
-                                      (vconv-sym6-ring16-k bbuf hbuf (fx* (fxand bn 3) rst) w rst bn h kh)
-                                      (vconv-sym-row-st hbuf bbuf (fx* (fxand bn 3) rst) w rst bn h slots 0 'clamp kh r))))
-                 (canny-stream-go src w rst h y0 y yb hn (fx+ bn 1) mn all-fit slots kh r low2 high2 rbuf hbuf b1 mbuf dst))))
+               (let* (((r1 !f64-vec) (pad-clamp-row! rbuf src lut (fx* hn w) w 0 w r))
+                      (hoff (fx* (fxmod hn slots) rst))
+                      ((h1 !f64-vec) (hconv-sym-row-at r1 0 hbuf hoff w kh r)))
+                 (canny-stream-go src w rst h y0 y yb (fx+ hn 1) bn mn all-fit slots kh r lut low2 high2 r1 h1 bbuf mbuf dst))
+               (let (((b1 !f64-vec) (vconv-sym-row-st hbuf bbuf (fx* (fxand bn 3) rst) w rst bn h slots 0 'clamp kh r)))
+                 (canny-stream-go src w rst h y0 y yb hn (fx+ bn 1) mn all-fit slots kh r lut low2 high2 rbuf hbuf b1 mbuf dst))))
            (let* ((mo (fx* (fxand mn 3) rst))
                   ((m1 !f64-vec)
                    (if (or (fx<= mn 0) (fx>= mn (fx- h 1)))
@@ -1126,11 +1194,11 @@
                      (let (((m0 !f64-vec) (f64-vec-set (f64-vec-set mbuf mo 0.0) (fx+ mo (fx- w 1)) 0.0)))
                        (canny-sobel-row m0 bbuf (fx* (fxand (fx- mn 1) 3) rst)
                                         (fx* (fxand mn 3) rst) (fx* (fxand (fx+ mn 1) 3) rst) mo 1 (fx- w 1))))))
-             (canny-stream-go src w rst h y0 y yb hn bn (fx+ mn 1) all-fit slots kh r low2 high2 rbuf hbuf bbuf m1 dst)))))
+             (canny-stream-go src w rst h y0 y yb hn bn (fx+ mn 1) all-fit slots kh r lut low2 high2 rbuf hbuf bbuf m1 dst)))))
       (t
        (let* ((r0 (fx* (fxand (fx- y 1) 3) rst)) (r1 (fx* (fxand y 3) rst)) (r2 (fx* (fxand (fx+ y 1) 3) rst))
               ((d1 !u8-vec) (canny-nms-row dst bbuf r0 r1 r2 mbuf r0 r1 r2 (fx* (fx- y y0) w) 1 (fx- w 1) low2 high2)))
-         (canny-stream-go src w rst h y0 (fx+ y 1) yb hn bn mn all-fit slots kh r low2 high2 rbuf hbuf bbuf mbuf d1)))))
+         (canny-stream-go src w rst h y0 (fx+ y 1) yb hn bn mn all-fit slots kh r lut low2 high2 rbuf hbuf bbuf mbuf d1)))))
   ;; Fallback Canny NMS loop over a precomputed blur window for extreme radii where w*(2r+1) > 2M lanes.
   (def- canny-blur-win-go ((blur f64-vec) (by0 i64) (w i64) (h i64) (y0 i64) (y i64) (yb i64) (mn i64)
                            (low2 f64) (high2 f64) (mbuf !f64-vec) (dst !u8-vec)) -> !u8-vec
@@ -1155,18 +1223,25 @@
                         (low2 f64) (high2 f64)) -> !u8-vec
     (let* ((ya (c/max-i64 1 y0)) (yb (c/min-i64 (fx- h 1) y1))
            ((dst !u8-vec) (u8-vec-make (fx* (fx- y1 y0) w) 0)))
-      (if (or (fx>= ya yb) (fx< w 3)) dst
-        (let* ((all-fit (and (fx> r 0) (fx>= r h)))
-               (slots (cond (all-fit h) ((fx= r 5) 16) (t (fx+ (fxshl r 1) 1))))
-               (rst (c/pad-stride w)))
-          (if (fx<= (fx* slots rst) 2097152)
-            (let* ((bn0 (c/max-i64 0 (fx- ya 2))) (hn0 (if all-fit 0 (c/max-i64 0 (fx- bn0 r)))))
-              (canny-stream-go src w rst h y0 ya yb hn0 bn0 (fx- ya 1) all-fit slots kh r low2 high2
-                (f64-vec-make (fx+ w (fxshl r 1)) 0.0) (f64-vec-make (fx* slots rst) 0.0)
-                (f64-vec-make (fxshl rst 2) 0.0) (f64-vec-make (fxshl rst 2) 0.0) dst))
-            (let* ((by0 (c/max-i64 0 (fx- ya 2))) (by1 (c/min-i64 h (fx+ yb 2)))
-                   (blur (gauss-strip-f64 src w h by0 by1 kh r 'clamp)))
-              (canny-blur-win-go blur by0 w h y0 ya yb (fx- ya 1) low2 high2 (f64-vec-make (fx* 3 w) 0.0) dst)))))))
+      (cond
+        ((or (fx>= ya yb) (fx< w 3)) dst)
+        ((and (fx= r 5) (fx< w 1048576) (fx< h 1073741823))
+         (let* ((ox1 (c/min-i64 (fx- w 1) 513)) (bx1 (c/min-i64 w (fx+ ox1 2))))
+           (canny-r5-tile-y dst src (fxor (fxshl w 30) h) (fxor (fxshl y0 30) yb) ya
+             (fxor (fxshl 1 30) bx1) (fxor 1024 ox1) -1 kh (c/make-u8-f64-lut) low2 high2
+             (f64-vec-make 526 0.0) (f64-vec-make 30456 0.0) (f64-vec-make 23976 0.0) (f64-vec-make 22680 0.0))))
+        (t
+         (let* ((all-fit (and (fx> r 0) (fx>= r h)))
+                (slots (if all-fit h (fx+ (fxshl r 1) 1)))
+                (rst (c/pad-stride w)))
+           (if (fx<= (fx* slots rst) 2097152)
+             (let* ((bn0 (c/max-i64 0 (fx- ya 2))) (hn0 (if all-fit 0 (c/max-i64 0 (fx- bn0 r)))))
+               (canny-stream-go src w rst h y0 ya yb hn0 bn0 (fx- ya 1) all-fit slots kh r (c/make-u8-f64-lut) low2 high2
+                 (f64-vec-make (fx+ w (fxshl r 1)) 0.0) (f64-vec-make (fx* slots rst) 0.0)
+                 (f64-vec-make (fxshl rst 2) 0.0) (f64-vec-make (fxshl rst 2) 0.0) dst))
+             (let* ((by0 (c/max-i64 0 (fx- ya 2))) (by1 (c/min-i64 h (fx+ yb 2)))
+                    (blur (gauss-strip-f64 src w h by0 by1 kh r 'clamp)))
+               (canny-blur-win-go blur by0 w h y0 ya yb (fx- ya 1) low2 high2 (f64-vec-make (fx* 3 w) 0.0) dst))))))))
   ;; Shared-return wrapper of canny-nms-into for pmap-vec parallel strips.
   (def- canny-nms-tile ((src u8-vec) (w i64) (h i64) (y0 i64) (y1 i64) (kh f64-vec) (r i64)
                         (low2 f64) (high2 f64)) -> u8-vec
@@ -1325,138 +1400,81 @@
                 (w (if (and (fx= dx 0) (fx= dy 0)) 1.0 (c/f64-exp (f64* d2 inv2ss2)))))
            (build-spatial-lut (f64-vec-set lut idx w) dy (fx+ dx 1) r k inv2ss2)))))
   ;; Evaluates bilateral weighted average at pixel (x, y) using precomputed LUTs.
-  (def- bilateral-px-loop ((src u8-vec) (w i64) (h i64) (x i64) (y i64) (center i64) (r i64) (k i64)
-                           (dy i64) (dx i64) (slut f64-vec) (rlut f64-vec) (wsum f64) (vsum f64)) -> i64
-    (cond
-      ((fx> dy r) (if (f64> wsum 0.0) (c/safe-round-u8 (f64/ vsum wsum)) center))
-      ((fx> dx r) (bilateral-px-loop src w h x y center r k (fx+ dy 1) (fx- 0 r) slut rlut wsum vsum))
-      (t (let* ((sy (c/clamp-i64 (fx+ y dy) 0 (fx- h 1)))
-                (sx (c/clamp-i64 (fx+ x dx) 0 (fx- w 1)))
-                (nv (u8-vec-ref src (fx+ (fx* sy w) sx)))
-                (diff (let ((d (fx- nv center))) (if (fx< d 0) (fx- 0 d) d)))
-                (wt (f64* (f64-vec-ref slut (fx+ (fx* (fx+ dy r) k) (fx+ dx r))) (f64-vec-ref rlut diff))))
-           (bilateral-px-loop src w h x y center r k dy (fx+ dx 1) slut rlut
-             (f64+ wsum wt) (f64+ vsum (f64* wt (f64 nv))))))))
+  (def- bilateral-px-loop ((src u8-vec) (w i64) (h i64) (x i64) (y i64) (center i64) (r i64) (k i64) (dy i64) (dx i64) (slut f64-vec) (rlut f64-vec) (wsum f64) (vsum f64)) -> i64
+    (cond ((fx> dy r) (if (f64> wsum 0.0) (c/safe-round-u8 (f64/ vsum wsum)) center))
+          ((fx> dx r) (bilateral-px-loop src w h x y center r k (fx+ dy 1) (fx- 0 r) slut rlut wsum vsum))
+          (t (let* ((sy (c/clamp-i64 (fx+ y dy) 0 (fx- h 1))) (sx (c/clamp-i64 (fx+ x dx) 0 (fx- w 1))) (nv (u8-vec-ref src (fx+ (fx* sy w) sx)))
+                    (diff (let ((d (fx- nv center))) (if (fx< d 0) (fx- 0 d) d)))
+                    (wt (f64* (f64-vec-ref slut (fx+ (fx* (fx+ dy r) k) (fx+ dx r))) (f64-vec-ref rlut diff))))
+               (bilateral-px-loop src w h x y center r k dy (fx+ dx 1) slut rlut (f64+ wsum wt) (f64+ vsum (f64* wt (f64 nv))))))))
   ;; Filters rows [y, yend) with bilateral LUT kernel.
-  (def- bilateral-strip-loop ((src u8-vec) (w i64) (h i64) (y i64) (yend i64) (ybase i64) (x i64)
-                              (r i64) (k i64) (slut f64-vec) (rlut f64-vec) (dst !u8-vec)) -> u8-vec
-    (cond
-      ((fx>= y yend) dst)
-      ((fx>= x w) (bilateral-strip-loop src w h (fx+ y 1) yend ybase 0 r k slut rlut dst))
-      (t (let* ((c (u8-vec-ref src (fx+ (fx* y w) x)))
-                (v (bilateral-px-loop src w h x y c r k (fx- 0 r) (fx- 0 r) slut rlut 0.0 0.0)))
-           (bilateral-strip-loop src w h y yend ybase (fx+ x 1) r k slut rlut
-             (u8-vec-set dst (fx+ (fx* (fx- y ybase) w) x) v))))))
+  (def- bilateral-strip-loop ((src u8-vec) (w i64) (h i64) (y i64) (yend i64) (ybase i64) (x i64) (r i64) (k i64) (slut f64-vec) (rlut f64-vec) (dst !u8-vec)) -> u8-vec
+    (cond ((fx>= y yend) dst) ((fx>= x w) (bilateral-strip-loop src w h (fx+ y 1) yend ybase 0 r k slut rlut dst))
+          (t (let* ((c (u8-vec-ref src (fx+ (fx* y w) x))) (v (bilateral-px-loop src w h x y c r k (fx- 0 r) (fx- 0 r) slut rlut 0.0 0.0)))
+               (bilateral-strip-loop src w h y yend ybase (fx+ x 1) r k slut rlut (u8-vec-set dst (fx+ (fx* (fx- y ybase) w) x) v))))))
   ;; Shared validated bilateral filter implementation enforcing a 300M pixel-tap work budget before allocation.
-  (def- bilateral-impl ((g GrayImg) (radius i64) (sigma-s f64) (sigma-r f64)
-                        (lim VisionLimits) (par-p bool)) -> (res/Result GrayImg str)
+  (def- bilateral-impl ((g GrayImg) (radius i64) (sigma-s f64) (sigma-r f64) (lim VisionLimits) (par-p bool)) -> (res/Result GrayImg str)
     (match (c/vision-check-gray g lim)
       ((res/Err e) (res/Err e))
       ((res/Ok px)
        (match (c/vision-check-radius radius lim 64)
          ((res/Err e) (res/Err e))
          ((res/Ok r)
-          (let* ((k (fx+ (fxshl r 1) 1))
-                 (work (c/checked-mul-max px (fx* k k) 300000000)))
+          (let* ((k (fx+ (fxshl r 1) 1)) (work (c/checked-mul-max px (fx* k k) 300000000)))
             (cond
-              ((or (not (c/f64-finite? sigma-s)) (c/f64-le sigma-s 0.0))
-               (res/Err "vision: bilateral sigma-spatial must be finite and positive"))
-              ((or (not (c/f64-finite? sigma-r)) (c/f64-le sigma-r 0.0))
-               (res/Err "vision: bilateral sigma-range must be finite and positive"))
+              ((or (not (c/f64-finite? sigma-s)) (c/f64-le sigma-s 0.0)) (res/Err "vision: bilateral sigma-spatial must be finite and positive"))
+              ((or (not (c/f64-finite? sigma-r)) (c/f64-le sigma-r 0.0)) (res/Err "vision: bilateral sigma-range must be finite and positive"))
               ((fx< work 0) (res/Err "vision: bilateral filter work exceeds budget (300,000,000 pixel-taps)"))
-              ((fx= r 0) (res/Ok (c/make-grayimg (c/grayimg-w g) (c/grayimg-h g)
-                                                 (c/copy-u8-span (u8-vec-make px 0) 0 (c/grayimg-data g) 0 px))))
+              ((fx= r 0) (res/Ok (c/make-grayimg (c/grayimg-w g) (c/grayimg-h g) (c/copy-u8-span (u8-vec-make px 0) 0 (c/grayimg-data g) 0 px))))
               (t (let* ((w (c/grayimg-w g)) (h (c/grayimg-h g)) (src (c/grayimg-data g))
-                        (slut (build-spatial-lut (f64-vec-make (fx* k k) 0.0) (fx- 0 r) (fx- 0 r) r k
-                                (f64/ -0.5 (f64* sigma-s sigma-s))))
+                        (slut (build-spatial-lut (f64-vec-make (fx* k k) 0.0) (fx- 0 r) (fx- 0 r) r k (f64/ -0.5 (f64* sigma-s sigma-s))))
                         (rlut (build-range-lut (f64-vec-make 256 0.0) 0 (f64/ -0.5 (f64* sigma-r sigma-r)))))
                    (if (and par-p (fx>= h 16) (fx>= px 4096))
-                     (let* ((nb (c/choose-par-strips h px 16 65536))
-                            (ranges (c/make-strip-ranges h nb))
+                     (let* ((ranges (c/make-strip-ranges h (c/choose-par-strips h px 16 65536)))
                             (strips (pmap-vec (lambda ((rg (pair i64 i64))) -> u8-vec
-                                                (bilateral-strip-loop src w h (car rg) (cdr rg) (car rg) 0 r k slut rlut
-                                                  (u8-vec-make (fx* (fx- (cdr rg) (car rg)) w) 0)))
-                                              ranges)))
+                                                (bilateral-strip-loop src w h (car rg) (cdr rg) (car rg) 0 r k slut rlut (u8-vec-make (fx* (fx- (cdr rg) (car rg)) w) 0))) ranges)))
                        (res/Ok (c/make-grayimg w h (c/concat-u8-strips strips px))))
-                     (res/Ok (c/make-grayimg w h (bilateral-strip-loop src w h 0 h 0 0 r k slut rlut
-                                                   (u8-vec-make px 0))))))))))))))
-  ;; Edge-preserving bilateral filter under explicit VisionLimits.
-  (def vision-bilateral-opts ((g GrayImg) (radius i64) (sigma-s f64) (sigma-r f64)
-                              (lim VisionLimits)) -> (res/Result GrayImg str)
-    (bilateral-impl g radius sigma-s sigma-r lim nil))
-  ;; Edge-preserving bilateral filter under default VisionLimits.
-  (def vision-bilateral ((g GrayImg) (radius i64) (sigma-s f64) (sigma-r f64)) -> (res/Result GrayImg str)
-    (bilateral-impl g radius sigma-s sigma-r (c/vision-default-limits) nil))
-  ;; Parallel pmap-vec bilateral filter (bit-exact with vision-bilateral).
-  (def vision-bilateral-par ((g GrayImg) (radius i64) (sigma-s f64) (sigma-r f64)) -> (res/Result GrayImg str)
-    (bilateral-impl g radius sigma-s sigma-r (c/vision-default-limits) t))
-  ;; ---------------------------------------------------------------------------
-  ;; Median Filter (19-compare 3x3 Sorting Network + O(r) Huang Sliding Histogram)
-  ;; ---------------------------------------------------------------------------
-  ;; Returns (min, max) of two integer intensities.
-  (def- sort2 ((a i64) (b i64)) -> (values i64 i64)
-    (if (fx<= a b) (values a b) (values b a)))
-  ;; Sorts 3 values ascending (a <= b <= c).
-  (def- sort3 ((a i64) (b i64) (c i64)) -> (values i64 i64 i64)
-    (bind (a1 b1) (sort2 a b)
-      (bind (b2 c2) (sort2 b1 c)
-        (bind (a3 b3) (sort2 a1 b2)
-          (values a3 b3 c2)))))
-  ;; Exact median of 9 integers in 19 comparisons (zero heap allocations).
+                     (res/Ok (c/make-grayimg w h (bilateral-strip-loop src w h 0 h 0 0 r k slut rlut (u8-vec-make px 0))))))))))))))
+  ;; Edge-preserving bilateral filter wrappers.
+  (def vision-bilateral-opts ((g GrayImg) (radius i64) (sigma-s f64) (sigma-r f64) (lim VisionLimits)) -> (res/Result GrayImg str) (bilateral-impl g radius sigma-s sigma-r lim nil))
+  (def vision-bilateral ((g GrayImg) (radius i64) (sigma-s f64) (sigma-r f64)) -> (res/Result GrayImg str) (bilateral-impl g radius sigma-s sigma-r (c/vision-default-limits) nil))
+  (def vision-bilateral-par ((g GrayImg) (radius i64) (sigma-s f64) (sigma-r f64)) -> (res/Result GrayImg str) (bilateral-impl g radius sigma-s sigma-r (c/vision-default-limits) t))
+  ;; Median Filter (19-compare 3x3 Sorting Network + O(r) Huang Sliding Histogram).
+  (def- sort2 ((a i64) (b i64)) -> (values i64 i64) (if (fx<= a b) (values a b) (values b a)))
+  (def- sort3 ((a i64) (b i64) (c i64)) -> (values i64 i64 i64) (bind (a1 b1) (sort2 a b) (bind (b2 c2) (sort2 b1 c) (bind (a3 b3) (sort2 a1 b2) (values a3 b3 c2)))))
   (def- median9 ((p0 i64) (p1 i64) (p2 i64) (p3 i64) (p4 i64) (p5 i64) (p6 i64) (p7 i64) (p8 i64)) -> i64
-    (bind (a0 a1 a2) (sort3 p0 p1 p2)
-      (bind (b0 b1 b2) (sort3 p3 p4 p5)
-        (bind (c0 c1 c2) (sort3 p6 p7 p8)
-          (let* ((lo-max (c/max-i64 a0 (c/max-i64 b0 c0)))
-                 (hi-min (c/min-i64 a2 (c/min-i64 b2 c2))))
-            (bind (_m0 mid _m2) (sort3 a1 b1 c1)
-              (bind (_x0 ans _x2) (sort3 lo-max mid hi-min)
-                ans)))))))
+    (bind (a0 a1 a2) (sort3 p0 p1 p2) (bind (b0 b1 b2) (sort3 p3 p4 p5) (bind (c0 c1 c2) (sort3 p6 p7 p8)
+      (bind (_m0 mid _m2) (sort3 a1 b1 c1) (bind (_x0 ans _x2) (sort3 (c/max-i64 a0 (c/max-i64 b0 c0)) mid (c/min-i64 a2 (c/min-i64 b2 c2))) ans))))))
   ;; Applies fast 3x3 median sorting network over rows [y, yend).
   (def- median3-strip ((src u8-vec) (w i64) (h i64) (y i64) (yend i64) (ybase i64) (x i64) (dst !u8-vec)) -> u8-vec
-    (cond
-      ((fx>= y yend) dst)
-      ((fx>= x w) (median3-strip src w h (fx+ y 1) yend ybase 0 dst))
-      (t (let* ((ym (c/max-i64 0 (fx- y 1))) (yp (c/min-i64 (fx- h 1) (fx+ y 1)))
-                (xm (c/max-i64 0 (fx- x 1))) (xp (c/min-i64 (fx- w 1) (fx+ x 1)))
-                (r0 (fx* ym w)) (r1 (fx* y w)) (r2 (fx* yp w))
-                (v (median9 (u8-vec-ref src (fx+ r0 xm)) (u8-vec-ref src (fx+ r0 x)) (u8-vec-ref src (fx+ r0 xp))
-                            (u8-vec-ref src (fx+ r1 xm)) (u8-vec-ref src (fx+ r1 x)) (u8-vec-ref src (fx+ r1 xp))
-                            (u8-vec-ref src (fx+ r2 xm)) (u8-vec-ref src (fx+ r2 x)) (u8-vec-ref src (fx+ r2 xp)))))
-           (median3-strip src w h y yend ybase (fx+ x 1) (u8-vec-set dst (fx+ (fx* (fx- y ybase) w) x) v))))))
+    (cond ((fx>= y yend) dst) ((fx>= x w) (median3-strip src w h (fx+ y 1) yend ybase 0 dst))
+          (t (let* ((ym (c/max-i64 0 (fx- y 1))) (yp (c/min-i64 (fx- h 1) (fx+ y 1))) (xm (c/max-i64 0 (fx- x 1))) (xp (c/min-i64 (fx- w 1) (fx+ x 1)))
+                    (r0 (fx* ym w)) (r1 (fx* y w)) (r2 (fx* yp w))
+                    (v (median9 (u8-vec-ref src (fx+ r0 xm)) (u8-vec-ref src (fx+ r0 x)) (u8-vec-ref src (fx+ r0 xp))
+                                (u8-vec-ref src (fx+ r1 xm)) (u8-vec-ref src (fx+ r1 x)) (u8-vec-ref src (fx+ r1 xp))
+                                (u8-vec-ref src (fx+ r2 xm)) (u8-vec-ref src (fx+ r2 x)) (u8-vec-ref src (fx+ r2 xp)))))
+               (median3-strip src w h y yend ybase (fx+ x 1) (u8-vec-set dst (fx+ (fx* (fx- y ybase) w) x) v))))))
   ;; Adds (+1) or removes (-1) one vertical column of height (2*r + 1) in the 256-bin Huang histogram.
-  (def- huang-col-delta ((src u8-vec) (w i64) (h i64) (sx i64) (y i64) (dy i64) (r i64) (delta i64)
-                         (hist !i32-vec)) -> !i32-vec
-    (if (fx> dy r)
-      hist
-      (let* ((sy (c/clamp-i64 (fx+ y dy) 0 (fx- h 1)))
-             (v (u8-vec-ref src (fx+ (fx* sy w) sx))))
+  (def- huang-col-delta ((src u8-vec) (w i64) (h i64) (sx i64) (y i64) (dy i64) (r i64) (delta i64) (hist !i32-vec)) -> !i32-vec
+    (if (fx> dy r) hist
+      (let* ((sy (c/clamp-i64 (fx+ y dy) 0 (fx- h 1))) (v (u8-vec-ref src (fx+ (fx* sy w) sx))))
         (huang-col-delta src w h sx y (fx+ dy 1) r delta (i32-vec-set hist v (fx+ (i32-vec-ref hist v) delta))))))
   ;; Initializes 256-bin histogram for (x=0, y) covering columns [-r .. +r].
   (def- huang-row-init ((src u8-vec) (w i64) (h i64) (y i64) (dx i64) (r i64) (hist !i32-vec)) -> !i32-vec
-    (if (fx> dx r)
-      hist
-      (let ((sx (c/clamp-i64 dx 0 (fx- w 1))))
-        (huang-row-init src w h y (fx+ dx 1) r (huang-col-delta src w h sx y (fx- 0 r) r 1 hist)))))
+    (if (fx> dx r) hist (huang-row-init src w h y (fx+ dx 1) r (huang-col-delta src w h (c/clamp-i64 dx 0 (fx- w 1)) y (fx- 0 r) r 1 hist))))
   ;; Finds median bin in affine hist without freezing it, then continues sliding across row y.
-  (def- huang-find-and-step ((src u8-vec) (w i64) (h i64) (y i64) (x i64) (r i64) (half i64)
-                             (b i64) (acc i64) (hist !i32-vec) (dst !u8-vec) (doff i64)) -> !u8-vec
+  (def- huang-find-and-step ((src u8-vec) (w i64) (h i64) (y i64) (x i64) (r i64) (half i64) (b i64) (acc i64) (hist !i32-vec) (dst !u8-vec) (doff i64)) -> !u8-vec
     (let ((nacc (fx+ acc (i32-vec-ref hist b))))
       (if (or (fx> nacc half) (fx>= b 255))
         (let (((d1 !u8-vec) (u8-vec-set dst (fx+ doff x) b)))
-          (if (fx>= (fx+ x 1) w)
-            d1
-            (let* ((sub-x (c/clamp-i64 (fx- x r) 0 (fx- w 1)))
-                   (add-x (c/clamp-i64 (fx+ (fx+ x 1) r) 0 (fx- w 1)))
-                   ((h1 !i32-vec) (huang-col-delta src w h sub-x y (fx- 0 r) r -1 hist))
-                   ((h2 !i32-vec) (huang-col-delta src w h add-x y (fx- 0 r) r 1 h1)))
+          (if (fx>= (fx+ x 1) w) d1
+            (let* (((h1 !i32-vec) (huang-col-delta src w h (c/clamp-i64 (fx- x r) 0 (fx- w 1)) y (fx- 0 r) r -1 hist))
+                   ((h2 !i32-vec) (huang-col-delta src w h (c/clamp-i64 (fx+ (fx+ x 1) r) 0 (fx- w 1)) y (fx- 0 r) r 1 h1)))
               (huang-find-and-step src w h y (fx+ x 1) r half 0 0 h2 d1 doff))))
         (huang-find-and-step src w h y x r half (fx+ b 1) nacc hist dst doff))))
   ;; Applies Huang sliding-histogram median filter over rows [y, yend).
-  (def- huang-strip ((src u8-vec) (w i64) (h i64) (y i64) (yend i64) (ybase i64) (r i64) (half i64)
-                     (dst !u8-vec)) -> u8-vec
-    (if (fx>= y yend)
-      dst
+  (def- huang-strip ((src u8-vec) (w i64) (h i64) (y i64) (yend i64) (ybase i64) (r i64) (half i64) (dst !u8-vec)) -> u8-vec
+    (if (fx>= y yend) dst
       (let* (((hist !i32-vec) (huang-row-init src w h y (fx- 0 r) r (i32-vec-make 256 0)))
              ((d1 !u8-vec) (huang-find-and-step src w h y 0 r half 0 0 hist dst (fx* (fx- y ybase) w))))
         (huang-strip src w h (fx+ y 1) yend ybase r half d1))))
@@ -1473,94 +1491,104 @@
               ((fx= r 0) (res/Ok (c/make-grayimg w h (c/copy-u8-span (u8-vec-make px 0) 0 src 0 px))))
               ((fx= r 1)
                (if (and par-p (fx>= h 32) (fx>= px 32768))
-                 (let* ((nb (c/choose-par-strips h px 16 524288))
-                        (ranges (c/make-strip-ranges h nb))
-                        (strips (pmap-vec (lambda ((rg (pair i64 i64))) -> u8-vec
-                                            (median3-strip src w h (car rg) (cdr rg) (car rg) 0
-                                              (u8-vec-make (fx* (fx- (cdr rg) (car rg)) w) 0)))
-                                          ranges)))
+                 (let* ((ranges (c/make-strip-ranges h (c/choose-par-strips h px 16 524288)))
+                        (strips (pmap-vec (lambda ((rg (pair i64 i64))) -> u8-vec (median3-strip src w h (car rg) (cdr rg) (car rg) 0 (u8-vec-make (fx* (fx- (cdr rg) (car rg)) w) 0))) ranges)))
                    (res/Ok (c/make-grayimg w h (c/concat-u8-strips strips px))))
                  (res/Ok (c/make-grayimg w h (median3-strip src w h 0 h 0 0 (u8-vec-make px 0))))))
               (t (let* ((k (fx+ (fxshl r 1) 1)) (half (fxshr (fx* k k) 1)))
                    (if (and par-p (fx>= h 16) (fx>= px 8192))
-                     (let* ((nb (c/choose-par-strips h px 16 65536))
-                            (ranges (c/make-strip-ranges h nb))
-                            (strips (pmap-vec (lambda ((rg (pair i64 i64))) -> u8-vec
-                                                (huang-strip src w h (car rg) (cdr rg) (car rg) r half
-                                                  (u8-vec-make (fx* (fx- (cdr rg) (car rg)) w) 0)))
-                                              ranges)))
+                     (let* ((ranges (c/make-strip-ranges h (c/choose-par-strips h px 16 65536)))
+                            (strips (pmap-vec (lambda ((rg (pair i64 i64))) -> u8-vec (huang-strip src w h (car rg) (cdr rg) (car rg) r half (u8-vec-make (fx* (fx- (cdr rg) (car rg)) w) 0))) ranges)))
                        (res/Ok (c/make-grayimg w h (c/concat-u8-strips strips px))))
                      (res/Ok (c/make-grayimg w h (huang-strip src w h 0 h 0 r half (u8-vec-make px 0))))))))))))))
-  ;; Median filter of radius r ((2r+1)x(2r+1)) under explicit VisionLimits.
-  (def vision-median-opts ((g GrayImg) (radius i64) (lim VisionLimits)) -> (res/Result GrayImg str)
-    (median-impl g radius lim nil))
-  ;; Median filter of radius r (r=1 uses a 19-compare 3x3 network; r>=2 uses Huang's O(r) histogram).
-  (def vision-median ((g GrayImg) (radius i64)) -> (res/Result GrayImg str)
-    (median-impl g radius (c/vision-default-limits) nil))
-  ;; Parallel pmap-vec median filter (bit-exact with vision-median).
-  (def vision-median-par ((g GrayImg) (radius i64)) -> (res/Result GrayImg str)
-    (median-impl g radius (c/vision-default-limits) t))
-  ;; Module-private 8-unrolled u8->f64 unpacker & L1d-hot clamp-bordered row unpacker (zero cross-module wr_slow!).
-  (def- unpack-u8-rem! ((dst !f64-vec) (src u8-vec) (soff i64) (doff i64) (x i64) (n i64)) -> !f64-vec
+  ;; Median filter wrappers.
+  (def vision-median-opts ((g GrayImg) (radius i64) (lim VisionLimits)) -> (res/Result GrayImg str) (median-impl g radius lim nil))
+  (def vision-median ((g GrayImg) (radius i64)) -> (res/Result GrayImg str) (median-impl g radius (c/vision-default-limits) nil))
+  (def vision-median-par ((g GrayImg) (radius i64)) -> (res/Result GrayImg str) (median-impl g radius (c/vision-default-limits) t))
+  ;; Module-private L1d-hot 256-entry LUT u8->f64 unpacker & clamp-bordered row unpacker (zero cvtsi2sd bottleneck!).
+  (def- unpack-u8-rem! ((dst !f64-vec) (src u8-vec) (lut &f64-vec) (soff i64) (doff i64) (x i64) (n i64)) -> !f64-vec
     (if (fx>= x n) dst
-      (unpack-u8-rem! (f64-vec-set dst (fx+ doff x) (f64 (u8-vec-ref src (fx+ soff x)))) src soff doff (fx+ x 1) n)))
-  (def- unpack-u8-8! ((dst !f64-vec) (src u8-vec) (soff i64) (doff i64) (x i64) (n8 i64)) -> !f64-vec
+      (unpack-u8-rem! (f64-vec-set dst (fx+ doff x) (f64-vec-ref lut (u8-vec-ref src (fx+ soff x)))) src lut soff doff (fx+ x 1) n)))
+  (def- unpack-u8-8! ((dst !f64-vec) (src u8-vec) (lut &f64-vec) (soff i64) (doff i64) (x i64) (n8 i64)) -> !f64-vec
     (if (fx>= x n8) dst
       (let* ((s (fx+ soff x)) (d (fx+ doff x))
-             (v0 (f64 (u8-vec-ref src s))) (v1 (f64 (u8-vec-ref src (fx+ s 1))))
-             (v2 (f64 (u8-vec-ref src (fx+ s 2)))) (v3 (f64 (u8-vec-ref src (fx+ s 3))))
-             (v4 (f64 (u8-vec-ref src (fx+ s 4)))) (v5 (f64 (u8-vec-ref src (fx+ s 5))))
-             (v6 (f64 (u8-vec-ref src (fx+ s 6)))) (v7 (f64 (u8-vec-ref src (fx+ s 7))))
+             (v0 (f64-vec-ref lut (u8-vec-ref src s))) (v1 (f64-vec-ref lut (u8-vec-ref src (fx+ s 1))))
+             (v2 (f64-vec-ref lut (u8-vec-ref src (fx+ s 2)))) (v3 (f64-vec-ref lut (u8-vec-ref src (fx+ s 3))))
+             (v4 (f64-vec-ref lut (u8-vec-ref src (fx+ s 4)))) (v5 (f64-vec-ref lut (u8-vec-ref src (fx+ s 5))))
+             (v6 (f64-vec-ref lut (u8-vec-ref src (fx+ s 6)))) (v7 (f64-vec-ref lut (u8-vec-ref src (fx+ s 7))))
              ((a1 !f64-vec) (f64-vec-set dst d v0)) ((a2 !f64-vec) (f64-vec-set a1 (fx+ d 1) v1))
              ((a3 !f64-vec) (f64-vec-set a2 (fx+ d 2) v2)) ((a4 !f64-vec) (f64-vec-set a3 (fx+ d 3) v3))
              ((a5 !f64-vec) (f64-vec-set a4 (fx+ d 4) v4)) ((a6 !f64-vec) (f64-vec-set a5 (fx+ d 5) v5))
              ((a7 !f64-vec) (f64-vec-set a6 (fx+ d 6) v6)))
-        (unpack-u8-8! (f64-vec-set a7 (fx+ d 7) v7) src soff doff (fx+ x 8) n8))))
-  (def- pad-clamp-row! ((rbuf !f64-vec) (src u8-vec) (soff i64) (w i64) (x0 i64) (cw i64) (r i64)) -> !f64-vec
+        (unpack-u8-8! (f64-vec-set a7 (fx+ d 7) v7) src lut soff doff (fx+ x 8) n8))))
+  (def- pad-clamp-row! ((rbuf !f64-vec) (src u8-vec) (lut &f64-vec) (soff i64) (w i64) (x0 i64) (cw i64) (r i64)) -> !f64-vec
     (let* ((hx0 (fx- x0 r)) (tot (fx+ cw (fxshl r 1))))
       (if (and (fx>= hx0 0) (fx<= (fx+ hx0 tot) w))
-        (let* ((n8 (fxand tot -8)) ((r1 !f64-vec) (unpack-u8-8! rbuf src (fx+ soff hx0) 0 0 n8)))
-          (if (fx= n8 tot) r1 (unpack-u8-rem! r1 src (fx+ soff hx0) 0 n8 tot)))
+        (let* ((n8 (fxand tot -8)) ((r1 !f64-vec) (unpack-u8-8! rbuf src lut (fx+ soff hx0) 0 0 n8)))
+          (if (fx= n8 tot) r1 (unpack-u8-rem! r1 src lut (fx+ soff hx0) 0 n8 tot)))
         (let* ((in0 (if (fx< hx0 0) (fx- 0 hx0) 0)) (hi (fx- w hx0)) (in1 (if (fx< hi tot) hi tot))
                (n (fx- in1 in0)) (n8 (fxand n -8)) (sbase (fx+ soff (fx+ hx0 in0)))
-               ((r1 !f64-vec) (if (fx> n8 0) (unpack-u8-8! rbuf src sbase in0 0 n8) rbuf))
-               ((r2 !f64-vec) (if (fx< n8 n) (unpack-u8-rem! r1 src sbase in0 n8 n) r1))
-               ((r3 !f64-vec) (if (fx> in0 0) (c/fill-f64-span r2 0 in0 (f64 (u8-vec-ref src soff))) r2)))
-          (if (fx< in1 tot) (c/fill-f64-span r3 in1 tot (f64 (u8-vec-ref src (fx+ soff (fx- w 1))))) r3)))))
+               ((r1 !f64-vec) (if (fx> n8 0) (unpack-u8-8! rbuf src lut sbase in0 0 n8) rbuf))
+               ((r2 !f64-vec) (if (fx< n8 n) (unpack-u8-rem! r1 src lut sbase in0 n8 n) r1))
+               ((r3 !f64-vec) (if (fx> in0 0) (c/fill-f64-span r2 0 in0 (f64-vec-ref lut (u8-vec-ref src soff))) r2)))
+          (if (fx< in1 tot) (c/fill-f64-span r3 in1 tot (f64-vec-ref lut (u8-vec-ref src (fx+ soff (fx- w 1))))) r3)))))
   ;; Module-private in-place 8-wide ZMM row copy v[dst..dst+cw) = v[src..src+cw) for clamped top/bottom rows.
   (def- copy-row-f64! ((v !f64-vec) (src i64) (dst i64) (i i64) (cw i64)) -> !f64-vec
     (if (fx>= i cw) v (copy-row-f64! (f64-vec-set v (fx+ dst i) (f64-vec-ref v (fx+ src i))) src dst (fx+ i 1) cw)))
-  ;; Single-pass 8-wide ZMM 19-tap (r=9) vertical blur at L1d-hot fixed stride 264 (module-private, zero cross-module call!).
-  (def- vconv-sym10-s264-loc ((dst !f64-vec) (hbuf &f64-vec) (o0 i64) (x i64) (cw i64)
+  ;; Proven 8-wide ZMM 2-row r=5 vertical blur Pass A (taps 0..2, zmm=25) & Pass B (taps 3..5, zmm=33) at coprime stride 648.
+  (def- vconv6-2ra-s648 ((dst !f64-vec) (hbuf &f64-vec) (oh i64) (x i64) (xe i64) (k0 f64) (k1 f64) (k2 f64)) -> !f64-vec
+    (if (fx>= x xe) dst
+      (let* ((c (fx+ x oh))
+             (rm2 (f64-vec-ref hbuf (fx- c 1296))) (rm1 (f64-vec-ref hbuf (fx- c 648)))
+             (r0  (f64-vec-ref hbuf c))            (rp1 (f64-vec-ref hbuf (fx+ c 648)))
+             (rp2 (f64-vec-ref hbuf (fx+ c 1296))) (rp3 (f64-vec-ref hbuf (fx+ c 1944)))
+             (d0 (f64+ (f64+ (f64* k0 r0) (f64* k2 (f64+ rm2 rp2))) (f64* k1 (f64+ rm1 rp1))))
+             (d1 (f64+ (f64+ (f64* k0 rp1) (f64* k2 (f64+ rm1 rp3))) (f64* k1 (f64+ r0 rp2))))
+             ((o1 !f64-vec) (f64-vec-set dst x d0)))
+        (vconv6-2ra-s648 (f64-vec-set o1 (fx+ x 648) d1) hbuf oh (fx+ x 1) xe k0 k1 k2))))
+  (def- vconv6-2rb-s648 ((dst !f64-vec) (hbuf &f64-vec) (oh i64) (x i64) (xe i64) (k3 f64) (k4 f64) (k5 f64)) -> !f64-vec
+    (if (fx>= x xe) dst
+      (let* ((c (fx+ x oh)) (x2 (fx+ x 648))
+             (s0 (f64-vec-ref dst x)) (s1 (f64-vec-ref dst x2))
+             (rm5 (f64-vec-ref hbuf (fx- c 3240))) (rm4 (f64-vec-ref hbuf (fx- c 2592)))
+             (rm3 (f64-vec-ref hbuf (fx- c 1944))) (rm2 (f64-vec-ref hbuf (fx- c 1296)))
+             (rp3 (f64-vec-ref hbuf (fx+ c 1944))) (rp4 (f64-vec-ref hbuf (fx+ c 2592)))
+             (rp5 (f64-vec-ref hbuf (fx+ c 3240))) (rp6 (f64-vec-ref hbuf (fx+ c 3888)))
+             (y0 (f64+ (f64+ s0 (f64* k4 (f64+ rm4 rp4))) (f64+ (f64* k3 (f64+ rm3 rp3)) (f64* k5 (f64+ rm5 rp5)))))
+             (y1 (f64+ (f64+ s1 (f64* k4 (f64+ rm3 rp5))) (f64+ (f64* k3 (f64+ rm2 rp4)) (f64* k5 (f64+ rm4 rp6)))))
+             ((o1 !f64-vec) (f64-vec-set dst x y0)))
+        (vconv6-2rb-s648 (f64-vec-set o1 x2 y1) hbuf oh (fx+ x 1) xe k3 k4 k5))))
+  ;; Single-pass 8-wide ZMM 19-tap (r=9) vertical blur over sub-range [x, xe) at coprime stride 648 (17 L1d sets/row!).
+  (def- vconv-sym10-s648-loc ((dst !f64-vec) (hbuf &f64-vec) (o0 i64) (x i64) (xe i64)
                               (k0 f64) (k1 f64) (k2 f64) (k3 f64) (k4 f64)
                               (k5 f64) (k6 f64) (k7 f64) (k8 f64) (k9 f64)) -> !f64-vec
-    (if (fx>= x cw) dst
+    (if (fx>= x xe) dst
       (let* ((c1 (fx+ o0 x))
              (a0 (f64* k0 (f64-vec-ref hbuf c1)))
-             (b0 (f64* k1 (f64+ (f64-vec-ref hbuf (fx- c1 264)) (f64-vec-ref hbuf (fx+ c1 264)))))
-             (d0 (f64+ (f64+ a0 (f64* k2 (f64+ (f64-vec-ref hbuf (fx- c1 528)) (f64-vec-ref hbuf (fx+ c1 528))))) b0))
-             (c0 (f64+ d0 (f64* k4 (f64+ (f64-vec-ref hbuf (fx- c1 1056)) (f64-vec-ref hbuf (fx+ c1 1056))))))
-             (c2 (f64+ (f64* k3 (f64+ (f64-vec-ref hbuf (fx- c1 792)) (f64-vec-ref hbuf (fx+ c1 792))))
-                       (f64* k5 (f64+ (f64-vec-ref hbuf (fx- c1 1320)) (f64-vec-ref hbuf (fx+ c1 1320))))))
+             (b0 (f64* k1 (f64+ (f64-vec-ref hbuf (fx- c1 648)) (f64-vec-ref hbuf (fx+ c1 648)))))
+             (d0 (f64+ (f64+ a0 (f64* k2 (f64+ (f64-vec-ref hbuf (fx- c1 1296)) (f64-vec-ref hbuf (fx+ c1 1296))))) b0))
+             (c0 (f64+ d0 (f64* k4 (f64+ (f64-vec-ref hbuf (fx- c1 2592)) (f64-vec-ref hbuf (fx+ c1 2592))))))
+             (c2 (f64+ (f64* k3 (f64+ (f64-vec-ref hbuf (fx- c1 1944)) (f64-vec-ref hbuf (fx+ c1 1944))))
+                       (f64* k5 (f64+ (f64-vec-ref hbuf (fx- c1 3240)) (f64-vec-ref hbuf (fx+ c1 3240))))))
              (s1 (f64+ c0 c2))
-             (a1 (f64+ s1 (f64* k7 (f64+ (f64-vec-ref hbuf (fx- c1 1848)) (f64-vec-ref hbuf (fx+ c1 1848))))))
-             (b1 (f64+ (f64* k6 (f64+ (f64-vec-ref hbuf (fx- c1 1584)) (f64-vec-ref hbuf (fx+ c1 1584))))
-                       (f64* k8 (f64+ (f64-vec-ref hbuf (fx- c1 2112)) (f64-vec-ref hbuf (fx+ c1 2112))))))
-             (s3 (f64+ (f64+ a1 b1) (f64* k9 (f64+ (f64-vec-ref hbuf (fx- c1 2376)) (f64-vec-ref hbuf (fx+ c1 2376)))))))
-        (vconv-sym10-s264-loc (f64-vec-set dst x s3) hbuf o0 (fx+ x 1) cw k0 k1 k2 k3 k4 k5 k6 k7 k8 k9))))
-  (def- vconv-sym10-s264-k ((dst !f64-vec) (hbuf &f64-vec) (o0 i64) (cw i64) (kh f64-vec)) -> !f64-vec
-    (vconv-sym10-s264-loc dst hbuf o0 0 cw
+             (a1 (f64+ s1 (f64* k7 (f64+ (f64-vec-ref hbuf (fx- c1 4536)) (f64-vec-ref hbuf (fx+ c1 4536))))))
+             (b1 (f64+ (f64* k6 (f64+ (f64-vec-ref hbuf (fx- c1 3888)) (f64-vec-ref hbuf (fx+ c1 3888))))
+                       (f64* k8 (f64+ (f64-vec-ref hbuf (fx- c1 5184)) (f64-vec-ref hbuf (fx+ c1 5184))))))
+             (s3 (f64+ (f64+ a1 b1) (f64* k9 (f64+ (f64-vec-ref hbuf (fx- c1 5832)) (f64-vec-ref hbuf (fx+ c1 5832)))))))
+        (vconv-sym10-s648-loc (f64-vec-set dst x s3) hbuf o0 (fx+ x 1) xe k0 k1 k2 k3 k4 k5 k6 k7 k8 k9))))
+  (def- vconv-sym10-s648-k ((dst !f64-vec) (hbuf &f64-vec) (o0 i64) (x0 i64) (xe i64) (kh f64-vec)) -> !f64-vec
+    (vconv-sym10-s648-loc dst hbuf o0 x0 xe
       (f64-vec-ref kh 0) (f64-vec-ref kh 1) (f64-vec-ref kh 2) (f64-vec-ref kh 3) (f64-vec-ref kh 4)
       (f64-vec-ref kh 5) (f64-vec-ref kh 6) (f64-vec-ref kh 7) (f64-vec-ref kh 8) (f64-vec-ref kh 9)))
-  ;; Module-private L1d-hot SIMD clamp-quant + u64 store (zero cross-module tag/wr_slow checks on 2 KiB vrow!).
-  (def- clamp-quant-loc! ((row !f64-vec) (x i64) (cw i64) (c0 f64) (c255 f64) (c05 f64) (cm f64) (c1 f64)) -> !f64-vec
-    (if (fx>= x cw) row
+  ;; Module-private L1d-hot SIMD clamp-quant + u64 store over sub-range [x, xe) (zero cross-module checks!).
+  (def- clamp-quant-loc! ((row !f64-vec) (x i64) (xe i64) (c0 f64) (c255 f64) (c05 f64) (cm f64) (c1 f64)) -> !f64-vec
+    (if (fx>= x xe) row
       (let* ((v0 (f64-vec-ref row x))
              (v1 (if (f64> v0 c0) v0 c0))
              (v2 (if (f64< v1 c255) v1 c255))
              (y (f64+ v2 c05)) (rm (f64+ y cm)) (r (f64- rm cm))
              (q (if (f64> r y) (f64- rm c1) rm)))
-        (clamp-quant-loc! (f64-vec-set row x q) (fx+ x 1) cw c0 c255 c05 cm c1))))
+        (clamp-quant-loc! (f64-vec-set row x q) (fx+ x 1) xe c0 c255 c05 cm c1))))
   (def- store-quant-u64-loc ((dst !u8-vec) (vrow &f64-vec) (doff i64) (x i64) (w8 i64)) -> !u8-vec
     (if (fx>= x w8) dst
       (let* ((a0 (u64-or (u64-and (f64->bits (f64-vec-ref vrow x)) 255)
@@ -1573,43 +1601,50 @@
                          (u64-shl (u64-and (f64->bits (f64-vec-ref vrow (fx+ x 7))) 255) 56)))
              (w7 (u64->i64 (u64-or (u64-or a0 a1) (u64-or b0 b1)))))
         (store-quant-u64-loc (u8-vec-set-u64 dst (fx+ doff x) w7) vrow doff (fx+ x 8) w8))))
-  (def- store-quant-rem-loc ((dst !u8-vec) (vrow &f64-vec) (doff i64) (x i64) (cw i64)) -> !u8-vec
-    (if (fx>= x cw) dst
+  (def- store-quant-rem-loc ((dst !u8-vec) (vrow &f64-vec) (doff i64) (x i64) (xe i64)) -> !u8-vec
+    (if (fx>= x xe) dst
       (let ((b (u64->i64 (u64-and (f64->bits (f64-vec-ref vrow x)) 255))))
-        (store-quant-rem-loc (u8-vec-set dst (fx+ doff x) (if (fixnump b) b 0)) vrow doff (fx+ x 1) cw))))
-  ;; Compact 12-param (vs 17!) L1d/L2-batched r=9 ('clamp) u8 Gaussian blur at fixed stride 264 (zero f64 boxing!).
-  (def- gauss-r9-s264-go ((src u8-vec) (geom i64) (xw i64) (yspan i64) (y i64) (hy i64) (st i64) (kh f64-vec)
-                          (rbuf !f64-vec) (hbuf !f64-vec) (vrow !f64-vec) (dst !u8-vec)) -> !u8-vec
+        (store-quant-rem-loc (u8-vec-set dst (fx+ doff x) (if (fixnump b) b 0)) vrow doff (fx+ x 1) xe))))
+  ;; Zero-alloc PWF (dst param 0!) L1d-hot batched r=9 ('clamp) u8 Gaussian blur at coprime stride 648 (cw=512 = 4 tiles; 128-wide vertical sub-strips!).
+  ;; st = (h-end << 20) | (hslot << 12) | (sub << 9) | vs.
+  (def- gauss-r9-s648-go ((dst !u8-vec) (src u8-vec) (geom i64) (xw i64) (yspan i64) (y i64) (hy i64) (st i64) (kh f64-vec)
+                          (lut &f64-vec) (rbuf !f64-vec) (hbuf !f64-vec) (vrow !f64-vec)) -> !u8-vec
     (let* ((w (fxshr geom 30)) (h (fxand geom 1073741823))
            (x0 (fxshr xw 10)) (cw (fxand xw 1023))
-           (h-end (fxshr st 16)) (hslot (fxand (fxshr st 8) 255)) (vs (fxand st 255)))
+           (h-end (fxshr st 20)) (hslot (fxand (fxshr st 12) 255))
+           (sub (fxand (fxshr st 9) 7)) (vs (fxand st 511)))
       (cond
         ((fx< hy h-end)
          (if (and (fx> hslot 0) (or (fx<= hy 0) (fx>= hy h)))
-           (let ((ho (fx* hslot 264)))
-             (gauss-r9-s264-go src geom xw yspan y (fx+ hy 1) (fx+ st 256) kh
-               rbuf (copy-row-f64! hbuf (fx- ho 264) ho 0 cw) vrow dst))
+           (let ((ho (fx* hslot 648)))
+             (gauss-r9-s648-go dst src geom xw yspan y (fx+ hy 1) (fx+ st 4096) kh lut
+               rbuf (copy-row-f64! hbuf (fx- ho 648) ho 0 cw) vrow))
            (let* ((cy (c/clamp-i64 hy 0 (fx- h 1)))
-                  ((r1 !f64-vec) (pad-clamp-row! rbuf src (fx* cy w) w x0 cw 9))
-                  ((h1 !f64-vec) (hconv-sym10-zk hbuf r1 (fx* hslot 264) cw kh)))
-             (gauss-r9-s264-go src geom xw yspan y (fx+ hy 1) (fx+ st 256) kh r1 h1 vrow dst))))
-        ((fx< vs (fx- hslot 18))
-         (let* ((y0 (fxshr yspan 30))
-                ((v1 !f64-vec) (vconv-sym10-s264-k vrow hbuf (fx+ 2376 (fx* vs 264)) cw kh))
-                ((v2 !f64-vec) (clamp-quant-loc! v1 0 cw 0.0 255.0 0.5 4503599627370496.0 1.0))
-                (doff (fx+ (fx* (fx- y y0) w) x0)) (w8 (fxand cw -8))
-                ((d1 !u8-vec) (store-quant-u64-loc dst v2 doff 0 w8))
-                ((d2 !u8-vec) (if (fx< w8 cw) (store-quant-rem-loc d1 v2 doff w8 cw) d1)))
-           (gauss-r9-s264-go src geom xw yspan (fx+ y 1) hy (fx+ st 1) kh rbuf hbuf v2 d2)))
-        ((fx>= y (fxand yspan 1073741823))
-         (let ((nx0 (fx+ x0 cw)))
-           (if (fx>= nx0 w) dst
-             (let* ((y0 (fxshr yspan 30)) (y1 (fxand yspan 1073741823))
-                    (ncw (c/min-i64 256 (fx- w nx0))) (hy0 (fx- y0 9))
-                    (nhend (fx+ hy0 (fx+ 18 (c/min-i64 64 (fx- y1 y0))))))
-               (gauss-r9-s264-go src geom (fxor (fxshl nx0 10) ncw) yspan y0 hy0 (fxshl nhend 16)
-                 kh rbuf hbuf vrow dst)))))
+                  ((r1 !f64-vec) (pad-clamp-row! rbuf src lut (fx* cy w) w x0 cw 9))
+                  ((h1 !f64-vec) (hconv-sym10-zk hbuf r1 (fx* hslot 648) cw kh)))
+             (gauss-r9-s648-go dst src geom xw yspan y (fx+ hy 1) (fx+ st 4096) kh lut r1 h1 vrow))))
+        ((fx< (fxshl sub 7) cw)
+         (let ((vlim (fx- hslot 18)))
+           (if (fx< vs vlim)
+             (let* ((y0 (fxshr yspan 30)) (sx (fxshl sub 7)) (se (c/min-i64 (fx+ sx 128) cw))
+                    ((v1 !f64-vec) (vconv-sym10-s648-k vrow hbuf (fx+ 5832 (fx* vs 648)) sx se kh))
+                    ((v2 !f64-vec) (clamp-quant-loc! v1 sx se 0.0 255.0 0.5 4503599627370496.0 1.0))
+                    (doff (fx+ (fx* (fx- (fx+ y vs) y0) w) x0))
+                    (w8 (fx+ sx (fxand (fx- se sx) -8)))
+                    ((d1 !u8-vec) (store-quant-u64-loc dst v2 doff sx w8))
+                    ((d2 !u8-vec) (if (fx< w8 se) (store-quant-rem-loc d1 v2 doff w8 se) d1)))
+               (gauss-r9-s648-go d2 src geom xw yspan y hy (fx+ st 1) kh lut rbuf hbuf v2))
+             (gauss-r9-s648-go dst src geom xw yspan y hy (fx+ (fxand st -512) 512) kh lut rbuf hbuf vrow))))
         (t
-         (let* ((ncnt (c/min-i64 64 (fx- (fxand yspan 1073741823) y)))
-                ((h1 !f64-vec) (c/shift-f64-fwd! hbuf (fx* vs 264) 0 4752)))
-           (gauss-r9-s264-go src geom xw yspan y hy (fxor (fxshl (fx+ hy ncnt) 16) 4608) kh rbuf h1 vrow dst)))))))
+         (let* ((y0 (fxshr yspan 30)) (y1 (fxand yspan 1073741823))
+                (vlim (fx- hslot 18)) (ny (fx+ y vlim)))
+           (if (fx>= ny y1)
+             (let ((nx0 (fx+ x0 cw)))
+               (if (fx>= nx0 w) dst
+                 (let* ((ncw (c/min-i64 512 (fx- w nx0))) (hy0 (fx- y0 9))
+                        (nhend (fx+ hy0 (fx+ 18 (c/min-i64 64 (fx- y1 y0))))))
+                   (gauss-r9-s648-go dst src geom (fxor (fxshl nx0 10) ncw) yspan y0 hy0 (fxshl nhend 20)
+                     kh lut rbuf hbuf vrow))))
+             (let* ((ncnt (c/min-i64 64 (fx- y1 ny)))
+                    ((h1 !f64-vec) (copy-row-f64! hbuf (fx* vlim 648) 0 0 11664)))
+               (gauss-r9-s648-go dst src geom xw yspan ny hy (fxor (fxshl (fx+ hy ncnt) 20) 73728) kh lut rbuf h1 vrow)))))))))
