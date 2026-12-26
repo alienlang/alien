@@ -268,8 +268,8 @@
       (cat "exact (fp_inv_extracted (Field25519Proofs.Field51.mk 2 0 0 0 0) "
            "(by simp [Field25519Proofs.BoundedField, Field25519Proofs.R]) 101 (by decide)).1.trans (by decide +kernel)"))))
 
-;; Curve25519 scalar arithmetic (3/3 roots) and NIST P-256 live semantic probes.
-(def- probes-ecc () -> (list Probe)
+;; Curve25519 scalar arithmetic (Scalar25519Extracted, 3/3 roots) live semantic probes.
+(def- probes-scalar25519 () -> (list Probe)
   (list
     (make-Probe "cond-add-l" "Scalar25519Extracted" "crypto_scalar25519" "(mask (fxshr s12 60))"
       "(mask (fxxor -1 (fxshr s12 60)))" "extracted_cond_add_l" ""
@@ -292,7 +292,11 @@
       (cat "exact (extracted_muladd_coeff (List.replicate 13 0) (List.replicate 13 0) (by decide) (by decide) "
            "(by intro x hx; rw [List.mem_replicate] at hx; rw [hx.2]; exact And.intro (by decide) (by decide)) "
            "(by intro x hx; rw [List.mem_replicate] at hx; rw [hx.2]; exact And.intro (by decide) (by decide)) "
-           "0 0 (by decide) (by decide)).1.trans (by decide)"))
+           "0 0 (by decide) (by decide)).1.trans (by decide)"))))
+
+;; NIST P-256 Montgomery constants and CT limb-helper live semantic probes.
+(def- probes-p256-const () -> (list Probe)
+  (list
     (make-Probe "borrow52" "P256Extracted" "crypto_p256" "(fxand (fxshr r 52) 1)" "(fxand (fxshr r 51) 1)"
       "borrow_spec" "borrow_div" "borrow52_typed 2251799813685248 = 0"
       "exact (borrow_spec 2251799813685248 (by omega)).trans (by decide)")
@@ -340,6 +344,26 @@
            "2 ^ 156 * fe_one_typed.v3 + 2 ^ 208 * fe_one_typed.v4 = "
            "((2 ^ 130) ^ 2) % (2 ^ 256 - 2 ^ 224 + 2 ^ 192 + 2 ^ 96 - 1)")
       "exact montgomery_one")))
+
+;; NIST P-256 Montgomery R^2 and R^3 constant live semantic probes.
+(def- probes-p256-ops () -> (list Probe)
+  (list
+    (make-Probe "fe-r2" "P256Extracted" "crypto_p256"
+      "(values 768 4503599626321920 4503595332403195 4468415255281663 83886079)"
+      "(values 767 4503599626321920 4503595332403195 4468415255281663 83886079)"
+      "field_montgomery_r2" ""
+      (cat "fe_r2_typed.v0 + 2 ^ 52 * fe_r2_typed.v1 + 2 ^ 104 * fe_r2_typed.v2 + "
+           "2 ^ 156 * fe_r2_typed.v3 + 2 ^ 208 * fe_r2_typed.v4 = "
+           "(((2 ^ 130) ^ 2) ^ 2) % (2 ^ 256 - 2 ^ 224 + 2 ^ 192 + 2 ^ 96 - 1)")
+      "exact field_montgomery_r2")
+    (make-Probe "fe-r3" "P256Extracted" "crypto_p256"
+      "(values 4450823069278208 4503599493152767 4503393468939999 281474977103871 6442450944)"
+      "(values 4450823069278207 4503599493152767 4503393468939999 281474977103871 6442450944)"
+      "field_montgomery_r3" ""
+      (cat "fe_r3_typed.v0 + 2 ^ 52 * fe_r3_typed.v1 + 2 ^ 104 * fe_r3_typed.v2 + "
+           "2 ^ 156 * fe_r3_typed.v3 + 2 ^ 208 * fe_r3_typed.v4 = "
+           "(((2 ^ 130) ^ 2) ^ 3) % (2 ^ 256 - 2 ^ 224 + 2 ^ 192 + 2 ^ 96 - 1)")
+      "exact field_montgomery_r3.2.2")))
 
 ;; FIPS 204 ML-DSA canonical hint decoding and rejection live semantic probes.
 (def- probes-mldsa-hints () -> (list Probe)
@@ -578,8 +602,8 @@
       "pattern_msg_count_typed (AVal.sym \"xx\") = 3"
       "exact pattern_msg_count_exact.1")))
 
-;; TLS 1.3 and QUIC key-schedule and key-update live semantic probes.
-(def- probes-tls-quic () -> (list Probe)
+;; TLS 1.3 record, sequence, budget, codec, and cipher-width live semantic probes.
+(def- probes-tls-quic-a () -> (list Probe)
   (list
     (make-Probe "tls-record-limit" "TlsQuicKeyScheduleExtracted" "acr_tls_msg" "8388608 68719476736" "68719476736 8388608"
       "tls_record_limit_spec" "" "tls_record_limit_typed 16 false = 8388608"
@@ -609,6 +633,46 @@
       "tls_hs_type_ok_typed 11 1311 = true"
       (cat "exact (tls_hs_type_ok_spec 11 1311 (And.intro (by decide) (by decide)) "
            "(And.intro (by decide) (by decide))).mpr (Or.inr (And.intro rfl (Or.inr rfl)))"))
+    (make-Probe "tls-key-cipher" "TlsQuicKeyScheduleExtracted" "acr_tls_crypto"
+      "(cond ((fx= (len key) 16) 4865) ((fx= (len key) 33) 4866) (t 4867))"
+      "(cond ((fx= (len key) 16) 4865) ((fx= (len key) 33) 4867) (t 4867))"
+      "tls_key_cipher_classification" ""
+      "tls_key_cipher (AVal.str (List.replicate 33 0)) = AVal.int 4866"
+      "exact (tls_key_cipher_classification (List.replicate 33 0) (by decide)).trans (by decide)")
+    (make-Probe "tls-cipher-key-len" "TlsQuicKeyScheduleExtracted" "acr_tls_crypto"
+      "(if (fx= cipher 4865) 16 32)"
+      "(if (fx= cipher 4865) 32 32)"
+      "tls_key_width_16_iff" ""
+      "tls_cipher_key_len (AVal.int 4865) = AVal.int 16"
+      "exact (tls_key_width_16_iff 4865 (by decide)).mpr rfl")
+    (make-Probe "tls-cipher-hash-len" "TlsQuicKeyScheduleExtracted" "acr_tls_crypto"
+      "(if (fx= cipher 4866) 48 32)"
+      "(if (fx= cipher 4866) 32 32)"
+      "tls_hash_width_48_iff" ""
+      "tls_cipher_hash_len (AVal.int 4866) = AVal.int 48"
+      "exact (tls_hash_width_48_iff 4866 (by decide)).mpr rfl")
+    (make-Probe "bytes-u16-be" "TlsQuicKeyScheduleExtracted" "acr_tls_crypto"
+      "(def bytes-u16-be ((v i64)) -> str\n    (cat (bytes-byte (fxand (fxshr v 8) 255))"
+      "(def bytes-u16-be ((v i64)) -> str\n    (cat (bytes-byte (fxand (fxshr v 7) 255))"
+      "tls_u16_be_roundtrip" ""
+      "u16_be_at (bytes_u16_be (AVal.int 258)) (AVal.int 0) = AVal.int 258"
+      "exact tls_u16_be_roundtrip 258 (by decide) (by decide)")
+    (make-Probe "record-inputs-ok" "TlsQuicKeyScheduleExtracted" "acr_tls_pqc"
+      "(and (fx= kl 33) (fx= (byte key 32) 2))"
+      "(and (fx= kl 33) (fx<= (byte key 32) 3))"
+      "tls_aes256_tag_guard" ""
+      "record_inputs_ok (AVal.str (List.replicate 32 0 ++ [3])) (AVal.str (List.replicate 12 0)) (AVal.int 0) = AVal.nil"
+      "exact tls_aes256_tag_guard.2")
+    (make-Probe "tls-rx-budget-ok" "TlsQuicKeyScheduleExtracted" "acr_tls"
+      "(and (tls-seq-ok seq) (fx< (tls-seq-count seq) (tls-record-limit (len rkey) t)))"
+      "(and (tls-seq-ok seq) (fx<= (tls-seq-count seq) (tls-record-limit (len rkey) t)))"
+      "tls_receive_budget_edges" ""
+      "tls_rx_budget_ok (make_word64 (AVal.int 0) (AVal.int 8388608)) (AVal.str (List.replicate 16 0)) = AVal.nil"
+      "exact tls_receive_budget_edges.2.1")))
+
+;; QUIC AEAD limits, secret/suite guards, and reserved-bit live semantic probes.
+(def- probes-tls-quic-b () -> (list Probe)
+  (list
     (make-Probe "quic-aead-conf-limit" "TlsQuicKeyScheduleExtracted" "acr_quic_crypto"
       "(if (fx= cipher (cipher-chacha20-poly1305)) 9007199254740991 8388608)"
       "(if (fx= cipher (cipher-chacha20-poly1305)) 8388608 9007199254740991)"
@@ -621,12 +685,52 @@
       "quic_aead_limits_spec" ""
       "quic_aead_integ_limit_typed 4867 = 68719476736"
       "exact (quic_aead_limits_spec 4867 (And.intro (by decide) (by decide))).2.1.trans (by decide)")
-    (make-Probe "tls-key-cipher" "TlsQuicKeyScheduleExtracted" "acr_tls_crypto"
-      "(cond ((fx= (len key) 16) 4865) ((fx= (len key) 33) 4866) (t 4867))"
-      "(cond ((fx= (len key) 16) 4865) ((fx= (len key) 33) 4867) (t 4867))"
-      "tls_key_cipher_classification" ""
-      "tls_key_cipher (AVal.str (List.replicate 33 0)) = AVal.int 4866"
-      "exact (tls_key_cipher_classification (List.replicate 33 0) (by decide)).trans (by decide)")
+    (make-Probe "quic-key-len" "TlsQuicKeyScheduleExtracted" "acr_quic_crypto"
+      "(def quic-key-len ((cipher i64)) -> i64 (if (fx= cipher (cipher-aes-128-gcm)) 16 32))"
+      "(def quic-key-len ((cipher i64)) -> i64 (if (fx= cipher (cipher-aes-128-gcm)) 32 32))"
+      "tls_quic_raw_key_width" ""
+      "tls_cipher_key_len (AVal.int 4865) = quic_key_len (AVal.int 4865)"
+      "exact tls_quic_raw_key_width 4865")
+    (make-Probe "quic-secret-len-ok" "TlsQuicKeyScheduleExtracted" "acr_quic_crypto"
+      "(or (fx= (len secret) 32) (fx= (len secret) 48))"
+      "(or (fx= (len secret) 32) (fx= (len secret) 49))"
+      "quic_secret_width_edges" ""
+      "quic_secret_len_ok (AVal.str (List.replicate 48 0)) = aTrue"
+      "exact quic_secret_width_edges.2.2.2.2.1")
+    (make-Probe "quic-suite-for-key" "TlsQuicKeyScheduleExtracted" "acr_quic_crypto"
+      "((fx= cipher (cipher-aes-256-gcm)) (cipher-aes-256-gcm))"
+      "((fx= cipher (cipher-aes-256-gcm)) (cipher-chacha20-poly1305))"
+      "quic_suite_for_key_classification" ""
+      "quic_suite_for_key (AVal.int 4866) (AVal.str (List.replicate 32 0)) = AVal.int 4866"
+      "exact (quic_suite_for_key_classification 4866 (by decide) (List.replicate 32 0) (by decide)).trans (by decide)")
+    (make-Probe "reserved-ok" "TlsQuicKeyScheduleExtracted" "acr_quic_crypto"
+      "(if long (fx= (fxand b0 12) 0) (fx= (fxand b0 (if strict 28 24)) 0))"
+      "(if long (fx= (fxand b0 12) 0) (fx= (fxand b0 (if strict 28 16)) 0))"
+      "quic_reserved_checks_agree" ""
+      "reserved_ok_typed 8 false false = !reserved_set_typed false 8"
+      "exact quic_reserved_checks_agree false 8")
+    (make-Probe "reserved-set" "TlsQuicKeyScheduleExtracted" "acr_quic_wire"
+      "(def reserved-set ((long bool) (b0 i64)) -> bool (not (fx= (fxand b0 (if long 12 24)) 0)))"
+      "(def reserved-set ((long bool) (b0 i64)) -> bool (not (fx= (fxand b0 (if long 12 16)) 0)))"
+      "quic_reserved_checks_agree" ""
+      "reserved_ok_typed 8 false false = !reserved_set_typed false 8"
+      "exact quic_reserved_checks_agree false 8")))
+
+;; QUIC replay window, close-space dispatch, and Key Update live semantic probes.
+(def- probes-quic-ku () -> (list Probe)
+  (list
+    (make-Probe "ku-empty" "TlsQuicKeyScheduleExtracted" "acr_quic_tx"
+      "(make-qkeyup \"\" \"\" 0 0 0 -1 0 \"\" \"\" 0 0 4503599627370496 8388608)"
+      "(make-qkeyup \"\" \"\" 0 0 0 0 0 \"\" \"\" 0 0 4503599627370496 8388608)"
+      "quic_ku_empty_invariants" ""
+      "ku_empty_typed.first_tx_pn = -1"
+      "exact quic_ku_empty_invariants.2.2.2.1")
+    (make-Probe "close-space-idx" "TlsQuicKeyScheduleExtracted" "acr_quic_tx"
+      "(k2 (cond ((fx= state 1) 2) (k1 1) (t 2)))"
+      "(k2 (cond ((fx= state 1) 1) (k1 1) (t 2)))"
+      "quic_close_prefers_established_1rtt" ""
+      "close_space_idx_typed true true true 1 = 2"
+      "exact quic_close_prefers_established_1rtt true true")
     (make-Probe "pn-window-dup" "TlsQuicKeyScheduleExtracted" "acr_quic_wire" "(fx< pn floor)" "(fx<= pn floor)"
       "quic_replay_window_iff" "" "Not (pn_window_dup 1 .nil (.int 7) (.int 7) = aTrue)"
       (cat "have h := (quic_replay_window_iff [] 7 7 1 (by decide) (by decide) (by decide) (by simp)).mp; "
@@ -689,7 +793,43 @@
       "((fx= ctag 3) (SANSIO-CS-CHACHA20))\n      (t 4865))"
       "unknown_ctag_fails_closed" ""
       "ctag__gtcipher_typed 0 = 0"
-      "exact unknown_ctag_fails_closed 0 (by decide) (by unfold isValidCtag; decide)")))
+      "exact unknown_ctag_fails_closed 0 (by decide) (by unfold isValidCtag; decide)")
+    (make-Probe "cipher->ctag" "TlsSansIoExtracted" "acr_tls_sansio_core"
+      "((fx= cipher (SANSIO-CS-CHACHA20)) 3)"
+      "((fx= cipher (SANSIO-CS-CHACHA20)) 2)"
+      "ctag_cipher_roundtrip" ""
+      "cipher__gtctag_typed (ctag__gtcipher_typed 3) = 3"
+      "exact ctag_cipher_roundtrip 3 (Or.inr (Or.inr rfl))")
+    (make-Probe "cipher->halg" "TlsSansIoExtracted" "acr_tls_sansio_core"
+      "(if (fx= cipher (SANSIO-CS-AES256-GCM)) 2 1)"
+      "(if (fx= cipher (SANSIO-CS-AES256-GCM)) 1 1)"
+      "cipher_halg_rfc8446" ""
+      "cipher__gthalg_typed sansio_cs_aes256_gcm_typed = 2"
+      "exact cipher_halg_rfc8446.2.1")
+    (make-Probe "cipher->suite-id" "TlsSansIoExtracted" "acr_tls_sansio_core"
+      "(if (fx= cipher (SANSIO-CS-CHACHA20)) (SANSIO-SUITE-CHACHA) (SANSIO-SUITE-GCM))"
+      "(if (fx= cipher (SANSIO-CS-CHACHA20)) (SANSIO-SUITE-GCM) (SANSIO-SUITE-GCM))"
+      "cipher_suite_id_exact" ""
+      "cipher__gtsuite_id_typed sansio_cs_chacha20_typed = sansio_suite_chacha_typed"
+      "exact cipher_suite_id_exact.2.2.1")
+    (make-Probe "cipher->aead-limit" "TlsSansIoExtracted" "acr_tls_sansio_core"
+      "(if (fx= cipher (SANSIO-CS-CHACHA20)) (SANSIO-LIMIT-CHACHA) (SANSIO-LIMIT-GCM))"
+      "(if (fx= cipher (SANSIO-CS-CHACHA20)) (SANSIO-LIMIT-GCM) (SANSIO-LIMIT-GCM))"
+      "aead_limits_exact" ""
+      "cipher__gtaead_limit_typed sansio_cs_chacha20_typed = 2 ^ 48 - 1"
+      "exact aead_limits_exact.2.2")
+    (make-Probe "sansio-limit-chacha" "TlsSansIoExtracted" "acr_tls_sansio_core"
+      "(def SANSIO-LIMIT-CHACHA () -> i64 281474976710655)"
+      "(def SANSIO-LIMIT-CHACHA () -> i64 281474976710656)"
+      "aead_limit_bounded_all" ""
+      "cipher__gtaead_limit_typed 4867 < 2 ^ 48"
+      "exact (aead_limit_bounded_all 4867).2")
+    (make-Probe "qso-aead-limit-gcm" "TlsSansIoExtracted" "acr_quic_sansio_core"
+      "(def QSO-AEAD-LIMIT-GCM () -> i64 8388608)"
+      "(def QSO-AEAD-LIMIT-GCM () -> i64 8388609)"
+      "tls_quic_sansio_gcm_parity" ""
+      "qso_aead_limit_gcm_typed = sansio_limit_gcm_typed"
+      "exact tls_quic_sansio_gcm_parity.2")))
 
 ;; FIPS 205 SLH-DSA Section 4.2 ADRS domain tag live semantic probes (7/7 tags).
 (def- probes-slhdsa-adrs () -> (list Probe)
@@ -876,15 +1016,19 @@
   (append (probes-aes-poly)
     (append (probes-chacha-ghash)
       (append (probes-field25519)
-        (append (probes-ecc)
-          (append (probes-mldsa-hints)
-            (append (probes-mldsa-arith)
-              (append (probes-mlkem)
-                (append (probes-noise)
-                  (append (probes-tls-quic)
-                    (append (probes-tls-sansio)
-                      (append (probes-slhdsa-adrs)
-                        (append (probes-slhdsa) (probes-asn1))))))))))))))
+        (append (probes-scalar25519)
+          (append (probes-p256-const)
+            (append (probes-p256-ops)
+              (append (probes-mldsa-hints)
+                (append (probes-mldsa-arith)
+                  (append (probes-mlkem)
+                    (append (probes-noise)
+                      (append (probes-tls-quic-a)
+                        (append (probes-tls-quic-b)
+                          (append (probes-quic-ku)
+                            (append (probes-tls-sansio)
+                              (append (probes-slhdsa-adrs)
+                                (append (probes-slhdsa) (probes-asn1))))))))))))))))))
 
 ;; A redundant addition changes the reduction steps of the proof, but is an identity on fixnums.
 (def- control () -> Probe
@@ -1658,7 +1802,7 @@
 ;; A fresh snapshot must include exactly the reviewed set of output modules.
 (def- prepare ((dir str) (lean LeanRun) (base str) (mods (list str)) (probe-count i64)) -> bool (!io !fs !exec !actors !try)
   (let* ((deps (list "ChaChaGhashAesProofs" "Field25519Proofs" "MlKemProofs" "Poly1305Proofs" "Ed25519Proofs"))
-         (_ (require-ok (and (fx= (len mods) 14) (fx= probe-count 120)) "incomplete probe inventory"))
+         (_ (require-ok (and (fx= (len mods) 14) (fx= probe-count 140)) "incomplete probe inventory"))
          (_ (mapcar (lambda ((m str)) (clean dir m)) mods))
          (_ (check-jobs lean (list (job lean base base "AlienPrelude" "AlienPrelude" t)) nil))
          (_ (check-jobs lean (list (job lean base base "AlienTypedPrelude" "AlienTypedPrelude" t)) nil)))
