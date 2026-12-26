@@ -747,8 +747,9 @@
 
 ;; True when `hn` is a supported direct-host builtin and `argc` matches its exact arity.
 (def- xa-fev-bi-arity-ok-p (hn argc)
-  (case (xa-kv-code hn " list:* __xa_b_list:* append:* __xa_b_append:* cat:* __xa_b_cat:* string-append:* car:1 cdr:1 caar:1 cadr:1 cdar:1 cddr:1 reverse:1 null:1 not:1 pairp:1 symbolp:1 stringp:1 numberp:1 f64p:1 vecp:1 str:1 symbol-to-string:1 sym:1 string-to-symbol:1 string-downcase:1 len:1 length:1 string-length:1 bytes-concat:1 bytes-byte:1 bytes-u32:1 bytes-u64:1 f64->bits:1 format-sexp:1 __xa_b_format-sexp:1 error:1 __xa_b_error:1 __xam_spl:1 xa-std-proper-list-p:1 cons:2 __xa_b_cons:2 nth:2 eq:2 equal:2 member:2 assoc:2 char-code-at:2 at:2 byte:2 fx+:2 fx-:2 fx*:2 fx/:2 fxmod:2 fxand:2 fxor:2 fxxor:2 fxshl:2 fxshr:2 fx=:2 fx<:2 fx>:2 fx<=:2 fx>=:2 -:2 /:2 mod:2 =:2 <:2 >:2 <=:2 >=:2 __xam_mg:2 __xam_len:2 __xam_drop:2 +:+ *:+ sub:3 substring:3 string-find:3 string-eq-at:3 ")
+  (case (xa-kv-code hn " make-map:0 __xa_b_make-map:0 list:* __xa_b_list:* append:* __xa_b_append:* cat:* __xa_b_cat:* string-append:* car:1 cdr:1 caar:1 cadr:1 cdar:1 cddr:1 reverse:1 null:1 not:1 pairp:1 symbolp:1 stringp:1 numberp:1 f64p:1 vecp:1 mapp:1 __xa_b_mapp:1 map-len:1 __xa_b_map-len:1 str:1 symbol-to-string:1 sym:1 string-to-symbol:1 string-downcase:1 len:1 length:1 string-length:1 bytes-concat:1 bytes-byte:1 bytes-u32:1 bytes-u64:1 f64->bits:1 format-sexp:1 __xa_b_format-sexp:1 error:1 __xa_b_error:1 __xam_spl:1 xa-std-proper-list-p:1 cons:2 __xa_b_cons:2 nth:2 eq:2 equal:2 member:2 assoc:2 has:2 __xa_b_has:2 map-has:2 __xa_b_map-has:2 get:2 __xa_b_get:2 map-get:2 __xa_b_map-get:2 del:2 __xa_b_del:2 map-del:2 __xa_b_map-del:2 char-code-at:2 at:2 byte:2 fx+:2 fx-:2 fx*:2 fx/:2 fxmod:2 fxand:2 fxor:2 fxxor:2 fxshl:2 fxshr:2 fx=:2 fx<:2 fx>:2 fx<=:2 fx>=:2 -:2 /:2 mod:2 =:2 <:2 >:2 <=:2 >=:2 __xam_mg:2 __xam_len:2 __xam_drop:2 +:+ *:+ put:3 __xa_b_put:3 map-put:3 __xa_b_map-put:3 sub:3 substring:3 string-find:3 string-eq-at:3 ")
     (42 t)
+    (48 (fx= argc 0))
     (49 (fx= argc 1))
     (50 (fx= argc 2))
     (43 (fx>= argc 2))
@@ -832,7 +833,7 @@
                (let ((argc (xa-fev-plen args 0))) (and (fx>= argc 0) (xa-fev-bi-arity-ok-p hn argc))))
           (xa-fev-prep-list args lex harity (cons (list 1 hd) kstk)))
          ((or (xa-chk-shape-special-p hn) (xa-mpat-bform-name-p hn) (string-eq-at hn 0 "__xa_")
-              (xa-set-has hn " call-c-fn ffi-callback map for dotimes dolist defmacro struct defstruct data type trait impl module import export extern-c export-c dyn pack-dyn newtype law bidi-law verify-theorem requires ensures decreases begin when unless "))
+              (xa-set-has hn " call-c-fn ffi-callback for dotimes dolist defmacro struct defstruct data type trait impl module import export extern-c export-c dyn pack-dyn newtype law bidi-law verify-theorem requires ensures decreases begin when unless "))
           nil)
          ((has lex hn)
           (let ((argc (xa-fev-plen args 0)))
@@ -843,6 +844,11 @@
           (let ((argc (xa-fev-plen args 0)))
             (if (and (fx>= argc 0) (fx<= argc 1030) (fx= argc (get harity hn)))
               (xa-fev-prep-list args lex harity (cons (list 1 (list hd)) kstk))
+              nil)))
+         ((equal hn "map")
+          (let ((argc (xa-fev-plen args 0)))
+            (if (and (fx>= argc 0) (fx<= argc 1030) (fx= (fxand argc 1) 0))
+              (xa-fev-prep-ev (xa-mac-build-map-put args '(__xa_b_make-map)) lex harity kstk)
               nil)))
          ((and (equal hn "funcall") (pairp args))
           (let ((argc (xa-fev-plen (cdr args) 0)))
@@ -1125,7 +1131,33 @@
   (let ((env (xa-fev-build-env-raw ready helpers forms)))
     (if (or (null env) (not (xa-fev-sb-tchk-ok-p ready helpers))) nil env)))
 
-;; Iterative fuel-charged runtime value guard supporting scalar (`int`/`i64`/`bool`/`str`/`sym`), `list`, `(pair-of A B)`, and nested `(list-of T)` specs; returns remaining fuel or -1.
+;; True when `ty` is a non-compound scalar/map guard checked in O(1) without stack pushing.
+(def- xa-fev-simple-ty-p (ty) -> bool
+  (or (null ty) (equal ty "any") (equal ty "bool") (equal ty "i64") (equal ty "int")
+      (equal ty "str") (equal ty "sym") (equal ty "map")))
+
+;; Check runtime value `v` against a simple non-compound tag `ty` in O(1).
+(def- xa-fev-simple-val-p (v ty) -> bool
+  (cond
+    ((or (null ty) (equal ty "any")) t)
+    ((equal ty "bool") (or (null v) (eq v t)))
+    ((equal ty "i64") (and (numberp v) (not (f64p v)) (xa-fixnum-fits v)))
+    ((equal ty "int") (and (numberp v) (not (f64p v))))
+    ((equal ty "str") (stringp v))
+    ((equal ty "sym") (and (symbolp v) (not (eq v t))))
+    ((equal ty "map") (mapp v))
+    (t nil)))
+
+;; Zero-allocation fuel-charged check that proper list `xs` contains only values matching simple tag `elty`.
+(def- xa-fev-val-list-simple (xs elty (fuel i64)) -> i64
+  (cond
+    ((fx<= fuel 0) -1)
+    ((null xs) (fx- fuel 1))
+    ((and (pairp xs) (xa-fev-simple-val-p (car xs) elty))
+     (xa-fev-val-list-simple (cdr xs) elty (fx- fuel 1)))
+    (t -1)))
+
+;; Iterative fuel-charged runtime value guard supporting scalar (`int`/`i64`/`bool`/`str`/`sym`), `list`, `map`, `(pair-of A B)`, `(map-of K V)`, and nested `(list-of T)` specs; returns remaining fuel or -1.
 (def- xa-fev-val-ty-stk (stk fuel)
   (cond
     ((fx<= fuel 0) -1)
@@ -1139,22 +1171,44 @@
          ((equal ty "int") (if (and (numberp v) (not (f64p v))) (xa-fev-val-ty-stk rem fuel) -1))
          ((equal ty "str") (if (stringp v) (xa-fev-val-ty-stk rem fuel) -1))
          ((equal ty "sym") (if (and (symbolp v) (not (eq v t))) (xa-fev-val-ty-stk rem fuel) -1))
+         ((equal ty "map") (if (mapp v) (xa-fev-val-ty-stk rem fuel) -1))
          ((equal ty "list")
           (let ((pl (xa-fev-plen-lim v 0 fuel)))
             (if (fx>= pl 0) (xa-fev-val-ty-stk rem (fx- fuel (fx+ pl 1))) -1)))
          ((and (pairp ty) (eq (car ty) 'list-of))
-          (cond
-            ((null v) (xa-fev-val-ty-stk rem (fx- fuel 1)))
-            ((pairp v)
-             (xa-fev-val-ty-stk (cons (cons (car v) (nth 1 ty)) (cons (cons (cdr v) ty) rem)) (fx- fuel 1)))
-            (t -1)))
+          (let ((elty (nth 1 ty)))
+            (cond
+              ((xa-fev-simple-ty-p elty)
+               (let ((f1 (xa-fev-val-list-simple v elty fuel)))
+                 (if (fx< f1 0) -1 (xa-fev-val-ty-stk rem f1))))
+              ((null v) (xa-fev-val-ty-stk rem (fx- fuel 1)))
+              ((pairp v)
+               (xa-fev-val-ty-stk (cons (cons (car v) elty) (cons (cons (cdr v) ty) rem)) (fx- fuel 1)))
+              (t -1))))
          ((and (pairp ty) (eq (car ty) 'pair-of))
           (if (pairp v)
             (xa-fev-val-ty-stk (cons (cons (car v) (nth 1 ty)) (cons (cons (cdr v) (nth 2 ty)) rem)) (fx- fuel 1))
             -1))
+         ((and (pairp ty) (eq (car ty) 'map-of))
+          (if (not (mapp v))
+            -1
+            (let ((ml (map-len v)) (kty (nth 1 ty)) (vty (nth 2 ty)))
+              (cond
+                ((fx= ml 0) (xa-fev-val-ty-stk rem (fx- fuel 1)))
+                ((and (or (null kty) (equal kty "any")) (or (null vty) (equal vty "any")))
+                 (xa-fev-val-ty-stk rem (fx- fuel 1)))
+                ((or (fx> ml 4096) (fx<= fuel (fx+ (fx* ml 2) 1))) -1)
+                ((and (xa-fev-simple-ty-p kty) (xa-fev-simple-ty-p vty))
+                 (if (map-fold (lambda (ok k mv) (and ok (xa-fev-simple-val-p k kty) (xa-fev-simple-val-p mv vty))) t v)
+                   (xa-fev-val-ty-stk rem (fx- fuel (fx+ ml 1)))
+                   -1))
+                (t
+                 (xa-fev-val-ty-stk
+                   (map-fold (lambda (acc k mv) (cons (cons k kty) (cons (cons mv vty) acc))) rem v)
+                   (fx- fuel (fx+ ml 1))))))))
          (t -1))))))
 
-;; Check whether runtime value `v` satisfies scalar/`int`/`list`/`(pair A B)`/`(list T)` guard `ty`, charging fuel; returns remaining fuel or -1.
+;; Check whether runtime value `v` satisfies scalar/`int`/`list`/`map`/`(pair A B)`/`(map K V)`/`(list T)` guard `ty`, charging fuel; returns remaining fuel or -1.
 (def- xa-fev-val-ty-fuel (v ty fuel)
   (cond
     ((or (null ty) (equal ty "any")) fuel)
@@ -1164,6 +1218,7 @@
     ((equal ty "int") (if (and (numberp v) (not (f64p v))) fuel -1))
     ((equal ty "str") (if (stringp v) fuel -1))
     ((equal ty "sym") (if (and (symbolp v) (not (eq v t))) fuel -1))
+    ((equal ty "map") (if (mapp v) fuel -1))
     ((equal ty "list") (let ((pl (xa-fev-plen-lim v 0 fuel))) (if (fx>= pl 0) (fx- fuel (fx+ pl 1)) -1)))
     (t -1)))
 
@@ -1608,6 +1663,7 @@
             (f1 (fx- fuel 1)))
        (cond
          ((or (xa-fev-clo-p a) (xa-fev-clo-p b)) nil)
+         ((or (mapp a) (mapp b)) (if (and (mapp a) (mapp b)) nil (list t nil f1)))
          ((eq a b) (xa-fev-safe-equal rem f1))
          ((and (pairp a) (pairp b))
           (xa-fev-safe-equal (cons (cons (car a) (car b)) (cons (cons (cdr a) (cdr b)) rem)) f1))
@@ -1645,7 +1701,7 @@
            (rem (cdr stk)))
        (cond
          ((pairp x) (xa-fev-tree-ok (cons (car x) (cons (cdr x) rem)) (fx- lim 1) (fx- brem 4) (fx- frem 2)))
-         ((vecp x) nil)
+         ((or (vecp x) (mapp x)) nil)
          ((stringp x)
           (let ((lx (len x)))
             (xa-fev-tree-ok rem (fx- lim 1) (fx- brem (fx+ (fx* lx 4) 4)) (fx- frem (fx+ lx 4)))))
@@ -1985,6 +2041,7 @@
        (let ((a (car args)))
          (cond
            ((stringp a) (list t (len a) fuel mem))
+           ((and (equal hn "len") (mapp a)) (list t (map-len a) fuel mem))
            ((and (not (equal hn "string-length")) (vecp a) (not (xa-fev-clo-p a))) (list t (vec-len a) fuel mem))
            ((and (not (equal hn "string-length")) (or (null a) (pairp a)))
             (let ((pl (xa-fev-plen-lim a 0 fuel))) (if (fx>= pl 0) (list t pl (fx- fuel (fx+ pl 1)) mem) nil)))
@@ -2044,6 +2101,57 @@
                  (if (fx<= m2 0) nil (list t fs f1 (if (fx< m1 m2) m1 m2))))))))
        nil))
     (t (xa-fev-bi-num hn args fuel mem))))
+
+;; Bounded O(1) validator and fuel meter for map keys in `xa-fev`: accepts only fast seeded scalar keys
+;; (symbols, `nil`, booleans, fixnums, and strings <= 256 bytes), rejecting long strings, pairs, BigInts,
+;; f64s, closures, vectors, and maps so rehash-on-del or colliding-key workloads fall back to JIT sandbox.
+(def- xa-fev-key-ok (k (fuel i64)) -> i64
+  (cond
+    ((fx<= fuel 2) -1)
+    ((or (null k) (symbolp k) (xa-fev-fixp k)) (fx- fuel 1))
+    ((and (stringp k) (fx<= (len k) 256))
+     (let ((f1 (fx- fuel (fx+ 1 (fxshr (len k) 4)))))
+       (if (fx<= f1 0) -1 f1)))
+    (t -1)))
+
+;; Unconditional worst-case allocation debit for persistent HAMT `put`/`del` on `m`:
+;; 13 full 32-slot levels (3,536 B) + 24 B leaf cons + 24 B map wrapper + 16 + 8*(N+1) B depth-65 collision
+;; bucket copy = 3,608 + 8*N < 4,096 + 8*N (for `del`, <= 3,552 + 8*N < 4,096 + 8*N); -1 if N >= 8,388,608.
+(def- xa-fev-map-upd-mem (m) -> i64
+  (let ((ml (map-len m)))
+    (if (fx< ml 8388608) (fx+ 4096 (fxshl ml 3)) -1)))
+
+;; Pure metered persistent HAMT map builtins (`make-map`, `mapp`, `map-len`, `has`/`map-has`, `get`/`map-get`,
+;; `put`/`map-put`, `del`/`map-del`), falling back cleanly on non-map targets, unsafe keys, or budget exhaustion.
+(def- xa-fev-bi-map (hn args n fuel mem)
+  (cond
+    ((equal hn "make-map") (if (fx= n 0) (list t (make-map) fuel mem) nil))
+    ((equal hn "mapp") (if (fx= n 1) (list t (mapp (car args)) fuel mem) nil))
+    ((equal hn "map-len") (if (and (fx= n 1) (mapp (car args))) (list t (map-len (car args)) fuel mem) nil))
+    ((or (equal hn "has") (equal hn "map-has") (equal hn "get") (equal hn "map-get") (equal hn "del") (equal hn "map-del"))
+     (if (and (fx= n 2) (mapp (car args)))
+       (let ((f2 (xa-fev-key-ok (nth 1 args) fuel)))
+         (cond
+           ((fx<= f2 2) nil)
+           ((or (equal hn "has") (equal hn "map-has"))
+            (list t (map-has (car args) (nth 1 args)) (fx- f2 2) mem))
+           ((or (equal hn "get") (equal hn "map-get"))
+            (list t (map-get (car args) (nth 1 args)) (fx- f2 2) mem))
+           (t
+            (let ((cost (xa-fev-map-upd-mem (car args))))
+              (if (and (fx> f2 18) (fx> cost 0) (fx> mem cost))
+                (list t (map-del (car args) (nth 1 args)) (fx- f2 18) (fx- mem cost))
+                nil)))))
+       nil))
+    ((or (equal hn "put") (equal hn "map-put"))
+     (if (and (fx= n 3) (mapp (car args)))
+       (let ((cost (xa-fev-map-upd-mem (car args))))
+         (if (and (fx> cost 0) (fx> mem cost))
+           (let ((f2 (xa-fev-key-ok (nth 1 args) fuel)))
+             (if (fx<= f2 2) nil (list t (map-put (car args) (nth 1 args) (nth 2 args)) (fx- f2 2) (fx- mem cost))))
+           nil))
+       nil))
+    (t (xa-fev-bi-str hn args n fuel mem))))
 
 ;; Fast symbol-keyed dispatch for bitwise, exact-int `*`/`mod`/`/`, and list builtins called from `xa-fev-apply-bi-sym`.
 (def- xa-fev-apply-bi-sym-ext (hd args fuel mem)
@@ -2110,6 +2218,27 @@
     ((eq hd 'f64->bits)
      (if (and (pairp args) (null (cdr args)) (f64p (car args)) (f64= (car args) (car args)) (fx> fuel 14) (fx> mem 64))
        (list t (xa-fev-f64-to-bits (car args)) (fx- fuel 14) (fx- mem 64))
+       nil))
+    ((or (eq hd 'make-map) (eq hd '__xa_b_make-map))
+     (if (null args) (list t (make-map) (fx- fuel 1) mem) nil))
+    ((or (eq hd 'has) (eq hd 'map-has) (eq hd '__xa_b_has) (eq hd '__xa_b_map-has))
+     (if (and (pairp args) (pairp (cdr args)) (null (cdr (cdr args))) (mapp (car args)))
+       (let ((f2 (xa-fev-key-ok (car (cdr args)) (fx- fuel 3))))
+         (if (fx<= f2 2) nil (list t (map-has (car args) (car (cdr args))) (fx- f2 2) mem)))
+       nil))
+    ((or (eq hd 'put) (eq hd 'map-put) (eq hd '__xa_b_put) (eq hd '__xa_b_map-put))
+     (if (and (pairp args) (pairp (cdr args)) (pairp (cdr (cdr args))) (null (cdr (cdr (cdr args))))
+              (mapp (car args)))
+       (let ((cost (xa-fev-map-upd-mem (car args))))
+         (if (and (fx> cost 0) (fx> mem cost))
+           (let ((f2 (xa-fev-key-ok (car (cdr args)) (fx- fuel 4))))
+             (if (fx<= f2 2) nil (list t (map-put (car args) (car (cdr args)) (car (cdr (cdr args)))) (fx- f2 2) (fx- mem cost))))
+           nil))
+       nil))
+    ((or (eq hd 'get) (eq hd 'map-get) (eq hd '__xa_b_get) (eq hd '__xa_b_map-get))
+     (if (and (pairp args) (pairp (cdr args)) (null (cdr (cdr args))) (mapp (car args)))
+       (let ((f2 (xa-fev-key-ok (car (cdr args)) (fx- fuel 3))))
+         (if (fx<= f2 2) nil (list t (map-get (car args) (car (cdr args))) (fx- f2 2) mem)))
        nil))
     (t (xa-fev-apply-bi (str hd) args fuel mem))))
 
@@ -2233,6 +2362,7 @@
                  ((or (xa-fev-clo-p a) (xa-fev-clo-p b)) nil)
                  ((eq a b) (list t t f1 mem))
                  ((or (and (stringp a) (stringp b)) (and (f64p a) (f64p b))
+                      (and (mapp a) (mapp b))
                       (and (numberp a) (numberp b) (not (xa-fev-fixp a)) (not (xa-fev-fixp b))))
                   nil)
                  (t (list t nil f1 mem))))
@@ -2272,4 +2402,4 @@
            (if (and (fx= n 2) (xa-fev-fixp (car args)) (fx>= (car args) 0) (fx< (car args) f1))
              (list t (xa-fev-drop (car args) (nth 1 args)) (fx- f1 (car args)) mem) nil))
           ((equal hn "error") nil)
-          (t (xa-fev-bi-str hn args n f1 mem)))))))
+          (t (xa-fev-bi-map hn args n f1 mem)))))))

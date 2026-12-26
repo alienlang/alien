@@ -1838,7 +1838,7 @@
   (let ((mid (at st 0)) (tot (at st 1)) (gm (at st 2)) (fuel (at st 3)) (wmem (at st 4)))
     (if (or (fx>= tot 200000) (fx<= wmem 0) (not (xa-umac-fw-arg-ok-p (list (cons args 0)) 16384 256)))
       nil
-      (let* ((cmem (if (fx< wmem 16777216) wmem 16777216))
+      (let* ((cmem (if (fx< wmem 33554432) wmem 33554432))
              (ev (xa-fev-call-macro hn args mid (at ctx 0) fuel cmem)))
         (if (null ev)
           nil
@@ -2229,7 +2229,7 @@
                (gm0 (if (not (null prev-gm))
                       prev-gm
                       (xa-obj-x64-str-set (xa-umac-mg-uniq-loop (list forms) nil nil) (xa-umac-fw-mgc work nil (map)))))
-               (st0 (vec start-id 0 gm0 wcap 33554432))
+               (st0 (vec start-id 0 gm0 wcap 67108864))
                (res (xa-umac-fw-work-loop work nil ctx st0)))
           (if (null res)
             nil
