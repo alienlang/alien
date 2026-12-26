@@ -162,7 +162,7 @@ Canonical live doc: [`../os.md`](../os.md)
 - [`alien-os-wireless-design.md`](os/alien-os-wireless-design.md) (formerly `docs/ALIEN-OS-WIRELESS-DESIGN.md`)
 - [`alien-os-wireless-v4-design.md`](os/alien-os-wireless-v4-design.md) (formerly `docs/ALIEN-OS-WIRELESS-V4-DESIGN.md`)
 
-## AlienTouch & UI (`docs/designs/touch/`, 9 docs)
+## AlienTouch & UI (`docs/designs/touch/`, 10 docs)
 
 Canonical live doc: [`../touch.md`](../touch.md)
 
@@ -170,6 +170,7 @@ Canonical live doc: [`../touch.md`](../touch.md)
 - [`alien-touch-native-codegen-design.md`](touch/alien-touch-native-codegen-design.md) (formerly `docs/ALIEN-TOUCH-NATIVE-CODEGEN-DESIGN.md`)
 - [`alien-ui-design.md`](touch/alien-ui-design.md) (formerly `docs/ALIEN-UI-DESIGN.md`)
 - [`alienpic-playground-design.md`](touch/alienpic-playground-design.md) (formerly `docs/ALIENPIC-PLAYGROUND-DESIGN.md`)
+- [`ios-host-feature-selection-design.md`](touch/ios-host-feature-selection-design.md) (per-app UIKit host trimming for release AOT-only builds, with link-time and registration checks; draft)
 - [`map-canvas.md`](touch/map-canvas.md)
 - [`touch-native-codegen.md`](touch/touch-native-codegen.md) (formerly `docs/TOUCH-NATIVE-CODEGEN.md`)
 - [`touch-protocol-v2-design.md`](touch/touch-protocol-v2-design.md) (formerly `docs/TOUCH-PROTOCOL-V2-DESIGN.md`)
