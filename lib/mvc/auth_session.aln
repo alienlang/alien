@@ -16,10 +16,11 @@
     authstore-default-role authstore-hooks
     st-rand st-get st-index st-user st-epoch st-run st-finish-run st-chal st-new-chal st-begin st-consume st-consume-obs st-slot
     st-markers st-marker-ok st-sens-pins st-sens-pins-of st-fence st-epoch-ensure st-rotate st-revoke-sid st-barrier st-hooks
-    st-clear-dirty st-repair st-privilege-barrier st-err-status st-sens-status st-denied-p st-consume-pinned jwks-refresh-doc
+    st-clear-dirty st-repair st-privilege-barrier st-err-status st-sens-status st-denied-p st-consume-pinned
+    jwks-refresh-doc jwks-refresh-entry jwks-doc-for-kid
     LkRetry LkNone LkTotp LkRc
     MaintMsg MaintReply admit-start maint-start maint-admit maint-repair maint-stop
-    JwksMsg JwksReply jwks-start jwks-get jwks-stop jwks-probe)
+    JwksMsg JwksReply jwks-start jwks-start-with-throttle jwks-get jwks-stop jwks-probe)
 
   (import result :as res)
   (import crypto :as crypto)
@@ -63,11 +64,19 @@
   (struct AuthStore (repo mdl/MvcRepo) (base i64) (keys ac/AuthKeys) (caps mf/AuthCaps) (default-role str)
     (hooks (list (pid AuthRevokeMsg))))
 
-  ;; n CSPRNG bytes, or nil when the draw raised (callers fail closed).
+  ;; Saturating non-negative addition clamped to DB-I61-MAX (immune to 61-bit fixnum wraparound).
+  (def- sat-add ((a i64) (b i64)) -> i64
+    (cond
+      ((fx<= b 0) a)
+      ((fx>= a (fx- (dbt/DB-I61-MAX) b)) (dbt/DB-I61-MAX))
+      (t (fx+ a b))))
+
+  ;; n CSPRNG bytes (1..256, matching sys-random-bytes), or nil when out of range or the draw raised (callers fail closed).
   (def st-rand ((n i64)) -> (? str) (!fs-ro !try)
-    (match (res/from-try (xa-try (lambda () (sys-random-bytes n))))
-      ((res/Ok bs) (if (and (stringp bs) (fx= (len bs) n)) bs nil))
-      (_ nil)))
+    (if (or (fx<= n 0) (fx> n 256)) nil
+      (match (res/from-try (xa-try (lambda () (sys-random-bytes n))))
+        ((res/Ok bs) (if (and (stringp bs) (fx= (len bs) n)) bs nil))
+        (_ nil))))
 
   ;; One row from the authoritative Writer snapshot.
   (def st-get ((s AuthStore) (tid i64) (pk i64)) -> (res/Result (? dbt/DbRow) str) (!io !actors)
@@ -189,13 +198,14 @@
   ;; A fresh incarnation for (purpose, sid): rv and nonce drawn now, sealed computed from (pk, rv), expiring at the given Unix second.
   (def st-new-chal ((s AuthStore) (p str) (sid str) (uid i64) (epoch i64) (hash str)
                     (sealer (fn (i64 i64) (res/Result str str) !pure)) (exp i64)) -> (? mf/ChalObs) (!fs-ro !try)
-    (let* ((ks (authstore-keys s)) (pk (ac/auth-chal-pk ks p sid)) (rvb (st-rand 7)) (nonce (st-rand 16))
-           (rv (if (null rvb) 0 (ac/auth-rv-from-bytes rvb))))
-      (if (or (null nonce) (fx<= rv 0)) nil
-        (match (funcall sealer pk rv)
-          ((res/Err _) nil)
-          ((res/Ok sealed) (mf/make-chalobs pk rv (ac/auth-chal-owner ks p sid) (ac/auth-chal-bind ks p sid nonce rv) nonce p uid
-                             epoch hash sealed exp))))))
+    (if (or (fx= (len p) 0) (fx= (len sid) 0) (fx<= exp 0)) nil
+      (let* ((ks (authstore-keys s)) (pk (ac/auth-chal-pk ks p sid)) (rvb (st-rand 7)) (nonce (st-rand 16))
+             (rv (if (null rvb) 0 (ac/auth-rv-from-bytes rvb))))
+        (if (or (null nonce) (fx<= rv 0)) nil
+          (match (funcall sealer pk rv)
+            ((res/Err _) nil)
+            ((res/Ok sealed) (mf/make-chalobs pk rv (ac/auth-chal-owner ks p sid) (ac/auth-chal-bind ks p sid nonce rv) nonce p uid
+                               epoch hash sealed exp)))))))
 
   ;; Begin: write a fresh incarnation into an empty slot (counted) or over this binding's own slot; a slot held by
   ;; another owner tag (a truncation collision) is never overwritten (503); extra (for example the sid fence) joins the batch.
@@ -232,14 +242,15 @@
   (def st-consume-pinned ((s AuthStore) (p str) (sid str) (c mf/ChalObs) (uid i64) (epoch i64) (now i64) (pins mf/Plan))
       -> (res/Result mf/ChalObs i64) (!io !actors)
     (let ((ks (authstore-keys s)))
-      (if (or (not (fx= (mf/chalobs-pk c) (ac/auth-chal-pk ks p sid)))
+      (if (or (fx= (len p) 0) (fx= (len sid) 0)
+              (not (fx= (mf/chalobs-pk c) (ac/auth-chal-pk ks p sid)))
               (not (ac/auth-chal-bind-ok-p ks p sid (mf/chalobs-nonce c) (mf/chalobs-rv c) (mf/chalobs-bind c))))
         (res/Err 400)
         (match (st-finish-run s (mf/plan-consume pins (authstore-base s) c))
           ((res/Err e) (res/Err (if (fx= (st-err-status e) 503) 503 409)))
           ((res/Ok _)
            (cond
-             ((or (fx> now (mf/chalobs-exp c)) (not (equal (mf/chalobs-purpose c) p))) (res/Err 400))
+             ((or (fx< now 0) (fx<= (mf/chalobs-exp c) 0) (fx> now (mf/chalobs-exp c)) (not (equal (mf/chalobs-purpose c) p))) (res/Err 400))
              ((and (fx> uid 0) (fx> (mf/chalobs-uid c) 0)
                    (or (not (fx= (mf/chalobs-uid c) uid)) (not (fx= (mf/chalobs-epoch c) epoch))))
               (res/Err 403))
@@ -297,14 +308,19 @@
     (let ((m (st-marker-ok s "stepup-ok" (mvc/sessiondata-sid sd))))
       (if (null m) (res/Err 403) (st-sens-pins-of s sd m need now))))
 
-  ;; st-sens-pins over one already-read, binding-verified marker m (callers that sealed or checked a specific
-  ;; incarnation pin exactly that one, with no second read).
+  ;; st-sens-pins over one already-read marker m (re-verifies pk, binding tag, non-wrapping 10 s commit margin,
+  ;; and authenticated session identity so callers can never pass an unverified or wrapped marker).
   (def st-sens-pins-of ((s AuthStore) (sd mvc/SessionData) (m mf/ChalObs) (need i64) (now i64)) -> (res/Result (pair mf/Plan ac/Factor) i64)
       (!io !actors)
-    (let ((sid (mvc/sessiondata-sid sd)) (b (authstore-base s)) (fa (ac/auth-factor-decode (mf/chalobs-sealed m))))
+    (let* ((ks (authstore-keys s)) (sid (mvc/sessiondata-sid sd)) (b (authstore-base s))
+           (fa (ac/auth-factor-decode (mf/chalobs-sealed m))) (exp (mf/chalobs-exp m)))
       (cond
-        ((or (null fa) (not (fx= (mf/chalobs-uid m) (mvc/sessiondata-uid sd))) (not (fx= (mf/chalobs-epoch m) (mvc/sessiondata-epoch sd)))
-             (fx< (cdr fa) need) (fx> (fx+ now 10) (mf/chalobs-exp m)) (not (equal (mf/chalobs-purpose m) "stepup-ok")))
+        ((or (null fa) (fx= (len sid) 0) (fx<= (mvc/sessiondata-uid sd) 0) (fx<= (mvc/sessiondata-epoch sd) 0)
+             (fx<= need 0) (fx< now 0) (fx< exp 10) (fx> now (fx- exp 10))
+             (not (fx= (mf/chalobs-pk m) (ac/auth-chal-pk ks "stepup-ok" sid)))
+             (not (ac/auth-chal-bind-ok-p ks "stepup-ok" sid (mf/chalobs-nonce m) (mf/chalobs-rv m) (mf/chalobs-bind m)))
+             (not (fx= (mf/chalobs-uid m) (mvc/sessiondata-uid sd))) (not (fx= (mf/chalobs-epoch m) (mvc/sessiondata-epoch sd)))
+             (fx< (cdr fa) need) (not (equal (mf/chalobs-purpose m) "stepup-ok")))
          (res/Err 403))
         (t (match (st-slot s sid)
              ((res/Err _) (res/Err 503))
@@ -312,8 +328,10 @@
               (if (and (not (null slot)) (mf/slotobs-revoked slot)) (res/Err 403)
                 (let* ((p0 (mf/plan-add-pre (mf/plan-empty)
                              (mf/make-ppre (fx+ b (mf/T-CHAL)) (mf/chalobs-pk m) (mf/chalobs-rv m) (mf/HC-BIND) (dbt/DbText (mf/chalobs-bind m)))))
-                       (p1 (mf/plan-epoch-pin p0 (mig/MVC-TBL-USER-EPOCHS) (mvc/sessiondata-uid sd) (mvc/sessiondata-epoch sd)))
-                       (p2 (mf/plan-slot-pin p1 b (ac/auth-chal-pk (authstore-keys s) "sess" sid) slot)))
+                       (p0b (mf/plan-add-pre p0
+                              (mf/make-ppre (fx+ b (mf/T-CHAL)) (mf/chalobs-pk m) (mf/chalobs-rv m) (mf/HC-SEALED) (dbt/DbText (mf/chalobs-sealed m)))))
+                       (p1 (mf/plan-epoch-pin p0b (mig/MVC-TBL-USER-EPOCHS) (mvc/sessiondata-uid sd) (mvc/sessiondata-epoch sd)))
+                       (p2 (mf/plan-slot-pin p1 b (ac/auth-chal-pk ks "sess" sid) slot)))
                   (res/Ok (cons (mf/plan-assert p2 b (mf/chalobs-pk m)) (car fa)))))))))))
 
   ;; ---------------------------------------------------------------------------
@@ -327,7 +345,7 @@
   ;; One hook call after another (every hook runs even after a failure).
   (def- hooks-loop ((hs (list (pid AuthRevokeMsg))) (uid i64) (sid (? str)) (epoch i64) (ok bool)) -> bool (!io !actors !try)
     (if (null hs) ok
-      (let* ((ref (net/acr-monotonic-ns)) ((me (pid AuthHookReply)) (self)) (dl (fx+ (now-ms) 2000)))
+      (let* ((ref (net/acr-monotonic-ns)) ((me (pid AuthHookReply)) (self)) (dl (sat-add (now-ms) 2000)))
         (drain-hook-replies)
         (hooks-loop (cdr hs) uid sid epoch
           (and (safe-send (car hs) (AuthRevoke ref uid sid epoch dl me))
@@ -356,7 +374,7 @@
   ;; or nil (no actor, a refusal or a timeout).
   (def app-hook-uid ((app (? (pid AuthAppMsg))) (tenant str) (iss str) (email str) (fence mf/Plan)) -> (? i64) (!io !actors !try)
     (if (null app) nil
-      (let* ((ref (net/acr-monotonic-ns)) ((me (pid AuthHookReply)) (self)) (dl (fx+ (now-ms) 5000)))
+      (let* ((ref (net/acr-monotonic-ns)) ((me (pid AuthHookReply)) (self)) (dl (sat-add (now-ms) 5000)))
         (drain-hook-replies)
         (if (not (safe-send app (if (equal iss "") (AppEmailOwner ref tenant email dl me) (AppCreateAccount ref tenant iss email (pres (mf/plan-pre fence) nil) dl me)))) nil
           (recv-match ((HookUid r u) :when (fx= r ref) u) ((:after 5000) nil))))))
@@ -366,10 +384,12 @@
       -> (res/Result (list mf/ChalObs) i64) (!fs-ro !try)
     (if (null specs) (res/Ok (reverse acc))
       (let* ((sp (car specs))
-             (sealed (at sp 3))
-             (c (st-new-chal s (at sp 0) sid2 (at sp 1) (at sp 2) "" (lambda ((_pk i64) (_rv i64)) -> (res/Result str str) (res/Ok sealed))
-                  (fx+ now (at sp 4)))))
-        (if (null c) (res/Err 503) (s2-rows s sid2 (cdr specs) now (cons c acc))))))
+             (ttl (at sp 4))
+             (sealed (at sp 3)))
+        (if (or (fx< now 0) (fx<= ttl 0)) (res/Err 503)
+          (let ((c (st-new-chal s (at sp 0) sid2 (at sp 1) (at sp 2) "" (lambda ((_pk i64) (_rv i64)) -> (res/Result str str) (res/Ok sealed))
+                     (sat-add now ttl))))
+            (if (null c) (res/Err 503) (s2-rows s sid2 (cdr specs) now (cons c acc))))))))
 
   ;; The lockout step 5 retry of a second-factor success write carried as a rotation's extra plan (section 5.5): the
   ;; auth_user version that write pins and the attempt-kind fence. LkTotp: the step-1 totp-gen, the matched step m
@@ -533,16 +553,17 @@
 
   ;; Require both the observed non-revoked slot and absence from the repository revocation index.
   (def st-fence ((s AuthStore) (sid str)) -> (res/Result mf/Plan i64) (!io !actors)
-    (match (st-slot s sid)
-      ((res/Err _) (res/Err 503))
-      ((res/Ok slot)
-       (if (and (not (null slot)) (mf/slotobs-revoked slot)) (res/Err 401)
-         (match (st-index s (mdl/SubIndexEq (mig/MVC-TBL-REVOKED-SIDS) "_mvc_revoked_sids_sid" (dbt/DbText sid) 1))
-           ((res/Err _) (res/Err 503))
-           ((res/Ok rs)
-            (if (not (null rs)) (res/Err 401)
-              (res/Ok (sid-absence (mf/plan-slot-pin (mf/plan-empty) (authstore-base s)
-                                    (ac/auth-chal-pk (authstore-keys s) "sess" sid) slot) sid)))))))))
+    (if (fx= (len sid) 0) (res/Err 401)
+      (match (st-slot s sid)
+        ((res/Err _) (res/Err 503))
+        ((res/Ok slot)
+         (if (and (not (null slot)) (mf/slotobs-revoked slot)) (res/Err 401)
+           (match (st-index s (mdl/SubIndexEq (mig/MVC-TBL-REVOKED-SIDS) "_mvc_revoked_sids_sid" (dbt/DbText sid) 1))
+             ((res/Err _) (res/Err 503))
+             ((res/Ok rs)
+              (if (not (null rs)) (res/Err 401)
+                (res/Ok (sid-absence (mf/plan-slot-pin (mf/plan-empty) (authstore-base s)
+                                      (ac/auth-chal-pk (authstore-keys s) "sess" sid) slot) sid))))))))))
 
   ;; The epoch of uid, first installing the default role (epoch 1) under an absence pin when its row is absent.
   (def st-epoch-ensure ((s AuthStore) (uid i64)) -> (res/Result i64 str) (!io !actors)
@@ -578,7 +599,7 @@
       ((res/Err e) (res/Err e))
       ((res/Ok e2)
         (cond
-          ((fx= e2 (fx+ a-epoch 1)) (res/Ok e2))
+          ((and (fx>= a-epoch 0) (fx< a-epoch (dbt/DB-I61-MAX)) (fx= e2 (fx+ a-epoch 1))) (res/Ok e2))
           ((and (st-hooks s uid nil e2) (st-clear-dirty s uid gen))
            (res/Ok nil))
           (t (res/Err "repair"))))))
@@ -645,8 +666,9 @@
   ;; End of a tick: the next one at once after a catch-up sweep, otherwise in 5 s; rep schedules the next repair
   ;; pass 5 s from now.
   (def- mt-finish ((st MtSt) (catch bool) (rep bool)) -> MtSt !io
-    (make-mtst (fx+ (now-ms) (if catch 0 5000)) (mtst-cur-gen st) (mtst-cur-uid st) catch
-      (if rep (fx+ (now-ms) 5000) (mtst-next-repair-ms st)) (mtst-cool st) nil))
+    (let ((now (now-ms)))
+      (make-mtst (sat-add now (if catch 0 5000)) (mtst-cur-gen st) (mtst-cur-uid st) catch
+        (if rep (sat-add now 5000) (mtst-next-repair-ms st)) (mtst-cool st) nil)))
 
   ;; Non-inlinable hook stub rewritten by src/acr/xa_acr_pass.aln to the registration-free liveness probe.
   (def- (__acr_rt_pid_alive m) ((p (pid m))) -> bool !actors
@@ -662,7 +684,7 @@
   ;; Admit one begin under the class's GCRA (monotonic ns, always below 2^59).
   (def- admit ((st AdSt) (anon bool) (pa rlc/GcraParams) (pu rlc/GcraParams)) -> (pair bool AdSt) !io
     (let* ((now (net/acr-monotonic-ns)) (tat (if anon (adst-anon-tat st) (adst-auth-tat st)))
-           (d (rlc/gcra-decide (if anon pa pu) (if (fx> tat (fx+ now 4503599627370496)) now tat) now 1)))
+           (d (rlc/gcra-decide (if anon pa pu) (if (fx> tat (sat-add now 4503599627370496)) now tat) now 1)))
       (match d
         ((rlc/GcraInvalid _) (cons nil st))
         ((rlc/GcraDecided g)
@@ -766,7 +788,7 @@
   (def- cool-prune ((c (map i64 i64)) (ks (list i64)) (now i64) (acc (map i64 i64))) -> (map i64 i64)
     (if (null ks) acc
       (let ((v (get-or c (car ks) -1)))
-        (cool-prune c (cdr ks) now (if (and (fx>= v 0) (fx< (fx- now v) 1000)) (put acc (car ks) v) acc)))))
+        (cool-prune c (cdr ks) now (if (and (fx>= v 0) (fx>= now v) (fx< (fx- now v) 1000)) (put acc (car ks) v) acc)))))
 
   ;; Rate-limited on-demand repair of uid: at most one per uid per second after the previous one ended, the cooldown
   ;; map bounded at 1,024 uids (a full map first drops expired entries; a uid that still finds no room is left to the
@@ -775,7 +797,7 @@
     (let* ((now (now-ms)) (cool (mtst-cool st)) (last (get-or cool uid -1))
            (c1 (if (and (fx< last 0) (fx>= (len cool) 1024)) (cool-prune cool (map-keys cool) now (map)) cool)))
       (cond
-        ((and (fx>= last 0) (fx< (fx- now last) 1000)) st)
+        ((and (fx>= last 0) (fx>= now last) (fx< (fx- now last) 1000)) st)
         ((and (fx< last 0) (fx>= (len c1) 1024)) (mt-with-cool st c1))
         (t (progn
              (match (st-user s uid)
@@ -817,7 +839,7 @@
 
   ;; Ask the admission actor for one begin token (200 ms deadline); nil on denial or timeout (the begin answers 503).
   (def maint-admit ((m (pid MaintMsg)) (anon bool)) -> bool (!io !actors !try)
-    (let* ((ref (net/acr-monotonic-ns)) ((me (pid MaintReply)) (self)) (dl (fx+ (now-ms) 200)))
+    (let* ((ref (net/acr-monotonic-ns)) ((me (pid MaintReply)) (self)) (dl (sat-add (now-ms) 200)))
       (drain-maint)
       (and (safe-send m (MtAdmit ref anon dl me))
            (recv-match ((MtAdmitted r ok) :when (fx= r ref) ok) ((:after 200) nil)))))
@@ -831,9 +853,9 @@
 
   ;; Stop the admission or maintenance actor (idempotent; bounded by deadline-ms).
   (def maint-stop ((m (pid MaintMsg)) (deadline-ms i64)) -> bool (!io !actors !try)
-    (let ((ref (net/acr-monotonic-ns)) ((me (pid MaintReply)) (self)))
+    (let ((ref (net/acr-monotonic-ns)) ((me (pid MaintReply)) (self)) (dl (if (fx< deadline-ms 0) 0 deadline-ms)))
       (if (not (__acr_rt_pid_alive m)) t
-        (and (safe-send m (MtStop ref me)) (recv-match ((MtStopped r) :when (fx= r ref) t) ((:after deadline-ms) nil))))))
+        (and (safe-send m (MtStop ref me)) (recv-match ((MtStopped r) :when (fx= r ref) t) ((:after dl) nil))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 6. Single-flight JWKS cache actor (section 5.6)
@@ -865,13 +887,25 @@
   (def- jw-with ((sl JwSlot) (state sym) (f (? (pid sym))) (dl i64) (ws (list JwWait))) -> JwSlot
     (make-jwslot state (jwslot-doc sl) (jwslot-fetched-ms sl) (jwslot-attempt-ms sl) (jwslot-gen sl) f dl ws))
 
-  ;; True iff the cached document is younger than one hour.
+  ;; True iff the cached document is non-empty, <= 64 KiB, and younger than one hour (no 61-bit wraparound).
   (def- jw-fresh-p ((doc (? str)) (fetched-ms i64) (now i64)) -> bool
-    (and (not (null doc)) (fx< (fx- now fetched-ms) 3600000)))
+    (and (not (null doc)) (fx> (len doc) 0) (fx<= (len doc) 65536)
+         (fx>= fetched-ms 0) (fx>= now fetched-ms) (fx< (fx- now fetched-ms) 3600000)))
 
-  ;; Select a successful refresh, or a still-fresh fallback for a failed refresh.
+  ;; Select a successful refresh (non-empty, <= 64 KiB), or a still-fresh fallback for a failed refresh.
   (def jwks-refresh-doc ((doc (? str)) (cached (? str)) (fetched-ms i64) (now i64)) -> (? str)
-    (if (null doc) (if (jw-fresh-p cached fetched-ms now) cached nil) doc))
+    (if (or (null doc) (fx= (len doc) 0) (fx> (len doc) 65536))
+      (if (jw-fresh-p cached fetched-ms now) cached nil)
+      doc))
+
+  ;; Select refreshed (doc . fetched-ms): advances fetched-ms to now ONLY when doc is non-empty and <= 64 KiB.
+  (def jwks-refresh-entry ((doc (? str)) (cached (? str)) (fetched-ms i64) (now i64)) -> (pair (? str) i64)
+    (let ((fresh-ok (and (not (null doc)) (fx> (len doc) 0) (fx<= (len doc) 65536))))
+      (cons (jwks-refresh-doc doc cached fetched-ms now) (if fresh-ok now fetched-ms))))
+
+  ;; Return doc iff it is non-nil and satisfies the requested kid (or kid is nil); else nil.
+  (def jwks-doc-for-kid ((doc (? str)) (kid (? str))) -> (? str)
+    (if (and (not (null doc)) (or (null kid) (ao/oidc-jwks-has-kid doc kid))) doc nil))
 
   ;; True iff the slot is fresh and lists the requested key, when specified.
   (def- jw-slot-fresh-p ((sl JwSlot) (kid (? str)) (now i64)) -> bool
@@ -898,27 +932,30 @@
       (let* ((pr (car ps)) (id (ao/oidcprovider-id pr)))
         (jw-provider-map (cdr ps) (if (has m id) m (put m id pr))))))
 
-  ;; Start a fetch for slot p (only from 'idle and at most once per 60 s), registering the waiter.
-  (def- jw-start ((c wc/Client) (me (pid JwksMsg)) (pr (? ao/OidcProvider)) (p str) (sl JwSlot) (w (? JwWait)) (to i64) (now i64)) -> JwSlot
-      (!io !actors !fs-ro !try)
-    (let ((ws (if (null w) (jwslot-waiters sl) (cons w (jwslot-waiters sl)))))
+  ;; Start a fetch for slot p (only from 'idle and at most once per throttle-ms), registering the waiter.
+  (def- jw-start ((c wc/Client) (me (pid JwksMsg)) (pr (? ao/OidcProvider)) (p str) (sl JwSlot) (w (? JwWait))
+                  (to i64) (throttle-ms i64) (now i64)) -> JwSlot (!io !actors !fs-ro !try)
+    (let* ((ws (if (null w) (jwslot-waiters sl) (cons w (jwslot-waiters sl))))
+           (att (jwslot-attempt-ms sl))
+           (throttled (and (fx> throttle-ms 0) (fx>= att 0) (fx>= now att) (fx< (fx- now att) throttle-ms))))
       (cond
         ((null pr) (progn (jw-answer ws nil now) (jw-with sl (jwslot-state sl) (jwslot-fetcher sl) (jwslot-deadline-ms sl) nil)))
-        ((or (not (eq (jwslot-state sl) 'idle)) (fx< (fx- now (jwslot-attempt-ms sl)) 60000))
+        ((or (not (eq (jwslot-state sl) 'idle)) throttled)
          (if (eq (jwslot-state sl) 'fetching) (jw-with sl 'fetching (jwslot-fetcher sl) (jwslot-deadline-ms sl) ws)
-           (progn (jw-answer ws (if (jw-slot-fresh-p sl nil now) (jwslot-doc sl) nil) now) (jw-with sl (jwslot-state sl) (jwslot-fetcher sl) (jwslot-deadline-ms sl) nil))))
+           (progn (jw-answer-kids ws (if (jw-slot-fresh-p sl nil now) (jwslot-doc sl) nil) now)
+                  (jw-with sl (jwslot-state sl) (jwslot-fetcher sl) (jwslot-deadline-ms sl) nil))))
         (t (let* ((gen (fx+ (jwslot-gen sl) 1)) (url (oidc/oidcdiscovery-jwks-uri (ao/oidcprovider-disc pr)))
                   ((f (pid sym)) (spawn (lambda () (jw-fetch c me p url gen)) nil)))
-             (make-jwslot 'fetching (jwslot-doc sl) (jwslot-fetched-ms sl) now gen f (fx+ now to) ws))))))
+             (make-jwslot 'fetching (jwslot-doc sl) (jwslot-fetched-ms sl) now gen f (sat-add now to) ws))))))
 
   ;; Maintenance on a non-idle slot: an in-flight fetch past its deadline or whose fetcher died is cleared (waiters
-  ;; answered from a cache younger than 1 h, else nil) and enters 'reclaiming; a reclaiming slot idles once its
-  ;; fetcher is gone.
+  ;; answered from a cache younger than 1 h matching their kid, else nil) and enters 'reclaiming; a reclaiming slot
+  ;; idles once its fetcher is gone.
   (def- jw-check ((sl JwSlot) (now i64)) -> JwSlot (!actors !try)
     (let* ((f (jwslot-fetcher sl)) (live (jw-alive-p f)))
       (cond
         ((and (eq (jwslot-state sl) 'fetching) (or (fx> now (jwslot-deadline-ms sl)) (not live)))
-         (progn (jw-answer (jwslot-waiters sl) (if (jw-slot-fresh-p sl nil now) (jwslot-doc sl) nil) now)
+         (progn (jw-answer-kids (jwslot-waiters sl) (if (jw-slot-fresh-p sl nil now) (jwslot-doc sl) nil) now)
                 (jw-with sl (if live 'reclaiming 'idle) (if live f nil) 0 nil)))
         ((and (eq (jwslot-state sl) 'reclaiming) (not live)) (jw-with sl 'idle nil 0 nil))
         (t sl))))
@@ -966,19 +1003,19 @@
   ;; Apply a fetch result: accepted only for the current gen; the slot stays 'reclaiming until JwExit (both paths).
   (def- jw-result ((sl JwSlot) (gen i64) (doc (? str)) (now i64)) -> JwSlot (!actors !try)
     (if (or (not (fx= gen (jwslot-gen sl))) (not (eq (jwslot-state sl) 'fetching))) sl
-      (let ((nd (jwks-refresh-doc doc (jwslot-doc sl) (jwslot-fetched-ms sl) now)) (nf (if (null doc) (jwslot-fetched-ms sl) now)))
-        (jw-answer-kids (jwslot-waiters sl) nd now)
-        (make-jwslot 'reclaiming nd nf (jwslot-attempt-ms sl) gen (jwslot-fetcher sl) 0 nil))))
+      (let ((res-pair (jwks-refresh-entry doc (jwslot-doc sl) (jwslot-fetched-ms sl) now)))
+        (jw-answer-kids (jwslot-waiters sl) (car res-pair) now)
+        (make-jwslot 'reclaiming (car res-pair) (cdr res-pair) (jwslot-attempt-ms sl) gen (jwslot-fetcher sl) 0 nil))))
 
   ;; Answer each waiter with the document only when it lists the waiter's kid (else nil: the generic 401).
   (def- jw-answer-kids ((ws (list JwWait)) (doc (? str)) (now i64)) -> bool (!actors !try)
     (if (null ws) t
       (let* ((w (car ws)) (k (jwwait-kid w)))
-        (jw-answer (list w) (if (and (not (null doc)) (or (null k) (ao/oidc-jwks-has-kid doc k))) doc nil) now)
+        (jw-answer (list w) (jwks-doc-for-kid doc k) now)
         (jw-answer-kids (cdr ws) doc now))))
 
   ;; JWKS cache loop: O(1) lazy per-slot check on JwGet/JwProbe, full sweep only on periodic 1 s tick.
-  (def- jw-loop ((c wc/Client) (pmap (map str ao/OidcProvider)) (to i64) (root (pid sym))
+  (def- jw-loop ((c wc/Client) (pmap (map str ao/OidcProvider)) (to i64) (throttle-ms i64) (root (pid sym))
                  (slots (map str JwSlot)) (last-sweep i64)) -> bool (!io !actors !fs-ro !try)
     (let (((me (pid JwksMsg)) (self)))
       (if (not (__acr_rt_pid_alive root)) t
@@ -996,9 +1033,9 @@
                          ((null pr) (progn (safe-send r (JwDoc ref nil)) sl1))
                          ((jw-slot-fresh-p sl kid now) (progn (safe-send r (JwDoc ref (jwslot-doc sl))) sl1))
                          ((fx>= (len (jwslot-waiters sl)) 64) (progn (safe-send r (JwDoc ref nil)) sl1))
-                         (t (put sl1 p (jw-start c me pr p sl w to now)))))
+                         (t (put sl1 p (jw-start c me pr p sl w to throttle-ms now)))))
                   (sw (jw-maybe-sweep sl2 now last-sweep)))
-             (jw-loop c pmap to root (car sw) (cdr sw))))
+             (jw-loop c pmap to throttle-ms root (car sw) (cdr sw))))
           ((JwResult p gen doc)
            (let* ((now (now-ms))
                   (raw (get slots p))
@@ -1006,7 +1043,7 @@
                          (jw-check raw now) raw))
                   (sl1 (if (null cur) slots (put slots p (jw-result cur gen doc now))))
                   (sw (jw-maybe-sweep sl1 now last-sweep)))
-             (jw-loop c pmap to root (car sw) (cdr sw))))
+             (jw-loop c pmap to throttle-ms root (car sw) (cdr sw))))
           ((JwExit p gen)
            (let* ((now (now-ms))
                   (raw (get slots p))
@@ -1014,35 +1051,46 @@
                          (put slots p (jw-with raw 'idle nil 0 nil))
                          slots))
                   (sw (jw-maybe-sweep sl1 now last-sweep)))
-             (jw-loop c pmap to root (car sw) (cdr sw))))
+             (jw-loop c pmap to throttle-ms root (car sw) (cdr sw))))
           ((JwProbe ref p r)
            (let* ((now (now-ms))
                   (cs (jw-check-one slots p now))
                   (sl (car cs))
                   (sw (jw-maybe-sweep (cdr cs) now last-sweep)))
              (safe-send r (JwState ref (jwslot-state sl) (jwslot-gen sl) (jwslot-fetcher sl)))
-             (jw-loop c pmap to root (car sw) (cdr sw))))
+             (jw-loop c pmap to throttle-ms root (car sw) (cdr sw))))
           ((:after 1000)
            (let ((now (now-ms)))
-             (jw-loop c pmap to root (jw-check-all slots (map-keys slots) now) now)))))))
+             (jw-loop c pmap to throttle-ms root (jw-check-all slots (map-keys slots) now) now)))))))
 
-  ;; Spawn the JWKS cache actor over the dedicated OIDC client (fetch timeout to-ms).
-  (def jwks-start ((c wc/Client) (ps (list ao/OidcProvider)) (to-ms i64) (root (pid sym))) -> (pid JwksMsg) (!io !actors !fs-ro !try)
+  ;; Spawn the JWKS cache actor with explicit fetch timeout (1..300000 ms) and refresh throttle (0..3600000 ms).
+  (def jwks-start-with-throttle ((c wc/Client) (ps (list ao/OidcProvider)) (to-ms i64) (throttle-ms i64) (root (pid sym)))
+      -> (pid JwksMsg) (!io !actors !fs-ro !try)
     (let* ((pmap (jw-provider-map ps (map)))
+           (to (cond ((fx< to-ms 1) 1) ((fx> to-ms 300000) 300000) (t to-ms)))
+           (th (cond ((fx< throttle-ms 0) 0) ((fx> throttle-ms 3600000) 3600000) (t throttle-ms)))
            (now (now-ms))
-           ((p (pid JwksMsg)) (spawn (lambda () (jw-loop c pmap to-ms root (map) now)) nil)))
+           ((p (pid JwksMsg)) (spawn (lambda () (jw-loop c pmap to th root (map) now)) nil)))
       p))
+
+  ;; Spawn the JWKS cache actor over the dedicated OIDC client (fetch timeout to-ms clamped to 1..300000 ms, 60 s throttle).
+  (def jwks-start ((c wc/Client) (ps (list ao/OidcProvider)) (to-ms i64) (root (pid sym))) -> (pid JwksMsg) (!io !actors !fs-ro !try)
+    (jwks-start-with-throttle c ps to-ms 60000 root))
 
   ;; Drop stale JWKS replies.
   (def- drain-jw () -> bool !actors
     (recv-match ((JwDoc _ _) (drain-jw)) ((JwState _ _ _ _) (drain-jw)) ((JwStopped _) (drain-jw)) ((:after 0) t)))
 
-  ;; JWKS document of provider p listing kid (10 s deadline); nil on timeout, overload or an unknown kid.
+  ;; JWKS document of provider p listing kid; nil on invalid arguments, timeout, overload or an unknown kid.
   (def jwks-get ((j (pid JwksMsg)) (p str) (kid (? str)) (wait-ms i64)) -> (? str) (!io !actors !try)
-    (let* ((ref (net/acr-monotonic-ns)) ((me (pid JwksReply)) (self)) (dl (fx+ (now-ms) wait-ms)))
-      (drain-jw)
-      (if (not (safe-send j (JwGet ref p kid dl me))) nil
-        (recv-match ((JwDoc r d) :when (fx= r ref) d) ((:after (fx+ wait-ms 100)) nil)))))
+    (if (or (fx<= wait-ms 0) (fx= (len p) 0) (fx> (len p) 256)
+            (and (not (null kid)) (or (fx= (len kid) 0) (fx> (len kid) 256))))
+      nil
+      (let* ((wms (if (fx> wait-ms 300000) 300000 wait-ms))
+             (ref (net/acr-monotonic-ns)) ((me (pid JwksReply)) (self)) (dl (sat-add (now-ms) wms)))
+        (drain-jw)
+        (if (not (safe-send j (JwGet ref p kid dl me))) nil
+          (recv-match ((JwDoc r d) :when (fx= r ref) d) ((:after (fx+ wms 100)) nil))))))
 
   ;; Slot state of provider p: (state . fetcher), for tests and the operator report.
   (def jwks-probe ((j (pid JwksMsg)) (p str)) -> (pair sym (? (pid sym))) (!io !actors !try)
@@ -1053,6 +1101,6 @@
 
   ;; Stop the JWKS cache actor.
   (def jwks-stop ((j (pid JwksMsg)) (deadline-ms i64)) -> bool (!io !actors !try)
-    (let ((ref (net/acr-monotonic-ns)) ((me (pid JwksReply)) (self)))
+    (let ((ref (net/acr-monotonic-ns)) ((me (pid JwksReply)) (self)) (dl (if (fx< deadline-ms 0) 0 deadline-ms)))
       (if (not (__acr_rt_pid_alive j)) t
-        (and (safe-send j (JwStop ref me)) (recv-match ((JwStopped r) :when (fx= r ref) t) ((:after deadline-ms) nil)))))))
+        (and (safe-send j (JwStop ref me)) (recv-match ((JwStopped r) :when (fx= r ref) t) ((:after dl) nil)))))))

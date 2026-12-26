@@ -1012,11 +1012,81 @@
     (chk "superseded TOTP confirm leaves TOTP enabled and dirty-gen cleared" (and (mf/userrow-ton u) (fx= (mf/userrow-dirty u) 0)))
     (chk (cat "returned recovery code verifies in a fresh login: " (bd v2)) (and (fx= (st v2) 200) (has-p (bd v2) "\"rotated\":true")))))
 
+;; Pure sealer helper for st-new-chal hostile-input tests.
+(def- w18-ok-sealer ((_p i64) (_r i64)) -> (res/Result str str) (res/Ok "x"))
+
+;; True iff ps contains a PPre pinning (tid, pk, rv) column HC-SEALED to DbText(sealed).
+(def- plan-has-sealed-pin-p ((ps (list mf/PPre)) (tid i64) (pk i64) (rv i64) (sealed str)) -> bool
+  (if (null ps) nil
+    (let ((p (car ps)))
+      (if (and (fx= (mf/ppre-tid p) tid) (fx= (mf/ppre-pk p) pk) (fx= (mf/ppre-ver p) rv)
+               (fx= (mf/ppre-col p) (mf/HC-SEALED))
+               (match (mf/ppre-val p) ((dbt/DbText v) (equal v sealed)) (_ nil)))
+        t
+        (plan-has-sealed-pin-p (cdr ps) tid pk rv sealed)))))
+
+;; Wave 18 hostile-input hardening for mvc.auth_session: 61-bit wraparound in st-sens-pins-of, binding/pk/sealed
+;; re-check & pinning, anonymous/negative session & need guards, st-rand 1..256 bounds, st-new-chal empty/non-positive
+;; expiry, st-fence empty sid, and st-consume-pinned negative clock rejection.
+(def- test-auth-session-hostile ((e Env) (rt af/AuthRt)) -> bool (!io !actors !try !fs-ro !fs)
+  (let* ((s (af/authrt-store rt))
+         (sid "w18-hostile-sid")
+         (sid-anon "w18-hostile-anon-sid")
+         (sd (mvc/make-sessiondata sid 42 1 1900000000 (mvc/FlashNone) nil))
+         (sd-anon (mvc/make-sessiondata sid-anon 0 1 1900000000 (mvc/FlashNone) nil))
+         (sealed (ac/auth-factor-encode (ac/make-factor 'totp "" nil nil) 2))
+         (m (must "w18 marker" (as/st-begin s "stepup-ok" sid 42 1 ""
+                                 (lambda ((_p i64) (_r i64)) -> (res/Result str str) (res/Ok sealed)) 1800000100 (mf/plan-empty))))
+         (m-anon (must "w18 anon marker" (as/st-begin s "stepup-ok" sid-anon 0 1 ""
+                                           (lambda ((_p i64) (_r i64)) -> (res/Result str str) (res/Ok sealed)) 1800000100 (mf/plan-empty))))
+         (m-bad-bind (mf/make-chalobs (mf/chalobs-pk m) (mf/chalobs-rv m) (mf/chalobs-owner m)
+                       (cat "X" (sub (mf/chalobs-bind m) 1 (len (mf/chalobs-bind m))))
+                       (mf/chalobs-nonce m) (mf/chalobs-purpose m) (mf/chalobs-uid m) (mf/chalobs-epoch m)
+                       (mf/chalobs-hash m) (mf/chalobs-sealed m) (mf/chalobs-exp m)))
+         (m-bad-pk (mf/make-chalobs (fx+ (mf/chalobs-pk m) 1) (mf/chalobs-rv m) (mf/chalobs-owner m) (mf/chalobs-bind m)
+                     (mf/chalobs-nonce m) (mf/chalobs-purpose m) (mf/chalobs-uid m) (mf/chalobs-epoch m)
+                     (mf/chalobs-hash m) (mf/chalobs-sealed m) (mf/chalobs-exp m)))
+         (c-neg (must "w18 chal" (as/st-begin s "pk-auth" sid 42 1 ""
+                                   (lambda ((_p i64) (_r i64)) -> (res/Result str str) (res/Ok "ok")) 1800000100 (mf/plan-empty))))
+         (pins-ok (as/st-sens-pins-of s sd m 2 1800000090)))
+    (chk "w18 st-rand rejects 0" (null (as/st-rand 0)))
+    (chk "w18 st-rand rejects negative" (null (as/st-rand -1)))
+    (chk "w18 st-rand rejects > 256" (null (as/st-rand 257)))
+    (chk "w18 st-rand accepts 16" (let ((r (as/st-rand 16))) (and (not (null r)) (fx= (len r) 16))))
+    (chk "w18 st-rand accepts 256" (let ((r (as/st-rand 256))) (and (not (null r)) (fx= (len r) 256))))
+    (chk "w18 st-new-chal rejects empty purpose" (null (as/st-new-chal s "" sid 1 1 "" w18-ok-sealer 1800000100)))
+    (chk "w18 st-new-chal rejects empty sid" (null (as/st-new-chal s "pk-auth" "" 1 1 "" w18-ok-sealer 1800000100)))
+    (chk "w18 st-new-chal rejects non-positive exp" (null (as/st-new-chal s "pk-auth" sid 1 1 "" w18-ok-sealer 0)))
+    (chk "w18 st-fence rejects empty sid (401)" (match (as/st-fence s "") ((res/Err st) (fx= st 401)) (_ nil)))
+    (chk "w18 st-sens-pins-of accepts valid marker at exact 10s margin and pins HC-SEALED"
+      (match pins-ok
+        ((res/Ok pf)
+         (plan-has-sealed-pin-p (mf/plan-pre (car pf)) (fx+ (as/authstore-base s) (mf/T-CHAL))
+           (mf/chalobs-pk m) (mf/chalobs-rv m) (mf/chalobs-sealed m)))
+        (_ nil)))
+    (chk "w18 st-sens-pins-of rejects 9s margin (403)"
+      (match (as/st-sens-pins-of s sd m 2 1800000091) ((res/Err st) (fx= st 403)) (_ nil)))
+    (chk "w18 st-sens-pins-of rejects 61-bit wraparound now = I61-MAX - 5 (403)"
+      (match (as/st-sens-pins-of s sd m 2 (fx- (dbt/DB-I61-MAX) 5)) ((res/Err st) (fx= st 403)) (_ nil)))
+    (chk "w18 st-sens-pins-of rejects negative now (403)"
+      (match (as/st-sens-pins-of s sd m 2 -1) ((res/Err st) (fx= st 403)) (_ nil)))
+    (chk "w18 st-sens-pins-of rejects need <= 0 (403)"
+      (match (as/st-sens-pins-of s sd m 0 1800000000) ((res/Err st) (fx= st 403)) (_ nil)))
+    (chk "w18 st-sens-pins-of rejects anonymous session uid=0 with matching uid=0 marker (403)"
+      (match (as/st-sens-pins-of s sd-anon m-anon 2 1800000000) ((res/Err st) (fx= st 403)) (_ nil)))
+    (chk "w18 st-sens-pins-of rejects tampered bind tag (403)"
+      (match (as/st-sens-pins-of s sd m-bad-bind 2 1800000000) ((res/Err st) (fx= st 403)) (_ nil)))
+    (chk "w18 st-sens-pins-of rejects wrong pk (403)"
+      (match (as/st-sens-pins-of s sd m-bad-pk 2 1800000000) ((res/Err st) (fx= st 403)) (_ nil)))
+    (chk "w18 st-consume-pinned rejects negative now (400)"
+      (match (as/st-consume-pinned s "pk-auth" sid c-neg 42 1 -1 (mf/plan-empty)) ((res/Err st) (fx= st 400)) (_ nil)))))
+
 ;; Run every section; 42 on success.
 (def main () -> i64 (!io !actors !try !fs-ro !fs)
   (let* ((e (boot nil)) (rt (af/auth-rt (env-acfg e) (env-keys e) (env-svc e)))
          (pk (test-passkeys e)))
     (test-aba e rt)
+    (test-auth-session-hostile e rt)
     (test-passkey-authority e rt 78 'both)
     (test-passkey-authority e rt 79 'epoch)
     (test-passkey-authority e rt 80 'credential)
