@@ -123,11 +123,19 @@
 
 ;; Verify all overlay bodies against the selected signatures, including dormant routines.
 (def- xa-acr-win-check-overlay (forms sigs) (xa-acr-win-check-overlay-data forms sigs nil))
+;; Require that routine `name` in `fns` cannot reach a safepoint (effect bits 4, 8 and 16), because its callers keep
+;; raw pointers live across the call.
+(def- xa-acr-win-check-leaf (fns name)
+  (cond ((null fns) (error (cat "acr-coff: missing Windows overlay routine: " name)))
+        ((not (equal (xa-air-fn-name (car fns)) name)) (xa-acr-win-check-leaf (cdr fns) name))
+        ((eq (fxand (xa-air-fn-effects (car fns)) 28) 0) t)
+        (t (error (cat "acr-coff: Windows overlay routine can reach a safepoint: " name)))))
+
 ;; Lower and verify private Windows overlay routines against the target ABI and data section.
 (def- xa-acr-win-check-overlay-data (forms sigs data)
   (let* ((all (xa-air-l-fix-effects-opts (xa-air-rt-lower-routines forms (xa-tgt-lookup "win64") sigs) t))
          (ver (xa-air-verify-mod-opts (xa-air-mk-mod "win64_overlay" data all '("privileged")) t)))
-    (if (car ver) t (error (cat "acr-coff: invalid Windows overlay: " (xa-be-x64-join-errs (cadr ver)))))))
+    (if (car ver) (xa-acr-win-check-leaf all "rt_acr_win_sha1_blocks") (error (cat "acr-coff: invalid Windows overlay: " (xa-be-x64-join-errs (cadr ver)))))))
 
 ;; No synchronous stock socket polling is available to an actor. A nonblocking readiness
 ;; probe reports not-ready; explicit poll reports unsupported rather than blocking a worker.
@@ -177,6 +185,23 @@
      (let ((r (xa-acr-win-splice old new (car base))))
        (if (equal r (car base)) (error (cat "acr-coff: unexpected stock routine: " name)) r)))
     (t (xa-acr-win-patch (cdr base) name old new))))
+
+;; Send every SHA-NI edge in stock hashing to portable code before shaking: untaken branches (the Windows feature flag
+;; is always zero) would still root SysV leaves that clobber nonvolatile XMM registers. The empty SHA-1 stub is dropped.
+(def- xa-acr-win-hash-edges (base acc)
+  (if (null base) acc
+    (let* ((f (car base))
+           (r (if (equal (xa-air-rt-routine-name f) "rt_sha1_blocks_shani") f
+                (xa-acr-win-splice "rt_sha1_blocks_shani" '("rt_acr_win_sha1_blocks")
+                  (xa-acr-win-splice "rt_sha256_blocks_shani" '("rt_w1d_sha256_blocks_scalar") f)))))
+      (xa-acr-win-hash-edges (cdr base) (if (equal r f) acc (cons r acc))))))
+
+;; Portable hashing for Windows ACR. SHA-1 needs a schedule buffer the hardware leaf did not; CRC32C never probes SSE4.2.
+(def- xa-acr-win-hash-routines ()
+  '((routine "rt_acr_win_sha1_blocks" ((st ptr) (blk i64) (n i64)) -> () (attrs noguard)
+      (call-void "rt_w1d_sha1_compress" st blk n (alloca 64)))
+    (routine "rt_crc32c_raw" ((seed i64) (base i64) (len i64)) -> (i64) (attrs noguard no-tc)
+      (tailcall "rt_crc32c_sw" seed base len))))
 
 ;; Add a scan of the pending values right after `anchor` in a stock root scanner.
 (def- xa-acr-win-root-scan (base name anchor scan)
@@ -233,13 +258,16 @@
 ;; old wait bodies and their imports must not survive as hidden roots after replacement.
 (def- xa-acr-win-prepare-manifest-td (man td)
   (let* ((base (xa-air-rt-full-merged-forms-for td))
-         (overlay (xa-append-fast (xa-acr-win-esc-routines) (xa-acr-win-stock-overlay base)))
+         (overlay (xa-append-fast (xa-acr-win-hash-routines) (xa-append-fast (xa-acr-win-esc-routines) (xa-acr-win-stock-overlay base))))
          ;; The collectors rely on whole-module facts, so only their spliced shape is checked, not a body in isolation.
-         (forms (xa-air-rt-merge-routines base (xa-append-fast (xa-acr-win-stock-patches base) overlay)))
+         (forms (xa-air-rt-merge-routines base
+                  (xa-append-fast (xa-acr-win-stock-patches base) (xa-acr-win-hash-edges base overlay))))
          (dr (xa-air-rt-split-mod-items forms nil nil))
          (ix (xa-air-rt-raw-build-maps-and-lbls (cdr dr) (map) (map) (xa-air-rt-default-sigs) nil (map)))
          (ret-sigs (xa-acr-win-alias-rets (cdr dr) (nth 2 ix)))
-         (_checked (xa-acr-win-check-overlay-data overlay ret-sigs (car dr)))
+         ;; Include the stock compressor, so that the SHA-1 bridge is checked with the effects of its real callee.
+         (_checked (xa-acr-win-check-overlay-data
+                     (xa-append-fast (xa-acr-win-sched-shared base (put (map) "rt_w1d_sha1_compress" t) nil) overlay) ret-sigs (car dr)))
          (stock (list (car dr) (cdr dr) ret-sigs (xa-air-rt-add-tramp-lbls (nth 4 ix)) ix
                       (xa-acr-win-overlay-abis (cdr dr) (map)))))
     (cons (xa-acr-validate-manifest-with-stock man stock) stock)))

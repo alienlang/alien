@@ -597,6 +597,35 @@
     (chk (and (fx= (at r 0) 0) (s/contains (at r 1) "\"stage\":\"run\"") (not (s/contains (at r 1) "\"warnings\"")))
          "Linux --acr run keeps its --json result without warnings" f3)))
 
+;; Compile file into a Windows --acr object with the real compiler.
+(def win64-acr-obj (alien file opt out env-base) (!io !exec)
+  (sh/exec-env env-base (list alien "--acr" "--target" "x86-64-pc-windows-msvc" opt "--file" file "--out-obj" out) ""))
+
+;; Build standard input and hashing at one optimization level. The object must hold the portable routines and none of the
+;; SysV hash leaves.
+(def chk-win64-builtins (alien src opt tdir env-base fail) (!io !fs !exec)
+  (let* ((out (sh/path-join tdir (cat "win_builtins" opt ".obj"))) (r (win64-acr-obj alien src opt out env-base))
+         (o (if (and (fx= (at r 0) 0) (sh/file-p out)) (read-file out) "")))
+    (if (fx= (at r 0) 0) nil (print (combined-out r)))
+    (chk (and (fx> (len o) 20) (fx= (le-at o 0 2) 34404) (s/contains o "rt_acr_win_dio_stdin")
+              (s/contains o "rt_w1d_sha256_blocks_scalar") (s/contains o "rt_acr_win_sha1_blocks") (s/contains o "rt_crc32c_sw")
+              (not (s/contains o "blocks_shani")) (not (s/contains o "rt_crc32c_hw")))
+         (cat "Windows --acr " opt " builds read-line, SHA-256, HMAC, SHA-1 and CRC32C")
+         fail)))
+
+;; Group 12: the public Windows --acr route supports standard input and hashing, and still rejects a builtin it lacks.
+(def run-win64-builtin-group (alien tdir env-base fail) (!io !fs !exec)
+  (if (not (sh/exec-p (sh/path-join (sh/dirname alien) "alien-compiler")))
+    (progn (print "[SKIP] Windows --acr builtins: alien-compiler not found") fail)
+    (let* ((src (sh/path-join tdir "win_builtins.aln")) (bad (sh/path-join tdir "win_no_exec.aln")) (out (sh/path-join tdir "win_no_exec.obj"))
+           (_s (write-file src (cat "(def main () !io (let ((l (or (read-line) \"\")))\n"
+                                    "  (print (len (sha256 l)) (len (hmac-sha256 \"k\" l)) (len (bytes-sha1 l)) (crc32c-str 0 l 0 (len l)))))\n")))
+           (_b (write-file bad "(def main () !exec (len (sys-exec (list \"x\") \"\")))\n"))
+           (f1 (chk-win64-builtins alien src "-O2" tdir env-base (chk-win64-builtins alien src "-O1" tdir env-base fail)))
+           (r (win64-acr-obj alien bad "-O1" out env-base)))
+      (chk (and (not (fx= (at r 0) 0)) (s/contains (combined-out r) "sys_exec") (null (sys-lstat out)))
+           "Windows --acr still rejects sys-exec and writes no output" f1))))
+
 ;; Little-endian unsigned value of the n bytes of s at offset i.
 (def le-at ((s str) (i i64) (n i64)) -> i64
   (if (fx= n 0) 0 (fx+ (byte s i) (fx* 256 (le-at s (fx+ i 1) (fx- n 1))))))
@@ -658,7 +687,7 @@
              (f6a (run-win64-ignored-group alien stub src tdir env-base (run-win64-link-argv-group alien stub src tdir env-base f6)))
              (f6b (run-win64-duplicate-group alien stub src tdir env-base f6a))
              (f6c (run-acr-json-warn-group alien stub tdir env-base f6b))
-             (f7 (run-win64-pe-stack-group alien src tdir f6c))
+             (f7 (run-win64-builtin-group alien tdir env-base (run-win64-pe-stack-group alien src tdir f6c)))
              (_rm (sh/rm-rf tdir)))
         (if (fx= f7 0)
           (progn

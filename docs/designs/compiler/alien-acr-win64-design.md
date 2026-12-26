@@ -533,17 +533,32 @@ copy bytes before parking and keep emergency fatal paths independent of I/O.
 - Offload [dirty operations](../../../src/acr/xa_acr_dirty_io_pool.aln) 1-4
   (read, write, append, bytes-write), 5-8 (stat, mkdir, rename, unlink),
   10 (`sys-lstat`, open the final reparse point rather than following it),
-  12-13 (cwd, readdir) and 24 (`fd-fdatasync` via `FlushFileBuffers`).
-  Reject 11 (readlink), 14 (stdin `read-line`), 15-19 (processes), 20 (shared
+  12-14 (cwd, readdir, stdin `read-line`) and 24 (`fd-fdatasync` via
+  `FlushFileBuffers`). Reject 11 (readlink), 15-19 (processes), 20 (shared
   rings), 21-22 (Unix streams), 23 (flock), 25 (directory sync) and unknown
   jobs. There is no operation 9 in this dispatch.
 - Also offload `print`, `print-err`, `write-stdout`, regular `fd-open`,
   `fd-close`, `sys-fd-read-bytes` and `sys-fd-write-bytes`. Retain the
   [Win64 flag and error checks](../../api-reference.md) and allow standard
-  output/error writes through pinned standard handles. Reject stdin reads,
+  output/error writes through pinned standard handles. Reject raw stdin reads,
   arbitrary inherited descriptors and all other file, console, `fd-*` and
   `sys-fd-*` builtins including raw pointer forms. Reject
   dynamic wrong-kind handles, device paths and unsupported modes before use.
+- Serialize `read-line` requests via a separate stdin slot on the slow lane.
+  Each worker duplicates `GetStdHandle(-10)` and uses `ReadFile` without
+  reading ahead. Accept the bytes that arrive with `ERROR_MORE_DATA`. Retry a
+  zero-byte read only on a pipe, after a 1 ms sleep and a cancellation check;
+  elsewhere it is end of file. A missing or unreadable handle also reads as
+  end of file. Readers waiting for the slot do not count toward the lane
+  limit, but a running read holds one place for the reader it may promote.
+  Strip LF or CRLF; return the final unterminated line without a trailing CR,
+  as on Linux, then `nil`. Limit a line to 16 MiB and fail future reads if a
+  partial line cannot be completed. A queued request can retract without
+  consuming input. An in-flight request can finish and discard one line after
+  the actor detaches.
+  Its duplicate and buffer remain worker-owned, and the next reader waits
+  for the line boundary. Kill does not interrupt `ReadFile`; the pending
+  native read still counts toward the bounded dirty-worker shutdown join.
 - Validate UTF-8, lengths and embedded NULs. Use wide APIs including
   `CreateFileW`, not the active code page. Translate metadata to Alien fields,
   distinguish absent paths from errors and preserve EOF, partial writes,
