@@ -182,52 +182,43 @@
       ((16) "gzip, deflate")
       (else "")))
 
-  ;; Splits static-names-packed into a 61-element (vec str) in one bounded SIMD scan pass.
-  (def- unpack-static-names ((s str) (pos i64) (n i64) (idx i64) (out (!vec str))) -> (vec str)
-    (if (fx>= idx 61)
-      out
-      (let* ((bar (bytes-find-byte-in s pos n 124))
-             (end (if (fx< bar 0) n bar)))
-        (unpack-static-names s (fx+ end 1) n (fx+ idx 1) (vec-set out idx (sub s pos end))))))
+  ;; Start offsets in static-names-packed of names 1..61 plus the end sentinel, as two base-64 (+48) characters each.
+  (def- static-offs-packed () -> str
+    "00;0C0K0Q0W0_0g0o071?1G1O1W1_1n1>2N2\\2c2?3C3I3W3e394J4[4j4;5I5V5]5b5g5n566;6@6I6[6i627F7T7Y7b7o7B8V8\\8d8l889?9J9d96:A:F:J:[:")
 
-  ;; Builds the 61 static names vector once per encoder/decoder (zero quoted vector literals).
-  (def- static-names-vec () -> (vec str)
-    (let ((s (static-names-packed)))
-      (unpack-static-names s 0 (len s) 0 (vec-make 61 ""))))
+  ;; Offset of 1-based static name i (i = 62 gives one past the last name's delimiter position).
+  (defmacro static-off (os i)
+    `(let ((j# (fxshl (fx- ,i 1) 1)))
+       (fx+ (fx- (byte ,os j#) 48) (fxshl (fx- (byte ,os (fx+ j# 1)) 48) 6))))
+
+  ;; First 1-based static index (+48) per static-phash slot, '0' for an empty slot (all 52 distinct names, 0 collisions).
+  (def- static-probe-packed () -> str
+    "00WmM00]0a00C0000000SG80j00d0J0Z@P000g02V00000000QED0000i4B00U00000000b16e00L0^0h0[0?00Hl_0K00AYX\\000c0`0k00T0fIN0000RFO00000000")
 
   ;; Number of static table entries (61).
   (def hpack-static-count () -> i64
     61)
 
-  ;; Extracts the i-th (1-based) pipe-delimited name from s[pos..n) without building a vector.
-  (def- nth-static-name ((s str) (pos i64) (n i64) (rem i64)) -> str
-    (let* ((bar (bytes-find-byte-in s pos n 124))
-           (end (if (fx< bar 0) n bar)))
-      (if (fx<= rem 1)
-        (sub s pos end)
-        (nth-static-name s (fx+ end 1) n (fx- rem 1)))))
+  ;; Static table name for 1-based index i in 1..61.
+  (def- static-name-at ((i i64)) -> str
+    (let ((os (static-offs-packed)))
+      (sub (static-names-packed) (static-off os i) (fx- (static-off os (fx+ i 1)) 1))))
 
   ;; Static entry at 1-based index i, or nil outside 1..61.
   (def hpack-static-entry ((i i64)) -> (? HpackField)
     (if (and (fx>= i 1) (fx<= i 61))
-      (let ((s (static-names-packed)))
-        (make-hpackfield (nth-static-name s 0 (len s) i) (static-val-at i) 0))
+      (make-hpackfield (static-name-at i) (static-val-at i) 0)
       nil))
 
-  ;; Builds the 61 static fields (rep indexed) for a decoder in one pass over static-names-packed.
-  (def- unpack-static-fields ((s str) (pos i64) (n i64) (idx i64) (out (!vec HpackField))) -> (vec HpackField)
-    (if (fx>= idx 61)
-      out
-      (let* ((bar (bytes-find-byte-in s pos n 124))
-             (end (if (fx< bar 0) n bar))
-             (f (make-hpackfield (sub s pos end) (static-val-at (fx+ idx 1)) 0)))
-        (unpack-static-fields s (fx+ end 1) n (fx+ idx 1) (vec-set out idx f)))))
-
-  ;; Builds the 61 static fields vector for a decoder (cold non-inlined guard prevents LICM pressure bloat in hpack-decoder-new-limits).
-  (def- static-fields ((g i64)) -> (vec HpackField)
-    (if (fx< g 0) (static-fields 0)
-      (let ((s (static-names-packed)))
-        (unpack-static-fields s 0 (len s) 0 (vec-make 61 (empty-field))))))
+  ;; Builds the 61 static fields (rep indexed), their names (sharing the field's string) and their Section 4.1 sizes
+  ;; (+ 2^28, the packed field-count step) for a decoder in one pass; pos is the offset of name i+1.
+  (def- static-tables ((sf (!vec HpackField)) (sn (!vec str)) (sz !i32-vec) (s str) (i i64) (pos i64))
+    -> (values (vec HpackField) (vec str) i32-vec)
+    (if (fx>= i 61) (values sf sn sz)
+      (let* ((nxt (static-off (static-offs-packed) (fx+ i 2)))
+             (nm (sub s pos (fx- nxt 1))) (v (static-val-at (fx+ i 1))))
+        (static-tables (vec-set sf i (make-hpackfield nm v 0)) (vec-set sn i nm)
+                       (i32-vec-set sz i (fx+ (fx+ (fx- nxt pos) (len v)) 268435487)) s (fx+ i 1) nxt))))
 
   ;; ---------------------------------------------------------------------------
   ;; Prefix integers (Section 5.1)
@@ -616,13 +607,6 @@
   ;; Decoder
   ;; ---------------------------------------------------------------------------
 
-  ;; Populates the 61 static name strings (sharing sf's str refs) and precomputed RFC 7541 Section 4.1 sizes in one pass.
-  (def- static-sizes-names ((sf (vec HpackField)) (i i64) (sn (!vec str)) (sz !i32-vec)) -> (values (vec str) i32-vec)
-    (if (fx>= i 61) (values sn sz)
-      (let ((f (vec-ref sf i)))
-        (static-sizes-names sf (fx+ i 1) (vec-set sn i (hpackfield-name f))
-                            (i32-vec-set sz i (fx+ (field-size-inline f) 268435456))))))
-
   ;; Immutable decoder configuration shared across all hpack-decode calls (allocated once per decoder!).
   (struct HpackDecCfg
     (statics (vec HpackField))
@@ -646,9 +630,10 @@
 
   ;; A decoder with the given limits; the initial table size is min(4096, max-table-size) as HTTP/2 requires.
   (def hpack-decoder-new-limits ((lim HpackLimits)) -> HpackDecoder
-    (let* ((mx (hpacklimits-max-table-size lim)) (cap (if (fx< mx 4096) mx 4096)) (sf (static-fields 0))
+    (let* ((mx (hpacklimits-max-table-size lim)) (cap (if (fx< mx 4096) mx 4096))
            (irbf (fxor (hpacklimits-max-list-bytes lim) (fxshl (hpacklimits-max-fields lim) 28))))
-      (bind ((snames (vec str)) (ssizes i32-vec)) (static-sizes-names sf 0 (vec-make 61 "") (i32-vec-make 61 0))
+      (bind ((sf (vec HpackField)) (snames (vec str)) (ssizes i32-vec))
+            (static-tables (vec-make 61 (empty-field)) (vec-make 61 "") (i32-vec-make 61 0) (static-names-packed) 0 0)
         (let ((cfg (make-hpackdeccfg sf snames ssizes (hf/huff-lut32-new) (hpacklimits-max-string-bytes lim) irbf lim)))
           (make-hpackdecoder (tb-new (if (fx> mx 4096) mx 4096) cap) cfg mx)))))
 
@@ -1158,7 +1143,7 @@
               (fx= (fxand (etable-rbloom2 t#) m2#) m2#)))))
 
   ;; Immutable encoder configuration shared across all hpack-encode calls (allocated once per encoder!).
-  (struct HpackEncCfg (sprobe i32-vec) (snames (vec str)) (hcodes i32-vec) (z256 i32-vec) (pref i64) (huffman i64))
+  (struct HpackEncCfg (hcodes i32-vec) (z256 i32-vec) (pref i64) (huffman i64))
 
   ;; Compact 3-field (32 B!) encoder state: dynamic table, immutable config, and pending-min (-1 when no size update pending).
   (struct HpackEncoder (tb ETable) (cfg HpackEncCfg) (pmin i64))
@@ -1579,13 +1564,22 @@
   (defmacro static-phash (nm n)
     `(fxand (fx+ (fxshl (byte ,nm 0) 1) (fx+ (fx* (byte ,nm (fx- ,n 1)) 33) (fx* ,n 121))) 127))
 
-  ;; Fills the zero-collision 128-lane static-name perfect-hash table: each distinct static name gets its first 1-based index.
-  (def- static-probe ((snames (vec str)) (i i64) (sp !i32-vec)) -> i32-vec
+  ;; True when s[o+i..o+n) equals nm[i..n) (4 bytes per step; callers keep o+n within s).
+  (def- static-span-eq? ((s str) (o i64) (nm str) (i i64) (n i64)) -> bool
     (cond
-      ((fx> i 60) sp)
-      ((and (fx> i 0) (equal (vec-ref snames i) (vec-ref snames (fx- i 1)))) (static-probe snames (fx+ i 1) sp))
-      (t (let* ((nm (vec-ref snames i)) (n (len nm)))
-           (static-probe snames (fx+ i 1) (i32-vec-set sp (static-phash nm n) (fx+ i 1)))))))
+      ((fx<= (fx+ i 4) n)
+       (if (fx= (bytes-u32-at s (fx+ o i)) (bytes-u32-at nm i)) (static-span-eq? s o nm (fx+ i 4) n) nil))
+      ((fx>= i n) t)
+      ((fx= (byte s (fx+ o i)) (byte nm i)) (static-span-eq? s o nm (fx+ i 1) n))
+      (t nil)))
+
+  ;; First 1-based static index of name nm (n = its length, n > 0), or 0 when nm is not a static table name (impossible
+  ;; self-call guard keeps it out of the encoder planner's L1i footprint).
+  (def- static-name-index ((nm str) (n i64)) -> i64
+    (let ((ix (if (fx< n 0) (static-name-index nm 1) (fx- (byte (static-probe-packed) (static-phash nm n)) 48))))
+      (if (fx= ix 0) 0
+        (let* ((os (static-offs-packed)) (o (static-off os ix)))
+          (if (and (fx= (fx- (static-off os (fx+ ix 1)) o) (fx+ n 1)) (static-span-eq? (static-names-packed) o nm 0 n)) ix 0)))))
 
   ;; Static exact index for a known static-name first index si (1..61) and value v, or 0 (non-inlined cold guard -> -1.2 KiB off enc-cold-plan!).
   ;; Indexes 1, 15, and 17..61 all have empty static values, avoiding string comparisons on the common case.
@@ -1610,9 +1604,7 @@
     (let* ((p (clamp pref 0 1048576))
            (i0 (clamp initial 0 1048576))
            (cap (if (fx< p i0) p i0))
-           (snames (static-names-vec))
-           (cfg (make-hpackenccfg (static-probe snames 0 (i32-vec-make 128 0)) snames (hf/huff-enc32-table-new)
-                                  (i32-vec-make 256 0) p (clamp huffman 0 2))))
+           (cfg (make-hpackenccfg (hf/huff-enc32-table-new) (i32-vec-make 256 0) p (clamp huffman 0 2))))
       (make-hpackencoder (et-new (if (fx> p 4096) p 4096) cap) cfg (if (fx< cap i0) cap -1))))
 
   ;; An HTTP/2 encoder: 4096-octet initial and preferred table, shorter-Huffman policy.
@@ -1716,7 +1708,7 @@
                (name-index-large lg ins min-live nm nh))))))))
 
   ;; Zero-tag-check, zero-jump-table frequency-ordered inline static-name classifier (1-2 branches for 70%+ of HTTP/2 headers!):
-  ;; checks ':' (58) pseudo-headers FIRST, then 'a'/'c'/'u'/...; returns > 0 static index, -1 non-static, or 0 -> sprobe.
+  ;; checks ':' (58) pseudo-headers FIRST, then 'a'/'c'/'u'/...; returns > 0 static index, -1 non-static, or 0 -> static-name-index.
   (defmacro static-name-fast-inline (nm n)
     `(if (fx= ,n 0) -1
        (let ((b0# (byte ,nm 0)))
@@ -1769,7 +1761,7 @@
         (make-etable (etable-cold tb) (i32-vec-set (etable-sids tb) si idv) sv1 mid
                      (etable-recent tb) (etable-rbloom tb) (etable-rbloom2 tb) (etable-icnt tb) (etable-szcap tb)))))
 
-  ;; Cold fallback planner for rare paths (sprobe si0==0, rep 2/3, static-value matches, >4096 B tables, multi-evict, warm-up).
+  ;; Cold fallback planner for rare paths (static-name-index si0==0, rep 2/3, static-value matches, >4096 B tables, multi-evict, warm-up).
   ;; Impossible self-call guard keeps cold code completely out of hot enc-cold-plan (zero duplication of et-insert!).
   (def- enc-cold-plan-rare ((cfg HpackEncCfg) (tb ETable) (nm str) (v str) (rep i64) (si0 i64)) -> (values ETable i64)
     (if (fx< rep -1)
@@ -1779,8 +1771,7 @@
                    ((fx> si0 0) si0)
                    ((fx< si0 0) 0)
                    ((fx= nlen 0) 0)
-                   (t (let ((ix (i32-vec-ref (hpackenccfg-sprobe cfg) (static-phash nm nlen))))
-                        (if (and (fx> ix 0) (str-eq? (vec-ref (hpackenccfg-snames cfg) (fx- ix 1)) nm)) ix 0)))))
+                   (t (static-name-index nm nlen))))
              (ns-mru (and (fx= si 0) (eq (vec-ref (etable-svals tb) 0) nm)))
              (nh (cond
                    ((fx> si 0) (fxand (fx* si 132721789) 536870911))

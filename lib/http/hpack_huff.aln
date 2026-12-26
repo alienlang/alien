@@ -36,59 +36,75 @@
                    (fxor (fxshl (fxand (fxshr w1 16) 63) 12)
                          (fxor (fxshl (fxshr w1 24) 18) (fxshl (fx- (byte cs (fx+ o 4)) 48) 24)))))))))
 
-  ;; Counts occurrences of each bit length (1..30) into cnt[L].
-  (def- count-lens32 ((ls str) (s i64) (cnt !i32-vec)) -> !i32-vec
-    (if (fx> s 256) cnt
-      (let ((l (fx- (byte ls s) 48))) (count-lens32 ls (fx+ s 1) (i32-vec-set cnt l (fx+ (i32-vec-ref cnt l) 1))))))
+  ;; Number of codes of each bit length 0..30, biased by +48 (derived from huff-lens-str; sums to 257).
+  (def- huff-counts-str () -> str
+    "00000:JP6053262300038=JM<4?CM04")
 
-  ;; Computes canonical first code per length 1..30 into nxt[L] in place.
-  (def- canonical-starts ((l i64) (code i64) (cnt !i32-vec)) -> !i32-vec
-    (if (fx> l 30) cnt
-      (let ((c (i32-vec-ref cnt l))) (canonical-starts (fx+ l 1) (fxshl (fx+ code c) 1) (i32-vec-set cnt l code)))))
+  ;; Computes canonical first code per length 1..30 into nxt[L].
+  (def- canonical-starts ((nxt !i32-vec) (cs str) (l i64) (code i64)) -> !i32-vec
+    (if (fx> l 30) nxt
+      (canonical-starts (i32-vec-set nxt l code) cs (fx+ l 1) (fxshl (fx+ code (fx- (byte cs l) 48)) 1))))
 
   ;; Assigns the canonical 30-bit code for each symbol 0..256 into codes[s].
-  (def- fill-enc-codes ((ls str) (s i64) (nxt !i32-vec) (codes !i32-vec)) -> i32-vec
+  (def- fill-enc-codes ((codes !i32-vec) (nxt !i32-vec) (ls str) (s i64)) -> i32-vec
     (if (fx> s 256) codes
       (let* ((l (fx- (byte ls s) 48)) (c (i32-vec-ref nxt l)))
-        (fill-enc-codes ls (fx+ s 1) (i32-vec-set nxt l (fx+ c 1)) (i32-vec-set codes s c)))))
+        (fill-enc-codes (i32-vec-set codes s c) (i32-vec-set nxt l (fx+ c 1)) ls (fx+ s 1)))))
 
   ;; Builds the 257-entry i32-vec of canonical 30-bit codes (built once per HpackEncoder).
   (def huff-enc-table-new () -> i32-vec
-    (let* ((ls (huff-lens-str)) ((nxt !i32-vec) (canonical-starts 1 0 (count-lens32 ls 0 (i32-vec-make 31 0)))))
-      (fill-enc-codes ls 0 nxt (i32-vec-make 257 0))))
+    (fill-enc-codes (i32-vec-make 257 0) (canonical-starts (i32-vec-make 31 0) (huff-counts-str) 1 0) (huff-lens-str) 0))
 
-  ;; Packs (code<<5)|len in out[0..256] for len<=14 (else 1048576), raw codes in [257..513], raw bit lens in [514..770].
-  (def- fill-enc32 ((ls str) (codes i32-vec) (s i64) (out !i32-vec)) -> i32-vec
+  ;; Packs (code<<5)|len in out[0..256] for len<=14 (else 1048576), raw codes in [257..513], raw bit lens in [514..770],
+  ;; assigning each canonical code in the same pass.
+  (def- fill-enc32 ((out !i32-vec) (nxt !i32-vec) (ls str) (s i64)) -> i32-vec
     (if (fx> s 256) out
-      (let* ((l (fx- (byte ls s) 48)) (c (i32-vec-ref codes s))
-             (p (if (fx<= l 14) (fxor (fxshl c 5) l) 1048576))
-             ((o1 !i32-vec) (i32-vec-set out s p)) ((o2 !i32-vec) (i32-vec-set o1 (fx+ 257 s) c)))
-        (fill-enc32 ls codes (fx+ s 1) (i32-vec-set o2 (fx+ 514 s) l)))))
+      (let* ((l (fx- (byte ls s) 48)) (c (i32-vec-ref nxt l))
+             ((o1 !i32-vec) (i32-vec-set out s (if (fx<= l 14) (fxor (fxshl c 5) l) 1048576)))
+             ((o2 !i32-vec) (i32-vec-set o1 (fx+ 257 s) c)))
+        (fill-enc32 (i32-vec-set o2 (fx+ 514 s) l) (i32-vec-set nxt l (fx+ c 1)) ls (fx+ s 1)))))
 
   ;; Builds a 771-lane i32-vec encode table (3 KiB, zero BigInt checks, 1 load per ASCII byte, zero-call rare fallback).
-  (def huff-enc32-table-new () -> i32-vec (fill-enc32 (huff-lens-str) (huff-enc-table-new) 0 (i32-vec-make 771 0)))
+  (def huff-enc32-table-new () -> i32-vec
+    (fill-enc32 (i32-vec-make 771 0) (canonical-starts (i32-vec-make 31 0) (huff-counts-str) 1 0) (huff-lens-str) 0))
 
   ;; Copies the 771-lane single-byte encode table into lanes [0..770] of the fused 17,408-lane pair table.
   (def- copy-enc32-lo ((src i32-vec) (i i64) (dst !i32-vec)) -> !i32-vec
     (if (fx>= i 771) dst (copy-enc32-lo src (fx+ i 1) (i32-vec-set dst i (i32-vec-ref src i)))))
 
-  ;; Fills row b1 of the 128x128 ASCII 2-byte pair encode table at dst[1024 + ((b1<<7)|b0)] for l0+l1 <= 26.
-  (def- fill-pair-row ((src i32-vec) (c1 i64) (l1 i64) (row i64) (b0 i64) (dst !i32-vec)) -> !i32-vec
+  ;; Computes the pair row of second byte b1 at dst[row + b0] for l0+l1 <= 26 (first row of each code length only).
+  (def- fill-pair-row ((dst !i32-vec) (src i32-vec) (c1 i64) (l1 i64) (row i64) (b0 i64)) -> !i32-vec
     (if (fx>= b0 128) dst
       (let ((t0 (i32-vec-ref src b0)))
-        (fill-pair-row src c1 l1 row (fx+ b0 1)
-          (if (and (fx< t0 1048576) (fx<= (fx+ (fxand t0 31) l1) 26))
-            (i32-vec-set dst (fx+ row b0) (fxor (fxshl (fxor (fxshl (fxshr t0 5) l1) c1) 5) (fx+ (fxand t0 31) l1))) dst)))))
+        (fill-pair-row (if (and (fx< t0 1048576) (fx<= (fx+ (fxand t0 31) l1) 26))
+                         (i32-vec-set dst (fx+ row b0) (fxor (fxshl (fxor (fxshl (fxshr t0 5) l1) c1) 5) (fx+ (fxand t0 31) l1)))
+                         dst)
+                       src c1 l1 row (fx+ b0 1)))))
 
-  ;; Fills all 128 rows of the 128x128 ASCII 2-byte pair encode table (all <=14-bit pairs with l0+l1 <= 26 -> >= 0, else -1).
-  (def- fill-pair-rows ((src i32-vec) (b1 i64) (dst !i32-vec)) -> i32-vec
+  ;; Copies v[i-w..end-w) with bits outside m replaced by d into v[i..end) for w >= 32 (unit stride, vectorized 16-wide).
+  (def- copy-mask-block ((v !i32-vec) (i i64) (end i64) (w i64) (m i64) (d i64)) -> !i32-vec
+    (if (fx>= i end) v
+      (copy-mask-block (i32-vec-set v i (fxor (fxand (i32-vec-ref v (fx- i w)) m) d)) (fx+ i 1) end w m d)))
+
+  ;; Fills all 128 rows of the pair table. Rows whose second codes share a length differ only in the c1 bits, so every
+  ;; later row copies the first row of its length with the c1 field replaced, keeping invalid lanes negative. Lanes
+  ;; [772..786] hold the first row of each length while building (they are never read as encode entries).
+  (def- fill-pair-rows ((dst !i32-vec) (src i32-vec) (b1 i64)) -> i32-vec
     (if (fx>= b1 128) dst
-      (let ((t1 (i32-vec-ref src b1)))
-        (fill-pair-rows src (fx+ b1 1)
-          (if (fx< t1 1048576) (fill-pair-row src (fxshr t1 5) (fxand t1 31) (fx+ 1024 (fxshl b1 7)) 0 dst) dst)))))
+      (let ((t1 (i32-vec-ref src b1)) (row (fx+ 1024 (fxshl b1 7))))
+        (if (fx>= t1 1048576)
+          (fill-pair-rows dst src (fx+ b1 1))
+          (let* ((l1 (fxand t1 31)) (c1 (fxshr t1 5)) (b2 (i32-vec-ref dst (fx+ 772 l1))))
+            (fill-pair-rows
+              (if (fx< b2 0)
+                (fill-pair-row (i32-vec-set dst (fx+ 772 l1) b1) src c1 l1 row 0)
+                (copy-mask-block dst row (fx+ row 128) (fxshl (fx- b1 b2) 7)
+                                 (fxor (fxshl -1 (fx+ l1 5)) 31) (fxshl c1 5)))
+              src (fx+ b1 1)))))))
 
-  ;; Promotes a 771-lane encode table into a fused 17,408-lane table ([0..770] single-byte, [1024..17407] 128x128 ASCII pairs).
-  (def huff-enc32-pair-new ((base i32-vec)) -> i32-vec (fill-pair-rows base 0 (copy-enc32-lo base 0 (i32-vec-make 17408 -1))))
+  ;; Promotes a 771-lane encode table into a fused 17,408-lane table ([0..770] single-byte, [1024..17407] 128x128 ASCII
+  ;; pairs indexed (b1<<7)|b0, negative when a pair is not encodable in 26 bits).
+  (def huff-enc32-pair-new ((base i32-vec)) -> i32-vec (fill-pair-rows (copy-enc32-lo base 0 (i32-vec-make 17408 -1)) base 0))
 
   ;; Packs codes[s] << 5 | len[s] into a fresh (vec i64) for legacy callers of huff-codes.
   (def- pack-codes-vec ((ls str) (codes i32-vec) (s i64) (out (!vec i64))) -> (vec i64)
@@ -718,80 +734,62 @@
   ;; [4160+L] first canonical symbol index of length L, [4192..4448] canonical symbols.
   ;; ---------------------------------------------------------------------------
 
-  ;; Counts the codes of every bit length into lut[off + 32 + L].
-  (def- lut-count-lens ((ls str) (s i64) (off i64) (lut !i32-vec)) -> !i32-vec
+  ;; Stores canonical first code (4096+L), count (4128+L) and first symbol index (4160+L) for lengths 1..30, and that
+  ;; index as the placement cursor cur[L], then places the symbols.
+  (def- lut-first-codes ((lut !i32-vec) (cur !i32-vec) (cs str) (l i64) (code i64) (idx i64)) -> !i32-vec
+    (if (fx> l 30)
+      (lut-place-syms lut cur (huff-lens-str) 0)
+      (let* ((cnt (fx- (byte cs l) 48))
+             ((l1 !i32-vec) (i32-vec-set (i32-vec-set lut (fx+ 4096 l) code) (fx+ 4128 l) cnt)))
+        (lut-first-codes (i32-vec-set l1 (fx+ 4160 l) idx) (i32-vec-set cur l idx) cs
+                         (fx+ l 1) (fxshl (fx+ code cnt) 1) (fx+ idx cnt)))))
+
+  ;; Places every symbol at its canonical position lut[4192+pos] by counting sort on the cursors cur[L].
+  (def- lut-place-syms ((lut !i32-vec) (cur !i32-vec) (ls str) (s i64)) -> !i32-vec
     (if (fx> s 256)
       lut
-      (let ((k (fx+ (fx+ off 32) (fx- (byte ls s) 48))))
-        (lut-count-lens ls (fx+ s 1) off (i32-vec-set lut k (fx+ (i32-vec-ref lut k) 1))))))
+      (let* ((l (fx- (byte ls s) 48)) (pos (i32-vec-ref cur l)))
+        (lut-place-syms (i32-vec-set lut (fx+ 4192 pos) s) (i32-vec-set cur l (fx+ pos 1)) ls (fx+ s 1)))))
 
   ;; Writes v into lut[i..end).
   (def- fill32 ((lut !i32-vec) (i i64) (end i64) (v i64)) -> !i32-vec
     (if (fx>= i end) lut (fill32 (i32-vec-set lut i v) (fx+ i 1) end v)))
 
-  ;; Overwrites sub-ranges of a first-symbol range [base, base + 2^rem) using ONLY canonical symbols of length <= rem.
-  (def- fill-pairs32 ((ls str) (codes &i32-vec) (pos i64) (end-pos i64) (base i64) (rem i64) (e1 i64) (l1 i64) (symoff i64) (lut !i32-vec)) -> !i32-vec
-    (if (fx>= pos end-pos)
-      lut
-      (let* ((s2 (i32-vec-ref lut (fx+ symoff pos)))
-             (l2 (fx- (byte ls s2) 48))
-             (sh (fx- rem l2))
-             (b2 (fx+ base (fxshl (i32-vec-ref codes s2) sh)))
-             (e (fxor e1 (fxor (fx+ l1 l2) (fxshl s2 23)))))
-        (fill-pairs32 ls codes (fx+ pos 1) end-pos base rem e1 l1 symoff (fill32 lut b2 (fx+ b2 (fxshl 1 sh)) e)))))
+  ;; Writes the two-symbol lanes of one first-symbol block [pos..end) of 2^rem lanes: second symbols k = 0.. in canonical
+  ;; order own consecutive runs of 2^(rem-l2) lanes, and lanes past the last code of length <= rem hold one symbol (e1).
+  (def- fill-pair-block ((lut !i32-vec) (ls str) (k i64) (pos i64) (end i64) (rem i64) (l1 i64) (e1 i64)) -> !i32-vec
+    (let* ((s2 (i32-vec-ref lut (fx+ 4192 k))) (l2 (fx- (byte ls s2) 48)))
+      (if (fx> l2 rem)
+        (fill32 lut pos end (fxor -2147483648 (fxor l1 e1)))
+        (let ((p2 (fx+ pos (fxshl 1 (fx- rem l2)))))
+          (fill-pair-block (fill32 lut pos p2 (fxor e1 (fxor (fx+ l1 l2) (fxshl s2 23))))
+                           ls (fx+ k 1) p2 end rem l1 e1)))))
 
-  ;; Fills the bits-wide fast entries for every symbol whose code is at most bits long (12 or 13 or 14; l1,l2 <= 14 fit in 4-bit fields!).
-  (def- fill-fast32 ((ls str) (codes &i32-vec) (s1 i64) (bits i64) (off i64) (lut !i32-vec)) -> !i32-vec
-    (if (fx> s1 255)
-      lut
-      (let ((l1 (fx- (byte ls s1) 48)))
-        (if (fx> l1 bits)
-          (fill-fast32 ls codes (fx+ s1 1) bits off lut)
-          (let* ((rem (fx- bits l1))
-                 (base (fxshl (i32-vec-ref codes s1) rem))
-                 (e1-pos (fxor (fxshl l1 6) (fxshl s1 15)))
-                 (e1-neg (fxor -2147483648 (fxor l1 e1-pos)))
-                 ((l2 !i32-vec) (fill32 lut base (fx+ base (fxshl 1 rem)) e1-neg)))
-            (if (fx>= rem 5)
-              (let ((p0 (i32-vec-ref l2 (fx+ off 69)))
-                    (p1 (i32-vec-ref l2 (fx+ (fx+ off 65) rem))))
-                (fill-fast32 ls codes (fx+ s1 1) bits off
-                             (fill-pairs32 ls codes p0 p1 base rem e1-pos l1 (fx+ off 96) l2)))
-              (fill-fast32 ls codes (fx+ s1 1) bits off l2)))))))
+  ;; Fills lanes [pos..4096) strictly left to right for first symbols k.. in canonical order. Blocks of first symbols
+  ;; with the same length differ only in the sym1 bits (15..22), so all but the first copy the previous block with sym1
+  ;; replaced. The all-long tail keeps the "no code of <= 12 bits" marker.
+  (def- fill-fast32 ((lut !i32-vec) (ls str) (k i64) (pos i64)) -> i32-vec
+    (let* ((s1 (i32-vec-ref lut (fx+ 4192 k))) (l1 (fx- (byte ls s1) 48)))
+      (if (fx> l1 12)
+        (fill32 lut pos 4096 -2147483648)
+        (let* ((rem (fx- 12 l1)) (end (fx+ pos (fxshl 1 rem))) (e1 (fxor (fxshl l1 6) (fxshl s1 15)))
+               (k0 (i32-vec-ref lut (fx+ 4160 l1))))
+          (fill-fast32
+            (cond
+              ((or (not (fx> k k0)) (fx< rem 5)) (fill-pair-block lut ls 0 pos end rem l1 e1))
+              (t (copy-mask-block lut pos end (fx- end pos) -8355841 (fxshl s1 15))))
+            ls (fx+ k 1) end)))))
 
-  ;; Places every symbol at its canonical position and records its canonical code into codes[s].
-  (def- lut-place-syms ((ls str) (s i64) (bits i64) (off i64) (cur !i32-vec) (nxt !i32-vec) (codes !i32-vec) (lut !i32-vec)) -> !i32-vec
-    (if (fx> s 256)
-      (fill-fast32 ls codes 0 bits off lut)
-      (let* ((l (fx- (byte ls s) 48))
-             (pos (i32-vec-ref cur l))
-             (c (i32-vec-ref nxt l)))
-        (lut-place-syms ls (fx+ s 1) bits off (i32-vec-set cur l (fx+ pos 1)) (i32-vec-set nxt l (fx+ c 1))
-                        (i32-vec-set codes s c) (i32-vec-set lut (fx+ (fx+ off 96) pos) s)))))
-
-  ;; Stores canonical first code (off+L) and first symbol index (off+64+L) for lengths 1..30.
-  (def- lut-first-codes ((ls str) (l i64) (code i64) (idx i64) (bits i64) (off i64) (cur !i32-vec) (nxt !i32-vec) (lut !i32-vec)) -> !i32-vec
-    (if (fx> l 30)
-      (lut-place-syms ls 0 bits off cur nxt (i32-vec-make 257 0) lut)
-      (let* ((cnt (i32-vec-ref lut (fx+ (fx+ off 32) l)))
-             ((l1 !i32-vec) (i32-vec-set lut (fx+ off l) code)))
-        (lut-first-codes ls (fx+ l 1) (fxshl (fx+ code cnt) 1) (fx+ idx cnt) bits off
-                         (i32-vec-set cur l idx) (i32-vec-set nxt l code)
-                         (i32-vec-set l1 (fx+ (fx+ off 64) l) idx)))))
-
-  ;; Parameterized i32-vec Huffman LUT builder (bits in 12..14; total lanes = (1<<bits) + 353; cold non-inlined guard
-  ;; prevents inlining into hpack-decoder-new-limits / hpack-huffman-decode -> 0 LICM fallbacks and smaller RX/.code!).
-  (def- lut-build32 ((bits i64)) -> i32-vec
-    (if (fx< bits 0)
-      (lut-build32 12)
-      (let* ((off (fxshl 1 bits))
-             (ls (huff-lens-str))
-             ((l0 !i32-vec) (lut-count-lens ls 0 off (fill32 (i32-vec-make (fx+ off 353) 0) 0 off -2147483648))))
-        (lut-first-codes ls 1 0 0 bits off (i32-vec-make 31 0) (i32-vec-make 31 0) l0))))
+  ;; Builds the 12-bit decode table (cold non-inlined guard prevents inlining into hpack-decoder-new-limits /
+  ;; hpack-huffman-decode -> 0 LICM fallbacks and smaller RX/.code!).
+  (def- lut-build32 ((g i64)) -> i32-vec
+    (if (fx< g 0)
+      (lut-build32 0)
+      (fill-fast32 (lut-first-codes (i32-vec-make 4449 0) (i32-vec-make 31 0) (huff-counts-str) 1 0 0) (huff-lens-str) 0 0)))
 
   ;; Builds a 12-bit 4,449-lane i32-vec decode table (17.4 KiB / 17,796 B, fits inside 32 KiB L1d; decodes 5/6+5/6 & 5+7 pairs in 1 load!).
   (def huff-lut32-new () -> i32-vec
-    (lut-build32 12))
+    (lut-build32 0))
 
   ;; O(1) layout/compatibility guard for public 12-bit i32-vec wrappers: rejects wrong-length, legacy 8,545-lane, and
   ;; zeroed tables; callers must supply a genuine LUT built by huff-lut32-new (internal loops still enforce termination and bounds).
@@ -809,7 +807,7 @@
 
   ;; Builds a fresh 12-bit i64-vec decode table (4,449 slots) for legacy callers.
   (def huff-lut-new () -> i64-vec
-    (copy-lut32-to-64 (lut-build32 12) (i64-vec-make 4449 0) 0))
+    (copy-lut32-to-64 (lut-build32 0) (i64-vec-make 4449 0) 0))
 
   ;; ---------------------------------------------------------------------------
   ;; Compact i32-vec Decoder (left-aligned 12-bit L1d-hot LUT, zero-call NHR, zero bare u64)
@@ -835,6 +833,12 @@
               -1))
           (long-scan32 lut w (fx+ l 1))))))
 
+  ;; Shortest code length worth testing for a 30-bit window w >= 1073709056 (past all 13..15-bit codes): the canonical
+  ;; first codes of lengths 19, 23 and 26, left aligned to 30 bits, are above every shorter code.
+  (defmacro long-start (w)
+    `(let ((lw# ,w))
+       (cond ((fx< lw# 1073736704) 19) ((fx< lw# 1073741312) 23) (t 26))))
+
   ;; Zero-cost narrowing of a statically bounded u64 result to fixnum i64.
   (defmacro u64-fx (x m) `(let ((uf--x (u64->i64 (u64-and ,x ,m)))) (if (fixnump uf--x) uf--x 0)))
 
@@ -854,7 +858,7 @@
             (t (let ((r (fx- nb l1)))
                  (dec-tail32 lut (fxand acc (fx- (fxshl 1 r) 1)) r lim (strbuf-push-byte! sb (fxand (fxshr e 15) 255))))))))))
 
-  ;; Cold loader for short (<8 B) strings: reads rem (1..7) bytes from s[pos..pos+rem) left-aligned at bit 59 in fixnum i64.
+  ;; Cold loader for slices ending within the first 8 bytes of s: reads rem (1..7) bytes from s[pos..pos+rem) left-aligned at bit 59 in fixnum i64.
   (def- dec32-load-short ((s str) (pos i64) (rem i64)) -> i64
     (cond
       ((fx<= rem 0) 0)
@@ -869,12 +873,21 @@
       ((fx= rem 2) (fxshl (bytes-u16be-at s pos) 44))
       (t (fxshl (byte s pos) 52))))
 
+  ;; Loads the last 1..7 bytes s[pos..n) left-aligned at bit 59 with one 8-byte load that ends exactly at n (no branch on
+  ;; the byte count); slices ending within the first 8 bytes of s use dec32-load-short.
+  (defmacro dec32-load-tail (s pos n)
+    `(if (and (fx>= ,n 8) (fx<= ,n (len ,s)))
+       (u64-fx (u64-shr (u64-shl (u64-bswap (bytes-u64-at ,s (fx- ,n 8))) (fx- 64 (fxshl (fx- ,n ,pos) 3))) 4)
+               1152921504606846975)
+       (dec32-load-short ,s ,pos (fx- ,n ,pos))))
+
   ;; Cold non-inlined >12-bit long-code handler for dec32-tail (keeps dec32-tail tiny in L1i!).
   (def- dec32-tail-long ((lut i32-vec) (acc i64) (nb i64)) -> i64
     (cond
       ((fx< nb 0) (dec32-tail-long lut acc 0))
       ((fx< nb 12) -1)
-      (t (let* ((hit (long-scan32 lut (fxand (fxshr acc 30) 1073741823) 13))
+      (t (let* ((w (fxand (fxshr acc 30) 1073741823))
+                (hit (if (fx< w 1073709056) (long-scan32 lut w 13) (long-scan32 lut w (long-start w))))
                 (l (fxand hit 31)) (sym (fxshr hit 5)))
            (if (or (fx< hit 0) (fx> l nb) (fx= sym 256)) -1 (fxor sym (fxshl l 16)))))))
 
@@ -944,7 +957,8 @@
     (if (fx< pos 0)
       (dec32-long-at lut s 0 off)
       (let* ((wl (u64-shl (u64-bswap (bytes-u64-at s pos)) off))
-             (hit (long-scan32 lut (u64-fx (u64-shr wl 34) 1073741823) 13))
+             (w (u64-fx (u64-shr wl 34) 1073741823))
+             (hit (if (fx< w 1073709056) (long-scan32 lut w 13) (long-scan32 lut w (long-start w))))
              (l (fxand hit 31))
              (sym (fxshr hit 5)))
         (if (or (fx< hit 0) (fx= sym 256)) -1 (fxor sym (fxshl l 16))))))
@@ -999,7 +1013,7 @@
         (let ((nb (fx- (fxshl n 3) bit)))
           (if (fx<= nb 0)
             sb
-            (dec32-tail sb lut (fxshl (dec32-load-short s pos (fx- n pos)) (fxand bit 7)) nb))))))
+            (dec32-tail sb lut (fxshl (dec32-load-tail s pos n) (fxand bit 7)) nb))))))
 
   ;; Inline launcher for dec32-fast-core.
   (defmacro dec32-start! (want lut s i n)
@@ -1016,7 +1030,8 @@
               (if (and (fx< nb 30) (fx< i n))
                 (dec32-lim lut s (fxor (fxshl (fx+ i 1) 8) (fx+ nb 8)) (fxor (fxshl a0 8) (byte s i)) n-lim sb)
                 (let* ((w (if (fx>= nb 30) (fxshr a0 (fx- nb 30)) (fxshl a0 (fx- 30 nb))))
-                       (hit (long-scan32 lut w 13)) (l (fxand hit 31)))
+                       (hit (if (fx< w 1073709056) (long-scan32 lut w 13) (long-scan32 lut w (long-start w))))
+                       (l (fxand hit 31)))
                   (cond ((or (fx< hit 0) (fx> l nb)) (dec-end a0 nb lim sb))
                         ((fx= (fxshr hit 5) 256) (values "" 1))
                         ((fx>= (strbuf-len sb) lim) (values "" 4))
