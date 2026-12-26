@@ -1,0 +1,69 @@
+;;; bench/verify/crypto/probes/p256.aln -- Live faults in the P-256 field, scalar and square root code
+;;; Usage: (import probes.p256 :as p256), then add its probe tables to the harness probe tables.
+;;; Every claim is in P256ExtractedProof.lean.
+
+(module probes.p256
+  (import probes.core :only (Probe make-Probe))
+  (export probes-p256-field)
+
+  ;; Lean `let` prefix with no proof-module names: limbs below m and the radix-2^52 value.
+  (def- let-pfx () -> str
+    (cat "let lim := fun (m : Int) (x : Xalmv1) => (0 <= x.v0 /\\ x.v0 < m) /\\ (0 <= x.v1 /\\ x.v1 < m) /\\ "
+         "(0 <= x.v2 /\\ x.v2 < m) /\\ (0 <= x.v3 /\\ x.v3 < m) /\\ (0 <= x.v4 /\\ x.v4 < m); "
+         "let val := fun x : Xalmv1 => x.v0 + 2 ^ 52 * x.v1 + 2 ^ 104 * x.v2 + 2 ^ 156 * x.v3 + 2 ^ 208 * x.v4; "))
+  (def- let-p () -> str (cat (let-pfx) "let p := 2 ^ 256 - 2 ^ 224 + 2 ^ 192 + 2 ^ 96 - 1; "))
+
+  ;; Lean limbs of a value n < 2^52.
+  (def- small ((n str)) -> str (cat "(Xalmv1.mk " n " 0 0 0 0)"))
+
+  ;; Lean limbs that agree with p above the low limb: 4503599627370495 gives p and 4503599627370494 gives p - 1.
+  (def- near-p ((low str)) -> str (cat "(Xalmv1.mk " low " 17592186044415 0 68719476736 281474976645120)"))
+
+  ;; A wrapper that skips its final reduction. On each witness the loose result is exactly p, where the claim needs 0.
+  (def- probes-canonical () -> (list Probe)
+    (let ((zero (small "0")) (one (small "1")) (top (near-p "4503599627370494")))
+      (list
+        (make-Probe "p256-fe-add" "P256Extracted" "crypto_p256"
+          "(fe-add a0 a1 a2 a3 a4 b0 b1 b2 b3 b4)\n      (fe-canon c0 c1 c2 c3 c4))"
+          "(fe-add a0 a1 a2 a3 a4 b0 b1 b2 b3 b4)\n      (values c0 c1 c2 c3 c4))"
+          "field_add_canonical" ""
+          (cat (let-p) "let a := " top "; let b := " one "; lim (2 ^ 52) a -> lim (2 ^ 52) b -> val a < p -> val b < p -> "
+               "val (p256_fe_add_typed a.v0 a.v1 a.v2 a.v3 a.v4 b.v0 b.v1 b.v2 b.v3 b.v4) = (val a + val b) % p")
+          (cat "intro _ _ _ _ _ ha hb hav hbv; exact (field_add_canonical " top " " one " ha hb hav hbv).2"))
+        (make-Probe "p256-fe-sub" "P256Extracted" "crypto_p256"
+          "(fe-sub a0 a1 a2 a3 a4 b0 b1 b2 b3 b4)\n      (fe-canon c0 c1 c2 c3 c4))"
+          "(fe-sub a0 a1 a2 a3 a4 b0 b1 b2 b3 b4)\n      (values c0 c1 c2 c3 c4))"
+          "field_sub_canonical" ""
+          (cat (let-p) "let a := " one "; let b := " one "; lim (2 ^ 52) a -> lim (2 ^ 52) b -> val a < p -> val b < p -> "
+               "val (p256_fe_sub_typed a.v0 a.v1 a.v2 a.v3 a.v4 b.v0 b.v1 b.v2 b.v3 b.v4) = (val a - val b) % p")
+          (cat "intro _ _ _ _ _ ha hb hav hbv; exact (field_sub_canonical " one " " one " ha hb hav hbv).2"))
+        (make-Probe "p256-fe-neg" "P256Extracted" "crypto_p256"
+          "(fe-neg a0 a1 a2 a3 a4)\n      (fe-canon c0 c1 c2 c3 c4))"
+          "(fe-neg a0 a1 a2 a3 a4)\n      (values c0 c1 c2 c3 c4))"
+          "field_neg_canonical" ""
+          (cat (let-p) "let a := " zero "; lim (2 ^ 52) a -> val a < p -> "
+               "val (p256_fe_neg_typed a.v0 a.v1 a.v2 a.v3 a.v4) = (-val a) % p")
+          (cat "intro _ _ _ _ ha hav; exact (field_neg_canonical " zero " ha hav).2")))))
+
+  ;; Entering Montgomery form without the product by R^2 maps 1 to 1, not R mod p. Leaving it without the final
+  ;; reduction maps the loose zero p to p, not below p. A wrong constant in the first product is no use as a mutant:
+  ;; Lean times out comparing the two unfolded products, and the harness rightly refuses to count a timeout as a kill.
+  (def- probes-convert () -> (list Probe)
+    (let ((one (small "1")) (loose-zero (near-p "4503599627370495")))
+      (list
+        (make-Probe "fe-to-mont" "P256Extracted" "crypto_p256"
+          "((r2 (fe-r2))) (fe-mul a r2))" "((r2 (fe-r2))) (values a))"
+          "fe_to_mont_spec" ""
+          (cat (let-p) "let a := " one "; lim (2 ^ 52) a -> val a < 4 * p -> "
+               "val (fe_to_mont_typed a.v0 a.v1 a.v2 a.v3 a.v4) % p = (val a * (2 ^ 130) ^ 2) % p")
+          (cat "intro _ _ _ _ ha hav; exact (fe_to_mont_spec " one " ha hav).2.2.2"))
+        (make-Probe "fe-from-mont" "P256Extracted" "crypto_p256"
+          "((c (fe-mul a 1 0 0 0 0))) (fe-canon c))" "((c (fe-mul a 1 0 0 0 0))) (values c))"
+          "fe_from_mont_spec" ""
+          (cat (let-p) "let a := " loose-zero "; lim (2 ^ 52) a -> val a < 4 * p -> "
+               "val (fe_from_mont_typed a.v0 a.v1 a.v2 a.v3 a.v4) < p")
+          (cat "intro _ _ _ _ ha hav; exact (fe_from_mont_spec " loose-zero " ha hav).2.2.1")))))
+
+  ;; The field wrappers and the two Montgomery conversions.
+  (def probes-p256-field () -> (list Probe)
+    (append (probes-canonical) (probes-convert))))

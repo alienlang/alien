@@ -1,0 +1,80 @@
+;;; bench/verify/crypto/probes/tls.aln -- Live faults in the TLS 1.3 and QUIC cores
+;;; Usage: (import probes.tls :as tls), then add its probe tables to the harness probe tables.
+;;;
+;;; The constant roots of `TlsSansIoExtracted`: each mutant models a protocol failure, such as a second
+;;; HelloRetryRequest, a skipped handshake message, a reused packet number space or a lifted certificate cap.
+
+(module probes.tls
+  (import probes.core :only (Probe make-Probe))
+  (export probes-sansio)
+
+  ;; Build one probe on `TlsSansIoExtracted`: replace the body of a nullary constant and name the claim that must break.
+  (def- const-probe ((id str) (file str) (head str) (old str) (new str) (claim str) (clause str) (bind str)) -> Probe
+    (make-Probe id "TlsSansIoExtracted" file (cat "(" head " () -> i64 " old ")") (cat "(" head " () -> i64 " new ")")
+      claim "" clause bind))
+
+  ;; Derive `Not (a = b)` from two conjuncts of `claim` that give `a` and `b` different literal values.
+  (def- apart ((claim str) (pa str) (pb str)) -> str
+    (cat "exact fun h => absurd (" claim pa ".symm.trans (h.trans " claim pb ")) (by decide)"))
+
+  ;; HelloRetryRequest guard: each mutant lets the guard accept a stage that already used or passed its only retry.
+  (def- probes-hrr () -> (list Probe)
+    (let ((tls "acr_tls_sansio_core") (once "hrr_forbidden_after_hrr_sent") (post "hrr_forbidden_in_all_post_ch_stages")
+          (second-hrr "sansio_hrr_stage_ok_p_typed sansio_stage_hrr_sent_typed = false"))
+      (list
+        (const-probe "sansio-stage-ch-sent" tls "def SANSIO-STAGE-CH-SENT" "1" "7" once second-hrr (cat "exact " once))
+        (const-probe "sansio-stage-hrr-sent" tls "def SANSIO-STAGE-HRR-SENT" "7" "1" once second-hrr (cat "exact " once))
+        (const-probe "sansio-stage-sh-done" tls "def SANSIO-STAGE-SH-DONE" "2" "1" post
+          "sansio_hrr_stage_ok_p_typed sansio_stage_sh_done_typed = false" (cat "exact " post ".1"))
+        (const-probe "sansio-stage-ready" tls "def SANSIO-STAGE-READY" "6" "1" post
+          "sansio_hrr_stage_ok_p_typed sansio_stage_ready_typed = false" (cat "exact " post ".2.2.2.2.1")))))
+
+  ;; Handshake order: each mutant merges two stages, so dispatch accepts Finished before the messages it must follow.
+  (def- probes-stages () -> (list Probe)
+    (let ((tls "acr_tls_sansio_core") (st "eight_stages_distinct"))
+      (list
+        (const-probe "sansio-stage-ee-done" tls "def SANSIO-STAGE-EE-DONE" "3" "5" st
+          "Not (sansio_stage_ee_done_typed = sansio_stage_cv_done_typed)" (apart st ".2.2.1" ".2.2.2.2.1"))
+        (const-probe "sansio-stage-cert-done" tls "def SANSIO-STAGE-CERT-DONE" "4" "5" st
+          "Not (sansio_stage_cert_done_typed = sansio_stage_cv_done_typed)" (apart st ".2.2.2.1" ".2.2.2.2.1"))
+        (const-probe "sansio-stage-cv-done" tls "def SANSIO-STAGE-CV-DONE" "5" "2" st
+          "Not (sansio_stage_sh_done_typed = sansio_stage_cv_done_typed)" (apart st ".2.1" ".2.2.2.2.1"))
+        (const-probe "sansio-stage-cr-done" tls "def SANSIO-STAGE-CR-DONE" "8" "5" st
+          "Not (sansio_stage_cr_done_typed = sansio_stage_cv_done_typed)" (apart st ".2.2.2.2.2.2.2" ".2.2.2.2.1")))))
+
+  ;; Negotiation: wrong or merged cipher suite code points, AEAD suite ids and key exchange group.
+  (def- probes-negotiation () -> (list Probe)
+    (let ((tls "acr_tls_sansio_core") (apart-claim "supported_ciphers_distinct") (sid "cipher_suite_id_exact")
+          (suites-apart "Not (sansio_suite_gcm_typed = sansio_suite_chacha_typed)"))
+      (list
+        (const-probe "sansio-cs-aes128-gcm" tls "def SANSIO-CS-AES128-GCM" "4865" "4868" "supported_cipher_codepoints"
+          "sansio_cs_aes128_gcm_typed = 0x1301" "exact supported_cipher_codepoints.1")
+        (const-probe "sansio-cs-aes256-gcm" tls "def SANSIO-CS-AES256-GCM" "4866" "4865" apart-claim
+          "Not (sansio_cs_aes128_gcm_typed = sansio_cs_aes256_gcm_typed)" (cat "exact " apart-claim ".1"))
+        (const-probe "sansio-cs-chacha20" tls "def SANSIO-CS-CHACHA20" "4867" "4866" apart-claim
+          "Not (sansio_cs_aes256_gcm_typed = sansio_cs_chacha20_typed)" (cat "exact " apart-claim ".2.2"))
+        (const-probe "sansio-suite-gcm" tls "def SANSIO-SUITE-GCM" "1" "2" sid suites-apart (cat "exact " sid ".2.2.2"))
+        (const-probe "sansio-suite-chacha" tls "def SANSIO-SUITE-CHACHA" "2" "1" sid suites-apart (cat "exact " sid ".2.2.2"))
+        (const-probe "grp-x25519" tls "def- GRP-X25519" "29" "30" "kex_groups_rfc_exact"
+          "grp_x25519_typed = 0x001D" "exact kex_groups_rfc_exact.1"))))
+
+  ;; Resource caps and QUIC packet number spaces. The claim bounds the two certificate counts only against each other,
+  ;; so the classical mutant lowers its cap: a raised classical cap satisfies every claim.
+  (def- probes-caps-spaces () -> (list Probe)
+    (let ((tls "acr_tls_sansio_core") (quic "acr_quic_sansio_core") (caps "cert_chain_caps_sound")
+          (sp "quic_spaces_distinct_0_1_2") (count-order "max_pqc_certs_typed <= max_classical_certs_typed"))
+      (list
+        (const-probe "max-cert-chain-bytes" tls "def- MAX-CERT-CHAIN-BYTES" "12288" "12289" caps
+          "max_cert_chain_bytes_typed = 12288" (cat "exact " caps ".2.2"))
+        (const-probe "max-classical-certs" tls "def- MAX-CLASSICAL-CERTS" "4" "1" caps count-order (cat "exact " caps ".2.1"))
+        (const-probe "max-pqc-certs" tls "def- MAX-PQC-CERTS" "2" "5" caps count-order (cat "exact " caps ".2.1"))
+        (const-probe "qso-space-initial" quic "def QSO-SPACE-INITIAL" "0" "1" sp
+          "Not (qso_space_initial_typed = qso_space_handshake_typed)" (cat "exact " sp ".2.2.2.1"))
+        (const-probe "qso-space-handshake" quic "def QSO-SPACE-HANDSHAKE" "1" "2" sp
+          "Not (qso_space_handshake_typed = qso_space_1rtt_typed)" (cat "exact " sp ".2.2.2.2.2"))
+        (const-probe "qso-space-1rtt" quic "def QSO-SPACE-1RTT" "2" "0" sp
+          "Not (qso_space_initial_typed = qso_space_1rtt_typed)" (cat "exact " sp ".2.2.2.2.1")))))
+
+  ;; All constant-root probes, security decisions first.
+  (def probes-sansio () -> (list Probe)
+    (append (probes-hrr) (append (probes-stages) (append (probes-negotiation) (probes-caps-spaces))))))
