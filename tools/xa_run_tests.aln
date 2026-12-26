@@ -1770,6 +1770,7 @@
       (xrt-cmd-job "w13a-csp-targets" "" (xrt-aln-script repo "tests/multi_target/aarch64/w13a_csp_targets_test.aln" nil) env wd 300)
       (xrt-cmd-job "a64-neon-autovec" "" (xrt-aln-script repo "tests/multi_target/aarch64/a64_neon_autovec_test.aln" nil) env wd 300)
       (xrt-cmd-job "a64-neon-opt" "" (xrt-aln-script repo "tests/multi_target/aarch64/a64_neon_opt_test.aln" nil) env wd 300)
+      (xrt-cmd-job "a64-media-leaf-opt" "" (xrt-aln-script repo "tests/multi_target/aarch64/a64_media_leaf_opt_test.aln" nil) env wd 300)
       (xrt-cmd-job "a64-scalar-codegen" "" (xrt-aln-script repo "tests/multi_target/aarch64/a64_scalar_codegen_test.aln" nil) env wd 300)
       (xrt-cmd-job "a64-neon-runtime" "" (xrt-aln-script repo "tests/multi_target/aarch64/a64_neon_runtime_test.aln" nil) env wd 300)
       (xrt-cmd-job "a64-rt-core-hamt" "" (xrt-aln-script repo "tests/multi_target/aarch64/a64_rt_core_hamt_test.aln" nil) env wd 300)
