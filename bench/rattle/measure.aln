@@ -2,13 +2,15 @@
 ;;; bench/rattle/measure.aln
 ;;; Unified pinned-CPU benchmark & hardware-counter telemetry harness for Alien vs Rattle.
 ;;; Usage:
-;;;   measure.aln --pin CPU --warmup W --reps N [--parse-us KEY] [--bin PATH] -- CMD [ARGS...]
+;;;   measure.aln --pin CPU --warmup W --reps N [--parse-us KEY] [--bin PATH] [--require TEXT]... -- CMD [ARGS...]
 ;;; Prints a single JSON line with median_ms, iqr_ms, min_ms, q1_ms, q3_ms, max_ms,
 ;;; perf counters (instructions, cycles, ipc, branches, branch_misses, l1d_misses, cache_misses),
 ;;; peak_rss_kib, raw_bytes, stripped_bytes, text_bytes, and stdout_first_line.
 ;;; The runner fails closed and prints no JSON when any warmup, timed, perf stat or /usr/bin/time run exits non-zero.
-;;; A requested --parse-us key must appear in every timed run as KEY=<unsigned decimal microseconds>. A missing key
-;;; or a malformed value is an error, never a quiet fall back to wall time. An explicit --bin path must exist too.
+;;; A requested --parse-us key must appear in every timed run as KEY=<positive decimal microseconds>. A missing key,
+;;; a malformed value or zero is an error, never a quiet fall back to wall time. Every --require text must likewise
+;;; appear in the stdout of every run, so a single unverified pass or cache miss can't hide among the samples.
+;;; An explicit --bin path must exist too. Single-value flags may not repeat.
 
 (import sh :as sh)
 (import str :as s)
@@ -66,7 +68,7 @@
           ((fx= c 10) (cat acc "\\n"))
           ((fx= c 13) (cat acc "\\r"))
           ((fx= c 9)  (cat acc "\\t"))
-          ((fx< c 32) acc)
+          ((or (fx< c 32) (fx> c 126)) acc)
           (t (cat acc (sub s0 i (fx+ i 1)))))))))
 
 ;; Wrap string in JSON quotes with escaping.
@@ -206,38 +208,52 @@
         (sh/rm-rf tmp)
         (if (null sz) raw-sz sz)))))
 
-;; Return a child result only when it exited 0. Every run goes through here, so a benchmark that starts failing
-;; under perf stat or /usr/bin/time cannot slip through as a row with -1 telemetry.
-(def- checked-run ((what str) (r (vec any))) -> (vec any)
+;; Check each required stdout fragment, naming the run and fragment that failed.
+(def- require-stdout ((what str) (out str) (reqs (list str))) -> bool
+  (cond
+    ((null reqs) t)
+    ((fx< (string-find out (car reqs) 0) 0)
+     (error (cat what " stdout doesn't contain required '" (car reqs) "'")))
+    (t (require-stdout what out (cdr reqs)))))
+
+;; Return a child result only when it exited 0 and printed every required fragment. Every run goes through
+;; here, so a benchmark that starts failing under perf stat or /usr/bin/time cannot slip through as a row
+;; with -1 telemetry, and neither can a warm compile that quietly stopped hitting its cache.
+(def- checked-run ((what str) (r (vec any)) (reqs (list str))) -> (vec any)
   (if (fx= (at r 0) 0)
-    r
+    (progn (require-stdout what (at r 1) reqs) r)
     (error (cat what " failed rc=" (str (at r 0)) ": " (at r 2)))))
 
 ;; Run N warmups without recording.
-(def- run-warmups ((cmd (list str)) (w i64)) -> i64 (!io !exec)
+(def- run-warmups ((cmd (list str)) (w i64) (reqs (list str))) -> i64 (!io !exec)
   (if (fx<= w 0)
     0
     (progn
-      (checked-run "warmup" (sh/exec-cmd cmd ""))
-      (run-warmups cmd (fx- w 1)))))
+      (checked-run "warmup" (sh/exec-cmd cmd "") reqs)
+      (run-warmups cmd (fx- w 1) reqs))))
 
 ;; Run N timed iterations, returning (list samples-ms-list last-stdout). A --parse-us key that is missing or
 ;; unparseable stops the measurement, since wall time includes startup and cannot join in-process samples.
-(def- run-timed-loop ((cmd (list str)) (n i64) (parse-us str) (acc (list f64)) (last-out str)) -> (list any) (!io !exec)
+(def- run-timed-loop ((cmd (list str)) (n i64) (parse-us str) (reqs (list str)) (acc (list f64)) (last-out str)) -> (list any) (!io !exec)
   (if (fx<= n 0)
     (list acc last-out)
     (let* ((t0 (sys-time-ns))
-           (r (checked-run "timed run" (sh/exec-cmd cmd "")))
+           (r0 (sh/exec-cmd cmd ""))
+           ;; Stop the clock before checking stdout, so our own scanning never joins the sample.
            (t1 (sys-time-ns))
+           (r (checked-run "timed run" r0 reqs))
            (out (at r 1))
            (ms (if (fx> (len parse-us) 0)
                  (let ((u (parse-key-us out parse-us)))
-                   (if (f64< u 0.0)
-                     (error (cat "--parse-us " parse-us ": '" parse-us
-                                 "=<unsigned decimal microseconds>' is missing or unparseable in timed-run stdout"))
-                     (f64/ u 1000.0)))
+                   (cond
+                     ((f64< u 0.0)
+                      (error (cat "--parse-us " parse-us ": '" parse-us
+                                  "=<positive decimal microseconds>' is missing or unparseable in timed-run stdout")))
+                     ((not (f64> u 0.0))
+                      (error (cat "--parse-us " parse-us ": elapsed time must be positive, got 0")))
+                     (t (f64/ u 1000.0))))
                  (f64/ (f64 (fx- t1 t0)) 1000000.0))))
-      (run-timed-loop cmd (fx- n 1) parse-us (cons ms acc) out))))
+      (run-timed-loop cmd (fx- n 1) parse-us reqs (cons ms acc) out))))
 
 ;; Read a non-empty flag value, so --bin "" cannot quietly mean "size argv[0] instead".
 (def- cli-text ((flag str) (v str)) -> str
@@ -266,23 +282,33 @@
 (def- flag-value ((args (list str))) -> str
   (if (pairp (cdr args)) (car (cdr args)) (error (cat "missing value for " (car args)))))
 
+;; True when x is one of the flags already seen.
+(def- seen? ((x str) (xs (list str))) -> bool
+  (cond ((null xs) nil) ((equal x (car xs)) t) (t (seen? x (cdr xs)))))
+
 ;; Parse CLI arguments. Anything that is not a known flag before -- is an error, including a bare positional.
-(def- parse-cli ((args (list str)) (pin str) (w i64) (reps i64) (parse-us str) (bin str)) -> (list any)
+;; Only --require may repeat, because a repeated --reps or --pin would silently change the measurement.
+(def- parse-cli ((args (list str)) (pin str) (w i64) (reps i64) (parse-us str) (bin str) (reqs (list str)) (seen (list str))) -> (list any)
   (cond
     ((null args) (error "missing -- CMD"))
+    ((and (not (equal (car args) "--require")) (seen? (car args) seen))
+     (error (cat "repeated flag " (car args))))
     ((equal (car args) "--")
-     (if (null (cdr args)) (error "missing CMD after --") (list pin w reps parse-us bin (cdr args))))
+     (if (null (cdr args)) (error "missing CMD after --") (list pin w reps parse-us bin reqs (cdr args))))
     ((equal (car args) "--pin")
-     (parse-cli (cdr (cdr args)) (cli-text "--pin" (flag-value args)) w reps parse-us bin))
+     (parse-cli (cdr (cdr args)) (cli-text "--pin" (flag-value args)) w reps parse-us bin reqs (cons "--pin" seen)))
     ((equal (car args) "--warmup")
-     (parse-cli (cdr (cdr args)) pin (cli-uint "--warmup" (flag-value args) 0) reps parse-us bin))
+     (parse-cli (cdr (cdr args)) pin (cli-uint "--warmup" (flag-value args) 0) reps parse-us bin reqs (cons "--warmup" seen)))
     ((equal (car args) "--reps")
-     (parse-cli (cdr (cdr args)) pin w (cli-uint "--reps" (flag-value args) 1) parse-us bin))
+     (parse-cli (cdr (cdr args)) pin w (cli-uint "--reps" (flag-value args) 1) parse-us bin reqs (cons "--reps" seen)))
     ((equal (car args) "--parse-us")
-     (parse-cli (cdr (cdr args)) pin w reps (cli-key (flag-value args)) bin))
+     (parse-cli (cdr (cdr args)) pin w reps (cli-key (flag-value args)) bin reqs (cons "--parse-us" seen)))
     ((equal (car args) "--bin")
-     (parse-cli (cdr (cdr args)) pin w reps parse-us (cli-text "--bin" (flag-value args))))
-    (t (error (cat "unknown arg: " (car args) " (expected --pin, --warmup, --reps, --parse-us, --bin or -- CMD)")))))
+     (parse-cli (cdr (cdr args)) pin w reps parse-us (cli-text "--bin" (flag-value args)) reqs (cons "--bin" seen)))
+    ((equal (car args) "--require")
+     (parse-cli (cdr (cdr args)) pin w reps parse-us bin
+       (append reqs (list (cli-text "--require" (flag-value args)))) seen))
+    (t (error (cat "unknown arg: " (car args) " (expected --pin, --warmup, --reps, --parse-us, --bin, --require or -- CMD)")))))
 
 ;; Return a binary's size in bytes. A command found on PATH may not be sizeable as written, so that case keeps
 ;; the -1 telemetry, but an explicit --bin has to name a regular file: a missing path is a typo, and a
@@ -298,19 +324,20 @@
 
 ;; Entry point for pinned measurement + perf stat + RSS + binary size telemetry.
 (def xa-cli-main () -> i64 (!io !fs !exec)
-  (let* ((p (parse-cli (cdr (sys-argv)) "" 2 7 "" ""))
+  (let* ((p (parse-cli (cdr (sys-argv)) "" 2 7 "" "" nil nil))
          (pin (nth 0 p))
          (warmup (nth 1 p))
          (reps (nth 2 p))
          (parse-us (nth 3 p))
          (bin-opt (nth 4 p))
-         (cmd (nth 5 p))
+         (reqs (nth 5 p))
+         (cmd (nth 6 p))
          (bin (if (fx> (len bin-opt) 0) bin-opt (car cmd)))
          (pinned (if (fx> (len pin) 0) (cons "taskset" (cons "-c" (cons pin cmd))) cmd))
          ;; Check --bin before any run, so a typo costs nothing, and again when sizing below.
          (_bin-ok (bin-size bin (fx> (len bin-opt) 0))))
-    (run-warmups pinned warmup)
-    (let* ((res (run-timed-loop pinned reps parse-us nil ""))
+    (run-warmups pinned warmup reqs)
+    (let* ((res (run-timed-loop pinned reps parse-us reqs nil ""))
            (samples (sort-f64 (nth 0 res)))
            (last-out (nth 1 res))
            (n (len samples))
@@ -325,7 +352,7 @@
                                     "--")
                               cmd))
            (perf-cmd (if (fx> (len pin) 0) (cons "taskset" (cons "-c" (cons pin perf-base))) perf-base))
-           (pr (checked-run "perf stat run" (sh/exec-cmd perf-cmd "")))
+           (pr (checked-run "perf stat run" (sh/exec-cmd perf-cmd "") reqs))
            (perr (at pr 2))
            (insns (perf-find-event perr "instructions"))
            (cycs (perf-find-event perr "cycles"))
@@ -336,7 +363,7 @@
            (ipc (if (and (fx> insns 0) (fx> cycs 0)) (f64/ (f64 insns) (f64 cycs)) 0.0))
            (time-base (append (list "/usr/bin/time" "-v") cmd))
            (time-cmd (if (fx> (len pin) 0) (cons "taskset" (cons "-c" (cons pin time-base))) time-base))
-           (tr (checked-run "/usr/bin/time run" (sh/exec-cmd time-cmd "")))
+           (tr (checked-run "/usr/bin/time run" (sh/exec-cmd time-cmd "") reqs))
            (rss (parse-rss-kib (at tr 2)))
            (raw-sz (bin-size bin (fx> (len bin-opt) 0)))
            (str-sz (measure-stripped bin raw-sz))

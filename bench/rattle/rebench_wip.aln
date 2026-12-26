@@ -1,20 +1,31 @@
 #!/usr/bin/env alien-run
-;;; bench/rattle/rebench_wip.aln -- Remeasure the 14 Active WIP Alien arms in alien-vs-rattle/1 shape.
+;;; bench/rattle/rebench_wip.aln -- Remeasure the Active WIP Alien rows in alien-vs-rattle/1 shape.
 ;;;
 ;;; The output is a partial, Alien-only document. This tool never writes results.json and doesn't
 ;;; invent a status or ratio, because a fresh Alien number only means something once somebody reruns
 ;;; the other arms on one host and interleaves them. Timed arms carry nested time_ms/perf/binary,
-;;; while compile_time arms stay flat. It imports nothing, so --strict-types covers the whole file.
+;;; while compile_time arms stay flat, exactly as gen_charts.aln reads them. It imports nothing, so
+;;; --strict-types covers the whole file.
 ;;;
-;;; Usage: rebench_wip --dry-run [--only ROW-OR-GROUP] [--pin CPU] [--pin8 CPUS]
-;;;        rebench_wip --out PARTIAL.json --host-tag LABEL [--only micros] [--reps N] [--warmup N]
-;;;                    [--pin CPU] [--pin8 CPUS] [--root DIR] [--work-dir DIR] [--keep-work]
-;;;                    [--stdlib-cache-dir DIR] [--zlib-driver PATH --corpus-dir DIR]
+;;; Usage: rebench_wip --dry-run [--only ROWS] [--pin CPU] [--pin8 CPUS]
+;;;        rebench_wip --out PARTIAL.json --host-tag LABEL [--only micros,compile] [--reps N]
+;;;                    [--warmup N] [--pin CPU] [--pin8 CPUS] [--root DIR] [--work-dir DIR]
+;;;                    [--keep-work] [--stdlib-cache-dir DIR] [--zlib-driver PATH --corpus-dir DIR]
 ;;;
-;;; Groups are all (the default), micros, compile and zlib. Rows are micros.hashmap_u64,
-;;; micros.vec_f64_scalar, micros.vec_f64_simd, compile_json_xlang, compile_awfy_all14 and the nine
-;;; zlib row names in results.json. --pin covers one-thread arms, while eight-thread arms use --pin8
-;;; and stay unpinned without it, since pinning eight threads to one core gives a worthless number.
+;;; --only takes one row or group, or a comma-separated list of them, so a rerun can cover exactly
+;;; the rows that changed in one document. Groups are all (the default), micros, compile and zlib.
+;;; Rows are micros.hashmap_u64, micros.vec_f64_scalar, micros.vec_f64_simd, compile_json_xlang,
+;;; compile_awfy_all14 and the nine zlib row names in results.json. --pin covers one-thread arms,
+;;; while eight-thread arms use --pin8 and stay unpinned without it, since pinning eight threads
+;;; to one core gives a worthless number.
+;;;
+;;; Compile rows carry both thread budgets, because Rattle does too. compile_json_xlang measures a
+;;; warm one-thread --stdlib-cache compile plus cold --no-macro-cache compiles at one and eight
+;;; threads, with every compiler cache off for the cold arms. The stdlib cache gets primed in a
+;;; fresh directory, and measure.aln requires a full unit and prelude hit in the stdout of every
+;;; warm run, not just a probe before timing starts. compile_awfy_all14 compiles the 14 programs
+;;; through alien --batch at --jobs 1 and --jobs 8. Both rows record the SHA-256 of every binary
+;;; they verified, and the one- and eight-thread outputs have to agree byte for byte.
 ;;;
 ;;; --host-tag is required live and lands next to the CPU model from /proc/cpuinfo. Tag a Genoa run
 ;;; only when it really happened there, so a container number can't pass as a Genoa 9654 number.
@@ -22,16 +33,17 @@
 ;;; LEVEL RAW_BYTES CORPUS/<row>.in, and the driver times only the codec call, verifies the round
 ;;; trip, then prints "checksum=<raw sha256> verify=OK out_bytes=<n>" and "elapsed_us=<n>".
 ;;;
-;;; A live run preflights that output and captures git and binary provenance before it creates the work
-;;; directory, so a bad --out or checkout can't discard a full benchmark run. Meta records both the CLI and
-;;; compiler SHA-256 values, because hashing build/alien alone wouldn't reveal a stale compiler binary.
+;;; A live run preflights its output, pins, sources, driver, corpus, fresh cache and toolchain
+;;; before it creates the work directory, so a bad --out or checkout can't discard a full benchmark
+;;; run. Meta records the CLI, compiler and linker SHA-256 values, because the stdlib cache is keyed
+;;; by all three and hashing build/alien alone wouldn't reveal a stale compiler or a missing linker.
 
 ;; Everything one run needs, resolved and validated once before any command runs.
 (struct Cfg (out str) (pin str) (pin8 str) (reps i64) (warmup i64) (only str) (dry bool) (host str)
   (root str) (work str) (driver str) (corpus str) (cache str) (keep bool))
 
 ;; Git and compiler provenance pinned before measuring, so the written document describes the tested tree.
-(struct Prov (commit str) (dirty bool) (cli str) (compiler str))
+(struct Prov (commit str) (dirty bool) (cli str) (compiler str) (linker str))
 
 ;; One validated measure.aln result. Times and IPC are thousandths, which is how measure.aln prints them, so
 ;; converting a row can't round a number a second time.
@@ -109,15 +121,25 @@
                (and (fx>= (at v i) 97) (fx<= (at v i) 122)) (fx>= (string-find extra (sub v i (fx+ i 1)) 0) 0))
            (plain? v (fx+ i 1) extra))))
 
-;; True when a CPU set holds only digits, commas and hyphens.
-(def- cpu-set? ((v str) (i i64)) -> bool (or (fx>= i (len v))
-      (and (fx>= (string-find "0123456789,-" (sub v i (fx+ i 1)) 0) 0) (cpu-set? v (fx+ i 1)))))
+;; The low end of a CPU or CPU range, or -1 when it isn't one.
+(def- cpu-lo ((v str)) -> i64 (let ((p (string-find v "-" 0))) (uint (if (fx< p 0) v (sub v 0 p)))))
 
-;; A CPU set. This catches a mangled argument early, and taskset still has the last word.
+;; The high end of a CPU or CPU range, or -1 when it isn't one.
+(def- cpu-hi ((v str)) -> i64 (let ((p (string-find v "-" 0)))
+    (if (fx< p 0) (uint v) (uint (sub v (fx+ p 1) (len v))))))
+
+;; True when one CPU set item is a CPU or an ascending range. A digit check alone lets "1-" through.
+(def- cpu-item? ((v str)) -> bool
+  (and (fx>= (cpu-lo v) 0) (fx>= (cpu-hi v) (cpu-lo v)) (fx< (string-find v "-" (fx+ (string-find v "-" 0) 1)) 0)))
+
+;; True when every item of a CPU set is well formed.
+(def- cpu-items? ((items (list str))) -> bool
+  (and (pairp items) (cpu-item? (car items)) (or (null (cdr items)) (cpu-items? (cdr items)))))
+
+;; A CPU set. This catches a mangled argument early, and the preflight checks it against the host.
 (def- pin-value ((flag str) (v str)) -> str
-  (if (and (fx> (len v) 0) (cpu-set? v 0) (fx>= (at v 0) 48) (fx<= (at v 0) 57)) v
+  (if (and (fx> (len v) 0) (cpu-items? (split-commas v))) v
     (error (cat flag ": expected a CPU or CPU list such as 114 or 114,41, got '" v "'"))))
-
 ;; Strip trailing slashes so joined paths stay readable in a dry run.
 (def- no-slash ((p str)) -> str (if (and (fx> (len p) 1) (fx= (at p (fx- (len p) 1)) 47))
     (no-slash (sub p 0 (fx- (len p) 1))) p))
@@ -141,52 +163,121 @@
                       "compile_awfy_all14" "compiler_and_startup.compile_time.awfy_all14")) (and (pairp rows)
            (or (in? only (zlib-ids (car (car rows)))) (only-ok? only (cdr rows))))))
 
+;; The comma-separated rows and groups in --only, in the order the operator wrote them.
+(def- split-commas ((v str)) -> (list str) (let ((p (string-find v "," 0)))
+    (if (fx< p 0) (list v) (cons (sub v 0 p) (split-commas (sub v (fx+ p 1) (len v)))))))
+
+;; True when every --only item is non-empty and names a known row or group.
+(def- only-items-ok? ((items (list str)) (rows (list (list str)))) -> bool
+  (or (null items) (and (fx> (len (car items)) 0) (only-ok? (car items) rows)
+                        (only-items-ok? (cdr items) rows))))
+
 ;; The spellings --only accepts for one zlib row.
 (def- zlib-ids ((name str)) -> (list str) (list name (cat "zlib." name) (cat "rattle_examples.zlib." name)))
 
-;; True when --only asks for zlib specifically, which makes a driver and a corpus mandatory.
-(def- zlib-asked? ((only str)) -> bool
+;; True when one --only item asks for zlib specifically, which makes a driver and a corpus mandatory.
+(def- zlib-asked-item? ((only str)) -> bool
   (or (equal only "zlib") (starts? only "zlib.") (starts? only "rattle_examples.zlib.")
       (starts? only "text_4m_") (starts? only "json_4m_")))
 
+;; True when any item in --only asks for zlib specifically.
+(def- zlib-asked? ((items (list str))) -> bool
+  (and (pairp items) (or (zlib-asked-item? (car items)) (zlib-asked? (cdr items)))))
+
+;; The non-empty components of a path. Repeated slashes vanish here, while "." and ".." stay for
+;; the resolver, because only it knows what a symlink did to the components before them.
+(def- path-parts ((p str)) -> (list str)
+  (let ((q (string-find p "/" 0)))
+    (cond ((fx< q 0) (if (equal p "") nil (list p)))
+          ((fx= q 0) (path-parts (sub p 1 (len p))))
+          (t (cons (sub p 0 q) (path-parts (sub p (fx+ q 1) (len p))))))))
+
+;; A path from resolved components in reverse order.
+(def- parts-path ((rev (list str))) -> str
+  (if (null rev) "/" (cat "/" (string-join (reverse rev) "/"))))
+
+;; lstat without a raw error, so a missing or unreadable component reads as absent.
+(def- try-lstat ((p str)) -> (? (list i64)) (!fs-ro !try)
+  (let ((r (xa-try (lambda () -> (? (list i64)) (sys-lstat p)))))
+    (if (eq (at r 0) 'ok) (at r 1) nil)))
+
+;; Resolve components against the filesystem, one at a time. A symlink expands in place, which is
+;; what makes a later ".." land where the kernel would put it rather than where the spelling
+;; suggests. A link whose target doesn't exist fails here, because resolving it quietly would let
+;; a dangling cache or work directory pass as fresh.
+(def- resolve-parts ((rev (list str)) (rest (list str)) (links i64)) -> str (!fs-ro !try)
+  (cond
+    ((null rest) (parts-path rev))
+    ((equal (car rest) ".") (resolve-parts rev (cdr rest) links))
+    ((equal (car rest) "..") (resolve-parts (if (null rev) nil (cdr rev)) (cdr rest) links))
+    (t (let* ((here (parts-path (cons (car rest) rev)))
+              (st (try-lstat here)))
+         (if (and (pairp st) (fx= (fxand (nth 2 st) 61440) 40960))
+           (let ((target (sys-readlink here)))
+             (cond
+               ((or (null target) (equal target "") (null (sys-stat here)))
+                (error (cat "dangling or looping symlink in path: " here)))
+               ((fx>= links 40) (error (cat "too many symlinks in path: " here)))
+               ((starts? target "/")
+                (resolve-parts nil (append (path-parts target) (cdr rest)) (fx+ links 1)))
+               (t (resolve-parts rev (append (path-parts target) (cdr rest)) (fx+ links 1)))))
+           (resolve-parts (cons (car rest) rev) (cdr rest) links))))))
+
+;; The canonical absolute version of a path, with ".", "..", repeated slashes and every symlink in
+;; the existing part resolved. The compiler treats a relative cache directory as no macro cache at
+;; all, and an uncanonicalized work directory could alias the output past the checks below.
+(def- absolute ((p str)) -> str (!fs-ro !try)
+  (if (equal p "")
+    ""
+    (resolve-parts nil (path-parts (if (starts? p "/") p (cat (sys-getcwd) "/" p))) 0)))
 ;; Resolve and validate the run. Nothing has run yet, so a complaint here costs no measurement time.
-(def- load-cfg ((args (list str))) -> Cfg (!io !fs-ro)
+(def- load-cfg ((args (list str))) -> Cfg (!io !fs-ro !try)
   (let* ((m (parse-flags args (map))) (dry (has m "--dry-run")) (only (get-or m "--only" "all"))
-         (out (get-or m "--out" "")) (host (get-or m "--host-tag" ""))
-         (driver (get-or m "--zlib-driver" "")) (corpus (get-or m "--corpus-dir" ""))
-         (root (no-slash (get-or m "--root" "."))) (work (no-slash (get-or m "--work-dir"
-                                 (cat "/tmp/alien-rattle-rebench-" (str (sys-time-ns))))))) (cond
-      ((not (only-ok? only (zlib-rows))) (error (cat "--only: unknown row or group '" only "'")))
-      ((and (fx> (len out) 0) (fx= (at out (fx- (len out) 1)) 47))
-       (error (cat "--out has to name a file, not a path ending in /: " out))) ((equal (base-name out) "results.json")
+         (out-raw (get-or m "--out" "")) (out (absolute out-raw)) (host (get-or m "--host-tag" ""))
+         (driver (absolute (get-or m "--zlib-driver" ""))) (corpus (absolute (get-or m "--corpus-dir" "")))
+         (root (absolute (no-slash (get-or m "--root" "."))))
+         (work (absolute (no-slash (get-or m "--work-dir"
+                                     (cat "/tmp/alien-rattle-rebench-" (str (sys-time-ns)))))))) (cond
+      ((not (only-items-ok? (split-commas only) (zlib-rows)))
+       (error (cat "--only: unknown row or group in '" only "'")))
+      ((and (fx> (len out-raw) 0) (fx= (at out-raw (fx- (len out-raw) 1)) 47))
+       (error (cat "--out has to name a file, not a path ending in /: " out-raw))) ((equal (base-name out) "results.json")
        (error "--out: this tool writes a partial document and refuses any results.json"))
       ((and (fx> (len out) 0) (dir? out))
        (error (cat "--out has to name a file, not an existing directory: " out)))
       ((and (not dry) (equal out "")) (error "--out is required for a live run"))
-      ((and (not dry) (not (dir-writable? (parent-dir out))))
-       (error (cat "--out: parent directory doesn't exist or isn't writable: " (parent-dir out))))
-      ((equal (no-slash out) work) (error "--out can't be --work-dir itself"))
+      ((equal out work) (error "--out can't be --work-dir itself"))
       ((and (fx> (len out) 0) (starts? out (cat work "/")))
        (error "--out can't live inside --work-dir, because the work directory gets cleaned up"))
+      ((and (not dry) (not (dir-writable? (parent-dir out))))
+       (error (cat "--out: parent directory doesn't exist or isn't writable: " (parent-dir out))))
       ((and (not dry) (equal host ""))
        (error "--host-tag is required for a live run, so the numbers carry their host"))
       ((and (fx> (len host) 0) (not (plain? host 0 "._-")))
        (error "--host-tag: use a plain label such as faas-dryrun, not a host name or a sentence"))
-      ((in? work (list "/" "." ".." "/tmp" root))
+      ((in? work (list "/" "/tmp" root))
        (error (cat "--work-dir has to be a fresh directory of its own, not " work)))
       ((not (equal (equal driver "") (equal corpus "")))
-       (error "--zlib-driver and --corpus-dir come as a pair")) ((and (zlib-asked? only) (equal driver ""))
+       (error "--zlib-driver and --corpus-dir come as a pair")) ((and (zlib-asked? (split-commas only)) (equal driver ""))
        (error "zlib rows need --zlib-driver and --corpus-dir; neither is checked in"))
       (t (make-cfg out (if (has m "--pin") (pin-value "--pin" (get m "--pin")) "")
                    (if (has m "--pin8") (pin-value "--pin8" (get m "--pin8")) "")
                    (uint-in "--reps" (get-or m "--reps" "7") 1 999)
                    (uint-in "--warmup" (get-or m "--warmup" "2") 0 999)
                    only dry host root work driver (no-slash corpus)
-                   (no-slash (get-or m "--stdlib-cache-dir" (cat work "/stdlib-cache"))) (has m "--keep-work"))))))
+                   (absolute (no-slash (get-or m "--stdlib-cache-dir" (cat work "/stdlib-cache")))) (has m "--keep-work"))))))
 
-;; True when this run covers a row, given its group and the spellings --only accepts for it.
+;; True when one --only item covers a row, given its group and accepted spellings.
+(def- want-item? ((item str) (group str) (ids (list str))) -> bool
+  (or (equal item "all") (equal item group) (in? item ids)))
+
+;; True when this run covers a row, because at least one --only item asks for it.
 (def- want? ((cfg Cfg) (group str) (ids (list str))) -> bool
-  (or (equal (cfg-only cfg) "all") (equal (cfg-only cfg) group) (in? (cfg-only cfg) ids)))
+  (want-items? (split-commas (cfg-only cfg)) group ids))
+
+;; True when any --only item covers a row.
+(def- want-items? ((items (list str)) (group str) (ids (list str))) -> bool
+  (and (pairp items) (or (want-item? (car items) group ids) (want-items? (cdr items) group ids))))
 
 ;; A path under the checkout, so --root stays the only place that knows where the checkout is.
 (def- in-root ((cfg Cfg) (rel str)) -> str (cat (cfg-root cfg) "/" rel))
@@ -211,8 +302,9 @@
         (nth 1 r) (error (cat label " failed with exit " (str (nth 0 r)) ": " (command-text cmd) "\n"
                     (nth 2 r) (nth 1 r)))))))
 
-;; True when a path exists, and when it's a regular file or an executable one.
-(def- exists? ((p str)) -> bool !fs-ro (not (null (sys-stat p))))
+;; True when a path exists as a directory entry, dangling symlink included, because a fresh work
+;; or cache directory mustn't be a link somebody planted there first.
+(def- exists? ((p str)) -> bool (!fs-ro !try) (not (null (try-lstat p))))
 
 ;; True when a path is a regular file.
 (def- file? ((p str)) -> bool !fs-ro (let ((s1 (sys-stat p))) (and (pairp s1) (not (nth 3 s1)))))
@@ -276,23 +368,27 @@
 (def- milli-field ((label str) (txt str) (key str)) -> i64 (let* ((v (token label txt key)) (n (milli v)))
     (if (fx< n 0) (error (cat label ": " key " isn't a decimal with three places: " v)) n)))
 
+;; The --require flags for one arm, which measure.aln checks against the stdout of every single run.
+(def- require-flags ((reqs (list str))) -> (list str)
+  (if (null reqs) nil (append (list "--require" (car reqs)) (require-flags (cdr reqs)))))
+
 ;; Build the measure.aln command for one arm. Pinning goes to measure.aln, which applies it to the warmups, the
-;; timed runs, perf stat and /usr/bin/time alike.
-(def- measure-command ((cfg Cfg) (pin str) (parse-us bool) (bin str) (cmd (list str))) -> (list str)
+;; timed runs, perf stat and /usr/bin/time alike, and so do the required stdout fragments.
+(def- measure-command ((cfg Cfg) (pin str) (parse-us bool) (bin str) (reqs (list str)) (cmd (list str))) -> (list str)
   (append (list (cat (cfg-work cfg) "/measure")) (append (if (equal pin "") nil (list "--pin" pin))
                   (append (list "--warmup" (str (cfg-warmup cfg)) "--reps" (str (cfg-reps cfg)))
                           (append (if parse-us (list "--parse-us" "elapsed_us") nil)
-                                  (append (list "--bin" bin "--") cmd))))))
+                                  (append (require-flags reqs) (append (list "--bin" bin "--") cmd)))))))
 
 ;; Run measure.aln over one arm and validate its flat result before anybody converts it.
-(def- measure ((cfg Cfg) (label str) (pin str) (parse-us bool) (bin str) (cmd (list str))
+(def- measure ((cfg Cfg) (label str) (pin str) (parse-us bool) (bin str) (reqs (list str)) (cmd (list str))
                (dry-line str)) -> Res (!io !exec)
   (let* ((dry (cat "{\"median_ms\":2.500,\"iqr_ms\":0.500,\"min_ms\":2.000,\"q1_ms\":2.250,"
                    "\"q3_ms\":2.750,\"max_ms\":3.000,\"reps\":" (str (cfg-reps cfg))
                    ",\"instructions\":-1,\"cycles\":-1,\"ipc\":0.000,\"branches\":-1,"
                    "\"branch_misses\":-1,\"l1d_misses\":-1,\"cache_misses\":-1,\"peak_rss_kib\":1024,"
                    "\"raw_bytes\":1024,\"stripped_bytes\":1024,\"text_bytes\":512," "\"stdout\":\"" dry-line "\"}"))
-         (txt (trim (step cfg label (measure-command cfg pin parse-us bin cmd) dry)))
+         (txt (trim (step cfg label (measure-command cfg pin parse-us bin reqs cmd) dry)))
          (r (make-res (milli-field label txt "min_ms") (milli-field label txt "q1_ms")
                       (milli-field label txt "median_ms") (milli-field label txt "q3_ms")
                       (milli-field label txt "iqr_ms") (milli-field label txt "max_ms")
@@ -325,6 +421,17 @@
 (def- require-verified ((label str) (txt str) (checksum bool)) -> str (if (and (equal (field txt "verify") "OK")
            (or (not checksum) (fx> (len (field txt "checksum")) 0))) txt
     (error (cat label ": missing " (if checksum "checksum=... verify=OK" "verify=OK") " in: " txt))))
+
+;; True when every byte of a digest is a lowercase hex digit.
+(def- hex? ((v str) (i i64)) -> bool
+  (or (fx>= i (len v)) (and (fx>= (string-find "0123456789abcdef" (sub v i (fx+ i 1)) 0) 0) (hex? v (fx+ i 1)))))
+
+;; The SHA-256 of one verified binary, as its own printed step. A digest that isn't 64 hex digits stops
+;; the run, because provenance a reader can't check is worse than none.
+(def- sha256-step ((cfg Cfg) (label str) (path str)) -> str (!io !exec)
+  (let* ((txt (trim (step cfg label (list "sha256sum" "--" path) (cat "0000000000000000000000000000000000000000000000000000000000000000  " path))))
+         (v (sub txt 0 (field-end txt 0))))
+    (if (and (fx= (len v) 64) (hex? v 0)) v (error (cat label ": sha256sum didn't print a digest: " txt)))))
 
 ;; Thousandths back to the decimal measure.aln printed.
 (def- fmt3 ((v i64)) -> str (let ((f (fxmod v 1000)))
@@ -370,7 +477,7 @@
 
 ;; Measure one harness invocation under its own timer, after checking the line measure.aln reports.
 (def- harness-arm ((cfg Cfg) (label str) (bin str) (args (list str))) -> str (!io !exec)
-  (let ((r (measure cfg label (cfg-pin cfg) t bin (cons bin args) "checksum=1 verify=OK")))
+  (let ((r (measure cfg label (cfg-pin cfg) t bin (list "verify=OK") (cons bin args) "checksum=1 verify=OK")))
     (require-verified label (res-out r) t) (timed-arm r "")))
 
 ;; One micros row. The vec harnesses report plain and coupled shapes as separate arms, because -O2 time-tiles
@@ -384,12 +491,25 @@
                     (cat "\"alien\": " plain ", \"alien_coupled\": "
                          (harness-arm cfg (cat "micros." name ": alien_coupled") bin (list "coupled")))))) "}")))
 
+;; Whether this run covers one micros row, the json compile row, or the all-14 compile row. The
+;; preflight and the groups share these, so a check can't drift away from the plan it guards.
+(def- micro-wanted? ((cfg Cfg) (name str)) -> bool
+  (want? cfg "micros" (list (cat "micros." name) name)))
+
+;; Whether this run covers compile_json_xlang.
+(def- json-wanted? ((cfg Cfg)) -> bool
+  (want? cfg "compile" (list "compile_json_xlang" "compiler_and_startup.compile_time.json_xlang")))
+
+;; Whether this run covers compile_awfy_all14.
+(def- awfy-wanted? ((cfg Cfg)) -> bool
+  (want? cfg "compile" (list "compile_awfy_all14" "compiler_and_startup.compile_time.awfy_all14")))
+
 ;; The micros rows this run covers, each already a JSON entry.
 (def- micros-group ((cfg Cfg)) -> (list str) (!io !exec)
-  (append (if (want? cfg "micros" (list "micros.hashmap_u64" "hashmap_u64")) (list (micro-row cfg "hashmap_u64")) nil)
-          (append (if (want? cfg "micros" (list "micros.vec_f64_scalar" "vec_f64_scalar"))
+  (append (if (micro-wanted? cfg "hashmap_u64") (list (micro-row cfg "hashmap_u64")) nil)
+          (append (if (micro-wanted? cfg "vec_f64_scalar")
                     (list (micro-row cfg "vec_f64_scalar")) nil)
-                  (if (want? cfg "micros" (list "micros.vec_f64_simd" "vec_f64_simd"))
+                  (if (micro-wanted? cfg "vec_f64_simd")
                     (list (micro-row cfg "vec_f64_simd")) nil))))
 
 ;; Every compiler cache off, so a cold arm can't inherit a warm cache from whoever launched the tool. The batch
@@ -408,11 +528,37 @@
                                 (step cfg label (list bin) (cat "checksum=" gold " verify=OK\nelapsed_us=1\n")) t)))
     (if (equal (field txt "checksum") gold) txt (error (cat label ": checksum isn't the json golden: " txt)))))
 
-;; Both compile_json_xlang arms. The warm arm primes an isolated stdlib cache and confirms a full hit before any
-;; timing starts, because a typed bypass to a raw compile still exits zero.
+;; Require a genuinely full stdlib cache hit. Active with no unit misses isn't enough, because the
+;; macro preludes are where much of the warm win lives and a prelude miss still exits zero.
+(def- require-full-hit ((hit str)) -> bool
+  (let ((label "compile_json_xlang"))
+    (if (and (equal (token label hit "stdlib_cache_active") "true")
+             (fx> (int-field label hit "stdlib_units_total") 0)
+             (fx= (int-field label hit "stdlib_units_hit") (int-field label hit "stdlib_units_total"))
+             (fx= (int-field label hit "stdlib_units_miss") 0)
+             (fx= (int-field label hit "stdlib_units_layer2_bypass") 0)
+             (fx> (int-field label hit "prelude_cache_hits") 0)
+             (fx= (int-field label hit "prelude_cache_misses") 0)
+             (equal (token label hit "rt_hit") "true")
+             (equal (token label hit "stdlib_hit") "true"))
+      t
+      (error "compile_json_xlang: the stdlib cache wasn't fully warm after priming, so no warm arm counts"))))
+
+;; One cold compile command, with every compiler cache off and an explicit thread budget.
+(def- cold-json-command ((cfg Cfg) (src str) (bin str) (threads str)) -> (list str)
+  (append (cold-env threads)
+          (list (in-root cfg "build/alien") "-O2" "--no-macro-cache" "--no-stdlib-cache"
+                "--lib-dir" (in-root cfg "lib") "--file" src "--out-elf" bin)))
+
+;; The compile_json_xlang arms. The warm arm primes a fresh, isolated stdlib cache and confirms a full
+;; hit before timing, and then measure.aln requires that hit in every run it makes. Cold arms run at
+;; one and eight threads, because the recorded Rattle arm is one-thread while the parallel compiler
+;; is the arm that now beats it, and a reader needs both rather than whichever looks better.
 (def- compile-json-row ((cfg Cfg)) -> str (!io !exec)
   (let* ((src (in-root cfg "bench/rattle/harnesses/json_xlang.aln"))
-         (warm-bin (cat (cfg-work cfg) "/json_xlang_warm")) (cold-bin (cat (cfg-work cfg) "/json_xlang_cold"))
+         (warm-bin (cat (cfg-work cfg) "/json_xlang_warm"))
+         (cold1-bin (cat (cfg-work cfg) "/json_xlang_cold_1t"))
+         (cold8-bin (cat (cfg-work cfg) "/json_xlang_cold_8t"))
          (warm (append (list "/usr/bin/env" "-u" "NO_CACHE" "-u" "ALIEN_NO_MACRO_CACHE"
                              "-u" "ALIEN_NO_MOD_CACHE" "-u" "ALIEN_NO_DERIVED_CACHE"
                              "-u" "ALIEN_SCRIPT_NO_CACHE" "-u" "ALIEN_NO_STDLIB_CACHE"
@@ -421,58 +567,111 @@
                              (cat "ALIEN_DERIVED_CACHE=" (cfg-work cfg) "/derived-cache"))
                        (list (in-root cfg "build/alien") "-O2" "--workers" "1" "--stdlib-cache"
                              (cfg-cache cfg) "--stdlib-cache-strict" "--json" "--lib-dir"
-                             (in-root cfg "lib") "--file" src "--out-elf" warm-bin))) (cold (append (cold-env "8")
-                       (list (in-root cfg "build/alien") "-O2" "--no-macro-cache" "--no-stdlib-cache"
-                             "--lib-dir" (in-root cfg "lib") "--file" src "--out-elf" cold-bin))))
-    (step cfg "compile_json_xlang: prime stdlib cache (untimed)" warm "{}")
-    (let ((hit (step cfg "compile_json_xlang: confirm cache hit (untimed)" warm
-                     "{\"stdlib_cache_active\":true,\"stdlib_units_miss\":0}")))
-      (if (not (and (equal (token "compile_json_xlang" hit "stdlib_cache_active") "true")
-                    (fx= (int-field "compile_json_xlang" hit "stdlib_units_miss") 0)))
-        (error "compile_json_xlang: the stdlib cache wasn't fully warm after priming, so no warm arm counts")
-        nil)) (let ((warm-stats (stats (measure cfg "compile_json_xlang: alien_o2_stdlib_cache_warm_1t"
-                                      (cfg-pin cfg) nil (in-root cfg "build/alien") warm "{"))))
-      (verify-json-bin cfg "compile_json_xlang: verify warm binary" warm-bin)
-      (let ((cold-stats (stats (measure cfg "compile_json_xlang: alien_o2_no_macro_cache_cold_8t"
-                                        (cfg-pin8 cfg) nil (in-root cfg "build/alien") cold ""))))
-        (verify-json-bin cfg "compile_json_xlang: verify cold binary" cold-bin)
-        (cat "\"json_xlang\": {\"alien_o2_stdlib_cache_warm_1t\": " warm-stats
-             ", \"alien_o2_no_macro_cache_cold_8t\": " cold-stats "}")))))
+                             (in-root cfg "lib") "--file" src "--out-elf" warm-bin)))
+         (_prime (step cfg "compile_json_xlang: prime stdlib cache (untimed)" warm "{}"))
+         (_hit (require-full-hit
+                 (step cfg "compile_json_xlang: confirm cache hit (untimed)" warm
+                       (cat "{\"stdlib_cache_active\":true,\"stdlib_units_total\":1"
+                            ",\"stdlib_units_hit\":1,\"stdlib_units_miss\":0"
+                            ",\"stdlib_units_layer2_bypass\":0,\"prelude_cache_hits\":1"
+                            ",\"prelude_cache_misses\":0,\"rt_hit\":true,\"stdlib_hit\":true}"))))
+         (warm-stats (stats (measure cfg "compile_json_xlang: alien_o2_stdlib_cache_warm_1t"
+                                     (cfg-pin cfg) nil (in-root cfg "build/alien")
+                                     (list "\"stdlib_cache_active\": true"
+                                           "\"stdlib_units_miss\": 0"
+                                           "\"stdlib_units_layer2_bypass\": 0"
+                                           "\"prelude_cache_misses\": 0"
+                                           "\"rt_hit\": true"
+                                           "\"stdlib_hit\": true")
+                                     warm "{")))
+         (_vw (verify-json-bin cfg "compile_json_xlang: verify warm binary" warm-bin))
+         (warm-sha (sha256-step cfg "compile_json_xlang: SHA-256 warm binary" warm-bin))
+         (cold1-stats (stats (measure cfg "compile_json_xlang: alien_o2_no_macro_cache_cold_1t"
+                                      (cfg-pin cfg) nil (in-root cfg "build/alien")
+                                      (list (cat "Built " cold1-bin " "))
+                                      (cold-json-command cfg src cold1-bin "1") "")))
+         (_v1 (verify-json-bin cfg "compile_json_xlang: verify cold 1t binary" cold1-bin))
+         (cold1-sha (sha256-step cfg "compile_json_xlang: SHA-256 cold 1t binary" cold1-bin))
+         (cold8-stats (stats (measure cfg "compile_json_xlang: alien_o2_no_macro_cache_cold_8t"
+                                      (cfg-pin8 cfg) nil (in-root cfg "build/alien")
+                                      (list (cat "Built " cold8-bin " "))
+                                      (cold-json-command cfg src cold8-bin "8") "")))
+         (_v8 (verify-json-bin cfg "compile_json_xlang: verify cold 8t binary" cold8-bin))
+         (cold8-sha (sha256-step cfg "compile_json_xlang: SHA-256 cold 8t binary" cold8-bin)))
+    (if (not (equal cold1-sha cold8-sha))
+      (error "compile_json_xlang: the cold 1t and 8t binaries differ, so the compile isn't deterministic")
+      nil)
+    (cat "\"json_xlang\": {\"alien_o2_stdlib_cache_warm_1t\": " warm-stats
+         ", \"alien_o2_no_macro_cache_cold_1t\": " cold1-stats
+         ", \"alien_o2_no_macro_cache_cold_8t\": " cold8-stats
+         ", \"binary_sha256\": {\"alien_o2_stdlib_cache_warm_1t\": " (json-str warm-sha)
+         ", \"alien_o2_no_macro_cache_cold_1t\": " (json-str cold1-sha)
+         ", \"alien_o2_no_macro_cache_cold_8t\": " (json-str cold8-sha) "}}")))
 
-;; The batch manifest, one source TAB output line per canonical AWFY program.
-(def- awfy-manifest ((cfg Cfg) (names (list str)) (acc str)) -> str (if (null names) acc
-    (awfy-manifest cfg (cdr names) (cat acc (in-root cfg (cat "bench/awfy/aln/" (car names) ".aln")) "\t"
-                        (cfg-work cfg) "/awfy/" (car names) "\n"))))
+;; One arm's batch manifest, one source TAB output line per canonical AWFY program.
+(def- awfy-manifest ((cfg Cfg) (dir str) (names (list str)) (acc str)) -> str (if (null names) acc
+    (awfy-manifest cfg dir (cdr names) (cat acc (in-root cfg (cat "bench/awfy/aln/" (car names) ".aln")) "\t"
+                        dir "/" (car names) "\n"))))
 
 ;; Write a file the plan depends on, or print its exact contents in a dry run.
 (def- write-planned ((cfg Cfg) (path str) (body str)) -> bool (!io !fs) (print (cat "# write " path ":"))
   (if (cfg-dry cfg) (progn (print body) t) (progn (write-file path body) t)))
 
-;; Run every batch output once. Each program verifies its own checksum and exits non-zero when the checksum is
-;; wrong, so a missing binary and a bad one both stop the run here.
-(def- verify-awfy ((cfg Cfg) (names (list str))) -> bool (!io !exec) (if (null names) t
-    (let ((label (cat "compile_awfy_all14: verify " (car names))))
-      (require-verified label (step cfg label (list (cat (cfg-work cfg) "/awfy/" (car names)) "1")
+;; Run every batch output once. Each program verifies its own checksum and exits non-zero when the
+;; checksum is wrong, so a missing binary and a bad one both stop the run here.
+(def- verify-awfy ((cfg Cfg) (arm str) (dir str) (names (list str))) -> bool (!io !exec)
+  (if (null names)
+    t
+    (let ((label (cat "compile_awfy_all14: verify " arm " " (car names))))
+      (require-verified label (step cfg label (list (cat dir "/" (car names)) "1")
                                     (cat "RESULT " (car names) " median_us=1 min_us=1 verify=OK\n")) nil)
-      (verify-awfy cfg (cdr names)))))
+      (verify-awfy cfg arm dir (cdr names)))))
 
-;; compile_awfy_all14 through one bounded eight-job batch, with every compiler cache off.
+;; The SHA-256 of every batch output, as JSON entries in canonical order.
+(def- awfy-shas ((cfg Cfg) (arm str) (dir str) (names (list str))) -> str (!io !exec)
+  (if (null names)
+    ""
+    (cat (json-str (car names)) ": "
+         (json-str (sha256-step cfg (cat "compile_awfy_all14: SHA-256 " arm " " (car names))
+                                (cat dir "/" (car names))))
+         (if (null (cdr names)) "" (cat ", " (awfy-shas cfg arm dir (cdr names)))))))
+
+;; One batch arm, in a directory and manifest of its own so it can't alias another arm's stale
+;; binaries. --jobs owns the whole thread budget, and the environment leaves the pool variables
+;; unset so an inherited cap can't quietly shrink it. --no-stdlib-cache isn't a batch flag, so the
+;; cold environment carries that part.
+(def- awfy-arm ((cfg Cfg) (jobs str) (pin str)) -> (list str) (!io !fs !exec)
+  (let* ((arm (cat "alien_o2_14bins_batch_jobs" jobs))
+         (dir (cat (cfg-work cfg) "/awfy-j" jobs))
+         (manifest (cat (cfg-work cfg) "/awfy_all14-j" jobs ".manifest"))
+         (_d (step cfg (cat "compile_awfy_all14: create " arm " output directory")
+                   (list "mkdir" "-p" "--" dir) ""))
+         (_m (write-planned cfg manifest (awfy-manifest cfg dir (awfy-names) "")))
+         (r (measure cfg (cat "compile_awfy_all14: " arm) pin nil (in-root cfg "build/alien")
+                     (list "Batch: 14/14 built")
+                     (append (cold-env "")
+                             (list (in-root cfg "build/alien") "-O2" "--no-macro-cache" "--lib-dir"
+                                   (in-root cfg "lib") "--batch" manifest "--jobs" jobs)) ""))
+         (_v (verify-awfy cfg arm dir (awfy-names))))
+    (list (stats r) (awfy-shas cfg arm dir (awfy-names)))))
+
+;; compile_awfy_all14 through alien --batch at eight jobs and then one, with every compiler cache off.
+;; Eight jobs is the arm that matches Rattle's eight-thread multi-file compile, while one job keeps
+;; the recorded one-thread comparison honest. Each arm builds into its own directory, and the
+;; outputs have to agree byte for byte either way.
 (def- compile-awfy-row ((cfg Cfg)) -> str (!io !fs !exec)
-  (let ((manifest (cat (cfg-work cfg) "/awfy_all14.manifest")))
-    (step cfg "compile_awfy_all14: create output directory" (list "mkdir" "-p" "--" (cat (cfg-work cfg) "/awfy")) "")
-    (write-planned cfg manifest (awfy-manifest cfg (awfy-names) ""))
-    (let ((r (measure cfg "compile_awfy_all14: alien_o2_14bins_batch_jobs8" (cfg-pin8 cfg) nil
-                      (in-root cfg "build/alien") (append (cold-env "")
-                              (list (in-root cfg "build/alien") "-O2" "--no-macro-cache" "--lib-dir"
-                                    (in-root cfg "lib") "--batch" manifest "--jobs" "8")) "")))
-      (verify-awfy cfg (awfy-names)) (cat "\"awfy_all14\": {\"alien_o2_14bins_batch_jobs8\": " (stats r) "}"))))
-
+  (let* ((eight (awfy-arm cfg "8" (cfg-pin8 cfg)))
+         (one (awfy-arm cfg "1" (cfg-pin cfg))))
+    (if (not (equal (nth 1 eight) (nth 1 one)))
+      (error "compile_awfy_all14: the jobs1 and jobs8 binaries differ, so the batch isn't deterministic")
+      nil)
+    (cat "\"awfy_all14\": {\"alien_o2_14bins_batch_jobs1\": " (nth 0 one)
+         ", \"alien_o2_14bins_batch_jobs8\": " (nth 0 eight)
+         ", \"binary_sha256\": {" (nth 1 eight) "}}")))
 ;; The compile_time rows this run covers.
 (def- compile-group ((cfg Cfg)) -> (list str) (!io !fs !exec)
-  (append (if (want? cfg "compile" (list "compile_json_xlang" "compiler_and_startup.compile_time.json_xlang"))
-            (list (compile-json-row cfg)) nil)
-          (if (want? cfg "compile" (list "compile_awfy_all14" "compiler_and_startup.compile_time.awfy_all14"))
-            (list (compile-awfy-row cfg)) nil)))
+  (append (if (json-wanted? cfg) (list (compile-json-row cfg)) nil)
+          (if (awfy-wanted? cfg) (list (compile-awfy-row cfg)) nil)))
 
 ;; One zlib row. The driver's checksum has to equal the raw corpus digest in results.json, which keeps a swapped
 ;; or regenerated corpus from quietly joining the recorded rows.
@@ -481,6 +680,7 @@
          (label (cat "zlib." name ": alien"))) (if (and (not (cfg-dry cfg)) (not (file? input)))
       (error (cat label ": corpus input not found: " input)) nil)
     (let* ((r (measure cfg label (cfg-pin cfg) t (cfg-driver cfg)
+                       (list "verify=OK" (cat "checksum=" (nth 4 row)))
                        (list (cfg-driver cfg) (nth 1 row) (nth 2 row) (nth 3 row) input)
                        (cat "checksum=" (nth 4 row) " verify=OK out_bytes=" (nth 3 row))))
            (line (require-verified label (res-out r) t)) (out (uint (field line "out_bytes"))))
@@ -539,20 +739,99 @@
           ((sys-unlink tmp) t)
           (t (error (cat "--out: created but couldn't unlink the probe file " tmp))))))
 
-;; Pin the commit, dirtiness and both compiler binary digests before measuring. The probe runs first and
+;; Require one regular file, naming what it's for.
+(def- require-file ((what str) (path str)) -> bool !fs-ro
+  (if (file? path) t (error (cat "preflight: " what " isn't a regular file: " path))))
+
+;; Require each file in a list.
+(def- require-files ((what str) (paths (list str))) -> bool !fs-ro
+  (or (null paths) (and (require-file what (car paths)) (require-files what (cdr paths)))))
+
+;; The AWFY sources, in canonical order.
+(def- awfy-sources ((cfg Cfg) (names (list str))) -> (list str)
+  (if (null names) nil (cons (in-root cfg (cat "bench/awfy/aln/" (car names) ".aln"))
+                             (awfy-sources cfg (cdr names)))))
+
+;; Every checkout source the selected rows compile, measure.aln included.
+(def- selected-sources ((cfg Cfg)) -> (list str)
+  (append (list (in-root cfg "bench/rattle/measure.aln"))
+          (append (if (micro-wanted? cfg "hashmap_u64")
+                    (list (in-root cfg "bench/rattle/harnesses/hashmap_u64.aln")) nil)
+                  (append (if (micro-wanted? cfg "vec_f64_scalar")
+                            (list (in-root cfg "bench/rattle/harnesses/vec_f64_scalar.aln")) nil)
+                          (append (if (micro-wanted? cfg "vec_f64_simd")
+                                    (list (in-root cfg "bench/rattle/harnesses/vec_f64_simd.aln")) nil)
+                                  (append (if (json-wanted? cfg)
+                                            (list (in-root cfg "bench/rattle/harnesses/json_xlang.aln")) nil)
+                                          (if (awfy-wanted? cfg) (awfy-sources cfg (awfy-names)) nil)))))))
+
+;; Require the corpus input of every selected zlib row, before the first row runs rather than after
+;; the compile rows have already spent their minutes.
+(def- require-corpus ((cfg Cfg) (rows (list (list str)))) -> bool !fs-ro
+  (cond ((or (null rows) (equal (cfg-driver cfg) "")) t)
+        ((want? cfg "zlib" (zlib-ids (car (car rows))))
+         (and (require-file (cat "corpus input for " (car (car rows)))
+                            (cat (cfg-corpus cfg) "/" (car (car rows)) ".in"))
+              (require-corpus cfg (cdr rows))))
+        (t (require-corpus cfg (cdr rows)))))
+
+;; True when some online interval covers a pinned interval whole.
+(def- cpu-covered? ((item str) (online (list str))) -> bool
+  (and (pairp online)
+       (or (and (fx<= (cpu-lo (car online)) (cpu-lo item)) (fx>= (cpu-hi (car online)) (cpu-hi item)))
+           (cpu-covered? item (cdr online)))))
+
+;; True when every pinned CPU is online.
+(def- cpus-online? ((items (list str)) (online (list str))) -> bool
+  (or (null items) (and (cpu-covered? (car items) online) (cpus-online? (cdr items) online))))
+
+;; Prove a CPU set works. The online list matters as much as taskset here, because taskset in a
+;; container can accept a CPU the host doesn't have and then quietly pin nothing at all.
+(def- require-pin ((flag str) (pin str)) -> bool (!fs-ro !exec)
+  (if (equal pin "")
+    t
+    (let* ((online (if (file? "/sys/devices/system/cpu/online")
+                     (split-commas (trim (read-file "/sys/devices/system/cpu/online")))
+                     nil))
+           (r (sys-exec (list "taskset" "-c" pin "/bin/true") "")))
+      (cond ((and (pairp online) (not (cpus-online? (split-commas pin) online)))
+             (error (cat "preflight: " flag " " pin " isn't usable here: a CPU in it isn't online")))
+            ((fx= (nth 0 r) 0) t)
+            (t (error (cat "preflight: " flag " " pin " isn't usable here: " (trim (nth 2 r)))))))))
+;; Everything a live run needs beyond provenance. A missing linker deserves its own message, because
+;; build/alien and build/alien-compiler can both look fine while the warm arm still can't run.
+(def- require-live-inputs ((cfg Cfg) (linker-sha str)) -> bool (!fs-ro !exec !try)
+  (require-pin "--pin" (cfg-pin cfg))
+  (require-pin "--pin8" (cfg-pin8 cfg))
+  (if (not (dir? (in-root cfg "lib"))) (error (cat "preflight: lib isn't a directory: " (in-root cfg "lib"))) nil)
+  (require-files "a selected benchmark source" (selected-sources cfg))
+  (if (and (json-wanted? cfg) (or (not (exec? (in-root cfg "build/alien-link"))) (equal linker-sha "")))
+    (error "preflight: compile_json_xlang needs an executable build/alien-link for --stdlib-cache (run make tools)")
+    nil)
+  (if (and (json-wanted? cfg) (exists? (cfg-cache cfg)))
+    (error (cat "preflight: --stdlib-cache-dir already exists, and the warm arm primes a fresh cache: " (cfg-cache cfg)))
+    nil)
+  (if (and (not (equal (cfg-driver cfg) "")) (not (exec? (cfg-driver cfg))))
+    (error (cat "preflight: --zlib-driver isn't executable: " (cfg-driver cfg)))
+    nil)
+  (require-corpus cfg (zlib-rows)))
+
+;; Pin the commit, dirtiness and toolchain binary digests before measuring. The probe runs first and
 ;; removes its file, so checking the output doesn't itself make a clean checkout look dirty.
-(def- preflight ((cfg Cfg)) -> Prov (!io !fs !exec !try)
+(def- preflight ((cfg Cfg)) -> Prov (!io !fs !fs-ro !exec !try)
   (if (cfg-dry cfg)
-    (make-prov "" nil "" "")
+    (make-prov "" nil "" "" "")
     (progn (probe-out cfg)
            (let* ((commit (git-commit cfg))
                   (dirty (not (equal (git-fact cfg (list "status" "--porcelain")) "")))
                   (cli (binary-sha256 cfg "build/alien"))
-                  (compiler (binary-sha256 cfg "build/alien-compiler")))
+                  (compiler (binary-sha256 cfg "build/alien-compiler"))
+                  (linker (binary-sha256 cfg "build/alien-link")))
              (if (or (equal cli "") (equal compiler ""))
                (error "provenance: couldn't SHA-256 both build/alien and build/alien-compiler, so no number counts")
-               (make-prov commit dirty cli compiler))))))
-
+               nil)
+             (require-live-inputs cfg linker)
+             (make-prov commit dirty cli compiler linker)))))
 ;; Provenance for a partial document. The notes spell out what these numbers aren't, because a partial file has
 ;; a way of outliving the conversation that produced it.
 (def- meta ((cfg Cfg) (prov Prov) (zlib-covered bool)) -> str (!fs-ro !exec) (cat "  \"meta\": {\n"
@@ -568,7 +847,8 @@
        (json-str (prov-commit prov))
        ", \"dirty\": " (if (prov-dirty prov) "true" "false")
        ", \"cli_sha256\": " (json-str (prov-cli prov))
-       ", \"compiler_sha256\": " (json-str (prov-compiler prov)) ", \"flags\": \"-O2\"}},\n    \"methodology_notes\": [\n"
+       ", \"compiler_sha256\": " (json-str (prov-compiler prov))
+       ", \"linker_sha256\": " (json-str (prov-linker prov)) ", \"flags\": \"-O2\"}},\n    \"methodology_notes\": [\n"
        "      " (json-str (cat "Alien-only partial from bench/rattle/rebench_wip.aln through measure.aln, with no Rattle "
                                 "arm, status or ratio. Don't merge a row until every arm gets a fresh interleaved run.")) ",\n"
        "      " (json-str (cat "host_tag is operator-supplied and cpu_model comes from /proc/cpuinfo. Numbers tagged "
@@ -578,7 +858,11 @@
                                 "stay -1.")) ",\n"
        "      " (json-str (cat "Vec rows carry alien (plain) and alien_coupled, since recorded counters can't tell the "
                                 "shapes apart. Compile arms use new names rather than overwriting alien_o2 or "
-                                "alien_o2_14bins_1t.")) ",\n"
+                                "alien_o2_14bins_1t, carry both thread budgets, and record binary_sha256 "
+                                "for every verified output.")) ",\n"
+       "      " (json-str (cat "measure.aln requires verify=OK, the zlib checksum, Batch: 14/14 built and a full "
+                                "stdlib unit and prelude hit in every run it makes, warmups and telemetry "
+                                "included. The warm cache starts fresh and isolated.")) ",\n"
        "      " (json-str (if zlib-covered "zlib inputs are <corpus>/<row>.in, with the raw SHA-256 and verify=OK checked."
                             "zlib wasn't covered, because no driver and corpus were supplied.")) "\n    ]\n  }"))
 
@@ -594,8 +878,8 @@
          (if (null sections) "" (cat ",\n" (string-join sections ",\n"))) "\n}\n")))
 
 ;; Usage text, kept short because the header carries the reasoning.
-(def- usage () -> str (cat "rebench_wip --dry-run [--only ROW-OR-GROUP] [--pin CPU] [--pin8 CPUS]\n"
-       "rebench_wip --out PARTIAL.json --host-tag LABEL [--only all|micros|compile|zlib|ROW] [--reps N]\n"
+(def- usage () -> str (cat "rebench_wip --dry-run [--only ROW-OR-GROUP[,ROW-OR-GROUP]...] [--pin CPU] [--pin8 CPUS]\n"
+       "rebench_wip --out PARTIAL.json --host-tag LABEL [--only ROW-OR-GROUP[,ROW-OR-GROUP]...] [--reps N]\n"
        "            [--warmup N] [--pin CPU] [--pin8 CPUS] [--root DIR] [--work-dir DIR] [--keep-work]\n"
        "            [--stdlib-cache-dir DIR] [--zlib-driver PATH --corpus-dir DIR]\n"
        "Rows: micros.hashmap_u64 micros.vec_f64_scalar micros.vec_f64_simd compile_json_xlang\n"
@@ -616,7 +900,7 @@
 (def- run-plan ((cfg Cfg) (prov Prov)) -> i64 (!io !fs !fs-ro !exec !try)
   (build-one cfg "setup: build measure.aln" (in-root cfg "bench/rattle/measure.aln") (cat (cfg-work cfg) "/measure"))
   (let* ((micros (micros-group cfg)) (compile (compile-group cfg)) (zlib (zlib-group cfg (zlib-rows))))
-    (if (and (equal (cfg-only cfg) "all") (equal (cfg-driver cfg) ""))
+    (if (and (in? "all" (split-commas (cfg-only cfg))) (equal (cfg-driver cfg) ""))
       (print "# zlib: skipped, since no --zlib-driver and --corpus-dir were supplied") nil) (if (cfg-dry cfg)
       (print (cat "# dry run: nothing ran and no file was written"
                   (if (equal (cfg-out cfg) "") "" (cat " (a live run would write " (cfg-out cfg) ")"))))
