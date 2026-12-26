@@ -1,0 +1,708 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; tests/multi_target/aarch64/a64_macho_compact_test.aln -- AArch64 Darwin Mach-O Compaction & Trampoline Gate
+;;; Validates AArch64 Darwin Mach-O64 `-O2`/`-Os`/`--lib`/`--function-sections` headers, load commands
+;;; (`LC_SEGMENT_64`, `LC_BUILD_VERSION`, `LC_SYMTAB`, `LC_DYSYMTAB`), exact section offsets/alignments,
+;;; `ARM64_RELOC_ADDEND` absorption into `N_ALT_ENTRY` `__const`/`__data` locals (plus primary/xen/dreloc/
+;;; conflict/past-end/`__ALIEN,__leaf` negative controls), `-Os` outliner atom coalescing, exact `ADR`/
+;;; `LDR64-lit`/`LDR32-lit`/`LDRSW-lit` instruction decoding & +/-1 MiB boundary sweeps (plus self-overlap/
+;;; duplicate-reloc/external negative controls), live `qemu-aarch64` execution of the 5-bit packed Darwin
+;;; `ALIEN_GC_STATS` key unpacker + decimal formatter, and live `qemu-aarch64` `-O1`/`-O2`/`-Os`/`GC64K`
+;;; parity for compacted trampolines (>8-arg `rt_call_clo`, >16-arg `rt_call_clo_vec`, `xa-try`, `catch-return`,
+;;; `spawn`, CLI args, and `-Os` epilogue outlining).
+;;; Usage: [ALIEN=...] [QEMU_AARCH64=...] [ALIEN_NO_SKIP=1] ./tests/multi_target/aarch64/a64_macho_compact_test.aln
+
+(import str :as s)
+(import sh :as sh)
+(import mt_test_helpers :only (env-or join-path))
+
+;; Record a PASS/FAIL assertion in `#(pass fail skip)` state `st` and print a diagnostic line.
+(def- mc-chk ((st any) (ok bool) (label str) (detail str)) -> any !io
+  (if ok
+    (progn (print (cat "  [PASS] " label)) (vec (fx+ (at st 0) 1) (at st 1) (at st 2)))
+    (progn (print (cat "  [FAIL] " label ": " detail)) (vec (at st 0) (fx+ (at st 1) 1) (at st 2)))))
+
+;; Record a SKIP line (or FAIL when `ALIEN_NO_SKIP=1`) in `#(pass fail skip)` state `st`.
+(def- mc-skip ((st any) (msg str)) -> any (!io !fs-ro !exec)
+  (if (equal (env-or "ALIEN_NO_SKIP" "") "1")
+    (mc-chk st nil msg "ALIEN_NO_SKIP=1 forbids skipping")
+    (progn (print (cat "  [SKIP] " msg)) (vec (at st 0) (at st 1) (fx+ (at st 2) 1)))))
+
+;; Record a SKIP line for an optional cross-host tool (fails closed when `LD64_LLD_REQUIRED=1`, always tracks `skip`).
+(def- mc-skip-opt ((st any) (msg str)) -> any (!io !fs-ro !exec)
+  (if (equal (env-or "LD64_LLD_REQUIRED" "") "1")
+    (mc-chk st nil msg "LD64_LLD_REQUIRED=1 forbids skipping")
+    (progn (print (cat "  [SKIP] " msg)) (vec (at st 0) (at st 1) (fx+ (at st 2) 1)))))
+
+;; Read a little-endian unsigned 16-bit integer from byte string `bs` at offset `off`.
+(def- mc-u16 ((bs str) (off i64)) -> i64
+  (fxor (fxand (byte bs off) 255) (fxshl (fxand (byte bs (fx+ off 1)) 255) 8)))
+
+;; Read a little-endian unsigned 32-bit integer from byte string `bs` at offset `off`.
+(def- mc-u32 ((bs str) (off i64)) -> i64
+  (fxor (fxand (byte bs off) 255)
+    (fxor (fxshl (fxand (byte bs (fx+ off 1)) 255) 8)
+      (fxor (fxshl (fxand (byte bs (fx+ off 2)) 255) 16)
+            (fxshl (fxand (byte bs (fx+ off 3)) 255) 24)))))
+
+;; Read a little-endian unsigned 64-bit integer from byte string `bs` at offset `off`.
+(def- mc-u64 ((bs str) (off i64)) -> i64
+  (fxor (mc-u32 bs off) (fxshl (mc-u32 bs (fx+ off 4)) 32)))
+
+;; Sign-extend unsigned bitfield `v` given `sbit = 2^(bits-1)` and `modv = 2^bits`.
+(def- mc-sext ((v i64) (sbit i64) (modv i64)) -> i64 (if (fx>= v sbit) (fx- v modv) v))
+
+;; Read a NUL-trimmed 16-byte Mach-O section/segment name field at `off`.
+(def- mc-name16 ((bs str) (off i64) (i i64)) -> str
+  (if (or (fx>= i 16) (fx= (byte bs (fx+ off i)) 0))
+    (sub bs off (fx+ off i))
+    (mc-name16 bs off (fx+ i 1))))
+
+;; Parse all `section_64` records in an `LC_SEGMENT_64` command into `#(seg sect addr sz foff al reloff nrel flags)`.
+(def- mc-parse-sects ((bs str) (soff i64) (rem i64) (acc any)) -> any
+  (if (fx<= rem 0)
+    (reverse acc)
+    (mc-parse-sects bs (fx+ soff 80) (fx- rem 1)
+      (cons (vec (mc-name16 bs (fx+ soff 16) 0) (mc-name16 bs soff 0)
+                 (mc-u64 bs (fx+ soff 32)) (mc-u64 bs (fx+ soff 40))
+                 (mc-u32 bs (fx+ soff 48)) (mc-u32 bs (fx+ soff 52))
+                 (mc-u32 bs (fx+ soff 56)) (mc-u32 bs (fx+ soff 60))
+                 (mc-u32 bs (fx+ soff 64)))
+            acc))))
+
+;; Walk Mach-O64 load commands returning `#(sects seg-fo sym-vec dysym-vec bv-vec)`.
+(def- mc-parse-cmds ((bs str) (off i64) (rem i64) (sects any) (sfo i64) (sym any) (dsym any) (bv any)) -> any
+  (if (fx<= rem 0)
+    (vec sects sfo sym dsym bv)
+    (let* ((cmd (mc-u32 bs off)) (csz (mc-u32 bs (fx+ off 4))))
+      (cond
+        ((fx= cmd 25)
+         (mc-parse-cmds bs (fx+ off csz) (fx- rem 1)
+           (mc-parse-sects bs (fx+ off 72) (mc-u32 bs (fx+ off 64)) nil)
+           (mc-u64 bs (fx+ off 40)) sym dsym bv))
+        ((fx= cmd 2)
+         (mc-parse-cmds bs (fx+ off csz) (fx- rem 1) sects sfo
+           (vec (mc-u32 bs (fx+ off 8)) (mc-u32 bs (fx+ off 12))
+                (mc-u32 bs (fx+ off 16)) (mc-u32 bs (fx+ off 20)))
+           dsym bv))
+        ((fx= cmd 11)
+         (mc-parse-cmds bs (fx+ off csz) (fx- rem 1) sects sfo sym
+           (vec (mc-u32 bs (fx+ off 8)) (mc-u32 bs (fx+ off 12))
+                (mc-u32 bs (fx+ off 16)) (mc-u32 bs (fx+ off 20))
+                (mc-u32 bs (fx+ off 24)) (mc-u32 bs (fx+ off 28)))
+           bv))
+        ((fx= cmd 50)
+         (mc-parse-cmds bs (fx+ off csz) (fx- rem 1) sects sfo sym dsym
+           (vec (mc-u32 bs (fx+ off 8)) (mc-u32 bs (fx+ off 12)) (mc-u32 bs (fx+ off 16)))))
+        (t (mc-parse-cmds bs (fx+ off csz) (fx- rem 1) sects sfo sym dsym bv))))))
+
+;; Find a section record by `sect` name inside parsed `sects` list.
+(def- mc-find-sect ((sects any) (name str)) -> any
+  (cond ((null sects) nil) ((equal (at (car sects) 1) name) (car sects)) (t (mc-find-sect (cdr sects) name))))
+
+;; Merge-sort integer lists ascending with deduplication.
+(def- mc-merge-asc ((a any) (b any) (acc any)) -> any
+  (cond
+    ((null a) (append (reverse acc) b))
+    ((null b) (append (reverse acc) a))
+    ((fx< (car a) (car b)) (mc-merge-asc (cdr a) b (cons (car a) acc)))
+    ((fx> (car a) (car b)) (mc-merge-asc a (cdr b) (cons (car b) acc)))
+    (t (mc-merge-asc (cdr a) (cdr b) (cons (car a) acc)))))
+
+(def- mc-merge-runs ((runs any) (acc any)) -> any
+  (cond ((null runs) (reverse acc))
+        ((null (cdr runs)) (reverse (cons (car runs) acc)))
+        (t (mc-merge-runs (cddr runs) (cons (mc-merge-asc (car runs) (cadr runs) nil) acc)))))
+
+(def- mc-sort-runs ((runs any)) -> any
+  (cond ((null runs) nil) ((null (cdr runs)) (car runs)) (t (mc-sort-runs (mc-merge-runs runs nil)))))
+
+(def- mc-wrap-runs ((xs any) (acc any)) -> any
+  (if (null xs) (reverse acc) (mc-wrap-runs (cdr xs) (cons (list (car xs)) acc))))
+
+;; Collect sorted unique primary `__text` atom starts from `LC_SYMTAB`, plus next-symbol span of offset 0 (`_main`).
+(def- mc-text-atoms ((bs str) (symoff i64) (i i64) (nsyms i64) (tsz i64) (prims any) (main-end i64)) -> any
+  (if (fx>= i nsyms)
+    (cons (mc-sort-runs (mc-wrap-runs prims nil)) main-end)
+    (let* ((ent (fx+ symoff (fx* i 16)))
+           (nsec (fxand (byte bs (fx+ ent 5)) 255))
+           (ndesc (mc-u16 bs (fx+ ent 6)))
+           (nval (mc-u64 bs (fx+ ent 8))))
+      (mc-text-atoms bs symoff (fx+ i 1) nsyms tsz
+        (if (and (fx= nsec 1) (fx= (fxand ndesc 512) 0)) (cons nval prims) prims)
+        (if (and (fx= nsec 1) (fx> nval 0) (fx< nval main-end)) nval main-end)))))
+
+;; Binary search greatest element `<= x` in ascending `i64-vec` `v`.
+(def- mc-floor-loop ((v i64-vec) (x i64) (lo i64) (hi i64) (best i64)) -> i64
+  (if (fx> lo hi)
+    best
+    (let* ((mid (fxshr (fx+ lo hi) 1)) (mv (i64-vec-ref v mid)))
+      (if (fx<= mv x) (mc-floor-loop v x (fx+ mid 1) hi mv) (mc-floor-loop v x lo (fx- mid 1) best)))))
+
+(def- mc-atom-floor ((v i64-vec) (x i64)) -> i64
+  (let ((n (i64-vec-len v))) (if (fx<= n 0) 0 (mc-floor-loop v x 0 (fx- n 1) 0))))
+
+;; Validate descending Mach-O relocation order, count `ARM64_RELOC_ADDEND` (`10`) and `BRANCH26` (`2`), and collect relocated offsets.
+(def- mc-scan-relocs ((bs str) (reloff i64) (i i64) (nrel i64) (nsyms i64) (prev i64) (prev-add bool)
+                      (n-add i64) (n-b26 i64) (rset any)) -> any
+  (if (fx>= i nrel)
+    (vec t n-add n-b26 rset)
+    (let* ((p (fx+ reloff (fx* i 8)))
+           (ra (mc-u32 bs p))
+           (w1 (mc-u32 bs (fx+ p 4)))
+           (snum (fxand w1 16777215))
+           (ext (fxand (fxshr w1 27) 1))
+           (rt (fxand (fxshr w1 28) 15))
+           (ord-ok (or (fx= i 0) (fx< ra prev)
+                       (and (fx= ra prev) prev-add (or (fx= rt 3) (fx= rt 4))))))
+      (if (and ord-ok (or (fx= ext 0) (fx< snum nsyms)))
+        (mc-scan-relocs bs reloff (fx+ i 1) nrel nsyms ra (fx= rt 10)
+          (if (and (fx= rt 10) (fx= ext 0)) (fx+ n-add 1) n-add)
+          (if (fx= rt 2) (fx+ n-b26 1) n-b26)
+          (put rset ra t))
+        (vec nil n-add n-b26 rset)))))
+
+;; Decode an AArch64 unrelocated PC-relative target (`B`/`BL`/`B.cond`/`CBZ`/`CBNZ`/`LDR-lit`/`LDRSW-lit`/`TBZ`/`TBNZ`/`ADR`), or -1.
+(def- mc-pcrel-tgt ((w i64) (pos i64)) -> i64
+  (let ((op6 (fxand w 4227858432)))
+    (cond
+      ((or (fx= op6 335544320) (fx= op6 2483027968))
+       (fx+ pos (fx* (mc-sext (fxand w 67108863) 33554432 67108864) 4)))
+      ((or (fx= (fxand w 4278190080) 1409286144)
+           (fx= (fxand w 2113929216) 872415232)
+           (fx= (fxand w 989855744) 402653184))
+       (fx+ pos (fx* (mc-sext (fxand (fxshr w 5) 524287) 262144 524288) 4)))
+      ((fx= (fxand w 2113929216) 905969664)
+       (fx+ pos (fx* (mc-sext (fxand (fxshr w 5) 16383) 8192 16384) 4)))
+      ((fx= (fxand w 2667577344) 268435456)
+       (let ((imm21 (fxor (fxshl (fxand (fxshr w 5) 524287) 2) (fxand (fxshr w 29) 3))))
+         (fx+ pos (mc-sext imm21 1048576 2097152))))
+      (t -1))))
+
+;; Audit every word in `__TEXT,__text`: zero `SVC`, all unrelocated PC-rel ops strictly intra-atom & in-bounds,
+;; aligned `LDR-lit` targets; returns `#(ok msg adr-cnt ldr64-cnt ldr32-cnt ldrsw-cnt)`.
+(def- mc-audit-text ((bs str) (tfo i64) (pos i64) (tsz i64) (rv i64-vec) (rem-r any) (cur-a i64) (rset any)
+                     (c-adr i64) (c-l64 i64) (c-l32 i64) (c-lsw i64)) -> any
+  (if (fx>= pos tsz)
+    (vec t "" c-adr c-l64 c-l32 c-lsw)
+    (let* ((hit-r (and (pairp rem-r) (fx= pos (car rem-r))))
+           (a0 (if hit-r (car rem-r) cur-a))
+           (rem1 (if hit-r (cdr rem-r) rem-r))
+           (w (mc-u32 bs (fx+ tfo pos))))
+      (cond
+        ((fx= (fxand w 4292870175) 3556769793)
+         (vec nil (cat "forbidden SVC at " (str pos)) c-adr c-l64 c-l32 c-lsw))
+        ((has rset pos)
+         (mc-audit-text bs tfo (fx+ pos 4) tsz rv rem1 a0 rset c-adr c-l64 c-l32 c-lsw))
+        (t
+         (let* ((is-adr (fx= (fxand w 2667577344) 268435456))
+                (is-l64 (fx= (fxand w 4278190080) 1476395008))
+                (is-l32 (fx= (fxand w 4278190080) 402653184))
+                (is-lsw (fx= (fxand w 4278190080) 2550136832))
+                (is-lit (or is-l64 is-l32 is-lsw))
+                (tgt (mc-pcrel-tgt w pos)))
+           (cond
+             ((and (fx>= tgt 0) (fx< tgt tsz) (not (fx= a0 (mc-atom-floor rv tgt))))
+              (vec nil (cat "cross-atom unrelocated op at " (str pos) " -> " (str tgt)) c-adr c-l64 c-l32 c-lsw))
+             ((and (or is-adr is-lit) (or (fx< tgt 0) (fx>= tgt tsz)))
+              (vec nil (cat "out-of-bounds ADR/LDR-lit at " (str pos) " -> " (str tgt)) c-adr c-l64 c-l32 c-lsw))
+             ((and is-l64 (not (fx= (fxand tgt 7) 0)))
+              (vec nil (cat "unaligned LDR64-lit target at " (str pos) " -> " (str tgt)) c-adr c-l64 c-l32 c-lsw))
+             ((and (or is-l32 is-lsw) (not (fx= (fxand tgt 3) 0)))
+              (vec nil (cat "unaligned LDR32/LDRSW-lit target at " (str pos) " -> " (str tgt)) c-adr c-l64 c-l32 c-lsw))
+             (t
+              (mc-audit-text bs tfo (fx+ pos 4) tsz rv rem1 a0 rset
+                (if is-adr (fx+ c-adr 1) c-adr) (if is-l64 (fx+ c-l64 1) c-l64)
+                (if is-l32 (fx+ c-l32 1) c-l32) (if is-lsw (fx+ c-lsw 1) c-lsw))))))))))
+
+;; Verify section file offsets & alignments (`foff == seg-fo + addr`, `addr % 2^al == 0`) for non-zerofill sections.
+(def- mc-check-sects-align ((sects any) (sfo i64) (nb i64)) -> bool
+  (if (null sects)
+    t
+    (let* ((sc (car sects)) (addr (at sc 2)) (sz (at sc 3)) (fo (at sc 4)) (al (at sc 5)) (fl (at sc 8))
+           (zf (fx= (fxand fl 255) 1))
+           (align-mask (fx- (fxshl 1 al) 1))
+           (ok (if zf
+                 (and (fx= fo 0) (fx= (fxand addr align-mask) 0))
+                 (and (fx= fo (fx+ sfo addr)) (fx<= (fx+ fo sz) nb) (fx= (fxand addr align-mask) 0)))))
+      (and ok (mc-check-sects-align (cdr sects) sfo nb)))))
+
+;; Full Mach-O64 ARM64 `MH_OBJECT` validator returning
+;; `#(ok msg file-sz text-sz text-nrel n-addend n-b26 n-atoms c-adr c-l64 c-l32 c-lsw main-end)`.
+(def- audit-macho ((path str)) -> any !fs-ro
+  (let* ((bs (read-file path)) (nb (len bs)))
+    (if (fx< nb 480)
+      (vec nil "file < 480 B" nb 0 0 0 0 0 0 0 0 0 0)
+      (let* ((magic (mc-u32 bs 0)) (cpu (mc-u32 bs 4)) (ftype (mc-u32 bs 12))
+             (ncmds (mc-u32 bs 16)) (flags (mc-u32 bs 24))
+             (p (mc-parse-cmds bs 32 ncmds nil -1 nil nil nil))
+             (sects (at p 0)) (sfo (at p 1)) (sym (at p 2)) (dsym (at p 3)) (bv (at p 4))
+             (tsec (mc-find-sect sects "__text")))
+        (cond
+          ((not (fx= magic 4277009103)) (vec nil "bad MH_MAGIC_64" nb 0 0 0 0 0 0 0 0 0 0))
+          ((not (fx= cpu 16777228)) (vec nil "bad CPU_TYPE_ARM64" nb 0 0 0 0 0 0 0 0 0 0))
+          ((not (fx= ftype 1)) (vec nil "bad MH_OBJECT" nb 0 0 0 0 0 0 0 0 0 0))
+          ((not (fx= flags 8192)) (vec nil "missing MH_SUBSECTIONS_VIA_SYMBOLS" nb 0 0 0 0 0 0 0 0 0 0))
+          ((or (null tsec) (null sym) (null dsym) (null bv))
+           (vec nil "missing __text/LC_SYMTAB/LC_DYSYMTAB/LC_BUILD_VERSION" nb 0 0 0 0 0 0 0 0 0 0))
+          ((not (mc-check-sects-align sects sfo nb))
+           (vec nil "section offset/alignment invariant violated" nb 0 0 0 0 0 0 0 0 0 0))
+          ((not (and (fx= (fx+ (at dsym 1) (fx+ (at dsym 3) (at dsym 5))) (at sym 1))
+                     (fx= (fx+ (at sym 2) (at sym 3)) nb)))
+           (vec nil "LC_SYMTAB/LC_DYSYMTAB count or strtab tail mismatch" nb 0 0 0 0 0 0 0 0 0 0))
+          (t
+           (let* ((tsz (at tsec 3)) (tfo (at tsec 4)) (tro (at tsec 6)) (tnr (at tsec 7))
+                  (symoff (at sym 0)) (nsyms (at sym 1))
+                  (ap (mc-text-atoms bs symoff 0 nsyms tsz nil tsz))
+                  (roots (car ap)) (main-end (cdr ap))
+                  (rv (i64-vec-from-list roots))
+                  (rem0 (if (and (pairp roots) (fx= (car roots) 0)) (cdr roots) roots))
+                  (rr (mc-scan-relocs bs tro 0 tnr nsyms 0 nil 0 0 (map))))
+             (if (not (at rr 0))
+               (vec nil "text relocs invalid/unsorted" nb tsz tnr (at rr 1) (at rr 2) (len roots) 0 0 0 0 main-end)
+               (let ((ta (mc-audit-text bs tfo 0 tsz rv rem0 0 (at rr 3) 0 0 0 0)))
+                 (vec (at ta 0) (at ta 1) nb tsz tnr (at rr 1) (at rr 2) (len roots)
+                      (at ta 2) (at ta 3) (at ta 4) (at ta 5) main-end))))))))))
+
+;; Build compiler-side synthetic driver for Mach-O boundary sweeps (ADR/LDR64/LDR32/LDRSW, ADDEND absorption,
+;; negative controls) and the live `qemu-aarch64` ELF exercising the 5-bit packed Darwin `ALIEN_GC_STATS` unpacker.
+(def- mk-synth-driver-src ((ps any) (gc-elf str)) -> str
+  (cat
+    "(def mc-nops (n acc) (if (fx<= n 0) (bytes-concat acc) (mc-nops (fx- n 1) (cons (bytes-u32 3573751839) acc))))\n"
+    "(def mc-mk-short (path pad-words mode self-ov dup-p ext-p) !fs-rw\n"
+    "  (let* ((w0 (bytes-u32 (fxor 2415919104 5)))\n"
+    "         (w1 (bytes-u32 (cond ((eq mode 'ldr64) (fxor 4181721088 (fxor (fxshl 5 5) 5)))\n"
+    "                              ((eq mode 'ldr32) (fxor 3107979264 (fxor (fxshl 5 5) 5)))\n"
+    "                              ((eq mode 'ldrsw) (fxor 3112173568 (fxor (fxshl 5 5) 5)))\n"
+    "                              (t (fxor 2432696320 (fxor (fxshl 5 5) 5))))))\n"
+    "         (retw (bytes-u32 3596550144))\n"
+    "         (nops (mc-nops pad-words nil))\n"
+    "         (tgt-off (if self-ov 0 (fx+ 8 (fx* pad-words 4))))\n"
+    "         (text (bytes-concat (list w0 w1 nops retw retw)))\n"
+    "         (k1 (cond ((eq mode 'ldr64) 'a64-ldst64-lo12)\n"
+    "                   ((or (eq mode 'ldr32) (eq mode 'ldrsw)) 'a64-ldst32-lo12)\n"
+    "                   (t 'a64-add-lo12)))\n"
+    "         (sk (if ext-p 'ext 'text))\n"
+    "         (tnm (if ext-p \"ext_sym\" \".L_t\"))\n"
+    "         (r0 (xa-obj-mk-treloc 0 'a64-adrp sk tnm 0 4))\n"
+    "         (r1 (xa-obj-mk-treloc 4 k1 sk tnm 0 8))\n"
+    "         (trels (if dup-p (list r0 r0 r1) (list r0 r1)))\n"
+    "         (locs (if ext-p (list (xa-obj-mk-sym \"fn_s\" 'text 0 0 'func))\n"
+    "                 (list (xa-obj-mk-sym \"fn_s\" 'text 0 0 'func) (xa-obj-mk-sym tnm 'text tgt-off 0 'func))))\n"
+    "         (exts (if ext-p (list \"ext_sym\") nil))\n"
+    "         (b (xa-obj-mk-bundle \"aarch64\" \"darwin\" \"macho64\" nil \"\" 0 0 text \"\" 0 trels nil locs nil exts)))\n"
+    "    (xa-obj-macho-emit-file b path)))\n"
+    "(def mc-mk-addend (path sym-nm sym-off add1 add2 with-drel with-leaf) !fs-rw\n"
+    "  (let* ((w0 (bytes-u32 (fxor 2415919104 5)))\n"
+    "         (w1 (bytes-u32 (fxor 2432696320 (fxor (fxshl 5 5) 5))))\n"
+    "         (retw (bytes-u32 3596550144))\n"
+    "         (text (bytes-concat (list w0 w1 w0 w1 retw)))\n"
+    "         (data (bytes-concat (list (bytes-u64 11) (bytes-u64 22) (bytes-u64 33))))\n"
+    "         (trels (list (xa-obj-mk-treloc 0 'a64-adrp 'data sym-nm add1 4)\n"
+    "                      (xa-obj-mk-treloc 4 'a64-add-lo12 'data sym-nm add1 8)\n"
+    "                      (xa-obj-mk-treloc 8 'a64-adrp 'data sym-nm add2 12)\n"
+    "                      (xa-obj-mk-treloc 12 'a64-add-lo12 'data sym-nm add2 16)))\n"
+    "         (drels (if with-drel (list (xa-obj-mk-dreloc 16 'data sym-nm 0)) nil))\n"
+    "         (locs (if (fx= sym-off 0)\n"
+    "                 (list (xa-obj-mk-sym \"fn_a\" 'text 0 0 'func) (xa-obj-mk-sym sym-nm 'data 0 8 'obj))\n"
+    "                 (list (xa-obj-mk-sym \"fn_a\" 'text 0 0 'func) (xa-obj-mk-sym \"d_root\" 'data 0 8 'obj)\n"
+    "                       (xa-obj-mk-sym sym-nm 'data sym-off 8 'obj))))\n"
+    "         (b0 (xa-obj-mk-bundle \"aarch64\" \"darwin\" \"macho64\" nil \"\" 0 0 text data 0 trels drels locs nil nil))\n"
+    "         (b (if with-leaf (xa-be-leaf-gm-set b0 \"LEAF\" nil) b0)))\n"
+    "    (xa-obj-macho-emit-file b path)))\n"
+    "(def mc-mk-dead-strip (path) !fs-rw\n"
+    "  (let* ((b-epi (bytes-u32 (fxor 335544320 8)))\n"
+    "         (bl0 (bytes-u32 2483027968))\n"
+    "         (nopw (bytes-u32 3573751839))\n"
+    "         (retw (bytes-u32 3596550144))\n"
+    "         (text (bytes-concat (list b-epi nopw nopw retw bl0 nopw nopw retw nopw retw)))\n"
+    "         (trels (list (xa-obj-mk-treloc 16 'a64-call26 'ext \"unused_dependency\" 0 20)))\n"
+    "         (locs (list (xa-obj-mk-sym \"__xa_a64_epi_0\" 'text 32 8 'func)))\n"
+    "         (globs (list (xa-obj-mk-sym \"keep\" 'text 0 16 'func)\n"
+    "                      (xa-obj-mk-sym \"dead\" 'text 16 16 'func)))\n"
+    "         (b (xa-obj-mk-bundle \"aarch64\" \"darwin\" \"macho64\" nil \"\" 0 0 text \"\" 0 trels nil locs globs '(\"unused_dependency\"))))\n"
+    "    (xa-obj-macho-emit-file b path)))\n"
+    "(def mc-mk-bignum-drel (path) !fs-rw\n"
+    "  (let* ((w0 (bytes-u32 (fxor 2415919104 5)))\n"
+    "         (w1 (bytes-u32 (fxor 2432696320 (fxor (fxshl 5 5) 5))))\n"
+    "         (retw (bytes-u32 3596550144))\n"
+    "         (text (bytes-concat (list w0 w1 retw retw)))\n"
+    "         (data (bytes-u64 0))\n"
+    "         (trels (list (xa-obj-mk-treloc 0 'a64-adrp 'text \".L_bn\" 0 4)\n"
+    "                      (xa-obj-mk-treloc 4 'a64-add-lo12 'text \".L_bn\" 0 8)))\n"
+    "         (drels (list (xa-obj-mk-dreloc 0 'text \"fn_bn\" 2305843009213693952)))\n"
+    "         (locs (list (xa-obj-mk-sym \"fn_bn\" 'text 0 0 'func) (xa-obj-mk-sym \".L_bn\" 'text 12 0 'func)))\n"
+    "         (b (xa-obj-mk-bundle \"aarch64\" \"darwin\" \"macho64\" nil \"\" 0 0 text data 0 trels drels locs nil nil)))\n"
+    "    (xa-obj-macho-emit-file b path)))\n"
+    "(def mc-mk-l64-straddle (path) !fs-rw\n"
+    "  (let* ((w0 (bytes-u32 (fxor 2415919104 5)))\n"
+    "         (w1 (bytes-u32 (fxor 4181721088 (fxor (fxshl 5 5) 5))))\n"
+    "         (retw (bytes-u32 3596550144))\n"
+    "         (text (bytes-concat (list w0 w1 retw retw retw retw)))\n"
+    "         (trels (list (xa-obj-mk-treloc 0 'a64-adrp 'text \".L_s8\" 0 4)\n"
+    "                      (xa-obj-mk-treloc 4 'a64-ldst64-lo12 'text \".L_s8\" 0 8)))\n"
+    "         (locs (list (xa-obj-mk-sym \"fn_a\" 'text 0 12 'func)\n"
+    "                     (xa-obj-mk-sym \".L_s8\" 'text 8 0 'func)\n"
+    "                     (xa-obj-mk-sym \"fn_b\" 'text 12 12 'func)))\n"
+    "         (b (xa-obj-mk-bundle \"aarch64\" \"darwin\" \"macho64\" nil \"\" 0 0 text \"\" 0 trels nil locs nil nil)))\n"
+    "    (xa-obj-macho-emit-file b path)))\n"
+    "(def mc-mk-dead-strip-past (path) !fs-rw\n"
+    "  (let* ((retw (bytes-u32 3596550144))\n"
+    "         (text (bytes-concat (list (bytes-u32 2483027968) (bytes-u32 335544323) retw retw retw)))\n"
+    "         (data (bytes-concat (list (bytes-u32 0) (bytes-u32 0))))\n"
+    "         (trels (list (xa-obj-mk-treloc 0 'a64-call26 'ext \"unused_dependency\" 0 4)))\n"
+    "         (drels (list (xa-obj-mk-dreloc 0 'text \"__xa_a64_epi_0\" 4)))\n"
+    "         (locs (list (xa-obj-mk-sym \"__xa_a64_epi_0\" 'text 16 4 'func)))\n"
+    "         (globs (list (xa-obj-mk-sym \"dead\" 'text 0 16 'func)\n"
+    "                      (xa-obj-mk-sym \"keep\" 'data 0 8 'obj)))\n"
+    "         (b (xa-obj-mk-bundle \"aarch64\" \"darwin\" \"macho64\" nil \"\" 0 0 text data 0 trels drels locs globs '(\"unused_dependency\"))))\n"
+    "    (xa-obj-macho-emit-file b path)))\n"
+    "(def mc-mk-gc-stats-elf (path) !fs-rw\n"
+    "  (let* ((gc-ks \"GC_COLLECTIONS|MINOR|MAJOR|ALLOC_BYTES|LIVE_BYTES|WEAK_SWEPT|TRUE_PEAK_LIVE|PEAK_LOS|ARENA_PEAK|\")\n"
+    "         (kinit (xa-be-a64-emit-pack5-loop 1 gc-ks 0 (len gc-ks) 320 nil))\n"
+    "         (kv (xa-be-a64-emit-darwin-gc-kv-helper))\n"
+    "         (prog (append '((lbl \"_start\") (sub-i 31 31 464))\n"
+    "                 (append kinit\n"
+    "                   (append '((add-i 19 31 0) (mov-rr 20 19) (add-i 21 31 320) (movz 6 0 0)\n"
+    "                             (movz 0 0 0) (bl \".Ldarwin_gc_kv\")\n"
+    "                             (movz 0 32768 3) (bl \".Ldarwin_gc_kv\")\n"
+    "                             (movn 0 0 0) (bl \".Ldarwin_gc_kv\")\n"
+    "                             (movz 0 1024 0) (bl \".Ldarwin_gc_kv\")\n"
+    "                             (movz 0 512 0) (bl \".Ldarwin_gc_kv\")\n"
+    "                             (movz 0 2 0) (bl \".Ldarwin_gc_kv\")\n"
+    "                             (movz 0 2048 0) (bl \".Ldarwin_gc_kv\")\n"
+    "                             (movz 0 64 0) (bl \".Ldarwin_gc_kv\")\n"
+    "                             (movz 0 128 0) (bl \".Ldarwin_gc_kv\")\n"
+    "                             (movz 1 10 0) (str-b 1 20 0) (add-i 20 20 1)\n"
+    "                             (sub-r 2 20 19) (mov-rr 1 19) (movz 0 1 0) (movz 8 64 0) (svc 0)\n"
+    "                             (movz 0 0 0) (movz 8 93 0) (svc 0))\n"
+    "                           kv)))))\n"
+    "    (xa-obj-write-file path (xa-chunks-to-bytes (cdr (xa-be-a64-emit-elf prog nil 0))))))\n"
+    "(def mc-run-synth () !fs-rw\n"
+    "  (progn\n"
+    "    (mc-mk-short \"" (at ps 0) "\" 262141 'adr nil nil nil)\n"
+    "    (mc-mk-short \"" (at ps 1) "\" 262142 'adr nil nil nil)\n"
+    "    (mc-mk-short \"" (at ps 2) "\" 262140 'ldr64 nil nil nil)\n"
+    "    (mc-mk-short \"" (at ps 3) "\" 262142 'ldr64 nil nil nil)\n"
+    "    (mc-mk-short \"" (at ps 4) "\" 262141 'ldr32 nil nil nil)\n"
+    "    (mc-mk-short \"" (at ps 5) "\" 262142 'ldr32 nil nil nil)\n"
+    "    (mc-mk-short \"" (at ps 6) "\" 262141 'ldrsw nil nil nil)\n"
+    "    (mc-mk-short \"" (at ps 7) "\" 262142 'ldrsw nil nil nil)\n"
+    "    (mc-mk-short \"" (at ps 8) "\" 4 'ldr64 t nil nil)\n"
+    "    (mc-mk-short \"" (at ps 9) "\" 4 'adr nil t nil)\n"
+    "    (mc-mk-short \"" (at ps 10) "\" 4 'adr nil nil t)\n"
+    "    (mc-mk-addend \"" (at ps 11) "\" \"d_alt\" 8 2 2 nil nil)\n"
+    "    (mc-mk-addend \"" (at ps 12) "\" \"d_prim\" 0 2 2 nil nil)\n"
+    "    (mc-mk-addend \"" (at ps 13) "\" \"xen_0\" 8 2 2 nil nil)\n"
+    "    (mc-mk-addend \"" (at ps 14) "\" \"d_alt\" 8 2 4 nil nil)\n"
+    "    (mc-mk-addend \"" (at ps 15) "\" \"d_alt\" 8 2 2 t nil)\n"
+    "    (mc-mk-addend \"" (at ps 16) "\" \"d_alt\" 16 8 8 nil nil)\n"
+    "    (mc-mk-addend \"" (at ps 17) "\" \"d_alt\" 8 2 2 nil t)\n"
+    "    (mc-mk-addend \"" (at ps 18) "\" \"d_alt\" 16 -4 -4 nil nil)\n"
+    "    (mc-mk-dead-strip \"" (at ps 19) "\")\n"
+    "    (mc-mk-bignum-drel \"" (at ps 20) "\")\n"
+    "    (mc-mk-l64-straddle \"" (at ps 21) "\")\n"
+    "    (mc-mk-dead-strip-past \"" (at ps 22) "\")\n"
+    "    (mc-mk-gc-stats-elf \"" gc-elf "\")\n"
+    "    0))\n"))
+
+;; Compile and execute the synthetic Mach-O & 5-bit unpacker ELF driver.
+(def- run-synth-driver ((alien str) (tmp str)) -> any (!io !fs !exec !try)
+  (let* ((src-p (join-path tmp "mc_driver.aln"))
+         (bin-p (join-path tmp "mc_driver_bin"))
+         (gc-elf (join-path tmp "mc_gc_stats_a64.elf"))
+         (ps (vec (join-path tmp "s_adr_ok.o") (join-path tmp "s_adr_far.o")
+                  (join-path tmp "s_l64_ok.o") (join-path tmp "s_l64_far.o")
+                  (join-path tmp "s_l32_ok.o") (join-path tmp "s_l32_far.o")
+                  (join-path tmp "s_lsw_ok.o") (join-path tmp "s_lsw_far.o")
+                  (join-path tmp "s_l64_ov.o") (join-path tmp "s_dup.o")
+                  (join-path tmp "s_ext.o")
+                  (join-path tmp "a_ok.o") (join-path tmp "a_prim.o")
+                  (join-path tmp "a_xen.o") (join-path tmp "a_conf.o")
+                  (join-path tmp "a_drel.o") (join-path tmp "a_past.o")
+                  (join-path tmp "a_leaf.o") (join-path tmp "a_neg.o")
+                  (join-path tmp "s_dead_strip.o") (join-path tmp "s_bignum_drel.o")
+                  (join-path tmp "s_l64_straddle.o") (join-path tmp "s_dead_strip_past.o")))
+         (all-src (cat (read-file "build/xa_compiler_all.aln") "\n" (mk-synth-driver-src ps gc-elf)))
+         (_ (write-file src-p all-src))
+         (cr (sys-exec (list alien "--file" src-p "--out-elf" bin-p) "")))
+    (if (not (fx= (nth 0 cr) 0))
+      (vec nil (cat "compile driver failed: " (nth 2 cr)) nil "")
+      (let ((rr (sys-exec (list bin-p "--call" "mc-run-synth") "")))
+        (if (not (fx= (nth 0 rr) 0))
+          (vec nil (cat "run driver failed: " (nth 2 rr)) nil "")
+          (progn (sys-exec (list "/bin/chmod" "+x" gc-elf) "") (vec t "" ps gc-elf)))))))
+
+;; Read the `n_value` of local symbol index `idx` from Mach-O64 `.o` at `path`.
+(def- read-sym-nval ((path str) (idx i64)) -> i64 !fs-ro
+  (let* ((bs (read-file path))
+         (p (mc-parse-cmds bs 32 (mc-u32 bs 16) nil -1 nil nil nil))
+         (symoff (at (at p 2) 0)))
+    (mc-u64 bs (fx+ symoff (fx+ (fx* idx 16) 8)))))
+
+;; Probe for a Mach-O capable `ld64.lld` command prefix (`LD64_LLD` env, `ld64.lld`, or `ld.lld`/`lld` with `-flavor darwin`).
+(def- find-ld64-lld () -> any (!fs-ro !exec)
+  (let* ((e (env-or "LD64_LLD" ""))
+         (c0 (if (and (fx> (len e) 0) (sh/exec-p e)) (list e) nil))
+         (w1 (if (null c0) (sh/which "ld64.lld") nil))
+         (c1
+           (cond
+             ((not (null c0)) c0)
+             ((stringp w1) (list w1))
+             (t nil)))
+         (w2 (if (null c1) (sh/which "ld.lld") nil))
+         (c2
+           (cond
+             ((not (null c1)) c1)
+             ((stringp w2) (list w2 "-flavor" "darwin"))
+             (t nil)))
+         (w3 (if (null c2) (sh/which "lld") nil))
+         (cmd
+           (cond
+             ((not (null c2)) c2)
+             ((stringp w3) (list w3 "-flavor" "darwin"))
+             (t nil))))
+    (if (null cmd)
+      nil
+      (let* ((hr (sys-exec (append cmd (list "--help")) ""))
+             (ht (cat (nth 1 hr) (nth 2 hr))))
+        (if (and (fx= (nth 0 hr) 0) (s/contains ht "dead_strip") (s/contains ht "platform_version"))
+          cmd nil)))))
+
+;; Run one `ld64.lld -dead_strip` link check verifying `rc == 0` and `_unused_dependency` is absent from the dylib.
+(def- check-ld64-dead-strip ((st any) (ld64 (list str)) (obj-p str) (out-dl str) (label str)) -> any (!io !fs-ro !exec)
+  (let* ((lr (sys-exec (append ld64 (list "-arch" "arm64" "-platform_version" "macos" "14.0" "14.0"
+                                          "-dylib" "-dead_strip" "-exported_symbol" "_keep" "-o" out-dl obj-p)) ""))
+         (ok-rc (fx= (nth 0 lr) 0))
+         (raw-ok (if ok-rc (not (s/contains (read-file out-dl) "unused_dependency")) nil)))
+    (mc-chk st (and ok-rc raw-ok) label (cat "rc=" (str (nth 0 lr)) " " (nth 2 lr)))))
+
+;; Check the extra regression fixtures (negative addend, `-dead_strip` atom isolation + one-past-end dreloc + optional
+;; `ld64.lld`, 64-bit bignum `dreloc`, and cross-atom `LDR64-lit` end-byte guard).
+(def- check-extra-synth ((st any) (ps any) (tmp str)) -> any (!io !fs !fs-ro !exec)
+  (let* ((aneg (audit-macho (at ps 18))) (nv-neg (read-sym-nval (at ps 18) 2))
+         (ds (audit-macho (at ps 19)))
+         (bn (audit-macho (at ps 20)))
+         (lstr (audit-macho (at ps 21)))
+         (dsp (audit-macho (at ps 22)))
+         (st (mc-chk st (and (at aneg 0) (fx= (at aneg 5) 0) (fx= (at aneg 4) 4) (fx= nv-neg 44))
+               (cat "ADDEND absorb pos (negative): N_ALT_ENTRY __data+16-4 yields 0 ADDENDs, n_value=" (str nv-neg) " (32+12)")
+               (cat "nadd=" (str (at aneg 5)) " nv=" (str nv-neg))))
+         (st (mc-chk st (and (at ds 0) (fx= (at ds 7) 3) (fx= (at ds 6) 2))
+               "-dead_strip helper isolation: _keep/_dead/__xa_a64_epi_0 keep 3 atoms and 2 BRANCH26 relocs"
+               (cat "atoms=" (str (at ds 7)) " b26=" (str (at ds 6)))))
+         (st (mc-chk st (and (at dsp 0) (fx= (at dsp 7) 2) (fx= (at dsp 6) 2))
+               "-dead_strip one-past-end dreloc (_keep -> __xa_a64_epi_0+4): keeps 2 atoms and 2 BRANCH26 relocs"
+               (cat "atoms=" (str (at dsp 7)) " b26=" (str (at dsp 6)))))
+         (st (mc-chk st (and (at bn 0) (fx= (at bn 4) 0) (fx= (at bn 8) 1))
+               "64-bit bignum dreloc (2^61) emits cleanly with 0 overflow and folds same-atom ADRP+ADD -> ADR+NOP"
+               (cat (at bn 1) " nrel=" (str (at bn 4)) " adr=" (str (at bn 8)))))
+         (st (mc-chk st (and (at lstr 0) (fx= (at lstr 4) 2) (fx= (at lstr 9) 0) (fx>= (at lstr 7) 2))
+               "neg: cross-atom LDR64-lit end-byte straddling atom boundary must NOT fold (2 relocs)"
+               (cat "nrel=" (str (at lstr 4)) " l64=" (str (at lstr 9)) " atoms=" (str (at lstr 7)))))
+         (ld64 (find-ld64-lld)))
+    (if (null ld64)
+      (let ((st (mc-skip-opt st "live ld64.lld -dead_strip link (helper isolation): ld64.lld not found")))
+        (mc-skip-opt st "live ld64.lld -dead_strip link (one-past-end dreloc): ld64.lld not found"))
+      (let ((st (check-ld64-dead-strip st ld64 (at ps 19) (join-path tmp "dead_strip.dylib")
+                  "live ld64.lld -dead_strip links _keep -> __xa_a64_epi_0 without _unused_dependency (rc=0)")))
+        (check-ld64-dead-strip st ld64 (at ps 22) (join-path tmp "dead_strip_past.dylib")
+          "live ld64.lld -dead_strip links _keep -> __xa_a64_epi_0+4 without _unused_dependency (rc=0)")))))
+
+;; Validate all synthetic short-reloc & `ARM64_RELOC_ADDEND` boundary / negative-control `.o` files.
+(def- check-synth-objs ((st any) (ps any) (tmp str)) -> any (!io !fs !fs-ro !exec)
+  (let* ((r0 (audit-macho (at ps 0))) (r1 (audit-macho (at ps 1)))
+         (r2 (audit-macho (at ps 2))) (r3 (audit-macho (at ps 3)))
+         (r4 (audit-macho (at ps 4))) (r5 (audit-macho (at ps 5)))
+         (r6 (audit-macho (at ps 6))) (r7 (audit-macho (at ps 7)))
+         (r8 (audit-macho (at ps 8))) (r9 (audit-macho (at ps 9)))
+         (r10 (audit-macho (at ps 10)))
+         (a0 (audit-macho (at ps 11))) (a1 (audit-macho (at ps 12)))
+         (a2 (audit-macho (at ps 13))) (a3 (audit-macho (at ps 14)))
+         (a4 (audit-macho (at ps 15))) (a5 (audit-macho (at ps 16)))
+         (a6 (audit-macho (at ps 17)))
+         (b0 (read-file (at ps 0))) (w-adr (mc-u32 b0 480)) (wn-adr (mc-u32 b0 484))
+         (b2 (read-file (at ps 2))) (w-l64 (mc-u32 b2 480)) (wn-l64 (mc-u32 b2 484))
+         (b4 (read-file (at ps 4))) (w-l32 (mc-u32 b4 480)) (wn-l32 (mc-u32 b4 484))
+         (b6 (read-file (at ps 6))) (w-lsw (mc-u32 b6 480)) (wn-lsw (mc-u32 b6 484))
+         (nv-ok (read-sym-nval (at ps 11) 2))
+         (st (mc-chk st (and (at r0 0) (fx= (at r0 4) 0) (fx= (at r0 8) 1)
+                             (fx= (mc-pcrel-tgt w-adr 0) 1048572) (fx= wn-adr 3573751839))
+               "synth ADR +1048572: 0 relocs, exact target 1048572, NOP pad"
+               (cat "nrel=" (str (at r0 4)) " tgt=" (str (mc-pcrel-tgt w-adr 0)))))
+         (st (mc-chk st (and (at r1 0) (fx= (at r1 4) 2) (fx= (at r1 8) 0))
+               "synth ADR +1048576 (OOR): falls back to ADRP+ADD (2 relocs)" (cat "nrel=" (str (at r1 4)))))
+         (st (mc-chk st (and (at r2 0) (fx= (at r2 4) 0) (fx= (at r2 9) 1)
+                             (fx= (mc-pcrel-tgt w-l64 0) 1048568) (fx= wn-l64 3573751839))
+               "synth LDR64-lit +1048568: 0 relocs, exact target 1048568, NOP pad"
+               (cat "nrel=" (str (at r2 4)) " tgt=" (str (mc-pcrel-tgt w-l64 0)))))
+         (st (mc-chk st (and (at r3 0) (fx= (at r3 4) 2) (fx= (at r3 9) 0))
+               "synth LDR64-lit +1048576 (OOR): falls back to ADRP+LDR64 (2 relocs)" (cat "nrel=" (str (at r3 4)))))
+         (st (mc-chk st (and (at r4 0) (fx= (at r4 4) 0) (fx= (at r4 10) 1)
+                             (fx= (mc-pcrel-tgt w-l32 0) 1048572) (fx= wn-l32 3573751839))
+               "synth LDR32-lit +1048572 (4B-aligned): 0 relocs, exact target 1048572, NOP pad"
+               (cat "nrel=" (str (at r4 4)) " tgt=" (str (mc-pcrel-tgt w-l32 0)))))
+         (st (mc-chk st (and (at r5 0) (fx= (at r5 4) 2) (fx= (at r5 10) 0))
+               "synth LDR32-lit +1048576 (OOR): falls back to ADRP+LDR32 (2 relocs)" (cat "nrel=" (str (at r5 4)))))
+         (st (mc-chk st (and (at r6 0) (fx= (at r6 4) 0) (fx= (at r6 11) 1)
+                             (fx= (mc-pcrel-tgt w-lsw 0) 1048572) (fx= wn-lsw 3573751839))
+               "synth LDRSW-lit +1048572 (4B-aligned): 0 relocs, exact target 1048572, NOP pad"
+               (cat "nrel=" (str (at r6 4)) " tgt=" (str (mc-pcrel-tgt w-lsw 0)))))
+         (st (mc-chk st (and (at r7 0) (fx= (at r7 4) 2) (fx= (at r7 11) 0))
+               "synth LDRSW-lit +1048576 (OOR): falls back to ADRP+LDRSW (2 relocs)" (cat "nrel=" (str (at r7 4)))))
+         (st (mc-chk st (and (at r8 0) (fx= (at r8 4) 2) (fx= (at r8 9) 0))
+               "neg: self-overlapping LDR64 target in [off, off+8) must NOT fold (2 relocs)" (cat "nrel=" (str (at r8 4)))))
+         (st (mc-chk st (and (fx= (at r9 4) 3) (fx= (at r9 8) 0))
+               "neg: duplicate reloc at offset 0 must NOT fold (3 relocs)" (cat "nrel=" (str (at r9 4)))))
+         (st (mc-chk st (and (at r10 0) (fx= (at r10 4) 2) (fx= (at r10 8) 0))
+               "neg: external symbol ADRP+ADD must NEVER fold (2 relocs)" (cat "nrel=" (str (at r10 4)))))
+         (st (mc-chk st (and (at a0 0) (fx= (at a0 5) 0) (fx= (at a0 4) 4) (fx= nv-ok 42))
+               (cat "ADDEND absorb pos: N_ALT_ENTRY __data+2 yields 0 ADDEND relocs, n_value=" (str nv-ok) " (32+8+2)")
+               (cat "nadd=" (str (at a0 5)) " nv=" (str nv-ok))))
+         (st (mc-chk st (and (at a1 0) (fx= (at a1 5) 4))
+               "ADDEND absorb neg: primary atom root at offset 0 retains all 4 ADDEND relocs" (cat "nadd=" (str (at a1 5)))))
+         (st (mc-chk st (and (at a2 0) (fx= (at a2 5) 4))
+               "ADDEND absorb neg: xen_0 debug/export symbol retains all 4 ADDEND relocs" (cat "nadd=" (str (at a2 5)))))
+         (st (mc-chk st (and (at a3 0) (fx= (at a3 5) 4))
+               "ADDEND absorb neg: conflicting addends (+2 vs +4) retain all 4 ADDEND relocs" (cat "nadd=" (str (at a3 5)))))
+         (st (mc-chk st (and (at a4 0) (fx= (at a4 5) 4))
+               "ADDEND absorb neg: dreloc-referenced symbol retains all 4 ADDEND relocs" (cat "nadd=" (str (at a4 5)))))
+         (st (mc-chk st (and (at a5 0) (fx= (at a5 5) 4))
+               "ADDEND absorb neg: past-end (off+add == sec_sz) retains all 4 ADDEND relocs" (cat "nadd=" (str (at a5 5)))))
+         (st (mc-chk st (and (at a6 0) (fx= (at a6 5) 4))
+               "ADDEND absorb neg: __ALIEN,__leaf object retains all 4 ADDEND relocs" (cat "nadd=" (str (at a6 5))))))
+    (check-extra-synth st ps tmp)))
+
+;; Compile one Darwin Mach-O target via `./build/alien` and run full audit.
+(def- build-and-audit ((alien str) (extra (list str)) (src str) (out-o str)) -> any (!fs-ro !exec)
+  (let ((r (sys-exec (append (list alien "--target" "aarch64-apple-darwin")
+                       (append extra (list "--lib-dir" "lib" "--file" src "--out-obj" out-o))) "")))
+    (if (not (fx= (nth 0 r) 0))
+      (vec nil (cat "compile failed: " (nth 2 r)) 0 0 0 0 0 0 0 0 0 0 0)
+      (audit-macho out-o))))
+
+;; E2E trampoline & `-Os` epilogue-outlining parity fixture (>8-arg, >16-arg fixed+var, xa-try, catch-return, spawn, CLI args).
+(def- tramp-e2e-src () -> str
+  (cat
+    "(def- sum-list (xs acc) (if (null xs) acc (sum-list (cdr xs) (+ acc (car xs)))))\n"
+    "(def- mk-seq (n base acc) (if (<= n 0) acc (mk-seq (- n 1) base (cons (+ base n) acc))))\n"
+    "(def sum10 (a b c d e f g h i j) (+ a b c d e f g h i j))\n"
+    "(def sum-var (&rest xs) (sum-list xs 0))\n"
+    "(def- apply-dyn (f xs) (apply f xs))\n"
+    "(def thr-w (dst) (!actors) (send dst 73))\n"
+    "(def- ret-h (x) (if (> x 0) (return-val 88) 0))\n"
+    "(def- ret-a (x) (catch-return (progn (with-arena (ret-h x)) 0)))\n"
+    "(def- ret-p (x) (catch-return (progn (ret-h x) 0)))\n"
+    "(def- epi-nil (x) (if (> x 0) nil (if (< x -5) nil nil)))\n"
+    "(def- epi-zero (x) (if (> x 0) 0 (if (< x -5) 0 0)))\n"
+    "(def- epi-neg1 (x) (if (> x 0) -1 (if (< x -5) -1 -1)))\n"
+    "(def- epi-k42 (x) (if (> x 0) 42 (if (< x -5) 42 42)))\n"
+    "(def xa-cli-main () (!io !try !actors)\n"
+    "  (let* ((f10 (lambda (a b c d e f g h i j) (+ a b c d e f g h i j)))\n"
+    "         (f18 (lambda (a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 b0 b1 b2 b3 b4 b5 b6 b7)\n"
+    "                (+ (+ (+ (+ a0 a1) (+ a2 a3)) (+ (+ a4 a5) (+ a6 a7)))\n"
+    "                   (+ (+ (+ a8 a9) (+ b0 b1)) (+ (+ b2 b3) (+ b4 b5)))\n"
+    "                   (+ b6 b7))))\n"
+    "         (r1 (apply f10 '(1 2 3 4 5 6 7 8 9 10)))\n"
+    "         (r2 (apply sum10 '(10 20 30 40 50 60 70 80 90 100)))\n"
+    "         (r3 (apply sum-var '(2 4 6 8 10 12 14 16 18 20)))\n"
+    "         (r4 (apply-dyn f18 (mk-seq 18 100 nil)))\n"
+    "         (r5 (apply-dyn + (mk-seq 20 0 nil)))\n"
+    "         (tok (xa-try (lambda () (+ 40 2))))\n"
+    "         (ter (xa-try (lambda () (error \"boom\"))))\n"
+    "         (cr1 (ret-a 1))\n"
+    "         (cr2 (ret-p 1))\n"
+    "         (ep (list (epi-nil 1) (epi-zero 1) (epi-neg1 1) (epi-k42 1)))\n"
+    "         (me (self))\n"
+    "         (_ (spawn thr-w (list me)))\n"
+    "         (rt (recv)))\n"
+    "    (print (format-sexp (list r1 r2 r3 r4 r5 (at tok 0) (at tok 1) (at ter 0) cr1 cr2 ep rt (cli-args))))))\n"))
+
+;; Resolve `qemu-aarch64` strictly via `QEMU_AARCH64` env override or `PATH` (never hardcoded paths).
+(def- find-qemu-a64 () -> any (!fs-ro !exec)
+  (let ((qenv (env-or "QEMU_AARCH64" "")))
+    (if (and (fx> (len qenv) 0) (sh/exec-p qenv)) qenv (sh/which "qemu-aarch64"))))
+
+;; Run live `qemu-aarch64` E2E verification of the 5-bit Darwin `ALIEN_GC_STATS` unpacker and trampoline `-O1/-O2/-Os/GC64K` parity.
+(def- run-qemu-e2e ((st any) (alien str) (qemu any) (tmp str) (gc-elf str)) -> any (!io !fs !exec)
+  (if (null qemu)
+    (mc-skip st "live qemu-aarch64 E2E checks: qemu-aarch64 not found on PATH/QEMU_AARCH64")
+    (let* ((want-gc "GC_COLLECTIONS=0 MINOR=9223372036854775808 MAJOR=18446744073709551615 ALLOC_BYTES=1024 LIVE_BYTES=512 WEAK_SWEPT=2 TRUE_PEAK_LIVE=2048 PEAK_LOS=64 ARENA_PEAK=128\n")
+           (rgc (if (fx> (len gc-elf) 0) (sys-exec (list qemu gc-elf) "") (list -1 "" "no gc elf")))
+           (st (mc-chk st (and (fx= (nth 0 rgc) 0) (equal (nth 1 rgc) want-gc))
+                 "live qemu-aarch64 5-bit packed Darwin ALIEN_GC_STATS key unpacker matches exact byte-for-byte output"
+                 (cat "rc=" (str (nth 0 rgc)) " got=" (nth 1 rgc))))
+           (src (join-path tmp "tramp_e2e.aln"))
+           (_ (write-file src (tramp-e2e-src)))
+           (b1 (join-path tmp "e2e_o1")) (b2 (join-path tmp "e2e_o2"))
+           (bs (join-path tmp "e2e_os")) (bg (join-path tmp "e2e_gc64k"))
+           (c1 (sys-exec (list alien "--target" "aarch64-linux" "-O1" "--file" src "--bin" b1) ""))
+           (c2 (sys-exec (list alien "--target" "aarch64-linux" "-O2" "--file" src "--bin" b2) ""))
+           (cs (sys-exec (list alien "--target" "aarch64-linux" "-Os" "--file" src "--bin" bs) ""))
+           (cg (sys-exec (list alien "--target" "aarch64-linux" "-O2" "--gc-size" "65536" "--file" src "--bin" bg) ""))
+           (r1 (if (fx= (nth 0 c1) 0) (sys-exec (list qemu b1 "--" "alpha" "beta") "") (list 1 "" "build -O1 fail")))
+           (r2 (if (fx= (nth 0 c2) 0) (sys-exec (list qemu b2 "--" "alpha" "beta") "") (list 1 "" "build -O2 fail")))
+           (rs (if (fx= (nth 0 cs) 0) (sys-exec (list qemu bs "--" "alpha" "beta") "") (list 1 "" "build -Os fail")))
+           (rg (if (fx= (nth 0 cg) 0) (sys-exec (list qemu bg "--" "alpha" "beta") "") (list 1 "" "build gc64k fail")))
+           (want "(55 550 110 1971 210 ok 42 err 88 88 (nil 0 -1 42) 73 (\"alpha\" \"beta\"))")
+           (v1 (s/trim (nth 1 r1))) (v2 (s/trim (nth 1 r2))) (vs (s/trim (nth 1 rs))) (vg (s/trim (nth 1 rg))))
+      (mc-chk st (and (fx= (nth 0 r1) 0) (fx= (nth 0 r2) 0) (fx= (nth 0 rs) 0) (fx= (nth 0 rg) 0)
+                      (equal v1 want) (equal v1 v2) (equal v1 vs) (equal v1 vg))
+        "live qemu-aarch64 trampolines & -Os epilogue outlining -O1==-O2==-Os==GC64K exact parity"
+        (cat "rc=" (str (nth 0 r1)) "/" (str (nth 0 r2)) "/" (str (nth 0 rs)) "/" (str (nth 0 rg))
+             " got=" v1 " / " vs)))))
+
+;; Entry point: run full Darwin Mach-O compaction audit, synthetic boundary sweeps, and live QEMU E2E suite.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((alien (env-or "ALIEN" "./build/alien"))
+        (qemu (find-qemu-a64)))
+    (sh/with-temp-dir "a64-macho-compact"
+      (lambda ((tmp str))
+        (let* ((st (vec 0 0 0))
+               (h-o2 (build-and-audit alien '("-O2") "examples/hello_pure.aln" (join-path tmp "hello_o2.o")))
+               (h-os (build-and-audit alien '("-Os") "examples/hello_pure.aln" (join-path tmp "hello_os.o")))
+               (h-lb (build-and-audit alien '("--lib" "-O2") "examples/hello_pure.aln" (join-path tmp "hello_lib_o2.o")))
+               (h-ls (build-and-audit alien '("--lib" "-Os") "examples/hello_pure.aln" (join-path tmp "hello_lib_os.o")))
+               (h-fs (build-and-audit alien '("--lib" "--function-sections" "-O2") "examples/hello_pure.aln" (join-path tmp "hello_fs.o")))
+               (c-os (build-and-audit alien '("-Os") "examples/crypto_ct_verified.aln" (join-path tmp "crypto_os.o")))
+               (d-os (build-and-audit alien '("-Os") "bench/perf_guard/awfy/DeltaBlue.aln" (join-path tmp "db_os.o")))
+               (b-os (build-and-audit alien '("-Os") "bench/perf_guard/browser_rt.aln" (join-path tmp "br_os.o")))
+               (st (mc-chk st (and (at h-o2 0) (fx<= (at h-o2 2) 103500) (fx<= (at h-o2 3) 75520)
+                                   (fx<= (at h-o2 12) 600) (fx<= (at h-o2 5) 2))
+                     (cat "darwin hello -O2 compacted Mach-O (bytes=" (str (at h-o2 2)) " text=" (str (at h-o2 3))
+                          " _main=" (str (at h-o2 12)) " addend=" (str (at h-o2 5)) ")")
+                     (cat (at h-o2 1) " bytes=" (str (at h-o2 2)) " text=" (str (at h-o2 3)) " addend=" (str (at h-o2 5)))))
+               (st (mc-chk st (and (at h-os 0) (fx<= (at h-os 2) 84500) (fx<= (at h-os 3) 58200)
+                                   (fx<= (at h-os 5) 2) (fx<= (at h-os 7) 10) (fx<= (at h-os 6) 80))
+                     (cat "darwin hello -Os outliner atom coalescing + ADDEND absorb (bytes=" (str (at h-os 2))
+                          " text=" (str (at h-os 3)) " atoms=" (str (at h-os 7)) " b26=" (str (at h-os 6)) ")")
+                     (cat (at h-os 1) " bytes=" (str (at h-os 2)) " atoms=" (str (at h-os 7)) " b26=" (str (at h-os 6)))))
+               (st (mc-chk st (and (at h-lb 0) (fx<= (at h-lb 5) 2) (fx>= (at h-lb 8) 3))
+                     (cat "darwin hello --lib -O2 compacted (" (str (at h-lb 2)) " B, adr=" (str (at h-lb 8))
+                          ", addend=" (str (at h-lb 5)) ")")
+                     (at h-lb 1)))
+               (st (mc-chk st (and (at h-ls 0) (fx<= (at h-ls 5) 2) (fx>= (at h-ls 8) 3) (fx<= (at h-ls 7) 16))
+                     (cat "darwin hello --lib -Os compacted (" (str (at h-ls 2)) " B, adr=" (str (at h-ls 8))
+                          ", atoms=" (str (at h-ls 7)) ")")
+                     (at h-ls 1)))
+               (st (mc-chk st (and (at h-fs 0) (fx> (at h-fs 7) 5))
+                     (cat "darwin hello --lib --function-sections preserves atom splitting (atoms=" (str (at h-fs 7)) ")")
+                     (cat (at h-fs 1) " atoms=" (str (at h-fs 7)))))
+               (st (mc-chk st (and (at c-os 0) (fx<= (at c-os 2) 71500) (fx<= (at c-os 5) 2) (fx<= (at c-os 7) 12))
+                     (cat "darwin crypto -Os compacted (" (str (at c-os 2)) " B, atoms=" (str (at c-os 7)) ")")
+                     (at c-os 1)))
+               (st (mc-chk st (and (at d-os 0) (fx<= (at d-os 2) 78500) (fx<= (at d-os 5) 2) (fx<= (at d-os 7) 12))
+                     (cat "darwin DeltaBlue -Os compacted (" (str (at d-os 2)) " B, atoms=" (str (at d-os 7)) ")")
+                     (at d-os 1)))
+               (st (mc-chk st (and (at b-os 0) (fx<= (at b-os 2) 638000) (fx<= (at b-os 5) 2))
+                     (cat "darwin browser_rt -Os compacted & -dead_strip safe (" (str (at b-os 2)) " B, atoms=" (str (at b-os 7)) ")")
+                     (cat (at b-os 1) " bytes=" (str (at b-os 2)) " atoms=" (str (at b-os 7)))))
+               (sr (run-synth-driver alien tmp))
+               (st (if (not (at sr 0))
+                     (mc-chk st nil "synthetic Mach-O boundary & ADDEND driver" (at sr 1))
+                     (check-synth-objs st (at sr 2) tmp)))
+               (st (run-qemu-e2e st alien qemu tmp (if (at sr 0) (at sr 3) ""))))
+          (progn
+            (print (cat "=== a64_macho_compact_test: "
+                        (cond ((fx> (at st 1) 0) "FAILED") ((fx> (at st 2) 0) "PASSED-WITH-SKIPS") (t "PASSED"))
+                        " (PASS=" (str (at st 0)) " FAIL=" (str (at st 1)) " SKIP=" (str (at st 2)) ") ==="))
+            (if (fx= (at st 1) 0) 0 1)))))))

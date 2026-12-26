@@ -1638,7 +1638,7 @@
     ((and lib-p (not uses-jit-p) (xa-cmod-o2-strict-p cmod0))
      (let* ((rt1 (xa-be-a64-fold-lib-os-traps rt-irs nil))
             (skip-m (xa-obj-a64-lib-o2-hot-skip-loop rt1 (map)))
-            (res (xa-be-a64-outline-epilogues-pair rt1 nil skip-m "__xa_a64_epi_")))
+            (res (xa-be-a64-outline-epilogues-pair-opts rt1 nil skip-m "__xa_a64_epi_" nil)))
        (list (nth 0 res) u-irs (nth 2 res))))
     (t (list rt-irs u-irs nil))))
 

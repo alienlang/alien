@@ -6,6 +6,13 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- Compacted AArch64 Mach-O object emission and Darwin trampoline/epilogue codegen (`src/obj/xa_obj_macho.aln`,
+  `src/be/a64/xa_be_a64_tramp.aln`, `src/air/rt/xa_air_rt_link_b.aln`): added intra-atom ADRP+ADD -> ADR+NOP,
+  LDR-literal, and `ARM64_RELOC_ADDEND` folding with `-dead_strip` atom isolation, 5-bit packed `ALIEN_GC_STATS`
+  key unpacking, and `-Os` epilogue outlining, shrinking `hello_darwin_a64` by `-1,840 B` at `-O2` and
+  `-4,352 B` at `-Os` (`-23,696 B` on `browser_rt -Os`) with `0` `.bss` growth and `0` x86-64 drift; verified
+  by `tests/multi_target/aarch64/a64_macho_compact_test.aln`, `xa-air-rt-selftest`, `alien-ir-verify`, and
+  AArch64 TV binding (68/68 tamper kills).
 - Optimized AArch64 NEON media-leaf and branch-tail codegen (`src/be/a64/xa_be_a64_media_leaf.aln`,
   `src/be/a64/xa_be_a64_prog_a.aln`, `src/be/a64/xa_be_a64_prog_b.aln`): added guarded NEON copy-elision
   (`vN != vD` / `vM != vD`) and typed branch-tail dedup keys, shrinking `hello_darwin_a64 -O2` by `-256 B`

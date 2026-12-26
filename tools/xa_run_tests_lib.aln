@@ -155,6 +155,7 @@
       "tests/multi_target/aarch64/a64_rt_par_r5_test.aln"
       "tests/multi_target/aarch64/a64_macho_short_tramp_test.aln"
       "tests/multi_target/aarch64/a64_p3_sched_abi_test.aln"
+      "tests/multi_target/aarch64/a64_macho_compact_test.aln"
       "tests/multi_target/aarch64/a64_isel_fusion_test.aln"
       "tests/multi_target/aarch64/a64_isel_term_opt_test.aln"
       "tests/multi_target/aarch64/w4sd_a64_peep_opt_test.aln"
