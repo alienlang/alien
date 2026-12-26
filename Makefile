@@ -2438,9 +2438,10 @@ verify-audio-rt: build/alien-compiler build/alien build/alien-run build/alien-le
 	test -f bench/verify/audio_rt/AdspHelpers.lean; \
 	MUTANT_JOBS="$(MUTANT_JOBS)" build/alien-run --lib-dir lib --lib-dir tools/scripts tests/audio_rt/run_audio_rt_tests.aln --lean-only --require-lean
 
-# Run AlienDW warehouse regression suite.
+# Run AlienDW warehouse regression suite and open-format interop test (a [SKIP] when its engines are absent).
 test-dw: build/alien-compiler build/alien build/alien-run build/alien-ir-verify
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./tests/run_pkg_test.aln dw
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib bench/dw/test_w7d_open_interop.aln
 
 # Run AlienTouch consolidated mobile/Wasm/AOT test suite (including opt-in AlienTouch Kit).
 test-touch: build/alien-compiler build/alien build/alien-ir-verify build/alien-run build/alien-verify build/alien-fmt build/alien-lean
