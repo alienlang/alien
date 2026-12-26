@@ -6,6 +6,9 @@
 
 (import acr_net :as net)
 (import acr_quic :as q)
+(import acr_quic_crypto :as qc)
+(import acr_quic_wire :as qw)
+(import acr_tls :as tls)
 (import acr_actor_helpers :only (sleep-ms))
 
 ;; Abort with label unless ok holds.
@@ -67,8 +70,49 @@
             (q/quic-close c 0 "")
             (cat "window=" (str w) " datagrams=" (str (car seen)) " bytes=" (str (cdr seen)))))))))
 
+;; Drain available UDP replies from fd until 200 ms of silence.
+(def- recv-replies ((fd i64) (acc (list str))) -> (list str) !io
+  (let ((r (net/acr-udp-recv-from-opt fd 4096 200)))
+    (if (null r) (reverse acc) (recv-replies fd (cons (car r) acc)))))
+
+;; True when any datagram in ds parses as a Handshake long-header packet (ptype 2).
+(def- has-handshake-pkt ((ds (list str))) -> bool
+  (if (null ds) nil
+    (let ((h (q/quic-parse-header (car ds) 8)))
+      (if (and (not (null h)) (q/qhdr-long h) (fx= (q/qhdr-ptype h) 2)) t (has-handshake-pkt (cdr ds))))))
+
+;; RFC 9000 Section 14.1: a server MUST discard any client Initial carried in a UDP datagram smaller than
+;; 1200 bytes, including subsequent Initials after the first 1200-byte Initial registered the DCID.
+(def- test-short-second-initial-discarded () -> bool (!io !actors !fs-ro)
+  (let* ((id (q/quic-new-identity))
+         (l (q/quic-listen "127.0.0.1" 0 (q/quic-server-config id "t99")))
+         (b (net/acr-udp-bind-opt "127.0.0.1" 0)))
+    (if (or (null l) (null b))
+      (error "t99_acr_quic_window FAIL: short-initial setup")
+      (let* ((dcid "12345678")
+             (ch (qc/tls-build-ch (sha256 "t99-rnd") (tls/x25519-base (sha256 "t99-priv")) "t99"
+                   (qw/tp-bytes 15 "peerscid") 0))
+             (half (fx/ (len ch) 2))
+             (c1 (q/FCrypto 0 (sub ch 0 half)))
+             (c2 (q/FCrypto half (sub ch half (len ch))))
+             (ck (q/quic-derive-aes128-keys (car (q/quic-initial-secrets dcid))))
+             (p1 (q/quic-protect-long 0 dcid "peerscid" "" 0 -1
+                   (q/quic-encode-frames (list c1 (q/FPadding (fx- 1162 (len (q/quic-encode-frame c1)))))) ck))
+             (p2 (q/quic-protect-long 0 dcid "peerscid" "" 1 -1 (q/quic-encode-frames (list c2)) ck))
+             (_s1 (net/acr-udp-send-to-opt (car b) "127.0.0.1" (q/quic-listener-port l) p1 0))
+             (_r1 (recv-replies (car b) nil))
+             (_s2 (net/acr-udp-send-to-opt (car b) "127.0.0.1" (q/quic-listener-port l) p2 0))
+             (r2 (recv-replies (car b) nil))
+             (got-hs (has-handshake-pkt r2)))
+        (q/quic-listener-close l)
+        (net/acr-udp-close (car b))
+        (check (cat "RFC 9000 Section 14.1: server must discard subsequent <1200 B client Initial (p2="
+                    (str (len p2)) " B triggered Handshake flight)")
+          (not got-hs))))))
+
 ;; Entry point.
 (def xa-cli-main () -> i64 (!io !actors !fs-ro)
+  (test-short-second-initial-discarded)
   (let* ((id (q/quic-new-identity)) (l (q/quic-listen "127.0.0.1" 0 (q/quic-server-config id "t99")))
          (cb (net/acr-udp-bind-opt "127.0.0.1" 0)) (sb (net/acr-udp-bind-opt "127.0.0.1" 0)))
     (if (or (null l) (null cb) (null sb)) (error "t99_acr_quic_window FAIL: setup")
