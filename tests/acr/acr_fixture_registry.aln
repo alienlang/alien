@@ -315,6 +315,7 @@
     (list "win64_acr_live"
           "win64_dirty_cancel"
           "win64_fiber_abi"
+          "win64_msg_memory"
           "win64_wait_races"
           "win64_winsock_reactor"))
 

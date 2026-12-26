@@ -45,6 +45,7 @@ jobs:
             tests/acr/win64/win64_fiber_abi.aln
             tests/acr/win64/win64_wait_races.aln
             tests/acr/win64/win64_dirty_cancel.aln
+            tests/acr/win64/win64_msg_memory.aln
             tests/acr/win64/win64_winsock_reactor.aln
             tests/acr/t01_basic_ping_pong.aln
             tests/acr/t02_cpu_hog_fairness.aln
@@ -131,13 +132,13 @@ jobs:
           $lines = @(Get-Content -LiteralPath live.log)
           $notes = @($lines | Where-Object { $_ -match '^(\[SKIP\]|\[FAIL\]|PASSED|FAILED|win64_acr_live:|  linker:|  sdk:)' })
           "### $env:OPT, $env:LINKER", '', '```text', $notes, '```' | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
-          # Require all 38 live cases to pass with 0 failures (allowing 37 only when the runner itself
+          # Require all 41 live cases to pass with 0 failures (allowing 40 only when the runner itself
           # lacks active CET shadow stacks and prints the exact fiber-abi/strict-cet skip notice).
           $cetSkipped = ($lines -contains '[SKIP] fiber-abi/strict-cet: strict shadow stacks are not active on this machine')
-          $ok38 = ($lines -match '^(PASSED|PASSED-WITH-SKIPS) win64_acr_live: 38 passed, 0 failed').Count -gt 0
-          $ok37 = $cetSkipped -and (($lines -match '^PASSED-WITH-SKIPS win64_acr_live: 37 passed, 0 failed').Count -gt 0)
-          if ($code -ne 0 -or (-not $ok38 -and -not $ok37)) {
-            throw "Live suite failed with status $code (expected 38 passed, 0 failed, or 37 with strict-cet hardware skip)"
+          $ok41 = ($lines -match '^(PASSED|PASSED-WITH-SKIPS) win64_acr_live: 41 passed, 0 failed').Count -gt 0
+          $ok40 = $cetSkipped -and (($lines -match '^PASSED-WITH-SKIPS win64_acr_live: 40 passed, 0 failed').Count -gt 0)
+          if ($code -ne 0 -or (-not $ok41 -and -not $ok40)) {
+            throw "Live suite failed with status $code (expected 41 passed, 0 failed, or 40 with strict-cet hardware skip)"
           }
       - name: Keep child output after a failure
         if: failure()

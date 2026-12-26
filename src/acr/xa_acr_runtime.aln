@@ -1257,12 +1257,16 @@ ret pick))))"))
       (call-void "rt_w1s_chk_cap" 32) (tailcall "rt_acr_send" pid msg))))
 
 ;; VirtualFree releases whole reservations only. Message slabs are therefore kept at their high-water
-;; mark, and descriptor magazines carry no slab or TC-pool accounting.
+;; mark, and descriptor magazines carry no slab or TC-pool accounting. All free 4 KiB message pages share the
+;; stock list (xa-acr-win-page-list), whose pages are never unmapped here either. The common encoder takes an
+;; actor's page from this pool but frees it with the stock routine when the message outgrows it or cannot be
+;; encoded, so with a list of its own the pool would lose a page to every such message.
 (def- xa-acr-win-mail-pools ()
   '((routine "rt_acr_win_msg_give" ((first i64) (last i64) (n i64)) -> () (attrs noguard)
-      (let ((lk i64 (sym-addr "acr_msg_lock")))
+      (let ((lk i64 (sym-addr "rt_msg_slab_lock")))
         (@spin lk)
-        (@s last 0 (@gl "acr_msg_head")) (@gs "acr_msg_head" first) (@gs "acr_msg_cnt" (+ (@gl "acr_msg_cnt") n))
+        (@s last 0 (@gl "rt_msg_slab_head")) (@gs "rt_msg_slab_head" first)
+        (@gs "rt_msg_slab_cnt" (+ (@gl "rt_msg_slab_cnt") n))
         (@unspin lk)))
     (routine "rt_acr_msg_alloc_fresh" ((ms i64) (cap i64) (nsz i64)) -> (i64) (attrs noguard)
       (let ((bm i64 (call "rt_pal_mmap_anon_raw" 65536)) (k i64 1))
@@ -1357,13 +1361,20 @@ ret pick))))"))
   (if (null sigs) (reverse acc)
     (xa-acr-win-shared-sigs (cdr sigs) wanted (if (xa-acr-has wanted (caar sigs)) (cons (car sigs) acc) acc))))
 
+;; Point the shared pool bodies at the stock list of message pages.
+(def- xa-acr-win-page-list ()
+  '(((sym-addr "acr_msg_lock") . (sym-addr "rt_msg_slab_lock"))
+    ((sym-addr "acr_msg_head") . (sym-addr "rt_msg_slab_head"))
+    ((sym-addr "acr_msg_cnt") . (sym-addr "rt_msg_slab_cnt"))))
+
 ;; Shared bodies plus the Windows mailbox, pools and entry. A remote identity is never reachable here.
 (def- xa-acr-win-actor-forms ()
   (xa-append-fast
     (xa-acr-win-rewrite (xa-append-fast (xa-acr-win-sched-shared (xa-acr-reactor-forms) (xa-acr-win-clock-names) nil)
                        (xa-acr-win-sched-shared (xa-acr-rt-forms) (xa-acr-win-shared-names) nil))
-      '(((data "acr_d_node_msg_no_peer") . (data "acr_d_msg_net_err"))
-        ((call-void "rt_fatal_str" (data "acr_d_msg_killed")) . (call-void "rt_acr_win_self_kill"))))
+      (xa-append-fast (xa-acr-win-page-list)
+        '(((data "acr_d_node_msg_no_peer") . (data "acr_d_msg_net_err"))
+          ((call-void "rt_fatal_str" (data "acr_d_msg_killed")) . (call-void "rt_acr_win_self_kill")))))
     (xa-acr-rt-core-expand
       (xa-acr-rt-concat
         (list (xa-acr-win-mail-wake) (xa-acr-win-mail-deliver) (xa-acr-win-mail-take) (xa-acr-win-mail-recv)

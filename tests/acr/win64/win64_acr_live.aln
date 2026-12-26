@@ -38,6 +38,7 @@
 (extern-c wal-kill "TerminateProcess" ((process i64) (code u32)) -> i32)
 (extern-c wal-code "GetExitCodeProcess" ((process i64) (code c-ptr)) -> i32)
 (extern-c wal-times "GetProcessTimes" ((process i64) (created c-ptr) (exited c-ptr) (kernel c-ptr) (user c-ptr)) -> i32)
+(extern-c wal-memory "K32GetProcessMemoryInfo" ((process i64) (counters c-ptr) (size u32)) -> i32)
 (extern-c wal-policy "GetProcessMitigationPolicy" ((process i64) (policy u32) (buf c-ptr) (size i64)) -> i32)
 (extern-c wal-attr-init "InitializeProcThreadAttributeList" ((attrs c-ptr) (count u32) (flags u32) (size c-ptr)) -> i32)
 (extern-c wal-attr-set "UpdateProcThreadAttribute" ((attrs c-ptr) (flags u32) (key i64) (value c-ptr) (size i64) (prev c-ptr) (got c-ptr)) -> i32)
@@ -59,6 +60,7 @@
 ;;   mode   plain  capture output in a file
 ;;          stall  leave its output pipe unread until the child creates its release file
 ;;          peer   give the child a port whose raw peer half-closes and then counts what arrives
+;;          mem    like plain, with at most 64 MiB of peak working set
 ;;          cet    like plain, but under strict hardware shadow stacks or not at all
 ;;   cpu    least child CPU time as a percentage of wall time, zero for no demand. Above 100 needs two threads
 ;;          running at once.
@@ -66,9 +68,9 @@
   (name str) (exe str) (args (list str)) (env (list (pair str str))) (ms i64)
   (code i64) (out str) (err str) (mode sym) (cpu i64))
 
-;; What happened to a child. note is an error of the runner's own side: a peer, pipe or creation failure.
+;; What happened to a child. peak is its largest working set in KiB, measured in plain runs only. note is an error of the runner's own side: a peer, pipe or creation failure.
 (struct LiveRun
-  (ended sym) (code i64) (out str) (err str) (ms i64) (cpu i64) (cet str) (note str))
+  (ended sym) (code i64) (out str) (err str) (ms i64) (cpu i64) (cet str) (note str) (peak i64))
 
 ;;; Win32 values -------------------------------------------------------------------------------------------
 
@@ -281,11 +283,6 @@
       ((fx= (left-ms deadline) 0) 'timeout)
       (t 'run))))
 
-;; Plain children need no service while they run.
-(def- await-plain ((proc i64) (deadline i64)) -> sym (!io !ffi)
-  (let ((r (poll-child proc 60000 deadline)))
-    (if (eq r 'run) (await-plain proc deadline) r)))
-
 ;; Read what a pipe holds now, without blocking.
 (def- drain-pipe ((rd i64) (buf int) (acc (list str))) -> (list str) !ffi
   (let* ((ok (fx> (wal-peek rd 0 0 0 (ffi-ptr-add buf 65536) 0) 0))
@@ -366,6 +363,19 @@
 (def- peer-bytes () -> str
   (cat "after-fin:" (repeat-to (repeat-to "backpressure-0123456789-abcdefghijklm" 65536) 16777216)))
 
+;; Largest working set so far of a running child in KiB, or 0 when Windows does not say.
+(def- child-peak ((proc i64)) -> i64 !ffi
+  (let ((buf (ffi-alloc-buf 72)))
+    (ffi-write-i32 buf 0 72)
+    (let ((kib (if (fx> (wal-memory proc buf 72) 0) (fx/ (ffi-read-i64 buf 8) 1024) 0)))
+      (ffi-free-buf buf 72)
+      kib)))
+
+;; Wait for a child that needs no service, sampling its memory: Wine has no figure for one that already ended.
+(def- await-peak ((proc i64) (deadline i64) (peak i64)) -> (pair sym i64) (!io !ffi)
+  (let* ((now (child-peak proc)) (most (if (fx> now peak) now peak)) (r (poll-child proc 10 deadline)))
+    (if (eq r 'run) (await-peak proc deadline most) (cons r most))))
+
 ;; Kill what is still running, then gather status, times and captures. The process handle is closed here.
 (def- finish ((proc i64) (ended sym) (cet str) (out str) (err i64) (note str)) -> LiveRun !ffi
   (if (eq ended 'exit) nil
@@ -375,11 +385,11 @@
          (times (child-times proc)))
     (ffi-free-buf buf 8)
     (wal-close proc)
-    (make-LiveRun (if ok ended 'broken) code out (read-capture err) (car times) (cdr times) cet note)))
+    (make-LiveRun (if ok ended 'broken) code out (read-capture err) (car times) (cdr times) cet note 0)))
 
 ;; A child that never ran.
 (def- not-run ((why str)) -> LiveRun
-  (make-LiveRun 'unstarted 0 "" "" 0 0 "unknown" why))
+  (make-LiveRun 'unstarted 0 "" "" 0 0 "unknown" why 0))
 
 ;; Run a child whose output goes to a file. In peer mode extra holds the raw listener.
 (def- run-file ((args (list str)) (dir str) (ms i64) (ls i64) (strict bool)) -> LiveRun (!io !ffi)
@@ -395,7 +405,8 @@
       (t
        (let* ((cet (cet-state proc)) (deadline (fx+ (sys-time-ns) (fx* ms 1000000)))
               (buf (ffi-alloc-buf 65544))
-              (r (if (fx< ls 0) (vec (await-plain proc deadline) "" "") (await-peer proc deadline ls -1 0 buf nil "")))
+              (end (if (fx< ls 0) (await-peak proc deadline 0) (cons 'run 0)))
+              (r (if (fx< ls 0) (vec (car end) "" "") (await-peer proc deadline ls -1 0 buf nil "")))
               (note (cond
                       ((not (equal (at r 2) "")) (at r 2))
                       ((or (fx< ls 0) (equal (at r 1) (peer-bytes))) "")
@@ -403,7 +414,7 @@
                               (str (len (peer-bytes))))))))
          (ffi-free-buf buf 65544)
          (let ((run (finish proc (at r 0) cet "" err note)))
-           (LiveRun-with-out run (read-capture out))))))))
+           (LiveRun-with-peak (LiveRun-with-out run (read-capture out)) (cdr end))))))))
 
 ;; Run a child against a real Windows anonymous pipe, draining continuously without stalling.
 (def- run-pipe ((args (list str)) (dir str) (ms i64)) -> LiveRun (!io !ffi)
@@ -552,6 +563,8 @@
      (cat "exit status " (str (LiveRun-code r)) ", expected " (str (LiveCase-code c))))
     ((not (match-case-out c out)) "unexpected standard output")
     ((not (matches (LiveCase-err c) 0 (LiveRun-err r) 0)) "unexpected standard error")
+    ((and (eq (LiveCase-mode c) 'mem) (or (fx= (LiveRun-peak r) 0) (fx> (LiveRun-peak r) 65536)))
+     (cat "peak working set was " (str (LiveRun-peak r)) " KiB, expected 1 to 65536"))
     ((fx< (LiveRun-cpu r) (LiveCase-cpu c))
      (cat "CPU time was " (str (LiveRun-cpu r)) "% of wall time, expected at least " (str (LiveCase-cpu c)) "%"))
     (t "")))
@@ -582,6 +595,9 @@
 ;; Waves 2, 4 and 5. In args, @dir is an empty directory, @release a path in it and @port the raw peer.
 (def- port-cases () -> (list LiveCase)
   (let* ((abi "win64_fiber_abi.exe") (waits "win64_wait_races.exe") (dirty "win64_dirty_cancel.exe") (net "win64_winsock_reactor.exe")
+         (memory (lambda ((mode str) (env (list (pair str str)))) -> LiveCase
+                   (make-LiveCase (cat "msg-memory/" mode) "win64_msg_memory.exe" (list mode) env 120000 0
+                     (cat "PASS win64_msg_memory: mode=" mode "\n") "" 'mem 0)))
          (abi-ok "PASS win64_fiber_abi: actors=16 rounds=12 depth=400 values=8 cleanup=ok crash=ok\n")
          (files-ok "PASS win64_dirty_cancel: mode=files bodies=5 writers=24 reopens=5000 closures=ok errors=ok\n")
          (net-ok "PASS win64_winsock_reactor: mode=loopback clients=140 packets=4 rebinds=120 kills=5 queries=200\n"))
@@ -608,6 +624,9 @@
         "PASS win64_wait_races: mode=print lines=60\n" "" 'print-atom 0)
       (make-LiveCase "wait-races/print-big-w4" waits '("print-big") (sched 4 0 0 0) 60000 0
         "PASS win64_wait_races: mode=print-big lines=60\n" "" 'print-big 0)
+      (memory "send" (sched 2 0 64 0))
+      (memory "refuse" (cons (cons "ALIEN_ACR_MAX_MBOX" "4") (sched 2 0 64 0)))
+      (memory "kill" (sched 4 0 64 0))
       (plain "dirty/files-w1" dirty '("files" "@dir") (sched 1 0 0 0) 90000 files-ok)
       (plain "dirty/files-w4-budget1" dirty '("files" "@dir") (sched 4 1 64 0) 90000 files-ok)
       (plain "dirty/cleanup-w1" dirty '("cleanup" "@dir") (sched 1 0 0 0) 60000
