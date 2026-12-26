@@ -17,6 +17,8 @@
  *  3. Round 2: wrapped text heights where content width < round-1 width.
  *  4. Intrinsic heights bottom-up, heights + positions top-down (VSTACK flex,
  *     SCROLL_VIEW column with PROP_SCROLL_CONTENT_H, ZSTACK/BOX overlay).
+ *  Steps 2 and 4 share one tree walk (lay_assign); the passes over the
+ *  children of a node are Typed Alien-S in am_layout_leaf_s.aln.
  *  5. LazyList windows, then rows laid out at (list_w, item_h) with steps 1-4.
  */
 #include "am_runtime.h"
@@ -25,41 +27,59 @@
 #pragma GCC visibility push(hidden)
 int64_t am_layout_s_flex_positions(const int64_t *sizes, int64_t n, int64_t inner, int64_t gap,
                                    int64_t justify, int64_t *out);
-int64_t am_layout_s_place_lines(int64_t align, int64_t wrap, int64_t avail, int64_t gap, int64_t *buf, int64_t n);
-int64_t am_layout_s_line(const int64_t *items, int64_t n, int64_t inner, int64_t gap);
 int64_t am_layout_s_size(const uint32_t *style, int64_t height, int64_t content, int64_t inner, int64_t align);
-int64_t am_layout_s_position(uint32_t *node, int64_t align, int64_t x, int64_t y, int64_t dx, int64_t dy);
-int64_t am_layout_s_mirror(uint32_t *nodes, int64_t n, int64_t width);
 int64_t am_layout_s_scroll(int64_t top, int64_t bottom, int64_t extent, int64_t scale);
 int64_t am_layout_s_flex_resolve(const int64_t *items, int64_t n, int64_t inner, int64_t gaps,
                                 int64_t *sizes, uint8_t *flags, uint32_t *indices, int64_t *work);
+int64_t am_layout_s_flex(uint8_t *slab_base, int64_t slab_len, int64_t base, int64_t node, int64_t aux, int64_t n,
+                         const int64_t *tmp, int64_t *sizes, int64_t *pos, uint32_t *indices, uint8_t *flags,
+                         int64_t *work, int64_t inner, int64_t gap, int64_t justify, int64_t mode);
+int64_t am_layout_s_widths(uint8_t *slab_base, int64_t slab_len, int64_t base, int64_t node, int64_t aux, int64_t n,
+                           int64_t inner, int64_t align);
+int64_t am_layout_s_lines(const uint8_t *slab_base, int64_t slab_len, int64_t node, int64_t aux, int64_t n,
+                          int64_t *tmp, int64_t lines, int64_t column, int64_t inner, int64_t gap, int64_t bits);
+int64_t am_layout_s_place(uint8_t *slab_base, int64_t slab_len, int64_t base, int64_t node, int64_t aux, int64_t n,
+                          const int64_t *tmp, int64_t kind, const uint32_t *parent, int64_t w, int64_t h,
+                          int64_t lines, int64_t rtl);
+int64_t am_layout_s_window(const uint8_t *in_base, int64_t in_len, uint8_t *o_base, int64_t o_len);
 #pragma GCC visibility pop
-_Static_assert(AM_ERR_OVERFLOW == -2 && AM_Q4_COORD_MIN == -536870912 && AM_Q4_COORD_MAX == 536870911 &&
+_Static_assert(AM_OK == 0 && AM_ERR_INVALID == -1 && AM_ERR_OVERFLOW == -2 && AM_ERR_FUEL == -5 &&
+               AM_ERR_VIEWPORT_ROWS == -11 && AM_Q4_COORD_MIN == -536870912 && AM_Q4_COORD_MAX == 536870911 &&
                AM_ALIGN_START == 0 && AM_ALIGN_CENTER == 1 && AM_ALIGN_END == 2 && AM_ALIGN_STRETCH == 3 &&
-               AM_PHYS_SCROLL_MAX_PX * 256 == 1073741824, "layout geometry constants");
-_Static_assert(sizeof(AmTNode) == 144 && _Alignof(AmTNode) == 8 &&
-               sizeof(AmLayoutStyle) == 60 && _Alignof(AmLayoutStyle) == 4, "layout geometry ABI");
-#define Q4_FIELD(T, f, off) (offsetof(T, f) == (off) && _Generic(((T *)0)->f, int32_t: 1, default: 0))
-_Static_assert(Q4_FIELD(AmTNode, x, 44) && Q4_FIELD(AmTNode, y, 48) && Q4_FIELD(AmTNode, w, 52), "node ABI");
-_Static_assert(Q4_FIELD(AmLayoutStyle, w_q4, 0) && Q4_FIELD(AmLayoutStyle, h_q4, 4) &&
-               Q4_FIELD(AmLayoutStyle, min_w_q4, 8) && Q4_FIELD(AmLayoutStyle, max_w_q4, 12) &&
-               Q4_FIELD(AmLayoutStyle, min_h_q4, 16) && Q4_FIELD(AmLayoutStyle, max_h_q4, 20) &&
-               Q4_FIELD(AmLayoutStyle, pad_top_q4, 24) && Q4_FIELD(AmLayoutStyle, pad_right_q4, 28) &&
-               Q4_FIELD(AmLayoutStyle, pad_bot_q4, 32) && Q4_FIELD(AmLayoutStyle, pad_left_q4, 36), "style ABI");
-#undef Q4_FIELD
-_Static_assert(AM_ERR_FUEL == -5 && sizeof(AmFlexItem) == 32 && _Alignof(AmFlexItem) == 8 &&
-               offsetof(AmFlexItem, base) == 0 && offsetof(AmFlexItem, min) == 8 &&
-               offsetof(AmFlexItem, max) == 16 && offsetof(AmFlexItem, grow) == 24 &&
-               offsetof(AmFlexItem, shrink) == 28 && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "flex resolver ABI");
-_Static_assert(_Generic(((AmFlexItem *)0)->base, int64_t: 1, default: 0) &&
-               _Generic(((AmFlexItem *)0)->min, int64_t: 1, default: 0) &&
-               _Generic(((AmFlexItem *)0)->max, int64_t: 1, default: 0) &&
-               _Generic(((AmFlexItem *)0)->grow, int32_t: 1, default: 0) &&
-               _Generic(((AmFlexItem *)0)->shrink, int32_t: 1, default: 0),
-               "flex item field types");
-_Static_assert(AM_OK == 0 && AM_ERR_INVALID == -1 && AM_JUSTIFY_START == 0 && AM_JUSTIFY_CENTER == 1 &&
-               AM_JUSTIFY_END == 2 && AM_JUSTIFY_BETWEEN == 3 && AM_JUSTIFY_AROUND == 4 && AM_JUSTIFY_EVENLY == 5,
-               "layout leaf ABI");
+               AM_JUSTIFY_START == 0 && AM_JUSTIFY_CENTER == 1 && AM_JUSTIFY_END == 2 && AM_JUSTIFY_BETWEEN == 3 &&
+               AM_JUSTIFY_AROUND == 4 && AM_JUSTIFY_EVENLY == 5 && AM_VIEW_VSTACK == 1 && AM_VIEW_HSTACK == 2 &&
+               AM_VIEW_SCROLL_VIEW == 8 && AM_PHYS_SCROLL_MAX_PX * 256 == 1073741824 && AM_MAX_LAZY_ROWS == 256U &&
+               AM_WINDOW_SPAN_MAX_PX * 256 == 536870912 && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "constants");
+#define AT(T, f, off, type) (offsetof(T, f) == (off) && _Generic(((T *)0)->f, type: 1, default: 0))
+_Static_assert(sizeof(AmTNode) == 144 && AT(AmTNode, x, 44, int32_t) && AT(AmTNode, y, 48, int32_t) &&
+               AT(AmTNode, w, 52, int32_t) && AT(AmTNode, h, 56, int32_t) &&
+               offsetof(AmVNodeObj, style) == 64, "nodes");
+_Static_assert(sizeof(AmLayoutStyle) == 60 &&
+               AT(AmLayoutStyle, w_q4, 0, int32_t) && AT(AmLayoutStyle, h_q4, 4, int32_t) &&
+               AT(AmLayoutStyle, min_w_q4, 8, int32_t) && AT(AmLayoutStyle, max_w_q4, 12, int32_t) &&
+               AT(AmLayoutStyle, min_h_q4, 16, int32_t) && AT(AmLayoutStyle, max_h_q4, 20, int32_t) &&
+               AT(AmLayoutStyle, pad_top_q4, 24, int32_t) && AT(AmLayoutStyle, pad_right_q4, 28, int32_t) &&
+               AT(AmLayoutStyle, pad_bot_q4, 32, int32_t) && AT(AmLayoutStyle, pad_left_q4, 36, int32_t) &&
+               AT(AmLayoutStyle, gap_q4, 40, int32_t) && AT(AmLayoutStyle, flex_grow, 44, int32_t) &&
+               AT(AmLayoutStyle, flex_shrink, 48, int32_t) && AT(AmLayoutStyle, flex_basis_q4, 52, int32_t) &&
+               AT(AmLayoutStyle, align_items, 56, uint8_t) && AT(AmLayoutStyle, align_self, 58, uint8_t), "style");
+_Static_assert(sizeof(AmFlexItem) == 32 && AT(AmFlexItem, base, 0, int64_t) && AT(AmFlexItem, min, 8, int64_t) &&
+               AT(AmFlexItem, max, 16, int64_t) && AT(AmFlexItem, grow, 24, int32_t) &&
+               AT(AmFlexItem, shrink, 28, int32_t), "flex item");
+_Static_assert(sizeof(AmLazyIn) == 56 && AT(AmLazyIn, total, 0, uint32_t) && AT(AmLazyIn, item_h, 4, int32_t) &&
+               AT(AmLazyIn, viewport_h, 8, int32_t) && AT(AmLazyIn, display_scale, 12, int32_t) &&
+               AT(AmLazyIn, base_ov, 16, uint16_t) && AT(AmLazyIn, max_ov, 18, uint16_t) &&
+               AT(AmLazyIn, velocity, 20, int32_t) && AT(AmLazyIn, committed_eff, 24, int64_t) &&
+               AT(AmLazyIn, committed_max_scroll, 32, int64_t) && AT(AmLazyIn, committed_jump_seq, 40, uint32_t) &&
+               AT(AmLazyIn, req_jump_seq, 44, uint32_t) && AT(AmLazyIn, req_jump_target, 48, int64_t), "lazy input");
+_Static_assert(sizeof(AmLazyOut) == 56 &&
+               AT(AmLazyOut, max_scroll, 0, int64_t) && AT(AmLazyOut, clamped_scroll, 8, int64_t) &&
+               AT(AmLazyOut, staged_jump_seq, 16, uint32_t) && AT(AmLazyOut, gen_bumped, 20, bool) &&
+               AT(AmLazyOut, new_jump, 21, bool) && AT(AmLazyOut, vis_first, 24, uint32_t) &&
+               AT(AmLazyOut, vis_end, 28, uint32_t) && AT(AmLazyOut, first_idx, 32, uint32_t) &&
+               AT(AmLazyOut, end_idx, 36, uint32_t) && AT(AmLazyOut, content_h, 40, int64_t) &&
+               AT(AmLazyOut, window_origin, 48, int64_t), "lazy output");
+
 /* ========================================================================= */
 /* Flexbox kernel (exported for kernel differential tests)                   */
 /* ========================================================================= */
@@ -79,41 +99,8 @@ int am_flex_positions(const int64_t *sizes, uint32_t n, int64_t inner, int64_t g
 /* LazyList window kernel (TOUCH 4.2 steps 1-4)                         */
 /* ========================================================================= */
 
-static int lazy_compute_window_inner(const AmLazyIn *in, AmLazyOut *o) {
-    am_memset(o, 0, sizeof(*o));
-    int64_t content = (int64_t)in->total * (int64_t)in->item_h;
-    int64_t vh = in->viewport_h < 0 ? 0 : (int64_t)in->viewport_h;
-    int64_t max_scroll = content > vh ? (content - vh) : 0;
-    int64_t eff;
-    if (in->req_jump_seq > in->committed_jump_seq) {
-        eff = am_clamp_i64(in->req_jump_target, 0, max_scroll);
-        o->staged_jump_seq = in->req_jump_seq;
-        o->gen_bumped = true; o->new_jump = true;
-    } else {
-        eff = in->committed_eff;
-        o->staged_jump_seq = in->committed_jump_seq;
-    }
-    int64_t clamped = am_clamp_i64(eff, 0, max_scroll);
-    if (!o->gen_bumped && (clamped < eff || max_scroll < in->committed_max_scroll)) o->gen_bumped = true;
-    o->max_scroll = max_scroll; o->clamped_scroll = clamped; o->content_h = content;
-    if (in->total == 0U || vh == 0) return AM_OK;
-    int64_t ih = in->item_h, vis_first = clamped / ih;
-    int64_t vis_end = (clamped + vh + ih - 1) / ih;
-    if (vis_end > (int64_t)in->total) vis_end = (int64_t)in->total;
-    uint32_t max_rows = am_lazy_max_rows(in->display_scale, in->item_h);
-    if (am_lazy_worst_vis_rows(in->total, (int32_t)vh, in->item_h) > max_rows) return AM_ERR_VIEWPORT_ROWS;
-    int64_t rem = (int64_t)max_rows - (vis_end - vis_first);
-    if (rem < 0) return AM_ERR_VIEWPORT_ROWS;
-    int64_t vel = in->velocity < 0 ? -(int64_t)in->velocity : (int64_t)in->velocity;
-    int64_t ov = (int64_t)in->base_ov + am_clamp_i64(vel / 256, 0, (int64_t)in->max_ov);
-    int64_t ov_top = ov < vis_first ? ov : vis_first;
-    if (rem / 2 < ov_top) ov_top = rem / 2;
-    int64_t ov_bot = ov < ((int64_t)in->total - vis_end) ? ov : ((int64_t)in->total - vis_end);
-    if (rem - ov_top < ov_bot) ov_bot = rem - ov_top;
-    o->vis_first = (uint32_t)vis_first; o->vis_end = (uint32_t)vis_end;
-    o->first_idx = (uint32_t)(vis_first - ov_top); o->end_idx = (uint32_t)(vis_end + ov_bot);
-    o->window_origin = (int64_t)o->first_idx * ih;
-    return AM_OK;
+static int lazy_window(const AmLazyIn *in, AmLazyOut *o) {
+    return (int)am_layout_s_window((const uint8_t *)in, sizeof(*in), (uint8_t *)o, sizeof(*o));
 }
 
 int am_lazy_compute_window(const AmLazyIn *in, AmLazyOut *o) {
@@ -126,7 +113,7 @@ int am_lazy_compute_window(const AmLazyIn *in, AmLazyOut *o) {
             (uint32_t)(AM_SCALE_Q4_MAX - AM_SCALE_Q4_MIN)) {
         return AM_ERR_INVALID;
     }
-    return lazy_compute_window_inner(in, o);
+    return lazy_window(in, o);
 }
 
 /* ========================================================================= */
@@ -260,8 +247,14 @@ typedef struct {
     int32_t bw, iw;       /* base (unclamped) and clamped intrinsic outer width */
     int32_t bh, ih;
     struct { int32_t w, h; } text[2];
-    uint16_t wrap_line;   /* Pass-1 persisted wrap line index. */
+    uint16_t wrap_line;   /* line index in a wrapping stack */
 } LAux;
+_Static_assert(offsetof(LAux, vn) == 0 &&
+               AT(LAux, bw, sizeof(void *), int32_t) && AT(LAux, iw, sizeof(void *) + 4U, int32_t) &&
+               AT(LAux, bh, sizeof(void *) + 8U, int32_t) && AT(LAux, ih, sizeof(void *) + 12U, int32_t) &&
+               AT(LAux, wrap_line, sizeof(void *) + 32U, uint16_t) &&
+               sizeof(LAux) == (sizeof(void *) == 8U ? 48U : 40U), "layout record");
+#undef AT
 
 #if !defined(__wasm__) && defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
 #define AM_LAY_NATIVE_LE_FAST 1
@@ -689,227 +682,86 @@ static int lay_intrinsic(Lay *L, uint32_t idx, bool height) {
     return AM_OK;
 }
 
-static uint8_t lay_align(const AmLayoutStyle *parent, const AmLayoutStyle *child) {
-    return child->align_self != 255U ? child->align_self : parent->align_items;
-}
-
-static int32_t lay_cross_size(const AmLayoutStyle *cs, bool height, int32_t intrinsic, int32_t inner, uint8_t align) {
-    return (int32_t)am_layout_s_size((const uint32_t *)(const void *)cs, height, intrinsic, inner, align);
-}
-
-typedef struct {
-    AmFlexItem *items;
-    int64_t    *sizes;
-    int64_t    *pos;
-    uint8_t    *fl;
-    uint32_t   *un;
-} FlexTmp;
-
-static int lay_flex_tmp(Lay *L, uint32_t n, FlexTmp *t) {
-    AmArena *s = &L->app->scratch;
-    size_t sz_items = am_align8(sizeof(AmFlexItem) * (size_t)n);
-    size_t sz_sizes = 8U * (size_t)n;
-    size_t sz_pos   = 8U * (size_t)n;
-    size_t sz_un    = am_align8(4U * (size_t)n);
-    size_t sz_fl    = am_align8((size_t)n);
-    uint8_t *p = (uint8_t *)am_arena_alloc_raw(s, sz_items + sz_sizes + sz_pos + sz_un + sz_fl);
-    if (p == NULL) return AM_ERR_OOM;
-    t->items = (AmFlexItem *)(void *)p; p += sz_items;
-    t->sizes = (int64_t *)(void *)p;    p += sz_sizes;
-    t->pos   = (int64_t *)(void *)p;    p += sz_pos;
-    t->un    = (uint32_t *)(void *)p;   p += sz_un;
-    t->fl    = p;
-    return AM_OK;
-}
-
-/* Share main-axis input preparation and resolution between rows and columns.
- * Wrapped rows retain line IDs for the height pass. Columns need them only until placement. */
-static int lay_flex(Lay *L, const FlexTmp *t, const AmTNode *n, int32_t inner, int32_t gap,
-                    bool vertical, bool wrap, uint32_t *cols, uint32_t *lines) {
-    uint32_t first = n->first_child, count = n->child_count;
-    for (uint32_t i = 0; i < count; ++i) {
-        const LAux *x = &L->aux[first + i];
-        const AmLayoutStyle *cs = &x->vn->style;
-        AmFlexItem *it = &t->items[i];
-        it->base = cs->flex_basis_q4 >= 0 ? cs->flex_basis_q4 : (vertical ? x->bh : x->bw);
-        it->min = vertical ? cs->min_h_q4 : cs->min_w_q4;
-        it->max = vertical ? cs->max_h_q4 : cs->max_w_q4;
-        it->grow = cs->flex_grow; it->shrink = cs->flex_shrink;
-    }
-    uint32_t line = 0;
-    for (uint32_t start = 0; start < count; ++line) {
-        uint32_t len = count - start;
-        if (wrap) {
-            if (!cols && line > UINT16_MAX) return AM_ERR_FRAME_LIMIT;
-            len = (uint32_t)am_layout_s_line((const int64_t *)(const void *)(t->items + start), len, inner, gap);
-            if (!len || len > count - start) return AM_ERR_INVALID;
-            for (uint32_t i = start; i < start + len; ++i) {
-                if (cols) cols[i] = line;
-                else L->aux[first + i].wrap_line = (uint16_t)line;
+/* Assign widths, or heights and positions, below a root in pre-order. The free scratch holds the flex items, sizes,
+ * positions, indices and flags of one stack, 53 bytes per child. A misplaced child (stop) fails the layout only
+ * after its subtree, so an earlier work error in there still wins. */
+static int lay_assign(Lay *L, uint32_t root, bool height) {
+    const AmArena *scratch = &L->app->scratch;
+    uint8_t *slab = (uint8_t *)L->app, *bytes = scratch->base + scratch->used;
+    int64_t len = (int64_t)L->app->slab_bytes, base = (int64_t)(uintptr_t)slab, *t = (int64_t *)(void *)bytes;
+    for (uint32_t i = root, end = 0, stop = UINT32_MAX;;) {
+        AmTNode *n = &L->nodes[i];
+        uint32_t first = n->first_child, cn = n->child_count; /* lazy lists have no children yet */
+        if (cn != 0U || (height && n->kind == AM_VIEW_SCROLL_VIEW)) {
+            const AmLayoutStyle *s = &L->aux[i].vn->style;
+            bool vertical = n->kind == AM_VIEW_VSTACK, stack = vertical || n->kind == AM_VIEW_HSTACK;
+            int64_t q = (uint8_t *)&L->nodes[first] - slab, a = (uint8_t *)&L->aux[first] - slab, lines = 0, rc = 0;
+            int32_t w = n->w - s->pad_left_q4 - s->pad_right_q4, h = n->h - s->pad_top_q4 - s->pad_bot_q4;
+            uint8_t wrap = !stack || (vertical && s->h_q4 < 0) ? 0U : am_layout_flags_wrap(s->layout_flags);
+            if (w < 0) w = 0;
+            if (h < 0) h = 0;
+            if (stack && vertical == height) {
+                if (53U * (size_t)cn > scratch->cap - scratch->used) return AM_ERR_OOM;
+                rc = am_layout_s_flex(slab, len, base, q, a, cn, t, t + 4U * cn, t + 5U * cn,
+                                      (uint32_t *)(void *)(t + 6U * cn), bytes + 52U * (size_t)cn, &L->ctx->work,
+                                      height ? h : w, s->gap_q4, s->justify, height + 2 * wrap);
+            } else if (!height) {
+                rc = am_layout_s_widths(slab, len, base, q, a, cn, w, s->align_items);
+            }
+            /* The kernel emptied the budget; charge once more to record the trap. */
+            if (rc != 0) return rc == AM_ERR_FUEL ? lay_charge(L, INT64_MAX) : (int)rc;
+            if (height) {
+                if (wrap) {
+                    lines = L->aux[first + cn - 1U].wrap_line + 1;
+                    if (lay_charge(L, lines) != AM_OK) return AM_ERR_FUEL;
+                    rc = am_layout_s_lines(slab, len, q, a, cn, t, lines, vertical, vertical ? w : h, s->gap_q4,
+                                           s->layout_flags);
+                    if (rc != 0) return (int)rc;
+                }
+                rc = am_layout_s_place(slab, len, base, q, a, cn, t, n->kind, (const uint32_t *)(const void *)s, w, h,
+                                       lines, am_layout_flags_rtl(s->layout_flags) ? n->w : -1);
+                if (rc < 0) return (int)rc;
+                if (rc < cn) stop = first + (uint32_t)rc;
+                else if (n->kind == AM_VIEW_SCROLL_VIEW) {
+                    const AmTNode *last = cn != 0U ? &L->nodes[first + cn - 1U] : NULL;
+                    rc = am_layout_s_scroll(s->pad_top_q4, s->pad_bot_q4, last ? (int64_t)last->y + last->h : 0,
+                                            L->app->turn.vp.scale);
+                    if (rc < 0 && cn == 0U) return (int)rc;
+                    if (rc < 0) stop = first + cn - 1U;
+                    n->content_h = rc;
+                    AmTProp *pp = am_tree_find_prop(L->tb, n, AM_PROP_SCROLL_CONTENT_H);
+                    if (pp != NULL) pp->i32 = (int32_t)rc;
+                }
             }
         }
-        int rc = am_flex_resolve(t->items + start, len, inner, (int64_t)gap * (len - 1U),
-                                 t->sizes + start, t->fl, t->un, &L->ctx->work);
-        if (rc != AM_OK) return am_ctx_fail(L->ctx, rc);
-        start += len;
+        if (cn != 0U) { i = first; end = first + cn; continue; }
+        for (;;) {
+            if (i == stop) return AM_ERR_OVERFLOW;
+            if (i == root) return AM_OK;
+            if (++i < end) break;
+            i = L->nodes[i - 1U].parent - 1U;
+            if (i == root) continue;
+            const AmTNode *up = &L->nodes[L->nodes[i].parent - 1U];
+            end = up->first_child + up->child_count;
+        }
     }
-    if (lines != NULL) *lines = line;
-    return AM_OK;
 }
 
-static int lay_assign_w(Lay *L, uint32_t idx, int32_t W) {
-    AmTNode *n = &L->nodes[idx];
-    const AmLayoutStyle *s = &L->aux[idx].vn->style;
-    n->w = W;
-    if (!n->child_count || n->kind == AM_VIEW_LAZY_LIST) return AM_OK;
-    int32_t inner = W - s->pad_left_q4 - s->pad_right_q4;
-    if (inner < 0) inner = 0;
-    size_t mark = L->app->scratch.used;
-    bool row = n->kind == AM_VIEW_HSTACK;
-    FlexTmp t;
-    int rc;
-    if (row) {
-        if ((rc = lay_flex_tmp(L, n->child_count, &t)) != AM_OK) return rc;
-        bool wrap = am_layout_flags_wrap(s->layout_flags) != 0U;
-        if ((rc = lay_flex(L, &t, n, inner, s->gap_q4, false, wrap, NULL, NULL)) != AM_OK) return rc;
-    }
-    for (uint32_t i = 0; i < n->child_count; ++i) {
-        uint32_t c = n->first_child + i;
-        const AmLayoutStyle *cs = &L->aux[c].vn->style;
-        if (row && (rc = lay_check_q4(t.sizes[i])) != AM_OK) return rc;
-        int32_t cw = row ? (int32_t)t.sizes[i] : lay_cross_size(cs, false, L->aux[c].iw, inner, lay_align(s, cs));
-        if (!L->nodes[c].child_count) L->nodes[c].w = cw;
-        else if ((rc = lay_assign_w(L, c, cw)) != AM_OK) return rc;
-    }
-    L->app->scratch.used = mark;
-    return AM_OK;
-}
-
-/* Resolve stacks before descending. Scroll and overlay share the same checked
- * placement, but scroll advances a running origin instead of aligning vertically. */
-static int lay_assign_h(Lay *L, uint32_t idx, int32_t H) {
-    AmTNode *n = &L->nodes[idx];
-    const AmLayoutStyle *s = &L->aux[idx].vn->style;
-    n->h = H;
-    uint32_t base = n->first_child, cn = n->child_count, nlines = 1;
-    bool scroll = n->kind == AM_VIEW_SCROLL_VIEW, vertical = n->kind == AM_VIEW_VSTACK;
-    if (n->kind == AM_VIEW_LAZY_LIST || (!cn && !scroll)) return AM_OK;
-    bool stack = vertical || n->kind == AM_VIEW_HSTACK;
-    uint8_t wrap = am_layout_flags_wrap(s->layout_flags);
-    bool wrapped = stack && wrap && (!vertical || s->h_q4 >= 0);
-    int32_t iw = n->w - s->pad_left_q4 - s->pad_right_q4, ih = H - s->pad_top_q4 - s->pad_bot_q4;
-    if (iw < 0) iw = 0;
-    if (ih < 0) ih = 0;
-    size_t mark = L->app->scratch.used;
-    FlexTmp t;
-    uint32_t *cols = NULL;
-    int64_t *buf = NULL;
-    int rc;
-    if (stack) {
-        if ((rc = lay_flex_tmp(L, cn, &t)) != AM_OK) return rc;
-        if (vertical) {
-            if (wrapped) {
-                cols = am_arena_alloc_raw(&L->app->scratch, (size_t)cn * sizeof(uint32_t));
-                if (!cols) return AM_ERR_OOM;
-            }
-            if ((rc = lay_flex(L, &t, n, ih, s->gap_q4, true, wrapped, cols, &nlines)) != AM_OK) return rc;
-        } else {
-            if (wrapped) nlines += L->aux[base + cn - 1U].wrap_line;
-            for (uint32_t i = 0; i < cn; ++i) t.sizes[i] = L->nodes[base + i].w;
-        }
-    }
-    if (wrapped) {
-        if ((rc = lay_charge(L, (int64_t)nlines)) != AM_OK) return rc;
-        buf = am_arena_alloc_raw(&L->app->scratch, 3U * (size_t)nlines * sizeof(int64_t));
-        if (!buf) return AM_ERR_OOM;
-        am_memset(buf, 0, (size_t)nlines * sizeof(int64_t));
-        for (uint32_t i = 0; i < cn; ++i) {
-            uint32_t c = base + i, ln = vertical ? cols[i] : L->aux[c].wrap_line;
-            int32_t cross = vertical ? L->nodes[c].w : L->aux[c].ih;
-            if (ln < nlines && cross > buf[ln]) buf[ln] = cross;
-        }
-        am_layout_s_place_lines(am_layout_flags_align_content(s->layout_flags), wrap,
-                                vertical ? iw : ih, s->gap_q4, buf, nlines);
-    }
-    int64_t y = s->pad_top_q4, bottom = 0;
-    for (uint32_t i = 0; i < cn; ) {
-        uint32_t j = cn;
-        int64_t cross = vertical ? iw : ih, offset = 0;
-        if (wrapped) {
-            uint32_t ln = vertical ? cols[i] : L->aux[base + i].wrap_line;
-            j = i + 1U;
-            while (j < cn && (vertical ? cols[j] : L->aux[base + j].wrap_line) == ln) j++;
-            cross = buf[2U * nlines + ln];
-            if (!vertical && cross > AM_Q4_COORD_MAX) cross = AM_Q4_COORD_MAX;
-            offset = buf[nlines + ln];
-        }
-        if (stack) am_flex_positions(t.sizes + i, j - i, vertical ? ih : iw, s->gap_q4, s->justify, t.pos + i);
-        for (; i < j; ++i) {
-            uint32_t c = base + i;
-            AmTNode *child = &L->nodes[c];
-            uint8_t align = lay_align(s, &L->aux[c].vn->style);
-            int32_t h = L->aux[c].ih;
-            if (vertical) {
-                if ((rc = lay_check_q4(t.sizes[i])) != AM_OK) return rc;
-                h = (int32_t)t.sizes[i];
-            } else if (!scroll) h = lay_cross_size(&L->aux[c].vn->style, true, h, (int32_t)cross, align);
-            if (!child->child_count && child->kind != AM_VIEW_SCROLL_VIEW) child->h = h;
-            else if ((rc = lay_assign_h(L, c, h)) != AM_OK) return rc;
-            int64_t dx = stack ? (vertical ? cross - child->w : 0) : (int64_t)iw - child->w;
-            int64_t dy = vertical || scroll ? 0 : cross - h;
-            int64_t x = (int64_t)s->pad_left_q4 + (stack && !vertical ? t.pos[i] : offset);
-            int64_t py = y + (vertical ? t.pos[i] : offset);
-            rc = (int)am_layout_s_position((uint32_t *)(void *)child, align, x, py, dx, dy);
+/* Fused measurement rounds and layout passes over the nr roots from node lo on: the views (lo = 0) or the list rows,
+ * whose parents precede lo. Each root already has its position and size. */
+static int lay_subtrees(Lay *L, uint32_t lo, uint32_t nr) {
+    for (uint16_t pass = 0; pass < 4U; ++pass) {
+        bool height = pass > 1U;
+        for (uint32_t i = lo, k = 0; k < nr; ++i) {
+            if (L->nodes[i].parent > lo) continue;
+            int rc = (pass & 1U) ? lay_assign(L, i, height) : lay_intrinsic(L, i, height);
             if (rc != AM_OK) return rc;
-            if (scroll) {
-                if (y + h > bottom) bottom = y + h;
-                y += (int64_t)h + s->gap_q4;
-                if (i + 1U < cn && y > AM_Q4_COORD_MAX) return AM_ERR_OVERFLOW;
-            }
+            ++k;
         }
-    }
-    if (scroll) {
-        int64_t content = am_layout_s_scroll(s->pad_top_q4, s->pad_bot_q4, bottom, L->app->turn.vp.scale);
-        if (content < 0) return (int)content;
-        n->content_h = content;
-        AmTProp *pp = am_tree_find_prop(L->tb, n, AM_PROP_SCROLL_CONTENT_H);
-        if (pp != NULL) pp->i32 = (int32_t)content;
-    }
-    L->app->scratch.used = mark;
-    if (cn && am_layout_flags_rtl(s->layout_flags)) am_layout_s_mirror((uint32_t *)(void *)&L->nodes[base], cn, n->w);
-    return AM_OK;
-}
-
-typedef struct {
-    uint32_t idx;
-    int32_t  x, y, w, h;
-} LRoot;
-
-/* Runs fused measurement rounds + layout passes over a set of independent roots. */
-static int lay_subtrees(Lay *L, const LRoot *roots, uint32_t nr) {
-    int rc;
-    L->misses = 0;
-    for (uint32_t i = 0; i < nr; ++i) {
-        if ((rc = lay_intrinsic(L, roots[i].idx, false)) != AM_OK) return rc;
-    }
-    if (L->misses != 0U) {
-        L->round = 1;
-        return AM_STATUS_MEASURE_PENDING;
-    }
-    for (uint32_t i = 0; i < nr; ++i) {
-        if ((rc = lay_assign_w(L, roots[i].idx, roots[i].w)) != AM_OK) return rc;
-    }
-    for (uint32_t i = 0; i < nr; ++i) {
-        if ((rc = lay_intrinsic(L, roots[i].idx, true)) != AM_OK) return rc;
-    }
-    if (L->misses != 0U) {
-        L->round = 2;
-        return AM_STATUS_MEASURE_PENDING;
-    }
-    for (uint32_t i = 0; i < nr; ++i) {
-        if ((rc = lay_assign_h(L, roots[i].idx, roots[i].h)) != AM_OK) return rc;
-        rc = (int)am_layout_s_position((uint32_t *)(void *)&L->nodes[roots[i].idx], 0, roots[i].x, roots[i].y, 0, 0);
-        if (rc != AM_OK) return rc;
+        if (L->misses != 0U) {
+            L->round = (uint16_t)(1U + height);
+            return AM_STATUS_MEASURE_PENDING;
+        }
     }
     return AM_OK;
 }
@@ -997,7 +849,7 @@ static int lay_index_old_lists(Lay *L) {
     return AM_OK;
 }
 
-static int lay_lists(Lay *L, uint32_t main_count) {
+static int lay_lists(Lay *L, uint32_t main_count, uint32_t *nrows) {
     AmApp *app = L->app;
     AmCodeSlot *slot = &app->code[app->turn.staged_code_slot];
     size_t smark = app->scratch.used;
@@ -1021,7 +873,7 @@ static int lay_lists(Lay *L, uint32_t main_count) {
         const AmStagedScroll *ss = sk != 0U ? &app->staged_scroll[sk - 1U] : NULL;
         if (ss != NULL) { in.committed_eff = ss->scroll_y; in.velocity = ss->velocity; sample = ss->sample_seq; }
         AmLazyOut out;
-        if ((rc = lazy_compute_window_inner(&in, &out)) != AM_OK) break;
+        if ((rc = lazy_window(&in, &out)) != AM_OK) break;
         n->first_idx = out.first_idx; n->end_idx = out.end_idx; n->content_h = out.content_h;
         n->max_scroll = out.max_scroll; n->eff_scroll = out.clamped_scroll;
         n->jump_seq = out.staged_jump_seq; n->velocity = in.velocity; n->last_sample_seq = sample;
@@ -1031,6 +883,7 @@ static int lay_lists(Lay *L, uint32_t main_count) {
         uint32_t rows = out.end_idx - out.first_idx;
         if (n->total_items > 0U && !am_engine_has_render_row(slot)) { rc = AM_ERR_NO_ROW_RENDERER; break; }
         if (rows == 0U) continue;
+        *nrows += rows;
         uint32_t first;
         if ((rc = lay_alloc_nodes(L, rows, &first)) != AM_OK) break;
         n = &L->nodes[i]; n->first_child = first; n->child_count = rows;
@@ -1042,48 +895,14 @@ static int lay_lists(Lay *L, uint32_t main_count) {
             AmVNodeObj *vn = lay_get_vnode_fast(L, row);
             if (vn == NULL) { rc = AM_ERR_INVALID; break; }
             if ((rc = lay_fill(L, first + r, vn, i + 1U, depth + 1U, true)) != AM_OK) break;
-            L->nodes[first + r].key = (int64_t)(fidx + r);
-            L->nodes[first + r].flags |= AM_TN_ROW;
+            AmTNode *rn = &L->nodes[first + r];
+            rn->key = (int64_t)(fidx + r);
+            rn->flags |= AM_TN_ROW;
+            rn->y = (int32_t)r * n->item_h; rn->w = n->w; rn->h = n->item_h;
         }
         if (rc != AM_OK) break;
     }
     app->scratch.used = smark;
-    return rc;
-}
-
-static int lay_rows(Lay *L, uint32_t main_count) {
-    uint32_t total = 0;
-    for (uint32_t i = 0; i < main_count; ++i) {
-        if (L->nodes[i].kind == AM_VIEW_LAZY_LIST) total += L->nodes[i].child_count;
-    }
-    if (total == 0U) return AM_OK;
-    size_t mark = L->app->scratch.used;
-    LRoot *roots = (LRoot *)am_arena_alloc_raw(&L->app->scratch, sizeof(LRoot) * total);
-    if (roots == NULL) return AM_ERR_OOM;
-    uint32_t k = 0;
-    for (uint32_t i = 0; i < main_count; ++i) {
-        AmTNode *n = &L->nodes[i];
-        if (n->kind != AM_VIEW_LAZY_LIST) continue;
-        for (uint32_t r = 0; r < n->child_count; ++r) {
-            int64_t ry = (int64_t)r * n->item_h;
-            int rrc = lay_check_q4(ry);
-            if (rrc != AM_OK) {
-                L->app->scratch.used = mark;
-                return rrc;
-            }
-            roots[k].idx = n->first_child + r;
-            roots[k].x = 0;
-            roots[k].y = (int32_t)ry;
-            roots[k].w = n->w;
-            roots[k].h = n->item_h;
-            k += 1U;
-        }
-    }
-    /* rows are flagged AM_TN_ROW; passes started at a row root must descend */
-    for (uint32_t i = 0; i < k; ++i) L->nodes[roots[i].idx].flags &= (uint8_t)~AM_TN_ROW;
-    int rc = lay_subtrees(L, roots, k);
-    for (uint32_t i = 0; i < k; ++i) L->nodes[roots[i].idx].flags |= AM_TN_ROW;
-    L->app->scratch.used = mark;
     return rc;
 }
 
@@ -1142,8 +961,6 @@ int am_layout_run(AmApp *app) {
     if (rc != AM_OK || (rc = lay_build_roots(&L, t->view_root)) != AM_OK) return rc;
     uint32_t main_count = L.th->node_count;
 
-    LRoot roots[1U + AM_MAX_PRESENT_DEPTH];
-    uint32_t nr = 0;
     int32_t root_x = 0, root_y = t->vp.safe_top, root_w = t->vp.w;
     int64_t content_h64;
     if (store_w3_env) {
@@ -1157,18 +974,18 @@ int am_layout_run(AmApp *app) {
         content_h64 = (int64_t)t->vp.h - (int64_t)t->vp.safe_top - (int64_t)t->vp.safe_bot;
     }
     int32_t content_h = (int32_t)am_clamp_i64(content_h64, 0, AM_Q4_COORD_MAX);
-    if (L.th->main_root != 0U) {
-        roots[nr++] = (LRoot){ L.th->main_root - 1U, root_x, root_y, root_w, content_h };
+    AmTPresent *p = (AmTPresent *)(void *)(L.tb + L.th->present_off);
+    for (uint32_t i = 0; i <= L.th->present_count; ++i) {
+        uint32_t r = i == 0U ? L.th->main_root : p[i - 1U].root;
+        if (r == 0U) continue;
+        AmTNode *n = &L.nodes[r - 1U];
+        n->x = root_x; n->y = root_y; n->w = root_w; n->h = content_h;
+        if (i != 0U && app->profile == AM_PROFILE_UI_V1 && p[i - 1U].pres_kind == AM_PRES_SHEET)
+            n->h = (int32_t)am_clamp_i64((int64_t)t->vp.h - root_y - AM_SHEET_TOP_MARGIN_Q4, 0, AM_Q4_COORD_MAX);
     }
-    for (uint32_t i = 0; i < L.th->present_count; ++i) {
-        AmTPresent *p = (AmTPresent *)(void *)(L.tb + L.th->present_off + 16U * i);
-        int32_t rh = (app->profile == AM_PROFILE_UI_V1 && p->pres_kind == AM_PRES_SHEET)
-            ? (int32_t)am_clamp_i64((int64_t)t->vp.h - (int64_t)root_y - (int64_t)AM_SHEET_TOP_MARGIN_Q4,
-                                    0, AM_Q4_COORD_MAX) : content_h;
-        roots[nr++] = (LRoot){ p->root - 1U, root_x, root_y, root_w, rh };
-    }
-    rc = lay_subtrees(&L, roots, nr);
-    if (rc == AM_OK && (rc = lay_lists(&L, main_count)) == AM_OK) rc = lay_rows(&L, main_count);
+    uint32_t rows = 0;
+    rc = lay_subtrees(&L, 0, (L.th->main_root != 0U) + L.th->present_count);
+    if (rc == AM_OK && (rc = lay_lists(&L, main_count, &rows)) == AM_OK) rc = lay_subtrees(&L, main_count, rows);
     if (rc == AM_STATUS_MEASURE_PENDING) {
         uint32_t count = app->mreq_count;
         if (count == 0U) return AM_ERR_OOM;
