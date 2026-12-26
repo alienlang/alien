@@ -13,7 +13,9 @@
 ;;;   2. the cost of 4000 minimal ACK frames and of 40 256-range ACK frames with 1024 packets in flight stays
 ;;;      within a small constant factor of the same frames with 16 packets in flight.
 
+(import acr_net :as net)
 (import acr_quic :as q)
+(import acr_supervisor :as sup)
 
 ;; Abort the test with label unless ok holds.
 (def- check ((label str) (ok bool)) -> bool
@@ -210,13 +212,19 @@
                             (prepend-each (reverse lost) (ackmodel-pend m)) -1
                             (or (ackmodel-sampled m) (mem (ackmodel-fl m) largest)) 0))))))))
 
-;; Apply one PTO expiry: the oldest packet in flight is requeued as a probe.
-(def- model-pto ((m AckModel)) -> AckModel
-  (let ((m1 (ackmodel-with-ptoc m (fx+ (ackmodel-ptoc m) 1)))
-        (fl (ackmodel-fl m)))
-    (if (null fl) m1
-      (ackmodel-with-pend (ackmodel-with-bif (ackmodel-with-fl m1 (cdr fl)) (fx- (ackmodel-bif m) (psize (car fl))))
+;; Pop the oldest in-flight packet from model m and prepend it to pending.
+(def- model-pop1 ((m AckModel)) -> AckModel
+  (let ((fl (ackmodel-fl m)))
+    (if (null fl) m
+      (ackmodel-with-pend
+        (ackmodel-with-bif (ackmodel-with-fl m (cdr fl))
+          (fx- (ackmodel-bif m) (psize (car fl))))
         (cons (car fl) (ackmodel-pend m))))))
+
+;; Apply one PTO expiry: pop 2 oldest packets when >= 3 are in flight (else 1).
+(def- model-pto ((m AckModel)) -> AckModel
+  (let ((m1 (model-pop1 (ackmodel-with-ptoc m (fx+ (ackmodel-ptoc m) 1)))))
+    (if (fx>= (len (ackmodel-fl m1)) 2) (model-pop1 m1) m1)))
 
 ;; Packets 0, step, 2*step, ... below n.
 (def- start-pns ((pn i64) (n i64) (step i64) (acc (list i64))) -> (list i64)
@@ -339,21 +347,468 @@
          (small (best-us 128 fs 3 -1)))
     (if (or (fx< full 0) (fx< small 0)) -1 (fx/ (fx* 10 full) (if (fx< small 1) 1 small)))))
 
-;; Entry point: differential model checks, then the amplification bounds.
-(def xa-cli-main () -> i64 !io
+;; ---------------------------------------------------------------------------
+;; 4. Lossy 24-stream x 200 KB cwnd/PTO recovery & blackholed PTO bif bound
+;; ---------------------------------------------------------------------------
+
+;; Coordination events for the live lossy QUIC stream-echo and PTO tests.
+(data LossyEv
+  (LDone (idx i64) (ok bool))
+  (LSrv (sc q/QuicConn))
+  (LStop)
+  (LRatio (max-x10 i64))
+  (LPeer (ip str) (port i64)))
+
+;; Repeat 32-byte block blk k times via bytes-concat.
+(def- rep-blk ((blk str) (k i64) (acc (list str))) -> str
+  (if (fx<= k 0) (bytes-concat acc) (rep-blk blk (fx- k 1) (cons blk acc))))
+
+;; Deterministic n-byte stream payload tagged by stream index idx.
+(def- stream-payload ((idx i64) (n i64)) -> str
+  (let* ((seed (sha256 (cat "r82-lossy-" (str idx))))
+         (k (fx/ (fx+ n 31) 32)))
+    (sub (rep-blk seed k nil) 0 n)))
+
+;; Read stream sid until FIN or timeout/error, returning (bytes . got-fin).
+(def- recv-all ((c q/QuicConn) (sid i64) (acc (list str)) (tmo i64))
+  -> (pair str bool) (!io !actors)
+  (let ((r (q/quic-stream-recv c sid tmo)))
+    (cond
+      ((null r) (cons (bytes-concat (reverse acc)) nil))
+      ((cdr r) (cons (bytes-concat (reverse (cons (car r) acc))) t))
+      ((fx= (len (car r)) 0) (cons (bytes-concat (reverse acc)) nil))
+      (t (recv-all c sid (cons (car r) acc) tmo)))))
+
+;; Send pay on sid in csz-byte chunks with FIN on the final chunk.
+(def- send-chunks ((c q/QuicConn) (sid i64) (pay str) (off i64) (csz i64))
+  -> bool (!io !actors)
+  (let ((n (len pay)))
+    (if (fx>= off n) t
+      (let* ((end (imin n (fx+ off csz)))
+             (fin (fx>= end n)))
+        (if (q/quic-stream-send c sid (sub pay off end) fin)
+          (send-chunks c sid pay end csz)
+          nil)))))
+
+;; Server streaming echo: forward every received chunk back immediately.
+(def- srv-echo-loop ((sc q/QuicConn) (sid i64) (tmo i64)) -> bool (!io !actors)
+  (let ((r (q/quic-stream-recv sc sid tmo)))
+    (cond
+      ((null r) nil)
+      ((cdr r) (q/quic-stream-send sc sid (car r) t))
+      ((fx= (len (car r)) 0) nil)
+      (t (q/quic-stream-send sc sid (car r) nil) (srv-echo-loop sc sid tmo)))))
+
+;; Accept peer streams on sc and spawn one streaming echo actor per stream.
+(def- srv-accept-all ((sc q/QuicConn) (tmo i64)) -> bool (!io !actors)
+  (let ((sid (q/quic-accept-stream sc tmo)))
+    (if (fx< sid 0) t
+      (progn
+        (spawn (lambda () (srv-echo-loop sc sid tmo)) nil)
+        (srv-accept-all sc tmo)))))
+
+;; Accept one server connection, report it to boss, then echo all its streams.
+(def- srv-lossy-run ((l q/QuicListener) (tmo i64) (boss (pid LossyEv)))
+  -> bool (!io !actors)
+  (let ((sc (q/quic-accept l tmo)))
+    (if (null sc) nil
+      (progn
+        (send boss (LSrv sc))
+        (srv-accept-all sc tmo)))))
+
+;; Client worker: open bidi stream, send 200 KB in 16 KiB chunks, verify echo.
+(def- cli-echo-one ((c q/QuicConn) (idx i64) (sz i64) (tmo i64) (boss (pid LossyEv)))
+  -> bool (!io !actors)
+  (let ((sid (q/quic-open-stream c t)))
+    (if (fx< sid 0) (send boss (LDone idx nil))
+      (let* ((pay (stream-payload idx sz))
+             (_s (spawn (lambda () (send-chunks c sid pay 0 16384)) nil))
+             (r (recv-all c sid nil tmo)))
+        (send boss (LDone idx (and (cdr r) (equal (car r) pay))))))))
+
+;; Spawn n concurrent client stream echo workers.
+(def- spawn-echoes ((c q/QuicConn) (i i64) (n i64) (sz i64) (tmo i64) (boss (pid LossyEv)))
+  -> bool (!io !actors)
+  (if (fx>= i n) t
+    (progn
+      (spawn (lambda () (cli-echo-one c i sz tmo boss)) nil)
+      (spawn-echoes c (fx+ i 1) n sz tmo boss))))
+
+;; Poll max(10 * bif / cwnd) across client and server every 40 ms until LStop.
+(def- poll-bif-ratio ((c q/QuicConn) (sc q/QuicConn) (best i64) (boss (pid LossyEv)))
+  -> bool (!io !actors)
+  (recv-match
+    ((LStop) (send boss (LRatio best)))
+    ((:after 40)
+     (let* ((s1 (q/quic-stats c))
+            (s2 (q/quic-stats sc))
+            (r1 (if (null s1) 0
+                  (fx/ (fx* 10 (q/quicstats-bif s1))
+                       (imax 1 (q/quicstats-cwnd s1)))))
+            (r2 (if (null s2) 0
+                  (fx/ (fx* 10 (q/quicstats-bif s2))
+                       (imax 1 (q/quicstats-cwnd s2))))))
+       (poll-bif-ratio c sc (imax best (imax r1 r2)) boss)))))
+
+;; Collect rem stream completion notices within tmo ms, returning ok count.
+(def- collect-echoes ((rem i64) (ok i64) (tmo i64)) -> i64 (!io !actors)
+  (if (fx<= rem 0) ok
+    (recv-match
+      ((LDone _ good) (collect-echoes (fx- rem 1) (fx+ ok (if good 1 0)) tmo))
+      ((:after tmo) ok))))
+
+;; Regression: 24 concurrent streams x 200 KB with 64 KiB windows and drop-every 11
+;; on both endpoints must complete 24/24 byte-exact without stalling or inflating bif.
+(def- test-lossy-24-streams () -> (pair i64 i64) (!io !actors !fs-ro)
+  (let* ((id (q/quic-new-identity))
+         (scfg (q/quic-config-with-drop
+                 (q/quic-config-with-windows (q/quic-server-config id "r82l") 65536 65536)
+                 11))
+         (l (q/quic-listen "127.0.0.1" 0 scfg)))
+    (if (null l) (error "t_r82_quic_ack_dos FAIL: lossy listen")
+      (let* ((me (self))
+             (_sa (spawn (lambda () (srv-lossy-run l 15000 me)) nil))
+             (ccfg (q/quic-config-with-drop
+                     (q/quic-config-with-windows
+                       (q/quic-client-config (q/quicidentity-pub id) "r82l") 65536 65536)
+                     11))
+             (c (q/quic-connect "127.0.0.1" (q/quic-listener-port l) ccfg 10000)))
+        (if (null c)
+          (progn (q/quic-listener-close l) (error "t_r82_quic_ack_dos FAIL: lossy connect"))
+          (let* ((sc (recv-match
+                       ((LSrv s) s)
+                       ((:after 5000) (error "t_r82_quic_ack_dos FAIL: no server conn"))))
+                 (mon (spawn (lambda () (poll-bif-ratio c sc 0 me)) nil))
+                 (_sp (spawn-echoes c 0 24 204800 15000 me))
+                 (ok (collect-echoes 24 0 15000))
+                 (_st (send mon (LStop)))
+                 (mr (recv-match ((LRatio r) r) ((:after 2000) 999)))
+                 (cs (q/quic-stats c))
+                 (ss (q/quic-stats sc))
+                 (clost (if (null cs) 0 (q/quicstats-lost cs)))
+                 (cdrop (if (null cs) 0 (q/quicstats-dropped cs)))
+                 (cretx (if (null cs) 0 (q/quicstats-retx cs)))
+                 (slost (if (null ss) 0 (q/quicstats-lost ss)))
+                 (sdrop (if (null ss) 0 (q/quicstats-dropped ss)))
+                 (sretx (if (null ss) 0 (q/quicstats-retx ss)))
+                 (pto-drops (fx+ (imax 0 (fx- cdrop clost)) (imax 0 (fx- sdrop slost))))
+                 (retx-extra (fx- (fx+ cretx sretx) (fx+ clost slost))))
+            (q/quic-close c 0 "done")
+            (q/quic-listener-close l)
+            (check (cat "24 lossy streams completed (" (str ok) "/24)") (fx= ok 24))
+            (check (cat "lossy bif/cwnd x10 bounded (" (str mr) ", limit 20)") (fx<= mr 20))
+            (check "both sides experienced packet loss" (and (fx>= clost 20) (fx>= slost 20)))
+            (check (cat "lost ACKs recover without PTO storm (pto-drops="
+                        (str pto-drops) " retx-extra=" (str retx-extra) ")")
+              (and (fx<= pto-drops 16) (fx<= retx-extra 300)))
+            (cons ok mr)))))))
+
+;; Drain one server stream to FIN and reply "OK" (for blackhole PTO setup).
+(def- bh-srv-run ((l q/QuicListener) (boss (pid LossyEv))) -> bool (!io !actors)
+  (let ((sc (q/quic-accept l 10000)))
+    (if (null sc) nil
+      (progn
+        (send boss (LSrv sc))
+        (let ((sid (q/quic-accept-stream sc 5000)))
+          (if (fx< sid 0) nil
+            (let ((r (recv-all sc sid nil 5000)))
+              (if (cdr r) (q/quic-stream-send sc sid "OK" t) nil))))))))
+
+;; Poll blackholed connection until >= need distinct PTO retx jumps occur (or tries hit 0).
+;; Returns (ptos . max-rx10) while verifying lost/recv stay frozen during the blackhole.
+(def- poll-bh-ptos ((c q/QuicConn) (prev-retx i64) (lost0 i64) (recv0 i64)
+                    (ptos i64) (need i64) (best-rx10 i64) (tries i64))
+  -> (pair i64 i64) (!io !actors)
+  (if (or (fx>= ptos need) (fx<= tries 0)) (cons ptos best-rx10)
+    (let* ((_w (recv-match ((:after 15) t)))
+           (st (q/quic-stats c)))
+      (if (null st) (cons ptos best-rx10)
+        (let* ((rt (q/quicstats-retx st))
+               (cw (imax 1 (q/quicstats-cwnd st)))
+               (rx10 (fx/ (fx* 10 (q/quicstats-bif st)) cw))
+               (nptos (if (fx> rt prev-retx) (fx+ ptos 1) ptos)))
+          (check "bh zero peer ACKs during blackhole"
+            (and (fx= (q/quicstats-lost st) lost0) (fx= (q/quicstats-recv st) recv0)))
+          (poll-bh-ptos c rt lost0 recv0 nptos need (imax best-rx10 rx10) (fx- tries 1)))))))
+
+;; Regression: repeated blackholed PTOs must replace probed packets instead of inflating
+;; bytes_in_flight past cwnd (returns max observed 10 * bif / cwnd).
+(def- test-blackhole-pto-bif () -> i64 (!io !actors !fs-ro)
+  (let* ((id (q/quic-new-identity))
+         (scfg (q/quic-config-with-windows (q/quic-server-config id "r82b") 131072 131072))
+         (l (q/quic-listen "127.0.0.1" 0 scfg)))
+    (if (null l) (error "t_r82_quic_ack_dos FAIL: bh listen")
+      (let* ((me (self))
+             (_sa (spawn (lambda () (bh-srv-run l me)) nil))
+             (ccfg (q/quic-config-with-drop
+                     (q/quic-config-with-windows
+                       (q/quic-client-config (q/quicidentity-pub id) "r82b") 131072 131072)
+                     4))
+             (c (q/quic-connect "127.0.0.1" (q/quic-listener-port l) ccfg 10000)))
+        (if (null c)
+          (progn (q/quic-listener-close l) (error "t_r82_quic_ack_dos FAIL: bh connect"))
+          (let* ((sc (recv-match
+                       ((LSrv s) s)
+                       ((:after 5000) (error "t_r82_quic_ack_dos FAIL: bh no srv"))))
+                 (s0 (q/quic-open-stream c t))
+                 (_c0 (check "bh setup open s0" (fx>= s0 0)))
+                 (ok0 (q/quic-stream-send-async c s0 (stream-payload 0 40960) t))
+                 (_c1 (check "bh setup send s0" ok0))
+                 (r0 (recv-all c s0 nil 5000))
+                 (_c2 (check "bh setup s0 echoed OK" (and (cdr r0) (equal (car r0) "OK"))))
+                 (_kill (sup/exit-actor (q/quicconn-pid sc) 'kill))
+                 (_w0 (recv-match ((:after 50) t)))
+                 (s1 (q/quic-open-stream c t))
+                 (_c3 (check "bh setup open s1" (fx>= s1 0)))
+                 (ok1 (q/quic-stream-send c s1 (stream-payload 1 131072) t))
+                 (_c4 (check "bh setup send s1" ok1))
+                 (st0 (q/quic-stats c))
+                 (_c5 (check "bh initial stats present and cwnd saturated"
+                        (and (not (null st0))
+                             (fx>= (q/quicstats-bif st0)
+                                   (fx- (q/quicstats-cwnd st0) 2400)))))
+                 (retx0 (if (null st0) 0 (q/quicstats-retx st0)))
+                 (lost0 (if (null st0) 0 (q/quicstats-lost st0)))
+                 (recv0 (if (null st0) 0 (q/quicstats-recv st0)))
+                 (obs (poll-bh-ptos c retx0 lost0 recv0 0 3 0 100))
+                 (ptos (car obs))
+                 (max-rx10 (cdr obs))
+                 (st (q/quic-stats c))
+                 (cw (if (null st) 1 (imax 1 (q/quicstats-cwnd st))))
+                 (bif (if (null st) 999999 (q/quicstats-bif st)))
+                 (rx10 (imax max-rx10 (fx/ (fx* 10 bif) cw))))
+            (q/quic-close c 0 "done")
+            (q/quic-listener-close l)
+            (check (cat "bh observed >= 2 PTO expirations (got " (str ptos) ")")
+              (fx>= ptos 2))
+            (check (cat "blackhole PTO bif=" (str bif) " bounded by cwnd=" (str cw))
+              (and (fx> bif 0) (fx<= bif (fx+ cw 1200))))
+            (check (cat "blackhole max bif/cwnd x10 bounded (" (str rx10) ", limit 13)")
+              (fx<= rx10 13))
+            rx10))))))
+
+;; Enqueue n async QAcceptStreamData messages (handled in conn-loop without conn-step).
+(def- push-accept-spam ((c q/QuicConn) (n i64)) -> bool !actors
+  (if (fx<= n 0) t
+    (progn
+      (q/quic-accept-stream-data-async c 99 5000)
+      (push-accept-spam c (fx- n 1)))))
+
+;; Keep c's mailbox busy in conn-loop until deadline so (:after ms) cannot fire early.
+(def- hold-mailbox-until ((c q/QuicConn) (until i64) (budget i64)) -> bool (!io !actors)
+  (if (or (fx>= (sys-time-ns) until) (fx<= budget 0)) t
+    (progn
+      (push-accept-spam c 10)
+      (recv-match ((:after 0) t))
+      (hold-mailbox-until c until (fx- budget 10)))))
+
+;; Poll stats every 1 ms until retx advances above retx0 (captures state right after 1st PTO).
+(def- wait-first-pto ((c q/QuicConn) (retx0 i64) (tries i64))
+  -> (? q/QuicStats) (!io !actors)
+  (if (fx<= tries 0) (q/quic-stats c)
+    (let ((st (q/quic-stats c)))
+      (if (and (not (null st)) (fx> (q/quicstats-retx st) retx0)) st
+        (progn (recv-match ((:after 1) t)) (wait-first-pto c retx0 (fx- tries 1)))))))
+
+;; Regression (W2509 M1 / W2511 M1): late wakeup into conn-loop (:after ms) must run on-timer
+;; at most ONCE before flush (never double-firing on-pto and popping 4 packets before flush).
+(def- test-no-double-timer () -> i64 (!io !actors !fs-ro)
+  (let* ((id (q/quic-new-identity))
+         (scfg (q/quic-config-with-windows (q/quic-server-config id "r82t") 65536 65536))
+         (l (q/quic-listen "127.0.0.1" 0 scfg)))
+    (if (null l) (error "t_r82_quic_ack_dos FAIL: tm listen")
+      (let* ((me (self))
+             (_sa (spawn (lambda () (bh-srv-run l me)) nil))
+             (ccfg (q/quic-config-with-windows
+                     (q/quic-client-config (q/quicidentity-pub id) "r82t") 65536 65536))
+             (c (q/quic-connect "127.0.0.1" (q/quic-listener-port l) ccfg 10000)))
+        (if (null c)
+          (progn (q/quic-listener-close l) (error "t_r82_quic_ack_dos FAIL: tm connect"))
+          (let* ((sc (recv-match
+                       ((LSrv s) s)
+                       ((:after 5000) (error "t_r82_quic_ack_dos FAIL: tm no srv"))))
+                 (s0 (q/quic-open-stream c t))
+                 (_c0 (check "tm setup open s0" (fx>= s0 0)))
+                 (ok0 (q/quic-stream-send c s0 (stream-payload 0 4096) t))
+                 (_c1 (check "tm setup send s0" ok0))
+                 (r0 (recv-all c s0 nil 5000))
+                 (_c2 (check "tm setup s0 echoed OK" (and (cdr r0) (equal (car r0) "OK"))))
+                 (_kill (sup/exit-actor (q/quicconn-pid sc) 'kill))
+                 (_w0 (recv-match ((:after 30) t)))
+                 (s1 (q/quic-open-stream c t))
+                 (_c3 (check "tm setup open s1" (fx>= s1 0)))
+                 (ok1 (q/quic-stream-send c s1 (stream-payload 1 12000) t))
+                 (_c4 (check "tm setup send s1" ok1))
+                 (st0 (q/quic-stats c))
+                 (_c5 (check "tm initial flight >= 6000 B"
+                        (and (not (null st0)) (fx>= (q/quicstats-bif st0) 6000))))
+                 (retx0 (if (null st0) 0 (q/quicstats-retx st0)))
+                 (sent0 (if (null st0) 0 (q/quicstats-sent st0)))
+                 (bif0 (if (null st0) 0 (q/quicstats-bif st0)))
+                 (srtt0 (if (null st0) 1000 (q/quicstats-srtt-us st0)))
+                 (hold-ms (imin 200 (imax 35 (fx+ 20 (fx/ (fx* srtt0 15) 1000)))))
+                 (until (fx+ (sys-time-ns) (fx* hold-ms 1000000)))
+                 (_pre (push-accept-spam c 600))
+                 (_hm (hold-mailbox-until c until 4000))
+                 (st-mid (q/quic-stats c))
+                 (_ct (check "tm mailbox held past 2*PTO deadline"
+                        (fx>= (sys-time-ns) until)))
+                 (_cm (check "tm no early PTO while mailbox active"
+                        (and (not (null st-mid)) (fx= (q/quicstats-retx st-mid) retx0))))
+                 (st1 (wait-first-pto c retx0 100))
+                 (dretx (if (null st1) 99 (fx- (q/quicstats-retx st1) retx0)))
+                 (dsent (if (null st1) 99 (fx- (q/quicstats-sent st1) sent0)))
+                 (bif1 (if (null st1) 0 (q/quicstats-bif st1))))
+            (q/quic-close c 0 "done")
+            (q/quic-listener-close l)
+            (check (cat "late wakeup fired exactly 1 PTO before flush (dretx="
+                        (str dretx) " dsent=" (str dsent) ")")
+              (and (fx>= dretx 1) (fx<= dretx 2) (fx>= dsent 1) (fx<= dsent 2)))
+            (check (cat "late wakeup preserved bif (bif0=" (str bif0) " bif1=" (str bif1) ")")
+              (fx>= bif1 (fx- bif0 1400)))
+            dretx))))))
+
+;; True when a 1-RTT data packet at sequence cnt falls in the 10-in-50 burst window [20, 30).
+(def- burst-data-p ((d str)) -> bool
+  (and (fx> (len d) 100) (fx= (fxand (byte d 0) 128) 0)))
+
+;; True when data packet index cnt falls in a 10-in-50 drop burst.
+(def- burst-drop-p ((cnt i64)) -> bool
+  (and (fx>= cnt 5) (let ((m (fxmod cnt 50))) (and (fx>= m 20) (fx< m 30)))))
+
+;; Drain up to lim client->server packets on cfd, dropping 10-in-50 1-RTT data bursts.
+(def- drain-c2s ((cfd i64) (sfd i64) (sport i64) (back (pid LossyEv))
+                 (known str) (cnt i64) (tmo i64) (lim i64))
+  -> (pair str i64) (!io !actors)
+  (if (fx<= lim 0) (cons known cnt)
+    (let ((r (net/acr-udp-recv-from-opt cfd 4096 tmo)))
+      (if (null r) (cons known cnt)
+        (let* ((d (car r))
+               (ip (car (cdr r)))
+               (port (car (cdr (cdr r))))
+               (who (cat ip ":" (str port)))
+               (isd (burst-data-p d))
+               (ncnt (if isd (fx+ cnt 1) cnt)))
+          (if (equal who known) nil (send back (LPeer ip port)))
+          (if (and isd (burst-drop-p cnt)) nil
+            (net/acr-udp-send-to-opt sfd "127.0.0.1" sport d 0))
+          (drain-c2s cfd sfd sport back who ncnt 0 (fx- lim 1)))))))
+
+;; Client->server 10-in-50 burst-loss UDP relay actor.
+(def- relay-c2s ((cfd i64) (sfd i64) (sport i64) (back (pid LossyEv))
+                 (known str) (cnt i64)) -> sym (!io !actors)
+  (let ((st (drain-c2s cfd sfd sport back known cnt 1 64)))
+    (recv-match
+      ((LStop) 'stopped)
+      ((:after 0) (relay-c2s cfd sfd sport back (car st) (cdr st))))))
+
+;; Drain up to lim server->client packets on sfd, dropping 10-in-50 1-RTT data bursts.
+(def- drain-s2c ((sfd i64) (cfd i64) (cip str) (cport i64) (cnt i64) (tmo i64) (lim i64))
+  -> i64 (!io !actors)
+  (if (fx<= lim 0) cnt
+    (let ((r (net/acr-udp-recv-from-opt sfd 4096 tmo)))
+      (if (null r) cnt
+        (let* ((d (car r))
+               (isd (burst-data-p d))
+               (ncnt (if isd (fx+ cnt 1) cnt)))
+          (if (and (fx> cport 0) (not (and isd (burst-drop-p cnt))))
+            (net/acr-udp-send-to-opt cfd cip cport d 0)
+            nil)
+          (drain-s2c sfd cfd cip cport ncnt 0 (fx- lim 1)))))))
+
+;; Server->client 10-in-50 burst-loss UDP relay actor.
+(def- relay-s2c ((sfd i64) (cfd i64) (cip str) (cport i64) (cnt i64)) -> sym (!io !actors)
+  (let ((ncnt (drain-s2c sfd cfd cip cport cnt 1 64)))
+    (recv-match
+      ((LPeer ip port) (relay-s2c sfd cfd ip port ncnt))
+      ((LStop) 'stopped)
+      ((:after 0) (relay-s2c sfd cfd cip cport ncnt)))))
+
+;; Regression (W2510 M1): 12 concurrent streams x 96 KB under 10-in-50 burst loss must
+;; complete 12/12 byte-exact with bif/cwnd bounded (<= 1.3x).
+(def- test-burst-loss-10-in-50 () -> (pair i64 i64) (!io !actors !fs-ro)
+  (let* ((id (q/quic-new-identity))
+         (scfg (q/quic-config-with-windows (q/quic-server-config id "r82p") 65536 65536))
+         (l (q/quic-listen "127.0.0.1" 0 scfg))
+         (cb (net/acr-udp-bind-opt "127.0.0.1" 0))
+         (sb (net/acr-udp-bind-opt "127.0.0.1" 0)))
+    (if (or (null l) (null cb) (null sb))
+      (error "t_r82_quic_ack_dos FAIL: burst setup")
+      (let* ((cfd (car cb))
+             (sfd (car sb))
+             (me (self))
+             (back (spawn (lambda () (relay-s2c sfd cfd "" 0 0)) nil))
+             (fwd (spawn (lambda () (relay-c2s cfd sfd (q/quic-listener-port l) back "" 0))
+                    nil))
+             (_sa (spawn (lambda () (srv-lossy-run l 15000 me)) nil))
+             (ccfg (q/quic-config-with-windows
+                     (q/quic-client-config (q/quicidentity-pub id) "r82p") 65536 65536))
+             (c (q/quic-connect "127.0.0.1" (cdr cb) ccfg 10000)))
+        (if (null c)
+          (progn
+            (q/quic-listener-close l)
+            (send fwd (LStop))
+            (send back (LStop))
+            (recv-match ((:after 30) t))
+            (net/acr-udp-close cfd)
+            (net/acr-udp-close sfd)
+            (error "t_r82_quic_ack_dos FAIL: burst connect"))
+          (let* ((sc (recv-match
+                       ((LSrv s) s)
+                       ((:after 5000) (error "t_r82_quic_ack_dos FAIL: burst no srv"))))
+                 (mon (spawn (lambda () (poll-bif-ratio c sc 0 me)) nil))
+                 (_sp (spawn-echoes c 0 12 98304 15000 me))
+                 (ok (collect-echoes 12 0 15000))
+                 (_st (send mon (LStop)))
+                 (mr (recv-match ((LRatio r) r) ((:after 2000) 999)))
+                 (cs (q/quic-stats c))
+                 (ss (q/quic-stats sc))
+                 (clost (if (null cs) 0 (q/quicstats-lost cs)))
+                 (slost (if (null ss) 0 (q/quicstats-lost ss))))
+            (q/quic-close c 0 "done")
+            (q/quic-listener-close l)
+            (send fwd (LStop))
+            (send back (LStop))
+            (recv-match ((:after 30) t))
+            (net/acr-udp-close cfd)
+            (net/acr-udp-close sfd)
+            (check (cat "10-in-50 burst streams completed (" (str ok) "/12)") (fx= ok 12))
+            (check (cat "10-in-50 burst bif/cwnd x10 bounded (" (str mr) ", limit 13)")
+              (fx<= mr 13))
+            (check "10-in-50 burst exercised multi-burst loss"
+              (and (fx>= clost 50) (fx>= slost 50)))
+            (cons ok mr)))))))
+
+;; Entry point: differential model checks, amplification bounds, then lossy cwnd/PTO checks.
+(def xa-cli-main () -> i64 (!io !actors !fs-ro)
   (let* ((t0 (sys-time-ns))
          (bad (diff-loop 13 400 0))
          (_c1 (check (cat "ACK and loss accounting matches the set model (" (str bad) " of 400 disagree)") (fx= bad 0)))
          (r1 (q/quic-debug-acks (dbg-cfg) 10 1 (list (q/FAck 0 (list (cons 10 0)))) 2 0))
          (_c2 (check "ACK of an unsent packet is a PROTOCOL_VIOLATION" (fx= (nth 0 r1) 10)))
          (r2 (q/quic-debug-acks (dbg-cfg) 10 1 nil 2 3))
-         (_c3 (check "three PTO probes requeue the three oldest packets" (and (fx= (nth 1 r2) 7) (fx= (nth 7 r2) 42))))
+         (_c3 (check "three 2-probe PTOs requeue 6 oldest packets (4 left, sum=30)"
+                (and (fx= (nth 1 r2) 4) (fx= (nth 6 r2) 6) (fx= (nth 7 r2) 30))))
+         (r2b (q/quic-debug-acks (dbg-cfg) 2 1 nil 2 1))
+         (_c3b (check "2-pkt flight PTO keeps 1 armed (left=1 pending=1 pto-dl>0)"
+                 (and (fx= (nth 1 r2b) 1) (fx= (nth 6 r2b) 1) (fx> (nth 9 r2b) 0))))
+         (r2c (q/quic-debug-acks (dbg-cfg) 3 1 nil 2 1))
+         (_c3c (check "3-pkt flight PTO pops 2 and keeps 1 armed (left=1 pending=2 pto-dl>0)"
+                 (and (fx= (nth 1 r2c) 1) (fx= (nth 6 r2c) 2) (fx> (nth 9 r2c) 0))))
          (tr (cost-ratio-x10 1 4000))
          (_c4 (check (cat "minimal ACK frame cost with 1024 packets in flight is " (str tr) "/10 x 16 in flight (limit 8x)")
                      (and (fx>= tr 0) (fx<= tr 80))))
          (wr (cost-ratio-x10 256 40))
          (_c5 (check (cat "256-range ACK frame cost with 1024 packets in flight is " (str wr) "/10 x 16 in flight (limit 8x)")
-                     (and (fx>= wr 0) (fx<= wr 80)))))
-    (print (cat "PASS t_r82_quic_ack_dos: model=400 tiny-ratio-x10=" (str tr) " wide-ratio-x10=" (str wr)
+                     (and (fx>= wr 0) (fx<= wr 80))))
+         (lr (test-lossy-24-streams))
+         (bhr (test-blackhole-pto-bif))
+         (tmr (test-no-double-timer))
+         (br (test-burst-loss-10-in-50)))
+    (print (cat "PASS t_r82_quic_ack_dos: model=400 tiny-ratio-x10=" (str tr)
+                " wide-ratio-x10=" (str wr) " lossy24=" (str (car lr))
+                " max-ratio-x10=" (str (cdr lr)) " bh-ratio-x10=" (str bhr)
+                " tm-dretx=" (str tmr) " burst12=" (str (car br))
+                " burst-ratio-x10=" (str (cdr br))
                 " ms=" (str (fx/ (fx- (sys-time-ns) t0) 1000000))))
     0))
