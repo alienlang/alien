@@ -525,7 +525,7 @@ targets and in `alien-eval`. See
   - **Signature:** `(apply f a ... xs)`
   - **Cap:** `pure` *(or `!dyn`)*
   - **Description:** Invoke `f` with leading args plus list `xs`. Accepts arbitrarily long lists for variadic `+`, `*`, `list`, `vec`, `append`, `cat`; all other callees capped at **1,030 arguments** with named arity diagnostics.
-- **[`parse-lisp`](../src/air/rt/xa_air_rt_w1_sys_gc_b.aln#L2389):**
+- **[`parse-lisp`](../src/air/rt/xa_air_rt_w1_sys_gc_b.aln#L2422):**
   - **Signature:** `(parse-lisp src)`
   - **Cap:** `pure`
   - **Description:** Parse string `src` into a list of S-expressions (supports `#(...)`, `|...|`, `f64` literals). Available in AOT, `--jit-aln`, and both sandbox tiers. Raises `Expected string` on non-string input, or `Unexpected ')'`, `Unclosed '(' ...`, `Dangling quote ...`, `Unterminated string literal`, or `Unterminated |symbol|` on malformed input. For pure non-trapping parsing, see [`try-parse-lisp`](#safe-container-lookups--pure-parse-embedded-stdlib-6).
@@ -533,7 +533,7 @@ targets and in `alien-eval`. See
   - **Signature:** `(format-sexp x)`
   - **Cap:** `pure`
   - **Description:** Print `x` as a round-trippable S-expression string (Ryu shortest decimal for `f64`, `|...|` escaping for special symbols).
-- **[`format-program`](../src/air/rt/xa_air_rt_w1_sys_gc_b.aln#L2514):**
+- **[`format-program`](../src/air/rt/xa_air_rt_w1_sys_gc_b.aln#L2547):**
   - **Signature:** `(format-program forms)`
   - **Cap:** `pure`
   - **Description:** Pretty-print a list of top-level S-expression forms into formatted Alien source.
@@ -565,7 +565,7 @@ targets and in `alien-eval`. See
   - **Signature:** `(write-stdout s)`
   - **Cap:** `!io`
   - **Description:** Write raw bytes of string `s` directly to stdout without S-expression escaping or a trailing newline, returning `t` (raises `Expected string` on non-string or I/O error on failure).
-- **[`cli-args`](../src/air/rt/xa_air_rt_w1_sys_gc_b.aln#L2153):**
+- **[`cli-args`](../src/air/rt/xa_air_rt_w1_sys_gc_b.aln#L2160):**
   - **Signature:** `(cli-args)`
   - **Cap:** `!io`
   - **Description:** Return program user arguments (after `--` or runtime flags) as a list of strings.
@@ -861,19 +861,19 @@ deterministic across core counts and the sandbox.
 
 **Scalar `f64` (`20`)**:
 
-- **[`f64`](../src/xa_air_rt_w1_num.aln#L991):**
+- **[`f64`](../src/xa_air_rt_w1_num.aln#L1004):**
   - **Signature:** `(f64 x)`
   - **Cap:** `pure`
-  - **Description:** Convert integer, `f64`, or decimal string (`"1.5"`, `"inf"`, `"-inf"`, `"nan"`) to `f64`. Correctly rounded nearest ties-to-even via the native fast path / Eisel-Lemire / exact BigInt fallback ([`rt_f64_parse_exact`](../src/xa_air_rt_w1_num.aln#L1207)).
-- **[`f64->int`](../src/xa_air_rt_w1_num.aln#L979):**
+  - **Description:** Convert integer, `f64`, or decimal string (`"1.5"`, `"inf"`, `"-inf"`, `"nan"`) to `f64`. Correctly rounded nearest ties-to-even via the native fast path / Eisel-Lemire / exact BigInt fallback ([`rt_f64_parse_exact`](../src/xa_air_rt_w1_num.aln#L1220)).
+- **[`f64->int`](../src/xa_air_rt_w1_num.aln#L992):**
   - **Signature:** `(f64->int x)`
   - **Cap:** `pure`
   - **Description:** Convert `f64` to exact integer (truncation toward zero).
-- **[`f64->str`](../src/xa_air_rt_w1_num.aln#L1105):**
+- **[`f64->str`](../src/xa_air_rt_w1_num.aln#L1118):**
   - **Signature:** `(f64->str x)`
   - **Cap:** `pure`
-  - **Description:** Shortest round-trippable decimal via native allocation-free Ryu ([`rt_ryu`](../src/xa_air_rt_w1_num.aln#L876)).
-- **[`f64p`](../src/xa_air_rt_w1_num.aln#L972):**
+  - **Description:** Shortest round-trippable decimal via native allocation-free Ryu ([`rt_ryu`](../src/xa_air_rt_w1_num.aln#L889)).
+- **[`f64p`](../src/xa_air_rt_w1_num.aln#L985):**
   - **Signature:** `(f64p x)`
   - **Cap:** `pure`
   - **Description:** `t` iff `x` is an `f64`.
@@ -893,23 +893,23 @@ deterministic across core counts and the sandbox.
   - **Signature:** `(f64/ a b)`
   - **Cap:** `pure`
   - **Description:** IEEE-754 division.
-- **[`f64sqrt`](../src/xa_air_rt_w1_num.aln#L976):**
+- **[`f64sqrt`](../src/xa_air_rt_w1_num.aln#L989):**
   - **Signature:** `(f64sqrt x)`
   - **Cap:** `pure`
   - **Description:** IEEE-754 square root (`sqrtsd` on x86-64, `fsqrt` on AArch64, `f64.sqrt` on Wasm32).
-- **[`f64-floor`](../src/xa_air_rt_w1_num.aln#L976):**
+- **[`f64-floor`](../src/xa_air_rt_w1_num.aln#L989):**
   - **Signature:** `(f64-floor x)`
   - **Cap:** `pure`
   - **Description:** IEEE-754 round toward negative infinity (CPUID-gated SSE4.1 `roundsd` imm `0x09` with bit-exact SSE2 fallback on x86-64, overridable via `ALIEN_NO_SSE41=1`; `frintm` on AArch64; `f64.floor` on Wasm32). Preserves `-0.0`, infinities, and integer values; quiets signaling NaNs per IEEE-754.
-- **[`f64-ceil`](../src/xa_air_rt_w1_num.aln#L976):**
+- **[`f64-ceil`](../src/xa_air_rt_w1_num.aln#L989):**
   - **Signature:** `(f64-ceil x)`
   - **Cap:** `pure`
   - **Description:** IEEE-754 round toward positive infinity (CPUID-gated SSE4.1 `roundsd` imm `0x0A` with bit-exact SSE2 fallback on x86-64, overridable via `ALIEN_NO_SSE41=1`; `frintp` on AArch64; `f64.ceil` on Wasm32). Preserves `-0.0`, infinities, and integer values; quiets signaling NaNs per IEEE-754.
-- **[`f64-trunc`](../src/xa_air_rt_w1_num.aln#L977):**
+- **[`f64-trunc`](../src/xa_air_rt_w1_num.aln#L990):**
   - **Signature:** `(f64-trunc x)`
   - **Cap:** `pure`
   - **Description:** IEEE-754 round toward zero (CPUID-gated SSE4.1 `roundsd` imm `0x0B` with bit-exact SSE2 fallback on x86-64, overridable via `ALIEN_NO_SSE41=1`; `frintz` on AArch64; `f64.trunc` on Wasm32). Preserves `-0.0`, infinities, and integer values; quiets signaling NaNs per IEEE-754.
-- **[`f32-round`](../src/xa_air_rt_w1_num.aln#L978):**
+- **[`f32-round`](../src/xa_air_rt_w1_num.aln#L991):**
   - **Signature:** `(f32-round x)`
   - **Cap:** `pure`
   - **Description:** Exact IEEE-754 binary32 scalar rounding (`l.cvt.f32.f64` followed by `l.cvt.f64.f32`: x86-64 `cvtsd2ss` + `cvtss2sd`, AArch64 `fcvt s, d` + `fcvt d, s`, Wasm32 `f32.demote_f64` + `f64.promote_f32`), staying unboxed with zero heap allocation when feeding unboxed `f64` arithmetic or `f64-vec`/`f32-vec` lanes and returning a boxed `f64` otherwise. Preserves `-0.0`, `+0.0`, subnormals, round-to-nearest-even ties, overflow to `+/-inf`, and NaNs; accepts `f64` and integers dynamically like `f64-trunc`.
@@ -1129,19 +1129,19 @@ idle sibling handles.
   `bits->f64` ([`bench/f64_bits_bench.aln`](../bench/f64_bits_bench.aln)). `alien-lean` and `alien-verify`
   currently reject all four.
 
-- **[`f64->bits`](../src/xa_air_rt_w1_num.aln#L1402):**
+- **[`f64->bits`](../src/xa_air_rt_w1_num.aln#L1415):**
   - **Signature:** `(f64->bits x)`
   - **Cap:** `pure`
   - **Description:** The unsigned IEEE-754 bit pattern of the `f64` `x`, in `[0, 2^64)`.
-- **[`bits->f64`](../src/xa_air_rt_w1_num.aln#L1409):**
+- **[`bits->f64`](../src/xa_air_rt_w1_num.aln#L1422):**
   - **Signature:** `(bits->f64 u)`
   - **Cap:** `pure`
   - **Description:** The `f64` whose IEEE-754 bit pattern is the exact integer `u`, `0 <= u <= 2^64 - 1`.
-- **[`f64->f32-bits`](../src/xa_air_rt_w1_num.aln#L1415):**
+- **[`f64->f32-bits`](../src/xa_air_rt_w1_num.aln#L1428):**
   - **Signature:** `(f64->f32-bits x)`
   - **Cap:** `pure`
   - **Description:** Round `f64` `x` to IEEE-754 `f32` (round-to-nearest-even) and return its unsigned 32-bit pattern in `[0, 4294967295]` as an `i64` fixnum.
-- **[`f32-bits->f64`](../src/xa_air_rt_w1_num.aln#L1422):**
+- **[`f32-bits->f64`](../src/xa_air_rt_w1_num.aln#L1435):**
   - **Signature:** `(f32-bits->f64 bits)`
   - **Cap:** `pure`
   - **Description:** Reinterpret the low 32 bits of exact integer `bits` as an IEEE-754 `f32` and widen to `f64`.
@@ -1328,15 +1328,15 @@ uniquely owned `!f64-vec` / `!i32-vec` in mutable memory, otherwise a copy is re
   - **Signature:** `(u8-vec-u56-at v off)`
   - **Cap:** `pure`
   - **Description:** Decode unsigned 56-bit little-endian integer (`0..2^56 - 1`) at byte offset `off` (`0 <= off <= len - 7`) via exact 4+2+1 byte loads so byte `off + 7` is never read; borrows `!u8-vec` read-only and lowers inline.
-- **[`u8-vec-u64-at`](../src/air/rt/xa_air_rt_w1_fd.aln#L645):**
+- **[`u8-vec-u64-at`](../src/air/rt/xa_air_rt_w1_fd.aln#L650):**
   - **Signature:** `(u8-vec-u64-at v off)`
   - **Cap:** `pure`
   - **Description:** Decode unsigned 64-bit little-endian integer (`[0, 2^64 - 1]`) at byte offset `off` (`0 <= off <= len - 8`); borrows `!u8-vec` read-only, tags values `< 2^60` inline, and keeps results unboxed in raw `i64` registers when consumed by `u64` operations across x86-64, AArch64, and Wasm32. Modeled bit-exactly in `alien-lean`.
-- **[`u8-vec-msb16-mask`](../src/air/rt/xa_air_rt_w1_fd.aln#L649):**
+- **[`u8-vec-msb16-mask`](../src/air/rt/xa_air_rt_w1_fd.aln#L654):**
   - **Signature:** `(u8-vec-msb16-mask v off)`
   - **Cap:** `pure`
   - **Description:** Load 16 bytes from `u8-vec` `v` at byte offset `off` (`0 <= off <= len - 16`, overflow-safe bounds check) and return a 16-bit fixnum mask (`0..65535`) where bit `k` is `1` iff byte `off + k` has bit 7 (`0x80`) set; borrows `!u8-vec` read-only and lowers inline via 16-lane SIMD (`movdqu` + `pmovmskb` on x86-64, NEON on AArch64, `i8x16.bitmask` on Wasm32 SIMD128, scalar fallback under `--wasm-no-simd`).
-- **[`u8-vec-eq16-mask`](../src/air/rt/xa_air_rt_w1_fd.aln#L658):**
+- **[`u8-vec-eq16-mask`](../src/air/rt/xa_air_rt_w1_fd.aln#L663):**
   - **Signature:** `(u8-vec-eq16-mask v off byte)`
   - **Cap:** `pure`
   - **Description:** Load 16 bytes from `u8-vec` `v` at byte offset `off` (`0 <= off <= len - 16`, overflow-safe bounds check) and return a 16-bit fixnum mask (`0..65535`) where bit `k` is `1` iff byte `off + k` equals `(byte & 255)`; borrows `!u8-vec` read-only and lowers inline via 16-lane SIMD (`movdqu` + broadcast + `pcmpeqb` + `pmovmskb` on x86-64, NEON on AArch64, `i8x16.splat`/`i8x16.eq`/`i8x16.bitmask` on Wasm32 SIMD128, scalar fallback under `--wasm-no-simd`).
@@ -2313,17 +2313,17 @@ BigInt heap allocations and materializes exact integers (`[0, 2^64 - 1]`) only o
 arguments raise `Expected integer`; `u64-div` and `u64-rem` trap `Division by zero` when
 `(b mod 2^64) == 0`. All 25 builtins are modeled bit-exactly in `alien-lean` (`UInt64`).
 
-- **`u64`** ([`rt_b_u64`](../src/air/rt/xa_air_rt_w1_data.aln#L714)): `(u64 x) -> int` (`pure`). Reduce exact integer `x` modulo `2^64` into `[0, 2^64 - 1]`.
-- **`u64->i64`** ([`rt_b_u64_to_i64`](../src/air/rt/xa_air_rt_w1_data.aln#L715)): `(u64->i64 x) -> int` (`pure`). Reinterpret `x mod 2^64` as signed two's-complement 64-bit integer in `[-2^63, 2^63 - 1]` (feeds `i64-vec-set` unboxed).
-- **`u64-not`** ([`rt_b_u64_not`](../src/air/rt/xa_air_rt_w1_data.aln#L716)) / **`u64-bswap`** ([`rt_b_u64_bswap`](../src/air/rt/xa_air_rt_w1_data.aln#L717)): `(u64-not x) -> int`, `(u64-bswap x) -> int` (`pure`). Bitwise 64-bit complement and 8-byte endian swap.
-- **`u64+`** ([`rt_b_u64_add`](../src/air/rt/xa_air_rt_w1_data.aln#L718)) / **`u64-`** ([`rt_b_u64_sub`](../src/air/rt/xa_air_rt_w1_data.aln#L718)) / **`u64*`** ([`rt_b_u64_mul`](../src/air/rt/xa_air_rt_w1_data.aln#L718)): `(u64{+,-,*} a b) -> int` (`pure`). Wrapping 64-bit unsigned addition, subtraction, and low 64-bit product (`mod 2^64`).
-- **`u64-mulhi`** ([`rt_b_u64_mulhi`](../src/air/rt/xa_air_rt_w1_data.aln#L718)): `(u64-mulhi a b) -> int` (`pure`). High 64 bits of unsigned 64x64->128 product `floor((u(a) * u(b)) / 2^64)`; fuses with adjacent `u64*` into one x86-64 `mul` instruction.
-- **`u64-div`** ([`rt_b_u64_div`](../src/air/rt/xa_air_rt_w1_data.aln#L719)) / **`u64-rem`** ([`rt_b_u64_rem`](../src/air/rt/xa_air_rt_w1_data.aln#L719)): `(u64-{div,rem} a b) -> int` (`pure`). Unsigned 64-bit quotient and remainder; traps `Division by zero` when `(b mod 2^64) == 0`.
-- **`u64-add-carry`** ([`rt_b_u64_add_carry`](../src/air/rt/xa_air_rt_w1_data.aln#L719)) / **`u64-sub-borrow`** ([`rt_b_u64_sub_borrow`](../src/air/rt/xa_air_rt_w1_data.aln#L720)): `(u64-{add-carry,sub-borrow} a b) -> i64` (`pure`). Unsigned carry-out (`1` if `u(a) + u(b) >= 2^64`, else `0`) and borrow-out (`1` if `u(a) < u(b)`, else `0`).
-- **`u64-and`** ([`rt_b_u64_and`](../src/air/rt/xa_air_rt_w1_data.aln#L720)) / **`u64-or`** ([`rt_b_u64_or`](../src/air/rt/xa_air_rt_w1_data.aln#L720)) / **`u64-xor`** ([`rt_b_u64_xor`](../src/air/rt/xa_air_rt_w1_data.aln#L721)): `(u64-{and,or,xor} a b) -> int` (`pure`). 64-bit bitwise AND, OR, and XOR.
-- **`u64-shl`** ([`rt_b_u64_shl`](../src/air/rt/xa_air_rt_w1_data.aln#L721)) / **`u64-shr`** ([`rt_b_u64_shr`](../src/air/rt/xa_air_rt_w1_data.aln#L721)) / **`u64-sar`** ([`rt_b_u64_sar`](../src/air/rt/xa_air_rt_w1_data.aln#L721)): `(u64-{shl,shr,sar} a k) -> int` (`pure`). Logical left, logical right, and arithmetic right 64-bit shifts with count masked `u(k) mod 64`.
-- **`u64-rotl`** ([`rt_b_u64_rotl`](../src/air/rt/xa_air_rt_w1_data.aln#L722)) / **`u64-rotr`** ([`rt_b_u64_rotr`](../src/air/rt/xa_air_rt_w1_data.aln#L722)): `(u64-{rotl,rotr} a k) -> int` (`pure`). 64-bit bitwise rotate left/right by `u(k) mod 64` (1-insn `ror` on x86-64, `EXTR` on AArch64, `i64.rotl` on Wasm32 for constant counts `1..63`).
-- **`u64=`** ([`rt_b_u64_eq`](../src/air/rt/xa_air_rt_w1_data.aln#L722)) / **`u64<`** ([`rt_b_u64_lt`](../src/air/rt/xa_air_rt_w1_data.aln#L723)) / **`u64<=`** ([`rt_b_u64_le`](../src/air/rt/xa_air_rt_w1_data.aln#L723)) / **`u64>`** ([`rt_b_u64_gt`](../src/air/rt/xa_air_rt_w1_data.aln#L723)) / **`u64>=`** ([`rt_b_u64_ge`](../src/air/rt/xa_air_rt_w1_data.aln#L723)): `(u64{=,<,<=,>,>=} a b) -> bool` (`pure`). Unsigned 64-bit comparisons over `u(a)` and `u(b)`.
+- **`u64`** ([`rt_b_u64`](../src/air/rt/xa_air_rt_w1_data.aln#L734)): `(u64 x) -> int` (`pure`). Reduce exact integer `x` modulo `2^64` into `[0, 2^64 - 1]`.
+- **`u64->i64`** ([`rt_b_u64_to_i64`](../src/air/rt/xa_air_rt_w1_data.aln#L735)): `(u64->i64 x) -> int` (`pure`). Reinterpret `x mod 2^64` as signed two's-complement 64-bit integer in `[-2^63, 2^63 - 1]` (feeds `i64-vec-set` unboxed).
+- **`u64-not`** ([`rt_b_u64_not`](../src/air/rt/xa_air_rt_w1_data.aln#L736)) / **`u64-bswap`** ([`rt_b_u64_bswap`](../src/air/rt/xa_air_rt_w1_data.aln#L737)): `(u64-not x) -> int`, `(u64-bswap x) -> int` (`pure`). Bitwise 64-bit complement and 8-byte endian swap.
+- **`u64+`** ([`rt_b_u64_add`](../src/air/rt/xa_air_rt_w1_data.aln#L738)) / **`u64-`** ([`rt_b_u64_sub`](../src/air/rt/xa_air_rt_w1_data.aln#L738)) / **`u64*`** ([`rt_b_u64_mul`](../src/air/rt/xa_air_rt_w1_data.aln#L738)): `(u64{+,-,*} a b) -> int` (`pure`). Wrapping 64-bit unsigned addition, subtraction, and low 64-bit product (`mod 2^64`).
+- **`u64-mulhi`** ([`rt_b_u64_mulhi`](../src/air/rt/xa_air_rt_w1_data.aln#L738)): `(u64-mulhi a b) -> int` (`pure`). High 64 bits of unsigned 64x64->128 product `floor((u(a) * u(b)) / 2^64)`; fuses with adjacent `u64*` into one x86-64 `mul` instruction.
+- **`u64-div`** ([`rt_b_u64_div`](../src/air/rt/xa_air_rt_w1_data.aln#L739)) / **`u64-rem`** ([`rt_b_u64_rem`](../src/air/rt/xa_air_rt_w1_data.aln#L739)): `(u64-{div,rem} a b) -> int` (`pure`). Unsigned 64-bit quotient and remainder; traps `Division by zero` when `(b mod 2^64) == 0`.
+- **`u64-add-carry`** ([`rt_b_u64_add_carry`](../src/air/rt/xa_air_rt_w1_data.aln#L739)) / **`u64-sub-borrow`** ([`rt_b_u64_sub_borrow`](../src/air/rt/xa_air_rt_w1_data.aln#L740)): `(u64-{add-carry,sub-borrow} a b) -> i64` (`pure`). Unsigned carry-out (`1` if `u(a) + u(b) >= 2^64`, else `0`) and borrow-out (`1` if `u(a) < u(b)`, else `0`).
+- **`u64-and`** ([`rt_b_u64_and`](../src/air/rt/xa_air_rt_w1_data.aln#L740)) / **`u64-or`** ([`rt_b_u64_or`](../src/air/rt/xa_air_rt_w1_data.aln#L740)) / **`u64-xor`** ([`rt_b_u64_xor`](../src/air/rt/xa_air_rt_w1_data.aln#L741)): `(u64-{and,or,xor} a b) -> int` (`pure`). 64-bit bitwise AND, OR, and XOR.
+- **`u64-shl`** ([`rt_b_u64_shl`](../src/air/rt/xa_air_rt_w1_data.aln#L741)) / **`u64-shr`** ([`rt_b_u64_shr`](../src/air/rt/xa_air_rt_w1_data.aln#L741)) / **`u64-sar`** ([`rt_b_u64_sar`](../src/air/rt/xa_air_rt_w1_data.aln#L741)): `(u64-{shl,shr,sar} a k) -> int` (`pure`). Logical left, logical right, and arithmetic right 64-bit shifts with count masked `u(k) mod 64`.
+- **`u64-rotl`** ([`rt_b_u64_rotl`](../src/air/rt/xa_air_rt_w1_data.aln#L742)) / **`u64-rotr`** ([`rt_b_u64_rotr`](../src/air/rt/xa_air_rt_w1_data.aln#L742)): `(u64-{rotl,rotr} a k) -> int` (`pure`). 64-bit bitwise rotate left/right by `u(k) mod 64` (1-insn `ror` on x86-64, `EXTR` on AArch64, `i64.rotl` on Wasm32 for constant counts `1..63`).
+- **`u64=`** ([`rt_b_u64_eq`](../src/air/rt/xa_air_rt_w1_data.aln#L742)) / **`u64<`** ([`rt_b_u64_lt`](../src/air/rt/xa_air_rt_w1_data.aln#L743)) / **`u64<=`** ([`rt_b_u64_le`](../src/air/rt/xa_air_rt_w1_data.aln#L743)) / **`u64>`** ([`rt_b_u64_gt`](../src/air/rt/xa_air_rt_w1_data.aln#L743)) / **`u64>=`** ([`rt_b_u64_ge`](../src/air/rt/xa_air_rt_w1_data.aln#L743)): `(u64{=,<,<=,>,>=} a b) -> bool` (`pure`). Unsigned 64-bit comparisons over `u(a)` and `u(b)`.
 
 ---
 
@@ -2499,7 +2499,7 @@ Tier 2 `seccomp-bpf` guarantees, see
 
 ### OS, Filesystem & Process Syscalls
 
-- **[`sys-argv`](../src/air/rt/xa_air_rt_w1_sys_gc_b.aln#L2256):**
+- **[`sys-argv`](../src/air/rt/xa_air_rt_w1_sys_gc_b.aln#L2263):**
   - **Signature:** `(sys-argv)`
   - **Cap:** `!io`
   - **Description:** Raw process `argv` vector from the Linux kernel as a list of strings. On Win64, the UTF-8 form of `GetCommandLineW`; a command line that is not valid UTF-16 (unpaired surrogate) ends the program at startup with exit code 1.
@@ -2507,7 +2507,7 @@ Tier 2 `seccomp-bpf` guarantees, see
   - **Signature:** `(sys-time-ns)`
   - **Cap:** `!io`
   - **Description:** Current monotonic/system timestamp in nanoseconds.
-- **[`sys-wall-seconds`](../src/air/rt/xa_air_rt_w1_sys_gc_b.aln#L2283):**
+- **[`sys-wall-seconds`](../src/air/rt/xa_air_rt_w1_sys_gc_b.aln#L2290):**
   - **Signature:** `(sys-wall-seconds)`
   - **Cap:** `!io`
   - **Description:** Current Unix epoch wall-clock time in whole seconds (`CLOCK_REALTIME`; Linux vDSO under `--acr`, OS PAL on Darwin/Windows, WASI realtime on `wasm32-wasi`), or `-1` on error (always on hostless `wasm32-unknown-unknown`, which has no wall clock).
