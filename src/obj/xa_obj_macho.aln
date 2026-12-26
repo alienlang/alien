@@ -36,7 +36,6 @@
     (at sec-addrs (fx- ord 1))
     (error (cat "xa-obj-macho-emit: invalid section ordinal: " (str ord)))))
 
-;; Push a 32-bit little-endian integer onto a reversed byte accumulator.
 ;; Push a 32-bit little-endian integer onto a reversed byte accumulator (delegates to ELF emitter helper).
 (def xa-macho-push-u32 (v acc) (xa-obj-elf-push-u32 v acc))
 
@@ -75,25 +74,17 @@
 
 ;; Pairwise bottom-up merge pass over sorted relocation runs.
 (def- xa-macho-merge-reloc-runs (runs acc)
-  (cond
-    ((null runs) (reverse acc))
-    ((null (cdr runs)) (reverse (cons (car runs) acc)))
-    (t (xa-macho-merge-reloc-runs (cddr runs)
-         (cons (xa-macho-merge-relocs (car runs) (cadr runs) nil) acc)))))
+  (cond ((null runs) (reverse acc))
+        ((null (cdr runs)) (reverse (cons (car runs) acc)))
+        (t (xa-macho-merge-reloc-runs (cddr runs) (cons (xa-macho-merge-relocs (car runs) (cadr runs) nil) acc)))))
 
 ;; Bottom-up merge-sort driver for relocation runs.
 (def- xa-macho-sort-reloc-runs (runs)
-  (cond
-    ((null runs) nil)
-    ((null (cdr runs)) (car runs))
-    (t (xa-macho-sort-reloc-runs (xa-macho-merge-reloc-runs runs nil)))))
+  (cond ((null runs) nil) ((null (cdr runs)) (car runs)) (t (xa-macho-sort-reloc-runs (xa-macho-merge-reloc-runs runs nil)))))
 
 ;; Return true when relocation pairs (r_address . r_word1) are already in non-increasing r_address order.
 (def- xa-macho-relocs-desc-p (xs prev-k)
-  (cond
-    ((null xs) t)
-    ((fx> (car (car xs)) prev-k) nil)
-    (t (xa-macho-relocs-desc-p (cdr xs) (car (car xs))))))
+  (cond ((null xs) t) ((fx> (car (car xs)) prev-k) nil) (t (xa-macho-relocs-desc-p (cdr xs) (car (car xs))))))
 
 ;; Take all leading relocation entries whose r_address equals k, preserving their original relative order.
 (def- xa-macho-take-eq-relocs (xs k acc)
@@ -103,21 +94,18 @@
 
 ;; Split relocation entries into maximal stable descending runs (one linear pass on ascending compiler output).
 (def- xa-macho-reloc-runs-loop (xs prev-k cur-run runs)
-  (if (null xs)
-    (reverse (if (null cur-run) runs (cons cur-run runs)))
+  (if (null xs) (reverse (if (null cur-run) runs (cons cur-run runs)))
     (let* ((k (car (car xs))) (gr (xa-macho-take-eq-relocs xs k nil)) (grp (car gr)) (rest (cdr gr)))
-      (cond
-        ((null cur-run) (xa-macho-reloc-runs-loop rest k grp runs))
-        ((fx> k prev-k) (xa-macho-reloc-runs-loop rest k (xa-append-fast grp cur-run) runs))
-        (t (xa-macho-reloc-runs-loop rest k grp (cons cur-run runs)))))))
+      (cond ((null cur-run) (xa-macho-reloc-runs-loop rest k grp runs))
+            ((fx> k prev-k) (xa-macho-reloc-runs-loop rest k (xa-append-fast grp cur-run) runs))
+            (t (xa-macho-reloc-runs-loop rest k grp (cons cur-run runs)))))))
 
 ;; Sort relocation entries (list of (r_address . r_word1)) in descending r_address order,
 ;; preserving ADDEND-before-target ordering at identical r_address.
 (def xa-macho-sort-relocs-desc (rels)
-  (cond
-    ((or (null rels) (null (cdr rels))) rels)
-    ((xa-macho-relocs-desc-p (cdr rels) (car (car rels))) rels)
-    (t (xa-macho-sort-reloc-runs (xa-macho-reloc-runs-loop rels 0 nil nil)))))
+  (cond ((or (null rels) (null (cdr rels))) rels)
+        ((xa-macho-relocs-desc-p (cdr rels) (car (car rels))) rels)
+        (t (xa-macho-sort-reloc-runs (xa-macho-reloc-runs-loop rels 0 nil nil)))))
 
 ;; Sort and deduplicate a list of non-negative integers in strictly ascending order.
 (def xa-macho-sort-ints-asc (xs) (xa-obj-elf-sort-ints xs))
@@ -144,13 +132,10 @@
 
 ;; Binary search loop for exact integer x in strictly ascending i64-vec v over inclusive [lo, hi].
 (def- xa-macho-i64v-has-loop (v (x i64) (lo i64) (hi i64)) -> bool
-  (if (fx> lo hi)
-    nil
+  (if (fx> lo hi) nil
     (let* ((mid (fxshr (fx+ lo hi) 1)) (mv (i64-vec-ref v mid)))
-      (cond
-        ((fx= mv x) t)
-        ((fx< mv x) (xa-macho-i64v-has-loop v x (fx+ mid 1) hi))
-        (t (xa-macho-i64v-has-loop v x lo (fx- mid 1)))))))
+      (cond ((fx= mv x) t) ((fx< mv x) (xa-macho-i64v-has-loop v x (fx+ mid 1) hi))
+            (t (xa-macho-i64v-has-loop v x lo (fx- mid 1)))))))
 
 ;; Return true if strictly ascending i64-vec v contains integer x.
 (def- xa-macho-i64v-has-p (v (x i64)) -> bool
@@ -158,11 +143,9 @@
 
 ;; Binary search loop for the largest element <= x in strictly ascending i64-vec v, or best if none.
 (def- xa-macho-i64v-floor-loop (v (x i64) (lo i64) (hi i64) (best i64)) -> i64
-  (if (fx> lo hi)
-    best
+  (if (fx> lo hi) best
     (let* ((mid (fxshr (fx+ lo hi) 1)) (mv (i64-vec-ref v mid)))
-      (if (fx<= mv x)
-        (xa-macho-i64v-floor-loop v x (fx+ mid 1) hi mv)
+      (if (fx<= mv x) (xa-macho-i64v-floor-loop v x (fx+ mid 1) hi mv)
         (xa-macho-i64v-floor-loop v x lo (fx- mid 1) best)))))
 
 ;; Return the largest element <= x in strictly ascending i64-vec v, or -1 if v is empty or all elements > x.
@@ -178,6 +161,12 @@
 ;; Advance sorted ascending integer list xs past any elements strictly less than pos.
 (def xa-macho-adv-ints (xs pos)
   (if (and (pairp xs) (fx< (car xs) pos)) (xa-macho-adv-ints (cdr xs) pos) xs))
+
+;; True when local symbol name `nm` is an AArch64 `-Os` outlined helper (`__xa_a64_{epi,pro,tce,mcp}_*`).
+(def- xa-macho-outliner-lbl-p (nm) -> bool
+  (and (stringp nm) (fx>= (len nm) 13) (equal (sub nm 0 9) "__xa_a64_")
+       (let ((k (sub nm 9 13)))
+         (or (equal k "epi_") (equal k "pro_") (equal k "tce_") (equal k "mcp_")))))
 
 ;; Collect offsets in [0, text-sz) of top-level function roots (`xa-be-a64-fn-root-lbl-p` for locals; every non-dot/
 ;; non-debug global text symbol via `xa-macho-collect-glob-text-cands`), so internal labels stay in their owning atom.
@@ -233,40 +222,39 @@
         (cons (cons lo hi) spans))
       spans)))
 
-;; Decode a non-relocated AArch64 instruction at pos without allocating and record any cross-candidate merge span.
-;; All 6 PC-relative instruction classes (B/BL, B.cond, CBZ/CBNZ, LDR-lit, TBZ/TBNZ, ADR) have bit 28 = 1.
-(def xa-macho-scan-word-span ((w i64) (pos i64) (end i64) (cur-start i64) (cur-next i64) cands-vec pad-hit-m elf-p spans)
-  (if (fx= (fxand w 268435456) 0)
-    spans
+;; Decode unrelocated AArch64 PC-relative target (`B`/`BL`, `B.cond`/`CBZ`/`CBNZ`/`LDR-lit`, `TBZ`/`TBNZ`, `ADR`), or `-1`.
+(def- xa-macho-pcrel-tgt ((w i64) (pos i64)) -> i64
+  (if (fx= (fxand w 268435456) 0) -1
     (let ((op6 (fxand w 4227858432)))
       (cond
         ((or (fx= op6 335544320) (fx= op6 2483027968))
-         (let ((tgt (fx+ pos (fx* (xa-macho-sext (fxand w 67108863) 33554432 67108864) 4))))
+         (fx+ pos (fx* (xa-macho-sext (fxand w 67108863) 33554432 67108864) 4)))
+        ((or (fx= (fxand w 4278190080) 1409286144) (fx= (fxand w 2113929216) 872415232)
+             (fx= (fxand w 989855744) 402653184))
+         (fx+ pos (fx* (xa-macho-sext (fxand (fxshr w 5) 524287) 262144 524288) 4)))
+        ((fx= (fxand w 2113929216) 905969664)
+         (fx+ pos (fx* (xa-macho-sext (fxand (fxshr w 5) 16383) 8192 16384) 4)))
+        ((fx= (fxand w 2667577344) 268435456)
+         (fx+ pos (xa-macho-sext (fxor (fxshl (fxand (fxshr w 5) 524287) 2) (fxand (fxshr w 29) 3)) 1048576 2097152)))
+        (t -1)))))
+
+;; Decode a non-relocated AArch64 instruction at pos without allocating and record any cross-candidate merge span.
+(def xa-macho-scan-word-span ((w i64) (pos i64) (end i64) (cur-start i64) (cur-next i64) cands-vec pad-hit-m elf-p spans)
+  (let ((tgt (xa-macho-pcrel-tgt w pos)))
+    (if (fx= tgt -1)
+      spans
+      (let ((op6 (fxand w 4227858432)))
+        (cond
+          ((or (fx= op6 335544320) (fx= op6 2483027968))
            (cond
              ((and (fx>= tgt 0) (fx< tgt end) (or elf-p (not (xa-macho-i64v-has-p cands-vec tgt))))
               (xa-macho-add-span pos tgt cur-start cur-next pad-hit-m spans))
              ((and elf-p (or (fx< tgt 0) (fx>= tgt end)))
               (error (cat "xa-obj-elf-emit: unrelocated AArch64 B/BL target out of .text bounds at " (str pos))))
-             (t spans))))
-        ((or (fx= (fxand w 4278190080) 1409286144)
-             (fx= (fxand w 2113929216) 872415232)
-             (fx= (fxand w 989855744) 402653184))
-         (let ((tgt (fx+ pos (fx* (xa-macho-sext (fxand (fxshr w 5) 524287) 262144 524288) 4))))
-           (if (and (fx>= tgt 0) (fx< tgt end))
-             (xa-macho-add-span pos tgt cur-start cur-next pad-hit-m spans)
-             spans)))
-        ((fx= (fxand w 2113929216) 905969664)
-         (let ((tgt (fx+ pos (fx* (xa-macho-sext (fxand (fxshr w 5) 16383) 8192 16384) 4))))
-           (if (and (fx>= tgt 0) (fx< tgt end))
-             (xa-macho-add-span pos tgt cur-start cur-next pad-hit-m spans)
-             spans)))
-        ((fx= (fxand w 2667577344) 268435456)
-         (let* ((imm21 (fxor (fxshl (fxand (fxshr w 5) 524287) 2) (fxand (fxshr w 29) 3)))
-                (tgt (fx+ pos (xa-macho-sext imm21 1048576 2097152))))
-           (if (and (fx>= tgt 0) (fx< tgt end))
-             (xa-macho-add-span pos tgt cur-start cur-next pad-hit-m spans)
-             spans)))
-        (t spans)))))
+             (t spans)))
+          ((and (fx>= tgt 0) (fx< tgt end))
+           (xa-macho-add-span pos tgt cur-start cur-next pad-hit-m spans))
+          (t spans))))))
 
 ;; True when every 4-byte word in `[lo, hi)` of `s` is an AArch64 `NOP` (`0xD503201F`).
 (def- xa-macho-all-nops-p ((s str) (lo i64) (hi i64)) -> bool
@@ -499,10 +487,98 @@
            (stk1 (xa-macho-align-push r (cdr sr) sect-al stk)))
       (xa-macho-filter-aligned-roots rst alv (car sr) n-al sect-al stk1))))
 
+;; Mark pure local `-Os` outlined-helper atom roots in `!map` `m` (`root -> t | 'bad`; sentinel `-1` if any outliner root).
+(def- xa-macho-out-mark-syms (defs is-glob rv (text-sz i64) (m !map)) -> !map
+  (if (null defs) m
+    (let* ((d (car defs)) (off (xa-obj-sym-off d)) (nm (xa-obj-sym-name d)))
+      (if (not (and (eq (xa-obj-sym-sec d) 'text) (fx>= off 0) (fx< off text-sz)))
+        (xa-macho-out-mark-syms (cdr defs) is-glob rv text-sz m)
+        (let ((ar (xa-macho-i64v-floor rv off)))
+          (cond
+            ((or is-glob (and (xa-be-a64-fn-root-lbl-p nm) (not (xa-macho-outliner-lbl-p nm))))
+             (xa-macho-out-mark-syms (cdr defs) is-glob rv text-sz (put m ar 'bad)))
+            ((and (xa-macho-outliner-lbl-p nm) (fx= ar off) (not (has m ar)))
+             (xa-macho-out-mark-syms (cdr defs) is-glob rv text-sz (put (put m ar t) -1 t)))
+            (t (xa-macho-out-mark-syms (cdr defs) is-glob rv text-sz m))))))))
+
+;; Reject helper root containing generic text offset `pt` when in `[0, text-sz)` (guards 64-bit bignum addends).
+(def- xa-macho-out-ban-pt (pt rv (text-sz i64) (m !map)) -> !map
+  (if (and (numberp pt) (>= pt 0) (< pt text-sz))
+    (let ((ar (xa-macho-i64v-floor rv pt))) (if (eq (get m ar) t) (put m ar 'bad) m))
+    m))
+
+;; Reject helper roots for BOTH named symbol `so` (covers one-past-end relocs) and `so + addend` in `rels`.
+(def- xa-macho-out-ban-rels (rels is-t tsym-m rv (text-sz i64) (m !map)) -> !map
+  (if (null rels) m
+    (let* ((r (car rels)) (sk (if is-t (xa-obj-tr-skind r) (xa-obj-dr-skind r))))
+      (if (not (eq sk 'text)) (xa-macho-out-ban-rels (cdr rels) is-t tsym-m rv text-sz m)
+        (let* ((so (get tsym-m (if is-t (xa-obj-tr-sname r) (xa-obj-dr-sname r))))
+               (tg (if (numberp so) (+ so (if is-t (xa-obj-tr-addend r) (xa-obj-dr-addend r))) -1))
+               ((m1 !map) (xa-macho-out-ban-pt so rv text-sz m)))
+          (xa-macho-out-ban-rels (cdr rels) is-t tsym-m rv text-sz (xa-macho-out-ban-pt tg rv text-sz m1)))))))
+
+;; Encode directed inter-atom edge `(src-off -> dst-off)` as a unique 58-bit fixnum key (`word(src)<<29 | word(dst)`).
+(def- xa-macho-out-ekey ((a i64) (b i64)) -> i64 (fx+ (fxshl (fxshr a 2) 29) (fxshr b 2)))
+
+;; Record caller root `c` into bounded caller list `prev` (up to 4 distinct roots, else `'bad`).
+(def- xa-macho-out-add-caller (prev (c i64))
+  (cond ((eq prev 'bad) 'bad) ((null prev) (list c))
+        ((not (null (member c prev))) prev)
+        ((fx>= (xa-list-len prev) 4) 'bad) (t (cons c prev))))
+
+;; True when every caller root in non-empty list `cs` belongs to `cur-ms`.
+(def- xa-macho-out-all-in-p (cs cur-ms) -> bool
+  (cond ((null cs) t) ((null (member (car cs) cur-ms)) nil) (t (xa-macho-out-all-in-p (cdr cs) cur-ms))))
+
+;; Scan unrelocated PC-relative ops into `(cm . em)`: caller-root list per helper root and inter-atom `B`/`BL` edges.
+(def- xa-macho-out-scan-callers ((s str) (pos i64) (end i64) rem-r (cur-r i64) rem-tr rv out-m (cm !map) (em !map))
+  (if (fx> (fx+ pos 4) end) (cons cm em)
+    (let* ((hit-r (and (pairp rem-r) (fx= pos (car rem-r))))
+           (cr1 (if hit-r (car rem-r) cur-r)) (rr1 (if hit-r (cdr rem-r) rem-r))
+           (rt1 (xa-macho-adv-ints rem-tr pos))
+           (has-r (and (pairp rt1) (fx= (car rt1) pos))) (rt2 (if has-r (cdr rt1) rt1))
+           (tgt (if has-r -1 (xa-macho-pcrel-tgt (xa-macho-u32-at s pos) pos)))
+           (tr (if (and (fx>= tgt 0) (fx< tgt end)) (xa-macho-i64v-floor rv tgt) -1))
+           (cross (and (fx>= tr 0) (not (fx= tr cr1))))
+           (tr-out (and cross (eq (get out-m tr) t)))
+           ((cm1 !map) (if tr-out (put cm tr (xa-macho-out-add-caller (get cm tr) cr1)) cm))
+           ((em1 !map) (if (and cross (not tr-out) (not (eq (get out-m cr1) t)))
+                         (put em (xa-macho-out-ekey cr1 tr) t) em)))
+      (xa-macho-out-scan-callers s (fx+ pos 4) end rr1 cr1 rt2 rv out-m cm1 em1))))
+
+;; True when `r` has a mutual `B`/`BL` cycle with `cur-ms` (`m1 -> r` and `r -> m2`), proving `live(cur-ms) <=> live(r)`.
+(def- xa-macho-out-mutual-p ((r i64) ms em has-in has-out) -> bool
+  (cond ((and has-in has-out) t) ((null ms) nil)
+        (t (let ((m (car ms)))
+             (xa-macho-out-mutual-p r (cdr ms) em
+               (or has-in (has em (xa-macho-out-ekey m r))) (or has-out (has em (xa-macho-out-ekey r m))))))))
+
+;; Coalesce adjacent mutually-live atoms and helper atoms exclusively called by `cur-ms` (exact `-dead_strip` parity).
+(def- xa-macho-out-sweep (rs cur-ms (n-ms i64) out-m cm em acc)
+  (if (null rs) (reverse acc)
+    (let* ((r (car rs)) (is-out (eq (get out-m r) t)))
+      (cond
+        ((and is-out (let ((cs (get cm r))) (and (pairp cs) (xa-macho-out-all-in-p cs cur-ms))))
+         (xa-macho-out-sweep (cdr rs) cur-ms n-ms out-m cm em acc))
+        ((and (not is-out) (fx< n-ms 16) (xa-macho-out-mutual-p r cur-ms em nil nil))
+         (xa-macho-out-sweep (cdr rs) (cons r cur-ms) (fx+ n-ms 1) out-m cm em acc))
+        (t (xa-macho-out-sweep (cdr rs) (list r) 1 out-m cm em (cons r acc)))))))
+
+(def- xa-macho-coalesce-out-roots (roots text-str (text-sz i64) locals globals trelocs drelocs trel-offs)
+  (let* ((rv (i64-vec-from-list roots))
+         ((m1 !map) (xa-macho-out-mark-syms globals t rv text-sz
+                      (xa-macho-out-mark-syms locals nil rv text-sz (map)))))
+    (if (not (has m1 -1)) roots
+      (let* ((tsym-m (xa-macho-index-text-syms locals (xa-macho-index-text-syms globals (map))))
+             (om (xa-macho-out-ban-rels drelocs nil tsym-m rv text-sz
+                   (xa-macho-out-ban-rels trelocs t tsym-m rv text-sz m1)))
+             (sc (xa-macho-out-scan-callers text-str 0 text-sz (cdr roots) (car roots) trel-offs rv om (map) (map))))
+        (xa-macho-out-sweep (cdr roots) (list (car roots)) 1 om (car sc) (cdr sc) (list (car roots)))))))
+
 ;; Analyze __TEXT,__text with optional compiler-proven dead alignment map `pad-ends`, optional
 ;; liveness-equivalence root filter `allow-m`, optional sorted interior alignment vector `alv` + `sect-al`,
-;; `drelocs` (for relocated `.data -> .text + addend` checks), and `elf-p` (ELF64 merges unrelocated B/BL).
-(def- xa-macho-analyze-text-core (text-str text-sz locals globals trelocs drelocs pad-ends elf-p allow-m alv sect-al)
+;; `drelocs` (for relocated `.data -> .text + addend` checks), `elf-p`, and `coal-out-p` (safe `-Os` helper coalescing).
+(def- xa-macho-analyze-text-core (text-str text-sz locals globals trelocs drelocs pad-ends elf-p allow-m alv sect-al coal-out-p)
   (cond
     ((fx<= text-sz 0) (cons (i64-vec-from-list nil) (i64-vec-from-list nil)))
     ((or (not (fx= (fxand text-sz 3) 0))
@@ -530,16 +606,19 @@
             (spans (xa-macho-sort-spans-asc spans1))
             (roots0 (xa-macho-sweep-roots cands spans -1 nil))
             (roots1 (if (null allow-m) roots0 (xa-macho-filter-roots roots0 allow-m nil)))
-            (roots (if (or (null alv) (fx<= (i64-vec-len alv) 0))
-                     roots1
-                     (xa-macho-filter-aligned-roots roots1 alv 0 (i64-vec-len alv) sect-al nil))))
+            (roots2 (if (or (null alv) (fx<= (i64-vec-len alv) 0))
+                      roots1
+                      (xa-macho-filter-aligned-roots roots1 alv 0 (i64-vec-len alv) sect-al nil)))
+            (roots (if (and coal-out-p (pairp roots2) (pairp (cdr roots2)))
+                     (xa-macho-coalesce-out-roots roots2 text-str text-sz locals globals trelocs drelocs trel-offs)
+                     roots2)))
        (cons (i64-vec-from-list roots) cands-vec)))))
 
 (def xa-macho-analyze-text-ex (text-str text-sz locals globals trelocs pad-ends)
-  (xa-macho-analyze-text-core text-str text-sz locals globals trelocs nil pad-ends nil nil nil 16))
+  (xa-macho-analyze-text-core text-str text-sz locals globals trelocs nil pad-ends nil nil nil 16 nil))
 
 (def xa-macho-analyze-text-elf (text-str text-sz locals globals trelocs drelocs pad-ends)
-  (xa-macho-analyze-text-core text-str text-sz locals globals trelocs drelocs pad-ends t nil nil 16))
+  (xa-macho-analyze-text-core text-str text-sz locals globals trelocs drelocs pad-ends t nil nil 16 nil))
 
 ;; Analyze __TEXT,__text without explicit padding provenance (strictly conservative on every NOP word).
 (def xa-macho-analyze-text (text-str text-sz locals globals trelocs)
@@ -558,47 +637,33 @@
 ;; Compute splittable `__DATA,__data` atom roots `i64-vec` for a post-split `macho-gc` bundle (used by
 ;; `xa-obj-leaf-manifest-ro`), delegating threshold and data analysis to `xa-macho-gc-data-roots-of`, or nil.
 (def xa-macho-gc-data-root-vec (bundle ro-ok-p text-al text-alv cr0)
-  (let* ((text-str (xa-macho-bytes-str (xa-obj-b-text bundle)))
-         (text-sz (len text-str))
+  (let* ((text-str (xa-macho-bytes-str (xa-obj-b-text bundle))) (text-sz (len text-str))
          (data-sz (len (xa-macho-bytes-str (xa-obj-b-data bundle))))
-         (locals-in (xa-obj-b-locals bundle))
-         (globals-in (xa-obj-b-globals bundle))
-         (trelocs-in (xa-obj-b-trelocs bundle))
-         (drelocs-in (xa-obj-b-drelocs bundle))
+         (locals-in (xa-obj-b-locals bundle)) (globals-in (xa-obj-b-globals bundle))
+         (trelocs-in (xa-obj-b-trelocs bundle)) (drelocs-in (xa-obj-b-drelocs bundle))
          (allow-m (if (pairp cr0) (xa-macho-list-to-map cr0 (map)) nil))
          (t-ana (xa-macho-analyze-text-core text-str text-sz locals-in globals-in trelocs-in drelocs-in
-                  (xa-obj-b-pad-ends bundle) nil allow-m text-alv (fxshl 1 text-al))))
+                  (xa-obj-b-pad-ends bundle) nil allow-m text-alv (fxshl 1 text-al) nil)))
     (xa-macho-gc-data-roots-of (fx> (i64-vec-len (car t-ana)) 1)
       locals-in globals-in trelocs-in drelocs-in text-str data-sz ro-ok-p)))
 
 ;; Encode a (section-ordinal, section-offset) pair into a unique non-negative integer key (3 bits for ord 1..4).
 (def- xa-macho-pos-key (ord off) (fx+ (fxshl off 3) ord))
 
-;; Scan global then local symbol definitions into `(gpos has-sym-mask has-zero-mask)` using a single `!map` + 4-bit masks.
-(def- xa-macho-scan-sym-defs (defs is-glob has-ro (gpos !map) (hs i64) (hz i64))
-  (if (null defs)
-    (list gpos hs hz)
-    (let* ((d (car defs))
-           (ord (xa-macho-sec-ord (xa-obj-sym-sec d) has-ro))
-           (off (xa-obj-sym-off d))
-           (bit (fxshl 1 ord))
-           ((gpos1 !map) (if is-glob (put gpos (xa-macho-pos-key ord off) t) gpos))
-           (hs1 (fxor hs bit))
-           (hz1 (if (fx= off 0) (fxor hz bit) hz)))
-      (xa-macho-scan-sym-defs (cdr defs) is-glob has-ro gpos1 hs1 hz1))))
-
-;; Scan globals (populating `!map` `gpos` + bitmasks) then locals (updating bitmasks only), keeping `gpos` unique throughout.
+;; Scan globals (populating `!map` `gpos` + bitmasks) then locals (updating bitmasks only), keeping `gpos` unique.
 (def- xa-macho-scan-sym-defs-all (globals locals has-ro (gpos !map) (hs i64) (hz i64))
-  (if (null globals)
-    (xa-macho-scan-sym-defs locals nil has-ro gpos hs hz)
-    (let* ((d (car globals))
-           (ord (xa-macho-sec-ord (xa-obj-sym-sec d) has-ro))
-           (off (xa-obj-sym-off d))
-           (bit (fxshl 1 ord))
-           ((gpos1 !map) (put gpos (xa-macho-pos-key ord off) t))
-           (hs1 (fxor hs bit))
-           (hz1 (if (fx= off 0) (fxor hz bit) hz)))
-      (xa-macho-scan-sym-defs-all (cdr globals) locals has-ro gpos1 hs1 hz1))))
+  (cond
+    ((pairp globals)
+     (let* ((d (car globals)) (ord (xa-macho-sec-ord (xa-obj-sym-sec d) has-ro))
+            (off (xa-obj-sym-off d)) (bit (fxshl 1 ord)))
+       (xa-macho-scan-sym-defs-all (cdr globals) locals has-ro
+         (put gpos (xa-macho-pos-key ord off) t) (fxor hs bit) (if (fx= off 0) (fxor hz bit) hz))))
+    ((pairp locals)
+     (let* ((d (car locals)) (ord (xa-macho-sec-ord (xa-obj-sym-sec d) has-ro))
+            (off (xa-obj-sym-off d)) (bit (fxshl 1 ord)))
+       (xa-macho-scan-sym-defs-all nil (cdr locals) has-ro
+         gpos (fxor hs bit) (if (fx= off 0) (fxor hz bit) hz))))
+    (t (list gpos hs hz))))
 
 ;; Return true if (ord, off) is an independent atom start under MH_SUBSECTIONS_VIA_SYMBOLS (O(1) via hash maps).
 (def- xa-macho-atom-root-p (ord off troot-m droot-m has-ro text-sz data-sz)
@@ -608,11 +673,33 @@
      (if (fx= data-sz 0) (fx= off 0) (has droot-m off)))
     (t (fx= off 0))))
 
+;; Scan `drelocs` then `trelocs` into `{sname -> const-nz-addend | 'bad}` for `__const`/`__data` `ARM64_RELOC_ADDEND` folding.
+(def- xa-macho-add-scan-drels (rels (m !map)) -> !map
+  (if (null rels) m
+    (let* ((r (car rels)) (sk (xa-obj-dr-skind r)))
+      (xa-macho-add-scan-drels (cdr rels) (if (or (eq sk 'rodata) (eq sk 'data)) (put m (xa-obj-dr-sname r) 'bad) m)))))
+
+(def- xa-macho-add-scan-trels (rels (m !map)) -> !map
+  (if (null rels) m
+    (let* ((r (car rels)) (sk (xa-obj-tr-skind r)))
+      (if (not (or (eq sk 'rodata) (eq sk 'data)))
+        (xa-macho-add-scan-trels (cdr rels) m)
+        (let* ((sn (xa-obj-tr-sname r)) (ad (xa-obj-tr-addend r)) (k (xa-obj-tr-kind r))
+               (ok (and (or (eq k 'a64-adrp) (eq k 'a64-add-lo12) (eq k 'a64-ldst64-lo12)
+                            (eq k 'a64-ldst32-lo12) (eq k 'a64-ldst16-lo12) (eq k 'a64-ldst8-lo12))
+                        (numberp ad) (not (= ad 0)) (>= ad -8388608) (<= ad 8388607)))
+               (cur (get m sn)))
+          (xa-macho-add-scan-trels (cdr rels)
+            (cond ((not ok) (put m sn 'bad))
+                  ((null cur) (put m sn ad))
+                  ((and (numberp cur) (= cur ad)) m)
+                  (t (put m sn 'bad)))))))))
+
 ;; Synthesize offset-0 local anchor symbols, then build locals -> globals -> exts while threading `!map`s linearly.
 (def- xa-macho-add-anchors-chain ((ord i64) (idx i64) sec-addrs sec-szs (hs i64) (hz i64) need-b26 (prim-used !map) (off-sym !map)
-                                  syms-acc locals globals exts has-ro troot-m droot-m gpos)
+                                  syms-acc locals globals exts has-ro troot-m droot-m gpos add-m droots-v)
   (if (fx> ord (vec-len sec-szs))
-    (xa-macho-build-locals locals idx has-ro sec-addrs sec-szs troot-m droot-m need-b26 gpos
+    (xa-macho-build-locals locals idx has-ro sec-addrs sec-szs troot-m droot-m need-b26 gpos add-m droots-v
       prim-used off-sym (map) syms-acc globals exts)
     (let ((sz (xa-macho-sec-size ord sec-szs)) (bit (fxshl 1 ord)))
       (if (and (fx> sz 0) (not (fx= (fxand hs bit) 0)) (fx= (fxand hz bit) 0))
@@ -621,35 +708,38 @@
                (pk (xa-macho-pos-key ord 0))
                ((os1 !map) (if (and need-b26 (fx= ord 1)) (put off-sym 0 idx) off-sym)))
           (xa-macho-add-anchors-chain (fx+ ord 1) (fx+ idx 1) sec-addrs sec-szs hs hz need-b26
-            (put prim-used pk t) os1 (xa-cl5 mname 14 ord 0 val syms-acc) locals globals exts has-ro troot-m droot-m gpos))
+            (put prim-used pk t) os1 (xa-cl5 mname 14 ord 0 val syms-acc) locals globals exts has-ro troot-m droot-m gpos add-m droots-v))
         (xa-macho-add-anchors-chain (fx+ ord 1) idx sec-addrs sec-szs hs hz need-b26
-          prim-used off-sym syms-acc locals globals exts has-ro troot-m droot-m gpos)))))
+          prim-used off-sym syms-acc locals globals exts has-ro troot-m droot-m gpos add-m droots-v)))))
 
 ;; Return the byte size of the Mach-O section identified by 1-based ordinal.
 (def- xa-macho-sec-size (ord sec-szs) (at sec-szs (fx- ord 1)))
 
-;; Build local N_SECT symbol entries, name -> (sym-idx sec-ord off) `!map`, and text offset -> sym-idx `!map`,
-;; then tail-call `xa-macho-build-globals` so `prim-used` and `off-sym` remain linearly owned `!map`s.
-(def- xa-macho-build-locals (locals (idx i64) has-ro sec-addrs sec-szs troot-m droot-m need-b26 gpos
+;; Build local N_SECT symbol entries, name -> (sym-idx sec-ord off abs-add) `!map`, and text offset -> sym-idx `!map`,
+;; absorbing constant non-zero addends into `N_ALT_ENTRY` `__const`/`__data` locals (excluding `xen_*`) to eliminate `ARM64_RELOC_ADDEND`.
+(def- xa-macho-build-locals (locals (idx i64) has-ro sec-addrs sec-szs troot-m droot-m need-b26 gpos add-m droots-v
                              (prim-used !map) (off-sym !map) (loc-map !map) syms-acc globals exts)
   (if (null locals)
     (xa-macho-build-globals globals idx has-ro sec-addrs sec-szs troot-m droot-m need-b26
       prim-used off-sym (map) nil idx loc-map (reverse syms-acc) exts)
-    (let* ((d (car locals))
-           (nm (xa-obj-sym-name d))
-           (sec (xa-obj-sym-sec d))
-           (off (xa-obj-sym-off d))
-           (ord (xa-macho-sec-ord sec has-ro))
-           (sec-sz (xa-macho-sec-size ord sec-szs))
-           (val (fx+ (xa-macho-sec-base ord sec-addrs) off))
+    (let* ((d (car locals)) (nm (xa-obj-sym-name d)) (sec (xa-obj-sym-sec d)) (off (xa-obj-sym-off d))
+           (ord (xa-macho-sec-ord sec has-ro)) (sec-sz (xa-macho-sec-size ord sec-szs))
            (mname (cond ((equal nm "xa_lib_export_eh_pers") "l_xa_lib_export_eh_pers")
                         ((and (fx>= (len nm) 12) (equal (sub nm 0 12) "__xa_exp_eh_")) (cat "l_xa_eh_" (str idx)))
                         (t (cat "l_xa_" (str idx)))))
            (pk (xa-macho-pos-key ord off))
            (is-prim (and (xa-macho-atom-root-p ord off troot-m droot-m has-ro (at sec-szs 0) (at sec-szs (if has-ro 2 1)))
-                         (not (has gpos pk))
-                         (not (has prim-used pk))))
+                         (not (has gpos pk)) (not (has prim-used pk))))
            (ndesc (if is-prim 0 512))
+           (sa0 (if (and (not is-prim) (not (null add-m)) (or (eq sec 'rodata) (eq sec 'data))
+                         (not (and (fx>= (len nm) 4) (equal (sub nm 0 4) "xen_"))))
+                  (get add-m nm) nil))
+           (sa (if (and (numberp sa0) (not (fx= sa0 0)) (>= (+ off sa0) 0) (< (+ off sa0) sec-sz)
+                        (or (null droots-v) (not (eq sec 'data))
+                            (fx= (xa-macho-i64v-floor droots-v off) (xa-macho-i64v-floor droots-v (+ off sa0)))))
+                 sa0 0))
+           (eoff (fx+ off sa))
+           (val (fx+ (xa-macho-sec-base ord sec-addrs) eoff))
            ((pu1 !map) (if is-prim (put prim-used pk t) prim-used))
            ((os1 !map) (if (and need-b26 (fx= ord 1) (not (has off-sym off))) (put off-sym off idx) off-sym)))
       (cond
@@ -657,8 +747,8 @@
          (error (cat "xa-obj-macho-emit: local symbol offset out of bounds: " (str nm))))
         ((has loc-map nm) (error (cat "xa-obj-macho-emit: duplicate local symbol: " (str nm))))
         (t
-         (xa-macho-build-locals (cdr locals) (fx+ idx 1) has-ro sec-addrs sec-szs troot-m droot-m need-b26 gpos pu1 os1
-           (put loc-map nm (list idx ord off))
+         (xa-macho-build-locals (cdr locals) (fx+ idx 1) has-ro sec-addrs sec-szs troot-m droot-m need-b26 gpos add-m droots-v pu1 os1
+           (put loc-map nm (list idx ord eoff sa))
            (xa-cl5 mname 14 ord ndesc val syms-acc) globals exts))))))
 
 ;; Build external defined N_SECT|N_EXT symbol entries, then tail-call `xa-macho-build-exts`.
@@ -666,15 +756,9 @@
                               (prim-used !map) (off-sym !map) (glob-seen !map) syms-acc n-loc loc-map loc-syms exts)
   (if (null globals)
     (xa-macho-build-exts exts idx glob-seen (map) nil n-loc idx loc-map off-sym loc-syms (reverse syms-acc))
-    (let* ((d (car globals))
-           (nm (xa-obj-sym-name d))
-           (sec (xa-obj-sym-sec d))
-           (off (xa-obj-sym-off d))
-           (ord (xa-macho-sec-ord sec has-ro))
-           (sec-sz (xa-macho-sec-size ord sec-szs))
-           (val (fx+ (xa-macho-sec-base ord sec-addrs) off))
-           (mname (cat "_" nm))
-           (pk (xa-macho-pos-key ord off))
+    (let* ((d (car globals)) (nm (xa-obj-sym-name d)) (sec (xa-obj-sym-sec d)) (off (xa-obj-sym-off d))
+           (ord (xa-macho-sec-ord sec has-ro)) (sec-sz (xa-macho-sec-size ord sec-szs))
+           (val (fx+ (xa-macho-sec-base ord sec-addrs) off)) (mname (cat "_" nm)) (pk (xa-macho-pos-key ord off))
            (is-prim (and (xa-macho-atom-root-p ord off troot-m droot-m has-ro (at sec-szs 0) (at sec-szs (if has-ro 2 1)))
                          (not (has prim-used pk))))
            (ndesc (if is-prim 0 512))
@@ -687,8 +771,7 @@
         (t
          (let ((nty (if (and (pairp (cdr (cddr (cddr d)))) (eq (nth 5 d) 'hidden)) 31 15)))
            (xa-macho-build-globals (cdr globals) (fx+ idx 1) has-ro sec-addrs sec-szs troot-m droot-m need-b26 pu1 os1
-             (put glob-seen nm idx)
-             (xa-cl5 mname nty ord ndesc val syms-acc) n-loc loc-map loc-syms exts)))))))
+             (put glob-seen nm idx) (xa-cl5 mname nty ord ndesc val syms-acc) n-loc loc-map loc-syms exts)))))))
 
 ;; Build undefined external N_UNDF|N_EXT symbol entries and return `(n-loc after-glob nsyms loc-map off-sym ext-map all-syms)`.
 (def- xa-macho-build-exts (exts (idx i64) glob-seen (ext-map !map) syms-acc n-loc after-glob loc-map off-sym loc-syms glob-syms)
@@ -717,14 +800,14 @@
     (error (cat "xa-obj-macho-emit: ARM64_RELOC_ADDEND out of 24-bit signed range ("
                 (str addend) ") for symbol " (str sym-name)))))
 
-;; Resolve a relocation target (sym-kind, sym-name) to (sym-idx . base-off), failing closed if missing.
+;; Resolve a relocation target (sym-kind, sym-name) to `(sym-idx base-off abs-add)`, failing closed if missing.
 (def- xa-macho-resolve-target (skind sname has-ro loc-map ext-map)
   (cond
     ((eq skind 'ext)
      (let ((eidx (get ext-map sname)))
        (if (null eidx)
          (error (cat "xa-obj-macho-emit: missing external symbol in ext-syms: " (str sname)))
-         (cons eidx 0))))
+         (list eidx 0 0))))
     ((or (eq skind 'text) (eq skind 'rodata) (eq skind 'data) (eq skind 'bss))
      (let ((linfo (get loc-map sname)))
        (if (null linfo)
@@ -732,31 +815,42 @@
          (let ((want-ord (xa-macho-sec-ord skind has-ro)))
            (if (not (fx= (nth 1 linfo) want-ord))
              (error (cat "xa-obj-macho-emit: local symbol section mismatch for " (str sname)))
-             (cons (nth 0 linfo) (nth 2 linfo)))))))
+             (list (nth 0 linfo) (nth 2 linfo) (nth 3 linfo)))))))
     (t (error (cat "xa-obj-macho-emit: invalid relocation sym-kind: " (str skind))))))
 
-;; Try to fold adjacent same-atom `__TEXT,__text` `ADRP+ADD` / `ADRP+LDR` into 1-insn `ADR` / `LDR-lit` + `NOP`
-;; (only when `pc+4` is neither a symbol nor a branch/reloc target and `|delta| <= 1 MiB` in one atom); returns word or -1.
-(def- xa-macho-try-fold-short (off r1 sname addend base-off text-str text-sz roots-vec need-b26 ban-m) -> i64
+;; Try to fold adjacent same-atom `__TEXT,__text` `ADRP+ADD`/`LDR64`/`LDR32`/`LDRSW` into 1-insn `ADR`/`LDR-lit` + `NOP`
+;; (only when `pc+4` is unreferenced, no dup relocs, no self-overlap on load, and `|delta| <= 1 MiB`); returns word or -1.
+(def- xa-macho-try-fold-short (off r1 sname addend base-off text-str text-sz roots-vec need-b26 ban-m dup-m) -> i64
   (let ((k1 (xa-obj-tr-kind r1)))
     (if (not (and (fx= (xa-obj-tr-off r1) (fx+ off 4)) (fx<= (fx+ off 8) text-sz)
                   (or (null ban-m) (not (has ban-m (fx+ off 4))))
+                  (or (null dup-m) (and (not (has dup-m off)) (not (has dup-m (fx+ off 4)))))
                   (eq (xa-obj-tr-skind r1) 'text) (equal (xa-obj-tr-sname r1) sname)
                   (= (xa-obj-tr-addend r1) addend) (>= addend -8388608) (<= addend 8388607)
-                  (or (eq k1 'a64-add-lo12) (eq k1 'a64-ldst64-lo12))))
+                  (or (eq k1 'a64-add-lo12) (eq k1 'a64-ldst64-lo12) (eq k1 'a64-ldst32-lo12))))
       -1
-      (let* ((tgt (+ base-off addend)) (delta (- tgt off)))
-        (if (not (and (>= tgt 0) (< tgt text-sz) (>= delta -1048576) (< delta 1048576)
-                      (or (not need-b26) (fx= (xa-macho-i64v-floor roots-vec off) (xa-macho-i64v-floor roots-vec tgt)))))
+      (let* ((tgt (+ base-off addend)) (delta (- tgt off))
+             (ldw (cond ((eq k1 'a64-ldst64-lo12) 8) ((eq k1 'a64-ldst32-lo12) 4) (t 0)))
+             (ov-p (and (fx> ldw 0) (< tgt (fx+ off 8)) (> (+ tgt ldw) off))))
+        (if (not (and (not ov-p) (>= tgt 0) (< tgt text-sz) (>= delta -1048576) (< delta 1048576)
+                      (or (fx= ldw 0) (<= (+ tgt ldw) text-sz))
+                      (or (not need-b26)
+                          (let ((a-off (xa-macho-i64v-floor roots-vec off)))
+                            (and (fx= a-off (xa-macho-i64v-floor roots-vec tgt))
+                                 (or (fx= ldw 0) (fx= a-off (xa-macho-i64v-floor roots-vec (+ tgt (fx- ldw 1))))))))))
           -1
-          (let* ((w0 (xa-macho-u32-at text-str off)) (w1 (xa-macho-u32-at text-str (fx+ off 4))) (rd (fxand w0 31)))
+          (let* ((w0 (xa-macho-u32-at text-str off)) (w1 (xa-macho-u32-at text-str (fx+ off 4)))
+                 (rd (fxand w0 31)) (rr (fxor (fxshl rd 5) rd)) (i19 (fxshl (fxand (fxshr delta 2) 524287) 5)))
             (cond
               ((or (fx> rd 30) (not (fx= w0 (fxor 2415919104 rd)))) -1)
-              ((and (eq k1 'a64-add-lo12) (fx= w1 (fxor 2432696320 (fxor (fxshl rd 5) rd))))
-               (fxor 268435456 (fxor (fxshl (fxand delta 3) 29) (fxor (fxshl (fxand (fxshr delta 2) 524287) 5) rd))))
-              ((and (eq k1 'a64-ldst64-lo12) (fx= (fxand tgt 7) 0) (fx= (fxand delta 3) 0)
-                    (fx= w1 (fxor 4181721088 (fxor (fxshl rd 5) rd))))
-               (fxor 1476395008 (fxor (fxshl (fxand (fxshr delta 2) 524287) 5) rd)))
+              ((and (eq k1 'a64-add-lo12) (fx= w1 (fxor 2432696320 rr)))
+               (fxor 268435456 (fxor (fxshl (fxand delta 3) 29) (fxor i19 rd))))
+              ((and (eq k1 'a64-ldst64-lo12) (fx= (fxand tgt 7) 0) (fx= (fxand delta 3) 0) (fx= w1 (fxor 4181721088 rr)))
+               (fxor 1476395008 (fxor i19 rd)))
+              ((and (eq k1 'a64-ldst32-lo12) (fx= (fxand tgt 3) 0) (fx= (fxand delta 3) 0) (fx= w1 (fxor 3107979264 rr)))
+               (fxor 402653184 (fxor i19 rd)))
+              ((and (eq k1 'a64-ldst32-lo12) (fx= (fxand tgt 3) 0) (fx= (fxand delta 3) 0) (fx= w1 (fxor 3112173568 rr)))
+               (fxor 2550136832 (fxor i19 rd)))
               (t -1))))))))
 
 ;; Apply strictly ascending `(off . word)` short-PC-relative patches to `text-str`, replacing `[off, off+8)` with `(word, NOP)`.
@@ -769,7 +863,7 @@
 
 ;; Encode all .text relocations into Mach-O relocation_info pairs (folding same-atom `__text` `ADRP+ADD`/`LDR` to `ADR`/`LDR-lit`),
 ;; returning `(descending-relocs . ascending-short-patches)`.
-(def- xa-macho-encode-trelocs (trelocs text-str text-sz has-ro loc-map ext-map roots-vec need-b26 ban-m acc spats)
+(def- xa-macho-encode-trelocs (trelocs text-str text-sz has-ro loc-map ext-map roots-vec need-b26 ban-m dup-m acc spats)
   (if (null trelocs)
     (cons (xa-macho-sort-relocs-desc acc) (reverse spats))
     (let* ((r (car trelocs)) (off (xa-obj-tr-off r)) (kind (xa-obj-tr-kind r))
@@ -777,28 +871,28 @@
       (if (or (< off 0) (> (+ off 4) text-sz) (not (fx= (fxand off 3) 0)))
         (error (cat "xa-obj-macho-emit: invalid .text reloc offset " (str off) " for " (str sname)))
         (let* ((tgt (xa-macho-resolve-target skind sname has-ro loc-map ext-map))
-               (sidx (car tgt)) (base-off (cdr tgt)))
+               (sidx (nth 0 tgt)) (base-off (nth 1 tgt)) (eadd (- addend (nth 2 tgt))))
           (cond
             ((or (eq kind 'a64-call26) (eq kind 'a64-jump26))
-             (if (not (fx= addend 0))
+             (if (not (= addend 0))
                (error (cat "xa-obj-macho-emit: non-zero addend on branch26 for " (str sname)))
-               (xa-macho-encode-trelocs (cdr trelocs) text-str text-sz has-ro loc-map ext-map roots-vec need-b26 ban-m
+               (xa-macho-encode-trelocs (cdr trelocs) text-str text-sz has-ro loc-map ext-map roots-vec need-b26 ban-m dup-m
                  (cons (cons off (xa-macho-reloc-word1 sidx 1 2 1 2)) acc) spats)))
             ((eq kind 'a64-adrp)
              (let ((fw (if (and (not (eq ban-m 'no-fold)) (eq skind 'text) (pairp (cdr trelocs))
                                 (or (null spats) (fx>= off (fx+ (car (car spats)) 8))))
-                         (xa-macho-try-fold-short off (cadr trelocs) sname addend base-off text-str text-sz roots-vec need-b26 ban-m)
+                         (xa-macho-try-fold-short off (cadr trelocs) sname addend base-off text-str text-sz roots-vec need-b26 ban-m dup-m)
                          -1)))
                (if (fx>= fw 0)
-                 (xa-macho-encode-trelocs (cddr trelocs) text-str text-sz has-ro loc-map ext-map roots-vec need-b26 ban-m
+                 (xa-macho-encode-trelocs (cddr trelocs) text-str text-sz has-ro loc-map ext-map roots-vec need-b26 ban-m dup-m
                    acc (cons (cons off fw) spats))
                  (let* ((acc1 (cons (cons off (xa-macho-reloc-word1 sidx 1 2 1 3)) acc))
-                        (acc2 (if (fx= addend 0) acc1
-                                (cons (cons off (xa-macho-reloc-word1 (xa-macho-chk-addend24 addend sname) 0 2 0 10)) acc1))))
-                   (xa-macho-encode-trelocs (cdr trelocs) text-str text-sz has-ro loc-map ext-map roots-vec need-b26 ban-m acc2 spats)))))
+                        (acc2 (if (= eadd 0) acc1
+                                (cons (cons off (xa-macho-reloc-word1 (xa-macho-chk-addend24 eadd sname) 0 2 0 10)) acc1))))
+                   (xa-macho-encode-trelocs (cdr trelocs) text-str text-sz has-ro loc-map ext-map roots-vec need-b26 ban-m dup-m acc2 spats)))))
             ((or (eq kind 'a64-add-lo12) (eq kind 'a64-ldst64-lo12)
                  (eq kind 'a64-ldst32-lo12) (eq kind 'a64-ldst16-lo12) (eq kind 'a64-ldst8-lo12))
-             (let* ((eff-off (+ base-off addend))
+             (let* ((eff-off (+ base-off eadd))
                     (_al (cond
                            ((and (eq kind 'a64-ldst64-lo12) (not (fx= (fxand eff-off 7) 0)))
                             (error (cat "xa-obj-macho-emit: unaligned ldst64-lo12 for " (str sname))))
@@ -808,9 +902,9 @@
                             (error (cat "xa-obj-macho-emit: unaligned ldst16-lo12 for " (str sname))))
                            (t t)))
                     (acc1 (cons (cons off (xa-macho-reloc-word1 sidx 0 2 1 4)) acc))
-                    (acc2 (if (fx= addend 0) acc1
-                            (cons (cons off (xa-macho-reloc-word1 (xa-macho-chk-addend24 addend sname) 0 2 0 10)) acc1))))
-               (xa-macho-encode-trelocs (cdr trelocs) text-str text-sz has-ro loc-map ext-map roots-vec need-b26 ban-m acc2 spats)))
+                    (acc2 (if (= eadd 0) acc1
+                            (cons (cons off (xa-macho-reloc-word1 (xa-macho-chk-addend24 eadd sname) 0 2 0 10)) acc1))))
+               (xa-macho-encode-trelocs (cdr trelocs) text-str text-sz has-ro loc-map ext-map roots-vec need-b26 ban-m dup-m acc2 spats)))
             (t (error (cat "xa-obj-macho-emit: unsupported AArch64 text reloc kind: " (str kind))))))))))
 
 ;; Encode all .data 64-bit pointer relocations into ARM64_RELOC_UNSIGNED pairs and collect (off . addend) patches;
@@ -818,19 +912,14 @@
 (def- xa-macho-encode-drelocs (drelocs data-sz has-ro loc-map ext-map pm acc)
   (if (null drelocs)
     (cons (reverse (xa-macho-sort-relocs-desc pm)) (xa-macho-sort-relocs-desc acc))
-    (let* ((r (car drelocs))
-           (off (xa-obj-dr-off r))
-           (skind (xa-obj-dr-skind r))
-           (sname (xa-obj-dr-sname r))
-           (addend (xa-obj-dr-addend r)))
+    (let* ((r (car drelocs)) (off (xa-obj-dr-off r)) (skind (xa-obj-dr-skind r))
+           (sname (xa-obj-dr-sname r)) (addend (xa-obj-dr-addend r)))
       (if (or (< off 0) (> (+ off 8) data-sz))
         (error (cat "xa-obj-macho-emit: invalid .data reloc offset " (str off) " for " (str sname)))
-        (let* ((tgt (xa-macho-resolve-target skind sname has-ro loc-map ext-map))
-               (sidx (car tgt))
-               (pm1 (cons (cons off addend) pm))
+        (let* ((sidx (car (xa-macho-resolve-target skind sname has-ro loc-map ext-map)))
                (w1 (xa-macho-reloc-word1 sidx 0 3 1 0)))
-          (xa-macho-encode-drelocs (cdr drelocs) data-sz has-ro loc-map ext-map pm1
-            (cons (cons off w1) acc)))))))
+          (xa-macho-encode-drelocs (cdr drelocs) data-sz has-ro loc-map ext-map
+            (cons (cons off addend) pm) (cons (cons off w1) acc)))))))
 
 ;; Build the NUL-terminated string table and assign n_strx offsets to each symbol record (name n_type n_sect n_desc n_value).
 ;; str-acc is a reversed list of chunk strings; returns (size flat-string nlists).
@@ -839,19 +928,13 @@
     (let* ((pad (fx- (xa-macho-align-up cur-off 8) cur-off))
            (str-acc2 (cons (xa-macho-zeros-str pad) str-acc)))
       (list (fx+ cur-off pad) (bytes-concat (reverse str-acc2)) (reverse nlist-acc)))
-    (let* ((s (car syms))
-           (nm (nth 0 s))
-           (_nchk (if (xa-obj-sym-name-valid-p nm)
-                    t
+    (let* ((s (car syms)) (nm (nth 0 s))
+           (_nchk (if (xa-obj-sym-name-valid-p nm) t
                     (error "xa-obj-macho-emit: symbol name must be non-empty and contain no NUL bytes")))
-           (nty (nth 1 s))
-           (nsec (nth 2 s))
-           (ndesc (nth 3 s))
-           (nval (nth 4 s))
            (slen (fx+ (len nm) 1))
            (str-acc1 (cons (bytes-byte 0) (cons nm str-acc))))
       (xa-macho-build-strtab (cdr syms) (fx+ cur-off slen) str-acc1
-        (xa-cl5 cur-off nty nsec ndesc nval nlist-acc)))))
+        (xa-cl5 cur-off (nth 1 s) (nth 2 s) (nth 3 s) (nth 4 s) nlist-acc)))))
 
 ;; Encode Mach-O relocation_info (r_address . r_word1) pairs as a flat string in bounded 512-entry blocks.
 (def xa-macho-relocs-str-loop (rels blk nblk done)
@@ -869,13 +952,9 @@
     ((null nlists) (xa-macho-join-done (xa-obj-elf-close-blk blk done)))
     ((fx>= nblk 512) (xa-macho-nlists-str-loop nlists nil 0 (xa-obj-elf-close-blk blk done)))
     (t (let* ((nl (car nlists))
-              (w1 (fxor (fxand (nth 1 nl) 255)
-                    (fxor (fxshl (fxand (nth 2 nl) 255) 8)
-                      (fxshl (fxand (nth 3 nl) 65535) 16)))))
+              (w1 (fxor (fxand (nth 1 nl) 255) (fxor (fxshl (fxand (nth 2 nl) 255) 8) (fxshl (fxand (nth 3 nl) 65535) 16)))))
          (xa-macho-nlists-str-loop (cdr nlists)
-           (cons (xa-macho-u64-str (nth 4 nl))
-             (cons (bytes-u32 w1)
-               (cons (bytes-u32 (fxand (nth 0 nl) 4294967295)) blk)))
+           (cons (xa-macho-u64-str (nth 4 nl)) (cons (bytes-u32 w1) (cons (bytes-u32 (fxand (nth 0 nl) 4294967295)) blk)))
            (fx+ nblk 1) done)))))
 
 ;; Fused single-pass Mach-O string table + nlist_64 flat binary builder (avoids intermediate 5-list per symbol).
@@ -889,26 +968,18 @@
     ((fx>= n-cnt 512)
      (xa-macho-build-strtab-nlists syms cur-off str-acc nil 0 (xa-obj-elf-close-blk nblk ndone)))
     (t
-     (let* ((s (car syms))
-            (nm (nth 0 s))
-            (_nchk (if (xa-obj-sym-name-valid-p nm)
-                     t
+     (let* ((s (car syms)) (nm (nth 0 s))
+            (_nchk (if (xa-obj-sym-name-valid-p nm) t
                      (error "xa-obj-macho-emit: symbol name must be non-empty and contain no NUL bytes")))
-            (w1 (fxor (fxand (nth 1 s) 255)
-                  (fxor (fxshl (fxand (nth 2 s) 255) 8)
-                    (fxshl (fxand (nth 3 s) 65535) 16))))
-            (slen (fx+ (len nm) 1))
-            (str-acc1 (cons (bytes-byte 0) (cons nm str-acc)))
+            (w1 (fxor (fxand (nth 1 s) 255) (fxor (fxshl (fxand (nth 2 s) 255) 8) (fxshl (fxand (nth 3 s) 65535) 16))))
             (nblk1 (cons (xa-macho-u64-str (nth 4 s))
                      (cons (bytes-u32 w1) (cons (bytes-u32 (fxand cur-off 4294967295)) nblk)))))
-       (xa-macho-build-strtab-nlists (cdr syms) (fx+ cur-off slen) str-acc1 nblk1 (fx+ n-cnt 1) ndone)))))
+       (xa-macho-build-strtab-nlists (cdr syms) (fx+ cur-off (fx+ (len nm) 1))
+         (cons (bytes-byte 0) (cons nm str-acc)) nblk1 (fx+ n-cnt 1) ndone)))))
 
 ;; Build an O(1) lookup map from a list of alignment-required data label names, returning `'raw` if unlabeled align is present.
 (def- xa-macho-al-lbls-map (xs (m !map))
-  (if (null xs)
-    m
-    (let ((x (car xs)))
-      (if (eq x 'raw) 'raw (xa-macho-al-lbls-map (cdr xs) (put m x t))))))
+  (if (null xs) m (let ((x (car xs))) (if (eq x 'raw) 'raw (xa-macho-al-lbls-map (cdr xs) (put m x t))))))
 
 ;; Return true when any `'data` symbol in `defs` appears in label map `m`.
 (def- xa-macho-defs-hit-data-p (defs m)
@@ -983,118 +1054,77 @@
 (def- xa-obj-macho-parts (bundle0)
   (let* ((ro-ok-p (and (fx> (xa-list-len bundle0) 18) (eq (nth 18 bundle0) 'ro-split-ok)))
          (rsp (xa-obj-split-rodata-bundle (xa-obj-prune-bss-bundle bundle0)))
-         (ro-str (car rsp))
-         (ro-sz (len ro-str))
-         (has-ro (fx> ro-sz 0))
-         (bundle (cdr rsp))
-         (arch (xa-obj-b-arch bundle))
-         (os (xa-obj-b-os bundle))
-         (_chk-arch (if (equal arch "aarch64") t
-                      (error (cat "xa-obj-macho-emit: unsupported arch: " (str arch)))))
+         (ro-str (car rsp)) (ro-sz (len ro-str)) (has-ro (fx> ro-sz 0)) (bundle (cdr rsp))
+         (arch (xa-obj-b-arch bundle)) (os (xa-obj-b-os bundle))
+         (_chk-arch (if (equal arch "aarch64") t (error (cat "xa-obj-macho-emit: unsupported arch: " (str arch)))))
          (plat (xa-macho-platform-id os))
-         (minos0 (xa-obj-b-minos bundle))
-         (minos (if (and (numberp minos0) (fx> minos0 0)) minos0 (xa-macho-default-minos os)))
-         (sdk0 (xa-obj-b-sdk bundle))
-         (sdk (if (and (numberp sdk0) (fx> sdk0 0)) sdk0 0))
-         (text-str (xa-macho-bytes-str (xa-obj-b-text bundle)))
-         (data-str (xa-macho-bytes-str (xa-obj-b-data bundle)))
-         (text-sz (len text-str))
-         (data-sz (len data-str))
-         (bss-raw (xa-obj-b-bss bundle))
-         (leaf-str (xa-obj-b-leaf-meta bundle))
-         (leaf-sz (if (null leaf-str) 0 (string-length leaf-str)))
-         (_schk (if (or (not (numberp bss-raw)) (< bss-raw 0)
-                        (> text-sz 2147483647) (> ro-sz 2147483647) (> data-sz 2147483647)
-                        (> bss-raw 2147483647) (> leaf-sz 2147483647))
-                  (error "xa-obj-macho-emit: section size out of 32-bit Mach-O range")
-                  t))
+         (minos0 (xa-obj-b-minos bundle)) (minos (if (and (numberp minos0) (fx> minos0 0)) minos0 (xa-macho-default-minos os)))
+         (sdk0 (xa-obj-b-sdk bundle)) (sdk (if (and (numberp sdk0) (fx> sdk0 0)) sdk0 0))
+         (text-str (xa-macho-bytes-str (xa-obj-b-text bundle))) (data-str (xa-macho-bytes-str (xa-obj-b-data bundle)))
+         (text-sz (len text-str)) (data-sz (len data-str)) (bss-raw (xa-obj-b-bss bundle))
+         (leaf-str (xa-obj-b-leaf-meta bundle)) (leaf-sz (if (null leaf-str) 0 (string-length leaf-str)))
+         (_schk (if (or (not (numberp bss-raw)) (< bss-raw 0) (> text-sz 2147483647) (> ro-sz 2147483647)
+                        (> data-sz 2147483647) (> bss-raw 2147483647) (> leaf-sz 2147483647))
+                  (error "xa-obj-macho-emit: section size out of 32-bit Mach-O range") t))
          (bss-sz bss-raw)
-         ;; Analyze __TEXT,__text atom boundaries (with optional Mach-O `--function-sections` align + equivalence-class roots)
-         ;; and `__DATA,__data` splittable `xclo_*`/`xjtbl_*` roots + exact section alignment for MH_SUBSECTIONS_VIA_SYMBOLS.
+         ;; Analyze __TEXT,__text atom boundaries and `__DATA,__data` splittable roots for MH_SUBSECTIONS_VIA_SYMBOLS.
          (gm (xa-macho-gc-meta bundle))
          (mgc-p (at gm 0)) (text-al (at gm 1)) (text-alv (at gm 2)) (dal-info (at gm 3)) (allow-m (at gm 4))
-         (locals-in (xa-obj-b-locals bundle))
-         (globals-in (xa-obj-b-globals bundle))
-         (trelocs-in (xa-obj-b-trelocs bundle))
-         (drelocs-in (xa-obj-b-drelocs bundle))
-         (t-ana (xa-macho-analyze-text-core text-str text-sz locals-in globals-in trelocs-in drelocs-in (xa-obj-b-pad-ends bundle) nil allow-m text-alv (fxshl 1 text-al)))
-         (roots-vec (car t-ana))
-         (cands-vec (cdr t-ana))
-         (rlen (i64-vec-len roots-vec))
-         (need-b26 (fx> rlen 1))
+         (locals-in (xa-obj-b-locals bundle)) (globals-in (xa-obj-b-globals bundle))
+         (trelocs-in (xa-obj-b-trelocs bundle)) (drelocs-in (xa-obj-b-drelocs bundle))
+         (t-ana (xa-macho-analyze-text-core text-str text-sz locals-in globals-in trelocs-in drelocs-in (xa-obj-b-pad-ends bundle) nil allow-m text-alv (fxshl 1 text-al) (and (not mgc-p) (null leaf-str))))
+         (roots-vec (car t-ana)) (cands-vec (cdr t-ana)) (rlen (i64-vec-len roots-vec)) (need-b26 (fx> rlen 1))
          (troot-m (xa-macho-i64v-to-map roots-vec 0 rlen (map)))
-         (droots-v (if mgc-p
-                     (xa-macho-gc-data-roots-of need-b26 locals-in globals-in trelocs-in drelocs-in text-str data-sz ro-ok-p)
-                     nil))
+         (droots-v (if mgc-p (xa-macho-gc-data-roots-of need-b26 locals-in globals-in trelocs-in drelocs-in text-str data-sz ro-ok-p) nil))
          (droot-m (if (null droots-v) nil (xa-macho-i64v-to-map droots-v 0 (i64-vec-len droots-v) (map))))
          (data-al (xa-macho-pick-data-al mgc-p droot-m dal-info locals-in globals-in))
          ;; Layout offsets: 480 base + 80 per optional section (`__TEXT,__const`, `__ALIEN,__leaf`), aligned to 32 B when `al >= 5`.
          (fileoff (xa-macho-hdr-fileoff (fx+ 3 (fx+ (if has-ro 1 0) (if (null leaf-str) 0 1))) text-al data-al))
-         (ro-addr (xa-macho-align-up text-sz 16))
-         (text-pad (fx- ro-addr text-sz))
-         (ro-off (fx+ fileoff ro-addr))
+         (ro-addr (xa-macho-align-up text-sz 16)) (text-pad (fx- ro-addr text-sz)) (ro-off (fx+ fileoff ro-addr))
          (d-align (if (fx> data-al 4) 32 16))
          (data-addr (if has-ro (xa-macho-align-up (fx+ ro-addr ro-sz) d-align) (xa-macho-align-up text-sz d-align)))
-         (ro-pad (if has-ro (fx- data-addr (fx+ ro-addr ro-sz)) (fx- data-addr ro-addr)))
-         (data-off (fx+ fileoff data-addr))
-         (leaf-addr (xa-macho-align-up (fx+ data-addr data-sz) 4))
-         (leaf-pad (if (null leaf-str) 0 (fx- leaf-addr (fx+ data-addr data-sz))))
+         (ro-pad (if has-ro (fx- data-addr (fx+ ro-addr ro-sz)) (fx- data-addr ro-addr))) (data-off (fx+ fileoff data-addr))
+         (leaf-addr (xa-macho-align-up (fx+ data-addr data-sz) 4)) (leaf-pad (if (null leaf-str) 0 (fx- leaf-addr (fx+ data-addr data-sz))))
          (bss-addr (xa-macho-align-up (fx+ (if (null leaf-str) (fx+ data-addr data-sz) leaf-addr) leaf-sz) 64))
-         (vmsize (fx+ bss-addr bss-sz))
-         (filesize (fx- (fx+ (fx+ data-off data-sz) (fx+ leaf-pad leaf-sz)) fileoff))
+         (vmsize (fx+ bss-addr bss-sz)) (filesize (fx- (fx+ (fx+ data-off data-sz) (fx+ leaf-pad leaf-sz)) fileoff))
          (sec-addrs (if has-ro (vec 0 ro-addr data-addr bss-addr) (vec 0 data-addr bss-addr)))
          (sec-szs (if has-ro (vec text-sz ro-sz data-sz bss-sz) (vec text-sz data-sz bss-sz)))
          (si1 (xa-macho-scan-sym-defs-all globals-in locals-in has-ro (map) 0 0))
          (exts-sorted (xa-macho-sort-dedup-strs (xa-obj-b-exts bundle)))
-         ;; Build ordered symbol table (locals, external defs, external undefs) threading `!map`s linearly.
+         ;; Build ordered symbol table (absorbing constant non-zero addends into `N_ALT_ENTRY` `__const`/`__data` locals when no `__ALIEN,__leaf`).
+         (add-m (if (null leaf-str) (xa-macho-add-scan-trels trelocs-in (xa-macho-add-scan-drels drelocs-in (map))) nil))
          (sym-res (xa-macho-add-anchors-chain 1 0 sec-addrs sec-szs (nth 1 si1) (nth 2 si1) need-b26 (map) (map) nil
-                    locals-in globals-in exts-sorted has-ro troot-m droot-m (nth 0 si1)))
-         (n-loc (nth 0 sym-res))
-         (after-glob (nth 1 sym-res))
-         (nsyms (nth 2 sym-res))
-         (loc-map (nth 3 sym-res))
-         (off-sym (nth 4 sym-res))
-         (ext-map (nth 5 sym-res))
-         (all-syms (nth 6 sym-res))
-         (n-extdef (fx- after-glob n-loc))
-         (n-undef (fx- nsyms after-glob))
-         ;; Encode & validate relocations (folding same-atom __text ADRP+ADD/LDR -> ADR/LDR-lit when unreferenced and no __ALIEN,__leaf twin manifest)
-         (fold-ban (if (null leaf-str) (xa-be-a64-macho-fold-ban text-str text-sz locals-in globals-in trelocs-in drelocs-in loc-map) 'no-fold))
-         (trel-pr (xa-macho-encode-trelocs trelocs-in text-str text-sz has-ro loc-map ext-map roots-vec need-b26 fold-ban nil nil))
+                    locals-in globals-in exts-sorted has-ro troot-m droot-m (nth 0 si1) add-m droots-v))
+         (n-loc (nth 0 sym-res)) (after-glob (nth 1 sym-res)) (nsyms (nth 2 sym-res))
+         (loc-map (nth 3 sym-res)) (off-sym (nth 4 sym-res)) (ext-map (nth 5 sym-res)) (all-syms (nth 6 sym-res))
+         (n-extdef (fx- after-glob n-loc)) (n-undef (fx- nsyms after-glob))
+         ;; Encode & validate relocations (folding same-atom __text ADRP+ADD/LDR -> ADR/LDR-lit when unreferenced and no __ALIEN,__leaf)
+         (fb-pr (if (null leaf-str) (xa-be-a64-macho-fold-ban text-str text-sz locals-in globals-in trelocs-in drelocs-in loc-map) 'no-fold))
+         (fold-ban (if (pairp fb-pr) (car fb-pr) fb-pr)) (fold-dup (if (pairp fb-pr) (cdr fb-pr) nil))
+         (trel-pr (xa-macho-encode-trelocs trelocs-in text-str text-sz has-ro loc-map ext-map roots-vec need-b26 fold-ban fold-dup nil nil))
          (trel-base (car trel-pr))
          (text-str1 (if (null (cdr trel-pr)) text-str (xa-macho-patch-short-text text-str 0 (cdr trel-pr) nil)))
          (trel-res (if need-b26
                      (xa-macho-stream-b26-back text-str1 (fx- text-sz 4) text-sz trel-base roots-vec (fx- rlen 1)
                        cands-vec off-sym text-sz nil 0 nil 0 nil 0 nil)
                      (list text-str1 (xa-list-len trel-base) (xa-macho-relocs-str-loop trel-base nil 0 nil))))
-         (text-str2 (nth 0 trel-res))
-         (n-trel (nth 1 trel-res))
-         (trel-str (nth 2 trel-res))
+         (text-str2 (nth 0 trel-res)) (n-trel (nth 1 trel-res)) (trel-str (nth 2 trel-res))
          (drel-res (xa-macho-encode-drelocs drelocs-in data-sz has-ro loc-map ext-map nil nil))
-         (data-pats (car drel-res))
-         (drel-enc (cdr drel-res))
-         (n-drel (xa-list-len drel-enc))
+         (data-pats (car drel-res)) (drel-enc (cdr drel-res)) (n-drel (xa-list-len drel-enc))
          ;; Relocation, symbol table, and string table file offsets
          (after-data (fx+ (fx+ data-off data-sz) (fx+ leaf-pad leaf-sz)))
-         (rel-base (xa-macho-align-up after-data 8))
-         (rel-pad (fx- rel-base after-data))
-         (trel-off (if (fx> n-trel 0) rel-base 0))
-         (drel-base (fx+ rel-base (fx* n-trel 8)))
-         (drel-off (if (fx> n-drel 0) drel-base 0))
-         (sym-off (xa-macho-align-up (fx+ drel-base (fx* n-drel 8)) 8))
+         (rel-base (xa-macho-align-up after-data 8)) (rel-pad (fx- rel-base after-data))
+         (trel-off (if (fx> n-trel 0) rel-base 0)) (drel-base (fx+ rel-base (fx* n-trel 8)))
+         (drel-off (if (fx> n-drel 0) drel-base 0)) (sym-off (xa-macho-align-up (fx+ drel-base (fx* n-drel 8)) 8))
          (str-off (fx+ sym-off (fx* nsyms 16)))
          ;; Build string table (starts with leading NUL byte) & nlist_64 bytes in a single fused pass
          (st-res (xa-macho-build-strtab-nlists all-syms 1 (list (bytes-byte 0)) nil 0 nil))
-         (str-sz (nth 0 st-res))
+         (str-sz (nth 0 st-res)) (str-bytes (nth 1 st-res)) (nlists-str (nth 2 st-res))
          (_ochk (if (or (> nsyms 16777215) (> sym-off 4294967295) (> str-off 4294967295) (> str-sz 4294967295))
-                  (error "xa-obj-macho-emit: Mach-O symbol/string table exceeds 24/32-bit limits")
-                  t))
-         (str-bytes (nth 1 st-res))
-         (nlists-str (nth 2 st-res))
+                  (error "xa-obj-macho-emit: Mach-O symbol/string table exceeds 24/32-bit limits") t))
          (hdr-str (xa-macho-build-header plat minos sdk text-sz text-al
                     (if has-ro (vec ro-addr ro-sz ro-off) nil)
-                    data-addr data-sz data-off data-al bss-addr bss-sz
-                    vmsize filesize trel-off n-trel drel-off n-drel
+                    data-addr data-sz data-off data-al bss-addr bss-sz vmsize filesize trel-off n-trel drel-off n-drel
                     sym-off nsyms str-off str-sz n-loc n-extdef after-glob n-undef
                     (if (null leaf-str) nil (vec leaf-addr leaf-sz (fx+ fileoff leaf-addr))))))
     ;; __text, pad16, [__const, pad16], __data (addend-patched), [__ALIEN,__leaf], pad8, relocs, nlist_64, strings

@@ -1150,7 +1150,7 @@
         (os-chk (cat "AArch64 -Os shrinks rt_r5_color_hw by >= 2500 B & <= 5000 B (O2=" (str cl2) " -> Os=" (str cls) ")")
           (and (fx> cl2 0) (fx> cls 0) (fx<= cls 5000) (fx>= (fx- cl2 cls) 2500)))
         (os-chk (cat "AArch64 rt_r5_idct8x8_hw keeps compact <= 1700 B (O2=" (str id2) " Os=" (str ids) ")")
-          (and (fx> id2 0) (fx<= id2 1700) (fx= id2 ids))))
+          (and (fx> id2 0) (fx<= id2 1700) (fx<= ids id2) (fx>= ids 1200))))
       (progn (print "  [SKIP] a64 r5 jpeg leaf symbol-size check: nm not found") t))
     (os-run (list alien "-O2" "--verify-ir" "--target" "aarch64-linux" "--lib-dir" "lib"
                   "--file" "tests/media/r5_m1i_jdec_test.aln" "--out-elf" jelf-o2))
