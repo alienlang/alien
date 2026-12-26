@@ -131,7 +131,10 @@
         (let* ((out val (call "rt_str_alloc_any" len))
                (oo i64 (- (val->i64 out) 2))
                (src i64 (+ (+ (- (val->i64 bstr) 2) 16) off)))
-          (memcpy (i64->ptr (+ oo 16)) (i64->ptr src) len)
+          (impl
+            (aarch64-os (memcpy (i64->ptr (+ oo 16)) (i64->ptr src) len))
+            (aarch64 (call-void "rt_w1f_u8_copy_avx" (+ oo 16) src len))
+            (portable (memcpy (i64->ptr (+ oo 16)) (i64->ptr src) len)))
           (ret out)))
       ;; Shared frameless string-slice copy: empty singleton, 1-byte singleton, nursery bump-alloc + SIMD copy.
       (routine "rt_w1d_copy_to_str" ((bstr val) (off i64) (len i64)) -> (val) (attrs noguard)
@@ -335,9 +338,15 @@
           (impl
             (x86-64 (if (!= n lb) (ret (nil))) (if (== pa pb) (ret (true))) (if (>= n 16) __X64_LET__)
               __SHORT_EQ__)
-            (aarch64 (if (!= n lb) (ret (nil))) (if (== pa pb) (ret (true)))
+            (aarch64-os (if (!= n lb) (ret (nil))) (if (== pa pb) (ret (true)))
               (if (>= n 16)
                 (let ((a ptr (i64->ptr pa)) (b ptr (i64->ptr pb))) (if (>= n 32) __A64_32__) __A64_16__))
+              __SHORT_EQ__)
+            (aarch64 (if (!= n lb) (ret (nil))) (if (== pa pb) (ret (true)))
+              (if (>= n 16)
+                (let ((a ptr (i64->ptr pa)) (b ptr (i64->ptr pb)))
+                  (if (>= n 64) (tailcall "rt_w1x_eq_bytes_avx_val" a b n))
+                  (if (>= n 32) __A64_32__) __A64_16__))
               __SHORT_EQ__)
             (portable (ret (if (!= (call "rt_w1d_eq_bytes_raw" pa n pb lb) 0) (true) (nil)))))))
       (list
@@ -430,15 +439,30 @@
   $x14(== nl 2)(fix-word(shl(+ last(ctz m))3)))(tailcall\"rt_w1d_sfind_verify_resume\"hp np last(+ last 31)
   nl m 32))))(vzeroupper)(ret(i64->val -8)))))(portable(tailcall\"rt_w1d_sfind_tail\"hp np si lim nlen))))")
     (parse-s "rt_w1d_sfind_neon" ((hp ptr) (np ptr) ($x7 si lim nlen)) (val) (attrs noguard)
-      "(routine\"rt_w1d_sfind_neon\"((hp ptr)(np ptr)($x7 si lim nlen))->(val)(attrs noguard)(impl(aarch64(
+      "(routine\"rt_w1d_sfind_neon\"((hp ptr)(np ptr)($x7 si lim nlen))->(val)(attrs noguard)(impl(aarch64-os(
   if(<(- lim si)15)(tailcall\"rt_w1d_sfind_tail\"hp np si lim nlen))(let*((cur0 ptr(ptr+ hp si))(cur1 ptr(
   ptr+ cur0(- nlen 1)))(end0 i64(+(ptr->i64 hp)(- lim 15)))(vc0(vec i8 16)(vbcast(vec i8 16)($x5 np 0)))(vcl
-  (vec i8 16)(vbcast(vec i8 16)($x5 np(- nlen 1)))))(while(u<=(ptr->i64 cur0)end0)(let((e0(vec i8 16)(veq(
-  vload(vec i8 16)cur0 0)vc0)))($x12(vred min e0)($x9(m(and(vmask e0)(vmask(veq(vload(vec i8 16)cur1 0)vcl))
-  ))($x12 m($x9(pos(-(ptr->i64 cur0)(ptr->i64 hp)))($x14(== nlen 2)(fix-word(shl(+ pos(ctz m))3)))(tailcall
-  \"rt_w1d_sfind_verify_resume\"hp np pos lim nlen m 16))))))($x10 cur0(ptr+ cur0 16)cur1(ptr+ cur1 16)))(
-  $x9(pos(-(ptr->i64 cur0)(ptr->i64 hp)))($x14(> pos lim)(i64->val -8))(tailcall\"rt_w1d_sfind_tail\"hp np
-  pos lim nlen))))(portable(tailcall\"rt_w1d_sfind_tail\"hp np si lim nlen))))")
+  (vec i8 16)(vbcast(vec i8 16)($x5 np(- nlen 1)))))(while(u<=(ptr->i64 cur0)end0)(let((h(vec i8 16)(vand(
+  veq(vload(vec i8 16)cur0 0)vc0)(veq(vload(vec i8 16)cur1 0)vcl))))($x12(vred min h)($x9(m(vmask h)pos(-(
+  ptr->i64 cur0)(ptr->i64 hp)))($x14(== nlen 2)(fix-word(shl(+ pos(ctz m))3)))(tailcall
+  \"rt_w1d_sfind_verify_resume\"hp np pos lim nlen m 16))))($x10 cur0(ptr+ cur0 16)cur1(ptr+ cur1 16)))($x9(
+  pos(-(ptr->i64 cur0)(ptr->i64 hp)))($x14(> pos lim)(i64->val -8))(tailcall\"rt_w1d_sfind_tail\"hp np pos
+  lim nlen))))(aarch64(if(<(- lim si)15)(tailcall\"rt_w1d_sfind_tail\"hp np si lim nlen))(let*((cur0 ptr(
+  ptr+ hp si))(cur1 ptr(ptr+ cur0(- nlen 1)))(end16 i64(+(ptr->i64 hp)(- lim 15)))(vc0(vec i8 16)(vbcast(
+  vec i8 16)($x5 np 0)))(vcl(vec i8 16)(vbcast(vec i8 16)($x5 np(- nlen 1)))))(if(u<=(+(ptr->i64 cur0)16)
+  end16)($x9(end32(- end16 16))(while(u<=(ptr->i64 cur0)end32)(let*((h0(vec i8 16)(vand(veq(vload(vec i8 16)
+  cur0 0)vc0)(veq(vload(vec i8 16)cur1 0)vcl)))(h1(vec i8 16)(vand(veq(vload(vec i8 16)cur0 16)vc0)(veq(
+  vload(vec i8 16)cur1 16)vcl))))($x12(vred min(vor h0 h1))($x9(m(or(vmask h0)(shl(vmask h1)16))pos(-(
+  ptr->i64 cur0)(ptr->i64 hp)))($x14(== nlen 2)(fix-word(shl(+ pos(ctz m))3)))(tailcall
+  \"rt_w1d_sfind_verify_resume\"hp np pos lim nlen m 32))))($x10 cur0(ptr+ cur0 32)cur1(ptr+ cur1 32)))))(if
+  (u<=(ptr->i64 cur0)end16)(progn(let((h(vec i8 16)(vand(veq(vload(vec i8 16)cur0 0)vc0)(veq(vload(vec i8 16
+  )cur1 0)vcl))))($x12(vred min h)($x9(m(vmask h)pos(-(ptr->i64 cur0)(ptr->i64 hp)))($x14(== nlen 2)(
+  fix-word(shl(+ pos(ctz m))3)))(tailcall\"rt_w1d_sfind_verify_resume\"hp np pos lim nlen m 16))))($x10 cur0
+  (ptr+ cur0 16)cur1(ptr+ cur1 16))))($x9(pos(-(ptr->i64 cur0)(ptr->i64 hp))last(- lim 15))(if(<= pos lim)(
+  let((h(vec i8 16)(vand(veq(vload(vec i8 16)hp last)vc0)(veq(vload(vec i8 16)hp(+ last(- nlen 1)))vcl))))(
+  $x12(vred min h)($x9(m(shr(vmask h)(- pos last)))($x11(!= m 0)($x14(== nlen 2)(fix-word(shl(+ pos(ctz m))
+  3)))(tailcall\"rt_w1d_sfind_verify_resume\"hp np pos lim nlen m 16))))))(ret(i64->val -8)))))(portable(
+  tailcall\"rt_w1d_sfind_tail\"hp np si lim nlen))))")
     (parse-s "rt_w1d_sfind_swar" ((hp ptr) (np ptr) ($x7 si lim nlen)) (val) (attrs noguard)
       "(routine\"rt_w1d_sfind_swar\"((hp ptr)(np ptr)($x7 si lim nlen))->(val)(attrs noguard)($x8(c0($x5 np
   0)swar_lim(- lim 7)pos si)(if(<= pos swar_lim)($x8(last_idx(- nlen 1)clast($x5 np last_idx)ones
@@ -469,9 +493,19 @@
   )))(and(==(load i64 cand 0)(load i64 np 0))(==(load i64 cand(- nlen 8))(load i64 np(- nlen 8))))))(
   fix-word(shl(-(ptr->i64 cand)(ptr->i64 hp))3))))(set! m(and m(- m 1))))(ret(i64->val -8)))(tailcall
   \"rt_w1d_sfind_verify_resume\"hp np si lim nlen m 16)))($x16(>= span 7)\"rt_w1d_sfind_tail8\"hp np si lim
-  nlen)(tailcall\"rt_w1d_sfind_tail\"hp np si lim nlen))(aarch64($x16(>= span 15)\"rt_w1d_sfind_neon\"hp np
-  si lim nlen)($x16(>= span 7)\"rt_w1d_sfind_tail8\"hp np si lim nlen)(tailcall\"rt_w1d_sfind_tail\"hp np si
-  lim nlen))(portable(tailcall\"rt_w1d_sfind_swar\"hp np si lim nlen))))))")))
+  nlen)(tailcall\"rt_w1d_sfind_tail\"hp np si lim nlen))(aarch64-os($x16(>= span 15)\"rt_w1d_sfind_neon\"hp
+  np si lim nlen)($x16(>= span 7)\"rt_w1d_sfind_tail8\"hp np si lim nlen)(tailcall\"rt_w1d_sfind_tail\"hp np
+  si lim nlen))(aarch64($x16(>= span 15)\"rt_w1d_sfind_neon\"hp np si lim nlen)(if(>= lim 15)(let*((last0
+  i64(- lim 15))(vc0(vec i8 16)(vbcast(vec i8 16)($x5 np 0)))(vcl(vec i8 16)(vbcast(vec i8 16)($x5 np(- nlen
+  1))))(h(vec i8 16)(vand(veq(vload(vec i8 16)hp last0)vc0)(veq(vload(vec i8 16)hp(+ last0(- nlen 1)))vcl)))
+  )($x14(==(vred min h)0)(i64->val -8))(let((m i64(shr(vmask h)(- si last0))))($x14(== m 0)(i64->val -8))(
+  $x14(== nlen 2)(fix-word(shl(+ si(ctz m))3)))($x11(<= nlen 16)(while(!= m 0)(let((cand ptr(ptr+ hp(+ si(
+  ctz m)))))($x14(if(== nlen 3)(==($x5 cand 1)($x5 np 1))(if(<= nlen 7)(and(==($x29 cand 0)($x29 np 0))(==(
+  $x29 cand(- nlen 4))($x29 np(- nlen 4))))(and(==(load i64 cand 0)(load i64 np 0))(==(load i64 cand(- nlen
+  8))(load i64 np(- nlen 8))))))(fix-word(shl(-(ptr->i64 cand)(ptr->i64 hp))3))))(set! m(and m(- m 1))))(ret
+  (i64->val -8)))(tailcall\"rt_w1d_sfind_verify_resume\"hp np si lim nlen m 16))))($x16(>= span 7)
+  \"rt_w1d_sfind_tail8\"hp np si lim nlen)(tailcall\"rt_w1d_sfind_tail\"hp np si lim nlen))(portable(
+  tailcall\"rt_w1d_sfind_swar\"hp np si lim nlen))))))")))
 
 ;; Part 7b of the Group C slice/string routine bundle: `rt_b_string_find`.
 (def- xa-air-rt-w1d-slice-part-07b ()
@@ -1060,14 +1094,21 @@
       (ret (* a b)))
     (parse-s "rt_w1d_u8_move" (($x7 d s n)) nil (attrs noguard)
       "(routine\"rt_w1d_u8_move\"(($x7 d s n))->()(attrs noguard)(if(or(== d s)(== n 0))(ret))($x11(or(u<=(+
-  s n)d)(u<=(+ d n)s))(impl(aarch64(if(u>= n 64)(tailcall\"rt_w1f_u8_copy_avx\"d s n)(memcpy(i64->ptr d)(
-  i64->ptr s)n)))(portable(memcpy(i64->ptr d)(i64->ptr s)n)))(ret))(if(u< d s)($x9(gap(- s d)i 0)(if(u>= gap 64)(
-  while(u< i n)($x9(k(if(u< gap(- n i))gap(- n i)))(memcpy(i64->ptr(+ d i))(i64->ptr(+ s i))k)($x23 i k)))(
-  progn(while(u<=(+ i 8)n)($x45(+ d i)0($x6(+ s i)0))($x23 i 8))(while(u< i n)(store i8(i64->ptr(+ d i))0(
-  load i8(i64->ptr(+ s i))0))($x23 i 1)))))($x9(gap(- d s)j n)(if(u>= gap 64)(while(u> j 0)($x9(k(if(u< gap
-  j)gap j))($x24 j k)(memcpy(i64->ptr(+ d j))(i64->ptr(+ s j))k)))(progn(while(u>= j 8)($x24 j 8)($x45(+ d j
-  )0($x6(+ s j)0)))(while(u> j 0)($x24 j 1)(store i8(i64->ptr(+ d j))0(load i8(i64->ptr(+ s j))0)))))))(ret)
-  )")
+  s n)d)(u<=(+ d n)s))(impl(aarch64-os(memcpy(i64->ptr d)(i64->ptr s)n))(aarch64(if(u>= n 64)(tailcall
+  \"rt_w1f_u8_copy_avx\"d s n)(memcpy(i64->ptr d)(i64->ptr s)n)))(portable(memcpy(i64->ptr d)(i64->ptr s)n))
+  )(ret))(if(u< d s)($x9(gap(- s d)i 0)(if(u>= gap 64)(while(u< i n)($x9(k(if(u< gap(- n i))gap(- n i)))(
+  impl(aarch64-os(memcpy(i64->ptr(+ d i))(i64->ptr(+ s i))k))(aarch64(if(u>= k 64)(call-void
+  \"rt_w1f_u8_copy_avx\"(+ d i)(+ s i)k)(memcpy(i64->ptr(+ d i))(i64->ptr(+ s i))k)))(portable(memcpy(
+  i64->ptr(+ d i))(i64->ptr(+ s i))k)))($x23 i k)))(progn(impl(aarch64-os(progn))(aarch64(while(u<=(+ i 16)n
+  )(vstore(vec i8 16)(i64->ptr(+ d i))0(vload(vec i8 16)(i64->ptr(+ s i))0))($x23 i 16)))(portable(progn)))(
+  while(u<=(+ i 8)n)($x45(+ d i)0($x6(+ s i)0))($x23 i 8))(while(u< i n)(store i8(i64->ptr(+ d i))0(load i8(
+  i64->ptr(+ s i))0))($x23 i 1)))))($x9(gap(- d s)j n)(if(u>= gap 64)(while(u> j 0)($x9(k(if(u< gap j)gap j)
+  )($x24 j k)(impl(aarch64-os(memcpy(i64->ptr(+ d j))(i64->ptr(+ s j))k))(aarch64(if(u>= k 64)(call-void
+  \"rt_w1f_u8_copy_avx\"(+ d j)(+ s j)k)(memcpy(i64->ptr(+ d j))(i64->ptr(+ s j))k)))(portable(memcpy(
+  i64->ptr(+ d j))(i64->ptr(+ s j))k)))))(progn(impl(aarch64-os(progn))(aarch64(while(u>= j 16)($x24 j 16)(
+  vstore(vec i8 16)(i64->ptr(+ d j))0(vload(vec i8 16)(i64->ptr(+ s j))0))))(portable(progn)))(while(u>= j 8
+  )($x24 j 8)($x45(+ d j)0($x6(+ s j)0)))(while(u> j 0)($x24 j 1)(store i8(i64->ptr(+ d j))0(load i8(
+  i64->ptr(+ s j))0)))))))(ret))")
     (parse-s "rt_w1d_blit2d_rows" (($x7 dp dst sp sst w rows)) () (attrs noguard)
       "(routine\"rt_w1d_blit2d_rows\"(($x7 dp dst sp sst w rows))->()(attrs noguard)($x13 dst($x9(s1(+ sp(*(
   - rows 1)sst)))(impl(aarch64($x16(u>= w 32)\"rt_w1f_u8_copy_avx\"dp s1 w))(portable($x16(and(u>= w 32)(!=($x6(
@@ -1871,6 +1912,7 @@
     '(
       (routine "rt_w1x_html_special_sse" ((sp ptr) (pos i64) (slen i64)) -> (val) (attrs noguard)
         (impl (x86-64 __SSE_X64__)
+          (aarch64-os (tailcall "rt_w1d_html_special_words" sp pos slen))
           (aarch64
             (let* __SPLATS16__
               (while (<= (+ pos 32) slen)

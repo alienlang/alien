@@ -607,7 +607,7 @@ Use `len`, `at`, and `put` from [Section 1](#1-1-token-type-directed-polymorphic
   - **Signature:** `(vec x ...)`
   - **Cap:** `pure`
   - **Description:** Construct a flat vector or fixed-arity `(tuple T1 T2 ...)` from 0+ elements (inlined up to 12 elements in `-O2`; unbounded via `apply`). **Uniqueness**: `(vec ...)` and `(apply vec xs)` (when `vec` is the builtin, not a local or user definition) always allocate a fresh vector, `n = 0` included, so `(let (((v (!vec T)) (apply vec xs))) ...)` binds an affine `!vec` that updates in place.
-- **[`vec-make`](../src/air/rt/xa_air_rt_w1_data_str.aln#L751):**
+- **[`vec-make`](../src/air/rt/xa_air_rt_w1_data_str.aln#L785):**
   - **Signature:** `(vec-make n init)`
   - **Cap:** `pure`
   - **Description:** `i64 a -> (vec a)`, or `(vec a N)` for a literal count `N`. Allocates a fresh `n`-slot flat vector with every slot holding `init` (shared, not copied). `0 <= n <= 33554432`; raises `Expected integer` for a non-integer count and `Vector size out of range` past the cap. **Uniqueness**: the result is a fresh `!vec`; a `!T` `init` (a unique variable or a fresh unique value) is rejected at compile time, since every slot would alias one unique handle.
@@ -776,11 +776,11 @@ Zero-copy views into immutable strings (escape-eliminated in `-O2` when non-esca
   - **Signature:** `(slice-u64-at sl off)`
   - **Cap:** `pure`
   - **Description:** Decode unsigned 64-bit little-endian integer (`[0, 2^64 - 1]`) at byte offset `off` (`0 <= off <= (slice-len sl) - 8`) from slice `sl`; tags values `< 2^60` inline and keeps results unboxed in raw `i64` registers when consumed by `u64` operations across x86-64, AArch64, and Wasm32.
-- **[`slice-to-string`](../src/air/rt/xa_air_rt_w1_data_str.aln#L165):**
+- **[`slice-to-string`](../src/air/rt/xa_air_rt_w1_data_str.aln#L168):**
   - **Signature:** `(slice-to-string sl)`
   - **Cap:** `pure`
   - **Description:** Materialize slice `sl` into a new string.
-- **[`slice-to-symbol`](../src/air/rt/xa_air_rt_w1_data_str.aln#L173):**
+- **[`slice-to-symbol`](../src/air/rt/xa_air_rt_w1_data_str.aln#L176):**
   - **Signature:** `(slice-to-symbol sl)`
   - **Cap:** `pure`
   - **Description:** Intern slice `sl` directly as a symbol without intermediate string allocation.
@@ -795,11 +795,11 @@ Zero-copy views into immutable strings (escape-eliminated in `-O2` when non-esca
 
 ### Zero-Allocation String Helpers
 
-- **[`string-eq-at`](../src/air/rt/xa_air_rt_w1_data_str.aln#L311):**
+- **[`string-eq-at`](../src/air/rt/xa_air_rt_w1_data_str.aln#L314):**
   - **Signature:** `(string-eq-at s offset lit)`
   - **Cap:** `pure`
   - **Description:** `t` iff string `s` matches `lit` starting at byte `offset`; negative or out-of-range offsets (including BigInts) return `nil`.
-- **[`string-find`](../src/air/rt/xa_air_rt_w1_data_str.aln#L479):**
+- **[`string-find`](../src/air/rt/xa_air_rt_w1_data_str.aln#L513):**
   - **Signature:** `(string-find s needle start)`
   - **Cap:** `pure`
   - **Description:** Byte index of first occurrence of `needle` in `s` at or after `start`, or `-1` if not found.
@@ -1214,39 +1214,39 @@ uniquely owned `!f64-vec` / `!i32-vec` in mutable memory, otherwise a copy is re
   - **Signature:** `(f32-vec-dot-at a ao b bo dim)`
   - **Cap:** `pure`
   - **Description:** Canonical-order dot of `a[ao..ao+dim)` and `b[bo..bo+dim)` as an `f64`.
-- **[`f64-beam-reset`](../src/air/rt/xa_air_rt_w1_data_poly.aln#L1745):**
+- **[`f64-beam-reset`](../src/air/rt/xa_air_rt_w1_data_poly.aln#L1804):**
   - **Signature:** `(f64-beam-reset s b k ccap)`
   - **Cap:** `pure`
   - **Description:** Empty beam block at lane `b`: `k` result slots, `ccap` candidate slots.
-- **[`f64-beam-merge`](../src/air/rt/xa_air_rt_w1_data_poly.aln#L1750):**
+- **[`f64-beam-merge`](../src/air/rt/xa_air_rt_w1_data_poly.aln#L1809):**
   - **Signature:** `(f64-beam-merge s ko ids io cnt b skip)`
   - **Cap:** `pure`
   - **Description:** Merge keys `s[ko..ko+cnt)` (payloads `ids[io+i]`, or `io+i` for an empty `ids`): a key below the worst result (or any key while results are missing) joins the candidates and, unless `skip[payload]` is set, the results. `ccap = 0` gives a bounded k-smallest selection.
-- **[`f64-beam-pop`](../src/air/rt/xa_air_rt_w1_data_poly.aln#L1757):**
+- **[`f64-beam-pop`](../src/air/rt/xa_air_rt_w1_data_poly.aln#L1816):**
   - **Signature:** `(f64-beam-pop s b)`
   - **Cap:** `pure`
   - **Description:** Remove the best candidate.
-- **[`f64-beam-sort`](../src/air/rt/xa_air_rt_w1_data_poly.aln#L1762):**
+- **[`f64-beam-sort`](../src/air/rt/xa_air_rt_w1_data_poly.aln#L1821):**
   - **Signature:** `(f64-beam-sort s b m)`
   - **Cap:** `pure`
   - **Description:** Put the `m` best results first in ascending order: key, then payload (`-0.0` before `0.0`, NaN last), then raw bits, so every `m` agrees (all when `m >= k`); ends the search.
-- **[`f32-beam-step`](../src/air/rt/xa_air_rt_w1_data_poly.aln#L1813):**
+- **[`f32-beam-step`](../src/air/rt/xa_air_rt_w1_data_poly.aln#L1872):**
   - **Signature:** `(f32-beam-step s b q fl stride ids off cnt skip sl)`
   - **Cap:** `pure`
   - **Description:** One best-first expansion: stamp the listed rows not yet visited (generation in `s[sl-1]`, `i32` stamps from lane `sl`), score them with one gather-dot over `stride` lanes, merge them, then pop the best candidate into `s[b-1]` (`-1` when the search is over).
-- **[`f32-vec-rng-select`](../src/air/rt/xa_air_rt_w1_data_str.aln#L1269):**
+- **[`f32-vec-rng-select`](../src/air/rt/xa_air_rt_w1_data_str.aln#L1310):**
   - **Signature:** `(f32-vec-rng-select g ob mt s b qadd fl dim stride mc)`
   - **Cap:** `pure`
   - **Description:** Diversity (relative-neighborhood) pruning: walk the sorted results of beam `b` (key + `qadd` = distance to the query) and keep up to `mt` rows of the augmented slab `fl` (vector lanes then a weighted norm lane) unless a kept row is closer to the candidate than the query (`mc` 0 = L2, 1 = cosine, 2 = inner product); writes the count to `g[ob]` and the ids after it.
-- **[`f32-beam-search`](../src/air/rt/xa_air_rt_w1_data_str.aln#L923):**
+- **[`f32-beam-search`](../src/air/rt/xa_air_rt_w1_data_str.aln#L957):**
   - **Signature:** `(f32-beam-search s b q fl stride g gb gs skip sl)`
   - **Cap:** `pure`
   - **Description:** A whole best-first graph walk in one call: from the candidate in `s[b-1]`, repeat `f32-beam-step` over slot `u`'s adjacency block `[cnt, ids...]` at `g[gb + u*gs]` (every slot, count and id checked per hop) until the search is over. Without a skip mask and with no pending candidate the frontier is kept as one sorted pool in the result entries, and the walk ends with a descending (max-heap) result block, no candidates and `-1` in `s[b-1]`.
-- **[`u8-vec-hamming-rows`](../src/air/rt/xa_air_rt_w1_data_str.aln#L1019):**
+- **[`u8-vec-hamming-rows`](../src/air/rt/xa_air_rt_w1_data_str.aln#L1053):**
   - **Signature:** `(u8-vec-hamming-rows q codes nb start cnt out)`
   - **Cap:** `pure`
   - **Description:** `out[i]` = Hamming distance (XOR + popcount) of `q[0..nb)` and code row `start+i` (bytes `[r*nb, r*nb+nb)`) as an `f64`, for `i < cnt`; returns `out`.
-- **[`u8-vec-adc-rows`](../src/air/rt/xa_air_rt_w1_data_str.aln#L1022):**
+- **[`u8-vec-adc-rows`](../src/air/rt/xa_air_rt_w1_data_str.aln#L1056):**
   - **Signature:** `(u8-vec-adc-rows codes m lut start cnt out)`
   - **Cap:** `pure`
   - **Description:** Product-quantization ADC: `out[i]` = sum over `j < m` of `lut[256*j + row[j]]` for code row `start+i` (`m` bytes), in four interleaved partial sums; an `out` that is `lut` itself is copied first.
@@ -1444,11 +1444,11 @@ uniquely owned `!f64-vec` / `!i32-vec` in mutable memory, otherwise a copy is re
   - **Signature:** `(u8-vec-copy-str v offset s)`
   - **Cap:** `pure`
   - **Description:** Replace `len(s)` bytes at a nonnegative offset. Shared vectors are unchanged; an affine destination can be reused. The entire range must fit before any byte is written.
-- **[`u8-vec-copy-str-2d`](../src/air/rt/xa_air_rt_w1_data_str.aln#L1103):**
+- **[`u8-vec-copy-str-2d`](../src/air/rt/xa_air_rt_w1_data_str.aln#L1144):**
   - **Signature:** `(u8-vec-copy-str-2d v offset stride rows s)`
   - **Cap:** `pure`
   - **Description:** Write `s` into `rows` rows of `v`, row `r` at `offset + r * stride`, in ascending order (an overlapping later row wins). Same checks, errors and sharing as `u8-vec-copy-str`: the whole rectangle must fit before any byte is written, and `rows = 0` or an empty `s` only checks `offset <= len(v)`.
-- **[`u8-vec-blit-2d`](../src/air/rt/xa_air_rt_w1_data_str.aln#L1113):**
+- **[`u8-vec-blit-2d`](../src/air/rt/xa_air_rt_w1_data_str.aln#L1154):**
   - **Signature:** `(u8-vec-blit-2d dst dst-off dst-stride src src-off src-stride row-bytes rows)`
   - **Cap:** `pure`
   - **Description:** Copy a `rows` by `row-bytes` rectangle of `src` (row `r` at `src-off + r * src-stride`) into `dst` (row `r` at `dst-off + r * dst-stride`) and return the updated `dst`. Both rectangles must fit before any byte is written. `src` is read as it was before the call even when it is `dst` itself, so an affine `!u8-vec` scrolls in place when named as both.
@@ -1551,7 +1551,7 @@ Fixed-width integer loads (`bytes-u16-at`, `bytes-u32-at`, `bytes-u56-at`, `byte
   - **Signature:** `(bytes-find-byte s idx byte)`
   - **Cap:** `pure`
   - **Description:** Find next occurrence of `byte` (`0..255`) in `s` starting at `idx`, or `-1`.
-- **[`bytes-find-html-special`](../src/air/rt/xa_air_rt_w1_data_str.aln#L1771):**
+- **[`bytes-find-html-special`](../src/air/rt/xa_air_rt_w1_data_str.aln#L1812):**
   - **Signature:** `(bytes-find-html-special s idx)`
   - **Cap:** `pure`
   - **Description:** Index of the first HTML special byte (`"`, `&`, `'`, `<`, `>`) at or after `idx`, or `-1`; no other byte matches. Same checks as `bytes-find-byte` (a negative `idx` scans from 0). Zero-allocation SSE2/AVX2/NEON scan with a SWAR path for short ranges and `wasm32`.
@@ -1835,11 +1835,11 @@ The pure `strbuf-push-backref!` byte-builder operation takes `(builder distance 
 
 These cryptographic primitives are implemented in Alien-S runtime IR, verified in `make test` against FIPS 180-4 and RFC 4231 test vectors, fuel-metered inside `xa-jit-sandbox`, and power Alien's authenticated TCP actor transport.
 
-- **[`sha256`](../src/air/rt/xa_air_rt_w1_data_str.aln#L585):**
+- **[`sha256`](../src/air/rt/xa_air_rt_w1_data_str.aln#L619):**
   - **Signature:** `(sha256 s)`
   - **Cap:** `pure`
   - **Description:** Return the 32-byte raw SHA-256 digest of byte string `s` as an immutable string (FIPS 180-4). Available in `xa-jit-sandbox`.
-- **[`hmac-sha256`](../src/air/rt/xa_air_rt_w1_data_str.aln#L694):**
+- **[`hmac-sha256`](../src/air/rt/xa_air_rt_w1_data_str.aln#L728):**
   - **Signature:** `(hmac-sha256 key msg)`
   - **Cap:** `pure`
   - **Description:** Return the 32-byte raw HMAC-SHA256 digest as an immutable string; accepts keys of any length per RFC 2104 / RFC 4231. Available in `xa-jit-sandbox`.
@@ -2313,17 +2313,17 @@ BigInt heap allocations and materializes exact integers (`[0, 2^64 - 1]`) only o
 arguments raise `Expected integer`; `u64-div` and `u64-rem` trap `Division by zero` when
 `(b mod 2^64) == 0`. All 25 builtins are modeled bit-exactly in `alien-lean` (`UInt64`).
 
-- **`u64`** ([`rt_b_u64`](../src/air/rt/xa_air_rt_w1_data.aln#L701)): `(u64 x) -> int` (`pure`). Reduce exact integer `x` modulo `2^64` into `[0, 2^64 - 1]`.
-- **`u64->i64`** ([`rt_b_u64_to_i64`](../src/air/rt/xa_air_rt_w1_data.aln#L702)): `(u64->i64 x) -> int` (`pure`). Reinterpret `x mod 2^64` as signed two's-complement 64-bit integer in `[-2^63, 2^63 - 1]` (feeds `i64-vec-set` unboxed).
-- **`u64-not`** ([`rt_b_u64_not`](../src/air/rt/xa_air_rt_w1_data.aln#L703)) / **`u64-bswap`** ([`rt_b_u64_bswap`](../src/air/rt/xa_air_rt_w1_data.aln#L704)): `(u64-not x) -> int`, `(u64-bswap x) -> int` (`pure`). Bitwise 64-bit complement and 8-byte endian swap.
-- **`u64+`** ([`rt_b_u64_add`](../src/air/rt/xa_air_rt_w1_data.aln#L705)) / **`u64-`** ([`rt_b_u64_sub`](../src/air/rt/xa_air_rt_w1_data.aln#L705)) / **`u64*`** ([`rt_b_u64_mul`](../src/air/rt/xa_air_rt_w1_data.aln#L705)): `(u64{+,-,*} a b) -> int` (`pure`). Wrapping 64-bit unsigned addition, subtraction, and low 64-bit product (`mod 2^64`).
-- **`u64-mulhi`** ([`rt_b_u64_mulhi`](../src/air/rt/xa_air_rt_w1_data.aln#L705)): `(u64-mulhi a b) -> int` (`pure`). High 64 bits of unsigned 64x64->128 product `floor((u(a) * u(b)) / 2^64)`; fuses with adjacent `u64*` into one x86-64 `mul` instruction.
-- **`u64-div`** ([`rt_b_u64_div`](../src/air/rt/xa_air_rt_w1_data.aln#L706)) / **`u64-rem`** ([`rt_b_u64_rem`](../src/air/rt/xa_air_rt_w1_data.aln#L706)): `(u64-{div,rem} a b) -> int` (`pure`). Unsigned 64-bit quotient and remainder; traps `Division by zero` when `(b mod 2^64) == 0`.
-- **`u64-add-carry`** ([`rt_b_u64_add_carry`](../src/air/rt/xa_air_rt_w1_data.aln#L706)) / **`u64-sub-borrow`** ([`rt_b_u64_sub_borrow`](../src/air/rt/xa_air_rt_w1_data.aln#L707)): `(u64-{add-carry,sub-borrow} a b) -> i64` (`pure`). Unsigned carry-out (`1` if `u(a) + u(b) >= 2^64`, else `0`) and borrow-out (`1` if `u(a) < u(b)`, else `0`).
-- **`u64-and`** ([`rt_b_u64_and`](../src/air/rt/xa_air_rt_w1_data.aln#L707)) / **`u64-or`** ([`rt_b_u64_or`](../src/air/rt/xa_air_rt_w1_data.aln#L707)) / **`u64-xor`** ([`rt_b_u64_xor`](../src/air/rt/xa_air_rt_w1_data.aln#L708)): `(u64-{and,or,xor} a b) -> int` (`pure`). 64-bit bitwise AND, OR, and XOR.
-- **`u64-shl`** ([`rt_b_u64_shl`](../src/air/rt/xa_air_rt_w1_data.aln#L708)) / **`u64-shr`** ([`rt_b_u64_shr`](../src/air/rt/xa_air_rt_w1_data.aln#L708)) / **`u64-sar`** ([`rt_b_u64_sar`](../src/air/rt/xa_air_rt_w1_data.aln#L708)): `(u64-{shl,shr,sar} a k) -> int` (`pure`). Logical left, logical right, and arithmetic right 64-bit shifts with count masked `u(k) mod 64`.
-- **`u64-rotl`** ([`rt_b_u64_rotl`](../src/air/rt/xa_air_rt_w1_data.aln#L709)) / **`u64-rotr`** ([`rt_b_u64_rotr`](../src/air/rt/xa_air_rt_w1_data.aln#L709)): `(u64-{rotl,rotr} a k) -> int` (`pure`). 64-bit bitwise rotate left/right by `u(k) mod 64` (1-insn `ror` on x86-64, `EXTR` on AArch64, `i64.rotl` on Wasm32 for constant counts `1..63`).
-- **`u64=`** ([`rt_b_u64_eq`](../src/air/rt/xa_air_rt_w1_data.aln#L709)) / **`u64<`** ([`rt_b_u64_lt`](../src/air/rt/xa_air_rt_w1_data.aln#L710)) / **`u64<=`** ([`rt_b_u64_le`](../src/air/rt/xa_air_rt_w1_data.aln#L710)) / **`u64>`** ([`rt_b_u64_gt`](../src/air/rt/xa_air_rt_w1_data.aln#L710)) / **`u64>=`** ([`rt_b_u64_ge`](../src/air/rt/xa_air_rt_w1_data.aln#L710)): `(u64{=,<,<=,>,>=} a b) -> bool` (`pure`). Unsigned 64-bit comparisons over `u(a)` and `u(b)`.
+- **`u64`** ([`rt_b_u64`](../src/air/rt/xa_air_rt_w1_data.aln#L714)): `(u64 x) -> int` (`pure`). Reduce exact integer `x` modulo `2^64` into `[0, 2^64 - 1]`.
+- **`u64->i64`** ([`rt_b_u64_to_i64`](../src/air/rt/xa_air_rt_w1_data.aln#L715)): `(u64->i64 x) -> int` (`pure`). Reinterpret `x mod 2^64` as signed two's-complement 64-bit integer in `[-2^63, 2^63 - 1]` (feeds `i64-vec-set` unboxed).
+- **`u64-not`** ([`rt_b_u64_not`](../src/air/rt/xa_air_rt_w1_data.aln#L716)) / **`u64-bswap`** ([`rt_b_u64_bswap`](../src/air/rt/xa_air_rt_w1_data.aln#L717)): `(u64-not x) -> int`, `(u64-bswap x) -> int` (`pure`). Bitwise 64-bit complement and 8-byte endian swap.
+- **`u64+`** ([`rt_b_u64_add`](../src/air/rt/xa_air_rt_w1_data.aln#L718)) / **`u64-`** ([`rt_b_u64_sub`](../src/air/rt/xa_air_rt_w1_data.aln#L718)) / **`u64*`** ([`rt_b_u64_mul`](../src/air/rt/xa_air_rt_w1_data.aln#L718)): `(u64{+,-,*} a b) -> int` (`pure`). Wrapping 64-bit unsigned addition, subtraction, and low 64-bit product (`mod 2^64`).
+- **`u64-mulhi`** ([`rt_b_u64_mulhi`](../src/air/rt/xa_air_rt_w1_data.aln#L718)): `(u64-mulhi a b) -> int` (`pure`). High 64 bits of unsigned 64x64->128 product `floor((u(a) * u(b)) / 2^64)`; fuses with adjacent `u64*` into one x86-64 `mul` instruction.
+- **`u64-div`** ([`rt_b_u64_div`](../src/air/rt/xa_air_rt_w1_data.aln#L719)) / **`u64-rem`** ([`rt_b_u64_rem`](../src/air/rt/xa_air_rt_w1_data.aln#L719)): `(u64-{div,rem} a b) -> int` (`pure`). Unsigned 64-bit quotient and remainder; traps `Division by zero` when `(b mod 2^64) == 0`.
+- **`u64-add-carry`** ([`rt_b_u64_add_carry`](../src/air/rt/xa_air_rt_w1_data.aln#L719)) / **`u64-sub-borrow`** ([`rt_b_u64_sub_borrow`](../src/air/rt/xa_air_rt_w1_data.aln#L720)): `(u64-{add-carry,sub-borrow} a b) -> i64` (`pure`). Unsigned carry-out (`1` if `u(a) + u(b) >= 2^64`, else `0`) and borrow-out (`1` if `u(a) < u(b)`, else `0`).
+- **`u64-and`** ([`rt_b_u64_and`](../src/air/rt/xa_air_rt_w1_data.aln#L720)) / **`u64-or`** ([`rt_b_u64_or`](../src/air/rt/xa_air_rt_w1_data.aln#L720)) / **`u64-xor`** ([`rt_b_u64_xor`](../src/air/rt/xa_air_rt_w1_data.aln#L721)): `(u64-{and,or,xor} a b) -> int` (`pure`). 64-bit bitwise AND, OR, and XOR.
+- **`u64-shl`** ([`rt_b_u64_shl`](../src/air/rt/xa_air_rt_w1_data.aln#L721)) / **`u64-shr`** ([`rt_b_u64_shr`](../src/air/rt/xa_air_rt_w1_data.aln#L721)) / **`u64-sar`** ([`rt_b_u64_sar`](../src/air/rt/xa_air_rt_w1_data.aln#L721)): `(u64-{shl,shr,sar} a k) -> int` (`pure`). Logical left, logical right, and arithmetic right 64-bit shifts with count masked `u(k) mod 64`.
+- **`u64-rotl`** ([`rt_b_u64_rotl`](../src/air/rt/xa_air_rt_w1_data.aln#L722)) / **`u64-rotr`** ([`rt_b_u64_rotr`](../src/air/rt/xa_air_rt_w1_data.aln#L722)): `(u64-{rotl,rotr} a k) -> int` (`pure`). 64-bit bitwise rotate left/right by `u(k) mod 64` (1-insn `ror` on x86-64, `EXTR` on AArch64, `i64.rotl` on Wasm32 for constant counts `1..63`).
+- **`u64=`** ([`rt_b_u64_eq`](../src/air/rt/xa_air_rt_w1_data.aln#L722)) / **`u64<`** ([`rt_b_u64_lt`](../src/air/rt/xa_air_rt_w1_data.aln#L723)) / **`u64<=`** ([`rt_b_u64_le`](../src/air/rt/xa_air_rt_w1_data.aln#L723)) / **`u64>`** ([`rt_b_u64_gt`](../src/air/rt/xa_air_rt_w1_data.aln#L723)) / **`u64>=`** ([`rt_b_u64_ge`](../src/air/rt/xa_air_rt_w1_data.aln#L723)): `(u64{=,<,<=,>,>=} a b) -> bool` (`pure`). Unsigned 64-bit comparisons over `u(a)` and `u(b)`.
 
 ---
 
