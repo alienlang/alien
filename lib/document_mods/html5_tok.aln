@@ -82,19 +82,24 @@
     (or (fx>= i n) (let ((k (utf8-seq s i n))) (and (fx> k 0) (utf8-valid-tail s (fx+ i k) n)))))
 
   ;; Single-function self-tail-recursive UTF-8 validator entered strictly at non-ASCII bytes (s[i] >= 128), rejecting lead
-  ;; bytes below lo (194 for all of UTF-8, 195 to also refuse 0xC2): compact 2-byte fast path + 16B ASCII lookahead.
+  ;; bytes below lo (194 for all of UTF-8, 195 to also refuse 0xC2): constant-mask 2/3-byte fast paths + 16B ASCII lookahead.
   (def- utf8-valid-at ((s str) (i i64) (n i64) (lo i64)) -> bool
     (if (fx> (fx+ i 8) n) (and (or (fx= lo 194) (fx< (bytes-find-byte-in s i n 194) 0)) (utf8-valid-tail s i n))
       (let* ((w (bytes-u64-at s i)) (w1 (u64-shr w 8)) (m8 (u64-or (u64-shl 2155905152 32) 2155905152))
              (b (u64-b8 w)) (b1 (u64-b8 w1))
-             (d (if (and (fx>= b lo) (fx< b 224))
-                  (if (fx= (fxand b1 192) 128)
-                    (let ((hi (u64-and (u64-shr w 16) m8))) (if (u64= hi 0) 8 (fx+ 2 (fxshr (i64-ctz hi) 3)))) 0)
-                  (let* ((l (if (fx< b 240) 3 4)) (sh (fx- 32 (fx* 8 l))) (hi (u64-and (u64-shr w (fx* 8 l)) m8)))
-                    (if (and (fx>= b 224) (fx<= b 244) (u64= (u64-and w1 (u64-shr 12632256 sh)) (u64-shr 8421504 sh))
-                             (cond ((fx= b 224) (fx>= b1 160)) ((fx= b 237) (fx< b1 160))
-                                   ((fx= b 240) (fx>= b1 144)) ((fx= b 244) (fx< b1 144)) (t t)))
-                      (if (u64= hi 0) 8 (fx+ l (fxshr (i64-ctz hi) 3))) 0)))))
+             (d (cond
+                  ((and (fx>= b lo) (fx< b 224))
+                   (if (fx= (fxand b1 192) 128)
+                     (let ((hi (u64-and (u64-shr w 16) m8))) (if (u64= hi 0) 8 (fx+ 2 (fxshr (i64-ctz hi) 3)))) 0))
+                  ((and (fx>= b 224) (fx< b 240))
+                   (if (and (u64= (u64-and w1 49344) 32896)
+                            (cond ((fx= b 224) (fx>= b1 160)) ((fx= b 237) (fx< b1 160)) (t t)))
+                     (let ((hi (u64-and (u64-shr w 24) m8))) (if (u64= hi 0) 8 (fx+ 3 (fxshr (i64-ctz hi) 3)))) 0))
+                  ((and (fx>= b 240) (fx<= b 244))
+                   (if (and (u64= (u64-and w1 12632256) 8421504)
+                            (cond ((fx= b 240) (fx>= b1 144)) ((fx= b 244) (fx< b1 144)) (t t)))
+                     (let ((hi (u64-and (u64-shr w 32) m8))) (if (u64= hi 0) 8 (fx+ 4 (fxshr (i64-ctz hi) 3)))) 0))
+                  (t 0))))
         (cond
           ((fx= d 0) nil)
           ((fx= d 8)
@@ -149,11 +154,18 @@
     (let ((c (clean-input src 195)))
       (if (not (null c)) c (let ((out (tok-normalize src))) (if (fx>= (bytes-find-byte out 0 194) 0) nil out)))))
 
-  ;; Strictly O(N) DATA-state scanner for `<` (60), `&` (38), or NUL (0): inline 16B scalar fast path for short text runs,
+  ;; Strictly O(N) DATA-state scanner for `<` (60), `&` (38), or NUL (0): 8B u64 SWAR fast path for short text runs,
   ;; then 256 B chunked SIMD memchr (prevents O(N^2) on NUL-dense inputs).
   (def- data-end-short ((s str) (i i64) (lim i64)) -> i64
-    (if (fx>= i lim) lim
-      (let ((c (b-at s i))) (if (or (fx= c 60) (fx= c 38) (fx= c 0)) i (data-end-short s (fx+ i 1) lim)))))
+    (cond
+      ((fx<= (fx+ i 8) lim)
+       (let* ((w (bytes-u64-at s i)) (l8 72340172838076673) (m8 (u64-or (u64-shl 2155905152 32) 2155905152))
+              (xl (u64-xor w 4340410370284600380)) (xa (u64-xor w 2748926567846913574))
+              (h (u64-and (u64-or (u64-or (u64-and (u64- xl l8) (u64-not xl)) (u64-and (u64- xa l8) (u64-not xa)))
+                                  (u64-and (u64- w l8) (u64-not w))) m8)))
+         (if (not (u64= h 0)) (fx+ i (fxshr (i64-ctz h) 3)) (data-end-short s (fx+ i 8) lim))))
+      ((fx>= i lim) lim)
+      (t (let ((c (byte s i))) (if (or (fx= c 60) (fx= c 38) (fx= c 0)) i (data-end-short s (fx+ i 1) lim))))))
   (def- data-end-chunks ((s str) (i i64) (n i64)) -> i64
     (if (fx>= i n) n
       (let* ((end (let ((e (fx+ i 256))) (if (fx< e n) e n)))
@@ -172,9 +184,9 @@
       (if (fx< nu 0) e1 nu)))
 
   ;; Offset of the first byte of s[i..n) whose class has a bit of mask, or n: 2 ends a tag name, 4 an attribute name and 8 an
-  ;; unquoted attribute value.
+  ;; unquoted attribute value (direct byte loads, zero out-of-line b-at calls).
   (def- class-end ((s str) (i i64) (n i64) (lut str) (mask i64)) -> i64
-    (if (or (fx>= i n) (not (fx= (fxand (b-at lut (b-at s i)) mask) 0))) i (class-end s (fx+ i 1) n lut mask)))
+    (if (or (fx>= i n) (not (fx= (fxand (byte lut (byte s i)) mask) 0))) i (class-end s (fx+ i 1) n lut mask)))
 
   ;; Finds the first `>` at or after i, returning (values data-end next) with next = n at EOF.
   (def- gt-end ((s str) (i i64) (n i64)) -> (values i64 i64)
@@ -225,17 +237,17 @@
   (def tok-lt ((s str) (pos i64) (n i64) (cdata? bool)) -> (values i64 i64 i64 i64)
     (let ((p1 (fx+ pos 1)))
       (if (fx>= p1 n) (values (tk text) pos p1 p1)
-        (let ((c (b-at s p1)) (lut (class-lut)))
+        (let ((c (byte s p1)) (lut (class-lut)))
           (cond
-            ((fx= (fxand (b-at lut c) 32) 32)
+            ((fx= (fxand (byte lut c) 32) 32)
              (let ((e (class-end s (fx+ p1 1) n lut 2))) (values (tk start) p1 e e)))
             ((fx= c 47)
              (let ((p2 (fx+ pos 2)))
                (cond
                  ((fx>= p2 n) (values (tk text) pos p2 p2))
-                 ((fx= (fxand (b-at lut (b-at s p2)) 32) 32)
+                 ((fx= (fxand (byte lut (byte s p2)) 32) 32)
                   (let ((e (class-end s (fx+ p2 1) n lut 2))) (values (tk end) p2 e e)))
-                 ((fx= (b-at s p2) 62) (values (tk ignore) pos pos (fx+ pos 3)))
+                 ((fx= (byte s p2) 62) (values (tk ignore) pos pos (fx+ pos 3)))
                  (t (bogus s p2 n)))))
             ((fx= c 33) (markup-decl s pos n cdata?))
             ((fx= c 63) (bogus s p1 n))
