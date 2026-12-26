@@ -165,27 +165,20 @@
               ((equal nm "event") (parse-type-loop 1 cur-s (MTEvent) types stk))
               ((equal nm "amstval") (parse-type-loop 1 cur-s (MTAmstVal) types stk))
               ((equal nm "viewtree") (parse-type-loop 1 cur-s (MTViewTree) types stk))
-              ((or (equal nm "f64") (equal nm "float"))
-               (TyErr (p/AM-ERR-INVALID) "float types are forbidden in Touch Pure Profile"))
-              ((equal nm "map")
-               (TyErr (p/AM-ERR-INVALID) "unordered map types are forbidden in Touch Pure Profile"))
-              ((or (equal nm "fn") (equal nm "lambda"))
-               (TyErr (p/AM-ERR-INVALID) "function/closure types are forbidden in Touch Pure Profile"))
-              ((sx/effect-tag? nm)
-               (TyErr (p/AM-ERR-CAP-DENIED) (cat "effect tag forbidden: " raw-nm)))
-              (t
-               (match (find-typedef types raw-nm)
-                 ((res/Some td) (parse-type-loop 1 cur-s (MTRef (mirtypedef-type-idx td) (mirtypedef-name td)) types stk))
-                 ((res/None) (TyErr (p/AM-ERR-SCHEMA-MISMATCH) (cat "unknown type: " raw-nm))))))))
+              ((or (equal nm "f64") (equal nm "float")) (TyErr (p/AM-ERR-INVALID) "float types are forbidden in Touch Pure Profile"))
+              ((equal nm "map") (TyErr (p/AM-ERR-INVALID) "unordered map types are forbidden in Touch Pure Profile"))
+              ((or (equal nm "fn") (equal nm "lambda")) (TyErr (p/AM-ERR-INVALID) "function/closure types are forbidden in Touch Pure Profile"))
+              ((sx/effect-tag? nm) (TyErr (p/AM-ERR-CAP-DENIED) (cat "effect tag forbidden: " raw-nm)))
+              (t (match (find-typedef types raw-nm)
+                   ((res/Some td) (parse-type-loop 1 cur-s (MTRef (mirtypedef-type-idx td) (mirtypedef-name td)) types stk))
+                   ((res/None) (TyErr (p/AM-ERR-SCHEMA-MISMATCH) (cat "unknown type: " raw-nm))))))))
          ((sx/SList items)
-          (if (null items)
-            (parse-type-loop 1 cur-s (MTNil) types stk)
+          (if (null items) (parse-type-loop 1 cur-s (MTNil) types stk)
             (match (car items)
               ((sx/SSym hd)
                (cond
                  ((equal hd "list")
-                  (if (not (fx= (len items) 2))
-                    (TyErr (p/AM-ERR-INVALID) "list type expects 1 type argument")
+                  (if (not (fx= (len items) 2)) (TyErr (p/AM-ERR-INVALID) "list type expects 1 type argument")
                     (parse-type-loop 0 (car (cdr items)) cur-t types (cons (TfList) stk))))
                  ((equal hd "vec")
                   (if (not (fx= (len items) 2))
@@ -195,34 +188,25 @@
                   (if (not (fx= (len items) 3))
                     (TyErr (p/AM-ERR-INVALID) "pair type expects 2 type arguments")
                     (parse-type-loop 0 (car (cdr items)) cur-t types (cons (TfPairA (car (cdr (cdr items)))) stk))))
-                 ((or (equal hd "fn") (equal hd "lambda"))
-                  (TyErr (p/AM-ERR-INVALID) "closure/function types are forbidden in Touch Pure Profile"))
-                 ((equal hd "map")
-                  (TyErr (p/AM-ERR-INVALID) "unordered map types are forbidden in Touch Pure Profile"))
+                 ((or (equal hd "fn") (equal hd "lambda")) (TyErr (p/AM-ERR-INVALID) "closure/function types are forbidden in Touch Pure Profile"))
+                 ((equal hd "map") (TyErr (p/AM-ERR-INVALID) "unordered map types are forbidden in Touch Pure Profile"))
                  (t (TyErr (p/AM-ERR-SCHEMA-MISMATCH) (cat "unsupported type constructor: " hd)))))
               (_ (TyErr (p/AM-ERR-INVALID) "malformed type expression")))))
          (_ (TyErr (p/AM-ERR-INVALID) "invalid type expression"))))
       ((null stk) (TyOk cur-t))
-      (t
-       (let ((rest (cdr stk)))
-         (match (car stk)
-           ((TfList) (parse-type-loop 1 cur-s (MTList cur-t) types rest))
-           ((TfVec) (parse-type-loop 1 cur-s (MTVec cur-t) types rest))
-           ((TfPairA b) (parse-type-loop 0 b cur-t types (cons (TfPairB cur-t) rest)))
-           ((TfPairB a) (parse-type-loop 1 cur-s (MTPair a cur-t) types rest)))))))
+      (t (let ((rest (cdr stk)))
+           (match (car stk)
+             ((TfList) (parse-type-loop 1 cur-s (MTList cur-t) types rest))
+             ((TfVec) (parse-type-loop 1 cur-s (MTVec cur-t) types rest))
+             ((TfPairA b) (parse-type-loop 0 b cur-t types (cons (TfPairB cur-t) rest)))
+             ((TfPairB a) (parse-type-loop 1 cur-s (MTPair a cur-t) types rest)))))))
 
   ;; Parse a Touch Pure Profile type expression against registered user types (O(1) stack).
-  (def- parse-type ((e sx/SExpr) (types (list MirTypeDef))) -> TypeRes
-    (parse-type-loop 0 e (MTNil) types nil))
-
-  ;; ---------------------------------------------------------------------------
-  ;; Canonical AMSD v1 schema descriptor builder & serializability verifier
-  ;; ---------------------------------------------------------------------------
+  (def- parse-type ((e sx/SExpr) (types (list MirTypeDef))) -> TypeRes (parse-type-loop 0 e (MTNil) types nil))
 
   ;; Tail-recursive AMSD type expression encoder (O(1) stack on Wasm32).
   (def- enc-sd-texpr-go ((ty MirType) (depth i64) (pfx (list str))) -> (res/Result str str)
-    (if (fx> depth 64)
-      (res/Err "State schema exceeds max nesting depth 64")
+    (if (fx> depth 64) (res/Err "State schema exceeds max nesting depth 64")
       (match ty
         ((MTNil) (res/Ok (bytes-concat (reverse (cons (bytes-byte 0) pfx)))))
         ((MTBool) (res/Ok (bytes-concat (reverse (cons (bytes-byte 1) pfx)))))
@@ -1734,11 +1718,8 @@
 
   ;; Validate required and optional entrypoint signatures and return indices.
   (def- validate-entrypoints ((env FeEnv) (fns (list MirFn))) -> FeResult
-    (let ((o-init (find-env-fn env "init"))
-          (o-upd (find-env-fn env "update"))
-          (o-view (find-env-fn env "view"))
-          (o-mig (find-env-fn env "migrate"))
-          (o-rrow (find-env-fn env "render-row")))
+    (let ((o-init (find-env-fn env "init")) (o-upd (find-env-fn env "update")) (o-view (find-env-fn env "view"))
+          (o-mig (find-env-fn env "migrate")) (o-rrow (find-env-fn env "render-row")))
       (cond
         ((res/none-p o-init) (FeErr (p/AM-ERR-INVALID) "missing required entrypoint: init/0"))
         ((res/none-p o-upd) (FeErr (p/AM-ERR-INVALID) "missing required entrypoint: update/2"))
@@ -1760,7 +1741,7 @@
                   ((res/Err msg) (FeErr (p/AM-ERR-SCHEMA-MISMATCH) msg))
                   ((res/Ok desc)
                    (FeOk (make-mirmod (feenv-cap-mask env) (feenv-types env) st-ty desc (sub (sha256 desc) 0 8)
-                                      fns e-init e-upd e-view e-mig e-rrow))))))))))))
+                           fns e-init e-upd e-view e-mig e-rrow))))))))))))
 
   ;; Identify both accepted declaration heads in the expanded reader output.
   (def- def-head ((form sx/SExpr)) -> str
@@ -1825,10 +1806,27 @@
            (match (car pr)
              ((sx/SSym vnm)
               (let* ((vn (len vnm))
-                     (ok-id (if (and (fx>= vn 1) (fx<= vn 255) (lower-ident-ok? vnm 0 vn)) t
-                              (res/none-p (sx/check-user-ident "let* binding" vnm)))))
+                     (ok-id (cond
+                              ((fx= vn 1) (let ((b0 (byte vnm 0))) (or (and (fx>= b0 97) (fx<= b0 122)) (fx= b0 95))))
+                              ((and (fx>= vn 2) (fx<= vn 255) (lower-ident-ok? vnm 0 vn)) t)
+                              (t (res/none-p (sx/check-user-ident "let* binding" vnm))))))
                 (if (not ok-id) nil
-                  (let ((fm (try-lower-fast-d (car (cdr pr)) locals env cur-fn 12)))
+                  (let* ((ve (car (cdr pr)))
+                         (fm (match ve
+                               ((sx/SList bi)
+                                (if (and (pairp bi) (pairp (cdr bi)) (pairp (cdr (cdr bi))) (null (cdr (cdr (cdr bi)))))
+                                  (match (car bi)
+                                    ((sx/SSym bh)
+                                     (if (and (fx= (len bh) 1)
+                                              (let ((d (fx- (byte bh 0) 42))) (and (fx>= d 0) (fx<= d 20) (not (fx= (fxand (fxshr 1835019 d) 1) 0)))))
+                                       (let ((l1 (try-lower-leaf (car (cdr bi)) locals)))
+                                         (if (null l1) (try-lower-fast-d ve locals env cur-fn 12)
+                                           (let ((l2 (try-lower-leaf (car (cdr (cdr bi))) locals)))
+                                             (if (null l2) (try-lower-fast-d ve locals env cur-fn 12) (MEBinOp bh l1 l2)))))
+                                       (try-lower-fast-d ve locals env cur-fn 12)))
+                                    (_ nil))
+                                  (try-lower-fast-d ve locals env cur-fn 12)))
+                               (_ (try-lower-leaf ve locals)))))
                     (if (null fm) nil (drain-let-fast (cdr bs) body (cons vnm locals) env cur-fn (cons (make-mirbind vnm fm) acc)))))))
              (_ nil))
            nil))
