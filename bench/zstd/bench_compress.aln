@@ -1,0 +1,348 @@
+;;; Pure-Alien Zstandard multi-level compression and cross-codec decompression benchmark worker.
+;;; The `caps` op declares the encoder's supported level ceiling and context mode, then probes
+;;; which checksum requests the encoder actually honors. The driver never guesses any of these.
+(import zstd :as z)
+(import zstd_wksp :as zw)
+(import crypto :as crypto)
+(import result :as r)
+
+;; Swaps two elements in a mutable `!i64-vec` in place.
+(def- swap-v! ((a !i64-vec) (i i64) (j i64)) -> !i64-vec
+  (if (fx= i j)
+    a
+    (let ((vi (i64-vec-ref a i))
+          (vj (i64-vec-ref a j)))
+      (i64-vec-set (i64-vec-set a i vj) j vi))))
+
+;; Insertion-sorts slice `a[lo..hi)` (`<= 5` elements, O(1)) in place.
+(def- sort-small-v! ((a !i64-vec) (lo i64) (hi i64) (i i64) (j i64)) -> !i64-vec
+  (cond
+    ((fx>= i hi) a)
+    ((and (fx> j lo) (fx> (i64-vec-ref a (fx- j 1)) (i64-vec-ref a j)))
+     (sort-small-v! (swap-v! a (fx- j 1) j) lo hi i (fx- j 1)))
+    (t (sort-small-v! a lo hi (fx+ i 1) (fx+ i 1)))))
+
+;; Compacts medians of 5-element groups of `a[lo..lo+n)` into `a[lo..lo+nm)` in place (O(n)).
+(def- compact-medians-v! ((a !i64-vec) (lo i64) (n i64) (off i64) (nm i64)) -> !i64-vec
+  (if (fx>= off n)
+    a
+    (let* ((rem (fx- n off))
+           (g (if (fx< rem 5) rem 5))
+           (base (fx+ lo off))
+           ((a1 !i64-vec) (sort-small-v! a base (fx+ base g) (fx+ base 1) (fx+ base 1)))
+           ((a2 !i64-vec) (swap-v! a1 (fx+ lo nm) (fx+ base (fxshr g 1)))))
+      (compact-medians-v! a2 lo n (fx+ off 5) (fx+ nm 1)))))
+
+;; 3-way Dutch-flag partition of `a[lo..gt0)` around `piv` in place, storing `(lt, gt)` in `a[sc+1..sc+2]` (O(n)).
+(def- part3-v! ((a !i64-vec) (piv i64) (lt i64) (i i64) (gt i64) (sc i64)) -> !i64-vec
+  (if (fx>= i gt)
+    (i64-vec-set (i64-vec-set a (fx+ sc 1) lt) (fx+ sc 2) gt)
+    (let ((v (i64-vec-ref a i)))
+      (cond
+        ((fx< v piv) (part3-v! (swap-v! a lt i) piv (fx+ lt 1) (fx+ i 1) gt sc))
+        ((fx> v piv) (part3-v! (swap-v! a i (fx- gt 1)) piv lt i (fx- gt 1) sc))
+        (t (part3-v! a piv lt (fx+ i 1) gt sc))))))
+
+;; Deterministic worst-case O(n) in-place BFPRT k-th selection over `a[lo..lo+n)`, stamping result at `a[sc]`.
+(def- select-kth-v! ((a !i64-vec) (lo i64) (n i64) (k i64) (sc i64)) -> !i64-vec
+  (if (fx<= n 5)
+    (let* (((a1 !i64-vec) (sort-small-v! a lo (fx+ lo n) (fx+ lo 1) (fx+ lo 1)))
+           (ans (i64-vec-ref a1 (fx+ lo k))))
+      (i64-vec-set a1 sc ans))
+    (let* ((nm (fx/ (fx+ n 4) 5))
+           ((a1 !i64-vec) (compact-medians-v! a lo n 0 0))
+           ((a2 !i64-vec) (select-kth-v! a1 lo nm (fxshr nm 1) sc))
+           (piv (i64-vec-ref a2 sc))
+           ((a3 !i64-vec) (part3-v! a2 piv lo lo (fx+ lo n) sc))
+           (lt (fx- (i64-vec-ref a3 (fx+ sc 1)) lo))
+           (gt (fx- (i64-vec-ref a3 (fx+ sc 2)) lo)))
+      (cond
+        ((fx< k lt) (select-kth-v! a3 lo lt k sc))
+        ((fx< k gt) (i64-vec-set a3 sc piv))
+        (t (select-kth-v! a3 (fx+ lo gt) (fx- n gt) (fx- k gt) sc))))))
+
+;; Single-pass O(n) minimum of `a[0..n)`.
+(def- min-v ((a &i64-vec) (i i64) (n i64) (mn i64)) -> i64
+  (if (fx>= i n)
+    mn
+    (let ((x (i64-vec-ref a i)))
+      (min-v a (fx+ i 1) n (if (fx< x mn) x mn)))))
+
+;; Single-pass O(n) maximum of `a[0..n)`.
+(def- max-v ((a &i64-vec) (i i64) (n i64) (mx i64)) -> i64
+  (if (fx>= i n)
+    mx
+    (let ((x (i64-vec-ref a i)))
+      (max-v a (fx+ i 1) n (if (fx> x mx) x mx)))))
+
+;; Formats a non-negative f64 with two decimal places.
+(def- fmt-f64-2 ((x f64)) -> str
+  (let* ((cents (int (f64+ (f64* x 100.0) 0.5)))
+         (whole (fx/ cents 100))
+         (frac (fxmod cents 100)))
+    (cat (str whole) "." (if (fx< frac 10) "0" "") (str frac))))
+
+;; Formats a non-negative f64 with four decimal places.
+(def- fmt-f64-4 ((x f64)) -> str
+  (let* ((ticks (int (f64+ (f64* x 10000.0) 0.5)))
+         (whole (fx/ ticks 10000))
+         (frac (fxmod ticks 10000))
+         (pad (cond ((fx< frac 10) "000") ((fx< frac 100) "00") ((fx< frac 1000) "0") (t ""))))
+    (cat (str whole) "." pad (str frac))))
+
+;; Joins samples `a[i..n)` in measurement order, so the driver can retain every timed iteration.
+(def- samples-csv-loop ((a &i64-vec) (i i64) (n i64) (acc !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str acc)
+    (samples-csv-loop a (fx+ i 1) n
+                      (strbuf-push-str! acc (cat (if (fx= i 0) "" ",") (str (i64-vec-ref a i)))))))
+
+;; Formats all timed samples before in-place median selection can reorder them.
+(def- samples-csv ((a &i64-vec) (n i64)) -> str
+  (samples-csv-loop a 0 n (strbuf-new (fx* n 12))))
+
+;; Reads RFC 8878 Content_Checksum_flag (byte 4 bit 2) from an emitted Zstd frame.
+(def- frame-has-checksum ((wire str)) -> i64
+  (if (and (fx>= (len wire) 5) (fx> (fxand (byte wire 4) 4) 0)) 1 0))
+
+;; Highest distinct level the wired encoder supports, which isn't its API ceiling.
+;; `zstd-compress-opts-par` accepts 0..9 and clamps anything higher to 9, but every level
+;; from 6 up picks the same scan parameters, so 7..9 repeat level 6 byte for byte on every
+;; input. Declaring 9 would let a digest probe pass a ceiling it can't possibly see, because
+;; levels 6 and 9 are the same function. The worker therefore declares the effective ceiling
+;; of 6 and reports the API ceiling separately, as the library documents it. Digests can't
+;; verify that API value while the plateau hides it. Raise both when the unified L1-L19
+;; encoder lands; `--self-test` fails if the effective value goes stale.
+(def- alien-max-level () -> i64 6)
+
+;; Highest level the library API accepts before it clamps, reported beside the effective one.
+(def- alien-api-max-level () -> i64 9)
+
+;; Compression context mode this worker times, disclosed in every RESULT line.
+;; Plug point: a reusable `zstd/make-cctx` lands by threading its context through the timed
+;; loop below and returning "reusable-cctx" here, and the driver needs no matching change.
+(def- alien-context-mode () -> str "stateless")
+
+;; Encoder entry point this worker times, disclosed beside the context mode.
+(def- alien-compress-api () -> str "zstd-compress-opts-par")
+
+;; Raw single-frame compression call (16 MiB frame ceiling, single-threaded), without guards.
+;; Only the capability probes call this directly, because they must observe clamping and any
+;; ignored checksum request instead of having a guard hide either behavior. The current API
+;; takes no checksum option, so `check` is dropped here. Pass it through when the options
+;; encoder lands, and the caps probe will move the driver's comparison on its own.
+(def- alien-compress-raw ((raw str) (level i64) (check i64)) -> str
+  (let ((_ check))
+    (match (z/zstd-compress-opts-par raw level 16777216 1)
+      ((r/Ok out) out)
+      ((r/Err e) (error (cat "zstd compress failed: " e))))))
+
+;; Guarded compression: refuses an ignored checksum request rather than timing it anyway.
+(def- alien-compress-once ((raw str) (level i64) (check i64)) -> str
+  (let* ((out (alien-compress-raw raw level check))
+         (actual (frame-has-checksum out)))
+    (if (fx= actual check)
+      out
+      (error (cat "alien encoder ignored checksum request: requested_check=" (str check)
+                  " actual_check=" (str actual))))))
+
+;; Probes checksum requests on a tiny frame and reports what the encoder really emitted.
+;; The header bit settles the question, so the probe input does not need to be large.
+(def- run-caps () -> i64 !io
+  (let* ((probe (cat "Alien zstd capability probe: the frame header records the checksum "
+                     "mode the encoder honored, whatever the caller requested."))
+         (check0 (frame-has-checksum (alien-compress-raw probe 1 0)))
+         (check1 (frame-has-checksum (alien-compress-raw probe 1 1))))
+    (print (cat "RESULT op=caps impl=alien max_level=" (str (alien-max-level))
+                " api_max_level=" (str (alien-api-max-level))
+                " check0_actual=" (str check0) " check1_actual=" (str check1)
+                " context=" (alien-context-mode) " compress_api=" (alien-compress-api)))
+    0))
+
+;; Compresses a real corpus around the declared ceiling, for `--self-test`.
+;; The driver needs both sides of the boundary: level `mx - 1` must differ, or the ceiling
+;; sits inside a plateau and reads too high, while `mx + 1` and level 19 must match, or the
+;; encoder grew past the declaration. A "-" marks a side that doesn't exist, and the probe
+;; never compresses above 19 to invent one. That guard matters once the ceiling reaches 19,
+;; because asking for level 20 would only ever show the library clamping its own API.
+(def- run-clamp-probe ((input-path str)) -> i64 (!io !fs-ro)
+  (let* ((raw (mmap-file input-path))
+         (mx (alien-max-level))
+         (at-max (crypto/sha256-hex (alien-compress-raw raw mx 1)))
+         (prev (if (fx> mx 1) (crypto/sha256-hex (alien-compress-raw raw (fx- mx 1) 1)) "-"))
+         (above (if (fx< mx 19) (crypto/sha256-hex (alien-compress-raw raw (fx+ mx 1) 1)) "-"))
+         (at-19 (if (fx< mx 19) (crypto/sha256-hex (alien-compress-raw raw 19 1)) "-")))
+    (print (cat "RESULT op=clamp-probe impl=alien max_level=" (str mx)
+                " api_max_level=" (str (alien-api-max-level))
+                " max_sha256=" at-max " prev_sha256=" prev
+                " above_sha256=" above " l19_sha256=" at-19))
+    0))
+
+;; Timed warmup + measurement loop for single-frame compression.
+;; It asserts the output length on every iteration, then hashes the final timed frame
+;; itself after the last sample is recorded. The caller only ever proved an untimed frame
+;; before, so a byte flip that the timed path alone produced reaches this check and stops
+;; the worker. Keeping each frame costs the hash no timed time, and it also means the last
+;; sample runs under exactly the same rules as the rest.
+(def- bench-compress-loop! ((raw str) (level i64) (check i64) (want-comp i64) (want-sha str)
+                            (it i64) (iters i64) (samples !i64-vec) (last str))
+  -> !i64-vec !io
+  (if (fx>= it iters)
+    (let ((timed-sha (crypto/sha256-hex last)))
+      (if (equal timed-sha want-sha)
+        samples
+        (error (cat "alien timed compress sha256 mismatch: got=" timed-sha " want=" want-sha))))
+    (let* ((t0 (sys-time-ns))
+           (out (with-arena (alien-compress-once raw level check)))
+           (dt (fx- (sys-time-ns) t0)))
+      (if (not (fx= (len out) want-comp))
+        (error (cat "zstd timed compress size drift: got=" (str (len out)) " want=" (str want-comp)))
+        (let (((s1 !i64-vec) (if (fx>= it 0) (i64-vec-set samples it dt) samples)))
+          (bench-compress-loop! raw level check want-comp want-sha (fx+ it 1) iters s1 out))))))
+
+;; Runs compression verification, optional `.zst` dump for cross-codec check, and timed iterations.
+(def- run-compress ((input-path str) (level i64) (check i64) (iters i64) (warmup i64) (out-zst str)) -> i64 (!io !fs-ro !fs)
+  (if (or (fx< level 1) (fx> level (alien-max-level)) (and (not (fx= check 0)) (not (fx= check 1))))
+    (error (cat "unsupported alien level or check: require level in [1, " (str (alien-max-level))
+                "] (higher levels would repeat the effective ceiling or clamp silently) and check in {0, 1}"))
+    (let* ((raw (mmap-file input-path))
+           (raw-len (len raw))
+           (raw-sha (crypto/sha256-hex raw))
+           (comp (alien-compress-once raw level check))
+           (comp-len (len comp))
+           (actual-check (frame-has-checksum comp))
+           (comp-sha (crypto/sha256-hex comp))
+           (dec (match (z/decompress comp)
+                  ((r/Ok s) s)
+                  ((r/Err e) (error (cat "alien self-verify decompress failed: " e)))))
+           (dec-sha (crypto/sha256-hex dec)))
+      (if (or (not (fx= (len dec) raw-len)) (not (equal dec-sha raw-sha)))
+        (error (cat "alien self-verify sha256 mismatch: got=" dec-sha " want=" raw-sha))
+        (let* ((_
+                 (cond
+                   ((equal out-zst "-") t)
+                   ((bytes-write-file comp out-zst 420) t)
+                   (t (error (cat "failed to write " out-zst)))))
+               (scap (fx+ (if (fx< iters 1024) 1024 iters) 3))
+               ((samples0 !i64-vec) (i64-vec-make scap 0))
+               ((samples !i64-vec)
+                (bench-compress-loop! raw level check comp-len comp-sha (fx- 0 warmup) iters samples0 ""))
+               (v0 (i64-vec-ref samples 0))
+               (mn (min-v samples 1 iters v0))
+               (mx (max-v samples 1 iters v0))
+               (csv (samples-csv samples iters))
+               (sc (fx- (i64-vec-len samples) 3))
+               ((s1 !i64-vec) (select-kth-v! samples 0 iters (fxshr iters 1) sc))
+               (med (i64-vec-ref s1 sc))
+               (mb-s (if (fx> med 0) (f64/ (f64* (f64 raw-len) 1000.0) (f64 med)) 0.0))
+               (ratio (if (fx> comp-len 0) (f64/ (f64 raw-len) (f64 comp-len)) 0.0)))
+          (print (cat "RESULT op=compress impl=alien level=" (str level)
+                      " max_level=" (str (alien-max-level)) " context=" (alien-context-mode)
+                      " check=" (str check) " actual_check=" (str actual-check)
+                      " raw_bytes=" (str raw-len) " comp_bytes=" (str comp-len)
+                      " ratio=" (fmt-f64-4 ratio)
+                      " median_ns=" (str med) " min_ns=" (str mn) " max_ns=" (str mx)
+                      " samples_ns=" csv
+                      " mb_s=" (fmt-f64-2 mb-s) " sha256=" raw-sha " comp_sha256=" comp-sha
+                      " timed_sha256=" comp-sha))
+          0)))))
+
+;; Collects one frame via reusable 5-vector `zctx-wksp` outside timing for 2-way SHA-256 verification.
+(z/def-zctx-wksp-runner collect-wksp-one!
+  ((buf str) (dict z/Dictionary) (done bool))
+  -> str ()
+  (zctx ftab fscr htab htab2)
+  (buf 0 (len buf) dict 67108864 8388608)
+  done ""
+  (z1 ft1 fs1 ht1 ht2)
+  (let ((n (z/zctx-decoded-len z1)))
+    (cond
+      ((fx< n 0) (error (cat "zstd wksp collect failed: " (z/zctx-err z1))))
+      ((fx= n 0) "")
+      (t (bytes-from-tvec (u8-vec-copy (u8-vec-make n 0) 0 z1 0 n) 0 n)))))
+
+;; Zero-allocation timed decompression loop reusing `(zctx, ftab, fscr, htab, htab2)` across iterations.
+;; The done expression runs after the last sample is already recorded, and that's where it
+;; hashes the exact workspace output. The timed decoder therefore can't flip a byte in
+;; its final output and still borrow the digest of the untimed decode the caller verified.
+(z/def-zctx-wksp-runner bench-wksp-loop!
+  ((buf str) (dict z/Dictionary) (it i64) (iters i64) (want i64) (want-sha str)
+   (t0 i64) (samples !i64-vec))
+  -> !i64-vec (!io)
+  (zctx ftab fscr htab htab2)
+  (buf 0 (len buf) dict 67108864 8388608)
+  (fx>= it iters)
+  (let ((timed-sha (crypto/sha256-hex (if (fx= want 0) "" (bytes-from-tvec zctx 0 want)))))
+    (if (equal timed-sha want-sha)
+      samples
+      (error (cat "alien timed decompress sha256 mismatch: got=" timed-sha " want=" want-sha))))
+  (z1 ft1 fs1 ht1 ht2)
+  (let ((n (z/zctx-decoded-len z1)))
+    (if (fx< n 0)
+      (error (cat "zstd wksp timed decode failed: " (z/zctx-err z1)))
+      (let ((dt (fx- (sys-time-ns) t0)))
+        (if (not (fx= n want))
+          (error "zstd wksp decoded length mismatch")
+          (let* ((it1 (fx+ it 1))
+                 ((s1 !i64-vec) (if (fx>= it 0) (i64-vec-set samples it dt) samples))
+                 (nt0 (if (fx>= it1 iters) 0 (sys-time-ns))))
+            (bench-wksp-loop! buf dict it1 iters want want-sha nt0 s1 z1 ft1 fs1 ht1 ht2)))))))
+
+;; Verifies stateless + workspace decompression parity and runs zero-allocation timed decode.
+(def- run-decompress ((input-path str) (iters i64) (warmup i64)) -> i64 (!io !fs-ro)
+  (let* ((buf (mmap-file input-path))
+         (comp-len (len buf))
+         (comp-sha (crypto/sha256-hex buf))
+         (actual-check (frame-has-checksum buf))
+         (raw-st (match (z/decompress buf)
+                   ((r/Ok out) out)
+                   ((r/Err e) (error (cat "alien decompress failed: " e)))))
+         (raw-len (len raw-st))
+         (cap-hint (if (fx< raw-len 64) 64 raw-len))
+         (sha-st (crypto/sha256-hex raw-st))
+         (empty-dict (z/empty-dictionary))
+         (raw-wk (with-arena (collect-wksp-one! buf empty-dict nil
+                                                (z/make-zctx cap-hint) (zw/make-zctx-ftab) (zw/make-zctx-fscr)
+                                                (zw/make-zctx-htab) (zw/make-zctx-htab))))
+         (sha-wk (crypto/sha256-hex raw-wk)))
+    (if (or (not (fx= (len raw-wk) raw-len)) (not (equal sha-wk sha-st)))
+      (error (cat "alien decompress 2-way digest mismatch: wksp=" sha-wk " stateless=" sha-st))
+      (let* (((zctx0 z/ZCtx) (z/make-zctx cap-hint))
+             ((ftab0 (!i64-vec 1280)) (z/make-zctx-ftab))
+             ((fscr0 (!i32-vec 320)) (z/make-zctx-fscr))
+             ((htab0 (!i32-vec 2048)) (z/make-zctx-htab))
+             ((htab2a (!i32-vec 2048)) (z/make-zctx-htab))
+             (scap (fx+ (if (fx< iters 1024) 1024 iters) 3))
+             ((samples0 !i64-vec) (i64-vec-make scap 0))
+             ((samples !i64-vec)
+              (bench-wksp-loop! buf empty-dict (fx- 0 warmup) iters raw-len sha-st (sys-time-ns) samples0
+                                zctx0 ftab0 fscr0 htab0 htab2a))
+             (v0 (i64-vec-ref samples 0))
+             (mn (min-v samples 1 iters v0))
+             (mx (max-v samples 1 iters v0))
+             (csv (samples-csv samples iters))
+             (sc (fx- (i64-vec-len samples) 3))
+             ((s1 !i64-vec) (select-kth-v! samples 0 iters (fxshr iters 1) sc))
+             (med (i64-vec-ref s1 sc))
+             (mb-s (if (fx> med 0) (f64/ (f64* (f64 raw-len) 1000.0) (f64 med)) 0.0))
+             (ratio (if (fx> comp-len 0) (f64/ (f64 raw-len) (f64 comp-len)) 0.0)))
+        (print (cat "RESULT op=decompress impl=alien context=reusable-zctx-wksp"
+                    " actual_check=" (str actual-check)
+                    " raw_bytes=" (str raw-len) " comp_bytes=" (str comp-len)
+                    " ratio=" (fmt-f64-4 ratio)
+                    " median_ns=" (str med) " min_ns=" (str mn) " max_ns=" (str mx)
+                    " samples_ns=" csv
+                    " mb_s=" (fmt-f64-2 mb-s) " sha256=" sha-wk " comp_sha256=" comp-sha
+                    " timed_sha256=" sha-st))
+        0))))
+
+;; CLI entrypoint: `--call main --args '(op input-path level check iters warmup out-zst)'`.
+(def main ((op str) (input-path str) (level i64) (check i64) (iters i64) (warmup i64) (out-zst str)) -> i64 (!io !fs-ro !fs)
+  (cond
+    ((or (fx<= iters 0) (fx< warmup 0))
+     (error "invalid iters or warmup: require iters >= 1 and warmup >= 0"))
+    ((equal op "compress") (run-compress input-path level check iters warmup out-zst))
+    ((equal op "decompress") (run-decompress input-path iters warmup))
+    ((equal op "caps") (run-caps))
+    ((equal op "clamp-probe") (run-clamp-probe input-path))
+    (t (error (cat "unknown op: " op)))))

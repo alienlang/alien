@@ -6,6 +6,10 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- Added a multi-level Zstandard compression benchmark in [`bench/zstd`](../bench/zstd/README.md#compression-benchmark).
+  It checks bidirectional SHA-256 parity against libzstd on the buffers its timed loops leave behind. The harness
+  won't publish a head-to-head ratio for a level above the encoder's effective ceiling, for a checksum mode the
+  Alien frame didn't use, or for a frame that repeats an earlier level on the same corpus.
 - XXH64 on x86-64 pipelines four 64-byte groups on AVX-512 for inputs of at least 512 bytes. Interleaved medians on
   one EPYC 9D64 (Zen 4) core rise 8.2% at 1 KiB, 12.6% at 4 KiB and 14.0% to 14.6% from 16 KiB to 4 MiB, which
   brings AVX-512 level with the existing AVX2 loop on that CPU. Inputs of 256 to 511 bytes now use the AVX2 loop

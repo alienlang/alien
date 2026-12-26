@@ -1,0 +1,1246 @@
+#!/usr/bin/env alien-run
+;;; Multi-level Zstandard compression and decompression benchmark driver:
+;;; pure Alien (-O2) vs C libzstd (-O3). Covers 6 deterministic corpora at 1 MiB and/or
+;;; 4 MiB across levels 1, 3, 6, 9, 12, 19, with mandatory bidirectional SHA-256 parity.
+;;;
+;;; The Alien worker declares what its encoder supports, and this driver believes the
+;;; declaration rather than the request. A level above the effective ceiling never
+;;; produces a head-to-head ratio, and neither does a level whose frame repeats an
+;;; earlier level on the same corpus. The only compression comparison is against the
+;;; libzstd arm whose checksum mode the Alien frame actually used. See README.md in
+;;; this directory for the full measurement rules and reproduction commands.
+(import bench :as bench)
+(import crypto :as crypto)
+(import sh :as sh)
+(import sjson :as json)
+(import str :as s)
+
+;; Describes one generated raw corpus file and its golden SHA-256 digest.
+(struct Corpus (name str) (size-tag str) (raw-path str) (raw-bytes i64) (sha256 str))
+
+;; Holds one worker process result: its median, every timed sample, and frame identity.
+(struct ArmRes (median-ns i64) (samples (list i64)) (comp-bytes i64) (actual-check i64)
+               (comp-sha str) (context str))
+
+;; Holds what the Alien worker declared and proved about its encoder before any timing.
+;; `max-level` is the effective ceiling the driver times against, while `api-max-level`
+;; records the level the library API accepts before it clamps.
+(struct Caps (max-level i64) (api-max-level i64) (check0-actual i64) (check1-actual i64)
+             (alien-check i64) (context str) (compress-api str))
+
+;; Describes one timed arm: a stable name, its command, and what its results must show.
+;; `timed-frame` says which digest the final timed buffer has to match, because a
+;; compression arm hashes its frame and a decompression arm hashes the raw bytes.
+(struct Arm (name str) (argv (list str)) (want-check i64) (iters i64) (timed-frame bool))
+
+;; Records the frame one effective Alien level produced on one corpus.
+(struct LevelFrame (level i64) (comp-bytes i64) (comp-sha str) (actual-check i64))
+
+;; Accumulates rounds. Samples and round medians stay reversed until a reader asks,
+;; which keeps each round's update proportional to that round alone.
+(struct ArmState (refs (map str ArmRes)) (round-medians (map str (list i64)))
+                 (samples (map str (list i64))))
+
+;; Records where the binaries came from, captured before timing starts.
+(struct Prov (git-rev str) (dirty i64) (dirty-files i64) (compiler-sha256 str)
+             (backend-sha256 str) (c-compiler str))
+
+;; Holds benchmark CLI options.
+(struct BenchOpts (cpu str) (allow-unpinned bool) (allow-clamped bool) (rounds i64) (iters i64)
+                  (hi-iters i64) (warmup i64) (dec-iters i64) (dec-warmup i64) (size-mode str)
+                  (levels (list i64)) (corpora (list str)) (out-json str) (self-test bool))
+
+;; Holds compiled worker binary paths, CPU pinning, and declared encoder capabilities.
+(struct RunEnv (pin str) (cpu str) (pinned bool) (alien-bin str) (c-bin str) (dir str) (caps Caps))
+
+;; Runs an external command and fails closed on non-zero exit.
+(def- checked ((argv (list str))) -> str !exec
+  (let ((r (sh/exec-cmd argv "")))
+    (if (fx= (at r 0) 0)
+      (s/trim (at r 1))
+      (error (cat (car argv) " failed: " (at r 1) " " (at r 2))))))
+
+;; Extracts key=value from a RESULT line, returning "" when absent.
+(def- field-of ((line str) (key str)) -> str
+  (let ((p (string-find line (cat " " key "=") 0)))
+    (if (fx< p 0)
+      ""
+      (let* ((q (fx+ p (fx+ 2 (len key))))
+             (e (string-find line " " q)))
+        (sub line q (if (fx< e 0) (len line) e))))))
+
+;; Finds the first RESULT line in stdout.
+(def- result-line ((out str)) -> str
+  (let ((p (string-find out "RESULT " 0)))
+    (if (fx< p 0)
+      ""
+      (let ((e (string-find out "\n" p)))
+        (sub out p (if (fx< e 0) (len out) e))))))
+
+;; Parses comma-separated timed samples, returning nil if any entry is not a uint.
+(def- parse-samples-loop ((parts (list str)) (acc (list i64))) -> (list i64)
+  (if (null parts)
+    (reverse acc)
+    (let ((v (s/parse-uint (car parts))))
+      (if (numberp v) (parse-samples-loop (cdr parts) (cons v acc)) nil))))
+
+;; Reads every timed sample a worker reported, in measurement order.
+(def- samples-of ((line str)) -> (list i64)
+  (let ((csv (field-of line "samples_ns")))
+    (if (fx= (len csv) 0) nil (parse-samples-loop (s/split-char csv 44) nil))))
+
+;; Returns a JSON value, or JSON null when the harness must not publish one.
+(def- opt-val ((ok bool) (x any)) -> any
+  (if ok x (json/json-null)))
+
+;; Classifies a requested level against the encoder's declared ceiling.
+;; Above the ceiling a row is unsupported by default. `--allow-clamped` still runs the
+;; Alien arm at the ceiling itself, but the row keeps saying so and gains no ratios.
+(def- level-status ((level i64) (max-level i64) (allow-clamped bool)) -> str
+  (cond ((fx<= level max-level) "supported") (allow-clamped "clamped") (t "unsupported")))
+
+;; Picks the checksum mode the Alien arm will request, from what the probe emitted.
+;; An honored check=0 wins, because that is libzstd's default. An encoder that always
+;; writes the checksum gets compared against `libzstd --check` instead. -1 means the
+;; probe showed neither mode working, which is a broken encoder rather than a result.
+(def- alien-check-of ((check0-actual i64) (check1-actual i64)) -> i64
+  (cond ((fx= check0-actual 0) 0) ((fx= check1-actual 1) 1) (t -1)))
+
+;; Says whether a libzstd arm may carry a head-to-head Alien compression ratio at all.
+;; The level must be supported, the checksum modes must match, and the Alien frame must
+;; not repeat an earlier level. That last condition matters more than it sounds, because
+;; a duplicate frame would otherwise collect a level 6 speed ratio for level 1 work.
+(def- comparison-ok-p ((status str) (alien-check i64) (arm-check i64) (same-as i64)) -> bool
+  (and (equal status "supported") (fx= alien-check arm-check) (fx= same-as 0)))
+
+;; Checks that two results describe the identical frame, byte for byte.
+(def- same-frame-p ((a ArmRes) (b ArmRes)) -> bool
+  (and (fx= (armres-comp-bytes a) (armres-comp-bytes b))
+       (equal (armres-comp-sha a) (armres-comp-sha b))
+       (fx= (armres-actual-check a) (armres-actual-check b))))
+
+;; Converts one result into the frame record kept for its effective level.
+(def- level-frame-of ((effective i64) (res ArmRes)) -> LevelFrame
+  (make-levelframe effective (armres-comp-bytes res) (armres-comp-sha res) (armres-actual-check res)))
+
+;; Checks a result against a recorded frame, byte for byte through its digest.
+(def- level-frame-match-p ((f LevelFrame) (res ArmRes)) -> bool
+  (and (fx= (levelframe-comp-bytes f) (armres-comp-bytes res))
+       (equal (levelframe-comp-sha f) (armres-comp-sha res))
+       (fx= (levelframe-actual-check f) (armres-actual-check res))))
+
+;; Finds the earliest probed level below `effective` that made this exact frame, or 0.
+;; Probes run in ascending level order, so the first match is the earliest one.
+(def- earliest-lower-match ((probes (list LevelFrame)) (effective i64) (res ArmRes)) -> i64
+  (cond ((null probes) 0)
+        ((and (fx< (levelframe-level (car probes)) effective) (level-frame-match-p (car probes) res))
+         (levelframe-level (car probes)))
+        (t (earliest-lower-match (cdr probes) effective res))))
+
+;; Says whether an earlier row already ran this effective level on this corpus.
+;; Repeating a level, or reaching it again through `--allow-clamped`, doesn't earn a
+;; second comparison, even when no lower level happened to make the same frame.
+(def- earlier-same-effective-p ((earlier (list LevelFrame)) (effective i64) (res ArmRes)) -> bool
+  (and (not (null earlier))
+       (or (and (fx= (levelframe-level (car earlier)) effective) (level-frame-match-p (car earlier) res))
+           (earlier-same-effective-p (cdr earlier) effective res))))
+
+;; Names the level this frame repeats, or 0 when the frame is genuinely new here.
+;; A lower probed level wins over an earlier row, because it tells the reader how far
+;; back the duplicate really reaches.
+(def- same-frame-level ((probes (list LevelFrame)) (earlier (list LevelFrame))
+                        (effective i64) (res ArmRes)) -> i64
+  (let ((lower (earliest-lower-match probes effective res)))
+    (cond ((fx> lower 0) lower)
+          ((earlier-same-effective-p earlier effective res) effective)
+          (t 0))))
+
+;; Says whether a row's rounds complete whole Williams cycles over its own arms.
+;; Eight-arm rows need a multiple of 8 and six-arm rows need a multiple of 6, which is
+;; why only a multiple of 24 balances a sweep that contains both shapes. A shorter run
+;; still rotates its arms, but the driver won't call that carryover-balanced.
+(def- carryover-balanced-p ((rounds i64) (arms i64)) -> bool
+  (and (fx> rounds 0) (fx> arms 0) (fx= (fxmod rounds arms) 0)))
+
+;; Checks both sides of a declared effective ceiling against real frame digests.
+;; The level below must differ, which catches a ceiling declared inside a plateau, and
+;; the level above plus level 19 must match, which catches one declared too low. Level
+;; 19 earns its place beside `mx + 1` because a plateau can end more than one level up.
+;; A "-" marks a side that doesn't exist, and the check insists on it, so a probe that
+;; compresses above 19 to invent evidence fails here instead of passing quietly.
+(def- ceiling-ok-p ((mx i64) (at-max str) (prev str) (above str) (l19 str)) -> bool
+  (and (fx>= mx 1) (fx<= mx 19) (fx= (len at-max) 64)
+       (if (fx> mx 1)
+         (and (fx= (len prev) 64) (not (equal prev at-max)))
+         (equal prev "-"))
+       (if (fx< mx 19)
+         (and (equal above at-max) (equal l19 at-max))
+         (and (equal above "-") (equal l19 "-")))))
+
+;; Phrases a size ratio so its direction can't be misread.
+;; The ratio itself is Alien bytes over matched libzstd bytes, which leaves "3.29x size"
+;; saying nothing about whose frame grew. "3.29x larger" settles it, and a smaller Alien
+;; frame gets the reciprocal so the number never drops below one.
+(def- size-phrase ((r f64)) -> str
+  (cond ((f64= r 1.0) "the same size")
+        ((f64< r 1.0) (cat (s/fmt-f64-2 (f64/ 1.0 r)) "x smaller"))
+        (t (cat (s/fmt-f64-2 r) "x larger"))))
+
+;; Reports whether s[i..n) holds nothing but ASCII digits.
+(def- digits-only-p ((s str) (i i64) (n i64)) -> bool
+  (cond ((fx>= i n) t)
+        ((and (fx>= (byte s i) 48) (fx<= (byte s i) 57)) (digits-only-p s (fx+ i 1) n))
+        (t nil)))
+
+;; Parses a strict single CPU id, returning -1 for ranges, lists, signs, or junk.
+;; `taskset` happily accepts "0-3", and a benchmark pinned to four CPUs is not pinned,
+;; so strict mode takes one nonnegative integer and nothing else.
+(def- parse-single-cpu ((cpu str)) -> i64
+  (let ((n (len cpu)))
+    (if (and (fx> n 0) (fx<= n 7) (digits-only-p cpu 0 n))
+      (let ((v (s/parse-uint cpu))) (if (and (numberp v) (fx>= v 0)) v -1))
+      -1)))
+
+;; Parses one strict numeric flag value, returning -1 for anything but plain digits.
+;; The C workers accept at most 1000000 iterations, so the driver uses the same bound for
+;; every count instead of letting a huge value through to fail inside a worker process.
+;; `int` alone wasn't strict enough here, because it reads "2x" as 2 and "abc" as 0.
+(def- parse-flag-uint ((v str)) -> i64
+  (let ((n (len v)))
+    (if (and (fx> n 0) (fx<= n 7) (digits-only-p v 0 n))
+      (let ((x (s/parse-uint v))) (if (and (numberp x) (fx<= x 1000000)) x -1))
+      -1)))
+
+;; Reads one numeric flag or stops with the flag and the offending value named.
+(def- flag-uint ((flag str) (v str)) -> i64
+  (let ((x (parse-flag-uint v)))
+    (if (fx>= x 0)
+      x
+      (error (cat "invalid " flag ": \"" v "\" is not an unsigned integer in [0, 1000000]")))))
+
+;; Generates deterministic, revision-independent Alien-style source corpus of target bytes.
+(def- build-source-loop ((i i64) (target i64) (acc !strbuf)) -> str
+  (if (fx>= (strbuf-len acc) target)
+    (sub (strbuf-to-str acc) 0 target)
+    (let* ((h (fxand (fx+ (fx* i 2654435761) 97) 65535))
+           (mod (at #("air_opt" "be_x64" "zstd_seq" "parquet" "http_h2" "tls_hs" "db_wal" "ml_plan") (fxand h 7)))
+           (op (at #("fx+" "fx-" "fxand" "fxor" "fxshl" "fxshr" "u64-and" "u64-shr") (fxand (fxshr h 3) 7)))
+           (ty (at #("i64" "u64" "str" "u8-vec" "i64-vec" "bool" "f64" "list") (fxand (fxshr h 6) 7)))
+           (fn-body (cat ";; " mod " step " (str i) ": branchless fold and bounds check\n"
+                         "(def- " mod "-step-" (str (fxand i 255)) " ((x " ty ") (n i64) (acc i64)) -> i64\n"
+                         "  (let* ((k (" op " n " (str (fxand (fxshr h 9) 63)) "))\n"
+                         "         (m (if (fx< k " (str (fx+ 16 (fxand i 127))) ") (fx+ acc k) (fx- acc 1))))\n"
+                         "    (if (fx<= n 0) m (" mod "-step-" (str (fxand (fx+ i 1) 255)) " x (fx- n 1) m))))\n\n")))
+      (build-source-loop (fx+ i 1) target (strbuf-push-str! acc fn-body)))))
+
+;; Generates deterministic structured JSON telemetry logs of target bytes.
+(def- build-json-loop ((i i64) (target i64) (acc !strbuf)) -> str
+  (if (fx>= (strbuf-len acc) target)
+    (sub (strbuf-to-str acc) 0 target)
+    (let* ((h (fxand (fx+ (fx* i 2654435761) 17) 65535))
+           (svc (at #("edge-gw" "auth-api" "billing" "search-idx" "media-cdn" "metrics" "ingest" "router") (fxand h 7)))
+           (reg (at #("us-east-1" "us-west-2" "eu-west-1" "ap-south-1") (fxand (fxshr h 3) 3)))
+           (st (at #("200" "200" "200" "201" "204" "304" "404" "503") (fxand (fxshr h 5) 7)))
+           (line (cat "{\"ts\":" (str (fx+ 1700000000 i)) ",\"svc\":\"" svc "\",\"region\":\"" reg
+                      "\",\"status\":" st ",\"lat_us\":" (str (fx+ 120 (fxand (fxshr h 8) 255)))
+                      ",\"bytes\":" (str (fx* (fx+ 1 (fxand i 63)) 64))
+                      ",\"req\":\"req-" (str (fxand (fx* i 131) 99999)) "\"}\n")))
+      (build-json-loop (fx+ i 1) target (strbuf-push-str! acc line)))))
+
+;; Generates deterministic columnar little-endian int64 records (delta-friendly + jitter).
+(def- build-int64-loop ((i i64) (n i64) (prev i64) (acc !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str acc)
+    (let* ((step (fx- (fxand (fx* (fx+ i 7) 1103515245) 511) 200))
+           (val (if (fx= (fxand i 63) 0) (fx* i 1000) (fx+ prev step))))
+      (build-int64-loop (fx+ i 1) n val (strbuf-push-u64! acc val)))))
+
+;; Generates high-entropy biased ASCII (24-symbol skewed alphabet a..x) to stress Huffman coding.
+(def- build-huff-loop ((i i64) (n i64) (state i64) (acc !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str acc)
+    (let* ((s1 (fxand (fx+ (fx* state 1103515245) 12345) 2147483647))
+           (r (fxand (fxshr s1 16) 255))
+           (ch (cond ((fx< r 70) 101) ((fx< r 120) 116) ((fx< r 155) 97) ((fx< r 182) 111)
+                     ((fx< r 204) 105) ((fx< r 222) 110) ((fx< r 236) 115)
+                     (t (fx+ 97 (fxmod (fxshr s1 8) 24))))))
+      (build-huff-loop (fx+ i 1) n s1 (strbuf-push-byte! acc ch)))))
+
+;; Generates match-heavy repetitive telemetry records with varying IDs to stress LZ77 match finding.
+(def- build-match-loop ((i i64) (target i64) (acc !strbuf)) -> str
+  (if (fx>= (strbuf-len acc) target)
+    (sub (strbuf-to-str acc) 0 target)
+    (let ((rec (cat "RECORD_HDR|cluster=prod-east-04|service=storage-shard-019|schema=v12|flags=0x0000001f|seq="
+                    (str i) "|payload=0000000000000000aaaaaaaaaaaaaaaa1111111111111111bbbbbbbbbbbbbbbb|\n")))
+      (build-match-loop (fx+ i 1) target (strbuf-push-str! acc rec)))))
+
+;; Advances a deterministic LCG state one step.
+(def- prng-step ((st i64)) -> i64
+  (fxand (fx+ (fx* st 1103515245) 12345) 2147483647))
+
+;; Appends 16 bytes of deterministic pseudo-random binary payload into acc !strbuf.
+(def- push-prng-16! ((st i64) (acc !strbuf)) -> !strbuf
+  (let* ((s1 (prng-step st))
+         (s2 (prng-step s1))
+         (s3 (prng-step s2))
+         (s4 (prng-step s3))
+         ((a1 !strbuf) (strbuf-push-u32! (strbuf-push-u32! acc (fxor (fxshl (fxand s1 65535) 16) (fxand s2 65535)))
+                                         (fxor (fxshl (fxand s3 65535) 16) (fxand s4 65535))))
+         (s5 (prng-step s4))
+         (s6 (prng-step s5)))
+    (strbuf-push-u32! (strbuf-push-u32! a1 (fxor (fxshl (fxand s5 65535) 16) (fxand s6 65535)))
+                      (fxor (fxshl (fxand (fxshr s1 8) 65535) 16) (fxand (fxshr s5 8) 65535)))))
+
+;; Generates deterministic mixed binary corpus (ELF/object-like headers, reloc tables, opcodes, and high-entropy data).
+(def- build-binary-loop ((i i64) (target i64) (st i64) (acc !strbuf)) -> str
+  (if (fx>= (strbuf-len acc) target)
+    (sub (strbuf-to-str acc) 0 target)
+    (let ((kind (fxand i 3)))
+      (cond
+        ((fx= kind 0)
+         (let* (((a1 !strbuf) (strbuf-push-u32! (strbuf-push-u32! acc 1179403647) 1094861636))
+                ((a2 !strbuf) (strbuf-push-u64! (strbuf-push-u64! a1 (fx* i 4096)) (fxor 268435456 (fxand (fx* i 64) 65535))))
+                ((a3 !strbuf) (strbuf-push-u32! (strbuf-push-u32! a2 1216957792) 1232348160))
+                ((a4 !strbuf) (strbuf-push-u32! (strbuf-push-u32! a3 0) 402653184)))
+           (build-binary-loop (fx+ i 1) target st a4)))
+        ((fx= kind 1)
+         (let* (((a1 !strbuf) (strbuf-push-u32! (strbuf-push-u32! acc (fxor 1207959552 (fxand i 255))) 3892314184))
+                ((a2 !strbuf) (strbuf-push-u32! (strbuf-push-u32! a1 (fx+ 1048576 (fx* (fxand i 127) 16))) 3271557257))
+                ((a3 !strbuf) (strbuf-push-u64! (strbuf-push-u64! a2 (fx* (fxand i 31) 512)) 0)))
+           (build-binary-loop (fx+ i 1) target st a3)))
+        ((fx= kind 2)
+         (let* ((st1 (prng-step (prng-step (prng-step st))))
+                ((a1 !strbuf) (push-prng-16! st acc))
+                ((a2 !strbuf) (push-prng-16! st1 a1)))
+           (build-binary-loop (fx+ i 1) target (prng-step st1) a2)))
+        (t
+         (let* (((a1 !strbuf) (strbuf-push-u64! acc (fx+ 4294967296 (fx* i 8))))
+                ((a2 !strbuf) (strbuf-push-u32! (strbuf-push-u32! a1 (fxor 2309737967 (fxand i 15))) 305419896))
+                ((a3 !strbuf) (push-prng-16! st a2)))
+           (build-binary-loop (fx+ i 1) target (prng-step st) a3)))))))
+
+;; Generates raw bytes for a named corpus at exact byte size n.
+(def- generate-corpus-bytes ((name str) (n i64)) -> str
+  (cond
+    ((equal name "source") (build-source-loop 0 n (strbuf-new n)))
+    ((equal name "json") (build-json-loop 0 n (strbuf-new n)))
+    ((equal name "int64_col") (build-int64-loop 0 (fxshr n 3) 1000000 (strbuf-new n)))
+    ((equal name "huff_heavy") (build-huff-loop 0 n 123456789 (strbuf-new n)))
+    ((equal name "match_heavy") (build-match-loop 0 n (strbuf-new n)))
+    ((equal name "binary") (build-binary-loop 0 n 987654321 (strbuf-new n)))
+    (t (error (cat "unknown corpus: " name)))))
+
+;; Writes one raw corpus file in workdir and computes its golden SHA-256 digest.
+(def- build-corpus ((dir str) (name str) (size-tag str) (nbytes i64)) -> Corpus (!fs !try)
+  (let* ((raw (generate-corpus-bytes name nbytes))
+         (path (cat dir "/" name "_" size-tag ".raw")))
+    (if (not (sh/write-atomic path raw 420))
+      (error (cat "failed to write raw corpus " path))
+      (make-corpus name size-tag path (len raw) (crypto/sha256-hex raw)))))
+
+;; Builds Corpus descriptors for each requested corpus name at a given size tag and byte count.
+(def- make-corpora-for-size ((dir str) (names (list str)) (tag str) (nbytes i64) (acc (list Corpus)))
+  -> (list Corpus) (!fs !try)
+  (if (null names)
+    (reverse acc)
+    (make-corpora-for-size dir (cdr names) tag nbytes
+                           (cons (build-corpus dir (car names) tag nbytes) acc))))
+
+;; Builds all requested corpora according to size-mode ("1m", "4m", or "both").
+(def- prepare-corpora ((dir str) (names (list str)) (size-mode str)) -> (list Corpus) (!fs !try)
+  (cond
+    ((equal size-mode "1m") (make-corpora-for-size dir names "1m" 1048576 nil))
+    ((equal size-mode "4m") (make-corpora-for-size dir names "4m" 4194304 nil))
+    ((equal size-mode "both")
+     (append (make-corpora-for-size dir names "1m" 1048576 nil)
+             (make-corpora-for-size dir names "4m" 4194304 nil)))
+    (t (error (cat "unknown --size mode (expected 1m, 4m, or both): " size-mode)))))
+
+;; Discovers the system libzstd shared library path or falls back to "-lzstd".
+(def- find-libzstd () -> str !fs-ro
+  (cond
+    ((sh/file-p "/usr/lib64/libzstd.so.1") "/usr/lib64/libzstd.so.1")
+    ((sh/file-p "/usr/lib/x86_64-linux-gnu/libzstd.so.1") "/usr/lib/x86_64-linux-gnu/libzstd.so.1")
+    ((sh/file-p "/usr/lib/aarch64-linux-gnu/libzstd.so.1") "/usr/lib/aarch64-linux-gnu/libzstd.so.1")
+    ((sh/file-p "/usr/local/lib/libzstd.so.1") "/usr/local/lib/libzstd.so.1")
+    (t "-lzstd")))
+
+;; Finds the first /proc/cpuinfo or /proc/self/status field line matching key.
+(def- proc-field ((lines (list str)) (key str)) -> str
+  (cond
+    ((null lines) "unknown")
+    ((s/starts-with (car lines) key) (s/trim (cadr (s/split-char (car lines) 58))))
+    (t (proc-field (cdr lines) key))))
+
+;; Parses the last CPU ID from a Linux cpulist string (e.g. "0-86,88-174").
+(def- last-allowed-cpu ((cpulist str)) -> str
+  (let* ((parts (s/split-char (s/trim cpulist) 44))
+         (tail (if (null parts) "" (car (reverse parts))))
+         (rng (s/split-char (s/trim tail) 45))
+         (pick (if (null rng) "" (s/trim (car (reverse rng)))))
+         (v (s/parse-uint pick)))
+    (if (and (numberp v) (fx>= v 0)) (str v) "0")))
+
+;; Selects an allowed CPU ID from /proc/self/status Cpus_allowed_list.
+(def- default-cpu () -> str (!fs-ro !try)
+  (let ((mask (proc-field (s/split-lines (sh/read-file-or "/proc/self/status" "")) "Cpus_allowed_list")))
+    (if (equal mask "unknown") "0" (last-allowed-cpu mask))))
+
+;; Finds the resolved libzstd shared object path from ldd output lines.
+(def- find-ldd-zstd ((lines (list str))) -> str
+  (cond
+    ((null lines) "")
+    ((s/contains (car lines) "libzstd")
+     (let* ((ln (car lines))
+            (arrow (string-find ln "=> " 0)))
+       (if (fx< arrow 0)
+         (s/trim ln)
+         (let* ((rest (s/trim (sub ln (fx+ arrow 3) (len ln))))
+                (sp (string-find rest " " 0)))
+           (if (fx< sp 0) rest (sub rest 0 sp))))))
+    (t (find-ldd-zstd (cdr lines)))))
+
+;; Resolves the actual linked libzstd shared object path via ldd for honest provenance reporting.
+(def- resolve-libzstd-path ((c-bin str) (fallback str)) -> (pair bool str) (!fs-ro !exec)
+  (let ((ldd (sh/which "ldd")))
+    (if (not (stringp ldd))
+      (cons nil fallback)
+      (let* ((r (sh/exec-cmd (list ldd c-bin) ""))
+             (lines (if (fx= (at r 0) 0) (s/split-lines (at r 1)) nil))
+             (hit (find-ldd-zstd lines)))
+        (if (and (fx> (len hit) 0) (s/starts-with hit "/") (sh/file-p hit))
+          (cons t hit)
+          (cons nil fallback))))))
+
+;; Runs one worker process and validates everything the arm promised.
+;; That covers the golden SHA-256, the raw size, the frame's actual checksum bit, the
+;; compressed digest, the context mode, and one sample per timed iteration. It also
+;; covers the digest of the buffer the timed loop itself left behind, because parity
+;; proved only on an untimed call wouldn't say anything about the bytes that were timed.
+(def- run-worker ((env RunEnv) (arm Arm) (c Corpus) (label str)) -> ArmRes !exec
+  (let* ((cmd (if (runenv-pinned env) (append (list (runenv-pin env) "-c" (runenv-cpu env)) (arm-argv arm)) (arm-argv arm)))
+         (res (sh/exec-cmd cmd ""))
+         (line (result-line (at res 1)))
+         (sha (field-of line "sha256"))
+         (med (s/parse-uint (field-of line "median_ns")))
+         (raw (s/parse-uint (field-of line "raw_bytes")))
+         (comp (s/parse-uint (field-of line "comp_bytes")))
+         (achk (s/parse-uint (field-of line "actual_check")))
+         (csha (field-of line "comp_sha256"))
+         (tsha (field-of line "timed_sha256"))
+         (ctx (field-of line "context"))
+         (samples (samples-of line)))
+    (if (and (fx= (at res 0) 0) (equal sha (corpus-sha256 c))
+             (numberp med) (fx> med 0)
+             (numberp raw) (fx= raw (corpus-raw-bytes c))
+             (numberp comp) (fx> comp 0)
+             (numberp achk) (fx= achk (arm-want-check arm))
+             (fx= (len csha) 64) (equal tsha (if (arm-timed-frame arm) csha sha))
+             (fx> (len ctx) 0)
+             (fx= (len samples) (arm-iters arm)))
+      (make-armres med samples comp achk csha ctx)
+      (error (cat label " failed or broke its frame contract: exit=" (str (at res 0))
+                  " got_sha=" sha " want_sha=" (corpus-sha256 c)
+                  " got_raw=" (field-of line "raw_bytes") " want_raw=" (str (corpus-raw-bytes c))
+                  " actual_check=" (field-of line "actual_check") " want_check=" (str (arm-want-check arm))
+                  " timed_sha256=" tsha
+                  " want_timed_sha256=" (if (arm-timed-frame arm) csha sha)
+                  " samples=" (str (len samples)) " want_samples=" (str (arm-iters arm))
+                  " out=" (at res 1) " err=" (at res 2))))))
+
+;; Converts raw byte count and nanoseconds to SI MB/s (10^6 B/s).
+(def- to-mbs ((raw-bytes i64) (ns i64)) -> f64
+  (if (fx> ns 0) (f64/ (f64* (f64 raw-bytes) 1000.0) (f64 ns)) 0.0))
+
+;; Builds Alien worker argv for one operation.
+(def- alien-argv-bin ((bin str) (op str) (in-path str) (level i64) (check i64)
+                      (iters i64) (warmup i64) (out-zst str)) -> (list str)
+  (list bin "--call" "main" "--args"
+        (format-sexp (list op in-path level check iters warmup out-zst))))
+
+;; Builds Alien worker argv from the run environment.
+(def- alien-argv ((env RunEnv) (op str) (in-path str) (level i64) (check i64)
+                  (iters i64) (warmup i64) (out-zst str)) -> (list str)
+  (alien-argv-bin (runenv-alien-bin env) op in-path level check iters warmup out-zst))
+
+;; Builds C libzstd worker argv for compress (checksum off or on).
+(def- c-comp-argv ((env RunEnv) (in-path str) (level i64) (check bool)
+                   (iters i64) (warmup i64) (out-zst str)) -> (list str)
+  (let* ((base (list (runenv-c-bin env) "compress" in-path (str level) (str iters) (str warmup)))
+         (b1 (if check (append base (list "--check")) base)))
+    (if (equal out-zst "-") b1 (append b1 (list "--out-zst" out-zst)))))
+
+;; Builds C libzstd worker argv for decompress, with the exact raw size as a hard cap.
+(def- c-dec-argv ((env RunEnv) (in-path str) (iters i64) (warmup i64) (cap i64)) -> (list str)
+  (list (runenv-c-bin env) "decompress" in-path (str iters) (str warmup) (str cap)))
+
+;; Names the three frame files one corpus and level pair exchanges.
+(def- frame-path ((env RunEnv) (tag str) (who str)) -> str
+  (cat (runenv-dir env) "/" tag "_" who ".zst"))
+
+;; Lists the compression arms. An unsupported level simply has no Alien arm.
+;; A clamped row asks Alien for the ceiling by number, so the run never depends on the
+;; library clamping a request the driver should not have made in the first place.
+(def- comp-arms ((env RunEnv) (c Corpus) (tag str) (level i64) (effective i64) (status str)
+                 (iters i64) (warmup i64) (dump bool)) -> (list Arm)
+  (let* ((raw-p (corpus-raw-path c))
+         (acheck (caps-alien-check (runenv-caps env)))
+         (libs (list (make-arm "libzstd_nocheck_comp"
+                               (c-comp-argv env raw-p level nil iters warmup (if dump (frame-path env tag "libzstd_nocheck") "-")) 0 iters t)
+                     (make-arm "libzstd_check_comp"
+                               (c-comp-argv env raw-p level t iters warmup (if dump (frame-path env tag "libzstd_check") "-")) 1 iters t))))
+    (if (equal status "unsupported")
+      libs
+      (cons (make-arm "alien_comp"
+                      (alien-argv env "compress" raw-p effective acheck iters warmup (if dump (frame-path env tag "alien") "-"))
+                      acheck iters t)
+            libs))))
+
+;; Lists the decompression arms over the frames setup wrote.
+;; Alien and libzstd decode the identical libzstd frames, so those comparisons stay fair
+;; at every level. Decoding the Alien frame needs an Alien frame, so unsupported rows drop it.
+(def- dec-arms ((env RunEnv) (c Corpus) (tag str) (status str) (opts BenchOpts)) -> (list Arm)
+  (let* ((di (benchopts-dec-iters opts))
+         (dw (benchopts-dec-warmup opts))
+         (cap (corpus-raw-bytes c))
+         (c0 (frame-path env tag "libzstd_nocheck"))
+         (c1 (frame-path env tag "libzstd_check"))
+         (shared (list (make-arm "alien_dec_libzstd_nocheck" (alien-argv env "decompress" c0 1 0 di dw "-") 0 di nil)
+                       (make-arm "libzstd_dec_libzstd_nocheck" (c-dec-argv env c0 di dw cap) 0 di nil)
+                       (make-arm "alien_dec_libzstd_check" (alien-argv env "decompress" c1 1 1 di dw "-") 1 di nil)
+                       (make-arm "libzstd_dec_libzstd_check" (c-dec-argv env c1 di dw cap) 1 di nil))))
+    (if (equal status "unsupported")
+      shared
+      (cons (make-arm "libzstd_dec_alien"
+                      (c-dec-argv env (frame-path env tag "alien") di dw cap)
+                      (caps-alien-check (runenv-caps env)) di nil)
+            shared))))
+
+;; Runs arms once each, in order, and records the frame each one must keep producing.
+(def- run-setup-arms ((env RunEnv) (arms (list Arm)) (c Corpus) (tag str) (refs (map str ArmRes)))
+  -> (map str ArmRes) !exec
+  (if (null arms)
+    refs
+    (let ((arm (car arms)))
+      (run-setup-arms env (cdr arms) c tag
+                      (put refs (arm-name arm) (run-worker env arm c (cat "setup:" (arm-name arm) ":" tag)))))))
+
+;; Points each decompression arm at the frame setup wrote for it.
+;; Later rounds then prove they decoded that exact frame, not merely a plausible one.
+(def- seed-dec-refs ((refs (map str ArmRes)) (status str)) -> (map str ArmRes)
+  (let* ((r1 (put (put refs "alien_dec_libzstd_nocheck" (get refs "libzstd_nocheck_comp"))
+                  "libzstd_dec_libzstd_nocheck" (get refs "libzstd_nocheck_comp")))
+         (r2 (put (put r1 "alien_dec_libzstd_check" (get refs "libzstd_check_comp"))
+                  "libzstd_dec_libzstd_check" (get refs "libzstd_check_comp"))))
+    (if (equal status "unsupported") r2 (put r2 "libzstd_dec_alien" (get refs "alien_comp")))))
+
+;; Records one timed result, refusing any drift from the frame setup established.
+(def- record-arm ((st ArmState) (arm Arm) (res ArmRes) (tag str)) -> ArmState
+  (let* ((name (arm-name arm))
+         (ref (get-or (armstate-refs st) name res)))
+    (if (not (same-frame-p ref res))
+      (error (cat "nondeterministic frame on " tag " arm " name
+                  ": comp_bytes " (str (armres-comp-bytes ref)) " -> " (str (armres-comp-bytes res))
+                  ", comp_sha256 " (armres-comp-sha ref) " -> " (armres-comp-sha res)
+                  ", actual_check " (str (armres-actual-check ref)) " -> " (str (armres-actual-check res))))
+      (make-armstate (put (armstate-refs st) name res)
+                     (put (armstate-round-medians st) name
+                          (cons (armres-median-ns res) (get-or (armstate-round-medians st) name nil)))
+                     (put (armstate-samples st) name
+                          (append (reverse (armres-samples res)) (get-or (armstate-samples st) name nil)))))))
+
+;; Runs one round's arms in the balanced order the caller chose for it.
+(def- run-order ((env RunEnv) (arms (vec Arm)) (order (list i64)) (c Corpus) (tag str) (st ArmState))
+  -> ArmState !exec
+  (if (null order)
+    st
+    (let ((arm (at arms (car order))))
+      (run-order env arms (cdr order) c tag
+                 (record-arm st arm (run-worker env arm c (cat (arm-name arm) ":" tag)) tag)))))
+
+;; Finds the highest effective level any requested row will actually run, or 0.
+;; Unsupported rows contribute nothing, and a clamped row contributes the ceiling, so
+;; the probes below never compress a level nobody asked about.
+(def- highest-effective ((levels (list i64)) (mx i64) (allow-clamped bool) (acc i64)) -> i64
+  (if (null levels)
+    acc
+    (let* ((status (level-status (car levels) mx allow-clamped))
+           (here (cond ((equal status "supported") (car levels))
+                       ((equal status "clamped") mx)
+                       (t 0))))
+      (highest-effective (cdr levels) mx allow-clamped (if (fx> here acc) here acc)))))
+
+;; Probes Alien levels `level..top` on one corpus in ascending order, discarding times.
+;; One iteration each is enough, because these runs only establish which frame each
+;; level makes. Probing every level up to the highest one a row needs means a caller
+;; can't earn a level 6 ratio for level 1 work just by leaving level 1 out of the sweep.
+(def- probe-levels ((env RunEnv) (c Corpus) (level i64) (top i64) (acc (list LevelFrame)))
+  -> (list LevelFrame) !exec
+  (if (fx> level top)
+    (reverse acc)
+    (let* ((acheck (caps-alien-check (runenv-caps env)))
+           (arm (make-arm "alien_level_probe"
+                          (alien-argv env "compress" (corpus-raw-path c) level acheck 1 0 "-")
+                          acheck 1 t))
+           (res (run-worker env arm c (cat "level-probe:" (corpus-name c) "_"
+                                          (corpus-size-tag c) "_l" (str level)))))
+      (probe-levels env c (fx+ level 1) top (cons (level-frame-of level res) acc)))))
+
+;; Checks a row's Alien frame against the probe for its own effective level.
+;; The rounds already have to match setup, so this closes the remaining gap between
+;; processes that ran minutes apart on the same corpus.
+(def- probe-agrees-p ((probes (list LevelFrame)) (effective i64) (res ArmRes)) -> bool
+  (cond ((null probes) nil)
+        ((fx= (levelframe-level (car probes)) effective) (level-frame-match-p (car probes) res))
+        (t (probe-agrees-p (cdr probes) effective res))))
+
+;; Runs every round. Compression and decompression share each round on purpose.
+;; A Williams order rotates the whole arm set, so decompression gets the same protection
+;; from drift and warmup order that compression always had. Whether the rounds complete
+;; whole cycles is a separate question, and the row answers it in `carryover_balanced`.
+(def- run-rounds ((env RunEnv) (arms (list Arm)) (c Corpus) (tag str)
+                  (round i64) (total i64) (st ArmState)) -> ArmState !exec
+  (if (fx>= round total)
+    st
+    (run-rounds env arms c tag (fx+ round 1) total
+                (run-order env (apply vec arms) (bench/balanced-order (len arms) round) c tag st))))
+
+;; Returns every timed sample for one arm, back in measurement order.
+(def- arm-samples ((st ArmState) (name str)) -> (list i64)
+  (reverse (get-or (armstate-samples st) name nil)))
+
+;; Returns one median per round for one arm, in round order.
+(def- arm-medians ((st ArmState) (name str)) -> (list i64)
+  (reverse (get-or (armstate-round-medians st) name nil)))
+
+;; Returns the headline median: the median of the round medians, or 0 if the arm never ran.
+(def- arm-median ((st ArmState) (name str)) -> i64
+  (let ((ms (arm-medians st name))) (if (null ms) 0 (bench/median-i64 ms))))
+
+;; Says whether an arm ran in this row at all.
+(def- arm-ran-p ((st ArmState) (name str)) -> bool
+  (not (null (arm-medians st name))))
+
+;; Builds the JSON record for one arm, samples included.
+(def- arm-json ((st ArmState) (name str) (raw-b i64)) -> (map str any)
+  (let ((ref (get (armstate-refs st) name))
+        (med (arm-median st name)))
+    (map "median_ns" med "mb_s" (to-mbs raw-b med)
+         "round_medians_ns" (apply vec (arm-medians st name))
+         "samples_ns" (apply vec (arm-samples st name))
+         "comp_bytes" (armres-comp-bytes ref) "comp_sha256" (armres-comp-sha ref)
+         "actual_check" (armres-actual-check ref) "context" (armres-context ref)
+         "raw_to_compressed_ratio" (f64/ (f64 raw-b) (f64 (armres-comp-bytes ref))))))
+
+;; Builds the JSON records for exactly the arms that ran.
+(def- arms-json ((st ArmState) (arms (list Arm)) (raw-b i64) (acc (map str any))) -> (map str any)
+  (if (null arms)
+    acc
+    (arms-json st (cdr arms) raw-b (put acc (arm-name (car arms)) (arm-json st (arm-name (car arms)) raw-b)))))
+
+;; Prints one arm, or nothing when the row never ran it.
+(def- print-arm ((st ArmState) (name str) (label str) (raw-b i64)) -> i64 !io
+  (if (not (arm-ran-p st name))
+    0
+    (let ((ref (get (armstate-refs st) name)))
+      (print (cat "  - " label ": " (s/fmt-f64-2 (to-mbs raw-b (arm-median st name)))
+                  " MB/s, comp=" (str (armres-comp-bytes ref)) " B ("
+                  (s/fmt-f64-2 (f64/ (f64 raw-b) (f64 (armres-comp-bytes ref)))) "x raw/compressed, check="
+                  (str (armres-actual-check ref)) ", context=" (armres-context ref) ")"))
+      0)))
+
+;; Speed of one arm against another, above 1 when the first is faster.
+(def- speed-vs ((st ArmState) (a str) (b str) (raw-b i64)) -> f64
+  (f64/ (to-mbs raw-b (arm-median st a)) (to-mbs raw-b (arm-median st b))))
+
+;; Runs one corpus and level pair, returning its JSON row and the updated earlier frames.
+;; Setup writes the frames once, and its times are discarded. Every round after that
+;; rotates the compression and decompression arms together, and each worker hashes the
+;; buffer its timed loop left behind, so the parity flags below describe timed bytes.
+;; A frame that repeats an earlier level keeps its arm times, because they're still real
+;; observations, but the row withholds every head-to-head compression ratio.
+(def- run-pair ((env RunEnv) (c Corpus) (level i64) (opts BenchOpts)
+                (probes (list LevelFrame)) (earlier (list LevelFrame)))
+  -> (pair (map str any) (list LevelFrame)) (!io !exec)
+  (let* ((caps (runenv-caps env))
+         (status (level-status level (caps-max-level caps) (benchopts-allow-clamped opts)))
+         (effective (if (fx<= level (caps-max-level caps)) level (caps-max-level caps)))
+         (iters (if (fx>= level 12) (benchopts-hi-iters opts) (benchopts-iters opts)))
+         (tag (cat (corpus-name c) "_" (corpus-size-tag c) "_l" (str level)))
+         (raw-b (corpus-raw-bytes c))
+         (refs (seed-dec-refs (run-setup-arms env (comp-arms env c tag level effective status 1 0 t) c tag (map)) status))
+         (arms (append (comp-arms env c tag level effective status iters (benchopts-warmup opts) nil)
+                       (dec-arms env c tag status opts)))
+         (st (run-rounds env arms c tag 0 (benchopts-rounds opts) (make-armstate refs (map) (map))))
+         (acheck (caps-alien-check caps))
+         (matched (if (fx= acheck 0) "libzstd_nocheck_comp" "libzstd_check_comp"))
+         (ran (arm-ran-p st "alien_comp"))
+         (vs0 (if ran (speed-vs st "alien_comp" "libzstd_nocheck_comp" raw-b) 0.0))
+         (vs1 (if ran (speed-vs st "alien_comp" "libzstd_check_comp" raw-b) 0.0))
+         (size-vs (if ran
+                    (f64/ (f64 (armres-comp-bytes (get (armstate-refs st) "alien_comp")))
+                          (f64 (armres-comp-bytes (get (armstate-refs st) matched))))
+                    0.0))
+         (same-as (if ran
+                    (let ((res (get (armstate-refs st) "alien_comp")))
+                      (if (probe-agrees-p probes effective res)
+                        (same-frame-level probes earlier effective res)
+                        (error (cat "alien frame drifted from its level probe on " tag
+                                    ": comp_sha256=" (armres-comp-sha res)))))
+                    0))
+         (balanced (carryover-balanced-p (benchopts-rounds opts) (len arms)))
+         (ok0 (comparison-ok-p status acheck 0 same-as))
+         (ok1 (comparison-ok-p status acheck 1 same-as))
+         (note (cond ((or ok0 ok1) "Alien is compared only with the checksum mode its frame used.")
+                     ((and (equal status "clamped") (fx> same-as 0))
+                      "Alien ran at its effective ceiling and that frame repeats an earlier level, so no head-to-head ratio is published.")
+                     ((equal status "clamped")
+                      "Alien ran at its effective ceiling, so no head-to-head ratio is published.")
+                     ((fx> same-as 0)
+                      "This Alien frame repeats an earlier level on this corpus, so no head-to-head ratio is published.")
+                     (t "Alien has no distinct level here yet, so no head-to-head ratio is published."))))
+    (print (cat "- " tag " (raw=" (str raw-b) " B, status=" status
+                ", alien_max_level=" (str (caps-max-level caps))
+                (if ran (cat ", alien_level=" (str effective) ", alien_check=" (str acheck)
+                             ", alien_context=" (caps-context caps)) "")
+                ", arms=" (str (len arms))
+                ", carryover_balanced=" (if balanced "true" "false")
+                ", sha256=OK)"))
+    (if (equal status "supported")
+      0
+      (print (cat "  - Alien has no distinct level " (str level) " yet (effective ceiling "
+                  (str (caps-max-level caps)) ", API ceiling " (str (caps-api-max-level caps))
+                  "), so this row carries"
+                  (if (equal status "clamped") (cat " an Alien arm at level " (str effective) " and") "")
+                  " no head-to-head Alien vs libzstd compression ratio; per-arm raw/compressed"
+                  " ratios are descriptive only")))
+    (if (fx= same-as 0)
+      0
+      (print (cat "  - duplicate Alien frame: "
+                  (if (fx< same-as effective)
+                    (cat "level " (str effective) " produced the exact same SHA-256 frame as level "
+                         (str same-as))
+                    (cat "effective level " (str effective) " already ran in an earlier row"))
+                  " on this corpus (alien_same_frame_as_level=" (str same-as)
+                  "), so this row publishes no head-to-head speed or size ratio")))
+    (print-arm st "alien_comp" "compress alien" raw-b)
+    (print-arm st "libzstd_nocheck_comp" "compress libzstd (nocheck)" raw-b)
+    (print-arm st "libzstd_check_comp" "compress libzstd (--check)" raw-b)
+    (if (or ok0 ok1)
+      (print (cat "  - matched compress comparison vs " matched ": "
+                  (s/fmt-f64-2 (if ok0 vs0 vs1)) "x speed, Alien frame " (size-phrase size-vs)))
+      0)
+    (print (cat "  - decompress nocheck frame: alien=" (s/fmt-f64-2 (to-mbs raw-b (arm-median st "alien_dec_libzstd_nocheck")))
+                " MB/s vs libzstd=" (s/fmt-f64-2 (to-mbs raw-b (arm-median st "libzstd_dec_libzstd_nocheck")))
+                " MB/s (" (s/fmt-f64-2 (speed-vs st "alien_dec_libzstd_nocheck" "libzstd_dec_libzstd_nocheck" raw-b)) "x)"))
+    (print (cat "  - decompress check frame: alien=" (s/fmt-f64-2 (to-mbs raw-b (arm-median st "alien_dec_libzstd_check")))
+                " MB/s vs libzstd=" (s/fmt-f64-2 (to-mbs raw-b (arm-median st "libzstd_dec_libzstd_check")))
+                " MB/s (" (s/fmt-f64-2 (speed-vs st "alien_dec_libzstd_check" "libzstd_dec_libzstd_check" raw-b)) "x)"
+                (if (arm-ran-p st "libzstd_dec_alien")
+                  (cat "; libzstd(alien_frame)=" (s/fmt-f64-2 (to-mbs raw-b (arm-median st "libzstd_dec_alien"))) " MB/s") "")))
+    (cons (map "workload" tag "corpus" (corpus-name c) "size_tag" (corpus-size-tag c)
+         "level" level "status" status "alien_max_level" (caps-max-level caps)
+         "alien_api_max_level" (caps-api-max-level caps)
+         "alien_effective_level" (opt-val ran effective)
+         "alien_same_frame_as_level" (opt-val (fx> same-as 0) same-as)
+         "alien_check" (opt-val ran acheck)
+         "alien_context" (opt-val ran (caps-context caps))
+         "libzstd_context" "reusable-cctx"
+         "raw_bytes" raw-b "sha256" (corpus-sha256 c)
+         "rounds" (benchopts-rounds opts) "arm_count" (len arms)
+         "carryover_balanced" (json/json-bool balanced)
+         "comp_iters" iters "comp_warmup" (benchopts-warmup opts)
+         "dec_iters" (benchopts-dec-iters opts) "dec_warmup" (benchopts-dec-warmup opts)
+         "parity_alien_to_libzstd" (opt-val (arm-ran-p st "libzstd_dec_alien") (json/json-true))
+         "parity_libzstd_nocheck_to_alien" (json/json-true)
+         "parity_libzstd_check_to_alien" (json/json-true)
+         "compression_comparison"
+         (map "matched_libzstd_arm" (opt-val (or ok0 ok1) matched)
+              "alien_vs_matched_speed" (opt-val (or ok0 ok1) (if ok0 vs0 vs1))
+              "alien_vs_matched_size_ratio" (opt-val (or ok0 ok1) size-vs)
+              "alien_vs_libzstd_nocheck_speed" (opt-val ok0 vs0)
+              "alien_vs_libzstd_check_speed" (opt-val ok1 vs1)
+              "note" note)
+         "decompression_comparison"
+         (map "alien_vs_libzstd_nocheck_frame_speed" (speed-vs st "alien_dec_libzstd_nocheck" "libzstd_dec_libzstd_nocheck" raw-b)
+              "alien_vs_libzstd_check_frame_speed" (speed-vs st "alien_dec_libzstd_check" "libzstd_dec_libzstd_check" raw-b)
+              "note" "Both decoders read the identical libzstd frame, so these ratios hold at every level.")
+         "arms" (arms-json st arms raw-b (map)))
+          (if ran
+            (cons (level-frame-of effective (get (armstate-refs st) "alien_comp")) earlier)
+            earlier))))
+
+;; Runs all levels for one corpus, appending result maps to acc.
+;; Earlier frames stay with this corpus and size, because a digest from another corpus
+;; says nothing about whether a level did distinct work here.
+(def- run-levels-for-corpus ((env RunEnv) (c Corpus) (levels (list i64)) (opts BenchOpts)
+                             (probes (list LevelFrame)) (earlier (list LevelFrame)) (acc (list any)))
+  -> (list any) (!io !exec)
+  (if (null levels)
+    acc
+    (let ((row (run-pair env c (car levels) opts probes earlier)))
+      (run-levels-for-corpus env c (cdr levels) opts probes (cdr row) (cons (car row) acc)))))
+
+;; Probes the Alien levels one corpus needs, then runs its requested rows.
+(def- run-corpus ((env RunEnv) (c Corpus) (opts BenchOpts) (acc (list any))) -> (list any) (!io !exec)
+  (let* ((caps (runenv-caps env))
+         (top (highest-effective (benchopts-levels opts) (caps-max-level caps)
+                                 (benchopts-allow-clamped opts) 0))
+         (probes (if (fx> top 0) (probe-levels env c 1 top nil) nil)))
+    (run-levels-for-corpus env c (benchopts-levels opts) opts probes nil acc)))
+
+;; Runs all corpora x levels and returns the ordered list of result maps.
+(def- run-all-pairs ((env RunEnv) (cs (list Corpus)) (opts BenchOpts) (acc (list any))) -> (list any) (!io !exec)
+  (if (null cs)
+    (reverse acc)
+    (run-all-pairs env (cdr cs) opts (run-corpus env (car cs) opts acc))))
+
+;; Resolves CPU pinning: strict verified pinning by default, unpinned only by request.
+;; Strict mode takes one CPU id and then proves the kernel agreed, because a range that
+;; taskset accepts would otherwise pass a mask check while pinning nothing.
+(def- resolve-pinning ((opts BenchOpts)) -> (values str str bool) (!io !fs-ro !exec)
+  (if (benchopts-allow-unpinned opts)
+    (values "" "unpinned" nil)
+    (let* ((parsed (parse-single-cpu (benchopts-cpu opts)))
+           (pin (sh/which "taskset")))
+      (cond
+        ((fx< parsed 0)
+         (error (cat "strict CPU pinning takes exactly one nonnegative CPU id, not " (benchopts-cpu opts)
+                     " (ranges and lists do not pin; pass --allow-unpinned to opt out instead)")))
+        ((not (stringp pin))
+         (error "strict CPU pinning requires taskset (pass --allow-unpinned to opt into unpinned container tracking)"))
+        (t
+         (let* ((cpu (str parsed))
+                (probe (sh/exec-cmd (list pin "-c" cpu "cat" "/proc/self/status") ""))
+                (mask (if (fx= (at probe 0) 0)
+                        (proc-field (s/split-lines (at probe 1)) "Cpus_allowed_list")
+                        "")))
+           (if (and (fx= (at probe 0) 0) (equal mask cpu))
+             (values pin cpu t)
+             (error (cat "strict CPU pinning failed: taskset -c " cpu
+                         " observed Cpus_allowed_list=" mask
+                         " (pass --allow-unpinned for unpinned container tracking)")))))))))
+
+;; Returns trimmed stdout when a provenance command succeeds, and "" when it does not.
+(def- exec-or-empty ((argv (list str))) -> str !exec
+  (let ((r (sh/exec-cmd argv ""))) (if (fx= (at r 0) 0) (s/trim (at r 1)) "")))
+
+;; Counts non-empty lines, so a dirty tree reports how much of it is dirty.
+(def- count-lines ((lines (list str)) (n i64)) -> i64
+  (if (null lines) n (count-lines (cdr lines) (if (fx> (len (s/trim (car lines))) 0) (fx+ n 1) n))))
+
+;; Reads the source revision and dirty state without requiring a git checkout.
+;; A tree that is not a checkout reports "unknown" and a null dirty flag, which tells a
+;; reader more than a confident-looking empty string would. Both compiler binaries get
+;; hashed, because `build/alien` is only the front end and it delegates code generation
+;; to `build/alien-compiler`. Hashing the front end alone wouldn't identify the compiler
+;; that actually built the worker.
+(def- capture-provenance ((repo str) (alien str) (cc str)) -> Prov (!fs-ro !exec !try)
+  (let* ((git0 (sh/which "git"))
+         (git (if (stringp git0) git0 ""))
+         (rev (if (fx> (len git) 0) (exec-or-empty (list git "-C" repo "rev-parse" "HEAD")) ""))
+         (status (if (fx= (len rev) 40)
+                   (sh/exec-cmd (list git "-C" repo "status" "--porcelain") "")
+                   (vec 1 "" "")))
+         (known (and (fx= (len rev) 40) (fx= (at status 0) 0)))
+         (dirty-files (if known (count-lines (s/split-lines (at status 1)) 0) 0))
+         (compiler (sh/read-file-or alien ""))
+         (backend (sh/read-file-or (cat repo "/build/alien-compiler") ""))
+         (cc-lines (s/split-lines (exec-or-empty (list cc "--version"))))
+         (cc-version (if (null cc-lines) "" (s/trim (car cc-lines)))))
+    (make-prov (if known rev "unknown")
+               (cond ((not known) -1) ((fx> dirty-files 0) 1) (t 0))
+               dirty-files
+               (if (fx> (len compiler) 0) (crypto/sha256-hex compiler) "unknown")
+               (if (fx> (len backend) 0) (crypto/sha256-hex backend) "unknown")
+               (if (fx> (len cc-version) 0) cc-version "unknown"))))
+
+;; Asks the Alien worker what its encoder supports, before anything gets timed.
+(def- query-caps ((alien-bin str)) -> Caps !exec
+  (let* ((line (result-line (checked (alien-argv-bin alien-bin "caps" "-" 1 1 1 0 "-"))))
+         (mx (s/parse-uint (field-of line "max_level")))
+         (amx (s/parse-uint (field-of line "api_max_level")))
+         (c0 (s/parse-uint (field-of line "check0_actual")))
+         (c1 (s/parse-uint (field-of line "check1_actual")))
+         (ctx (field-of line "context"))
+         (api (field-of line "compress_api")))
+    (if (and (numberp mx) (fx>= mx 1) (fx<= mx 19)
+             (numberp amx) (fx>= amx mx) (fx<= amx 22)
+             (numberp c0) (numberp c1) (fx>= (alien-check-of c0 c1) 0)
+             (fx> (len ctx) 0) (fx> (len api) 0))
+      (make-caps mx amx c0 c1 (alien-check-of c0 c1) ctx api)
+      (error (cat "alien worker reported unusable capabilities: " line)))))
+
+;; Compiles the Alien worker at -O2 with strict types, and returns its path.
+(def- build-alien-worker ((repo str) (alien str) (dir str)) -> str !exec
+  (let ((bin (cat dir "/bench_compress_alien")))
+    (checked (list alien "-O2" "--strict-types" "--caps" "io,fs-ro,fs"
+                   "--lib-dir" (cat repo "/lib")
+                   "--file" (cat repo "/bench/zstd/bench_compress.aln") "--bin" bin))
+    bin))
+
+;; Says whether any row produced an Alien frame, which bidirectional parity requires.
+(def- any-supported ((levels (list i64)) (mx i64)) -> bool
+  (and (not (null levels)) (or (fx<= (car levels) mx) (any-supported (cdr levels) mx))))
+
+;; Writes the results document, provenance and capabilities included.
+;; Everything a reader needs to doubt a number is in here: the source revision and its
+;; dirty state, both compiler binary digests, the C compiler, and what the encoder supports.
+(def- results-doc ((opts BenchOpts) (prov Prov) (caps Caps) (pinned bool) (cpu str)
+                   (zver str) (lib str) (lb str) (la str) (rows (list any))) -> (map str any) (!fs-ro !try)
+  (map "schema" 3 "suite" "zstd_compress" "status" "active-wip"
+       "timing_method" (if pinned
+                         "in-process monotonic ns; compression and decompression arms share each round in Williams rotation, pinned via taskset to one CPU; a row is carryover_balanced only when rounds is a positive multiple of its arm_count"
+                         "in-process monotonic ns; compression and decompression arms share each round in Williams rotation, opt-in --allow-unpinned; a row is carryover_balanced only when rounds is a positive multiple of its arm_count")
+       "estimator" "median of round medians; every timed sample is retained under each arm"
+       "level_policy" "alien_max_level is the effective ceiling and alien_api_max_level is what the library accepts; levels above the effective ceiling are unsupported, or clamped to it with --allow-clamped, and a frame that repeats an earlier level on its corpus records alien_same_frame_as_level; none of those rows publishes a head-to-head compression ratio"
+       "parity_policy" "every worker hashes the destination buffer its timed loop left behind, after the last sample, and the driver checks that timed_sha256 against the frame or raw digest for the arm"
+       "checksum_policy" "Alien is compared only with the libzstd arm whose checksum mode its frame used"
+       "alien_git_rev" (prov-git-rev prov)
+       "alien_git_dirty" (opt-val (fx>= (prov-dirty prov) 0) (json/json-bool (fx= (prov-dirty prov) 1)))
+       "alien_git_dirty_files" (opt-val (fx>= (prov-dirty prov) 0) (prov-dirty-files prov))
+       "alien_compiler" "build/alien" "alien_compiler_sha256" (prov-compiler-sha256 prov)
+       "alien_compiler_backend" "build/alien-compiler"
+       "alien_compiler_backend_sha256" (prov-backend-sha256 prov)
+       "c_compiler_version" (prov-c-compiler prov)
+       "alien_max_level" (caps-max-level caps) "alien_api_max_level" (caps-api-max-level caps)
+       "alien_check0_actual" (caps-check0-actual caps) "alien_check1_actual" (caps-check1-actual caps)
+       "alien_check" (caps-alien-check caps)
+       "alien_compress_context" (caps-context caps) "alien_compress_api" (caps-compress-api caps)
+       "alien_decompress_context" "reusable-zctx-wksp"
+       "libzstd_compress_context" "reusable-cctx" "libzstd_decompress_context" "reusable-dctx"
+       "allow_clamped" (json/json-bool (benchopts-allow-clamped opts))
+       "pinned" (json/json-bool pinned) "cpu_pin" cpu
+       "cpu" (proc-field (s/split-lines (sh/read-file-or "/proc/cpuinfo" "")) "model name")
+       "size_mode" (benchopts-size-mode opts)
+       "levels" (apply vec (benchopts-levels opts))
+       "corpora" (apply vec (benchopts-corpora opts))
+       "rounds" (benchopts-rounds opts) "comp_iters" (benchopts-iters opts)
+       "comp_hi_iters" (benchopts-hi-iters opts) "comp_warmup" (benchopts-warmup opts)
+       "dec_iters" (benchopts-dec-iters opts) "dec_warmup" (benchopts-dec-warmup opts)
+       "libzstd_version" zver "libzstd_library" lib
+       "alien_flags" "-O2 --strict-types" "wrapper_c_flags" "-O3 -march=native"
+       "load_before" lb "load_after" la
+       "pairs_verified" (len rows)
+       "bidirectional_sha256_parity"
+       (opt-val (or (benchopts-allow-clamped opts) (any-supported (benchopts-levels opts) (caps-max-level caps)))
+                (json/json-true))
+       "workloads" (apply vec rows)))
+
+;; Runs the suite inside a temp dir, after capabilities and provenance are known.
+(def- run-suite-in ((repo str) (alien str) (cc str) (opts BenchOpts) (prov Prov)
+                    (pin str) (cpu str) (pinned bool) (dir str)) -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((alien-bin (build-alien-worker repo alien dir))
+         (caps (query-caps alien-bin))
+         (c-bin (cat dir "/bench_compress_c"))
+         (libzstd (find-libzstd))
+         (_ (checked (list cc "-O3" "-march=native"
+                           (cat repo "/bench/zstd/bench_compress_libzstd.c") libzstd "-o" c-bin)))
+         (zver (checked (list c-bin "--version")))
+         (lib-info (resolve-libzstd-path c-bin libzstd))
+         (lib (if (car lib-info) (cdr lib-info) (cat "unresolved:" (cdr lib-info))))
+         (cs (prepare-corpora dir (benchopts-corpora opts) (benchopts-size-mode opts)))
+         (env (make-runenv pin cpu pinned alien-bin c-bin dir caps))
+         (lb (s/trim (sh/read-file-or "/proc/loadavg" "unknown"))))
+    (print (cat "# bench/zstd/compress: pinned=" (if pinned "true" "false") " cpu=" cpu
+                " size=" (benchopts-size-mode opts) " rounds=" (str (benchopts-rounds opts))
+                " comp_iters=" (str (benchopts-iters opts)) " hi_iters=" (str (benchopts-hi-iters opts))
+                " comp_warmup=" (str (benchopts-warmup opts))
+                " dec_iters=" (str (benchopts-dec-iters opts)) " dec_warmup=" (str (benchopts-dec-warmup opts))
+                " allow_clamped=" (if (benchopts-allow-clamped opts) "true" "false")
+                " libzstd=" zver " (" lib ") load_before=" lb))
+    (print (cat "# alien: max_level=" (str (caps-max-level caps))
+                " api_max_level=" (str (caps-api-max-level caps))
+                " check=" (str (caps-alien-check caps))
+                " (check0_actual=" (str (caps-check0-actual caps))
+                " check1_actual=" (str (caps-check1-actual caps)) ")"
+                " compress_context=" (caps-context caps) " (" (caps-compress-api caps) ")"
+                " vs libzstd reusable-cctx; decompress reusable-zctx-wksp vs reusable-dctx"))
+    (print (cat "# provenance: git_rev=" (prov-git-rev prov)
+                " dirty=" (cond ((fx< (prov-dirty prov) 0) "unknown") ((fx= (prov-dirty prov) 1) "true") (t "false"))
+                " dirty_files=" (str (prov-dirty-files prov))
+                " compiler_sha256=" (prov-compiler-sha256 prov)
+                " compiler_backend_sha256=" (prov-backend-sha256 prov)
+                " c_compiler=\"" (prov-c-compiler prov) "\""))
+    (let* ((rows (run-all-pairs env cs opts nil))
+           (la (s/trim (sh/read-file-or "/proc/loadavg" "unknown")))
+           (out-json (benchopts-out-json opts)))
+      (print (cat "# pairs_verified=" (str (len rows))
+                  (if (or (benchopts-allow-clamped opts) (any-supported (benchopts-levels opts) (caps-max-level caps)))
+                    " bidirectional_sha256=PASS" " sha256=PASS (no Alien frame in this run)")
+                  " load_after=" la))
+      (if (fx> (len out-json) 0)
+        (if (not (sh/write-atomic out-json (cat (json/encode-pretty (results-doc opts prov caps pinned cpu zver lib lb la rows)) "\n") 420))
+          (error (cat "failed to write " out-json))
+          (print (cat "[OK] wrote " out-json)))
+        nil)
+      0)))
+
+;; Compiles workers, runs all corpora x levels with bidirectional SHA-256 parity, writes JSON.
+(def- run-suite ((repo str) (opts BenchOpts)) -> i64 (!io !fs-ro !fs !exec !try)
+  (let ((alien (cat repo "/build/alien"))
+        (cc (sh/which "cc")))
+    (cond
+      ((not (sh/exec-p alien)) (print "[SKIP] bench/zstd/run_compress_bench: build/alien not found") 77)
+      ((not (stringp cc)) (print "[SKIP] bench/zstd/run_compress_bench: cc not found") 77)
+      (t
+       (let ((prov (capture-provenance repo alien cc)))
+         (bind ((pin str) (cpu str) (pinned bool)) (resolve-pinning opts)
+           (sh/with-temp-dir "alien-zstd-comp-bench"
+             (lambda ((dir str)) (run-suite-in repo alien cc opts prov pin cpu pinned dir)))))))))
+
+;; Reports one self-test check, and stops the run when it fails.
+(def- expect ((name str) (ok bool)) -> i64 !io
+  (if ok (progn (print (cat "[PASS] " name)) 0) (error (cat "self-test failed: " name))))
+
+;; Checks the rules that keep a clamped, mismatched, or loosely pinned run unpublished.
+;; These are the exact predicates the timed path uses, not a second copy of the logic.
+(def- self-test-rules () -> i64 !io
+  (let* ((da "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+         (db "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+         (dc "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc")
+         (a (make-armres 10 (list 10) 100 1 da "stateless"))
+         (b (make-armres 11 (list 11) 100 1 da "stateless"))
+         (c (make-armres 11 (list 11) 101 1 da "stateless"))
+         (d (make-armres 11 (list 11) 100 0 db "stateless"))
+         (e (make-armres 11 (list 11) 100 1 db "stateless"))
+         (probes (list (level-frame-of 1 a) (level-frame-of 4 e))))
+    (expect "strict cpu takes one id" (and (fx= (parse-single-cpu "0") 0) (fx= (parse-single-cpu "38") 38)
+                                           (fx= (parse-single-cpu "03") 3)))
+    (expect "strict cpu rejects ranges and lists"
+            (and (fx< (parse-single-cpu "0-3") 0) (fx< (parse-single-cpu "0,1") 0)
+                 (fx< (parse-single-cpu "-1") 0) (fx< (parse-single-cpu "+3") 0)
+                 (fx< (parse-single-cpu "") 0) (fx< (parse-single-cpu " 3") 0)
+                 (fx< (parse-single-cpu "3x") 0)))
+    (expect "levels above the ceiling are unsupported by default"
+            (and (equal (level-status 9 9 nil) "supported")
+                 (equal (level-status 12 9 nil) "unsupported")
+                 (equal (level-status 19 9 t) "clamped")
+                 (equal (level-status 19 19 nil) "supported")))
+    (expect "only a supported, checksum-matched, distinct arm carries a ratio"
+            (and (comparison-ok-p "supported" 1 1 0)
+                 (not (comparison-ok-p "supported" 1 0 0))
+                 (not (comparison-ok-p "supported" 1 1 1))
+                 (not (comparison-ok-p "clamped" 1 1 0))
+                 (not (comparison-ok-p "unsupported" 0 0 0))
+                 (comparison-ok-p "supported" 0 0 0)))
+    (expect "a duplicate frame names the earliest level that made it"
+            (and (fx= (same-frame-level probes nil 6 a) 1)
+                 (fx= (same-frame-level probes nil 3 a) 1)
+                 (fx= (same-frame-level probes (list (level-frame-of 6 a)) 6 a) 1)
+                 (fx= (same-frame-level probes nil 4 e) 0)
+                 (fx= (same-frame-level probes nil 6 c) 0)))
+    (expect "repeating an effective level is a duplicate too"
+            (and (fx= (same-frame-level probes (list (level-frame-of 4 e)) 4 e) 4)
+                 (fx= (same-frame-level probes (list (level-frame-of 1 a)) 1 a) 1)))
+    (expect "level probes only reach the highest level a row runs"
+            (and (fx= (highest-effective (list 1 9 19) 6 nil 0) 1)
+                 (fx= (highest-effective (list 1 9 19) 6 t 0) 6)
+                 (fx= (highest-effective (list 9 19) 6 nil 0) 0)
+                 (fx= (highest-effective (list 3) 6 nil 0) 3)))
+    (expect "a ceiling needs a differing level below and matching levels above"
+            (and (ceiling-ok-p 6 da db da da) (ceiling-ok-p 19 da db "-" "-")
+                 (ceiling-ok-p 1 da "-" da da)))
+    (expect "a ceiling declared too low fails, even past a plateau"
+            (and (not (ceiling-ok-p 6 da db dc dc)) (not (ceiling-ok-p 6 da db da dc))
+                 (not (ceiling-ok-p 3 da db da dc))))
+    (expect "a ceiling declared too high fails inside its plateau"
+            (and (not (ceiling-ok-p 9 da da da da)) (not (ceiling-ok-p 19 da da "-" "-"))
+                 (not (ceiling-ok-p 19 da db da da)) (not (ceiling-ok-p 20 da db "-" "-"))))
+    (expect "carryover balance needs whole cycles over the row's own arms"
+            (and (carryover-balanced-p 8 8) (carryover-balanced-p 16 8)
+                 (carryover-balanced-p 6 6) (carryover-balanced-p 24 8)
+                 (carryover-balanced-p 24 6) (not (carryover-balanced-p 8 6))
+                 (not (carryover-balanced-p 6 8)) (not (carryover-balanced-p 3 8))
+                 (not (carryover-balanced-p 0 8)) (not (carryover-balanced-p 8 0))))
+    (expect "numeric flags take plain digits only"
+            (and (fx= (parse-flag-uint "0") 0) (fx= (parse-flag-uint "2") 2)
+                 (fx= (parse-flag-uint "1000000") 1000000)
+                 (fx< (parse-flag-uint "abc") 0) (fx< (parse-flag-uint "2x") 0)
+                 (fx< (parse-flag-uint "-1") 0) (fx< (parse-flag-uint "+2") 0)
+                 (fx< (parse-flag-uint " 2") 0) (fx< (parse-flag-uint "") 0)
+                 (fx< (parse-flag-uint "1000001") 0) (fx< (parse-flag-uint "12345678") 0)))
+    (expect "a size ratio says which frame is larger"
+            (and (equal (size-phrase 3.29) "3.29x larger")
+                 (equal (size-phrase 0.5) "2.00x smaller")
+                 (equal (size-phrase 1.0) "the same size")))
+    (expect "an ignored checksum request moves the comparison arm"
+            (and (fx= (alien-check-of 1 1) 1) (fx= (alien-check-of 0 1) 0) (fx< (alien-check-of 1 0) 0)))
+    (expect "frame drift is visible in bytes, digest, or checksum"
+            (and (same-frame-p a b) (not (same-frame-p a c)) (not (same-frame-p a d))))
+    (expect "a round rotates every compression and decompression arm"
+            (and (fx= (len (bench/balanced-order 8 0)) 8) (fx= (len (bench/balanced-order 8 3)) 8)
+                 (fx= (len (bench/balanced-order 6 2)) 6)
+                 (not (equal (bench/balanced-order 8 0) (bench/balanced-order 8 1)))))))
+
+;; Says whether libzstd is really there, without letting a broken build look missing.
+;; A known library path settles it at once. Otherwise the driver first proves the C
+;; compiler can build a trivial program, and only a linker that then can't find
+;; `-lzstd` counts as confirmed missing. Any other probe failure is a broken toolchain
+;; or library, so it stops the self-test instead of skipping the C checks.
+(def- libzstd-present-p ((cc str) (dir str)) -> bool (!fs-ro !exec)
+  (if (s/starts-with (find-libzstd) "/")
+    t
+    (let* ((plain (sh/exec-cmd (list cc "-xc" "-" "-o" (cat dir "/cc_probe"))
+                               "int main(void) { return 0; }\n"))
+           (linked (if (fx= (at plain 0) 0)
+                     (sh/exec-cmd (list cc "-xc" "-" "-lzstd" "-o" (cat dir "/libzstd_probe"))
+                                  (cat "extern const char *ZSTD_versionString(void); "
+                                       "int main(void) { return ZSTD_versionString() == 0; }\n"))
+                     (vec 1 "" (cat "the C compiler cannot build a trivial program: " (at plain 2))))))
+      (cond ((fx= (at linked 0) 0) t)
+            ((and (fx= (at plain 0) 0) (or (s/contains (at linked 2) "cannot find -lzstd")
+                       (s/contains (at linked 2) "library not found for -lzstd"))) nil)
+            (t (error (cat "libzstd probe failed for a reason other than a missing library: "
+                           (at linked 1) " " (at linked 2))))))))
+
+;; Checks the C worker's decoded-size cap and timed digests.
+;; Missing `cc` or a confirmed missing libzstd skips these checks. A worker that won't
+;; compile doesn't, because that's exactly the breakage a self-test exists to catch.
+(def- self-test-c-cap ((repo str) (dir str) (c Corpus)) -> i64 (!io !fs-ro !exec)
+  (let ((cc (sh/which "cc")))
+    (cond
+      ((not (stringp cc)) (progn (print "[SKIP] decoded cap: cc not found") 0))
+      ((not (libzstd-present-p cc dir))
+       (progn (print "[SKIP] decoded cap: libzstd not found") 0))
+      (t
+       (let* ((c-bin (cat dir "/bench_compress_c"))
+              (_ (checked (list cc "-O3" "-Wall" "-Wextra"
+                                (cat repo "/bench/zstd/bench_compress_libzstd.c")
+                                (find-libzstd) "-o" c-bin)))
+              (zst (cat dir "/cap_probe.zst"))
+              (comp-line (result-line (checked (list c-bin "compress" (corpus-raw-path c) "1" "2" "0"
+                                                     "--check" "--out-zst" zst))))
+              (raw-b (corpus-raw-bytes c))
+              (tight (sh/exec-cmd (list c-bin "decompress" zst "1" "0" (str (fx- raw-b 1))) ""))
+              (exact (sh/exec-cmd (list c-bin "decompress" zst "2" "0" (str raw-b)) ""))
+              (line (result-line (at exact 1))))
+         (expect "libzstd hashes the frame its timed loop left behind"
+                 (and (fx= (len (field-of comp-line "timed_sha256")) 64)
+                      (equal (field-of comp-line "timed_sha256") (field-of comp-line "comp_sha256"))))
+         (expect "libzstd refuses a frame larger than the decoded cap" (not (fx= (at tight 0) 0)))
+         (expect "libzstd accepts the exact decoded cap and hashes its timed output"
+                 (and (fx= (at exact 0) 0) (fx= (len (samples-of line)) 2)
+                      (equal (field-of line "context") "reusable-dctx")
+                      (equal (field-of line "timed_sha256") (field-of line "sha256"))
+                      (equal (field-of line "sha256") (corpus-sha256 c)))))))))
+
+;; Runs the rules against the real encoder, because a stale declaration is the real risk.
+;; The clamp probe checks the effective ceiling from both sides on a real corpus, with no
+;; bypass at level 19. It fails when the encoder grows past the declaration, and it also
+;; fails when a ceiling sits inside a plateau of levels that all make the same frame.
+(def- self-test-live ((repo str) (alien str) (dir str)) -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((bin (build-alien-worker repo alien dir))
+         (caps (query-caps bin))
+         (mx (caps-max-level caps))
+         (c (build-corpus dir "source" "1m" 1048576))
+         (raw-p (corpus-raw-path c))
+         (probe (result-line (checked (alien-argv-bin bin "clamp-probe" raw-p 1 1 1 0 "-"))))
+         (check0 (sh/exec-cmd (alien-argv-bin bin "compress" raw-p 1 0 1 0 "-") ""))
+         (honored (sh/exec-cmd (alien-argv-bin bin "compress" raw-p 1 (caps-alien-check caps) 2 0 "-") ""))
+         (above (sh/exec-cmd (alien-argv-bin bin "compress" raw-p (fx+ mx 1) (caps-alien-check caps) 1 0 "-") ""))
+         (line (result-line (at honored 1))))
+    (print (cat "# alien caps: max_level=" (str mx) " api_max_level=" (str (caps-api-max-level caps))
+                " check0_actual=" (str (caps-check0-actual caps))
+                " check1_actual=" (str (caps-check1-actual caps)) " context=" (caps-context caps)))
+    (expect "the effective ceiling matches the encoder on both sides"
+            (and (equal (field-of probe "max_level") (str mx))
+                 (equal (field-of probe "api_max_level") (str (caps-api-max-level caps)))
+                 (ceiling-ok-p mx (field-of probe "max_sha256") (field-of probe "prev_sha256")
+                               (field-of probe "above_sha256") (field-of probe "l19_sha256"))))
+    (expect "the worker refuses a level above the ceiling" (not (fx= (at above 0) 0)))
+    (expect "check=0 succeeds only when the encoder honors it"
+            (equal (fx= (at check0 0) 0) (fx= (caps-check0-actual caps) 0)))
+    (expect "the honored checksum mode reports actual_check, context, samples, and timed digest"
+            (and (fx= (at honored 0) 0)
+                 (equal (field-of line "actual_check") (str (caps-alien-check caps)))
+                 (equal (field-of line "context") (caps-context caps))
+                 (fx= (len (samples-of line)) 2)
+                 (equal (field-of line "timed_sha256") (field-of line "comp_sha256"))))
+    (self-test-c-cap repo dir c)))
+
+;; Entrypoint for `--self-test`: no timing, no pinning, and no published numbers.
+(def- run-self-test ((repo str)) -> i64 (!io !fs-ro !fs !exec !try)
+  (let ((alien (cat repo "/build/alien")))
+    (if (not (sh/exec-p alien))
+      (progn (print "[SKIP] bench/zstd/run_compress_bench --self-test: build/alien not found") 77)
+      (progn
+        (self-test-rules)
+        (sh/with-temp-dir "alien-zstd-comp-self-test"
+          (lambda ((dir str)) (self-test-live repo alien dir)))
+        (print "[OK] zstd compression benchmark self-test")
+        0))))
+
+;; Parses a comma-separated list of positive integers (e.g. "1,3,6,9,12,19").
+(def- parse-int-csv-loop ((parts (list str)) (acc (list i64))) -> (list i64)
+  (if (null parts)
+    (reverse acc)
+    (let ((v (parse-flag-uint (s/trim (car parts)))))
+      (if (and (fx>= v 1) (fx<= v 19))
+        (parse-int-csv-loop (cdr parts) (cons v acc))
+        (error (cat "invalid level in --levels: " (car parts)))))))
+
+;; Parses a comma-separated list of non-empty corpus names.
+(def- parse-str-csv-loop ((parts (list str)) (acc (list str))) -> (list str)
+  (if (null parts)
+    (reverse acc)
+    (let ((t0 (s/trim (car parts))))
+      (if (fx> (len t0) 0)
+        (parse-str-csv-loop (cdr parts) (cons t0 acc))
+        (error "empty corpus name in --corpora")))))
+
+;; Applies one flag that takes a value, updating only the field it names.
+(def- apply-value-flag ((flag str) (v str) (o BenchOpts)) -> BenchOpts
+  (cond
+    ((equal flag "--cpu") (benchopts-with-cpu o v))
+    ((equal flag "--rounds") (benchopts-with-rounds o (flag-uint flag v)))
+    ((equal flag "--iters")
+     (let ((iv (flag-uint flag v)))
+       (benchopts-with-hi-iters (benchopts-with-iters o iv)
+                                (if (fx< iv (benchopts-hi-iters o)) iv (benchopts-hi-iters o)))))
+    ((equal flag "--hi-iters") (benchopts-with-hi-iters o (flag-uint flag v)))
+    ((equal flag "--warmup") (benchopts-with-warmup o (flag-uint flag v)))
+    ((equal flag "--dec-iters") (benchopts-with-dec-iters o (flag-uint flag v)))
+    ((equal flag "--dec-warmup") (benchopts-with-dec-warmup o (flag-uint flag v)))
+    ((equal flag "--size") (benchopts-with-size-mode o v))
+    ((equal flag "--levels") (benchopts-with-levels o (parse-int-csv-loop (s/split-char v 44) nil)))
+    ((equal flag "--corpora") (benchopts-with-corpora o (parse-str-csv-loop (s/split-char v 44) nil)))
+    ((equal flag "--out-json") (benchopts-with-out-json o v))
+    (t (error (cat "unknown argument: " flag)))))
+
+;; Says whether a flag consumes the argument after it.
+(def- value-flag-p ((flag str)) -> bool
+  (or (equal flag "--cpu") (equal flag "--rounds") (equal flag "--iters")
+      (equal flag "--hi-iters") (equal flag "--warmup") (equal flag "--dec-iters")
+      (equal flag "--dec-warmup") (equal flag "--size") (equal flag "--levels")
+      (equal flag "--corpora") (equal flag "--out-json")))
+
+;; Parses CLI flags into a BenchOpts record.
+(def- parse-args ((args (list str)) (o BenchOpts)) -> BenchOpts
+  (cond
+    ((null args) o)
+    ((equal (car args) "--allow-unpinned") (parse-args (cdr args) (benchopts-with-allow-unpinned o t)))
+    ((equal (car args) "--allow-clamped") (parse-args (cdr args) (benchopts-with-allow-clamped o t)))
+    ((equal (car args) "--self-test") (parse-args (cdr args) (benchopts-with-self-test o t)))
+    ((and (value-flag-p (car args)) (pairp (cdr args)))
+     (parse-args (cddr args) (apply-value-flag (car args) (cadr args) o)))
+    (t (error (cat "unknown argument: " (car args))))))
+
+;; Entrypoint: runs the multi-level Zstd compression and decompression benchmark from the repo root.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
+  (let ((repo (sh/cwd)))
+    (if (null repo)
+      (progn (print-err "cannot determine cwd") 1)
+      (let* ((def-opts (make-benchopts (default-cpu) nil nil 3 5 3 1 15 3 "1m"
+                                       (list 1 3 6 9 12 19)
+                                       (list "source" "json" "int64_col" "huff_heavy" "match_heavy" "binary")
+                                       "" nil))
+             (opts (parse-args (cdr (sys-argv)) def-opts)))
+        (cond
+          ((benchopts-self-test opts) (run-self-test repo))
+          ((or (fx<= (benchopts-rounds opts) 0) (fx<= (benchopts-iters opts) 0)
+               (fx<= (benchopts-hi-iters opts) 0) (fx< (benchopts-warmup opts) 0)
+               (fx<= (benchopts-dec-iters opts) 0) (fx< (benchopts-dec-warmup opts) 0)
+               (null (benchopts-levels opts)) (null (benchopts-corpora opts)))
+           (progn (print-err "ERROR: invalid rounds, iters, hi-iters, warmup, dec-iters, dec-warmup, levels, or corpora") 2))
+          (t (run-suite repo opts)))))))
