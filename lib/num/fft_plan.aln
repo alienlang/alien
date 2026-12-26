@@ -20,7 +20,11 @@
           checked-mul-max is-pow2-p next-pow2 log2-exact
           make-bitrev-table build-twiddles build-chirp
           complex-vec-new complex-vec-from-real complex-vec-len complex-vec-validate complex-vec-validate-dims
-          complex-matrix-new complex-matrix-validate complex-matrix-validate-dims fft-plan-validate)
+          complex-matrix-new complex-matrix-validate complex-matrix-validate-dims fft-plan-validate
+          fft-choose-par-strips fft-make-strip-ranges fft-merge-row-blocks fft-merge-packed-rows
+          fft-merge-packed-cols fft-packed-strips-ok?
+          fft-gather-col fft-scatter-col fft-make-idx-vec fft-merge-row-bands fft-stft-window-frame
+          fft-make-cos-window fft-mag-loop)
 
   (import result :as res)
   (import ml.math_pure :as mp)
@@ -465,4 +469,149 @@
            ((and (or (eq mode 'rfft) (eq mode 'irfft)) (or (fx< rc need-rt) (fx< rs need-rt)))
             (res/Err "fft: plan lacks real unpack tables"))
            (t (res/Ok n))))
-        (t (res/Err "fft: unknown plan kind"))))))
+        (t (res/Err "fft: unknown plan kind")))))
+
+  ;; Chooses a balanced pmap-vec strip count in {1} U [4, min(max-strips, 16)] so small/cold inputs stay scalar.
+  (def fft-choose-par-strips ((items i64) (work i64) (min-work i64) (min-per-strip i64) (max-strips i64)) -> i64
+    (let ((cap-m (if (fx> max-strips 16) 16 max-strips))
+          (mps (if (fx< min-per-strip 1) 1 min-per-strip)))
+      (if (or (fx< items 4) (fx< work min-work) (fx< cap-m 4))
+        1
+        (let* ((by-items (fx/ items mps))
+               (by-work (if (fx>= work (fxshl min-work 1)) 16 8))
+               (k0 (if (fx< by-items cap-m) by-items cap-m))
+               (k1 (if (fx< k0 by-work) k0 by-work)))
+          (if (fx< k1 4) 1 k1)))))
+
+  ;; Builds strip ranges (start . width) partitioning total into n-strips contiguous blocks.
+  (def fft-make-strip-ranges ((idx i64) (n-strips i64) (total i64) (acc (list (pair i64 i64))))
+    -> (vec (pair i64 i64))
+    (if (fx>= idx n-strips)
+      (apply vec (reverse acc))
+      (let* ((s0 (fx/ (fx* idx total) n-strips))
+             (s1 (fx/ (fx* (fx+ idx 1) total) n-strips)))
+        (fft-make-strip-ranges (fx+ idx 1) n-strips total (cons (cons s0 (fx- s1 s0)) acc)))))
+
+  ;; Copies contiguous parallel row-strip complex blocks into flat (rows x cols) output buffers.
+  (def fft-merge-row-blocks ((strips (vec (pair f64-vec f64-vec)))
+                             (ranges (vec (pair i64 i64)))
+                             (idx i64) (ns i64) (cols i64)
+                             (ore !f64-vec) (oim !f64-vec)) -> (pair f64-vec f64-vec)
+    (if (fx>= idx ns)
+      (cons ore oim)
+      (let* ((st (vec-ref strips idx))
+             (rg (vec-ref ranges idx))
+             (off (fx* (car rg) cols))
+             (cnt (fx* (cdr rg) cols)))
+        (fft-merge-row-blocks strips ranges (fx+ idx 1) ns cols
+          (copy-f64-into (car st) 0 ore off 0 cnt)
+          (copy-f64-into (cdr st) 0 oim off 0 cnt)))))
+
+  ;; Scatters one column vector src[soff..soff+rows) into column c of flat row-major (rows x cols) dst.
+  (def- scatter-col-off ((src f64-vec) (soff i64) (c i64) (dst !f64-vec) (r i64) (rows i64) (cols i64)) -> !f64-vec
+    (if (fx>= r rows)
+      dst
+      (scatter-col-off src soff c
+        (f64-vec-set dst (fx+ (fx* r cols) c) (f64-vec-ref src (fx+ soff r)))
+        (fx+ r 1) rows cols)))
+
+  ;; Unpacks flat [re(sz) | im(sz)] row-strip vectors into separate (ore, oim) row-major output buffers.
+  (def fft-merge-packed-rows ((strips (vec f64-vec)) (ranges (vec (pair i64 i64)))
+                              (idx i64) (ns i64) (stride i64)
+                              (ore !f64-vec) (oim !f64-vec)) -> (pair f64-vec f64-vec)
+    (if (fx>= idx ns)
+      (cons ore oim)
+      (let* ((st (vec-ref strips idx)) (rg (vec-ref ranges idx))
+             (off (fx* (car rg) stride)) (cnt (fx* (cdr rg) stride)))
+        (fft-merge-packed-rows strips ranges (fx+ idx 1) ns stride
+          (copy-f64-into st 0 ore off 0 cnt)
+          (copy-f64-into st cnt oim off 0 cnt)))))
+
+  ;; Scatters cnt packed columns from src[base..] into columns [c0..c0+cnt) of flat row-major (rows x cols) dst.
+  (def- scatter-col-strip-plane ((src f64-vec) (base i64) (c0 i64) (k i64) (cnt i64)
+                                 (rows i64) (cols i64) (dst !f64-vec)) -> !f64-vec
+    (if (fx>= k cnt)
+      dst
+      (scatter-col-strip-plane src base c0 (fx+ k 1) cnt rows cols
+        (scatter-col-off src (fx+ base (fx* k rows)) (fx+ c0 k) dst 0 rows cols))))
+
+  ;; Unpacks flat [re(cnt*rows) | im(cnt*rows)] column-strip vectors into flat row-major (rows x cols) buffers.
+  (def fft-merge-packed-cols ((strips (vec f64-vec)) (ranges (vec (pair i64 i64)))
+                              (idx i64) (ns i64) (rows i64) (cols i64)
+                              (ore !f64-vec) (oim !f64-vec)) -> (pair f64-vec f64-vec)
+    (if (fx>= idx ns)
+      (cons ore oim)
+      (let* ((st (vec-ref strips idx)) (rg (vec-ref ranges idx))
+             (cnt (cdr rg)) (sz (fx* cnt rows)))
+        (fft-merge-packed-cols strips ranges (fx+ idx 1) ns rows cols
+          (scatter-col-strip-plane st 0 (car rg) 0 cnt rows cols ore)
+          (scatter-col-strip-plane st sz (car rg) 0 cnt rows cols oim)))))
+
+  ;; True iff every packed [re | im] strip vector has expected length 2 * width * stride (empty signals worker error).
+  (def fft-packed-strips-ok? ((parts (vec f64-vec)) (ranges (vec (pair i64 i64)))
+                              (idx i64) (ns i64) (stride i64)) -> bool
+    (cond
+      ((fx>= idx ns) t)
+      ((fx= (f64-vec-len (vec-ref parts idx)) (fxshl (fx* (cdr (vec-ref ranges idx)) stride) 1))
+       (fft-packed-strips-ok? parts ranges (fx+ idx 1) ns stride))
+      (t nil)))
+
+  ;; Gathers column c from flat row-major (rows x cols) buffer into dst.
+  (def fft-gather-col ((src f64-vec) (c i64) (cols i64) (dst !f64-vec) (r i64) (rows i64)) -> f64-vec
+    (if (fx>= r rows) dst
+      (fft-gather-col src c cols (f64-vec-set dst r (f64-vec-ref src (fx+ (fx* r cols) c))) (fx+ r 1) rows)))
+
+  ;; Writes one column vector src[0..rows) into column c of flat row-major (rows x cols) dst.
+  (def fft-scatter-col ((src f64-vec) (c i64) (dst !f64-vec) (r i64) (rows i64) (cols i64)) -> !f64-vec
+    (if (fx>= r rows) dst
+      (fft-scatter-col src c (f64-vec-set dst (fx+ (fx* r cols) c) (f64-vec-ref src r)) (fx+ r 1) rows cols)))
+
+  ;; Builds index vector #(0 1 ... n-1) for parallel block-tiled 2D FFT scheduling.
+  (def fft-make-idx-vec ((i i64) (n i64) (acc (list i64))) -> (vec i64)
+    (if (fx>= i n) (apply vec (reverse acc)) (fft-make-idx-vec (fx+ i 1) n (cons i acc))))
+
+  ;; Copies contiguous parallel Pass-1 row bands into flat row-major (rows x cols) buffers.
+  (def fft-merge-row-bands ((bands (vec (pair f64-vec f64-vec))) (idx i64) (nb i64)
+                            (bsize i64) (ore !f64-vec) (oim !f64-vec)) -> (pair f64-vec f64-vec)
+    (if (fx>= idx nb) (cons ore oim)
+      (let ((bd (vec-ref bands idx)) (off (fx* idx bsize)))
+        (fft-merge-row-bands bands (fx+ idx 1) nb bsize
+          (copy-f64-into (car bd) 0 ore off 0 bsize) (copy-f64-into (cdr bd) 0 oim off 0 bsize)))))
+
+  ;; Fuses frame extraction sig[off+i] * win[i] into a single nursery-resident !f64-vec.
+  (def fft-stft-window-frame ((sig f64-vec) (off i64) (win f64-vec) (dst !f64-vec) (i i64) (n i64)) -> f64-vec
+    (if (fx>= i n) dst
+      (fft-stft-window-frame sig off win
+        (f64-vec-set dst i (f64* (f64-vec-ref sig (fx+ off i)) (f64-vec-ref win i)))
+        (fx+ i 1) n)))
+
+  ;; Evaluates cosine-sum window a0 - a1*cos(2*pi*k/denom) + a2*cos(4*pi*k/denom) into dst.
+  (def- cos-window-loop ((dst !f64-vec) (k i64) (n i64) (step f64) (a0 f64) (a1 f64) (a2 f64)) -> f64-vec
+    (if (fx>= k n)
+      dst
+      (let* ((ang (f64* (f64 k) step))
+             (v (f64+ (f64- a0 (f64* a1 (mp/cos ang)))
+                      (if (f64= a2 0.0) 0.0 (f64* a2 (mp/cos (f64* 2.0 ang)))))))
+        (cos-window-loop (f64-vec-set dst k v) (fx+ k 1) n step a0 a1 a2))))
+
+  ;; Builds a validated symmetric (periodic-p = nil) or periodic (periodic-p = t) cosine-sum window of length n.
+  (def fft-make-cos-window ((n i64) (a0 f64) (a1 f64) (a2 f64) (periodic-p bool)) -> (res/Result f64-vec str)
+    (cond
+      ((fx<= n 0) (res/Err "fft: window length must be positive"))
+      ((fx> n (fft-max-len)) (res/Err "fft: window length exceeds maximum limit"))
+      ((fx= n 1) (res/Ok (f64-vec-from-list (list 1.0))))
+      (t (res/Ok (cos-window-loop (alloc-zeros-f64 n) 0 n
+                   (f64/ (fft-two-pi) (f64 (if periodic-p n (fx- n 1)))) a0 a1 a2)))))
+
+  ;; Computes overflow-safe hypot(r, x) = m * sqrt((r/m)^2 + (x/m)^2) into dst for STFT magnitude spectrogram.
+  (def fft-mag-loop ((re f64-vec) (im f64-vec) (dst !f64-vec) (i i64) (n i64)) -> f64-vec
+    (if (fx>= i n)
+      dst
+      (let* ((r (let ((v (f64-vec-ref re i))) (if (f64< v 0.0) (f64- 0.0 v) v)))
+             (x (let ((v (f64-vec-ref im i))) (if (f64< v 0.0) (f64- 0.0 v) v)))
+             (hi (if (f64> r x) r x))
+             (lo (if (f64> r x) x r))
+             (val (if (f64= hi 0.0)
+                    0.0
+                    (let ((q (f64/ lo hi))) (f64* hi (f64sqrt (f64+ 1.0 (f64* q q))))))))
+        (fft-mag-loop re im (f64-vec-set dst i val) (fx+ i 1) n)))))

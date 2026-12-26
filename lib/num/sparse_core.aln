@@ -20,11 +20,13 @@
           csr-identity csr-poisson-2d csr-get csr-diagonal
           csr-transpose csr-to-csc csc-to-csr
           csr-spmv csr-spmv-par csr-spmv-into csr-spmv-par-into csr-spmm csr-add csr-axpby csr-scale csr-norm
-          spmv-into spmv-raw csr-sealed-p
+          spmv-into spmv-raw csr-sealed-p csr-spmm-with-mode
+          spmm-choose-strips spmm-strip-extra-bytes spmm-strip-extra-upper spmm-strips-total-bytes spmm-phase2-admit?
           SpOp spop-a build-spop spop-apply-into spop-apply-fresh fast-spmv-inner
           grid2d-cand-w grid2d-hdr-ok? grid2d-apply-full-blocks grid2d-apply-gen-interior)
 
   (import result :as res)
+  (import num.sparse_spmm :as spmm)
 
   ;; Largest stored entry count: the runtime packed-vector lane cap (33,554,432).
   (def sparse-max-nnz () -> i64 33554432)
@@ -1507,138 +1509,43 @@
   ;; SpMM (Gustavson), add / axpby, scale, norms
   ;; ---------------------------------------------------------------------------
 
-  ;; Sums B row lengths over the entries of A rows [i, n) (multiply-add work), stopping once it exceeds cap.
-  (def- spmm-work ((ap i32-vec) (ai i32-vec) (bp i32-vec) (nb i64) (k i64) (end i64) (acc i64) (cap i64)) -> i64
-    (cond
-      ((fx> acc cap) acc)
-      ((fx>= k end) acc)
-      (t (let ((j (i32-vec-ref ai k)))
-           (if (and (fx>= j 0) (fx< j nb))
-             (spmm-work ap ai bp nb (fx+ k 1) end (fx+ acc (fx- (i32-vec-ref bp (fx+ j 1)) (i32-vec-ref bp j))) cap)
-             (fx+ cap 1))))))
+  ;; Re-exports SpMM admission helpers from num.sparse_spmm for tests and callers.
+  (def spmm-choose-strips ((nr i64) (work i64) (ncb i64)) -> i64 (spmm/spmm-choose-strips nr work ncb))
+  (def spmm-strip-extra-bytes ((rcnt i64) (cap i64) (ncb i64)) -> i64 (spmm/spmm-strip-extra-bytes rcnt cap ncb))
+  (def spmm-strip-extra-upper ((rcnt i64) (est-cap i64) (ncb i64)) -> i64 (spmm/spmm-strip-extra-upper rcnt est-cap ncb))
+  (def spmm-strips-total-bytes ((rcnt i64) (cap i64) (ncb i64) (ns i64)) -> i64 (spmm/spmm-strips-total-bytes rcnt cap ncb ns))
+  (def spmm-phase2-admit? ((extra-bytes i64)) -> bool (spmm/spmm-phase2-admit? extra-bytes))
 
-  ;; Structural nnz of A B (distinct B columns reached per row of A, an upper bound on the stored result before
-  ;; exact-zero drops), counted with the row-stamped mark lanes; stops once the count exceeds cap. Rows i of A walk
-  ;; their lanes ka; lanes [kb, kend) are the B row of the current A lane.
-  (def- spmm-count ((ap i32-vec) (ai i32-vec) (bp i32-vec) (bi i32-vec) (mark !i32-vec) (i i64) (ka i64) (kb i64)
-                    (kend i64) (nr i64) (cnt i64) (cap i64)) -> i64
-    (cond
-      ((fx> cnt cap) cnt)
-      ((fx< kb kend)
-       (let ((j (i32-vec-ref bi kb)))
-         (if (fx= (i32-vec-ref mark j) i)
-           (spmm-count ap ai bp bi mark i ka (fx+ kb 1) kend nr cnt cap)
-           (spmm-count ap ai bp bi (i32-vec-set mark j i) i ka (fx+ kb 1) kend nr (fx+ cnt 1) cap))))
-      ((fx< ka (i32-vec-ref ap (fx+ i 1)))
-       (let ((k (i32-vec-ref ai ka)))
-         (spmm-count ap ai bp bi mark i (fx+ ka 1) (i32-vec-ref bp k) (i32-vec-ref bp (fx+ k 1)) nr cnt cap)))
-      ((fx< (fx+ i 1) nr) (spmm-count ap ai bp bi mark (fx+ i 1) (i32-vec-ref ap (fx+ i 1)) 0 0 nr cnt cap))
-      (t cnt)))
-
-  ;; Shifts larger column indices right for small-row insertion sort of touched[0..nt).
-  (def- spmm-ins-shift ((tv !i32-vec) (j i64) (key i64)) -> !i32-vec
-    (if (and (fx>= j 0) (fx> (i32-vec-ref tv j) key))
-      (spmm-ins-shift (i32-vec-set tv (fx+ j 1) (i32-vec-ref tv j)) (fx- j 1) key)
-      (i32-vec-set tv (fx+ j 1) key)))
-
-  ;; Insertion-sorts touched[1..nt) ascending in place for sparse rows (nt <= 32) to skip double transpose.
-  (def- spmm-sort-small ((tv !i32-vec) (i i64) (nt i64)) -> !i32-vec
-    (if (fx>= i nt)
-      tv
-      (let ((key (i32-vec-ref tv i)))
-        (spmm-sort-small (spmm-ins-shift tv (fx- i 1) key) (fx+ i 1) nt))))
-
-  ;; Pure self-tail-recursive Gustavson CSR SpMM state machine (phase 0=row, 1=alanes, 2=blanes, 3=emit; O(1) stack).
-  (def- spmm-loop ((phase i64) (a CsrMatrix) (b CsrMatrix) (i i64) (ka i64) (kb i64) (kend i64) (av f64)
-                   (te i64) (nt i64) (w i64) (sorted-p bool)
-                   (cp !i32-vec) (ci !i32-vec) (cd !f64-vec) (acc !f64-vec) (mark !i32-vec) (touched !i32-vec))
-      -> (tuple i32-vec i32-vec f64-vec i64 bool)
-    (cond
-      ((fx= phase 0)
-       (if (fx>= i (csrmatrix-nrows a))
-         (vec (i32-vec-set cp i w) ci cd w sorted-p)
-         (spmm-loop 1 a b i (i32-vec-ref (csrmatrix-indptr a) i) 0 0 0.0 0 0 w sorted-p
-                    (i32-vec-set cp i w) ci cd acc mark touched)))
-      ((fx= phase 1)
-       (if (fx>= ka (i32-vec-ref (csrmatrix-indptr a) (fx+ i 1)))
-         (if (and sorted-p (fx<= nt 32))
-           (spmm-loop 3 a b i ka 0 0 0.0 0 nt w t cp ci cd acc mark (if (fx> nt 1) (spmm-sort-small touched 1 nt) touched))
-           (spmm-loop 3 a b i ka 0 0 0.0 0 nt w nil cp ci cd acc mark touched))
-         (let ((kk (i32-vec-ref (csrmatrix-indices a) ka)) (bp (csrmatrix-indptr b)))
-           (if (or (fx< kk 0) (fx>= kk (csrmatrix-nrows b)))
-             (spmm-loop 1 a b i (fx+ ka 1) 0 0 0.0 0 nt w sorted-p cp ci cd acc mark touched)
-             (spmm-loop 2 a b i ka (i32-vec-ref bp kk) (i32-vec-ref bp (fx+ kk 1)) (f64-vec-ref (csrmatrix-data a) ka)
-                        0 nt w sorted-p cp ci cd acc mark touched)))))
-      ((fx= phase 2)
-       (if (fx>= kb kend)
-         (spmm-loop 1 a b i (fx+ ka 1) 0 0 0.0 0 nt w sorted-p cp ci cd acc mark touched)
-         (let ((j (i32-vec-ref (csrmatrix-indices b) kb)) (bv (f64-vec-ref (csrmatrix-data b) kb)))
-           (cond
-             ((or (fx< j 0) (fx>= j (csrmatrix-ncols b)))
-              (spmm-loop 2 a b i ka (fx+ kb 1) kend av 0 nt w sorted-p cp ci cd acc mark touched))
-             ((fx= (i32-vec-ref mark j) i)
-              (spmm-loop 2 a b i ka (fx+ kb 1) kend av 0 nt w sorted-p cp ci cd
-                         (f64-vec-set acc j (f64+ (f64-vec-ref acc j) (f64* av bv))) mark touched))
-             (t
-              (spmm-loop 2 a b i ka (fx+ kb 1) kend av 0 (fx+ nt 1) w sorted-p cp ci cd
-                         (f64-vec-set acc j (f64* av bv)) (i32-vec-set mark j i) (i32-vec-set touched nt j)))))))
-      (t
-       (if (fx>= te nt)
-         (spmm-loop 0 a b (fx+ i 1) 0 0 0 0.0 0 0 w sorted-p cp ci cd acc mark touched)
-         (let* ((j (i32-vec-ref touched te)) (v (f64-vec-ref acc j)))
-           (if (f64= v 0.0)
-             (spmm-loop 3 a b i ka 0 0 0.0 (fx+ te 1) nt w sorted-p cp ci cd acc mark touched)
-             (spmm-loop 3 a b i ka 0 0 0.0 (fx+ te 1) nt (fx+ w 1) sorted-p cp
-                        (i32-vec-set ci w j) (f64-vec-set cd w v) acc mark touched)))))))
-
-  ;; Starts output row i using the pure O(1)-stack SpMM state machine.
-  (def- spmm-row ((a CsrMatrix) (b CsrMatrix) (i i64) (w i64) (sorted-p bool)
-                  (cp !i32-vec) (ci !i32-vec) (cd !f64-vec) (acc !f64-vec) (mark !i32-vec) (touched !i32-vec))
-      -> (tuple i32-vec i32-vec f64-vec i64 bool)
-    (spmm-loop 0 a b i 0 0 0 0.0 0 0 w sorted-p cp ci cd acc mark touched))
+  ;; Computes C = A B alongside its dispatch mode symbol ('seq-gate, 'seq-dom, 'seq-p2-fallback, 'par-1fork,
+  ;; 'par-2phase, 'err-nnz, or 'err) through the sole production csr-spmm code path.
+  (def csr-spmm-with-mode ((a CsrMatrix) (b CsrMatrix)) -> (pair (res/Result CsrMatrix str) sym)
+    (match (csr-check a)
+      ((res/Err e) (cons (res/Err e) 'err))
+      ((res/Ok nnza)
+       (match (csr-check b)
+         ((res/Err e) (cons (res/Err e) 'err))
+         ((res/Ok nnzb)
+          (let* ((nr (csrmatrix-nrows a))
+                 (ap (csrmatrix-indptr a)) (ai (csrmatrix-indices a)) (ad (csrmatrix-data a))
+                 (bp (csrmatrix-indptr b)) (bi (csrmatrix-indices b)) (bd (csrmatrix-data b))
+                 (work (spmm/spmm-work ap ai bp (csrmatrix-nrows b) 0 nnza 0 (sparse-max-work)))
+                 (ncb (csrmatrix-ncols b)))
+            (cond
+              ((not (fx= (csrmatrix-ncols a) (csrmatrix-nrows b))) (cons (res/Err "sparse: spmm inner dimensions differ") 'err))
+              ((fx> work (sparse-max-work)) (cons (res/Err "sparse: spmm work exceeds limit or corrupt index") 'err))
+              ((not (minor-in-range bi 0 nnzb ncb)) (cons (res/Err "sparse: spmm column index of B out of range") 'err))
+              ((not (and (vec-finite-p ad) (vec-finite-p bd))) (cons (res/Err "sparse: spmm operand contains non-finite value") 'err))
+              (t
+               (let ((rm (spmm/spmm-run-with-mode nr ncb ap ai ad bp bi bd work (sparse-max-nnz))))
+                 (match (car rm)
+                   ((res/Err e) (cons (res/Err e) (cdr rm)))
+                   ((res/Ok t3) (cons (res/Ok (make-csrmatrix nr ncb (at t3 0) (at t3 1) (at t3 2))) (cdr rm)))))))))))))
 
   ;; Computes C = A B with Gustavson's row-by-row sparse accumulator (scipy csr_matmat accumulation order): the
   ;; multiply-add work is bounded, then a symbolic pass counts the structural result size (Err past the nnz limit)
-  ;; before the numeric pass allocates it; rows <= 32 are sorted in place, falling back to double transpose for dense rows.
+  ;; before the numeric pass allocates it; large inputs parallelize across work-balanced pmap-vec strips (bit-exact).
   (def csr-spmm ((a CsrMatrix) (b CsrMatrix)) -> (res/Result CsrMatrix str)
-    (match (csr-check a)
-      ((res/Err e) (res/Err e))
-      ((res/Ok nnza)
-       (match (csr-check b)
-         ((res/Err e) (res/Err e))
-         ((res/Ok nnzb)
-          (let* ((work (spmm-work (csrmatrix-indptr a) (csrmatrix-indices a) (csrmatrix-indptr b) (csrmatrix-nrows b)
-                                  0 nnza 0 (sparse-max-work)))
-                 (ncb (csrmatrix-ncols b)))
-            (cond
-              ((not (fx= (csrmatrix-ncols a) (csrmatrix-nrows b))) (res/Err "sparse: spmm inner dimensions differ"))
-              ((fx> work (sparse-max-work)) (res/Err "sparse: spmm work exceeds limit or corrupt index"))
-              ((not (minor-in-range (csrmatrix-indices b) 0 nnzb ncb)) (res/Err "sparse: spmm column index of B out of range"))
-              ((not (and (vec-finite-p (csrmatrix-data a)) (vec-finite-p (csrmatrix-data b))))
-               (res/Err "sparse: spmm operand contains non-finite value"))
-              (t (spmm-numeric a b (if (fx= (csrmatrix-nrows a) 0)
-                                     0
-                                     (spmm-count (csrmatrix-indptr a) (csrmatrix-indices a) (csrmatrix-indptr b)
-                                                 (csrmatrix-indices b) (i32-vec-make ncb -1) 0 0 0 0
-                                                 (csrmatrix-nrows a) 0 (sparse-max-nnz))))))))))))
-
-  ;; Numeric Gustavson pass of csr-spmm into buffers of the structural size cap (Err past the nnz limit).
-  (def- spmm-numeric ((a CsrMatrix) (b CsrMatrix) (cap i64)) -> (res/Result CsrMatrix str)
-    (if (fx> cap (sparse-max-nnz))
-      (res/Err "sparse: spmm result exceeds nnz limit")
-      (let* ((ncb (csrmatrix-ncols b))
-             (r (spmm-row a b 0 0 t (i32-vec-make (fx+ (csrmatrix-nrows a) 1) 0) (i32-vec-make cap 0) (f64-vec-make cap 0.0)
-                          (f64-vec-make ncb 0.0) (i32-vec-make ncb -1) (i32-vec-make ncb 0)))
-             (w (at r 3))
-             (ci (if (fx= w cap) (at r 1) (i32-prefix (at r 1) (i32-vec-make w 0) 0 w)))
-             (cd (if (fx= w cap) (at r 2) (f64-prefix (at r 2) (f64-vec-make w 0.0) 0 w)))
-             (c (make-csrmatrix (csrmatrix-nrows a) ncb (at r 0) ci cd)))
-        (cond
-          ((not (vec-finite-p cd)) (res/Err "sparse: spmm overflow"))
-          ((at r 4) (res/Ok c))
-          (t (match (csr-transpose c)
-               ((res/Err e) (res/Err e))
-               ((res/Ok ct) (csr-transpose ct))))))))
+    (car (csr-spmm-with-mode a b)))
 
   ;; Two-pointer merge of alpha*A + beta*B over all rows: counting pass writes cp once, emit pass reuses cp.
   (def- merge-count ((a CsrMatrix) (b CsrMatrix) (alpha f64) (beta f64) (i i64) (ka i64) (kb i64)

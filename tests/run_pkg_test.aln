@@ -5056,7 +5056,7 @@
     ;; Section scicomp: zero-caps strict compiles of num.sparse, num.ode and num.interp and their submodules, the pure
     ;; suite in every mode and on AArch64, the hostile fuzz, the cross-build digest parity and the live SciPy oracle.
     (sec "scicomp" '((rat scicomp-compiles
-                       ("num.sparse" "num.sparse_core" "num.sparse_iter" "num.ode" "num.ode_core" "num.ode_rk" "num.ode_stiff" "num.interp"
+                       ("num.sparse" "num.sparse_core" "num.sparse_spmm" "num.sparse_iter" "num.ode" "num.ode_core" "num.ode_rk" "num.ode_stiff" "num.interp"
                          "num.interp_spline" "num.interp_grid" "num.interp_quad"))
       (r run-marker-check "sparse_core poisson-fill -O2 --opt-notes --fail-on-opt-fallback"
         (alien "-O2" "--check-only" "--strict-types" "--caps" "none" "--opt-notes" "--fail-on-opt-fallback" "--opt-notes-fn"

@@ -17,7 +17,8 @@
 (module num.dsp_spectral
   (export DspFrames dspframes-p dspframes-rows dspframes-cols dspframes-data
           dsp-convolve-direct dsp-fft-convolve dsp-fft-convolve-mode dsp-fft-convolve-par
-          dsp-hz-to-mel dsp-mel-to-hz dsp-mel-filterbank dsp-stft-power dsp-mel-spectrogram dsp-mel-spectrogram-par
+          dsp-hz-to-mel dsp-mel-to-hz dsp-mel-filterbank dsp-stft-power dsp-stft-power-par
+          dsp-mel-spectrogram dsp-mel-spectrogram-par
           dsp-power-to-db dsp-dct2-ortho dsp-mfcc dsp-mfcc-from-db dsp-yin-pitch dsp-yin-track)
 
   (import result :as res)
@@ -654,36 +655,44 @@
     (if (fx>= i cnt) out
       (copy-flat-into (f64-vec-set out (fx+ off i) (f64-vec-ref src i)) src off (fx+ i 1) cnt)))
 
-  ;; Gathers parallel 4-step block results in exact sequential order (bit-identical to ola-seq-4s even on -0.0).
-  (def- ola4s-gather ((parts (vec f64-vec)) (out !f64-vec) (b i64) (nb i64) (l i64) (m i64) (total i64)) -> !f64-vec
-    (if (fx>= b nb) out
-      (let* ((start (fx* b l)) (keep (if (fx< (fx+ start m) total) m (fx- total start)))
-             (src (vec-ref parts b))
+  ;; Gathers coarsened parallel 4-step chunk results in exact sequential order (bit-identical to ola-seq-4s even on -0.0).
+  (def- ola4s-gather-chunks ((parts (vec f64-vec)) (out !f64-vec) (c i64) (k i64) (nb i64) (l i64) (m i64)) -> !f64-vec
+    (if (fx>= c k) out
+      (let* ((b0 (fx/ (fx* c nb) k)) (start (fx* b0 l)) (src (vec-ref parts c)) (keep (f64-vec-len src))
              ((out1 !f64-vec)
-              (if (fx<= m 8192)
-                (add-flat-into out src start 0 keep)
-                (let* ((ov0 (if (fx= b 0) 0 (fxshl (fxshr (fx+ (fx- m l) 1) 1) 1)))
+              (if (fx= c 0)
+                (copy-flat-into out src 0 0 keep)
+                (let* ((ov0 (if (fx<= m 8192) (fx- m l) (fxshl (fxshr (fx+ (fx- m l) 1) 1) 1)))
                        (ov (if (fx< ov0 keep) ov0 keep)))
                   (copy-flat-into (add-flat-into out src start 0 ov) src start ov keep)))))
-        (ola4s-gather parts out1 (fx+ b 1) nb l m total))))
+        (ola4s-gather-chunks parts out1 (fx+ c 1) k nb l m))))
 
-  ;; Parallel 4-step AVX2 overlap-add: each block runs the exact same 4-step kernel in pmap-vec.
-  (def- ola-par-4s ((st Ola4sState)) -> f64-vec
-    (let* ((nb (ola4sstate-nb st)) (l (ola4sstate-l st)) (m (ola4sstate-m st))
-           (n (ola4sstate-n st)) (tot (ola4sstate-total st)) (fp (ola4sstate-fp st))
-           (h (fft4splan-h fp))
-           (parts (pmap-vec
-                    (lambda ((b i64)) -> f64-vec
-                      (let* ((start (fx* b l)) (cnt (if (fx< (fx+ start l) n) l (fx- n start)))
-                             (keep (if (fx< (fx+ start m) tot) m (fx- tot start)))
-                             (blk-st (make-ola4sstate (dc/dsp-copy-range (ola4sstate-x st) start cnt) 1 m m cnt keep
-                                                      (ola4sstate-hre st) (ola4sstate-him st) (ola4sstate-kf st)
-                                                      (ola4sstate-tc st) (ola4sstate-ts st) fp)))
-                        (ola4s-next-block blk-st 0 (f64-vec-make keep 0.0)
-                          (f64-vec-make h 0.0) (f64-vec-make h 0.0) (f64-vec-make h 0.0) (f64-vec-make h 0.0)
-                          (f64-vec-make 3096 0.0) (f64-vec-make 512 0.0))))
-                    (index-vec (fx- nb 1) nil))))
-      (ola4s-gather parts (f64-vec-make tot 0.0) 0 nb l m tot)))
+  ;; Parallel 4-step AVX2 overlap-add: coarsens > 64 blocks into 16 contiguous chunks (avoids >126 pmap-vec chunking
+  ;; and per-block scratch thrash), while <= 64 blocks run per-block with L1D-padded scratch for optimal load balance.
+  (def- ola-par-4s ((st Ola4sState) (threads i64)) -> f64-vec
+    (let* ((nb (ola4sstate-nb st))
+           (l (ola4sstate-l st))
+           (m (ola4sstate-m st))
+           (n (ola4sstate-n st))
+           (tot (ola4sstate-total st))
+           (fp (ola4sstate-fp st))
+           (k (if (fx> nb 64) 16 nb)))
+      (if (or (fx< threads 2) (fx< nb 4) (fx> (fx- m l) l))
+        (ola-seq-4s st (f64-vec-make tot 0.0))
+        (let* ((hp (fx+ (fft4splan-h fp) 24))
+               (parts (pmap-vec
+                        (lambda ((c i64)) -> f64-vec
+                          (let* ((b0 (fx/ (fx* c nb) k)) (b1 (fx/ (fx* (fx+ c 1) nb) k)) (cb (fx- b1 b0))
+                                 (x0 (fx* b0 l)) (x1 (let ((e (fx* b1 l))) (if (fx< e n) e n))) (xn (fx- x1 x0))
+                                 (y1 (let ((e (fx+ (fx* (fx- b1 1) l) m))) (if (fx< e tot) e tot))) (yn (fx- y1 x0))
+                                 (chk-st (make-ola4sstate (dc/dsp-copy-range (ola4sstate-x st) x0 xn) cb l m xn yn
+                                                          (ola4sstate-hre st) (ola4sstate-him st) (ola4sstate-kf st)
+                                                          (ola4sstate-tc st) (ola4sstate-ts st) fp)))
+                            (ola4s-next-block chk-st 0 (f64-vec-make yn 0.0)
+                              (f64-vec-make hp 0.0) (f64-vec-make hp 0.0) (f64-vec-make hp 0.0) (f64-vec-make hp 0.0)
+                              (f64-vec-make 3096 0.0) (f64-vec-make 512 0.0))))
+                        (index-vec (fx- k 1) nil))))
+          (ola4s-gather-chunks parts (f64-vec-make tot 0.0) 0 k nb l m)))))
 
   ;; Overlap-adds blocks b.. of length l into out sequentially (fallback for tiny blocks m < 32).
   (def- ola-seq ((x f64-vec) (out !f64-vec) (b i64) (nb i64) (l i64) (m i64) (kp OlaKernel) (n i64) (total i64))
@@ -728,7 +737,7 @@
       -> (res/Result f64-vec str)
     (if (fx>= m 32)
       (let* ((st (ola4s-build x h nb l m n total))
-             (y (if (fx> threads 1) (ola-par-4s st) (ola-seq-4s st (f64-vec-make total 0.0)))))
+             (y (if (fx> threads 1) (ola-par-4s st threads) (ola-seq-4s st (f64-vec-make total 0.0)))))
         (if (dc/dsp-all-finite-p y) (res/Ok y) (err-v "dsp: numerical overflow")))
       (match (ola-kernel h m)
         ((res/Err e) (err-v e))
@@ -1048,15 +1057,48 @@
       out
       (copy-borrow-into p (f64-vec-set out (fx+ d0 i) (f64-vec-ref p i)) d0 (fx+ i 1) cnt)))
 
-  ;; Centered STFT power spectrogram |X|^2 as DspFrames [frames x (n-fft/2 + 1)] (periodic Hann, zero padding).
+  ;; True iff every parallel flat STFT power chunk has its expected length (empty signals error or overflow).
+  (def- stft-flat-ok? ((parts (vec f64-vec)) (rgs (vec (pair i64 i64))) (i i64) (k i64) (nb i64)) -> bool
+    (cond
+      ((fx>= i k) t)
+      ((fx= (f64-vec-len (vec-ref parts i)) (fx* (cdr (vec-ref rgs i)) nb))
+       (stft-flat-ok? parts rgs (fx+ i 1) k nb))
+      (t nil)))
+
+  ;; Sequential STFT power execution on validated Framing (pure scalar, zero pmap-vec references).
+  (def- stft-power-seq ((fr Framing) (nf i64) (nb i64)) -> (res/Result DspFrames str)
+    (match (power-loop fr (f64-vec-make (fx* nf nb) 0.0) (f64-vec-make nb 0.0) 0 nf 0 nb)
+      ((res/Err e) (err-f e))
+      ((res/Ok d) (if (dc/dsp-all-finite-p d) (res/Ok (make-dspframes nf nb d)) (err-f "dsp: numerical overflow (power exceeds the f64 range)")))))
+
+  ;; Centered STFT power spectrogram |X|^2 as DspFrames [frames x (n-fft/2 + 1)] (periodic Hann, zero padding; sequential).
   (def dsp-stft-power ((x f64-vec) (n-fft i64) (hop i64)) -> (res/Result DspFrames str)
     (match (framing x n-fft hop (dc/dsp-default-limits))
       ((res/Err e) (err-f e))
+      ((res/Ok fr) (stft-power-seq fr (framing-frames fr) (fx+ (fxshr n-fft 1) 1)))))
+
+  ;; Parallel centered STFT power spectrogram |X|^2 over flat f64-vec frame strips via pmap-vec (bit-identical to dsp-stft-power).
+  (def dsp-stft-power-par ((x f64-vec) (n-fft i64) (hop i64)) -> (res/Result DspFrames str)
+    (match (framing x n-fft hop (dc/dsp-default-limits))
+      ((res/Err e) (err-f e))
       ((res/Ok fr)
-       (let ((nb (fx+ (fxshr n-fft 1) 1)) (nf (framing-frames fr)))
-         (match (power-loop fr (f64-vec-make (fx* nf nb) 0.0) (f64-vec-make nb 0.0) 0 nf 0 nb)
-           ((res/Err e) (err-f e))
-           ((res/Ok d) (if (dc/dsp-all-finite-p d) (res/Ok (make-dspframes nf nb d)) (err-f "dsp: numerical overflow (power exceeds the f64 range)"))))))))
+       (let* ((nb (fx+ (fxshr n-fft 1) 1)) (nf (framing-frames fr))
+              (k (dc/dsp-choose-par-strips nf (fx* nf n-fft) 262144 4 16)))
+         (if (fx<= k 1)
+           (stft-power-seq fr nf nb)
+           (let* ((rgs (chunk-ranges 0 k nf nil))
+                  (parts (pmap-vec
+                           (lambda ((rg (pair i64 i64))) -> f64-vec
+                             (match (power-loop fr (f64-vec-make (fx* (cdr rg) nb) 0.0) (f64-vec-make nb 0.0)
+                                                (car rg) (fx+ (car rg) (cdr rg)) (car rg) nb)
+                               ((res/Err _e) (f64-vec-make 0 0.0))
+                               ((res/Ok d) (if (dc/dsp-all-finite-p d) d (f64-vec-make 0 0.0)))))
+                           rgs)))
+             (if (stft-flat-ok? parts rgs 0 k nb)
+               (res/Ok (make-dspframes nf nb (dc/dsp-gather-f64-chunks parts 0 k (f64-vec-make (fx* nf nb) 0.0) 0)))
+               (match (power-loop fr (f64-vec-make (fx* nf nb) 0.0) (f64-vec-make nb 0.0) 0 nf 0 nb)
+                 ((res/Err e) (err-f e))
+                 ((res/Ok _d) (err-f "dsp: numerical overflow (power exceeds the f64 range)"))))))))))
 
   ;; Band energies of one power frame using compact sparse (fb . spans3) filterbank.
   (def- mel-apply ((p &f64-vec) (fb f64-vec) (spans i64-vec) (b i64) (nm i64) (out !f64-vec) (o i64)) -> !f64-vec
@@ -1634,13 +1676,15 @@
       ((fx< i n) (row-dot a ao b bo (fx+ i 1) n4 n (f64+ s0 (f64* (f64-vec-ref a (fx+ ao i)) (f64-vec-ref b (fx+ bo i)))) s1 s2 s3))
       (t (f64+ (f64+ s0 s1) (f64+ s2 s3)))))
 
-  ;; Applies the basis to every row of d.
-  (def- dct-rows ((d f64-vec) (basis f64-vec) (out !f64-vec) (r i64) (rows i64) (k i64) (n-out i64) (n i64)) -> !f64-vec
+  ;; Applies the basis to rows [r, r1) of d, writing into out starting at row offset (r - r0).
+  (def- dct-rows-range ((d f64-vec) (basis f64-vec) (out !f64-vec) (r i64) (r1 i64) (r0 i64) (k i64) (n-out i64) (n i64)) -> !f64-vec
     (cond
-      ((fx>= r rows) out)
-      ((fx>= k n-out) (dct-rows d basis out (fx+ r 1) rows 0 n-out n))
-      (t (dct-rows d basis (f64-vec-set out (fx+ (fx* r n-out) k) (row-dot basis (fx* k n) d (fx* r n) 0 (fx- n (fxand n 3)) n 0.0 0.0 0.0 0.0))
-                   r rows (fx+ k 1) n-out n))))
+      ((fx>= r r1) out)
+      ((fx>= k n-out) (dct-rows-range d basis out (fx+ r 1) r1 r0 0 n-out n))
+      (t (dct-rows-range d basis
+                         (f64-vec-set out (fx+ (fx* (fx- r r0) n-out) k)
+                                      (row-dot basis (fx* k n) d (fx* r n) 0 (fx- n (fxand n 3)) n 0.0 0.0 0.0 0.0))
+                         r r1 r0 (fx+ k 1) n-out n))))
 
   ;; Orthonormal DCT-II of every row, keeping the first n-out coefficients (scipy.fft.dct(type=2, norm='ortho')).
   (def dsp-dct2-ortho ((s DspFrames) (n-out i64)) -> (res/Result DspFrames str)
@@ -1658,7 +1702,17 @@
         (t (let* ((basis (dct-basis (f64-vec-make (fx* n-out n) 0.0)
                                     (dct-table (f64-vec-make (fx* 4 n) 0.0) 0 (fx* 4 n) (f64/ (dc/dsp-pi) (f64 (fx* 2 n))))
                                     0 0 n-out n (f64sqrt (f64/ 1.0 (f64 n))) (f64sqrt (f64/ 2.0 (f64 n)))))
-                  (out (dct-rows d basis (f64-vec-make (fx* rows n-out) 0.0) 0 rows 0 n-out n)))
+                  (kp (if (and (fx>= n-out 8) (fx>= (fx* n n-out) 1024))
+                        (dc/dsp-choose-par-strips rows (fx* total n-out) 1048576 8 16)
+                        1))
+                  (out (if (fx<= kp 1)
+                         (dct-rows-range d basis (f64-vec-make (fx* rows n-out) 0.0) 0 rows 0 0 n-out n)
+                         (let ((parts (pmap-vec
+                                        (lambda ((rg (pair i64 i64))) -> f64-vec
+                                          (dct-rows-range d basis (f64-vec-make (fx* (cdr rg) n-out) 0.0)
+                                                          (car rg) (fx+ (car rg) (cdr rg)) (car rg) 0 n-out n))
+                                        (chunk-ranges 0 kp rows nil))))
+                           (dc/dsp-gather-f64-chunks parts 0 kp (f64-vec-make (fx* rows n-out) 0.0) 0)))))
              (if (dc/dsp-all-finite-p out) (res/Ok (make-dspframes rows n-out out)) (err-f "dsp: numerical overflow")))))))
 
   ;; MFCCs from a dB mel spectrogram: orthonormal DCT-II over the mel axis, first n-mfcc coefficients.
@@ -1856,15 +1910,16 @@
                ((fx> (len (dc/dsp-check-work w (fx+ nt 1200) lim)) 0) (res/Err "dsp: work exceeds limit"))
                (t (res/Ok (yin-frame x 0 w (car lags) (cdr lags) (yin-k) sr threshold)))))))))
 
-  ;; Per-frame YIN pitches for frames of frame samples every hop samples.
-  (def- yin-track-loop ((x f64-vec) (out !f64-vec) (f i64) (nf i64) (hop i64) (w i64) (lags (pair i64 i64)) (sr f64) (thr f64))
-      -> !f64-vec
-    (if (fx>= f nf)
+  ;; Per-frame YIN pitches for frames [f, f1) written into out starting at (f - f0).
+  (def- yin-track-range ((x f64-vec) (out !f64-vec) (f i64) (f1 i64) (f0 i64) (hop i64) (w i64)
+                         (lags (pair i64 i64)) (sr f64) (thr f64)) -> !f64-vec
+    (if (fx>= f f1)
       out
-      (yin-track-loop x (f64-vec-set out f (yin-frame x (fx* f hop) w (car lags) (cdr lags) (yin-k) sr thr))
-                      (fx+ f 1) nf hop w lags sr thr)))
+      (yin-track-range x (f64-vec-set out (fx- f f0) (yin-frame x (fx* f hop) w (car lags) (cdr lags) (yin-k) sr thr))
+                       (fx+ f 1) f1 f0 hop w lags sr thr)))
 
   ;; YIN pitch track: one estimate (Hz, 0.0 unvoiced) per frame of frame samples, every hop samples.
+  ;; Parallelizes frame strips via pmap-vec on large signals (bit-identical to sequential evaluation).
   (def dsp-yin-track ((x f64-vec) (sr f64) (frame i64) (hop i64) (fmin f64) (fmax f64) (threshold f64)) -> (res/Result f64-vec str)
     (let* ((lim (dc/dsp-default-limits)) (ex (dc/dsp-check-signal x lim)) (ey (yin-check (f64-vec-len x) sr fmin fmax threshold)))
       (cond
@@ -1877,4 +1932,12 @@
                (let ((nf (fx+ 1 (fx/ (fx- (f64-vec-len x) frame) hop))))
                  (if (fx> (len (dc/dsp-check-work (fx* nf w) (fx+ nt 1200) lim)) 0)
                    (err-v "dsp: work exceeds limit")
-                   (res/Ok (yin-track-loop x (f64-vec-make nf 0.0) 0 nf hop w lags sr threshold)))))))))))
+                   (let ((k (dc/dsp-choose-par-strips nf (fx* (fx* nf w) nt) 2097152 4 16)))
+                     (if (fx<= k 1)
+                       (res/Ok (yin-track-range x (f64-vec-make nf 0.0) 0 nf 0 hop w lags sr threshold))
+                       (let ((parts (pmap-vec
+                                      (lambda ((rg (pair i64 i64))) -> f64-vec
+                                        (yin-track-range x (f64-vec-make (cdr rg) 0.0)
+                                                         (car rg) (fx+ (car rg) (cdr rg)) (car rg) hop w lags sr threshold))
+                                      (chunk-ranges 0 k nf nil))))
+                         (res/Ok (dc/dsp-gather-f64-chunks parts 0 k (f64-vec-make nf 0.0) 0))))))))))))))

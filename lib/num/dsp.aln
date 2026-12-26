@@ -24,7 +24,7 @@
           dsp-firwin-kaiser dsp-kaiserord dsp-fir-filter dsp-resample-poly dsp-resample-poly-scipy dsp-resample-poly-kaiser dsp-resample-poly-par
           dsp-convolve-direct dsp-fft-convolve dsp-fft-convolve-mode dsp-fft-convolve-par
           dsp-frames-rows dsp-frames-cols dsp-frames-data dsp-hz-to-mel dsp-mel-to-hz dsp-mel-filterbank
-          dsp-stft-power dsp-mel-spectrogram dsp-mel-spectrogram-par dsp-power-to-db dsp-mfcc dsp-yin-pitch dsp-yin-track
+          dsp-stft-power dsp-stft-power-par dsp-mel-spectrogram dsp-mel-spectrogram-par dsp-power-to-db dsp-mfcc dsp-yin-pitch dsp-yin-track
           dsp-osc-sine dsp-osc-blep-saw dsp-osc-blep-square dsp-adsr
           dsp-compress dsp-limit
           dsp-rms dsp-peak dsp-rms-dbfs dsp-peak-dbfs dsp-snr-db dsp-thd dsp-lufs dsp-k-weighting
@@ -168,6 +168,9 @@
 
   ;; Centered STFT power spectrogram.
   (def dsp-stft-power ((x f64-vec) (n-fft i64) (hop i64)) -> (res/Result dsx/DspFrames str) (dsx/dsp-stft-power x n-fft hop))
+
+  ;; Parallel centered STFT power spectrogram over flat f64-vec strips via pmap-vec (bit-identical to dsp-stft-power).
+  (def dsp-stft-power-par ((x f64-vec) (n-fft i64) (hop i64)) -> (res/Result dsx/DspFrames str) (dsx/dsp-stft-power-par x n-fft hop))
 
   ;; Mel power spectrogram [frames x n-mels].
   (def dsp-mel-spectrogram ((x f64-vec) (sr f64) (n-fft i64) (hop i64) (n-mels i64) (fmin f64) (fmax f64) (htk bool))

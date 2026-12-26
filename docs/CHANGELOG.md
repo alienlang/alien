@@ -303,6 +303,98 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   unrolled XXH32 stripes, 32-bit packed ADC loads, and unfused NEON `f64` RNG diversity filtering, gated strictly off
   `-Os` (`<= 0 B` `-Os` `.text` delta and `+0 B` on `hello_darwin_a64` Gate 1/2), with full x86-64/AArch64 parity
   coverage in `tests/multi_target/aarch64/a64_rt_num_vec_test.aln`.
+- Scaled `lib/num/` multi-core numerical pipelines across T=1, T=4, T=8, and T=16 with threshold-safe
+  `<= 16`-strip `pmap-vec` dispatch and 100% bit-exact (`f64->bits`) parity vs `471c84e931e3` (interleaved median
+  of 3 reps on 16 pinned x86-64 cores):
+  - `lib/num/dsp.aln`, `lib/num/dsp_spectral.aln`, `lib/num/dsp_core.aln`: zero-box flat `f64-vec` frame/row strip
+    parallelism for `dsp-yin-track` (`262,144` samples `2048/512`: `15.15x` warm / `10.47x` cold at T=16, `7.85x` at
+    T=8, `3.95x` at T=4, `1.00x` at T=1, `1.06x` nested 16-way `pmap-vec`), `dsp-dct2-ortho` (`2048 x 128 -> 128`:
+    `7.72x` warm / `2.94x` cold at T=16, `5.50x` at T=8, `3.28x` at T=4, `0.97x` T=1 gather-copy tradeoff, `1.06x`
+    nested; gated on `n-out >= 8` and `n * n-out >= 1024` so skinny `90000 x 12 -> 1` stays sequential at `1.02x`
+    cold, with a candid `0.68x` cold pool-init tradeoff on narrow-output `8192 x 128 -> 8`), new explicit
+    `dsp-stft-power-par` (`1,048,576` samples `2048/512`: `5.04x` warm / `5.33x` cold at T=16, `4.07x` at T=8,
+    `2.96x` at T=4; `0.82x` at T=1 due to strip gather, while sequential `dsp-stft-power` stays `1.01x` at T=1,
+    `1.06x` nested, and `+40 B` / `+0.013%` `-Os` scalar ELF size vs base by keeping `pmap-vec` completely out of the
+    scalar call graph), and coarsened `ola-par-4s` (`k = 16` for `nb > 64` with `h + 24` L1D padding: `1M x 1024` IR
+    `1.20x` warm / `2.16x` cold at T=16, `1.04x` / `1.50x` at T=8, `1.05x` / `1.71x` at T=4; `1M x 16384` IR `1.16x`
+    warm / `1.45x` cold at T=16).
+  - `lib/num/sparse_spmm.aln` + `lib/num/sparse_core.aln`: unified work-balanced parallel Gustavson `csr-spmm`
+    (split cleanly into `num.sparse_spmm` to stay under the 2,000-line cap while preserving all upstream `sparse_core`
+    SpOp/grid2d/SELL-12 optimizations) dropping per-row heapsort, radix sort, and dense column scans in favor of
+    in-place insertion sort (`nt <= 32`), zero-sort pre-sorted detection (`spmm-sorted-p` for ascending columns such
+    as `A * dense B`), and cache-bounded 64K-entry chunked linear O(nnz + ncb) in-place double-transpose per parallel
+    strip (with tail-called `spmm-finish-dt` on sequential fallback and compact `SpmmCtx` keeping `bi`/`bd` directly
+    in registers). `spmm-choose-strips` searches `ns in [4, 36]` (checking both `ceil(nr/ns)` and `floor(nr/ns)`
+    strip sizes to maximize concurrent wave width `W in [4, 16]` with fewest waves and zero-LOS `< 1 MiB` strips
+    where feasible). In `spmm-par`, Phase 1 runs exact post-cancellation counting (`spmm-count-exact` in the identical
+    summation order as `spmm-loop`, wave-capped to `min(ns, 16)` when `16 * ncb + 48 <= 120 KiB` and `4` otherwise so
+    Phase 1 never maps extra `8 MiB` worker old-gen blocks beyond Phase 2's active workers), catching `f64` overflow
+    and `sparse-max-nnz` with zero output allocation, skipping Phase 2 completely on `0`-nnz full cancellation, and
+    sizing exact final `(cp, ci, cd)` once with zero temporary over-allocated output buffer or trim copy on partial
+    cancellation; `spmm-strip-numeric` short-circuits `cap <= 0` strips without allocating accumulators, Phase 2
+    streams each wave directly in place into exact final `(cp, ci, cd)` (dropping `wparts` via tail call before the
+    next wave), and Phase 2 falls back directly to sequential via exported `spmm-phase2-admit?` whenever exact
+    concurrent extra parallel scratch exceeds `64 MiB`. `spmm-strip-metrics` / `spmm-wave-extra-bytes` /
+    `spmm-par-extra-wave` ALWAYS sum the true concurrent overlap on BOTH allocators: on the default allocator
+    (`ALIEN_MAX_HEAP` unset), ALL `ns` retained result LOS slabs (`sum-los`) PLUS `W` active workers' `8 MiB` old-gen
+    blocks (whenever non-LOS worker allocs exceed the `120 KiB` soft nursery), worker LOS scratch, `xf` transfer
+    blocks, and `W` wave-decoded strips; on non-LOS `ALIEN_MAX_HEAP`, `W` active workers' `8 MiB` old-gen blocks +
+    full `xf` transfer blocks (`+ 4 MiB` at `>= 16 MiB`) + `W` wave-decoded strips. Possible double-transpose scratch
+    is charged for every positive `cap > 0` (keeping only `cap == 0` zero-cost, because `spmm-loop` triggers double
+    transpose whenever a row touches `>= 33` unsorted columns prior to cancellation). Verified 5/5 runs each via
+    prewarmed T=16 `strace -f -e mmap,munmap` on BOTH default (`ALIEN_MAX_HEAP` unset) and `ALIEN_MAX_HEAP=1073741824`
+    (all 120/120 runs `<= 64.00 MiB` extra parallel scratch, 100% bit-exact vs `origin/main` across T=1 and T=16):
+    `58,000 x 3 * 3 x 5,680` partial cancellation (`nnz=114`, rows touching `>= 33` unsorted cols before cancelling,
+    `ns=32, W=7`) `56.00 MiB` on both allocators (down from `128.00 MiB`); `21,772 x 7 * 7 x 128` partial cancellation
+    `B[0,0]=7.0` (`nnz=21,772`) `0.00 MiB` on both allocators (down from `70.01 MiB` before exact Phase 1);
+    `21,772 x 7 * 7 x 128` 1-surviving-row (`nnz=128`) `0.00 MiB` on both; `21,772 x 7 * 7 x 128` full cancellation
+    (`nnz=0`, `0` Phase-2 waves) `0.00 MiB` on both; `21,772 x 7 * 7 x 128` streamed overflow (`Err`) `0.00 MiB` on
+    both; `10k x 10k` deg=20 full cancellation (`nnz=0`) `0.00 MiB` and partial cancellation (`nnz=100,000`)
+    `56.00 MiB` on both; `10k x 10k` deg=20 dense (`ns=32, W=4`, `0` strip LOS) `48.00 MiB` (`50.30 MiB` incl. GC
+    mark-bitmap) on default and `48.01 MiB` on `1G`; `16,369 x 7 * 7 x 128` dense (`ns=30, W=6`, `0` LOS) `48.01 MiB`
+    on both; `21,772 x 7 * 7 x 128` dense (`ns=36, W=6`, `0` LOS) `48.01 MiB` on both; `2k x 2k` deg=150 (`ns=32,
+    W=4`, `0` LOS) `48.01 MiB` (`51.44 MiB` incl. GC mark-bitmap) on default and `48.01 MiB` on `1G`; and `20k x 20k`
+    deg=12 (`ns=12, W=4`) `56.21 MiB` on default and `48.01 MiB` on `1G`.
+    Interleaved 3x5-rep warm medians on 16 pinned x86-64 cores vs `origin/main` (`4f0101db90`):
+    `16,369 x 7 * 7 x 128` (`ns=30, W=6`) `4.43x` at T=16 (`3.86x` T=8, `3.54x` T=4, `1.32x` T=1);
+    `21,772 x 7 * 7 x 128` (`ns=36, W=6`) `4.19x` at T=16 (`4.83x` T=8, `3.51x` T=4, `1.32x` T=1); `2k x 2k`
+    deg=150 (`ns=32, W=4`) `4.63x` at T=16 (`4.74x` T=8, `4.08x` T=4, `1.14x` T=1); `10k x 10k` deg=12 (`ns=8,
+    W=4`) `2.68x` at T=16 (`2.91x` T=8, `2.93x` T=4, `1.10x` T=1); `10k x 10k` deg=20 random-column (`ns=32, W=4`)
+    `3.34x` at T=16 (`3.31x` T=8, `3.13x` T=4, `1.14x` T=1); candid T=1 multi-strip tradeoffs (`0.78x-0.90x` on `20k`,
+    `10k deg=12` cold/varied shapes, and skewed `2k`, plus wider/lower-degree random-column matrices: `20k x 20k`
+    deg=12 `ns=12, W=4` `2.72x` at T=16 / `0.77x` T=1, `10k x 10k` deg=8 `ns=4, W=4` `par-1fork` `2.14x` at T=16 /
+    `0.86x` T=1, `10k x 10k` deg=7 `ns=4, W=4` `par-1fork` `2.07x` at T=16 / `0.89x` T=1); sequential fallbacks
+    above the `64 MiB` cap or wide-matrix `work >= 10 * ns * ncb` gate stay at baseline (`0.00 MiB` parallel scratch
+    on `43,663 x 7 * 7 x 128`, `10k x 10k` deg=24, `20k x 20k` deg=20, `40k x 40k` deg=9, `60k x 70k` deg=8).
+  - `lib/num/fft.aln` + `lib/num/fft_plan.aln`: new explicit `stft-par` over packed `[re | im]` flat `f64-vec` strips
+    (`1,048,576` samples `2048/512`: `4.3x-5.37x` warm / `4.52x` cold at T=16, `4.59x` at T=8, `3.00x` at T=4;
+    `0.71x` warm / `0.51x` cold at T=1 due to strip pack/unpack and pool init, while sequential `stft` stays
+    `0.99x-1.04x` at T=1..16, `1.02x` nested, and `+32 B` / `+0.010%` `-Os` scalar ELF size vs base via dedicated
+    `stft-prepare` + `stft-frames-loop` with zero `pmap-vec` references) and parallel arbitrary non-power-of-two
+    `fft2-par`/`ifft2-par` (`500 x 500`: `7.30x` warm / `6.86x` cold at T=16, `5.25x` at T=8, `3.44x` at T=4,
+    `1.00x` warm / `0.93x` cold at T=1).
+  - `tests/stdlib/math/{fft,scicomp}_test.aln`, `tests/stdlib/media/dsp_test.aln`: independent oracle, deterministic
+    `<= 64 MiB` admission-decision tests (`spmm-choose-strips` / `spmm-strip-extra-bytes` / `spmm-strip-extra-upper`
+    / `spmm-strips-total-bytes` / `spmm-wave-extra-bytes` / `spmm-phase2-admit?`), default-allocator concurrent
+    worker-old-gen + LOS regression (`10k x 10k` deg=20 rejecting `ns=15/W=5` at `80.23 MiB > 64 MiB` and admitting
+    zero-LOS `ns=32/W=4` at `53.61 MiB <= 64 MiB`), production Phase-2 wave-cap enforcement via `spmm-run-with-plan`
+    verifying exact `(mode, ns, wave-w)` on `10k20` (`32, 4`), `21,772` dense (`36, 6`), `21,772` full-cancel
+    (`36, 0`), and `16,369` dense (`30, 6`) so bypassing wave batching (`w2 = ns`) fails immediately, exact Phase-1
+    partial-cancellation & streamed wave edge tests (`21,772` `B[0,0]=7.0` with `nnz=21,772`, 1-surviving-row with
+    `nnz=128` + trailing all-zero waves, all-zero wave sandwiched between non-empty waves 0 & 2 with `nnz=256`,
+    overflow inside streamed `par-2phase` caught with `0` Phase-2 waves, and `58,000 x 3 * 3 x 5,680` partial
+    cancellation with `nt=34 >= 33` unsorted columns canceling to `nnz=114` enforcing `W <= 7` and bit-exact CSR),
+    reachable Phase-2 sequential fallback
+    witness (`1400 x 1 * 1 x 35,000` via `csr-spmm-with-mode` verifying `'seq-p2-fallback` + `csr-validate` +
+    `A*(B*x)` through the sole production call site, killing both a `1 GiB` call-site bypass mutant and a
+    fallback-to-`Err` mutant), sequential double-transpose mutant killer (`32 x 32 * 32 x 16,000` with 40
+    non-monotonic columns/row verified via `csr-validate`, killing removal of `spmm-finish-dt`), `21,772 x 7 * 7 x 128`
+    full cancellation (`0` stored entries), varied-length parallel chunked double-transpose (`33, 34, 41, 65, 100`
+    nonzeros), sequential wide `ncb = 70,000` (`cols 65537..68317`, `nt = 140`), partial cancellation (`nt > 32 -> 8`),
+    2-phase `work > sparse-max-nnz` (`Ok`, `Err`), sequential & parallel SpMM overflow guards, wave-batched
+    `<= 64 MiB` boundaries (`43,663 x 7 * 7 x 128` and `60k x 70k` deg=8 rejected to `ns=1`), `> 75%` dominant-row
+    fallback, all-strip STFT power, all-row DCT-II, and long-kernel `nb >= 8` OLA coverage verified across `-O1`,
+    `-O2`, `GC64K`, AArch64 QEMU, and `ALIEN_POOL_MAX_WORKERS=1,4,8,16`.
 - Improved AArch64 NEON/FP code generation and media/checksum leaf kernels across `src/be/a64/` (`xa_be_a64_prog_a.aln`,
   `xa_be_a64_prog_b.aln`, `xa_be_a64_r5_leaf.aln`, `xa_be_a64_media_leaf.aln`, `xa_be_a64_api_b.aln`): added
   `v-dup-elt` CSE/hoisting, indexed `FMUL`/`FMLA` lane folding, Q-register `LDP`/`STP` pairing, `FADDP`/`FCVTL2`
