@@ -6,6 +6,15 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- Optimized AArch64 instruction selection and terminator lowering across `src/be/a64/` (`xa_be_a64_isel_a.aln`,
+  `xa_be_a64_isel_b.aln`, `xa_be_a64_term.aln`): added constant multiply strength reductions (`-2^k`, `2^k-1`,
+  `(2^k+1)*2^s`), ALU identity and `(-1 - x) -> mvn` folding, unsigned `pow2`/`(2^k-1)` `tst-bm` and `tbz #63`
+  comparisons, `csinc`/`csinv` immediate-arm selection, `f32`/`f64` zero compares (`fcmp #0.0`), sign-mask bitcast
+  `fabs`/`fneg` and direct `frint*`, `v.broadcast -1 -> movi #0xff`, live `subs+br` and `and+gt/le -> cbz/cbnz`,
+  safe `shr+and+eq -> tbz` (guarded for bigint shifts `>= 2^60`), and compact sparse/dense switch lowering
+  (`hello_darwin_a64 -O2` `-52 B` `__text` / `-48 B` file, `bench/pathfind/driver.aln` `-60 B` `-Os` / `-276 B` `-O2`,
+  `0` x86-64 template drift); verified by `tests/multi_target/aarch64/a64_isel_term_opt_test.aln` (both GNU and LLVM
+  `objdump`, isolated per-probe raw AIR-L QEMU execution, and `alien-ir-verify --arch aarch64 --strict-binding`).
 - Added native Hopper `sm_90a` PTX 8.5 support (with forward-compatible `sm_90` selection on Blackwell) across
   the Pure-Alien RecSys Fullstack (v1+v2) and Oblivious GBDT GPU modules, added `lib/recsys_mods/cuda_gbdt_oblivious_sm90a.aln`
   (64 KiB dynamic SMEM histogram, exact `s64` warp-shuffle split finder with 128-bit/106-bit double-double gain accumulation,
