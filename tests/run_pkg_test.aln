@@ -4083,12 +4083,15 @@
       (r run-marker-check "xml hot kernels x86-64 -O2 --fail-on-opt-fallback"
         (alien "-O2" "--target" "x86-64-linux" "--check-only" "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file"
           "tests/stdlib/formats/markup/xml_test.aln" "--opt-notes" "--fail-on-opt-fallback" "--opt-notes-fn"
-          "data.xml/parse-ns-sub,data.xml/read-ns-attrs-fast,data.xml/avt-hit,data.xml/avt-hash,data.xml/train-tag,data.xml/parse-ns-root-hot") nil nil)
+          "data.xml/parse-ns-sub,data.xml/read-ns-attrs-fast,data.xml/avt-hit,data.xml/avt-hash,data.xml/train-tag,data.xml/parse-ns-root-hot,data.xml/read-text-rewritten,data.xml/plain-end-attr,data.xml/scan-text-swar,data.xml/scan-esc-u64,data.xml/emit-loop,data.xml/emit-attrs,data.xml/emit-escaped") nil nil)
       (r run-marker-check "xml hot kernels aarch64 -O2 --fail-on-opt-fallback"
         (alien "-O2" "--target" "aarch64-linux" "--check-only" "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file"
           "tests/stdlib/formats/markup/xml_test.aln" "--opt-notes" "--fail-on-opt-fallback" "--opt-notes-fn"
-          "data.xml/parse-ns-sub,data.xml/read-ns-attrs-fast,data.xml/avt-hit,data.xml/avt-hash,data.xml/train-tag,data.xml/parse-ns-root-hot") nil nil)
+          "data.xml/parse-ns-sub,data.xml/read-ns-attrs-fast,data.xml/avt-hit,data.xml/avt-hash,data.xml/train-tag,data.xml/parse-ns-root-hot,data.xml/read-text-rewritten,data.xml/plain-end-attr,data.xml/scan-text-swar,data.xml/scan-esc-u64,data.xml/emit-loop,data.xml/emit-attrs,data.xml/emit-escaped") nil nil)
       (ra run-modes "xml --strict-types --caps none" "tests/stdlib/formats/markup/xml_test.aln" strict "ALL_TESTS_PASSED" all)
+      (ra run-modes "xml swar parity --strict-types --caps none" "tests/stdlib/formats/markup/xml_swar_parity_test.aln" strict "ALL_TESTS_PASSED" all)
+      (rat run-pure-a64 "xml_swar_parity" "tests/stdlib/formats/markup/xml_swar_parity_test.aln")
+      (rat run-pure-wasm32-compact "xml_swar_parity" "tests/stdlib/formats/markup/xml_swar_parity_test.aln")
       (ra run-modes "textfmt_opt_regress --strict-types --caps none" "tests/stdlib/formats/textfmt_opt_regress_test.aln" strict "ALL_TESTS_PASSED" all)
       (rat run-pure-a64 "textfmt_opt_regress" "tests/stdlib/formats/textfmt_opt_regress_test.aln")
       (rat run-pure-wasm32-compact "textfmt_opt_regress" "tests/stdlib/formats/textfmt_opt_regress_test.aln")
