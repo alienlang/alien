@@ -138,7 +138,7 @@
     (sp "alien_plan_muon_pre_norm_bf16" (muon-ps) '(".shared .align 8 .b8 s_part[64]") '(".reqntid 256, 1, 1")
         '("ld.global.f64" "sqrt.rn.f64" "div.rn.f64" "cvt.rn.f32.f64" "cvt.rn.bf16.f32"))
     (sp "alien_plan_muon_gns_gemm_bf16" (muon-ps)
-        '(".shared .align 16 .b8 s_pt[3072]" ".shared .align 16 .b8 s_qt[3072]") '(".reqntid 128, 1, 1")
+        '(".shared .align 16 .b8 s_pt[10240]" ".shared .align 16 .b8 s_qt[10240]") '(".reqntid 128, 1, 1")
         '("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32" "bar.sync 0;"))
     (sp "alien_plan_muon_post_bf16" (muon-ps) nil '(".reqntid 256, 1, 1")
         '("ld.global.f64" "setp.ge.f64" "setp.lt.f32" "cvt.rn.bf16.f32"))

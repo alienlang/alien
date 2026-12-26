@@ -255,12 +255,10 @@
 (def- rt-ok! ((tag str) (r any)) -> any
   (if (and (pairp r) (eq (car r) 'ok)) (cdr r) (error (cat tag ": " (str r)))))
 
-;; Locates the alien-ml-rt daemon binary from ALIEN_ML_RT_BIN or ext/ml/build/alien-ml-rt.
-(def- find-rt-bin () -> str (!fs-ro !exec !try)
+;; Locates the alien-ml-rt daemon binary from ALIEN_ML_RT_BIN or rt/rt-build-daemon.
+(def- find-rt-bin () -> str (!fs !fs-ro !exec !try)
   (let ((eb (sh/getenv-or "ALIEN_ML_RT_BIN" "")))
-    (cond ((fx> (len eb) 0) eb)
-          ((sh/exec-p "ext/ml/build/alien-ml-rt") "ext/ml/build/alien-ml-rt")
-          (t (error "alien-ml-rt binary not found")))))
+    (if (fx> (len eb) 0) eb (str (rt-ok! "rt-build-daemon" (rt/rt-build-daemon "." nil))))))
 
 ;; Asserts |a - b| <= tol.
 (def- assert-close ((msg str) (a f64) (b f64) (tol f64)) -> bool

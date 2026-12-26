@@ -1420,19 +1420,20 @@
     ((f64= (at v i) (car want)) (f32-exact-list-p v (cdr want) (fx+ i 1)))
     (t nil)))
 
-(def- gate4-cpu-daemon-and-caps! ((cc str) (dir str)) -> bool (!io !fs !fs-ro !net !exec !try)
+;; Resolves live CPU daemon binary via ALIEN_ML_RT_BIN or verified rt/rt-build-daemon cache.
+(def- resolve-rt-bin! () -> str (!io !fs !fs-ro !exec)
+  (let ((eb (sh/getenv-or "ALIEN_ML_RT_BIN" "")))
+    (if (and (fx> (len eb) 0) (sh/exec-p eb))
+      eb
+      (let ((br (rt/rt-build-daemon "." nil)))
+        (check! (cat "Gate 4 rt-build-daemon failed: " (str br)) (eq (car br) 'ok))
+        (str (cdr br))))))
+
+(def- gate4-cpu-daemon-and-caps! ((dir str)) -> bool (!io !fs !fs-ro !net !exec !try)
   (check-module-loc-caps! "ext/ml/kernels/rt_w8b_cuda_core_leaves_a.aln")
   (check-module-loc-caps! "ext/ml/kernels/rt_w8b_cuda_core_leaves_b.aln")
   (check-module-loc-caps! "ext/ml/kernels/rt_w8b_cuda_core_leaves_c.aln")
-  (let* ((exe (if (sh/file-p "ext/ml/build/alien-ml-rt")
-                "ext/ml/build/alien-ml-rt"
-                (let* ((w2 (rb/w2-leaf-flags "." dir))
-                       (out (sh/path-join dir "alien_ml_rt_w8b_cpu"))
-                       (cr (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math"
-                                                      "-Wall" "-Wextra" "-Werror" "ext/ml/alien_ml_rt.c")
-                                                (append w2 (list "-o" out "-pthread" "-ldl" "-lm"))) "")))
-                  (check! (cat "Gate 4 standalone CPU build failed: " (at cr 2)) (fx= (at cr 0) 0))
-                  out)))
+  (let* ((exe (resolve-rt-bin!))
          (boot (sh/exec-cmd (list "/bin/sh" "-c"
                                   "\"$1\" --backend cpu >\"$2\" 2>&1 & p=$!; for i in 1 2 3 4 5 6 7 8 9 10; do grep -q READY \"$2\" && break; sleep 0.1; done; kill \"$p\" 2>/dev/null || true; wait \"$p\" 2>/dev/null || true; cat \"$2\""
                                   "sh" exe (sh/path-join dir "ready.log")) ""))
@@ -1476,7 +1477,7 @@
                (gate1-fail-closed! cc dir)
                (let ((objs (gate2-audit! cc dir darwin x64)))
                  (gate3-parity-fuzz! cc dir objs)
-                 (gate4-cpu-daemon-and-caps! cc dir)
+                 (gate4-cpu-daemon-and-caps! dir)
                  t)))))
     (sh/rm-rf dir)
     (if (not (eq (at res 0) 'ok))

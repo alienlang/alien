@@ -21,6 +21,7 @@
 (import sjson :as sj)
 (import testkit :as tk)
 (import ml.llama3_tokenizer :as l3t)
+(import ml.runtime :as rt)
 (import ml.tp4_oai_server :as srv)
 (import ml_llm_test_helpers :only (iota))
 (import ml_llm_pure_helpers :only (bad-blocks cb mark-add))
@@ -566,10 +567,15 @@
 (def- live-server! ((ckpt str) (tmp str)) -> bool (!io !fs !fs-ro !exec !try)
   (let* ((ready (cat tmp "/ready")) (stopf (cat tmp "/stop"))
          (port0 (str (fx+ 31000 (fxmod (fxand (sys-time-ns) 1048575) 2000))))
+         (eb (sh/getenv-or "ALIEN_ML_RT_BIN" ""))
+         (rt-bin (if (fx> (len eb) 0)
+                   eb
+                   (let ((br (rt/rt-build-daemon "." nil)))
+                     (if (eq (car br) 'ok) (str (cdr br)) (error (cat "rt-build-daemon failed: " (str (cdr br))))))))
          (ph (proc-spawn (list "/usr/bin/env" "ALIEN_ML_SHM=0" "CUDA_VISIBLE_DEVICES=0,1,2,3" "build/alien-run" "--lib-dir" "lib"
                                "tools/scripts/alien-ml-serve.aln" "--model" ckpt "--vram-gb" "24" "--port" port0
                                "--max-seqs" "8" "--max-ctx" "1024" "--nblocks" "256" "--tmax" "256"
-                               "--rt-bin" (sh/getenv-or "ALIEN_ML_RT_BIN" "build/alien-ml-rt")
+                               "--rt-bin" rt-bin
                                "--ready-file" ready "--stop-file" stopf)))
          (port (wait-ready ready 3000))
          (lr (xa-try (lambda () (progn (check! "live server became ready" (fx> (len port) 0)) (live-requests! port)))))

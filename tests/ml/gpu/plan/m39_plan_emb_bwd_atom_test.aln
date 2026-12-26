@@ -373,13 +373,15 @@
 
 ;; Sets session-local tracing, capture, and optional extra env on the mock daemon.
 (def- mock-launcher-ex! ((tmp str) (name str) (log str) (extra str)) -> str (!fs !fs-ro !exec !try)
-  (let ((launcher (sh/path-join tmp name)))
+  (let* ((launcher (sh/path-join tmp name))
+         (eb (sh/getenv-or "ALIEN_ML_RT_BIN" ""))
+         (rt-bin (if (fx> (len eb) 0) eb (ok! "build daemon" (rt/rt-build-daemon "." nil)))))
     (sh/write-atomic launcher
       (cat "#!/bin/sh\nALIEN_ML_ALLOW_MOCK=1 ALIEN_ML_MOCK_CUDA_TRACE=1 " extra
            " ALIEN_ML_MOCK_CUDA_LOG=" (quoted log)
            " ALIEN_ML_CUDA_LIB=" (quoted (sh/path-join tmp "mock_libcuda.so"))
            " ALIEN_ML_CUBLAS_LIB=" (quoted (sh/path-join tmp "mock_libcublas.so"))
-           " exec " (quoted (sh/getenv-or "ALIEN_ML_RT_BIN" "ext/ml/build/alien-ml-rt")) " \"$@\"\n") 448)
+           " exec " (quoted rt-bin) " \"$@\"\n") 448)
     launcher))
 
 ;; Sets session-local tracing and capture options on the mock daemon.

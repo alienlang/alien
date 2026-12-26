@@ -1059,8 +1059,9 @@
 ;; Main test entrypoint.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
   (let* ((dir (sh/mktemp-dir "m18_w4b_tbe_sr_"))
-         (rt-bin (if (sh/exec-p "ext/ml/build/alien-ml-rt")
-                   "ext/ml/build/alien-ml-rt"
+         (eb (sh/getenv-or "ALIEN_ML_RT_BIN" ""))
+         (rt-bin (if (and (fx> (len eb) 0) (sh/exec-p eb))
+                   eb
                    (ok! "build daemon" (rt/rt-build-daemon "." nil))))
          (res (xa-try (lambda ()
                         (let ((sr-ptx (gate1-ptx-and-ptxas! dir)))

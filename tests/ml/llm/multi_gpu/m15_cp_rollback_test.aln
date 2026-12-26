@@ -48,13 +48,13 @@
     (cdr res)
     (error (cat label ": " (str res)))))
 
-;; Resolves the repo alien-ml-rt daemon binary.
-(def- find-rt-bin () -> str (!fs-ro !exec !try)
+;; Resolves the repo alien-ml-rt daemon binary via ALIEN_ML_RT_BIN or rt/rt-build-daemon.
+(def- find-rt-bin () -> str (!fs !fs-ro !exec !try)
   (let ((env (sh/getenv "ALIEN_ML_RT_BIN")))
-    (cond
-      ((and (stringp env) (fx> (len env) 0) (sh/exec-p env)) env)
-      ((sh/exec-p "ext/ml/build/alien-ml-rt") "ext/ml/build/alien-ml-rt")
-      (t (error "ext/ml/build/alien-ml-rt not found; run make ml-runtime first")))))
+    (if (and (stringp env) (fx> (len env) 0) (sh/exec-p env))
+      env
+      (let ((br (rt/rt-build-daemon "." nil)))
+        (if (eq (car br) 'ok) (str (cdr br)) (error (cat "rt-build-daemon failed: " (str (cdr br)))))))))
 
 ;; Asserts PT_RESOURCES slots/events/lists/epoch match exact expected values.
 (def- check-pt-res! ((sess rt/RtSession) (tag str) (exp-slots i64)) -> bool (!io !net !try)

@@ -1046,11 +1046,21 @@
         (print "[PASS] Gate 4b C2: live daemon verify bad poss[1]->BAD_ARGS verified")))
     t))
 
+;; Resolves live CPU daemon binary via ALIEN_ML_RT_BIN or verified rt/rt-build-daemon cache.
+(def- resolve-rt-bin! () -> str (!fs !fs-ro !exec)
+  (let ((eb (sh/getenv-or "ALIEN_ML_RT_BIN" "")))
+    (if (and (fx> (len eb) 0) (sh/exec-p eb))
+      eb
+      (let ((br (rt/rt-build-daemon "." nil)))
+        (if (eq (car br) 'ok)
+          (str (cdr br))
+          (error (cat "m18_w7_cpu_fused_fs_test FAIL: rt-build-daemon failed: " (str (cdr br)))))))))
+
 ;; Gate 4: runs live daemon regression tests + existing spec-run/verify-f32 runtime test.
 (def- gate4-live-daemon! () -> bool (!io !fs !fs-ro !net !exec !try)
   (let* ((al (find-tool "alien"))
-         (rt-bin "ext/ml/build/alien-ml-rt")
-         (_chk (chk! (cat "missing daemon binary (run make ml-runtime): " rt-bin) (sh/exec-p rt-bin)))
+         (rt-bin (resolve-rt-bin!))
+         (_chk (chk! (cat "missing daemon binary: " rt-bin) (sh/exec-p rt-bin)))
          (_g4a (gate4-pool-lazy! rt-bin))
          (_g4b (gate4-c1-c2-live! rt-bin))
          (r1 (sh/exec-env (list (cons "ALIEN_ML_RT_BIN" rt-bin))

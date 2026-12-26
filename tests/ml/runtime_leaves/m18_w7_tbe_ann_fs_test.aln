@@ -1107,6 +1107,16 @@
         (print "[OK] Gate 3c: Dynamic-pagesize SIGBUS (pre/post-CRC/post-val), H1/H2/L-1/C1-R2 TOCTOU, M4-R2 HNSW, H2 SIGFPE, H1 RPC verified")))
     t))
 
+;; Resolves live CPU daemon binary via ALIEN_ML_RT_BIN or verified rt/rt-build-daemon cache.
+(def- resolve-rt-bin! () -> str (!fs !fs-ro !exec)
+  (let ((eb (sh/getenv-or "ALIEN_ML_RT_BIN" "")))
+    (if (and (fx> (len eb) 0) (sh/exec-p eb))
+      eb
+      (let ((br (rt/rt-build-daemon "." nil)))
+        (if (eq (car br) 'ok)
+          (str (cdr br))
+          (error (cat "m18_w7_tbe_ann_fs_test FAIL: rt-build-daemon failed: " (str (cdr br)))))))))
+
 ;; Gate 4: verifies runtime_build.aln w7-tbe-ann batch selector and live alien-ml-rt TBE+ANN RPCs.
 (def- gate4-runtime-and-rpc! ((tmp str)) -> bool (!io !fs !fs-ro !net !exec !try)
   (let* ((od (sh/path-join tmp "w7_batch"))
@@ -1123,8 +1133,8 @@
                          (sh/file-p (sh/path-join od "rt_w7_ann_leaves_a.o"))
                          (sh/file-p (sh/path-join od "rt_w7_ann_leaves_b.o"))
                          (sh/file-p (sh/path-join od "rt_ann_ops_leaves.o")))))
-         (rt-bin "ext/ml/build/alien-ml-rt")
-         (_rt (chk! "ext/ml/build/alien-ml-rt missing (run make ml-runtime)" (sh/exec-p rt-bin)))
+         (rt-bin (resolve-rt-bin!))
+         (_rt (chk! (cat "missing daemon binary: " rt-bin) (sh/exec-p rt-bin)))
          (sr (rt/rt-start rt-bin "cpu"))
          (_sok (chk! (cat "rt-start failed: " (format-sexp sr)) (and (pairp sr) (eq (car sr) 'ok))))
          (sess (cdr sr))
