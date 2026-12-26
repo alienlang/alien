@@ -46,11 +46,13 @@
       (put-u64! g_boot_pt (+ 0x3000 (* i 8)) (+ (+ pt 0x4003) (shl i 12)))
       (set! i (+ i 1))))
   (call-leaf boot_kernel_pages text_end ro_end rw_end)
-  ;; RAM L2[31] -> boot-info L3[511] only (EL1 RO/NX); [32..33] Normal NC DMA, OS, RW/NX.
+  ;; RAM L2[31] -> boot-info L3[511] only (EL1 RO/NX); [32..33] blk/net/floor DMA;
+  ;; [34] dedicated 2 MiB Normal NC media DMA (0x44400000..0x44600000), OS, RW/NX.
   (put-u64! g_boot_pt 0x30f8 (+ pt 0xc003))
   (put-u64! g_boot_pt 0xcff8 0x0060000043fff783)
   (put-u64! g_boot_pt 0x3100 0x0060000044000609)
   (put-u64! g_boot_pt 0x3108 0x0060000044200609)
+  (put-u64! g_boot_pt 0x3110 0x0060000044400609)
   ;; TTBR0: L0[0] -> L1[1] -> L2[0]. Exactly one EL1 RX block, never a writable stack.
   (put-u64! g_boot_pt 0xd000 (+ pt 0xe003))
   (put-u64! g_boot_pt 0xe008 (+ pt 0xf003))
@@ -146,7 +148,8 @@
       (if (!= (call-leaf uart_put_u64 uart q) 0) (return -1)))
     (return (call-leaf uart_putc uart (+ 48 r)))))
 
-;; Emit one atomic PL011 status line: tag 0=BOOT rc, 1=SMP up, 2=CPU on, 3=READY dom, 4=FAULT cpu.
+;; Emit one atomic PL011 status line: tag 0=BOOT rc, 1=SMP up, 2=CPU on, 3=READY dom, 4=FAULT cpu,
+;; 5=GPU ok, 6=INP ok, 7=SND ok, 8=SCAN ok.
 ;; Returns -1 without touching UART MMIO if g_uart_lock is not acquired within the bounded spin limit.
 (def a64_uart_log_event ((uart (slice u8 mut)) (tag i64) (val i64)) -> i64
   (if (< (len uart) 4096) (return -1))
@@ -155,6 +158,10 @@
                         ((= tag 2) 0x003d6e6f20555043)
                         ((= tag 3) 0x3d64205944414552)
                         ((= tag 4) 0x3d6320544c554146)
+                        ((= tag 5) 0x003d6b6f20555047)
+                        ((= tag 6) 0x003d6b6f20504e49)
+                        ((= tag 7) 0x003d6b6f20444e53)
+                        ((= tag 8) 0x3d6b6f204e414353)
                         (else 0))))
     (if (= body 0) (return -2))
     (let ((spins i64 0) (locked i64 0))

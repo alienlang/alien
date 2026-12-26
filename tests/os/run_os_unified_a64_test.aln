@@ -279,6 +279,447 @@
         "hal_a64_virtio_reset_slot" "hal_a64_virtio_io_admit" "hal_a64_gic_cpu_init"
         "hal_a64_gic_send_sgi0" "hal_a64_gic_ack" "hal_a64_gic_eoi" "hal_a64_gic_mpidr_aff"))
 
+;; Indexes an AArch64 MIR instruction list into (idx->ins . lbl->idx) in one tail pass.
+(def- mir-index-insts ((xs (list any)) (i i64) (im (map i64 any)) (lm (map any i64)))
+    -> (pair (map i64 any) (map any i64))
+  (if (null xs) (cons im lm)
+    (let* ((ins (car xs))
+           (lm2 (if (and (pairp ins) (eq (car ins) 'lbl)) (put lm (nth 1 ins) i) lm)))
+      (mir-index-insts (cdr xs) (fx+ i 1) (put im i ins) lm2))))
+
+;; Returns branch target label for an AArch64 MIR branch instruction, or nil if not a branch.
+(def- mir-branch-target ((ins any)) -> any
+  (if (not (pairp ins)) nil
+    (let ((op (car ins)))
+      (cond
+        ((or (eq op 'b) (eq op 'b-far)) (nth 1 ins))
+        ((or (eq op 'bcond) (eq op 'bcond-far) (eq op 'cbz) (eq op 'cbz-far)
+             (eq op 'cbnz) (eq op 'cbnz-far))
+         (nth 2 ins))
+        ((or (eq op 'tbz) (eq op 'tbz-far) (eq op 'tbnz) (eq op 'tbnz-far)) (nth 3 ins))
+        (t nil)))))
+
+;; Returns base register (0..31) for any AArch64 MIR memory load, -2 for PC-relative/malformed loads,
+;; -3 for unrecognized ld* opcodes (fail closed), or -1 if not a load.
+(def- mir-load-base-reg ((ins any)) -> i64
+  (if (not (pairp ins)) -1
+    (let ((op (car ins)))
+      (cond
+        ((member op '(ldr-x ldur-x ldr-rx ldr-w ldur-w ldr-rw ldrsw-x ldursw-x ldrsw-rx
+                      ldr-h ldur-h ldr-rh ldrsh-x ldursh-x ldrsh-rx
+                      ldr-b ldur-b ldr-rb ldrsb-x ldursb-x ldrsb-rx
+                      ldr-d ldur-d ldr-rd ldr-s ldur-s ldr-rs ldr-q ldur-q ldr-rq
+                      ldar-x ldar-w ldar-h ldar-b ldaxr-x ldaxr-w ldaxr-h ldaxr-b
+                      ldxr-x ldxr-w ldxr-h ldxr-b))
+         (if (and (fx>= (len ins) 3) (numberp (nth 2 ins))) (nth 2 ins) -2))
+        ((member op '(ldp-off ldp-post ldp-pre ldp-d-off ldp-d-post ldp-d-pre
+                      ldp-q-off ldp-q-post ldp-q-pre ldp-w ldp-x
+                      ldnp ldnp-off ldnp-w ldnp-x
+                      cas-x cas-w cas-h cas-b casa-x casa-w casa-h casa-b
+                      casl-x casl-w casl-h casl-b casal-x casal-w casal-h casal-b
+                      ldadd-x ldadd-w ldadd-h ldadd-b ldadda-x ldadda-w ldadda-h ldadda-b
+                      ldaddl-x ldaddl-w ldaddl-h ldaddl-b ldaddal-x ldaddal-w ldaddal-h ldaddal-b
+                      swp-x swp-w swp-h swp-b swpa-x swpa-w swpa-h swpa-b
+                      swpl-x swpl-w swpl-h swpl-b swpal-x swpal-w swpal-h swpal-b
+                      ldset-x ldset-w ldseta-x ldseta-w ldsetl-x ldsetl-w ldsetal-x ldsetal-w
+                      ldclr-x ldclr-w ldclra-x ldclra-w ldclrl-x ldclrl-w ldclral-x ldclral-w))
+         (if (and (fx>= (len ins) 4) (numberp (nth 3 ins))) (nth 3 ins) -2))
+        ((member op '(adr-ldr-x adr-ldr-w adr-ldr-h adr-ldr-b adrp-ldr-lbl adrp2-ldr adrp2-ldr-off)) -2)
+        ((s/starts-with (str op) "ld") -3)
+        (t -1)))))
+
+;; True when `ins` uses an unrecognized `ld*` opcode (must fail closed in the acquire-barrier gate).
+(def- mir-unknown-load? ((ins any)) -> bool
+  (fx= (mir-load-base-reg ins) -3))
+
+;; True when `ins` is a non-stack AArch64 memory load (base register != fp(29) and != sp(31)).
+(def- mir-non-stack-load? ((ins any)) -> bool
+  (let ((rn (mir-load-base-reg ins)))
+    (and (not (fx= rn -1)) (not (fx= rn 29)) (not (fx= rn 31)))))
+
+;; True when `ins` is a non-stack 32-bit word load (used->ring id/len).
+(def- mir-non-stack-word-load? ((ins any)) -> bool
+  (and (mir-non-stack-load? ins)
+       (not (null (member (car ins) '(ldr-w ldur-w ldr-rw ldrsw-x ldursw-x ldrsw-rx
+                                      ldar-w ldaxr-w ldxr-w adr-ldr-w ldp-w ldnp-w))))))
+
+;; True when `ins` is a non-stack load forbidden in state `init` (before the first used->idx poll).
+;; In `indexed-h` (vq_xfer_step), NO non-stack loads occur pre-poll; in `offset-514` (vinp_poll_event),
+;; only narrow unsigned state[0..16) loads (ldur-b/ldr-b/ldur-h/ldr-h with imm in 0..15 and base in
+;; stmask, an alias of incoming x5 `state` ptr) occur pre-poll; all other ring/DMA loads are rejected.
+(def- mir-pre-poll-forbidden-load? ((ins any) (mode str) (stmask i64)) -> bool
+  (cond
+    ((not (mir-non-stack-load? ins)) nil)
+    ((equal mode "indexed-h") t)
+    ((equal mode "offset-514")
+     (not (and (pairp ins)
+               (not (null (member (car ins) '(ldur-b ldr-b ldur-h ldr-h))))
+               (fx>= (len ins) 4) (numberp (nth 2 ins)) (numberp (nth 3 ins))
+               (mir-rmask-has? stmask (nth 2 ins))
+               (fx>= (nth 3 ins) 0) (fx< (nth 3 ins) 16))))
+    (t t)))
+
+;; Returns single-bit mask for GPR r in 0..30, or 0 for SP/XZR/non-number.
+(def- mir-rmask-bit ((r any)) -> i64
+  (if (and (numberp r) (fx>= r 0) (fx< r 31)) (fxshl 1 r) 0))
+
+;; True iff GPR r (0..30) is set in bitmask m.
+(def- mir-rmask-has? ((m i64) (r any)) -> bool
+  (not (fx= (fxand m (mir-rmask-bit r)) 0)))
+
+;; Sets GPR r (0..30) in 31-bit mask m.
+(def- mir-rmask-set ((m i64) (r any)) -> i64 (fxor m (mir-rmask-bit r)))
+
+;; Clears GPR r (0..30) in 31-bit mask m.
+(def- mir-rmask-clr ((m i64) (r any)) -> i64 (fxand m (fxxor 2147483647 (mir-rmask-bit r))))
+
+;; Returns bitmask of GPRs (0..30) written/clobbered by AArch64 MIR instruction `ins`.
+(def- mir-inst-clobber-mask ((ins any)) -> i64
+  (if (not (pairp ins)) 0
+    (let ((op (car ins)))
+      (cond
+        ((member op '(lbl align8 align16 align32 nop ret brk br
+                      dmb-ish dmb-ishld dmb-osh dmb-oshld dsb-ish dsb-ishst dsb-sy isb wfi wfe yield clrex
+                      b b-far bcond bcond-far cbz cbz-far cbnz cbnz-far tbz tbz-far tbnz tbnz-far
+                      cmp-r cmp-sp cmp-r-asr63 cmp-r-lsl cmp-r-lsr cmp-r-asr cmp-i cmp-i12 cmn-i cmn-i12 ccmp-i
+                      tst-r tst-r-lsl tst-r-lsr tst-r-asr tst-bm tst-bm0
+                      str-x stur-x str-w stur-w str-h stur-h str-b stur-b str-d stur-d str-s stur-s str-q stur-q
+                      str-rx str-rw str-rh str-rb str-rd str-rs str-rq stlr-x stlr-w stlr-h stlr-b
+                      stp-off stp-d-off stp-q-off adr-str-x adr-str-w adr-str-h adr-str-b adrp-str-lbl
+                      ldr-d ldur-d ldr-rd ldr-s ldur-s ldr-rs ldr-q ldur-q ldr-rq ldp-d-off ldp-q-off
+                      dc-cvau dc-cvac dc-civac dc-ivac ic-ivau tlbi-vmalle1 tlbi-vmalle1is tlbi-vae1 tlbi-vae1is
+                      msr-daifset msr-daifclr msr-tpidr msr-sysreg svc hvc smc))
+         0)
+        ((or (eq op 'bl) (eq op 'blr)) 1074266111)
+        ((member op '(ldp-post ldp-pre))
+         (if (fx>= (len ins) 4)
+           (fxor (fxor (mir-rmask-bit (nth 1 ins)) (mir-rmask-bit (nth 2 ins)))
+                 (mir-rmask-bit (nth 3 ins)))
+           0))
+        ((member op '(ldp-d-post ldp-d-pre ldp-q-post ldp-q-pre stp-pre stp-d-pre stp-q-pre
+                      adrp2-ldr adrp2-ldr-off))
+         (if (fx>= (len ins) 4) (mir-rmask-bit (nth 3 ins)) 0))
+        ((member op '(ldp-off ldp-w ldp-x ldnp ldnp-off ldnp-w ldnp-x))
+         (if (fx>= (len ins) 3) (fxor (mir-rmask-bit (nth 1 ins)) (mir-rmask-bit (nth 2 ins))) 0))
+        ((member op '(ldadd-x ldadd-w ldadd-h ldadd-b ldadda-x ldadda-w ldadda-h ldadda-b
+                      ldaddl-x ldaddl-w ldaddl-h ldaddl-b ldaddal-x ldaddal-w ldaddal-h ldaddal-b
+                      swp-x swp-w swp-h swp-b swpa-x swpa-w swpa-h swpa-b
+                      swpl-x swpl-w swpl-h swpl-b swpal-x swpal-w swpal-h swpal-b
+                      ldset-x ldset-w ldseta-x ldseta-w ldsetl-x ldsetl-w ldsetal-x ldsetal-w
+                      ldclr-x ldclr-w ldclra-x ldclra-w ldclrl-x ldclrl-w ldclral-x ldclral-w))
+         (if (fx>= (len ins) 3) (mir-rmask-bit (nth 2 ins)) 0))
+        ((fx>= (len ins) 2) (mir-rmask-bit (nth 1 ins)))
+        (t 0)))))
+
+;; Propagates a GPR alias bitmask across one instruction (preserving mov-rr aliases, clearing clobbers).
+(def- mir-update-alias-mask ((ins any) (m i64)) -> i64
+  (cond
+    ((not (pairp ins)) m)
+    ((and (eq (car ins) 'mov-rr) (fx>= (len ins) 3))
+     (if (mir-rmask-has? m (nth 2 ins))
+       (mir-rmask-set m (nth 1 ins))
+       (mir-rmask-clr m (nth 1 ins))))
+    (t (fxand m (fxxor 2147483647 (mir-inst-clobber-mask ins))))))
+
+;; Updates the +514 index-register bitmask across one instruction in indexed-h mode.
+(def- mir-update-r514 ((ins any) (r514 i64)) -> i64
+  (if (and (pairp ins) (eq (car ins) 'add-i) (fx>= (len ins) 4) (equal (nth 3 ins) 514)
+           (not (equal (nth 2 ins) 29)) (not (equal (nth 2 ins) 31)))
+    (mir-rmask-set r514 (nth 1 ins))
+    (mir-update-alias-mask ins r514)))
+
+;; True iff `ins` is a valid non-stack used->idx load for `mode` ("offset-514" or "indexed-h").
+(def- mir-used-idx-load? ((ins any) (mode str) (r514 i64)) -> bool
+  (if (not (pairp ins)) nil
+    (let ((op (car ins)))
+      (cond
+        ((equal mode "offset-514")
+         (and (or (eq op 'ldr-h) (eq op 'ldur-h)) (fx>= (len ins) 4)
+              (equal (nth 3 ins) 514)
+              (not (equal (nth 2 ins) 29)) (not (equal (nth 2 ins) 31))))
+        ((equal mode "indexed-h")
+         (and (eq op 'ldr-rh) (fx>= (len ins) 5)
+              (not (equal (nth 2 ins) 29)) (not (equal (nth 2 ins) 31))
+              (mir-rmask-has? r514 (nth 3 ins)) (equal (nth 4 ins) 0)))
+        (t nil)))))
+
+;; Entry-rooted path-exact CFG DFS tracking (pc, bstate, rmask) where bstate is 0=init, 1=need-acq,
+;; 2=have-acq, and rmask holds r514 in `indexed-h` or stmask (state ptr x5 aliases) during init in `offset-514`.
+;; Fails closed on any unrecognized ld* opcode, rejects any non-stack load/call in need-acq, rejects any
+;; pre-poll non-state ring/DMA load in init, and requires a reachable used->idx -> dmb-oshld -> ring path.
+(def- mir-cfg-entry-dfs ((im (map i64 any)) (n i64) (lbls (map any i64)) (mode str)
+                         (wl (list (list i64))) (vis (map str bool)) (saw-ring bool)) -> bool
+  (if (null wl) saw-ring
+    (let* ((st (car wl)) (rest (cdr wl))
+           (pc (nth 0 st)) (bs (nth 1 st)) (rmask (nth 2 st))
+           (key (cat (str pc) ":" (str bs) ":" (str rmask))))
+      (cond
+        ((or (fx< pc 0) (fx>= pc n)) nil)
+        ((has vis key) (mir-cfg-entry-dfs im n lbls mode rest vis saw-ring))
+        (t
+         (let* ((vis2 (put vis key t))
+                (ins (get im pc))
+                (op (if (pairp ins) (car ins) nil))
+                (tgt (mir-branch-target ins))
+                (is-unk (mir-unknown-load? ins))
+                (is-uidx (mir-used-idx-load? ins mode rmask))
+                (is-wload (mir-non-stack-word-load? ins))
+                (is-nload (mir-non-stack-load? ins))
+                (is-pre-bad (mir-pre-poll-forbidden-load? ins mode rmask))
+                (is-oob (and (eq op 'bl) (equal (nth 1 ins) "rt_prim_oob")))
+                (rnext (cond
+                         ((equal mode "indexed-h") (mir-update-r514 ins rmask))
+                         ((fx= bs 0) (mir-update-alias-mask ins rmask))
+                         (t 0))))
+           (cond
+             (is-unk nil)
+             (is-uidx
+              (let ((ru (if (equal mode "indexed-h") rnext 0)))
+                (mir-cfg-entry-dfs im n lbls mode (cons (list (fx+ pc 1) 1 ru) rest) vis2 saw-ring)))
+             ((eq op 'dmb-oshld)
+              (let ((bs2 (if (fx= bs 1) 2 bs)))
+                (mir-cfg-entry-dfs im n lbls mode (cons (list (fx+ pc 1) bs2 rnext) rest) vis2 saw-ring)))
+             ((or (eq op 'ret) (eq op 'brk) is-oob)
+              (mir-cfg-entry-dfs im n lbls mode rest vis2 saw-ring))
+             ((eq op 'br) nil)
+             ((and (fx= bs 1) (or is-nload (eq op 'bl) (eq op 'blr))) nil)
+             ((and (fx= bs 0) is-pre-bad) nil)
+             ((or (eq op 'b) (eq op 'b-far))
+              (if (has lbls tgt)
+                (mir-cfg-entry-dfs im n lbls mode (cons (list (get lbls tgt) bs rnext) rest) vis2 saw-ring)
+                nil))
+             ((not (null tgt))
+              (if (has lbls tgt)
+                (mir-cfg-entry-dfs im n lbls mode
+                  (cons (list (get lbls tgt) bs rnext) (cons (list (fx+ pc 1) bs rnext) rest)) vis2 saw-ring)
+                nil))
+             (t
+              (let ((saw2 (or saw-ring (and (fx= bs 2) is-wload))))
+                (mir-cfg-entry-dfs im n lbls mode (cons (list (fx+ pc 1) bs rnext) rest) vis2 saw2))))))))))
+
+;; Path-exact CFG check from entry (PC 0): every path from entry to any used->ring load passes through
+;; a non-stack used->idx load and a fresh (dmb-oshld), with no intervening non-stack load or non-oob call.
+(def- mir-cfg-acq-barriers-all-paths? ((insts (list any)) (mode str)) -> bool
+  (let* ((n (len insts))
+         (idx (mir-index-insts insts 0 (map) (map)))
+         (init-rmask (if (equal mode "offset-514") (mir-rmask-bit 5) 0)))
+    (if (fx<= n 0) nil
+      (mir-cfg-entry-dfs (car idx) n (cdr idx) mode (list (list 0 0 init-rmask)) (map) nil))))
+
+;; True when `ins` is a non-stack AArch64 memory store (including indexed, pair, release, atomic RMW,
+;; and fail-closed unrecognized `st*` opcodes). Stack stores using FP (29) or SP (31) return nil.
+(def- mir-non-stack-store? ((ins any)) -> bool
+  (if (not (pairp ins)) nil
+    (let ((op (car ins)))
+      (cond
+        ((member op '(str-x stur-x str-w stur-w str-h stur-h str-b stur-b
+                      str-d stur-d str-s stur-s str-q stur-q
+                      str-rx str-rw str-rh str-rb str-rd str-rs str-rq
+                      stlr-x stlr-w stlr-h stlr-b))
+         (or (fx< (len ins) 3) (not (numberp (nth 2 ins)))
+             (and (not (fx= (nth 2 ins) 29)) (not (fx= (nth 2 ins) 31)))))
+        ((member op '(stp-pre stp-off stp-post stp-d-pre stp-d-off stp-d-post
+                      stp-q-pre stp-q-off stp-q-post stp-w stp-x stnp stnp-off stnp-w stnp-x
+                      stlxr-x stlxr-w stlxr-h stlxr-b
+                      cas-x cas-w cas-h cas-b casa-x casa-w casa-h casa-b
+                      casl-x casl-w casl-h casl-b casal-x casal-w casal-h casal-b
+                      ldadd-x ldadd-w ldadd-h ldadd-b ldadda-x ldadda-w ldadda-h ldadda-b
+                      ldaddl-x ldaddl-w ldaddl-h ldaddl-b ldaddal-x ldaddal-w ldaddal-h ldaddal-b
+                      swp-x swp-w swp-h swp-b swpa-x swpa-w swpa-h swpa-b
+                      swpl-x swpl-w swpl-h swpl-b swpal-x swpal-w swpal-h swpal-b
+                      ldset-x ldset-w ldseta-x ldseta-w ldsetl-x ldsetl-w ldsetal-x ldsetal-w
+                      ldclr-x ldclr-w ldclra-x ldclra-w ldclrl-x ldclrl-w ldclral-x ldclral-w))
+         (or (fx< (len ins) 4) (not (numberp (nth 3 ins)))
+             (and (not (fx= (nth 3 ins) 29)) (not (fx= (nth 3 ins) 31)))))
+        ((member op '(adr-str-x adr-str-w adr-str-h adr-str-b adrp-str-lbl)) t)
+        ((s/starts-with (str op) "st") t)
+        (t nil)))))
+
+;; Advances fail-reset state `(stage bmask smask)` across one non-branch, non-store, non-call instruction.
+;; Stage 0 requires ldr/ldur[base,112] with base in bmask (alias of incoming x0); stage 7 = post wait_reset;
+;; stage -1 = lost base/status mid-sequence (never resets back to 0 so normal `ret` fails closed).
+(def- mir-fail-reset-step ((ins any) (stage i64) (bmask i64) (smask i64)) -> (list i64)
+  (let* ((op (if (pairp ins) (car ins) nil))
+         (bm2 (mir-update-alias-mask ins bmask))
+         (sm2 (mir-update-alias-mask ins smask)))
+    (cond
+      ((or (fx= stage 7) (fx< stage 0)) (list stage bm2 0))
+      ((and (fx= stage 0) (or (eq op 'ldr-w) (eq op 'ldur-w)) (fx>= (len ins) 4)
+            (equal (nth 3 ins) 112) (numberp (nth 1 ins)) (numberp (nth 2 ins))
+            (mir-rmask-has? bmask (nth 2 ins))
+            (not (equal (nth 1 ins) 31)) (not (equal (nth 2 ins) 29)) (not (equal (nth 2 ins) 31)))
+       (let ((b1 (mir-rmask-clr bmask (nth 1 ins))))
+         (if (fx= b1 0) (list -1 bm2 0) (list 1 b1 (mir-rmask-bit (nth 1 ins))))))
+      ((and (fx= stage 1) (eq op 'orr-bm) (fx>= (len ins) 5)
+            (mir-rmask-has? smask (nth 2 ins)) (equal (nth 3 ins) 57) (equal (nth 4 ins) 0)
+            (numberp (nth 1 ins)) (not (equal (nth 1 ins) 31)))
+       (if (fx= bm2 0) (list -1 0 0) (list 2 bm2 (mir-rmask-bit (nth 1 ins)))))
+      ((and (fx= stage 3) (eq op 'dsb-sy)) (list 4 bm2 0))
+      ((and (fx= stage 5) (eq op 'dsb-sy)) (list 6 bm2 0))
+      (t
+       (let ((st2 (cond
+                    ((and (fx> stage 0) (fx= bm2 0)) -1)
+                    ((and (or (fx= stage 1) (fx= stage 2)) (fx= sm2 0)) -1)
+                    (t stage))))
+         (list st2 bm2 (if (fx<= st2 0) 0 sm2)))))))
+
+;; Entry-rooted path-exact CFG DFS for aos_a64_media_dev_fail_reset: every path reaching
+;; `bl aos_a64_media_wait_reset` must execute ldr/ldur[x0-alias,112] -> orr-bm(0x80) -> str/stur[base,112] ->
+;; dsb-sy -> str/stur WZR [base,112] -> dsb-sy with x0 bound to base, no stray/indexed non-stack stores,
+;; and no normal `ret` once Status has been read/written unless wait_reset completed on that path (stage 7).
+(def- mir-fail-reset-dfs ((im (map i64 any)) (n i64) (lbls (map any i64))
+                          (wl (list (list i64))) (vis (map str bool)) (saw-call bool)) -> bool
+  (if (null wl) saw-call
+    (let* ((st (car wl)) (rest (cdr wl))
+           (pc (nth 0 st)) (stage (nth 1 st)) (bmask (nth 2 st)) (smask (nth 3 st))
+           (key (cat (str pc) ":" (str stage) ":" (str bmask) ":" (str smask))))
+      (cond
+        ((or (fx< pc 0) (fx>= pc n)) nil)
+        ((has vis key) (mir-fail-reset-dfs im n lbls rest vis saw-call))
+        (t
+         (let* ((vis2 (put vis key t))
+                (ins (get im pc))
+                (op (if (pairp ins) (car ins) nil))
+                (tgt (mir-branch-target ins))
+                (is-oob (and (eq op 'bl) (equal (nth 1 ins) "rt_prim_oob")))
+                (is-wait (and (eq op 'bl) (equal (nth 1 ins) "aos_a64_media_wait_reset")))
+                (is-st112 (and (or (eq op 'str-w) (eq op 'stur-w)) (fx>= (len ins) 4)
+                               (equal (nth 3 ins) 112) (numberp (nth 2 ins))
+                               (not (equal (nth 2 ins) 29)) (not (equal (nth 2 ins) 31))))
+                (is-nstore (mir-non-stack-store? ins))
+                (bm2 (mir-update-alias-mask ins bmask)))
+           (cond
+             ((or (eq op 'brk) is-oob)
+              (mir-fail-reset-dfs im n lbls rest vis2 saw-call))
+             ((eq op 'ret)
+              (if (or (fx= stage 0) (and (fx= stage 7) saw-call))
+                (mir-fail-reset-dfs im n lbls rest vis2 saw-call)
+                nil))
+             ((eq op 'br) nil)
+             (is-wait
+              (if (and (fx= stage 6) (mir-rmask-has? bmask 0))
+                (mir-fail-reset-dfs im n lbls (cons (list (fx+ pc 1) 7 bm2 0) rest) vis2 t)
+                nil))
+             (is-st112
+              (cond
+                ((and (fx= stage 2) (mir-rmask-has? smask (nth 1 ins)) (mir-rmask-has? bmask (nth 2 ins)))
+                 (mir-fail-reset-dfs im n lbls (cons (list (fx+ pc 1) 3 bm2 0) rest) vis2 saw-call))
+                ((and (fx= stage 4) (equal (nth 1 ins) 31) (mir-rmask-has? bmask (nth 2 ins)))
+                 (mir-fail-reset-dfs im n lbls (cons (list (fx+ pc 1) 5 bm2 0) rest) vis2 saw-call))
+                (t nil)))
+             (is-nstore nil)
+             ((or (eq op 'b) (eq op 'b-far))
+              (if (has lbls tgt)
+                (mir-fail-reset-dfs im n lbls (cons (list (get lbls tgt) stage bmask smask) rest) vis2 saw-call)
+                nil))
+             ((not (null tgt))
+              (if (has lbls tgt)
+                (mir-fail-reset-dfs im n lbls
+                  (cons (list (get lbls tgt) stage bmask smask) (cons (list (fx+ pc 1) stage bmask smask) rest))
+                  vis2 saw-call)
+                nil))
+             (t
+              (let ((nx (mir-fail-reset-step ins stage bmask smask)))
+                (mir-fail-reset-dfs im n lbls
+                  (cons (list (fx+ pc 1) (nth 0 nx) (nth 1 nx) (nth 2 nx)) rest) vis2 saw-call))))))))))
+
+;; Path-exact CFG + x0 base-binding check for aos_a64_media_dev_fail_reset MIR from entry (PC 0).
+(def- mir-fail-reset-seq? ((insts (list any))) -> bool
+  (let* ((n (len insts))
+         (idx (mir-index-insts insts 0 (map) (map))))
+    (if (fx<= n 0) nil
+      (mir-fail-reset-dfs (car idx) n (cdr idx) (list (list 0 0 1 0)) (map) nil))))
+
+;; Runs all built-in negative self-test mutants across offset-514, indexed-h, and fail-reset CFG gates;
+;; returns true iff every negative mutant is rejected (nil).
+(def- mir-negative-mutants-all-rejected? () -> bool
+  (let ((off-muts
+          (list
+            '((lbl "a_off") (ldr-h 3 0 514) (cmp-r 3 22) (bcond "ne" 9001) (dmb-oshld) (lbl 9001) (ldur-w 21 4 0) (ret))
+            '((lbl "b_off") (ldur-h 16 5 0) (dmb-oshld) (ldr-h 3 0 514) (ldur-w 21 4 0) (ret))
+            '((lbl "d_off") (ldr-h 3 0 514) (ldp-off 8 9 4 0) (dmb-oshld) (ldur-w 21 4 0) (ret))
+            '((lbl "e_off") (cbnz 1 9002) (ldr-h 3 0 514) (dmb-oshld) (lbl 9002) (ldur-w 21 4 0) (ret))
+            '((lbl "f_off") (ldr-h 3 31 514) (dmb-oshld) (ldur-w 21 4 0) (ret))
+            '((lbl "g_off") (ldr-h 3 0 514) (dmb-oshld) (ldur-w 21 4 0) (ldr-h 3 0 514) (ldur-w 4 4 4) (ret))
+            '((lbl "h_off") (ldur-x 8 4 0) (ldr-h 3 0 514) (dmb-oshld) (ldur-w 21 4 0) (ret))
+            '((lbl "i_off") (ldp-off 8 9 4 0) (ldr-h 3 0 514) (dmb-oshld) (ldur-w 21 4 0) (ret))
+            '((lbl "j_off") (ldr-h 3 0 514) (ldp-d-post 8 9 4 2) (dmb-oshld) (ldur-w 21 4 0) (ret))
+            '((lbl "k_off") (ldr-h 3 0 514) (ldfuture-x 8 4 0) (dmb-oshld) (ldur-w 21 4 0) (ret))
+            '((lbl "l_off") (ldr-h 3 0 514) (adrp2-ldr 0 "sym" 8) (dmb-oshld) (ldur-w 21 4 0) (ret))
+            '((lbl "m_off") (add-i 4 2 516) (ldur-h 16 4 0) (ldr-h 3 0 514) (dmb-oshld) (ldur-w 21 4 0) (ret))))
+        (idx-muts
+          (list
+            '((lbl "a_idx") (add-i 1 6 514) (ldr-rh 12 2 1 0) (cmp-r 12 7) (bcond "ne" 9001) (dmb-oshld) (lbl 9001) (ldr-rw 1 2 6 0) (ret))
+            '((lbl "b_idx") (add-i 1 6 0) (ldr-rh 12 2 1 0) (dmb-oshld) (ldr-rw 1 2 6 0) (ret))
+            '((lbl "c_idx") (add-i 1 6 514) (ldr-rh 12 2 9 0) (dmb-oshld) (ldr-rw 1 2 6 0) (ret))
+            '((lbl "c2_idx") (add-i 1 6 514) (movz 1 0 0) (ldr-rh 12 2 1 0) (dmb-oshld) (ldr-rw 1 2 6 0) (ret))
+            '((lbl "d_idx") (add-i 1 6 514) (ldr-rh 12 2 1 0) (ldp-off 8 9 2 0) (dmb-oshld) (ldr-rw 1 2 6 0) (ret))
+            '((lbl "e_idx") (cbnz 5 9002) (add-i 1 6 514) (ldr-rh 12 2 1 0) (dmb-oshld) (lbl 9002) (ldr-rw 1 2 6 0) (ret))
+            '((lbl "f_idx") (add-i 1 6 514) (ldr-rh 12 31 1 0) (dmb-oshld) (ldr-rw 1 2 6 0) (ret))
+            '((lbl "g_idx") (add-i 1 6 514) (ldr-rh 12 2 1 0) (dmb-oshld) (ldr-rw 3 2 6 0) (ldr-rh 12 2 1 0) (ldr-rw 2 2 6 0) (ret))
+            '((lbl "h_idx") (ldur-x 8 4 0) (add-i 1 6 514) (ldr-rh 12 2 1 0) (dmb-oshld) (ldr-rw 1 2 6 0) (ret))
+            '((lbl "i_idx") (add-i 1 6 514) (ldr-rh 12 2 1 0) (ldp-q-post 8 9 2 2) (dmb-oshld) (ldr-rw 1 2 6 0) (ret))
+            '((lbl "j_idx") (add-i 1 6 514) (ldr-rh 12 2 1 0) (ldfuture-w 8 2 0) (dmb-oshld) (ldr-rw 1 2 6 0) (ret))))
+        (fr-muts
+          (list
+            '((ldur-w 2 0 112) (orr-bm 2 9 57 0) (stur-w 2 0 112) (dsb-sy) (stur-w 31 0 112) (dsb-sy) (bl "aos_a64_media_wait_reset") (ret))
+            '((ldur-w 2 0 112) (orr-bm 3 2 57 0) (stur-w 9 0 112) (dsb-sy) (stur-w 31 0 112) (dsb-sy) (bl "aos_a64_media_wait_reset") (ret))
+            '((ldur-w 2 0 112) (orr-bm 2 2 57 0) (stur-w 2 0 112) (dsb-sy) (stur-w 31 5 112) (dsb-sy) (bl "aos_a64_media_wait_reset") (ret))
+            '((ldur-w 2 0 112) (orr-bm 2 2 57 0) (stur-w 2 0 112) (dsb-sy) (stur-w 31 0 112) (dsb-sy) (movz 0 0 0) (bl "aos_a64_media_wait_reset") (ret))
+            '((mov-rr 19 0) (ldur-w 2 19 112) (orr-bm 2 2 57 0) (stur-w 2 19 112) (dsb-sy) (stur-w 31 19 112) (dsb-sy) (mov-rr 0 5) (bl "aos_a64_media_wait_reset") (ret))
+            '((ldur-w 2 0 112) (orr-bm 2 2 57 0) (stur-w 2 0 112) (dsb-sy) (cbnz 5 9101) (stur-w 31 0 112) (dsb-sy) (lbl 9101) (bl "aos_a64_media_wait_reset") (ret))
+            '((stur-w 31 0 112) (dsb-sy) (ldur-w 2 0 112) (orr-bm 2 2 57 0) (stur-w 2 0 112) (dsb-sy) (stur-w 31 0 112) (dsb-sy) (bl "aos_a64_media_wait_reset") (ret))
+            '((ldur-w 2 0 112) (movz 2 0 0) (orr-bm 2 2 57 0) (stur-w 2 0 112) (dsb-sy) (stur-w 31 0 112) (dsb-sy) (bl "aos_a64_media_wait_reset") (ret))
+            '((ldur-w 2 0 112) (orr-bm 2 2 57 0) (movz 2 0 0) (stur-w 2 0 112) (dsb-sy) (stur-w 31 0 112) (dsb-sy) (bl "aos_a64_media_wait_reset") (ret))
+            '((ldur-w 2 0 112) (orr-bm 2 2 57 0) (stur-w 2 0 112) (dsb-sy) (add-i 0 0 4) (stur-w 31 0 112) (dsb-sy) (bl "aos_a64_media_wait_reset") (ret))
+            '((movz 0 0 0) (ldur-w 2 0 112) (orr-bm 2 2 57 0) (stur-w 2 0 112) (dsb-sy) (stur-w 31 0 112) (dsb-sy) (bl "aos_a64_media_wait_reset") (ret))
+            '((ldur-w 2 0 112) (orr-bm 2 2 57 0) (stur-w 2 0 112) (dsb-sy) (cbnz 5 9102) (stur-w 31 0 112) (dsb-sy) (bl "aos_a64_media_wait_reset") (ret) (lbl 9102) (ret))
+            '((movz 5 112 0) (str-rw 31 0 5 0) (dsb-sy) (ldur-w 2 0 112) (orr-bm 2 2 57 0) (stur-w 2 0 112) (dsb-sy) (stur-w 31 0 112) (dsb-sy) (bl "aos_a64_media_wait_reset") (ret)))))
+    (and (mir-reject-all-acq? off-muts "offset-514")
+         (mir-reject-all-acq? idx-muts "indexed-h")
+         (mir-reject-all-fr? fr-muts))))
+
+;; Returns true iff every mutant in `muts` is rejected by mir-cfg-acq-barriers-all-paths?.
+(def- mir-reject-all-acq? ((muts (list (list any))) (mode str)) -> bool
+  (cond ((null muts) t)
+        ((mir-cfg-acq-barriers-all-paths? (car muts) mode) nil)
+        (t (mir-reject-all-acq? (cdr muts) mode))))
+
+;; Returns true iff every mutant in `muts` is rejected by mir-fail-reset-seq?.
+(def- mir-reject-all-fr? ((muts (list (list any)))) -> bool
+  (cond ((null muts) t)
+        ((mir-fail-reset-seq? (car muts)) nil)
+        (t (mir-reject-all-fr? (cdr muts)))))
+
+;; Finds named function's instruction list inside a parsed xa-air-a64-mir-dump-v2 function list.
+(def- mir-find-fn-insts ((fns (list any)) (name str)) -> (list any)
+  (cond
+    ((null fns) nil)
+    ((and (pairp (car fns)) (equal (car (car fns)) name)) (nth 4 (car fns)))
+    (t (mir-find-fn-insts (cdr fns) name))))
+
+;; Verifies emitted AArch64 MIR for both media virtqueue consumers enforces (dmb-oshld) along EVERY
+;; CFG path from entry through used->idx to used->ring/DMA loads, checks dev_fail_reset path-exact CFG + x0
+;; base binding, and runs all 36 negative mutant controls across offset-514, indexed-h, and fail-reset.
+(def- check-media-mir-acq-barrier ((hal-dir str)) -> i64 (!fs-ro !io)
+  (let* ((dump (car (parse-lisp (read-file (cat hal-dir "/os_aux.a64.airdump")))))
+         (fns (nth 4 dump))
+         (xf-insts (mir-find-fn-insts fns "aos_a64_media_vq_xfer_step"))
+         (vp-insts (mir-find-fn-insts fns "aos_a64_vinp_poll_event"))
+         (fr-insts (mir-find-fn-insts fns "aos_a64_media_dev_fail_reset")))
+    (cond
+      ((not (mir-negative-mutants-all-rejected?))
+       (progn (print-err "FAIL K1 AArch64 MIR CFG negative self-test accepted an invalid barrier or fail-reset mutant") 1))
+      ((and (pairp xf-insts) (pairp vp-insts) (pairp fr-insts)
+            (mir-cfg-acq-barriers-all-paths? xf-insts "indexed-h")
+            (mir-cfg-acq-barriers-all-paths? vp-insts "offset-514")
+            (mir-fail-reset-seq? fr-insts))
+       (progn (print "PASS K1 AArch64 MIR CFG acquire barrier + fail-reset: entry-rooted CFG verifies (dmb-oshld) on all paths from used->idx (offset 514 / +514 indexed) to used->ring/DMA loads (36 negative mutants rejected) and dev_fail_reset CFG verifies Status -> 0 -> wait_reset(x0==base)") 0))
+      (t
+       (progn (print-err (cat "FAIL K1 AArch64 MIR CFG acquire barrier / fail-reset: xf="
+                              (str (len xf-insts)) " vp=" (str (len vp-insts))
+                              " fr=" (str (len fr-insts)))) 1)))))
+
 ;; Emits real HW-HAL leaves (a64_hal_leaves.S + x64_hal_leaves.S) into work/hal using a64_hal_emitter.aln.
 (def- emit-real-hal-leaves ((work str)) -> i64 (!fs-ro !fs !io !exec)
   (let* ((hal-dir (cat work "/hal"))
@@ -299,7 +740,7 @@
                     (list exe "--call" "xa-a64-hal-emit-all" "--args" (str (list hal-dir))) "")))
           (if (not (fx= (at re 0) 0))
             (progn (print-err (cat "FAIL emit-real-hal-leaves run:\n" (at re 2))) 1)
-            0))))))
+            (check-media-mir-acq-barrier hal-dir)))))))
 
 ;; Verifies every symbol in syms is defined (GLOBAL, FUNC, non-zero shndx) in esym.
 (def- verify-defined-syms ((syms (list str)) (esym (map str (list i64))) (label str)) -> i64 !io
@@ -314,49 +755,75 @@
             (verify-defined-syms (cdr syms) esym label)
             (progn (print-err (cat "FAIL " label " symbol " nm " unresolved (shndx=" (str shndx) ")")) 1)))))))
 
-;; Iterates ELF64 PT_LOAD program headers and verifies none overlap A64_BOOT_INFO_GPA (0x43fff000) or DMA.
+;; Iterates ELF64 PT_LOAD program headers and verifies none overlap A64_BOOT_INFO_GPA (0x43fff000) or DMA
+;; [0x44000000, 0x44600000) (covering L2[32..33] blk/net/floor DMA and L2[34] media DMA).
 (def- elf-check-bootinfo-loop ((eb str) (phoff i64) (phent i64) (phnum i64) (i i64)
-                               (seen i64) (max-pa i64)) -> (pair i64 i64) !io
+                               (seen i64) (max-pa i64) (quiet bool)) -> (pair i64 i64) !io
   (if (fx>= i phnum) (cons seen max-pa)
     (let* ((ph (fx+ phoff (fx* i phent)))
            (ptype (rd-u32 eb ph)))
       (if (not (fx= ptype 1))
-        (elf-check-bootinfo-loop eb phoff phent phnum (fx+ i 1) seen max-pa)
+        (elf-check-bootinfo-loop eb phoff phent phnum (fx+ i 1) seen max-pa quiet)
         (let* ((pa-lo (rd-i64 eb (fx+ ph 24)))
                (memsz (rd-i64 eb (fx+ ph 40)))
                (pa-hi (fx+ pa-lo memsz))
                (bi-lo 1140846592)
                (bi-hi 1140850688)
-               (dma-hi 1145044992)
+               (dma-hi 1147142144)
                (new-max (if (fx> pa-hi max-pa) pa-hi max-pa)))
           (cond
             ((fx= (fxand (rd-u32 eb (fx+ ph 4)) 3) 3)
-             (progn (print-err "FAIL EL1 writable executable PT_LOAD") (cons -1 0)))
+             (progn (if (not quiet) (print-err "FAIL EL1 writable executable PT_LOAD")) (cons -1 0)))
             ((or (fx< pa-lo 0) (fx< memsz 0) (fx< pa-hi pa-lo))
-             (progn (print-err (cat "FAIL C3 unified_a64_full.elf invalid PT_LOAD PA range: "
-                                    (str pa-lo) ".." (str pa-hi))) (cons -1 0)))
+             (progn (if (not quiet)
+                      (print-err (cat "FAIL C3 unified_a64_full.elf invalid PT_LOAD PA range: "
+                                      (str pa-lo) ".." (str pa-hi))))
+                    (cons -1 0)))
             ((and (fx< pa-lo bi-hi) (fx< bi-lo pa-hi))
-             (progn (print-err (cat "FAIL C3 A64_BOOT_INFO_GPA [0x43fff000,0x44000000) overlaps PT_LOAD PA ["
-                                    (str pa-lo) "," (str pa-hi) ")")) (cons -1 0)))
+             (progn (if (not quiet)
+                      (print-err (cat "FAIL C3 A64_BOOT_INFO_GPA [0x43fff000,0x44000000) overlaps PT_LOAD PA ["
+                                      (str pa-lo) "," (str pa-hi) ")")))
+                    (cons -1 0)))
             ((and (fx< pa-lo dma-hi) (fx< bi-hi pa-hi))
-             (progn (print-err (cat "FAIL C3 DMA aperture [0x44000000,0x44400000) overlaps PT_LOAD PA ["
-                                    (str pa-lo) "," (str pa-hi) ")")) (cons -1 0)))
-            (t (elf-check-bootinfo-loop eb phoff phent phnum (fx+ i 1) (fx+ seen 1) new-max))))))))
+             (progn (if (not quiet)
+                      (print-err (cat "FAIL C3 DMA aperture [0x44000000,0x44600000) overlaps PT_LOAD PA ["
+                                      (str pa-lo) "," (str pa-hi) ")")))
+                    (cons -1 0)))
+            (t (elf-check-bootinfo-loop eb phoff phent phnum (fx+ i 1) (fx+ seen 1) new-max quiet))))))))
 
-;; Verifies A64_BOOT_INFO_GPA (0x43fff000) does not overlap ANY PT_LOAD PA range of unified_a64_full.elf.
+;; Finds the file offset of the first PT_LOAD program header in ELF64 bytes eb (or -1).
+(def- find-first-pt-load-off ((eb str) (phoff i64) (phent i64) (phnum i64) (i i64)) -> i64
+  (if (fx>= i phnum) -1
+    (let ((ph (fx+ phoff (fx* i phent))))
+      (if (fx= (rd-u32 eb ph) 1) ph
+        (find-first-pt-load-off eb phoff phent phnum (fx+ i 1))))))
+
+;; Verifies A64_BOOT_INFO_GPA (0x43fff000) and DMA [0x44000000,0x44600000) do not overlap ANY PT_LOAD
+;; PA range of unified_a64_full.elf, including a negative self-check covering L2[34] [0x44400000,0x44600000).
 (def- verify-bootinfo-nonoverlap ((eb str)) -> i64 !io
   (let* ((phoff (rd-i64 eb 32))
          (phent (rd-u16 eb 54))
          (phnum (rd-u16 eb 56))
          (res (if (and (fx>= phoff 64) (fx= phent 56) (fx> phnum 0))
-                (elf-check-bootinfo-loop eb phoff phent phnum 0 0 0)
-                (cons -1 0))))
-    (if (fx<= (car res) 0)
-      (progn (print-err "FAIL C3 unified_a64_full.elf PT_LOAD / A64_BOOT_INFO_GPA non-overlap check failed") 1)
-      (progn
-        (print (cat "PASS C3 A64_BOOT_INFO_GPA non-overlap: 0x43fff000 disjoint from all "
-                    (str (car res)) " PT_LOAD PA ranges (max_pa=" (str (cdr res)) ") and DMA [0x44000000,0x44400000)"))
-        0))))
+                (elf-check-bootinfo-loop eb phoff phent phnum 0 0 0 nil)
+                (cons -1 0)))
+         (p0 (if (fx> (car res) 0) (find-first-pt-load-off eb phoff phent phnum 0) -1))
+         (neg-lo (if (fx>= p0 0) (patch-u64-at (patch-u64-at eb (fx+ p0 24) 1145044992) (fx+ p0 40) 4096) ""))
+         (neg-hi (if (fx>= p0 0) (patch-u64-at (patch-u64-at eb (fx+ p0 24) 1147138048) (fx+ p0 40) 4096) ""))
+         (pos-adj (if (fx>= p0 0) (patch-u64-at (patch-u64-at eb (fx+ p0 24) 1147142144) (fx+ p0 40) 4096) "")))
+    (cond
+      ((fx<= (car res) 0)
+       (progn (print-err "FAIL C3 unified_a64_full.elf PT_LOAD / A64_BOOT_INFO_GPA non-overlap check failed") 1))
+      ((or (fx< p0 0)
+           (fx> (car (elf-check-bootinfo-loop neg-lo phoff phent phnum 0 0 0 t)) 0)
+           (fx> (car (elf-check-bootinfo-loop neg-hi phoff phent phnum 0 0 0 t)) 0)
+           (fx<= (car (elf-check-bootinfo-loop pos-adj phoff phent phnum 0 0 0 t)) 0))
+       (progn (print-err "FAIL C3 L2[34] [0x44400000,0x44600000) PT_LOAD negative overlap self-check failed") 1))
+      (t
+       (print (cat "PASS C3 A64_BOOT_INFO_GPA non-overlap: 0x43fff000 disjoint from all "
+                   (str (car res)) " PT_LOAD PA ranges (max_pa=" (str (cdr res))
+                   ") and DMA [0x44000000,0x44600000) (L2[34] negative controls verified)"))
+       0))))
 
 ;; Authoritative 20-symbol crypto-owner ML-DSA-65 leaf list (tools/crypto/emit_mldsa65_leaf.aln --arch a64).
 (def- expected-mldsa65-symbols () -> (list str)
@@ -1114,20 +1581,40 @@
         ((has-exact-line? lines (car markers)) (find-missing-marker lines (cdr markers)))
         (t (car markers))))
 
-;; Constant POSIX sh runner receiving all paths as positional arguments ($1..$7) so TMPDIR/PATH cannot inject shell.
-;; Matches only complete LF-terminated lines from a single atomic snapshot read and verifies teardown wait status.
+;; Unified parameterized POSIX sh live-QEMU runner receiving all paths and options as positional args:
+;; $1=qsys $2=kelf $3=bi $4=disk $5=floor $6=slog $7=glog $8=mode(boot|media) $9=max_iters $10..=wait markers.
+;; Matches only complete LF-terminated lines from an atomic snapshot read and verifies teardown wait status.
 (def- LIVE-QEMU-RUNNER-SH () -> str
   (cat "qsys=\"$1\"; kelf=\"$2\"; bi=\"$3\"; disk=\"$4\"; floor=\"$5\"; slog=\"$6\"; glog=\"$7\"; "
-       "\"$qsys\" -M virt-8.2,gic-version=3 -cpu max -smp 4 -m 256M -display none -monitor none "
-       "-d guest_errors -D \"$glog\" -serial \"file:$slog\" -global virtio-mmio.force-legacy=false "
-       "-kernel \"$kelf\" "
-       "-device \"loader,file=$bi,addr=0x43fff000,force-raw=on\" "
-       "-drive \"file=$disk,if=none,id=d0,format=raw,cache=writethrough\" "
-       "-device virtio-blk-device,drive=d0,bus=virtio-mmio-bus.0 "
-       "-netdev user,id=n0 "
-       "-device virtio-net-device,netdev=n0,bus=virtio-mmio-bus.1 "
-       "-drive \"file=$floor,if=none,id=d2,format=raw,cache=writethrough\" "
-       "-device virtio-blk-device,drive=d2,bus=virtio-mmio-bus.2 & "
+       "mode=\"$8\"; max_i=\"$9\"; shift 9; "
+       "if [ \"$mode\" = media ]; then "
+       "  \"$qsys\" -M virt-8.2,gic-version=3 -cpu max -smp 4 -m 256M -display none -monitor none "
+       "  -d guest_errors -D \"$glog\" -serial \"file:$slog\" -global virtio-mmio.force-legacy=false "
+       "  -kernel \"$kelf\" "
+       "  -device \"loader,file=$bi,addr=0x43fff000,force-raw=on\" "
+       "  -drive \"file=$disk,if=none,id=d0,format=raw,cache=writethrough\" "
+       "  -device virtio-blk-device,drive=d0,bus=virtio-mmio-bus.0 "
+       "  -netdev user,id=n0 "
+       "  -device virtio-net-device,netdev=n0,bus=virtio-mmio-bus.1 "
+       "  -drive \"file=$floor,if=none,id=d2,format=raw,cache=writethrough\" "
+       "  -device virtio-blk-device,drive=d2,bus=virtio-mmio-bus.2 "
+       "  -audiodev none,id=snd0 "
+       "  -device virtio-gpu-device,bus=virtio-mmio-bus.3 "
+       "  -device virtio-tablet-device,bus=virtio-mmio-bus.4 "
+       "  -device virtio-keyboard-device,bus=virtio-mmio-bus.5 "
+       "  -device virtio-sound-device,audiodev=snd0,bus=virtio-mmio-bus.6 & "
+       "else "
+       "  \"$qsys\" -M virt-8.2,gic-version=3 -cpu max -smp 4 -m 256M -display none -monitor none "
+       "  -d guest_errors -D \"$glog\" -serial \"file:$slog\" -global virtio-mmio.force-legacy=false "
+       "  -kernel \"$kelf\" "
+       "  -device \"loader,file=$bi,addr=0x43fff000,force-raw=on\" "
+       "  -drive \"file=$disk,if=none,id=d0,format=raw,cache=writethrough\" "
+       "  -device virtio-blk-device,drive=d0,bus=virtio-mmio-bus.0 "
+       "  -netdev user,id=n0 "
+       "  -device virtio-net-device,netdev=n0,bus=virtio-mmio-bus.1 "
+       "  -drive \"file=$floor,if=none,id=d2,format=raw,cache=writethrough\" "
+       "  -device virtio-blk-device,drive=d2,bus=virtio-mmio-bus.2 & "
+       "fi; "
        "qp=$!; "
        "cleanup() { kill -9 \"$qp\" 2>/dev/null || true; }; "
        "trap 'cleanup; exit 130' INT TERM HUP; trap cleanup EXIT; "
@@ -1137,11 +1624,11 @@
        "  case \"$b\" in *\"$nl\"*) ;; *) return 1 ;; esac; "
        "  printf '%s\\n' \"${b%\"$nl\"*}\" | awk -v m=\"$1\" '{sub(/\\r$/,\"\"); if($0==m){f=1;exit}} END{exit !f}'; "
        "}; "
-       "i=0; st=3; while [ \"$i\" -lt 125 ]; do "
+       "all_done() { for m in \"$@\"; do has_line \"$m\" || return 1; done; return 0; }; "
+       "i=0; st=3; while [ \"$i\" -lt \"$max_i\" ]; do "
        "if ! kill -0 \"$qp\" 2>/dev/null; then wait \"$qp\"; rc=$?; st=$((rc == 0 ? 2 : rc)); break; fi; "
        "if awk '/^AOS_A64:FAULT /{f=1;exit} END{exit !f}' \"$slog\" 2>/dev/null; then st=4; break; fi; "
-       "if has_line 'AOS_A64:READY d=2' && has_line 'AOS_A64:READY d=40' && "
-       "has_line 'AOS_A64:READY d=3' && has_line 'AOS_A64:READY d=46'; then "
+       "if all_done \"$@\"; then "
        "  if kill -0 \"$qp\" 2>/dev/null; then st=0; else wait \"$qp\"; rc=$?; st=$((rc == 0 ? 2 : rc)); fi; break; fi; "
        "sleep 0.2; i=$((i+1)); done; "
        "if [ \"$st\" -eq 0 ] || [ \"$st\" -eq 3 ] || [ \"$st\" -eq 4 ]; then "
@@ -1153,94 +1640,174 @@
        "fi; "
        "trap - EXIT INT TERM HUP; exit \"$st\""))
 
-;; Boots unified_a64_full.elf live on qemu-system-aarch64 (4-CPU SMP, GICv3, pinned virtio-mmio-bus.0/.1/.2,
-;; AOSBI1 at 0x43fff000, dual-mirror AOSFLR1 floor) and verifies all 4 CPUs and 4 signed EL0 services reach READY.
-(def- run-live-qemu-a64-boot ((work str) (req-qemu bool)) -> i64 (!fs-ro !fs !io !exec)
-  ;; Negative self-checks: prefix collisions, embedded CR, and unterminated final lines must all be rejected.
+;; Runs unified live-QEMU runner with explicit mode ("boot" or "media"), max_iters, and wait markers.
+(def- exec-live-qemu-runner ((timeout-s i64) (qsys str) (kelf str) (bi str) (disk str)
+                             (floor str) (slog str) (glog str) (mode str) (max-i str)
+                             (wait-markers (list str))) -> (vec any) (!fs-ro !exec)
+  (sh/exec-timeout timeout-s nil
+    (append (list "sh" "-c" (LIVE-QEMU-RUNNER-SH) "_" qsys kelf bi disk floor slog glog mode max-i)
+            wait-markers)
+    ""))
+
+;; Canonical wait/assertion marker list shared by the live K1 media gate and its split negative controls.
+(def- k1-live-media-markers () -> (list str)
+  (list "AOS_A64:READY d=2" "AOS_A64:READY d=40"
+        "AOS_A64:READY d=3" "AOS_A64:READY d=46"
+        "AOS_A64:GPU ok=1" "AOS_A64:INP ok=2" "AOS_A64:SND ok=1" "AOS_A64:SCAN ok=4"))
+
+;; Formats a list of marker strings as single-quoted POSIX sh arguments for printf.
+(def- sh-quote-markers ((ms (list str)) (acc str)) -> str
+  (if (null ms) acc
+    (sh-quote-markers (cdr ms) (cat acc " '" (car ms) "'"))))
+
+;; Builds a fake-QEMU script that writes all markers in `ms` except `drop` to the -serial file, then sleeps.
+(def- build-neg-drop-marker-sh ((ms (list str)) (drop str)) -> str
+  (cat "#!/bin/sh\nwhile [ \"$1\" != -serial ]; do shift; done\nslog=${2#file:}\n"
+       "printf '%s\\r\\n'" (sh-quote-markers (filter-out-sym ms drop nil) "") " > \"$slog\"\nsleep 10\n"))
+
+;; Runs negative controls against the shared parameterized runner (prefix/CR/unterminated, exit 42,
+;; spontaneous exit 0, missing K0 SCAN ok=0, missing ONLY K1 SND ok=1, and missing ONLY K1 SCAN ok=4).
+(def- check-live-qemu-negatives ((work str)) -> i64 (!fs-ro !fs !io !exec)
   (let* ((neg-pfx (serial-lines "AOS_A64:BOOT rc=01\r\nAOS_A64:SMP up=30\r\nAOS_A64:CPU on=10\r\nAOS_A64:READY d=20\r\n"))
          (neg-cr (serial-lines "AOS_A64:REA\rDY d=46\r\n"))
          (neg-nl (serial-lines "AOS_A64:READY d=46"))
-         ;; Negative controls: stubs omit the final READY marker so teardown cannot preempt their intended exit;
-         ;; exit 42 must propagate exact 42 and spontaneous exit 0 must fail closed (rc=2).
          (neg-sh (cat work "/neg_exit_qemu.sh"))
-         (neg-sl (cat work "/neg_serial.log"))
-         (neg-gl (cat work "/neg_glog.log"))
          (neg0-sh (cat work "/neg_exit0_qemu.sh"))
-         (neg0-sl (cat work "/neg0_serial.log"))
+         (neg-scan-sh (cat work "/neg_scan_qemu.sh"))
+         (neg-nosnd-sh (cat work "/neg_nosnd_qemu.sh"))
+         (neg-noscan-sh (cat work "/neg_noscan_qemu.sh"))
+         (neg-gl (cat work "/neg_glog.log"))
+         (k0-wait (list "AOS_A64:READY d=2" "AOS_A64:READY d=40"
+                        "AOS_A64:READY d=3" "AOS_A64:READY d=46" "AOS_A64:SCAN ok=0"))
+         (k1-wait (k1-live-media-markers))
          (_ (write-file neg-sh
               (cat "#!/bin/sh\nwhile [ \"$1\" != -serial ]; do shift; done\nslog=${2#file:}\n"
-                   "printf '%s\\r\\n' 'AOS_A64:BOOT rc=0' 'AOS_A64:SMP up=3' 'AOS_A64:CPU on=1' "
-                   "'AOS_A64:CPU on=2' 'AOS_A64:CPU on=3' 'AOS_A64:READY d=2' 'AOS_A64:READY d=40' "
+                   "printf '%s\\r\\n' 'AOS_A64:BOOT rc=0' 'AOS_A64:READY d=2' 'AOS_A64:READY d=40' "
                    "'AOS_A64:READY d=3' > \"$slog\"\nexit 42\n")))
          (_ (write-file neg0-sh
               (cat "#!/bin/sh\nwhile [ \"$1\" != -serial ]; do shift; done\nslog=${2#file:}\n"
-                   "printf '%s\\r\\n' 'AOS_A64:BOOT rc=0' 'AOS_A64:SMP up=3' 'AOS_A64:READY d=2' > \"$slog\"\nexit 0\n")))
-         (_ (sh/exec-timeout 5 nil (list "chmod" "+x" neg-sh neg0-sh) ""))
-         (_ (write-file neg-sl ""))
+                   "printf '%s\\r\\n' 'AOS_A64:BOOT rc=0' 'AOS_A64:READY d=2' > \"$slog\"\nexit 0\n")))
+         (_ (write-file neg-scan-sh (build-neg-drop-marker-sh k0-wait "AOS_A64:SCAN ok=0")))
+         (_ (write-file neg-nosnd-sh (build-neg-drop-marker-sh k1-wait "AOS_A64:SND ok=1")))
+         (_ (write-file neg-noscan-sh (build-neg-drop-marker-sh k1-wait "AOS_A64:SCAN ok=4")))
+         (_ (sh/exec-timeout 5 nil (list "chmod" "+x" neg-sh neg0-sh neg-scan-sh neg-nosnd-sh neg-noscan-sh) ""))
          (_ (write-file neg-gl ""))
-         (_ (write-file neg0-sl ""))
-         (neg-rq (sh/exec-timeout 10 nil
-                   (list "sh" "-c" (LIVE-QEMU-RUNNER-SH) "_" neg-sh "u" "u" "u" "u" neg-sl neg-gl) ""))
-         (neg0-rq (sh/exec-timeout 10 nil
-                    (list "sh" "-c" (LIVE-QEMU-RUNNER-SH) "_" neg0-sh "u" "u" "u" "u" neg0-sl neg-gl) "")))
+         (sl1 (cat work "/neg_sl1.log")) (sl2 (cat work "/neg_sl2.log"))
+         (sl3 (cat work "/neg_sl3.log")) (sl4 (cat work "/neg_sl4.log")) (sl5 (cat work "/neg_sl5.log"))
+         (_ (write-file sl1 "")) (_ (write-file sl2 "")) (_ (write-file sl3 ""))
+         (_ (write-file sl4 "")) (_ (write-file sl5 ""))
+         (r1 (exec-live-qemu-runner 10 neg-sh "u" "u" "u" "u" sl1 neg-gl "boot" "10" k0-wait))
+         (r2 (exec-live-qemu-runner 10 neg0-sh "u" "u" "u" "u" sl2 neg-gl "boot" "10" k0-wait))
+         (r3 (exec-live-qemu-runner 10 neg-scan-sh "u" "u" "u" "u" sl3 neg-gl "boot" "3" k0-wait))
+         (r4 (exec-live-qemu-runner 10 neg-nosnd-sh "u" "u" "u" "u" sl4 neg-gl "media" "3" k1-wait))
+         (r5 (exec-live-qemu-runner 10 neg-noscan-sh "u" "u" "u" "u" sl5 neg-gl "media" "3" k1-wait)))
     (if (or (equal (find-missing-marker neg-pfx (list "AOS_A64:BOOT rc=0")) "")
             (equal (find-missing-marker neg-pfx (list "AOS_A64:SMP up=3")) "")
             (equal (find-missing-marker neg-pfx (list "AOS_A64:CPU on=1")) "")
             (equal (find-missing-marker neg-pfx (list "AOS_A64:READY d=2")) "")
             (equal (find-missing-marker neg-cr (list "AOS_A64:READY d=46")) "")
             (equal (find-missing-marker neg-nl (list "AOS_A64:READY d=46")) "")
-            (not (fx= (at neg-rq 0) 42))
-            (not (fx= (at neg0-rq 0) 2)))
-      (progn (print-err "FAIL A64-LIVE-BOOT: negative control failed (prefix/embedded-CR/unterminated/crash-exit/clean-exit)") 1)
-      (let ((qsys (sh/which "qemu-system-aarch64"))
-            (k-elf (cat work "/unified_a64_full.elf"))
-            (disk (cat work "/capstone_a64_real.img")))
-        (cond
-          ((null qsys)
-           (if req-qemu
-             (progn (print-err "FAIL A64-LIVE-BOOT: --require-a64-qemu set but qemu-system-aarch64 not found") 1)
-             0))
-          ((or (not (sh/exists-p k-elf)) (not (sh/exists-p disk)))
-           (if req-qemu
-             (progn (print-err "FAIL A64-LIVE-BOOT: --require-a64-qemu requires unified_a64_full.elf and capstone_a64_real.img") 1)
-             (progn (print "[SKIP] Tier-2 live QEMU boot (A64-LIVE-BOOT): capstone_a64_real.img not built on this host") 0)))
-          (t
-           (let* ((bi (cat work "/aosbi1.bin"))
-                  (floor (cat work "/aosflr1.img"))
-                  (slog (cat work "/serial.log"))
-                  (glog (cat work "/qemu_guest_errors.log"))
-                  (z3584 (s/repeat (bytes-byte 0) 3584))
-                  (zrest (s/repeat (bytes-byte 0) (fx- 1048576 4608)))
-                  (_ (write-file bi (build-aosbi1 (read-file k-elf))))
-                  (_ (write-file floor (cat (build-aosflr1-sector 1 1) z3584 (build-aosflr1-sector 2 1) zrest)))
-                  (_ (write-file slog ""))
-                  (_ (write-file glog ""))
-                  (rq (sh/exec-timeout 40 nil
-                        (list "sh" "-c" (LIVE-QEMU-RUNNER-SH) "_" qsys k-elf
-                              (qemu-esc-file bi) (qemu-esc-file disk) (qemu-esc-file floor) slog glog)
-                        ""))
-                  (serial (if (sh/exists-p slog) (read-file slog) ""))
-                  (gerrs (if (sh/exists-p glog) (read-file glog) ""))
-                  (lines (serial-lines serial))
-                  (want (list "AOS_A64:BOOT rc=0" "AOS_A64:SMP up=3"
-                              "AOS_A64:CPU on=1" "AOS_A64:CPU on=2" "AOS_A64:CPU on=3"
-                              "AOS_A64:READY d=2" "AOS_A64:READY d=40"
-                              "AOS_A64:READY d=3" "AOS_A64:READY d=46"))
-                  (miss (find-missing-marker lines want)))
-             (cond
-               ((has-line-prefix? lines "AOS_A64:FAULT ")
-                (progn (print-err (cat "FAIL A64-LIVE-BOOT live QEMU boot hit EL1 fault:\n" serial (at rq 2))) 1))
-               ((s/contains gerrs "disabled UART")
-                (progn (print-err (cat "FAIL A64-LIVE-BOOT PL011 guest error (disabled UART):\n" gerrs)) 1))
-               ((not (fx= (at rq 0) 0))
-                (progn (print-err (cat "FAIL A64-LIVE-BOOT runner rc=" (str (at rq 0)) ":\n" serial "\nstderr:\n" (at rq 2))) 1))
-               ((not (equal miss ""))
-                (progn (print-err (cat "FAIL A64-LIVE-BOOT missing exact UART marker '" miss "':\n"
-                                       serial "\nstderr:\n" (at rq 2))) 1))
-               (t
-                (print "PASS A64-LIVE-BOOT live qemu-system-aarch64 SMP boot: 4 CPUs online, 4/4 signed EL0 services ready (init=2, blk=40, files=3, nic=46), 0 EL1 faults, 0 PL011 guest errors")
-                (print "[SKIP] Tier-2 qualification gates (A64-T5..T10): not yet implemented")
-                0)))))))))
+            (not (fx= (at r1 0) 42))
+            (not (fx= (at r2 0) 2))
+            (not (fx= (at r3 0) 3))
+            (not (fx= (at r4 0) 3))
+            (not (fx= (at r5 0) 3)))
+      (progn (print-err "FAIL A64-LIVE-BOOT: unified runner negative control failed (exit42/exit0/missing-SCAN/missing-SND/missing-K1-SCAN)") 1)
+      0)))
+
+;; Boots unified_a64_full.elf live with VirtIO-GPU 2D, VirtIO-Tablet, VirtIO-Keyboard, and VirtIO-Sound
+;; on virtio-mmio-bus.3..6 and verifies all 4 CPUs, 4 EL0 services, GPU=1, INP=2, SND=1, SCAN=4, 0 faults.
+(def- run-live-qemu-a64-media ((work str) (qsys str) (k-elf str) (bi str) (disk str)) -> i64 (!fs-ro !fs !io !exec)
+  (let* ((floor (cat work "/aosflr1_media.img"))
+         (slog (cat work "/serial_media.log"))
+         (glog (cat work "/qemu_media_guest_errors.log"))
+         (z3584 (s/repeat (bytes-byte 0) 3584))
+         (zrest (s/repeat (bytes-byte 0) (fx- 1048576 4608)))
+         (_ (write-file floor (cat (build-aosflr1-sector 1 1) z3584 (build-aosflr1-sector 2 1) zrest)))
+         (_ (write-file slog ""))
+         (_ (write-file glog ""))
+         (wait-m (k1-live-media-markers))
+         (rq (exec-live-qemu-runner 45 qsys k-elf (qemu-esc-file bi) (qemu-esc-file disk)
+                                    (qemu-esc-file floor) slog glog "media" "150" wait-m))
+         (serial (if (sh/exists-p slog) (read-file slog) ""))
+         (gerrs (if (sh/exists-p glog) (read-file glog) ""))
+         (lines (serial-lines serial))
+         (want (append (list "AOS_A64:BOOT rc=0" "AOS_A64:SMP up=3"
+                             "AOS_A64:CPU on=1" "AOS_A64:CPU on=2" "AOS_A64:CPU on=3")
+                       wait-m))
+         (miss (find-missing-marker lines want)))
+    (cond
+      ((has-line-prefix? lines "AOS_A64:FAULT ")
+       (progn (print-err (cat "FAIL A64-LIVE-MEDIA live QEMU boot hit EL1 fault:\n" serial (at rq 2))) 1))
+      ((s/contains gerrs "disabled UART")
+       (progn (print-err (cat "FAIL A64-LIVE-MEDIA PL011 guest error (disabled UART):\n" gerrs)) 1))
+      ((not (fx= (at rq 0) 0))
+       (progn (print-err (cat "FAIL A64-LIVE-MEDIA runner rc=" (str (at rq 0)) ":\n" serial "\nstderr:\n" (at rq 2))) 1))
+      ((not (equal miss ""))
+       (progn (print-err (cat "FAIL A64-LIVE-MEDIA missing exact UART marker '" miss "':\n"
+                              serial "\nstderr:\n" (at rq 2))) 1))
+      (t
+       (print "PASS A64-LIVE-MEDIA live qemu-system-aarch64 SMP+Media boot: 4 CPUs online, 4/4 EL0 services ready, GPU ok=1, INP ok=2 (tablet+keyboard), SND ok=1, SCAN ok=4, 0 EL1 faults, 0 PL011 guest errors")
+       0))))
+
+;; Boots unified_a64_full.elf live on qemu-system-aarch64 (4-CPU SMP, GICv3, pinned virtio-mmio-bus.0/.1/.2,
+;; AOSBI1 at 0x43fff000, dual-mirror AOSFLR1 floor) and verifies all 4 CPUs, 4 EL0 services, and SCAN ok=0.
+(def- run-live-qemu-a64-boot ((work str) (req-qemu bool)) -> i64 (!fs-ro !fs !io !exec)
+  (if (not (fx= (check-live-qemu-negatives work) 0)) 1
+    (let ((qsys (sh/which "qemu-system-aarch64"))
+          (k-elf (cat work "/unified_a64_full.elf"))
+          (disk (cat work "/capstone_a64_real.img")))
+      (cond
+        ((null qsys)
+         (if req-qemu
+           (progn (print-err "FAIL A64-LIVE-BOOT: --require-a64-qemu set but qemu-system-aarch64 not found") 1)
+           0))
+        ((or (not (sh/exists-p k-elf)) (not (sh/exists-p disk)))
+         (if req-qemu
+           (progn (print-err "FAIL A64-LIVE-BOOT: --require-a64-qemu requires unified_a64_full.elf and capstone_a64_real.img") 1)
+           (progn (print "[SKIP] Tier-2 live QEMU boot (A64-LIVE-BOOT): capstone_a64_real.img not built on this host") 0)))
+        (t
+         (let* ((bi (cat work "/aosbi1.bin"))
+                (floor (cat work "/aosflr1.img"))
+                (slog (cat work "/serial.log"))
+                (glog (cat work "/qemu_guest_errors.log"))
+                (z3584 (s/repeat (bytes-byte 0) 3584))
+                (zrest (s/repeat (bytes-byte 0) (fx- 1048576 4608)))
+                (_ (write-file bi (build-aosbi1 (read-file k-elf))))
+                (_ (write-file floor (cat (build-aosflr1-sector 1 1) z3584 (build-aosflr1-sector 2 1) zrest)))
+                (_ (write-file slog ""))
+                (_ (write-file glog ""))
+                (wait-m (list "AOS_A64:READY d=2" "AOS_A64:READY d=40"
+                              "AOS_A64:READY d=3" "AOS_A64:READY d=46" "AOS_A64:SCAN ok=0"))
+                (rq (exec-live-qemu-runner 40 qsys k-elf (qemu-esc-file bi) (qemu-esc-file disk)
+                                           (qemu-esc-file floor) slog glog "boot" "125" wait-m))
+                (serial (if (sh/exists-p slog) (read-file slog) ""))
+                (gerrs (if (sh/exists-p glog) (read-file glog) ""))
+                (lines (serial-lines serial))
+                (want (append (list "AOS_A64:BOOT rc=0" "AOS_A64:SMP up=3"
+                                    "AOS_A64:CPU on=1" "AOS_A64:CPU on=2" "AOS_A64:CPU on=3")
+                              wait-m))
+                (miss (find-missing-marker lines want)))
+           (cond
+             ((has-line-prefix? lines "AOS_A64:FAULT ")
+              (progn (print-err (cat "FAIL A64-LIVE-BOOT live QEMU boot hit EL1 fault:\n" serial (at rq 2))) 1))
+             ((s/contains gerrs "disabled UART")
+              (progn (print-err (cat "FAIL A64-LIVE-BOOT PL011 guest error (disabled UART):\n" gerrs)) 1))
+             ((not (fx= (at rq 0) 0))
+              (progn (print-err (cat "FAIL A64-LIVE-BOOT runner rc=" (str (at rq 0)) ":\n" serial "\nstderr:\n" (at rq 2))) 1))
+             ((not (equal miss ""))
+              (progn (print-err (cat "FAIL A64-LIVE-BOOT missing exact UART marker '" miss "':\n"
+                                     serial "\nstderr:\n" (at rq 2))) 1))
+             ((or (has-line-prefix? lines "AOS_A64:GPU ")
+                  (has-line-prefix? lines "AOS_A64:INP ")
+                  (has-line-prefix? lines "AOS_A64:SND "))
+              (progn (print-err (cat "FAIL A64-LIVE-BOOT unexpected media UART output with no media devices:\n" serial)) 1))
+             (t
+              (print "PASS A64-LIVE-BOOT live qemu-system-aarch64 SMP boot: 4 CPUs online, 4/4 signed EL0 services ready (init=2, blk=40, files=3, nic=46), SCAN ok=0, 0 EL1 faults, 0 PL011 guest errors")
+              (let ((mrc (run-live-qemu-a64-media work qsys k-elf bi disk)))
+                (if (fx= mrc 0)
+                  (progn (print "[SKIP] Tier-2 qualification gates (A64-T5..T10): not yet implemented") 0)
+                  mrc))))))))))
 
 ;; Checks A64-T8 honest gating for --require-a64-qemu and --require-a64-kvm.
 ;; Always fails closed under --require-a64-kvm until live KVM-arm64 qualification is implemented.

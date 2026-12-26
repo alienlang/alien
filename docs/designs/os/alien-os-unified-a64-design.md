@@ -4,7 +4,7 @@
 - **Profile**: `CAPSTONE-A64-V1` brings AlienOS Capstone to AArch64 via a dual-tier strategy.
   - Tier 1: native `EM_AARCH64` execution of the shared `--strict-unpriv` MIR-verified Capstone leaves under `qemu-aarch64` or native `ubuntu-24.04-arm`.
   - Tier 2: freestanding EL1/EL0 bare-metal AArch64 microkernel in `examples/alien_os/unified_a64/` targeting `qemu-system-aarch64 -M virt-8.2,gic-version=3 -cpu max` and native Linux KVM-arm64 `-cpu host` for the reduced Verified Boot + FloorPort + `blk_drv` + `files` CoW + `nic_drv`/`NetBroker` profile.
-  - VirtIO-GPU/Desktop is explicitly deferred to `CAPSTONE-A64-V1.1`.
+  - K1 bare-metal VirtIO-GPU 2D scanout, VirtIO-Input, and VirtIO-Sound kernel drivers (`a64_os_media_leaves.aln`, `A64-LIVE-MEDIA`) are active in `CAPSTONE-A64-V1`; the full trusted desktop compositor and Cap32 consent UI (`NEG-4`, `NEG-5`) are deferred to `CAPSTONE-A64-V1.1`.
 - **Builds On (Coordinated Owned Tool Edits Only; Zero Peer Edits)**:
   - [`docs/designs/os/alien-os-capstone-design.md`](alien-os-capstone-design.md) (`CAPSTONE-KVM-V1` on `examples/alien_os/unified_x64/`).
   - [`examples/alien_os/unified_x64/capstone_leaves.aln`](../../../examples/alien_os/unified_x64/capstone_leaves.aln) (owns the shared Capstone leaf list),
@@ -38,7 +38,7 @@ To guarantee real AArch64 machine-code execution on x86-64 developer/CI hosts AN
    - Legacy `elf_hdr_check` (Class (b)) is linked ONLY in the Tier-1 differential harness, NOT in the production Tier-2 `unified_a64.elf` kernel (Section 3 gives per-class linkage).
 2. **Tier 2 (Freestanding EL1/EL0 AArch64 Microkernel: `CAPSTONE-A64-V1` Reduced Profile)**:
    - Implements a freestanding EL1/EL0 AArch64 microkernel (`entry_a64.S`, `mmu_a64.c`, `gicv3_a64.c`, `virtio_mmio_a64.c`, `kernel_a64.c`, `user_a64_start.S`) sharing calls `0..26` of the `kabi_spec.aln` syscall surface and wire formats.
-   - Pins a reduced, self-consistent vertical-slice profile (`CAPSTONE-A64-V1`: Verified Boot + FloorPort + `blk_drv` + `files` CoW + `nic_drv`/`NetBroker`, deferring VirtIO-GPU/Input/Desktop to `CAPSTONE-A64-V1.1`) with its own signed `AOSI1-A64` IPC/requires graph (preserving `lib/os/boot_policy.aln` bijection), `AOSH1-A64` `0x200`-stride VirtIO-MMIO selectors, and `AOSN1-A64` direct-export UDP policy (explicit non-consent export rule since desktop consent is deferred to V1.1).
+   - Pins a reduced, self-consistent vertical-slice profile (`CAPSTONE-A64-V1`: Verified Boot + FloorPort + `blk_drv` + `files` CoW + `nic_drv`/`NetBroker`, plus K1 bare-metal VirtIO-GPU 2D, VirtIO-Input, and VirtIO-Sound kernel drivers in `a64_os_media_leaves.aln`, deferring the full trusted desktop compositor and Cap32 consent UI to `CAPSTONE-A64-V1.1`) with its own signed `AOSI1-A64` IPC/requires graph (preserving `lib/os/boot_policy.aln` bijection), `AOSH1-A64` `0x200`-stride VirtIO-MMIO selectors, and `AOSN1-A64` direct-export UDP policy (explicit non-consent export rule since desktop consent is deferred to V1.1).
    - Targets ARMv8.1+ with mandatory `FEAT_PAN` and PSCI secondary-CPU startup under pinned QEMU TCG and local KVM-arm64 launcher commands.
 
 ### 1.2 Pinned Launcher Commands & Honest Host-Toolchain / CI Gating
@@ -46,7 +46,7 @@ To guarantee real AArch64 machine-code execution on x86-64 developer/CI hosts AN
 - **Tier 1 (`--require-a64-user`)**: Supported on x86-64 hosts with `qemu-aarch64` and native `aarch64` Linux runners (`ubuntu-24.04-arm`). Prints `[SKIP]` if absent or unusable; fails closed under `--require-a64-user`.
 - **Tier 2 Build (`clang --target=aarch64-unknown-none-elf` + `ld.lld`)**: Preflighted in `tools/scripts/setup-deps.sh --check`. Host-runnable C harness code is covered by `make test-sanitizers`; freestanding bare-metal EL1 kernel C sources are explicitly exempt from Linux ASan/UBSan and built with `-Wall -Wextra -Werror`.
 - **Tier 2 Pinned System Launchers & Qualification Targets (`--require-a64-qemu` / `--require-a64-kvm`)**:
-  - **QEMU TCG Qualification Profile (CI & x86-64/ARM64 hosts; pinned target `qemu-system-aarch64` 8.2.x / 9.x with `-M virt-8.2,gic-version=3`, strictly non-vhost, non-iothread software VirtIO with `cache=writethrough,aio=threads` honoring `fdatasync`)**:
+  - **QEMU TCG Qualification Profile (CI & x86-64/ARM64 hosts; pinned target `qemu-system-aarch64` 8.2.x / 9.x / 11.x with `-M virt-8.2,gic-version=3`, strictly non-vhost, non-iothread software VirtIO with `cache=writethrough,aio=threads` honoring `fdatasync`; `A64-LIVE-MEDIA` strict 36-byte `PCM_INFO` mode excludes QEMU `8.2.0-8.2.2` and is verified on QEMU `8.2.3+ / 9.x / 11.x`, with explicit caller quirk opt-in `VSND_QUIRK_QEMU82_LEN4` available for `8.2.0-8.2.2`)**:
     the launcher opens `floor_a64.img` (`O_RDWR | O_NOFOLLOW`), takes `flock(LOCK_EX | LOCK_NB)` on that open descriptor (`fd=3`), and launches:
 
     ```sh
@@ -71,7 +71,7 @@ To guarantee real AArch64 machine-code execution on x86-64 developer/CI hosts AN
 ### 1.3 Explicit Non-Goals
 
 - **No AArch32 / EL2 Hypervisor Mode**: `unified_a64` executes strictly in AArch64 EL1 (kernel) and EL0 (domains).
-- **No VirtIO-GPU / Desktop in `CAPSTONE-A64-V1`**: Display/Input/Consent UI is deferred to `CAPSTONE-A64-V1.1`.
+- **No Trusted Desktop Compositor / Consent UI in `CAPSTONE-A64-V1`**: While K1 bare-metal VirtIO-GPU 2D scanout, VirtIO-Input, and VirtIO-Sound kernel drivers are implemented and gated in `A64-LIVE-MEDIA`, the full trusted desktop compositor and Cap32 consent UI (`NEG-4`, `NEG-5`) remain deferred to `CAPSTONE-A64-V1.1`.
 - **No `C-PQ1` In-Guest ML-DSA-65 in `CAPSTONE-A64-V1`**: Stage 1 on AArch64 uses classical Ed25519 in-guest (with offline hybrid verification in `tools/os_capstone_pack.aln`); `C-PQ1` remains explicitly open until the freestanding AArch64 ML-DSA-65 leaf lands.
 
 ---
@@ -88,6 +88,24 @@ To guarantee real AArch64 machine-code execution on x86-64 developer/CI hosts AN
   - `TCR_EL1`: `T0SZ = 16`, `T1SZ = 16`, 4 KiB granule (`TG0 = 0`, `TG1 = 2`), `A1 = 0` (ASID in `TTBR0_EL1[63:48]`), 8-bit ASID (`AS = 0`).
   - `MAIR_EL1`: `Attr0 = 0xFF` (Normal WB-WA RAM), `Attr1 = 0x00` (`Device-nGnRnE` for PL011 `0x09000000`, GICv3 `0x08000000`/`0x080a0000`, VirtIO-MMIO `0x0a000000` stride `0x200`, all `PXN=1, UXN=1`), `Attr2 = 0x44` (Normal Non-Cacheable for VirtIO DMA apertures, paired with `DSB OSHST`/`DSB OSHLD`).
   - **Strict W^X**: kernel text (`AP=EL1-RO, PXN=0, UXN=1`), kernel data (`AP=EL1-RW, PXN=1, UXN=1`), user text (`AP=EL0-RO, PXN=1, UXN=0, nG=1`), user data (`AP=EL0-RW, PXN=1, UXN=1, nG=1`).
+  - **Dedicated Media DMA Window (`L2[34]`)**: `boot_a64.aln` maps `L2[34]`
+    (`PA 0x44400000..0x44600000`, `VA 0xffff000044400000`, 2 MiB Normal Non-Cacheable, EL1 RW/NX,
+    descriptor `0x0060000044400609`), completely disjoint from the `0x44000000..0x44400000`
+    blk/net/floor DMA window (`L2[32..33]`).
+    Pure Typed Alien-S media leaves in `a64_os_media_leaves.aln` (verified `--strict-unpriv` on
+    both AArch64 and x86-64 with 0 FP/SIMD instructions) probe VirtIO-MMIO slots `3..31` after
+    secondary CPU bring-up: VirtIO-GPU 2D scanout (`device_id=16`, controlq 0 with `VIRTIO_GPU_FLAG_FENCE`,
+    `0x44400000` rings and `0x44440000` 256x256x4 `B8G8R8X8` framebuffer), VirtIO-Input
+    (`device_id=18`, eventq 0, `0x44410000` rings), and VirtIO-Sound (`device_id=25`, controlq 0 +
+    mandatory eventq 1 + txq 2, `0x44420000` rings).
+    Live per-device probe counts and 16-byte virtqueue states are persisted in a dedicated 4 KiB
+    high-half state page at the top of `L2[34]` (`PA 0x445FF000`, `VA 0xffff0000445ff000`, disjoint
+    from all rings and the `0x44440000..0x44540000` 1 MiB framebuffer aperture), and the boot probe
+    immediately exercises both post-init consumers (`aos_a64_vgpu_flush_rect` advancing GPU state
+    `(6,6) -> (8,8)` and `aos_a64_vinp_poll_event` non-blocking idle poll) against those persisted
+    state slots before reporting `GPU ok=1` and `INP ok=2`.
+    When no media devices are attached (standard K0 boot), the probe performs zero writes to device
+    DMA rings or framebuffer, emits no media UART lines, and concludes with `AOS_A64:SCAN ok=0`.
   - **Timer Side-Channel Policy**: `CNTKCTL_EL1.EL0VCTEN = 0` traps EL0 `CNTVCT_EL0` reads, forcing domains through `SYS_CLOCK_NS`.
   - **Strict Break-Before-Make (BBM)**: Every live PTE mutation (`SYS_MEM_UNMAP`, `SYS_IPC_SEND_MOVE` tombstone, W^X change) writes an invalid PTE, executes `DSB ISHST; TLBI VAE1IS, Xt; DSB ISH`, and only then writes the replacement PTE.
 - **Two Distinct SMP Cuts (Live-Sender Move Cut A vs Domain-Death Cut B)**:
@@ -228,7 +246,21 @@ To guarantee real AArch64 machine-code execution on x86-64 developer/CI hosts AN
   - `NEG-2`: bad `AOSB1` bundle Merkle root and malformed `EM_AARCH64` ELF rejected BEFORE `init` publication with **zero domains spawned**.
   - A well-formed unauthenticated AArch64 ELF CANNOT be spawned via legacy `SYS_DOMAIN_SPAWN (9)` or `SYS_DOMAIN_SPAWN_ELF (18)` (both return `AOS_ENOSYS` under `G_A64_BOOT_INFO_FLAG_CAPSTONE`).
   - `tools/os_capstone_pack.aln --arch aarch64` rejects BOTH **pure all-x64** and **mixed x64/a64** bundles with zero signed output emitted on either rejection.
-- **`A64-LIVE-BOOT` (Live 4-CPU SMP QEMU Boot & Signed EL0 Readiness Gate)**: Boots `unified_a64_full.elf` live on `qemu-system-aarch64 -M virt-8.2,gic-version=3 -smp 4` with `AOSBI1` at `0x43fff000`, dual-mirror `AOSFLR1` floor, and pinned `virtio-mmio-bus.0/.1/.2`, asserting exact PL011 UART markers for `BOOT rc=0`, `SMP up=3`, `CPU on=1..3`, `READY` for all four signed EL0 services (`2/40/3/46`), zero EL1 faults, and zero PL011 `disabled UART` guest errors.
+- **`A64-LIVE-BOOT` (Live 4-CPU SMP QEMU Boot & Signed EL0 Readiness Gate)**: Boots
+  `unified_a64_full.elf` live on `qemu-system-aarch64 -M virt-8.2,gic-version=3 -smp 4` with
+  `AOSBI1` at `0x43fff000`, dual-mirror `AOSFLR1` floor, and pinned `virtio-mmio-bus.0/.1/.2`,
+  asserting exact PL011 UART markers for `BOOT rc=0`, `SMP up=3`, `CPU on=1..3`, `READY` for all
+  four signed EL0 services (`2/40/3/46`), zero media markers when media devices are absent, zero
+  EL1 faults, and zero PL011 `disabled UART` guest errors.
+- **`A64-LIVE-MEDIA` (K1 Live VirtIO-GPU 2D + VirtIO-Input + VirtIO-Sound QEMU Gate)**: Boots
+  `unified_a64_full.elf` live on `qemu-system-aarch64 -M virt-8.2,gic-version=3 -smp 4` with
+  `-audiodev none,id=snd0`, `virtio-gpu-device` (`bus.3`), `virtio-tablet-device` (`bus.4`),
+  `virtio-keyboard-device` (`bus.5`), and `virtio-sound-device` (`bus.6`), exercising real
+  VirtIO 1.2 GPU 2D scanout + post-init incremental `vgpu_flush_rect`, dual Input device config +
+  eventq pre-post + post-init `vinp_poll_event`, and Sound PCM lifecycle + TX frame delivery on the
+  dedicated `0x44400000` `L2[34]` DMA block with live state persisted at `0x445FF000`, asserting
+  all 4 CPUs, all 4 EL0 services, `AOS_A64:GPU ok=1`, `AOS_A64:INP ok=2`, `AOS_A64:SND ok=1`,
+  `AOS_A64:SCAN ok=4`, zero EL1 faults, and zero PL011 guest errors.
 - **`A64-T5` (`UXN` / `PXN` / `PAN` / FP Trap / Privilege & Register Preservation)**: Verifies EL0 execute on writable page (`UXN`), EL0 access to `TTBR1_EL1` (Translation/Permission Fault), EL1 stray EL0 dereference (`PAN` firing) and `PAN` re-assertion across user-copy fault/IRQ cleanup, and EL0 FP/SIMD trap (`CPACR_EL1.FPEN = 0b00`, `AOS_HW_FP = 0`).
   It further verifies EL0 privileged `MSR` / `CNTVCT_EL0` trap, live EL0 register preservation across IRQ/preemption (`X0..X30, SP_EL0, ELR_EL1, SPSR_EL1`), unaligned `SP`, invalid `X8 >= SYS_COUNT` / `SVC #1`, and SError handling.
 - **`A64-T6` (W2: BBM, ASID Reuse & Split SMP Cuts A & B)**: `-smp 4` tests verify BOTH Cut A and Cut B, plus `AOS_ERR_MOVED` tombstone fault.
@@ -276,7 +308,7 @@ Maps the upstream subcases in [`docs/designs/os/alien-os-capstone-design.md`](al
 - **`NEG-3b` (Equal-seq corrupt mirror + second-launcher `flock` exclusion before & after advance)**: **ported** -> `A64-T10`.
 - **`NEG-3c` (Stale readiness + readiness/death race)**: **ported** -> `A64-T7`.
 - **`NEG-3d` (No floor overshoot on cold reboot)**: **ported** -> `A64-T10`.
-- **`NEG-4` (VirtIO-GPU / trusted desktop)**: **excluded V1.1** (VirtIO-GPU/Desktop deferred to `CAPSTONE-A64-V1.1`).
+- **`NEG-4` (Trusted desktop compositor)**: **excluded V1.1** (full trusted desktop compositor deferred to `CAPSTONE-A64-V1.1`; bare-metal K1 VirtIO-GPU 2D, VirtIO-Input, and VirtIO-Sound kernel drivers are active and gated by `A64-LIVE-MEDIA`).
 - **`NEG-5` (Cap32 consent / input)**: **excluded V1.1** (Desktop consent/input deferred to `CAPSTONE-A64-V1.1`; `AOSN1-A64` explicit direct-export policy active in V1).
 - **`NEG-6a / 6b` (NetBroker SSRF & untrusted `alien-ai` direct-export denial)**: **ported** -> `A64-T7`.
 - **`NEG-6c` (Consented Space-2 provenance / Space-3 cls-2 denial)**: **consented Space-2 provenance excluded V1.1**; **direct Space-3 cls-2 denial ported** -> `A64-T7`.
