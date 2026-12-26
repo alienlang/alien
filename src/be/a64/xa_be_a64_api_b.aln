@@ -2944,7 +2944,7 @@
 
 ;; Return non-nil when `xa-be-a64-post-diet` should run: `-O2`/`-Os` (including lifted lambdas via `cmod1`) or
 ;; per-function `"loop-opt"`/`"opt-size"` (freestanding/C-ABI clones). On AArch64, `--compiler-host` adds no post-diet
-;; of its own (unlike x86-64 `'o1-host`, which applies a linear `>= 512`-inst post-emit MIR diet).
+;; of its own (unlike x86-64 `'o1-host`, which applies the deep post-emit MIR diet to every host function).
 (def xa-be-a64-post-diet-p (cmod1 air-l-fn)
   (let ((at (xa-air-fn-attrs air-l-fn)))
     (or (xa-cmod-o2-p cmod1)
