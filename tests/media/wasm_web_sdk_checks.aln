@@ -234,8 +234,8 @@
                          "    ((res/Ok im) (match (je/jpeg-encode-opts im (je/jpeg-enc-opts 75 'y420 nil 0 65536)) "
                          "((res/Err _) -2) ((res/Ok s) (len s))))))\n"
                          "(export-c \"leak_call\" leak-call () -> i64)\n")))
-               (b1 (build-sdk-wasm-opt alien "lib/media_ffi_decode_wasm.aln" dec-u nil))
-               (b2 (build-sdk-wasm-opt alien "lib/media_ffi_full_wasm.aln" full-u nil))
+               (b1 (build-sdk-wasm-opt alien "lib/media_mods/media_ffi_decode_wasm.aln" dec-u nil))
+               (b2 (build-sdk-wasm-opt alien "lib/media_mods/media_ffi_full_wasm.aln" full-u nil))
                (b3 (build-sdk-wasm-opt alien neg-src neg-s t)) (b4 (build-sdk-wasm-opt alien neg-src neg-u nil))
                (targets (list "rt_r5_fdct8x8_hw" "rt_w1r5_fdct8x8" "jpeg_enc/jpeg-encode-opts"
                               "media_tile/media-decode-region" "media_meta/media-extract-meta"

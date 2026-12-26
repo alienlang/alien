@@ -1,16 +1,16 @@
 #!/usr/bin/env alien-run
 ;;; tests/media/core_leaf_s_test.aln -- 7-target binary audit, AArch64 x18/x28 disassembly check,
 ;;; C99/C11 --emit-header parity, shared-library 0 JUMP_SLOT + hidden-visibility check, and
-;;; exhaustive ASan/UBSan + Valgrind unit suite for `lib/media_core_leaf_s.aln` (Wave 3D).
+;;; exhaustive ASan/UBSan + Valgrind unit suite for `lib/media_mods/media_core_leaf_s.aln` (Wave 3D).
 
 (import sh :as sh)
 (import str :as s)
 
-;; Walk upward from `dir` looking for `lib/media_core_leaf_s.aln`.
+;; Walk upward from `dir` looking for `lib/media_mods/media_core_leaf_s.aln`.
 (def- find-root-up ((dir (? str))) -> str (!fs-ro)
   (cond
     ((or (null dir) (equal dir "")) ".")
-    ((sh/file-p (sh/path-join dir "lib/media_core_leaf_s.aln")) dir)
+    ((sh/file-p (sh/path-join dir "lib/media_mods/media_core_leaf_s.aln")) dir)
     (t (let ((p (sh/dirname dir))) (if (or (equal p dir) (equal p "")) "." (find-root-up p))))))
 
 ;; Probe a host binary on PATH.
@@ -666,7 +666,7 @@
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((root (find-root-up (sh/cwd)))
          (alien (sh/path-join root "build/alien"))
-         (src (sh/path-join root "lib/media_core_leaf_s.aln"))
+         (src (sh/path-join root "lib/media_mods/media_core_leaf_s.aln"))
          (nm (find-tool "nm"))
          (lnm (find-tool "llvm-nm"))
          (specs (list (vec "x86-64-linux" nil 62 0)

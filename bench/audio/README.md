@@ -1,6 +1,6 @@
 # FLAC Audio Codec Benchmark
 
-Compares pure-Alien FLAC decode and encode (`lib/flac_dec.aln`, `lib/flac_enc.aln`) against `soundfile` (`libsndfile`/`libFLAC`) and the `flac` CLI on a 60-second stereo PCM stream with exact SHA-256 PCM parity (`b24551ddd4e84ff944f08de4893d60ba163925acab7b11f906c18a52d97266c5`).
+Compares pure-Alien FLAC decode and encode (`lib/flac_dec.aln`, `lib/sound_mods/flac_enc.aln`) against `soundfile` (`libsndfile`/`libFLAC`) and the `flac` CLI on a 60-second stereo PCM stream with exact SHA-256 PCM parity (`b24551ddd4e84ff944f08de4893d60ba163925acab7b11f906c18a52d97266c5`).
 
 ## Run
 

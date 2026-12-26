@@ -248,19 +248,19 @@ Run it directly with `alien-run`:
   - **Encode:** GIF89a animation writer with local palettes, delta-box cropping, and bounded LZW output (`gif_encode/encode`).
 - **BMP ([`lib/image_mods/bmp.aln`](../lib/image_mods/bmp.aln)):**
   - **Decode:** Uncompressed RGB/RGBA and indexed BMP rasters under strict dimension and byte limits.
-- **EXIF D4 Orientation ([`lib/media_exif.aln`](../lib/media_exif.aln), [`lib/media_exif_tiff.aln`](../lib/media_exif_tiff.aln), [`lib/media_exif_geom.aln`](../lib/media_exif_geom.aln)):**
+- **EXIF D4 Orientation ([`lib/media_mods/media_exif.aln`](../lib/media_mods/media_exif.aln), [`lib/media_mods/media_exif_tiff.aln`](../lib/media_mods/media_exif_tiff.aln), [`lib/media_mods/media_exif_geom.aln`](../lib/media_mods/media_exif_geom.aln)):**
   - **Parsing:** Little-endian (`II`) and big-endian (`MM`) TIFF IFD0 tag `0x0112` parsing for JPEG APP1 and WebP EXIF chunks with bounded offset validation.
   - **Transforms:** Lossless dihedral D4 orientation transforms (`1..8`), swapping width and height cleanly for orientations `5..8`.
 
 ## 4. Camera Grading and Color Pipeline
 
-- **Validated Multi-Plane Frames ([`lib/media_frame.aln`](../lib/media_frame.aln)):** Represents packed (`gray8`, `rgb8`, `rgba8`) and planar YUV (`nv21`, `nv12`, `i420`) rasters with saturating byte/work accounting (`FrameLimits`, `PipelineLimits`).
-- **Color and Resizing ([`lib/media_yuv.aln`](../lib/media_yuv.aln), [`lib/media_resize.aln`](../lib/media_resize.aln), [`lib/media_lut.aln`](../lib/media_lut.aln), [`lib/media_filter.aln`](../lib/media_filter.aln)):**
+- **Validated Multi-Plane Frames ([`lib/media_mods/media_frame.aln`](../lib/media_mods/media_frame.aln)):** Represents packed (`gray8`, `rgb8`, `rgba8`) and planar YUV (`nv21`, `nv12`, `i420`) rasters with saturating byte/work accounting (`FrameLimits`, `PipelineLimits`).
+- **Color and Resizing ([`lib/media_mods/media_yuv.aln`](../lib/media_mods/media_yuv.aln), [`lib/media_mods/media_resize.aln`](../lib/media_mods/media_resize.aln), [`lib/media_mods/media_lut.aln`](../lib/media_mods/media_lut.aln), [`lib/media_mods/media_filter.aln`](../lib/media_mods/media_filter.aln)):**
   - Q14 fixed-point ITU-R BT.601 and BT.709 YUV-to-RGB conversion proven within 1 LSB of exact arithmetic.
   - Bilinear and exact-overlap area downscaling (`ResizeBilinear`, `ResizeArea`).
   - 33x33x33 tetrahedral 3D LUT interpolation (`mlut/lut-g5-reference-33`).
   - Composable filter stages (`color-matrix-stage`, `FilterContrast`, `FilterSaturation`, `FilterBrightness`, `FilterVignette`, `FilterGrain`).
-- **Versioned Presets ([`lib/media_pipeline.aln`](../lib/media_pipeline.aln)):** Deterministic presets (`none`, `warm-film`, `mono`, `vivid`, `vignette`, plus 3D LUT cinema) supporting single-pass or banded execution (`pipeline-run`, `pipeline-run-bands`).
+- **Versioned Presets ([`lib/media_mods/media_pipeline.aln`](../lib/media_mods/media_pipeline.aln)):** Deterministic presets (`none`, `warm-film`, `mono`, `vivid`, `vignette`, plus 3D LUT cinema) supporting single-pass or banded execution (`pipeline-run`, `pipeline-run-bands`).
 
 ## 5. Embeddable Mobile and Web SDK (`ext/media_mobile/`)
 
@@ -284,11 +284,11 @@ Target packaging under [`ext/media_mobile/`](../ext/media_mobile/README.md):
 - **Native C11 ([`ext/media_mobile/core/`](../ext/media_mobile/core/)):** Thread-safe 64-bit little-endian
   C11 wrapper ([`amm_core.h`](../ext/media_mobile/core/amm_core.h),
   [`amm_core.c`](../ext/media_mobile/core/amm_core.c)) linking
-  [`lib/media_ffi_decode_native.aln`](../lib/media_ffi_decode_native.aln) or
-  [`lib/media_ffi_full_native.aln`](../lib/media_ffi_full_native.aln) (compiled via
+  [`lib/media_mods/media_ffi_decode_native.aln`](../lib/media_mods/media_ffi_decode_native.aln) or
+  [`lib/media_mods/media_ffi_full_native.aln`](../lib/media_mods/media_ffi_full_native.aln) (compiled via
   `build/alien --lib --strict-types --strict-c-abi --lib-prefix amm_`) together with the freestanding Typed
   Alien-S validation/wire leaf object `amm_core_leaf_s.o`
-  ([`lib/media_core_leaf_s.aln`](../lib/media_core_leaf_s.aln), compiled via
+  ([`lib/media_mods/media_core_leaf_s.aln`](../lib/media_mods/media_core_leaf_s.aln), compiled via
   `build/alien --alien-s --hidden --target <host> -O2 --verify-ir --out-obj /tmp/amm_core_leaf_s.o`).
 - **Apple iOS and macOS ([`ext/media_mobile/ios/`](../ext/media_mobile/ios/), [`ext/media_mobile/Package.swift`](../ext/media_mobile/Package.swift)):** SwiftPM package and reproducible 3-slice `arm64` XCFramework builder (`./ext/media_mobile/ios/build_xcframework.aln`, pass `full` for `AMM_PROFILE=1`). `AlienMediaMeta` exposes raw `icc`/`exif`/`xmp` `Data?` plus typed helpers `hasIcc`, `hasExif`, `hasXmp`, `totalBytes`, `xmpString`, and `exifOrientation`.
 - **Android 15 ([`ext/media_mobile/android/`](../ext/media_mobile/android/)):** Kotlin bindings and 16 KiB page-aligned JNI `.so`/AAR builder (`./ext/media_mobile/android/build_aar.aln`, pass `full` for `AMM_PROFILE=1`). `AlienMedia.MediaMeta` exposes raw `icc`/`exif`/`xmp` `ByteArray?` plus typed helpers `hasIcc`, `hasExif`, `hasXmp`, `totalBytes`, and `xmpUtf8OrNull()`.
@@ -336,7 +336,7 @@ python3 -m http.server 8080 --directory examples/media/studio/dist
 ```
 
 - **Reproducible Showcase GIF ([`examples/media/render_showcase_gif.aln`](../examples/media/render_showcase_gif.aln)):**
-  - Pure-Alien generator using `lib/image_mods/gif_encode` plus live `lib/image_mods/jpeg_enc`, [`lib/media_decode`](../lib/media_decode.aln), `lib/media_exif`, `lib/media_pipeline`, `lib/webp_mods/webp_vp8_enc`, `lib/webp_mods/webp_encode`, and `lib/image_mods/png` outputs.
+  - Pure-Alien generator using `lib/image_mods/gif_encode` plus live `lib/image_mods/jpeg_enc`, [`lib/media_mods/media_decode`](../lib/media_mods/media_decode.aln), `lib/media_mods/media_exif`, `lib/media_mods/media_pipeline`, `lib/webp_mods/webp_vp8_enc`, `lib/webp_mods/webp_encode`, and `lib/image_mods/png` outputs.
   - Regenerate or run the fail-closed freshness and structural gate (`GIF89a`, `640x400`, 18 frames, `<= 1.5 MiB`):
 
 ```bash

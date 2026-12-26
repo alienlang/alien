@@ -32,7 +32,7 @@
       (if (not (= (at r1 0) 0))
         (progn (print (cat "build_xcframework: alien compile failed for " slice-name)) 1)
         (let ((rs (sh/exec-cmd (list alien-bin "--alien-s" "--hidden" "--target" target "--minos" minos-val
-                                     "-Os" "--verify-ir" "--caps" "none" "--file" "lib/media_core_leaf_s.aln"
+                                     "-Os" "--verify-ir" "--caps" "none" "--file" "lib/media_mods/media_core_leaf_s.aln"
                                      "--out-obj" s-obj) "")))
           (if (not (= (at rs 0) 0))
             (progn (print (cat "build_xcframework: alien-s leaf compile failed for " slice-name)) 1)
@@ -57,7 +57,7 @@
   (let* ((host-os (cmd-out (list "uname" "-s")))
          (args (cdr (sys-argv)))
          (profile (if (and (pairp args) (equal (car args) "full")) "1" "0"))
-         (entry (if (equal profile "1") "lib/media_ffi_full_native.aln" "lib/media_ffi_decode_native.aln")))
+         (entry (if (equal profile "1") "lib/media_mods/media_ffi_full_native.aln" "lib/media_mods/media_ffi_decode_native.aln")))
     (cond
       ((not (equal host-os "Darwin"))
        (print (cat "[SKIP] build_xcframework: macOS host required (detected " host-os ")"))

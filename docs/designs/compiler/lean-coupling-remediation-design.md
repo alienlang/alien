@@ -369,7 +369,7 @@ must stay. They do not establish blanket live proof sensitivity.
     Include V2, PQ, extension, and both state machines; replay a consumed receipt.
 16. `alien_s`: in a disposable copy of `src/xa_air_rt_w1_data_hamt_a.aln` reverse the `rt_w1d_cmp_bytes`
     order witness. Include HAL, ISR atomics and filesystem leaves. Never commit source edits.
-17. `media`: change a dimension cap in `lib/media_geom.aln` `check-dims-code` against
+17. `media`: change a dimension cap in `lib/media_mods/media_geom.aln` `check-dims-code` against
     `p4_check_dims_code_exact`. Check every transformed source slice, not just its emitted AST.
 18. `touch`: omit width in `lib/touch/layout_v2.aln` `layout-mirror-rtl-x`; require exact coordinates,
     not just involution (both formulas can be involutions). Include IDs and encoding.

@@ -801,7 +801,7 @@
             (nxt (if (fx<= (fx+ i step) n) (fx+ i step) n)))
        (utf8-prefix-end s nxt n (fx- rem 1))))))
 
-;; Sanitize UTF-8 XMP preview (<= 1 MiB, the lib/media_meta.aln XMP cap): strip control chars, trim the JS
+;; Sanitize UTF-8 XMP preview (<= 1 MiB, the lib/media_mods/media_meta.aln XMP cap): strip control chars, trim the JS
 ;; String.prototype.trim Unicode whitespace set, and bound to max-chars Unicode scalars + "...". Truncation counts
 ;; scalars (never UTF-16 units), so an emoji is never split: "\u{1F600}AB" with max-chars 2 gives "\u{1F600}A...".
 (def sc-sanitize-xmp ((in-ptr int) (in-len i64) (max-chars i64) (out-ptr int) (out-cap i64)) -> i64 !ffi

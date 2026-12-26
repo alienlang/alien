@@ -1,7 +1,7 @@
 /* ext/media_mobile/android/jni/amm_jni.c -- Zero-pin C11 JNI bridge for Android 15.
  * Uses strictly GetByteArrayRegion / NewByteArray + SetByteArrayRegion (ZERO pinning),
  * checks ExceptionCheck after every JNI call, and delegates pure error formatting,
- * range validation, and metadata packing to `lib/media_core_leaf_s.aln`. */
+ * range validation, and metadata packing to `media_core_leaf_s.aln`. */
 #include <jni.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -10,7 +10,7 @@
 #include "amm_core.h"
 #include "amm_leaf_s.h"
 
-_Static_assert(sizeof(jint) == 4u, "amm_jni requires 32-bit jint matching lib/media_core_leaf_s.aln");
+_Static_assert(sizeof(jint) == 4u, "amm_jni requires 32-bit jint matching media_core_leaf_s.aln");
 
 static void amm_jni_throw(JNIEnv *env, AmmError code, const char *local_msg) {
     if ((*env)->ExceptionCheck(env)) return;

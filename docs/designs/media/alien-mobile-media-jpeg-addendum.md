@@ -3,7 +3,7 @@
 - **Status:** approved (v7), unanimous 3/3 adversarial design review (0C/0H/0M).
 - **Parent design:** [`docs/designs/media/alien-mobile-media-design.md`](alien-mobile-media-design.md) (Sections 1.2, 4, 5 H1, 6.3 R4, 7.1 to 7.4, 8, 9.1 to 9.5, 10.2 W10, 10.3); its Non-goals and Section 10.2 are amended to extend Mobile Media scope to Wave 10 JPEG encoding, R4 SIMD decode acceleration, formal proofs, Wasm32 promotion, and a pinned `libjpeg-turbo 3.1.0` oracle and benchmark.
 - **Existing foundation:** zero-dependency ISO/IEC 10918-1 decoder in [`lib/image_mods/jpeg.aln`](../../../lib/image_mods/jpeg.aln) (`832` LOC), [`lib/image_mods/jpeg_scan.aln`](../../../lib/image_mods/jpeg_scan.aln) (`1,349`), [`lib/image_mods/jpeg_color.aln`](../../../lib/image_mods/jpeg_color.aln) (`562`), [`lib/image_mods/jpeg_idct.aln`](../../../lib/image_mods/jpeg_idct.aln) (`200`), [`lib/image_mods/jpeg_huff.aln`](../../../lib/image_mods/jpeg_huff.aln) (`94`).
-- Wired into [`lib/media_decode.aln`](../../../lib/media_decode.aln) for H1 raster-limits-only dispatch; already has 10-bit standard + fused Huffman LUTs (`lib/image_mods/jpeg_huff.aln`) and DC-only (`idct-dc-only-i32`) and sparse 4x4 (`idct-st-pass1-4`) IDCT paths (`lib/image_mods/jpeg_scan.aln`).
+- Wired into [`lib/media_mods/media_decode.aln`](../../../lib/media_mods/media_decode.aln) for H1 raster-limits-only dispatch; already has 10-bit standard + fused Huffman LUTs (`lib/image_mods/jpeg_huff.aln`) and DC-only (`idct-dc-only-i32`) and sparse 4x4 (`idct-st-pass1-4`) IDCT paths (`lib/image_mods/jpeg_scan.aln`).
 - **Scope:** (1) opt-in Baseline DCT (`SOF0`) encoder (`lib/image_mods/jpeg_enc_geom.aln`, `lib/image_mods/jpeg_fdct.aln`, `lib/image_mods/jpeg_enc.aln`) isolated from decode-only graphs.
   - (2) Decode acceleration in `lib/image_mods/jpeg_color.aln` via existing R4 builtins (`u8-vec-macc-u8`, `u8-vec-interleave`) with 0-diff parity vs `libjpeg-turbo 3.1.0` (`JDCT_ISLOW`). (3) Wasm32 promotion of `jpeg_huff`, `jpeg_idct`, `jpeg_color`, `jpeg_scan`, `jpeg`, `jpeg_enc_geom`, `jpeg_fdct`, `jpeg_enc` in `tests/media/wasm_parity_test.aln` (`wasm32-wasi`/`wasm32-web` x `simd`/`nosimd`, pinned Node and Bun).
   - (4) Lean 4 P12..P14 in [`bench/verify/media/MediaProofs.lean`](../../../bench/verify/media/MediaProofs.lean) and [`bench/verify/media/MediaContract.txt`](../../../bench/verify/media/MediaContract.txt), wired into [`bench/verify/run_verify.aln`](../../../bench/verify/run_verify.aln) and [`bench/verify/media/check-media-extraction.aln`](../../../bench/verify/media/check-media-extraction.aln) (`0 sorry`, `0 sorryAx`).
@@ -12,7 +12,7 @@
 ## 1. Modular File Architecture, Zero-Bloat Opt-In Boundary & Size Caps
 
 - Wave R0 caps (`<= 2,000` LOC per file, `<= 150` LOC per `def`/`def-`), clean `--caps none --strict-types` on x86-64, AArch64, `wasm32-wasi`, `wasm32-web`.
-- **Opt-in encoder boundary:** the transitive closure of decode-only roots (`lib/image_mods/jpeg.aln`, `lib/image_mods/jpeg_huff.aln`, `lib/image_mods/jpeg_idct.aln`, `lib/image_mods/jpeg_color.aln`, `lib/image_mods/jpeg_scan.aln`, `lib/image.aln`, `lib/media_geom.aln`, `lib/media_decode.aln`) must NEVER include `lib/image_mods/jpeg_enc_geom.aln`, `lib/image_mods/jpeg_fdct.aln`, or `lib/image_mods/jpeg_enc.aln`. Encoder Lean predicates live in **`lib/image_mods/jpeg_enc_geom.aln`**, NOT `lib/media_geom.aln` (imported by `lib/image.aln`, hence by decode-only apps).
+- **Opt-in encoder boundary:** the transitive closure of decode-only roots (`lib/image_mods/jpeg.aln`, `lib/image_mods/jpeg_huff.aln`, `lib/image_mods/jpeg_idct.aln`, `lib/image_mods/jpeg_color.aln`, `lib/image_mods/jpeg_scan.aln`, `lib/image.aln`, `lib/media_mods/media_geom.aln`, `lib/media_mods/media_decode.aln`) must NEVER include `lib/image_mods/jpeg_enc_geom.aln`, `lib/image_mods/jpeg_fdct.aln`, or `lib/image_mods/jpeg_enc.aln`. Encoder Lean predicates live in **`lib/image_mods/jpeg_enc_geom.aln`**, NOT `lib/media_mods/media_geom.aln` (imported by `lib/image.aln`, hence by decode-only apps).
 - **Isolation & size gate:** isolation audit on **unstripped** `wasm32-wasi` builds (`-O2 --target wasm32-wasi --lib-dir lib --out-obj ...` without `--wasm-strip`, keeping the `name` section) of (a) a `jpeg`-only decode probe and (b) an H1 `media_decode`-only probe: zero `jpeg_enc*` or `jpeg_fdct*` symbols and zero Annex K encoder tables.
   - Stripped size on matched `--wasm-strip --wasm-compact` builds, `gzip -9n`, before vs after W10 edits, for (a), (b), and (c) a `jpeg_enc`-only probe. Budget: decode-only delta from R4 color acceleration `<= +16 KiB` raw (`<= +6 KiB` `gzip -9n`) on both decode probes.
 - **`lib/image_mods/jpeg_enc_geom.aln` (~140 LOC):** pure scalar (`i64`/`bool`) admission, exact IJG quantization scaling, 16-arg canonical Huffman wire/Kraft postcondition checker (Lean P14).
@@ -20,7 +20,7 @@
 - **`lib/image_mods/jpeg_enc.aln` (~780 LOC):** Baseline (`SOF0`) encoder: Gray8 and RGB8, chunked and contiguous `img/Image`, 1-pass Annex K or 2-pass frequency-counted Huffman with ITU-T T.81 Annex K.2 length-limiting, `DRI`/`RST0..RST7`, hard `max-output-bytes` cap.
 - **`lib/image_mods/jpeg_color.aln`:** exact 4-lane `u8-vec-macc-u8` + `u8-vec-interleave` row conversion for 4:4:4 and pre-upsampled 4:2:0 (`h2v2`) strips (`w >= 32`, keeping `cw <= 2` box fallback); exact scalar `YccTabs` stays for 4:2:2 (`h2v1`), CMYK/YCCK, `w < 32`, and general 1..4 sampling.
 - **`lib/image_mods/jpeg.aln` & `lib/image_mods/jpeg_scan.aln`:** wire `media_geom/jpeg-mcu-bounds-ok` (P12) into `check-frame-geom`, `media_geom/jpeg-scan-spec-ok` (P13) into `handle-sos` and `parse-sos-comps`, and `media_geom/jpeg-ac-step-ok` (P13) into all 4 AC write sites (`base-ac-sym`, `base-ac-reg`, `pac-first-sym`, `pac-first-dir`), fixing the `k = 48, se = 63` ZRL boundary in baseline and progressive paths.
-- **`lib/media_geom.aln`:** add pure scalar predicates `jpeg-mcu-bounds-ok`, `jpeg-scan-spec-ok`, `jpeg-ac-step-ok` (Lean P12, P13).
+- **`lib/media_mods/media_geom.aln`:** add pure scalar predicates `jpeg-mcu-bounds-ok`, `jpeg-scan-spec-ok`, `jpeg-ac-step-ok` (Lean P12, P13).
 
 ## 2. Public Encoder API, Storage Contract & Wire Semantics (`lib/image_mods/jpeg_enc.aln`)
 
@@ -75,9 +75,9 @@
 ## 4. Lean 4 Formal Verification Plan (P12..P14)
 
 - Pure scalar (`i64`/`bool`) functions extract via `alien-lean` into `MediaContract.txt` and `MediaProofs.lean`.
-- Updates: `bench/verify/run_verify.aln` (add `lib/image_mods/jpeg_enc_geom.aln` to the source list at line `3889` alongside `lib/image_mods/png_geom.aln,lib/media_geom.aln`, register extraction roots, add P12..P14 to required theorems); `check-media-extraction.aln` (production callers in `lib/image_mods/jpeg.aln`, `lib/image_mods/jpeg_scan.aln`, `lib/image_mods/jpeg_enc.aln` call the extracted predicates); `make verify-media`, `make check-test-hygiene` (`0 sorry`, `0 sorryAx`).
+- Updates: `bench/verify/run_verify.aln` (add `lib/image_mods/jpeg_enc_geom.aln` to the source list at line `3889` alongside `lib/image_mods/png_geom.aln,lib/media_mods/media_geom.aln`, register extraction roots, add P12..P14 to required theorems); `check-media-extraction.aln` (production callers in `lib/image_mods/jpeg.aln`, `lib/image_mods/jpeg_scan.aln`, `lib/image_mods/jpeg_enc.aln` call the extracted predicates); `make verify-media`, `make check-test-hygiene` (`0 sorry`, `0 sorryAx`).
 
-### P12: JPEG Decode Frame Geometry & Exact Allocated-Word Cap (`lib/media_geom.aln`, called by `lib/image_mods/jpeg.aln:check-frame-geom` at lines `221-248`)
+### P12: JPEG Decode Frame Geometry & Exact Allocated-Word Cap (`lib/media_mods/media_geom.aln`, called by `lib/image_mods/jpeg.aln:check-frame-geom` at lines `221-248`)
 
 - **Signature:** `(jpeg-mcu-bounds-ok (w i64) (h i64) (ncomp i64) (h1 i64) (v1 i64) (h2 i64) (v2 i64) (h3 i64) (v3 i64) (h4 i64) (v4 i64) (prog bool) (max-bytes i64)) -> bool`
 - **No frame-level 10-block limit:** per ITU-T T.81 Section B.2.3, `sum(hi * vi) <= 10` applies only to interleaved scans (`ns > 1`) and is proved in P13, keeping valid non-interleaved JPEGs (3-component `2x2` separate scans, Gray `4x4`).
@@ -89,7 +89,7 @@
   - Progressive scan: `coefs + output <= max-bytes` + flat DC vectors (scale with block count) + input. Progressive render (`assemble-prog-image`, `lib/image_mods/jpeg_scan.aln`, DC vectors dead): `coefs + 2 * output + idct_strip_planes` (`O(strip_rows * w * ncomp)` halos) + input.
   - Wasm32's two-generation copying GC plus large-object space commits more pages than live payload, so 512-page (32 MiB) callers follow the Section 5.5 decode profile (`max-bytes <= 3 MiB`, caller-enforced `max-input <= 1 MiB`).
 
-### P13: JPEG Scan Header & First-Scan AC Step Bounds (`lib/media_geom.aln`, called by `lib/image_mods/jpeg.aln:handle-sos,parse-sos-comps` & `lib/image_mods/jpeg_scan.aln`)
+### P13: JPEG Scan Header & First-Scan AC Step Bounds (`lib/media_mods/media_geom.aln`, called by `lib/image_mods/jpeg.aln:handle-sos,parse-sos-comps` & `lib/image_mods/jpeg_scan.aln`)
 
 - **`(jpeg-scan-spec-ok (prog bool) (ns i64) (ss i64) (se i64) (ah i64) (al i64) (blk-sum i64)) -> bool`** (from `handle-sos`, `parse-sos-comps`): `1 <= ns <= 4` and `(ns == 1 || (1 <= blk-sum && blk-sum <= 10))` (T.81 B.2.3 interleaved MCU cap). Baseline (`prog = nil`): iff `ss == 0 && se == 63 && ah == 0 && al == 0`.
   - Progressive (`prog = t`): iff `0 <= ss <= se <= 63`, `0 <= ah <= 13`, `0 <= al <= 13`, `(ah == 0 || ah == al + 1)`, and DC scan (`ss == 0 && se == 0`) or single-component AC scan (`ss >= 1 && ns == 1`).

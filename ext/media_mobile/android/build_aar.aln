@@ -2,8 +2,8 @@
 ;;; ext/media_mobile/android/build_aar.aln -- Builds Android 15 16 KiB-aligned libalien_media_jni.so
 ;;; and stages AAR layout (jni/arm64-v8a/libalien_media_jni.so + Kotlin wrapper instructions).
 ;;; Profiles:
-;;;   default (no arg): AMM_PROFILE=0 decode-only (lib/media_ffi_decode_native.aln)
-;;;   full ("full" arg): AMM_PROFILE=1 full profile (lib/media_ffi_full_native.aln; includes
+;;;   default (no arg): AMM_PROFILE=0 decode-only (lib/media_mods/media_ffi_decode_native.aln)
+;;;   full ("full" arg): AMM_PROFILE=1 full profile (lib/media_mods/media_ffi_full_native.aln; includes
 ;;;                      nativeEncode, nativeProbe, nativeDecodeRegion, nativeDecodeThumbnail,
 ;;;                      and nativeExtractMeta).
 ;;; Links with -Wl,-z,max-page-size=16384. Prints [SKIP] and exits 0 when Android NDK is absent.
@@ -30,7 +30,7 @@
   (let* ((ndk-cc (find-ndk-clang))
          (args (cdr (sys-argv)))
          (profile (if (and (pairp args) (equal (car args) "full")) "1" "0"))
-         (entry (if (equal profile "1") "lib/media_ffi_full_native.aln" "lib/media_ffi_decode_native.aln")))
+         (entry (if (equal profile "1") "lib/media_mods/media_ffi_full_native.aln" "lib/media_mods/media_ffi_decode_native.aln")))
     (if (equal ndk-cc "")
       (progn
         (print "[SKIP] build_aar: Android NDK (aarch64-linux-android35-clang) not found")
@@ -48,7 +48,7 @@
             (progn (print "build_aar: alien aarch64-linux-android compile failed") 1)
             (let ((rs (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "--target" "aarch64-linux-android"
                                          "--android-api" "35" "-Os" "--verify-ir" "--caps" "none"
-                                         "--file" "lib/media_core_leaf_s.aln" "--out-obj" s-obj) "")))
+                                         "--file" "lib/media_mods/media_core_leaf_s.aln" "--out-obj" s-obj) "")))
               (if (not (= (at rs 0) 0))
                 (progn (print "build_aar: alien-s leaf aarch64-linux-android compile failed") 1)
                 (let ((r2 (sh/exec-cmd (list ndk-cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-Wpedantic"

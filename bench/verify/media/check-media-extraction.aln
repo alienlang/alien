@@ -1726,8 +1726,8 @@
     (if (fx= rc 0)
       (run-self-test-gif-bmp (read-file "lib/image_mods/gif_lzw.aln") (read-file "lib/image_mods/gif_decode.aln") (read-file "lib/image_mods/bmp_rle.aln") (read-file "lib/image_mods/bmp_decode.aln")
                              jp jt mt vp8 (read-file "lib/image_mods/jpeg_scan.aln") (read-file "lib/image_mods/jpeg_color.aln") (read-file "lib/image_mods/jpeg_idct.aln")
-                             (read-file "lib/image_mods/jpeg_huff.aln") (read-file "lib/image.aln") (read-file "lib/media_geom.aln")
-                             (read-file "lib/media_decode.aln") (read-file "lib/image_mods/jpeg_enc.aln"))
+                             (read-file "lib/image_mods/jpeg_huff.aln") (read-file "lib/image.aln") (read-file "lib/media_mods/media_geom.aln")
+                             (read-file "lib/media_mods/media_decode.aln") (read-file "lib/image_mods/jpeg_enc.aln"))
       rc)))
 
 ;; Runs W11 VP8 + closure negative self-tests (cases 33..43), then W13 P20..P21 self-tests (cases 44..56).
@@ -1791,14 +1791,14 @@
       (progn (print-err "[FAIL] media proof self-test: could not create temp dir") 1)
       (let* ((raw (read-file proofs-path))
              (pf (read-file "lib/image_mods/png_filter.aln")) (pu (read-file "lib/image_mods/png_unfilter.aln")) (pn (read-file "lib/image_mods/png_decode.aln"))
-             (im (read-file "lib/image.aln")) (mf (read-file "lib/media_frame.aln")) (mr (read-file "lib/media_row.aln"))
-             (my (read-file "lib/media_yuv.aln")) (ml (read-file "lib/media_lut.aln")) (mz (read-file "lib/media_resize.aln"))
+             (im (read-file "lib/image.aln")) (mf (read-file "lib/media_mods/media_frame.aln")) (mr (read-file "lib/media_mods/media_row.aln"))
+             (my (read-file "lib/media_mods/media_yuv.aln")) (ml (read-file "lib/media_mods/media_lut.aln")) (mz (read-file "lib/media_mods/media_resize.aln"))
              (jp (read-file "lib/image_mods/jpeg.aln")) (js (read-file "lib/image_mods/jpeg_scan.aln")) (jc (read-file "lib/image_mods/jpeg_color.aln"))
-             (ji (read-file "lib/image_mods/jpeg_idct.aln")) (jh (read-file "lib/image_mods/jpeg_huff.aln")) (mg (read-file "lib/media_geom.aln"))
-             (md (read-file "lib/media_decode.aln")) (je (read-file "lib/image_mods/jpeg_enc.aln")) (et (read-file "lib/media_exif_tiff.aln"))
-             (d4 (read-file "lib/media_d4_buf.aln")) (io (read-file "lib/image_mods/image_ops.aln")) (ve (read-file "lib/webp_mods/webp_vp8_enc.aln"))
-             (vb (read-file "lib/webp_mods/webp_vp8_enc_bool.aln")) (mdc (read-file "lib/media_decode_core.aln")) (mfw (read-file "lib/media_ffi_decode_wasm.aln"))
-             (jt (read-file "lib/image_mods/jpeg_thumb.aln")) (mt (read-file "lib/media_tile.aln")) (vp8 (read-file "lib/webp_mods/webp_vp8_tile.aln"))
+             (ji (read-file "lib/image_mods/jpeg_idct.aln")) (jh (read-file "lib/image_mods/jpeg_huff.aln")) (mg (read-file "lib/media_mods/media_geom.aln"))
+             (md (read-file "lib/media_mods/media_decode.aln")) (je (read-file "lib/image_mods/jpeg_enc.aln")) (et (read-file "lib/media_mods/media_exif_tiff.aln"))
+             (d4 (read-file "lib/media_mods/media_d4_buf.aln")) (io (read-file "lib/image_mods/image_ops.aln")) (ve (read-file "lib/webp_mods/webp_vp8_enc.aln"))
+             (vb (read-file "lib/webp_mods/webp_vp8_enc_bool.aln")) (mdc (read-file "lib/media_mods/media_decode_core.aln")) (mfw (read-file "lib/media_mods/media_ffi_decode_wasm.aln"))
+             (jt (read-file "lib/image_mods/jpeg_thumb.aln")) (mt (read-file "lib/media_mods/media_tile.aln")) (vp8 (read-file "lib/webp_mods/webp_vp8_tile.aln"))
              ;; 0) Baseline must be completely clean (0 missing checks) so negative tests cannot pass via baseline failure!
              (base-miss (append (check-all-caller-links pf pu pn im mf mr my ml mz)
                                 (append (check-jpeg-caller-links jp js jc ji jh im mg md je)
@@ -1946,21 +1946,21 @@
                (let ((caller-miss
                        (append
                          (check-all-caller-links (read-file "lib/image_mods/png_filter.aln") (read-file "lib/image_mods/png_unfilter.aln")
-                           (read-file "lib/image_mods/png_decode.aln") (read-file "lib/image.aln") (read-file "lib/media_frame.aln")
-                           (read-file "lib/media_row.aln") (read-file "lib/media_yuv.aln") (read-file "lib/media_lut.aln")
-                           (read-file "lib/media_resize.aln"))
+                           (read-file "lib/image_mods/png_decode.aln") (read-file "lib/image.aln") (read-file "lib/media_mods/media_frame.aln")
+                           (read-file "lib/media_mods/media_row.aln") (read-file "lib/media_mods/media_yuv.aln") (read-file "lib/media_mods/media_lut.aln")
+                           (read-file "lib/media_mods/media_resize.aln"))
                          (append
                            (check-jpeg-caller-links (read-file "lib/image_mods/jpeg.aln") (read-file "lib/image_mods/jpeg_scan.aln")
                              (read-file "lib/image_mods/jpeg_color.aln") (read-file "lib/image_mods/jpeg_idct.aln") (read-file "lib/image_mods/jpeg_huff.aln")
-                             (read-file "lib/image.aln") (read-file "lib/media_geom.aln") (read-file "lib/media_decode.aln")
+                             (read-file "lib/image.aln") (read-file "lib/media_mods/media_geom.aln") (read-file "lib/media_mods/media_decode.aln")
                              (read-file "lib/image_mods/jpeg_enc.aln"))
                            (append
-                             (check-w11-caller-links (read-file "lib/media_exif_tiff.aln") (read-file "lib/media_d4_buf.aln")
-                               (read-file "lib/media_frame.aln") (read-file "lib/image.aln") (read-file "lib/image_mods/image_ops.aln")
+                             (check-w11-caller-links (read-file "lib/media_mods/media_exif_tiff.aln") (read-file "lib/media_mods/media_d4_buf.aln")
+                               (read-file "lib/media_mods/media_frame.aln") (read-file "lib/image.aln") (read-file "lib/image_mods/image_ops.aln")
                                (read-file "lib/webp_mods/webp_vp8_enc.aln") (read-file "lib/webp_mods/webp_vp8_enc_bool.aln"))
                              (append
                                (check-w13-caller-links (read-file "lib/image_mods/jpeg.aln") (read-file "lib/image_mods/jpeg_thumb.aln")
-                                 (read-file "lib/media_tile.aln") (read-file "lib/webp_mods/webp_vp8_tile.aln"))
+                                 (read-file "lib/media_mods/media_tile.aln") (read-file "lib/webp_mods/webp_vp8_tile.aln"))
                                (append
                                  (check-gif-bmp-caller-links (read-file "lib/image_mods/gif_lzw.aln") (read-file "lib/image_mods/gif_decode.aln")
                                    (read-file "lib/image_mods/bmp_rle.aln") (read-file "lib/image_mods/bmp_decode.aln"))

@@ -29,8 +29,8 @@ ALN_LIB_DEPS := $(ALIEN_LIB)/compressors_mods/deflate_dp.aln $(ALIEN_LIB)/compre
                 $(ALIEN_LIB)/compressors_mods/deflate_l1.aln $(ALIEN_LIB)/image.aln \
                 $(ALIEN_LIB)/image_mods/image_ops.aln $(ALIEN_LIB)/image_mods/image_pnm.aln \
                 $(ALIEN_LIB)/json.aln $(ALIEN_LIB)/json_scan.aln \
-                $(ALIEN_LIB)/media_d4_buf.aln $(ALIEN_LIB)/media_exif_geom.aln \
-                $(ALIEN_LIB)/media_geom.aln $(ALIEN_LIB)/ml/bin_codec.aln \
+                $(ALIEN_LIB)/media_mods/media_d4_buf.aln $(ALIEN_LIB)/media_mods/media_exif_geom.aln \
+                $(ALIEN_LIB)/media_mods/media_geom.aln $(ALIEN_LIB)/ml/bin_codec.aln \
                 $(ALIEN_LIB)/ml/math_pure.aln $(ALIEN_LIB)/ml/num.aln \
                 $(ALIEN_LIB)/image_mods/png.aln $(ALIEN_LIB)/image_mods/png_decode.aln \
                 $(ALIEN_LIB)/image_mods/png_enc.aln $(ALIEN_LIB)/image_mods/png_filter.aln \

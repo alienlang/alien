@@ -156,14 +156,14 @@
       "tests/audio_rt/compiler/x64_oracle_test.aln" "bit-exact" "make verify-audio-rt")
     (make-LeafFamily
       "media-simd-r4" "media_mobile"
-      (list "lib/media_row.aln" "lib/media_yuv.aln" "src/air/rt/xa_air_rt_w1_fd.aln")
+      (list "lib/media_mods/media_row.aln" "lib/media_mods/media_yuv.aln" "src/air/rt/xa_air_rt_w1_fd.aln")
       (list "src/be/x64/xa_be_x64_leaf.aln" "src/be/a64/xa_be_a64_prog_b.aln" "ext/media_mobile/core/amm_core.c")
       "src/be/x64/xa_be_x64_leaf.aln" "rt_media_hw_probe"
       (list "bench/verify/media/MediaProofs.lean")
       "tests/media/r4_simd_test.aln" "bit-exact" "make verify-media")
     (make-LeafFamily
       "media-simd-r5" "media_mobile"
-      (list "lib/media_decode_core.aln" "lib/media_filter.aln" "src/air/rt/xa_air_rt_w1_fd.aln")
+      (list "lib/media_mods/media_decode_core.aln" "lib/media_mods/media_filter.aln" "src/air/rt/xa_air_rt_w1_fd.aln")
       (list "src/be/x64/xa_be_x64_leaf.aln" "src/be/a64/xa_be_a64_prog_b.aln" "ext/media_mobile/core/amm_core.c")
       "src/be/x64/xa_be_x64_leaf.aln" "rt_media_hw_probe"
       (list "bench/verify/media/MediaProofs.lean")

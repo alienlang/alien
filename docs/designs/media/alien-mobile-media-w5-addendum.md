@@ -2,7 +2,7 @@
 
 Status: approved v1.
 
-Closes every item the [Alien Mobile Media Design](alien-mobile-media-design.md) delegates to a W5 addendum (Sections 4.1, 4.6, 5, 6.5, 7.2, 8.2), including `lib/media_geom.aln` obligations P4 through P8.
+Closes every item the [Alien Mobile Media Design](alien-mobile-media-design.md) delegates to a W5 addendum (Sections 4.1, 4.6, 5, 6.5, 7.2, 8.2), including `lib/media_mods/media_geom.aln` obligations P4 through P8.
 
 - **Parent design:** Alien Mobile Media Design (Sections 1.2, 4.1, 4.6, 5, 6.5, 7.2, 8.2, 9.5, 10.2).
 - **Bridge alignment:** [`lib/touch/bridges.aln`](../../../lib/touch/bridges.aln#L140) (`touch.bridge.media.v1`, `bridge-media-spec`, `mediabridgecfg-filter-chain`, `bridge-valid-id?`).
@@ -13,7 +13,7 @@ Closes every item the [Alien Mobile Media Design](alien-mobile-media-design.md) 
 
 ---
 
-## 1. Exact Integer Filter Formulas (`lib/media_filter.aln`)
+## 1. Exact Integer Filter Formulas (`lib/media_mods/media_filter.aln`)
 
 - Stages take straight-alpha `rgba8` (4 B/px) or `rgb8` (3 B/px); `rgba8-premul`, `bgra8`, `gray8`, and YUV are rejected with a typed format error before any allocation or write. Alpha (`A`) is copied unchanged. Every stage quantizes RGB to `0..255` at its output; fusion keeps the same per-stage quantization points, so it never alters output bytes.
 - All arithmetic is exact 61-bit signed fixnums (`i64`, no `f64`). Helpers:
@@ -45,7 +45,7 @@ Out-of-range parameters return a typed parameter error; formulas apply to `c in 
 
 ---
 
-## 2. Versioned Camera Presets and G5 Benchmark Specification (H2, `lib/media_pipeline.aln`)
+## 2. Versioned Camera Presets and G5 Benchmark Specification (H2, `lib/media_mods/media_pipeline.aln`)
 
 - `MEDIA_PRESET_VERSION = 1`. Preset IDs match `[a-z0-9-]` with length `1..64` (a strict subset of [`bridge-valid-id?`](../../../lib/touch/bridges.aln#L85)), so every ID passes `mediabridgecfg-filter-chain` validation in `bridge-media-spec` (`touch.bridge.media.v1`). Unknown IDs return a typed preset error.
   - **`none`:** `()` (identity; straight-alpha validation still rejects `rgba8-premul` and YUV).
@@ -63,7 +63,7 @@ Out-of-range parameters return a typed parameter error; formulas apply to `c in 
 
 ---
 
-## 3. Frame Limits and Explicit Premultiplication (`lib/media_frame.aln`)
+## 3. Frame Limits and Explicit Premultiplication (`lib/media_mods/media_frame.aln`)
 
 - **Clamped limit constructors** (raw `FrameLimits` / `PipelineLimits` constructors are module-private):
   - `frame-limits ((max-w i64) (max-h i64) (max-px i64) (max-bytes i64)) -> FrameLimits`: clamps to `[0, cap]` with caps `1,048,576`, `1,048,576`, `1,073,741,824`, `8,589,934,592` (as `image-limits`); `frame-default-limits` = `(16384, 16384, 67108864, 268435456)`.
@@ -75,7 +75,7 @@ Out-of-range parameters return a typed parameter error; formulas apply to `c in 
 
 ---
 
-## 4. Public `media_yuv` Entry Points, Equations, and Admission (`lib/media_yuv.aln`)
+## 4. Public `media_yuv` Entry Points, Equations, and Admission (`lib/media_mods/media_yuv.aln`)
 
 ### 4.1 Modes, independent rational specification, and exact integer equations
 
@@ -109,7 +109,7 @@ Out-of-range parameters return a typed parameter error; formulas apply to `c in 
 
 ---
 
-## 5. Per-Format Admission Bounds and H1/H3 Policy (`lib/media_decode.aln`)
+## 5. Per-Format Admission Bounds and H1/H3 Policy (`lib/media_mods/media_decode.aln`)
 
 ### 5.1 Conservative allocation size-class accounting and separate checked sentinels
 
@@ -188,7 +188,7 @@ Out-of-range parameters return a typed parameter error; formulas apply to `c in 
   - `B <= 126` plus that cap keep `rt_b_pmap_vec` on its direct pool or sequential fallback ([`src/air/rt/xa_air_rt_w2_par_pool.aln`](../../../src/air/rt/xa_air_rt_w2_par_pool.aln#L73)); results transfer via [`rt_w2p_xf_small_msg`](../../../src/air/rt/xa_air_rt_w2_par_tcp.aln#L182) (`totb <= 4048`) or `rt_w2p_xf_pack_medium` (`4048 < totb < 1,048,576`), never `rt_w2p_xf_leaf_snapshot` or caller-side `rt_w2p_sbin_grow`, regardless of live caller slabs.
   - Outputs `> ~125 MiB` (up to `256 MiB`) use serial `media_pipeline`.
 - **Allocation-free band span computation & shared preflight debit:** before allocating tap tables, each band's source span `[sy0_b, sy1_b)` comes from allocation-free `media_geom` helpers (`bilinear-x0` / `bilinear-x1` or `area-tap-start` / `area-tap-end` on `y0_b` and `y1_b - 1`), debiting `8` units per band from `rem_work` (Section 5.1) before each `b = 0..B-1`, so huge `B` fails before the crossing iteration.
-- **No-resize YUV band slicing (superseding [Design Section 4.6](alien-mobile-media-design.md#46-camera-pipeline-libmedia_aln-wave-5) even-boundary rule):** without resize, band `b` reads shared read-only Y and chroma at `(x, y)` and `(x >> 1, y >> 1)` for `y in [y0_b, y1_b)` (zero duplicate rows); with resize, `media_yuv` converts only `[sy0_b, sy1_b)`. Direct read-only chroma reads supersede Design Section 4.6's even-row 4:2:0 boundary rule so all executors share one band plan and charge.
+- **No-resize YUV band slicing (superseding [Design Section 4.6](alien-mobile-media-design.md#46-camera-pipeline-libmedia_modsmedia_aln-wave-5) even-boundary rule):** without resize, band `b` reads shared read-only Y and chroma at `(x, y)` and `(x >> 1, y >> 1)` for `y in [y0_b, y1_b)` (zero duplicate rows); with resize, `media_yuv` converts only `[sy0_b, sy1_b)`. Direct read-only chroma reads supersede Design Section 4.6's even-row 4:2:0 boundary rule so all executors share one band plan and charge.
 - **Parity contract:** whenever two band plans or executors both admit a call, output bytes are bit-identical; admission depends only on inputs, limits, executor, and `B`, never on runtime worker count.
 
 ### 6.2 Stock-pool transfer backing-capacity function (`xfer_cap`)
@@ -256,9 +256,9 @@ Out-of-range parameters return a typed parameter error; formulas apply to `c in 
 
 ---
 
-## 8. Formal Verification Plan (`lib/media_geom.aln`, Obligations P4-P8)
+## 8. Formal Verification Plan (`lib/media_mods/media_geom.aln`, Obligations P4-P8)
 
-- Wave 5 adds pure, zero-allocation, division-safe `lib/media_geom.aln` (`--caps none --strict-types`, no `f64`, no unsupported builtins), appends roots to [`bench/verify/run_verify.aln`](../../../bench/verify/run_verify.aln), regenerates [`bench/verify/media/MediaExtracted.lean`](../../../bench/verify/media/MediaExtracted.lean) via `./bench/verify/run_verify.aln --media-extract`.
+- Wave 5 adds pure, zero-allocation, division-safe `lib/media_mods/media_geom.aln` (`--caps none --strict-types`, no `f64`, no unsupported builtins), appends roots to [`bench/verify/run_verify.aln`](../../../bench/verify/run_verify.aln), regenerates [`bench/verify/media/MediaExtracted.lean`](../../../bench/verify/media/MediaExtracted.lean) via `./bench/verify/run_verify.aln --media-extract`.
   - Proves P4-P8 in [`bench/verify/media/MediaProofs.lean`](../../../bench/verify/media/MediaProofs.lean) (Init-only, `0 sorry`, 100% `#print axioms` audited), freezes signatures in [`bench/verify/media/MediaContract.txt`](../../../bench/verify/media/MediaContract.txt), and extends [`bench/verify/media/check-media-extraction.aln`](../../../bench/verify/media/check-media-extraction.aln).
 - **Structural caller drift check** (not a formal proof of caller semantics): `check-media-extraction.aln` parses stripped S-expressions of every required adapter/caller and checks (1) every proved predicate (`check-dims-code`, `check-frame-dims`, `plane-in-bounds?`, `spans-disjoint?`) controls a conditional with syntactically distinct accept/reject branches (rejecting discarded `(_ (mg/...))` calls and identical-branch mocks).
   - (2) every proved value feeds a live return or downstream sink (binding/allocator/offset/tap/pixel); both have negative `--self-test` cases.

@@ -1590,7 +1590,7 @@
 ;; Build the standalone and packaged leaf variants with the same checks as the mobile builds.
 (def- sdk-c-leaf ((alien str) (htgt str) (wdir str) (opt str) (name str)) -> (tuple i64 str str) (!fs-ro !exec)
   (sh/exec-cmd (list (timeout-path) "120" alien "--alien-s" "--hidden" "--target" htgt opt "--verify-ir" "--caps" "none"
-                     "--file" "lib/media_core_leaf_s.aln" "--out-obj" (sh/path-join wdir name)) ""))
+                     "--file" "lib/media_mods/media_core_leaf_s.aln" "--out-obj" (sh/path-join wdir name)) ""))
 
 ;; Build the Typed Alien-S atomic context leaf (.als), optionally with --tsan-atomics.
 (def- sdk-c-state-leaf ((alien str) (htgt str) (wdir str) (tsan bool) (name str)) -> (tuple i64 str str) (!fs-ro !exec)
@@ -1602,10 +1602,10 @@
 (def- sdk-c-objects ((alien str) (htgt str) (wdir str)) -> str (!io !fs-ro !exec)
   (let* ((lib0 (sh/exec-cmd (list (timeout-path) "300" alien "-O2" "--out-obj" (sh/path-join wdir "amm_p0.o") "--lib"
                                   "--strict-types" "--strict-c-abi" "--lib-prefix" "amm_" "--lib-dir" "lib"
-                                  "--file" "lib/media_ffi_decode_native.aln") ""))
+                                  "--file" "lib/media_mods/media_ffi_decode_native.aln") ""))
          (lib1 (sh/exec-cmd (list (timeout-path) "300" alien "-O2" "--out-obj" (sh/path-join wdir "amm_p1.o") "--lib"
                                   "--strict-types" "--strict-c-abi" "--lib-prefix" "amm_" "--lib-dir" "lib"
-                                  "--file" "lib/media_ffi_full_native.aln") ""))
+                                  "--file" "lib/media_mods/media_ffi_full_native.aln") ""))
          (drv (sh/exec-cmd (list (timeout-path) "180" alien "-O2" "--strict-types" "--verify-ir" "--caps" "ffi,io"
                                  "--target" htgt "--lib-dir" "lib" "--file" "tests/media/sdk_c_driver.aln"
                                  "--out-obj" (sh/path-join wdir "sdk_c_driver.o")) ""))

@@ -168,7 +168,7 @@
     ;; Git object identifiers/checksums and FLAC STREAMINFO sample checksums are public.
     ((member p '("lib/git/git_obj.aln" "lib/git/git_index.aln" "lib/git/git_pack.aln"))
      (member n '("sha1" "sha1-pair" "sha1-span")))
-    ((member p '("lib/flac.aln" "lib/flac_crc.aln" "lib/flac_meta.aln" "lib/flac_enc.aln" "lib/audio_pcm.aln" "lib/audio.aln"))
+    ((member p '("lib/sound_mods/flac.aln" "lib/sound_mods/flac_crc.aln" "lib/sound_mods/flac_meta.aln" "lib/sound_mods/flac_enc.aln" "lib/sound_mods/audio_pcm.aln" "lib/sound_mods/audio.aln"))
      (or (s/starts-with n "md5") (s/ends-with n "-md5") (equal n "def-md5-run")))
     ;; Explicit X.509 legacy support, disabled by default; SHA-1 also parses historical OIDs and computes SKI.
     ((member p '("lib/x509.aln" "lib/x509_crypto.aln" "lib/x509_verify.aln"))
@@ -221,7 +221,7 @@
            (count-se-defs-direct (cdr xs) good (fx+ bad 1))))
         (t (count-se-defs-direct (cdr xs) good bad))))))
 
-;; Walk immediate forms of one lib/flac_frame.aln module: return (good . bad) counts of `:as fc` imports
+;; Walk immediate forms of one lib/sound_mods/flac_frame.aln module: return (good . bad) counts of `:as fc` imports
 ;; and reject any `:only` import that could pull unqualified weak-algorithm symbols into scope.
 (def- count-fc-imports-direct ((xs any) (good i64) (bad i64)) -> (pair i64 i64)
   (if (not (pairp xs)) (cons good bad)
@@ -300,7 +300,7 @@
              ((and security (or (s/starts-with n "xorshift") (equal n "lcg") (s/starts-with n "lcg-"))
                    (not (and (equal p "lib/db/embed_wasm.aln") (equal n "lcg-next")))) "weak-prng")
              ;; Algorithm data can be quoted; qualified references can also be used via funcall.
-             ;; In lib/flac_frame.aln also check unqualified weak symbols (e.g. funcall after :only import),
+             ;; In lib/sound_mods/flac_frame.aln also check unqualified weak symbols (e.g. funcall after :only import),
              ;; allowing only the bool parameter `do-md5` inside the pinned top-level `run-frames-stereo`.
              ((and (or (and security (or (weak-p n)
                                          (and (equal n "rc2")
@@ -309,7 +309,7 @@
                                                                  (equal fnm "v3-close-live-listener"))
                                                             (and (equal p "lib/os/wm.aln")
                                                                  (equal fnm "os-wm-dispatch-event"))))))))
-                       (and (equal p "lib/flac_frame.aln") (weak-p n)
+                       (and (equal p "lib/sound_mods/flac_frame.aln") (weak-p n)
                             (not (and scope-ok (equal fnm "run-frames-stereo") (equal (str x) "do-md5"))))
                        (and (s/contains (str x) "/") (weak-p n)))
                    (not (and (not (and (equal p "lib/x509_crl.aln") (s/contains (str x) "/")))
@@ -354,7 +354,7 @@
             (or (and (not (equal op "fx=")) (not (equal op "fx!=")) (compare-helper-p p fnm))
                 (auth-args-p cargs (aliases-auth aliases)))
             (not (public-comparison-p p fnm x))) "non-ct-compare")
-      ((and (equal p "lib/flac_frame.aln") (or (equal op0 "funcall") (equal op0 "apply"))
+      ((and (equal p "lib/sound_mods/flac_frame.aln") (or (equal op0 "funcall") (equal op0 "apply"))
             (pairp (cdr x)) (weak-p (name (arg x 1)))) "legacy-alg")
       ((and (or (weak-p op) (and security (equal op "rc2"))) (not (legacy-p p fnm op))
             ;; Local activation hash variable in an ML checkpoint tuple binding, not a SHA-1 call.
@@ -370,21 +370,21 @@
 
 ;; True only for the RFC 9639 FLAC STREAMINFO PCM MD5 parameters on run-frames-stereo in parameter-list position.
 (def- flac-frame-param-p ((p str) (fnm str) (param any) (scope-ok bool)) -> bool
-  (and scope-ok (equal p "lib/flac_frame.aln") (equal fnm "run-frames-stereo")
+  (and scope-ok (equal p "lib/sound_mods/flac_frame.aln") (equal fnm "run-frames-stereo")
        (or (equal param '(do-md5 bool)) (equal param '(m fc/md5)))))
 
 ;; Skip the exact FLAC STREAMINFO MD5 return-type annotation only in the def/def- return-type header slot.
 (def- flac-frame-body ((p str) (fnm str) (tail any) (scope-ok bool)) -> any
-  (if (and scope-ok (equal p "lib/flac_frame.aln")
+  (if (and scope-ok (equal p "lib/sound_mods/flac_frame.aln")
            (member fnm '("run-frames-stereo" "decode-run-md5"))
            (pairp tail) (eq (car tail) '->) (pairp (cdr tail))
            (equal (arg tail 1) '(pair dres (pair fc/md5 i64))))
     (cdr (cdr tail))
     tail))
 
-;; True only for the exact qualified RFC 9639 FLAC STREAMINFO PCM MD5 helper calls in lib/flac_frame.aln.
+;; True only for the exact qualified RFC 9639 FLAC STREAMINFO PCM MD5 helper calls in lib/sound_mods/flac_frame.aln.
 (def- flac-frame-call-p ((p str) (fnm str) (x any) (scope-ok bool)) -> bool
-  (and scope-ok (equal p "lib/flac_frame.aln")
+  (and scope-ok (equal p "lib/sound_mods/flac_frame.aln")
        (or (and (equal fnm "run-frames-stereo")
                 (equal x '(fc/md5-update-samples-b m o1 l0 (fx+ l0 (fx* bs 2)) nb)))
            (and (member fnm '("run-frames" "decode-run-md5")) (equal x '(fc/md5-new))))))
@@ -398,7 +398,7 @@
                 (or (and (eq kind 'def-) (member n '("run-frames-stereo" "run-frames")))
                     (and (eq kind 'def) (equal n "decode-run-md5"))))))))
 
-;; Count top-level `(module flac_frame ...)` declarations in lib/flac_frame.aln.
+;; Count top-level `(module flac_frame ...)` declarations in lib/sound_mods/flac_frame.aln.
 (def- count-flac-mods ((xs any) (cnt i64)) -> i64
   (if (not (pairp xs)) cnt
     (let ((f (car xs)))
@@ -416,7 +416,7 @@
                 (scan-form p "<top>" f nil nil nil (make-aliases nil nil)))))
       (if (null r) (scan-flac-mod-body p (cdr xs) fc-ok) r))))
 
-;; Scan top-level forms of lib/flac_frame.aln; grant fc-ok strictly to the unique top-level `(module flac_frame ...)`.
+;; Scan top-level forms of lib/sound_mods/flac_frame.aln; grant fc-ok strictly to the unique top-level `(module flac_frame ...)`.
 (def- scan-flac-file ((p str) (xs any) (sole-mod bool)) -> (? str)
   (if (not (pairp xs)) (atom-rule p "<top>" xs nil nil nil)
     (let* ((f (car xs))
@@ -446,8 +446,8 @@
      (let ((rest (cdr x)))
        (if (pairp rest)
          (let ((pr (scan-params p fnm (car rest) security jose nil aliases)))
-           (if (null pr) (scan-forms p fnm (cdr rest) security jose (if (equal p "lib/flac_frame.aln") nil se-eq-ok) aliases) pr))
-         (scan-forms p fnm rest security jose (if (equal p "lib/flac_frame.aln") nil se-eq-ok) aliases))))
+           (if (null pr) (scan-forms p fnm (cdr rest) security jose (if (equal p "lib/sound_mods/flac_frame.aln") nil se-eq-ok) aliases) pr))
+         (scan-forms p fnm rest security jose (if (equal p "lib/sound_mods/flac_frame.aln") nil se-eq-ok) aliases))))
     ((member (car x) '(mv-let bind))
      (let ((rest (cdr x)))
        (if (pairp rest)
@@ -458,7 +458,7 @@
      (scan-forms p (if (equal fnm "<top>") "<quote>" fnm) (cdr x) security jose nil aliases))
     ((member (car x) '(def def- defun defun-local defmacro))
      (let* ((raw (arg x 1)) (n (name (if (pairp raw) (car raw) raw))) (rest (cdr (cdr x)))
-            (def-ok (if (equal p "lib/flac_frame.aln") nil se-eq-ok)))
+            (def-ok (if (equal p "lib/sound_mods/flac_frame.aln") nil se-eq-ok)))
        (cond
          ((and security (entropy-name-p n) (clock-p rest nil)) (cat n ": clock-rng"))
          ((pairp rest)
@@ -519,7 +519,7 @@
   (let ((parsed (try-parse-lisp src)))
     (if (eq (at parsed 0) 'ok)
       (let ((forms (at parsed 1)))
-        (if (equal p "lib/flac_frame.aln")
+        (if (equal p "lib/sound_mods/flac_frame.aln")
           (scan-flac-file p forms (fx= (count-flac-mods forms 0) 1))
           (scan-forms p "<top>" forms (security-path-p p) (jose-p p) (scope-se-eq-ok-p p forms) (make-aliases nil nil))))
       "reader-error")))
@@ -572,7 +572,7 @@
          (equal (scan host-tls "(def elsewhere (tls-mode m0 ca-pem) (if (fx= tls-mode (NET-TLS-MODE-PIN)) (put m0 'insecure-skip-verify \"true\") (put m0 'ca-pem ca-pem)))") "tls-default"))))
 ;; Exercise scoped RFC 9639 FLAC STREAMINFO PCM MD5 rules and fail-closed bypass rejections.
 (def- flac-frame-tests-p () -> bool
-  (let ((ff "lib/flac_frame.aln"))
+  (let ((ff "lib/sound_mods/flac_frame.aln"))
     (and (null (scan ff "(module flac_frame (export decode-run-md5) (import flac_crc :as fc) (def- run-frames-stereo ((do-md5 bool) (m fc/Md5)) -> (pair Dres (pair fc/Md5 i64)) (if do-md5 (fc/md5-update-samples-b m o1 l0 (fx+ l0 (fx* bs 2)) nb) m)) (def- run-frames () -> Dres (fc/md5-new)) (def decode-run-md5 () -> (pair Dres (pair fc/Md5 i64)) (fc/md5-new)))"))
          (equal (scan ff "(module flac_frame (import evil_md5 :as fc) (def- run-frames () -> Dres (fc/md5-new)))") "run-frames: legacy-alg (md5-new)")
          (equal (scan ff "(module flac_frame (def- run-frames () -> Dres (fc/md5-new)))") "run-frames: legacy-alg (md5-new)")

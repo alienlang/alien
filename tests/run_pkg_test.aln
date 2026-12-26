@@ -4646,9 +4646,9 @@
     ;; Section audio: zero-caps strict compile of the codec modules, the pure suite in every mode and on AArch64, the hostile
     ;; and mutation gate, the review regressions, the float WAV heap bound, the bit-exact reference oracle, wav_checked,
     ;; and flac_checked.
-    (sec "audio" '((ra run-opt-fallback-dual "wav" "lib/wav.aln")
+    (sec "audio" '((ra run-opt-fallback-dual "wav" "lib/sound_mods/wav.aln")
       (r run-marker-check "audio (wav, flac, flac_enc) compiles with --caps none --strict-types -O2"
-                     (alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" "lib/audio.aln" "--bin" (tmp "audio_core")) nil nil)
+                     (alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" "lib/sound_mods/audio.aln" "--bin" (tmp "audio_core")) nil nil)
       (ra run-modes "audio --strict-types --caps none" "tests/stdlib/media/audio_test.aln" strict "ALL_TESTS_PASSED" all)
       (rat run-pure-a64 "audio" "tests/stdlib/media/audio_test.aln")
       (ra run-modes "audio_hostile crafted inputs, truncations and 80k mutants (0 raises)" "tests/stdlib/media/audio_hostile_test.aln"

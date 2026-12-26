@@ -4843,9 +4843,9 @@
              "  (def SYNC-MAX-FP-KEYS " "  (def- SYNC-MAX-PASSES ")))
 
 ;; alien-lean roots of MediaExtracted: 19 PNG geometry/Adam7/Paeth roots in lib/image_mods/png_geom.aln, 38 camera/frame/YUV/LUT/VP8/JPEG
-;; geometry roots in lib/media_geom.aln, 2 JPEG encoder roots in lib/image_mods/jpeg_enc_geom.aln, 8 EXIF/D4 roots in
-;; lib/media_exif_geom.aln, 9 VP8 encoder roots in lib/webp_mods/webp_vp8_enc_geom.aln, 6 animated WebP encoder roots in
-;; lib/webp_mods/webp_anim_enc_geom.aln, 4 metadata roots in lib/media_meta_geom.aln, 9 tile/ROI roots in lib/media_tile_geom.aln,
+;; geometry roots in lib/media_mods/media_geom.aln, 2 JPEG encoder roots in lib/image_mods/jpeg_enc_geom.aln, 8 EXIF/D4 roots in
+;; lib/media_mods/media_exif_geom.aln, 9 VP8 encoder roots in lib/webp_mods/webp_vp8_enc_geom.aln, 6 animated WebP encoder roots in
+;; lib/webp_mods/webp_anim_enc_geom.aln, 4 metadata roots in lib/media_mods/media_meta_geom.aln, 9 tile/ROI roots in lib/media_mods/media_tile_geom.aln,
 ;; 7 scaled JPEG thumbnail/progressive roots in lib/image_mods/jpeg_thumb_geom.aln, 13 GIF decoder geometry roots in
 ;; lib/image_mods/gif_geom.aln, and 13 BMP decoder geometry roots in lib/image_mods/bmp_geom.aln.
 (def rv-media-roots ()
@@ -4906,13 +4906,13 @@
        "webp_lossless_geom/vp8l-palette-size-ok?,webp_lossless_geom/vp8l-palette-xbits,"
        "webp_lossless_geom/vp8l-huff-len-ok?"))
 
-;; Extract pure mobile-media geometry and predictor roots directly from lib/image_mods/png_geom.aln, lib/media_geom.aln,
-;; lib/image_mods/jpeg_enc_geom.aln, lib/media_exif_geom.aln, lib/webp_mods/webp_vp8_enc_geom.aln, lib/webp_mods/webp_anim_enc_geom.aln,
-;; lib/media_meta_geom.aln, lib/media_tile_geom.aln, lib/image_mods/jpeg_thumb_geom.aln, lib/image_mods/gif_geom.aln, lib/image_mods/bmp_geom.aln,
+;; Extract pure mobile-media geometry and predictor roots directly from lib/image_mods/png_geom.aln, lib/media_mods/media_geom.aln,
+;; lib/image_mods/jpeg_enc_geom.aln, lib/media_mods/media_exif_geom.aln, lib/webp_mods/webp_vp8_enc_geom.aln, lib/webp_mods/webp_anim_enc_geom.aln,
+;; lib/media_mods/media_meta_geom.aln, lib/media_mods/media_tile_geom.aln, lib/image_mods/jpeg_thumb_geom.aln, lib/image_mods/gif_geom.aln, lib/image_mods/bmp_geom.aln,
 ;; lib/webp_mods/webp_riff_geom.aln, and lib/webp_mods/webp_lossless_geom.aln.
 (def rv-media-extraction ()
   (vec "MediaExtracted" 'extracted "bench/verify/media/MediaExtracted.lean"
-       "lib/image_mods/png_geom.aln,lib/media_geom.aln,lib/image_mods/jpeg_enc_geom.aln,lib/media_exif_geom.aln,lib/webp_mods/webp_vp8_enc_geom.aln,lib/webp_mods/webp_anim_enc_geom.aln,lib/media_meta_geom.aln,lib/media_tile_geom.aln,lib/image_mods/jpeg_thumb_geom.aln,lib/image_mods/gif_geom.aln,lib/image_mods/bmp_geom.aln,lib/webp_mods/webp_riff_geom.aln,lib/webp_mods/webp_lossless_geom.aln"
+       "lib/image_mods/png_geom.aln,lib/media_mods/media_geom.aln,lib/image_mods/jpeg_enc_geom.aln,lib/media_mods/media_exif_geom.aln,lib/webp_mods/webp_vp8_enc_geom.aln,lib/webp_mods/webp_anim_enc_geom.aln,lib/media_mods/media_meta_geom.aln,lib/media_mods/media_tile_geom.aln,lib/image_mods/jpeg_thumb_geom.aln,lib/image_mods/gif_geom.aln,lib/image_mods/bmp_geom.aln,lib/webp_mods/webp_riff_geom.aln,lib/webp_mods/webp_lossless_geom.aln"
        (rv-media-roots)))
 
 ;; alien-lean roots of TouchExtracted: 21 protocol/profile/LazyList roots in lib/touch/proto_ids.aln,

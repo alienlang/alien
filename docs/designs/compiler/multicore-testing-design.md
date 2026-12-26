@@ -504,8 +504,8 @@ Target modules: [`lib/dw/exec_par.aln`](../../../lib/dw/exec_par.aln),
   SpMV entrypoints (distinguishing parallel exact ANN from serial HNSW in `bench/ann/alien_arm.aln`)
   verified for full ordered-result parity across `T=1..8` and discriminating consecutive scratch
   workloads (catching stale scratch reuse).
-- **Media, Browser, and Audio (`lib/media_par.aln`, `lib/browser/`, `tests/audio_rt/`):**
-  parallel tile decode/filter pixel parity in `lib/media_par.aln`, reference state-machine
+- **Media, Browser, and Audio (`lib/media_mods/media_par.aln`, `lib/browser/`, `tests/audio_rt/`):**
+  parallel tile decode/filter pixel parity in `lib/media_mods/media_par.aln`, reference state-machine
   cancellation/teardown in `lib/browser/net_svc.aln` (explicitly separate from live workers, as
   `net_svc.aln` forbids `acr_*` and `web_audio_dsp.aln` is pure), and real threaded audio
   callback thread-safety under `tests/audio_rt/`.

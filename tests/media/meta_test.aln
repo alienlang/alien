@@ -209,7 +209,7 @@
 ;; Test Group 1: Pure _geom wrap-free predicates (P18)
 ;; ---------------------------------------------------------------------------
 
-;; Verifies all 4 wrap-free predicates in lib/media_meta_geom.aln on boundary and negative inputs.
+;; Verifies all 4 wrap-free predicates in lib/media_mods/media_meta_geom.aln on boundary and negative inputs.
 (def- test-geom ((errs (list str))) -> (list str)
   (let* ((e1 (chk (and (mg/meta-icc-seq-ok? 1 1) (mg/meta-icc-seq-ok? 1 255) (mg/meta-icc-seq-ok? 255 255)
                        (not (mg/meta-icc-seq-ok? 0 1)) (not (mg/meta-icc-seq-ok? 2 1))

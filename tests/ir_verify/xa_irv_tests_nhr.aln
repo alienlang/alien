@@ -1312,7 +1312,7 @@
 (def- xav-pol-pos-zgrd-alu-cases () -> list
   (xav-nhr-cat
     (xav-nhr-rows "zgrd-pos-" pos
-      ;; Exact shape of `flac_frame/parse-header` (`lib/audio.aln` -O2): `sar rcx, 4; jne L; mov [rbp-16], rcx; mov [rbp-8], 1; call`.
+      ;; Exact shape of `flac_frame/parse-header` (`lib/sound_mods/audio.aln` -O2): `sar rcx, 4; jne L; mov [rbp-16], rcx; mov [rbp-8], 1; call`.
       ("sar-nz-jne-rc" "xfn_zgpa1" 1
        (pro0 (12 4 24) (1 1 7) (36 1 4) (5 "ne" 9640) (3 5 -16 1) (7 9641)
         (0 9640) (142 5 -16 16) (0 9641) (142 5 -8 1) (4 7 16) (9 "rt_alloc") ret7))

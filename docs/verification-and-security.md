@@ -1110,12 +1110,12 @@ the approved recovery process.
     disjointness & contiguity/channel-scaling bounds, and P24-P25 WebP RIFF/VP8X chunk-stepping/canvas/ANMF
     bounds and VP8L dimensions/subsampling/palette/tile/color-cache/Huffman bounds directly over
     `alien-lean`-extracted [`lib/image_mods/png_geom.aln`](../lib/image_mods/png_geom.aln),
-    [`lib/media_geom.aln`](../lib/media_geom.aln), [`lib/image_mods/jpeg_enc_geom.aln`](../lib/image_mods/jpeg_enc_geom.aln),
-    [`lib/media_exif_geom.aln`](../lib/media_exif_geom.aln),
+    [`lib/media_mods/media_geom.aln`](../lib/media_mods/media_geom.aln), [`lib/image_mods/jpeg_enc_geom.aln`](../lib/image_mods/jpeg_enc_geom.aln),
+    [`lib/media_mods/media_exif_geom.aln`](../lib/media_mods/media_exif_geom.aln),
     [`lib/webp_mods/webp_vp8_enc_geom.aln`](../lib/webp_mods/webp_vp8_enc_geom.aln),
     [`lib/webp_mods/webp_anim_enc_geom.aln`](../lib/webp_mods/webp_anim_enc_geom.aln),
-    [`lib/media_meta_geom.aln`](../lib/media_meta_geom.aln),
-    [`lib/media_tile_geom.aln`](../lib/media_tile_geom.aln),
+    [`lib/media_mods/media_meta_geom.aln`](../lib/media_mods/media_meta_geom.aln),
+    [`lib/media_mods/media_tile_geom.aln`](../lib/media_mods/media_tile_geom.aln),
     [`lib/image_mods/jpeg_thumb_geom.aln`](../lib/image_mods/jpeg_thumb_geom.aln), [`lib/image_mods/gif_geom.aln`](../lib/image_mods/gif_geom.aln),
     [`lib/image_mods/bmp_geom.aln`](../lib/image_mods/bmp_geom.aln), [`lib/webp_mods/webp_riff_geom.aln`](../lib/webp_mods/webp_riff_geom.aln), and
     [`lib/webp_mods/webp_lossless_geom.aln`](../lib/webp_mods/webp_lossless_geom.aln), imports `AlienPrelude.lean` + frozen
@@ -3087,7 +3087,7 @@ the approved recovery process.
     (`witness_rfc9639_crc8_crc16_check_vectors`). **Honest framing scope:** validates `"fLaC"` magic,
     mandatory first `STREAMINFO`, complete metadata block chain, and first audio frame sync header + CRC-8;
     full multi-frame LPC/Rice decoding, MD5 verification, and per-frame CRC-16 remain the downstream
-    decoder's responsibility in [`lib/flac.aln`](../lib/flac.aln). `CUESHEET` checks the 396-byte header,
+    decoder's responsibility in [`lib/sound_mods/flac.aln`](../lib/sound_mods/flac.aln). `CUESHEET` checks the 396-byte header,
     `num_tracks >= 1`, and per-track 36B + `12*nidx`B truncation bounds (without validating
     CD-DA/ISRC/index-point contents or rejecting trailing bytes after the track table); rejecting
     `sample_rate == 0` (`STREAMINFO`) and `frame_samples == 0` (`SEEKTABLE`) are strict audio-only policies

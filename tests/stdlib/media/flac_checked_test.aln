@@ -1,6 +1,6 @@
 ;;; tests/stdlib/media/flac_checked_test.aln -- RFC 9639 FLAC Lossless Audio Framing, Metadata Block Chain,
 ;;; CRC-8 Frame-Sync Header Checked Codec, Canonical Silent Encoder, Dirty Meta Clearing,
-;;; 0xAA Canary, Zero-Alloc Reuse & Bidirectional lib/flac.aln + lib/flac_enc.aln Interop Tests
+;;; 0xAA Canary, Zero-Alloc Reuse & Bidirectional lib/sound_mods/flac.aln + lib/sound_mods/flac_enc.aln Interop Tests
 ;;; (`--caps none --strict-types --fail-on-opt-fallback`).
 ;;; Clean-room checked-wire pattern inspired by anthropics/rattle
 ;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
@@ -26,7 +26,7 @@
     dst
     (copy-bytes (u8-vec-set dst (fx+ doff i) (u8-vec-ref src (fx+ soff i))) doff src soff (fx+ i 1) n)))
 
-;; Extract `buf[off..off+n)` as a `str` for `lib/flac.aln` interop.
+;; Extract `buf[off..off+n)` as a `str` for `lib/sound_mods/flac.aln` interop.
 (def- u8-slice-str ((buf &u8-vec) (off i64) (n i64)) -> str
   (bytes-from-tvec (copy-bytes (u8-vec-make n 0) 0 buf off 0 n) 0 n))
 
@@ -61,7 +61,7 @@
       (fx+ p 2) (fxand (fxshr v 16) 255))
     (fx+ p 3) (fxand (fxshr v 24) 255)))
 
-;; Verify CRC-8 and CRC-16 against `lib/flac_crc.aln` for every single byte 0..255.
+;; Verify CRC-8 and CRC-16 against `lib/sound_mods/flac_crc.aln` for every single byte 0..255.
 (def- check-crc-all-bytes ((tb8 i64-vec) (tb16 i64-vec) (b i64)) -> bool
   (if (fx>= b 256)
     t
@@ -156,7 +156,7 @@
          ((dirty10 !i64-vec) (flc/flac-validate-into bad-magic 0 42 0 16 192000 8 65535 1000000 64 65536 (i64-vec-make 10 777)))
          ((m-ok !i64-vec) (flc/flac-validate-into ok-si 0 42 0 16 192000 8 65535 1000000 64 65536 (flc/flac-meta-new))))
     (and
-      ;; Exact CRC-8 / CRC-16 match against lib/flac_crc.aln
+      ;; Exact CRC-8 / CRC-16 match against lib/sound_mods/flac_crc.aln
       (check-crc-all-bytes tb8 tb16 0)
       (fx= (flc/flac-crc8 msg 0 9) (fc/crc8-with tb8 "123456789" 0 9))
       (fx= (flc/flac-crc16 msg 0 9) (fc/crc16 tb16 "123456789" 0 9))
@@ -367,14 +367,14 @@
       (fx= (flc/flac-validate f-bs7-4097 0 (u8-vec-len f-bs7-4097) 1 16 192000 8 65535 1000000 64 65536) -10)
       (fx= (flc/flac-validate f-bs-65536 0 (u8-vec-len f-bs-65536) 1 16 192000 8 65535 1000000 64 65536) -10))))
 
-;; Build deterministic non-silent stereo 16-bit PCM lanes for `lib/flac_enc.aln` interop.
+;; Build deterministic non-silent stereo 16-bit PCM lanes for `lib/sound_mods/flac_enc.aln` interop.
 (def- mk-pcm-lanes ((out !i64-vec) (i i64) (n i64)) -> !i64-vec
   (if (fx>= i n)
     out
     (let ((v (fx- (fxmod (fx* i 137) 4000) 2000)))
       (mk-pcm-lanes (i64-vec-set out i v) (fx+ i 1) n))))
 
-;; 4. Test silent encoder (`-1`/`-12`, 0xAA non-zero-wp canary) & bidirectional `lib/flac.aln` + `lib/flac_enc.aln` interop.
+;; 4. Test silent encoder (`-1`/`-12`, 0xAA non-zero-wp canary) & bidirectional `lib/sound_mods/flac.aln` + `lib/sound_mods/flac_enc.aln` interop.
 (def- test-encoder-canary-and-interop () -> bool
   (let* (;; Forward interop #1: mono 16-bit 44100 Hz, 256 samples at non-zero wp=7 with 0xAA canary
          (sz1 (flc/flac-encode-silent-size 44100 1 16 256))
@@ -392,14 +392,14 @@
          ;; Undersized dst (-12) & invalid args (-1) leave 0xAA dst completely untouched
          ((small-dst !u8-vec) (flc/flac-encode-silent-into 44100 1 16 256 (u8-vec-make (fx- sz1 1) 170) 0))
          ((badarg-dst !u8-vec) (flc/flac-encode-silent-into 0 1 16 256 (u8-vec-make 100 170) 0))
-         ;; Reverse interop #1: real 16-bit PCM -> lib/flac_enc.aln -> flac_checked PASS
+         ;; Reverse interop #1: real 16-bit PCM -> lib/sound_mods/flac_enc.aln -> flac_checked PASS
          (lanes (mk-pcm-lanes (i64-vec-make 2048 0) 0 2048))
          (p-in (pcm/make-pcm 44100 2 16 (pcm/container-of 16) 1024 nil lanes (pcm/empty-f64) 0))
          (enc-opts (fe/with-metadata (fe/with-blocksize (fe/enc-level 2) 512) 16 (list "ARTIST=Alien" "TITLE=Wave8N") 512))
          (enc-res (fe/flac-encode-opts p-in enc-opts))
          (enc-u8 (if (res/ok-p enc-res) (u8-str (res/ok-val enc-res)) (u8-vec-make 0 0)))
          ((m-rev !i64-vec) (flc/flac-validate-into enc-u8 0 (u8-vec-len enc-u8) 1 16 192000 8 65535 1000000 64 65536 (flc/flac-meta-new)))
-         ;; Reverse interop #2: real 32-bit PCM (RFC 9639 bp_code=7) -> lib/flac_enc.aln -> flac_checked -> lib/flac.aln
+         ;; Reverse interop #2: real 32-bit PCM (RFC 9639 bp_code=7) -> lib/sound_mods/flac_enc.aln -> flac_checked -> lib/sound_mods/flac.aln
          (lanes32 (mk-pcm-lanes (i64-vec-make 512 0) 0 512))
          (p32-in (pcm/make-pcm 48000 2 32 (pcm/container-of 32) 256 nil lanes32 (pcm/empty-f64) 0))
          (enc32-res (fe/flac-encode-opts p32-in (fe/with-blocksize (fe/enc-level 1) 256)))
@@ -426,7 +426,7 @@
       (fx= (flc/flac-meta-rc m1) 57)
       (fx= (i64-vec-ref m1 1) 44100) (fx= (i64-vec-ref m1 2) 1) (fx= (i64-vec-ref m1 3) 16)
       (fx= (i64-vec-ref m1 4) 256) (fx= (i64-vec-ref m1 8) 49) (fx= (i64-vec-ref m1 9) 257)
-      ;; Forward interop: lib/flac.aln decodes all 3 silent streams bit-exact to zero samples!
+      ;; Forward interop: lib/sound_mods/flac.aln decodes all 3 silent streams bit-exact to zero samples!
       (res/ok-p d1)
       (fx= (pcm/pcm-rate (res/ok-val d1)) 44100)
       (fx= (pcm/pcm-channels (res/ok-val d1)) 1)
@@ -445,7 +445,7 @@
       (fx= (pcm/pcm-bits (res/ok-val d3)) 8)
       (fx= (pcm/pcm-frames (res/ok-val d3)) 192)
       (all-i64-eq? (pcm/pcm-samples (res/ok-val d3)) 0 768 0)
-      ;; Reverse interop: lib/flac_enc.aln output passes flac_checked with exact metadata!
+      ;; Reverse interop: lib/sound_mods/flac_enc.aln output passes flac_checked with exact metadata!
       (res/ok-p enc-res)
       (fx> (flc/flac-meta-rc m-rev) 0)
       (fx= (i64-vec-ref m-rev 1) 44100)
@@ -455,7 +455,7 @@
       (fx= (i64-vec-ref m-rev 7) 4)
       (fx> (i64-vec-ref m-rev 8) 42)
       (fx= (i64-vec-ref m-rev 9) 283)
-      ;; Reverse interop #2: 32-bit PCM (bp_code=7) round-trip lib/flac_enc.aln -> flac_checked -> lib/flac.aln!
+      ;; Reverse interop #2: 32-bit PCM (bp_code=7) round-trip lib/sound_mods/flac_enc.aln -> flac_checked -> lib/sound_mods/flac.aln!
       (res/ok-p enc32-res)
       (fx> (flc/flac-meta-rc m-rev32) 0)
       (fx= (i64-vec-ref m-rev32 1) 48000)

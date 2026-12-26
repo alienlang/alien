@@ -222,7 +222,7 @@
                                         (cat rel ": " nm " bad :on-error tokens")
                                         errs)))))))))))
 
-;; Checks all 4 lib/media_ffi_*.aln files for exact 28 amm_* export-c declarations and :on-error sentinels.
+;; Checks all 4 lib/media_mods/media_ffi_*.aln files for exact 28 amm_* export-c declarations and :on-error sentinels.
 (def- test-ffi-on-error-contracts ((files (list str)) (cnt i64) (errs (list str))) -> (list str) !fs-ro
   (if (null files)
     (let ((cmt-src "(export-c \"amm_x\" f () -> i64 ; comment\n :on-error 0)\n"))
@@ -477,8 +477,8 @@
 
 ;; Compiled suite entrypoint invoked by tests/media/run_media_tests.aln.
 (def main () -> str !fs-ro
-  (let* ((ffi-files (list "lib/media_ffi_decode_wasm.aln" "lib/media_ffi_full_wasm.aln"
-                          "lib/media_ffi_decode_native.aln" "lib/media_ffi_full_native.aln"))
+  (let* ((ffi-files (list "lib/media_mods/media_ffi_decode_wasm.aln" "lib/media_mods/media_ffi_full_wasm.aln"
+                          "lib/media_mods/media_ffi_decode_native.aln" "lib/media_mods/media_ffi_full_native.aln"))
          (e0 (test-ffi-on-error-contracts ffi-files 0 nil))
          (e1 (test-ffi-common-contracts e0))
          (e2 (test-multicontainer-probe e1))

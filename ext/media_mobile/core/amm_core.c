@@ -1,5 +1,5 @@
 /* Mobile Media C11 boundary: public ABI, host allocation, TLS and the pthread worker.
- * lib/media_core_leaf_s.aln owns admission, diagnostics, wire formats and output transfer. */
+ * media_core_leaf_s.aln owns admission, diagnostics, wire formats and output transfer. */
 #if !defined(_POSIX_C_SOURCE)
 #define _POSIX_C_SOURCE 200809L
 #endif
@@ -37,7 +37,7 @@ typedef enum {
 typedef struct { uint8_t *buf; size_t len; } AmmAllocCtx;
 typedef struct { uint8_t *buf[3]; size_t len[3]; } AmmMetaAllocCtx;
 
-/* Compile-time ABI pinning for fields mirrored in lib/media_core_leaf_s.aln. */
+/* Compile-time ABI pinning for fields mirrored in media_core_leaf_s.aln. */
 #define AMM_PIN(T, f, off, sz) (offsetof(T, f) == (off) && sizeof(((const T *)0)->f) == (sz))
 _Static_assert(sizeof(uintptr_t) == 8u && sizeof(size_t) == 8u && sizeof(uint8_t *) == 8u && sizeof(AmmLimits) == 48u &&
                AMM_PIN(AmmLimits, struct_size, 0u, 4u) && AMM_PIN(AmmLimits, max_width, 4u, 4u) &&
