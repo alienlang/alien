@@ -300,6 +300,7 @@
           "t73_acr_scale_500k_256w"
           "t64_acr_dwarf_caps"
           "t_w13b_tree_shake"
+          "t102_acr_preempt_verify"
           "t95_acr_raft_sim"
           "t106_acr_pool_coord"))
 

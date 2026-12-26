@@ -1,0 +1,917 @@
+#!/usr/bin/env alien-run
+;;; tests/acr/codegen/t102_acr_preempt_verify.aln -- The compiler's preemption verifier and AArch64 poll and switch code
+;;; Cuts the verifier, the poll rewriters and the AArch64 switch out of src/ with everything they call, compiles them
+;;; into a small program and judges its answers. No AArch64 machine is needed:
+;;;   1. Seeded machine programs with loops, tail jumps, good polls and polls that are wrong in one detail, for x86-64
+;;;      and AArch64. The verifier must accept a program exactly when no loop and no way from an entry to a tail jump
+;;;      avoids every good poll, and report the longest run of instructions between polls. The expected answer comes
+;;;      from a walk over single instructions, not over basic blocks. Called polls that the compiler rewrites must keep
+;;;      the verdict.
+;;;   2. Each wrong poll alone in a loop, a tail jump behind an indirect branch, an unresolved branch, a loop that
+;;;      nothing reaches, a stub that exists twice and a run of more than 100,000 instructions: all refused. Jump
+;;;      tables: any instruction that could change the table's address, a target elsewhere, an empty or unknown table.
+;;;   3. The AArch64 polls, the one that the compiler writes in line and the one that a call reaches, run over the whole
+;;;      range of the budget: they take the slow path exactly when the budget less 1 is at most 0, even where the
+;;;      subtraction overflows, and change only their two scratch registers and the budget.
+;;;   4. The AArch64 stack switch, run between two stacks: every register that a call preserves survives, with aligned
+;;;      stacks. A null or misaligned stack pointer, save slot or context stops the program with exit code 125. Both
+;;;      routines for new frames, with every register of the frame, and the trampoline that starts the function.
+;;;   5. The stack bytes that the compiler counts for a frame, which size the guard.
+;;;   6. The guard margin and the mapping that rt_acr_init computes from them, for every stack size and frame: whole
+;;;      pages, room for the page without access, for the runtime's own routines and for the largest frame below the
+;;;      stack limit, and all of the asked stack above it. The stack top is aligned.
+;;; An instruction, label or operand that the machine below does not know is an error and is never skipped.
+;;; Run: alien-run -O2 --lib-dir lib tests/acr/codegen/t102_acr_preempt_verify.aln -- build/alien build/alien-compiler [src]
+
+(import sh :as sh)
+(import str :as s)
+
+;; Abort with label unless ok holds.
+(def- check ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "t102_acr_preempt_verify FAIL: " label))))
+
+;; Output of routine f of the program bin on the printed argument list args: (exit-ok . text).
+(def- ask ((bin str) (f str) (args str)) -> (pair bool str) !exec
+  (let ((r (sh/exec-timeout 60 nil (list bin "--call" f "--args" args) "")))
+    (cons (fx= (at r 0) 0) (if (fx= (at r 0) 0) (s/trim (at r 1)) (at r 2)))))
+
+;; ---------------------------------------------------------------------------
+;; Cutting routines out of the compiler's source
+;; ---------------------------------------------------------------------------
+
+;; End of the string literal, comment or single byte at i in t.
+(def- skip ((t str) (i i64)) -> i64
+  (case (byte t i) (34 (string-end t (fx+ i 1))) (59 (line-end t i)) (t (fx+ i 1))))
+
+;; Index behind the quote that closes the string literal around i.
+(def- string-end ((t str) (i i64)) -> i64
+  (case (byte t i) (92 (string-end t (fx+ i 2))) (34 (fx+ i 1)) (t (string-end t (fx+ i 1)))))
+
+;; Index of the end of the line around i.
+(def- line-end ((t str) (i i64)) -> i64
+  (if (or (fx>= i (len t)) (fx= (byte t i) 10)) i (line-end t (fx+ i 1))))
+
+;; Index behind the form at i, which starts at depth d.
+(def- form-end ((t str) (i i64) (d i64)) -> i64
+  (case (byte t i)
+    (40 (form-end t (fx+ i 1) (fx+ d 1)))
+    (41 (if (fx= d 1) (fx+ i 1) (form-end t (fx+ i 1) (fx- d 1))))
+    (t (form-end t (skip t i) d))))
+
+;; True for a byte that ends a name.
+(def- stop-p ((c i64)) -> bool
+  (case c ((9 10 13 32 34 39 40 41 44 59 96) t) (t nil)))
+
+;; End of the name at i.
+(def- name-end ((t str) (i i64)) -> i64
+  (if (or (fx>= i (len t)) (stop-p (byte t i))) i (name-end t (fx+ i 1))))
+
+;; Top-level definitions of t from i on, by name.
+(def- defs ((t str) (i i64) (acc (map str str))) -> (map str str)
+  (cond
+    ((fx>= i (len t)) acc)
+    ((fx= (byte t i) 40)
+     (let* ((e (form-end t i 0)) (k (name-end t (fx+ i 1))) (n (fx+ k 1)) (n1 (if (fx= (byte t n) 40) (fx+ n 1) n)))
+       (defs t e (if (or (equal (sub t (fx+ i 1) k) "def") (equal (sub t (fx+ i 1) k) "def-"))
+                   (put acc (sub t n1 (name-end t n1)) (cat "(def" (sub t k e))) acc))))
+    (t (defs t (skip t i) acc))))
+
+;; Definitions of every file below dir.
+(def- defs-of ((dir str) (files (list str)) (acc (map str str))) -> (map str str) !fs-ro
+  (if (null files) acc (defs-of dir (cdr files) (defs (read-file (cat dir "/" (car files))) 0 acc))))
+
+;; Names used in t from i on that m defines and seen does not hold yet, before acc.
+(def- uses ((t str) (i i64) (m (map str str)) (seen (map str bool)) (acc (list str))) -> (list str)
+  (cond
+    ((fx>= i (len t)) acc)
+    ((stop-p (byte t i)) (uses t (skip t i) m seen acc))
+    (t (let* ((e (name-end t i)) (w (sub t i e))) (uses t e m seen (if (and (has m w) (not (has seen w))) (cons w acc) acc))))))
+
+;; Text of the definitions named in todo and of all they use.
+(def- cut-out ((todo (list str)) (m (map str str)) (seen (map str bool)) (acc (list str))) -> str
+  (cond
+    ((null todo) (bytes-concat acc))
+    ((has seen (car todo)) (cut-out (cdr todo) m seen acc))
+    (t (let ((d (get-or m (car todo) "")))
+         (check (cat "src defines " (car todo)) (not (equal d "")))
+         (cut-out (append (uses d 5 m seen nil) (cdr todo)) m (put seen (car todo) t) (cons d (cons "\n" acc)))))))
+
+;; Entry points of the small program. Marks stand for x86-64 decrements, whose bytes no argument can hold: good, wrong
+;; offset, wrong amount and the form of the other context register. (run n) stands for n plain instructions.
+(def- driver () -> str
+  (cat "(def t102-marks (xs acc) (if (null xs) (reverse acc) (t102-marks (cdr xs) (let ((i (car xs)))"
+       " (cond ((and (fx= (len i) 2) (equal (car i) 'run)) (t102-run (nth 1 i) acc))"
+       " ((and (fx= (len i) 2) (equal (car i) 48)) (cons (list 48 (cond ((equal (nth 1 i) \"good\") (xa-acr-inline-dec-bytes-gs))"
+       " ((equal (nth 1 i) \"offset\") (bytes-concat (list (bytes-u32 746801253) (bytes-byte 37) (bytes-u32 122888) (bytes-byte 1))))"
+       " ((equal (nth 1 i) \"amount\") (bytes-concat (list (bytes-u32 746801253) (bytes-byte 37) (bytes-u32 122880) (bytes-byte 2))))"
+       " (t (xa-acr-inline-dec-bytes-r15)))) acc)) (t (cons i acc)))))))\n"
+       "(def t102-run (n acc) (if (fx= n 0) acc (t102-run (fx- n 1) (cons (list 3 0 1) acc))))\n"
+       "(def t102-x64 (xs) (xa-acr-verify-post-ra-cfg-norm \"f\" (t102-marks xs nil) nil nil))\n"
+       "(def t102-x64-returning (xs) (xa-acr-verify-post-ra-cfg-norm-pfx-returning \"f\" (t102-marks xs nil) nil nil \"\""
+       " (xa-sb-put \"rt_b_error\" t (map))))\n"
+       "(def t102-a64 (xs) (xa-acr-verify-post-ra-cfg-a64 \"f\" (t102-marks xs nil)))\n"
+       "(def t102-tables (ts acc) (if (null ts) acc (t102-tables (cdr ts) (xa-sb-put (car (car ts)) (cdr (car ts)) acc))))\n"
+       "(def t102-a64-tables (xs ts) (xa-acr-verify-post-ra-cfg-a64-opts \"f\" (t102-marks xs nil) (t102-tables ts (map))))\n"
+       "(def t102-a64-user (xs ts)"
+       " (progn (xa-acr-a64-verify-user-ir \"f\" (t102-marks xs nil) (t102-tables ts (map)) t nil) (cons t 0)))\n"
+       "(def t102-x64-tables (xs ts) (xa-acr-verify-post-ra-cfg-norm \"f\" (t102-marks xs nil) (t102-tables ts (map)) nil))\n"
+       "(def t102-x64-rewritten (xs) (xa-acr-verify-post-ra-cfg-norm \"f\" (xa-acr-inline-poll-x64 xs \"f\" nil) nil nil))\n"
+       "(def t102-a64-rewritten (xs) (xa-acr-verify-post-ra-cfg-a64 \"f\" (xa-acr-inline-poll-a64 xs \"f\")))\n"
+       "(def t102-calls (xs c n) (if (null xs) n (t102-calls (cdr xs) c (if (equal (car xs) c) (fx+ n 1) n))))\n"
+       "(def t102-counts (xs ys op) (list (t102-calls xs (list op \"rt_acr_poll\") 0) (t102-calls ys (list op \"rt_acr_poll\") 0)"
+       " (t102-calls ys (list op \"rt_acr_poll_slow\") 0) (fx- (len ys) (len xs))))\n"
+       "(def t102-x64-counts (xs) (t102-counts xs (xa-acr-inline-poll-x64 xs \"f\" nil) 9))\n"
+       "(def t102-a64-counts (xs) (t102-counts xs (xa-acr-inline-poll-a64 xs \"f\") 'bl))\n"))
+
+;; Compile the small program into bin.
+(def- build ((cli str) (comp str) (src str) (bin str)) -> bool (!fs !fs-ro !exec)
+  (let* ((m (defs-of src
+              (list "acr/xa_acr_a64_switch.aln" "acr/xa_acr_compile_a64.aln" "acr/xa_acr_pass.aln" "air/xa_air.aln"
+                    "air/xa_air_lower_h2l_flow.aln" "air/xa_air_lower_mod.aln" "ir/xa_ir_asm.aln" "obj/xa_obj_wasm.aln"
+                    "stdlib/xa_stdlib.aln" "xa_comp_mod_mir.aln") (make-map)))
+         (text (cut-out (list "xa-acr-verify-post-ra-cfg-norm" "xa-acr-verify-post-ra-cfg-a64" "xa-acr-inline-poll-x64"
+                              "xa-acr-inline-poll-a64" "xa-acr-a64-switch-ir" "xa-acr-a64-rt-init-frame-ir"
+                              "xa-acr-a64-init-frame-ir" "xa-acr-a64-trampoline-ir" "xa-acr-a64-poll-ir"
+                              "xa-acr-verify-post-ra-cfg-a64-opts" "xa-acr-a64-verify-user-ir"
+                              "xa-acr-a64-max-frame") m (make-map) nil)))
+    ;; Programs may not define names of the embedded library, so its reader gets another prefix here.
+    (write-file (cat bin ".aln") (cat (s/replace-all text "xa-std-" "t102-std-") (driver)))
+    (let ((r (sh/exec-timeout 120 nil (list cli "--compiler" comp "-O2" "--file" (cat bin ".aln") "--bin" bin) "")))
+      (check (cat "the cut-out compiles: " (at r 1) (at r 2)) (fx= (at r 0) 0)))))
+
+;; ---------------------------------------------------------------------------
+;; 1. Programs: text for the verifier and instructions for the oracle
+;; ---------------------------------------------------------------------------
+
+;; One instruction as the oracle sees it: weight and kind. 0 falls through, 1 polls, 2 branches to label k or falls
+;; through, 3 jumps to label k, 4 leaves by a tail jump, 5 returns, 6 defines label k and weighs nothing.
+(struct Ins (kind i64) (w i64) (k i64))
+
+;; A piece of a program: text and instructions, newest first, cold stubs that go to the end, and extra entry labels.
+(struct Prog (text (list str)) (code (list Ins)) (cold (list str)) (cold-code (list Ins)) (roots (list i64)))
+
+;; Name of label k: block k, cold stub k - 100 or resume point k - 200.
+(def- name ((k i64)) -> str
+  (cond ((fx>= k 200) (cat "\".Lr" (str (fx- k 200)) "\"")) ((fx>= k 100) (cat "\".Lc" (str (fx- k 100)) "\""))
+        (t (cat "\".L" (str k) "\""))))
+
+;; p with instruction text x and its meaning.
+(def- add ((p Prog) (x str) (kind i64) (w i64) (k i64)) -> Prog
+  (prog-with-code (prog-with-text p (cons x (prog-text p))) (cons (make-ins kind w k) (prog-code p))))
+
+;; n plain instructions.
+(def- plain ((p Prog) (a64 bool) (n i64)) -> Prog
+  (if (fx= n 0) p (plain (add p (if a64 "(mov-rr 1 2)" "(3 0 1)") 0 1 0) a64 (fx- n 1))))
+
+;; Label k.
+(def- label ((p Prog) (a64 bool) (k i64)) -> Prog
+  (add p (cat (if a64 "(lbl " "(0 ") (name k) ")") 6 0 k))
+
+;; Branch or jump to label k, in all forms in turn.
+(def- cond-to ((p Prog) (a64 bool) (k i64)) -> Prog
+  (let ((n (len (prog-text p))))
+    (add p
+         (cat (if a64 (at (vec "(cbz 3 " "(cbnz 3 " "(tbz 3 5 " "(tbnz 3 5 " "(bcond \"ne\" " "(cbz-far 3 "
+                               "(cbnz-far 3 " "(tbz-far 3 5 "
+                                 "(tbnz-far 3 5 " "(bcond-far \"ne\" ") (fxmod n 10))
+                  (at (vec "(5 \"ne\" " "(6 \"ne\" ") (fxmod n 2))) (name k) ")") 2 1 k)))
+(def- jump-to ((p Prog) (a64 bool) (k i64)) -> Prog
+  (let ((far (fx= (fxmod (len (prog-text p)) 2) 1)))
+    (add p
+      (cat
+        (cond
+          (a64 (if far "(b-far " "(b "))
+          (far "(8 ")
+          (t "(7 "))
+        (name k)
+        ")")
+      3
+      1
+      k)))
+
+;; Cold stub of site i, which calls callee and goes on at label back.
+(def- stub ((p Prog) (a64 bool) (i i64) (callee str) (back i64)) -> Prog
+  (prog-with-cold-code
+    (prog-with-cold p
+      (cons (cat (if a64 "(lbl " "(0 ") (name (fx+ 100 i)) (if a64 ") (bl \"" ") (9 \"") callee
+                 (if (fx= (fxmod i 2) 0) (if a64 "\") (b " "\") (7 ") (if a64 "\") (b-far " "\") (8 ")) (name back) ")")
+        (prog-cold p)))
+    (cons (make-ins 3 1 back) (cons (make-ins 0 1 0) (cons (make-ins 6 0 (fx+ 100 i)) (prog-cold-code p))))))
+
+;; The instructions of a good inline poll with number v changed.
+(def- seq-text ((a64 bool) (v i64) (i i64)) -> str
+  (if a64 (a64-seq v i)
+    (cat (case v (2 "(48 \"other\")") (3 "(48 \"offset\")") (4 "(3 0 1)") (5 "(48 \"amount\")") (6 "(48 \"offset\")") (t "(48 \"good\")"))
+         (if (fx= (fxmod i 2) 0) " (5 " " (6 ") (if (fx= v 7) "\"l\" " "\"le\" ") (name (fx+ 100 i)) ")"
+         (if (fx= v 10) " (3 0 1)" "") " (0 " (name (fx+ 200 i)) ")")))
+
+;; The same on AArch64.
+(def- a64-seq ((v i64) (i i64)) -> str
+  (cat (cond ((fx= v 2) "(add-i12 16 27 30)") ((fx= v 3) "(add-i12 16 28 29)") (t "(add-i12 16 28 30)"))
+       (if (fx= v 4) " (ldr-x 17 16 8)" " (ldr-x 17 16 0)") (if (fx= v 5) " (subs-i 17 17 2)" " (subs-i 17 17 1)")
+       (if (fx= v 6) " (str-x 17 16 8)" " (str-x 17 16 0)") (if (fx= (fxmod i 2) 0) " (bcond " " (bcond-far ")
+       (if (fx= v 7) "\"lt\" " "\"le\" ")
+       (name (fx+ 100 i)) ")"
+       (if (fx= v 10) " (mov-rr 1 2)" "") " (lbl " (name (fx+ 200 i)) ")"))
+
+;; Poll site i of kind v: 0 a good inline poll, 1 a called one, 2 to 11 wrong in one detail: base register, offset,
+;; load, amount, store, condition, callee of the stub, where the stub goes on, a gap before the resume point, and a stub
+;; whose address is taken. The decrement is one instruction on x86-64, so 2 to 6 are the other context register, a
+;; wrong offset, no decrement, a wrong amount and a wrong offset again.
+(def- poll ((p Prog) (a64 bool) (v i64) (i i64)) -> Prog
+  (cond
+    ((fx= v 1) (add p (if a64 "(bl \"rt_acr_poll\")" "(9 \"rt_acr_poll\")") 1 1 0))
+    (t
+     (let* ((p0 (if (fx= v 11) (add p (cat (if a64 "(adr-lbl 4 " "(15 4 ") (name (fx+ 100 i)) ")") 0 1 0) p))
+            (p1 (prog-with-text p0 (cons (seq-text a64 v i) (prog-text p0)))) (code (prog-code p1)) (res (make-ins 6 0 (fx+ 200 i)))
+            (four (if a64 (cons (make-ins 0 1 0) (cons (make-ins 0 1 0) (cons (make-ins 0 1 0) (cons (make-ins 0 1 0) code))))
+                    (cons (make-ins 0 1 0) code)))
+            (branch (cons (make-ins 2 1 (fx+ 100 i)) four))
+            (p2 (prog-with-code p1
+                  (cons res (cond ((fx= v 0) (cons (make-ins 1 (if a64 5 2) 0) code)) ((fx= v 10) (cons (make-ins 0 1 0) branch)) (t branch)))))
+            (p3 (stub p2 a64 i (if (fx= v 8) "rt_acr_self" "rt_acr_poll_slow") (if (fx= v 9) 0 (fx+ 200 i)))))
+       (if (fx= v 11) (prog-with-roots p3 (cons (fx+ 100 i) (prog-roots p3))) p3)))))
+
+;; Next state of the generator, 31 bits.
+(def- next-seed ((x i64)) -> i64
+  (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
+
+;; A number in [0, n) from generator state x.
+(def- pick ((x i64) (n i64)) -> i64
+  (fxmod (fxshr x 9) n))
+
+;; Blocks k .. m-1: a label, up to three plain instructions, often a poll, and an end. only is the kind of every
+;; poll, or -1 for a mixture.
+(def- blocks ((p Prog) (a64 bool) (only i64) (k i64) (m i64) (x i64)) -> Prog
+  (if (fx= k m) (add p (if a64 "(ret)" "(21)") 5 1 0)
+    (let* ((x1 (next-seed x)) (x2 (next-seed x1)) (x3 (next-seed x2)) (x4 (next-seed x3)) (e (pick x3 12))
+           (v (cond ((fx>= only 0) only) ((fx< (pick x4 10) 4) 0) ((fx< (pick x4 10) 7) 1) (t (fx+ 2 (pick x2 10)))))
+           (p1 (plain (label p a64 k) a64 (pick x1 4))) (p2 (if (fx< (pick x2 10) 6) (poll p1 a64 v k) p1)) (to (pick x4 m)))
+      (blocks
+        (cond ((fx< e 4) (cond-to p2 a64 to)) ((fx< e 6) (jump-to p2 a64 to)) ((fx= e 6) (add p2 (if a64 "(ret)" "(21)") 5 1 0))
+              ((fx= e 7) (add p2 (if a64 "(b \"xfn_other\")" "(7 \"xfn_other\")") 4 1 0)) (t p2))
+        a64 only (fx+ k 1) m x4))))
+
+;; An empty program that starts with its global name.
+(def- fresh ((a64 bool)) -> Prog
+  (make-prog (list (if a64 "(lbl \"f\")" "(0 \"f\")")) nil nil nil nil))
+
+;; Text of p as an argument.
+(def- show ((p Prog)) -> str
+  (cat "(" (s/join-nonempty (append (reverse (prog-text p)) (reverse (prog-cold p))) " ") ")"))
+
+;; ---------------------------------------------------------------------------
+;; The expected answer
+;; ---------------------------------------------------------------------------
+
+;; Index of every label in code.
+(def- places ((code (vec Ins)) (i i64) (m (map i64 i64))) -> (map i64 i64)
+  (cond ((fx= i (len code)) m)
+        ((fx= (ins-kind (at code i)) 6) (places code (fx+ i 1) (put m (ins-k (at code i)) i)))
+        (t (places code (fx+ i 1) m))))
+
+;; Successors of instruction i that are reached without a poll.
+(def- nexts ((code (vec Ins)) (m (map i64 i64)) (i i64)) -> (list i64)
+  (let* ((c (at code i)) (fall (if (fx< (fx+ i 1) (len code)) (list (fx+ i 1)) nil)))
+    (case (ins-kind c) ((0 6) fall) (2 (cons (get m (ins-k c)) fall)) (3 (list (get m (ins-k c)))) (t nil))))
+
+;; Longest runs, by instruction, or -1 under :cycle when some loop has no poll. Entries in progress hold -1.
+(def- longest ((code (vec Ins)) (m (map i64 i64)) (i i64) (memo (map i64 i64))) -> (map i64 i64)
+  (cond
+    ((has memo -1) memo)
+    ((not (has memo i))
+     (let ((r (longest-of code m (nexts code m i) (put memo i -1) 0)))
+       (if (has (cdr r) -1) (cdr r) (put (cdr r) i (fx+ (ins-w (at code i)) (car r))))))
+    ((fx< (get memo i) 0) (put memo -1 1))
+    (t memo)))
+
+;; Largest run among the successors js.
+(def- longest-of ((code (vec Ins)) (m (map i64 i64)) (js (list i64)) (memo (map i64 i64)) (best i64)) -> (pair i64 (map i64 i64))
+  (if (or (null js) (has memo -1)) (cons best memo)
+    (let* ((m1 (longest code m (car js) memo)) (v (if (has m1 -1) 0 (get m1 (car js)))))
+      (longest-of code m (cdr js) m1 (if (fx> v best) v best)))))
+
+;; Runs of every instruction from i on.
+(def- all-runs ((code (vec Ins)) (m (map i64 i64)) (i i64) (memo (map i64 i64))) -> (map i64 i64)
+  (if (or (fx= i (len code)) (has memo -1)) memo (all-runs code m (fx+ i 1) (longest code m i memo))))
+
+;; Largest value of runs from i on.
+(def- largest ((runs (map i64 i64)) (i i64) (n i64) (best i64)) -> i64
+  (if (fx= i n) best (largest runs (fx+ i 1) n (if (fx> (get runs i) best) (get runs i) best))))
+
+;; True when a tail jump is reached from the instructions in todo without a poll.
+(def- escapes ((code (vec Ins)) (m (map i64 i64)) (todo (list i64)) (seen (map i64 bool))) -> bool
+  (cond
+    ((null todo) nil)
+    ((has seen (car todo)) (escapes code m (cdr todo) seen))
+    ((fx= (ins-kind (at code (car todo))) 4) t)
+    (t (escapes code m (append (nexts code m (car todo)) (cdr todo)) (put seen (car todo) t)))))
+
+;; Places of the labels ks.
+(def- root-places ((ks (list i64)) (m (map i64 i64))) -> (list i64)
+  (if (null ks) nil (cons (get m (car ks)) (root-places (cdr ks) m))))
+
+;; Expected answer for p: the longest run, or -1 when p must be refused.
+(def- expected ((p Prog)) -> i64
+  (let* ((code (list-vec (append (reverse (prog-code p)) (reverse (prog-cold-code p))))) (m (places code 0 (make-map)))
+         (runs (all-runs code m 0 (make-map))))
+    (if (or (has runs -1) (escapes code m (cons 0 (root-places (prog-roots p) m)) (make-map))) -1
+      (largest runs 0 (len code) 0))))
+
+;; xs as a vector.
+(def- list-vec ((xs (list Ins))) -> (vec Ins)
+  (fill-vec xs 0 (vec-make (len xs) (make-ins 0 0 0))))
+
+;; v with the elements of xs from index i on.
+(def- fill-vec ((xs (list Ins)) (i i64) (v (vec Ins))) -> (vec Ins)
+  (if (null xs) v (fill-vec (cdr xs) (fx+ i 1) (put v i (car xs)))))
+
+;; ---------------------------------------------------------------------------
+;; Asking the verifier
+;; ---------------------------------------------------------------------------
+
+;; The verifier's answer for program text x in the same form.
+(def- verdict ((comp str) (a64 bool) (x str)) -> i64 !exec
+  (answer (ask comp (if a64 "t102-a64" "t102-x64") (cat "(" x ")"))))
+
+;; The answer r in the oracle's form.
+(def- answer ((r (pair bool str))) -> i64
+  (cond
+    ((not (car r)) (check (cat "an unexpected error: " (cdr r))
+                       (or (s/contains (cdr r) "acr-cfg") (s/contains (cdr r) "acr-compile-a64: post-RA"))) -1)
+    ((s/starts-with (cdr r) "(t . ") (s/parse-int-strict (sub (cdr r) 5 (fx- (len (cdr r)) 1))))
+    (t (error (cat "t102_acr_preempt_verify FAIL: the verifier answered " (cdr r))))))
+
+;; Require the verifier to agree on p. Returns 1 when p is accepted.
+(def- judge ((comp str) (a64 bool) (p Prog)) -> i64 !exec
+  (let ((want (expected p)) (got (verdict comp a64 (show p))))
+    (check (cat "verdict " (str got) ", want " (str want) " for " (show p)) (fx= got want))
+    (if (fx< want 0) 0 1)))
+
+;; Seeds x .. 1 on one architecture. Counts accepted programs.
+(def- seeds ((comp str) (a64 bool) (x i64) (acc i64)) -> i64 !exec
+  (if (fx= x 0) acc
+    (seeds comp a64 (fx- x 1)
+      (fx+ acc (judge comp a64 (blocks (fresh a64) a64 -1 0 (fx+ 2 (fxmod x 6)) (fx* x 7919)))))))
+
+;; Programs whose polls are all calls, rewritten by the compiler: the same verdict as with good inline polls. No call of
+;; the poll is left, and each gave one slow call and 8 instructions more on AArch64, or 5 on x86-64.
+(def- rewrites ((comp str) (a64 bool) (x i64) (acc i64)) -> i64 !exec
+  (if (fx= x 0) acc
+    (let* ((n (fx+ 2 (fxmod x 6))) (sd (fx* x 104729)) (calls (blocks (fresh a64) a64 1 0 n sd)) (good (blocks (fresh a64) a64 0 0 n sd))
+           (got (answer (ask comp (if a64 "t102-a64-rewritten" "t102-x64-rewritten") (cat "(" (show calls) ")")))) (want (expected good)))
+      (check (cat "rewritten polls keep the verdict for " (show calls)) (fx= got want))
+      (let* ((r (ask comp (if a64 "t102-a64-counts" "t102-x64-counts") (cat "(" (show calls) ")")))
+             (c (if (car r) (s/split-ws (sub (cdr r) 1 (fx- (len (cdr r)) 1))) nil))
+             (n (if (null c) -1 (or (s/parse-int-strict (car c)) -1))))
+        (check (cat "every poll is rewritten, once: " (cdr r))
+          (and (fx>= n 0) (equal (cdr c) (list "0" (str n) (str (fx* n (if a64 8 5))))))))
+      (rewrites comp a64 (fx- x 1) (if (fx< want 0) acc (fx+ acc 1))))))
+
+;; ---------------------------------------------------------------------------
+;; 2. One mistake at a time
+;; ---------------------------------------------------------------------------
+
+;; Poll kind v alone in a loop: accepted for the two good kinds only.
+(def- alone ((comp str) (a64 bool) (v i64)) -> bool !exec
+  (or (fx= v 12)
+      (let ((p (jump-to (poll (label (fresh a64) a64 0) a64 v 0) a64 0)))
+        (check (cat "a loop with poll kind " (str v)) (eq (fx>= (verdict comp a64 (show p)) 0) (fx<= v 1)))
+        (alone comp a64 (fx+ v 1)))))
+
+;; Programs that must be refused, and their twins behind a poll that must pass.
+(def- refusals ((comp str)) -> bool !exec
+  (let* ((ok (lambda ((x str)) -> bool (fx>= (verdict comp t x) 0)))
+         (x-ok (lambda ((x str)) -> bool (fx>= (verdict comp nil x) 0)))
+         (good (cat (seq-text t 0 0) " ")) (x-good (cat (seq-text nil 0 0) " ")) (x-cold "(0 \".Lc0\") (9 \"rt_acr_poll_slow\") (7 \".Lr0\")")
+         (cold "(lbl \".Lc0\") (bl \"rt_acr_poll_slow\") (b \".Lr0\")"))
+    (check "an indirect branch without a poll" (not (ok "((lbl \"f\") (br 5))")))
+    (check "an indirect branch behind a poll" (ok "((lbl \"f\") (bl \"rt_acr_poll\") (br 5))"))
+    (check "a conditional branch out of the function" (not (ok "((lbl \"f\") (bl \"rt_acr_poll\") (cbz 3 \"xfn_other\") (ret))")))
+    (check "a tail jump behind an inline poll" (ok (cat "((lbl \"f\") " good "(b \"xfn_other\") " cold ")")))
+    (check "a stub that exists twice" (not (ok (cat "((lbl \"f\") " good "(b \"xfn_other\") " cold " " cold ")"))))
+    (check "an x86-64 tail jump behind an inline poll" (x-ok (cat "((0 \"f\") " x-good "(7 \"xfn_other\") " x-cold ")")))
+    (check "an x86-64 stub that exists twice" (not (x-ok (cat "((0 \"f\") " x-good "(7 \"xfn_other\") " x-cold " " x-cold ")"))))
+    ;; With errors that return (Windows), a stub may test the pending error before it goes back. Nothing else may be
+    ;; there.
+    (let ((stub (lambda ((fn str) (test str)) -> bool
+                  (fx>= (answer (ask comp fn (cat "(((0 \"f\") " x-good "(7 \"xfn_other\") (0 \".Lc0\") (9 \"rt_acr_poll_slow\") " test
+                                               " (7 \".Lr0\") (0 \".Lout\") (21)))"))) 0))))
+      (check "a stub that tests for an error" (stub "t102-x64-returning" "(390 15 123008 0) (5 \"ne\" \".Lout\")"))
+      (check "the same where errors do not return" (not (stub "t102-x64" "(390 15 123008 0) (5 \"ne\" \".Lout\")")))
+      (check "a stub that tests another word" (not (stub "t102-x64-returning" "(390 15 123016 0) (5 \"ne\" \".Lout\")")))
+      (check "a stub with the test turned round" (not (stub "t102-x64-returning" "(390 15 123008 0) (5 \"e\" \".Lout\")"))))
+    (check "100,000 instructions without a poll" (and (ok "((lbl \"f\") (run 99999) (ret))") (x-ok "((0 \"f\") (run 99999) (21))")))
+    (check "100,001 instructions without a poll" (not (or (ok "((lbl \"f\") (run 100000) (ret))") (x-ok "((0 \"f\") (run 100000) (21))"))))
+    (check "a landing pad that jumps out without a poll"
+      (not (or (ok "((lbl \"f\") (adr-lbl 4 \".L1\") (ret) (lbl \".L1\") (b \"xfn_other\"))")
+               (x-ok "((0 \"f\") (15 4 \".L1\") (21) (0 \".L1\") (7 \"xfn_other\"))"))))
+    (check "the same with every other way to take its address"
+      (let ((pad (lambda ((take str) (p str)) -> str
+                   (cat "((lbl \"f\") " take " (ret) (lbl \".L1\") " p "(b \"xfn_other\"))"))))
+        (and (ok (pad "(adr-ldr-x 4 \".L1\")" "(bl \"rt_acr_poll\") ")) (not (ok (pad "(adr-ldr-x 4 \".L1\")" "")))
+             (not (ok (pad "(adr-lbl-add 4 \".L1\" 5)" ""))) (not (ok (pad "(adr-str-x 4 5 \".L1\")" "")))
+             (not (ok (pad "(u64-lbl \".L1\")" ""))) (not (ok (pad "(addr \".L1\")" ""))))))
+    (check "a second entry of the function starts without a poll"
+      (and (not (ok "((lbl \"f\") (bl \"rt_acr_poll\") (lbl \"g\") (b \"xfn_other\"))"))
+           (ok "((lbl \"f\") (bl \"rt_acr_poll\") (lbl \".L1\") (b \"xfn_other\"))")
+           (ok "((lbl \"f\") (lbl \"g\") (bl \"rt_acr_poll\") (b \"xfn_other\"))")))
+    (check "a loop through a jump table"
+      (let ((loop (lambda ((p str)) -> str
+                    (cat "((lbl \"f\") (lbl \".L0\") " p "(adr-lbl 16 \"xjtbl_0\") (ldr-rx 16 16 3 1) (br 16)"
+                         " (lbl \"xjta_0\") (b \".L0\") (lbl \"xjtd_0\") (ret))"))))
+        (and (ok (loop "(bl \"rt_acr_poll\") ")) (not (ok (loop ""))))))
+    (check "a loop in code that nothing reaches" (not (ok "((lbl \"f\") (ret) (lbl \".L1\") (mov-rr 1 2) (b \".L1\"))")))))
+
+;; True when the verifier accepts the AArch64 text x, or its x86-64 form, as a function.
+(def- accepts ((comp str) (a64 bool) (x str)) -> bool !exec
+  (fx>= (verdict comp a64
+          (cat (if a64 "((lbl \"f\") " "((0 \"f\") ")
+               (if a64 x (s/replace-all (s/replace-all (s/replace-all (s/replace-all x "(ret)" "(21)") "(bl " "(9 ")
+                                                       "(b " "(7 ")
+                           "(cbz 3 " "(5 \"ne\" ")) ")")) 0))
+
+;; Jumps to routine car ns, which never returns, need no poll, and nothing runs behind a call of it.
+(def- traps ((comp str) (a64 bool) (ns (list str))) -> bool !exec
+  (or (null ns)
+      (let ((to (cat "\"" (car ns) "\")")))
+        (check (cat "jumps to " (car ns))
+          (and (accepts comp a64 (cat "(b " to)) (accepts comp a64 (cat "(cbz 3 " to " (ret)"))
+               (accepts comp a64 (cat "(bl " to " (b \"xfn_other\")"))
+               (not (accepts comp a64 (cat "(cbz 3 " to " (b \"xfn_other\")")))))
+        (traps comp a64 (cdr ns)))))
+
+;; All routines that never return, and others with similar names that do. rt_err_i64_msg only builds a message.
+(def- test-traps ((comp str) (a64 bool)) -> bool !exec
+  (traps comp a64 (list "rt_err_x" "rt_prim_oob_y" "rt_tail_guard" "rt_div_zero" "rt_fatal_str" "rt_gc_oom"
+                        "rt_sb_stack_err"
+                        "rt_sb_cap_err" "rt_sandbox_fuel_err" "rt_b_error" "rt_b_error_str" "rt_unwind_return"))
+  (check "routines that return"
+    (not (or (accepts comp a64 "(b \"rt_err_i64_msg\")") (accepts comp a64 "(bl \"rt_err_i64_msg\") (b \"xfn_other\")")
+             (accepts comp a64 "(b \"rt_b_errors\")") (accepts comp a64 "(b \"rt_gc\")")))))
+
+;; Dispatch through a table with one entry, with g1 between the address and the load and g2 between the load and the
+;; jump. Both targets run body, and p comes before all.
+(def- dispatch ((a64 bool) (p str) (g1 str) (g2 str) (body str)) -> str
+  (if a64
+    (cat "((lbl \"f\") (lbl \".L0\") " p "(adr-lbl 16 \"xjtbl_0\") " g1 "(ldr-rx 16 16 3 1) " g2
+         "(br 16) (lbl \"xjta_0\") " body " (lbl \"xjtd_0\") (ret))")
+    (cat "((0 \"f\") (0 \".L0\") " p "(15 11 \"xjtbl_0\") " g1 "(44 11 11 3) " g2 "(60 11) (0 \"xjta_0\") " body
+         " (0 \"xjtd_0\") (21))")))
+
+;; None of the instructions gs may stand before the load (first) or before the jump of a dispatch.
+(def- no-dispatch ((comp str) (a64 bool) (gs (list str)) (first bool)) -> bool !exec
+  (or (null gs)
+      (progn
+        (check (cat "a dispatch with " (car gs) (if first "before the load" "before the jump"))
+          (fx< (verdict comp a64 (dispatch a64 "" (if first (car gs) "") (if first "" (car gs))
+                                           (if a64 "(ret)" "(21)"))) 0))
+        (no-dispatch comp a64 (cdr gs) first))))
+
+;; The verifier's answer for x with the compiler's tables ts.
+(def- with-tables ((comp str) (a64 bool) (x str) (ts str)) -> i64 !exec
+  (answer (ask comp (if a64 "t102-a64-tables" "t102-x64-tables") (cat "(" x " (" ts "))"))))
+
+;; A dispatch is known only when nothing between its three instructions can change the address. x86-64 allows moves into
+;; other registers before the jump. With the compiler's tables, targets are exactly those of the table.
+(def- tables ((comp str) (a64 bool)) -> bool !exec
+  (let* ((ret (if a64 "(ret)" "(21)")) (back (if a64 "(b \".L0\")" "(7 \".L0\")"))
+         (call (if a64 "(bl \"rt_acr_poll\") " "(9 \"rt_acr_poll\") "))
+         (ok (lambda ((g1 str) (g2 str)) -> bool (fx>= (verdict comp a64 (dispatch a64 "" g1 g2 ret)) 0)))
+         (one "(\"xjtbl_0\" \"xjtd_0\" \"xjta_0\")") (x (dispatch a64 "" "" "" ret)))
+    (check "a whole dispatch, and none with the address of something else"
+      (and (ok "" "") (fx< (verdict comp a64 (s/replace-all x "xjtbl_0" "other")) 0)))
+    (no-dispatch comp a64 (if a64 (list "(mov-rr 16 5) " "(movz 16 1 0) " "(mov-rr 1 2) " "(lbl \".L5\") "
+                                        "(adr-lbl 16 \"other\") " "(bl \"g\") ")
+                 (list "(1 11 5) " "(4 11 1) " "(1 3 5) " "(3 0 1) " "(0 \".L5\") " "(15 11 \"other\") " "(9 \"g\") "))
+                 t)
+    (no-dispatch comp a64 (if a64 (list "(mov-rr 16 5) " "(movz 16 1 0) " "(mov-rr 1 2) " "(ldr-rx 16 16 3 1) "
+                                        "(adr-lbl 16 \"xjtbl_0\") " "(lbl \".L5\") " "(bl \"g\") ")
+                 (list "(1 11 5) " "(4 11 1) " "(2 11 5 8) " "(2 3 9 8) " "(163 11 11) " "(163 3 4) " "(3 0 1) "
+                       "(44 11 11 3) " "(0 \".L5\") " "(9 \"g\") ")) nil)
+    (or a64 (check "a dispatch with moves into other registers before the jump"
+              (and (ok "" "(1 3 5) ") (ok "" "(4 3 1) ") (ok "" "(2 3 5 8) ") (ok "" "(163 3 3) "))))
+    (check "a load through another register, into another one, or none"
+      (let ((load (if a64 "(ldr-rx 16 16 3 1) " "(44 11 11 3) ")))
+        (and (fx< (verdict comp a64 (s/replace-all x load (if a64 "(ldr-rx 16 15 3 1) " "(44 11 10 3) "))) 0)
+             (fx< (verdict comp a64 (s/replace-all x load (if a64 "(ldr-rx 15 16 3 1) " "(44 10 11 3) "))) 0)
+             (fx< (verdict comp a64 (s/replace-all x load "")) 0))))
+    (check "a jump through another register"
+      (fx< (verdict comp a64 (s/replace-all (s/replace-all x "(br 16)" "(br 15)") "(60 11)" "(60 10)")) 0))
+    (check "the compiler's table" (fx>= (with-tables comp a64 x one) 0))
+    (check "a table without metadata" (fx< (with-tables comp a64 x "(\"xjtbl_1\" \"xjta_0\")") 0))
+    (check "an empty map of tables" (fx< (with-tables comp a64 x "") 0))
+    (check "an empty table"
+           (fx< (with-tables comp a64 (s/replace-all (s/replace-all x "xjta_" "xjtb_") "xjtd_" "xjtb_1")
+                             "(\"xjtbl_0\")") 0))
+    (or (not a64)
+        (check "the caller of the verifier hands its table on"
+          (let ((own (lambda ((x1 str) (ts str)) -> i64 (answer (ask comp "t102-a64-user" (cat "(" x1 " (" ts "))"))))))
+            (and (fx>= (own x one) 0) (fx< (own x "") 0) (fx< (own x "(\"xjtbl_1\" \"xjta_0\")") 0)
+                 (fx< (own "((lbl \"f\") (br 5))" "") 0)))))
+    (check "a target in another function" (fx< (with-tables comp a64 x "(\"xjtbl_0\" \"xjta_0\" \"xjtd_0\" \"xjta_7\")")
+                                               0))
+    (check "a loop through the compiler's table, whose targets need no special name"
+      (let ((loop (lambda ((p str)) -> i64
+                    (with-tables comp a64 (s/replace-all (dispatch a64 p "" "" back) "xjta_0" "xjtb_2")
+                                 "(\"xjtbl_0\" \"xjtd_0\" \"xjtb_2\")"))))
+        (and (fx>= (loop call) 0) (fx< (loop "") 0))))))
+
+;; Stack bytes of a frame: 16 and all that the instructions take from the stack pointer, unless a larger frame came
+;; before. An amount that is not known, not possible, or beyond 1 GiB is refused.
+(def- test-frames ((comp str)) -> bool !exec
+  (let ((size (lambda ((mf i64) (x str)) -> str
+                (let ((r (ask comp "xa-acr-a64-max-frame" (cat "(" (str mf) " (" x "))"))))
+                  (if (car r) (cdr r) "refused")))))
+    (check "bytes of a frame"
+      (and (equal (size 0 "(ret)") "16")
+           (equal (size 0 "(stp-pre 29 30 31 -20) (sub-i 31 31 48) (sub-i12 31 31 2) (ret)") "8416")
+           (equal (size 0 "(sub-i 31 31 4095) (sub-i 9 31 4000) (stp-pre 1 2 9 -4) (stp-off 1 2 31 -8)") "4111")
+           (equal (size 9000 "(sub-i 31 31 48)") "9000")
+           (equal (size 0 "(stp-pre 1 2 31 63) (stp-pre 1 2 31 -64)") "528")))
+    (refused-frames comp
+      (list "(stp-pre 1 2 31 -65)" "(stp-pre 1 2 31 64)" "(sub-i 31 9 16)" "(sub-i 31 31 4096)" "(sub-i 31 31 -16)"
+            "(sub-i12 31 31 4096)"
+            "(sub-i12 31 9 1)" "(sub-r 31 31 3)" "(sub-ext 31 31 3)" "(add-ext 31 31 3)" "(subs-i 31 31 16)"
+            (rep "(sub-i12 31 31 4095) " 65)))))
+
+;; Each of the texts xs has no known frame size.
+(def- refused-frames ((comp str) (xs (list str))) -> bool !exec
+  (or (null xs)
+      (let ((r (ask comp "xa-acr-a64-max-frame" (cat "(0 (" (car xs) "))"))))
+        (check (cat "a frame with " (car xs)) (and (not (car r)) (s/contains (cdr r) "acr-compile-a64: ")))
+        (refused-frames comp (cdr xs)))))
+
+;; x repeated n times.
+(def- rep ((x str) (n i64)) -> str
+  (if (fx= n 0) "" (cat x (rep x (fx- n 1)))))
+
+;; ---------------------------------------------------------------------------
+;; 3-4. Running AArch64 code
+;; ---------------------------------------------------------------------------
+
+;; Machine: x0..x30 with sp at 31, d8..d15 at 40..47, memory words, the flags N, Z and V, and the thread pointer at 50.
+;; Number 51 says what a call through a register does: 0 stops there, 1 returns at once with other scratch registers.
+(struct Mach (r (map i64 int)) (mem (map i64 int)) (n bool) (z bool) (v bool))
+
+;; Signed value of the low 64 bits.
+(def- wrap64 ((x int)) -> int
+  (let ((y (mod x 18446744073709551616))) (if (>= y 9223372036854775808) (- y 18446744073709551616) y)))
+
+;; Register i. Number 31 is zero, or the stack pointer when sp is true.
+(def- reg ((m Mach) (i i64) (sp bool)) -> int
+  (if (and (fx= i 31) (not sp)) 0 (get-or (mach-r m) i 0)))
+
+;; m with register i set.
+(def- set-reg ((m Mach) (i i64) (x int)) -> Mach (mach-with-r m (put (mach-r m) i (wrap64 x))))
+
+;; Address of base register b plus d bytes.
+(def- addr ((m Mach) (b i64) (d i64)) -> i64
+  (let ((a (+ (reg m b t) d))) (if (fixnump a) a (error "t102_acr_preempt_verify FAIL: wild address"))))
+
+;; Store and load a word. Words that nobody wrote hold other values than any test expects.
+(def- store ((m Mach) (a i64) (x int)) -> Mach (mach-with-mem m (put (mach-mem m) a x)))
+(def- fetch ((m Mach) (a i64)) -> int (get-or (mach-mem m) a (fx+ 5500000 (fxmod a 4096))))
+
+;; Store or load the pair a, b at address p. fp moves the register numbers to d8..d15.
+(def- store2 ((m Mach) (a i64) (b i64) (p i64) (fp i64)) -> Mach
+  (store (store m p (reg m (fx+ a fp) nil)) (fx+ p 8) (reg m (fx+ b fp) nil)))
+(def- load2 ((m Mach) (a i64) (b i64) (p i64) (fp i64)) -> Mach
+  (set-reg (set-reg m (fx+ a fp) (fetch m p)) (fx+ b fp) (fetch m (fx+ p 8))))
+
+;; True when condition cc holds.
+(def- holds ((m Mach) (cc str)) -> bool
+  (let ((lt (not (eq (mach-n m) (mach-v m)))))
+    (cond ((equal cc "le") (or (mach-z m) lt)) ((equal cc "ne") (not (mach-z m))) ((equal cc "gt") (not (or (mach-z m) lt)))
+          (t (error (cat "t102_acr_preempt_verify FAIL: condition " cc))))))
+
+;; Instructions of xs from label l on.
+(def- from-label ((xs (list Code)) (l str)) -> (list Code)
+  (cond ((null xs) (error (cat "t102_acr_preempt_verify FAIL: no label " l)))
+        ((and (equal (code-op (car xs)) "lbl") (equal (code-l (car xs)) l)) xs)
+        (t (from-label (cdr xs) l))))
+
+;; One instruction: name, up to four numbers and a label or condition.
+(struct Code (op str) (a i64) (b i64) (c i64) (d i64) (l str))
+
+;; Address of label l.
+(def- label-addr ((l str) (i i64) (acc i64)) -> i64
+  (if (fx= i (len l)) (fx+ 1000000000 (fx* 4 acc))
+    (label-addr l (fx+ i 1) (fxmod (fx+ (fx* acc 131) (byte l i)) 99999989))))
+
+;; m after a call: x0 to x17 and x30 hold other values.
+(def- after-call ((m Mach) (i i64)) -> Mach
+  (if (fx= i 18) (set-reg m 30 987654) (after-call (set-reg m i (fx+ 777000 i)) (fx+ i 1))))
+
+;; True when r stopped the program with exit code c: exit_group is system call 94.
+(def- stops ((r (pair str Mach)) (c i64)) -> bool
+  (and (equal (car r) "svc") (= (reg (cdr r) 8 nil) 94) (= (reg (cdr r) 0 nil) c)))
+
+;; Run xs, a tail of all. Gives how it ended (ret, svc, or the target of a call or jump out) and the machine.
+(def- exec ((all (list Code)) (xs (list Code)) (m Mach) (fuel i64)) -> (pair str Mach)
+  (if (or (null xs) (fx= fuel 0)) (cons "end" m)
+    (let* ((i (car xs)) (op (code-op i)) (a (code-a i)) (b (code-b i)) (c (code-c i)) (d (code-d i)) (l (code-l i))
+           (go (lambda ((m1 Mach)) -> (pair str Mach) (exec all (cdr xs) m1 (fx- fuel 1))))
+           (jump (lambda ((m1 Mach)) -> (pair str Mach) (exec all (from-label all l) m1 (fx- fuel 1)))))
+      (cond
+        ((equal op "lbl") (go m))
+        ((equal op "ret") (cons "ret" m))
+        ((equal op "svc") (cons (if (= a 0) "svc" "svc with a number") m))
+        ((equal op "bl") (cons l m))
+        ((equal op "blr") (if (= (get-or (mach-r m) 51 0) 1) (go (after-call m 0))
+                            (cons "blr" (set-reg m 52 (reg m a nil)))))
+        ((equal op "b") (if (s/starts-with l ".L") (jump m) (cons l m)))
+        ((equal op "cbz") (if (= (reg m a nil) 0) (jump m) (go m)))
+        ((equal op "bcond") (if (holds m l) (exec all (from-label all (code-l (car (cdr xs)))) m (fx- fuel 1)) (exec all (cdr (cdr xs)) m (fx- fuel 1))))
+        ((equal op "add-i12") (go (set-reg m a (+ (reg m b t) (* c 4096)))))
+        ((equal op "sub-i") (go (set-reg m a (- (reg m b t) c))))
+        ((equal op "subs-i")
+         (let* ((x (reg m b nil)) (y (wrap64 (- x c))))
+           (go (mach-with-v (mach-with-z (mach-with-n (set-reg m a y) (< y 0)) (= y 0)) (not (= y (- x c)))))))
+        ((equal op "orr-r") (go (set-reg m a (fxor (small (reg m b nil)) (small (reg m c nil))))))
+        ((equal op "tst-bm")
+         (check "a mask of low bits" (fx= b 0))
+         (go (mach-with-z m (= (mod (reg m a nil) (if (fx= c 2) 8 (if (fx= c 3) 16 (error "t102_acr_preempt_verify FAIL: mask")))) 0))))
+        ((equal op "mov-rr") (go (set-reg m a (reg m b t))))
+        ((equal op "movz") (go (set-reg m a (* b (at (vec 1 65536 4294967296 281474976710656) c)))))
+        ((equal op "adr-lbl") (go (set-reg m a (label-addr l 0 0))))
+        ((equal op "msr-tpidr") (go (set-reg m 50 (reg m a nil))))
+        ((equal op "ldr-x") (go (set-reg m a (fetch m (addr m b c)))))
+        ((equal op "str-x") (go (store m (addr m b c) (reg m a nil))))
+        ((equal op "stp-off") (go (store2 m a b (addr m c (fx* 8 d)) 0)))
+        ((equal op "ldp-off") (go (load2 m a b (addr m c (fx* 8 d)) 0)))
+        ((equal op "stp-d-off") (go (store2 m a b (addr m c (fx* 8 d)) 32)))
+        ((equal op "ldp-d-off") (go (load2 m a b (addr m c (fx* 8 d)) 32)))
+        ((equal op "stp-pre")
+         (let ((m1 (set-reg m c (addr m c (fx* 8 d))))) (go (store2 m1 a b (addr m1 c 0) 0))))
+        ((equal op "ldp-post") (go (set-reg (load2 m a b (addr m c 0) 0) c (addr m c (fx* 8 d)))))
+        (t (error (cat "t102_acr_preempt_verify FAIL: instruction " op)))))))
+
+;; Word x, which must be small: the code only combines addresses.
+(def- small ((x int)) -> i64
+  (if (fixnump x) x (error "t102_acr_preempt_verify FAIL: a wide word in an address")))
+
+;; Read the printed instruction list x.
+(def- read-code ((x str)) -> (list Code)
+  (codes (s/split-str (s/replace-all (s/replace-all x "((" "(") "))" ")") "(") nil))
+
+;; Instructions of the pieces xs, each the text behind an opening parenthesis. A conditional branch is followed by a
+;; "to" record that holds its label.
+(def- codes ((xs (list str)) (acc (list Code))) -> (list Code)
+  (if (null xs) (reverse acc)
+    (let ((ws (s/split-ws (s/trim (s/replace-all (car xs) ")" "")))))
+      (codes (cdr xs)
+        (if (or (null ws) (equal (car ws) "")) acc
+          (let* ((ns (numbers (cdr ws))) (ls (labels (cdr ws)))
+                 (c (make-code (car ws) (num ns 0) (num ns 1) (num ns 2) (num ns 3) (if (null ls) "" (car ls)))))
+            (if (equal (car ws) "bcond") (cons (make-code "to" 0 0 0 0 (car (cdr ls))) (cons c acc)) (cons c acc))))))))
+
+;; Numbers and quoted words among ws.
+(def- numbers ((ws (list str))) -> (list i64)
+  (cond ((null ws) nil) ((or (equal (car ws) "") (fx= (byte (car ws) 0) 34)) (numbers (cdr ws)))
+        (t (cons (s/parse-int-strict (car ws)) (numbers (cdr ws))))))
+(def- labels ((ws (list str))) -> (list str)
+  (cond ((null ws) nil) ((or (equal (car ws) "") (not (fx= (byte (car ws) 0) 34))) (labels (cdr ws)))
+        (t (cons (s/replace-all (car ws) "\"" "") (labels (cdr ws))))))
+
+;; Element i of ns, or 0.
+(def- num ((ns (list i64)) (i i64)) -> i64
+  (cond ((null ns) 0) ((fx= i 0) (car ns)) (t (num (cdr ns) (fx- i 1)))))
+
+;; Machine with register i holding 1000 + 8 i, and the given stack pointer and context.
+(def- machine ((sp int) (tc i64)) -> Mach
+  (let ((fill (lambda (self (i i64) (m (map i64 int))) -> (map i64 int) (if (fx= i 48) m (self self (fx+ i 1) (put m i (fx+ 1000 (fx* 8 i))))))))
+    (make-mach (put (put (fill fill 0 (make-map)) 31 sp) 28 tc) (make-map) nil nil nil)))
+
+;; Registers i .. 47 other than those in skip hold the same in a and b.
+(def- same-regs ((a Mach) (b Mach) (i i64) (skip (list i64))) -> bool
+  (or (fx= i 48) (and (or (member i skip) (= (get-or (mach-r a) i 0) (get-or (mach-r b) i 0))) (same-regs a b (fx+ i 1) skip))))
+
+;; Run the inline poll xs for each budget in bs.
+(def- budgets ((xs (list Code)) (bs (list int))) -> bool
+  (or (null bs)
+      (let* ((m (store (machine 65536 2000000) 2122880 (car bs))) (r (exec xs xs m 40)) (left (wrap64 (- (car bs) 1)))
+             (slow (equal (car r) "rt_acr_poll_slow")))
+        (check (cat "budget " (str (car bs)) " takes the right path") (eq slow (<= (car bs) 1)))
+        (check "the fast path falls through" (or slow (equal (car r) "ret")))
+        (check "the budget goes down by one" (= (fetch (cdr r) 2122880) left))
+        (check "nothing else changes" (and (same-regs m (cdr r) 0 (list 16 17)) (fx= (len (mach-mem (cdr r))) 1)))
+        (budgets xs (cdr bs)))))
+
+;; Part 3: the poll the compiler writes in line, and the one that a call reaches.
+;; Both have the same effect.
+(def- test-poll ((comp str)) -> bool !exec
+  (let* ((called (read-code (cdr (ask comp "xa-acr-a64-poll-ir" "()"))))
+         (r (ask comp "xa-acr-inline-poll-a64" "(((lbl \"f\") (bl \"rt_acr_poll\") (ret)) \"f\")"))
+         (edge (list -9223372036854775808 -9223372036854775807 -4294967296 -2 -1 0 1 2 3 2000 4294967296 1125899906842624
+                     9223372036854775806 9223372036854775807)))
+    (budgets (read-code (cdr r)) edge)
+    (budgets called edge)
+    ;; 65 48 83 2C 25 disp32 imm8 is sub qword gs:[disp32], imm8, and 49 83 AF disp32 imm8 is sub qword [r15 + disp32],
+    ;; imm8.
+    (check "the x86-64 polls take 1 from the budget at 122880"
+      (and (equal (cdr (ask comp "xa-acr-inline-dec-bytes-gs" "()"))
+                  (cat "\"" (bytes-concat (list (bytes-u32 746801253) (bytes-byte 37) (bytes-u32 122880) (bytes-byte 1))) "\""))
+           (equal (cdr (ask comp "xa-acr-inline-dec-bytes-r15" "()"))
+                  (cat "\"" (bytes-concat (list (bytes-byte 73) (bytes-byte 131) (bytes-byte 175) (bytes-u32 122880) (bytes-byte 1))) "\""))))))
+
+;; Part 4: switch from the stack at sp to a frame at in, for context tc.
+(def- switch ((xs (list Code)) (m Mach) (save i64) (in i64) (tc i64)) -> (pair str Mach)
+  (exec xs xs (set-reg (set-reg (set-reg m 0 save) 1 in) 2 tc) 200))
+
+;; There and back between two stacks, and every argument that is null or misaligned.
+(def- test-switch ((comp str)) -> bool !exec
+  (let* ((xs (read-code (cdr (ask comp "xa-acr-a64-switch-ir" "()")))) (ini (read-code (cdr (ask comp "xa-acr-a64-rt-init-frame-ir" "()"))))
+         (m (machine 65536 2000000)) (f0 (frame-of ini m 131072 777 5000 6000)) (frame (fetch-sp f0)) (m0 (cdr f0))
+         (a (switch xs m0 104 frame 3000000)) (ma (cdr a))
+         (b (switch xs ma 208 (addr-of ma 104) 2000000)) (mb (cdr b)))
+    (check "a new frame is aligned and below its stack top" (and (equal (car f0) "ret") (fx= frame 130912) (fx= (fxand frame 15) 0)))
+    (check "the first switch returns into the new stack" (and (equal (car a) "ret") (= (reg ma 31 t) 131072)))
+    (new-registers "the new stack" ma 777 0)
+    (check "saved stack pointers are aligned" (and (= (mod (fetch mb 104) 16) 0) (= (mod (fetch mb 208) 16) 0)))
+    (check "the switch back restores every preserved register"
+      (and (equal (car b) "ret") (= (reg mb 31 t) 65536) (same-regs m0 mb 18 nil) (= (reg mb 50 nil) 2000000)))
+    (misaligned xs m0 frame 1)
+    (check "no switch without save slot, stack or context"
+      (and (stops (switch xs m0 0 frame 3000000) 125) (stops (switch xs m0 104 0 3000000) 125)
+           (stops (switch xs m0 104 frame 0) 125)))
+    (check "no frame without stack or function"
+           (and (stops (frame-of ini m 0 777 5000 6000) 125) (stops (frame-of ini m 131072 0 5000 6000) 125)))
+    (bad-tops ini m 5000 6000 t 1)
+    (test-start comp ma)
+    (test-tc-frame comp xs)))
+
+;; Every register of a frame that nobody has run yet: function fn and argument arg, the nil word 7 as roots, heap 5000
+;; up to 6000, zero elsewhere, and the trampoline as return address.
+(def- new-registers ((label str) (m Mach) (fn i64) (arg i64)) -> bool
+  (let ((zero (lambda (self (i i64)) -> bool
+                (or (fx= i 48) (and (= (get-or (mach-r m) i 1) 0) (self self (fx+ i 1)))))))
+    (check (cat label " starts with its function, heap, limit and context")
+      (and (= (reg m 19 nil) fn) (= (reg m 20 nil) arg) (= (reg m 27 nil) 5000) (= (reg m 26 nil) 6000)
+           (= (reg m 29 nil) 0)
+           (= (reg m 30 nil) (label-addr "rt_acr_a64_ctx_trampoline" 0 0)) (= (reg m 28 nil) 3000000)
+           (= (reg m 50 nil) 3000000)))
+    (check (cat label " has nil roots and zero elsewhere")
+      (and (= (reg m 21 nil) 7) (= (reg m 22 nil) 7) (= (reg m 23 nil) 0) (= (reg m 24 nil) 0) (= (reg m 25 nil) 0)
+           (zero zero 40)))))
+
+;; Run a routine for new frames on m with four arguments.
+(def- frame-of ((ini (list Code)) (m Mach) (top i64) (fn i64) (c i64) (d i64)) -> (pair str Mach)
+  (exec ini ini (set-reg (set-reg (set-reg (set-reg m 0 top) 1 fn) 2 c) 3 d) 100))
+
+;; True when r answered 0 and wrote nothing to the n words of memory it started with.
+(def- no-frame ((r (pair str Mach)) (n i64)) -> bool
+  (and (equal (car r) "ret") (= (reg (cdr r) 0 nil) 0) (fx= (len (mach-mem (cdr r))) n)))
+
+;; Stack tops off by d .. 15 write nothing. They stop the program when stop is true, else the answer is 0.
+(def- bad-tops ((ini (list Code)) (m Mach) (a i64) (b i64) (stop bool) (d i64)) -> bool
+  (or (fx= d 16)
+      (let ((r (frame-of ini m (fx+ 131072 d) 777 a b)) (n (len (mach-mem m))))
+        (check (cat "a stack top off by " (str d)) (if stop (and (stops r 125) (fx= (len (mach-mem (cdr r))) n))
+                                                     (no-frame r n)))
+        (bad-tops ini m a b stop (fx+ d 1)))))
+
+;; The trampoline on the stack of m calls the function with its argument, no caller's frame and nil roots. A function
+;; that returns, or none, ends the program with exit code 124.
+(def- test-start ((comp str) (m Mach)) -> bool !exec
+  (let* ((xs (read-code (cdr (ask comp "xa-acr-a64-trampoline-ir" "()"))))
+         (run (lambda ((m1 Mach)) -> (pair str Mach) (exec xs xs m1 60)))
+         (r (run (set-reg (set-reg m 20 888) 29 4321))) (c (cdr r)))
+    (check "the function is called with its argument"
+      (and (equal (car r) "blr") (= (reg c 52 nil) 777) (= (reg c 0 nil) 888) (= (reg c 31 t) 131072)
+           (= (reg c 29 nil) 0)))
+    (check "roots are nil at the start"
+      (and (= (reg c 19 nil) 7) (= (reg c 20 nil) 7) (= (reg c 21 nil) 7) (= (reg c 22 nil) 7)))
+    (check "heap, limit and context stay" (and (= (reg c 26 nil) 6000) (= (reg c 27 nil) 5000)
+                                               (= (reg c 28 nil) 3000000)))
+    (check "a function that returns ends the program" (stops (run (set-reg m 51 1)) 124))
+    (check "no function ends the program" (stops (run (set-reg m 19 0)) 124))))
+
+;; The other routine for new frames takes heap and limit from the context, keeps the argument, and answers 0 when an
+;; argument is not usable.
+(def- test-tc-frame ((comp str) (xs (list Code))) -> bool !exec
+  (let* ((ini (read-code (cdr (ask comp "xa-acr-a64-init-frame-ir" "()"))))
+         (m (store (store (machine 65536 2000000) 3000016 5000) 3000024 6000))
+         (r (frame-of ini m 131072 777 888 3000000)) (a (switch xs (cdr r) 104 (fetch-sp r) 3000000)))
+    (check "a frame from a context" (and (equal (car r) "ret") (fx= (fetch-sp r) 130912) (equal (car a) "ret")
+                                         (= (reg (cdr a) 31 t) 131072)))
+    (new-registers "a stack made from a context" (cdr a) 777 888)
+    (check "no frame without stack, function or context"
+      (and (no-frame (frame-of ini m 0 777 888 3000000) 2) (no-frame (frame-of ini m 131072 0 888 3000000) 2)
+           (no-frame (frame-of ini m 131072 777 888 0) 2)))
+    (bad-tops ini m 888 3000000 nil 1)
+    (bad-contexts ini m 1)))
+
+;; Contexts off by d .. 7 make no frame.
+(def- bad-contexts ((ini (list Code)) (m Mach) (d i64)) -> bool
+  (or (fx= d 8)
+      (progn (check (cat "a context off by " (str d)) (no-frame (frame-of ini m 131072 777 888 (fx+ 3000000 d)) 2))
+        (bad-contexts ini m (fx+ d 1)))))
+
+;; Frame address that a call returned.
+(def- fetch-sp ((r (pair str Mach))) -> i64 (addr (cdr r) 0 0))
+
+;; Word at p as an address.
+(def- addr-of ((m Mach) (p i64)) -> i64 (let ((x (fetch m p))) (if (fixnump x) x -1)))
+
+;; Offsets 1 .. 15 on the new stack pointer or on the current one, and 1 .. 7 on the context or
+;; the save slot, stop the program.
+(def- misaligned ((xs (list Code)) (m Mach) (frame i64) (d i64)) -> bool
+  (or (fx= d 16)
+      (progn
+        (check (cat "a new stack pointer off by " (str d)) (stops (switch xs m 104 (fx+ frame d) 3000000) 125))
+        (check (cat "the current stack pointer off by " (str d))
+               (stops (switch xs (set-reg m 31 (fx- 65536 d)) 104 frame 3000000) 125))
+        (check (cat "a context or save slot off by " (str d))
+          (or (fx= (fxand d 7) 0)
+              (and (stops (switch xs m 104 frame (fx+ 3000000 d)) 125)
+                   (stops (switch xs m (fx+ 104 d) frame 3000000) 125))))
+        (misaligned xs m frame (fx+ d 1)))))
+
+;; ---------------------------------------------------------------------------
+;; 6. The guard margin
+;; ---------------------------------------------------------------------------
+
+;; Value of the integer expression at i in t with the variables env, and the index behind it.
+(def- value ((t str) (i i64) (env (map str i64))) -> (pair i64 i64)
+  (case (byte t i)
+    ((9 10 13 32) (value t (fx+ i 1) env))
+    (59 (value t (line-end t i) env))
+    (40
+     (let* ((e (name-end t (fx+ i 1))) (op (sub t (fx+ i 1) e)))
+       (if (equal op "arch-id") (cons (get env op) (form-end t i 0))
+         (let* ((a (value t e env)) (b (value t (cdr a) env)))
+           (cond
+             ((equal op "if") (if (fx= (car a) 1) (cons (car b) (form-end t i 0))
+                                (cons (car (value t (cdr b) env)) (form-end t i 0))))
+             ((equal op "+") (cons (fx+ (car a) (car b)) (form-end t i 0)))
+             ((equal op "*") (cons (fx* (car a) (car b)) (form-end t i 0)))
+             ((equal op "and") (cons (fxand (car a) (car b)) (form-end t i 0)))
+             ((equal op "==") (cons (if (fx= (car a) (car b)) 1 0) (form-end t i 0)))
+             (t (error (cat "t102_acr_preempt_verify FAIL: operation " op))))))))
+    (t
+     (let* ((e (name-end t i)) (w (sub t i e)) (n (s/parse-int-strict w)))
+       (cons (if (not (null n)) n (if (has env w) (get env w)
+                                    (error (cat "t102_acr_preempt_verify FAIL: variable " w)))) e)))))
+
+;; The one place of x in t, behind it.
+(def- behind ((t str) (x str)) -> i64
+  (let ((i (string-find t x 0)))
+    (check (cat "one place of " x) (and (fx>= i 0) (fx< (string-find t x (fx+ i 1)) 0)))
+    (fx+ i (len x))))
+
+;; Frames of mf bytes and stacks of kb KiB on pages of page bytes, for the architecture arch.
+(def- guard-ok ((t str) (g i64) (z i64) (top i64) (arch i64) (page i64) (kb i64) (mf i64)) -> bool
+  (let* ((env0 (put (put (put (make-map) "arch-id" arch) "mframe" mf) "stk_kb" kb)) (guard (car (value t g env0)))
+         (size (car (value t z (put env0 "guard_bytes" guard)))) (stack (fx- size guard)))
+    (check (cat "a guard of " (str guard) " and a stack of " (str stack) " bytes for " (str kb) " KiB and frames of "
+                (str mf))
+      (and (fx= (fxmod guard page) 0) (fx= (fxmod size page) 0)
+           (fx>= (fx- guard (fx+ page 262144)) mf) (fx< (fx- guard (fx+ page 262144)) (fx+ mf page))
+           (fx>= stack (fx* kb 1024)) (fx< stack (fx+ (fx* kb 1024) page))
+           (fx= (fxmod (car (value t top (put (put env0 "stk" 4096) "ssz" size))) 16) 0)))))
+
+;; Every frame up to two pages and some large ones, and every stack size that ALIEN_ACR_STACK_KB may ask for.
+(def- frames-up ((t str) (g i64) (z i64) (top i64) (arch i64) (page i64) (mf i64)) -> bool
+  (or (fx> mf (fx+ (fx* 2 page) 1))
+      (progn (guard-ok t g z top arch page 256 mf) (guard-ok t g z top arch page 64 (fx+ 1048576 (fx* mf 8191)))
+             (frames-up t g z top arch page (fx+ mf 1)))))
+(def- stacks-up ((t str) (g i64) (z i64) (top i64) (arch i64) (page i64) (kb i64)) -> bool
+  (or (fx> kb 2048) (progn (guard-ok t g z top arch page kb 8192) (stacks-up t g z top arch page (fx+ kb 1)))))
+
+;; Both computations of rt_acr_init and the stack top of rt_acr_init_tc, taken from the source.
+(def- test-guard ((src str)) -> bool !fs-ro
+  (let* ((t (read-file (cat src "/acr/xa_acr_runtime_sched.aln"))) (g (behind t "(guard_bytes i64"))
+         (z (behind t "(stk_bytes i64"))
+         (top (behind t "top($x13 slab_on tc")))
+    (frames-up t g z top 1 16384 0)
+    (stacks-up t g z top 1 16384 64)
+    (frames-up t g z top 0 4096 0)
+    (stacks-up t g z top 0 4096 64)))
+
+;; Every check on the small program comp.
+(def- run-all ((comp str)) -> str !exec
+  (let* ((a (seeds comp t 700 0)) (x (seeds comp nil 700 0)) (ra (rewrites comp t 150 0)) (rx (rewrites comp nil 150 0)))
+    (check "programs of both kinds" (and (fx> a 100) (fx< a 600) (fx> x 100) (fx< x 600) (fx> ra 20) (fx> rx 20)))
+    (alone comp t 0)
+    (alone comp nil 0)
+    (refusals comp)
+    (test-traps comp t)
+    (test-traps comp nil)
+    (tables comp t)
+    (tables comp nil)
+    (test-frames comp)
+    (test-poll comp)
+    (test-switch comp)
+    (cat "accepted a64=" (str a) "/700 x64=" (str x) "/700 rewritten=" (str ra) "/150," (str rx) "/150")))
+
+;; Script entry.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((av0 (cdr (sys-argv))) (av (if (and (pairp av0) (equal (car av0) "--")) (cdr av0) av0))
+         (cli (if (null av) "build/alien" (car av))) (comp (if (fx< (len av) 2) "build/alien-compiler" (nth 1 av)))
+         (src (if (fx< (len av) 3) "src" (nth 2 av))))
+    (print (cat "PASS t102_acr_preempt_verify: "
+      (sh/with-temp-dir "acr-preempt"
+        (lambda ((d str)) -> str (let ((bin (cat d "/cut"))) (build cli comp src bin) (test-guard src)
+                                   (run-all bin))))))
+    0))

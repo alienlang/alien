@@ -1,12 +1,76 @@
 # Theorems of the handwritten models that may go
 
-This lists every public theorem of the four handwritten models that [the remediation
+This lists every public theorem of the five handwritten models that [the remediation
 design](lean-coupling-remediation-design.md) calls ready to delete, with what checks the same thing on the shipped
 code. For each group a fault was planted in the shipped source, and the named test failed.
 A theorem that says something about the model only, or that is a step of a proof, is dropped with the model, and the
 reason stands beside it.
 
 The other models stay until somebody has gone through them in the same way. Their records name what is still open.
+
+## `acr/A64PreemptSafe.lean`
+
+Test: `tests/acr/codegen/t102_acr_preempt_verify.aln`. It cuts the verifier, the rewriter, the poll, the switch and
+the guard arithmetic out of the compiler's source and runs them on the host. `make test-acr-a64` runs the results
+under QEMU, and the compiler's own `xa-acr-selftest-a64`, which has more programs for the verifier.
+
+- `coldEntry_ok`, `scanCold_poison`, `scanCold_none`, `cold_stub_sound`: a slow stub counts only when it is defined
+  once, calls the slow poll and jumps back to its own poll. Seeded programs with stubs that are wrong in one detail.
+  Faults: a second definition accepted, another callee, another way back, far branches forgotten.
+- `matchInline_iff`, `matchInline_rest`, `matchInline_none_of`, `matchInline_rejects_base`,
+  `matchInline_rejects_offset`, `matchInline_rejects_imm`, `matchInline_rejects_cond`,
+  `matchInline_rejects_missing_str`, `matchInline_rejects_addr_taken`, `matchInline_rejects_cold`,
+  `matchInline_program_sound`: each poll that is wrong in one detail, alone in a loop and in 700 seeded programs.
+  Faults: any base, amount or condition accepted, no store, any stub, a stub whose address was taken.
+- `fastSeq_effect`, `fast_path_preserves`, `slow_path_enters_cold`, `diamond_bisim`,
+  `diamond_preserves_callee_saved`, `NoOvf.i64`, `subsRes_of_gt`, `subs_overflow_witness`, `le_iff_exhausted`,
+  `le_unique`, `mutated_cc_witness`: both polls run for budgets from -2^63 to 2^63 - 1, with every register and all
+  memory compared. Faults: another condition, amount or offset, a budget that is not stored.
+- `stepJtbl_reset`, `stepJtbl_wrong_base`, `stepJtbl_non_table`, `clobber_split_kind`, `jtbl_clobber_rejected`:
+  every instruction that can come between the address of a table and the jump, other registers and other addresses.
+  Faults: the table kept after any instruction, any base, any address, any register for the jump.
+- `resolveJt_sound`, `resolveJt_nonlocal`, `resolve1_jtbl_nonlocal`, `jtbl_nonlocal_rejected`,
+  `jtbl_nonlocal_witness`, `jtbl_empty_rejected`, `jtbl_edges`, `jtbl_loop_witness`, `jtbl_polled_accepted`,
+  `jtbl_unpolled_tail_rejected`, `indirect_after_poll_accepted`: the verifier with the compiler's own map of tables:
+  targets elsewhere, an empty table, a loop and a tail jump through each target, also through the function that the
+  compiler calls. Faults: only the first target followed, a target elsewhere skipped, an empty or unknown table
+  accepted, the map of tables not handed on.
+- `jtbl_fallback_boundary`, `jtbl_uncovered_boundary`: dropped. They state a limit of the verifier and no guarantee:
+  on AArch64 a block with the name of a table target that no table names is not followed. The shipped verifier has
+  this limit too, and no test pins it, so that it may be lifted.
+- `verify_sound`, `cycle_rejected`, `cycle_check_iff`, `acyclic_passes`, `tail_reach_rejected`,
+  `jcc_unresolved_rejected`, `brInd_reach_rejected`: the verdict on 700 seeded programs equals that of a walk over
+  single instructions. Faults: a tail jump, an indirect jump or an unknown branch let through, each kind of branch
+  forgotten.
+- `verify_latency`: the reported longest run without a poll equals that of the walk, and 100,001 instructions are
+  refused. Fault: a higher limit.
+- `rewriteAux_spec`, `rewrite_no_poll_left`, `rewrite_stub_count`, `pollCount_pos`: 150 seeded programs with called
+  polls keep their verdict, no call of the poll is left, and each gave one stub. Faults: only the first poll
+  rewritten, one label for all, another condition or amount written.
+- `plain_poll_loop_accepted`, `inline_loop_accepted`, `skipped_poll_loop_rejected`, `site_loop_accepted`,
+  `mutated_cond_loop_rejected`, `wrong_base_offset_rejected`, `wrong_imm_rejected`, `missing_str_rejected`,
+  `cold_stub_mutations_rejected`, `unpolled_tail_rejected`, `polled_tail_accepted`, `mutated_cond_tail_rejected`,
+  `address_taken_pad_rejected`, `dead_trampoline_accepted`, `trap_branch_accepted`: examples of the rules above. The
+  seeded programs hold each kind, and the single cases of the test the rest: all six ways to take the address of a
+  label, and a second entry of a function. Faults: each of the six forgotten, the second entry forgotten.
+- `roundUp_ge`, `roundUp_dvd`, `guard_page_aligned`, `stack_page_aligned`, `guard_covers`: the two expressions of
+  `rt_acr_init`, for every stack size and every frame of up to two pages. Faults: no room for the page without
+  access, half a page, no room for the largest frame, rounding down or to 4 KiB, the margin of the other
+  architecture.
+- `guarded_frame_above_guard`: follows from the margin and from the check at the entry of a function.
+  `t27_large_frame_stack_guard.aln` runs that check, also under QEMU: small frames stop inside the stack and large
+  ones earlier. Faults: no check, another condition, no check in the prologue, a broken sum for large frames.
+- `tst_mask`, `orr_tst_aligned`, `switchOk_iff`, `switch_sp_aligned`, `switch_rejects_misaligned`,
+  `init_frame_aligned`, `stack_tops_aligned`: every misalignment of the stack pointers, the save slot and the
+  context, and the frames that the shipped routines write. Faults: each check removed or weakened, a frame of
+  another size, a stack top off by 8.
+- `upd_same`, `upd_other`, `upd_upd`, `scanCold_nonlbl`, `defCount_nonlbl`, `PFWalk.start_lt`, `PFWalk.last_lt`,
+  `lastOf_append`, `PFWalk.append`, `ExecWalk.toPF`, `npl_of_all`, `canWalk_succ_iff`, `canWalk_of_walk`,
+  `canWalk_succ`, `canWalk_le`, `cycle_pump`, `noWalk_short`, `noWalk_acyclic`, `le_maxL`, `maxL_map_mono`,
+  `best_eq`, `best_succ`, `best_le`, `walk_best`, `icnt_le_max`, `walk_le_width`, `tailDfs_sound`, `closed_walk`,
+  `verifyGraph_sound`, `resolveAll_length`, `resolveAll_get`, `resolveAll_none_of_mem`, `mem_rootsAux`,
+  `walk_of_canWalk`, `walk_prefix`, `cycle_of_dup`, `walk_nodup_len`: dropped as steps of the proof. They are facts
+  about lists, walks and the model's own search, which the results above rest on.
 
 ## `acr/RaftSafety.lean`
 
