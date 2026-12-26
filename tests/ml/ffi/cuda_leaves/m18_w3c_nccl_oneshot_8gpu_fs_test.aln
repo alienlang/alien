@@ -115,7 +115,7 @@
          (nm (sh/which "nm"))
          (_nm (chk! "nm tool is required for .so/.dylib symbol leak audit" (stringp nm)))
          (leaf-syms (collect-all-obj-globals (str nm) darwin-p objs nil))
-         (_cnt (chk! "expected 77 defined global leaf symbols across W3C .o files" (fx= (len leaf-syms) 77)))
+         (_cnt (chk! "expected 76 defined global leaf symbols across W3C .o files" (fx= (len leaf-syms) 76)))
          (ar (find-tool "alien-run"))
          (adir (sh/path-join tmp "so_audit"))
          (_md (sh/mkdir-p adir))
@@ -219,7 +219,6 @@
       "(extern-c p2p-uz \"p2p_as_uid_is_zero\" ((u c-ptr) (un i64)) -> i64)"
       "(extern-c p2p-nr \"p2p_as_find_not_ready\" ((r c-ptr) (rn i64) (w i64)) -> i64)"
       "(extern-c p2p-ov \"p2p_as_dev_ranges_overlap\" ((a0 i64) (an i64) (b0 i64) (bn i64)) -> i64)"
-      "(extern-c p2p-shp \"p2p_as_shm_path_ok\" ((p c-ptr) (pn i64)) -> i64)"
       "(extern-c p2p-a256 \"p2p_as_align_up_256\" ((n i64)) -> i64)"
       "(extern-c p2p-geo \"p2p_as_ar_clamp_geom\" ((r i64) (w i64) (o c-ptr) (on i64)) -> i64)"
       "(extern-c p2p-agr \"p2p_as_ar_agree_check\" ((a c-ptr) (an i64) (w i64) (b c-ptr) (bn i64)) -> i64)"
@@ -409,9 +408,6 @@
       "                                (fx= (ffi-read-i64-fx spb 16) 1)"
       "                                (fx= (ffi-read-u32 spb 32) 1) (fx= (ffi-read-u32 spb 36) 3)"
       "                                (fx= (ffi-read-u32 spb 40) 0) (fx= (ffi-read-u32 spb 44) 2)))"
-      "    (ffi-memset sb 0 64) (put-str! sb 0 \"/dev/shm/aln_p2p_12_0_deadbeef\" 0)"
-      "    (chk! \"p2p shm path ok\" (fx= (p2p-shp sb 64) 1))"
-      "    (put-str! sb 0 \"/dev/shm/aln_p2p_../evil\" 0) (chk! \"p2p shm path traversal\" (fx= (p2p-shp sb 64) 0))"
       "    (chk! \"p2p align 256\" (fx= (p2p-a256 257) 512))"
       "    (chk! \"p2p ar geom\" (and (fx= (p2p-geo 0 4 gm 40) 0) (fx= (ffi-read-i64-fx gm 0) 524288)))"
       "    ;; Launch plan: SHM W=2 F32 v4 16 KiB -> fn=0, nctas=1, nthreads=128."
@@ -441,7 +437,7 @@
       "    (plans! ain spl aout)"
       "    (c-free sb) (c-free kv) (c-free spb) (c-free gm) (c-free li) (c-free lo)"
       "    (c-free st) (c-free ain) (c-free spl) (c-free aout))"
-      "  (print \"[OK] Direct C-ABI NCCL P2P leaves (33 p2p_as_* functions)\") t)"
+      "  (print \"[OK] Direct C-ABI NCCL P2P leaves (32 p2p_as_* functions)\") t)"
       "(def main () -> i64 (!io !ffi) (test-hostred!) (test-scale8!) (test-oneshot!) (test-p2p!) (print \"W3C_DIRECT_CABI_OK\") 0)")
     "\n"))
 
@@ -500,6 +496,10 @@
     (list
       "#define main rt_daemon_main"
       "#include \"ext/ml/alien_ml_rt.c\""
+      "/* Leaves that only other leaves call. The runtime headers no longer declare them. */"
+      "extern int64_t p2p_as_uid_is_zero(const uint8_t *, int64_t), p2p_as_dev_ranges_overlap(int64_t, int64_t, int64_t, int64_t), p2p_as_align_up_256(int64_t);"
+      "extern int64_t p2p_as_parse_wire_prec(const uint8_t *, int64_t), p2p_as_wait_slot_has(const uint8_t *, int64_t, int64_t, int64_t, int64_t);"
+      "extern int64_t p2p_as_wait_slot_add(uint8_t *, int64_t, int64_t, int64_t, int64_t);"
       "#undef main"
       "#include <assert.h>"
       "static uint16_t ref_bf16(uint32_t u) {"
@@ -571,14 +571,14 @@
       "  assert(p2p_as_ar_all_ok(fbuf, sizeof(fbuf), (int64_t)(1ULL << 60), 16) == 0);"
       "  assert(rt_hr_chunk(1048576u) == 262144u && rt_hr_chunk(16777216u) == 1048576u);"
       "  assert(rt_os_parse_mask(\"multimem\") == RT_OS_T_MULTIMEM && rt_os_blocks(RT_OS_T_MULTIMEM, 262144u) == 16u);"
-      "  assert(rt_ts_blocks(65536u, 4u) == 4u && rt_nccl_dev_ranges_overlap(0x1000, 64, 0x1020, 64));"
-      "  assert(!rt_nccl_dev_ranges_overlap(0x1000, 64, 0x1040, 64));"
+      "  assert(rt_ts_blocks(65536u, 4u) == 4u && p2p_as_dev_ranges_overlap(0x1000, 64, 0x1020, 64));"
+      "  assert(!p2p_as_dev_ranges_overlap(0x1000, 64, 0x1040, 64));"
       "  RtDistGroup pg; memset(&pg, 0, sizeof(pg)); char ec[64] = {0}, eb[128] = {0};"
       "  for (uintptr_t s = 1; s <= 16; ++s) {"
-      "    assert(rt_nccl_mark_slot_waited(&pg, 0, (CUstream)s, ec, eb, sizeof(eb)));"
+      "    assert(rt_nccl_slot_track_stream(&pg, 0, (CUstream)s, true, ec, eb, sizeof(eb)));"
       "    assert(rt_nccl_slot_waited_by_stream(&pg, 0, (CUstream)s));"
       "  }"
-      "  assert(!rt_nccl_slot_can_track_stream(&pg, 0, (CUstream)17, ec, eb, sizeof(eb)));"
+      "  assert(!rt_nccl_slot_track_stream(&pg, 0, (CUstream)17, false, ec, eb, sizeof(eb)));"
       "  /* 6. Parser strtoll/strtoull leading-whitespace & +/-/-0 parity + R3 H2/H3/H5/M1 regressions. */"
       "  { int64_t pv = -99;"
       "    assert(p2p_as_parse_timeout_ms((const uint8_t *)\"  2500\", 6, 30000) == 2500);"
@@ -723,7 +723,7 @@
       "}")
     "\n"))
 
-;; Seeded hostile C-ABI fuzz helper covering ALL 77 W3C leaves with SIGILL handler and alarm watchdog.
+;; Seeded hostile C-ABI fuzz helper covering ALL 76 W3C leaves with SIGILL handler and alarm watchdog.
 (def- ubsan-fuzz-src () -> str
   (string-join
     (list
@@ -768,7 +768,7 @@
       "    (void)p2p_as_sendrecv_validate(a, c, d, w3c_pick(&seed), w3c_pick(&seed));"
       "    (void)p2p_as_split_local_validate(a, c, d, w3c_pick(&seed)); (void)p2p_as_split_plan(b, l1, a, c, o, l2);"
       "    (void)p2p_as_uid_is_zero(b, l1); (void)p2p_as_find_not_ready(b, l1, a); (void)p2p_as_dev_ranges_overlap(a, c, d, w3c_pick(&seed));"
-      "    (void)p2p_as_shm_path_ok(b, l1); (void)p2p_as_align_up_256(a); (void)p2p_as_ar_clamp_geom(a, c, o, l2);"
+      "    (void)p2p_as_align_up_256(a); (void)p2p_as_ar_clamp_geom(a, c, o, l2);"
       "    (void)p2p_as_ar_agree_check(b, l1, a, o, l2); (void)p2p_as_ar_topo_decide(b, l1, a, o, l2);"
       "    (void)p2p_as_ar_all_ok(b, l1, a, c); (void)p2p_as_ar_eligible(b, l1); (void)p2p_as_ar_launch_plan(b, l1, o, l2);"
       "    (void)p2p_as_parse_redop(b, l1); (void)p2p_as_parse_wire_prec(b, l1); (void)p2p_as_cast_grid(a, c, d);"

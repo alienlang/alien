@@ -14,8 +14,6 @@
 #ifndef ALIEN_ML_HAVE_W3C_LEAVES
 #error "rt_nccl_p2p.h requires -DALIEN_ML_HAVE_W3C_LEAVES + rt_nccl_p2p_leaves.o"
 #endif
-#define NCCL_P2P_SEND_RECV 1
-#define NCCL_ALL_TO_ALL 1
 #define RT_NCCL_SPLIT_NOCOLOR (-1)
 #define RT_CUDA_ERROR_NOT_READY 600
 #define RT_NCCL_UID_BYTES ((int64_t)sizeof(ncclUniqueId))
@@ -160,11 +158,7 @@ extern int64_t p2p_as_ag_validate_counts(P2P_RO, int64_t, int64_t, P2P_RW);
 extern int64_t p2p_as_sendrecv_validate(int64_t, int64_t, int64_t, int64_t, int64_t);
 extern int64_t p2p_as_split_local_validate(int64_t, int64_t, int64_t, int64_t);
 extern int64_t p2p_as_split_plan(P2P_RO, int64_t, int64_t, P2P_RW);
-extern int64_t p2p_as_uid_is_zero(P2P_RO);
 extern int64_t p2p_as_find_not_ready(P2P_RO, int64_t);
-extern int64_t p2p_as_dev_ranges_overlap(int64_t, int64_t, int64_t, int64_t);
-extern int64_t p2p_as_shm_path_ok(P2P_RO);
-extern int64_t p2p_as_align_up_256(int64_t);
 extern int64_t p2p_as_ar_clamp_geom(int64_t, int64_t, P2P_RW);
 extern int64_t p2p_as_ar_agree_check(P2P_RO, int64_t, P2P_RW);
 extern int64_t p2p_as_ar_topo_decide(P2P_RO, int64_t, P2P_RW);
@@ -172,10 +166,7 @@ extern int64_t p2p_as_ar_all_ok(P2P_RO, int64_t, int64_t);
 extern int64_t p2p_as_ar_eligible(P2P_RO);
 extern int64_t p2p_as_ar_launch_plan(P2P_RO, P2P_RW);
 extern int64_t p2p_as_parse_redop(P2P_RO);
-extern int64_t p2p_as_parse_wire_prec(P2P_RO);
 extern int64_t p2p_as_cast_grid(int64_t, int64_t, int64_t);
-extern int64_t p2p_as_wait_slot_has(P2P_RO, int64_t, int64_t, int64_t);
-extern int64_t p2p_as_wait_slot_add(P2P_RW, int64_t, int64_t, int64_t);
 extern int64_t p2p_as_comm_plan(P2P_RO, P2P_RO, P2P_RW);
 extern int64_t p2p_as_split_uid(P2P_RO, int64_t, int64_t, P2P_RW);
 extern int64_t p2p_as_gather_geometry(int64_t, int64_t, int64_t, int64_t, P2P_RW);
@@ -1182,64 +1173,76 @@ static bool rt_p2p_ar_all_ok(const void *records, int W, size_t stride) {
     return p2p_as_ar_all_ok(records, W * stride, W, stride) != 0;
 }
 
+/* SHM naming, creation, verification and release shared with the other host channels. */
+static bool rt_dist_shm_rank0_create(const char *prefix, int pg_id, uint64_t gen, size_t bytes, size_t prealloc_head,
+                                     char name_out[64], bool *linked_out, void **map_out);
+static int rt_dist_shm_open_verified(const char *name, size_t expected_bytes, int extra_flags);
+static bool rt_dma_shm_name_ok(const char *name, const char *prefix);
+static void rt_hr_shm_release(void *map, size_t bytes, bool reg, bool linked, const char *name, bool cuda_ok);
+
 /* Collective initialization of Zero-Copy Host-SHM (DDIO) arena for W >= 3 PCIe PHB topologies.
  * Returns false only on fatal collective transport failure; sets *out_enabled=true on success. */
 static bool rt_p2p_ar_try_init_shm(RtState *st, RtDistGroup *pg, const RtP2pArGeom *gm,
                                    bool *out_enabled, char *errcode, char *errbuf, size_t errsz) {
     *out_enabled = false;
+    if (st->poisoned || pg->p2p_shm_host)
+        return rt_dist_errf(errcode, errbuf, errsz, "ERR_SESSION_POISONED", "P2P SHM setup blocked after fault");
     if (!g_nccl_p2p.cuMemHostRegister || !g_nccl_p2p.cuMemHostGetDevicePointer || !g_nccl_p2p.cuMemHostUnregister)
         return true;
-    int W = pg->world_size, r = pg->rank;
-    size_t shm_bytes = (size_t)gm->shm_bytes;
-    typedef struct { int32_t ok; char path[64]; } ShmNameRec;
-    ShmNameRec mine = {0}, all_names[RT_P2P_AR_MAX_WORLD] = {0};
-    if (r == 0) {
+    int W = pg->world_size;
+    uint64_t bytes = (uint64_t)gm->shm_bytes;
+    struct { int32_t ok; char name[64]; } mine = {0}, all[RT_P2P_AR_MAX_WORLD] = {0};
+    char shm_name[64] = {0};
+    bool linked = false;
+    if (!pg->rank) {
         uint64_t rnd = 0;
         if (getentropy(&rnd, sizeof(rnd)) != 0) rnd = (uint64_t)dist_now_ms() ^ ((uint64_t)getpid() << 16);
-        snprintf(mine.path, sizeof(mine.path), "/dev/shm/aln_p2p_%d_%d_%016" PRIx64, (int)getpid(), pg->pg_id, rnd);
-        int fd = open(mine.path, O_CREAT | O_EXCL | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0600);
-        if (fd >= 0) {
-            if (ftruncate(fd, (off_t)shm_bytes) == 0) mine.ok = 1;
-            else (void)unlink(mine.path);
-            close(fd);
+        if (rt_dist_shm_rank0_create("/aln_p2p_", pg->pg_id, rnd, bytes, 0, shm_name, &linked, NULL)) {
+            size_t slen = strlen(shm_name);
+            if (slen < sizeof(mine.name) - 8u) {
+                memcpy(mine.name, "/dev/shm", 8u);
+                memcpy(mine.name + 8u, shm_name, slen + 1u);
+                mine.ok = 1;
+            } else { (void)shm_unlink(shm_name); linked = false; }
         }
     }
-    bool ret = rt_nccl_host_allgather(st, pg, DT_U8, ncclUint8, sizeof(mine), &mine, all_names, errcode, errbuf, errsz);
-    if (!ret || !all_names[0].ok || !p2p_as_shm_path_ok((const uint8_t *)all_names[0].path, sizeof(mine.path))) {
-        if (r == 0 && mine.ok) (void)unlink(mine.path);
+    bool ret = rt_nccl_host_allgather(st, pg, DT_U8, ncclUint8, sizeof(mine), &mine, all, errcode, errbuf, errsz);
+    if (!ret || !all[0].ok) {
+        if (linked) (void)shm_unlink(shm_name);
         return ret;
     }
-    void *host_p = NULL;
-    CUdeviceptr dev_p = 0;
-    bool host_reg = false;
+    /* Never branch out before the map-status vote: an unfamiliar or invalid peer name votes 0 locally. */
+    CUdeviceptr dev = 0;
     int32_t map_ok = 0, all_map[RT_DIST_MAX_WORLD] = {0};
-    int fd = open(all_names[0].path, O_RDWR | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
-    if (fd >= 0) {
-        struct stat sb;
-        void *mp = (fstat(fd, &sb) == 0 && S_ISREG(sb.st_mode) && sb.st_uid == geteuid() && (sb.st_mode & 0077) == 0 &&
-                    sb.st_size >= 0 && (size_t)sb.st_size >= shm_bytes)
-                       ? mmap(NULL, shm_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0)
-                       : MAP_FAILED;
-        close(fd);
-        if (mp != MAP_FAILED && mp != NULL) {
-            host_p = mp;
-            if (g_nccl_p2p.cuMemHostRegister(host_p, shm_bytes, RT_CU_MEMHOSTREGISTER_DEVICEMAP) == CUDA_SUCCESS) {
-                host_reg = true;
-                if (g_nccl_p2p.cuMemHostGetDevicePointer(&dev_p, host_p, 0u) == CUDA_SUCCESS && dev_p != 0) map_ok = 1;
+    bool nul_ok = memchr(all[0].name, 0, sizeof(all[0].name)) != NULL;
+    const char *peer_nm = nul_ok && !strncmp(all[0].name, "/dev/shm/aln_p2p_", 17) ? all[0].name + 8 : all[0].name;
+    const char *peer_pfx = peer_nm != all[0].name ? "/aln_p2p_" : "/alien-p2p-";
+    int fd = nul_ok && rt_dma_shm_name_ok(peer_nm, peer_pfx) ? rt_dist_shm_open_verified(peer_nm, bytes, O_NONBLOCK) : -1;
+    void *host = fd < 0 ? MAP_FAILED : mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (fd >= 0) close(fd);
+    if (host == MAP_FAILED) host = NULL;
+    bool reg = host && g_nccl_p2p.cuMemHostRegister(host, bytes, RT_CU_MEMHOSTREGISTER_DEVICEMAP) == CUDA_SUCCESS;
+    if (reg) map_ok = g_nccl_p2p.cuMemHostGetDevicePointer(&dev, host, 0u) == CUDA_SUCCESS && dev;
+    ret = rt_nccl_host_allgather(st, pg, DT_I32, ncclInt32, 1, &map_ok, all_map, errcode, errbuf, errsz);
+    if (!ret || !rt_p2p_ar_all_ok(all_map, W, sizeof(map_ok))) {
+        /* A mapping that CUDA still has registered stays mapped under group teardown ownership and blocks retries. */
+        reg = reg && (st->poisoned || g_nccl_p2p.cuMemHostUnregister(host) != CUDA_SUCCESS);
+        rt_hr_shm_release(host, bytes, reg, linked, shm_name, false);
+        if (reg) {
+            pg->p2p_is_shm = true;
+            pg->p2p_shm_host = host;
+            pg->p2p_shm_bytes = bytes;
+            if (!st->poisoned) {
+                st->poisoned = true;
+                rt_nccl_abort_comm(pg);
+                if (ret) return rt_dist_errf(errcode, errbuf, errsz, "ERR_SESSION_POISONED", "P2P SHM unregister failed");
             }
         }
-    }
-    ret = rt_nccl_host_allgather(st, pg, DT_I32, ncclInt32, 1, &map_ok, all_map, errcode, errbuf, errsz);
-    /* Every rank has now mmap'd the file (or failed): unlink immediately so zero stale files remain. */
-    if (r == 0) (void)unlink(all_names[0].path);
-    if (!ret || !rt_p2p_ar_all_ok(all_map, W, sizeof(map_ok))) {
-        if (host_reg && !st->poisoned) (void)g_nccl_p2p.cuMemHostUnregister(host_p);
-        if (host_p) (void)munmap(host_p, shm_bytes);
         return ret;
     }
-    uint64_t cm[8] = {1, 0, W, gm->req_max_bytes, gm->sender_stride, gm->cta_stride, dev_p, (uintptr_t)host_p};
-    uint64_t sb_u64 = shm_bytes;
-    (void)w8d_p2p_ar_commit_group((uint8_t *)pg, sizeof(*pg), (const uint8_t *)cm, 64, (const uint8_t *)&sb_u64, 8);
+    if (linked) (void)shm_unlink(shm_name); /* Every rank has mapped it. */
+    uint64_t cm[8] = {1, 0, W, gm->req_max_bytes, gm->sender_stride, gm->cta_stride, dev, (uintptr_t)host};
+    (void)w8d_p2p_ar_commit_group(P2P_OUT(*pg), P2P_IN(cm), P2P_IN(bytes));
     *out_enabled = true;
     return true;
 }
@@ -1364,47 +1367,28 @@ static bool rt_p2p_ar_init(RtState *st, int pg_id, size_t req_max_bytes,
             goto ready_fmt;
         }
     }
-    CUdeviceptr self_ptr = 0, peers[RT_P2P_AR_MAX_WORLD] = {0};
-    typedef struct { int32_t ok, pad; RtCUipcMemHandle ipc; } P2pInitRec;
-    P2pInitRec mine = {0}, all_rec[RT_P2P_AR_MAX_WORLD] = {0};
-    if (local_ok &&
-        (st->cu.cuMemAlloc_v2(&self_ptr, total_bytes) != CUDA_SUCCESS || !self_ptr ||
-         st->cu.cuMemsetD32Async(self_ptr, 0u, total_bytes / 4u, st->cu.stream) != CUDA_SUCCESS ||
-         rt_cuda_sync(st) != CUDA_SUCCESS || g_nccl_p2p.cuIpcGetMemHandle(&mine.ipc, self_ptr) != CUDA_SUCCESS)) {
-        if (self_ptr && !st->poisoned) (void)st->cu.cuMemFree_v2(self_ptr);
-        self_ptr = 0;
-        local_ok = 0;
-    }
-    mine.ok = local_ok;
-    /* Step 2: Gather readiness + IPC handles across all ranks in one collective agreement. */
-    if (!rt_nccl_host_allgather(st, pg, DT_U8, ncclUint8, sizeof(mine), &mine, all_rec, errcode, errbuf, errsz)) {
-        if (self_ptr && !st->poisoned) (void)st->cu.cuMemFree_v2(self_ptr);
-        return false;
-    }
-    int32_t open_ok = rt_p2p_ar_all_ok(all_rec, W, sizeof(mine));
-    if (open_ok) {
-        peers[r] = self_ptr;
-        for (int p = 0; p < W; ++p)
-            if (p != r && (g_nccl_p2p.cuIpcOpenMemHandle(&peers[p], all_rec[p].ipc,
-                                                         RT_CU_IPC_MEM_LAZY_ENABLE_PEER_ACCESS) != CUDA_SUCCESS ||
-                           !peers[p])) {
-                open_ok = 0;
-                break;
-            }
-    }
-    /* Step 3: Barrier + confirm every rank opened every peer IPC handle before enabling P2P. */
-    int32_t all_open[RT_DIST_MAX_WORLD] = {0};
-    bool gathered = rt_nccl_host_allgather(st, pg, DT_I32, ncclInt32, 1, &open_ok, all_open, errcode, errbuf, errsz);
+    /* peers[r] is this rank's arena, the others are IPC mappings. */
+    CUdeviceptr peers[RT_P2P_AR_MAX_WORLD] = {0};
+    struct { int32_t ok, pad; RtCUipcMemHandle ipc; } mine = {0}, all_rec[RT_P2P_AR_MAX_WORLD] = {0};
+    mine.ok = local_ok && st->cu.cuMemAlloc_v2(&peers[r], total_bytes) == CUDA_SUCCESS && peers[r] &&
+              st->cu.cuMemsetD32Async(peers[r], 0u, total_bytes / 4u, st->cu.stream) == CUDA_SUCCESS &&
+              rt_cuda_sync(st) == CUDA_SUCCESS && g_nccl_p2p.cuIpcGetMemHandle(&mine.ipc, peers[r]) == CUDA_SUCCESS;
+    /* Agree on readiness and handles, open every peer, then confirm that all ranks did before enabling P2P. */
+    bool gathered = rt_nccl_host_allgather(st, pg, DT_U8, ncclUint8, sizeof(mine), &mine, all_rec, errcode, errbuf, errsz);
+    int32_t open_ok = gathered && rt_p2p_ar_all_ok(all_rec, W, sizeof(mine)), all_open[RT_DIST_MAX_WORLD] = {0};
+    for (int p = 0; open_ok && p < W; ++p)
+        open_ok = p == r || (g_nccl_p2p.cuIpcOpenMemHandle(&peers[p], all_rec[p].ipc,
+                                                           RT_CU_IPC_MEM_LAZY_ENABLE_PEER_ACCESS) == CUDA_SUCCESS && peers[p]);
+    gathered = gathered && rt_nccl_host_allgather(st, pg, DT_I32, ncclInt32, 1, &open_ok, all_open, errcode, errbuf, errsz);
     if (!gathered || !rt_p2p_ar_all_ok(all_open, W, sizeof(open_ok))) {
         for (int p = 0; p < W; ++p)
-            if (p != r && peers[p] && !st->poisoned) (void)g_nccl_p2p.cuIpcCloseMemHandle(peers[p]);
-        if (self_ptr && !st->poisoned) (void)st->cu.cuMemFree_v2(self_ptr);
+            if (peers[p] && !st->poisoned)
+                (void)(p == r ? st->cu.cuMemFree_v2(peers[p]) : g_nccl_p2p.cuIpcCloseMemHandle(peers[p]));
         if (!gathered) return false;
         goto fallback;
     }
-    uint64_t cm[8] = {0, tout.all_nvlink != 0, W, gm.req_max_bytes, gm.sender_stride, gm.cta_stride, self_ptr, 0};
-    (void)w8d_p2p_ar_commit_group((uint8_t *)pg, sizeof(*pg), (const uint8_t *)cm, 64,
-                                  (const uint8_t *)peers, sizeof(peers));
+    uint64_t cm[8] = {0, tout.all_nvlink != 0, W, gm.req_max_bytes, gm.sender_stride, gm.cta_stride, peers[r], 0};
+    (void)w8d_p2p_ar_commit_group(P2P_OUT(*pg), P2P_IN(cm), P2P_IN(peers));
     rt_p2p_ar_activate_ctrl(st, pg);
 ready_fmt:
     return rt_p2p_info(st, pg_id, 1, payload, payload_sz);
@@ -1606,15 +1590,6 @@ static inline bool rt_nccl_slot_track_stream(RtDistGroup *pg, int slot, CUstream
            rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "too many distinct streams waiting on comm slot %d (max 16)", slot);
 }
 
-static inline bool rt_nccl_slot_can_track_stream(const RtDistGroup *pg, int slot, CUstream stream, char *ec, char *eb,
-                                                 size_t es) {
-    return rt_nccl_slot_track_stream((RtDistGroup *)pg, slot, stream, false, ec, eb, es);
-}
-
-static inline bool rt_nccl_mark_slot_waited(RtDistGroup *pg, int slot, CUstream stream, char *ec, char *eb, size_t es) {
-    return rt_nccl_slot_track_stream(pg, slot, stream, true, ec, eb, es);
-}
-
 /* Returns true iff `stream` explicitly waited on comm_done event `slot`. */
 static inline bool rt_nccl_slot_waited_by_stream(const RtDistGroup *pg, int slot, CUstream stream) {
     return p2p_as_track(P2P_OUT(*pg), slot, (intptr_t)stream, 0) == 1;
@@ -1791,11 +1766,6 @@ static bool rt_nccl_comm_wait(RtState *st, int pg_id, int ev_slot, char *errcode
         return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG",
                             "DIST_COMM_WAIT: event slot %d has no recorded async op", ev_slot);
     return rt_wait_done(st, pg, ev_slot, errcode, errbuf, errsz);
-}
-
-/* Returns true if two non-empty CUDA device byte ranges [a0, a0+an) and [b0, b0+bn) overlap. */
-static inline bool rt_nccl_dev_ranges_overlap(CUdeviceptr a0, size_t an, CUdeviceptr b0, size_t bn) {
-    return p2p_as_dev_ranges_overlap((int64_t)a0, (int64_t)an, (int64_t)b0, (int64_t)bn) != 0;
 }
 
 /* Map asynchronous planner failures to runtime error classes. */

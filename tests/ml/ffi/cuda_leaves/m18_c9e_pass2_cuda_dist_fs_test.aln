@@ -731,7 +731,7 @@
     "    st->poisoned = false;"
     "    ch->has_ev_done = true;"
     "    ch->ev_done = NULL;"
-    "    assert(!rt_dma_cap_prep(st,pg,ch,NULL,&tmo,ERR) && !calls && !strcmp(msg,\"SHM DMA ev_done wait failed\"));"
+    "    assert(!rt_dma_cap_prep(st,pg,ch,NULL,ERR) && !calls && !strcmp(msg,\"SHM DMA ev_done wait failed\"));"
     "    assert(!rt_dma_cap_record_order(st,pg,ch,NULL,ERR) && !calls && st->poisoned);"
     "    st->poisoned = false;"
     "    st->cu.is_capturing = true;"
@@ -743,7 +743,7 @@
     "    ch->map = (uint8_t *)&ctl;"
     "    ctl.abort_flag = RT_DMA_CAP_FAULT;"
     "    calls = 0;"
-    "    assert(!rt_dma_cap_prep(st,pg,ch,NULL,&tmo,ERR) && !calls && !strcmp(ec,\"ERR_DIST_TIMEOUT\"));") "\n"))
+    "    assert(!rt_dma_cap_prep(st,pg,ch,NULL,ERR) && !calls && !strcmp(ec,\"ERR_DIST_TIMEOUT\"));") "\n"))
 
 ;; Drive the real wrappers with local slots and mock callbacks, plus the socket-pair collective.
 (def- wrappers () -> str
@@ -855,19 +855,18 @@
     "                        .send_fd=-1,.recv_fd=-1};"
     "    *ch = (RtDmaCap){.st=st,.state=RT_DMA_READY,.gen=g_dist_close_gen[3],.tried=true,"
     "                     .ev_cap_order=(CUevent)1,.ev_done=(CUevent)2,.dma_gen=7};"
-    "    uint64_t tmo = 0;"
     "    st->cu.cuEventRecord = record;"
     "    st->cu.cuStreamWaitEvent = wait_event;"
     "    st->cu.is_capturing = true;"
     "    st->cu.capturing_gid = 1;"
     "    assert(!rt_cu_pool_reclaimable(st));"
-    "    assert(rt_dma_cap_prep(st,pg,ch,NULL,&tmo,ERR) && calls == 2);"
+    "    assert(rt_dma_cap_prep(st,pg,ch,NULL,ERR) && calls == 2);"
     "    assert(!rt_dma_cap_record_order(st,pg,ch,NULL,ERR) && !st->poisoned && !ch->cap_has_prev);"
     "    assert(!strcmp(msg,\"SHM DMA cap ev_cap_order event record failed\"));"
     "    fault = 0;"
     "    assert(rt_dma_cap_record_order(st,pg,ch,NULL,ERR) && ch->cap_has_prev && st->cgraphs[1].dma_gen[3] == 7);"
     "    assert(st->cgraphs[1].dma_pg_mask == (1u << 3));"
-    "    assert(rt_dma_cap_prep(st,pg,ch,NULL,&tmo,ERR) && calls == 5);"
+    "    assert(rt_dma_cap_prep(st,pg,ch,NULL,ERR) && calls == 5);"
     "    pg->aborted = true;"
     "    assert(!rt_dma_cap_record_order(st,pg,ch,NULL,ERR) && !strcmp(ec,\"ERR_CAPTURE\"));"
     "    pg->aborted = false;"

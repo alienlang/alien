@@ -1,0 +1,778 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml
+;;; tests/ml/runtime_leaves/m18_bd2_dma_ops_fs_test.aln -- SHM DMA driver-call and reducer programs.
+;;;
+;;; rt_dist_shm_dma.h executes programs planned by dma_as_ops, dma_as_cp_ops, dma_as_rs_work and dma_as_cp_work.
+;;; A mock driver hashes every call of all eager, graph-safe and context-parallel paths for worlds 2..8. The golden
+;;; digests were captured from the C schedulers these programs replaced, with and without injected call failures.
+;;; The reducers also run as real threads, and their programs are compared with an independent C model.
+;;;   Gate 1: golden traces under GCC with full stack protection
+;;;   Gate 2: the same sources under trapping Clang UBSan and Valgrind (0 errors, 0 leaks)
+;;;   Gate 3: planted faults in the leaves and in the C executors must all change the result
+
+(import sh :as sh)
+(import str :as s)
+(import ml.runtime_build :as rb)
+(import ml_root_effect_helpers :only (find-bin))
+
+(def- check! ((label str) (ok bool)) -> bool !io
+  (if ok t (error (cat "m18_bd2_dma_ops_fs_test FAIL: " label))))
+
+;; ---------------------------------------------------------------------------
+;; C harness
+;; ---------------------------------------------------------------------------
+
+;; Mock CUDA entry points that hash every call: stream, addresses relative to the mapping, sizes and kernel arguments.
+(def- c-driver () -> str
+  (string-join
+    (list
+      "#define _GNU_SOURCE"
+      "#define ALIEN_ML_RT_LIBRARY 1"
+      "#include \"alien_ml_rt.c\""
+      "#include <assert.h>"
+      "static uint64_t H = 1469598103934665603ull, NOPS;"
+      "static uint8_t *g_map; static size_t g_map_sz; static int g_fail = -1;"
+      "static void hh(uint64_t v) { for (int i = 0; i < 8; ++i) { H ^= (v >> (8*i)) & 255; H *= 1099511628211ull; } }"
+      "static CUresult lg(int op, CUstream s, uint64_t a, uint64_t b, uint64_t n) {"
+      "    hh(op); hh((uintptr_t)s); hh(a); hh(b); hh(n); ++NOPS;"
+      "    return g_fail >= 0 && g_fail-- == 0 ? (CUresult)700 : 0;"
+      "}"
+      "static uint64_t hp(const void *p) {"
+      "    uintptr_t off = (uintptr_t)p - (uintptr_t)g_map;"
+      "    assert((uintptr_t)p >= (uintptr_t)g_map && off <= g_map_sz);"
+      "    return (uint64_t)off;"
+      "}"
+      "static CUresult m_w(CUstream s, CUdeviceptr d, uint64_t v, unsigned f) { return lg(0, s, d, f, v); }"
+      "static CUresult m_s(CUstream s, CUdeviceptr d, uint64_t v, unsigned f) { return lg(1, s, d, f, v); }"
+      "static CUresult m_d2h(void *h, CUdeviceptr d, size_t n, CUstream s) { return lg(2, s, d, hp(h), n); }"
+      "static CUresult m_h2d(CUdeviceptr d, const void *h, size_t n, CUstream s) { return lg(3, s, d, hp(h), n); }"
+      "static CUresult m_d2d(CUdeviceptr d, CUdeviceptr h, size_t n, CUstream s) { return lg(4, s, d, h, n); }"
+      "static CUresult m_er(CUevent e, CUstream s) { return lg(6, s, (uintptr_t)e, 0, 0); }"
+      "static CUresult m_ew(CUstream s, CUevent e, unsigned f) { return lg(7, s, (uintptr_t)e, f, 0); }"
+      "static const char *const W_[12] = { \"884448\", \"8844\", \"884448\", \"8844\", \"88888888884448844\", \"88888888884448844\", \"8888\","
+      "    \"8888888448\", \"8888888444448\", \"8888888444448\", \"8888888884448\", \"888888484\" };"
+      "static CUresult m_k(CUfunction f, unsigned x, unsigned y, unsigned z, unsigned bx, unsigned by, unsigned bz, unsigned sh, CUstream s, void **p, void **e) {"
+      "    assert(!e && y == 1 && z == 1 && by == 1 && bz == 1 && !sh);"
+      "    int id = (int)(uintptr_t)f - 1; const char *w = W_[id];"
+      "    for (int i = 0; w[i]; ++i) { uint64_t v = 0; memcpy(&v, p[i], w[i] - '0'); hh(v); }"
+      "    return lg(5, s, id, x, bx);"
+      "}"
+      "static RtState *st; static char ec[64], eb[256];"
+      "static uint64_t mk(int i, int dt, int64_t n, uint64_t ptr) {"
+      "    RtSlot *s = &st->slots[i]; memset(s, 0, sizeof(*s)); s->in_use = true; s->is_cuda = true; s->dtype = dt; s->numel = n;"
+      "    s->nbytes = n * rt_dtype_size(dt); s->dev_ptr = ptr; s->gen = 1; return rt_make_handle(i, 1);"
+      "}"
+      "static void res(int ok) { hh(ok); if (!ok) { for (char *c = ec; *c; ++c) hh(*c); } ec[0] = 0; }"
+      "static int cp(int op, int a0, int a1, int n, uint64_t *h) {"
+      "    return rt_dma_cp_xfer(st, op, 0, a0, a1, 0, 0, n, h, \"T\", ec, eb, 256);"
+      "}")
+    "\n"))
+
+;; Runs the real RS / AR and dKV worker threads of every rank over one shared mapping and hashes all of its bytes.
+(def- c-reducers () -> str
+  (string-join
+    (list
+      "static uint64_t rs(uint64_t *s) { *s ^= *s << 13; *s ^= *s >> 7; *s ^= *s << 17; return *s; }"
+      "static void fill(float *p, size_t n, uint64_t seed) { for (size_t i = 0; i < n; ++i) p[i] = (float)((int64_t)(rs(&seed) % 2001) - 1000) / 64.0f; }"
+      "static void workers(int W) {"
+      "    size_t bytes = rt_dma_total_bytes(W); uint8_t *m = calloc(1, bytes);"
+      "    fill((float *)(m + 8192), (bytes - 8192) / 4, 99 + W);"
+      "    for (size_t i = 8192 / 2; i < bytes / 2; ++i) if (i & 1) ((uint16_t *)m)[i] &= 0xbfff;"
+      "    RtDmaChan *c = calloc(W, sizeof(*c)); RtDmaCtl *ctl = (RtDmaCtl *)m;"
+      "    size_t kv = 8192, dkv = 1u << 20; uint8_t *cm = calloc(1, 2 * W * kv + 3 * W * dkv);"
+      "    fill((float *)(cm + 2 * W * kv), 2 * W * dkv / 4, 7 * W);"
+      "    for (int q = 0; q < W; ++q) { ctl->rs_up[q] = ctl->rs_dn[q] = 1ull << 40; for (int s = 0; s < 2; ++s) ctl->cp_dkv_up[s][q] = 1ull << 40; ctl->cp_dkv_get_dn[q] = 1ull << 40; }"
+      "    for (int q = 0; q < W; ++q) {"
+      "        c[q].W = W; c[q].rank = q; c[q].node = -1; c[q].map = m; c[q].cp_map = cm; c[q].cp_kv_stride = kv; c[q].cp_dkv_stride = dkv;"
+      "        for (int j = 0; j < 8; ++j) c[q].rs_slot_last[j] = UINT64_MAX;"
+      "        assert(rt_dma_ensure_rs_thread(&c[q]) && rt_dma_ensure_cp_thread(&c[q]));"
+      "    }"
+      "    RtDistGroup g = {0};"
+      "    int64_t sizes[4] = { 16, 4096 + 48, 1 << 20, (9 << 17) + 64 };"
+      "    for (int md = 0; md < 3; ++md) for (int bf = 0; bf < 2; ++bf) for (int z = 0; z < 4; ++z) for (int q = 0; q < W; ++q) {"
+      "        uint64_t g0; size_t ch = md ? 131072 : 1u << 20;"
+      "        assert(rt_dma_rs_enqueue(&g, &c[q], (sizes[z] + ch - 1) / ch, sizes[z], ch, md, bf, 20000, \"x\", &g0, ec, eb, 256)); hh(g0);"
+      "    }"
+      "    for (int k = 0; k < 6; ++k) for (int q = 0; q < W; ++q) {"
+      "        RtDmaCpJob j = { k + 1, 1 + k % (W - 1), 1000 + k * 7000, 5 * k, 20000 };"
+      "        assert(rt_dma_q_wait_slot(&c[q].cpq, &c[q].cp_fault, 32, &g, \"x\", ec, eb, 256));"
+      "        c[q].cp_q[c[q].cpq.tail % 32] = j; rt_dma_q_commit(&c[q].cpq); rt_dma_q_drain(&c[q].cpq);"
+      "    }"
+      "    for (int q = 0; q < W; ++q) rt_dma_q_drain(&c[q].rsq);"
+      "    for (int q = 0; q < W; ++q) { assert(!c[q].rs_fault && !c[q].cp_fault); rt_dma_q_stop(&c[q].rsq); rt_dma_q_stop(&c[q].cpq);"
+      "        for (int j = 0; j < 8; ++j) { hh(c[q].rs_slot_last[j]); hh(c[q].rs_slot_ar[j]); } }"
+      "    for (size_t i = 0; i < bytes / 8; ++i) hh(((uint64_t *)m)[i]);"
+      "    for (size_t i = 0; i < (2 * W * kv + 3 * W * dkv) / 8; ++i) hh(((uint64_t *)cm)[i]);"
+      "    free(m); free(c); free(cm);"
+      "}")
+    "\n"))
+
+;; Independent C model of the reducer programs: exact waits, stores and element ranges for every rank, mode and size.
+(def- c-programs () -> str
+  (string-join
+    (list
+      "/* The driver calls and counter waits of the C reducers these programs replaced, written out directly. */"
+      "typedef struct { int op, s; int64_t dev, host, n; } Ref; /* 0 = wait, 1 = store, 2 = reduce, 3 = accumulate, 4 = clear */"
+      "static void put_(Ref *o, int *n, int op, int s, int64_t dev, int64_t host, int64_t v) { o[(*n)++] = (Ref){op, s, dev, host, v}; }"
+      "static bool same(const DmaOp *g, int64_t c, const Ref *w, int n) {"
+      "    int k = 0;"
+      "    for (; c > 0; --c, ++g) {"
+      "        uint64_t m = g->op ? 1u : (uint64_t)g->host;"
+      "        for (int q = 0; m >> q; ++q) if (m >> q & 1) {"
+      "            Ref x = { g->op, g->s, g->dev + 8 * q, g->op ? g->host : 0, g->n };"
+      "            if (k >= n || memcmp(&x, &w[k++], sizeof(x))) return false;"
+      "        }"
+      "    }"
+      "    return !c && k == n;"
+      "}"
+      "static void reducer_programs(int W, int r) {"
+      "    static const int64_t sizes[] = { 16, 48, 4096 + 16, 131072, 1048576, 5 * 131072 + 64 };"
+      "    for (int mode = 0; mode < 3; ++mode) for (int bf = 0; bf < 2; ++bf) for (int z = 0; z < 6; ++z) {"
+      "        int64_t ch = mode ? 131072 : 1048576, B = sizes[z], nch = (B + ch - 1) / ch;"
+      "        uint64_t last[8], want_last[8]; uint8_t ar[8], want_ar[8];"
+      "        for (int j = 0; j < 8; ++j) { last[j] = want_last[j] = j & 1 ? UINT64_MAX : 100u + j; ar[j] = want_ar[j] = j >> 1 & 1; }"
+      "        RtDmaRsJob job = { 200 + z, nch, B, ch, mode, bf, 1 };"
+      "        for (int64_t k = 0; k <= nch; ++k) {"
+      "            DmaOp got[8]; Ref w[32]; int64_t src[9], g = 200 + z + k; int n = 0, sl = (int)((g - 1) & 7);"
+      "            int64_t c = dma_as_rs_work(DIST_IN(job), k, r | (W << 8), DIST_OUT(last), DIST_OUT(ar), DIST_U64(got), DIST_OUT(src));"
+      "            if (k == nch) { assert(!c); break; }"
+      "            int64_t len = B - k * ch < ch ? B - k * ch : ch, u = len >= 64 * W ? 64 : 16;"
+      "            int64_t lo = mode ? len / u * r / W * u : 0, hi = mode && r + 1 < W ? len / u * (r + 1) / W * u : len;"
+      "            int64_t up = 8192 + (int64_t)W * 16777216, out = up + (int64_t)W * W * 8388608 + (int64_t)(mode ? W : r) * 8388608 + sl * 1048576;"
+      "            for (int q = 0; q < W; ++q) put_(w, &n, 0, 0, 128 + 8 * q, 0, g);"
+      "            if (want_last[sl] != UINT64_MAX) for (int q = 0; q < W; ++q) if (mode || want_ar[sl] || q == r) put_(w, &n, 0, 0, 256 + 8 * q, 0, (int64_t)want_last[sl]);"
+      "            if (hi > lo) {"
+      "                put_(w, &n, 2, 0, 0, out + lo, (hi - lo) / (bf ? 2 : 4));"
+      "                for (int q = 0; q < W; ++q) assert(src[q] == up + ((int64_t)(mode ? q : r) * W + q) * 8388608 + sl * 1048576 + lo);"
+      "            }"
+      "            if (!mode) put_(w, &n, 1, 0, 384 + 8 * r, 0, g);"
+      "            put_(w, &n, 1, 0, 192 + 8 * r, 0, g);"
+      "            for (int q = 0; q < W; ++q) put_(w, &n, 0, 0, 192 + 8 * q, 0, g);"
+      "            if (mode) put_(w, &n, 1, 0, 384 + 8 * r, 0, g);"
+      "            put_(w, &n, 1, 0, 320 + 8 * r, 0, g + 8);"
+      "            want_last[sl] = g; want_ar[sl] = mode != 0;"
+      "            assert(same(got, c, w, n) && !memcmp(last, want_last, 64) && !memcmp(ar, want_ar, 8));"
+      "        }"
+      "    }"
+      "    int64_t kv = 8192, dkv = 65536, u = 1000, acc = 2 * W * kv + 2 * W * dkv + r * dkv;"
+      "    for (int steps = 1; steps < W; ++steps) for (int gen = 1; gen < 3; ++gen) for (int base = 0; base < 2; ++base) {"
+      "        RtDmaCpJob job = { gen, steps, u, base, 1 };"
+      "        bool have = false;"
+      "        for (int s = 1; s <= steps + 1; ++s) {"
+      "            DmaOp got[7]; Ref w[7]; int n = 0; int64_t want = base + s, sl = want & 1, in = 2 * W * kv + (2 * r + sl) * dkv;"
+      "            int64_t c = dma_as_cp_work(DIST_IN(job), s - 1, r | (W << 8), kv, dkv, DIST_U64(got));"
+      "            if (s > steps) { assert(!c); break; }"
+      "            if (s == 1 && gen > 1) put_(w, &n, 0, 0, 1024 + 8 * r, 0, gen - 1);"
+      "            put_(w, &n, 0, 0, 704 + (sl * 8 + r) * 8, 0, want);"
+      "            put_(w, &n, 3, s == 1, acc, in, 2 * u);"
+      "            if ((r + s) % W < r) { put_(w, &n, 3, !have, acc + 8 * u, in + 8 * u, 2 * u); have = true; }"
+      "            put_(w, &n, 1, 0, 832 + (sl * 8 + r) * 8, 0, want);"
+      "            if (s == steps && r && !have) put_(w, &n, 4, 0, acc + 8 * u, 0, 8 * u);"
+      "            if (s == steps) put_(w, &n, 1, 0, 960 + 8 * r, 0, gen);"
+      "            assert(same(got, c, w, n));"
+      "        }"
+      "    }"
+      "}")
+    "\n"))
+
+;; Short, null, misshapen and overflowing requests to every program leaf.
+(def- c-bounds () -> str
+  (string-join
+    (list
+      "static void bounds(void) {"
+      "    DmaOp ops[20], big[8]; uint64_t args[10][17], last[8] = {0}; uint8_t ar[8] = {0}; int64_t src[9], tens[4][3] = {{1, 16, 3}, {1, 16, 3}, {0}, {0}};"
+      "    assert(dma_as_tmo_ns(0) == 60000000000LL && dma_as_tmo_ns(-7) == 60000000000LL);"
+      "    assert(dma_as_tmo_ns(1234) == 1234000000LL && dma_as_tmo_ns(2592000000LL) == 2592000000000000LL);"
+      "    assert(dma_as_tmo_ns(2592000001LL) == 2592000000000000LL && dma_as_tmo_ns(3000000000LL) == 2592000000000000LL && dma_as_tmo_ns(INT64_MAX) == 2592000000000000LL);"
+      "    assert(dma_as_row_blocks(0) == 1 && dma_as_row_blocks(1) == 1 && dma_as_row_blocks(108) == 108 && dma_as_row_blocks(109) == 108);"
+      "    DmaRun ok = { .w = 2, .bytes = 4194304 + 16 }, q = ok;"
+      "#define OPS(k) dma_as_ops(DIST_IN(q), k, DIST_U64(ops), DIST_U64(args))"
+      "    q.kind = 1; assert(OPS(0) == 6 && OPS(1) == 6 && OPS(4) == 256 + 6 && OPS(5) == 0 && OPS(-1) == -1 && OPS(INT64_MAX) <= 0);"
+      "    assert(dma_as_ops(NULL, 120, 0, DIST_U64(ops), DIST_U64(args)) == -1 && dma_as_ops((uint8_t *)&q, 119, 0, DIST_U64(ops), DIST_U64(args)) == -1);"
+      "    assert(dma_as_ops(DIST_IN(q), 0, (uint64_t *)ops, 639, DIST_U64(args)) == -1 && dma_as_ops(DIST_IN(q), 0, DIST_U64(ops), (uint64_t *)args, 1359) == -1);"
+      "    assert(dma_as_ops(DIST_IN(q), 0, NULL, 640, DIST_U64(args)) == -1 && dma_as_ops(DIST_IN(q), 0, DIST_U64(ops), NULL, 1360) == -1);"
+      "#define BAD(f, v) do { q = ok; q.f = (v); assert(OPS(0) == -1); } while (0)"
+      "    for (int kind = 0; kind < 3; ++kind) { ok.kind = kind; BAD(w, 1); BAD(w, 9); BAD(rank, 2); BAD(rank, -1); BAD(bytes, -1); }"
+      "    for (int kind = 0; kind < 3; ++kind) { ok.kind = kind; BAD(bytes, INT64_MAX); BAD(chunk, 2097153); }"
+      "    ok.kind = 3; BAD(op, 0); ok.kind = 2; ok.w = 3; BAD(op, 0);"
+      "    DmaCpRun c = { 1, 0, 2, 4096, 4096, 0, 1, 2, 0, 0, { 1, 1, 1, 1 } };"
+      "    assert(dma_as_cp_ops(DIST_IN(c), DIST_IN(tens), DIST_U64(ops)) == 3 && dma_as_cp_ops(DIST_IN(c), (uint8_t *)tens, 47, DIST_U64(ops)) == -1);"
+      "    assert(dma_as_cp_ops((uint8_t *)&c, 111, DIST_IN(tens), DIST_U64(ops)) == -1 && dma_as_cp_ops(DIST_IN(c), DIST_IN(tens), (uint64_t *)ops, 383) == -1);"
+      "    assert(dma_as_cp_ops(NULL, 112, DIST_IN(tens), DIST_U64(ops)) == -1 && dma_as_cp_ops(DIST_IN(c), DIST_IN(tens), NULL, 384) == -1);"
+      "    { DmaCpRun dn = { 2, 0, 2, 4096, 4096, 0, 0, 0, 0, 0, { 1, 1, 1, 1 } }; assert(dma_as_cp_ops(DIST_IN(dn), NULL, 0, DIST_U64(ops)) == 1); }"
+      "    tens[1][1] = 4081; assert(dma_as_cp_ops(DIST_IN(c), DIST_IN(tens), DIST_U64(ops)) == -17); tens[0][2] = 2; assert(dma_as_cp_ops(DIST_IN(c), DIST_IN(tens), DIST_U64(ops)) == -16);"
+      "    assert(dma_as_cp_ops(DIST_IN(c), NULL, 48, DIST_U64(ops)) == -1); c.gen[0] = INT64_MAX; assert(dma_as_cp_ops(DIST_IN(c), DIST_IN(tens), DIST_U64(ops)) == -1);"
+      "    RtDmaRsJob j = { 1, 1, 64, 1048576, 0, false, 1 }; RtDmaCpJob cj = { 1, 1, 256, 0, 1 };"
+      "#define RS(k, rw) dma_as_rs_work(DIST_IN(j), k, rw, DIST_OUT(last), DIST_OUT(ar), DIST_U64(big), DIST_OUT(src))"
+      "#define CP(k, rw) dma_as_cp_work(DIST_IN(cj), k, rw, 4096, 4096, DIST_U64(ops))"
+      "    assert(dma_as_rs_work(NULL, 48, 0, 512, DIST_OUT(last), DIST_OUT(ar), DIST_U64(big), DIST_OUT(src)) == -1);"
+      "    assert(dma_as_rs_work(DIST_IN(j), 0, 512, NULL, 64, DIST_OUT(ar), DIST_U64(big), DIST_OUT(src)) == -1);"
+      "    assert(dma_as_rs_work(DIST_IN(j), 0, 512, DIST_OUT(last), NULL, 8, DIST_U64(big), DIST_OUT(src)) == -1);"
+      "    assert(dma_as_rs_work(DIST_IN(j), 0, 512, DIST_OUT(last), DIST_OUT(ar), NULL, 256, DIST_OUT(src)) == -1);"
+      "    assert(dma_as_rs_work(DIST_IN(j), 0, 512, DIST_OUT(last), DIST_OUT(ar), DIST_U64(big), NULL, 72) == -1);"
+      "    assert(dma_as_cp_work(NULL, 40, 0, 512, 4096, 4096, DIST_U64(ops)) == -1 && dma_as_cp_work(DIST_IN(cj), 0, 512, 4096, 4096, NULL, 224) == -1);"
+      "    assert(RS(0, 512) > 0 && RS(1, 512) == 0 && RS(-1, 512) == -1 && RS(0, 256) == -1 && RS(0, 514) == -1 && RS(0, 9 << 8) == -1 && RS(0, 65536 + 512) == -1);"
+      "    j.n_chunks = 2; assert(RS(1, 512) == -1); j.ar_mode = 3; assert(RS(0, 512) == -1); j.ar_mode = 0; j.chunk_bytes = 1048577; assert(RS(0, 512) == -1); j.chunk_bytes = 1048576; j.g0 = 0; assert(RS(0, 512) == -1);"
+      "    assert(CP(0, 512) > 0 && CP(1, 512) == 0 && CP(0, 256) == -1 && CP(0, 514) == -1); cj.unit_elems = 257; assert(CP(0, 512) == -1); cj.unit_elems = 1; cj.n_steps = 2; assert(CP(0, 512) == -1); cj.n_steps = 1; cj.gen = 0; assert(CP(0, 512) == -1);"
+      "}")
+    "\n"))
+
+;; Targeted CPU mock-driver checks for P2P SHM/IPC, A2Av error classes, CP events/epochs, cap setup names, and worker faults.
+(def- c-extra () -> str
+  (string-join
+    (list
+      "/* Exported for dlopen(NULL) lookup inside rt_dma_cap_probe / rt_dma_cap_setup. */"
+      "CUresult cuDeviceGetUuid(RtDmaCuUuid *u, CUdevice d) {"
+      "    memset(u->bytes, 0, 16); u->bytes[0] = 0x5Au; u->bytes[1] = (uint8_t)d; return CUDA_SUCCESS;"
+      "}"
+      "static int g_x_p2p_attr = 0;"
+      "CUresult cuDeviceGetP2PAttribute(int *v, int a, CUdevice d0, CUdevice d1) {"
+      "    (void)a; (void)d0; (void)d1; *v = g_x_p2p_attr; return CUDA_SUCCESS;"
+      "}"
+      "typedef struct { int k; CUstream s; uintptr_t ev; uint64_t a, b; } EvRec;"
+      "static EvRec g_ev[32]; static int g_nev;"
+      "static void ev_push(int k, CUstream s, uintptr_t ev, uint64_t a, uint64_t b) {"
+      "    if (g_nev < 32) g_ev[g_nev++] = (EvRec){ k, s, ev, a, b };"
+      "}"
+      "static CUresult ev_w(CUstream s, CUdeviceptr d, uint64_t v, unsigned f) { (void)f; ev_push(0, s, 0, d, v); return 0; }"
+      "static CUresult ev_s(CUstream s, CUdeviceptr d, uint64_t v, unsigned f) { (void)f; ev_push(1, s, 0, d, v); return 0; }"
+      "static CUresult ev_d2h(void *h, CUdeviceptr d, size_t n, CUstream s) { (void)n; ev_push(2, s, 0, d, (uintptr_t)h); return 0; }"
+      "static CUresult ev_h2d(CUdeviceptr d, const void *h, size_t n, CUstream s) { (void)n; ev_push(3, s, 0, d, (uintptr_t)h); return 0; }"
+      "static CUresult ev_ew(CUstream s, CUevent e, unsigned f) { (void)f; ev_push(7, s, (uintptr_t)e, 0, 0); return 0; }"
+      "static CUresult ev_er(CUevent e, CUstream s) { ev_push(6, s, (uintptr_t)e, 0, 0); return 0; }"
+      "static void check_a2av_and_cp_events(void) {"
+      "    RtState *ls = calloc(1, sizeof(*ls)); const void *sv_own = g_rt_reg_owner; g_rt_reg_owner = ls;"
+      "    ls->is_cuda = true; ls->cu.loaded = true; ls->cu.stream = (CUstream)0x91;"
+      "    ls->cu.cuMemcpyDtoHAsync_v2 = ev_d2h; ls->cu.cuMemcpyHtoDAsync_v2 = ev_h2d; ls->cu.cuEventRecord = ev_er;"
+      "    RtCudaStreamsState *lss = calloc(1, sizeof(*lss)); ls->streams_state = lss; ls->has_user_streams = true;"
+      "    lss->cuStreamWaitEvent = ev_ew; lss->events[1] = (CUevent)0xE1; lss->event_used[1] = true; lss->event_recorded[1] = true;"
+      "    lss->events[2] = (CUevent)0xE2; lss->event_used[2] = true;"
+      "    RtDistGroup *pg = &g_dist_groups[1]; memset(pg, 0, sizeof(*pg));"
+      "    pg->active = true; pg->is_nccl = true; pg->pg_id = 1; pg->rank = 1; pg->world_size = 2; pg->owner = ls; pg->nccl_comm = (ncclComm_t)1; pg->send_fd = pg->recv_fd = -1;"
+      "    ls->slots[1] = (RtSlot){ .in_use = true, .is_cuda = true, .dtype = DT_F32, .numel = 8, .nbytes = 32, .dev_ptr = 0x1000, .gen = 1 };"
+      "    uint64_t h1 = rt_make_handle(1, 1), oh = 0; int64_t sp[2] = { 4, 4 }, bad_sp[2] = { 1, 1 }; char lec[64] = {0}, leb[256] = {0};"
+      "    /* Neon M3 C5 / Opus XM-2: missing NCCL P2P symbols -> ERR_DIST_NCCL, shape error -> ERR_INVALID_ARG. */"
+      "    ncclResult_t (*sv_send)(const void *, size_t, ncclDataType_t, int, ncclComm_t, CUstream) = g_nccl.ncclSend;"
+      "    g_nccl.loaded = true; g_nccl.ncclSend = NULL;"
+      "    assert(!rt_dist_all_to_all_v(ls, 1, 1, h1, 2, sp, sp, &oh, lec, leb, sizeof(leb)) && !strcmp(lec, \"ERR_DIST_NCCL\"));"
+      "    assert(!rt_dist_all_to_all_v(ls, 1, 1, h1, 2, bad_sp, sp, &oh, lec, leb, sizeof(leb)) && !strcmp(lec, \"ERR_INVALID_ARG\"));"
+      "    assert(!rt_dist_all_to_all_v_quant(ls, 1, 2, h1, 1, 4, 2, sp, sp, &oh, NULL, lec, leb, sizeof(leb)) && !strcmp(lec, \"ERR_INVALID_ARG\"));"
+      "    g_nccl.ncclSend = sv_send;"
+      "    /* Opus XM-2 #1-#4 + Sol M4: CP wait/done events on exact streams, KV_GET src/slot order, non-stamping lookup on rejection. */"
+      "    uint8_t *cm = calloc(1, 2 * 2 * 4096 + 3 * 2 * 4096);"
+      "    RtDmaChan *c = &g_dma[1]; memset(c, 0, sizeof(*c));"
+      "    c->state = c->cp_state = RT_DMA_READY; c->gen = g_dist_close_gen[1]; c->st = ls; c->W = 2; c->rank = 1;"
+      "    c->dev = 0x70000000; c->cp_map = cm; c->cp_kv_stride = 4096; c->cp_dkv_stride = 4096;"
+      "    c->s_cp_up = (CUstream)0x51; c->s_cp_dn = (CUstream)0x52; c->cp_kv_gen[0] = 0; c->cp_kv_gen[1] = 3; c->cp_dkv_seq = 1; c->cp_dkv_job_gen = 1;"
+      "    CUresult (*sv_w)(CUstream, CUdeviceptr, uint64_t, unsigned) = g_hrg.wait64;"
+      "    CUresult (*sv_s)(CUstream, CUdeviceptr, uint64_t, unsigned) = g_hrg.write64; g_hrg.wait64 = ev_w; g_hrg.write64 = ev_s;"
+      "    for (int i = 0; i < 3; ++i)"
+      "        ls->slots[10 + i] = (RtSlot){ .in_use = true, .is_cuda = true, .dtype = DT_F32, .numel = 64, .nbytes = 256, .dev_ptr = 0x8000 + 0x1000 * i, .gen = 1, .last_use_epoch = 7 };"
+      "    ls->slots[13] = (RtSlot){ .in_use = true, .is_cuda = true, .dtype = DT_F32, .numel = 2048, .nbytes = 8192, .dev_ptr = 0xB000, .gen = 1, .last_use_epoch = 7 };"
+      "    uint64_t hs2[2] = { rt_make_handle(10, 1), rt_make_handle(11, 1) };"
+      "    /* Check wait_eid=1 and done_eid=2 on all 5 CP ops. */"
+      "    int ops_arg[5][3] = { {0, 0, 0}, {1, 1, 0}, {2, 1, 0}, {3, 0, 1}, {4, 0, 0} };"
+      "    CUstream want_s[5] = { c->s_cp_up, c->s_cp_dn, c->s_cp_dn, c->s_cp_up, c->s_cp_dn };"
+      "    for (int k = 0; k < 5; ++k) {"
+      "        g_nev = 0; c->cp_kv_gen[0] = (k == 0) ? 0 : 1; c->cp_kv_gen[1] = 3; c->cp_dkv_seq = 1; c->cp_dkv_job_gen = 1;"
+      "        assert(rt_dma_cp_xfer(ls, ops_arg[k][0], 1, ops_arg[k][1], ops_arg[k][2], 1, 2, k == 2 ? 0 : 2, hs2, \"CP\", lec, leb, sizeof(leb)));"
+      "        if (k == 2) { assert(g_nev == 1 && g_ev[0].k == 1 && g_ev[0].s == want_s[k]); }"
+      "        else {"
+      "            assert(g_nev >= 4 && g_ev[0].k == 7 && g_ev[0].s == want_s[k] && g_ev[0].ev == (uintptr_t)0xE1);"
+      "            assert(g_ev[g_nev - 1].k == 6 && g_ev[g_nev - 1].s == want_s[k] && g_ev[g_nev - 1].ev == (uintptr_t)0xE2);"
+      "        }"
+      "    }"
+      "    /* Dispatch SHM_CP_KV_GET pg=1 src=0 slot=1: invalid src and invalid event must NOT stamp last_use_epoch. */"
+      "    ls->comp_epoch = 42; c->cp_kv_gen[0] = 0; c->cp_kv_gen[1] = 3;"
+      "    char sh0[32], sh1[32], sh2[32], shbig[32], pay[64];"
+      "    snprintf(sh0, sizeof(sh0), \"%\" PRIu64, rt_make_handle(10, 1)); snprintf(sh1, sizeof(sh1), \"%\" PRIu64, rt_make_handle(11, 1));"
+      "    snprintf(sh2, sizeof(sh2), \"%\" PRIu64, rt_make_handle(12, 1)); snprintf(shbig, sizeof(shbig), \"%\" PRIu64, rt_make_handle(13, 1));"
+      "    ls->slots[10].last_use_epoch = ls->slots[11].last_use_epoch = ls->slots[12].last_use_epoch = 7;"
+      "    char *t_bad_src[11] = { \"0\", \"SHM_CP_KV_GET\", \"\", \"1\", \"5\", \"1\", \"1\", \"2\", \"2\", sh0, sh1 };"
+      "    assert(rt_dma_try_dispatch(ls, \"SHM_CP_KV_GET\", t_bad_src, 11, pay, sizeof(pay), lec, leb, sizeof(leb)) == -1 && !strcmp(lec, \"ERR_INVALID_ARG\"));"
+      "    assert(ls->slots[10].last_use_epoch == 7 && ls->slots[11].last_use_epoch == 7);"
+      "    char *t_bad_ev[11] = { \"0\", \"SHM_CP_KV_GET\", \"\", \"1\", \"0\", \"1\", \"99\", \"2\", \"2\", sh0, sh1 };"
+      "    assert(rt_dma_try_dispatch(ls, \"SHM_CP_KV_GET\", t_bad_ev, 11, pay, sizeof(pay), lec, leb, sizeof(leb)) == -1);"
+      "    assert(ls->slots[10].last_use_epoch == 7 && ls->slots[11].last_use_epoch == 7);"
+      "    char *t_bad_ten[12] = { \"0\", \"SHM_CP_KV_GET\", \"\", \"1\", \"0\", \"1\", \"1\", \"2\", \"3\", sh0, shbig, sh2 };"
+      "    assert(rt_dma_try_dispatch(ls, \"SHM_CP_KV_GET\", t_bad_ten, 12, pay, sizeof(pay), lec, leb, sizeof(leb)) == -1 && !strcmp(lec, \"ERR_INVALID_ARG\"));"
+      "    assert(ls->slots[10].last_use_epoch == 42 && ls->slots[12].last_use_epoch == 7);"
+      "    ls->slots[10].last_use_epoch = ls->slots[11].last_use_epoch = 7; g_nev = 0;"
+      "    char *t_ok[11] = { \"0\", \"SHM_CP_KV_GET\", \"\", \"1\", \"0\", \"1\", \"1\", \"2\", \"2\", sh0, sh1 };"
+      "    assert(rt_dma_try_dispatch(ls, \"SHM_CP_KV_GET\", t_ok, 11, pay, sizeof(pay), lec, leb, sizeof(leb)) == 1);"
+      "    assert(ls->slots[10].last_use_epoch == 42 && ls->slots[11].last_use_epoch == 42);"
+      "    /* Verify wait64 targeted cp_kv_up[slot=1][src=0] and H2D read from kv_off(src=0, slot=1). */"
+      "    assert(g_nev == 5 && g_ev[0].k == 7 && g_ev[1].k == 0 && g_ev[1].a == c->dev + 448 + 8 * 8 && g_ev[1].b == 3);"
+      "    assert(g_ev[2].k == 3 && g_ev[2].b == (uintptr_t)(cm + (size_t)dma_as_offset(6, 4096, 0, 1, 0)));"
+      "    g_hrg.wait64 = sv_w; g_hrg.write64 = sv_s; g_rt_reg_owner = sv_own;"
+      "    memset(c, 0, sizeof(*c)); memset(pg, 0, sizeof(*pg)); free(cm); free(lss); free(ls);"
+      "}"
+      "/* Scriptable mock CUDA/NCCL driver for P2P SHM, P2P IPC, and DMA cap setup. */"
+      "static int g_x_reg_n, g_x_unreg_n, g_x_unreg_fail, g_x_ag_n, g_x_ag_mode, g_x_peer_map_vote, g_x_voted_map;"
+      "static int g_x_ipc_fail_peer = -1, g_x_ipc_close_n, g_x_vote_seen[4];"
+      "static CUdeviceptr g_x_ipc_closed[8], g_x_last_self, g_x_freed_self;"
+      "static void *g_x_last_unreg; static char g_x_cap_name[64], g_x_peer_name[64];"
+      "static CUresult x_alloc(CUdeviceptr *p, size_t n) { void *q = calloc(1, n ? n : 16); *p = (CUdeviceptr)(uintptr_t)q; return q ? 0 : 2; }"
+      "static CUresult x_free(CUdeviceptr p) { if (p) { if (p == g_x_last_self) g_x_freed_self = p; free((void *)(uintptr_t)p); } return 0; }"
+      "static CUresult x_halloc(void **p, size_t n, unsigned f) { (void)f; *p = calloc(1, n ? n : 16); return *p ? 0 : 2; }"
+      "static CUresult x_hfree(void *p) { free(p); return 0; }"
+      "static CUresult x_htod_a(CUdeviceptr d, const void *h, size_t n, CUstream s) { (void)s; memcpy((void *)(uintptr_t)d, h, n); return 0; }"
+      "static CUresult x_dtoh(void *h, CUdeviceptr d, size_t n) { memcpy(h, (const void *)(uintptr_t)d, n); return 0; }"
+      "static CUresult x_dtoh_a(void *h, CUdeviceptr d, size_t n, CUstream s) { (void)s; memcpy(h, (const void *)(uintptr_t)d, n); return 0; }"
+      "static CUresult x_memset32(CUdeviceptr d, unsigned v, size_t n, CUstream s) { (void)s; uint32_t *q = (uint32_t *)(uintptr_t)d; for (size_t i = 0; i < n; ++i) q[i] = v; return 0; }"
+      "static CUresult x_ok0(void) { return 0; }"
+      "static CUresult x_sq(CUstream s) { (void)s; return 0; }"
+      "static CUresult x_eq(CUevent e) { (void)e; return 0; }"
+      "static CUresult x_ev_cr(CUevent *e, unsigned f) { (void)f; *e = (CUevent)0x41; return 0; }"
+      "static CUresult x_ev_ds(CUevent e) { (void)e; return 0; }"
+      "static CUresult x_st_cr(CUstream *s, unsigned f) { (void)f; *s = (CUstream)0x42; return 0; }"
+      "static CUresult x_st_ds(CUstream s) { (void)s; return 0; }"
+      "static CUresult x_dev_cnt(int *n) { *n = 2; return 0; }"
+      "static CUresult x_dev_get(CUdevice *d, int o) { *d = (CUdevice)o; return 0; }"
+      "static CUresult x_dev_attr(int *v, int a, CUdevice d) { (void)d; *v = (a == 75) ? 8 : (a == 33 ? 1 : (a == 34 ? 2 : 0)); return 0; }"
+      "static CUresult x_can_p2p(int *can, CUdevice a, CUdevice b) { (void)a; (void)b; *can = 1; return 0; }"
+      "static CUresult x_hreg(void *p, size_t n, unsigned f) { (void)p; (void)n; (void)f; ++g_x_reg_n; return 0; }"
+      "static CUresult x_hdev(CUdeviceptr *d, void *p, unsigned f) { (void)f; *d = (CUdeviceptr)(uintptr_t)p; return 0; }"
+      "static CUresult x_hunreg(void *p) { g_x_last_unreg = p; if (g_x_unreg_fail) return (CUresult)700; ++g_x_unreg_n; return 0; }"
+      "static CUresult x_ipc_get(RtCUipcMemHandle *h, CUdeviceptr p) { memset(h, 0, sizeof(*h)); memcpy(h->reserved, &p, sizeof(p)); g_x_last_self = p; return 0; }"
+      "static CUresult x_ipc_open(CUdeviceptr *o, RtCUipcMemHandle h, unsigned f) {"
+      "    (void)f; int peer = (int)(unsigned char)h.reserved[8];"
+      "    if (peer == g_x_ipc_fail_peer) { *o = 0; return (CUresult)700; }"
+      "    *o = (CUdeviceptr)(0x55550000ULL + (uint64_t)peer); return 0;"
+      "}"
+      "static CUresult x_ipc_close(CUdeviceptr p) { if (g_x_ipc_close_n < 8) g_x_ipc_closed[g_x_ipc_close_n++] = p; return 0; }"
+      "static const char *const WANT_CAP_FN[11] = {"
+      "    \"alien_dma_wait_slot_free\", \"alien_dma_signal_up\", \"alien_dma_wait_all_up\", \"alien_dma_signal_dn\","
+      "    \"alien_dma_red_bf16_v8\", \"alien_dma_red_f32_v4\", \"alien_dma_copy_v4\", \"alien_dma_zc_ag_v4\","
+      "    \"alien_dma_zc_red_bf16_v8\", \"alien_dma_zc_red_f32_v4\", \"alien_dma_zc_ar_rmsnorm_bf16\""
+      "};"
+      "static CUresult x_mod_load(CUmodule *m, const void *i, unsigned n, CUjit_option *o, void **v) { (void)i; (void)n; (void)o; (void)v; *m = (CUmodule)0x61; return 0; }"
+      "static CUresult x_mod_unload(CUmodule m) { (void)m; return 0; }"
+      "static CUresult x_mod_fn(CUfunction *out, CUmodule m, const char *nm) {"
+      "    (void)m; for (int i = 0; i < 11; ++i) if (!strcmp(nm, WANT_CAP_FN[i])) { *out = (CUfunction)(uintptr_t)(i + 1); return 0; }"
+      "    *out = (CUfunction)0x99; return 0;"
+      "}"
+      "static ncclResult_t x_nccl_ag(const void *sb, void *rb, size_t cnt, ncclDataType_t dt, ncclComm_t cm, CUstream s) {"
+      "    (void)cm; (void)s; int step = g_x_ag_n++; uint8_t *r = (uint8_t *)rb;"
+      "    if (g_x_ag_mode == 1) { /* P2P SHM rank 0 (W=2): capture name, peer votes g_x_peer_map_vote. */"
+      "        if (dt == ncclUint8 && cnt == 68) { memcpy(r, sb, 68); memcpy(r + 68, sb, 68); memcpy(g_x_cap_name, (const uint8_t *)sb + 4, 64); }"
+      "        else { int32_t v = *(const int32_t *)sb; ((int32_t *)r)[0] = v; ((int32_t *)r)[1] = g_x_peer_map_vote; }"
+      "    } else if (g_x_ag_mode == 2) { /* P2P SHM rank 1 (W=2): inject g_x_peer_name from rank 0. */"
+      "        if (dt == ncclUint8 && cnt == 68) { int32_t one = 1; memcpy(r, &one, 4); memcpy(r + 4, g_x_peer_name, 64); memcpy(r + 68, sb, 68); }"
+      "        else { int32_t v = *(const int32_t *)sb; g_x_voted_map = v; ((int32_t *)r)[0] = g_x_peer_map_vote; ((int32_t *)r)[1] = v; }"
+      "    } else if (g_x_ag_mode == 3 || g_x_ag_mode == 4) { /* P2P IPC W=3: mode 3 rank 1, mode 4 rank 0. */"
+      "        int me = (g_x_ag_mode == 3) ? 1 : 0;"
+      "        if (step == 0) { for (int p = 0; p < 3; ++p) { int64_t *d = (int64_t *)r + p * 4; memcpy(d, sb, 32); d[2] = p; } }"
+      "        else if (step == 1) { for (int p = 0; p < 3; ++p) memcpy((int32_t *)r + p * 3, sb, 12); }"
+      "        else if (step == 2) { for (int p = 0; p < 3; ++p) { uint8_t *d = r + p * cnt; memcpy(d, sb, cnt); if (p != me) { memset(d + 8, 0, 64); d[16] = (uint8_t)p; } } }"
+      "        else { int32_t v = *(const int32_t *)sb; for (int p = 0; p < 3; ++p) ((int32_t *)r)[p] = (p == me) ? v : ((g_x_ag_mode == 4 && p == 2) ? 0 : 1); }"
+      "    } else if (g_x_ag_mode == 5) { /* rt_dma_cap_setup W=2 rank 0. */"
+      "        assert(cnt == RT_DMA_REC_BYTES); const RtDmaCapRec *src = (const RtDmaCapRec *)sb;"
+      "        assert(src->magic == RT_DMA_CAP_MAGIC && src->ok == 1u && src->phase == (uint32_t)(step + 1));"
+      "        if (step < 4) g_x_vote_seen[step] = (int)src->phase;"
+      "        memcpy(r, sb, RT_DMA_REC_BYTES); memcpy(r + RT_DMA_REC_BYTES, sb, RT_DMA_REC_BYTES);"
+      "        RtDmaCapRec *p1 = (RtDmaCapRec *)(r + RT_DMA_REC_BYTES); p1->rank = 1; p1->gpu_uuid_lo ^= 0x100ull; p1->pci_bdf ^= 1ull;"
+      "    }"
+      "    return ncclSuccess;"
+      "}"
+      "static void check_p2p_and_cap_setup(void) {"
+      "    RtState *ls = calloc(1, sizeof(*ls)); const void *sv_own = g_rt_reg_owner; g_rt_reg_owner = ls;"
+      "    ls->is_cuda = true; ls->cu.loaded = true; ls->cu.stream = (CUstream)0x92;"
+      "    ls->cu.dl_handle = dlopen(NULL, RTLD_NOW); assert(ls->cu.dl_handle != NULL);"
+      "    ls->cu.cuMemAlloc_v2 = x_alloc; ls->cu.cuMemFree_v2 = x_free; ls->cu.cuMemcpyHtoDAsync_v2 = x_htod_a;"
+      "    ls->cu.cuMemcpyDtoH_v2 = x_dtoh; ls->cu.cuMemcpyDtoHAsync_v2 = x_dtoh_a; ls->cu.cuMemcpyDtoDAsync_v2 = m_d2d;"
+      "    ls->cu.cuMemsetD32Async = x_memset32; ls->cu.cuStreamSynchronize = x_sq;"
+      "    ls->cu.cuStreamCreate = x_st_cr; ls->cu.cuStreamDestroy_v2 = x_st_ds; ls->cu.cuEventCreate = x_ev_cr;"
+      "    ls->cu.cuEventDestroy_v2 = x_ev_ds; ls->cu.cuEventRecord = ev_er; ls->cu.cuEventSynchronize = x_eq; ls->cu.cuStreamWaitEvent = ev_ew;"
+      "    ls->cu.cuDeviceGetCount = x_dev_cnt; ls->cu.cuDeviceGet = x_dev_get; ls->cu.cuDeviceGetAttribute = x_dev_attr;"
+      "    ls->cu.cuModuleLoadDataEx = x_mod_load; ls->cu.cuModuleGetFunction = x_mod_fn; ls->cu.cuModuleUnload = x_mod_unload; ls->cu.cuLaunchKernel = m_k;"
+      "    RtNcclP2pApi sv_p2p = g_nccl_p2p; RtOsState sv_osg = g_osg; ncclResult_t (*sv_ag)(const void *, void *, size_t, ncclDataType_t, ncclComm_t, CUstream) = g_nccl.ncclAllGather;"
+      "    memset(&g_nccl_p2p, 0, sizeof(g_nccl_p2p)); g_nccl_p2p.tried = true; g_nccl_p2p.cu_tried = true; g_nccl_p2p.cu_dl_handle = ls->cu.dl_handle;"
+      "    g_nccl_p2p.cuStreamQuery = x_sq; g_nccl_p2p.cuEventQuery = x_eq; g_nccl_p2p.cuDeviceCanAccessPeer = x_can_p2p;"
+      "    g_nccl_p2p.cuDeviceGetP2PAttribute = cuDeviceGetP2PAttribute; g_nccl_p2p.cuIpcGetMemHandle = x_ipc_get;"
+      "    g_nccl_p2p.cuIpcOpenMemHandle = x_ipc_open; g_nccl_p2p.cuIpcCloseMemHandle = x_ipc_close;"
+      "    g_nccl_p2p.cuMemHostRegister = x_hreg; g_nccl_p2p.cuMemHostGetDevicePointer = x_hdev; g_nccl_p2p.cuMemHostUnregister = x_hunreg;"
+      "    g_nccl_p2p.cuMemHostAlloc = x_halloc; g_nccl_p2p.cuMemFreeHost = x_hfree;"
+      "    g_osg.tried = true; g_osg.cuMemHostRegister = x_hreg; g_osg.cuMemHostGetDevicePointer = x_hdev; g_osg.cuMemHostUnregister = x_hunreg;"
+      "    g_nccl.loaded = true; g_nccl.ncclAllGather = x_nccl_ag;"
+      "    RtDistGroup *pg = &g_dist_groups[1]; RtP2pArGeom gm = { .req_max_bytes = 4096, .sender_stride = 4096, .cta_stride = 512, .total_bytes = 4096, .shm_bytes = 4096 };"
+      "    char lec[64] = {0}, leb[256] = {0}, pay[256] = {0}; bool en = false;"
+      "    /* 1. Opus XM-1: 50 rank-0 SHM creates produce 50 distinct 64-bit random nonces and unlink cleanly. */"
+      "    uint64_t nonces[50];"
+      "    for (int i = 0; i < 50; ++i) {"
+      "        memset(pg, 0, sizeof(*pg)); pg->active = true; pg->is_nccl = true; pg->pg_id = 1; pg->rank = 0; pg->world_size = 2; pg->owner = ls; pg->nccl_comm = (ncclComm_t)1; pg->send_fd = pg->recv_fd = -1;"
+      "        g_x_ag_n = 0; g_x_ag_mode = 1; g_x_peer_map_vote = 0; g_x_unreg_fail = 0;"
+      "        assert(rt_p2p_ar_try_init_shm(ls, pg, &gm, &en, lec, leb, sizeof(leb)) && !en && g_x_ag_n == 2);"
+      "        assert(!strncmp(g_x_cap_name, \"/dev/shm/aln_p2p_\", 17));"
+      "        int dp = 0, dpg = 0; uint64_t rnd = 0; uint32_t ctr = 0;"
+      "        assert(sscanf(g_x_cap_name + 17, \"%d-%d-%\" SCNu64 \"-%\" SCNu32, &dp, &dpg, &rnd, &ctr) == 4);"
+      "        nonces[i] = rnd; for (int j = 0; j < i; ++j) assert(nonces[j] != rnd);"
+      "        int chk_fd = shm_open(g_x_cap_name + 8, O_RDONLY, 0); assert(chk_fd < 0);"
+      "    }"
+      "    /* 2. Sol M1 + Neon M3 C6: accept BOTH /dev/shm/aln_p2p_ and /alien-p2p-, and reject bad prefixes WITHOUT skipping the i32 vote. */"
+      "    const char *good_pfxs[2] = { \"/aln_p2p_\", \"/alien-p2p-\" };"
+      "    for (int k = 0; k < 2; ++k) {"
+      "        char sn[64] = {0}; bool lk = false; uint64_t rn = 0x123456789abcdef0ULL + (uint64_t)k;"
+      "        assert(rt_dist_shm_rank0_create(good_pfxs[k], 1, rn, 4096, 0, sn, &lk, NULL) && lk);"
+      "        memset(g_x_peer_name, 0, 64);"
+      "        if (k == 0) { memcpy(g_x_peer_name, \"/dev/shm\", 8); memcpy(g_x_peer_name + 8, sn, strlen(sn) + 1); }"
+      "        else memcpy(g_x_peer_name, sn, strlen(sn) + 1);"
+      "        memset(pg, 0, sizeof(*pg)); pg->active = true; pg->is_nccl = true; pg->pg_id = 1; pg->rank = 1; pg->world_size = 2; pg->owner = ls; pg->nccl_comm = (ncclComm_t)1; pg->send_fd = pg->recv_fd = -1;"
+      "        g_x_ag_n = 0; g_x_ag_mode = 2; g_x_peer_map_vote = 1; g_x_reg_n = g_x_unreg_n = 0; g_x_voted_map = -1;"
+      "        bool rok = rt_p2p_ar_try_init_shm(ls, pg, &gm, &en, lec, leb, sizeof(leb));"
+      "        (void)shm_unlink(sn);"
+      "        assert(rok && en && g_x_ag_n == 2 && g_x_voted_map == 1 && g_x_reg_n == 1);"
+      "        assert(pg->p2p_ar_ready && pg->p2p_is_shm && pg->p2p_shm_host != NULL);"
+      "        rt_p2p_ar_teardown(ls, pg); assert(g_x_unreg_n == 1 && pg->p2p_shm_host == NULL);"
+      "    }"
+      "    { char bad_real[64] = {0}; bool lk = false;"
+      "      assert(rt_dist_shm_rank0_create(\"/alien-dma-\", 1, 777, 4096, 0, bad_real, &lk, NULL) && lk);"
+      "      const char *bads[4] = { \"/etc/passwd\", \"/dev/shm/aln_p2p_../evil\", bad_real, \"/dev/shm/aln_p2p_\" };"
+      "      bool bad_ok = true;"
+      "      for (int k = 0; k < 5; ++k) {"
+      "          if (k < 4) { memset(g_x_peer_name, 0, 64); memcpy(g_x_peer_name, bads[k], strlen(bads[k])); }"
+      "          else { memset(g_x_peer_name, 'a', 64); memcpy(g_x_peer_name, \"/alien-p2p-\", 11); }"
+      "          memset(pg, 0, sizeof(*pg)); pg->active = true; pg->is_nccl = true; pg->pg_id = 1; pg->rank = 1; pg->world_size = 2; pg->owner = ls; pg->nccl_comm = (ncclComm_t)1; pg->send_fd = pg->recv_fd = -1;"
+      "          g_x_ag_n = 0; g_x_ag_mode = 2; g_x_peer_map_vote = 1; g_x_reg_n = 0; g_x_voted_map = -1;"
+      "          bool rok = rt_p2p_ar_try_init_shm(ls, pg, &gm, &en, lec, leb, sizeof(leb));"
+      "          if (!rok || en || g_x_reg_n != 0 || g_x_ag_n != 2 || g_x_voted_map != 0) bad_ok = false;"
+      "      }"
+      "      (void)shm_unlink(bad_real); assert(bad_ok); }"
+      "    /* 3. Sol M3: failed cuMemHostUnregister retains teardown ownership, poisons session, and blocks 4 retries with 0 extra leaks. */"
+      "    memset(pg, 0, sizeof(*pg)); pg->active = true; pg->is_nccl = true; pg->pg_id = 1; pg->rank = 0; pg->world_size = 2; pg->owner = ls; pg->nccl_comm = (ncclComm_t)1; pg->send_fd = pg->recv_fd = -1;"
+      "    g_x_ag_n = 0; g_x_ag_mode = 1; g_x_peer_map_vote = 0; g_x_reg_n = g_x_unreg_n = 0; g_x_unreg_fail = 1;"
+      "    assert(!rt_p2p_ar_try_init_shm(ls, pg, &gm, &en, lec, leb, sizeof(leb)) && !en && !strcmp(lec, \"ERR_SESSION_POISONED\"));"
+      "    assert(ls->poisoned && pg->aborted && !pg->p2p_ar_ready && pg->p2p_is_shm && pg->p2p_shm_host != NULL && pg->p2p_shm_bytes == 4096 && g_x_reg_n == 1);"
+      "    void *stuck = pg->p2p_shm_host;"
+      "    for (int rt = 0; rt < 4; ++rt) {"
+      "        if (rt == 3) ls->poisoned = false; /* Even if cleared, pg->p2p_shm_host blocks retry overwrite. */"
+      "        assert(!rt_p2p_ar_try_init_shm(ls, pg, &gm, &en, lec, leb, sizeof(leb)) && !strcmp(lec, \"ERR_SESSION_POISONED\") && g_x_reg_n == 1);"
+      "    }"
+      "    ls->poisoned = false; g_x_unreg_fail = 0; g_x_unreg_n = 0; g_x_last_unreg = NULL;"
+      "    rt_p2p_ar_teardown(ls, pg); assert(g_x_unreg_n == 1 && g_x_last_unreg == stuck && pg->p2p_shm_host == NULL);"
+      "    /* 4. Neon M3 C7 / Opus XM-2: partial IPC open cleanup frees self via cuMemFree_v2 and closes peers via cuIpcCloseMemHandle. */"
+      "    g_x_p2p_attr = 1;"
+      "    for (int sc = 0; sc < 2; ++sc) {"
+      "        memset(pg, 0, sizeof(*pg)); pg->active = true; pg->is_nccl = true; pg->pg_id = 1; pg->rank = sc ? 0 : 1; pg->world_size = 3; pg->owner = ls; pg->nccl_comm = (ncclComm_t)1; pg->send_fd = pg->recv_fd = -1;"
+      "        ls->device_id = pg->rank; g_x_ag_n = 0; g_x_ag_mode = sc ? 4 : 3; g_x_ipc_fail_peer = sc ? -1 : 2;"
+      "        g_x_ipc_close_n = 0; g_x_last_self = g_x_freed_self = 0;"
+      "        assert(rt_p2p_ar_init(ls, 1, 4096, pay, sizeof(pay), lec, leb, sizeof(leb)) && !pg->p2p_ar_ready);"
+      "        assert(g_x_last_self != 0 && g_x_freed_self == g_x_last_self);"
+      "        if (!sc) { assert(g_x_ipc_close_n == 1 && g_x_ipc_closed[0] == (CUdeviceptr)0x55550000ULL); }"
+      "        else { assert(g_x_ipc_close_n == 2 && g_x_ipc_closed[0] == (CUdeviceptr)0x55550001ULL && g_x_ipc_closed[1] == (CUdeviceptr)0x55550002ULL); }"
+      "    }"
+      "    g_x_ipc_fail_peer = -1; g_x_p2p_attr = 0; rt_p2p_ar_unload_mod(ls);"
+      "#ifdef ALIEN_ML_HAVE_GENERATED_PTX"
+      "    /* 5. Sol M2 / Neon M2 / Opus XM-2 #5: rt_dma_cap_setup exercises rt_dma_vote(RtDmaCapRec) and verifies all 11 kernel names. */"
+      "    { uint64_t blo = 0, bhi = 0;"
+      "      if (rt_dma_cap_read_boot_id(&blo, &bhi)) {"
+      "          unsetenv(\"ALIEN_ML_SHM_DMA_CAP\"); unsetenv(\"CUDA_DEVICE_MAX_CONNECTIONS\"); unsetenv(\"ALIEN_ML_SHM_DMA_FORCE\");"
+      "          memset(pg, 0, sizeof(*pg)); pg->active = true; pg->is_nccl = true; pg->pg_id = 1; pg->rank = 0; pg->world_size = 2; pg->owner = ls; pg->nccl_comm = (ncclComm_t)1; pg->send_fd = pg->recv_fd = -1;"
+      "          memset(&g_dma_cap[1], 0, sizeof(g_dma_cap[1])); memset(g_x_vote_seen, 0, sizeof(g_x_vote_seen));"
+      "          g_x_ag_n = 0; g_x_ag_mode = 5;"
+      "          assert(rt_dma_cap_setup(ls, pg, &g_dma_cap[1], lec, leb, sizeof(leb)) && g_dma_cap[1].state == RT_DMA_READY);"
+      "          assert(g_x_vote_seen[0] == 1 && g_x_vote_seen[1] == 2 && g_x_vote_seen[2] == 3);"
+      "          for (int i = 0; i < 11; ++i) assert(g_dma_cap[1].fn[i] == (CUfunction)(uintptr_t)(i + 1));"
+      "          assert(rt_dma_cap_free(ls, 1));"
+      "      } }"
+      "#endif"
+      "    rt_cu_pool_drain(ls, false, 0, true);"
+      "    memset(pg, 0, sizeof(*pg)); g_nccl.ncclAllGather = sv_ag; g_nccl_p2p = sv_p2p; g_osg = sv_osg; g_rt_reg_owner = sv_own;"
+      "    dlclose(ls->cu.dl_handle); free(ls);"
+      "}"
+      "/* Opus XM-2 #6-#7: RS and dKV worker faults (bad job and timeout) must release GPU wait counters. */"
+      "static void check_worker_faults(void) {"
+      "    size_t bytes = rt_dma_total_bytes(2); uint8_t *m = calloc(1, bytes);"
+      "    size_t kv = 4096, dkv = 4096; uint8_t *cm = calloc(1, 2 * 2 * kv + 3 * 2 * dkv);"
+      "    RtDmaCtl *ctl = (RtDmaCtl *)m; RtDmaChan c; memset(&c, 0, sizeof(c));"
+      "    c.W = 2; c.rank = 0; c.node = -1; c.map = m; c.cp_map = cm; c.cp_kv_stride = kv; c.cp_dkv_stride = dkv;"
+      "    for (int j = 0; j < 8; ++j) c.rs_slot_last[j] = UINT64_MAX;"
+      "    assert(rt_dma_ensure_rs_thread(&c) && rt_dma_ensure_cp_thread(&c));"
+      "    RtDistGroup g = {0}; char lec[64] = {0}, leb[256] = {0};"
+      "    /* RS bad job (g0 = 0 -> n < 0). */"
+      "    assert(rt_dma_q_wait_slot(&c.rsq, &c.rs_fault, RT_DMA_RS_MAX_JOBS, &g, \"x\", lec, leb, sizeof(leb)));"
+      "    c.rs_q[c.rsq.tail % RT_DMA_RS_MAX_JOBS] = (RtDmaRsJob){ 0, 1, 64, 1048576, 0, false, 50 };"
+      "    rt_dma_q_commit(&c.rsq); rt_dma_q_drain(&c.rsq);"
+      "    assert(atomic_load(&c.rs_fault) && __atomic_load_n(&ctl->rs_go_up[0], __ATOMIC_ACQUIRE) == UINT64_MAX / 2 && __atomic_load_n(&ctl->rs_go_dn[0], __ATOMIC_ACQUIRE) == UINT64_MAX / 2);"
+      "    /* RS timeout (peer never signals rs_up). */"
+      "    atomic_store(&c.rs_fault, false); ctl->rs_go_up[0] = ctl->rs_go_dn[0] = 0;"
+      "    assert(rt_dma_q_wait_slot(&c.rsq, &c.rs_fault, RT_DMA_RS_MAX_JOBS, &g, \"x\", lec, leb, sizeof(leb)));"
+      "    c.rs_q[c.rsq.tail % RT_DMA_RS_MAX_JOBS] = (RtDmaRsJob){ 1, 1, 64, 1048576, 0, false, 5 };"
+      "    rt_dma_q_commit(&c.rsq); rt_dma_q_drain(&c.rsq);"
+      "    assert(atomic_load(&c.rs_fault) && __atomic_load_n(&ctl->rs_go_up[0], __ATOMIC_ACQUIRE) == UINT64_MAX / 2 && __atomic_load_n(&ctl->rs_go_dn[0], __ATOMIC_ACQUIRE) == UINT64_MAX / 2);"
+      "    /* dKV bad job (gen = 0 -> n < 0). */"
+      "    assert(rt_dma_q_wait_slot(&c.cpq, &c.cp_fault, RT_DMA_CP_MAX_JOBS, &g, \"x\", lec, leb, sizeof(leb)));"
+      "    c.cp_q[c.cpq.tail % RT_DMA_CP_MAX_JOBS] = (RtDmaCpJob){ 0, 1, 16, 0, 50 };"
+      "    rt_dma_q_commit(&c.cpq); rt_dma_q_drain(&c.cpq);"
+      "    assert(atomic_load(&c.cp_fault) && __atomic_load_n(&ctl->cp_dkv_rdy[0], __ATOMIC_ACQUIRE) == UINT64_MAX / 2);"
+      "    /* dKV timeout (sender never signals cp_dkv_up). */"
+      "    atomic_store(&c.cp_fault, false); ctl->cp_dkv_rdy[0] = 0;"
+      "    assert(rt_dma_q_wait_slot(&c.cpq, &c.cp_fault, RT_DMA_CP_MAX_JOBS, &g, \"x\", lec, leb, sizeof(leb)));"
+      "    c.cp_q[c.cpq.tail % RT_DMA_CP_MAX_JOBS] = (RtDmaCpJob){ 1, 1, 16, 0, 5 };"
+      "    rt_dma_q_commit(&c.cpq); rt_dma_q_drain(&c.cpq);"
+      "    assert(atomic_load(&c.cp_fault) && __atomic_load_n(&ctl->cp_dkv_rdy[0], __ATOMIC_ACQUIRE) == UINT64_MAX / 2);"
+      "    rt_dma_q_stop(&c.rsq); rt_dma_q_stop(&c.cpq); free(m); free(cm);"
+      "}")
+    "\n"))
+
+;; Sweeps worlds, ranks, sizes, dtypes and generations, optionally failing one driver call per request.
+(def- c-main () -> str
+  (string-join
+    (list
+      "int main(int ac, char **av) {"
+      "    /* argv: first and last world size, rounds with injected call failures (0 = none), run the reducers. */"
+      "    assert(ac == 5);"
+      "    int wlo = atoi(av[1]), whi = atoi(av[2]), rounds = atoi(av[3]);"
+      "    st = calloc(1, sizeof(*st)); st->is_cuda = true; st->cu.loaded = true; st->cu.stream = (CUstream)0x99;"
+      "    st->cu.cuMemcpyDtoHAsync_v2 = m_d2h; st->cu.cuMemcpyHtoDAsync_v2 = m_h2d; st->cu.cuMemcpyDtoDAsync_v2 = m_d2d;"
+      "    st->cu.cuEventRecord = m_er; st->cu.cuStreamWaitEvent = m_ew; st->cu.cuLaunchKernel = m_k;"
+      "    g_hrg.tried = true; g_hrg.wait64 = m_w; g_hrg.write64 = m_s; g_nccl.loaded = true; g_rt_reg_owner = st;"
+      "    static RtCudaStreamsState ss; st->streams_state = &ss; st->has_user_streams = true;"
+      "    g_map_sz = rt_dma_total_bytes(whi);"
+      "    if (rt_dma_cap_total_bytes(whi) > g_map_sz) g_map_sz = rt_dma_cap_total_bytes(whi);"
+      "    { size_t cp_sz = (size_t)whi * (2u * 65536u + 3u * 131072u); if (cp_sz > g_map_sz) g_map_sz = cp_sz; }"
+      "    g_map = mmap(NULL, g_map_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);"
+      "    assert(g_map != MAP_FAILED);"
+      "    RtDistGroup *pg = &g_dist_groups[0]; RtDmaChan *c = &g_dma[0]; RtDmaCap *a = &g_dma_cap[0];"
+      "    pthread_mutex_init(&c->rsq.mu, NULL); pthread_cond_init(&c->rsq.cv, NULL); pthread_cond_init(&c->rsq.space_cv, NULL);"
+      "    static const int64_t N[] = { 16, 4096, 262144, 524288, 1048576 + 512, 4194304, 4194304 + 32, 20971520 + 64 };"
+      "    for (int fl = rounds ? 1 : 0; fl <= rounds; ++fl)"
+      "    for (int W = wlo; W <= whi; ++W) for (int r = 0; r < W; ++r) {"
+      "        pg->active = true; pg->is_nccl = true; pg->rank = r; pg->world_size = W; pg->owner = st; pg->nccl_comm = (ncclComm_t)1; pg->send_fd = pg->recv_fd = -1; pg->timeout_ms = 5000 * (r & 1);"
+      "#define RST() do { pg->aborted = false; pg->nccl_comm = (ncclComm_t)1; st->poisoned = false; atomic_store(&c->ag_fault, false); atomic_store(&c->rs_fault, false); atomic_store(&c->cp_fault, false); \\"
+      "        c->rsq.head = c->rsq.tail; memset(g_map, 0, 65536); g_fail = fl ? (int)(H % 37) : -1; } while (0)"
+      "        c->state = c->cp_state = RT_DMA_READY; c->gen = g_dist_close_gen[0]; c->st = st; c->W = W; c->rank = r; c->dev = 0x7000000000; c->map = g_map; c->cp_map = g_map;"
+      "        c->s_ag_up = (CUstream)1; c->s_ag_dn = (CUstream)2; c->s_rs_up = (CUstream)3; c->s_rs_dn = (CUstream)4; c->s_cp_up = (CUstream)5; c->s_cp_dn = (CUstream)6; c->rsq.started = true;"
+      "        c->ag_gseq = r * 3; c->rs_gseq = r * 5; c->cp_kv_stride = 65536; c->cp_dkv_stride = 131072;"
+      "        a->state = RT_DMA_READY; a->tried = true; a->gen = g_dist_close_gen[0]; a->dma_gen = 1; a->st = st; a->W = W; a->rank = r; a->map = g_map; a->dev = 0x7100000000; a->dev_stage = 0x7200000000; a->dev_seq = 0x7300000000;"
+      "        a->s_up = (CUstream)7; a->s_dn = (CUstream)8; a->ev_fork = (CUevent)1; a->ev_up = (CUevent)2; a->ev_dn = (CUevent)3; a->ev_done = (CUevent)4; a->ev_cap_order = (CUevent)5; a->has_ev_done = r & 1;"
+      "        a->cfg_zc_ctas = 1 + 3 * r; a->cfg_has_min_bytes = true; a->cfg_min_bytes = 0; a->cfg_chunk_bytes = (r % 3) * 65536;"
+      "        for (int i = 0; i < 11; ++i) a->fn[i] = (CUfunction)(uintptr_t)(i + 1);"
+      "        for (int z = 0; z < 8; ++z) for (int d = 0; d < 2; ++d) {"
+      "            int dt = d ? DT_BF16 : DT_F32; int64_t n = N[z] / (d ? 2 : 4);"
+      "            uint64_t h1 = mk(1, dt, n, 0x10000000000), h2 = mk(2, dt, n * W, 0x20000000000), h3 = mk(3, dt, n, 0x30000000000);"
+      "            RST(); res(rt_dma_ag_async(st, 0, h1, h2, 0, 0, ec, eb, 256)); hh(c->ag_gseq);"
+      "            RST(); res(rt_dma_reduce_async(st, 0, h2, h1, NULL, false, 0, 0, 0, 0, ec, eb, 256)); hh(c->rs_gseq);"
+      "            if (N[z] >= 524288) {"
+      "                RST(); res(rt_dma_ar_async(st, 0, h1, h3, \"sum\", false, 0, 0, 0, 0, ec, eb, 256));"
+      "                RST(); res(rt_dma_ar_async(st, 0, h1, h1, \"mean\", true, 64, n - 128, 0, 0, ec, eb, 256)); hh(c->rs_gseq);"
+      "            }"
+      "            RtSlot *i1 = &st->slots[1], *i2 = &st->slots[2], *i3 = &st->slots[3];"
+      "            for (int op = 0; op < 3; ++op) {"
+      "                RST(); res(1 + rt_dma_cap_coll(st, pg, 1, i1, i3, op, st->cu.stream, ec, eb, 256));"
+      "                RST(); res(1 + rt_dma_cap_coll(st, pg, 1, i1, i1, op, st->cu.stream, ec, eb, 256));"
+      "                RST(); res(1 + rt_dma_cap_coll(st, pg, 3, i2, i1, op, st->cu.stream, ec, eb, 256));"
+      "            }"
+      "            RST(); res(1 + rt_dma_cap_coll(st, pg, 2, i1, i2, 0, st->cu.stream, ec, eb, 256));"
+      "            { RtSlot inp = *i1; inp.dev_ptr = i2->dev_ptr + r * i1->nbytes; RST(); res(1 + rt_dma_cap_coll(st, pg, 2, &inp, i2, 0, st->cu.stream, ec, eb, 256)); }"
+      "            if (N[z] <= 1048576 && d) for (int rr = 0; rr < 2; ++rr) {"
+      "                RST(); res(1 + rt_dma_cap_ar_rmsnorm(st, pg, i1, rr ? i2 : NULL, i3, i3, n / 8, 8, 1e-6f, st->cu.stream, ec, eb, 256));"
+      "                st->cu.dma_rmsnorm_fn = (CUfunction)12;"
+      "                RST(); res(rt_dma_cap_launch_rmsnorm_fb(st, 0, rr ? \"shm_dma\" : \"nccl\", 5, 6, 7, 8, z ? n : 0, 8, 1e-5f, st->cu.stream));"
+      "            }"
+      "        }"
+      "        for (int g = 0; g < 4; ++g) {"
+      "            c->cp_kv_gen[0] = g; c->cp_kv_gen[1] = g ? g + 1 : 0; c->cp_dkv_seq = g; c->cp_dkv_job_gen = g;"
+      "            for (int op = 0; op < 5; ++op) for (int a0 = -1; a0 <= W; ++a0) for (int a1 = -1; a1 <= W; ++a1) for (int n = 0; n <= 5; ++n) {"
+      "                uint64_t h[5]; for (int i = 0; i < 5; ++i) h[i] = mk(10 + i, DT_F32, 1000 + 4 * i, 0x40000000000 + 0x100000 * i);"
+      "                RST(); res(cp(op, a0, a1, n, h)); for (int i = 0; i < 2; ++i) hh(c->cp_kv_gen[i]); hh(c->cp_dkv_seq);"
+      "                if (n == 3 || n == 4) { h[1] = 0xdeadbeef; RST(); res(cp(op, a0, a1, n, h));"
+      "                    h[1] = mk(11, DT_BF16, 1000, 5); RST(); res(cp(op, a0, a1, n, h));"
+      "                    h[1] = mk(11, DT_F32, 40000, 5); RST(); res(cp(op, a0, a1, n, h)); }"
+      "            }"
+      "        }"
+      "    }"
+      "    if (atoi(av[4])) { for (int W = wlo; W <= whi; ++W) workers(W); check_worker_faults(); }"
+      "    for (int W = 2; W <= 8; ++W) for (int r = 0; r < W; ++r) reducer_programs(W, r);"
+      "    bounds();"
+      "    check_a2av_and_cp_events();"
+      "    check_p2p_and_cap_setup();"
+      "    printf(\"BD2 ops=%\" PRIu64 \" digest=%016\" PRIx64 \"\\n\", NOPS, H);"
+      "    munmap(g_map, g_map_sz); free(st);"
+      "    return 0;"
+      "}")
+    "\n"))
+
+;; ---------------------------------------------------------------------------
+;; Build and run helpers
+;; ---------------------------------------------------------------------------
+
+;; Runs argv and returns its stdout, raising label with the compiler or linker output on failure.
+(def- must-run! ((label str) (argv (list str))) -> str (!io !exec)
+  (let ((r (sh/exec-cmd argv "")))
+    (check! (cat label ": " (at r 1) (at r 2)) (fx= (at r 0) 0))
+    (at r 1)))
+
+;; Splits leaf-builder flags into compile flags (-D / -I) or link inputs.
+(def- pick-flags ((xs (list str)) (want-def bool) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc)
+    (let ((is-c (or (s/starts-with (car xs) "-D") (s/starts-with (car xs) "-I"))))
+      (pick-flags (cdr xs) want-def (if (eq is-c want-def) (cons (car xs) acc) acc)))))
+
+;; Replaces the link input whose basename matches obj.
+(def- swap-obj ((objs (list str)) (obj str)) -> (list str)
+  (if (null objs) nil
+    (cons (if (equal (sh/basename (car objs)) (sh/basename obj)) obj (car objs)) (swap-obj (cdr objs) obj))))
+
+;; Compiles the harness with inc as the runtime header directory.
+(def- compile-argv ((cc str) (extra (list str)) (inc str) (defs (list str)) (src str) (out str)) -> (list str)
+  (append (list cc "-std=c11" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror" "-Wno-unused-function"
+                (cat "-I" inc) "-Iext/ml")
+          (append extra (append defs (list "-c" src "-o" out)))))
+
+(def- link-argv ((cc str) (extra (list str)) (obj str) (objs (list str)) (out str)) -> (list str)
+  (append (cons cc extra) (cons obj (append objs (list "-rdynamic" "-o" out "-pthread" "-ldl" "-lm")))))
+
+;; Planted faults run in a private PID namespace, so a stray signal cannot reach other processes.
+(def- isolation () -> (list str) !exec
+  (let ((pre (list "unshare" "--user" "--map-current-user" "--pid" "--fork" "--mount-proc" "--kill-child" "--")))
+    (if (and (not (null (sh/which "unshare"))) (fx= (at (sh/exec-cmd (append pre (list "true")) "") 0) 0)) pre nil)))
+
+(def- golden! ((label str) (argv (list str)) (args (list str)) (want str)) -> bool (!io !exec)
+  (let ((r (sh/exec-cmd (append argv args) "")))
+    (check! (cat label " " (string-join args " ") ": want " want ", got rc=" (str (at r 0)) " " (at r 1) (at r 2))
+            (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) want)))))
+
+;; ---------------------------------------------------------------------------
+;; Planted faults
+;; ---------------------------------------------------------------------------
+
+;; Each row is (name old new). The old text must occur exactly once in the source.
+(def- leaf-faults () -> (list (list str))
+  (list
+    (list "pair skips its own upload" "(if (and (= mode 2) (= src dst)) w r)" "r")
+    (list "graph slot ring too short" "(slot i64 (bit-and k 3)) (i i64 0)" "(slot i64 (bit-and k 1)) (i i64 0)")
+    (list "upload wait keeps the first slot" "(ptr-put-u64! args 19 slot)" "(ptr-put-u64! args 19 0)")
+    (list "download reads the wrong subslot" "(if (< r p) dn (- dn sub))" "dn")
+    (list "in-place gather copies its own shard" "(!= (+ dst (* r total)) src)" "(= 0 0)")
+    (list "default watchdog is 60 ms" "(return 60000000000)" "(return 60000000)")
+    (list "KV put waits on itself" "(bit-xor (- (shl 1 w) 1) (shl 1 r))" "(- (shl 1 w) 1)")
+    (list "dKV slot reused one step early" "(- gen 1))))\n            (set! map" "(- gen 2))))\n            (set! map")
+    (list "tensor bound ignores earlier tensors" "(> nb (- stride off))" "(> nb stride)")
+    (list "RS after AR waits only for itself" "(if (or (!= mode 0) (!= (at ar slot) 0)) all (shl 1 r))" "(if (!= mode 0) all (shl 1 r))")
+    (list "second dKV half never overwrites" "(if (= s first) 1 0)" "0")
+    (list "unused dKV half is not cleared" "(< steps first)" "(< steps 0)")
+    (list "watchdog >30d clamp dropped" "(if (> ms 2592000000) 2592000000 ms)" "ms")
+    (list "rs_work NULL job guard dropped" "(slice-null? job) (slice-null? last)" "(slice-null? last)")
+    (list "cp_work NULL job guard dropped" "(slice-null? job) (< (len job) 40)" "(< (len job) 40)")))
+
+;; Each row is (header name old new).
+(def- c-faults () -> (list (list str))
+  (list
+    (list "rt_dist_shm_dma.h" "thread count halved" "(unsigned)(op->n >> 32)" "(unsigned)(op->n >> 33)")
+    (list "rt_dist_shm_dma.h" "KV generation of the wrong slot" "if (op == 0) c->cp_kv_gen[a0]++;" "if (op == 0) c->cp_kv_gen[0]++;")
+    (list "rt_dist_shm_dma.h" "GPU wait covers one peer" "for (uint32_t m = (uint32_t)op->host; m; m &= m - 1)\n                if (g_hrg" "for (uint32_t m = (uint32_t)op->host; m; m = 0)\n                if (g_hrg")
+    (list "rt_dist_shm_dma.h" "accumulate into stale memory" "(size_t)op->n, op->s != 0); break;" "(size_t)op->n, false); break;")
+    (list "rt_dist_shm_dma.h" "group timeout dropped" "pg->timeout_ms, op, 0, bf16 };" "0, op, 0, bf16 };")
+    (list "rt_dist_shm_dma.h" "CP wait event dropped" "if (op != 2 && !rt_streams_wait_event_on(st, ss, s, wait_eid, DIST_ERR)) return false;" "if (0 && op != 2 && !rt_streams_wait_event_on(st, ss, s, wait_eid, DIST_ERR)) return false;")
+    (list "rt_dist_shm_dma.h" "CP done event on wrong stream" "return op == 2 || rt_streams_record_event_on(st, ss, s, done_eid, DIST_ERR);" "return op == 2 || rt_streams_record_event_on(st, ss, both[0], done_eid, DIST_ERR);")
+    (list "rt_dist_shm_dma.h" "KV_GET src/slot swapped" "case 7: return rt_dma_cp_xfer(st, 1, pg, i1, i0, i2, i3, i4, hs, verb, DIST_ERR) ? 1 : -1;" "case 7: return rt_dma_cp_xfer(st, 1, pg, i0, i1, i2, i3, i4, hs, verb, DIST_ERR) ? 1 : -1;")
+    (list "rt_dist_shm_dma.h" "CP lookup stamps before validate" "const RtSlot *t = rt_lookup_live(st, hs[i], false, true);" "const RtSlot *t = rt_lookup_handle(st, hs[i]);")
+    (list "rt_dist_shm_dma.h" "cap kernel names swapped" "\"alien_dma_signal_up\", \"alien_dma_wait_all_up\"" "\"alien_dma_wait_all_up\", \"alien_dma_signal_up\"")
+    (list "rt_dist_shm_dma.h" "RS worker fault skips GPU release" "__atomic_store_n(&ctl->rs_go_dn[c->rank], UINT64_MAX / 2, __ATOMIC_RELEASE);" "(void)ctl;")
+    (list "rt_dist_shm_dma.h" "dKV worker fault skips GPU release" "if (!ok) __atomic_store_n(&rt_dma_ctl(c)->cp_dkv_rdy[c->rank], UINT64_MAX / 2, __ATOMIC_RELEASE);" "if (!ok) (void)c;")
+    (list "rt_dist.h" "a2av missing P2P error class" "rc == -5 ? \"ERR_DIST_NCCL\" : \"ERR_INVALID_ARG\"" "\"ERR_INVALID_ARG\"")
+    (list "rt_nccl_p2p.h" "P2P SHM prefix check skipped" "int fd = nul_ok && rt_dma_shm_name_ok(peer_nm, peer_pfx) ? rt_dist_shm_open_verified(peer_nm, bytes, O_NONBLOCK) : -1;" "(void)peer_pfx; int fd = nul_ok ? rt_dist_shm_open_verified(peer_nm, bytes, O_NONBLOCK) : -1;")
+    (list "rt_nccl_p2p.h" "P2P SHM early exit before vote" "if (!ret || !all[0].ok) {" "if (!ret || !all[0].ok || !rt_dma_shm_name_ok(all[0].name, \"/alien-p2p-\")) {")
+    (list "rt_nccl_p2p.h" "P2P SHM nonce dropped" "if (rt_dist_shm_rank0_create(\"/aln_p2p_\", pg->pg_id, rnd," "if (rt_dist_shm_rank0_create(\"/aln_p2p_\", pg->pg_id, (rnd & 0u),")
+    (list "rt_nccl_p2p.h" "P2P SHM unregister fail leaks" "pg->p2p_shm_host = host;" "pg->p2p_shm_host = NULL;")
+    (list "rt_nccl_p2p.h" "P2P IPC cleanup swaps self/peer" "p == r ? st->cu.cuMemFree_v2(peers[p]) : g_nccl_p2p.cuIpcCloseMemHandle(peers[p])" "p != r ? st->cu.cuMemFree_v2(peers[p]) : g_nccl_p2p.cuIpcCloseMemHandle(peers[p])")))
+
+;; Replaces the single occurrence of old in txt.
+(def- plant! ((label str) (txt str) (old str) (new str)) -> str !io
+  (let ((parts (s/split-str txt old)))
+    (check! (cat "fault '" label "' must match its source exactly once, found " (str (fx- (length parts) 1)))
+            (fx= (length parts) 2))
+    (cat (car parts) new (nth 1 parts))))
+
+;; A fault counts as caught when the run fails, traps, times out or changes the digest.
+(def- must-kill! ((label str) (exe str) (want str)) -> bool (!io !exec)
+  (let ((r (sh/exec-cmd (append (isolation) (list "timeout" "120" exe "2" "3" "0" "1")) "")))
+    (check! (cat "planted fault survived: " label) (or (not (fx= (at r 0) 0)) (not (equal (s/trim (at r 1)) want))))
+    (print (cat "  [KILLED] " label))
+    t))
+
+(def- leaf-defs () -> str
+  "xa-dma-layout-src,xa-dma-geom-src,xa-dma-sched-src,xa-dma-verify-src,xa-dma-ops-src")
+
+;; Rebuilds the leaf module from a faulty source, relinks the unchanged harness object and runs it.
+(def- run-leaf-faults! ((rows (list (list str))) (dir str) (cc str) (obj str) (objs (list str)) (want str)) -> i64 (!io !fs !fs-ro !exec)
+  (if (null rows) 0
+    (let* ((row (car rows)) (src (sh/path-join dir "fault.aln")) (exe (sh/path-join dir "fault"))
+           (out (sh/path-join (sh/path-join dir "fault_o") "rt_dist_shm_dma_leaves.o")))
+      (sh/mkdir-p (sh/dirname out))
+      (write-file src (plant! (car row) (read-file "ext/ml/kernels/rt_dist_shm_dma_leaves.aln") (nth 1 row) (nth 2 row)))
+      (must-run! (cat "build leaf fault " (car row))
+        (list (find-bin "build/alien-run" "alien-run") "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln" "--src" src
+              "--quoted-def" (leaf-defs) "--out" out "--visibility" "hidden" "--no-cache"
+              "--alien" (find-bin "build/alien" "alien") "--verifier" (find-bin "build/alien-ir-verify" "alien-ir-verify")))
+      (must-run! (cat "link leaf fault " (car row)) (link-argv cc nil obj (swap-obj objs out) exe))
+      (must-kill! (cat "leaf: " (car row)) exe want)
+      (fx+ 1 (run-leaf-faults! (cdr rows) dir cc obj objs want)))))
+
+;; Compiles the harness against a copy of the headers with one faulty line.
+(def- run-c-faults! ((rows (list (list str))) (dir str) (cc str) (defs (list str)) (src str) (objs (list str)) (want str))
+  -> i64 (!io !fs !fs-ro !exec)
+  (if (null rows) 0
+    (let* ((row (car rows)) (hdr (car row)) (name (nth 1 row))
+           (inc (sh/path-join dir "inc")) (o (sh/path-join dir "cfault.o")) (exe (sh/path-join dir "cfault")))
+      (must-run! "copy headers" (list "sh" "-c" "rm -rf \"$1\" && mkdir \"$1\" && cp ext/ml/*.h ext/ml/*.c \"$1\"" "sh" inc))
+      (write-file (sh/path-join inc hdr)
+                  (plant! name (read-file (sh/path-join "ext/ml" hdr)) (nth 2 row) (nth 3 row)))
+      (must-run! (cat "compile C fault " name) (compile-argv cc (list "-O1") inc defs src o))
+      (must-run! (cat "link C fault " name) (link-argv cc nil o objs exe))
+      (must-kill! (cat "C: " name) exe want)
+      (fx+ 1 (run-c-faults! (cdr rows) dir cc defs src objs want)))))
+
+;; ---------------------------------------------------------------------------
+;; Gates
+;; ---------------------------------------------------------------------------
+
+(def- small-digest () -> str "BD2 ops=200320 digest=fd92f8145e0b2df3")
+
+(def- gate2! ((dir str) (cc str) (defs (list str)) (src str) (objs (list str))) -> bool (!io !fs-ro !exec)
+  (let ((clang (sh/which "clang")) (vg (sh/which "valgrind")) (o (sh/path-join dir "san.o")) (exe (sh/path-join dir "san"))
+        (ub (list "-fsanitize=undefined" "-fsanitize-trap=undefined")))
+    (if (null clang) (print "[SKIP] Clang UBSan: clang not found")
+      (progn
+        (must-run! "clang UBSan compile" (compile-argv (str clang) (append (list "-O1" "-g") ub) "ext/ml" defs src o))
+        (must-run! "clang UBSan link" (link-argv (str clang) ub o objs exe))
+        (golden! "UBSan" (list exe) (list "2" "3" "0" "1") (small-digest))
+        (golden! "UBSan faults" (list exe) (list "2" "3" "3" "0") "BD2 ops=79734 digest=a76b89c15f2fc13f")
+        (print "[PASS] Gate 2: trapping Clang UBSan")))
+    (if (null vg) (print "[SKIP] Valgrind: not found")
+      (progn
+        (must-run! "valgrind compile" (compile-argv cc (list "-O1" "-g") "ext/ml" defs src o))
+        (must-run! "valgrind link" (link-argv cc nil o objs exe))
+        (golden! "Valgrind" (list (str vg) "-q" "--error-exitcode=9" "--leak-check=full" "--show-leak-kinds=all"
+                                  "--errors-for-leak-kinds=all" exe)
+                 (list "2" "2" "2" "0") "BD2 ops=20176 digest=478c6d6c109ebd64")
+        (print "[PASS] Gate 2: Valgrind 0 errors, 0 leaks")))
+    t))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((cc (or (sh/which "gcc") (sh/which "cc"))))
+    (if (null cc)
+      (progn (print "[SKIP] m18_bd2_dma_ops_fs_test: no C11 compiler found") 0)
+      (sh/with-temp-dir "m18_bd2_"
+        (lambda (dir)
+          (let* ((ldir (sh/path-join dir "leaves"))
+                 (_mk (sh/mkdir-p ldir))
+                 (lr (rb/emit-ptx-overlays-into "." ldir "ptx"))
+                 (_lk (check! (cat "emit leaves: " (str (cdr lr))) (eq (car lr) 'ok)))
+                 (defs (pick-flags (cdr lr) t nil))
+                 (objs (pick-flags (cdr lr) nil nil))
+                 (src (sh/path-join dir "bd2.c")) (o (sh/path-join dir "bd2.o")) (exe (sh/path-join dir "bd2")))
+            (write-file src (cat (c-driver) "\n" (c-reducers) "\n" (c-programs) "\n" (c-bounds) "\n" (c-extra) "\n" (c-main) "\n"))
+            (must-run! "SSP compile" (compile-argv (str cc) (list "-O2" "-fstack-protector-all") "ext/ml" defs src o))
+            (must-run! "SSP link" (link-argv (str cc) nil o objs exe))
+            (golden! "trace" (list exe) (list "2" "8" "0" "1") "BD2 ops=1852525 digest=1d4e6ca3e4ae3d27")
+            (golden! "trace with failures" (list exe) (list "2" "8" "24" "0") "BD2 ops=8365001 digest=1b3bf79ce87a3f18")
+            (golden! "small trace" (list exe) (list "2" "3" "0" "1") (small-digest))
+            (print "[PASS] Gate 1: 10.2 million driver calls and all reducer memory match the original schedulers")
+            (gate2! dir (str cc) defs src objs)
+            (let ((n1 (run-leaf-faults! (leaf-faults) dir (str cc) o objs (small-digest)))
+                  (n2 (run-c-faults! (c-faults) dir (str cc) defs src objs (small-digest))))
+              (check! "at least 8 planted faults" (fx>= (fx+ n1 n2) 8))
+              (print (cat "[PASS] Gate 3: " (str n1) " leaf and " (str n2) " C planted faults caught")))
+            (print "M18_BD2_DMA_OPS_FS_OK")
+            0))))))

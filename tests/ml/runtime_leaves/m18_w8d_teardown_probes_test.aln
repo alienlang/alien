@@ -417,7 +417,7 @@
        "    memset(ready, 0, sizeof(ready)); memset(polls, 0, sizeof(polls));\n"
        "    if(k == INDEPENDENT) ready[OTHER] = 75;\n"
        "    if(k == EVENT_OVERLAP){\n"
-       "      assert(rt_nccl_mark_slot_waited(&g_dist_groups[1], 0, STREAM(LANE), NULL, NULL, 0));\n"
+       "      assert(rt_nccl_slot_track_stream(&g_dist_groups[1], 0, STREAM(LANE), true, NULL, NULL, 0));\n"
        "      ready[LANE] = 75;\n"
        "    }\n"
        "    if(k == SHARED_STUCK){ pg->nccl_comm_stream = NULL; ready[SHARED] = -2; g_nccl_comm_stream_active--; }\n"

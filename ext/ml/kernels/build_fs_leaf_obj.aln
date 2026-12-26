@@ -963,7 +963,7 @@
                                  "xa-dist-layout-src,xa-dist-core-src,xa-dist-ring-src,xa-dist-fault-src,xa-dist-wire-src,xa-dist-plan-src,xa-dist-plan-b-src"
                                  "rt_dist_leaves.o")
                            (list "ext/ml/kernels/rt_dist_shm_dma_leaves.aln"
-                                 "xa-dma-layout-src,xa-dma-geom-src,xa-dma-sched-src,xa-dma-verify-src"
+                                 "xa-dma-layout-src,xa-dma-geom-src,xa-dma-sched-src,xa-dma-verify-src,xa-dma-ops-src"
                                  "rt_dist_shm_dma_leaves.o")
                            (list "ext/ml/kernels/rt_dist_graph_leaves.aln"
                                  "xa-dg-layout-src,xa-dg-hash-src,xa-dg-policy-a-src,xa-dg-policy-b-src"
