@@ -10,7 +10,8 @@
   (export base64-encode base64-decode base64url-encode base64url-decode
           base64url-nopad-encode base64url-nopad-decode
           base64-encode-pem-into! base64-decode-pem-into!
-          base64-encode-ct base64-decode-ct base64-encode-pem-ct-into! pem-secret-label?)
+          base64-encode-ct base64-decode-ct base64-encode-pem-ct-into! base64-ct-blank
+          pem-secret-label?)
   ;; Local gradual-type cast helper used only where entry length checks guarantee exact bounds.
   (def- (cast a b) ((x a)) -> b (let ((y (if (eq 0 1) 0 x))) y))
   ;; Standard RFC 4648 Section 4 alphabet.
@@ -404,6 +405,10 @@
     (fxand (fxand (fxor (ct-out c 65 90) (fx- c 65)) (fxor (ct-out c 97 122) (fx- c 71)))
            (fxand (fxor (ct-out c 48 57) (fx+ c 4))
                   (fxand (fxor (ct-out c 43 43) 62) (fxor (ct-out c 47 47) 63)))))
+
+  ;; 'A' for any alphabet byte, and c itself otherwise: what is left of a text once its data characters are replaced.
+  (def base64-ct-blank ((c i64)) -> i64
+    (fxxor 65 (fxand (fxxor c 65) (fxshr (ct-val c) 60))))
 
   ;; Alphabet byte of a sextet: 65 + v, corrected at 26, 52, 62 and 63.
   (def- ct-ch ((v i64)) -> i64

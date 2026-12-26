@@ -270,12 +270,13 @@
         (make-op 32 "PEM private key encode and decode" "121" "")
         (make-op 33 "PKCS #8 Ed25519 key from PEM" "32" "")
         (make-op 34 "PEM private key encode and decode (lib/asn1.aln)" "121" "")
+        (make-op 35 "PEM private key encode and decode (lib/pem_checked.aln)" "121" "")
         (make-op 36 "hex decode, bad digit in five places" "-1" "")
         (make-op 37 "constant-time Base64 decode, bad character in five places" "-1" "")
         (make-op 38 "ML-KEM-768 decaps from the seed (secret z), valid or tampered ciphertext" "32" "")))
 
 ;; Operations whose addresses and divide operands are compared too.
-(def- reg-ops () -> (list i64) (list 10 31 32 33 34 36 37))
+(def- reg-ops () -> (list i64) (list 10 31 32 33 34 35 36 37))
 
 ;; Register-trace verdict of op on variants 1 and 2.
 (def- regs ((qemu str) (bin str) (dir str) (op i64) (want str)) -> (pair sym i64) (!fs-ro !exec)
