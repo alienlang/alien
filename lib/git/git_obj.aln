@@ -229,9 +229,19 @@
     (oid-hex-loop sb oid 0 (len oid)))
 
   ;; Encode a raw binary OID (20 bytes for SHA-1, or 32 bytes for SHA-256) as lowercase hex (returns "" if > 32 MiB).
+  ;; 20-byte SHA-1 fast path unrolls 5 SWAR u64 pushes straight into one zero-copy-frozen strbuf (0 loop overhead).
   (def oid-to-hex ((oid str)) -> str
     (let ((n (len oid)))
-      (if (fx> n 33554432) "" (strbuf-to-str (oid-hex-loop (strbuf-new (fxshl n 1)) oid 0 n)))))
+      (cond
+        ((fx= n 20)
+         (let* (((s0 !strbuf) (strbuf-push-u64! (strbuf-new 40) (swar-hex-enc4 (bytes-u32-at oid 0))))
+                ((s1 !strbuf) (strbuf-push-u64! s0 (swar-hex-enc4 (bytes-u32-at oid 4))))
+                ((s2 !strbuf) (strbuf-push-u64! s1 (swar-hex-enc4 (bytes-u32-at oid 8))))
+                ((s3 !strbuf) (strbuf-push-u64! s2 (swar-hex-enc4 (bytes-u32-at oid 12))))
+                ((s4 !strbuf) (strbuf-push-u64! s3 (swar-hex-enc4 (bytes-u32-at oid 16)))))
+           (strbuf-to-str s4)))
+        ((fx> n 33554432) "")
+        (t (strbuf-to-str (oid-hex-loop (strbuf-new (fxshl n 1)) oid 0 n))))))
 
   ;; Branchless 64-bit SWAR hex decoder: validates 8 ASCII hex bytes at s[pos..pos+8) and returns packed u32, or -1 on invalid byte.
   (def- swar-hex-dec8 ((s str) (pos i64)) -> i64
@@ -249,21 +259,29 @@
           (if (fixnump u) u -1))
         -1)))
 
-  ;; Decode 20 raw bytes from 40 ASCII hex characters at s[pos..pos+40) into sb via branchless 8-byte SWAR.
-  (def- hex-span-loop ((sb !strbuf) (s str) (pos i64) (end i64)) -> (res/Result str str)
-    (if (fx>= pos end)
-      (res/Ok (strbuf-to-str sb))
-      (let ((w (swar-hex-dec8 s pos)))
-        (if (fx< w 0)
-          (res/Err "git: invalid hex oid")
-          (hex-span-loop (strbuf-push-u32! sb w) s (fx+ pos 8) end)))))
+  ;; Zero-Result-boxing unrolled 40-char hex decoder at validated s[start..start+40); returns 20B raw str or "" on invalid hex.
+  (def- oid-from-hex-raw ((s str) (start i64)) -> str
+    (let* ((w0 (swar-hex-dec8 s start))
+           (w1 (swar-hex-dec8 s (fx+ start 8)))
+           (w2 (swar-hex-dec8 s (fx+ start 16)))
+           (w3 (swar-hex-dec8 s (fx+ start 24)))
+           (w4 (swar-hex-dec8 s (fx+ start 32))))
+      (if (fx< (fxor w0 (fxor w1 (fxor w2 (fxor w3 w4)))) 0)
+        ""
+        (let* (((s0 !strbuf) (strbuf-push-u32! (strbuf-new 20) w0))
+               ((s1 !strbuf) (strbuf-push-u32! s0 w1))
+               ((s2 !strbuf) (strbuf-push-u32! s1 w2))
+               ((s3 !strbuf) (strbuf-push-u32! s2 w3))
+               ((s4 !strbuf) (strbuf-push-u32! s3 w4)))
+          (strbuf-to-str s4)))))
 
   ;; Decode a 40-character ASCII hex SHA-1 OID starting at s[start..start+40) without slicing s.
   (def oid-from-hex-span ((s str) (start i64)) -> (res/Result str str)
     (let ((n (len s)))
       (if (or (fx< start 0) (fx> start (fx- n 40)))
         (res/Err "git: truncated hex oid")
-        (hex-span-loop (strbuf-new 20) s start (fx+ start 40)))))
+        (let ((raw (oid-from-hex-raw s start)))
+          (if (fx= (len raw) 20) (res/Ok raw) (res/Err "git: invalid hex oid"))))))
 
   ;; Decode a 40-character hexadecimal SHA-1 OID string into its 20-byte raw binary form.
   (def oid-from-hex ((hex str)) -> (res/Result str str)
@@ -517,27 +535,24 @@
       (trim-right-spaces s start (fx- end 1))
       end))
 
-  ;; Parse a signed base-10 integer timestamp in s[i..end), bounding digit count against overflow.
-  (def- parse-ts-digits ((s str) (i i64) (end i64) (acc i64)) -> (res/Result i64 str)
-    (if (fx>= i end)
-      (res/Ok acc)
-      (let ((c (byte s i)))
-        (if (or (fx< c 48) (fx> c 57))
-          (res/Err "git: invalid ident timestamp")
-          (parse-ts-digits s (fx+ i 1) end (fx+ (fx* acc 10) (fx- c 48)))))))
+  ;; Zero-alloc unsigned base-10 integer parser in s[i..end), returning value >= 0 or -1 on non-digit.
+  (def- parse-ts-u64 ((s str) (i i64) (end i64) (acc i64)) -> i64
+    (if (fx>= i end) acc
+      (let ((d (fx- (byte s i) 48)))
+        (if (or (fx< d 0) (fx> d 9)) -1
+          (parse-ts-u64 s (fx+ i 1) end (fx+ (fx* acc 10) d))))))
 
-  ;; Parse a possibly negative decimal Unix timestamp in s[start..end).
-  (def- parse-timestamp ((s str) (start i64) (end i64)) -> (res/Result i64 str)
+  ;; Zero-alloc signed decimal Unix timestamp parser returning (values ts ok-bool) with exact error behavior.
+  (def- parse-timestamp-v ((s str) (start i64) (end i64)) -> (values i64 i64)
     (if (fx>= start end)
-      (res/Err "git: empty ident timestamp")
+      (values 0 -1)
       (let* ((neg (fx= (byte s start) 45))
              (d0 (if neg (fx+ start 1) start))
              (dlen (fx- end d0)))
         (if (or (fx<= dlen 0) (fx> dlen 17))
-          (res/Err "git: invalid ident timestamp")
-          (match (parse-ts-digits s d0 end 0)
-            ((res/Err m) (res/Err m))
-            ((res/Ok v) (res/Ok (if neg (fx- 0 v) v))))))))
+          (values 0 -2)
+          (let ((v (parse-ts-u64 s d0 end 0)))
+            (if (fx< v 0) (values 0 -2) (values (if neg (fx- 0 v) v) 0)))))))
 
   ;; Parse a Git ident span ("Name <email> <timestamp> <tz>") in s[start..end), validating bounds safely.
   (def parse-ident ((s str) (start i64) (end i64)) -> (res/Result GitIdent str)
@@ -555,32 +570,34 @@
                        (sp (bytes-find-byte-in s ts-start end 32)))
                   (if (fx< sp 0)
                     (res/Err "git: missing timezone in ident")
-                    (match (parse-timestamp s ts-start sp)
-                      ((res/Err m) (res/Err m))
-                      ((res/Ok ts)
-                       (let* ((tz-start (skip-spaces s (fx+ sp 1) end))
-                              (tz-end (trim-right-spaces s tz-start end)))
-                         (if (fx>= tz-start tz-end)
-                           (res/Err "git: empty timezone in ident")
-                           (res/Ok (make-gitident (sub s start name-end) (sub s (fx+ lt 1) gt) ts (sub s tz-start tz-end))))))))))))))))
+                    (mv-let (ts err) (parse-timestamp-v s ts-start sp)
+                      (cond
+                        ((fx= err -1) (res/Err "git: empty ident timestamp"))
+                        ((fx< err 0) (res/Err "git: invalid ident timestamp"))
+                        (t (let* ((tz-start (skip-spaces s (fx+ sp 1) end))
+                                  (tz-end (trim-right-spaces s tz-start end)))
+                             (if (fx>= tz-start tz-end)
+                               (res/Err "git: empty timezone in ident")
+                               (res/Ok (make-gitident (sub s start name-end) (sub s (fx+ lt 1) gt) ts (sub s tz-start tz-end)))))))))))))))))
 
-  ;; Extract only the committer timestamp from a Git ident span, enforcing the same '<'/'>'/tz syntax as parse-ident.
-  (def- parse-ident-time-only ((s str) (start i64) (end i64)) -> (res/Result i64 str)
+  ;; Zero-alloc committer timestamp extractor returning (values ts err-code) where err-code==0 on success.
+  (def- parse-ident-time-v ((s str) (start i64) (end i64)) -> (values i64 i64)
     (let ((gt (rfind-byte s start (fx- end 1) 62)))
       (if (fx< gt 0)
-        (res/Err "git: missing '>' in committer")
+        (values 0 -1)
         (let ((lt (rfind-byte s start (fx- gt 1) 60)))
           (if (fx< lt 0)
-            (res/Err "git: missing '<' in committer")
+            (values 0 -2)
             (let* ((ts-start (skip-spaces s (fx+ gt 1) end))
                    (sp (bytes-find-byte-in s ts-start end 32)))
               (if (fx< sp 0)
-                (res/Err "git: missing timezone in committer")
+                (values 0 -3)
                 (let* ((tz-start (skip-spaces s (fx+ sp 1) end))
                        (tz-end (trim-right-spaces s tz-start end)))
                   (if (fx>= tz-start tz-end)
-                    (res/Err "git: empty timezone in committer")
-                    (parse-timestamp s ts-start sp))))))))))
+                    (values 0 -4)
+                    (mv-let (ts err) (parse-timestamp-v s ts-start sp)
+                      (cond ((fx= err -1) (values 0 -5)) ((fx< err 0) (values 0 -6)) (t (values ts 0)))))))))))))
 
   ;; Accumulate a multi-line commit header whose continuation lines begin with ASCII space (0x20).
   (def- read-cont-lines ((data str) (pos i64) (n i64) (sb !strbuf)) -> (pair str i64)
@@ -600,6 +617,10 @@
       (let ((nl (bytes-find-byte-in data pos n 10)))
         (if (fx< nl 0) n (skip-cont-lines data (fx+ nl 1) n)))))
 
+  ;; Reverses a list only when it has >= 2 elements (zero allocation on 0- or 1-parent commits and empty extras).
+  (def- (rev-if-many a) ((xs (list a))) -> (list a)
+    (if (or (null xs) (null (cdr xs))) xs (reverse xs)))
+
   ;; Finalize a parsed commit once header scanning reaches the blank separator line or EOF.
   (def- finish-commit ((oid str) (tree str) (parents (list str)) (author (? GitIdent))
                        (committer (? GitIdent)) (enc str) (gpg str)
@@ -608,9 +629,9 @@
       ((not (fx= (len tree) 20)) (res/Err "git: commit missing tree header"))
       ((null author) (res/Err "git: commit missing author header"))
       ((null committer) (res/Err "git: commit missing committer header"))
-      (t (res/Ok (make-gitcommitdata oid tree (reverse parents) author committer enc gpg (reverse extras) msg)))))
+      (t (res/Ok (make-gitcommitdata oid tree (rev-if-many parents) author committer enc gpg (rev-if-many extras) msg)))))
 
-  ;; Scan commit headers sequentially from pos until a blank line or end of data.
+  ;; Scan commit headers sequentially from pos until a blank line or end of data (word-matched headers, 0-box OIDs).
   (def- commit-loop ((oid str) (data str) (pos i64) (n i64) (tree str) (parents (list str))
                      (author (? GitIdent)) (committer (? GitIdent)) (enc str) (gpg str)
                      (extras (list (pair str str)))) -> (res/Result GitCommitData str)
@@ -623,25 +644,27 @@
           (finish-commit oid tree parents author committer enc gpg extras (sub data nxt n))
           (let ((llen (fx- eol pos)) (b0 (byte data pos)))
             (cond
-              ((and (fx= b0 116) (fx>= llen 5) (string-eq-at data pos "tree "))
+              ((and (fx= b0 116) (fx>= llen 5) (fx= (bytes-u32-at data pos) 1701147252) (fx= (byte data (fx+ pos 4)) 32))
                (cond
                  ((fx> (len tree) 0) (res/Err "git: duplicate tree header in commit"))
                  ((not (fx= llen 45)) (res/Err "git: invalid commit tree oid"))
-                 (t (match (oid-from-hex-span data (fx+ pos 5))
-                      ((res/Err m) (res/Err m))
-                      ((res/Ok toid) (commit-loop oid data nxt n toid parents author committer enc gpg extras))))))
-              ((and (fx= b0 112) (fx>= llen 7) (string-eq-at data pos "parent "))
+                 (t (let ((toid (oid-from-hex-raw data (fx+ pos 5))))
+                      (if (fx= (len toid) 20)
+                        (commit-loop oid data nxt n toid parents author committer enc gpg extras)
+                        (res/Err "git: invalid hex oid"))))))
+              ((and (fx= b0 112) (fx>= llen 7) (fx= (bytes-u56-at data pos) 9135216751960432))
                (if (not (fx= llen 47))
                  (res/Err "git: invalid commit parent oid")
-                 (match (oid-from-hex-span data (fx+ pos 7))
-                   ((res/Err m) (res/Err m))
-                   ((res/Ok poid)
-                    (commit-loop oid data nxt n tree (cons poid parents) author committer enc gpg extras)))))
-              ((and (fx= b0 97) (fx>= llen 7) (string-eq-at data pos "author "))
+                 (let ((poid (oid-from-hex-raw data (fx+ pos 7))))
+                   (if (fx= (len poid) 20)
+                     (commit-loop oid data nxt n tree (cons poid parents) author committer enc gpg extras)
+                     (res/Err "git: invalid hex oid")))))
+              ((and (fx= b0 97) (fx>= llen 7) (fx= (bytes-u56-at data pos) 9133022074140001))
                (match (parse-ident data (fx+ pos 7) eol)
                  ((res/Err m) (res/Err m))
                  ((res/Ok id) (commit-loop oid data nxt n tree parents id committer enc gpg extras))))
-              ((and (fx= b0 99) (fx>= llen 10) (string-eq-at data pos "committer "))
+              ((and (fx= b0 99) (fx>= llen 10) (fx= (bytes-u56-at data pos) 32779093454712675)
+                    (fx= (bytes-u32-at data (fx+ pos 6)) 544367988))
                (match (parse-ident data (fx+ pos 10) eol)
                  ((res/Err m) (res/Err m))
                  ((res/Ok id) (commit-loop oid data nxt n tree parents author id enc gpg extras))))
@@ -667,27 +690,14 @@
   (def parse-commit ((oid str) (data str)) -> (res/Result GitCommitData str)
     (commit-loop oid data 0 (len data) "" nil nil nil "" "" nil))
 
-  ;; Returns the key width for the three revwalk fields, zero for another valid header, and -1 otherwise.
-  (def- meta-key ((data str) (pos i64) (eol i64)) -> i64
-    (let* ((n (fx- eol pos))
-           (k (case (byte data pos)
-                (116 (if (and (fx>= n 5) (string-eq-at data pos "tree ")) 4 0))
-                (112 (if (and (fx>= n 7) (string-eq-at data pos "parent ")) 6 0))
-                (99 (if (and (fx>= n 10) (string-eq-at data pos "committer ")) 9 0))
-                (else 0))))
-      (cond
-        ((fx> k 0) k)
-        ((fx> (bytes-find-byte-in data pos eol 32) pos) 0)
-        (t -1))))
-
-  ;; Scan only tree, parent OIDs, and committer timestamp from raw commit bytes for fast revwalk.
+  ;; Scan only tree, parent OIDs, and committer timestamp from raw commit bytes (word-matched headers, 0-box OIDs/ts).
   (def- commit-meta-loop ((oid str) (data str) (pos i64) (n i64) (tree str) (parents (list str))
                           (has-ct bool) (ct i64)) -> (res/Result GitCommitMeta str)
     (if (fx>= pos n)
       (cond
         ((not (fx= (len tree) 20)) (res/Err "git: commit missing tree header"))
         ((not has-ct) (res/Err "git: commit missing committer header"))
-        (t (res/Ok (make-gitcommitmeta oid tree (reverse parents) ct))))
+        (t (res/Ok (make-gitcommitmeta oid tree (rev-if-many parents) ct))))
       (let* ((nl (bytes-find-byte-in data pos n 10))
              (eol (if (fx< nl 0) n nl))
              (nxt (if (fx< nl 0) n (fx+ nl 1))))
@@ -695,25 +705,37 @@
           (cond
             ((not (fx= (len tree) 20)) (res/Err "git: commit missing tree header"))
             ((not has-ct) (res/Err "git: commit missing committer header"))
-            (t (res/Ok (make-gitcommitmeta oid tree (reverse parents) ct))))
-          (let ((klen (meta-key data pos eol)))
-            (case klen
-              (-1 (res/Err "git: malformed commit header line"))
-              (4 (let ((vstart (fx+ pos 5)))
-                   (cond ((fx> (len tree) 0) (res/Err "git: duplicate tree header in commit"))
-                         ((not (fx= (fx- eol vstart) 40)) (res/Err "git: invalid commit tree oid"))
-                         (t (match (oid-from-hex-span data vstart)
-                              ((res/Err m) (res/Err m))
-                              ((res/Ok toid) (commit-meta-loop oid data nxt n toid parents has-ct ct)))))))
-              (6 (let ((vstart (fx+ pos 7)))
-                   (if (not (fx= (fx- eol vstart) 40)) (res/Err "git: invalid commit parent oid")
-                     (match (oid-from-hex-span data vstart)
-                       ((res/Err m) (res/Err m))
-                       ((res/Ok poid) (commit-meta-loop oid data nxt n tree (cons poid parents) has-ct ct))))))
-              (9 (match (parse-ident-time-only data (fx+ pos 10) eol)
-                   ((res/Err m) (res/Err m))
-                   ((res/Ok ts) (commit-meta-loop oid data nxt n tree parents t ts))))
-              (else (commit-meta-loop oid data (skip-cont-lines data nxt n) n tree parents has-ct ct))))))))
+            (t (res/Ok (make-gitcommitmeta oid tree (rev-if-many parents) ct))))
+          (let ((llen (fx- eol pos)) (b0 (byte data pos)))
+            (cond
+              ((and (fx= b0 116) (fx>= llen 5) (fx= (bytes-u32-at data pos) 1701147252) (fx= (byte data (fx+ pos 4)) 32))
+               (cond ((fx> (len tree) 0) (res/Err "git: duplicate tree header in commit"))
+                     ((not (fx= llen 45)) (res/Err "git: invalid commit tree oid"))
+                     (t (let ((toid (oid-from-hex-raw data (fx+ pos 5))))
+                          (if (fx= (len toid) 20)
+                            (commit-meta-loop oid data nxt n toid parents has-ct ct)
+                            (res/Err "git: invalid hex oid"))))))
+              ((and (fx= b0 112) (fx>= llen 7) (fx= (bytes-u56-at data pos) 9135216751960432))
+               (if (not (fx= llen 47))
+                 (res/Err "git: invalid commit parent oid")
+                 (let ((poid (oid-from-hex-raw data (fx+ pos 7))))
+                   (if (fx= (len poid) 20)
+                     (commit-meta-loop oid data nxt n tree (cons poid parents) has-ct ct)
+                     (res/Err "git: invalid hex oid")))))
+              ((and (fx= b0 99) (fx>= llen 10) (fx= (bytes-u56-at data pos) 32779093454712675)
+                    (fx= (bytes-u32-at data (fx+ pos 6)) 544367988))
+               (mv-let (ts err) (parse-ident-time-v data (fx+ pos 10) eol)
+                 (case err
+                   (0 (commit-meta-loop oid data nxt n tree parents t ts))
+                   (-1 (res/Err "git: missing '>' in committer"))
+                   (-2 (res/Err "git: missing '<' in committer"))
+                   (-3 (res/Err "git: missing timezone in committer"))
+                   (-4 (res/Err "git: empty timezone in committer"))
+                   (-5 (res/Err "git: empty ident timestamp"))
+                   (else (res/Err "git: invalid ident timestamp")))))
+              ((fx> (bytes-find-byte-in data pos eol 32) pos)
+               (commit-meta-loop oid data (skip-cont-lines data nxt n) n tree parents has-ct ct))
+              (t (res/Err "git: malformed commit header line"))))))))
 
   ;; Extract lightweight commit metadata (tree, parents, committer timestamp) without full header allocation.
   (def parse-commit-meta ((oid str) (data str)) -> (res/Result GitCommitMeta str)
