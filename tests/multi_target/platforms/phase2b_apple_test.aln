@@ -2653,15 +2653,31 @@
         (p2b-hex-at l 0 0)
         (p2b-nm-sym-off (cdr ls) sym)))))
 
-;; Return the target symbol name of the `ARM64_RELOC_BRANCH26` relocation at hex address `addr` in `llvm-objdump -r` lines `ls`.
-(def- p2b-od-b26-tgt ((ls (list str)) (addr str)) -> str
-  (if (null ls)
-    ""
-    (let ((l (car ls)))
-      (if (and (s/starts-with l addr) (has-substr-p l "ARM64_RELOC_BRANCH26"))
-        (let ((p (string-find l "l_xa_" 0)))
-          (if (fx>= p 0) (s/trim (sub l p (len l))) ""))
-        (p2b-od-b26-tgt (cdr ls) addr)))))
+;; Extract `(addr . sym)` from a single `ARM64_RELOC_BRANCH26` line targeting a local `l_xa_*` symbol, or `nil`.
+(def- p2b-od-b26-lxa ((l str))
+  (if (not (has-substr-p l "ARM64_RELOC_BRANCH26"))
+    nil
+    (let ((p (string-find l "l_xa_" 0)))
+      (if (fx>= p 0) (cons (p2b-hex-at l 0 0) (s/trim (sub l p (len l)))) nil))))
+
+;; Find Darwin `_main`'s 4 consecutive `bl` relocations (`rt_sigaction_ign_pipe`, `xa_init_program`,
+;; `rt_freeze_const_globals`, `xa-cli-main`) at offsets `< 512` (supporting descending or ascending
+;; `llvm-objdump -r` order) and return `(list init-sym usr-sym)`, or `(list "" "")` if absent.
+(def- p2b-od-main-init-usr ((ls (list str))) -> (list str)
+  (if (or (null ls) (null (cdr ls)) (null (cddr ls)) (null (cdr (cddr ls))))
+    (list "" "")
+    (let* ((e0 (p2b-od-b26-lxa (car ls)))
+           (e1 (if (null e0) nil (p2b-od-b26-lxa (cadr ls))))
+           (e2 (if (null e1) nil (p2b-od-b26-lxa (car (cddr ls)))))
+           (e3 (if (null e2) nil (p2b-od-b26-lxa (nth 3 ls)))))
+      (cond
+        ((and (pairp e3) (fx> (car e3) 0) (fx< (car e0) 512)
+              (fx= (fx- (car e0) 4) (car e1)) (fx= (fx- (car e1) 4) (car e2)) (fx= (fx- (car e2) 4) (car e3)))
+         (list (cdr e2) (cdr e0)))
+        ((and (pairp e3) (fx> (car e0) 0) (fx< (car e3) 512)
+              (fx= (fx+ (car e0) 4) (car e1)) (fx= (fx+ (car e1) 4) (car e2)) (fx= (fx+ (car e2) 4) (car e3)))
+         (list (cdr e1) (cdr e3)))
+        (t (p2b-od-main-init-usr (cdr ls)))))))
 
 ;; Minimal freestanding crt0 for single-threaded qemu-aarch64 smoke execution (pthread_create returns -1;
 ;; these fixtures spawn no threads and the runtime falls back cleanly when single-threaded).
@@ -2689,11 +2705,12 @@
          (u1-o (p2b-nm-sym-off ls "xfn_1")))
     (and (fx>= init-o 0) (fx>= u1-o 0) (if want-fused (fx< init-o u1-o) (fx< u1-o init-o)))))
 
-;; True when Darwin Mach-O `obj` exhibits the expected layout order via `_main` `bl` relocations at 0xd8
-;; (`xa_init_program`) and 0xe0 (`xa-cli-main`): fused (`init < user`) or whole-module (`user < init`).
+;; True when Darwin Mach-O `obj` exhibits the expected layout order via `_main`'s 4 consecutive `bl` relocations
+;; (`rt_sigaction_ign_pipe`, `xa_init_program`, `rt_freeze_const_globals`, `xa-cli-main`): fused (`init < user`) or whole-module (`user < init`).
 (def- p2b-dar-fused-p ((nm-ls (list str)) (od-r-ls (list str)) (want-fused bool)) -> bool
-  (let ((init-o (p2b-nm-sym-off nm-ls (p2b-od-b26-tgt od-r-ls "00000000000000d8")))
-        (usr-o (p2b-nm-sym-off nm-ls (p2b-od-b26-tgt od-r-ls "00000000000000e0"))))
+  (let* ((iu (p2b-od-main-init-usr od-r-ls))
+         (init-o (p2b-nm-sym-off nm-ls (nth 0 iu)))
+         (usr-o (p2b-nm-sym-off nm-ls (nth 1 iu))))
     (and (fx>= init-o 0) (fx>= usr-o 0) (if want-fused (fx< init-o usr-o) (fx< usr-o init-o)))))
 
 ;; Link an arm64 macOS Mach-O object with `dar-cc` (honoring `$SDKROOT`) and execute the resulting binary.
@@ -2796,8 +2813,8 @@
 ;; Pin the exact `-O2` 4095/4096-def object-path threshold (`xa-be-a64-obj-try-fused-on`) across BOTH Darwin Mach-O
 ;; and Linux AArch64 ELF `.o`: 4095 defs `-O2` and 4096 defs `-Os` stay whole-module (`user < init`), while 4096 defs
 ;; `-O2` engages 8-way fused streaming (`init < user`) and is bit-for-bit deterministic across two builds on both formats.
-;; Note: Darwin Mach-O distinguishes fused vs whole-module via `_main` `bl` relocations at 0xd8 (`xa_init_program`)
-;; and 0xe0 (`xa-cli-main`), matching `p2b-fused-a64-obj-check`.
+;; Note: Darwin Mach-O distinguishes fused vs whole-module via `_main`'s 4 consecutive `bl` relocations
+;; (see `p2b-od-main-init-usr`), matching `p2b-fused-a64-obj-check`.
 (def- p2b-fused-a64-o2-4k-obj-check (tmp st comp nm od macos) (!io !fs !exec)
   ;; `p2b-fused-src-loop 0 k` emits `k` `pf_i` defs + 1 `xa-cli-main` = `k+1` top-level forms & `n-f0 = k+1`.
   (let-tmp tmp
