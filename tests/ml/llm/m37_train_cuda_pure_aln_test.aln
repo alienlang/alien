@@ -14,7 +14,19 @@
 
 (import sh :as sh)
 (import train_ptx_all :as tptx)
-(import ml_llm_test_helpers :only (count-sub has? resolve-tool))
+(import ml.cabi_harness :as ch)
+(import ml_llm_test_helpers :only (count-sub has?))
+
+;; A required tool from its environment name, a local path, or PATH.
+(def- tool! ((key str) (local str) (name str)) -> str (!io !fs-ro !exec !try)
+  (or (ch/find-tool key local name) (error (cat key " not found (looked in " local " and on PATH)"))))
+
+;; The C compiler argv from CC, flags included; an invalid or missing selection is an error.
+(def- compiler! () -> (list str) (!io !fs-ro !exec !try)
+  (match (ch/resolve-cc-cmd "M37")
+    ((ch/CcOk cmd) cmd)
+    ((ch/CcMissing r) (error (cat "C compiler not found: " r)))
+    ((ch/CcErr msg) (error msg))))
 
 (def- check! ((msg str) (ok bool)) -> i64 !io
   (if ok 0 (progn (print (cat "FAIL: " msg)) (error msg))))
@@ -220,6 +232,7 @@
     "  /* 1. Core Pretrain K=1 graph + weight load/dump round-trip + probe FSM */\n"
     "  AtConfig cfg; AtArenaPlan plan; AtEngine *eng=NULL;\n"
     "  fill_cfg(&cfg,AT_MODE_PRETRAIN,1,0,AT_CKPT_NONE,1,1,0);\n"
+    "  C(at_compute_plan(NULL,&plan)==AT_ERR_INVALID_ARG && at_compute_plan(&cfg,NULL)==AT_ERR_INVALID_ARG,\"compute_plan null args\");\n"
     "  C(at_compute_plan(&cfg,&plan)==AT_OK,\"compute_plan\");\n"
     "  AtArenaPlan badp=plan; badp.off_grad=badp.off_w_bf16;\n"
     "  C(at_engine_create(&cfg,&badp,&eng)==AT_ERR_PLAN_INVALID,\"reject mutated plan\");\n"
@@ -356,7 +369,7 @@
 
 (def- abi-test-c-src () -> str (cat (abi-test-c-head) (abi-test-c-tail)))
 
-(def- verify-dso ((alien str) (cc str) (dir str)) -> i64 (!io !fs-ro !fs-rw !exec)
+(def- verify-dso ((alien str) (cc (list str)) (dir str)) -> i64 (!io !fs-ro !fs-rw !exec !try)
   (let* ((eng-o (sh/path-join dir "at_engine.o"))
          (leaves-o (sh/path-join dir "at_arena_leaves.o"))
          (drv-prod-o (sh/path-join dir "at_cu_drv_prod.o"))
@@ -366,29 +379,29 @@
          (c-src (sh/path-join dir "test_abi.c"))
          (c-bin (sh/path-join dir "test_abi"))
          (alien-abs (if (and (fx> (len alien) 0) (equal (slice alien 0 1) "/")) alien (sh/path-join (sh/cwd) alien)))
-         (ver-abs (sh/path-join (sh/cwd) "build/alien-ir-verify"))
+         (ver-abs (tool! "ALIEN_IR_VERIFY" "build/alien-ir-verify" "alien-ir-verify"))
          (r1 (sh/exec-timeout 180 nil
                (list alien "--lib" "-O2" "--strict-c-abi" "--lib-prefix" "at_"
                      "--lib-dir" "ext/ml/train" "--lib-dir" "lib"
                      "--out-obj" eng-o "--file" "ext/ml/train/at_engine.aln") ""))
          (r1b (sh/exec-timeout 120 nil
-                (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                (list (tool! "ALIEN_RUN" "build/alien-run" "alien-run") "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
                       "--src" "ext/ml/train/at_arena_leaves.aln" "--quoted-def" "xa-at-arena-leaves-src"
                       "--out" leaves-o "--alien" alien-abs "--verifier" ver-abs) ""))
          (r1c (sh/exec-timeout 60 nil
-                (list cc "-std=c11" "-O2" "-pthread" "-fPIC" "-fvisibility=hidden" "-Wall" "-Wextra" "-Werror"
-                      "-DALIEN_H100_DRV_ONLY" "-c" "ext/ml/hopper/h100_cu_driver.c" "-o" drv-prod-o) "")))
+                (append cc (list "-std=c11" "-O2" "-pthread" "-fPIC" "-fvisibility=hidden" "-Wall" "-Wextra" "-Werror"
+                      "-DALIEN_H100_DRV_ONLY" "-c" "ext/ml/hopper/h100_cu_driver.c" "-o" drv-prod-o)) "")))
     (check! (cat "build at_engine.o: " (at r1 2)) (fx= (at r1 0) 0))
     (check! (cat "build at_arena_leaves.o: " (at r1b 2)) (fx= (at r1b 0) 0))
     (check! (cat "build prod h100_cu_driver.c: " (at r1c 2)) (fx= (at r1c 0) 0))
     (write-file mock-c (mock-drv-c-src))
     (let* ((r-mk (sh/exec-timeout 60 nil
-                   (list cc "-std=c11" "-O2" "-fPIC" "-shared" "-Wall" "-Wextra" mock-c "-lpthread" "-o" mock-so) ""))
+                   (append cc (list "-std=c11" "-O2" "-fPIC" "-shared" "-Wall" "-Wextra" mock-c "-lpthread" "-o" mock-so)) ""))
            (r-so (sh/exec-timeout 60 nil
-                   (list cc "-shared" "-Wl,-z,nodelete" "-Wl,-soname,libalien_train_cuda.so"
+                   (append cc (list "-shared" "-Wl,-z,nodelete" "-Wl,-soname,libalien_train_cuda.so"
                          "-Wl,--version-script=ext/ml/train/at_exports.map" "-Wl,--wrap=free"
                          eng-o leaves-o (cat "-L" dir) (cat "-Wl,-rpath," dir)
-                         "-lat_mock_drv" "-lpthread" "-ldl" "-lm" "-o" so-p) "")))
+                         "-lat_mock_drv" "-lpthread" "-ldl" "-lm" "-o" so-p)) "")))
       (check! (cat "build libat_mock_drv.so: " (at r-mk 2)) (fx= (at r-mk 0) 0))
       (check! (cat "link libalien_train_cuda.so: " (at r-so 2)) (fx= (at r-so 0) 0))
       (let* ((r-nm (sh/exec-timeout 30 nil (list "nm" "-D" "--defined-only" so-p) ""))
@@ -402,9 +415,9 @@
         (check! "zero libcudart on libalien_train_cuda.so" (not (has? re-out "libcudart"))))
       (write-file c-src (abi-test-c-src))
       (let* ((r-bn (sh/exec-timeout 60 nil
-                     (list cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Iext/ml/train"
+                     (append cc (list "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Iext/ml/train"
                            c-src (cat "-L" dir) (cat "-Wl,-rpath," dir)
-                           "-lalien_train_cuda" "-lat_mock_drv" "-lpthread" "-ldl" "-lm" "-o" c-bin) ""))
+                           "-lalien_train_cuda" "-lat_mock_drv" "-lpthread" "-ldl" "-lm" "-o" c-bin)) ""))
              (_ (check! (cat "build test_abi: " (at r-bn 2)) (fx= (at r-bn 0) 0)))
              (rr (sh/exec-timeout 60 nil (list c-bin) "")))
         (check! (cat "dynamic DSO ABI run failed rc=" (str (at rr 0)) " err=" (at rr 2)) (fx= (at rr 0) 0)))
@@ -443,16 +456,16 @@
                           "--out-obj" gc-o "--file" gc-aln) ""))
              (_ (check! (cat "build test_gemm_cache.o: " (at rg1 2)) (fx= (at rg1 0) 0)))
              (rg2 (sh/exec-timeout 60 nil
-                    (list cc "-O1" gc-o (cat "-L" dir) (cat "-Wl,-rpath," dir)
-                          "-lat_mock_drv" "-lpthread" "-ldl" "-lm" "-o" gc-bin) ""))
+                    (append cc (list "-O1" gc-o (cat "-L" dir) (cat "-Wl,-rpath," dir)
+                          "-lat_mock_drv" "-lpthread" "-ldl" "-lm" "-o" gc-bin)) ""))
              (_ (check! (cat "link test_gemm_cache: " (at rg2 2)) (fx= (at rg2 0) 0)))
              (rg3 (sh/exec-timeout 60 nil (list gc-bin) "")))
         (check! (cat "identical-key-fields FP8/BF16 cache collision test failed rc=" (str (at rg3 0))) (fx= (at rg3 0) 0))
         0))))
 
-(let* ((alien (resolve-tool "ALIEN" (list "build/alien" "./build/alien" "alien")))
-       (cc (resolve-tool "CC" (list "cc" "gcc" "clang")))
-       (ptxas (resolve-tool "PTXAS" (list "/usr/local/cuda/bin/ptxas" "ptxas")))
+(let* ((alien (tool! "ALIEN" "build/alien" "alien"))
+       (cc (compiler!))
+       (ptxas (or (ch/find-tool "PTXAS" "/usr/local/cuda/bin/ptxas" "ptxas") "/usr/local/cuda/bin/ptxas"))
        (mk (read-file "ext/ml/train/Makefile")))
   ;; 1. Zero .cu/.cuh in ext/ml/train/, zero nvcc/libcudart in Makefile, shared 8 KiB g_reg_buf contract
   (let* ((r-cu (sh/exec-timeout 30 nil (list "find" "ext/ml/train" "-maxdepth" "2" "(" "-name" "*.cu" "-o" "-name" "*.cuh" ")") ""))

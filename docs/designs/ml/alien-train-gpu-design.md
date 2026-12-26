@@ -21,7 +21,7 @@ AlienTrain-GPU is a standalone single-binary, zero-Python GPU Transformer pre-tr
 ## 2. Two-Layer Architecture and Lease-Protected Pure-Alien Bulk Binary FFI
 
 - **Layer 1: compiled Pure-Alien control plane (`ext/ml/train/`):**
-  - `train_planner.aln` (pure `--caps none`): deterministic static VRAM arena planner sharing ONE generated canonical manifest (`at_arena_manifest.h` / `train_manifest.aln`, checked at build time) with `ext/ml/train/at_engine.aln` and `at_arena_leaves.aln`.
+  - `train_planner.aln` (pure `--caps none`): deterministic static VRAM arena planner sharing the canonical arena layouts that `at_arena_leaves.aln` owns as Typed Alien-S struct layouts, with `ext/ml/train/at_engine.aln` calling those leaves directly.
   - `train_lora_grpo.aln` (pure `--caps none`): 7-projection LoRA routing table, frozen-base classifier, cosine warmup/decay LR schedule, FP64 Welford/shifted GRPO group advantage normalizer with exact constant-group shortcut (`adv = 0.0`).
   - `train_data.aln`, `train_ckpt.aln`, `train_ffi.aln`, `alien_train.aln`: packed binary dataset reader, checked `.safetensors` loader/writer, generation-checked handle-table FFI, CLI, self-tests.
   - **Token-bound exclusive-lease bulk binary FFI:** bulk `int32`/`float32` arrays NEVER cross as `c-str` (traps on interior NUL). Each FFI handle owns one **window-sized host staging buffer** (`K * M` elements per field: `host_win_ids`, `host_win_targets`, `host_win_lp_old`, `host_win_adv`, separate from `PinnedIn[0..1]`), serialized by the owning thread and protected by a mutex-guarded monotonic 64-bit **`lease_token`**:

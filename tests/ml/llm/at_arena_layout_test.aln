@@ -1,0 +1,166 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/llm/at_arena_layout_test.aln -- Pins the internal training arena bundle that
+;;; at_arena_leaves.aln owns as AtSubBundle: model offsets at +0 (312 B), persistent layout
+;;; at +312 (128 B), checkpoint layer layout at +440 (144 B), input slot layout at +584
+;;; (56 B), and counts at +640 (32 B), for 672 bytes in all. Model offsets are flat element
+;;; offsets, each 128 elements aligned, and lm_off equals emb_off when embeddings are tied.
+;;; LoRA shapes are aqkv[3r,H], bq[q_dim,r], bk/bv[kv_dim,r], ao[r,q_dim], bo[H,r],
+;;; agu[2r,H], bg/bu[I,r], adown[r,I], and bdown[H,r].
+
+(import sh :as sh)
+(import ml.cabi_harness :as ch)
+
+;; A required Alien tool from its environment name, the checkout build, or PATH.
+(def- tool! ((key str) (local str) (name str)) -> str (!io !fs-ro !exec !try)
+  (or (ch/find-tool key local name) (error (cat key " not found (looked in " local " and on PATH)"))))
+
+;; The C compiler argv from CC, flags included; an invalid or missing selection is an error.
+(def- compiler! () -> (list str) (!io !fs-ro !exec !try)
+  (match (ch/resolve-cc-cmd "AT_ARENA")
+    ((ch/CcOk cmd) cmd)
+    ((ch/CcMissing r) (error (cat "C compiler not found: " r)))
+    ((ch/CcErr msg) (error msg))))
+
+;; Fails the suite with msg unless a command result has exit status zero.
+(def- ok! ((msg str) (r any)) -> i64 !io
+  (if (fx= (at r 0) 0) 0 (error (cat msg ": " (at r 1) (at r 2)))))
+
+;; True when x is the symbol named s; a string or a comment can never pass, because
+;; parse-lisp drops comments and keeps strings distinct from symbols.
+(def- sym? ((x any) (s str)) -> bool (and (symbolp x) (equal (str x) s)))
+
+;; Collects every parsed struct-layout form in x, quoted leaf source included.
+(def- struct-forms ((x any) (acc (list any))) -> (list any)
+  (if (pairp x)
+    (let ((a (if (and (pairp (cdr x)) (sym? (car x) "struct-layout")) (cons x acc) acc)))
+      (struct-forms (cdr x) (struct-forms (car x) a)))
+    acc))
+
+;; The one AtSubBundle form among forms; a second definition is a failure.
+(def- bundle-form ((forms (list any)) (found (list any))) -> any !io
+  (if (null forms)
+    (if (fx= (len found) 1) (car found) (error "AtSubBundle must be defined exactly once"))
+    (bundle-form (cdr forms)
+                 (if (sym? (car (cdr (car forms))) "atsubbundle") (cons (car forms) found) found))))
+
+;; Compares parsed fields with names exactly: same count, order and (name u64) shape.
+(def- fields-exact ((fields any) (names (list str))) -> i64 !io
+  (cond
+    ((and (null fields) (null names)) 0)
+    ((or (null fields) (null names) (not (pairp fields))) (error "AtSubBundle field count differs from the pinned 84"))
+    (t (let ((f (car fields)))
+         (if (and (pairp f) (fx= (len f) 2) (sym? (car f) (car names)) (sym? (car (cdr f)) "u64"))
+           (fields-exact (cdr fields) (cdr names))
+           (error (cat "AtSubBundle field differs from the pinned (name u64): " (car names))))))))
+
+;; The 84 u64 fields of AtSubBundle as parsed (symbols lowercased), so field n is at byte 8*n.
+(def- bundle-fields () -> (list str)
+  (list "emb_off" "lm_off" "layer_qkv_off" "layer_o_off" "layer_gu_off" "layer_down_off" "layer_decay_stride" "layers_decay_base" "nodecay_base" "layer_g1_off" "layer_g2_off" "layer_qn_off" "layer_kn_off" "layer_nodecay_stride" "gamma_f_off" "lora_layer_stride" "lora_aqkv_off" "lora_bq_off" "lora_bk_off" "lora_bv_off" "lora_ao_off" "lora_bo_off" "lora_agu_off" "lora_bg_off" "lora_bu_off" "lora_adown_off" "lora_bdown_off" "m_tok" "q_dim" "kv_dim" "qkv_dim" "v_pad" "chunk_rows" "fp8_qkv_off" "fp8_o_off" "fp8_gu_off" "fp8_down_off" "fp8_layer_stride" "fp8_act_buf_bytes" "p_h_l" "p_h_final" "p_dh_final" "p_dx_buf_a" "p_dx_buf_b" "p_inv_rms_f" "p_lp_ref" "p_row_metrics" "p_cos_tbl" "p_sin_tbl" "p_window_accum" "p_optim_sc0" "p_optim_sc1" "p_optim_state" "p_norm_partials" "p_total_bytes" "c_x_in" "c_x_mid" "c_inv_rms1" "c_inv_rms2" "c_qkv" "c_attn_o" "c_fa_m" "c_fa_logl" "c_gu" "c_q_raw" "c_k_raw" "c_inv_q" "c_inv_k" "c_u_qkv" "c_u_o" "c_u_gu" "c_u_down" "c_layer_bytes" "i_input_ids" "i_targets" "i_lp_old" "i_adv" "i_embed_runs" "i_scalars" "i_total_bytes" "n_decay" "n_nodecay" "n_train" "n_base"))
+
+;; Probe program linked against the production leaves; it reads results by byte offset.
+(def- probe-src () -> str
+  (cat
+    "(extern-c x-add \"at_as_add_u64\" ((a u64) (b u64) (out c-ptr) (n i64)) -> i64)\n"
+    "(extern-c x-mul \"at_as_mul_u64\" ((a u64) (b u64) (out c-ptr) (n i64)) -> i64)\n"
+    "(extern-c x-align \"at_as_align_up_u64\" ((n u64) (al u64) (out c-ptr) (m i64)) -> i64)\n"
+    "(extern-c x-carve \"at_as_carve_u64\" ((io3 c-ptr) (n i64) (raw u64)) -> i64)\n"
+    "(extern-c x-val \"at_as_validate_config\" ((cfg c-ptr) (n i64)) -> i64)\n"
+    "(extern-c x-sub \"at_as_compute_sublayouts\" ((cfg c-ptr) (cn i64) (out c-ptr) (on i64)) -> i64)\n"
+    "(extern-c x-plan \"at_as_compute_plan\" ((cfg c-ptr) (cn i64) (sub c-ptr) (sn i64) (pl c-ptr) (pn i64)) -> i64)\n"
+    "(extern-c x-calloc \"calloc\" ((n u64) (sz u64)) -> c-ptr)\n"
+    "(extern-c x-free \"free\" ((p c-ptr)) -> void)\n"
+    ";; Counts one failure when ok is false, naming the case.\n"
+    "(def- ck ((ok bool) (msg str)) -> i64 !io (if ok 0 (progn (print (cat \"FAIL \" msg)) 1)))\n"
+    ";; Adds n to the failure count in f.\n"
+    "(def- bump ((f int) (n i64)) -> i64 !ffi (progn (ffi-write-i32 f 0 (fx+ (ffi-read-i32 f 0) n)) 0))\n"
+    ";; Writes i32 slot idx of a config.\n"
+    "(def- si ((c int) (idx i64) (v i64)) -> i64 !ffi (progn (ffi-write-i32 c (fx* idx 4) v) 0))\n"
+    ";; Writes f32 slot idx of a config.\n"
+    "(def- sf ((c int) (idx i64) (v f64)) -> i64 !ffi (progn (ffi-write-i32 c (fx* idx 4) (fxand (f64->f32-bits v) 4294967295)) 0))\n"
+    ";; Builds the small valid config the removed Makefile witness used.\n"
+    "(def- cfg () -> int !ffi\n"
+    "  (let ((c (x-calloc 1 176)))\n"
+    "    (si c 0 2) (si c 1 176) (si c 4 1) (si c 5 64) (si c 6 128) (si c 7 1) (si c 8 1)\n"
+    "    (si c 9 128) (si c 10 128) (si c 11 1) (si c 13 -100) (si c 14 1) (si c 15 1)\n"
+    "    (si c 16 1) (si c 17 1) (si c 23 1) (si c 26 8192)\n"
+    "    (sf c 28 1e-5) (sf c 29 500000.0) (sf c 30 8.0) (sf c 31 1.0) (sf c 32 4.0)\n"
+    "    (sf c 34 0.2) (sf c 35 0.04) (sf c 36 0.1) (sf c 37 0.9) (sf c 38 0.95)\n"
+    "    (sf c 39 1e-8) (sf c 40 1.0) c))\n"
+    ";; Checks exact u64 values at byte offsets in the sublayout bundle.\n"
+    "(def- words ((p int) (rows (list any))) -> i64 (!io !ffi)\n"
+    "  (if (null rows) 0\n"
+    "    (fx+ (ck (u64= (ffi-read-u64 p (at (car rows) 0)) (at (car rows) 1))\n"
+    "             (cat \"bundle word at \" (str (at (car rows) 0))))\n"
+    "         (words p (cdr rows)))))\n"
+    ";; Exercises arithmetic, layout, plan, and short-slice rejection against the real leaves.\n"
+    "(def main () -> i64 (!io !ffi)\n"
+    "  (let* ((c (cfg)) (sub (x-calloc 1 672)) (plan (x-calloc 1 1136))\n"
+    "         (out (x-calloc 1 8)) (io3 (x-calloc 3 8)) (bad (x-calloc 1 176))\n"
+    "         (f (x-calloc 1 8)))\n"
+    "    (ffi-write-u64 out 0 77)\n"
+    "    (bump f (fx+ 0 (ck (and (fx= (x-add 18446744073709551615 1 out 8) 0)\n"
+    "                            (u64= (ffi-read-u64 out 0) 77)) \"add overflow untouched\")))\n"
+    "    (bump f (fx+ 0 (ck (and (fx= (x-mul 6 7 out 8) 1) (u64= (ffi-read-u64 out 0) 42)) \"mul\")))\n"
+    "    (bump f (fx+ 0 (ck (and (fx= (x-align 100 256 out 8) 1) (u64= (ffi-read-u64 out 0) 256)) \"align256\")))\n"
+    "    (bump f (fx+ 0 (ck (and (fx= (x-align 100 128 out 8) 1) (u64= (ffi-read-u64 out 0) 128)) \"align128\")))\n"
+    "    (bump f (fx+ 0 (ck (fx= (x-carve io3 24 100) 1) \"carve rc\")))\n"
+    "    (bump f (fx+ 0 (ck (and (u64= (ffi-read-u64 io3 0) 256) (u64= (ffi-read-u64 io3 8) 0)\n"
+    "                            (u64= (ffi-read-u64 io3 16) 256)) \"carve words\")))\n"
+    "    (ffi-write-u64 io3 0 18446744073709551487) (ffi-write-u64 io3 8 7) (ffi-write-u64 io3 16 9)\n"
+    "    (bump f (fx+ 0 (ck (and (fx= (x-carve io3 24 256) 0)\n"
+    "                            (u64= (ffi-read-u64 io3 0) 18446744073709551487)\n"
+    "                            (u64= (ffi-read-u64 io3 8) 7) (u64= (ffi-read-u64 io3 16) 9))\n"
+    "                       \"carve overflow untouched\")))\n"
+    "    (bump f (fx+ 0 (ck (fx= (x-val c 176) 0) \"validate\")))\n"
+    "    (bump f (fx+ 0 (ck (fx= (x-val c 175) -1) \"validate short\")))\n"
+    "    (bump f (fx+ 0 (ck (fx= (x-sub c 176 sub 671) -1) \"sub short\")))\n"
+    "    (bump f (fx+ 0 (ck (fx= (x-sub c 176 sub 672) 0) \"sub rc\")))\n"
+    "    (bump f (fx+ 0 (words sub (list (vec 0 0) (vec 8 8192) (vec 24 24576) (vec 48 57344) (vec 64 73728) (vec 112 74240) (vec 216 1) (vec 224 128) (vec 240 384) (vec 304 0) (vec 312 0) (vec 320 256) (vec 368 1536) (vec 424 5120) (vec 432 7168) (vec 440 0) (vec 472 1024) (vec 576 4096) (vec 584 0) (vec 592 4) (vec 624 64) (vec 632 512) (vec 640 73728) (vec 648 640) (vec 656 74368) (vec 664 0)))))\n"
+    "    (ffi-write-u64 plan 1128 12345)\n"
+    "    (bump f (fx+ 0 (ck (not (fx= (x-plan bad 176 sub 672 plan 1136) 0)) \"bad plan rc\")))\n"
+    "    (bump f (fx+ 0 (ck (u64= (ffi-read-u64 plan 1128) 12345) \"bad plan untouched\")))\n"
+    "    (bump f (fx+ 0 (ck (fx= (x-plan c 175 sub 672 plan 1136) -1) \"plan short cfg\")))\n"
+    "    (bump f (fx+ 0 (ck (fx= (x-plan c 176 sub 671 plan 1136) -1) \"plan short sub\")))\n"
+    "    (bump f (fx+ 0 (ck (fx= (x-plan c 176 sub 672 plan 1135) -1) \"plan short out\")))\n"
+    "    (bump f (fx+ 0 (ck (fx= (x-plan c 176 sub 672 plan 1136) 0) \"plan rc\")))\n"
+    "    (bump f (fx+ 0 (ck (and (fx= (ffi-read-i32 plan 0) 2) (fx= (ffi-read-i32 plan 4) 1136)\n"
+    "                            (u64= (ffi-read-u64 plan 232) 1351424)\n"
+    "                            (u64= (ffi-read-u64 plan 240) 64256)\n"
+    "                            (u64= (ffi-read-u64 plan 256) 256)\n"
+    "                            (u64= (ffi-read-u64 plan 1064) 1415680)\n"
+    "                            (u64= (ffi-read-u64 plan 1128) 1415680)) \"plan words\")))\n"
+    "    (si c 2 1) (si c 20 8) (sf c 27 16.0)\n"
+    "    (bump f (fx+ 0 (ck (fx= (x-val c 176) 0) \"lora validate\")))\n"
+    "    (bump f (fx+ 0 (ck (fx= (x-sub c 176 sub 672) 0) \"lora sub rc\")))\n"
+    "    (bump f (fx+ 0 (words sub (list (vec 120 10752) (vec 128 0) (vec 136 1536) (vec 200 9216) (vec 208 10240) (vec 640 10752) (vec 648 0) (vec 656 10752) (vec 664 74368)))))\n"
+    "    (x-free c) (x-free sub) (x-free plan) (x-free out) (x-free io3) (let ((n (ffi-read-i32 f 0))) (x-free f) n)))\n"))
+
+;; Builds the production leaves and probe in dir, then runs the probe.
+(def- run-probe ((alien str) (arun str) (verifier str) (cc (list str)) (dir str)) -> i64 (!io !fs-ro !fs-rw !exec)
+  (let* ((leaves (sh/path-join dir "at_arena_leaves.o"))
+         (src (sh/path-join dir "probe.aln"))
+         (obj (sh/path-join dir "probe.o"))
+         (bin (sh/path-join dir "probe"))
+         (alien-abs (if (equal (slice alien 0 1) "/") alien (sh/path-join (sh/cwd) alien))))
+    (ok! "build leaves"
+         (sh/exec-timeout 120 nil
+           (list arun "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                 "--src" "ext/ml/train/at_arena_leaves.aln" "--quoted-def" "xa-at-arena-leaves-src"
+                 "--out" leaves "--alien" alien-abs "--verifier" verifier) ""))
+    (write-file src (probe-src))
+    (ok! "build probe"
+         (sh/exec-timeout 120 nil (list alien "--target" (ch/host-target) "-O2" "--lib-dir" "lib" "--out-obj" obj "--file" src) ""))
+    (ok! "link probe"
+         (sh/exec-timeout 60 nil (append cc (list "-O2" obj leaves "-lpthread" "-ldl" "-lm" "-o" bin)) ""))
+    (ok! "run probe" (sh/exec-timeout 60 nil (list bin) ""))
+    0))
+
+(let ((alien (tool! "ALIEN" "build/alien" "alien"))
+      (cc (compiler!))
+      (src (read-file "ext/ml/train/at_arena_leaves.aln")))
+  (fields-exact (cdr (cdr (bundle-form (struct-forms (parse-lisp src) nil) nil))) (bundle-fields))
+  (sh/with-temp-dir "at_arena_layout_"
+    (lambda ((dir str))
+      (run-probe alien (tool! "ALIEN_RUN" "build/alien-run" "alien-run")
+                 (tool! "ALIEN_IR_VERIFY" "build/alien-ir-verify" "alien-ir-verify") cc dir)))
+  (print "AT_ARENA_LAYOUT_OK"))

@@ -1,6 +1,6 @@
 ;;; train_planner.aln -- Pure Static Zero-Fragmentation VRAM Arena Planner
 ;;; Pure (--caps none) deterministic 128-element / 256-byte aligned planner matching
-;;; ext/ml/train/at_arena_manifest.h and bench/verify/train/diff_planner_check.lean.
+;;; ext/ml/train/at_arena_leaves.aln and bench/verify/train/diff_planner_check.lean.
 
 (module train_planner
   (export align-up-256 align-up-128 align-up-64
@@ -141,7 +141,7 @@
              (fx+ (fx* 2 (align-up-128 (fx* iw r)))
                   (fx+ (align-up-128 (fx* r iw)) (align-up-128 (fx* h r))))))))
 
-  ;; Exact sequential sum of all 32 layer_work buffers (mirrors at_arena_manifest.h).
+  ;; Exact sequential sum of all 32 layer_work buffers (mirrors at_arena_leaves.aln).
   (def- calc-layer-work-bytes ((d ModelDims) (m i64) (r i64)) -> i64
     (let* ((h (modeldims-h d))
            (iw (modeldims-i d))

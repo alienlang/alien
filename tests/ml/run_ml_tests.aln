@@ -2623,6 +2623,7 @@
         (list "--strict-types") "xa-cli-main" "[ALL PASS]" modes)
       (run-alien-checks repo-dir
         (ml-alien-specs
+          ("at_arena_layout_test (672-byte training arena bundle and plan leaves)" "llm" "at_arena_layout_test" ok)
           ("m37_train_cuda_pure_aln_test (Pure-Alien PTX 7.8/8.5 + 32-export C11 ABI)" "llm" "m37_train_cuda_pure_aln_test" ok)
           ("m39_moe_cuda_pure_aln_test (Pure-Alien MoE PTX 7.4/8.5 + 12-export C11 ABI)" "llm" "m39_moe_cuda_pure_aln_test" ok)
           ("m38_dw_gpu_cuda_pure_aln_test (Pure-Alien DW-GPU PTX 7.8/8.5 + 46-export C11 ABI)" "llm" "m38_dw_gpu_cuda_pure_aln_test" ok))))))
