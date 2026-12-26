@@ -18,10 +18,10 @@ AR ?= ar
 
 AT_PTX_SRCS := $(ALIEN_LIB_DIR)/common_util.aln $(ALIEN_LIB_DIR)/ml/ptx_mods/ae_ptx_common.aln \
                $(ALIEN_LIB_DIR)/ml/cuda_ptx_util.aln \
-               $(ALIEN_LIB_DIR)/train_ptx_core.aln $(ALIEN_LIB_DIR)/train_ptx_norm.aln \
-               $(ALIEN_LIB_DIR)/train_ptx_loss_opt.aln $(ALIEN_LIB_DIR)/train_ptx_fa2_fwd.aln \
-               $(ALIEN_LIB_DIR)/train_ptx_fa2_bwd.aln $(ALIEN_LIB_DIR)/train_ptx_fp8.aln \
-               $(ALIEN_LIB_DIR)/train_ptx_fa3_sm90.aln $(ALIEN_LIB_DIR)/train_ptx_all.aln
+               $(ALIEN_LIB_DIR)/ptx_models_mods/train_ptx_core.aln $(ALIEN_LIB_DIR)/ptx_models_mods/train_ptx_norm.aln \
+               $(ALIEN_LIB_DIR)/ptx_models_mods/train_ptx_loss_opt.aln $(ALIEN_LIB_DIR)/ptx_models_mods/train_ptx_fa2_fwd.aln \
+               $(ALIEN_LIB_DIR)/ptx_models_mods/train_ptx_fa2_bwd.aln $(ALIEN_LIB_DIR)/ptx_models_mods/train_ptx_fp8.aln \
+               $(ALIEN_LIB_DIR)/ptx_models_mods/train_ptx_fa3_sm90.aln $(ALIEN_LIB_DIR)/ptx_models_mods/train_ptx_all.aln
 
 AT_ENG_SRCS := at_cuda_ffi.aln at_state.aln at_gemm.aln at_step_setup.aln \
                at_step.aln at_ops.aln at_engine.aln

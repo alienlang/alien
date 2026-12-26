@@ -19,9 +19,9 @@ AlienAudio-GPU is a standalone, zero-Python, 100% Pure-Alien (`.aln -> PTX`) Whi
   aligned host allocations (`posix_memalign`), EINTR-retrying POSIX `pread`,
   `O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC` regular-file open, checked 64-bit unsigned reads (`[0, 2^60 - 1]`),
   and zero post-`READY` C-heap/CUDA allocations.
-- Programmatic Dual-Architecture Tensor-Core PTX emitters (`lib/audio_gpu_ptx_*.aln`, 100% pure `--caps none`, reusing `lib/ml/cuda_ptx_util.aln` and `lib/ml/cuda_ops_mods/cuda_hopper_sm90a_isa.aln`):
-  - Ampere `sm_80` (`lib/audio_gpu_ptx_fa2_sm80.aln`): Register-resident FlashAttention-2 using `mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32` (`HMMA.168`), `cp.async.cg.shared.global` (`LDGSTS`) double-buffered KV (`46,080 B` SMEM), dynamic non-causal and causal interior-tile fast paths with tile-0 rescale skip, and shuffle-free `P@V` (`64` `HMMA.168` and `11` `LDGSTS` instructions per `ag_fa2_sm80_{0,1}` kernel, `0` stack / `0` spills across both CUDA 12.8 and 13.0 `ptxas`).
-  - Hopper `sm_90a` (`lib/audio_gpu_ptx_fa3_sm90a.aln`): Warp-specialized persistent FlashAttention-3 using
+- Programmatic Dual-Architecture Tensor-Core PTX emitters (`lib/ptx_models_mods/audio_gpu_ptx_*.aln`, 100% pure `--caps none`, reusing `lib/ml/cuda_ptx_util.aln` and `lib/ml/cuda_ops_mods/cuda_hopper_sm90a_isa.aln`):
+  - Ampere `sm_80` (`lib/ptx_models_mods/audio_gpu_ptx_fa2_sm80.aln`): Register-resident FlashAttention-2 using `mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32` (`HMMA.168`), `cp.async.cg.shared.global` (`LDGSTS`) double-buffered KV (`46,080 B` SMEM), dynamic non-causal and causal interior-tile fast paths with tile-0 rescale skip, and shuffle-free `P@V` (`64` `HMMA.168` and `11` `LDGSTS` instructions per `ag_fa2_sm80_{0,1}` kernel, `0` stack / `0` spills across both CUDA 12.8 and 13.0 `ptxas`).
+  - Hopper `sm_90a` (`lib/ptx_models_mods/audio_gpu_ptx_fa3_sm90a.aln`): Warp-specialized persistent FlashAttention-3 using
     `cp.async.bulk.tensor.3d` (`UTMALDG`) TMA 3D bulk loads, 3-stage `mbarrier` KV ring (`114,752 B` SMEM),
     `setmaxnreg` `40`/`232` register pools (`Used 168 registers`, `rpool = 168 == 168`,
     `128*40 + 256*232 = 64,512 <= 65,536`, no `.maxnreg`), interior-tile fast path for tiles `0..10`
@@ -30,15 +30,15 @@ AlienAudio-GPU is a standalone, zero-Python, 100% Pure-Alien (`.aln -> PTX`) Whi
     and `2` `USETMAXREG` instructions inside `ag_fa3_sm90a_encoder_kernel`, `0` stack / `0` spills across
     both CUDA 12.8 and 13.0 `ptxas`).
 - Fused Pure-Alien PTX GPU audio frontend & 128-bit vectorized elementwise kernels
-  (`lib/audio_gpu_ptx_mel_conv.aln`): periodic Hann window, exact 400-point DFT (201 frequency bins),
+  (`lib/ptx_models_mods/audio_gpu_ptx_mel_conv.aln`): periodic Hann window, exact 400-point DFT (201 frequency bins),
   128-bin Slaney Mel filterbank, `int64` 200-sample single-reflection boundary indexing with exact halo
   validation for both single-chunk and two-pass bounded-GPU-VRAM long-form streaming
   (`AG_DEC_LONGFORM_WINDOW`, supporting full 480,000+400 halo windows even at `max_batch = 1` and exact
   partial-tail frame strides; the standalone CLI decodes WAV into host RAM before streaming bounded windows
   to GPU), plus 128-bit `v4.u32` warp-per-row 0-SMEM/0-barrier LayerNorm (`8 rows/CTA`), Residual Add,
   GELU+Pos, QKV Split, and Cross-KV Scatter.
-- Fused Pure-Alien PTX CUDA-Graph Encoder + Decoder (`lib/audio_gpu_ptx_decode_gemv.aln`,
-  `lib/audio_gpu_ptx_flash_decode.aln`, `lib/audio_gpu_ptx_logits_beam.aln`,
+- Fused Pure-Alien PTX CUDA-Graph Encoder + Decoder (`lib/ptx_models_mods/audio_gpu_ptx_decode_gemv.aln`,
+  `lib/ptx_models_mods/audio_gpu_ptx_flash_decode.aln`, `lib/ptx_models_mods/audio_gpu_ptx_logits_beam.aln`,
   `ext/ml/audio_gpu/audio_engine.aln`, `ext/ml/audio_gpu/audio_lt_cache.aln`): pre-`READY` captured
   Encoder + 32-layer Cross-KV CUDA Graphs (stage-coverage audited via `cuGraphKernelNodeGetParams_v2` over
   all 32 distinct Cross-KV layer destinations before instantiation), inline pre-`READY` 16-heuristic

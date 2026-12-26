@@ -41,8 +41,8 @@ AS_PTX_SRCS := as_ptx_common.aln as_ptx_setup.aln as_ptx_signals.aln as_ptx_norm
 AS_ENG_SRCS := as_cuda_ffi.aln as_quar.aln as_st.aln as_ckpt.aln as_fsm_json.aln as_fsm_nfa.aln as_fsm_dfa.aln as_fsm_host.aln \
                as_launch.aln as_launch_tp.aln as_launch_diag.aln as_engine_mem.aln as_engine_step.aln as_host_engine.aln
 AS_LIB_DEPS := $(ALIEN_LIB)/sjson.aln $(ALIEN_LIB)/json_scan.aln \
-               $(ALIEN_LIB)/ptx_emit_cabi.aln $(ALIEN_LIB)/ptx_emit_cabi_verify.aln \
-               $(ALIEN_LIB)/ptx_emit_sm90a.aln $(ALIEN_LIB)/gpu_verify_sm90a.aln \
+               $(ALIEN_LIB)/ptx_mods/ptx_emit_cabi.aln $(ALIEN_LIB)/ptx_mods/ptx_emit_cabi_verify.aln \
+               $(ALIEN_LIB)/ptx_mods/ptx_emit_sm90a.aln $(ALIEN_LIB)/ptx_mods/gpu_verify_sm90a.aln \
                $(ALIEN_LIB)/ml/gpu_ir.aln $(ALIEN_LIB)/ml/math_pure.aln \
                $(ALIEN_LIB)/ml/ptx_mods/ptx_verify_o2.aln $(ALIEN_LIB)/ml/ptx_mods/ptx_verify_isa.aln \
                $(ALIEN_LIB)/ml/ptx_mods/ptx_parse.aln

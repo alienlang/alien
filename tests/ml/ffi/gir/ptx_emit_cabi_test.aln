@@ -1,4 +1,4 @@
-;;; tests/ml/ffi/gir/ptx_emit_cabi_test.aln -- Unit tests for lib/ptx_emit_cabi.aln (C-ABI multi-entry GIR -> PTX 7.0+ compiler).
+;;; tests/ml/ffi/gir/ptx_emit_cabi_test.aln -- Unit tests for lib/ptx_mods/ptx_emit_cabi.aln (C-ABI multi-entry GIR -> PTX 7.0+ compiler).
 
 (import ptx_emit_cabi :as cg)
 (import ptx_emit_cabi_verify :as cv)

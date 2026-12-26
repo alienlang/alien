@@ -1,6 +1,6 @@
 ;;; bench/ml/bench_p1b_frontier_train4b.aln -- Pure-Alien Suite 4B Training Engine
 ;;; Paired 6L Llama-105M (L=6, D=768, H=12, Hkv=4, Dh=64, FF=2048, V=50304, B=8, S=512)
-;;; using 100% frozen lib/train_ptx_all.aln bundles (mtc, mtf2, mtf3) + cuBLASLt.
+;;; using 100% frozen lib/ptx_models_mods/train_ptx_all.aln bundles (mtc, mtf2, mtf3) + cuBLASLt.
 ;;; Implements Phase 1 (500-step paired convergence) and Phase 2 (10-step steady-state
 ;;; CUDA Graph replay with full AdamW state restore including persisted b1^t/b2^t
 ;;; buffers and 2-cycle restore-and-replay qualification).

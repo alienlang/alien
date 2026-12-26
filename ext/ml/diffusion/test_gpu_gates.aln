@@ -1,7 +1,7 @@
 ;;; ext/ml/diffusion/test_gpu_gates.aln -- Pure-Alien Driver-API Dual-Arch (A100 + H100) GPU Gate Suite.
 ;;;
 ;;; Zero nvcc, zero libcudart, zero .cu/.cuh. Verifies emitted PTX 7.0 (sm_80) and PTX 8.5 (sm_90a)
-;;; kernels from lib/diffusion_ptx_*.aln directly via CUDA Driver API + h100_cu_driver.c:
+;;; kernels from lib/ptx_models_mods/diffusion_ptx_*.aln directly via CUDA Driver API + h100_cu_driver.c:
 ;;;   1. RGB8 nonfinite guard (NaN -> 0, -Inf -> 0, +Inf -> 255, diffusers double-BF16 round-trip)
 ;;;   2. FlowMatchEuler exact BF16 rounding (AD_STATE_BF16 vs AD_STATE_FP32)
 ;;;   3. DPM-Solver++ 2M order-1 nullptr safety (prev_x0_in == 0, prev_x0_out == 0 on terminal step)

@@ -1,7 +1,7 @@
 ;;; ext/ml/hopper/h100_b2_embed_fa.aln -- Pure-Alien GIR Hopper sm_90a WGMMA Varlen FlashAttention.
 ;;;
 ;;; 100% pure (--caps none, zero raw PTX strings, zero .local, zero bra.uni). Emits all 4 Hopper
-;;; sm_90a WGMMA varlen BF16 FlashAttention CabiKernels via lib/ptx_emit_cabi.aln:
+;;; sm_90a WGMMA varlen BF16 FlashAttention CabiKernels via lib/ptx_mods/ptx_emit_cabi.aln:
 ;;;   * k_h100_embed_varlen_fa_bf16_d64_c{0,1}  (256T = 2 WGs, Br=128, Bc=128, m64n128k16 SS + 8x m64n64k16 RS, 82944 B dyn SMEM)
 ;;;   * k_h100_embed_varlen_fa_bf16_d128_c{0,1} (128T = 1 WG,  Br=64,  Bc=64,  8x m64n64k16 SS + 8x m64n64k16 RS, 82944 B dyn SMEM)
 ;;; Preserves GQA, d_bad/inline cu_seqlens validation + NaN fill, unaligned scalar fallback,

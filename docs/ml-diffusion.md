@@ -38,8 +38,8 @@ For full architectural contracts, invariants, and proof specifications, see [ALI
     unknown fallback, consecutive `<unk>` fusion, and length 512 padding.
   - `diff_ffi.aln`: Bounds-checked direct `extern-c` bindings to `libalien_diffusion_cuda.so` validating `int32` narrowing and overflow invariants across every FFI call, with zero C bridge glue.
   - `diff_cli.aln`: Standalone native CLI supporting text-to-image, class-conditional DiT generation, deterministic PRNG latent sampling (MINSTD `z0` for standalone CLI runs; matched `.safetensors` `--cond` `z0` for Gate A parity and Gate B benchmarks), `--tokenize-only` verification, [`lib/png.aln`](../lib/png.aln) RGB8 PNG output, and built-in timed benchmarking (`--bench-include-rgb8`).
-- **Pure-Alien GPU Engine (`lib/diffusion_ptx_*.aln`, `ext/ml/diffusion/ad_*.aln`, `ext/ml/diffusion/ad_exports.map`)**:
-  - **Zero `nvcc`, zero `libcudart`, zero `.cu`/`.cuh` files (`-10,967` CUDA LOC retired):** All 67 GPU kernels (63 `sm_80` PTX 7.0 + 4 `sm_90a` PTX 8.5) are emitted by 11 `--caps none` pure modules in flat `lib/diffusion_ptx_*.aln` (`core` 38 kernels, `vae_text` 20 kernels, `flash` 5 kernels, `sm90` 4 kernels) and verified under `ptxas -O3` with `0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads`.
+- **Pure-Alien GPU Engine (`lib/ptx_models_mods/diffusion_ptx_*.aln`, `ext/ml/diffusion/ad_*.aln`, `ext/ml/diffusion/ad_exports.map`)**:
+  - **Zero `nvcc`, zero `libcudart`, zero `.cu`/`.cuh` files (`-10,967` CUDA LOC retired):** All 67 GPU kernels (63 `sm_80` PTX 7.0 + 4 `sm_90a` PTX 8.5) are emitted by 11 `--caps none` pure modules in flat `lib/ptx_models_mods/diffusion_ptx_*.aln` (`core` 38 kernels, `vae_text` 20 kernels, `flash` 5 kernels, `sm90` 4 kernels) and verified under `ptxas -O3` with `0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads`.
   - **Pure-Alien Host Engine (`ext/ml/diffusion/ad_*.aln`):** Reuses shared `ext/ml/hopper/h100_cu_driver.c`
     (`-DALIEN_H100_DRV_ONLY`, `+6` C LOC for per-DSO static registry BSS, 3 hidden accessors, and 2 C-stack
     cancellation wrappers) across `mod_id` 1..4 and exports the exact 19 `ad_*` C-ABI symbols

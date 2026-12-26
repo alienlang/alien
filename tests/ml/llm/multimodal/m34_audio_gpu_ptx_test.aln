@@ -1,5 +1,5 @@
 ;;; tests/ml/llm/multimodal/m34_audio_gpu_ptx_test.aln -- CPU-only test for Pure-Alien Whisper-large-v3 dual-arch PTX emitters.
-;;; Verifies all 7 pure (--caps none + zero-capability source audit) lib/audio_gpu_ptx_*.aln modules,
+;;; Verifies all 7 pure (--caps none + zero-capability source audit) lib/ptx_models_mods/audio_gpu_ptx_*.aln modules,
 ;;; exact sm_80 (60 entries) and sm_90a (61 entries) PTX emission, zero .local / zero bra.uni, and ISA ops.
 
 (import str :as s)
@@ -72,13 +72,13 @@
                          (s/contains p80 "ld.global.v2.f32"))
                     "sm_90a FA3 TMA + WGMMA + setmaxnreg 40/232 (no .maxnreg) + interior fast-paths + vectorized PTX"))
          (f10 (check-caps-none-list
-                (list "lib/audio_gpu_ptx_bundle.aln"
-                      "lib/audio_gpu_ptx_mel_conv.aln"
-                      "lib/audio_gpu_ptx_decode_gemv.aln"
-                      "lib/audio_gpu_ptx_flash_decode.aln"
-                      "lib/audio_gpu_ptx_logits_beam.aln"
-                      "lib/audio_gpu_ptx_fa2_sm80.aln"
-                      "lib/audio_gpu_ptx_fa3_sm90a.aln")
+                (list "lib/ptx_models_mods/audio_gpu_ptx_bundle.aln"
+                      "lib/ptx_models_mods/audio_gpu_ptx_mel_conv.aln"
+                      "lib/ptx_models_mods/audio_gpu_ptx_decode_gemv.aln"
+                      "lib/ptx_models_mods/audio_gpu_ptx_flash_decode.aln"
+                      "lib/ptx_models_mods/audio_gpu_ptx_logits_beam.aln"
+                      "lib/ptx_models_mods/audio_gpu_ptx_fa2_sm80.aln"
+                      "lib/ptx_models_mods/audio_gpu_ptx_fa3_sm90a.aln")
                 0))
          (tot (fx+ f0 (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 (fx+ f5 (fx+ f6 (fx+ f7 (fx+ f8 (fx+ f9 f10))))))))))))
     (if (fx= tot 0)

@@ -12,11 +12,11 @@ CC ?= cc
 EXTRA_LDFLAGS ?=
 CUDA_LIB_FLAGS ?= -lcuda -lcublasLt
 
-VLM_PTX_SRCS := $(ALIEN_LIB_DIR)/vlm_ptx_preproc.aln $(ALIEN_LIB_DIR)/vlm_ptx_ops.aln \
-	$(ALIEN_LIB_DIR)/vlm_ptx_rope.aln $(ALIEN_LIB_DIR)/vlm_ptx_flash.aln \
-	$(ALIEN_LIB_DIR)/vlm_ptx_siglip_flash.aln $(ALIEN_LIB_DIR)/vlm_ptx_decode.aln \
-	$(ALIEN_LIB_DIR)/vlm_ptx_sampler.aln $(ALIEN_LIB_DIR)/vlm_ptx_sm90.aln \
-	$(ALIEN_LIB_DIR)/vlm_ptx_all.aln
+VLM_PTX_SRCS := $(ALIEN_LIB_DIR)/ptx_models_mods/vlm_ptx_preproc.aln $(ALIEN_LIB_DIR)/ptx_models_mods/vlm_ptx_ops.aln \
+	$(ALIEN_LIB_DIR)/ptx_models_mods/vlm_ptx_rope.aln $(ALIEN_LIB_DIR)/ptx_models_mods/vlm_ptx_flash.aln \
+	$(ALIEN_LIB_DIR)/ptx_models_mods/vlm_ptx_siglip_flash.aln $(ALIEN_LIB_DIR)/ptx_models_mods/vlm_ptx_decode.aln \
+	$(ALIEN_LIB_DIR)/ptx_models_mods/vlm_ptx_sampler.aln $(ALIEN_LIB_DIR)/ptx_models_mods/vlm_ptx_sm90.aln \
+	$(ALIEN_LIB_DIR)/ptx_models_mods/vlm_ptx_all.aln
 VLM_ENGINE_SRCS := vlm_cuda_ffi.aln vlm_state.aln vlm_mrope.aln vlm_gemm.aln \
 	vlm_json_strict.aln vlm_safetensors.aln vlm_vit.aln vlm_decode.aln \
 	vlm_llm.aln vlm_engine.aln

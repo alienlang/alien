@@ -3,7 +3,7 @@
 ;;;
 ;;; Verifies:
 ;;; 1. Zero .cu/.cuh files remain in ext/ml/train/, zero nvcc/libcudart in Makefile.
-;;; 2. All 8 PTX emitter modules in lib/train_ptx_*.aln are --caps none pure, zero bra.uni/.local/%pm0/%pm1.
+;;; 2. All 8 PTX emitter modules in lib/ptx_models_mods/train_ptx_*.aln are --caps none pure, zero bra.uni/.local/%pm0/%pm1.
 ;;; 3. All 57 kernels compile with 0 bytes stack frame & 0 spills across 96 ptxas -O3 compilations (when ptxas exists).
 ;;; 4. Pure-Alien libalien_train_cuda.so links cleanly with exact 32 at_* exports, DF_1_NODELETE, zero libcudart.
 ;;; 5. Live C11 ABI + mock CUDA Driver + mock cuBLASLt test exercises all 32 exports:
@@ -464,9 +464,9 @@
 
   ;; 2. All 8 PTX emitter modules are --caps none pure
   (check-caps-none alien
-    (list "lib/train_ptx_core.aln" "lib/train_ptx_norm.aln" "lib/train_ptx_loss_opt.aln"
-          "lib/train_ptx_fa2_fwd.aln" "lib/train_ptx_fa2_bwd.aln" "lib/train_ptx_fp8.aln"
-          "lib/train_ptx_fa3_sm90.aln" "lib/train_ptx_all.aln"))
+    (list "lib/ptx_models_mods/train_ptx_core.aln" "lib/ptx_models_mods/train_ptx_norm.aln" "lib/ptx_models_mods/train_ptx_loss_opt.aln"
+          "lib/ptx_models_mods/train_ptx_fa2_fwd.aln" "lib/ptx_models_mods/train_ptx_fa2_bwd.aln" "lib/ptx_models_mods/train_ptx_fp8.aln"
+          "lib/ptx_models_mods/train_ptx_fa3_sm90.aln" "lib/ptx_models_mods/train_ptx_all.aln"))
 
   ;; 3. Structural PTX checks & ptxas -O3 0-stack / 0-spill verification across all 57 kernels (96 compilations)
   (let* ((m1 (tptx/train-core-ptx-str)) (m2 (tptx/train-fa2-ptx-str))
