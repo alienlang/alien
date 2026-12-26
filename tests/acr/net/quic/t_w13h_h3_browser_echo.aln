@@ -160,6 +160,20 @@
                  (and (fx= (h3/h3-scan-data-bytes (list w)) -1) (fx= (h3/h3-scan-data-bytes (chunks-of w 1 0 nil)) -1))))))
     (and (funcall bad "ffffffffffffffff") (funcall bad "00ffffffffffffffff") (funcall bad "04") (funcall bad "05"))))
 
+;; True for the frame types that RFC 9114 allows on no request stream: CANCEL_PUSH, SETTINGS, PUSH_PROMISE, GOAWAY and
+;; MAX_PUSH_ID (Section 7.2), and those left over from HTTP/2 (Section 7.2.8).
+(def- control-only ((ty i64)) -> bool
+  (case ty ((3 4 5 7 13 2 6 8 9) t) (t nil)))
+
+;; An empty frame of each type ty .. 63 behind a response: refused by the scanner, and by the final check with the error
+;; for a frame out of place (261, or 264 for a server push), exactly when it is a control frame.
+(def- types-ok ((wire str) (ty i64)) -> bool
+  (or (fx= ty 64)
+      (let* ((w (cat wire (bytes-byte ty) (bytes-byte 0))) (bad (control-only ty)))
+        (and (eq bad (fx= (h3/h3-scan-data-bytes (chunks-of w 5 0 nil)) -1))
+             (fx= (h3/h3-request-frame-check w t) (cond ((fx= ty 5) 264) (bad 261) (t 0)))
+             (types-ok wire (fx+ ty 1))))))
+
 ;; The streaming scanner sees the same DATA bytes however frame headers and payloads are split across chunks,
 ;; skipping HEADERS, interim and trailer sections and unknown frame types, and flags an overflowing length varint.
 (def- scanner-checks () -> i64
@@ -168,6 +182,7 @@
                     (h3/h3-encode-frame (h3/H3Data (pattern 5 300))) (h3/h3-encode-frame (h3/H3Data ""))
                     (h3/h3-encode-frame (h3/H3Data (pattern 6 70))) (h3/h3-encode-frame (h3/H3Unknown 1000000 ""))
                     (funcall hdr "200"))))
+    (check "exactly the control frames are refused" (types-ok wire 0))
     (check "scanner counts every two-way split" (splits-ok wire 370 0))
     (check "scanner counts byte-at-a-time chunks" (fx= (h3/h3-scan-data-bytes (chunks-of wire 1 0 nil)) 370))
     (check "scanner counts 7-byte chunks" (fx= (h3/h3-scan-data-bytes (chunks-of wire 7 0 nil)) 370))

@@ -1,0 +1,298 @@
+;;; tests/acr/acr_pool_coord_program.aln -- The coordinator of lib/acr_http_pool.aln on seeded requests of many callers
+;;; Built by t106_acr_pool_coord.aln with a copy of the pool that has a longer export list. This process takes the
+;;; place of the coordinator's loop: it calls the shipped handler of each command and sees the state after it. The
+;;; callers are actors that report what they are told and end when they are killed. One seed fixes one schedule of
+;;; checkouts, connects that work or fail, releases, second releases, cancelled waits and killed callers.
+;;; After every step:
+;;;   1. Each used HTTP/1.1 slot, each open HTTP/2 connect and each stream belongs to exactly one lease. Only the lease
+;;;      of a stream may outlive its connection, when that one died. A killed caller holds none.
+;;;   2. No origin has more connections, and no connection more streams, than the pool allows.
+;;;   3. Nobody waits while there is room, and only running callers wait.
+;;;   4. A caller is told of a checkout exactly when it gets a lease. A caller that gave up is not told any more.
+;;; At the end all callers are done or killed. Then closing the pool leaves nothing.
+
+(import acr_http_pool :as hp)
+(import acr_h2 :as h2)
+(import acr_supervisor :as sup)
+
+;; What caller i was told, or that it saw everything up to a mark.
+(data Heard (Granted (i i64) (tok i64)) (Refused (i i64) (tok i64)) (Saw (mark i64)))
+
+;; The state, the callers, what they wait for as token -> (caller . origin), what each token holds for the test, the
+;; generator, the next token and counters: grants, kills, failed connects.
+(struct Net
+  (st hp/PoolSt) (callers (map i64 (pid hp/PoolReply))) (waits (map i64 (pair i64 str))) (seed i64) (tok i64)
+  (grants i64) (kills i64) (fails i64))
+
+;; Abort with label unless ok holds.
+(def- check ((label str) (ok bool)) -> bool (if ok t (error (cat "pool FAIL: " label))))
+
+;; Next state of the generator, 31 bits, and a number in [0, n) from it.
+(def- next-seed ((s i64)) -> i64 (fxand (fx+ (fx* s 1103515245) 12345) 2147483647))
+(def- pick ((s i64) (n i64)) -> i64 (fxmod (fxshr s 9) n))
+
+;; Caller i passes on what it hears.
+(def- caller ((i i64) (to (pid Heard))) -> sym !actors
+  (recv-match
+    ((hp/PoolAck mark _) (send to (Saw mark)) (caller i to))
+    ((hp/CheckoutFresh tok _) (send to (Granted i tok)) (caller i to))
+    ((hp/CheckoutTcp tok _) (send to (Granted i tok)) (caller i to))
+    ((hp/CheckoutH2Use tok _ _ _) (send to (Granted i tok)) (caller i to))
+    ((hp/CheckoutH2Connect tok _) (send to (Granted i tok)) (caller i to))
+    ((hp/CheckoutDenied tok _) (send to (Refused i tok)) (caller i to))
+    (_ (caller i to))))
+
+;; A client of HTTP/2 whose connection is over already, so that closing it takes no time.
+(def- client () -> h2/H2Client !actors
+  (let (((p (pid h2/H2ClientCmd)) (spawn (lambda () 'done) nil))) (h2/make-h2client p "a.test" "http")))
+
+;; ---------------------------------------------------------------------------
+;; Checks
+;; ---------------------------------------------------------------------------
+
+;; Leases of origin o: HTTP/1.1, connects, and streams of slot sid, or of all when sid is -1.
+(def- count-in ((ls (list hp/PoolLease)) (o str) (kind i64) (sid i64) (acc i64)) -> i64
+  (if (null ls) acc
+    (count-in (cdr ls) o kind sid
+      (fx+ acc
+        (match (car ls)
+          ((hp/LeaseH1 x _) (if (and (fx= kind 0) (equal x o)) 1 0))
+          ((hp/LeaseH2Conn x) (if (and (fx= kind 1) (equal x o)) 1 0))
+          ((hp/LeaseH2Stream x s) (if (and (fx= kind 2) (equal x o) (or (fx= sid -1) (fx= s sid))) 1 0)))))))
+
+;; All leases of st, by holder.
+(def- leases ((m (map (pid hp/PoolReply) (map i64 hp/PoolLease))) (ks (list (pid hp/PoolReply)))
+              (acc (list hp/PoolLease)))
+    -> (list hp/PoolLease)
+  (if (null ks) acc (leases m (cdr ks) (append (values-of (get m (car ks)) (map-keys (get m (car ks))) nil) acc))))
+(def- values-of ((m (map i64 hp/PoolLease)) (ks (list i64)) (acc (list hp/PoolLease))) -> (list hp/PoolLease)
+  (if (null ks) acc (values-of m (cdr ks) (cons (get m (car ks)) acc))))
+
+;; Every slot of ss has as many streams as leases, and not more than two.
+(def- slots-ok ((ss (list hp/H2Slot)) (ls (list hp/PoolLease)) (o str)) -> bool
+  (if (null ss) t
+    (let ((n (hp/h2slot-in-flight (car ss))))
+      (check "the streams of a connection are its leases" (fx= n (count-in ls o 2 (hp/h2slot-id (car ss)) 0)))
+      (check "no connection has too many streams" (fx<= n 2))
+      (check "a connection that ends has a stream left" (or (not (hp/h2slot-draining (car ss))) (fx> n 0)))
+      (slots-ok (cdr ss) ls o))))
+
+;; Connections that take new streams, and whether one has room.
+(def- open-slots ((ss (list hp/H2Slot)) (acc i64)) -> i64
+  (if (null ss) acc (open-slots (cdr ss) (if (hp/h2slot-draining (car ss)) acc (fx+ acc 1)))))
+(def- room-p ((ss (list hp/H2Slot))) -> bool
+  (and (not (null ss)) (or (and (not (hp/h2slot-draining (car ss))) (fx< (hp/h2slot-in-flight (car ss)) 2))
+                           (room-p (cdr ss)))))
+
+;; Every waiter of ws is one that the test knows to wait for o.
+(def- waiters-ok ((w Net) (ws (list (pair (pid hp/PoolReply) i64))) (o str)) -> bool
+  (or (null ws)
+      (let ((x (get (net-waits w) (cdr (car ws)))))
+        (check "only a running caller waits" (and (not (null x)) (equal (cdr x) o)
+                                                  (equal (get (net-callers w) (car x)) (car (car ws)))))
+        (waiters-ok w (cdr ws) o))))
+
+;; Origins os of the state.
+(def- origins-ok ((w Net) (os (list str)) (ls (list hp/PoolLease))) -> bool
+  (or (null os)
+      (let* ((k (car os)) (o (get (hp/poolst-origins (net-st w)) k)) (ss (hp/originst-h2-slots o))
+             (conn (hp/originst-h2-connecting o)) (act (hp/originst-active o))
+             (live (open-slots ss 0)))
+        (check (cat "used slots are leases: " (str act)) (fx= act (count-in ls k 0 -1 0)))
+        (check (cat "open connects are leases: " (str conn)) (fx= conn (count-in ls k 1 -1 0)))
+        (slots-ok ss ls k)
+        (check "not too many connections" (and (fx<= act 2) (fx<= (fx+ live conn) 2)))
+        (check "nobody waits for a free slot" (or (null (hp/originst-waiters o)) (fx= act 2)))
+        (check "nobody waits for a free stream"
+               (or (null (hp/originst-h2-waiters o)) (and (not (room-p ss)) (or (fx> conn 0) (fx= live 2)))))
+        (waiters-ok w (hp/originst-waiters o) k)
+        (waiters-ok w (hp/originst-h2-waiters o) k)
+        (origins-ok w (cdr os) ls))))
+
+;; The lease of caller i for tok, or nil.
+(def- lease-of ((w Net) (i i64) (tok i64)) -> (? hp/PoolLease)
+  (let ((m (get-or (hp/poolst-leases (net-st w)) (get (net-callers w) i) nil))) (if (null m) nil (get-or m tok nil))))
+
+;; Take what the callers heard before the mark of all of them. A grant must be one that was waited for, and a lease now.
+(def- hear ((w Net) (n i64)) -> Net !actors
+  (if (fx= n 0) w
+    (recv-match
+      ((Saw _) (hear w (fx- n 1)))
+      ((Granted i tok)
+       (check "only who asked is told" (has (net-waits w) tok))
+       (check "who is told has a lease" (not (null (lease-of w i tok))))
+       (hear (net-with-grants (net-with-waits w (del (net-waits w) tok)) (fx+ (net-grants w) 1)) n))
+      ((Refused i tok) (hear (net-with-waits w (del (net-waits w) tok)) n))
+      ((:after 5000) (error "pool FAIL: a caller does not answer")))))
+
+;; Marks for the callers from i on.
+(def- marks ((w Net) (i i64)) -> bool !actors
+  (or (fx= i 4) (progn (send (get (net-callers w) i) (hp/PoolAck i t)) (marks w (fx+ i 1)))))
+
+;; Slot sid of ss, or nil.
+(def- slot-of ((ss (list hp/H2Slot)) (sid i64)) -> (? hp/H2Slot)
+  (cond ((null ss) nil) ((fx= (hp/h2slot-id (car ss)) sid) (car ss)) (t (slot-of (cdr ss) sid))))
+
+;; A connection of olds that ends got no new stream in news.
+(def- ending-ok ((olds (list hp/H2Slot)) (news (list hp/H2Slot))) -> bool
+  (or (null olds)
+      (let ((n (slot-of news (hp/h2slot-id (car olds)))))
+        (check "a connection that ends takes no new stream"
+          (or (null n) (not (hp/h2slot-draining (car olds)))
+              (and (hp/h2slot-draining n) (fx<= (hp/h2slot-in-flight n) (hp/h2slot-in-flight (car olds))))))
+        (ending-ok (cdr olds) news))))
+(def- endings ((old hp/PoolSt) (st hp/PoolSt) (os (list str))) -> bool
+  (or (null os)
+      (progn
+        (ending-ok (hp/originst-h2-slots (get (hp/poolst-origins old) (car os)))
+                   (hp/originst-h2-slots (get (hp/poolst-origins st) (car os))))
+        (endings old st (cdr os)))))
+
+;; The state st after a step, with everything checked.
+(def- settle ((w0 Net) (st hp/PoolSt)) -> Net !actors
+  (let ((w1 (net-with-st w0 st)))
+    (endings (net-st w0) st (map-keys (hp/poolst-origins (net-st w0))))
+    (marks w1 0)
+    (let* ((w (hear w1 4)) (m (hp/poolst-leases st)))
+      (origins-ok w (map-keys (hp/poolst-origins st)) (leases m (map-keys m) nil))
+      (check "everybody who waits is in a queue"
+             (fx= (len (net-waits w)) (queued st (map-keys (hp/poolst-origins st)) 0)))
+      w)))
+(def- queued ((st hp/PoolSt) (os (list str)) (acc i64)) -> i64
+  (if (null os) acc
+    (let ((o (get (hp/poolst-origins st) (car os))))
+      (queued st (cdr os) (fx+ acc (fx+ (len (hp/originst-waiters o)) (len (hp/originst-h2-waiters o))))))))
+
+;; ---------------------------------------------------------------------------
+;; Steps
+;; ---------------------------------------------------------------------------
+
+;; A new caller i.
+(def- join ((w Net) (i i64)) -> Net !actors
+  (let (((me (pid Heard)) (self))) (net-with-callers w (put (net-callers w) i (spawn caller (list i me))))))
+
+;; Caller i asks for a slot (h2-p nil) or a stream at origin o.
+(def- ask ((w Net) (i i64) (o str) (h2-p bool)) -> Net (!io !actors !try)
+  (let ((tok (net-tok w)))
+    (settle (net-with-waits (net-with-tok w (fx+ tok 1)) (put (net-waits w) tok (cons i o)))
+      (hp/coord-checkout (net-st w) o h2-p (get (net-callers w) i) tok))))
+
+;; Caller i is done with tok, by r: a slot comes back open or closed, a connect works or fails, a stream ends well, the
+;; last one of its connection, or with the connection.
+(def- finish ((w Net) (i i64) (tok i64) (r i64)) -> Net (!io !actors !try)
+  (let ((p (get (net-callers w) i)) (st (net-st w)))
+    (match (lease-of w i tok)
+      ((hp/LeaseH1 o _)
+       (settle w (hp/coord-release-h1 st o
+                                      (if (fx= (fxmod r 2) 0) nil (hp/IdleTcp (fx+ 1000000000 tok) 1000000000000000000))
+                                      t nil nil "" p tok)))
+      ((hp/LeaseH2Conn o)
+       (let* ((bad (fx= (fxmod r 3) 0)) (t2 (net-tok w))
+              (w1 (net-with-waits (net-with-tok w (fx+ t2 1)) (put (net-waits w) t2 (cons i o)))))
+         (settle (if bad (net-with-fails w1 (fx+ (net-fails w1) 1)) w1)
+           (hp/coord-h2-register st o (if bad nil (client)) nil "" p tok t2 1000))))
+      ((hp/LeaseH2Stream o sid)
+       (let* ((how (fxmod r 5)) (s1 (hp/coord-h2-done st o sid (case how (0 'dead) (1 'drain) (else 'ok)) nil p tok
+                                                      1000))
+              (slot (slot-of (hp/originst-h2-slots (get (hp/poolst-origins s1) o)) sid)))
+         (check "a dead connection is gone" (or (not (fx= how 0)) (null slot)))
+         (check "a connection that has to end ends" (or (not (fx= how 1)) (null slot) (hp/h2slot-draining slot)))
+         (settle w s1)))
+      (_ w))))
+
+;; Release the token of a lease that is gone, or was never there: nothing changes.
+(def- twice ((w Net) (i i64) (r i64)) -> Net (!io !actors !try)
+  (let* ((p (get (net-callers w) i)) (st (net-st w)) (tok (fxmod r (net-tok w))) (o (if (fx= (fxmod r 2) 0) "a" "b")))
+    (if (not (null (lease-of w i tok))) w
+      (let ((s1 (hp/coord-release-h1 st o nil t nil nil "" p tok)) (s2 (hp/coord-h2-done st o 1 'ok nil p tok 1000)))
+        (check "a second release changes nothing"
+          (and (equal (hp/poolst-origins s1) (hp/poolst-origins st))
+               (equal (hp/poolst-origins s2) (hp/poolst-origins st))))
+        (settle w s2)))))
+
+;; Kill caller i, tell the coordinator, and start another one in its place.
+(def- kill ((w Net) (i i64)) -> Net (!io !actors !try)
+  (let ((p (get (net-callers w) i)))
+    (monitor p)
+    (sup/exit-actor p 'kill)
+    (recv-match ((list 'down q _) :when (equal q p) t) ((:after 5000) (error "pool FAIL: a caller does not end")))
+    (let ((w1 (join (net-with-kills (net-with-waits w (without (net-waits w) (map-keys (net-waits w)) i))
+                                    (fx+ (net-kills w) 1)) i)))
+      (settle w1 (hp/coord-holder-down (net-st w) p 1000)))))
+(def- without ((m (map i64 (pair i64 str))) (ks (list i64)) (i i64)) -> (map i64 (pair i64 str))
+  (if (null ks) m (without (if (fx= (car (get m (car ks))) i) (del m (car ks)) m) (cdr ks) i)))
+
+;; Caller i gives up waiting for tok at origin o.
+(def- give-up ((w Net) (tok i64) (h2-p bool)) -> Net (!io !actors !try)
+  (let ((x (get (net-waits w) tok)))
+    (if (null x) w
+      (settle (net-with-waits w (del (net-waits w) tok))
+              (hp/coord-cancel-wait (net-st w) (cdr x) h2-p (get (net-callers w) (car x)) tok)))))
+
+;; Element i of xs.
+(def- nth-of ((xs (list i64)) (i i64)) -> i64 (if (fx= i 0) (car xs) (nth-of (cdr xs) (fx- i 1))))
+
+;; Origins a and b are used with HTTP/1.1, c and d with HTTP/2.
+(def- step ((w0 Net)) -> Net (!io !actors !try)
+  (let* ((r1 (next-seed (net-seed w0)))
+         (r2 (next-seed r1))
+         (r3 (next-seed r2))
+         (w (net-with-seed w0 r3))
+         (op (pick r1 100))
+         (i (pick r2 4))
+         (m (get-or (hp/poolst-leases (net-st w)) (get (net-callers w) i) nil))
+         (h2-p (fx< (pick r3 3) 2))
+         (ks (map-keys (net-waits w))))
+    (cond
+      ((fx< op 40)
+       (ask w
+         i
+         (cond
+           (h2-p (if (fx< (pick r1 3) 2) "c" "d"))
+           ((fx< (pick r1 3) 2) "a")
+           (t "b"))
+         h2-p))
+      ((fx< op 46) (kill w i))
+      ((fx< op 50) (twice w i (fxshr r3 9)))
+      ((fx< op 56)
+       (if (null ks) w
+         (let ((tok (nth-of ks (pick r2 (len ks)))))
+           (give-up w tok (not (null (member (cdr (get (net-waits w) tok)) (list "c" "d"))))))))
+      ((null m) w)
+      (t (finish w i (nth-of (map-keys m) (pick r3 (len m))) (fxshr r1 9))))))
+(def- steps ((w Net) (k i64)) -> Net (!io !actors !try) (if (fx= k 0) w (steps (step w) (fx- k 1))))
+
+;; All callers end. Nothing is held, and a pool that closes is empty.
+(def- end ((w Net) (i i64)) -> Net (!io !actors !try)
+  (if (fx= i 4)
+    (let* ((st (net-st w)) (os (map-keys (hp/poolst-origins st))))
+      (check "nothing is held at the end" (fx= (len (hp/poolst-leases st)) 0))
+      (let* ((s1 (hp/coord-begin-close st (get (net-callers w) 0) 1)))
+        (check "a closed pool is empty" (hp/origins-drained-p (hp/poolst-origins s1) os)))
+      w)
+    (end (kill w i) (fx+ i 1))))
+
+;; Forget that callers ended.
+(def- forget () -> bool !actors (recv-match ((list 'down _ _) (forget)) ((:after 0) t)))
+
+;; k schedules of len0 steps.
+(def- runs ((k i64) (len0 i64) (a (list i64))) -> (list i64) (!io !actors !try)
+  (if (fx= k 0) a
+    (let* ((opts (hp/make-httppoolopts 2 600000 1000 2 (map)))
+           (st (hp/make-poolst opts (map) (map) (map) nil nil 1 0 0 0 0 0 0 0 0 0))
+           (w0 (join (join (join (join (make-net st (map) (map) (fx* k 7919) 1 0 0 0) 0) 1) 2) 3))
+           (w (end (steps w0 len0) 0)))
+      (stop w 0)
+      (forget)
+      (runs (fx- k 1) len0 (list (fx+ (car a) (net-grants w)) (fx+ (car (cdr a)) (net-kills w))
+                                 (fx+ (car (cdr (cdr a))) (net-fails w)))))))
+(def- stop ((w Net) (i i64)) -> bool !actors
+  (or (fx= i 4) (progn (sup/exit-actor (get (net-callers w) i) 'kill) (stop w (fx+ i 1)))))
+
+;; Entry point.
+(def main ((k i64) (len0 i64)) -> i64 (!io !actors !try)
+  (let ((a (runs k len0 (list 0 0 0))))
+    (print (cat "grants, killed callers, failed connects = " (str a)))
+    (check "the schedules reach what the checks are about" (and (fx> (car a) (fx* k 50)) (fx> (car (cdr a)) (fx* k 8))
+                                                             (fx> (car (cdr (cdr a))) k)))
+    42))

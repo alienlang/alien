@@ -13,6 +13,9 @@
 ;;;  10. Non-PEM 'ca-pem, unreadable client identity and empty SNI fail closed to nil with zero connects and zero
 ;;;      leaked pool leases (https, h2 and https-fetch-dial-impl).
 ;;;  11. TLS 1.3 PSK tickets resume only within their partition; caller and pool-default 'session-ticket is stripped.
+;;;  12. A connection with one client identity (certificate or key, raw or PEM) never answers for another or for none.
+;;;  13. TLS options outside a pinned request: each name and value is part of the scope, tickets and time limits are
+;;; not.
 
 (import acr_net :as net)
 (import acr_tls :as tls)
@@ -239,10 +242,16 @@
       (check "http vhost-b Host" (equal (get-body pool "http" vb port "/v" (map)) "vhost-b.test|1|/v|clean"))
       (check "http vhosts opened 2 more conns" (fx= (cnt-read cnt 'accepts) 4))
       (check "http vhost-a reused" (get-reused pool "http" va port)))
+    ;; Same authority and partition-key at another address: a name that now resolves elsewhere never gets this
+    ;; connection.
+    (let ((r (hpool/http-pool-request-pinned pool "http" (hpool/http-pool-dial "127.0.0.2" auth "https://site-a.test" (map))
+               port "GET" "/ip" (map) "" 3000)))
+      (check "http another address never gets the pooled connection" (or (null r) (not (hpool/httppoolresp-reused r)))))
+    (check "http the first address is still reused" (get-reused pool "http" da port))
     ;; Legacy origin keys never share pinned connections.
-    (let ((r (hpool/http-pool-request pool "http" "127.0.0.1" port "GET" "/legacy" (map) "")))
+    (let* ((before (cnt-read cnt 'accepts)) (r (hpool/http-pool-request pool "http" "127.0.0.1" port "GET" "/legacy" (map) "")))
       (check "http legacy request ok" (and (not (null r)) (not (hpool/httppoolresp-reused r))))
-      (check "http legacy opened its own conn" (fx= (cnt-read cnt 'accepts) 5)))
+      (check "http legacy opened its own conn" (fx= (cnt-read cnt 'accepts) (fx+ before 1))))
     ;; max-response-bytes cap fails closed.
     (check "http max-response-bytes cap -> nil"
       (null (hpool/http-pool-request-pinned pool "http" (hpool/make-httppooldial "127.0.0.1" auth "https://site-a.test"
@@ -339,24 +348,33 @@
                                               "tls.example.test|1|/a|clean"))
       (check "https 2nd request reused (no new handshake)" (get-reused pool "https" da port))
       (check "https 1 accept" (fx= (cnt-read cnt 'accepts) 1))
+      ;; A ticket and a time limit are no part of the trust: the same connection answers with any of them.
+      (check "https reused with another ticket or time limit"
+        (and (get-reused pool "https" (tls-dial (put good 'session-ticket "one")) port)
+             (get-reused pool "https" (tls-dial (put good 'timeout-ms "4000")) port)
+             (fx= (cnt-read cnt 'accepts) 1)))
       ;; Wrong pin: a fresh handshake fails closed before any request byte, never reusing the pooled conn.
       (check "https wrong pin -> nil" (equal (get-body pool "https" (tls-dial (map 'pin (sha256 "wrong"))) port "/w" (map))
                                              "<nil>"))
       ;; Mismatched CA trust (cert CN "alien" vs SNI tls.example.test) fails closed.
       (check "https mismatched CA -> nil"
         (equal (get-body pool "https" (tls-dial (map 'ca-pem (cert-pem (car cs)))) port "/ca" (map)) "<nil>"))
-      (check "https failed handshakes == 2" (wait-cnt cnt 'hs-fail 2 3000))
-      (check "https server saw zero bytes from failed trust" (fx= (cnt-read cnt 'reqs) 2))
+      ;; The same CA beside the right pin is another trust scope: the pooled connection, checked by pin alone, must not
+      ;; answer for it.
+      (check "https right pin with a mismatched CA -> nil"
+        (equal (get-body pool "https" (tls-dial (map 'pin pin 'ca-pem (cert-pem (car cs)))) port "/pinca" (map)) "<nil>"))
+      (check "https failed handshakes == 3" (wait-cnt cnt 'hs-fail 3 3000))
+      (check "https server saw zero bytes from failed trust" (fx= (cnt-read cnt 'reqs) 4))
       ;; Distinct TLS scope (same pin, different cipher preference) never reuses.
       (check "https cipher scope ok" (equal (get-body pool "https" (tls-dial (map 'pin pin 'cipher-pref "chacha20")) port "/c" (map))
                                             "tls.example.test|1|/c|clean"))
-      (check "https cipher scope opened new conn" (fx= (cnt-read cnt 'accepts) 4))
+      (check "https cipher scope opened new conn" (fx= (cnt-read cnt 'accepts) 5))
       ;; Different partition-key never coalesces even with identical TLS trust.
       (check "https partition b ok"
         (equal (get-body pool "https" (hpool/http-pool-dial "127.0.0.1" "tls.example.test" "https://site-b.test" good)
                  port "/b" (map))
                "tls.example.test|1|/b|clean"))
-      (check "https partition b opened new conn" (fx= (cnt-read cnt 'accepts) 5))
+      (check "https partition b opened new conn" (fx= (cnt-read cnt 'accepts) 6))
       (check "https partition a still reused" (get-reused pool "https" da port))
       ;; Policy failures never touch the network.
       (check "https insecure rejected"
@@ -376,11 +394,13 @@
         (check "https pool-default insecure rejected"
           (equal (tls-dial-error ipool good port) "ERR_POOL_TLS_INSECURE"))
         (hpool/http-pool-close ipool))
+      (check "https fixed key-exchange seed rejected"
+        (equal (tls-dial-error pool (map 'pin pin 'ephemeral-seed "seed") port) "ERR_POOL_TLS_SEED"))
       (check "https sni mismatch rejected"
         (equal (tls-dial-error pool (map 'pin pin 'sni "other.test") port) "ERR_POOL_SNI"))
       (check "https insecure request nil" (null (hpool/http-pool-request-pinned pool "https"
                                                   (tls-dial (map 'insecure-skip-verify "true")) port "GET" "/" (map) "" 2000)))
-      (check "https policy failures made no connection" (fx= (cnt-read cnt 'accepts) 5))
+      (check "https policy failures made no connection" (fx= (cnt-read cnt 'accepts) 6))
       (test-client-dial port pin cnt)
       (check "https max-response-bytes cap -> nil"
         (equal (get-body pool "https" (hpool/make-httppooldial "127.0.0.1" "tls.example.test" "https://site-a.test" good 4)
@@ -415,6 +435,7 @@
            (null (hc/https-fetch-dial-impl "127.0.0.1" port "a.test:1" "GET" "/" (map) "" (map 'pin pin) 3000))
            (null (hc/https-fetch-dial-impl "127.0.0.1" port "" "GET" "/" (map) "" (map 'pin pin) 3000))))
     (check "client dial wrong pin failed its handshake" (wait-cnt cnt 'hs-fail (fx+ hs0 1) 3000))
+    (check "client dial served the good request" (wait-cnt cnt 'reqs (fx+ reqs0 1) 3000))
     (check "client dial failures sent zero requests" (fx= (cnt-read cnt 'reqs) (fx+ reqs0 1)))))
 
 ;; Part 4: pooled h2 over TLS 1.3 ALPN h2 with :authority + pin, muxed concurrent streams, wrong-pin fail-closed.
@@ -569,6 +590,78 @@
     (check "bad trust made zero network connects" (fx= (cnt-read cnt 'accepts) 0))
     (finish "bad-trust" pool port (car lp) cnt)))
 
+;; PEM text of the P-256 private key k (RFC 5915).
+(def- ec-key-pem ((k str)) -> str
+  (match (pem/pem-encode "EC PRIVATE KEY"
+           (cat (bytes-concat (list (bytes-byte 48) (bytes-byte 49) (bytes-byte 2) (bytes-byte 1) (bytes-byte 1)
+                                    (bytes-byte 4) (bytes-byte 32))) k
+                (bytes-concat (list (bytes-byte 160) (bytes-byte 10) (bytes-byte 6) (bytes-byte 8) (bytes-byte 42)
+                                    (bytes-byte 134) (bytes-byte 72)
+                                    (bytes-byte 206) (bytes-byte 61) (bytes-byte 3) (bytes-byte 1) (bytes-byte 7)))))
+    ((r/Ok s) s)
+    ((r/Err _) "")))
+
+;; Each identity in os opens a connection of its own, is answered on it again, and is never answered on one of before.
+(def- identities ((pool hpool/HttpPool) (scheme str) (port i64) (os (list (map sym str))) (cnt (pid CntMsg)) (n i64)) ->
+  bool
+    (!io !fs-ro !actors !try)
+  (or (null os)
+      (let ((d (tls-dial (car os))) (label (cat scheme " client identity " (str n))))
+        (check (cat label " is answered") (fx> (len (get-body pool scheme d port "/id" (map))) 6))
+        (check (cat label " has its own connection") (fx= (cnt-read cnt 'accepts) n))
+        (check (cat label " is answered on it again")
+               (and (get-reused pool scheme d port) (fx= (cnt-read cnt 'accepts) n)))
+        (identities pool scheme port (cdr os) cnt (fx+ n 1)))))
+
+;; Client identities that differ in one part from another: none, certificate, key, kind of key, and both as PEM. The
+;; server asks for no certificate, so only the pool can keep them apart.
+(def- test-client-identities ((h2-p bool)) -> bool (!io !fs-ro !actors !try)
+  (let* ((cs (tls/acr-tls-self-signed-cert)) (other (car (tls/acr-tls-self-signed-cert))) (cert (car cs))
+         (lp (listen-or-fail "identity"))
+         (cfg (tls/acr-tls-server-cfg-opts cert (cdr cs) (map 'alpn (if h2-p "h2" "http/1.1"))))
+         (cnt (spawn cnt-loop (list (map))))
+         (pool (hpool/http-pool-new (hpool/http-pool-default-opts)))
+         (none (map 'pin (or-pin (tls/acr-tls-cert-pubkey cert))))
+         (k1 (sha256 "one")) (k2 (sha256 "two")) (raw (put (put none 'client-cert-der cert) 'client-key k1))
+         (pems (put (put none 'client-cert-pem (cert-pem cert)) 'client-key-pem (ec-key-pem k1))))
+    (spawn (lambda () (cond ((null cfg) 'no-cfg) (h2-p (h2-accept-loop (car lp) cfg cnt))
+                        (t (https-accept-loop (car lp) cfg cnt)))) nil)
+    (identities pool (if h2-p "h2" "https") (cdr lp)
+      (list none raw (put raw 'client-cert-der other) (put raw 'client-key k2) (put raw 'client-key-kind "p256") pems
+            (put pems 'client-cert-pem (cert-pem other)) (put pems 'client-key-pem (ec-key-pem k2)))
+      cnt 1)
+    (finish "identity" pool (cdr lp) (car lp) cnt)))
+
+;; Requests without a pinned address: who does not check the server never shares with somebody who does, an option
+;; counts by its name and not only by its value, and the pool's own options are the same scope when a request repeats
+;; them. A stored ticket and a time limit are no part of the scope.
+(def- test-scope-options ((h2-p bool)) -> bool (!io !fs-ro !actors !try)
+  (let* ((cs (tls/acr-tls-self-signed-cert)) (lp (listen-or-fail "scope")) (port (cdr lp))
+         (cnt (spawn cnt-loop (list (map)))) (scheme (if h2-p "h2" "https"))
+         (cfg (tls/acr-tls-server-cfg-opts (car cs) (cdr cs) (map 'alpn (if h2-p "h2" "http/1.1"))))
+         (pin (or-pin (tls/acr-tls-cert-pubkey (car cs))))
+         (ask (lambda ((pool hpool/HttpPool) (o (? (map sym str)))) -> i64
+                (let ((r (hpool/http-pool-request-opts pool scheme "127.0.0.1" port "GET" "/" (map) "" 3000 o)))
+                  (if (null r) 0 (hpool/httppoolresp-status r)))))
+         (bare (hpool/http-pool-new (hpool/http-pool-default-opts))) (base (map 'sni "tls.example.test" 'pin pin))
+         (own (hpool/http-pool-new (hpool/make-httppoolopts 4 30000 10000 100 base))))
+    (spawn (lambda () (cond ((null cfg) 'no-cfg) (h2-p (h2-accept-loop (car lp) cfg cnt))
+                        (t (https-accept-loop (car lp) cfg cnt)))) nil)
+    (check (cat scheme " without a look at the certificate") (fx= (ask bare (map 'insecure-skip-verify "true")) 200))
+    (check (cat scheme " with a look at it")
+           (and (fx= (ask bare (map)) 0) (fx= (ask bare (map 'insecure-skip-verify "false")) 0) (fx= (ask bare nil) 0)))
+    (check (cat scheme " with the pool's options") (fx= (ask own nil) 200))
+    (let ((n (cnt-read cnt 'accepts)))
+      (check (cat scheme " with the same options once more")
+        (and (fx= (ask own nil) 200) (fx= (ask own (map)) 200) (fx= (ask own base) 200)
+             (fx= (ask own (map 'session-ticket "x")) 200) (fx= (ask own (map 'timeout-ms "2900")) 200)
+             (fx= (cnt-read cnt 'accepts) n)))
+      (check (cat scheme " with options of other names")
+        (and (fx= (ask own (map 'note-a "v")) 200) (fx= (cnt-read cnt 'accepts) (fx+ n 1))
+             (fx= (ask own (map 'note-b "v")) 200) (fx= (cnt-read cnt 'accepts) (fx+ n 2)))))
+    (check "scope pool close" (hpool/http-pool-close bare))
+    (finish "scope" own port (car lp) cnt)))
+
 ;; Serve one HTTPS request with Connection: close, so each pooled request needs a fresh (possibly resumed) handshake.
 (def- psk-accept-loop ((lfd i64) (cfg tls/TLSServerCfg) (cnt (pid CntMsg))) -> sym (!io !fs-ro !actors !try)
   (accept-each lfd (lambda ((fd i64)) -> bool
@@ -587,6 +680,34 @@
           (let ((c2 (tls/acr-tls-write (car rd) "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")))
             (xa-try (lambda () -> bool (tls/acr-tls-close (if (null c2) (car rd) c2))))
             'done))))))
+
+;; The same with tickets on connections 1, 3 and so on only.
+(def- psk-every-other-loop ((lfd i64) (with tls/TLSServerCfg) (without tls/TLSServerCfg) (cnt (pid CntMsg)) (n i64)) ->
+  sym (!io !fs-ro !actors !try)
+  (let ((fd (net/acr-tcp-accept-opt lfd 200)))
+    (cond
+      ((not (null fd))
+       (spawn (lambda () (psk-serve-one fd (if (fx= (fxmod n 2) 0) with without) cnt)) nil)
+       (psk-every-other-loop lfd with without cnt (fx+ n 1)))
+      ((null (net/acr-tcp-read-opt lfd 0 0)) 'stopped)
+      (t (psk-every-other-loop lfd with without cnt n)))))
+
+;; A connection that brought no ticket does not take the stored one away: the next one still resumes.
+(def- test-ticket-kept () -> bool (!io !fs-ro !actors !try)
+  (let* ((cs (tls/acr-tls-self-signed-cert)) (o (map 'pin (or-pin (tls/acr-tls-cert-pubkey (car cs)))))
+         (with (tls/acr-tls-server-cfg-opts (car cs) (cdr cs)
+                                            (map 'alpn "http/1.1" 'ticket-key "w13e-ticket-kept-ticket-key-0001"
+                                                 'ticket-lifetime "3600")))
+         (without (tls/acr-tls-server-cfg-opts (car cs) (cdr cs) (map 'alpn "http/1.1"))) (lp (listen-or-fail "ticket"))
+         (cnt (spawn cnt-loop (list (map))))
+         (pool (hpool/http-pool-new (hpool/http-pool-default-opts)))
+         (one (lambda () -> sym (psk-get pool "https://site-a.test" o (cdr lp)))))
+    (spawn (lambda () (if (or (null with) (null without)) 'no-cfg (psk-every-other-loop (car lp) with without cnt 0)))
+           nil)
+    (check "ticket: the first is full" (eq (one) 'full))
+    (check "ticket: a server without tickets is full" (eq (one) 'full))
+    (check "ticket: the stored one still resumes" (eq (one) 'resumed))
+    (finish "ticket" pool (cdr lp) (car lp) cnt)))
 
 ;; Pinned GET returning 'resumed, 'full, or 'fail from the client-side PSK resumption flag.
 (def- psk-get ((pool hpool/HttpPool) (part str) (o (map sym str)) (port i64)) -> sym (!io !fs-ro !actors !try)
@@ -654,5 +775,10 @@
   (test-injection)
   (test-bad-trust)
   (test-psk-partition)
-  (print "PASS t_w13e_browser_pool: http-host+reuse+partition+vhost+legacy-key+cap, h2c-authority+mux+isolation, https-sni-pin+reuse+wrong-pin+ca-mismatch+tls-scope+partition+cap, h2-tls-authority+mux+wrong-pin+cap, sni-wire, injection-probes, bad-trust-fail-closed+zero-lease-leak, psk-partition+ticket-strip, close-zero-leak")
+  (test-ticket-kept)
+  (test-client-identities nil)
+  (test-client-identities t)
+  (test-scope-options nil)
+  (test-scope-options t)
+  (print "PASS t_w13e_browser_pool: http-host+reuse+partition+vhost+legacy-key+cap, h2c-authority+mux+isolation, https-sni-pin+reuse+wrong-pin+ca-mismatch+tls-scope+partition+cap, h2-tls-authority+mux+wrong-pin+cap, sni-wire, injection-probes, bad-trust-fail-closed+zero-lease-leak, psk-partition+ticket-strip, client-identities, close-zero-leak")
   0)

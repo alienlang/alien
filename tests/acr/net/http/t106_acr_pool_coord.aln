@@ -1,0 +1,27 @@
+#!/usr/bin/env alien-run
+;;; tests/acr/net/http/t106_acr_pool_coord.aln -- Leases of the shipped HTTP pool coordinator, on seeded schedules
+;;; Builds acr_pool_coord_program.aln with copies of lib/acr_http_pool.aln and lib/acr_h2.aln that export more names.
+;;; The program calls the coordinator's handlers and compares its counters with its leases after every step. It lists
+;;; what is checked. One seed fixes one schedule, so a failure repeats. usage: alien-run -O2 --lib-dir lib --lib-dir
+;;; tests/acr tests/acr/net/http/t106_acr_pool_coord.aln --
+;;;   ALIEN COMPILER [LIB-DIR]
+
+(import acr_module_copy :as mc)
+
+;; Script entry: 1,000 schedules of about 400 steps.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (mc/copy-run (mc/script-args)
+    (list
+      (mc/make-edit "acr_http_pool.aln" "(module acr_http_pool\n  (export\n"
+        (cat "(module acr_http_pool\n  (export\n"
+             "    IdleConn IdleTcp IdleTls H2Slot h2slot-id h2slot-in-flight h2slot-draining PoolLease LeaseH1 LeaseH2Conn"
+             " LeaseH2Stream PoolReply CheckoutTcp CheckoutTls CheckoutFresh H1Opened CheckoutH2Use CheckoutH2Connect"
+             " CheckoutDenied PoolCancelAck PoolStatsRes PoolAck OriginSt originst-waiters originst-active"
+             " originst-h2-slots originst-h2-connecting originst-h2-waiters PoolSt make-poolst poolst-origins"
+             " poolst-leases coord-checkout coord-release-h1 coord-h2-register coord-h2-done coord-cancel-wait"
+             " coord-holder-down coord-begin-close origins-drained-p\n"))
+      (mc/make-edit "acr_h2.aln" "    H2Client\n" "    H2Client H2ClientCmd make-h2client\n"))
+    "acr_pool_coord_program"
+    (list (mc/make-run "(1000 400)" "grants, killed callers, failed connects = " (list 50001 8001 1001))))
+  (print "PASS t106_acr_pool_coord")
+  0)
