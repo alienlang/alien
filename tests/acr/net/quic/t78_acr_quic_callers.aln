@@ -373,6 +373,38 @@
 (def- levels ((client bool) (from i64) (to i64) (acc i64)) -> i64
   (if (fx> from to) acc (levels client (fx+ from 1) to (fx+ (fx* 10 acc) (qcc/hs-level client from)))))
 
+;; Decoded transport parameters, failing the test when they are malformed.
+(def- need-map ((m (? (map i64 str)))) -> (map i64 str)
+  (if (null m) (error "t78_acr_quic_callers FAIL: transport parameters") m))
+
+;; NEW_CONNECTION_ID frames seq..n-1, each retiring all but the last three before it.
+(def- rolling-cids ((seq i64) (n i64) (acc (list q/QFrame))) -> (list q/QFrame)
+  (if (fx>= seq n) (reverse acc)
+    (rolling-cids (fx+ seq 1) n
+      (cons (q/FNewConnId seq (if (fx< seq 3) 0 (fx- seq 3)) (cat "cid" (str (fx+ 10000 seq))) "0123456789abcdef") acc))))
+
+;; RFC 9000 Section 5.1.1: encode-tp-raw advertises active_connection_id_limit = 4; a peer providing a 5th active
+;; CID without retiring an earlier one must trigger CONNECTION_ID_LIMIT_ERROR (0x09).
+(def- test-active-cid-limit () -> bool
+  (let* ((tok "0123456789abcdef")
+         (fs4 (list (q/FNewConnId 1 0 "cid00001" tok)
+                    (q/FNewConnId 2 0 "cid00002" tok)
+                    (q/FNewConnId 3 0 "cid00003" tok)))
+         (fs5 (append fs4 (list (q/FNewConnId 4 0 "cid00004" tok))))
+         (fs4-ret (append fs4 (list (q/FNewConnId 4 1 "cid00004" tok))))
+         (r4 (q/quic-debug-frames (cfg) t 2 fs4))
+         (r5 (q/quic-debug-frames (cfg) t 2 fs5))
+         (r4-ret (q/quic-debug-frames (cfg) t 2 fs4-ret)))
+    (same "4 active peer CIDs allowed" (nth 0 r4) -1)
+    (same "4 active peer CIDs with retire_prior_to=1 allowed" (nth 0 r4-ret) -1)
+    (same "4 active peer CIDs, each frame received twice" (nth 0 (q/quic-debug-frames (cfg) t 2 (append fs4 fs4))) -1)
+    (same "9 CIDs in turn, at most 4 active at a time" (nth 0 (q/quic-debug-frames (cfg) t 2 (rolling-cids 1 10 nil))) -1)
+    (same "the enforced limit is the announced one"
+      (byte (get (need-map (w/decode-tp (w/encode-tp-raw t "" "scid" 30000 1 1 1 nil) 0 (map))) 14) 0) (qcc/cids-limit))
+    (check (cat "RFC 9000 Section 5.1.1: 5th active peer CID (> active_connection_id_limit=4) must fail with CONNECTION_ID_LIMIT_ERROR 9, got "
+                (str (nth 0 r5)))
+      (fx= (nth 0 r5) 9))))
+
 ;; Entry point.
 (def xa-cli-main () -> i64 (!io !actors !fs-ro)
   (test-path-budget)
@@ -387,5 +419,6 @@
   (test-number-range)
   (test-blocked-streams)
   (test-hs-level)
-  (print "PASS t78_acr_quic_callers: path-budget=ok rtt=ok loss=ok packet-numbers=ok key-discard=ok limits=ok range=ok blocked=ok levels=ok")
+  (test-active-cid-limit)
+  (print "PASS t78_acr_quic_callers: path-budget=ok rtt=ok loss=ok packet-numbers=ok key-discard=ok limits=ok range=ok blocked=ok levels=ok cids=ok")
   0)

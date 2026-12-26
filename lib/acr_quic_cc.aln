@@ -12,7 +12,7 @@
     QCids make-qcids qcids-active-seq qcids-retire-hi qcids-peer qcids-local qcids-local-max
     qcids-ep-reg qcids-ep-unreg qcids-retired
     cids-init cids-has-local cids-local-list cids-issue-local cids-retire-local cids-clear-ep
-    cids-on-peer-new cids-pop-peer
+    cids-on-peer-new cids-pop-peer cids-limit cids-over-limit-p
     icbrt cubic-k-ms cubic-w-cubic cubic-new-cong cubic-on-path-change cubic-rtt-update
     cubic-on-ack cubic-on-loss cubic-burst-cap
     stream-sendable-delta stream-del-delta close-tx-drained conn-blocked-p wake-blocked hs-level
@@ -392,6 +392,12 @@
                (cons (make-qcids aseq rhi kept2 (qcids-local cs)
                        (qcids-local-max cs) (qcids-ep-reg cs) (qcids-ep-unreg cs) ret-map)
                      (cons cur-dcid rseqs)))))))))
+
+  ;; Peer connection IDs we keep at once: the active_connection_id_limit that w/encode-tp-raw announces.
+  (def cids-limit () -> i64 4)
+
+  ;; True when the active peer CID and its spares exceed that limit after a NEW_CONNECTION_ID was applied.
+  (def cids-over-limit-p ((cs QCids)) -> bool (fx>= (len (qcids-peer cs)) (cids-limit)))
 
   ;; Pop the next unused spare peer CID for active migration (RFC 9000 Section 9.5), recording the retired
   ;; active sequence number to block replay. Returns (updated-cs . (old-active-seq . new-dcid)), or nil.
