@@ -505,21 +505,27 @@
            (p (u64+ (u64-and w m) (u64-and (u64-shr w 8) m))))
       (u64->fx (u64-and (u64-shr (u64* p (u64 281479271743489)) 48) 65535))))
 
-  ;; @opt-hot Unsigned byte sum over an exact 32-byte-aligned 512-byte TAR header block using multiply-free 4x16-bit lane SWAR.
-  ;; Accumulates 4x16-bit lanes in unboxed u64 (max 16*8*255=32640 < 65535 -> 0 overflow) and folds once at exit.
+  ;; Inline 32-byte zero-skip 4x16-bit SWAR sum macro (0 call overhead inside sum-u8-512).
+  (defmacro sum-u8-32-m (w0 w1 w2 w3)
+    `(if (u64= (u64-or (u64-or ,w0 ,w1) (u64-or ,w2 ,w3)) 0)
+       (u64-and ,w0 0)
+       (u64+ (u64+ (u64+ (u64-and ,w0 71777214294589695) (u64-and ,w1 71777214294589695))
+                   (u64+ (u64-and ,w2 71777214294589695) (u64-and ,w3 71777214294589695)))
+             (u64+ (u64+ (u64-and (u64-shr ,w0 8) 71777214294589695) (u64-and (u64-shr ,w1 8) 71777214294589695))
+                   (u64+ (u64-and (u64-shr ,w2 8) 71777214294589695) (u64-and (u64-shr ,w3 8) 71777214294589695))))))
+
+  ;; @opt-hot Unsigned byte sum over an exact 512-byte TAR header block using 64B/step zero-skip + multiply-free 4x16-bit SWAR.
   (def- sum-u8-512 ((s str) (i i64) (end i64) (acc int)) -> i64
     (if (fx>= i end)
       (let ((p2 (u64+ (u64-and acc 281470681808895) (u64-and (u64-shr acc 16) 281470681808895))))
         (u64->fx (u64-and (u64+ p2 (u64-shr p2 32)) 131071)))
       (let ((w0 (bytes-u64-at s i)) (w1 (bytes-u64-at s (fx+ i 8)))
-            (w2 (bytes-u64-at s (fx+ i 16))) (w3 (bytes-u64-at s (fx+ i 24))))
-        (if (u64= (u64-or (u64-or w0 w1) (u64-or w2 w3)) 0)
-          (sum-u8-512 s (fx+ i 32) end acc)
-          (let* ((ev (u64+ (u64+ (u64-and w0 71777214294589695) (u64-and w1 71777214294589695))
-                           (u64+ (u64-and w2 71777214294589695) (u64-and w3 71777214294589695))))
-                 (od (u64+ (u64+ (u64-and (u64-shr w0 8) 71777214294589695) (u64-and (u64-shr w1 8) 71777214294589695))
-                           (u64+ (u64-and (u64-shr w2 8) 71777214294589695) (u64-and (u64-shr w3 8) 71777214294589695)))))
-            (sum-u8-512 s (fx+ i 32) end (u64+ acc (u64+ ev od))))))))
+            (w2 (bytes-u64-at s (fx+ i 16))) (w3 (bytes-u64-at s (fx+ i 24)))
+            (w4 (bytes-u64-at s (fx+ i 32))) (w5 (bytes-u64-at s (fx+ i 40)))
+            (w6 (bytes-u64-at s (fx+ i 48))) (w7 (bytes-u64-at s (fx+ i 56))))
+        (if (u64= (u64-or (u64-or (u64-or w0 w1) (u64-or w2 w3)) (u64-or (u64-or w4 w5) (u64-or w6 w7))) 0)
+          (sum-u8-512 s (fx+ i 64) end acc)
+          (sum-u8-512 s (fx+ i 64) end (u64+ (u64+ acc (sum-u8-32-m w0 w1 w2 w3)) (sum-u8-32-m w4 w5 w6 w7)))))))
 
   ;; Sums unsigned bytes of s[0..n) for 8 <= n <= 32 without loops or BCE prologue (overlapping-shift SWAR).
   (def- sum-u8-name32 ((s str) (n i64)) -> i64
@@ -725,11 +731,15 @@
               (tar-push-header! sb (if (null sp) wire-path (cdr sp)) (if (null sp) "" (car sp))
                                 mode ustar-sz ustar-mtime tf)))))))
 
-  ;; Writes one already-validated ArchiveEntry (headers, payload, padding) directly onto sb.
+  ;; Writes one already-validated ArchiveEntry (headers, payload, padding) directly onto sb (inlines default regular file hdr!).
   (def- tar-emit-entry! ((sb !strbuf) (e ArchiveEntry) (all-ascii bool)) -> !strbuf
     (let* ((data (archiveentry-data e)) (sz (len data))
-           ((s1 !strbuf) (tar-emit-hdr! sb (archiveentry-kind e) (archiveentry-path e) sz
-                                        (archiveentry-mode e) (archiveentry-mtime e) all-ascii)))
+           (p (archiveentry-path e)) (k (archiveentry-kind e))
+           (md (archiveentry-mode e)) (mt (archiveentry-mtime e))
+           ((s1 !strbuf)
+            (if (and all-ascii (eq k 'file) (fx<= (len p) 100) (fx= md 420) (fx= mt 0) (<= sz (max-ustar-octal)))
+              (tar-push-file-hdr! sb p sz)
+              (tar-emit-hdr! sb k p sz md mt all-ascii))))
       (push-zeros! (if (fx= sz 0) s1 (strbuf-push-str! s1 data)) (tar-pad-len sz))))
 
   ;; Pass 2 of tar-pack: writes all validated entries and EOF zero blocks into one exact-sized !strbuf.
@@ -1346,7 +1356,10 @@
          ((fx= n 0) (res/Err "archive: tar input is empty"))
          ((not (fx= (fxand n 511) 0)) (res/Err "archive: tar size is not a multiple of 512 bytes"))
          ((fx< n 1024) (res/Err "archive: tar truncated EOF (expected two zero blocks)"))
-         (t (let* ((est (imax 16 (imin 512 (fxshr n 14))))
+         (t (let* ((s0 (tar-oct12-fast ,raw 124))
+                   (est (if (and (fx> s0 0) (fx<= s0 4096))
+                          (imax 16 (imin 2048 (fx/ n (fx+ 512 (fx+ s0 (tar-pad-len s0))))))
+                          (imax 16 (imin 512 (fxshr n 14)))))
                    (kcap (if rej-dup (imax 1 (imin max-e est)) 0))
                    (hcap (if rej-dup (tar-pow2-cap (fxshl kcap 1) 32) 0))
                    (seed (if rej-dup

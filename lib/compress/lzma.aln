@@ -213,7 +213,7 @@
                      (values -1 (fxshl di-r0 8) (fxshl di-r0 8))))
              ,body1)))))
 
-  ;; Fast-path 100% branchless adaptive bit decoder (0 v-BCE via mask, pure bit-mask decision + normalize -> 0 cmov-spills!).
+  ;; Fast-path 100% branchless, zero-CFG adaptive bit decoder (0 v-BCE via mask, 0 if-blocks, pure bit-mask decision + normalize!).
   (defmacro dec-bit-f (s p range code v idx mask kp kr kc kb kv body)
     `(let* ((db-idx (fxand ,idx ,mask))
             (db-pr (i32-vec-ref ,v db-idx))
@@ -223,7 +223,9 @@
             (db-np (fxand (fx+ db-pr (fxshr (fx- (fx+ 31 (fxand 2017 db-m)) db-pr) 5)) 2047))
             ((,kv !i32-vec) (i32-vec-set ,v db-idx db-np))
             (,kb (fx+ db-m 1))
-            (db-c0 (if (fx< db-df 0) ,code db-df)) (db-r1 (fx- ,range db-sp)) (db-r0 (if (fx< db-df 0) db-sp db-r1))
+            (db-c0 (fx+ db-df (fxand db-sp db-m)))
+            (db-r1 (fx- ,range db-sp))
+            (db-r0 (fxxor db-r1 (fxand (fxxor db-sp db-r1) db-m)))
             (db-rm (fxshr (fx- db-r0 16777216) 40))
             (db-sh (fxand db-rm 8))
             (,kp (fx- ,p db-rm))
@@ -254,9 +256,9 @@
                 (,kc (fxor (fxshl di-c0 di-sh) (fxand (byte ,s ,p) di-rm))))
            ,body1))))
 
-  ;; Zero-load, zero-bounds-check adaptive bit decoder consuming next normalize byte from preloaded LE word w (cmov critical path!).
+  ;; Zero-load, zero-bounds-check, zero-CFG adaptive bit decoder consuming normalize byte from preloaded LE word w (0 if-blocks!).
   (defmacro dec-bit-w (w p range code v idx mask kp kr kc kb kw kv body)
-    `(let* ((db-idx (fxand ,idx ,mask))
+    `(let* ((db-w ,w) (db-idx (fxand ,idx ,mask))
             (db-pr (i32-vec-ref ,v db-idx))
             (db-sp (fx* (fxshr ,range 11) db-pr))
             (db-df (fx- ,code db-sp))
@@ -264,13 +266,15 @@
             (db-np (fxand (fx+ db-pr (fxshr (fx- (fx+ 31 (fxand 2017 db-m)) db-pr) 5)) 2047))
             ((,kv !i32-vec) (i32-vec-set ,v db-idx db-np))
             (,kb (fx+ db-m 1))
-            (db-c0 (if (fx< db-df 0) ,code db-df)) (db-r1 (fx- ,range db-sp)) (db-r0 (if (fx< db-df 0) db-sp db-r1))
+            (db-c0 (fx+ db-df (fxand db-sp db-m)))
+            (db-r1 (fx- ,range db-sp))
+            (db-r0 (fxxor db-r1 (fxand (fxxor db-sp db-r1) db-m)))
             (db-rm (fxshr (fx- db-r0 16777216) 40))
             (db-sh (fxand db-rm 8))
             (,kp (fx- ,p db-rm))
             (,kr (fxshl db-r0 db-sh))
-            (,kc (fxor (fxshl db-c0 db-sh) (fxand ,w (fxand db-rm 255))))
-            (,kw (fxshr ,w db-sh)))
+            (,kc (fxor (fxshl db-c0 db-sh) (fxand db-w (fxand db-rm 255))))
+            (,kw (fxshr db-w db-sh)))
        ,body))
 
   ;; Fast-path 3-bit forward adaptive tree with single preloaded u32 word (1 load + 1 BCE instead of 3!).
@@ -577,12 +581,12 @@
                 (dec-tree4-from-f s p6 r6 c6 v6 tb q4 2047 p7 r7 c7 q8 v7
                   (save-rc-f v7 p7 r7 c7 (fx+ 18 (fx- q8 256)))))))))))
 
-  ;; One branchless cmov + BMI2-shlx direct-bit step over preloaded LE u32 word w (0 range branch misses, 0 memory loads!).
+  ;; One zero-CFG branchless BMI2-shlx direct-bit step over preloaded LE u32 word w (0 if-blocks, 0 memory loads!).
   (defmacro direct-step-w (w p range code acc kw kp kr kc kacc body)
     `(let* ((ds-r0 (fxshr ,range 1))
             (ds-c1 (fx- ,code ds-r0))
             (ds-m (fxshr ds-c1 40))
-            (ds-c0 (if (fx< ds-c1 0) ,code ds-c1))
+            (ds-c0 (fx+ ds-c1 (fxand ds-r0 ds-m)))
             (,kacc (fx+ (fx+ (fxshl ,acc 1) 1) ds-m))
             (ds-rm (fxshr (fx- ds-r0 16777216) 40))
             (ds-sh (fxand ds-rm 8))
@@ -757,52 +761,58 @@
       (load-v-from-ring! ring tb (fx+ i 1) (i32-vec-set v i (as-s32 (u8-vec-u32-at ring (fx+ tb (fxshl i 2))))))))
 
   ;; @opt-hot Dedicated dual-vector __pwf fast loop for flat (3,0,2) LZMA2 chunks (0 mutual recursion, O(1) Wasm32 stack!).
-  ;; Strictly self-tail-recursive; returns ring !u8-vec directly to dec-loop (0 rt_fbip_*, 0 rt_err, full uiv2).
+  ;; st-lb packs (lbase << 4) | state so literals skip ring[rpos-1] load/BCE/STLF and imul $768 completely!
   (def- dec-fast-302! ((s str) (end40 i64) (rlim i64)
-                       (p i64) (range i64) (code i64) (rpos i64) (state i64)
+                       (p i64) (range i64) (code i64) (rpos i64) (st-lb i64)
                        (v !i32-vec) (ring !u8-vec)) -> !u8-vec
-    (if (or (fx< (i32-vec-len v) 8192) (fx< rpos 0) (fx>= rpos rlim) (fx< p 0) (fx> p end40))
-      (let (((v1 !i32-vec) (i32-vec-set (i32-vec-set (save-rc v p range code rpos) 4 state) 11 0)))
-        (save-v-to-ring! v1 0 (fx- (u8-vec-len ring) 32768) ring))
-      (let* ((ps (fxand rpos 3)) (sp (fx+ (fxshl state 4) ps)))
-        (dec-bit-if-f s p range code v (fx+ 16 sp) p1 r1 c1 v1
-          (let* ((nstate (lit-st state))
-                 (prev (if (fx= rpos 0) 0 (u8-vec-ref ring (fx- rpos 1))))
-                 (lbase (fx+ 1862 (fx* 768 (fxshr prev 5)))))
-            (if (fx< state 7)
-              (dec-lit7-w (bytes-u56-at s p1) p1 r1 c1 v1 lbase p7 r7 c7 q7 v7
-                (dec-bit-f s p7 r7 c7 v7 (fx+ lbase q7) 8191 p8 r8 c8 b7 v8
-                  (dec-fast-302! s end40 rlim p8 r8 c8 (fx+ rpos 1) nstate v8
-                                 (u8-vec-set ring rpos (fxand (fxor (fxshl q7 1) b7) 255)))))
-              (let* ((win (fxshr (i32-vec-ref v1 15) 1))
-                     (rep (fx+ 1 (as-u32 (i32-vec-ref v1 5)))) (span (if (fx< rpos win) rpos win)))
-                (if (fx> rep span)
-                  (u8-vec-set-u32 ring (fx- (u8-vec-len ring) 32724) 3)
-                  (let ((mb (u8-vec-ref ring (fx- rpos rep))))
-                    (dec-lit-match7-w (bytes-u56-at s p1) p1 r1 c1 v1 lbase mb p7 r7 c7 q7 o7 v7
-                      (dec-bit-f s p7 r7 c7 v7 (fx+ (fx+ lbase q7) (fxand o7 (fxshl (fx+ 1 (fxand mb 1)) 8))) 8191
-                                 p8 r8 c8 b7 v8
-                        (dec-fast-302! s end40 rlim p8 r8 c8 (fx+ rpos 1) nstate v8
-                                       (u8-vec-set ring rpos (fxand (fxor (fxshl q7 1) b7) 255))))))))))
-          (let* (((v2 !i32-vec) (dec-match-f s p1 r1 c1 sp v1))
-                 (p2 (i32-vec-ref v2 0)) (r2 (as-u32 (i32-vec-ref v2 1))) (c2 (as-u32 (i32-vec-ref v2 2)))
-                 (k (i32-vec-ref v2 3)) (nstate (i32-vec-ref v2 4)) (dist0 (as-u32 (i32-vec-ref v2 10)))
-                 (win (fxshr (i32-vec-ref v2 15) 1)))
-            (cond
-              ((fx< p2 0) (u8-vec-set-u32 ring (fx- (u8-vec-len ring) 32724) 3))
-              ((fx= dist0 4294967295) (u8-vec-set-u32 ring (fx- (u8-vec-len ring) 32724) 1))
-              ((fx> (fx+ dist0 1) (if (fx< rpos win) rpos win)) (u8-vec-set-u32 ring (fx- (u8-vec-len ring) 32724) 2))
-              (t (let* ((d (fx+ dist0 1)) (from (fx- rpos d)) (rlen (u8-vec-len ring))
-                        ((rg1 !u8-vec)
-                         (cond
-                           ((and (fx>= d 16) (fx<= k 16)) (u8-vec-copy ring rpos ring from 16))
-                           ((and (fx>= d 16) (fx<= k 32))
-                            (let (((r0 !u8-vec) (u8-vec-copy ring rpos ring from 16)))
-                              (u8-vec-copy r0 (fx+ rpos 16) r0 (fx+ from 16) 16)))
-                           ((and (fx>= d 8) (fx<= k 8)) (u8-vec-copy ring rpos ring from 8))
-                           ((fx>= d k) (u8-vec-copy ring rpos ring from k))
-                           (t (copy-match-nowrap rpos k d rlen ring)))))
-                   (dec-fast-302! s end40 rlim p2 r2 c2 (fx+ rpos k) nstate v2 rg1)))))))))
+    (let ((state (fxand st-lb 15)) (lbase (fxshr st-lb 4)))
+      (if (or (fx< (i32-vec-len v) 8192) (fx< rpos 0) (fx>= rpos rlim) (fx< p 0) (fx> p end40))
+        (let (((v1 !i32-vec) (i32-vec-set (i32-vec-set (save-rc v p range code rpos) 4 state) 11 0)))
+          (save-v-to-ring! v1 0 (fx- (u8-vec-len ring) 32768) ring))
+        (let* ((ps (fxand rpos 3)) (sp (fx+ (fxshl state 4) ps)))
+          (dec-bit-if-f s p range code v (fx+ 16 sp) p1 r1 c1 v1
+            (let ((nstate (lit-st state)))
+              (if (fx< state 7)
+                (dec-lit7-w (bytes-u56-at s p1) p1 r1 c1 v1 lbase p7 r7 c7 q7 v7
+                  (let ((nlb (fx+ 1862 (fx* 768 (fxand (fxshr q7 4) 7)))))
+                    (dec-bit-f s p7 r7 c7 v7 (fx+ lbase q7) 8191 p8 r8 c8 b7 v8
+                      (dec-fast-302! s end40 rlim p8 r8 c8 (fx+ rpos 1) (fxor nstate (fxshl nlb 4)) v8
+                                     (u8-vec-set ring rpos (fxand (fxor (fxshl q7 1) b7) 255))))))
+                (let* ((win (fxshr (i32-vec-ref v1 15) 1))
+                       (rep (fx+ 1 (as-u32 (i32-vec-ref v1 5)))) (span (if (fx< rpos win) rpos win)))
+                  (if (fx> rep span)
+                    (u8-vec-set-u32 ring (fx- (u8-vec-len ring) 32724) 3)
+                    (let ((mb (u8-vec-ref ring (fx- rpos rep))))
+                      (dec-lit-match7-w (bytes-u56-at s p1) p1 r1 c1 v1 lbase mb p7 r7 c7 q7 o7 v7
+                        (let ((nlb (fx+ 1862 (fx* 768 (fxand (fxshr q7 4) 7)))))
+                          (dec-bit-f s p7 r7 c7 v7 (fx+ (fx+ lbase q7) (fxand o7 (fxshl (fx+ 1 (fxand mb 1)) 8))) 8191
+                                     p8 r8 c8 b7 v8
+                            (dec-fast-302! s end40 rlim p8 r8 c8 (fx+ rpos 1) (fxor nstate (fxshl nlb 4)) v8
+                                           (u8-vec-set ring rpos (fxand (fxor (fxshl q7 1) b7) 255)))))))))))
+            (let* (((v2 !i32-vec) (dec-match-f s p1 r1 c1 sp v1))
+                   (p2 (i32-vec-ref v2 0)) (r2 (as-u32 (i32-vec-ref v2 1))) (c2 (as-u32 (i32-vec-ref v2 2)))
+                   (k (i32-vec-ref v2 3)) (nstate (i32-vec-ref v2 4)) (dist0 (as-u32 (i32-vec-ref v2 10)))
+                   (win (fxshr (i32-vec-ref v2 15) 1)))
+              (cond
+                ((fx< p2 0) (u8-vec-set-u32 ring (fx- (u8-vec-len ring) 32724) 3))
+                ((fx= dist0 4294967295) (u8-vec-set-u32 ring (fx- (u8-vec-len ring) 32724) 1))
+                ((fx> (fx+ dist0 1) (if (fx< rpos win) rpos win)) (u8-vec-set-u32 ring (fx- (u8-vec-len ring) 32724) 2))
+                (t (let* ((d (fx+ dist0 1)) (from (fx- rpos d)) (rlen (u8-vec-len ring))
+                          (nrpos (fx+ rpos k))
+                          ((rg1 !u8-vec)
+                           (cond
+                             ((and (fx>= d 16) (fx<= k 16)) (u8-vec-copy ring rpos ring from 16))
+                             ((and (fx>= d 16) (fx<= k 32))
+                              (let (((r0 !u8-vec) (u8-vec-copy ring rpos ring from 16)))
+                                (u8-vec-copy r0 (fx+ rpos 16) r0 (fx+ from 16) 16)))
+                             ((and (fx>= d 8) (fx<= k 8)) (u8-vec-copy ring rpos ring from 8))
+                             ((fx>= d k) (u8-vec-copy ring rpos ring from k))
+                             ((and (fx= d 1) (fx<= k 16))
+                              (let ((r8 (u64* (u8-vec-ref ring from) 72340172838076673)))
+                                (u8-vec-set-u64 (u8-vec-set-u64 ring rpos r8) (fx+ rpos 8) r8)))
+                             (t (copy-match-nowrap rpos k d rlen ring))))
+                          (nlb (fx+ 1862 (fx* 768 (fxshr (u8-vec-ref rg1 (fx- nrpos 1)) 5)))))
+                     (dec-fast-302! s end40 rlim p2 r2 c2 nrpos (fxor nstate (fxshl nlb 4)) v2 rg1))))))))))
 
   ;; Non-recursive entry wrapper proving ipa-ub bounds on s (end40 <= len-40) and ring (rlm <= tb-273) before dec-fast-302!.
   (def- enter-fast-302! ((s str) (end i64) (p i64) (range i64) (code i64) (rpos i64) (state i64)
@@ -813,7 +823,9 @@
            ((v0 !i32-vec) (set-fast-meta v rpos win t)))
       (if (and (fx>= sn 40) (fx>= tb 273) (fx>= end40 0) (fx<= end40 (fx- sn 40))
                (fx>= rlm 0) (fx<= rlm (fx- tb 273)) (fx>= p 0) (fx<= p end40) (fx>= rpos 0) (fx< rpos rlm))
-        (dec-fast-302! s end40 rlm p range code rpos state v0 ring)
+        (let* ((prev0 (if (fx= rpos 0) 0 (u8-vec-ref ring (fx- rpos 1))))
+               (lb0 (fx+ 1862 (fx* 768 (fxshr prev0 5)))))
+          (dec-fast-302! s end40 rlm p range code rpos (fxor state (fxshl lb0 4)) v0 ring))
         (let (((v1 !i32-vec) (i32-vec-set (i32-vec-set (save-rc v0 p range code rpos) 4 state) 11 0)))
           (save-v-to-ring! v1 0 tb ring)))))
 
