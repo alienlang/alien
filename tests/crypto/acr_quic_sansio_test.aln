@@ -661,6 +661,36 @@
          (_ws3 (secret-slot-wipe! (qso/qsosrvflight-app-slot srv))))
     n4))
 
+;; The complete handshake messages of flight fl from offset p on, in order.
+(def- split-flight ((fl str) (p i64) (acc (list str))) -> (list str)
+  (if (fx>= p (len fl)) (reverse acc)
+    (let ((e (fx+ (fx+ p 4) (fxor (fxshl (bytes-u16be-at fl (fx+ p 1)) 8) (byte fl (fx+ p 3))))))
+      (split-flight fl e (cons (sub fl p e) acc)))))
+
+;; Test that the client refuses a server flight as soon as one message is out of order (RFC 8446 Section 4), instead of
+;; waiting for a fourth message, while every correct prefix keeps it waiting.
+(def- test-flight-order ((n0 i64)) -> i64
+  (let* ((seed (c/sha256 "order-seed")) (pol (qso/make-qsopolicy "good.example" nil 2))
+         (s0 (must (qso/qso-tls-step (must (qso/qso-init-ctx 2 1 "ORIG1234" "CSCID000" seed)) (qso/QSO-SPACE-INITIAL) "" pol seed)))
+         (srv (must (qso/qso-build-server-flight (qso/qsotlsstep-tx-crypto-init (cdr s0)) "good.example" "ORIG1234" "SRV12345" "" "" (c/sha256 "srv-ord"))))
+         (s1 (must (qso/qso-tls-step (car s0) (qso/QSO-SPACE-INITIAL) (qso/qsosrvflight-sh srv) pol seed)))
+         (ms (split-flight (qso/qsosrvflight-hs-flight srv) 0 nil))
+         (ee (nth 0 ms)) (ct (nth 1 ms)) (cv (nth 2 ms)) (fin (nth 3 ms))
+         (feed (lambda ((x str)) -> (r/Result (pair qso/QsoCtx qso/QsoTlsStep) str)
+                 (qso/qso-tls-step (car s1) (qso/QSO-SPACE-HANDSHAKE) x pol seed)))
+         (n1 (ck (and (r/ok-p (funcall feed ee)) (r/ok-p (funcall feed (cat ee ct))) (r/ok-p (funcall feed (cat ee ct cv)))
+                      (r/ok-p (funcall feed (cat ee ct (sub fin 0 5)))))
+                 "a correct flight prefix keeps the client waiting" n0))
+         (n2 (ck (and (err-eq-p (funcall feed (cat ee ct fin)) "ERR_PROTO") (err-eq-p (funcall feed ct) "ERR_PROTO")
+                      (err-eq-p (funcall feed (cat ee cv)) "ERR_PROTO") (err-eq-p (funcall feed (cat ee ee)) "ERR_PROTO")
+                      (err-eq-p (funcall feed fin) "ERR_PROTO"))
+                 "a misplaced handshake message is refused on arrival" n1))
+         (_sc (qso/qso-scrub-keys! (car s1)))
+         (_w1 (secret-slot-wipe! (qso/qsosrvflight-init-slot srv)))
+         (_w2 (secret-slot-wipe! (qso/qsosrvflight-hs-slot srv)))
+         (_w3 (secret-slot-wipe! (qso/qsosrvflight-app-slot srv))))
+    n2))
+
 (def main () -> str
   (let* ((n1 (test-handshake-and-ku 0 1 0))
          (n2 (test-handshake-and-ku 2 0 n1))
@@ -668,5 +698,6 @@
          (n4 (test-os-net-quic-port-e2e n3))
          (n5 (test-rfc9001-kats-and-epoch-cache n4))
          (n6 (test-transport-param-bounds n5))
-         (n7 (test-sansio-hostile-bounds n6)))
-    (cat "ACR_QUIC_SANSIO_TESTS_PASSED " (str n7) " checks")))
+         (n7 (test-sansio-hostile-bounds n6))
+         (n8 (test-flight-order n7)))
+    (cat "ACR_QUIC_SANSIO_TESTS_PASSED " (str n8) " checks")))

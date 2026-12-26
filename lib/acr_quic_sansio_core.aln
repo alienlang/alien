@@ -1007,6 +1007,13 @@
            (let ((end (fx+ (fx+ p 4) ml)))
              (parse-hs-flight buf end n (cons (cons mt (cons (sub buf (fx+ p 4) end) (sub buf p end))) acc))))))))
 
+  ;; True when the messages received so far have the types in want, in order, so a misplaced one is refused on arrival.
+  (def- flight-order-ok-p ((msgs (list (pair i64 (pair str str)))) (want (list i64))) -> bool
+    (cond
+      ((null msgs) t)
+      ((or (null want) (not (fx= (car (car msgs)) (car want)))) nil)
+      (t (flight-order-ok-p (cdr msgs) (cdr want)))))
+
   ;; Complete Handshake flight verification (EE + Cert + CV + Fin), derive 1-RTT 128 B SecretSlot,
   ;; wipe handshake SecretSlots, clear hs-state == "", and return Client Finished in tx-crypto-hs.
   (def- finish-hs-flight ((cr QsoCtx) (hs HsState) (msgs (list (pair i64 (pair str str))))
@@ -1214,6 +1221,7 @@
                ((r/Ok pr)
                 (let ((msgs (car pr)) (rem (cdr pr)))
                   (cond
+                    ((not (flight-order-ok-p msgs (list 8 11 15 20))) (r/Err "ERR_PROTO"))
                     ((fx< (len msgs) 4)
                      (let* ((hs2 (make-hsstate (hsstate-stage hs) (hsstate-init-sl hs) (hsstate-hs-sl hs)
                                    (hsstate-wrap-sl hs) (hsstate-hs-sec-sl hs) (hsstate-client-scid hs)
