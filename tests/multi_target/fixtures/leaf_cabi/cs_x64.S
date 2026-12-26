@@ -3,11 +3,54 @@
  * passes four integer arguments; cs_probe_f(fn, x0..x3) leaves the four double arguments in xmm0..xmm3. Both carry CFI,
  * so a debugger stopped inside fn unwinds through the probe to its caller and recovers the six patterns (Test #12).
  * cs_call_t2_add(x, y) (host_parity.aln) calls p_fl_t2_add with patterns in rbx, rbp, r12..r15, returning
- * -999999999 when any pattern or rsp changed and -999999998 unless (rsp & 15) == 0 right before the call. */
+ * -999999999 when any pattern or rsp changed and -999999998 unless (rsp & 15) == 0 right before the call.
+ * With -DW4B_LIVE_SB=<operand of TC[320]> it also holds the naked body-entry witness of Test #13g: host_w4b_x64.aln
+ * points the one `call xfn_1` in xa_lf_slow_w4b_leaf_read at it; it records the live TC[320] in w4b_host_state.als
+ * (word 0 calls, 1 values other than 3, 2 last value) and jumps to xfn_1 with every register and flag intact.
+ * CS_POISON overwrites what an earlier call may have left behind, so a tested library cannot pass by reading it. r8, r9
+ * and the 4 KiB below rsp get cs_fill, by default 1 GiB + 8: unmapped as an address, ruinous as a size. r10 points at
+ * cs_bad, so a write through it is reported. r11 is 1, the open value of the leaf gate. When a host sets cs_fill to 0, all
+ * of them are 0. The probes run it before the call. The Wave 4B hosts also run it after every call the library makes:
+ * w4b_<import> stands in for a libc import, and the callbacks w4b_* and mix_* call the host export h_*. These stubs
+ * (CS_STUB) also set cs_bad when the library enters them with a misaligned stack. With cs_fill 0 they leave the result in
+ * rdx, as glibc often does. */
+        .macro CS_POISON
+        movq cs_fill(%rip), %r9
+        leaq -4096(%rsp), %r10
+9:      movq %r9, (%r10)
+        addq $8, %r10
+        cmpq %rsp, %r10
+        jb 9b
+        movq %r9, %r8
+        leaq cs_bad(%rip), %r10
+        xorl %r11d, %r11d
+        testq %r9, %r9
+        setne %r11b
+        cmovzq %r9, %r10
+        .endm
+        .macro CS_STUB name, target
+        .globl \name
+        .weak \target              /* each host defines only the callbacks its library calls */
+\name:  pushq %rax
+        testb $15, %spl
+        jz 1f
+        movl $1, cs_bad(%rip)
+1:      call *\target@GOTPCREL(%rip)
+        popq %rcx
+        CS_POISON
+        movq %r9, %rcx
+        movq %r9, %rdx
+        cmovzq %rax, %rdx          /* flags still hold the cs_fill test of CS_POISON */
+        movq %r9, %rsi
+        movq %r9, %rdi
+        ret
+        .endm
         .text
         .globl cs_probe4
         .globl cs_probe_f
         .globl cs_bad
+        .globl cs_fill
+        .globl cs_open
 cs_probe4:
         .cfi_startproc
         movq %rdi, %rax
@@ -15,6 +58,8 @@ cs_probe4:
         movq %rdx, %rsi
         movq %rcx, %rdx
         movq %r8, %rcx
+        movabsq $0x2d2d2d2d2d2d2d2d, %r11 /* "--------": every c-str test string has a '-' for a stale xmm0 to match */
+        movq %r11, %xmm0
         jmp 1f
         .cfi_endproc
 cs_probe_f:
@@ -38,19 +83,24 @@ cs_probe_f:
         pushq %r15
         .cfi_adjust_cfa_offset 8
         .cfi_offset %r15, -56
-        subq $8, %rsp
+        movabsq $0x7777777777777778, %r11
+        .rept 9                    /* the caller's stack: the call must not change it */
+        pushq %r11
         .cfi_adjust_cfa_offset 8
+        .endr
         movabsq $0x1111111111111111, %rbx
-        movabsq $0x2222222222222222, %rbp
+        movabsq $0x2222222222222220, %rbp
         movabsq $0x3333333333333333, %r12
         movabsq $0x4444444444444444, %r13
         movabsq $0x5555555555555555, %r14
-        movabsq $0x6666666666666666, %r15
+        movabsq $0x0000000666666660, %r15
+        lock incq cs_open(%rip)    /* back to 0 only if the call returns here, not past the checks */
+        CS_POISON
         call *%rax
         movabsq $0x1111111111111111, %r10
         cmpq %r10, %rbx
         jne 2f
-        movabsq $0x2222222222222222, %r10
+        movabsq $0x2222222222222220, %r10
         cmpq %r10, %rbp
         jne 2f
         movabsq $0x3333333333333333, %r10
@@ -62,12 +112,25 @@ cs_probe_f:
         movabsq $0x5555555555555555, %r10
         cmpq %r10, %r14
         jne 2f
-        movabsq $0x6666666666666666, %r10
+        movabsq $0x0000000666666660, %r10
         cmpq %r10, %r15
-        je 3f
-2:      movl $1, cs_bad(%rip)
-3:      addq $8, %rsp
-        .cfi_adjust_cfa_offset -8
+        jne 2f
+        movabsq $0x7777777777777778, %r11
+        .set i, 0
+        .rept 9
+        cmpq %r11, i(%rsp)
+        jne 2f
+        .set i, i+8
+        .endr
+        pushfq                     /* the direction flag must be clear */
+        testl $0x400, (%rsp)
+        leaq 8(%rsp), %rsp
+        jz 3f
+2:      cld
+        movl $1, cs_bad(%rip)
+3:      lock decq cs_open(%rip)
+        addq $72, %rsp
+        .cfi_adjust_cfa_offset -72
         popq %r15
         .cfi_adjust_cfa_offset -8
         .cfi_restore %r15
@@ -145,6 +208,39 @@ cs_call_t2_add:
         pop %rbx
         ret
         .size cs_call_t2_add, .-cs_call_t2_add
+#ifdef W4B_LIVE_SB
+        .globl w4b_x64_slow_witness_stub
+w4b_x64_slow_witness_stub:
+        pushfq
+        pushq %rax
+        movq W4B_LIVE_SB, %rax
+        movq %rax, w4b_st+16(%rip)
+        lock incq w4b_st(%rip)
+        cmpq $3, %rax
+        je 1f
+        lock incq w4b_st+8(%rip)
+1:      popq %rax
+        popfq
+        jmp xfn_1
+#endif
+        .irp f, w4b_getauxval, w4b_reg_cb, w4b_probe_sb, w4b_nest_cb, w4b_actor_cb, mix_a_hop, \
+             mix_a_actor_cb, mix_b_hop, mix_b_reg, mix_b_actor_cb
+        CS_STUB \f, h_\f
+        .endr
+        .irp f, getenv, malloc, free, getpagesize, pthread_self, pthread_create, pthread_join, pthread_tryjoin_np, \
+             pthread_getspecific, pthread_setspecific, pthread_key_create, pthread_key_delete, pthread_getattr_np
+        CS_STUB w4b_\f, \f
+        .endr
+        .irp f, init, destroy, getstack, setstack, setstacksize, setdetachstate
+        CS_STUB w4b_pthread_attr_\f, pthread_attr_\f
+        .endr
         .data
-cs_bad: .long 0
+        .p2align 3
+cs_bad: .quad 0, 0
+cs_open: .quad 0
+cs_fill: .quad 0x40000008
+        .bss
+        .p2align 12
+        .globl cs_pad              /* linked last and made inaccessible, so a run past the library's data faults */
+cs_pad: .zero 65536
         .section .note.GNU-stack,"",@progbits

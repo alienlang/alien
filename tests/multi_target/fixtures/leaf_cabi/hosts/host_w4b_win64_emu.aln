@@ -3,6 +3,7 @@
 ;;; Uses win64_coff_loader.aln + win64_msabi_bridge.c + minimal w4b_w64_cb.c (callbacks/r15 witness/pthread).
 
 (import win64_coff_loader :as w)
+(import w4b_host_util :only (scan-call-e8))
 
 (extern-c c-reg-cbs "w4b_w64_register_cbs" () -> void)
 (extern-c c-bind "w4b_w64_bind"
@@ -15,18 +16,6 @@
 (extern-c c-run-cf "w4b_w64_run_cf" () -> i32)
 (extern-c c-run-mt "w4b_w64_run_mt" () -> i32)
 (extern-c c-stat "w4b_w64_stat" ((which i32)) -> i64)
-
-;; Scan fn[0..4096) for direct x86-64 `call rel32` (0xe8) targeting target; returns (hits . hit-addr).
-(def- scan-call-e8 ((fn int) (target int) (off i64) (hits i64) (hit int)) -> (pair i64 int) !ffi
-  (cond
-    ((fx>= off 4096) (cons hits hit))
-    ((fx= (ffi-read-u8 fn off) 232)
-     (let* ((rel (ffi-read-i32 fn (fx+ off 1)))
-            (dst (+ (+ fn (fx+ off 5)) rel)))
-       (if (= dst target)
-         (scan-call-e8 fn target (fx+ off 1) (fx+ hits 1) (+ fn off))
-         (scan-call-e8 fn target (fx+ off 1) hits hit))))
-    (t (scan-call-e8 fn target (fx+ off 1) hits hit))))
 
 ;; Patch the single `call xfn_1` inside xa_lf_slow_w4b_leaf_read to jump through w4b_w64_slow_witness_stub.
 (def- install-witness ((img any) (fn-slow int) (xfn1 int)) -> i64 (!io !ffi)

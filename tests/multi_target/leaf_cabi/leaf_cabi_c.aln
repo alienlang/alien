@@ -97,15 +97,9 @@
   ;; Names of the selected records.
   (def lcc-selected (recs) (cond ((null recs) nil) ((fx> (nth 1 (car recs)) 0) (cons (nth 0 (car recs)) (lcc-selected (cdr recs)))) (t (lcc-selected (cdr recs)))))
 
-  ;; Copy obj to gobj with every selected export's xa_lf_fast_<c-sym> and xa_lf_slow_<c-sym> (and the lifecycle state)
-  ;; globalized.
-  (def lcc-globalize (oc obj gobj recs) (!fs-ro !exec)
-    (lcc-ok-p (lcc-run (append (list oc "--globalize-symbol=rt_lib_init_state" "--globalize-symbol=rt_lib_leaf_gate") (append (lcc-glob-flags (lcc-selected recs) nil) (list obj gobj))))))
-  (def lcc-glob-flags (ns acc)
-    (if (null ns) acc (lcc-glob-flags (cdr ns) (cons (cat "--globalize-symbol=xa_lf_slow_" (car ns)) (cons (cat "--globalize-symbol=xa_lf_fast_" (car ns)) acc)))))
-
-  ;; Pure-Alien host variant of lcc-globalize: also renames every selected xa_lf_slow_<c-sym> to lf_slow_<c-sym> (the
-  ;; xa_ namespace is reserved for extern-c) and the lifecycle exports to cabi_lib_init / cabi_last_error.
+  ;; Copy obj to gobj for a Pure-Alien host: globalize the lifecycle state and every selected export's xa_lf_fast_<c-sym>
+  ;; and xa_lf_slow_<c-sym>, rename the slow ones to lf_slow_<c-sym> (the xa_ namespace is reserved for extern-c), and
+  ;; rename the lifecycle exports to cabi_lib_init / cabi_last_error and so on.
   (def lcc-globalize-a (oc obj gobj recs) (!fs-ro !exec)
     (lcc-ok-p (lcc-run (append (list oc "--globalize-symbol=rt_lib_init_state" "--globalize-symbol=rt_lib_leaf_gate"
                                      "--redefine-sym=alien_lib_init=cabi_lib_init" "--redefine-sym=alien_last_error=cabi_last_error"
@@ -262,7 +256,7 @@
 
   ;; Test #7b host (no --strict-c-abi) and Test #15a f64 host on x86-64.
   (def lcc-x64-extra (st tools arun alien dir target) (!io !fs !fs-ro !exec)
-    (let* ((oc (nth 0 tools)) (gcc (nth 1 tools)) (gdb (nth 2 tools)) (nm (nth 3 tools))
+    (let* ((gdb (nth 2 tools)) (nm (nth 3 tools))
            (ns (cat dir "/pcns_" target ".o"))
            (b1 (lcc-build alien (cat (lcc-fix) "/pc_ns.aln") target (list "-O2" "--lib" "--caps" "ffi") ns))
            (nse (if b1 (lcc-ahost-x64 tools arun dir ns "host_ns.aln" (cat "hostns_" target) nil) nil))
@@ -272,14 +266,11 @@
                  ((null nse) s1)
                  ((null gdb) (lcc-opt-skip s1 (cat "T7b " target " nar_id(2^60) debug counter") "gdb"))
                  (t (lcc-count-chk s1 (cat "T7b " target " nar_id(2^60): tagged-61-signed entry gate declines to the slow path") (lcc-gc gdb nm dir nse "id60" "nar_id") '(0 1)))))
-           (fo (cat dir "/pcf64_" target ".o")) (fg (cat dir "/pcf64g_" target ".o")) (fe (cat dir "/hostf64_" target))
+           (fo (cat dir "/pcf64_" target ".o"))
            (b2 (lcc-build alien (cat (lcc-fix) "/pc_f64.aln") target (list "-O2" "--lib") fo))
-           (r2 (if b2 (lcc-records arun fo) nil))
-           (raw (fx> (lcc-tier r2 "leaf_f64_add_raw") 0))
-           (ok2 (and b2 (lcc-globalize oc fo fg r2)
-                     (lcc-ok-p (lcc-run (append (list gcc "-std=gnu11" "-O2" "-no-pie" "-o" fe (cat (lcc-fix) "/host_f64.c") fg "-lm" "-pthread") (if raw (list "-DHAVE_ADD_RAW") nil)))))))
+           (fe (if b2 (lcc-ahost-x64 tools arun dir fo "host_f64.aln" (cat "hostf64_" target) (list (cat (lcc-fix) "/w4a3_cs_x64.S"))) nil)))
       (lcc-chk s2 (cat "T15a " target ": selected f64 arms bit-identical on the fast call and the forced-slow call (+-0, +-inf, subnormal, 1.5, NaN payload)")
-        (and ok2 (s/contains (lcc-out (lcc-run (list fe))) "F64_OK")))))
+        (and fe (lcc-marked-ok (list fe) "F64_OK")))))
 
   ;; ===========================================================================================================
   ;; Live AArch64 Linux (qemu-aarch64, freestanding host)
@@ -494,7 +485,7 @@
           (if (null exe)
             (lcc-chk st (cat "T12 " target ": gdb host links") nil)
             (lcc-gdb-steps (lcc-gdb-steps st tools exe "add_ovf" "cs_add_ovf" t target) tools exe "add_ovf" "cs_add_ok" nil target))))))
-  (def lcc-pats () "1111111111111111 2222222222222222 3333333333333333 4444444444444444 5555555555555555 6666666666666666")
+  (def lcc-pats () "1111111111111111 2222222222222220 3333333333333333 4444444444444444 5555555555555555 666666660")
   (def lcc-cs-pat () (cat "CS " (lcc-pats)))
   ;; Record a run against the Pure-Alien host (its process frame is main at <alien-runtime>).
   (def lcc-gdb-steps (st tools exe sym scen bail target) (!io !fs !fs-ro !exec)

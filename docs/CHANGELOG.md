@@ -1088,6 +1088,9 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   model JVM replays 7,067 success and failure paths, byte for byte, against traces recorded from the previous bridge.
 - Repaired two [AlienPic playground](../examples/alienpic/playground/README.md) test suites that failed on `main`: the
   builder stub now copies `pg_html.aln`, and the Alien-H diagnostic check derives its line and column from the source.
+- Ported four more C hosts of the [leaf C-ABI](designs/compiler/alien-leaf-cabi-design.md) suite to pure Alien. They run
+  as Alien libraries on foreign and library-owned threads. Small assembly stubs overwrite scratch registers and dead
+  stack around library calls, callbacks and libc calls, so a library that reads a stale value no longer passes by luck.
 - The [AlienEmbed corpus generator](ml-embed.md) is now pure Alien (`bench/ml/embed/gen_corpora.aln` and
   `bench/ml/embed/gen_corpora_core.aln`) with zero Python, NumPy, PIL, or HuggingFace checkpoint dependencies.
   It generates deterministic SplitMix64 text corpora and native Baseline DCT JPEG / VP8 WebP images, publishes

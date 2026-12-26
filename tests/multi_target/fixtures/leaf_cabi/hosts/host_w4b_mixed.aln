@@ -1,0 +1,147 @@
+;;; Test #13e: 8 threads use libA (--lib-tc=gs --lib-prefix a_) and libB (--lib-tc=r15 --lib-prefix b_) in one process,
+;;; as .a and .so, with FSGSBASE on and off. Covers nested cross-library callbacks, actor threads of both libraries,
+;;; caught traps, allocation, and separate thread contexts and error state.
+
+(import w4b_host_util :as u)
+
+(extern-c fn-word "w4b_fn_word" ((fn (c-fn ((a c-ptr)) -> c-ptr))) -> i64)
+
+;; Library entry points, called by position: libA at 0..9, libB at the same offsets from 10, b_reg at 20.
+(def- lib-names () -> (list str)
+  (list "a_alien_lib_init" "a_alien_lib_thread_detach" "a_alien_lib_shutdown" "a_alien_last_error" "a_leaf_add"
+        "a_alloc" "a_trap" "a_hop" "a_cstr" "a_actor"
+        "b_alien_lib_init" "b_alien_lib_thread_detach" "b_alien_lib_shutdown" "b_alien_last_error" "b_leaf_add"
+        "b_alloc" "b_trap" "b_hop" "b_cstr" "b_actor" "b_reg"))
+(def- a-err? () -> bool !ffi (u/last-err? 3))
+(def- a-leaf-add ((x int)) -> int !ffi (u/lib-call 4 x))
+(def- a-alloc ((x int)) -> int !ffi (u/lib-call 5 x))
+(def- a-trap () -> int !ffi (u/lib-call 6 1))
+(def- a-hop ((x int) (d int)) -> int !ffi (u/lib-call2 7 x d))
+(def- a-actor ((id int)) -> int !ffi (u/lib-call 9 id))
+(def- b-err? () -> bool !ffi (u/last-err? 13))
+(def- b-leaf-add ((x int)) -> int !ffi (u/lib-call 14 x))
+(def- b-alloc ((x int)) -> int !ffi (u/lib-call 15 x))
+(def- b-trap () -> int !ffi (u/lib-call 16 1))
+(def- b-hop ((x int) (d int)) -> int !ffi (u/lib-call2 17 x d))
+(def- b-actor ((id int)) -> int !ffi (u/lib-call 19 id))
+(def- b-callback ((x int)) -> int !ffi (u/cb-call (u/w-cb-ok) x))
+
+;; Callbacks from the libraries: A and B hop into each other until the depth runs out, then into a leaf of the other.
+(def a-hop-cb ((x int) (d int)) -> int !ffi (if (<= d 0) (b-leaf-add x) (b-hop (+ x 1) (- d 1))))
+(def b-hop-cb ((x int) (d int)) -> int !ffi (if (<= d 0) (a-leaf-add x) (a-hop (+ x 2) (- d 1))))
+(def b-reg-cb ((cb int)) -> i64 !ffi (u/st-set (u/w-cb-ok) cb) 1)
+
+;; On a libA actor thread: use both libraries; a libB trap must not show up in libA.
+(def a-actor-cb ((id int)) -> int !ffi
+  (cond
+    ((not (= (a-alloc id) 3)) -1)
+    ((not (= (b-alloc id) 4)) -2)
+    ((not (and (= (b-trap) -201) (b-err?))) -3)
+    ((a-err?) -4)
+    ((not (= (b-callback id) (+ (* id 2) 1))) -5)
+    ((b-err?) -6)
+    ((not (u/lib-ok? 11)) -7)
+    (t (+ (* id 100) 1))))
+
+;; On a libB actor thread: use both libraries; a libA trap must not show up in libB.
+(def b-actor-cb ((id int)) -> int !ffi
+  (cond
+    ((not (= (b-alloc id) 4)) -11)
+    ((not (= (a-alloc id) 3)) -12)
+    ((not (and (= (a-trap) -101) (a-err?))) -13)
+    ((b-err?) -14)
+    ((not (and (= (a-alloc (+ id 1)) 3) (not (a-err?)))) -15)
+    ((not (u/lib-ok? 1)) -16)
+    (t (+ (* id 100) 2))))
+
+(export-c "h_w4b_getauxval" u/auxval-no-fsgsbase ((type u64)) -> u64)
+(export-c "h_mix_a_hop" a-hop-cb ((x i64) (d i64)) -> i64 :on-error -1000)
+(export-c "h_mix_b_hop" b-hop-cb ((x i64) (d i64)) -> i64 :on-error -1000)
+(export-c "h_mix_b_reg" b-reg-cb ((cb c-ptr)) -> i64 :on-error -1000)
+(export-c "h_mix_a_actor_cb" a-actor-cb ((id i64)) -> i64 :on-error -1000)
+(export-c "h_mix_b_actor_cb" b-actor-cb ((id i64)) -> i64 :on-error -1000)
+
+;; Each library's trap must set only its own error, and each library's next call must clear only its own.
+(def- trap-steps () -> i64 !ffi
+  (cond
+    ((not (and (= (a-trap) -101) (a-err?) (not (b-err?)))) 8)
+    ((not (and (= (b-trap) -201) (b-err?) (a-err?))) 9)
+    ((not (and (= (a-alloc 1) 3) (not (a-err?)) (b-err?))) 10)
+    ((not (and (= (b-alloc 1) 4) (not (b-err?)))) 11)
+    (t 0)))
+
+;; One iteration. a_hop(x, 2) = 10 + (20 + (10 + (x + 3 + 11))) = x + 54; b_hop(x, 2) = 20 + (10 + (20 + (x + 3 + 7))) = x + 60.
+(def- iter ((tid i64) (i i64)) -> i64 !ffi
+  (let* ((x (fx+ (fx* tid 100) i)) (id (fx+ tid 1)))
+    (u/set-fill (fx+ tid (fxshr i 3)))
+    (cond
+      ((not (= (a-leaf-add x) (+ x 7))) 1)
+      ((not (= (b-leaf-add x) (+ x 11))) 2)
+      ((not (and (= (a-alloc x) 3) (= (b-alloc x) 4) (= (u/lib-call 6 0) 1) (= (u/lib-call 16 0) 2))) 3)
+      ((not (and (u/cstr-ok? 8 (u/st-get (u/w-str1)) 7) (u/cstr-ok? 18 (u/st-get (u/w-str2)) 10))) 4)
+      ((not (= (a-hop x 2) (+ x 54))) 5)
+      ((not (= (b-hop x 2) (+ x 60))) 6)
+      ((not (= (b-callback x) (+ (* x 2) 1))) 7)
+      (t (let ((rc (if (fx= (fxand i 7) 0) (trap-steps) 0)))
+           (cond
+             ((not (fx= rc 0)) rc)
+             ((not (fx= (fxand i 63) 0)) 0)
+             ((not (= (a-actor id) (+ (* id 100) 1))) 12)
+             ((not (= (b-actor id) (+ (* id 100) 2))) 13)
+             (t 0)))))))
+(def- loop ((tid i64) (i i64)) -> i64 !ffi
+  (if (fx>= i 300) 0 (let ((rc (iter tid i))) (if (fx= rc 0) (loop tid (fx+ i 1)) rc))))
+
+;; n actors of one library back to back (entry point k, result id * 100 + r), so that all threads compete for that
+;; library's message and thread locks. True when every result is right.
+(def- burst ((k i64) (r i64) (id int) (n i64)) -> bool !ffi
+  (or (fx= n 0) (and (= (u/lib-call k id) (+ (* id 100) r)) (burst k r id (fx- n 1)))))
+(def- bursts ((id int) (n i64)) -> bool !ffi (and (burst 9 1 id n) (burst 19 2 id n)))
+
+;; n rounds of attaching to both libraries and detaching from each at the same moment as every other thread.
+(def- detach-rounds ((a int) (id int) (n i64)) -> bool !ffi
+  (if (fx= n 0)
+    t
+    (let ((ok (bursts id 1)))
+      (u/barrier-wait a)
+      (let ((ok-a (u/lib-ok? 1)))
+        (u/barrier-wait a)
+        (let ((ok-b (u/lib-ok? 11))) (and (detach-rounds a id (fx- n 1)) ok ok-a ok-b))))))
+
+;; One thread: 300 iterations, a burst of actors, then no error left in either library and a clean detach from both.
+(def- steps ((a int)) -> i64 (!io !ffi)
+  (let* ((tid (ffi-read-i64 a 0)) (rc (loop tid 0)))
+    (if (not (fx= rc 0))
+      rc
+      (progn (u/barrier-wait a)
+             (cond
+               ((not (bursts (fx+ tid 1) 20)) 17)
+               ((or (a-err?) (b-err?)) 14)
+               ((not (= (u/gs-base) 0)) 16)
+               ((not (detach-rounds a (fx+ tid 1) 10)) 15)
+               (t 0))))))
+(def thread ((a int)) -> int (!io !ffi) (ffi-write-i64 a 16 (steps a)) 0)
+
+;; Entry point (linked as main).
+(def host-main ((argc i64) (argv int)) -> i64 (!io !ffi)
+  (u/bind-lib (lib-names))
+  (u/st-set (u/w-str1) (u/cstr-block "hello-a"))
+  (u/st-set (u/w-str2) (u/cstr-block "hello-libb"))
+  (u/set-fill (u/arg-fill argc argv))
+  (u/guard 532480)                ; the size of the first heap mapping made by each alien_lib_init
+  (u/chk (u/lib-ok? 0) "a_alien_lib_init")
+  (u/guard 532480)
+  (u/chk (u/lib-ok? 10) "b_alien_lib_init")
+  (u/chk (and (= (u/lib-call 20 (u/junk)) 1) (not (= (u/st-get (u/w-cb-ok)) 0))) "b_reg")
+  (u/guard 65536)                 ; the size of a library's message slab
+  (u/run-threads 8 (fn-word (ffi-callback thread ((a c-ptr)) -> c-ptr)) "13e")
+  (u/set-fill (u/arg-fill argc argv))
+  ;; One run shuts down right after new actors, so it finds finished threads to join and one that may still run.
+  (if (fx= (u/arg-fill argc argv) 0) (u/chk (bursts 1 4) "actors before shutdown") t)
+  (u/chk (and (u/lib-ok? 1) (u/lib-ok? 11)) "detach")
+  (u/chk (and (u/lib-ok? 1) (u/lib-ok? 11)) "detach without a context")
+  (u/chk (and (u/lib-ok? 2) (u/lib-ok? 12)) "shutdown")
+  (u/check-saved)
+  (print "W4B_MIXED_OK")
+  0)
+(export-c "w4b_host_main" host-main ((argc i32) (argv c-ptr)) -> i32 :on-error 1)

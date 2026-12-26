@@ -1,0 +1,90 @@
+;;; Test #13f: a process with only libB (--lib-tc=r15 --lib-prefix b_) and FSGSBASE masked off. Eight threads, actor
+;;; threads, caught traps and callbacks run under `strace -e trace=arch_prctl,munmap`, which must see no ARCH_GET_GS,
+;;; no ARCH_SET_GS and no failed munmap. The runner renames the library's getauxval reference to w4b_getauxval.
+
+(import w4b_host_util :as u)
+
+(extern-c fn-word "w4b_fn_word" ((fn (c-fn ((a c-ptr)) -> c-ptr))) -> i64)
+
+;; Library entry points, called by position in this list.
+(def- lib-names () -> (list str)
+  (list "b_alien_lib_init" "b_alien_lib_thread_detach" "b_alien_lib_shutdown" "b_alien_last_error" "b_leaf_add"
+        "b_alloc" "b_trap" "b_hop" "b_cstr" "b_actor" "b_reg"))
+(def- err? () -> bool !ffi (u/last-err? 3))
+(def- alloc ((x int)) -> int !ffi (u/lib-call 5 x))
+(def- trap? () -> bool !ffi (and (= (u/lib-call 6 1) -201) (err?)))
+(def- callback ((x int)) -> int !ffi (u/cb-call (u/w-cb-ok) x))
+
+;; Callbacks from libB. The nested calls in b_hop's callback must leave the stack limit of the outer export alone.
+(def reg-cb ((cb int)) -> i64 !ffi (u/st-set (u/w-cb-ok) cb) 1)
+(def hop-cb ((x int) (d int)) -> int (!io !ffi)
+  (let* ((lim (u/tc-limit)) (v (if (<= d 0) (+ (alloc x) (callback x)) (u/lib-call2 7 (+ x 1) (- d 1)))))
+    (if (= (u/tc-limit) lim) v -1)))
+(def actor-cb ((id int)) -> int !ffi
+  (cond
+    ((not (= (alloc id) 4)) -1)
+    ((not (trap?)) -2)
+    ((not (and (= (callback id) (+ (* id 2) 1)) (not (err?)))) -3)
+    (t (+ (* id 10) 3))))
+
+(export-c "h_w4b_getauxval" u/auxval-no-fsgsbase ((type u64)) -> u64)
+(export-c "h_mix_b_reg" reg-cb ((cb c-ptr)) -> i64 :on-error -1000)
+(export-c "h_mix_b_hop" hop-cb ((x i64) (d i64)) -> i64 :on-error -1000)
+(export-c "h_mix_b_actor_cb" actor-cb ((id i64)) -> i64 :on-error -1000)
+
+;; 150 iterations of every entry point, an actor every 32. b_hop(x, 1) nests two exports (+20 each) around alloc (4) and
+;; the callback on x + 1.
+(def- steps ((tid i64) (i i64)) -> i64 (!io !ffi)
+  (let ((x (fx+ (fx* tid 50) i))
+        (id (fx+ tid 1)))
+    (u/set-fill (fx+ tid (fxshr i 3)))
+    (cond
+      ((fx>= i 150) 0)
+      ((not (= (u/lib-call 4 x) (+ x 11))) 1)
+      ((not (and (= (alloc x) 4) (= (u/lib-call 6 0) 2))) 2)
+      ((not (u/cstr-ok? 8 (u/st-get (u/w-str1)) 7)) 3)
+      ((not (= (u/lib-call2 7 x 1) (+ 45 (* (+ x 1) 2)))) 4)
+      ((not (trap?)) 5)
+      ((not (and (= (callback x) (+ (* x 2) 1)) (not (err?)))) 6)
+      ((and (fx= (fxand i 31) 0) (not (= (u/lib-call 9 id) (+ (* id 10) 3)))) 7)
+      (t (steps tid (fx+ i 1))))))
+
+;; Actors back to back, so that all threads compete for the library's message and thread locks.
+(def- burst ((id int) (n i64)) -> i64 !ffi
+  (cond
+    ((fx= n 0) 0)
+    ((= (u/lib-call 9 id) (+ (* id 10) 3)) (burst id (fx- n 1)))
+    (t 7)))
+
+;; Thread entry: 150 iterations, a burst of actors, then a clean detach, each started together with the other threads.
+;; Stores the result.
+(def thread ((a int)) -> int (!io !ffi)
+  (let* ((tid (ffi-read-i64 a 0)) (rc (steps tid 0)) (_b (u/barrier-wait a)) (rc2 (burst (fx+ tid 1) 10)))
+    (ffi-write-i64 a 16 (cond
+                          ((not (fx= rc 0)) rc)
+                          ((not (fx= rc2 0)) rc2)
+                          ((not (u/limit-ok?)) 9)
+                          (t (u/barrier-wait a) (if (u/lib-ok? 1) 0 8))))
+    0))
+
+;; Entry point (linked as main).
+(def host-main ((argc i64) (argv int)) -> i64 (!io !ffi)
+  (u/bind-lib (lib-names))
+  (u/st-set (u/w-str1) (u/cstr-block "r15-str"))
+  (u/set-fill (u/arg-fill argc argv))
+  (u/guard 532480)                ; the size of the first heap mapping made by alien_lib_init
+  (u/chk (u/lib-ok? 0) "b_alien_lib_init")
+  (u/chk (= (u/sym-word "rt_has_fsgsbase") 0) "rt_has_fsgsbase is not 0")
+  (u/chk (and (= (u/lib-call 10 (u/junk)) 1) (not (= (u/st-get (u/w-cb-ok)) 0))) "b_reg")
+  (u/guard 65536)                 ; the size of the library's message slab
+  (u/run-threads 8 (fn-word (ffi-callback thread ((a c-ptr)) -> c-ptr)) "13f")
+  (u/set-fill (u/arg-fill argc argv))
+  ;; One run shuts down right after new actors, so it finds finished threads to join and one that may still run.
+  (if (fx= (u/arg-fill argc argv) 0) (u/chk (= (burst 1 4) 0) "actors before shutdown") t)
+  (u/chk (u/lib-ok? 1) "detach")
+  (u/chk (u/lib-ok? 1) "detach without a context")
+  (u/chk (u/lib-ok? 2) "shutdown")
+  (u/check-saved)
+  (print "W4B_R15_ONLY_OK")
+  0)
+(export-c "w4b_host_main" host-main ((argc i32) (argv c-ptr)) -> i32 :on-error 1)

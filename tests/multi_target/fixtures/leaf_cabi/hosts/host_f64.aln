@@ -1,0 +1,68 @@
+;;; Test #15a: every f64 arm of pc_f64.aln returns bit-identical results on the fast call and on the forced-slow call,
+;;; over +0.0, -0.0, +/-inf, the smallest subnormal, 1.5 and a quiet NaN with a nonzero payload. Each fast result is also
+;;; compared with the host's own arithmetic, because the slow entry of a Tier-1 leaf runs the same body as the fast one.
+;;; Every call goes through w4a3_sv_call (w4a3_cs_x64.S), which places the System V registers itself, reads the result
+;;; from xmm0, checks the callee-saved registers and the caller's stack, and calls with a nonzero rax, so a slow entry that
+;;; skips rt_leaf_slow_enter cannot pass on a leftover 0.
+(import cabi_host_util :as u)
+
+(extern-c sv-call "w4a3_sv_call" ((ctx c-ptr)) -> void)
+
+(def- inputs () -> (list int)
+  (list 0 9223372036854775808 9218868437227405312 18442240474082181120 1 4609434218613702656 9221120237041165125))
+
+;; Value for the argument registers that a call does not use: never a valid address. It is even, like the fill
+;; from main and the patterns of w4a3_cs_x64.S, so that a bool read from the wrong register differs from a true flag.
+(def- junk () -> i64 1501199875790164)
+
+;; Bits of fn(a, n, b, flag) -> f64, given and returned as raw 64-bit words: a and b go in xmm0 and xmm1, n and flag in
+;; rdi and rsi. Every other word of the 27-word context c keeps the fill from main; word 26 reports clobbers.
+(def- call ((c int) (fn int) (a int) (n i64) (b int) (flag int)) -> int (!io !ffi)
+  (ffi-write-u64 c 0 fn)
+  (ffi-write-i64 c 8 n)
+  (ffi-write-u64 c 16 flag)
+  (ffi-write-u64 c 56 a)
+  (ffi-write-u64 c 64 b)
+  (sv-call c)
+  (u/cabi-chk-eq (ffi-read-u64 c 208) 0 "callee-saved register or caller stack changed")
+  (ffi-read-u64 c 200))
+
+;; The fast entry of export f must match both its forced-slow entry and the reference bits.
+(def- check ((c int) (sy any) (f str) (a int) (n i64) (b int) (flag int) (ref int)) -> bool (!io !ffi)
+  (let ((fast (call c (u/cabi-sym sy f) a n b flag)) (msg (cat f " " (str a) " " (str n) " " (str b) " " (str flag))))
+    (u/cabi-chk-eq fast ref (cat msg " reference"))
+    (u/cabi-chk-eq (call c (u/cabi-sym sy (cat "lf_slow_" f)) a n b flag) fast (cat msg " slow"))))
+
+;; leaf_mix_4 for n in -3, 0, 3 and both flags. Only the low byte of the bool register is defined, so its upper bits are set.
+(def- check-mix ((c int) (sy any) (a int) (b int) (n i64)) -> i64 (!io !ffi)
+  (if (fx> n 3)
+    0
+    (progn (check c sy "leaf_mix_4" a n b 18446744073709551360 b)
+           (check c sy "leaf_mix_4" a n b 18446744073709551361 (f64->bits (f64+ (bits->f64 a) (f64 n))))
+           (check-mix c sy a b (fx+ n 3)))))
+(def- check-pairs ((c int) (sy any) (a int) (bs (list int))) -> i64 (!io !ffi)
+  (if (null bs)
+    0
+    (let* ((b (car bs)) (sum (f64->bits (f64+ (bits->f64 a) (bits->f64 b)))))
+      (check c sy "leaf_f64_add" a (junk) b (junk) sum)
+      (check c sy "leaf_f64_add_raw" a (junk) b (junk) sum)
+      (check-mix c sy a b -3)
+      (check-pairs c sy a (cdr bs)))))
+(def- check-all ((c int) (sy any) (xs (list int))) -> i64 (!io !ffi)
+  (if (null xs)
+    0
+    (progn (check c sy "leaf_f64_id" (car xs) (junk) (junk) (junk) (car xs))
+           (check-pairs c sy (car xs) (inputs))
+           (check-all c sy (cdr xs)))))
+
+;; Entry point: the export addresses come from this image's own symbol table. alien_lib_init returns an `int`, so only
+;; the low half of rax (word 24) counts.
+(def main () -> i64 (!io !fs-ro !ffi)
+  (let ((c (ffi-alloc-buf 216)) (sy (u/cabi-elf-syms (nth 0 (sys-argv)))))
+    (ffi-memset c 84 216)
+    (ffi-write-u64 c 120 8)
+    (call c (u/cabi-sym sy "cabi_lib_init") (junk) (junk) (junk) (junk))
+    (u/cabi-chk-eq (u64-and (ffi-read-u64 c 192) 4294967295) 0 "init")
+    (check-all c sy (inputs))
+    (print "F64_OK")
+    0))

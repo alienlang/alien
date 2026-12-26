@@ -47,11 +47,11 @@ w4a3_sv_call:
         movq 40(%rdi), %r8
         movq 48(%rdi), %r9
         movq 8(%rdi), %rdi
-        movabsq $0x1111111111111111, %rbx
+        movabsq $0x1111111111111110, %rbx
         movabsq $0x2222222222222222, %rbp
-        movabsq $0x3333333333333333, %r12
+        movabsq $0x3333333333333332, %r12
         movabsq $0x4444444444444444, %r13
-        movabsq $0x5555555555555555, %r14
+        movabsq $0x5555555555555554, %r14
         movabsq $0x6666666666666666, %r15
         movabsq $0x0BADC0DE0BADC0DE, %rax
         movabsq $0x0BADC0DE0BADC0DE, %r10
@@ -60,7 +60,7 @@ w4a3_sv_call:
         movq %rax, 192(%r11)      /* out_rax at 8*24 */
         movq %xmm0, 200(%r11)     /* out_xmm0 at 8*25 */
         xorq %r10, %r10
-        movabsq $0x1111111111111111, %rax
+        movabsq $0x1111111111111110, %rax
         cmpq %rax, %rbx
         je 3f
         orq $1, %r10
@@ -68,7 +68,7 @@ w4a3_sv_call:
         cmpq %rax, %rbp
         je 3f
         orq $2, %r10
-3:      movabsq $0x3333333333333333, %rax
+3:      movabsq $0x3333333333333332, %rax
         cmpq %rax, %r12
         je 3f
         orq $4, %r10
@@ -76,7 +76,7 @@ w4a3_sv_call:
         cmpq %rax, %r13
         je 3f
         orq $8, %r10
-3:      movabsq $0x5555555555555555, %rax
+3:      movabsq $0x5555555555555554, %rax
         cmpq %rax, %r14
         je 3f
         orq $16, %r10

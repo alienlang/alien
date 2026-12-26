@@ -6,7 +6,7 @@
 ;;;   Test #13a:  8-thread error isolation + depth-0 TC[70064] check (SysV gs, Linux r15, Android, Win64 COFF, AArch64).
 ;;;   Test #13b:  nested C callbacks with live catch frames, c-str cleanup buffers, outer sandbox modes 0, 1, 2, 3.
 ;;;   Test #13c:  runtime-owned actor threads calling exports (POSIX: Linux gs, Linux r15, Android, AArch64 qemu).
-;;;   Test #13d:  x86-64 Linux gs: 8-thread run with FSGSBASE ON and OFF (getauxval interposer, rt_has_fsgsbase==0).
+;;;   Test #13d:  x86-64 Linux gs: 8-thread run with FSGSBASE ON and OFF (masked getauxval, rt_has_fsgsbase==0).
 ;;;   Test #13e:  independent 8-thread mixed gs + r15 two-library live stress test (.a and .so, FSGSBASE ON and OFF).
 ;;;   Test #13f:  strictly fail-closed allowlist static syscall & GS-op audit on libB.o and linked libB.so + synthetic
 ;;;               and real ELF .o/.so mutation negatives + dedicated r15-only FSGSBASE-off strace arm + gs control +
@@ -42,6 +42,7 @@
 
   (def w4b-run-cmd (argv) (!fs-ro !exec) (sh/exec-timeout 180 nil argv ""))
   (def w4b-ok-p (r) (fx= (at r 0) 0))
+  (def w4b-marked-p (r marker) (and (w4b-ok-p r) (s/contains (at r 1) marker)))
   (def w4b-out (r) (cat (at r 1) (at r 2)))
   (def w4b-fix () "tests/multi_target/fixtures/leaf_cabi")
 
@@ -1070,26 +1071,79 @@
   ;; 4. Live x86-64 Hosts: Tests #13a, #13b, #13c, #13d, #13g (With Live Forced-Slow xfn_1 Entry Witness!)
   ;; ===========================================================================================================
 
-  (def w4b-live-x64-arm (st alien oc gcc dir tag tgt flags defs) (!io !fs-ro !exec)
+  ;; Build one Pure-Alien x86-64 host as an r15-pinned --lib object (it never touches %gs); returns its path or nil.
+  (def w4b-host-obj (alien name dir) (!fs-ro !exec)
+    (let ((o (cat dir (cat "/" (cat name ".o")))))
+      (if (w4b-build alien (cat (w4b-fix) (cat "/hosts/" (cat name ".aln"))) "x86-64-linux"
+            '("--lib" "--lib-tc=r15" "--lib-prefix" "h_" "--caps" "io,ffi" "-O2" "--strict-types" "--verify-ir") o)
+        o nil)))
+
+  ;; Build the hosts' shared Typed Alien-S state words; returns the object path or nil.
+  (def w4b-state-obj (alien dir) (!fs-ro !exec)
+    (let ((o (cat dir "/w4b_host_state.o")))
+      (if (w4b-build alien (cat (w4b-fix) "/hosts/w4b_host_state.als") "x86-64-linux"
+            '("-O2" "--allow-static-mut" "--trap-mode" "inline" "--verify-ir") o)
+        o nil)))
+
+  ;; Link host object `host` with `rest`, the state words and the probes and stubs of cs_x64.S. The last two come right
+  ;; after the library's own zeroed data, so the host notices when the library runs past it. -Tdata leaves unmapped pages
+  ;; behind the library's constants, so a read past them faults. The host finds library symbols with dlsym, which needs
+  ;; -rdynamic, and its C entry point is w4b_host_main.
+  (def w4b-link-host (gcc exe host state rest) (!fs-ro !exec)
+    (if (or (null host) (null state))
+      (vec 1 "" "host build failed")
+      (w4b-run-cmd (append (list gcc "-O2" "-rdynamic" "-Wl,--defsym=main=w4b_host_main" "-Wl,-Tdata=0x500000" "-o" exe host)
+                     (append rest (list state (cat (w4b-fix) "/cs_x64.S") "-lm" "-pthread" "-ldl"))))))
+
+  ;; libc imports of a tested object that cs_x64.S provides as w4b_<name>: each checks the stack alignment and overwrites
+  ;; scratch registers and dead stack afterwards. The stub for getauxval also masks the FSGSBASE bit.
+  (def w4b-imports ()
+    '("getenv" "malloc" "free" "getpagesize" "pthread_self" "pthread_create" "pthread_join" "pthread_tryjoin_np"
+      "pthread_getspecific" "pthread_setspecific" "pthread_key_create" "pthread_key_delete" "pthread_getattr_np"
+      "pthread_attr_init" "pthread_attr_destroy" "pthread_attr_getstack" "pthread_attr_setstack" "pthread_attr_setstacksize"
+      "pthread_attr_setdetachstate"))
+  (def w4b-redefs (names acc)
+    (if (null names) acc (w4b-redefs (cdr names) (cons (cat "--redefine-sym=" (car names) "=w4b_" (car names)) acc))))
+
+  ;; True when every undefined symbol of an `objdump -t` listing is a w4b_* or mix_* stub. With FSGSBASE masked (off),
+  ;; w4b_getauxval must be one of them; otherwise a plain getauxval import is allowed.
+  (def w4b-stubbed-p (rows off seen) !io
+    (cond
+      ((null rows) (or seen (not off)))
+      ((not (s/contains (car rows) "*UND*")) (w4b-stubbed-p (cdr rows) off seen))
+      ((s/ends-with (car rows) " w4b_getauxval") (w4b-stubbed-p (cdr rows) off t))
+      ((or (s/contains (car rows) " w4b_") (s/contains (car rows) " mix_") (and (not off) (s/ends-with (car rows) " getauxval")))
+       (w4b-stubbed-p (cdr rows) off seen))
+      (t (print (cat "    unstubbed import: " (car rows))) nil)))
+
+  ;; Copy a tested object with its libc imports sent to the stubs and `globals` made visible to the host. off also masks
+  ;; FSGSBASE. True when the result really imports the stubs, since objcopy ignores a name that the object does not use.
+  (def w4b-stub-obj (oc od obj out off globals) (!io !fs-ro !exec)
+    (and (w4b-ok-p (w4b-run-cmd (append (cons oc (w4b-redefs (if off (cons "getauxval" (w4b-imports)) (w4b-imports)) nil))
+                                  (append globals (list obj out)))))
+         (let ((r (w4b-run-cmd (list od "-t" out))))
+           (and (w4b-ok-p r) (w4b-stubbed-p (s/split-lines (at r 1)) off nil)))))
+
+  ;; `want` is the rt_has_fsgsbase value the host requires ("0" also masks FSGSBASE); sb is the assembler operand of the live
+  ;; TC[320], which enables the witness stub in cs_x64.S.
+  (def w4b-live-x64-arm (st alien oc od gcc dir host state tag tgt flags want sb) (!io !fs-ro !exec)
     (let* ((obj (cat dir "/w4b_" tag ".o"))
            (gobj (cat dir "/w4b_" tag "_g.o"))
            (exe (cat dir "/w4b_" tag "_exe"))
            (src (cat (w4b-fix) "/w4b_lib.aln"))
-           (host (cat (w4b-fix) "/host_w4b_x64.c"))
            (b-ok (w4b-build alien src tgt (append (list "-O2" "--lib" "--strict-c-abi" "--strict-types" "--caps" "ffi,actors,try" "--verify-ir") flags) obj))
            (g-ok (and b-ok
-                      (w4b-ok-p (w4b-run-cmd (list oc
-                                               "--globalize-symbol=rt_lib_err_active"
-                                               "--globalize-symbol=rt_lib_tc_key"
-                                               "--globalize-symbol=rt_lib_tc_count"
-                                               "--globalize-symbol=rt_has_fsgsbase"
-                                               "--globalize-symbol=xa_lf_slow_w4b_leaf_read"
-                                               "--globalize-symbol=xfn_1"
-                                               obj gobj)))))
-           (l-ok (and g-ok (w4b-ok-p (w4b-run-cmd (append (list gcc "-std=gnu11" "-O2" "-Wall" "-Wextra")
-                                                    (append defs (list "-o" exe host gobj "-lm" "-pthread" "-ldl")))))))
-           (rx (if l-ok (w4b-run-cmd (list exe)) (vec 1 "" "build/link failed")))
-           (ok (and l-ok (w4b-ok-p rx) (s/contains (at rx 1) "W4B_X64_OK"))))
+                      (w4b-stub-obj oc od obj gobj (equal want "0")
+                        '("--globalize-symbol=rt_lib_err_active"
+                          "--globalize-symbol=rt_lib_tc_key"
+                          "--globalize-symbol=rt_lib_tc_count"
+                          "--globalize-symbol=rt_has_fsgsbase"
+                          "--globalize-symbol=xa_lf_slow_w4b_leaf_read"
+                          "--globalize-symbol=xfn_1"))))
+           (l-ok (and g-ok (w4b-ok-p (w4b-link-host gcc exe host state (list (cat "-DW4B_LIVE_SB=" sb) gobj)))))
+           (rx1 (if l-ok (w4b-run-cmd (list exe want "0")) (vec 1 "" "build/link failed")))
+           (rx (if (w4b-ok-p rx1) (w4b-run-cmd (list exe want "1")) rx1))
+           (ok (and (w4b-ok-p rx) (s/contains (at rx1 1) "W4B_X64_OK") (s/contains (at rx 1) "W4B_X64_OK"))))
       (if (not ok) (print (cat "    " tag ": " (s/trim (w4b-out rx)))) nil)
       (w4b-chk st (cat "13a-13d/13g live " tag " (--verify-ir): 8-thr isolation, TC[70064] guard, nested sb 0/1/2/3, actors, live forced-slow xfn_1 witness") ok)))
 
@@ -1116,7 +1170,7 @@
   ;; 5. Test #13e (8-thread mixed gs + r15 two-library stress) & Test #13f (r15-only strace + static audit)
   ;; ===========================================================================================================
 
-  (def w4b-mixed-and-r15-only (st alien od oc gcc strace dir) (!io !fs !fs-ro !exec)
+  (def w4b-mixed-and-r15-only (st alien od oc gcc strace state dir) (!io !fs !fs-ro !exec)
     (let* ((src-a (cat (w4b-fix) "/w4b_lib_a.aln"))
            (src-b (cat (w4b-fix) "/w4b_lib_b.aln"))
            (obj-a (cat dir "/libA.o"))
@@ -1133,8 +1187,16 @@
            (ab (and bb (w4b-ok-p (w4b-run-cmd (list "ar" "rcs" ar-b obj-b)))))
            (sa (and ba (w4b-ok-p (w4b-run-cmd (list gcc "-shared" "-o" so-a obj-a "-lm" "-pthread")))))
            (sb (and bb (w4b-ok-p (w4b-run-cmd (list gcc "-shared" "-o" so-b obj-b "-lm" "-pthread")))))
+           ;; The same two libraries with stubbed libc imports and FSGSBASE masked, for the FSGSBASE-off arms.
+           (oa (cat dir "/libA_off.o"))
+           (ob (cat dir "/libB_off.o"))
+           (offs (and ba bb (w4b-stub-obj oc od obj-a oa t nil) (w4b-stub-obj oc od obj-b ob t nil)
+                      (w4b-ok-p (w4b-run-cmd (list "ar" "rcs" (cat dir "/libA_off.a") oa)))
+                      (w4b-ok-p (w4b-run-cmd (list "ar" "rcs" (cat dir "/libB_off.a") ob)))
+                      (w4b-ok-p (w4b-run-cmd (list gcc "-shared" "-o" (cat dir "/libA_off.so") oa "-lm" "-pthread")))
+                      (w4b-ok-p (w4b-run-cmd (list gcc "-shared" "-o" (cat dir "/libB_off.so") ob "-lm" "-pthread")))))
            (s1 (w4b-chk st "13e/13f build libA (--lib-tc=gs --verify-ir) and libB (--lib-tc=r15 --verify-ir) as .o, .a, and .so"
-                 (and ba bb aa ab sa sb)))
+                 (and ba bb aa ab sa sb offs)))
            ;; Strictly fail-closed static syscall & GS-op audit on BOTH unmodified libB.o and linked libB.so!
            (r-dis-o (if bb (w4b-run-cmd (list od "-d" "-r" "--no-show-raw-insn" obj-b)) (vec 1 "" "")))
            (r-dis-so (if sb (w4b-run-cmd (list od "-d" "-r" "--no-show-raw-insn" so-b)) (vec 1 "" "")))
@@ -1148,51 +1210,54 @@
            ;; Real ELF .o and linked .so mutation negatives through actual llvm-objdump!
            (s2m (if bb (w4b-elf-mutation-negatives s2 od gcc obj-b dir) (w4b-chk s2 "13f real ELF mutation suite" nil)))
            ;; Test #13e: 8-thread mixed gs + r15 (.a FSGSBASE ON/OFF + .so FSGSBASE ON/OFF).
-           (mhost (cat (w4b-fix) "/host_w4b_mixed.c"))
-           (s3 (w4b-mixed-run s2m gcc mhost (list ar-a ar-b) nil dir "13e-static-fsgs-on" "13e mixed gs+r15 8-thread (.a, FSGSBASE ON)"))
-           (s4 (w4b-mixed-run s3 gcc mhost (list ar-a ar-b) '("-DFORCE_NO_FSGSBASE=1") dir "13e-static-fsgs-off" "13e mixed gs+r15 8-thread (.a, FSGSBASE OFF)"))
-           (s5 (w4b-mixed-run s4 gcc mhost (list so-a so-b (cat "-Wl,-rpath," dir)) nil dir "13e-shared-fsgs-on" "13e mixed gs+r15 8-thread (.so, FSGSBASE ON)"))
-           (s6 (w4b-mixed-run s5 gcc mhost (list so-a so-b (cat "-Wl,-rpath," dir)) '("-DFORCE_NO_FSGSBASE=1") dir "13e-shared-fsgs-off" "13e mixed gs+r15 8-thread (.so, FSGSBASE OFF)")))
+           (mhost (w4b-host-obj alien "host_w4b_mixed" dir))
+           (s3 (w4b-mixed-run s2m gcc mhost state (list ar-a ar-b) "0" dir "13e-static-fsgs-on" "13e mixed gs+r15 8-thread (.a, FSGSBASE ON)"))
+           (s4 (w4b-mixed-run s3 gcc mhost state (list (cat dir "/libA_off.a") (cat dir "/libB_off.a")) "0" dir "13e-static-fsgs-off" "13e mixed gs+r15 8-thread (.a, FSGSBASE OFF)"))
+           (s5 (w4b-mixed-run s4 gcc mhost state (list so-a so-b) "1" dir "13e-shared-fsgs-on" "13e mixed gs+r15 8-thread (.so, FSGSBASE ON)"))
+           (s6 (w4b-mixed-run s5 gcc mhost state (list (cat dir "/libA_off.so") (cat dir "/libB_off.so")) "1" dir "13e-shared-fsgs-off" "13e mixed gs+r15 8-thread (.so, FSGSBASE OFF)")))
       ;; Test #13f: dedicated r15-only FSGSBASE-off strace arm (+ gs positive control).
-      (w4b-strace-r15 s6 oc gcc strace dir obj-a obj-b)))
+      (w4b-strace-r15 s6 alien oc od gcc strace state dir obj-a obj-b)))
 
-  (def w4b-mixed-run (st gcc host libs defs dir tag label) (!io !fs-ro !exec)
+  ;; -u pulls the libraries out of their archives, since the host names them only through dlsym. fill ("0" or "1") selects
+  ;; the leftovers under which both libraries initialize and shut down (w4b_host_util.aln arg-fill).
+  (def w4b-mixed-run (st gcc host state libs fill dir tag label) (!io !fs-ro !exec)
     (let* ((exe (cat dir "/mix_" tag))
-           (rl (w4b-run-cmd (append (list gcc "-std=gnu11" "-O2" "-Wall" "-Wextra" "-rdynamic")
-                              (append defs (append (list "-o" exe host) (append libs '("-lm" "-pthread" "-ldl")))))))
-           (rx (if (w4b-ok-p rl) (w4b-run-cmd (list exe)) rl))
+           (rl (w4b-link-host gcc exe host state
+                 (cons "-Wl,-u,a_alien_lib_init,-u,b_alien_lib_init" (append libs (list (cat "-Wl,-rpath," dir))))))
+           (rx (if (w4b-ok-p rl) (w4b-run-cmd (list exe fill)) rl))
            (ok (and (w4b-ok-p rx) (s/contains (at rx 1) "W4B_MIXED_OK"))))
       (if (not ok) (print (cat "    " tag ": " (s/trim (w4b-out rx)))) nil)
       (w4b-chk st label ok)))
 
   ;; Dedicated r15-only FSGSBASE-off strace arm + gs: positive control.
-  (def w4b-strace-r15 (st oc gcc strace dir obj-a obj-b) (!io !fs-ro !exec)
+  (def w4b-strace-r15 (st alien oc od gcc strace state dir obj-a obj-b) (!io !fs-ro !exec)
     (let* ((gb (cat dir "/libB_g.o"))
            (ga (cat dir "/libA_g.o"))
            (r15-exe (cat dir "/r15_only_exe"))
            (gs-exe (cat dir "/gs_ctrl_exe"))
-           (host (cat (w4b-fix) "/host_w4b_r15_only.c"))
-           (gb-ok (w4b-ok-p (w4b-run-cmd (list oc "--globalize-symbol=rt_has_fsgsbase" obj-b gb))))
-           (ga-ok (w4b-ok-p (w4b-run-cmd (list oc "--globalize-symbol=rt_has_fsgsbase" "--globalize-symbol=rt_lib_tc_key" obj-a ga))))
-           (lb-ok (and gb-ok (w4b-ok-p (w4b-run-cmd (list gcc "-std=gnu11" "-O2" "-Wall" "-Wextra" "-o" r15-exe host gb "-lm" "-pthread" "-ldl")))))
-           (la-ok (and ga-ok (w4b-ok-p (w4b-run-cmd (list gcc "-std=gnu11" "-O2" "-Wall" "-Wextra" "-DGS_CONTROL" "-o" gs-exe host ga "-lm" "-pthread" "-ldl")))))
-           ;; Run r15-only process under strace -f -e trace=arch_prctl.
-           (r-r15 (if lb-ok (w4b-run-cmd (list strace "-f" "-e" "trace=arch_prctl" r15-exe)) (vec 1 "" "build failed")))
+           (gb-ok (w4b-stub-obj oc od obj-b gb t '("--globalize-symbol=rt_has_fsgsbase" "--globalize-symbol=rt_lib_tc_key")))
+           (ga-ok (w4b-stub-obj oc od obj-a ga t '("--globalize-symbol=rt_has_fsgsbase" "--globalize-symbol=rt_lib_tc_key")))
+           (lb-ok (and gb-ok (w4b-ok-p (w4b-link-host gcc r15-exe (w4b-host-obj alien "host_w4b_r15_only" dir) state (list gb)))))
+           (la-ok (and ga-ok (w4b-ok-p (w4b-link-host gcc gs-exe (w4b-host-obj alien "host_w4b_gs_control" dir) state (list ga)))))
+           ;; Run r15-only process under strace -f -e trace=arch_prctl,munmap. A munmap that fails means the library lost the
+           ;; address or size of something it mapped.
+           (r-r15 (if lb-ok (w4b-run-cmd (list strace "-f" "-e" "trace=arch_prctl,munmap" r15-exe "0")) (vec 1 "" "build failed")))
            (r15-tr (at r-r15 2))
            (r15-bad (or (s/contains r15-tr "ARCH_GET_GS") (s/contains r15-tr "ARCH_SET_GS")
-                        (s/contains r15-tr "0x1004") (s/contains r15-tr "0x1001")))
+                        (s/contains r15-tr "0x1004") (s/contains r15-tr "0x1001") (s/contains r15-tr "EINVAL")))
            (s1 (w4b-chk st "13f dedicated r15-only FSGSBASE-off (rt_has_fsgsbase==0) strace: 8 threads + actors + traps + callbacks, 0 ARCH_GET_GS / ARCH_SET_GS"
-                 (and lb-ok (w4b-ok-p r-r15) (s/contains (at r-r15 1) "W4B_R15_ONLY_OK") (not r15-bad))))
+                 (and lb-ok (w4b-ok-p r-r15) (s/contains (at r-r15 1) "W4B_R15_ONLY_OK") (not r15-bad)
+                      (w4b-marked-p (w4b-run-cmd (list r15-exe "1")) "W4B_R15_ONLY_OK"))))
            ;; Positive control: gs-only process under identical strace MUST emit ARCH_GET_GS and ARCH_SET_GS!
-           (r-gs (if la-ok (w4b-run-cmd (list strace "-f" "-e" "trace=arch_prctl" gs-exe)) (vec 1 "" "build failed")))
+           (r-gs (if la-ok (w4b-run-cmd (list strace "-f" "-e" "trace=arch_prctl,munmap" gs-exe "0")) (vec 1 "" "build failed")))
            (gs-tr (at r-gs 2))
            (gs-n-get (fx+ (w4b-cnt gs-tr "ARCH_GET_GS" 0 0) (w4b-cnt gs-tr "0x1004" 0 0)))
            (gs-n-set (fx+ (w4b-cnt gs-tr "ARCH_SET_GS" 0 0) (w4b-cnt gs-tr "0x1001" 0 0))))
-      ;; 40 old_gs==tc calls add 40 ARCH_GET_GS with 0 ARCH_SET_GS, so ARCH_GET_GS > ARCH_SET_GS + 20!
+      ;; 100 old_gs==tc calls add 100 ARCH_GET_GS with 0 ARCH_SET_GS, so ARCH_GET_GS > ARCH_SET_GS + 20!
       (w4b-chk s1 (cat "13f strace positive control & old_gs==tc skip: gs-only FSGSBASE-off emits ARCH_GET_GS="
-                       (str gs-n-get) " ARCH_SET_GS=" (str gs-n-set) " (40 old_gs==tc calls skip ARCH_SET_GS)")
-        (and la-ok (w4b-ok-p r-gs) (s/contains (at r-gs 1) "W4B_GS_CTRL_OK")
-             (fx>= gs-n-get 45) (fx>= gs-n-set 2) (fx> gs-n-get (fx+ gs-n-set 20))))))
+                       (str gs-n-get) " ARCH_SET_GS=" (str gs-n-set) " (100 old_gs==tc calls skip ARCH_SET_GS)")
+        (and la-ok (w4b-ok-p r-gs) (s/contains (at r-gs 1) "W4B_GS_CTRL_OK") (not (s/contains gs-tr "EINVAL")) (w4b-marked-p (w4b-run-cmd (list gs-exe "1")) "W4B_GS_CTRL_OK")
+             (fx>= gs-n-get 105) (fx>= gs-n-set 2) (fx> gs-n-get (fx+ gs-n-set 20))))))
 
   ;; ===========================================================================================================
   ;; 6. Live Multi-Threaded AArch64 Host under qemu-aarch64 (Tests #13a, #13b, #13c, #13g, #13h)
@@ -1243,10 +1308,12 @@
          (let* ((s0 (w4b-emitter-audits st comp alien od ro dir))
                 (s1 (w4b-static-audit-selftest s0))
                 (s2 (w4b-cli-rejections s1 comp alien od dir))
-                (s3 (w4b-live-x64-arm s2 alien oc gcc dir "linux-gs-fsgs-on" "x86-64-linux" '("--lib-tc=gs") nil))
-                (s4 (w4b-live-x64-arm s3 alien oc gcc dir "linux-gs-fsgs-off" "x86-64-linux" '("--lib-tc=gs") '("-DFORCE_NO_FSGSBASE=1")))
-                (s5 (w4b-live-x64-arm s4 alien oc gcc dir "linux-r15" "x86-64-linux" '("--lib-tc=r15") '("-DMODE_R15=1")))
-                (s6 (w4b-live-x64-arm s5 alien oc gcc dir "android-r15" "x86-64-linux-android" nil '("-DMODE_ANDROID=1")))
+                (state (w4b-state-obj alien dir))
+                (host (w4b-host-obj alien "host_w4b_x64" dir))
+                (s3 (w4b-live-x64-arm s2 alien oc od gcc dir host state "linux-gs-fsgs-on" "x86-64-linux" '("--lib-tc=gs") "1" "%gs:320"))
+                (s4 (w4b-live-x64-arm s3 alien oc od gcc dir host state "linux-gs-fsgs-off" "x86-64-linux" '("--lib-tc=gs") "0" "%gs:320"))
+                (s5 (w4b-live-x64-arm s4 alien oc od gcc dir host state "linux-r15" "x86-64-linux" '("--lib-tc=r15") "any" "320(%r15)"))
+                (s6 (w4b-live-x64-arm s5 alien oc od gcc dir host state "android-r15" "x86-64-linux-android" nil "any" "320(%r15)"))
                 (s7 (w4b-live-win64-emu s6 alien gcc dir))
-                (s8 (w4b-mixed-and-r15-only s7 alien od oc gcc strace dir)))
+                (s8 (w4b-mixed-and-r15-only s7 alien od oc gcc strace state dir)))
            (w4b-live-a64 s8 oc dir)))))))
