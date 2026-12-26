@@ -4097,6 +4097,28 @@
          (equal (z/deflate-into-err o) (e-msg :dist-far)) (fx= (z/deflate-into-len g) 10806)
          (fx= (z/deflate-into-len h) 10810))))
 
+;; The db=25 header and seed=1 prefix up to the first bad match, then nothing but literals.
+;; 'ABCD' and the dominant-length 'B' leave olen=5, so the 12-byte match at dist=28 reaches
+;; lm-match with a source offset of -23, exactly as it does in the seed=1 stream above. The
+;; 1,600 trailing 'A' literals keep well over 512 payload bytes after the header, holding
+;; dyn-small? false, and they're the point of the stream: clamping that negative offset to
+;; zero would copy 12 bytes and then finish cleanly, where the stream above would still die
+;; on its second bad distance and hide the clamp.
+(def- make-m1-single-bad-dist-stream () -> str
+  (bdone (-> (dyn-head-ex (bw0) t (lens! 274 65 3 66 3 67 3 68 3 256 3 265 3 270 3 273 3) (lens! 14 9 1 13 1))
+           (m1-db25-seed 1)
+           (bcode 1 3)
+           (bcode 5 3) (bput 1 1) (bcode 0 1) (bput 3 3)
+           (bcode-rep 0 3 1600)
+           (bcode 4 3))))
+
+;; Checks that the one bad distance fails on both decoders, with only literals behind it.
+(def- m1-single-bad-dist-ok? ((cx z/DeflateCtx)) -> bool
+  (let* ((bad (make-m1-single-bad-dist-stream))
+         ((o !u8-vec) (z/deflate-decompress-into-ctx! bad 0 (len bad) (u8-vec-make 65536 0) 65536 cx)))
+    (and (fx= (len bad) 757) (raw-err bad :dist-far) (fx= (z/deflate-into-len o) -9)
+         (equal (z/deflate-into-err o) (e-msg :dist-far)))))
+
 ;; Wave 7I: L4/L5/L6-dense/L9 encoders, Mode 1 M+L+M(<=32B) capacity/malformed tests, and exact base pins.
 (def- t-w7i ((tl Tally)) -> Tally
   (let* ((med (w9b-med-text 140000 47)) (runs (w7h-run-text (strbuf-new 1024) 0 9000))
@@ -4132,7 +4154,9 @@
             (w7i-trunc-sweep-ok? mlm-c9 (fx- (len mlm-c9) 40) (fx- (len mlm-c9) 1) (len mlm) cx)
             (w7i-bad-dist2-ok? cx)))
       ("deflate Mode 1 dominant literal then invalid distance (seed=1, lm-match -9)"
-       (m1-dom-lit-bad-dist-ok? cx)))))
+       (m1-dom-lit-bad-dist-ok? cx))
+      ("deflate Mode 1 single bad distance then only literals (lm-match -9, no clamp)"
+       (m1-single-bad-dist-ok? cx)))))
 
 ;; Builds an 8-byte word placing byte b at lane (0..7) flanked by 0x7E ('~') on the left and 0x20 (' ') on the right.
 (def- w7j-swar-word ((lane i64) (b i64)) -> str

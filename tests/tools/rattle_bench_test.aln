@@ -63,24 +63,43 @@
 (def- awfy-tally ((doc (map str any))) -> (map str any)
   (obj (obj (obj doc "summary") "categories") "awfy_14"))
 
-;; Claim a win for Storage while handing Alien the Rattle-best arm itself, so the
-;; values tie exactly and a win can't be honest whatever the recorded medians are.
+;; Claim a win for Storage, tally included, while handing Alien the Rattle-best arm
+;; itself, so the values tie exactly and a win can't be honest whatever the medians are.
 (def- dishonest-win ((doc (map str any))) -> (map str any)
-  (let* ((row (storage doc))
+  (let* ((moved (storage-status doc "win"))
+         (row (storage moved))
          (best (j/jget-str row "rattle_best_arm" "")))
-    (with-storage doc (put (put row "status" "win") "alien" (get row best)))))
+    (with-storage moved (put row "alien" (get row best)))))
 
-;; Move Storage to a tie and move its tally count with it, keeping the document
-;; self-consistent so only the rendered badge is under test.
-(def- storage-tie ((doc (map str any))) -> (map str any)
+;; Move Storage to st and move its tally count with it, keeping the document
+;; self-consistent so only the check under test can reject it.
+(def- storage-status ((doc (map str any)) (st str)) -> (map str any)
   (let* ((row (storage doc))
          (was (j/jget-str row "status" ""))
          (tally (awfy-tally doc))
-         (moved (if (equal was "tie")
+         (moved (if (equal was st)
                   tally
                   (put (put tally was (fx- (j/jget-int tally was 0) 1))
-                       "tie" (fx+ (j/jget-int tally "tie" 0) 1)))))
-    (with-awfy-tally (with-storage doc (put row "status" "tie")) moved)))
+                       st (fx+ (j/jget-int tally st 0) 1)))))
+    (with-awfy-tally (with-storage doc (put row "status" st)) moved)))
+
+;; Move one tally count away from Storage's own status without touching a row. The
+;; tally still adds up to its total, so only the row cross-check can catch it.
+(def- tally-row-mismatch ((doc (map str any))) -> (map str any)
+  (let* ((was (j/jget-str (storage doc) "status" ""))
+         (other (if (equal was "tie") "win" "tie"))
+         (tally (awfy-tally doc)))
+    (with-awfy-tally doc
+      (put (put tally was (fx- (j/jget-int tally was 0) 1))
+           other (fx+ (j/jget-int tally other 0) 1)))))
+
+;; Call Storage a WIP while giving Alien half the Rattle-best time, with the tally
+;; moved to match. Alien is strictly faster, which a WIP badge can't honestly claim.
+(def- wip-but-faster ((doc (map str any))) -> (map str any)
+  (let* ((moved (storage-status doc "wip"))
+         (row (storage moved))
+         (best (j/jget-str row "rattle_best_arm" "")))
+    (with-storage moved (put (put row "alien" 1.0) best 2.0))))
 
 ;; Copy the checked-in cards into a fixture root, because --check there should mean
 ;; what it means here: these results against these cards.
@@ -108,17 +127,26 @@
     (expect-fail label (run-aln runner root "bench/rattle/gen_charts.aln" (list "--root" dir "--check"))
       fragment "[OK]")))
 
-;; A tied row has to render as a slate Tie in both themes, rather than folding into WIP.
+;; A tied row has to render as a slate Tie in both themes, rather than folding into WIP,
+;; and the title has to count wins rather than charted rows. Moving Storage to a tie
+;; guarantees wins stay below the total, so a total/total title would show up here.
 (def- chart-tie ((runner str) (root str) (work str) (doc (map str any))) -> i64 (!io !fs !fs-ro !exec)
-  (let* ((dir (make-root root work "tie" (storage-tie doc)))
+  (let* ((moved (storage-status doc "tie"))
+         (tally (awfy-tally moved))
+         (wins (j/jget-int tally "win" 0))
+         (tot (j/jget-int tally "total" 0))
+         (dir (make-root root work "tie" moved))
          (r (run-aln runner root "bench/rattle/gen_charts.aln" (list "--root" dir)))
          (cards (sh/path-join dir "docs/assets/bench/lang"))
          (light (if (fx= (at r 0) 0) (read-file (sh/path-join cards "rattle-awfy-light.svg")) ""))
          (dark (if (fx= (at r 0) 0) (read-file (sh/path-join cards "rattle-awfy-dark.svg")) "")))
-    (report "gen_charts renders a tied row as a slate Tie in both themes"
+    (report "gen_charts renders a tied row as a slate Tie and titles it by wins"
       (and (fx= (at r 0) 0)
+           (fx< wins tot)
            (s/contains light "fill=\"#475569\">Tie</text>")
-           (s/contains dark "fill=\"#94a3b8\">Tie</text>"))
+           (s/contains dark "fill=\"#94a3b8\">Tie</text>")
+           (s/contains light (cat "AWFY " (str wins) "/" (str tot) "</text>"))
+           (not (s/contains light (cat "AWFY " (str tot) "/" (str tot)))))
       r)))
 
 ;; The live charts pass, and every dishonest or incomplete variant of the results stops the generator.
@@ -141,6 +169,16 @@
        (chart-fail runner root work "dishonest-win"
          (dishonest-win doc)
          "gen_charts rejects a win whose Alien value is not lower" "status is win but Alien is not lower: Storage")
+       (chart-fail runner root work "tally-row-mismatch"
+         (tally-row-mismatch doc)
+         "gen_charts rejects an AWFY tally that disagrees with the row statuses"
+         "awfy_14 tally does not match the charted row statuses")
+       (chart-fail runner root work "missing-tie-key"
+         (with-awfy-tally doc (del tally "tie"))
+         "gen_charts rejects an AWFY tally with no tie key" "tally for awfy_14 needs an integer tie key")
+       (chart-fail runner root work "wip-but-faster"
+         (wip-but-faster doc)
+         "gen_charts rejects a WIP row where Alien is faster" "status is wip but Alien is lower: Storage")
        (chart-fail runner root work "missing-arm"
          (with-storage doc (del (storage doc) "alien"))
          "gen_charts rejects a row with a missing arm" "missing or non-positive alien median")
@@ -197,7 +235,10 @@
          "timed run failed rc=3" "median_ms")
        (expect-fail "measure rejects a --bin path that does not exist"
          (run-measure runner root (list "--parse-us" "elapsed_us" "--bin" missing) "echo elapsed_us=12345")
-         (cat "--bin " missing ": binary does not exist") "median_ms"))))
+         (cat "--bin " missing ": binary does not exist") "median_ms")
+       (expect-fail "measure rejects --bin /tmp, because a directory is not a binary"
+         (run-measure runner root (list "--parse-us" "elapsed_us" "--bin" "/tmp") "echo elapsed_us=12345")
+         "--bin /tmp: binary is not a regular file" "median_ms"))))
 
 ;; One harness invocation with arguments it shouldn't accept, which mustn't run a pass.
 (def- harness-fail ((runner str) (root str) (name str) (usage str) (args (list str))) -> i64 (!io !exec)

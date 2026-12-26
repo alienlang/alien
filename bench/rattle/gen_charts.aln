@@ -70,18 +70,52 @@
       st
       (error (cat "rattle gen_charts: unknown status for " what ": " st)))))
 
-;; Fail closed when a summary tally is absent or its parts do not add up to its total.
-(def- req-counts ((total i64) (win i64) (tie i64) (wip i64) (what str)) -> bool
-  (if (and (fx> total 0) (fx>= win 0) (fx>= tie 0) (fx>= wip 0)
-           (fx= total (fx+ win (fx+ tie wip))))
-    t
-    (error (cat "rattle gen_charts: inconsistent tally for " what))))
+;; Require every tally key to be present as an integer. A missing tie would otherwise
+;; read as the default 0 and could still add up, which isn't the same as recording one.
+(def- req-tally-keys ((m (map str any)) (ks (list str)) (what str)) -> bool
+  (cond
+    ((null ks) t)
+    ((integerp (get m (car ks))) (req-tally-keys m (cdr ks) what))
+    (t (error (cat "rattle gen_charts: tally for " what " needs an integer " (car ks) " key")))))
 
-;; A win claim needs Alien strictly lower (every charted metric is lower-is-better).
+;; Fail closed when a summary tally is absent or its parts do not add up to its total.
+(def- req-counts ((m (map str any)) (total i64) (win i64) (tie i64) (wip i64) (what str)) -> bool
+  (and (req-tally-keys m (list "total" "win" "tie" "wip") what)
+       (if (and (fx> total 0) (fx>= win 0) (fx>= tie 0) (fx>= wip 0)
+                (fx= total (fx+ win (fx+ tie wip))))
+         t
+         (error (cat "rattle gen_charts: inconsistent tally for " what)))))
+
+;; Count the charted rows by their own status, so the summary can't claim a sweep
+;; that the rows underneath it don't support.
+(def- row-tally ((awfy (map str any)) (names (list str)) (win i64) (tie i64) (wip i64)) -> (list i64)
+  (if (null names)
+    (list win tie wip)
+    (let ((st (row-status (get awfy (car names)) (car names))))
+      (row-tally awfy (cdr names)
+        (if (equal st "win") (fx+ win 1) win)
+        (if (equal st "tie") (fx+ tie 1) tie)
+        (if (equal st "wip") (fx+ wip 1) wip)))))
+
+;; Fail closed when the AWFY summary tally differs from the 14 charted row statuses.
+(def- req-row-tally ((awfy (map str any)) (names (list str)) (win i64) (tie i64) (wip i64)) -> bool
+  (let ((got (row-tally awfy names 0 0 0)))
+    (if (and (fx= (nth 0 got) win) (fx= (nth 1 got) tie) (fx= (nth 2 got) wip))
+      t
+      (error "rattle gen_charts: awfy_14 tally does not match the charted row statuses"))))
+
+;; A win needs Alien strictly lower and a WIP needs Rattle no higher, since every charted
+;; metric is lower-is-better. A tie sits in the noise band, so it can fall on either side.
 (def- req-win-values ((st str) (al f64) (rt f64) (what str)) -> bool
-  (if (or (not (equal st "win")) (f64< al rt))
-    t
-    (error (cat "rattle gen_charts: status is win but Alien is not lower: " what))))
+  (cond
+    ((and (equal st "win") (not (f64< al rt)))
+     (error (cat "rattle gen_charts: status is win but Alien is not lower: " what)))
+    ((and (equal st "wip") (f64< al rt))
+     (error (cat "rattle gen_charts: status is wip but Alien is lower: " what)))
+    (t t)))
+
+;; The UTF-8 middle dot used in the toolchain footer, spelled as bytes so this file stays ASCII.
+(def- middle-dot () -> str (bytes-concat (list (bytes-byte 194) (bytes-byte 183))))
 
 ;; Pill background, pill text, and Alien bar colors for a row status.
 (def- status-cols ((st str) (pal (list str))) -> (list str)
@@ -148,7 +182,7 @@
            (row (get awfy nm)))
       (render-awfy-rows awfy (cdr names) (fx+ y 22) pal (cat acc (render-awfy-row y nm row pal))))))
 
-;; Build complete AWFY 14/14 Alien vs Rattle SVG card.
+;; Build the complete AWFY Alien vs Rattle SVG card, titled by wins over charted rows.
 (def- build-awfy-card ((doc (map str any)) (dark bool)) -> str
   (let* ((pal (theme-pal dark))
          (bg (nth 0 pal)) (bd (nth 1 pal)) (fg (nth 2 pal)) (mut (nth 3 pal))
@@ -162,16 +196,16 @@
          (gm (req-pos (jnum (get cat-aw "geomean_vs_alien") "rattle_best" 0.0) "awfy_14 geomean"))
          (names (list "Storage" "Mandelbrot" "Permute" "NBody" "Towers" "Sieve" "Richards"
                       "Queens" "DeltaBlue" "List" "Bounce" "CD" "Havlak" "Json"))
-         (_ok (and (req-counts tot wins ties wips "awfy_14")
+         (_ok (and (req-counts cat-aw tot wins ties wips "awfy_14")
                    (if (fx= tot (len names))
-                     t
+                     (req-row-tally awfy names wins ties wips)
                      (error "rattle gen_charts: awfy_14 total does not match the charted rows"))))
          (rows-svg (render-awfy-rows awfy names 68 pal ""))
          ;; The geomean rides in the subtitle. In the 13px title it ran past the card
          ;; edge under DejaVu Sans, the wide fallback the style guide names.
-         (title (cat "Alien vs Rattle: AWFY " (str tot) "/" (str tot)
+         (title (cat "Alien vs Rattle: AWFY " (str wins) "/" (str tot)
                      " (" (fmt-dec gm 3) "x geomean vs Rattle best)"))
-         (short-title (cat "Alien vs Rattle: AWFY " (str tot) "/" (str tot)))
+         (short-title (cat "Alien vs Rattle: AWFY " (str wins) "/" (str tot)))
          (sub (cat (str wins) " #1, " (str ties) " Tie, " (str wips) " WIP; "
                    (fmt-dec gm 3) "x geomean (lower ms = better)")))
     (cat
@@ -248,7 +282,7 @@
          (win (j/jget-int ov "win" 0))
          (tie (j/jget-int ov "tie" 0))
          (wip (j/jget-int ov "wip" 0))
-         (_ok (req-counts tot win tie wip "overall_canonical"))
+         (_ok (req-counts ov tot win tie wip "overall_canonical"))
          ;; Each panel takes its status from its own row. The value labels already carry
          ;; the threading, so the self-compile title stays clear of its badge in DejaVu Sans.
          (p1 (render-pair-panel 68 "Stripped Static Binary (hello)" (row-status bsz "minimal_binary_size.hello") "x smaller"
@@ -261,7 +295,7 @@
                al-sh rt-sh (cat (fmt-dec al-sh 2) " ms") (cat (fmt-dec rt-sh 2) " ms") pal))
          (p5 (render-pair-panel 300 "Mesh Ray Tracer (640x480, 8T)" (row-status mr8 "mesh_render_640x480_8t") "x faster"
                al-mr rt-mr (cat (fmt-dec al-mr 1) " ms") (cat (fmt-dec rt-mr 1) " ms") pal))
-         (foot (cat (str tot) " rows: " (str win) " #1 · " (str tie) " Tie · " (str wip) " WIP")))
+         (foot (cat (str tot) " rows: " (str win) " #1 " (middle-dot) " " (str tie) " Tie " (middle-dot) " " (str wip) " WIP")))
     (cat
       "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 390 424\" width=\"390\" height=\"424\" role=\"img\" aria-label=\"Alien vs Rattle: Compiler, Binary Size, Self-Compile and Core Systems\">\n"
       "  <style>\n"

@@ -285,13 +285,16 @@
     (t (error (cat "unknown arg: " (car args) " (expected --pin, --warmup, --reps, --parse-us, --bin or -- CMD)")))))
 
 ;; Return a binary's size in bytes. A command found on PATH may not be sizeable as written, so that case keeps
-;; the -1 telemetry, but an explicit --bin path that does not exist is a typo and stops the measurement.
+;; the -1 telemetry, but an explicit --bin has to name a regular file: a missing path is a typo, and a
+;; directory would otherwise report its stat size as if it were the binary.
 (def- bin-size ((bin str) (explicit bool)) -> i64 !fs-ro
   (let ((sz (sh/file-size bin)))
     (cond
-      ((not (null sz)) sz)
-      (explicit (error (cat "--bin " bin ": binary does not exist")))
-      (t -1))))
+      ((and (sh/file-p bin) (not (null sz))) sz)
+      ((not explicit) -1)
+      ((not (sh/exists-p bin)) (error (cat "--bin " bin ": binary does not exist")))
+      ((not (sh/file-p bin)) (error (cat "--bin " bin ": binary is not a regular file")))
+      (t (error (cat "--bin " bin ": binary cannot be sized"))))))
 
 ;; Entry point for pinned measurement + perf stat + RSS + binary size telemetry.
 (def xa-cli-main () -> i64 (!io !fs !exec)
