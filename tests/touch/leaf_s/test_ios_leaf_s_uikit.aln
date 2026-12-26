@@ -36,6 +36,7 @@
 (import ios_uikit_leaf_s_fixtures_c :as ufxc)
 (import ios_uikit_leaf_s_sheet :as sheet)
 (import ios_leaf_s_common)
+(import ios_mock_leaf_common :as mockleaf)
 
 ;; Return the 63 expected `am_uikit_s_*` leaf names of `ext/touch/ios/am_uikit_leaf_s.aln` (AMUIKitHost.m kernels).
 (def- expected-uikit-names () -> (list str)
@@ -824,12 +825,12 @@
          (index (proto-index (s/split-char checked ";") (map)))
          (miss (missing-norm-protos protos index 0))
          (tu (sh/path-join wd "uikit_hdr_tu.c"))
-         (_w (write-file tu (cat "#include \"" rec "\"\n#include \"" hdr "\"\n#include \"am_ios_leaf_s.h\"\n"
+         (_w (write-file tu (cat "#include \"" rec "\"\n#include \"" hdr "\"\n#include \"am_ios_leaf_s.h\"\n#include \"am_native_service_val.h\"\n"
                                  "#include \"" rec "\"\n#include \"" hdr "\"\n"
                                  "double (*g_u0)(double, double, double, double, double) = am_uikit_s_kb_inset;\n"
                                  "int64_t (*g_u1)(const uint32_t *, int64_t, const uint32_t *, int64_t, int64_t,"
                                  " int64_t) = am_uikit_s_nav_plan;\n")))
-         (base (list "-Wall" "-Wextra" "-Werror" "-Wpedantic" (cat "-I" ios-dir) "-fsyntax-only"))
+         (base (list "-Wall" "-Wextra" "-Werror" "-Wpedantic" (cat "-I" ios-dir) (cat "-I" (sh/path-join root "ext/touch/core")) "-fsyntax-only"))
          (r99 (sh/exec-cmd (append (list cc "-std=c99" "-x" "c") (append base (list tu))) ""))
          (r11 (sh/exec-cmd (append (list cc "-std=c11" "-x" "c") (append base (list tu))) ""))
          (cxx (find-tool "clang++"))
@@ -837,13 +838,13 @@
                 (list 0 "" "")
                 (sh/exec-cmd (append (list cxx "-std=c++20" "-x" "c++") (append base (list tu))) ""))))
     (cond
-      ((not (and (fx= (len rp) 25) (fx= (len up) 63)))
-       (progn (print-err (cat "[FAIL] expected 25 + 63 declarations, got " (str (len rp)) " + " (str (len up)))) -1))
+      ((not (and (fx= (len rp) 26) (fx= (len up) 63)))
+       (progn (print-err (cat "[FAIL] expected 26 + 63 declarations, got " (str (len rp)) " + " (str (len up)))) -1))
       ((not (fx= miss 0))
        (progn (print-err (cat "[FAIL] leaf header: " (str miss) " prototype mismatch(es) in am_ios_leaf_s.h")) -1))
       ((not (and (fx= (at r99 0) 0) (fx= (at r11 0) 0) (fx= (at rxx 0) 0)))
        (progn (print-err (cat "[FAIL] leaf header redeclaration:\n" (at r99 2) (at r11 2) (at rxx 2))) -1))
-      (t (progn (print (cat "[OK] test_ios_leaf_s --emit-header == am_ios_leaf_s.h (25 reconciler + 63 UIKit, "
+      (t (progn (print (cat "[OK] test_ios_leaf_s --emit-header == am_ios_leaf_s.h (26 reconciler + 63 UIKit, "
                             (if (null cxx) "C99/C11)" "C99/C11/C++20)")))
                 (if (null cxx) (progn (print "[SKIP] C++20 header: clang++ not found") 1) 0))))))
 
@@ -1478,7 +1479,8 @@
                                                                    (mock-host-srcs)))
                                           (list "-o" core)))
                           ""))
-         (objs (append (list core (sh/path-join wd (cat "am_ios_leaf_s_" (host-target) ".o")))
+         (objs (append (list core (sh/path-join wd (cat "am_ios_leaf_s_" (host-target) ".o"))
+                                     (mockleaf/mock-leaf-obj root wd))
                        (ensure-core-leaves root wd t)))
          (leaf (sh/path-join wd (cat "am_uikit_leaf_s_" (host-target) ".o")))
          (rr (if (fx= (at cr 0) 0)
@@ -1537,7 +1539,7 @@
   (let* ((specs (link-specs (ios-targets) (host-target)))
          (names (leaf-set (expected-leaf-names) (map)))
          (src (sh/path-join root "lib/touch/am_ios_leaf_s.aln")))
-    (if (fx= (len names) 25) (leaf-targets alien src wd specs names nil) -1)))
+    (if (fx= (len names) 26) (leaf-targets alien src wd specs names nil) -1)))
 
 ;; Run UIKit independently of the reconciler suite's scratch directory and execution order.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)

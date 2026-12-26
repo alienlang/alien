@@ -1,6 +1,8 @@
 /*
  * ext/touch/core/am_native_service_val.h -- Freestanding flat-JSON pre-parse
- * scanner and https_url validator shared across iOS/C11 hosts (Sec 2.2.E.4).
+ * scanner and https_url validator shared across iOS/C11 hosts (Sec 2.2.E.4). The JSON string
+ * scanner lives in the iOS leaf, where it reuses the UTF-8 check; the URL and object scanners
+ * stay here because moving them grew the dead-stripped release link.
  */
 #ifndef ALIEN_TOUCH_NATIVE_SERVICE_VAL_H
 #define ALIEN_TOUCH_NATIVE_SERVICE_VAL_H
@@ -67,67 +69,21 @@ static inline size_t am_nsv_ws(const uint8_t *s, size_t len, size_t i) {
     return i;
 }
 
-static inline bool am_nsv_hex4(const uint8_t *s, size_t len, size_t pos, uint32_t *out) {
-    if (pos + 4U > len) return false;
-    uint32_t v = 0;
-    for (size_t i = 0; i < 4U; ++i) {
-        int h = am_nsv_hex(s[pos + i]);
-        if (h < 0) return false;
-        v = (v << 4) | (uint32_t)h;
-    }
-    *out = v;
-    return true;
-}
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(hidden)
+#endif
+int64_t am_ios_s_nsv_str(const uint8_t *s, int64_t len, uint8_t *out, int64_t cap, int64_t *io);
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
-static inline bool am_nsv_emit_utf8(uint32_t cp, uint8_t *out, size_t cap, size_t *olen) {
-    uint8_t b[4]; size_t n;
-    if (cp <= 0x7FU) { b[0] = (uint8_t)cp; n = 1U; }
-    else if (cp <= 0x7FFU) { b[0] = (uint8_t)(0xC0U | (cp >> 6)); b[1] = (uint8_t)(0x80U | (cp & 0x3FU)); n = 2U; }
-    else if (cp <= 0xFFFFU) { b[0] = (uint8_t)(0xE0U | (cp >> 12)); b[1] = (uint8_t)(0x80U | ((cp >> 6) & 0x3FU)); b[2] = (uint8_t)(0x80U | (cp & 0x3FU)); n = 3U; }
-    else if (cp <= 0x10FFFFU) { b[0] = (uint8_t)(0xF0U | (cp >> 18)); b[1] = (uint8_t)(0x80U | ((cp >> 12) & 0x3FU)); b[2] = (uint8_t)(0x80U | ((cp >> 6) & 0x3FU)); b[3] = (uint8_t)(0x80U | (cp & 0x3FU)); n = 4U; }
-    else return false;
-    if (*olen + n > cap) return false;
-    am_memcpy(out + *olen, b, n);
-    *olen += n;
-    return true;
-}
-
+/* An empty string still succeeds with no output buffer, as it always has. */
 AM_NSV_LINK bool am_nsv_decode_str(const uint8_t *s, size_t len, size_t *io_pos,
                                      uint8_t *out, size_t cap, size_t *out_len) {
-    size_t i = *io_pos, ol = 0;
-    if (i >= len || s[i++] != '"') return false;
-    while (i < len) {
-        uint8_t c = s[i++];
-        if (c == '"') { if (!am_utf8_valid(out, ol)) return false; *io_pos = i; *out_len = ol; return true; }
-        if (c < 0x20U) return false;
-        if (c != '\\') { if (ol >= cap) return false; out[ol++] = c; continue; }
-        if (i >= len) return false;
-        uint8_t e = s[i++], lit = 0;
-        if (e == 'u') {
-            uint32_t u1 = 0, u2 = 0, cp;
-            if (!am_nsv_hex4(s, len, i, &u1)) return false;
-            i += 4U;
-            if (u1 >= 0xDC00U && u1 <= 0xDFFFU) return false;
-            cp = u1;
-            if (u1 >= 0xD800U && u1 <= 0xDBFFU) {
-                if (i + 6U > len || s[i] != '\\' || s[i + 1U] != 'u' || !am_nsv_hex4(s, len, i + 2U, &u2) ||
-                    u2 < 0xDC00U || u2 > 0xDFFFU) return false;
-                i += 6U;
-                cp = 0x10000U + (((u1 - 0xD800U) << 10) | (u2 - 0xDC00U));
-            }
-            if (cp == 0U || !am_nsv_emit_utf8(cp, out, cap, &ol)) return false;
-            continue;
-        }
-        switch (e) {
-            case '"': case '\\': case '/': lit = e; break;
-            case 'b': lit = '\b'; break; case 'f': lit = '\f'; break;
-            case 'n': lit = '\n'; break; case 'r': lit = '\r'; break;
-            case 't': lit = '\t'; break; default: return false;
-        }
-        if (ol >= cap) return false;
-        out[ol++] = lit;
-    }
-    return false;
+    if (len > (size_t)INT64_MAX || cap > (size_t)INT64_MAX || *io_pos > (size_t)INT64_MAX) return false;
+    int64_t io[2] = { (int64_t)*io_pos, 0 };
+    if (!am_ios_s_nsv_str(s, (int64_t)len, out, (int64_t)cap, io)) return false;
+    *io_pos = (size_t)io[0]; *out_len = (size_t)io[1]; return true;
 }
 
 typedef struct {

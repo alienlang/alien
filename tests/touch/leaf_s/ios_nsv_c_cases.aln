@@ -1,0 +1,146 @@
+;;; Drive the URL and object validators that stay in am_native_service_val.h, through a C probe that
+;;; includes the header as the hosts do. A failed check exits with its id; test_ios_leaf_s.aln builds
+;;; the probe, links it and plants faults in a copy of the header.
+
+(extern-c c-url "am_test_https" ((s c-ptr) (n i64)) -> i64)
+(extern-c c-json "am_test_json" ((id c-ptr) (s c-ptr) (len i64) (g c-ptr)) -> i64)
+(extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c c-memset "memset" ((p c-ptr) (c i32) (n u64)) -> c-ptr)
+(extern-c c-exit "exit" ((code i32)) -> void)
+
+;; Regions: input, decoded output, service args, and the key and io scratch.
+(def- inp ((a int)) -> int !ffi a)
+(def- out ((a int)) -> int !ffi (ffi-ptr-add a 65536))
+(def- args ((a int)) -> int !ffi (ffi-ptr-add a 131072))
+(def- scratch ((a int)) -> int !ffi (ffi-ptr-add a 262144))
+
+;; Exit with `id` unless `ok`, in the format of the shared mutant loop.
+(def- ck! ((id i64) (ok bool)) -> i64 (!io !ffi)
+  (if ok 0 (progn (print-err (cat "IOS LEAF FAIL " (str id) " line " (str id))) (c-exit id) 1)))
+
+;; Write a string or a byte list into memory, and return its length.
+(def- put-str ((p int) (x str) (i i64)) -> i64 !ffi
+  (if (= i (len x)) i (progn (ffi-write-u8 p i (byte x i)) (put-str p x (+ i 1)))))
+(def- put-bytes ((p int) (xs (list i64)) (i i64)) -> i64 !ffi
+  (if (null xs) i (progn (ffi-write-u8 p i (car xs)) (put-bytes p (cdr xs) (+ i 1)))))
+(def- fill ((p int) (i i64) (n i64) (c i64)) -> i64 !ffi
+  (if (= i n) n (progn (ffi-write-u8 p i c) (fill p (+ i 1) n c))))
+
+;; Every URL in the list has the same verdict.
+(def- urls ((a int) (xs (list str)) (want i64)) -> bool !ffi
+  (or (null xs)
+      (and (= (c-url (inp a) (put-str (inp a) (car xs) 0)) want) (urls a (cdr xs) want))))
+
+;; Build a URL with `labs` labels of `lab` bytes and `tail` path bytes, and return its length.
+(def- url-of ((a int) (labs i64) (lab i64) (tail i64)) -> i64 !ffi
+  (let ((p (inp a)))
+    (progn
+      (put-str p "https://" 0)
+      (let ((n (labels p 8 labs lab 0)))
+        (if (= tail 0) n
+          (progn (ffi-write-u8 p n 47) (+ n 1 (fill (ffi-ptr-add p (+ n 1)) 0 tail 97))))))))
+(def- labels ((p int) (n i64) (labs i64) (lab i64) (i i64)) -> i64 !ffi
+  (if (= i labs) n
+    (let ((at (if (= i 0) n (progn (ffi-write-u8 p n 46) (+ n 1)))))
+      (labels p (+ at (fill (ffi-ptr-add p at) 0 lab 97)) labs lab (+ i 1)))))
+
+;; A URL whose two labels differ, so the final label reaches its own cap.
+(def- url-2 ((a int) (x i64) (y i64)) -> i64 !ffi
+  (let ((p (inp a)))
+    (put-str p "https://" 0) (fill (ffi-ptr-add p 8) 0 x 97)
+    (ffi-write-u8 p (+ 8 x) 46) (fill (ffi-ptr-add p (+ 9 x)) 0 y 98) (+ 9 x y)))
+
+;; Run one service body into zeroed args.
+(def- json ((a int) (id str) (x str)) -> i64 !ffi
+  (let ((n (put-str (inp a) x 0)) (idp (ffi-ptr-add (scratch a) 4096)))
+    (ffi-write-u8 idp (put-str idp id 0) 0)
+    (c-memset (args a) 0 10016)
+    (c-json idp (inp a) n (args a))))
+(def- jsons ((a int) (id str) (xs (list str)) (want i64)) -> bool !ffi
+  (or (null xs) (and (= (json a id (car xs)) want) (jsons a id (cdr xs) want))))
+
+;; A body whose one value is `n` copies of a byte, or a URL of that length.
+(def- big-body ((a int) (key str) (n i64) (url bool)) -> i64 !ffi
+  (let* ((p (inp a)) (h (put-str p (cat "{\"" key "\":\"") 0))
+         (at (if url (+ h (put-str (ffi-ptr-add p h) "https://a.bc/" 0)) h))
+         (rest (if url (- n 13) n)))
+    (+ at (fill (ffi-ptr-add p at) 0 rest 97) (put-str (ffi-ptr-add p (+ at rest)) "\"}" 0))))
+(def- big ((a int) (id str) (key str) (n i64) (url bool)) -> i64 !ffi
+  (let ((len (big-body a key n url)) (idp (ffi-ptr-add (scratch a) 4096)))
+    (ffi-write-u8 idp (put-str idp id 0) 0)
+    (c-memset (args a) 0 10016)
+    (c-json idp (inp a) len (args a))))
+
+;; URL shapes, then the limits.
+(def- url-cases ((a int)) -> i64 (!io !ffi)
+  (progn
+    (ck! 1 (urls a (list "https://a.bc" "https://ab-c.d-e.fg/Path-._~!$&'()*+,;=:@/?#x%2F%ff"
+                         "https://a1.b2?x=1#f" "https://example.com/" "https://a.bc#%41") 1))
+    (ck! 2 (urls a (list "http://a.bc" "HTTPS://a.bc" "https:///a.bc" "https://a." "https://") 0))
+    (ck! 3 (urls a (list "https://abc" "https://a..bc" "https://.a.bc" "https://-a.bc" "https://a-.bc"
+                         "https://a.bc-") 0))
+    (ck! 4 (urls a (list "https://A.bc" "https://a.1b" "https://a.bc:443/" "https://user@a.bc/") 0))
+    (ck! 5 (urls a (list "https://a.bc/%" "https://a.bc/%2" "https://a.bc/%zz" "https://a.bc/a b"
+                         "https://a.bc/\\" "https://a.bc/\"q\"" "https://a.bc/<x>") 0))
+    (ck! 6 (and (= (c-url (inp a) (url-of a 2 63 0)) 1) (= (c-url (inp a) (url-of a 2 64 0)) 0) (= (c-url (inp a) (url-2 a 63 64)) 0)))
+    (ck! 7 (and (= (c-url (inp a) (url-of a 4 62 0)) 1) (= (c-url (inp a) (url-of a 4 63 0)) 0)))
+    (ck! 8 (let ((n (url-of a 2 3 2034)))
+             (and (= n 2050) (= (c-url (inp a) n) 0)
+                  (= (c-url (inp a) 2048) 1) (= (c-url (inp a) 2049) 0))))))
+
+;; A share body with a title of `n` bytes beside valid text.
+(def- title-body ((a int) (n i64)) -> i64 !ffi
+  (let* ((p (inp a)) (h (put-str p "{\"title\":\"" 0)) (idp (ffi-ptr-add (scratch a) 4096)))
+    (fill (ffi-ptr-add p h) 0 n 97)
+    (ffi-write-u8 idp (put-str idp "native.share" 0) 0)
+    (c-memset (args a) 0 10016)
+    (c-json idp p (+ h n (put-str (ffi-ptr-add p (+ h n)) "\",\"text\":\"x\"}" 0))
+            (args a))))
+
+;; Services, keys and limits.
+(def- json-cases ((a int)) -> i64 (!io !ffi)
+  (progn
+    (ck! 17 (and (= (json a "native.share" "{\"title\":\"t\",\"text\":\"x\",\"url\":\"https://a.bc/p\"}") 1)
+                 (= (ffi-read-u8 (args a) 0) 1) (= (ffi-read-u8 (args a) 1) 1)
+                 (= (ffi-read-u8 (args a) 2) 1) (= (ffi-read-i64 (args a) 128) 1)
+                 (= (ffi-read-i64 (args a) 7944) 1) (= (ffi-read-i64 (args a) 10008) 14)
+                 (= (ffi-read-u8 (args a) 136) 120)))
+    (ck! 18 (and (= (json a "native.clipboard" "{\"t\\u0065xt\":\"esc key\"}") 1)
+                 (= (json a "native.open_url" " \t{\"url\" : \"https://a.bc\"}\r\n") 1)
+                 (= (json a "native.share" "{\"url\":\"https://a.bc\"}") 1)))
+    (ck! 19 (jsons a "native.share"
+                   (list "{\"text\":{\"a\":\"b\"}}" "{\"text\":[\"x\"]}" "{\"text\":1}"
+                         "{\"text\":true}" "{\"unknown\":\"x\"}" "{\"text\":\"x\",\"text\":\"y\"}"
+                         "{\"text\":\"x\",\"action\":\"write\"}") 0))
+    (ck! 20 (jsons a "native.share"
+                   (list "{}" "{ }" "{\"text\":\"x\",}" "{,\"text\":\"x\"}" "{\"text\" \"x\"}"
+                         "{\"text\":\"x\"}trailing" "{\"text\":\"x\"" "{\"text\":\"x\"}}") 0))
+    (ck! 21 (and (= (json a "native.clipboard" "{\"url\":\"https://a.bc\"}") 0)
+                 (= (json a "native.open_url" "{\"text\":\"x\"}") 0)
+                 (= (json a "native.shareX" "{\"text\":\"x\"}") 0)
+                 (= (json a "" "{\"text\":\"x\"}") 0)))
+    (ck! 22 (and (= (json a "native.share" "{\"title\":\"only\"}") 0)
+                 (= (json a "native.clipboard" "{\"text\":\"\"}") 0)
+                 (= (json a "native.share" "{\"text\":\"\"}") 1)))
+    ;; An invalid URL keeps its decoded length, as the C scanner left it, but the flag stays clear.
+    (ck! 23 (and (= (json a "native.open_url" "{\"url\":\"http://a.bc\"}") 0)
+                 (= (ffi-read-i64 (args a) 10008) 11) (= (ffi-read-u8 (args a) 2) 0)))
+    (ck! 24 (and (= (big a "native.share" "title" 120 nil) 0)
+                 (= (big a "native.share" "text" 1024 nil) 1) (= (ffi-read-i64 (args a) 7944) 1024)
+                 (= (big a "native.share" "text" 1025 nil) 0)))
+    (ck! 25 (and (= (big a "native.clipboard" "text" 7800 nil) 1)
+                 (= (big a "native.clipboard" "text" 7801 nil) 0)))
+    (ck! 26 (and (= (big a "native.open_url" "url" 2048 t) 1)
+                 (= (big a "native.open_url" "url" 2049 t) 0)
+                 (= (ffi-read-i64 (args a) 10008) 0)))
+    (ck! 27 (and (= (title-body a 120) 1) (= (ffi-read-i64 (args a) 128) 120)
+                 (= (title-body a 121) 0)))
+    (ck! 28 (and (= (json a "native.share" "{\"text\":\"\\ud83d\\ude00\\u00e9\"}") 1)
+                 (= (ffi-read-i64 (args a) 7944) 6)
+                 (= (json a "native.share" "{\"text\":\"a\\u0000b\"}") 0)))))
+
+(def main () -> i64 (!io !ffi)
+  (let ((a (c-calloc 1 524288)))
+    (url-cases a) (json-cases a)
+    (print "[OK] test_ios_leaf_s native services in C: URLs, services, keys and limits")
+    0))

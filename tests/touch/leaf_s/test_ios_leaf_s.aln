@@ -9,6 +9,7 @@
 (import ios_uikit_leaf_s_fixtures_b :as ufxb)
 (import ios_uikit_leaf_s_fixtures_c :as ufxc)
 (import ios_leaf_s_common)
+(import ios_mock_leaf_common :as mockleaf)
 
 ;; Release links never carry the two dev-only reload leaves.
 (def- drop-reload-leaf ((ps (list str))) -> (list str)
@@ -683,7 +684,8 @@
                (core-os (ensure-core-leaves root wd t))
                (cmd (append (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Wl,--wrap=realloc,--wrap=calloc,--wrap=am_ambp_next_op_profile"
                                   (cat "-I" inc-core) (cat "-I" inc-ios) src)
-                            (append cpaths (cons obj (append core-os (list "-lpthread" "-lm" "-o" bin))))))
+                            (append cpaths (cons obj (cons (mockleaf/mock-leaf-obj root wd)
+                                                           (append core-os (list "-lpthread" "-lm" "-o" bin)))))))
                (cr (sh/exec-cmd cmd "")))
           (if (not (fx= (at cr 0) 0))
             (progn (print-err (cat "[FAIL] OOM wrap build:\n" (at cr 2))) -1)
@@ -713,8 +715,9 @@
                             (cat "-I" (sh/path-join root "ext/touch/core"))
                             (cat "-I" (sh/path-join root "ext/touch/ios")))
                       (append san-fl (cons src (append (prefix-paths root core)
-                                                       (cons obj (append (ensure-core-leaves root wd t)
-                                                                         (list "-lpthread" "-lm" "-o" bin))))))))
+                                                       (cons obj (cons (mockleaf/mock-leaf-obj root wd)
+                                                                       (append (ensure-core-leaves root wd t)
+                                                                               (list "-lpthread" "-lm" "-o" bin)))))))))
          (cr (sh/exec-cmd cmd ""))
          (er (if (fx= (at cr 0) 0) (sh/exec-cmd (list bin) "") (list 1 "" (at cr 2)))))
     (cond
@@ -724,7 +727,7 @@
 
 ;; Freestanding `clang --target=aarch64-linux-gnu` -Werror compile of reconciler + mock, then `ld.lld -r` with
 ;; the AArch64 leaf object must leave 0 undefined `am_ios_s_*` symbols; returns 0 ok, 1 skip, -1 fail.
-(def- run-a64-cross-check ((root str) (wd str)) -> i64 (!io !exec)
+(def- run-a64-cross-check ((root str) (wd str)) -> i64 (!io !exec !fs-ro)
   (if-some (clang (find-tool "clang"))
     (let* ((inc (list (cat "-I" (sh/path-join root "ext/touch/core")) (cat "-I" (sh/path-join root "ext/touch/ios"))))
            (base (append (list clang "--target=aarch64-linux-gnu" "-ffreestanding" "-std=c11" "-O2"
@@ -744,17 +747,18 @@
             (progn (print "[OK] test_ios_leaf_s (clang aarch64-linux-gnu freestanding -Werror: reconciler + mock)")
                    (print "[SKIP] test_ios_leaf_s (AArch64 ld.lld -r symbol resolution): ld.lld/readelf not found") 1)
             (let* ((co (sh/path-join wd "am_ios_a64_combined.o"))
-                   (lr (sh/exec-cmd (list lld "-r" ro mo (sh/path-join wd "am_ios_leaf_s_aarch64-linux.o") "-o" co) ""))
+                   (lr (sh/exec-cmd (list lld "-r" ro mo (sh/path-join wd "am_ios_leaf_s_aarch64-linux.o")
+                                                   (mockleaf/mock-leaf-for root wd "aarch64-linux") "-o" co) ""))
                    (sr (if (fx= (at lr 0) 0) (sh/exec-cmd (list re "-sW" co) "") (list 1 "" (at lr 2))))
                    (syms (at sr 1)))
               (cond
                 ((not (fx= (at sr 0) 0)) (progn (print-err (cat "[FAIL] AArch64 ld.lld -r:\n" (at sr 2))) -1))
                 ((not (s/contains syms " am_ios_s_index_get"))
                  (progn (print-err "[FAIL] AArch64 combined object lacks leaves") -1))
-                ((s/contains syms "UND am_ios_s_")
-                 (progn (print-err (cat "[FAIL] AArch64 unresolved am_ios_s_*:\n" syms)) -1))
+                ((or (s/contains syms "UND am_ios_s_") (s/contains syms "UND am_mock_s_"))
+                 (progn (print-err (cat "[FAIL] AArch64 unresolved am_ios_s_* / am_mock_s_*:\n" syms)) -1))
                 (t (progn (print (cat "[OK] test_ios_leaf_s (clang aarch64-linux-gnu freestanding -Werror + ld.lld -r:"
-                                      " 0 UND am_ios_s_*)"))
+                                      " 0 UND am_ios_s_* / am_mock_s_*)"))
                           0))))))))
     (progn (print "[SKIP] test_ios_leaf_s (AArch64 C11 cross-compile): clang not found") 1)))
 
@@ -811,7 +815,8 @@
                (r-mock (if (fx>= r-oom 0) (run-mock-check cc root wd obj (fx= r-san 0)) -1))
                (r-wire (if (fx>= r-mock 0)
                          (ufxb/gesture-wire-check cc root wd (prefix-paths root (mock-host-srcs))
-                                                  (cons obj (ensure-core-leaves root wd t))
+                                                  (cons obj (cons (mockleaf/mock-leaf-obj root wd)
+                                                                   (ensure-core-leaves root wd t)))
                                                   (fx= r-san 0))
                          -1))
                (r-a64 (if (fx>= r-wire 0) (run-a64-cross-check root wd) -1)))
@@ -884,18 +889,19 @@
         (let* ((wd (if (s/starts-with tmp "/") tmp (sh/path-join (or (sh/cwd) ".") tmp)))
                (hdr (sh/path-join wd "am_ios_leaf_s_x86-64-linux.h"))
                (names (leaf-set (expected-leaf-names) (map)))
-               (s1 (if (fx= (len names) 25) (leaf-targets alien src wd specs names nil) -1))
+               (s1 (if (fx= (len names) 26) (leaf-targets alien src wd specs names nil) -1))
                (s1b (if (fx>= s1 0) (check-elf-hi-bit-reject wd names) -1))
                (s2 (if (fx>= s1b 0)
                      (audit-targets wd "am_ios_leaf_s_" specs 0)
                      -1))
                (s3 (if (fx>= s2 0) (run-host-checks root wd hdr) -1))
                (s3b (if (fx>= s3 0) (tree-cases-check root wd) -1))
-               (s4 (if (fx>= s3b 0) (gcc-check root wd) -1)))
+               (s3c (if (fx>= s3b 0) (mockleaf/leaf-cases-check root wd) -1))
+               (s4 (if (fx>= s3c 0) (gcc-check root wd) -1)))
           (cond
-            ((or (fx< s1 0) (fx< s1b 0) (fx< s2 0) (fx< s3 0) (fx< s3b 0) (fx< s4 0)) 1)
-            ((fx= (fx+ s1 (fx+ s1b (fx+ s2 (fx+ s3 (fx+ s3b s4))))) 0)
-             (progn (print (cat "[PASS] test_ios_leaf_s (7 ELF64+Mach-O64 targets, 0 UND, 25 hidden, 0 x18/x28,"
+            ((or (fx< s1 0) (fx< s1b 0) (fx< s2 0) (fx< s3 0) (fx< s3b 0) (fx< s3c 0) (fx< s4 0)) 1)
+            ((fx= (fx+ s1 (fx+ s1b (fx+ s2 (fx+ s3 (fx+ s3b (fx+ s3c s4)))))) 0)
+             (progn (print (cat "[PASS] test_ios_leaf_s (7 ELF64+Mach-O64 targets, 0 UND, 26 hidden, 0 x18/x28,"
                                 " 0 JUMP_SLOT, ASan/UBSan + Valgrind + OOM + mock parity + AArch64 C11 + GCC)"))
                     (print "TOUCH_IOS_LEAF_S_OK") 0))
             (t (progn (print "[PASS-WITH-SKIPS] test_ios_leaf_s (7 targets; see [SKIP] lines above)")
