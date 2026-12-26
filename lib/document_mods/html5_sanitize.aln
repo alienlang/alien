@@ -666,7 +666,14 @@
                              (not (fx= (fxand ast bit) 0)))
                        -1
                        (let* ((amask (fxshr ast 34))
-                              (pk (if has15 (st-fast-attr-key s j c1 w7 amask) -1))
+                              (pk (if has15
+                                    (cond
+                                      ((fx= w7 (st-lit "class=\""))
+                                       (fxor (fx+ j 5) (if (fx= (fxand amask 1) 0) (fxshl 2 26) 0)))
+                                      ((fx= (fxand w7 281474976710655) (st-lit "href=\""))
+                                       (fxor (fx+ j 4) (fxshl (if (fx= (fxand amask 4) 0) 2 1) 26)))
+                                      (t (st-fast-attr-key s j c1 w7 amask)))
+                                    -1))
                               (k (if (fx>= pk 0) (fxand pk 67108863) (st-attr-name-end s (fx+ j 1) n))))
                          (if (and (fx< pk 0) (not (and (fx> k 0) (fx< (fx+ k 1) n) (fx= (byte s (fx+ k 1)) 34))))
                            -1
@@ -677,8 +684,7 @@
                                           (t (let ((uk (attr-kind (san-buckets (stcfg-z cfg)) s j k)))
                                                (cond ((fx< uk 0) 2) ((fx= uk 2) 3) (t uk))))))
                                   (https-ok (and (fx= kind 1) (fx<= (fx+ va 8) n) (not (fx= (fxand amask 32768) 0))
-                                                 (fx= (fxor (fxxor (bytes-u32-at s va) 1886680168)
-                                                            (fxxor (bytes-u32-at s (fx+ va 4)) 791624307)) 0)))
+                                                 (u64= (bytes-u64-at s va) (u64-or (u64-shl 791624307 32) 1886680168))))
                                   (vr (if (fx= kind 1) (st-val-avx! s (if https-ok (fx+ va 8) va)) (st-val-w1-fast! s va n))))
                              (cond
                                ((fx>= vr 0)
