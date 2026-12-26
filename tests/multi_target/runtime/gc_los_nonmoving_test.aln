@@ -1888,6 +1888,8 @@
     "    (if (and (fx= (len res) 64) (fx= tot want)) 0 1)))\n"))
 
 ;; Pure-.aln Case A (pmap before main GC) / Case B (main GC before pmap) map-time THP witness.
+;; Uses 2 tasks with ALIEN_POOL_MAX_WORKERS=2 (nw=1) so static 1-per-lane assignment (jn <= nw+1)
+;; deterministically forces both main and the single worker to run one churn task under strace -f.
 (def- src-thp-pmap-order () -> str
   (cat
     "(def- mk-list ((n i64) (acc (list i64))) -> (list i64)\n"
@@ -1904,15 +1906,15 @@
     "  (let* ((args (cli-args))\n"
     "         (mode (if (null args) \"a\" (car args))))\n"
     "    (if (equal mode \"a\")\n"
-    "      (let* ((r (pmap (lambda ((i i64)) -> i64 (fx+ i (len (churn 80 nil)))) (mk-list 8 nil)))\n"
+    "      (let* ((r (pmap (lambda ((i i64)) -> i64 (fx+ i (len (churn 80 nil)))) (mk-list 2 nil)))\n"
     "             (kept (churn 40 nil))\n"
     "             (hg (smaps-62m-hg-p (read-file \"/proc/self/smaps\"))))\n"
     "        (print (cat \"CASE-A \" (str (len r)) \" \" (str (len kept)) \" hg62m=\" (if hg \"1\" \"0\")))\n"
-    "        (if (and (fx= (len r) 8) (fx= (len kept) 40) hg) 0 1))\n"
+    "        (if (and (fx= (len r) 2) (fx= (len kept) 40) hg) 0 1))\n"
     "      (let* ((kept (churn 40 nil))\n"
-    "             (r (pmap (lambda ((i i64)) -> i64 (fx+ i (len (churn 80 nil)))) (mk-list 8 nil))))\n"
+    "             (r (pmap (lambda ((i i64)) -> i64 (fx+ i (len (churn 80 nil)))) (mk-list 2 nil))))\n"
     "        (print (cat \"CASE-B \" (str (len kept)) \" \" (str (len r))))\n"
-    "        (if (and (fx= (len kept) 40) (fx= (len r) 8)) 0 1)))))\n"))
+    "        (if (and (fx= (len kept) 40) (fx= (len r) 2)) 0 1)))))\n"))
 
 ;; Verify map-time old-gen THP hints across both pmap-before-GC (Case A) and GC-before-pmap (Case B)
 ;; requiring exact 1 successful (= 0) MADV_HUGEPAGE hint per eligible mapping (6 main + 1 worker = 7,
@@ -1933,7 +1935,7 @@
                                 st "-f" "-e" "trace=madvise" "-o" lb bin "--" "b")))
            (tb (if (fx= (nth 0 rb) 0) (read-file lb) ""))
            (sb (thp-scan-log tb)))
-      (if (not (and (fx= (nth 0 ra) 0) (equal (first-line (nth 1 ra)) "CASE-A 8 40 hg62m=1")
+      (if (not (and (fx= (nth 0 ra) 0) (equal (first-line (nth 1 ra)) "CASE-A 2 40 hg62m=1")
                     (thp-pmap-order-ok-p sa)))
         (error (cat "thp_pmap_order Case A regression: rc=" (str (nth 0 ra))
                     " out=" (first-line (nth 1 ra)) " ok=" (str (thp-map-i64 sa "ok"))
@@ -1941,7 +1943,7 @@
                     " pids=" (str (thp-map-i64 sa "pids")) " dups=" (str (thp-map-i64 sa "dups"))
                     " sz6m=" (str (thp-map-i64 sa "sz:6291456"))
                     " msz6m=" (str (thp-map-i64 sa "msz:6291456")) "\n" ta)) t)
-      (if (not (and (fx= (nth 0 rb) 0) (equal (first-line (nth 1 rb)) "CASE-B 40 8")
+      (if (not (and (fx= (nth 0 rb) 0) (equal (first-line (nth 1 rb)) "CASE-B 40 2")
                     (thp-pmap-order-ok-p sb)))
         (error (cat "thp_pmap_order Case B regression: rc=" (str (nth 0 rb))
                     " out=" (first-line (nth 1 rb)) " ok=" (str (thp-map-i64 sb "ok"))
