@@ -14,11 +14,11 @@
   (list (list "out-dir" 'str "-o" "" "Output directory for web_codec.wasm and profile_{local,core,search,full,seal}.wasm")
         (list "help" 'flag "-h" nil "Show usage")))
 
-;; Locate Alien checkout root containing lib/db_mobile/profile_core.aln.
+;; Locate Alien checkout root containing lib/db_mobile/profile_mods/profile_core.aln.
 (def- find-root ((dir (? str))) -> (? str) !fs-ro
   (cond
     ((or (null dir) (equal dir "")) nil)
-    ((sh/file-p (sh/path-join dir "lib/db_mobile/profile_core.aln")) dir)
+    ((sh/file-p (sh/path-join dir "lib/db_mobile/profile_mods/profile_core.aln")) dir)
     (t (let ((p (sh/dirname dir)))
          (if (or (equal p dir) (equal p "")) nil (find-root p))))))
 
@@ -42,7 +42,7 @@
   (if (null profs)
     0
     (let* ((p (car profs))
-           (rc (build-one-wasm root out-dir (mp/locate "." (cat "lib/db_mobile/profile_" p ".aln"))
+           (rc (build-one-wasm root out-dir (mp/locate root (cat "lib/db_mobile/profile_" p ".aln"))
                                (cat "profile_" p ".wasm") "16" "-O1")))
       (if (fx= rc 0) (build-all-profiles root out-dir (cdr profs)) rc))))
 

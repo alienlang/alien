@@ -1694,7 +1694,7 @@
       (equal p "lib/pem.aln")
       (equal p "lib/ssh.aln")
       (s/starts-with p "lib/webauth")
-      (equal p "lib/db/acr_mtls.aln")
+      (equal p "lib/db/acr_mods/acr_mtls.aln")
       (equal p "lib/web/tls_split.aln")
       (equal p "lib/web/tls_trust.aln")
       (equal p "lib/acr_grpc_tls.aln")

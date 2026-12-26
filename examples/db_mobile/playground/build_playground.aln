@@ -16,11 +16,11 @@
         (list "alien-bin" 'str "" "" "Path to build/alien compiler binary")
         (list "help" 'flag "-h" nil "Show usage")))
 
-;; Locate Alien checkout root containing lib/db_mobile/profile_full.aln.
+;; Locate Alien checkout root containing lib/db_mobile/profile_mods/profile_full.aln.
 (def- find-root ((dir (? str))) -> (? str) !fs-ro
   (cond
     ((or (null dir) (equal dir "")) nil)
-    ((sh/file-p (sh/path-join dir "lib/db_mobile/profile_full.aln")) dir)
+    ((sh/file-p (sh/path-join dir "lib/db_mobile/profile_mods/profile_full.aln")) dir)
     (t (let ((p (sh/dirname dir)))
          (if (or (equal p dir) (equal p "")) nil (find-root p))))))
 
@@ -135,7 +135,7 @@
                        (prof str) (gz-bin (? str))) -> (tuple i64 str i64) (!io !fs-ro !exec !try)
   (compile-wasm-module canon-root alien-bin stage-dir
                        (cat "profile_" prof)
-                       (mp/locate "." (cat "lib/db_mobile/profile_" prof ".aln"))
+                       (mp/locate canon-root (cat "lib/db_mobile/profile_" prof ".aln"))
                        (cat "profile_" prof ".wasm")
                        "-O1"
                        "16"

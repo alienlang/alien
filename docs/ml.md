@@ -1397,7 +1397,7 @@ Useful runtime environment knobs:
 
 ## Using Alien-ML with Universal AlienMVC & Verified Privacy (Level 4)
 
-Applications built on Universal AlienMVC can opt into pure `--caps none` ML ranking, warehouse feature export, and streaming AI assist via [`lib/mvc/ml.aln`](../lib/mvc/ml.aln):
+Applications built on Universal AlienMVC can opt into pure `--caps none` ML ranking, warehouse feature export, and streaming AI assist via [`lib/mvc/adapters_mods/ml.aln`](../lib/mvc/adapters_mods/ml.aln):
 
 - **Policy-checked feature specs (`MvcFeatureSpec`)**: Every feature input column is validated by name against the table's `PrivacyPolicy` (blocking `VIS-OWNER` fields like `email` or `private_notes` and requiring `PURP-ML-RANKING` or `PURP-ML-TRAINING`).
 - **Consent- & erasure-filtered WH -> ML export & RecSys/ANN ranking**:

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// bench/db/bench_wasm_vs_sqljs.mjs -- Fair head-to-head wasm32 benchmark:
+// Head-to-head wasm32 benchmark:
 // Full and lite AlienDB embeddings vs sql.js (SQLite WASM) in the same process.
 // Runs under Node.js and Bun. Checks independent JS checksums outside timed loops.
 // The pure profiles do not retain database state across calls. The optional,
@@ -149,7 +149,7 @@ function buildAlienWasm(tmpDir, profile, caps, gcSize) {
       '--target', 'wasm32', '--caps', caps, '--strict-types', '-O2',
       '--wasm-strip', '--wasm-compact', '--wasm-no-eh', '--wasm-min-pages', '16',
       ...(gcSize ? ['--gc-size', gcSize] : []),
-      '--lib-dir', 'lib', '--file', `lib/db/${profile}.aln`,
+      '--lib-dir', 'lib', '--file', `lib/db/embed_mods/${profile}.aln`,
       '--out-obj', outPath,
     ],
     { stdio: 'pipe' }

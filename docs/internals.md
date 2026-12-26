@@ -1382,13 +1382,13 @@ The runtime is written in two layers that both lower to AIR-L ([AIR §9](air.md#
   `ALIEN_ACR_MAX_MBOX` once from `/proc/self/environ`, matching the name only at a NUL-delimited entry start
   (first entry wins) and failing closed when the value is malformed or the file is unreadable.
 - **Wave 8 Track D auth flows are split across six modules**: the pure cores
-  [`mvc.auth_cbor`](../lib/mvc/auth_cbor.aln), [`mvc.auth_core`](../lib/mvc/auth_core.aln) (key schedule,
-  envelope, WebAuthn, assurance table), [`mvc.auth_mfa_core`](../lib/mvc/auth_mfa_core.aln) (TOTP, lockout,
-  recovery codes, table layouts and the batch planner) and [`mvc.auth_oidc`](../lib/mvc/auth_oidc.aln) all
+  [`mvc.auth_cbor`](../lib/mvc/auth_mods/auth_cbor.aln), [`mvc.auth_core`](../lib/mvc/auth_mods/auth_core.aln) (key schedule,
+  envelope, WebAuthn, assurance table), [`mvc.auth_mfa_core`](../lib/mvc/auth_mods/auth_mfa_core.aln) (TOTP, lockout,
+  recovery codes, table layouts and the batch planner) and [`mvc.auth_oidc`](../lib/mvc/auth_mods/auth_oidc.aln) all
   compile under `--caps none --strict-types` and `--target wasm32`; the ACR shells
-  [`mvc.auth_session`](../lib/mvc/auth_session.aln) (the state machine seam of design section 9.1: reads,
+  [`mvc.auth_session`](../lib/mvc/auth_mods/auth_session.aln) (the state machine seam of design section 9.1: reads,
   challenges, rotation, revocation, the privilege-change barrier, the maintenance and JWKS actors) and
-  [`mvc.auth_flows`](../lib/mvc/auth_flows.aln) (configuration, macros, routes and helpers) do the I/O.
+  [`mvc.auth_flows`](../lib/mvc/auth_mods/auth_flows.aln) (configuration, macros, routes and helpers) do the I/O.
   The `on-revoke` and app account hooks are actor pids speaking plain-data protocols, not closures: storing
   an effectful closure in a configuration struct needs `!dyn`, which no auth path may use. Every write is
   planned purely (`mf/Plan`) and mapped one to one onto `RepoWriteOp`s, and every counter shard is written

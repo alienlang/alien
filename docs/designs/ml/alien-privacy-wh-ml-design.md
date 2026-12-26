@@ -156,7 +156,7 @@ Pure `--caps none --strict-types` (`wasm32-web` clean, zero `!actors`, zero DW/M
     - (1) reject if `subject-meta.erased == true`; (2) parse `payload-json` once via `json/parse-unique` (rejecting malformed JSON, duplicate decoded keys including unicode escapes like `\u0070rivate_notes`, non-object roots, and nested object/array containers).
     - (3) extract `owner-id` from parsed `policy.owner-field` and verify equality with freshly loaded `subject-meta.owner-id`; (4) filter keys via `privacy-public-sink-allowed-core` (`'public-channel`) or `privacy-field-allowed-core` (`'owner-channel`); (5) **re-serialize fresh canonical JSON** via `json/encode` (never forwarding raw input bytes).
 
-## 4. Pillar 2: Universal AlienMVC <-> AlienDW Warehouse (`lib/mvc/warehouse.aln`)
+## 4. Pillar 2: Universal AlienMVC <-> AlienDW Warehouse (`lib/mvc/adapters_mods/warehouse.aln`)
 
 ### 4.1 Privacy-Projected Shadow `DbSnap`, Schema-Bound Manifests & Zero-ETL CDC
 
@@ -185,7 +185,7 @@ Server config `MvcWhConfig` holds the trusted `admin-analytics-role` bitmask (ne
    - `mvc-dw-durable-owner-count(wh, viewer, erased-lookup, pending-dw-p)`: validates `(privacy-valid-id-p viewer.viewer-id)`, `(not (erased-lookup viewer.viewer-id))`, `(not pending-dw-p)`, reads `proj-spec.owner-col-idx` from `wh`'s startup-validated `DwProjectionSpec` (checked against `policy` and the projected `DwSchema` at `mvc-dw-durable-start`), and calls `dw-htap-durable-query-count(apid, proj-spec.owner-col-idx, viewer.viewer-id, viewer.viewer-id)`.
    - `mvc-dw-durable-admin-agg(wh, wh-cfg, viewer, pending-dw-p, group-col-name, val-col-name)`: role-gated + `(not pending-dw-p)`, resolves names to `i64` ordinals against the projected `DwSchema`, calls `dw-htap-durable-query-agg(apid, grp-idx, val-idx)`.
 
-## 5. Pillar 3: Universal AlienMVC <-> Alien-ML (`lib/mvc/ml.aln`)
+## 5. Pillar 3: Universal AlienMVC <-> Alien-ML (`lib/mvc/adapters_mods/ml.aln`)
 
 ### 5.1 Policy-Checked Feature Specs & Authoritative Subject Provenance
 

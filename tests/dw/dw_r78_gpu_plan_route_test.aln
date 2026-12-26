@@ -1,5 +1,5 @@
 ;;; tests/dw/dw_r78_gpu_plan_route_test.aln -- BugSwarm Sol-1 R78: dw.gpu_plan compiles and routes plans.
-;;; On origin/main 12a31addc, lib/dw/gpu_plan.aln (the Wave 8C GPU AQL router and the Wave 8C/9C kernel drivers)
+;;; On origin/main 12a31addc, lib/dw/gpu_mods/gpu_plan.aln (the Wave 8C GPU AQL router and the Wave 8C/9C kernel drivers)
 ;;; called `s/DwErrBounds`, which dw.schema neither defines nor exports, so every program importing the module
 ;;; failed to compile: "Module error: symbol dwerrbounds is not exported by module dw.schema". No gate imported
 ;;; it (tests/dw/run_dw_tests.aln calls dw.gpu_kernels directly), so both GPU benches broke unnoticed. This file

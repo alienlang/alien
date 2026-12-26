@@ -39,7 +39,7 @@
 
 ;; Browser write-ahead-log framing roots.
 (def- wal-cases () -> (list lm/LeanCase)
-  (let ((f "lib/db/embed_wasm_wal.aln"))
+  (let ((f "lib/db/embed_mods/embed_wasm_wal.aln"))
     (list
       (lm/kill "wal_max_bytes" f "wasm_wal_valid_length_iff" "WAL-MAX-BYTES () -> i64 16777216)" "WAL-MAX-BYTES () -> i64 16777217)"
         "exact absurd (h 1 16777217 (by fx) (by fx)) (by decide)")
@@ -96,7 +96,7 @@
 
 ;; Reactive buffer offsets, aggregate contribution and 128-bit sum roots.
 (def- reactive-cases () -> (list lm/LeanCase)
-  (let ((f "lib/db/embed_reactive_core.aln") (tab "reactive_table_offset_exact_and_disjoint")
+  (let ((f "lib/db/embed_mods/embed_reactive_core.aln") (tab "reactive_table_offset_exact_and_disjoint")
         (at0 "exact absurd (h 0 0 (by decide) (by decide)) (by decide)"))
     (list
       (lm/kill "tables" f tab "(def- tables () -> i64 32)" "(def- tables () -> i64 33)" at0)
@@ -117,7 +117,7 @@
 
 ;; Wasm staging caps and multi-process routing roots.
 (def- routing-cases () -> (list lm/LeanCase)
-  (let ((a "lib/db/embed_wasm_accounts.aln") (f "lib/db/acr_dist_alnr.aln") (codes "alnr_reroute_excludes_lost_and_ok"))
+  (let ((a "lib/db/embed_mods/embed_wasm_accounts.aln") (f "lib/db/acr_mods/acr_dist_alnr.aln") (codes "alnr_reroute_excludes_lost_and_ok"))
     (list
       (lm/kill "max_rows" a "wasm_valid_rows_iff" "(def max-rows () -> i64 200000)" "(def max-rows () -> i64 200001)"
         "exact absurd (h 200001) (by decide)")
@@ -240,9 +240,9 @@
     (list "bench/verify/run_verify.aln" "--check-crypto-extraction" "AlienDbExtracted")
     (list "bench/verify/run_verify.aln" "--db-extract") (list "AlienPrelude" "AlienTypedPrelude")
     "rv-db-extraction"
-    (list "lib/db/backup_enc.aln" "lib/db/embed_wasm_wal.aln" "lib/db/types.aln" "lib/db/pager_wb.aln"
-          "lib/db/pager_vacuum.aln" "lib/db/dw_dist_htap.aln" "lib/db/embed_reactive_core.aln"
-          "lib/db/embed_wasm_accounts.aln" "lib/db/acr_dist_alnr.aln" "lib/db/sql_render.aln" "lib/db/pager_inline.aln")
+    (list "lib/db/backup_enc.aln" "lib/db/embed_mods/embed_wasm_wal.aln" "lib/db/types.aln" "lib/db/pager_wb.aln"
+          "lib/db/pager_vacuum.aln" "lib/db/dw_dist_htap.aln" "lib/db/embed_mods/embed_reactive_core.aln"
+          "lib/db/embed_mods/embed_wasm_accounts.aln" "lib/db/acr_mods/acr_dist_alnr.aln" "lib/db/sql_render.aln" "lib/db/pager_inline.aln")
     (reviewed-roots)
     (append (backup-cases) (append (wal-cases) (append (types-pager-cases) (append (vacuum-cases) (append (shard-cases)
       (append (reactive-cases) (append (routing-cases) (text-inline-cases))))))))

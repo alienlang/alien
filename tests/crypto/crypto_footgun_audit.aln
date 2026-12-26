@@ -298,7 +298,7 @@
              ((and (s/starts-with n "!") (member n '("!io" "!net" "!fs" "!fs-ro" "!fs-rw" "!ffi" "!exec" "!actors" "!dyn" "!jit" "!try"))
                    (pure-module-p p)) "pure-module-effect")
              ((and security (or (s/starts-with n "xorshift") (equal n "lcg") (s/starts-with n "lcg-"))
-                   (not (and (equal p "lib/db/embed_wasm.aln") (equal n "lcg-next")))) "weak-prng")
+                   (not (and (equal p "lib/db/embed_mods/embed_wasm.aln") (equal n "lcg-next")))) "weak-prng")
              ;; Algorithm data can be quoted; qualified references can also be used via funcall.
              ;; In lib/flac_frame.aln also check unqualified weak symbols (e.g. funcall after :only import),
              ;; allowing only the bool parameter `do-md5` inside the pinned top-level `run-frames-stereo`.

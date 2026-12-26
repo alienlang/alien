@@ -1,4 +1,4 @@
-;;; tests/db/distributed/raft_tcp_r55_test.aln -- Deterministic fake-peer regressions for lib/db/acr_raft_tcp.aln
+;;; tests/db/distributed/raft_tcp_r55_test.aln -- Deterministic fake-peer regressions for lib/db/acr_mods/acr_raft_tcp.aln
 ;;; Run with:
 ;;;   build/alien --acr -O2 --lib-dir lib --file tests/db/distributed/raft_tcp_r55_test.aln --run main
 ;;; One real node process (node 0 of a 3-node config) is driven by crafted peer RPCs and a scripted fake

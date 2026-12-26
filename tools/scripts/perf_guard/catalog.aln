@@ -110,7 +110,7 @@
             (vec "app_aliendb_a64" "full1" dbb "-Os" "aarch64-linux" "elf" ld)
             (vec "app_dbm_native_x64" "full1" "lib/db_mobile/profile_core_native.aln" "-O2" "x86-64-linux" "obj" dbn)
             (vec "app_dbm_native_a64" "full1" "lib/db_mobile/profile_core_native.aln" "-Os" "aarch64-linux" "obj" dbn)
-            (vec "app_dbm_wasm32" "full1" "lib/db_mobile/profile_core.aln" "-O1" "wasm32" "obj"
+            (vec "app_dbm_wasm32" "full1" "lib/db_mobile/profile_mods/profile_core.aln" "-O1" "wasm32" "obj"
                  (list "--strict-types" "--strict-c-abi" "--lib" "--wasm-strip" "--wasm-no-eh" "--wasm-compact"
                        "--wasm-min-pages" "16" "--lib-dir" "lib"))
             (vec "app_db_offline_wasm32" "full1" "examples/db/offline_wasm_app.aln" "-O2" "wasm32" "obj"

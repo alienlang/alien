@@ -138,7 +138,7 @@ What is healthy: Function and file hygiene inside lib/ is notably strong. Zero f
 largest across all 159,394 definitions is 150 LOC), per-file length strictly respects the 2,000-LOC cap
 (only 4 files sit at exactly 2,000 LOC), cross-file 8-line block duplication is just 0.91 percent (13,452
 lines), and truly unreferenced orphan files are virtually nonexistent (only 3 files totaling 287 LOC:
-lib/lzma_emit_range.aln, lib/lzma_symbol.aln, and lib/db_mobile/profile_local_native.aln).
+lib/lzma_emit_range.aln, lib/lzma_symbol.aln, and lib/db_mobile/profile_mods/profile_local_native.aln).
 
 Where the 1.87M LOC is actually distributed:
 

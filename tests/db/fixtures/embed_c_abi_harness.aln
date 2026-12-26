@@ -1,4 +1,4 @@
-;;; tests/db/fixtures/embed_c_abi_harness.aln -- C-ABI contract checks for lib/db/embed_c.aln
+;;; tests/db/fixtures/embed_c_abi_harness.aln -- C-ABI contract checks for lib/db/embed_mods/embed_c.aln
 ;;;
 ;;; Built by tests/db/embed_c_abi_test.aln with --out-obj and linked against the --lib object and the Pure-Alien
 ;;; pthread worker tests/db/fixtures/embed_c_abi_worker.aln (--lib --lib-prefix ech_), resolving the unprefixed

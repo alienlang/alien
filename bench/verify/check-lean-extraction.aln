@@ -166,10 +166,10 @@
       "bench/verify/typed_pilot/AlienDbTypedExtracted.lean"
       (list "bench/verify/typed_pilot/check-typed-pilot-extraction.aln"
             "bench/verify/db/AlienDbExtractedContract.txt"
-            "lib/db/backup_enc.aln" "lib/db/embed_wasm_wal.aln" "lib/db/types.aln"
+            "lib/db/backup_enc.aln" "lib/db/embed_mods/embed_wasm_wal.aln" "lib/db/types.aln"
             "lib/db/pager_wb.aln" "lib/db/pager_vacuum.aln" "lib/db/dw_dist_htap.aln"
-            "lib/db/embed_reactive_core.aln" "lib/db/embed_wasm_accounts.aln"
-            "lib/db/acr_dist_alnr.aln" "lib/db/sql_render.aln" "lib/db/pager_inline.aln")
+            "lib/db/embed_mods/embed_reactive_core.aln" "lib/db/embed_mods/embed_wasm_accounts.aln"
+            "lib/db/acr_mods/acr_dist_alnr.aln" "lib/db/sql_render.aln" "lib/db/pager_inline.aln")
       (list "bench/verify/typed_pilot/AlienDbTypedPilot.lean")
       "./bench/verify/run_verify.aln --typed-pilot-extract")
     (suite-entry "swiss-map" "roots" "typed" (list "bench/verify/swiss_map/SwissMapExtracted.lean")
@@ -387,10 +387,10 @@
   (list
     (rv-entry "db" "AlienDbExtracted" "bench/verify/db/AlienDbExtracted.lean"
       (list "bench/verify/db/AlienDbExtractedContract.txt" "bench/verify/db/AlienDbSafetyContract.txt"
-            "lib/db/backup_enc.aln" "lib/db/embed_wasm_wal.aln" "lib/db/types.aln"
+            "lib/db/backup_enc.aln" "lib/db/embed_mods/embed_wasm_wal.aln" "lib/db/types.aln"
             "lib/db/pager_wb.aln" "lib/db/pager_vacuum.aln" "lib/db/dw_dist_htap.aln"
-            "lib/db/embed_reactive_core.aln" "lib/db/embed_wasm_accounts.aln"
-            "lib/db/acr_dist_alnr.aln" "lib/db/sql_render.aln" "lib/db/pager_inline.aln")
+            "lib/db/embed_mods/embed_reactive_core.aln" "lib/db/embed_mods/embed_wasm_accounts.aln"
+            "lib/db/acr_mods/acr_dist_alnr.aln" "lib/db/sql_render.aln" "lib/db/pager_inline.aln")
       (list "bench/verify/db/AlienDbExtractedProof.lean")
       "./bench/verify/run_verify.aln --db-extract")
     (script-entry "db-mobile" "bench/verify/db_mobile/check-db-mobile-extraction.aln" (list "--check")

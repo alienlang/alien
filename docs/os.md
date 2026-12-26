@@ -455,7 +455,7 @@ Rather than hand-writing raw `OsProg` plumbing for stateful or graphical AlienOS
   - `(os-switch-role "compositor")` deterministically fails with `ERR_ARG`.
 - **Capability-scoped AlienDB persistence**: `os-mvc-save-state` and `os-mvc-load-state` persist compact versioned AlienDB snapshots (`<= 65,536 B`) under `/app` via `FileCap` CAS, surfacing `ERR_CAS`, `ERR_PATH`, `ERR_RIGHTS`, and `ERR_QUOTA` fail-closed.
 - **Zero-copy GUI frames & click round-trips**:
-  - `defui-view` trees lower via [`mvc.display`](../lib/mvc/display.aln) into renderable `CompactDisplayFrame` payloads (`<= 48` commands, `<= 3,900 B`).
+  - `defui-view` trees lower via [`mvc.display`](../lib/mvc/adapters_mods/display.aln) into renderable `CompactDisplayFrame` payloads (`<= 48` commands, `<= 3,900 B`).
   - Frames move zero-copy via `os-send-move` (trapping re-read/re-send with `ERR_MOVED`), paint in `compositor` via [`browser.paint`](../lib/browser/paint.aln), and feed validated `(frame-seq, hit-idx)` clicks back into `app` via `os-mvc-step`.
 
 See the **[AlienMVC User Guide](mvc.md)**, **[Alien App Builder Guide](app-builder.md)**, **[Universal AlienMVC Design](designs/web/alien-mvc-universal-design.md)**, and runnable **[Universal AlienPic on AlienOS](../examples/alienpic/mvc/alienos_app.aln)**.

@@ -71,43 +71,43 @@ AlienDB splits its 64 modules into two strict profiles so nothing outside the co
   - Opt-in AlienGraph SQL rendering (`graph-render-ddl`, `graph-render-edge-range-sql`) over `sql_render` for external DBA review and export.
 - **`lib/db/storage.aln`** (`!fs !fs-ro !try`)
   - Tier 0 (`DurableMemory`), Tier 1 (`DurableWalBuffered`, persistent open WAL fd), and Tier 2 (`DurableTier2Sync`, persistent `<dir>/LOCK` `flock`, `fdatasync`, `fd-fsync-dir`, `disk-db-exec-batch-checked` group commit, writer fencing via `DiskTxnOut`).
-- **`lib/db/acr_raft_tcp.aln`** (`!actors !net !fs !fs-ro !try`)
+- **`lib/db/acr_mods/acr_raft_tcp.aln`** (`!actors !net !fs !fs-ro !try`)
   - Real multi-process loopback TCP Raft database cluster over `acr_net` + Tier 2 `DiskDb`, content-CRC32C snapshots, ReadIndex linearizable reads, and `raft-tcp-node-main` CLI runner.
 - **`lib/db/pitr.aln`** (`!fs !fs-ro !io !try`)
   - Online MVCC hot backup (`APIT` v1 atomic `.tmp`+`fdatasync`+`rename`), continuous live `DiskDb` `ADBW` WAL archiving (`APWS`/`APIA` v1, CRC32C-authenticated headers & segments).
   - Exact Point-in-Time Recovery (`pitr-restore-to-lsn` / `pitr-restore-to-ts`) and `DiskDb` WAL epoch vacuum.
 - **`lib/db/pitr_multi.aln`** (`Pure (--caps none)`)
   - Opt-in multimodal tombstone vacuum (`pitr-vacuum-vector`, `pitr-vacuum-fts`) for HNSW and BM25 indexes.
-- **`lib/db/embed_c.aln`** (`Pure (--caps none, --lib)`)
+- **`lib/db/embed_mods/embed_c.aln`** (`Pure (--caps none, --lib)`)
   - Stateless C-ABI `(export-c ...)` library surface cross-compilable to Linux x86-64, macOS/iOS/iOS-Sim arm64, and Android aarch64.
-- **`lib/db/embed_lite_c.aln`** (`Pure (--caps none, --lib)`)
+- **`lib/db/embed_mods/embed_lite_c.aln`** (`Pure (--caps none, --lib)`)
   - Featherweight core-only C-ABI `(export-c ...)` profile (PK, B+Tree, `ColSegment`, WAL roundtrip, reactive deltas) with zero multimodal dependencies.
-- **`lib/db/embed_lite_wasm.aln`** (`Pure (--caps none, --lib)`)
+- **`lib/db/embed_mods/embed_lite_wasm.aln`** (`Pure (--caps none, --lib)`)
   - Featherweight core-only `wasm32` AQL library (`DbSnap`, B+Tree, `ColSegment`, packed `alndb_put_batch`, reactive views) with zero vector/FTS bloat (`32.6 KiB` gzip native `--wasm-strip` release, `16`-page `1.0 MiB` startup, `10.08x` smaller than `sql.js`).
-- **`lib/db/embed_wasm.aln`** (`Pure (--caps none, --lib)`)
+- **`lib/db/embed_mods/embed_wasm.aln`** (`Pure (--caps none, --lib)`)
   - Full multimodal AlienQL (AQL) `wasm32` / ARM64 edge library (`alndb-wasm-*` exports): `db.store` (`DbSnap`), ordered B+Tree secondary index, `ColSegment`, HNSW / flat recall, BM25, and incremental reactive views.
-- **[`db.embed_lite_core`](../lib/db/embed_lite_core.aln)** (core, `Pure (--caps none)`, no `export-c`)
+- **[`db.embed_lite_core`](../lib/db/embed_mods/embed_lite_core.aln)** (core, `Pure (--caps none)`, no `export-c`)
   - Shared deterministic fixture generators and PK / secondary-index / `ColSegment` / reactive benchmark kernels linked by `embed_lite_wasm` and `embed_lite_c`. Release Wasm stripping uses the compiler's native `--wasm-strip` flag ([section 9](db.md#stripped-release-wasm--wasm-wal-persistence---wasm-strip)).
 - **[`db.backup_enc`](../lib/db/backup_enc.aln)** (opt-in, `Pure (--caps none)`, native, mobile and `wasm32`)
   - `ADBE` v1 authenticated encrypted backups over `lib/crypto.aln` and `lib/crypto_safe.aln`: Suite 1 ChaCha20-Poly1305 and Suite 2 RFC 8452 AES-256-GCM-SIV, both keyed by HKDF-SHA256 ([section 8](db.md#opt-in-encrypted-backups-dbbackup_enc-adbe-v1)).
 - **[`db.dw_dist_htap`](../lib/db/dw_dist_htap.aln)** (opt-in, `Pure (--caps none)`)
   - Multi-shard HTAP collector: ordered CDC batches from many shards land in one AlienDW `DwDeltaTable` through `db.dw_htap_delta`, fenced by a per-shard LSN vector watermark ([section 8](db.md#opt-in-multi-shard-htap-collector-dbdw_dist_htap)).
-- **`lib/db/acr_alnr_srv.aln`** (`!actors !fs !fs-ro !io !try`)
+- **`lib/db/acr_mods/acr_alnr_srv.aln`** (`!actors !fs !fs-ro !io !try`)
   - Native typed binary `ALNR` v1 RPC server: persistent loopback TCP sessions, 13-byte `ALDB` frame header with a 1 MiB body cap, and an `alnr-srv-dispatch` adapter for `acr_mtls` TLS listeners.
   - One `DiskDb` owner actor drains its mailbox into WAL group commits (`fdatasync` per group, or OS append before ack plus periodic `fdatasync` in async mode) across 12 opcodes (`PING`, `GET`, `PUT`, `DEL`, `RANGE`, AQL `SUM >=`, `TRANSFER`, `BATCH`, `CHECKPOINT`, sync mode, `STATS`, and `PIPELINE`).
-- **`lib/db/acr_dist_alnr_node.aln`** (`!actors !io !fs !fs-ro !try`)
+- **`lib/db/acr_mods/acr_dist_alnr_node.aln`** (`!actors !io !fs !fs-ro !try`)
   - One durable `ALNR` v1 shard node process: a contiguous route-key interval in one `DiskDb` (KV rows, 2PC intents, documents, commit records, ownership, membership), quorum log shipping to followers (`REPL`), online `ADD_REPLICA` / `REMOVE_REPLICA`, CRC-checked `SNAP_CHUNK` rejoin, the zero-wait async fast path, and node-side search and AQL pushdown.
-- **`lib/db/acr_dist_alnr.aln`** (`!actors !io !exec !try`)
+- **`lib/db/acr_mods/acr_dist_alnr.aln`** (`!actors !io !exec !try`)
   - Multi-process cluster coordinator: launches, kills (`dist-alnr-kill9`), restarts and promotes shard processes; range or hash routing from `HEALTH` replies; 2PC transfers with `dist-alnr-recover`; scatter-gather vector, BM25 and RRF hybrid search; online `dist-alnr-split` / `dist-alnr-merge`; rolling `dist-alnr-add-replica` / `dist-alnr-remove-replica` membership.
-- **`lib/db/acr_dist_alnr_side.aln`** (`Pure`)
+- **`lib/db/acr_mods/acr_dist_alnr_side.aln`** (`Pure`)
   - Shard search sidecars shared by every node and the coordinator's oracle: BM25 postings, the L2 HNSW index and the deterministic `(value, pk)` top-k order.
-- **`lib/db/acr_dist_aql_push.aln`** (`Pure`)
+- **`lib/db/acr_mods/acr_dist_aql_push.aln`** (`Pure`)
   - Shard-side AQL pushdown: value and `AqlPred` wire codecs and the `SCAN_FILTER` / `AGG` / `TOPK` evaluators over a node's owned KV rows, with mergeable `DaqPart` partials.
-- **`lib/db/acr_dist_aql_alnr.aln`** (`!actors !io !fs-ro !try`; the mTLS helpers add `!fs !exec`)
+- **`lib/db/acr_mods/acr_dist_aql_alnr.aln`** (`!actors !io !fs-ro !try`; the mTLS helpers add `!fs !exec`)
   - Opt-in coordinator for distributed AQL scan, aggregate, top-k and RRF over live shard processes (plaintext TCP or keep-alive mTLS), single-node oracles, and the shard-side mTLS front end (`dist-aql-node-main`).
-- **[`db.acr_dist_aql_join`](../lib/db/acr_dist_aql_join.aln)** (opt-in, `!actors`, `--acr`)
+- **[`db.acr_dist_aql_join`](../lib/db/acr_mods/acr_dist_aql_join.aln)** (opt-in, `!actors`, `--acr`)
   - Distributed broadcast and co-partitioned joins and secondary-index equality / range lookups over live shard processes (`BJOIN` 69, `CJOIN` 70, `SIDX` 71), with single-node oracles.
-- **[`db.acr_dist_stream`](../lib/db/acr_dist_stream.aln)** (opt-in, `!actors !io !fs-ro !try`, `--acr`)
+- **[`db.acr_dist_stream`](../lib/db/acr_mods/acr_dist_stream.aln)** (opt-in, `!actors !io !fs-ro !try`, `--acr`)
   - Live multi-shard change streams: `CDC_SINCE` (72) log-tail polls and a `DistChangeStream` with a per-shard LSN watermark vector, exactly-once delivery and failover resume.
 - **`lib/db/pager_schema.aln`** (`!fs !fs-ro !try`)
   - Variable-schema larger-than-RAM tables (`i64` / `f64` / `str` / `bool` / `jsonb`, nullable) over `db.pager` with an append-only 4 KiB CRC32C record heap.
@@ -137,9 +137,9 @@ AlienDB splits its 64 modules into two strict profiles so nothing outside the co
   - Compact binary `JSONB` (`AJNB` v1, sorted binary-searchable keys, `->`/`->>`/`#>`/`#>>`/`@>`/`?`/`?|`/`?&`/`jsonb-set`) and `JsonbExprIdx` path-expression index.
 - **[`db.jsonb_gin`](../lib/db/jsonb_gin.aln)** (`--caps none --strict-types`)
   - Opt-in `JsonbGinIdx` and `jsonb-gin-*` containment index. Intersects sorted path/value postings and confirms with exact `jsonb-contains?`, so matches across distinct array elements never combine into false positives. `put` and `del` return new persistent snapshots copying only affected posting lists.
-- **`lib/db/acr_mtls.aln`** (`!actors !io !fs-ro !try`)
+- **`lib/db/acr_mods/acr_mtls.aln`** (`!actors !io !fs-ro !try`)
   - Authenticated loopback/inter-node TLS 1.3 framed RPC adapter over `lib/acr_tls.aln` with pinned server keys, 32-byte PSK transcript MAC, and exact 4 MiB frame cap.
-- **`lib/db/embed_reactive.aln`** (`--lib C-ABI`) over **`lib/db/embed_reactive_core.aln`** (export-free, importable from `--acr` and `--out-elf` programs)
+- **`lib/db/embed_mods/embed_reactive.aln`** (`--lib C-ABI`) over **`lib/db/embed_mods/embed_reactive_core.aln`** (export-free, importable from `--acr` and `--out-elf` programs)
   - Ultra-compact (`214 KiB` arm64 `.o`) zero-dependency reactive query/subscription C-ABI layer (`alndb_react_*`) with dirty-table tracking, exact 128-bit sums, and slot-reusing unsubscribe.
 - **`lib/db/vector_1m.aln`** (`Pure (--caps none)`)
   - 1M-scale compact quantized vector index (`CompactVecIndex`: `CompactSq8` 128 B/vec, residual `CompactSq2` 32 B/vec, residual `CompactBq1` 16 B/vec) over IVF coarse lists (up to 4,096), L2/Cosine/IP, tombstones, and CRC32C-sealed `AV1M` v1 fail-closed codec.
@@ -158,17 +158,17 @@ AlienDB splits its 64 modules into two strict profiles so nothing outside the co
   - Compact inline-row codec for `pager_schema` inline tables: a 2-bit null / bool bitmap, varint integers, half-integer `f64` varints and length-prefixed strings, with strict decoding. Rows up to 64 encoded bytes live in the primary B+Tree.
 - **`lib/db/pager_schema_jsonb.aln`** (opt-in, `!fs !fs-ro !try`)
   - AJNB validation for `pager_schema` `jsonb` columns (`pschema-jsonb`, `pschema-val-jsonb`, `pschema-put-jsonb`, `pschema-put-batch-jsonb`); the core table module stores raw `DbBytes` and never imports `db.jsonb`.
-- **`lib/db/acr_alnr_client.aln`** (opt-in, `!actors !io !fs-ro !try`, `--acr`)
+- **`lib/db/acr_mods/acr_alnr_client.aln`** (opt-in, `!actors !io !fs-ro !try`, `--acr`)
   - Keep-alive `ALNR` v1 client pool over plaintext TCP or mTLS (TLS 1.3, pinned Ed25519 server key, one PSK proof per connection), with automatic reconnect for requests that provably did not execute, plus a keep-alive server adapter for `acr_alnr_srv`.
 - **`lib/db/ai_memory.aln`** (opt-in, `Pure (--caps none)`)
   - Hybrid agent memory over `db.store`, `vector`, `fts`, `graph` and `branch`: `mem-put` / `mem-recall` with namespace, metadata and 2-hop graph scopes, recency decay, `mem-as-of` time travel and O(1) `mem-fork-episode` / `mem-diff-episode` / `mem-commit-episode`.
 - **`lib/db/dw_live_bridge.aln`** (opt-in, `Pure (--caps none)`)
   - Incremental AlienDB to AlienDW CDC: each signed 512-PK range owns one immutable columnar stripe, and a committed micro-batch (`live-apply-ops`, `live-apply-snap`, `live-apply-wal`) repacks only the touched ranges.
-- **`lib/db/embed_wasm_accounts.aln`** (core, `Pure (--caps none)`)
+- **`lib/db/embed_mods/embed_wasm_accounts.aln`** (core, `Pure (--caps none)`)
   - Shared accounts schema and bulk-load path used by the Wasm embeddings.
-- **`lib/db/embed_wasm_host_rows.aln`** (opt-in, `--caps ffi --lib`)
+- **`lib/db/embed_mods/embed_wasm_host_rows.aln`** (opt-in, `--caps ffi --lib`)
   - Optional `wasm32` host staging ABI (`alndb_stage_row`, `alndb_put_staged_batch`): rows are staged in caller-owned linear memory with null, alignment and 4 GiB bounds checks, then committed in one batch. No host imports and no persistent database roots.
-- **[`db.embed_wasm_wal`](../lib/db/embed_wasm_wal.aln)** (opt-in, `Pure (--caps none)`, native or `wasm32 --lib`)
+- **[`db.embed_wasm_wal`](../lib/db/embed_mods/embed_wasm_wal.aln)** (opt-in, `Pure (--caps none)`, native or `wasm32 --lib`)
   - Portable `ADBW` v2 / v3 WAL codec for Wasm and other hosts that own their own storage: `wasm-wal-init`, `wasm-wal-append-put` / `-del` / `-batch` (one frame per commit, consecutive LSNs), `wasm-wal-checkpoint` (v3 packed binary table snapshots), `wasm-wal-replay` (v2 and v3 bases, bulk-load replay) and `wasm-wal-encode-header-version`.
   - Contains zero I/O, host imports, or retained roots; the host persists bytes and acknowledges only after a durable write.
 - **[`db.dw_htap_delta`](../lib/db/dw_htap_delta.aln)** (opt-in, `Pure (--caps none)`)

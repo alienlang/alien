@@ -482,8 +482,8 @@
 
 ;; AArch64 X1: embed_c and embed_reactive build as --lib objects for aarch64-linux and aarch64-apple-darwin.
 (def- test-aarch64-libs ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
-  (aarch64-loop dir (list (cons "aarch64-linux" "lib/db/embed_c.aln") (cons "aarch64-linux" "lib/db/embed_reactive.aln")
-                          (cons "aarch64-apple-darwin" "lib/db/embed_c.aln") (cons "aarch64-apple-darwin" "lib/db/embed_reactive.aln"))
+  (aarch64-loop dir (list (cons "aarch64-linux" "lib/db/embed_mods/embed_c.aln") (cons "aarch64-linux" "lib/db/embed_mods/embed_reactive.aln")
+                          (cons "aarch64-apple-darwin" "lib/db/embed_mods/embed_c.aln") (cons "aarch64-apple-darwin" "lib/db/embed_mods/embed_reactive.aln"))
     0))
 
 ;; Build each (target . source) pair as a --lib object, asserting a clean non-empty object file.

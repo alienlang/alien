@@ -400,8 +400,8 @@ Target modules: [`lib/db/wal.aln`](../../../lib/db/wal.aln),
 [`lib/db/store.aln`](../../../lib/db/store.aln),
 [`lib/db/pager.aln`](../../../lib/db/pager.aln),
 [`lib/db/pager_mmap.aln`](../../../lib/db/pager_mmap.aln),
-[`lib/db/acr_alnr_srv.aln`](../../../lib/db/acr_alnr_srv.aln),
-[`lib/db/acr_dist_alnr.aln`](../../../lib/db/acr_dist_alnr.aln),
+[`lib/db/acr_mods/acr_alnr_srv.aln`](../../../lib/db/acr_mods/acr_alnr_srv.aln),
+[`lib/db/acr_mods/acr_dist_alnr.aln`](../../../lib/db/acr_mods/acr_dist_alnr.aln),
 [`lib/db/vector_acr.aln`](../../../lib/db/vector_acr.aln).
 
 - **Actual Concurrency Boundaries (Single-Owner vs Multi-Actor Layers):**

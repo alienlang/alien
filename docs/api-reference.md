@@ -3519,17 +3519,17 @@ Server-driven reactive views over `defview` `SafeHtml` and the live-ns `mvc.stre
   `boot-cell-start`, `boot-cell-get`, `boot-cell-ready!`, `boot-cell-stop` (`BootMsg`, `BootReply`);
   the generated-action bodies `live-mount`, `live-event`, `live-render`, `live-grant`, `live-guard-halt`,
   `live-fence`.
-### `mvc.auth_*` Turnkey Auth Flows ([`lib/mvc/auth_flows.aln`](../lib/mvc/auth_flows.aln))
+### `mvc.auth_*` Turnkey Auth Flows ([`lib/mvc/auth_mods/auth_flows.aln`](../lib/mvc/auth_mods/auth_flows.aln))
 
 Opt-in WebAuthn passkeys, TOTP MFA with recovery codes, and OIDC PKCE login for AlienMVC apps ([AlienWeb auth design](designs/web/alien-web-wave8-design.md), §5; usage in [AlienMVC Guide](mvc.md#126-turnkey-saas-auth-flows-mvcauth_)).
 
 - The four pure cores compile under `--caps none --strict-types` and `--target wasm32`; `mvc.auth_session` and `mvc.auth_flows` require `--acr`.
 - Every cryptographic call goes through the public APIs of the design's §5.8 co-sign table.
 
-- **[`mvc.auth_cbor`](../lib/mvc/auth_cbor.aln): `cbor-sub-decode`, `cbor-sub-decode-prefix`, `CborV`:**
+- **[`mvc.auth_cbor`](../lib/mvc/auth_mods/auth_cbor.aln): `cbor-sub-decode`, `cbor-sub-decode-prefix`, `CborV`:**
   - **Cap:** `pure`
   - **Description:** Closed CTAP2 CBOR subset reader (exact or prefix consumption, `<= 64 KiB`, typed accessors `cbor-sub-get-int`, `cbor-sub-get-text`, `cbor-sub-int-keys-p`).
-- **[`mvc.auth_core`](../lib/mvc/auth_core.aln): `auth-keys-derive`, `auth-live-key-derive`, `auth-env-seal` / `-open`, `auth-totp-seal` / `-open`, `auth-oidc-seal` / `-open`:**
+- **[`mvc.auth_core`](../lib/mvc/auth_mods/auth_core.aln): `auth-keys-derive`, `auth-live-key-derive`, `auth-env-seal` / `-open`, `auth-totp-seal` / `-open`, `auth-oidc-seal` / `-open`:**
   - **Cap:** `pure`
   - **Description:** Key schedule (six 32-byte HKDF subkeys, `[current, prev]` window) and the versioned `AW8E` AES-256-GCM-SIV envelope.
 - **`auth-chal-pk`, `auth-chal-owner`, `auth-chal-bind`, `auth-chal-bind-ok-p`, `auth-id-hash`, `auth-cred-hash`:**
@@ -3541,19 +3541,19 @@ Opt-in WebAuthn passkeys, TOTP MFA with recovery codes, and OIDC PKCE login for 
 - **`auth-transition`, `auth-a1`, `auth-second-p`, `auth-pair-ok-p`, `Factor`, `AuthPolicy`:**
   - **Cap:** `pure`
   - **Description:** The single executable assurance table of §5.7.
-- **[`mvc.auth_mfa_core`](../lib/mvc/auth_mfa_core.aln): `totp-enroll-uri`, `totp-match-step`, `lockout-charge`, `lockout-refund`, `rc-normalize`, `rc-digest`, `rc-match`:**
+- **[`mvc.auth_mfa_core`](../lib/mvc/auth_mods/auth_mfa_core.aln): `totp-enroll-uri`, `totp-match-step`, `lockout-charge`, `lockout-refund`, `rc-normalize`, `rc-digest`, `rc-match`:**
   - **Cap:** `pure`
   - **Description:** TOTP (SHA-256, per-step replay rule), rolling-origin GCRA lockout and recovery codes.
 - **`plan-rotation`, `plan-revocation`, `plan-consume`, `plan-insert-chal`, `plan-finish`:**
   - **Cap:** `pure`
   - **Description:** Batch planner with exact counter shards (bands 1..16, 17..32, 33..48).
-- **[`mvc.auth_oidc`](../lib/mvc/auth_oidc.aln): `OidcProvider`, `oidc-provider-error`, `oidc-start-url`, `oidc-callback-check`, `oidc-token-request`, `oidc-verify-claims`, `oidc-email-claims`, `oidc-link-decision`:**
+- **[`mvc.auth_oidc`](../lib/mvc/auth_mods/auth_oidc.aln): `OidcProvider`, `oidc-provider-error`, `oidc-start-url`, `oidc-callback-check`, `oidc-token-request`, `oidc-verify-claims`, `oidc-email-claims`, `oidc-link-decision`:**
   - **Cap:** `pure`
   - **Description:** OIDC provider validation, PKCE flow, token request, ID token verification and linking decisions.
-- **[`mvc.auth_session`](../lib/mvc/auth_session.aln): `st-begin`, `st-consume`, `st-consume-obs`, `st-rotate`, `st-revoke-sid`, `st-sens-pins`, `st-sens-pins-of`, `st-sens-status`, `LkRetry`, `AuthRevokeMsg`, `AuthAppMsg`:**
+- **[`mvc.auth_session`](../lib/mvc/auth_mods/auth_session.aln): `st-begin`, `st-consume`, `st-consume-obs`, `st-rotate`, `st-revoke-sid`, `st-sens-pins`, `st-sens-pins-of`, `st-sens-status`, `LkRetry`, `AuthRevokeMsg`, `AuthAppMsg`:**
   - **Cap:** `!io !actors`
   - **Description:** Repository-backed challenges (pinned consume of a read incarnation), rotation and revocation batches with the lockout no-refund retry, the maintenance actor and the JWKS cache; hook actor protocols.
-- **[`mvc.auth_flows`](../lib/mvc/auth_flows.aln): `defauth-tables`, `defauth`:**
+- **[`mvc.auth_flows`](../lib/mvc/auth_mods/auth_flows.aln): `defauth-tables`, `defauth`:**
   - **Cap:** macros
   - **Description:** The seven auth tables (`Name-table-metas`, `Name-migration`) and the generated controller over the single dependency struct.
 - **`AuthCfg`, `auth-cfg-default`, `auth-cfg-with-policy`, `auth-cfg-with-oidc`, `auth-cfg-with-caps`, `auth-cfg-with-hooks`, `auth-cfg-add-revoke-hook`, `auth-live-key`, `auth-keys`, `auth-rt`:**

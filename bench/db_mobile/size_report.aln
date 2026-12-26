@@ -355,7 +355,7 @@
     (if (not (cli/ok-p parsed))
       (progn (print-err (cdr parsed)) 2)
       (let* ((opts (cdr parsed))
-             (root (script-root "lib/db_mobile/profile_core.aln"))
+             (root (script-root "lib/db_mobile/profile_mods/profile_core.aln"))
              (opt (get opts "opt")))
         (cond
           ((get opts "help")

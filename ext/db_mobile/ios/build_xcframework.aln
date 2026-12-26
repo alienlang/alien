@@ -128,7 +128,7 @@
          (sleaf-aln (sh/path-join root "lib/db_mobile/adm_store_leaf_s.aln"))
          (pleaf-aln (sh/path-join core-dir "adm_store_posix_leaf_s.aln"))
          (cs-aln (sh/path-join core-dir "adm_core_s.aln"))
-         (seal-aln (sh/path-join root "lib/db_mobile/profile_seal_native.aln"))
+         (seal-aln (sh/path-join root "lib/db_mobile/profile_mods/profile_seal_native.aln"))
          (sdir (sh/path-join wd slice-name))
          (_mk (sh/mkdir-p sdir))
          (eng-obj (sh/path-join sdir "adm_engine.o"))

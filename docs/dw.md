@@ -171,16 +171,16 @@ The checked-in modules under [`lib/dw/`](../lib/dw/) split cleanly between a pur
   - [`lib/dw/verify_dw.aln`](../lib/dw/verify_dw.aln): Executable contract-verified invariants (`--verify-native`) mirroring the Lean 4 proofs.
 - **AlienQL (`AQL`), Execution Engines & SQL Rendering**:
   - [`lib/dw/aql.aln`](../lib/dw/aql.aln) *(Pure `--caps none`)*: Composable typed AlienQL (`AQL`) plan builders (`aql-*`), homoiconic S-expression parser & schema binder (`dw-aql-parse-plan`, `dw-aql-query`), and ASCII table formatter.
-  - [`lib/dw/aql_exec_vec.aln`](../lib/dw/aql_exec_vec.aln) *(Pure `--caps none`)*: Vectorized physical `DwPlan` executor (`dw-vec-eval-plan`), flat columnar `DwVecHashTable`, early-stop `PlanLimit`, and bounded `PlanTopN`.
-  - [`lib/dw/aql_exec_agg.aln`](../lib/dw/aql_exec_agg.aln) *(Pure `--caps none`)*: O(stripes) metadata global agg, fused `F64ExprKind`, column-at-a-time SoA affine-FBIP grouped agg (`Direct1`/`Direct2`/`HashI64`/`HashStr`), aggregate CSE, `COUNT(DISTINCT)` bitset/hash-set, and unboxed Top-N.
-  - [`lib/dw/aql_exec_fast.aln`](../lib/dw/aql_exec_fast.aln) *(Pure `--caps none`)*: Zero-materialization `FastStarHT` fused star-join+agg, `ChunkStrDict` DirectArray group-by, band-local parallel Top-K, and 1-pass fused `f64` range+expression scans.
-  - [`lib/dw/aql_exec_semi.aln`](../lib/dw/aql_exec_semi.aln) *(Pure `--caps none`)*: Streaming filtering-join bitsets, fused multi-way unique-key join chains (`DwMpBuild`), fused probe aggregation, and sorted `COUNT(DISTINCT)` fast paths.
-  - [`lib/dw/aql_exec_util.aln`](../lib/dw/aql_exec_util.aln) *(Pure `--caps none`)*: Shared AQL executor helpers (sound disjunctive/conjunctive side-predicate extraction & pushdown, totality guards, and flat slot hashing).
-  - [`lib/dw/aql_exec_ext.aln`](../lib/dw/aql_exec_ext.aln) *(Pure `--caps none`)*: Zero-flatten dense bitset SEMI/ANTI joins, columnar `ExprLit`/`ExprBin` projection, vectorized `CASE WHEN` conditional agg, stripe-disjoint Direct1+HAVING, fused LEFT JOIN+COUNT, partitioned multi-key `COUNT(DISTINCT)`, and zero-boxing `PlanTopN`.
+  - [`lib/dw/aql_exec_mods/aql_exec_vec.aln`](../lib/dw/aql_exec_mods/aql_exec_vec.aln) *(Pure `--caps none`)*: Vectorized physical `DwPlan` executor (`dw-vec-eval-plan`), flat columnar `DwVecHashTable`, early-stop `PlanLimit`, and bounded `PlanTopN`.
+  - [`lib/dw/aql_exec_mods/aql_exec_agg.aln`](../lib/dw/aql_exec_mods/aql_exec_agg.aln) *(Pure `--caps none`)*: O(stripes) metadata global agg, fused `F64ExprKind`, column-at-a-time SoA affine-FBIP grouped agg (`Direct1`/`Direct2`/`HashI64`/`HashStr`), aggregate CSE, `COUNT(DISTINCT)` bitset/hash-set, and unboxed Top-N.
+  - [`lib/dw/aql_exec_mods/aql_exec_fast.aln`](../lib/dw/aql_exec_mods/aql_exec_fast.aln) *(Pure `--caps none`)*: Zero-materialization `FastStarHT` fused star-join+agg, `ChunkStrDict` DirectArray group-by, band-local parallel Top-K, and 1-pass fused `f64` range+expression scans.
+  - [`lib/dw/aql_exec_mods/aql_exec_semi.aln`](../lib/dw/aql_exec_mods/aql_exec_semi.aln) *(Pure `--caps none`)*: Streaming filtering-join bitsets, fused multi-way unique-key join chains (`DwMpBuild`), fused probe aggregation, and sorted `COUNT(DISTINCT)` fast paths.
+  - [`lib/dw/aql_exec_mods/aql_exec_util.aln`](../lib/dw/aql_exec_mods/aql_exec_util.aln) *(Pure `--caps none`)*: Shared AQL executor helpers (sound disjunctive/conjunctive side-predicate extraction & pushdown, totality guards, and flat slot hashing).
+  - [`lib/dw/aql_exec_mods/aql_exec_ext.aln`](../lib/dw/aql_exec_mods/aql_exec_ext.aln) *(Pure `--caps none`)*: Zero-flatten dense bitset SEMI/ANTI joins, columnar `ExprLit`/`ExprBin` projection, vectorized `CASE WHEN` conditional agg, stripe-disjoint Direct1+HAVING, fused LEFT JOIN+COUNT, partitioned multi-key `COUNT(DISTINCT)`, and zero-boxing `PlanTopN`.
   - [`lib/dw/parquet_footer_fast.aln`](../lib/dw/parquet_footer_fast.aln) *(Pure `--caps none`)*: Zero-DOM streaming Thrift Compact Parquet footer & V1 PLAIN page decoder with bounded decompression caps and 61-bit `INT64` range checks.
   - [`lib/dw/htap_delta.aln`](../lib/dw/htap_delta.aln) *(Pure `--caps none`)*: Incremental HTAP delta-stripe ingestion with strict monotonic LSN watermark fencing, O(1) snapshots, and automatic compaction (companion to [`db.dw_live_bridge`](../lib/db/dw_live_bridge.aln)).
   - [`lib/dw/embed_lite_wasm.aln`](../lib/dw/embed_lite_wasm.aln) *(Pure `--caps none`)*: Import-free, stripped **`42.1 KiB` raw (`43,116 B`) / `16.2 KiB` deterministic gzip (`16,633 B`)** `AlienDW-Lite` wasm32 (**>800x smaller** than ~35 MiB DuckDB-Wasm; `<88 KiB` raw / `<40 KiB` gzip ratchet in [`tests/dw/dw_w9d_lite_wasm_test.aln`](../tests/dw/dw_w9d_lite_wasm_test.aln)) & **`103.8 KiB` (`106,248 B`, `38.9 KiB` gz)** AArch64 `--lib` C-ABI edge OLAP library.
-  - [`lib/dw/aql_exec_par.aln`](../lib/dw/aql_exec_par.aln) *(`!actors`)*: Multi-core `pmap` morsel physical `DwPlan` executor (`dw-par-eval-plan`, `dw-aql-exec-par`) with deterministic ascending reductions.
+  - [`lib/dw/aql_exec_mods/aql_exec_par.aln`](../lib/dw/aql_exec_mods/aql_exec_par.aln) *(`!actors`)*: Multi-core `pmap` morsel physical `DwPlan` executor (`dw-par-eval-plan`, `dw-aql-exec-par`) with deterministic ascending reductions.
   - [`lib/dw/exec_par.aln`](../lib/dw/exec_par.aln) *(`!actors`)*: Multicore `pmap` morsel execution. Q1 folds chunks in ascending order. With `strict-float-det`, Q2-Q4 fold a fixed, thread-independent lane tree, so every thread count returns the same bits.
   - [`lib/dw/aql_session.aln`](../lib/dw/aql_session.aln) *(`!io !fs !fs-ro !actors !try`)*: Stateful AlienQL session (`create-table`, `insert`, `load/save-parquet|csv|arrow|iceberg`, parallel `query`, `render-sql`, `explain`, `tables`, `set-threads`) backing `tools/dw/alien_dw.aln`.
   - [`lib/dw/sql_render.aln`](../lib/dw/sql_render.aln) *(Pure `--caps none`)*: **SQL strictly for rendering**: SQLi-immune identifier quoting (`sql-quote-ident`), `DwSchema` DDL (`dw-render-ddl`), and parameterized PostgreSQL / DuckDB / SQLite SQL export (`dw-render-query`, `dw-render-explain`).
@@ -210,12 +210,12 @@ The checked-in modules under [`lib/dw/`](../lib/dw/) split cleanly between a pur
   - [`lib/dw/lakehouse.aln`](../lib/dw/lakehouse.aln) *(`!actors !net !io`)*: Single-CAS 3-node `acr_raft` catalog (`dw/catalog/index`), content-addressed S3 manifests/stripes, pure AWS SigV4 client, and mock S3 actor.
   - [`lib/dw/dist_exec.aln`](../lib/dw/dist_exec.aln) *(`!actors !io`)*: Persistent shard-owning ACR distributed OLAP cluster with adaptive AVX2/scatter-add shuffle and signed `acr_chaos` DST.
   - [`lib/dw/dist_net.aln`](../lib/dw/dist_net.aln) *(`!io !fs !net !actors`)*: Loopback TCP `ALNX1` RPC & Arrow Flight streaming exchange, atomic Iceberg v2 directory I/O, and idempotent S3 GC executor.
-  - [`lib/dw/gpu_kernels.aln`](../lib/dw/gpu_kernels.aln) *(Pure `--caps none`)*:
+  - [`lib/dw/gpu_mods/gpu_kernels.aln`](../lib/dw/gpu_mods/gpu_kernels.aln) *(Pure `--caps none`)*:
     - 22 statically-verified (`ml.gpu_verify/verify-kernel`) `:checked t` Alien-S-GPU PTX OLAP & ML kernels (`sm_80`/`sm_90`).
     - Core OLAP kernels: Q6, Q1, 100K-group f32 atomics, semi-join, open-addressing hash-join, 64-way striped radix histogram, bounded-range Top-K compaction, and SF10/shard synthesizers.
     - Advanced analytics kernels: HLL `p=10` distinct sketch, f64 Top-K compaction, Hillis-Steele Window prefix-sum, branchless `ChunkStrDict` LUT hist, bit-packed i32 decode, late-materialization f64 gather, 3-table Star-Join, conditional CASE-Ratio, and SEMI/ANTI bitset compaction.
     - ML kernels: `dw_gpu_feature_pack_f32`, `dw_gpu_linear_sgd_grad_f32`, register-resident 2-layer ReLU MLP `dw_gpu_mlp_fwd_bwd_f32`, and zero-copy VRAM z-score feature-store normalizer `dw_gpu_vram_feature_norm_f32`.
-  - [`lib/dw/gpu_kernels_jagged.aln`](../lib/dw/gpu_kernels_jagged.aln) *(Pure `--caps none`)*:
+  - [`lib/dw/gpu_mods/gpu_kernels_jagged.aln`](../lib/dw/gpu_mods/gpu_kernels_jagged.aln) *(Pure `--caps none`)*:
     - Four additional statically verified `:checked t` columnar and jagged CSR kernel families (k23..k26), with five entry points on both `sm_80` and `sm_90`.
     - `dw_gpu_rle_delta_decode_i32`: run-length / per-run delta `i32` stream decode into a contiguous column (binary-searched runs, clamped to `n_runs`, `n_out` and every slice length).
     - `dw_gpu_dense_preproc_f32` and `dw_gpu_dense_preproc_bf16`: fused `[B, D]` non-finite imputation, `[lo, hi]` clamp, optional `log1p(max(0, x))`, and per-column z-score. Select the BF16 entry to write one round-to-nearest-even 16-bit value per cell without an f32 intermediate (use `bf16`, `RtDtype` **8**; code `7` is IEEE f16).
@@ -224,16 +224,16 @@ The checked-in modules under [`lib/dw/`](../lib/dw/) split cleanly between a pur
     - `dw_gpu_jagged_trunc_pad_i64`: packs CSR rows into a fixed `[B, max_len]` dense slab (keep-first or keep-last truncation, `pad_val` padding, clamped `out_lengths`).
     - Loading & launch ABI: `dw-gpu-jagged-kernel-catalog arch` returns verified `(name . ptx)` pairs for `alien_ml_dlpack_load_ptx`.
       - Launch with grid `(gx, 1, 1)`, block `256x1x1`, zero shared memory, and checked mode enabled for the trailing fault pointer (nonzero Y/Z blocks do no work; checked launches are not CUDA Graph capturable; PTX 7.8 buffers pass adjacent pointer and signed i64 element-count parameters).
-  - [`lib/dw/gpu_plan.aln`](../lib/dw/gpu_plan.aln) *(`!io !fs !fs-ro !net !exec !try`)*:
+  - [`lib/dw/gpu_mods/gpu_plan.aln`](../lib/dw/gpu_mods/gpu_plan.aln) *(`!io !fs !fs-ro !net !exec !try`)*:
     - GPU AlienQL `DwPlan` router and live launchers for kernels 12..22, including 600M-row SF100 Star-Join and CASE-Ratio execution.
     - Drives 8x A100 multi-pass 10B-row out-of-VRAM streaming and zero-copy 8-GPU DDP ReLU MLP training (`dw-mgpu-ddp-mlp-train`).
-  - [`lib/dw/gpu_exec.aln`](../lib/dw/gpu_exec.aln) *(`!io !fs !net !exec !try`)*: Single-GPU CUDA OLAP execution engine with opaque typed `DwGpuCol` pre-launch bounds checks, host open-addressing hash-table builder, and async launch/collect pairs.
-  - [`lib/dw/gpu_multi.aln`](../lib/dw/gpu_multi.aln) *(`!io !fs !net !exec !try`)*: 1..8 GPU multi-GPU sharded cluster coordinator with fail-closed rollback, sync-before-free teardown, deterministic ascending reductions, and exact 4-pass Radix Histogram + Real-Index Top-K over 1B+ rows.
-  - [`lib/dw/gpu_ml_bridge.aln`](../lib/dw/gpu_ml_bridge.aln) *(`!io !fs !net !exec !try`)*: Zero-copy GPU VRAM OLAP→Alien-ML feature packing and CUDA SGD training bridge (eliminating Host PCIe D2H+H2D bounce; **11.7× faster** on NVIDIA A100).
+  - [`lib/dw/gpu_mods/gpu_exec.aln`](../lib/dw/gpu_mods/gpu_exec.aln) *(`!io !fs !net !exec !try`)*: Single-GPU CUDA OLAP execution engine with opaque typed `DwGpuCol` pre-launch bounds checks, host open-addressing hash-table builder, and async launch/collect pairs.
+  - [`lib/dw/gpu_mods/gpu_multi.aln`](../lib/dw/gpu_mods/gpu_multi.aln) *(`!io !fs !net !exec !try`)*: 1..8 GPU multi-GPU sharded cluster coordinator with fail-closed rollback, sync-before-free teardown, deterministic ascending reductions, and exact 4-pass Radix Histogram + Real-Index Top-K over 1B+ rows.
+  - [`lib/dw/gpu_mods/gpu_ml_bridge.aln`](../lib/dw/gpu_mods/gpu_ml_bridge.aln) *(`!io !fs !net !exec !try`)*: Zero-copy GPU VRAM OLAP→Alien-ML feature packing and CUDA SGD training bridge (eliminating Host PCIe D2H+H2D bounce; **11.7× faster** on NVIDIA A100).
 
 ### GPU Batch Slabs and Jagged CSR
 
-[`dw.gpu_dlpack_slab`](../lib/dw/gpu_dlpack_slab.aln) is a pure, `--caps none` layout API. Call
+[`dw.gpu_dlpack_slab`](../lib/dw/gpu_mods/gpu_dlpack_slab.aln) is a pure, `--caps none` layout API. Call
 `dw-gpu-slab-plan` with `B`, `D`, the dense dtype, a list of CSR group specs, and a byte budget. The dense
 matrix is row-major and uses f32 (`0`), f64 (`1`), f16 (`7`), or bf16 (`8`). These are Alien-ML's
 [`RtDtype`](../ext/ml/rt_common.h) codes, not DLPack `DLDataType.code` values. For each
@@ -323,7 +323,7 @@ not read ALNNMB1 or Parquet files directly.
 
 ## Using AlienDW with Universal AlienMVC & Verified Privacy (Level 3)
 
-Applications built on Universal AlienMVC can attach live, zero-ETL AlienDW analytics directly onto their AlienDB store via [`lib/mvc/warehouse.aln`](../lib/mvc/warehouse.aln) and [`lib/mvc/dw_proj.aln`](../lib/mvc/dw_proj.aln):
+Applications built on Universal AlienMVC can attach live, zero-ETL AlienDW analytics directly onto their AlienDB store via [`lib/mvc/adapters_mods/warehouse.aln`](../lib/mvc/adapters_mods/warehouse.aln) and [`lib/mvc/adapters_mods/dw_proj.aln`](../lib/mvc/adapters_mods/dw_proj.aln):
 
 - **Physical PII stripping before storage**: `mvc-dw-derive-schema` and `mvc-dw-project-snap` build a privacy-projected shadow `DbSnap` that physically omits `VIS-OWNER` and non-`PURP-ANALYTICS` fields before calling `dw.db_cdc_actor/dw-htap-durable-start`, and verify `.mvc_dw_projection.sha256` on startup.
 - **Pre-filtered owner-scoped AQL**: `mvc-dw-query-owner-aql` materializes an owner-exclusive `DwTable` via `mvc-dw-filter-table-rows` before AQL binding and structurally rejects joins; admin rollups (`mvc-dw-query-admin-aql`) enforce trusted role checks and the live erasure/consent deny fence.

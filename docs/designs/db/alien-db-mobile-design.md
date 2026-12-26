@@ -10,7 +10,7 @@
 
 - **Status**: Approved (v33, maintainer decision per [`docs/design-review.md`](../../design-review.md), with post-v33 `ADML` trailing-CRC and `none`-mode amendments). Gate G-ADAPTER is closed in [`alien-db-mobile-storage-design.md`](alien-db-mobile-storage-design.md).
 - **Scope**: `lib/db_mobile/`, `ext/db_mobile/`, `tests/db_mobile/`, `bench/db_mobile/`, `bench/verify/db_mobile/`.
-- **Reuses (read-only)**: [`lib/db/`](../../../lib/db/) (`db.types`, `db.store`, `db.aql` operators, `db.vector` ), [`lib/db/embed_wasm_wal.aln`](../../../lib/db/embed_wasm_wal.aln) frame rules, [`lib/db/backup_enc.aln`](../../../lib/db/backup_enc.aln) (`ADBE`). Oracles only: `db.fts`, [`lib/store/crdt.aln`](../../../lib/store/crdt.aln) , [`lib/store/crdt_rga.aln`](../../../lib/store/crdt_rga.aln) ,
+- **Reuses (read-only)**: [`lib/db/`](../../../lib/db/) (`db.types`, `db.store`, `db.aql` operators, `db.vector` ), [`lib/db/embed_mods/embed_wasm_wal.aln`](../../../lib/db/embed_mods/embed_wasm_wal.aln) frame rules, [`lib/db/backup_enc.aln`](../../../lib/db/backup_enc.aln) (`ADBE`). Oracles only: `db.fts`, [`lib/store/crdt.aln`](../../../lib/store/crdt.aln) , [`lib/store/crdt_rga.aln`](../../../lib/store/crdt_rga.aln) ,
   [`lib/touch/offline_sync.aln`](../../../lib/touch/offline_sync.aln) .
 - **Owner gates (Section 15)**: Runtime handles (`R1`) and external byte views (`R2`); Cryptography (`Section 10`); AlienDB HNSW snapshot codec and AQL row-source interface. Untouched without owners: `lib/db/`, `lib/touch/`, `lib/store/crdt*`, `src/`, `lib/crypto*`.
 

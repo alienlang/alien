@@ -10,11 +10,11 @@
 (import sh :as sh)
 (import str :as s)
 
-;; Locate Alien checkout root containing lib/db_mobile/profile_seal_native.aln.
+;; Locate Alien checkout root containing lib/db_mobile/profile_mods/profile_seal_native.aln.
 (def- find-root ((dir (? str))) -> (? str) !fs-ro
   (cond
     ((or (null dir) (equal dir "")) nil)
-    ((sh/file-p (sh/path-join dir "lib/db_mobile/profile_seal_native.aln")) dir)
+    ((sh/file-p (sh/path-join dir "lib/db_mobile/profile_mods/profile_seal_native.aln")) dir)
     (t (let ((p (sh/dirname dir)))
          (if (or (equal p dir) (equal p "")) nil (find-root p))))))
 
@@ -69,12 +69,12 @@
          (exe (sh/path-join wd "c_core_seal_e2e"))
          (rc1 (sh/exec-cmd (list alien-bin "--target" "x86-64-linux" "--strict-types" "--strict-c-abi" "-O1"
                                  "--lib" "--lib-dir" lib-dir
-                                 "--file" (sh/path-join root "lib/db_mobile/profile_full_native.aln")
+                                 "--file" (sh/path-join root "lib/db_mobile/profile_mods/profile_full_native.aln")
                                  "--out-obj" core-obj) ""))
          (rc2 (if (fx= (at rc1 0) 0)
                 (sh/exec-cmd (list alien-bin "--target" "x86-64-linux" "--strict-types" "--strict-c-abi" "-O1"
                                    "--lib" "--lib-prefix" "adm_seal_" "--lib-dir" lib-dir
-                                   "--file" (sh/path-join root "lib/db_mobile/profile_seal_native.aln")
+                                   "--file" (sh/path-join root "lib/db_mobile/profile_mods/profile_seal_native.aln")
                                    "--out-obj" seal-obj) "")
                 rc1))
          (rc3 (if (fx= (at rc2 0) 0)
@@ -272,7 +272,7 @@
              (wrc (sh/exec-cmd (list alien-bin "--target" "wasm32" "--strict-types" "--strict-c-abi" "-O1"
                                      "--lib" "--wasm-strip" "--wasm-no-eh" "--wasm-compact" "--wasm-min-pages" "16"
                                      "--lib-dir" lib-dir
-                                     "--file" (sh/path-join root "lib/db_mobile/profile_seal.aln")
+                                     "--file" (sh/path-join root "lib/db_mobile/profile_mods/profile_seal.aln")
                                      "--out-obj" seal-wasm) ""))
              (wcrc (if (fx= (at wrc 0) 0)
                      (sh/exec-cmd (list alien-bin "--target" "wasm32" "--strict-types" "--strict-c-abi" "-Os"

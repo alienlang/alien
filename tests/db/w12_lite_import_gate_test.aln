@@ -3,8 +3,8 @@
 ;;;    FAILS CLOSED via a strict allowlist if any core/lite module transitively imports any non-core
 ;;;    or external module (e.g. dw.*, acr_raft, db.{vector*,fts*,jsonb*,graph*,aql_multi,...}).
 ;;; 2. Runs in-memory unit regressions verifying 2-hop transitive and external-module leak rejection.
-;;; 3. Compiles and tests lib/db/embed_lite_wasm.aln end-to-end on Node.js and Bun (when present).
-;;; 4. Compiles and tests lib/db/embed_lite_c.aln on x86-64 (C11 harness) and aarch64-linux
+;;; 3. Compiles and tests lib/db/embed_mods/embed_lite_wasm.aln end-to-end on Node.js and Bun (when present).
+;;; 4. Compiles and tests lib/db/embed_mods/embed_lite_c.aln on x86-64 (C11 harness) and aarch64-linux
 ;;;    (ELF64 header check + QEMU execution when aarch64-linux-gnu-gcc and qemu-aarch64 are present).
 ;;; Run with: ALIEN_MACRO_CACHE=... build/alien --strict-types -O2 --lib-dir lib \
 ;;;             --file tests/db/w12_lite_import_gate_test.aln --run main
@@ -382,14 +382,14 @@
         ((ws-byte-p b) (parse-dec-loop s (fx+ i 1) n acc))
         (t acc)))))
 
-;; Compile the release lib/db/embed_lite_wasm.aln (native --wasm-strip --wasm-compact --wasm-no-eh --wasm-min-pages 16)
+;; Compile the release lib/db/embed_mods/embed_lite_wasm.aln (native --wasm-strip --wasm-compact --wasm-no-eh --wasm-min-pages 16)
 ;; and verify it on Node.js and Bun, returning 0 on success.
 (def- test-embed-lite-wasm ((tmp str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((wasm-path (cat tmp "/embed_lite_wasm.wasm"))
          (js-path (cat tmp "/verify_lite_wasm.js"))
          (b (sys-exec (list "build/alien" "--target" "wasm32" "--caps" "none" "--strict-types" "-O2"
                             "--lib" "--lib-dir" "lib" "--wasm-strip" "--wasm-compact" "--wasm-no-eh"
-                            "--wasm-min-pages" "16" "--file" "lib/db/embed_lite_wasm.aln" "--out-obj" wasm-path) "")))
+                            "--wasm-min-pages" "16" "--file" "lib/db/embed_mods/embed_lite_wasm.aln" "--out-obj" wasm-path) "")))
     (if (not (fx= (at b 0) 0))
       (progn (print (cat "  [FAIL] compile embed_lite_wasm.aln: " (at b 2))) 1)
       (let* ((_ (write-file js-path (wasm-lite-verify-js)))
@@ -428,7 +428,7 @@
          (fx= (byte bs 16) 1)
          (fx= (byte bs 18) 183))))
 
-;; Compile and verify lib/db/embed_lite_c.aln on x86-64 (C11 harness) and aarch64-linux, returning fail count.
+;; Compile and verify lib/db/embed_mods/embed_lite_c.aln on x86-64 (C11 harness) and aarch64-linux, returning fail count.
 (def- test-embed-lite-c ((tmp str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((obj-x64 (cat tmp "/embed_lite_c_x64.o"))
          (obj-arm (cat tmp "/embed_lite_c_arm64.o"))
@@ -436,9 +436,9 @@
          (bin-x64 (cat tmp "/harness_lite_c_x64"))
          (bin-arm (cat tmp "/harness_lite_c_arm64"))
          (bx (sys-exec (list "build/alien" "--strict-types" "-O2" "--lib" "--lib-dir" "lib"
-                             "--file" "lib/db/embed_lite_c.aln" "--out-obj" obj-x64) ""))
+                             "--file" "lib/db/embed_mods/embed_lite_c.aln" "--out-obj" obj-x64) ""))
          (ba (sys-exec (list "build/alien" "--target" "aarch64-linux" "--strict-types" "-O2" "--lib" "--lib-dir" "lib"
-                             "--file" "lib/db/embed_lite_c.aln" "--out-obj" obj-arm) "")))
+                             "--file" "lib/db/embed_mods/embed_lite_c.aln" "--out-obj" obj-arm) "")))
     (cond
       ((not (fx= (at bx 0) 0))
        (progn (print (cat "  [FAIL] compile embed_lite_c x86-64: " (at bx 2))) 1))

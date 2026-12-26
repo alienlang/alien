@@ -64,7 +64,7 @@ SECTION 1: CORE -- src/ COMPILER, RUNTIME, AUDIO_RT, DB, NET, MVC
                and reverse each channel once at block boundary (or write directly
                into a fixed-size `vec` / `f32-vec`).
 
-[CORE-05] [P0] lib/db/acr_dist_aql_alnr.aln:374 (kmerge)
+[CORE-05] [P0] lib/db/acr_mods/acr_dist_aql_alnr.aln:374 (kmerge)
   Trap Class : B + A (O(K) min-head + O(K) nth + O(K) pop-at list copy per output row)
   Code       : (kmerge (pop-at ls i nil) ks (fx- limit 1) (cons (car (nth i ls)) acc))
   Bound      : Unbounded output rows N x shard count K

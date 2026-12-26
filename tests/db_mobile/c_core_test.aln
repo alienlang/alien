@@ -240,7 +240,7 @@
          (suite-obj (compile-suite-obj root wd "posix_fault_matrix_suite" "tests/db_mobile/c_core/posix_fault_matrix_suite.aln"))
          (rc1 (sh/exec-cmd (list alien-bin "--target" "x86-64-linux" "--strict-types" "--strict-c-abi" "-O1"
                                  "--lib" "--lib-prefix" "adm_seal_" "--lib-dir" lib-dir
-                                 "--file" (sh/path-join root "lib/db_mobile/profile_seal_native.aln")
+                                 "--file" (sh/path-join root "lib/db_mobile/profile_mods/profile_seal_native.aln")
                                  "--out-obj" seal-obj) "")))
     (cond
       ((null suite-obj) 1)

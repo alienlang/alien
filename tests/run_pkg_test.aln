@@ -4329,12 +4329,12 @@
     ;; Sections dw_hot/dw_suite/dw_core/dw_regress/dw_lake/dw_gpu/dw_codec (all selectable together via umbrella alias "dw"):
     ;; split into 7 sub-suites so parallel CI shards stay well below the 1500s per-suite timeout while preserving exact order.
     (sec (list "dw" "dw_hot") '((ra run-opt-fallback-dual "dw.htap_delta (4 @opt-hot)" "lib/dw/htap_delta.aln")
-      (ra run-opt-fallback-dual "dw.aql_exec_ext (12 @opt-hot)" "lib/dw/aql_exec_ext.aln")
+      (ra run-opt-fallback-dual "dw.aql_exec_ext (12 @opt-hot)" "lib/dw/aql_exec_mods/aql_exec_ext.aln")
       (ra run-opt-fallback-dual "dw.column (5 @opt-hot)" "lib/dw/column.aln")
-      (ra run-opt-fallback-dual "dw.aql_exec_agg (17 @opt-hot)" "lib/dw/aql_exec_agg.aln")
+      (ra run-opt-fallback-dual "dw.aql_exec_agg (17 @opt-hot)" "lib/dw/aql_exec_mods/aql_exec_agg.aln")
       (ra run-opt-fallback-dual "db.store (10 @opt-hot)" "lib/db/store.aln")
       (ra run-opt-fallback-dual "db.dw_htap_delta (10 @opt-hot)" "lib/db/dw_htap_delta.aln")
-      (ra run-opt-fallback-dual "dw.aql_exec_util (16 @opt-hot)" "lib/dw/aql_exec_util.aln")
+      (ra run-opt-fallback-dual "dw.aql_exec_util (16 @opt-hot)" "lib/dw/aql_exec_mods/aql_exec_util.aln")
       (ra run-opt-fallback-dual "dw.format_core (8 @opt-hot)" "lib/dw/format_core.aln")
       (ra run-opt-fallback-dual "dw.exec_agg (15 @opt-hot)" "lib/dw/exec_agg.aln")
       (ra run-opt-fallback-dual "dw.codec_parquet (15 @opt-hot)" "lib/dw/codec_parquet.aln")))

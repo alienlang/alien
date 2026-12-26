@@ -792,12 +792,12 @@ jobs:
           export PATH="$PWD/build:$PATH"
           for mod in \
             lib/dw/htap_delta.aln \
-            lib/dw/aql_exec_ext.aln \
+            lib/dw/aql_exec_mods/aql_exec_ext.aln \
             lib/dw/column.aln \
-            lib/dw/aql_exec_agg.aln \
+            lib/dw/aql_exec_mods/aql_exec_agg.aln \
             lib/db/store.aln \
             lib/db/dw_htap_delta.aln \
-            lib/dw/aql_exec_util.aln \
+            lib/dw/aql_exec_mods/aql_exec_util.aln \
             lib/dw/format_core.aln \
             lib/dw/exec_agg.aln \
             lib/dw/codec_parquet.aln; do

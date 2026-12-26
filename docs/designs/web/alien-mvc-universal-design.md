@@ -39,14 +39,14 @@ The seam is the compile-time application architecture, never a lowest-common-den
 
 Additive modules (target LOC, cap `2,000` each):
 
-- `lib/mvc/universal.aln` (~480, `--caps none`): `MvcTarget`, caps, effects, `RouteSeg` routes (`app://<expected-app>/...`), `mvc-run-guards`, `defui-view`/`ui-node` (Section 2.1).
+- `lib/mvc/adapters_mods/universal.aln` (~480, `--caps none`): `MvcTarget`, caps, effects, `RouteSeg` routes (`app://<expected-app>/...`), `mvc-run-guards`, `defui-view`/`ui-node` (Section 2.1).
 - `lib/mvc/sync.aln` (~520, `--caps none`): `SyncDelta`, `SyncState`, `SyncCursor`, `mvc-delta-v1` SSE codec, `SyncOutbox` (Section 2.2).
 - `lib/mvc/sync_broker.aln` (~400, `!io !actors`): `SyncAttachGrant`, `sync-broker-sweep-watermark`, expiry disconnect, `sync-broker-revoke`, SSE over `web.sse` (Section 2.2).
-- `lib/mvc/display.aln` (~520, `--caps none`): `VNode` -> `browser.paint/DisplayCmd`, hit bindings, fingerprint, `CompactDisplayFrame` (Section 2.3).
-- `lib/mvc/os.aln` (~450, `--caps none`): 2-domain AlienOS runner, manifest, `FileCap` CAS, `G`-fixture isolation proofs (Section 2.4).
-- `lib/mvc/desktop.aln` (~380, `!fs !fs-ro !io !try`; `mvc.sync` delta import/export) and `lib/touch/desktop_host.aln` (~650, `--caps none`): Section 2.5.
+- `lib/mvc/adapters_mods/display.aln` (~520, `--caps none`): `VNode` -> `browser.paint/DisplayCmd`, hit bindings, fingerprint, `CompactDisplayFrame` (Section 2.3).
+- `lib/mvc/adapters_mods/os.aln` (~450, `--caps none`): 2-domain AlienOS runner, manifest, `FileCap` CAS, `G`-fixture isolation proofs (Section 2.4).
+- `lib/mvc/adapters_mods/desktop.aln` (~380, `!fs !fs-ro !io !try`; `mvc.sync` delta import/export) and `lib/touch/desktop_host.aln` (~650, `--caps none`): Section 2.5.
 
-### 2.1 Universal Capabilities, Effects, Canonical Routing, and `defui-view` (`lib/mvc/universal.aln`)
+### 2.1 Universal Capabilities, Effects, Canonical Routing, and `defui-view` (`lib/mvc/adapters_mods/universal.aln`)
 
 #### A. Target, Capability Attenuation, and Explicit Per-Platform Translation
 
@@ -190,7 +190,7 @@ Compiles flat `:keyword` S-expressions into strictly typed `touch.ui/VNode`, rej
 - On a current-generation `SyncRevoked` event, logout, principal switch, or session/token expiry/revocation error (`401`, or `403` with `{"error":"revoked"}` / `{"error":"expired"}` on grant/stream/snapshot/mutation), one atomic transition: (1) increment `client-session-gen`, (2) purge `SyncOutbox`, (3) **clear/lock cached rows of principal-scoped channels**, (4) cursor -> **`SyncRevoked`** (resume only via `sync-cursor-reauthorize`).
 - **Permanent 4xx quarantine**: a current-generation `400`/`409`/`410`/`422` or resource-level `403` (`{"error":"forbidden"}`) moves ONLY that entry from `pending` to a bounded `rejected` list (`<= 32`) shown to the app (no head-of-line blocking).
 
-### 2.3 Universal `DisplayList` Presenter (`lib/mvc/display.aln`)
+### 2.3 Universal `DisplayList` Presenter (`lib/mvc/adapters_mods/display.aln`)
 
 Bridges `touch.ui/VNode` onto **unmodified `lib/browser/paint.aln`** with frozen `touch.proto_ids` constants:
 
@@ -209,7 +209,7 @@ Bridges `touch.ui/VNode` onto **unmodified `lib/browser/paint.aln`** with frozen
    4. Rejects `hit-kind != HIT-ACTION (0)`; enforces `0 <= max-hit-idx <= 47`, `0 <= tid <= max-hit-idx` BEFORE `compositor-validate-display-list` with `max-action-id = max-hit-idx`.
    - AlienPic on AlienOS (e.g. 360x640) renders a viewport window (header + 3 cards, ~28-36 commands, ~1.8-2.6 KiB) with page/scroll controls over all 24 seeded photos.
 
-### 2.4 AlienOS Capability-Isolated MVC Adapter (`lib/mvc/os.aln`)
+### 2.4 AlienOS Capability-Isolated MVC Adapter (`lib/mvc/adapters_mods/os.aln`)
 
 Over unmodified `os` + `os.ref` + `os.ref_life`:
 
@@ -228,9 +228,9 @@ Over unmodified `os` + `os.ref` + `os.ref_life`:
 4. **Persistence**: `os-mvc-save-state` validates filename `[a-z0-9._-]{1,48}` and **whole snapshot `<= 65,536 B`**, opens/creates `FileCap` via `DirCap`, `os-write(file-cap, bytes)` returns the CAS-updated `FileCap` (`lib/os.aln:320`), surfacing `ERR_CAS`, `ERR_QUOTA`, `ERR_RIGHTS`, `ERR_PATH`, `ERR_RO`.
    - `os-mvc-submit-frame` handles `ERR_SIZE`, `ERR_DST`, `ERR_LIMIT` and calls `os-release-frame` on send failure. Reference `os.vfs` lives in kernel state; host disk persistence uses `os.host/os-host-run` or `mvc.desktop`.
 
-### 2.5 Native Desktop Adapter (`lib/mvc/desktop.aln` & `lib/touch/desktop_host.aln`)
+### 2.5 Native Desktop Adapter (`lib/mvc/adapters_mods/desktop.aln` & `lib/touch/desktop_host.aln`)
 
-1. **`lib/mvc/desktop.aln`** holds **ONE authoritative `stg/DiskDb` root** (no unsynced `DbEngine`).
+1. **`lib/mvc/adapters_mods/desktop.aln`** holds **ONE authoritative `stg/DiskDb` root** (no unsynced `DbEngine`).
    - Constants `DESKTOP-DB-MAX-ROWS = 1000000`, `DESKTOP-DB-CKPT-THRESH = 4194304` (4 MiB). `desktop-open-or-create(dir, mode, db-uuid)` (`lib/db/storage.aln:482`, `!fs !fs-ro !try`) inspects `dir` via checked `sys-readdir` (any error fails closed):
      1. Manifest present: **`(stg/disk-db-open-mode dir max-rows ckpt-thresh mode)`** with explicit `DurabilityMode` (`DurableTier2Sync`, `DurableWalBuffered`, test-only `DurableMemory`), failing closed on corruption/lock/IO errors.
      2. ONLY if the listing proves **zero non-dot entries**: **`(stg/disk-db-create dir db-uuid mode max-rows ckpt-thresh)`** with the same `mode` (`db-uuid` from `sys-random-bytes`, or a fixed test UUID); if a racing creator wins, retry `disk-db-open-mode` once.

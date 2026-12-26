@@ -151,7 +151,7 @@ Reproduce all benchmarks and refresh the SVG charts end-to-end with:
 
 ## 1. Profiles and Measured Binary Sizes
 
-AlienDB Mobile ships four opt-in compile profiles (`lib/db_mobile/profile_{local,core,search,full}.aln` for `wasm32`, and `profile_*_native.aln` for native C-ABI static objects) plus the opt-in `ADME v1` authenticated encryption add-on ([`profile_seal.aln`](../lib/db_mobile/profile_seal.aln), [`profile_seal_native.aln`](../lib/db_mobile/profile_seal_native.aln)). Applications pay only for the features they link (`0` dead runtime leaks verified mechanically by `size_report.aln`):
+AlienDB Mobile ships four opt-in compile profiles (`lib/db_mobile/profile_mods/profile_{local,core,search,full}.aln` for `wasm32`, and `profile_*_native.aln` for native C-ABI static objects) plus the opt-in `ADME v1` authenticated encryption add-on ([`profile_seal.aln`](../lib/db_mobile/profile_mods/profile_seal.aln), [`profile_seal_native.aln`](../lib/db_mobile/profile_mods/profile_seal_native.aln)). Applications pay only for the features they link (`0` dead runtime leaks verified mechanically by `size_report.aln`):
 
 <p align="center">
   <picture>
@@ -178,7 +178,7 @@ AlienDB Mobile ships four opt-in compile profiles (`lib/db_mobile/profile_{local
     profiles). Authenticates and encrypts manifests (with `minGeneration` rollback defense and returned
     authenticated `manifestGeneration`), log headers/frames, `ADMS` segments, and direction-bound `ADMC`
     sync envelopes
-    (`lib/db_mobile/{seal,seal_ffi,seal_key_native,seal_key_wasm,profile_seal,profile_seal_native}.aln`),
+    (`lib/db_mobile/{seal,seal_ffi,seal_key_native,seal_key_wasm}.aln`, `lib/db_mobile/profile_mods/{profile_seal,profile_seal_native}.aln`),
     verified against Level-A AIR-L and Level-B post-RA MIR constant-time taint checks (`6/6` passing).
     Build native libraries with seal linked using `--with-seal` on `build_xcframework.aln` /
     `build_android_so.aln`.
@@ -400,7 +400,7 @@ against writes since the original request, not the next page's request. Page loc
 display can cut off even an acknowledged local row. See the
 [executable examples](../tests/db_mobile/query/hybrid_search_test.aln).
 
-Inside Alien programs, import [`db_mobile.search`](../lib/db_mobile/search.aln), [`db_mobile.engine`](../lib/db_mobile/engine.aln), [`db_mobile.sync`](../lib/db_mobile/sync.aln), or [`db_mobile.step_full`](../lib/db_mobile/step_full.aln) directly with `--lib-dir lib`:
+Inside Alien programs, import [`db_mobile.search`](../lib/db_mobile/search.aln), [`db_mobile.engine`](../lib/db_mobile/engine.aln), [`db_mobile.sync`](../lib/db_mobile/sync.aln), or [`db_mobile.step_full`](../lib/db_mobile/step_mods/step_full.aln) directly with `--lib-dir lib`:
 
 ```lisp
 (import db_mobile.search :as srch)

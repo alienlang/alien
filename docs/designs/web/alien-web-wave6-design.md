@@ -10,7 +10,7 @@
 ### 1.1 Production Readiness Gap on Top of Existing Foundations
 
 Adds four strictly opt-in production batteries on top of AlienWeb (`lib/web/`) and AlienMVC (`lib/mvc/`):
-1. **Opt-in Unified H1/H2/H3 Transport, Single-Owner Drain & Trusted-Proxy:** `lib/mvc/transport_core.aln` (pure) + `lib/mvc/app_unified.aln` (`--acr`), keeping plain H1 `mvc.app` free of TLS/H2/QUIC imports.
+1. **Opt-in Unified H1/H2/H3 Transport, Single-Owner Drain & Trusted-Proxy:** `lib/mvc/transport_core.aln` (pure) + `lib/mvc/adapters_mods/app_unified.aln` (`--acr`), keeping plain H1 `mvc.app` free of TLS/H2/QUIC imports.
 2. **Bounded Observability & Hardened Dev Inspector:** `lib/mvc/telemetry_core.aln` (pure) + `lib/mvc/telemetry.aln` (`--acr`), W3C `traceparent`, Prometheus `/metrics` (`<= 2,311` series across 15 families), and 6-layer hardened `/mvc/_dev`.
 3. **Verified Uploads & Transactional Outbox Mailer:** `lib/mvc/storage_core.aln` / `storage.aln` (pre-body caps, magic-byte validation, AWS S3 SigV4, `LocalFsStore`) and `lib/mvc/mail_core.aln` / `mail.aln` (lease-fenced transactional outbox, header-injection defenses, closed `SmtpTlsMode`).
 4. **Standalone Reliable Signed Webhooks:** `lib/web/webhook_core.aln` (pure, zero `web.proxy`/`mvc` imports), `lib/web/webhook.aln` (`--acr`), and `lib/mvc/webhook_job.aln`.

@@ -158,7 +158,7 @@
          (cs-aln (sh/path-join core-dir "adm_core_s.aln"))
          (jleaf-aln (sh/path-join root "lib/db_mobile/adm_jni_leaf_s.aln"))
          (shleaf-aln (sh/path-join android-dir "adm_jni_shell_leaf_s.aln"))
-         (seal-aln (sh/path-join root "lib/db_mobile/profile_seal_native.aln"))
+         (seal-aln (sh/path-join root "lib/db_mobile/profile_mods/profile_seal_native.aln"))
          (eng-obj (sh/path-join wd "adm_engine.o"))
          (hc-obj (sh/path-join wd "adm_host_codec.o"))
          (leaf-obj (sh/path-join wd "adm_core_leaf_s.o"))

@@ -116,12 +116,12 @@ AlienMVC enforces a strict compile-time split between a **100% pure core** (`--c
   - **Modules (forms, auth & tests)**: [`form.aln`](../lib/mvc/form.aln), [`session.aln`](../lib/mvc/session.aln), [`router.aln`](../lib/mvc/router.aln), [`controller.aln`](../lib/mvc/controller.aln), [`test_pure.aln`](../lib/mvc/test_pure.aln)
   - **Modules (admin console core)**: [`admin_core.aln`](../lib/mvc/admin_core.aln) (also `--target wasm32`)
   - **Modules (AlienLive)**: [`live_core.aln`](../lib/mvc/live_core.aln), [`live_diff.aln`](../lib/mvc/live_diff.aln) (also `--target wasm32`)
-  - **Modules (SaaS auth core)**: [`auth_cbor.aln`](../lib/mvc/auth_cbor.aln), [`auth_core.aln`](../lib/mvc/auth_core.aln), [`auth_mfa_core.aln`](../lib/mvc/auth_mfa_core.aln), [`auth_oidc.aln`](../lib/mvc/auth_oidc.aln) (also `--target wasm32`)
+  - **Modules (SaaS auth core)**: [`auth_cbor.aln`](../lib/mvc/auth_mods/auth_cbor.aln), [`auth_core.aln`](../lib/mvc/auth_mods/auth_core.aln), [`auth_mfa_core.aln`](../lib/mvc/auth_mods/auth_mfa_core.aln), [`auth_oidc.aln`](../lib/mvc/auth_mods/auth_oidc.aln) (also `--target wasm32`)
   - **Effects / Caps**: `!pure` (`--caps none`)
   - **Responsibility**: `defschema`, validation, bounded request decoding, `defview`/`deflayout`, CSRF forms, HKDF/AEAD/CSRF codecs, `defroutes` + `BearerScopeTable`, `defcontroller` + `mvc-dispatch-pure`, socket-free test client
 - **Impure ACR & Storage Shell**
   - **Modules (storage, streams & live)**: [`migrate.aln`](../lib/mvc/migrate.aln), [`model.aln`](../lib/mvc/model.aln), [`stream.aln`](../lib/mvc/stream.aln), [`stream_live.aln`](../lib/mvc/stream_live.aln), [`live_registry.aln`](../lib/mvc/live_registry.aln), [`live.aln`](../lib/mvc/live.aln)
-  - **Modules (jobs, app, admin & auth)**: [`job.aln`](../lib/mvc/job.aln), [`app.aln`](../lib/mvc/app.aln), [`admin.aln`](../lib/mvc/admin.aln), [`auth_session.aln`](../lib/mvc/auth_session.aln), [`auth_flows.aln`](../lib/mvc/auth_flows.aln), [`test_acr.aln`](../lib/mvc/test_acr.aln)
+  - **Modules (jobs, app, admin & auth)**: [`job.aln`](../lib/mvc/job.aln), [`app.aln`](../lib/mvc/app.aln), [`admin.aln`](../lib/mvc/admin.aln), [`auth_session.aln`](../lib/mvc/auth_mods/auth_session.aln), [`auth_flows.aln`](../lib/mvc/auth_mods/auth_flows.aln), [`test_acr.aln`](../lib/mvc/test_acr.aln)
   - **Effects / Caps**: `!io !actors !fs !fs-ro !try`
   - **Responsibility**: `DiskDb` + `defmigration`, `defmodel` + data-only delta-replicated `MvcRepo`, typed `StreamBroker` + SSE + `/mvc/stream.js`, expiry-fenced durable jobs & cron, `mvc-serve` + HTTP/1.1 keep-alive + graceful drain, loopback test fixtures
 
@@ -636,7 +636,7 @@ Those definitions then compile directly to target-native view and runtime backen
 
 ### 9.1 Universal Pure Core (`mvc.universal`)
 
-[`lib/mvc/universal.aln`](../lib/mvc/universal.aln) (`--caps none --strict-types`, compiles to Native and `wasm32-web`) provides four shared primitives:
+[`lib/mvc/adapters_mods/universal.aln`](../lib/mvc/adapters_mods/universal.aln) (`--caps none --strict-types`, compiles to Native and `wasm32-web`) provides four shared primitives:
 
 - **Targets & monotonic capability attenuation**:
   - `MvcTarget` (`TargetWeb`, `TargetTouch`, `TargetDesktop`, `TargetAlienOs`), `AppCapSet` (`cap-attenuate` bitwise-AND monotonic), and fail-closed `mvc-gate-effects` (including strict `https://` LDH-host URL validation).
@@ -670,7 +670,7 @@ The emitted file flattens `Post`, `PostChangeset`, `TouchBeforeOutcome`, `FieldE
 
 ### 9.4 Native Desktop (`mvc.desktop` & `touch.desktop_host`)
 
-- **Pure-Alien Offline-First Desktop Host ([`lib/mvc/desktop.aln`](../lib/mvc/desktop.aln) + [`lib/mvc/display.aln`](../lib/mvc/display.aln))**:
+- **Pure-Alien Offline-First Desktop Host ([`lib/mvc/adapters_mods/desktop.aln`](../lib/mvc/adapters_mods/desktop.aln) + [`lib/mvc/adapters_mods/display.aln`](../lib/mvc/adapters_mods/display.aln))**:
   - Runs over **one authoritative `DiskDb` root** (`disk-db-open-mode` 4-arg + empty-dir-only `disk-db-create` + atomic `disk-db-exec-txn-checked` with reserved sync metadata table `65500`).
   - Lays out `defui-view` trees via `AM_PROFILE_UI_V1`, validates via `browser.paint/compositor-validate-display-list` (`HIT-ACTION` bounds-checked everywhere), caches full-frame RGBA/PNG pixels via built-in SHA-256 `mvc-display-frame-fingerprint` (unconditionally refreshing hit bindings), and closes cleanly with checkpoint + fence + FD checks.
 - **Pure-Alien `AMBP v1` Desktop Host ([`lib/touch/desktop_host.aln`](../lib/touch/desktop_host.aln))**:
@@ -679,7 +679,7 @@ The emitted file flattens `Post`, `PostChangeset`, `TouchBeforeOutcome`, `FieldE
 
 ### 9.5 AlienOS Capability-Isolated Domains (`mvc.os`)
 
-[`lib/mvc/os.aln`](../lib/mvc/os.aln) (`--caps none`) runs Universal AlienMVC apps on unmodified `os` + `os.ref` + `os.ref_life`:
+[`lib/mvc/adapters_mods/os.aln`](../lib/mvc/adapters_mods/os.aln) (`--caps none`) runs Universal AlienMVC apps on unmodified `os` + `os.ref` + `os.ref_life`:
 
 - **Disjoint `os-run` isolation**: launches untrusted `app` (`rights = 3` R|W on `/app`, zero `G`/`K` revoke right, send-only `TxCap` to `compositor`) and `compositor` (recv-only `RxCap`, zero VFS caps) in **separate `os-run` invocations**, blocking `os-switch-role` escalation (`ERR_ARG`).
 - **Capability-scoped AlienDB persistence & linear IPC frames**:
@@ -707,10 +707,10 @@ Universal AlienMVC scales progressively without adding dependencies or boilerpla
 - **Level 2 (`privacy.{policy,erasure}`, [`mvc.privacy`](../lib/mvc/privacy.aln))**:
   - Declare one `PrivacyPolicy` per table (`VIS-OWNER`, `VIS-PUBLIC`, `PURP-CORE`..`PURP-AI-ASSIST`) to get authoritative owner-derived row projection, parse-filter-reserialize `SyncDelta` guards, and O(N) paginated restart-resumable AlienDB erasure journals (`65510..65511`).
   - Produces **free per-app Lean 4 certificates** proved directly over the `alien-lean`-extracted runtime checker ([Verified Privacy Guide](privacy.md)).
-- **Level 3 ([`mvc.dw_proj`](../lib/mvc/dw_proj.aln), [`mvc.warehouse`](../lib/mvc/warehouse.aln))**:
+- **Level 3 ([`mvc.dw_proj`](../lib/mvc/adapters_mods/dw_proj.aln), [`mvc.warehouse`](../lib/mvc/adapters_mods/warehouse.aln))**:
   - Derive a validated `DwProjectionSpec` that physically strips `VIS-OWNER` columns (`private_notes`, `email`) before passing a shadow `DbSnap` to [`dw.db_cdc_actor`](../lib/dw/db_cdc_actor.aln).
   - Runs pre-filtered owner-scoped **AlienQL (AQL)** analytics (`mvc-dw-query-owner-aql`) with optional parameterized SQL export rendering ([`dw.sql_render`](../lib/dw/sql_render.aln)).
-- **Level 4 ([`mvc.ml`](../lib/mvc/ml.aln), 100% `--caps none`)**: Export consent- and erasure-filtered `[N, D]` training matrices from AlienDW ([`dw.ml_bridge`](../lib/dw/ml_bridge.aln)), rank feeds with SIMD ANN + [`ml.recsys_serve`](../lib/ml/recsys_serve.aln), and build policy-checked record-field LLM prompts + UTF-8-safe OpenAI SSE streams ([`ml.infer_openai`](../lib/ml/infer_openai.aln)).
+- **Level 4 ([`mvc.ml`](../lib/mvc/adapters_mods/ml.aln), 100% `--caps none`)**: Export consent- and erasure-filtered `[N, D]` training matrices from AlienDW ([`dw.ml_bridge`](../lib/dw/ml_bridge.aln)), rank feeds with SIMD ANN + [`ml.recsys_serve`](../lib/ml/recsys_serve.aln), and build policy-checked record-field LLM prompts + UTF-8-safe OpenAI SSE streams ([`ml.infer_openai`](../lib/ml/infer_openai.aln)).
 
 ---
 
@@ -739,7 +739,7 @@ AlienWeb and AlienMVC connect kernel-verified TCP peer addresses (`acr_net/acr-t
   - [`web.server`](../lib/web/server.aln) (H1) and [`web.tls_split`](../lib/web/tls_split.aln) (TLS 1.3 ALPN H1 and H2) query `acr-tcp-peer-addr` once per accepted socket with zero per-request syscall overhead.
   - Unlocks live `proxy-extract-client` trusted CIDR chains, `MetricsAuthLoopbackOnly` / `MetricsAuthCidrs` on `/metrics`, and kernel-verified loopback checks on `/mvc/_dev` ([`web.h3_server`](../lib/web/h3_server.aln) keeps `peer-addr = ""` fail-closed until `acr_h3` exposes QUIC peer addresses).
 - **Cooperative `SIGTERM` / `SIGINT` graceful drain**:
-  - [`mvc.app_unified`](../lib/mvc/app_unified.aln) (`mvc-serve-unified-signals`, `mvc-unified-await-stop`) and [`mvc.prod`](../lib/mvc/prod.aln) (`enable-os-signals = t` by default) arm process-wide `SIGINT`/`SIGTERM` handlers alongside `ShutdownFlagFile`.
+  - [`mvc.app_unified`](../lib/mvc/adapters_mods/app_unified.aln) (`mvc-serve-unified-signals`, `mvc-unified-await-stop`) and [`mvc.prod`](../lib/mvc/prod.aln) (`enable-os-signals = t` by default) arm process-wide `SIGINT`/`SIGTERM` handlers alongside `ShutdownFlagFile`.
   - Triggers single-owner two-phase drain on signal delivery and preserves the exact terminal `ShutdownOutcome` (`ShutdownGraceful` vs `ShutdownDeadlineExpired`) for concurrent and late callers.
 - **One-config production composition (`mvc.prod`)**:
   - `MvcProdCfg` and `mvc-serve-prod` / `mvc-serve-prod-ext` (plus `mvc-serve-prod-ex` / `mvc-serve-prod-ext-ex` for `MvcExtOpts`, and `mvc-serve-prod-wrapped` for post-boot context) keep minimal `mvc.app` lean.
@@ -779,7 +779,7 @@ AlienWeb and AlienMVC connect kernel-verified TCP peer addresses (`acr_net/acr-t
 
 AlienMVC integrates production compression, caching, conditional writes, and bounded rate limiting as strictly opt-in extensions while leaving `defapp` apps without `:ext` untouched (see [the extension design](designs/web/alien-web-wave7-design.md)):
 
-- **MVC Extension Seam ([`mvc.ext_core`](../lib/mvc/ext_core.aln), `mvc.app`, `mvc.app_unified`, `mvc.prod`):**
+- **MVC Extension Seam ([`mvc.ext_core`](../lib/mvc/adapters_mods/ext_core.aln), `mvc.app`, `mvc.app_unified`, `mvc.prod`):**
   - `MvcExtOpts` (`rate-gate`, `body-decode`, `resp-filter`, `resp-encode`) attaches via `defapp (:ext <expr>)`, `mvc-serve-routes-ex`, `mvc-runtime-boot-no-listeners-ex`, `mvc-serve-unified-ex`, or `mvc-serve-prod-ex` / `mvc-serve-prod-ext-ex`.
   - Boot checks reject mutually exclusive configurations (`MvcAppCfg.rate` + `rate-gate`, `MvcAppCfg.gzip` + `resp-encode`, `head-certified` + `resp-filter`, and `head-certified` on any `'session` route).
   - `ext-resp-guard` enforces cookie multiset preservation across headers and trailers, `Cache-Control` directive preservation, header-only `'filter` isolation (including ETag and floor-signal protection), `no-transform` preservation, and `SafeHtml` provenance.
@@ -805,12 +805,12 @@ AlienMVC integrates production compression, caching, conditional writes, and bou
 AlienMVC provides passkeys, TOTP MFA with recovery codes, and OIDC social login as strictly opt-in modules (see [the auth and admin design](designs/web/alien-web-wave8-design.md#5-pillar-2-track-d-wave-8b-turnkey-saas-auth-flows-and-admin-console), §5). Apps that do not import them pay zero overhead.
 
 - **Modules:**
-  - [`mvc.auth_cbor`](../lib/mvc/auth_cbor.aln) (pure, wasm32): the closed CTAP2 CBOR subset reader (majors 0..5, `false`/`true`/`null`, shortest heads, `+-2^53`, depth `<= 4`, `<= 64` items per container, `<= 256` per document).
-  - [`mvc.auth_core`](../lib/mvc/auth_core.aln) (pure, wasm32): key schedule (six HKDF subkeys; all-zero and short keys refused), `AW8E` AES-256-GCM-SIV envelope with a `[current, prev]` key window, challenge slots and binding tags, WebAuthn registration/assertion checks (ES256, EdDSA), and the `auth-transition` assurance table with `pair-ok`.
-  - [`mvc.auth_mfa_core`](../lib/mvc/auth_mfa_core.aln) (pure, wasm32): RFC 6238 SHA-256 TOTP with the per-step replay rule, the rolling-origin GCRA lockout, recovery codes, the auth table layouts and the batch planner (exact counter shards, old-sid-pinned rotation, standalone revocation).
-  - [`mvc.auth_oidc`](../lib/mvc/auth_oidc.aln) (pure, wasm32): provider validation, the sealed v3 flow blob, PKCE S256 start and callback checks over [`web.oidc`](../lib/web/oidc.aln), client authentication and the linking table.
-  - [`mvc.auth_session`](../lib/mvc/auth_session.aln) (`--acr`): Writer-snapshot reads, challenges, the sid fence, rotation and revocation batches, the privilege-change barrier, the begin-admission actor, the maintenance actor and the single-flight JWKS cache.
-  - [`mvc.auth_flows`](../lib/mvc/auth_flows.aln) (`--acr`): `AuthCfg`, `auth-keys`, `auth-flows-start` (plain-data `AuthSvc`), `auth-rt`, `defauth-tables`, `defauth`, every `/auth` action and the app helpers; [`lib/web/alien_passkey.js`](../lib/web/alien_passkey.js) is the byte-equal browser helper (`passkey-client-js`, 2,003 bytes).
+  - [`mvc.auth_cbor`](../lib/mvc/auth_mods/auth_cbor.aln) (pure, wasm32): the closed CTAP2 CBOR subset reader (majors 0..5, `false`/`true`/`null`, shortest heads, `+-2^53`, depth `<= 4`, `<= 64` items per container, `<= 256` per document).
+  - [`mvc.auth_core`](../lib/mvc/auth_mods/auth_core.aln) (pure, wasm32): key schedule (six HKDF subkeys; all-zero and short keys refused), `AW8E` AES-256-GCM-SIV envelope with a `[current, prev]` key window, challenge slots and binding tags, WebAuthn registration/assertion checks (ES256, EdDSA), and the `auth-transition` assurance table with `pair-ok`.
+  - [`mvc.auth_mfa_core`](../lib/mvc/auth_mods/auth_mfa_core.aln) (pure, wasm32): RFC 6238 SHA-256 TOTP with the per-step replay rule, the rolling-origin GCRA lockout, recovery codes, the auth table layouts and the batch planner (exact counter shards, old-sid-pinned rotation, standalone revocation).
+  - [`mvc.auth_oidc`](../lib/mvc/auth_mods/auth_oidc.aln) (pure, wasm32): provider validation, the sealed v3 flow blob, PKCE S256 start and callback checks over [`web.oidc`](../lib/web/oidc.aln), client authentication and the linking table.
+  - [`mvc.auth_session`](../lib/mvc/auth_mods/auth_session.aln) (`--acr`): Writer-snapshot reads, challenges, the sid fence, rotation and revocation batches, the privilege-change barrier, the begin-admission actor, the maintenance actor and the single-flight JWKS cache.
+  - [`mvc.auth_flows`](../lib/mvc/auth_mods/auth_flows.aln) (`--acr`): `AuthCfg`, `auth-keys`, `auth-flows-start` (plain-data `AuthSvc`), `auth-rt`, `defauth-tables`, `defauth`, every `/auth` action and the app helpers; [`lib/web/alien_passkey.js`](../lib/web/alien_passkey.js) is the byte-equal browser helper (`passkey-client-js`, 2,003 bytes).
 - **Wiring (a finite host such as `mvc-boot-local` or `mvc-serve-prod-wrapped`):**
   - Declare the tables with `(af/defauth-tables AuthTables :base-table-id 900)`, add `(AuthTables-migration 1)` and `(AuthTables-table-metas)` to `MvcAppCfg`, and generate the controller with `(af/defauth AuthCtrl (:deps (d AppDeps)) (:services appdeps-svc) (:auth appdeps-auth))`.
   - Route the actions in `defroutes` with `(:effects !io !actors !try !fs-ro)`, for example `(:post "/auth/passkey/login/begin" (AuthCtrl passkey-login-begin) :as pk-login-begin :format :json)` and `(:get "/auth/oidc/:provider/callback" (AuthCtrl oidc-callback) :as oidc-callback :format :json)`.

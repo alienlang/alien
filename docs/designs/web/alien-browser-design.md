@@ -81,7 +81,7 @@ Landed across Phases 0-3 and V15-V18 on `main` (current capabilities and benchma
 
 ## Using Universal AlienMVC with AlienBrowser & the Compositor
 
-- Web dual-serve: AlienMVC controllers pair `defview` `SafeHtml` with `web.aml/safe-aml-seal` + `web-negotiate-aml`. Compositor presentation: [`lib/mvc/display.aln`](../../../lib/mvc/display.aln) lowers `defui-view` `VNode` trees into `browser.paint/DisplayList` frames.
+- Web dual-serve: AlienMVC controllers pair `defview` `SafeHtml` with `web.aml/safe-aml-seal` + `web-negotiate-aml`. Compositor presentation: [`lib/mvc/adapters_mods/display.aln`](../../../lib/mvc/adapters_mods/display.aln) lowers `defui-view` `VNode` trees into `browser.paint/DisplayList` frames.
 
 ## 10. AlienBrowser V15 Architecture Addendum
 

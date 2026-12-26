@@ -417,7 +417,7 @@
          (rcs (exec-chain (sh/exec-cmd (car leaf-argvs) "") (cdr leaf-argvs))))
     (if (or (not (fx= (at rcs 0) 0))
             (not (build-r2-binary root cc hc-obj leaf-obj sleaf-obj "lib/db_mobile/profile_core_native.aln" obj-core exe-core))
-            (not (build-r2-binary root cc hc-obj leaf-obj sleaf-obj "lib/db_mobile/profile_search_native.aln" obj-srch exe-srch)))
+            (not (build-r2-binary root cc hc-obj leaf-obj sleaf-obj "lib/db_mobile/profile_mods/profile_search_native.aln" obj-srch exe-srch)))
       1
       (let* ((b1 (sh/exec-cmd (list exe-core "--mode" "build" "--dir" d10k "--rows" "10000") ""))
              (b2 (if (fx= (at b1 0) 0)

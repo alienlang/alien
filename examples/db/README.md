@@ -4,11 +4,11 @@ Two small, self-tested apps that use AlienDB the way an application would, next 
 
 - **[`notes_web_app.aln`](notes_web_app.aln)**: a durable notes service.
   - Rows live on disk in [`db.pager_schema`](../../lib/db/pager_schema.aln) and survive a full close and reopen.
-  - Live stats come from [`db.embed_reactive`](../../lib/db/embed_reactive.aln): count and priority-sum subscriptions over an all-notes table and an open-notes table, updated by `react-put-i64` / `react-del` on every commit and read with `react-poll-dirty`.
+  - Live stats come from [`db.embed_reactive`](../../lib/db/embed_mods/embed_reactive.aln): count and priority-sum subscriptions over an all-notes table and an open-notes table, updated by `react-put-i64` / `react-del` on every commit and read with `react-poll-dirty`.
   - `POST /api/backup` seals every row with [`db.backup_enc`](../../lib/db/backup_enc.aln) Suite 2 (RFC 8452 AES-256-GCM-SIV).
   - Typed routes, the server and escaped HTML come from `web.router`, `web.server`, `web.html` and `web.types`.
 - **[`offline_wasm_app.aln`](offline_wasm_app.aln)** with **[`offline_wasm_demo.mjs`](offline_wasm_demo.mjs)**: an offline-first task ledger.
-  - [`db.embed_wasm_wal`](../../lib/db/embed_wasm_wal.aln) frames every commit inside Wasm, built with `--caps none` and zero host imports.
+  - [`db.embed_wasm_wal`](../../lib/db/embed_mods/embed_wasm_wal.aln) frames every commit inside Wasm, built with `--caps none` and zero host imports.
   - The host only stores bytes, so a browser can keep them in IndexedDB, OPFS or `localStorage`.
   - The demo crashes mid-write, recovers the last committed prefix, compacts to a new generation and rejects the stale one.
 
@@ -32,10 +32,10 @@ The reactive view:
 - `GET /api/stats` reads `react-dirty-mask`, polls each subscription with `react-poll-dirty`, then reads `react-result-i64` and `react-revision`. The self-test checks every result against a full recompute, a clean mask after polling, and that re-marking a done note is a no-op.
 - Each table holds at most 256 rows, so the app caps notes at 256.
 
-The app imports the export-free implementation module, [`db.embed_reactive_core`](../../lib/db/embed_reactive_core.aln). `db.embed_reactive` adds only the `alndb_react_*` C ABI (`export-c`), which needs `--out-obj`, `--lib` or `--link-exe`. AlienWeb needs an `--acr` ELF, and `--acr` rejects both `export-c` and `--link-exe`. The C ABI is for native hosts:
+The app imports the export-free implementation module, [`db.embed_reactive_core`](../../lib/db/embed_mods/embed_reactive_core.aln). `db.embed_reactive` adds only the `alndb_react_*` C ABI (`export-c`), which needs `--out-obj`, `--lib` or `--link-exe`. AlienWeb needs an `--acr` ELF, and `--acr` rejects both `export-c` and `--link-exe`. The C ABI is for native hosts:
 
 ```sh
-build/alien -O2 --lib --lib-dir lib --file lib/db/embed_reactive.aln --out-obj /tmp/embed_reactive.o --emit-header /tmp/embed_reactive.h
+build/alien -O2 --lib --lib-dir lib --file lib/db/embed_mods/embed_reactive.aln --out-obj /tmp/embed_reactive.o --emit-header /tmp/embed_reactive.h
 ```
 
 A non-ACR Alien program that imports `db.embed_reactive` itself builds with `--link-exe` (needs host `cc`), as [`tests/db/embed_reactive_test.aln`](../../tests/db/embed_reactive_test.aln) does:

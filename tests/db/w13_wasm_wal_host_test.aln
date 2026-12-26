@@ -2,7 +2,7 @@
 ;;; tests/db/w13_wasm_wal_host_test.aln -- Real compiled native and Wasm verification of the W13 WAL suite
 ;;;
 ;;; Builds tests/db/storage/w13_wasm_wal_test.aln as an -O2 native ELF (w13-tests, w13-wire > 0, w13-budget), builds
-;;; lib/db/embed_wasm_wal.aln as native, wasm32 and wasm32-wasi --lib objects, then compiles the same test functions
+;;; lib/db/embed_mods/embed_wasm_wal.aln as native, wasm32 and wasm32-wasi --lib objects, then compiles the same test functions
 ;;; with export-c wrappers to a wasm32 --lib module. The thin host tests/db/fixtures/w13_wasm_wal_host.cjs --verify
 ;;; then loads that exact binary on Node 24 and Bun 1.3.11 (each a [SKIP] when absent, a FAIL on any other version),
 ;;; checks it needs no imports, matches the native wire fingerprint and returns 0 from every group.
@@ -80,11 +80,11 @@
          (e3 (if (equal e2 "") (expect-out native (list "--call" "w13-budget") "0" "w13-budget") e2)))
     (vec (if (equal e3 "") (pass "W13 native O2 and checkpoint budget") e3) wire)))
 
-;; Builds lib/db/embed_wasm_wal.aln as a --lib object for target (empty for native) at out.
+;; Builds lib/db/embed_mods/embed_wasm_wal.aln as a --lib object for target (empty for native) at out.
 (def- build-lib ((compiler str) (target str) (out str)) -> str (!fs-ro !exec)
   (let ((tflags (if (equal target "") nil (list "--target" target))))
     (at (run compiler
-             (append (flags) (append tflags (list "--file" "lib/db/embed_wasm_wal.aln" "--lib" "--out-obj" out))))
+             (append (flags) (append tflags (list "--file" "lib/db/embed_mods/embed_wasm_wal.aln" "--lib" "--out-obj" out))))
         0)))
 
 ;; Writes the export-c fixture and compiles it to the wasm32 --lib module at wasm.
@@ -124,7 +124,7 @@
                  (progn (write-stdout (at r 1)) (pass (cat "W13 " name " " version)))
                  (at r 0)))))))))
 
-;; Native, wasm32 and WASI --lib builds of lib/db/embed_wasm_wal.aln; returns the first failure message or "".
+;; Native, wasm32 and WASI --lib builds of lib/db/embed_mods/embed_wasm_wal.aln; returns the first failure message or "".
 (def- lib-checks ((compiler str) (dir str)) -> str (!io !fs-ro !exec)
   (let* ((e1 (build-lib compiler "" (cat dir "/wal.o")))
          (p1 (if (equal e1 "") (pass "W13 native --lib") e1))

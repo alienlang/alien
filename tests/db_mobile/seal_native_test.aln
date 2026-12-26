@@ -283,19 +283,19 @@
                     ", post-wipe: 0/0/0/0)"))
         t))))
 
-;; Locate Alien checkout root containing lib/db_mobile/profile_seal.aln.
+;; Locate Alien checkout root containing lib/db_mobile/profile_mods/profile_seal.aln.
 (def- find-root ((dir (? str))) -> (? str) !fs-ro
   (cond
     ((or (null dir) (equal dir "")) nil)
-    ((sh/file-p (sh/path-join dir "lib/db_mobile/profile_seal.aln")) dir)
+    ((sh/file-p (sh/path-join dir "lib/db_mobile/profile_mods/profile_seal.aln")) dir)
     (t (let ((p (sh/dirname dir)))
          (if (or (equal p dir) (equal p "")) nil (find-root p))))))
 
-;; Build and execute lib/db_mobile/profile_seal.aln (Wasm32) via Node WebAssembly.
+;; Build and execute lib/db_mobile/profile_mods/profile_seal.aln (Wasm32) via Node WebAssembly.
 (def- test-wasm-seal-profile ((root str) (wd str)) -> bool (!io !fs !fs-ro !exec)
   (let* ((alien (sh/path-join root "build/alien"))
          (wasm (sh/path-join wd "profile_seal.wasm"))
-         (src (sh/path-join root "lib/db_mobile/profile_seal.aln"))
+         (src (sh/path-join root "lib/db_mobile/profile_mods/profile_seal.aln"))
          (r-build (sh/exec-cmd (list alien "--target" "wasm32-unknown-unknown" "--lib" "--wasm-strip" "--wasm-no-eh"
                                      "--wasm-compact" "--lib-dir" (sh/path-join root "lib") "--out-obj" wasm
                                      "--file" src) nil)))
@@ -332,11 +332,11 @@
             (print (cat "  [profile_seal.wasm] adm_seal_self_test=0 " (s/rstrip-nl (at r-run 1))))
             t))))))
 
-;; Build and execute lib/db_mobile/profile_seal_native.aln (native .o) via a minimal C11 test driver.
+;; Build and execute lib/db_mobile/profile_mods/profile_seal_native.aln (native .o) via a minimal C11 test driver.
 (def- test-native-seal-profile ((root str) (wd str)) -> bool (!io !fs !fs-ro !exec)
   (let* ((alien (sh/path-join root "build/alien"))
          (obj (sh/path-join wd "profile_seal_native.o"))
-         (src (sh/path-join root "lib/db_mobile/profile_seal_native.aln"))
+         (src (sh/path-join root "lib/db_mobile/profile_mods/profile_seal_native.aln"))
          (r-build (sh/exec-cmd (list alien "--lib" "--lib-dir" (sh/path-join root "lib") "--out-obj" obj
                                      "--file" src) nil)))
     (chk (fx= (at r-build 0) 0) (cat "compile profile_seal_native.aln .o: " (at r-build 2)))

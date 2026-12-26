@@ -497,7 +497,7 @@
                    (print (cat "[INFO] Fixture written: " (str admh-bytes) " B; compiling benchmark arms..."))
                    (let* ((rc1 (sh/exec-cmd (list alien-bin "--target" "x86-64-linux" "--strict-types" "--strict-c-abi"
                                                   "-O2" "--lib" "--lib-dir" lib-dir
-                                                  "--file" (sh/path-join root "lib/db_mobile/profile_full_native.aln")
+                                                  "--file" (sh/path-join root "lib/db_mobile/profile_mods/profile_full_native.aln")
                                                   "--out-obj" full-obj) ""))
                           (rc1f (exec-chain rc1 (adm-leaf-argvs alien-bin root wd)))
                           (_hsrc (emit-admv-heap-arm-src heap-aln))

@@ -13,11 +13,11 @@
 (import sh :as sh)
 (import str :as s)
 
-;; Locate Alien checkout root containing lib/db_mobile/profile_core.aln.
+;; Locate Alien checkout root containing lib/db_mobile/profile_mods/profile_core.aln.
 (def- find-root ((dir (? str))) -> (? str) !fs-ro
   (cond
     ((or (null dir) (equal dir "")) nil)
-    ((sh/file-p (sh/path-join dir "lib/db_mobile/profile_core.aln")) dir)
+    ((sh/file-p (sh/path-join dir "lib/db_mobile/profile_mods/profile_core.aln")) dir)
     (t (let ((p (sh/dirname dir)))
          (if (or (equal p dir) (equal p "")) nil (find-root p))))))
 
@@ -186,19 +186,19 @@
              (lib-dir (sh/path-join root "lib"))
              (r0 (sh/exec-cmd (list alien-bin "--target" "wasm32" "--strict-types" "--strict-c-abi" "-O1" "--lib"
                                     "--wasm-strip" "--wasm-no-eh" "--wasm-compact" "--wasm-min-pages" "16"
-                                    "--lib-dir" lib-dir "--file" (sh/path-join root "lib/db_mobile/profile_local.aln")
+                                    "--lib-dir" lib-dir "--file" (sh/path-join root "lib/db_mobile/profile_mods/profile_local.aln")
                                     "--out-obj" (sh/path-join wd "profile_local.wasm")) ""))
              (r1 (sh/exec-cmd (list alien-bin "--target" "wasm32" "--strict-types" "--strict-c-abi" "-O1" "--lib"
                                     "--wasm-strip" "--wasm-no-eh" "--wasm-compact" "--wasm-min-pages" "16"
-                                    "--lib-dir" lib-dir "--file" (sh/path-join root "lib/db_mobile/profile_core.aln")
+                                    "--lib-dir" lib-dir "--file" (sh/path-join root "lib/db_mobile/profile_mods/profile_core.aln")
                                     "--out-obj" (sh/path-join wd "profile_core.wasm")) ""))
              (r2 (sh/exec-cmd (list alien-bin "--target" "wasm32" "--strict-types" "--strict-c-abi" "-O1" "--lib"
                                     "--wasm-strip" "--wasm-no-eh" "--wasm-compact" "--wasm-min-pages" "16"
-                                    "--lib-dir" lib-dir "--file" (sh/path-join root "lib/db_mobile/profile_search.aln")
+                                    "--lib-dir" lib-dir "--file" (sh/path-join root "lib/db_mobile/profile_mods/profile_search.aln")
                                     "--out-obj" (sh/path-join wd "profile_search.wasm")) ""))
              (r3 (sh/exec-cmd (list alien-bin "--target" "wasm32" "--strict-types" "--strict-c-abi" "-O1" "--lib"
                                     "--wasm-strip" "--wasm-no-eh" "--wasm-compact" "--wasm-min-pages" "16"
-                                    "--lib-dir" lib-dir "--file" (sh/path-join root "lib/db_mobile/profile_full.aln")
+                                    "--lib-dir" lib-dir "--file" (sh/path-join root "lib/db_mobile/profile_mods/profile_full.aln")
                                     "--out-obj" (sh/path-join wd "profile_full.wasm")) "")))
         (if (or (not (fx= (at r0 0) 0)) (not (fx= (at r1 0) 0)) (not (fx= (at r2 0) 0)) (not (fx= (at r3 0) 0)))
           (progn (print-err (cat "[FAIL] wasm32 profile compile: "

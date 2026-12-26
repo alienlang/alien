@@ -15,12 +15,12 @@
     (t (let ((p (sh/dirname dir)))
          (if (or (equal p dir) (equal p "")) nil (find-root p))))))
 
-;; Build all three Web wasm32 profile binaries into wd via ext/db_mobile/web/build_wasm.aln.
+;; Build all Web wasm32 binaries into wd via ext/db_mobile/web/build_wasm.aln, started in wd: it must work from any folder.
 (def- build-web-wasms ((root str) (wd str)) -> i64 (!io !exec !try)
   (let* ((alien-run (sh/path-join root "build/alien-run"))
          (lib-dir (sh/path-join root "lib"))
          (builder (sh/path-join root "ext/db_mobile/web/build_wasm.aln"))
-         (r (sh/exec-cmd (list alien-run "--lib-dir" lib-dir builder "--out-dir" wd) "")))
+         (r (sh/exec-in-dir wd nil (list alien-run "--lib-dir" lib-dir builder "--out-dir" wd) "")))
     (if (fx= (at r 0) 0)
       0
       (progn (print-err (cat "[FAIL] web_sdk_runner_test build_wasm: " (cat (at r 1) (at r 2)))) 1))))

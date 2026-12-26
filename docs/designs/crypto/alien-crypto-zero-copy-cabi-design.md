@@ -31,7 +31,7 @@ The unverified claim from the earlier session is **confirmed as real, large, and
 
 ### 1.1 Existing `export-c` Wrappers
 
-- **Zero pre-built C-ABI crypto wrappers exist in `lib/crypto*.aln`.** A repository-wide `git grep "export-c" lib/` confirms that no module in `lib/crypto*.aln` defines `(export-c ...)` entry points. The only crypto-adjacent C-ABI exports are application-specific AlienDB Mobile frame sealing exports in `lib/db_mobile/profile_seal*.aln` (`adm_seal_*`) and a test fixture in `tests/crypto/secret_slot_mt_lib_test.aln`.
+- **Zero pre-built C-ABI crypto wrappers exist in `lib/crypto*.aln`.** A repository-wide `git grep "export-c" lib/` confirms that no module in `lib/crypto*.aln` defines `(export-c ...)` entry points. The only crypto-adjacent C-ABI exports are application-specific AlienDB Mobile frame sealing exports in `lib/db_mobile/profile_mods/profile_seal*.aln` (`adm_seal_*`) and a test fixture in `tests/crypto/secret_slot_mt_lib_test.aln`.
 - A C caller embedding Alien crypto via `--lib` must author a custom `.aln` facade exporting wrappers around the compiler builtins:
   - `bytes-aes128-gcm-seal`, `bytes-aes128-gcm-open`, `bytes-aes256-gcm-seal`, `bytes-aes256-gcm-open` (`src/air/rt/xa_air_rt_w1_data_aead.aln:860-874`)
   - `bytes-chacha20-poly1305-seal`, `bytes-chacha20-poly1305-open` (`src/air/rt/xa_air_rt_w1_data_aead.aln:925-985`)
