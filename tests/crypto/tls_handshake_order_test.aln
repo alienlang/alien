@@ -1,0 +1,1320 @@
+#!/usr/bin/env alien-run
+;;; tests/crypto/tls_handshake_order_test.aln -- TLS 1.3 handshake message order, for every TLS and QUIC endpoint in lib/
+;;;
+;;; At each stage of a handshake this sends every message type that is not allowed there and requires the endpoint to
+;;; refuse it at once. A scripted peer with real X25519 shares, a CA -> intermediate -> leaf chain and its own key
+;;; schedule builds each message for the transcript so far, so a wrong message carries a valid signature or MAC and only
+;;; the order check can refuse it. One wrong type per stage covers omitted, repeated, swapped, early and
+;;; post-handshake messages: each is some type arriving at a stage that does not allow it.
+;;;   - lib/acr_tls_sansio_core.aln (client): all 256 types per stage, four record layouts, with and without
+;;;     HelloRetryRequest and client authentication.
+;;;   - lib/acr_tls.aln (client and server, over loopback sockets): also PSK resumption, where Certificate and
+;;;     CertificateVerify are refused. Each case is repeated with only the message's first byte.
+;;;   - lib/acr_quic_tx.aln (dispatch of lib/acr_quic.aln, client and server): all types in all packet number spaces.
+;;;   - lib/acr_quic_sansio_core.aln (client). It may put a refusal off until it holds a whole flight of four messages.
+;;; Also: messages that straddle a key change, application data before completion, and post-handshake messages sent early.
+;;;
+;;; RFC 8446 Section 4 requires the unexpected_message alert for a message out of order. lib/acr_quic.aln reports it as
+;;; 0x010a, which is checked; at an old encryption level it should be PROTOCOL_VIOLATION, which passes too. A socket endpoint
+;;; must close the connection itself, at once and in good order, and any alert it sends first must be that one. The
+;;; sans-I/O clients have no alert to send, so their error is checked.
+;;; Legal messages that an endpoint does not support are not order errors. Section 5 reports them as unsupported features,
+;;; and passes either way: a first HelloRetryRequest, CertificateRequest and 1-RTT NewSessionTicket for the QUIC clients,
+;;; and a first HelloRetryRequest with only a cookie and some positions of ChangeCipherSpec for the socket endpoints.
+;;;
+;;; Run from the repository root: build/alien-run --lib-dir lib tests/crypto/tls_handshake_order_test.aln
+;;; It rebuilds itself with --acr at -O1 and -O2 and runs the pure and socket parts of each binary.
+
+(import result :as r)
+(import sh :as sh)
+(import crypto :as c)
+(import acr_net :as net)
+(import acr_tls :as tls)
+(import acr_tls_crypto :as tc)
+(import acr_tls_msg :as tm)
+(import acr_tls_pqc :as pqc)
+(import acr_tls_psk :as psk)
+(import acr_tls_sansio_core :as core)
+(import acr_quic_crypto :as qc)
+(import acr_quic_sansio_core :as qso)
+(import acr_quic_tx :as qtx)
+(import acr_quic_wire :as w)
+(import x509 :as x509)
+(import x509_ext :as xext)
+
+;; Stop the run with the failing case's name.
+(def- check ((ok bool) (what str)) -> bool
+  (if ok t (error (cat "FAIL " what))))
+
+;; The same, counted: 1 for a case that ran and passed. Every reported total is a sum of these.
+(def- ran ((ok bool) (what str)) -> i64 (progn (check ok what) 1))
+
+;; Sum of case counts.
+(def- total ((xs (list i64))) -> i64 (if (null xs) 0 (fx+ (car xs) (total (cdr xs)))))
+
+;; Unwrap a Result fixture value.
+(def- must ((v (r/Result str str)) (what str)) -> str
+  (match v ((r/Ok x) x) ((r/Err e) (error (cat what ": " e)))))
+
+;; Unwrap an optional fixture value.
+(def- (need a) ((v (? a)) (what str)) -> a
+  (if (null v) (error (cat "missing " what)) v))
+
+;; ---- 1. Fixtures: a CA -> intermediate -> leaf chain and one valid message of every handshake type ----
+
+;; Trusted root, leaf-first server chain with its Ed25519 seed, and a client certificate from the same root.
+(struct Pki (root str) (chain (list str)) (seed str) (cli-der str) (cli-seed str))
+
+;; Raw public key of an Ed25519 seed.
+(def- pub-of ((seed str)) -> str (must (c/ed25519-public-key seed) "pub"))
+
+;; Certificate for subject (cn, seed) signed by issuer (icn, iseed); a leaf gets SAN = cn and one key purpose. Valid until
+;; 2100, because the socket endpoints check it against the real clock.
+(def- issue ((serial int) (cn str) (seed str) (icn str) (iseed str) (ca bool) (eku str)) -> str
+  (must (x509/x509-build-cert
+          (x509/make-certbuildspec serial (list (cons "CN" cn)) (list (cons "CN" icn)) 1700000000 4102444800
+            ca nil 0 (if ca (xext/ku-key-cert-sign) (xext/ku-digital-signature))
+            (if ca nil (list eku)) (if ca nil (list cn)) nil nil nil nil nil nil nil)
+          (xext/PkEd25519 (pub-of seed)) (x509/PrivEd25519 iseed (pub-of iseed)))
+        (cat "issue " cn)))
+
+;; The PKI every section shares.
+(def- mk-pki () -> Pki
+  (let* ((rs (sha256 "order-root")) (is (sha256 "order-inter")) (ls (sha256 "order-leaf")) (cs (sha256 "order-client")))
+    (make-pki (issue 1 "Order Root" rs "Order Root" rs t "")
+              (list (issue 3 "order.example" ls "Order Inter" is nil (xext/oid-eku-server-auth))
+                    (issue 2 "Order Inter" is "Order Root" rs t ""))
+              ls (issue 4 "client.example" cs "Order Root" rs nil (xext/oid-eku-client-auth)) cs)))
+
+;; Frame a handshake message.
+(def- hs-frame ((typ i64) (body str)) -> str
+  (cat (bytes-byte typ) (tc/bytes-u24-be (len body)) body))
+
+;; CertificateVerify by seed over transcript tr in the server or client context.
+(def- mk-cv ((seed str) (tr str) (client bool)) -> str
+  (hs-frame 15 (cat (tc/bytes-u16-be 2055) (tc/bytes-u16-be 64)
+                    (must (c/ed25519-sign seed (tm/tls-cv-context (tc/tls-th 4865 tr) client)) "sign"))))
+
+;; HelloRetryRequest naming no group: only a cookie, so it is legal after any ClientHello.
+(def- mk-hrr () -> str
+  (let ((exts (cat (tc/bytes-u16-be 43) (tc/bytes-u16-be 2) (tc/bytes-u16-be 772)
+                   (tc/bytes-u16-be 44) (tc/bytes-u16-be 8) (tc/bytes-u16-be 6) "cookie")))
+    (hs-frame 2 (cat (tc/bytes-u16-be 771) (tm/tls-hrr-random) (bytes-byte 0) (tc/bytes-u16-be 4865) (bytes-byte 0)
+                     (tc/bytes-u16-be (len exts)) exts))))
+
+;; X25519 secret and public share of the scripted peer.
+(def- peer-sk () -> str (sha256 "order-peer-x25519"))
+(def- peer-pk () -> str (must (c/x25519-base (peer-sk)) "x25519"))
+
+;; Pseudo type for HelloRetryRequest, which shares type 2 with ServerHello.
+(def- hrr-type () -> i64 258)
+
+;; Pseudo type for the empty client Certificate of a client that has none.
+(def- no-cert-type () -> i64 267)
+
+;; A message of type typ that would be valid right now: signatures and Finished cover transcript tr, and base is
+;; the sender's handshake traffic secret. Types without a TLS 1.3 body are sent empty.
+(def- msg-of ((k Pki) (client bool) (tr str) (base str) (typ i64)) -> str
+  (cond
+    ((fx= typ 1) (tm/tls-build-client-hello (sha256 "ch") (list (cons 29 (peer-pk))) "order.example" (list 4865) nil))
+    ((fx= typ 2) (tm/tls-build-server-hello (sha256 "sh") 29 (peer-pk) "" 4865))
+    ((fx= typ (hrr-type)) (mk-hrr))
+    ((fx= typ 4) (psk/tls-psk-build-nst 3600 7 "nonce" "ticket"))
+    ((fx= typ 8) (tm/tls-build-ee ""))
+    ((fx= typ 11) (tm/tls-build-cert (if client (list (pki-cli-der k)) (pki-chain k))))
+    ((fx= typ (no-cert-type)) (tm/tls-build-cert nil))
+    ((fx= typ 13) (tm/tls-build-cert-request))
+    ((fx= typ 15) (mk-cv (if client (pki-cli-seed k) (pki-seed k)) tr client))
+    ((fx= typ 20) (tm/tls-build-finished base (tc/tls-th 4865 tr)))
+    ((fx= typ 24) (hs-frame 24 (bytes-byte 0)))
+    ((fx= typ 254) (hs-frame 254 (sha256 tr)))
+    (t (hs-frame typ ""))))
+
+;; Every defined or once-assigned handshake type, plus HelloRetryRequest and two unassigned values.
+(def- known-types () -> (list i64)
+  (list 0 1 2 (hrr-type) 3 4 5 6 8 11 12 13 14 15 16 20 21 22 24 25 67 99 254 255))
+
+;; lo..hi as a list.
+(def- range ((lo i64) (hi i64) (acc (list i64))) -> (list i64)
+  (if (fx< hi lo) acc (range lo (fx- hi 1) (cons hi acc))))
+
+;; All 256 wire types plus HelloRetryRequest.
+(def- all-types () -> (list i64) (cons (hrr-type) (range 0 255 nil)))
+
+;; Names of a type list for failure messages.
+(def- show ((ts (list i64))) -> str
+  (if (null ts) "" (cat (str (car ts)) (if (null (cdr ts)) "" ",") (show (cdr ts)))))
+
+;; Encrypt body as inner content type ict under traffic secret sec.
+(def- seal ((sec str) (seq i64) (ict i64) (body str)) -> str
+  (let* ((inner (cat body (bytes-byte ict)))
+         (hdr (tm/tls-header 23 (fx+ (len inner) 16))))
+    (cat hdr (pqc/tls-record-seal (tc/tls-traffic-key 4865 sec)
+               (core/sansio-tls-nonce (tc/tls-traffic-iv 4865 sec) seq) hdr inner))))
+
+;; Decrypt one record; nil when it does not authenticate.
+(def- unseal ((sec str) (seq i64) (rec str)) -> (? str)
+  (pqc/tls-record-open (tc/tls-traffic-key 4865 sec) (core/sansio-tls-nonce (tc/tls-traffic-iv 4865 sec) seq)
+    (sub rec 0 5) (sub rec 5 (len rec))))
+
+;; Plaintext handshake record.
+(def- plain ((ct i64) (body str)) -> str (cat (tm/tls-header ct (len body)) body))
+
+;; ---- 2. Sans-I/O TLS client (lib/acr_tls_sansio_core.aln) against a scripted server ----
+
+;; Client context ready for the encrypted flight, the server's transcript and handshake secrets.
+(struct Cli (ctx core/SansIoCoreCtx) (tr str) (hk (map sym str)))
+
+;; CA mode, X25519 only.
+(def- cli-cfg ((k Pki)) -> core/SansIoCfg
+  (core/make-sansiocfg 1 2 "order.example" "" (list (pki-root k)) nil 100))
+
+;; Client credential, so CertificateRequest runs the client authentication path.
+(def- cli-cred ((k Pki)) -> core/SansIoClientCred
+  (core/make-sansioclientcred (pki-cli-der k) (pki-cli-seed k)))
+
+;; Give the client one buffer of records.
+(def- feed ((k Pki) (ctx core/SansIoCoreCtx) (buf str)) -> core/SansIoStep
+  (core/sansio-on-hs-record-mtls ctx (cli-cfg k) (cli-cred k) buf 3 1750000000000 1750000005000 8192))
+
+;; Context to continue with, or an error naming the step that should have been accepted.
+(def- must-ok ((st core/SansIoStep) (what str)) -> core/SansIoCoreCtx
+  (match st
+    ((core/SansStepOk c1 _ _) c1)
+    ((core/SansStepFatal _ e) (error (cat what ": refused " e)))
+    (_ (error (cat what ": unexpected step")))))
+
+;; Fresh client (context . ClientHello message).
+(def- cli-start ((k Pki)) -> (pair core/SansIoCoreCtx str)
+  (match (core/sansio-init-ch (cli-cfg k) (sha256 "order-client-seed") 4096)
+    ((r/Ok p) (cons (car p) (sub (cdr p) 5 (len (cdr p)))))
+    ((r/Err e) (error (cat "init-ch: " e)))))
+
+;; Client waiting for ServerHello after a HelloRetryRequest, with the transcript up to its second ClientHello.
+(def- cli-hrr ((k Pki)) -> (pair core/SansIoCoreCtx str)
+  (let* ((s (cli-start k)))
+    (match (feed k (car s) (plain 22 (mk-hrr)))
+      ((core/SansStepOk c1 ch2 _)
+       (cons c1 (cat (hs-frame 254 (sha256 (cdr s))) (mk-hrr) (sub ch2 5 (len ch2)))))
+      (_ (error "HelloRetryRequest refused")))))
+
+;; The client's X25519 share: its only key_share entry.
+(def- cli-share ((ch str)) -> str
+  (let ((i (string-find ch (cat (tc/bytes-u16-be 51) (tc/bytes-u16-be 38) (tc/bytes-u16-be 36) (tc/bytes-u16-be 29)) 0)))
+    (if (fx< i 0) (error "no X25519 share") (sub ch (fx+ i 10) (fx+ i 42)))))
+
+;; Client that has accepted ServerHello, directly or after a HelloRetryRequest.
+(def- cli-hello ((k Pki) (hrr bool)) -> Cli
+  (let* ((s (if hrr (cli-hrr k) (cli-start k)))
+         (sh (msg-of k nil "" "" 2))
+         (tr (cat (cdr s) sh))
+         (shared (must (c/x25519 (peer-sk) (cli-share (cdr s))) "ecdh")))
+    (make-cli (must-ok (feed k (car s) (plain 22 sh)) "ServerHello") tr
+              (psk/tls-psk-derive-hs-secrets "" shared (tc/tls-th 4865 tr) 4865))))
+
+;; Messages for the types ts, each valid for the transcript that the ones before it leave.
+(def- script ((k Pki) (tr str) (base str) (ts (list i64)) (acc (list str))) -> (list str)
+  (if (null ts) (reverse acc)
+    (let ((m (msg-of k nil tr base (car ts))))
+      (script k (cat tr m) base (cdr ts) (cons m acc)))))
+
+;; Seal each piece in its own record.
+(def- seal-all ((sec str) (seq i64) (xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc) (seal-all sec (fx+ seq 1) (cdr xs) (cons (seal sec seq 22 (car xs)) acc))))
+
+;; Cut every message after its third byte, inside the header.
+(def- halves ((ms (list str)) (acc (list str))) -> (list str)
+  (if (null ms) (reverse acc)
+    (halves (cdr ms) (cons (sub (car ms) 3 (len (car ms))) (cons (sub (car ms) 0 3) acc)))))
+
+;; Client input buffers for messages ms. Layout 0: one record per call. 1: one record per message, one call.
+;; 2: one record. 3: every message split over two records.
+(def- layout ((mode i64) (sec str) (ms (list str))) -> (list str)
+  (cond
+    ((fx= mode 0) (seal-all sec 0 ms nil))
+    ((fx= mode 1) (list (bytes-concat (seal-all sec 0 ms nil))))
+    ((fx= mode 2) (list (seal sec 0 22 (bytes-concat ms))))
+    (t (seal-all sec 0 (halves ms nil) nil))))
+
+;; Feed buffers in order. Everything before the last must be accepted; the verdict is the last one's: "ok", "done",
+;; "retry", or "fatal CODE", with "fatal-live CODE" when a handshake key slot survived the failure.
+(def- drive ((k Pki) (ctx core/SansIoCoreCtx) (bufs (list str))) -> str
+  (let ((sl (core/sansiocorectx-slot-handle ctx)))
+    (match (feed k ctx (car bufs))
+      ((core/SansStepOk c1 _ _)
+       (if (null (cdr bufs)) (progn (core/sansio-scrub-ctx! c1) "ok") (drive k c1 (cdr bufs))))
+      ((core/SansStepDone c1 _ _) (progn (core/sansio-scrub-ctx! c1) (if (null (cdr bufs)) "done" "early done")))
+      ((core/SansStepRetry c1 _) (progn (core/sansio-scrub-ctx! c1) "retry"))
+      ((core/SansStepFatal _ e)
+       (if (null (cdr bufs)) (cat (if (secret-slot-live-p sl) "fatal-live " "fatal ") e) (cat "early " e))))))
+
+;; A receiver stage: the messages that lead to it and the types allowed next.
+(struct Stage (name str) (prefix (list i64)) (allowed (list i64)))
+
+;; Client stages between ServerHello and completion (RFC 8446 Sections 2 and 4.4, no PSK offered).
+(def- cli-stages () -> (list Stage)
+  (list (make-stage "after ServerHello" nil (list 8))
+        (make-stage "after EncryptedExtensions" (list 8) (list 11 13))
+        (make-stage "after CertificateRequest" (list 8 13) (list 11))
+        (make-stage "after Certificate" (list 8 11) (list 15))
+        (make-stage "after Certificate (client auth)" (list 8 13 11) (list 15))
+        (make-stage "after CertificateVerify" (list 8 11 15) (list 20))
+        (make-stage "after CertificateVerify (client auth)" (list 8 13 11 15) (list 20))))
+
+;; At stage s, send each type of ts next: allowed ones advance, the rest are an order error at once.
+(def- cli-sweep ((k Pki) (hrr bool) (mode i64) (s Stage) (ts (list i64)) (n i64)) -> i64
+  (if (null ts) n
+    (let* ((cl (cli-hello k hrr)) (typ (car ts)) (sec (get (cli-hk cl) 's-hs))
+           (ms (script k (cli-tr cl) sec (append (stage-prefix s) (list typ)) nil))
+           (got (drive k (cli-ctx cl) (layout mode sec ms)))
+           (want (cond ((not (member typ (stage-allowed s))) "fatal ERR_NET_PROTO") ((fx= typ 20) "done") (t "ok"))))
+      (check (equal got want)
+        (cat "client " (stage-name s) (if hrr " (HRR)" "") ", layout " (str mode) ", type " (str typ) ": " got))
+      (cli-sweep k hrr mode s (cdr ts) (fx+ n 1)))))
+
+;; All 256 types with one record per call, then the known types in every other layout and after a retry.
+(def- cli-sweeps ((k Pki) (ss (list Stage)) (n i64)) -> i64
+  (if (null ss) n
+    (let ((s (car ss)))
+      (cli-sweeps k (cdr ss)
+        (->> n
+          (cli-sweep k nil 0 s (all-types))
+          (cli-sweep k nil 1 s (known-types))
+          (cli-sweep k nil 2 s (known-types))
+          (cli-sweep k nil 3 s (known-types))
+          (cli-sweep k t 0 s (known-types)))))))
+
+;; Verdict for one buffer given to the client at stage s.
+(def- cli-probe ((k Pki) (s Stage) (buf-of (fn (Cli str i64) str))) -> str
+  (let* ((cl (cli-hello k nil)) (sec (get (cli-hk cl) 's-hs))
+         (ms (script k (cli-tr cl) sec (stage-prefix s) nil))
+         (cl2 (make-cli (cli-ctx cl) (cat (cli-tr cl) (bytes-concat ms)) (cli-hk cl))))
+    (drive k (cli-ctx cl) (append (seal-all sec 0 ms nil) (list (funcall buf-of cl2 sec (len ms)))))))
+
+;; Flip the last byte of s.
+(def- corrupt ((s str)) -> str
+  (let ((n (fx- (len s) 1))) (cat (sub s 0 n) (bytes-byte (fxxor (byte s n) 1)))))
+
+;; At every encrypted stage: Finished with a wrong MAC is still an order error (the order check runs first), and so
+;; are application data, even with the right message as its content, and the right message sent in the clear.
+(def- cli-stage-probes ((k Pki) (ss (list Stage)) (n i64)) -> i64
+  (if (null ss) n
+    (let* ((s (car ss)) (fin (member 20 (stage-allowed s))) (next (car (stage-allowed s))) (what (cat "client " (stage-name s) ": ")))
+      (cli-stage-probes k (cdr ss) (fx+ n (total (list
+      (ran (equal (cli-probe k s (lambda ((cl Cli) (sec str) (seq i64)) -> str
+                                     (seal sec seq 22 (corrupt (msg-of k nil (cli-tr cl) sec 20)))))
+                    (if fin "fatal ERR_TLS_BAD_RECORD_MAC" "fatal ERR_NET_PROTO"))
+        (cat what "Finished with a wrong MAC"))
+      (ran (equal (cli-probe k s (lambda ((cl Cli) (sec str) (seq i64)) -> str
+                                     (seal sec seq 23 (msg-of k nil (cli-tr cl) sec next))))
+                    "fatal ERR_NET_PROTO")
+        (cat what "application data"))
+      (ran (equal (cli-probe k s (lambda ((cl Cli) (sec str) (seq i64)) -> str
+                                     (plain 22 (msg-of k nil (cli-tr cl) sec next))))
+                    "fatal ERR_NET_PROTO")
+        (cat what "next message in the clear"))
+      (ran (equal (cli-probe k s (lambda ((cl Cli) (sec str) (seq i64)) -> str (plain 23 "early data early data")))
+                    "fatal ERR_TLS_BAD_RECORD_MAC")
+        (cat what "unencrypted application data")))))))))
+
+;; The application API refuses to seal or open while the handshake is unfinished.
+(def- cli-early-app ((k Pki)) -> i64
+  (let* ((c1 (car (cli-start k))) (c2 (car (cli-hrr k))) (c3 (cli-ctx (cli-hello k nil)))
+         (sealed (lambda ((c core/SansIoCoreCtx)) -> bool
+                   (match (core/sansio-seal-app c "early" 256) ((core/SansStepRetry _ e) (not (equal e "ERR_STATE"))) (_ t))))
+         (opened (lambda ((c core/SansIoCoreCtx)) -> bool
+                   (match (core/sansio-open-app c (seal (sha256 "x") 0 23 "early") 256)
+                     ((core/SansStepFatal _ e) (not (equal e "ERR_STATE"))) (_ t)))))
+    (total (list
+      (ran (not (funcall sealed c1)) "client: sealed application data before ServerHello")
+      (ran (not (funcall sealed c2)) "client: sealed application data after HelloRetryRequest")
+      (ran (not (funcall sealed c3)) "client: sealed application data after ServerHello")
+      (ran (not (funcall opened c1)) "client: opened application data before ServerHello")
+      (ran (not (funcall opened c2)) "client: opened application data after HelloRetryRequest")
+      (ran (not (funcall opened c3)) "client: opened application data after ServerHello")))))
+
+;; Replace the type byte, keeping a well-formed body.
+(def- retype ((m str) (typ i64)) -> str (cat (bytes-byte typ) (sub m 1 (len m))))
+
+;; Plaintext stages, before (hrr nil) and after a HelloRetryRequest: only ServerHello, or a first HelloRetryRequest, is
+;; accepted. Each type is sent with its own body, with a valid ServerHello body and with a valid HelloRetryRequest body.
+(def- cli-plain-sweep ((k Pki) (hrr bool) (ts (list i64)) (n i64)) -> i64
+  (if (null ts) n
+    (let* ((typ (car ts)) (fresh (lambda () -> core/SansIoCoreCtx (car (if hrr (cli-hrr k) (cli-start k)))))
+           (ok (or (fx= typ 2) (and (fx= typ (hrr-type)) (not hrr)))) (want (if ok "ok" "fatal ERR_NET_PROTO"))
+           (m (msg-of k nil "" (sha256 "x") typ))
+           (what (cat "client before ServerHello" (if hrr " (after HRR)" "") ", type " (str typ) ": ")))
+      (cli-plain-sweep k hrr (cdr ts)
+        (total (list n
+          (ran (equal (drive k (funcall fresh) (list (plain 22 m))) want) (cat what "own body"))
+          (if (fx> typ 255) 0
+            (ran (equal (drive k (funcall fresh) (list (plain 22 (retype (msg-of k nil "" "" 2) typ)))) want)
+              (cat what "ServerHello body")))
+          (if (fx> typ 255) 0
+            (ran (equal (drive k (funcall fresh) (list (plain 22 (retype (mk-hrr) typ))))
+                        (if (and (fx= typ 2) (not hrr)) "ok" "fatal ERR_NET_PROTO"))
+              (cat what "HelloRetryRequest body")))))))))
+
+;; ServerHello that selects a PSK this client never offered.
+(def- sh-psk () -> str (tm/tls-build-server-hello-psk (sha256 "sh") 29 (peer-pk) "" 4865 0))
+
+;; Message m with its length field off by d, so that it claims to end before or after the bytes that are there.
+(def- relen ((m str) (d i64)) -> str
+  (cat (sub m 0 1) (tc/bytes-u24-be (fx+ (tc/u24-be-at m 1) d)) (sub m 4 (len m))))
+
+;; Records and messages that straddle a key change, or arrive before the client could have answered.
+(def- cli-boundaries ((k Pki)) -> i64
+  (let* ((ee (tm/tls-build-ee "")) (sh (msg-of k nil "" "" 2)) (nst (msg-of k nil "" "" 4)) (ku (msg-of k nil "" "" 24))
+         (flight (list 8 11 15 20))
+         (first (lambda ((hrr bool) (buf str) (what str)) -> i64
+                  (ran (equal (drive k (car (if hrr (cli-hrr k) (cli-start k))) (list buf)) "fatal ERR_NET_PROTO") what)))
+         (last (lambda ((tail str) (what str)) -> i64
+                 (let* ((cl (cli-hello k nil)) (sec (get (cli-hk cl) 's-hs))
+                        (ms (script k (cli-tr cl) sec flight nil)))
+                   (ran (equal (drive k (cli-ctx cl) (list (seal sec 0 22 (cat (bytes-concat ms) tail)))) "fatal ERR_NET_PROTO")
+                     what)))))
+    (total (list
+    (funcall first nil (plain 22 (cat sh (sub ee 0 2))) "client: EncryptedExtensions started before the key change")
+    (funcall first nil (plain 22 (cat sh ee)) "client: EncryptedExtensions in the ServerHello record")
+    (funcall first t (plain 22 (cat sh (sub ee 0 2))) "client: the same after HelloRetryRequest")
+    (funcall first nil (plain 22 (relen sh 1)) "client: ServerHello that claims to go on after the key change")
+    (funcall first nil (plain 22 (relen sh -1)) "client: ServerHello longer than it claims")
+    (funcall first nil (plain 22 (relen (cat sh "x") 1)) "client: ServerHello with a byte after its extensions")
+    (funcall first nil (plain 22 (relen (mk-hrr) 1)) "client: HelloRetryRequest that claims to go on")
+    (funcall first nil (plain 22 (sh-psk)) "client: PSK selected without an offer")
+    (funcall first nil (plain 23 "early data early data") "client: application data before ServerHello")
+    (funcall first nil (cat (plain 22 (mk-hrr)) (plain 22 sh)) "client: ServerHello sent with the HelloRetryRequest")
+    (funcall first nil (plain 23 sh) "client: ServerHello in an application data record")
+    (let* ((cl (cli-hello k nil)) (sec (get (cli-hk cl) 's-hs)) (ms (script k (cli-tr cl) sec flight nil)))
+      (ran (equal (drive k (cli-ctx cl) (list (cat (seal sec 0 22 (bytes-concat ms)) (seal sec 1 22 nst)))) "fatal ERR_NET_PROTO")
+        "client: handshake record after Finished in one call"))
+    (funcall last (sub nst 0 1) "client: NewSessionTicket started before the key change")
+    (funcall last nst "client: NewSessionTicket in the Finished record")
+    (funcall last ku "client: KeyUpdate in the Finished record")))))
+
+;; Completed client and the server's application traffic secret.
+(def- cli-ready ((k Pki)) -> (pair core/SansIoCoreCtx str)
+  (let* ((cl (cli-hello k nil)) (sec (get (cli-hk cl) 's-hs))
+         (all (bytes-concat (script k (cli-tr cl) sec (list 8 11 15 20) nil))))
+    (match (feed k (cli-ctx cl) (seal sec 0 22 all))
+      ((core/SansStepDone c1 _ _)
+       (cons c1 (get (tc/tls13-derive-app-secrets (get (cli-hk cl) 'hs-secret) (tc/tls-th 4865 (cat (cli-tr cl) all)) 4865)
+                  's-ap)))
+      (_ (error "client did not finish")))))
+
+;; After Finished only NewSessionTicket and KeyUpdate are accepted, and the handshake entry point is closed. Each type
+;; is also sent with a valid NewSessionTicket body and a valid KeyUpdate body.
+(def- cli-ready-sweep ((k Pki) (ts (list i64)) (n i64)) -> i64
+  (if (null ts) n
+    (let* ((typ (car ts)) (m (msg-of k nil "" (sha256 "x") typ)) (wire (if (fx> typ 255) 2 typ))
+           (open (lambda ((body str)) -> str
+                   (let ((p (cli-ready k)))
+                     (match (core/sansio-open-app (car p) (seal (cdr p) 0 22 body) 256)
+                       ((core/SansStepOk c1 _ _) (progn (core/sansio-scrub-ctx! c1) "ok"))
+                       ((core/SansStepFatal _ e) e) (_ "other")))))
+           (own (funcall open m)) (nst (funcall open (retype (msg-of k nil "" "" 4) wire)))
+           (ku (funcall open (retype (msg-of k nil "" "" 24) wire))) (p (cli-ready k))
+           (what (cat "client after Finished, type " (str typ) ": ")))
+      (cli-ready-sweep k (cdr ts)
+        (total (list n
+          (ran (equal own (if (member typ (list 4 24)) "ok" "ERR_NET_PROTO")) (cat what own))
+          (ran (equal nst (if (fx= typ 4) "ok" "ERR_NET_PROTO")) (cat what "NewSessionTicket body " nst))
+          (ran (equal ku (if (fx= typ 24) "ok" "ERR_NET_PROTO")) (cat what "KeyUpdate body " ku))
+          (ran (equal (drive k (car p) (list (seal (cdr p) 0 22 m))) "fatal ERR_STATE") (cat what "handshake entry point"))))))))
+
+;; Key updates must end their record: nothing may follow in the old keys.
+(def- cli-ready-boundaries ((k Pki)) -> i64
+  (let* ((nst (msg-of k nil "" "" 4)) (ku (msg-of k nil "" "" 24))
+         (refused (lambda ((body str) (what str)) -> i64
+                    (let ((p (cli-ready k)))
+                      (ran (match (core/sansio-open-app (car p) (seal (cdr p) 0 22 body) 256)
+                               ((core/SansStepFatal _ e) (equal e "ERR_NET_PROTO")) (_ nil)) what)))))
+    (total (list
+      (funcall refused (cat ku (sub nst 0 3)) "client: message started before a KeyUpdate key change")
+      (funcall refused (cat ku nst) "client: ticket after KeyUpdate in one record")
+      (funcall refused (cat ku ku) "client: two KeyUpdates in one record")))))
+
+;; Section 2 total.
+(def- run-sansio ((k Pki)) -> i64
+  (->> (cli-sweeps k (cli-stages) 0)
+    (cli-stage-probes k (cli-stages))
+    (cli-plain-sweep k nil (all-types))
+    (cli-plain-sweep k t (all-types))
+    (cli-ready-sweep k (all-types))
+    (fx+ (fx+ (cli-early-app k) (fx+ (cli-boundaries k) (cli-ready-boundaries k))))))
+
+;; ---- 3. QUIC: the dispatch of lib/acr_quic.aln (client and server) and lib/acr_quic_sansio_core.aln (client) ----
+
+;; Server signing seed of the QUIC endpoints under test.
+(def- q-seed () -> str (sha256 "order-quic-server"))
+
+;; Our transport parameters, for the client or the server.
+(def- q-tp ((client bool)) -> str (w/encode-tp-raw client "origdcid" "peerscid" 30000 65536 65536 8 nil))
+
+;; Handshake state before the first message: step 0 for a client, 10 for a server.
+(def- q-hs ((client bool)) -> w/QHs
+  (let ((priv (sha256 (if client "order-quic-c" "order-quic-s"))))
+    (w/make-qhs priv (pub-of priv) (sha256 "order-quic-random") "" "" "" "" "" (if client 0 10) 4865 4865)))
+
+;; Dispatch raw as message type mt in packet number space i.
+(def- q-step ((client bool) (i i64) (mt i64) (hs w/QHs) (raw str)) -> qtx/HsStepRes
+  (qtx/hs-step-msg client i mt hs (w/make-qflow 0 0 65536 0 0 0 0 0 0 0 0 0 0 0 8 8 0 0 2 nil nil 1200)
+    "h3" (if client "" (q-seed)) (if client "" (pub-of (q-seed))) "peerscid" "origdcid" (q-tp nil)
+    (sub raw 4 (len raw)) raw))
+
+;; State after a message that must be accepted.
+(def- q-next ((client bool) (i i64) (hs w/QHs) (raw str)) -> w/QHs
+  (let ((res (q-step client i (byte raw 0) hs raw)))
+    (check (fx< (qtx/hsstepres-err res) 0) (cat "QUIC message refused: " (qtx/hsstepres-reason res)))
+    (qtx/hsstepres-hs res)))
+
+;; The QUIC client's ClientHello.
+(def- q-ch () -> str
+  (let ((hs (q-hs t))) (qc/quic-build-ch (w/qhs-random hs) (w/qhs-priv hs) "h3" (q-tp t) 4865)))
+
+;; A QUIC message of type typ valid in state hs, whose peer signs with traffic secret base.
+(def- q-msg-of ((k Pki) (hs w/QHs) (base str) (typ i64)) -> str
+  (let ((tr (w/qhs-transcript hs)))
+    (cond
+      ((fx= typ 1) (q-ch))
+      ((fx= typ 8) (qc/tls-build-ee "h3" (q-tp nil)))
+      ((fx= typ 11) (qc/tls-build-cert (qc/quic-server-cert (q-seed) (pub-of (q-seed)))))
+      ((fx= typ 15) (mk-cv (q-seed) tr nil))
+      (t (msg-of k nil tr (if (equal base "") (sha256 "x") base) typ)))))
+
+;; True when err refuses a misplaced message in space i at handshake step: CRYPTO_ERROR 0x010a, the unexpected_message
+;; alert (RFC 9001 Section 4.8). For new data at an encryption level the handshake has left, Section 4.1.3 requires
+;; PROTOCOL_VIOLATION (0x0a) instead, so either code passes there; section 5 reports which one is used.
+(def- q-refused ((err i64) (step i64) (i i64)) -> bool
+  (or (fx= err 266) (and (fx= err 10) (fx< i (cond ((or (fx= step 0) (fx= step 10)) 0) ((or (fx= step 5) (fx= step 12)) 2) (t 1))))))
+
+;; In one state, every type in every packet number space: only (space . type) = want is accepted. Pairs in legal are
+;; RFC-legal messages that this dispatcher may not support; they are left to section 5.
+(def- q-sweep ((k Pki) (client bool) (hs w/QHs) (base str) (want (pair i64 i64)) (legal (list (pair i64 i64))) (i i64)
+               (ts (list i64)) (n i64)) -> i64
+  (cond
+    ((fx= i 3) n)
+    ((null ts) (q-sweep k client hs base want legal (fx+ i 1) (all-types) n))
+    ((member (cons i (car ts)) legal) (q-sweep k client hs base want legal i (cdr ts) n))
+    (t
+     (let* ((typ (car ts)) (raw (q-msg-of k hs base typ))
+            (err (qtx/hsstepres-err (q-step client i (byte raw 0) hs raw)))
+            (ok (and (fx= i (car want)) (fx= typ (cdr want)))))
+       (check (if ok (fx= err -1) (q-refused err (w/qhs-step hs) i))
+         (cat "QUIC " (if client "client" "server") " step " (str (w/qhs-step hs)) ", space " (str i) ", type " (str typ)
+              ": " (str err)))
+       (q-sweep k client hs base want legal i (cdr ts) (fx+ n 1))))))
+
+;; QUIC states in handshake order: the client's steps 0..5 and the server's steps 10..12.
+(struct QStates (cli (list w/QHs)) (srv (list w/QHs)))
+
+;; Run one valid handshake and keep every state.
+(def- q-states ((k Pki)) -> QStates
+  (let* ((s10 (q-hs nil)) (c0 (w/qhs-with-transcript (q-hs t) (q-ch))) (res (q-step nil 0 1 s10 (q-ch)))
+         (s11 (qtx/hsstepres-hs res)) (c1 (q-next t 0 c0 (qtx/hsstepres-c0 res))) (base (w/qhs-s-hs c1))
+         (c2 (q-next t 1 c1 (q-msg-of k c1 base 8))) (c3 (q-next t 1 c2 (q-msg-of k c2 base 11)))
+         (c4 (q-next t 1 c3 (q-msg-of k c3 base 15))) (c5 (q-next t 1 c4 (q-msg-of k c4 base 20)))
+         (s12 (q-next nil 1 s11 (q-msg-of k s11 (w/qhs-c-hs s11) 20))))
+    (make-qstates (list c0 c1 c2 c3 c4 c5) (list s10 s11 s12))))
+
+;; Sweep every state of both roles.
+(def- run-quic-steps ((k Pki) (q QStates)) -> i64
+  (let* ((none (cons -1 -1)) (ts (all-types)) (cs (qstates-cli q)) (ss (qstates-srv q))
+         (base (w/qhs-s-hs (nth 1 cs))) (cbase (w/qhs-c-hs (nth 1 ss))))
+    (->> 0
+      (q-sweep k t (nth 0 cs) "" (cons 0 2) (list (cons 0 (hrr-type))) 0 ts)
+      (q-sweep k t (nth 1 cs) base (cons 1 8) nil 0 ts)
+      (q-sweep k t (nth 2 cs) base (cons 1 11) (list (cons 1 13)) 0 ts)
+      (q-sweep k t (nth 3 cs) base (cons 1 15) nil 0 ts)
+      (q-sweep k t (nth 4 cs) base (cons 1 20) nil 0 ts)
+      (q-sweep k t (nth 5 cs) base none (list (cons 2 4)) 0 ts)
+      (q-sweep k nil (nth 0 ss) "" (cons 0 1) nil 0 ts)
+      (q-sweep k nil (nth 1 ss) cbase (cons 1 20) nil 0 ts)
+      (q-sweep k nil (nth 2 ss) cbase none nil 0 ts))))
+
+;; Pure QUIC client that has accepted ServerHello, with the transcript, handshake secrets and server EncryptedExtensions.
+(struct QCli (cr qso/QsoCtx) (tr str) (hk (map sym str)) (ee str))
+
+;; QUIC client policy: pinned leaf, X25519 only.
+(def- qso-pol ((k Pki)) -> qso/QsoPolicy
+  (qso/make-qsopolicy "order.example" (list (pub-of (pki-seed k))) 2))
+
+;; One handshake step of the pure QUIC client.
+(def- qso-step ((k Pki) (cr qso/QsoCtx) (space i64) (buf str)) -> (r/Result (pair qso/QsoCtx qso/QsoTlsStep) str)
+  (qso/qso-tls-step cr space buf (qso-pol k) (sha256 "order-qso-seed")))
+
+;; Client that has sent ClientHello, and that ClientHello.
+(def- qso-start ((k Pki)) -> (pair qso/QsoCtx str)
+  (match (qso/qso-init-ctx 7 1 "origdcid" "cliscid1" (sha256 "order-qso-seed"))
+    ((r/Err e) (error e))
+    ((r/Ok c0) (match (qso-step k c0 0 "")
+                 ((r/Err e) (error e))
+                 ((r/Ok p) (cons (car p) (qso/qsotlsstep-tx-crypto-init (cdr p))))))))
+
+;; EncryptedExtensions with every transport parameter this client requires.
+(def- qso-ee ((ch str)) -> str
+  (match (qso/qso-build-server-flight ch "order.example" "origdcid" "peerscid" "" "" (sha256 "order-qso-srv"))
+    ((r/Err e) (error e))
+    ((r/Ok f)
+     (let ((fl (qso/qsosrvflight-hs-flight f)))
+       (pqc/tls-slot-wipe-all! (qso/qsosrvflight-init-slot f) (qso/qsosrvflight-hs-slot f) (qso/qsosrvflight-app-slot f) 0)
+       (sub fl 0 (fx+ 4 (tc/u24-be-at fl 1)))))))
+
+;; Advance a fresh client past ServerHello.
+(def- qso-hello ((k Pki)) -> QCli
+  (let* ((s (qso-start k)) (sh (msg-of k nil "" "" 2)) (tr (cat (cdr s) sh)))
+    (match (qso-step k (car s) 0 sh)
+      ((r/Err e) (error (cat "QUIC ServerHello: " e)))
+      ((r/Ok p) (make-qcli (car p) tr
+                  (psk/tls-psk-derive-hs-secrets "" (must (c/x25519 (peer-sk) (cli-share (cdr s))) "ecdh") (tc/tls-th 4865 tr) 4865)
+                  (qso-ee (cdr s)))))))
+
+;; Messages ts for the pure client, valid in turn; the message at index at (or none, -1) is sent as type as.
+(def- qso-script ((k Pki) (qc QCli) (tr str) (ts (list i64)) (i i64) (at i64) (as i64) (acc (list str))) -> (list str)
+  (if (null ts) (reverse acc)
+    (let* ((m0 (if (fx= (car ts) 8) (qcli-ee qc) (msg-of k nil tr (get (qcli-hk qc) 's-hs) (car ts))))
+           (m (if (fx= i at) (retype m0 as) m0)))
+      (qso-script k qc (cat tr m) (cdr ts) (fx+ i 1) at as (cons m acc)))))
+
+;; Feed Handshake CRYPTO buffers: "done" once the server is authenticated, "wait" if more is expected, else the error and
+;; the index of the buffer that caused it.
+(def- qso-drive ((k Pki) (cr qso/QsoCtx) (bufs (list str)) (i i64)) -> str
+  (match (qso-step k cr 1 (car bufs))
+    ((r/Err e) (progn (qso/qso-scrub-keys! cr) (cat e " at " (str i))))
+    ((r/Ok p)
+     (cond
+       ((qso/qsotlsstep-verified-id-fin (cdr p)) (progn (qso/qso-scrub-keys! (car p)) "done"))
+       ((null (cdr bufs)) (progn (qso/qso-scrub-keys! (car p)) "wait"))
+       (t (qso-drive k (car p) (cdr bufs) (fx+ i 1)))))))
+
+;; Sweep totals: cases, and how many refusals the client put off to the fourth message.
+(struct Tally (n i64) (held i64))
+
+;; Send wrong type typ after a valid prefix, then the rest of a valid flight up to four messages, the length of a complete
+;; flight, so that neither the message count nor trailing bytes can refuse it. One message at a time the refusal must fall
+;; on the wrong message; a client that holds messages until the flight is complete may put it off to the fourth, never
+;; beyond, and those cases are counted. All four together must be refused too.
+(def- qso-sweep ((k Pki) (prefix (list i64)) (next i64) (after (list i64)) (ts (list i64)) (acc Tally)) -> Tally
+  (cond
+    ((null ts) acc)
+    ;; CertificateRequest is legal after EncryptedExtensions: section 5.
+    ((or (fx= (car ts) next) (and (fx= (car ts) 13) (fx= next 11))) (qso-sweep k prefix next after (cdr ts) acc))
+    (t
+     (let* ((typ (car ts)) (flight (append prefix (list typ) after)) (pos (len prefix))
+            (what (cat "pure QUIC client, " (show prefix) " then type " (str typ) ": "))
+            (q1 (qso-hello k)) (one (qso-drive k (qcli-cr q1) (qso-script k q1 (qcli-tr q1) flight 0 -1 0 nil) 0))
+            (q2 (qso-hello k)) (all (qso-drive k (qcli-cr q2) (list (bytes-concat (qso-script k q2 (qcli-tr q2) flight 0 -1 0 nil))) 0))
+            (prompt (equal one (cat "ERR_PROTO at " (str pos)))))
+       (check (fx= (len flight) 4) (cat what "flight length"))
+       (check (or prompt (equal one "ERR_PROTO at 3")) (cat what "one at a time: " one))
+       (check (equal all "ERR_PROTO at 0") (cat what "together: " all))
+       (qso-sweep k prefix next after (cdr ts)
+         (make-tally (fx+ (tally-n acc) 2) (fx+ (tally-held acc) (if prompt 0 1))))))))
+
+;; A complete flight whose message at index at carries wrong type typ, all else valid (including later MACs).
+(def- qso-retype ((k Pki) (at i64) (ts (list i64)) (n i64)) -> i64
+  (cond
+    ((null ts) (if (fx= at 3) n (qso-retype k (fx+ at 1) (range 0 255 nil) n)))
+    ((fx= (car ts) (nth at (list 8 11 15 20))) (qso-retype k at (cdr ts) n))
+    (t
+     (let* ((q1 (qso-hello k))
+            (got (qso-drive k (qcli-cr q1) (list (bytes-concat (qso-script k q1 (qcli-tr q1) (list 8 11 15 20) 0 at (car ts) nil))) 0)))
+       (check (equal got "ERR_PROTO at 0") (cat "pure QUIC client, message " (str at) " sent as type " (str (car ts)) ": " got))
+       (qso-retype k at (cdr ts) (fx+ n 1))))))
+
+;; ServerHello stage: own body and ServerHello body under every type; and nothing may follow ServerHello in Initial.
+(def- qso-initial ((k Pki) (ts (list i64)) (n i64)) -> i64
+  (if (null ts) n
+    (let* ((typ (car ts)) (sh (msg-of k nil "" "" 2)) (want (if (fx= typ 2) "ok" "ERR_PROTO"))
+           (try (lambda ((space i64) (m str)) -> str
+                  (let ((s (qso-start k)))
+                    (match (qso-step k (car s) space m)
+                      ((r/Err e) (progn (qso/qso-scrub-keys! (car s)) e))
+                      ((r/Ok p) (progn (qso/qso-scrub-keys! (car p)) "ok"))))))
+           (m (msg-of k nil "" (sha256 "x") typ)) (what (cat "pure QUIC client before ServerHello, type " (str typ))))
+      (qso-initial k (cdr ts)
+        (total (list n
+          ;; A first HelloRetryRequest is legal here: section 5.
+          (if (fx= typ (hrr-type)) 0 (ran (equal (funcall try 0 m) want) what))
+          (if (fx> typ 255) 0 (ran (equal (funcall try 0 (retype sh typ)) want) (cat what ", ServerHello body")))
+          (ran (equal (funcall try 1 m) "ERR_STATE") (cat what ", Handshake space"))
+          (ran (equal (funcall try 0 (cat sh m)) "ERR_PROTO") (cat what ", after ServerHello in Initial"))))))))
+
+;; A valid flight with bytes after Finished, in the wrong packet number space, or before ServerHello; and anything after
+;; completion.
+(def- qso-boundaries ((k Pki)) -> i64
+  (let* ((flight (lambda ((qc QCli)) -> str (bytes-concat (qso-script k qc (qcli-tr qc) (list 8 11 15 20) 0 -1 0 nil))))
+         (nst (msg-of k nil "" "" 4)) (a (qso-hello k)) (b (qso-hello k)) (d (qso-hello k)) (e (qso-hello k)) (s (qso-start k))
+         (step (lambda ((cr qso/QsoCtx) (space i64) (buf str)) -> str
+                 (match (qso-step k cr space buf) ((r/Err x) x) ((r/Ok p) (progn (qso/qso-scrub-keys! (car p)) "ok"))))))
+    (total (list
+    (ran (equal (funcall step (qcli-cr a) 1 (cat (funcall flight a) (sub nst 0 1))) "ERR_PROTO")
+      "pure QUIC client: message started after Finished in Handshake")
+    (ran (equal (funcall step (qcli-cr b) 1 (cat (funcall flight b) nst)) "ERR_PROTO")
+      "pure QUIC client: ticket after Finished in Handshake")
+    (ran (equal (funcall step (car (qso-start k)) 0 (relen (msg-of k nil "" "" 2) -1)) "ERR_PROTO")
+      "pure QUIC client: ServerHello longer than it claims")
+    (ran (equal (funcall step (qcli-cr d) 0 (funcall flight d)) "ERR_STATE") "pure QUIC client: encrypted flight in Initial")
+    (ran (equal (funcall step (car s) 1 (funcall flight e)) "ERR_STATE") "pure QUIC client: flight before ServerHello")
+    (match (qso-step k (qcli-cr e) 1 (funcall flight e))
+      ((r/Err x) (error x))
+      ((r/Ok p) (ran (equal (funcall step (car p) 1 nst) "ERR_STATE") "pure QUIC client: message after completion")))))))
+
+;; Section 3 total, with a completed handshake as the control for the pure client.
+(def- run-quic ((k Pki)) -> Tally
+  (let* ((good (qso-hello k)) (ks (known-types)))
+    (check (equal (qso-drive k (qcli-cr good) (qso-script k good (qcli-tr good) (list 8 11 15 20) 0 -1 0 nil) 0) "done")
+      "pure QUIC client: valid flight")
+    (->> (make-tally (qso-retype k 0 (range 0 255 nil) (qso-initial k ks (fx+ (qso-boundaries k) (run-quic-steps k (q-states k))))) 0)
+      (qso-sweep k nil 8 (list 11 15 20) ks) (qso-sweep k (list 8) 11 (list 15 20) ks)
+      (qso-sweep k (list 8 11) 15 (list 20) ks) (qso-sweep k (list 8 11 15) 20 nil ks))))
+
+;; ---- 4. Socket TLS (lib/acr_tls.aln), client and server, each against a scripted peer over loopback ----
+
+;; What the endpoint under test reports: "refused", or what its first read after the handshake gave, with its ticket.
+(struct Report (what str) (ticket str))
+
+;; Name of a read result.
+(def- (read-name a) ((rd (? (pair tls/TLSConnection a)))) -> str
+  (cond ((null rd) "read failed") ((eq (cdr rd) 'eof) "eof") (t (cat "read " (str (cdr rd))))))
+
+;; Classify the reads of a connected endpoint and close it. act 0: one read. 1: one read by the reader half of a duplex
+;; split.
+(def- first-read ((conn (? tls/TLSConnection)) (act i64)) -> Report !io
+  (cond
+    ((null conn) (make-report "refused" ""))
+    ((fx= act 1)
+     (let ((halves (tls/acr-tls-handoff-duplex conn)))
+       (if (null halves) (make-report "no split" "")
+         (make-report (read-name (tls/acr-tls-read-duplex (cdr halves) 10000 (lambda () t))) ""))))
+    (t
+     (let ((rd (tls/acr-tls-read conn 10000)))
+       (if (null rd) (make-report "read failed" "")
+         (let ((tk (tls/acr-tls-take-ticket (car rd))))
+           (tls/acr-tls-close (car rd))
+           (make-report (read-name rd) tk)))))))
+
+;; An endpoint under test and how to bring it to its first interesting stage. kind selects the connection:
+;; client 0 before ServerHello, 1 full, 2 resumed; server 10 before ClientHello, 11 after HelloRetryRequest, 12 no
+;; client authentication, 13 client certificate required, 14 optional, 15 resumed. tkt is the scripted client's ticket;
+;; blob and secret are the client under test's ticket and its PSK; act is what it does once connected (first-read).
+(struct Ep (pki Pki) (kind i64) (lfd i64) (port i64) (tkt (? psk/TLSClientTicket)) (blob str) (secret str) (act i64))
+
+;; True when the endpoint under test is a server, so the scripted peer is the client.
+(def- ep-srv ((e Ep)) -> bool (fx>= (ep-kind e) 10))
+
+;; The same endpoint in another kind of connection.
+(def- ep-as ((e Ep) (kind i64)) -> Ep
+  (make-ep (ep-pki e) kind (ep-lfd e) (ep-port e) (ep-tkt e) (ep-blob e) (ep-secret e) (ep-act e)))
+
+;; The same endpoint, doing act once connected.
+(def- ep-doing ((e Ep) (act i64)) -> Ep
+  (make-ep (ep-pki e) (ep-kind e) (ep-lfd e) (ep-port e) (ep-tkt e) (ep-blob e) (ep-secret e) act))
+
+;; Scripted side of one connection: socket, transcript, handshake secrets and next record number.
+(struct Raw (fd i64) (tr str) (hk (map sym str)) (seq i64))
+
+;; Next record from the endpoint, header and body.
+(def- raw-rec ((fd i64)) -> str !io
+  (let ((rec (need (tm/tls-read-record fd (tm/tls-deadline 10000)) "record from the endpoint under test")))
+    (cat (at rec 1) (at rec 2))))
+
+;; Next plaintext handshake message.
+(def- raw-plain ((fd i64)) -> str !io (let ((rec (raw-rec fd))) (sub rec 5 (len rec))))
+
+;; Next encrypted record's content, without its type byte.
+(def- raw-open ((fd i64) (sec str) (seq i64)) -> str !io
+  (let ((pt (need (unseal sec seq (raw-rec fd)) "record under the expected key"))) (sub pt 0 (fx- (len pt) 1))))
+
+;; Send bytes. The endpoint is still connected whenever the script sends, so a failed write is an error, not a refusal.
+(def- raw-send ((fd i64) (buf str)) -> bool !io
+  (check (equal (net/acr-tcp-write-opt fd buf 10000) (len buf)) "send to the endpoint under test"))
+
+;; How the endpoint protects its next record: traffic secret ("" before there is one) and record number.
+(struct Rx (secret str) (seq i64))
+
+;; Read n bytes, however TCP delivers them, within 4 s of t0. Fewer mean that the stream ended; nil is an error or timeout.
+(def- raw-take ((fd i64) (n i64) (t0 i64) (acc str)) -> (? str) !io
+  (if (fx>= (len acc) n) acc
+    (let* ((left (fx- 4000 (fx/ (fx- (net/acr-monotonic-ns) t0) 1000000)))
+           (got (net/acr-tcp-read-opt fd (fx- n (len acc)) (if (fx< left 0) 0 left))))
+      (cond ((null got) nil) ((equal got "") acc) (t (raw-take fd n t0 (cat acc got)))))))
+
+;; One whole record as framed by its header, "" at an orderly end of stream, or nil.
+(def- raw-frame ((fd i64)) -> (? str) !io
+  (let* ((t0 (net/acr-monotonic-ns)) (hdr (raw-take fd 5 t0 "")))
+    (if (or (null hdr) (fx< (len hdr) 5)) hdr (raw-take fd (fx+ 5 (tc/u16-be-at hdr 3)) t0 hdr))))
+
+;; What the endpoint does within 4 s, well before its own 20 s handshake timeout: "closed" for an orderly end of stream,
+;; "alert N" for one fatal alert, protected as rx says, and then an orderly end. Anything else is named: "still open",
+;; "read error" (a reset or another transport failure, which proves no decision by the endpoint) or the record it sent.
+;; Callers leave no input queued behind the record under test, so that the endpoint's close cannot turn into a reset.
+(def- fate ((fd i64) (rx Rx)) -> str !io
+  (let* ((t0 (net/acr-monotonic-ns)) (got (raw-frame fd)))
+    (cond
+      ((null got) (if (fx< (fx- (net/acr-monotonic-ns) t0) 3900000000) "read error" "still open"))
+      ((equal got "") "closed")
+      ((or (fx< (len got) 5) (not (fx= (len got) (fx+ 5 (tc/u16-be-at got 3))))) "truncated record")
+      (t
+       (let* ((keyed (not (equal (rx-secret rx) ""))) (other (cat "sent record type " (str (byte got 0))))
+              (pt (cond
+                    ((not (fx= (byte got 0) (if keyed 23 21))) nil)
+                    (keyed (unseal (rx-secret rx) (rx-seq rx) got))
+                    (t (cat (sub got 5 (len got)) (bytes-byte 21))))))
+         (cond
+           ((or (null pt) (not (fx= (len pt) 3)) (not (fx= (byte pt 0) 2)) (not (fx= (byte pt 2) 21))) other)
+           ((equal (raw-frame fd) "") (cat "alert " (str (byte pt 1))))
+           (t (cat "no orderly close after alert " (str (byte pt 1))))))))))
+
+;; True when fate f is a proper refusal of the given kind. 'order may carry only the unexpected_message alert (10), and today
+;; it may also be a bare close, because lib/acr_tls.aln sends no alert. 'content may
+;; be a bare close or any alert but that one. 'clear, a record without the protection due, may be a bare close or that one.
+;; 'silent allows no alert: after a peer's alert, for a record that does not authenticate, and from a duplex reader.
+(def- refusal-ok ((f str) (kind sym)) -> bool
+  (cond
+    ((equal f "closed") t)
+    ((eq kind 'order) (equal f "alert 10"))
+    ((eq kind 'content) (and (fx= (string-find f "alert " 0) 0) (not (equal f "alert 10"))))
+    ((eq kind 'clear) (equal f "alert 10"))
+    (t nil)))
+
+;; Root certificate as PEM.
+(def- root-pem ((k Pki)) -> str (must (x509/x509-cert-to-pem (pki-root k)) "pem"))
+
+;; Start the endpoint under test in its own actor: a CA-verifying X25519 client with a certificate, or a server.
+(def- ep-spawn ((e Ep) (parent (pid Report))) -> bool (!io !fs-ro !actors)
+  (let* ((k (ep-pki e)) (kind (ep-kind e)) (lfd (ep-lfd e)) (port (ep-port e)) (act (ep-act e))
+         (base (map 'groups "x25519" 'cipher-pref "aes128gcm" 'timeout-ms "20000")))
+    (if (ep-srv e)
+      (let ((opts (cond
+                    ((fx= kind 13) (put (put base 'client-ca-pem (root-pem k)) 'require-client-cert "1"))
+                    ((fx= kind 14) (put base 'client-ca-pem (root-pem k)))
+                    (t (put base 'ticket-key "order-ticket-key")))))
+        (spawn (lambda () (send parent (first-read (tls/acr-tls-accept-opts lfd (car (pki-chain k)) (pki-seed k) opts) act))) nil))
+      (let ((opts (put (put (put (put base 'ca-pem (root-pem k)) 'client-cert-der (pki-cli-der k))
+                            'client-key (pki-cli-seed k))
+                       'session-ticket (if (fx= kind 2) (ep-blob e) ""))))
+        (spawn (lambda () (send parent (first-read (tls/acr-tls-connect-opts "127.0.0.1" port "order.example" opts) act))) nil)))
+    t))
+
+;; The endpoint's report.
+(def- await ((what str)) -> Report (!io !actors)
+  (recv-match (x x) ((:after 30000) (error (cat what ": no report")))))
+
+;; Handshake secrets for transcript tr against the endpoint's share.
+(def- raw-keys ((fd i64) (tr str) (share str) (secret str)) -> Raw
+  (make-raw fd tr
+    (psk/tls-psk-derive-hs-secrets secret (must (c/x25519 (peer-sk) share) "ecdh") (tc/tls-th 4865 tr) 4865) 0))
+
+;; Act as the server of the client under test, up to our ServerHello.
+(def- open-client ((e Ep)) -> Raw !io
+  (let* ((fd (need (net/acr-tcp-accept-opt (ep-lfd e) 10000) "connection")) (ch (raw-plain fd)))
+    (if (fx= (ep-kind e) 0) (make-raw fd ch (map) 0)
+      (let ((sh (if (fx= (ep-kind e) 2) (sh-psk) (msg-of (ep-pki e) nil "" "" 2))))
+        (raw-send fd (plain 22 sh))
+        (raw-keys fd (cat ch sh) (cli-share ch) (if (fx= (ep-kind e) 2) (ep-secret e) ""))))))
+
+;; Our ClientHello with an empty key_share list, which makes a server ask for a retry.
+(def- ch-no-share ((ch str)) -> str
+  (let* ((i (string-find ch (cat (tc/bytes-u16-be 51) (tc/bytes-u16-be 38)) 0))
+         (body (cat (sub ch 4 45) (tc/bytes-u16-be (fx- (tc/u16-be-at ch 45) 36)) (sub ch 47 i)
+                    (tc/bytes-u16-be 51) (tc/bytes-u16-be 2) (tc/bytes-u16-be 0) (sub ch (fx+ i 42) (len ch)))))
+    (hs-frame 1 body)))
+
+;; Seconds on the clock that ages the scripted client's ticket.
+(def- clock () -> i64 !io (fx/ (net/acr-monotonic-ns) 1000000000))
+
+;; Finish our ClientHello exchange: read ServerHello and the server's whole flight, up to its Finished.
+(def- open-flight ((fd i64) (pfx str) (secret str)) -> Raw !io
+  (let* ((sh (raw-plain fd)) (n (len sh)) (at-ks (string-find sh (cat (tc/bytes-u16-be 29) (tc/bytes-u16-be 32)) 42))
+         (r1 (raw-keys fd (cat pfx sh) (sub sh (fx+ at-ks 4) (fx+ at-ks 36)) secret)))
+    (check (fx<= (fx+ at-ks 36) n) "server share")
+    (make-raw fd (cat (raw-tr r1) (raw-open fd (get (raw-hk r1) 's-hs) 0)) (raw-hk r1) 0)))
+
+;; Act as the client of the server under test, up to its Finished.
+(def- open-server ((e Ep)) -> Raw !io
+  (let* ((fd (need (net/acr-tcp-connect-opt "127.0.0.1" (ep-port e) 10000) "connection")) (kind (ep-kind e))
+         (ch (msg-of (ep-pki e) t "" "" 1)))
+    (cond
+      ((fx= kind 10) (make-raw fd "" (map) 0))
+      ((fx= kind 11)
+       (let ((ch1 (ch-no-share ch)))
+         (raw-send fd (plain 22 ch1))
+         (make-raw fd (cat (hs-frame 254 (sha256 ch1)) (raw-plain fd)) (map) 0)))
+      ((fx= kind 15)
+       (let* ((tk (need (ep-tkt e) "ticket")) (ch2 (psk/tls-psk-append-ch-ext ch tk (clock) "")))
+         (raw-send fd (plain 22 ch2))
+         (open-flight fd ch2 (psk/tlsclientticket-psk tk))))
+      (t (progn (raw-send fd (plain 22 ch)) (open-flight fd ch ""))))))
+
+;; Start the endpoint under test and bring it to its first stage.
+(def- ep-open ((e Ep)) -> Raw (!io !fs-ro !actors)
+  (progn (ep-spawn e (self)) (if (ep-srv e) (open-server e) (open-client e))))
+
+;; Our handshake traffic secret, "" before there is one.
+(def- our-secret ((e Ep) (r0 Raw)) -> str (get-or (raw-hk r0) (if (ep-srv e) 'c-hs 's-hs) ""))
+
+;; Send messages ts, valid in turn, one record each.
+(def- raw-script ((e Ep) (r0 Raw) (ts (list i64))) -> Raw !io
+  (if (null ts) r0
+    (let* ((sec (our-secret e r0)) (m (msg-of (ep-pki e) (ep-srv e) (raw-tr r0) sec (car ts))))
+      (raw-send (raw-fd r0) (seal sec (raw-seq r0) 22 m))
+      (raw-script e (make-raw (raw-fd r0) (cat (raw-tr r0) m) (raw-hk r0) (fx+ (raw-seq r0) 1)) (cdr ts)))))
+
+;; Protection of the endpoint's next record during the handshake, given the transcript server-tr through the last server
+;; message: a client writes under its handshake secret, a server, having sent its Finished, under its application secret.
+(def- hs-rx ((e Ep) (server-tr str) (r0 Raw)) -> Rx
+  (let ((hs (get-or (raw-hk r0) 'hs-secret "")))
+    (make-rx (cond ((equal hs "") "")
+                   ((ep-srv e) (get (tc/tls13-derive-app-secrets hs (tc/tls-th 4865 server-tr) 4865) 's-ap))
+                   (t (get (raw-hk r0) 'c-hs)))
+             0)))
+
+;; Send a record the endpoint must refuse, as kind says (refusal-ok): it closes at once and in good order, and its
+;; handshake yields no connection.
+(def- refuse ((r0 Raw) (buf str) (rx Rx) (kind sym) (what str)) -> i64 (!io !actors)
+  (progn
+    (raw-send (raw-fd r0) buf)
+    (let ((f (fate (raw-fd r0) rx)))
+      (net/acr-tcp-close (raw-fd r0))
+      (check (refusal-ok f kind) (cat what ": " f))
+      (let ((got (report-what (await what)))) (ran (equal got "refused") (cat what ": " got))))))
+
+;; Name of a case for failure messages.
+(def- ep-what ((e Ep) (s Stage) (tail str)) -> str
+  (cat (if (ep-srv e) "server " "client ") (stage-name s) ", " tail))
+
+;; Record that carries handshake bytes m at this point.
+(def- raw-hs ((e Ep) (r1 Raw) (m str)) -> str
+  (let ((sec (our-secret e r1))) (if (equal sec "") (plain 22 m) (seal sec (raw-seq r1) 22 m))))
+
+;; At stage s, one message of type typ, whole or only its first byte.
+(def- tcp-case ((e Ep) (s Stage) (typ i64) (whole bool)) -> i64 (!io !fs-ro !actors)
+  (let* ((r0 (ep-open e)) (r1 (raw-script e r0 (stage-prefix s))) (sec (our-secret e r1))
+         (m (msg-of (ep-pki e) (ep-srv e) (raw-tr r1) (if (equal sec "") (sha256 "x") sec) typ)))
+    ;; An empty client Certificate comes at the right place; a server may refuse it because it requires one.
+    (refuse r1 (raw-hs e r1 (if whole m (sub m 0 1))) (hs-rx e (raw-tr r0) r1) (if (fx= typ (no-cert-type)) 'content 'order)
+      (ep-what e s (cat "type " (str typ) (if whole "" ", first byte"))))))
+
+;; At one stage, every type that is not allowed: a whole valid message, then on a new connection only its first byte,
+;; which an order check refuses without waiting for content that it could judge instead.
+(def- tcp-sweep ((e Ep) (s Stage) (ts (list i64)) (n i64)) -> i64 (!io !fs-ro !actors)
+  (cond
+    ((null ts) n)
+    ((or (member (car ts) (stage-allowed s)) (and (fx= (car ts) (hrr-type)) (member 2 (stage-allowed s))))
+     (tcp-sweep e s (cdr ts) n))
+    (t (tcp-sweep e s (cdr ts) (total (list n (tcp-case e s (car ts) t) (tcp-case e s (car ts) nil)))))))
+
+;; Records, not messages, that no stage of a handshake allows, by the refusal due. After RFC 8446 Section 5, a
+;; ChangeCipherSpec with another value or under protection is 'order, and so are content of another type, an empty handshake
+;; or alert record and content that is all padding (Sections 5.1 and 5.4). A record that does not authenticate is 'silent,
+;; whether or not it holds the right message m.
+(def- odd-records ((sec str) (seq i64) (m str)) -> (list (pair str (pair sym str)))
+  (list (cons "ChangeCipherSpec of value 2" (cons 'order (plain 20 (bytes-byte 2))))
+        (cons "protected ChangeCipherSpec" (cons 'order (seal sec seq 20 (bytes-byte 1))))
+        (cons "protected content of type 99" (cons 'order (seal sec seq 99 "x")))
+        (cons "empty handshake record" (cons 'order (seal sec seq 22 "")))
+        (cons "empty alert record" (cons 'order (seal sec seq 21 "")))
+        (cons "all-padding record" (cons 'order (seal sec seq 0 (tc/zero-bytes 7))))
+        (cons "right message with a bad tag" (cons 'silent (corrupt (seal sec seq 22 m))))
+        (cons "wrong message with a bad tag" (cons 'silent (corrupt (seal sec seq 22 (retype m 99)))))
+        (cons "all-padding record with a bad tag" (cons 'silent (corrupt (seal sec seq 0 (tc/zero-bytes 7)))))))
+
+;; Message that would be right at stage s.
+(def- next-msg ((e Ep) (r1 Raw) (s Stage)) -> str
+  (msg-of (ep-pki e) (ep-srv e) (raw-tr r1) (our-secret e r1) (car (stage-allowed s))))
+
+;; Every odd record at stage s, from the i-th on.
+(def- tcp-odd ((e Ep) (s Stage) (i i64) (n i64)) -> i64 (!io !fs-ro !actors)
+  (let* ((r0 (ep-open e)) (r1 (raw-script e r0 (stage-prefix s)))
+         (all (odd-records (our-secret e r1) (raw-seq r1) (next-msg e r1 s))) (it (nth i all))
+         (m (fx+ n (refuse r1 (cdr (cdr it)) (hs-rx e (raw-tr r0) r1) (car (cdr it)) (ep-what e s (car it))))))
+    (if (fx= (fx+ i 1) (len all)) m (tcp-odd e s (fx+ i 1) m))))
+
+;; Every stage of one kind of connection: each wrong message, each odd record, and an application data record under the
+;; handshake keys whose content is the message that would be right.
+(def- tcp-stages ((e Ep) (ss (list Stage)) (n i64)) -> i64 (!io !fs-ro !actors)
+  (if (null ss) n
+    (let* ((s (car ss)) (r0 (ep-open e)) (r1 (raw-script e r0 (stage-prefix s)))
+           (data (refuse r1 (seal (our-secret e r1) (raw-seq r1) 23 (next-msg e r1 s)) (hs-rx e (raw-tr r0) r1) 'order
+                   (ep-what e s "application data"))))
+      (tcp-stages e (cdr ss) (tcp-odd e s 0 (tcp-sweep e s (known-types) (fx+ n data)))))))
+
+;; A finished handshake: our side of the socket, our application traffic secret and the endpoint's.
+(struct Live (raw Raw) (ours str) (theirs str))
+
+;; Application secrets of a handshake whose transcript through the server's Finished is tr.
+(def- live-of ((e Ep) (r1 Raw) (tr str)) -> Live
+  (let ((ak (tc/tls13-derive-app-secrets (get (raw-hk r1) 'hs-secret) (tc/tls-th 4865 tr) 4865)))
+    (make-live r1 (get ak (if (ep-srv e) 'c-ap 's-ap)) (get ak (if (ep-srv e) 's-ap 'c-ap)))))
+
+;; Finish the handshake with messages ts.
+(def- ep-ready ((e Ep) (ts (list i64))) -> Live (!io !fs-ro !actors)
+  (let* ((r0 (ep-open e)) (r1 (raw-script e r0 ts))) (live-of e r1 (if (ep-srv e) (raw-tr r0) (raw-tr r1)))))
+
+;; Read what a finished endpoint sends unasked, its Finished or a ticket; the record after it is protected as returned.
+(def- ep-settle ((e Ep) (v Live)) -> Rx !io
+  (let ((fd (raw-fd (live-raw v))))
+    (cond
+      ((not (ep-srv e)) (progn (raw-open fd (get (raw-hk (live-raw v)) 'c-hs) 0) (make-rx (live-theirs v) 0)))
+      ((member (ep-kind e) (list 12 15)) (progn (raw-open fd (live-theirs v) 0) (make-rx (live-theirs v) 1)))
+      (t (make-rx (live-theirs v) 0)))))
+
+;; A finished endpoint must refuse buf as kind says, its read giving no data.
+(def- read-refused ((e Ep) (v Live) (buf str) (kind sym) (what str)) -> i64 (!io !fs-ro !actors)
+  (let ((rx (ep-settle e v)) (fd (raw-fd (live-raw v))))
+    (raw-send fd buf)
+    (let ((f (fate fd rx)))
+      (net/acr-tcp-close fd)
+      (check (refusal-ok f kind) (cat what ": " f))
+      (let ((got (report-what (await what)))) (ran (equal got "read failed") (cat what ": " got))))))
+
+;; After the handshake, message m is refused.
+(def- tcp-after ((e Ep) (flight (list i64)) (m str) (kind sym) (what str)) -> i64 (!io !fs-ro !actors)
+  (let ((v (ep-ready e flight))) (read-refused e v (seal (live-ours v) 0 22 m) kind what)))
+
+;; Every type but the allowed ones, with its own body and with a valid KeyUpdate body.
+(def- tcp-ready ((e Ep) (flight (list i64)) (allowed (list i64)) (ts (list i64)) (n i64)) -> i64 (!io !fs-ro !actors)
+  (cond
+    ((null ts) n)
+    ((member (car ts) allowed) (tcp-ready e flight allowed (cdr ts) n))
+    (t
+     (let ((typ (car ts)) (what (cat (if (ep-srv e) "server" "client") " after Finished, type " (str (car ts)))))
+       (tcp-ready e flight allowed (cdr ts)
+         (total (list n (tcp-after e flight (msg-of (ep-pki e) (ep-srv e) "" (sha256 "x") typ) 'order what)
+                      (if (fx> typ 255) 0
+                        (tcp-after e flight (retype (hs-frame 24 (bytes-byte 0)) typ) 'order (cat what ", KeyUpdate body"))))))))))
+
+;; Every odd record after the handshake, from the i-th on, and last a ChangeCipherSpec of the right value, which RFC 8446
+;; Section 5 allows only before the peer's Finished.
+(def- tcp-ready-odd ((e Ep) (flight (list i64)) (i i64) (n i64)) -> i64 (!io !fs-ro !actors)
+  (let* ((v (ep-ready e flight))
+         (all (append (odd-records (live-ours v) 0 (hs-frame 24 (bytes-byte 0)))
+                      (list (cons "ChangeCipherSpec" (cons 'order (plain 20 (bytes-byte 1)))))))
+         (it (nth i all))
+         (m (fx+ n (read-refused e v (cdr (cdr it)) (car (cdr it))
+                     (cat (if (ep-srv e) "server" "client") " after Finished, " (car it))))))
+    (if (fx= (fx+ i 1) (len all)) m (tcp-ready-odd e flight (fx+ i 1) m))))
+
+;; A fatal alert, or close_notify, from us.
+(def- our-alert ((close bool)) -> str (if close (cat (bytes-byte 1) (bytes-byte 0)) (cat (bytes-byte 2) (bytes-byte 40))))
+
+;; A fatal alert from us during the handshake after messages ts, alone or (typ > 0) between two fragments of the message of
+;; type typ, ends the connection and is never answered.
+(def- tcp-alert ((e Ep) (ts (list i64)) (typ i64) (what str)) -> i64 (!io !fs-ro !actors)
+  (let* ((r0 (ep-open e)) (r1 (raw-script e r0 ts)) (sec (our-secret e r1)) (q (raw-seq r1)) (cut (fx> typ 0))
+         (part (if cut (seal sec q 22 (sub (msg-of (ep-pki e) (ep-srv e) (raw-tr r1) sec typ) 0 9)) "")))
+    (refuse r1 (if (equal sec "") (plain 21 (our-alert nil)) (cat part (seal sec (if cut (fx+ q 1) q) 21 (our-alert nil))))
+      (hs-rx e (raw-tr r0) r1) 'silent what)))
+
+;; The same after the handshake, for a fatal alert, or a close_notify inside a message.
+(def- tcp-late-alert ((e Ep) (flight (list i64)) (typ i64) (close bool) (what str)) -> i64 (!io !fs-ro !actors)
+  (let* ((v (ep-ready e flight)) (sec (live-ours v)) (cut (fx> typ 0))
+         (part (if cut (seal sec 0 22 (sub (msg-of (ep-pki e) (ep-srv e) "" "" typ) 0 3)) "")))
+    (read-refused e v (cat part (seal sec (if cut 1 0) 21 (our-alert close))) 'silent what)))
+
+;; Application data between two fragments of a message (RFC 8446 Section 5.1), cut inside the header and in the body: the
+;; message of type typ, right after ts or, with done, after the handshake.
+(def- tcp-interleave ((e Ep) (ts (list i64)) (typ i64) (done bool) (cut i64) (what str)) -> i64 (!io !fs-ro !actors)
+  (if done
+    (let* ((v (ep-ready e ts)) (sec (live-ours v)) (m (msg-of (ep-pki e) (ep-srv e) "" "" typ)))
+      (read-refused e v (cat (seal sec 0 22 (sub m 0 cut)) (seal sec 1 23 "hello")) 'order what))
+    (let* ((r0 (ep-open e)) (r1 (raw-script e r0 ts)) (sec (our-secret e r1)) (q (raw-seq r1))
+           (m (msg-of (ep-pki e) (ep-srv e) (raw-tr r1) sec typ)))
+      (refuse r1 (cat (seal sec q 22 (sub m 0 cut)) (seal sec (fx+ q 1) 23 (sub m cut (len m)))) (hs-rx e (raw-tr r0) r1)
+        'order what))))
+
+;; A ChangeCipherSpec of the right value between two fragments of the message of type typ that is right after ts, cut inside
+;; the header or in the body: it may come only between messages.
+(def- tcp-ccs-inside ((e Ep) (ts (list i64)) (typ i64) (cut i64) (what str)) -> i64 (!io !fs-ro !actors)
+  (let* ((r0 (ep-open e)) (r1 (raw-script e r0 ts)) (m (msg-of (ep-pki e) (ep-srv e) (raw-tr r1) (our-secret e r1) typ)))
+    (refuse r1 (cat (raw-hs e r1 (sub m 0 cut)) (our-ccs)) (hs-rx e (raw-tr r0) r1) 'order what)))
+
+;; The same when Certificate starts in the record that completes EncryptedExtensions, cut after three bytes.
+(def- tcp-ccs-after-start ((e Ep) (what str)) -> i64 (!io !fs-ro !actors)
+  (let* ((r1 (ep-open e)) (k (ep-pki e)) (ee (msg-of k nil "" "" 8)) (cert (msg-of k nil "" "" 11)))
+    (refuse r1 (cat (raw-hs e r1 (cat ee (sub cert 0 3))) (our-ccs)) (hs-rx e (raw-tr r1) r1) 'order what)))
+
+;; First byte of each message.
+(def- types-of ((ms (list str)) (acc (list i64))) -> (list i64)
+  (if (null ms) (reverse acc) (types-of (cdr ms) (cons (byte (car ms) 0) acc))))
+
+;; Read n encrypted handshake messages, one per record.
+(def- raw-flight ((fd i64) (sec str) (seq i64) (n i64) (acc (list str))) -> (list str) !io
+  (if (fx= seq n) (reverse acc) (raw-flight fd sec (fx+ seq 1) n (cons (raw-open fd sec seq) acc))))
+
+;; Control: finish a handshake with ts, send any ticket (server role), a KeyUpdate and "hello" under the new key, and
+;; require the endpoint to read it. Returns the resumption master secret and the endpoint's report.
+(def- tcp-good ((e Ep) (ts (list i64)) (want (list i64)) (what str)) -> (tuple str Report str) (!io !fs-ro !actors)
+  (let* ((v (ep-ready e ts)) (r1 (live-raw v)) (sec (live-ours v)) (fd (raw-fd r1)) (k (ep-pki e)) (srv (ep-srv e))
+         (theirs (if srv nil (raw-flight fd (get (raw-hk r1) 'c-hs) 0 (len want) nil)))
+         (tr (cat (raw-tr r1) (bytes-concat theirs)))
+         (rms (psk/tls-psk-resumption-master (get (raw-hk r1) 'hs-secret) (tc/tls-th 4865 tr)))
+         (nst (if (and srv (member (ep-kind e) (list 12 15))) (raw-open fd (live-theirs v) 0) ""))
+         (next (tc/hkdf-expand-label-h 32 sec "traffic upd" "" 32)))
+    (check (equal (types-of theirs nil) want) (cat what ": the endpoint's own flight is " (show (types-of theirs nil))))
+    (raw-send fd (cat (if srv "" (seal sec 0 22 (msg-of k nil "" "" 4)))
+                      (seal sec (if srv 0 1) 22 (msg-of k nil "" "" 24)) (seal next 0 23 "hello")))
+    (let ((got (await what)))
+      (net/acr-tcp-close fd)
+      (check (equal (report-what got) "read hello") (cat what ": " (report-what got)))
+      (vec rms got nst))))
+
+;; One plaintext record the endpoint must refuse at its first stage.
+(def- tcp-first ((e Ep) (buf str) (kind sym) (what str)) -> i64 (!io !fs-ro !actors)
+  (let ((r0 (ep-open e))) (refuse r0 buf (hs-rx e (raw-tr r0) r0) kind what)))
+
+;; Finished with tail in the same record, after messages ts.
+(def- tcp-tail ((e Ep) (ts (list i64)) (tail str) (what str)) -> i64 (!io !fs-ro !actors)
+  (let* ((r0 (ep-open e)) (r1 (raw-script e r0 ts)))
+    (refuse r1 (raw-hs e r1 (cat (msg-of (ep-pki e) (ep-srv e) (raw-tr r1) (our-secret e r1) 20) tail))
+      (hs-rx e (raw-tr r0) r1) 'order what)))
+
+;; After the handshake, a record with KeyUpdate and the start of message m, which would span the key change.
+(def- tcp-ku-split ((e Ep) (flight (list i64)) (m str) (what str)) -> i64 (!io !fs-ro !actors)
+  (tcp-after e flight (cat (hs-frame 24 (bytes-byte 0)) (sub m 0 3)) 'order what))
+
+;; Control for the retry stage: a second ClientHello with the share the server asked for completes the handshake.
+(def- tcp-retry ((e Ep)) -> i64 (!io !fs-ro !actors)
+  (let* ((r0 (ep-open e)) (fd (raw-fd r0)) (ch (msg-of (ep-pki e) t "" "" 1)) (_s (raw-send fd (plain 22 ch)))
+         (r1 (open-flight fd (cat (raw-tr r0) ch) "")) (sec (our-secret e r1))
+         (ak (tc/tls13-derive-app-secrets (get (raw-hk r1) 'hs-secret) (tc/tls-th 4865 (raw-tr r1)) 4865)))
+    (raw-script e r1 (list 20))
+    (raw-send fd (seal (get ak 'c-ap) 0 23 "hello"))
+    (let ((got (report-what (await "retry"))))
+      (net/acr-tcp-close fd)
+      (ran (and (fx= (len sec) 32) (equal got "read hello")) (cat "server: handshake after HelloRetryRequest: " got)))))
+
+;; Client stages of a resumed handshake: Certificate and CertificateVerify are not only absent but refused.
+(def- psk-stages () -> (list Stage)
+  (list (make-stage "resuming, after ServerHello" nil (list 8))
+        (make-stage "resuming, after EncryptedExtensions" (list 8) (list 20))))
+
+;; The socket client: full, client-authenticated and resumed handshakes as controls, then every stage of each.
+(def- run-tcp-client ((k Pki)) -> i64 (!io !fs-ro !actors)
+  (let* ((lp (need (net/acr-tcp-listen-opt 0) "listener")) (e0 (make-ep k 1 (car lp) (cdr lp) nil "" "" 0))
+         (full (tcp-good e0 (list 8 11 15 20) (list 20) "client: full handshake"))
+         (_a (tcp-good e0 (list 8 13 11 15 20) (list 11 15 20) "client: client authentication"))
+         (e (make-ep k 1 (car lp) (cdr lp) nil (report-ticket (at full 1)) (psk/tls-psk-from-nonce (at full 0) "nonce") 0))
+         (e1 (ep-as e 0)) (e2 (ep-as e 2))
+         (_b (tcp-good e2 (list 8 20) (list 20) "client: resumption without Certificate"))
+         (done (list 8 11 15 20)) (sh (msg-of k nil "" "" 2)) (ee (tm/tls-build-ee "")) (nst (msg-of k nil "" "" 4))
+         (n (total (list
+            (tcp-first e1 (plain 22 (cat sh (sub ee 0 2))) 'order "client: EncryptedExtensions started before the key change")
+            (tcp-first e1 (plain 22 (cat sh ee)) 'order "client: EncryptedExtensions in the ServerHello record")
+            (tcp-first e1 (plain 22 (sh-psk)) 'content "client: PSK selected without an offer")
+            (tcp-first e1 (plain 23 "early data early data") 'order "client: application data before ServerHello")
+            (tcp-first e1 (plain 23 sh) 'order "client: ServerHello in an application data record")
+            (tcp-first e1 (plain 20 (bytes-byte 2)) 'order "client: ChangeCipherSpec of value 2 before ServerHello")
+            (tcp-first e (plain 22 ee) 'clear "client: EncryptedExtensions in the clear")
+            (tcp-alert e1 nil 0 "client: alert before ServerHello")
+            (tcp-alert e (list 8 11) 0 "client: alert after Certificate")
+            (tcp-alert e (list 8) 11 "client: alert inside Certificate")
+            (tcp-late-alert e done 0 nil "client: alert after the handshake")
+            (tcp-late-alert e done 4 nil "client: alert inside a ticket")
+            (tcp-late-alert e done 4 t "client: close_notify inside a ticket")
+            (tcp-interleave e (list 8) 11 nil 3 "client: application data inside the Certificate header")
+            (tcp-interleave e (list 8) 11 nil 9 "client: application data inside Certificate")
+            (tcp-ccs-inside e1 nil 2 3 "client: ChangeCipherSpec inside the ServerHello header")
+            (tcp-ccs-inside e1 nil 2 9 "client: ChangeCipherSpec inside ServerHello")
+            (tcp-ccs-inside e (list 8) 11 3 "client: ChangeCipherSpec inside the Certificate header")
+            (tcp-ccs-inside e (list 8) 11 9 "client: ChangeCipherSpec inside Certificate")
+            (tcp-ccs-after-start e "client: ChangeCipherSpec after the start of Certificate")
+            (tcp-interleave e done 4 t 3 "client: application data inside a ticket header")
+            (tcp-interleave e done 4 t 9 "client: application data inside a ticket")
+            (tcp-ku-split e done nst "client: ticket started before a KeyUpdate key change")
+            (tcp-tail e (list 8 11 15) (sub nst 0 1) "client: ticket started before the key change")
+            (tcp-tail e (list 8 11 15) nst "client: ticket in the Finished record")
+            (tcp-after (ep-doing e 1) done (hs-frame 99 "") 'silent "client: wrong type at a duplex reader")
+            (tcp-sweep e1 (make-stage "before ServerHello" nil (list 2)) (known-types) 0)
+            (tcp-stages e (cli-stages) 0)
+            (tcp-stages e2 (psk-stages) 0)
+            (tcp-ready e done (list 4 24) (known-types) 0)
+            (tcp-ready-odd e done 0 0)))))
+    (net/acr-tcp-close (car lp))
+    n))
+
+;; The socket server: controls for each kind of connection, then every stage of each.
+(def- run-tcp-server ((k Pki)) -> i64 (!io !fs-ro !actors)
+  (let* ((lp (need (net/acr-tcp-listen-opt 0) "listener")) (e0 (make-ep k 12 (car lp) (cdr lp) nil "" "" 0))
+         (full (tcp-good e0 (list 20) nil "server: full handshake"))
+         (tk (psk/tls-psk-parse-nst (at full 2) (at full 0) 4865 "" "" (clock)))
+         (e (make-ep k 12 (car lp) (cdr lp) (need tk "server ticket") "" "" 0))
+         (auth (ep-as e 13)) (opt (ep-as e 14)) (res (ep-as e 15)) (none (no-cert-type))
+         (_a (tcp-good auth (list 11 15 20) nil "server: client authentication"))
+         (_b (tcp-good opt (list none 20) nil "server: client without a certificate"))
+         (_c (tcp-good res (list 20) nil "server: resumption"))
+         (ch (msg-of k t "" "" 1)) (ku (msg-of k t "" "" 24)) (first (ep-as e 10)) (retry (ep-as e 11))
+         (done (list 20))
+         (n (total (list
+            (tcp-first first (plain 22 (cat ch (sub ch 0 3))) 'order "server: message started after ClientHello")
+            (tcp-first first (plain 22 (cat ch ch)) 'order "server: two ClientHellos in one record")
+            (tcp-retry retry)
+            (tcp-first retry (plain 22 (cat ch (sub ch 0 3))) 'order "server: message started after the second ClientHello")
+            (tcp-first first (plain 23 "early data early data") 'order "server: application data before ClientHello")
+            (tcp-first first (plain 23 ch) 'order "server: ClientHello in an application data record")
+            (tcp-first first (plain 20 (bytes-byte 1)) 'order "server: ChangeCipherSpec before ClientHello")
+            (tcp-first retry (plain 20 (bytes-byte 2)) 'order "server: ChangeCipherSpec of value 2 after HelloRetryRequest")
+            (tcp-first e (plain 22 ch) 'clear "server: ClientHello in the clear after ServerHello")
+            (tcp-case auth (make-stage "awaiting a required client Certificate" nil nil) none t)
+            (tcp-alert first nil 0 "server: alert before ClientHello")
+            (tcp-alert auth (list 11) 0 "server: alert after the client Certificate")
+            (tcp-alert e nil 20 "server: alert inside Finished")
+            (tcp-late-alert e done 0 nil "server: alert after the handshake")
+            (tcp-late-alert e done 24 nil "server: alert inside a KeyUpdate")
+            (tcp-late-alert e done 24 t "server: close_notify inside a KeyUpdate")
+            (tcp-interleave e nil 20 nil 3 "server: application data inside the Finished header")
+            (tcp-interleave e nil 20 nil 9 "server: application data inside Finished")
+            (tcp-ccs-inside e nil 20 3 "server: ChangeCipherSpec inside the Finished header")
+            (tcp-ccs-inside e nil 20 9 "server: ChangeCipherSpec inside Finished")
+            (tcp-interleave e done 24 t 3 "server: application data inside a KeyUpdate header")
+            (tcp-ku-split e done ku "server: KeyUpdate started before a KeyUpdate key change")
+            (tcp-tail e nil (sub ku 0 1) "server: KeyUpdate started before the key change")
+            (tcp-tail e nil ku "server: KeyUpdate in the Finished record")
+            (tcp-after (ep-doing e 1) done (hs-frame 99 "") 'silent "server: wrong type at a duplex reader")
+            (tcp-sweep first (make-stage "before ClientHello" nil (list 1)) (known-types) 0)
+            (tcp-sweep retry (make-stage "after HelloRetryRequest" nil (list 1)) (known-types) 0)
+            (tcp-stages e (list (make-stage "without client authentication" nil (list 20))) 0)
+            (tcp-stages res (list (make-stage "resuming" nil (list 20))) 0)
+            (tcp-stages auth (list (make-stage "awaiting client Certificate" nil (list 11))
+                                   (make-stage "awaiting client CertificateVerify" (list 11) (list 15))
+                                   (make-stage "awaiting Finished after client authentication" (list 11 15) (list 20))) 0)
+            (tcp-stages opt (list (make-stage "awaiting Finished after an empty Certificate" (list none) (list 20))) 0)
+            (tcp-ready e done (list 24) (known-types) 0)
+            (tcp-ready-odd e done 0 0)))))
+    (net/acr-tcp-close (car lp))
+    n))
+
+;; ---- 5. Unsupported features: legal messages that an endpoint may refuse, and known deviations ----
+
+;; Report a legal message as supported only when works shows that the endpoint acted on it. Neither answer fails the suite,
+;; so adding support breaks nothing here.
+(def- limit ((what str) (works bool)) -> bool !io
+  (progn (print (cat (if works "SUPPORTED: " "UNSUPPORTED FEATURE, not shown to work though legal: ") what)) t))
+
+;; True when s starts with a handshake message of type typ.
+(def- starts-with-msg ((s str) (typ i64)) -> bool (and (fx> (len s) 4) (fx= (byte s 0) typ)))
+
+;; acr_quic client: run it from state hs through messages ts in the Handshake space; the CRYPTO data it sends at the end.
+(def- q-run ((k Pki) (hs w/QHs) (base str) (ts (list i64)) (sent str)) -> str
+  (if (null ts) sent
+    (let* ((raw (q-msg-of k hs base (car ts))) (res (q-step t 1 (byte raw 0) hs raw)))
+      (if (fx>= (qtx/hsstepres-err res) 0) ""
+        (q-run k (qtx/hsstepres-hs res) base (cdr ts) (qtx/hsstepres-c1 res))))))
+
+;; acr_quic_sansio client: what one step makes it send in Initial and Handshake packets, or nil when it refuses.
+(def- qso-sent ((k Pki) (cr qso/QsoCtx) (space i64) (buf str)) -> (? (pair qso/QsoCtx (pair str str)))
+  (match (qso-step k cr space buf)
+    ((r/Err _) (progn (qso/qso-scrub-keys! cr) nil))
+    ((r/Ok p) (cons (car p) (cons (qso/qsotlsstep-tx-crypto-init (cdr p)) (qso/qsotlsstep-tx-crypto-hs (cdr p)))))))
+
+;; The QUIC clients (RFC 8446 Sections 4.1.4, 4.3.2 and 4.6.1). A first HelloRetryRequest works when a second ClientHello
+;; follows, CertificateRequest when the handshake completes and the client's flight starts with Certificate, and
+;; NewSessionTicket in 1-RTT packets when it is taken without an error.
+(def- quic-limits ((k Pki)) -> bool !io
+  (let* ((cs (qstates-cli (q-states k))) (c1 (nth 1 cs)) (base (w/qhs-s-hs c1)) (hrr (mk-hrr)) (nst (msg-of k nil "" "" 4))
+         (q-hrr (q-step t 0 2 (nth 0 cs) hrr)) (q-nst (q-step t 2 4 (nth 5 cs) nst))
+         (a (qso-hello k)) (b (qso-hello k)) (flight (lambda ((q1 QCli) (ts (list i64))) -> str
+                                                       (bytes-concat (qso-script k q1 (qcli-tr q1) ts 0 -1 0 nil))))
+         (p-hrr (qso-sent k (car (qso-start k)) 0 hrr))
+         (p-cr (qso-sent k (qcli-cr a) 1 (funcall flight a (list 8 13 11 15 20))))
+         (p-fin (need (qso-sent k (qcli-cr b) 1 (funcall flight b (list 8 11 15 20))) "finished pure QUIC client")))
+    (print (cat "Old encryption level, acr_quic client error code (RFC 9001 Section 4.1.3 requires 10, PROTOCOL_VIOLATION): "
+                (str (qtx/hsstepres-err (q-step t 0 8 c1 (q-msg-of k c1 base 8))))))
+    (limit "acr_quic client: first HelloRetryRequest"
+      (and (fx< (qtx/hsstepres-err q-hrr) 0) (starts-with-msg (qtx/hsstepres-c0 q-hrr) 1)))
+    (limit "acr_quic client: CertificateRequest" (starts-with-msg (q-run k c1 base (list 8 13 11 15 20) "") 11))
+    (limit "acr_quic client: NewSessionTicket in 1-RTT" (fx< (qtx/hsstepres-err q-nst) 0))
+    (limit "acr_quic_sansio client: first HelloRetryRequest" (and (not (null p-hrr)) (starts-with-msg (car (cdr p-hrr)) 1)))
+    (limit "acr_quic_sansio client: CertificateRequest" (and (not (null p-cr)) (starts-with-msg (cdr (cdr p-cr)) 11)))
+    (limit "acr_quic_sansio client: NewSessionTicket in 1-RTT" (not (null (qso-sent k (car p-fin) 2 nst))))))
+
+;; The compatibility ChangeCipherSpec.
+(def- our-ccs () -> str (plain 20 (bytes-byte 1)))
+
+;; Send without checking: an endpoint that refused an earlier record has closed.
+(def- raw-try ((fd i64) (buf str)) -> bool !io (progn (net/acr-tcp-write-opt fd buf 10000) t))
+
+;; raw-script with a ChangeCipherSpec before every message.
+(def- ccs-script ((e Ep) (r0 Raw) (ts (list i64))) -> Raw !io
+  (if (null ts) r0
+    (let* ((sec (our-secret e r0)) (m (msg-of (ep-pki e) (ep-srv e) (raw-tr r0) sec (car ts))))
+      (raw-try (raw-fd r0) (cat (our-ccs) (seal sec (raw-seq r0) 22 m)))
+      (ccs-script e (make-raw (raw-fd r0) (cat (raw-tr r0) m) (raw-hk r0) (fx+ (raw-seq r0) 1)) (cdr ts)))))
+
+;; What the endpoint reads when a ChangeCipherSpec comes before each of our messages after the first ClientHello, which RFC
+;; 8446 Section 5 lets a peer send at any time up to its Finished: "read hello" when it drops them all.
+(def- tcp-ccs ((e Ep) (ts (list i64))) -> str (!io !fs-ro !actors)
+  (let* ((r0 (ep-open (if (ep-srv e) e (ep-as e 0)))) (fd (raw-fd r0)) (sh (msg-of (ep-pki e) nil "" "" 2)))
+    (if (ep-srv e) nil (raw-try fd (cat (our-ccs) (plain 22 sh))))
+    (let* ((r1 (if (ep-srv e) r0 (raw-keys fd (cat (raw-tr r0) sh) (cli-share (raw-tr r0)) "")))
+           (r2 (ccs-script e r1 ts)) (v (live-of e r2 (if (ep-srv e) (raw-tr r0) (raw-tr r2)))))
+      (raw-try fd (seal (live-ours v) 0 23 "hello"))
+      (let ((got (report-what (await "ChangeCipherSpec before each message"))))
+        (net/acr-tcp-close fd)
+        got))))
+
+;; The socket client and a first HelloRetryRequest that only carries a cookie: it works when a second ClientHello
+;; follows. Then both socket endpoints and a ChangeCipherSpec before each message.
+(def- tcp-limits ((k Pki)) -> bool (!io !fs-ro !actors)
+  (let* ((lp (need (net/acr-tcp-listen-opt 0) "listener")) (r0 (ep-open (make-ep k 0 (car lp) (cdr lp) nil "" "" 0)))
+         (_s (raw-send (raw-fd r0) (plain 22 (mk-hrr)))) (rec (need (raw-frame (raw-fd r0)) "answer to HelloRetryRequest")))
+    (net/acr-tcp-close (raw-fd r0))
+    (await "cookie-only HelloRetryRequest")
+    (limit "acr_tls client: ChangeCipherSpec before each message"
+      (equal (tcp-ccs (make-ep k 1 (car lp) (cdr lp) nil "" "" 0) (list 8 11 15 20)) "read hello"))
+    (limit "acr_tls server: ChangeCipherSpec before each message"
+      (equal (tcp-ccs (make-ep k 13 (car lp) (cdr lp) nil "" "" 0) (list 11 15 20)) "read hello"))
+    (net/acr-tcp-close (car lp))
+    (limit "acr_tls client: first HelloRetryRequest with only a cookie"
+      (and (fx> (len rec) 9) (fx= (byte rec 0) 22) (starts-with-msg (sub rec 5 (len rec)) 1)))))
+
+;; ---- 6. Entry points ----
+
+;; Pure parts: sans-I/O TLS, then QUIC.
+(def- run-pure () -> i64 !io
+  (let* ((k (mk-pki)) (n (run-sansio k)) (m (run-quic k)))
+    (quic-limits k)
+    (print (cat "ORDER_PURE_OK sans-I/O TLS " (str n) " cases, QUIC " (str (tally-n m)) " cases, "
+                (str (tally-held m)) " refused only at the fourth message"))
+    0))
+
+;; Socket part. Needs the --acr runtime.
+(def- run-sockets () -> i64 (!io !fs-ro !actors)
+  (let* ((k (mk-pki)) (n (run-tcp-client k)) (m (run-tcp-server k)) (_l (tcp-limits k)))
+    (print (cat "ORDER_SOCKETS_OK client " (str n) " cases, server " (str m) " cases"))
+    0))
+
+;; Markers with the full case counts, so that a sweep that lost cases fails the run. Update them when cases change.
+(def- pure-marker () -> str "ORDER_PURE_OK sans-I/O TLS 5089 cases, QUIC 8238 cases,")
+(def- sockets-marker () -> str "ORDER_SOCKETS_OK client 625 cases, server 508 cases")
+
+;; Run one built binary's part and require its marker.
+(def- run-part ((label str) (argv (list str)) (marker str)) -> bool (!io !exec)
+  (let ((res (sh/exec-timeout 300 nil argv "")))
+    (print (cat "  " label ": " (at res 1) (at res 2)))
+    (check (and (fx= (at res 0) 0) (fx>= (string-find (at res 1) marker 0) 0)) (cat label " exit " (str (at res 0))))))
+
+;; Build this file with the actor runtime at one optimization level and run every part.
+(def- run-level ((dir str) (opt str)) -> bool (!io !exec)
+  (let* ((bin (sh/path-join dir (cat "order" opt)))
+         (res (sh/exec-timeout 600 nil
+                (list "build/alien" "--acr" "--acr-workers" "4" "--strict-types" opt "--lib-dir" "lib"
+                      "--file" "tests/crypto/tls_handshake_order_test.aln" "--out-elf" bin) "")))
+    (check (fx= (at res 0) 0) (cat "build " opt ": " (at res 1) (at res 2)))
+    (run-part (cat opt " pure") (list bin "--pure") (pure-marker))
+    (run-part (cat opt " pure, 64 KiB heap") (list bin "--gc-size" "65536" "--pure") (pure-marker))
+    (run-part (cat opt " sockets") (list bin "--sockets") (sockets-marker))))
+
+;; --pure or --sockets run one part in this process; otherwise build and run everything.
+(def xa-cli-main () -> i64 (!io !fs-ro !exec !actors !try)
+  (let ((args (cdr (sys-argv))))
+    (cond
+      ((member "--pure" args) (run-pure))
+      ((member "--sockets" args) (run-sockets))
+      (t
+       (progn
+         (sh/with-temp-dir "tls_order"
+           (lambda (dir) (and (run-level dir "-O1") (run-level dir "-O2"))))
+         (print "ALL_TESTS_PASSED tls_handshake_order_test")
+         0)))))

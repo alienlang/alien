@@ -13,6 +13,8 @@
 ;;;      wrong pin, expired/straddling cert, wrong ALPN, AEAD sequence exhaustion, classic downgrade under kex=1).
 ;;;   7. Live end-to-end integration through os_net_t1_tls_loop (T1-TLS-Live PIN-only) and os_net_t1_tls_ca_loop
 ;;;      (T1-TLS-CA on-link Roughtime + CA) driving real cryptographic X25519MLKEM768 over os_net_tcp.
+;;;   8. Certificate caps (a chain one over each cap is refused although it validates) and the cipher-suite ids that
+;;;      os_net_tls_native maps to AEAD limits.
 
 (import result :as res)
 (import crypto :as c)
@@ -23,6 +25,8 @@
 (import acr_tls_sansio :as sans)
 (import x509 :as x509)
 (import x509_ext :as xext)
+(import x509_pqc :as xpqc)
+(import x509_verify :as xver)
 (import os.net_abi :as abi)
 (import os.net_profiles :as prof)
 (import os.net_profiles_v6 :as v6p)
@@ -1368,6 +1372,113 @@
                   "S9: build-server-flight exact ERR_ARG & 16 KiB aggregate plaintext boundary (AES128/256 + 2-cert chain)" ok)))
     ok))
 
+;; ---------------------------------------------------------------------------
+;; Suite 10: Certificate Caps (4 classical, 2 with ML-DSA) & Cipher-Suite Ids Shared With os.net_tls_native
+;; ---------------------------------------------------------------------------
+
+;; Issue one certificate; a CA has keyCertSign, a leaf serverAuth and SAN = cn.
+(def- caps-issue ((cn str) (pub xext/X509PublicKey) (icn str) (signer x509/X509PrivateKey) (ca bool)) -> str
+  (res/ok-val (x509/x509-build-cert
+    (x509/make-certbuildspec 9 (list (cons "CN" cn)) (list (cons "CN" icn)) 1700000000 1700000500 ca nil 0
+      (if ca (xext/ku-key-cert-sign) (xext/ku-digital-signature)) (if ca nil (list (xext/oid-eku-server-auth)))
+      (if ca nil (list cn)) nil nil nil nil nil nil nil)
+    pub signer)))
+
+;; Ed25519 seed of the CA at depth i (0 is the root).
+(def- caps-seed ((i i64)) -> str (sha256 (cat "caps-ca-" (str i))))
+
+;; Public and private Ed25519 key objects of a seed.
+(def- caps-pub ((seed str)) -> xext/X509PublicKey (xext/PkEd25519 (res/ok-val (c/ed25519-public-key seed))))
+(def- caps-priv ((seed str)) -> x509/X509PrivateKey (x509/PrivEd25519 seed (res/ok-val (c/ed25519-public-key seed))))
+
+;; Leaf-first chain of n certificates below the root: a leaf and n - 1 intermediates. With pq, the CA that signs the
+;; leaf has an ML-DSA-44 key.
+(def- caps-chain ((n i64) (pq bool) (leaf-seed str)) -> (list str)
+  (let* ((ca (fx- n 1)) (icn (cat "caps-" (str ca)))
+         (mk (res/ok-val (xpqc/mldsa-key-from-seed 44 (caps-seed 99))))
+         (pq-pub (xext/PkMldsa 44 (xpqc/mldsaprivkey-pk mk))) (seed (caps-seed ca)))
+    (cons (caps-issue "caps.lan" (caps-pub leaf-seed) icn (if pq (x509/PrivMldsa mk) (caps-priv seed)) nil)
+          (cons (caps-issue icn (if pq pq-pub (caps-pub seed)) (cat "caps-" (str (fx- ca 1))) (caps-priv (caps-seed (fx- ca 1))) t)
+                (caps-inters (fx- ca 1) nil)))))
+
+;; Ed25519 intermediates from depth i up to depth 1, deepest first.
+(def- caps-inters ((i i64) (acc (list str))) -> (list str)
+  (if (fx< i 1) (reverse acc)
+    (caps-inters (fx- i 1)
+      (cons (caps-issue (cat "caps-" (str i)) (caps-pub (caps-seed i)) (cat "caps-" (str (fx- i 1))) (caps-priv (caps-seed (fx- i 1))) t)
+            acc))))
+
+;; Offer chain to a CA-mode client: "done" or the refusal code. "bad chain" when path validation itself would refuse it,
+;; so that a refusal can only come from the cap.
+(def- caps-verdict ((chain (list str)) (leaf-seed str)) -> str
+  (let* ((root (caps-issue "caps-0" (caps-pub (caps-seed 0)) "caps-0" (caps-priv (caps-seed 0)) t))
+         (certs (caps-parse chain nil))
+         (valid (xver/x509-verify-chain (car certs) (cdr certs) (caps-parse (list root) nil) (xver/x509-verify-opts 1700000100)))
+         (cfg (core/make-sansiocfg 1 1 "caps.lan" "h2" (list root) nil 100))
+         (i0 (res/ok-val (core/sansio-init-ch cfg (caps-seed 77) 4096)))
+         (fl (res/ok-val (core/sansio-build-server-flight (cdr i0) (core/SANSIO-CS-AES128-GCM) "h2" chain leaf-seed (caps-seed 78)))))
+    (if (not (res/ok-p valid)) "bad chain"
+      (match (core/sansio-on-hs-record (car i0) cfg (car fl) 3 1700000100000 1700000200000 4096)
+        ((core/SansStepDone cr _ _) (progn (core/sansio-scrub-ctx! cr) "done"))
+        ((core/SansStepFatal _ e) e)
+        (_ "other")))))
+
+;; Parse a list of DER certificates.
+(def- caps-parse ((ders (list str)) (acc (list xext/X509Cert))) -> (list xext/X509Cert)
+  (if (null ders) (reverse acc) (caps-parse (cdr ders) (cons (res/ok-val (x509/x509-parse-der (car ders))) acc))))
+
+;; An established client TCP connection for the TLS adapter to write through.
+(def- suite-tcp () -> tcp/TcpStepOut
+  (let* ((op (tcp/os-net-tcp-open (tcp/os-net-tcp-conn-empty 1 16640 8192) (tcp/os-net-tcp-tw-table-new 8) t t 10000 1 nil
+                                  1 1 1 1 11 22 1 1 1 4 (prof/os-net-ipv4-bytes 192 168 1 20) 49152
+                                  (prof/os-net-ipv4-bytes 192 168 1 10) 443 1500 nil t 1000)))
+    (tcp/os-net-tcp-on-segment (tcp/tcpstepout-conn op) (tcp/tcpstepout-tw-table op)
+      (tcp/make-tcpsegment 443 49152 50000 10001 5 18 16384 0 0 1460 "") 1005 0 10)))
+
+;; Run suite cipher through os.net_tls_native: its id must be want-id, and the adapter, which maps ids 1 and 2 to AEAD
+;; limits and refuses any other, must carry application data under it.
+(def- suite-id-roundtrip ((cipher i64) (want-id i64) (want-limit i64) (acc bool)) -> bool !io
+  (let* ((ed-seed (caps-seed 80)) (cp (mk-ed25519-cert ed-seed "suite.lan" 1700000000 1700000500))
+         (port (sans/acr-tls-sansio-port-v2)) (iv (abi/make-nettimeinterval 3 1700000100000 1700000200000))
+         (cfg (tls/make-tlssansioconfig 3 1 "suite.lan" "h2" nil (list (cdr cp)) nil nil 100))
+         (st0 (res/ok-val (tls/os-net-tls-native-open-with-port-v2
+                            port cfg 3 (prof/PROFILE-T1-TLS) t (tls/tls-backing-bufs-new) (caps-seed 81) 11 22 1)))
+         (est (suite-tcp))
+         (p1 (tls/os-net-tls-native-pump-tx-to-tcp st0 (tcp/tcpstepout-conn est) (tcp/tcpstepout-tw-table est) 8192 1010 11 22 1 t))
+         (fl (res/ok-val (core/sansio-build-server-flight (tcp/tcpconn-tx-buf (tls/tlstcpstepoutcome-tcp p1)) cipher "h2"
+                           (list (car cp)) ed-seed (caps-seed 82))))
+         (fo (tls/tls-sans-io-feed-ciphertext (tls/tlstcpstepoutcome-tls p1) (car fl) (len (car fl)) nil iv))
+         ;; The adapter opens the connection to application data once the client Finished is in the TCP buffer.
+         (p2 (tls/os-net-tls-native-pump-tx-to-tcp (tls/tlsfeedoutcome-state fo) (tls/tlstcpstepoutcome-tcp p1)
+               (tls/tlstcpstepoutcome-tw p1) 8192 1015 11 22 1 t))
+         (st2 (tls/tlstcpstepoutcome-tls p2))
+         (id (match (tls/tlssansiostate-ctx-v2 st2) ((res/Some c1) (tls/tlscryptoctx-cipher-suite-id c1)) ((res/None) -1)))
+         (sent (match (tls/tls-sans-io-write-plaintext st2 "suite ping" 10)
+                 ((res/Err _) nil)
+                 ((res/Ok wr)
+                  (peer-open-record cipher (cdr (cdr fl)) 0
+                    (tls/tlsbytespan-data (tls/tlstakeoutcome-span
+                      (tls/tls-sans-io-take-ciphertext (tls/tlswriteoutcome-state wr) (tls/tls-span-new 72 256) 256)))))))
+         (_s (tls/tls-sans-io-scrub st2))
+         (ok (chk (and (fx= id want-id) (fx= (tls/tls-suite-aead-limit id) want-limit))
+                  (cat "S10: suite " (str cipher) " has id " (str want-id) " and its AEAD limit, got " (str id)) acc)))
+    (chk (equal sent (cat "suite ping" (bytes-byte 23)))
+         (cat "S10: os.net_tls_native carries application data under suite " (str cipher)) ok)))
+
+;; Require the verdict for a chain of n certificates.
+(def- caps-case ((n i64) (pq bool) (want str) (acc bool)) -> bool !io
+  (let* ((ls (caps-seed 50)) (got (caps-verdict (caps-chain n pq ls) ls)))
+    (chk (equal got want) (cat "S10: chain of " (str n) (if pq " with an ML-DSA key: " ": ") got) acc)))
+
+;; Pin MAX-CLASSICAL-CERTS = 4, MAX-PQC-CERTS = 2, SANSIO-SUITE-GCM = 1 and SANSIO-SUITE-CHACHA = 2 by behaviour.
+(def- suite-caps-and-suite-ids ((acc bool)) -> bool !io
+  (->> acc
+    (caps-case 4 nil "done") (caps-case 5 nil "ERR_NET_PROTO")
+    (caps-case 2 t "done") (caps-case 3 t "ERR_NET_PROTO")
+    (suite-id-roundtrip (core/SANSIO-CS-AES128-GCM) 1 8388608)
+      (suite-id-roundtrip (core/SANSIO-CS-AES256-GCM) 1 8388608)
+      (suite-id-roundtrip (core/SANSIO-CS-CHACHA20) 2 281474976710655)))
+
 ;; Test suite entry point invoked by run_verify_crypto.aln (--run xa-cli-main) and direct CLI.
 (def main () -> i64 !io
   (let* ((ok (suite-boot-qualification t))
@@ -1381,7 +1492,8 @@
          (ok (suite-hrr-mtls-and-ct ok))
          (ok (suite-hrr-mtls-extended ok))
          (ok (suite-c8-fragmented-hs-reassembly ok))
-         (ok (suite-sansio-wrapper-hostile ok)))
+         (ok (suite-sansio-wrapper-hostile ok))
+         (ok (suite-caps-and-suite-ids ok)))
     (if ok
       (progn (print "ACR_TLS_SANSIO_TESTS_PASSED") 0)
       1)))
