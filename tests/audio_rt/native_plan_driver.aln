@@ -1,12 +1,15 @@
 ;;; tests/audio_rt/native_plan_driver.aln -- The planning steps of the native shims against whole-number references
 ;;; Built and run by tests/audio_rt/native_plan_ref_test.aln, which links it with the compiled Alien-S leaves. The references use unbounded
-;;; integers, so a sum that wraps or saturates in 64 bits shows. main returns 0, else the 1-based index of the first failing group.
+;;; integers, so a sum that wraps or saturates in 64 bits shows. main prints 0, or the 1-based index of the first failing group, and exits
+;;; with that number.
 
 (extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
 (extern-c c-fifo-init "adsp_s_fifo_init" ((f c-ptr) (n u64) (buf u64) (cap u64) (ch u64)) -> i32)
 (extern-c c-fifo-plan "adsp_s_fifo_plan" ((f c-ptr) (n u64) (wr u64) (rd u64) (nf-pop u64) (out c-ptr)) -> i32)
 (extern-c c-dup-plan "adsp_s_sh_aa_dup_plan" ((lo-hi u64) (fill u64) (frames u64) (last u64)) -> u64)
 (extern-c c-clamp "adsp_s_plg_au_clamp_time" ((base u64) (off u64) (chunk u64) (ev u64)) -> u64)
+(extern-c c-split "adsp_s_sh_deinterleave" ((dst c-ptr) (src c-ptr) (ch-stride u64) (fr-off u64)) -> i32)
+(extern-c c-join "adsp_s_sh_interleave" ((dst c-ptr) (src c-ptr) (ch-stride u64) (fr-off u64)) -> i32)
 (extern-c c-end "adsp_s_plg_au_chunk_end" ((base u64) (off u64) (chunk u64)) -> u64)
 
 (def- word () -> int 18446744073709551616)
@@ -31,14 +34,14 @@
 ;; ---- 2. Capture drift ----
 
 ;; One callback over a queue of fill frames. Every output frame is new or one repeat, no drop starves the block, a repeat needs a frame that
-;; came before and one still to come, and each correction happens as soon as its limit is passed.
+;; came before and one still to come, and each correction happens as soon as its limit is passed. last is any count of frames before.
 (def- drift-ok ((lo int) (hi int) (fill int) (n int) (last int)) -> bool !ffi
   (let* ((p (c-dup-plan (+ lo (* (u32s) hi)) fill n last)) (drop (mod p 2)) (rep (mod (/ p 2) 2)) (want (/ p (u32s))) (left (- fill drop)) (low (and (> lo 0) (> left 0) (< left lo))))
     (and (= (+ want rep) n) (= (mod p (u32s)) (+ drop (* 2 rep)))
          (if (= drop 1) (and (> hi 0) (> fill hi) (>= left n)) (or (= hi 0) (<= fill hi) (<= fill n)))
-         (if (= rep 1) (and low (= last 1) (> n 0)) (or (not low) (= last 0) (= n 0))))))
+         (if (= rep 1) (and low (> last 0) (> n 0)) (or (not low) (= last 0) (= n 0))))))
 (def- drifts ((i int)) -> bool !ffi
-  (or (= i 7500) (and (drift-ok (mod i 5) (let ((h (mod (/ i 5) 5))) (if (= h 0) 0 (+ h 3))) (mod (/ i 25) 10) (mod (/ i 250) 15) (/ i 3750)) (drifts (+ i 1)))))
+  (or (= i 11250) (and (drift-ok (mod i 5) (let ((h (mod (/ i 5) 5))) (if (= h 0) 0 (+ h 3))) (mod (/ i 25) 10) (mod (/ i 250) 15) (/ i 3750)) (drifts (+ i 1)))))
 
 ;; ---- 3. Host clock ----
 
@@ -60,6 +63,21 @@
 (def- t-clock ((bases (list int))) -> bool !ffi
   (or (null bases) (and (blocks (car bases) (list 0 1 64 4294967295) (list 0 1 2 64 128 4294967295) (list 0 1 2 64 128 4294967295)) (t-clock (cdr bases)))))
 
+;; ---- 4. Channels ----
+
+;; Words f of channel c hold 100 c + f + 1 in the planar form, with room for 8 frames per channel. The copies move 5 frames of three channels at
+;; frame 2 of the interleaved form, and leave every other word alone.
+(def- fill ((p int) (i i64) (n i64)) -> i64 !ffi (if (fx= i n) 0 (progn (ffi-write-i32 p (fx* 4 i) -1) (fill p (fx+ i 1) n))))
+(def- planar ((p int) (c i64) (f i64)) -> i64 !ffi
+  (cond ((fx= c 3) 0) ((fx= f 5) (planar p (fx+ c 1) 0)) (t (progn (ffi-write-i32 p (fx* 4 (fx+ (fx* 8 c) f)) (fx+ (fx* 100 c) (fx+ f 1))) (planar p c (fx+ f 1))))))
+(def- want-woven ((i i64)) -> i64 (let ((f (fx- (fx/ i 3) 2))) (if (or (fx< f 0) (fx>= f 5)) -1 (fx+ (fx* 100 (fxmod i 3)) (fx+ f 1)))))
+(def- want-planar ((i i64)) -> i64 (if (fx>= (fxmod i 8) 5) -1 (fx+ (fx* 100 (fx/ i 8)) (fx+ (fxmod i 8) 1))))
+(def- words ((p int) (want (fn (i64) i64)) (i i64) (n i64)) -> bool !ffi (or (fx= i n) (and (fx= (ffi-read-i32 p (fx* 4 i)) (funcall want i)) (words p want (fx+ i 1) n))))
+(def- t-channels () -> bool !ffi
+  (let ((a (c-calloc 24 4)) (w (c-calloc 24 4)) (b (c-calloc 24 4)) (shape (+ 3 (* (u32s) 8))) (part (+ 5 (* (u32s) 2))))
+    (fill a 0 24) (planar a 0 0) (fill w 0 24) (fill b 0 24)
+    (and (fx= (c-join w a shape part) 0) (words w want-woven 0 24) (fx= (c-split b w shape part) 0) (words b want-planar 0 24))))
+
 ;; Entry point: 0 when every group passes.
 (def main () -> i64 (!io !ffi)
-  (let ((rc (cond ((not (t-queue)) 1) ((not (drifts 0)) 2) ((not (t-clock (list 0 1000 -1000 (- (top) 100) (- (top) 64) (- (top) 1) (top) (- 1 (top)) (- 0 (+ (top) 1))))) 3) (t 0)))) (print rc) rc))
+  (let ((rc (cond ((not (t-queue)) 1) ((not (drifts 0)) 2) ((not (t-clock (list 0 1000 -1000 (- (top) 100) (- (top) 64) (- (top) 1) (top) (- 1 (top)) (- 0 (+ (top) 1))))) 3) ((not (t-channels)) 4) (t 0)))) (print rc) rc))

@@ -218,7 +218,7 @@
   ;; True for the repository path of a production source, without `..` or empty parts.
   (def- source-path-p ((path str)) -> bool
     (bind ((ok bool) (_p str) (_e str)) (vm/normalize-rel-path path)
-      (and ok (s/ends-with path ".aln") (or (s/starts-with path "lib/") (s/starts-with path "examples/")))))
+      (and ok (s/ends-with path ".aln") (or (s/starts-with path "lib/") (s/starts-with path "ext/") (s/starts-with path "examples/")))))
 
   ;; Offset of the last `decide` of a refutation, or -1.
   (def last-decide ((txt str)) -> i64 (s/last-index-of txt "decide"))

@@ -1,0 +1,206 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir bench/verify
+;;; bench/verify/app_bind/check-native-plan-extraction.aln -- Extraction and fault gate for NativePlanProofs.lean
+;;; The proof file holds a generated block: three Alien-S functions of the native audio shims, sliced from the shipped leaf
+;;; sources and extracted by alien-lean --alien-s.
+;;;   --check    fail unless the block is byte-identical to a fresh extraction and the C shims still call the functions
+;;;   --update   rewrite the block
+;;;   --mutants  plant each fault of native_plan_mutants.sexp in a private copy of the shipped source.
+;;;              app_bind/bind_gate.aln decides whether Lean refutes the claims, and tests/audio_rt/native_plan_ref_test.aln
+;;;              must fail on the compiled fault. A control changes the text and not the behavior: nothing fails, and Lean
+;;;              cannot refute the claims. Every public theorem needs a fault that kills it.
+;;; Run from the repository root:
+;;;   bench/verify/app_bind/check-native-plan-extraction.aln MODE [--jobs N] [--lean PATH]
+(import sh :as sh)
+(import str :as s)
+(import verify_mutants :as vm)
+(import bind_lint :as bl)
+(import bind_gate :as bg)
+
+(def- proof-file () -> str "bench/verify/audio_rt/NativePlanProofs.lean")
+(def- fault-file () -> str "bench/verify/audio_rt/native_plan_mutants.sexp")
+(def- model-file () -> str "bench/verify/alien_s/AlienSModel.lean")
+(def- ns () -> str "NativePlanProofs")
+;; Module name under which the gate compiles the generated block on its own.
+(def- ext-module () -> str "GateExtraction")
+;; Shipped sources with the functions that are proved, in the order of the block.
+(def- sources () -> (list (pair str (list str)))
+  (list (cons "ext/audio_rt/native/adsp_plugin_leaf_s.aln" (list "adsp_s_plg_au_clamp_time" "adsp_s_plg_au_chunk_end"))
+        (cons "ext/audio_rt/native/adsp_shim_leaf_s.aln" (list "adsp_s_sh_aa_dup_plan"))))
+;; The calls that make these functions live, each exactly once in its file, with everything that the answer flows into.
+(def- calls () -> (list (pair str str))
+  (list
+    (cons "ext/audio_rt/apple/adsp_auv3_render_c.c" "return (uint32_t)adsp_s_plg_au_clamp_time(base_sample_time, (int64_t)off, (int64_t)chunk, ev_t);")
+    (cons "ext/audio_rt/apple/adsp_auv3_render_c.c" "int64_t chunk_end = adsp_s_plg_au_chunk_end(base_sample_time, (int64_t)off, (int64_t)chunk);")
+    (cons "ext/audio_rt/android/adsp_aaudio_duplex.c"
+          (cat "int64_t plan = adsp_s_sh_aa_dup_plan((int64_t)((uint64_t)ctx->fifo_low_water | ((uint64_t)ctx->fifo_high_water << 32)),\n"
+               "                                         (int64_t)adsp_fifo_avail_read(ctx->cap_fifo), (int64_t)frames, (int64_t)ctx->has_last_cap_fr);"))))
+
+;; ---- Proof file layout ----
+
+(def- begin-mark () -> str "-- BEGIN EXTRACTED NATIVE_PLAN\n")
+(def- end-mark () -> str "-- END EXTRACTED NATIVE_PLAN\n")
+;; Markers before the private lemmas, which refutations in mode "support" may use, and before the public claims.
+(def- support-mark () -> str "-- BEGIN SUPPORT\n")
+(def- claims-mark () -> str "-- BEGIN CLAIMS\n")
+;; Offset of mark in text when it occurs exactly once, else -1.
+(def- only-at ((text str) (mark str)) -> i64
+  (let ((k (string-find text mark 0))) (if (or (fx< k 0) (fx>= (string-find text mark (fx+ k 1)) 0)) -1 k)))
+;; Text strictly between two markers, or "" when they are not unique and ordered. An empty second marker means the end.
+(def- between ((text str) (from str) (to str)) -> str
+  (let ((a (only-at text from)) (b (if (equal to "") (len text) (only-at text to))))
+    (if (or (fx< a 0) (fx< b a)) "" (sub text (fx+ a (len from)) b))))
+;; text with the generated block replaced, or "" when the markers are not unique and ordered.
+(def- splice ((text str) (block str)) -> str
+  (let ((a (only-at text (begin-mark))) (b (only-at text (end-mark))))
+    (if (or (fx< a 0) (fx< b a)) "" (cat (sub text 0 (fx+ a (len (begin-mark)))) block (sub text b (len text))))))
+
+;; ---- Extraction ----
+
+;; Print a failure and return exit status 1.
+(def- fail ((msg str)) -> i64 !io (progn (print-err (cat "[FAIL] native-plan: " msg)) 1))
+;; Combined output of a failed command, shortened for reports.
+(def- brief ((r any)) -> str (s/trunc (s/trim (cat (at r 1) (at r 2))) 500 "..."))
+;; Top-level definitions of a name, each printed on one line.
+(def- defs-of ((forms any) (name str) (acc (list str))) -> (list str)
+  (cond ((not (pairp forms)) acc)
+        ((let ((f (car forms))) (and (pairp f) (pairp (cdr f)) (equal (str (car f)) "def") (symbolp (cadr f)) (equal (str (cadr f)) name)))
+         (defs-of (cdr forms) name (cons (cat (format-sexp (car forms)) "\n") acc)))
+        (t (defs-of (cdr forms) name acc))))
+;; Text of the named definitions. Returns (ok . text), or (nil . reason) unless each is defined once.
+(def- slice ((forms any) (names (list str)) (acc str)) -> (pair bool str)
+  (if (null names) (cons t acc)
+    (let ((ds (defs-of forms (car names) nil)))
+      (if (fx= (len ds) 1) (slice forms (cdr names) (cat acc (car ds))) (cons nil (cat (car names) " is defined " (str (len ds)) " times"))))))
+;; Slices of every source below root.
+(def- slices ((root str) (xs (list (pair str (list str)))) (acc str)) -> (pair bool str) (!fs-ro !try)
+  (if (null xs) (cons t acc)
+    (let ((r (slice (parse-lisp (sh/read-file-or (sh/path-join root (car (car xs))) "")) (cdr (car xs)) acc)))
+      (if (car r) (slices root (cdr xs) (cdr r)) (cons nil (cat (car (car xs)) ": " (cdr r)))))))
+;; Extract the functions from the sources below root, with scratch files in dir. Returns (ok . generated-text) or (nil . reason).
+(def- extract ((root str) (dir str)) -> (pair bool str) (!fs !exec !try)
+  (let ((cut (slices root (sources) "")) (in (sh/path-join dir "sliced.aln")) (out (sh/path-join dir "out.lean")))
+    (cond ((not (car cut)) cut)
+          ((not (sh/write-atomic in (cdr cut) 420)) (cons nil "cannot write the slice"))
+          (t (let* ((r (sh/exec-timeout 120 nil (list (sh/abs-path "build/alien-lean") "--alien-s" "--file" in "--module" (ns) "--import-prelude" "--out" out) ""))
+                    (text (sh/read-file-or out "")))
+               (cond ((not (fx= (at r 0) 0)) (cons nil (cat "alien-lean: " (brief r)))) ((equal text "") (cons nil "alien-lean wrote nothing")) (t (cons t text))))))))
+;; Write an extraction as a module of its own. Returns "" or an error.
+(def- as-module ((r (pair bool str)) (dir str)) -> str (!fs !try)
+  (cond ((not (car r)) (cdr r)) ((sh/write-atomic (sh/path-join dir (cat (ext-module) ".lean")) (cdr r) 420) "") (t "cannot write the extraction")))
+;; Compile the Alien-S model where the judge keeps the shared modules. Returns "" or an error.
+(def- share-model ((lean str) (dir str)) -> str (!fs !exec !try)
+  (let ((r (sh/exec-timeout 300 nil (list lean "-DwarningAsError=true" "-o" (sh/path-join dir "../shared/AlienSModel.olean") (model-file)) "")))
+    (if (fx= (at r 0) 0) "" (cat "AlienSModel: " (brief r)))))
+
+;; Complaints about calls that are gone or changed.
+(def- call-errors ((xs (list (pair str str))) (acc (list str))) -> (list str) (!fs-ro !try)
+  (if (null xs) (reverse acc)
+    (call-errors (cdr xs) (if (fx>= (only-at (sh/read-file-or (car (car xs)) "") (cdr (car xs))) 0) acc
+                            (cons (cat (car (car xs)) " no longer holds this call exactly once: " (cdr (car xs))) acc)))))
+;; Compare the checked-in block with a fresh extraction, or rewrite it, and check the calls.
+(def- check-fresh ((update bool) (dir str)) -> i64 (!io !fs !exec !try)
+  (let* ((r (extract "." dir)) (old (sh/read-file-or (proof-file) "")) (new (if (car r) (splice old (cdr r)) "")) (bad (bg/print-errors "native-plan" (call-errors (calls) nil) 0)))
+    (cond
+      ((not (car r)) (fail (cdr r)))
+      ((equal new "") (fail "extraction markers are missing or repeated"))
+      ((and (not update) (not (equal new old))) (fail (cat (proof-file) " is stale against the shipped leaves (rerun with --update)")))
+      ((and update (not (equal new old)) (not (sh/write-atomic (proof-file) new 420))) (fail (cat "cannot write " (proof-file))))
+      ((fx> bad 0) 1)
+      (t (print (cat (if (equal new old) "[PASS] " "Updated ") (proof-file) " matches a fresh extraction of the shipped leaves, and the shims call them")) 0))))
+
+;; ---- Faults ----
+
+;; Read ((name tactics) ...) pairs, or nil when one is malformed.
+(def- read-pairs ((xs any) (acc (list (pair str str)))) -> (list (pair str str))
+  (cond ((null xs) (reverse acc))
+        ((and (pairp xs) (pairp (car xs)) (fx= (len (car xs)) 2) (stringp (nth 0 (car xs))) (stringp (nth 1 (car xs)))) (read-pairs (cdr xs) (cons (cons (nth 0 (car xs)) (nth 1 (car xs))) acc)))
+        (t nil)))
+;; Read (kind id source needle replacement refutations [equalities]) rows. A row that cannot be read becomes a case without an id, which the
+;; checks reject.
+(def- read-cases ((forms any) (acc (list bl/Case))) -> (list bl/Case)
+  (if (not (pairp forms)) (reverse acc)
+    (let ((f (car forms)))
+      (read-cases (cdr forms)
+        (cons (if (and (pairp f) (member (len f) (list 6 7)) (stringp (nth 1 f)) (stringp (nth 2 f)) (stringp (nth 3 f)) (stringp (nth 4 f)))
+                (bl/make-Case (nth 1 f) (str (car f)) (cat "ext/audio_rt/native/" (nth 2 f)) (nth 3 f) (nth 4 f) "support" (read-pairs (nth 5 f) nil) (if (fx= (len f) 7) (read-pairs (nth 6 f) nil) nil))
+                (bl/make-Case "" "fault" "" "" "" "bare" nil nil))
+              acc)))))
+;; Proof file and cases in the form that the judge takes. The judge declares a value model in every claims file, though these claims need none, so
+;; the context brings its two names into scope.
+(def- bound-of ((proof str)) -> bg/Bound (!fs-ro !try)
+  (let ((body (cat "\n" (between proof (end-mark) ""))))
+    (bg/make-Bound "native-plan" (ns) (ext-module) (ns) body (cat "import AlienPrelude\nimport " (ext-module) "\n" (between proof (end-mark) (support-mark)) "\nopen AlienPrelude (AValModel AVal)\n")
+      (between proof (support-mark) (claims-mark)) "" "claim" (bl/public-theorems body) (read-cases (parse-lisp (sh/read-file-or (fault-file) "")) nil) nil nil)))
+
+;; Copy what the native test builds from into a case directory, plant the edit there and extract it. Returns "" or an error.
+(def- extract-edited ((c bl/Case) (dir str)) -> str (!fs !exec !try)
+  (let* ((source (sh/path-join dir (bl/Case-file c)))
+         (cp (sh/exec-cmd (list "/bin/sh" "-c" "mkdir -p \"$1/tests\" && cp -R --reflink=auto lib ext \"$1/\" && cp -R --reflink=auto tests/audio_rt \"$1/tests/\" && ln -s \"$PWD/build\" \"$1/build\"" "cp" dir) "")))
+    (if (not (fx= (at cp 0) 0)) (cat "copy: " (brief cp))
+      (bind ((ok bool) (text str)) (vm/replace-unique (sh/read-file-or (bl/Case-file c) "") (bl/Case-needle c) (bl/Case-repl c))
+        (if (and ok (sh/write-atomic source text 420)) (as-module (extract dir dir) dir) "the edit does not match the shipped source exactly once")))))
+
+;; The native test over the tree at root.
+(def- native-job ((id str) (root str)) -> any !fs-ro
+  (vec id (list (sh/abs-path "build/alien") "--lib-dir" (sh/path-join root "lib") "--lib-dir" (sh/path-join root "tests/audio_rt")
+                "--file" (sh/path-join root "tests/audio_rt/native_plan_ref_test.aln") "--run" "main" "-O2")
+       (list (cons "ALIEN_AUDIO_RT_ROOT" root)) nil 300))
+(def- native-jobs ((tmp str) (cs (list bl/Case)) (acc (list any))) -> (list any) !fs-ro
+  (if (null cs) (reverse acc) (native-jobs tmp (cdr cs) (cons (native-job (bl/Case-id (car cs)) (sh/path-join tmp (bl/Case-id (car cs)))) acc))))
+;; "pass", "fail" when the native driver named a group that disagrees, or the reason it is neither. A skip, a crash, a time limit and a
+;; fault that does not build are neither.
+;; True when the text names group g or a later one of the four.
+(def- disagrees-p ((all str) (g i64)) -> bool
+  (and (fx<= g 4) (or (s/contains all (cat "[FAIL] native_plan_driver (leaves): group " (str g) " disagrees\n")) (disagrees-p all (fx+ g 1)))))
+(def- outcome ((r any)) -> str
+  (let ((out (at r 2)) (all (cat (at r 2) (at r 3))))
+    (cond ((s/contains all "[SKIP]") "INVALID native test skipped")
+          ((and (fx= (at r 1) 0) (s/ends-with (s/trim out) "\n0")) "pass")
+          ((and (fx= (at r 1) 0) (s/ends-with (s/trim out) "\n1") (not (s/contains all "[INVALID]")) (disagrees-p all 1)) "fail")
+          (t (cat "INVALID native run rc=" (str (at r 1)) ": " (s/trunc (s/trim all) 400 "..."))))))
+(def- outcomes ((rs (list any)) (acc (map str str))) -> (map str str) (if (null rs) acc (outcomes (cdr rs) (put acc (at (car rs) 0) (outcome (car rs))))))
+
+;; Add names to a set.
+(def- mark ((xs (list str)) (m (map str bool))) -> (map str bool) (if (null xs) m (mark (cdr xs) (put m (car xs) t))))
+;; Print every verdict. Returns the number of cases that hold and the theorems killed.
+(def- report ((cs (list bl/Case)) (vs (map str str)) (ns (map str str)) (held i64) (killed (map str bool))) -> (pair i64 (map str bool)) !io
+  (if (null cs) (cons held killed)
+    (let* ((c (car cs)) (id (bl/Case-id c)) (fault (equal (bl/Case-kind c) "fault")) (thms (bl/refuted-names (bl/Case-refutes c) nil)) (v (get-or vs id "INVALID not judged")) (n (get-or ns id "INVALID native run missing"))
+           (why (cond ((not (equal v "")) v) ((s/starts-with n "INVALID") n) ((and fault (equal n "pass")) "SURVIVED the native test") ((and (not fault) (equal n "fail")) "the native test fails on this control") (t ""))) (ok (equal why "")))
+      (print (cond ((not ok) (cat "[FAIL] " id ": " why)) (fault (cat "[KILLED] " id " natively, and refutes " (string-join thms ", "))) (t (cat "[CONTROL] " id " passes natively and cannot be refuted: " (string-join thms ", ")))))
+      (report (cdr cs) vs ns (if ok (fx+ held 1) held) (if (and ok fault) (mark thms killed) killed)))))
+
+;; Judge the fault list over a proof file that passed every static check.
+(def- run-judged ((b bg/Bound) (proof str) (lean str) (jobs i64) (tmp str)) -> i64 (!io !fs !exec !actors !try)
+  (let ((r (bg/judge b lean jobs tmp
+             (lambda ((dir str)) -> str
+               (let* ((x (extract "." dir)) (e (as-module x dir)))
+                 (cond ((not (equal e "")) e) ((not (equal (cdr x) (between proof (begin-mark) (end-mark)))) "the block is stale (rerun with --update)") (t (share-model lean dir)))))
+             extract-edited (lambda ((ext str)) -> str (splice proof ext))))
+        (clean (outcome (nth 0 (sh/run-parallel 1 (list (native-job "clean" (or (sh/cwd) "."))))))))
+    (cond
+      ((not (equal (car r) "")) (fail (cat "clean control: " (car r))))
+      ((not (equal clean "pass")) (fail (cat "clean control: " clean)))
+      (t (let* ((cs (bg/Bound-cases b)) (claims (bg/Bound-claims b)) (x (report cs (cdr r) (outcomes (sh/run-parallel jobs (native-jobs tmp cs nil)) (map)) 0 (map))) (open (bg/missing claims (cdr x) nil)))
+           (if (null open) nil (print-err (cat "[FAIL] claims without a kill: " (string-join open " "))))
+           (print (cat "native-plan: " (str (car x)) "/" (str (len cs)) " cases held, " (str (fx- (len claims) (len open))) "/" (str (len claims)) " claims killed"))
+           (if (and (null open) (fx= (car x) (len cs))) 0 1))))))
+;; Check the proof file, the fault list and the calls, then judge.
+(def- run-mutants ((lean str) (jobs i64)) -> i64 (!io !fs !exec !actors !try)
+  (let* ((proof (sh/read-file-or (proof-file) "")) (b (bound-of proof))
+         (errs (append (if (equal (between proof (support-mark) (claims-mark)) "") (list "proof file markers are missing or repeated") nil)
+                 (append (bl/static-errors (bg/Bound-body b) (between proof (begin-mark) (end-mark)) (list (sh/read-file-or (model-file) "")) "" (bg/Bound-cases b) (list "fault" "control")) (call-errors (calls) nil)))))
+    (cond ((fx> (bg/print-errors "native-plan" errs 0) 0) 1)
+          ((equal lean "") (fail "lean not found"))
+          (t (sh/with-temp-dir "native-plan" (lambda ((dir str)) -> i64 (run-judged b proof lean jobs dir)))))))
+
+;; Entry point: one mode per run. Fails closed on missing tools.
+(def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
+  (let* ((args (cdr (sys-argv))) (jobs (let ((n (s/parse-pos-int (bg/flag args "--jobs")))) (if (null n) 4 n))) (asked (bg/flag args "--lean"))
+         (env (if (equal asked "") (or (sh/getenv "LEAN_BIN") "") asked)) (lean (if (equal env "") (or (sh/find-lean) "") env))
+         (modes (fx+ (if (member "--check" args) 1 0) (fx+ (if (member "--update" args) 1 0) (if (member "--mutants" args) 1 0)))))
+    (cond
+      ((not (fx= modes 1)) (progn (print-err "usage: check-native-plan-extraction.aln (--check | --update | --mutants) [--jobs N] [--lean PATH]") 2))
+      ((not (and (sh/exec-p (sh/abs-path "build/alien")) (sh/exec-p (sh/abs-path "build/alien-lean")))) (fail "build/alien or build/alien-lean not found"))
+      ((member "--mutants" args) (run-mutants lean jobs))
+      (t (sh/with-temp-dir "native-plan" (lambda ((dir str)) -> i64 (check-fresh (pairp (member "--update" args)) dir)))))))
