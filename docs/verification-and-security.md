@@ -807,13 +807,13 @@ a pin. Other changes to the layout of a Lean model may.
 ### Complete Lean 4 Verification Inventory
 
 Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`),
-**435** Lean 4 proof files prove **17,165 public / 24,173 total deduplicated theorems** with
+**437** Lean 4 proof files prove **17,218 public / 24,226 total deduplicated theorems** with
 **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in
 [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private
 helpers).
 
 `make check-lean-extraction` runs the fast zero-Lean parallel extraction-drift gate
-([`bench/verify/check-lean-extraction.aln`](../bench/verify/check-lean-extraction.aln), `~5-10 s` across 153
+([`bench/verify/check-lean-extraction.aln`](../bench/verify/check-lean-extraction.aln), `~5-10 s` across 156
 deterministic checks covering 100% of `alien-lean`, `os_*_extract`, `os_whole_audit`, `audio_rt`,
 `mvc-privacy`, browser, and Web W7/W8 targets plus all `check*extraction.aln` scripts with fail-closed
 `--check-manifest` auditing, transitive `.aln` import closure, and `< 0.2 s` targeted `--trusted-mode`
@@ -831,7 +831,7 @@ the approved recovery process.
 `make verify` runs the core suites and live compiler gates together with:
 - **Runtime, TV, ML, MoE, crypto, MVC, Zstd, Checked Codec Emitter, f32 Math, SwissTable, Checked
   Wire/DNS/WebSocket/ASN.1/QUIC/TLS
-  1.3/HTTP/2/CBOR/Protobuf/MessagePack/JWT/HTTP/1.1/URI/PEM/X.509/COSE/Multipart/SSHv2/ELF64/PE32+COFF/Mach-O/PCAP+PCAPNG/NetPkt/RTP+RTCP/PNG/Tar/Zip/Gzip+Zlib/XAOA/GIF/WAV/BMP/WebP/Zstd/LZ4/FLAC/JPEG/Bzip2/XZ/Brotli/TTF/Snappy/SQLite3/Ogg/MP4/TIFF/Parquet/EBML/RESP/PostgreSQL/MQTT/Arrow IPC/PDF
+  1.3/HTTP/2/CBOR/Protobuf/MessagePack/JWT/HTTP/1.1/URI/PEM/X.509/COSE/Multipart/SSHv2/ELF64/PE32+COFF/Mach-O/PCAP+PCAPNG/NetPkt/RTP+RTCP/PNG/Tar/Zip/Gzip+Zlib/XAOA/GIF/WAV/BMP/WebP/Zstd/LZ4/FLAC/JPEG/Bzip2/XZ/Brotli/TTF/Snappy/SQLite3/Ogg/MP4/TIFF/Parquet/EBML/RESP/PostgreSQL/MQTT/Arrow IPC/Kafka/PDF
   Codecs & TV x86-64 / Validators:** `make verify-acr`, `make verify-tv`, `make verify-ml`,
   `make verify-moe`, `make verify-crypto`, `make verify-mvc`, `make verify-zstd`, `make verify-codec`,
   `make verify-f32-math`, `make verify-swiss-map`, `make verify-wire-checked`, `make verify-dns-checked`,
@@ -849,7 +849,7 @@ the approved recovery process.
   `make verify-pe-checked`, `make verify-snappy-checked`, `make verify-macho-checked`,
   `make verify-sqlite-checked`, `make verify-ogg-checked`, `make verify-mp4-checked`,
   `make verify-pcap-checked`, `make verify-net-pkt-checked`, `make verify-rtp-rtcp-checked`,
-  `make verify-brotli-checked`, `make verify-tiff-checked`, `make verify-mqtt-checked`, `make verify-parquet-checked`, `make verify-ebml-checked`, `make verify-resp-checked`, `make verify-arrow-ipc-checked`, `make verify-pgwire-checked`, `make verify-pdf-checked`, `make verify-tv-x86`, `make verify-tv-validators`
+  `make verify-brotli-checked`, `make verify-tiff-checked`, `make verify-mqtt-checked`, `make verify-parquet-checked`, `make verify-ebml-checked`, `make verify-resp-checked`, `make verify-arrow-ipc-checked`, `make verify-kafka-checked`, `make verify-pgwire-checked`, `make verify-pdf-checked`, `make verify-tv-x86`, `make verify-tv-validators`
 - **Parallel domain batch (`make verify-domains`):** `verify-web-core`, `verify-wave6`, `verify-wave7`, `verify-wave75`, `verify-wave8`, `verify-db`, `verify-db-mobile`, `verify-media`, `verify-dw`, `verify-playground`, `verify-browser`, `verify-touch`, `verify-contracts`
 - **OS, Typed Alien-S, interlock, audio, games, mobile ML, diffusion, OpenTelemetry, AlienTrain-GPU,
   AlienVLM, AlienDW-GPU & Typed Extraction Support/Pilots:** `make verify-os`, `make verify-os-extract`,
@@ -4264,6 +4264,44 @@ the approved recovery process.
     preflight return `-12` for invalid requests, including payloads above 64 MiB. `-into` leaves the
     destination unchanged on failure; the allocating wrapper returns an empty vector.
     Clean-room checked-wire design inspired by [anthropics/rattle](https://github.com/anthropics/rattle).
+- **Checked Apache Kafka binary wire protocol and RecordBatch v2 (checked codec 57):**
+  - **Directory / Files:** [`bench/verify/kafka_checked/`](../bench/verify/kafka_checked/) (`KafkaCheckedExtracted`, `KafkaCheckedProof`)
+  - **Files:** 2
+  - **Public Theorems:** 53
+  - **Total Theorems:** 53
+  - **Make Target / Notes:** `make verify-kafka-checked KAFKA_MUTANT_JOBS=1` verifies all 86 typed
+    roots of [`lib/checked_mods/kafka_checked.aln`](../lib/checked_mods/kafka_checked.aln) (`572` LOC, `0 B` steady-state GC at
+    `-O1` and `-O2`) against fresh `--typed` extraction, `18` extracted theorems (`10` `*_spec` fuel
+    lemmas and `8` representation bridges), and `35` public companion theorems (**23 universal**
+    `forall` proofs covering metadata/canary slots, front-door preflight `0..127` policy flags,
+    length-prefixed frame size contract, header version extraction, all 19 Kafka 3.9 API key
+    flexible-version minimums with fail-closed `-1` on unknown keys and the KIP-482 `ApiVersions` v0
+    response rule, 32-bit/56-bit canonical `UNSIGNED_VARINT` width and termination, 1..10-byte
+    canonical 64-bit `VARLONG` termination, zero-trap 60-bit zigzag domain guard and exact bijection,
+    RFC 3629 UTF-8 lead-pair and 3rd/4th-byte continuation validation, KIP-482 31-bit signed `int32`
+    `TAG_BUFFER` tag-ID bounds, reflected Castagnoli CRC-32C bit step, RecordBatch v2 `0xFF80`
+    reserved-bit attributes policy, genuine signed two's-complement 64-bit big-endian comparison
+    `i64be_ge_signed_math` against mathematical `Int`, header prefix parsers and bare vs
+    `FLAG-ALLOW-BODY` mode contracts, universal multi-frame atomic rollback, and universal
+    RecordBatch v2 rejection contract; **1 constant** theorem `flag_constants`; and **11 concrete
+    wire/encoder boundary** theorems checked by `decide +kernel`). **Scope:** bare-header stream mode
+    rejects trailing bytes after RequestHeader/ResponseHeader with `-7`, while opt-in
+    `FLAG-ALLOW-BODY` (`64`) validates the header prefix and admits opaque API request/response bodies
+    (callers locate body start via `kafka-parse-request-header` / `kafka-parse-response-header`);
+    RecordBatch v2 validates exact CRC-32C (Castagnoli), `0xFF80` reserved bits, valid broker flags
+    (`LOG_APPEND_TIME` bit 3, KRaft non-transactional control bit 5, `hasDeleteHorizonMs` bit 6),
+    and uncompressed Record v2 entries (compressed batches verify framing, CRC-32C, and non-empty
+    payload invariants without decompression). The
+    [mutant gate](../bench/verify/kafka_checked/test-kafka-mutants.aln) requires `92/92` runtime
+    counterexamples, direct `rc=1` in-span Lean kills, and independent kernel `Not(theorem)`
+    refutations (strictly validated via `vm/check-refute-axioms-ok?` allowing only
+    `{propext, Classical.choice, Quot.sound}`) pinning `35/35` public companion theorems under a
+    52-veto classifier, plus `500,000` structured property cases (`25/25` buckets) and `10,000` raw
+    sweeps in [`fuzz-kafka.aln`](../bench/verify/kafka_checked/fuzz-kafka.aln). Errors: `0` ok,
+    `-1` args/policy, `-2` span/`max-bytes`, `-3` frame length, `-4` canonical varint/varlong,
+    `-5` string/UTF-8/compact, `-6` `TAG_BUFFER`, `-7` header, `-8` RecordBatch v2 header,
+    `-9` CRC-32C mismatch, `-10` Record v2, `-11` `max-frames`. Clean-room pattern inspired by
+    [anthropics/rattle](https://github.com/anthropics/rattle).
 - **AlienServe-Scale Multi-GPU Tensor Parallelism (Sharding, Staging Slab & Collective Protocol Models):**
   - **Directory / Files:** [`bench/verify/serve_scale/`](../bench/verify/serve_scale/) (`TpShardArenaProofs`, `TpCollectiveProtocolProofs`)
   - **Files:** 2
@@ -4338,9 +4376,9 @@ the approved recovery process.
     `mul_div_go_spec` V-06 termination-measure non-negativity).
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
-  - **Files:** **435**
-  - **Public Theorems:** **17,165**
-  - **Total Theorems:** **24,173**
+  - **Files:** **437**
+  - **Public Theorems:** **17,218**
+  - **Total Theorems:** **24,226**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**

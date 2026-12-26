@@ -1,0 +1,477 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir bench/verify
+;;; Apache Kafka checked codec: 92 non-equivalent production mutants pinning 35/35
+;;; public companion theorems, with runtime counterexamples, direct rc=1 Lean kills,
+;;; and independent kernel Not(theorem) refutations with strict axiom verification.
+;;; Clean-room methodology inspired by https://github.com/anthropics/rattle.
+(import devtools.mod_path :as mp)
+(import sh :as sh)
+(import str :as s)
+(import verify_mutants :as vm)
+
+;; Each mutant: (id target-thm old new witness-for-universal-or-empty-for-closed).
+(def- core-mutants () -> (list (list str))
+  (list
+    (list "flag-response-val" "flag_constants" "(def FLAG-RESPONSE () -> i64 1)" "(def FLAG-RESPONSE () -> i64 0)" "")
+    (list "flag-crc-val" "flag_constants" "(def FLAG-CHECK-CRC () -> i64 16)" "(def FLAG-CHECK-CRC () -> i64 0)" "")
+    (list "flag-allow-body-val" "flag_constants" "(def FLAG-ALLOW-BODY () -> i64 64)" "(def FLAG-ALLOW-BODY () -> i64 0)" "")
+    (list "meta-rc-short" "meta_undersized" "(if (< (i64-vec-len m) 8) -1 (slot m 0))"
+          "(if (< (i64-vec-len m) 7) -1 (slot m 0))" "[] [0, 0, 0, 0, 0, 0, 0] 0 1 0 16 1 16 (by decide)")
+    (list "result-slot7-drop" "result_slots_and_canary" "(store (store d 6 attrs) 7 crc)"
+          "(store d 6 attrs)" "[0, 0, 0, 0, 0, 0, 0, 0, 99] 0 1 2 3 4 5 6 7 8 (by decide) (by decide)")
+    (list "preflight-neg-p" "preflight_exact" "(or (< p 0) (< end p) (< flags 0)" "(or (< p -1) (< end p) (< flags 0)" "10 (-1) 5 0 64 1 64")
+    (list "preflight-hi-flags" "preflight_exact" "(< flags 0) (> flags 127)\n" "(< flags 0) (> flags 128)\n" "10 0 5 128 64 1 64")
+    (list "preflight-v1-v2" "preflight_exact" "(and v1 v2) (and resp v2)" "nil (and resp v2)" "10 0 5 12 64 1 64")
+    (list "preflight-resp-v2" "preflight_exact" "(and resp v2) (and rb" "nil (and rb" "10 0 5 9 64 1 64")
+    (list "preflight-rb-combo" "preflight_exact" "(and rb (or resp v1 v2 ab))) -1)" "nil) -1)" "10 0 5 96 64 1 64")
+    (list "preflight-max-frame-zero" "preflight_exact" "(<= max-frame 0) (> max-frame 2147483647)"
+          "(< max-frame 0) (> max-frame 2147483647)" "10 0 5 0 0 1 64")
+    (list "preflight-max-bytes" "preflight_exact" "(> (- end p) max-bytes)) -2)"
+          "(> (- end p) (+ max-bytes 1))) -2)" "10 0 10 0 64 1 9")
+    (list "preflight-neg-bytes" "preflight_exact" "(< max-frames 0) (< max-bytes 0)"
+          "(< max-frames 0) (< max-bytes -1)" "10 0 5 0 64 1 (-1)")
+    (list "validate-lost-rc" "invalid_policy_rejected" "((< rc 0) (result m rc 0 0 0 0 0 0 0))"
+          "((< rc 0) (result m 0 0 0 0 0 0 0 0))" "[0] 0 1 (-1) 64 1 64 (by decide)")
+    (list "frame-high-bit" "frame_size_contract" "(>= (oct b p) 128)) -3" "(= (oct b p) 0)) -3"
+          "[0, 0, 0, 8, 0, 3, 0, 1, 0, 0, 0, 42] 0 12 64")
+    (list "frame-zero-size" "frame_size_contract" "(<= sz 0) (> sz max-frame)" "(< sz 0) (> sz max-frame)" "[0, 0, 0, 0] 0 4 64")
+    (list "frame-over-budget" "frame_size_contract" "(> sz max-frame) (> sz (- end (+ p 4))))"
+          "(> sz (+ max-frame 1)) (> sz (- end (+ p 4))))" "[0, 0, 0, 8, 0, 3, 0, 1, 0, 0, 0, 42] 0 12 7")
+    (list "header-ver-v2" "header_ver_exact" "((bit? flags (FLAG-HEADER-V2)) 2)" "((bit? flags (FLAG-HEADER-V2)) 1)" "8")
+    (list "api-produce-min" "api_flexible_min_exact" "((or (= key 0) (= key 3)) 9)" "((or (= key 0) (= key 3)) 8)" "0")
+    (list "api-apiversions-min" "api_flexible_min_exact" "((or (= key 7) (= key 10) (= key 18)) 3)"
+          "((or (= key 7) (= key 10) (= key 18)) 4)" "18")
+    (list "api-describe-cluster-min" "api_flexible_min_exact" "((= key 60) 0)" "((= key 60) 1)" "60")
+    (list "req-hdr-ctrl-shutdown" "api_header_versions" "((and (= key 7) (= ver 0)) 0)" "((and (= key 7) (= ver 0)) 1)" "7 0")
+    (list "resp-hdr-apiversions-v0" "api_header_versions" "((= key 18) 0)" "((= key 18) 1)" "18 3")
+    (list "req-hdr-unknown-open" "api_header_versions"
+          "(cond ((or (< m 0) (< ver 0)) -1) ((and (= key 7) (= ver 0)) 0)"
+          "(cond ((or (< key 0) (< ver 0)) -1) ((and (= key 7) (= ver 0)) 0)" "99 0")
+    (list "resp-hdr-unknown-open" "api_header_versions"
+          "(cond ((or (< m 0) (< ver 0)) -1) ((= key 18) 0)"
+          "(cond ((or (< key 0) (< ver 0)) -1) ((= key 18) 0)" "99 0")))
+
+;; Varint, varlong64, zigzag, UTF-8, compact primitives, and TAG_BUFFER mutants.
+(def- prim-mutants () -> (list (list str))
+  (list
+    (list "uvar32-w1" "uvarint32_width" "((< v 128) 1) ((< v 16384) 2) ((< v 2097152) 3)\n          ((< v 268435456) 4) ((<= v 4294967295)"
+          "((<= v 128) 1) ((< v 16384) 2) ((< v 2097152) 3)\n          ((< v 268435456) 4) ((<= v 4294967295)" "128")
+    (list "uvar32-max" "uvarint32_width" "((<= v 4294967295) 5)" "((< v 4294967295) 5)" "4294967295")
+    (list "uvar56-max" "uvarint56_width" "((<= v 72057594037927935) 8)" "((< v 72057594037927935) 8)" "72057594037927935")
+    (list "uvar-overlong-zero" "uvar_terminal_canonical" "((and (> scale 1) (= x 0)) -4)"
+          "((and (> scale 128) (= x 0)) -4)" "[0] 0 1 0 128 15 4 (by decide) (by decide) (by decide)")
+    (list "uvar-final-top" "uvar_terminal_canonical" "(if (or (= x 0) (> x top)) -4"
+          "(if (or (= x 0) (> x (+ top 1))) -4" "[16] 0 1 0 268435456 15 1 (by decide) (by decide) (by decide)")
+    (list "varlong64-10th-byte" "skip_varlong64_canonical" "((= fuel 1) (if (= x 1) (+ p 1) -4))"
+          "((= fuel 1) (if (<= x 2) (+ p 1) -4))" "[2] 0 1 1 (by decide) (by decide) (by decide)")
+    (list "varlong64-trailing-zero" "skip_varlong64_canonical" "((and (< fuel 10) (= x 0)) -4)"
+          "((and (< fuel 9) (= x 0)) -4)" "[0] 0 1 9 (by decide) (by decide) (by decide)")
+    (list "uvar32-top-cap" "uvarint_and_varlong64_vectors" "(uvar-loop b p end 0 1 15 5)" "(uvar-loop b p end 0 1 16 5)" "")
+    (list "uvar56-fuel" "uvarint_and_varlong64_vectors" "(uvar-loop b p end 0 1 127 8)" "(uvar-loop b p end 0 1 127 7)" "")
+    (list "uvar-cont-bit" "uvarint_and_varlong64_vectors" "((>= x 128) (uvar-loop" "((> x 128) (uvar-loop" "")
+    (list "zigzag-enc-neg" "zigzag_domain_and_roundtrip" "(+ (* -2 (+ v 1)) 1)" "(* -2 (+ v 1))"
+          "(-1) 0 576460752303423488 (by decide) (by decide) (by decide)")
+    (list "zigzag-dec-odd" "zigzag_domain_and_roundtrip" "(- -1 (fxshr u 1))" "(- 0 (fxshr u 1))"
+          "(-1) 1 576460752303423488 (by decide) (by decide) (by decide)")
+    (list "zigzag-hi-bound" "zigzag_domain_and_roundtrip" "(> v 576460752303423487)) -1)" "(> v 576460752303423488)) -1)"
+          "0 0 576460752303423488 (by decide) (by decide) (by decide)")
+    (list "utf8-overlong-2" "utf8_pairs_exact" "(< x 194)" "(< x 192)" "192 175")
+    (list "utf8-surrogate" "utf8_pairs_exact" "((and (= x 237) (>= y 160)) -5)" "((and (= x 237) (> y 160)) -5)" "237 160")
+    (list "utf8-gt-10ffff" "utf8_pairs_exact" "((and (= x 244) (>= y 144)) -5)" "((and (= x 244) (> y 144)) -5)" "244 144")
+    (list "utf8-strict-c0" "utf8_continuations_universal" "((and strict (or (< x 32) (= x 127))) -5)" "((and strict (= x 127)) -5)" "[0] 0 1 true")
+    (list "utf8-strict-del" "utf8_continuations_universal" "(or (< x 32) (= x 127))" "(or (< x 32) (= x 126))" "[127] 0 1 true")
+    (list "utf8-cont-byte3" "utf8_continuations_universal" "(and (>= w 3) (not (tail? (oct b (+ p 2)))))" "nil" "[226, 130, 40] 0 3 false")
+    (list "utf8-cont-byte4" "utf8_continuations_universal" "(and (= w 4) (not (tail? (oct b (+ p 3)))))" "nil" "[240, 159, 152, 40] 0 4 false")
+    (list "nstr-neg-len" "nullable_and_compact_strings" "((= n -1) q) ((< n 0) -5)" "((<= n -1) q) ((< n 0) -5)" "")
+    (list "cstr-null-reject" "nullable_and_compact_strings" "((= u 0) (if nullable q -5))" "((= u 0) q)" "")
+    (list "cstr-len-bound" "nullable_and_compact_strings"
+          "((= u 0) (if nullable q -5)) ((< n 0) -5) ((> n (- end q)) -5)"
+          "((= u 0) (if nullable q -5)) ((< n 0) -5) ((> n (+ (- end q) 4)) -5)" "")
+    (list "carr-null-reject" "nullable_and_compact_strings" "((= u 0) (if nullable -1 -5))" "((= u 0) -1)" "")
+    (list "tag-dup-id" "tag_id_bounds_universal" "(or (<= tid prev) (> tid 2147483647))" "(or (< tid prev) (> tid 2147483647))" "[1] 0 1 1 1 (by decide)")
+    (list "tag-int32-max" "tag_id_bounds_universal" "(> tid 2147483647)) -6)" "(> tid 2147483648)) -6)" "[128, 128, 128, 128, 8] 0 5 (-1) 1 (by decide)")
+    (list "tag-ooo-id" "tag_buffer_monotonic" "(tag-loop b nxt end tid (- rem 1))" "(tag-loop b nxt end -1 (- rem 1))" "")
+    (list "tag-size-overrun" "tag_buffer_monotonic" "(if (> tsz (- end r)) -6 (+ r tsz))"
+          "(if (> tsz (+ (- end r) 4)) -6 (+ r tsz))" "")
+    (list "tag-cnt-bound" "tag_buffer_monotonic" "(if (> cnt (- end q)) -6 (tag-loop b q end -1 cnt))"
+          "(if (> cnt (+ (- end q) 4)) -6 (tag-loop b q end -1 cnt))" "")))
+
+;; CRC-32C, headers, rollback, RecordBatch v2, Record v2, and checked encoder mutants.
+(def- wire-mutants () -> (list (list str))
+  (list
+    (list "crc-poly" "crc32c_bit_step" "(fxxor (fxshr c 1) 2197175160)" "(fxxor (fxshr c 1) 3988292384)" "1")
+    (list "crc-init" "crc32c_iscsi_vector" "(crc-loop b p end 4294967295 span)" "(crc-loop b p end 0 span)" "")
+    (list "crc-final-xor" "crc32c_iscsi_vector" "(fxxor (crc-loop b p end 4294967295 span) 4294967295)"
+          "(crc-loop b p end 4294967295 span)" "")
+    (list "attrs-bad-codec" "batch_attrs_policy" "(> (fxand attrs 7) 4)) -8)" "(> (fxand attrs 7) 5)) -8)" "5 false")
+    (list "attrs-reserved" "batch_attrs_policy" "(bit? attrs 65408)" "(bit? attrs 64512)" "128 true")
+    (list "i64-ge-eq-lo" "i64be_ge_signed_math" "(>= (u32be b (+ p1 4)) (u32be b (+ p2 4)))"
+          "(> (u32be b (+ p1 4)) (u32be b (+ p2 4)))" "[0, 0, 0, 0, 0, 0, 0, 1] 0 0 (by decide) (by decide)")
+    (list "parse-req-trunc" "parse_header_contract" "((< (- end p) 8) -7)" "((< (- end p) 7) -7)" "[0, 3, 0, 1, 0, 0, 0] 0 7 0 true")
+    (list "parse-resp-trunc" "parse_header_contract" "((< (- end p) 4) -7)" "((< (- end p) 3) -7)" "[0, 0, 42] 0 3 0 true")
+    (list "parse-req-neg-ak" "parse_header_contract" "(or (< ak 0) (< av 0)) -7" "(< av 0) -7" "[255, 255, 0, 1, 0, 0, 0, 7] 0 8 0 true")
+    (list "parse-req-neg-av" "parse_header_contract" "((or (< ak 0) (< av 0)) -7) ((= ver 0)"
+          "((< ak 0) -7) ((= ver 0)" "[0, 3, 255, 255, 0, 0, 0, 7] 0 8 0 true")
+    (list "req-allow-body-trail" "header_body_mode_contract"
+          "((and (not allow-body) (not (= r end))) -7)\n            ((= ver 2)" "((= ver 2)" "[0, 3, 0, 1, 0, 0, 0, 7, 0] 0 9 0 true false")
+    (list "resp-allow-body-trail" "header_body_mode_contract"
+          "((and (not allow-body) (not (= r end))) -7)\n            ((= ver 1)" "((= ver 1)" "[0, 0, 0, 42, 0] 0 5 0 true false")
+    (list "req-v2-tag-count" "request_response_headers_exact" "(kafka-read-uvarint32 b (+ (+ p 10) (if (= clen -1) 0 clen)) end)"
+          "(kafka-read-uvarint32 b (+ p 10) end)" "")
+    (list "stream-rollback-err" "stream_rollback_universal" "(if (< nxt 0) (result a nxt 0 0 0 0 0 0 0)"
+          "(if (< nxt 0) (store a 0 nxt)"
+          "[0, 0, 0, 8, 255, 255, 0, 1, 0, 0, 0, 42] [0, 1, 12, 3, 42, 0, 0, 0, 77] 0 0 12 0 16 4 1 12 (by decide) (by decide)")
+    (list "stream-rollback-cap" "stream_rollback_universal" "((>= frames max-frames) (result m -11 0 0 0 0 0 0 0))"
+          "((>= frames max-frames) (store (store m 0 -11) 1 frames))"
+          "[0, 0, 0, 8, 0, 3, 0, 1, 0, 0, 0, 42] [0, 1, 12, 3, 42, 0, 0, 0, 77] 0 0 12 0 16 1 1 12 (by decide) (by decide)")
+    (list "framed-batch-strict" "atomic_stream_rollback" "(batch-check b body fend strict (bit? flags (FLAG-CHECK-CRC)))"
+          "(batch-check b body fend nil (bit? flags (FLAG-CHECK-CRC)))" "")
+    (list "batch-blen-match" "batch_header_reject_universal" "(not (= (+ 12 blen) avail))" "nil"
+          "(List.replicate 11 0 ++ [49, 0, 0, 0, 0, 2] ++ List.replicate 46 0) 0 62 true false")
+    (list "batch-neg-rcnt" "batch_header_reject_universal" "((< rcnt 0) -8)" "((< rcnt 0) 0)"
+          "(List.replicate 57 0 ++ [255, 255, 255, 255]) 0 61 true false")
+    (list "batch-neg-lod" "batch_header_reject_universal" "(< lod 0)" "(< lod -1)"
+          "(List.replicate 11 0 ++ [49, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255] ++ List.replicate 34 0) 0 61 true false")
+    (list "batch-magic-2" "record_batch_v2_soundness" "(not (= magic 2))" "(not (or (= magic 2) (= magic 1)))" "")
+    (list "batch-crc-check" "record_batch_v2_soundness" "((and chk-crc (not (= (kafka-crc32c b (+ p 21) end) crc))) -9)"
+          "((and chk-crc nil) -9)" "")
+    (list "batch-ts-order" "record_batch_v2_soundness" "(and strict (not (bit? attrs 72)) (not (i64be-ge? b (+ p 35) (+ p 27))))" "nil" "")
+    (list "batch-ts-exempt-mask" "record_batch_v2_soundness" "(not (bit? attrs 72)) (not (i64be-ge?"
+          "(not (bit? attrs 8)) (not (i64be-ge?" "")
+    (list "batch-lod-offset" "record_batch_v2_soundness" "(lod (i32be b (+ p 23)))" "(lod (i32be b (+ p 24)))" "")
+    (list "batch-comp-empty" "record_batch_v2_soundness" "((or (and (> rcnt 0) (= blen 49)) (and (= rcnt 0) (> blen 49))) -8)"
+          "((and (= rcnt 0) (> blen 49)) -8)" "")
+    (list "batch-comp-nonempty" "record_batch_v2_soundness" "(and (= rcnt 0) (> blen 49))) -8)" "nil) -8)" "")
+    (list "rec-strict-attr" "record_v2_validation" "(and strict (not (= (oct b p) 0)))) -10" "nil) -10" "")
+    (list "rec-neg-offset" "record_v2_validation" "(or (< off 0) (> off max-off)) -10" "(> off max-off) -10" "")
+    (list "rec-offset-delta" "record_v2_validation" "(if (or (< off 0) (> off max-off)) -10 (rec-tail-check"
+          "(if (< off 0) -10 (rec-tail-check" "")
+    (list "rec-tail-exact" "record_v2_validation" "((= q4 rec-end) rec-end) (t -10)" "(t rec-end)" "")
+    (list "enc-varint32-min" "varint_encoder_roundtrip" "(< v -2147483648) (> v 2147483647)"
+          "(<= v -2147483648) (> v 2147483647)" "")
+    (list "enc-varlong56-min" "varint_encoder_roundtrip" "(< v -36028797018963968) (> v 36028797018963967)"
+          "(<= v -36028797018963968) (> v 36028797018963967)" "")
+    (list "enc-frame-empty" "header_encoder_roundtrip" "(<= n 0) (<= max-frame 0)" "(< n 0) (<= max-frame 0)" "")
+    (list "enc-resp-ver" "header_encoder_roundtrip" "(> ver 1) (< corr-id -2147483648)" "(> ver 2) (< corr-id -2147483648)" "")
+    (list "enc-rec-attrs" "batch_encoder_roundtrip" "(not (= attrs 0)) (< ts-delta" "(< attrs 0) (< ts-delta" "")
+    (list "enc-batch-lod" "batch_encoder_roundtrip" "(< last-off-delta 0) (> last-off-delta 2147483647)"
+          "(<= last-off-delta 0) (> last-off-delta 2147483647)" "")
+    (list "enc-batch-prod-epoch" "batch_encoder_roundtrip" "(put16 e 51 prod-epoch)" "(put16 e 51 0)" "")
+    (list "enc-batch-ts-exempt" "batch_encoder_roundtrip" "(and (not (bit? attrs 72)) (< max-ts base-ts))" "(< max-ts base-ts)" "")))
+
+;; Full 92-mutant catalog pinning 35/35 public companion theorems.
+(def- catalog () -> (list (list str)) (append (core-mutants) (prim-mutants) (wire-mutants)))
+
+;; 52 OS/crash/OOM/timeout/signal/resource/sorry vetoes; any hit in stdout or stderr vetoes a kill.
+(def- vetoes () -> (list str)
+  (list "`sorry`" "'sorry'" "sorryax" "declaration uses 'sorry'" "unknown module" "unknown package"
+        "no such file" "permission denied" "maxheartbeats" "heartbeat" "deterministic timeout"
+        "timeout" "timed out" "deep recursion" "maxrecdepth" "maximum recursion" "excessive memory"
+        "not enough memory" "memory exhausted" "cannot allocate memory" "memory limit exceeded"
+        "out of memory" "oom" "std::bad_alloc" "bad_alloc" "stack overflow" "stack exhausted"
+        "core dumped" "interrupted" "aborting" "aborted" "sigabrt" "sigsegv" "sigkill" "sigterm"
+        "sigbus" "sigfpe" "sigill" "segmentation fault" "segfault" "bus error"
+        "floating point exception" "killed" "maximum number of steps" "unknown identifier"
+        "unknown constant" "unknown tactic" "unexpected token" "resource temporarily unavailable"
+        "too many open files" "no space left on device" "input/output error"))
+
+;; Return true iff lowercase diagnostic d contains none of the veto markers.
+(def- clean? ((d str) (ms (list str))) -> bool
+  (or (null ms) (and (not (s/contains d (car ms))) (clean? d (cdr ms)))))
+
+;; Require a substantive Lean proof-rejection message inside the hit diagnostic.
+(def- rejection? ((msg str)) -> bool
+  (or (s/contains msg "unsolved goals") (s/contains msg "type mismatch")
+      (s/contains msg "omega could not prove") (s/contains msg "`grind` failed")
+      (s/contains msg "tactic `rewrite` failed") (s/contains msg "tactic `rfl` failed")
+      (s/contains msg "tactic `decide` proved") (s/contains msg "tactic `decide` failed")
+      (s/contains msg "tactic `assumption` failed") (s/contains msg "tactic `split` failed")))
+
+;; Verify structural `<file>:<digits>:<digits>: error:` / `error(<name>):` inside [lo, hi].
+(def- substantive? ((xs (list str)) (file str) (lo i64) (hi i64)) -> bool
+  (if (null xs) nil
+    (let* ((ln (car xs)) (ys (cdr xs)) (next (if (null ys) "" (car ys))))
+      (or (and (s/starts-with ln (cat file ":")) (vm/diag-hits-target-error? ln file lo hi)
+               (or (rejection? (string-downcase ln))
+                   (and (not (s/contains next ":")) (rejection? (string-downcase next)))))
+          (substantive? ys file lo hi)))))
+
+;; Strict direct kill classifier: exact rc=1, global 52-marker veto, structural in-span hit.
+(def- killed? ((rc i64) (out str) (err str) (file str) (lo i64) (hi i64)) -> bool
+  (and (= rc 1) (> lo 0) (>= hi lo) (clean? (string-downcase (cat out "\n" err)) (vetoes))
+       (or (substantive? (s/split-lines out) file lo hi)
+           (substantive? (s/split-lines err) file lo hi))))
+
+;; Verify independent Not(theorem) kernel refutation via strict standard-axiom allowlist.
+(def- refuted? ((rc i64) (out str) (err str)) -> bool
+  (let ((d (cat out "\n" err)))
+    (and (= rc 0) (clean? (string-downcase d) (vetoes))
+         (vm/check-refute-axioms-ok? d (list "KafkaCheckedProof.kafka_mutant_counterexample")))))
+
+;; Test every single veto marker before and after a real hit across both streams.
+(def- poison-controls ((ms (list str)) (hit str)) -> bool
+  (if (null ms) t
+    (let ((x (car ms)))
+      (and (not (killed? 1 x hit "P.lean" 7 8)) (not (killed? 1 hit x "P.lean" 7 8))
+           (not (killed? 1 (cat hit "\n  " x) "" "P.lean" 7 8))
+           (not (killed? 1 "" (cat x "\n" hit) "P.lean" 7 8))
+           (poison-controls (cdr ms) hit)))))
+
+;; Compiled positive and negative self-controls (all 52 vetoes + exit/span/format/axiom spoofs).
+(def- controls () -> bool
+  (let ((hit "P.lean:7:0: error: unsolved goals") (named "P.lean:8:10: error(lean.X): Type mismatch")
+        (tname "'KafkaCheckedProof.kafka_mutant_counterexample' "))
+    (and (>= (length (vetoes)) 52)
+         (killed? 1 hit "" "P.lean" 7 8) (killed? 1 "" named "P.lean" 7 8)
+         (not (killed? 0 hit "" "P.lean" 7 8)) (not (killed? 2 "" hit "P.lean" 7 8))
+         (not (killed? 124 hit "" "P.lean" 7 8)) (not (killed? 134 hit "" "P.lean" 7 8))
+         (not (killed? 137 named "" "P.lean" 7 8)) (not (killed? 139 hit "" "P.lean" 7 8))
+         (not (killed? 143 hit "" "P.lean" 7 8)) (not (killed? 1 named "" "P.lean" 7 7))
+         (not (killed? 1 named "" "X.lean" 7 8))
+         (not (killed? 1 "P.lean:7:2: warning: text: error: Type mismatch" "" "P.lean" 7 8))
+         (not (killed? 1 "P.lean:7:2: warning: text: error(lean.X): unsolved goals" "" "P.lean" 7 8))
+         (not (killed? 1 "P.lean:7:: error: unsolved goals" "" "P.lean" 7 8))
+         (not (killed? 1 "P.lean:7:2: error:\nX.lean:7:0: error(lean.X): unsolved goals" "" "P.lean" 7 8))
+         (not (killed? 1 "P.lean:7:2: error:\nX.lean:7:1: warning:\nunsolved goals" "" "P.lean" 7 8))
+         (refuted? 0 (cat tname "does not depend on any axioms\n") "")
+         (refuted? 0 (cat tname "depends on axioms: [propext, Classical.choice, Quot.sound]\n") "")
+         (not (refuted? 0 (cat tname "depends on axioms: [customAx]\n") ""))
+         (not (refuted? 0 (cat tname "depends on axioms: [propext, customAx]\n") ""))
+         (not (refuted? 0 (cat tname "depends on axioms: [Lean.ofReduceBool]\n") ""))
+         (not (refuted? 0 (cat tname "depends on axioms: [Lean.trustCompiler]\n") ""))
+         (not (refuted? 0 (cat tname "depends on axioms: [sorryAx]\n") ""))
+         (not (refuted? 1 (cat tname "does not depend on any axioms\n") ""))
+         (not (refuted? 0 "'KafkaCheckedProof.other' does not depend on any axioms\n" ""))
+         (poison-controls (vetoes) hit))))
+
+;; Minimal extraction cone for independent scalar theorems; full manifest for compound proofs.
+(def- cone ((thm str) (all str)) -> str
+  (let ((root (cond ((equal thm "flag_constants") "flag-response,kafka_checked/flag-strict,kafka_checked/flag-header-v1,kafka_checked/flag-header-v2,kafka_checked/flag-check-crc,kafka_checked/flag-record-batch,kafka_checked/flag-allow-body")
+                    ((equal thm "result_slots_and_canary") "result,kafka_checked/slot")
+                    ((equal thm "preflight_exact") "preflight")
+                    ((equal thm "frame_size_contract") "frame-size-check")
+                    ((equal thm "header_ver_exact") "header-ver")
+                    ((equal thm "api_flexible_min_exact") "kafka-api-flexible-min")
+                    ((equal thm "api_header_versions") "kafka-request-header-version,kafka_checked/kafka-response-header-version")
+                    ((equal thm "uvarint32_width") "kafka-uvarint32-size")
+                    ((equal thm "uvarint56_width") "kafka-uvarint56-size")
+                    ((equal thm "uvar_terminal_canonical") "uvar-loop")
+                    ((equal thm "skip_varlong64_canonical") "skip-varlong64-loop")
+                    ((equal thm "uvarint_and_varlong64_vectors") "kafka-read-uvarint32,kafka_checked/kafka-read-uvarint56,kafka_checked/skip-varlong64")
+                    ((equal thm "zigzag_domain_and_roundtrip") "kafka-zigzag-encode,kafka_checked/kafka-zigzag-decode")
+                    ((equal thm "utf8_pairs_exact") "utf8-pair-width")
+                    ((equal thm "utf8_continuations_universal") "utf8-scalar-width")
+                    ((equal thm "tag_id_bounds_universal") "tag-loop")
+                    ((equal thm "nullable_and_compact_strings") "kafka-validate-nullable-string,kafka_checked/kafka-validate-compact-string,kafka_checked/kafka-validate-compact-array-len")
+                    ((equal thm "tag_buffer_monotonic") "kafka-validate-tag-buffer")
+                    ((equal thm "crc32c_bit_step") "crc-bit")
+                    ((equal thm "crc32c_iscsi_vector") "kafka-crc32c")
+                    ((equal thm "batch_attrs_policy") "batch-attrs-check")
+                    ((equal thm "i64be_ge_signed_math") "i64be-ge?")
+                    ((equal thm "parse_header_contract") "kafka-parse-request-header,kafka_checked/kafka-parse-response-header")
+                    ((equal thm "header_body_mode_contract") "req-header,kafka_checked/resp-header")
+                    ((equal thm "record_v2_validation") "record-v2-end,kafka_checked/records-loop")
+                    ((equal thm "varint_encoder_roundtrip") "kafka-encode-uvarint32,kafka_checked/kafka-encode-varint32,kafka_checked/kafka-encode-varlong56,kafka_checked/kafka-read-uvarint32,kafka_checked/kafka-read-uvarint56,kafka_checked/kafka-zigzag-decode")
+                    ((equal thm "batch_header_reject_universal") "batch-check")
+                    ((equal thm "record_batch_v2_soundness") "kafka-encode-record-batch-v2,kafka_checked/kafka-validate-batch")
+                    ((equal thm "stream_rollback_universal") "stream-loop")
+                    ((equal thm "meta_undersized") "kafka-meta-rc,kafka_checked/kafka-validate-into,kafka_checked/kafka-validate-batch-into")
+                    ((equal thm "invalid_policy_rejected") "kafka-validate")
+                    ((equal thm "request_response_headers_exact") "kafka-validate,kafka_checked/kafka-validate-into,kafka_checked/kafka-parse-request-header,kafka_checked/kafka-parse-response-header")
+                    (t ""))))
+    (if (= (len root) 0) all (cat "kafka_checked/oct,kafka_checked/" root))))
+
+;; Find the first top-level colon separating theorem binders from its proposition.
+(def- find-colon ((text str) (i i64) (depth i64)) -> i64
+  (if (>= i (len text)) -1
+    (let ((c (byte text i)))
+      (cond ((or (= c 40) (= c 91) (= c 123)) (find-colon text (+ i 1) (+ depth 1)))
+            ((or (= c 41) (= c 93) (= c 125)) (find-colon text (+ i 1) (- depth 1)))
+            ((and (= c 58) (= depth 0)) i) (t (find-colon text (+ i 1) depth))))))
+
+;; Build isolated proof slice keeping original line numbers and dropping all unrelated theorems.
+(def- slice-proof ((xs (list str)) (i i64) (lo i64) (hi i64) (head bool) (acc (list str))) -> str
+  (if (or (null xs) (> i hi)) (cat (string-join (reverse acc) "\n") "\nend KafkaCheckedProof\n")
+    (let* ((ln (car xs)) (pub (s/starts-with ln "theorem ")) (pre (and head (not pub)))
+           (line (if (or pre (>= i lo)) ln "")))
+      (slice-proof (cdr xs) (+ i 1) lo hi pre (cons line acc)))))
+
+;; Extract helper definitions from the proof preamble (between `set_option` and first `theorem`).
+(def- preamble-defs ((slice str)) -> str
+  (let* ((anchor "set_option linter.unusedSimpArgs false\n")
+         (a0 (string-find slice anchor 0))
+         (start (if (>= a0 0) (+ a0 (len anchor)) -1))
+         (t0 (if (>= start 0) (string-find slice "\ntheorem " start) -1)))
+    (if (and (>= start 0) (> t0 start)) (sub slice start t0) "")))
+
+;; Build standalone Not(theorem) kernel refutation file from the verbatim theorem declaration.
+(def- build-refute ((slice str) (thm str) (wit str)) -> str
+  (let* ((decl (cat "\ntheorem " thm " ")) (st (string-find slice decl 0))
+         (b0 (if (>= st 0) (+ st (len decl)) -1))
+         (col (if (>= b0 0) (find-colon slice b0 0) -1))
+         (stop (if (>= col 0) (string-find slice " := by" col) -1))
+         (binders (if (> col b0) (s/trim (sub slice b0 col)) ""))
+         (body (if (> stop col) (sub slice (+ col 1) stop) ""))
+         (prop (if (> (len binders) 0) (cat "forall " binders ", " body) body))
+         (tac (if (> (len wit) 0)
+                (cat "by intro h; have hx := h " wit "; revert hx; decide +kernel")
+                "by decide +kernel")))
+    (cat "import KafkaCheckedExtracted\nnamespace KafkaCheckedProof\nopen AlienPrelude KafkaCheckedExtracted\n"
+         "set_option linter.unusedVariables false\n" (preamble-defs slice) "\n"
+         "theorem kafka_mutant_counterexample : Not (" prop ") := " tac "\n"
+         "#print axioms kafka_mutant_counterexample\nend KafkaCheckedProof\n")))
+
+;; Immutable run context.
+(struct Context (dir str) (lean str) (jobs i64) (roots str) (src str) (proof (list str))
+                (spans (map str (pair i64 i64))))
+
+;; Look up indexed [lo, hi] line span of a theorem.
+(def- span ((ctx Context) (name str)) -> (pair i64 i64)
+  (let ((sp (get (Context-spans ctx) name))) (if (null sp) (cons -1 -1) sp)))
+
+;; Verify 100% of public theorems in KafkaCheckedProof.lean are covered and axiom-audited.
+(def- covered ((xs (list str)) (targets (map str bool)) (body str) (n i64)) -> bool
+  (cond ((null xs) (and (= n 35) (= (length (map-keys targets)) n)))
+        ((s/starts-with (car xs) "theorem ")
+         (let ((nm (nth 1 (s/split-str (car xs) " "))))
+           (and (has targets nm) (s/contains body (cat "#print axioms KafkaCheckedProof." nm "\n"))
+                (covered (cdr xs) targets body (+ n 1)))))
+        (t (covered (cdr xs) targets body n))))
+
+;; Materialize unique mutated source, isolated proof slice, and Not(theorem) refutation per mutant.
+(def- prepare ((ctx Context) (ms (list (list str))) (ids (map str bool)) (sites (map str bool))
+               (targets (map str bool)) (sources (map str bool))) -> bool (!io !fs !try)
+  (if (null ms)
+    (covered (Context-proof ctx) targets (cat (string-join (Context-proof ctx) "\n") "\n") 0)
+    (let* ((m (car ms)) (id (car m)) (thm (nth 1 m)) (old (nth 2 m)) (new (nth 3 m)) (wit (nth 4 m))
+           (sp (span ctx thm)) (dir (sh/path-join (Context-dir ctx) id)) (lib (sh/path-join dir "lib"))
+           (sl (slice-proof (Context-proof ctx) 1 (car sp) (cdr sp) t nil))
+           (rf (build-refute sl thm wit)))
+      (bind ((ok bool) (src str)) (vm/replace-unique (Context-src ctx) old new)
+        (if (and ok (not (equal old new)) (> (car sp) 0) (not (has ids id)) (not (has sites old))
+                 (not (has sources src)) (sh/mkdir-p lib)
+                 (sh/write-atomic (sh/path-join lib "kafka_checked.aln") src 420)
+                 (sh/write-atomic (sh/path-join dir "KafkaCheckedProof.lean") sl 420)
+                 (sh/write-atomic (sh/path-join dir "KafkaRefute.lean") rf 420))
+          (prepare ctx (cdr ms) (put ids id t) (put sites old t) (put targets thm t) (put sources src t))
+          (progn (print-err (cat "[FAIL] catalog/workspace: " id " -> " thm)) nil))))))
+
+;; Compile unmutated positive-control .olean files with -DwarningAsError=true.
+(def- compile-control ((ctx Context) (name str) (path str) (base bool)) -> bool (!io !exec)
+  (let* ((dir (Context-dir ctx)) (dst (if base (sh/path-join dir "base") dir))
+         (r (sh/exec-cmd (list "/usr/bin/env" "LEAN_NUM_THREADS=1" (cat "LEAN_PATH=" dst ":" dir)
+                               (Context-lean ctx) "-j1" "-DwarningAsError=true"
+                               "-o" (cat dst "/" name ".olean") (cat path name ".lean")) ""))
+         (diag (cat (at r 1) (at r 2))))
+    (if (and (= (at r 0) 0) (clean? (string-downcase diag) (vetoes)))
+      (progn (print (cat "[PASS] " name " positive control")) t)
+      (progn (print-err (cat "[FAIL] " name " " diag)) nil))))
+
+;; Fail-closed unmutated baseline: Lean 4.36.0 exact version, runtime tests, and full proof build.
+(def- baseline ((ctx Context)) -> bool (!io !fs !exec)
+  (let* ((dir (Context-dir ctx)) (lean (Context-lean ctx)) (ver (sh/exec-cmd (list lean "--version") ""))
+         (bin (sh/path-join dir "base_test"))
+         (b0 (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "-O1" "--strict-types" "--caps" "none"
+                                "--file" "tests/stdlib/checked/kafka_checked_test.aln" "--bin" bin) ""))
+         (r0 (if (= (at b0 0) 0) (sh/exec-cmd (list "timeout" "-k" "5" "30" bin "--call" "main") "") b0)))
+    (and (= (at ver 0) 0) (vm/exact-lean-version? (at ver 1) "4.36.0")
+         (= (at r0 0) 0) (s/contains (at r0 1) "KAFKA_CHECKED_OK ALL_TESTS_PASSED")
+         (sh/mkdir-p (sh/path-join dir "base"))
+         (compile-control ctx "AlienPrelude" "bench/verify/" nil)
+         (compile-control ctx "AlienTypedPrelude" "bench/verify/" nil)
+         (compile-control ctx "KafkaCheckedExtracted" "bench/verify/kafka_checked/" t)
+         (compile-control ctx "KafkaCheckedProof" "bench/verify/kafka_checked/" t))))
+
+;; Build one phase's command list for a batch; mutated binaries run under `timeout -k 5 30`.
+(def- jobs-for ((ctx Context) (phase i64) (ms (list (list str))))
+    -> (list (tuple str (list (? str)) (? (list (pair str (? str)))) (? str) i64))
+  (if (null ms) nil
+    (let* ((m (car ms)) (id (car m)) (dir (sh/path-join (Context-dir ctx) id))
+           (lib (cat dir "/lib")) (bin (cat dir "/run")) (exp (cat dir "/expanded.aln"))
+           (ext (cat dir "/KafkaCheckedExtracted")) (lean (Context-lean ctx))
+           (env (list (cons "LEAN_PATH" (cat dir ":" (Context-dir ctx))) (cons "LEAN_NUM_THREADS" "1")))
+           (args (case phase
+                   (0 (list "build/alien" "--lib-dir" lib "--file" "tests/stdlib/checked/kafka_checked_test.aln"
+                            "-O1" "--caps" "none" "--strict-types" "--bin" bin))
+                   (1 (list "timeout" "-k" "5" "30" bin "--call" "main"))
+                   (2 (list "build/alien" "--expand-macros" "--file" (cat lib "/kafka_checked.aln")
+                            "--lib-dir" lib "--out" exp))
+                   (3 (list "build/alien-lean" "--file" exp "--module" "KafkaCheckedExtracted" "--typed"
+                            "--import-prelude" "--roots" (cone (nth 1 m) (Context-roots ctx))
+                            "--out" (cat ext ".lean")))
+                   (4 (list lean "-j1" "-R" dir "-DwarningAsError=true" "-o" (cat ext ".olean") (cat ext ".lean")))
+                   (5 (list lean "-j1" "-R" dir "-DwarningAsError=true" (cat dir "/KafkaCheckedProof.lean")))
+                   (else (list lean "-j1" "-R" dir "-DwarningAsError=true" (cat dir "/KafkaRefute.lean"))))))
+      (cons (vec id args env nil 180) (jobs-for ctx phase (cdr ms))))))
+
+;; Verify per-phase results with strict identity matching and zero cross-process bleed.
+(def- check-results ((ctx Context) (phase i64) (ms (list (list str)))
+                     (rs (list (tuple str i64 str str i64)))) -> bool !io
+  (if (or (null rs) (null ms)) (and (null ms) (null rs))
+    (let* ((r (car rs)) (m (car ms)) (id (car m)) (thm (nth 1 m)) (sp (span ctx thm))
+           (file (cat (Context-dir ctx) "/" id "/KafkaCheckedProof.lean"))
+           (rc (at r 1)) (out (at r 2)) (err (at r 3))
+           (ok (and (equal (at r 0) id)
+                    (cond ((= phase 1) (and (= rc 1) (or (s/contains (cat out err) "LispError: Kafka")
+                                                         (s/contains (cat out err) "LispError: i64 overflow"))))
+                          ((= phase 5) (killed? rc out err file (car sp) (cdr sp)))
+                          ((= phase 6) (refuted? rc out err))
+                          (t (= rc 0)))))
+           (_log (cond ((not ok) (print-err (cat "[FAIL] " id " phase=" (str phase) " rc=" (str rc)
+                                                 " target=" thm "\n" out "\n" err)))
+                       ((= phase 6) (print (cat "[PASS] " id " KILLED rc=1 + REFUTED in " thm)))
+                       (t nil))))
+      (and (check-results ctx phase (cdr ms) (cdr rs)) ok))))
+
+;; Run phases 0..6 sequentially for one batch.
+(def- phases ((ctx Context) (ms (list (list str))) (phase i64)) -> bool (!io !fs-ro !exec !try !actors)
+  (or (> phase 6)
+      (let ((rs (sh/run-parallel (Context-jobs ctx) (jobs-for ctx phase ms))))
+        (and (check-results ctx phase ms rs) (phases ctx ms (+ phase 1))))))
+
+;; Clean up per-mutant scratch directories immediately after each batch.
+(def- release-batch ((dir str) (ms (list (list str)))) -> bool (!fs-ro !exec)
+  (or (null ms) (and (sh/rm-rf (sh/path-join dir (car (car ms)))) (release-batch dir (cdr ms)))))
+
+;; Process catalog in small batches of 4 for fast failure reporting and bounded disk use.
+(def- batches ((ctx Context) (ms (list (list str))) (chunk (list (list str))) (n i64) (done i64) (total i64))
+    -> bool (!io !fs-ro !exec !try !actors)
+  (cond ((and (= n 0) (null ms)) (= done total))
+        ((or (= n 4) (null ms))
+         (let* ((_msg (print (cat "[BATCH] " (str done) "/" (str total) " complete; next " (str n))))
+                (ok (phases ctx (reverse chunk) 0)))
+           (and ok (release-batch (Context-dir ctx) chunk) (batches ctx ms nil 0 (+ done n) total))))
+        (t (batches ctx (cdr ms) (cons (car ms) chunk) (+ n 1) done total))))
+
+;; Parse CLI `--lean` and `--jobs` options (honoring KAFKA_MUTANT_JOBS env, capped at 1..2).
+(def- parse-opt ((args (list str)) (flag str) (defv str)) -> str
+  (cond ((null args) defv)
+        ((and (equal (car args) flag) (pairp (cdr args))) (cadr args))
+        (t (parse-opt (cdr args) flag defv))))
+
+;; Run complete suite: catalog validation, positive control, 92 mutants x 7 phases.
+(def- suite ((dir str) (lean str) (jobs i64)) -> i64 (!io !fs !exec !actors !try)
+  (let* ((path "bench/verify/kafka_checked/")
+         (proof (s/split-lines (sh/read-file-or (cat path "KafkaCheckedProof.lean") "")))
+         (roots (vm/find-manifest-roots (s/split-lines (sh/read-file-or (cat path "kafka_roots.txt") "")) "KafkaCheckedExtracted"))
+         (src-path (mp/locate "." "lib/kafka_checked.aln"))
+         (ctx (make-Context dir lean jobs roots (sh/read-file-or src-path "") proof (vm/index-thm-spans proof)))
+         (ms (catalog)) (total (length ms)))
+    (cond ((not (and (= total 92) (> (len roots) 0)
+                     (prepare ctx ms (make-map) (make-map) (make-map) (make-map))))
+           (progn (print-err (cat "[FAIL] Kafka mutation catalog (" (str total) ") or 35/35 theorem coverage")) 1))
+          ((not (baseline ctx)) (progn (print-err "[FAIL] Kafka positive control") 1))
+          ((not (batches ctx ms nil 0 0 total)) 1)
+          (t (progn (print (cat "[PASS] Kafka: " (str total) "/" (str total)
+                                " runtime kills + direct rc=1 Lean kills + Not(theorem) refutations; 35/35 public theorems")) 0)))))
+
+;; Entry point: always runs compiled self-controls before executing the full mutant suite.
+(def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
+  (let* ((args (cdr (sys-argv)))
+         (lean (parse-opt args "--lean" "lean"))
+         (ev (sh/getenv "KAFKA_MUTANT_JOBS"))
+         (def-j (if (and (stringp ev) (> (len ev) 0)) ev "1"))
+         (jraw (int (parse-opt args "--jobs" def-j)))
+         (jobs (cond ((< jraw 1) 1) ((> jraw 2) 2) (t jraw))))
+    (cond ((not (controls)) (progn (print-err "[FAIL] Kafka classifier self-controls") 1))
+          (t (progn (print "[PASS] Kafka classifier self-controls (52 vetoes + axiom allowlist + negative spoofs)")
+                    (sh/with-temp-dir "kafka-mutants" (lambda ((d str)) (suite d lean jobs))))))))
