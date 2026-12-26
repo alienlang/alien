@@ -9,6 +9,7 @@
 (import jtools.jsonpatch :as jpt)
 (import jsonschema :as js)
 (import jsonschema_dfa :as jdfa)
+(import jsonschema_format :as fmt)
 (import json_scan :as jscan)
 (import query.jmespath :as jm)
 (import result :as res)
@@ -1679,6 +1680,80 @@
       (:ck (and (not (js/js-valid? s-h2 v1k)) (equal e2 "required:/required"))
            "R9 H2: depth-0 js-validate members handles 1000 unmatched keys in O(1) stack with required:/required"))))
 
+;; Builds an n-deep nested object {"next": ... {"v": "bad"}} for H2 O(N) recursive collect verification.
+(def- mk-deep-bad-obj ((n i64) (acc jp/JVal)) -> jp/JVal
+  (if (fx<= n 0) acc (mk-deep-bad-obj (fx- n 1) (jobj! "next" acc "v" (ji 1)))))
+
+;; Formats validation error list as comma-separated "instance-path|keyword" tokens.
+(def- err-pairs ((es (list js/SchemaError))) -> str
+  (if (null es) ""
+    (let* ((e (car es)) (tok (cat (js/schemaerror-instance-path e) "|" (js/schemaerror-keyword e))))
+      (if (null (cdr es)) tok (cat tok "," (err-pairs (cdr es)))))))
+
+;; Builds an n-deep nested object {"a": a, "z": ... {}} for nested anyOf maxDepth/maxSteps parity checks.
+(def- mk-nest-az ((d i64) (a jp/JVal) (acc jp/JVal)) -> jp/JVal
+  (if (fx<= d 0) acc (mk-nest-az (fx- d 1) a (jobj! "a" a "z" acc))))
+
+;; Compiles schema text with explicit max-depth, max-steps, and max-errors options.
+(def- schema-opts-me ((s str) (md i64) (ms i64) (me i64)) -> js/JsSchema
+  (let* ((o0 (js/jsopts-with-max-depth (js/default-js-opts) md))
+         (o1 (js/jsopts-with-max-steps o0 ms))
+         (o2 (js/jsopts-with-max-errors o1 me)))
+    (th/ok-or-raise (js/js-compile-opts (pj s) o2))))
+
+;; Round-3/4 regressions: H1 collect maxSteps on anyOf/oneOf, H2 O(N) recursive collect, New M URI edge cases,
+;; Opus H1 nested non-collecting anyOf maxDepth/maxSteps parity, and Opus M1 const/enum max-errors=1 parity.
+(def case-r3-collect-and-uri () -> str
+  (let* ((s-h1 (schema-opts "{'type':'array','maxItems':1,'items':{'anyOf':[{'enum':['x']},true]}}" 40 22001))
+         (e-h1 (match (js/js-validate s-h1 (jv-vec 6000 (ji 7))) ((res/Ok _) "OK") ((res/Err es) (err-pairs es))))
+         (s-h1b (schema-opts "{'type':'array','maxItems':1,'items':{'anyOf':[{'enum':['x']},true]}}" 40 120001))
+         (e-h1b (match (js/js-validate s-h1b (jv-vec 35000 (ji 7))) ((res/Ok _) "OK") ((res/Err es) (err-pairs es))))
+         (s-h2 (schema-opts "{'type':'object','properties':{'next':{'$ref':'#'},'v':{'type':'integer'}}}" 1000 500000))
+         (e-h2 (match (js/js-validate s-h2 (mk-deep-bad-obj 400 (jobj! "v" (jt "bad"))))
+                 ((res/Ok _) "OK") ((res/Err es) (if (fx= (length es) 1) (js/schemaerror-keyword (car es)) "multi"))))
+         (az-sch "{'anyOf':[{'properties':{'a':{'items':{'type':'integer'}},'z':{'$ref':'#'}}}]}")
+         (az480 (mk-nest-az 480 (jv-vec 50 (ji 1)) (jobj!)))
+         (e-az-d (match (js/js-validate (schema-opts az-sch 400 500000) az480)
+                   ((res/Ok _) "OK") ((res/Err es) (err-pairs es))))
+         (e-az-s (match (js/js-validate (schema-opts az-sch 4000 10000) az480)
+                   ((res/Ok _) "OK") ((res/Err es) (err-pairs es))))
+         (arr6 (jarr! (ji 1) (ji 2) (ji 3) (ji 4) (ji 5) (ji 6)))
+         (e-me-c (match (js/js-validate (schema-opts-me "{'allOf':[{'type':'string'},{'const':[1,2,3,4,5,6]}]}" 40 5 1) arr6)
+                   ((res/Ok _) "OK") ((res/Err es) (err-pairs es))))
+         (e-me-e (match (js/js-validate (schema-opts-me "{'allOf':[{'type':'string'},{'enum':[[1,2,3,4,5,6]]}]}" 40 5 1) arr6)
+                   ((res/Ok _) "OK") ((res/Err es) (err-pairs es))))
+         (big-num (cat "http://" (th/rep "1" 65535) "/a"))
+         (big-path (cat "http://example.com/" (th/rep "a" 65530)))
+         (big-v6 (cat "http://[::1]/" (th/rep "a" 65530))))
+    (verdict! "r3-collect-and-uri"
+      (:ck (equal e-h1 "|maxItems,/5500|maxSteps")
+           (cat "R3 H1: 6000x7 max-steps=22001 anyOf collect must report |maxItems,/5500|maxSteps, got " e-h1))
+      (:ck (equal e-h1b "|maxItems,/30000|maxSteps")
+           (cat "R3 H1: 35000x7 max-steps=120001 anyOf collect must report |maxItems,/30000|maxSteps, got " e-h1b))
+      (:ck (equal e-h2 "type") (cat "R3 H2: 400-deep recursive collect reports single type error, got " e-h2))
+      (:ck (equal e-az-d "|maxDepth")
+           (cat "R4 Opus H1: nested anyOf maxDepth must stop fast with |maxDepth, got " e-az-d))
+      (:ck (equal e-az-s "|maxSteps")
+           (cat "R4 Opus H1: nested anyOf maxSteps must stop fast with |maxSteps, got " e-az-s))
+      (:ck (equal e-me-c "|type")
+           (cat "R4 Opus M1: const maxSteps must respect max-errors=1 (|type), got " e-me-c))
+      (:ck (equal e-me-e "|type")
+           (cat "R4 Opus M1: enum maxSteps must respect max-errors=1 (|type), got " e-me-e))
+      (:ck (and (fmt/format-check "uri" "https://example.com/a%20b/c%2Fd?k=%3D#f%21")
+                (fmt/format-check "uri" "https://[2001:db8:85a3::8a2e:370:7334]:8080/a%20b?x=1#y")
+                (fmt/format-check "uri" "http://[v1.fe80::a+en1]/x")
+                (fmt/format-check "uri" big-num)
+                (fmt/format-check "uri-reference" big-num)
+                (not (fmt/format-check "uri" big-path))
+                (not (fmt/format-check "uri" big-v6))
+                (not (fmt/format-check "uri" "http://example.com/a%00b"))
+                (not (fmt/format-check "uri" "http://example.com/a%2"))
+                (not (fmt/format-check "uri" "http://[::1]:/x"))
+                (not (fmt/format-check "uri" "http://[::1]/a]b"))
+                (not (fmt/format-check "uri" "http://[1::2:3:4:5:6:7:8]/x"))
+                (fmt/format-check "uri-reference" "relative/path?a=%20#b"))
+           "R3 New M: URI & URI-reference parity on %, [, IPvFuture, %00, >65536B"))))
+
 ;; Runs every group.
 (def main () -> str
   (run-cases!
@@ -1689,4 +1764,4 @@
     case-const-enum-unique-step-budget case-dfa-forged-bounds case-utf8-error-clipping case-jmes-raw-escapes
     case-idn-alabel-validation case-type-array-and-jbig-nonneg case-diff-jbig-identity case-fast-path-parity
     case-schema-fast-path-parity case-patch-jmes-fast-path-parity case-bv-fast-parity case-r2-bounds-and-parity
-    case-r2-mutant-killers case-r3-seal case-r4-step-parity case-r5-seal case-wasi-h12))
+    case-r2-mutant-killers case-r3-seal case-r4-step-parity case-r5-seal case-wasi-h12 case-r3-collect-and-uri))

@@ -5526,6 +5526,10 @@
       "tests/stdlib/formats/jsonschema_w8f_test.aln" strict "ALL_TESTS_PASSED" all)
     (rat run-pure-a64 "jsonschema_w8f" "tests/stdlib/formats/jsonschema_w8f_test.aln")
     (rat run-pure-wasm32-compact "jsonschema_w8f" "tests/stdlib/formats/jsonschema_w8f_test.aln")
+    (ra run-modes "jsonschema_shadow ambient i64-ctz shadow safety --strict-types --caps none"
+      "tests/stdlib/formats/json/jsonschema_shadow_test.aln" strict "ALL_TESTS_PASSED" all)
+    (rat run-pure-a64 "jsonschema_shadow" "tests/stdlib/formats/json/jsonschema_shadow_test.aln")
+    (rat run-pure-wasm32-compact "jsonschema_shadow" "tests/stdlib/formats/json/jsonschema_shadow_test.aln")
     (ra run-modes "jmespath_parse_w8o Wave-8O SWAR/paged-lexer/register-Pratt parity --strict-types --caps none"
       "tests/stdlib/formats/jmespath_parse_w8o_test.aln" strict "ALL_TESTS_PASSED" all)
     (rat run-pure-a64 "jmespath_parse_w8o" "tests/stdlib/formats/jmespath_parse_w8o_test.aln")

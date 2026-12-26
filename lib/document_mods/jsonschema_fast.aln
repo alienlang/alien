@@ -12,6 +12,7 @@
   (import jtools.jsonpatch :as jpt)
   (import jsonschema_compile :as sc)
   (import jsonschema_dfa :as pd)
+  (import jsonschema_format :as fmt)
 
   ;; Typed string-keyed map lookup lowering to inline 1-level HAMT probe.
   (def- smg ((m (map str jp/JVal)) (k str)) -> (? jp/JVal) (get m k))
@@ -69,6 +70,7 @@
          (let ((pa (sc/fplan-a p)))
            (if (or (fx= (i64-vec-len (sc/fplan-ivec p)) 0) (fx> pa 1000000)) -1 (pk-b 1 (fx+ 68 pa)))))
         ((17) (pk-b 1 520))
+        ((18) (pk-b 1 (if (null (sc/fplan-pat p)) 520 1550)))
         ((3) (pk-b 1 1550))
         ((12)
          (let ((kb (bv-plan-bounds (at (sc/fplan-kids p) 0) (fx+ d 1))))
@@ -247,41 +249,58 @@
         ((type-ok? mask v) 1)
         (t 0))))
 
-  ;; Typed-string validator for non-zero-frame tags (16 SWAR3, 5 enum, 3 regex/str, 17 ASCII/UTF-8 len, 4 const, 2/0/1/12).
+  ;; Typed-string validator for non-zero-frame tags (18 format, 16 SWAR3, 5 enum, 3 regex/str, 17 ASCII/UTF-8 len, 4 const, 2/0/1/12).
   (def- bv-str-slow ((p sc/FPlan) (x str)) -> i64
     (let ((mask (sc/fplan-mask p)))
       (if (and (not (fx= mask 0)) (fx= (fxand mask 16) 0))
         0
-        (let ((xn (string-length x)))
-          (case (sc/fplan-tag p)
+        (let ((xn (string-length x)) (tg (sc/fplan-tag p)))
+          (case tg
             ((16) (bv-swar3 p x))
-            ((3 17)
-             (if (fx> xn 16383)
+            ((3 17 18)
+              (if (fx> xn (if (fx= tg 18) 4095 16383))
+                -1
+                (let* ((minl (sc/fplan-a p)) (maxl (sc/fplan-b p))
+                       (lok (cond
+                              ((and (fx< minl 0) (fx< maxl 0)) t)
+                              ((and (fx> minl 0) (fx< xn minl)) nil)
+                              ((and (fx<= minl 0) (or (fx< maxl 0) (fx<= xn maxl))) t)
+                              ((and (fx= minl 1) (fx< (byte x 0) 128) (or (fx< maxl 0) (fx<= xn maxl))) t)
+                              (t (let ((cp (if (fx= (bytes-find-non-ascii x 0) xn) xn (jpt/json-codepoints x))))
+                                   (and (or (fx< minl 0) (fx>= cp minl)) (or (fx< maxl 0) (fx<= cp maxl))))))))
+                  (if (not lok)
+                    0
+                    (let ((pat (sc/fplan-pat p)))
+                      (if (and (or (null pat) (pd/pat-search-n pat x xn))
+                               (or (not (fx= tg 18)) (fmt/format-check-code (sc/fplan-c p) x)))
+                        1 0))))))
+            ((5)
+             (if (fx> xn 4095)
                -1
-               (let* ((minl (sc/fplan-a p))
-                      (maxl (sc/fplan-b p))
-                      (lok
-                        (cond
-                          ((and (fx< minl 0) (fx< maxl 0)) t)
-                          ((and (fx> minl 0) (fx< xn minl)) nil)
-                          (t
-                           (let ((cp (if (fx= (bytes-find-non-ascii x 0) xn) xn (jpt/json-codepoints x))))
-                             (and (or (fx< minl 0) (fx>= cp minl)) (or (fx< maxl 0) (fx<= cp maxl))))))))
-                 (if (not lok)
-                   0
-                   (let ((pat (sc/fplan-pat p))) (if (or (null pat) (pd/pat-search-n pat x xn)) 1 0))))))
-            ((5) (if (fx> xn 4095) -1 (bv-enum-ph p x xn)))
+               (let ((ph (sc/fplan-ivec p)))
+                 (cond
+                   ((fx= (i64-vec-len ph) 0) -1)
+                   ((fx= xn 0) 0)
+                   (t
+                    (let* ((cfg (i64-vec-ref ph 0))
+                           (idx (i64-vec-ref ph (fx+ 1 (fxand (fxxor (fx* xn (fxand (fxshr cfg 8) 255))
+                                                                (fxxor (byte x 0) (fxshl (byte x (fx- xn 1)) (fxshr cfg 16))))
+                                                              (fxand cfg 255))))))
+                      (if (and (fx>= idx 0) (str-same? x (at (sc/fplan-names p) idx))) 1 0)))))))
             ((4) (cond ((fx> xn 4095) -1) ((str-same? x (sc/fplan-s0 p)) 1) (t 0)))
             ((1) 1)
             ((0 14) 0)
             ((12) (let* ((tp (at (sc/fplan-kids p) 0)) (r (bv-str-leaf tp x))) (if (fx= r 2) (bv-str-slow tp x) r)))
             (else 1))))))
 
-  ;; Compact single-match inline dispatch with 2-comparison pre-clamped Tag-6 JInt fast path (0 call overhead on int bounds).
+  ;; Compact single-match inline dispatch with direct tag-16 SWAR3, zero-frame bv-str-leaf, and 2-cmp Tag-6 JInt fast paths.
   (defmacro bv-chk (kp x)
     `(let ((kp# ,kp) (x# ,x))
        (match x#
-         ((jp/JStr xs#) (let ((r# (bv-str-leaf kp# xs#))) (if (fx= r# 2) (bv-str-slow kp# xs#) r#)))
+         ((jp/JStr xs#)
+          (if (fx= (sc/fplan-tag kp#) 16)
+            (bv-swar3 kp# xs#)
+            (let ((r# (bv-str-leaf kp# xs#))) (if (fx= r# 2) (bv-str-slow kp# xs#) r#))))
          ((jp/JInt xi#)
           (if (and (fx= (sc/fplan-tag kp#) 6) (fx= (sc/fplan-b kp#) 0) (not (fx= (fxand (sc/fplan-mask kp#) 12) 0)))
             (if (or (fx< xi# (sc/fplan-d kp#)) (fx> xi# (sc/fplan-e kp#))) 0 1)
@@ -319,7 +338,7 @@
       ((8) (match v ((jp/JArr xs) (bv-arr p xs)) (_ (bv-mask-ok p v))))
       ((14) (match v ((jp/JObj m) (if (fx>= (sml m) 65535) -1 (bv-disc p m))) (_ 0)))
       ((12) (bv-val (at (sc/fplan-kids p) 0) v))
-      ((2 3 15 16 17) (bv-mask-ok p v))
+      ((2 3 15 16 17 18) (bv-mask-ok p v))
       ((1) 1)
       ((0 4 5) 0)
       ((6)
@@ -490,6 +509,7 @@
     (find-vec-go ns i nb ms))
 
   ;; @opt-hot Executes bounded tag-14 discriminated oneOf/anyOf plan on JObj m (all branch keys are proven <= 4095B).
+  ;; Unwraps acyclic tag-12 $ref directly to avoid extra bv-val -> bv-compound bounces on ref targets.
   (def- bv-disc ((p sc/FPlan) (m (map str jp/JVal))) -> i64
     (let ((mv (smg m (sc/fplan-s0 p))))
       (if (null mv)
@@ -501,7 +521,11 @@
                0
                (let* ((bp (at (sc/fplan-kids p) idx))
                       (pv (smg m (at (sc/fplan-names bp) 0))))
-                 (if (null pv) 0 (bv-val (at (sc/fplan-kids bp) 0) pv))))))
+                 (if (null pv)
+                   0
+                   (let* ((kp0 (at (sc/fplan-kids bp) 0))
+                          (kp (if (fx= (sc/fplan-tag kp0) 12) (at (sc/fplan-kids kp0) 0) kp0)))
+                     (bv-val kp pv)))))))
           (_ 0)))))
 
   ;; @opt-hot Compact spill-free required+optional 1-way loop (used for rcnt < 4 and odd/optional tails).

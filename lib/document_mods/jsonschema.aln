@@ -106,16 +106,15 @@
   ;; instance location (the cycle guard), the dynamic scope (innermost base first) and whether errors are collected.
   (struct Fr (ip (list str)) (refs (list i64)) (scope (list str)) (coll bool))
 
-  ;; Validation context: node table, per-node precomputed property schema ids, format assertion, depth/steps/error caps,
-  ;; dynamic anchors and shared empties.
+  ;; Fast validation context: the fast node table, root specialized FPlan, node-indexed FPlans, prop-ids, caps, and bounded flag.
+  (struct FCx (nodes (vec sc/FNode)) (plan sc/FPlan) (plans (vec (? sc/FPlan))) (pids (vec (? i64-vec))) (max-depth i64) (max-steps i64) (bv-ok bool))
+
+  ;; Validation context: node table, prop-ids, format flag, caps, dynamic anchors, empty Ann, and optional fast context.
   (struct VCx (nodes (vec sc/Node)) (pids (vec (? i64-vec))) (fmt bool) (max-depth i64) (max-steps i64) (max-errors i64)
-    (dyn (map str i64)) (has-dyn bool) (empty Ann))
+    (dyn (map str i64)) (has-dyn bool) (empty Ann) (fx (? FCx)))
 
   ;; Result of one keyword or subschema: verdict (1 valid, 0 invalid, -1 stopped), steps left, annotations, errors.
   (type VRes (values i64 i64 Ann Errs))
-
-  ;; Fast validation context: the fast node table, root specialized FPlan, shared prop-id vectors, depth/step caps, and bounded flag.
-  (struct FCx (nodes (vec sc/FNode)) (plan sc/FPlan) (pids (vec (? i64-vec))) (max-depth i64) (max-steps i64) (bv-ok bool))
 
   ;; A compiled schema: the node table, its options, whether the fast flag-mode validator applies (no unevaluated*
   ;; keyword and no $dynamicRef anywhere) and both validation contexts, built once.
@@ -156,10 +155,6 @@
   ;; Frame for speculative subschemas (anyOf, oneOf, not, if, contains), which never collect errors.
   (def- spec-fr ((fr Fr)) -> Fr
     (if (fr-coll fr) (make-fr (fr-ip fr) (fr-refs fr) (fr-scope fr) nil) fr))
-
-  ;; Frame for a new instance at the same reported location (a property name): the $ref cycle guard starts empty.
-  (def- fresh-fr ((fr Fr)) -> Fr
-    (if (null (fr-refs fr)) fr (make-fr (fr-ip fr) nil (fr-scope fr) (fr-coll fr))))
 
   ;; ---------------------------------------------------------------------------
   ;; Annotations
@@ -347,7 +342,16 @@
         ((fx= (sc/node-kind nd) 0)
          (vr cx 0 (fx- steps 1) (vcx-empty cx)
              (if (fr-coll fr) (add-err-at cx fr es (sc/node-loc nd) (sc/false-kw nd) (fmt/false-msg (sc/node-via nd))) es) ks))
-        (t (vobj cx id nd inst (scope-fr cx fr nd) depth want (fx- steps 1) es ks)))))
+        (t
+         (let* ((fr1 (if (and (vcx-has-dyn cx) (or (null (fr-scope fr)) (not (equal (car (fr-scope fr)) (sc/node-base nd)))))
+                       (make-fr (fr-ip fr) (fr-refs fr) (cons (sc/node-base nd) (fr-scope fr)) (fr-coll fr))
+                       fr))
+                (post (sc/node-post nd))
+                (w (or want (fx> (len post) 0)))
+                (tcks (type-checks nd inst))
+                (m1 (if (fx> (len post) 0) (list post) nil))
+                (more (if (and (not (null tcks)) (fx> (len tcks) 0)) (cons tcks m1) m1)))
+           (vlist cx id nd (sc/node-any nd) 0 inst fr1 depth w (fx- steps 1) es (vcx-empty cx) 1 more ks))))))
 
   ;; Self-tail-recursive full-validator trampoline executing VStep transitions in O(1) Wasm32 stack.
   (def- vrun ((cx VCx) (tag i64) (inst jp/JVal) (fr Fr) (depth i64) (steps i64) (ann Ann) (es Errs) (ks (list VK))) -> VRes
@@ -367,12 +371,6 @@
   (def- vnode ((cx VCx) (id i64) (inst jp/JVal) (fr Fr) (depth i64) (want bool) (steps i64) (es Errs) (ks (list VK))) -> VRes
     (vrun cx (fxor (fxshl id 1) (if want 1 0)) inst fr depth steps (vcx-empty cx) es ks))
 
-  ;; Enters the node's schema resource into the dynamic scope (only when the schema uses $dynamicRef).
-  (def- scope-fr ((cx VCx) (fr Fr) (nd sc/Node)) -> Fr
-    (if (and (vcx-has-dyn cx) (or (null (fr-scope fr)) (not (equal (car (fr-scope fr)) (sc/node-base nd)))))
-      (make-fr (fr-ip fr) (fr-refs fr) (cons (sc/node-base nd) (fr-scope fr)) (fr-coll fr))
-      fr))
-
   ;; Keyword checks that apply to the instance's type, or nil for null and booleans.
   (def- type-checks ((nd sc/Node) (inst jp/JVal)) -> (? (vec sc/Check))
     (match inst
@@ -384,68 +382,82 @@
       ((jp/JFloat _) (sc/node-nums nd))
       (_ nil)))
 
-  ;; Runs an object schema: type-independent keywords, the instance type's keywords, then unevaluated*.
-  (def- vobj ((cx VCx) (nid i64) (nd sc/Node) (inst jp/JVal) (fr Fr) (depth i64) (want bool) (steps i64) (es Errs)
-              (ks (list VK))) -> VStep
-    (let* ((post (sc/node-post nd))
-           (w (or want (fx> (len post) 0)))
-           (tcks (type-checks nd inst))
-           (m1 (if (fx> (len post) 0) (list post) nil))
-           (more (if (and (not (null tcks)) (fx> (len tcks) 0)) (cons tcks m1) m1)))
-      (vlist cx nid nd (sc/node-any nd) 0 inst fr depth w steps es (vcx-empty cx) 1 more ks)))
-
-  ;; Runs cks[i..] followed by any remaining check vectors in more (tail-calls the last check when safe).
+  ;; Runs cks[i..] followed by more, evaluating leaf checks directly in a zero-VKList tail loop.
   (def- vlist ((cx VCx) (nid i64) (nd sc/Node) (cks (vec sc/Check)) (i i64) (inst jp/JVal) (fr Fr) (depth i64)
                (want bool) (steps i64) (es Errs) (ann Ann) (ok i64) (more (list (vec sc/Check))) (ks (list VK))) -> VStep
     (if (fx>= i (len cks))
-      (if (null more)
-        (vr cx ok steps (if (fx= ok 1) ann (vcx-empty cx)) es ks)
+      (if (null more) (vr cx ok steps (if (fx= ok 1) ann (vcx-empty cx)) es ks)
         (vlist cx nid nd (car more) 0 inst fr depth want steps es ann ok (cdr more) ks))
-      (let ((k1 (if (and (fx= (fx+ i 1) (len cks)) (null more) (fx= ok 1) (not want))
-                  ks
-                  (cons (VKList nid nd cks (fx+ i 1) inst fr depth want ok more) ks))))
-        (vck cx nid nd (at cks i) inst fr depth want steps es ann k1))))
+      (let ((ck (at cks i)))
+        (bind ((v i64) (s1 i64) (a1 Ann) (e1 Errs)) (v-leaf cx nd ck inst fr steps es ann)
+          (cond
+            ((fx= v 2)
+             (let ((k1 (if (and (fx= (fx+ i 1) (len cks)) (null more) (fx= ok 1) (not want)) ks
+                         (cons (VKList nid nd cks (fx+ i 1) inst fr depth want ok more) ks))))
+               (vck cx nid nd ck inst fr depth want steps es ann k1)))
+            ((fx< v 0) (vr cx -1 s1 a1 e1 nil))
+            ((and (fx= v 0) (not (fr-coll fr))) (vr cx 0 s1 (vcx-empty cx) e1 ks))
+            (t (vlist cx nid nd cks (fx+ i 1) inst fr depth want s1 e1 a1 (if (fx= v 0) 0 ok) more ks)))))))
 
-  ;; Dispatches one keyword check.
+  ;; Evaluates non-branching leaf keyword checks directly without pushing VKList frames (returns v=2 for compound checks).
+  (def- v-leaf ((cx VCx) (nd sc/Node) (ck sc/Check) (inst jp/JVal) (fr Fr) (steps i64) (es Errs) (ann Ann)) -> VRes
+    (match ck
+      ((sc/KType mask) (if (jsf/type-ok? mask inst) (values 1 steps ann es) (fail-ck cx nd fr steps es ann "type" (sc/type-msg mask inst))))
+      ((sc/KConst v)
+       (bind ((r i64) (s1 i64)) (sc/eq-budget v inst steps)
+         (cond ((fx< r 0) (values -1 0 (vcx-empty cx) (add-err-at cx fr es (cat (sc/node-loc nd) "/const") "maxSteps" "validation exceeds max-steps")))
+               ((fx= r 1) (values 1 s1 ann es)) (t (fail-ck cx nd fr s1 es ann "const" "value does not equal the const value")))))
+      ((sc/KEnum vals keys strs)
+       (bind ((r i64) (s1 i64)) (sc/enum-check vals keys strs inst steps)
+         (cond ((fx< r 0) (values -1 0 (vcx-empty cx) (add-err-at cx fr es (cat (sc/node-loc nd) "/enum") "maxSteps" "validation exceeds max-steps")))
+               ((fx= r 1) (values 1 s1 ann es)) (t (fail-ck cx nd fr s1 es ann "enum" "value is not one of the enum values")))))
+      ((sc/KNum op lim) (v-num cx nd fr steps es ann op lim inst))
+      ((sc/KMult m mant ex) (if (sc/mult-ok? inst mant ex) (values 1 (fx- steps 1) ann es) (fail-ck cx nd fr steps es ann "multipleOf" (cat (sc/show inst) " is not a multiple of " (sc/show m)))))
+      ((sc/KLen op n) (v-len cx nd fr steps es ann op n inst))
+      ((sc/KPattern src re)
+       (match inst
+         ((jp/JStr s) (let ((s1 (fx- steps (fx+ 1 (fxshr (len s) 4)))))
+                        (if (pd/pat-search re s) (values 1 s1 ann es) (fail-ck cx nd fr s1 es ann "pattern" (cat "string does not match the pattern " (sc/qname src))))))
+         (_ (values 1 steps ann es))))
+      ((sc/KFormat name)
+       (match inst
+         ((jp/JStr s) (let ((s1 (fx- steps (fx+ 1 (fxshr (len s) 4)))))
+                        (if (fmt/format-check name s) (values 1 s1 ann es) (fail-ck cx nd fr s1 es ann "format" (cat "string is not a valid " name)))))
+         (_ (values 1 steps ann es))))
+      ((sc/KCount op n) (v-count cx nd fr steps es ann op n inst))
+      ((sc/KUnique)
+       (let* ((r (fv-unique inst steps)) (c (pk-code r)) (s1 (pk-steps r)))
+         (cond ((fx= c 0) (values 1 s1 ann es))
+               ((fx= c 2) (stop cx fr es (cat (sc/node-loc nd) "/uniqueItems") "maxSteps" "validation exceeds max-steps" 0))
+               (t (fail-ck cx nd fr s1 es ann "uniqueItems" "array items are not unique")))))
+      ((sc/KRequired names) (v-required cx nd names inst fr steps es ann))
+      ((sc/KDepReq keys reqs) (match inst ((jp/JObj m) (depreq-loop cx nd keys reqs 0 m fr steps es ann 1)) (_ (values 1 steps ann es))))
+      (_ (values 2 steps ann es))))
+
+  ;; Dispatches one compound keyword check.
   (def- vck ((cx VCx) (nid i64) (nd sc/Node) (ck sc/Check) (inst jp/JVal) (fr Fr) (depth i64) (want bool) (steps i64) (es Errs)
              (ann Ann) (ks (list VK))) -> VStep
     (match ck
-      ((sc/KType mask) (if (jsf/type-ok? mask inst) (vr cx 1 steps ann es ks) (vret-fail cx nd fr steps es ann "type" (sc/type-msg mask inst) ks)))
-      ((sc/KConst v)
-       (bind ((r i64) (s1 i64)) (sc/eq-budget v inst steps)
-         (cond ((fx< r 0) (vstop cx fr es (cat (sc/node-loc nd) "/const") "maxSteps" "validation exceeds max-steps" 0))
-               ((fx= r 1) (vr cx 1 s1 ann es ks))
-               (t (vret-fail cx nd fr s1 es ann "const" "value does not equal the const value" ks)))))
-      ((sc/KEnum vals keys strs)
-       (bind ((r i64) (s1 i64)) (sc/enum-check vals keys strs inst steps)
-         (cond ((fx< r 0) (vstop cx fr es (cat (sc/node-loc nd) "/enum") "maxSteps" "validation exceeds max-steps" 0))
-               ((fx= r 1) (vr cx 1 s1 ann es ks))
-               (t (vret-fail cx nd fr s1 es ann "enum" "value is not one of the enum values" ks)))))
-      ((sc/KNum op lim) (bind ((v i64) (s1 i64) (a1 Ann) (e1 Errs)) (v-num cx nd fr steps es ann op lim inst) (vr cx v s1 a1 e1 ks)))
-      ((sc/KMult m mant ex) (if (sc/mult-ok? inst mant ex) (vr cx 1 (fx- steps 1) ann es ks) (vret-fail cx nd fr steps es ann "multipleOf" (cat (sc/show inst) " is not a multiple of " (sc/show m)) ks)))
-      ((sc/KLen op n) (bind ((v i64) (s1 i64) (a1 Ann) (e1 Errs)) (v-len cx nd fr steps es ann op n inst) (vr cx v s1 a1 e1 ks)))
-      ((sc/KPattern src re) (bind ((v i64) (s1 i64) (a1 Ann) (e1 Errs)) (v-pattern cx nd fr steps es ann src re inst) (vr cx v s1 a1 e1 ks)))
-      ((sc/KFormat name) (bind ((v i64) (s1 i64) (a1 Ann) (e1 Errs)) (v-format cx nd fr steps es ann name inst) (vr cx v s1 a1 e1 ks)))
-      ((sc/KCount op n) (bind ((v i64) (s1 i64) (a1 Ann) (e1 Errs)) (v-count cx nd fr steps es ann op n inst) (vr cx v s1 a1 e1 ks)))
-      ((sc/KUnique) (bind ((v i64) (s1 i64) (a1 Ann) (e1 Errs)) (v-unique cx nd fr steps es ann inst) (vr cx v s1 a1 e1 ks)))
-      ((sc/KArr prefix rest _ _) (v-arr cx nd prefix rest inst fr depth want steps es ann ks))
-      ((sc/KContains id lo hi) (v-contains cx nd id lo hi inst fr depth want steps es ann ks))
+      ((sc/KArr prefix rest _ _)
+       (match inst ((jp/JArr xs) (arr-items cx prefix rest xs 0 (len xs) fr depth want steps es ann 1 ks)) (_ (vr cx 1 steps ann es ks))))
+      ((sc/KContains id lo hi)
+       (match inst ((jp/JArr xs) (contains-loop cx nd id lo hi xs 0 (len xs) fr depth want steps es ann 0 (map) ks)) (_ (vr cx 1 steps ann es ks))))
       ((sc/KObj props names pats addl) (v-obj cx nid nd props names pats addl inst fr depth want steps es ann ks))
-      ((sc/KObjReq props names pats addl _ req)
-       (v-obj cx nid nd props names pats addl inst fr depth want steps es ann (cons (VKObjReq nd req inst fr) ks)))
-      ((sc/KRequired names) (bind ((v i64) (s1 i64) (a1 Ann) (e1 Errs)) (v-required cx nd names inst fr steps es ann) (vr cx v s1 a1 e1 ks)))
-      ((sc/KPropNames id) (v-propnames cx nd id inst fr depth steps es ann ks))
-      ((sc/KDepReq keys reqs) (bind ((v i64) (s1 i64) (a1 Ann) (e1 Errs)) (v-depreq cx nd keys reqs inst fr steps es ann) (vr cx v s1 a1 e1 ks)))
-      ((sc/KDepSch keys ids) (v-depsch cx keys ids inst fr depth want steps es ann ks))
+      ((sc/KObjReq props names pats addl _ req) (v-obj cx nid nd props names pats addl inst fr depth want steps es ann (cons (VKObjReq nd req inst fr) ks)))
+      ((sc/KPropNames id)
+       (match inst ((jp/JObj m) (pn-loop cx id (map-keys m) fr depth steps es ann 1 ks)) (_ (vr cx 1 steps ann es ks))))
+      ((sc/KDepSch keys ids)
+       (match inst ((jp/JObj m) (v-depsch-loop cx keys ids 0 m inst fr depth want steps es ann 1 ks)) (_ (vr cx 1 steps ann es ks))))
       ((sc/KAll ids) (v-all cx ids 0 inst fr depth want steps es ann 1 ks))
       ((sc/KAny ids) (count-valid cx nd ids 0 inst fr depth want (if want 1000000 1) steps es ann 0 nil ks))
       ((sc/KOne ids) (count-valid cx nd ids 0 inst fr depth want 2 steps es ann 0 t ks))
-      ((sc/KNot id) (v-not cx nd id inst fr depth steps es ann ks))
-      ((sc/KIf c th el) (v-if cx c th el inst fr depth want steps es ann ks))
+      ((sc/KNot id) (vn cx id inst (spec-fr fr) (fx+ depth 1) nil steps es (cons (VKNot nd fr ann) ks)))
+      ((sc/KIf c th el) (vn cx c inst (spec-fr fr) (fx+ depth 1) want steps es (cons (VKIf th el inst fr depth want ann 0) ks)))
       ((sc/KRef id) (v-ref cx nd id inst fr depth want steps es ann ks))
-      ((sc/KDyn id anchor) (v-ref cx nd (dyn-target cx fr id anchor) inst fr depth want steps es ann ks))
+      ((sc/KDyn id anchor) (v-ref cx nd (dyn-scan (vcx-dyn cx) (fr-scope fr) anchor id) inst fr depth want steps es ann ks))
       ((sc/KUnevalP id) (v-uneval-props cx id inst fr depth steps es ann ks))
-      ((sc/KUnevalI id) (v-uneval-items cx id inst fr depth steps es ann ks))))
+      ((sc/KUnevalI id) (v-uneval-items cx id inst fr depth steps es ann ks))
+      (_ (vr cx 1 steps ann es ks))))
 
   ;; ---------------------------------------------------------------------------
   ;; Value keywords
@@ -459,6 +471,15 @@
                  (cat (sc/show inst) (case op ((0) " is less than the minimum of ") ((1) " is greater than the maximum of ")
                                     ((2) " is not greater than the exclusive minimum of ") (else " is not less than the exclusive maximum of "))
                       (sc/show lim)))))
+
+  ;; minItems, maxItems, minProperties and maxProperties.
+  (def- v-count ((cx VCx) (nd sc/Node) (fr Fr) (steps i64) (es Errs) (ann Ann) (op i64) (n i64) (inst jp/JVal)) -> VRes
+    (let ((k (sc/count-of inst)))
+      (if (sc/count-ok? op n k)
+        (values 1 steps ann es)
+        (fail-ck cx nd fr steps es ann (case op ((0) "minItems") ((1) "maxItems") ((2) "minProperties") (else "maxProperties"))
+                 (cat (if (fx< op 2) "array has " "object has ") (str k) (if (fx< op 2) " items, " " properties, ")
+                      (if (fx= (fxand op 1) 0) "fewer than " "more than ") (str n))))))
 
   ;; minLength and maxLength in code points (byte length decides most cases without counting).
   (def- v-len ((cx VCx) (nd sc/Node) (fr Fr) (steps i64) (es Errs) (ann Ann) (op i64) (n i64) (inst jp/JVal)) -> VRes
@@ -481,41 +502,8 @@
       (if (fx= op 0) (fx>= cp n) (fx<= cp n))))
 
   ;; True when s satisfies minLength (op 0) or maxLength n in code points (SIMD ASCII fast path).
-  (def- len-ok? ((op i64) (n i64) (s str)) -> bool
-    (len-ok-n? op n s (len s)))
-
-  ;; pattern: an unanchored search (a byte DFA for simple patterns, otherwise linear time in regex).
-  (def- v-pattern ((cx VCx) (nd sc/Node) (fr Fr) (steps i64) (es Errs) (ann Ann) (src str) (re pd/Pat) (inst jp/JVal)) -> VRes
-    (match inst
-      ((jp/JStr s)
-       (let ((s1 (fx- steps (fx+ 1 (fxshr (len s) 4)))))
-         (if (pd/pat-search re s) (values 1 s1 ann es) (fail-ck cx nd fr s1 es ann "pattern" (cat "string does not match the pattern " (sc/qname src))))))
-      (_ (values 1 steps ann es))))
-
-  ;; format assertions.
-  (def- v-format ((cx VCx) (nd sc/Node) (fr Fr) (steps i64) (es Errs) (ann Ann) (name str) (inst jp/JVal)) -> VRes
-    (match inst
-      ((jp/JStr s)
-       (let ((s1 (fx- steps (fx+ 1 (fxshr (len s) 4)))))
-         (if (fmt/format-check name s) (values 1 s1 ann es) (fail-ck cx nd fr s1 es ann "format" (cat "string is not a valid " name)))))
-      (_ (values 1 steps ann es))))
-
-  ;; minItems, maxItems, minProperties and maxProperties.
-  (def- v-count ((cx VCx) (nd sc/Node) (fr Fr) (steps i64) (es Errs) (ann Ann) (op i64) (n i64) (inst jp/JVal)) -> VRes
-    (let ((k (sc/count-of inst)))
-      (if (sc/count-ok? op n k)
-        (values 1 steps ann es)
-        (fail-ck cx nd fr steps es ann (case op ((0) "minItems") ((1) "maxItems") ((2) "minProperties") (else "maxProperties"))
-                 (cat (if (fx< op 2) "array has " "object has ") (str k) (if (fx< op 2) " items, " " properties, ")
-                      (if (fx= (fxand op 1) 0) "fewer than " "more than ") (str n))))))
-
-  ;; uniqueItems: reuses fv-unique (pairwise equality for up to 8 items, else zero-strbuf string set + canonical-key fallback).
-  (def- v-unique ((cx VCx) (nd sc/Node) (fr Fr) (steps i64) (es Errs) (ann Ann) (inst jp/JVal)) -> VRes
-    (let* ((r (fv-unique inst steps)) (c (pk-code r)) (s1 (pk-steps r)))
-      (cond
-        ((fx= c 0) (values 1 s1 ann es))
-        ((fx= c 2) (stop cx fr es (cat (sc/node-loc nd) "/uniqueItems") "maxSteps" "validation exceeds max-steps" 0))
-        (t (fail-ck cx nd fr s1 es ann "uniqueItems" "array items are not unique")))))
+  (defmacro len-ok? (op n s)
+    `(let ((lo--s ,s)) (len-ok-n? ,op ,n lo--s (len lo--s))))
 
   ;; Step-bounded pairwise uniqueness over xs[0, n), returning (values verdict rem-steps) (1=unique, 0=dup, -1=limit).
   (def- pairs-unique-budget ((xs (vec jp/JVal)) (i i64) (j i64) (n i64) (steps i64)) -> (values i64 i64)
@@ -530,29 +518,28 @@
   ;; Array and object applicators
   ;; ---------------------------------------------------------------------------
 
-  ;; prefixItems/items (or Draft-07 items/additionalItems): tuple positions, then the rest schema.
-  (def- v-arr ((cx VCx) (_nd sc/Node) (prefix (vec i64)) (rest i64) (inst jp/JVal) (fr Fr) (depth i64) (want bool)
-               (steps i64) (es Errs) (ann Ann) (ks (list VK))) -> VStep
-    (match inst
-      ((jp/JArr xs) (arr-items cx prefix rest xs 0 (len xs) fr depth want steps es ann 1 ks))
-      (_ (vr cx 1 steps ann es ks))))
+  ;; Zero-alloc shallow fast-skip for valid leaf / flat-leaf-object children during collect (strictly O(N), exact steps).
+  (def- fast-child-ok ((fx FCx) (id i64) (x jp/JVal) (d1 i64) (steps i64)) -> i64
+    (let ((ps (fcx-plans fx)))
+      (if (fx>= id (vec-len ps))
+        -1
+        (let ((cp (at ps id)))
+          (if (null cp)
+            -1
+            (let ((r (fd-plan fx cp x d1 steps)))
+              (if (and (fx= (pk-code r) 0) (fx> (pk-steps r) 0)) (pk-steps r) -1)))))))
 
-  ;; Validates items i..n-1 against their tuple or rest schemas.
+  ;; Validates items i..n-1 against their tuple or rest schemas (fast-skips valid children during collect).
   (def- arr-items ((cx VCx) (prefix (vec i64)) (rst i64) (xs (vec jp/JVal)) (i i64) (n i64) (fr Fr) (depth i64)
                    (want bool) (steps i64) (es Errs) (ann Ann) (ok i64) (ks (list VK))) -> VStep
     (let ((id (if (fx< i (len prefix)) (at prefix i) rst)))
       (if (or (fx>= i n) (fx< id 0))
         (let ((np (len prefix)))
           (vr cx ok steps (if (and want (fx= ok 1)) (ann-items-add ann (if (fx< np n) np n) (map) (and (fx>= rst 0) (fx> n np))) ann) es ks))
-        (vn cx id (at xs i) (index-fr fr i) (fx+ depth 1) nil steps es
-            (cons (VKArr prefix rst xs (fx+ i 1) n fr depth want ann ok) ks)))))
-
-  ;; contains with minContains and maxContains; matched indices are annotations for unevaluatedItems.
-  (def- v-contains ((cx VCx) (nd sc/Node) (id i64) (lo i64) (hi i64) (inst jp/JVal) (fr Fr) (depth i64) (want bool)
-                    (steps i64) (es Errs) (ann Ann) (ks (list VK))) -> VStep
-    (match inst
-      ((jp/JArr xs) (contains-loop cx nd id lo hi xs 0 (len xs) fr depth want steps es ann 0 (map) ks))
-      (_ (vr cx 1 steps ann es ks))))
+        (let* ((fx (vcx-fx cx)) (el (at xs i))
+               (s1 (if (and (fr-coll fr) (not (null fx)) (fx> steps 4096)) (fast-child-ok fx id el (fx+ depth 1) steps) -1)))
+          (if (fx>= s1 0) (arr-items cx prefix rst xs (fx+ i 1) n fr depth want s1 es ann ok ks)
+            (vn cx id el (index-fr fr i) (fx+ depth 1) nil steps es (cons (VKArr prefix rst xs (fx+ i 1) n fr depth want ann ok) ks)))))))
 
   ;; Counts the items matching the contains schema (all of them when annotations are wanted or maxContains is set).
   (def- contains-loop ((cx VCx) (nd sc/Node) (id i64) (lo i64) (hi i64) (xs (vec jp/JVal)) (i i64) (n i64) (fr Fr)
@@ -591,13 +578,13 @@
              (x (obj-member m k)))
         (if (null x)
           (decl-loop cx props pids names addl (fx+ i 1) m fr depth want (fx- steps 1) es ann ok seen found ks)
-          (let ((pid (if (null pids) (get props k) (i64-vec-ref pids i))))
-            (vn cx pid x (child-fr fr k) (fx+ depth 1) nil steps es
-                (cons (VKDecl props pids names addl (fx+ i 1) m fr depth want ann ok seen found k) ks)))))))
+          (let* ((pid (if (null pids) (get props k) (i64-vec-ref pids i))) (fx (vcx-fx cx))
+                 (s1 (if (and (fr-coll fr) (not (null fx)) (fx> steps 4096)) (fast-child-ok fx pid x (fx+ depth 1) steps) -1)))
+            (if (fx>= s1 0) (decl-loop cx props pids names addl (fx+ i 1) m fr depth want s1 es ann ok seen (fx+ found 1) ks)
+              (vn cx pid x (child-fr fr k) (fx+ depth 1) nil steps es (cons (VKDecl props pids names addl (fx+ i 1) m fr depth want ann ok seen found k) ks))))))))
 
   ;; The member k of m, or nil (one lookup; member values are never nil).
-  (def- obj-member ((m (map str jp/JVal)) (k str)) -> (? jp/JVal)
-    (get m k))
+  (defmacro obj-member (m k) `(get ,m ,k))
 
   ;; Validates the members of m that are not declared against additionalProperties, continuing from result ok.
   (def- extra-loop ((cx VCx) (props (map str i64)) (addl i64) (m (map str jp/JVal)) (mks (list str)) (fr Fr) (depth i64)
@@ -654,27 +641,13 @@
                                            (cat "property " (sc/qname dep) " requires property " (sc/qname (at names i)))))
                  ann 0 kw dep))))
 
-  ;; propertyNames: every member name, as a string, must match the schema.
-  (def- v-propnames ((cx VCx) (_nd sc/Node) (id i64) (inst jp/JVal) (fr Fr) (depth i64) (steps i64) (es Errs) (ann Ann)
-                     (ks (list VK))) -> VStep
-    (match inst
-      ((jp/JObj m) (pn-loop cx id (map-keys m) fr depth steps es ann 1 ks))
-      (_ (vr cx 1 steps ann es ks))))
-
   ;; Validates names mks against schema id.
   (def- pn-loop ((cx VCx) (id i64) (mks (list str)) (fr Fr) (depth i64) (steps i64) (es Errs) (ann Ann) (ok i64)
                  (ks (list VK))) -> VStep
     (if (null mks)
       (vr cx ok steps ann es ks)
-      (vn cx id (jp/JStr (car mks)) (fresh-fr fr) (fx+ depth 1) nil steps es
+      (vn cx id (jp/JStr (car mks)) (make-fr (fr-ip fr) nil (fr-scope fr) (fr-coll fr)) (fx+ depth 1) nil steps es
           (cons (VKNames id (cdr mks) fr depth ann ok) ks))))
-
-  ;; dependentRequired: a present key requires its listed names.
-  (def- v-depreq ((cx VCx) (nd sc/Node) (keys (vec str)) (reqs (vec (vec str))) (inst jp/JVal) (fr Fr) (steps i64) (es Errs)
-                  (ann Ann)) -> VRes
-    (match inst
-      ((jp/JObj m) (depreq-loop cx nd keys reqs 0 m fr steps es ann 1))
-      (_ (values 1 steps ann es))))
 
   ;; Checks the dependency lists of present keys from i.
   (def- depreq-loop ((cx VCx) (nd sc/Node) (keys (vec str)) (reqs (vec (vec str))) (i i64) (m (map str jp/JVal)) (fr Fr)
@@ -684,21 +657,10 @@
       ((not (has m (at keys i))) (depreq-loop cx nd keys reqs (fx+ i 1) m fr steps es ann ok))
       (t
        (bind ((v i64) (s1 i64) (a1 Ann) (e1 Errs))
-             (req-loop cx nd (at reqs i) 0 m fr (fx- steps (len (at reqs i))) es ann 1 (dep-kw nd) (at keys i))
+             (req-loop cx nd (at reqs i) 0 m fr (fx- steps (len (at reqs i))) es ann 1 "dependentRequired" (at keys i))
          (cond
            ((and (fx= v 0) (not (fr-coll fr))) (values 0 s1 a1 e1))
            (t (depreq-loop cx nd keys reqs (fx+ i 1) m fr s1 e1 a1 (if (fx= v 0) 0 ok))))))))
-
-  ;; Keyword name of dependency requirements (Draft-07 calls it dependencies).
-  (def- dep-kw ((nd sc/Node)) -> str
-    "dependentRequired")
-
-  ;; dependentSchemas: a present key applies its schema to the whole object.
-  (def- v-depsch ((cx VCx) (keys (vec str)) (ids (vec i64)) (inst jp/JVal) (fr Fr) (depth i64) (want bool)
-                  (steps i64) (es Errs) (ann Ann) (ks (list VK))) -> VStep
-    (match inst
-      ((jp/JObj m) (v-depsch-loop cx keys ids 0 m inst fr depth want steps es ann 1 ks))
-      (_ (vr cx 1 steps ann es ks))))
 
   ;; Applies each present key's dependent schema starting at i.
   (def- v-depsch-loop ((cx VCx) (keys (vec str)) (ids (vec i64)) (i i64) (m (map str jp/JVal)) (inst jp/JVal) (fr Fr)
@@ -721,31 +683,22 @@
       (vn cx (at ids i) inst fr (fx+ depth 1) want steps es
           (cons (VKAll ids (fx+ i 1) inst fr depth want ann ok) ks))))
 
-  ;; Counts the subschemas of ids[i..] that hold (stopping at limit), merging annotations of valid branches.
+  ;; Counts the subschemas of ids[i..] that hold (stopping at limit), using zero-alloc fd-node when want=nil and fast=true.
   (def- count-valid ((cx VCx) (nd sc/Node) (ids (vec i64)) (i i64) (inst jp/JVal) (fr Fr) (depth i64) (want bool)
                      (limit i64) (steps i64) (es Errs) (ann Ann) (cnt i64) (is-one bool) (ks (list VK))) -> VStep
     (if (or (fx>= i (len ids)) (fx>= cnt limit))
       (cond
-        (is-one
-         (if (fx= cnt 1)
-           (vr cx 1 steps ann es ks)
-           (vret-fail cx nd fr steps es ann "oneOf"
-                      (if (fx= cnt 0) "value does not match any oneOf schema" "value matches more than one oneOf schema") ks)))
+        (is-one (if (fx= cnt 1) (vr cx 1 steps ann es ks)
+                  (vret-fail cx nd fr steps es ann "oneOf" (if (fx= cnt 0) "value does not match any oneOf schema" "value matches more than one oneOf schema") ks)))
         ((fx> cnt 0) (vr cx 1 steps ann es ks))
-        (t
-         (vret-fail cx nd fr steps es ann "anyOf" "value does not match any anyOf schema" ks)))
-      (vn cx (at ids i) inst (spec-fr fr) (fx+ depth 1) want steps es
-          (cons (VKSome nd ids (fx+ i 1) inst fr depth want limit ann cnt is-one) ks))))
-
-  ;; not: the subschema must fail (it contributes no annotations).
-  (def- v-not ((cx VCx) (nd sc/Node) (id i64) (inst jp/JVal) (fr Fr) (depth i64) (steps i64) (es Errs) (ann Ann)
-               (ks (list VK))) -> VStep
-    (vn cx id inst (spec-fr fr) (fx+ depth 1) nil steps es (cons (VKNot nd fr ann) ks)))
-
-  ;; if/then/else: a valid if applies then (keeping the if annotations), an invalid one applies else.
-  (def- v-if ((cx VCx) (c i64) (th i64) (el i64) (inst jp/JVal) (fr Fr) (depth i64) (want bool) (steps i64) (es Errs)
-              (ann Ann) (ks (list VK))) -> VStep
-    (vn cx c inst (spec-fr fr) (fx+ depth 1) want steps es (cons (VKIf th el inst fr depth want ann 0) ks)))
+        (t (vret-fail cx nd fr steps es ann "anyOf" "value does not match any anyOf schema" ks)))
+      (let* ((fx (vcx-fx cx)) (bid (at ids i))
+             (r (if (and (fr-coll fr) (not want) (not (null fx)) (fx> steps 4096))
+                  (fd-node fx bid inst (fx+ depth 1) (fr-refs fr) steps)
+                  2)))
+        (if (or (fx= (pk-code r) 2) (fx<= (pk-steps r) 0))
+          (vn cx bid inst (spec-fr fr) (fx+ depth 1) want steps es (cons (VKSome nd ids (fx+ i 1) inst fr depth want limit ann cnt is-one) ks))
+          (count-valid cx nd ids (fx+ i 1) inst fr depth want limit (pk-steps r) es ann (if (fx= (pk-code r) 0) (fx+ cnt 1) cnt) is-one ks)))))
 
   ;; $ref: re-entering a target at the same instance location is a cycle and stops validation.
   (def- v-ref ((cx VCx) (nd sc/Node) (id i64) (inst jp/JVal) (fr Fr) (depth i64) (want bool) (steps i64) (es Errs)
@@ -754,10 +707,6 @@
       (vstop cx fr es (cat (sc/node-loc nd) "/$ref") "$ref" "$ref cycle: the schema re-enters itself at the same instance location" steps)
       (vn cx id inst (make-fr (fr-ip fr) (cons id (fr-refs fr)) (fr-scope fr) (fr-coll fr)) (fx+ depth 1) want steps es
           (if want (cons (VKRef want ann) ks) ks))))
-
-  ;; $dynamicRef target: the outermost resource of the dynamic scope that declares the anchor, else the static one.
-  (def- dyn-target ((cx VCx) (fr Fr) (id i64) (anchor str)) -> i64
-    (dyn-scan (vcx-dyn cx) (fr-scope fr) anchor id))
 
   ;; Scans the scope (innermost first), keeping the last (outermost) match.
   (def- dyn-scan ((dyn (map str i64)) (scope (list str)) (anchor str) (best i64)) -> i64
@@ -1319,20 +1268,21 @@
   (defmacro len-max-ok? (maxl x xn)
     `(or (fx<= ,xn ,maxl) (len-ok-n? 1 ,maxl ,x ,xn)))
 
-  ;; Validates unboxed string x against string-leaf plan p (tag 3/17: minLength/maxLength/pattern).
+  ;; Validates unboxed string x against string-leaf plan p (tag 3/17/18: minLength/maxLength/pattern/format).
   (def- fd-str-s ((p sc/FPlan) (x str) (s1 i64)) -> i64
     (let ((mask (sc/fplan-mask p)))
-      (if (and (not (fx= mask 0)) (fx= (fxand mask 16) 0))
-        (pk s1 1)
+      (if (and (not (fx= mask 0)) (fx= (fxand mask 16) 0)) (pk s1 1)
         (let* ((xn (string-length x)) (minl (sc/fplan-a p)) (maxl (sc/fplan-b p)) (pat (sc/fplan-pat p))
                (st1 (if (fx>= minl 0) (fx- s1 (fx+ 1 (fxshr xn 6))) s1)))
-          (if (and (fx>= minl 0) (not (len-min-ok? minl x xn)))
-            (pk st1 1)
+          (if (and (fx>= minl 0) (not (len-min-ok? minl x xn))) (pk st1 1)
             (let ((st2 (if (fx>= maxl 0) (fx- st1 (fx+ 1 (fxshr xn 6))) st1)))
-              (cond
-                ((and (fx>= maxl 0) (not (len-max-ok? maxl x xn))) (pk st2 1))
-                ((null pat) (pk st2 0))
-                (t (pk (fx- st2 (fx+ 1 (fxshr xn 4))) (if (pd/pat-search-n pat x xn) 0 1))))))))))
+              (if (and (fx>= maxl 0) (not (len-max-ok? maxl x xn))) (pk st2 1)
+                (let* ((st3 (if (null pat) st2 (fx- st2 (fx+ 1 (fxshr xn 4)))))
+                       (pok (or (null pat) (pd/pat-search-n pat x xn))))
+                  (cond
+                    ((not pok) (pk st3 1))
+                    ((fx= (sc/fplan-tag p) 18) (pk (fx- st3 (fx+ 1 (fxshr xn 4))) (if (fmt/format-check-code (sc/fplan-c p) x) 0 1)))
+                    (t (pk st3 0)))))))))))
 
   ;; Executes specialized const-string plan (tag 4).
   (def- fd-plan-const ((p sc/FPlan) (inst jp/JVal) (s1 i64)) -> i64
@@ -1439,7 +1389,7 @@
           (case (sc/fplan-tag kp#)
             ((15) (pk (fx- s1# (fx+ 1 (fxshr (string-length xs#) 4))) (fx- 1 (jsf/bv-str-leaf kp# xs#))))
             ((5) (fd-enum-s kp# xs# s1#))
-            ((3 17) (fd-str-s kp# xs# s1#))
+            ((3 17 18) (fd-str-s kp# xs# s1#))
             (else (fd-plan ,cx kp# x# ,d1 ,steps))))
          ((jp/JInt xi#)
           (if (and (fx= (sc/fplan-tag kp#) 6) (fx= (sc/fplan-b kp#) 0) (not (fx= (fxand (sc/fplan-mask kp#) 12) 0)))
@@ -1725,7 +1675,7 @@
           ((15) (match inst ((jp/JStr x) (pk (fx- s1 (fx+ 1 (fxshr (string-length x) 4))) (fx- 1 (jsf/bv-str-leaf p x)))) (_ (fd-non-str p inst s1))))
           ((16) (match inst ((jp/JStr x) (pk (fx- s1 (fx+ 1 (fxshr (string-length x) 4))) (fx- 1 (jsf/bv-swar3 p x)))) (_ (fd-non-str p inst s1))))
           ((7) (fd-plan-obj cx p inst depth steps s1))
-          ((3 17) (match inst ((jp/JStr x) (fd-str-s p x s1)) (_ (fd-non-str p inst s1))))
+          ((3 17 18) (match inst ((jp/JStr x) (fd-str-s p x s1)) (_ (fd-non-str p inst s1))))
           ((6) (fd-plan-num cx p inst depth steps s1))
           ((8) (fd-plan-arr cx p inst depth steps s1))
           ((5) (match inst ((jp/JStr x) (fd-enum-s p x s1)) (_ (pk s1 1))))
@@ -1753,13 +1703,12 @@
            (ms (sc/clamp (jsopts-max-steps o) (fxshl 1 56)))
            (fn (if fast (sc/build-fnodes nodes) (vec)))
            (pl (if fast (sc/build-fplans nodes (sc/cschema-root c)) (sc/gen-plan 0)))
-           (bv (and fast (jsf/bv-plan-ok? pl md ms))))
-      (make-jsschema c o fast (vcx-new c pids o md ms) (make-fcx fn pl pids md ms bv))))
-
-  ;; Validation context of a compiled node table under options o with shared property-id table.
-  (def- vcx-new ((c sc/CSchema) (pids (vec (? i64-vec))) (o JsOpts) (md i64) (ms i64)) -> VCx
-    (make-vcx (sc/cschema-nodes c) pids (jsopts-format-assert o) md ms (sc/clamp (jsopts-max-errors o) 1000000)
-              (sc/cschema-dyn c) (sc/cschema-has-dyn c) (make-ann (map) nil 0 (map) nil)))
+           (bv (and fast (jsf/bv-plan-ok? pl md ms)))
+           (ps (if fast (sc/index-fplans pl (len nodes)) (vec)))
+           (fx (make-fcx fn pl ps pids md ms bv))
+           (vcx (make-vcx nodes pids (jsopts-format-assert o) md ms (sc/clamp (jsopts-max-errors o) 1000000)
+                          (sc/cschema-dyn c) (sc/cschema-has-dyn c) (make-ann (map) nil 0 (map) nil) (if fast fx nil))))
+      (make-jsschema c o fast vcx fx)))
 
   ;; Runs the root node directly without allocating a closure: (values verdict errors-in-order).
   (def- run ((s JsSchema) (coll bool) (inst jp/JVal)) -> (values i64 (list SchemaError))
@@ -1840,58 +1789,42 @@
     (if (fx>= j k) dst
       (let* ((cv (vec-ref parts j)) (cn (vec-len cv)))
         (batch-install-parts parts (fx+ j 1) k (batch-copy-into cv 0 cn dst out-i) (fx+ out-i cn)))))
+  ;; Result type alias for single-document validation.
+  (type ValRes (res/Result (? bool) (list SchemaError)))
+
   ;; Copies wave validation results into dst, leaving shared outer (res/Ok nil) untouched on valid slots.
-  (def- batch-copy-res ((src (vec (res/Result (? bool) (list SchemaError)))) (i i64) (cn i64)
-                        (dst (!vec (res/Result (? bool) (list SchemaError)))) (out-i i64))
-      -> (!vec (res/Result (? bool) (list SchemaError)))
+  (def- batch-copy-res ((src (vec ValRes)) (i i64) (cn i64) (dst (!vec ValRes)) (out-i i64)) -> (!vec ValRes)
     (if (fx>= i cn) dst
-      (let ((r (vec-ref src i)))
-        (batch-copy-res src (fx+ i 1) cn
-          (match r ((res/Ok _) dst) ((res/Err _) (put dst out-i r))) (fx+ out-i 1)))))
+      (let ((r (vec-ref src i))) (batch-copy-res src (fx+ i 1) cn (match r ((res/Ok _) dst) ((res/Err _) (put dst out-i r))) (fx+ out-i 1)))))
 
   ;; Validates JVal slice docs[i..hi) sequentially into dst[0..hi-lo), keeping shared (res/Ok nil) on valid items.
-  (def- val-slice ((s JsSchema) (docs (vec jp/JVal)) (lo i64) (i i64) (hi i64)
-                   (dst (!vec (res/Result (? bool) (list SchemaError)))))
-      -> (vec (res/Result (? bool) (list SchemaError)))
+  (def- val-slice ((s JsSchema) (docs (vec jp/JVal)) (lo i64) (i i64) (hi i64) (dst (!vec ValRes))) -> (vec ValRes)
     (if (fx>= i hi) (let ((done dst)) done)
       (let ((r (js-validate s (vec-ref docs i))))
-        (val-slice s docs lo (fx+ i 1) hi
-          (match r ((res/Ok _) dst) ((res/Err _) (put dst (fx- i lo) r)))))))
+        (val-slice s docs lo (fx+ i 1) hi (match r ((res/Ok _) dst) ((res/Err _) (put dst (fx- i lo) r)))))))
 
   ;; Runs one parallel JVal validation wave over docs[wlo..whi) inside with-arena.
-  (def- val-wave ((s JsSchema) (docs (vec jp/JVal)) (wlo i64) (whi i64) (tw i64)) -> (vec (res/Result (? bool) (list SchemaError)))
+  (def- val-wave ((s JsSchema) (docs (vec jp/JVal)) (wlo i64) (whi i64) (tw i64)) -> (vec ValRes)
     (let* ((cnt (fx- whi wlo)) (k (if (fx< cnt tw) cnt tw)) (ok0 (res/Ok nil)))
-      (if (fx<= k 1)
-        (val-slice s docs wlo wlo whi (vec-make cnt ok0))
-        (let* ((ranges (batch-ranges wlo whi k 0 nil))
-               (parts (pmap-vec
-                        (lambda ((rg (pair i64 i64))) -> (vec (res/Result (? bool) (list SchemaError)))
-                          (let ((lo (car rg)) (hi (cdr rg)))
-                            (if (fx>= lo hi) (vec)
-                              (with-arena (val-slice s docs lo lo hi (vec-make (fx- hi lo) (res/Ok nil)))))))
-                        ranges))
-               ((merged (!vec (res/Result (? bool) (list SchemaError))))
-                (batch-install-parts parts 0 k (vec-make cnt ok0) 0))
-               (done merged))
+      (if (fx<= k 1) (val-slice s docs wlo wlo whi (vec-make cnt ok0))
+        (let* ((parts (pmap-vec (lambda ((rg (pair i64 i64))) -> (vec ValRes)
+                                  (let ((lo (car rg)) (hi (cdr rg)))
+                                    (if (fx>= lo hi) (vec) (with-arena (val-slice s docs lo lo hi (vec-make (fx- hi lo) (res/Ok nil)))))))
+                                (batch-ranges wlo whi k 0 nil)))
+               ((merged (!vec ValRes)) (batch-install-parts parts 0 k (vec-make cnt ok0) 0)) (done merged))
           done))))
 
   ;; Streams wave-bounded JVal validation across docs[i..n) into dst.
-  (def- val-waves ((s JsSchema) (docs (vec jp/JVal)) (i i64) (n i64) (tw i64)
-                   (dst (!vec (res/Result (? bool) (list SchemaError)))))
-      -> (vec (res/Result (? bool) (list SchemaError)))
+  (def- val-waves ((s JsSchema) (docs (vec jp/JVal)) (i i64) (n i64) (tw i64) (dst (!vec ValRes))) -> (vec ValRes)
     (if (fx>= i n) (let ((done dst)) done)
-      (let* ((whi (let ((e (fx+ i 1024))) (if (fx> e n) n e)))
-             (wv (with-arena (val-wave s docs i whi tw))))
+      (let* ((whi (let ((e (fx+ i 1024))) (if (fx> e n) n e))) (wv (with-arena (val-wave s docs i whi tw))))
         (val-waves s docs whi n tw (batch-copy-res wv 0 (vec-len wv) dst i)))))
 
   ;; Validates a vector of JVal documents against compiled schema s in parallel (bit-exact with sequential js-validate).
-  (def js-validate-batch-par ((s JsSchema) (docs (vec jp/JVal)) (threads i64))
-      -> (vec (res/Result (? bool) (list SchemaError)))
+  (def js-validate-batch-par ((s JsSchema) (docs (vec jp/JVal)) (threads i64)) -> (vec ValRes)
     (let ((n (vec-len docs)) (tw (batch-threads threads)))
-      (cond
-        ((fx= n 0) (vec))
-        ((fx< n 4) (val-slice s docs 0 0 n (vec-make n (res/Ok nil))))
-        (t (val-waves s docs 0 n tw (vec-make n (res/Ok nil)))))))
+      (cond ((fx= n 0) (vec)) ((fx< n 4) (val-slice s docs 0 0 n (vec-make n (res/Ok nil))))
+            (t (val-waves s docs 0 n tw (vec-make n (res/Ok nil)))))))
 
   ;; Checks validity of docs[i..hi) directly into bool vector dst[0..hi-lo) (immediate bools -> zero heap-graph xfer).
   (def- valid-slice ((s JsSchema) (docs (vec jp/JVal)) (lo i64) (i i64) (hi i64) (dst (!vec bool))) -> (vec bool)
@@ -1901,91 +1834,66 @@
   ;; Runs one parallel validity wave over docs[wlo..whi) inside with-arena.
   (def- valid-wave ((s JsSchema) (docs (vec jp/JVal)) (wlo i64) (whi i64) (tw i64)) -> (vec bool)
     (let* ((cnt (fx- whi wlo)) (k (if (fx< cnt tw) cnt tw)))
-      (if (fx<= k 1)
-        (valid-slice s docs wlo wlo whi (vec-make cnt nil))
-        (let* ((ranges (batch-ranges wlo whi k 0 nil))
-               (parts (pmap-vec
-                        (lambda ((rg (pair i64 i64))) -> (vec bool)
-                          (let ((lo (car rg)) (hi (cdr rg)))
-                            (if (fx>= lo hi) (vec)
-                              (with-arena (valid-slice s docs lo lo hi (vec-make (fx- hi lo) nil))))))
-                        ranges))
-               ((merged (!vec bool)) (batch-install-parts parts 0 k (vec-make cnt nil) 0))
-               (done merged))
+      (if (fx<= k 1) (valid-slice s docs wlo wlo whi (vec-make cnt nil))
+        (let* ((parts (pmap-vec (lambda ((rg (pair i64 i64))) -> (vec bool)
+                                  (let ((lo (car rg)) (hi (cdr rg)))
+                                    (if (fx>= lo hi) (vec) (with-arena (valid-slice s docs lo lo hi (vec-make (fx- hi lo) nil))))))
+                                (batch-ranges wlo whi k 0 nil)))
+               ((merged (!vec bool)) (batch-install-parts parts 0 k (vec-make cnt nil) 0)) (done merged))
           done))))
 
   ;; Streams wave-bounded parallel validity checks across docs[i..n) into dst.
   (def- valid-waves ((s JsSchema) (docs (vec jp/JVal)) (i i64) (n i64) (tw i64) (dst (!vec bool))) -> (vec bool)
     (if (fx>= i n) (let ((done dst)) done)
-      (let* ((whi (let ((e (fx+ i 4096))) (if (fx> e n) n e)))
-             (wv (with-arena (valid-wave s docs i whi tw))))
+      (let* ((whi (let ((e (fx+ i 4096))) (if (fx> e n) n e))) (wv (with-arena (valid-wave s docs i whi tw))))
         (valid-waves s docs whi n tw (batch-copy-into wv 0 (vec-len wv) dst i)))))
 
   ;; Checks validity of a vector of JVal documents in parallel (bit-exact with sequential js-valid?).
   (def js-valid-batch-par ((s JsSchema) (docs (vec jp/JVal)) (threads i64)) -> (vec bool)
     (let ((n (vec-len docs)) (tw (batch-threads threads)))
-      (cond
-        ((fx= n 0) (vec))
-        ((fx< n 4) (valid-slice s docs 0 0 n (vec-make n nil)))
-        (t (valid-waves s docs 0 n tw (vec-make n nil))))))
+      (cond ((fx= n 0) (vec)) ((fx< n 4) (valid-slice s docs 0 0 n (vec-make n nil))) (t (valid-waves s docs 0 n tw (vec-make n nil))))))
 
   ;; Advances text-batch wave end up to at most max-docs items and max-bytes total text bytes.
   (def- text-wave-end ((texts (vec str)) (i i64) (n i64) (max-docs i64) (max-bytes i64) (cnt i64) (bs i64)) -> i64
     (if (or (fx>= i n) (fx>= cnt max-docs)) i
       (let ((nb (fx+ bs (string-length (vec-ref texts i)))))
-        (if (and (fx> cnt 0) (fx> nb max-bytes)) i
-          (text-wave-end texts (fx+ i 1) n max-docs max-bytes (fx+ cnt 1) nb)))))
+        (if (and (fx> cnt 0) (fx> nb max-bytes)) i (text-wave-end texts (fx+ i 1) n max-docs max-bytes (fx+ cnt 1) nb)))))
 
   ;; Parses and validates JSON text slice texts[i..hi) sequentially into dst[0..hi-lo), keeping shared (res/Ok nil).
-  (def- val-text-slice ((s JsSchema) (texts (vec str)) (lo i64) (i i64) (hi i64)
-                        (dst (!vec (res/Result (? bool) (list SchemaError)))))
-      -> (vec (res/Result (? bool) (list SchemaError)))
+  (def- val-text-slice ((s JsSchema) (texts (vec str)) (lo i64) (i i64) (hi i64) (dst (!vec ValRes))) -> (vec ValRes)
     (if (fx>= i hi) (let ((done dst)) done)
       (let ((r (js-validate-text s (vec-ref texts i))))
-        (val-text-slice s texts lo (fx+ i 1) hi
-          (match r ((res/Ok _) dst) ((res/Err _) (put dst (fx- i lo) r)))))))
+        (val-text-slice s texts lo (fx+ i 1) hi (match r ((res/Ok _) dst) ((res/Err _) (put dst (fx- i lo) r)))))))
 
   ;; Runs one parallel JSON text parse + validate wave inside with-arena (reclaiming temporary JVal trees per wave).
-  (def- val-text-wave ((s JsSchema) (texts (vec str)) (wlo i64) (whi i64) (tw i64)) -> (vec (res/Result (? bool) (list SchemaError)))
+  (def- val-text-wave ((s JsSchema) (texts (vec str)) (wlo i64) (whi i64) (tw i64)) -> (vec ValRes)
     (let* ((cnt (fx- whi wlo)) (k (if (fx< cnt tw) cnt tw)) (ok0 (res/Ok nil)))
-      (if (fx<= k 1)
-        (val-text-slice s texts wlo wlo whi (vec-make cnt ok0))
-        (let* ((ranges (batch-ranges wlo whi k 0 nil))
-               (parts (pmap-vec
-                        (lambda ((rg (pair i64 i64))) -> (vec (res/Result (? bool) (list SchemaError)))
-                          (let ((lo (car rg)) (hi (cdr rg)))
-                            (if (fx>= lo hi) (vec)
-                              (with-arena (val-text-slice s texts lo lo hi (vec-make (fx- hi lo) (res/Ok nil)))))))
-                        ranges))
-               ((merged (!vec (res/Result (? bool) (list SchemaError))))
-                (batch-install-parts parts 0 k (vec-make cnt ok0) 0))
-               (done merged))
+      (if (fx<= k 1) (val-text-slice s texts wlo wlo whi (vec-make cnt ok0))
+        (let* ((parts (pmap-vec (lambda ((rg (pair i64 i64))) -> (vec ValRes)
+                                  (let ((lo (car rg)) (hi (cdr rg)))
+                                    (if (fx>= lo hi) (vec) (with-arena (val-text-slice s texts lo lo hi (vec-make (fx- hi lo) (res/Ok nil)))))))
+                                (batch-ranges wlo whi k 0 nil)))
+               ((merged (!vec ValRes)) (batch-install-parts parts 0 k (vec-make cnt ok0) 0)) (done merged))
           done))))
 
   ;; Streams byte-bounded parallel JSON text validation waves across texts[i..n) into dst.
-  (def- val-text-waves ((s JsSchema) (texts (vec str)) (i i64) (n i64) (tw i64)
-                        (dst (!vec (res/Result (? bool) (list SchemaError)))))
-      -> (vec (res/Result (? bool) (list SchemaError)))
+  (def- val-text-waves ((s JsSchema) (texts (vec str)) (i i64) (n i64) (tw i64) (dst (!vec ValRes))) -> (vec ValRes)
     (if (fx>= i n) (let ((done dst)) done)
-      (let* ((whi (text-wave-end texts i n 1024 2097152 0 0))
-             (wv (with-arena (val-text-wave s texts i whi tw))))
+      (let* ((whi (text-wave-end texts i n 1024 2097152 0 0)) (wv (with-arena (val-text-wave s texts i whi tw))))
         (val-text-waves s texts whi n tw (batch-copy-res wv 0 (vec-len wv) dst i)))))
 
   ;; Parses and validates a vector of JSON strings against schema s in parallel (bit-exact with js-validate-text).
-  (def js-validate-text-batch-par ((s JsSchema) (texts (vec str)) (threads i64))
-      -> (vec (res/Result (? bool) (list SchemaError)))
+  (def js-validate-text-batch-par ((s JsSchema) (texts (vec str)) (threads i64)) -> (vec ValRes)
     (let ((n (vec-len texts)) (tw (batch-threads threads)))
-      (cond
-        ((fx= n 0) (vec))
-        ((fx< n 4) (val-text-slice s texts 0 0 n (vec-make n (res/Ok nil))))
-        (t (val-text-waves s texts 0 n tw (vec-make n (res/Ok nil)))))))
+      (cond ((fx= n 0) (vec)) ((fx< n 4) (val-text-slice s texts 0 0 n (vec-make n (res/Ok nil))))
+            (t (val-text-waves s texts 0 n tw (vec-make n (res/Ok nil)))))))
 
   ;; Alias for js-validate-batch-par.
-  (def jsonschema-validate-batch-par ((s JsSchema) (docs (vec jp/JVal)) (threads i64)) -> (vec (res/Result (? bool) (list SchemaError)))
+  (def jsonschema-validate-batch-par ((s JsSchema) (docs (vec jp/JVal)) (threads i64)) -> (vec ValRes)
     (js-validate-batch-par s docs threads))
   ;; Alias for js-valid-batch-par.
   (def jsonschema-valid-batch-par ((s JsSchema) (docs (vec jp/JVal)) (threads i64)) -> (vec bool)
     (js-valid-batch-par s docs threads))
   ;; Alias for js-validate-text-batch-par.
-  (def jsonschema-validate-text-batch-par ((s JsSchema) (texts (vec str)) (threads i64)) -> (vec (res/Result (? bool) (list SchemaError)))
+  (def jsonschema-validate-text-batch-par ((s JsSchema) (texts (vec str)) (threads i64)) -> (vec ValRes)
     (js-validate-text-batch-par s texts threads)))
