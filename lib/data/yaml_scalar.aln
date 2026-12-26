@@ -1052,7 +1052,7 @@
                                ((fx< nl1 0) n)
                                (folded? nl1)
                                (t (fx+ nl1 1))))
-                           ((sb0 !strbuf) (strbuf-push-slice! (strbuf-new 272) s sp1 end1)))
+                           ((sb0 !strbuf) (strbuf-push-slice! (strbuf-new 288) s sp1 end1)))
                       (if (fx< nl1 0)
                         (values (strbuf-to-str sb0) n)
                         (scan-fast-bs-loop sb0 s (fx+ nl1 1) n (fxor cind (if folded? 50331648 33554432))))))))))))))
