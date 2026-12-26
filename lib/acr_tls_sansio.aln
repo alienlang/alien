@@ -23,8 +23,86 @@
   (import acr_tls_sansio_core :as core)
   (import x509_ext :as xext)
 
+  ;; 61-bit signed fixnum upper bound for epoch wraparound checks.
+  (def- FX-MAX () -> i64 1152921504606846975)
+
   ;; Minimum of two fixnums.
   (def- min2 ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+
+  ;; True iff cfg fields satisfy TLS 1.3 sans-I/O bounds (mode 1..3, kex 0..2, no resumption/0-RTT, len <= 255).
+  (def- cfg-valid-p ((cfg tls/TlsSansIoConfig)) -> bool
+    (let ((mode (tls/tlssansioconfig-tls-mode cfg))
+          (kex (tls/tlssansioconfig-kex-policy cfg)))
+      (and (or (fx= mode 1) (fx= mode 2) (fx= mode 3))
+           (or (fx= kex 0) (fx= kex 1) (fx= kex 2))
+           (not (tls/tlssansioconfig-allow-resumption cfg))
+           (not (tls/tlssansioconfig-allow-0rtt cfg))
+           (fx<= (len (tls/tlssansioconfig-sni cfg)) 255)
+           (fx<= (len (tls/tlssansioconfig-alpn cfg)) 255)
+           (fx>= (tls/tlssansioconfig-tx-record-limit cfg) 0))))
+
+  ;; Decode an unsigned 32-bit big-endian integer from s at offset i (caller guarantees bounds).
+  (def- u32-be-at ((s str) (i i64)) -> i64
+    (fxor (fxshl (byte s i) 24)
+          (fxor (fxshl (byte s (fx+ i 1)) 16)
+                (fxor (fxshl (byte s (fx+ i 2)) 8) (byte s (fx+ i 3))))))
+
+  ;; Decode an unsigned 64-bit big-endian integer (56-bit SecretSlot handle) from s at offset i.
+  (def- u64-be-at ((s str) (i i64)) -> i64
+    (fxor (fxshl (u32-be-at s i) 32) (u32-be-at s (fx+ i 4))))
+
+  ;; True iff SecretSlot handle h is absent (<= 0) or already wiped.
+  (def- slot-wiped-p ((h i64)) -> bool
+    (or (fx<= h 0) (not (secret-slot-live-p h))))
+
+  ;; True iff primary slot-handle and any SlotBag handles embedded in hs-state are all wiped.
+  (def- ctx-slots-wiped-p ((ctx tls/TlsCryptoCtx)) -> bool
+    (let* ((sh (tls/tlscryptoctx-slot-handle ctx))
+           (hs (tls/tlscryptoctx-hs-state ctx))
+           (bag-ok
+            (if (and (fx>= (len hs) 34)
+                     (or (fx= (byte hs 0) 82) (fx= (byte hs 0) 72))
+                     (fx<= (byte hs 1) 3))
+              (and (slot-wiped-p (u64-be-at hs 2))
+                   (slot-wiped-p (u64-be-at hs 10))
+                   (slot-wiped-p (u64-be-at hs 18))
+                   (slot-wiped-p (u64-be-at hs 26)))
+              t)))
+      (and (slot-wiped-p sh) bag-ok)))
+
+  ;; Sum encoded CertificateEntry sizes (5 + len(d)) over ders; returns -1 on empty DER or > limit.
+  (def- cert-entries-len-bounded ((ders (list str)) (acc i64) (limit i64)) -> i64
+    (if (null ders)
+      acc
+      (let ((dl (len (car ders)))
+            (rem (fx- limit acc)))
+        (if (or (fx<= dl 0) (fx< rem 5) (fx> dl (fx- rem 5)))
+          -1
+          (cert-entries-len-bounded (cdr ders) (fx+ acc (fx+ 5 dl)) limit)))))
+
+  ;; Conservatively bound the single encrypted server handshake record inner plaintext (EE+Cert+CV+Fin+1B CT) <= 16384 B
+  ;; (1 byte stricter than RFC 8446's 16384 B content + 1 B inner CT, failing closed before sealing).
+  (def- server-flight-size-ok-p ((cipher i64) (alpn str) (cert-ders (list str))) -> bool
+    (let* ((hl (if (fx= cipher (core/SANSIO-CS-AES256-GCM)) 48 32))
+           (ee-alpn-len (if (fx> (len alpn) 0) (fx+ 7 (len alpn)) 0))
+           ;; 6 (EE hdr+extlen) + 8 (Cert hdr+ctx+entrieslen) + 72 (Ed25519 CV) + 4 (Fin hdr) + 1 (inner CT)
+           (fixed-len (fx+ 91 (fx+ ee-alpn-len hl)))
+           (max-entries (fx- 16384 fixed-len)))
+      (and (not (null cert-ders))
+           (fx>= max-entries 0)
+           (fx>= (cert-entries-len-bounded cert-ders 0 max-entries) 0))))
+
+  ;; True iff ctx epoch is non-negative and can advance by 1 without 61-bit fixnum wrap.
+  (def- epoch-can-advance-p ((ctx tls/TlsCryptoCtx)) -> bool
+    (let ((ep (tls/tlscryptoctx-epoch ctx)))
+      (and (fx>= ep 0) (fx< ep (FX-MAX)))))
+
+  ;; Wipe all live SecretSlots referenced by ctx, scrub out-sp, and return a confirmed TlsFatal outcome.
+  (def- fatal-wipe ((ctx tls/TlsCryptoCtx) (out-sp tls/TlsByteSpan) (code str)) -> tls/TlsPortOutcome
+    (let* ((_w (core/sansio-wipe-ctx-slots! (to-core-ctx ctx)))
+           (confirmed (ctx-slots-wiped-p ctx)))
+      (tls/TlsFatal (tls/make-tlswipedproof (tls/tlscryptoctx-ctx-id ctx) confirmed)
+        (tls/tls-span-scrub out-sp) code)))
 
   ;; Project TlsSansIoConfig into core SansIoCfg.
   (def- to-core-cfg ((cfg tls/TlsSansIoConfig)) -> core/SansIoCfg
@@ -112,15 +190,14 @@
        (tls/TlsRetryable orig-ctx code))
       ((core/SansStepFatal cid code)
        (let* ((_w (core/sansio-wipe-ctx-slots! (to-core-ctx orig-ctx)))
-              (sh (tls/tlscryptoctx-slot-handle orig-ctx))
-              (confirmed (or (fx<= sh 0) (not (secret-slot-live-p sh)))))
+              (confirmed (ctx-slots-wiped-p orig-ctx)))
          (tls/TlsFatal (tls/make-tlswipedproof cid confirmed) (tls/tls-span-scrub out-sp) code)))
       ((core/SansStepDone ctx-rdy cfin peer)
        (let* ((w (len cfin))
               (sp1 (if (fx> w 0) (tls/tls-span-write out-sp cfin w) (tls/tls-span-scrub out-sp))))
          (tls/TlsProgress
            (tls/make-tlsprogressres
-             (from-core-ctx ctx-rdy) (tls/TLS-FEED-HANDSHAKE-DONE) consumed w sp1
+             (from-core-ctx ctx-rdy) (tls/TLS-FEED-HANDSHAKE-DONE) consumed (tls/tlsbytespan-used sp1) sp1
              (res/Some (from-core-peer peer)) (tls/TlsAppNone)))))
       ((core/SansStepOk ctx1 out-bytes ev)
        (let* ((w (len out-bytes))
@@ -130,7 +207,7 @@
                      (_ ok-status))))
          (tls/TlsProgress
            (tls/make-tlsprogressres
-             (from-core-ctx ctx1) st1 consumed w sp1 (res/None) (from-core-ev ev)))))))
+             (from-core-ctx ctx1) st1 consumed (tls/tlsbytespan-used sp1) sp1 (res/None) (from-core-ev ev)))))))
 
   ;; Construct an opt-in Ed25519 mTLS client credential (leaf DER + 32-byte seed) for TlsSansIoPortV2.
   (def acr-tls-sansio-make-client-cred ((cert-der str) (ed25519-seed32 str)) -> core/SansIoClientCred
@@ -142,16 +219,17 @@
     (let* ((init-fn
             (lambda ((cfg tls/TlsSansIoConfig) (seed32 str)
                      (out-sp tls/TlsByteSpan) (out-cap i64)) -> (res/Result tls/TlsInitRes str)
-              (let ((cap (eff-out-cap out-sp out-cap)))
-                (match (core/sansio-init-ch (to-core-cfg cfg) seed32 cap)
-                  ((res/Err e) (res/Err e))
-                  ((res/Ok pr)
-                   (let* ((c0 (car pr))
-                          (ch-rec (cdr pr))
-                          (w (len ch-rec)))
-                     (res/Ok (tls/make-tlsinitres
-                               (from-core-ctx c0)
-                               (tls/tls-span-write out-sp ch-rec w) w))))))))
+              (if (not (cfg-valid-p cfg))
+                (res/Err "ERR_ARG")
+                (let ((cap (eff-out-cap out-sp out-cap)))
+                  (match (core/sansio-init-ch (to-core-cfg cfg) seed32 cap)
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok pr)
+                     (let* ((c0 (car pr))
+                            (ch-rec (cdr pr))
+                            (sp1 (tls/tls-span-write out-sp ch-rec (len ch-rec))))
+                       (res/Ok (tls/make-tlsinitres
+                                 (from-core-ctx c0) sp1 (tls/tlsbytespan-used sp1))))))))))
            (hs-fn
             (lambda ((ctx tls/TlsCryptoCtx) (cfg tls/TlsSansIoConfig) (rec str)
                      (iv abi/NetTimeInterval) (out-sp tls/TlsByteSpan) (out-cap i64))
@@ -167,10 +245,12 @@
            (open-fn
             (lambda ((ctx tls/TlsCryptoCtx) (rec str)
                      (out-sp tls/TlsByteSpan) (out-cap i64)) -> tls/TlsPortOutcome
-              (let ((cap (eff-out-cap out-sp out-cap)))
-                (map-step-outcome
-                  (core/sansio-open-app (to-core-ctx ctx) rec cap)
-                  ctx (len rec) (tls/TLS-FEED-OK) out-sp))))
+              (if (not (epoch-can-advance-p ctx))
+                (fatal-wipe ctx out-sp "ERR_LIMIT")
+                (let ((cap (eff-out-cap out-sp out-cap)))
+                  (map-step-outcome
+                    (core/sansio-open-app (to-core-ctx ctx) rec cap)
+                    ctx (len rec) (tls/TLS-FEED-OK) out-sp)))))
            (seal-app-fn
             (lambda ((ctx tls/TlsCryptoCtx) (pt str)
                      (out-sp tls/TlsByteSpan) (out-cap i64)) -> tls/TlsPortOutcome
@@ -181,10 +261,12 @@
            (seal-ku-fn
             (lambda ((ctx tls/TlsCryptoCtx) (req bool)
                      (out-sp tls/TlsByteSpan) (out-cap i64)) -> tls/TlsPortOutcome
-              (let ((cap (eff-out-cap out-sp out-cap)))
-                (map-step-outcome
-                  (core/sansio-seal-key-update (to-core-ctx ctx) req cap)
-                  ctx 0 (tls/TLS-WRITE-OK) out-sp))))
+              (if (not (epoch-can-advance-p ctx))
+                (fatal-wipe ctx out-sp "ERR_LIMIT")
+                (let ((cap (eff-out-cap out-sp out-cap)))
+                  (map-step-outcome
+                    (core/sansio-seal-key-update (to-core-ctx ctx) req cap)
+                    ctx 0 (tls/TLS-WRITE-OK) out-sp)))))
            (seal-cn-fn
             (lambda ((ctx tls/TlsCryptoCtx) (out-sp tls/TlsByteSpan) (out-cap i64))
               -> tls/TlsPortOutcome
@@ -194,8 +276,9 @@
                   ctx 0 (tls/TLS-WRITE-OK) out-sp))))
            (scrub-fn
             (lambda ((ctx tls/TlsCryptoCtx)) -> (pair tls/TlsCryptoCtx tls/TlsWipedProof)
-              (let ((cw (from-core-ctx (core/sansio-scrub-ctx! (to-core-ctx ctx)))))
-                (cons cw (tls/make-tlswipedproof (tls/tlscryptoctx-ctx-id ctx) t))))))
+              (let* ((cw (from-core-ctx (core/sansio-scrub-ctx! (to-core-ctx ctx))))
+                     (confirmed (and (ctx-slots-wiped-p ctx) (ctx-slots-wiped-p cw))))
+                (cons cw (tls/make-tlswipedproof (tls/tlscryptoctx-ctx-id ctx) confirmed))))))
       (tls/make-tlssansioportv2
         init-fn hs-fn open-fn seal-app-fn seal-ku-fn seal-cn-fn scrub-fn
         "acr_tls_sansio_v1" hs-rec pin)))
@@ -226,4 +309,10 @@
   (def acr-tls-sansio-build-server-flight ((ch-rec str) (cipher i64) (alpn str)
                                            (cert-ders (list str)) (ed25519-seed32 str)
                                            (srv-seed32 str)) -> (res/Result (pair str (pair str str)) str)
-    (core/sansio-build-server-flight ch-rec cipher alpn cert-ders ed25519-seed32 srv-seed32)))
+    (if (or (and (not (fx= cipher (core/SANSIO-CS-AES128-GCM)))
+                 (not (fx= cipher (core/SANSIO-CS-AES256-GCM)))
+                 (not (fx= cipher (core/SANSIO-CS-CHACHA20))))
+            (fx> (len alpn) 255)
+            (not (server-flight-size-ok-p cipher alpn cert-ders)))
+      (res/Err "ERR_ARG")
+      (core/sansio-build-server-flight ch-rec cipher alpn cert-ders ed25519-seed32 srv-seed32))))
