@@ -14,7 +14,9 @@
   (export V18-WEBAUTHN-MAX-CHALLENGE V18-WEBAUTHN-MAX-CRED-ID WebAuthnGetReqV18 make-webauthngetreqv18 WebAuthnCreateReqV18 make-webauthncreatereqv18 WebAuthnCeremonyCtxV18 make-webauthnceremonyctxv18 v18-webauthn-rp-is-ip? v18-webauthn-rp-id-ok? v18-webauthn-chrome-label v18-webauthn-create v18-webauthn-create-passkey-ctx v18-webauthn-get-ctx)
 
   (import result :as res)
+  (import crypto :as cr)
   (import os.vault_abi :as vabi)
+  (import os.vault_ui_abi :as ui)
   (import os.vault_store :as vs)
   (import os.vault_hw_uv :as vhw)
   (import os.vault_browser_v18 :as bv18)
@@ -239,6 +241,49 @@
            lbl usr rp orig ch uh (webauthncreatereqv18-delegable req) cdj? uvr?
            uv-ev rcpt live-boot live-lock-ep now-mono-ms post-live-lock-ep post-now-mono-ms rng)))))
 
+  ;; The one answer for every credential the page cannot use.
+  (def- no-credential () -> (res/Result bv18/VaultV18PasskeyOut str)
+    (res/Err "ERR_PERM: WebAuthn get() found no usable credential"))
+
+  ;; True when the vault directory lists entry `eid` as a passkey of canonical origin `org`. Decrypts nothing, and always
+  ;; reads every row, so the time does not depend on where the entry is.
+  (def- listed-passkey? ((rows (list ui/VaultEntrySummary)) (eid i64) (org str) (found bool)) -> bool
+    (if (null rows) found
+      (let ((e (car rows)))
+        (listed-passkey? (cdr rows) eid org
+          (or (and (fx= (ui/vaultentrysummary-entry-id e) eid) (fx= (ui/vaultentrysummary-cred-kind e) (ui/VLT-KIND-SITE-PASSKEY))
+                   (equal (ui/vaultentrysummary-target e) org))
+              found)))))
+
+  ;; Run vault call `ask` so that every credential miss gives the same answer and has the same effect on the UV evidence, while
+  ;; all other errors pass through. A locked vault or a store that is not ready comes first, whatever the credential is.
+  ;; The directory settles a missing entry, another kind of secret and another site's passkey. The page's own entry with a
+  ;; wrong RP or credential ID needs its record: UV=0 opens it here, but UV=1 must admit the evidence before any decryption,
+  ;; so there the vault reports it. A UV=1 miss spends the evidence, as the vault does for a wrong credential ID.
+  ;; `burn` spends it and returns nil if it is not admissible; then `ask` reports that denial, whatever the entry is.
+  ;; Misses do not all take the same time: opening the page's own passkey is slower. That is accepted, because it only tells
+  ;; a site about its own credentials, which it already knows.
+  (def- ask-vault ((be vs/VaultSlotBackend) (sess vs/VaultUnlockedSession) (req WebAuthnGetReqV18) (burn (fn () bool))
+                   (ask (fn () (res/Result bv18/VaultV18PasskeyOut str)))) -> (res/Result bv18/VaultV18PasskeyOut str)
+    (let* ((eid (webauthngetreqv18-entry-id req)) (uvr? (webauthngetreqv18-uv-required req))
+           (org (match (vabi/vlt-origin-parse (webauthngetreqv18-origin req) nil)
+                  ((res/Err _) "") ((res/Ok o) (vabi/vlt-origin-display o)))))
+      (match (vs/vlt-store-list-entries sess)
+        ((res/Err e) (res/Err e))
+        ((res/Ok rows)
+         (cond
+           ((not (fx= (vs/vaultslotbackend-status be) (vs/STORE-READY))) (res/Err "ERR_STATE: vault backend not STORE-READY"))
+           ((not (listed-passkey? rows eid org nil)) (if (or (not uvr?) (burn)) (no-credential) (ask)))
+           (uvr? (match (ask)
+                   ((res/Err e) (if (equal e "ERR_PERM: Passkey RP/cred-id mismatch") (no-credential) (res/Err e)))
+                   ((res/Ok out) (res/Ok out))))
+           (t (match (vs/vlt-store-open-entry sess eid)
+                ((res/Err e) (res/Err e))
+                ((res/Ok re)
+                 (if (and (equal (vabi/vaultplainentry-rp-id (cdr re)) (bytes-ascii-downcase (webauthngetreqv18-rp-id req)))
+                          (cr/ct-eq (vabi/vaultplainentry-webauthn-cred-id (cdr re)) (webauthngetreqv18-cred-id req)))
+                   (ask) (no-credential))))))))))
+
   ;; Full context-bound WebAuthn `navigator.credentials.get()` adapter computing EVERY Contract #82 guard
   ;; from real ceremony context, lock-epoch equality (both Path A & B), and bounded deadline.
   (def v18-webauthn-get-ctx ((be vs/VaultSlotBackend) (sess vs/VaultUnlockedSession)
@@ -310,6 +355,13 @@
         ((fx= gate 0)
          (res/Err "ERR_PERM: WebAuthn V18 contract #82 rejected ceremony"))
         (t
-         (bv18/vlt-v18-webauthn-get be sess cst cid (webauthngetreqv18-entry-id req)
-           caller-dom caller-untrusted is-agent rp orig ch cr cdj? uvr?
-           uv-ev rcpt live-boot live-lock-ep now-mono-ms post-live-lock-ep post-now-mono-ms rng))))))
+         (ask-vault be sess req
+           ;; Same admission rule as the vault's UV=1 path: only the pre-commit clock and lock epoch count.
+           (lambda () -> bool
+             (if (or (null uv-ev) (null rcpt)) nil
+               (res/ok-p (vhw/vlt-hw-consume-rp-uv (bv18/vaultv18ceremonystate-uv-registry cst) caller-dom caller-untrusted is-agent
+                           rp cdj? uv-ev rcpt live-boot live-lock-ep now-mono-ms live-lock-ep now-mono-ms))))
+           (lambda () -> (res/Result bv18/VaultV18PasskeyOut str)
+             (bv18/vlt-v18-webauthn-get be sess cst cid (webauthngetreqv18-entry-id req)
+               caller-dom caller-untrusted is-agent rp orig ch cr cdj? uvr?
+               uv-ev rcpt live-boot live-lock-ep now-mono-ms post-live-lock-ep post-now-mono-ms rng))))))))
