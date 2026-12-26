@@ -571,9 +571,15 @@
 ;; True when every string in `xs` is present in HAMT set `m`.
 (def- xa-fs-all-in-set-p (xs m) (cond ((null xs) t) ((not (has m (car xs))) nil) (t (xa-fs-all-in-set-p (cdr xs) m))))
 
-;; Validate `--tsan-atomics` and `--allow-wasm-atomics` CLI flag combinations fail-closed.
-(def xa-fs-at-validate-cli (opts has-obj has-elf has-bin is-wasm)
+;; Validate `--tsan-atomics` and `--allow-wasm-atomics` CLI flag combinations fail-closed, plus the flags the Windows
+;; COFF target (`coff-p`) rejects and `--export-dll`, which only it accepts.
+(def xa-fs-at-validate-cli (opts has-obj has-elf has-bin is-wasm coff-p)
   (cond
+    ((and coff-p (get opts "tsan-atomics")) (error "freestanding: --tsan-atomics is not supported on Windows COFF targets"))
+    ((and coff-p (or (get opts "allow-tls") (has opts "tls-model"))) (error "freestanding: --allow-tls is not supported on Windows COFF targets"))
+    ((and coff-p (get opts "allow-syscall")) (error "freestanding: --allow-syscall is not supported on Windows COFF targets"))
+    ((and coff-p (has opts "embed-blobs-rev")) (error "freestanding: --embed-blob is not supported on Windows COFF targets"))
+    ((and (not coff-p) (has opts "export-dll")) (error "freestanding: --export-dll requires a Windows COFF target"))
     ((and (get opts "tsan-atomics") (or is-wasm has-elf has-bin (not has-obj)))
      (error "freestanding: --tsan-atomics requires --out-obj on a native ELF64 or Mach-O64 target"))
     ((and (get opts "allow-wasm-atomics") (not is-wasm))

@@ -97,13 +97,13 @@
 (def- xa-obj-coff-put-str-bytes ((ps str) (i i64) (n i64) (off i64) (m !map)) -> !map
   (if (fx>= i n) m (xa-obj-coff-put-str-bytes ps (fx+ i 1) n off (put m (fx+ off i) (char-code-at ps i)))))
 ;; Patch flat section payload string `s` with `(off . bytes-str)` patches in O(#patches) string slices.
-(def- xa-obj-coff-patch-flat (s pats)
+(def xa-obj-coff-patch-flat (s pats)
   (if (null pats)
     s
     (let ((res (xa-obj-coff-patch-str-loop s 0 (xa-obj-coff-sort-pats pats) nil 0 nil)))
       (if (stringp res) res (xa-obj-coff-patch-map-str s (xa-obj-coff-apply-pats-to-pmap pats (map)))))))
 ;; Encode one 18-byte COFF symbol table entry directly as a flat binary string and update string-table chunks.
-(def- xa-obj-coff-sym-str (name val sec-num sym-type sclass naux str-chs str-off)
+(def xa-obj-coff-sym-str (name val sec-num sym-type sclass naux str-chs str-off)
   (let* ((_nchk (if (xa-obj-sym-name-valid-p name)
                   t
                   (error "xa-obj-coff-emit: symbol name must be non-empty and contain no NUL bytes")))
@@ -119,17 +119,17 @@
                                     (bytes-byte (fxand sclass 255)) (bytes-byte (fxand naux 255))))))
     (list entry nstr-chs nstr-off)))
 ;; Encode one 18-byte COFF Auxiliary Section Definition record (IMAGE_AUX_SYMBOL_SECTION) as a flat string.
-(def- xa-obj-coff-aux-sec-str (sec-len nrelocs sec-num)
+(def xa-obj-coff-aux-sec-str (sec-len nrelocs sec-num)
   (let ((nr16 (if (fx>= nrelocs 65535) 65535 nrelocs)))
     (bytes-concat (list (bytes-u32 (fxand sec-len 4294967295)) (bytes-u32 nr16)
                         (bytes-u32 0) (xa-obj-coff-u16-str (fxand sec-num 65535)) (xa-obj-elf-zeros-str 4)))))
 ;; Encode a 20-byte COFF File Header (IMAGE_FILE_MACHINE_AMD64 = 0x8664, TimeDateStamp = 0) as a flat string.
-(def- xa-obj-coff-fhdr-str (nsec sym-off nsyms)
+(def xa-obj-coff-fhdr-str (nsec sym-off nsyms)
   (bytes-concat (list (bytes-u32 (fxor 34404 (fxshl (fxand nsec 65535) 16))) (bytes-u32 0)
                       (bytes-u32 (fxand sym-off 4294967295)) (bytes-u32 (fxand nsyms 4294967295))
                       (bytes-u32 0))))
 ;; Encode a 40-byte COFF Section Header as a flat string, setting IMAGE_SCN_LNK_NRELOC_OVFL when nrelocs >= 65535.
-(def- xa-obj-coff-shdr-str (name raw-sz raw-ptr rel-ptr nrelocs chars)
+(def xa-obj-coff-shdr-str (name raw-sz raw-ptr rel-ptr nrelocs chars)
   (let* ((ovfl-p (fx>= nrelocs 65535))
          (nr16 (if ovfl-p 65535 nrelocs))
          (ch (if ovfl-p (+ chars 16777216) chars)))
@@ -208,7 +208,7 @@
     (t nil)))
 ;; Validate Win64 unwind entries and build flat `.xdata` string, `.pdata` string, and `.pdata` relocations in ONE pass.
 ;; Section symbol indices: .text = 0, .xdata = 8.
-(def- xa-obj-coff-build-unwind-loop (entries prev-end text-sz xchs xoff pchs poff prel-rev)
+(def xa-obj-coff-build-unwind-loop (entries prev-end text-sz xchs xoff pchs poff prel-rev)
   (if (null entries)
     (list (bytes-concat (reverse xchs)) xoff (bytes-concat (reverse pchs)) poff (reverse prel-rev))
     (let* ((ent (car entries))
@@ -418,7 +418,7 @@
              (cons (bytes-u32 (fxand (nth 0 r) 4294967295)) blk)))
          (fx+ nblk 1) done)))))
 ;; Encode a full COFF section relocation table (with optional NRELOC_OVFL sentinel) as a flat binary string.
-(def- xa-obj-coff-reloc-tbl-str (rels nrels)
+(def xa-obj-coff-reloc-tbl-str (rels nrels)
   (if (fx= nrels 0)
     ""
     (let ((init (if (fx>= nrels 65535)
@@ -426,7 +426,7 @@
                   nil)))
       (xa-obj-coff-relocs-str-loop rels init (if (fx>= nrels 65535) 1 0) nil))))
 ;; Return total byte size of a COFF relocation table (including optional NRELOC_OVFL sentinel).
-(def- xa-obj-coff-reloc-tbl-sz (nrels)
+(def xa-obj-coff-reloc-tbl-sz (nrels)
   (if (fx= nrels 0) 0 (fx* (if (fx>= nrels 65535) (fx+ nrels 1) nrels) 10)))
 ;; True when the bytes of `s` from `i` to `n` can all appear inside quotes in a `.drectve` linker directive: ASCII
 ;; letters, digits and `_.$?@-`, which covers every C identifier a `--lib` global can carry. A space, quote,
@@ -2162,19 +2162,19 @@
 ;;; Typed Alien-S Cross-Module `extern-leaf` Helpers (ELF64 & Mach-O64)
 ;; Scan module forms for `(extern-leaf ...)` declarations, enforcing `--allow-fp-simd` policy on signatures.
 ;; Returns list of `(list raw-nm link-sym params-meta abi-words ret-ty ngpr nfregs)`.
-(def xa-fs-scan-ext-leaves (forms allow-fp acc)
+(def xa-fs-scan-ext-leaves (forms allow-fp w64 acc)
   (if (null forms)
     (reverse acc)
     (let ((f (car forms)))
       (if (and (pairp f) (xa-air-proper-list-p f) (eq (car f) 'extern-leaf))
-        (let* ((ex (xa-air-rt-s-parse-extern-leaf f))
+        (let* ((ex (xa-air-rt-s-parse-extern-leaf f w64))
                (raw-nm (nth 0 ex)) (lsym (nth 1 ex)) (ngpr (nth 4 ex)) (nfregs (nth 5 ex))
                (raw-ps (nth 6 ex)) (rty (nth 7 ex))
                (_fp (xa-fs-check-leaf-fp raw-nm raw-ps rty nil nil allow-fp))
                (pm (xa-fs-parse-params-meta raw-ps nil 0)))
-          (xa-fs-scan-ext-leaves (cdr forms) allow-fp
+          (xa-fs-scan-ext-leaves (cdr forms) allow-fp w64
             (cons (list raw-nm lsym (car pm) (cdr pm) rty ngpr nfregs) acc)))
-        (xa-fs-scan-ext-leaves (cdr forms) allow-fp acc)))))
+        (xa-fs-scan-ext-leaves (cdr forms) allow-fp w64 acc)))))
 ;; Collect both raw and emitted symbol names of all defined leaves into `m` for collision checks.
 (def- xa-fs-def-sym-set (leaves m)
   (if (null leaves)
@@ -2227,9 +2227,9 @@
       (xa-fs-sig-params-str (cdr ps) (if (null acc) (cons tok acc) (cons tok (cons "," acc)))))))
 ;; Compute the deterministic link-time ABI companion symbol `xa_leafsig_<sym>_<sha256_16>` for a public or external leaf.
 (def xa-fs-leaf-sig-sym (sym params ret-ty)
-  (let* ((s (cat "(" (cat (xa-fs-sig-params-str params nil) (cat ")->" (str ret-ty)))))
-         (h (sub (xa-xif-sha256-hex s) 0 16)))
-    (cat "xa_leafsig_" (cat sym (cat "_" h)))))
+  (cat "xa_leafsig_" (cat sym (cat "_" (sub (xa-xif-sha256-hex (xa-fs-leaf-sig-str params ret-ty)) 0 16)))))
+;; Canonical signature text `(kind,...)->ret` whose digest names the companion symbol.
+(def xa-fs-leaf-sig-str (params ret-ty) (cat "(" (cat (xa-fs-sig-params-str params nil) (cat ")->" (str ret-ty)))))
 ;; Extract optional tail metadata slot `(text-sec-name text-align explicit-sizes-map [gc-implicit])` from `bundle`,
 ;; defaulting to `(".text" 64 nil nil)`.
 ;; Build global definitions for public `def` leaves, plus optional zero-size hidden `xa_leafsig_<emit>_<h16>` ABI

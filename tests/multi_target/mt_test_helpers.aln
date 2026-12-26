@@ -266,11 +266,44 @@
        (let* ((r (sh/exec-cmd (list gcc (cat "-print-file-name=lib" (car names) ".a")) "")) (p (s/trim (at r 1))))
          (if (and (fx= (at r 0) 0) (s/contains p "/") (sh/file-p p)) (mingw-import-libs gcc (cdr names) (cons p acc)) nil)))))
 
-  ;; Run exe under Wine ($WINEPREFIX, else a prefix below scratch) for at most 120 s; (rc out err) without carriage returns.
-  (def wine-run ((wine str) (scratch str) (exe str)) -> (list any) !exec
-    (let* ((pfx (env-or "WINEPREFIX" (join-path scratch "wineprefix")))
-           (r (sh/exec-cmd (list "timeout" "120" "env" (cat "WINEPREFIX=" pfx) "WINEDEBUG=-all" wine exe) "")))
-      (list (at r 0) (s/replace-all (at r 1) "\r" "") (at r 2))))
+  ;; Run argv for at most secs seconds in Wine prefix pfx; (rc out err) without carriage returns. The output goes to new
+  ;; files in scratch, because a process that Wine leaves in the background would hold a pipe open.
+  (def- wine-exec ((scratch str) (pfx str) (secs str) (argv (list str))) -> (list any) (!fs-ro !exec)
+    (let ((o (sh/mktemp-file scratch "wine-out")) (e (sh/mktemp-file scratch "wine-err")))
+      (if (or (null o) (null e))
+        (list 127 "" (cat "cannot create an output file in " scratch))
+        (let ((r (sh/exec-cmd (append (list "/bin/sh" "-c" "o=$1; e=$2; shift 2; exec \"$@\" >\"$o\" 2>\"$e\" </dev/null" "sh" o e
+                                            "timeout" "-k" "10" secs "env" (cat "WINEPREFIX=" pfx) "WINEDEBUG=-all") argv) "")))
+          (list (at r 0) (s/replace-all (read-file o) "\r" "") (cat (at r 2) (read-file e)))))))
+
+  ;; The wineserver of wine: $WINESERVER (a path or a bare name on PATH), else the one beside it, else the one on PATH; "" without one.
+  (def- wine-server ((wine str)) -> str (!fs-ro !exec)
+    (let ((v (env-or "WINESERVER" "")))
+      (if (not (equal v "")) (if (s/contains v "/") (first-exe (list v)) (which-or-empty v))
+        (first-exe (list (cat (sh/dirname (or (sh/realpath wine) wine)) "/wineserver") (cat (sh/dirname wine) "/wineserver")
+                         (which-or-empty "wineserver"))))))
+
+  ;; Stop the server of Wine prefix pfx and wait until it is gone, or raise. `-k` returns 1 when none runs.
+  (def- wine-stop ((server str) (scratch str) (pfx str)) -> bool (!fs-ro !exec)
+    (let* ((k (wine-exec scratch pfx "60" (list server "-k"))) (w (wine-exec scratch pfx "60" (list server "-w"))))
+      (if (and (or (fx= (at k 0) 0) (fx= (at k 0) 1)) (fx= (at w 0) 0)) t
+        (error (cat "wineserver did not stop: -k rc=" (str (at k 0)) ", -w rc=" (str (at w 0)) "\n" (at k 2) (at w 2))))))
+
+  ;; Run exe under Wine for at most 120 s; (rc out err) without carriage returns. Always uses a private prefix
+  ;; below scratch, never the caller's $WINEPREFIX, and stops the server of that prefix, also after an error.
+  ;; Links in scratch are followed before "..", as the kernel does: dropping "link/.." from the text can leave scratch.
+  (def wine-run ((wine str) (scratch str) (exe str)) -> (list any) (!io !fs-ro !exec)
+    (let* ((dir (or (sh/realpath scratch) (if (s/starts-with scratch "/") scratch nil))) (pfx (cat (or dir "") "/wineprefix")) (server (wine-server wine)))
+      (cond
+        ((null dir) (list 127 "" (cat "no absolute path for " scratch)))
+        ((equal server "") (list 127 "" "no wineserver for the private Wine prefix; set WINESERVER"))
+        ((not (fx= (at (sh/exec-cmd (list "mkdir" "-p" "--" pfx) "") 0) 0)) (list 127 "" (cat "cannot create " pfx)))
+        (t (unwind-protect
+             (let ((r (wine-exec scratch pfx "120" (list wine exe))))
+               ;; Printed here too, in case stopping the server then fails as well.
+               (if (fx= (at r 0) 0) nil (print (cat "wine exited with rc=" (str (at r 0)) ": " exe)))
+               r)
+             (wine-stop server scratch pfx))))))
 
   ;; Host CPU architecture from `uname -m`, or "unknown".
   (def host-arch () -> str (!fs-ro !exec)

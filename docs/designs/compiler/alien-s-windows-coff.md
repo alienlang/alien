@@ -1,6 +1,6 @@
 # Freestanding Windows x64 Typed Alien-S (`.als`) to COFF Object Emission
 
-Status: draft v6, under design review (final revision).
+Status: Phase W1 is implemented. Phases W2 and W3 and the native Windows CI gate (Section 9.3) are not.
 
 ## 1. At a Glance
 
@@ -1211,10 +1211,13 @@ hash-map indexing:
     section payloads, relocation tables (validating `IMAGE_SCN_LNK_NRELOC_OVFL` sentinel slot 0 count and excluding
     slot 0 from real relocations), symbol table, and string table.
   - The file header, section table, raw data, relocation tables, symbol table, and string table must **not overlap**, and
-    together they must account for every byte of the file.
+    together they must account for every byte of the file. The names over 8 bytes, each with its NUL, must fill the
+    string table in symbol order.
 - **Exact storage extents:**
   - `.text` consists only of the module's functions, their padding, and `xa_fs_chkstk` when used. There is no shared trap
     stub and no `rt_prim_oob` definition.
+  - The verifier re-encodes every MIR instruction from its own table and compares bytes. It does not decode the object, so
+    there is no opcode list to keep complete. The verifier self-test checks that table against the compiler's encoder.
   - The size of `.text`, `.rdata`, `.data`, and `.bss` must equal the size computed from the verified layout, not merely
     contain the symbols. For `.bss` this is `SizeOfRawData`, because the section has no file bytes to check.
   - For every symbol, `offset + size` must lie inside its section. The full spans of two symbols may not overlap, and
@@ -1232,6 +1235,10 @@ hash-map indexing:
   - **Symbol bijection:** exact 1-to-1 match against the verified MIR + static-layout manifest for every defined local
     and global symbol's section, exact byte offset, storage class, and COMDAT/absolute companion attributes; reject
     unauthorized undefined externals and non-zero-`Value` tentative `IMAGE_SYM_UNDEFINED` common symbols.
+  - **One meaning per name:** every leaf, static, and table symbol in the MIR must match `[A-Za-z0-9_.-]+` and be unique. It
+    must not be the name of a section, an import, the trap target, or `xa_fs_chkstk`, and must not start with
+    `xa_leafsig_`. Relocation targets are compared by section number or by ordinary symbol, so a symbol named `.bss` can
+    never stand in for the `.bss` section.
   - **Relocation bijection:** exact 1-to-1 match against the verified layout manifest for EVERY relocation's
     `(section, exact_offset, type, exact_target_symbol, exact_inline_addend)` tuple (note
     [`src/obj/xa_obj_coff.aln`](../../../src/obj/xa_obj_coff.aln#L341-L406), lines 341-406, already supplies target,
@@ -1273,11 +1280,12 @@ Mirroring [`alien-s-phase3-zero-c.md`](alien-s-phase3-zero-c.md) (lines 157-162)
 - `--verify-ir` certifies MIR safety invariants (W1-W5) and exact structural, symbol, relocation, alignment, `.drectve`,
   and `.pdata`/`.xdata` instruction-end `CodeOffset` bijection of the staged COFF `.obj` against the verified MIR +
   layout manifest.
-- Arbitrary `.text` machine-code byte tampering that preserves layout, relocation tuples, and unwind offsets stays
-  **explicitly outside** the staged `.obj` structural guarantee unless independently re-encoded/bound to verified MIR.
-  `Stage-2 == Stage-3` proves compiler determinism and reproducibility (not per-object `.text` byte binding);
-  instruction encoding correctness is independently audited by `llvm-mc`/`as` encoder differential tests and
-  `alien-ir-verify --self-test`.
+- Every `.text` byte is bound to the verified MIR, because the object verifier encodes each instruction again and compares
+  bytes. This trusts that verifier's own encoding table, which `alien-ir-verify --self-test` compares with the compiler's
+  encoder.
+- The initial contents of `.rdata` and `.data` are **outside** the guarantee. The MIR dump lists the offset, size, and
+  alignment of each table and static, but not its bytes, so there is no manifest to compare them with. A changed byte there
+  can change a leaf's result, but not which memory it may access: the checks never assume a value for loaded data.
 - Foreign C/Win32/COM callees authorized via `--allow-extern-c` or `call-fn-ptr` are trusted to obey Win64 MS-ABI,
   non-retention of `:borrowed` stack pointers, and non-throwing execution inside `fp-env-enter!`/`fp-env-leave!`.
 - Foreign callees are trusted to write only inside the objects whose pointers they receive, their own home space, and

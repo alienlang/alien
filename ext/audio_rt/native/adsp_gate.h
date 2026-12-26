@@ -250,8 +250,8 @@ void adsp_slab_free(void *slab, uint32_t slab_bytes, int mlocked);
 
 #if defined(_WIN32) && defined(ADSP_WIN32_INLINE_LEAVES)
 /* Inline copies of the Typed Alien-S leaves this header's C file calls, plus the byte-access
- * helpers the hot-swap, CLAP and WASAPI copies share. --alien-s does not emit Win64 COFF yet, so
- * Windows has no leaf object to link; every other target links the object and includes the header
+ * helpers the hot-swap, CLAP and WASAPI copies share. Windows links no leaf object unless
+ * ADSP_USE_WIN64_COFF_OBJ is set; every other target links the object and includes the header
  * the compiler generates for it instead. Only a shim's own C file (and the tests that exercise
  * these copies) defines ADSP_WIN32_INLINE_LEAVES, so a plain include of this public header stays
  * clean C++17. These copies go away with that object. */

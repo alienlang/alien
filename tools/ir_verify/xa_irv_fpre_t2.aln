@@ -1013,7 +1013,8 @@
           (t (case op (41 (vec (xav-i2 ins) 1 1 disp)) (389 (vec (xav-i2 ins) 1 2 disp)) (248 (vec (xav-i2 ins) 1 4 disp))
                (43 (vec (xav-i2 ins) 4 4 disp)) ((188 190) (vec (xav-i2 ins) 1 8 disp)) (45 (vec (xav-i2 ins) 8 8 disp)) (else nil))))))
 
-;; Return entry-rsp-relative verified span `(cons lo hi)` for bounded x86-64 `l.alloca` SIB access `ins`, or `nil`.
+;; Return entry-rsp-relative verified span `(cons lo hi)` for bounded x86-64 `l.alloca` SIB access `ins`, or `nil`. An
+;; index that the Win64 pass proved a multiple of the access width stops at the last such multiple.
 (def- xav-amir-alloca-sib-span ((ins list) (mkind i64) (base i64) (st xai-amir-st) (rt-tbls any) (fn-name str))
   (let* ((rsp (at st 0)) (framed (xav-flag-pm (at st 2) 1)) (fpm (at st 10))
          (bbe (if (and (xav-rt-raw-s-p rt-tbls) framed (not (fx= base 4)) (not (fx= base 5))) (xav-fp-base-ea base rsp framed fpm) nil))
@@ -1023,11 +1024,12 @@
         (if (or (not (fixnump ir)) (fx< ir 0) (fx>= ir 16) (not (null (xav-fp-base-ea ir rsp framed fpm))) (xav-amir-ro-reg-p fpm ir)
                 (fx= (fxand um (xav-bitm ir)) 0))
           nil
-          (let* ((u (fxand (get ubnds ir) 2147483647)) (mx (fx- u 1))
+          (let* ((u (fxand (get ubnds ir) 2147483647)) (mx0 (fx- u 1))
+                 (mx (if (and (fx> mx0 0) (xav-rt-w64-fact-p rt-tbls fn-name ins 1)) (fx- mx0 (fxmod mx0 w)) mx0))
                  (min-i (if (and (fx>= u 2) (not (fx= (fxand (fxshr (get-or fpm 49 0) 32) (xav-bitm ir)) 0))) 1 0))
                  (lo (fx+ bbe (fx+ (fx* min-i sc) dp))) (hi (fx+ bbe (fx+ dp (fx+ (fx* mx sc) w))))
-                 (ahi (xav-amir-alloca-hi (at st 7) rt-tbls fn-name)))
-            (if (and (fx>= u 1) (fx<= mx 1048576) (fx>= lo rsp) (fx<= hi ahi)
+                 (ahi (xav-amir-obj-hi bbe (xav-rt-w64-fact-p rt-tbls fn-name ins 2) (at st 7) rt-tbls fn-name)))
+            (if (and (fx>= u 1) (fx<= mx 1048576) (fx>= lo rsp) (fx>= lo (xav-amir-obj-lo bbe rsp rt-tbls fn-name)) (fx<= hi ahi)
                      (or (and (not (fx= mkind 6)) (not (fx= (car ins) 190)))
                          (not (xav-us-hit-p (xav-fpm-us fpm) lo hi))))
               (cons lo hi) nil)))))))

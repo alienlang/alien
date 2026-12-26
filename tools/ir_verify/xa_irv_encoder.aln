@@ -1073,10 +1073,13 @@
           (bind (ok-a avx-msg) (xav-check-avx2-int-encoding comp td)
             (if (null ok-a)
               (values nil avx-msg nil)
-              (bind (ok-g gas-msg skip-msg) (xav-run-check-enc-vs-gas-quiet comp td)
-                (if ok-g
-                  (values t (cat msg " " fpx-msg " " avx-msg " " gas-msg) skip-msg)
-                  (values nil gas-msg skip-msg))))))))))
+              (bind (ok-w win-msg) (xav-check-win64-encoding comp td)
+                (if (null ok-w)
+                  (values nil win-msg nil)
+                  (bind (ok-g gas-msg skip-msg) (xav-run-check-enc-vs-gas-quiet comp td)
+                    (if ok-g
+                      (values t (cat msg " " fpx-msg " " avx-msg " " win-msg " " gas-msg) skip-msg)
+                      (values nil gas-msg skip-msg))))))))))))
 
 ;; Part B driver: verify opcode size predictions, direct ELF64 disassembly, and 1-to-1 ELF64 vs GNU-as parity.
 (def xav-run-check-encoder ((comp str) (td str)) (!io !fs !exec !try)

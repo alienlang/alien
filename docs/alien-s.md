@@ -111,8 +111,9 @@ Typed Alien-S intentionally keeps its type universe minimal so every value maps 
     `[x29 + 16 + 8*j]` under the `fs-stack` Tier-2 ABI; standalone runtime leaves have no 16-word cap).
   - Target & tool scope: Typed Alien-S (`--alien-s` and `*-none`) targets x86-64 ELF (`x86-64-none`,
     `x86-64-linux`), AArch64 ELF/Mach-O (`aarch64-none`, `aarch64-linux`, `aarch64-apple-none`,
-    `aarch64-apple-darwin`, `aarch64-apple-ios`, `aarch64-linux-android`), and freestanding LLVM WebAssembly
-    relocatable `.o` (`wasm32-none`), failing closed on Win64 and hosted `wasm32-unknown-unknown` /
+    `aarch64-apple-darwin`, `aarch64-apple-ios`, `aarch64-linux-android`), Windows x64 COFF
+    (`--alien-s --target x86-64-windows`, see [Windows x64 Objects](#windows-x64-objects)), and freestanding LLVM
+    WebAssembly relocatable `.o` (`wasm32-none`), failing closed on hosted `wasm32-unknown-unknown` /
     `wasm32-wasi`. Direct Lean 4 extraction (`alien-lean --alien-s`) supports `i64`, `(slice u8)`, and
     `(slice u8 mut)` up to 16 flattened ABI words and fails closed on raw `(ptr ...)` parameters.
   - Standalone runtime leaves expanded via `xa-air-rt-s-expand` retain Alien's internal runtime ABI.
@@ -271,7 +272,7 @@ Multi-leaf systems modules expanded via [`xa-air-rt-s-expand-mod`](../src/air/rt
     explicit external link symbol `"link_sym"` (preserving exact ASCII case, e.g., when the defining module
     was compiled with `--sym-prefix`).
   - Uses the exact same type/ABI/mutability/alias rules as local `def` leaves (`<= 16` flattened GPR parameter
-    words, `<= 8` FP parameter registers, `i64`/`u64`/`f32`/`f64`, `(slice u8|f32|f64 [mut])`,
+    words, `<= 8` FP parameter registers (Windows x64: `<= 16` positions in all), `i64`/`u64`/`f32`/`f64`, `(slice u8|f32|f64 [mut])`,
     `(ptr u8|u16|u32|u64|i64|f32|f64 [mut])`, and `--allow-fp-simd` gating).
   - Emits standard relocatable external symbol references (`R_X86_64_PLT32` on ELF64 x86-64, `R_AARCH64_CALL26`
     on ELF64 AArch64, and `ARM64_RELOC_BRANCH26` with `_`-prefixed `N_UNDF|N_EXT` symbols on Apple Mach-O64)
@@ -306,7 +307,7 @@ Multi-leaf systems modules expanded via [`xa-air-rt-s-expand-mod`](../src/air/rt
     `xstr_`, `xglb_`, `xpc_`, `l_xa_`, `main`) plus post-`--sym-prefix` `xa_leafsig_` collisions and
     local-leaf/`.rodata`/`--trap-mode` collisions, rejects combining module-level static storage
     (`static-buf`/`static-data`/`static-i64`/`static-u32`/`static-u16`/`static-u8`) with `extern-leaf` or `--emit-leaf-sigs`, and fails
-    closed on `--out-elf`, `--out-bin`, `wasm32-none`, hosted `wasm32`, Win64, and direct `--lean --alien-s`
+    closed on `--out-elf`, `--out-bin`, `wasm32-none`, hosted `wasm32`, and direct `--lean --alien-s`
     extraction.
   - **Tier-B opt-in trust boundary (`--verify-ir` + `--allow-extern-leaf`):** Under `--verify-ir`,
     `build/alien` NEVER auto-approves `(extern-leaf ...)` declarations from the source file. The integrator
@@ -333,7 +334,7 @@ Multi-leaf systems modules expanded via [`xa-air-rt-s-expand-mod`](../src/air/rt
   verifies separate compilation, linking (`ld`/`clang`/`ar`/`ld.lld`/`ld64.lld`), native x86-64 and
   `qemu-aarch64` execution, ELF64/Mach-O64 relocations and link-time ABI signature enforcement,
   `--hidden`/`--sym-prefix`/`--emit-header`/`--verify-ir`/`--allow-extern-leaf`, fail-closed
-  `wasm32-none`/Win64 `--alien-s` rejection (plus hosted Win64 COFF `extern-c` regression), and exhaustive
+  `wasm32-none` rejection, Win64 importer companions (plus hosted Win64 COFF `extern-c` regression), and exhaustive
   fail-closed compile-time and IR-verifier negatives.
 
 ```lisp
@@ -877,7 +878,7 @@ Both freestanding bare-metal compilation and direct mechanized Lean 4 extraction
   - **Opt-in unboxed FP & portable `v128` SIMD (`--allow-fp-simd`):**
     - Off by default and always rejected in `(attrs isr)` leaves at both compile time and independent `alien-ir-verify --strict-unpriv` (even when `--allow-fp-simd` is passed).
     - Enables unboxed `f32`/`f64` scalar parameters, return types (`-> f32`, `-> f64`, up to 8 FP parameters
-      uniformly across SysV AMD64 `XMM0..XMM7`, AAPCS64 `V0..V7`, and `wasm32-none`), `let`/`let*` locals,
+      (16 positions of any kind on [Windows x64](#windows-x64-objects)) uniformly across SysV AMD64 `XMM0..XMM7`, AAPCS64 `V0..V7`, and `wasm32-none`), `let`/`let*` locals,
       float literals (`0.0`, `1.5`, `-3.25`, `(f32 1.5)`, `(f64 1.5)`), arithmetic/math
       (`f32+`/`-`/`*`/`/`/`-neg`/`-abs`/`-min`/`-max`/`-sqrt` and `f64*`), NaN-safe ordered comparisons
       returning `i64` `0`/`1` (`f32-eq`/`-ne`/`-lt`/`-le`/`-gt`/`-ge` and `f64*`), conversions and bitcasts
@@ -1032,7 +1033,7 @@ Both freestanding bare-metal compilation and direct mechanized Lean 4 extraction
     save slice intact until leave (`alien-ir-verify` may reject a leave whose slice you wrote yourself, with `missing
     dominating validated MXCSR` or `MSR FPCR missing`); use a separate slice per nested scope. The buffer rules above apply. Calls are allowed between enter and leave,
     and the optimizer does not move FP operations across them. These forms do not need `--allow-priv-isa`, do not
-    work on Wasm32, fail closed under `--ct-check`, and are not modeled by `alien-lean --alien-s`.
+    work on Wasm32 or in Windows objects, fail closed under `--ct-check`, and are not modeled by `alien-lean --alien-s`.
 - **Related ordinary-Alien freestanding & FFI flags (outside `--alien-s`):**
   - Ordinary Alien `--target wasm32 --lib --wasm-embedded --wasm-reloc` (canonical `wasm32-unknown-unknown`)
     emits a standard LLVM Wasm32 relocatable `.o` (`linking` v2 + `reloc.CODE`) for `wasm-ld` (complementing
@@ -1072,6 +1073,55 @@ build/alien --lean --alien-s --standalone-leaves --import-prelude \
   --source src/xa_air_rt_w1_num.aln:xa-air-rt-w1n-scan-dec-exp-routine \
   --module ExtractedRuntimeLeaves --out /tmp/ExtractedRuntimeLeaves.lean
 ```
+
+### Windows x64 Objects
+
+`--alien-s --target x86-64-windows --out-obj leaf.obj` compiles leaves straight to the Microsoft x64 calling convention.
+The object needs no runtime and no C compiler, and links with `link.exe` or `lld-link`.
+
+```sh
+build/alien --alien-s --target x86-64-windows -O2 --verify-ir --allow-fp-simd \
+  --file leaf.als --out-obj leaf.obj --emit-header leaf.h
+```
+
+- **Calling convention:** each argument takes one position, in `rcx`, `rdx`, `r8`, `r9` or `xmm0` to `xmm3`, then on the
+  stack. A slice takes two positions, and a leaf has at most 16, all of
+  which may be `f32` or `f64` (other targets allow 8 of those). `rbx`, `rbp`, `rdi`, `rsi`, `r12` to `r15` and `xmm6` to
+  `xmm15` keep their values.
+- **Unwinding:** every function that changes the stack has `.pdata` and `.xdata` records, so debuggers and structured
+  exception handlers can walk through it from any instruction. Frames of a page or more touch each page in order.
+- **Traps:** a failed bounds check runs `ud2` inside its own function. With `--trap-mode extern` or `sym:NAME` it calls
+  that symbol first.
+- **DLL exports:** `--export-dll encode,table:data` adds linker directives for public leaves and, with `:data`, for exported
+  statics. Nothing is exported by default.
+- **Imports:** the linker rejects an `extern-leaf` whose owner has another signature or was built without
+  `--emit-leaf-sigs`. Under `--verify-ir`, list each import as `NAME:win64:SLOTS:RET:DIGEST`: one letter per argument
+  position (`i` integer or pointer, `s` `f32`, `d` `f64`, or a single `-` for no arguments), one return letter (`i`, `s` or
+  `d`), and the 16-digit digest that ends the import's `xa_leafsig_` name.
+- **Verification:** `alien-ir-verify` checks the register, stack, probe and unwind rules on the final instructions. It then
+  encodes every instruction again from its own table and requires the object's code to match byte for byte, along with its
+  sections, symbols, relocations, sizes, exports and imports. The initial values of tables and static data are not
+  compared, because the dump does not list them.
+- **Undefined bits:** a register counts as defined only as far as it was written. For example, an `f32` argument defines the
+  low 32 bits of its register or stack slot. Copying or spilling 8 bytes of it keeps that much defined, while comparing
+  them, returning them as an `i64` or storing them through a pointer is rejected. A branch may only read status flags that
+  the last instruction to change them defines.
+- **Names:** a leaf or static may not have the name of a section, an import, the trap target or another symbol.
+- **Buffers:** the dump lists each `local-buf` as `(offset slot-size declared-size)` in `(objs ...)`. Every access must fit
+  the declared size. Only the zeros of its initialization may reach the padding after it.
+- **Static addresses:** a public leaf must not return with a static address in any volatile register, including one that a
+  callee left alone. Stack budgets count native Windows frames.
+- **Not supported yet:**
+  - thread-local statics, `linux-syscall`, `--tsan-atomics`, privileged instructions, `(attrs isr)` leaves, `fp-env-enter!` and
+    `fp-env-leave!`, and custom sections;
+  - public leaves that return `(values ...)`: write through a pointer parameter instead;
+  - under `--verify-ir`, a `local-buf` or read-only table passed as the seventh or a later integer or pointer word (a slice
+    is two words), as on Linux. A leaf that runs out of registers and keeps such an address on the stack can also be
+    rejected, sometimes where the Linux build of the same leaf is not. So can an empty slice at the very end of a `local-buf`.
+
+The [test suite](../tests/multi_target/freestanding/alien_s_win64_coff_test.aln) builds the audio leaves at every
+optimization level and checks that damaged code and objects are rejected. It also runs real traps under Wine when a MinGW
+clang is installed. The [design](designs/compiler/alien-s-windows-coff.md) has the full rules and the later phases.
 
 ### Current Capabilities and Limits
 

@@ -1466,6 +1466,25 @@
   (if (and (fx< o4 0) (fx< (fx- o4 8) m)) (fx- o4 8) m)) -16)) (ss (xav-rt-tbl rt-tbls 27 nil))
   (ie (if (and (vecp ss) (has (at ss 2) fn-name)) (get (at ss 2) fn-name) nil)))
   (if (and (pairp ie) (fx< (fx- (car ie) 8) s0)) (fx- (car ie) 8) s0)))
+;; `xav-amir-alloca-hi`, lowered to the end of the declared stack object at offset `lo` (of its 16-byte slot when `pad` is
+;; true) when the dump declares objects (Win64 `(objs ...)`, passed as `(w64-objs . {function -> (spans . forms)})` with
+;; spans `(lo slot-end . declared-end)`); an address in no object gets no room.
+(def xav-amir-obj-hi ((lo i64) (pad bool) (soffs any) (rt-tbls any) (fn-name str)) -> i64
+  (let ((hi (xav-amir-alloca-hi soffs rt-tbls fn-name)) (om (xav-rt-w64-objs rt-tbls)))
+    (if (null om) hi (let* ((o (xav-w64-obj-of lo (car (get-or om fn-name '(nil))))) (e (cond ((null o) lo) (pad (car (cdr o))) (t (cdr (cdr o)))))) (if (fx< e hi) e hi)))))
+;; Start of the declared stack object at offset `lo`, or `rsp` when the dump declares none.
+(def xav-amir-obj-lo ((lo i64) (rsp i64) (rt-tbls any) (fn-name str)) -> i64
+  (let ((om (xav-rt-w64-objs rt-tbls))) (if (null om) rsp (let ((o (xav-w64-obj-of lo (car (get-or om fn-name '(nil)))))) (if (null o) lo (car o))))))
+;; Span of `os` whose slot holds `lo`, or nil.
+(def- xav-w64-obj-of ((lo i64) (os list)) -> any
+  (cond ((null os) nil) ((and (fx>= lo (car (car os))) (fx< lo (car (cdr (car os))))) (car os)) (t (xav-w64-obj-of lo (cdr os)))))
+;; True when the Win64 pass proved fact `bit` of every `ins` in `fn-name`: 1 an index that is a multiple of the access width,
+;; 2 a store of zero.
+(def xav-rt-w64-fact-p (rt-tbls (fn-name str) (ins list) (bit i64)) -> bool
+  (let ((om (xav-rt-w64-objs rt-tbls))) (if (null om) nil (let ((e (get-or om fn-name nil))) (if (null e) nil (not (fx= (fxand (get-or (cdr e) (format-sexp ins) 0) bit) 0)))))))
+;; Win64 object spans in `rt-tbls` (slot 34 of the vector form), or nil.
+(def xav-rt-w64-objs (rt-tbls) -> any
+  (cond ((vecp rt-tbls) (if (fx> (vec-len rt-tbls) 34) (at rt-tbls 34) nil)) ((not (pairp rt-tbls)) nil) ((and (pairp (car rt-tbls)) (eq (car (car rt-tbls)) 'w64-objs)) (cdr (car rt-tbls))) (t (xav-rt-w64-objs (cdr rt-tbls)))))
 ;; Lowest entry-SP-relative protected frame offset above `l.alloca` on AArch64 (below FP/LR, `[x29-8, x29)` A-CSP header, `cs-saves`, and ISR saves).
 (def xav-a64-alloca-hi ((st vec) (ctx vec) (fn-name str)) -> i64 (let* ((fp (at st 3))
   (c0 (map-fold (lambda ((m i64) _k (v i64)) -> i64 (if (fx< v m) v m)) (if (at st 1) (fx- fp 8) fp) (at st 5)))
@@ -1590,13 +1609,13 @@
          (let* ((rsp (at st 0)) (disp (at zm 1)) (n8 (at zm 2)) (sbase (at zm 3)) (soff (at zm 4))
                 (boff (if (eq (at zm 0) 'rbp) (fx- disp 8) (fx+ rsp disp)))
                 (sea (if (fx= sbase 5) (fx- soff 8) (fx+ rsp soff)))
-                (ahi (xav-amir-alloca-hi (at st 7) rt-tbls fn-name)))
+                (ahi (xav-amir-obj-hi boff t (at st 7) rt-tbls fn-name)))
            (if (and (fx>= boff rsp) (fx<= (fx+ boff n8) ahi)
                     (or (fx= sbase 0) (fx<= (fx+ sea 8) boff) (fx>= sea (fx+ boff n8))))
              (cons boff (fx+ boff n8)) nil))))
       (t
        (let* ((boff (xav-fp-base-ea (car zm) (at st 0) (xav-flag-pm (at st 2) 1) (at st 10)))
-              (ahi (xav-amir-alloca-hi (at st 7) rt-tbls fn-name)))
+              (ahi (if (fixnump boff) (xav-amir-obj-hi boff t (at st 7) rt-tbls fn-name) 0)))
          (if (and (fixnump boff) (fx>= boff (at st 0)) (fx<= (fx+ boff (cdr zm)) ahi))
            (cons boff (fx+ boff (cdr zm))) nil))))))
 ;; True when AArch64 block `v[s..i]` sets GPR `r` to 0 via `(movz r 0 0)`.
@@ -2307,7 +2326,7 @@
 ;; Check x86-64 `l.alloca` write/read/init safety for SysV arg `r` (`[lo, hi]`) passed to `tgt`.
 (def- xav-amir-s-alloca-pw-err ((r i64) (lo i64) (hi i64) (st xai-amir-st) (tgt str) (ss vec) (rt-tbls any) (fn-name str) (idx i64)) -> str
   (let* ((k (xav-amir-sysv-pidx r)) (rsp (at st 0)) (framed (xav-flag-pm (at st 2) 1)) (fpm (at st 10))
-         (ahi (xav-amir-alloca-hi (at st 7) rt-tbls fn-name)) (cap (fx- ahi hi)) (us (xav-fpm-us fpm))
+         (ahi (xav-amir-obj-hi lo nil (at st 7) rt-tbls fn-name)) (cap (fx- ahi hi)) (us (xav-fpm-us fpm))
          (pwm (if (fx> (vec-len ss) 3) (at ss 3) nil)) (prm (if (fx> (vec-len ss) 4) (at ss 4) nil))
          (pv (if (and (mapp pwm) (has pwm tgt)) (get pwm tgt) nil)) (rv (if (and (mapp prm) (has prm tgt)) (get prm tgt) nil))
          (wreq (if (and (vecp pv) (fx>= k 0) (fx< k (vec-len pv))) (at pv k) -1)) (rreq (if (and (vecp rv) (fx>= k 0) (fx< k (vec-len rv))) (at rv k) -1))
@@ -2355,7 +2374,7 @@
       (t (let* ((fpm (at st 10)) (pb (xav-amir-sysv-pbit r)) (rsp (at st 0))
                 (ps (get-or (at ss 0) tgt 127)) (pe (get-or (at ss 1) tgt 127))
                 (sp (xav-amir-al-span r rsp (xav-flag-pm (at st 2) 1) fpm (get-or fpm 48 nil)))
-                (ahi (xav-amir-alloca-hi (at st 7) rt-tbls fn-name)))
+                (ahi (if (pairp sp) (xav-amir-obj-hi (car sp) nil (at st 7) rt-tbls fn-name) 0)))
            (cond
              ((and (not (fx= (fxand 61448 (xav-bit r)) 0))
                    (or (xav-amir-ro-reg-p fpm r) (and (pairp sp) (fx>= (car sp) rsp) (fx<= (cdr sp) ahi))))

@@ -104,7 +104,7 @@
     (let ((d (car defs))) (xa-fs-s3-ro-syms (cdr defs) shndx (cons (vec (nth 0 d) shndx (nth 2 d) (nth 3 d) 'obj nil nil nil) acc)))))
 
 ;; Map every static label to its planned `(sec-position offset record)`.
-(def- xa-fs-s3-lbl-map (secs idx m)
+(def xa-fs-s3-lbl-map (secs idx m)
   (if (null secs) m (xa-fs-s3-lbl-map (cdr secs) (fx+ idx 1) (xa-fs-s3-lbl-map-ms (at (car secs) 4) idx m))))
 ;; Map the labels of one section's members to `(sec-position offset record)`.
 (def- xa-fs-s3-lbl-map-ms (ms idx m)
@@ -201,7 +201,7 @@
       (xa-fs-s3-sec-payload (cdr ms) (fx+ off (at r 4)) ro-bytes (cons init (cons (xa-fs-s3-z (fx- off pos)) acc))))))
 
 ;; Convert the section plan into ELF section items.
-(def- xa-fs-s3-elf-sec-items (secs ro-bytes acc)
+(def xa-fs-s3-elf-sec-items (secs ro-bytes acc)
   (if (null secs) (reverse acc)
     (let* ((s (car secs)) (ty (xa-fs-s3-elf-ty (at s 1))) (nob (fx= (car ty) 8))
            (pay (if nob (at s 3)

@@ -40,7 +40,7 @@
     (t (xa-fs-split-byte-loop s (fx+ i 1) start n sep allow-empty acc))))
 
 ;; Split string `s` on byte `sep`, returning a list of segments or `nil` on invalid empty segment.
-(def- xa-fs-split-byte (s sep allow-empty)
+(def xa-fs-split-byte (s sep allow-empty)
   (if (fx= (len s) 0) (if allow-empty nil nil) (xa-fs-split-byte-loop s 0 0 (len s) sep allow-empty nil)))
 
 ;; Join list of strings `xs` with separator `sep` using tail-recursive accumulation.
@@ -169,7 +169,7 @@
         ((equal a "--hidden") (xa-fs-parse-cli rest (put opts "hidden" t)))
         ((equal a "--minos") (xa-fs-parse-cli (cdr rest) (xa-fs-put-once opts "minos" rest a)))
         ((equal a "--sdk-version") (xa-fs-parse-cli (cdr rest) (xa-fs-put-once opts "sdk-version" rest a)))
-        ((or (equal a "--android-api") (equal a "--tls-model")) (xa-fs-parse-cli (cdr rest) (xa-fs-put-once opts (sub a 2 (len a)) rest a)))
+        ((or (equal a "--android-api") (equal a "--tls-model") (equal a "--export-dll")) (xa-fs-parse-cli (cdr rest) (xa-fs-put-once opts (sub a 2 (len a)) rest a)))
         (t (error (cat "freestanding: unsupported option or argument: " a)))))))
 
 ;; Validate `--section <name>` against ELF section naming and reserved-section rules.
@@ -1382,9 +1382,9 @@
          (lm (xa-fs-x64-find-latches a entry (map))))
     (if (fx= (map-len lm) 0) a (xa-fs-x64-invert-prehead a entry lm nil))))
 
-;; Peephole, preserve call-traps under `ext-trap-p`, strip disallowed internal alignments, insert >4KiB probes,
-;; wrap `(attrs hw-isr)`/`(attrs hw-isr-err)` leaves with exact 15-GPR `cld`[+`clac`]/`swapgs/lfence`/`iretq` wrapper, and relax.
-(def- xa-fs-x64-prep-leaves (irs leaves cmod o2-p opt-size ext-trap-p leaf-align smap-p next-lbl acc)
+;; Peephole, preserve call-traps under `ext-trap-p`, strip disallowed internal alignments, insert >4KiB probes, wrap `(attrs hw-isr)`/`(attrs hw-isr-err)`
+;; leaves with exact 15-GPR `cld`[+`clac`]/`swapgs/lfence`/`iretq` wrapper, and relax. `w64` leaves get probes and relaxation from their frame pass instead.
+(def- xa-fs-x64-prep-leaves (irs leaves cmod o2-p opt-size ext-trap-p leaf-align smap-p next-lbl w64 acc)
   (if (null irs)
     (reverse acc)
     (let* ((ir0 (car irs))
@@ -1404,10 +1404,10 @@
                    (let ((om (xa-fs-x64-find-oob-lbls ir2b nil (map))))
                      (if (fx= (map-len om) 0) ir2b (xa-fs-x64-fold-inline-oob ir2b om nil nil)))))
            (ir2t (xa-fs-s3-prune-dead-tramps (if (not ext-trap-p) (xa-fs-s3-inline-trap-jumps ir2f nil) ir2f)))
-           (ir2c (xa-fs-x64-insert-clash-probe ir2t))
+           (ir2c (if w64 ir2t (xa-fs-x64-insert-clash-probe ir2t)))
            (ir2 (if hw-p (xa-be-x64-wrap-hw-isr ir2c (nth 0 lf) ak smap-p) ir2c))
-           (rel (xa-relax-code-chunk ir2 0 0 nil)))
-      (xa-fs-x64-prep-leaves (cdr irs) (cdr leaves) cmod o2-p opt-size ext-trap-p leaf-align smap-p nl1 (cons (cons (nth 0 rel) (nth 2 rel)) acc)))))
+           (rel (if w64 (list 0 nil ir2) (xa-relax-code-chunk ir2 0 0 nil))))
+      (xa-fs-x64-prep-leaves (cdr irs) (cdr leaves) cmod o2-p opt-size ext-trap-p leaf-align smap-p nl1 w64 (cons (cons (nth 0 rel) (nth 2 rel)) acc)))))
 
 ;; Strip all backend alignment directives (`align8`/`align16`/`align32`) from an AArch64 leaf IR list.
 (def- xa-fs-a64-strip-align (xs acc)
@@ -1894,7 +1894,7 @@
         "  (relocations\n" (xa-fs-symmap-relocs-sexp r4s nil) "  ))\n")))))
 
 ;; Relabel x86-64 leaf entry `(0 nm)`, tail-call `(7 nm)`, intra-module call `(9 nm)`, and `isr-addr` `(15 r nm)` to `xfn:<nm>`.
-(def- xa-fs-mir-x64-relabel (ir leaf-set acc)
+(def xa-fs-mir-x64-relabel (ir leaf-set acc)
   (if (null ir)
     (reverse acc)
     (let* ((ins (car ir)) (op (car ins))
@@ -2003,10 +2003,10 @@
 
 ;; Validate all parsed freestanding / `--alien-s` options and return normalized configuration vector.
 (def- xa-fs-validate-opts (opts) (!fs-ro !try)
-  (let* ((td (xa-tgt-lookup (get opts "target")))
+  (let* ((td (xa-w64-td (xa-tgt-lookup (get opts "target"))))
          (fs-none-p (and (pairp td) (xa-tgt-freestanding-p td)))
          (hosted-s-p (and (pairp td) (not fs-none-p) (not (null (get opts "alien-s")))
-                          (not (xa-tgt-wasm-p td)) (not (xa-tgt-coff-p td))))
+                          (not (xa-tgt-wasm-p td))))
          (_tchk (if (or fs-none-p hosted-s-p) t
                   (error (cat "freestanding: unsupported target for Typed Alien-S: " (str (get opts "target"))))))
          (isa (xa-tgt-isa td))
@@ -2039,7 +2039,7 @@
          (_schk (cond
                   ((and (not has-obj) (has opts "section")) (error "freestanding: --section requires --out-obj"))
                   ((and (not has-obj) (get opts "hidden")) (error "freestanding: --hidden requires --out-obj"))
-                  ((and (or apple-p is-wasm) (has opts "section")) (error "freestanding: --section is only supported on ELF64 targets"))
+                  ((and (or apple-p is-wasm (xa-tgt-coff-p td)) (has opts "section")) (error "freestanding: --section is only supported on ELF64 targets"))
                   ((and is-wasm (has opts "leaf-align")) (error "freestanding: --leaf-align is not supported on wasm32-none"))
                   ((and is-wasm (get opts "allow-priv-isa")) (error "freestanding: --allow-priv-isa is not supported on wasm32-none"))
                   ((and is-wasm (has opts "emit-mir")) (error "freestanding: --emit-mir is not supported on wasm32-none"))
@@ -2062,7 +2062,7 @@
                    (error "freestanding: --header-size-t is not supported on wasm32-none (requires 64-bit size_t)"))
                   ((and (get opts "smap") (not (and is-x64 fs-none-p (get opts "allow-priv-isa"))))
                    (error "freestanding: --smap requires --target x86-64-none --allow-priv-isa"))
-                  (t (xa-fs-at-validate-cli opts has-obj has-elf has-bin is-wasm))))
+                  (t (xa-fs-at-validate-cli opts has-obj has-elf has-bin is-wasm (xa-tgt-coff-p td)))))
          (max-stk (xa-fs-p3-validate-max-stack (get opts "max-stack-bytes")))
          (minos-v (xa-fs-validate-apple-ver (get opts "minos") "--minos"))
          (sdk-v (xa-fs-validate-apple-ver (get opts "sdk-version") "--sdk-version"))
@@ -2103,7 +2103,7 @@
          max-stk (has opts "max-stack-bytes")
          (get opts "rodata-addr") eb-specs (get opts "rodata-phys-addr") (not (null (get opts "smap")))
          (not (null (get opts "tsan-atomics"))) (not (null (get opts "allow-wasm-atomics")))
-         (not (null (get opts "emit-leaf-sigs"))))))
+         (not (null (get opts "emit-leaf-sigs"))) (xa-fs-coff-parse-exports (get opts "export-dll")))))
 
 ;; Compile AArch64 AIR-L functions sequentially without IPRA so every `call-leaf` preserves strict AAPCS64 call-clobbers.
 (def- xa-fs-a64-compile-fns (funcs lmap cmod target acc)
@@ -2116,8 +2116,8 @@
           (xa-fs-a64-compile-fns (cdr funcs) lmap (nth 1 pl) target (cons (nth 0 pl) acc)))))))
 
 ;; Compile AIR-L module `lmod` through the x86-64 or AArch64 backend, audit final MIR, layout, and encode.
-(def- xa-fs-compile-backend (lmod leaves priv-m cfg ro-pack ext-leaves ext-set)
-  (let* ((isa (vec-ref cfg 1)) (is-x64 (vec-ref cfg 2)) (leaf-align (vec-ref cfg 12))
+(def- xa-fs-compile-backend (lmod0 leaves priv-m cfg ro-pack ext-leaves ext-set)
+  (let* ((w64 (and (xa-w64-td-p (vec-ref cfg 0)) (xa-w64-chk-leaves leaves))) (lmod (if w64 (xa-w64-tag-mod lmod0 ext-leaves) lmod0)) (isa (vec-ref cfg 1)) (is-x64 (vec-ref cfg 2)) (leaf-align (vec-ref cfg 12))
          (trap-mode (vec-ref cfg 13)) (trap-sym (vec-ref cfg 14))
          (o2-p (vec-ref cfg 15)) (allow-priv (vec-ref cfg 16)) (allow-fp (vec-ref cfg 17))
          (opt-size (vec-ref cfg 26)) (hw (vec-ref cfg 27))
@@ -2129,7 +2129,7 @@
          (lmap (xa-fs-add-ext-lmap ext-leaves (xa-fs-build-lmap leaves is-x64 (map))))
          (call-m (xa-fs-tsan-seed-set (xa-fs-add-ext-call-set ext-leaves (xa-fs-build-call-set leaves is-x64 (map))) tsan-p))
          (cmod0 (let ((cm (if o2-p (xa-cmod-set-o2 (xa-cmod-new) (if opt-size 'size t)) (xa-cmod-new))))
-                  (if (and is-x64 (not (cdr hw))) cm
+                  (if (and is-x64 (not (cdr hw)) (not w64)) cm
                     (let* ((mo (xa-mt-opts-mk (vec-ref cfg 0) (not (null (vec-ref cfg 4))) nil "" (or (vec-ref cfg 22) 0) (or (vec-ref cfg 23) 0)))
                            (mt (if is-x64 mo (xa-be-a64-mt-opts-with-lse mo (vec-ref cfg 25)))))
                       (xa-cmod-set-cflags cm (xa-cflags-with-mt (xa-cmod-cflags cm) mt))))))
@@ -2144,24 +2144,24 @@
          (smap-p (vec-ref cfg 41))
          (prepped0 (if is-x64
                      (xa-fs-x64-prep-leaves raw-irs leaves cmod1 o2-p opt-size ext-trap-p leaf-align smap-p
-                       (fx+ (xa-fs-x64-max-lbl-all raw-irs 1000) 1) nil)
+                       (fx+ (xa-fs-x64-max-lbl-all raw-irs 1000) 1) w64 nil)
                      (xa-fs-a64-prep-leaves raw-irs leaves nil)))
          (is-macho (xa-tgt-apple-p (vec-ref cfg 0)))
-         (prepped1 (if is-x64
-                     (xa-fs-p3-x64-elide-all prepped0 leaves nil)
-                     (xa-fs-p3-a64-elide-all prepped0 leaves (or ext-trap-p is-macho) leaf-align)))
-         (prepped (xa-fs-s3-scrub-rets prepped1 leaves call-m is-x64 ro-pack))
-         (audit-irs (xa-air-opt-par-strip-idx prepped nil))
-         (_ma (xa-fs-audit-mir-ro-smap audit-irs leaves isa call-m ro-set allow-priv allow-fp hw ext-trap-p
+         (prepped1 (cond (w64 (xa-w64-canon-all prepped0 (xa-air-mod-funcs lmod) ext-trap-p))
+                         (is-x64 (xa-fs-p3-x64-elide-all prepped0 leaves nil))
+                         (t (xa-fs-p3-a64-elide-all prepped0 leaves (or ext-trap-p is-macho) leaf-align))))
+         (prepped (if w64 (xa-w64-relax-all (xa-fs-s3-scrub-w64 prepped1 leaves ro-pack nil) nil) (xa-fs-s3-scrub-rets prepped1 leaves call-m is-x64 ro-pack)))
+         (audit-irs (if w64 (xa-w64-audit-all prepped ext-trap-p nil) (xa-air-opt-par-strip-idx prepped nil)))
+         (_ma (xa-fs-audit-mir-ro-smap audit-irs leaves isa call-m ro-set allow-priv allow-fp hw (or w64 ext-trap-p)
                 (or is-macho (xa-tgt-android-p (vec-ref cfg 0))) smap-p))
          (has-oob (xa-fs-any-oob-p prepped is-x64))
          (prepped-tls (xa-fs-s3-tls-expand prepped is-x64 ro-pack))
          ;; Every AArch64 object gets the unreachable signature branch. LLD 18 discards R_AARCH64_NONE, so that
          ;; relocation can't enforce an ELF signature, while a JUMP26/BRANCH26 must resolve on every linker.
-         (mi (if is-x64 (cons prepped-tls ext-set) (xa-fs-macho-inject-atom-sigs prepped-tls ext-set)))
+         (chk-p (and w64 (xa-w64-chk-used-p prepped))) (mi (if is-x64 (cons (if chk-p (append prepped-tls (list (xa-w64-chk-prep))) prepped-tls) ext-set) (xa-fs-macho-inject-atom-sigs prepped-tls ext-set)))
          (prepped-enc (car mi)) (ext-set-enc (cdr mi))
-         (lay-res (xa-fs-layout-leaves prepped-enc leaves isa leaf-align priv-m 0 0 nil nil))
-         (enc0 (xa-fs-encode-authoritative-ro-ext (nth 0 lay-res) (nth 2 lay-res) isa leaf-align has-oob trap-mode trap-sym (xa-fs-tsan-mark-ro-pack ro-pack tsan-p) need-flat ext-set-enc))
+         (lay-res (xa-fs-layout-leaves prepped-enc (if chk-p (append leaves (list (xa-w64-chk-leaf))) leaves) isa leaf-align priv-m 0 0 nil nil))
+         (enc0 (if w64 (xa-fs-coff-encode (nth 0 lay-res) (nth 2 lay-res) has-oob trap-sym ro-pack ext-set-enc) (xa-fs-encode-authoritative-ro-ext (nth 0 lay-res) (nth 2 lay-res) isa leaf-align has-oob trap-mode trap-sym (xa-fs-tsan-mark-ro-pack ro-pack tsan-p) need-flat ext-set-enc)))
          (enc (if tsan-p (append enc0 (list (xa-fs-tsan-collect-exts prepped is-x64 t))) enc0)))
     (list prepped has-oob (nth 1 lay-res) enc (nth 0 lay-res) (nth 2 lay-res) ext-set-enc)))
 
@@ -2181,7 +2181,10 @@
          (hidden-p (vec-ref cfg 24))
          (size-t-p (vec-ref cfg 28))
          (emit-sigs-p (or (vec-ref cfg 44) (pairp ext-leaves)))
-         (sobj (if (stringp out-obj) (xa-fs-s3-static-obj cfg enc has-oob lay ro-pack) nil))
+         (w64 (xa-w64-td-p td)) (w-ps (if w64 (xa-w64-with-chk prepped lay) nil))
+         (cobj (if w64 (xa-fs-coff-build-obj code-bytes trelocs lay leaves leaf-align ro-pack
+                         (xa-fs-collect-used-exts trelocs ext-set trap-sym (and has-oob (not (eq trap-mode 'inline)))) ext-set emit-sigs-p (xa-w64-unwinds w-ps lay nil) (vec-ref cfg 45)) nil))
+         (sobj (cond (w64 (car cobj)) ((stringp out-obj) (xa-fs-s3-static-obj cfg enc has-oob lay ro-pack)) (t nil)))
          (ro-opt (vec-ref cfg 38))
          (ro-phys-opt (vec-ref cfg 40))
          (smap-p (vec-ref cfg 41))
@@ -2214,13 +2217,13 @@
                     (xa-fs-s3-build-elf-manifest (xa-tgt-name td) leaf-align (vec-ref cfg 21) lay oob-off is-x64 ro-pack (cdr elf-pair))))
          (want-sym (and (stringp emit-sym) (fx> (len emit-sym) 0)))
          (outs nil)
-         (outs (if (stringp emit-hdr) (cons (cons emit-hdr (xa-fs-build-header emit-hdr structs leaves hidden-p size-t-p (vec-ref cfg 34) (not is-x64))) outs) outs))
+         (outs (if (stringp emit-hdr) (cons (cons emit-hdr (xa-fs-build-header emit-hdr structs leaves (if (and w64 hidden-p) 'w64 hidden-p) size-t-p (vec-ref cfg 34) (not is-x64))) outs) outs))
          (outs (if (stringp emit-mir)
-                 (cons (cons emit-mir (xa-fs-s3-mir (xa-fs-build-mir isa prepped leaves lfuncs ext-leaves (cdr (vec-ref cfg 27)) (or (vec-ref cfg 35) (vec-ref cfg 37)) smap-p elf-man) ro-pack)) outs)
+                 (cons (cons emit-mir (xa-fs-s3-mir (if w64 (xa-w64-mir w-ps leaves lfuncs ext-leaves (nth 1 ro-pack)) (xa-fs-build-mir isa prepped leaves lfuncs ext-leaves (cdr (vec-ref cfg 27)) (or (vec-ref cfg 35) (vec-ref cfg 37)) smap-p elf-man)) ro-pack)) outs)
                  outs))
          (outs (if want-sym
                  (let* ((mo (if (and (stringp sobj) (xa-tgt-apple-p td)) sobj macho-obj))
-                        (sym-pair (if (stringp mo) (xa-fs-macho-extract-symmap-info mo) (cons code-bytes r4s)))
+                        (sym-pair (if (stringp mo) (xa-fs-macho-extract-symmap-info mo) (cons code-bytes (if w64 (xa-fs-coff-symmap-rels (cdr cobj) nil) r4s))))
                         (flat-sha (if (stringp out-bin) (xa-xif-sha256-hex flat-bytes) nil)))
                    (cons (cons emit-sym (xa-fs-build-symmap emit-sym (xa-tgt-name td) isa sec-name leaf-align
                                           (car sym-pair) has-oob trap-mode trap-sym oob-off lay (cdr sym-pair) flat-sha)) outs))
@@ -2581,7 +2584,7 @@
          (meta (xa-fs-scan-src-meta forms sym-pfx allow-fp is-wasm (map) nil nil))
          (structs (car meta))
          (leaves (cdr meta))
-         (ext-leaves (xa-fs-scan-ext-leaves forms allow-fp nil))
+         (ext-leaves (xa-fs-scan-ext-leaves forms allow-fp (xa-w64-td-p td) nil))
          (_exwasm (if (and is-wasm (pairp ext-leaves))
                     (error "freestanding: extern-leaf is not supported on wasm32-none") t))
          (_exout (if (and (pairp ext-leaves)
@@ -2600,7 +2603,7 @@
          (ext-set (xa-fs-validate-ext-syms ext-leaves leaves (nth 3 ro-pack) trap-mode trap-sym))
          (allow-br (vec-ref cfg 35)) (max-stk (vec-ref cfg 36)) (check-stk (or allow-br (vec-ref cfg 37)))
          (exp-r (xa-air-rt-s-expand-mod-ro-st-p3 forms
-                  (cond (is-wasm (if opt-size 'w32-os 'w32)) (opt-size (if is-x64 'x64-os 'a64-os)) (t nil)) ro-res allow-br (cdr hw) sctx))
+                  (cond (is-wasm (if opt-size 'w32-os 'w32)) (opt-size (if is-x64 'x64-os 'a64-os)) (t nil)) ro-res allow-br (cdr hw) sctx (xa-w64-td-p td)))
          (routines (car exp-r)) (cg-info (cdr exp-r))
          (m0 (xa-fs-s3-mark-fpu-xfer-mod (xa-air-rt-lower-mod "freestanding" routines (if is-wasm td isa))))
          (_brv (if allow-br (xa-fs-p3-verify-airl-scc-depth m0 cg-info) t))

@@ -1918,7 +1918,7 @@
           dll exe ok)))
 
 ;; Run a linked host under Wine and check the exact lifecycle transcript.
-(def w4-dll-wine ((st (list i64)) (dir str) (wine str) (label str) (linked (list any))) -> (list i64) (!io !exec)
+(def w4-dll-wine ((st (list i64)) (dir str) (wine str) (label str) (linked (list any))) -> (list i64) (!io !fs-ro !exec)
   (let* ((r (if (nth 3 linked) (wine-run wine dir (nth 2 linked)) (list 1 "" "the host did not link")))
          (ok (and (fx= (nth 0 r) 0) (equal (nth 1 r) "(1 0 500500 42 15 5050 -7 1 3 0 0 0 0)\n")))
          (_ (if ok nil (print (cat "    rc=" (str (nth 0 r)) " " (nth 1 r) (nth 2 r))))))

@@ -2337,8 +2337,8 @@
          (xa-air-rt-s-kinds-abi-counts (cdr ks) (fx+ ngpr 2) nfregs))
         (t (xa-air-rt-s-kinds-abi-counts (cdr ks) (fx+ ngpr 1) nfregs))))))
 ;; Parse and validate `(extern-leaf name ["link_sym"] ((p ty) ...) -> ret-ty)` into
-;; `(list local-nm link-sym ret-ty kinds ngpr nfregs raw-params)`. Rejects `(attrs ...)` and bodies fail-closed.
-(def xa-air-rt-s-parse-extern-leaf (f)
+;; `(list local-nm link-sym ret-ty kinds ngpr nfregs raw-params)`. Rejects `(attrs ...)` and bodies fail-closed; `w64` selects the Win64 parameter limits.
+(def xa-air-rt-s-parse-extern-leaf (f w64)
   (let* ((n (xa-list-len f))
          (aliased (and (fx= n 6) (stringp (nth 2 f))))
          (_shape (if (or (fx= n 5) aliased) t
@@ -2353,7 +2353,7 @@
          (_hdr (if (and (xa-air-proper-list-p ps) (eq arr '->) (xa-air-rt-s-scalar-ty-p rty-raw)) t
                  (error "Alien-S: expected (extern-leaf name [\"sym\"] (params...) -> i64|u64|f32|f64)")))
          (_pn (xa-air-rt-s-ext-pnames-ok ps (map)))
-         (kinds (xa-air-rt-s-param-kinds-pub ps))
+         (kinds (xa-air-rt-s-param-kinds-pub ps w64))
          (ret-ty (if (eq rty-raw 'u64) 'i64 rty-raw))
          (cnts (xa-air-rt-s-kinds-abi-counts kinds 0 0)))
     (list raw-nm link-sym ret-ty kinds (car cnts) (cdr cnts) ps rty-raw)))

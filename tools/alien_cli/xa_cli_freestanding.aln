@@ -38,6 +38,7 @@
 (def xac-fs-str-flag-key ((a str)) -> any
   (cond
     ((equal a "--tls-model") "tls-model")
+    ((equal a "--export-dll") "export-dll")
     (t nil)))
 
 ;; Consume a repeatable non-empty string flag (--quoted-def, --source), rejecting control chars.
@@ -82,6 +83,7 @@
     (print "  --allow-crc32             Permit HW CRC32C (SSE4.2 / ARMv8.1 CRC32; implicit on Apple ARM64)")
     (print "  --allow-static-mut        Permit static-buf/static-data/static-i64/static-u32 module state (.bss/.data; always mutable)")
     (print "  --allow-tls               Permit :tls static-i64/static-u32 (ELF64 Local-Exec on hosted Linux/Android API>=29; needs --allow-static-mut)")
+    (print "  --export-dll <s[:data],..> Export public leaves (or exported statics with :data) from a Windows DLL via /EXPORT directives")
     (print "  --tls-model <local-exec>  TLS access model for :tls statics (only local-exec is supported; requires --allow-tls)")
     (print "  --allow-wasm-grow         Permit (wasm-memory-grow pages) on wasm32-none (memory.grow stays forbidden by default)")
     (print "  --allow-wasm-atomics      Emit native Wasm32 0xFE atomic opcodes + target feature +atomics on wasm32-none")
@@ -129,6 +131,7 @@
     ((equal k "lib") "--lib")
     ((equal k "hidden") "--hidden")
     ((equal k "tls-model") "--tls-model")
+    ((equal k "export-dll") "--export-dll")
     (t (xac-flag-for-key opts k))))
 
 ;; True when p names a Typed Alien-S source: an exact `.als` extension after a nonempty stem, so `.als` and `d/.als` are not.
@@ -167,7 +170,7 @@
       (equal k "section") (equal k "sym-prefix") (equal k "leaf-align")
       (equal k "hidden")
       (equal k "trap-mode") (equal k "allow-priv-isa") (equal k "allow-fp-simd") (equal k "allow-crc32") (equal k "allow-syscall")
-      (equal k "allow-static-mut") (equal k "allow-tls") (equal k "allow-wasm-grow") (equal k "allow-wasm-atomics") (equal k "tsan-atomics") (equal k "tls-model")
+      (equal k "allow-static-mut") (equal k "allow-tls") (equal k "allow-wasm-grow") (equal k "allow-wasm-atomics") (equal k "tsan-atomics") (equal k "tls-model") (equal k "export-dll")
       (equal k "allow-extern-leaf-rev") (equal k "emit-leaf-sigs")
       (equal k "minos") (equal k "sdk-version") (equal k "android-api")
       (equal k "verify-ir")))
@@ -190,7 +193,7 @@
                       "emit-symmap" "emit-mir" "base-addr" "phys-addr" "rodata-addr" "rodata-phys-addr" "entry"
                       "embed-blobs-rev" "smap" "section" "sym-prefix" "leaf-align" "trap-mode"
                       "allow-priv-isa" "allow-fp-simd" "allow-crc32" "allow-syscall"
-                      "allow-static-mut" "allow-tls" "allow-wasm-grow" "allow-wasm-atomics" "tsan-atomics" "tls-model"
+                      "allow-static-mut" "allow-tls" "allow-wasm-grow" "allow-wasm-atomics" "tsan-atomics" "tls-model" "export-dll"
                       "allow-extern-leaf-rev" "emit-leaf-sigs" "ir-verify-bin")))
         (ln-f (xac-first-active-key opts
                 (list "sources-rev" "standalone-leaves" "slice-roots" "roots" "emit-prelude" "import-prelude"
@@ -235,6 +238,11 @@
          (t nil)))
       (t (cat "invalid --trap-mode value: " tm " (expected inline, extern, or sym:<NAME>)")))))
 
+;; First active option Typed Alien-S rejects on Windows COFF: Linux system calls, ELF TLS, ThreadSanitizer hooks, custom code
+;; sections and embedded blobs have no Win64 form. Returns its flag spelling, or nil.
+(def- xac-fs-win64-flag ((opts xac-Opts)) -> any
+  (xac-first-active-key opts (list "allow-syscall" "allow-tls" "tls-model" "tsan-atomics" "section" "embed-blobs-rev" "smap" "allow-priv-isa")))
+
 ;; Validate a list of non-empty control-char-free string option keys, returning the first error or nil.
 (def- xac-fs-check-str-opts ((opts xac-Opts) (keys xac-StrList)) -> any
   (if (null keys)
@@ -262,15 +270,16 @@
          (serr (xac-fs-check-str-opts opts (list "base-addr" "phys-addr" "rodata-addr" "rodata-phys-addr" "entry" "section" "minos" "sdk-version" "android-api" "max-stack-bytes")))
          (al-raw (get opts "allow-extern-leaf-rev"))
          (al-err (if (null al-raw) nil
-                   (let ((r (xac-fs-parse-allow-ext-list (reverse al-raw) (map))))
+                   (let ((r (if (xac-windows-target-p opts) (xac-fs-w64-allow-list (reverse al-raw) (map)) (xac-fs-parse-allow-ext-list (reverse al-raw) (map)))))
                      (if (car r) nil (cdr r))))))
     (cond
       ((get opts "otel")
        "--otel is unsupported on freestanding or compact-tc targets")
       ((xac-wasm-target-p opts)
        (cat "--alien-s is not supported on target " tgt " (use --target wasm32-none for freestanding Wasm32 relocatable .o)"))
-      ((xac-windows-target-p opts)
-       (cat "--alien-s is not supported on target " tgt))
+      ((and (xac-windows-target-p opts) (not (null (xac-fs-win64-flag opts))))
+       (cat (xac-fs-win64-flag opts) " is not supported on " tgt " in Typed Alien-S mode"))
+      ((and (not (null (get opts "export-dll"))) (not (xac-windows-target-p opts))) "--export-dll requires --target x86-64-pc-windows-msvc")
       ((not (null badk))
        (cat "freestanding target " tgt " does not support " (xac-fs-flag-name opts badk)))
       ((and (get opts "allow-syscall") (not (get opts "target-set")))
@@ -558,7 +567,7 @@
               (cons "sym-prefix" "--sym-prefix") (cons "leaf-align" "--leaf-align")
               (cons "trap-mode" "--trap-mode") (cons "minos" "--minos")
               (cons "sdk-version" "--sdk-version") (cons "android-api" "--android-api")
-              (cons "tls-model" "--tls-model")
+              (cons "tls-model" "--tls-model") (cons "export-dll" "--export-dll")
               (cons "max-stack-bytes" "--max-stack-bytes")))
       (xac-fs-push-flags (if (xac-fs-wasm-p opts) (put opts "verify-ir" nil) opts)
         (list (cons "allow-priv-isa" "--allow-priv-isa")
@@ -827,6 +836,66 @@
             (t (xac-fs-check-ext-allow (cdr order) src-m allow-m
                  (cons (cat lsym ":" (str s-ng) ":" s-ret ":" (str s-nf)) acc)))))))))
 
+;;; Win64 import policy `<sym>:win64:<slots>:<ret>:<h16>`: one letter per positional slot (`i` for integers and pointers, `s`
+;;; for `f32`, `d` for `f64`, `ii` for a slice, `-` for none), the return letter, and the expected companion digest.
+
+;; True when every byte of `s[i..n)` is in `set`.
+(def- xac-fs-w64-all-in-p ((s str) (i i64) (n i64) (set str)) -> bool
+  (cond ((fx>= i n) t) ((fx< (xac-fs-find-byte set 0 (len set) (byte s i)) 0) nil) (t (xac-fs-w64-all-in-p s (fx+ i 1) n set))))
+;; Parse one policy token into `{sym -> token}`.
+(def- xac-fs-w64-allow-one ((tok str) (m (map str any))) -> (xac-Result any)
+  (let* ((n (len tok)) (c1 (xac-fs-find-byte tok 0 n 58)) (sym (if (fx< c1 0) tok (sub tok 0 c1)))
+         (p (if (fx< c1 0) "" (sub tok c1 n))) (k (fx- (len p) 19)))
+    (cond
+      ((not (xac-fs-ext-sym-ok-p sym)) (cons nil (cat "invalid or reserved --allow-extern-leaf symbol: " tok)))
+      ((not (and (xac-starts-with-p p ":win64:") (fx>= k 8) (fx<= k 23) (fx= (byte p k) 58) (fx= (byte p (fx+ k 2)) 58)
+                 (or (equal (sub p 7 k) "-") (xac-fs-w64-all-in-p p 7 k "isd"))
+                 (xac-fs-w64-all-in-p p (fx+ k 1) (fx+ k 2) "isd") (xac-fs-w64-all-in-p p (fx+ k 3) (len p) "0123456789abcdef")))
+       (cons nil (cat "invalid --allow-extern-leaf entry for a Win64 target (expected SYM:win64:SLOTS:RET:DIGEST16): " tok)))
+      ((and (has m sym) (not (equal (get m sym) tok))) (cons nil (cat "conflicting --allow-extern-leaf entry for: " sym)))
+      (t (cons t (put m sym tok))))))
+;; Parse repeated comma-separated policy values.
+(def- xac-fs-w64-allow-list ((items xac-StrList) (m (map str any))) -> (xac-Result any)
+  (if (null items) (cons t m)
+    (let ((r (xac-fs-w64-allow-csv (car items) 0 (len (car items)) m)))
+      (if (null (car r)) r (xac-fs-w64-allow-list (cdr items) (cdr r))))))
+;; Parse the comma-separated tokens of `s[i..n)`.
+(def- xac-fs-w64-allow-csv ((s str) (i i64) (n i64) (m (map str any))) -> (xac-Result any)
+  (let* ((c (xac-fs-find-byte s i n 44)) (r (xac-fs-w64-allow-one (sub s i (if (fx< c 0) n c)) m)))
+    (cond ((null (car r)) r) ((fx< c 0) r) (t (xac-fs-w64-allow-csv s (fx+ c 1) n (cdr r))))))
+;; Slot letters and canonical signature text `(slots . kinds)` of source parameters `ps`.
+(def- xac-fs-w64-params ((ps list) (sl str) (ks str)) -> (pair str str)
+  (if (not (pairp ps)) (cons (if (equal sl "") "-" sl) ks)
+    (let* ((p (car ps)) (ty (if (and (pairp p) (pairp (cdr p))) (nth 1 p) nil)) (c (if (pairp ty) (str (car ty)) (str ty)))
+           (k (if (pairp ty) (cat c ":" (str (nth 1 ty)) (if (fx> (len ty) 2) ":mut" ":ro")) c)))
+      (xac-fs-w64-params (cdr ps) (cat sl (cond ((equal c "f32") "s") ((equal c "f64") "d") ((equal c "slice") "ii") (t "i")))
+        (if (equal ks "") k (cat ks "," k))))))
+;; Exact policy token a source `(extern-leaf ...)` form needs, or nil when the form is malformed.
+(def- xac-fs-w64-src-tok ((f list)) -> any
+  (let* ((n (len f)) (al (and (fx= n 6) (stringp (nth 2 f)))) (d (if al 1 0)))
+    (if (not (and (or al (fx= n 5)) (symbolp (nth 1 f)) (eq (nth (fx+ d 3) f) '->))) nil
+      (let* ((nm (if al (nth 2 f) (symbol-to-string (nth 1 f)))) (rt (str (nth (fx+ d 4) f))) (p (xac-fs-w64-params (nth (fx+ d 2) f) "" "")))
+        (cons nm (cat nm ":win64:" (car p) ":" (cond ((equal rt "f32") "s") ((equal rt "f64") "d") (t "i")) ":"
+                      (sub (xac-macro-digest (cat "(" (cdr p) ")->" rt)) 0 16)))))))
+;; Require every `extern-leaf` of `forms` to match its policy token slot for slot, and return the caller's policy unchanged.
+(def- xac-fs-w64-authorize ((opts xac-Opts) (forms list)) -> (xac-Result any)
+  (let* ((raw (reverse (map-get-or opts "allow-extern-leaf-rev" nil))) (ar (xac-fs-w64-allow-list raw (map))))
+    (if (null (car ar)) ar
+      (let ((e (xac-fs-w64-auth-loop forms (cdr ar))))
+        (if (null e) (cons t (if (null raw) nil (xac-fs-join-csv raw nil))) (cons nil e))))))
+;; First unauthorized or mismatched declaration as an error, or nil.
+(def- xac-fs-w64-auth-loop ((forms list) (m (map str any))) -> any
+  (cond
+    ((not (pairp forms)) nil)
+    ((not (and (pairp (car forms)) (eq (car (car forms)) 'extern-leaf))) (xac-fs-w64-auth-loop (cdr forms) m))
+    (t (let ((k (xac-fs-w64-src-tok (car forms))))
+         (cond
+           ((null k) "malformed (extern-leaf ...) declaration in source")
+           ((not (has m (car k))) (cat "extern-leaf '" (car k) "' is not authorized by --allow-extern-leaf"))
+           ((not (equal (get m (car k)) (cdr k)))
+            (cat "--allow-extern-leaf mismatch for '" (car k) "': allowed " (get m (car k)) ", source declares " (cdr k)))
+           (t (xac-fs-w64-auth-loop (cdr forms) m)))))))
+
 ;; Authorize in-memory snapshot `src-bytes` against explicit caller `--allow-extern-leaf` (zero second filesystem read).
 (def- xac-fs-authorize-ext-leaves ((opts xac-Opts) (src-bytes str)) -> (xac-Result any)
   (let ((pr (try-parse-lisp src-bytes)))
@@ -842,16 +911,18 @@
                      (if (null (car qr))
                        qr
                        (xac-fs-expand-qdefs-src (cdr (cdr qr)) (car ix) (cdr ix) (map) (car (cdr qr)) nil))))))
-        (if (null (car fr))
-          fr
-          (let ((sr (xac-fs-collect-ext-specs (cdr fr) (map) nil)))
-            (if (null (car sr))
-              sr
-              (let* ((src-m (car (cdr sr))) (order (cdr (cdr sr)))
-                     (ar (xac-fs-parse-allow-ext-list (reverse (map-get-or opts "allow-extern-leaf-rev" nil)) (map))))
-                (if (null (car ar))
-                  ar
-                  (xac-fs-check-ext-allow order src-m (cdr ar) nil))))))))))
+        (cond
+          ((null (car fr)) fr)
+          ((xac-windows-target-p opts) (xac-fs-w64-authorize opts (cdr fr)))
+          (t
+           (let ((sr (xac-fs-collect-ext-specs (cdr fr) (map) nil)))
+             (if (null (car sr))
+               sr
+               (let* ((src-m (car (cdr sr))) (order (cdr (cdr sr)))
+                      (ar (xac-fs-parse-allow-ext-list (reverse (map-get-or opts "allow-extern-leaf-rev" nil)) (map))))
+                 (if (null (car ar))
+                   ar
+                   (xac-fs-check-ext-allow order src-m (cdr ar) nil)))))))))))
 
 ;; True when the freestanding target is `wasm32-none` (verified from the staged `.o`, not a MIR dump).
 (def- xac-fs-wasm-p ((opts xac-Opts)) -> bool
@@ -887,13 +958,18 @@
           "--allow-tls" (get opts "allow-tls"))
         "--tsan-atomics" (get opts "tsan-atomics")))))
 
+;; Add the Win64-only verifier policy: the caller's trap mode (`inline` when absent) and DLL export list.
+(def- xac-fs-ir-verify-w64 ((opts xac-Opts) (rev xac-StrList)) -> xac-StrList
+  (if (not (xac-windows-target-p opts)) rev
+    (xac-push-opt-kv (xac-push-opt-kv rev "--trap-mode" (map-get-or opts "trap-mode" "inline")) "--export-dll" (get opts "export-dll"))))
+
 ;; Run independent Tier-B alien-ir-verify over the staged MIR dump (or staged wasm32-none `.o`) using the caller-authorized
 ;; extern-leaf allowlist (never auto-granted from source) before publishing.
 (def- xac-fs-run-ir-verify ((opts xac-Opts) (irv-bin str) (mir-path str) (obj-path any) (ext-arg any) (t0 i64)) -> (xac-Result i64) (!io !fs !exec !try)
   (if (not (xac-regular-file-p mir-path))
     (cons nil (xac-err-opts opts "verify-ir" (if (xac-fs-wasm-p opts) "compiler produced no .o for --verify-ir"
                                                "compiler produced no MIR dump for --verify-ir") 1 t0))
-    (let* ((r0 (xac-fs-ir-verify-argv0 opts irv-bin mir-path obj-path))
+    (let* ((r0 (xac-fs-ir-verify-w64 opts (xac-fs-ir-verify-argv0 opts irv-bin mir-path obj-path)))
            (r1 (xac-push-opt-kv r0 "--minos" (get opts "minos")))
            (r2 (xac-push-opt-kv r1 "--sdk-version" (get opts "sdk-version")))
            (r3 (xac-push-opt-flag r2 "--allow-priv-isa" (get opts "allow-priv-isa")))

@@ -121,7 +121,7 @@
         (s3-fail (cat target " mutant without strict/allow rejects syscall") need3
           (list "build/alien-ir-verify" "--air-file" mut-noflag "--target" target)))
       (s3-fail "Wasm target MIR" "verify-wasm-fs" (s3-irv mir "wasm32-none" t))
-      (s3-fail "Win64 target MIR" "invalid --target" (s3-irv mir "x86-64-windows" t))
+      (s3-fail "Win64 target MIR" "--allow-syscall" (s3-irv mir "x86-64-windows" t))
       (s3-live-mutants mir target nil '(1 2 6 7 8 9 10 11))
       (s3-mutant mir target "cmp uses clobbered rsi" "(53)" "(53) (10 6 0)" "read of syscall-clobbered GPR")
       (s3-mutant mir target "test uses clobbered rsi and rdi" "(53)" "(53) (28 6 7)" "read of syscall-clobbered GPR")
@@ -184,7 +184,7 @@
   (if (null targets) t
     (let ((target (car targets)))
       (s3-fail (cat target " denies linux-syscall")
-        (cond ((equal target "x86-64-windows") "--alien-s is not supported")
+        (cond ((equal target "x86-64-windows") "--allow-syscall is not supported")
               ((or (equal target "x86-64-none") (equal target "aarch64-none")) "not permitted on this target")
               (t "--allow-syscall"))
         (append bare (list "--alien-s" "--allow-syscall" "--target" target)))

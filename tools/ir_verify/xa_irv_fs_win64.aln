@@ -1,0 +1,1228 @@
+;;; tools/ir_verify/xa_irv_fs_win64.aln -- Independent Win64 rules for freestanding Typed Alien-S MIR
+;;; (`"x64-win64-alien-s"` dumps, docs/designs/compiler/alien-s-windows-coff.md Section 7.1).
+;;;   1. policy: `--trap-mode`, `--export-dll`, and ordered `SYM:win64:SLOTS:RET:DIGEST` imports, never taken from the dump
+;;;   2. canonical shape: exact prologue with its own size table, exact epilogues, constant `rsp`, no `rbp`, local branches,
+;;;      one trap block form per mode, and the instruction-for-instruction `xa_fs_chkstk` body
+;;;   3. W1-W5 dataflow: saved non-volatile registers, call clobbers, home space, initialized positional arguments, bounded
+;;;      stack borrows, frame slots, and incoming slot offsets
+;;;   4. module checks, unique object symbols, and the native frame sizes that the shared stack-budget pass charges
+;;;   5. static addresses that a call leaves in volatile registers
+;;;   6. the ABI bridge: each function is rewritten into the SysV form the generic Tier-B and static-storage passes check.
+;;;      It adds moves and recomputes known addresses at their use, so an uninitialized or static-derived value stays
+;;;      visible to those passes.
+
+;;; ============================================================================
+;;; 1. Policy and signatures
+;;; ============================================================================
+
+;; True for a Windows x64 target triple.
+(def xaw-target-p ((tv any)) -> bool
+  (and (stringp tv) (or (equal tv "x86-64-pc-windows-msvc") (equal tv "x86_64-pc-windows-msvc") (equal tv "x86-64-windows") (equal tv "win64"))))
+;; True for a `"x64-win64-alien-s"` dump root.
+(def xaw-form-p ((form any)) -> bool (and (pairp form) (fx>= (xav-list-len form) 2) (equal (nth 1 form) "x64-win64-alien-s")))
+;; Split `s[i..n)` at byte `b`.
+(def- xaw-split ((s str) (i i64) (n i64) (b i64) (acc list)) -> list
+  (let ((k (xaw-find s i n b)))
+    (if (fx< k 0) (reverse (cons (sub s i n) acc)) (xaw-split s (fx+ k 1) n b (cons (sub s i k) acc)))))
+;; First index of byte `b` in `s[i..n)`, or -1.
+(def- xaw-find ((s str) (i i64) (n i64) (b i64)) -> i64
+  (cond ((fx>= i n) -1) ((fx= (byte s i) b) i) (t (xaw-find s (fx+ i 1) n b))))
+;; True when every byte of `s[i..n)` is in `set`.
+(def- xaw-all-p ((s str) (i i64) (n i64) (set str)) -> bool
+  (cond ((fx>= i n) t) ((fx< (xaw-find set 0 (len set) (byte s i)) 0) nil) (t (xaw-all-p s (fx+ i 1) n set))))
+;; True for a directive-safe symbol `[A-Za-z][A-Za-z0-9_]*`.
+(def xaw-sym-ok-p ((s str)) -> bool
+  (and (fx> (len s) 0) (xaw-all-p s 0 1 "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz")
+       (xaw-all-p s 1 (len s) "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_")))
+;; True for a Win64 import token (`SYM:win64:...`), as opposed to a SysV count token.
+(def xaw-import-tok-p ((tok str)) -> bool (let ((ps (xaw-split tok 0 (len tok) 58 nil))) (and (pairp (cdr ps)) (equal (nth 1 ps) "win64"))))
+;; Parse one import token into `(cons sym #(slots ret digest))`, or nil when it is malformed.
+(def xaw-parse-import ((tok str)) -> any
+  (let ((ps (xaw-split tok 0 (len tok) 58 nil)))
+    (if (not (fx= (xav-list-len ps) 5)) nil
+      (let* ((sl (nth 2 ps)) (rt (nth 3 ps)) (h (nth 4 ps)))
+        (if (and (xaw-sym-ok-p (nth 0 ps)) (equal (nth 1 ps) "win64") (fx> (len sl) 0) (fx<= (len sl) 16)
+                 (or (equal sl "-") (xaw-all-p sl 0 (len sl) "isd")) (fx= (len rt) 1) (xaw-all-p rt 0 1 "isd")
+                 (fx= (len h) 16) (xaw-all-p h 0 16 "0123456789abcdef"))
+          (cons (nth 0 ps) (vec (if (equal sl "-") "" sl) rt h))
+          nil)))))
+;; Name prefixes that the compiler reserves, so no external trap target may use them (`xaw-sym-ok-p` already excludes a
+;; leading `_`).
+(def- xaw-reserved-p ((s str)) -> bool
+  (xav-list-fold (lambda ((z bool) p) -> bool (or z (xav-str-starts-with-p s p))) nil '("rt_" "xa_" "xfn_" "m4b_" "acr_" "alien_")))
+;; Error in trap policy `tm` (nil means `inline`), or nil.
+(def xaw-trap-mode-err ((tm any)) -> any
+  (cond
+    ((or (null tm) (equal tm "inline") (equal tm "extern")) nil)
+    ((and (xav-str-starts-with-p tm "sym:") (xaw-sym-ok-p (sub tm 4 (len tm))) (not (xaw-reserved-p (sub tm 4 (len tm))))) nil)
+    ((equal tm "sym:rt_prim_oob") nil)
+    (t (cat "invalid --trap-mode value: " tm " (expected inline, extern, or sym:<NAME>)"))))
+;; Error in trap policy `tm` next to import map `em`, or nil: the trap target takes no arguments and never returns, so it
+;; may not be an ordinary import as well.
+(def xaw-policy-err ((tm any) (em any)) -> any
+  (let ((e (xaw-trap-mode-err tm)))
+    (cond ((not (null e)) e) ((and (mapp em) (stringp (xaw-trap-sym tm)) (has em (xaw-trap-sym tm))) (cat "--trap-mode symbol is also an --allow-extern-leaf entry: " (xaw-trap-sym tm))) (t nil))))
+;; Object symbol external traps call under policy `tm`, or nil for inline traps.
+(def xaw-trap-sym ((tm any)) -> any
+  (cond ((or (null tm) (equal tm "inline")) nil) ((equal tm "extern") "rt_prim_oob") (t (sub tm 4 (len tm)))))
+;; Parse `--export-dll` into `{sym -> data-p}`, or an error string.
+(def xaw-parse-exports ((s any)) -> any (if (null s) (map) (xaw-exports-loop (xaw-split s 0 (len s) 44 nil) (map))))
+;; Parse each export entry.
+(def- xaw-exports-loop ((es list) (m map)) -> any
+  (if (null es) m
+    (let* ((e (car es)) (n (len e)) (dp (and (fx> n 5) (equal (sub e (fx- n 5) n) ":data"))) (nm (if dp (sub e 0 (fx- n 5)) e)))
+      (if (or (not (xaw-sym-ok-p nm)) (has m nm)) (cat "invalid or duplicate --export-dll entry: " e) (xaw-exports-loop (cdr es) (put m nm dp))))))
+
+;; Positional slots of signature text `(kind,...)->ret`: `i`, `s`, `d`, `(ptr W)`, and `(slice W) n`; nil if malformed.
+(def- xaw-sig-slots ((sig str)) -> any
+  (let ((e (string-find sig ")->" 0)))
+    (cond
+      ((or (fx< e 1) (not (fx= (byte sig 0) 40))) (cons nil nil))
+      ((fx= e 1) (cons t nil))
+      (t (xaw-kinds-slots (xaw-split sig 1 e 44 nil) nil)))))
+;; Convert canonical kind names to slots; returns `(cons ok slots)`.
+(def- xaw-kinds-slots ((ks list) (acc list)) -> any
+  (if (null ks) (cons t (reverse acc))
+    (let* ((k (car ks)) (ps (xaw-split k 0 (len k) 58 nil)) (h (car ps)))
+      (cond
+        ((equal k "f32") (xaw-kinds-slots (cdr ks) (cons 's acc)))
+        ((equal k "f64") (xaw-kinds-slots (cdr ks) (cons 'd acc)))
+        ((and (equal h "slice") (fx= (xav-list-len ps) 3)) (xaw-kinds-slots (cdr ks) (cons 'n (cons (list 'slice (xaw-elem-w (nth 1 ps))) acc))))
+        ((and (equal h "ptr") (fx= (xav-list-len ps) 3)) (xaw-kinds-slots (cdr ks) (cons (list 'ptr (xaw-elem-w (nth 1 ps))) acc)))
+        ((not (null (member k '("i64" "u64" "usize" "isize" "c-ptr")))) (xaw-kinds-slots (cdr ks) (cons 'i acc)))
+        (t (cons nil nil))))))
+;; Byte width of element type `e` (1 when it is a struct, whose size the dump does not carry).
+(def- xaw-elem-w ((e str)) -> i64
+  (cond ((not (null (member e '("u16" "i16")))) 2) ((not (null (member e '("u32" "i32" "f32")))) 4)
+        ((not (null (member e '("u64" "i64" "f64" "usize" "isize" "c-ptr")))) 8) (t 1)))
+;; Return lanes of signature text `...->T` or `...->(values T0 T1)`: a list of `i` / `s` / `d`, or nil if malformed.
+(def- xaw-sig-rets ((sig str)) -> list
+  (let* ((e (string-find sig ")->" 0)) (r (if (fx< e 0) "" (sub sig (fx+ e 3) (len sig)))) (n (len r)))
+    (if (and (fx> n 9) (xav-str-starts-with-p r "(values ") (fx= (byte r (fx- n 1)) 41))
+      (let ((l (xaw-ret-lanes (xaw-words r 8 (fx- n 1) 8 0 nil) nil))) (if (fx= (xav-list-len l) 2) l nil))
+      (xaw-ret-lanes (list r) nil))))
+;; Words of `s[i..n)` separated by single spaces outside parentheses, or nil when the parentheses do not match.
+(def- xaw-words ((s str) (i i64) (n i64) (k i64) (dep i64) (acc list)) -> list
+  (if (fx>= k n) (if (fx= dep 0) (reverse (cons (sub s i n) acc)) nil)
+    (let ((c (byte s k)))
+      (cond ((fx= c 40) (xaw-words s i n (fx+ k 1) (fx+ dep 1) acc)) ((fx= c 41) (if (fx= dep 0) nil (xaw-words s i n (fx+ k 1) (fx- dep 1) acc)))
+            ((and (fx= c 32) (fx= dep 0)) (xaw-words s (fx+ k 1) n (fx+ k 1) 0 (cons (sub s i k) acc))) (t (xaw-words s i n (fx+ k 1) dep acc))))))
+;; Map return type names to lanes; an unknown name gives nil.
+(def- xaw-ret-lanes ((ts list) (acc list)) -> list
+  (if (null ts) (reverse acc)
+    (let* ((k (car ts)) (n (len k)))
+      (cond ((equal k "f32") (xaw-ret-lanes (cdr ts) (cons 's acc))) ((equal k "f64") (xaw-ret-lanes (cdr ts) (cons 'd acc)))
+            ((or (not (null (member k '("i64" "u64" "i32" "u32" "usize" "isize" "c-ptr")))) (and (fx> n 6) (xav-str-starts-with-p k "(ptr ") (fx= (byte k (fx- n 1)) 41))) (xaw-ret-lanes (cdr ts) (cons 'i acc)))
+            (t nil)))))
+;; Slots of an import policy entry.
+(def- xaw-letters ((s str) (i i64) (acc list)) -> list
+  (if (fx>= i (len s)) (reverse acc) (xaw-letters s (fx+ i 1) (cons (case (byte s i) (115 's) (100 'd) (else 'i)) acc))))
+
+;;; ============================================================================
+;;; 2. Canonical shape
+;;; ============================================================================
+;;; Function record: 0 name  1 instruction vector  2 pushed registers  3 frame-sub  4 `(xmm . offset)` saves
+;;;   5 first body index  6 helper-probe-p  7 slots  8 return lanes  9 `(offset . end)` objects  10 label -> index
+;;;   11 `(kind end-offset a b)` unwind operations  12 prologue bytes  13 epilogue start -> t  14 emitted symbol
+;;;   15 public-p  16 signature text
+
+;; Exact encoded sizes of the canonical prologue instructions (this tool does not link the compiler's encoder; a test
+;; compares the two tables).
+(def xaw-pro-size ((ins list)) -> i64
+  (let ((op (car ins)))
+    (case op
+      (18 (if (fx>= (xav-i1 ins) 8) 2 1))
+      (182 8)
+      ((4 9) 5)
+      (12 (if (fx<= (xav-i2 ins) 127) 4 7))
+      (151 (let ((d (xav-i2 ins))) (fx+ (cond ((fx= d 0) 5) ((fx<= d 127) 6) (t 9)) (if (fx>= (xav-i3 ins) 8) 1 0))))
+      (else 1000))))
+;; Position of a pushable non-volatile register in push order, or -1.
+(def- xaw-push-rank ((r any)) -> i64
+  (cond ((equal r 3) 0) ((equal r 6) 1) ((equal r 7) 2) ((and (fixnump r) (fx>= r 12) (fx<= r 15)) (fx- r 9)) (t -1)))
+;; Expected op-182 probes for `n` bytes.
+(def- xaw-probes ((k i64) (n i64) (acc list)) -> list
+  (if (fx>= k n) (reverse (cons (list 182 (fx- 0 n)) acc)) (xaw-probes (fx+ k 4096) n (cons (list 182 (fx- 0 k)) acc))))
+;; True when `xs` starts with `ps`.
+(def- xaw-prefix-p ((xs list) (ps list)) -> bool (cond ((null ps) t) ((null xs) nil) ((equal (car xs) (car ps)) (xaw-prefix-p (cdr xs) (cdr ps))) (t nil)))
+;; Drop `n` elements.
+(def- xaw-drop ((xs list) (n i64)) -> list (if (or (fx<= n 0) (null xs)) xs (xaw-drop (cdr xs) (fx- n 1))))
+
+;; Parse the pushes of `xs` into `#(regs-rev rest index bytes ops-rev)`; order must be strictly ascending.
+(def- xaw-pro-pushes ((xs list) (i i64) (b i64) (rs list) (ops list)) -> vec
+  (let ((ins (if (pairp xs) (car xs) '(0))))
+    (if (and (fx= (car ins) 18) (fx> (xaw-push-rank (nth 1 ins)) (if (null rs) -1 (xaw-push-rank (car rs)))))
+      (let ((nb (fx+ b (xaw-pro-size ins)))) (xaw-pro-pushes (cdr xs) (fx+ i 1) nb (cons (nth 1 ins) rs) (cons (list 'push nb (nth 1 ins) 0) ops)))
+      (vec rs xs i b ops))))
+;; Parse ascending XMM saves of registers in `xw` (written by the function) at consecutive 16-byte slots.
+(def- xaw-pro-xmms ((xs list) (i i64) (b i64) (sv list) (ops list) (xw i64)) -> vec
+  (let ((ins (if (pairp xs) (car xs) '(0))))
+    (if (and (fx= (car ins) 151) (fx= (xav-list-len ins) 4) (equal (nth 1 ins) 4) (fixnump (nth 2 ins)) (fx>= (nth 3 ins) 6)
+             (not (fx= (fxand xw (fxshl 1 (nth 3 ins))) 0))
+             (or (null sv) (and (fx> (nth 3 ins) (car (car sv))) (fx= (nth 2 ins) (fx+ (cdr (car sv)) 16)))))
+      (let ((nb (fx+ b (xaw-pro-size ins))))
+        (xaw-pro-xmms (cdr xs) (fx+ i 1) nb (cons (cons (nth 3 ins) (nth 2 ins)) sv) (cons (list 'xmm nb (nth 3 ins) (nth 2 ins)) ops) xw))
+      (vec sv xs i b ops))))
+;; Parse a whole prologue: `#(pushes frame-sub saves body-index chk-p ops bytes err)`.
+(def- xaw-prologue ((xs list) (xw i64)) -> vec
+  (let* ((p (xaw-pro-pushes xs 1 0 nil nil)) (np (xav-list-len (at p 0))) (r (at p 1)) (i1 (if (pairp r) (car r) '(0)))
+         (i2 (if (and (pairp r) (pairp (cdr r))) (nth 1 r) '(0)))
+         (chk (and (fx= (car i1) 4) (equal (nth 1 i1) 0) (equal i2 '(9 "xa_fs_chkstk"))))
+         (big (fx= (car i1) 182))
+         (n (cond (chk (nth 2 i1)) (big (xaw-sub-after r)) ((and (fx= (car i1) 12) (equal (nth 1 i1) 4)) (nth 2 i1)) (t 0)))
+         (pre (cond (chk (list i1 i2)) (big (xaw-probes 4096 n nil)) (t nil))) (k (xav-list-len pre))
+         (r2 (xaw-drop r k)) (pb (fx+ (at p 3) (cond (chk 10) (big (fx* 8 k)) (t 0))))
+         (sub-ok (or (fx= n 0) (and (xaw-prefix-p r pre) (pairp r2) (equal (car r2) (list 12 4 n)))))
+         (sb (if (fx= n 0) 0 (xaw-pro-size (list 12 4 n))))
+         (x (if (or (fx= n 0) (not sub-ok)) (vec nil r2 (fx+ (at p 2) k) pb (at p 4))
+              (xaw-pro-xmms (cdr r2) (fx+ (fx+ (at p 2) k) 1) (fx+ pb sb) nil (cons (list 'alloc (fx+ pb sb) n 0) (at p 4)) xw)))
+         (sv (reverse (at x 0)))
+         (err (cond
+                ((or (not (fixnump n)) (fx< n 0) (fx> n 16777216) (not (fx= (fxand n 7) 0))) "bad frame allocation")
+                ((not sub-ok) "non-canonical prologue")
+                ((and (fx>= n 4096) (null pre)) "missing page probes")
+                ((and (or chk big) (fx< n 4096)) "page probes on a small frame")
+                ((and chk (fx<= (fx+ (fx- (at x 3) 10) (fx* 8 (xav-list-len (xaw-probes 4096 n nil)))) 255)) "xa_fs_chkstk used where inline probes fit")
+                ((fx> (at x 3) 255) "prologue longer than 255 bytes")
+                ((and (or (fx> np 0) (fx> n 0)) (not (fx= (fxand (fx+ 8 (fx+ (fx* 8 np) n)) 15) 0))) "misaligned frame")
+                ((and (pairp sv) (or (fx< (cdr (car sv)) 0) (not (fx= (fxand (cdr (car sv)) 15) 0)) (fx> (fx+ (cdr (car (at x 0))) 16) n))) "bad XMM save slot")
+                (t ""))))
+    (vec (reverse (at p 0)) n sv (at x 2) chk (reverse (at x 4)) (at x 3) err)))
+;; Allocation size of the `sub rsp` that follows a run of probes.
+(def- xaw-sub-after ((xs list)) -> i64
+  (cond ((null xs) -1) ((fx= (car (car xs)) 182) (xaw-sub-after (cdr xs)))
+        ((and (fx= (car (car xs)) 12) (equal (nth 1 (car xs)) 4)) (nth 2 (car xs))) (t -1)))
+
+;; Canonical epilogue instructions of a frame, in order: XMM reloads, `add rsp`, pops in reverse push order.
+(def- xaw-epilogue ((ps list) (n i64) (sv list)) -> list
+  (append (xav-list-fold (lambda ((acc list) s) -> list (append acc (list (list 81 (car s) 4 (cdr s))))) nil sv)
+    (append (if (fx= n 0) nil (list (list 11 4 n)))
+      (xav-list-fold (lambda ((acc list) r) -> list (cons (list 19 r) acc)) nil ps))))
+;; Union of the register write masks of `v[i..n)` as `(gpr . xmm)`, skipping stack-pointer updates of `push`/`pop`.
+(def- xaw-writes ((v vec) (i i64) (n i64) (g i64) (x i64)) -> any
+  (if (fx>= i n) (cons g x)
+    (bind (_r w _xr xw) (xav-amir-rw-masks (at v i)) (xaw-writes v (fx+ i 1) n (fxor g w) (fxor x xw)))))
+;; Index the labels of `v`; nil when one is defined twice.
+(def- xaw-labels ((v vec) (i i64) (n i64) (m map)) -> any
+  (cond ((fx>= i n) m)
+        ((not (fx= (car (at v i)) 0)) (xaw-labels v (fx+ i 1) n m))
+        ((has m (nth 1 (at v i))) nil)
+        (t (xaw-labels v (fx+ i 1) n (put m (nth 1 (at v i)) i)))))
+;; Find every `ret` of `v[i..n)`; each must close an exact epilogue `epi` of length `k` lying after the prologue. Returns
+;; `{epilogue-start -> t}` or an error string.
+(def- xaw-rets ((v vec) (i i64) (n i64) (lo i64) (epi list) (k i64) (m map)) -> any
+  (cond
+    ((fx>= i n) m)
+    ((not (fx= (car (at v i)) 21)) (xaw-rets v (fx+ i 1) n lo epi k m))
+    ((and (fx>= (fx- i k) lo) (xaw-same-p v (fx- i k) epi)) (xaw-rets v (fx+ i 1) n lo epi k (put m (fx- i k) t)))
+    (t (cat "@" (str i) ": return without the exact canonical epilogue"))))
+;; True when `v` holds the instructions `xs` at index `i`.
+(def- xaw-same-p ((v vec) (i i64) (xs list)) -> bool (cond ((null xs) t) ((equal (at v i) (car xs)) (xaw-same-p v (fx+ i 1) (cdr xs))) (t nil)))
+
+;; Value operand positions of opcode `op` (never the memory base or index), or `'bad` for an opcode this file does not
+;; model. `rsp` and `rbp` may not appear at any of them.
+(def xaw-val-pos ((op i64)) -> any
+  (case op
+    ((1 23 24 25 26 27 28 22 29 30 37 56 69 77 78 139 163 189 263 279 280 281 282 283 284 288 405) '(1 2))
+    ((2 4 10 11 12 13 14 15 31 32 33 34 35 36 38 40 42 44 57 58 61 62 63 64 65 66 67 80 84 93 120 135 137 138 141 143 148 183 187 207 238 245 246 247 261 266 285 286 287 388 391) '(1))
+    ((3 39 41 43 45 72 73 74 136 144 146 147 188 190 248 389 440 441 442 443 444 445 446) '(3))
+    ((76 145) '(2 3)) (140 '(2)) ((79 92) '(2))
+    ((0 5 6 7 8 9 21 48 51 52 75 142 186 191 267 390 81 82 83 85 86 87 88 89 90 91 94 95 96 97 98 99 100 101 102 114 115 116 117 118 119 151 152 153
+      154 155 168 169 170 179 181 184 185 192 193 194 195 196 197 198 199 200 201 202 203 204 205 206 208 209 210 211 218 156 219 220 221 222 223 224 319 320 362
+      363 364 411 412 413 414 415 416 417 418 447 448 449 450 451 452 453 454) nil)
+    (else 'bad)))
+;; True when a value position of `ins` in `ps` names `rsp` or `rbp`.
+(def- xaw-names-sp-p ((ins list) (ps list)) -> bool
+  (cond ((null ps) nil) ((let ((r (nth (car ps) ins))) (or (equal r 4) (equal r 5))) t) (t (xaw-names-sp-p ins (cdr ps)))))
+;; Memory operand `#(base index scale-log2 disp width kind)` of `ins` (kind 0 `lea`, 1 GPR load, 2 XMM load, 3 store,
+;; 4 locked update or 2- or 4-byte store, 5 XMM store), or nil.
+(def- xaw-mem ((ins list)) -> any
+  (let ((op (car ins)))
+    (cond
+      ((fx= op 14) (vec (nth 2 ins) -1 0 (nth 3 ins) 0 0))
+      ((or (fx= op 148) (fx= op 287)) (vec (nth 2 ins) (nth 3 ins) (nth 4 ins) (if (fx>= (xav-list-len ins) 6) (nth 5 ins) 0) 0 0))
+      (t (let ((s (xav-sd-x64-sib ins)))
+           (if (not (null s))
+             (vec (nth 0 s) (nth 1 s) (nth 2 s) (nth 3 s) (nth 4 s)
+               (case op ((196 197 210) 2) (211 5) ((41 43 45 188 248 389) 3) (190 4) (else 1)))
+             (bind (k b d w) (xav-amir-mem-info ins)
+               (if (fx= k 0) nil (vec b -1 0 d w (cond ((or (fx= op 388) (fx= op 390) (fx= op 391)) 1) (t k)))))))))))
+;; Static error in body instruction `i` of record `r` under external-trap flag `ext`, or nil.
+(def- xaw-ins-err ((r vec) (i i64) (ext bool)) -> any
+  (let* ((v (at r 1)) (ins (at v i)) (op (car ins)) (nx (if (fx< (fx+ i 1) (vec-len v)) (at v (fx+ i 1)) '(0))) (ps (xaw-val-pos op)))
+    (cond
+      ((eq ps 'bad) (cat "forbidden or unmodeled opcode " (str op)))
+      ((and (fx>= op 5) (fx<= op 8))
+       (let ((l (if (fx<= op 6) (nth 2 ins) (nth 1 ins)))) (if (has (at r 10) l) nil (cat "branch out of the function to " (str l)))))
+      ((fx= op 9)
+       (cond ((equal (nth 1 ins) "xa_fs_chkstk") "xa_fs_chkstk called outside the canonical prologue")
+             ((not (equal (nth 1 ins) "rt_prim_oob")) nil)
+             ((not ext) "external trap call under an inline trap policy")
+             ((not (equal nx '(75))) "external trap call not followed by op 75")
+             (t nil)))
+      ((fx= op 48)
+       (cond ((not (equal ins (list 48 (cat (bytes-byte 15) (bytes-byte 11))))) "raw bytes other than ud2")
+             (ext "inline trap under an external trap policy") (t nil)))
+      ((xaw-names-sp-p ins ps) "rsp or rbp used as a value operand")
+      (t (let ((m (xaw-mem ins)))
+           (cond ((null m) nil) ((or (equal (at m 0) 5) (equal (at m 1) 5)) "rbp operand") ((equal (at m 1) 4) "rsp used as an index")
+                 ((not (fixnump (at m 3))) "non-constant displacement") (t nil)))))))
+;; First static error over the body, skipping epilogues, as `@index: message`, or nil.
+(def- xaw-body-err ((r vec) (i i64) (ext bool) (k i64)) -> any
+  (cond
+    ((fx>= i (vec-len (at r 1))) nil)
+    ((has (at r 13) i) (xaw-body-err r (fx+ (fx+ i k) 1) ext k))
+    (t (let ((e (xaw-ins-err r i ext))) (if (null e) (xaw-body-err r (fx+ i 1) ext k) (cat "@" (str i) ": " e))))))
+
+;; The only accepted `xa_fs_chkstk` body, with labels 1 and 2.
+(def xaw-chkstk-body () -> list
+  '((0 "xa_fs_chkstk") (12 4 16) (3 4 0 10) (3 4 8 11) (14 10 4 24) (1 11 10) (24 11 0) (0 1) (12 10 4096) (22 10 11)
+    (5 "be" 2) (388 10 10 0) (7 1) (0 2) (388 11 11 0) (2 10 4 0) (2 11 4 8) (11 4 16) (21)))
+;; Rename the labels of the helper dump to 1, 2, ... in definition order.
+(def- xaw-relabel ((xs list) (m map) (acc list)) -> list
+  (if (null xs) (reverse acc)
+    (let* ((i (car xs)) (op (car i)))
+      (xaw-relabel (cdr xs) m
+        (cons (cond ((and (fx= op 0) (has m (nth 1 i))) (list 0 (get m (nth 1 i)))) ((fx= op 7) (list 7 (get-or m (nth 1 i) -1)))
+                    ((fx= op 5) (list 5 (nth 1 i) (get-or m (nth 2 i) -1))) (t i)) acc)))))
+;; Label numbering used by `xaw-relabel` (the entry label keeps its name).
+(def- xaw-lbl-nums ((xs list) (k i64) (m map)) -> map
+  (cond ((null xs) m) ((and (fx= (car (car xs)) 0) (not (stringp (nth 1 (car xs))))) (xaw-lbl-nums (cdr xs) (fx+ k 1) (put m (nth 1 (car xs)) k))) (t (xaw-lbl-nums (cdr xs) k m))))
+
+;; Keyed element `(k ...)` of evidence list `xs`, or nil.
+(def- xaw-field ((xs any) (k str)) -> any
+  (cond ((not (pairp xs)) nil) ((and (pairp (car xs)) (equal (xav-air-id (car (car xs))) k)) (car xs)) (t (xaw-field (cdr xs) k))))
+;; Validate `(offset slot-size declared-size)` objects: 16-byte slots, ascending, disjoint, inside `[lo, hi)`, each at most 15
+;; bytes larger than declared. Returns `((lo slot-end . declared-end) ...)` or `'bad`.
+(def- xaw-objs ((os any) (lo i64) (hi i64) (acc list)) -> any
+  (cond
+    ((null os) (reverse acc))
+    ((not (and (pairp os) (pairp (car os)) (fx= (xav-list-len (car os)) 3) (fixnump (nth 0 (car os))) (fixnump (nth 1 (car os))) (fixnump (nth 2 (car os))))) 'bad)
+    (t (let* ((a (nth 0 (car os))) (n (nth 1 (car os))) (e (fx+ a n)) (d (nth 2 (car os))))
+         (if (or (fx< a lo) (fx<= e a) (fx> e hi) (not (fx= (fxand (fxor a n) 15) 0)) (fx> d n) (fx<= d (fx- n 16))) 'bad (xaw-objs (cdr os) e hi (cons (cons a (cons e (fx+ a d))) acc)))))))
+;; Parse and shape-check one dump entry into a function record, or an error string.
+(def- xaw-fn ((fe any) (ext bool)) -> any
+  (let* ((nm (if (pairp fe) (str (nth 0 fe)) "?")) (ok (and (pairp fe) (fx= (xav-list-len fe) 7) (stringp (nth 0 fe)) (equal (nth 3 fe) t) (null (nth 5 fe)) (pairp (nth 4 fe))))
+         (ev (if ok (nth 6 fe) nil)) (w (if (and (pairp ev) (fx= (xav-list-len ev) 3) (equal (xav-air-id (nth 0 ev)) "ev") (pairp (nth 2 ev)) (equal (xav-air-id (car (nth 2 ev))) "win64-v1")) (cdr (nth 2 ev)) nil))
+         (xs (if ok (nth 4 fe) nil)))
+    (cond
+      ((or (null w) (not (equal (car xs) (list 0 nm))) (not (or (equal nm "xa_fs_chkstk") (xav-str-starts-with-p nm "xfn:")))) (cat nm ": malformed Win64 dump entry"))
+      ((equal nm "xa_fs_chkstk")
+       (if (equal (xaw-relabel xs (xaw-lbl-nums xs 1 (map)) nil) (xaw-chkstk-body))
+         (vec nm (apply vec xs) nil 16 nil 2 nil nil nil nil (map) '((alloc 4 16 0)) 4 (map) nm nil "")
+         "xa_fs_chkstk: body differs from the canonical helper"))
+      (t
+       (let* ((v (apply vec xs)) (n (vec-len v)) (sg (xaw-field w "sig")) (sy (xaw-field w "sym")) (sig (if (and (pairp sg) (fx= (xav-list-len sg) 2) (stringp (nth 1 sg))) (nth 1 sg) ""))
+              (sl (xaw-sig-slots sig)) (rl (xaw-sig-rets sig)) (wm (xaw-writes v 1 n 0 0)) (p (xaw-prologue (cdr xs) (cdr wm)))
+              (ps (at p 0)) (fs (at p 1)) (sv (at p 2)) (epi (xaw-epilogue ps fs sv)) (k (xav-list-len epi)) (lm (xaw-labels v 0 n (map)))
+              (rm (xaw-rets v (at p 3) n (at p 3) epi k (map)))
+              (ob (xaw-objs (cdr (xaw-field w "objs")) (if (null sv) 0 (fx+ (cdr (car (reverse sv))) 16)) fs nil)))
+         (cond
+           ((not (equal (at p 7) "")) (cat nm ": " (at p 7)))
+           ((or (not (car sl)) (null rl) (fx> (xav-list-len (cdr sl)) 16)) (cat nm ": malformed signature"))
+           ((not (and (pairp sy) (fx= (xav-list-len sy) 3) (stringp (nth 1 sy)))) (cat nm ": malformed symbol record"))
+           ((and (not (null (nth 2 sy))) (fx> (xav-list-len rl) 1)) (cat nm ": public leaf returns (values ...)"))
+           ((null lm) (cat nm ": duplicate label"))
+           ((stringp rm) (cat nm rm))
+           ((eq ob 'bad) (cat nm ": stack objects overlap, are misaligned, or leave the frame"))
+           (t (let* ((r (vec nm v ps fs sv (at p 3) (at p 4) (cdr sl) rl ob lm (at p 5) (at p 6) rm (nth 1 sy) (not (null (nth 2 sy))) sig))
+                     (e (xaw-body-err r (at p 3) ext k)) (nv (fxand (car wm) 61640)) (saved (xav-list-fold (lambda ((a i64) q) -> i64 (fxor a (fxshl 1 q))) 0 ps))
+                     (xsv (xav-list-fold (lambda ((a i64) q) -> i64 (fxor a (fxshl 1 (car q)))) 0 sv)))
+                (cond
+                  ((not (null e)) (cat nm e))
+                  ((not (fx= nv saved)) (cat nm ": non-volatile register written without a canonical prologue save"))
+                  ((not (fx= (fxand (cdr wm) 65472) xsv)) (cat nm ": xmm6..xmm15 written without a canonical prologue save"))
+                  (t r))))))))))
+
+;;; ============================================================================
+;;; 3. W1-W5 dataflow
+;;; ============================================================================
+;;; Abstract register value: nil undefined, 1 defined word, 2 defined low byte only, 4 defined low 32 bits only, `#(k N)` constant, `#(sp OFF)` stack
+;;; address at body-`rsp` offset OFF, `#(pp I)` address derived from stack object I, `#(ro LABEL N)` address N bytes past
+;;; read-only table LABEL, `#(m A)` multiple of A (2..16), `#(u N)` unsigned word at most N (-1: only known not to be
+;;; negative). State: `#(regs xmm-levels granules flags)`, where `flags` marks the undefined status flags (`xaw-fl-step`),
+;;; XMM register R is defined in its low 32 bits when bit R of the mask is set, in its low 64 bits with bit 16+R, and
+;;; in full with bit 32+R (a scalar result leaves the bits above it as they were), and granules map each defined 4-byte frame granule (outgoing area and spill slots) to its value, `c` marking the
+;;; upper half of an 8-byte store. Context: `#(record sigs)`.
+
+;; Tag of value `x` (nil for plain values).
+(def- xaw-tag (x) -> any (if (vecp x) (at x 0) nil))
+;; True unless all 64 bits of value `x` are defined.
+(def- xaw-part-p (x) -> bool (or (null x) (equal x 2) (equal x 4)))
+;; True when instruction `op _ s` reads only the low 32 bits of its registers and defines all of its destination.
+(def- xaw-lo32-p ((op i64) (s any)) -> bool (if (fx= op 31) (and (fixnump s) (fx>= s 0) (fx<= s 2147483647)) (not (null (member op '(56 137 138 145 238 266 279 280 281 282 283 284 285 286 288))))))
+;; True for a conditional move and `movq`, whose result is defined in its low 32 bits when the source is.
+(def- xaw-copy-p ((op i64)) -> bool (or (fx= op 76) (fx= op 79)))
+;; True when the low 32 bits of the result of 64-bit instruction `op` depend only on those of its operands (add, sub, or, and,
+;; xor, shl, neg, not, imul). With an operand defined in its low 32 bits, so is the result, and the flags are undefined.
+(def- xaw-low-p ((op i64)) -> bool (not (null (member op '(11 12 23 24 25 26 27 31 32 33 34 37 61 62 77)))))
+;; True for a stack-derived value, and for any address the bridge must not see in a frame slot.
+(def- xaw-stk-p (x) -> bool (or (eq (xaw-tag x) 'sp) (eq (xaw-tag x) 'pp)))
+(def- xaw-ad-p (x) -> bool (or (xaw-stk-p x) (eq (xaw-tag x) 'ro)))
+;; Defined part of XMM register `r` in mask `m`: 0 none, 1 low 32 bits, 2 low 64 bits, 3 all 128; and `m` with it set to `l`.
+(def- xaw-xl ((m i64) (r i64)) -> i64 (let ((x (fxshr m r))) (cond ((fx= (fxand x 1) 0) 0) ((fx= (fxand x 65536) 0) 1) ((fx= (fxand x 4294967296) 0) 2) (t 3))))
+(def- xaw-xput ((m i64) (r i64) (l i64)) -> i64
+  (fxor (fxand m (fxxor 281474976710655 (fxshl 4295032833 r))) (fxshl (case l (0 0) (1 1) (2 65537) (else 4295032833)) r)))
+;; Bytes of a value of level `l`, and the least level that covers `w` bytes.
+(def- xaw-xbytes ((l i64)) -> i64 (case l (0 0) (1 4) (2 8) (else 16)))
+(def- xaw-xneed ((w i64)) -> i64 (cond ((fx<= w 4) 1) ((fx<= w 8) 2) (t 3)))
+;; Level of four 32-bit lanes picked by shuffle immediate `n`, two from a register of level `a` and two from one of level `b`.
+(def- xaw-xshuf ((n i64) (a i64) (b i64)) -> i64
+  (let ((ok (lambda ((l i64) (k i64)) -> bool (fx< (fx* 4 (fxand (fxshr n k) 3)) (xaw-xbytes l)))))
+    (cond ((not (ok a 0)) 0) ((not (ok a 2)) 1) ((and (ok b 4) (ok b 6)) 3) (t 2))))
+;; Level of the destination after register instruction `op d s imm` whose operands have levels `a` and `b`, or -1 when it
+;; reads bits that are not defined; 0 for a GPR or flags result.
+(def- xaw-xop ((op i64) (a i64) (b i64) (imm any)) -> i64
+  (let ((lo (if (fx< a b) a b)) (up (lambda ((ok bool) (l i64)) -> i64 (cond ((not ok) -1) ((fx> a l) a) (t l)))))
+    (case op
+      (79 3) (92 (up t 2)) ((152 320) b)
+      (90 (up (fx>= b 2) 2)) (94 (if (fx= b 1) 1 (up (fx>= b 2) 2))) (116 (up (fx>= b 1) 2)) (117 (up (fx>= b 2) 1)) (415 (up (fx>= b 1) 1))
+      ((86 87 88 89 184 185) (if (fx>= lo 2) a -1)) ((118 119 413 414 417 418) (if (fx>= lo 1) a -1))
+      (91 (if (fx>= lo 2) 0 -1)) (416 (if (fx>= lo 1) 0 -1)) (80 (if (fx>= b 1) 0 -1)) (93 (if (fx>= b 2) 0 -1)) (84 (if (fx= b 3) 0 -1))
+      ((99 100 194 201 203 208) (if (fx= lo 1) 0 lo)) (209 (if (fx= b 1) 0 b))
+      ((82 83 154 168 169 170 179 181 192 193 195 198 199 200 202 204 205 223 224 319 362 363 364 411 412 453 454) lo) (220 a)
+      ((85 101) (cond ((fx>= lo 2) 3) ((fx> a 2) 2) (t a))) ((206 218 447 450) (cond ((fx>= lo 2) 3) ((fx= lo 1) 2) (t 0)))
+      ((222 452) (cond ((fx= lo 3) 3) ((fx< a 2) 0) (t (fx- a 1))))
+      ((102 153 156 219 448 449 451) (if (fx= lo 3) 3 0)) (155 (if (fixnump imm) (xaw-xshuf imm b b) -1)) (221 (if (fixnump imm) (xaw-xshuf imm a b) -1))
+      (else -1))))
+;; XMM mask after register instruction `ins` with XMM masks `xr` read and `xw` written, or -1.
+(def- xaw-xstep ((m i64) (ins list) (xr i64) (xw i64)) -> i64
+  (if (and (fx= xr 0) (fx= xw 0)) m
+    (let* ((op (car ins)) (d (nth 1 ins)) (l (xaw-xop op (if (null (member op '(80 84 93))) (xaw-xl m d) 0) (if (null (member op '(79 92 220))) (xaw-xl m (nth 2 ins)) 0) (nth 3 ins))))
+      (cond ((fx< l 0) -1) ((fx= xw 0) m) (t (xaw-xput m d l))))))
+;; Level a `w`-byte XMM load finds at granule `g` of the frame slots: loads clear the bits above what they read.
+(def- xaw-xslot ((m map) (g i64) (w i64)) -> i64
+  (let ((n (cond ((not (has m g)) 0) ((not (has m (fx+ g 1))) 1) ((xaw-all-def-p m g (fx+ g 4)) 4) (t 2)))) (cond ((fx>= (fx* 4 n) w) 3) ((fx= n 0) 0) (t (fx- 2 (if (fx= n 1) 1 0))))))
+;; Undefined status flags after instruction `ins`, as a mask: 1 CF, 2 ZF, 4 SF, 8 OF, 16 PF; `f` is the mask before it. A leaf
+;; starts with none defined, and a call leaves none. Every opcode of `xaw-val-pos` that is missing here leaves the flags alone.
+(def- xaw-fl-step ((f i64) (ins list)) -> i64
+  (let* ((op (car ins)) (n (if (fx>= (xav-list-len ins) 3) (nth 2 ins) nil)) (k (if (fixnump n) (fxand n (if (null (member op '(137 285 286))) 63 31)) 0)))
+    (case op
+      ((10 11 12 13 22 23 24 25 26 27 28 29 30 31 32 33 61 69 72 74 91 146 147 163 190 266 279 280 281 282 388 390 391 416 440 441 445 446) 0)
+      (263 30) ((37 63 64 77 283 284) 22) ((9 65 66 238) 31) ((78 139) 29) (189 28)
+      ((34 35 36 285 286) (case k (0 f) (1 0) (else 8)))
+      ((57 58 67) (fxor f 8))
+      ((137 183) (case k (0 f) (1 (fxand f 22)) (else (fxor (fxand f 22) 8))))
+      (else f))))
+;; Status flags that `ins` reads: those of its condition code, or the carry of `adc` and `sbb`.
+(def- xaw-fl-reads ((ins list)) -> i64
+  (case (car ins)
+    ((29 30) 1)
+    ((5 6 76 140) (case (fxand (xwo-cc (nth 1 ins)) 14) (0 8) (2 1) (4 2) (6 3) (8 4) (10 16) (12 12) (else 14)))
+    (else 0)))
+;; Error when `ins` reads a status flag that mask `f` marks undefined, or nil.
+(def- xaw-fl-err ((f i64) (ins list)) -> any
+  (if (fx= (fxand f (xaw-fl-reads ins)) 0) nil (cat "condition code '" (if (or (fx= (car ins) 29) (fx= (car ins) 30)) "b" (str (nth 1 ins))) "' reads undefined flags")))
+;; True when code from index `i` of record `r` may read a status flag set before it, so that the bridge may not put a compare
+;; there. Follows at most `n` jumps.
+(def- xaw-fl-live-p ((r vec) (i i64) (n i64)) -> bool
+  (if (fx>= i (vec-len (at r 1))) nil
+    (let* ((ins (at (at r 1) i)) (op (car ins)))
+      (cond
+        ((not (fx= (xaw-fl-reads ins) 0)) t) ((or (fx= op 21) (fx= op 48)) nil)
+        ((or (fx= op 7) (fx= op 8)) (or (fx<= n 0) (xaw-fl-live-p r (get (at r 10) (nth 1 ins)) (fx- n 1))))
+        ((fx= (xaw-fl-step 0 ins) (xaw-fl-step 31 ins)) nil)
+        (t (xaw-fl-live-p r (fx+ i 1) n))))))
+;; Register `r` of state `st`, and state updates.
+(def- xaw-reg ((st vec) (r i64)) -> any (at (at st 0) r))
+(def- xaw-set ((st vec) (r i64) x) -> vec (put st 0 (put (at st 0) r x)))
+;; Index and object of `os` whose slot holds `[a, e)`, as `(index lo slot-end . declared-end)`, or nil.
+(def- xaw-obj-at ((os list) (a i64) (e i64) (i i64)) -> any
+  (cond ((null os) nil) ((and (fx>= a (car (car os))) (fx<= e (car (cdr (car os))))) (cons i (car os))) (t (xaw-obj-at (cdr os) a e (fx+ i 1)))))
+;; True when `[a, e)` meets any object.
+(def- xaw-obj-hit-p ((os list) (a i64) (e i64)) -> bool
+  (cond ((null os) nil) ((and (fx< a (car (cdr (car os)))) (fx> e (car (car os)))) t) (t (xaw-obj-hit-p (cdr os) a e))))
+;; Join two values of one register or granule.
+(def- xaw-join-v (a b (os list)) -> any
+  (cond
+    ((equal a b) a) ((or (null a) (null b) (eq a 'c) (eq b 'c)) nil) ((or (xaw-part-p a) (xaw-part-p b)) (cond ((or (xaw-stk-p a) (xaw-stk-p b)) nil) ((or (equal a 2) (equal b 2)) 2) (t 4)))
+    ((and (xaw-stk-p a) (xaw-stk-p b))
+     (let ((x (xaw-obj-ix a os)) (y (xaw-obj-ix b os))) (if (and (not (null x)) (equal x y)) (vec 'pp x) nil)))
+    ((or (xaw-stk-p a) (xaw-stk-p b)) nil)
+    ((and (or (eq (xaw-tag a) 'u) (eq (xaw-tag b) 'u)) (not (null (xaw-ub a))) (not (null (xaw-ub b)))) (vec 'u (let ((x (xaw-ub a)) (y (xaw-ub b))) (cond ((or (fx< x 0) (fx< y 0)) -1) ((fx> x y) x) (t y)))))
+    (t (xaw-mult a b))))
+;; Upper bound of a value known not to be negative (-1 when it has no other bound), or nil.
+(def- xaw-ub (x) -> any (case (xaw-tag x) (u (at x 1)) (k (if (and (fixnump (at x 1)) (fx>= (at x 1) 0)) (at x 1) nil)) (else nil)))
+;; Largest power of two up to 16 known to divide value `x`, and the value of a sum or join of `a` and `b`.
+(def- xaw-al (x) -> i64
+  (case (xaw-tag x) (m (at x 1)) (k (if (not (fixnump (at x 1))) 1 (let ((n (fxand (at x 1) 15))) (if (fx= n 0) 16 (fxand n (fx- 0 n)))))) (else 1)))
+(def- xaw-mult (a b) -> any (let* ((x (xaw-al a)) (y (xaw-al b)) (z (if (fx< x y) x y))) (if (fx> z 1) (vec 'm z) 1)))
+;; Object index of a stack-derived value, or nil when it lies in no object.
+(def- xaw-obj-ix (x (os list)) -> any
+  (if (eq (xaw-tag x) 'pp) (at x 1)
+    (let* ((a (at x 1)) (o1 (xaw-obj-at os a (fx+ a 1) 0)) (o (if (null o1) (xaw-obj-at os a a 0) o1))) (if (null o) nil (car o)))))
+;; Join state `b` into `a` (nil is unreached).
+(def- xaw-join (a (b vec) (os list)) -> vec
+  (if (null a) b
+    (vec (xaw-join-regs (at a 0) (at b 0) 0 os) (fxand (at a 1) (at b 1))
+      (map-fold (lambda ((m map) k x) -> map (let ((y (xaw-join-g x (get-or (at b 2) k nil) os))) (if (null y) m (put m k y)))) (map) (at a 2))
+      (fxor (at a 3) (at b 3)))))
+;; Join two granule values: a spilled address survives only when both paths spilled the same one.
+(def- xaw-join-g (a b (os list)) -> any (cond ((equal a b) a) ((or (xaw-ad-p a) (xaw-ad-p b)) nil) (t (xaw-join-v a b os))))
+;; Join register vectors.
+(def- xaw-join-regs ((a vec) (b vec) (i i64) (os list)) -> vec
+  (if (fx>= i 16) a (xaw-join-regs (put a i (xaw-join-v (at a i) (at b i) os)) b (fx+ i 1) os)))
+
+;; First register of mask `m` whose value is not a full defined word, or -1; `lo` accepts defined low 32 bits.
+(def- xaw-undef ((st vec) (m i64) (r i64) (lo bool)) -> i64
+  (cond ((fx>= r 16) -1)
+        ((and (not (fx= (fxand m (fxshl 1 r)) 0)) (not (fx= r 4)) (xaw-part-p (xaw-reg st r)) (not (and lo (equal (xaw-reg st r) 4)))) r)
+        (t (xaw-undef st m (fx+ r 1) lo))))
+;; Set every register of mask `m` to `x`.
+(def- xaw-set-mask ((rs vec) (m i64) (r i64) x) -> vec
+  (cond ((fx>= r 16) rs) ((fx= (fxand m (fxshl 1 r)) 0) (xaw-set-mask rs m (fx+ r 1) x)) (t (xaw-set-mask (put rs r x) m (fx+ r 1) x))))
+;; True when any register of mask `m` is stack-derived.
+(def- xaw-any-stk-p ((st vec) (m i64) (r i64)) -> bool
+  (cond ((fx>= r 16) nil) ((and (not (fx= (fxand m (fxshl 1 r)) 0)) (xaw-stk-p (xaw-reg st r))) t) (t (xaw-any-stk-p st m (fx+ r 1)))))
+
+;; Clear or set granules `[g, e)`. The second half of an address is `'c` and that of a constant `'k`.
+(def- xaw-gran ((m map) (g i64) (e i64) x) -> map
+  (if (fx>= g e)
+    m
+    (xaw-gran (if (null x) (del m g) (put m g x))
+      (fx+ g 1)
+      e
+      (cond
+        ((null x) nil)
+        ((vecp x) (if (xaw-ad-p x) 'c 'k))
+        (t x)))))
+;; Value of an exact spill-slot load of `w` bytes at `a`: nil when part of an address is read or a granule is undefined, except
+;; that 8 bytes with only the lower half defined, as a spilled `f32` leaves them, give 4.
+(def- xaw-slot-val ((m map) (a i64) (w i64)) -> any
+  (let* ((g (fxshr a 2)) (e (fxshr (fx+ (fx+ a w) 3) 2)) (x (get-or m g nil)))
+    (cond ((and (fx= w 8) (not (null x)) (not (eq x 'c)) (not (xaw-ad-p x)) (not (has m (fx+ g 1)))) 4) ((not (xaw-all-def-p m g e)) nil) ((and (fx= w 8) (vecp x) (eq (get-or m (fx+ g 1) nil) (if (xaw-ad-p x) 'c 'k))) x) ((xaw-ad-in-p m g e) nil) (t 1))))
+;; True when a granule of `[g, e)` holds part of an address.
+(def- xaw-ad-in-p ((m map) (g i64) (e i64)) -> bool
+  (cond ((fx>= g e) nil) ((let ((x (get-or m g nil))) (or (eq x 'c) (xaw-ad-p x))) t) (t (xaw-ad-in-p m (fx+ g 1) e))))
+;; True when granules `[g, e)` are all defined.
+(def- xaw-all-def-p ((m map) (g i64) (e i64)) -> bool (cond ((fx>= g e) t) ((has m g) (xaw-all-def-p m (fx+ g 1) e)) (t nil)))
+
+;; One frame access of `w` bytes at body-`rsp` offset `a`. Stores pass value `x`; returns `(cons state loaded-value)` or an
+;; error string. Every byte must lie in one object, in the outgoing area or a spill slot, or (loads only) in the declared
+;; incoming argument slot that starts exactly at `a`; a caller defines only the low 4 bytes of an `f32` slot. Padding after an object only takes zeros, from its initialization.
+(def- xaw-frame ((st vec) (cx vec) (a i64) (w i64) (store-p bool) x) -> any
+  (let* ((r (at cx 0))
+         (os (at r 9))
+         (fs (at r 3))
+         (e (fx+ a w))
+         (sv (at r 4))
+         (x0 (if (null sv) 0 (cdr (car sv))))
+         (x1 (fx+ x0 (fx* 16 (xav-list-len sv))))
+         (in0 (fx+ fs (fx+ 40 (fx* 8 (xav-list-len (at r 2))))))
+         (k (fx+ 4 (fxshr (fx- a in0) 3)))
+         (o (xaw-obj-at os a e 0)))
+    (cond
+      ((not (null o))
+       (cond ((and (fx> e (cdr (cdr (cdr o)))) (not (and store-p (equal x (vec 'k 0))))) "access past the declared end of a stack object")
+             ((not store-p) (cons st 1)) ((or (null x) (and (fx= w 8) (equal x 4))) "undefined value stored into a stack object") ((xaw-ad-p x) "address stored into a stack object") (t (cons st nil))))
+      ((and (fx>= a 0) (fx<= e fs))
+       (cond
+         ((xaw-obj-hit-p os a e) "access straddles a stack object")
+         ((and (pairp sv) (fx< a x1) (fx> e x0)) "access to a saved XMM register slot")
+         ((not (fx= (fxand a 3) 0)) "misaligned spill slot access")
+         ((not store-p) (cons st (xaw-slot-val (at st 2) a w)))
+         ((fx< w 4) "sub-word spill store")
+         ((and (fx= w 8) (equal x 4)) (cons (put st 2 (put (del (at st 2) (fx+ (fxshr a 2) 1)) (fxshr a 2) 1)) nil))
+         (t (cons (vec (at st 0) (at st 1) (xaw-gran (at st 2) (fxshr a 2) (fxshr e 2) (if (and (not (fx= w 8)) (or (vecp x) (equal x 4))) 1 x))) nil))))
+      ((and (not store-p) (fx>= a in0) (fx= (fxand (fx- a in0) 7) 0) (fx< k (xav-list-len (at r 7))))
+       (let ((s (nth k (at r 7))))
+         (cond
+           ((eq s 's)
+            (cond
+              ((fx= w 4) (cons st 1))
+              ((fx= w 8) (cons st 4))
+              (t "incoming stack argument read at the wrong width")))
+           ((fx= w 8) (cons st 1))
+           (t "incoming stack argument read at the wrong width"))))
+      (t (cat "frame access at offset " (str a) " reaches a saved register, the return address, an undeclared argument, or memory below rsp")))))
+
+;; Address of memory operand `m`: `(cons 'exact off)`, `(cons 'obj index)`, `(cons 'mem nil)`, or an error string.
+(def- xaw-addr ((st vec) (cx vec) (m vec)) -> any
+  (let* ((b (at m 0)) (i (at m 1)) (d (at m 3)) (os (at (at cx 0) 9)) (bv (if (fx= b 4) (vec 'sp 0) (xaw-reg st b))) (iv (if (fx< i 0) (vec 'k 0) (xaw-reg st i))))
+    (cond
+      ((xaw-part-p bv) (cat "undefined base register " (str b)))
+      ((xaw-part-p iv) (cat "undefined index register " (str i)))
+      ((and (xaw-stk-p bv) (xaw-stk-p iv)) "two stack addresses in one memory operand")
+      ((and (xaw-stk-p iv) (not (fx= (at m 2) 0))) "scaled stack address")
+      ((and (not (xaw-stk-p bv)) (not (xaw-stk-p iv))) (cons 'mem nil))
+      (t
+       (let ((p (if (xaw-stk-p bv) bv iv)) (o (if (xaw-stk-p bv) iv bv)))
+         (cond
+           ((and (eq (at p 0) 'sp) (eq (xaw-tag o) 'k) (fixnump (at o 1)))
+            (cons 'exact (fx+ (fx+ (at p 1) d) (if (xaw-stk-p bv) (fx* (at o 1) (fxshl 1 (at m 2))) (at o 1)))))
+           (t (let ((ix (xaw-obj-ix p os)))
+                (if (null ix) "stack address outside every declared object" (cons 'obj ix))))))))))
+
+;; Loaded or stored effect of memory instruction `ins` with operand `m`; returns the next state or an error string. Only a
+;; plain `[rsp + n]` operand may reach the outgoing area, a spill slot or a stack argument. A plain load of undefined bytes
+;; only leaves its register undefined, but a compare, `or` or locked update mixes them into flags or a result at once.
+(def- xaw-mem-step ((st vec) (cx vec) (ins list) (m vec)) -> any
+  (let* ((op (car ins)) (kd (at m 5)) (w (at m 4)) (ad (xaw-addr st cx m)))
+    (bind (rm wm xr xw) (xav-amir-rw-masks ins)
+      (let* ((vr (if (or (fx= kd 3) (fx= kd 4)) (if (or (fx= op 142) (fx= op 390)) -1 (nth 3 ins)) -1)) (xsp (and (fx= kd 5) (pairp ad) (eq (car ad) 'exact)))
+             (xl (if (fx= kd 5) (xaw-xl (at st 1) (xaw-low-bit xr 0)) 0)) (x (cond ((fx= kd 5) (if (fx>= xl (xaw-xneed w)) 1 nil)) ((and (fx= op 142) (fixnump (nth 3 ins))) (vec 'k (nth 3 ins))) ((fx< vr 0) 1) (t (xaw-reg st vr)))) (u (xaw-undef st (fxand rm (fxxor 65535 (if (fx< vr 0) 0 (fxshl 1 vr)))) 0 (fx= op 391))))
+        (cond
+          ((stringp ad) ad)
+          ((and (eq (car ad) 'exact) (not (and (equal (at m 0) 4) (fx< (at m 1) 0))) (null (xaw-obj-at (at (at cx 0) 9) (cdr ad) (fx+ (cdr ad) w) 0))) "stack pointer used outside its object")
+          ((fx>= u 0) (cat "undefined register " (str u)))
+          ((and (fx= kd 5) (null x) (not xsp)) "call-clobbered or uninitialized XMM register stored to memory")
+          ((and (fx>= vr 0) (null x) (not (and (fx= kd 3) (eq (car ad) 'exact)))) (cat "undefined register " (str vr) " stored to memory"))
+          ((and (fx>= vr 0) (not (null x)) (xaw-part-p x) (fx> (case op ((39 41) 1) ((144 389) 2) ((43 136 146 248 444) 4) (3 (if (and (eq (car ad) 'exact) (equal x 4)) 4 8)) (else 8)) (if (equal x 2) 1 4))) (cat "partly defined register " (str vr) " stored to memory"))
+          ((and (xaw-stk-p x) (not (eq (car ad) 'exact))) "stack address escapes to memory")
+          ((and (eq (car ad) 'exact) (not (or (fx= op 2) (fx= kd 3) (fx= kd 5))) (xaw-ad-in-p (at st 2) (fxshr (cdr ad) 2) (fxshr (fx+ (fx+ (cdr ad) w) 3) 2)))
+           "spilled address read by an unsupported instruction")
+          ((and (eq (car ad) 'exact) (not (null (member op '(72 73 74 146 147 190 388 390 391 440 441 442 443 444 445 446)))) (let ((l (xaw-frame st cx (cdr ad) w nil nil))) (and (pairp l) (xaw-part-p (cdr l)))))
+           "undefined frame bytes read by an instruction that combines them")
+          (t
+           (let ((f (cond ((eq (car ad) 'exact) (let ((l (xaw-frame st cx (cdr ad) w (not (or (fx= kd 1) (fx= kd 2))) (if (and (fx= kd 4) (vecp x) (not (xaw-ad-p x))) 1 x)))) (if (and (fx= kd 4) (pairp l)) (cons (car l) 1) l)))
+                          (t (cons st 1)))))
+             (if (stringp f) f
+               (let ((s (car f)))
+                 (cond
+                   ((fx= kd 2) (vec (at s 0) (xaw-xput (at s 1) (xaw-low-bit xw 0) (cond ((null (cdr f)) (xaw-xslot (at s 2) (fxshr (cdr ad) 2) w)) ((equal (cdr f) 4) 1) (t 3))) (at s 2)))
+                   ((fx= kd 5)
+                    (if (or (not (null x)) (fx= xl 0)) s
+                      (let ((g (fxshr (cdr ad) 2))) (vec (at s 0) (at s 1) (xaw-gran (at s 2) g (fx+ g (fxshr (xaw-xbytes xl) 2)) 1)))))
+                   (t (vec (xaw-set-mask (at s 0) wm 0 (if (fx= kd 1) (if (fx= op 391) 1 (cdr f)) 1)) (at s 1) (at s 2)))))))))))))
+
+;; Value of `a + b` / `a + constant` over the abstract domain (`neg` subtracts).
+(def- xaw-add (a b (neg bool) (os list)) -> any
+  (let ((k (if (and (eq (xaw-tag b) 'k) (fixnump (at b 1))) (if neg (fx- 0 (at b 1)) (at b 1)) nil)))
+    (cond
+      ((and (eq (xaw-tag a) 'sp) (not (null k))) (vec 'sp (fx+ (at a 1) k)))
+      ((and (eq (xaw-tag b) 'sp) (not neg) (eq (xaw-tag a) 'k) (fixnump (at a 1))) (vec 'sp (fx+ (at b 1) (at a 1))))
+      ((and (xaw-stk-p a) (xaw-stk-p b)) (if neg 1 'bad))
+      ((xaw-stk-p a) (let ((o (xaw-obj-ix a os))) (if (null o) 'bad (vec 'pp o))))
+      ((xaw-stk-p b) (let ((o (xaw-obj-ix b os))) (if (or neg (null o)) 'bad (vec 'pp o))))
+      ((and (eq (xaw-tag a) 'ro) (not (null k)) (fx>= (fx+ (at a 2) k) 0) (fx< (fx+ (at a 2) k) 1073741824)) (vec 'ro (at a 1) (fx+ (at a 2) k)))
+      ((and (eq (xaw-tag a) 'k) (fixnump (at a 1)) (not (null k)) (fx< (at a 1) 576460752303423488) (fx> (at a 1) -576460752303423488) (fx< k 576460752303423488) (fx> k -576460752303423488))
+       (vec 'k (fx+ (at a 1) k)))
+      (t (xaw-mult a b)))))
+
+;; Ordinary register instruction `ins` between `pv` and `nx`.
+(def- xaw-alu ((st vec) (cx vec) (ins list) (nx list) (pv list)) -> any
+  (let* ((op (car ins))
+         (os (at (at cx 0) 9))
+         (d (if (pairp (cdr ins)) (nth 1 ins) nil))
+         (s (if (fx>= (xav-list-len ins) 3) (nth 2 ins) nil)))
+    (bind (rm wm xr xw) (xav-amir-rw-masks ins)
+      (let* ((sg (xaw-scan-src-p ins pv)) (u (xaw-undef st (cond ((or (fx= op 78) (fx= op 139)) (xav-bitm s)) (sg (xav-bitm s)) (t rm)) 0 (or (xaw-copy-p op) (xaw-low-p op) (xaw-lo32-p op s)))))
+        (cond
+          ((and (not (null (member op '(24 27 163 280)))) (equal d s)) (xaw-set st d (vec 'k 0)))
+          ((fx= op 140)
+           (xaw-set st
+             (nth 2 ins)
+             (let ((x (xaw-reg st (nth 2 ins)))) (cond ((equal x 4) 4) ((or (xaw-part-p x) (xaw-stk-p x)) 2) (t 1)))))
+          ((and (fx= op 141) (not (null (xaw-reg st d))) (not (xaw-ad-p (xaw-reg st d)))) (xaw-set st d (vec 'u 255)))
+          ((and (fx= op 31) (fixnump s) (fx>= s 0) (fx<= s 2147483647) (fx< u 0) (not (xaw-ad-p (xaw-reg st d)))) (xaw-set st d (vec 'u s)))
+          ((fx= op 1) (xaw-set st d (xaw-reg st s)))
+          ((and (fx= op 52) (xaw-part-p (xaw-reg st 0))) "undefined register 0")
+          ((and (fx>= u 0) (not (fx= op 52))) (cat "undefined register " (str u)))
+          ((and (not (null (member op '(82 168 193)))) (equal d s)) (vec (at st 0) (xaw-xput (at st 1) d 3) (at st 2)))
+          ((not (fx= (fxand xr (fxxor 65535 (fxand (at st 1) 65535))) 0)) "read of a call-clobbered or uninitialized XMM register")
+          ((fx< (xaw-xstep (at st 1) ins xr xw) 0) "read of undefined upper bits of an XMM register")
+          ((and (xaw-low-p op) (fx>= (xaw-undef st rm 0 nil) 0)) (if (xaw-any-stk-p st rm 0) "stack address used in unsupported arithmetic" (xaw-set st d 4)))
+          ((and (fx= op 79) (equal (xaw-reg st s) 4)) (put st 1 (xaw-xput (at st 1) d 1)))
+          ((fx= op 80) (xaw-set st d (if (fx= (xaw-xl (at st 1) s) 1) 4 1)))
+          ((fx= op 4) (xaw-set st d (if (fixnump s) (vec 'k s) 1)))
+          ((and (fx= op 15) (stringp s) (xav-str-starts-with-p s "xbx_dr_")) (xaw-set st d (vec 'ro s 0)))
+          ((and (or (fx= op 78) (fx= op 139)) (not (xaw-stk-p (xaw-reg st s)))) (xaw-set st d (xaw-scan-val (xaw-reg st d) ins nx)))
+          ((or (fx= op 11) (fx= op 12) (fx= op 23) (fx= op 24))
+           (let ((x (xaw-add (xaw-reg st d) (if (or (fx= op 11) (fx= op 12)) (vec 'k s) (xaw-reg st s)) (or (fx= op 12) (fx= op 24)) os)))
+             (if (eq x 'bad) "stack address arithmetic outside a declared object" (xaw-set st d x))))
+          ((fx= op 76) (let ((x (xaw-join-v (xaw-reg st s) (if (and sg (null (xaw-reg st (nth 3 ins)))) 1 (xaw-reg st (nth 3 ins))) os))) (if (null x) "conditional move mixes a stack address with another value" (xaw-set st s x))))
+          ((and (not (fx= wm 0)) (xaw-any-stk-p st rm 0)) "stack address used in unsupported arithmetic")
+          ((and (not (fx= xw 0)) (xaw-any-stk-p st rm 0)) "stack address moved into an XMM register")
+          (t (vec (xaw-set-mask (at st 0) wm 0 1) (xaw-xstep (at st 1) ins xr xw) (at st 2))))))))
+;; `lea` forms.
+(def- xaw-lea ((st vec) (cx vec) (ins list) (m vec)) -> any
+  (let ((ad (xaw-addr st cx m)) (os (at (at cx 0) 9)))
+    (cond
+      ((stringp ad) ad)
+      ((and (fx= (car ins) 287) (not (eq (car ad) 'mem))) "32-bit lea of a stack address")
+      ((eq (car ad) 'exact)
+       (if (null (xaw-obj-at os (cdr ad) (cdr ad) 0)) "address of frame memory outside every declared object" (xaw-set st (nth 1 ins) (vec 'sp (cdr ad)))))
+      ((eq (car ad) 'obj) (xaw-set st (nth 1 ins) (vec 'pp (cdr ad))))
+      (t (xaw-set st (nth 1 ins) (if (and (fx= (car ins) 14) (not (null (xaw-tag (xaw-reg st (nth 2 ins)))))) (xaw-add (xaw-reg st (nth 2 ins)) (vec 'k (nth 3 ins)) nil os) 1))))))
+
+;; Win64 argument register of integer slot `p`.
+(def xaw-arg-reg ((p i64)) -> i64 (case p (0 1) (1 2) (2 8) (else 9)))
+;; Check outgoing slots `ss` from position `p`: each needs a defined value of its class, and a stack pointer must be a
+;; borrow that stays inside one object. Returns nil or an error string.
+(def- xaw-args ((st vec) (cx vec) (ss list) (p i64)) -> any
+  (if (null ss) nil
+    (let* ((s (car ss)) (os (at (at cx 0) 9)) (fp (or (eq s 's) (eq s 'd))) (a (fx+ 32 (fx* 8 (fx- p 4))))
+           (x (cond ((fx>= p 4) (xaw-slot-val (at st 2) a (if (eq s 's) 4 8))) (fp (if (fx< (xaw-xl (at st 1) p) (if (eq s 's) 1 2)) nil 1)) (t (xaw-reg st (xaw-arg-reg p)))))
+           (n (if (and (pairp s) (eq (car s) 'slice)) (if (fx>= p 3) (xaw-slot-val (at st 2) (fx+ a 8) 8) (xaw-reg st (xaw-arg-reg (fx+ p 1)))) nil))
+           (len (cond ((not (pairp s)) 0) ((eq (car s) 'ptr) (nth 1 s)) ((and (eq (xaw-tag n) 'k) (fixnump (at n 1))) (fx* (at n 1) (nth 1 s))) (t 0))))
+      (cond
+        ((xaw-part-p x) (cat "argument slot " (str p) " is undefined at a call"))
+        ((and fp (xaw-ad-p x)) (cat "address passed in floating-point argument slot " (str p)))
+        ((and (xaw-stk-p x) (not (pairp s))) (cat "stack address passed in integer argument slot " (str p)))
+        ((and (eq (xaw-tag x) 'sp) (or (fx< len 0) (let ((o (xaw-obj-at os (at x 1) (fx+ (at x 1) len) 0))) (or (null o) (and (fx> len 0) (fx> (fx+ (at x 1) len) (cdr (cdr (cdr o))))))))) (cat "stack borrow in argument slot " (str p) " leaves its object"))
+        (t (xaw-args st cx (cdr ss) (fx+ p 1)))))))
+;; Direct call: check arguments and home space, then apply the Win64 clobbers and define the return lanes.
+(def- xaw-call ((st vec) (cx vec) (tgt str)) -> any
+  (let* ((r (at cx 0)) (sg (get-or (at cx 1) tgt nil)))
+    (if (null sg) (cat "call to undeclared target " tgt)
+      (let* ((n (xav-list-len (at sg 0))) (ar (fx+ 32 (if (fx> n 4) (fx* 8 (fx- n 4)) 0))) (sv (at r 4)) (os (at r 9)) (e (xaw-args st cx (at sg 0) 0)) (rl (at sg 1)))
+        (cond
+          ((or (fx> ar (at r 3)) (and (pairp sv) (fx< (cdr (car sv)) ar)) (and (pairp os) (fx< (car (car os)) ar))) "home space or outgoing arguments overlap other frame storage")
+          ((not (null e)) e)
+          (t (let* ((rs (xaw-set-mask (at st 0) 3847 0 nil)) (r1 (if (eq (car rl) 'i) (put rs 0 1) rs)) (two (and (pairp (cdr rl)) (eq (nth 1 rl) 'i)))
+                    (r2 (if two (put r1 (if (eq (car rl) 'i) 2 0) 1) r1)) (fl (xav-list-fold (lambda ((a list) q) -> list (if (eq q 'i) a (append a (list q)))) nil rl)))
+               (vec r2 (xaw-fp-lanes (fxand (at st 1) 281204389642176) fl 0) (xaw-gran (at st 2) 0 (fxshr ar 2) nil)))))))))
+;; XMM mask `m` with floating-point lanes `fl` defined in ascending registers from `r`.
+(def- xaw-fp-lanes ((m i64) (fl list) (r i64)) -> i64 (if (null fl) m (xaw-fp-lanes (xaw-xput m r (if (eq (car fl) 's) 1 2)) (cdr fl) (fx+ r 1))))
+;; Error when a declared return lane is undefined at an exit, or nil.
+(def- xaw-ret-err ((st vec) (rl list) (gi i64) (fi i64)) -> any
+  (cond
+    ((null rl) nil)
+    ((not (eq (car rl) 'i)) (if (fx< (xaw-xl (at st 1) fi) (if (eq (car rl) 's) 1 2)) (cat "return lane xmm" (str fi) " is undefined") (xaw-ret-err st (cdr rl) gi (fx+ fi 1))))
+    ((xaw-part-p (xaw-reg st gi)) (cat "return register " (str gi) " is undefined"))
+    ((xaw-stk-p (xaw-reg st gi)) "stack address returned")
+    (t (xaw-ret-err st (cdr rl) 2 fi))))
+;; `st` on the fall-through edge of the conditional branch at index `i` of `v`: `cmp r, N` with `ja`, `jae`, `jg` or `jge`
+;; taken elsewhere bounds `r`, `test r, r` with `js` shows that it is not negative, and a remainder check bounds the
+;; register that was subtracted. Registers that hold a copy get the same bound.
+(def- xaw-refine ((st vec) (v vec) (i i64)) -> vec
+  (let* ((cp (at v (fx- i 1))) (br (at v i)) (op (car cp)) (rg (if (or (fx= op 10) (fx= op 28)) (nth 1 cp) -1)) (cc (nth 1 br)) (n (if (fx= op 10) (nth 2 cp) -1)) (rm (xaw-rem-bound v i)))
+    (cond
+      ((not (null rm)) (if (null (xaw-ub (xaw-reg st (car rm)))) st (xaw-refine-regs st (xaw-same-back v (fx- i 2) (car rm) 0 (fxshl 1 (car rm))) (cdr rm) 0)))
+      ((fx< rg 0) st)
+      (t
+       (let* ((nn (not (null (xaw-ub (xaw-reg st rg)))))
+              (b (cond ((fx= op 28) (if (and (equal (nth 2 cp) rg) (equal cc "s")) -1 -2)) ((not (and (fixnump n) (fx>= n 0))) -2)
+                       ((or (equal cc "a") (and nn (equal cc "g"))) n) ((and (fx> n 0) (or (equal cc "ae") (and nn (equal cc "ge")))) (fx- n 1)) (t -2))))
+         (if (fx= b -2) st (xaw-refine-regs st (xaw-same-back v (fx- i 2) rg 0 (fxshl 1 rg)) b 0)))))))
+;; Lower the bound of each register of mask `m` from `r` up to `b` (-1: not negative), keeping constants, multiples and
+;; tighter bounds.
+(def- xaw-refine-regs ((st vec) (m i64) (b i64) (r i64)) -> vec
+  (if (fx>= r 16) st
+    (let* ((x (xaw-reg st r)) (u (xaw-ub x)))
+      (xaw-refine-regs (if (and (not (fx= (fxand m (fxshl 1 r)) 0)) (or (equal x 1) (and (eq (xaw-tag x) 'u) (fx>= b 0) (or (fx< u 0) (fx> u b))))) (xaw-set st r (vec 'u b)) st) m b (fx+ r 1)))))
+;; `(r . K - N)` when branch `i` ends `mov a, K; sub a, r; cmp a, N; jl`, else nil: falling through means `r <= K - N` as
+;; signed words.
+(def- xaw-rem-bound ((v vec) (i i64)) -> any
+  (let* ((cp (at v (fx- i 1))) (a (if (fx= (car cp) 10) (nth 1 cp) -1)) (n (if (fx< a 0) nil (nth 2 cp))))
+    (if (not (and (equal (nth 1 (at v i)) "l") (fixnump n) (fx> n 0) (fx< n 1073741824))) nil
+      (let* ((j (xaw-def-ix v (fx- i 2) a)) (sb (if (fx< j 0) '(0) (at v j))) (r (if (fx= (car sb) 24) (nth 2 sb) -1)) (k (if (or (fx< r 0) (equal r a)) -1 (xaw-def-ix v (fx- j 1) a))) (mv (if (fx< k 0) '(0) (at v k))))
+        (if (and (fx= (car mv) 4) (fixnump (nth 2 mv)) (fx>= (nth 2 mv) n) (fx< (nth 2 mv) 1073741824) (fx<= (xaw-def-ix v (fx- i 2) r) j)) (cons r (fx- (nth 2 mv) n)) nil)))))
+;; Index of the last write of register `q` at or before `i` in the same run, or -1; a run that starts before any write also
+;; gives -1.
+(def- xaw-def-ix ((v vec) (i i64) (q i64)) -> i64
+  (let ((ins (if (fx< i 1) '(0) (at v i))))
+    (if (xaw-stop-p ins) -1 (bind (_r w _xr _xw) (xav-amir-rw-masks ins) (if (fx= (fxand w (fxshl 1 q)) 0) (xaw-def-ix v (fx- i 1) q) i)))))
+;; Run straight-line code from index `i`; `lm` maps label index to joined entry state and `wl` lists label indices to
+;; (re)visit. Returns `(cons lm wl)` or an error string.
+(def- xaw-run ((cx vec) (i i64) (st vec) (lm map) (wl list)) -> any
+  (let* ((r (at cx 0)) (v (at r 1)) (nm (at r 0)) (w (cat nm "@" (str i) ": ")))
+    (cond
+      ((fx>= i (vec-len v)) (cat nm ": control falls off the end of the function"))
+      ((has (at r 13) i)
+       (let ((e (xaw-ret-err st (at r 8) 0 0))) (if (null e) (cons lm wl) (cat w e))))
+      (t
+       (let* ((ins (at v i)) (op (car ins)))
+         (cond
+           ((fx= op 0) (xaw-flow cx i st lm wl))
+           ((fx= op 48) (cons lm wl))
+           ((or (fx= op 7) (fx= op 8)) (xaw-flow cx (get (at r 10) (nth 1 ins)) st lm wl))
+           ((and (or (fx= op 5) (fx= op 6)) (stringp (xaw-fl-err (at st 3) ins))) (cat w (xaw-fl-err (at st 3) ins)))
+           ((or (fx= op 5) (fx= op 6)) (let ((f (xaw-flow cx (get (at r 10) (nth 2 ins)) st lm wl))) (xaw-run cx (fx+ i 1) (xaw-refine st v i) (car f) (cdr f))))
+           ((and (fx= op 9) (equal (nth 1 ins) "rt_prim_oob")) (if (fx< (at r 3) 32) (cat w "trap call without home space") (cons lm wl)))
+           (t (let ((n (xaw-step cx i st))) (if (stringp n) (cat w n) (xaw-run cx (fx+ i 1) n lm wl))))))))))
+;; True when `nx` is the conditional move that replaces the destination of bit scan `ins` for a zero source.
+(def- xaw-guard-p ((ins list) (nx list)) -> bool
+  (and (fx= (car nx) 76) (equal (nth 1 nx) "e") (equal (nth 2 nx) (nth 1 ins)) (not (equal (nth 3 nx) (nth 1 ins)))))
+;; True when conditional move `ins` takes the result of bit scan `pv` only for a nonzero source, so an old destination that
+;; the scan left alone is never read.
+(def- xaw-scan-src-p ((ins list) (pv list)) -> bool
+  (and (fx= (car ins) 76) (equal (nth 1 ins) "ne") (or (fx= (car pv) 78) (fx= (car pv) 139)) (equal (nth 3 ins) (nth 1 pv)) (not (equal (nth 2 ins) (nth 3 ins)))))
+;; Destination of bit scan `ins` whose old value is `x`: `bsf`/`bsr` leave it unchanged for a zero source. It is defined
+;; when `x` is a plain word or when the conditional move `nx` right after replaces exactly that case.
+(def- xaw-scan-val (x (ins list) (nx list)) -> any
+  (cond ((xaw-guard-p ins nx) 1) ((or (xaw-part-p x) (xaw-stk-p x)) nil) (t 1)))
+;; State after instruction `i` (no label, branch, trap or epilogue) from `st`, or an error string.
+(def- xaw-step ((cx vec) (i i64) (st vec)) -> any
+  (let* ((v (at (at cx 0) 1)) (ins (at v i)) (e (xaw-fl-err (at st 3) ins)) (n (if (null e) (xaw-step-regs cx i st) e)))
+    (if (stringp n) n (vec (at n 0) (at n 1) (at n 2)
+                          (if (and (xaw-low-p (car ins)) (not (fx= (car ins) 62)) (equal (xaw-reg n (nth 1 ins)) 4)) 31 (xaw-fl-step (at st 3) ins))))))
+;; The same without the status flags.
+(def- xaw-step-regs ((cx vec) (i i64) (st vec)) -> any
+  (let* ((v (at (at cx 0) 1)) (ins (at v i)) (m (xaw-mem ins)))
+    (cond ((fx= (car ins) 9) (xaw-call st cx (str (nth 1 ins)))) ((null m) (xaw-alu st cx ins (if (fx< (fx+ i 1) (vec-len v)) (at v (fx+ i 1)) '(0)) (at v (fx- i 1))))
+          ((fx= (at m 5) 0) (xaw-lea st cx ins m)) (t (xaw-mem-step st cx ins m)))))
+;; Join `st` into label index `j` and queue it when its state changed.
+(def- xaw-flow ((cx vec) (j i64) (st vec) (lm map) (wl list)) -> any
+  (let* ((old (get-or lm j nil)) (n (xaw-join old st (at (at cx 0) 9)))) (if (equal old n) (cons lm wl) (cons (put lm j n) (cons j wl)))))
+;; Drain the worklist; returns the joined entry state of each reached label index, or an error string.
+(def- xaw-drain ((cx vec) (x any) (fuel i64)) -> any
+  (cond
+    ((stringp x) x)
+    ((null (cdr x)) (car x))
+    ((fx<= fuel 0) (cat (at (at cx 0) 0) ": dataflow budget exhausted"))
+    (t (xaw-drain cx (xaw-run cx (fx+ (car (cdr x)) 1) (get (car x) (car (cdr x))) (car x) (cdr (cdr x))) (fx- fuel 1)))))
+;; Entry state: only the declared register arguments are defined, and no status flag is.
+(def- xaw-entry ((ss list) (p i64) (rs vec) (x i64)) -> vec
+  (cond
+    ((or (null ss) (fx>= p 4)) (vec rs x (map) 31))
+    ((or (eq (car ss) 's) (eq (car ss) 'd)) (xaw-entry (cdr ss) (fx+ p 1) rs (xaw-xput x p (if (eq (car ss) 's) 1 2))))
+    (t (xaw-entry (cdr ss) (fx+ p 1) (put rs (xaw-arg-reg p) 1) x))))
+(def- xaw-start ((r vec)) -> vec (xaw-entry (at r 7) 0 (vec nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil) 0))
+;; Label states of record `r` against signatures `sigs`, or an error string.
+(def- xaw-flow-map ((r vec) (sigs map)) -> any
+  (let ((cx (vec r sigs))) (xaw-drain cx (xaw-run cx (at r 5) (xaw-start r) (map) nil) (fx+ 256 (fx* 64 (vec-len (at r 1)))))))
+
+;;; ============================================================================
+;;; 4. Module checks and native frame sizes
+;;; ============================================================================
+
+;; Parse every dump entry; returns the ordered records or an error string.
+(def- xaw-fns ((fes any) (ext bool) (seen map) (acc list)) -> any
+  (if (not (pairp fes)) (reverse acc)
+    (let ((r (xaw-fn (car fes) ext)))
+      (cond ((stringp r) r) ((has seen (at r 0)) (cat (at r 0) ": duplicate function"))
+            ((and (not (equal (at r 0) "xa_fs_chkstk")) (not (equal (nth 2 (car fes)) (fx+ (xaw-frame-bytes r) (xaw-trap-bytes (at r 1) 0))))) (cat (at r 0) ": declared stack bytes differ from the frame"))
+            (t (xaw-fns (cdr fes) ext (put seen (at r 0) t) (cons r acc)))))))
+;; Read-only tables `((label offset size) ...)` of dump entry `fe`.
+(def- xaw-ro-tables ((fe any)) -> any (cdr (xaw-field (cdr (nth 2 (nth 6 fe))) "rdata")))
+;; Read-only tables of the module, which only the first dump entry of `form` may list, or an error string.
+(def xaw-ro-list ((form list)) -> any
+  (let ((ts (xaw-ro-tables (car (nth 4 form)))))
+    (cond ((not (null (xav-list-fold (lambda ((z any) fe) -> any (or z (xaw-ro-tables fe))) nil (cdr (nth 4 form))))) "read-only tables listed outside the first function")
+          ((xav-list-fold (lambda ((ok bool) x) -> bool (and ok (pairp x) (fx= (xav-list-len x) 3) (stringp (nth 0 x)) (fixnump (nth 1 x)) (fx>= (nth 1 x) 0) (fixnump (nth 2 x)) (fx> (nth 2 x) 0))) t ts) ts)
+          (t "malformed read-only table entry"))))
+;; Object symbols that records `rs` (without the helper), tables `ts` and the static rows of dump tail `xs` define.
+(def- xaw-def-names ((rs list) (ts list) (xs any)) -> list
+  (let* ((n0 (xav-list-fold (lambda ((a list) r) -> list (if (equal (at r 0) "xa_fs_chkstk") a (cons (at r 14) a))) nil rs)) (n1 (xav-list-fold (lambda ((a list) x) -> list (cons (nth 0 x) a)) n0 ts)))
+    (xav-list-fold (lambda ((a list) q) -> list (cons (if (pairp q) (nth 1 (xaw-field (nth 4 q) "sym")) nil) a)) n1 (cdr (xaw-field xs "sdata-table")))))
+;; Error when a defined name of `ns` is malformed, repeated, or owned by something else according to `m`, or nil. Relocations
+;; and the object's symbol table identify storage and code by these names, so each must mean exactly one thing.
+(def- xaw-names-err ((ns list) (m map)) -> any
+  (if (null ns) nil
+    (let ((n (car ns)))
+      (cond ((not (and (stringp n) (fx> (len n) 0) (xaw-all-p n 0 (len n) "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-"))) (cat "invalid symbol name " (format-sexp n)))
+            ((xav-str-starts-with-p n "xa_leafsig_") (cat "symbol " n " has the name of an ABI companion"))
+            ((has m n) (cat "symbol " n " " (get m n)))
+            (t (xaw-names-err (cdr ns) (put m n "is defined twice")))))))
+;; Names no definition may take: sections, the probe helper, the trap target of policy `tm`, and the imports `exts`.
+(def- xaw-taken ((exts any) (tm any)) -> map
+  (let* ((m0 (xav-list-fold (lambda ((m map) n) -> map (put m n "has the name of a section")) (map) '(".text" ".rdata" ".data" ".bss" ".xdata" ".pdata" ".drectve")))
+         (m1 (put (put m0 "xa_fs_chkstk" "has the name of the probe helper") "rt_prim_oob" "has the name of the trap target")) (ts (xaw-trap-sym tm)) (m2 (if (stringp ts) (put m1 ts "has the name of the trap target") m1)))
+    (if (mapp exts) (map-fold (lambda ((m map) k _x) -> map (put m k "is also an import")) m2 exts) m2)))
+;; Error in the symbols of dump `form` with records `rs`, or nil.
+(def- xaw-syms-err ((form list) (rs list) (exts any) (tm any)) -> any
+  (let ((ts (xaw-ro-list form)))
+    (if (stringp ts) ts (xaw-names-err (xaw-def-names rs ts (xaw-drop form 5)) (xaw-taken exts tm)))))
+;; Call signatures `{name -> #(slots return-lanes)}` of the module's functions and the policy's imports.
+(def- xaw-sigs ((rs list) (exts any)) -> map
+  (let ((m (if (mapp exts) (map-fold (lambda ((m map) k x) -> map (put m k (vec (xaw-letters (at x 0) 0 nil) (xaw-letters (at x 1) 0 nil)))) (map) exts) (map))))
+    (xav-list-fold (lambda ((m map) r) -> map (if (equal (at r 0) "xa_fs_chkstk") m (put m (at r 0) (vec (at r 7) (at r 8))))) m rs)))
+;; Label states of every function of `rs` except the helper, as `{name -> states}`, or the first dataflow error.
+(def- xaw-flows ((rs list) (sigs map) (acc map)) -> any
+  (if (null rs) acc
+    (let ((nm (at (car rs) 0)))
+      (if (equal nm "xa_fs_chkstk") (xaw-flows (cdr rs) sigs acc)
+        (let ((e (xaw-flow-map (car rs) sigs))) (if (stringp e) e (xaw-flows (cdr rs) sigs (put acc nm e))))))))
+;; Error when the helper is present without a caller or missing with one, or nil.
+(def- xaw-helper-err ((rs list) (n i64) (used bool)) -> any
+  (cond
+    ((null rs) (cond ((and used (fx= n 0)) "xa_fs_chkstk is called but not defined") ((and (not used) (fx> n 0)) "xa_fs_chkstk is defined but never called") (t nil)))
+    ((equal (at (car rs) 0) "xa_fs_chkstk") (xaw-helper-err (cdr rs) (fx+ n 1) used))
+    (t (xaw-helper-err (cdr rs) n (or used (at (car rs) 6))))))
+;; Bytes one activation of `r` uses: return address, pushes and frame.
+(def- xaw-frame-bytes ((r vec)) -> i64 (fx+ 8 (fx+ (fx* 8 (xav-list-len (at r 2))) (at r 3))))
+;; Return address pushed by an external trap call of `v`: 8 bytes, or 0 without one.
+(def- xaw-trap-bytes ((v vec) (i i64)) -> i64 (cond ((fx>= i (vec-len v)) 0) ((equal (at v i) '(9 "rt_prim_oob")) 8) (t (xaw-trap-bytes v (fx+ i 1)))))
+;; Stack bytes of one activation of each function, trap call included. The shared budget pass charges these instead of the
+;; larger bridged frames. `xa_fs_chkstk` is absent: it runs before the frame is allocated and stays inside it.
+(def- xaw-native-stk ((rs list)) -> map
+  (xav-list-fold (lambda ((m map) r) -> map (if (equal (at r 0) "xa_fs_chkstk") m (put m (at r 0) (fx+ (xaw-frame-bytes r) (xaw-trap-bytes (at r 1) 0))))) (map) rs))
+
+;;; ============================================================================
+;;; 5. Static addresses left in volatile registers
+;;; ============================================================================
+;;; The bridge clears argument registers at exits, so the generic passes cannot see what a Win64 callee really leaves
+;;; there: whatever it did not write still belongs to its caller. This pass follows origins through the native code. An
+;;; origin mask has bit R for the entry value of register R, bit 16+K for the entry value of stack argument K, and bit 40
+;;; for a static address. State: `#(regs slots)`, `slots` mapping a 4-byte frame granule to its mask, with key -1 for all
+;;; values stored to memory outside the spill slots.
+
+;; Origins of the frame bytes `[a, a+w)` of record `r` in state `st`.
+(def- xaw-org-load ((st vec) (r vec) (a i64) (w i64)) -> i64
+  (let ((in0 (fx+ (at r 3) (fx+ 40 (fx* 8 (xav-list-len (at r 2)))))))
+    (if (fx>= a in0) (fxshl 1 (fx+ 20 (fxshr (fx- a in0) 3)))
+      (xaw-org-slots (at st 1) (fxshr a 2) (fxshr (fx+ (fx+ a w) 3) 2) (if (null (xaw-obj-at (at r 9) a (fx+ a w) 0)) 0 (get-or (at st 1) -1 0))))))
+;; Union of granules `[g, e)` onto `m`.
+(def- xaw-org-slots ((s map) (g i64) (e i64) (m i64)) -> i64 (if (fx>= g e) m (xaw-org-slots s (fx+ g 1) e (fxor m (get-or s g 0)))))
+;; Union of the origins of the registers in mask `m`.
+(def- xaw-org-regs ((rs vec) (m i64) (i i64) (acc i64)) -> i64
+  (cond ((fx>= i 16) acc) ((fx= (fxand m (fxshl 1 i)) 0) (xaw-org-regs rs m (fx+ i 1) acc)) (t (xaw-org-regs rs m (fx+ i 1) (fxor acc (at rs i))))))
+;; State `st` after instruction `ins` (no call or branch) of record `r`; `sl` holds the static storage labels. A locked
+;; update adds the origins of the loaded word to those of the register it may leave unchanged: `rax` after a successful
+;; `cmpxchg`, or the upper bits of an 8/16-bit `xadd`/`xchg` operand.
+(def- xaw-org-step ((st vec) (r vec) (ins list) (sl map)) -> vec
+  (let* ((op (car ins)) (m (xaw-mem ins)) (kd (if (null m) -1 (at m 5))) (rs (at st 0)) (kr (if (fx= op 391) (nth 1 ins) (xav-x64-rmw-keep-reg ins))) (fr (and (not (null m)) (equal (at m 0) 4) (fx< (at m 1) 0))))
+    (bind (rm wm _xr _xw) (xav-amir-rw-masks ins)
+      (let* ((ld (cond (fr (xaw-org-load st r (at m 3) (at m 4))) ((fx>= kd 1) (get-or (at st 1) -1 0)) (t 0)))
+             (x (cond ((fx= op 15) (if (has sl (nth 2 ins)) 1099511627776 0))
+                      ((and (not (null (member op '(24 27 163 280)))) (equal (nth 1 ins) (nth 2 ins))) 0)
+                      ((fx>= kr 0) (fxor ld (at rs kr))) ((fx>= kd 1) ld) (t (xaw-org-regs rs rm 0 0))))
+             (sv (if (and (or (fx= kd 3) (fx= kd 4)) (not (fx= op 142))) (at rs (nth 3 ins)) 0)) (a (if fr (at m 3) 0)) (rs1 (if (fx= wm 0) rs (xaw-set-mask rs wm 0 x))))
+        (cond
+          ((fx< kd 3) (vec rs1 (at st 1)))
+          ((and fr (null (xaw-obj-at (at r 9) a (fx+ a (at m 4)) 0)))
+           (vec rs1 (xaw-org-put (at st 1) (fxshr a 2) (fxshr (fx+ (fx+ a (at m 4)) 3) 2) (if (fx= kd 4) (fxor sv ld) sv))))
+          ((fx= sv 0) (vec rs1 (at st 1)))
+          (t (vec rs1 (put (at st 1) -1 (fxor sv (get-or (at st 1) -1 0))))))))))
+;; Set granules `[g, e)` to mask `x` (absent means 0).
+(def- xaw-org-put ((s map) (g i64) (e i64) (x i64)) -> map (if (fx>= g e) s (xaw-org-put (if (fx= x 0) (del s g) (put s g x)) (fx+ g 1) e x)))
+;; Volatile registers `rax rcx rdx r8..r11`.
+(def- xaw-vol () -> list '(0 1 2 8 9 10 11))
+;; Caller state after a call to a function with exit masks `sm`: every volatile register gets the callee's exit origins,
+;; translated through the caller's values at the call. Frame slots keep theirs: the callee may not write its caller's
+;; argument area, so a word passed there can still be reloaded.
+(def- xaw-org-call ((st vec) (sm vec)) -> vec
+  (let ((rs (at st 0))) (vec (xav-list-fold (lambda ((v vec) q) -> vec (put v q (xaw-org-subst (at sm q) st 0 0))) rs (xaw-vol)) (at st 1))))
+;; Callee mask `m` with each entry-value bit replaced by the caller's origins of that value.
+(def- xaw-org-subst ((m i64) (st vec) (i i64) (acc i64)) -> i64
+  (cond ((fx= (fxshr m i) 0) acc)
+        ((fx= (fxand m (fxshl 1 i)) 0) (xaw-org-subst m st (fx+ i 1) acc))
+        ((fx< i 16) (xaw-org-subst m st (fx+ i 1) (fxor acc (at (at st 0) i))))
+        ((fx< i 40) (let ((g (fxshr (fx+ 32 (fx* 8 (fx- i 20))) 2))) (xaw-org-subst m st (fx+ i 1) (xaw-org-slots (at st 1) g (fx+ g 2) acc))))
+        (t (fxor acc (fxshl 1 i)))))
+;; Run record `r` from index `i`. `cx` = `#(record signatures static-labels summaries)`, `w` = `#(label-states worklist
+;; exit-masks)`.
+(def- xaw-org-run ((cx vec) (i i64) (st vec) (w vec)) -> vec
+  (let* ((r (at cx 0)) (v (at r 1)))
+    (if (has (at r 13) i) (put w 2 (xav-list-fold (lambda ((x vec) q) -> vec (put x q (fxor (at x q) (at (at st 0) q)))) (at w 2) (xaw-vol)))
+      (let* ((ins (at v i)) (op (car ins)))
+        (cond
+          ((fx= op 0) (xaw-org-flow i st w))
+          ((or (fx= op 48) (equal ins '(9 "rt_prim_oob"))) w)
+          ((or (fx= op 7) (fx= op 8)) (xaw-org-flow (get (at r 10) (nth 1 ins)) st w))
+          ((or (fx= op 5) (fx= op 6)) (xaw-org-run cx (fx+ i 1) st (xaw-org-flow (get (at r 10) (nth 2 ins)) st w)))
+          ((fx= op 9) (xaw-org-run cx (fx+ i 1) (xaw-org-call st (get-or (at cx 3) (str (nth 1 ins)) (xaw-org-none))) w))
+          (t (xaw-org-run cx (fx+ i 1) (xaw-org-step st r ins (at cx 2)) w)))))))
+;; Sixteen empty masks.
+(def- xaw-org-none () -> vec (vec 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0))
+;; Join `st` into label index `j` and queue it when its state grew.
+(def- xaw-org-flow ((j i64) (st vec) (w vec)) -> vec
+  (let* ((old (get-or (at w 0) j nil))
+         (n (if (null old) st (vec (xaw-org-or (at old 0) (at st 0) 0) (map-fold (lambda ((m map) k x) -> map (put m k (fxor x (get-or m k 0)))) (at old 1) (at st 1))))))
+    (if (equal old n) w (vec (put (at w 0) j n) (cons j (at w 1)) (at w 2)))))
+(def- xaw-org-or ((a vec) (b vec) (i i64)) -> vec (if (fx>= i 16) a (xaw-org-or (put a i (fxor (at a i) (at b i))) b (fx+ i 1))))
+;; Drain the worklist; the masks only grow, so this ends. Returns the exit masks.
+(def- xaw-org-drain ((cx vec) (w vec)) -> vec
+  (if (null (at w 1)) (at w 2) (let ((j (car (at w 1)))) (xaw-org-drain cx (xaw-org-run cx (fx+ j 1) (get (at w 0) j) (put w 1 (cdr (at w 1))))))))
+;; Direct call targets of code `v`.
+(def- xaw-callees ((v vec) (i i64) (m map)) -> map
+  (if (fx>= i (vec-len v)) m (xaw-callees v (fx+ i 1) (if (fx= (car (at v i)) 9) (put m (str (nth 1 (at v i))) t) m))))
+;; Functions reachable from `nm`, callees first, onto `ac` = `(seen . reversed order)`.
+(def- xaw-org-order ((nm str) (rm map) (ac any)) -> any
+  (if (or (has (car ac) nm) (not (has rm nm)) (equal nm "xa_fs_chkstk")) ac
+    (let ((b (map-fold (lambda ((z any) k _x) -> any (xaw-org-order k rm z)) (cons (put (car ac) nm t) (cdr ac)) (xaw-callees (at (get rm nm) 1) 0 (map))))) (cons (car b) (cons (get rm nm) (cdr b))))))
+;; Exit masks of the records `os` (callees first); repeated until stable, which takes a second pass without recursion.
+(def- xaw-org-sums ((os list) (sigs map) (sl map) (sums map)) -> map
+  (let ((n (xav-list-fold (lambda ((m map) r) -> map
+             (let ((cx (vec r sigs sl m))) (put m (at r 0) (xaw-org-drain cx (xaw-org-run cx (at r 5) (vec (vec 1 2 4 8 16 32 64 128 256 512 1024 2048 4096 8192 16384 32768) (map)) (vec (map) nil (xaw-org-none)))))))
+             sums os)))
+    (if (equal n sums) sums (xaw-org-sums os sigs sl n))))
+;; Error when a public function may return with a static address in a volatile register other than its result, or when a
+;; module with static storage calls an import, or nil. `xs` is the dump tail that holds the static rows.
+(def- xaw-org-err ((rs list) (sigs map) (exts any) (xs any)) -> any
+  (let ((sl (xaw-static-lbls xs (map))))
+    (if (fx= (map-len sl) 0) nil
+      (let* ((rm (xav-list-fold (lambda ((m map) r) -> map (put m (at r 0) r)) (map) rs)) (os (reverse (cdr (xav-list-fold (lambda ((a any) r) -> any (xaw-org-order (at r 0) rm a)) (cons (map) nil) rs))))
+             (im (xav-list-fold (lambda ((z any) r) -> any
+                   (if (not (null z)) z (map-fold (lambda ((y any) k _x) -> any (if (or (not (null y)) (has rm k) (equal k "rt_prim_oob")) y (cat (at r 0) ": import " k " called from a module with static storage"))) nil (xaw-callees (at r 1) 0 (map))))) nil os)))
+        (if (not (null im)) im
+          (let ((sums (xaw-org-sums os sigs sl (map))))
+            (xav-list-fold (lambda ((z any) r) -> any
+              (let ((m (get sums (at r 0))) (g (if (null (member 'i (at r 8))) -1 0)))
+                (if (or (not (null z)) (not (at r 15))) z
+                  (xav-list-fold (lambda ((y any) q) -> any (if (or (not (null y)) (equal q g) (fx= (fxand (at m q) 1099511627776) 0)) y (cat (at r 0) ": static address may remain in volatile register " (str q) " at return"))) nil (xaw-vol)))))
+              nil os)))))))
+;; Labels of the `(sdata-table (label ...) ...)` rows in dump tail `xs`.
+(def- xaw-static-lbls ((xs any) (m map)) -> map
+  (cond ((not (pairp xs)) m)
+        ((and (pairp (car xs)) (equal (xav-air-id (car (car xs))) "sdata-table")) (xav-list-fold (lambda ((a map) q) -> map (if (pairp q) (put a (car q) t) a)) m (cdr (car xs))))
+        (t (xaw-static-lbls (cdr xs) m))))
+
+;;; ============================================================================
+;;; 6. ABI bridge to the generic passes
+;;; ============================================================================
+
+;; SysV location of each slot: `(g N)`, `(f N)`, `(m J)` for stack word J, or `(x)` for a floating-point slot past the eighth,
+;; which the synthetic signature leaves out: raw SysV leaves have at most eight. Section 3 has checked it, and in the bridged
+;; code its home holds another unknown floating-point value.
+(def- xaw-locs ((ss list) (g i64) (f i64) (j i64) (acc list)) -> list
+  (cond
+    ((null ss) (reverse acc))
+    ((or (eq (car ss) 's) (eq (car ss) 'd))
+     (if (fx< f 8) (xaw-locs (cdr ss) g (fx+ f 1) j (cons (list 'f f) acc)) (xaw-locs (cdr ss) g (fx+ f 1) j (cons '(x) acc))))
+    ((fx< g 6) (xaw-locs (cdr ss) (fx+ g 1) f j (cons (list 'g g) acc)))
+    (t (xaw-locs (cdr ss) (fx+ g 1) f (fx+ j 1) (cons (list 'm j) acc)))))
+;; SysV integer argument register `g`.
+(def- xaw-sysv-reg ((g i64)) -> i64 (case g (0 7) (1 6) (2 2) (3 1) (4 8) (else 9)))
+;; Number of stack words in locations `ls`.
+(def- xaw-mem-words ((ls list)) -> i64 (xav-list-fold (lambda ((a i64) l) -> i64 (if (eq (car l) 'm) (fx+ a 1) a)) 0 ls))
+;; Round up to 16.
+(def- xaw-up16 ((n i64)) -> i64 (fxand (fx+ n 15) -16))
+;; Copies from incoming SysV argument locations to the Win64 homes: stack slots first, then registers from the last
+;; position down, so no copy overwrites a later source. `sh` is the `rbp` offset of incoming slot 4, and `hm` maps a slot
+;; to the register that holds it instead. Emitted reversed.
+(def- xaw-in-stack ((ls list) (ss list) (p i64) (sh i64) (hm map) (acc list)) -> list
+  (cond
+    ((null ls) acc)
+    ((fx< p 4) (xaw-in-stack (cdr ls) (cdr ss) (fx+ p 1) sh hm acc))
+    ((has hm p) (xaw-in-stack (cdr ls) (cdr ss) (fx+ p 1) sh hm (cons (list 1 (get hm p) (xaw-sysv-reg (nth 1 (car ls)))) acc)))
+    (t (let* ((l (car ls)) (d (fx+ sh (fx* 8 (fx- p 4)))))
+         (xaw-in-stack (cdr ls) (cdr ss) (fx+ p 1) sh hm
+           (case (car l)
+             (g (cons (list 3 5 d (xaw-sysv-reg (nth 1 l))) acc))
+             (f (cons (list 96 5 d (nth 1 l)) acc))
+             (x (cons (list 96 5 d 7) acc))
+             (else (cons (list 3 5 d 11) (cons (list 2 11 5 (fx+ 16 (fx* 8 (nth 1 l)))) acc)))))))))
+(def- xaw-in-regs ((ls list) (p i64) (acc list)) -> list
+  (if (or (null ls) (fx>= p 4)) acc
+    (let* ((l (car ls)) (ins (if (eq (car l) 'g) (list 1 (xaw-arg-reg p) (xaw-sysv-reg (nth 1 l))) (list 152 p (nth 1 l)))) (rest (xaw-in-regs (cdr ls) (fx+ p 1) acc)))
+      (cons ins rest))))
+;; Copies from Win64 outgoing locations to SysV ones before the call at index `i` of `v`: registers in ascending order, then
+;; stack words through `r11` from the frame alone. `s0` is the `rbp` offset of body `rsp`, `st` the state before the call
+;; (nil in unreachable code) and `bad` the registers the copies emitted so far overwrote. A stack word that SysV passes in a register comes
+;; from any register that still holds it, or from the copy of such an argument register that this call already made (`mv`,
+;; pairs `(from . to)`), so its proven bounds stay visible; a known address or constant is recomputed, and a bound that
+;; this pass has proven is stated again. Emitted reversed.
+(def- xaw-out ((ls list) (ss list) (p i64) (s0 i64) (st any) (v vec) (i i64) (mem-p bool) (bad i64) (mv list) (acc list)) -> list
+  (if (null ls) acc
+    (let* ((l (car ls)) (o (fx+ 32 (fx* 8 (fx- p 4)))) (a (fx+ s0 o)) (mm (eq (car l) 'm)) (x (cond ((or (null st) (eq (car ss) 's) (eq (car ss) 'd)) nil) ((fx< p 4) (xaw-reg st (xaw-arg-reg p))) (t (xaw-slot-val (at st 2) o 8))))
+           (chk (lambda ((a list)) -> list (if (and (eq (xaw-tag x) 'u) (fx>= (at x 1) 0)) (xaw-bound-check (xaw-sysv-reg (nth 1 (car ls))) (at x 1) "a" a) a)))
+           (j (if (or (fx< p 4) mem-p (not (eq (car l) 'g))) -1 (xaw-store-ix v (fx- i 1) o))) (same (if (fx< j 0) 0 (xaw-same-regs v j i))) (s0r (xaw-low-bit (fxand same (fxxor bad 65535)) 0))
+           (src (if (fx>= s0r 0) s0r (xav-list-fold (lambda ((z i64) q) -> i64 (if (fx= (fxand same (fxshl 1 (car q))) 0) z (cdr q))) -1 mv)))
+           (ld (lambda ((q i64)) -> list
+                 (cond ((xaw-exact-p x) (xaw-remat x q s0 acc)) ((fx>= src 0) (cons (list 1 q src) (xaw-unstore acc (list 3 5 a (nth 3 (at v j))) nil)))
+                       ((and (eq (xaw-tag x) 'k) (fixnump (at x 1))) (cons (list 4 q (at x 1)) acc)) (t (cons (list 2 q 5 a) acc)))))
+           (q (if (eq (car l) 'g) (xaw-sysv-reg (nth 1 l)) 11)) (go (eq mm mem-p)))
+      (xaw-out (cdr ls) (cdr ss) (fx+ p 1) s0 st v i mem-p (if (and go (or mm (eq (car l) 'g))) (fxor bad (fxshl 1 q)) bad)
+        (if (and go (eq (car l) 'g) (fx< p 4)) (cons (cons (xaw-arg-reg p) q) mv) mv)
+        (cond
+          ((not go) acc)
+          (mm (cons (list 3 4 (fx* 8 (nth 1 l)) 11) (ld 11)))
+          ((eq (car l) 'g) (chk (if (fx< p 4) (cons (list 1 q (xaw-arg-reg p)) acc) (ld q))))
+          ((fx< p 4) (if (fx= p (nth 1 l)) acc (cons (list 152 (nth 1 l) p) acc)))
+          (t (cons (list (if (eq (car ss) 's) 114 95) (if (eq (car l) 'x) 15 (nth 1 l)) 5 a) acc)))))))
+;; `acc` without the most recent instruction `ins`: the store of an outgoing word that now travels in a register. Nothing
+;; between it and the call reads the slot, and the native pass makes the slot undefined after the call.
+(def- xaw-unstore ((acc list) (ins list) (pre list)) -> list
+  (cond ((null acc) (reverse pre)) ((equal (car acc) ins) (xav-list-fold (lambda ((a list) x) -> list (cons x a)) (cdr acc) pre)) (t (xaw-unstore (cdr acc) ins (cons (car acc) pre)))))
+;; Lowest register of mask `m` from `r` up, or -1.
+(def- xaw-low-bit ((m i64) (r i64)) -> i64 (cond ((fx>= r 16) -1) ((not (fx= (fxand m (fxshl 1 r)) 0)) r) (t (xaw-low-bit m (fx+ r 1)))))
+;; True when `ins` ends the straight-line run that the backward searches stay in. They may cross a conditional branch: until
+;; a label, code after it is reached only by falling through.
+(def- xaw-stop-p ((ins list)) -> bool (let ((op (car ins))) (or (fx= op 0) (and (fx>= op 7) (fx<= op 9)) (fx= op 21) (fx= op 48) (fx= op 75))))
+;; Index of the last 8-byte store to outgoing slot `rsp + o` at or before `i` in the same block, with no other access to the
+;; slot after it, or -1. The bridge may delete that store, so the search also ends at a conditional branch, whose other
+;; side could read the slot.
+(def- xaw-store-ix ((v vec) (i i64) (o i64)) -> i64
+  (let ((ins (if (fx< i 1) '(0) (at v i))))
+    (cond ((or (xaw-stop-p ins) (fx= (car ins) 5) (fx= (car ins) 6)) -1) ((and (fx= (car ins) 3) (equal (nth 1 ins) 4) (equal (nth 2 ins) o)) i)
+          ((let ((m (xaw-mem ins))) (and (not (null m)) (equal (at m 0) 4) (fx> (fx+ (at m 3) (at m 4)) o) (fx< (at m 3) (fx+ o 8)))) -1)
+          (t (xaw-store-ix v (fx- i 1) o)))))
+;; Registers that hold, just before index `e`, the value stored by the instruction at index `j`.
+(def- xaw-same-regs ((v vec) (j i64) (e i64)) -> i64
+  (let ((r (nth 3 (at v j)))) (xaw-same-fwd v (fx+ j 1) e (xaw-same-back v (fx- j 1) r 0 (fxshl 1 r)))))
+;; Add to `m` the registers equal to `r` through copies before the store; `wr` holds the registers written since.
+(def- xaw-same-back ((v vec) (i i64) (r i64) (wr i64) (m i64)) -> i64
+  (let ((ins (if (fx< i 1) '(0) (at v i))))
+    (if (xaw-stop-p ins) m
+      (let* ((mv (fx= (car ins) 1)) (d (if mv (nth 1 ins) -1)) (s (if mv (nth 2 ins) -1)) (free (lambda ((q i64)) -> bool (fx= (fxand wr (fxshl 1 q)) 0))))
+        (cond ((and mv (equal d r)) (if (free s) (fxor m (fxshl 1 s)) m))
+              (t (bind (_r w _xr _xw) (xav-amir-rw-masks ins)
+                   (if (not (fx= (fxand w (fxshl 1 r)) 0)) m (xaw-same-back v (fx- i 1) r (fxor wr w) (if (and mv (equal s r) (free d)) (fxor m (fxshl 1 d)) m))))))))))
+;; Follow the equal registers `m` forward from index `i` to `e`: a copy adds its destination and any other write removes it.
+(def- xaw-same-fwd ((v vec) (i i64) (e i64) (m i64)) -> i64
+  (if (fx>= i e) m
+    (let ((ins (at v i)))
+      (bind (_r w _xr _xw) (xav-amir-rw-masks ins)
+        (xaw-same-fwd v (fx+ i 1) e (if (and (fx= (car ins) 1) (not (fx= (fxand m (fxshl 1 (nth 2 ins))) 0))) (fxor m w) (fxand m (fxxor w 65535))))))))
+;; Base and displacement positions of a memory opcode.
+(def- xaw-mem-pos ((op i64)) -> any
+  (case op
+    ((2 14 38 81 95 97 114 135 143 245 261 388 391) '(2 . 3))
+    ((3 39 72 73 74 96 98 115 136 142 144 146 147 151 390 440 441 442 443 444 445 446) '(1 . 2))
+    ((40 42 44 120 187 196 197 210 246 247) '(2 . 4))
+    ((148 287) '(2 . 5))
+    (else '(1 . 4))))
+;; `ins` with positions `bp` and `dp` replaced (the displacement is appended when the form omits it).
+(def- xaw-put2 ((xs list) (i i64) (bp i64) (dp i64) b d) -> list
+  (cond ((null xs) (if (fx= i dp) (list d) nil)) ((fx= i bp) (cons b (xaw-put2 (cdr xs) (fx+ i 1) bp dp b d))) ((fx= i dp) (cons d (xaw-put2 (cdr xs) (fx+ i 1) bp dp b d)))
+        (t (cons (car xs) (xaw-put2 (cdr xs) (fx+ i 1) bp dp b d)))))
+;; Rewrite the `rsp` operand of `ins` onto `rbp`: frame bytes at `s0`, incoming slots (from `in0`) at `sh`.
+(def- xaw-rebase ((ins list) (s0 i64) (in0 i64) (sh i64)) -> list
+  (let ((m (xaw-mem ins)))
+    (if (or (null m) (not (equal (at m 0) 4))) ins
+      (let ((pp (xaw-mem-pos (car ins))) (a (at m 3))) (xaw-put2 ins 0 (car pp) (cdr pp) 5 (if (fx>= a in0) (fx+ sh (fx- a in0)) (fx+ s0 a)))))))
+;; Zero the Win64 argument registers that nothing in the body changes: they still hold the caller's own arguments, or a
+;; SysV argument that this ABI passes on the stack. What a real callee leaves in them is checked natively (section 5). `w` counts a call as changing every volatile register, so whatever a
+;; callee leaves behind stays visible, and `two` protects the second result in `rdx`.
+(def- xaw-zeros ((w i64) (two bool)) -> list
+  (xav-list-fold (lambda ((a list) r) -> list (if (or (not (fx= (fxand w (fxshl 1 r)) 0)) (and two (fx= r 2))) a (cons (list 163 r r) a))) nil '(1 2 8 9)))
+;; Register writes of body `v` from index `i`, a call writing the volatile registers.
+(def- xaw-body-wr ((v vec) (i i64) (n i64) (g i64)) -> i64
+  (if (fx>= i n) g
+    (bind (_r w _xr _xw) (xav-amir-rw-masks (at v i)) (xaw-body-wr v (fx+ i 1) n (fxor g (if (and (fx= (car (at v i)) 9) (not (equal (nth 1 (at v i)) "rt_prim_oob"))) 3847 w))))))
+;; Code, onto reversed `acc`, that puts tracked address `x` into register `q` (`s0` is the `rbp` offset of body `rsp`).
+(def- xaw-remat (x (q i64) (s0 i64) (acc list)) -> list
+  (if (eq (at x 0) 'sp) (cons (list 14 q 5 (fx+ s0 (at x 1))) acc)
+    (let ((a (cons (list 15 q (at x 1)) acc))) (if (fx= (at x 2) 0) a (cons (list 14 q q (at x 2)) a)))))
+;; True for an address the bridge recomputes wherever it is reloaded: one with an exact offset.
+(def- xaw-exact-p (x) -> bool (or (eq (xaw-tag x) 'sp) (eq (xaw-tag x) 'ro)))
+;; Register holding each incoming stack slot from `p` on that SysV passes in a register: `{slot -> register}`, from the
+;; registers `free` this function leaves alone (callee-saved ones, or `r10` when it also makes no call). Keeping it out of memory lets the generic passes follow a
+;; pointer argument. A slot stays in memory when the body reads it with anything but a plain load.
+(def- xaw-holds ((v vec) (i0 i64) (in0 i64) (ls list) (p i64) (free list) (m map)) -> map
+  (cond ((or (null ls) (null free)) m)
+        ((and (fx>= p 4) (eq (car (car ls)) 'g) (xaw-only-loads-p v i0 (fx+ in0 (fx* 8 (fx- p 4))))) (xaw-holds v i0 in0 (cdr ls) (fx+ p 1) (cdr free) (put m p (car free))))
+        (t (xaw-holds v i0 in0 (cdr ls) (fx+ p 1) free m))))
+;; True when every access of `v[i..)` to the slot at `rsp + a` is an 8-byte load.
+(def- xaw-only-loads-p ((v vec) (i i64) (a i64)) -> bool
+  (cond ((fx>= i (vec-len v)) t)
+        ((let ((m (xaw-mem (at v i)))) (and (not (null m)) (equal (at m 0) 4) (not (fx= (car (at v i)) 2)) (fx<= a (at m 3)) (fx< (at m 3) (fx+ a 8)))) nil)
+        (t (xaw-only-loads-p v (fx+ i 1) a))))
+;; True for an indexed access to a stack object. The bridge records each as `(al ins bits)`, taken out of the code again by
+;; `xaw-bridge`: bit 0 when the unscaled index is a proven multiple of the access width, bit 1 for a store of zero.
+(def- xaw-obj-sib-p ((ins list) (st vec)) -> bool
+  (let ((m (xaw-mem ins))) (and (not (null m)) (fx>= (at m 1) 0) (fx> (at m 4) 0) (not (fx= (at m 0) 4)) (xaw-stk-p (xaw-reg st (at m 0))))))
+(def- xaw-sib-bits ((ins list) (st vec)) -> i64
+  (let ((m (xaw-mem ins)))
+    (fxor (if (and (fx= (at m 2) 0) (fx>= (xaw-al (xaw-reg st (at m 1))) (at m 4))) 1 0) (if (and (fx= (at m 5) 3) (equal (xaw-reg st (nth 3 ins)) (vec 'k 0))) 2 0))))
+;; Restate, onto reversed `acc`, a bound that this pass has proven: compare `r` with `n` and trap on condition `cc`, which
+;; never happens. The generic passes lose such bounds in a spill slot or behind a subtraction. The compare replaces the status
+;; flags, so it may only stand where nothing reads the old ones (`xaw-fl-live-p`): it would hide undefined ones, and a later
+;; branch would seem to test `r`. A bound that is no 32-bit immediate is left out.
+(def- xaw-bound-check ((r i64) (n i64) (cc str) (acc list)) -> list (if (fx> n 2147483647) acc (cons (list 5 cc "rt_prim_oob") (cons (list 10 r n) acc))))
+;; Bridge the body from index `i` with abstract state `st` (nil in unreachable code). `fr` = `#(s0 in0 sh exit-reversed
+;; epilogue-length label-states context holds)`. An exact address never enters a bridged frame slot: its spill is dropped and
+;; each reload recomputes it, which is sound because the native pass rejects every other way to read such a slot.
+;; A bit scan first clears its destination when the old value is replaced right after or may never be read again. A copy or
+;; spill of an undefined register writes zero instead: the native pass rejects every use of such a value, so the generic passes
+;; need not ask where it came from.
+(def- xaw-body ((i i64) (st any) (fr vec) (acc list)) -> list
+  (let* ((cx (at fr 6)) (r (at cx 0)) (v (at r 1)) (s0 (at fr 0)))
+    (cond
+      ((fx>= i (vec-len v)) (reverse acc))
+      ((has (at r 13) i) (xaw-body (fx+ (fx+ i (at fr 4)) 1) nil fr (append (at fr 3) acc)))
+      (t
+       (let* ((ins (at v i)) (op (car ins)) (pl (lambda () -> list (cons (xaw-rebase ins s0 (at fr 1) (at fr 2)) acc))))
+         (cond
+           ((fx= op 0) (xaw-body (fx+ i 1) (get-or (at fr 5) i nil) fr (cons ins acc)))
+           ((fx= op 48) (xaw-body (fx+ i 1) nil fr (cons '(7 "rt_prim_oob") acc)))
+           ((or (fx= op 7) (fx= op 8) (equal ins '(9 "rt_prim_oob"))) (xaw-body (fx+ i 1) nil fr (cons ins acc)))
+           ((or (fx= op 5) (fx= op 6)) (xaw-body (fx+ i 1) (if (null st) nil (xaw-refine st v i)) fr
+              (let ((rm (xaw-rem-bound v i))) (if (or (null rm) (xaw-fl-live-p r (fx+ i 1) 32)) (cons ins acc) (xaw-bound-check (car rm) (cdr rm) "g" (cons ins acc))))))
+           (t
+            (let ((n (if (null st) nil (xaw-step cx i st))))
+              (xaw-body (fx+ i 1) n fr
+                (cond
+                  ((fx= op 9)
+                   (let* ((ss (at (get (at cx 1) (str (nth 1 ins))) 0)) (ls (xaw-locs ss 0 0 0 nil)))
+                     (cons ins (xaw-out ls ss 0 s0 st v i t 0 nil (xaw-out ls ss 0 s0 st v i nil 0 nil acc)))))
+                  ((null st) (pl))
+                  ((and (fx= op 1) (null (xaw-reg st (nth 2 ins)))) (cons (list 4 (nth 1 ins) 0) acc))
+                  ((and (fx= op 3) (equal (nth 1 ins) 4) (null (xaw-reg st (nth 3 ins)))) (cons (xaw-rebase (list 142 4 (nth 2 ins) 0) s0 (at fr 1) (at fr 2)) acc))
+                  ((and (fx= op 3) (equal (nth 1 ins) 4) (xaw-exact-p (xaw-reg st (nth 3 ins)))) acc)
+                  ((and (fx= op 2) (equal (nth 2 ins) 4) (has (at fr 7) (fx+ 4 (fxshr (fx- (nth 3 ins) (at fr 1)) 3)))) (cons (list 1 (nth 1 ins) (get (at fr 7) (fx+ 4 (fxshr (fx- (nth 3 ins) (at fr 1)) 3)))) acc))
+                  ((and (or (fx= op 78) (fx= op 139)) (not (equal (nth 1 ins) (nth 2 ins))) (or (xaw-guard-p ins (at v (fx+ i 1))) (null (xaw-scan-val (xaw-reg st (nth 1 ins)) ins '(0)))))
+                   (cons ins (cons (list 163 (nth 1 ins) (nth 1 ins)) acc)))
+                  ((xaw-obj-sib-p ins st) (cons (xaw-rebase ins s0 (at fr 1) (at fr 2)) (cons (list 'al ins (xaw-sib-bits ins st)) acc)))
+                  ((and (fx= op 2) (eq (xaw-tag (xaw-reg n (nth 1 ins))) 'u) (fx>= (at (xaw-reg n (nth 1 ins)) 1) 0) (not (xaw-fl-live-p r (fx+ i 1) 32)))
+                   (xaw-bound-check (nth 1 ins) (at (xaw-reg n (nth 1 ins)) 1) "a" (pl)))
+                  ((and (fx= op 2) (xaw-exact-p (xaw-reg n (nth 1 ins)))) (xaw-remat (xaw-reg n (nth 1 ins)) (nth 1 ins) s0 acc))
+                  (t (pl))))))))))))
+;; Largest SysV outgoing stack area of the calls of `v`.
+(def- xaw-out-words ((v vec) (i i64) (sigs map) (n i64)) -> i64
+  (if (fx>= i (vec-len v)) n
+    (let* ((ins (at v i)) (k (if (and (fx= (car ins) 9) (has sigs (str (nth 1 ins)))) (xaw-mem-words (xaw-locs (at (get sigs (str (nth 1 ins))) 0) 0 0 0 nil)) 0)))
+      (xaw-out-words v (fx+ i 1) sigs (if (fx> k n) k n)))))
+;; SysV stack-clash probes for a frame of `tot` bytes below `rbp`.
+(def- xaw-sysv-probes ((off i64) (tot i64) (acc list)) -> list
+  (if (fx<= off (fx- 0 tot)) (reverse (cons '(142 4 0 0) acc)) (xaw-sysv-probes (fx- off 4096) tot (cons (list 142 5 off 0) acc))))
+;; Tier-2 evidence rows of bridged code: entry loads of incoming stack words up to the first call, and outgoing stores
+;; before each call.
+(def- xaw-ec ((xs list) (i i64) (s i64) (e i64) (acc list)) -> list
+  (cond
+    ((or (null xs) (fx= (car (car xs)) 9)) (list s e (reverse acc)))
+    ((and (fx= (car (car xs)) 2) (equal (nth 2 (car xs)) 5) (fx>= (nth 3 (car xs)) 16))
+     (xaw-ec (cdr xs) (fx+ i 1) (if (fx< s 0) i s) (fx+ i 1) (cons (list (fxshr (fx- (nth 3 (car xs)) 16) 3) "_" i (nth 1 (car xs))) acc)))
+    (t (xaw-ec (cdr xs) (fx+ i 1) s e acc))))
+(def- xaw-cs ((xs list) (i i64) (cur list) (acc list)) -> list
+  (if (null xs) (reverse acc)
+    (let* ((x (car xs)) (op (car x)))
+      (cond
+        ((and (fx= op 3) (equal (nth 1 x) 4)) (xaw-cs (cdr xs) (fx+ i 1) (cons (list (fxshr (nth 2 x) 3) "_" i) cur) acc))
+        ((fx= op 9) (xaw-cs (cdr xs) (fx+ i 1) nil (if (null cur) acc (cons (cons i (cons (str (nth 1 x)) (cons (xav-list-len cur) (reverse cur)))) acc))))
+        ((or (fx= op 0) (and (fx>= op 5) (fx<= op 8)) (fx= op 21)) (xaw-cs (cdr xs) (fx+ i 1) nil acc))
+        (t (xaw-cs (cdr xs) (fx+ i 1) cur acc))))))
+;; Slots of `ss` that the synthetic SysV signature with locations `ls` keeps.
+(def- xaw-kept ((ls list) (ss list) (acc list)) -> list (if (null ls) (reverse acc) (xaw-kept (cdr ls) (cdr ss) (if (eq (car (car ls)) 'x) acc (cons (car ss) acc)))))
+;; `(position type class location)` rows of the synthetic SysV signature.
+(def- xaw-layout ((ls list) (ss list) (p i64) (acc list)) -> list
+  (if (null ls) (reverse acc)
+    (let* ((l (car ls)) (n (nth 1 l)))
+      (xaw-layout (cdr ls) (cdr ss) (fx+ p 1)
+        (cons (case (car l) (g (list p (xaw-rep (car ss)) 'gpr n)) (f (list p (xaw-rep (car ss)) 'fp (string-to-symbol (cat "xmm" (str n))))) (else (list p (xaw-rep (car ss)) 'tier2 n))) acc)))))
+;; AIR type symbol of slot `s`.
+(def- xaw-rep (s) -> sym (cond ((eq s 's) 'f32) ((eq s 'd) 'f64) (t 'i64)))
+;; `(register . rbp-offset)` save slots for `cs` from `d` downward, last one first.
+(def- xaw-offs ((cs list) (d i64) (acc list)) -> list (if (null cs) acc (xaw-offs (cdr cs) (fx- d 8) (cons (cons (car cs) d) acc))))
+;; Rewrite record `r` with label states `lm` into a SysV `"x64-alien-s"` dump entry. Every exit clears `rdi` and `rsi` when
+;; they carried a SysV argument here or were restored: a Win64 leaf returns the caller's own values in them. Returns
+;; `(entry spans . forms)`: the declared stack objects as spans relative to the entry `rsp` of the entry, and each indexed
+;; stack access of the body as `{text -> bits}`, the bits that hold at every occurrence. The frame below `rbp` holds a header word, the callee-saved
+;; registers, the incoming stack slots, an exact image of the Win64 frame, and the SysV outgoing area.
+(def- xaw-bridge ((r vec) (sigs map) (lm map)) -> pair
+  (let* ((v (at r 1)) (ss (at r 7)) (fs (at r 3)) (ls (xaw-locs ss 0 0 0 nil)) (ks (xaw-kept ls ss nil)) (in0 (fx+ fs (fx+ 40 (fx* 8 (xav-list-len (at r 2))))))
+         (w (xaw-body-wr v (at r 5) (vec-len v) 0)) (h10 (fx= (fxand w 1024) 0))
+         (hm (xaw-holds v (at r 5) in0 ls 0 (xav-list-fold (lambda ((a list) q) -> list (if (if (fx= q 10) h10 (null (member q (at r 2)))) (cons q a) a)) nil '(13 12 3 14 15 10)) (map)))
+         (cs (xav-list-fold (lambda ((a list) q) -> list (if (and (null (member q (at r 2))) (null (member q (map-fold (lambda ((z list) _k x) -> list (cons x z)) nil hm)))) a (cons q a))) nil '(13 12 15 14 3)))
+         (a (fx+ 8 (fx* 8 (xav-list-len cs)))) (nin (if (fx> (xav-list-len ss) 4) (fx- (xav-list-len ss) 4) 0)) (sh (fx- 0 (fx+ a (fx* 8 nin)))) (b (xaw-up16 (fx- 0 sh))) (s0 (fx- 0 (fx+ b (xaw-up16 fs))))
+         (o (xaw-up16 (fx* 8 (xaw-out-words v 0 sigs 0)))) (n (fx- (fx+ (fx- 0 s0) o) 8))
+         (offs (xaw-offs cs -16 nil))
+         (tag (xav-list-fold (lambda ((x i64) q) -> i64 (case (car q) (12 (fxor (if (fx= x 0) 1515870720 x) (fxshl (fxshr (fx- 0 (cdr q)) 3) 4))) (13 (fxor (if (fx= x 0) 1515870720 x) (fxshr (fx- 0 (cdr q)) 3))) (else x))) 0 offs))
+         (saves (xav-list-fold (lambda ((x list) q) -> list (cons (list 3 5 (cdr q) (car q)) x)) nil offs))
+         (ng (xav-list-fold (lambda ((a i64) l) -> i64 (if (eq (car l) 'g) (fx+ a 1) a)) 0 ls)) (two (pairp (cdr (at r 8)))) (stk (reverse (xaw-in-stack ls ss 0 sh hm nil)))
+         (pre (append (list (at v 0) '(18 5) '(1 5 4) (list 20 tag) (list 12 4 n))
+                (append saves (append (if (fx> (fx+ 8 n) 4096) (xaw-sysv-probes -4096 (fx+ 8 n) nil) nil)
+                                (append stk (append (if (null stk) nil '((163 11 11))) (reverse (xaw-in-regs ls 0 nil))))))))
+         (ex (append '((21) (19 5) (1 4 5)) (append (xav-list-fold (lambda ((x list) q) -> list (cons (list 2 (car q) 5 (cdr q)) x)) nil (reverse offs)) (append (if (or (fx> ng 1) (not (null (member 6 (at r 2))))) '((163 6 6)) nil) (append (if (or (fx> ng 0) (not (null (member 7 (at r 2))))) '((163 7 7)) nil) (append (if h10 '((163 10 10)) nil) (xaw-zeros w (and two (eq (nth 0 (at r 8)) 'i) (eq (nth 1 (at r 8)) 'i)))))))))
+         (bm (xaw-body (at r 5) (xaw-start r) (vec s0 in0 sh ex (xav-list-len (xaw-epilogue (at r 2) fs (at r 4))) lm (vec r sigs) hm) nil)) (xs (append pre (xav-list-fold (lambda ((x list) q) -> list (if (eq (car q) 'al) x (cons q x))) nil (reverse bm))))
+         (ec (xaw-ec xs 0 -1 0 nil)) (mi (xaw-mem-words ls)) (fstk (or (fx> mi 0) nil))
+         (conv (cond ((and fstk two) '(fs-stack raw-mv)) (fstk '(fs-stack)) (two '(raw-mv)) (t 'legacy))))
+    (cons
+    (list (at r 0) 0 (fx+ 8 n) t xs nil
+      (list 'ev 1 (list 'air-fn (if (xav-str-starts-with-p (at r 0) "xfn:") (sub (at r 0) 4 (len (at r 0))) (at r 0)))
+        (list 'tier2-v1 (list 'sig (cons 'params (xav-list-fold (lambda ((x list) s) -> list (append x (list (xaw-rep s)))) nil ks))
+                              (cons 'rets (xav-list-fold (lambda ((x list) q) -> list (append x (list (if (eq q 'i) 'i64 'f64)))) nil (at r 8))) conv)
+          (cons 'layout (xaw-layout (xaw-kept ls ls nil) ks 0 nil)) mi o (cons 'entry-copy (cons (if (fx< (nth 0 ec) 0) 0 (nth 0 ec)) (cons (nth 1 ec) (nth 2 ec)))) (cons 'calls (xaw-cs xs 0 nil nil)))))
+      (cons (xav-list-fold (lambda ((x list) q) -> list (let ((z (fx- s0 8))) (cons (cons (fx+ z (car q)) (cons (fx+ z (car (cdr q))) (fx+ z (cdr (cdr q))))) x))) nil (at r 9))
+        (xav-list-fold (lambda ((m map) q) -> map (if (eq (car q) 'al) (let ((k (format-sexp (nth 1 q)))) (put m k (fxand (get-or m k 3) (nth 2 q)))) m)) (map) bm)))))
+
+;; Check a Win64 dump against policy `exts` (import map or nil) and `tm` (trap mode). Returns `#(err records form stk
+;; objs)`: `form` is the bridged SysV dump for the generic passes, `stk` the native stack bytes of each function and `objs`
+;; its stack objects in bridged coordinates.
+(def xaw-verify ((form list) (exts any) (tm any)) -> vec
+  (let* ((ext (not (null (xaw-trap-sym tm)))) (ok (and (null (nth 2 form)) (null (nth 3 form)) (pairp (nth 4 form)) (or (fx= (xav-list-len form) 5) (and (fx= (xav-list-len form) 6) (not (null (xaw-field (xaw-drop form 5) "sdata-table")))))))
+         (rs0 (if ok (xaw-fns (nth 4 form) ext (map) nil) "malformed Win64 MIR dump")) (ne (if (stringp rs0) nil (xaw-syms-err form rs0 exts tm))) (rs (if (null ne) rs0 ne)))
+    (if (stringp rs) (vec rs nil nil nil)
+      (let* ((sigs (xaw-sigs rs exts)) (he (xaw-helper-err rs 0 nil)) (f0 (if (null he) (xaw-flows rs sigs (map)) he)) (oe (if (stringp f0) nil (xaw-org-err rs sigs exts (xaw-drop form 5)))) (fm (if (null oe) f0 oe)))
+        (if (stringp fm) (vec fm nil nil nil)
+          (let ((bs (xav-list-fold (lambda ((a list) r) -> list (if (equal (at r 0) "xa_fs_chkstk") a (cons (xaw-bridge r sigs (get fm (at r 0))) a))) nil rs)))
+            (vec nil rs (append (list (nth 0 form) "x64-alien-s" nil nil (xav-list-fold (lambda ((a list) b) -> list (cons (car b) a)) nil bs)) (xaw-drop form 5)) (xaw-native-stk rs)
+              (xav-list-fold (lambda ((m map) b) -> map (put m (nth 0 (car b)) (cdr b))) (map) bs))))))))
+;; SysV import counts `{sym -> packed}` equivalent to the Win64 policy, for the generic passes.
+(def xaw-sysv-exts ((exts any)) -> map
+  (if (not (mapp exts)) (map)
+    (map-fold (lambda ((m map) k x) -> map
+                (let ((nf (xav-list-fold (lambda ((a i64) s) -> i64 (if (eq s 'i) a (fx+ a 1))) 0 (xaw-letters (at x 0) 0 nil))))
+                  (put m k (xav-ext-val-pack (fx- (len (at x 0)) nf) (not (equal (at x 1) "i")) (if (fx> nf 8) 8 nf))))) (map) exts)))

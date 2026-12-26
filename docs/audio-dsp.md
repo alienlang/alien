@@ -276,13 +276,13 @@ brackets, so the C compiler only finds them on the include path you give it: a b
 beside the sources. Keep one output directory per build and the parallel case takes care of itself, since two
 builds never write the same header.
 
-Windows is the exception, because `--alien-s` does not emit Win64 COFF yet. A `_WIN32` build compiles no leaf
-object and needs no generated header. The FIFO, gate, hot-swap rack, CLAP adapter and WASAPI shim each define
+Windows is the exception, because its shims still default to C copies of the leaves. A default `_WIN32` build
+compiles no leaf object and needs no generated header. The FIFO, gate, hot-swap rack, CLAP adapter and WASAPI shim each define
 `ADSP_WIN32_INLINE_LEAVES` before their first include, which turns on the inline leaf copies at the end of the
 public header. Nobody else defines the macro, so a plain include of a public header stays clean C++17, and the
 hot-swap rack keeps `ADSP_SWAP_USE_SHIM_S` off. Defining `ADSP_USE_WIN64_COFF_OBJ` instead turns the copies off
-and includes the generated headers, which is how the future COFF build links the real objects. The Linux
-interposer has the same shape in miniature: a build with
+and includes the generated headers, so the build links real leaf objects compiled with
+`--target x86-64-windows`. The Linux interposer has the same shape in miniature: a build with
 `ADSP_INTERPOSE_USE_S=1` generates `adsp_interpose_s.h` from `ext/audio_rt/native/adsp_interpose_s.aln` (the full command is at the top of
 `adsp_rt_interpose.c`), and a build without it uses the inline copies in that C file itself, below its
 `_FORTIFY_SOURCE` undef. Keeping the copies out of the public header matters, because force-including that
@@ -294,8 +294,8 @@ header can't then pull libc in first.
   pause/resume handshake, cache-line-padded SPSC audio FIFOs, and dual-slot lock-free hot-swap rack (`C11` &
   `C++17`). On POSIX/mobile targets, embedders link `adsp_native_leaf_s.o` and the header the same compile
   generates for it, as shown above (0 UND, hidden visibility for 0 PLT `JUMP_SLOT` entries in shared
-  plugins); `_WIN32` uses the temporary inline leaf copies in the shim headers until `--alien-s`
-  adds Win64 COFF output.
+  plugins); `_WIN32` uses the temporary inline leaf copies in the shim headers unless
+  `ADSP_USE_WIN64_COFF_OBJ` is defined.
 - **CoreAudio (`ext/audio_rt/apple/adsp_coreaudio*.{h,c}`)**: HAL / RemoteIO render shim and full-duplex capture+render engine (`adsp_coreaudio_duplex.{h,c}`) pulling element 1 capture on the render clock, checking `mSampleTime` continuity, and driving the capture-validity bus into `W9`.
   Compile [`adsp_coreaudio_host_leaf_s.aln`](../ext/audio_rt/apple/adsp_coreaudio_host_leaf_s.aln)
   for the matching Apple target. This command builds the macOS arm64 leaf.

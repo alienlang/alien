@@ -1,0 +1,233 @@
+;;; src/obj/xa_obj_fs_coff.aln -- Typed Alien-S Windows x64 COFF relocatable object writer: dynamic canonical sections
+;;; (`.text`, `.rdata`, `.data`, `.bss`, `.xdata`, `.pdata`, `.drectve`) with alignment 1..4096, SEH unwind records read
+;;; back from the canonical prologue, owner and importer ABI companions, validated DLL export directives, and a
+;;; fail-closed read-back check. Container primitives come from src/obj/xa_obj_coff.aln. Stage-0 compliant, xa-fs-coff-.
+
+;;; ============================================================================
+;;; 1. DLL export list and ABI companions
+;;; ============================================================================
+
+;; Parse `--export-dll <sym[:data],...>` into ordered `(sym . data-p)` pairs, rejecting malformed or repeated names.
+(def xa-fs-coff-parse-exports (s) (if (null s) nil (xa-fs-coff-exports-loop (xa-fs-split-byte s 44 nil) s (map) nil)))
+;; Parse each comma-separated entry of the export list `s`.
+(def- xa-fs-coff-exports-loop (es s seen acc)
+  (if (null es)
+    (if (null acc) (error "freestanding: empty --export-dll list") (reverse acc))
+    (let* ((e (car es)) (n (len e)) (dp (and (fx> n 5) (string-eq-at e (fx- n 5) ":data"))) (nm (if dp (sub e 0 (fx- n 5)) e)))
+      (cond
+        ((not (xa-fs-coff-name-ok-p nm)) (error (cat "freestanding: invalid --export-dll entry (expected SYM or SYM:data): " s)))
+        ((has seen nm) (error (cat "freestanding: duplicate --export-dll symbol: " nm)))
+        (t (xa-fs-coff-exports-loop (cdr es) s (put seen nm t) (cons (cons nm dp) acc)))))))
+;; True when `s` is `[A-Za-z][A-Za-z0-9_]*`, the only names written into a linker directive.
+(def- xa-fs-coff-name-ok-p (s) (and (fx> (len s) 0) (xa-fs-coff-name-loop s 0 (len s))))
+;; Check byte `i` onward of a directive name.
+(def- xa-fs-coff-name-loop (s i n)
+  (if (fx>= i n) t
+    (let ((c (char-code-at s i)))
+      (if (or (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122)) (and (fx> i 0) (or (fx= c 95) (and (fx>= c 48) (fx<= c 57)))))
+        (xa-fs-coff-name-loop s (fx+ i 1) n)
+        nil))))
+;; Build the export directives, checking that each symbol is an external definition of the declared kind (`gm` maps an
+;; external name to `code` or `data`).
+(def- xa-fs-coff-export-toks (es gm acc)
+  (if (null es) acc
+    (let* ((e (car es)) (nm (car e)) (k (if (has gm nm) (get gm nm) nil)))
+      (cond
+        ((null k) (error (cat "freestanding: --export-dll symbol is not a public leaf or exported static: " nm)))
+        ((not (eq k (if (cdr e) 'data 'code)))
+         (error (cat "freestanding: --export-dll kind mismatch (use SYM for code, SYM:data for data): " nm)))
+        (t (xa-fs-coff-export-toks (cdr es) gm (cons (cat " /EXPORT:" (cat nm (if (cdr e) ",DATA" ""))) acc)))))))
+;; Expected companion names of the `extern-leaf` symbols `exts` references, in order.
+(def- xa-fs-coff-import-sigs (exts ext-set acc)
+  (if (null exts) (reverse acc)
+    (let ((ex (if (has ext-set (car exts)) (get ext-set (car exts)) nil)))
+      (xa-fs-coff-import-sigs (cdr exts) ext-set
+        (if (pairp ex) (cons (xa-fs-leaf-sig-sym (car exts) (nth 2 ex) (nth 4 ex)) acc) acc)))))
+;; One ` /INCLUDE:` token per companion: it keeps the reference alive under `/opt:ref`, so a missing or different owner
+;; ABI is a link error.
+(def- xa-fs-coff-include-toks (sigs acc) (if (null sigs) acc (xa-fs-coff-include-toks (cdr sigs) (cons (cat " /INCLUDE:" (car sigs)) acc))))
+
+;;; ============================================================================
+;;; 2. Sections and symbols
+;;; ============================================================================
+;;; A section is `#(name characteristics payload-or-size bss-p relocs)` with relocs `(offset target type addend)`; a
+;;; target is a section name or an undefined symbol. A symbol is `(name value section-number type storage-class)`.
+
+;; `IMAGE_SCN_ALIGN_*` bits of power-of-two `a`.
+(def- xa-fs-coff-al (a k) (if (fx<= a 1) (fxshl k 20) (xa-fs-coff-al (fxshr a 1) (fx+ k 1))))
+;; Convert plan sections (`.rodata`, `.data`, `.bss`) into COFF sections in canonical order.
+(def- xa-fs-coff-data-secs (secs ro-bytes)
+  (let ((items (xa-fs-s3-elf-sec-items secs ro-bytes nil)))
+    (xa-append-fast (xa-fs-coff-pick items ".rodata" ".rdata" 1073741888 nil)
+      (xa-append-fast (xa-fs-coff-pick items ".data" ".data" 3221225536 nil) (xa-fs-coff-pick items ".bss" ".bss" 3221225600 t)))))
+;; The section made from item `from`, or nothing when it is absent or empty.
+(def- xa-fs-coff-pick (items from to flags bss-p)
+  (cond
+    ((null items) nil)
+    ((equal (vec-ref (car items) 0) from)
+     (let ((it (car items)))
+       (if (equal (vec-ref it 4) (if bss-p 0 "")) nil
+         (list (vec to (+ flags (xa-fs-coff-al (vec-ref it 3) 1)) (vec-ref it 4) bss-p nil)))))
+    (t (xa-fs-coff-pick (cdr items) from to flags bss-p))))
+;; Number (1-based) of section `nm` in `ss`.
+(def- xa-fs-coff-sec-no (ss nm i) (cond ((null ss) (error (cat "freestanding COFF: missing section " nm))) ((equal (vec-ref (car ss) 0) nm) i) (t (xa-fs-coff-sec-no (cdr ss) nm (fx+ i 1)))))
+;; COFF name of plan section `s`.
+(def- xa-fs-coff-sec-name (s) (if (equal s ".rodata") ".rdata" s))
+;; Leaf symbols of layout `lay`: private leaves are `STATIC`, public ones `EXTERNAL`.
+(def- xa-fs-coff-leaf-syms (lay local-p acc)
+  (if (null lay) acc
+    (let* ((e (car lay)) (l (not (null (nth 8 e)))))
+      (xa-fs-coff-leaf-syms (cdr lay) local-p (if (eq l local-p) (cons (list (nth 2 e) (nth 3 e) 1 32 (if l 3 2)) acc) acc)))))
+;; `.rodata` table symbols (always private).
+(def- xa-fs-coff-ro-syms (defs no acc)
+  (if (null defs) acc (xa-fs-coff-ro-syms (cdr defs) no (cons (list (nth 0 (car defs)) (nth 2 (car defs)) no 0 3) acc))))
+;; Static storage symbols: exported ones are `EXTERNAL`.
+(def- xa-fs-coff-static-syms (secs ss local-p acc)
+  (if (null secs) acc
+    (xa-fs-coff-static-syms (cdr secs) ss local-p
+      (if (null (vec-ref (car secs) 4)) acc
+        (xa-fs-coff-member-syms (vec-ref (car secs) 4) (xa-fs-coff-sec-no ss (xa-fs-coff-sec-name (vec-ref (car secs) 0)) 1) local-p acc)))))
+;; Symbols of the `(record . offset)` members of section number `no`.
+(def- xa-fs-coff-member-syms (ms no local-p acc)
+  (if (null ms) acc
+    (let* ((r (car (car ms))) (l (eq (vec-ref r 9) 'local)))
+      (xa-fs-coff-member-syms (cdr ms) no local-p (if (eq l local-p) (cons (list (vec-ref r 13) (cdr (car ms)) no 0 (if l 3 2)) acc) acc)))))
+;; Owner companions: one absolute symbol per public leaf.
+(def- xa-fs-coff-owner-sigs (lay leaves acc)
+  (if (or (null lay) (null leaves)) acc
+    (xa-fs-coff-owner-sigs (cdr lay) (cdr leaves)
+      (if (nth 8 (car lay)) acc
+        (cons (list (xa-fs-leaf-sig-sym (nth 2 (car lay)) (nth 2 (car leaves)) (nth 6 (car leaves))) 0 -1 0 2) acc)))))
+;; Undefined externals.
+(def- xa-fs-coff-und-syms (xs acc) (if (null xs) acc (xa-fs-coff-und-syms (cdr xs) (cons (list (car xs) 0 0 0 2) acc))))
+;; Map external definitions to `code` or `data`.
+(def- xa-fs-coff-global-kinds (syms m)
+  (if (null syms) m
+    (let ((s (car syms))) (xa-fs-coff-global-kinds (cdr syms) (if (and (fx= (nth 4 s) 2) (fx> (nth 2 s) 0)) (put m (nth 0 s) (if (fx= (nth 2 s) 1) 'code 'data)) m)))))
+
+;; Resolve encoder relocations to COFF `.text` relocations: external calls and traps name their symbol; static and table
+;; references use the section symbol plus the planned offset.
+(def- xa-fs-coff-text-rels (trs lbl-m secs ro-off-m acc)
+  (if (null trs) (reverse acc)
+    (let* ((r (car trs)) (off (xa-obj-tr-off r)) (sk (xa-obj-tr-skind r)) (sn (xa-obj-tr-sname r)) (add (xa-obj-tr-addend r))
+           (tail (fx- (fx- (xa-obj-tr-nextoff r) off) 4)))
+      (xa-fs-coff-text-rels (cdr trs) lbl-m secs ro-off-m
+        (cons
+          (cond
+            ((or (fx< tail 0) (fx> tail 5)) (error "freestanding COFF: unsupported REL32 distance"))
+            ((or (eq sk 'ext) (equal sk "ext")) (list off sn (fx+ 4 tail) add))
+            ((has lbl-m sn) (let ((e (get lbl-m sn))) (list off (xa-fs-coff-sec-name (vec-ref (nth (nth 0 e) secs) 0)) (fx+ 4 tail) (+ add (nth 1 e)))))
+            ((and (has ro-off-m sn) (numberp (get ro-off-m sn))) (list off ".rdata" (fx+ 4 tail) (+ add (get ro-off-m sn))))
+            (t (error (cat "freestanding COFF: unresolved relocation target " (str sn)))))
+          acc)))))
+;; Public `(offset type symbol addend)` view of `.text` relocations for `--emit-symmap`.
+(def xa-fs-coff-symmap-rels (rs acc)
+  (if (null rs) (reverse acc) (xa-fs-coff-symmap-rels (cdr rs) (cons (list (nth 0 (car rs)) (nth 2 (car rs)) (nth 1 (car rs)) (nth 3 (car rs))) acc))))
+
+;;; ============================================================================
+;;; 3. File assembly and read-back
+;;; ============================================================================
+
+;; `.xdata` and `.pdata` sections of unwind records `us`, or nothing when every leaf is frameless.
+(def- xa-fs-coff-unwind-secs (us text-sz)
+  (if (null us) nil
+    (let ((r (xa-obj-coff-build-unwind-loop us 0 text-sz nil 0 nil 0 nil)))
+      (list (vec ".xdata" 1076887616 (nth 0 r) nil nil)
+            (vec ".pdata" 1076887616 (nth 2 r) nil (xa-fs-coff-pdata-rels (nth 4 r) nil))))))
+;; Name the section targets of `.pdata` relocations (`.text` for both bounds, `.xdata` for the record).
+(def- xa-fs-coff-pdata-rels (rs acc)
+  (if (null rs) (reverse acc)
+    (xa-fs-coff-pdata-rels (cdr rs) (cons (list (nth 0 (car rs)) (if (fx= (nth 1 (car rs)) 0) ".text" ".xdata") (nth 2 (car rs)) 0) acc))))
+;; Emit section symbols with their auxiliary records: `(list reversed-chunks string-chunks string-offset index-map next)`.
+(def- xa-fs-coff-sec-syms (ss no chs sc so m ix)
+  (if (null ss) (list chs sc so m ix)
+    (let* ((s (car ss)) (r (xa-obj-coff-sym-str (vec-ref s 0) 0 no 0 3 1 sc so)))
+      (xa-fs-coff-sec-syms (cdr ss) (fx+ no 1)
+        (cons (xa-obj-coff-aux-sec-str (xa-fs-coff-sec-size s) (xa-list-len (vec-ref s 4)) no) (cons (nth 0 r) chs))
+        (nth 1 r) (nth 2 r) (put m (vec-ref s 0) ix) (fx+ ix 2)))))
+;; Byte size of section `s`.
+(def- xa-fs-coff-sec-size (s) (if (vec-ref s 3) (vec-ref s 2) (len (vec-ref s 2))))
+;; Emit ordinary symbols, rejecting two definitions of one name and the name of any section.
+(def- xa-fs-coff-syms (syms chs sc so m ix)
+  (if (null syms) (list chs sc so m ix)
+    (let* ((s (car syms)) (r (xa-obj-coff-sym-str (nth 0 s) (nth 1 s) (nth 2 s) (nth 3 s) (nth 4 s) 0 sc so)))
+      (if (or (has m (nth 0 s)) (member (nth 0 s) '(".text" ".rdata" ".data" ".bss" ".xdata" ".pdata" ".drectve"))) (error (cat "freestanding COFF: duplicate or reserved symbol " (nth 0 s)))
+        (xa-fs-coff-syms (cdr syms) (cons (nth 0 r) chs) (nth 1 r) (nth 2 r) (put m (nth 0 s) ix) (fx+ ix 1))))))
+;; Relocations of a section as writer triples `(offset symbol-index type)`.
+(def- xa-fs-coff-rel-ixs (rs m acc) (if (null rs) (reverse acc) (xa-fs-coff-rel-ixs (cdr rs) m (cons (list (nth 0 (car rs)) (get m (nth 1 (car rs))) (nth 2 (car rs))) acc))))
+;; Inline addend patches of a `.text` section.
+(def- xa-fs-coff-patches (rs acc)
+  (if (null rs) (reverse acc)
+    (let ((a (nth 3 (car rs))))
+      (if (or (< a -2147483648) (> a 2147483647)) (error "freestanding COFF: REL32 addend out of range")
+        (xa-fs-coff-patches (cdr rs) (if (equal a 0) acc (cons (cons (nth 0 (car rs)) (bytes-u32 (fxand a 4294967295))) acc)))))))
+;; Lay section bodies out from file offset `pos`: `(list headers bodies next-pos)`. Relocations follow their section and
+;; nothing is padded, so every byte of the file belongs to one region.
+(def- xa-fs-coff-lay (ss m pos hs bs)
+  (if (null ss) (list (bytes-concat (reverse hs)) (bytes-concat (reverse bs)) pos)
+    (let* ((s (car ss)) (z (vec-ref s 3)) (sz (xa-fs-coff-sec-size s)) (rs (vec-ref s 4)) (nr (xa-list-len rs))
+           (raw (if z "" (xa-obj-coff-patch-flat (vec-ref s 2) (if (equal (vec-ref s 0) ".text") (xa-fs-coff-patches rs nil) nil))))
+           (p1 (fx+ pos (len raw))))
+      (xa-fs-coff-lay (cdr ss) m (fx+ p1 (xa-obj-coff-reloc-tbl-sz nr))
+        (cons (xa-obj-coff-shdr-str (vec-ref s 0) sz (if z 0 pos) (if (fx= nr 0) 0 p1) nr (vec-ref s 1)) hs)
+        (cons (xa-obj-coff-reloc-tbl-str (xa-fs-coff-rel-ixs rs m nil) nr) (cons raw bs))))))
+
+;; Encode the laid-out module `flat-ir`: `(list code trelocs r4s nil code)`. There is no shared trap stub, so external
+;; traps (`ext-p`) are the only `rt_prim_oob` references.
+(def xa-fs-coff-encode (flat-ir total-sz ext-p trap-sym ro-pack ext-set)
+  (let* ((p0 (xa-pass1-loop flat-ir 0 0 (map)))
+         (er (xa-fs-x64-enc-reloc-loop-ext flat-ir 0 (cdr p0) ext-p trap-sym (nth 2 ro-pack) ext-set nil nil nil)) (c (nth 0 er))
+         (_n (if (fx= (len c) total-sz) t (error "freestanding: relocatable encoded code length diverged from layout")))
+         (_v (xa-fs-x64-verify-relocs-ext (nth 2 er) c trap-sym ext-set)))
+    (list c (nth 1 er) (nth 2 er) nil c)))
+
+;; Build and read back one freestanding COFF object. `code`/`trs` come from the encoder, `lay`/`leaves` from the layout,
+;; `us` holds unwind records, `exts` the undefined symbols, `dll` the parsed export list. Returns `(cons bytes rels)`.
+(def xa-fs-coff-build-obj (code trs lay leaves leaf-align ro-pack exts ext-set emit-sigs-p us dll)
+  (let* ((st-p (fx> (xa-list-len ro-pack) 4))
+         (ro-bytes (nth 0 ro-pack))
+         (secs
+           (cond
+             (st-p (vec-ref (nth 4 ro-pack) 1))
+             ((fx> (len ro-bytes) 0)
+              (list (vec ".rodata" 'ro 16 (len ro-bytes) nil)))
+             (t nil)))
+         (rels (xa-fs-coff-text-rels trs (xa-fs-s3-lbl-map secs 0 (map)) secs (nth 2 ro-pack) nil))
+         (sigs (xa-fs-coff-import-sigs exts ext-set nil))
+         (s0 (cons (vec ".text" (+ 1610612768 (xa-fs-coff-al leaf-align 1)) code nil rels)
+               (xa-append-fast (xa-fs-coff-data-secs secs ro-bytes) (xa-fs-coff-unwind-secs us (len code)))))
+         (defs (xa-append-fast (reverse (xa-fs-coff-static-syms secs s0 t
+                                 (if (fx> (len ro-bytes) 0) (xa-fs-coff-ro-syms (nth 1 ro-pack) (xa-fs-coff-sec-no s0 ".rdata" 1) (xa-fs-coff-leaf-syms lay t nil))
+                                   (xa-fs-coff-leaf-syms lay t nil))))
+                 (reverse (xa-fs-coff-static-syms secs s0 nil (xa-fs-coff-leaf-syms lay nil nil)))))
+         (dir (bytes-concat (reverse (xa-fs-coff-include-toks sigs (xa-fs-coff-export-toks dll (xa-fs-coff-global-kinds defs (map)) nil)))))
+         (ss (if (equal dir "") s0 (xa-append-fast s0 (list (vec ".drectve" 1051136 dir nil nil)))))
+         (_n (if (fx> (len code) 2147483647) (error "freestanding COFF: .text too large") t))
+         (syms (cons (list "@feat.00" 0 -1 0 3)
+                 (xa-append-fast defs
+                   (xa-append-fast (if emit-sigs-p (reverse (xa-fs-coff-owner-sigs lay leaves nil)) nil)
+                     (reverse (xa-fs-coff-und-syms sigs (xa-fs-coff-und-syms exts nil)))))))
+         (y1 (xa-fs-coff-sec-syms ss 1 nil nil 4 (map) 0))
+         (y2 (xa-fs-coff-syms syms (nth 0 y1) (nth 1 y1) (nth 2 y1) (nth 3 y1) (nth 4 y1)))
+         (lr (xa-fs-coff-lay ss (nth 3 y2) (fx+ 20 (fx* 40 (xa-list-len ss))) nil nil))
+         (obj (bytes-concat (list (xa-obj-coff-fhdr-str (xa-list-len ss) (nth 2 lr) (nth 4 y2)) (nth 0 lr) (nth 1 lr)
+                                  (bytes-concat (reverse (nth 0 y2))) (bytes-u32 (nth 2 y2)) (bytes-concat (reverse (nth 1 y2)))))))
+    (cons (xa-fs-coff-verify obj ss (nth 3 y2) (nth 2 lr) (nth 4 y2) (nth 2 y2)) rels)))
+
+;; Read the object back: header, section table, payload sizes, W^X, relocation bytes, and the exact end of the file.
+(def- xa-fs-coff-verify (obj ss m symp nsym strsz)
+  (if (and (equal (sub obj 0 4) (bytes-u32 (fxor 34404 (fxshl (xa-list-len ss) 16)))) (= (xa-macho-u32-at obj 8) symp)
+           (= (xa-macho-u32-at obj 12) nsym) (fx= (len obj) (fx+ symp (fx+ (fx* 18 nsym) strsz)))
+           (= (xa-macho-u32-at obj (fx+ symp (fx* 18 nsym))) strsz) (xa-fs-coff-verify-secs obj ss m 20 (fx+ 20 (fx* 40 (xa-list-len ss))) symp))
+    obj
+    (error "freestanding: emitted COFF object diverged from verified MIR")))
+;; Check section header `h` and its body at `pos`.
+(def- xa-fs-coff-verify-secs (obj ss m h pos symp)
+  (if (null ss) (fx= pos symp)
+    (let* ((s (car ss)) (z (vec-ref s 3)) (sz (xa-fs-coff-sec-size s)) (rs (vec-ref s 4)) (nr (xa-list-len rs)) (p1 (if z pos (fx+ pos sz)))
+           (ch (xa-macho-u32-at obj (fx+ h 36))) (rt (xa-obj-coff-reloc-tbl-str (xa-fs-coff-rel-ixs rs m nil) nr)))
+      (and (= (xa-macho-u32-at obj (fx+ h 16)) sz) (= (xa-macho-u32-at obj (fx+ h 20)) (if z 0 pos))
+           (not (fx= (fxand ch 2684354560) 2684354560)) (= (fxand ch 4278190079) (fxand (vec-ref s 1) 4278190079))
+           (equal (sub obj p1 (fx+ p1 (len rt))) rt)
+           (or z (equal (vec-ref s 0) ".text") (equal (sub obj pos p1) (vec-ref s 2)))
+           (xa-fs-coff-verify-secs obj (cdr ss) m (fx+ h 40) (fx+ p1 (len rt)) symp)))))

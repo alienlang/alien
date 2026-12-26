@@ -1,0 +1,1004 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/freestanding/alien_s_win64_coff_test.aln
+;;; Typed Alien-S Windows x64 COFF phase W1 (docs/designs/compiler/alien-s-windows-coff.md Section 9.1), without external tools:
+;;;   1. Positives at -O1/-O2/-Os under --verify-ir: audio leaves, traps in all three modes (with the trap bytes read back),
+;;;      statics, imports, exports, `frame_sub == 0`, inline probes and the 65-byte `xa_fs_chkstk` fallback.
+;;;   2. Hand-written MIR and one mutant per canonical-shape and W1 to W5 rule, checked by `alien-ir-verify` alone, plus
+;;;      accepted and rejected twins for each rule that has to tell valid code from a violation, and exact stack budgets.
+;;;   3. Forged objects: headers, code, relocations, unwind records, storage sizes, symbols and linker directives.
+;;;   4. Policy and command-line rejections.
+;;;   5. Optional live run: links the trap, large-frame and floating-point leaves with a MinGW clang and lld, runs them under
+;;;      Wine, unwinds real bounds-check traps through structured exception handling, and compares every result with the
+;;;      Linux build, or with C for leaves that have more than 8 floating-point parameters.
+;;;      Needs `x86_64-w64-mingw32-clang` (or ALIEN_WIN64_CC), `wine` (or ALIEN_WINE) and `cc` (or CC); prints [SKIP] without
+;;;      them, or fails with --no-skip, ALIEN_REQUIRE_WINE=1 or ALIEN_NO_SKIP=1. Hosted CI sets CI=true and ALIEN_NO_SKIP=1 on
+;;;      machines without Windows tools, so there ALIEN_NO_SKIP lets a missing Wine or MinGW clang be skipped.
+;;;      The runs always use a private prefix, never the WINEPREFIX of the caller, and stop its server (WINESERVER, or the
+;;;      one beside `wine`) at the end.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Print PASS or stop with a diagnostic.
+(def- w-check ((label str) (ok bool)) -> bool !io (if ok (progn (print (cat "[PASS] " label)) t) (error (cat "[FAIL] " label))))
+;; Built tool `rel`, or the binary named by environment variable `env`.
+(def- w-bin ((env str) (rel str)) -> str (!fs-ro !exec) (let ((v (sh/getenv env))) (if (and (stringp v) (fx> (len v) 0) (sh/file-p v)) v rel)))
+;; Run `argv`, which must succeed.
+(def- w-ok ((label str) (argv (list str))) -> bool (!io !exec)
+  (let ((r (sys-exec argv ""))) (if (fx= (at r 0) 0) (w-check label t) (error (cat "[FAIL] " label "\n" (at r 1) (at r 2))))))
+;; Run `argv`, which must fail and print `need`.
+(def- w-fail ((label str) (need str) (argv (list str))) -> bool (!io !exec)
+  (let* ((r (sys-exec argv "")) (out (cat (at r 1) (at r 2))))
+    (if (and (not (fx= (at r 0) 0)) (s/contains out need)) (w-check label t) (error (cat "[FAIL] " label ": expected rejection with `" need "`, got rc=" (str (at r 0)) "\n" out)))))
+;; `xs` joined by `sep`.
+(def- w-join ((xs (list str)) (sep str)) -> str (if (null xs) "" (bytes-concat (cons (car xs) (w-seps (cdr xs) sep nil)))))
+(def- w-seps ((xs (list str)) (sep str) (acc (list str))) -> (list str) (if (null xs) (reverse acc) (w-seps (cdr xs) sep (cons (car xs) (cons sep acc)))))
+;; `xs` joined by newlines.
+(def- w-lines ((xs (list str))) -> str (w-join xs "\n"))
+;; `s0` with the first `old` at or after the first `fn` replaced by `new`; the pattern must exist.
+(def- w-sub ((s0 str) (fn str) (old str) (new str)) -> str
+  (let* ((b (string-find s0 fn 0)) (i (if (fx< b 0) -1 (string-find s0 old b))))
+    (if (fx< i 0) (error (cat "[FAIL] mutation pattern not found: " old)) (cat (sub s0 0 i) new (sub s0 (fx+ i (len old)) (len s0))))))
+;; `s0` with the bytes at `i` replaced by `b`.
+(def- w-poke ((s0 str) (i i64) (b str)) -> str (cat (sub s0 0 i) b (sub s0 (fx+ i (len b)) (len s0))))
+;; The two trap bytes, and the MIR instruction that carries them.
+(def- ud2-raw () -> str (cat (bytes-byte 15) (bytes-byte 11)))
+(def- ud2 () -> str (cat "(48 \"" (ud2-raw) "\")"))
+;; Little-endian reads.
+(def- w-u16 ((s0 str) (i i64)) -> i64 (fxor (byte s0 i) (fxshl (byte s0 (fx+ i 1)) 8)))
+(def- w-u32 ((s0 str) (i i64)) -> i64 (fxor (w-u16 s0 i) (fxshl (w-u16 s0 (fx+ i 2)) 16)))
+;; File offset of the header of section `n`, starting at section `k`.
+(def- w-sec ((o str) (n str) (k i64)) -> i64
+  (let ((h (fx+ 20 (fx* 40 k))))
+    (cond ((fx>= k (w-u16 o 2)) (error (cat "[FAIL] section not found: " n))) ((equal (sub o h (fx+ h (fx+ 1 (len n)))) (cat n (bytes-byte 0))) h) (t (w-sec o n (fx+ k 1))))))
+;; File offset of the raw data and of the relocations of section `n`.
+(def- w-raw ((o str) (n str)) -> i64 (w-u32 o (fx+ (w-sec o n 0) 20)))
+(def- w-rel ((o str) (n str)) -> i64 (w-u32 o (fx+ (w-sec o n 0) 24)))
+
+;;; ============================================================================
+;;; 1. Fixtures
+;;; ============================================================================
+
+;; Bounds checks in frames of every kind: no frame, pushes only, spills and nested calls.
+(def- trap-src () -> str
+  (w-lines (list
+    "(def leafchk ((s (slice u8)) (i i64)) -> i64 (return (load-u8 s i)))"
+    "(def- hh ((a i64) (b i64)) -> i64 (return (+ a (* b 3))))"
+    "(def- hf ((a f64) (b f64)) -> f64 (return (f64+ a (f64* b 3.0))))"
+    "(def tfr ((s (slice u8)) (i i64) (k i64)) -> i64 (let ((q i64 (call-leaf hh i k))) (return (+ q (load-u8 s i)))))"
+    "(def deep ((s (slice u8)) (i i64) (x f64) (y f64)) -> i64"
+    "  (let* ((a i64 (call-leaf hh i 5)) (p f64 (call-leaf hf x y)) (q f64 (call-leaf hf y x)) (r f64 (call-leaf hf p q)))"
+    "    (return (+ a (+ (load-u8 s i) (f64->i64 (f64+ (f64+ q r) (f64+ p (f64+ x y)))))))))"
+    "(def buf16 ((s (slice u8)) (i i64)) -> i64 (local-buf q 16384) (put! q (bit-and i 1023) 7)"
+    "  (return (+ (load-u8 q (bit-and i 4095)) (load-u8 s i))))\n")))
+;; Static storage, tables, a two-lane private return and stack arguments.
+(def- stat-src () -> str
+  (w-lines (list
+    "(const-table tb (array i64 8) (3 1 4 1 5 9 2 6))" "(static-i64 cnt 7)" "(static-buf hist 4096 :align 128 :mut)" "(static-buf big 200000 :align 4096 :mut :export)"
+    "(static-data w32 (array u32 4) (10 20 30 0xFFFFFFFF) :mut)"
+    "(def bump ((d i64)) -> i64 (static-set! cnt (+ (static-get cnt) d)) (return (static-get cnt)))"
+    "(def tget ((i i64)) -> i64 (return (+ (table-ref tb i) (table-ref w32 (bit-and i 3)))))"
+    "(def hput ((i i64) (v i64)) -> i64 (put-i64! hist i v) (return (load-i64 hist (bit-and i 255))))"
+    "(def bput ((s (slice u8)) (i i64) (j i64)) -> i64 (put! big j (load-u8 s i)) (return (load-u8 big j)))"
+    "(def- pair ((s (slice u8 mut)) (i i64)) -> (values i64 i64) (put! s i 1) (return (values (load-u8 s i) (+ i (len s)))))"
+    "(def usep ((s (slice u8 mut)) (i i64)) -> i64 (let-mv ((a i64) (b i64)) (call-leaf pair s i) (static-set! cnt a) (return (+ (* 1000 a) b))))"
+    "(def six ((a i64) (f f64) (s (slice u8)) (g f64) (u (slice u8)) (i i64)) -> i64 (static-set! cnt (load-u8 s i)) (return (+ (+ a (load-u8 u i)) (f64->i64 (f64+ f g)))))\n")))
+;; Two imports with equal-length names, and their owner.
+(def- imp-src () -> str
+  (w-lines (list
+    "(extern-leaf mix_a ((a i64) (x f64) (b i64)) -> f64)" "(extern-leaf mix_b ((a i64) (x f32) (s (slice u8)) (b i64)) -> i64)"
+    "(def drv ((a i64) (x f64) (s (slice u8))) -> f64 (let ((k i64 (call-leaf mix_b a (f32 1.5) s 4))) (return (f64+ (i64->f64 k) (call-leaf mix_a a x k)))))\n")))
+(def- own-src () -> str
+  (w-lines (list
+    "(def mix_a ((a i64) (x f64) (b i64)) -> f64 (return (f64+ (i64->f64 (+ a (* 2 b))) x)))"
+    "(def mix_b ((a i64) (x f32) (s (slice u8)) (b i64)) -> i64 (if (<= (len s) 0) (return a)) (return (+ (+ a (f32->i64 (f32* x (f32 2.0)))) (+ b (load-u8 s 0)))))\n")))
+
+;; Valid programs that depend on the precision of the Windows rules: unused stack arguments, bit scans over a dead stack
+;; address, pointer results, static slices, tables and buffers in every register or stack position SysV passes in a
+;; register, values kept in `r12`/`r13`, and frames that call the probe helper.
+(def- acc-src () -> str
+  (w-lines (list
+    "(static-buf tb 64 :mut)" "(static-i64 cnt 3)"
+    "(def on_event ((c i64) (a i64) (b i64) (d i64) (e i64)) -> i64 (return 0))"
+    "(def note ((c i64) (a i64) (b i64) (d i64) (e i64)) -> i64 (static-set! cnt (+ (static-get cnt) e)) (return 0))"
+    "(def sink ((s (slice u8)) (i i64)) -> i64 (let ((x i64 (f64->i64 (i64->f64 (load-u8 s i))))) (static-set! cnt i) (return 0)))"
+    "(def scan ((x i64) (b i64)) -> i64 (local-buf q 32) (secure-wipe! q) (let ((n i64 (ctz x))) (return (+ n b))))"
+    "(def scan2 ((x i64)) -> i64 (return (clz (ctz x))))"
+    "(def- pv ((p (ptr u8)) (i i64)) -> (values (ptr u8) i64) (return (values p (+ i 1))))"
+    "(def upv ((p (ptr u8)) (i i64)) -> i64 (let-mv ((q (ptr u8)) (j i64)) (call-leaf pv p i) (return (+ j 1))))"
+    "(def- sum ((s (slice u8))) -> i64 (let ((a i64 0) (i i64 0)) (while (< i (len s)) (set! a (+ a (load-u8 s i))) (set! i (+ i 1))) (return a)))"
+    "(def st0 () -> i64 (return (call-leaf sum tb)))"
+    "(def- at5 ((a i64) (b i64) (c i64) (d i64) (s (slice u8 mut)) (i i64)) -> i64 (put! s i 9) (return (+ (+ a b) (+ (+ c d) (load-u8 s i)))))"
+    "(def buf5 ((a i64) (i i64)) -> i64 (local-buf q 64) (secure-wipe! q) (return (call-leaf at5 a 2 3 4 q i)))"
+    "(def stat5 ((a i64) (i i64)) -> i64 (return (call-leaf at5 a 2 3 4 tb i)))"
+    "(def- ro5 ((a i64) (b i64) (c i64) (d i64) (s (slice u8)) (i i64)) -> i64 (return (+ (+ (+ a b) (+ c d)) (load-u8 s i))))"
+    "(def lit5 ((a i64) (i i64)) -> i64 (return (call-leaf ro5 a 2 3 4 (bytes \"hello-win64-hello\") (bit-and i 7))))"
+    "(def- fill ((s (slice u8 mut)) (v i64)) -> i64 (let ((i i64 0)) (while (< i (len s)) (put! s i 7) (set! i (+ i 1))) (return (+ v i))))"
+    "(def part ((n i64) (v i64)) -> i64 (local-buf q 16) (slice-sub w q 0 n) (return (+ v (call-leaf fill w v))))"
+    "(def whole ((v i64)) -> i64 (local-buf q 32) (return (call-leaf fill q v)))"
+    "(def dead_load ((s (slice u8)) (i i64) (a i64) (b i64)) -> i64 (static-set! cnt (+ a b)) (let ((x i64 (atomic-load-u64 s i :acquire))) (return 0)))"
+    "(def- fill5 ((a i64) (b i64) (c i64) (d i64) (s (slice u8 mut))) -> i64 (let ((i i64 0)) (while (< i (len s)) (put! s i 9) (set! i (+ i 1))) (return (+ (+ a b) (+ c d)))))"
+    "(def len5 ((a i64) (n i64) (x i64) (y i64)) -> i64 (local-buf q 16) (slice-sub w q 0 n) (return (call-leaf fill5 y x n a w)))"
+    "(def off5 ((a i64) (n i64) (x i64)) -> i64 (local-buf q 13) (slice-sub w q 4 n) (return (+ (call-leaf fill5 1 x a n w) (call-leaf fill5 a 2 3 4 q))))"
+    "(def odd ((i i64) (v i64)) -> i64 (local-buf q 1) (local-buf z 100) (put! q 0 (bit-and v 255)) (put! z (bit-and i 63) 3) (return (+ (load-u8 q 0) (load-u8 z 99))))\n")))
+;; Bounded recursion through a small frame.
+(def- rec-src () -> str
+  (w-lines (list
+    "(def- cd ((n i64) (d i64)) -> i64 (attrs (max-depth 4)) (if (>= d 4) (return n)) (return (+ 1 (call-leaf cd (+ n n) (+ d 1)))))"
+    "(def top ((n i64)) -> i64 (return (call-leaf cd n 0)))\n")))
+;; An import called while more values are live than `rbx`, `r14` and `r15` hold.
+(def- live-src () -> str
+  (w-lines (list
+    "(extern-leaf cf ((a i64) (b i64)) -> i64)"
+    "(def drv ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64)) -> i64"
+    "  (let* ((x i64 (call-leaf cf a b)) (y i64 (call-leaf cf c d))) (return (+ x (+ y (+ (* a b) (+ (* c d) (* e f))))))))"
+    "(def lp ((n i64)) -> i64 (let ((i i64 0) (s i64 0)) (while (< i n) (set! s (+ s (call-leaf cf i s))) (set! i (+ i 1))) (return s)))\n")))
+;; Leaves whose first bytes the forged-object tests replace: `xor eax, eax; ret` and `and rax, 0x12345678`.
+(def- code-src () -> str "(def zero ((a i64)) -> i64 (return 0))\n(def mask ((a i64)) -> i64 (return (bit-and a 305419896)))\n")
+
+;; Every v128 shuffle, pack, insert and widening multiply while 18 vectors stay live, so that the lowerings need spills, scratch
+;; registers and saves of `xmm6` to `xmm15`.
+(def- vec-src () -> str
+  (let ((each (lambda ((g (fn (i64) str))) -> str (w-join (w-gen g 17 nil) " "))))
+    (bytes-concat
+      (list "(def vmix ((a (slice u8)) (out (slice u8 mut)) (x i64)) -> i64 (let* (" (each (lambda ((i i64)) -> str (cat "(v" (str i) " v128 (load-v128 a " (str (fx* 16 i)) "))")))
+        " (w0 v128 (v128-swizzle-u8 v0 v1)) (w1 v128 (v128-mull-lo-i16->i32 w0 v4)) (w2 v128 (v128-mull-hi-u8->u16 v7 w1)) (w3 v128 (v128-mull-lo-i8->i16 w2 v9)) (w4 v128 (v128-dup-lane-u8 w3 5))"
+        " (w5 v128 (v128-shuffle-f32 v10 w4 27)) (w6 v128 (v128-pack-i32->i16 w5 v11)) (w7 v128 (v128-pack-i16->u8 v12 w6)) (w8 v128 (v128-insert-i32 w7 1 x)) (w9 v128 (v128-unpackhi-i32 v13 w8))"
+        " (w10 v128 (v128-unpacklo-f32 w9 v14)) (w11 v128 (v128-unpackhi-u8 v15 w10))) " (each (lambda ((i i64)) -> str (cat "(put-v128! out " (str (fx* 16 i)) " (v128-u8x16-add-sat v" (str i) " w11))")))
+        ") (return (+ x 1)))\n"))))
+;; Leading parameters, uses and calls of the generated `f32` leaves: each keeps the `f32` parameters `s` and `u`, which some
+;; leads push onto the stack, live across a call and then adds, passes, returns, swaps, selects or loops over them.
+(def- f32-leads () -> (list str) '("iiii" "ssss" "isis" "dddd" "iiiii" "iiiisi"))
+(def- f32-uses () -> (list str)
+  '("(let ((x @T @C)) (return (f32+ s @V)))" "(let ((x @T @C)) (return (call-leaf g s)))" "(let ((x @T @C)) (return (call-leaf g6 1 2 3 4 s u)))"
+    "(let* ((x @T @C) (y f32 (call-leaf g s))) (return (f32+ (f32+ y u) s)))" "(let ((x @T @C)) (return (f32-neg s)))" "(let ((x @T @C)) (return (call-leaf g6 4 3 2 1 u s)))"
+    "(let* ((x @T @C) (z f32 s)) (if (< n 3) (set! z u)) (return (f32+ z (call-leaf g z))))"
+    "(let* ((x @T @C) (z f32 s) (i i64 0)) (while (< i n) (set! z (f32+ (call-leaf g z) u)) (set! i (+ i 1))) (return z))"
+    "(let* ((x @T @C) (z f32 (f32-sqrt s)) (w f32 (call-leaf g z))) (return (f32- (f32/ w z) (f32-min u (f32-abs s)))))"))
+(def- f32-calls () -> (list (list str)) '(("f32" "(call-leaf g s)" "x") ("i64" "(call-leaf h n)" "(i64->f32 x)") ("f32" "(call-leaf g6 n n n n u s)" "x")))
+;; `(f lead use call index)` for each of the 162 combinations.
+(def- f32-each ((f (fn (str str (list str) i64) str))) -> str
+  (bytes-concat (w-gen (lambda ((i i64)) -> str (f (nth (fx/ i 27) (f32-leads)) (nth (fxmod (fx/ i 3) 9) (f32-uses)) (nth (fxmod i 3) (f32-calls)) i)) 161 nil)))
+;; Parameter list text of kind letters `ks`: `(f k)` for the letter at each position `k`, joined by `sep`.
+(def- w-kinds ((ks str) (sep str) (f (fn (str i64) str))) -> str (w-join (w-gen (lambda ((i i64)) -> str (f (sub ks i (fx+ i 1)) i)) (fx- (len ks) 1) nil) sep))
+(def- w-ty ((k str) (i str) (s0 str) (d str)) -> str (cond ((equal k "i") i) ((equal k "s") s0) (t d)))
+(def- w-par ((ks str)) -> str (w-kinds ks " " (lambda ((k str) (i i64)) -> str (cat "(a" (str i) " " (w-ty k "i64" "f32" "f64") ")"))))
+;; The last two leaves move their `f32` argument with `movsd` at -O2 and -Os.
+(def- f32-src () -> str
+  (bytes-concat (list "(def- g ((a f32)) -> f32 (return (f32* a (f32 1.5))))\n(def- h ((a i64)) -> i64 (return (+ a 3)))\n(def- g6 ((a i64) (b i64) (c i64) (d i64) (e f32) (f f32)) -> f32 (return (f32+ (f32* e (f32 2.0)) f)))\n"
+    (f32-each (lambda ((l str) (u str) (c (list str)) (i i64)) -> str
+      (bytes-concat (list "(def s" (str i) " (" (w-par l) " (s f32) (n i64) (u f32)) -> f32 " (s/replace-all (s/replace-all (s/replace-all u "@T" (nth 0 c)) "@C" (nth 1 c)) "@V" (nth 2 c)) ")\n"))))
+    "(def mv0 ((n i64) (a i64) (s f32) (b i64)) -> i64 (return (+ (udiv 1 (bit-or 1 (bit-and n 65535))) (f32-lt (f32 0.5) s))))\n"
+    "(def mv1 ((n i64) (a i64) (s f32) (b i64)) -> f32 (return (f32* s (i64->f32 (udiv 1 (bit-or 1 (bit-and n 65535)))))))\n")))
+;; Leaves with 9 to 16 floating-point parameters among at most 16 slots. Leaf `fN` of kinds `ks` returns
+;; `1000 * SUM (k+1) a[n-1-k] + SUM (k+1) a[k]`; the first sum comes from the private leaf `qN`, called with the arguments reversed.
+(def- fpn-sigs () -> (list str) '("ddddddddd" "sdsdsdsdsd" "isdsdidsdsdsd" "dsidsdsidsdsds" "ssssssssssssssss" "iiiiiiisssssssss"))
+(def- fpn-src () -> str
+  (let* ((n0 (lambda ((ks str) (i i64)) -> str (sub ks i (fx+ i 1)))) (as64 (lambda ((k str) (v str)) -> str (w-ty k (cat "(i64->f64 " v ")") (cat "(f32->f64 " v ")") v)))
+         (sum (lambda ((ks str)) -> str (cat (bytes-concat (w-gen (lambda ((_i i64)) -> str "(f64+ ") (fx- (len ks) 1) nil)) (cat "0.0 " (w-kinds ks " " (lambda ((k str) (i i64)) -> str (bytes-concat (list "(f64* " (as64 k (cat "a" (str i))) " " (str (fx+ i 1)) ".0))"))))))))
+         (rev (lambda ((ks str)) -> str (w-kinds ks " " (lambda ((k str) (i i64)) -> str
+                (let* ((j (fx- (fx- (len ks) 1) i)) (v (as64 (n0 ks j) (cat "a" (str j))))) (w-ty k (cat "(f64->i64 " v ")") (cat "(f64->f32 " v ")") v)))))))
+    (bytes-concat (w-gen (lambda ((x i64)) -> str
+      (let ((ks (nth x (fpn-sigs))) (n (str x)))
+        (bytes-concat (list "(def- q" n " (" (w-par ks) ") -> f64 (return " (sum ks) "))\n(def f" n " (" (w-par ks) ") -> f64 (let ((x f64 (call-leaf q" n " " (rev ks) "))) (return (f64+ (f64* x 1000.0) " (sum ks) "))))\n")))) 5 nil))))
+;; `n` strings `(f i)` prepended to `acc`.
+(def- w-gen ((f (fn (i64) str)) (i i64) (acc (list str))) -> (list str) (if (fx< i 0) acc (w-gen f (fx- i 1) (cons (f i) acc))))
+;; Leaf `bigt`: a 65,536-byte buffer and 2,400 live integers push the frame past the inline-probe limit, 24 live doubles
+;; fill the non-volatile XMM registers, and a bounds check fails when `i` is out of range.
+(def- big-src () -> str
+  (let ((n (lambda ((p str) (i i64)) -> str (cat p (str i)))))
+    (cat "(def- opq ((a i64)) -> i64 (return (bit-xor a 5)))\n(def bigt ((s (slice u8)) (i i64) (n i64) (x f64) (y f64)) -> f64 (local-buf q 65536) (put! q (bit-and n 65535) 9) (let* ("
+      (w-join (w-gen (lambda ((i i64)) -> str (cat "(" (n "v" i) " i64 (bit-xor (+ n " (str (fx+ 1 (fx* i 7))) ") (shr n " (str (fx+ 1 (fxmod i 50))) ")))")) 2399 nil) " ")
+      (w-join (w-gen (lambda ((i i64)) -> str (cat "(" (n "w" i) " f64 (f64* x (f64+ y (i64->f64 " (n "v" i) "))))")) 23 nil) " ") " (g0 f64 w0) "
+      (w-join (cdr (w-gen (lambda ((i i64)) -> str (cat "(" (n "g" i) " f64 (f64+ (f64* " (n "g" (fx- i 1)) " " (n "w" i) ") " (n "w" (fxmod (fx* i 5) 24)) "))")) 23 nil)) " ")
+      " (c i64 (call-leaf opq (+ (load-u8 s i) (load-u8 q (bit-and n 1023))))) (a0 i64 v0) "
+      (w-join (cdr (w-gen (lambda ((i i64)) -> str (cat "(" (n "a" i) " i64 (" (if (fx= (fxand i 1) 1) "+" "bit-xor") " " (n "a" (fx- i 1)) " " (n "v" i) "))")) 2399 nil)) " ")
+      ") (return (f64+ g23 (i64->f64 (+ c a2399))))))\n")))
+
+;; Verifier command for `mir` and `obj` (nil: MIR only) with policy flags `fl`.
+(def- w-irv ((irv str) (mir str) (obj (? str)) (fl (list str))) -> (list str)
+  (append (list irv "--target" "x86-64-pc-windows-msvc" "--strict-unpriv" "--allow-fp-simd" "--allow-static-mut" "--air-file" mir) (append (if (null obj) nil (list "--obj-file" obj)) fl)))
+;; Compile `src` at `opt` under `--verify-ir`, then verify the kept MIR and object again on their own.
+(def- w-build ((al str) (irv str) (src str) (out str) (opt str) (fl (list str)) (vfl (list str))) -> bool (!io !exec)
+  (let ((mir (cat out ".mir")) (obj (cat out ".obj")))
+    (w-ok (cat "compile " (sh/basename src) " " opt " " (w-join fl " "))
+      (append (list al "--alien-s" "--target" "x86-64-windows" "--verify-ir" "--allow-fp-simd" "--allow-static-mut" opt "--file" src "--out-obj" obj "--emit-mir" mir) fl))
+    (w-ok (cat "verify " (sh/basename src) " " opt) (w-irv irv mir obj vfl))))
+;; True when `ud2` appears in `.text` and, in the external modes, directly after a `call`.
+(def- w-ud2-p ((o str) (ext bool)) -> bool
+  (let* ((h (w-sec o ".text" 0)) (b (w-u32 o (fx+ h 20))) (tx (sub o b (fx+ b (w-u32 o (fx+ h 16)))))) (w-ud2-loop tx (string-find tx (ud2-raw) 0) ext)))
+(def- w-ud2-loop ((tx str) (i i64) (ext bool)) -> bool
+  (cond ((fx< i 0) nil) ((or (not ext) (and (fx>= i 5) (fx= (byte tx (fx- i 5)) 232) (fx= (w-u32 tx (fx- i 4)) 0))) t) (t (w-ud2-loop tx (string-find tx (ud2-raw) (fx+ i 1)) ext))))
+;; Build every fixture at `opt`.
+(def- test-positives ((al str) (irv str) (d str) (opts (list str))) -> bool (!io !fs !exec)
+  (if (null opts) t
+    (let* ((opt (car opts)) (p (lambda ((n str)) -> str (cat d "/" n opt))) (f (lambda ((n str)) -> str (cat d "/" n ".aln"))))
+      (w-build al irv "lib/audio_rt/adsp_native_leaf_s.aln" (p "native") opt nil nil)
+      (w-build al irv "ext/audio_rt/native/adsp_plugin_leaf_s.aln" (p "plugin") opt nil nil)
+      (w-build al irv "ext/audio_rt/native/adsp_shim_leaf_s.aln" (p "shim") opt nil nil)
+      (w-build al irv (f "stat") (p "stat") opt '("--export-dll" "bump,big:data") '("--export-dll" "bump,big:data"))
+      (w-build al irv (f "big") (p "big") opt nil nil)
+      (w-build al irv (f "own") (p "own") opt '("--emit-leaf-sigs") nil)
+      (w-build al irv (f "acc") (p "acc") opt nil nil)
+      (w-build al irv (f "code") (p "code") opt nil nil)
+      (w-build al irv (f "vec") (p "vec") opt nil nil)
+      (w-build al irv (f "f32") (p "f32") opt nil nil)
+      (w-check (cat "movsd copies of f32 arguments are covered " opt) (or (equal opt "-O1") (s/contains (read-file (cat (p "f32") ".mir")) "\n(94 ")))
+      (w-build al irv (f "fpn") (p "fpn") opt nil nil)
+      (w-build al irv (f "rec") (p "rec") opt '("--allow-bounded-recursion") '("--allow-bounded-recursion"))
+      (w-each (lambda ((m str))
+          (let ((o (p (cat "trap" (sub m 0 3)))))
+            (w-build al irv (f "trap") o opt (list "--trap-mode" m) (list "--trap-mode" m))
+            (let ((b (read-file (cat o ".obj"))))
+              (w-check (cat "trap bytes and import, --trap-mode " m " " opt)
+                (and (w-ud2-p b (not (equal m "inline"))) (eq (s/contains b "rt_prim_oob") (equal m "extern")) (eq (s/contains b "my_trap") (equal m "sym:my_trap")))))))
+        '("inline" "extern" "sym:my_trap"))
+      (let ((b (read-file (cat (p "big") ".mir"))))
+        (w-check (cat "xa_fs_chkstk fallback is used once and defined " opt) (and (s/contains b "(9 \"xa_fs_chkstk\")") (s/contains b "(\"xa_fs_chkstk\" 0 24 t"))))
+      (test-positives al irv d (cdr opts)))))
+;; Apply `f` to each string.
+(def- (w-each a !e) ((f (fn (a) bool !e)) (xs (list a))) -> bool !e (if (null xs) t (progn (f (car xs)) (w-each f (cdr xs)))))
+
+;;; ============================================================================
+;;; 2. Hand-written MIR mutants
+;;; ============================================================================
+
+;; Base module: `f` saves `rbx`, `rsi` and `xmm6`, keeps a slice across a call and checks a bound; `g` is a frameless leaf;
+;; `p` has an odd push count and `frame_sub == 0`; `h` lends the 16-byte object at `[rsp+32]` to `k`.
+(def- mir-base () -> str
+  (w-lines (list
+    "(xa-air-mir-dump-v2 \"x64-win64-alien-s\" nil nil" "("
+    "(\"xfn:g\" 0 8 t (" "(0 \"xfn:g\")" "(1 0 1)" "(21)" ") nil (ev 1 (win64-v1 (sym \"g\" nil) (sig \"(i64)->i64\") (objs) (rdata))))"
+    "(\"xfn:f\" 0 80 t (" "(0 \"xfn:f\")" "(18 3)" "(18 6)" "(12 4 56)" "(151 4 32 6)" "(1 3 1)" "(1 6 2)" "(4 1 7)" "(9 \"xfn:g\")" "(82 6 6)" "(10 6 64)" "(5 \"ae\" 1090)" "(40 0 3 6)"
+    "(81 6 4 32)" "(11 4 56)" "(19 6)" "(19 3)" "(21)" "(0 1090)" (ud2) ") nil (ev 1 (win64-v1 (sym \"f\" t) (sig \"(slice:u8:ro)->i64\") (objs) (rdata))))"
+    "(\"xfn:p\" 0 16 t (" "(0 \"xfn:p\")" "(18 3)" "(1 3 1)" "(1 0 3)" "(19 3)" "(21)" ") nil (ev 1 (win64-v1 (sym \"p\" t) (sig \"(i64)->i64\") (objs) (rdata))))"
+    "(\"xfn:k\" 0 8 t (" "(0 \"xfn:k\")" "(163 0 0)" "(41 1 0 2)" "(21)" ") nil (ev 1 (win64-v1 (sym \"k\" nil) (sig \"(slice:u8:mut)->i64\") (objs) (rdata))))"
+    "(\"xfn:h\" 0 64 t (" "(0 \"xfn:h\")" "(12 4 56)" "(14 1 4 32)" "(4 2 16)" "(9 \"xfn:k\")" "(163 0 0)" "(11 4 56)" "(21)" ") nil (ev 1 (win64-v1 (sym \"h\" t) (sig \"()->i64\") (objs (32 16 16)) (rdata))))"
+    "))\n")))
+
+;; `(f r)` for each register of `rs`.
+(def- w-regs ((f (fn (i64) str)) (rs (list i64))) -> (list str) (if (null rs) nil (cons (f (car rs)) (w-regs f (cdr rs)))))
+;; A leaf with 18 inline probes, all ten XMM saves at 32-bit displacements and pushes `ps`: the prologue takes 249 bytes
+;; plus the pushes. Frame size `fs` keeps the stack aligned.
+(def- edge-mir ((ps (list i64)) (fs i64)) -> str
+  (let* ((n (str fs)) (row (lambda ((op str)) -> (fn (i64) str) (lambda ((i i64)) -> str (cat "(" op " " (str i) ")"))))
+         (sv (lambda ((i i64)) -> str (cat "(151 4 " (str (fx+ 128 (fx* 16 i))) " " (str (fx+ 6 i)) ")"))) (ld (lambda ((i i64)) -> str (cat "(81 " (str (fx+ 6 i)) " 4 " (str (fx+ 128 (fx* 16 i))) ")")))
+         (pr (lambda ((i i64)) -> str (cat "(182 -" (str (if (fx= i 17) fs (fx* 4096 (fx+ i 1)))) ")"))))
+    (w-lines (append (list "(xa-air-mir-dump-v2 \"x64-win64-alien-s\" nil nil" "(" (cat "(\"xfn:edge\" 0 " (str (fx+ (fx+ 8 fs) (fx* 8 (len ps)))) " t (") "(0 \"xfn:edge\")")
+      (append (w-regs (row "18") ps) (append (w-gen pr 17 nil) (append (list (cat "(12 4 " n ")")) (append (w-gen sv 9 nil) (append (list "(1 0 1)") (append (w-gen ld 9 nil)
+        (append (list (cat "(11 4 " n ")")) (append (w-regs (row "19") (reverse ps)) (list "(21)" ") nil (ev 1 (win64-v1 (sym \"edge\" t) (sig \"(i64)->i64\") (objs) (rdata))))" "))\n")))))))))))))
+;; Rows `(label expected-text function old new ...)`; further `old new` pairs apply in turn.
+(def- mir-mutants () -> (list (list str))
+  (list
+    (list "rsi changed without a prologue save" "non-volatile register written" "xfn:f" "(18 6)\n(12 4 56)" "(12 4 64)" "(11 4 56)\n(19 6)" "(11 4 64)")
+    (list "missing pop" "@" "xfn:f" "(19 6)\n" "")
+    (list "pops in the wrong order" "@" "xfn:f" "(19 6)\n(19 3)" "(19 3)\n(19 6)")
+    (list "scrub between add rsp and ret" "@" "xfn:f" "(19 3)\n(21)" "(19 3)\n(163 2 2)\n(21)")
+    (list "xmm reload after add rsp" "@" "xfn:f" "(81 6 4 32)\n(11 4 56)" "(11 4 56)\n(81 6 4 32)")
+    (list "missing xmm reload" "@" "xfn:f" "(81 6 4 32)\n" "")
+    (list "xmm6 changed without a save" "xmm6..xmm15 written" "xfn:f" "(151 4 32 6)\n" "" "(81 6 4 32)\n" "")
+    (list "body write to rsp" "@" "xfn:f" "(1 3 1)" "(1 3 1)\n(12 4 16)")
+    (list "leftover rbp frame" "@" "xfn:f" "(1 3 1)" "(1 3 1)\n(1 5 4)")
+    (list "explicit sub rsp, 0" "@" "xfn:p" "(18 3)" "(18 3)\n(12 4 0)")
+    (list "branch to a trap in another function" "1090" "xfn:g" "(1 0 1)" "(1 0 1)\n(5 \"e\" 1090)")
+    (list "branch into an epilogue" "@" "xfn:f" "(19 6)" "(0 1091)\n(19 6)" "(82 6 6)" "(82 6 6)")
+    (list "volatile register read after a call" "undefined register 2" "xfn:f" "(10 6 64)" "(10 2 64)")
+    (list "volatile xmm read after a call" "XMM register" "xfn:f" "(82 6 6)" "(152 6 1)")
+    (list "call without home space" "home space" "xfn:f" " 80 t" " 48 t" "(12 4 56)\n(151 4 32 6)" "(12 4 24)" "(81 6 4 32)\n(11 4 56)" "(11 4 24)" "(82 6 6)\n" "")
+    (list "misaligned stack at a call" "lign" "xfn:f" "(12 4 56)" "(12 4 64)" "(11 4 56)" "(11 4 64)")
+    (list "store over a saved register" "saved register" "xfn:f" "(1 3 1)" "(1 3 1)\n(3 4 56 1)")
+    (list "store over the return address" "return address" "xfn:f" "(1 3 1)" "(1 3 1)\n(3 4 72 1)")
+    (list "store over a saved xmm slot" "XMM" "xfn:f" "(1 3 1)" "(1 3 1)\n(3 4 40 1)")
+    (list "undeclared stack argument" "undeclared argument" "xfn:f" "(1 3 1)" "(1 3 1)\n(2 0 4 112)")
+    (list "borrow longer than its object" "leaves its object" "xfn:h" "(4 2 16)" "(4 2 17)")
+    (list "borrow outside every object" "object" "xfn:h" "(14 1 4 32)" "(14 1 4 48)")
+    (list "undefined return register" "return register 0" "xfn:g" "(1 0 1)\n" "")
+    (list "unbalanced return type" "malformed signature" "xfn:g" "(i64)->i64" "(i64)->(values (ptr u8 i64)")
+    (list "three return words" "malformed signature" "xfn:g" "(i64)->i64" "(i64)->(values i64 i64 i64)")
+    (list "unknown return type" "malformed signature" "xfn:g" "(i64)->i64" "(i64)->void")
+    (list "call to an undeclared target" "undeclared" "xfn:f" "(9 \"xfn:g\")" "(9 \"evil\")")
+    (list "trap block with other bytes" "ud2" "xfn:f" (ud2) "(48 \"\\x90\\x90\")")
+    (list "op 75 as an inline trap" "falls off the end" "xfn:f" (ud2) "(75)")
+    (list "external trap under the inline policy" "inline trap policy" "xfn:f" (ud2) "(9 \"rt_prim_oob\")\n(75)")
+    (list "wrong frame size" "@" "xfn:f" "(11 4 56)" "(11 4 48)")
+    (list "wrong declared stack bytes" "declared stack bytes" "xfn:f" " 80 t" " 72 t")))
+;; Apply the `old new` pairs of `ps` inside `fn`.
+(def- w-subs ((m str) (fn str) (ps (list str))) -> str (if (null ps) m (w-subs (w-sub m (cat "(\"" fn "\"") (car ps) (nth 1 ps)) fn (cdr (cdr ps)))))
+;; Every row of `rows` must be rejected with its text.
+(def- w-mir-rows ((irv str) (d str) (base str) (rows (list (list str))) (fl (list str))) -> bool (!io !fs !exec)
+  (if (null rows) t
+    (let ((r (car rows)) (f (cat d "/mut.mir")))
+      (write-file f (w-subs base (nth 2 r) (cdr (cdr (cdr r)))))
+      (w-fail (cat "MIR mutant: " (nth 0 r)) (nth 1 r) (w-irv irv f nil fl))
+      (w-mir-rows irv d base (cdr rows) fl))))
+(def- test-mir ((irv str) (d str)) -> bool (!io !fs !exec)
+  (let ((f (cat d "/base.mir")) (ext (w-sub (w-sub (mir-base) "(\"xfn:f\"" " 80 t" " 88 t") "(\"xfn:f\"" (ud2) "(9 \"rt_prim_oob\")\n(75)")) (big (read-file (cat d "/big-O2.mir"))))
+    (write-file f (mir-base))
+    (w-ok "hand-written MIR base, including frame_sub == 0" (w-irv irv f nil '("--max-stack-bytes" "88")))
+    (w-fail "exact stack budget" "stack budget exceeded (88 > 87 bytes)" (w-irv irv f nil '("--max-stack-bytes" "87")))
+    (w-mir-rows irv d (mir-base) (mir-mutants) nil)
+    (write-file f (edge-mir '(12 13 14) 73216))
+    (w-ok "255-byte inline prologue" (w-irv irv f nil nil))
+    (write-file f (edge-mir '(3 12 13 14) 73224))
+    (w-fail "forged 256-byte inline prologue" "prologue" (w-irv irv f nil nil))
+    (write-file f ext)
+    (w-ok "external trap base" (w-irv irv f nil '("--trap-mode" "extern")))
+    (w-ok "named trap base" (w-irv irv f nil '("--trap-mode" "sym:my_trap")))
+    (w-mir-rows irv d ext
+      (list (list "external trap call without ud2" "@" "xfn:f" "(75)\n" "") (list "inline trap under an external policy" "@" "xfn:f" "(9 \"rt_prim_oob\")\n(75)" (ud2))) '("--trap-mode" "extern"))
+    (w-mir-rows irv d big
+      (list (list "probe helper with another loop bound" "xa_fs_chkstk" "xa_fs_chkstk" "(12 10 4096)" "(12 10 8192)")
+        (list "probe helper that loses r10" "xa_fs_chkstk" "xa_fs_chkstk" "(2 10 4 0)\n" "")
+        (list "probe helper without its last touch" "xa_fs_chkstk" "xa_fs_chkstk" "(388 11 11 0)\n" "")
+        (list "probe constant differs from the frame" "non-canonical prologue" "xfn:bigt" "(9 \"xa_fs_chkstk\")\n(12 4 " "(9 \"xa_fs_chkstk\")\n(12 4 1")
+        (list "probe helper called from a body" "@" "xfn:opq" "(21)" "(9 \"xa_fs_chkstk\")\n(21)")) nil)
+    (w-mir-rows irv d (read-file (cat d "/trapinl-O2.mir")) (list (list "missing inline probe" "non-canonical prologue" "xfn:buf16" "(182 -8192)\n" "")) nil)))
+
+;; One dump entry `name` with `bytes` stack bytes, body `code`, signature `sig` and stack objects `objs`.
+(def- w-fn ((name str) (bytes i64) (code str) (pub bool) (sig str) (objs str)) -> str
+  (cat "(\"xfn:" name "\" 0 " (str bytes) " t ((0 \"xfn:" name "\") " code ") nil (ev 1 (win64-v1 (sym \"" name "\" " (if pub "t" "nil") ") (sig \"" sig "\") (objs" objs ") (rdata))))\n"))
+;; A dump of entries `fns`, with the 64-byte static buffer `xsd_sb` when `st` is true.
+(def- w-mod ((fns (list str)) (st bool)) -> str
+  (cat "(xa-air-mir-dump-v2 \"x64-win64-alien-s\" nil nil (\n" (bytes-concat fns) ")" (if st " (sdata-table (\"xsd_sb\" \".bss\" 64 16 (buf rw zero (off 0) (sym \"sb\"))))" "") ")\n"))
+;; Check dump `m`: accepted when `need` is empty, else rejected with that text.
+(def- w-dump ((irv str) (d str) (label str) (need str) (m str)) -> bool (!io !fs !exec)
+  (let ((f (cat d "/dump.mir"))) (write-file f m) (if (equal need "") (progn (w-ok (cat "accepted dump: " label) (w-irv irv f nil nil)) t) (w-fail (cat "rejected dump: " label) need (w-irv irv f nil nil)))))
+;; `w-dump` of the single private function `f`.
+(def- w-one ((irv str) (d str) (label str) (need str) (bytes i64) (code str) (sig str) (objs str)) -> bool (!io !fs !exec)
+  (w-dump irv d label need (w-mod (list (w-fn "f" bytes code nil sig objs)) nil)))
+;; Each rule that tells valid code from a violation, as an accepted dump next to the dump that breaks it.
+(def- test-precision ((irv str) (d str)) -> bool (!io !fs !exec)
+  (let* (;; `h` lends 16 bytes at `[rsp+32]` with length `rcx & m` to `k`, which writes byte 24 of a longer slice; `[rsp+56]` is a spill.
+         (lend (lambda ((label str) (need str) (m i64))
+                 (w-dump irv d label need
+                   (w-mod (list (w-fn "k" 8 "(10 2 24) (6 \"be\" 1100) (39 1 24 8) (0 1100) (163 0 0) (21)" nil "(slice:u8:mut,i64)->i64" "")
+                                (w-fn "h" 80 (cat "(12 4 72) (3 4 56 1) (1 2 1) (31 2 " (str m) ") (14 1 4 32) (163 8 8) (9 \"xfn:k\") (2 0 4 56) (11 4 72) (21)") t "(i64)->i64" " (32 16 16)")) nil))))
+         (put (lambda ((label str) (need str) (m i64)) (w-one irv d label need 48 (cat "(12 4 40) (3 4 24 2) (31 1 " (str m) ") (14 0 4 0) (41 0 1 2) (2 0 4 24) (11 4 40) (21)") "(i64,i64)->i64" " (0 16 16)")))
+         (wipe (lambda ((label str) (need str) (start str) (step str) (end str))
+                 (w-one irv d label need 48 (cat "(12 4 40) (14 0 4 0) " start " (8 2) (0 3) (163 11 11) (188 0 8 11) (11 8 " step ") (0 2) (10 8 " end ") (6 \"b\" 3) (163 0 0) (11 4 40) (21)") "()->i64" " (0 32 32)")))
+         (spill (lambda ((label str) (need str) (code str)) (w-one irv d label need 80 (cat "(12 4 72) (14 0 4 32) (3 4 56 0) " code " (163 0 0) (11 4 72) (21)") "(i64)->i64" " (32 16 16)")))
+         (stat (lambda ((label str) (need str) (fns (list str))) (w-dump irv d label need (w-mod fns t))))
+         (pass2 (w-fn "p" 8 "(1 0 1) (21)" nil "(i64,slice:u8:ro)->(values i64 i64)" "")))
+    (lend "borrow with a length bounded by its object" "" 15)
+    (lend "borrow with a length past its object" "not proven <= 16" 31)
+    (put "indexed store inside its object" "" 15)
+    (put "indexed store past its object into a spill slot" "SIB store" 31)
+    (wipe "8-byte wipe loop over an aligned index" "" "(163 8 8)" "8" "32")
+    (wipe "wipe loop from an unaligned start" "SIB store" "(4 8 4)" "8" "32")
+    (wipe "wipe loop with an unaligned step" "SIB store" "(163 8 8)" "4" "32")
+    (wipe "wipe loop past its object" "SIB store" "(163 8 8)" "8" "40")
+    (w-one irv d "guarded bit scan" "" 8 "(4 11 64) (78 0 1) (76 \"e\" 0 11) (21)" "(i64)->i64" "")
+    (w-one irv d "bit scan into the other operand of its guard" "" 8 "(4 11 64) (78 0 1) (76 \"ne\" 11 0) (1 0 11) (21)" "(i64)->i64" "")
+    (w-one irv d "bit scan without a guard" "return register 0 is undefined" 8 "(78 0 1) (21)" "(i64)->i64" "")
+    (w-one irv d "bit scan result read after its other guard" "return register 0 is undefined" 8 "(4 11 64) (78 0 1) (76 \"ne\" 11 0) (21)" "(i64)->i64" "")
+    (w-one irv d "bit scan with the wrong guard" "undefined register 0" 8 "(4 11 64) (78 0 1) (76 \"ne\" 0 11) (21)" "(i64)->i64" "")
+    (w-one irv d "bit scan of a stack address" "stack address" 48 "(12 4 40) (14 1 4 0) (4 11 64) (78 0 1) (76 \"e\" 0 11) (11 4 40) (21)" "()->i64" " (0 16 16)")
+    (w-one irv d "constant zero after an unused stack argument" "" 8 "(2 0 4 40) (163 0 0) (21)" "(i64,i64,i64,i64,i64)->i64" "")
+    (spill "address reloaded from its spill slot" "" "(2 2 4 56) (142 2 0 7)")
+    (spill "byte of a spilled address" "spilled address read" "(38 2 4 56)")
+    (spill "spilled address loaded into an XMM register" "spilled address read" "(95 0 4 56)")
+    (spill "slot that holds an address on one path only" "undefined base register 2" "(10 1 0) (6 \"e\" 5) (3 4 56 1) (0 5) (2 2 4 56) (142 2 0 7)")
+    ;; A static address must not reach a public caller in `rdx` (a result of `p`, never written by either body) or in a
+    ;; register that only the callee wrote.
+    (stat "static address cleared from the second result" "" (list pass2 (w-fn "q" 48 "(12 4 40) (4 1 1) (15 2 \"xsd_sb\") (4 8 64) (9 \"xfn:p\") (163 0 0) (163 2 2) (11 4 40) (21)" t "()->i64" "")))
+    (stat "static address left in the second result" "volatile register 2" (list pass2 (w-fn "q" 48 "(12 4 40) (4 1 1) (15 2 \"xsd_sb\") (4 8 64) (9 \"xfn:p\") (163 0 0) (11 4 40) (21)" t "()->i64" "")))
+    (stat "static address left by a callee" "volatile register 8"
+      (list (w-fn "c" 8 "(15 8 \"xsd_sb\") (163 0 0) (21)" nil "()->i64" "") (w-fn "q" 48 "(12 4 40) (9 \"xfn:c\") (11 4 40) (21)" t "(i64,i64,i64)->i64" "")))))
+;; `h` runs `code`, then lends the 16-byte buffer at `r11` with length `rdx` to `k`, which writes byte 24 of a longer slice.
+(def- w-two ((irv str) (d str) (label str) (need str) (code str)) -> bool (!io !fs !exec)
+  (w-dump irv d label need
+    (w-mod (list (w-fn "k" 8 "(10 2 24) (6 \"be\" 9) (39 1 24 8) (0 9) (163 0 0) (21)" nil "(slice:u8:mut,i64)->i64" "")
+                 (w-fn "h" 64 (cat "(12 4 56) (14 11 4 32) (142 11 0 0) (142 11 8 0) (3 4 48 1) " code " (1 1 11) (163 8 8) (9 \"xfn:k\") (163 0 0) (11 4 56) (21) (0 90) " (ud2)) t "(i64,i64)->i64" " (32 16 16)")) nil)))
+;; Stack arguments and stored bounds: `k6` writes byte 24 of the slice in its fifth and sixth words when that is longer.
+(def- test-words ((irv str) (d str)) -> bool (!io !fs !exec)
+  (let* ((k6 (w-fn "k" 8 "(2 10 4 40) (2 11 4 48) (10 11 24) (6 \"be\" 9) (163 0 0) (39 10 24 0) (0 9) (163 0 0) (21)" nil "(i64,i64,i64,i64,slice:u8:mut,i64)->i64" "")) (trap (cat "(0 90) " (ud2)))
+         (w6 (lambda ((label str) (need str) (code str))
+               (w-dump irv d label need
+                 (w-mod (list k6 (w-fn "h" 96 (cat "(12 4 88) (14 0 4 64) (3 4 32 0) " code " (142 4 48 1) (163 1 1) (163 2 2) (163 8 8) (163 9 9) (9 \"xfn:k\") (163 0 0) (11 4 88) (21) " trap) t "(i64,i64)->i64" " (64 16 16)")) nil))))
+         (rem (lambda ((label str) (need str) (sgn str) (k str) (mid str) (end str)) (w-two irv d label need (cat sgn " (4 0 " k ") (24 0 2) " mid " (10 0 3) (5 \"l\" 90) " end " (14 11 11 3)")))) (sg "(28 2 2) (5 \"s\" 90) (10 2 16) (5 \"g\" 90)")
+         (np "not proven <= 1"))
+    (w6 "sixth word bounded by a compare" "" "(10 1 16) (5 \"a\" 90) (3 4 40 1)")
+    (w6 "sixth word from r11 beside a seventh word" np "(1 11 1) (3 4 40 11)")
+    (w6 "sixth word from a register changed after the compare" np "(10 1 16) (5 \"a\" 90) (1 10 1) (11 1 9) (3 4 40 1)")
+    (w6 "sixth word whose register changed after the store" np "(3 4 40 1) (10 1 16) (5 \"a\" 90) (1 1 2)")
+    (w6 "sixth word exchanged after the store" np "(10 1 16) (5 \"a\" 90) (3 4 40 1) (73 4 40 2)")
+    (w6 "sixth word replaced through a pointer" "outside its object" "(10 1 16) (5 \"a\" 90) (3 4 40 1) (3 0 -24 2)")
+    (w6 "sixth word replaced through an index" "outside its object" "(10 1 16) (5 \"a\" 90) (3 4 40 1) (4 10 8) (188 4 10 2 32)")
+    (w6 "sixth word that setcc no longer keeps constant" np (cat "(163 8 8) (10 1 0) (140 \"ne\" 8) " (bytes-concat (w-gen (lambda ((_i i64)) -> str "(23 8 8) ") 9 nil)) "(3 4 40 8)"))
+    (w6 "sixth word that an atomic add no longer keeps constant" np "(142 4 40 0) (163 8 8) (72 4 40 8)")
+    (w6 "sixth word that an atomic add of a constant changed" np "(3 4 40 1) (163 8 8) (72 4 40 8)")
+    (rem "length bounded by a remainder check" "" sg "16" "" "")
+    (rem "length changed after its remainder check" np sg "16" "" "(11 2 1)")
+    (rem "length changed inside its remainder check" np sg "16" "(11 2 1)" "")
+    (rem "remainder changed before the compare" np sg "16" "(11 0 1)" "")
+    (rem "remainder of a larger constant" np sg "17" "" "")
+    (rem "remainder check of a possibly negative length" np "" "16" "" "")
+    (w-two irv d "bound kept in a spill slot" "" "(10 2 16) (5 \"a\" 90) (3 4 48 2) (163 2 2) (2 2 4 48)")
+    (w-two irv d "spill slot overwritten" np "(10 2 16) (5 \"a\" 90) (3 4 48 2) (3 4 48 1) (2 2 4 48)")
+    (w-two irv d "half of a spill slot overwritten" np "(10 2 16) (5 \"a\" 90) (3 4 48 2) (136 4 52 1) (2 2 4 48)")
+    (w-two irv d "spill slot bounded on one path only" np "(10 1 0) (5 \"e\" 4) (10 2 16) (5 \"a\" 90) (3 4 48 2) (0 4) (2 2 4 48)")
+    (w-two irv d "signed compare without a sign test" np "(10 2 16) (5 \"g\" 90)")))
+;; Stack objects: both ends, the padding after an odd size, and addresses that must stay out of memory.
+(def- test-extents ((irv str) (d str)) -> bool (!io !fs !exec)
+  (let* ((xm (lambda ((label str) (need str) (idx str) (disp str))
+               (w-one irv d label need 80 (cat "(12 4 72) (151 4 32 6) (82 6 6) (14 0 4 48) " idx " (188 0 1 2 " disp ") (163 0 0) (81 6 4 32) (11 4 72) (21)") "(i64,i64)->i64" " (48 16 16)")))
+         (rd (lambda ((label str) (need str) (disp str)) (w-one irv d label need 80 (cat "(12 4 72) (142 4 32 5) (14 8 4 48) (31 1 7) (142 8 0 0) (142 8 8 0) (40 0 8 1 " disp ") (11 4 72) (21)") "(i64)->i64" " (48 16 16)")))
+         (ro (lambda ((label str) (code str)) (w-dump irv d label "address stored into a stack object"
+               (w-sub (w-mod (list (w-fn "f" 80 (cat "(12 4 72) (163 11 11) (3 4 32 11) (15 0 \"xbx_dr_t\") " code " (11 4 72) (21)") nil "()->i64" " (32 16 16)")) nil) "xfn:f" "(rdata)" "(rdata (\"xbx_dr_t\" 0 16))"))))
+         (pad (lambda ((label str) (need str) (n i64) (decl str))
+                (w-dump irv d label need
+                  (w-mod (list (w-fn "k" 8 "(163 0 0) (10 2 1) (6 \"be\" 9) (39 1 1 0) (0 9) (21)" nil "(slice:u8:mut)->i64" "")
+                               (w-fn "h" 64 (cat "(12 4 56) (142 4 32 0) (14 1 4 32) (4 2 " (str n) ") (9 \"xfn:k\") (11 4 56) (21)") t "()->i64" (cat " (32 16 " decl ")"))) nil))))
+         (one (lambda ((label str) (need str) (code str)) (w-one irv d label need 48 (cat "(12 4 40) " code " (163 0 0) (11 4 40) (21)") "(i64,i64)->i64" " (0 16 5)"))))
+    (xm "indexed store inside its object" "" "(31 1 7)" "0")
+    (xm "indexed store below its object, over a saved xmm register" "SIB store" "(31 1 7)" "-16")
+    (rd "indexed load inside its object" "" "0")
+    (rd "indexed load below its object" "SIB load" "-16")
+    (ro "table address stored in a buffer and written through" "(14 8 4 32) (3 4 32 0) (2 1 8 0) (142 1 0 7) (163 0 0)")
+    (ro "table address stored in a buffer and returned" "(3 4 32 0) (2 0 4 32)")
+    (pad "borrow of a whole 2-byte buffer" "" 2 "2")
+    (pad "borrow past a 1-byte buffer into its padding" "leaves its object" 2 "1")
+    (one "zeroed padding" "" "(142 4 0 0)")
+    (one "value stored into padding" "declared end" "(3 4 0 2)")
+    (one "padding read" "declared end" "(142 4 0 0) (2 0 4 0)")
+    (one "indexed store into padding" "SIB store" "(142 4 0 0) (14 0 4 0) (31 1 7) (41 0 1 2)")
+    (one "32-bit address of a buffer" "32-bit lea" "(142 4 0 0) (163 1 1) (287 0 4 1 0 0)")
+    (w-one irv d "slot size that is not the rounded declared size" "stack objects" 48 "(12 4 40) (142 4 0 0) (163 0 0) (11 4 40) (21)" "()->i64" " (0 32 16)")))
+;; Public `q` runs `code`, calls `c` of signature `sig`, which only clears `rax`, runs `end` and returns.
+(def- w-res ((irv str) (d str) (label str) (need str) (sig str) (code str) (end str)) -> bool (!io !fs !exec)
+  (w-dump irv d label need
+    (w-mod (list (w-fn "c" 8 "(163 0 0) (21)" nil sig "") (w-fn "q" 64 (cat "(12 4 56) " code " (9 \"xfn:c\") " end " (11 4 56) (21)") t "()->i64" "")) t)))
+;; A static address must not survive a call in any volatile register, whatever the callee declares or writes.
+(def- test-residue ((irv str) (d str)) -> bool (!io !fs !exec)
+  (let* ((z4 "(163 1 1) (163 2 2) (163 8 8) (163 9 9)") (none "()->i64"))
+    (w-each (lambda ((n str)) (progn (w-res irv d (cat "static address left in register " n) (cat "volatile register " n) none (cat "(15 " n " \"xsd_sb\")") "") (w-res irv d (cat "static address cleared from register " n) "" none (cat "(15 " n " \"xsd_sb\")") (cat "(163 " n " " n ")"))))
+      '("1" "2" "8" "9" "10" "11"))
+    (w-res irv d "static slice argument left in rcx" "volatile register 1" "(slice:u8:ro)->i64" "(15 1 \"xsd_sb\") (4 2 64)" "")
+    (w-res irv d "static address left in r11 beside stack arguments" "volatile register 11" "(i64,i64,i64,i64,i64,i64,i64)->i64" (cat z4 " (142 4 32 0) (142 4 40 0) (142 4 48 0) (15 11 \"xsd_sb\")") "")
+    (w-res irv d "static address left under a floating-point argument" "volatile register 1" "(f64,i64,i64,i64,i64)->i64" "(168 0 0) (163 2 2) (163 8 8) (163 9 9) (142 4 32 0) (15 1 \"xsd_sb\")" "")
+    (w-res irv d "static address reloaded from a spill slot" "volatile register 10" none "(15 9 \"xsd_sb\") (3 4 48 9) (163 9 9) (2 10 4 48)" "")
+    (w-res irv d "static address reloaded from an argument slot after the call" "volatile register 9" "(i64,i64,i64,i64,i64)->i64" (cat "(15 10 \"xsd_sb\") (3 4 32 10) (163 10 10) " z4) "(2 9 4 32)")
+    (w-each (lambda ((r (list str)))
+              (w-dump irv d (cat "static argument changed in the callee by " (car r)) (nth 1 r)
+                (w-mod (list (w-fn "c" 8 (cat (car r) " (163 0 0) (21)") nil "(slice:u8:ro)->i64" "") (w-fn "q" 48 "(12 4 40) (15 1 \"xsd_sb\") (4 2 64) (9 \"xfn:c\") (11 4 40) (21)" t none "")) t)))
+      (list (list "(282 1 1)" "static address may remain in volatile register 1") (list "(281 1 1)" "static address may remain in volatile register 1") (list "(280 1 1)" "") (list "(163 1 1)" "")))
+    (w-dump irv d "static address passed through two calls" "volatile register 8"
+      (w-mod (list (w-fn "c" 8 "(163 0 0) (21)" nil none "") (w-fn "b" 48 "(12 4 40) (9 \"xfn:c\") (11 4 40) (21)" nil "(i64)->i64" "")
+                   (w-fn "q" 48 "(12 4 40) (163 1 1) (15 8 \"xsd_sb\") (9 \"xfn:b\") (11 4 40) (21)" t none "")) t))
+    (w-dump irv d "static address returned in a register that the callee copied" "volatile register 9"
+      (w-mod (list (w-fn "c" 8 "(1 9 1) (163 0 0) (21)" nil "(slice:u8:ro)->i64" "") (w-fn "q" 48 "(12 4 40) (15 1 \"xsd_sb\") (4 2 64) (9 \"xfn:c\") (163 1 1) (11 4 40) (21)" t none "")) t))))
+;; Public `f` runs `code` and returns; private `c` runs `code` and public `q` returns its result; `c` gets a static slice.
+(def- w-rmw-one ((irv str) (d str) (label str) (need str) (sig str) (code str)) -> bool (!io !fs !exec)
+  (w-dump irv d label need (w-mod (list (w-fn "f" 8 (cat code " (21)") t sig "")) t)))
+(def- w-rmw-ret ((irv str) (d str) (label str) (need str) (code str)) -> bool (!io !fs !exec)
+  (let ((sg "(i64,i64)->i64")) (w-dump irv d label need (w-mod (list (w-fn "c" 8 (cat code " (21)") nil sg "") (w-fn "q" 48 "(12 4 40) (9 \"xfn:c\") (11 4 40) (21)" t sg "")) t))))
+(def- w-rmw-arg ((irv str) (d str) (label str) (need str) (code str)) -> bool (!io !fs !exec)
+  (w-dump irv d label need
+    (w-mod (list (w-fn "c" 8 (cat code " (21)") nil "(slice:u8:ro,i64,i64)->i64" "")
+                 (w-fn "q" 48 "(12 4 40) (1 8 1) (1 9 2) (15 1 \"xsd_sb\") (4 2 64) (9 \"xfn:c\") (163 1 1) (11 4 40) (21)" t "(i64,i64)->i64" "")) t)))
+;; A `lock cmpxchg` whose compare succeeds leaves `rax` unchanged, and an 8/16-bit `xadd`/`xchg` keeps the upper bits of its
+;; operand register. A static address in that register must not reach a public caller: not as the result, not beside a
+;; floating-point result, not in a copy, and not through a private callee.
+(def- test-rmw-origin ((irv str) (d str)) -> bool (!io !fs !exec)
+  (let* ((sg "(i64,i64)->i64") (sb "(15 0 \"xsd_sb\") ") (r0 "caller-saved register 0") (esc "static-derived pointer escapes to untracked memory"))
+    (w-each (lambda ((op str))
+        (let ((n (cat "op " op ": static address ")) (i (cat "(" op " ")))
+          (w-rmw-one irv d (cat n "kept in rax") r0 sg (cat sb i "1 0 2)"))
+          (w-rmw-one irv d (cat n "cleared from rax") "" sg (cat sb i "1 0 2) (163 0 0)"))
+          (w-rmw-one irv d (cat n "kept in rax beside an f64 result") "volatile register 0" "(i64,i64)->f64" (cat sb i "1 0 2) (168 0 0)"))
+          (w-rmw-one irv d (cat n "copied from rax") "volatile register 8" sg (cat sb i "1 0 2) (1 8 0) (163 0 0)"))
+          (w-dump irv d (cat n "kept in rax by an update of a stack buffer") r0
+            (w-mod (list (w-fn "f" 48 (bytes-concat (list "(12 4 40) (142 4 0 0) (142 4 8 0) (163 8 8) " sb i "4 0 8) (11 4 40) (21)")) t sg " (0 16 16)")) t))
+          (w-rmw-ret irv d (cat n "kept in rax by a private callee") r0 (cat sb i "1 0 2)"))
+          (w-rmw-ret irv d (cat n "cleared by a private callee") "" (cat sb i "1 0 2) (163 0 0)"))
+          (w-rmw-arg irv d (cat n "passed to a private callee that keeps it in rax") r0 (cat "(1 0 1) " i "8 0 9)"))))
+      '("74" "147" "445" "446"))
+    (w-each (lambda ((op str))
+        (let ((n (cat "op " op ": static address ")) (i (cat "(" op " ")))
+          (w-rmw-one irv d (cat n "in the operand") esc sg (cat sb i "1 0 0)"))
+          (w-rmw-one irv d (cat n "replaced by an integer operand") "" sg (cat "(4 0 5) " i "1 0 0)"))
+          (w-rmw-ret irv d (cat n "in the operand of a private callee") esc (cat sb i "1 0 0)"))
+          (w-rmw-arg irv d (cat n "passed to a private callee as the operand") esc (cat "(1 0 1) " i "8 0 0)"))))
+      '("440" "441" "442" "443"))))
+;; An address must not leave through a floating-point argument on the stack, whether SysV passes that one in a register or not:
+;; `q` stores the address of `sym` as the last of `n` arguments and `c` returns those bits.
+(def- w-fpad ((irv str) (d str) (need str) (n i64) (sym str)) -> bool (!io !fs !exec)
+  (let* ((o (fx* 8 (fx- n 1))) (fs (fx+ 8 (fxand (fx+ (fx* 8 n) 15) -16))) (f (str fs)) (st (if (equal sym "") "" (bytes-concat (list "(15 11 \"" sym "\") (3 4 " (str o) " 11)"))))
+         (z (bytes-concat (w-gen (lambda ((i i64)) -> str (cat "(142 4 " (str (fx+ 32 (fx* 8 i))) " 0) ")) (fx- n 5) nil))))
+    (w-dump irv d (bytes-concat (list "address in floating-point argument " (str n) ": " sym)) need
+      (w-sub (w-mod (list (w-fn "c" 8 (cat "(2 0 4 " (str (fx+ o 8)) ") (21)") nil (cat (cat "(" (w-join (w-gen (lambda ((_i i64)) -> str "f64") (fx- n 1) nil) ",")) ")->i64") "")
+                          (w-fn "q" (fx+ fs 8) (bytes-concat (list "(12 4 " f ") (168 0 0) (168 1 1) (168 2 2) (168 3 3) " z st " (163 11 11) (9 \"xfn:c\") (11 4 " f ") (21)")) t "()->i64" "")) t)
+        "xfn:c" "(rdata)" "(rdata (\"xbx_dr_t\" 0 16))"))))
+(def- test-fp-slots ((irv str) (d str)) -> bool (!io !fs !exec)
+  (w-each (lambda ((n i64)) (progn (w-fpad irv d "" n "") (w-fpad irv d "holding a static- or frame-derived pointer" n "xsd_sb") (w-fpad irv d "address passed in floating-point argument slot" n "xbx_dr_t"))) '(5 8 9 12 16)))
+;; `w-one` of a frameless body `code` that returns.
+(def- w-val ((irv str) (d str) (label str) (need str) (code str) (sig str)) -> bool (!io !fs !exec) (w-one irv d label need 8 (cat code " (21)") sig ""))
+;; Values with undefined upper bits, as a violation next to the closest valid form. An undefined register must not become a
+;; defined word through `setcc`, `cqo`, a locked update, a wide store, or a scalar SSE result.
+(def- test-partial ((irv str) (d str)) -> bool (!io !fs !exec)
+  (let* ((gp "(i64)->i64") (sc "(10 1 0) (140 \"e\" 8) ") (z " (163 0 0)")
+         (pd "partly defined register 8") (up "undefined upper bits") (none "uninitialized XMM register"))
+    (w-one irv d "setcc on an undefined register, spilled and reloaded" pd 48 (cat "(12 4 40) " sc "(3 4 24 8) (2 0 4 24) (11 4 40) (21)") gp "")
+    (w-each (lambda ((op str)) (w-val irv d (cat "setcc on an undefined register, store or locked update " op) pd (cat z " " sc "(" op " 1 0 8)" z) gp)) '("3" "136" "144" "72" "73" "74" "146" "440" "441"))
+    (w-val irv d "setcc on an undefined register, cqo" "undefined register 0" "(10 1 0) (140 \"e\" 0) (52) (1 0 2)" gp)
+    (w-val irv d "setcc on an undefined register, byte store" "" (cat sc "(39 1 0 8)" z) gp)
+    (w-val irv d "setcc on an undefined register, zero-extended" "" (cat sc "(141 8) (3 1 0 8)" z) gp)
+    (w-val irv d "setcc on a defined register, stored" "" (cat "(163 8 8) " sc "(3 1 0 8)" z) gp)
+    (w-val irv d "f32 argument read as 64 bits" "return register 0" "(80 0 0)" "(f32)->i64") (w-val irv d "f32 argument read as 32 bits" "" "(80 0 0) (56 0 0)" "(f32)->i64") (w-val irv d "f64 argument read as 64 bits" "" "(80 0 0)" "(f64)->i64")
+    (w-val irv d "f32 bits masked by a sign-extended immediate" "return register 0" "(80 0 0) (31 0 -2)" "(f32)->i64") (w-val irv d "f32 bits masked by a positive immediate" "" "(80 0 0) (31 0 2147483647)" "(f32)->i64")
+    (w-val irv d "f32 bits stored as 8 bytes" "partly defined register 0" (cat "(80 0 0) (3 2 0 0)" z) "(f32,i64)->i64") (w-val irv d "f32 bits stored as 4 bytes" "" (cat "(80 0 0) (136 2 0 0)" z) "(f32,i64)->i64")
+    (w-val irv d "f64 argument stored as 16 bytes" "XMM register stored" (cat "(151 2 0 0)" z) "(f64,i64)->i64") (w-val irv d "f32 argument stored as 8 bytes" "XMM register stored" (cat "(96 2 0 0)" z) "(f32,i64)->i64")
+    (w-val irv d "f32 returned as f64" "return lane xmm0" "" "(f32)->f64")
+    (w-each (lambda ((op str)) (progn (w-val irv d (cat "scalar SSE result over an undefined register, op " op) "return register 0" (cat "(" op " 3 0) (80 0 3)") (if (equal op "117") "(f64)->i64" "(f32)->i64"))
+                                      (w-val irv d (cat "scalar SSE result over a cleared register, op " op) "" (cat "(168 3 3) (" op " 3 0) (80 0 3)") (if (equal op "117") "(f64)->i64" "(f32)->i64")))) '("117" "415"))
+    (w-val irv d "movsd keeps the undefined upper half" up "(94 3 0) (84 0 3)" "(f64)->i64") (w-val irv d "sign mask of a broadcast f64" "" "(101 0 0) (84 0 0)" "(f64)->i64")
+    (w-val irv d "shuffle that picks an undefined lane" up "(155 0 0 228) (84 0 0)" "(f64)->i64") (w-val irv d "shuffle of defined lanes" "" "(155 0 0 68) (84 0 0)" "(f64)->i64")
+    (w-each (lambda ((r (list str))) (w-val irv d (cat "packed result bits, op " (car r) (if (equal (nth 1 r) "") " defined" " undefined")) (nth 1 r) (cat "(152 1 0) (" (car r) " 0 1) (" (nth 2 r) " 0 0)") (cat "(" (nth 3 r) ")->i64")))
+      (list (list "447" "" "80" "f32") (list "447" up "84" "f32") (list "450" "" "84" "f64") (list "448" none "80" "f64") (list "449" none "80" "f64") (list "451" none "80" "f64")
+        (list "452" up "84" "f64") (list "222" up "84" "f64") (list "156" none "80" "f64") (list "453" up "84" "f64") (list "454" "" "80" "f64")))
+    (w-one irv d "f32 spilled as 8 bytes, reloaded as f64" "return lane xmm0" 48 "(12 4 40) (96 4 16 0) (95 0 4 16) (11 4 40) (21)" "(f32)->f64" "")
+    (w-one irv d "f32 spilled as 8 bytes, reloaded as f32" "" 48 "(12 4 40) (96 4 16 0) (95 0 4 16) (11 4 40) (21)" "(f32)->f32" "")))
+;; Copies, spills and 32-bit uses of a value defined only in its low 32 bits, such as `f32` bits, next to uses that need more.
+(def- test-low32 ((irv str) (d str)) -> bool (!io !fs !exec)
+  (let* ((s5 "(i64,i64,i64,i64,f32)->") (gp "return register 0") (fp "return lane xmm0") (si "(f32,i64)->i64")
+         (fr (lambda ((label str) (need str) (code str) (sig str) (objs str)) (w-one irv d label need 48 (cat "(12 4 40) " code " (11 4 40) (21)") sig objs)))
+         (rm (lambda ((label str) (need str) (code str) (sig str)) (w-val irv d label need code sig))))
+    (fr "f32 stack argument copied to a spill slot" "" "(2 11 4 80) (3 4 16 11) (114 0 4 16)" (cat s5 "f32") "")
+    (fr "the same through a second register, and reloaded as a word" "" "(2 11 4 80) (1 10 11) (3 4 16 10) (2 0 4 16) (56 0 0)" (cat s5 "i64") "")
+    (fr "f32 stack argument copied, then read as f64" fp "(2 11 4 80) (3 4 16 11) (95 0 4 16)" (cat s5 "f64") "")
+    (fr "f32 stack argument copied, then read as 64 bits" gp "(2 11 4 80) (3 4 16 11) (2 0 4 16)" (cat s5 "i64") "")
+    (fr "f32 copied over a full word" gp "(142 4 16 0) (2 11 4 80) (3 4 16 11) (2 0 4 16)" (cat s5 "i64") "")
+    (fr "f32 copied into a buffer as 8 bytes" "undefined value stored into a stack object" "(142 4 0 0) (142 4 8 0) (2 11 4 80) (3 4 0 11) (163 0 0)" (cat s5 "i64") " (0 16 16)")
+    (fr "f32 copied through a pointer as 8 bytes" "partly defined register 11" "(2 11 4 80) (3 1 0 11) (163 0 0)" (cat s5 "i64") "")
+    (fr "undefined register copied and spilled, never used" "" "(1 8 10) (3 4 16 10) (163 0 0)" "()->i64" "") (rm "undefined register copied and returned" gp "(1 0 10)" "()->i64")
+    (rm "movsd copy of an f32" "" "(94 3 0) (94 0 3)" "(f32)->f32") (rm "movsd copy of an f32 returned as f64" fp "(94 3 0) (94 0 3)" "(f32)->f64")
+    (rm "movsd copy of an f32 over a cleared register" gp "(168 3 3) (94 3 0) (80 0 3)" "(f32)->i64") (rm "movsd copy of an undefined register" "uninitialized XMM register" "(94 0 3)" "(f32)->f32")
+    (rm "f32 bits moved back to an XMM register" "" "(80 8 0) (79 0 8)" "(f32)->f32") (rm "the same, returned as f64" fp "(80 8 0) (79 0 8)" "(f32)->f64")
+    (fr "or r32, [m] into f32 bits" "" "(142 4 16 5) (80 0 0) (391 0 4 16)" "(f32)->i64" "") (fr "or r32, [m] into an undefined register" "undefined register 8" "(142 4 16 5) (391 8 4 16) (163 0 0)" "(f32)->i64" "")
+    (fr "or r32, [m] through f32 bits" "undefined base register" "(80 8 0) (163 0 0) (391 0 8 0)" "(f32)->i64" "")
+    (rm "sign of an f32 changed by a 64-bit xor" "" "(80 0 0) (33 0 -2147483648) (56 0 0)" "(f32)->i64") (rm "the same without the final truncation" gp "(80 0 0) (33 0 -2147483648)" "(f32)->i64")
+    (rm "f32 bits taken by a conditional move" "" "(80 8 0) (163 0 0) (10 2 0) (76 \"e\" 0 8) (56 0 0)" si) (rm "the same without the final truncation" gp "(80 8 0) (163 0 0) (10 2 0) (76 \"e\" 0 8)" si)
+    (rm "zero flag of a 64-bit xor of f32 bits" "undefined flags" "(80 8 0) (163 0 0) (33 8 1) (76 \"e\" 0 2)" si) (rm "zero flag of a 32-bit test of f32 bits" "" "(80 8 0) (163 0 0) (281 8 8) (76 \"e\" 0 2)" si)
+    (rm "f32 bits shifted right" "undefined register 0" "(80 0 0) (35 0 1)" "(f32)->i64") (rm "f32 bits exchanged as 32 bits" "" "(80 8 0) (444 2 0 8) (163 0 0)" si) (rm "f32 bits exchanged as 64 bits" "partly defined register 8" "(80 8 0) (73 2 0 8) (163 0 0)" si)))
+;; `f` with a bounded word in the slot `[rsp]` runs `code`, then returns 0; label 90 traps.
+(def- w-fl ((irv str) (d str) (label str) (need str) (code str)) -> bool (!io !fs !exec)
+  (w-one irv d label need 48 (bytes-concat (list "(12 4 40) (10 1 15) (5 \"a\" 90) (3 4 0 1) " code " (163 0 0) (11 4 40) (21) (0 90) " (ud2))) "(i64,i64)->i64" ""))
+;; Reload the bounded word and make a copy, which leaves the flags alone.
+(def- w-rl () -> str " (2 11 4 0) (1 8 1) ")
+;; Branch on condition `(nth 2 r)` after the code `(nth 1 r)`, at once and behind the reload, for each row `r`.
+(def- w-fl-rows ((irv str) (d str) (need str) (rs (list (list str)))) -> bool (!io !fs !exec)
+  (w-each (lambda ((r (list str)))
+      (let ((lb (bytes-concat (list (nth 0 r) ", read as " (nth 2 r)))) (br (bytes-concat (list "(5 \"" (nth 2 r) "\" 90)"))))
+        (w-fl irv d lb need (bytes-concat (list (nth 1 r) " " br))) (w-fl irv d (cat lb " behind a reload and a copy") need (bytes-concat (list (nth 1 r) (w-rl) br))))) rs))
+;; Status flags: a condition may only read flags that the last instruction to change them defines. The bridge to the shared
+;; passes restates the bound of a value reloaded from a spill slot with a compare, which must not hide an undefined flag.
+(def- test-flags ((irv str) (d str)) -> bool (!io !fs !exec)
+  (let* ((un "reads undefined flags") (sg "(i64,i64)->i64") (tl (cat " (163 0 0) (11 4 40) (21) (0 90) " (ud2)))
+         (rbx (lambda ((label str) (code str)) (w-one irv d label un 48 (bytes-concat (list "(18 3) (12 4 32) (1 3 1) (10 1 15) (5 \"a\" 90) (3 4 0 1) " code " (2 11 4 0) (1 3 3) (5 \"" (if (equal code "(263 1 2)") "e" "l") "\" 90) (163 0 0) (11 4 32) (19 3) (21) (0 90) " (ud2))) sg ""))))
+    (rbx "bit test, bounded reload, copy, then its zero flag" "(263 1 2)") (rbx "shift, bounded reload, copy, then its overflow flag" "(34 1 2)")
+    (w-fl-rows irv d un '(("bit test" "(263 1 2)" "e") ("bit test" "(263 1 2)" "o") ("shift by 2" "(34 1 2)" "l") ("32-bit shift by 32" "(263 1 2) (285 1 32)" "e") ("multiply" "(37 1 2)" "e") ("multiply" "(284 1 2 7)" "s") ("bit scan" "(78 1 2)" "b") ("bit scan" "(139 1 2)" "l")
+                ("trailing zero count" "(189 1 2)" "s") ("division" "(4 0 5) (163 2 2) (65 1)" "e") ("shift by cl after a bit test" "(263 1 2) (57 1)" "e") ("shift by cl" "(10 2 3) (57 1)" "o") ("rotate after a bit test" "(263 1 2) (183 1 3)" "e") ("rotate" "(10 2 3) (183 1 3)" "g")))
+    (w-fl-rows irv d "" '(("bit test" "(263 1 2)" "b") ("shift by 2" "(34 1 2)" "e") ("shift by 1" "(34 1 1)" "l") ("multiply" "(37 1 2)" "o") ("bit scan" "(78 1 2)" "e") ("compare" "(10 2 3)" "g") ("compare after a bit test" "(263 1 2) (22 1 2)" "e")
+                ("shift by cl after a compare" "(10 2 3) (57 1)" "e") ("rotate by 1 after a compare" "(10 2 3) (183 1 1)" "e") ("rotate" "(10 2 3) (183 1 3)" "b")))
+    (w-fl irv d "bounded reload with no flag read after it" "" "(263 1 2) (2 11 4 0) (1 8 1) (10 8 3) (5 \"g\" 90)")
+    (w-each (lambda ((r (list str))) (w-fl irv d (cat "undefined flags read by " (car r)) "reads undefined flags" (bytes-concat (list (nth 1 r) (w-rl) (nth 2 r)))))
+      '(("setcc" "(263 1 2)" "(4 0 0) (140 \"e\" 0)") ("a conditional move" "(37 1 2)" "(76 \"s\" 1 2)") ("adc" "(78 1 2)" "(29 1 2)") ("sbb" "(139 1 2)" "(30 1 2)")
+        ("a short branch" "(263 1 2)" "(6 \"e\" 90)") ("a branch behind a jump" "(263 1 2)" "(7 5) (0 5) (5 \"e\" 90)") ("a branch where one path defines them" "(10 2 3) (5 \"e\" 5) (263 1 2)" "(0 5) (5 \"s\" 90)")))
+    (w-one irv d "flags of the caller" un 48 (cat "(12 4 40) (5 \"e\" 90)" tl) sg "")
+    (w-dump irv d "flags left by a call" un (w-mod (list (w-fn "c" 8 "(163 0 0) (21)" nil "()->i64" "") (w-fn "f" 48 (cat "(12 4 40) (10 1 5) (9 \"xfn:c\") (5 \"e\" 90)" tl) nil sg "")) nil))))
+;; Frame bytes that are not fully defined: `f32` arguments passed on the stack, the upper half of a spilled `f32`, a home slot
+;; after a call, and slots that hold a spilled address on one path only.
+(def- test-frame-bits ((irv str) (d str)) -> bool (!io !fs !exec)
+  (let* ((mix "undefined frame bytes") (sg "(f32,i64)->i64") (s5 "(i64,i64,i64,i64,f32)->") (end " (11 4 40) (21)") (sp "(12 4 40) (96 4 16 0) (163 0 0) (163 2 2) ") (st " (163 0 0)"))
+    (w-each (lambda ((r (list str))) (w-one irv d (cat "spilled f32 read by " (car r)) (nth 1 r) 48 (cat sp (nth 2 r) end) sg ""))
+      (list (list "xadd" mix "(72 4 16 0)") (list "xchg" mix "(73 4 16 2)") (list "cmpxchg" mix (cat "(74 4 16 2)" st)) (list "cmp r, [m]" mix (cat "(388 2 4 16)" st))
+        (list "cmp [m + 4], imm" mix (cat "(390 4 20 0)" st)) (list "or r32, [m + 4]" mix "(391 0 4 20)") (list "32-bit xadd above the f32" mix "(146 4 20 0)") (list "cmp [m], imm in its low half" "" (cat "(390 4 16 0)" st))
+        (list "a 4-byte load" "" "(135 0 4 16)")))
+    (w-each (lambda ((r (list str)))
+                 (w-dump irv d (cat "home slot after a call read by " (car r)) (nth 1 r)
+                   (w-mod (list (w-fn "c" 8 "(163 0 0) (21)" nil "()->i64" "") (w-fn "f" 48 (cat "(12 4 40) (3 4 0 1) (9 \"xfn:c\") (163 1 1) (163 0 0) " (nth 2 r) end) nil "(i64)->i64" "")) nil))) (list (list "xadd" mix "(72 4 0 0)") (list "cmp" mix "(388 1 4 0)") (list "or" mix "(391 0 4 0)") (list "xadd after a new store" "" "(3 4 0 1) (72 4 0 0)")))
+    (let ((lo "(80 8 0) (136 4 20 8)") (ad "(14 8 4 0) (3 4 16 8)"))
+      (w-each (lambda ((r (list str)))
+                 (w-one irv d (cat "slot joined with " (car r)) (nth 1 r) 48 (cat "(12 4 40) (10 2 0) (6 \"ne\" 5) (142 4 16 0) " (nth 2 r) " (7 6) (0 5) " (nth 3 r) " (0 6) (135 0 4 20)" end) sg " (0 16 16)")) (list (list "the upper half of a spilled address" "return register 0" lo ad) (list "the same, address first" "spilled address" ad lo) (list "another word" "" lo "(142 4 16 0)"))))
+    (w-val irv d "f32 stack argument read as 64 bits" "return register 0" "(2 0 4 40)" (cat s5 "i64")) (w-val irv d "f32 stack argument read as 64 bits, low half used" "" "(2 0 4 40) (56 0 0)" (cat s5 "i64"))
+    (w-val irv d "f32 stack argument loaded as f64" "return lane xmm0" "(95 0 4 40)" (cat s5 "f64")) (w-val irv d "f32 stack argument loaded as f32" "" "(114 0 4 40)" (cat s5 "f32"))
+    (w-val irv d "f32 stack argument compared as 64 bits" mix "(163 0 0) (388 1 4 40)" (cat s5 "i64")) (w-val irv d "f64 stack argument read as 64 bits" "" "(2 0 4 40)" "(i64,i64,i64,i64,f64)->i64")
+    (w-val irv d "f32 bits masked by an immediate that does not fit" "return register 0" "(80 0 0) (31 0 2147483648)" "(f32)->i64")))
+;; Reject dump `m` with `old` replaced by `new`.
+(def- w-name ((irv str) (f str) (m str) (label str) (need str) (old str) (new str) (fl (list str))) -> bool (!io !fs !exec)
+  (write-file f (w-sub m "(" old new)) (w-fail (cat "symbol names: " label) need (w-irv irv f nil fl)))
+;; Reject dump `m` with leaf `pair` or static `cnt` renamed to `n`.
+(def- w-taken ((irv str) (f str) (m str) (n str) (need str)) -> bool (!io !fs !exec)
+  (w-name irv f m (cat "leaf " n) need "(sym \"pair\" nil)" (cat "(sym \"" n "\" nil)") nil) (w-name irv f m (cat "static " n) need "(sym \"cnt\")" (cat "(sym \"" n "\")") nil))
+;; Every defined symbol must have one meaning: no repeated name, and none that a section, an import, the trap target, the
+;; probe helper or an ABI companion owns.
+(def- test-names ((irv str) (d str)) -> bool (!io !fs !exec)
+  (let* ((m (read-file (cat d "/stat-O2.mir"))) (f (cat d "/names.mir")) (imp "cf:win64:i:i:0123456789abcdef"))
+    (w-each (lambda ((n str)) (w-taken irv f m n "has the name of a section")) '(".text" ".rdata" ".data" ".bss" ".xdata" ".pdata" ".drectve"))
+    (w-taken irv f m "bump" "is defined twice") (w-taken irv f m "xbx_dr_fs_u_0" "is defined twice") (w-taken irv f m "rt_prim_oob" "trap target") (w-taken irv f m "xa_fs_chkstk" "probe helper") (w-taken irv f m "xa_leafsig_bump_0123456789abcdef" "ABI companion")
+    (w-name irv f m "two public leaves" "is defined twice" "(sym \"tget\" t)" "(sym \"bump\" t)" nil)
+    (w-name irv f m "leaf that is also an import" "is also an import" "(sym \"pair\" nil)" "(sym \"cf\" nil)" (list "--allow-extern-leaf" imp))
+    (w-name irv f m "static that is also an import" "is also an import" "(sym \"cnt\")" "(sym \"cf\")" (list "--allow-extern-leaf" imp))
+    (w-each (lambda ((n str)) (w-name irv f m (cat "malformed name '" n "'") "invalid symbol name" "(sym \"pair\" nil)" (cat "(sym \"" n "\" nil)") nil)) '("" "a b" "@feat.00" "a/EXPORT:b"))
+    (w-name irv f m "function outside the leaf namespace" "malformed Win64 dump entry" "(\"xfn:bump\" 0 8 t\n(\n(0 \"xfn:bump\")" "(\"rt_prim_oob\" 0 8 t\n(\n(0 \"rt_prim_oob\")" nil)
+    (w-name irv f m "table listed twice" "is defined twice" "(rdata (\"xbx_dr_fs_u_0\" 0 64))" "(rdata (\"xbx_dr_fs_u_0\" 0 32) (\"xbx_dr_fs_u_0\" 32 32))" nil)
+    (w-name irv f m "tables listed by a later function" "outside the first function" "(objs) (rdata))" "(objs) (rdata (\"xbx_dr_fs_u_1\" 64 640)))" nil)
+    (write-file f m)
+    (w-fail "trap symbol that is also an import" "also an --allow-extern-leaf entry: cf" (w-irv irv f nil (list "--trap-mode" "sym:cf" "--allow-extern-leaf" imp)))
+    (write-file f (w-sub m "(" "(sym \"pair\" nil)" "(sym \"p-a.i_2\" nil)"))
+    (w-ok "symbol name with '-', '.' and '_'" (w-irv irv f nil nil))
+    (write-file f (w-sub m "(" "(sym \"pair\" nil)" "(sym \"nil\" nil)"))
+    (w-ok "leaf named nil under inline traps" (w-irv irv f nil nil))))
+;; Stack budgets charge native frames: exact at the certified worst case and rejected one byte below it.
+(def- test-budget ((irv str) (d str)) -> bool (!io !fs !exec)
+  (let* ((big (cat d "/big-O2.mir")) (m (read-file big)) (i (fx+ 14 (string-find m "(\"xfn:bigt\" 0 " 0))) (n (fx+ 8 (let ((x (string-to-number (sub m i (string-find m " " i))))) (if (fixnump x) x 0))))
+         (at (lambda ((label str) (mir str) (b i64) (fl (list str)))
+               (w-ok (cat label ", exact budget") (w-irv irv mir nil (append fl (list "--max-stack-bytes" (str b)))))
+               (w-fail (cat label ", one byte less") "stack budget exceeded" (w-irv irv mir nil (append fl (list "--max-stack-bytes" (str (fx- b 1)))))))))
+    (at "xa_fs_chkstk stays inside its caller's frame" big n nil)
+    (at "bounded recursion, six 48-byte activations and their caller" (cat d "/rec-O2.mir") 336 '("--allow-bounded-recursion"))))
+;; The shared SysV rule: a framed leaf may call an allowed import while `r12` is saved in its frame, and nothing else.
+(def- test-import-saves ((irv str) (d str)) -> bool (!io !fs !exec)
+  (let* ((f (cat d "/sysv.mir")) (dump (lambda ((code str)) (write-file f
+            (cat "(xa-air-mir-dump-v2 \"x64-alien-s\" nil nil ((\"xfn:f\" 0 48 t ((0 \"xfn:f\") " code ") nil (ev 1 (air-fn \"f\")"
+                 " (tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls))))))\n"))))
+         (argv (lambda ((fl (list str))) -> (list str) (append (list irv "--target" "x86-64-linux" "--strict-unpriv" "--air-file" f) fl)))
+         (body (lambda ((tgt str)) -> str (cat "(18 5) (1 5 4) (20 1515870752) (12 4 24) (3 5 -16 12) (1 12 7) (9 \"" tgt "\") (23 0 12) (2 12 5 -16) (1 4 5) (19 5) (21)"))))
+    (dump (body "cf"))
+    (w-ok "import called with r12 saved in the frame" (argv '("--allow-extern-leaf" "cf:1")))
+    (w-fail "import outside the policy with r12 saved" "cf" (argv nil))
+    (dump (body "rt_b_cons"))
+    (w-fail "runtime call with r12 saved" "R4 violation" (argv '("--allow-extern-leaf" "cf:1")))
+    (dump "(18 12) (1 12 7) (9 \"cf\") (23 0 12) (19 12) (21)")
+    (w-fail "import called with r12 pushed without a frame" "r12" (argv '("--allow-extern-leaf" "cf:1")))))
+
+;;; ============================================================================
+;;; 3. Forged objects
+;;; ============================================================================
+
+;; Check that object `o` is rejected with `need` against `mir` and `fl`.
+(def- w-obj-bad ((irv str) (d str) (label str) (need str) (mir str) (o str) (fl (list str))) -> bool (!io !fs !exec)
+  (let ((f (cat d "/mut.obj"))) (write-file f o) (w-fail (cat "object mutant: " label) need (w-irv irv mir f fl))))
+;; Byte `i` of `o` plus one.
+(def- w-inc ((o str) (i i64)) -> str (w-poke o i (bytes-byte (fxand (fx+ 1 (byte o i)) 255))))
+;; Index of the symbol with the short name `n` in the table at `p`, from entry `i`.
+(def- w-symix ((o str) (n str) (p i64) (i i64)) -> i64
+  (let ((q (fx+ p (fx* 18 i))))
+    (cond ((fx>= i (w-u32 o 12)) (error (cat "[FAIL] symbol not found: " n))) ((equal (sub o q (fx+ q (fx+ 1 (len n)))) (cat n (bytes-byte 0))) i) (t (w-symix o n p (fx+ i (fx+ 1 (byte o (fx+ q 17)))))))))
+;; Index of the first symbol in the table at `p`, from entry `i`, whose name is in the string table.
+(def- w-long ((o str) (p i64) (i i64)) -> i64
+  (let ((q (fx+ p (fx* 18 i)))) (cond ((fx>= i (w-u32 o 12)) (error "[FAIL] no long symbol name")) ((fx= (w-u32 o q) 0) i) (t (w-long o p (fx+ i (fx+ 1 (byte o (fx+ q 17)))))))))
+;; File offset of the target of the first relocation from `r` on that names symbol `b`.
+(def- w-target ((o str) (r i64) (b i64)) -> i64
+  (cond ((fx> (fx+ r 10) (len o)) (error "[FAIL] relocation not found")) ((fx= (w-u32 o (fx+ r 4)) b) (fx+ r 4)) (t (w-target o (fx+ r 10) b))))
+;; A symbol named like a section must not stand in for it: rename `cnt` and point the first `.text` relocation that targets
+;; section `.bss` at it, in the object alone and in the dump as well.
+(def- test-aliases ((irv str) (d str) (fl (list str))) -> bool (!io !fs !exec)
+  (let* ((mir (cat d "/stat-O2.mir")) (o (read-file (cat d "/stat-O2.obj"))) (sy (w-u32 o 8)) (c (w-symix o "cnt" sy 0)) (b (w-symix o ".bss" sy 0)) (r (w-rel o ".text")) (m2 (cat d "/alias.mir"))
+         (site (w-target o r b))
+         (moved (w-poke o site (bytes-u32 c))) (forged (w-poke moved (fx+ sy (fx* 18 c)) (cat ".bss" (bytes-byte 0)))))
+    (w-obj-bad irv d "relocation moved to another symbol" ".text relocations" mir moved fl)
+    (w-obj-bad irv d "relocation moved to a symbol named .bss" "duplicate symbol .bss" mir forged fl)
+    (write-file m2 (w-sub (read-file mir) "(" "(sym \"cnt\")" "(sym \".bss\")"))
+    (w-obj-bad irv d "the same with a matching dump" "has the name of a section" m2 forged fl)))
+;; Code bytes that differ from the MIR: hidden control transfers, system instructions, other registers or immediates, and a
+;; change to every single byte of the section.
+(def- test-code ((irv str) (d str)) -> bool (!io !fs !exec)
+  (let* ((mir (cat d "/code-O1.mir")) (o (read-file (cat d "/code-O1.obj"))) (hx (lambda ((xs (list i64))) -> str (bytes-concat (w-regs (lambda ((b i64)) -> str (bytes-byte b)) xs))))
+         (z (string-find o (hx '(49 192 195)) 0)) (m (string-find o (hx '(72 37 120 86 52 18)) 0)) (dif "machine code differs from the verified MIR")
+         (bad (lambda ((label str) (i i64) (xs (list i64))) (w-obj-bad irv d label dif mir (w-poke o i (hx xs)) nil))) (tx (w-sec o ".text" 0)) (tb (w-u32 o (fx+ tx 20))) (f (cat d "/byte.obj")))
+    (w-check "code patterns to patch" (and (fx> z 0) (fx> m 0)))
+    (bad "call rax" z '(255 208)) (bad "jmp rax" z '(255 224)) (bad "prefixed ret" z '(72 195)) (bad "je +0" z '(116 0)) (bad "syscall" z '(15 5)) (bad "ud2" z '(15 11)) (bad "int 0x80" z '(205 128))
+    (bad "cpuid" z '(15 162)) (bad "same length, other operation" z '(1 192)) (bad "other source register" (fx- m 3) '(72 137 208)) (bad "other immediate" m '(72 37 121)) (bad "wrgsbase" (fx- m 3) '(15 174 216))
+    (bad "ret after emms" m '(46 46 46 15 119 195)) (bad "ret after vzeroupper" m '(46 46 197 248 119 195)) (bad "call after vzeroupper" m '(197 248 119 68 255 208)) (bad "syscall after emms" m '(72 15 119 68 15 5))
+    (bad "call after push fs" m '(72 15 160 68 255 208)) (bad "call behind a 16-bit immediate" m '(102 37 0 0 255 208)) (bad "call through memory" m '(72 255 21 0 0 0)) (bad "jne rel32" m '(15 133 0 0 0 0))
+    (w-obj-bad irv d "truncated code" "" mir (sub o 0 (fx+ tb 40)) nil)
+    (w-obj-bad irv d "bytes after a short section name" "section" mir (w-poke o (fx+ tx 7) "x") nil)
+    (w-check "every changed code byte is rejected" (w-bytes irv mir f o tb (fx+ tb (w-u32 o (fx+ tx 16)))))))
+;; True when the verifier rejects object `o` with byte `i` changed, for each `i` below `e`.
+(def- w-bytes ((irv str) (mir str) (f str) (o str) (i i64) (e i64)) -> bool (!fs !exec)
+  (cond ((fx>= i e) t)
+        (t (write-file f (w-poke o i (bytes-byte (fxxor (byte o i) 1)))) (if (fx= (at (sys-exec (w-irv irv mir f nil) "") 0) 0) nil (w-bytes irv mir f o (fx+ i 1) e)))))
+;; A section header, a symbol record of a section with its auxiliary record, and an ordinary symbol record.
+(def- w-shdr ((n str) (sz i64) (raw i64) (rel i64) (nr i64) (fl i64)) -> str
+  (bytes-concat (list n (sub (cat (bytes-u32 0) (bytes-u32 0)) (len n) 8) (bytes-u32 0) (bytes-u32 0) (bytes-u32 sz) (bytes-u32 raw) (bytes-u32 rel) (bytes-u32 0) (bytes-u32 nr) (bytes-u32 fl))))
+(def- w-ssym ((n str) (sz i64) (nr i64) (no i64)) -> str
+  (bytes-concat (list n (sub (cat (bytes-u32 0) (bytes-u32 0)) (len n) 8) (bytes-u32 0) (bytes-u32 no) (bytes-byte 3) (bytes-byte 1) (bytes-u32 sz) (bytes-u32 nr) (bytes-u32 0) (bytes-u32 no) (bytes-byte 0) (bytes-byte 0))))
+(def- w-osym ((nm8 str) (v i64) (sec-ty i64) (cl i64)) -> str (bytes-concat (list nm8 (bytes-u32 v) (bytes-u32 sec-ty) (bytes-byte cl) (bytes-byte 0))))
+;; A whole object for `f`, which saves `xmm6` at offset `off` of an `n`-byte frame behind the probe helper `hp` (its code
+;; bytes), with `xs` as the unwind codes of that save. Source cannot reach such frames, so the test writes the file itself.
+(def- far-obj ((hp str) (n i64) (off i64) (xs str)) -> str
+  (let* ((hx (lambda ((bs (list i64))) -> str (bytes-concat (w-regs (lambda ((b i64)) -> str (bytes-byte b)) bs)))) (nn (bytes-u32 n)) (oo (bytes-u32 off))
+         (code (bytes-concat (list (hx '(184)) nn (hx '(232 54 0 0 0)) (hx '(72 129 236)) nn (hx '(243 15 127 180 36)) oo (hx '(102 15 239 246 49 192)) (hx '(243 15 111 180 36)) oo (hx '(72 129 196)) nn (hx '(195)))))
+         (tx (bytes-concat (list code (hx '(102 46 15 31 132 0 0 0 0 0 15 31 68 0 0)) hp))) (cs (cat xs (hx '(17 17)) nn))
+         (pad (if (fx= (fxand (len cs) 2) 0) "" (hx '(0 0)))) (xd (bytes-concat (list (hx '(1 26)) (bytes-byte (fxshr (len cs) 1)) (hx '(0)) cs pad (hx '(1 4 1 0 4 18 0 0)))))
+         (pd (bytes-concat (list (bytes-u32 0) (bytes-u32 (len code)) (bytes-u32 0) (bytes-u32 64) (bytes-u32 (fx+ 64 (len hp))) (bytes-u32 (fx- (len xd) 8)))))
+         (rel (lambda ((o i64) (s i64)) -> str (cat (bytes-u32 o) (bytes-u32 s) (hx '(3 0))))) (r0 (fx+ 140 (len tx))) (r1 (fx+ r0 (len xd))) (r2 (fx+ r1 24)))
+    (bytes-concat
+      (list (hx '(100 134 3 0)) (bytes-u32 0) (bytes-u32 (fx+ r2 60)) (bytes-u32 9) (bytes-u32 0) (w-shdr ".text" (len tx) 140 0 0 1615855648) (w-shdr ".xdata" (len xd) r0 0 0 1076887616)
+        (w-shdr ".pdata" 24 r1 r2 6 1076887616) tx xd pd (rel 0 0) (rel 4 0) (rel 8 2) (rel 12 0) (rel 16 0) (rel 20 2) (w-ssym ".text" (len tx) 0 1) (w-ssym ".xdata" (len xd) 0 2) (w-ssym ".pdata" 24 6 3)
+        (w-osym "@feat.00" 0 65535 3) (w-osym (cat "f" (sub (cat (bytes-u32 0) (bytes-u32 0)) 1 8)) 0 2097153 3) (w-osym (cat (bytes-u32 0) (bytes-u32 4)) 64 2097153 3) (bytes-u32 17) "xa_fs_chkstk" (hx '(0))))))
+;; An XMM save at 1 MiB or above needs the long unwind code: the short one stores its offset divided by 16 in 16 bits.
+(def- test-far-saves ((irv str) (d str)) -> bool (!io !fs !exec)
+  (let* ((m (read-file (cat d "/big-O2.mir"))) (o (read-file (cat d "/big-O2.obj"))) (tb (w-raw o ".text")) (te (fx+ tb (w-u32 o (fx+ (w-sec o ".text" 0) 16)))) (hp (sub o (fx- te 65) te))
+         (rest (sub m (string-find m "(\"xa_fs_chkstk\"" 0) (len m))) (mir (cat d "/far.mir")) (f (cat d "/far.obj")) (fl '("--max-stack-bytes" "16777216"))
+         (short (lambda ((v i64)) -> str (bytes-concat (list (bytes-byte 26) (bytes-byte 104) (bytes-byte (fxand v 255)) (bytes-byte (fxshr v 8)))))) (long (lambda ((v i64)) -> str (cat (bytes-byte 26) (bytes-byte 105) (bytes-u32 v))))
+         (dump (lambda ((off i64)) -> str (let ((n (str (fx+ off 24))) (a (str off)))
+                 (bytes-concat (list "(xa-air-mir-dump-v2 \"x64-win64-alien-s\" nil nil (\n"
+                   (w-fn "f" (fx+ off 32) (bytes-concat (list "(4 0 " n ") (9 \"xa_fs_chkstk\") (12 4 " n ") (151 4 " a " 6) (168 6 6) (163 0 0) (81 6 4 " a ") (11 4 " n ") (21)")) nil "()->i64" "") rest)))))
+         (case1 (lambda ((label str) (off i64) (xs str) (ok bool))
+                  (write-file mir (dump off)) (write-file f (far-obj hp (fx+ off 24) off xs)) (if ok (w-ok label (w-irv irv mir f fl)) (w-fail label ".xdata differs" (w-irv irv mir f fl))))))
+    (case1 "XMM save at 1048560, short unwind code" 1048560 (short 65535) t)
+    (case1 "XMM save at 1048576, long unwind code" 1048576 (long 1048576) t)
+    (case1 "XMM save near 16 MiB, long unwind code" 16777184 (long 16777184) t)
+    (case1 "XMM save at 1048576, short code wrapped to 0" 1048576 (short 0) nil)
+    (case1 "XMM save at 1048576, long code with a scaled offset" 1048576 (long 65536) nil)
+    (case1 "XMM save at 1048560, needless long unwind code" 1048560 (long 1048560) nil)))
+(def- test-objects ((irv str) (d str)) -> bool (!io !fs !exec)
+  (let* ((mir (cat d "/stat-O2.mir")) (o (read-file (cat d "/stat-O2.obj"))) (fl '("--export-dll" "bump,big:data"))
+         (tx (w-sec o ".text" 0)) (tb (w-raw o ".text")) (xb (w-raw o ".xdata")) (pb (w-raw o ".pdata")) (rb (w-rel o ".text")) (db (w-raw o ".drectve"))
+         (bad (lambda ((label str) (need str) (m str)) (w-obj-bad irv d label need mir m fl)))
+         (ud (string-find o (ud2-raw) tb)) (jc (fx+ 1 (string-find o (cat (bytes-byte 115)) tb))) (sy (w-u32 o 8)) (bh (w-sec o ".bss" 0)))
+    (bad "timestamp" "timestamp" (w-inc o 4))
+    (bad "writable code section" "characteristics" (w-poke o (fx+ tx 39) (bytes-byte 224)))
+    (bad "section size in the header only" "bad section symbol" (w-inc o (fx+ bh 17)))
+    (bad "resized .bss" "verified storage layout" (w-inc (w-inc o (fx+ bh 17)) (fx+ sy (fx+ (fx* 18 (fx+ 1 (fx* 2 (fx/ (fx- bh 20) 40)))) 1))))
+    (bad "shortened .data" "section" (w-poke o (fx+ (w-sec o ".data" 0) 16) (bytes-byte 8)))
+    (bad "unaccounted bytes at the end" "end the file" (cat o "x"))
+    (bad "trap bytes" "machine code" (w-poke o ud (cat (bytes-byte 204) (bytes-byte 144))))
+    (bad "branch displacement" "misses its label" (w-inc o jc))
+    (bad "relocation type" ".text relocations" (w-poke o (fx+ rb 8) (bytes-byte 5)))
+    (bad "relocation target" ".text relocations" (w-inc o (fx+ rb 4)))
+    (bad "relocation site" ".text relocations" (w-inc o rb))
+    (bad "prologue size" ".xdata" (w-inc o (fx+ xb 1)))
+    (bad "unwind code offset" ".xdata" (w-inc o (fx+ xb 4)))
+    (bad "function end" ".pdata" (w-inc o (fx+ pb 4)))
+    (bad "unwind relocation type" ".pdata relocations" (w-poke o (fx+ (w-rel o ".pdata") 8) (bytes-byte 4)))
+    (bad "symbol storage class" "symbol" (w-poke o (fx+ (fx+ sy (fx* 18 (fx- (w-u32 o 12) 1))) 16) (bytes-byte 105)))
+    (bad "substituted export" "unauthorized linker directive" (w-inc o (fx+ 1 (string-find o "/EXPORT:bump" db))))
+    (bad "export kind" "linker directive" (w-poke o (string-find o ",DATA" db) ",CODE"))
+    (bad "string table bytes that no symbol uses" "string table holds bytes" (let ((q (fx+ sy (fx* 18 (w-u32 o 12))))) (cat (w-poke o q (bytes-u32 (fx+ 4 (w-u32 o q)))) (cat "abc" (bytes-byte 0)))))
+    (bad "last name without its NUL" "no final NUL" (let ((q (fx+ sy (fx* 18 (w-u32 o 12))))) (w-poke (sub o 0 (fx- (len o) 1)) q (bytes-u32 (fx- (w-u32 o q) 1)))))
+    (bad "last name whose NUL is another byte" "no final NUL" (w-poke o (fx- (len o) 1) "x"))
+    (bad "name that starts inside another" "out-of-order" (let ((q (fx+ sy (fx* 18 (w-long o sy 0))))) (w-inc o (fx+ q 4))))
+    (test-code irv d) (test-aliases irv d fl) (test-far-saves irv d)
+    (w-obj-bad irv d "extra export" "unauthorized linker directive" mir o '("--export-dll" "bump"))
+    (w-obj-bad irv d "missing export" "missing linker directive" mir o '("--export-dll" "bump,big:data,tget"))
+    (w-obj-bad irv d "export of a private name" "not a public definition" mir o '("--export-dll" "bump,big:data,pair"))
+    (w-obj-bad irv d "export as the wrong kind" "not a public definition" mir o '("--export-dll" "bump:data,big:data"))))
+
+;; Digest of import `n` in directive text `o`.
+(def- w-dig ((o str) (n str)) -> str (let ((i (fx+ (string-find o (cat "/INCLUDE:xa_leafsig_" n "_") 0) (fx+ 21 (len n))))) (sub o i (fx+ i 16))))
+;; Import policy: token syntax, slot order, digests, and the companion references of the object.
+(def- test-imports ((al str) (irv str) (d str)) -> bool (!io !fs !exec)
+  (let* ((src (cat d "/imp.aln")) (o0 (cat d "/imp0.obj")) (base (list al "--alien-s" "--target" "x86-64-windows" "--allow-fp-simd" "--file" src "--out-obj")))
+    (w-ok "compile imports without a policy" (append base (list o0)))
+    (let* ((b (read-file o0)) (ga (w-dig b "mix_a")) (gb (w-dig b "mix_b")) (ta (cat "mix_a:win64:idi:d:" ga)) (tb (cat "mix_b:win64:isiii:i:" gb)) (tok (cat ta "," tb))
+           (pol (list "--allow-extern-leaf" tok)) (cli (append base (list (cat d "/imp1.obj") "--verify-ir" "--allow-extern-leaf"))))
+      (w-build al irv src (cat d "/imp-O1") "-O1" pol pol) (w-build al irv src (cat d "/imp-Os") "-Os" pol pol) (w-build al irv src (cat d "/imp-O2") "-O2" pol pol)
+      (w-check "owner object defines both companions"
+        (let ((w (read-file (cat d "/own-O2.obj")))) (and (s/contains w (cat "xa_leafsig_mix_a_" ga)) (s/contains w (cat "xa_leafsig_mix_b_" gb)) (not (s/contains w "/INCLUDE:")))))
+      (let* ((mir (cat d "/imp-O2.mir")) (o (read-file (cat d "/imp-O2.obj"))) (i (string-find o "/INCLUDE:" 0)) (j (string-find o "/INCLUDE:" (fx+ i 1))) (n (fx+ 26 16)) (zero "0000000000000000")
+             (sw (cat "mix_a:win64:iid:d:" ga "," tb)) (dg (cat "mix_a:win64:idi:d:" zero "," tb)))
+        (w-obj-bad irv d "missing /INCLUDE:, duplicated other one" "duplicate linker directive" mir (w-poke o j (sub o i (fx+ i n))) pol)
+        (w-obj-bad irv d "/DEFAULTLIB: directive" "unauthorized linker directive" mir (w-poke o i "/DEFAULTLIB:") pol)
+        (w-obj-bad irv d "swapped slots with equal counts" "argument slot" mir o (list "--allow-extern-leaf" sw))
+        (w-obj-bad irv d "wrong companion digest" "missing symbol xa_leafsig_mix_a_0000000000000000" mir o (list "--allow-extern-leaf" dg))
+        (w-obj-bad irv d "undeclared import" "undeclared" mir o (list "--allow-extern-leaf" ta))
+        (w-obj-bad irv d "unauthorized export beside companions" "missing linker directive" mir o (append pol '("--export-dll" "drv")))
+        (w-fail "alien rejects swapped slots" "mismatch" (append cli (list sw)))
+        (w-fail "alien rejects a wrong digest" "mismatch" (append cli (list dg)))
+        (w-fail "alien rejects 17 slots" "SYM:win64:SLOTS:RET:DIGEST16" (append cli (list (cat "mix_a:win64:iiiiiiiiiiiiiiiii:d:" ga))))
+        (w-fail "alien rejects an empty return" "SYM:win64:SLOTS:RET:DIGEST16" (append cli (list (cat "mix_a:win64:idi:-:" ga))))
+        (w-fail "alien rejects a count-only entry" "SYM:win64:SLOTS:RET:DIGEST16" (append cli (list "mix_a:2")))
+        (w-fail "verifier rejects a count-only entry" "SYM:win64:SLOTS:RET:DIGEST16" (w-irv irv mir nil '("--allow-extern-leaf" "mix_a:2")))))))
+
+;; An import called with values in `r12` and `r13`, at every level.
+(def- test-live-imports ((al str) (irv str) (d str)) -> bool (!io !fs !exec)
+  (let ((src (cat d "/live-imp.aln")) (o0 (cat d "/live-imp.obj")))
+    (write-file src (live-src))
+    (w-ok "compile the import with many live values" (list al "--alien-s" "--target" "x86-64-windows" "--file" src "--out-obj" o0))
+    (let ((pol (list "--allow-extern-leaf" (cat "cf:win64:ii:i:" (w-dig (read-file o0) "cf"))))) (w-each (lambda ((opt str)) (w-build al irv src (cat d "/live-imp" opt) opt pol pol)) '("-O1" "-O2" "-Os")))
+    (w-check "r12 and r13 are in use" (s/contains (read-file (cat d "/live-imp-O2.mir")) "(18 12)\n(18 13)"))))
+
+;;; ============================================================================
+;;; 4. Command line
+;;; ============================================================================
+
+;; Flags that phase W1 rejects for a Windows target: `(expected-text flag ...)`.
+(def- cli-rows () -> (list (list str))
+  '(("--allow-tls" "--allow-tls") ("--tsan-atomics" "--tsan-atomics") ("--allow-syscall" "--allow-syscall") ("--allow-priv-isa" "--allow-priv-isa") ("--section" "--section" ".init") ("--minos" "--minos" "12.0")
+    ("trap-mode" "--trap-mode" "bogus") ("trap-mode" "--trap-mode" "sym:a b") ("--export-dll" "--export-dll" "x,DATA") ("--export-dll" "--export-dll" "nosuch")))
+(def- w-cli ((base (list str)) (rows (list (list str)))) -> bool (!io !exec)
+  (if (null rows) t (progn (w-fail (cat "alien rejects " (w-join (cdr (car rows)) " ")) (car (car rows)) (append base (cdr (car rows)))) (w-cli base (cdr rows)))))
+;; Reject source `src` with `need`.
+(def- w-src-bad ((base (list str)) (d str) (label str) (need str) (src str)) -> bool (!io !fs !exec)
+  (let ((f (cat d "/bad.aln"))) (write-file f src) (w-fail label need (append base (list "--file" f)))))
+(def- test-slots ((al str) (irv str) (d str) (b0 (list str))) -> bool (!io !fs !exec)
+  (let* ((ps (lambda ((n i64)) -> str (w-join (w-gen (lambda ((i i64)) -> str (cat "(a" (str i) " f64)")) (fx- n 1) nil) " "))) (ds (lambda ((n i64)) -> str (bytes-concat (w-gen (lambda ((_i i64)) -> str "d") (fx- n 1) nil))))
+         (lin (list al "--alien-s" "--target" "x86-64-linux" "--allow-fp-simd" "--out-obj" (cat d "/slots.o"))) (df (lambda ((n i64)) -> str (cat "(def f (" (ps n) ") -> f64 (return a8))\n")))
+         (ext (lambda ((n i64)) -> str (cat "(extern-leaf g (" (ps n) ") -> f64)\n(def f ((x f64)) -> f64 (return (call-leaf g" (bytes-concat (w-gen (lambda ((_i i64)) -> str " x") (fx- n 1) nil)) ")))\n"))) (f (cat d "/slots.aln")) (o (cat d "/slots.obj")))
+    (w-src-bad b0 d "17 floating-point parameters" "exceeds 16 flattened Win64 parameter slots" (df 17)) (w-src-bad b0 d "17 floating-point parameters of an import" "exceeds 16 flattened Win64 parameter slots" (ext 17))
+    (w-src-bad lin d "9 floating-point parameters on Linux" "exceeds 8 FP" (df 9)) (w-src-bad lin d "9 floating-point parameters of an import on Linux" "exceeds 8 FP" (ext 9))
+    (w-each (lambda ((n i64)) (progn (write-file f (ext n)) (w-ok (cat "compile an import with floating-point parameters: " (str n)) (list al "--alien-s" "--target" "x86-64-windows" "--allow-fp-simd" "--file" f "--out-obj" o))
+              (let ((pol (list "--allow-extern-leaf" (bytes-concat (list "g:win64:" (ds n) ":d:" (w-dig (read-file o) "g")))))) (w-each (lambda ((opt str)) (w-build al irv f (cat d "/slots") opt pol pol)) '("-O1" "-O2" "-Os"))))) '(9 10 11 12 16))))
+(def- test-cli ((al str) (irv str) (d str)) -> bool (!io !fs !exec)
+  (let* ((b0 (list al "--alien-s" "--target" "x86-64-windows" "--allow-fp-simd" "--out-obj" (cat d "/cli.obj"))) (base (append b0 (list "--file" (cat d "/trap.aln")))) (mir (cat d "/trapinl-O2.mir")))
+    (w-cli base (cli-rows)) (test-slots al irv d b0)
+    (w-each (lambda ((f str)) (w-fail (cat "alien rejects " f) f (list al "--alien-s" "--target" "x86-64-windows" "--file" (cat d "/trap.aln") f (cat d "/x.bin")))) '("--out-elf" "--out-bin"))
+    (w-src-bad b0 d "public multiple returns wait for a later phase" "values" "(def two ((a i64)) -> (values i64 i64) (return (values a a)))\n")
+    (w-each (lambda ((f str)) (w-src-bad b0 d (cat f " waits for a later phase") "fp-env-leave! are not supported on Windows yet" (cat "(def fe ((s (slice u8 mut))) -> i64 (" f " s) (return 0))\n"))) '("fp-env-enter!" "fp-env-leave!"))
+    (w-src-bad b0 d "reserved helper name" "xa_fs_chkstk" "(def xa_fs_chkstk ((a i64)) -> i64 (return a))\n")
+    (w-src-bad b0 d "leaf named like a section" "reserved symbol .bss" "(def .bss ((a i64)) -> i64 (return a))\n")
+    (w-src-bad (append b0 '("--allow-syscall")) d "linux-syscall" "--allow-syscall" "(def f () -> i64 (return (linux-syscall 39)))\n")
+    (w-fail "Windows dump under a Linux target" "requires --target x86-64-pc-windows-msvc" (list irv "--target" "x86-64-linux" "--strict-unpriv" "--allow-fp-simd" "--air-file" mir))
+    (w-each (lambda ((n str)) (let ((tm (cat "sym:" n))) (w-fail (cat "verifier rejects reserved trap name " n) "invalid --trap-mode value" (w-irv irv mir nil (list "--trap-mode" tm))) (w-fail (cat "alien rejects reserved trap name " n) "reserved prefix" (append base (list "--trap-mode" tm)))))
+      '("alien_trap" "acr_trap" "m4b_trap" "xfn_trap" "xa_trap" "rt_trap"))
+    (w-check "verifier help lists the Windows target" (s/contains (at (sys-exec (list irv "--help") "") 1) "x86-64-pc-windows-msvc"))
+    (w-fail "--trap-mode without a Windows target" "require --target" (list irv "--target" "x86-64-linux" "--trap-mode" "inline" "--air-file" mir))
+    (w-fail "verifier rejects --allow-tls" "--allow-tls" (w-irv irv mir nil '("--allow-tls")))
+    (w-fail "verifier rejects --tsan-atomics" "--tsan-atomics" (w-irv irv mir nil '("--tsan-atomics")))
+    (w-fail "verifier needs --strict-unpriv" "--strict-unpriv" (list irv "--target" "x86-64-pc-windows-msvc" "--allow-fp-simd" "--air-file" mir))
+    (w-fail "verifier needs --allow-fp-simd" "allow-fp-simd" (list irv "--target" "x86-64-pc-windows-msvc" "--strict-unpriv" "--air-file" mir))
+    (w-fail "verifier needs --allow-static-mut" "allow-static-mut" (list irv "--target" "x86-64-pc-windows-msvc" "--strict-unpriv" "--air-file" (cat d "/stat-O2.mir")))))
+
+;;; ============================================================================
+;;; 5. Live run under Wine
+;;; ============================================================================
+
+;; Absolute path of the private Wine prefix in temporary directory `d`. Links are followed before "..", as the kernel does:
+;; dropping "link/.." from the text can name a directory outside `d`.
+(def- w-prefix ((d str)) -> str !exec (cat (or (sh/realpath d) (if (s/starts-with d "/") d (error (cat "[FAIL] no absolute path for " d)))) "/wineprefix"))
+;; Run `argv` in Wine prefix `pfx` for at most `secs` seconds; #(rc out err) without carriage returns. The output goes to new files, because a
+;; process that Wine leaves in the background would hold a pipe open.
+(def- w-run ((d str) (pfx str) (secs str) (argv (list str))) -> (tuple i64 str str) (!io !fs !exec)
+  (let ((o (sh/mktemp-file d "wine-out")) (e (sh/mktemp-file d "wine-err")))
+    (if (or (null o) (null e)) (error (cat "[FAIL] cannot create an output file in " d))
+      (let ((r (sys-exec (append (list "/bin/sh" "-c" "o=$1; e=$2; shift 2; exec \"$@\" >\"$o\" 2>\"$e\" </dev/null" "sh" o e "timeout" "-k" "10" secs "env" (cat "WINEPREFIX=" pfx) "WINEDEBUG=-all") argv) "")))
+        (vec (at r 0) (s/replace-all (read-file o) (bytes-byte 13) "") (cat (at r 2) (read-file e)))))))
+;; Run Windows program `exe`. A failure is printed here too, in case stopping the server then fails as well.
+(def- w-wine ((wine str) (d str) (exe str)) -> (tuple i64 str str) (!io !fs !exec)
+  (let ((r (w-run d (w-prefix d) "120" (list wine exe)))) (if (fx= (at r 0) 0) nil (print (cat "wine exited with rc=" (str (at r 0)) ": " exe))) r))
+;; Executable named by `v`, a path or a bare name on `PATH`, or nil.
+(def- w-named ((v str)) -> (? str) (!fs-ro !exec) (if (s/contains v "/") (if (sh/exec-p v) v nil) (sh/which v)))
+;; The wineserver of `wine`: WINESERVER, else the one beside it, else the one on `PATH`; nil without one.
+(def- w-server ((wine str)) -> (? str) (!fs-ro !exec)
+  (let ((v (sh/getenv "WINESERVER")) (a (cat (sh/dirname (or (sh/realpath wine) wine)) "/wineserver")) (b (cat (sh/dirname wine) "/wineserver")))
+    (cond ((and (stringp v) (fx> (len v) 0)) (w-named v)) ((sh/exec-p a) a) ((sh/exec-p b) b) (t (sh/which "wineserver")))))
+;; Stop the server of private prefix `pfx` and wait until it is gone. `-k` returns 1 when none runs.
+(def- w-stop ((server str) (d str) (pfx str)) -> bool (!io !fs !exec)
+  (let* ((k (w-run d pfx "60" (list server "-k"))) (w (w-run d pfx "60" (list server "-w"))))
+    (if (and (fx<= 0 (at k 0)) (fx<= (at k 0) 1) (fx= (at w 0) 0)) t
+      (error (bytes-concat (list "[FAIL] wineserver did not stop: -k rc=" (str (at k 0)) ", -w rc=" (str (at w 0)) "\n" (at k 2) (at w 2)))))))
+;; Create the private prefix, call `body`, which runs Wine, and stop the server of that prefix, also after an error.
+(def- w-with-wine ((wine str) (d str) (body (fn () bool (!io !fs !exec)))) -> bool (!io !fs !exec)
+  (let ((pfx (w-prefix d)) (server (w-server wine)))
+    (cond ((null server) (error "[FAIL] no wineserver for the private Wine prefix; set WINESERVER"))
+      ((not (sh/mkdir-p pfx)) (error (cat "[FAIL] cannot create " pfx)))
+      (t (unwind-protect (body) (w-stop server d pfx))))))
+;; Regression test of the private prefix without Wine, for this file and for `wine-run` of mt_test_helpers.aln. The scratch
+;; path goes through a link and "..", so its text without them names another directory. A child program calls `wine-run`
+;; with stand-ins for Wine that report the prefix they get, and with a bare name in WINESERVER.
+(def- test-prefix ((al str) (d str)) -> bool (!io !fs !exec)
+  (let* ((top (cat (or (sh/realpath d) d) "/pfx")) (dir (cat top "/link/../s")) (real (cat top "/real/s")) (want (cat real "/wineprefix")) (bin (cat top "/bin")) (log (cat top "/log")) (src (cat top "/t.aln")))
+    (w-ok "prefix test directories" (list "/bin/sh" "-c" "mkdir -p \"$1/real/sub\" \"$1/real/s\" \"$1/bin\" && ln -s real/sub \"$1/link\"" "sh" top))
+    (w-check "private prefix stays in a scratch directory reached through a link and .." (equal (w-prefix dir) want))
+    (w-check "WINESERVER may be a bare name or a path" (and (equal (w-named "sh") (sh/which "sh")) (equal (w-named "/bin/sh") "/bin/sh") (null (w-named "alien-no-such-server")) (null (w-named (cat top "/none")))))
+    (write-file (cat bin "/fakewine") "#!/bin/sh\necho \"ran $2 in $WINEPREFIX\"\n") (write-file (cat bin "/fakeserver") (cat "#!/bin/sh\necho \"$1 $WINEPREFIX\" >>\"" log "\"\n"))
+    (write-file src (bytes-concat (list "(import mt_test_helpers :only (wine-run))\n(def main () (!io !fs-ro !exec) (progn (print (wine-run \"" bin "/fakewine\" \"" dir "\" \"x.exe\")) 0))\n")))
+    (w-ok "stand-ins for Wine" (list "chmod" "+x" (cat bin "/fakewine") (cat bin "/fakeserver")))
+    (let ((r (sys-exec (list "env" "WINESERVER=fakeserver" (cat "WINEPREFIX=" top "/caller") (cat "PATH=" bin ":" (or (sh/getenv "PATH") "/usr/bin:/bin")) al "--lib-dir" "lib" "--lib-dir" "tests/multi_target" "--file" src "--run" "main") "")))
+      (if (and (fx= (at r 0) 0) (s/contains (at r 1) (cat "in " want)) (sh/file-p log) (equal (read-file log) (bytes-concat (list "-k " want "\n-w " want "\n"))) (not (sh/exists-p (cat top "/s"))) (not (sh/exists-p (cat top "/caller"))))
+        (w-check "wine-run keeps its prefix in that directory and stops a server given by a bare name" t)
+        (error (bytes-concat (list "[FAIL] wine-run with a linked scratch directory, rc=" (str (at r 0)) "\n" (at r 1) (at r 2))))))))
+;; Assembly caller `w64_call(fn, args, n, &xmm0)`: fills every non-volatile register with a known value, calls `fn`, and
+;; counts a mismatch in `w64_bad` when one changed.
+(def- w-thunk () -> str
+  (let* ((gp '("rbp" "rbx" "rsi" "rdi" "r12" "r13" "r14" "r15")) (all (lambda ((f (fn (str) str))) -> str (bytes-concat (w-strs f gp))))
+         (xs (lambda ((f (fn (i64) str))) -> str (bytes-concat (w-gen (lambda ((i i64)) -> str (f (fx+ i 6))) 9 nil)))) (at16 (lambda ((i i64)) -> str (str (fx+ 128 (fx* 16 i)))))
+         (val (lambda ((q str)) -> str (cat "[rip+w64_v+" (str (w-pos q gp 0)) "]"))))
+    (bytes-concat (list ".intel_syntax noprefix\n.text\n.globl w64_call\n.seh_proc w64_call\nw64_call:\n" (all (lambda ((q str)) -> str (cat " push " q "\n .seh_pushreg " q "\n")))
+      " sub rsp, 392\n .seh_stackalloc 392\n" (xs (lambda ((i i64)) -> str (cat " movaps [rsp+" (at16 i) "], xmm" (str i) "\n .seh_savexmm xmm" (str i) ", " (at16 i) "\n")))
+      " .seh_endprologue\n mov [rsp+192], r9\n mov [rip+w64_rsp], rsp\n mov rax, rcx\n mov r10, rdx\n mov r11, 4\n1: cmp r11, r8\n jge 2f\n mov rbx, [r10+r11*8]\n mov [rsp+r11*8], rbx\n inc r11\n jmp 1b\n2:\n"
+      " mov rcx, [r10]\n mov rdx, [r10+8]\n mov r8, [r10+16]\n mov r9, [r10+24]\n movq xmm0, rcx\n movq xmm1, rdx\n movq xmm2, r8\n movq xmm3, r9\n pcmpeqd xmm6, xmm6\n"
+      (xs (lambda ((i i64)) -> str (cat " movaps xmm" (str i) ", xmm6\n"))) (all (lambda ((q str)) -> str (cat " mov " q ", " (val q) "\n"))) " call rax\n"
+      (all (lambda ((q str)) -> str (cat " cmp " q ", " (val q) "\n jne 8f\n"))) " cmp rsp, [rip+w64_rsp]\n jne 8f\n" (xs (lambda ((i i64)) -> str (cat " pand xmm6, xmm" (str i) "\n")))
+      " pmovmskb r10d, xmm6\n cmp r10d, 65535\n je 9f\n8: inc qword ptr [rip+w64_bad]\n9: mov r9, [rsp+192]\n movq [r9], xmm0\n" (xs (lambda ((i i64)) -> str (cat " movaps xmm" (str i) ", [rsp+" (at16 i) "]\n")))
+      " add rsp, 392\n" (bytes-concat (w-strs (lambda ((q str)) -> str (cat " pop " q "\n")) (reverse gp))) " ret\n.seh_endproc\n.data\n.globl w64_v\nw64_v: .quad 0x22,0x3333333333333333,0x4444444444444444,0x5555,0x6666666666666666,0x77,0x8888888888888888,0x99999999\n"
+      ".globl w64_bad\nw64_bad: .quad 0\n.globl w64_rsp\nw64_rsp: .quad 0\n"))))
+;; `(f x)` for each string of `xs`, and eight times the index of `q` in `xs`.
+(def- w-strs ((f (fn (str) str)) (xs (list str))) -> (list str) (if (null xs) nil (cons (f (car xs)) (w-strs f (cdr xs)))))
+(def- w-pos ((q str) (xs (list str)) (i i64)) -> i64 (if (equal q (car xs)) i (w-pos q (cdr xs) (fx+ i 8))))
+
+;; C caller: sweeps the index of every leaf past both ends of its slice. On Windows a handler catches the trap, unwinds
+;; from it to the assembly caller by hand and checks every non-volatile register, then lets the system unwind too.
+(def- w-harness () -> str
+  (w-lines (list "#include <stdint.h>" "#include <stdio.h>" "#include <string.h>" "typedef unsigned long long U; typedef struct { const char *n; void *f; int k; } T;"
+    "long long leafchk(), tfr(), deep(), buf16(); double bigt();" "static unsigned char B[64]; static T L[] = {{\"leafchk\", leafchk, 3}, {\"tfr\", tfr, 4}, {\"deep\", deep, 5}, {\"buf16\", buf16, 3}, {\"bigt\", bigt, 6}};"
+    "#ifdef _WIN32" "#include <windows.h>" "extern long long w64_call(void *, U *, long long, U *); extern U w64_v[8], w64_bad, w64_rsp; static DWORD code; static int ok;"
+    "__attribute__((noreturn)) void rt_prim_oob(void) { RaiseException(0xE0424242, 1, 0, 0); for (;;) {} }" "__attribute__((noreturn)) void my_trap(void) { rt_prim_oob(); }"
+    "static int flt(EXCEPTION_POINTERS *e) { CONTEXT c = *e->ContextRecord; code = e->ExceptionRecord->ExceptionCode;"
+    " for (int d = 0; c.Rsp != w64_rsp && d < 40; d++) { DWORD64 b, x; void *h; PRUNTIME_FUNCTION f = RtlLookupFunctionEntry(c.Rip, &b, 0);"
+    "  if (f) RtlVirtualUnwind(0, b, c.Rip, f, &c, &h, &x, 0); else { c.Rip = *(DWORD64 *)c.Rsp; c.Rsp += 8; } }"
+    " U g[8] = {c.Rbp, c.Rbx, c.Rsi, c.Rdi, c.R12, c.R13, c.R14, c.R15}; ok = c.Rsp == w64_rsp && !memcmp(g, w64_v, 64);"
+    " for (int i = 6; i < 16; i++) { M128A *x = &c.Xmm0 + i; ok &= x->Low == ~0ull && (U)x->High == ~0ull; } return EXCEPTION_EXECUTE_HANDLER; }"
+    "static int run(T *t, U *a, U *r, U *x) { __try { *r = w64_call(t->f, a, t->k, x); return 0; } __except (flt(GetExceptionInformation())) { return ok && code == EXPECT ? 1 : 2; } }"
+    "#else" "static U w64_bad; static double D(U u) { double d; memcpy(&d, &u, 8); return d; }"
+    "void rt_prim_oob(void) { __builtin_trap(); }"
+    "static int run(T *t, U *a, U *r, U *x) { if (a[2] >= 64) return 1; double d;"
+    " if (t->f == (void *)bigt) { d = ((double (*)(U, U, U, U, double, double))t->f)(a[0], a[1], a[2], a[3], D(a[4]), D(a[5])); memcpy(x, &d, 8); }"
+    " else if (t->f == (void *)deep) *r = ((U (*)(U, U, U, double, double))t->f)(a[0], a[1], a[2], D(a[3]), D(a[4])); else *r = ((U (*)(U, U, U, U))t->f)(a[0], a[1], a[2], a[3]); return 0; }"
+    "#endif"
+    "int main(void) { for (int i = 0; i < 64; i++) B[i] = i * 7; for (int i = 0; i < 5; i++) for (long long j = -2; j < 67; j++) {"
+    " double p = 1.5 + j, q = 2.25; U a[8] = {(U)B, 64, (U)j, 5 + j * 977}, r = 0, x = 0; int s = i == 2 ? 3 : 4; if (i == 2 || i == 4) { memcpy(a + s, &p, 8); memcpy(a + s + 1, &q, 8); }"
+    " int k = run(L + i, a, &r, &x); printf(\"%s %lld %d %llx\\n\", L[i].n, j, k, k ? 0 : i == 4 ? x : r); } printf(\"bad %llu\\n\", w64_bad); return 0; }\n")))
+;; C caller of the generated `f32` leaves, which prints the bits of every result, and of the leaves with more than 8
+;; floating-point parameters, whose results it checks: Linux only prints the expected line for those.
+(def- w-fp-harness () -> str
+  (let* ((cty (lambda ((k str) (_i i64)) -> str (w-ty k "long long" "float" "double"))) (at0 (lambda ((k str) (i i64)) -> str (bytes-concat (list "(" (w-ty k "long long" "float" "double") ")a[" (str i) "]")))))
+    (bytes-concat (list "#include <stdio.h>\n#include <string.h>\nstatic void out(int i, float f) { unsigned u; memcpy(&u, &f, 4); printf(\"s%d %x\\n\", i, u); }\n"
+      (f32-each (lambda ((l str) (_u str) (_c (list str)) (i i64)) -> str (bytes-concat (list "float s" (str i) "(" (w-kinds l "," cty) ",float,long long,float);\n"))))
+      "#ifdef _WIN32\n" (bytes-concat (w-gen (lambda ((i i64)) -> str (bytes-concat (list "double f" (str i) "(" (w-kinds (nth i (fpn-sigs)) "," cty) ");\n"))) 5 nil))
+      "static double want(double *a, int n) { double x = 0, y = 0; for (int k = 0; k < n; k++) { x += (k + 1) * a[n - 1 - k]; y += (k + 1) * a[k]; } return x * 1000 + y; }\n#endif\n"
+      "int main(void) { for (int n = 0; n < 5; n++) { float s = 1.5f + n, u = 2.25f; double a[16]; for (int k = 0; k < 16; k++) a[k] = k * k + 3 * n + 1;\n"
+      (f32-each (lambda ((l str) (_u str) (_c (list str)) (i i64)) -> str (bytes-concat (list " out(" (str i) ", s" (str i) "(" (w-kinds l "," at0) ", s, n, u));\n"))))
+      "#ifdef _WIN32\n" (bytes-concat (w-gen (lambda ((i i64)) -> str (let ((ks (nth i (fpn-sigs)))) (bytes-concat (list " printf(\"f" (str i) " %s\\n\", f" (str i) "(" (w-kinds ks "," at0) ") == want(a, " (str (len ks)) ") ? \"ok\" : \"BAD\");\n")))) 5 nil))
+      "#else\n for (int i = 0; i < 6; i++) printf(\"f%d ok\\n\", i);\n#endif\n } return 0; }\n"))))
+;; Compare the generated floating-point leaves under Wine with the Linux build at each optimization level.
+(def- w-live-fp ((al str) (cc str) (wine str) (host str) (d str)) -> bool (!io !fs !exec)
+  (let ((c (cat d "/fp.c")) (o (cat d "/fp.o")))
+    (write-file c (w-fp-harness)) (w-ok "live Linux compile f32" (list al "--alien-s" "--target" "x86-64-linux" "--allow-fp-simd" "-O2" "--file" (cat d "/f32.aln") "--out-obj" o)) (w-ok "live Linux link f32" (list host "-O1" "-w" c o "-o" (cat d "/fp")))
+    (let ((ref (at (sys-exec (list (cat d "/fp")) "") 1)))
+      (w-check "live Linux floating-point reference" (s/contains ref "s161 "))
+      (w-each (lambda ((opt str))
+          (w-ok (cat "live link of floating-point leaves " opt) (list cc "-O1" "-w" "-fuse-ld=lld" c (cat d (cat "/f32" (cat opt ".obj"))) (cat d (cat "/fpn" (cat opt ".obj"))) "-o" (cat d "/fp.exe")))
+          (let ((r (w-wine wine d (cat d "/fp.exe"))))
+            (if (and (fx= (at r 0) 0) (equal (at r 1) ref)) (w-check (cat "live f32 leaves equal Linux, leaves with 9 to 16 floating-point parameters equal C, " opt) t) (error (cat "[FAIL] live floating-point run " opt " rc=" (str (at r 0)) "\n" (at r 1) (at r 2))))))
+        '("-O1" "-O2" "-Os")))))
+;; Tool from environment variable `env` or `PATH`, or nil.
+(def- w-tool ((env str) (name str)) -> (? str) (!fs-ro !exec) (let ((v (sh/getenv env)) (w (sh/which name))) (cond ((and (stringp v) (sh/exec-p v)) v) ((and (stringp w) (sh/exec-p w)) w) (t nil))))
+;; Compare the Windows runs of each trap mode and optimization level with the Linux output `ref`.
+(def- w-live ((al str) (cc str) (wine str) (d str) (ref str) (rows (list (list str)))) -> bool (!io !fs !exec)
+  (if (null rows) t
+    (let* ((m (nth 0 (car rows))) (opt (nth 1 (car rows))) (exe (cat d "/live.exe")) (tag (cat "--trap-mode " m " " opt)) (o (lambda ((n str)) -> str (cat d "/live-" n ".obj"))))
+      (w-each (lambda ((n str)) (w-ok (cat "live compile " n " " tag) (list al "--alien-s" "--target" "x86-64-windows" "--verify-ir" "--allow-fp-simd" "--trap-mode" m opt "--file" (cat d "/" n ".aln") "--out-obj" (o n)))) '("trap" "big"))
+      (w-ok (cat "live link " tag)
+        (list cc "-O1" "-w" "-fms-extensions" "-fuse-ld=lld" (if (equal m "inline") "-DEXPECT=0xC000001D" "-DEXPECT=0xE0424242") (cat d "/live.c") (cat d "/thunk.s") (o "trap") (o "big") "-o" exe))
+      (let* ((r (w-wine wine d exe)) (out (at r 1)))
+        (if (and (fx= (at r 0) 0) (equal out ref)) (w-check (cat "live results, traps and unwinding equal the Linux run, " tag) t) (error (cat "[FAIL] live run " tag " rc=" (str (at r 0)) "\n" out (at r 2)))))
+      (w-live al cc wine d ref (cdr rows)))))
+;; True when environment variable `n` is set, not empty and not "0".
+(def- w-on ((n str)) -> bool !exec (let ((v (sh/getenv n))) (and (stringp v) (fx> (len v) 0) (not (equal v "0")))))
+;; Whether missing tools fail the suite. `windows` means that Wine or the MinGW clang is among them. Only then does hosted CI
+;; (exactly CI=true) overrule ALIEN_NO_SKIP; the host `cc`, which every hosted machine has, plays no part in it.
+(def- w-strict ((windows bool)) -> bool (!io !exec)
+  (or (not (null (member "--no-skip" (sys-argv)))) (w-on "ALIEN_REQUIRE_WINE") (and (w-on "ALIEN_NO_SKIP") (not (and windows (equal (sh/getenv "CI") "true"))))))
+(def- test-live ((al str) (d str)) -> bool (!io !fs !exec)
+  (let ((cc (w-tool "ALIEN_WIN64_CC" "x86_64-w64-mingw32-clang")) (wine (w-tool "ALIEN_WINE" "wine")) (host (w-tool "CC" "cc")) (o (lambda ((n str)) -> str (cat d "/live-" n ".o"))))
+    (cond
+      ((or (null cc) (null wine) (null host))
+       (let ((miss (w-join (append (if (null cc) '("x86_64-w64-mingw32-clang") nil) (append (if (null wine) '("wine") nil) (if (null host) '("cc") nil))) ", ")))
+         (if (w-strict (or (null cc) (null wine))) (error (cat "[FAIL] live Win64 run may not be skipped, not found: " miss))
+           (progn (print (cat "[SKIP] live Win64 run, not found: " miss)) nil))))
+      (t
+       (write-file (cat d "/live.c") (w-harness)) (write-file (cat d "/thunk.s") (w-thunk))
+       (w-each (lambda ((n str)) (w-ok (cat "live Linux compile " n) (list al "--alien-s" "--target" "x86-64-linux" "--allow-fp-simd" "-O2" "--file" (cat d "/" n ".aln") "--out-obj" (o n)))) '("trap" "big"))
+       (w-ok "live Linux link" (list host "-O1" "-w" (cat d "/live.c") (o "trap") (o "big") "-o" (cat d "/live")))
+       (let ((r (sys-exec (list (cat d "/live")) "")))
+         (w-check "live Linux reference" (and (fx= (at r 0) 0) (s/contains (at r 1) "bad 0")))
+         (w-with-wine wine d (lambda () -> bool
+           (progn (w-live-fp al cc wine host d)
+             (w-live al cc wine d (at r 1) '(("inline" "-O1") ("inline" "-O2") ("inline" "-Os") ("extern" "-O2") ("sym:my_trap" "-O2")))))))))))
+
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let ((al (w-bin "ALIEN_BIN" "build/alien")) (irv (w-bin "ALIEN_IR_VERIFY_BIN" "build/alien-ir-verify")))
+    (sh/with-temp-dir "alien-s-win64"
+      ;; `alien` refuses output paths that go through a link, which TMPDIR may contain.
+      (lambda ((d0 str)) (let ((d (or (sh/realpath d0) d0)))
+        (write-file (cat d "/trap.aln") (trap-src)) (write-file (cat d "/stat.aln") (stat-src)) (write-file (cat d "/imp.aln") (imp-src)) (write-file (cat d "/own.aln") (own-src)) (write-file (cat d "/big.aln") (big-src))
+        (write-file (cat d "/acc.aln") (acc-src)) (write-file (cat d "/rec.aln") (rec-src)) (write-file (cat d "/code.aln") (code-src)) (write-file (cat d "/vec.aln") (vec-src))
+        (write-file (cat d "/f32.aln") (f32-src)) (write-file (cat d "/fpn.aln") (fpn-src))
+        (test-positives al irv d '("-O1" "-O2" "-Os"))
+        (test-mir irv d) (test-precision irv d) (test-words irv d) (test-extents irv d) (test-residue irv d) (test-rmw-origin irv d) (test-partial irv d) (test-low32 irv d) (test-flags irv d) (test-fp-slots irv d) (test-frame-bits irv d) (test-names irv d) (test-budget irv d) (test-import-saves irv d) (test-objects irv d) (test-imports al irv d) (test-live-imports al irv d) (test-cli al irv d) (test-prefix al d)
+        (print (if (test-live al d) "alien_s_win64_coff_test: ALL PASSED" "alien_s_win64_coff_test: PASSED-WITH-SKIPS"))
+        0)))))

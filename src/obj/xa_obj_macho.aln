@@ -1528,7 +1528,7 @@
         (t
          (let ((sz (xa-inst-size ins pos)))
            (xa-fs-x64-enc-reloc-loop-ext r1 (fx+ pos sz) lbls ext-p trap-sym ro-off-m ext-set
-             (xa-pass2-raw-loop (list ins) pos 0 lbls chunks-acc) trels-acc r4-acc)))))))
+             (if (fx= op 182) (xa-enc-inst-raw-opts ins pos lbls chunks-acc nil t) (xa-pass2-raw-loop (list ins) pos 0 lbls chunks-acc)) trels-acc r4-acc)))))))
 
 ;; Encode AArch64 flattened stream emitting relocations for external traps (`CALL26`), external `call-leaf` (`CALL26`), and `.rodata` (`ADRP`+`ADD_LO12`).
 (def- xa-fs-a64-enc-reloc-loop-ext (xs pos lbls ext-p trap-sym ro-off-m ext-set chunks-acc trels-acc r4-acc)

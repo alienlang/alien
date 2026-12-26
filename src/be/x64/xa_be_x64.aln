@@ -1200,8 +1200,10 @@
        (error (cat "x64 SIMD: 128-bit load from a wide location " (format-sexp xloc))))
       (t st))))
 ;; True when XMM `x` is the target's reserved FP scratch (`xmm15` on SysV and Android x86-64: the allocator never
-;; assigns it and no caller expects it preserved), so a lowering temporary there needs no save or restore.
-(def xa-be-x64-xmm-free-p (fr x) (and (fx= x 15) (fx> (vec-len fr) 28) (not (null (vec-ref fr 28)))))
+;; assigns it and no caller expects it preserved), so a lowering temporary there needs no save or restore. A numeric slot
+;; 28 names another one (`xmm5` on freestanding Win64).
+(def xa-be-x64-xmm-free-p (fr x)
+  (let ((f (if (fx> (vec-len fr) 28) (vec-ref fr 28) nil))) (if (numberp f) (fx= x f) (and (fx= x 15) (not (null f))))))
 ;; Save XMM temporary `x` to `[base + disp]` before a lowering clobbers it, unless it is the free FP scratch.
 (def xa-be-x64-emit-xmm-tmp-save (fr base disp x st)
   (if (xa-be-x64-xmm-free-p fr x) st (xa-be-x64-emit (list (if (xa-be-x64-fr-has-simd fr) 98 96) base disp x) st)))
@@ -1221,7 +1223,7 @@
     fr
     (let ((pad (cond ((fx= (vec-len fr) 26) (list nil 0)) ((fx= (vec-len fr) 27) (list 0)) (t nil))))
       (xa-air-list-to-vec
-       (append (xa-be-x64-vec-to-list fr) (append pad (list (xa-air-ra-tgt-is-reserved-p target "xmm15"))))))))
+       (append (xa-be-x64-vec-to-list fr) (append pad (list (if (xa-air-ra-tgt-is-reserved-p target "xmm5") 5 (xa-air-ra-tgt-is-reserved-p target "xmm15")))))))))
 ;; Store an XMM register into a resolved destination, preserving 128-bit SIMD lanes when active.
 (def xa-be-x64-store-xmm (xloc xreg fr st)
   (let ((tag (car xloc)) (val (cdr xloc)))

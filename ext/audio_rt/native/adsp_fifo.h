@@ -50,8 +50,8 @@ uint32_t adsp_fifo_pop(struct adsp_spsc_fifo *f, float *dst, uint32_t n_frames);
 
 #if defined(_WIN32) && defined(ADSP_WIN32_INLINE_LEAVES)
 /* Inline copies of the two Typed Alien-S FIFO leaves. Only adsp_fifo.c (and the tests that exercise
- * these copies) defines ADSP_WIN32_INLINE_LEAVES, because --alien-s does not emit Win64 COFF yet and
- * Windows has no leaf object to link. A plain include of this header stays self-contained C++17.
+ * these copies) defines ADSP_WIN32_INLINE_LEAVES, because Windows links no leaf object unless
+ * ADSP_USE_WIN64_COFF_OBJ is set. A plain include of this header stays self-contained C++17.
  * The guarded byte-access helpers are shared with adsp_gate.h, so the two headers work alone or
  * together in any order without this one pulling in the gate or the kernel ABI. */
 #ifndef ADSP_S_W32_U32_HELPERS

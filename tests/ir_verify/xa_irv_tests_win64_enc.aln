@@ -1,0 +1,73 @@
+;;; tests/ir_verify/xa_irv_tests_win64_enc.aln -- Cross-check of the Win64 object checker's own x86-64 encoder (`xwo-enc`)
+;;; against the compiler's encoder, for every opcode a Win64 leaf may use. Operands sweep every register class that
+;;; changes the encoding (`rax`, byte registers, `rsp`/`r12` and `rbp`/`r13` bases, extended registers) and both sides of
+;;; every displacement and immediate width.
+
+;; Register, base, index, displacement and immediate samples.
+(def- xwe-r () -> list '(0 3 4 5 7 8 12 13 15))
+(def- xwe-b () -> list '(0 4 5 7 8 12 13))
+(def- xwe-x () -> list '(0 5 7 8 12 13))
+(def- xwe-d () -> list '(0 1 127 128 -128 -129 1000000))
+(def- xwe-i () -> list '(0 1 2 127 128 -128 -129 2147483647 -2147483648))
+(def- xwe-cc () -> list '("o" "no" "b" "ae" "e" "ne" "be" "a" "s" "ns" "l" "ge" "le" "g"))
+;; `xav-gen-cross` of the operand lists `ls` for each opcode of `ops` onto `acc`.
+(def- xwe-each ((ops list) (ls list) (acc list)) -> list (xav-list-fold (lambda ((a list) op) -> list (xav-gen-cross op ls a)) acc ops))
+
+;; Register and immediate forms.
+(def- xwe-regs () -> list
+  (->> nil
+    (xwe-each '(1 22 23 24 25 26 27 28 29 30 37 56 69 78 79 80 82 83 84 85 86 87 88 89 90 91 92 93 94 99 100 101 102 116 117 118 119 139 152 153 154 156 163 168 169 170 179 181 184 185 189 192 193 194 195 198 199 200 201 202 203
+                204 205 206 208 209 218 219 222 224 263 279 280 281 282 283 319 320 362 363 364 411 412 413 414 415 416 417 418 447 448 449 450 451 452 453 454) (list (xwe-r) (xwe-r)))
+    (xwe-each '(220) (list (xwe-r) '(1 8 15)))
+    (xwe-each '(155 221 223) (list (xwe-r) (xwe-r) '(0 1 128 255)))
+    (xwe-each '(77 284) (list (xwe-r) (xwe-r) (xwe-i)))
+    (xwe-each '(405) (list (xwe-r) (xwe-r) '(1 2 4 8)))
+    (xwe-each '(76) (list (xwe-cc) (xwe-r) (xwe-r)))
+    (xwe-each '(140) (list (xwe-cc) (xwe-r)))
+    (xwe-each '(145) (list '(8 16 32) (xwe-r) (xwe-r)))
+    (xwe-each '(10 11 12 13 31 32 33 266) (list (xwe-r) (xwe-i)))
+    (xwe-each '(4) (list (xwe-r) '(0 1 -1 127 128 2147483647 2147483648 4294967295 4294967296 -2147483648 -2147483649 4613937818241073152 -9000000000000000000)))
+    (xwe-each '(34 35 36 183) (list (xwe-r) '(1 2 31 32 63)))
+    (xwe-each '(137 285 286) (list (xwe-r) '(1 2 31)))
+    (xwe-each '(18 19 57 58 61 62 63 64 65 66 67 138 141 207 238) (list (xwe-r)))
+    (xwe-each '(186) (list '(0 1 2)))
+    (xwe-each '(21 52 75) nil)))
+;; Memory forms.
+(def- xwe-mems () -> list
+  (->> nil
+    (xwe-each '(2 14 38 81 95 97 114 135 143 245 261 288 388 391) (list (xwe-r) (xwe-b) (xwe-d)))
+    (xwe-each '(3 39 72 73 74 96 98 115 136 144 146 147 151 440 441 442 443 444 445 446) (list (xwe-b) (xwe-d) (xwe-r)))
+    (xwe-each '(142 390) (list (xwe-b) (xwe-d) (xwe-i)))
+    (xwe-each '(40 42 44 120 187 246 247) (list '(0 7 8 12) (xwe-b) (xwe-x) (xwe-d)))
+    (xwe-each '(41 43 45 188 248 389) (list (xwe-b) (xwe-x) '(0 5 8 12) (xwe-d)))
+    (xwe-each '(190) (list '(0 5 12 13) '(0 5 12) '(1 9) '(0 127 128) '(23 24 25 26 27)))
+    (xwe-each '(148 287) (list '(0 12) (xwe-b) '(0 5 12) '(0 1 2 3) (xwe-d)))
+    (xwe-each '(196 197) (list '(0 12) (xwe-b) '(0 5 12) '(0 -128 128) '(0 1 2 3)))
+    (xwe-each '(210) (list '(0 12) (xwe-b) '(0 5 12) '(0 -128 128) '(0 1 2 3) '(0 1)))
+    (xwe-each '(211) (list (xwe-b) '(0 5 12) '(0 12) '(0 -128 128) '(0 1 2 3) '(0 1 9 10)))))
+;; Branches, calls and `rip`-relative addresses: only the bytes before the field are compared.
+(def- xwe-flds () -> list
+  (->> nil (xwe-each '(5) (list (xwe-cc) '("L"))) (xwe-each '(7 9) (list '("L"))) (xwe-each '(15) (list (xwe-r) '("L")))))
+
+;; Compare the encoding of each of `xs` with the bytes of `raw` from `p`; returns "" or the first difference.
+(def- xwe-cmp ((raw str) (p i64) (xs list)) -> str
+  (if (null xs) ""
+    (let* ((i (car xs)) (x (xwo-enc i)) (f (fx+ p (len x))))
+      (if (and (fx> (len x) 0) (fx<= f (len raw)) (equal (sub raw p f) x)) (xwe-cmp raw (fx+ f (case (car i) ((5 7 9 15) 4) (else 0))) (cdr xs)) (cat "encoding of " (format-sexp i) " differs from the compiler")))))
+;; First opcode in `op..454` that the Win64 pass accepts but `m` does not cover, or -1. Labels, alignment, raw trap bytes,
+;; short branches and the page probe have no line here: the live objects cover them.
+(def- xwe-missing ((op i64) (m map)) -> i64
+  (cond ((fx> op 454) -1) ((or (eq (xaw-val-pos op) 'bad) (has m op) (not (null (member op '(0 6 8 48 51 191 267))))) (xwe-missing (fx+ op 1) m)) (t op)))
+;; Assemble every sample with compiler `comp` and compare; `td` is a scratch directory.
+(def xav-check-win64-encoding ((comp str) (td str)) -> (values bool str) (!fs !exec)
+  (let* ((xs (append (xwe-regs) (append (xwe-mems) (xwe-flds)))) (miss (xwe-missing 0 (xav-list-fold (lambda ((m map) i) -> map (put m (car i) t)) (map) xs)))
+         (src (xav-path-join td "enc_win64.ir")) (elf (xav-path-join td "enc_win64.elf")))
+    (if (fx>= miss 0) (values nil (cat "Win64 encoder cross-check: no sample for opcode " (str miss)))
+      (progn
+        (write-file src (xav-fmt-ir-loop (cons '(0 "_start") (cons '(0 "L") xs)) nil))
+        (bind (ok out) (xav-run-cmd (list comp "--call" "xa-assemble-raw-ir-elf" "--aln-file-arg" src "--out-elf" elf) "Win64 encoder samples")
+          (if (null ok) (values nil out)
+            (let* ((raw (read-file elf)) (e (xwe-cmp (sub raw (xwe-text-off raw) (len raw)) 0 xs)))
+              (if (equal e "") (values t (cat "win64_enc=" (str (xav-list-len xs)) "/" (str (xav-list-len xs)))) (values nil (cat "Win64 encoder cross-check: " e))))))))))
+;; File offset of the entry point of the single-segment ELF image `raw`.
+(def- xwe-text-off ((raw str)) -> i64 (fx- (bytes-u64-at raw 24) (bytes-u64-at raw 80)))
