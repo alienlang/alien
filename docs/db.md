@@ -508,7 +508,53 @@ Every shard replica is an independent OS process (the same binary started with `
 - **Nodes (`db.acr_dist_alnr_node`)**: a node owns one contiguous route-key interval (the key itself, or a 30-bit mix in hash mode); every mutation, including its ownership sequence bump, is one WAL transaction.
   - A primary ships each committed mutation to its followers as a `REPL` frame and acknowledges only after a strict majority of its replica group holds it. Reply status `6` means not owner, `7` migrating and `8` not primary.
 - **Sessions and routing**: `da/dist-alnr-session` keeps persistent TCP sessions and a routing view rebuilt from `HEALTH` replies, so ownership changes from splits, merges and failover are discovered, never assumed. Point calls are `da/dist-alnr-put` / `-get` / `-del` / `-range` / `-agg-sum`.
-- **2PC**: `da/dist-alnr-transfer` certifies read versions at `PREPARE` and records the commit decision durably on the primary participant (presumed abort); it returns `TxCommitted`, `TxAborted` or `TxInDoubt`, and `da/dist-alnr-recover` resolves every in-doubt prepare after crashes (Lean section 26).
+- **2PC**: `da/dist-alnr-transfer` certifies read versions at `PREPARE` and records the
+  commit decision durably on the primary participant (presumed abort); it returns
+  `TxCommitted`, `TxAborted` or `TxInDoubt`, and `da/dist-alnr-recover` resolves every
+  in-doubt prepare after crashes (Lean section 26 in `AlienDbSafety.lean`, frozen under
+  `debt:uncoupled` in `proof_value.lock`, models the untagged single-attempt recovery and
+  quorum invariants; tagged replay, fences and `TXSTATUS` re-read are verified in `w12`).
+  - Shards name each attempt by `(txid, tag)`. The 44-bit tag (`1..2^44 - 1`, derived from
+    monotonic ns modulo `2^44 - 1`, which wraps after ~4.9 hours, and stepped per re-route)
+    travels in the primary reference (`gid + 65536 * tag`, see `dan-prim-ref`) of `PREPARE`,
+    `COMMIT_LA` and `TxInDoubt`. A node refuses to start with a group id outside `0..65535`.
+  - A repeated `PREPARE` or committed `COMMIT_LA` is idempotent only when `prim`, the 61-bit
+    digest and the exact canonical ordered write set match (otherwise status `2`), and
+    `COMMIT_LA` verifies `dan-prim-gid` equals the node's own `gid`.
+  - `ABORT(txid, tag)` rejects explicit tags outside `0..2^44 - 1` (status `2`) before
+    touching table 4. For `tag >= 1`, it drops matching staged intents (without fencing on a
+    secondary while intents are staged; fencing on the primary or when no intents match),
+    stores up to 30 distinct aborted tags per `txid` as tag-scoped abort fences so retries
+    under fresh tags succeed, and on the 31st distinct aborted tag returns retryable status
+    `4` if another tag is staged or otherwise falls back fail-closed to a wildcard tombstone
+    (`d = 0`, which `PREPARE`, `COMMIT` and `COMMIT_LA` all refuse). If the same `txid` is
+    reused in opposite directions across two groups that both saturated all 30 fence slots,
+    `ABORT` on both primaries returns status `4` until an operator verifies neither side
+    committed and sends `ABORT(txid, tag)` directly to one secondary (safety and balances
+    remain preserved).
+  - 16-byte `ABORT(txid, 0)` is strictly scoped to pre-tag (`tag == 0`) rows: it refuses
+    with status `3` only on a pre-tag commit, drops only staged `tag == 0` intents, never
+    touches live `tag >= 1` intents, and writes no table-4 tombstone. Legacy 8-byte
+    `ABORT(txid)` returns `3` on any commit, refuses with retryable status `4` if any live
+    `tag >= 1` intent is staged, and otherwise drops staged `tag == 0` intents and writes
+    the wildcard tombstone `d = 0`.
+  - Table-4 commit records (canonical ordered write-set bytes) and abort fences/tombstones
+    are retained across WAL checkpoints for idempotent replay and late-message fencing, so
+    checkpoint size grows linearly with committed/aborted transactions (at most 30 fence
+    rows per `txid`).
+  - **Upgrades**: stop all coordinators, reapers and replicas and upgrade them together.
+    Nodes refuse an untagged `PREPARE` or `COMMIT_LA` (status `2`), legacy 8-byte `COMMIT`
+    applies only pre-tag (`tag == 0`) intents (and matches only `d == 1` pre-tag commits)
+    and returns `1` on tagged (`tag >= 1`) intents or tagged commits (never applies another
+    attempt's staged writes), legacy 8-byte `ABORT` refuses live tagged intents (status `4`)
+    and otherwise fences all attempts, 16-byte `ABORT(txid, 0)` affects only pre-tag rows,
+    legacy 8-byte `TXSTATUS(txid)` matches any committed tag and is retained only for
+    pre-tag upgrades (new coordinators and reapers always send 16-byte `(txid, tag)`), and
+    replicas of one group must compute the same digest. Stored pre-tag rows remain readable
+    and count as tag 0.
+  - A primary without an attached majority answers `TXSTATUS`, `ABORT` and `COMMIT` of its
+    own decisions with status `4`; prepares stay in doubt until a majority returns or
+    failover settles them.
 - **Search**: `da/dist-alnr-vec-search`, `da/dist-alnr-fts-search` (a statistics round, then globally normalized BM25 scoring) and `da/dist-alnr-hybrid` (RRF) fan out in parallel and merge at the coordinator; `dist-alnr-oracle-*` give single-node reference answers for tests.
 - **Elasticity and faults**: `da/dist-alnr-split` / `da/dist-alnr-merge` freeze the moved interval, export, import and drop with checksum verification; `da/dist-alnr-kill9`, `-restart` and `-promote` drive failover.
 - Verified by the live Jepsen-style [`tests/db/distributed/w11_dist_alnr_jepsen_test.aln`](../tests/db/distributed/w11_dist_alnr_jepsen_test.aln) (real `kill -9` of shard processes); benchmarked in [section 11](db-internals.md#multi-process-distributed-alnr-scaling--keep-alive-mtls-pool).
@@ -521,11 +567,19 @@ Every shard replica is an independent OS process (the same binary started with `
 - **Last-agent 2PC**: `COMMIT_LA` certifies, applies and records the decision at the primary participant in one durable transaction; delta writes need no read round, and abort tombstones fence a late `PREPARE` or `COMMIT_LA` against recovery and the reaper.
 - **Online moves and rejoin**:
   - `da/dist-alnr-move-paged` copies a range in 256 KiB cursor pages with dirty-key tracking and delta sync, verified by `(rows, KV sum)` checksums.
-  - `da/dist-alnr-rejoin` pins a primary snapshot, installs it on a restarted follower, and replays the WAL tail (`da/dist-alnr-wait-followers` awaits attach); `da/dist-alnr-reap-online` resolves aged in-doubt prepares under live 2PC traffic.
+  - `da/dist-alnr-rejoin` pins a primary snapshot, installs it on a restarted follower, and
+    replays the WAL tail (`da/dist-alnr-wait-followers` awaits attach);
+    `da/dist-alnr-reap-online` resolves aged in-doubt prepares under live 2PC traffic. A
+    primary whose WAL is full refuses writes with status `4`, so its prepares stay in doubt
+    until it can write again.
 - **Keep-alive mTLS pool ([`db.acr_alnr_client`](../lib/db/acr_alnr_client.aln))**:
   - `alnr-pool-open` with `alnr-pool-mtls-cfg` holds one TLS 1.3 session per slot (pinned Ed25519 key, PSK proof once per connection) for `alnr-pool-call` and `alnr-pool-pipeline`; `alnr-mtls-srv-start` is the matching keep-alive server adapter.
   - Requests that provably did not execute reconnect automatically; uncertain outcomes are reported without blind retry (20 connect/`PING`/close cycles verified with zero descriptor growth).
-- Verified by [`tests/db/w12_dist_rejoin_mtls_test.aln`](../tests/db/w12_dist_rejoin_mtls_test.aln), Lean section 31, and 400 live-cluster chaos-swarm trials; benchmarked in [section 11](db-internals.md#multi-process-distributed-alnr-scaling--keep-alive-mtls-pool).
+- Verified by
+  [`tests/db/w12_dist_rejoin_mtls_test.aln`](../tests/db/w12_dist_rejoin_mtls_test.aln),
+  Lean section 31 (frozen `debt:uncoupled` design model of pipelined sync and the untagged
+  single-attempt 2PC protocol), and 400 live-cluster chaos-swarm trials; benchmarked in
+  [section 11](db-internals.md#multi-process-distributed-alnr-scaling--keep-alive-mtls-pool).
 
 ### Async Fast Path, Rolling Membership & Snapshot-Stream Rejoin (`acr_dist_alnr*`)
 
