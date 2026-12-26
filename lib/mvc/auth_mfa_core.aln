@@ -55,10 +55,15 @@
         (let ((b (byte s i)))
           (and (fx>= b 32) (not (fx= b 127)) (not (and no-colon (fx= b 58))) (label-bytes-p s (fx+ i 1) no-colon)))))
 
-  ;; (base32 secret . otpauth:// URI) for a 20-byte secret; every encoder Err fails closed.
+  ;; Constant-time OR fold over s[i..); returns 0 iff every byte is zero.
+  (def- or-bytes ((s str) (i i64) (acc i64)) -> i64
+    (if (fx>= i (len s)) acc (or-bytes s (fx+ i 1) (fxor acc (byte s i)))))
+
+  ;; (base32 secret . otpauth:// URI) for a non-zero 20-byte secret; every encoder Err fails closed.
   (def totp-enroll-uri ((issuer str) (account str) (secret str)) -> (res/Result (pair str str) str)
     (cond
       ((not (fx= (len secret) 20)) (res/Err "totp: secret must be 20 bytes"))
+      ((fx= (or-bytes secret 0 0) 0) (res/Err "totp: all-zero secret"))
       ((not (label-ok-p issuer t)) (res/Err "totp: invalid issuer"))
       ((not (label-ok-p account nil)) (res/Err "totp: invalid account"))
       (t (match (wa/base32-encode secret)
@@ -83,14 +88,16 @@
     (and (fx= (len code) 6) (ascii-digits-p code 0)))
 
   ;; Greatest matching step of {s-1, s, s+1} (s = floor(now/30)), all three evaluated, -1 when none; Err when the
-  ;; verifier reports malformed input (never a match).
+  ;; verifier reports malformed input or now-unix is out of safe 61-bit range (never a match).
   (def totp-match-step ((secret str) (now-unix i64) (code str)) -> (res/Result i64 str)
-    (let* ((s (fx/ now-unix 30))
-           (r0 (wa/totp-verify-sha256 secret (fx* (fx- s 1) 30) 30 6 0 code))
-           (r1 (wa/totp-verify-sha256 secret (fx* s 30) 30 6 0 code))
-           (r2 (wa/totp-verify-sha256 secret (fx* (fx+ s 1) 30) 30 6 0 code)))
-      (if (or (step-err-p r0) (step-err-p r1) (step-err-p r2) (fx< s 1)) (res/Err "totp: malformed input")
-        (res/Ok (cond ((step-hit-p r2) (fx+ s 1)) ((step-hit-p r1) s) ((step-hit-p r0) (fx- s 1)) (t -1))))))
+    (if (or (fx< now-unix 30) (fx> (fx/ now-unix 30) (fx- (fx/ (dbt/DB-I61-MAX) 30) 1)))
+      (res/Err "totp: malformed input")
+      (let* ((s (fx/ now-unix 30))
+             (r0 (wa/totp-verify-sha256 secret (fx* (fx- s 1) 30) 30 6 0 code))
+             (r1 (wa/totp-verify-sha256 secret (fx* s 30) 30 6 0 code))
+             (r2 (wa/totp-verify-sha256 secret (fx* (fx+ s 1) 30) 30 6 0 code)))
+        (if (or (step-err-p r0) (step-err-p r1) (step-err-p r2) (fx< s 1)) (res/Err "totp: malformed input")
+          (res/Ok (cond ((step-hit-p r2) (fx+ s 1)) ((step-hit-p r1) s) ((step-hit-p r0) (fx- s 1)) (t -1)))))))
 
   ;; True iff the per-step verdict is Err.
   (def- step-err-p ((r (res/Result bool str))) -> bool (match r ((res/Err _) t) ((res/Ok _) nil)))
@@ -118,16 +125,19 @@
   (data LockOutcome (LkDeny (retry-s i64)) (LkCharge (new-tat-ms i64)))
 
   ;; GCRA on Unix milliseconds. Legacy uptime-relative TATs below the rolling origin count as an empty bucket.
-  ;; A stored value above now + tau indicates clock rollback and is denied.
+  ;; Negative TATs, extreme clocks/tau (overflow guards), or stored TAT above now + tau (clock rollback) are denied.
   (def lockout-charge ((p rlc/GcraParams) (fail-tat-ms i64) (now-ms i64)) -> LockOutcome
-    (let* ((o (fx- now-ms 86400000)) (rel (fx- fail-tat-ms o)) (tau-ms (fx/ (rlc/gcraparams-tau-ns p) 1000000)))
-      (if (or (fx< now-ms 86400000) (fx> rel (fx+ 86400000 tau-ms))) (LkDeny 60)
-        (match (rlc/gcra-decide p (fx* (if (fx< rel 0) 0 rel) 1000000) 86400000000000 1)
-          ((rlc/GcraInvalid _) (LkDeny 60))
-          ((rlc/GcraDecided d)
-           (if (rlc/gcradecision-allowed d)
-             (LkCharge (fx+ o (fx/ (rlc/gcradecision-new-tat d) 1000000)))
-             (LkDeny (let ((r (rlc/gcradecision-retry-after-s d))) (if (fx< r 1) 1 r)))))))))
+    (let ((tau-ms (fx/ (rlc/gcraparams-tau-ns p) 1000000)))
+      (if (or (fx< fail-tat-ms 0) (fx< now-ms 86400000) (fx< tau-ms 0) (fx> tau-ms 1000000000000)
+              (fx> now-ms (fx- (fx- (dbt/DB-I61-MAX) 86400000) tau-ms)) (fx> fail-tat-ms (fx+ now-ms tau-ms)))
+        (LkDeny 60)
+        (let* ((o (fx- now-ms 86400000)) (rel (fx- fail-tat-ms o)))
+          (match (rlc/gcra-decide p (fx* (if (fx< rel 0) 0 rel) 1000000) 86400000000000 1)
+            ((rlc/GcraInvalid _) (LkDeny 60))
+            ((rlc/GcraDecided d)
+             (if (rlc/gcradecision-allowed d)
+               (LkCharge (fx+ o (fx/ (rlc/gcradecision-new-tat d) 1000000)))
+               (LkDeny (let ((r (rlc/gcradecision-retry-after-s d))) (if (fx< r 1) 1 r))))))))))
 
   ;; Refund of exactly this request's charge x: max(now-ms, x - T).
   (def lockout-refund ((p rlc/GcraParams) (x i64) (now-ms i64)) -> i64
@@ -144,8 +154,9 @@
         ((res/Ok c) (if (fx= (len c) 16) (res/Ok c) (res/Err "rc: encoding")))
         ((res/Err _) (res/Err "rc: encoding")))))
 
-  ;; Display form XXXX-XXXX-XXXX-XXXX of a 16-character code.
-  (def rc-display ((c str)) -> str (cat (sub c 0 4) "-" (sub c 4 8) "-" (sub c 8 12) "-" (sub c 12 16)))
+  ;; Display form XXXX-XXXX-XXXX-XXXX of a 16-character code ("" when length is not 16).
+  (def rc-display ((c str)) -> str
+    (if (not (fx= (len c) 16)) "" (cat (sub c 0 4) "-" (sub c 4 8) "-" (sub c 8 12) "-" (sub c 12 16))))
 
   ;; Uppercase, drop '-' and spaces; exactly 16 base32 characters or nil (a failed, charged attempt).
   (def rc-normalize ((input str)) -> (? str)
@@ -171,17 +182,20 @@
   ;; One stored recovery row.
   (struct RcRow (pk i64) (gen i64) (kid i64) (salt str) (digest str) (ver i64))
 
-  ;; Fold every current-generation row with ct-eq (no early exit); the matched pk or -1.
+  ;; Fold every current-generation row with ct-eq (no early exit); requires 16-byte salt and 32-byte digest.
   (def- rc-match-loop ((ks ac/AuthKeys) (uid i64) (gen i64) (rows (list RcRow)) (code str) (hit i64)) -> i64
     (if (null rows) hit
       (let* ((r (car rows)) (set (ac/auth-key-set-for ks (rcrow-kid r)))
-             (ok (and (fx= (rcrow-gen r) gen) (not (null set))
-                      (crypto/ct-eq (rc-digest (if (null set) "" (ac/authkeyset-rc set)) uid gen (rcrow-salt r) code) (rcrow-digest r)))))
+             (salt (rcrow-salt r)) (dig (rcrow-digest r))
+             (ok (and (fx= (rcrow-gen r) gen) (not (null set)) (fx= (len salt) 16) (fx= (len dig) 32)
+                      (crypto/ct-eq (rc-digest (if (null set) "" (ac/authkeyset-rc set)) uid gen salt code) dig))))
         (rc-match-loop ks uid gen (cdr rows) code (if (and ok (fx< hit 0)) (rcrow-pk r) hit)))))
 
-  ;; Matched row pk of the normalized code among rows of generation gen, or -1.
+  ;; Matched row pk of the normalized 16-char base32 code among rows of generation gen (uid > 0, gen > 0), or -1.
   (def rc-match ((ks ac/AuthKeys) (uid i64) (gen i64) (rows (list RcRow)) (code str)) -> i64
-    (rc-match-loop ks uid gen rows code -1))
+    (if (or (fx<= uid 0) (fx<= gen 0) (not (fx= (len code) 16)) (not (rc-b32-p code 0)))
+      -1
+      (rc-match-loop ks uid gen rows code -1)))
 
   ;; ---------------------------------------------------------------------------
   ;; 4. Table layouts (ids base+0..6; pk first, row-ver last, as defauth-tables declares them)
@@ -413,9 +427,10 @@
     (PAssert (tid i64) (pk i64) (col i64))
     (PSetRole (uid i64) (role str)))
 
-  ;; A batch under construction: preconditions and ops stored reversed for O(1) append, plus HAMT shard deltas.
+  ;; A batch under construction: preconditions and ops stored reversed for O(1) append, plus HAMT shard deltas and a
+  ;; sticky overflow latch so any delta sum outside [-DB-I61-MAX, DB-I61-MAX] fails closed in plan-finish.
   (data Plan
-    (PlanData (pre-rev (list PPre)) (ops-rev (list POp)) (dmap (map i64 i64)) (dkeys-rev (list i64))))
+    (PlanData (pre-rev (list PPre)) (ops-rev (list POp)) (dmap (map i64 i64)) (dkeys-rev (list i64)) (ovf bool)))
 
   ;; Observed counter shard (ver 0 when its row is absent).
   (struct Ctr (shard i64) (rows i64) (ver i64))
@@ -441,47 +456,66 @@
       (let ((k (car kr)))
         (deltas-from-keys (cdr kr) dm (cons (cons k (get-or dm k 0)) acc)))))
 
+  ;; Sticky overflow sentinel (-2^60, strictly below -DB-I61-MAX): survives plan-merge-deltas list output and
+  ;; triggers the sticky overflow latch when folded into a Plan via make-plan / plan-add-delta.
+  (def- DELTA-OVF-SENTINEL () -> i64 (fx- (fx- 0 (dbt/DB-I61-MAX)) 1))
+
+  ;; True iff a, b, or a + b falls outside the symmetric 61-bit range [-DB-I61-MAX, DB-I61-MAX].
+  (def- delta-ovf-p ((a i64) (b i64)) -> bool
+    (let ((hi (dbt/DB-I61-MAX)) (lo (fx- 0 (dbt/DB-I61-MAX))))
+      (cond
+        ((or (fx< a lo) (fx> a hi) (fx< b lo) (fx> b hi)) t)
+        ((and (fx> b 0) (fx> a (fx- hi b))) t)
+        ((and (fx< b 0) (fx< a (fx- lo b))) t)
+        (t nil))))
+
+  ;; Sum two deltas within [-DB-I61-MAX, DB-I61-MAX], returning sticky DELTA-OVF-SENTINEL (-2^60) on overflow/underflow.
+  (def- delta-sat-add ((a i64) (b i64)) -> i64
+    (if (delta-ovf-p a b) (DELTA-OVF-SENTINEL) (fx+ a b)))
+
   ;; Build a Plan from forward-ordered preconditions, ops, and per-shard row deltas (normalizing duplicate shard keys
   ;; by summing in first-seen shard order and retaining zero-net shards as (k . 0) to preserve the HAMT delta invariant).
   (def make-plan ((pre (list PPre)) (ops (list POp)) (deltas (list (pair i64 i64)))) -> Plan
-    (merge-ds (PlanData (reverse pre) (reverse ops) (map) nil) deltas))
+    (merge-ds (PlanData (reverse pre) (reverse ops) (map) nil nil) deltas))
 
   ;; Return preconditions in insertion order (reversed once on read).
   (def plan-pre ((p Plan)) -> (list PPre)
-    (match p ((PlanData pr _ _ _) (reverse pr))))
+    (match p ((PlanData pr _ _ _ _) (reverse pr))))
 
   ;; Return ops in insertion order (reversed once on read).
   (def plan-ops ((p Plan)) -> (list POp)
-    (match p ((PlanData _ op _ _) (reverse op))))
+    (match p ((PlanData _ op _ _ _) (reverse op))))
 
   ;; Return per-shard row deltas in first-seen shard order.
   (def plan-deltas ((p Plan)) -> (list (pair i64 i64))
-    (match p ((PlanData _ _ dm kr) (deltas-from-keys kr dm nil))))
+    (match p ((PlanData _ _ dm kr _) (deltas-from-keys kr dm nil))))
 
   ;; Empty plan.
-  (def plan-empty () -> Plan (PlanData nil nil (map) nil))
+  (def plan-empty () -> Plan (PlanData nil nil (map) nil nil))
 
   ;; Append one precondition in O(1) via reversed-cons.
   (def plan-add-pre ((p Plan) (x PPre)) -> Plan
-    (match p ((PlanData pr op dm kr) (PlanData (cons x pr) op dm kr))))
+    (match p ((PlanData pr op dm kr ovf) (PlanData (cons x pr) op dm kr ovf))))
 
   ;; Append one op in O(1) via reversed-cons.
   (def plan-add-op ((p Plan) (x POp)) -> Plan
-    (match p ((PlanData pr op dm kr) (PlanData pr (cons x op) dm kr))))
+    (match p ((PlanData pr op dm kr ovf) (PlanData pr (cons x op) dm kr ovf))))
 
-  ;; Add delta d to shard s in O(1) amortized HAMT time, preserving first-seen shard order.
+  ;; Add delta d to shard s in O(1) amortized HAMT time, preserving first-seen shard order and latching overflow.
   (def plan-add-delta ((p Plan) (s i64) (d i64)) -> Plan
     (match p
-      ((PlanData pr op dm kr)
+      ((PlanData pr op dm kr ovf)
        (if (has dm s)
-         (PlanData pr op (put dm s (fx+ (get-or dm s 0) d)) kr)
-         (PlanData pr op (put dm s d) (cons s kr))))))
+         (let* ((old (get-or dm s 0)) (bad (delta-ovf-p old d)))
+           (PlanData pr op (put dm s (delta-sat-add old d)) kr (or ovf bad)))
+         (let ((bad (delta-ovf-p 0 d)))
+           (PlanData pr op (put dm s (delta-sat-add 0 d)) (cons s kr) (or ovf bad)))))))
 
-  ;; Merge (s . d) into an association list of shard deltas without quadratic append.
+  ;; Merge (s . d) into an association list of shard deltas without quadratic append or 61-bit wraparound.
   (def plan-merge-deltas ((ds (list (pair i64 i64))) (s i64) (d i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
     (cond
-      ((null ds) (reverse (cons (cons s d) acc)))
-      ((fx= (car (car ds)) s) (rev-append-deltas acc (cons (cons s (fx+ (cdr (car ds)) d)) (cdr ds))))
+      ((null ds) (reverse (cons (cons s (delta-sat-add 0 d)) acc)))
+      ((fx= (car (car ds)) s) (rev-append-deltas acc (cons (cons s (delta-sat-add (cdr (car ds)) d)) (cdr ds))))
       (t (plan-merge-deltas (cdr ds) s d (cons (car ds) acc)))))
 
   ;; Pinned consume of an observed challenge row: (rv, bind-tag) precondition, delete and shard decrement.
@@ -521,32 +555,39 @@
   (def plan-assert ((p Plan) (base i64) (pk i64)) -> Plan
     (plan-add-op p (PAssert (fx+ base (T-CHAL)) pk (HC-EXP))))
 
-  ;; Per-shard capacity of the band holding shard s (1..16 challenges, 17..32 sessions, 33..48 anonymous revocations).
+  ;; Per-shard capacity of the band holding shard s (1..16 challenges, 17..32 sessions, 33..48 anonymous revocations;
+  ;; 0 for out-of-range shard ids or negative band capacities).
   (def shard-band-cap ((caps AuthCaps) (s i64)) -> i64
-    (fx/ (cond ((fx<= s 16) (authcaps-chal caps)) ((fx<= s 32) (authcaps-sess caps)) (t (authcaps-anon caps))) 16))
+    (if (or (fx< s 1) (fx> s 48)) 0
+      (let ((raw (cond ((fx<= s 16) (authcaps-chal caps)) ((fx<= s 32) (authcaps-sess caps)) (t (authcaps-anon caps)))))
+        (if (fx< raw 0) 0 (fx/ raw 16)))))
 
   ;; Observed counter of shard s (absent means rows 0 at ver 0).
   (def- ctr-of ((cs (list Ctr)) (s i64)) -> Ctr
     (cond ((null cs) (make-ctr s 0 0)) ((fx= (ctr-shard (car cs)) s) (car cs)) (t (ctr-of (cdr cs) s))))
 
-  ;; Append one CAS write per non-zero shard delta; Err 'full when a band would exceed its capacity.
+  ;; Append one CAS write per non-zero shard delta; Err "full" when a band would exceed its capacity or overflow.
   (def- finish-loop ((p Plan) (base i64) (ds (list (pair i64 i64))) (cs (list Ctr)) (caps AuthCaps)) -> (res/Result Plan str)
     (if (null ds) (res/Ok p)
-      (let* ((s (car (car ds))) (d (cdr (car ds))) (c (ctr-of cs s)) (n (fx+ (ctr-rows c) d)) (tid (fx+ base (T-CTR))))
+      (let* ((s (car (car ds))) (d (cdr (car ds))) (c (ctr-of cs s)) (rows (ctr-rows c))
+             (cap (shard-band-cap caps s)) (tid (fx+ base (T-CTR))))
         (cond
           ((fx= d 0) (finish-loop p base (cdr ds) cs caps))
-          ((and (fx> d 0) (fx> n (shard-band-cap caps s))) (res/Err "full"))
+          ((fx< rows 0) (res/Err "full"))
+          ((and (fx> d 0) (or (fx> rows cap) (fx> d (fx- cap rows)))) (res/Err "full"))
           ((fx>= (ctr-ver c) (dbt/DB-I61-MAX)) (res/Err "full"))
-          (t (finish-loop
-               (plan-add-op (plan-add-pre p (make-ppre tid s (ctr-ver c) -1 (dbt/DbNull)))
-                 (PPut tid (dbt/make-dbrow s (vec (dbt/DbInt s) (dbt/DbInt (if (fx< n 0) 0 n)) (dbt/DbInt (fx+ (ctr-ver c) 1)))) 0))
-               base (cdr ds) cs caps))))))
+          (t (let ((n (fx+ rows d)))
+               (finish-loop
+                 (plan-add-op (plan-add-pre p (make-ppre tid s (ctr-ver c) -1 (dbt/DbNull)))
+                   (PPut tid (dbt/make-dbrow s (vec (dbt/DbInt s) (dbt/DbInt (if (fx< n 0) 0 n)) (dbt/DbInt (fx+ (ctr-ver c) 1)))) 0))
+                 base (cdr ds) cs caps)))))))
 
-  ;; Close a plan: one net counter write per shard with its capacity check.
+  ;; Close a plan: one net counter write per shard with its capacity check; fails closed if any delta overflowed.
   (def plan-finish ((p Plan) (base i64) (cs (list Ctr)) (caps AuthCaps)) -> (res/Result Plan str)
     (match p
-      ((PlanData pr op dm kr)
-       (finish-loop (PlanData pr op (map) nil) base (deltas-from-keys kr dm nil) cs caps))))
+      ((PlanData pr op dm kr ovf)
+       (if ovf (res/Err "full")
+         (finish-loop (PlanData pr op (map) nil nil) base (deltas-from-keys kr dm nil) cs caps)))))
 
   ;; Rotation inputs: the old sid S1 (its slot, owner tag, observed stepup-ok and pending rows, absolute expiry and
   ;; uid), the epoch to pin (ep-tid, uid, epoch; uid 0 skips), the consumed pending row, the new sid S2 (slot pk,
@@ -594,13 +635,13 @@
                 (x (rotin-extra r)))
            (res/Ok (plan-merge p9 x)))))))
 
-  ;; Concatenate two plans in O(|x|) (preconditions, ops, shard deltas summed in insertion order).
+  ;; Concatenate two plans in O(|x|) (preconditions, ops, shard deltas summed in insertion order, overflow sticky).
   (def plan-merge ((a Plan) (x Plan)) -> Plan
     (match a
-      ((PlanData apr aop adm akr)
+      ((PlanData apr aop adm akr aovf)
        (match x
-         ((PlanData xpr xop xdm xkr)
-          (merge-ds (PlanData (rev-append-pre (reverse xpr) apr) (rev-append-op (reverse xop) aop) adm akr)
+         ((PlanData xpr xop xdm xkr xovf)
+          (merge-ds (PlanData (rev-append-pre (reverse xpr) apr) (rev-append-op (reverse xop) aop) adm akr (or aovf xovf))
             (deltas-from-keys xkr xdm nil)))))))
 
   ;; Fold a shard delta list into p.

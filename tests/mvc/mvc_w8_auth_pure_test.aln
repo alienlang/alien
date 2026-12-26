@@ -27,8 +27,12 @@
 (import mvc.auth_oidc :as ao)
 (import mvc_test_kit :only (chk must bs u32 ok-p))
 
+;; n copies of ch in O(n) tail-recursive time.
+(def- fill-loop ((ch str) (n i64) (acc (list str))) -> str
+  (if (fx<= n 0) (bytes-concat acc) (fill-loop ch (fx- n 1) (cons ch acc))))
+
 ;; n copies of byte b.
-(def- fill ((b i64) (n i64)) -> str (if (fx<= n 0) "" (cat (bytes-byte b) (fill b (fx- n 1)))))
+(def- fill ((b i64) (n i64)) -> str (fill-loop (bytes-byte b) n nil))
 
 ;; base64url without padding.
 (def- b64 ((s str)) -> str (crypto/base64url-nopad-encode s))
@@ -643,6 +647,213 @@
                                                 (equal (mf/plan-ops mp) (mf/plan-ops pa))
                                                 (equal (mf/plan-deltas mp) (mf/plan-deltas pa)))))))
 
+;; Helper: replace byte at off in s with b.
+(def- set-byte-at ((s str) (off i64) (b i64)) -> str
+  (cat (sub s 0 off) (bytes-byte b) (sub s (fx+ off 1) (len s))))
+
+;; Verify oidc-flow-decode rejects top-byte >= 0x10 at every u64be offset in offs.
+(def- flow-hi-offsets-rejected-p ((enc str) (offs (list i64))) -> bool
+  (or (null offs)
+      (and (null (ao/oidc-flow-decode (set-byte-at enc (car offs) 16)))
+           (flow-hi-offsets-rejected-p enc (cdr offs)))))
+
+;; Wave 16 hostile-input regressions for mvc.auth_oidc (provider mix-up, PKCE, email, kid, flow wrap, link decisions).
+(def- test-wave16-oidc () -> bool
+  (let* ((pol (whc/make-ssrfpolicy nil (list 443) nil 0 nil))
+         (cli (must "w16 cli" (oidc/oidc-client-cfg-build "cid" "https://app.example/auth/oidc/idp/callback" nil)))
+         (disc (must "w16 disc"
+                 (oidc/oidc-parse-discovery-cfg
+                   (cat "{\"issuer\":\"https://idp.example\",\"authorization_endpoint\":\"https://idp.example/auth\""
+                        ",\"token_endpoint\":\"https://idp.example/token\",\"jwks_uri\":\"https://idp.example/jwks\""
+                        ",\"response_types_supported\":[\"code\"],\"code_challenge_methods_supported\":[\"S256\"]"
+                        ",\"id_token_signing_alg_values_supported\":[\"RS256\"]}")
+                   (oidc/make-oidcprovidercfg "https://idp.example" nil))))
+         (p-pub (ao/make-oidcprovider "idp" disc cli (ao/ClientPublic) (list "RS256") nil))
+         (p-bas (ao/make-oidcprovider "idp" disc cli (ao/ClientSecretBasic "sec") (list "RS256") nil))
+         (p-pos (ao/make-oidcprovider "idp" disc cli (ao/ClientSecretPost "sec") (list "RS256") nil))
+         (p-eb (ao/make-oidcprovider "idp" disc cli (ao/ClientSecretBasic "") (list "RS256") nil))
+         (p-ep (ao/make-oidcprovider "idp" disc cli (ao/ClientSecretPost "") (list "RS256") nil))
+         (ver "verifier-0123456789abcdef0123456789abcdef01234")
+         (fl-ok (ao/make-oidcflow 'login 0 0 0 0 "" "state-0123456789abcdef" "nonce-0123456789abcdef" ver "idp" "/"))
+         (fl-bad (ao/make-oidcflow 'login 0 0 0 0 "" "state-0123456789abcdef" "nonce-0123456789abcdef" ver "other" "/"))
+         (m60 (dbt/DB-I61-MAX))
+         (fl-max (ao/make-oidcflow 'link m60 m60 m60 m60 "t" "state-0123456789abcdef" "nonce-0123456789abcdef" ver "idp" "/"))
+         (dec-max (ao/oidc-flow-decode (ao/oidc-flow-encode fl-max)))
+         (enc-ok (ao/oidc-flow-encode fl-ok))
+         (enc-pid (ao/oidc-flow-encode (ao/make-oidcflow 'login 0 0 0 0 "" "state-0123456789abcdef" "nonce-0123456789abcdef" ver "BAD-ID" "/")))
+         (edpub (must "w16 ed pub" (crypto/ed25519-public-key (ed-seed))))
+         (jwks (cat "{\"keys\":[{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"kid\":\"k1\",\"x\":" (json/quote-str (b64 edpub)) "}]}"))
+         (p-ed (ao/make-oidcprovider "idp" disc cli (ao/ClientPublic) (list "EdDSA") nil))
+         (mk-cl (lambda ((extra str)) -> oidc/OidcIdTokenClaims
+                  (let* ((hdr (b64 "{\"alg\":\"EdDSA\",\"typ\":\"JWT\",\"kid\":\"k1\"}"))
+                         (pay (b64 (cat "{\"iss\":\"https://idp.example\",\"sub\":\"sub1\",\"aud\":\"cid\",\"exp\":2000,\"iat\":1000,\"nonce\":\"nonce-0123456789abcdef\"" extra "}")))
+                         (inp (cat hdr "." pay))
+                         (sig (b64 (must "w16 ed sign" (crypto/ed25519-sign (ed-seed) inp)))))
+                    (must "w16 verify claims" (ao/oidc-verify-claims p-ed (cat inp "." sig) jwks "nonce-0123456789abcdef" 1500)))))
+         (jpfx "{\"keys\":[{\"kid\":\"k1\"}],\"pad\":\"")
+         (jsfx "\"}")
+         (j64k (cat jpfx (fill 97 (fx- 65536 (fx+ (len jpfx) (len jsfx)))) jsfx))
+         (j64k1 (cat jpfx (fill 97 (fx- 65537 (fx+ (len jpfx) (len jsfx)))) jsfx))
+         (good-hdr (b64 "{\"alg\":\"EdDSA\",\"kid\":\"k9\"}"))
+         (big-valid-hdr (b64 (cat "{\"alg\":\"EdDSA\",\"kid\":\"k9\"" (fill 32 3200) "}"))))
+    (chk "w16 oidc-provider-error accepts non-empty basic/post secrets"
+      (and (null (ao/oidc-provider-error p-bas "https://app.example" pol))
+           (null (ao/oidc-provider-error p-pos "https://app.example" pol))))
+    (chk "w16 oidc-provider-error rejects empty basic/post secrets"
+      (and (equal (ao/oidc-provider-error p-eb "https://app.example" pol) "oidc: client secret must be non-empty")
+           (equal (ao/oidc-provider-error p-ep "https://app.example" pol) "oidc: client secret must be non-empty")))
+    (chk "w16 oidc-basic-auth rejects empty id or secret with exact error"
+      (and (equal (ao/oidc-basic-auth "" "sec") (res/Err "oidc: empty basic auth credentials"))
+           (equal (ao/oidc-basic-auth "cid" "") (res/Err "oidc: empty basic auth credentials"))))
+    (chk "w16 oidc-start-url pins flow provider"
+      (and (ok-p (ao/oidc-start-url p-pub fl-ok))
+           (equal (ao/oidc-start-url p-pub fl-bad) (res/Err "oidc: provider mismatch"))))
+    (chk "w16 oidc-callback-check pins flow provider"
+      (and (ok-p (ao/oidc-callback-check p-pub "code=abc123&state=state-0123456789abcdef" fl-ok))
+           (equal (ao/oidc-callback-check p-pub "code=abc123&state=state-0123456789abcdef" fl-bad)
+                  (res/Err "oidc: provider mismatch"))))
+    (chk "w16 oidc-token-request accepts valid code+verifier and rejects bad inputs with exact errors"
+      (and (ok-p (ao/oidc-token-request p-pub "code1" ver))
+           (ok-p (ao/oidc-token-request p-pub (fill 97 4096) ver))
+           (ok-p (ao/oidc-token-request p-bas "code1" ver))
+           (ok-p (ao/oidc-token-request p-pos "code1" ver))
+           (equal (ao/oidc-token-request p-pub "" ver) (res/Err "oidc: invalid authorization code"))
+           (equal (ao/oidc-token-request p-pub (fill 97 4097) ver) (res/Err "oidc: invalid authorization code"))
+           (equal (ao/oidc-token-request p-pub "code1" "") (res/Err "oidc: invalid PKCE code_verifier"))
+           (equal (ao/oidc-token-request p-pub "code1" "short-verifier") (res/Err "oidc: invalid PKCE code_verifier"))
+           (equal (ao/oidc-token-request p-pub "code1" (fill 97 129)) (res/Err "oidc: invalid PKCE code_verifier"))
+           (equal (ao/oidc-token-request p-pub "code1" (cat ver "!")) (res/Err "oidc: invalid PKCE code_verifier"))
+           (equal (ao/oidc-token-request p-ep "code1" ver) (res/Err "oidc: empty client secret"))))
+    (chk "w16 oidc-flow-decode rejects >= 2^60 at all 4 offsets, round-trips 2^60-1, rejects bad provider"
+      (and (not (null (ao/oidc-flow-decode enc-ok)))
+           (flow-hi-offsets-rejected-p enc-ok (list 2 10 18 26))
+           (not (null dec-max))
+           (fx= (ao/oidcflow-uid dec-max) m60)
+           (fx= (ao/oidcflow-epoch dec-max) m60)
+           (fx= (ao/oidcflow-stepup-pk dec-max) m60)
+           (fx= (ao/oidcflow-stepup-rv dec-max) m60)
+           (null (ao/oidc-flow-decode enc-pid))))
+    (chk "w16 oidc-email-claims rejects empty, ctl/DEL, oversized, and email-less verified"
+      (and (equal (ao/oidc-email-claims (funcall mk-cl ",\"email\":\"a@b.co\",\"email_verified\":true")) (cons "a@b.co" t))
+           (equal (ao/oidc-email-claims (funcall mk-cl ",\"email\":\"\",\"email_verified\":true")) (cons nil nil))
+           (equal (ao/oidc-email-claims (funcall mk-cl ",\"email\":\"a@b.co\\n\",\"email_verified\":true")) (cons nil nil))
+           (equal (ao/oidc-email-claims (funcall mk-cl ",\"email\":\"a@b.co\\u007f\",\"email_verified\":true")) (cons nil nil))
+           (equal (ao/oidc-email-claims (funcall mk-cl (cat ",\"email\":\"" (fill 97 255) "\",\"email_verified\":true"))) (cons nil nil))
+           (equal (ao/oidc-email-claims (funcall mk-cl ",\"email_verified\":true")) (cons nil nil))))
+    (chk "w16 oidc-link-decision fails closed on unknown intent, neg session-uid, non-pos identity-uid"
+      (and (match (ao/oidc-link-decision 'bogus 5 0 nil nil nil t) ((ao/LnRefuse 400) t) (_ nil))
+           (match (ao/oidc-link-decision 'login 5 -1 nil nil nil t) ((ao/LnRefuse 403) t) (_ nil))
+           (match (ao/oidc-link-decision 'login 0 0 nil nil nil t) ((ao/LnRefuse 409) t) (_ nil))
+           (match (ao/oidc-link-decision 'login -5 0 nil nil nil t) ((ao/LnRefuse 409) t) (_ nil))))
+    (chk "w16 oidc-token-kid rejects non-3-part JWS, oversized header, and bad/DEL kids"
+      (and (equal (ao/oidc-token-kid (cat good-hdr ".e30.sig")) "k9")
+           (null (ao/oidc-token-kid (cat good-hdr ".e30")))
+           (null (ao/oidc-token-kid (cat good-hdr ".e30.")))
+           (null (ao/oidc-token-kid (cat good-hdr ".e30.sig.extra")))
+           (null (ao/oidc-token-kid (cat good-hdr "..sig")))
+           (fx> (len big-valid-hdr) 4096)
+           (null (ao/oidc-token-kid (cat big-valid-hdr ".e30.sig")))
+           (null (ao/oidc-token-kid (cat (b64 "{\"alg\":\"EdDSA\",\"kid\":\"\"}") ".e30.sig")))
+           (null (ao/oidc-token-kid (cat (b64 "{\"alg\":\"EdDSA\",\"kid\":\"a\\nb\"}") ".e30.sig")))
+           (null (ao/oidc-token-kid (cat (b64 "{\"alg\":\"EdDSA\",\"kid\":\"a\\u007fb\"}") ".e30.sig")))
+           (null (ao/oidc-token-kid (cat (b64 (cat "{\"alg\":\"EdDSA\",\"kid\":\"" (fill 107 257) "\"}")) ".e30.sig")))))
+    (chk "w16 oidc-jwks-has-kid rejects ctl/DEL kids present in JWKS and enforces exact 64 KiB cap"
+      (and (fx= (len j64k) 65536)
+           (fx= (len j64k1) 65537)
+           (ao/oidc-jwks-has-kid j64k "k1")
+           (not (ao/oidc-jwks-has-kid j64k1 "k1"))
+           (not (ao/oidc-jwks-has-kid "{\"keys\":[{\"kid\":\"\"}]}" ""))
+           (not (ao/oidc-jwks-has-kid "{\"keys\":[{\"kid\":\"k1\\u000a\"}]}" "k1\n"))
+           (not (ao/oidc-jwks-has-kid "{\"keys\":[{\"kid\":\"k1\\u007f\"}]}" (cat "k1" (bytes-byte 127))))))))
+
+;; Wave 16 hostile-input regressions for mvc.auth_mfa_core (overflows, all-zero secret, rc-display/match, shard cap).
+(def- test-wave16-mfa ((ks ac/AuthKeys)) -> bool
+  (let* ((g (must "w16 mfa params" (mf/auth-mfa-params (rlc/make-ratepolicy "aw8-mfa" 1 60000 5 1 1))))
+         (k (ac/authkeyset-rc (ac/authkeys-cur ks)))
+         (code "ABCDEFGHIJKLMNOP")
+         (salt16 (fill 5 16))
+         (dig32 (mf/rc-digest k 7 2 salt16 code))
+         (good-row (mf/make-rcrow 3 2 1 salt16 dig32 1))
+         (uid0-row (mf/make-rcrow 11 2 1 salt16 (mf/rc-digest k 0 2 salt16 code) 1))
+         (gen0-row (mf/make-rcrow 12 0 1 salt16 (mf/rc-digest k 7 0 salt16 code) 1))
+         (short-row (mf/make-rcrow 13 2 1 salt16 (mf/rc-digest k 7 2 salt16 "SHORT") 1))
+         (lower-row (mf/make-rcrow 14 2 1 salt16 (mf/rc-digest k 7 2 salt16 "abcdefghijklmnop") 1))
+         (bad-salt-row (mf/make-rcrow 4 2 1 (fill 5 15) (mf/rc-digest k 7 2 (fill 5 15) code) 1))
+         (bad-dig-row (mf/make-rcrow 5 2 1 salt16 (sub dig32 0 16) 1))
+         (caps (mf/make-authcaps 32 32 32))
+         (m60 (dbt/DB-I61-MAX))
+         (min61 (fx- (fx- 0 m60) 1))
+         (p-one (mf/plan-add-delta (mf/plan-empty) 1 1))
+         (p-first-ovf (mf/plan-add-delta (mf/plan-empty) 1 min61))
+         (p-ovf (mf/plan-add-delta (mf/plan-add-delta (mf/plan-empty) 1 m60) 1 1))
+         (p-ovf-undo (mf/plan-add-delta p-ovf 1 -1))
+         (p-ovf-cancel (mf/plan-add-delta p-ovf 1 (fx- 0 m60)))
+         (p-und (mf/plan-add-delta (mf/plan-add-delta (mf/plan-empty) 1 (fx- 0 m60)) 1 -1))
+         (p-und-undo (mf/plan-add-delta p-und 1 1))
+         (p-mrg-ovf (mf/plan-merge (mf/plan-add-delta (mf/plan-empty) 1 m60) p-one))
+         (p-mrg-aovf (mf/plan-merge p-ovf-cancel (mf/plan-empty)))
+         (p-mrg-xovf (mf/plan-merge (mf/plan-empty) p-ovf-cancel))
+         (p-mrg-und-l (mf/plan-merge p-und (mf/plan-empty)))
+         (p-mrg-und-r (mf/plan-merge (mf/plan-empty) p-und))
+         ;; Exported plan-merge-deltas preserves overflow sentinel into make-plan even on negative overflow + undo!
+         (ds-neg-ovf (mf/plan-merge-deltas
+                       (mf/plan-merge-deltas (mf/plan-merge-deltas nil 1 (fx- 0 m60) nil) 1 -1 nil)
+                       1 1 nil))
+         (p-from-ds (mf/make-plan nil nil ds-neg-ovf))
+         (max-ok-ts (fx- m60 16))
+         (max-ok-code (must "w16 totp max" (wa/totp-sha256 (rfc-seed) max-ok-ts 30 6))))
+    (chk "w16 totp-enroll-uri rejects all-zero 20B secret"
+      (equal (mf/totp-enroll-uri "Acme" "alice" (fill 0 20)) (res/Err "totp: all-zero secret")))
+    (chk "w16 totp-match-step exact upper bound (DB-I61-MAX-16 ok, DB-I61-MAX-15/14 and <30 exact Err)"
+      (and (equal (mf/totp-match-step (rfc-seed) max-ok-ts max-ok-code) (res/Ok (fx/ max-ok-ts 30)))
+           (equal (mf/totp-match-step (rfc-seed) (fx- m60 15) "119246") (res/Err "totp: malformed input"))
+           (equal (mf/totp-match-step (rfc-seed) (fx- m60 14) "119246") (res/Err "totp: malformed input"))
+           (equal (mf/totp-match-step (rfc-seed) m60 "119246") (res/Err "totp: malformed input"))
+           (equal (mf/totp-match-step (rfc-seed) 29 "119246") (res/Err "totp: malformed input"))
+           (equal (mf/totp-match-step (rfc-seed) 0 "119246") (res/Err "totp: malformed input"))
+           (equal (mf/totp-match-step (rfc-seed) -30 "119246") (res/Err "totp: malformed input"))))
+    (chk "w16 lockout-charge denies negative fail-tat-ms and extreme now-ms"
+      (and (match (mf/lockout-charge g -1 1767225600000) ((mf/LkDeny 60) t) (_ nil))
+           (match (mf/lockout-charge g -1000000000000 1767225600000) ((mf/LkDeny 60) t) (_ nil))
+           (match (mf/lockout-charge g 0 1000) ((mf/LkDeny 60) t) (_ nil))
+           (match (mf/lockout-charge g 0 m60) ((mf/LkDeny 60) t) (_ nil))))
+    (chk "w16 rc-display returns empty string safely on non-16B inputs"
+      (and (equal (mf/rc-display "") "")
+           (equal (mf/rc-display "ABC") "")
+           (equal (mf/rc-display "ABCDEFGHIJKLMNOPQ") "")
+           (equal (mf/rc-display code) "ABCD-EFGH-IJKL-MNOP")))
+    (chk "w16 rc-match enforces uid>0, gen>0, 16B base32 code (matching-digest controls), 16B salt, 32B digest"
+      (and (fx= (mf/rc-match ks 7 2 (list good-row) code) 3)
+           (fx= (mf/rc-match ks 0 2 (list uid0-row) code) -1)
+           (fx= (mf/rc-match ks -1 2 (list good-row) code) -1)
+           (fx= (mf/rc-match ks 7 0 (list gen0-row) code) -1)
+           (fx= (mf/rc-match ks 7 2 (list lower-row) "abcdefghijklmnop") -1)
+           (fx= (mf/rc-match ks 7 2 (list short-row) "SHORT") -1)
+           (fx= (mf/rc-match ks 7 2 (list bad-salt-row) code) -1)
+           (fx= (mf/rc-match ks 7 2 (list bad-dig-row) code) -1)))
+    (chk "w16 shard-band-cap accepts shards 1..48 and returns 0 for out-of-range or negative caps"
+      (and (fx= (mf/shard-band-cap caps 1) 2)
+           (fx= (mf/shard-band-cap caps 48) 2)
+           (fx= (mf/shard-band-cap caps 0) 0)
+           (fx= (mf/shard-band-cap caps -5) 0)
+           (fx= (mf/shard-band-cap caps 49) 0)
+           (fx= (mf/shard-band-cap (mf/make-authcaps -32 32 32) 1) 0)))
+    (chk "w16 plan-finish rejects negative ctr-rows, DB-I61-MAX overflow, multi-delta wrap, & plan-merge-deltas sentinel"
+      (and (equal (mf/plan-finish p-one 900 (list (mf/make-ctr 1 -1 1)) caps) (res/Err "full"))
+           (equal (mf/plan-finish p-one 900 (list (mf/make-ctr 1 m60 1)) caps) (res/Err "full"))
+           (equal (mf/plan-finish p-first-ovf 900 nil caps) (res/Err "full"))
+           (equal (mf/plan-finish p-ovf 900 nil caps) (res/Err "full"))
+           (equal (mf/plan-finish p-ovf-undo 900 nil caps) (res/Err "full"))
+           (equal (mf/plan-finish p-ovf-cancel 900 nil caps) (res/Err "full"))
+           (equal (mf/plan-finish p-und 900 nil caps) (res/Err "full"))
+           (equal (mf/plan-finish p-und-undo 900 nil caps) (res/Err "full"))
+           (equal (mf/plan-finish p-mrg-ovf 900 nil caps) (res/Err "full"))
+           (equal (mf/plan-finish p-mrg-aovf 900 nil caps) (res/Err "full"))
+           (equal (mf/plan-finish p-mrg-xovf 900 nil caps) (res/Err "full"))
+           (equal (mf/plan-finish p-mrg-und-l 900 nil caps) (res/Err "full"))
+           (equal (mf/plan-finish p-mrg-und-r 900 nil caps) (res/Err "full"))
+           (equal (mf/plan-finish p-from-ds 900 nil caps) (res/Err "full"))))))
+
 ;; Run every section; 42 on success.
 (def main () -> i64
   (let ((ks (must "keys" (ac/auth-keys-derive (master) 1 nil 0))))
@@ -660,4 +871,6 @@
     (test-login-record)
     (test-oidc)
     (test-bounds-safety)
+    (test-wave16-oidc)
+    (test-wave16-mfa ks)
     42))
