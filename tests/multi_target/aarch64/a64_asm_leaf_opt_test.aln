@@ -108,6 +108,28 @@
     (must (s/contains m2 "(cmp-i 16 1)") (cat "const cmp-i live-NZCV negative failed: " m2))
     (must (and (fx= (ci-count a1 "(add-i12 ") 1) (s/contains a1 "(add-i 0 1 112)") (s/contains a1 "(add-i 1 1 168)"))
       (cat "add-i12 CSE over add-i failed: " a1))
+    ;; >48-bit tag-0 fixnums keep canonical movz+movk on lane-0 deltas >4095, allow mult-8 add-i, and keep upper-lane movk
+    (let* ((k6 (comp-call comp "xa-be-a64-reuse-imm16"
+                 "(((lbl \"f\") (movz 1 35712 0) (movk 1 8 1) (movk 1 32768 3) (movz 1 40832 0) (movk 1 8 1) (movk 1 32768 3) (movz 1 41344 0) (movk 1 8 1) (movk 1 32768 3) (ret)))"))
+           (k7 (comp-call comp "xa-be-a64-reuse-imm16"
+                 "(((lbl \"f\") (movz 1 35712 0) (movk 1 8 1) (movk 1 32768 3) (movz 1 35712 0) (movk 1 9 1) (movk 1 32768 3) (ret)))"))
+           (k8 (comp-call comp "xa-be-a64-reuse-imm16"
+                 "(((lbl \"f\") (movz 1 4096 0) (movk 1 8 1) (movk 1 1 2) (movk 1 61440 3) (movz 1 8192 0) (movk 1 8 1) (movk 1 1 2) (ret)))"))
+           (k9 (comp-call comp "xa-be-a64-reuse-imm16"
+                 "(((lbl \"f\") (movz 2 1 0) (movk 2 1 1) (movz 1 8 0) (movk 1 1 1) (ret)))"))
+           (k10 (comp-call comp "xa-be-a64-reuse-imm16"
+                  "(((lbl \"f\") (movz 1 1000 0) (movk 1 8 1) (movz 2 1008 0) (movk 2 8 1) (movz 2 9000 0) (movk 2 8 1) (ret)))")))
+      (must (and (s/contains k6 "(movz 1 40832 0)") (not (s/contains k6 "(movk 1 40832 0)"))
+                    (s/contains k6 "(add-i 1 1 512)"))
+        (cat "reuse-imm16 >48-bit tag-0 lane-0 guard failed: " k6))
+      (must (and (s/contains k7 "(movk 1 9 1)") (not (s/contains k7 "(movz 1 35712 0) (movk 1 9 1)")))
+        (cat "reuse-imm16 >48-bit tag-0 upper-lane delta should still fold: " k7))
+      (must (s/contains k8 "(movz 1 8192 0)")
+        (cat "reuse-imm16 >48-bit old -> <=48-bit lane-0 guard failed: " k8))
+      (must (s/contains k9 "(movz 1 8 0)")
+        (cat "reuse-imm16 non-mult-8 add-i guard for tag-0 failed: " k9))
+      (must (s/contains k10 "(movz 2 9000 0)")
+        (cat "reuse-imm16 post-add-i untrack guard failed: " k10)))
     (print "[PASS] Part 1A: MIR pins (64b const reuse/delta, cset+eor, const cmp-i, add-i12 CSE)")))
 
 ;; Part 1B: Positive and negative MIR pins for sp-rel fwd, x16/x17 pairing, TC512 stp, multi-store mov0, orr-bm, add-mem.
@@ -240,6 +262,14 @@
   (let ((w (disasm-fn-slice dtxt (cat name ".lambda0"))))
     (if (fx> (len w) 0) w (disasm-fn-slice dtxt name))))
 
+;; Run alien-ir-verify --arch aarch64 on an inline regression source and assert IR-VERIFY PASS.
+(def- chk-irv-a64 ((dir str) (comp str) (nm str) (code str)) -> nil (!io !fs !exec !try)
+  (let* ((fp (join-path dir nm))
+         (_ (write-file fp code))
+         (iv (sys-exec (list "build/alien-ir-verify" "--compiler" comp "--arch" "aarch64" "--file" fp) "")))
+    (must (and (fx= (nth 0 iv) 0) (s/contains (nth 1 iv) "IR-VERIFY PASS"))
+      (cat nm " IR-verify failed: " (nth 1 iv) (nth 2 iv)))))
+
 ;; Entry point running MIR pins, 5-mode E2E parity, GNU/LLVM disasm pins, and negative trap control.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((alien (env-or "ALIEN" "build/alien"))
@@ -305,6 +335,20 @@
                 (must (and (not (fx= (at nr 0) 0)) (fx< (at nr 0) 128))
                   (cat "negative OOB trap expected non-zero non-signal exit, got rc=" (str (at nr 0))))
                 (print (cat "[PASS] Part 4: Negative control OOB trap exited cleanly non-zero (rc=" (str (at nr 0)) ")")))
+              ;; Part 5: Independent alien-ir-verify GC-root regressions (runs regardless of objdump availability)
+              (chk-irv-a64 dir comp "cold_spill_k64.aln"
+                (cat "(def- t2 (a b) (list b a))\n(def main ((x i64)) -> any\n"
+                     "  (let* ((p (if (fx> x 3) -1152921504606776976 -1152921504606776912))\n"
+                     "         (w (t2 p -1152921504606776848))) (list p w (t2 w p) -1152921504606776784)))\n"))
+              (chk-irv-a64 dir comp "old_hi_to_48b.aln"
+                (cat "(def- t2 (a b) (list b a))\n(def main ((x i64)) -> any\n"
+                     "  (let* ((p (if (fx> x 3) -144115187538918912 536937472))\n"
+                     "         (q (if (fx> x 5) 536937472 -144115187538918912)) (w (t2 p q)))\n"
+                     "    (list p q -144115187538918912 536937472 w (t2 w p))))\n"))
+              (chk-irv-a64 dir comp "addi_chain_48b.aln"
+                (cat "(def- t2 (a b) (list b a))\n(def main ((x i64)) -> any\n"
+                     "  (let* ((p 1073741965) (z (fx+ (fx+ x 1073741901) 1073742501)) (w x) (q (t2 p w))) z))\n"))
+              (print "[PASS] Part 5: alien-ir-verify GC-root regressions (cold >48b, >48b->48b, add-i chain)")
               (if skipped-disasm
                 (print "PASSED-WITH-SKIPS: a64_asm_leaf_opt_test")
                 (print "PASS: a64_asm_leaf_opt_test"))

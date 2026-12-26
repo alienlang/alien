@@ -2844,8 +2844,9 @@
   (let ((op (car ins)))
     (if (or (xa-be-a64-p3-bb-cut-op-p op)
             (case op ((nop adr-lbl adr-lbl-add adr-str-x align8 align16 align16-pad align32 zeros bytes qs-chk
-                       v-dup-d v-dup-s v-fcvtl v-fcvtl2 v-fcvtl-h v-fcvtl2-h v-fcvtn-h v-fcvtn2-h
+                       v-dup-d v-dup-s v-fcvtl v-fcvtl2 v-fcvtl-h v-fcvtl2-h v-fcvtn-h v-fcvtn2-h rbit clz cnt-8b addv-8b
                        wfi wfe yield clrex tlbi-vmalle1 tlbi-vmalle1is tlbi-vae1 tlbi-vae1is msr-daifset msr-daifclr dc-cvau dc-cvac dc-civac dc-ivac ic-ivau msr-tpidr mrs-tpidr mrs-cntvct mrs-ctr-el0 mrs-sysreg msr-sysreg ldar-x stlr-x ldar-w stlr-w ldar-h stlr-h ldar-b stlr-b ldaxr-x stlxr-x ldaxr-w stlxr-w ldaxr-h stlxr-h ldaxr-b stlxr-b ldxr-x stxr-x ldxr-w stxr-w ldxr-h stxr-h ldxr-b stxr-b casal-x casal-w casal-h casal-b ldaddal-x ldaddal-w ldaddal-h ldaddal-b swpal-x swpal-w swpal-h swpal-b ldsetal-x ldsetal-w ldclral-x ldclral-w) t) (else nil))
+            (and (eq op 'fmov-dx) (equal (nth 1 ins) 31)) (and (eq op 'fmov-xd) (equal (nth 2 ins) 31))
             (xa-fs-a64-ord-atomic-p op) (xa-be-a64-p3-mod-sp-fp-p ins) (xa-be-a64-p3-x29-esc-ins-p ins) (xa-be-a64-p3-uses-lr-p ins))
       nil
       (let ((fud (xa-be-a64-p3-fpr-ud ins)))
