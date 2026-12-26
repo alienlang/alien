@@ -6,6 +6,14 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- **TP4 OpenAI server tail latency:** Idle wake now coalesces concurrent HTTP arrivals for up to 12 ms before the
+  first step, so a 32-client burst triggers the ITL guard. Decode steps, including the first after prefill, start
+  at most 4 submits. A drain may handle one message for progress, then checks the 2 ms deadline again after each
+  dequeue and defers a late message at the FIFO head. Tokenization already started runs to completion. Health,
+  metrics, abort and shutdown messages run ahead of queued submits; the pending ring avoids bulk FIFO reversals. Text
+  that cannot fit the context is rejected before tokenization, and dirty KV block-table rows upload in one
+  bounds-checked RPC per 64 rows. In the scheduler simulation calibrated to 4x A100 runs, C=32 ITL p99 falls from
+  107.7 to at most 68 ms (70B) and from 109.9 to at most 68 ms (235B); live GPU confirmation is pending.
 - Extended the benchmark chart refresh to the AlienFS, AlienHAL, AlienBoot, AlienKey Vault, and Desktop light/dark pairs, the adaptive Web and OS charts, and legacy single-mode cards. Aligned the ML Mobile renderer and documented the shared palette without changing benchmark data.
 - Removed recursion-depth overrides from the generated desktop Lean certificate. Its wire proof uses
   `decide +kernel`; certificate statements and axiom reports are unchanged.
