@@ -83,10 +83,10 @@
 
   ;; ---------------------------------------------------------------------------
   ;; Chain search shared by the dense (h4) and multi-head (h5) encoders (prev at w[20992..53759])
-  ;; bc packs: bd(0..15) | bl(16..24) | ch(25..37) | stop(38..46)
+  ;; bc packs: bd(0..15) | bl(16..24) | stop/nice(25..33) | ch(34..46)
   ;; ---------------------------------------------------------------------------
 
-  ;; Boundary fallback chain search for the last 274 bytes of s.
+  ;; Boundary fallback chain search for the last 274 bytes of s (bc0 = bd|bl<<16|nice<<25|ch<<34).
   (def- l6-search-slow ((s str) (w &i32-vec) (cand i64) (i i64) (bc i64) (t32 i64)) -> i64
     (let* ((p (fx- cand 1))
            (d (fx- i p)))
@@ -95,10 +95,10 @@
         (let* ((bl (fxand (fxshr bc 16) 511))
                (off (fx- bl 3)))
           (if (not (fx= (bytes-u32-at s (fx+ p off)) t32))
-            (let ((ch (fxand (fxshr bc 25) 8191)))
+            (let ((ch (fxshr bc 34)))
               (if (fx<= ch 1)
                 (fxand bc 33554431)
-                (l6-search-slow s w (i32-vec-ref w (fx+ 20992 (fxand p 32767))) i (fx- bc 33554432) t32)))
+                (l6-search-slow s w (i32-vec-ref w (fx+ 20992 (fxand p 32767))) i (fx- bc 17179869184) t32)))
             (let* ((ok (or (fx= off 0) (fx= (bytes-u32-at s p) (bytes-u32-at s i))))
                    (n (len s))
                    (rm (fx- n i))
@@ -109,12 +109,12 @@
                    (bd0 (fxand bc 65535))
                    (win (or (fx> ml bl) (and (fx= ml bl) (fx> ml 3) (fx< d bd0))))
                    (bl1 (if win ml bl)) (bd1 (if win d bd0))
-                   (ch (fxand (fxshr bc 25) 8191)) (stop (fxshr bc 38)))
+                   (ch (fxshr bc 34)) (stop (fxand (fxshr bc 25) 511)))
               (if (or (fx>= bl1 stop) (fx>= bl1 mx) (fx<= ch 1)) (fxor (fxshl bl1 16) bd1)
                 (let ((nxt (i32-vec-ref w (fx+ 20992 (fxand p 32767)))))
                   (if (fx<= nxt 0) (fxor (fxshl bl1 16) bd1)
                     (let* ((t1 (if win (bytes-u32-at s (fx+ i (fx- bl1 3))) t32))
-                           (bc1 (fxor bd1 (fxor (fxshl bl1 16) (fxor (fxshl (fx- ch 1) 25) (fxshl stop 38))))))
+                           (bc1 (fxor bd1 (fxor (fxshl bl1 16) (fxor (fxshl stop 25) (fxshl (fx- ch 1) 34))))))
                       (l6-search-slow s w nxt i bc1 t1)))))))))))
 
   ;; Call-free 4x-unrolled 0-BCE hash-chain miss scanner for chain-search; returns (rem-ch<<32)|hit-c or 0.
@@ -145,7 +145,7 @@
                          ((or (fx< d-ch 5120) (fx< c5 min-c)) 0)
                          (t (cs-scan-hit s w c5 min-c (fx- d-ch 4096) key)))))))))))))))
 
-  ;; Zero-spill 6-param longest-match search probing first link inline before calling cs-scan-hit.
+  ;; Zero-spill 6-param longest-match search probing 2 links inline (with c2/c3 MLP preloads) before calling cs-scan-hit.
   ;; i-jo-off = i(0..28) | jo(29..37) | off(38..46); bc-ch = bd(0..15) | bl(16..24) | nice(25..33) | ch(34..46).
   (def- chain-search ((s str) (w &i32-vec) (c i64) (i-jo-off i64) (key i64) (bc-ch i64)) -> i64
     (let* ((i (fxand i-jo-off 536870911))
@@ -156,15 +156,19 @@
       (if (or (fx< (i32-vec-len w) 53760) (fx< c min-c) (fx<= ch 0))
         (fxand bc-ch 33554431)
         (let* ((dl (fx- (fx- off jo) 1))
+               (c2 (i32-vec-ref w (fx+ 20992 (fxand (fx- c 1) 32767))))
                (hr
                  (cond
                    ((fx= (bytes-u32-at s (fx+ c dl)) key)
                     (fxor c (fxshl ch 32)))
-                   ((fx<= ch 1) 0)
+                   ((or (fx<= ch 1) (fx< c2 min-c)) 0)
                    (t
-                    (let ((c2 (i32-vec-ref w (fx+ 20992 (fxand (fx- c 1) 32767)))))
-                      (if (fx< c2 min-c) 0
-                        (cs-scan-hit s w c2 min-c (fxor (fx+ dl 256) (fxshl (fx- ch 1) 10)) key)))))))
+                    (let ((c3 (i32-vec-ref w (fx+ 20992 (fxand (fx- c2 1) 32767)))))
+                      (cond
+                        ((fx= (bytes-u32-at s (fx+ c2 dl)) key)
+                         (fxor c2 (fxshl (fx- ch 1) 32)))
+                        ((or (fx<= ch 2) (fx< c3 min-c)) 0)
+                        (t (cs-scan-hit s w c3 min-c (fxor (fx+ dl 256) (fxshl (fx- ch 2) 10)) key))))))))
           (if (fx= hr 0)
             (fxand bc-ch 33554431)
             (let* ((hc (fxand hr 4294967295))
@@ -199,15 +203,13 @@
                             (chain-search s w tc (fxor i (fxshl j1 29)) k32 bc1)
                             (chain-search s w nc (fxor (fxand i-jo-off 274877906943) (fxshl o1 38)) t32 bc1))))))))))))))
 
-  ;; Entry for chain-search: anchors on the head chain c or, with 5-byte chains, the last 5 bytes a match longer than bl
-  ;; must share, whichever starts farther back. Falls back to l6-search-slow near the end of s.
-  (def- l6-search-tail32 ((s str) (w &i32-vec) (c i64) (i i64) (bc i64) (t32 i64)) -> i64
-    (let* ((bl (fxand (fxshr bc 16) 511)) (ch (fxand (fxshr bc 25) 8191))
-           (nice (fxand (fxshr bc 38) 511))
-           (bc0 (fxor (fxand bc 33554431) (fxor (fxshl nice 25) (fxshl ch 34)))))
+  ;; Entry for chain-search when bl > 4 or near EOF (bc0 already packed as bd|bl<<16|nice<<25|ch<<34).
+  ;; Anchors on the head chain c or, with 5-byte chains, the last 5 bytes a match > bl must share.
+  (def- l6-search-tail32 ((s str) (w &i32-vec) (c i64) (i i64) (bc0 i64) (t32 i64)) -> i64
+    (let* ((bl (fxand (fxshr bc0 16) 511)))
       (cond
         ((or (fx< (i32-vec-len w) 94720) (fx< i 0) (fx>= i 536870912) (fx> (fx+ i 274) (len s)) (fx< bl 3) (fx> bl 258))
-         (l6-search-slow s w c i bc t32))
+         (l6-search-slow s w c i bc0 t32))
         ((or (fx<= bl 4) (fx< (i32-vec-len w) 119296) (fx= (fxand (fxxor t32 (fxshr t32 8)) 16777215) 0))
          (chain-search s w c (fxor i (fxshl (fxand (fx- bl 3) 255) 38)) t32 bc0))
         (t
@@ -254,8 +256,12 @@
                (base (if (fx> pl 3) pl 3))
                (ch (if (fx>= pl 8) 24 96))
                (b4 (if (and (fx> o4 0) (fx< pl 16) (fx<= (fx- i (fx- o4 1)) 32768) (fx<= (fx+ i (fx+ base 1)) sn))
-                     (l6-search-tail32 s w o4 i (fxor 65535 (fxor (fxshl base 16) (fxor (fxshl ch 25) (fxshl 128 38))))
-                                       (if (fx= base 3) k (bytes-u32-at s (fx+ i (fx- base 3))))) 0))
+                     (let ((bc0 (fxor 65535 (fxor (fxshl base 16) (fxor (fxshl 128 25) (fxshl ch 34)))))
+                           (t32 (if (fx= base 3) k (bytes-u32-at s (fx+ i (fx- base 3))))))
+                       (if (and (fx< i 536870912) (fx<= (fx+ i 274) sn))
+                         (chain-search s w o4 (fxor i (fxshl (fx- base 3) 38)) t32 bc0)
+                         (l6-search-tail32 s w o4 i bc0 t32)))
+                     0))
                (bd4 (fxand b4 65535))
                (bl4 (if (and (fx> bd4 0) (fx< bd4 65535)) (fxshr b4 16) 0))
                (h3 (h3-13u ku 86528))
@@ -345,7 +351,7 @@
         (if (not (u64= x 0)) (fx+ k (fxshr (i64-ctz x) 3)) (ml-u64-52 s p pos (fx+ k 8))))))
 
   ;; Pure 6-param 2x-unrolled tail-u32 chain search over w[20992..53759] (stops at stop <= 52; calls ml-u64-52 leaf helper).
-  ;; bc = bd(0..15) | bl(16..24) | ch(25..37) | stop(38..46).
+  ;; bc = bd(0..15) | bl(16..24) | stop(25..33) | ch(34..46).
   (def- l6-search-leaf ((s str) (w &i32-vec) (cand i64) (pos i64) (bc i64) (t32 i64)) -> i64
     (let* ((p (fx- cand 1))
            (d (fx- pos p)))
@@ -355,7 +361,7 @@
                (off (fx- bl 3)))
           (cond
             ((not (fx= (bytes-u32-at s (fx+ p off)) t32))
-             (let ((ch (fxand (fxshr bc 25) 8191)))
+             (let ((ch (fxshr bc 34)))
                (if (fx<= ch 1)
                  (fxand bc 33554431)
                  (let* ((c2 (i32-vec-ref w (fx+ 20992 (fxand p 32767))))
@@ -365,27 +371,27 @@
                      ((or (fx<= c2 0) (fx> d2 32768) (fx<= d2 0)) (fxand bc 33554431))
                      ((not (fx= (bytes-u32-at s (fx+ p2 off)) t32))
                       (if (fx<= ch 2) (fxand bc 33554431)
-                        (l6-search-leaf s w (i32-vec-ref w (fx+ 20992 (fxand p2 32767))) pos (fx- bc 67108864) t32)))
-                     (t (l6-search-leaf s w c2 pos (fx- bc 33554432) t32)))))))
+                        (l6-search-leaf s w (i32-vec-ref w (fx+ 20992 (fxand p2 32767))) pos (fx- bc 34359738368) t32)))
+                     (t (l6-search-leaf s w c2 pos (fx- bc 17179869184) t32)))))))
             ((not (fx= (bytes-u32-at s p) (bytes-u32-at s pos)))
-             (let ((ch (fxand (fxshr bc 25) 8191)))
+             (let ((ch (fxshr bc 34)))
                (if (fx<= ch 1)
                  (fxand bc 33554431)
-                 (l6-search-leaf s w (i32-vec-ref w (fx+ 20992 (fxand p 32767))) pos (fx- bc 33554432) t32))))
+                 (l6-search-leaf s w (i32-vec-ref w (fx+ 20992 (fxand p 32767))) pos (fx- bc 17179869184) t32))))
             (t
              (let* ((x4 (u64-xor (bytes-u64-at s (fx+ p 4)) (bytes-u64-at s (fx+ pos 4))))
                     (ml (if (not (u64= x4 0)) (fx+ 4 (fxshr (i64-ctz x4) 3)) (ml-u64-52 s p pos 12)))
                     (bd0 (fxand bc 65535))
                     (win (or (fx> ml bl) (and (fx= ml bl) (fx> ml 4) (fx< d bd0))))
                     (bl1 (if win ml bl)) (bd1 (if win d bd0))
-                    (ch (fxand (fxshr bc 25) 8191)) (stop (fxshr bc 38)))
+                    (ch (fxshr bc 34)) (stop (fxand (fxshr bc 25) 511)))
                (if (or (fx>= bl1 stop) (fx>= bl1 52) (fx<= ch 1))
                  (fxor (fxshl bl1 16) bd1)
                  (let ((nxt (i32-vec-ref w (fx+ 20992 (fxand p 32767)))))
                    (if (fx<= nxt 0)
                      (fxor (fxshl bl1 16) bd1)
                      (let* ((t1 (if win (bytes-u32-at s (fx+ pos (fx- bl1 3))) t32))
-                            (bc1 (fxor bd1 (fxor (fxshl bl1 16) (fxor (fxshl (fx- ch 1) 25) (fxshl stop 38))))))
+                            (bc1 (fxor bd1 (fxor (fxshl bl1 16) (fxor (fxshl stop 25) (fxshl (fx- ch 1) 34))))))
                        (l6-search-leaf s w nxt pos bc1 t1))))))))))))
 
   ;; Inserts one multi-head position j using low 40 bits of u64 word w64 into prev5, head5, head4, and head3.
@@ -427,11 +433,13 @@
                            (fx< pl (if (fx< lazy-lim 24) 24 lazy-lim)) (fx<= (fx+ i (fx+ base 1)) n)))
                (b5
                  (if (not live5) 0
-                   (let ((bc-a (fxor 65535 (fxor (fxshl base 16) (fxor (fxshl ch 25) (fxshl nice 38)))))
-                         (t32-a (bytes-u32-at s (fx+ i (fx- base 3)))))
-                     (if (fx<= nice 52)
-                       (l6-search-leaf s w o5 i bc-a t32-a)
-                       (l6-search-tail32 s w o5 i bc-a t32-a)))))
+                   (let ((bc0 (fxor 65535 (fxor (fxshl base 16) (fxor (fxshl nice 25) (fxshl ch 34)))))
+                         (t32-a (if (fx= base 4) (u64-fx (u64-shr w64 8) 4294967295) (bytes-u32-at s (fx+ i (fx- base 3))))))
+                     (cond
+                       ((fx<= nice 52) (l6-search-leaf s w o5 i bc0 t32-a))
+                       ((and (fx= base 4) (fx< i 536870912) (fx<= (fx+ i 274) n))
+                        (chain-search s w o5 (fxor i (fxshl 1 38)) t32-a bc0))
+                       (t (l6-search-tail32 s w o5 i bc0 t32-a))))))
                (bd5 (fxand b5 65535))
                (bl5a (if (and (fx> bd5 0) (fx< bd5 65535)) (fxshr b5 16) 0))
                (bl5 (if (and (fx= bl5a 52) (fx<= nice 52)) (h/match-len s (fx- i bd5) i 52 (h/imin (fx- n i) 258)) bl5a))
