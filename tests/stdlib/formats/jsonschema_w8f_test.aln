@@ -1,0 +1,295 @@
+;;; Wave-8F differential, carry-free SWAR, calendar, bounds, and O(1)-stack Wasm32 parity test for jsonschema_format.
+
+(import jsonschema_format :as fmt)
+(import regex :as rx)
+(import result :as res)
+
+;; Raises on failed assertion so every backend exits non-zero on mismatch.
+(def- assert-eq ((ok bool) (msg str)) -> i64
+  (if ok 0 (error (cat "jsonschema_w8f_test FAIL: " msg))))
+
+;; Converts a binary byte string to lowercase hex.
+(def- hex-str ((s str) (i i64) (out !strbuf)) -> str
+  (if (fx>= i (len s))
+    (strbuf-to-str out)
+    (let ((b (byte s i)) (d "0123456789abcdef"))
+      (hex-str s (fx+ i 1) (strbuf-push-byte! (strbuf-push-byte! out (byte d (fxshr b 4))) (byte d (fxand b 15)))))))
+
+;; Appends '1' or '0' for boolean b into out.
+(def- push-bool ((out !strbuf) (b bool)) -> !strbuf
+  (strbuf-push-byte! out (if b 49 48)))
+
+;; Repeats string s k times into out.
+(def- rep-str ((s str) (k i64) (out !strbuf)) -> str
+  (if (fx<= k 0) (strbuf-to-str out) (rep-str s (fx- k 1) (strbuf-push-str! out s))))
+
+;; Formats a 4-digit decimal year y (0..9999) as YYYY-02-29.
+(def- feb29-str ((y i64)) -> str
+  (let* ((d0 (fx/ y 1000)) (r0 (fxmod y 1000))
+         (d1 (fx/ r0 100)) (r1 (fxmod r0 100))
+         (d2 (fx/ r1 10)) (d3 (fxmod r1 10))
+         ((sb !strbuf) (strbuf-new 10)))
+    (strbuf-to-str
+      (strbuf-push-str!
+        (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb (fx+ 48 d0))
+                                                                  (fx+ 48 d1)) (fx+ 48 d2)) (fx+ 48 d3))
+        "-02-29"))))
+
+;; Reference ASCII hex predicate for differential SWAR checks.
+(def- ref-hex? ((b i64)) -> bool
+  (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 65) (fx<= b 70)) (and (fx>= b 97) (fx<= b 102))))
+
+;; Exhaustively verifies all 65,536 byte pairs (b0, b1) for carry-free UUID hex SWAR across words 0..3.
+(def- check-uuid-pairs ((b0 i64) (b1 i64)) -> i64
+  (cond
+    ((fx>= b0 256) 0)
+    ((fx>= b1 256) (check-uuid-pairs (fx+ b0 1) 0))
+    (t (let* ((want (and (ref-hex? b0) (ref-hex? b1)))
+              (pair-s (cat (bytes-byte b0) (bytes-byte b1)))
+              ;; Inject pair at bytes 0..1 (word 0, lanes 0..1), 11..12 (word 1, lanes 2..3), 28..29 (word 3, lanes 4..5), and 34..35 (word 2, lanes 6..7 / tail).
+              (u0 (cat pair-s "0e8400-e29b-41d4-a716-446655440000"))
+              (u1 (cat "550e8400-e2" pair-s "-41d4-a716-446655440000"))
+              (u2 (cat "550e8400-e29b-41d4-a716-4466" pair-s "440000"))
+              (u3 (cat "550e8400-e29b-41d4-a716-4466554400" pair-s)))
+         (if (and (eq (fmt/format-check "uuid" u0) want)
+                  (eq (fmt/format-check "uuid" u1) want)
+                  (eq (fmt/format-check "uuid" u2) want)
+                  (eq (fmt/format-check "uuid" u3) want))
+           (check-uuid-pairs b0 (fx+ b1 1))
+           (error (cat "uuid pair mismatch at " (str b0) "," (str b1))))))))
+
+;; Exhaustively verifies all 10,000 years (0000..9999) of 0-idiv Gregorian leap-year validation on Feb 29.
+(def- check-all-leap-years ((y i64)) -> i64
+  (if (fx>= y 10000)
+    0
+    (let ((want (and (fx= (fxmod y 4) 0) (or (not (fx= (fxmod y 100) 0)) (fx= (fxmod y 400) 0))))
+          (got (fmt/format-check "date" (feb29-str y))))
+      (if (eq got want)
+        (check-all-leap-years (fx+ y 1))
+        (error (cat "leap-year mismatch at " (str y)))))))
+
+;; Sweeps all 256 bytes at every lane 0..8 of digit-run (via P...W duration) and 4-digit year SWAR.
+(def- check-digit-lanes ((lane i64) (b i64)) -> i64
+  (cond
+    ((fx>= lane 9) 0)
+    ((fx>= b 256) (check-digit-lanes (fx+ lane 1) 0))
+    (t (let* ((want (and (fx>= b 48) (fx<= b 57)))
+              (pfx (rep-str "1" lane (strbuf-new 16)))
+              (sfx (rep-str "2" (fx- 11 lane) (strbuf-new 16)))
+              (dur (cat "P" pfx (bytes-byte b) sfx "W"))
+              (ok-dur (eq (fmt/format-check "duration" dur) want))
+              (ok-yr (if (fx< lane 4)
+                       (let ((yr (cat (rep-str "2" lane (strbuf-new 4)) (bytes-byte b)
+                                      (rep-str "0" (fx- 3 lane) (strbuf-new 4)) "-06-15")))
+                         (eq (fmt/format-check "date" yr) want))
+                       t)))
+         (if (and ok-dur ok-yr)
+           (check-digit-lanes lane (fx+ b 1))
+           (error (cat "digit lane mismatch at lane=" (str lane) " b=" (str b))))))))
+
+;; Verifies RFC 3339 leap seconds, calendar boundaries, and zero-copy email/hostname/pointer/IRI edge cases.
+(def- check-edges () -> i64
+  (let* ((_ (assert-eq (fmt/format-check "date-time" "2024-02-29T23:59:60Z") "leap Z"))
+         (_ (assert-eq (fmt/format-check "date-time" "2024-02-29t23:59:60z") "leap z"))
+         (_ (assert-eq (fmt/format-check "date-time" "2024-02-29T00:29:60+00:30") "leap +00:30"))
+         (_ (assert-eq (fmt/format-check "date-time" "2024-02-29T23:29:60-00:30") "leap -00:30"))
+         (_ (assert-eq (fmt/format-check "date-time" "2024-02-29T22:59:60-01:00") "leap -01:00"))
+         (_ (assert-eq (not (fmt/format-check "date-time" "2024-02-29T23:58:60Z")) "bad leap 23:58"))
+         (_ (assert-eq (not (fmt/format-check "date-time" "2024-02-29T23:59:60+00:01")) "bad leap +00:01"))
+         (_ (assert-eq (not (fmt/format-check "time" "23:59:59+24:00")) "bad offset +24"))
+         (_ (assert-eq (not (fmt/format-check "time" "23:59:59-00:60")) "bad offset -00:60"))
+         (_ (assert-eq (fmt/format-check "email" (cat (rep-str "a" 64 (strbuf-new 64)) "@example.com")) "email 64 local"))
+         (_ (assert-eq (not (fmt/format-check "email" (cat (rep-str "a" 65 (strbuf-new 65)) "@example.com"))) "email 65 local"))
+         (d189 (cat (rep-str "a" 62 (strbuf-new 64)) "." (rep-str "b" 62 (strbuf-new 64)) "." (rep-str "c" 63 (strbuf-new 64))))
+         (_ (assert-eq (fmt/format-check "email" (cat (rep-str "u" 64 (strbuf-new 64)) "@" d189)) "email 254 total"))
+         (_ (assert-eq (not (fmt/format-check "email" (cat (rep-str "u" 64 (strbuf-new 64)) "@a" d189))) "email 255 total"))
+         (_ (assert-eq (not (fmt/format-check "email" (cat (rep-str "a" 16384 (strbuf-new 16384)) "@example.com"))) "email 16k reject"))
+         (_ (assert-eq (fmt/format-check "email" "ops@[IPv6:2001:db8::1]") "email IPv6"))
+         (_ (assert-eq (fmt/format-check "email" "ops@[iPv6:2001:db8::1]") "email iPv6"))
+         (_ (assert-eq (not (fmt/format-check "email" "ops@[ipv7:2001:db8::1]")) "email ipv7"))
+         (_ (assert-eq (fmt/format-check "hostname" (rep-str "a" 63 (strbuf-new 63))) "host 63"))
+         (_ (assert-eq (not (fmt/format-check "hostname" (rep-str "a" 64 (strbuf-new 64)))) "host 64"))
+         (_ (assert-eq (fmt/format-check "hostname" (cat d189 "." (rep-str "d" 63 (strbuf-new 63)))) "host 253"))
+         (_ (assert-eq (not (fmt/format-check "hostname" (cat d189 "." (rep-str "d" 63 (strbuf-new 63)) "e"))) "host 254"))
+         (_ (assert-eq (fmt/format-check "hostname" "XN--bcher-kva.example.com") "host XN--"))
+         (_ (assert-eq (not (fmt/format-check "hostname" "ab--cd.example.com")) "host ab--"))
+         (_ (assert-eq (not (fmt/format-check "idn-email" (cat "u" (bytes-byte 192) (bytes-byte 175) "@example.com"))) "overlong utf8"))
+         (_ (assert-eq (not (fmt/format-check "idn-email" (cat "u" (bytes-byte 237) (bytes-byte 160) (bytes-byte 128) "@example.com"))) "surrogate utf8"))
+         (_ (assert-eq (not (fmt/format-check "iri" (cat "https://example.com/" (bytes-byte 244) (bytes-byte 144) (bytes-byte 128) (bytes-byte 128)))) "utf8 >10ffff"))
+         (non-asc (cat (bytes-byte 195) (bytes-byte 169)))
+         ;; Surrogate-only complement Case A: ASCII + surrogate gap U+D800..U+DFFF -> must match ASCII only, never "".
+         (ok-sur-a (match (fmt/ecma-to-regex "^[^\\u0080-\\uD7FF\\uE000-\\uDBFF\\uDFFF]$")
+                     ((res/Ok re) (and (not (rx/regex-match-p re ""))
+                                       (rx/regex-match-p re "a")
+                                       (not (rx/regex-match-p re non-asc))))
+                     ((res/Err _) nil)))
+         (_ (assert-eq ok-sur-a "surrogate complement ASCII+gap"))
+         ;; Surrogate-only complement Case B: empty scalar complement (only U+D800..U+DFFF) -> never-match [^\x00-\xff], never "".
+         (ok-sur-b (match (fmt/ecma-to-regex "^[^\\u0000-\\uD7FF\\uE000-\\uDBFF\\uDFFF]$")
+                     ((res/Ok re) (and (not (rx/regex-match-p re ""))
+                                       (not (rx/regex-match-p re "a"))
+                                       (not (rx/regex-match-p re non-asc))))
+                     ((res/Err _) nil)))
+         (_ (assert-eq ok-sur-b "surrogate complement empty scalar")))
+    0))
+
+;; Builds an unsorted 300-range ECMA-262 character class to stress O(1)-stack bottom-up msort and utf8-split-loop.
+(def- build-wide-class ((k i64) (out !strbuf)) -> str
+  (if (fx<= k 0)
+    (strbuf-to-str (strbuf-push-str! out "\\u0080-\\ud7ff\\ue000-\\uffff\\ud800\\udc00-\\udbff\\udfff]"))
+    (let* ((c (fx+ 33 (fxmod (fx* k 37) 90)))
+           ((o1 !strbuf) (strbuf-push-str! out "\\x"))
+           (d "0123456789abcdef"))
+      (build-wide-class (fx- k 1)
+        (strbuf-push-byte! (strbuf-push-byte! o1 (byte d (fxshr c 4))) (byte d (fxand c 15)))))))
+
+;; Stresses O(1)-stack Wasm32 no-tail-call paths: deep class sort, UTF-8 split, long pointers, long IRIs, udec-len.
+(def- check-o1-stack () -> i64
+  (let* ((cls (build-wide-class 250 (strbuf-push-byte! (strbuf-new 2048) 91)))
+         (ok-cls (match (fmt/ecma-to-regex (cat "^" cls "$"))
+                   ((res/Ok re) (and (rx/regex-match-p re "a")
+                                     (rx/regex-match-p re (cat (bytes-byte 240) (bytes-byte 159) (bytes-byte 152) (bytes-byte 128)))))
+                   ((res/Err _) nil)))
+         (_ (assert-eq ok-cls "wide unsorted class O(1)-stack"))
+         (long-ptr (cat (rep-str "/seg~0~1abcdef" 150 (strbuf-new 2400)) "/end"))
+         (_ (assert-eq (fmt/format-check "json-pointer" long-ptr) "long json-pointer"))
+         (_ (assert-eq (not (fmt/format-check "json-pointer" (cat long-ptr "~2"))) "long bad json-pointer"))
+         (long-iri (cat "https://example.com/" (rep-str (cat "caf" (bytes-byte 195) (bytes-byte 169) "/") 120 (strbuf-new 1024))))
+         (_ (assert-eq (fmt/format-check "iri" long-iri) "long non-ascii iri"))
+         (long-pat (cat "^" (rep-str "plain_literal_0123456789" 25 (strbuf-new 640)) "$"))
+         (_ (assert-eq (fmt/format-check "regex" long-pat) "long literal regex"))
+         (over-pat (cat "^" (rep-str "a" 9000 (strbuf-new 9008)) "$"))
+         (_ (assert-eq (not (fmt/format-check "regex" over-pat)) "oversized >8192 regex"))
+         (_ (assert-eq (fx= (fmt/udec-len 0) 1) "udec 0"))
+         (_ (assert-eq (fx= (fmt/udec-len 999999999) 9) "udec 9"))
+         (_ (assert-eq (fx= (fmt/udec-len 1000000000) 10) "udec 10"))
+         (_ (assert-eq (fx= (fmt/udec-len 1152921504606846975) 19) "udec 19")))
+    0))
+
+;; 256-byte sweep injecting byte b (0..255) into prefix+b+suffix for golden SHA-256 parity.
+(def- sweep-256 ((name str) (pfx str) (sfx str) (b i64) (out !strbuf)) -> !strbuf
+  (if (fx>= b 256)
+    out
+    (sweep-256 name pfx sfx (fx+ b 1)
+      (push-bool out (fmt/format-check name (cat pfx (bytes-byte b) sfx))))))
+
+;; Appends format-check verdicts for parallel name/input vectors.
+(def- check-vec ((ns (vec str)) (xs (vec str)) (i i64) (out !strbuf)) -> !strbuf
+  (if (fx>= i (vec-len xs))
+    out
+    (check-vec ns xs (fx+ i 1) (push-bool out (fmt/format-check (vec-ref ns i) (vec-ref xs i))))))
+
+;; Appends regex match verdicts for compiled regex re across sample strings ss.
+(def- match-all ((re rx/Regex) (ss (vec str)) (i i64) (out !strbuf)) -> !strbuf
+  (if (fx>= i (vec-len ss))
+    out
+    (match-all re ss (fx+ i 1) (push-bool out (rx/regex-match-p re (vec-ref ss i))))))
+
+;; Appends Ok/Err + match verdicts for ECMA-262 patterns ps across strings ss.
+(def- check-ecma ((ps (vec str)) (ss (vec str)) (i i64) (out !strbuf)) -> !strbuf
+  (if (fx>= i (vec-len ps))
+    out
+    (let ((r (fmt/ecma-to-regex (vec-ref ps i))))
+      (check-ecma ps ss (fx+ i 1)
+        (match r
+          ((res/Err e) (strbuf-push-byte! (strbuf-push-str! (strbuf-push-byte! out 69) e) 10))
+          ((res/Ok re) (strbuf-push-byte! (match-all re ss 0 (strbuf-push-byte! out 79)) 10)))))))
+
+;; Appends udec-len results for golden digest.
+(def- check-udec ((xs (vec i64)) (i i64) (out !strbuf)) -> !strbuf
+  (if (fx>= i (vec-len xs))
+    out
+    (check-udec xs (fx+ i 1) (strbuf-push-byte! (strbuf-push-i64! out (fmt/udec-len (vec-ref xs i))) 44))))
+
+;; Appends utf8-cut results over lim..max-l for golden digest.
+(def- check-utf8-cut ((s str) (lim i64) (max-l i64) (out !strbuf)) -> !strbuf
+  (if (fx> lim max-l)
+    out
+    (check-utf8-cut s (fx+ lim 1) max-l (strbuf-push-byte! (strbuf-push-i64! out (fmt/utf8-cut s lim)) 44))))
+
+;; Computes the 1,925-case parity digest pinned against unmodified dd570bae7f3e
+;; (1,792 single-byte sweeps + 87 format-check + 16 ECMA-262 patterns x 9 samples + 11 udec-len + 17 utf8-cut + 2 format-known?).
+(def- compute-golden-digest () -> str
+  (let* (((o0 !strbuf) (strbuf-new 8192))
+         ((o1 !strbuf) (sweep-256 "uuid" "" "50e8400-e29b-41d4-a716-446655440000" 0 o0))
+         ((o2 !strbuf) (sweep-256 "uuid" "550e8400" "e29b-41d4-a716-446655440000" 0 o1))
+         ((o3 !strbuf) (sweep-256 "uuid" "550e8400-e29b-41d4-a716-44665544000" "" 0 o2))
+         ((o4 !strbuf) (sweep-256 "email" "user" "name@example.com" 0 o3))
+         ((o5 !strbuf) (sweep-256 "hostname" "sub" "label.example.com" 0 o4))
+         ((o6 !strbuf) (sweep-256 "json-pointer" "/a/b~" "/c" 0 o5))
+         ((o7 !strbuf) (sweep-256 "date" "2024-02-2" "" 0 o6))
+         (ns (vec "date" "date" "date" "date" "date" "date" "date" "date" "date" "date" "date" "date"
+                  "date-time" "date-time" "date-time" "date-time" "date-time" "date-time" "date-time" "date-time"
+                  "time" "time" "time" "time" "time" "time" "time" "time"
+                  "duration" "duration" "duration" "duration" "duration" "duration" "duration" "duration"
+                  "email" "email" "email" "email" "email" "email" "email" "email" "email" "email"
+                  "idn-email" "idn-email" "idn-email" "idn-email"
+                  "hostname" "hostname" "hostname" "hostname" "hostname" "hostname" "hostname" "hostname"
+                  "idn-hostname" "idn-hostname" "idn-hostname"
+                  "json-pointer" "json-pointer" "json-pointer" "json-pointer" "json-pointer"
+                  "relative-json-pointer" "relative-json-pointer" "relative-json-pointer" "relative-json-pointer" "relative-json-pointer"
+                  "uuid" "uuid" "uuid" "uuid" "uuid" "uuid"
+                  "uri" "uri" "uri-reference" "iri" "iri" "iri-reference" "uri-template" "ipv4" "ipv6" "unknown-fmt"))
+         (xs (vec "0000-02-29" "1900-02-29" "2000-02-29" "2100-02-29" "2400-02-29" "9999-12-31"
+                  "2024-00-10" "2024-13-10" "2024-04-31" "2024-06-30" "2024-02-00" "2024/02/28"
+                  "2024-02-29T23:59:60Z" "2024-02-29t23:59:60z" "2024-02-29T00:29:60+00:30"
+                  "2024-02-29T23:29:60-00:30" "2024-02-29T23:58:60Z" "2024-02-29T12:00:00.12345678901234567Z"
+                  "2024-02-29T12:00:00.Z" "2024-02-29 12:00:00Z"
+                  "00:00:00Z" "23:59:59+23:59" "23:59:59-23:59" "23:59:59+24:00"
+                  "23:59:59+00:60" "23:59:60+00:00" "01:00:60+01:01" "12:34:56.0000000000000000Z"
+                  "P1Y2M3DT4H5M6S" "P42W" "P12345678901234567890W" "PT0S"
+                  "P1D2M" "PT" "P" "P1Y3DT4H"
+                  "a@b.c" "a.b+c_d!#$%&'*/=?^`{|}~-@sub-1.example.com"
+                  "\"a\\\"b\\\\c\"@example.com" "\"bad\nquote\"@example.com"
+                  "admin@[192.0.2.1]" "admin@[IPv6:2001:db8::1]" "admin@[iPv6:2001:db8::1]" "admin@[ipv6:bad]"
+                  (cat (rep-str "a" 64 (strbuf-new 64)) "@example.com")
+                  (cat (rep-str "a" 65 (strbuf-new 65)) "@example.com")
+                  (cat "caf" (bytes-byte 195) (bytes-byte 169) "@example.com")
+                  (cat "bad" (bytes-byte 255) "@example.com")
+                  (cat "\"u" (bytes-byte 195) (bytes-byte 169) "\"@example.com")
+                  (cat (bytes-byte 192) (bytes-byte 175) "@example.com")
+                  "a" "xn--bcher-kva.example.com" "XN--bcher-kva.example.com" "ab--cd.example.com"
+                  "-bad.example.com" "bad-.example.com"
+                  (rep-str "a" 63 (strbuf-new 63)) (rep-str "a" 64 (strbuf-new 64))
+                  (cat "b" (bytes-byte 195) (bytes-byte 188) "cher.example.com")
+                  "plain-ascii.example.com"
+                  (cat "bad" (bytes-byte 237) (bytes-byte 160) (bytes-byte 128) ".example.com")
+                  "" "/" "/a~0b/c~1d/efghijklmnopqrstuvwxyz0123456789" "/bad~2" "no-slash"
+                  "0#" "0/a~0b" "00#" "12345678901234567890/foo/bar" "1/bad~9"
+                  "550e8400-e29b-41d4-a716-446655440000" "550E8400-E29B-41D4-A716-446655440000"
+                  "550e8400-e29b-41d4-a716-44665544000/" "550e8400-e29b-41d4-a716-44665544000:"
+                  "550e8400-e29b-41d4-a716-44665544000@" "550e8400-e29b-41d4-a716-44665544000G"
+                  "https://example.com/a?b=1#c" "https://087.10.0.1/x" "/rel/path"
+                  (cat "https://example.com/caf" (bytes-byte 195) (bytes-byte 169))
+                  (cat "https://example.com/bad" (bytes-byte 255))
+                  (cat "/caf" (bytes-byte 195) (bytes-byte 169))
+                  "https://example.com/{id}" "127.0.0.1" "2001:db8::1" "anything!"))
+         ((o8 !strbuf) (check-vec ns xs 0 o7))
+         (ps (vec "^.$" "^\\d+\\D\\w+\\W\\s+\\S$" "^[z-a]$" "^[]$" "^[^]$"
+                  "^[a-z0-9._-]+$" "^[^a-z0-9]+$" "^(?<name>[A-Za-z_][A-Za-z0-9_]*)\\x41\\u00e9\\ud83d\\ude00$"
+                  "^[\\u0070-\\u0850\\ud7f0-\\ue010\\ufff0-\\ud800\\udc10]+$"
+                  "^[^\\u0080-\\uD7FF\\uE000-\\uDBFF\\uDFFF]$"
+                  "^[^\\u0000-\\uD7FF\\uE000-\\uDBFF\\uDFFF]$"
+                  "^(?i)abc$" "^\\01$" "^\\p{L}$" "^abc\\" "^plain_literal_0123456789_abcdef$"))
+         (ss (vec "" "a" "\n" "\r" (cat (bytes-byte 226) (bytes-byte 128) (bytes-byte 168))
+                  "123!abc- \tX" (cat "foo_1A" (bytes-byte 195) (bytes-byte 169) (bytes-byte 240) (bytes-byte 159) (bytes-byte 152) (bytes-byte 128))
+                  "plain_literal_0123456789_abcdef" "HELLO!"))
+         ((o9 !strbuf) (check-ecma ps ss 0 o8))
+         ((o10 !strbuf) (check-udec (vec 0 1 9 10 99 100 999 999999999 1000000000 999999999999999999 1152921504606846975) 0 o9))
+         (u8s (cat "a" (bytes-byte 195) (bytes-byte 169) (bytes-byte 226) (bytes-byte 130) (bytes-byte 172)
+                   (bytes-byte 240) (bytes-byte 159) (bytes-byte 152) (bytes-byte 128) "z"))
+         ((o11 !strbuf) (check-utf8-cut u8s -2 14 o10))
+         ((o12 !strbuf) (push-bool (push-bool o11 (fmt/format-known? "uuid")) (fmt/format-known? "nope"))))
+    (hex-str (sha256 (strbuf-to-str o12)) 0 (strbuf-new 64))))
+
+;; Entrypoint executing all Wave-8F differential, SWAR, calendar, O(1)-stack, and golden-digest assertions.
+(def main () -> str
+  (let* ((_ (check-uuid-pairs 0 0))
+         (_ (check-all-leap-years 0))
+         (_ (check-digit-lanes 0 0))
+         (_ (check-edges))
+         (_ (check-o1-stack))
+         (dg (compute-golden-digest))
+         (_ (assert-eq (equal dg "b9efcac920bd4557b90cbb00126e89e320a69d4cbb5229202b76087b0ae69f43")
+                       (cat "golden digest mismatch: got " dg))))
+    "ALL_TESTS_PASSED"))
