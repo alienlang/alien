@@ -63,6 +63,13 @@
 (def- req-pos ((v f64) (what str)) -> f64
   (if (f64> v 0.0) v (error (cat "rattle gen_charts: missing or non-positive " what))))
 
+;; Read a JSON object the charts need, naming it when it's absent or isn't an
+;; object. A bare get would hand nil to the next reader and die as a type error
+;; that doesn't say which section or row went missing.
+(def- req-obj ((m (map str any)) (k str) (what str)) -> (map str any)
+  (let ((v (get m k)))
+    (if (mapp v) v (error (cat "rattle gen_charts: missing or not a JSON object: " what)))))
+
 ;; Read a result row's status, accepting only the three alien-vs-rattle/1 values.
 (def- row-status ((row (map str any)) (what str)) -> str
   (let ((st (j/jget-str row "status" "")))
@@ -91,7 +98,7 @@
 (def- row-tally ((awfy (map str any)) (names (list str)) (win i64) (tie i64) (wip i64)) -> (list i64)
   (if (null names)
     (list win tie wip)
-    (let ((st (row-status (get awfy (car names)) (car names))))
+    (let ((st (row-status (req-obj awfy (car names) (cat "awfy row " (car names))) (car names))))
       (row-tally awfy (cdr names)
         (if (equal st "win") (fx+ win 1) win)
         (if (equal st "tie") (fx+ tie 1) tie)
@@ -113,6 +120,32 @@
     ((and (equal st "wip") (f64< al rt))
      (error (cat "rattle gen_charts: status is wip but Alien is lower: " what)))
     (t t)))
+
+;; Count how many of sts equal want.
+(def- count-status ((sts (list str)) (want str) (n i64)) -> i64
+  (if (null sts)
+    n
+    (count-status (cdr sts) want (if (equal (car sts) want) (fx+ n 1) n))))
+
+;; The 14 AWFY rows and the 5 toolchain panels are 19 disjoint canonical rows, so
+;; their statuses together have to fit inside the overall tally. Bounding the panels
+;; alone would miss an overall win count that only the AWFY sweep already fills.
+;; A footer claiming 0 WIP over a WIP panel is the same stale tally either way, and
+;; the card shouldn't publish the contradiction.
+(def- req-panels-in-tally ((sts (list str)) (aw-win i64) (aw-tie i64) (aw-wip i64) (win i64) (tie i64) (wip i64)) -> bool
+  (if (and (fx<= (fx+ aw-win (count-status sts "win" 0)) win)
+           (fx<= (fx+ aw-tie (count-status sts "tie" 0)) tie)
+           (fx<= (fx+ aw-wip (count-status sts "wip" 0)) wip))
+    t
+    (error "rattle gen_charts: the 19 charted rows do not fit inside the overall_canonical tally")))
+
+;; Read a row's rattle_best_arm, refusing anything that isn't a Rattle arm. Pointing
+;; it at "alien" would otherwise let a tie or a 1.00x WIP publish cleanly.
+(def- rattle-arm ((row (map str any)) (what str)) -> str
+  (let ((k (j/jget-str row "rattle_best_arm" "")))
+    (if (or (equal k "rattle") (s/starts-with k "rattle_"))
+      k
+      (error (cat "rattle gen_charts: rattle_best_arm for " what " is not a Rattle arm: " k)))))
 
 ;; The UTF-8 middle dot used in the toolchain footer, spelled as bytes so this file stays ASCII.
 (def- middle-dot () -> str (bytes-concat (list (bytes-byte 194) (bytes-byte 183))))
@@ -156,7 +189,7 @@
          (cols (status-cols st pal))
          (pbg (nth 0 cols)) (pfg (nth 1 cols)) (bar-col (nth 2 cols))
          (al-ms (arm-ms row "alien"))
-         (rbest-k (j/jget-str row "rattle_best_arm" ""))
+         (rbest-k (rattle-arm row name))
          (rt-ms (arm-ms row rbest-k))
          (_ok (req-win-values st al-ms rt-ms name))
          (vmax (if (f64> al-ms rt-ms) al-ms rt-ms))
@@ -179,21 +212,48 @@
   (if (null names)
     acc
     (let* ((nm (car names))
-           (row (get awfy nm)))
+           (row (req-obj awfy nm (cat "awfy row " nm))))
       (render-awfy-rows awfy (cdr names) (fx+ y 22) pal (cat acc (render-awfy-row y nm row pal))))))
+
+;; Lay legend entries ((color label slot-width) ...) out left to right from x,
+;; returning the SVG and the x just past the last slot.
+(def- legend-loop ((es (list any)) (x i64) (mut str) (acc str)) -> (list any)
+  (if (null es)
+    (list acc x)
+    (let ((e (car es)))
+      (legend-loop (cdr es) (fx+ x (nth 2 e)) mut
+        (cat acc "  <rect x=\"" (str x) "\" y=\"47\" width=\"8\" height=\"6\" rx=\"1.5\" fill=\"" (nth 0 e)
+             "\"/><text x=\"" (str (fx+ x 12)) "\" y=\"53\" class=\"n\" fill=\"" mut "\">" (nth 1 e) "</text>\n")))))
+
+;; Legend for the statuses the AWFY rows actually have, plus Rattle best. A 14/14
+;; card shouldn't carry an amber WIP swatch, and a slate Tie bar needs its own entry.
+;; The Alien / Rattle value header only fits when at most two statuses are present,
+;; since the full legend ends where that header would start.
+(def- awfy-legend ((wins i64) (ties i64) (wips i64) (pal (list str))) -> str
+  (let* ((mut (nth 3 pal))
+         (es (append (if (fx> wins 0) (list (list (nth 5 pal) "Alien (#1)" 68)) nil)
+                     (append (if (fx> ties 0) (list (list (nth 12 pal) "Alien (Tie)" 68)) nil)
+                             (append (if (fx> wips 0) (list (list (nth 10 pal) "Alien (WIP)" 76)) nil)
+                                     (list (list (nth 6 pal) "Rattle best" 68))))))
+         (laid (legend-loop es 16 mut "")))
+    (cat (nth 0 laid)
+         (if (fx<= (nth 1 laid) 240)
+           (cat "  <text x=\"306\" y=\"53\" text-anchor=\"end\" class=\"n\" fill=\"" mut "\">Alien / Rattle</text>\n")
+           ""))))
 
 ;; Build the complete AWFY Alien vs Rattle SVG card, titled by wins over charted rows.
 (def- build-awfy-card ((doc (map str any)) (dark bool)) -> str
   (let* ((pal (theme-pal dark))
          (bg (nth 0 pal)) (bd (nth 1 pal)) (fg (nth 2 pal)) (mut (nth 3 pal))
-         (g (nth 5 pal)) (bl (nth 6 pal)) (bbg (nth 7 pal)) (bfg (nth 8 pal)) (am (nth 10 pal)) (bst (nth 11 pal))
-         (awfy (get doc "awfy"))
-         (cat-aw (get (get (get doc "summary") "categories") "awfy_14"))
+         (bbg (nth 7 pal)) (bfg (nth 8 pal)) (bst (nth 11 pal))
+         (awfy (req-obj doc "awfy" "awfy rows"))
+         (summary (req-obj doc "summary" "summary"))
+         (cat-aw (req-obj (req-obj summary "categories" "summary.categories") "awfy_14" "summary.categories.awfy_14"))
          (tot (j/jget-int cat-aw "total" 0))
          (wins (j/jget-int cat-aw "win" 0))
          (ties (j/jget-int cat-aw "tie" 0))
          (wips (j/jget-int cat-aw "wip" 0))
-         (gm (req-pos (jnum (get cat-aw "geomean_vs_alien") "rattle_best" 0.0) "awfy_14 geomean"))
+         (gm (req-pos (jnum (req-obj cat-aw "geomean_vs_alien" "awfy_14.geomean_vs_alien") "rattle_best" 0.0) "awfy_14 geomean"))
          (names (list "Storage" "Mandelbrot" "Permute" "NBody" "Towers" "Sieve" "Richards"
                       "Queens" "DeltaBlue" "List" "Bounce" "CD" "Havlak" "Json"))
          (_ok (and (req-counts cat-aw tot wins ties wips "awfy_14")
@@ -222,10 +282,7 @@
       "  <rect x=\"2.0\" y=\"2.0\" width=\"386.0\" height=\"442.0\" rx=\"10\" fill=\"" bg "\" stroke=\"" bd "\" stroke-width=\"1\"/>\n"
       "  <text x=\"16\" y=\"23\" class=\"t\" fill=\"" fg "\">" (xml-esc short-title) "</text>\n"
       "  <text x=\"16\" y=\"38\" class=\"sub\" fill=\"" mut "\">" (xml-esc sub) "</text>\n"
-      "  <rect x=\"16\" y=\"47\" width=\"8\" height=\"6\" rx=\"1.5\" fill=\"" g "\"/><text x=\"28\" y=\"53\" class=\"n\" fill=\"" mut "\">Alien (#1)</text>\n"
-      "  <rect x=\"84\" y=\"47\" width=\"8\" height=\"6\" rx=\"1.5\" fill=\"" am "\"/><text x=\"96\" y=\"53\" class=\"n\" fill=\"" mut "\">Alien (WIP)</text>\n"
-      "  <rect x=\"160\" y=\"47\" width=\"8\" height=\"6\" rx=\"1.5\" fill=\"" bl "\"/><text x=\"172\" y=\"53\" class=\"n\" fill=\"" mut "\">Rattle best</text>\n"
-      "  <text x=\"306\" y=\"53\" text-anchor=\"end\" class=\"n\" fill=\"" mut "\">Alien / Rattle</text>\n"
+      (awfy-legend wins ties wips pal)
       "  <line x1=\"16\" y1=\"59\" x2=\"374\" y2=\"59\" stroke=\"" bd "\" stroke-width=\"1\"/>\n"
       rows-svg
       "  <rect x=\"16\" y=\"382\" width=\"358\" height=\"48\" rx=\"6\" fill=\"" bbg "\" stroke=\"" bst "\" stroke-width=\"0.9\"/>\n"
@@ -261,39 +318,61 @@
   (let* ((pal (theme-pal dark))
          (bg (nth 0 pal)) (bd (nth 1 pal)) (fg (nth 2 pal)) (mut (nth 3 pal))
          (bbg (nth 7 pal)) (bfg (nth 8 pal)) (bst (nth 11 pal))
-         (cs (get doc "compiler_and_startup"))
-         (bsz (get (get cs "minimal_binary_size") "hello"))
+         (cs (req-obj doc "compiler_and_startup" "compiler_and_startup"))
+         (bsz (req-obj (req-obj cs "minimal_binary_size" "minimal_binary_size") "hello" "minimal_binary_size.hello"))
          (al-kb (f64/ (req-pos (jnum bsz "alien_stripped_bytes" 0.0) "alien_stripped_bytes") 1000.0))
          (rt-kb (f64/ (req-pos (jnum bsz "rattle_stripped_bytes" 0.0) "rattle_stripped_bytes") 1000.0))
-         (boot (get (get cs "bootstrap") "self_compile_fixed_point"))
+         (boot (req-obj (req-obj cs "bootstrap" "bootstrap") "self_compile_fixed_point" "bootstrap.self_compile_fixed_point"))
          (al-s3 (req-pos (jnum boot "alien_stage3_s" 0.0) "alien_stage3_s"))
          (rt-s5 (req-pos (jnum boot "rattle_stage5_s" 0.0) "rattle_stage5_s"))
-         (cfib (get (get cs "compile_time") "fib42"))
+         (cfib (req-obj (req-obj cs "compile_time" "compile_time") "fib42" "compile_time.fib42"))
          (al-cf (arm-ms cfib "alien_o2"))
          (rt-cf (arm-ms cfib "rattle_o3_wp"))
-         (sha (get (get doc "micros") "sha256_2m"))
+         (sha (req-obj (req-obj doc "micros" "micros") "sha256_2m" "micros.sha256_2m"))
          (al-sh (arm-ms sha "alien"))
          (rt-sh (arm-ms sha "rattle"))
-         (mr8 (get (get (get doc "ray_tracers") "alien_mesh_raytrace") "mesh_render_640x480_8t"))
+         (mr8 (req-obj (req-obj (req-obj doc "ray_tracers" "ray_tracers") "alien_mesh_raytrace" "alien_mesh_raytrace")
+                       "mesh_render_640x480_8t" "mesh_render_640x480_8t"))
          (al-mr (arm-ms mr8 "alien"))
          (rt-mr (arm-ms mr8 "rattle"))
-         (ov (get (get doc "summary") "overall_canonical"))
+         (summary (req-obj doc "summary" "summary"))
+         (ov (req-obj summary "overall_canonical" "summary.overall_canonical"))
          (tot (j/jget-int ov "total" 0))
          (win (j/jget-int ov "win" 0))
          (tie (j/jget-int ov "tie" 0))
          (wip (j/jget-int ov "wip" 0))
          (_ok (req-counts ov tot win tie wip "overall_canonical"))
-         ;; Each panel takes its status from its own row. The value labels already carry
-         ;; the threading, so the self-compile title stays clear of its badge in DejaVu Sans.
-         (p1 (render-pair-panel 68 "Stripped Static Binary (hello)" (row-status bsz "minimal_binary_size.hello") "x smaller"
+         ;; The AWFY tally rides along here because the 19-row bound below needs it.
+         ;; This builder checks it itself rather than trusting that the AWFY card
+         ;; happened to build first.
+         (cat-aw (req-obj (req-obj summary "categories" "summary.categories") "awfy_14" "summary.categories.awfy_14"))
+         (aw-tot (j/jget-int cat-aw "total" 0))
+         (aw-win (j/jget-int cat-aw "win" 0))
+         (aw-tie (j/jget-int cat-aw "tie" 0))
+         (aw-wip (j/jget-int cat-aw "wip" 0))
+         (_aw (and (req-counts cat-aw aw-tot aw-win aw-tie aw-wip "awfy_14")
+                   (if (fx= aw-tot 14)
+                     t
+                     (error "rattle gen_charts: awfy_14 total does not match the charted rows"))))
+         ;; Each panel takes its status from its own row, and the five together with
+         ;; the AWFY rows have to fit inside the overall tally in the footer. The
+         ;; value labels already carry the threading, so the self-compile title
+         ;; stays clear of its badge in DejaVu Sans.
+         (sts (list (row-status bsz "minimal_binary_size.hello")
+                    (row-status boot "bootstrap.self_compile_fixed_point")
+                    (row-status cfib "compile_time.fib42")
+                    (row-status sha "micros.sha256_2m")
+                    (row-status mr8 "mesh_render_640x480_8t")))
+         (_panels (req-panels-in-tally sts aw-win aw-tie aw-wip win tie wip))
+         (p1 (render-pair-panel 68 "Stripped Static Binary (hello)" (nth 0 sts) "x smaller"
                al-kb rt-kb (cat (fmt-dec al-kb 2) " KB") (cat (fmt-dec rt-kb 2) " KB") pal))
-         (p2 (render-pair-panel 126 "Self-Compile Fixed Point" (row-status boot "bootstrap.self_compile_fixed_point") "x faster"
+         (p2 (render-pair-panel 126 "Self-Compile Fixed Point" (nth 1 sts) "x faster"
                al-s3 rt-s5 (cat (fmt-dec al-s3 1) " s (parallel)") (cat (fmt-dec rt-s5 1) " s (24T)") pal))
-         (p3 (render-pair-panel 184 "Cold Release Compile (fib42)" (row-status cfib "compile_time.fib42") "x faster"
+         (p3 (render-pair-panel 184 "Cold Release Compile (fib42)" (nth 2 sts) "x faster"
                al-cf rt-cf (cat (fmt-dec al-cf 1) " ms") (cat (fmt-dec rt-cf 1) " ms") pal))
-         (p4 (render-pair-panel 242 "Core Systems: SHA-256 (2 MiB)" (row-status sha "micros.sha256_2m") "x faster"
+         (p4 (render-pair-panel 242 "Core Systems: SHA-256 (2 MiB)" (nth 3 sts) "x faster"
                al-sh rt-sh (cat (fmt-dec al-sh 2) " ms") (cat (fmt-dec rt-sh 2) " ms") pal))
-         (p5 (render-pair-panel 300 "Mesh Ray Tracer (640x480, 8T)" (row-status mr8 "mesh_render_640x480_8t") "x faster"
+         (p5 (render-pair-panel 300 "Mesh Ray Tracer (640x480, 8T)" (nth 4 sts) "x faster"
                al-mr rt-mr (cat (fmt-dec al-mr 1) " ms") (cat (fmt-dec rt-mr 1) " ms") pal))
          (foot (cat (str tot) " rows: " (str win) " #1 " (middle-dot) " " (str tie) " Tie " (middle-dot) " " (str wip) " WIP")))
     (cat
@@ -329,15 +408,27 @@
     (t (error (cat "failed to write " path)))))
 
 ;; Main entrypoint: load bench/rattle/results.json and emit or verify all 4 SVGs.
+;; decode returns (ok . value) or (err . message), and 'err is truthy, so the tag
+;; itself has to be checked. All 4 cards build before any of them is written, so a
+;; bad toolchain tally can't leave freshly written AWFY cards behind.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !try)
   (let* ((pa (parse-args (cdr (sys-argv)) "." nil))
          (root (nth 0 pa)) (chk (nth 1 pa))
          (r (j/decode (read-file (sh/path-join root "bench/rattle/results.json"))))
-         (doc (if (car r) (cdr r) (error "failed to parse bench/rattle/results.json")))
-         (out-dir (sh/path-join root "docs/assets/bench/lang")))
-    (emit-one (sh/path-join out-dir "rattle-awfy-light.svg") (build-awfy-card doc nil) chk)
-    (emit-one (sh/path-join out-dir "rattle-awfy-dark.svg") (build-awfy-card doc t) chk)
-    (emit-one (sh/path-join out-dir "rattle-toolchain-light.svg") (build-toolchain-card doc nil) chk)
-    (emit-one (sh/path-join out-dir "rattle-toolchain-dark.svg") (build-toolchain-card doc t) chk)
+         (doc (if (and (eq (car r) 'ok) (mapp (cdr r)))
+                (cdr r)
+                (error (cat "failed to parse bench/rattle/results.json: "
+                            (if (and (eq (car r) 'err) (stringp (cdr r)))
+                              (cdr r)
+                              "the top level is not a JSON object")))))
+         (out-dir (sh/path-join root "docs/assets/bench/lang"))
+         (awfy-light (build-awfy-card doc nil))
+         (awfy-dark (build-awfy-card doc t))
+         (tool-light (build-toolchain-card doc nil))
+         (tool-dark (build-toolchain-card doc t)))
+    (emit-one (sh/path-join out-dir "rattle-awfy-light.svg") awfy-light chk)
+    (emit-one (sh/path-join out-dir "rattle-awfy-dark.svg") awfy-dark chk)
+    (emit-one (sh/path-join out-dir "rattle-toolchain-light.svg") tool-light chk)
+    (emit-one (sh/path-join out-dir "rattle-toolchain-dark.svg") tool-dark chk)
     (print (if chk "[OK] all 4 Alien vs Rattle SVG charts are up to date" "[OK] wrote 4 Alien vs Rattle SVG charts"))
     0))
