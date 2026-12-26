@@ -2,7 +2,8 @@
 ;;; tests/ml/ffi/host_leaves/m18_w2b_qdecode_fs_test.aln
 ;;; Direct Pure-Alien C-ABI, bit-exact IEEE-754 parity, adversarial edge-case,
 ;;; nm -u / portable .so/.dylib symbol-leak, negative #error, and Clang UBSan
-;;; host-integration suite for Wave 2B freestanding Typed Alien-S leaves:
+;;; host-integration suite for Wave 2B freestanding Typed Alien-S leaves (including the BF16 decode LM probe merge,
+;;; chunk schedule, QKV split, projection table and fast-dims leaves):
 ;;;   - ext/ml/kernels/rt_qdecode_leaves.aln (qd_as_*)
 ;;;   - ext/ml/kernels/rt_qdecode_loop_leaves.aln (qdl_as_*)
 
@@ -93,6 +94,14 @@
       "(extern-c qdl-probe \"qdl_as_decode_probe_f32\" ((v0 i64) (v1 i64)) -> i64)"
       "(extern-c qdl-resp \"qdl_as_parse_plan_resp\" ((r c-ptr) (rn i64) (o c-ptr) (on i64)) -> i64)"
       "(extern-c qdl-fmt \"qdl_as_format_greedy_reply\" ((o c-ptr) (on i64) (t c-ptr) (tn i64) (st i64) (cnt i64)) -> i64)"
+      "(extern-c qdl-merge \"qdl_as_merge_lm_probes\" ((p c-ptr) (pn i64) (nt i64) (v i64)) -> i64)"
+      "(extern-c qdl-sched \"qdl_as_layer_sched\""
+      "  ((m i64) (pq i64) (ff i64) (lm i64) (nt i64) (o c-ptr) (on i64)) -> i64)"
+      "(extern-c qdl-qkv \"qdl_as_qkv_subranges\" ((pq i64) (pk i64) (u0 i64) (u1 i64) (o c-ptr) (on i64)) -> i64)"
+      "(extern-c qdl-ptab \"qdl_as_layer_proj_table\""
+      "  ((h c-ptr) (hn i64) (l c-ptr) (ln i64) (o c-ptr) (on i64)) -> i64)"
+      "(extern-c qdl-dims \"qdl_as_init_fast_dims\""
+      "  ((d i64) (ff i64) (kw i64) (hd i64) (bs i64) (o c-ptr) (on i64)) -> i64)"
       "(extern-c qdl-kvcp \"qdl_as_kv_plane_copy\" ((p c-ptr) (u c-ptr) (nk i64) (hd i64) (st i64) (rst i64)) -> i64)"
       "(def- chk! ((msg str) (ok bool)) -> bool !io (if ok t (error (cat \"FAIL: \" msg))))"
       "(def- put-str! ((p int) (off i64) (s str) (i i64)) -> i64 !ffi"
@@ -235,7 +244,118 @@
       "    (chk! \"kv_plane_copy restore\" (and (fx= (ffi-read-u32 pool 0) 111) (fx= (ffi-read-u32 pool 4) 222)))"
       "    (c-free rb) (c-free ro) (c-free toks) (c-free ob) (c-free pool) (c-free undo))"
       "  (print \"[OK] Direct C-ABI QDecode-loop leaves (bitset KV dedup, O(1) stop-set, neg table, fmt OOB)\") t)"
-      "(def main () -> i64 (!io !ffi) (test-qdecode!) (test-qdecode-loop!) (print \"W2B_DIRECT_CABI_OK\") 0)")
+      "(def main () -> i64 (!io !ffi)"
+      "  (test-qdecode!) (test-qdecode-loop!) (test-lm-merge!) (test-bf16-plan!) (print \"W2B_DIRECT_CABI_OK\") 0)")
+    "\n"))
+
+;; Direct C-ABI tests for the LM probe merge: argmax, ties, negative maxima, idle and non-finite workers, overflow guard
+;; and slice bounds.
+(def- driver-lm-merge-src () -> str
+  (string-join
+    (list
+      ";; Writes worker w's 64-byte probe: best and max |logit| as f32 bits, best token (-1 = idle), non-finite flag."
+      "(def- pr! ((p int) (w i64) (best i64) (mx i64) (bi i64) (nf i64)) -> bool !ffi"
+      "  (let ((o (fx* w 64)))"
+      "    (ffi-write-i32 p o best) (ffi-write-i32 p (fx+ o 4) mx)"
+      "    (ffi-write-i64 p (fx+ o 8) bi) (ffi-write-i64 p (fx+ o 16) nf) t))"
+      ";; Runs the merge over 4 workers whose third is idle and compares the token."
+      "(def- merge-is ((msg str) (p int) (v i64) (want i64)) -> bool (!io !ffi)"
+      "  (let ((got (qdl-merge p 256 4 v))) (chk! (cat \"lm_merge \" msg \" got=\" (str got)) (fx= got want))))"
+      ";; Merges v logits with one worker whose |logit| maximum has biased exponent e."
+      "(def- guard-is ((p int) (v i64) (e i64) (want i64)) -> bool (!io !ffi)"
+      "  (pr! p 0 1065353216 (fx+ (fxshl e 23) 8388607) 0 0)"
+      "  (chk! (cat \"lm_merge guard v=\" (str v) \" exp=\" (str e)) (fx= (qdl-merge p 64 1 v) want)))"
+      "(def- test-lm-merge! () -> bool (!io !ffi)"
+      "  (let ((p (c-calloc 16 64)))"
+      "    ;; 1.0@5, 2.0@40, idle (-inf, -1), 1.5@70 -> 40."
+      "    (pr! p 0 1065353216 1065353216 5 0) (pr! p 1 1073741824 1073741824 40 0)"
+      "    (pr! p 2 4286578688 0 -1 0) (pr! p 3 1069547520 1069547520 70 0)"
+      "    (merge-is \"argmax skips idle worker\" p 100 40)"
+      "    (ffi-write-i64 p 208 1) (merge-is \"nonfin on worker 3\" p 100 -1) (ffi-write-i64 p 208 0)"
+      "    (ffi-write-i64 p 144 1) (merge-is \"nonfin on idle worker 2\" p 100 -1) (ffi-write-i64 p 144 0)"
+      "    (pr! p 3 1073741824 1073741824 7 0) (merge-is \"tie, lower token on later worker\" p 100 7)"
+      "    (pr! p 1 1073741824 1073741824 7 0) (pr! p 3 1073741824 1073741824 40 0)"
+      "    (merge-is \"tie, lower token on earlier worker\" p 100 7)"
+      "    ;; All-negative maxima: -3.0@2, -1.0@50, idle, -2.0@9 -> 50."
+      "    (pr! p 0 3225419776 1077936128 2 0) (pr! p 1 3212836864 1077936128 50 0) (pr! p 3 3221225472 1077936128 9 0)"
+      "    (merge-is \"all-negative maxima\" p 100 50)"
+      "    (pr! p 1 0 0 50 0) (pr! p 3 2147483648 2147483648 9 0) (merge-is \"+0.0 and -0.0 tie\" p 100 9)"
+      "    (pr! p 3 2139095040 1065353216 9 0) (merge-is \"infinite best\" p 100 -1)"
+      "    ;; A large |logit| on a worker that does not hold the argmax still trips the guard."
+      "    (pr! p 1 3225419776 2130706432 50 0) (pr! p 3 1065353216 1065353216 9 0)"
+      "    (merge-is \"max_abs from any worker\" p 100 -1)"
+      "    (pr! p 0 0 0 -1 0) (pr! p 1 0 0 -1 0) (pr! p 3 0 0 -1 0) (merge-is \"all workers idle\" p 100 -1)"
+      "    ;; Guard: exponent + ceil(log2 v) <= 252 certifies a finite sum; 253..255 must fall back."
+      "    (guard-is p 32 247 0) (guard-is p 32 248 -1) (guard-is p 32 249 -1) (guard-is p 32 250 -1)"
+      "    (guard-is p 33 246 0) (guard-is p 33 247 -1)"
+      "    (guard-is p 1 252 0) (guard-is p 1 253 -1) (guard-is p 1 255 -1)"
+      "    (pr! p 0 1065353216 1065353216 3 0)"
+      "    (chk! \"lm_merge 16 of 16 workers\" (fx= (qdl-merge p 1024 16 64) 3))"
+      "    (chk! \"lm_merge 17 workers in 1024 B -> -1\" (fx= (qdl-merge p 1024 17 64) -1))"
+      "    (chk! \"lm_merge short slice -> -1\" (fx= (qdl-merge p 63 1 64) -1))"
+      "    (chk! \"lm_merge neg slice -> -1\" (fx= (qdl-merge p -1 1 64) -1))"
+      "    (chk! \"lm_merge nt=0 -> -1\" (fx= (qdl-merge p 1024 0 64) -1))"
+      "    (chk! \"lm_merge v=0 -> -1\" (fx= (qdl-merge p 1024 1 0) -1))"
+      "    ;; nt * 64 wraps to 0 at 1 << 58; the bound must reject it instead of trapping on a checked load."
+      "    (chk! \"lm_merge nt=1<<58 -> -1\" (fx= (qdl-merge p 1024 288230376151711744 64) -1))"
+      "    (c-free p))"
+      "  (print \"[OK] Direct C-ABI LM probe merge (ties, negatives, idle, nonfin, guard 252/253, nt=1<<58)\") t)")
+    "\n"))
+
+;; Direct C-ABI tests for the schedule, QKV split, projection table and fast-dims leaves.
+(def- driver-bf16-plan-src () -> str
+  (string-join
+    (list
+      ";; Reads n i64 values from p as a list."
+      "(def- i64s ((p int) (i i64) (n i64)) -> (list i64) !ffi"
+      "  (if (fx>= i n) nil (cons (ffi-read-i64-fx p (fx* i 8)) (i64s p (fx+ i 1) n))))"
+      "(def- out-is ((msg str) (rc i64) (p int) (n i64) (want (list i64))) -> bool (!io !ffi)"
+      "  (let ((got (i64s p 0 n)))"
+      "    (chk! (cat msg \" rc=\" (str rc) \" out=\" (format-sexp got)) (and (fx= rc 1) (equal got want)))))"
+      "(def- fill! ((p int) (i i64) (n i64) (base i64)) -> bool !ffi"
+      "  (if (fx>= i n) t (progn (ffi-write-i64 p (fx* i 8) (fx+ base i)) (fill! p (fx+ i 1) n base))))"
+      "(def- test-bf16-plan! () -> bool (!io !ffi)"
+      "  (let ((o (c-calloc 42 8)) (hdr (c-calloc 31 8)) (lo (c-calloc 38 8)))"
+      "    ;; layer_sched: (ch ch_dn tail_q mlp_ch mlp_tail lm_ch lm_tail) at both sides of each threshold."
+      "    (out-is \"sched bf16 pq>=4nt\" (qdl-sched 2 32 128 0 8 o 56) o 7 '(2 1 16 4 24 1 0))"
+      "    (out-is \"sched bf16 pq<4nt\" (qdl-sched 2 31 127 0 8 o 56) o 7 '(1 1 16 2 24 1 0))"
+      "    (out-is \"sched quant\" (qdl-sched 0 64 63 256 8 o 56) o 7 '(1 1 0 1 0 4 0))"
+      "    (out-is \"sched quant small lm\" (qdl-sched 0 64 64 255 8 o 56) o 7 '(1 1 0 2 0 1 0))"
+      "    (out-is \"sched lm bf16 64nt\" (qdl-sched 3 0 0 512 8 o 56) o 7 '(1 1 0 1 0 16 128))"
+      "    (out-is \"sched lm bf16 16nt\" (qdl-sched 3 0 0 511 8 o 56) o 7 '(1 1 0 1 0 4 128))"
+      "    (out-is \"sched lm bf16 small\" (qdl-sched 3 0 0 127 8 o 56) o 7 '(1 1 0 1 0 2 128))"
+      "    (chk! \"sched short out -> 0\" (fx= (qdl-sched 2 32 128 0 8 o 55) 0))"
+      "    ;; qkv_subranges over pq=4, pk=2 (Q=[0,4) K=[4,6) V=[6,8))."
+      "    (out-is \"qkv full\" (qdl-qkv 4 2 0 8 o 48) o 6 '(0 4 0 2 0 2))"
+      "    (out-is \"qkv Q/K straddle\" (qdl-qkv 4 2 3 5 o 48) o 6 '(3 4 0 1 0 0))"
+      "    (out-is \"qkv K/V straddle\" (qdl-qkv 4 2 5 7 o 48) o 6 '(0 0 1 2 0 1))"
+      "    (out-is \"qkv K only\" (qdl-qkv 4 2 4 6 o 48) o 6 '(0 0 0 2 0 0))"
+      "    (out-is \"qkv V tail\" (qdl-qkv 4 2 7 8 o 48) o 6 '(0 0 0 0 1 2))"
+      "    (out-is \"qkv empty\" (qdl-qkv 4 2 8 8 o 48) o 6 '(0 0 0 0 0 0))"
+      "    (fill! o 0 6 900)"
+      "    (chk! \"qkv claim past the end -> 0\" (fx= (qdl-qkv 2 2 0 100 o 48) 0))"
+      "    (chk! \"qkv claim one past the end -> 0\" (fx= (qdl-qkv 4 2 0 9 o 48) 0))"
+      "    (chk! \"qkv reversed claim -> 0\" (fx= (qdl-qkv 4 2 5 4 o 48) 0))"
+      "    (chk! \"qkv negative claim -> 0\" (fx= (qdl-qkv 4 2 -1 4 o 48) 0))"
+      "    (chk! \"qkv negative pk -> 0\" (fx= (qdl-qkv 4 -1 0 1 o 48) 0))"
+      "    (chk! \"qkv oversized pq -> 0\" (fx= (qdl-qkv 2147483648 2 0 1 o 48) 0))"
+      "    (chk! \"qkv short out -> 0\" (fx= (qdl-qkv 4 2 0 8 o 47) 0))"
+      "    (chk! \"qkv rejects leave out untouched\" (equal (i64s o 0 6) '(900 901 902 903 904 905)))"
+      "    ;; init_fast_dims: (nb_d nb_ff pq pk qkv_tot ff_pairs kv_stride); kw = 40 rounds up to 2 pairs."
+      "    (out-is \"fast_dims d=1056\" (qdl-dims 1056 2048 352 32 4 o 56) o 7 '(33 64 33 11 55 64 128))"
+      "    (out-is \"fast_dims kw=40\" (qdl-dims 64 96 40 8 16 o 56) o 7 '(2 3 2 2 6 3 128))"
+      "    (chk! \"fast_dims short out -> 0\" (fx= (qdl-dims 64 96 40 8 16 o 55) 0))"
+      "    ;; layer_proj_table: (hw hs wn sn n k) for Q K V O gate up down; lo[i] = 1000 + i, d=64 ff=128 kw=32."
+      "    (fill! lo 0 38 1000) (ffi-write-i64 hdr 96 64) (ffi-write-i64 hdr 104 128) (ffi-write-i64 hdr 136 32)"
+      "    (out-is \"proj_table\" (qdl-ptab hdr 248 lo 304 o 336) o 42"
+      "      '(1014 1015 1028 1029 64 64  1016 1017 1030 1031 32 64  1018 1019 1030 1031 32 64"
+      "        1020 1021 1032 1033 64 64  1022 1023 1034 1035 128 64  1024 1025 1034 1035 128 64"
+      "        1026 1027 1036 1037 64 128))"
+      "    (chk! \"proj_table short hdr -> 0\" (fx= (qdl-ptab hdr 247 lo 304 o 336) 0))"
+      "    (chk! \"proj_table short lo -> 0\" (fx= (qdl-ptab hdr 248 lo 303 o 336) 0))"
+      "    (chk! \"proj_table short out -> 0\" (fx= (qdl-ptab hdr 248 lo 304 o 335) 0))"
+      "    (c-free o) (c-free hdr) (c-free lo))"
+      "  (print \"[OK] Direct C-ABI BF16 decode plan leaves (schedule, QKV split bounds, fast dims, proj table)\") t)")
     "\n"))
 
 ;; C11 Clang UBSan + bit-exact reference parity harness (RT_QD_STANDALONE + FP traps + all ISA tiers).
@@ -363,7 +483,11 @@
                               (drv-src (sh/path-join tmp "w2b_drv.aln"))
                               (drv-o (sh/path-join tmp "w2b_drv.o"))
                               (drv-exe (sh/path-join tmp "w2b_drv"))
-                              (_w (write-file drv-src (cat (driver-preamble) "\n" (driver-qdecode-src) "\n" (driver-qdecode-loop-src) "\n")))
+                              (drv (string-join
+                                     (list (driver-preamble) (driver-qdecode-src) (driver-lm-merge-src)
+                                           (driver-bf16-plan-src) (driver-qdecode-loop-src) "")
+                                     "\n"))
+                              (_w (write-file drv-src drv))
                               (al (find-tool "alien"))
                               (cc (or (sh/which "cc") (sh/which "gcc") (sh/which "clang")))
                               (_cc (chk! "C compiler required for link" (stringp cc)))
