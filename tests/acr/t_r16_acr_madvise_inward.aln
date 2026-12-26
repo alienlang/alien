@@ -371,6 +371,8 @@
     (assert-ok (cat "every page move is page-size gated: mremap callers " (str (callers rs "rt_acr_sys_mremap" nil)))
       (and (only-callers-p whole rs "rt_acr_sys_mremap" (list "rt_acr_mv_detach" "rt_acr_mv_adopt"))
            (has-form detach '(== (call "rt_acr_pagesz") 4096))
+           (has-form detach '(apple (set! pg -1)))
+           (has-form detach '(== (and (or a len) (- psz 1)) 0))
            (has-form adopt '(psz i64 (call "rt_acr_pagesz")))
            (has-form adopt '(!= (and (or dst len) (- psz 1)) 0))))
     (assert-ok (cat "raw (sys madvise ...) calls pass only non-discarding advice, got " (str (sys-madvice-in whole nil)))
