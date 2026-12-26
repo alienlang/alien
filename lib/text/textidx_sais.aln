@@ -685,21 +685,21 @@
            (if (and (fx>= p 0) (fx< p n) (fx= (i32-vec-ref out p) -1))
              (put out p i) (put out 0 -2))))))
 
-  ;; 6-GP-param 4-way MLP branchless suffix-order certifier when rank[last+1] == -1 sentinel holds (0 p==last branches!).
+  ;; 6-GP-param 4-way MLP branchless suffix-order certifier when rank[last+1] == -1 sentinel holds (+1-free: rank[p+1] in [-1..n-1]!).
   (def- ordered-sent? ((text u8-vec) (sa i32-vec) (rank &i32-vec) (last i64) (i i64) (prev-br i64)) -> bool
     (cond
       ((fx<= (fx+ i 3) last)
        (let* ((p0 (i32-vec-ref sa i)) (p1 (i32-vec-ref sa (fx+ i 1)))
               (p2 (i32-vec-ref sa (fx+ i 2))) (p3 (i32-vec-ref sa (fx+ i 3)))
-              (br0 (fx+ (fxshl (u8-vec-ref text p0) 32) (fx+ (i32-vec-ref rank (fx+ p0 1)) 1)))
-              (br1 (fx+ (fxshl (u8-vec-ref text p1) 32) (fx+ (i32-vec-ref rank (fx+ p1 1)) 1)))
-              (br2 (fx+ (fxshl (u8-vec-ref text p2) 32) (fx+ (i32-vec-ref rank (fx+ p2 1)) 1)))
-              (br3 (fx+ (fxshl (u8-vec-ref text p3) 32) (fx+ (i32-vec-ref rank (fx+ p3 1)) 1))))
+              (br0 (fx+ (fxshl (u8-vec-ref text p0) 32) (i32-vec-ref rank (fx+ p0 1))))
+              (br1 (fx+ (fxshl (u8-vec-ref text p1) 32) (i32-vec-ref rank (fx+ p1 1))))
+              (br2 (fx+ (fxshl (u8-vec-ref text p2) 32) (i32-vec-ref rank (fx+ p2 1))))
+              (br3 (fx+ (fxshl (u8-vec-ref text p3) 32) (i32-vec-ref rank (fx+ p3 1)))))
          (if (and (fx< prev-br br0) (fx< br0 br1) (fx< br1 br2) (fx< br2 br3))
            (ordered-sent? text sa rank last (fx+ i 4) br3) nil)))
       ((fx> i last) t)
       (t (let* ((p (i32-vec-ref sa i))
-                (br (fx+ (fxshl (u8-vec-ref text p) 32) (fx+ (i32-vec-ref rank (fx+ p 1)) 1))))
+                (br (fx+ (fxshl (u8-vec-ref text p) 32) (i32-vec-ref rank (fx+ p 1)))))
            (if (fx< prev-br br) (ordered-sent? text sa rank last (fx+ i 1) br) nil)))))
 
   ;; 6-GP-param 2-way MLP suffix-order certifier (prev-br = (prev-b << 32) | (prev-r + 1)).
@@ -835,8 +835,9 @@
            ((rank !i32-vec) (fill-ranks-owned (i32-vec-make (if use3? (fx+ n 4) n) -1) order 0 n))
            (last (fx- n 1)) (p0 (i32-vec-ref order 0)))
       (if (and (fx>= (i32-vec-ref rank 0) 0)
-               (let ((br0 (fx+ (fxshl (u8-vec-ref x p0) 32) (if (fx= p0 last) 0 (fx+ (i32-vec-ref rank (fx+ p0 1)) 1)))))
-                 (if use3? (ordered-sent? x order rank last 1 br0) (ordered? x order rank last 1 br0))))
+               (if use3?
+                 (ordered-sent? x order rank last 1 (fx+ (fxshl (u8-vec-ref x p0) 32) (i32-vec-ref rank (fx+ p0 1))))
+                 (ordered? x order rank last 1 (fx+ (fxshl (u8-vec-ref x p0) 32) (if (fx= p0 last) 0 (fx+ (i32-vec-ref rank (fx+ p0 1)) 1))))))
         (let* (((phi !i32-vec) (build-phi (put rank p0 -1) order 1 n p0))
                (plcp (if use3?
                        (let ((t3 (fx/ n 3))) (plcp-loop (plcp-3 phi x t3 0 0 0 0) x (fx- n 8) n (fx* 3 t3) 0))

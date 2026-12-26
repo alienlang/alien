@@ -316,14 +316,27 @@
         (fill-shape-keys (cdr ks) (fx+ i 1) plain kv1 pv1
           (let ((nk (fx+ kbytes (fx+ (len key) 4)))) (if (fx> nk 65537) 65537 nk))))))
 
+  ;; Upgrades a map member's tag-1 vec shape to 5-slot (vec 1 elem e0 e1 enc) for compact 2-string arrays (<=64B each).
+  (def- (pair-shape a sh) ((raw a) (kid sh)) -> sh
+    (let ((v (sjson-node raw)) (kv (sjson-node kid)))
+      (if (and (vecp v) (fx= (len v) 2) (vecp kv) (fx= (at kv 0) 1)
+               (stringp (sjson-node (at v 0))) (stringp (sjson-node (at v 1)))
+               (fx<= (len (sjson-node (at v 0))) 64) (fx<= (len (sjson-node (at v 1))) 64))
+        (let* (((o1 !strbuf) (write-quoted (sjson-node (at v 0)) (strbuf-push-byte! (strbuf-new 64) 91)))
+               ((o2 !strbuf) (if (fx= (strbuf-len o1) 1) o1 (write-quoted (sjson-node (at v 1)) (strbuf-push-byte! o1 44))))
+               (enc (if (fx= (strbuf-len o2) 1) "" (strbuf-to-str (strbuf-push-byte! o2 93)))))
+          (if (fx>= (len enc) 5) (sjson-node (vec 1 (at kv 1) (at v 0) (at v 1) enc)) kid))
+        kid)))
+
   ;; Builds aligned child shapes (vec sh) and accumulates saturated estimated byte length for map m's keys.
   (def- (fill-kid-shapes v sh) ((m (map str v)) (kv (vec str)) (i i64) (n i64) (depth i64) (levels i64)
-                                (budget i64) (est i64) (cv (!vec sh))) -> (values (vec sh) i64 i64)
+                                (budget i64) (est i64) (pair-ok? bool) (cv (!vec sh))) -> (values (vec sh) i64 i64)
     (if (fx>= i n)
       (values cv est budget)
-      (bind (kid (eb i64) (rest i64)) (shape-of (get m (vec-ref kv i)) depth levels budget)
-        (let ((ns (fx+ est eb)))
-          (fill-kid-shapes m kv (fx+ i 1) n depth levels rest (if (fx> ns 65537) 65537 ns) (put cv i kid))))))
+      (let ((mv (get m (vec-ref kv i))))
+        (bind (kid (eb i64) (rest i64)) (shape-of mv depth levels budget)
+          (let ((ns (fx+ est eb)) (k1 (if pair-ok? (pair-shape mv kid) kid)))
+            (fill-kid-shapes m kv (fx+ i 1) n depth levels rest (if (fx> ns 65537) 65537 ns) pair-ok? (put cv i k1)))))))
 
   ;; Bounded shape summary and saturated byte-size estimate (capped at 65537 so nested DAGs never wrap 61-bit fixnums).
   (def- (shape-of a sh) ((raw a) (depth i64) (levels i64) (budget i64)) -> (values sh i64 i64)
@@ -342,7 +355,7 @@
         ((or (fx>= depth 128) (fx<= levels 0) (fx<= budget 0)) (values (sjson-node nil) 8 budget))
         ((mapp v)
          (let ((k (len v)))
-           (if (or (fx= k 0) (fx> k budget))
+           (if (or (fx= k 0) (fx> k (if (fx= budget 257) 256 budget)))
              (values (sjson-node nil) (cond ((fx= k 0) 2) ((fx> k 4096) 65537) (t (fx* k 16))) (fx- budget 1))
              (let* ((ks (map-keys v))
                     (cls (keys-class ks 0)))
@@ -353,7 +366,8 @@
                          (fill-shape-keys ks 0 plain (vec-make k "") (vec-make (if plain k 0) "") 2)
                      (bind ((cvec (vec sh)) (vbytes i64) (rest i64))
                            (fill-kid-shapes (sjson-node v) kvec 0 k (fx+ depth 1) (fx- levels 1)
-                             (fx- budget k) kbytes (vec-make k (sjson-node nil)))
+                             (fx- (if (fx= budget 257) 256 budget) k) kbytes (and plain (fx= budget 257))
+                             (vec-make k (sjson-node nil)))
                        (values (sjson-node (vec 0 cls k kvec pvec cvec)) vbytes rest)))))))))
         ((and (vecp v) (fx> (len v) 0))
          (bind (e (eb i64) (rest i64)) (shape-of (at v 0) (fx+ depth 1) (fx- levels 1) (fx- budget 1))
@@ -374,14 +388,14 @@
     (if (eq (sjson-node shape) 'off) shape (sjson-node nil)))
 
   ;; Extracts the element shape hint for an array, building one from element 0 when there are >= 2 elements.
-  (def- (vec-elem-shape a sh) ((v (JsonArr a)) (shape sh) (depth i64)) -> sh
+  (def- (vec-elem-shape a sh) ((v (JsonArr a)) (shape sh) (depth i64) (compact? bool)) -> sh
     (let ((sv (sjson-node shape)))
       (cond
         ((and (vecp sv) (fx= (at sv 0) 1)) (sjson-node (at sv 1)))
         ((eq sv 'off) shape)
         ((fx< (len v) 2) (sjson-node nil))
         (t (bind (e (_eb i64) (_rest i64))
-                 (shape-of (at v 0) (fx+ depth 1) 8 (if (fx< (len v) 32) (fx* 8 (len v)) 256))
+                 (shape-of (at v 0) (fx+ depth 1) 8 (if (fx< (len v) 32) (fx* 8 (len v)) (if compact? 257 256)))
              e)))))
 
   ;; ---- Compact encoder ----
@@ -466,6 +480,8 @@
                               (let ((vn (len val)))
                                 (cond
                                   ((fx= vn 0) (strbuf-push-u16! o1 23899))
+                                  ((and (fx= vn 2) (vecp cs) (fx= (len cs) 5) (eq (at val 0) (at cs 2)) (eq (at val 1) (at cs 3)))
+                                   (strbuf-push-str! o1 (at cs 4)))
                                   ((and (fx= vn 2) (f64p (at val 0)) (f64p (at val 1)))
                                    (let (((oa !strbuf) (scan/strbuf-push-json-f64! (at val 0) (strbuf-push-byte! o1 91))))
                                      (if (fx= (strbuf-len oa) 1) oa
@@ -654,7 +670,7 @@
            ((fx>= depth 128) (fail-with out 1))
            ((fx>= depth 16) (write-deep-loop (list (EWVal v depth 0)) nil out))
            ((fx= (len v) 0) (strbuf-push-u16! out 23899))
-           (t (let* ((esh (vec-elem-shape v shape depth)) (esv (sjson-node esh)) (d1 (fx+ depth 1)))
+           (t (let* ((esh (vec-elem-shape v shape depth t)) (esv (sjson-node esh)) (d1 (fx+ depth 1)))
                 (if (and (fx< d1 16) (vecp esv) (fx= (at esv 0) 0) (fx= (at esv 1) 0) (fx<= (at esv 2) 65535))
                   (write-vec-shaped (strbuf-push-byte! out 91) v 0 (len v) esh
                     (sjson-node (at esv 3)) (sjson-node (at esv 4)) (sjson-node (at esv 5))
@@ -722,7 +738,7 @@
         ((and (vecp v) (fx>= (len v) 8))
          (let ((n (len v)))
            (bind (esh (eb0 i64) (_r i64))
-             (shape-of (at v 0) 1 8 (if (fx< n 32) (fx* 8 n) 256))
+             (shape-of (at v 0) 1 8 (if (fx< n 32) (fx* 8 n) (if pretty 256 257)))
              (let* ((eb (sample-est eb0 (at v (fxshr n 1)) (at v (fx- n 1))))
                     (cap
                      (cond
@@ -829,7 +845,7 @@
            ((fx>= depth 16) (write-deep-loop (list (EWVal v depth indent)) t out))
            ((fx= (len v) 0) (strbuf-push-u16! out 23899))
            (t (write-vec-pretty v 0 (len v) (fx+ indent 2) (fx+ depth 1)
-                (vec-elem-shape v shape depth) (strbuf-push-u16! out 2651)))))
+                (vec-elem-shape v shape depth nil) (strbuf-push-u16! out 2651)))))
         ((mapp v)
          (cond
            ((fx>= depth 128) (fail-with out 1))
