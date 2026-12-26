@@ -213,49 +213,6 @@
                      (values -1 (fxshl di-r0 8) (fxshl di-r0 8))))
              ,body1)))))
 
-  ;; Fast-path 100% branchless, zero-CFG adaptive bit decoder (0 v-BCE via mask, 0 if-blocks, pure bit-mask decision + normalize!).
-  (defmacro dec-bit-f (s p range code v idx mask kp kr kc kb kv body)
-    `(let* ((db-idx (fxand ,idx ,mask))
-            (db-pr (i32-vec-ref ,v db-idx))
-            (db-sp (fx* (fxshr ,range 11) db-pr))
-            (db-df (fx- ,code db-sp))
-            (db-m (fxshr db-df 40))
-            (db-np (fxand (fx+ db-pr (fxshr (fx- (fx+ 31 (fxand 2017 db-m)) db-pr) 5)) 2047))
-            ((,kv !i32-vec) (i32-vec-set ,v db-idx db-np))
-            (,kb (fx+ db-m 1))
-            (db-c0 (fx+ db-df (fxand db-sp db-m)))
-            (db-r1 (fx- ,range db-sp))
-            (db-r0 (fxxor db-r1 (fxand (fxxor db-sp db-r1) db-m)))
-            (db-rm (fxshr (fx- db-r0 16777216) 40))
-            (db-sh (fxand db-rm 8))
-            (,kp (fx- ,p db-rm))
-            (,kr (fxshl db-r0 db-sh))
-            (,kc (fxor (fxshl db-c0 db-sh) (fxand (byte ,s ,p) db-rm))))
-       ,body))
-
-  ;; Fast-path control-bit decoder with 100% branchless bit-mask speculative normalize (0 v-BCE, 0 cmov-spills!).
-  (defmacro dec-bit-if-f (s p range code v idx kp kr kc kv body0 body1)
-    `(let* ((di-idx (fxand ,idx 2047))
-            (di-pr (i32-vec-ref ,v di-idx))
-            (di-sp (fx* (fxshr ,range 11) di-pr)))
-       (if (fx< ,code di-sp)
-         (let* (((,kv !i32-vec) (i32-vec-set ,v di-idx (fxand (fx+ di-pr (fxshr (fx- 2048 di-pr) 5)) 2047)))
-                (di-rm (fxshr (fx- di-sp 16777216) 40))
-                (di-sh (fxand di-rm 8))
-                (,kp (fx- ,p di-rm))
-                (,kr (fxshl di-sp di-sh))
-                (,kc (fxor (fxshl ,code di-sh) (fxand (byte ,s ,p) di-rm))))
-           ,body0)
-         (let* ((di-r0 (fx- ,range di-sp))
-                (di-c0 (fx- ,code di-sp))
-                ((,kv !i32-vec) (i32-vec-set ,v di-idx (fxand (fx- di-pr (fxshr di-pr 5)) 2047)))
-                (di-rm (fxshr (fx- di-r0 16777216) 40))
-                (di-sh (fxand di-rm 8))
-                (,kp (fx- ,p di-rm))
-                (,kr (fxshl di-r0 di-sh))
-                (,kc (fxor (fxshl di-c0 di-sh) (fxand (byte ,s ,p) di-rm))))
-           ,body1))))
-
   ;; Zero-load, zero-bounds-check, zero-CFG adaptive bit decoder consuming normalize byte from preloaded LE word w (0 if-blocks!).
   (defmacro dec-bit-w (w p range code v idx mask kp kr kc kb kw kv body)
     `(let* ((db-w ,w) (db-idx (fxand ,idx ,mask))
@@ -277,16 +234,40 @@
             (,kw (fxshr db-w db-sh)))
        ,body))
 
-  ;; Fast-path 3-bit forward adaptive tree with single preloaded u32 word (1 load + 1 BCE instead of 3!).
-  (defmacro dec-tree3-f (s p range code v tb kp kr kc kres kv body)
-    `(let ((dt3-w0 (bytes-u32-at ,s ,p)))
-       (dec-bit-w dt3-w0 ,p ,range ,code ,v (fx+ ,tb 1) 2047 dt3-p1 dt3-r1 dt3-c1 dt3-b0 dt3-w1 dt3-v1
-         (let ((dt3-q1 (fxor 2 dt3-b0)))
-           (dec-bit-w dt3-w1 dt3-p1 dt3-r1 dt3-c1 dt3-v1 (fx+ ,tb dt3-q1) 2047 dt3-p2 dt3-r2 dt3-c2 dt3-b1 dt3-w2 dt3-v2
-             (let ((dt3-q2 (fxor (fxshl dt3-q1 1) dt3-b1)))
-               (dec-bit-w dt3-w2 dt3-p2 dt3-r2 dt3-c2 dt3-v2 (fx+ ,tb dt3-q2) 2047 ,kp ,kr ,kc dt3-b2 dt3-w3 ,kv
-                 (let ((,kres (fx- (fxor (fxshl dt3-q2 1) dt3-b2) 8)))
-                   ,body))))))))
+  ;; Zero-load, zero-BCE control-bit decoder consuming normalize byte from preloaded LE word w (0 s loads!).
+  (defmacro dec-bit-if-w (w p range code v idx kp kr kc kw kv body0 body1)
+    `(let* ((di-w ,w) (di-idx (fxand ,idx 2047))
+            (di-pr (i32-vec-ref ,v di-idx))
+            (di-sp (fx* (fxshr ,range 11) di-pr)))
+       (if (fx< ,code di-sp)
+         (let* (((,kv !i32-vec) (i32-vec-set ,v di-idx (fxand (fx+ di-pr (fxshr (fx- 2048 di-pr) 5)) 2047)))
+                (di-rm (fxshr (fx- di-sp 16777216) 40))
+                (di-sh (fxand di-rm 8))
+                (,kp (fx- ,p di-rm))
+                (,kr (fxshl di-sp di-sh))
+                (,kc (fxor (fxshl ,code di-sh) (fxand di-w (fxand di-rm 255))))
+                (,kw (fxshr di-w di-sh)))
+           ,body0)
+         (let* ((di-r0 (fx- ,range di-sp))
+                (di-c0 (fx- ,code di-sp))
+                ((,kv !i32-vec) (i32-vec-set ,v di-idx (fxand (fx- di-pr (fxshr di-pr 5)) 2047)))
+                (di-rm (fxshr (fx- di-r0 16777216) 40))
+                (di-sh (fxand di-rm 8))
+                (,kp (fx- ,p di-rm))
+                (,kr (fxshl di-r0 di-sh))
+                (,kc (fxor (fxshl di-c0 di-sh) (fxand di-w (fxand di-rm 255))))
+                (,kw (fxshr di-w di-sh)))
+           ,body1))))
+
+  ;; Fast-path 3-bit forward adaptive tree over preloaded LE word w (0 s loads, 0 BCEs!).
+  (defmacro dec-tree3-w (w p range code v tb kp kr kc kres kv body)
+    `(dec-bit-w ,w ,p ,range ,code ,v (fx+ ,tb 1) 2047 dt3-p1 dt3-r1 dt3-c1 dt3-b0 dt3-w1 dt3-v1
+       (let ((dt3-q1 (fxor 2 dt3-b0)))
+         (dec-bit-w dt3-w1 dt3-p1 dt3-r1 dt3-c1 dt3-v1 (fx+ ,tb dt3-q1) 2047 dt3-p2 dt3-r2 dt3-c2 dt3-b1 dt3-w2 dt3-v2
+           (let ((dt3-q2 (fxor (fxshl dt3-q1 1) dt3-b1)))
+             (dec-bit-w dt3-w2 dt3-p2 dt3-r2 dt3-c2 dt3-v2 (fx+ ,tb dt3-q2) 2047 ,kp ,kr ,kc dt3-b2 dt3-w3 ,kv
+               (let ((,kres (fx- (fxor (fxshl dt3-q2 1) dt3-b2) 8)))
+                 ,body)))))))
 
   ;; Branchless 7-bit matched-literal step (offs=768 while matching, 0 once mismatched; zero mb==got branch misses!).
   (defmacro dec-mlit-step (w p range code v lbase q mb-bit offs kp kr kc kq ko kw kv body)
@@ -296,19 +277,18 @@
              (,ko (fxand ,offs (fx- (fxxor ,mb-bit dm-b#) 1))))
          ,body)))
 
-  ;; Straight-line branchless 7-bit matched-literal decoder over ONE preloaded u56 word (0 recursion, 0 v[0..3] roundtrip!).
-  (defmacro dec-lit-match7-w (w p range code v lbase mb kp kr kc kq ko kv body)
+  ;; Straight-line branchless 6-bit matched-literal prefix over preloaded word w (6 bytes max -> fits in u56 after is-match!).
+  (defmacro dec-lit-match6-w (w p range code v lbase mb kp kr kc kq ko kv body)
     `(dec-mlit-step ,w ,p ,range ,code ,v ,lbase 1 (fxand (fxshr ,mb 7) 1) 768 dm-p1 dm-r1 dm-c1 dm-q1 dm-o1 dm-w1 dm-v1
        (dec-mlit-step dm-w1 dm-p1 dm-r1 dm-c1 dm-v1 ,lbase dm-q1 (fxand (fxshr ,mb 6) 1) dm-o1 dm-p2 dm-r2 dm-c2 dm-q2 dm-o2 dm-w2 dm-v2
          (dec-mlit-step dm-w2 dm-p2 dm-r2 dm-c2 dm-v2 ,lbase dm-q2 (fxand (fxshr ,mb 5) 1) dm-o2 dm-p3 dm-r3 dm-c3 dm-q3 dm-o3 dm-w3 dm-v3
            (dec-mlit-step dm-w3 dm-p3 dm-r3 dm-c3 dm-v3 ,lbase dm-q3 (fxand (fxshr ,mb 4) 1) dm-o3 dm-p4 dm-r4 dm-c4 dm-q4 dm-o4 dm-w4 dm-v4
              (dec-mlit-step dm-w4 dm-p4 dm-r4 dm-c4 dm-v4 ,lbase dm-q4 (fxand (fxshr ,mb 3) 1) dm-o4 dm-p5 dm-r5 dm-c5 dm-q5 dm-o5 dm-w5 dm-v5
-               (dec-mlit-step dm-w5 dm-p5 dm-r5 dm-c5 dm-v5 ,lbase dm-q5 (fxand (fxshr ,mb 2) 1) dm-o5 dm-p6 dm-r6 dm-c6 dm-q6 dm-o6 dm-w6 dm-v6
-                 (dec-mlit-step dm-w6 dm-p6 dm-r6 dm-c6 dm-v6 ,lbase dm-q6 (fxand (fxshr ,mb 1) 1) dm-o6 ,kp ,kr ,kc ,kq ,ko dm-w7 ,kv
-                   ,body))))))))
+               (dec-mlit-step dm-w5 dm-p5 dm-r5 dm-c5 dm-v5 ,lbase dm-q5 (fxand (fxshr ,mb 2) 1) dm-o5 ,kp ,kr ,kc ,kq ,ko dm-w6 ,kv
+                 ,body)))))))
 
-  ;; Fast-path 7-bit + final-bit plain literal decoder using ONE single bytes-u56-at load for bits 0..6 (0 loop, 0 range traps!).
-  (defmacro dec-lit7-w (w p range code v lbase kp kr kc kq kv body)
+  ;; Fast-path 6-bit plain literal prefix over preloaded word w (6 bytes max -> fits in u56 after is-match!).
+  (defmacro dec-lit6-w (w p range code v lbase kp kr kc kq kv body)
     `(dec-bit-w ,w ,p ,range ,code ,v (fx+ ,lbase 1) 8191 dl-p1 dl-r1 dl-c1 dl-b0 dl-w1 dl-v1
        (let ((dl-q1 (fxor 2 dl-b0)))
          (dec-bit-w dl-w1 dl-p1 dl-r1 dl-c1 dl-v1 (fx+ ,lbase dl-q1) 8191 dl-p2 dl-r2 dl-c2 dl-b1 dl-w2 dl-v2
@@ -319,24 +299,25 @@
                    (let ((dl-q4 (fxor (fxshl dl-q3 1) dl-b3)))
                      (dec-bit-w dl-w4 dl-p4 dl-r4 dl-c4 dl-v4 (fx+ ,lbase dl-q4) 8191 dl-p5 dl-r5 dl-c5 dl-b4 dl-w5 dl-v5
                        (let ((dl-q5 (fxor (fxshl dl-q4 1) dl-b4)))
-                         (dec-bit-w dl-w5 dl-p5 dl-r5 dl-c5 dl-v5 (fx+ ,lbase dl-q5) 8191 dl-p6 dl-r6 dl-c6 dl-b5 dl-w6 dl-v6
-                           (let ((dl-q6 (fxor (fxshl dl-q5 1) dl-b5)))
-                             (dec-bit-w dl-w6 dl-p6 dl-r6 dl-c6 dl-v6 (fx+ ,lbase dl-q6) 8191 ,kp ,kr ,kc dl-b6 dl-w7 ,kv
-                               (let ((,kq (fxor (fxshl dl-q6 1) dl-b6)))
-                                 ,body)))))))))))))))
+                         (dec-bit-w dl-w5 dl-p5 dl-r5 dl-c5 dl-v5 (fx+ ,lbase dl-q5) 8191 ,kp ,kr ,kc dl-b5 dl-w6 ,kv
+                           (let ((,kq (fxor (fxshl dl-q5 1) dl-b5)))
+                             ,body)))))))))))))
+
+  ;; Fast-path 4-bit forward adaptive tree step over preloaded LE word w (0 s loads, 0 BCEs!).
+  (defmacro dec-tree4-from-w (w p range code v tb q0 mask kp kr kc kq kv body)
+    `(dec-bit-w ,w ,p ,range ,code ,v (fx+ ,tb ,q0) ,mask dt4-p1 dt4-r1 dt4-c1 dt4-b0 dt4-w1 dt4-v1
+       (let ((dt4-q1 (fxor (fxshl ,q0 1) dt4-b0)))
+         (dec-bit-w dt4-w1 dt4-p1 dt4-r1 dt4-c1 dt4-v1 (fx+ ,tb dt4-q1) ,mask dt4-p2 dt4-r2 dt4-c2 dt4-b1 dt4-w2 dt4-v2
+           (let ((dt4-q2 (fxor (fxshl dt4-q1 1) dt4-b1)))
+             (dec-bit-w dt4-w2 dt4-p2 dt4-r2 dt4-c2 dt4-v2 (fx+ ,tb dt4-q2) ,mask dt4-p3 dt4-r3 dt4-c3 dt4-b2 dt4-w3 dt4-v3
+               (let ((dt4-q3 (fxor (fxshl dt4-q2 1) dt4-b2)))
+                 (dec-bit-w dt4-w3 dt4-p3 dt4-r3 dt4-c3 dt4-v3 (fx+ ,tb dt4-q3) ,mask ,kp ,kr ,kc dt4-b3 dt4-w4 ,kv
+                   (let ((,kq (fxor (fxshl dt4-q3 1) dt4-b3)))
+                     ,body)))))))))
 
   ;; Fast-path 4-bit forward adaptive tree step with single preloaded u32 word (1 load + 1 BCE instead of 4!).
   (defmacro dec-tree4-from-f (s p range code v tb q0 mask kp kr kc kq kv body)
-    `(let ((dt4-w0 (bytes-u32-at ,s ,p)))
-       (dec-bit-w dt4-w0 ,p ,range ,code ,v (fx+ ,tb ,q0) ,mask dt4-p1 dt4-r1 dt4-c1 dt4-b0 dt4-w1 dt4-v1
-         (let ((dt4-q1 (fxor (fxshl ,q0 1) dt4-b0)))
-           (dec-bit-w dt4-w1 dt4-p1 dt4-r1 dt4-c1 dt4-v1 (fx+ ,tb dt4-q1) ,mask dt4-p2 dt4-r2 dt4-c2 dt4-b1 dt4-w2 dt4-v2
-             (let ((dt4-q2 (fxor (fxshl dt4-q1 1) dt4-b1)))
-               (dec-bit-w dt4-w2 dt4-p2 dt4-r2 dt4-c2 dt4-v2 (fx+ ,tb dt4-q2) ,mask dt4-p3 dt4-r3 dt4-c3 dt4-b2 dt4-w3 dt4-v3
-                 (let ((dt4-q3 (fxor (fxshl dt4-q2 1) dt4-b2)))
-                   (dec-bit-w dt4-w3 dt4-p3 dt4-r3 dt4-c3 dt4-v3 (fx+ ,tb dt4-q3) ,mask ,kp ,kr ,kc dt4-b3 dt4-w4 ,kv
-                     (let ((,kq (fxor (fxshl dt4-q3 1) dt4-b3)))
-                       ,body))))))))))
+    `(dec-tree4-from-w (bytes-u32-at ,s ,p) ,p ,range ,code ,v ,tb ,q0 ,mask ,kp ,kr ,kc ,kq ,kv ,body))
 
   ;; Fast-path 6-bit forward adaptive tree with single preloaded u56 word (1 load + 1 BCE instead of 6!).
   (defmacro dec-tree6-f (s p range code v tb kp kr kc kres kv body)
@@ -563,21 +544,21 @@
              (copy-match-nowrap (fx+ rpos first) (fx- k first) d rlen (u8-vec-copy ring rpos ring f1 first)))
             (t (copy-match-wrap rpos f1 k rlen ring)))))))
 
-  ;; @opt-hot Fast-path 6-param length decoder (0 TLS spills, 100% nogc __pwf, 0 v-BCE): lp packs lbase(4..) | ps(0..3).
+  ;; @opt-hot Fast-path 6-param length decoder (1 preloaded u56 word -> 1 load & 1 BCE instead of 3!): lp packs lbase(4..) | ps(0..3).
   (def- decode-len-f ((s str) (p i64) (range i64) (code i64) (lp i64) (v !i32-vec)) -> !i32-vec
     (if (fx< (i32-vec-len v) 2048)
       (save-rc v -1 range code 2)
-      (let ((lbase (fxshr lp 4)) (ps (fxand lp 15)))
-        (dec-bit-if-f s p range code v lbase p1 r1 c1 v1
+      (let ((lbase (fxshr lp 4)) (ps (fxand lp 15)) (w0 (bytes-u56-at s p)))
+        (dec-bit-if-w w0 p range code v lbase p1 r1 c1 w1 v1
           (let ((tb (fx+ (fx+ lbase 2) (fxshl ps 3))))
-            (dec-tree3-f s p1 r1 c1 v1 tb p4 r4 c4 res v4
+            (dec-tree3-w w1 p1 r1 c1 v1 tb p4 r4 c4 res v4
               (save-rc-f v4 p4 r4 c4 (fx+ 2 res))))
-          (dec-bit-if-f s p1 r1 c1 v1 (fx+ lbase 1) p2 r2 c2 v2
+          (dec-bit-if-w w1 p1 r1 c1 v1 (fx+ lbase 1) p2 r2 c2 w2 v2
             (let ((tb (fx+ (fx+ lbase 130) (fxshl ps 3))))
-              (dec-tree3-f s p2 r2 c2 v2 tb p5 r5 c5 res v5
+              (dec-tree3-w w2 p2 r2 c2 v2 tb p5 r5 c5 res v5
                 (save-rc-f v5 p5 r5 c5 (fx+ 10 res))))
             (let ((tb (fx+ lbase 258)))
-              (dec-tree4-from-f s p2 r2 c2 v2 tb 1 2047 p6 r6 c6 q4 v6
+              (dec-tree4-from-w w2 p2 r2 c2 v2 tb 1 2047 p6 r6 c6 q4 v6
                 (dec-tree4-from-f s p6 r6 c6 v6 tb q4 2047 p7 r7 c7 q8 v7
                   (save-rc-f v7 p7 r7 c7 (fx+ 18 (fx- q8 256)))))))))))
 
@@ -623,29 +604,29 @@
       (let* ((slot (fxand kss 63)) (nb (fx- (fxshr slot 1) 5)))
         (dec-dist-far-go! s (bytes-u32-at s p) p range code nb 0 kss v))))
 
-  ;; @opt-hot Fast-path 6-param rep1/2/3 decoder (called from dec-fast-302! after inline rep0/short-rep, tail-calls decode-len-f!).
+  ;; @opt-hot Fast-path 6-param rep1/2/3 decoder (1 u16 load instead of 2 byte loads/BCEs; tail-calls decode-len-f!).
   (def- dec-rep123-f ((s str) (p i64) (range i64) (code i64) (sp i64) (v !i32-vec)) -> !i32-vec
     (if (fx< (i32-vec-len v) 2048)
       (save-rc v -1 range code 1)
-      (let ((st (fxand (fxshr sp 4) 15)) (ps (fxand sp 15)))
-        (dec-bit-if-f s p range code v (fx+ 232 st) p2 r2 c2 v2
+      (let ((st (fxand (fxshr sp 4) 15)) (ps (fxand sp 15)) (w0 (bytes-u16-at s p)))
+        (dec-bit-if-w w0 p range code v (fx+ 232 st) p2 r2 c2 w2 v2
           (let* ((d (i32-vec-ref v2 6)) (r5 (i32-vec-ref v2 5))
                  ((v3 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set v2 6 r5) 5 d) 4 (rep-st st)) 10 d)))
             (decode-len-f s p2 r2 c2 (fxor 21568 ps) v3))
-          (dec-bit-f s p2 r2 c2 v2 (fx+ 244 st) 2047 p3 r3 c3 is-g2 v3
+          (dec-bit-w w2 p2 r2 c2 v2 (fx+ 244 st) 2047 p3 r3 c3 is-g2 w3 v3
             (let* ((d (i32-vec-ref v3 (if (fx= is-g2 0) 7 8)))
                    (r7 (i32-vec-ref v3 7)) (r6 (i32-vec-ref v3 6)) (r5 (i32-vec-ref v3 5))
                    ((v4 !i32-vec) (if (fx= is-g2 0) v3 (i32-vec-set v3 8 r7)))
                    ((v5 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set v4 7 r6) 6 r5) 5 d) 4 (rep-st st)) 10 d)))
               (decode-len-f s p3 r3 c3 (fxor 21568 ps) v5)))))))
 
-  ;; @opt-hot Fast-path 6-param repeat match decoder (0 TLS spills, 100% nogc __pwf, 0 v-BCE, tail-calls decode-len-f!).
+  ;; @opt-hot Fast-path 6-param repeat match decoder (1 u16 preload -> 0 extra BCEs, tail-calls decode-len-f!).
   (def- dec-rep-f ((s str) (p i64) (range i64) (code i64) (sp i64) (v !i32-vec)) -> !i32-vec
     (if (fx< (i32-vec-len v) 2048)
       (save-rc v -1 range code 1)
-      (let ((st (fxand (fxshr sp 4) 15)) (ps (fxand sp 15)))
-        (dec-bit-if-f s p range code v (fx+ 220 st) p1 r1 c1 v1
-          (dec-bit-if-f s p1 r1 c1 v1 (fx+ 256 (fxand sp 255)) p2 r2 c2 v2
+      (let ((st (fxand (fxshr sp 4) 15)) (ps (fxand sp 15)) (w0 (bytes-u16-at s p)))
+        (dec-bit-if-w w0 p range code v (fx+ 220 st) p1 r1 c1 w1 v1
+          (dec-bit-if-w w1 p1 r1 c1 v1 (fx+ 256 (fxand sp 255)) p2 r2 c2 w2 v2
             (let* ((d0 (i32-vec-ref v2 5)) ((v3 !i32-vec) (save-rc-f v2 p2 r2 c2 1)))
               (i32-vec-set (i32-vec-set v3 4 (short-st st)) 10 d0))
             (let ((d0 (i32-vec-ref v2 5)))
@@ -660,7 +641,7 @@
             ((rnd-v1 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set rnd-v0 8 rnd-r7) 7 rnd-r6) 6 rnd-r5)))
        (i32-vec-set (i32-vec-set (i32-vec-set rnd-v1 5 rnd-ds) 4 ,nstate) 10 rnd-ds)))
 
-  ;; Fast-path 6-param unified distance decoder handling ALL slots 0..63 inline (0 TLS spills, 100% nogc __pwf, 0 v-BCE!).
+  ;; Fast-path 6-param unified distance decoder handling ALL slots 0..63 (100% nogc __pwf, 0 v-BCE!).
   ;; @opt-hot ks packs (k << 4) | nstate.
   (def- dec-dist-f ((s str) (p i64) (range i64) (code i64) (ks i64) (v !i32-vec)) -> !i32-vec
     (if (fx< (i32-vec-len v) 2048)
@@ -679,37 +660,39 @@
             (t
              (dec-dist-far-f s p1 r1 c1 (fxor (fxshl ks 6) slot) v1)))))))
 
-  ;; @opt-hot Fast-path 6-param mid/high match-length (k >= 10) + distance decoder (shared by dec-match-f and dec-fast-302!).
+  ;; @opt-hot Fast-path 6-param mid/high match-length (k >= 10) + distance decoder (1 u56 preload -> 0 extra BCEs!).
   (def- dec-match-hi-f ((s str) (p i64) (range i64) (code i64) (sp i64) (v !i32-vec)) -> !i32-vec
     (if (fx< (i32-vec-len v) 2048)
       (save-rc v -1 range code 10)
-      (let ((nst (mat-st (fxand (fxshr sp 4) 15))) (ps (fxand sp 15)))
-        (dec-bit-if-f s p range code v 835 p2 r2 c2 v2
-          (dec-tree3-f s p2 r2 c2 v2 (fx+ 964 (fxshl ps 3)) p5 r5 c5 res v5
+      (let ((nst (mat-st (fxand (fxshr sp 4) 15))) (ps (fxand sp 15)) (w0 (bytes-u56-at s p)))
+        (dec-bit-if-w w0 p range code v 835 p2 r2 c2 w2 v2
+          (dec-tree3-w w2 p2 r2 c2 v2 (fx+ 964 (fxshl ps 3)) p5 r5 c5 res v5
             (dec-dist-f s p5 r5 c5 (fxor (fxshl (fx+ 10 res) 4) nst) v5))
-          (dec-tree4-from-f s p2 r2 c2 v2 1092 1 2047 p6 r6 c6 q4 v6
+          (dec-tree4-from-w w2 p2 r2 c2 v2 1092 1 2047 p6 r6 c6 q4 v6
             (dec-tree4-from-f s p6 r6 c6 v6 1092 q4 2047 p7 r7 c7 q8 v7
               (dec-dist-f s p7 r7 c7 (fxor (fxshl (fx+ 18 (fx- q8 256)) 4) nst) v7)))))))
 
-  ;; @opt-hot Fast-path 6-param nogc __pwf unified match decoder (0 TLS spills!, 0 v-BCE): sp packs (state << 4) | ps.
+  ;; @opt-hot Fast-path 6-param nogc __pwf unified match decoder (1 u56 preload -> 0 extra BCEs!): sp packs (state << 4) | ps.
   (def- dec-match-f ((s str) (p i64) (range i64) (code i64) (sp i64) (v !i32-vec)) -> !i32-vec
     (if (fx< (i32-vec-len v) 2048)
       (save-rc v -1 range code 2)
-      (let ((st (fxand (fxshr sp 4) 15)) (ps (fxand sp 15)))
-        (dec-bit-if-f s p range code v (fx+ 208 st) p0 r0 c0 v0
-          (dec-bit-if-f s p0 r0 c0 v0 834 p1 r1 c1 v1
-            (dec-tree3-f s p1 r1 c1 v1 (fx+ 836 (fxshl ps 3)) p4 r4 c4 res v4
+      (let ((st (fxand (fxshr sp 4) 15)) (ps (fxand sp 15)) (w0 (bytes-u56-at s p)))
+        (dec-bit-if-w w0 p range code v (fx+ 208 st) p0 r0 c0 w1 v0
+          (dec-bit-if-w w1 p0 r0 c0 v0 834 p1 r1 c1 w2 v1
+            (dec-tree3-w w2 p1 r1 c1 v1 (fx+ 836 (fxshl ps 3)) p4 r4 c4 res v4
               (dec-dist-f s p4 r4 c4 (fxor (fxshl (fx+ 2 res) 4) (mat-st st)) v4))
             (dec-match-hi-f s p1 r1 c1 sp v1))
           (dec-rep-f s p0 r0 c0 sp v0)))))
 
-  ;; @opt-hot Fast-path 6-param straight-line plain literal decoder (1 u56 load for bits 0..6 + 1 byte for bit 7, 0 range traps, nogc __pwf!).
+  ;; @opt-hot Fast-path 6-param straight-line plain literal decoder (1 u56 + 1 u16 preload, 0 range traps, nogc __pwf!).
   (def- lit-plain-4x2-f ((s str) (p i64) (range i64) (code i64) (lbase i64) (v !i32-vec)) -> !i32-vec
     (if (fx< (i32-vec-len v) 8192)
       (save-rc v -1 range code 0)
-      (dec-lit7-w (bytes-u56-at s p) p range code v lbase p7 r7 c7 q7 v7
-        (dec-bit-f s p7 r7 c7 v7 (fx+ lbase q7) 8191 p8 r8 c8 b7 v8
-          (save-rc-f v8 p8 r8 c8 (fxand (fxor (fxshl q7 1) b7) 255))))))
+      (dec-lit6-w (bytes-u56-at s p) p range code v lbase p6 r6 c6 q6 v6
+        (dec-bit-w (bytes-u16-at s p6) p6 r6 c6 v6 (fx+ lbase q6) 8191 p7 r7 c7 b6 wt1 v7
+          (let ((q7 (fxor (fxshl q6 1) b6)))
+            (dec-bit-w wt1 p7 r7 c7 v7 (fx+ lbase q7) 8191 p8 r8 c8 b7 wt2 v8
+              (save-rc-f v8 p8 r8 c8 (fxand (fxor (fxshl q7 1) b7) 255))))))))
 
   ;; Stores burst-flush start sr (v[12]) and packed (win<<1)|flat (v[15]) at the single fast-path entry arm.
   (def- set-fast-meta ((v !i32-vec) (sr i64) (win i64) (flat bool)) -> !i32-vec
@@ -781,34 +764,37 @@
       (if (or (fx< (i32-vec-len v) 8192) (fx< rpos 0) (fx>= rpos rlim) (fx>= rpos rl) (fx< p 0) (fx> p end40) (fx> p el))
         (let (((v1 !i32-vec) (i32-vec-set (i32-vec-set (save-rc v p range code rpos) 4 state) 11 0)))
           (save-v-to-ring! v1 0 (fx- (u8-vec-len ring) 32768) ring))
-        (let* ((ps (fxand rpos 3)) (sp (fx+ (fxshl state 4) ps)))
-          (dec-bit-if-f s p range code v (fx+ 16 sp) p1 r1 c1 v1
+        (let* ((ps (fxand rpos 3)) (sp (fx+ (fxshl state 4) ps)) (w0 (bytes-u56-at s p)))
+          (dec-bit-if-w w0 p range code v (fx+ 16 sp) p1 r1 c1 w1 v1
             (let ((nstate (lit-st state)))
               (if (fx< state 7)
-                (dec-lit7-w (bytes-u56-at s p1) p1 r1 c1 v1 lbase p7 r7 c7 q7 v7
-                  (let ((nlb (fx+ 1862 (fx* 768 (fxand (fxshr q7 4) 7)))))
-                    (dec-bit-f s p7 r7 c7 v7 (fx+ lbase q7) 8191 p8 r8 c8 b7 v8
-                      (dec-fast-302! s end40 rlim p8 r8 c8 (fx+ rpos 1) (fxor nstate (fxshl nlb 4)) v8
-                                     (u8-vec-set ring rpos (fxand (fxor (fxshl q7 1) b7) 255))))))
+                (dec-lit6-w w1 p1 r1 c1 v1 lbase p6 r6 c6 q6 v6
+                  (let ((nlb (fx+ 1862 (fx* 768 (fxand (fxshr q6 3) 7)))) (wt (bytes-u16-at s p6)))
+                    (dec-bit-w wt p6 r6 c6 v6 (fx+ lbase q6) 8191 p7 r7 c7 b6 wt1 v7
+                      (let ((q7 (fxor (fxshl q6 1) b6)))
+                        (dec-bit-w wt1 p7 r7 c7 v7 (fx+ lbase q7) 8191 p8 r8 c8 b7 wt2 v8
+                          (dec-fast-302! s end40 rlim p8 r8 c8 (fx+ rpos 1) (fxor nstate (fxshl nlb 4)) v8
+                                         (u8-vec-set ring rpos (fxand (fxor (fxshl q7 1) b7) 255))))))))
                 (let* ((win (fxshr (i32-vec-ref v1 15) 1))
                        (rep (fx+ 1 (as-u32 (i32-vec-ref v1 5)))) (span (if (fx< rpos win) rpos win)))
                   (if (fx> rep span)
                     (u8-vec-set-u32 ring (fx- (u8-vec-len ring) 32724) 3)
                     (let ((mb (u8-vec-ref ring (fx- rpos rep))))
-                      (dec-lit-match7-w (bytes-u56-at s p1) p1 r1 c1 v1 lbase mb p7 r7 c7 q7 o7 v7
-                        (let ((nlb (fx+ 1862 (fx* 768 (fxand (fxshr q7 4) 7)))))
-                          (dec-bit-f s p7 r7 c7 v7 (fx+ (fx+ lbase q7) (fxand o7 (fxshl (fx+ 1 (fxand mb 1)) 8))) 8191
-                                     p8 r8 c8 b7 v8
-                            (dec-fast-302! s end40 rlim p8 r8 c8 (fx+ rpos 1) (fxor nstate (fxshl nlb 4)) v8
-                                           (u8-vec-set ring rpos (fxand (fxor (fxshl q7 1) b7) 255)))))))))))
+                      (dec-lit-match6-w w1 p1 r1 c1 v1 lbase mb p6 r6 c6 q6 o6 v6
+                        (let ((nlb (fx+ 1862 (fx* 768 (fxand (fxshr q6 3) 7)))) (wt (bytes-u16-at s p6)))
+                          (dec-mlit-step wt p6 r6 c6 v6 lbase q6 (fxand (fxshr mb 1) 1) o6 p7 r7 c7 q7 o7 wt1 v7
+                            (dec-bit-w wt1 p7 r7 c7 v7 (fx+ (fx+ lbase q7) (fxand o7 (fxshl (fx+ 1 (fxand mb 1)) 8))) 8191
+                                       p8 r8 c8 b7 wt2 v8
+                              (dec-fast-302! s end40 rlim p8 r8 c8 (fx+ rpos 1) (fxor nstate (fxshl nlb 4)) v8
+                                             (u8-vec-set ring rpos (fxand (fxor (fxshl q7 1) b7) 255))))))))))))
             (let* (((v2 !i32-vec)
-                    (dec-bit-if-f s p1 r1 c1 v1 (fx+ 208 state) pm rm cm vm
-                      (dec-bit-if-f s pm rm cm vm 834 pl rl1 cl vl
-                        (dec-tree3-f s pl rl1 cl vl (fx+ 836 (fxshl ps 3)) p4 r4 c4 res v4
+                    (dec-bit-if-w w1 p1 r1 c1 v1 (fx+ 208 state) pm rm cm wm vm
+                      (dec-bit-if-w wm pm rm cm vm 834 pl rl1 cl wl vl
+                        (dec-tree3-w wl pl rl1 cl vl (fx+ 836 (fxshl ps 3)) p4 r4 c4 res v4
                           (dec-dist-f s p4 r4 c4 (fxor (fxshl (fx+ 2 res) 4) (mat-st state)) v4))
                         (dec-match-hi-f s pl rl1 cl sp vl))
-                      (dec-bit-if-f s pm rm cm vm (fx+ 220 state) pr0 rr0 cr0 vr0
-                        (dec-bit-if-f s pr0 rr0 cr0 vr0 (fx+ 256 (fxand sp 255)) psr rsr csr vsr
+                      (dec-bit-if-w wm pm rm cm vm (fx+ 220 state) pr0 rr0 cr0 wr0 vr0
+                        (dec-bit-if-w wr0 pr0 rr0 cr0 vr0 (fx+ 256 (fxand sp 255)) psr rsr csr wsr vsr
                           (let* ((d0 (i32-vec-ref vsr 5)) ((v3 !i32-vec) (save-rc-f vsr psr rsr csr 1)))
                             (i32-vec-set (i32-vec-set v3 4 (short-st state)) 10 d0))
                           (let ((d0 (i32-vec-ref vsr 5)))
@@ -863,7 +849,7 @@
         ((fx> rlim 0)
          (if (and (fx< rpos rlim) (fx<= (fx+ p 40) end))
            (let* ((ps (fxand dp (fxand (fxshr pcfg 7) 15))) (sp (fx+ (fxshl state 4) ps)))
-             (dec-bit-if-f s p range code v (fx+ 16 sp) p1 r1 c1 v1
+             (dec-bit-if-w (byte s p) p range code v (fx+ 16 sp) p1 r1 c1 w1 v1
                (let* ((nstate (lit-st state)) (win (fxshr (i32-vec-ref v1 15) 1))
                       ((v2 !i32-vec) (dec-lit-slow s end pcfg p1 r1 c1 dp rpos rlen state win v1 ring))
                       (p2 (i32-vec-ref v2 0)) (r2 (as-u32 (i32-vec-ref v2 1))) (c2 (as-u32 (i32-vec-ref v2 2))) (val (i32-vec-ref v2 3)))
