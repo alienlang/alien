@@ -1153,6 +1153,326 @@
              (ok-empty (th/ok-empty? (bm25/bm25-query idx "" 5))))
          (and ok-16 rej-17 rej-fuzzy ok-empty))))))
 
+;; Checks exact hit-list equality (id, dist, score bit-equal via f64->bits) across two HNSW/flat batch vectors.
+(def- sh-hit-eq? ((a hnsw/HnswHit) (b hnsw/HnswHit)) -> bool
+  (and (fx= (hnsw/hnswhit-id a) (hnsw/hnswhit-id b))
+       (= (f64->bits (hnsw/hnswhit-dist a)) (f64->bits (hnsw/hnswhit-dist b)))
+       (= (f64->bits (hnsw/hnswhit-score a)) (f64->bits (hnsw/hnswhit-score b)))))
+
+;; Checks exact equality of two HnswHit lists.
+(def- sh-list-eq? ((a (list hnsw/HnswHit)) (b (list hnsw/HnswHit))) -> bool
+  (cond
+    ((and (null a) (null b)) t)
+    ((or (null a) (null b)) nil)
+    (t (and (sh-hit-eq? (car a) (car b)) (sh-list-eq? (cdr a) (cdr b))))))
+
+;; Checks exact equality of two batch result vectors.
+(def- sh-batch-eq? ((a (vec (list hnsw/HnswHit))) (b (vec (list hnsw/HnswHit))) (i i64)) -> bool
+  (cond
+    ((not (fx= (vec-len a) (vec-len b))) nil)
+    ((fx>= i (vec-len a)) t)
+    (t (and (sh-list-eq? (vec-ref a i) (vec-ref b i)) (sh-batch-eq? a b (fx+ i 1))))))
+
+;; Checks HNSW and flat T=1 == T=4 == T=8 == T=32 bit-exact parity for metric met on base/queries.
+(def- check-sh-par-metric? ((base (vec f32-vec)) (qs (vec f32-vec)) (met hnsw/HnswMetric) (k i64)) -> bool
+  (res/result-unwrap-or
+    (let-result ((idx (hnsw/hnsw-build-cfg base (hnsw/hnsw-config met 8 48 32 42)))
+                 (h1 (hnsw/hnsw-search-batch idx qs k 32))
+                 (h4 (hnsw/hnsw-search-batch-par idx qs k 32 4))
+                 (h8 (hnsw/hnsw-search-batch-par idx qs k 32 8))
+                 (h32 (hnsw/hnsw-search-batch-par idx qs k 32 32))
+                 (f1 (hnsw/flat-search-batch idx qs k))
+                 (f4 (hnsw/flat-search-batch-par idx qs k 4))
+                 (f8 (hnsw/flat-search-batch-par idx qs k 8))
+                 (f32p (hnsw/flat-search-batch-par idx qs k 32)))
+      (res/Ok (and (sh-batch-eq? h1 h4 0) (sh-batch-eq? h1 h8 0) (sh-batch-eq? h1 h32 0)
+                   (sh-batch-eq? f1 f4 0) (sh-batch-eq? f1 f8 0) (sh-batch-eq? f1 f32p 0))))
+    nil))
+
+;; Verifies T=1 == T=W parity and edge cases (empty, k=0, k>n, nq=1, non-mult-8/67>64 tile, ties, zero-norm, bad tail query).
+(def- test-hnsw-par-parity-regressions? () -> bool
+  (let* ((z16 (f32-vec-make 16 0.0))
+         (bp (mk-cloud-loop z16 120 16 0.8 (lim/rng-from-seed 55501) nil))
+         (qp (mk-cloud-loop z16 67 16 0.9 (car bp) nil))
+         (base (apply vec (cdr bp)))
+         ;; Include a zero-norm query at slot 0 inside a 67-query batch (crosses 64-query L2 tile boundary!).
+         (qs67 (vec-set (apply vec (cdr qp)) 0 z16))
+         (qs1 (vec (vec-ref qs67 1)))
+         (qs0 (vec))
+         (qs-bad-dim (vec-set (apply vec (cdr qp)) 60 (f32-vec-make 4 1.0)))
+         (qs-bad-nan (vec-set (apply vec (cdr qp)) 60 (f32-vec-set (f32-vec-make 16 0.0) 0 (f64/ 0.0 0.0))))
+         (v10 (f32-vec-from-list (list 1.0 0.0)))
+         (v01 (f32-vec-from-list (list 0.0 1.0)))
+         (vs-tie (apply vec (cat-f32v-lists (th/rep-list v10 40 nil) (th/rep-list v01 40 nil))))
+         (qs-tie (apply vec (th/rep-list v01 13 nil)))
+         (met-ok (and (check-sh-par-metric? base qs67 'cosine 10)
+                      (check-sh-par-metric? base qs67 'ip 10)
+                      (check-sh-par-metric? base qs67 'l2 10)
+                      (check-sh-par-metric? vs-tie qs-tie 'cosine 12)
+                      (check-sh-par-metric? vs-tie qs-tie 'ip 12)
+                      (check-sh-par-metric? vs-tie qs-tie 'l2 12)))
+         (edge-ok (res/result-unwrap-or
+                    (let-result ((idx (hnsw/hnsw-build-cfg base (hnsw/hnsw-config 'cosine 8 32 32 42)))
+                                 (idx5 (hnsw/hnsw-build-cfg (vec (vec-ref base 0) (vec-ref base 1) (vec-ref base 2)
+                                                                 (vec-ref base 3) (vec-ref base 4))
+                                         (hnsw/hnsw-config 'l2 4 16 16 42)))
+                                 (hq0 (hnsw/hnsw-search-batch-par idx qs0 5 16 8))
+                                 (fq0 (hnsw/flat-search-batch-par idx qs0 5 8))
+                                 (hk0-1 (hnsw/hnsw-search-batch idx qs67 0 16))
+                                 (hk0-8 (hnsw/hnsw-search-batch-par idx qs67 0 16 8))
+                                 (fk0-1 (hnsw/flat-search-batch idx qs67 0))
+                                 (fk0-8 (hnsw/flat-search-batch-par idx qs67 0 8))
+                                 (hq1-1 (hnsw/hnsw-search-batch idx qs1 5 16))
+                                 (hq1-8 (hnsw/hnsw-search-batch-par idx qs1 5 16 8))
+                                 (fq1-1 (hnsw/flat-search-batch idx qs1 5))
+                                 (fq1-8 (hnsw/flat-search-batch-par idx qs1 5 8))
+                                 (hgt-1 (hnsw/hnsw-search-batch idx5 qs67 12 16))
+                                 (hgt-8 (hnsw/hnsw-search-batch-par idx5 qs67 12 16 8))
+                                 (fgt-1 (hnsw/flat-search-batch idx5 qs67 12))
+                                 (fgt-8 (hnsw/flat-search-batch-par idx5 qs67 12 8)))
+                      (res/Ok (and (fx= (vec-len hq0) 0) (fx= (vec-len fq0) 0)
+                                   (sh-batch-eq? hk0-1 hk0-8 0) (sh-batch-eq? fk0-1 fk0-8 0)
+                                   (sh-batch-eq? hq1-1 hq1-8 0) (sh-batch-eq? fq1-1 fq1-8 0)
+                                   (sh-batch-eq? hgt-1 hgt-8 0) (sh-batch-eq? fgt-1 fgt-8 0)
+                                   (equal (hnsw/hnsw-search-batch idx qs-bad-dim 5 16)
+                                          (hnsw/hnsw-search-batch-par idx qs-bad-dim 5 16 8))
+                                   (equal (hnsw/hnsw-search-batch idx qs-bad-nan 5 16)
+                                          (hnsw/hnsw-search-batch-par idx qs-bad-nan 5 16 8))
+                                   (equal (hnsw/flat-search-batch idx qs-bad-dim 5)
+                                          (hnsw/flat-search-batch-par idx qs-bad-dim 5 8))
+                                   (equal (hnsw/flat-search-batch idx qs-bad-nan 5)
+                                          (hnsw/flat-search-batch-par idx qs-bad-nan 5 8)))))
+                    nil)))
+    (and met-ok edge-ok)))
+
+;; Naive exact f64 distance oracle between f32-vecs q and v (mc: 0=cosine, 1=ip, 2=l2).
+(def- sh-naive-dist ((mc i64) (q f32-vec) (v f32-vec) (j i64) (d i64) (a f64) (b f64) (c f64)) -> f64
+  (if (fx>= j d)
+    (cond
+      ((fx= mc 0)
+       (if (or (not (f64> b 0.0)) (not (f64> c 0.0))) 1.0
+         (f64- 1.0 (f64* a (f64* (f64/ 1.0 (f64sqrt b)) (f64/ 1.0 (f64sqrt c)))))))
+      ((fx= mc 1) (f64- 0.0 a))
+      (t a))
+    (let ((qx (f32-vec-ref q j)) (vx (f32-vec-ref v j)))
+      (if (fx= mc 2)
+        (let ((df (f64- qx vx))) (sh-naive-dist mc q v (fx+ j 1) d (f64+ a (f64* df df)) b c))
+        (sh-naive-dist mc q v (fx+ j 1) d (f64+ a (f64* qx vx)) (f64+ b (f64* qx qx)) (f64+ c (f64* vx vx)))))))
+
+;; Inserts (id . dist) into canonical ascending (dist asc, id asc) list for naive flat oracle.
+(def- sh-naive-ins ((id i64) (d f64) (xs (list (pair i64 f64)))) -> (list (pair i64 f64))
+  (cond
+    ((null xs) (list (cons id d)))
+    ((or (f64< d (cdr (car xs))) (and (f64= d (cdr (car xs))) (fx< id (car (car xs)))))
+     (cons (cons id d) xs))
+    (t (cons (car xs) (sh-naive-ins id d (cdr xs))))))
+
+;; Computes naive exact sorted distances for query q across all vectors in base.
+(def- sh-naive-all ((mc i64) (q f32-vec) (base (vec f32-vec)) (i i64) (n i64) (d i64)
+                    (acc (list (pair i64 f64)))) -> (list (pair i64 f64))
+  (if (fx>= i n) acc
+    (sh-naive-all mc q base (fx+ i 1) n d
+      (sh-naive-ins i (sh-naive-dist mc q (vec-ref base i) 0 d 0.0 0.0 0.0) acc))))
+
+;; Verifies hit list matches naive oracle top-k in id and distance (relative tolerance 1e-10).
+(def- sh-hits-match-oracle? ((hs (list hnsw/HnswHit)) (ref (list (pair i64 f64))) (rem i64)) -> bool
+  (cond
+    ((fx<= rem 0) (null hs))
+    ((or (null hs) (null ref)) nil)
+    (t
+     (let* ((h (car hs)) (r (car ref))
+            (df (f64- (hnsw/hnswhit-dist h) (cdr r)))
+            (adf (if (f64< df 0.0) (f64- 0.0 df) df))
+            (ar (if (f64< (cdr r) 0.0) (f64- 0.0 (cdr r)) (cdr r)))
+            (tol (f64+ 1.0e-11 (f64* 1.0e-10 ar))))
+       (and (fx= (hnsw/hnswhit-id h) (car r)) (not (f64> adf tol))
+            (sh-hits-match-oracle? (cdr hs) (cdr ref) (fx- rem 1)))))))
+
+;; Verifies every HnswHit in list has exact rescored distance matching naive f64 distance (kills skipped rescore).
+(def- sh-hits-exact-dist? ((mc i64) (q f32-vec) (base (vec f32-vec)) (d i64) (hs (list hnsw/HnswHit))) -> bool
+  (if (null hs) t
+    (let* ((h (car hs))
+           (ref (sh-naive-dist mc q (vec-ref base (hnsw/hnswhit-id h)) 0 d 0.0 0.0 0.0))
+           (df (f64- (hnsw/hnswhit-dist h) ref))
+           (adf (if (f64< df 0.0) (f64- 0.0 df) df))
+           (ar (if (f64< ref 0.0) (f64- 0.0 ref) ref)))
+      (and (not (f64> adf (f64+ 1.0e-11 (f64* 1.0e-10 ar))))
+           (sh-hits-exact-dist? mc q base d (cdr hs))))))
+
+;; Verifies flat batch results match naive exact f64 oracle across the first check-n queries.
+(def- sh-batch-matches-oracle? ((mc i64) (batch (vec (list hnsw/HnswHit))) (base (vec f32-vec))
+                                (qs (vec f32-vec)) (k i64) (i i64) (check-n i64)) -> bool
+  (if (fx>= i check-n) t
+    (let* ((q (vec-ref qs i)) (n (vec-len base)) (d (f32-vec-len q))
+           (ref (sh-naive-all mc q base 0 n d nil)))
+      (and (sh-hits-match-oracle? (vec-ref batch i) ref k)
+           (sh-batch-matches-oracle? mc batch base qs k (fx+ i 1) check-n)))))
+
+;; Builds 128 rows cycling through 5 orthogonal directions e_{i mod 5} for GPT H1 greedy tie-breaking test.
+(def- mk-orth5-vecs ((i i64) (n i64) (out (!vec f32-vec))) -> (vec f32-vec)
+  (if (fx>= i n) out
+    (mk-orth5-vecs (fx+ i 1) n (vec-set out i (f32-vec-set (f32-vec-make 5 0.0) (fxmod i 5) 1.0)))))
+
+;; Scales and adds offset bias to every vector in a vector batch.
+(def- xform-vecs ((src (vec f32-vec)) (sc f64) (bias f64) (i i64) (n i64) (out (!vec f32-vec))) -> (vec f32-vec)
+  (if (fx>= i n) out
+    (let* ((v (vec-ref src i)) (d (f32-vec-len v))
+           (nv (f32-vec-add (f32-vec-scale v sc) (f32-vec-make d bias))))
+      (xform-vecs src sc bias (fx+ i 1) n (vec-set out i nv)))))
+
+;; Builds n=1024 d=16 L2 corpus killing flat-slab-certified? always-true: 984 diverse rows (first 24 unique on lane 3 for probe pass), 39 near-ties at [1,1e-4,0..], row 1023 at [1,0..].
+(def- mk-cert-killer-vecs ((i i64) (out (!vec f32-vec))) -> (vec f32-vec)
+  (cond
+    ((fx>= i 1024) out)
+    ((fx< i 24)
+     (let* ((dir (fxmod i 4)) (sgn (if (fx= (fxand dir 1) 0) 10.0 -10.0)) (lane (fxshr dir 1))
+            (v (f32-vec-set (f32-vec-set (f32-vec-make 16 0.0) lane sgn) 3 (f64+ 10.0 (f64* 10.0 (f64 i))))))
+       (mk-cert-killer-vecs (fx+ i 1) (vec-set out i v))))
+    ((fx< i 984)
+     (let* ((dir (fxmod i 4)) (sgn (if (fx= (fxand dir 1) 0) 10.0 -10.0)) (lane (fxshr dir 1))
+            (v (f32-vec-set (f32-vec-set (f32-vec-make 16 0.0) lane sgn) (fx+ 2 (fxmod i 10)) (f64 (fxmod i 5)))))
+       (mk-cert-killer-vecs (fx+ i 1) (vec-set out i v))))
+    ((fx< i 1023)
+     (let ((v (f32-vec-set (f32-vec-set (f32-vec-make 16 0.0) 0 1.0) 1 1.0e-4)))
+       (mk-cert-killer-vecs (fx+ i 1) (vec-set out i v))))
+    (t (mk-cert-killer-vecs (fx+ i 1) (vec-set out i (f32-vec-set (f32-vec-make 16 0.0) 0 1.0))))))
+
+;; Builds n=1024 d=48 L2 corpus (mu[0]=mu[32]=mu[40]=mu[41]=0, slab enabled) killing M3 (flat cert=t), M4 (retry cert=t), and M5 (L2 delta=0): 80 rows beat row 1023 in f32 slab via lane-0 1e8 cancellation while dk < sqc+kw and not tie-saturated.
+(def- mk-l2-round-killer-vecs ((i i64) (out (!vec f32-vec))) -> (vec f32-vec)
+  (cond
+    ((fx>= i 1024) out)
+    ((fx< i 80)
+     (let* ((lane (fx+ 1 (fxmod (fxshr i 1) 15)))
+            (mag (f64+ 1000.0 (f64* 20.0 (f64 (fxshr i 1)))))
+            (sgn (if (fx= (fxand i 1) 0) mag (f64- 0.0 mag)))
+            (v (f32-vec-set (f32-vec-set (f32-vec-set (f32-vec-make 48 0.0) lane sgn) 40 -5000.0) 41 -5000.0)))
+       (mk-l2-round-killer-vecs (fx+ i 1) (vec-set out i v))))
+    ((fx= i 80)
+     (let ((v (f32-vec-set (f32-vec-set (f32-vec-set (f32-vec-make 48 0.0) 0 -5000.0) 2 8000.0) 32 -5000.0)))
+       (mk-l2-round-killer-vecs (fx+ i 1) (vec-set out i v))))
+    ((fx< i 943)
+     (let* ((k (fx- i 81))
+            (lane (fx+ 1 (fxmod (fxshr k 1) 15)))
+            (mag (f64+ 8000.0 (f64* 15.0 (f64 (fxshr k 1)))))
+            (sgn (if (fx= (fxand k 1) 0) mag (f64- 0.0 mag)))
+            (v (f32-vec-set (f32-vec-make 48 0.0) lane sgn)))
+       (mk-l2-round-killer-vecs (fx+ i 1) (vec-set out i v))))
+    ((fx< i 948)
+     (mk-l2-round-killer-vecs (fx+ i 1)
+       (vec-set out i (f32-vec-set (f32-vec-set (f32-vec-set (f32-vec-make 48 0.0) 16 0.5) 40 5000.0) 41 5000.0))))
+    ((fx< i 1023)
+     (mk-l2-round-killer-vecs (fx+ i 1)
+       (vec-set out i (f32-vec-set (f32-vec-set (f32-vec-set (f32-vec-make 48 0.0) 16 0.05) 40 5000.0) 41 5000.0))))
+    (t (mk-l2-round-killer-vecs (fx+ i 1)
+         (vec-set out i (f32-vec-set (f32-vec-set (f32-vec-set (f32-vec-make 48 0.0) 0 5000.0) 16 0.75) 32 5000.0))))))
+
+;; Builds n=1024 d=48 IP corpus killing dropped IP rounding terms (delta=0): lane-0 (0,16,32) f32 cancellation swallows +1.0 on row 1023 while dk < kw.
+(def- mk-ip-round-killer-vecs ((i i64) (out (!vec f32-vec))) -> (vec f32-vec)
+  (cond
+    ((fx>= i 1024) out)
+    ((fx< i 24)
+     (mk-ip-round-killer-vecs (fx+ i 1)
+       (vec-set out i (f32-vec-set (f32-vec-make 48 0.0) 1 (f64* 100.0 (f64 (fx- 24 i)))))))
+    ((fx< i 936) (mk-ip-round-killer-vecs (fx+ i 1) (vec-set out i (f32-vec-make 48 0.0))))
+    ((fx< i 941) (mk-ip-round-killer-vecs (fx+ i 1) (vec-set out i (f32-vec-set (f32-vec-make 48 0.0) 16 0.5))))
+    ((fx< i 1023) (mk-ip-round-killer-vecs (fx+ i 1) (vec-set out i (f32-vec-set (f32-vec-make 48 0.0) 16 0.25))))
+    (t (mk-ip-round-killer-vecs (fx+ i 1)
+         (vec-set out i (f32-vec-set (f32-vec-set (f32-vec-set (f32-vec-make 48 0.0) 0 10000.0) 16 1.0) 32 10000.0))))))
+
+;; Verifies GPT H1 greedy tie-breaking, GPT M3 first-error order, naive f64 flat oracles (uniform, tie, 1e-3, offset), and Opus M3 end-to-end mutant killers.
+(def- test-hnsw-r2-oracles-and-mutants? () -> bool
+  (let* (;; 1. GPT H1 exact greedy tie-breaking regression: 128 rows cycling 5 orthogonal dirs, cosine ef=9 -> (id=85, dist=0.0).
+         (orth (mk-orth5-vecs 0 128 (vec-make 128 (f32-vec-make 5 0.0))))
+         (qorth (vec-ref orth 0))
+         (qorth4 (vec qorth qorth qorth qorth))
+         (gpt-ok (res/result-unwrap-or
+                   (let-result ((idx (hnsw/hnsw-build-cfg orth (hnsw/hnsw-config 'cosine 4 16 9 7)))
+                                (hs (hnsw/hnsw-search-batch idx (vec qorth) 1 9))
+                                (hp (hnsw/hnsw-search-batch-par idx qorth4 1 9 4)))
+                     (let ((h1 (car (vec-ref hs 0))) (h4 (car (vec-ref hp 0))))
+                       (res/Ok (and (fx= (hnsw/hnswhit-id h1) 85) (f64= (hnsw/hnswhit-dist h1) 0.0)
+                                    (sh-hit-eq? h1 h4)))))
+                   nil))
+         ;; 2. Naive f64 flat oracle across uniform, 1e-3 small-scale, +1000 offset, Opus M3 end-to-end cert/retry/L2/IP mutants, and GPT M3 first-error order.
+         (z16 (f32-vec-make 16 0.0))
+         (z48 (f32-vec-make 48 0.0))
+         (bp (mk-cloud-loop z16 120 16 0.8 (lim/rng-from-seed 66601) nil))
+         (qp (mk-cloud-loop z16 16 16 0.9 (car bp) nil))
+         (base (apply vec (cdr bp)))
+         (qs (apply vec (cdr qp)))
+         (b-sm (xform-vecs base 1.0e-3 0.0 0 120 (vec-make 120 z16)))
+         (q-sm (xform-vecs qs 1.0e-3 0.0 0 16 (vec-make 16 z16)))
+         (b-off (xform-vecs base 1.0 1000.0 0 120 (vec-make 120 z16)))
+         (q-off (xform-vecs qs 1.0 1000.0 0 16 (vec-make 16 z16)))
+         (b-ck (mk-cert-killer-vecs 0 (vec-make 1024 z16)))
+         (q-ck (vec (vec-ref b-ck 20) z16 z16 z16))
+         (b-l2r (mk-l2-round-killer-vecs 0 (vec-make 1024 z48)))
+         (q-l2r-v (f32-vec-set (f32-vec-set (f32-vec-set z48 0 40000.0) 16 10.0) 32 -40000.0))
+         (q-l2r (vec (vec-ref b-l2r 0) q-l2r-v q-l2r-v q-l2r-v))
+         (b-ipr (mk-ip-round-killer-vecs 0 (vec-make 1024 z48)))
+         (q-ipr-v (f32-vec-set (f32-vec-set (f32-vec-set z48 0 10000.0) 16 1.0) 32 -10000.0))
+         (q-ipr-ok (f32-vec-set z48 1 1000.0))
+         (q-ipr (vec q-ipr-ok q-ipr-v q-ipr-v q-ipr-v))
+         (q-nan (f32-vec-set (f32-vec-make 16 1.0) 0 (f64/ 0.0 0.0)))
+         (q-dim (f32-vec-make 4 1.0))
+         (qs-err-nd (vec-set (vec-set (vec-make 4 (vec-ref qs 0)) 0 q-nan) 1 q-dim))
+         (qs-err-dn (vec-set (vec-set (vec-make 4 (vec-ref qs 0)) 0 q-dim) 1 q-nan))
+         (oracle-ok
+           (res/result-unwrap-or
+             (let-result ((ic (hnsw/hnsw-build-cfg base (hnsw/hnsw-config 'cosine 8 32 32 42)))
+                          (ii (hnsw/hnsw-build-cfg base (hnsw/hnsw-config 'ip 8 32 32 42)))
+                          (il (hnsw/hnsw-build-cfg base (hnsw/hnsw-config 'l2 8 32 32 42)))
+                          (ism (hnsw/hnsw-build-cfg b-sm (hnsw/hnsw-config 'l2 8 32 32 42)))
+                          (iof (hnsw/hnsw-build-cfg b-off (hnsw/hnsw-config 'l2 8 32 32 42)))
+                          (ick (hnsw/hnsw-build-cfg b-ck (hnsw/hnsw-config 'l2 8 32 32 42)))
+                          (il2r (hnsw/hnsw-build-cfg b-l2r (hnsw/hnsw-config 'l2 4 8 16 42)))
+                          (iipr (hnsw/hnsw-build-cfg b-ipr (hnsw/hnsw-config 'ip 4 8 16 42)))
+                          (fc1 (hnsw/flat-search-batch ic qs 10))
+                          (fc4 (hnsw/flat-search-batch-par ic qs 10 4))
+                          (fi1 (hnsw/flat-search-batch ii qs 10))
+                          (fi4 (hnsw/flat-search-batch-par ii qs 10 4))
+                          (fl1 (hnsw/flat-search-batch il qs 10))
+                          (fl4 (hnsw/flat-search-batch-par il qs 10 4))
+                          (fsm4 (hnsw/flat-search-batch-par ism q-sm 10 4))
+                          (fof4 (hnsw/flat-search-batch-par iof q-off 10 4))
+                          (fck1 (hnsw/flat-search-batch ick (vec z16) 5))
+                          (fck1b (hnsw/flat-search-batch ick q-ck 5))
+                          (fck4 (hnsw/flat-search-batch-par ick q-ck 5 4))
+                          (fl2r1 (hnsw/flat-search-batch il2r (vec q-l2r-v) 5))
+                          (fl2r1b (hnsw/flat-search-batch il2r q-l2r 5))
+                          (fl2r4 (hnsw/flat-search-batch-par il2r q-l2r 5 4))
+                          (fipr1 (hnsw/flat-search-batch iipr (vec q-ipr-v) 5))
+                          (fipr1b (hnsw/flat-search-batch iipr q-ipr 5))
+                          (fipr4 (hnsw/flat-search-batch-par iipr q-ipr 5 4))
+                          (hc4 (hnsw/hnsw-search-batch-par ic qs 10 32 4))
+                          (hl4 (hnsw/hnsw-search-batch-par il qs 10 32 4)))
+               (res/Ok (and (sh-batch-eq? fc1 fc4 0) (sh-batch-eq? fi1 fi4 0) (sh-batch-eq? fl1 fl4 0)
+                            (sh-batch-eq? fck1b fck4 0)
+                            (sh-batch-eq? fl2r1b fl2r4 0) (sh-batch-eq? fipr1b fipr4 0)
+                            (sh-batch-matches-oracle? 0 fc4 base qs 10 0 6)
+                            (sh-batch-matches-oracle? 1 fi4 base qs 10 0 6)
+                            (sh-batch-matches-oracle? 2 fl4 base qs 10 0 6)
+                            (sh-batch-matches-oracle? 2 fsm4 b-sm q-sm 10 0 6)
+                            (sh-batch-matches-oracle? 2 fof4 b-off q-off 10 0 6)
+                            (fx= (hnsw/hnswhit-id (car (vec-ref fck1 0))) 1023)
+                            (fx= (hnsw/hnswhit-id (car (vec-ref fck4 1))) 1023)
+                            (sh-batch-matches-oracle? 2 fck4 b-ck q-ck 5 0 2)
+                            (fx= (hnsw/hnswhit-id (car (vec-ref fl2r1 0))) 1023)
+                            (fx= (hnsw/hnswhit-id (car (vec-ref fl2r4 1))) 1023)
+                            (sh-batch-matches-oracle? 2 fl2r4 b-l2r q-l2r 5 0 2)
+                            (fx= (hnsw/hnswhit-id (car (vec-ref fipr1 0))) 1023)
+                            (fx= (hnsw/hnswhit-id (car (vec-ref fipr4 1))) 1023)
+                            (sh-batch-matches-oracle? 1 fipr4 b-ipr q-ipr 5 0 2)
+                            (sh-hits-exact-dist? 0 (vec-ref qs 0) base 16 (vec-ref hc4 0))
+                            (sh-hits-exact-dist? 2 (vec-ref qs 0) base 16 (vec-ref hl4 0))
+                            ;; GPT M3: exact first-error order preserved before parallel dispatch.
+                            (equal (hnsw/flat-search-batch-par il qs-err-nd 5 4) (res/Err "hnsw: non-finite query vector"))
+                            (equal (hnsw/flat-search-batch-par il qs-err-dn 5 4) (res/Err "hnsw: query vector dimension mismatch"))
+                            (equal (hnsw/hnsw-search-batch-par il qs-err-nd 5 16 4) (res/Err "hnsw: non-finite query vector"))
+                            (equal (hnsw/hnsw-search-batch-par il qs-err-dn 5 16 4) (res/Err "hnsw: query vector dimension mismatch")))))
+             nil)))
+    (and gpt-ok oracle-ok)))
+
 ;; Main entry point verifying BM25 oracle, 220-query BMW parity, BM25 features, HNSW core + bit-exact digest, and Hybrid search.
 (def main () -> str
   (cond
@@ -1169,6 +1489,8 @@
 
     ((not (test-hnsw-slab-and-fallback-regressions?)) "FAIL: hnsw slab, backfill, filter, and fallback regressions")
     ((not (test-hnsw-precision-and-tie-regressions?)) "FAIL: hnsw tie-breaking and slab precision guard regressions")
+    ((not (test-hnsw-par-parity-regressions?)) "FAIL: hnsw/flat parallel T=1==T=W parity and edge-case regressions")
+    ((not (test-hnsw-r2-oracles-and-mutants?)) "FAIL: hnsw R2 greedy tie-break, f64 flat oracle, and mutant regressions")
     (t
      (match (test-hnsw-core?)
        ((res/Err e) (cat "FAIL: hnsw core: " e))

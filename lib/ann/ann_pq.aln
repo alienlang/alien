@@ -16,7 +16,7 @@
           pqindex-n pqindex-dim pqindex-stride pqindex-m pqindex-dsub pqindex-ksub
           pqindex-centroids pqindex-codes pqindex-raw-slab pqindex-norms2 pqindex-limits
           pq-build pq-from-codes pq-code-bytes pq-reconstruct pq-build-lut pq-adc-dist
-          pq-search pq-search-batch
+          pq-search pq-search-batch pq-search-batch-par
           IvfPqConfig make-ivfpqconfig ivfpqconfig-p
           ivfpqconfig-nlist ivfpqconfig-m ivfpqconfig-ksub
           ivfpqconfig-coarse-iters ivfpqconfig-pq-iters ivfpqconfig-seed ivfpqconfig-limits
@@ -28,75 +28,33 @@
           ivfpqindex-list-off ivfpqindex-list-ids ivfpqindex-list-codes
           ivfpqindex-vec-list ivfpqindex-vec-pos ivfpqindex-raw-slab ivfpqindex-norms2
           ivfpqindex-limits
-          ivfpq-build ivfpq-code-bytes ivfpq-reconstruct ivfpq-search ivfpq-search-batch)
+          ivfpq-build ivfpq-code-bytes ivfpq-reconstruct ivfpq-search ivfpq-search-batch ivfpq-search-batch-par)
   (import result :as res)
   (import ann.ann_hnsw :as h)
 
   ;; Configuration for Product Quantization training and encoding.
   (struct PqConfig
-    (m int)
-    (ksub int)
-    (iters int)
-    (seed int)
-    (limits h/AnnLimits))
+    (m int) (ksub int) (iters int) (seed int) (limits h/AnnLimits))
 
   ;; Trained Product Quantization index with f64 codebooks, compact M-byte codes, and optional raw data for rerank.
   (struct PqIndex
-    (n int)
-    (dim int)
-    (stride int)
-    (m int)
-    (dsub int)
-    (ksub int)
-    (centroids f64-vec)
-    (codes u8-vec)
-    (raw-slab f32-vec)
-    (norms2 f64-vec)
-    (limits h/AnnLimits))
+    (n int) (dim int) (stride int) (m int) (dsub int) (ksub int)
+    (centroids f64-vec) (codes u8-vec) (raw-slab f32-vec) (norms2 f64-vec) (limits h/AnnLimits))
 
   ;; Configuration for Inverted-File Product Quantization (coarse k-means + residual PQ).
   (struct IvfPqConfig
-    (nlist int)
-    (m int)
-    (ksub int)
-    (coarse-iters int)
-    (pq-iters int)
-    (seed int)
-    (limits h/AnnLimits))
+    (nlist int) (m int) (ksub int) (coarse-iters int) (pq-iters int) (seed int) (limits h/AnnLimits))
 
   ;; Trained IVF-PQ index with coarse centroids, CSR contiguous residual PQ lists, and exact raw vectors.
   (struct IvfPqIndex
-    (n int)
-    (dim int)
-    (stride int)
-    (nlist int)
-    (m int)
-    (dsub int)
-    (ksub int)
-    (coarse-cents f64-vec)
-    (coarse-slab f32-vec)
-    (coarse-center f64-vec)
-    (coarse-scale f64)
-    (pq-cents f64-vec)
-    (list-off i32-vec)
-    (list-ids i32-vec)
-    (list-codes u8-vec)
-    (vec-list i32-vec)
-    (vec-pos i32-vec)
-    (raw-slab f32-vec)
-    (norms2 f64-vec)
-    (limits h/AnnLimits))
+    (n int) (dim int) (stride int) (nlist int) (m int) (dsub int) (ksub int)
+    (coarse-cents f64-vec) (coarse-slab f32-vec) (coarse-center f64-vec) (coarse-scale f64)
+    (pq-cents f64-vec) (list-off i32-vec) (list-ids i32-vec) (list-codes u8-vec)
+    (vec-list i32-vec) (vec-pos i32-vec) (raw-slab f32-vec) (norms2 f64-vec) (limits h/AnnLimits))
 
   ;; Centered, exact power-of-two scaled centroid slab used for exact-certified fast nearest-centroid assignment.
   (struct CentSlab
-    (cents f64-vec)
-    (slab f32-vec)
-    (center f64-vec)
-    (scale f64)
-    (rmax f64)
-    (k i64)
-    (d i64)
-    (stride i64))
+    (cents f64-vec) (slab f32-vec) (center f64-vec) (scale f64) (rmax f64) (k i64) (d i64) (stride i64))
 
   ;; 1. Shared helpers, validation, centered centroid slab, and k-means++ / Lloyd
 
@@ -1491,54 +1449,86 @@
   (def- empty-pq-batch ((nq i64) (acc (list (vec h/AnnHit)))) -> (vec (vec h/AnnHit))
     (if (fx<= nq 0) (apply vec acc) (empty-pq-batch (fx- nq 1) (cons (vec) acc))))
 
-  ;; Batch PQ ADC search (with optional exact f64 rerank) reusing one scratch and LUT across all queries.
-  (def pq-search-batch ((idx PqIndex) (queries f32-vec) (k int) (rerank-k int))
+  ;; Flattens chunk hit lists into one contiguous (vec (vec h/AnnHit)) when flat packing exceeds AnnLimits.
+  (def- flatten-pq-chunks ((parts (vec (list (vec h/AnnHit)))) (i i64) (n i64)
+                           (acc (list (vec h/AnnHit)))) -> (vec (vec h/AnnHit))
+    (if (fx>= i n) (apply vec (reverse acc))
+      (flatten-pq-chunks parts (fx+ i 1) n (append (reverse (vec-ref parts i)) acc))))
+
+  ;; Runs a parallel PQ/IVF-PQ chunk runner over nq queries via flat f64-vec pmap-vec handoff (zero graph-walk xfer).
+  (def- run-par-pq ((nq i64) (ki i64) (nt i64) (max-l i64)
+                    (chunk-fn (fn (i64 i64) (list (vec h/AnnHit))))) -> (vec (vec h/AnnHit))
+    (let ((nc (if (or (fx<= nt 1) (fx<= nq 1)) 1 (h/ann-par-chunks nq nt))))
+      (if (fx<= nc 1)
+        (apply vec (funcall chunk-fn 0 nq))
+        (let* ((ranges (h/ann-chunk-ranges nq nc))
+               (rstr (fx+ 1 (fxshl ki 1)))
+               (max-m (fx+ (fx/ nq (len ranges)) 1)))
+          (if (and (fx> ki 0) (h/ann-fits-mul? max-m rstr max-l))
+            (let ((parts (pmap-vec
+                           (lambda ((rg (pair i64 i64))) -> f64-vec
+                             (let ((lo (car rg)) (hi (cdr rg)))
+                               (h/ann-pack-hits-list! (funcall chunk-fn lo hi) 0 -1 ki rstr
+                                 (f64-vec-make (fx* (fx- hi lo) rstr) 0.0))))
+                           ranges)))
+              (h/ann-unpack-hits-all parts 0 (len parts) 0 rstr 0 (vec-make nq (vec))))
+            (let ((parts (pmap-vec
+                           (lambda ((rg (pair i64 i64))) -> (list (vec h/AnnHit))
+                             (funcall chunk-fn (car rg) (cdr rg)))
+                           ranges)))
+              (flatten-pq-chunks parts 0 (len parts) nil)))))))
+
+  ;; Shared PQ batch driver (serial when threads == 1, flat f64-vec pmap-vec when threads > 1, bit-exact).
+  (def- pq-batch-core ((idx PqIndex) (queries f32-vec) (k int) (rerank-k int) (threads int))
       -> (res/Result (vec (vec h/AnnHit)) str)
-    (if (not (pq-index-valid? idx))
-      (res/Err "pq: invalid index")
-      (let* ((lim (pqindex-limits idx))
-             (d (h/ann-fix (pqindex-dim idx)))
-             (n (h/ann-fix (pqindex-n idx)))
-             (m (h/ann-fix (pqindex-m idx)))
-             (max-ef (h/ann-fix (h/annlimits-max-ef lim)))
-             (max-l (h/ann-fix (h/annlimits-max-lanes lim)))
-             (qtot (f32-vec-len queries)))
+    (if (not (pq-index-valid? idx)) (res/Err "pq: invalid index")
+      (let* ((lim (pqindex-limits idx)) (d (h/ann-fix (pqindex-dim idx))) (n (h/ann-fix (pqindex-n idx)))
+             (m (h/ann-fix (pqindex-m idx))) (max-ef (h/ann-fix (h/annlimits-max-ef lim)))
+             (max-l (h/ann-fix (h/annlimits-max-lanes lim))) (qtot (f32-vec-len queries)))
         (cond
           ((not (fx= (fxmod qtot d) 0)) (res/Err "pq: queries length not divisible by dim"))
           ((not (h/ann-in-range? k 1 max-ef)) (res/Err "pq: k out of allowed range"))
           ((not (h/ann-in-range? rerank-k 0 max-ef)) (res/Err "pq: rerank-k out of allowed range"))
+          ((not (h/ann-in-range? threads 1 256)) (res/Err "pq: threads out of allowed range"))
           ((not (h/ann-vec-finite? queries)) (res/Err "pq: non-finite query entry"))
           (t
-           (let ((nq (fx/ qtot d)))
+           (let ((nq (fx/ qtot d)) (nt (h/ann-fix threads)))
              (cond
                ((fx= nq 0) (res/Ok (vec)))
                ((fx= n 0) (res/Ok (empty-pq-batch nq nil)))
                (t
-                (let* ((ki (imin (h/ann-fix k) n))
-                       (rk (h/ann-fix rerank-k))
-                       (cand (imin n (imax ki rk)))
-                       (slanes (fx+ (adc-beam) (fx+ 4 (fx* 2 cand)))))
+                (let* ((ki (imin (h/ann-fix k) n)) (rk (h/ann-fix rerank-k))
+                       (cand (imin n (imax ki rk))) (slanes (fx+ (adc-beam) (fx+ 4 (fx* 2 cand)))))
                   (cond
                     ((and (fx> rk 0) (fx= (f32-vec-len (pqindex-raw-slab idx)) 0))
                      (res/Err "pq: index has no raw vectors for reranking"))
                     ((or (fx> slanes max-l) (fx> (fx* m 256) max-l))
                      (res/Err "pq: scratch exceeds AnnLimits max-lanes"))
                     (t
-                     (let* ((dsub (h/ann-fix (pqindex-dsub idx)))
-                            (ksub (h/ann-fix (pqindex-ksub idx)))
-                            (nb (if (fx>= n 2048) 16 8))
-                            (ns (imin 128 n)))
+                     (let* ((dsub (h/ann-fix (pqindex-dsub idx))) (ksub (h/ann-fix (pqindex-ksub idx)))
+                            (nb (if (fx>= n 2048) 16 8)) (ns (imin 128 n)))
                        (if (and (fx= m 16) (fx= ksub 256) (fx>= nq 16) (fx>= n 256)
                                 (fx<= (fx* n 16) max-l) (fx<= (fx+ n nb) max-l)
                                 (fx<= (fx+ slanes 48) max-l) (fx<= 6144 max-l)
                                 (h/ann-fits-mul? ns d max-l) (h/ann-fits-mul? nb d max-l))
-                         (let ((ctx (make-pqbatchctx idx (build-pq-bucket idx n dsub) queries nq d dsub ki cand (fx> rk 0) slanes)))
-                           (res/Ok (apply vec
-                                     (pq-c0-batch-loop (f64-vec-make (fx+ slanes 48) 0.0) (i32-vec-make 516 0)
-                                       (f64-vec-make 4096 0.0) (u8-vec-make 4096 0) -2 -1 0 ctx 0 nil))))
-                         (res/Ok (apply vec
-                                   (pq-batch-loop (f64-vec-make slanes 0.0) (f64-vec-make (fx* m 256) 0.0)
-                                     idx queries 0 nq d ki cand (fx> rk 0) (i32-vec-make 0 0) nil))))))))))))))))
+                         (let ((pb (build-pq-bucket idx n dsub)))
+                           (res/Ok (run-par-pq nq ki nt max-l
+                                     (lambda ((lo i64) (hi i64)) -> (list (vec h/AnnHit))
+                                       (let ((ctx (make-pqbatchctx idx pb queries hi d dsub ki cand (fx> rk 0) slanes)))
+                                         (pq-c0-batch-loop (f64-vec-make (fx+ slanes 48) 0.0) (i32-vec-make 516 0)
+                                           (f64-vec-make 4096 0.0) (u8-vec-make 4096 0) -2 -1 0 ctx lo nil))))))
+                         (res/Ok (run-par-pq nq ki nt max-l
+                                   (lambda ((lo i64) (hi i64)) -> (list (vec h/AnnHit))
+                                     (pq-batch-loop (f64-vec-make slanes 0.0) (f64-vec-make (fx* m 256) 0.0)
+                                       idx queries lo hi d ki cand (fx> rk 0) (i32-vec-make 0 0) nil)))))))))))))))))
+
+  ;; Batch PQ ADC search (with optional exact f64 rerank) reusing one scratch and LUT across all queries.
+  (def pq-search-batch ((idx PqIndex) (queries f32-vec) (k int) (rerank-k int)) -> (res/Result (vec (vec h/AnnHit)) str)
+    (pq-batch-core idx queries k rerank-k 1))
+
+  ;; Parallel pmap-vec batch PQ ADC search (bit-exact with single-core pq-search-batch).
+  (def pq-search-batch-par ((idx PqIndex) (queries f32-vec) (k int) (rerank-k int) (threads int)) -> (res/Result (vec (vec h/AnnHit)) str)
+    (pq-batch-core idx queries k rerank-k threads))
 
   ;; 3. IVF-PQ (coarse k-means inverted file + residual PQ encoding)
 
@@ -1908,11 +1898,11 @@
   (def- ivfpq-batch-run ((s !f64-vec) (rq !f64-vec) (lut !f64-vec) (idx IvfPqIndex) (queries f32-vec)
                          (qi i64) (nq i64) (d i64) (ki i64) (np i64) (cand i64) (do-rerank bool)
                          (probes i32-vec) (p i64) (ei i32-vec) (eu u8-vec)
-                         (acc (list (vec h/AnnHit)))) -> (vec (vec h/AnnHit))
+                         (acc (list (vec h/AnnHit)))) -> (list (vec h/AnnHit))
     (cond
       ((fx< p 0)
        (if (fx>= qi nq)
-         (apply vec (reverse acc))
+         (reverse acc)
          (let* ((pr (select-probes idx queries (fx* qi d) np ei eu))
                 ((s0 !f64-vec) (f64-beam-reset s (adc-beam) cand 0)))
            (ivfpq-batch-run s0 rq lut idx queries qi nq d ki np cand do-rerank pr 0 ei eu acc))))
@@ -1945,39 +1935,42 @@
          ((res/Err e) (res/Err e))
          ((res/Ok batch) (res/Ok (vec-ref batch 0)))))))
 
-  ;; Batch IVF-PQ search over flat queries[0..nq*dim).
-  (def ivfpq-search-batch ((idx IvfPqIndex) (queries f32-vec) (k int) (nprobe int) (rerank-k int))
+  ;; Shared IVF-PQ batch driver (serial when threads == 1, flat f64-vec pmap-vec when threads > 1, bit-exact).
+  (def- ivfpq-batch-core ((idx IvfPqIndex) (queries f32-vec) (k int) (nprobe int) (rerank-k int) (threads int))
       -> (res/Result (vec (vec h/AnnHit)) str)
-    (if (not (ivfpq-index-valid? idx))
-      (res/Err "ivfpq: invalid index")
-      (let* ((lim (ivfpqindex-limits idx))
-             (d (h/ann-fix (ivfpqindex-dim idx)))
-             (n (h/ann-fix (ivfpqindex-n idx)))
-             (nl (h/ann-fix (ivfpqindex-nlist idx)))
-             (m (h/ann-fix (ivfpqindex-m idx)))
-             (max-ef (h/ann-fix (h/annlimits-max-ef lim)))
-             (max-l (h/ann-fix (h/annlimits-max-lanes lim)))
+    (if (not (ivfpq-index-valid? idx)) (res/Err "ivfpq: invalid index")
+      (let* ((lim (ivfpqindex-limits idx)) (d (h/ann-fix (ivfpqindex-dim idx))) (n (h/ann-fix (ivfpqindex-n idx)))
+             (nl (h/ann-fix (ivfpqindex-nlist idx))) (m (h/ann-fix (ivfpqindex-m idx)))
+             (max-ef (h/ann-fix (h/annlimits-max-ef lim))) (max-l (h/ann-fix (h/annlimits-max-lanes lim)))
              (qtot (f32-vec-len queries)))
         (cond
           ((not (fx= (fxmod qtot d) 0)) (res/Err "ivfpq: queries length not divisible by dim"))
           ((not (h/ann-in-range? k 1 max-ef)) (res/Err "ivfpq: k out of allowed range"))
           ((not (h/ann-in-range? nprobe 1 max-ef)) (res/Err "ivfpq: nprobe out of allowed range"))
           ((not (h/ann-in-range? rerank-k 0 max-ef)) (res/Err "ivfpq: rerank-k out of allowed range"))
+          ((not (h/ann-in-range? threads 1 256)) (res/Err "ivfpq: threads out of allowed range"))
           ((not (h/ann-vec-finite? queries)) (res/Err "ivfpq: non-finite query entry"))
           (t
-           (let ((nq (fx/ qtot d)))
+           (let ((nq (fx/ qtot d)) (nt (h/ann-fix threads)))
              (cond
                ((fx= nq 0) (res/Ok (vec)))
                ((fx= n 0) (res/Ok (empty-pq-batch nq nil)))
                (t
-                (let* ((ki (imin (h/ann-fix k) n))
-                       (np (imin (h/ann-fix nprobe) nl))
-                       (rk (h/ann-fix rerank-k))
-                       (cand (imin n (imax ki rk)))
-                       (slanes (fx+ (adc-beam) (fx+ 4 (fx* 2 (imax cand np))))))
+                (let* ((ki (imin (h/ann-fix k) n)) (np (imin (h/ann-fix nprobe) nl)) (rk (h/ann-fix rerank-k))
+                       (cand (imin n (imax ki rk))) (slanes (fx+ (adc-beam) (fx+ 4 (fx* 2 (imax cand np))))))
                   (if (or (fx> slanes max-l) (fx> (fx* m 256) max-l))
                     (res/Err "ivfpq: scratch exceeds AnnLimits max-lanes")
-                    (let ((ei (i32-vec-make 0 0)))
-                      (res/Ok (ivfpq-batch-run (f64-vec-make slanes 0.0) (f64-vec-make d 0.0)
-                                (f64-vec-make (fx* m 256) 0.0) idx queries 0 nq d ki np cand (fx> rk 0)
-                                ei -1 ei (u8-vec-make 0 0) nil))))))))))))))
+                    (res/Ok (run-par-pq nq ki nt max-l
+                              (lambda ((lo i64) (hi i64)) -> (list (vec h/AnnHit))
+                                (let ((ei (i32-vec-make 0 0)))
+                                  (ivfpq-batch-run (f64-vec-make slanes 0.0) (f64-vec-make d 0.0)
+                                    (f64-vec-make (fx* m 256) 0.0) idx queries lo hi d ki np cand (fx> rk 0)
+                                    ei -1 ei (u8-vec-make 0 0) nil)))))))))))))))
+
+  ;; Batch IVF-PQ search over flat queries[0..nq*dim).
+  (def ivfpq-search-batch ((idx IvfPqIndex) (queries f32-vec) (k int) (nprobe int) (rerank-k int)) -> (res/Result (vec (vec h/AnnHit)) str)
+    (ivfpq-batch-core idx queries k nprobe rerank-k 1))
+
+  ;; Parallel pmap-vec batch IVF-PQ search (bit-exact with single-core ivfpq-search-batch).
+  (def ivfpq-search-batch-par ((idx IvfPqIndex) (queries f32-vec) (k int) (nprobe int) (rerank-k int) (threads int)) -> (res/Result (vec (vec h/AnnHit)) str)
+    (ivfpq-batch-core idx queries k nprobe rerank-k threads)))
