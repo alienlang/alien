@@ -115,7 +115,7 @@
 
   ;; True when some file lies strictly below `path` (so `path` is an implicit directory).
   (def- dir-p ((files (map str any)) (path str)) -> bool
-    (dir-fold files path (len path)))
+    (dir-fold files path (string-length path)))
 
   ;; True when a proper ancestor of `path` is a file (a file cannot be used as a directory).
   (def- parent-file-p ((files (map str any)) (path str) (i i64)) -> bool
@@ -134,7 +134,7 @@
         (let ((e (path-err path)))
           (if (not (equal e ""))
             (vec nil e v)
-            (let ((n (len data)) (used (get v "used")))
+            (let ((n (string-length data)) (used (get v "used")))
               (cond
                 ((os-vfs-immutable-p v path) (reject-write v "ERR_RO" (cat "immutable prefix covers " path)))
                 ((and create (not (null f))) (reject-write v "ERR_EXIST" path))
@@ -240,13 +240,16 @@
     (if (null pairs)
       (values t out qrem mm)
       (let* ((p (car pairs)) (rest (cdr pairs)) (v (car rest)))
-        (if (and (stringp p) (stringp v) (fx>= (len p) 2) (fx<= (len p) 1024) (fx= (byte p 0) 47))
-          (let* ((pn (len p)) (sl (segs-scan-fast p pn)) (vn (len v)))
-            (if (and (fx>= sl 0) (fx<= vn qfile) (fx<= vn qrem))
-              (let* ((ent (if (eq v last-v) last-ent (put rev1 "data" v)))
-                     (ml (fxshr mm 16)) (md (fxand mm 65535))
-                     (nmm (fxor (fxshl (if (fx< pn ml) pn ml) 16) (if (fx> sl md) sl md))))
-                (init-build-loop (cdr rest) rev1 v ent (put out p ent) (fx- qrem vn) qfile nmm))
+        (if (and (stringp p) (stringp v))
+          (let ((pn (string-length p)) (vn (string-length v)))
+            (if (and (fx>= pn 2) (fx<= pn 1024) (fx= (byte p 0) 47) (fx<= vn qfile) (fx<= vn qrem))
+              (let ((sl (segs-scan-fast p pn)))
+                (if (fx>= sl 0)
+                  (let* ((ent (if (eq v last-v) last-ent (put rev1 "data" v)))
+                         (ml (fxshr mm 16)) (md (fxand mm 65535))
+                         (nmm (fxor (fxshl (if (fx< pn ml) pn ml) 16) (if (fx> sl md) sl md))))
+                    (init-build-loop (cdr rest) rev1 v ent (put out p ent) (fx- qrem vn) qfile nmm))
+                  (values nil (map) 0 0)))
               (values nil (map) 0 0)))
           (values nil (map) 0 0)))))
 
@@ -443,9 +446,10 @@
 
   ;; Segment-exact containment on already-validated canonical paths: `path` equals `scope` or lies below `scope + "/"`.
   (def- under-canon-p ((path str) (scope str)) -> bool
-    (or (equal scope "/") (equal path scope)
-        (and (fx> (len path) (len scope)) (fx= (byte path (len scope)) 47) (string-eq-at path 0 scope))))
+    (let ((sn (string-length scope)))
+      (or (equal scope "/") (equal path scope)
+          (and (fx> (string-length path) sn) (fx= (byte path sn) 47) (string-eq-at path 0 scope)))))
 
   ;; Reject non-strings and oversize paths before hashing. Hits are canonical by construction.
   (def- file-at ((files (map str any)) (path any)) -> any
-    (if (and (stringp path) (fx<= (len path) 1024)) (get files path) nil)))
+    (if (and (stringp path) (fx<= (string-length path) 1024)) (get files path) nil)))

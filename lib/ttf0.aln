@@ -575,14 +575,19 @@
     (if (fx>= i npts)
       (i32-vec-set xy 0 pos)
       (let ((f (u8-vec-ref flags (fx+ i 4))) (mbit (fxshl sbit 3)))
-        (if (and (fx= (fxand f sbit) 0) (not (fx= (fxand f mbit) 0)))
-          (read-coords-axis! (i32-vec-set xy (fx+ base i) cur) data flags pos gend (fx+ i 1) npts cur base sbit)
-          (let* ((short (not (fx= (fxand f sbit) 0))) (npos (fx+ pos (if short 1 2))))
-            (if (fx> npos gend) (i32-vec-set xy 0 -1)
-              (let ((ncur (if short
-                            (let ((b (byte data pos))) (if (not (fx= (fxand f mbit) 0)) (fx+ cur b) (fx- cur b)))
-                            (let ((u (bytes-u16be-at data pos))) (fx+ cur (if (fx>= u 32768) (fx- u 65536) u))))))
-                (read-coords-axis! (i32-vec-set xy (fx+ base i) ncur) data flags npos gend (fx+ i 1) npts ncur base sbit))))))))
+        (cond
+          ((not (fx= (fxand f sbit) 0))
+           (if (fx>= pos gend) (i32-vec-set xy 0 -1)
+             (let* ((b (byte data pos))
+                    (ncur (if (not (fx= (fxand f mbit) 0)) (fx+ cur b) (fx- cur b))))
+               (read-coords-axis! (i32-vec-set xy (fx+ base i) ncur) data flags (fx+ pos 1) gend (fx+ i 1) npts ncur base sbit))))
+          ((not (fx= (fxand f mbit) 0))
+           (read-coords-axis! (i32-vec-set xy (fx+ base i) cur) data flags pos gend (fx+ i 1) npts cur base sbit))
+          (t (let ((npos (fx+ pos 2)))
+               (if (fx> npos gend) (i32-vec-set xy 0 -1)
+                 (let* ((u (bytes-u16be-at data pos))
+                        (ncur (fx+ cur (if (fx>= u 32768) (fx- u 65536) u))))
+                   (read-coords-axis! (i32-vec-set xy (fx+ base i) ncur) data flags npos gend (fx+ i 1) npts ncur base sbit)))))))))
 
   ;; Walks contour points [i .. end] for axis-aligned transforms (b=0, c=0): 6 GPRs (`yend = yoff | (end << 20)`),
   ;; direct tail recursion per curve state so off-curve-start points skip `rp/path-*` call & XMM spill/reload completely.
@@ -854,22 +859,17 @@
              (adv (f64/ (f64* (f64 (glyph-advance-width lf (cdr lp))) px-size) (f64 (ttffont-units-per-em lf)))))
         (measure-loop font text (fx+ pos (fxshr u 24)) n px-size sc gid (f64+ (f64+ pen kern) adv)))))
 
-  ;; 8-byte u64 SWAR predicate: true iff all 8 lanes of 64-bit LE word `w` lie in `[fsc .. fec]` (`0 <= fsc <= fec <= 127`).
-  (defmacro ascii8-in-range? (w-e fsc-e fec-e)
-    `(let* ((a8--w ,w-e)
-            (a8--c80 9259542123273814144)
-            (a8--lo (u64- (u64-or a8--w a8--c80) (u64* ,fsc-e 72340172838076673)))
-            (a8--hi (u64+ a8--w (u64* (fx- 127 ,fec-e) 72340172838076673))))
-       (u64= (u64-and (u64-or a8--w (u64-or a8--hi (u64-not a8--lo))) a8--c80) 0)))
-
-  ;; 8-byte u64 SWAR branchless ASCII measurement loop for exact binary-scaled kerned fonts: shifts all 8 bytes to
-  ;; glyph IDs branchlessly and sums 8 combined `adv[g] + kern(prev, g)` i32s directly from `kidx[0..16384)` (0 bounds checks in loop).
+  ;; 8-byte u64 SWAR branchless ASCII measurement loop for exact binary-scaled kerned fonts: reuses `lo = (w|0x80..)-fsc`
+  ;; (`lane = 0x80 + b - fsc`) plus single `g0_off = fsc+fd` splat (zero carry since `0 <= gid <= 127`) to eliminate `fdp`/`fdn`.
   (def- measure-ascii-int ((text str) (kidx i32-vec) (pos i64) (epk i64) (prev i64) (acc i64)) -> i64
     (let* ((n (fxand epk 131071)) (fsc (fxand (fxshr epk 17) 127))
-           (fec (fxand (fxshr epk 24) 127)) (fdp (fxand (fxshr epk 31) 127)) (fdn (fxand (fxshr epk 38) 127))
-           (ok8 (fx<= (fx+ pos 8) n)) (w (if ok8 (bytes-u64-at text pos) (u64-and 0 0))))
-      (if (and ok8 (ascii8-in-range? w fsc fec))
-        (let* ((gw (u64- (u64+ w (u64* fdp 72340172838076673)) (u64* fdn 72340172838076673)))
+           (fec (fxand (fxshr epk 24) 127)) (goff (fxand (fxshr epk 31) 127))
+           (ok8 (fx<= (fx+ pos 8) n)) (w (if ok8 (bytes-u64-at text pos) (u64-and 0 0)))
+           (c80 9259542123273814144)
+           (lo (u64- (u64-or w c80) (u64* fsc 72340172838076673)))
+           (hi (u64+ w (u64* (fx- 127 fec) 72340172838076673))))
+      (if (and ok8 (u64= (u64-and (u64-or w (u64-or hi (u64-not lo))) c80) 0))
+        (let* ((gw (u64+ lo (u64* goff 72340172838076673)))
                (l0 (u64->i64 (u64-and gw 4294967295))) (h0 (u64->i64 (u64-shr gw 32)))
                (lw (if (fixnump l0) l0 0)) (hw (if (fixnump h0) h0 0))
                (p0 (fxand prev 127))
@@ -888,19 +888,22 @@
           (measure-ascii-int text kidx (fx+ pos 8) epk g7 (fx+ acc (fx+ s0 s1))))
         (let ((b0 (if (fx< pos n) (byte text pos) -1)))
           (if (and (fx>= b0 fsc) (fx<= b0 fec))
-            (let ((gid (fxand (fx- (fx+ b0 fdp) fdn) 127)))
+            (let ((gid (fxand (fx+ (fx- b0 fsc) goff) 127)))
               (measure-ascii-int text kidx (fx+ pos 1) epk gid
                                  (fx+ acc (i32-vec-ref kidx (fxand (fxor (fxshl (fxand prev 127) 7) gid) 16383)))))
             (fxor pos (fxor (fxshl prev 17) (fxshl (fx+ acc 2147483648) 25))))))))
 
-  ;; 8-byte u64 SWAR ASCII measurement loop for kernless (`knp == 0`) exact binary-scaled fonts: shifts 8 bytes to
-  ;; glyph IDs branchlessly and sums 8 pre-decoded `kidx[0..128)` advances directly (0 bounds checks in loop); returns `pos | (acc << 17)`.
+  ;; 8-byte u64 SWAR ASCII measurement loop for kernless (`knp == 0`) exact binary-scaled fonts: reuses `lo = (w|0x80..)-fsc`
+  ;; plus single `g0_off = fsc+fd` splat (3 splats total, 0 bounds checks in loop); returns `pos | (acc << 17)`.
   (def- measure-ascii-nokern ((text str) (kidx i32-vec) (pos i64) (epk i64) (acc i64)) -> i64
     (let* ((n (fxand epk 131071)) (fsc (fxand (fxshr epk 17) 127))
-           (fec (fxand (fxshr epk 24) 127)) (fdp (fxand (fxshr epk 31) 127)) (fdn (fxand (fxshr epk 38) 127))
-           (ok8 (fx<= (fx+ pos 8) n)) (w (if ok8 (bytes-u64-at text pos) (u64-and 0 0))))
-      (if (and ok8 (ascii8-in-range? w fsc fec))
-        (let* ((gw (u64- (u64+ w (u64* fdp 72340172838076673)) (u64* fdn 72340172838076673)))
+           (fec (fxand (fxshr epk 24) 127)) (goff (fxand (fxshr epk 31) 127))
+           (ok8 (fx<= (fx+ pos 8) n)) (w (if ok8 (bytes-u64-at text pos) (u64-and 0 0)))
+           (c80 9259542123273814144)
+           (lo (u64- (u64-or w c80) (u64* fsc 72340172838076673)))
+           (hi (u64+ w (u64* (fx- 127 fec) 72340172838076673))))
+      (if (and ok8 (u64= (u64-and (u64-or w (u64-or hi (u64-not lo))) c80) 0))
+        (let* ((gw (u64+ lo (u64* goff 72340172838076673)))
                (l0 (u64->i64 (u64-and gw 4294967295))) (h0 (u64->i64 (u64-shr gw 32)))
                (lw (if (fixnump l0) l0 0)) (hw (if (fixnump h0) h0 0))
                (s0 (fx+ (fx+ (i32-vec-ref kidx (fxand lw 127))
@@ -914,7 +917,7 @@
           (measure-ascii-nokern text kidx (fx+ pos 8) epk (fx+ acc (fx+ s0 s1))))
         (let ((b0 (if (fx< pos n) (byte text pos) -1)))
           (if (and (fx>= b0 fsc) (fx<= b0 fec))
-            (measure-ascii-nokern text kidx (fx+ pos 1) epk (fx+ acc (i32-vec-ref kidx (fxand (fx- (fx+ b0 fdp) fdn) 127))))
+            (measure-ascii-nokern text kidx (fx+ pos 1) epk (fx+ acc (i32-vec-ref kidx (fxand (fx+ (fx- b0 fsc) goff) 127))))
             (fxor pos (fxshl acc 17)))))))
 
   ;; Measures horizontal advance width of UTF-8 text at px-size pixels (with kerning).
@@ -943,9 +946,8 @@
                  (p4 (f64* px-size 4.0))
                  (exact-ok (and (fx<= n 65536) (fx<= fsc fec) (fx>= (fx+ fsc fd) 0) (fx< (fx+ fec fd) 128)
                                 (f64> p4 0.9) (f64< p4 65537.0) (f64= (f64-floor p4) p4)))
-                 (fdp (if (fx> fd 0) fd 0))
-                 (fdn (if (fx< fd 0) (fx- 0 fd) 0))
-                 (epk (fxor n (fxor (fxshl fsc 17) (fxor (fxshl fec 24) (fxor (fxshl fdp 31) (fxshl fdn 38))))))
+                 (goff (fxand (fx+ fsc fd) 127))
+                 (epk (fxor n (fxor (fxshl fsc 17) (fxor (fxshl fec 24) (fxshl goff 31)))))
                  (res
                    (cond
                      ((and exact-ok (not (null kidx)) (fx= knp 0))
@@ -1110,9 +1112,9 @@
   ;; Absolute value of `v`.
   (def- q12-abs ((v i64)) -> i64 (if (fx< v 0) (fx- 0 v) v))
 
-  ;; Copy `src[i..n)` into `dst` for Q12 edge buffer growth (direct inline i64-vec ops, zero v-at/v-set! call).
+  ;; Copy `src[i..n)` into `dst` for Q12 edge buffer growth (cold path: out-of-line v-at/v-set! keeps Wasm compact).
   (def- q12-copy! ((dst !i64-vec) (src i64-vec) (i i64) (n i64)) -> !i64-vec
-    (if (fx>= i n) dst (q12-copy! (i64-vec-set dst i (i64-vec-ref src i)) src (fx+ i 1) n)))
+    (if (fx>= i n) dst (q12-copy! (v-set! dst i (v-at src i)) src (fx+ i 1) n)))
 
   ;; Non-acyclic cold fallback clamp for out-of-range Q12 coordinates (`|cur| >= 2^20` or `|v| >= 2^26`).
   (def- q12-coord-1 ((cur i64) (m i64) (off2 i64)) -> i64
@@ -1122,7 +1124,7 @@
   ;; Inline zero-call fast path for `(m * clamp(cur) + off2) >> 12`, delegating out-of-range coords to 1 `q12-coord-1` site.
   (defmacro q12-coord-1-m (cur-e m-e off2-e)
     `(let* ((qc--c ,cur-e) (qc--v (fxshr (fx+ (fx* ,m-e qc--c) ,off2-e) 12)))
-       (if (and (fx= (fxand (fx+ qc--c 1048576) -2097152) 0) (fx= (fxand (fx+ qc--v 67108864) -134217728) 0))
+       (if (fx= (fxor (fxand (fx+ qc--c 1048576) -2097152) (fxand (fx+ qc--v 67108864) -134217728)) 0)
          qc--v
          (q12-coord-1 qc--c ,m-e ,off2-e))))
 
@@ -1132,18 +1134,24 @@
     (if (fx>= i npts)
       (i32-vec-set xy 0 pos)
       (let ((f (u8-vec-ref flags (fx+ i 4))))
-        (if (and (fx= (fxand f 2) 0) (not (fx= (fxand f 16) 0)))
-          (read-coords-q12-x! (i32-vec-set xy (fx+ i 1) (fxor (fxshl qcur 1) (fxand f 1)))
-                              data flags pos gend (fx+ i 1) npts m off2 cur qcur)
-          (let* ((short (not (fx= (fxand f 2) 0)))
-                 (npos (fx+ pos (if short 1 2))))
-            (if (fx> npos gend) (i32-vec-set xy 0 -1)
-              (let* ((ncur (if short
-                             (let ((b (byte data pos))) (if (not (fx= (fxand f 16) 0)) (fx+ cur b) (fx- cur b)))
-                             (let ((u (bytes-u16be-at data pos))) (fx+ cur (if (fx>= u 32768) (fx- u 65536) u)))))
-                     (nq (q12-coord-1-m ncur m off2)))
-                (read-coords-q12-x! (i32-vec-set xy (fx+ i 1) (fxor (fxshl nq 1) (fxand f 1)))
-                                    data flags npos gend (fx+ i 1) npts m off2 ncur nq))))))))
+        (cond
+          ((not (fx= (fxand f 2) 0))
+           (if (fx>= pos gend) (i32-vec-set xy 0 -1)
+             (let* ((b (byte data pos))
+                    (ncur (if (not (fx= (fxand f 16) 0)) (fx+ cur b) (fx- cur b)))
+                    (nq (q12-coord-1-m ncur m off2)))
+               (read-coords-q12-x! (i32-vec-set xy (fx+ i 1) (fxor (fxshl nq 1) (fxand f 1)))
+                                   data flags (fx+ pos 1) gend (fx+ i 1) npts m off2 ncur nq))))
+          ((not (fx= (fxand f 16) 0))
+           (read-coords-q12-x! (i32-vec-set xy (fx+ i 1) (fxor (fxshl qcur 1) (fxand f 1)))
+                               data flags pos gend (fx+ i 1) npts m off2 cur qcur))
+          (t (let ((npos (fx+ pos 2)))
+               (if (fx> npos gend) (i32-vec-set xy 0 -1)
+                 (let* ((u (bytes-u16be-at data pos))
+                        (ncur (fx+ cur (if (fx>= u 32768) (fx- u 65536) u)))
+                        (nq (q12-coord-1-m ncur m off2)))
+                   (read-coords-q12-x! (i32-vec-set xy (fx+ i 1) (fxor (fxshl nq 1) (fxand f 1)))
+                                       data flags npos gend (fx+ i 1) npts m off2 ncur nq)))))))))
 
   ;; Fused delta-decode + axis-aligned Q12 Y transform into `!i32-vec` `xy[npts+1..2*npts+1)` (`__pwf`).
   (def- read-coords-q12-y! ((xy !i32-vec) (data str) (flags &u8-vec) (pos i64) (gend i64)
@@ -1151,18 +1159,24 @@
     (if (fx>= i npts)
       (i32-vec-set xy 0 pos)
       (let ((f (u8-vec-ref flags (fx+ i 4))))
-        (if (and (fx= (fxand f 4) 0) (not (fx= (fxand f 32) 0)))
-          (read-coords-q12-y! (i32-vec-set xy (fx+ (fx+ npts 1) i) qcur)
-                              data flags pos gend (fx+ i 1) npts m off2 cur qcur)
-          (let* ((short (not (fx= (fxand f 4) 0)))
-                 (npos (fx+ pos (if short 1 2))))
-            (if (fx> npos gend) (i32-vec-set xy 0 -1)
-              (let* ((ncur (if short
-                             (let ((b (byte data pos))) (if (not (fx= (fxand f 32) 0)) (fx+ cur b) (fx- cur b)))
-                             (let ((u (bytes-u16be-at data pos))) (fx+ cur (if (fx>= u 32768) (fx- u 65536) u)))))
-                     (nq (q12-coord-1-m ncur m off2)))
-                (read-coords-q12-y! (i32-vec-set xy (fx+ (fx+ npts 1) i) nq)
-                                    data flags npos gend (fx+ i 1) npts m off2 ncur nq))))))))
+        (cond
+          ((not (fx= (fxand f 4) 0))
+           (if (fx>= pos gend) (i32-vec-set xy 0 -1)
+             (let* ((b (byte data pos))
+                    (ncur (if (not (fx= (fxand f 32) 0)) (fx+ cur b) (fx- cur b)))
+                    (nq (q12-coord-1-m ncur m off2)))
+               (read-coords-q12-y! (i32-vec-set xy (fx+ (fx+ npts 1) i) nq)
+                                   data flags (fx+ pos 1) gend (fx+ i 1) npts m off2 ncur nq))))
+          ((not (fx= (fxand f 32) 0))
+           (read-coords-q12-y! (i32-vec-set xy (fx+ (fx+ npts 1) i) qcur)
+                               data flags pos gend (fx+ i 1) npts m off2 cur qcur))
+          (t (let ((npos (fx+ pos 2)))
+               (if (fx> npos gend) (i32-vec-set xy 0 -1)
+                 (let* ((u (bytes-u16be-at data pos))
+                        (ncur (fx+ cur (if (fx>= u 32768) (fx- u 65536) u)))
+                        (nq (q12-coord-1-m ncur m off2)))
+                   (read-coords-q12-y! (i32-vec-set xy (fx+ (fx+ npts 1) i) nq)
+                                       data flags npos gend (fx+ i 1) npts m off2 ncur nq)))))))))
 
   ;; Transform all `npts` coordinates in `xy` (X at 1..1+npts, Y at yoff..yoff+npts) in-place to clamped Q12, packing `on` into X.
   (def- q12-xform-xy! ((xy !i32-vec) (flags &u8-vec) (i i64) (npts i64) (yoff i64)
@@ -1220,57 +1234,47 @@
             ((fx>= cap 65541) ed)
             (t (i64-vec-set ed 0 -1)))))))
 
+  ;; Cold deep subdivision (`d >= 39322` or low `rem-e`) kept out of `q12-quad!` to avoid BMI2 `shlx` cloning & register spills.
+  (def- q12-quad-deep! ((ed !i64-vec) (pos i64) (d i64) (x0 i64) (y0 i64) (qx i64) (qy i64) (x1 i64) (y1 i64) (cx i64) (cy i64)) -> !i64-vec
+    (let* ((rem-e (fxshr (fx- 65541 pos) 2)) (cap (i64-vec-len ed))
+           (sh (cond ((fx< d 9830) 1) ((fx< d 39322) 2) ((fx< d 157286) 3) (t 4)))
+           (n (fxshl 1 sh)) (sh2 (fxshl sh 1)) (kmax (if (fx< rem-e n) rem-e n)) (need (fx+ pos (fxshl kmax 2))))
+      (if (fx> need cap) (i64-vec-set ed 0 -1)
+        (let ((sh1 (fx+ sh 1)))
+          (q12-quad-fast! ed pos (fxshl x0 sh2) (fxshl y0 sh2)
+                          (fx+ (fxshl (fx- qx x0) sh1) cx) (fx+ (fxshl (fx- qy y0) sh1) cy)
+                          (fxshl cx 1) (fxshl cy 1) x0 y0 kmax sh2)))))
+
   ;; Emit flattened Q12 quadratic Bezier `(x0, y0) -> packed oxy -> (x1, y1)` in 6 GPRs (zero TLS spill, 100% NOGC `__pwf`).
-  ;; Zero-loop bit-exact fast paths for sh=0 (1 edge), sh=1 (2 edges), sh=2 (4 edges); sets `ed[0] = -1` on rare cap overflow.
+  ;; Zero-loop bit-exact fast paths for sh=0 (1 edge), sh=1 (2 edges), sh=2 (4 edges); cold `sh>=3` delegated to `q12-quad-deep!`.
   (def- q12-quad! ((ed !i64-vec) (x0 i64) (y0 i64) (oxy i64) (x1 i64) (y1 i64)) -> !i64-vec
-    (let* ((qx (fx- (fxshr oxy 28) 67108864))
-           (qy (fx- (fxand oxy 268435455) 67108864))
-           (cx (fx- (fx+ x0 x1) (fxshl qx 1)))
-           (cy (fx- (fx+ y0 y1) (fxshl qy 1)))
-           (adx (q12-abs cx)) (ady (q12-abs cy))
-           (d (if (fx> adx ady) adx ady)))
+    (let* ((qx (fx- (fxshr oxy 28) 67108864)) (qy (fx- (fxand oxy 268435455) 67108864))
+           (cx (fx- (fx+ x0 x1) (fxshl qx 1))) (cy (fx- (fx+ y0 y1) (fxshl qy 1)))
+           (adx (q12-abs cx)) (ady (q12-abs cy)) (d (if (fx> adx ady) adx ady)))
       (if (fx< d 2458)
         (q12-push-edge! ed x0 y0 x1 y1)
         (let ((pos (i64-vec-ref ed 0)))
-          (if (fx< pos 0)
-            ed
+          (if (fx< pos 0) ed
             (let ((rem-e (fxshr (fx- 65541 pos) 2)) (cap (i64-vec-len ed)))
               (cond
                 ((fx<= rem-e 0) ed)
                 ((and (fx< d 9830) (fx>= rem-e 2))
                  (let ((need (fx+ pos 8)))
-                   (if (fx> need cap)
-                     (i64-vec-set ed 0 -1)
-                     (let* ((mx (fxshr (fx+ (fx+ x0 x1) (fxshl qx 1)) 2))
-                            (my (fxshr (fx+ (fx+ y0 y1) (fxshl qy 1)) 2))
+                   (if (fx> need cap) (i64-vec-set ed 0 -1)
+                     (let* ((mx (fxshr (fx+ (fx+ x0 x1) (fxshl qx 1)) 2)) (my (fxshr (fx+ (fx+ y0 y1) (fxshl qy 1)) 2))
                             ((ed2 !i64-vec) (q12-put-edge! (q12-put-edge! ed (fx+ pos 4) mx my x1 y1) pos x0 y0 mx my)))
                        (i64-vec-set ed2 0 need)))))
                 ((and (fx< d 39322) (fx>= rem-e 4))
                  (let ((need (fx+ pos 16)))
-                   (if (fx> need cap)
-                     (i64-vec-set ed 0 -1)
-                     (let* ((q6x (fxshl (fx+ qx (fxshl qx 1)) 1))
-                            (q6y (fxshl (fx+ qy (fxshl qy 1)) 1))
-                            (p1x (fxshr (fx+ (fx+ (fx+ x0 (fxshl x0 3)) q6x) x1) 4))
-                            (p1y (fxshr (fx+ (fx+ (fx+ y0 (fxshl y0 3)) q6y) y1) 4))
-                            (p2x (fxshr (fx+ (fx+ x0 x1) (fxshl qx 1)) 2))
-                            (p2y (fxshr (fx+ (fx+ y0 y1) (fxshl qy 1)) 2))
-                            (p3x (fxshr (fx+ (fx+ x0 q6x) (fx+ x1 (fxshl x1 3))) 4))
-                            (p3y (fxshr (fx+ (fx+ y0 q6y) (fx+ y1 (fxshl y1 3))) 4))
+                   (if (fx> need cap) (i64-vec-set ed 0 -1)
+                     (let* ((q6x (fxshl (fx+ qx (fxshl qx 1)) 1)) (q6y (fxshl (fx+ qy (fxshl qy 1)) 1))
+                            (p1x (fxshr (fx+ (fx+ (fx+ x0 (fxshl x0 3)) q6x) x1) 4)) (p1y (fxshr (fx+ (fx+ (fx+ y0 (fxshl y0 3)) q6y) y1) 4))
+                            (p2x (fxshr (fx+ (fx+ x0 x1) (fxshl qx 1)) 2)) (p2y (fxshr (fx+ (fx+ y0 y1) (fxshl qy 1)) 2))
+                            (p3x (fxshr (fx+ (fx+ x0 q6x) (fx+ x1 (fxshl x1 3))) 4)) (p3y (fxshr (fx+ (fx+ y0 q6y) (fx+ y1 (fxshl y1 3))) 4))
                             ((ed2 !i64-vec) (q12-put-edge! (q12-put-edge! ed (fx+ pos 12) p3x p3y x1 y1) (fx+ pos 8) p2x p2y p3x p3y))
                             ((ed3 !i64-vec) (q12-put-edge! (q12-put-edge! ed2 (fx+ pos 4) p1x p1y p2x p2y) pos x0 y0 p1x p1y)))
                        (i64-vec-set ed3 0 need)))))
-                (t
-                 (let* ((sh (cond ((fx< d 9830) 1) ((fx< d 39322) 2) ((fx< d 157286) 3) (t 4)))
-                        (n (fxshl 1 sh)) (sh2 (fxshl sh 1))
-                        (kmax (if (fx< rem-e n) rem-e n))
-                        (need (fx+ pos (fxshl kmax 2))))
-                   (if (fx> need cap)
-                     (i64-vec-set ed 0 -1)
-                     (let ((sh1 (fx+ sh 1)))
-                       (q12-quad-fast! ed pos (fxshl x0 sh2) (fxshl y0 sh2)
-                                       (fx+ (fxshl (fx- qx x0) sh1) cx) (fx+ (fxshl (fx- qy y0) sh1) cy)
-                                       (fxshl cx 1) (fxshl cy 1) x0 y0 kmax sh2))))))))))))
+                (t (q12-quad-deep! ed pos d x0 y0 qx qy x1 y1 cx cy)))))))))
 
   ;; Close contour from `(cx, cy)` back to `(sx, sy)` when non-degenerate (`__pwf`).
   (def- q12-close! ((ed !i64-vec) (cx i64) (cy i64) (sx i64) (sy i64)) -> !i64-vec
@@ -1361,15 +1365,15 @@
 
   ;; Decode simple glyph component `data[goff..gend)` into Q12 edge buffer `ed`; packs `end | (new-rem-pts << 20)` in `ed[0]`.
   (def- q12-simple! ((font TtfFont) (goff i64) (gend i64) (nc i64) (mt i64-vec) (rem-pts i64) (ed !i64-vec)) -> !i64-vec
-    (let* ((xy (q12-decode-xy! font goff gend nc (i64-vec-ref mt 0) (i64-vec-ref mt 1) (i64-vec-ref mt 2) (i64-vec-ref mt 3)
-                               (fx+ (i64-vec-ref mt 4) 2048) (fx+ (i64-vec-ref mt 5) 2048) rem-pts))
+    (let* ((xy (q12-decode-xy! font goff gend nc (v-at mt 0) (v-at mt 1) (v-at mt 2) (v-at mt 3)
+                               (fx+ (v-at mt 4) 2048) (fx+ (v-at mt 5) 2048) rem-pts))
            (npts (i32-vec-ref xy 0)))
       (cond
-        ((fx< npts 0) (i64-vec-set ed 0 -1))
-        ((fx= npts 0) (let ((e0 (i64-vec-ref ed 0))) (i64-vec-set ed 0 (fxor e0 (fxshl rem-pts 20)))))
+        ((fx< npts 0) (v-set! ed 0 -1))
+        ((fx= npts 0) (let ((e0 (i64-vec-ref ed 0))) (v-set! ed 0 (fxor e0 (fxshl rem-pts 20)))))
         (t (let* (((ed1 !i64-vec) (q12-run-contours! ed (ttffont-data font) (fx+ goff 10) xy (fx+ npts 1) nc))
                   (e1 (i64-vec-ref ed1 0)))
-             (i64-vec-set ed1 0 (fxor e1 (fxshl (fx- rem-pts npts) 20))))))))
+             (v-set! ed1 0 (fxor e1 (fxshl (fx- rem-pts npts) 20))))))))
 
   ;; Multiply one linear component `(x1*x2 + y1*y2) >> 14` clamped to `+/- 2^28`.
   (def- q12-mmul ((x1 i64) (y1 i64) (x2 i64) (y2 i64)) -> i64
@@ -1379,9 +1383,9 @@
   (def- q12-comp-xform ((data str) (pos i64) (gend i64) (flags i64) (mt i64-vec) (dx i64) (dy i64)) -> (? (pair i64-vec i64))
     (let ((need (cond ((not (fx= (fxand flags 8) 0)) 2) ((not (fx= (fxand flags 64) 0)) 4) ((not (fx= (fxand flags 128) 0)) 8) (t 0))))
       (if (fx> (fx+ pos need) gend) nil
-        (let* ((a1 (i64-vec-ref mt 0)) (b1 (i64-vec-ref mt 1)) (c1 (i64-vec-ref mt 2)) (d1 (i64-vec-ref mt 3))
-               (ne (q12-clamp (fx+ (fx+ (fx* a1 dx) (fx* c1 dy)) (i64-vec-ref mt 4)) -274877906944 274877906944))
-               (nf (q12-clamp (fx+ (fx+ (fx* b1 dx) (fx* d1 dy)) (i64-vec-ref mt 5)) -274877906944 274877906944)))
+        (let* ((a1 (v-at mt 0)) (b1 (v-at mt 1)) (c1 (v-at mt 2)) (d1 (v-at mt 3))
+               (ne (q12-clamp (fx+ (fx+ (fx* a1 dx) (fx* c1 dy)) (v-at mt 4)) -274877906944 274877906944))
+               (nf (q12-clamp (fx+ (fx+ (fx* b1 dx) (fx* d1 dy)) (v-at mt 5)) -274877906944 274877906944)))
           (if (fx= need 0)
             (cons (q24-mat a1 b1 c1 d1 ne nf) pos)
             (let* ((ai (i16be data pos))
@@ -1461,9 +1465,9 @@
                                          (ttflimits-max-points lim)))
                      (npts (i32-vec-ref xy 0)))
                 (if (fx<= npts 0) (i64-vec-make 1 5)
-                  (let* ((np4 (fx+ npts 4))
-                         (cap0 (fx+ 5 (if (fx> sc 262144) (fx+ (fxshl np4 3) (fxshl np4 2)) (fxshl np4 3))))
-                         (cap (cond ((fx< cap0 69) 69) ((fx> cap0 525) 525) (t cap0)))
+                  (let* ((np2 (fx+ npts 2))
+                         (cap0 (fx+ 5 (if (fx> sc 262144) (fxshl np2 3) (fx+ (fxshl np2 2) (fxshl np2 1)))))
+                         (cap (cond ((fx< cap0 45) 45) ((fx> cap0 525) 525) (t cap0)))
                          ((ed !i64-vec) (i64-vec-set (i64-vec-make cap 0) 0 5)))
                     (q12-finalize-bbox! (q12-run-contours! ed (ttffont-data lf) (fx+ goff 10) xy (fx+ npts 1) nc)))))
               (let* ((mt (q24-mat sc 0 0 (fx- 0 sc) (fxshl ox-q12 12) (fxshl oy-q12 12)))

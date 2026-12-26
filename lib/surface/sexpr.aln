@@ -200,13 +200,13 @@
                      (fxand (fx+ u4--lo 1061109567) (fxxor (fx+ u4--lo 623191333) 2155905152)))
               2155905152)))
 
-  ;; Tail-recursively folds ASCII A-Z bytes into a strbuf.
-  (def- fold-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+  ;; Tail-recursively folds ASCII A-Z bytes into affine !strbuf (`sb` arg 0 -> `__pwf`).
+  (def- fold-loop ((sb !strbuf) (s str) (i i64) (n i64)) -> str
     (if (fx>= i n)
       (strbuf-to-str sb)
       (let* ((cc (byte s i))
              (lo (if (and (fx>= cc 65) (fx<= cc 90)) (fx+ cc 32) cc)))
-        (fold-loop s (fx+ i 1) n (strbuf-push-byte! sb lo)))))
+        (fold-loop (strbuf-push-byte! sb lo) s (fx+ i 1) n))))
 
   ;; Folds ASCII uppercase A-Z to lowercase a-z with zero-alloc inline 0..7B pure-fixnum and 8B SWAR fast paths.
   (def sym-ascii-fold ((s str)) -> str
@@ -216,38 +216,31 @@
         ((fx<= n 3)
          (let ((b0 (byte s 0)))
            (cond
-             ((and (fx>= b0 65) (fx<= b0 90))
-              (fold-loop s 0 n (strbuf-new n)))
+             ((and (fx>= b0 65) (fx<= b0 90)) (fold-loop (strbuf-new n) s 0 n))
              ((fx= n 1) s)
              (t
               (let ((b1 (byte s 1)))
                 (cond
-                  ((and (fx>= b1 65) (fx<= b1 90))
-                   (fold-loop s 1 n (strbuf-push-byte! (strbuf-new n) b0)))
+                  ((and (fx>= b1 65) (fx<= b1 90)) (fold-loop (strbuf-push-byte! (strbuf-new n) b0) s 1 n))
                   ((fx= n 2) s)
                   (t
                    (let ((b2 (byte s 2)))
                      (if (and (fx>= b2 65) (fx<= b2 90))
-                       (fold-loop s 2 n (strbuf-push-byte! (strbuf-push-byte! (strbuf-new n) b0) b1))
+                       (fold-loop (strbuf-push-byte! (strbuf-push-byte! (strbuf-new n) b0) b1) s 2 n)
                        s)))))))))
         ((fx<= n 7)
          (let ((h0 (upper4-hit (bytes-u32-at s 0))))
            (if (not (fx= h0 0))
-             (let* ((hit (fxshr (i64-ctz h0) 3))
-                    ((sb !strbuf) (strbuf-push-slice! (strbuf-new n) s 0 hit)))
-               (fold-loop s hit n sb))
+             (let ((hit (fxshr (i64-ctz h0) 3)))
+               (fold-loop (strbuf-push-slice! (strbuf-new n) s 0 hit) s hit n))
              (let ((h1 (upper4-hit (bytes-u32-at s (fx- n 4)))))
-               (if (fx= h1 0)
-                 s
-                 (let* ((hit (fx+ (fx- n 4) (fxshr (i64-ctz h1) 3)))
-                        ((sb !strbuf) (strbuf-push-slice! (strbuf-new n) s 0 hit)))
-                   (fold-loop s hit n sb)))))))
+               (if (fx= h1 0) s
+                 (let ((hit (fx+ (fx- n 4) (fxshr (i64-ctz h1) 3))))
+                   (fold-loop (strbuf-push-slice! (strbuf-new n) s 0 hit) s hit n)))))))
         (t
          (let ((hit (find-upper s 0 n)))
-           (if (fx= hit n)
-             s
-             (let (((sb !strbuf) (strbuf-push-slice! (strbuf-new n) s 0 hit)))
-               (fold-loop s hit n sb))))))))
+           (if (fx= hit n) s
+             (fold-loop (strbuf-push-slice! (strbuf-new n) s 0 hit) s hit n)))))))
 
   ;; Maps a 4-bit nibble (0..15) to its lowercase ASCII hex byte code.
   (def- hex-nibble ((v i64)) -> i64
@@ -328,7 +321,7 @@
 
   ;; Checks whether an already ASCII-folded symbol name f requires |...| bar-quoting.
   (def- sym-needs-bar-folded-p ((f str)) -> bool
-    (let* ((n (len f))
+    (let* ((n (string-length f))
            (cc (if (fx= n 0) 0 (byte f 0))))
       (or (fx= n 0)
           (fx= cc 35)
@@ -368,28 +361,24 @@
   (def encode-sym ((s str)) -> str
     (encode-sym-folded (sym-ascii-fold s)))
 
-  ;; Pushes one .alh-encoded byte into sb, using \xHH for control bytes < 32 or 127.
+  ;; Pushes one .alh-encoded byte into sb (`sb` arg 0 -> `__pwf`, inline u16 escapes).
   (def- push-al-str-byte! ((sb !strbuf) (cc i64)) -> !strbuf
     (cond
-      ((fx= cc 92) (strbuf-push-str! sb "\\\\"))
-      ((fx= cc 34) (strbuf-push-str! sb "\\\""))
-      ((fx= cc 10) (strbuf-push-str! sb "\\n"))
-      ((fx= cc 13) (strbuf-push-str! sb "\\r"))
-      ((fx= cc 9) (strbuf-push-str! sb "\\t"))
+      ((fx= cc 92) (strbuf-push-u16! sb 23644))
+      ((fx= cc 34) (strbuf-push-u16! sb 8796))
+      ((fx= cc 10) (strbuf-push-u16! sb 28252))
+      ((fx= cc 13) (strbuf-push-u16! sb 29276))
+      ((fx= cc 9) (strbuf-push-u16! sb 29788))
       ((or (fx< cc 32) (fx= cc 127))
-       (let* (((sb1 !strbuf) (strbuf-push-str! sb "\\x"))
-              ((sb2 !strbuf) (strbuf-push-byte! sb1 (hex-nibble (fxand (fxshr cc 4) 15)))))
-         (strbuf-push-byte! sb2 (hex-nibble (fxand cc 15)))))
+       (strbuf-push-u32! sb (fxor 30812 (fxor (fxshl (hex-nibble (fxand (fxshr cc 4) 15)) 16)
+                                              (fxshl (hex-nibble (fxand cc 15)) 24)))))
       (t (strbuf-push-byte! sb cc))))
 
-  ;; Finds the next byte requiring escaping in encode-str.
+  ;; Finds the next byte requiring escaping in encode-str using SIMD `bytes-find-json-special` + DEL check.
   (def- al-str-run ((s str) (i i64) (n i64)) -> i64
-    (if (fx>= i n)
-      i
-      (let ((cc (byte s i)))
-        (if (or (fx< cc 32) (fx= cc 127) (fx= cc 34) (fx= cc 92))
-          i
-          (al-str-run s (fx+ i 1) n)))))
+    (let* ((j (bytes-find-json-special s i n))
+           (d (bytes-find-byte-in s i j 127)))
+      (if (fx>= d 0) d j)))
 
   ;; Tail-recursively pushes .alh-escaped string bytes into sb.
   (def- push-al-str! ((sb !strbuf) (s str) (i i64) (n i64)) -> !strbuf
@@ -399,28 +388,28 @@
         (strbuf-push-byte! sb1 34)
         (push-al-str! (push-al-str-byte! sb1 (byte s e)) s (fx+ e 1) n))))
 
-  ;; Encodes s as a double-quoted string with \\, \", \n, \r, \t, and \xHH for control bytes < 32 / 127.
+  ;; Encodes s as a double-quoted string with \\, \", \n, \r, \t, and \xHH for control bytes < 32 / 127 (zero-alloc `""`).
   (def encode-str ((s str)) -> str
-    (let ((n (len s)))
-      (strbuf-to-str (push-al-str! (strbuf-push-byte! (strbuf-new (fx+ n 2)) 34) s 0 n))))
+    (let ((n (string-length s)))
+      (if (fx= n 0) "\"\""
+        (strbuf-to-str (push-al-str! (strbuf-push-byte! (strbuf-new (fx+ n 2)) 34) s 0 n)))))
 
-  ;; Finds the next byte needing .aln string escaping (matching xa-std-escape-str).
+  ;; Finds the next byte needing .aln string escaping via SIMD `bytes-find-json-special` (matching xa-std-escape-str).
   (def- aln-str-run ((s str) (i i64) (n i64)) -> i64
-    (if (fx>= i n)
-      i
-      (let ((cc (byte s i)))
-        (if (or (fx= cc 92) (fx= cc 34) (fx= cc 10) (fx= cc 9) (fx= cc 13))
-          i
-          (aln-str-run s (fx+ i 1) n)))))
+    (if (fx>= i n) n
+      (let ((j (bytes-find-json-special s i n)))
+        (if (fx>= j n) n
+          (let ((cc (byte s j)))
+            (if (or (fx= cc 92) (fx= cc 34) (fx= cc 10) (fx= cc 9) (fx= cc 13)) j (aln-str-run s (fx+ j 1) n)))))))
 
-  ;; Pushes one .aln string escape into sb (matching parse-lisp's xa-std-unesc exactly).
+  ;; Pushes one .aln string escape into sb (inline u16 stores matching parse-lisp's xa-std-unesc exactly).
   (def- push-aln-str-esc! ((sb !strbuf) (cc i64)) -> !strbuf
     (cond
-      ((fx= cc 92) (strbuf-push-str! sb "\\\\"))
-      ((fx= cc 34) (strbuf-push-str! sb "\\\""))
-      ((fx= cc 10) (strbuf-push-str! sb "\\n"))
-      ((fx= cc 9) (strbuf-push-str! sb "\\t"))
-      (t (strbuf-push-str! sb "\\r"))))
+      ((fx= cc 92) (strbuf-push-u16! sb 23644))
+      ((fx= cc 34) (strbuf-push-u16! sb 8796))
+      ((fx= cc 10) (strbuf-push-u16! sb 28252))
+      ((fx= cc 9) (strbuf-push-u16! sb 29788))
+      (t (strbuf-push-u16! sb 29276))))
 
   ;; Tail-recursively pushes a parse-lisp-safe .aln string literal into sb.
   (def- push-aln-str! ((sb !strbuf) (s str) (i i64) (n i64)) -> !strbuf
@@ -438,13 +427,14 @@
 
   ;; ---- One-Reader-compliant span and comment-preserving S-expression parser ----
 
-  ;; Updates (line, col) across a slice s[i..end) that may contain newlines.
+  ;; Updates (line, col) across a slice s[i..end) via SIMD `bytes-find-byte-in` on LF.
   (def- advance-pos ((s str) (i i64) (end i64) (line i64) (col i64)) -> (values i64 i64)
-    (cond
-      ((fx>= i end) (values line col))
-      ((fx= (byte s i) 10)
-       (advance-pos s (fx+ i 1) end (fx+ line 1) 1))
-      (t (advance-pos s (fx+ i 1) end line (fx+ col 1)))))
+    (if (fx>= i end)
+      (values line col)
+      (let ((nl (bytes-find-byte-in s i end 10)))
+        (if (fx< nl 0)
+          (values line (fx+ col (fx- end i)))
+          (advance-pos s (fx+ nl 1) end (fx+ line 1) 1)))))
 
   ;; Scans a bare atom (4B SWAR fast-skip over lowercase `[97..127]` runs) tracking A-Z: returns `end | (has-up ? (1<<40) : 0)`.
   (def- scan-atom-pk ((s str) (idx i64) (n i64) (up i64)) -> i64
@@ -558,10 +548,13 @@
                (values n line (fx+ col (fx- n idx)) (reverse (cons c acc))))))
           (t (values idx line col (if (null acc) nil (reverse acc))))))))
 
-  ;; Scans horizontal spaces/tabs after a completed datum, returning end index (jcol = col + (j - idx)).
+  ;; Scans horizontal spaces/tabs after a completed datum using 8-space/4-space SWAR skip (jcol = col + (j - idx)).
   (def- scan-horiz-ws ((s str) (idx i64) (n i64)) -> i64
-    (if (fx>= idx n) idx
-      (let ((cc (byte s idx))) (if (or (fx= cc 32) (fx= cc 9)) (scan-horiz-ws s (fx+ idx 1) n) idx))))
+    (cond
+      ((and (fx<= (fx+ idx 8) n) (u64= (bytes-u64-at s idx) 2314885530818453536)) (scan-horiz-ws s (fx+ idx 8) n))
+      ((and (fx<= (fx+ idx 4) n) (fx= (bytes-u32-at s idx) 538976288)) (scan-horiz-ws s (fx+ idx 4) n))
+      ((fx>= idx n) idx)
+      (t (let ((cc (byte s idx))) (if (or (fx= cc 32) (fx= cc 9)) (scan-horiz-ws s (fx+ idx 1) n) idx)))))
 
   ;; Reads an optional same-line trailing ';' comment without consuming the terminating LF.
   (def- read-trail-comment ((s str) (idx i64) (n i64) (line i64) (col i64)) -> (values i64 i64 i64 list)
@@ -734,29 +727,42 @@
     (flead list)
     (pfdepth i64))
 
-  ;; Attaches a trailing comment onto a finished wrapped node (drops dead `shebang` TLS spill on every token).
+  ;; Attaches a trailing comment onto a finished wrapped node (direct non-ws/1-sp/LF fast paths skip scan-horiz-ws).
   (def- attach-and-continue ((s str) (idx i64) (n i64) (line i64) (col i64) (node SNodeRec)
                              (items list) (kind i64) (parents list) (fdepth i64)) -> (tuple sym any)
-    (let* ((j (scan-horiz-ws s idx n))
-           (jcol (fx+ col (fx- j idx))))
-      (if (fx>= j n)
-        (parse-loop s j n line jcol nil (cons node items) nil (fxor kind (snode-child-cmt-bit node)) parents fdepth 0)
-        (let ((cj (byte s j)))
+    (let ((k1 (fxor kind (snode-child-cmt-bit node))))
+      (if (fx>= idx n)
+        (parse-loop s idx n line col nil (cons node items) nil k1 parents fdepth 0)
+        (let ((c0 (byte s idx)))
           (cond
-            ((fx= cj 59)
-             (bind ((eol i64) c) (read-line-comment s j n line jcol)
-               (let ((node2 (snode-with-trail node (list-cat (snoderec-trail node) (list c)))))
-                 (parse-loop s eol n line (fx+ jcol (fx- eol j)) nil (cons node2 items) nil (fxor kind 1073741824) parents fdepth 0))))
-            ((fx> cj 32)
-             (parse-tok s j n line jcol nil (cons node items) nil (fxor kind (snode-child-cmt-bit node)) parents fdepth 0))
-            ((fx= cj 10)
-             (let* ((j1 (fx+ j 1)) (k (scan-horiz-ws s j1 n)) (k1 (fxor kind (snode-child-cmt-bit node))))
-               (if (and (fx< k n)
-                        (let ((ck (byte s k))) (and (fx> ck 32) (not (fx= ck 59)))))
+            ((and (fx> c0 32) (not (fx= c0 59)))
+             (parse-tok s idx n line col nil (cons node items) nil k1 parents fdepth 0))
+            ((and (fx= c0 32) (fx< (fx+ idx 1) n)
+                  (let ((c1 (byte s (fx+ idx 1)))) (and (fx> c1 32) (not (fx= c1 59)))))
+             (parse-tok s (fx+ idx 1) n line (fx+ col 1) nil (cons node items) nil k1 parents fdepth 0))
+            ((fx= c0 10)
+             (let* ((j1 (fx+ idx 1)) (k (scan-horiz-ws s j1 n)))
+               (if (and (fx< k n) (let ((ck (byte s k))) (and (fx> ck 32) (not (fx= ck 59)))))
                  (parse-tok s k n (fx+ line 1) (fx+ 1 (fx- k j1)) nil (cons node items) nil k1 parents fdepth 0)
                  (parse-loop s j1 n (fx+ line 1) 1 t (cons node items) nil k1 parents fdepth 0))))
             (t
-             (parse-loop s j n line jcol nil (cons node items) nil (fxor kind (snode-child-cmt-bit node)) parents fdepth 0)))))))
+             (let* ((j (scan-horiz-ws s idx n)) (jcol (fx+ col (fx- j idx))))
+               (if (fx>= j n)
+                 (parse-loop s j n line jcol nil (cons node items) nil k1 parents fdepth 0)
+                 (let ((cj (byte s j)))
+                   (cond
+                     ((fx= cj 59)
+                      (bind ((eol i64) c) (read-line-comment s j n line jcol)
+                        (let ((node2 (snode-with-trail node (list-cat (snoderec-trail node) (list c)))))
+                          (parse-loop s eol n line (fx+ jcol (fx- eol j)) nil (cons node2 items) nil (fxor kind 1073741824) parents fdepth 0))))
+                     ((fx> cj 32)
+                      (parse-tok s j n line jcol nil (cons node items) nil k1 parents fdepth 0))
+                     ((fx= cj 10)
+                      (let* ((j1 (fx+ j 1)) (k (scan-horiz-ws s j1 n)))
+                        (if (and (fx< k n) (let ((ck (byte s k))) (and (fx> ck 32) (not (fx= ck 59)))))
+                          (parse-tok s k n (fx+ line 1) (fx+ 1 (fx- k j1)) nil (cons node items) nil k1 parents fdepth 0)
+                          (parse-loop s j1 n (fx+ line 1) 1 t (cons node items) nil k1 parents fdepth 0))))
+                     (t (parse-loop s j n line jcol nil (cons node items) nil k1 parents fdepth 0))))))))))))
 
   ;; Handles ')' closure inside parse-loop, validating balance, quotes, and vector dotted pairs.
   (def- handle-rparen ((s str) (next i64) (n i64) (line i64) (ncol i64) (lead list)
@@ -833,7 +839,9 @@
            (if (fx> nd 512)
              (vec 'err "nesting depth exceeds maximum (512)")
              (let ((fr (make-parseframe kind items pfx idx1 line1 col1 lead fdepth)))
-               (parse-loop s next n line1 ncol nil nil nil 1 (cons fr parents) nd 0)))))
+               (if (and (fx< next n) (let ((c1 (byte s next))) (and (fx> c1 32) (not (fx= c1 59)))))
+                 (parse-tok s next n line1 ncol nil nil nil 1 (cons fr parents) nd 0)
+                 (parse-loop s next n line1 ncol nil nil nil 1 (cons fr parents) nd 0))))))
         ((fx= cc 41)
          (handle-rparen s next n line1 ncol lead items pfx kind parents))
         ((and (fx= cc 35) (fx< next n) (fx= (byte s next) 40))
