@@ -4480,10 +4480,13 @@
       (ra run-modes "git_scale bombs/cycles/deep-chains and scale gates" "tests/stdlib/net/git_scale_test.aln" ("--strict-types" "--caps" "io")
         "GIT_SCALE_OK" (o1 o2))
       (ra run-git-oracle-modes all)))
-    ;; Section flatbuffers: zero-caps compile check of flatbuffers, then its suite in every mode and on AArch64.
+    ;; Section flatbuffers: zero-caps compile check of flatbuffers, then its suite and Wave-8A regression suite in every mode, AArch64, and Wasm32 compact/no-tail-call.
     (sec "flatbuffers" '((rat run-pdf-compiles ("data.flatbuffers"))
       (ra run-modes "flatbuffers --strict-types --caps none" "tests/stdlib/codec/flatbuffers_test.aln" strict "ALL_TESTS_PASSED" all)
-      (rat run-pure-a64 "flatbuffers" "tests/stdlib/codec/flatbuffers_test.aln")))
+      (ra run-modes "flatbuffers_w8a --strict-types --caps none" "tests/stdlib/codec/flatbuffers_w8a_test.aln" strict "ALL_TESTS_PASSED" all)
+      (rat run-pure-wasm32-compact "flatbuffers_w8a" "tests/stdlib/codec/flatbuffers_w8a_test.aln")
+      (rat run-pure-a64 "flatbuffers" "tests/stdlib/codec/flatbuffers_test.aln")
+      (rat run-pure-a64 "flatbuffers_w8a" "tests/stdlib/codec/flatbuffers_w8a_test.aln")))
     ;; Section arrow: zero-caps compile checks, the fixture/API and hostile suites in every mode and on AArch64, the
     ;; scale and bomb gates and the pyarrow oracle.
     (sec "arrow" '((rat run-pdf-compiles ("data.arrow_ipc" "data.arrow_ipc_write" "data.arrow_ipc_dump" "data.arrow_ipc_lz4" "data.arrow_ipc_concat"))

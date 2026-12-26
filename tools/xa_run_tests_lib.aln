@@ -261,7 +261,7 @@
       "tests/stdlib/net/git_test.aln" "tests/stdlib/net/git_scale_test.aln" "tests/stdlib/net/git_oracle_test.aln"
       "tests/stdlib/stats/stats_test.aln" "tests/stdlib/stats/stats_numeric_review_test.aln" "tests/core/t22_lib_porting_test.aln"
        "tests/stdlib/data/trees_test.aln"
-      "tests/stdlib/codec/flatbuffers_test.aln" "tests/stdlib/formats/arrow_ipc_test.aln" "tests/stdlib/formats/arrow_ipc_hostile_test.aln"
+      "tests/stdlib/codec/flatbuffers_test.aln" "tests/stdlib/codec/flatbuffers_w8a_test.aln" "tests/stdlib/formats/arrow_ipc_test.aln" "tests/stdlib/formats/arrow_ipc_hostile_test.aln"
       "tests/stdlib/formats/arrow_ipc_oracle_test.aln" "tests/stdlib/formats/arrow_ipc_scale_test.aln"
       "tests/stdlib/formats/arrow_ipc_regress_test.aln"
       "tests/stdlib/formats/pdf_test.aln" "tests/stdlib/formats/pdf_hostile_test.aln" "tests/stdlib/formats/pdf_oracle_test.aln"
