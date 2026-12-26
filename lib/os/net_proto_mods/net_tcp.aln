@@ -252,34 +252,29 @@
   (defmacro csum-u32x4 (s i)
     `(fx+ (fx+ (bytes-u32-at ,s ,i) (bytes-u32-at ,s (fx+ ,i 4)))
           (fx+ (bytes-u32-at ,s (fx+ ,i 8)) (bytes-u32-at ,s (fx+ ,i 12)))))
-  ;; Compact tail-recursive 16B + straight-line 8B/4B/2B/1B tail for < 128 bytes in validated s[i..end).
+  ;; Compact tail-recursive 16B/8B/4B/2B/1B tail for < 128 bytes in validated s[i..end) (zero bind/values, tiny Wasm32!).
   (def- csum-sum-le-tail ((s str) (i i64) (end i64) (acc i64)) -> i64
-    (if (fx<= (fx+ i 16) end)
-      (csum-sum-le-tail s (fx+ i 16) end (fx+ acc (csum-u32x4 s i)))
-      (bind ((i3 i64) (a3 i64))
-        (if (fx<= (fx+ i 8) end)
-          (values (fx+ i 8) (fx+ acc (fx+ (bytes-u32-at s i) (bytes-u32-at s (fx+ i 4)))))
-          (values i acc))
-        (let* ((a4 (if (fx<= (fx+ i3 4) end) (fx+ a3 (bytes-u32-at s i3)) a3))
-               (i4 (if (fx<= (fx+ i3 4) end) (fx+ i3 4) i3))
-               (a5 (if (fx<= (fx+ i4 2) end) (fx+ a4 (bytes-u16-at s i4)) a4))
-               (i5 (if (fx<= (fx+ i4 2) end) (fx+ i4 2) i4)))
-          (if (fx< i5 end) (fx+ a5 (byte s i5)) a5)))))
-  ;; Pure-i64 NOGC-leaf zero-spill 64B (16x u32 sequential accum + hoisted end<=len) LE checksum loop (sum < 2^54 for <= 16 MiB).
-  (def- csum-sum-le-u64-lp ((s str) (i i64) (end i64) (acc i64)) -> i64
     (cond
-      ((or (fx< i 0) (fx> end (len s))) acc)
-      ((fx<= (fx+ i 64) end)
-       (let* ((a1 (fx+ acc (csum-u32x4 s i))) (a2 (fx+ a1 (csum-u32x4 s (fx+ i 16))))
-              (a3 (fx+ a2 (csum-u32x4 s (fx+ i 32)))))
-         (csum-sum-le-u64-lp s (fx+ i 64) end (fx+ a3 (csum-u32x4 s (fx+ i 48))))))
-      (t (csum-sum-le-tail s i end acc))))
+      ((fx<= (fx+ i 16) end) (csum-sum-le-tail s (fx+ i 16) end (fx+ acc (csum-u32x4 s i))))
+      ((fx<= (fx+ i 8) end) (csum-sum-le-tail s (fx+ i 8) end (fx+ acc (fx+ (bytes-u32-at s i) (bytes-u32-at s (fx+ i 4))))))
+      ((fx<= (fx+ i 4) end) (csum-sum-le-tail s (fx+ i 4) end (fx+ acc (bytes-u32-at s i))))
+      ((fx<= (fx+ i 2) end) (csum-sum-le-tail s (fx+ i 2) end (fx+ acc (bytes-u16-at s i))))
+      ((fx< i end) (fx+ acc (byte s i)))
+      (t acc)))
+  ;; Pure-i64 NOGC-leaf zero-spill 128B (32x u32) LE checksum loop (chunk sum < 2^54 for <= 16 MiB, total < 2^58; caller validates [i, end)).
+  (def- csum-sum-le-u64-lp ((s str) (i i64) (end i64) (acc i64)) -> i64
+    (if (fx<= (fx+ i 128) end)
+      (let* ((a1 (fx+ acc (fx+ (csum-u32x4 s i) (csum-u32x4 s (fx+ i 16)))))
+             (a2 (fx+ a1 (fx+ (csum-u32x4 s (fx+ i 32)) (csum-u32x4 s (fx+ i 48)))))
+             (a3 (fx+ a2 (fx+ (csum-u32x4 s (fx+ i 64)) (csum-u32x4 s (fx+ i 80))))))
+        (csum-sum-le-u64-lp s (fx+ i 128) end (fx+ a3 (fx+ (csum-u32x4 s (fx+ i 96)) (csum-u32x4 s (fx+ i 112))))))
+      (csum-sum-le-tail s i end acc)))
   ;; Fold a < 2^58 little-endian one's-complement sum into a big-endian 16-bit sum (0..65535).
   (def- csum-le-to-be16 ((le i64)) -> i64
     (let* ((s1 (fx+ (fxand le 4294967295) (fxshr le 32))) (s2 (fx+ (fxand s1 65535) (fxshr s1 16)))
            (s3 (fx+ (fxand s2 65535) (fxshr s2 16))) (s4 (fx+ (fxand s3 65535) (fxshr s3 16))))
       (fxor (fxshl (fxand s4 255) 8) (fxshr s4 8))))
-  ;; Accumulate big-endian 16-bit one's-complement sum over s[i..end) using 64B zero-bswap LE strides (chunked at 16 MiB).
+  ;; Accumulate big-endian 16-bit one's-complement sum over s[i..end) using 128B zero-bswap LE strides (chunked at 16 MiB).
   (def- csum-sum-range ((s str) (i i64) (end i64) (acc i64)) -> i64
     (if (fx>= i end) acc
       (let* ((rem (fx- end i)) (e1 (if (fx> rem 16777216) (fx+ i 16777216) end)))
@@ -351,12 +346,12 @@
         (t
          (let* ((w3 (rd-u32 raw 12)) (doff-flags (fxshr w3 16))
                 (doff (fxand (fxshr doff-flags 12) 15)) (hdr-len (fxshl doff 2))
-                (resv (fxand doff-flags (TCP-FLAG-RESERVED-MASK))) (flags (fxand doff-flags 63))
-                (w4 (rd-u32 raw 16)) (urg (fxand w4 65535)))
+                (flags (fxand doff-flags 63)) (w4 (rd-u32 raw 16)) (urg (fxand w4 65535)))
            (cond
-             ((or (fx< doff 5) (fx> doff 15) (fx> hdr-len rlen)) (res/Err "ERR_NET_PROTO"))
-             ((not (fx= resv 0)) (res/Err "ERR_NET_PROTO"))
-             ((or (not (fx= (fxand flags (TCP-FLAG-URG)) 0)) (not (fx= urg 0))) (res/Err "ERR_NET_PROTO"))
+             ((or (fx< doff 5) (fx> doff 15) (fx> hdr-len rlen)
+                  (not (fx= (fxor (fxand doff-flags (TCP-FLAG-RESERVED-MASK))
+                                  (fxor (fxand flags (TCP-FLAG-URG)) urg)) 0)))
+              (res/Err "ERR_NET_PROTO"))
              ((not (fx= (tcp-csum-fast family src-ip dst-ip rlen raw 0) 0)) (res/Err "ERR_NET_PROTO"))
              (t
               (let ((mss-opt (if (fx= hdr-len 20) -1 (parse-tcp-opts raw 20 hdr-len -1))))
@@ -373,7 +368,7 @@
   ;; Cold non-canonical-IP / >64MiB fallback for os-net-tcp-build-segment (keeps hot build frame tiny & spill-free!).
   (def- build-segment-slow ((family i64) (src-ip str) (dst-ip str) (b0 i64) (b1 i64) (b2 i64)
                             (b3 i64) (has-mss bool) (m16 i64) (payload str)) -> str
-    (let* (((hb0 !strbuf) (strbuf-new (if has-mss 24 20)))
+    (let* (((hb0 !strbuf) (strbuf-new (if has-mss 25 21)))
            ((hb2 !strbuf) (strbuf-push-u64! (strbuf-push-u64! hb0 (u64-or b0 (u64-shl b1 32))) (u64-or b2 (u64-shl b3 32))))
            ((hb5 !strbuf) (strbuf-push-u32! hb2 0))
            ((hb !strbuf) (if has-mss (strbuf-push-u32! hb5 (bswap32-m (fxor 33816576 m16))) hb5))
@@ -381,7 +376,7 @@
            (csum (if (fx= family 4) (os-net-tcp-checksum-v4 src-ip dst-ip raw0) (os-net-tcp-checksum-v6 src-ip dst-ip raw0))))
       (cat (sub raw0 0 16) (u16-be csum) (sub raw0 18 (len raw0)))))
 
-  ;; Build a wire TCP segment with optional MSS option (when mss-opt > 0) and computed checksum (3-push u64+u64+u32 header + zero-copy freeze).
+  ;; Build a wire TCP segment with optional MSS option (when mss-opt > 0) and computed checksum (3-push u64+u64+u32 header + zero-copy +1B freeze!).
   (def os-net-tcp-build-segment ((family i64) (src-ip str) (dst-ip str)
                                  (src-port i64) (dst-port i64) (seq i64) (ack i64)
                                  (flags i64) (wnd i64) (mss-opt i64) (payload str)) -> str
@@ -403,7 +398,7 @@
       (if (and canon-ip (fx<= tlen pseudo-lim))
         (let* ((csum (tcp-csum-fast family src-ip dst-ip tlen payload hsum))
                (b4 (fxor (fxand (fxshr csum 8) 255) (fxshl (fxand csum 255) 8)))
-               ((sb0 !strbuf) (strbuf-new tlen))
+               ((sb0 !strbuf) (strbuf-new (fx+ tlen 1)))
                ((sb2 !strbuf) (strbuf-push-u64! (strbuf-push-u64! sb0 (u64-or b0 (u64-shl b1 32))) (u64-or b2 (u64-shl b3 32))))
                ((sb5 !strbuf) (if has-mss
                                 (strbuf-push-u64! sb2 (u64-or b4 (u64-shl (bswap32-m (fxor 33816576 m16)) 32)))
@@ -900,18 +895,9 @@
         ;; If pending sequence work remains and peer window is 0, arm ZWP persist.
         ((and (fx> (os-net-tcp-pending-seq-work c) 0) (fx= (tcpconn-snd-wnd c) 0)
               (not (tcpconn-persist-armed c)))
-         (let ((c2 (conn-set-core c (tcpconn-state c) (tcpconn-snd-una c) (tcpconn-snd-nxt c)
-                                  (tcpconn-snd-wnd c) (tcpconn-snd-wl1 c) (tcpconn-snd-wl2 c)
-                                  (tcpconn-max-snd-wnd c) (tcpconn-rcv-nxt c) (tcpconn-rcv-right-edge c)
-                                  (tcpconn-rx-credit-used c) (tcpconn-tx-sent-data c) (tcpconn-tx-acked-data c)
-                                  (tcpconn-tx-buf c) (tcpconn-tx-ranges c) (tcpconn-rx-buf c) (tcpconn-ooo-segs c)
-                                  (tcpconn-srtt-ms c) (tcpconn-rttvar-ms c) (tcpconn-rto-ms c)
-                                  (tcpconn-cwnd c) (tcpconn-ssthresh c) (tcpconn-dup-acks c)
-                                  (tcpconn-last-tx-ms c) (tcpconn-retx-count c) (tcpconn-zwp-count c)
-                                  t (sat-add-ms now-ms (TCP-ZWP-INIT-MS))
-                                  (tcpconn-challenge-win c) (tcpconn-conn-open c) (tcpconn-read-closed c)
-                                  (tcpconn-fin-queued c) (tcpconn-fin-sent c) (tcpconn-peer-fin c)
-                                  (tcpconn-caller-close-witness c) (tcpconn-hs-bytes-used c))))
+         (let ((c2 (conn-with-flags c (tcpconn-state c) t (sat-add-ms now-ms (TCP-ZWP-INIT-MS))
+                                    (tcpconn-conn-open c) (tcpconn-read-closed c) (tcpconn-fin-queued c)
+                                    (tcpconn-fin-sent c) (tcpconn-peer-fin c) (tcpconn-caller-close-witness c))))
            (cons c2 (reverse cmds-rev))))
         (t (cons c (reverse cmds-rev))))))
   ;; Cold queued/multi-segment TX admission path (unreachable self-call marks non-acyclic to prevent inlining into tx-admit-bytes).

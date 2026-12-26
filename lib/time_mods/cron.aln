@@ -1101,8 +1101,9 @@
     (cond
       ((fx>= left 16)
        (let* ((p0 (u64-or t0 (u64-shl (fx+ t0 gap) 32))) (dp (u64-or pstep (u64-shl pstep 32)))
-              ((o4 !strbuf) (push-u64-step4! out p0 dp)))
-         (emit-pair-stride! (push-u64-step4! o4 (u64+ p0 (u64-shl dp 2)) dp) (fx+ t0 (fxshl pstep 3)) gap pstep (fx- left 16))))
+              (p1 (u64+ p0 dp)) (p2 (u64+ p1 dp)) (p3 (u64+ p2 dp))
+              ((o4 !strbuf) (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! out p0) p1) p2) p3)))
+         (emit-pair-stride! (push-u64-step4! o4 (u64+ p3 dp) dp) (fx+ t0 (fxshl pstep 3)) gap pstep (fx- left 16))))
       ((fx>= left 4)
        (let ((p0 (u64-or t0 (u64-shl (fx+ t0 gap) 32))))
          (emit-pair-stride! (strbuf-push-u64! (strbuf-push-u64! out p0) (u64+ p0 (u64-or pstep (u64-shl pstep 32))))
@@ -1152,32 +1153,28 @@
   (def- pack-daily-pairs ((v i32-vec) (j i64) (np i64) (vp !i64-vec)) -> !i64-vec
     (if (fx>= j np) vp
       (let ((k (fxshl j 1))) (pack-daily-pairs v (fx+ j 1) np (i64-vec-set vp j (fxor (i32-vec-ref v k) (fxshl (i32-vec-ref v (fx+ k 1)) 32)))))))
-  ;; Inline end-of-day weekday advance for weekly-emit-pairs-lp! (zero duplicate code, O(1) constant-step for daily/single-weekday).
-  (defmacro cron-next-day! (out vp wwd base rem)
-    `(if (fx<= ,rem 0) ,out
-       (let* ((cd--w (fxshr ,wwd 15)) (cd--wd (fxand ,wwd 7))
-              (cd--st (cond ((fx= cd--w 127) 1) ((fx= (fxand cd--w (fx- cd--w 1)) 0) 7) (t (next-wday-step cd--w cd--wd))))
-              (cd--nw (if (fx= cd--st 7) cd--wd (let ((cd--t (fx+ cd--wd cd--st))) (if (fx>= cd--t 7) (fx- cd--t 7) cd--t)))))
-         (weekly-emit-pairs-lp! ,out ,vp (fxor (fxand ,wwd -8) cd--nw) (fx+ ,base (fx* cd--st 86400)) 0 ,rem))))
-  ;; Compact spill-free multi-day SWAR pair emitter with hoisted np<=len(vp) (zero inner-loop BCE, single b2!).
+  ;; Compact spill-free multi-day SWAR pair emitter with hoisted np<=len(vp) and single end-of-day arm (zero macro bloat!).
   (def- weekly-emit-pairs-lp! ((out !strbuf) (vp i64-vec) (wwd i64) (base i64) (j i64) (left i64)) -> !strbuf
     (let ((np (fxand (fxshr wwd 3) 4095)))
       (cond
-        ((or (fx<= left 0) (fx< j 0) (fx> np (i64-vec-len vp))) out)
+        ((or (fx<= left 0) (fx< j 0) (fx<= np 0) (fx> np (i64-vec-len vp))) out)
+        ((fx>= j np)
+         (let* ((w (fxshr wwd 15)) (wd (fxand wwd 7))
+                (st (cond ((fx= w 127) 1) ((fx= (fxand w (fx- w 1)) 0) 7) (t (next-wday-step w wd))))
+                (nw (if (fx= st 7) wd (let ((t0 (fx+ wd st))) (if (fx>= t0 7) (fx- t0 7) t0)))))
+           (weekly-emit-pairs-lp! out vp (fxor (fxand wwd -8) nw) (fx+ base (fx* st 86400)) 0 left)))
         ((and (fx<= (fx+ j 4) np) (fx>= left 8))
          (let* ((b2 (u64-or base (u64-shl base 32)))
                 ((o2 !strbuf) (strbuf-push-u64! (strbuf-push-u64! out (u64+ b2 (i64-vec-ref vp j))) (u64+ b2 (i64-vec-ref vp (fx+ j 1)))))
                 ((o4 !strbuf) (strbuf-push-u64! (strbuf-push-u64! o2 (u64+ b2 (i64-vec-ref vp (fx+ j 2)))) (u64+ b2 (i64-vec-ref vp (fx+ j 3))))))
-           (if (fx< (fx+ j 4) np) (weekly-emit-pairs-lp! o4 vp wwd base (fx+ j 4) (fx- left 8)) (cron-next-day! o4 vp wwd base (fx- left 8)))))
+           (weekly-emit-pairs-lp! o4 vp wwd base (fx+ j 4) (fx- left 8))))
         ((and (fx<= (fx+ j 2) np) (fx>= left 4))
          (let* ((b2 (u64-or base (u64-shl base 32)))
                 ((o2 !strbuf) (strbuf-push-u64! (strbuf-push-u64! out (u64+ b2 (i64-vec-ref vp j))) (u64+ b2 (i64-vec-ref vp (fx+ j 1))))))
-           (if (fx< (fx+ j 2) np) (weekly-emit-pairs-lp! o2 vp wwd base (fx+ j 2) (fx- left 4)) (cron-next-day! o2 vp wwd base (fx- left 4)))))
-        ((and (fx< j np) (fx>= left 2))
-         (let (((o1 !strbuf) (strbuf-push-u64! out (u64+ (u64-or base (u64-shl base 32)) (i64-vec-ref vp j)))))
-           (if (fx< (fx+ j 1) np) (weekly-emit-pairs-lp! o1 vp wwd base (fx+ j 1) (fx- left 2)) (cron-next-day! o1 vp wwd base (fx- left 2)))))
-        ((fx< j np) (strbuf-push-u32! out (fx+ base (fxand (i64-vec-ref vp j) 4294967295))))
-        (t out))))
+           (weekly-emit-pairs-lp! o2 vp wwd base (fx+ j 2) (fx- left 4))))
+        ((fx>= left 2)
+         (weekly-emit-pairs-lp! (strbuf-push-u64! out (u64+ (u64-or base (u64-shl base 32)) (i64-vec-ref vp j))) vp wwd base (fx+ j 1) (fx- left 2)))
+        (t (strbuf-push-u32! out (fx+ base (fxand (i64-vec-ref vp j) 4294967295)))))))
   ;; Compact 2x-unrolled inner day-slice emitter over v[i..lim) (used for partial first day & odd-vlen schedules).
   (def- weekly-day-u32! ((out !strbuf) (v i32-vec) (base i64) (i i64) (lim i64)) -> !strbuf
     (cond
