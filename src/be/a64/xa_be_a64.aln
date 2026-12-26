@@ -1447,7 +1447,7 @@
     (let ((form (car forms)))
       (if (and (pairp form) (eq (car form) 'lbl))
         (let ((nm (nth 1 form)))
-          (if (or (not (stringp nm)) (has seen nm))
+          (if (or (not (stringp nm)) (has seen nm) (and (eq sec 'text) (string-eq-at nm 0 ".Lbt")))
             (xa-be-a64-obj-collect-defs (cdr forms) sec lbls kind seen acc)
             (let* ((info (get lbls nm)) (off (if (pairp info) (car info) info)))
               (xa-be-a64-obj-collect-defs (cdr forms) sec lbls kind (put seen nm t)

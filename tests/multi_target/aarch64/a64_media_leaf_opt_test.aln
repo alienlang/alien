@@ -361,6 +361,84 @@
               (fx>= (string-find p6 ".Lbt3_f_0" 0) 0))))
     0))
 
+;; Verify `xa-be-a64-compact-tail-bsym` (direct cbr, `--lib` dedup, `tbz` guard, `adr-ldr-w` non-branch census,
+;; `bp-lbls` guard, 2-cycle safety, `bcond`-over-`b` inversion, external C guard, stacked-label drop), `-O2` `'cold`
+;; `k=1` tail-dedup hot-path protection, and `.Lbt*` object-symtab omission on compiled `-O2`/`-Os` objects.
+(def- check-ctb-controls ((compiler str) (od str) (obj-o2 str) (obj-os str)) -> i64 (!io !exec)
+  (let* (;; Positive (`direct-cbr-p = t`): rewrites `bcond` to internal `rt_err_oob` and drops dead `(lbl 10) (b "rt_err_oob")`.
+         (c1 (run-cmd (list compiler "--call" "xa-be-a64-compact-tail-bsym" "--args"
+                            "(((lbl \"f\") (cmp-i 0 0) (bcond \"ne\" 10) (ret) (lbl 10) (b \"rt_err_oob\")) nil t)") "ctb-direct"))
+         (_ (chk "pos ctb direct-cbr rewrites bcond to rt_err_oob and drops dead stub"
+              (and (fx>= (string-find c1 "(bcond \"ne\" \"rt_err_oob\")" 0) 0)
+                   (fx< (string-find c1 "(lbl 10)" 0) 0))))
+         ;; Negative (`direct-cbr-p = nil`, `--lib` mode): dedups duplicate stubs to 10 without cross-atom bcond.
+         (c2 (run-cmd (list compiler "--call" "xa-be-a64-compact-tail-bsym" "--args"
+                            "(((lbl \"f\") (cbz 0 10) (cbnz 1 11) (ret) (lbl 10) (b \"rt_err_oob\") (lbl 11) (b \"rt_err_oob\")) nil nil)") "ctb-lib-dedup"))
+         (_ (chk "neg ctb --lib dedups dup stubs to 10 without cross-atom cbz"
+              (and (fx>= (string-find c2 "(cbz 0 10)" 0) 0)
+                   (fx>= (string-find c2 "(cbnz 1 10)" 0) 0)
+                   (fx>= (string-find c2 "(lbl 10)" 0) 0)
+                   (fx< (string-find c2 "(lbl 11)" 0) 0)
+                   (fx< (string-find c2 "(cbz 0 \"rt_err_oob\")" 0) 0))))
+         ;; Negative: `tbz` (`+/-32 KiB`) must NEVER rewrite directly to an external symbol even when `direct-cbr-p = t`.
+         (c3 (run-cmd (list compiler "--call" "xa-be-a64-compact-tail-bsym" "--args"
+                            "(((lbl \"f\") (tbz 0 1 10) (ret) (lbl 10) (b \"rt_err_oob\")) nil t)") "ctb-tbz-guard"))
+         (_ (chk "neg ctb tbz keeps local stub 10 even under direct-cbr"
+              (and (fx>= (string-find c3 "(tbz 0 1 10)" 0) 0)
+                   (fx>= (string-find c3 "(lbl 10)" 0) 0))))
+         ;; Negative: `(adr-ldr-w 0 10)` (not caught by `has-ladr-p`) exercises `xa-be-a64-ctb-nonbr` directly.
+         (c4 (run-cmd (list compiler "--call" "xa-be-a64-compact-tail-bsym" "--args"
+                            "(((lbl \"f\") (adr-ldr-w 0 10) (b 20) (lbl 10) (b \"rt_err_oob\") (lbl 20) (ret)) nil t)") "ctb-nonbr-adr-ldr-w"))
+         (_ (chk "neg ctb adr-ldr-w non-branch census preserves label 10"
+              (fx>= (string-find c4 "(lbl 10)" 0) 0)))
+         ;; Negative: non-empty `bp-lbls` `(10)` preserves block-parameter label 10 untouched.
+         (c4b (run-cmd (list compiler "--call" "xa-be-a64-compact-tail-bsym" "--args"
+                             "(((lbl \"f\") (bcond \"eq\" 10) (ret) (lbl 10) (b \"rt_err_oob\")) (10) t)") "ctb-bp-guard"))
+         (_ (chk "neg ctb bp-lbls preserves block-param label 10"
+              (and (fx>= (string-find c4b "(bcond \"eq\" 10)" 0) 0)
+                   (fx>= (string-find c4b "(lbl 10)" 0) 0))))
+         ;; Negative: 2-cycle forwarding labels terminate cleanly without hanging.
+         (c5 (run-cmd (list compiler "--call" "xa-be-a64-compact-tail-bsym" "--args"
+                            "(((lbl \"f\") (cbz 0 10) (ret) (lbl 10) (b 11) (lbl 11) (b 10)) nil t)") "ctb-cycle"))
+         (_ (chk "neg ctb 2-cycle terminates cleanly"
+              (fx>= (string-find c5 "(lbl \"f\")" 0) 0)))
+         ;; Positive: `(bcond "eq" 10) (b 20) (lbl 10)` inverts to `(bcond "ne" 20) (lbl 10)`.
+         (c6 (run-cmd (list compiler "--call" "xa-be-a64-compact-tail-bsym" "--args"
+                            "(((lbl \"f\") (cmp-i 0 0) (bcond \"eq\" 10) (b 20) (lbl 10) (ret) (lbl 20) (movz 0 1 0) (ret)) nil t)") "ctb-inv"))
+         (_ (chk "pos ctb inverts bcond-over-b into inverted bcond"
+              (and (fx>= (string-find c6 "(bcond \"ne\" 20)" 0) 0)
+                   (fx< (string-find c6 "(b 20)" 0) 0))))
+         ;; Negative: external C symbol `_exit` must NOT become a direct `bcond` target even when `direct-cbr-p = t`.
+         (c7 (run-cmd (list compiler "--call" "xa-be-a64-compact-tail-bsym" "--args"
+                            "(((lbl \"f\") (bcond \"ne\" 10) (ret) (lbl 10) (b \"_exit\")) nil t)") "ctb-ext-c-guard"))
+         (_ (chk "neg ctb external C sym _exit keeps local stub 10"
+              (and (fx>= (string-find c7 "(bcond \"ne\" 10)" 0) 0)
+                   (fx>= (string-find c7 "(lbl 10)" 0) 0))))
+         ;; Positive: stacked labels `(lbl 10) (lbl 11) (b "rt_err_oob")` chase to `"rt_err_oob"` and drop BOTH dead labels.
+         (c8 (run-cmd (list compiler "--call" "xa-be-a64-compact-tail-bsym" "--args"
+                            "(((lbl \"f\") (cbz 0 10) (ret) (lbl 10) (lbl 11) (b \"rt_err_oob\")) nil t)") "ctb-stacked"))
+         (_ (chk "pos ctb stacked labels chase to rt_err_oob and drop dead stub"
+              (and (fx>= (string-find c8 "(cbz 0 \"rt_err_oob\")" 0) 0)
+                   (fx< (string-find c8 "(lbl 10)" 0) 0)
+                   (fx< (string-find c8 "(lbl 11)" 0) 0))))
+         ;; Negative + Positive: `'cold` mode skips non-cold `k=1` `(b 7)` tail (zero `-O2` hot-path cost) but dedups cold `(b "rt_err_oob")`.
+         (c9n (run-cmd (list compiler "--call" "xa-be-a64-dedup-b-tails" "--args"
+                             "(((lbl \"f\") (cbz 0 1) (movz 0 7 0) (b 7) (lbl 1) (movz 0 7 0) (b 7) (lbl 7) (ret)) \"f\" cold)") "btail-cold-neg"))
+         (c9p (run-cmd (list compiler "--call" "xa-be-a64-dedup-b-tails" "--args"
+                             "(((lbl \"f\") (cbz 0 1) (movz 0 7 0) (b \"rt_err_oob\") (lbl 1) (movz 0 7 0) (b \"rt_err_oob\")) \"f\" cold)") "btail-cold-pos"))
+         (_ (chk "neg/pos btail cold mode skips hot (b 7) k=1 and dedups cold rt_err_oob"
+              (and (fx< (string-find c9n ".Lbt1_f_0" 0) 0)
+                   (fx>= (string-find c9p ".Lbt1_f_0" 0) 0))))
+         ;; End-to-end object symtab check: `.Lbt*` internal text labels are omitted from both `-O2` and `-Os` object symtabs.
+         (sym-o2 (run-cmd (list od "-t" obj-o2) "objdump -t obj-o2"))
+         (sym-os (run-cmd (list od "-t" obj-os) "objdump -t obj-os"))
+         (_ (chk "pos/neg .Lbt* omitted from -O2 and -Os object symtabs"
+              (and (fx>= (string-find sym-o2 "main" 0) 0)
+                   (fx>= (string-find sym-os "main" 0) 0)
+                   (fx< (string-find sym-o2 ".Lbt" 0) 0)
+                   (fx< (string-find sym-os ".Lbt" 0) 0)))))
+    0))
+
 ;; Run the full cross-target parity, IR-verify, disassembly, and negative-control suite inside `td`.
 (def- run-suite ((alien str) (compiler str) (irv str) (qemu str) (od str) (td str)) -> i64 (!io !fs !exec)
   (let* ((src (join-path td "media_leaf_corpus.aln"))
@@ -390,6 +468,7 @@
          (_ (chk (cat "a64-O2 == a64-GC64K: " o-o2 " vs " o-gc) (equal o-o2 o-gc)))
          (_ (run-cmd (list irv "--arch" "aarch64" "--file" src) "alien-ir-verify --arch aarch64"))
          (_ (check-mir-controls compiler))
+         (_ (check-ctb-controls compiler od obj-o2 obj-os))
          (_ (check-disasm od obj-o2 obj-os)))
     (print (cat "PASS a64_media_leaf_opt_test: " o-o2))
     0))
