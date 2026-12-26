@@ -377,7 +377,12 @@
 (def- measure-success ((runner str) (root str) (work str)) -> i64 (!io !fs !exec)
   (let* ((bin (sh/path-join work "sized-binary"))
          (_w (write-file bin (s/repeat "x" 123)))
-         (r (run-measure runner root (list "--parse-us" "elapsed_us" "--bin" bin) "echo elapsed_us=12345"))
+         (r (run-measure runner root
+              (list "--parse-us" "elapsed_us" "--require" "verify=OK" "--require" "checksum=1" "--bin" bin)
+              "echo checksum=1 verify=OK elapsed_us=12345"))
+         (raw (run-measure runner root (list "--parse-us" "elapsed_us")
+                "printf 'bad\\377\\001 verify=OK elapsed_us=12345\\n'"))
+         (dec (j/decode (at raw 1)))
          (p (run-aln runner root "bench/rattle/measure.aln"
               (list "--warmup" "0" "--reps" "1" "--parse-us" "elapsed_us"
                     "--" "sh" "-c" "echo elapsed_us=12345"))))
@@ -390,11 +395,18 @@
          r)
        (report "measure still runs a PATH command with no --bin"
          (and (fx= (at p 0) 0) (s/contains (at p 1) "\"median_ms\":12.345"))
-         p))))
+         p)
+       (report "measure keeps non-ASCII child output out of its JSON"
+         (and (fx= (at raw 0) 0) (eq (car dec) 'ok) (s/contains (at raw 1) "\"median_ms\":12.345"))
+         raw))))
 
 ;; Every way a measurement can be untrustworthy ends in an error, never in a JSON row.
 (def- measure-failures ((runner str) (root str) (work str)) -> i64 (!io !exec)
-  (let ((missing (sh/path-join work "no-such-binary")))
+  (let* ((missing (sh/path-join work "no-such-binary"))
+         (count (sh/path-join work "measure-count"))
+         (flaky (cat "n=$(cat " count " 2>/dev/null || echo 0); n=$((n+1)); echo $n > " count
+                     "; if [ $n -eq 2 ]; then echo 'verify=FAIL elapsed_us=12345';"
+                     " else echo 'verify=OK elapsed_us=12345'; fi")))
     (+ (expect-fail "measure rejects a timed run with no --parse-us key"
          (run-measure runner root (list "--parse-us" "elapsed_us") "echo checksum=1")
          "is missing or unparseable in timed-run stdout" "median_ms")
@@ -412,7 +424,20 @@
          (cat "--bin " missing ": binary does not exist") "median_ms")
        (expect-fail "measure rejects --bin /tmp, because a directory is not a binary"
          (run-measure runner root (list "--parse-us" "elapsed_us" "--bin" "/tmp") "echo elapsed_us=12345")
-         "--bin /tmp: binary is not a regular file" "median_ms"))))
+         "--bin /tmp: binary is not a regular file" "median_ms")
+       (expect-fail "measure rejects elapsed_us=0"
+         (run-measure runner root (list "--parse-us" "elapsed_us") "echo elapsed_us=0")
+         "elapsed time must be positive" "median_ms")
+       (expect-fail "measure rejects a repeated single-value flag"
+         (run-measure runner root (list "--reps" "2") "echo elapsed_us=12345")
+         "repeated flag --reps" "median_ms")
+       (expect-fail "measure checks --require on the warmup, not only the timed runs"
+         (run-aln runner root "bench/rattle/measure.aln"
+           (list "--warmup" "1" "--reps" "1" "--require" "verify=OK" "--" "/bin/sh" "-c" "echo verify=FAIL"))
+         "warmup stdout doesn't contain required 'verify=OK'" "median_ms")
+       (expect-fail "measure catches one unverified pass among verified ones"
+         (run-measure runner root (list "--parse-us" "elapsed_us" "--require" "verify=OK") flaky)
+         "timed run stdout doesn't contain required 'verify=OK'" "median_ms"))))
 
 ;; One harness invocation with arguments it shouldn't accept, which mustn't run a pass.
 (def- harness-fail ((runner str) (root str) (name str) (usage str) (args (list str))) -> i64 (!io !exec)

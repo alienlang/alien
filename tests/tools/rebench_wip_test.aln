@@ -11,6 +11,7 @@
 
 (import sh :as sh)
 (import str :as s)
+(import sjson :as j)
 
 ;; Walk up from dir until bench/rattle/rebench_wip.aln turns up, or return nil.
 (def- find-root ((dir (? str))) -> (? str) !fs-ro
@@ -101,7 +102,19 @@
          "unknown argument '--bogus'" "# setup:")
        (expect-fail "rebench rejects --only zlib without a driver"
          (run-tool runner root (list "--root" work "--out" out "--host-tag" "test-host" "--only" "zlib"))
-         "zlib rows need --zlib-driver" "# setup:"))))
+         "zlib rows need --zlib-driver" "# setup:")
+       (expect-fail "rebench rejects a zlib row hidden in an --only list without a driver"
+         (run-tool runner root (list "--root" work "--out" out "--host-tag" "test-host"
+                                     "--only" "micros.hashmap_u64,text_4m_compress-zlib_L6"))
+         "zlib rows need --zlib-driver" "# setup:")
+       (expect-fail "rebench rejects an unknown row in an --only list"
+         (run-tool runner root (list "--root" work "--out" out "--host-tag" "test-host"
+                                     "--only" "micros.hashmap_u64,nope"))
+         "unknown row or group" "# setup:")
+       (expect-fail "rebench rejects an empty item in an --only list"
+         (run-tool runner root (list "--root" work "--out" out "--host-tag" "test-host"
+                                     "--only" "micros.hashmap_u64,"))
+         "unknown row or group" "# setup:"))))
 
 ;; One canned measure.aln line. The stdout string comes first and mentions spoofed
 ;; median_ms, peak_rss_kib and reps fields, while the real peak_rss_kib is 0.
@@ -112,34 +125,120 @@
        "\"branches\":1000,\"branch_misses\":10,\"l1d_misses\":20,\"cache_misses\":5,"
        "\"peak_rss_kib\":0,\"raw_bytes\":1024,\"stripped_bytes\":900,\"text_bytes\":512}\n"))
 
+;; The warm compile JSON, in the exact spacing the real linker emits, since --require
+;; matches fragments of it literally. Mutations change one field and keep the shape.
+(def- warm-json ((layer str) (prelude str) (rt str) (stdlib str)) -> str
+  (cat "{\n"
+       "  \"stdlib_cache_active\": true,\n"
+       "  \"stdlib_units_total\": 1,\n"
+       "  \"stdlib_units_hit\": 1,\n"
+       "  \"stdlib_units_miss\": 0,\n"
+       "  \"stdlib_units_layer2_bypass\": " layer ",\n"
+       "  \"prelude_cache_hits\": 1,\n"
+       "  \"prelude_cache_misses\": " prelude ",\n"
+       "  \"rt_hit\": " rt ",\n"
+       "  \"stdlib_hit\": " stdlib "\n"
+       "}\n"))
+
+;; Write the benchmark sources the preflight looks for, as ignored placeholders.
+(def- write-fake-sources ((dir str) (names (list str))) -> i64 (!fs !exec)
+  (if (null names)
+    0
+    (progn
+      (write-file (sh/path-join dir (car names)) ";;; fake benchmark source\n")
+      (write-fake-sources dir (cdr names)))))
+
 ;; Build the fake checkout: a committed .gitignore, ignored build/ stubs, and an ignored
-;; measure.json the cases rewrite. The fake compiler ignores sources and stamps the requested
-;; --out-elf as a stub replaying measure.json, after running an optional per-case hook.
+;; measure.json the cases rewrite. The fake compiler ignores sources, handles --batch and the
+;; stdlib cache, and stamps other outputs as stubs, after running an optional per-case hook.
 (def- make-fake-root ((work str)) -> str (!io !fs !exec)
   (let ((dir (sh/path-join work "fake-root")))
     (sh/mkdir-p (sh/path-join dir "build"))
     (sh/mkdir-p (sh/path-join dir "lib"))
-    (write-file (sh/path-join dir ".gitignore") "/build/\n/measure.json\n")
+    (sh/mkdir-p (sh/path-join dir "bench/rattle/harnesses"))
+    (sh/mkdir-p (sh/path-join dir "bench/awfy/aln"))
+    (write-file (sh/path-join dir ".gitignore") "/build/\n/bench/\n/measure.json\n/warm.json\n/measure-stub\n/json-*\n/*-mutation\n")
+    (write-fake-sources dir
+      (list "bench/rattle/measure.aln" "bench/rattle/harnesses/hashmap_u64.aln"
+            "bench/rattle/harnesses/vec_f64_scalar.aln" "bench/rattle/harnesses/vec_f64_simd.aln"
+            "bench/rattle/harnesses/json_xlang.aln" "bench/awfy/aln/Richards.aln"
+            "bench/awfy/aln/DeltaBlue.aln" "bench/awfy/aln/NBody.aln" "bench/awfy/aln/Mandelbrot.aln"
+            "bench/awfy/aln/Sieve.aln" "bench/awfy/aln/Queens.aln" "bench/awfy/aln/Permute.aln"
+            "bench/awfy/aln/Towers.aln" "bench/awfy/aln/Bounce.aln" "bench/awfy/aln/List.aln"
+            "bench/awfy/aln/Storage.aln" "bench/awfy/aln/CD.aln" "bench/awfy/aln/Havlak.aln"
+            "bench/awfy/aln/Json.aln"))
+    (write-file (sh/path-join dir "warm.json") (warm-json "0" "0" "true" "true"))
+    ;; The fake measure really runs its command and enforces every --require fragment against
+    ;; that command's stdout, just as measure.aln does. Only the numbers are canned, so a
+    ;; mutation that breaks a required fragment fails here instead of sailing through.
+    (write-exec (sh/path-join dir "measure-stub")
+      (cat "#!/bin/sh\n"
+           "out=$(mktemp); req=$(mktemp)\n"
+           "trap 'rm -f \"$out\" \"$req\"' EXIT\n"
+           "have_cmd=0\n"
+           "while [ $# -gt 0 ]; do\n"
+           "  case \"$1\" in\n"
+           "    --require) shift; printf '%s\n' \"$1\" >> \"$req\" ;;\n"
+           "    --) shift; have_cmd=1; break ;;\n"
+           "  esac\n"
+           "  shift\n"
+           "done\n"
+           "if [ $have_cmd -eq 1 ]; then\n"
+           "  \"$@\" > \"$out\" 2>/dev/null || exit 1\n"
+           "  while IFS= read -r r; do\n"
+           "    grep -Fq -- \"$r\" \"$out\" || { echo \"fake measure: stdout doesn't contain required '$r'\" >&2; exit 1; }\n"
+           "  done < \"$req\"\n"
+           "fi\n"
+           "cat \"" dir "/measure.json\"\n"))
+    ;; The stub compiler also speaks --batch and --stdlib-cache --json. Batch outputs don't name
+    ;; their job count and the json binaries are identical scripts, so the determinism checks
+    ;; compare real digests rather than passing because nothing was hashed.
     (write-exec (sh/path-join dir "build/alien")
       (cat "#!/bin/sh\n"
            "root=$(CDPATH= cd -- \"$(dirname -- \"$0\")/..\" && pwd)\n"
            "if [ -f \"$root/hook\" ]; then /bin/sh \"$root/hook\"; fi\n"
-           "out=\n"
+           "out=; manifest=; json=0; jobs=0\n"
            "while [ $# -gt 0 ]; do\n"
-           "  if [ \"$1\" = \"--out-elf\" ]; then shift; out=$1; fi\n"
+           "  case \"$1\" in\n"
+           "    --out-elf) shift; out=$1 ;;\n"
+           "    --batch) shift; manifest=$1 ;;\n"
+           "    --jobs) shift; jobs=$1 ;;\n"
+           "    --json) json=1 ;;\n"
+           "  esac\n"
            "  shift\n"
            "done\n"
+           "if [ -n \"$manifest\" ]; then\n"
+           "  tab=$(printf '\\t')\n"
+           "  while IFS=$tab read -r src dst; do\n"
+           "    name=$(basename \"$dst\")\n"
+           "    printf '#!/bin/sh\\necho \"RESULT %s median_us=1 min_us=1 verify=OK\"\\n' \"$name\" > \"$dst\"\n"
+           "    if [ -f \"$root/batch-mutation\" ] && [ $jobs -eq 1 ]; then echo '# mutated' >> \"$dst\"; fi\n"
+           "    chmod +x \"$dst\"\n"
+           "  done < \"$manifest\"\n"
+           "  echo \"Batch: 14/14 built in 1 ms (jobs=$jobs)\"\n"
+           "  exit 0\n"
+           "fi\n"
            "[ -n \"$out\" ] || exit 1\n"
-           "printf '#!/bin/sh\\ncat \"%s/measure.json\"\\n' \"$root\" > \"$out\"\n"
-           "chmod +x \"$out\"\n"))
+           "case $(basename \"$out\") in\n"
+           "  json_xlang_*) printf '#!/bin/sh\\necho \"checksum=e97dc188c93c4da9fb13b657a10f17e779e5ca7208e25f032770126f6f29466a verify=OK\"\\necho elapsed_us=1\\n' > \"$out\" ;;\n"
+           "  *) cp \"$root/measure-stub\" \"$out\" ;;\n"
+           "esac\n"
+           "if [ -f \"$root/digest-mutation\" ] && [ $(basename \"$out\") = json_xlang_cold_8t ]; then echo '# mutated' >> \"$out\"; fi\n"
+           "chmod +x \"$out\"\n"
+           "if [ $json -eq 1 ]; then\n"
+           "  n=$(cat \"$root/json-count\" 2>/dev/null || echo 0); n=$((n+1)); echo $n > \"$root/json-count\"\n"
+           "  if [ $n -gt 2 ] && [ -f \"$root/json-mutation\" ]; then cat \"$root/json-mutation\"; else cat \"$root/warm.json\"; fi\n"
+           "else\n"
+           "  echo \"Built $out (1 B)\"\n"
+           "fi\n"))
     (write-exec (sh/path-join dir "build/alien-compiler") "fake compiler binary\n")
+    (write-exec (sh/path-join dir "build/alien-link") "fake linker binary\n")
     (shell-ok (list "git" "init" "-q" "--template=" dir))
     (shell-ok (list "git" "-C" dir "add" ".gitignore"))
     (shell-ok (list "git" "-C" dir "-c" "core.hooksPath=/dev/null" "-c" "user.name=Rebench Test"
                     "-c" "user.email=test@example.invalid" "-c" "commit.gpgsign=false"
                     "commit" "-q" "-m" "init"))
     dir))
-
 ;; The flags for one live run against the fake root, with three reps to match the canned line.
 (def- live-args ((fake str) (out str) (wd str) (only str) (host str) (extra (list str))) -> (list str)
   (append (list "--root" fake "--out" out "--host-tag" host
@@ -192,15 +291,17 @@
          (doc (wrote r out))
          (cli (sha256-of (sh/path-join fake "build/alien")))
          (compiler (sha256-of (sh/path-join fake "build/alien-compiler")))
+         (linker (sha256-of (sh/path-join fake "build/alien-link")))
          (commit (s/trim (shell-ok (list "git" "-C" fake "rev-parse" "HEAD"))))
          (_u (sys-unlink out)))
-    (+ (report "the smoke run pins the commit, dirty false and both binary hashes"
+    (+ (report "the smoke run pins the commit, dirty false and the toolchain hashes"
          (and (fx= (at r 0) 0)
               (not (equal cli compiler))
               (s/contains doc (cat "\"commit\": \"" commit "\""))
               (s/contains doc "\"dirty\": false")
               (s/contains doc (cat "\"cli_sha256\": \"" cli "\""))
               (s/contains doc (cat "\"compiler_sha256\": \"" compiler "\""))
+              (s/contains doc (cat "\"linker_sha256\": \"" linker "\""))
               (not (sh/exists-p wd)))
          r)
        (report "spoofed stdout fields lose, peak_rss_kib 0 passes, perf stays multiplexed"
@@ -231,7 +332,7 @@
          (sha "e5ab6bc1a88758b67471d07388221558b1b9bee05e0f2ee60906f17955e3fd79"))
     (sh/mkdir-p corpus)
     (write-file (sh/path-join corpus "text_4m_decompress-zlib_L1.in") "corpus\n")
-    (write-exec driver "#!/bin/sh\nexit 0\n")
+    (write-exec driver (cat "#!/bin/sh\necho \"checksum=" sha " verify=OK out_bytes=" out-bytes "\"\n"))
     (write-file (sh/path-join fake "measure.json")
       (measure-json (cat "checksum=" sha " verify=OK out_bytes=" out-bytes)))
     (live-run runner root fake (sh/path-join work (cat name ".json")) (sh/path-join work (cat "wd-" name))
@@ -308,6 +409,193 @@
            (not (sh/exists-p wd)))
       r)))
 
+;; A nested JSON object, or an empty map where the document doesn't have one.
+(def- obj ((m (map str any)) (k str)) -> (map str any) (j/jget-map m k (map)))
+
+;; Decode a written document, or return an empty map so the case reports rather than crashes.
+(def- decoded ((text str)) -> (map str any)
+  (let ((r (j/decode text))) (if (and (eq (car r) 'ok) (mapp (cdr r))) (cdr r) (map))))
+
+;; One --only list spanning all three groups, decoded rather than searched. Timed arms have to
+;; nest their median under time_ms while compile arms stay flat, because that split is what
+;; gen_charts.aln reads, and the compile rows have to carry both thread budgets plus digests.
+(def- subset-case ((runner str) (root str) (work str) (fake str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((corpus (sh/path-join work "subset-corpus"))
+         (driver (sh/path-join work "subset-driver"))
+         (out (sh/path-join work "subset.json"))
+         (wd (sh/path-join work "wd-subset"))
+         (sha "e5ab6bc1a88758b67471d07388221558b1b9bee05e0f2ee60906f17955e3fd79")
+         (_m (sh/mkdir-p corpus))
+         (_i (write-file (sh/path-join corpus "text_4m_compress-zlib_L6.in") "corpus\n"))
+         (_d (write-exec driver (cat "#!/bin/sh\necho \"checksum=" sha " verify=OK out_bytes=926297\"\n")))
+         (_j (write-file (sh/path-join fake "measure.json")
+              (measure-json (cat "checksum=" sha " verify=OK out_bytes=926297"))))
+         (r (live-run runner root fake out wd
+              "micros.hashmap_u64,compile_json_xlang,compile_awfy_all14,text_4m_compress-zlib_L6"
+              (list "--zlib-driver" driver "--corpus-dir" corpus)))
+         (doc (decoded (wrote r out)))
+         (micros (obj doc "micros"))
+         (compile (obj (obj doc "compiler_and_startup") "compile_time"))
+         (json-row (obj compile "json_xlang"))
+         (awfy (obj compile "awfy_all14"))
+         (zlib (obj (obj (obj doc "rattle_examples") "zlib") "text_4m_compress-zlib_L6")))
+    (report "one --only list writes a decodable document in gen_charts shape"
+      (and (fx= (at r 0) 0)
+           (equal (j/jget-str doc "schema" "") "alien-vs-rattle/1")
+           (f64= (j/jget-f64 (obj (obj (obj micros "hashmap_u64") "alien_flat") "time_ms") "median" 0.0) 2.5)
+           (not (has micros "vec_f64_scalar"))
+           (f64= (j/jget-f64 (obj json-row "alien_o2_stdlib_cache_warm_1t") "median" 0.0) 2.5)
+           (f64= (j/jget-f64 (obj json-row "alien_o2_no_macro_cache_cold_1t") "median" 0.0) 2.5)
+           (f64= (j/jget-f64 (obj json-row "alien_o2_no_macro_cache_cold_8t") "median" 0.0) 2.5)
+           (fx= (len (j/jget-str (obj json-row "binary_sha256") "alien_o2_stdlib_cache_warm_1t" "")) 64)
+           (equal (j/jget-str (obj json-row "binary_sha256") "alien_o2_no_macro_cache_cold_1t" "a")
+                  (j/jget-str (obj json-row "binary_sha256") "alien_o2_no_macro_cache_cold_8t" "b"))
+           (f64= (j/jget-f64 (obj awfy "alien_o2_14bins_batch_jobs1") "median" 0.0) 2.5)
+           (f64= (j/jget-f64 (obj awfy "alien_o2_14bins_batch_jobs8") "median" 0.0) 2.5)
+           (fx= (len (j/jget-str (obj awfy "binary_sha256") "Richards" "")) 64)
+           (fx= (len (j/jget-str (obj awfy "binary_sha256") "Json" "")) 64)
+           (s/contains (at r 1) "--batch")
+           (s/contains (at r 1) "--jobs 8")
+           (s/contains (at r 1) "--jobs 1")
+           (s/contains (at r 1) "--require")
+           (s/contains (at r 1) "/awfy-j8/Richards")
+           (s/contains (at r 1) "/awfy-j1/Richards")
+           (s/contains (at r 1) "awfy_all14-j8.manifest")
+           (s/contains (at r 1) "awfy_all14-j1.manifest")
+           (f64= (j/jget-f64 (obj (obj zlib "alien") "time_ms") "median" 0.0) 2.5)
+           (fx= (j/jget-int (obj zlib "alien") "out_bytes" 0) 926297)
+           (not (sh/exists-p wd)))
+      r)))
+
+;; A missing linker, a cache that isn't fresh, a missing corpus input and an unusable pin all
+;; stop the run in preflight. Each one used to surface only after earlier rows had run.
+(def- preflight-cases ((runner str) (root str) (work str) (fake str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((linker (sh/path-join fake "build/alien-link"))
+         (hidden (sh/path-join fake "build/alien-link.hidden"))
+         (cache (sh/path-join work "stale-cache"))
+         (corpus (sh/path-join work "empty-corpus"))
+         (driver (sh/path-join work "preflight-driver"))
+         (_c (sh/mkdir-p cache))
+         (_e (sh/mkdir-p corpus))
+         (_d (write-exec driver "#!/bin/sh\nexit 0\n"))
+         (_h (sys-rename linker hidden))
+         (no-linker (live-run runner root fake (sh/path-join work "no-linker.json")
+                              (sh/path-join work "wd-no-linker") "compile_json_xlang" nil))
+         (_b (sys-rename hidden linker))
+         (stale (live-run runner root fake (sh/path-join work "stale.json")
+                          (sh/path-join work "wd-stale") "compile_json_xlang"
+                          (list "--stdlib-cache-dir" cache)))
+         (no-corpus (live-run runner root fake (sh/path-join work "no-corpus.json")
+                              (sh/path-join work "wd-no-corpus") "text_4m_compress-zlib_L6"
+                              (list "--zlib-driver" driver "--corpus-dir" corpus)))
+         (bad-pin (live-run runner root fake (sh/path-join work "bad-pin.json")
+                            (sh/path-join work "wd-bad-pin") "micros.hashmap_u64"
+                            (list "--pin" "999999"))))
+    (+ (report "preflight names a missing alien-link before setup"
+         (and (failed? no-linker "needs an executable build/alien-link" "# setup:")
+              (not (sh/exists-p (sh/path-join work "wd-no-linker"))))
+         no-linker)
+       (report "preflight refuses a stdlib cache that isn't fresh"
+         (and (failed? stale "primes a fresh cache" "# setup:")
+              (not (sh/exists-p (sh/path-join work "wd-stale"))))
+         stale)
+       (report "preflight finds a missing corpus input before setup"
+         (and (failed? no-corpus "corpus input for text_4m_compress-zlib_L6" "# setup:")
+              (not (sh/exists-p (sh/path-join work "wd-no-corpus"))))
+         no-corpus)
+       (report "preflight rejects a CPU pin this host doesn't have"
+         (and (failed? bad-pin "--pin 999999 isn't usable" "# setup:")
+              (not (sh/exists-p (sh/path-join work "wd-bad-pin"))))
+         bad-pin))))
+
+;; One warm-cache mutation. The stub serves a healthy cache to the prime and probe, then the
+;; broken JSON to the timed arm, which is exactly what deleting a cache bundle mid-run looks like.
+(def- warm-mutation ((runner str) (root str) (work str) (fake str) (name str) (json str)
+                     (fragment str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((out (sh/path-join work (cat name ".json")))
+         (wd (sh/path-join work (cat "wd-" name)))
+         (_j (write-file (sh/path-join fake "measure.json") (measure-json "checksum=1 verify=OK")))
+         (_m (write-file (sh/path-join fake "json-mutation") json))
+         (_c (sys-unlink (sh/path-join fake "json-count")))
+         (r (live-run runner root fake out wd "compile_json_xlang" nil))
+         (_u (sys-unlink (sh/path-join fake "json-mutation")))
+         (_v (sys-unlink (sh/path-join fake "json-count"))))
+    (report (cat "a timed warm run without " fragment " fails closed")
+      (and (failed? r (cat "doesn't contain required '" fragment "'") "wrote ")
+           (not (sh/exists-p wd)) (not (sh/exists-p out)))
+      r)))
+
+;; One digest mutation, for a row whose arms have to agree byte for byte.
+(def- digest-mutation ((runner str) (root str) (work str) (fake str) (name str) (marker str)
+                       (only str) (fragment str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((out (sh/path-join work (cat name ".json")))
+         (wd (sh/path-join work (cat "wd-" name)))
+         (_j (write-file (sh/path-join fake "measure.json") (measure-json "checksum=1 verify=OK")))
+         (_m (write-file (sh/path-join fake marker) "1\n"))
+         (_c (sys-unlink (sh/path-join fake "json-count")))
+         (r (live-run runner root fake out wd only nil))
+         (_u (sys-unlink (sh/path-join fake marker)))
+         (_v (sys-unlink (sh/path-join fake "json-count"))))
+    (report (cat name " fails closed when the binaries differ")
+      (and (failed? r fragment "wrote ") (not (sh/exists-p wd)) (not (sh/exists-p out)))
+      r)))
+
+;; Every required-fragment and digest guard, broken one at a time.
+(def- mutation-cases ((runner str) (root str) (work str) (fake str)) -> i64 (!io !fs !fs-ro !exec)
+  (+ (warm-mutation runner root work fake "mut-rt" (warm-json "0" "0" "false" "true") "\"rt_hit\": true")
+     (warm-mutation runner root work fake "mut-stdlib" (warm-json "0" "0" "true" "false")
+       "\"stdlib_hit\": true")
+     (warm-mutation runner root work fake "mut-layer" (warm-json "1" "0" "true" "true")
+       "\"stdlib_units_layer2_bypass\": 0")
+     (warm-mutation runner root work fake "mut-prelude" (warm-json "0" "1" "true" "true")
+       "\"prelude_cache_misses\": 0")
+     (digest-mutation runner root work fake "mut-digest" "digest-mutation" "compile_json_xlang"
+       "the cold 1t and 8t binaries differ")
+     (digest-mutation runner root work fake "mut-batch" "batch-mutation" "compile_awfy_all14"
+       "the jobs1 and jobs8 binaries differ")))
+
+;; Path spellings that used to alias past containment and freshness. Each one has to canonicalize
+;; to the same place the kernel would use, and dangling links have to fail rather than vanish.
+(def- path-cases ((runner str) (root str) (work str) (fake str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((link (sh/path-join work "work-link"))
+         (target-wd (sh/path-join work "wd-target"))
+         (cache-link (sh/path-join work "cache-link"))
+         (work-link (sh/path-join work "dangling-work"))
+         (_l (shell-ok (list "ln" "-s" work link)))
+         (_d (sh/mkdir-p target-wd))
+         (_f (write-file (sh/path-join target-wd "partial.json") "{}\n"))
+         (_t (shell-ok (list "ln" "-s" (sh/path-join target-wd "partial.json")
+                             (sh/path-join work "out-link"))))
+         (_c (shell-ok (list "ln" "-s" (sh/path-join work "no-such-cache") cache-link)))
+         (_w (shell-ok (list "ln" "-s" (sh/path-join work "no-such-work") work-link)))
+         (dotted (live-run runner root fake (cat work "/sub/../wd-path/partial.json")
+                           (sh/path-join work "wd-path") "micros.hashmap_u64" nil))
+         (slashed (live-run runner root fake (cat work "//./wd-path2//partial.json")
+                            (sh/path-join work "wd-path2") "micros.hashmap_u64" nil))
+         (parent (live-run runner root fake (cat link "/wd-link/partial.json")
+                           (sh/path-join work "wd-link") "micros.hashmap_u64" nil))
+         (target (live-run runner root fake (sh/path-join work "out-link") target-wd
+                           "micros.hashmap_u64" nil))
+         (cache (live-run runner root fake (sh/path-join work "cache-link.json")
+                          (sh/path-join work "wd-cache-link") "compile_json_xlang"
+                          (list "--stdlib-cache-dir" cache-link)))
+         (dangling (live-run runner root fake (sh/path-join work "dangling.json") work-link
+                             "micros.hashmap_u64" nil)))
+    (+ (report ".. in --out can't hide it inside --work-dir"
+         (failed? dotted "--out can't live inside --work-dir" "# setup:") dotted)
+       (report "inner . and repeated slashes can't hide --out either"
+         (failed? slashed "--out can't live inside --work-dir" "# setup:") slashed)
+       (report "a symlinked parent can't hide --out inside --work-dir"
+         (failed? parent "--out can't live inside --work-dir" "# setup:") parent)
+       (report "a symlinked --out target inside --work-dir fails too"
+         (failed? target "--out can't live inside --work-dir" "# setup:") target)
+       (report "a dangling cache symlink isn't a fresh cache"
+         (and (failed? cache "dangling or looping symlink" "# setup:")
+              (not (sh/exists-p (sh/path-join work "wd-cache-link"))))
+         cache)
+       (report "a dangling work-directory symlink fails before setup"
+         (failed? dangling "dangling or looping symlink" "# setup:") dangling))))
+
 ;; Every live case, in an order that lets the clean run come before anything dirties the root.
 (def- fake-cases ((runner str) (root str) (work str)) -> i64 (!io !fs !fs-ro !exec)
   (let ((fake (make-fake-root work)))
@@ -316,6 +604,10 @@
        (clean-case runner root work fake)
        (dirty-case runner root work fake)
        (zlib-cases runner root work fake)
+       (subset-case runner root work fake)
+       (preflight-cases runner root work fake)
+       (mutation-cases runner root work fake)
+       (path-cases runner root work fake)
        (publish-case runner root work fake)
        (partial-write-case root work fake))))
 
