@@ -2458,7 +2458,9 @@
                          dt-uns
                          leaf-cabi-p safe-slot-min call-use-m raw-mv-p (and (xa-be-a64-fr-counted-p fr) (not ccsw-fl-p)) gc-floor)))
              (ir-dts1 (if (or isr-p ev-p (eq ir-dts ir-list0)) ir-dts (xa-be-a64-peep-thread-jmps-late ir-dts bp-lbls)))
-             (ir-list (if isr-p ir-dts1 (xa-be-a64-peep-strip-ft-b-bp ir-dts1 bp-lbls)))
+             (ir-dts2 (if (or isr-p ev-p leaf-cabi-p (eq ir-dts ir-list0)) ir-dts1
+                        (xa-be-a64-compact-tail-bsym ir-dts1 bp-lbls (and (not (xa-cmod-lib-mode-p cmod1)) (not (xa-cmod-acr-preempt-p cmod1))))))
+             (ir-list (if isr-p ir-dts2 (xa-be-a64-peep-strip-ft-b-bp ir-dts2 bp-lbls)))
              (chk (xa-be-a64-chk-post-ccsw ir-list fr ccsw-fl-p noguard-p check-p))
              (dfin (xa-dws-a64-finish-fn ir-list (cdr em) (xa-be-a64-fn-lbl fname fn-lbl-map) air-l-fn loc-map vmap fr
                      (not (eq ir-rcs ir-tco)) (not (eq ir-list ir-pp)) new-cmod ev-p)))

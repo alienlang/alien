@@ -1324,7 +1324,7 @@
            (tgt (if (fx> idx 0) (nth idx ins) nil)))
       (xa-be-a64-pd-ref-lbls (cdr xs) (if (not (null tgt)) (put m tgt t) m)))))
 
-;; True when `ins` is a straight-line non-control, non-adr instruction eligible for identical-`b`-tail deduplication.
+;; True when `ins` is a straight-line non-control instruction (incl. PC-rel `adr-lbl`/`adr-lbl-add`/`adr-ldr-x`) eligible for identical-`b`-tail dedup.
 (def- xa-be-a64-btail-op-ok-p (ins) -> bool
   (case (car ins)
     ((mov-rr movz movn movk add-i sub-i add-i12 sub-i12 add-r sub-r
@@ -1337,6 +1337,7 @@
       ldr-d ldur-d ldr-s ldur-s ldr-q ldur-q ldp-d-off ldp-q-off
       str-d stur-d str-s stur-s str-q stur-q stp-d-off stp-q-off
       fmov-dd fmov-ss fmov-di fmov-si fmov-dx fmov-xd fmov-sx fmov-xs v-mov v-movi0
+      adr-lbl adr-lbl-add adr-ldr-x
       csel csinc csinv csneg cset cmp-i cmp-r cmn-i tst-bm tst-r) t)
     (else nil)))
 
@@ -1358,17 +1359,20 @@
            (xa-be-a64-btail-take (cdr buf) (fx- k 1) tgt nu (cons ins acc))))))))
 
 ;; Pass 1 of identical-`b`-tail dedup: count occurrences of each veneer-safe `k`-insn `(b tgt)` suffix.
-(def- xa-be-a64-btail-cnt (xs (k i64) buf cnts)
+(def- xa-be-a64-btail-cnt (xs (k i64) all1-p buf cnts)
   (if (null xs) cnts
     (let* ((ins (car xs)) (op (car ins)))
       (cond
-        ((xa-be-a64-xdbg-lbl-p ins) (xa-be-a64-btail-cnt (cdr xs) k buf cnts))
-        ((and (eq op 'b) (not (null (nth 1 ins))))
+        ((xa-be-a64-xdbg-lbl-p ins) (xa-be-a64-btail-cnt (cdr xs) k all1-p buf cnts))
+        ((and (eq op 'b) (not (null (nth 1 ins))) (or (fx> k 1) all1-p (xa-be-a64-cold-err-sym-p (nth 1 ins))))
          (let ((tk (xa-be-a64-btail-take buf k (nth 1 ins) 0 nil)))
-           (xa-be-a64-btail-cnt (cdr xs) k nil
-             (if (null tk) cnts (put cnts (cdr tk) (fx+ 1 (if (has cnts (cdr tk)) (get cnts (cdr tk)) 0)))))))
-        ((xa-be-a64-btail-op-ok-p ins) (xa-be-a64-btail-cnt (cdr xs) k (cons ins buf) cnts))
-        (t (xa-be-a64-btail-cnt (cdr xs) k nil cnts))))))
+           (if (null tk)
+             (xa-be-a64-btail-cnt (cdr xs) k all1-p nil cnts)
+             (let* ((ky (cdr tk)) (cm (car cnts))
+                    (nv (fx+ 1 (if (has cm ky) (get cm ky) 0))))
+               (xa-be-a64-btail-cnt (cdr xs) k all1-p nil (cons (put cm ky nv) (or (cdr cnts) (fx>= nv 2))))))))
+        ((xa-be-a64-btail-op-ok-p ins) (xa-be-a64-btail-cnt (cdr xs) k all1-p (cons ins buf) cnts))
+        (t (xa-be-a64-btail-cnt (cdr xs) k all1-p nil cnts))))))
 
 ;; Drop `k` non-`xdbg_*` instructions from the front of reversed `acc`, preserving interleaved `xdbg_*` in `dbg-rev`.
 (def- xa-be-a64-btail-pop-acc (acc (k i64) dbg-rev)
@@ -1379,45 +1383,57 @@
     (t (xa-be-a64-btail-pop-acc (cdr acc) (fx- k 1) dbg-rev))))
 
 ;; Pass 2 of identical-`b`-tail dedup: label first copy of each duplicated `k`-insn `(b tgt)` tail and branch from others.
-(def- xa-be-a64-btail-rw (xs (k i64) pfx cnts lbls (nid i64) buf acc chg)
+(def- xa-be-a64-btail-rw (xs (k i64) all1-p pfx cnts lbls (nid i64) buf acc chg)
   (if (null xs)
     (if chg (reverse acc) nil)
     (let* ((ins (car xs)) (op (car ins)))
       (cond
-        ((xa-be-a64-xdbg-lbl-p ins) (xa-be-a64-btail-rw (cdr xs) k pfx cnts lbls nid buf (cons ins acc) chg))
-        ((and (eq op 'b) (not (null (nth 1 ins))))
+        ((xa-be-a64-xdbg-lbl-p ins) (xa-be-a64-btail-rw (cdr xs) k all1-p pfx cnts lbls nid buf (cons ins acc) chg))
+        ((and (eq op 'b) (not (null (nth 1 ins))) (or (fx> k 1) all1-p (xa-be-a64-cold-err-sym-p (nth 1 ins))))
          (let* ((tk (xa-be-a64-btail-take buf k (nth 1 ins) 0 nil))
                 (ky (if (null tk) nil (cdr tk)))
                 (n (if (and (not (null ky)) (has cnts ky)) (get cnts ky) 0)))
            (if (fx< n 2)
-             (xa-be-a64-btail-rw (cdr xs) k pfx cnts lbls nid nil (cons ins acc) chg)
+             (xa-be-a64-btail-rw (cdr xs) k all1-p pfx cnts lbls nid nil (cons ins acc) chg)
              (let* ((pop (xa-be-a64-btail-pop-acc acc k nil))
                     (base (car pop)) (dbgs (cdr pop)))
                (if (has lbls ky)
-                 (xa-be-a64-btail-rw (cdr xs) k pfx cnts lbls nid nil
+                 (xa-be-a64-btail-rw (cdr xs) k all1-p pfx cnts lbls nid nil
                    (xa-cl2 'b (get lbls ky) (xa-rev-prepend dbgs base)) t)
                  (let ((nlbl (cat pfx (str nid))))
-                   (xa-be-a64-btail-rw (cdr xs) k pfx cnts (put lbls ky nlbl) (fx+ nid 1) nil
+                   (xa-be-a64-btail-rw (cdr xs) k all1-p pfx cnts (put lbls ky nlbl) (fx+ nid 1) nil
                      (cons ins (xa-rev-prepend (car tk) (xa-cl2 'lbl nlbl (xa-rev-prepend dbgs base)))) t)))))))
-        ((xa-be-a64-btail-op-ok-p ins) (xa-be-a64-btail-rw (cdr xs) k pfx cnts lbls nid (cons ins buf) (cons ins acc) chg))
-        (t (xa-be-a64-btail-rw (cdr xs) k pfx cnts lbls nid nil (cons ins acc) chg))))))
+        ((xa-be-a64-btail-op-ok-p ins) (xa-be-a64-btail-rw (cdr xs) k all1-p pfx cnts lbls nid (cons ins buf) (cons ins acc) chg))
+        (t (xa-be-a64-btail-rw (cdr xs) k all1-p pfx cnts lbls nid nil (cons ins acc) chg))))))
+
+;; Fast zero-alloc check: true when `xs` has at least two unconditional `(b tgt)` instructions.
+(def- xa-be-a64-has-2-b-p (xs (n i64)) -> bool
+  (cond
+    ((fx>= n 2) t)
+    ((null xs) nil)
+    ((and (eq (car (car xs)) 'b) (not (null (nth 1 (car xs))))) (xa-be-a64-has-2-b-p (cdr xs) (fx+ n 1)))
+    (t (xa-be-a64-has-2-b-p (cdr xs) n))))
 
 ;; Deduplicate identical veneer-safe `k`-insn `(b tgt)` tails inside one function (zero-alloc when none exist).
-(def- xa-be-a64-dedup-b-tails-k (ir fn-lbl (k i64))
-  (let ((cnts (xa-be-a64-btail-cnt ir k nil (map))))
-    (if (fx= (map-len cnts) 0)
+(def- xa-be-a64-dedup-b-tails-k (ir fn-lbl (k i64) all1-p)
+  (let ((cp (xa-be-a64-btail-cnt ir k all1-p nil (cons (map) nil))))
+    (if (not (cdr cp))
       ir
-      (let ((r (xa-be-a64-btail-rw ir k (cat ".Lbt" (cat (str k) (cat "_" (cat fn-lbl "_")))) cnts (map) 0 nil nil nil)))
+      (let ((r (xa-be-a64-btail-rw ir k all1-p (cat ".Lbt" (cat (str k) (cat "_" (cat fn-lbl "_")))) (car cp) (map) 0 nil nil nil)))
         (if (null r) ir r)))))
 
-;; Multi-length identical-`b`-tail dedup (`k=5, 4, 3` at `-O2`, plus `k=2` at `-Os`).
-(def- xa-be-a64-dedup-b-tails (ir fn-lbl os-p)
-  (if (or (null fn-lbl) (xa-be-a64-has-ladr-p ir))
+;; Multi-length identical-`b`-tail dedup (`k=5,4,3`; plus `k=2` and cold-target `k=1` for `'cold`, or all `k=2,1` for `t`).
+(def xa-be-a64-dedup-b-tails (ir fn-lbl short-mode)
+  (if (or (null fn-lbl) (xa-be-a64-has-ladr-p ir) (not (xa-be-a64-has-2-b-p ir 0)))
     ir
-    (let* ((r5 (xa-be-a64-dedup-b-tails-k ir fn-lbl 5))
-           (r4 (xa-be-a64-dedup-b-tails-k r5 fn-lbl 4))
-           (r3 (xa-be-a64-dedup-b-tails-k r4 fn-lbl 3)))
-      (if os-p (xa-be-a64-dedup-b-tails-k r3 fn-lbl 2) r3))))
+    (let* ((r5 (xa-be-a64-dedup-b-tails-k ir fn-lbl 5 nil))
+           (r4 (xa-be-a64-dedup-b-tails-k r5 fn-lbl 4 nil))
+           (r3 (xa-be-a64-dedup-b-tails-k r4 fn-lbl 3 nil)))
+      (if (null short-mode)
+        r3
+        (let* ((all-p (not (eq short-mode 'cold)))
+               (r2 (xa-be-a64-dedup-b-tails-k r3 fn-lbl 2 all-p)))
+          (xa-be-a64-dedup-b-tails-k r2 fn-lbl 1 all-p))))))
 
 ;; Emit `stp-off 31 31 0 q` (and trailing `str-x 31 0 off` if odd) zero-storing `n` bytes (`8..64`, mult of 8) at `[x0]`.
 (def- xa-be-a64-czm-emit-zeros ((off i64) (rem i64) acc)
@@ -1539,6 +1555,181 @@
     ((and (xa-a64-i5p (car xs) 'orr-bm0 16 31 0 48) (xa-a64-i4p (cadr xs) 'mul 3 1 16)) t)
     (t (xa-be-a64-czm-has-cand-p (cdr xs)))))
 
+;; True when string symbol `s` is an internal Alien runtime or outlined-epilogue target safe for same-unit branches.
+(def- xa-be-a64-ctb-int-sym-p (s) -> bool
+  (and (stringp s) (or (string-eq-at s 0 "rt_") (string-eq-at s 0 "__xa_a64_epi_"))))
+
+;; Collect labels referenced by all non-branch address/data/guard forms in `xs`.
+(def- xa-be-a64-ctb-nonbr (xs (m !map)) -> !map
+  (if (null xs) m
+    (let* ((ins (car xs)) (op (car ins))
+           (tgt (case op
+                  ((u64-lbl addr rel32-lbl qs-chk) (nth 1 ins))
+                  ((bl) (if (xa-be-x64-peep-local-lbl-p (nth 1 ins)) (nth 1 ins) nil))
+                  ((adr-lbl adr-lbl-add adr-ldr-x adr-ldr-w adr-ldr-h adr-ldr-b adrp-lbl adrp-add-lbl adrp-ldr-lbl) (nth 2 ins))
+                  ((adr-str-x adr-str-w adr-str-h adr-str-b adrp-str-lbl) (nth 3 ins))
+                  (else nil))))
+      (xa-be-a64-ctb-nonbr (cdr xs) (if (null tgt) m (put m tgt t))))))
+
+;; Normalize optional `bp-lbls` (nil, map, or list of labels) into a lookup map.
+(def- xa-be-a64-ctb-bp-map (bp m)
+  (cond
+    ((null bp) m)
+    ((mapp bp) bp)
+    ((pairp bp) (xa-be-a64-ctb-bp-map (cdr bp) (put m (car bp) t)))
+    (t m)))
+
+;; True when `s` is a cold noreturn runtime error symbol eligible for `k=1` tail dedup with zero `-O2` hot-path cost.
+(def- xa-be-a64-cold-err-sym-p (s) -> bool
+  (and (stringp s)
+       (or (string-eq-at s 0 "rt_err_") (string-eq-at s 0 "rt_w1d_err_")
+           (string-eq-at s 0 "rt_prim_oob") (string-eq-at s 0 "rt_sb_stack_err")
+           (equal s "rt_type_err") (equal s "rt_fx_ovf") (equal s "rt_bad_ret")
+           (equal s "rt_b_error") (equal s "rt_b_error_str") (equal s "rt_fatal_str") (equal s "rt_error"))))
+
+;; True when `fn-lbl` is a cold runtime slowpath (GC, slab/nursery/arena/LOS alloc, formatter, error) safe for `-O2` `k=1` tail dedup.
+(def- xa-be-a64-cold-rt-fn-p (fn-lbl) -> bool
+  (and (stringp fn-lbl)
+       (or (string-eq-at fn-lbl 0 "rt_err_") (string-eq-at fn-lbl 0 "rt_gc_")
+           (string-eq-at fn-lbl 0 "rt_w1d_fmt_") (string-eq-at fn-lbl 0 "rt_w1s_slab_")
+           (string-eq-at fn-lbl 0 "rt_w1s_worker_slab_") (string-eq-at fn-lbl 0 "rt_w1s_nursery_")
+           (string-eq-at fn-lbl 0 "rt_w1s_arena_") (string-eq-at fn-lbl 0 "rt_w1s_los_")
+           (string-eq-at fn-lbl 0 "rt_w1d_err_") (equal fn-lbl "rt_str_cache_ensure")
+           (equal fn-lbl "rt_w1d_u8_vec_make_slow"))))
+
+;; Scan `xs` for local `(lbl L) (b tgt)` forwarding blocks (including stacked local labels); returns `(list jmp-m stub-m canon-m)`.
+(def- xa-be-a64-ctb-scan (xs prev-nf bp-lbls nonbr-m jmp-m stub-m canon-m)
+  (if (null xs) (list jmp-m stub-m canon-m)
+    (let* ((ins (car xs)) (op (car ins)) (r1 (cdr xs)))
+      (cond
+        ((and (eq op 'lbl) (xa-be-x64-peep-local-lbl-p (nth 1 ins))
+              (not (xa-be-a64-xdbg-lbl-p ins)) (not (has bp-lbls (nth 1 ins))) (not (has nonbr-m (nth 1 ins)))
+              (pairp r1) (eq (car (car r1)) 'b) (not (null (nth 1 (car r1)))) (not (equal (nth 1 ins) (nth 1 (car r1)))))
+         (let* ((lbl (nth 1 ins)) (tgt (nth 1 (car r1)))
+                (jm1 (put jmp-m lbl tgt))
+                (int-p (xa-be-a64-ctb-int-sym-p tgt))
+                (sm1 (if prev-nf (put stub-m lbl tgt) stub-m))
+                (cm1 (if (and prev-nf int-p (not (has canon-m tgt))) (put canon-m tgt lbl) canon-m)))
+           (xa-be-a64-ctb-scan (cdr r1) t bp-lbls nonbr-m jm1 sm1 cm1)))
+        ((and (eq op 'lbl) (xa-be-x64-peep-local-lbl-p (nth 1 ins))
+              (not (xa-be-a64-xdbg-lbl-p ins)) (not (has bp-lbls (nth 1 ins))) (not (has nonbr-m (nth 1 ins)))
+              (pairp r1) (eq (car (car r1)) 'lbl) (xa-be-x64-peep-local-lbl-p (nth 1 (car r1)))
+              (not (equal (nth 1 ins) (nth 1 (car r1)))))
+         (let ((sm1 (if prev-nf (put stub-m (nth 1 ins) 'stacked) stub-m)))
+           (xa-be-a64-ctb-scan r1 prev-nf bp-lbls nonbr-m (put jmp-m (nth 1 ins) (nth 1 (car r1))) sm1 canon-m)))
+        (t
+         (xa-be-a64-ctb-scan r1 (or (eq op 'b) (eq op 'b-far) (eq op 'ret) (eq op 'br) (eq op 'brk))
+           bp-lbls nonbr-m jmp-m stub-m canon-m))))))
+
+;; Chase `jmp-m` from `tgt` up to `rem` hops (cycle-safe).
+(def- xa-be-a64-ctb-chase (tgt jmp-m (rem i64))
+  (if (or (fx<= rem 0) (not (has jmp-m tgt))) tgt
+    (let ((nx (get jmp-m tgt)))
+      (if (equal nx tgt) tgt (xa-be-a64-ctb-chase nx jmp-m (fx- rem 1))))))
+
+;; Resolve conditional branch target `tgt` via `jmp-m`/`canon-m`, honoring `direct-cbr-p` and `allow-ext-p`.
+(def- xa-be-a64-ctb-cbr-tgt (tgt jmp-m canon-m direct-cbr-p allow-ext-p)
+  (let ((fin (xa-be-a64-ctb-chase tgt jmp-m 8)))
+    (cond
+      ((equal fin tgt) tgt)
+      ((xa-be-x64-peep-local-lbl-p fin) fin)
+      ((and allow-ext-p direct-cbr-p (xa-be-a64-ctb-int-sym-p fin)) fin)
+      ((has canon-m fin) (get canon-m fin))
+      (t tgt))))
+
+;; Rewrite branch targets through `jmp-m`/`canon-m` and count remaining references to labels in `stub-m`.
+(def- xa-be-a64-ctb-rw (xs jmp-m stub-m canon-m direct-cbr-p refs acc chg)
+  (if (null xs) (list (reverse acc) refs chg)
+    (let* ((ins (car xs)) (op (car ins)) (r1 (cdr xs)))
+      (cond
+        ((or (eq op 'b) (eq op 'b-far))
+         (let* ((t0 (nth 1 ins))
+                (t1 (if (eq op 'b) (xa-be-a64-ctb-chase t0 jmp-m 8) t0))
+                (rf1 (if (has stub-m t1) (put refs t1 t) refs)))
+           (xa-be-a64-ctb-rw r1 jmp-m stub-m canon-m direct-cbr-p rf1
+             (cons (if (equal t1 t0) ins (list 'b t1)) acc) (or chg (not (equal t1 t0))))))
+        ((or (eq op 'bcond) (eq op 'cbz) (eq op 'cbnz))
+         (let* ((t0 (nth 2 ins)) (t1 (xa-be-a64-ctb-cbr-tgt t0 jmp-m canon-m direct-cbr-p t))
+                (rf1 (if (has stub-m t1) (put refs t1 t) refs)))
+           (xa-be-a64-ctb-rw r1 jmp-m stub-m canon-m direct-cbr-p rf1
+             (cons (if (equal t1 t0) ins (list op (nth 1 ins) t1)) acc) (or chg (not (equal t1 t0))))))
+        ((or (eq op 'bcond-far) (eq op 'cbz-far) (eq op 'cbnz-far))
+         (let* ((t0 (nth 2 ins)) (t1 (xa-be-a64-ctb-cbr-tgt t0 jmp-m canon-m nil nil))
+                (rf1 (if (has stub-m t1) (put refs t1 t) refs)))
+           (xa-be-a64-ctb-rw r1 jmp-m stub-m canon-m direct-cbr-p rf1
+             (cons (if (equal t1 t0) ins (list op (nth 1 ins) t1)) acc) (or chg (not (equal t1 t0))))))
+        ((or (eq op 'tbz) (eq op 'tbnz) (eq op 'tbz-far) (eq op 'tbnz-far))
+         (let* ((t0 (nth 3 ins)) (t1 (xa-be-a64-ctb-cbr-tgt t0 jmp-m canon-m nil nil))
+                (rf1 (if (has stub-m t1) (put refs t1 t) refs)))
+           (xa-be-a64-ctb-rw r1 jmp-m stub-m canon-m direct-cbr-p rf1
+             (cons (if (equal t1 t0) ins (list op (nth 1 ins) (nth 2 ins) t1)) acc) (or chg (not (equal t1 t0))))))
+        (t (xa-be-a64-ctb-rw r1 jmp-m stub-m canon-m direct-cbr-p refs (cons ins acc) chg))))))
+
+;; Drop unreferenced no-fallthrough `(lbl L) (b tgt)` stubs in `stub-m` absent from `refs`.
+(def- xa-be-a64-ctb-drop (xs prev-nf stub-m refs acc chg)
+  (if (null xs) (if chg (reverse acc) nil)
+    (let* ((ins (car xs)) (op (car ins)) (r1 (cdr xs)))
+      (cond
+        ((and prev-nf (eq op 'lbl) (has stub-m (nth 1 ins)) (not (has refs (nth 1 ins)))
+              (eq (get stub-m (nth 1 ins)) 'stacked))
+         (xa-be-a64-ctb-drop r1 t stub-m refs acc t))
+        ((and prev-nf (eq op 'lbl) (has stub-m (nth 1 ins)) (not (has refs (nth 1 ins)))
+              (pairp r1) (eq (car (car r1)) 'b))
+         (xa-be-a64-ctb-drop (cdr r1) t stub-m refs acc t))
+        (t
+         (xa-be-a64-ctb-drop r1 (or (eq op 'b) (eq op 'b-far) (eq op 'ret) (eq op 'br) (eq op 'brk))
+           stub-m refs (cons ins acc) chg))))))
+
+;; Invert `(bcond/cbz/cbnz/tbz/tbnz L1) (b L2) (lbl L1)` into `(inv-br L2) (lbl L1)` when `L2` is local or allowed same-unit sym.
+(def- xa-be-a64-ctb-inv-br (xs direct-cbr-p acc chg)
+  (if (or (null xs) (null (cdr xs)) (null (cddr xs)))
+    (if chg (reverse (xa-rev-prepend xs acc)) nil)
+    (let* ((i0 (car xs)) (op0 (car i0)) (i1 (cadr xs)) (i2 (nth 2 xs))
+           (ok-b (and (eq (car i1) 'b) (not (null (nth 1 i1))) (eq (car i2) 'lbl)))
+           (t2 (if ok-b (nth 1 i1) nil))
+           (l1 (if ok-b (nth 1 i2) nil))
+           (loc2 (and ok-b (xa-be-x64-peep-local-lbl-p t2)))
+           (int2 (and ok-b direct-cbr-p (xa-be-a64-ctb-int-sym-p t2)))
+           (rep
+             (cond
+               ((not ok-b) nil)
+               ((and (eq op0 'bcond) (equal (nth 2 i0) l1) (or loc2 int2)
+                     (fx< (xa-be-a64-cc-code (nth 1 i0)) 14))
+                (list 'bcond (xa-be-a64-invert-cc (nth 1 i0)) t2))
+               ((and (or (eq op0 'cbz) (eq op0 'cbnz)) (equal (nth 2 i0) l1) (or loc2 int2))
+                (list (if (eq op0 'cbz) 'cbnz 'cbz) (nth 1 i0) t2))
+               ((and (or (eq op0 'tbz) (eq op0 'tbnz)) (equal (nth 3 i0) l1) loc2)
+                (list (if (eq op0 'tbz) 'tbnz 'tbz) (nth 1 i0) (nth 2 i0) t2))
+               (t nil))))
+      (if (not (null rep))
+        (xa-be-a64-ctb-inv-br (cddr xs) direct-cbr-p (cons rep acc) t)
+        (xa-be-a64-ctb-inv-br (cdr xs) direct-cbr-p (cons i0 acc) chg)))))
+
+;; Thread branches through 1-insn `(lbl L) (b tgt)` stubs, dedup duplicate `(b sym)` stubs, drop dead stubs, and invert `br; b; lbl`.
+(def xa-be-a64-compact-tail-bsym (ir bp-lbls direct-cbr-p)
+  (if (or (null ir) (xa-be-a64-has-ladr-p ir))
+    ir
+    (let* ((nonbr-m (xa-be-a64-ctb-nonbr ir (map)))
+           (sc (xa-be-a64-ctb-scan ir nil (xa-be-a64-ctb-bp-map bp-lbls (map)) nonbr-m (map) (map) (map)))
+           (jmp-m (nth 0 sc)) (stub-m (nth 1 sc)) (canon-m (nth 2 sc))
+           (ir1 (if (fx= (map-len jmp-m) 0)
+                  ir
+                  (let* ((rw (xa-be-a64-ctb-rw ir jmp-m stub-m canon-m direct-cbr-p (map) nil nil))
+                         (r0 (if (nth 2 rw) (nth 0 rw) ir))
+                         (dr (if (fx= (map-len stub-m) 0) nil (xa-be-a64-ctb-drop r0 nil stub-m (nth 1 rw) nil nil))))
+                    (if (null dr) r0 dr))))
+           (inv (xa-be-a64-ctb-inv-br ir1 direct-cbr-p nil nil)))
+      (if (null inv) ir1 inv))))
+
+;; Apply `xa-be-a64-compact-tail-bsym` to each non-skipped function IR in `irs`.
+(def xa-be-a64-compact-tail-bsym-irs (irs skip-m direct-cbr-p acc)
+  (if (null irs)
+    (reverse acc)
+    (let* ((ir (car irs))
+           (fl (if (and (pairp ir) (eq (car (car ir)) 'lbl)) (nth 1 (car ir)) nil))
+           (ir1 (if (and (not (null fl)) (has skip-m fl)) ir (xa-be-a64-compact-tail-bsym ir nil direct-cbr-p))))
+      (xa-be-a64-compact-tail-bsym-irs (cdr irs) skip-m direct-cbr-p (cons ir1 acc)))))
+
 ;; Combined post-diet + unref-label strip + exact-ret-vmask NEON/FP opt + constant-zero small memset folding
 ;; + local spill promotion + reload forwarding + b-tail dedup + post-diet `-O2` GPR+FP+NEON scheduler & adjacent `ldp`/`stp` pairing.
 (def xa-be-a64-post-diet-ex (ir fn-lbl air-l-fn no-dt-p skip-fsrx-p (smin i64) call-use-m raw-mv-p counted-p (gc-floor i64))
@@ -1559,7 +1750,17 @@
          (attrs (if (null air-l-fn) nil (xa-air-fn-attrs air-l-fn)))
          (os-p (and (not (null attrs)) (xa-air-v-has-attr-p attrs "opt-size")))
          (leaf-cl-p (and (not (null attrs)) (xa-air-v-has-attr-p attrs "leaf-nojt")))
-         (d3 (if (or skip-fsrx-p no-dt-p) d2 (xa-be-a64-dedup-b-tails d2 fn-lbl os-p))))
+         (hot-lp (and (not (null attrs)) (xa-air-v-has-attr-p attrs "loop-opt")))
+         (d3
+           (if (or skip-fsrx-p no-dt-p)
+             d2
+             (xa-be-a64-dedup-b-tails d2
+               fn-lbl
+               (cond
+                 ((null air-l-fn) nil)
+                 ((or os-p (xa-be-a64-cold-rt-fn-p fn-lbl)) t)
+                 ((not hot-lp) 'cold)
+                 (t nil))))))
     (cond
       ((or skip-fsrx-p (null air-l-fn) vol-p leaf-cl-p (xa-be-a64-has-ladr-p d3)) d3)
       (os-p

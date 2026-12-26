@@ -1656,10 +1656,14 @@
   (cond
     ((and (null (xa-cmod-xcmdbg cmod0))
           (if (null lmod1) (xa-cmod-opt-size-p cmod0) (xa-obj-lmod-opt-size-p lmod1)))
-     (xa-be-a64-outline-epilogues-pair
-       (if lib-p (xa-be-a64-fold-lib-os-traps rt-irs nil) rt-irs)
-       (if (and lib-p (not (null u-irs))) (xa-be-a64-fold-lib-os-traps u-irs nil) u-irs)
-       (if (null lmod1) (map) (xa-be-a64-epi-isr-lbls (xa-air-mod-funcs lmod1) fn-lbl-map (map))) "__xa_a64_epi_"))
+     (let* ((sk (if (null lmod1) (map) (xa-be-a64-epi-isr-lbls (xa-air-mod-funcs lmod1) fn-lbl-map (map))))
+            (ep (xa-be-a64-outline-epilogues-pair
+                  (if lib-p (xa-be-a64-fold-lib-os-traps rt-irs nil) rt-irs)
+                  (if (and lib-p (not (null u-irs))) (xa-be-a64-fold-lib-os-traps u-irs nil) u-irs)
+                  sk "__xa_a64_epi_")))
+       (list (xa-be-a64-compact-tail-bsym-irs (nth 0 ep) sk (not lib-p) nil)
+             (xa-be-a64-compact-tail-bsym-irs (nth 1 ep) sk (not lib-p) nil)
+             (nth 2 ep))))
     ((and lib-p (not uses-jit-p) (xa-cmod-o2-strict-p cmod0))
      (let* ((rt1 (xa-be-a64-fold-lib-os-traps rt-irs nil))
             (skip-m (xa-obj-a64-lib-o2-hot-skip-loop rt1 (map)))
