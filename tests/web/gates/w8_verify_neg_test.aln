@@ -2,7 +2,8 @@
 ;;; Tests every Wave 8 integrity rejection reason independently on isolated scratch mirror trees
 ;;; (re-pinning prefix-sha256 for every defect except the deliberate prefix edit so each case trips
 ;;; only its intended check), plus the positive control and the direct `rv_pins/verify-wave8-all-map`
-;;; missing-witness-map seam (which needs no `lean` and always runs).
+;;; missing-witness-map seam (which needs no `lean` and always runs). The seam also checks the two allowed
+;;; proof endings of a generated Wave 7 vector and that malformed vectors are rejected.
 
 (import crypto :as crypto)
 (import sh :as sh)
@@ -168,7 +169,52 @@
               (print-err (cat "         output: " (str-trim out)))
               nil)))))))
 
-;; Run the direct `rv_pins/verify-wave8-all-map` unit seam (needs no `lean`, always runs).
+;; One malformed Wave 7 vector per line. The renderer must reject each: dotted tails, unknown markers, and fields that are
+;; missing, extra or of the wrong type, such as Lean text in a numeric slot.
+(def- w7-bad-vectors () -> str
+  (cat "(vec 1 w3-ghost-too-big (4096 464) 1 kernel . +native)\n"
+       "(vec 1 w3-ghost-too-big (4096 464) 1 . kernel)\n"
+       "(vec 1 w3-ghost-too-big (4096 464) 1 native)\n"
+       "(vec 1 w3-ghost-too-big (4096 464) 1 kernel kernel)\n"
+       "(vec 1 w3-ghost-too-big (\"1 1 = 0 := by exact x --\" 464) 1)\n"
+       "(vec 1 w3-ghost-too-big (4096 464) \"0 := by exact x --\")\n"
+       "(vec 1 w3-ghost-too-big (4096 . 464) 1)\n"
+       "(vec 1 w3-ghost-too-big (4096 464 . 7) 1)\n"
+       "(vec 1 w3-ghost-too-big (4096 464 7) 1)\n"
+       "(vec 1 w3-ghost-too-big (4096) 1)\n"
+       "(vec 1 w3-ghost-too-big (4096 1.5) 1)\n"
+       "(vec 1 w3-ghost-too-big (-1 464) 1)\n"
+       "(vec 1 w2-gcra (1000 3 0 1000 \"1\") 2000)\n"
+       "(vec 1 w1-prefix-match (\"/a\" b) t)\n"
+       "(vec 1 w1-prefix-match (\"/a\" \"/b\") \"t\")\n"
+       "(vec 1 w1-req-decode (((\"gzip\") . 1) 0 0) 400)\n"
+       "(vec 1 w3-cond-eval (get (tags ((\"t\" \"v1\"))) absent absent) proceed)\n"
+       "(vec 1 w3-write-plan ((caller-pk \"2\") absent absent absent) (reject 404))\n"
+       "(vec 1 w3-write-plan (seq-pk absent absent absent) (reject \"404\"))\n"
+       "(vec 1 w3-no-such-kind (4096 464) 1)"))
+
+;; Source of `w7-ok`, the Wave 7 part of the seam: both allowed proof endings, the forbidden tokens and the malformed vectors.
+(def- w7-seam-src () -> str
+  (cat "(def- w7-render ((form str)) -> any (w7v/render-w7-vectors (cat \"(w7-vectors \" form \")\")))\n"
+       "(def- w7-ending ((raw str) (pins str) (tail str)) -> any\n"
+       "  (car (rvp/verify-wave7-pin (s/replace-all raw \"vCacheGhostTrim = true := by decide\\n\" (cat \"vCacheGhostTrim = true := \" tail \"\\n\")) pins \"Lean (version 4.36.0, release)\")))\n"
+       "(def- w7-reject-all ((forms (list str))) -> bool !io\n"
+       "  (cond\n"
+       "    ((null forms) t)\n"
+       "    ((eq (car (w7-render (car forms))) 'err) (w7-reject-all (cdr forms)))\n"
+       "    (t (progn (print-err (cat \"accepted: \" (car forms))) nil))))\n"
+       "(def- w7-ok ((raw str) (pins str) (bad str)) -> bool !io\n"
+       "  (and (s/ends-with (cdr (cdr (w7-render \"(vec 1 w3-ghost-too-big (4096 464) 1)\"))) \" 4096 464 = 1 := by decide\\n\")\n"
+       "       (s/ends-with (cdr (cdr (w7-render \"(vec 1 w3-ghost-too-big (4096 464) 1 kernel)\"))) \" 4096 464 = 1 := by decide +kernel\\n\")\n"
+       "       (w7-reject-all (s/split-lines bad))\n"
+       "       (eq (w7-ending raw pins \"by decide +kernel\") 'ok)\n"
+       "       (eq (w7-ending raw pins \"by decide +native\") 'err)\n"
+       "       (eq (w7-ending raw pins \"by exact rfl -- := by decide\") 'err)\n"
+       "       (eq (w7-ending raw pins \"by exact rfl /- -/ := by decide\") 'err)\n"
+       "       (eq (w7-ending raw pins \"(by decide +native) := by decide\") 'err)\n"
+       "       (eq (w7-ending raw pins \"by simp\") 'err)))\n"))
+
+;; Run the direct `rv_pins/verify-wave8-all-map` and Wave 7 vector unit seam (needs no `lean`, always runs).
 (def- run-witness-map-seam ((root str)) -> bool (!io !fs !fs-ro !exec)
   (let ((tmp (mktemp-dir "w8_map_seam")))
     (if (null tmp)
@@ -177,6 +223,8 @@
              (seam-src (cat
                "(import str :as s)\n"
                "(import rv_pins :as rvp)\n"
+               "(import rv_w7_vectors :as w7v)\n"
+               (w7-seam-src)
                "(def main () -> i64 (!io !fs-ro)\n"
                "  (let* ((raw (read-file \"" root "/bench/verify/web/AlienWebWave8Safety.lean\"))\n"
                "         (pins (read-file \"" root "/bench/verify/web/AlienWebWave8Safety.pins\"))\n"
@@ -186,14 +234,16 @@
                "         (r-neg (rvp/verify-wave8-all-map raw pins vecs \"Lean (version 4.36.0, release)\" (cdr wmap)))\n"
                "         (r-pos (rvp/verify-wave8-all-map raw pins vecs \"Lean (version 4.36.0, release)\" wmap))\n"
                "         (neg-ok (and (eq (car r-neg) 'err) (s/contains (cdr r-neg) (cat \"no witness-map entry for \" dropped))))\n"
+               "         (w7 (w7-ok (read-file \"" root "/bench/verify/web/AlienWebWave7Safety.lean\") (read-file \"" root "/bench/verify/web/AlienWebWave7Safety.pins\") (read-file \"" tmp "/w7_bad.txt\")))\n"
                "         (pos-ok (eq (car r-pos) 'ok)))\n"
-               "    (if (and neg-ok pos-ok)\n"
+               "    (if (and neg-ok pos-ok w7)\n"
                "      (progn (print \"SEAM_PASS\") 0)\n"
-               "      (progn (print-err (cat \"SEAM_FAIL neg=\" (str r-neg) \" pos=\" (str r-pos))) 1))))\n")))
+               "      (progn (print-err (cat \"SEAM_FAIL w7=\" (str w7) \" neg=\" (str r-neg) \" pos=\" (str r-pos))) 1))))\n")))
         (progn
           (write-file (cat tmp "/rv_pins.aln") (read-file (cat root "/bench/verify/rv_pins.aln")))
           (write-file (cat tmp "/rv_w7_vectors.aln") (read-file (cat root "/bench/verify/rv_w7_vectors.aln")))
           (write-file (cat tmp "/rv_w8_vectors.aln") (read-file (cat root "/bench/verify/rv_w8_vectors.aln")))
+          (write-file (cat tmp "/w7_bad.txt") (w7-bad-vectors))
           (write-file seam-path seam-src)
           (let* ((cmd (cat "'" root "/build/alien' -O2 --caps io,fs-ro --lib-dir '" root "/lib' --file '" seam-path "' --run main"))
                  (r (run-sh cmd))
@@ -203,7 +253,7 @@
             (progn
               (rm-rf tmp)
               (if ok
-                (progn (print "  [PASS] seam:verify-wave8-all-map (missing entry rejected + full map accepted)") t)
+                (progn (print "  [PASS] seam:verify-wave8-all-map (missing entry rejected + full map accepted) and W7 vector checks") t)
                 (progn (print-err (cat "  [FAIL] seam:verify-wave8-all-map: " (str-trim out))) nil)))))))))
 
 ;; Run all 15 negative mirror cases + positive control when `lean` is available.
