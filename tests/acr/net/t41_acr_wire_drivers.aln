@@ -1122,6 +1122,40 @@
     (check "scan array 64KiB exact stays open" (fx= (redis/respscan-status a0) 0))
     (check "scan array 64KiB+1+CRLF fails fast" (fx= (redis/respscan-status a-over) 1))
     (check-scan-state "scan array 64KiB+CRLF advances to item 2" a-ok 0 1 1 (list 1 0) 0))
+  ;; 6. Slice bounds [pos, n) must never read past n, leak chunk[n..] when pos=0, or OOB.
+  (let* ((sl-lf (redis/resp-scan-chunk (redis/resp-scan-init) "+OK\r\n" 0 2))
+         (sl-cr0 (redis/resp-scan-chunk (redis/resp-scan-init) "+O\rX" 0 2))
+         (sl-cr1 (redis/resp-scan-chunk sl-cr0 "K\r\n" 0 3))
+         (sl-a0 (scan-feed (redis/resp-scan-init) "*2\r\n"))
+         (sl-a1 (redis/resp-scan-chunk sl-a0 ":12BAD" 0 3))
+         (sl-a2 (redis/resp-scan-chunk sl-a1 "\r\n" 0 2))
+         (sl-m1 (redis/resp-scan-chunk sl-a0 "+a\r\n+b\r\n" 0 5))
+         (sl-m2 (redis/resp-scan-chunk sl-m1 "b\r\n" 0 3))
+         (sl-emp (redis/resp-scan-chunk sl-a0 "+OK\r\n" 2 2))
+         (sl-blk (scan-feed (redis/resp-scan-init) "$4\r\n"))
+         (sl-pcr (scan-feed (redis/resp-scan-init) "+OK\r")))
+    (check "scan slice [0..2) does not scan LF past n"
+      (fx= (redis/respscan-status sl-lf) 0))
+    (check "scan slice [0..2) does not scan CR past n"
+      (fx= (redis/respscan-status sl-cr0) 0))
+    (check "scan slice [0..2) then K\\r\\n completes cleanly"
+      (fx= (redis/respscan-status sl-cr1) 1))
+    (check-scan-state "scan slice [0..3) does not leak BAD when pos=0"
+      sl-a2 0 1 1 (list 1 0) 0)
+    (check-scan-state "scan slice [0..5) stops at n" sl-m1 0 1 1 (list 1 0) 0)
+    (check "scan slice [0..5) then b\\r\\n completes"
+      (fx= (redis/respscan-status sl-m2) 1))
+    (check-scan-state "scan empty slice [2..2) preserves state" sl-emp 0 2 1 (list 2 0) 0)
+    (check "scan neg pos fails closed"
+      (fx= (redis/respscan-status (redis/resp-scan-chunk sl-a0 "+OK" -1 2)) 1))
+    (check "scan inverted bounds fails closed"
+      (fx= (redis/respscan-status (redis/resp-scan-chunk sl-a0 "+OK" 3 1)) 1))
+    (check "scan n > len fails closed on line"
+      (fx= (redis/respscan-status (redis/resp-scan-chunk sl-a0 "+OK" 0 9)) 1))
+    (check "scan n > len fails closed on bulk skip"
+      (fx= (redis/respscan-status (redis/resp-scan-chunk sl-blk "ab" 0 9)) 1))
+    (check "scan n > len fails closed on prev-cr"
+      (fx= (redis/respscan-status (redis/resp-scan-chunk sl-pcr "\n" 0 9)) 1)))
   t)
 
 ;; Control messages for deterministic waiters-out pool test helper actors.
@@ -1725,6 +1759,93 @@
              (pgx-data-row (list "1" "extra" "extra2"))
              (pgx-cmd-complete "SELECT 1")
              (pgx-ready 73))))
+    ;; Multi-statement simple query: SELECT 1-col; SELECT 2-col (last result set wins)
+    ((equal sql "MULTISELECT")
+     (bytes-concat
+       (list (ok-str (pg/pg-encode-row-desc (list (pg/make-pgcoldesc "a" 0 1 23 4 -1 0))))
+             (pgx-data-row (list "1"))
+             (pgx-cmd-complete "SELECT 1")
+             (ok-str (pg/pg-encode-row-desc (list (pg/make-pgcoldesc "x" 0 1 23 4 -1 0)
+                                                  (pg/make-pgcoldesc "y" 0 2 23 4 -1 1))))
+             (pgx-data-row (list "2" "3"))
+             (pgx-cmd-complete "SELECT 1")
+             (pgx-ready 73))))
+    ;; Multi-statement simple query: SELECT then DELETE (DELETE tag gets empty cols/rows)
+    ((equal sql "SELECT_DELETE")
+     (bytes-concat
+       (list (ok-str (pg/pg-encode-row-desc (list (pg/make-pgcoldesc "a" 0 1 23 4 -1 0))))
+             (pgx-data-row (list "1"))
+             (pgx-cmd-complete "SELECT 1")
+             (pgx-cmd-complete "DELETE 0")
+             (pgx-ready 73))))
+    ;; Multi-statement query: SELECT then EmptyQueryResponse (clears stale cols/rows/tag)
+    ((equal sql "SELECT_EMPTY")
+     (bytes-concat
+       (list (ok-str (pg/pg-encode-row-desc (list (pg/make-pgcoldesc "a" 0 1 23 4 -1 0))))
+             (pgx-data-row (list "1"))
+             (pgx-cmd-complete "SELECT 1")
+             (pg-raw-frame 73 "")
+             (pgx-ready 73))))
+    ;; Zero-row SELECT: RowDescription + CommandComplete "SELECT 0" + ReadyForQuery
+    ((equal sql "ZERO_ROW_SELECT")
+     (bytes-concat
+       (list (ok-str (pg/pg-encode-row-desc (list (pg/make-pgcoldesc "a" 0 1 23 4 -1 0))))
+             (pgx-cmd-complete "SELECT 0")
+             (pgx-ready 73))))
+    ;; Standalone EmptyQueryResponse + ReadyForQuery
+    ((equal sql "EMPTY_ONLY")
+     (bytes-concat (list (pg-raw-frame 73 "") (pgx-ready 73))))
+    ;; Hostile: bare ReadyForQuery without any completion message
+    ((equal sql "BARE_RFQ") (pgx-ready 73))
+    ;; Hostile: async NoticeResponse followed by bare ReadyForQuery without completion
+    ((equal sql "BARE_RFQ_NOTICE")
+     (bytes-concat
+       (list (pg-raw-frame 78 (cat (bytes-byte 77) "notice" (bytes-byte 0) (bytes-byte 0)))
+             (pgx-ready 73))))
+    ;; Hostile: duplicate RowDescription before CommandComplete
+    ((equal sql "DUP_RD")
+     (bytes-concat
+       (list (ok-str (pg/pg-encode-row-desc (list (pg/make-pgcoldesc "a" 0 1 23 4 -1 0))))
+             (pgx-data-row (list "1"))
+             (ok-str (pg/pg-encode-row-desc (list (pg/make-pgcoldesc "x" 0 1 23 4 -1 0)
+                                                  (pg/make-pgcoldesc "y" 0 2 23 4 -1 0))))
+             (pgx-data-row (list "2" "3"))
+             (pgx-cmd-complete "SELECT 1")
+             (pgx-ready 73))))
+    ;; Hostile: ReadyForQuery arrives before CommandComplete (truncated result set)
+    ((equal sql "TRUNC_RD")
+     (bytes-concat
+       (list (ok-str (pg/pg-encode-row-desc (list (pg/make-pgcoldesc "a" 0 1 23 4 -1 0))))
+             (pgx-data-row (list "1"))
+             (pgx-ready 73))))
+    ;; Hostile: completed SELECT then unclosed RowDescription + DataRow before ReadyForQuery
+    ((equal sql "SELECT_TRUNC_RD")
+     (bytes-concat
+       (list (ok-str (pg/pg-encode-row-desc (list (pg/make-pgcoldesc "a" 0 1 23 4 -1 0))))
+             (pgx-data-row (list "1"))
+             (pgx-cmd-complete "SELECT 1")
+             (ok-str (pg/pg-encode-row-desc (list (pg/make-pgcoldesc "b" 0 1 23 4 -1 0))))
+             (pgx-data-row (list "2"))
+             (pgx-ready 73))))
+    ;; Hostile: EmptyQueryResponse arrives inside open RowDescription
+    ((equal sql "EMPTY_IN_RD")
+     (bytes-concat
+       (list (ok-str (pg/pg-encode-row-desc (list (pg/make-pgcoldesc "a" 0 1 23 4 -1 0))))
+             (pg-raw-frame 73 "")
+             (pgx-ready 73))))
+    ;; Hostile: AuthenticationOk or BackendKeyData smuggled during query execution
+    ((equal sql "SMUGGLE_AUTH")
+     (bytes-concat (list (pg/pg-encode-auth-ok) (pgx-cmd-complete "OK") (pgx-ready 73))))
+    ((equal sql "SMUGGLE_BKEY")
+     (bytes-concat
+       (list (ok-str (pg/pg-encode-backend-key 1 2)) (pgx-cmd-complete "OK") (pgx-ready 73))))
+    ;; Valid async NoticeResponse + ParameterStatus during query execution
+    ((equal sql "ASYNC_OK")
+     (bytes-concat
+       (list (pg-raw-frame 78 (cat (bytes-byte 77) "notice" (bytes-byte 0) (bytes-byte 0)))
+             (pgx-param-status "TimeZone" "UTC")
+             (pgx-cmd-complete "OK")
+             (pgx-ready 73))))
     ((equal sql "SELECT id, name FROM users")
      (bytes-concat
        (list (ok-str (pg/pg-encode-row-desc (list (pg/make-pgcoldesc "id" 16384 1 23 4 -1 0)
@@ -2024,6 +2145,30 @@
       (is-err (pg/pg-encode-startup "alice" "appdb" (list (cons "user" "postgres")))))
     (check "startup params db override rejected"
       (is-err (pg/pg-encode-startup "alice" "appdb" (list (cons "database" "template1")))))
+    (check "startup params dup database with empty db arg rejected"
+      (is-err (pg/pg-encode-startup "alice" ""
+                (list (cons "database" "db1") (cons "database" "db2")))))
+    (check "startup params single database with empty db arg ok"
+      (is-ok (pg/pg-encode-startup "alice" "" (list (cons "database" "db1")))))
+    (check "row-desc fmt-code 0 ok"
+      (is-ok (pg/pg-encode-row-desc (list (pg/make-pgcoldesc "c" 0 1 23 4 -1 0)))))
+    (check "row-desc fmt-code 1 ok"
+      (is-ok (pg/pg-encode-row-desc (list (pg/make-pgcoldesc "c" 0 1 23 4 -1 1)))))
+    (check "row-desc fmt-code 2 rejected on encode"
+      (is-err (pg/pg-encode-row-desc (list (pg/make-pgcoldesc "c" 0 1 23 4 -1 2)))))
+    (check "row-desc fmt-code -1 rejected on encode"
+      (is-err (pg/pg-encode-row-desc (list (pg/make-pgcoldesc "c" 0 1 23 4 -1 -1)))))
+    (let ((z16 (repeat-str nul 16 nil)) (b1 (bytes-byte 1)) (b255 (bytes-byte 255)))
+      (check "row-desc fmt-code 2 rejected on decode"
+        (is-err (pg/pg-decode-msg
+                  (pg-frame-of 84 (list nul b1 "c" nul z16 nul (bytes-byte 2))))))
+      (check "row-desc fmt-code -1 rejected on decode"
+        (is-err (pg/pg-decode-msg
+                  (pg-frame-of 84 (list nul b1 "c" nul z16 b255 b255)))))
+      (check "row-desc fmt-code 1 accepted on decode"
+        (match (pg/pg-decode-msg (pg-frame-of 84 (list nul b1 "c" nul z16 nul b1)))
+          ((Ok (pg/PgRowDesc cols)) (fx= (pg/pgcoldesc-fmt-code (car cols)) 1))
+          (_ nil))))
     (check "ErrorResponse > 256 fields rejected on decode"
       (is-err (pg/pg-decode-msg (pg-frame-of 69 (list (repeat-str (cat "M" nul) 300 nil) nul)))))
     (check "pg-error-message V severity fallback"
@@ -2091,9 +2236,53 @@
   (let ((conn (must "pg hostile connect 6" (pg/pg-connect "127.0.0.1" port "postgres" "" "testdb" 5000))))
     (check "pg >16 MiB SQL reports limit:" (err-has (pg/pg-query conn (repeat-str "aaaaaaaaaaaaaaaa" 1048577 nil)) "limit:"))
     (check "pg healthy after oversized SQL" (is-ok (pg/pg-query conn "SELECT 1")))
+    (let ((qm (must "pg MULTISELECT" (pg/pg-query conn "MULTISELECT"))))
+      (check "pg MULTISELECT cols=2" (fx= (len (pg/pgqueryresult-cols qm)) 2))
+      (check "pg MULTISELECT rows=1"
+        (equal (pg/pgqueryresult-rows qm) (list (list "2" "3"))))
+      (check "pg MULTISELECT tag"
+        (equal (pg/pgqueryresult-command-tag qm) "SELECT 1")))
+    (let ((qd (must "pg SELECT_DELETE" (pg/pg-query conn "SELECT_DELETE"))))
+      (check "pg SELECT_DELETE clears stale cols" (null (pg/pgqueryresult-cols qd)))
+      (check "pg SELECT_DELETE clears stale rows" (null (pg/pgqueryresult-rows qd)))
+      (check "pg SELECT_DELETE tag"
+        (equal (pg/pgqueryresult-command-tag qd) "DELETE 0")))
+    (let ((qe (must "pg SELECT_EMPTY" (pg/pg-query conn "SELECT_EMPTY"))))
+      (check "pg SELECT_EMPTY clears stale cols" (null (pg/pgqueryresult-cols qe)))
+      (check "pg SELECT_EMPTY clears stale rows" (null (pg/pgqueryresult-rows qe)))
+      (check "pg SELECT_EMPTY clears stale tag"
+        (equal (pg/pgqueryresult-command-tag qe) "")))
+    (let ((qz (must "pg ZERO_ROW_SELECT" (pg/pg-query conn "ZERO_ROW_SELECT"))))
+      (check "pg ZERO_ROW_SELECT cols=1" (fx= (len (pg/pgqueryresult-cols qz)) 1))
+      (check "pg ZERO_ROW_SELECT rows=0" (null (pg/pgqueryresult-rows qz)))
+      (check "pg ZERO_ROW_SELECT tag"
+        (equal (pg/pgqueryresult-command-tag qz) "SELECT 0")))
+    (let ((qo (must "pg EMPTY_ONLY" (pg/pg-query conn "EMPTY_ONLY"))))
+      (check "pg EMPTY_ONLY cols=0" (null (pg/pgqueryresult-cols qo)))
+      (check "pg EMPTY_ONLY rows=0" (null (pg/pgqueryresult-rows qo)))
+      (check "pg EMPTY_ONLY tag" (equal (pg/pgqueryresult-command-tag qo) "")))
+    (check "pg ASYNC_OK accepts NoticeResponse + ParameterStatus"
+      (is-ok (pg/pg-query conn "ASYNC_OK")))
     (check "pg BADCOLS reports mismatch" (err-has (pg/pg-query conn "BADCOLS") "RowDescription"))
     (pg/pg-close conn))
+  (check-pg-query-err port "DUP_RD" "unexpected RowDescription")
+  (check-pg-query-err port "TRUNC_RD" "before CommandComplete")
+  (check-pg-query-err port "SELECT_TRUNC_RD" "before CommandComplete")
+  (check-pg-query-err port "BARE_RFQ" "before CommandComplete")
+  (check-pg-query-err port "BARE_RFQ_NOTICE" "before CommandComplete")
+  (check-pg-query-err port "EMPTY_IN_RD" "EmptyQueryResponse")
+  (check-pg-query-err port "SMUGGLE_AUTH" "unexpected auth")
+  (check-pg-query-err port "SMUGGLE_BKEY" "unexpected auth")
   t)
+
+;; Run hostile sql on a fresh Postgres connection, require fail-closed Err matching needle.
+(def- check-pg-query-err ((port i64) (sql str) (needle str)) -> bool (!io !actors)
+  (let ((c (must (cat "pg connect " sql)
+             (pg/pg-connect "127.0.0.1" port "postgres" "" "testdb" 5000))))
+    (check (cat "pg " sql " rejected") (err-has (pg/pg-query c sql) needle))
+    (check (cat "pg " sql " closed conn") (err-has (pg/pg-query c "SELECT 1") "closed"))
+    (pg/pg-close c)
+    t))
 
 ;; Wrap RespVal v inside depth nested single-element RespArray/RespMap/RespSet layers for O(1)-stack testing.
 (def- wrap-resp-nested ((v redis/RespVal) (depth i64)) -> redis/RespVal

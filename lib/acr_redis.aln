@@ -916,7 +916,9 @@
   ;; Incrementally scan newly arrived chunk[pos..n) in O(|chunk|), skipping complete bulk payloads+CRLF in 1 step.
   (def resp-scan-chunk ((sc RespScan) (chunk str) (pos i64) (n i64)) -> RespScan
     (cond
-      ((or (not (fx= (respscan-status sc) 0)) (fx>= pos n)) sc)
+      ((not (fx= (respscan-status sc) 0)) sc)
+      ((or (fx< pos 0) (fx< n pos) (fx> n (len chunk))) (resp-scan-done))
+      ((fx= pos n) sc)
       ((fx> (respscan-skip sc) 0)
        (let ((avail (fx- n pos)) (sk (respscan-skip sc)) (vp (respscan-verb-pos sc)))
          (cond
@@ -947,15 +949,22 @@
              chunk (fx+ pos 1) n))
          (resp-scan-done)))
       (t
-       (let ((lf (bytes-find-byte chunk pos 10)) (lcs (respscan-line-chunks sc)) (llen (respscan-line-len sc)))
+       (let ((lf (bytes-find-byte-in chunk pos n 10))
+             (lcs (respscan-line-chunks sc))
+             (llen (respscan-line-len sc)))
          (cond
            ((fx< lf 0)
-            (let* ((nl (fx+ llen (fx- n pos))) (cr (bytes-find-byte chunk pos 13))
+            (let* ((nl (fx+ llen (fx- n pos)))
+                   (cr (bytes-find-byte-in chunk pos n 13))
                    (max-nl (if (fx= cr (fx- n 1)) 65538 65537)))
-              (if (or (fx> nl max-nl) (and (fx>= cr 0) (or (fx< cr (fx- n 1)) (and (fx= llen 0) (fx= cr pos)))))
+              (if (or (fx> nl max-nl)
+                      (and (fx>= cr 0)
+                           (or (fx< cr (fx- n 1)) (and (fx= llen 0) (fx= cr pos)))))
                 (resp-scan-done)
-                (make-respscan 0 (respscan-rem sc) (respscan-depth sc) (respscan-stack sc)
-                  0 (cons (if (fx= pos 0) chunk (sub chunk pos n)) lcs) nl (fx= cr (fx- n 1)) 0))))
+                (let ((seg (if (and (fx= pos 0) (fx= n (len chunk)))
+                             chunk (sub chunk pos n))))
+                  (make-respscan 0 (respscan-rem sc) (respscan-depth sc)
+                    (respscan-stack sc) 0 (cons seg lcs) nl (fx= cr (fx- n 1)) 0)))))
            ((and (fx> lf pos) (fx= (bytes-find-byte-in chunk pos lf 13) (fx- lf 1))
                  (fx<= (fx+ llen (fx- (fx- lf 1) pos)) 65537))
             (let ((sc1 (if (null lcs)
