@@ -1784,6 +1784,7 @@
       (xrt-cmd-job "wasm32-rt-diet" "" (xrt-aln-script repo "tests/multi_target/wasm32/wasm32_rt_diet_test.aln" nil) env wd 180)
       (xrt-cmd-job "wasm32-codegen-opt" "" (xrt-aln-script repo "tests/multi_target/wasm32/wasm32_codegen_opt_test.aln" nil) env wd 180)
       (xrt-cmd-job "wasm32-wave4u-opt" "" (xrt-aln-script repo "tests/multi_target/wasm32/wasm32_wave4u_opt_test.aln" nil) env wd 180)
+      (xrt-cmd-job "wasm32-wave4ub-opt" "" (xrt-aln-script repo "tests/multi_target/wasm32/wasm32_wave4ub_opt_test.aln" nil) env wd 180)
       (xrt-cmd-job "wasm32-simd-2x128" "" (xrt-aln-script repo "tests/multi_target/wasm32/wasm32_simd_2x128_test.aln" nil) env wd 300)
       (xrt-cmd-job "wasm32-simd-f64-f32-compact" "" (xrt-aln-script repo "tests/multi_target/wasm32/wasm32_simd_f64_f32_compact_test.aln" nil) env wd 300)
       (xrt-cmd-job "native-elf-diet" "" (xrt-aln-script repo "tests/multi_target/lib_objects/native_elf_diet_test.aln" nil) env wd 180)
