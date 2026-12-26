@@ -1,9 +1,11 @@
 ;;; Pure-Alien (--strict-types --caps none) R2 deflate regression & adversarial test suite.
 ;;; Covers Mode 1 db=25 (dist 25..32, ln 3..25) in both fused-loop-lm! and tail-step!, Mode 1 fill-lit10! across
 ;;; code lengths 1..15, copy-i32! 8x 0-BCE, Mode 0/2 cold small-dist & rle1-run! paths, and L1 scan-direct-leaf /
-;;; init-l1-luts! / build-emit-luts! / tally-train! 0-BCE parity & error handling.
+;;; init-l1-luts! / build-emit-luts! / tally-train! 0-BCE parity & error handling, and the split-token serializer's
+;;; path for token pairs wider than 64 bits.
 
 (import deflate :as z)
+(import deflate_huff :as dh)
 (import result :as res)
 
 ;; Accumulates failed check labels and total check count.
@@ -354,6 +356,53 @@
          ((o1 !u8-vec) (z/deflate-decompress-into-ctx! wire 0 (len wire) (u8-vec-make 65536 0) 65536 cx)))
     (and s-err (fx= (z/deflate-into-len o1) -9))))
 
+;; Class c of rank r when classes c, c+1, ... have a, b, a+b, ... members (Fibonacci-like counts).
+(def- fib-class ((r i64) (a i64) (b i64) (c i64)) -> i64
+  (if (fx< r a) c (fib-class (fx- r a) b (fx+ a b) (fx+ c 1))))
+
+;; Split match token of rank r (0 = rarest .. 2582), all extra bits set. Distance codes 29, 28, ... get counts 1, 1, 2, 3, ...;
+;; length codes 26, 25, ... get 1, 2, 3, 5, ..., which end-of-block completes. Both trees are then 15 bits deep.
+(def- wide-tok ((r i64)) -> i64
+  (let* ((li (fx- 26 (dh/imin 14 (fib-class r 1 2 0)))) (di (fx- 29 (fib-class r 1 1 0)))
+         (ln (fx+ (vec-ref (dh/len-base) li) (fx- (fxshl 1 (vec-ref (dh/len-extra) li)) 1)))
+         (dex (fx- (fxshl 1 (vec-ref (dh/dist-extra) di)) 1))
+         (v (fxor (fxshl (fx+ 253 ln) 23) (fxor (fxshl di 13) dex))))
+    (if (fx>= v 2147483648) (fx- v 4294967296) v)))
+
+;; Fills toks[i..2583 + pad): pad tokens of the most common rank, then ranks 0 and 1, then ranks 2582 down to 2.
+(def- wide-fill! ((toks !i32-vec) (i i64) (pad i64)) -> !i32-vec
+  (if (fx>= i (fx+ 2583 pad)) toks
+    (let ((r (cond ((fx< i pad) 2582) ((fx< i (fx+ pad 2)) (fx- i pad)) (t (fx- (fx+ 2584 pad) i)))))
+      (wide-fill! (i32-vec-set toks i (wide-tok r)) (fx+ i 1) pad))))
+
+;; Copies k bytes from distance dist to o[p..p+k).
+(def- wide-copy! ((o !u8-vec) (p i64) (dist i64) (k i64)) -> !u8-vec
+  (if (fx<= k 0) o
+    (let ((b (u8-vec-ref o (fx- p dist)))) (wide-copy! (u8-vec-set o p b) (fx+ p 1) dist (fx- k 1)))))
+
+;; Reference replay of match tokens toks[i..ns) into o from p on; returns the plaintext o[0..end).
+(def- wide-replay ((toks &i32-vec) (i i64) (ns i64) (o !u8-vec) (p i64)) -> str
+  (if (fx>= i ns) (bytes-from-tvec o 0 p)
+    (let* ((v (i32-vec-ref toks i)) (ln (fx- (fxand (fxshr v 23) 511) 253))
+           (dist (fx+ (vec-ref (dh/dist-base) (fxand (fxshr v 13) 31)) (fxand v 8191))))
+      (wide-replay toks (fx+ i 1) ns (wide-copy! o p dist ln) (fx+ p ln)))))
+
+;; Round-trips one split-token block after a stored 32 KiB history block hist. Its two rarest tokens are adjacent and take
+;; 48 and 47 bits, which overflows the serializer's 64-bit pair buffer. pad = 0..3 puts them at each position of a 4-token
+;; group and gives each ns mod 4.
+(def- wide-pair-ok? ((hist str) (pad i64)) -> bool
+  (let* ((ns (fx+ 2583 pad))
+         ((toks !i32-vec) (wide-fill! (i32-vec-make 32768 0) 0 pad))
+         (plain (wide-replay toks 0 ns (u8-vec-copy-str (u8-vec-make 400000 0) 0 hist) 32768))
+         ((hw !i32-vec) (dh/huff-plan-utoks-split! toks (i32-vec-make 4608 0) ns 32768 (len plain) t))
+         (l0 (i32-vec-ref hw 619)) (l1 (i32-vec-ref hw 618)) (d0 (i32-vec-ref hw 653)) (d1 (i32-vec-ref hw 652))
+         (bits (fx+ (fx+ (fxand l0 31) (fxand l1 31)) (fx+ (fxand d0 31) (fxand d1 31))))
+         ((o !u8-vec) (dh/emit-planned-utoks-split! "" toks hw (u8-vec-make 65536 0) 0 0 0))
+         (wn (dh/u8-written o))
+         (wire (cat (bytes-byte 0) (bytes-u32 2147450880) hist (dh/tvec->str o wn))))
+    (and (fx= (fxand (i32-vec-ref hw 5) 3) 2) (fx= bits 95)
+         (match (z/deflate-decompress wire) ((res/Ok v) (equal v plain)) ((res/Err _) nil)))))
+
 ;; Runs all R2 regression and adversarial checks.
 (def- run-all () -> Tally
   (let* ((cx (z/deflate-fixed-ctx))
@@ -390,8 +439,11 @@
                      (far-dist-rejected? (car (make-m1-db25-stream 0 140 t)) cx) t12))
          (t14 (check "r2-m1-far-matches-kl8" (far-ok? 8 6 7 cx) t13))
          (t15 (check "r2-m1-far-matches-kl9" (far-ok? 9 4 7 cx) t14))
-         (t16 (check "r2-m1-far-matches-kl10" (far-ok? 10 4 5 cx) t15)))
-    t16))
+         (t16 (check "r2-m1-far-matches-kl10" (far-ok? 10 4 5 cx) t15))
+         (hist (sub txt64 0 32768))
+         (t17 (check "r2-split-wide-pair-ns-mod-4"
+                     (and (wide-pair-ok? hist 0) (wide-pair-ok? hist 1) (wide-pair-ok? hist 2) (wide-pair-ok? hist 3)) t16)))
+    t17))
 
 ;; Formats failed check labels into a single space-separated string.
 (def- fmt-fails ((xs (list str)) (acc str)) -> str
