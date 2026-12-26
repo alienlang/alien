@@ -9,6 +9,11 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 - Extended the benchmark chart refresh to the AlienFS, AlienHAL, AlienBoot, AlienKey Vault, and Desktop light/dark pairs, the adaptive Web and OS charts, and legacy single-mode cards. Aligned the ML Mobile renderer and documented the shared palette without changing benchmark data.
 - Removed recursion-depth overrides from the generated desktop Lean certificate. Its wire proof uses
   `decide +kernel`; certificate statements and axiom reports are unchanged.
+- **Win64 COFF hardening:** `--lib --otel` objects for `x86-64-pc-windows-msvc` link again (the TC lookup behind
+  `alien_otel_after_fork` uses `TlsGetValue`, not `pthread_getspecific`). The COFF emitter rejects unknown unwind ops,
+  out-of-order unwind code offsets and unknown `.text` relocation kinds. `lib/binary_mods/pe.aln` reads and validates
+  overflowed relocation counts (`IMAGE_SCN_LNK_NRELOC_OVFL`), and accepts section numbers above 32767, size-0 string
+  tables, and string tables without symbols.
 - **Unified benchmark chart visual design:** Standardized 170 light and dark benchmark SVGs and 18 `.aln` chart generators across ML overview, ML training, VLM, Rattle, AWFY, audio, embedded, OTel, media, touch, mobile DB, and OS onto the canonical card frame (`rx="10"`), track styling, Alien Teal accent, distinct canonical rival bar colors, and Teal callout footers while preserving all benchmark numbers.
 - AlienOS retired four assembly files. The embedded audit's result record is now Typed Alien-S static data
   (`examples/alien_os/embedded/freestanding/result.als`), checked by strict MIR and object verification on x86-64 and

@@ -547,6 +547,188 @@
          (strtab (cat (le32 (fx+ 4 (len sbody))) sbody)))
     (bytes-concat (list coff-hdr sec1 raw sym strtab))))
 
+;; Build a one-section COFF .obj: section name nm, relocation pointer ptr, 16-bit count nrel and flags chars; then body (from
+;; offset 60), one symbol in section sn, and strtab.
+(def- build-coff-edge ((nm str) (ptr i64) (nrel i64) (chars i64) (body str) (sn i64) (strtab str)) -> str
+  (bytes-concat
+    (list (le16 34404) (le16 1) (le32 0) (le32 (fx+ 60 (len body))) (le32 1) (le16 0) (le16 0)
+          (pad-cstr nm 8) (rep-byte 0 16) (le32 ptr) (le32 0) (le16 nrel) (le16 0) (le32 chars) body
+          (pad-cstr "f" 8) (le32 0) (le16 sn) (le16 0) (bytes-byte 2) (bytes-byte 0) strtab)))
+
+;; Relocation table of nrec records whose record 0 is (va, symbol index si, type ty) and whose other records are zero.
+(def- reloc-recs ((nrec i64) (va i64) (si i64) (ty i64)) -> str
+  (cat (le32 va) (le32 si) (le16 ty) (rep-byte 0 (fx* (fx- nrec 1) 10))))
+
+;; Edge object with an ordinary name, a 4-byte string table and its relocation table recs at offset 60.
+(def- reloc-edge ((nrel i64) (chars i64) (recs str)) -> str
+  (coff-edge (build-coff-edge ".text" 60 nrel chars recs 1 (le32 4))))
+
+;; Edge object without relocations: symbol section number sn and string table strtab.
+(def- sym-edge ((sn i64) (strtab str)) -> str
+  (coff-edge (build-coff-edge ".text" 0 0 0 "" sn strtab)))
+
+;; Summarize a parsed edge object as "reloc-ptr reloc-count symbol-section", or its error text.
+(def- coff-edge ((s str)) -> str
+  (match (pe/pe-parse-coff-obj s)
+    ((r/Err e) e)
+    ((r/Ok pf)
+     (let ((sc (at (pe/pefile-sections pf) 0)))
+       (cat (str (pe/pesection-reloc-ptr sc)) " " (str (pe/pesection-nrelocs sc)) " "
+            (str (pe/pecoffsym-section-number (at (pe/pefile-coff-syms pf) 0))))))))
+
+;; IMAGE_SCN_LNK_NRELOC_OVFL: accepted counts, then one violation per case of the count, record 0 and table placement rules.
+(def- test-coff-reloc-ovfl ((fails (list str))) -> (list str)
+  (let ((ovfl 16777216) (bad "pe: section relocation overflow record invalid") (none (le32 4)))
+    (->> fails
+      (chk (equal (reloc-edge 2 0 (reloc-recs 2 7 1 4)) "60 2 1") "coff plain reloc count")
+      (chk (equal (reloc-edge 65535 0 (reloc-recs 65535 9 1 4)) "60 65535 1") "coff 65535 relocs without the flag")
+      (chk (equal (reloc-edge 65535 ovfl (reloc-recs 65536 65536 0 0)) "70 65535 1") "coff ovfl 65535 relocs")
+      (chk (equal (reloc-edge 65535 ovfl (reloc-recs 70001 70001 0 0)) "70 70000 1") "coff ovfl 70000 relocs")
+      (chk (equal (reloc-edge 2 ovfl (reloc-recs 65536 65536 0 0)) bad) "coff ovfl flag with count 2")
+      (chk (equal (reloc-edge 65534 ovfl (reloc-recs 65536 65536 0 0)) bad) "coff ovfl flag with count 65534")
+      (chk (equal (reloc-edge 0 ovfl (reloc-recs 65536 65536 0 0)) bad) "coff ovfl flag with count 0")
+      (chk (equal (reloc-edge 65535 ovfl (reloc-recs 65536 0 0 0)) bad) "coff ovfl zero record count")
+      (chk (equal (reloc-edge 65535 ovfl (reloc-recs 65536 65535 0 0)) bad) "coff ovfl record count below 65536")
+      (chk (equal (reloc-edge 65535 ovfl (reloc-recs 65536 4294967295 0 0)) bad) "coff ovfl table past EOF")
+      (chk (equal (reloc-edge 65535 ovfl (reloc-recs 65536 65536 1 0)) bad) "coff ovfl record 0 symbol index")
+      (chk (equal (reloc-edge 65535 ovfl (reloc-recs 65536 65536 0 1)) bad) "coff ovfl record 0 type")
+      ;; Offset 0 would read the file header as record 0: count 0x18664, index 0, and type 0 for this symbol table offset.
+      (chk (equal (coff-edge (build-coff-edge ".text" 0 65535 ovfl (rep-byte 0 1048516) 1 none)) bad) "coff ovfl null pointer")
+      (chk (equal (coff-edge (build-coff-edge (le32 65536) 20 65535 ovfl (rep-byte 0 655400) 1 none)) bad) "coff ovfl table in the headers")
+      (chk (equal (coff-edge (build-coff-edge ".text" 59 65535 ovfl (cat (bytes-byte 0) (bytes-byte 1) (rep-byte 0 655400)) 1 none)) bad) "coff ovfl table one byte into the headers")
+      (chk (equal (reloc-edge 65535 ovfl (reloc-recs 65536 65537 0 0)) bad) "coff ovfl table into the symbol table")
+      (chk (equal (coff-edge (build-coff-edge ".text" 82 65535 ovfl "" 1 (cat (le32 655364) (reloc-recs 65536 65536 0 0)))) bad)
+        "coff ovfl table inside the string table")
+      (chk (equal (coff-edge (build-coff-edge ".text" 82 65535 ovfl "" 1 (cat (le32 4) (reloc-recs 65536 65536 0 0)))) "92 65535 1")
+        "coff ovfl table after the string table")
+      (chk (equal (coff-edge (build-coff-edge ".text" 82 65535 ovfl "" 1 (cat (le32 4) (reloc-recs 65536 65537 0 0)))) bad)
+        "coff ovfl table one record past EOF"))))
+
+;; Summarize a one-section object without symbols (section name nm, relocation pointer ptr, count nrel, flags chars, body from
+;; offset 60, then strtab, where PointerToSymbolTable points) as "name reloc-ptr reloc-count symbol-count", or its error text.
+(def- no-sym-edge ((nm str) (ptr i64) (nrel i64) (chars i64) (body str) (strtab str)) -> str
+  (match (pe/pe-parse-coff-obj
+           (bytes-concat
+             (list (le16 34404) (le16 1) (le32 0) (le32 (fx+ 60 (len body))) (le32 0) (le16 0) (le16 0)
+                   (pad-cstr nm 8) (rep-byte 0 16) (le32 ptr) (le32 0) (le16 nrel) (le16 0) (le32 chars) body strtab)))
+    ((r/Err e) e)
+    ((r/Ok pf)
+     (let ((sc (at (pe/pefile-sections pf) 0)))
+       (cat (pe/pesection-name sc) " " (str (pe/pesection-reloc-ptr sc)) " " (str (pe/pesection-nrelocs sc)) " "
+            (str (len (pe/pefile-coff-syms pf))))))))
+
+;; A string table is found through PointerToSymbolTable even when NumberOfSymbols is 0: it resolves long section names and
+;; may not overlap an overflow relocation table. Only a missing size field makes it absent; anything else fails closed.
+(def- test-coff-no-syms ((fails (list str))) -> (list str)
+  (let ((ovfl 16777216) (bad "pe: section relocation overflow record invalid") (recs (reloc-recs 65536 65536 0 0))
+        (oob "pe: COFF string table out of bounds") (unres "binfmt: string table offset out of bounds")
+        (absent "pe: long section name without a COFF string table"))
+    (->> fails
+      (chk (equal (no-sym-edge "/4" 0 0 0 "" (cat (le32 21) ".debug_long_name" (bytes-byte 0))) ".debug_long_name 0 0 0")
+        "coff zero-symbol long section name")
+      (chk (equal (no-sym-edge ".text" 64 65535 ovfl "" (cat (le32 655364) recs)) bad) "coff ovfl table inside a zero-symbol string table")
+      ;; One more declared byte puts the table past EOF; that must not skip the overlap check.
+      (chk (equal (no-sym-edge ".text" 64 65535 ovfl "" (cat (le32 655365) recs)) oob) "coff ovfl table inside an oversized string table")
+      (chk (equal (no-sym-edge ".text" 60 65535 ovfl (reloc-recs 65536 65537 0 0) (cat (le32 10) (rep-byte 0 6))) bad)
+        "coff ovfl table into a zero-symbol string table")
+      (chk (equal (no-sym-edge ".text" 60 65535 ovfl recs (le32 4)) ".text 70 65535 0") "coff ovfl table before a zero-symbol string table")
+      (chk (equal (no-sym-edge ".text" 64 65535 ovfl "" (cat (le32 4) recs)) ".text 74 65535 0")
+        "coff ovfl table after a zero-symbol string table")
+      (chk (equal (no-sym-edge ".text" 0 0 0 "" (le32 5)) oob) "coff zero-symbol string table past EOF")
+      (chk (equal (no-sym-edge "/4" 0 0 0 "" (le32 0)) unres) "coff name in a zero-symbol size-0 string table")
+      (chk (equal (no-sym-edge "/4" 0 0 0 "" (le32 4)) unres) "coff name in a zero-symbol empty string table")
+      (chk (equal (no-sym-edge ".text" 0 0 0 "" (rep-byte 255 3)) ".text 0 0 0") "coff zero-symbol pointer to 3 bytes")
+      (chk (equal (no-sym-edge ".text" 0 0 0 "" "") ".text 0 0 0") "coff zero-symbol pointer at EOF")
+      ;; Without a table a numeric "/N" name cannot resolve; other names starting with "/" are ordinary names.
+      (chk (equal (no-sym-edge "/4" 0 0 0 "" (rep-byte 255 3)) absent) "coff name with 3 bytes of string table")
+      (chk (equal (no-sym-edge "/4" 0 0 0 "" "") absent) "coff name without a string table")
+      (chk (equal (no-sym-edge "/foo" 0 0 0 "" "") "/foo 0 0 0") "coff non-numeric slash name")
+      (chk (equal (no-sym-edge "/4x" 0 0 0 "" "") "/4x 0 0 0") "coff partly numeric slash name")
+      (chk (equal (no-sym-edge "/" 0 0 0 "" "") "/ 0 0 0") "coff slash name"))))
+
+;; 40-byte section headers without contents, one per name.
+(def- empty-shdrs ((nms (list str))) -> str
+  (if (null nms) "" (cat (pad-cstr (car nms) 8) (rep-byte 0 32) (empty-shdrs (cdr nms)))))
+
+;; Space-separated names of sections i.. of secs.
+(def- sec-names ((secs (vec pe/PeSection)) (i i64)) -> str
+  (if (fx>= i (len secs)) "" (cat (if (fx> i 0) " " "") (pe/pesection-name (at secs i)) (sec-names secs (fx+ i 1)))))
+
+;; Section names (or the error text) of a PE image whose sections are named nms (2 to 4 names), with nsyms symbols and a
+;; PointerToSymbolTable to tail, the end of the file.
+(def- pe-long-names ((nms (list str)) (nsyms i64) (tail str)) -> str
+  (let* ((p64 (sub (build-synth-pe64) 0 1536))
+         (c (fx+ (bytes-u32-at p64 60) 4)) (o (string-find p64 ".text" 0)) (xs (empty-shdrs (cdr (cdr nms)))))
+    (match (pe/pe-parse
+             (bytes-concat
+               (list (sub p64 0 (fx+ c 2)) (le16 (len nms)) (sub p64 (fx+ c 4) (fx+ c 8)) (le32 1536) (le32 nsyms)
+                     (sub p64 (fx+ c 16) o) (pad-cstr (car nms) 8) (sub p64 (fx+ o 8) (fx+ o 40))
+                     (pad-cstr (car (cdr nms)) 8) (sub p64 (fx+ o 48) (fx+ o 80)) xs
+                     (sub p64 (fx+ (fx+ o 80) (len xs)) 1536) tail)))
+      ((r/Err e) e)
+      ((r/Ok pf) (sec-names (pe/pefile-sections pf) 0)))))
+
+;; An image without symbols keeps raw "/N" names that a stale or empty string table cannot resolve, and resolves the rest;
+;; with symbols the same tables fail closed.
+(def- test-pe-long-names ((fails (list str))) -> (list str)
+  (let ((info (cat ".debug_info" (bytes-byte 0))) (abbr (cat ".debug_abbrev" (bytes-byte 0))) (sym1 (pad-cstr "f" 18)) (two (list "/4" "/16")))
+    (->> fails
+      (chk (equal (pe-long-names two 0 (cat (le32 30) info abbr)) ".debug_info .debug_abbrev") "pe zero-symbol names resolve")
+      (chk (equal (pe-long-names two 0 (cat (le32 16) info abbr)) ".debug_info /16") "pe zero-symbol name outside the table")
+      (chk (equal (pe-long-names two 0 (rep-byte 0 64)) "/4 /16") "pe zero-symbol stale pointer to zeros")
+      (chk (equal (pe-long-names two 0 (cat (le32 4) info abbr)) "/4 /16") "pe zero-symbol empty table")
+      (chk (equal (pe-long-names two 0 (cat (le32 31) info abbr)) "/4 /16") "pe zero-symbol table past EOF")
+      (chk (equal (pe-long-names two 0 (cat (le32 8) "abcd")) "/4 /16") "pe zero-symbol unterminated name")
+      (chk (equal (pe-long-names two 0 "") "/4 /16") "pe zero-symbol pointer at EOF")
+      (chk (equal (pe-long-names two 1 (cat sym1 (le32 30) info abbr)) ".debug_info .debug_abbrev") "pe names resolve with symbols")
+      (chk (equal (pe-long-names two 1 (cat sym1 (le32 16) info abbr)) "binfmt: string table offset out of bounds")
+        "pe name outside the table with symbols")
+      (chk (equal (pe-long-names two 1 (cat sym1 (le32 31) info abbr)) "pe: COFF string table out of bounds")
+        "pe table past EOF with symbols"))))
+
+;; The first failed lookup drops the string table of an image without symbols, so later names stay raw even when they would
+;; resolve: a file cannot make every section scan the same bytes again. Names resolved before it are kept.
+(def- test-pe-stale-once ((fails (list str))) -> (list str)
+  (let ((tbl (cat (le32 16) ".debug_info" (bytes-byte 0))) (sym1 (pad-cstr "f" 18)))
+    (->> fails
+      (chk (equal (pe-long-names (list "/4" "/4" "/4") 0 tbl) ".debug_info .debug_info .debug_info") "pe repeated valid names")
+      (chk (equal (pe-long-names (list "/99" "/4") 0 tbl) "/99 /4") "pe valid name after a failed one")
+      (chk (equal (pe-long-names (list "/99" "/99" "/4") 0 tbl) "/99 /99 /4") "pe repeated failed offset")
+      (chk (equal (pe-long-names (list "/98" "/99" "/4") 0 tbl) "/98 /99 /4") "pe distinct failed offsets")
+      (chk (equal (pe-long-names (list "/4" "/99" "/4" ".x") 0 tbl) ".debug_info /99 /4 .x") "pe names around a failed one")
+      (chk (equal (pe-long-names (list "/4" "/4" "/6") 0 (cat (le32 12) "abcdefgh")) "/4 /4 /6") "pe unterminated names")
+      (chk (equal (pe-long-names (list "/4" "/99") 1 (cat sym1 tbl)) "binfmt: string table offset out of bounds")
+        "pe failed name with symbols")
+      (chk (equal (pe-long-names (list "/4" ".x") 1 sym1) "/4 .x") "pe absent table with symbols"))))
+
+;; Images ignore IMAGE_SCN_LNK_NRELOC_OVFL: a PE file with the flag in .text parses and keeps its raw pointer and count nrel.
+(def- pe-ovfl-image-ok? ((nrel i64)) -> bool
+  (let* ((p64 (build-synth-pe64))
+         (o (string-find p64 ".text" 0))
+         (img (cat (sub p64 0 (fx+ o 32)) (le16 nrel) (le16 0) (le32 1627389952) (sub p64 (fx+ o 40) (len p64)))))
+    (match (pe/pe-parse img)
+      ((r/Err _) nil)
+      ((r/Ok pf)
+       (let ((sc (at (pe/pefile-sections pf) 0)))
+         (and (not (pe/pefile-is-coff-obj pf)) (fx= (pe/pesection-characteristics sc) 1627389952)
+              (fx= (pe/pesection-reloc-ptr sc) 0) (fx= (pe/pesection-nrelocs sc) nrel)))))))
+
+;; Overflow flag in PE images, with an ordinary and a saturated relocation count.
+(def- test-pe-ovfl-image ((fails (list str))) -> (list str)
+  (->> fails
+    (chk (pe-ovfl-image-ok? 0) "pe image with the reloc overflow flag")
+    (chk (pe-ovfl-image-ok? 65535) "pe image with the reloc overflow flag and count 65535")))
+
+;; COFF section numbers above 32767, special negative section numbers, and empty string tables.
+(def- test-coff-edges ((fails (list str))) -> (list str)
+  (->> fails
+    (chk (equal (sym-edge 32768 (le32 4)) "0 0 32768") "coff section number 32768")
+    (chk (equal (sym-edge 65279 (le32 4)) "0 0 65279") "coff section number 0xFEFF")
+    (chk (equal (sym-edge 65534 (le32 4)) "0 0 -2") "coff IMAGE_SYM_DEBUG")
+    (chk (equal (sym-edge 65535 (le32 4)) "0 0 -1") "coff IMAGE_SYM_ABSOLUTE")
+    (chk (equal (sym-edge 1 (le32 0)) "0 0 1") "coff size-0 string table")
+    (chk (equal (sym-edge 1 (le32 5)) "pe: COFF string table out of bounds") "coff string table past EOF")))
+
 ;; Test PE32+ and COFF .obj parsing, RVA<->offset translation, imports, exports, forwarders, COFF symbols, and lookup.
 (def- test-pe ((fails (list str))) -> (list str)
   (let* ((p64 (build-synth-pe64))
@@ -1042,7 +1224,7 @@
          (f2 (test-elf f1))
          (f3 (test-dwarf f2))
          (f4 (test-macho f3))
-         (f5 (test-pe f4))
+         (f5 (->> (test-pe f4) (test-coff-edges) (test-coff-reloc-ovfl) (test-coff-no-syms) (test-pe-ovfl-image) (test-pe-long-names) (test-pe-stale-once)))
          (f6 (test-facade f5))
          (f7 (test-regressions f6))
          (f8 (test-dwarf-o1-stack f7))

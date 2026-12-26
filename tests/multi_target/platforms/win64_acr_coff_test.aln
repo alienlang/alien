@@ -564,7 +564,7 @@
       (emit (list (list "f" 0 16 5 (wac-repeat '(save-xmm128 5 6 32) 128 nil)))))))
 
 ;; Bad REL32 trailing counts, relocation targets, offsets and addends, and duplicate labels or symbols must fail closed.
-;; The emitter derives the COFF type from the trailing count; unknown .text relocation kinds are not covered here.
+;; The emitter derives the COFF type from the trailing count alone; `win64_coff_test.aln` covers unknown relocation kinds.
 (def- wac-coff-reloc-neg () !try
   (let* ((code '(85 72 131 236 32 232 0 0 0 0 72 131 196 32 93 195))
          (data '(0 0 0 0 0 0 0 0))
@@ -574,7 +574,7 @@
          (emit (lambda (tr dr ls gs es)
                  (xa-try (lambda () (xa-obj-coff-emit (wac-mk-bundle code data tr dr ls gs es nil))))))
          ;; Trailing counts 0 and 5 are the limits of REL32 (4) through REL32_5 (9).
-         (ok (emit '((0 x64-rel32 text "f" 3 4) (6 x64-rel32 ext "ext_fn" 7 15)) '((0 text "f" 5)) locs globs exts)))
+         (ok (emit '((0 x64-pc32 text "f" 3 4) (6 x64-plt32 ext "ext_fn" 7 15)) '((0 text "f" 5)) locs globs exts)))
     (wac-check (eq (at ok 0) 'ok) "valid relocation bundle rejected")
     ;; Equality on the whole index pins the count as well as each offset, symbol index and type.
     (let* ((s (at ok 1)) (syms (at (wac-read s) 1)) (tx (wac-section s ".text" 0)) (dt (wac-section s ".data" 0))
@@ -586,22 +586,22 @@
         "inline relocation addends"))
     ;; Trailing count above 5 and out-of-bounds offsets.
     (wac-fails "xa-obj-coff-emit: unsupported COFF REL32 trailing byte count: 6"
-      (emit '((6 x64-rel32 ext "ext_fn" 0 16)) nil locs globs exts))
+      (emit '((6 x64-plt32 ext "ext_fn" 0 16)) nil locs globs exts))
     (wac-fails "xa-obj-coff-emit: .text reloc offset out of bounds: 13"
-      (emit '((13 x64-rel32 ext "ext_fn" 0 17)) nil locs globs exts))
+      (emit '((13 x64-plt32 ext "ext_fn" 0 17)) nil locs globs exts))
     (wac-fails "xa-obj-coff-emit: .text reloc offset out of bounds: -1"
-      (emit '((-1 x64-rel32 ext "ext_fn" 0 3)) nil locs globs exts))
+      (emit '((-1 x64-plt32 ext "ext_fn" 0 3)) nil locs globs exts))
     ;; Bad .text relocation targets (undefined ext, undefined local, local section mismatch, addend overflow).
     (wac-fails "xa-obj-coff-emit: undefined external symbol: no_such_ext"
-      (emit '((6 x64-rel32 ext "no_such_ext" 0 10)) nil locs globs exts))
+      (emit '((6 x64-plt32 ext "no_such_ext" 0 10)) nil locs globs exts))
     (wac-fails "xa-obj-coff-emit: undefined local symbol: no_such_loc"
-      (emit '((6 x64-rel32 text "no_such_loc" 0 10)) nil locs globs exts))
+      (emit '((6 x64-plt32 text "no_such_loc" 0 10)) nil locs globs exts))
     (wac-fails "xa-obj-coff-emit: section mismatch for local symbol: f"
-      (emit '((6 x64-rel32 data "f" 0 10)) nil locs globs exts))
+      (emit '((6 x64-plt32 data "f" 0 10)) nil locs globs exts))
     (wac-fails "xa-obj-coff-emit: 32-bit relocation addend out of range for ext_fn: 2147483648"
-      (emit '((6 x64-rel32 ext "ext_fn" 2147483648 10)) nil locs globs exts))
+      (emit '((6 x64-plt32 ext "ext_fn" 2147483648 10)) nil locs globs exts))
     (wac-fails "xa-obj-coff-emit: 32-bit relocation addend out of range for ext_fn: -2147483649"
-      (emit '((6 x64-rel32 ext "ext_fn" -2147483649 10)) nil locs globs exts))
+      (emit '((6 x64-plt32 ext "ext_fn" -2147483649 10)) nil locs globs exts))
     ;; Bad .data relocation offsets and targets.
     (wac-fails "xa-obj-coff-emit: .data reloc offset out of bounds: 4"
       (emit nil '((4 text "f" 0)) locs globs exts))

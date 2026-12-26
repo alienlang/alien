@@ -190,7 +190,7 @@
                      (s1 (fxand disp 65535))
                      (s2 (fxand (fxshr disp 16) 65535)))
                  (cons s2 (cons s1 (cons s0 slots-rev)))))))))
-      (t slots-rev))))
+      (t (error (cat "xa-obj-coff-emit: unknown Win64 unwind op: " (str kind)))))))
 ;; Encode descending-offset prologue ops into forward list of 16-bit UNWIND_CODE slots.
 (def- xa-obj-coff-encode-uops-loop (ops-desc use-fp-p slots-rev)
   (if (null ops-desc)
@@ -200,11 +200,11 @@
 ;; Encode a list of 16-bit UNWIND_CODE slots onto reversed string chunks.
 (def- xa-obj-coff-u16-list-chs (xs acc)
   (if (null xs) acc (xa-obj-coff-u16-list-chs (cdr xs) (cons (xa-obj-coff-u16-str (car xs)) acc))))
-;; True when every prologue op of `ops` sits at an offset inside the prolog `[0, pro-sz]` (an UNWIND_CODE offset byte).
-(def- xa-obj-coff-uop-offs-ok-p (ops pro-sz)
+;; True when the offsets of prologue `ops` never decrease from `lo` or pass `pro-sz` (the unwinder scans codes in order).
+(def- xa-obj-coff-uop-offs-ok-p (ops lo pro-sz)
   (cond
     ((null ops) t)
-    ((let ((o (nth 1 (car ops)))) (and (numberp o) (fx>= o 0) (fx<= o pro-sz))) (xa-obj-coff-uop-offs-ok-p (cdr ops) pro-sz))
+    ((let ((o (nth 1 (car ops)))) (and (numberp o) (fx>= o lo) (fx<= o pro-sz))) (xa-obj-coff-uop-offs-ok-p (cdr ops) (nth 1 (car ops)) pro-sz))
     (t nil)))
 ;; Validate Win64 unwind entries and build flat `.xdata` string, `.pdata` string, and `.pdata` relocations in ONE pass.
 ;; Section symbol indices: .text = 0, .xdata = 8.
@@ -221,7 +221,7 @@
                     ((not (and (numberp fn-start) (numberp fn-end) (fx>= fn-start prev-end) (fx< fn-start fn-end) (fx<= fn-end text-sz)))
                      (error (cat "xa-obj-coff-emit: Win64 unwind range out of order or out of .text bounds: " nm)))
                     ((not (and (numberp pro-sz) (fx>= pro-sz 0) (fx<= pro-sz 255) (fx<= pro-sz (fx- fn-end fn-start))
-                               (xa-obj-coff-uop-offs-ok-p ops-asc pro-sz)))
+                               (xa-obj-coff-uop-offs-ok-p ops-asc 0 pro-sz)))
                      (error (cat "xa-obj-coff-emit: Win64 unwind prolog exceeds UNWIND_INFO limits: " nm)))
                     (t t)))
            (fp-pr (xa-obj-coff-pick-fpreg ops-asc))
@@ -352,6 +352,8 @@
       (cond
         ((or (< off 0) (> (+ off 4) text-sz))
          (error (cat "xa-obj-coff-emit: .text reloc offset out of bounds: " (str off))))
+        ((not (member (str (xa-obj-tr-kind r)) '("x64-plt32" "x64-pc32")))
+         (error (cat "xa-obj-coff-emit: unsupported .text reloc kind: " (str (xa-obj-tr-kind r)))))
         ((or (< trailing 0) (> trailing 5))
          (error (cat "xa-obj-coff-emit: unsupported COFF REL32 trailing byte count: " (str trailing))))
         (t

@@ -886,7 +886,16 @@
         ($x8
           (key (load i64 (i64->ptr (sym-addr "rt_lib_tc_key")) 0) tc (call-ext-raw "TlsGetValue" 0 key))
           (if (!= tc 0) (ret tc))))
-      (tailcall "rt_lib_attach_tc_slow"))))
+      (tailcall "rt_lib_attach_tc_slow"))
+    ;; The portable body reads the TC through pthread_getspecific, which no Windows import library defines.
+    (routine "rt_lib_eb_peek_tc" () -> (i64) (attrs noguard no-tc)
+      (if (!= (load-acq i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0) 1) (ret -1))
+      ($x8 (key (load i64 (i64->ptr (sym-addr "rt_lib_tc_key")) 0) tc (call-ext-raw "TlsGetValue" 0 key))
+        (if (== tc 0) (ret 0))
+        (if (or (== (load i64 (i64->ptr (+ tc 272)) 0) 2) (== (load i64 (i64->ptr (+ tc 320)) 0) 2)
+                (!= (load i64 (i64->ptr (+ tc 122888)) 0) 0) (!= (load i64 (i64->ptr (+ tc 70072)) 0) 0))
+          (ret -1))
+        (ret tc)))))
 
 ;; Detach threads, tear down library TLS, and report the last error.
 (def- xa-air-rt-pal-win-shutdown-and-error ()

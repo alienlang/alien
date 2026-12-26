@@ -254,22 +254,57 @@
 
   ;; COFF string table, section headers, and O(log S) RVA <-> offset translation
 
-  ;; Locate the COFF string table span (off . end), or (-1 . 0) when no COFF symbol table is present.
-  (def- coff-strtab-span ((s str) (coff PeCoffHeader)) -> (r/Result (pair i64 i64) str)
+  ;; Locate the COFF string table span (off . end), or (-1 . 0) when absent (no pointer, or no room for the size field). The
+  ;; table follows the symbols, also when there are none: long section names still need it. A table that runs past the end
+  ;; of the file is an error, but absent in an image (lax?) without symbols, where stripping can leave a stale pointer.
+  (def- coff-strtab-span ((s str) (lax? bool) (coff PeCoffHeader)) -> (r/Result (pair i64 i64) str)
     (let ((ptr (pecoffheader-symtab-ptr coff))
           (cnt (pecoffheader-num-syms coff))
           (n (len s)))
       (cond
-        ((or (fx= ptr 0) (fx= cnt 0)) (r/Ok (cons -1 0)))
-        ((not (w/table-fits? ptr cnt 18 n)) (r/Err "pe: COFF symbol table out of bounds"))
+        ((fx= ptr 0) (r/Ok (cons -1 0)))
+        ((and (fx> cnt 0) (not (w/table-fits? ptr cnt 18 n))) (r/Err "pe: COFF symbol table out of bounds"))
         (t
          (let ((st-off (fx+ ptr (fx* cnt 18))))
            (if (not (w/fits? st-off 4 n))
              (r/Ok (cons -1 0))
              (let ((st-sz (bytes-u32-at s st-off)))
-               (if (or (fx< st-sz 4) (not (w/fits? st-off st-sz n)))
-                 (r/Err "pe: COFF string table out of bounds")
-                 (r/Ok (cons st-off (fx+ st-off st-sz)))))))))))
+               ;; Some tools (cvtres) write a size below 4 for an empty table instead of counting the size field.
+               (cond
+                 ((fx< st-sz 4) (r/Ok (cons st-off (fx+ st-off 4))))
+                 ((w/fits? st-off st-sz n) (r/Ok (cons st-off (fx+ st-off st-sz))))
+                 (lax? (r/Ok (cons -1 0)))
+                 (t (r/Err "pe: COFF string table out of bounds"))))))))))
+
+  ;; True when the image with header coff has no symbols, so its string table (which no loader reads) may be stale.
+  (def- lax-strtab? ((coff PeCoffHeader)) -> bool (fx= (pecoffheader-num-syms coff) 0))
+
+  ;; File span [lo, hi) of the COFF symbol table and the string table after it ((0 . 0) when absent); st-end is 0 without
+  ;; a string table.
+  (def- symtab-span ((coff PeCoffHeader) (st-end i64)) -> (pair i64 i64)
+    (let ((ptr (pecoffheader-symtab-ptr coff)) (cnt (pecoffheader-num-syms coff)))
+      (cond
+        ((fx= ptr 0) (cons 0 0))
+        ((fx> st-end 0) (cons ptr st-end))
+        ((fx= cnt 0) (cons 0 0))
+        (t (cons ptr (fx+ ptr (fx* cnt 18)))))))
+
+  ;; Relocation table (ptr . count) of a section header, or (-1 . 0) when malformed. IMAGE_SCN_LNK_NRELOC_OVFL applies to
+  ;; object files only (obj?) and requires a 16-bit count of 65535; record 0 then holds only the real record count (itself
+  ;; included) in its VirtualAddress, and the table must lie past the headers (which end at hdr-end) and outside the symbol
+  ;; and string tables (syms).
+  (def- sec-reloc-span ((s str) (obj? bool) (ptr i64) (nrel i64) (chars i64) (hdr-end i64)
+                          (syms (pair i64 i64))) -> (pair i64 i64)
+    (cond
+      ((or (not obj?) (fx= (fxand chars 16777216) 0)) (cons ptr nrel))
+      ((or (not (fx= nrel 65535)) (fx< ptr hdr-end) (not (w/fits? ptr 10 (len s)))) (cons -1 0))
+      (t
+       (let ((cnt (bytes-u32-at s ptr)))
+         (if (and (fx>= cnt 65536) (fx= (bytes-u32-at s (fx+ ptr 4)) 0) (fx= (bytes-u16-at s (fx+ ptr 8)) 0)
+                  (w/table-fits? ptr cnt 10 (len s))
+                  (or (fx>= ptr (cdr syms)) (fx<= (fx+ ptr (fx* cnt 10)) (car syms))))
+           (cons (fx+ ptr 10) (fx- cnt 1))
+           (cons -1 0))))))
 
   ;; Parse decimal ASCII digits in s[i..end) to a non-negative fixnum, or -1 if invalid/empty.
   (def- parse-dec ((s str) (i i64) (end i64) (acc i64)) -> i64
@@ -280,18 +315,18 @@
           -1
           (parse-dec s (fx+ i 1) end (fx+ (fx* acc 10) (fx- c 48)))))))
 
-  ;; Resolve a PE/COFF 8-byte section name, dereferencing "/<dec-offset>" into the interned COFF string pool.
-  (def- resolve-sec-name ((s str) (raw str) (st-off i64) (st-end i64) (max-str i64) (pool w/StrPool))
+  ;; Resolve a PE/COFF 8-byte section name, dereferencing "/<dec-offset>" into the interned COFF string pool. Without a
+  ;; string table such a name is an error in an object file (obj?) and stays raw in an image.
+  (def- resolve-sec-name ((s str) (obj? bool) (raw str) (st-off i64) (st-end i64) (max-str i64) (pool w/StrPool))
     -> (r/Result (pair str w/StrPool) str)
-    (if (and (fx>= st-off 0) (fx> (len raw) 1) (fx= (byte raw 0) 47))
-      (let ((off (parse-dec raw 1 (len raw) 0)))
-        (if (fx< off 4)
-          (r/Ok (cons raw pool))
-          (w/strpool-read-cstr pool s st-off st-end off max-str)))
-      (r/Ok (cons raw pool))))
+    (let ((off (if (and (fx> (len raw) 1) (fx= (byte raw 0) 47)) (parse-dec raw 1 (len raw) 0) -1)))
+      (cond
+        ((and obj? (fx>= off 0) (fx< st-off 0)) (r/Err "pe: long section name without a COFF string table"))
+        ((or (fx< off 4) (fx< st-off 0)) (r/Ok (cons raw pool)))
+        (t (w/strpool-read-cstr pool s st-off st-end off max-str)))))
 
   ;; Parse 40-byte PE/COFF section headers i..cnt while threading StrPool for COFF long section names.
-  (def- parse-secs-loop ((s str) (base i64) (st-off i64) (st-end i64) (max-str i64)
+  (def- parse-secs-loop ((s str) (obj? bool) (lax? bool) (base i64) (st-off i64) (st-end i64) (syms (pair i64 i64)) (max-str i64)
                          (i i64) (cnt i64) (pool w/StrPool) (acc (list PeSection)))
     -> (r/Result (pair (vec PeSection) w/StrPool) str)
     (if (fx>= i cnt)
@@ -302,16 +337,20 @@
              (va (bytes-u32-at s (fx+ o 12)))
              (rsz (bytes-u32-at s (fx+ o 16)))
              (rptr (bytes-u32-at s (fx+ o 20)))
-             (relptr (bytes-u32-at s (fx+ o 24)))
-             (nrel (bytes-u16-at s (fx+ o 32)))
-             (chars (bytes-u32-at s (fx+ o 36))))
-        (if (and (fx> rsz 0) (fx> rptr 0) (not (w/fits? rptr rsz (len s))))
-          (r/Err "pe: section raw data span out of bounds")
-          (match (resolve-sec-name s raw-nm st-off st-end max-str pool)
-            ((r/Err e) (r/Err e))
+             (chars (bytes-u32-at s (fx+ o 36)))
+             (rels (sec-reloc-span s obj? (bytes-u32-at s (fx+ o 24)) (bytes-u16-at s (fx+ o 32)) chars
+                     (fx+ base (fx* cnt 40)) syms)))
+        (cond
+          ((and (fx> rsz 0) (fx> rptr 0) (not (w/fits? rptr rsz (len s))))
+           (r/Err "pe: section raw data span out of bounds"))
+          ((fx< (car rels) 0) (r/Err "pe: section relocation overflow record invalid"))
+          (t (match (resolve-sec-name s obj? raw-nm st-off st-end max-str pool)
+            ;; Drop a lax table at its first failed lookup and redo this section: at most one failing scan per file.
+            ((r/Err e)
+             (if lax? (parse-secs-loop s obj? nil base -1 0 syms max-str i cnt pool acc) (r/Err e)))
             ((r/Ok pr)
-             (parse-secs-loop s base st-off st-end max-str (fx+ i 1) cnt (cdr pr)
-               (cons (make-pesection (car pr) vsz va rsz rptr relptr nrel chars) acc))))))))
+             (parse-secs-loop s obj? lax? base st-off st-end syms max-str (fx+ i 1) cnt (cdr pr)
+               (cons (make-pesection (car pr) vsz va rsz rptr (car rels) (cdr rels) chars) acc)))))))))
 
   ;; Filter file-backed sections (raw-size > 0 and raw-ptr > 0) into a list.
   (def- collect-backed-secs ((secs (vec PeSection)) (i i64) (acc (list PeSection))) -> (list PeSection)
@@ -674,7 +713,7 @@
              (z (bytes-u32-at s o))
              (val (bytes-u32-at s (fx+ o 8)))
              (sec-raw (bytes-u16-at s (fx+ o 12)))
-             (sec-num (if (fx>= sec-raw 32768) (fx- sec-raw 65536) sec-raw))
+             (sec-num (if (fx> sec-raw 65279) (fx- sec-raw 65536) sec-raw))
              (styp (bytes-u16-at s (fx+ o 14)))
              (scls (byte s (fx+ o 16)))
              (naux (byte s (fx+ o 17)))
@@ -723,11 +762,11 @@
             ((fx> nsec (w/binfmtlimits-max-shdrs lim)) (r/Err "pe: COFF section count exceeds limit"))
             ((not (w/table-fits? 20 nsec 40 n)) (r/Err "pe: COFF section header table out of bounds"))
             (t
-             (match (coff-strtab-span s coff)
+             (match (coff-strtab-span s nil coff)
                ((r/Err e) (r/Err e))
                ((r/Ok stsp)
                 (let ((p0 (w/strpool-new (w/binfmtlimits-max-str-bytes lim))))
-                  (match (parse-secs-loop s 20 (car stsp) (cdr stsp) (w/binfmtlimits-max-str-len lim) 0 nsec p0 nil)
+                  (match (parse-secs-loop s t nil 20 (car stsp) (cdr stsp) (symtab-span coff (cdr stsp)) (w/binfmtlimits-max-str-len lim) 0 nsec p0 nil)
                     ((r/Err e) (r/Err e))
                     ((r/Ok spr)
                      (match (parse-coff-syms s coff (car stsp) (cdr stsp) lim (cdr spr))
@@ -755,11 +794,11 @@
          (match (parse-opt-hdr s opt-off optsz lim)
            ((r/Err e) (r/Err e))
            ((r/Ok opt)
-            (match (coff-strtab-span s coff)
+            (match (coff-strtab-span s (lax-strtab? coff) coff)
               ((r/Err e) (r/Err e))
               ((r/Ok stsp)
                (let ((p0 (w/strpool-new (w/binfmtlimits-max-str-bytes lim))))
-                 (match (parse-secs-loop s sec-off (car stsp) (cdr stsp) (w/binfmtlimits-max-str-len lim) 0 nsec p0 nil)
+                 (match (parse-secs-loop s nil (lax-strtab? coff) sec-off (car stsp) (cdr stsp) (symtab-span coff (cdr stsp)) (w/binfmtlimits-max-str-len lim) 0 nsec p0 nil)
                    ((r/Err e) (r/Err e))
                    ((r/Ok spr)
                     (let* ((secs (car spr))
