@@ -560,7 +560,11 @@
                            (if (or (fx= ne i2) (fx> (fx- ne i2) 256) (fx>= ne n) (not (fx= (byte s ne) 61))) nil
                              (let* ((v0 (fx+ ne 1)) (ve (if (and (fx< v0 n) (not (fx= (byte s v0) 34))) (token-end s v0 n) v0)))
                                (if (and (fx> ve v0) (fx= ve n))
-                                 (make-mediatype (sub-lower s 0 te tup) (sub-lower s s0 se sup) (list (cons (sub-lower s i2 ne nup) (sub s v0 ve))))
+                                 (let ((pv (if (and (fx= (fx- ve v0) 5) (fx= (byte s (fx+ v0 4)) 56))
+                                             (let ((w (bytes-u32-at s v0)))
+                                               (cond ((fx= w 759583829) "UTF-8") ((fx= w 761689205) "utf-8") (t (sub s v0 ve))))
+                                             (sub s v0 ve))))
+                                   (make-mediatype (sub-lower s 0 te tup) (sub-lower s s0 se sup) (list (cons (sub-lower s i2 ne nup) pv))))
                                  nil)))))))))))))))
   ;; Parses an RFC 9110 media type: tokens, quoted-string unescaping, lowercase names, unique params, <= 16 KiB formatted.
   (def (media-type-parse a) ((input a)) -> (res/Result MediaType str)
@@ -1241,21 +1245,19 @@
             ((fx= (byte s j) 10) (values (if close 2 1) (fx+ j 1)))
             ((and (fx= (byte s j) 13) (fx< (fx+ j 1) n) (fx= (byte s (fx+ j 1)) 10)) (values (if close 2 1) (fx+ j 2)))
             (t (values 0 j)))))
-  ;; True when a complete delimiter or close-delimiter line follows k.
-  (def- delim-ok? ((s str) (k i64) (n i64)) -> bool
-    (bind ((kind i64) (_next i64)) (delim-line s k n) (or (fx= kind 1) (fx= kind 2))))
   ;; Finds the next "\n--boundary" at or after i whose following byte can start a delimiter line, or -1.
   (def- find-delim ((s str) (nlb str) (i i64) (n i64)) -> i64
     (let ((p (if (fx>= i n) -1 (string-find s nlb i))))
-      (cond ((fx< p 0) -1)
-            ((delim-next? s (fx+ p (len nlb)) n) p)
-            (t (find-delim s nlb (fx+ p 1) n)))))
-  ;; Skips the preamble, returning the position just past the boundary of the first valid delimiter line, or -1.
-  (def- open-search ((s str) (nlb str) (i i64) (n i64)) -> i64
+      (if (fx< p 0) -1
+        (let ((nx (fx+ p (len nlb))))
+          (if (delim-next? s nx n) p (find-delim s nlb nx n))))))
+  ;; Skips the preamble, returning (values kind next) of the first valid delimiter line (single delim-line call!), or (values 0 0).
+  (def- open-search ((s str) (nlb str) (i i64) (n i64)) -> (values i64 i64)
     (let ((p (find-delim s nlb i n)))
-      (cond ((fx< p 0) -1)
-            ((delim-ok? s (fx+ p (len nlb)) n) (fx+ p (len nlb)))
-            (t (open-search s nlb (fx+ p 1) n)))))
+      (if (fx< p 0) (values 0 0)
+        (let ((nx (fx+ p (len nlb))))
+          (bind ((kind i64) (next i64)) (delim-line s nx n)
+            (if (or (fx= kind 1) (fx= kind 2)) (values kind next) (open-search s nlb nx n)))))))
   ;; Scalar tail / special-byte handler for line-end (CRLF, LF, HTAB, bare CR, control/DEL).
   (def- line-end-tail ((s str) (i i64) (lim i64)) -> i64
     (if (fx>= i lim) -1
@@ -1480,14 +1482,23 @@
                                 (bind ((v2lo i64) (v2hi i64) (v2nx i64)) (fast-disp-val cd (skip-ws cd (fx+ eq2 1) end) end)
                                   (if (or (fx< v2lo 0) (fx< (skip-ws cd v2nx end) end)) (values 0 nil nil)
                                     (values 1 (sub cd v1lo v1hi) (sub cd v2lo v2hi)))))))))))))))))))
-  ;; Parses full Content-Disposition fallback into Part (shared by >8000B and RFC 2231 '*' paths).
-  (def- part-from-cd ((hs (list (pair str str))) (cd str) (ctv (? str)) (body str)) -> (res/Result Part str)
-    (match (content-disposition-parse cd)
-      ((res/Err e) (res/Err e))
-      ((res/Ok d)
-       (let* ((ps (disposition-params d)) (nm (assoc-str ps "name")) (fx (assoc-str ps "filename*")))
-         (res/Ok (make-part hs nm (if (not (null fx)) fx (assoc-str ps "filename")) ctv body))))))
-  ;; Builds a parsed part, decoding the form-data name and filename via zero-alloc fast path or general head-at.
+  ;; Cold fallback for non-standard/RFC-2231/>8000B Content-Disposition headers (kept out-of-line so parts-at stays compact!).
+  (def- parsed-part-slow ((hs (list (pair str str))) (cd str) (ctv (? str)) (body str) (end i64)) -> (res/Result Part str)
+    (cond
+      ((fx< end -1) (parsed-part-slow hs cd ctv body end))
+      ((fx>= end 0)
+       (bind ((ok bool) (err str) (_pos i64) (_kind str) (_subt str) (ps (list (pair str str))) (_seen (? (map str str))) (_q i64))
+         (head-at cd 0 end -1 2)
+         (cond ((not ok) (fail err))
+               ((starless? ps) (res/Ok (make-part hs (assoc-str ps "name") (assoc-str ps "filename") ctv body)))
+               (t (parsed-part-slow hs cd ctv body -1)))))
+      (t
+       (match (content-disposition-parse cd)
+         ((res/Err e) (res/Err e))
+         ((res/Ok d)
+          (let* ((ps (disposition-params d)) (nm (assoc-str ps "name")) (fx (assoc-str ps "filename*")))
+            (res/Ok (make-part hs nm (if (not (null fx)) fx (assoc-str ps "filename")) ctv body))))))))
+  ;; Builds a parsed part, decoding the form-data name and filename via zero-alloc fast path or cold parsed-part-slow.
   (def- parsed-part ((hs (list (pair str str))) (body str)) -> (res/Result Part str)
     (let ((cd (assoc-str hs "content-disposition")) (ctv (assoc-str hs "content-type")))
       (cond
@@ -1497,12 +1508,8 @@
          (let ((end (trim-ws cd 0 (len cd))))
            (bind ((hit i64) (fnm (? str)) (ffn (? str))) (fast-disp-params cd end)
              (if (fx= hit 1) (res/Ok (make-part hs fnm ffn ctv body))
-               (bind ((ok bool) (err str) (_pos i64) (_kind str) (_subt str) (ps (list (pair str str))) (_seen (? (map str str))) (_q i64))
-                 (head-at cd 0 end -1 2)
-                 (cond ((not ok) (fail err))
-                       ((starless? ps) (res/Ok (make-part hs (assoc-str ps "name") (assoc-str ps "filename") ctv body)))
-                       (t (part-from-cd hs cd ctv body))))))))
-        (t (part-from-cd hs cd ctv body)))))
+               (parsed-part-slow hs cd ctv body end)))))
+        (t (parsed-part-slow hs cd ctv body -1)))))
   ;; Parses parts from i until the close delimiter; a body ends before the CRLF or LF of the next delimiter.
   (def- parts-at ((s str) (i i64) (n i64) (b str) (nlb str) (o MimeOpts) (acc (list Part)) (count i64)) -> (res/Result (list Part) str)
     (if (fx>= count (mimeopts-part-cap o))
@@ -1536,12 +1543,15 @@
        (match (multipart-boundary content-type)
          ((res/Err e) (res/Err e))
          ((res/Ok b)
-          (let* ((s (str body)) (n (len s)) (nlb (cat "\n--" b)) (dlen (fx+ (len b) 2))
-                 (k (if (and (fx<= dlen n) (fx= (bytes-u16-at s 0) 11565) (string-eq-at s 2 b)
-                             (delim-next? s dlen n) (delim-ok? s dlen n)) dlen (open-search s nlb 0 n))))
-            (if (fx< k 0) (fail "missing opening boundary delimiter")
-              (bind ((kind i64) (next i64)) (delim-line s k n)
-                (if (fx= kind 2) (res/Ok nil) (parts-at s next n b nlb (narrow opts) nil 0))))))))))
+          (let* ((s (str body)) (n (len s)) (nlb (cat "\n--" b)) (dlen (fx+ (len b) 2)))
+            (bind ((kind i64) (next i64))
+              (if (and (fx<= dlen n) (fx= (bytes-u16-at s 0) 11565) (string-eq-at s 2 b) (delim-next? s dlen n))
+                (bind ((k0 i64) (nx0 i64)) (delim-line s dlen n)
+                  (if (or (fx= k0 1) (fx= k0 2)) (values k0 nx0) (open-search s nlb 0 n)))
+                (open-search s nlb 0 n))
+              (cond ((fx= kind 0) (fail "missing opening boundary delimiter"))
+                    ((fx= kind 2) (res/Ok nil))
+                    (t (parts-at s next n b nlb (narrow opts) nil 0))))))))))
 
   ;; Parses a multipart body with the default limits.
   (def (multipart-parse a b) ((content-type a) (body b)) -> (res/Result (list Part) str)

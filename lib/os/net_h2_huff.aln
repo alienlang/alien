@@ -380,13 +380,11 @@
         (114 (if (and (fx= nlen 7) (equal name "referer")) 9231 0))
         (117 (if (and (fx= nlen 10) (equal name "user-agent")) 11023 0))
         (t 0))))
-  ;; True iff s equals "trailers" ASCII case-insensitively (for RFC 9113 Section 8.2.2 TE validation).
+  ;; True iff s equals "trailers" ASCII case-insensitively via 2 pure-fx u32 masked loads (RFC 9113 Section 8.2.2).
   (def- eq-trailers-ci-p ((s str)) -> bool
     (and (fx= (len s) 8)
-         (fx= (fxor (byte s 0) 32) 116) (fx= (fxor (byte s 1) 32) 114)
-         (fx= (fxor (byte s 2) 32) 97)  (fx= (fxor (byte s 3) 32) 105)
-         (fx= (fxor (byte s 4) 32) 108) (fx= (fxor (byte s 5) 32) 101)
-         (fx= (fxor (byte s 6) 32) 114) (fx= (fxor (byte s 7) 32) 115)))
+         (fx= (fxor (bytes-u32-at s 0) 538976288) 1767993972)
+         (fx= (fxor (bytes-u32-at s 4) 538976288) 1936876908)))
   ;; True iff lowercase header name is forbidden in HTTP/2 requests (RFC 9113 Section 8.2.2).
   (def- fast-forbidden-hdr-p ((lname str) (val str)) -> bool
     (case (byte lname 0)
@@ -478,7 +476,7 @@
            (if (fx= atag 255)
              ""
              (let ((ppos (fx+ 4 (fxand atag 127))))
-               (if (equal path "/")
+               (if (and (fx= pl 1) (fx= (byte path 0) 47))
                  (u8-encode-hdrs-inner headers (fxor (fx+ ppos 1) (fxor 4096 (fxshl base-used 18))) (u8-vec-set u3 ppos 132))
                  (let* (((u4 !u8-vec) (u8-vec-set u3 ppos 4))
                         (pp0 (fx+ ppos 1))
@@ -910,25 +908,22 @@
                        nil
                        (let* ((nh (not (fx= (fxand b1 128) 0)))
                               ((sb1 !strbuf) (if (and nh (fx> nl 0)) (huff-decode-into! block p2 p3 nl nbud sb) sb))
-                              (nlen (cond ((fx= nl 0) 0) (nh (strbuf-len sb1)) (t nl)))
-                              (nm-ok (and (fx<= nlen nbud) (or (not nh) (fx= nl 0) (fx> nlen 0)))))
-                         (if (not nm-ok)
+                              (nm (cond ((fx= nl 0) "") (nh (strbuf-to-str sb1)) (t (sub block p2 p3))))
+                              (nlen (len nm)))
+                         (if (or (fx> nlen nbud) (and nh (fx> nl 0) (fx= nlen 0)))
                            nil
-                           (let* ((nm (cond ((fx= nl 0) "") (nh (strbuf-to-str sb1)) (t (sub block p2 p3))))
-                                  (bv (byte block p3)) (v0 (fxand bv 127))
+                           (let* ((bv (byte block p3)) (v0 (fxand bv 127))
                                   (vp1 (fx+ p3 1)) (vp2 (fx+ vp1 v0)) (vbud (fx- nbud nlen)))
                              (if (or (fx>= v0 127) (fx> vp2 n) (fx< vbud 0))
                                nil
                                (let* ((vh (not (fx= (fxand bv 128) 0)))
                                       ((sb2 !strbuf) (if (and vh (fx> v0 0)) (huff-decode-into! block vp1 vp2 v0 vbud sb1) sb1))
-                                      (vlen (cond ((fx= v0 0) 0) (vh (strbuf-len sb2)) (t v0)))
-                                      (vl-ok (and (fx<= vlen vbud) (or (not vh) (fx= v0 0) (fx> vlen 0)))))
-                                 (if (not vl-ok)
+                                      (vl (cond ((fx= v0 0) "") (vh (strbuf-to-str sb2)) (t (sub block vp1 vp2))))
+                                      (vlen (len vl)))
+                                 (if (or (fx> vlen vbud) (and vh (fx> v0 0) (fx= vlen 0)))
                                    nil
-                                   (let ((used2 (fx+ used (fx+ (fx+ nlen vlen) 32)))
-                                         (vl (cond ((fx= v0 0) "") (vh (strbuf-to-str sb2)) (t (sub block vp1 vp2)))))
-                                     (fast-dec-loop block vp2 n (fxor used2 (fxshl (fx+ cnt 1) 16))
-                                                    (cons (cons nm vl) acc) sb2))))))))))))
+                                   (fast-dec-loop block vp2 n (fxor (fx+ used (fx+ (fx+ nlen vlen) 32)) (fxshl (fx+ cnt 1) 16))
+                                                  (cons (cons nm vl) acc) sb2)))))))))))
                (let* ((is15 (fx= ni0 15))
                       (vpos (if is15 (fx+ pos 2) (fx+ pos 1)))
                       (idx (if is15 (if (fx< (fx+ pos 1) n) (fx+ 15 (byte block (fx+ pos 1))) 99) ni0)))
@@ -942,14 +937,12 @@
                        nil
                        (let* ((vh (not (fx= (fxand bv 128) 0)))
                               ((sb1 !strbuf) (if (and vh (fx> v0 0)) (huff-decode-into! block vp1 vp2 v0 vbud sb) sb))
-                              (vlen (cond ((fx= v0 0) 0) (vh (strbuf-len sb1)) (t v0)))
-                              (vl-ok (and (fx<= vlen vbud) (or (not vh) (fx= v0 0) (fx> vlen 0)))))
-                         (if (not vl-ok)
+                              (vl (cond ((fx= v0 0) "") (vh (strbuf-to-str sb1)) (t (sub block vp1 vp2))))
+                              (vlen (len vl)))
+                         (if (or (fx> vlen vbud) (and vh (fx> v0 0) (fx= vlen 0)))
                            nil
-                           (let ((used2 (fx+ used (fx+ (fx+ nlen vlen) 32)))
-                                 (vl (cond ((fx= v0 0) "") (vh (strbuf-to-str sb1)) (t (sub block vp1 vp2)))))
-                             (fast-dec-loop block vp2 n (fxor used2 (fxshl (fx+ cnt 1) 16))
-                                            (cons (cons nm vl) acc) sb1)))))))))))
+                           (fast-dec-loop block vp2 n (fxor (fx+ used (fx+ (fx+ nlen vlen) 32)) (fxshl (fx+ cnt 1) 16))
+                                          (cons (cons nm vl) acc) sb1))))))))))
           (t nil)))))
 
   ;; Single-entry closed-world fast HPACK block decoder for static + literal-without-indexing blocks (returns nil on fallback/error).

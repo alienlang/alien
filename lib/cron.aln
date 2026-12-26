@@ -54,8 +54,6 @@
   (def- sched-with-dom ((r Sched) (v i64)) -> Sched (sched-with-a r (pa-with-dom (sched-a r) v)))
   ;; Days counted from the month end: bit 32-k is the k-th last day.
   (def- sched-rneg ((r Sched)) -> i64 (pb-rneg (sched-b r)))
-  ;; Updates field rneg.
-  (def- sched-with-rneg ((r Sched) (v i64)) -> Sched (sched-with-b r (pb-with-rneg (sched-b r) v)))
   ;; Quartz nW days (bits 1..31).
   (def- sched-near ((r Sched)) -> i64 (pb-near (sched-b r)))
   ;; Plain weekdays (bits 0..6, Sunday 0).
@@ -64,20 +62,12 @@
   (def- sched-with-dow ((r Sched) (v i64)) -> Sched (sched-with-b r (pb-with-dow (sched-b r) v)))
   ;; Month-relative k-th weekdays (bit w*5+k-1).
   (def- sched-dpos ((r Sched)) -> i64 (pb-dpos (sched-b r)))
-  ;; Updates field dpos.
-  (def- sched-with-dpos ((r Sched) (v i64)) -> Sched (sched-with-b r (pb-with-dpos (sched-b r) v)))
   ;; Month-relative k-th last weekdays (bit w*5+k-1).
   (def- sched-dnth ((r Sched)) -> i64 (pb-dnth (sched-b r)))
-  ;; Updates field dnth.
-  (def- sched-with-dnth ((r Sched) (v i64)) -> Sched (sched-with-b r (pb-with-dnth (sched-b r) v)))
   ;; RRULE frequency 0 YEARLY .. 6 SECONDLY, -1 for cron.
   (def- sched-freq ((r Sched)) -> i64 (pb-freq (sched-b r)))
-  ;; Updates field freq.
-  (def- sched-with-freq ((r Sched) (v i64)) -> Sched (sched-with-b r (pb-with-freq (sched-b r) v)))
   ;; RRULE INTERVAL.
   (def- sched-ivl ((r Sched)) -> i64 (pc-ivl (sched-c r)))
-  ;; Updates field ivl.
-  (def- sched-with-ivl ((r Sched) (v i64)) -> Sched (sched-with-c r (pc-with-ivl (sched-c r) v)))
   ;; RRULE DTSTART.
   (def- sched-dts ((r Sched)) -> i64 (pc-dts (sched-c r)))
   ;; Inclusive last occurrence allowed by UNTIL or COUNT.
@@ -90,12 +80,8 @@
   (def- sched-with-anc ((r Sched) (v i64)) -> Sched (sched-with-c r (pc-with-anc (sched-c r) v)))
   ;; Week start day (Sunday 0).
   (def- sched-wkst ((r Sched)) -> i64 (pc-wkst (sched-c r)))
-  ;; Updates field wkst.
-  (def- sched-with-wkst ((r Sched) (v i64)) -> Sched (sched-with-c r (pc-with-wkst (sched-c r) v)))
   ;; RRULE COUNT, 0 when absent.
   (def- sched-cnt ((r Sched)) -> i64 (pc-cnt (sched-c r)))
-  ;; Updates field cnt.
-  (def- sched-with-cnt ((r Sched) (v i64)) -> Sched (sched-with-c r (pc-with-cnt (sched-c r) v)))
   ;; Packed 10-bit slots 0..5.
   (def- sched-s0 ((r Sched)) -> i64 (pd-s0 (sched-d r)))
   ;; Updates field s0.
@@ -110,24 +96,16 @@
   (def- sched-with-s2 ((r Sched) (v i64)) -> Sched (sched-with-d r (pd-with-s2 (sched-d r) v)))
   ;; Packed 10-bit slots 18..23.
   (def- sched-s3 ((r Sched)) -> i64 (pd-s3 (sched-d r)))
-  ;; Updates field s3.
-  (def- sched-with-s3 ((r Sched) (v i64)) -> Sched (sched-with-d r (pd-with-s3 (sched-d r) v)))
   ;; Packed 10-bit slots 24..29.
   (def- sched-s4 ((r Sched)) -> i64 (pd-s4 (sched-d r)))
-  ;; Updates field s4.
-  (def- sched-with-s4 ((r Sched) (v i64)) -> Sched (sched-with-d r (pd-with-s4 (sched-d r) v)))
   ;; Number of year-relative BYDAY slots.
   (def- sched-nyo ((r Sched)) -> i64 (pd-nyo (sched-d r)))
   ;; Updates field nyo.
   (def- sched-with-nyo ((r Sched) (v i64)) -> Sched (sched-with-d r (pd-with-nyo (sched-d r) v)))
   ;; Number of BYSETPOS slots (stored from slot 18).
   (def- sched-nsp ((r Sched)) -> i64 (pe-nsp (sched-e r)))
-  ;; Updates field nsp.
-  (def- sched-with-nsp ((r Sched) (v i64)) -> Sched (sched-with-e r (pe-with-nsp (sched-e r) v)))
   ;; RRULE UNTIL, -1 when absent.
   (def- sched-unt ((r Sched)) -> i64 (pe-unt (sched-e r)))
-  ;; Updates field unt.
-  (def- sched-with-unt ((r Sched) (v i64)) -> Sched (sched-with-e r (pe-with-unt (sched-e r) v)))
   ;; Builds a schedule from its 26 field values.
   (def- mk-sched ((fl i64) (sec i64) (mn i64) (hr i64) (mon i64) (dom i64) (rneg i64) (near i64) (dow i64) (dpos i64) (dnth i64) (freq i64) (ivl i64) (dts i64) (last i64) (anc i64) (wkst i64) (cnt i64) (s0 i64) (s1 i64) (s2 i64) (s3 i64) (s4 i64) (nyo i64) (nsp i64) (unt i64)) -> Sched
     (make-sched (make-pa fl sec mn hr mon dom) (make-pb rneg near dow dpos dnth freq) (make-pc ivl dts last anc wkst cnt) (make-pd s0 s1 s2 s3 s4 nyo) (make-pe nsp unt)))
@@ -780,37 +758,39 @@
     (cond ((fx= i e) -1)
           ((and (fx= e (fx+ i 1)) (let ((c (byte s i))) (or (fx= c 42) (and (fx> kind 0) (fx= c 63))))) full)
           (t (mask-field s i e lo hi has-names kind 0))))
-  ;; Zero-Acc fast parser for standard 5-field Vixie cron (zero Acc/list/reverse/acc-at; returns nil on Quartz fallback or error).
+  ;; Zero-Acc fast parser for standard 5-field Vixie cron (O(1) " * * ?"/" * * *" suffix + zero days-possible? when dom/mon are '*').
   (def- parse-5-fast ((s str) (n i64) (strict? bool)) -> (? Sched)
     (let* ((e1 (field-end-n s 0 n))
            (mn (parse-5-tok s 0 e1 0 59 (all60) nil 0))
            (i2 (if (fx< mn 0) n (skip-ws-n s e1 n)))
            (e2 (field-end-n s i2 n))
-           (hr (if (fx< mn 0) -1 (parse-5-tok s i2 e2 0 23 16777215 nil 0)))
-           (i3 (if (fx< hr 0) n (skip-ws-n s e2 n)))
-           (e3 (field-end-n s i3 n))
-           (dm (if (fx< hr 0) -1 (parse-5-tok s i3 e3 1 31 4294967294 nil 1)))
-           (i4 (if (fx< dm 0) n (skip-ws-n s e3 n)))
-           (e4 (field-end-n s i4 n))
-           (mo (if (fx< dm 0) -1 (parse-5-tok s i4 e4 1 12 8190 t 0)))
-           (i5 (if (fx< mo 0) n (skip-ws-n s e4 n)))
-           (e5 (field-end-n s i5 n))
-           (dw0 (if (or (fx< mo 0) (not (fx= e5 n))) -1 (parse-5-tok s i5 e5 0 7 127 t 2))))
-      (if (fx< dw0 0)
-        nil
-        (let* ((c3 (byte s i3))
-               (c5 (byte s i5))
-               (dw (fxand (fxor dw0 (fxshr dw0 7)) 127))
-               (fl
-                 (cond
-                   (strict? 64)
-                   ((or (fx= c3 42) (fx= c3 63) (fx= c5 42) (fx= c5 63)) 0)
-                   (t 4)))
-               (pa (make-pa fl 1 mn hr mo dm))
-               (pb (make-pb 0 0 dw 0 0 -1))
-               (r (make-sched pa pb (make-pc 1 0 0 0 0 0) (make-pd 0 0 0 0 0 0) (make-pe 0 0)))
-               (aw (reach-all-word)))
-          (if (days-possible? r pa pb 0 aw aw aw) r (sched-with-fl r (fxor fl 16)))))))
+           (hr (if (fx< mn 0) -1 (parse-5-tok s i2 e2 0 23 16777215 nil 0))))
+      (cond
+        ((fx< hr 0) nil)
+        ((and (fx= (fx+ e2 6) n) (fx= (bytes-u32-at s e2) 706751008) (fx= (byte s (fx+ e2 4)) 32))
+         (let* ((c5 (byte s (fx+ e2 5)))
+                (dw (cond ((or (fx= c5 42) (fx= c5 63)) 127)
+                          ((and (fx>= c5 48) (fx<= c5 55)) (fxshl 1 (if (fx= c5 55) 0 (fx- c5 48))))
+                          (t -1))))
+           (if (fx< dw 0) nil
+             (make-sched (make-pa (if strict? 64 0) 1 mn hr 8190 4294967294) (make-pb 0 0 dw 0 0 -1)
+                         (make-pc 1 0 0 0 0 0) (make-pd 0 0 0 0 0 0) (make-pe 0 0)))))
+        (t
+         (let* ((i3 (skip-ws-n s e2 n)) (e3 (field-end-n s i3 n))
+                (dm (parse-5-tok s i3 e3 1 31 4294967294 nil 1))
+                (i4 (if (fx< dm 0) n (skip-ws-n s e3 n))) (e4 (field-end-n s i4 n))
+                (mo (if (fx< dm 0) -1 (parse-5-tok s i4 e4 1 12 8190 t 0)))
+                (i5 (if (fx< mo 0) n (skip-ws-n s e4 n))) (e5 (field-end-n s i5 n))
+                (dw0 (if (or (fx< mo 0) (not (fx= e5 n))) -1 (parse-5-tok s i5 e5 0 7 127 t 2))))
+           (if (fx< dw0 0) nil
+             (let* ((c3 (byte s i3)) (c5 (byte s i5))
+                    (dw (fxand (fxor dw0 (fxshr dw0 7)) 127))
+                    (fl (cond (strict? 64) ((or (fx= c3 42) (fx= c3 63) (fx= c5 42) (fx= c5 63)) 0) (t 4)))
+                    (pa (make-pa fl 1 mn hr mo dm)) (pb (make-pb 0 0 dw 0 0 -1))
+                    (r (make-sched pa pb (make-pc 1 0 0 0 0 0) (make-pd 0 0 0 0 0 0) (make-pe 0 0))))
+               (if (and (fx= dm 4294967294) (fx= mo 8190)) r
+                 (let ((aw (reach-all-word)))
+                   (if (days-possible? r pa pb 0 aw aw aw) r (sched-with-fl r (fxor fl 16))))))))))))
   ;; Parses fields f..5 (0 second, 1 minute, 2 hour, 3 day-of-month, 4 month, 5 day-of-week) into a reversed Acc list.
   (def- fields ((s str) (i0 i64) (f i64) (out (list Acc))) -> (list Acc)
     (let* ((n (len s)) (i (skip-ws-n s i0 n)) (e (field-end-n s i n)))
@@ -1060,7 +1040,7 @@
   (def- daily-start ((v i32-vec) (sod i64) (lo i64) (hi i64)) -> i64
     (if (fx= lo hi) lo
       (let ((mid (fxshr (fx+ lo hi) 1)))
-        (if (fx< (at v mid) sod) (daily-start v sod (fx+ mid 1) hi) (daily-start v sod lo mid)))))
+        (if (fx< (i32-vec-ref v mid) sod) (daily-start v sod (fx+ mid 1) hi) (daily-start v sod lo mid)))))
   ;; Next weekday delta in 1..7 strictly after wd (0..6) for non-zero 7-bit mask w (division-free via i64-ctz).
   (def- next-wday-step ((w i64) (wd i64)) -> i64
     (fx+ 1 (i64-ctz (fxshr (fxor w (fxshl w 7)) (fx+ wd 1)))))
@@ -1595,8 +1575,9 @@
     (let ((b (fxshl v (fx* 10 (fxmod i 6)))))
       (case (fx/ i 6)
         (0 (sched-with-s0 r (fxor (sched-s0 r) b))) (1 (sched-with-s1 r (fxor (sched-s1 r) b)))
-        (2 (sched-with-s2 r (fxor (sched-s2 r) b))) (3 (sched-with-s3 r (fxor (sched-s3 r) b)))
-        (else (sched-with-s4 r (fxor (sched-s4 r) b))))))
+        (2 (sched-with-s2 r (fxor (sched-s2 r) b)))
+        (3 (sched-with-d r (pd-with-s3 (sched-d r) (fxor (sched-s3 r) b))))
+        (else (sched-with-d r (pd-with-s4 (sched-d r) (fxor (sched-s4 r) b)))))))
   ;; Marks a parse failure with an error code and the offending offset.
   (def- fail ((r Sched) (code i64) (at i64)) -> Sched (sched-with-anc (sched-with-last (sched-with-fl r 128) code) at))
   ;; Adds one list item s[i..e) of list rule part key.
@@ -1605,7 +1586,7 @@
       (case key
         (5 (if (and pos? (fx>= v 1) (fx<= v 12)) (sched-with-mon r (fxor (sched-mon r) (bit v))) (fail r key i)))
         (6 (cond ((and (fx>= v 1) (fx<= v 31)) (sched-with-dom r (fxor (sched-dom r) (bit v))))
-                 ((and (fx<= v -1) (fx>= v -31)) (sched-with-rneg r (fxor (sched-rneg r) (bit (fx+ 32 v)))))
+                 ((and (fx<= v -1) (fx>= v -31)) (sched-with-b r (pb-with-rneg (sched-b r) (fxor (sched-rneg r) (bit (fx+ 32 v))))))
                  (t (fail r key i))))
         (7 (if (fx< (fx- e i) 2)
              (fail r key i)
@@ -1623,7 +1604,7 @@
                 (cond ((or (fx= v 0) (fx> v 366) (fx< v -366)) (fail r key i))
                       ((has-slot? r (fx+ v 512) 0 k 18) r)
                       ((fx>= k 12) (fail r key i))
-                      (t (sched-with-nsp (slot-put r (fx+ 18 k) (fx+ v 512)) (fx+ k 1)))))))))
+                      (t (let ((r2 (slot-put r (fx+ 18 k) (fx+ v 512)))) (sched-with-e r2 (pe-with-nsp (sched-e r2) (fx+ k 1)))))))))))
   ;; True when slot value v is already stored among the k slots from base (0 BYDAY ordinals, 18 BYSETPOS); duplicates
   ;; are dropped so they never count toward the slot caps.
   (def- has-slot? ((r Sched) (v i64) (i i64) (k i64) (base i64)) -> bool
@@ -1677,11 +1658,11 @@
             ((bit? seen key) (fail r 21 i))
             (t (let ((r1 (sched-with-anc r (fxor seen (bit key)))))
                  (case key
-                   (0 (let ((f (freq-code-at s v0 e))) (if (fx< f 0) (fail r1 0 i) (sched-with-freq r1 f))))
-                   (1 (let ((n (unum s v0 e 5))) (if (and (fx>= n 1) (fx<= n 10000)) (sched-with-ivl r1 n) (fail r1 1 i))))
-                   (2 (let ((n (unum s v0 e 6))) (if (and (fx>= n 1) (fx<= n 100000)) (sched-with-cnt r1 n) (fail r1 2 i))))
-                   (3 (let ((u (until-val s v0 e))) (if (fx>= u 0) (sched-with-unt r1 u) (fail r1 3 i))))
-                   (4 (let ((w (wd-name s v0 e))) (if (fx>= w 0) (sched-with-wkst r1 w) (fail r1 4 i))))
+                   (0 (let ((f (freq-code-at s v0 e))) (if (fx< f 0) (fail r1 0 i) (sched-with-b r1 (pb-with-freq (sched-b r1) f)))))
+                   (1 (let ((n (unum s v0 e 5))) (if (and (fx>= n 1) (fx<= n 10000)) (sched-with-c r1 (pc-with-ivl (sched-c r1) n)) (fail r1 1 i))))
+                   (2 (let ((n (unum s v0 e 6))) (if (and (fx>= n 1) (fx<= n 100000)) (sched-with-c r1 (pc-with-cnt (sched-c r1) n)) (fail r1 2 i))))
+                   (3 (let ((u (until-val s v0 e))) (if (fx>= u 0) (sched-with-e r1 (pe-with-unt (sched-e r1) u)) (fail r1 3 i))))
+                   (4 (let ((w (wd-name s v0 e))) (if (fx>= w 0) (sched-with-c r1 (pc-with-wkst (sched-c r1) w)) (fail r1 4 i))))
                    (else (add-list r1 key s v0 e))))))))
   ;; Applies the ';'-separated rule parts starting at i.
   (def- parts ((r Sched) (s str) (i i64)) -> Sched
@@ -1711,8 +1692,8 @@
     (if (fx>= i (sched-nyo r)) (sched-with-nyo (sched-with-s2 (sched-with-s1 (sched-with-s0 r 0) 0) 0) 0)
       (let* ((e (slot r i)) (w (fxshr e 7)) (n (fx- (fxand e 127) 64)) (b (bit (fx+ (fx* w 5) (fx- (if (fx< n 0) (fx- 0 n) n) 1)))))
         (cond ((or (fx> n 5) (fx< n -5)) (fail r 29 0))
-              ((fx> n 0) (month-ords (sched-with-dpos r (fxor (sched-dpos r) b)) (fx+ i 1)))
-              (t (month-ords (sched-with-dnth r (fxor (sched-dnth r) b)) (fx+ i 1)))))))
+              ((fx> n 0) (month-ords (sched-with-b r (pb-with-dpos (sched-b r) (fxor (sched-dpos r) b))) (fx+ i 1)))
+              (t (month-ords (sched-with-b r (pb-with-dnth (sched-b r) (fxor (sched-dnth r) b))) (fx+ i 1)))))))
   ;; Bits 0, g, 2g, ... below 60.
   (def- stride ((g i64) (i i64) (acc i64)) -> i64 (if (fx> i 59) acc (stride g (fx+ i g) (fxor acc (bit i)))))
   ;; True when an aligned period start (congruent to week-time w0 modulo g) of a DAILY or finer rule falls on an
