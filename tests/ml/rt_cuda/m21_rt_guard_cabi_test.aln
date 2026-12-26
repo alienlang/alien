@@ -1,0 +1,82 @@
+;;; tests/ml/rt_cuda/m21_rt_guard_cabi_test.aln
+;;; Pure-Alien C-ABI suite for the SIGBUS guard, session files and fork() safety of ext/ml/alien_ml_rt_lib.c. It replaces the C
+;;; self-test that used to live in that file:
+;;;   1. SIGBUS chaining, races, one-shot / asynchronous signals and fork() children   (m21_rt_guard_sigbus.aln)
+;;;   2. safetensors, PathGuard, file quota, checkpoint writers and the scratch cap      (m21_rt_guard_files.aln)
+;;; Linked by tests/ml/m21_rt_cuda_selftest_ffi_test.aln against the m21 whitebox shim. It never spawns an Alien actor, so every
+;;; fork() child starts from this one thread plus the C threads a check starts itself.
+
+(import str :as s)
+(import m21_rt_cuda_kit)
+(import m21_rt_guard_kit)
+(import m21_rt_guard_sigbus)
+(import m21_rt_guard_files)
+
+(extern-c x-abi "alien_ml_ffi_abi_version" () -> u32)
+
+;; ABI version, large-plan capacities and the unknown-backend error.
+(def- guard-abi! () -> any (!io !ffi)
+  (check! (= (x-abi) (kc "RT_FFI_ABI_VERSION")) "ABI version")
+  (check! (and (= (kc "RT_MAX_KERNELS") 4096) (= (kc "RT_PLAN_MAX_IO") 4096) (= (kc "RT_PLAN_MAX_OPS") 16384))
+          "large-plan runtime capacities")
+  (check! (and (= (ffi-create "tpu" 0) 0) (s/contains (last-err) "invalid backend")) "unknown backend")
+  (clear-last-err!))
+
+;; Labels of the checks that run everywhere, in order.
+(def- serial-checks () -> (list str)
+  (list "abi" "sigbus chaining" "safetensors" "host mask" "fork contexts" "scratch cap" "install failure" "chain reuse"
+        "displaced handler" "quota"))
+
+;; Labels of the checks that queue signals, spin threads against each other or fork while threads run, in order.
+(def- concurrent-checks () -> (list str)
+  (list "install race" "one-shot handler" "async signals" "fork under the guard lock" "fork inside a call" "fork with checkpoint state"
+        "fork during checkpoint writes" "fork during SIGBUS traffic"))
+
+;; Runs the check labeled nm; path is a safetensors file.
+(def- run-check! ((nm str) (path str)) -> any (!io !ffi)
+  (cond
+    ((equal nm "abi") (guard-abi!))
+    ((equal nm "sigbus chaining") (guard-chain!))
+    ((equal nm "safetensors") (guard-safetensors! path))
+    ((equal nm "host mask") (guard-sa-mask! path))
+    ((equal nm "fork contexts") (guard-fork-contexts! path))
+    ((equal nm "scratch cap") (guard-lt-cap!))
+    ((equal nm "install failure") (guard-install-failure!))
+    ((equal nm "chain reuse") (guard-chain-reuse!))
+    ((equal nm "displaced handler") (guard-displaced!))
+    ((equal nm "quota") (guard-quota!))
+    ((equal nm "install race") (guard-race!))
+    ((equal nm "one-shot handler") (guard-resethand!))
+    ((equal nm "async signals") (guard-async!))
+    ((equal nm "fork under the guard lock") (guard-fork-exit! 0))
+    ((equal nm "fork inside a call") (guard-fork-exit! 1))
+    ((equal nm "fork with checkpoint state") (guard-fork-ckpt!))
+    ((equal nm "fork during checkpoint writes") (guard-fork-ackpt!))
+    ((equal nm "fork during SIGBUS traffic") (guard-fork-sigbus!))
+    (t (check! nil (cat "no check is labeled " nm)))))
+
+;; Why check nm cannot run here, or "". Valgrind hosts none of the concurrent ones: it aborts on a queued SIGBUS, starves one of two spinning
+;; threads, and reports the parent's threads as leaks in every child.
+(def- skip-reason ((nm str) (vg bool)) -> str (!io !ffi)
+  (cond ((and vg (not (null (member nm (concurrent-checks))))) "Valgrind cannot host it")
+        ((and (equal nm "async signals") (= (kc "SYS_rt_tgsigqueueinfo") 0)) "rt_tgsigqueueinfo not found")
+        (t "")))
+
+;; Runs each check that can run and prints [SKIP] for each that cannot; returns the labels of those that ran, joined.
+(def- run-checks! ((cs (list str)) (path str) (vg bool) (ran str)) -> str (!io !ffi)
+  (if (null cs)
+    ran
+    (let* ((nm (car cs)) (why (skip-reason nm vg)))
+      (if (equal why "") (run-check! nm path) (print (cat "[SKIP] m21_rt_cuda_guard: " nm ": " why)))
+      (run-checks! (cdr cs) path vg (if (equal why "") (cat ran (if (equal ran "") "" ", ") nm) ran)))))
+
+;; Entrypoint: argv[1] is the private fixture dir (CWD), argv[2] is "valgrind" when Valgrind hosts this process and "native" when not.
+(def xa-cli-main () -> i64 (!io !ffi !fs !try)
+  (enter-fix-dir!)
+  (let ((mode (if (fx>= (length (sys-argv)) 3) (nth 2 (sys-argv)) "")))
+    (check! (or (equal mode "native") (equal mode "valgrind")) "argv[2] must be native or valgrind")
+    (let* ((path (st-file-new!)) (ran (run-checks! (append (serial-checks) (concurrent-checks)) path (equal mode "valgrind") "")))
+      (file-unlink! path)
+      (release-scratch!)
+      (print (cat "[PASS] m21_rt_cuda_guard: " ran))))
+  0)

@@ -8,7 +8,7 @@
  *
  * Designed for direct #include in ext/ml/alien_ml_rt_lib.c after the session entry/exit
  * helpers (ffi_enter, ffi_leave, ffi_fail, ffi_check_poison, ffi_join_async_if_pending)
- * and any scratch helper block (DEFINE_HELPERS_BEGIN/END), before ALIEN_ML_RT_FFI_SELFTEST.
+ * and any scratch helper block (DEFINE_HELPERS_BEGIN/END).
  *
  * Security and correctness invariants:
  *   - Uses the session's existing handle table, g_ffi_mu serialization, and CUDA context

@@ -17,6 +17,7 @@
           resolve-cc-cmd
           resolve-env-flags
           resolve-flag-quad
+          unset-suite-env
           find-tool
           host-target
           write-all-fd1
@@ -212,6 +213,15 @@
              (match (resolve-env-flags prefix "LDLIBS")
                ((WordsErr e) (FlagsErr e))
                ((WordsOk ldl) (FlagsOk cppf cf ldf ldl))))))))))
+
+  ;; Environment pairs that drop every inherited <prefix>_* setting of a C-ABI suite: the ones resolved here, the suites' common
+  ;; <prefix>_VALGRIND and <prefix>_TIMEOUT_SEC, and extra suffixes. A gate puts its own settings after them.
+  (def unset-suite-env ((prefix str) (extra (list str))) -> (list (pair str (? str)))
+    (unset-loop prefix (append (list "CC" "CPPFLAGS" "CFLAGS" "LDFLAGS" "LDLIBS" "VALGRIND" "TIMEOUT_SEC") extra)))
+
+  ;; One (<prefix>_<suffix> . nil) pair per suffix.
+  (def- unset-loop ((prefix str) (xs (list str))) -> (list (pair str (? str)))
+    (if (null xs) nil (cons (cons (cat prefix "_" (car xs)) nil) (unset-loop prefix (cdr xs)))))
 
   ;; Locate a tool executable from env-key, local rel-path (no parent traversal), or fallback-name on PATH.
   (def find-tool ((env-key str) (rel-path str) (fallback-name str)) -> (? str) (!fs-ro !exec !try)

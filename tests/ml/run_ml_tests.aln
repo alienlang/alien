@@ -13,6 +13,7 @@
 (import sh :as sh)
 (import sjson :as j)
 (import testkit :as tk)
+(import ml.cabi_harness :as ch)
 
 ;;; ============================================================================
 ;;; Section 0: Hygienic Macros & Compile-Time Suite Table Builders
@@ -1925,11 +1926,11 @@
         ("MSL-13 alien-serve CLI, OpenAI stop / max_completion_tokens / multi-part chat & tight-KV LIFO preemption (GPU / CPU-SKIP)" "llm/multi_gpu" "m15_tp4_serve_ux_preempt_test" pass)
         ("MSL-13b 4-GPU 235B MoE live HTTP/SSE serving parity, 16:1 GQA & KV churn check (GPU / CPU-SKIP)" "" "m15_msl_4gpu_235b_live_serving_oss_parity_test" "m15_msl_4gpu_235b_live_serving_oss")
         ("MSL-16 4-GPU single-process 70B GRPO/DPO RL parity & schema check (GPU / CPU-SKIP)" "" "m15_msl_4gpu_70b_grpo_oss_parity_test" "m15_msl_4gpu_70b_grpo_oss")))
-    (run-alien-checks repo-dir
+    (run-alien-checks-env repo-dir (ch/unset-suite-env "M21" (list "ONLY" "DLOPEN_LIB"))
       (ml-alien-specs
         ("m20_rt_cpu_selftest_ffi_test (Pure-Alien CPU/whitebox rt_lib suites: DMA, cuBLASLt workspace, session/concurrency/OOM/fork)" "" "m20_rt_cpu_selftest_ffi_test" "[PASS] m20_rt_cpu_selftest:")
-        ("m21_rt_cuda_selftest_ffi_test (Pure-Alien mock-CUDA rt_lib suites: M5 context binding, DLPack, guards, CUDA ext ownership, W31D capture)" "" "m21_rt_cuda_selftest_ffi_test" "[PASS] m21_rt_cuda_selftest:")
-        ("m13_ffi_inproc_rt_test (runtime_ffi --link-exe drivers, C ABI self-tests)" "" "m13_ffi_inproc_rt_test" tag)
+        ("m21_rt_cuda_selftest_ffi_test (Pure-Alien rt_lib suites: mock-CUDA context binding, DLPack, ownership, W31D capture; SIGBUS guard, session files, fork, dlopen)" "" "m21_rt_cuda_selftest_ffi_test" "\n[PASS] m21_rt_cuda_selftest: mock, w31d, guard, dlopen\n")
+        ("m13_ffi_inproc_rt_test (runtime_ffi --link-exe drivers, C ABI suites)" "" "m13_ffi_inproc_rt_test" tag)
         ("m13_bug_swarm_opus_rev2_r67_test (in-process lifecycle, runtime_ffi --link-exe driver)" "" "m13_bug_swarm_opus_rev2_r67_test" tag)))))
 
 ;; Runs the M13 suite: static-plan, scale smoke, PyTorch/FX import, in-process FFI drivers, GPU plan perf,

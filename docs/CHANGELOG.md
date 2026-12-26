@@ -6,6 +6,9 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- The ML runtime library's 1,540-line C self-test is now two pure-Alien suites, `guard` and `dlopen`, of
+  `tests/ml/m21_rt_cuda_selftest_ffi_test.aln`. Full gates require the exact suite list, checks that cannot run print
+  `[SKIP]`, and the `m19` warm-call allocation checks fail if their heap counter stops working.
 - Optimized AArch64 assembler/peephole passes (`src/be/a64/xa_be_a64_asm_a.aln`,
   `src/be/a64/xa_be_a64_asm_b.aln`, `src/be/a64/xa_be_a64_r5_leaf_b.aln`): constant/delta `movk` &
   `+-4095` `add-i`/`sub-i` reuse (preserving `rt_alloc`/`rt_alloc_clo` verifier fences), intra-block

@@ -13,7 +13,7 @@
 (import ml.runtime_build :as rb)
 (import ml_root_test_helpers :only (x86-64-host?))
 
-;; Shim header: includes alien_ml_rt_lib.c in whitebox-only mode, pins struct ABIs, and exposes timing/OOM hooks.
+;; Shim header: includes alien_ml_rt_lib.c with its test hooks, pins struct ABIs, and exposes timing/OOM hooks.
 (def- shim-head-src () -> str
   (string-join
     (list
@@ -21,7 +21,6 @@
       "#define _POSIX_C_SOURCE 200809L"
       "#endif"
       "#define ALIEN_ML_RT_FFI_SELFTEST 1"
-      "#define ALIEN_ML_RT_FFI_WHITEBOX_ONLY 1"
       "#if defined(__GNUC__) || defined(__clang__)"
       "#pragma GCC diagnostic push"
       "#pragma GCC diagnostic ignored \"-Wunused-function\""
@@ -67,12 +66,22 @@
       "#if defined(W32B_SAN_ACTIVE)"
       "  return 0;"
       "#else"
-      "  return (!getenv(\"ALIEN_ML_VALGRIND\") && !getenv(\"ALIEN_ML_SKIP_TIMING\")) ? 1 : 0;"
+      "  const char *vg = getenv(\"ALIEN_ML_VALGRIND\");"
+      "  return (!(vg && strcmp(vg, \"1\") == 0) && !getenv(\"ALIEN_ML_SKIP_TIMING\")) ? 1 : 0;"
       "#endif"
       "}"
+      "/* C heap in use, -1 without mallinfo2 (before glibc 2.33), or -2 where a sanitizer owns malloc. */"
+      "#if defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 33)) && !defined(W32B_SAN_ACTIVE)"
+      "#include <malloc.h>"
+      "#define W32B_HAS_MALLINFO2 1"
+      "#else"
+      "#define W32B_HAS_MALLINFO2 0"
+      "#endif"
       "int64_t w32b_mallinfo2_bytes(void) {"
-      "#if ST_HAS_MALLINFO2 && !defined(W32B_SAN_ACTIVE)"
+      "#if W32B_HAS_MALLINFO2"
       "  struct mallinfo2 mi = mallinfo2(); return (int64_t)(mi.uordblks + mi.hblkhd);"
+      "#elif defined(W32B_SAN_ACTIVE)"
+      "  return -2;"
       "#else"
       "  return -1;"
       "#endif"
@@ -606,12 +615,13 @@
     (is-x64 (list "-O2" "-march=native"))
     (t (list "-O2"))))
 
-;; Runs the compiled C-ABI test binary with mock_libcuda.so configured and optional Valgrind + timeout.
+;; Runs the compiled C-ABI test binary with mock_libcuda.so configured and optional Valgrind + timeout. ALIEN_ML_VALGRIND, which
+;; turns off the heap checks, says whether Valgrind really hosts this run; an inherited value is dropped.
 (def- run-test-bin! ((test-bin str) (mock-so str) (vg (? str)) (tmo i64)) -> bool (!io !fs-ro !exec !try)
   (let* ((base-env (list (cons "ALIEN_ML_FFI_SELFTEST_CUDA" "1")
                          (cons "ALIEN_ML_ALLOW_MOCK" "1")
                          (cons "ALIEN_ML_CUDA_LIB" mock-so)))
-         (env (if (null vg) base-env (cons (cons "ALIEN_ML_VALGRIND" "1") base-env)))
+         (env (cons (cons "ALIEN_ML_VALGRIND" (if (null vg) nil "1")) base-env))
          (argv (if (null vg)
                  (list test-bin)
                  (list vg "--error-exitcode=99" "--leak-check=full"
