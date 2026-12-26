@@ -151,51 +151,81 @@
   (def- cont-p ((b i64)) -> bool
     (fx= (fxand b 192) 128))
 
-  ;; Continuation bytes in s[i..e), skipping ASCII runs with the SIMD scanner.
-  (def- conts ((s str) (i i64) (e i64) (acc i64)) -> i64
-    (let ((k (if (fx< i e) (bytes-find-non-ascii s i) e)))
-      (if (fx>= k e) acc (conts s (fx+ k 1) e (if (cont-p (byte s k)) (fx+ acc 1) acc)))))
+  ;; Constant 0x8080808080808080 as u64 (high bit of each of 8 byte lanes).
+  (defmacro u64-c80 () `(u64-shl 72340172838076673 7))
 
-  ;; Chars in s[i..e): bytes minus continuation bytes.
-  (def- chars-in ((s str) (i i64) (e i64)) -> i64
-    (fx- (fx- e i) (conts s i e 0)))
+  ;; 8-byte u64 continuation-byte mask: bit 7 of byte j is 1 iff byte j is 10xxxxxx.
+  (defmacro cont8-u64 (w)
+    `(let ((w# ,w)) (u64-and (u64-and w# (u64-not (u64-shl w# 1))) (u64-c80))))
 
-  ;; Newlines in s[i..e).
-  (def- nls-in ((s str) (i i64) (e i64) (acc i64)) -> i64
-    (let ((k (if (fx< i e) (bytes-find-byte-in s i e 10) -1)))
-      (if (fx< k 0) acc (nls-in s (fx+ k 1) e (fx+ acc 1)))))
+  ;; 8-byte u64 char-start mask: bit 7 of byte j is 1 iff byte j is NOT 10xxxxxx.
+  (defmacro starts8-u64 (w)
+    `(u64-xor (cont8-u64 ,w) (u64-c80)))
 
-  ;; Counts continuation bytes and newlines over a short valid UTF-8 leaf span s[i..e) (len < 2^24, <= leaf-max),
-  ;; returning packed (cc << 24) | nl (0 CPS!).
+  ;; 8-byte u64 newline (0x0A) mask: bit 7 of byte j is 1 iff byte j is 10 (carry-free lane-exact).
+  (defmacro nl8-u64 (w)
+    `(let* ((x# (u64-xor ,w 723401728380766730))
+            (m7# (u64-not (u64-c80))))
+       (u64-and (u64-not (u64-or (u64+ (u64-and x# m7#) m7#) x#)) (u64-c80))))
+
+  ;; Byte index (0..7) of the k-th set bit (0 <= k < pop <= 8) in a right-shifted 8-lane mask (bits 0,8,..,56).
+  (def- nth-byte-fx ((m i64) (k i64)) -> i64
+    (let* ((m1 (if (fx>= k 4)
+                 (let* ((a (fxand m (fx- m 1))) (b (fxand a (fx- a 1))) (c (fxand b (fx- b 1))))
+                   (fxand c (fx- c 1)))
+                 m))
+           (k1 (if (fx>= k 4) (fx- k 4) k))
+           (m2 (if (fx>= k1 2)
+                 (let ((a (fxand m1 (fx- m1 1)))) (fxand a (fx- a 1)))
+                 m1))
+           (k2 (if (fx>= k1 2) (fx- k1 2) k1))
+           (m3 (if (fx= k2 1) (fxand m2 (fx- m2 1)) m2)))
+      (fxshr (i64-ctz m3) 3)))
+
+  ;; Zero-cost narrowing of a bit-7-per-byte u64 mask shifted right by 7 (bits 0,8,..,56 < 2^57) to fixnum i64.
+  (defmacro u64-mask-fx (m) `(let ((uf--x (u64->i64 (u64-shr ,m 7)))) (if (fixnump uf--x) uf--x 0)))
+
+  ;; Single-pass 8B u64 SWAR counter of continuation bytes and newlines over s[i..e) (len <= leaf-max = 1024),
+  ;; returning packed (cc << 24) | nl.
   (def- span-counts-short ((s str) (i i64) (e i64) (cc i64) (nl i64)) -> i64
-    (if (fx>= i e)
-      (fxor (fxshl cc 24) nl)
-      (let ((b (byte s i)))
-        (span-counts-short s (fx+ i 1) e
-          (if (cont-p b) (fx+ cc 1) cc)
-          (if (fx= b 10) (fx+ nl 1) nl)))))
+    (cond
+      ((fx<= (fx+ i 8) e)
+       (let ((w (bytes-u64-at s i)))
+         (span-counts-short s (fx+ i 8) e
+                            (fx+ cc (i64-popcnt (cont8-u64 w)))
+                            (fx+ nl (i64-popcnt (nl8-u64 w))))))
+      ((fx>= i e) (fxor (fxshl cc 24) nl))
+      (t (let ((b (byte s i)))
+           (span-counts-short s (fx+ i 1) e
+             (if (cont-p b) (fx+ cc 1) cc)
+             (if (fx= b 10) (fx+ nl 1) nl))))))
 
-  ;; Counts (chars, newlines) in a valid UTF-8 leaf span s[i..e) (requires e - i < 2^24; callers pass <= leaf-max = 1024),
-  ;; returning packed (chars << 24) | nl (ZERO CPS closure!).
+  ;; Counts (chars, newlines) in a valid UTF-8 leaf span s[i..e) (len <= 1024), returning packed (chars << 24) | nl.
   (def- span-counts-pk ((s str) (i i64) (e i64)) -> i64
-    (let ((m (fx- e i)))
-      (if (fx<= m 32)
-        (let ((cn (span-counts-short s i e 0 0)))
-          (fxor (fxshl (fx- m (fxshr cn 24)) 24) (fxand cn 16777215)))
-        (fxor (fxshl (chars-in s i e) 24) (nls-in s i e 0)))))
+    (let ((m (fx- e i)) (cn (span-counts-short s i e 0 0)))
+      (fxor (fxshl (fx- m (fxshr cn 24)) 24) (fxand cn 16777215))))
 
-  ;; Builds 60-bit 3-checkpoint (b1,c1,b2,c2,b3,c3) index on a valid UTF-8 leaf s[0..n) when n >= 64; 0 if pure ASCII/short.
+  ;; Chars in s[i..e) (len <= 1024): bytes minus continuation bytes.
+  (def- chars-in ((s str) (i i64) (e i64)) -> i64
+    (fxshr (span-counts-pk s i e) 24))
+
+  ;; Newlines in s[i..e) (len <= 1024) plus acc.
+  (def- nls-in ((s str) (i i64) (e i64) (acc i64)) -> i64
+    (fx+ acc (fxand (span-counts-short s i e 0 0) 16777215)))
+
+  ;; Builds 60-bit 3-checkpoint (b1,c1,b2,c2,b3,c3) index on a valid UTF-8 leaf s[0..n) in one single SWAR pass.
   (def- leaf-build-q ((s str) (n i64)) -> (values i64 i64 i64)
     (if (fx< n 64)
       (let ((cn (span-counts-pk s 0 n))) (values (fxshr cn 24) (fxand cn 16777215) 0))
       (let* ((b1 (back-to-boundary s (fxshr n 2)))
              (b2 (back-to-boundary s (fxshr n 1)))
              (b3 (back-to-boundary s (fxshr (fx* n 3) 2)))
-             (c1 (chars-in s 0 b1))
-             (c2 (fx+ c1 (chars-in s b1 b2)))
-             (c3 (fx+ c2 (chars-in s b2 b3)))
-             (c (fx+ c3 (chars-in s b3 n)))
-             (l (nls-in s 0 n 0)))
+             (p1 (span-counts-pk s 0 b1)) (c1 (fxshr p1 24))
+             (p2 (span-counts-pk s b1 b2)) (c2 (fx+ c1 (fxshr p2 24)))
+             (p3 (span-counts-pk s b2 b3)) (c3 (fx+ c2 (fxshr p3 24)))
+             (p4 (span-counts-pk s b3 n)) (c (fx+ c3 (fxshr p4 24)))
+             (l (fx+ (fx+ (fxand p1 16777215) (fxand p2 16777215))
+                     (fx+ (fxand p3 16777215) (fxand p4 16777215)))))
         (values c l (if (fx= c n) 0 (pack-qidx b1 c1 b2 c2 b3 c3))))))
 
   ;; Rebuilds 60-bit 3-checkpoint index for s[0..n) with known char count c (cold <2% fallback when delete hits a boundary).
@@ -258,13 +288,25 @@
            (or (fx< n 3) (cont-p (byte s (fx+ i 2))))
            (or (fx< n 4) (cont-p (byte s (fx+ i 3)))))))
 
-  ;; True when s[i..e) is valid UTF-8.
+  ;; Validates consecutive non-ASCII UTF-8 sequences starting at s[k], returning next offset (k+1 on ASCII, e at end, -1 on invalid).
+  (def- utf8-non-ascii ((s str) (k i64) (e i64)) -> i64
+    (if (fx>= k e)
+      e
+      (let ((b (byte s k)))
+        (if (fx< b 128)
+          (fx+ k 1)
+          (let ((n (seq-len b)))
+            (if (and (fx>= n 2) (fx<= (fx+ k n) e) (seq-ok s k n))
+              (utf8-non-ascii s (fx+ k n) e)
+              -1))))))
+
+  ;; True when s[i..e) is valid UTF-8 (SIMD ASCII skip + self-tail non-ASCII run loop, O(1) stack).
   (def- utf8-from ((s str) (i i64) (e i64)) -> bool
     (let ((k (if (fx< i e) (bytes-find-non-ascii s i) e)))
       (if (fx>= k e)
         t
-        (let ((n (seq-len (byte s k))))
-          (and (fx>= n 2) (fx<= (fx+ k n) e) (seq-ok s k n) (utf8-from s (fx+ k n) e))))))
+        (let ((nk (utf8-non-ascii s k e)))
+          (cond ((fx< nk 0) nil) ((fx>= nk e) t) (t (utf8-from s nk e)))))))
 
   ;; Single-pass UTF-8 validation plus (char-count << 24) | nl for short strings (<= 32B); returns -1 on invalid UTF-8 (0 CPS!).
   (def- validate-counts-short ((s str) (i i64) (e i64) (cc i64) (nl i64)) -> i64
@@ -295,75 +337,66 @@
   (def rope-valid-utf8-p ((s str)) -> bool
     (utf8-from s 0 (len s)))
 
-  ;; Continuation-byte 1-bit indicator at bit 7 of each byte lane for seven packed bytes (bits 0..55).
-  (defmacro conts-bits7 (w)
-    `(let ((w# ,w)) (fxand w# (fxand (fxxor (fxshl w# 1) -1) 36170086419038336))))
-
-  ;; Hardware 1-instruction popcnt continuation-byte count across 28 bytes (4 disjoint bit positions 7,6,5,4 per byte lane!).
-  (defmacro conts-28 (s p)
-    `(let ((p# ,p))
-       (i64-popcnt
-         (fxor (fxor (conts-bits7 (bytes-u56-at ,s p#))
-                     (fxshr (conts-bits7 (bytes-u56-at ,s (fx+ p# 7))) 1))
-               (fxor (fxshr (conts-bits7 (bytes-u56-at ,s (fx+ p# 14))) 2)
-                     (fxshr (conts-bits7 (bytes-u56-at ,s (fx+ p# 21))) 3))))))
-
-  ;; Clears the k lowest set bits of bitmask m (k in 0..6 for 7-byte SWAR char-start selection).
-  (def- clear-lo ((m i64) (k i64)) -> i64
-    (if (fx<= k 0) m (clear-lo (fxand m (fx- m 1)) (fx- k 1))))
-
-  ;; @opt-hot Byte offset of char ci when a UTF-8 leaf segment is scanned from the left (28B + 7B ASCII + 7B popcnt/ctz SWAR).
+  ;; @opt-hot Byte offset of char ci scanning left-to-right (zero-frame branchless 8B u64 SWAR popcnt/ctz).
   (def- char-off ((s str) (i i64) (n i64) (ci i64)) -> i64
     (cond
+      ((fx<= (fx+ i 8) n)
+       (let* ((starts (starts8-u64 (bytes-u64-at s i)))
+              (pop (i64-popcnt starts)))
+         (if (fx< ci pop)
+           (fx+ i (nth-byte-fx (u64-mask-fx starts) ci))
+           (char-off s (fx+ i 8) n (fx- ci pop)))))
       ((fx>= i n) n)
-      ((fx<= (fx+ i 7) n)
-       (if (and (fx>= ci 28) (fx<= (fx+ i 28) n))
-         (char-off s (fx+ i 28) n (fx- ci (fx- 28 (conts-28 s i))))
-         (let ((w (bytes-u56-at s i)))
-           (if (fx= (fxand w 36170086419038336) 0)
-             (if (fx< ci 7) (fx+ i ci) (char-off s (fx+ i 7) n (fx- ci 7)))
-             (let* ((starts (fxxor (conts-bits7 w) 36170086419038336))
-                    (pop (i64-popcnt starts)))
-               (if (fx< ci pop)
-                 (fx+ i (fxshr (i64-ctz (clear-lo starts ci)) 3))
-                 (char-off s (fx+ i 7) n (fx- ci pop))))))))
       ((cont-p (byte s i)) (char-off s (fx+ i 1) n ci))
       ((fx= ci 0) i)
       (t (char-off s (fx+ i 1) n (fx- ci 1)))))
 
-  ;; @opt-hot Byte offset of the k-th char start before i, for 1 <= k <= chars before i (28B + 7B ASCII + 7B popcnt/ctz SWAR).
+  ;; @opt-hot Byte offset of the k-th char start before i (zero-frame branchless 8B u64 SWAR popcnt/ctz).
   (def- char-off-back ((s str) (i i64) (k i64)) -> i64
-    (if (fx>= i 7)
-      (if (and (fx> k 28) (fx>= i 28))
-        (let ((p (fx- i 28))) (char-off-back s p (fx- k (fx- 28 (conts-28 s p)))))
-        (let* ((p (fx- i 7)) (w (bytes-u56-at s p)))
-          (if (fx= (fxand w 36170086419038336) 0)
-            (if (fx<= k 7) (fx- i k) (char-off-back s p (fx- k 7)))
-            (let* ((starts (fxxor (conts-bits7 w) 36170086419038336))
-                   (pop (i64-popcnt starts)))
-              (if (fx<= k pop)
-                (fx+ p (fxshr (i64-ctz (clear-lo starts (fx- pop k))) 3))
-                (char-off-back s p (fx- k pop)))))))
+    (if (fx>= i 8)
+      (let* ((p (fx- i 8))
+             (starts (starts8-u64 (bytes-u64-at s p)))
+             (pop (i64-popcnt starts)))
+        (if (fx<= k pop)
+          (fx+ p (nth-byte-fx (u64-mask-fx starts) (fx- pop k)))
+          (char-off-back s p (fx- k pop))))
       (let ((j (fx- i 1)))
         (cond
           ((cont-p (byte s j)) (char-off-back s j k))
           ((fx= k 1) j)
           (t (char-off-back s j (fx- k 1)))))))
 
-  ;; Offset just past the k-th newline (k >= 1) of s at or after i, or -1.
+  ;; Offset just past the k-th newline (k >= 1) of s at or after i using branchless 8B u64 SWAR popcnt/ctz, or -1.
   (def- nl-after ((s str) (i i64) (k i64)) -> i64
-    (let ((p (bytes-find-byte s i 10)))
-      (cond ((fx< p 0) -1) ((fx= k 1) (fx+ p 1)) (t (nl-after s (fx+ p 1) (fx- k 1))))))
+    (let ((n (len s)))
+      (cond
+        ((fx<= (fx+ i 8) n)
+         (let* ((nm (nl8-u64 (bytes-u64-at s i)))
+                (pop (i64-popcnt nm)))
+           (if (fx<= k pop)
+             (fx+ (fx+ i (nth-byte-fx (u64-mask-fx nm) (fx- k 1))) 1)
+             (nl-after s (fx+ i 8) (fx- k pop)))))
+        ((fx>= i n) -1)
+        ((fx= (byte s i) 10) (if (fx= k 1) (fx+ i 1) (nl-after s (fx+ i 1) (fx- k 1))))
+        (t (nl-after s (fx+ i 1) k)))))
 
   ;; Char boundary at or before i in s (i itself when s[i] is not a continuation byte).
   (def- back-to-boundary ((s str) (i i64)) -> i64
     (if (and (fx> i 0) (fx< i (len s)) (cont-p (byte s i))) (back-to-boundary s (fx- i 1)) i))
 
-  ;; Builds t0[0..i) + s + t0[i..nt) with one strbuf allocation and zero intermediate substrings.
+  ;; Pushes s (ns > 0) into !strbuf sb with inline 1, 2, or 4B fast path avoiding rt_fbip_strbuf_push_str call overhead.
+  (def- push-short! ((sb !strbuf) (s str) (ns i64)) -> !strbuf
+    (cond
+      ((fx= ns 1) (strbuf-push-byte! sb (byte s 0)))
+      ((fx= ns 2) (strbuf-push-u16! sb (bytes-u16-at s 0)))
+      ((fx= ns 4) (strbuf-push-u32! sb (bytes-u32-at s 0)))
+      (t (strbuf-push-str! sb s))))
+
+  ;; Builds t0[0..i) + s + t0[i..nt) with one strbuf allocation and inline 1, 2, or 4B push fast path.
   (def- splice-insert ((t0 str) (nt i64) (i i64) (s str) (ns i64)) -> str
     (let* (((sb0 !strbuf) (strbuf-new (fx+ nt ns)))
            ((sb1 !strbuf) (if (fx> i 0) (strbuf-push-slice! sb0 t0 0 i) sb0))
-           ((sb2 !strbuf) (strbuf-push-str! sb1 s))
+           ((sb2 !strbuf) (push-short! sb1 s ns))
            ((sb3 !strbuf) (if (fx< i nt) (strbuf-push-slice! sb2 t0 i nt) sb2)))
       (strbuf-to-str sb3)))
 
@@ -523,14 +556,14 @@
   ;; Descents
   ;; ---------------------------------------------------------------------------
 
-  ;; Byte at offset i (0 <= i < len); checks field-0 hnc before touching child pointers (avoids extra cache line on right!).
+  ;; Byte at offset i (0 <= i < len); hoisted-load unboxed-cmov child selection.
   (def- byte-at ((r Rope) (i i64)) -> i64
     (if (fx= (rope-h r) 1)
       (byte (rope-s r) i)
-      (let ((na (rope-na r)))
-        (if (fx< i na)
-          (let ((a (rope-a r))) (if (null a) 0 (byte-at a i)))
-          (let ((b (rope-b r))) (if (null b) 0 (byte-at b (fx- i na))))))))
+      (let* ((na (rope-na r)) (a (rope-a r)) (b (rope-b r))
+             (ch (if (fx>= i na) b a))
+             (ni (if (fx>= i na) (fx- i na) i)))
+        (if (null ch) 0 (byte-at ch ni)))))
 
   ;; The byte at offset i, or -1 when i is out of range.
   (def rope-byte-at ((r Rope) (i i64)) -> i64
@@ -558,7 +591,7 @@
         ((fx<= dl dr) (char-off s lo hi dl))
         (t (char-off-back s hi dr)))))
 
-  ;; @opt-hot Non-inlined leaf char->byte resolver using the 60-bit 3-checkpoint index (keeps c2b's 12-level TCO loop spill-free!).
+  ;; @opt-hot Non-inlined leaf char->byte resolver using unboxed cmov 3-checkpoint quadrant selection.
   (def- c2b-leaf ((r Rope) (ci i64) (acc i64)) -> i64
     (if (fx< ci 0) (c2b-leaf r 0 acc)
       (let ((s (rope-s r)) (n (rope-n r)) (c (rope-c r)))
@@ -568,54 +601,59 @@
                        (t (let ((q (rope-naca r)))
                             (if (fx= q 0)
                               (if (fx<= ci (fxshr c 1)) (char-off s 0 n ci) (char-off-back s n (fx- c ci)))
-                              (let ((c2 (fxand (fxshr q 30) 1023)))
-                                (if (fx< ci c2)
-                                  (let ((c1 (fxand (fxshr q 10) 1023)) (b1 (fxand q 1023)))
-                                    (if (fx< ci c1)
-                                      (char-in-seg s 0 b1 0 c1 ci)
-                                      (char-in-seg s b1 (fxand (fxshr q 20) 1023) c1 c2 ci)))
-                                  (let ((c3 (fxshr q 50)) (b3 (fxand (fxshr q 40) 1023)))
-                                    (if (fx< ci c3)
-                                      (char-in-seg s (fxand (fxshr q 20) 1023) b3 c2 c3 ci)
-                                      (char-in-seg s b3 n c3 c ci)))))))))))))
+                              (let* ((b1 (fxand q 1023)) (c1 (fxand (fxshr q 10) 1023))
+                                     (b2 (fxand (fxshr q 20) 1023)) (c2 (fxand (fxshr q 30) 1023))
+                                     (b3 (fxand (fxshr q 40) 1023)) (c3 (fxshr q 50))
+                                     (lo0 (if (fx>= ci c2) b2 0)) (hi0 (if (fx>= ci c2) n b2))
+                                     (clo0 (if (fx>= ci c2) c2 0)) (chi0 (if (fx>= ci c2) c c2))
+                                     (bm (if (fx>= ci c2) b3 b1)) (cm (if (fx>= ci c2) c3 c1))
+                                     (lo (if (fx>= ci cm) bm lo0)) (hi (if (fx>= ci cm) hi0 bm))
+                                     (clo (if (fx>= ci cm) cm clo0)) (chi (if (fx>= ci cm) chi0 cm)))
+                                (char-in-seg s lo hi clo chi ci))))))))))
 
-  ;; @opt-hot Byte offset of char ci (0 <= ci <= chars) plus acc; checks field-0 hnc so right descents never load rope-a!
+  ;; @opt-hot Byte offset of char ci (0 <= ci <= chars) plus acc; unboxed branchless cmov descent.
   (def- c2b ((r Rope) (ci i64) (acc i64)) -> i64
     (if (fx= (rope-h r) 1)
       (c2b-leaf r ci acc)
-      (let* ((naca (rope-naca r)) (ca (fxshr naca 27)))
-        (if (fx< ci ca)
-          (let ((a (rope-a r))) (if (null a) acc (c2b a ci acc)))
-          (let ((b (rope-b r))) (if (null b) acc (c2b b (fx- ci ca) (fx+ acc (fxand naca 134217727)))))))))
+      (let* ((naca (rope-naca r)) (ca (fxshr naca 27))
+             (a (rope-a r)) (b (rope-b r))
+             (ch (if (fx>= ci ca) b a))
+             (nci (if (fx>= ci ca) (fx- ci ca) ci))
+             (nacc (if (fx>= ci ca) (fx+ acc (fxand naca 134217727)) acc)))
+        (if (null ch) acc (c2b ch nci nacc)))))
 
-  ;; Chars before byte offset i plus acc; checks field-0 hnc so right descents never load rope-a!
+  ;; Chars before byte offset i plus acc; unboxed cmov child selection.
   (def- b2c ((r Rope) (i i64) (acc i64)) -> i64
     (if (fx= (rope-h r) 1)
       (fx+ acc (if (fx= (rope-c r) (rope-n r)) i (chars-in (rope-s r) 0 i)))
-      (let* ((naca (rope-naca r)) (na (fxand naca 134217727)))
-        (if (fx< i na)
-          (let ((a (rope-a r))) (if (null a) acc (b2c a i acc)))
-          (let ((b (rope-b r))) (if (null b) acc (b2c b (fx- i na) (fx+ acc (fxshr naca 27)))))))))
+      (let* ((naca (rope-naca r)) (na (fxand naca 134217727))
+             (a (rope-a r)) (b (rope-b r))
+             (ch (if (fx>= i na) b a))
+             (ni (if (fx>= i na) (fx- i na) i))
+             (nacc (if (fx>= i na) (fx+ acc (fxshr naca 27)) acc)))
+        (if (null ch) acc (b2c ch ni nacc)))))
 
-  ;; Newlines before byte offset i plus acc; reads la directly from parent ll so right descents never load rope-a.
+  ;; Newlines before byte offset i plus acc; unboxed cmov child selection.
   (def- b2l ((r Rope) (i i64) (acc i64)) -> i64
     (if (fx= (rope-h r) 1)
       (nls-in (rope-s r) 0 i acc)
-      (let ((na (rope-na r)))
-        (if (fx< i na)
-          (b2l (child-a r) i acc)
-          (b2l (child-b r) (fx- i na) (fx+ acc (rope-la r)))))))
+      (let* ((na (rope-na r)) (a (rope-a r)) (b (rope-b r))
+             (ch (if (fx>= i na) b a))
+             (ni (if (fx>= i na) (fx- i na) i))
+             (nacc (if (fx>= i na) (fx+ acc (rope-la r)) acc)))
+        (if (null ch) acc (b2l ch ni nacc)))))
 
-  ;; Byte offset just past the k-th newline (1 <= k <= newlines) plus acc; right descents never load rope-a.
+  ;; Byte offset just past the k-th newline (1 <= k <= newlines) plus acc; unboxed cmov descent.
   (def- l2b ((r Rope) (k i64) (acc i64)) -> i64
     (if (fx= (rope-h r) 1)
       (fx+ acc (nl-after (rope-s r) 0 k))
-      (let ((la (rope-la r)))
-        (if (fx<= k la)
-          (l2b (child-a r) k acc)
-          (l2b (child-b r) (fx- k la) (fx+ acc (rope-na r)))))))
+      (let* ((la (rope-la r)) (a (rope-a r)) (b (rope-b r))
+             (ch (if (fx> k la) b a))
+             (nk (if (fx> k la) (fx- k la) k))
+             (nacc (if (fx> k la) (fx+ acc (rope-na r)) acc)))
+        (if (null ch) acc (l2b ch nk nacc)))))
 
-  ;; @opt-hot Single-descent extraction of line k (0 <= k <= newlines) when it lies inside one leaf; right descents never load rope-a.
+  ;; @opt-hot Single-descent extraction of line k (0 <= k <= newlines) when it lies inside one leaf; unboxed cmov descent.
   (def- line-in-leaf ((r Rope) (k i64) (lst bool)) -> (? str)
     (if (fx= (rope-h r) 1)
       (let* ((s (rope-s r)) (p0 (if (fx= k 0) 0 (nl-after s 0 k))))
@@ -626,10 +664,11 @@
               ((fx>= p1 0) (sub s p0 (fx+ p1 1)))
               (lst (sub s p0 (rope-n r)))
               (t nil)))))
-      (let ((la (rope-la r)))
-        (if (fx<= k la)
-          (line-in-leaf (child-a r) k nil)
-          (line-in-leaf (child-b r) (fx- k la) lst)))))
+      (let* ((la (rope-la r)) (a (rope-a r)) (b (rope-b r))
+             (ch (if (fx> k la) b a))
+             (nk (if (fx> k la) (fx- k la) k))
+             (nlst (if (fx> k la) lst nil)))
+        (if (null ch) nil (line-in-leaf ch nk nlst)))))
 
   ;; Byte offset of char index ci, or Err when ci is outside [0, chars].
   (def rope-char->byte ((r Rope) (ci i64)) -> (res/Result i64 str)
