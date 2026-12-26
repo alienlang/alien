@@ -297,7 +297,7 @@
       "tests/stdlib/formats/xlsx_r65_regress_test.aln" "tests/stdlib/formats/xlsx_xml_stream_w8l_test.aln"
       "tests/stdlib/formats/xlsx_formula_parse_w8p_test.aln"
       "tests/stdlib/formats/xlsx_hostile_test.aln" "tests/stdlib/formats/xlsx_oracle_test.aln"
-      "tests/stdlib/media/raster_test.aln" "tests/stdlib/media/raster_hostile_test.aln"
+      "tests/stdlib/media/raster_test.aln" "tests/stdlib/media/raster_hostile_test.aln" "tests/stdlib/media/svg_parse_w8q_test.aln"
       "tests/x509_test.aln" "tests/stdlib/net/x509_hostile_test.aln" "tests/stdlib/net/x509_oracle_test.aln"
       "tests/stdlib/net/x509_regress_test.aln"
       "tests/stdlib/media/gif_webp_test.aln" "tests/stdlib/media/gif_webp_hostile_test.aln" "tests/stdlib/media/gif_oracle_test.aln"
