@@ -307,6 +307,7 @@
       (idx i64 (loadx i64 bp (+ cap h) 8 0))) (if (and (u< idx cnt) (== (loadx i64 bp idx 8 0) slot_addr)) (ret))
       (if (< cnt cap) (progn (storex i64 bp cnt 8 0 slot_addr) (storex i64 bp (+ cap h) 8 0 cnt) (tc-store remset-count (+ cnt 1)) (ret)))))
       (tailcall \"rt_w1s_rem_grow_and_push\" slot_addr))))))))))")
+    ;; The first arena invalidates virgin-nursery elision before either exit can speculatively copy above hp.
     (routine "rt_arena_enter" () -> () (attrs noguard)
       (let ((depth i64 (tc-load arena-depth)))
         ($x12 depth
@@ -328,6 +329,9 @@
             16 (shl (tc-load catch-top) 1) 24 caller_fp)
           (tc-store arena-base cur_hp) (tc-store arena-depth (+ depth 1))
           (impl (wasm32 (progn)) (portable (store i64 (i64->ptr (+ tc 73936)) 0 0)))
+          (impl (linux-kernel (impl (static
+            (let ((ep ptr (i64->ptr (+ tc 77384)))) (if (== (load i64 ep 0) 0) (store i64 ep 0 1))))
+            (portable (progn)))) (portable (progn)))
           ($x12 (tc-load arena-epoch) (tc-store arena-epoch depth)) (ret))))
     (routine "rt_arena_unwind_to" (($x7 fp cb)) -> () (attrs noguard)
       ($x8
@@ -1481,19 +1485,20 @@
     ;; or direct mmap on miss so large worker returns avoid nursery fault + snapshot memcpy, or >=12 MiB..512 MiB on
     ;; regular threads with 64-byte element alignment (`m[16]=0`, `obj = m + 48`, element 0 at `m + 64`, 0 mod 64 for
     ;; zero-split AVX-512/AVX2 loads and stores), object-bounded interior 2 MiB THP hints, exact-object
-    ;; MADV_POPULATE_WRITE on fresh <=68 MiB Linux x86-64/AArch64 regular-thread packed vecs (pool workers omit
-    ;; populate so parallel threads fault under per-VMA locks without mmap_lock serialization or sparse RSS blowup),
+    ;; MADV_POPULATE_WRITE on fresh <=68 MiB Linux x86-64/AArch64 regular-thread packed vecs (omitted on pool workers
+    ;; and for zero-initialized bytes with lazy_zero in sub_flags bit 8 so sparse buffers stay demand-zero),
     ;; header bit 1 exclusive-LOS tag for regular packed vecs, adaptive LOS GC pressure max(24 MiB, (old_live +
     ;; surviving_los)/2), and one non-fatal zero-mmap LOS sweep retry on mmap OOM when slabs are held). Opts out ACR
     ;; green actors (TC+122888), ACR workers (TC+122904), and ACR native main (TC+123000) so linear-send mremap stays
     ;; zero-copy. Returns (m+48)|fresh, or 0. TC+77376 holds the smallest size the task's caller adopts (0 outside pool
     ;; tasks: 1 MiB; see rt_w2p_pool_leaf_floor), and a worker whose hold table lists 16 slabs, dead or alive, gets no more, so its transient vectors stay young.
-    (routine "rt_w1s_worker_slab_alloc" (($x7 totb sub n))
+    (routine "rt_w1s_worker_slab_alloc" (($x7 totb sub_flags n))
       ->
       (i64)
       (impl
         (wasm32 (ret 0))
         (portable
+          (let ((sub i64 (and sub_flags 255)))
           (if (and (u>= totb 12582912) (!= (tc-load arena-depth) 0))
             (let ((ar i64 (call "rt_w1s_arena_slab_alloc" totb sub n)))
               (if (!= ar 0) (ret ar))))
@@ -1539,17 +1544,18 @@
                           (if (!= fresh 0)
                             (progn
                               (call-void "rt_w1s_thp_hint" m (and (+ totb 48) -2097152) 0)
-                              (if (and (not w2) (!= sub 16))
+                              (if (and (not w2) (!= sub 16) (== (and sub_flags 256) 0))
                                 (impl
                                   (aarch64 (call-void "rt_w1s_thp_hint" m (and (+ totb 16439) -16384) -1))
-                                  (portable (call-void "rt_w1s_thp_hint" m (and (+ totb 4151) -4096) -1)))))
-                            (store i64 (i64->ptr m) (+ totb 48) 0))
+                                  (portable (call-void "rt_w1s_thp_hint" m (and (+ totb 4151) -4096) -1))))))
+                          ;; A different object size in the same pool bucket can move the memo into dirty payload.
+                          (store i64 (i64->ptr m) (+ totb 48) 0)
                           (let ((mp ptr (i64->ptr m)) (fl i64 4))
                             (if (!= sub 16) (set! fl 6))
                             ($x3 mp 0 bytes 8 1 32 0 48 (or (shl totb 8) (or sub fl)) 56 n))
                           (if (!= (call "rt_w1s_los_reg" tc m totb 0) 0)
                             (set! out (or (+ m 48) fresh))))))))))
-            (ret out)))))))
+            (ret out))))))))
   )
 
 ;; Non-moving Large-Object Space (LOS) promotion helpers for pointer-free leaves (>= 256 KiB): slabs use the 64B-aligned
@@ -2033,6 +2039,18 @@
       (if (u> nxt nsz) (set! nxt nsz)) (if (and (== nm 0) (u< cur s0) (u< nxt nsz))
       (progn (call-void \"rt_w2s_thp_advise\" (+ ns cur) (and (+ (+ ns s0) 2097151) -2097152) 15) (ret (+ ns s0))))
       (if (u> nxt cur) (call-void \"rt_w1s_nursery_grow_pf\" (+ ns cur) (+ ns nxt))) (ret (+ ns nxt))))))")
+
+    ;; Prove an allocation above the former bump belongs to the original Linux anonymous nursery. The heap
+    ;; epoch (TC+77384) rules out GC, arena/FBIP rewinds, and heap switches; unrelated heaps cannot use the reservation.
+    ;; Writers may scribble fewer than 16 bytes above hp without an epoch bump; the next object header covers them.
+    (routine "rt_w1s_nursery_fresh_zero" ((p i64)) -> (i64) (attrs noguard)
+      (impl (linux-kernel (impl (static
+        (let* ((ns i64 (tc-load nursery-start)) (tc i64 (tc-load base)))
+          (ret (if (and (!= ns 0) (u>= p ns) (u< p (hp-get))
+                        (== ns (load i64 (i64->ptr (sym-addr "rt_nur_rsv_base")) 0))
+                        (== (or (tc-load non-main) (or (tc-load sandbox) (tc-load arena-depth))) 0)
+                        (== (load i64 (i64->ptr (+ tc 77384)) 0) 0)) 1 0)))) (portable (ret 0))))
+        (portable (ret 0))))
 
     ;; rt_alloc_slow hook after a collection: a request ending at `need` that fits a soft main or pool-worker nursery
     ;; temporarily lifts the soft limit to the 1 MiB ceiling covering `need` (recording the prior soft end in TC+73768 so

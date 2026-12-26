@@ -1580,7 +1580,13 @@
               (if (or (u< (- w 5) lo) (u>= (- w 5) (tc-load nursery-end)))
                 (tailcall "rt_w1d_fbip_strbuf_to_str_old" (i64->val w))))
             (if (== end (hp-get))
-              (hp-set send)
+              (progn
+                ;; Invalidate virgin-nursery and address-based mutation witnesses before reusing the tail.
+                (impl (wasm32 (progn)) (portable
+                  (if (u< send end)
+                    (let ((ep ptr (i64->ptr (+ (tc-load base) 77384))))
+                      (store i64 ep 0 (+ (load i64 ep 0) 1))))))
+                (hp-set send))
               (let ((tail i64 (- end send)))
                 (if (and (u> tail 4096) (u< n tail)) (tailcall "rt_b_strbuf_to_str" (i64->val w)))
                 (if (!= tail 0) (store i64 (i64->ptr send) 0 (or (shl tail 8) 16)))))

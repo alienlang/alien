@@ -25,6 +25,28 @@
       (nth 1 r)
       (error (cat label " failed (rc=" (str (nth 0 r)) "): " (nth 1 r) (nth 2 r))))))
 
+;; Print one [SKIP] line and record it under td, so every enclosing summary can report it.
+(def- skip-check ((td str) (msg str)) -> bool (!io !fs)
+  (let ((log (sh/path-join td "skips.log")))
+    (print (cat "[SKIP] " msg))
+    (write-file log (cat (read-file log) msg "\n"))
+    t))
+
+;; Count the skips recorded under td so far.
+(def- skip-count ((td str)) -> i64 !fs
+  (fx- (length (s/split-str (read-file (sh/path-join td "skips.log")) "\n")) 1))
+
+;; Find qemu-aarch64 once for every check, so a summary can say whether AArch64 code ran.
+(def- find-qemu () -> (? str) (!fs-ro !exec)
+  (or (sh/find-qemu-aarch64) (safe-home-exe (list "bin/qemu-aarch64"))))
+
+;; Print a summary naming only the targets that ran; skips recorded after `from` make it PASSED-WITH-SKIPS.
+(def- print-summary ((td str) (from i64) (label str) (targets str)) -> bool (!io !fs)
+  (let ((n (fx- (skip-count td) from)))
+    (print (if (fx= n 0) (cat "PASS " label " (ran on " targets ")")
+             (cat "PASSED-WITH-SKIPS " label " (ran on " targets "; " (str n) " skipped check(s) above are NOT verified)")))
+    t))
+
 ;; Core portable torture source (Part 1): constructors for >= 256 KiB pointer-free leaves and
 ;; a 524 KiB pointer-bearing vec with old->young remset updates.
 (def- src-core-part1 () -> str
@@ -547,7 +569,7 @@
 (def- run-pool-remset-reset-check ((td str)) -> bool (!io !fs !exec)
   (let ((gdb (sh/which "gdb")))
     (if (null gdb)
-      (print "[SKIP] native pool remset reset/steal: gdb not found")
+      (skip-check td "native pool remset reset/steal: gdb not found")
       (let ((src (sh/path-join td "pool_reset.aln"))
             (exe (sh/path-join td "pool_reset"))
             (cmd (sh/path-join td "pool_reset.gdb"))
@@ -630,8 +652,7 @@
          (mac-o (sh/path-join td "core_darwin.o"))
          (win-o (sh/path-join td "core_win64.obj"))
          (js (sh/path-join td "run_wasm.js"))
-         (qemu (or (sh/find-qemu-aarch64)
-                   (safe-home-exe (list "bin/qemu-aarch64"))))
+         (qemu (find-qemu))
          (node-bin (sh/which "node")))
     (run-ok (list "./build/alien" "--target" "aarch64-linux" "-O2" "--verify-ir" "--file" core-aln "--out-elf" a64-bin) "compile a64")
     (run-ok (list "./build/alien" "--target" "wasm32-wasi" "-O2" "--file" core-aln "--out-obj" wasi-w) "compile wasi")
@@ -639,7 +660,7 @@
     (run-ok (list "./build/alien" "--target" "aarch64-apple-darwin" "-O2" "--file" core-aln "--out-obj" mac-o) "compile darwin .o")
     (run-ok (list "./build/alien" "--target" "x86-64-pc-windows-msvc" "-O2" "--file" core-aln "--out-obj" win-o) "compile win64 .obj")
     (if (null qemu)
-      (print "[SKIP] gc_los_nonmoving_test aarch64 run: qemu-aarch64 not found")
+      (skip-check td "gc_los_nonmoving_test aarch64 run: qemu-aarch64 not found")
       (let ((ra1 (first-line (run-ok (list qemu a64-bin "--call" "main") "run a64")))
             (ra2 (first-line (run-ok (list qemu a64-bin "--gc-size" "65536" "--call" "main") "run a64 GC64K"))))
         (if (not (and (equal ra1 want) (equal ra2 want)))
@@ -647,7 +668,7 @@
         (print "PASS aarch64 (qemu-aarch64): default==GC64K==x86-64")))
     (write-file js (js-wasm-runner))
     (if (null node-bin)
-      (print "[SKIP] gc_los_nonmoving_test wasm32 run: node not found")
+      (skip-check td "gc_los_nonmoving_test wasm32 run: node not found")
       (let ((rw1 (first-line (run-ok (list node-bin js "wasi" wasi-w) "run wasi")))
             (rw2 (first-line (run-ok (list node-bin js "web" web-w) "run web"))))
         (if (not (and (equal rw1 want) (equal rw2 want)))
@@ -732,7 +753,7 @@
     (run-ok (list "./build/alien-ir-verify" "--target" "aarch64-linux" "--file" "tests/regress/conc/parallel_collections/pmap_large_leaf_handoff.aln")
             "ir-verify pmap_large_leaf_handoff a64")
     (if (null cc)
-      (print "[SKIP] gc_los_nonmoving_test --lib slab teardown: cc not found")
+      (skip-check td "gc_los_nonmoving_test --lib slab teardown: cc not found")
       (progn
         (write-file aln (src-lib-slab))
         (write-file cfile (src-lib-slab-c))
@@ -856,7 +877,7 @@
             "compile remset_alt wasm32 embedded (no-arena)")
     (let ((node (sh/which "node")))
       (if (null node)
-        (print "[SKIP] remset_alt wasm32 embedded: node not found")
+        (skip-check td "remset_alt wasm32 embedded: node not found")
         (let* ((js (cat "const fs=require('fs');const {WASI}=require('wasi');"
                         "(async()=>{const p=process.argv[1];"
                         "const w=new WASI({version:'preview1',args:['t'],env:{}});"
@@ -934,7 +955,7 @@
             "compile patho_120001 wasm32 embedded")
     (let ((node (sh/which "node")))
       (if (null node)
-        (print "[SKIP] patho_120001 wasm32 embedded: node not found")
+        (skip-check td "patho_120001 wasm32 embedded: node not found")
         (let* ((js (cat "const fs=require('fs');const {WASI}=require('wasi');"
                         "(async()=>{const p=process.argv[1];const t0=Date.now();"
                         "const w=new WASI({version:'preview1',args:['t'],env:{}});"
@@ -1025,9 +1046,9 @@
       (print "PASS remset randomized drop + arena dirty + post-GC survival x64 (RLIMIT_AS=8 MiB, GC64K)"))
     (run-ok (list "./build/alien" "--target" "aarch64-linux" "--file" src "-O2" "--verify-ir" "--bin" b-a64)
             "compile remset_drop_surv a64")
-    (let ((qemu (sh/which "qemu-aarch64")))
+    (let ((qemu (find-qemu)))
       (if (null qemu)
-        (print "[SKIP] remset_drop_surv aarch64: qemu-aarch64 not found")
+        (skip-check td "remset_drop_surv aarch64: qemu-aarch64 not found")
         (let ((ra (exec-argv (list qemu b-a64 "--gc-size" "65536"))))
           (if (not (and (fx= (nth 0 ra) 0) (equal (first-line (nth 1 ra)) "1")))
             (error (cat "remset_drop_surv a64 failed: rc=" (str (nth 0 ra)) " out=" (first-line (nth 1 ra)) " err=" (nth 2 ra))) t)
@@ -1040,7 +1061,7 @@
             "compile remset_drop_surv wasm32 embedded")
     (let ((node (sh/which "node")))
       (if (null node)
-        (print "[SKIP] remset_drop_surv wasm32: node not found")
+        (skip-check td "remset_drop_surv wasm32: node not found")
         (let* ((js (cat "const fs=require('fs');const {WASI}=require('wasi');"
                         "(async()=>{const w=new WASI({version:'preview1',args:['t'],env:{}});"
                         "const {instance}=await WebAssembly.instantiate(fs.readFileSync(process.argv[1]),w.getImportObject());"
@@ -1094,9 +1115,9 @@
       (print (cat "PASS remset xa-try + Path-C OOM is-major preservation x64: " ox)))
     (run-ok (list "./build/alien" "--target" "aarch64-linux" "--file" src "-O2" "--verify-ir" "--bin" b-a64)
             "compile remset_unwind_ismajor a64")
-    (let ((qemu (sh/which "qemu-aarch64")))
+    (let ((qemu (find-qemu)))
       (if (null qemu)
-        (print "[SKIP] remset_unwind_ismajor aarch64: qemu-aarch64 not found")
+        (skip-check td "remset_unwind_ismajor aarch64: qemu-aarch64 not found")
         (let* ((ra (exec-argv (list "/usr/bin/env" "ALIEN_MAX_HEAP=4194304" qemu b-a64 "--gc-size" "65536")))
                (oa (first-line (nth 1 ra))))
           (if (not (and (fx= (nth 0 ra) 0) (equal oa "E1=1 E2=1 BAD=0")))
@@ -1111,7 +1132,7 @@
          (b-x64 (sh/path-join td "remset_clean_oom_x64"))
          (b-a64 (sh/path-join td "remset_clean_oom_a64"))
          (prlim (sh/which "prlimit"))
-         (qemu (sh/which "qemu-aarch64")))
+         (qemu (find-qemu)))
     (write-file src
       (cat "(def- fill-u8 ((n i64) (acc any)) -> any\n"
            "  (if (fx<= n 0) acc\n"
@@ -1146,7 +1167,7 @@
     (run-ok (list "./build/alien" "--file" src "-O2" "--verify-ir" "--bin" b-x64)
             "compile remset_clean_oom x64")
     (if (null prlim)
-      (print "[SKIP] remset_clean_oom x64: prlimit not found")
+      (skip-check td "remset_clean_oom x64: prlimit not found")
       (let* ((run1 (lambda ((as str) (md str))
                      (exec-argv (list "/usr/bin/env" "ALIEN_GC_STATS=1" prlim
                                     as b-x64 "--gc-size" "65536" "--" md))))
@@ -1171,7 +1192,7 @@
     (run-ok (list "./build/alien" "--target" "aarch64-linux" "--file" src "-O2"
                   "--verify-ir" "--bin" b-a64) "compile remset_clean_oom a64")
     (if (null qemu)
-      (print "[SKIP] remset_clean_oom a64: qemu-aarch64 not found")
+      (skip-check td "remset_clean_oom a64: qemu-aarch64 not found")
       (let* ((runa (lambda ((md str))
                      (exec-argv (list "/usr/bin/env" "ALIEN_GC_STATS=1"
                                     "QEMU_RESERVED_VA=0x2000000"
@@ -1223,7 +1244,7 @@
     (run-ok (list "./build/alien" "--file" src "-O2" "--verify-ir" "--bin" b-x64)
             "compile remset_los2 x64")
     (if (null prlim)
-      (print "[SKIP] remset_los2 x64: prlimit not found")
+      (skip-check td "remset_los2 x64: prlimit not found")
       (let* ((rx (exec-argv (list "/usr/bin/env" "ALIEN_GC_STATS=1" prlim
                                 "--as=20971520" b-x64 "--gc-size" "1048576")))
              (ox (first-line (nth 1 rx))))
@@ -1269,7 +1290,7 @@
     (run-ok (list "./build/alien" "--file" src "-O2" "--verify-ir" "--bin" b-x64)
             "compile remset_alloc_churn x64")
     (if (null prlim)
-      (print "[SKIP] remset_alloc_churn x64: prlimit not found")
+      (skip-check td "remset_alloc_churn x64: prlimit not found")
       (let* ((run1 (lambda ((md str))
                      (exec-argv (list "/usr/bin/env" "ALIEN_GC_STATS=1" prlim
                                     "--as=8388608" b-x64 "--gc-size" "65536" "--" md))))
@@ -1356,7 +1377,7 @@
     (run-ok (list "./build/alien" "--file" src "-O2" "--verify-ir" "--bin" b-x64)
             "compile remset_par x64")
     (if (null prlim)
-      (print "[SKIP] remset_par x64: prlimit not found")
+      (skip-check td "remset_par x64: prlimit not found")
       (let* ((run1 (lambda ((as str) (md str))
                      (exec-argv (list "/usr/bin/env" "ALIEN_GC_STATS=1"
                                     "ALIEN_POOL_MAX_WORKERS=1"
@@ -1431,9 +1452,9 @@
       (print (cat "PASS remset queue-style churn x64 (GC64K + K=1000 5M wall=" (str ms) " ms < 450 ms)")))
     (run-ok (list "./build/alien" "--target" "aarch64-linux" "--file" src "-O2" "--verify-ir" "--bin" b-a64)
             "compile remset_queue a64")
-    (let ((qemu (sh/which "qemu-aarch64")))
+    (let ((qemu (find-qemu)))
       (if (null qemu)
-        (print "[SKIP] remset_queue aarch64: qemu-aarch64 not found")
+        (skip-check td "remset_queue aarch64: qemu-aarch64 not found")
         (let* ((ra (exec-argv (list qemu b-a64 "--gc-size" "65536")))
                (oa (first-line (nth 1 ra))))
           (if (not (and (fx= (nth 0 ra) 0) (equal oa "4")))
@@ -1445,7 +1466,7 @@
             "compile remset_queue wasm32 compact")
     (let ((node (sh/which "node")))
       (if (null node)
-        (print "[SKIP] remset_queue wasm32: node not found")
+        (skip-check td "remset_queue wasm32: node not found")
         (let* ((js (cat "const fs=require('fs');const {WASI}=require('wasi');"
                         "(async()=>{const w=new WASI({version:'preview1',args:['t'],env:{}});"
                         "const {instance}=await WebAssembly.instantiate(fs.readFileSync(process.argv[1]),w.getImportObject());"
@@ -1481,9 +1502,9 @@
       (print (cat "PASS arena_los_vec_writable x64 (-O1/-O2/GC64K --verify-ir): ALLOC_BYTES=" (str ab))))
     (run-ok (list "./build/alien" "--target" "aarch64-linux" "--file" src "-O2" "--verify-ir" "--bin" b-a64)
             "compile alw a64 -O2")
-    (let ((qemu (sh/which "qemu-aarch64")))
+    (let ((qemu (find-qemu)))
       (if (null qemu)
-        (print "[SKIP] arena_los_vec_writable aarch64: qemu-aarch64 not found")
+        (skip-check td "arena_los_vec_writable aarch64: qemu-aarch64 not found")
         (let* ((gar (exec-argv (list "/usr/bin/env" "ALIEN_GC_STATS=1" qemu b-a64 "--gc-size" "65536")))
                (aba (parse-kv-int (cat (nth 1 gar) (nth 2 gar)) "ALLOC_BYTES=")))
           (if (not (and (fx= (nth 0 gar) 0) (equal (first-line (nth 1 gar)) want)))
@@ -1497,7 +1518,7 @@
             "compile alw wasm32 -O2 compact")
     (let ((node (sh/which "node")))
       (if (null node)
-        (print "[SKIP] arena_los_vec_writable wasm32: node not found")
+        (skip-check td "arena_los_vec_writable wasm32: node not found")
         (let* ((js (cat "const fs=require('fs');const {WASI}=require('wasi');"
                         "(async()=>{const p=process.argv[1];"
                         "const w=new WASI({version:'preview1',args:['t'],env:{}});"
@@ -1602,7 +1623,7 @@
                   "--wasm-max-pages" "40" "--gc-size" "65536" "-O2" "--file" wsrc "--out-obj" weh)
             "compile wasm_lib_oom (Wasm EH)")
     (if (null node)
-      (print "[SKIP] wasm_lib_oom recovery: node not found")
+      (skip-check td "wasm_lib_oom recovery: node not found")
       (let* ((js (cat "const fs=require('fs');"
                       "async function run(p,noeh){"
                       "const {instance}=await WebAssembly.instantiate(fs.readFileSync(p),{});"
@@ -2081,7 +2102,8 @@
          (slog (sh/path-join td "thp_strace.log"))
          (glog (sh/path-join td "thp_gc64k_strace.log"))
          (strict (thp-no-skip-p))
-         (qemu (or (sh/find-qemu-aarch64) (sh/which "qemu-aarch64")))
+         (qemu (find-qemu))
+         (a64-ran (if (null qemu) "" ", aarch64"))
          (st (sh/which "strace"))
          (tm (if (sh/exec-p "/usr/bin/time") "/usr/bin/time" nil)))
     (write-file tsrc (src-thp-large-nursery))
@@ -2101,13 +2123,13 @@
                     " o2=" (first-line r2) " gc64k=" (first-line rg))) t))
     (if (null qemu)
       (if strict (error "thp_large_nursery: qemu-aarch64 missing under ALIEN_NO_SKIP=1")
-        (print "[SKIP] thp_large_nursery aarch64 QEMU: qemu-aarch64 not found"))
+        (skip-check td "thp_large_nursery aarch64 QEMU: qemu-aarch64 not found"))
       (let ((ra (run-ok (list qemu ba64) "run thp_large_nursery aarch64 QEMU")))
         (if (not (s/starts-with (first-line ra) "THP-OK"))
           (error (cat "thp_large_nursery aarch64 mismatch: " (first-line ra))) t)))
     (if (null st)
       (if strict (error "thp_large_nursery: strace missing under ALIEN_NO_SKIP=1")
-        (print "[SKIP] thp_large_nursery strace: strace not found"))
+        (skip-check td "thp_large_nursery strace: strace not found"))
       (let* ((rs (exec-argv (list "/usr/bin/env" "ALIEN_GC_STATS=1" st "-e" "trace=madvise" "-o" slog bo2)))
              (gtxt (cat (nth 1 rs) "\n" (nth 2 rs)))
              (maj (parse-kv-int gtxt "MAJOR="))
@@ -2148,15 +2170,210 @@
           ;; vs ~24,749 without THP; < 6000 catches losing THP on any of the 16 MiB LOS, 64 MiB old-gen, or nursery.
           (if (and (fx>= fb0 0) (fx= fb0 fb1) (fx>= mf 6000))
             (error (cat "thp_large_nursery ru_minflt too high with 0 kernel THP fallbacks: " (str mf))) t)
-          (print (cat "PASS thp_large_nursery (x64 -O1/-O2/GC64K, aarch64, MADV_HUGEPAGE, active THP ru_minflt="
+          (print (cat "PASS thp_large_nursery (x64 -O1/-O2/GC64K" a64-ran ", MADV_HUGEPAGE, active THP ru_minflt="
                       (str mf) " fb_delta=" (str (if (fx>= fb0 0) (fx- fb1 fb0) -1)) ")")))
-        (print "PASS thp_large_nursery (x64 -O1/-O2/GC64K, aarch64, MADV_HUGEPAGE + smaps hg=1 verified; host THP inactive in subshell)")))
+        (print (cat "PASS thp_large_nursery (x64 -O1/-O2/GC64K" a64-ran ", MADV_HUGEPAGE + smaps hg=1 verified; host THP inactive in subshell)"))))
     t))
 
+;; Exercise fresh and dirty allocations, and a transfer that fits only when charged by string length.
+(def- src-zero-freeze () -> str
+  (cat
+    "(import str :as s)\n"
+    "(def- freeze ((n i64) (start i64) (stamp i64)) -> str\n"
+    "  (let* (((v !u8-vec) (u8-vec-make n 0))\n"
+    "         ((v !u8-vec) (u8-vec-set v start stamp)))\n"
+    "    (bytes-from-tvec v start (fx- n 262144))))\n"
+    "(def- leaves ((count i64) (xs (list str))) -> (list str)\n"
+    "  (if (fx= count 0) xs (leaves (fx- count 1) (cons (freeze 67239939 0 count) xs))))\n"
+    "(def- sum-leaves ((xs (list str)) (stamp i64) (acc i64)) -> i64\n"
+    "  (if (null xs) acc\n"
+    "    (let ((x (car xs)))\n"
+    "      (if (and (fx= (byte x 0) stamp) (fx= (byte x (fx- (len x) 1)) 0))\n"
+    "        (sum-leaves (cdr xs) (fx+ stamp 1) (fx+ acc (len x))) (error \"bad frozen bytes\")))))\n"
+    "(def- samples ((v u8-vec) (n i64)) -> i64\n"
+    "  (fx+ (u8-vec-ref v 0) (fx+ (u8-vec-ref v (fx/ n 2)) (u8-vec-ref v (fx- n 1)))))\n"
+    "(def- sum-bytes ((v u8-vec) (n i64) (sum i64)) -> i64\n"
+    "  (if (fx= n 0) sum (sum-bytes v (fx- n 1) (fx+ sum (u8-vec-ref v (fx- n 1))))))\n"
+    "(def- rss-kib () -> i64 !fs-ro\n"
+    "  (let* ((text (read-file \"/proc/self/smaps_rollup\")) (p (string-find text \"Rss:\" 0)))\n"
+    "    (if (fx< p 0) (error \"missing Rss\")\n"
+    "      (let* ((st (fx+ p 4)) (en (string-find text \"kB\" st)))\n"
+    "        (int (s/trim (sub text st en)))))))\n"
+    "(def- dirty () -> i64\n"
+    "  (let* ((a (samples (u8-vec-make 16000007 199) 16000007))\n"
+    "         (b (samples (u8-vec-make 16000007 199) 16000007))\n"
+    "         (z (sum-bytes (u8-vec-make 15999999 0) 15999999 0)))\n"
+    "    (if (and (fx= a 597) (fx= b 597)) z (error \"dirty initializer lost\"))))\n"
+    ;; The compiler elides this zero fill because the whole vector is overwritten next.
+    "(def- uninit ((n i64)) -> i64\n"
+    "  (let* (((v !u8-vec) (u8-vec-make n 0)) ((v !u8-vec) (u8-vec-fill v 0 n 37))) (samples v n)))\n"
+    "(def main ((mode str) (n i64) (init i64)) -> i64 (!io !fs-ro)\n"
+    "  (cond\n"
+    "    ((equal mode \"rss\")\n"
+    "     (let* ((v (u8-vec-make n init)) (rss (rss-kib)))\n"
+    "       (if (fx= (samples v n) (fx* 3 init)) (print rss) (error \"bad fresh bytes\"))))\n"
+    ;; Same allocation as "rss" without reading procfs, so the trace also runs where smaps_rollup is missing.
+    "    ((equal mode \"zero-trace\") (print (samples (u8-vec-make n init) n)))\n"
+    "    ((equal mode \"uninit\") (print (uninit n)))\n"
+    "    ((equal mode \"dirty\") (print (dirty)))\n"
+    "    ((equal mode \"rewind\")\n"
+    "     (let* ((d (with-arena (samples (u8-vec-make n 173) n))) (z (samples (u8-vec-make n 0) n)))\n"
+    "       (if (and (fx= d 519) (fx= z 0)) (print z) (error \"bad rewound nursery bytes\"))))\n"
+    "    ((equal mode \"evac-abort\")\n"
+    "     (mv-let (a b) (with-arena\n"
+    "                     (let ((tmp (u8-vec-make 400000 173)))\n"
+    "                       (values (u8-vec-make 100000 (u8-vec-ref tmp 17)) (u8-vec-make 100000 173))))\n"
+    "       (let ((z (sum-bytes (u8-vec-make n 0) n 0)))\n"
+    "         (if (and (fx= (samples a 100000) 519) (fx= (samples b 100000) 519) (fx= z 0))\n"
+    "           (print z) (error \"bad bytes after aborted evacuation\")))))\n"
+    "    ((equal mode \"future\") (let ((xs (leaves 8 nil))) (print (force (future (sum-leaves xs 1 0))))))\n"
+    "    (t (print (sum-leaves (list (freeze 67239939 n 1)) 1 0))))\n"
+    "  0)\n"))
+
+;; Require sparse zero fills for both the nursery and direct LOS relative to a nonzero fill.
+(def- run-zero-rss ((bin str) (n i64)) -> bool (!io !exec)
+  (let ((zero (int (first-line (run-ok (list bin "--call" "main" "--args" (cat "(\"rss\" " (str n) " 0)")) "zero RSS"))))
+        (full (int (first-line (run-ok (list bin "--call" "main" "--args" (cat "(\"rss\" " (str n) " 37)")) "nonzero RSS")))))
+    (if (and (fx> zero 0) (fx>= (fx- full zero) (fx/ n 2048)))
+      t
+      (error (cat "fresh-zero RSS: " (str n) " bytes, zero=" (str zero) " KiB nonzero=" (str full) " KiB")))))
+
+;; Two distinct strings frozen in place, each keeping a 128 KiB unused tail, plus GC churn and content checks. Both
+;; vectors reach the 12 MiB slab threshold of a regular thread, since `force` may run the task on the caller.
+(def- src-capped-pair ((main-src str)) -> str
+  (cat
+    "(def- freeze ((n i64) (byte i64)) -> str\n"
+    "  (let (((v !u8-vec) (u8-vec-make n byte))) (bytes-from-tvec v 0 (fx- n 131072))))\n"
+    "(def- churn ((k i64) (prev any)) -> i64\n"
+    "  (if (fx<= k 0) (if (pairp prev) (int (car prev)) 0)\n"
+    "    (churn (fx- k 1) (cons k (if (pairp prev) (car prev) 0)))))\n"
+    "(def- sum-str ((s str) (i i64) (acc i64)) -> i64\n"
+    "  (if (fx= i (len s)) acc (sum-str s (fx+ i 1) (fx+ acc (byte s i)))))\n"
+    "(def- pack () -> any !actors (future (list (freeze 13000003 7) (freeze 14000019 9))))\n"
+    ;; 12,000,000 pairs outgrow the largest default nursery, so the strings are checked after a collection.
+    "(def- report ((a str) (b str)) -> any !io\n"
+    "  (churn 12000000 nil)\n"
+    "  (print (list (len a) (sum-str a 0 0) (len b) (sum-str b 0 0))))\n"
+    main-src))
+
+;; Unpack both strings in capped receivers. ALIEN_MAX_HEAP turns slabs off in the sender too, so it covers the heap
+;; copy; a sandbox is capped while its sender is not, so it covers the slab copy. Its 26,900,000-byte limit lies
+;; between the pair's logical (26,737,920) and slab (27,000,064) sizes, so charging whole slabs would fail.
+(def- run-capped-pair ((td str) (qemu (? str))) -> bool (!io !fs !exec)
+  (let* ((src (sh/path-join td "capped-pair.aln")) (sb (sh/path-join td "capped-sandbox.aln"))
+         (x64 (sh/path-join td "capped-pair-x64")) (a64 (sh/path-join td "capped-pair-a64"))
+         (cap-env (list "/usr/bin/env" "ALIEN_MAX_HEAP=134217728"))
+         (want "(12868931 90082517 13868947 124820523)"))
+    (write-file src (src-capped-pair
+      "(def main () (!io !actors) (let ((xs (force (pack)))) (report (car xs) (car (cdr xs))) 0))\n"))
+    (write-file sb (src-capped-pair
+      (cat "(def- unpack ((i i64)) -> any (!jit !actors)\n"
+           "  (let ((r (xa-jit-sandbox '((def g (f i) (let ((xs (force f))) (if (fx= i 0) (car xs) (car (cdr xs))))))\n"
+           "                           \"g\" (list (pack) i) \"actors\" 26900000 1000000)))\n"
+           "    (if (eq (at r 0) 'ok) (at r 1) (error (str r)))))\n"
+           "(def main () (!io !jit !actors) (report (unpack 0) (unpack 1)) 0)\n")))
+    (run-ok (list "./build/alien" "-O2" "--verify-ir" "--file" src "--bin" x64) "compile capped pair")
+    (run-ok (list "./build/alien" "--target" "aarch64-linux" "-O2" "--verify-ir" "--file" src "--bin" a64) "compile capped pair a64")
+    (let ((free (exec-argv (list "/usr/bin/env" "ALIEN_GC_STATS=1" x64 "--call" "main")))
+          (cap (run-ok (append cap-env (list x64 "--call" "main")) "capped pair"))
+          (box (run-ok (list "./build/alien-compiler" "--jit-aln" sb "--call" "main") "sandboxed pair"))
+          (arm (if (null qemu) want (run-ok (append cap-env (list qemu a64 "--call" "main")) "capped pair a64"))))
+      (if (not (and (fx= (nth 0 free) 0) (equal (first-line (nth 1 free)) want) (equal (first-line cap) want)
+                    (equal (first-line box) want) (equal (first-line arm) want)
+                    ;; Churn accounts for 288,000,000 bytes; copying the strings instead of freezing adds 26,737,920.
+                    (fx>= (parse-kv-int (nth 2 free) "GC_COLLECTIONS=") 1)
+                    (fx< (parse-kv-int (nth 2 free) "ALLOC_BYTES=") 300000000)))
+        (error (cat "capped pair: free=" (str free) " cap=" cap " sandbox=" box " a64=" arm)) t))))
+
+;; True when an strace log has a MADV_POPULATE_WRITE (23) call of size sz-tok, whether or not the kernel supports it.
+(def- line-has-populate-p ((txt str) (sz-tok str)) -> bool
+  (or (s/contains txt (cat ", " sz-tok ", MADV_POPULATE_WRITE)"))
+    (s/contains txt (cat ", " sz-tok ", 0x17"))
+    (s/contains txt (cat ", " sz-tok ", 23)"))))
+
+;; Trace slab reuse and prefaulting. A third 16 MiB mmap would mean the dirty case only saw new pages. A slab whose
+;; zero fill was elided must still be populated, and a demand-zero slab must not.
+(def- run-slab-traces ((td str) (bin str)) -> bool (!io !fs !exec)
+  (let ((st (sh/which "strace")) (log (sh/path-join td "slab.trace")))
+    (if (null st)
+      (skip-check td "LOS dirty slab map count and uninit populate: strace not found")
+      (let* ((run1 (lambda ((ev str) (args str)) -> str
+                     (first-line (run-ok (list st "-e" ev "-o" log bin "--call" "main" "--args" args) (cat "trace " args)))))
+             (dirty (run1 "trace=mmap" "(\"dirty\" 0 0)")) (dirty-log (read-file log))
+             (uninit (run1 "trace=madvise" "(\"uninit\" 16000007 0)")) (uninit-log (read-file log))
+             (zero (run1 "trace=madvise" "(\"zero-trace\" 16000007 0)")) (zero-log (read-file log)))
+        (if (not (and (equal dirty "0") (fx= (length (s/split-str dirty-log "mmap(NULL, 16777216, ")) 3)))
+          (error (cat "dirty slab reuse must need exactly two slab mmaps: " dirty-log)) t)
+        (if (not (and (equal uninit "111") (line-has-populate-p uninit-log "16003072")))
+          (error (cat "uninit slab lost MADV_POPULATE_WRITE: " uninit-log)) t)
+        (if (or (not (equal zero "0")) (line-has-populate-p zero-log "16003072"))
+          (error (cat "zero slab must stay demand-zero: " zero-log)) t)))))
+
+;; Check one fixture binary (under qemu when `pre` names it) by its output and allocation deltas, not wall time.
+;; rewind-n is a rewound vector size that fits the target's first nursery without a collection.
+(def- check-zero-freeze-bin ((pre (list str)) (bin str) (label str) (rewind-n i64)) -> bool !exec
+  (let* ((run1 (lambda ((env str) (args str)) -> any
+                 (exec-argv (append (list "/usr/bin/env" env) (append pre (list bin "--call" "main" "--args" args))))))
+         (fut (run1 "ALIEN_POOL_MAX_WORKERS=2" "(\"future\" 0 0)"))
+         (uninit (run1 "ALIEN_GC_STATS=1" "(\"uninit\" 16000007 0)"))
+         (dirty (run1 "ALIEN_GC_STATS=1" "(\"dirty\" 0 0)"))
+         (rewind (run1 "ALIEN_GC_STATS=1" (cat "(\"rewind\" " (str rewind-n) " 0)")))
+         (aborted (run1 "ALIEN_GC_STATS=1" "(\"evac-abort\" 2097152 0)"))
+         (retag (run1 "ALIEN_GC_STATS=1" "(\"freeze\" 0 0)"))
+         (copy (run1 "ALIEN_GC_STATS=1" "(\"freeze\" 1 0)"))
+         (ra (parse-kv-int (nth 2 retag) "ALLOC_BYTES="))
+         (ca (parse-kv-int (nth 2 copy) "ALLOC_BYTES=")))
+    (if (not (and (fx= (nth 0 fut) 0) (equal (first-line (nth 1 fut)) "535822360")))
+      (error (cat label " LOS future result: " (str fut))) t)
+    (if (not (and (fx= (nth 0 uninit) 0) (equal (first-line (nth 1 uninit)) "111")))
+      (error (cat label " elided zero fill: " (str uninit))) t)
+    (if (not (and (fx= (nth 0 dirty) 0) (equal (first-line (nth 1 dirty)) "0")
+                  (fx>= (parse-kv-int (nth 2 dirty) "MAJOR=") 1)))
+      (error (cat label " dirty slab reuse: " (str dirty))) t)
+    (if (not (and (fx= (nth 0 rewind) 0) (equal (first-line (nth 1 rewind)) "0")
+                  (fx= (parse-kv-int (nth 2 rewind) "GC_COLLECTIONS=") 0)))
+      (error (cat label " dirty arena rewind: " (str rewind))) t)
+    (if (not (and (fx= (nth 0 aborted) 0) (equal (first-line (nth 1 aborted)) "0")
+                  (fx>= (parse-kv-int (nth 2 aborted) "ALLOC_BYTES=") 2697152)))
+      (error (cat label " dirty arena evacuation scratch: " (str aborted))) t)
+    (if (not (and (fx= (nth 0 retag) 0) (fx= (nth 0 copy) 0) (equal (first-line (nth 1 retag)) "66977795")
+                  (equal (nth 1 retag) (nth 1 copy)) (fx>= ra 0) (fx>= (fx- ca ra) 66977795)))
+      (error (cat label " LOS freeze did not save a copy: " (str retag) " / " (str copy))) t)))
+
+;; Build the zero-fill and freeze fixture for each target, run every check the host supports, and report skips.
+(def- run-zero-freeze ((td str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((src (sh/path-join td "zero-freeze.aln")) (o1 (sh/path-join td "zero-freeze-o1"))
+         (o2 (sh/path-join td "zero-freeze-o2")) (tiny (sh/path-join td "zero-freeze-tiny"))
+         (a64 (sh/path-join td "zero-freeze-a64")) (qemu (find-qemu)) (from (skip-count td)))
+    (write-file src (src-zero-freeze))
+    (run-ok (list "./build/alien" "-O1" "--lib-dir" "lib" "--verify-ir" "--file" src "--bin" o1) "compile zero-freeze -O1")
+    (run-ok (list "./build/alien" "-O2" "--lib-dir" "lib" "--verify-ir" "--file" src "--bin" o2) "compile zero-freeze -O2")
+    (run-ok (list "./build/alien" "-O2" "--lib-dir" "lib" "--verify-ir" "--gc-size" "65536" "--file" src "--bin" tiny)
+      "compile zero-freeze GC64K")
+    (run-ok (list "./build/alien" "--target" "aarch64-linux" "-O2" "--lib-dir" "lib" "--verify-ir" "--file" src "--bin" a64)
+      "compile zero-freeze a64")
+    (if (equal (sh/read-file-or "/proc/self/smaps_rollup" "") "")
+      (skip-check td "LOS fresh-zero RSS: /proc/self/smaps_rollup unavailable")
+      (progn (run-zero-rss o2 8388608) (run-zero-rss o2 16000007)))
+    (run-slab-traces td o2)
+    (let* ((tail (list "--call" "main" "--args" "(\"future\" 0 0)"))
+           (r1 (first-line (run-ok (append (list "/usr/bin/env" "ALIEN_POOL_MAX_WORKERS=2" o1) tail) "LOS future -O1")))
+           (rr (first-line (run-ok (append (list "/usr/bin/env" "ALIEN_POOL_MAX_WORKERS=2" tiny) tail) "LOS future GC64K"))))
+      (if (not (and (equal r1 "535822360") (equal rr r1))) (error (cat "LOS future result: " r1 " / " rr)) t))
+    (check-zero-freeze-bin nil o2 "x86-64" 8388608)
+    (if (null qemu)
+      (skip-check td "LOS zero-freeze aarch64 run: qemu-aarch64 not found")
+      (check-zero-freeze-bin (list qemu) a64 "aarch64" 2097152))
+    (run-capped-pair td qemu)
+    (print-summary td from "LOS dirty reuse, nursery rewind, fresh zero, in-place freeze, future and capped transfer"
+      (if (null qemu) "x86-64" "x86-64, aarch64"))))
+
 ;; Entry point running the full non-moving LOS and ACR sizing multi-target torture suite.
-(def xa-cli-main () (!io !fs !exec !try)
+(def xa-cli-main () (!io !fs !fs-ro !exec !try)
   (sh/with-temp-dir "gc-los-nonmoving"
     (lambda ((td str)) -> i64
+      (write-file (sh/path-join td "skips.log") "")
+      (run-zero-freeze td)
       (let ((core-aln (sh/path-join td "core.aln")))
         (write-file core-aln (cat (src-core-part1) (src-core-part2)))
         (let ((want (run-x64-and-rss td core-aln)))
@@ -2167,5 +2384,6 @@
           (run-arena-los-writable-budget td)
           (run-wasm-lib-oom-and-mapkeys-check td)
           (run-thp-large-nursery-check td)
-          (print "PASS gc_los_nonmoving_test (all targets)")
+          (print-summary td 0 "gc_los_nonmoving_test"
+            (cat "x86-64" (if (null (find-qemu)) "" ", aarch64") (if (null (sh/which "node")) "" ", wasm32")))
           0)))))
