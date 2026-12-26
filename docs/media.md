@@ -285,11 +285,10 @@ Target packaging under [`ext/media_mobile/`](../ext/media_mobile/README.md):
   C11 wrapper ([`amm_core.h`](../ext/media_mobile/core/amm_core.h),
   [`amm_core.c`](../ext/media_mobile/core/amm_core.c)) linking
   [`lib/media_ffi_decode_native.aln`](../lib/media_ffi_decode_native.aln) or
-  [`lib/media_ffi_full_native.aln`](../lib/media_ffi_full_native.aln) (compiled via
-  `build/alien --lib --strict-types --strict-c-abi --lib-prefix amm_`) together with the freestanding Typed
-  Alien-S validation/wire leaf object `amm_core_leaf_s.o`
-  ([`lib/media_core_leaf_s.aln`](../lib/media_core_leaf_s.aln), compiled via
-  `build/alien --alien-s --hidden --target <host> -O2 --verify-ir --out-obj /tmp/amm_core_leaf_s.o`).
+  [`lib/media_ffi_full_native.aln`](../lib/media_ffi_full_native.aln) together with the freestanding Typed
+  Alien-S validation/wire leaf ([`lib/media_core_leaf_s.aln`](../lib/media_core_leaf_s.aln)). The compiler
+  generates the private C headers for both. Use the tested
+  [build commands](../ext/media_mobile/README.md#building).
 - **Apple iOS and macOS ([`ext/media_mobile/ios/`](../ext/media_mobile/ios/), [`ext/media_mobile/Package.swift`](../ext/media_mobile/Package.swift)):** SwiftPM package and reproducible 3-slice `arm64` XCFramework builder (`./ext/media_mobile/ios/build_xcframework.aln`, pass `full` for `AMM_PROFILE=1`). `AlienMediaMeta` exposes raw `icc`/`exif`/`xmp` `Data?` plus typed helpers `hasIcc`, `hasExif`, `hasXmp`, `totalBytes`, `xmpString`, and `exifOrientation`.
 - **Android 15 ([`ext/media_mobile/android/`](../ext/media_mobile/android/)):** Kotlin bindings and 16 KiB page-aligned JNI `.so`/AAR builder (`./ext/media_mobile/android/build_aar.aln`, pass `full` for `AMM_PROFILE=1`). `AlienMedia.MediaMeta` exposes raw `icc`/`exif`/`xmp` `ByteArray?` plus typed helpers `hasIcc`, `hasExif`, `hasXmp`, `totalBytes`, and `xmpUtf8OrNull()`.
 - **Zero-Import Web / Wasm32 ([`ext/media_mobile/web/`](../ext/media_mobile/web/)):**

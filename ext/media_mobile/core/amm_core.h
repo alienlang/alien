@@ -11,6 +11,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
+#error "Alien Mobile Media requires a little-endian target"
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif

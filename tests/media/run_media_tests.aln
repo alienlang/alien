@@ -1498,7 +1498,8 @@
            (rdyn (if (sdk-linux-host-p) (list "-rdynamic") nil))
            (cc-core (sh/exec-cmd (append (list (timeout-path) "180" cc "-std=c11" "-O2" "-DNDEBUG" "-Wall" "-Wextra"
                                                "-Werror" "-Wpedantic" "-D_DEFAULT_SOURCE" "-D_DARWIN_C_SOURCE"
-                                               (cat "-DAMM_PROFILE=" prof) "-Iext/media_mobile/core")
+                                               (cat "-DAMM_PROFILE=" prof) "-Iext/media_mobile/core" (cat "-I" wdir)
+                                               (cat "-I" (sh/path-join wdir (cat "p" prof))))
                                          (append flags (list "-c" "ext/media_mobile/core/amm_core.c" "-o" core-obj))) "")))
       (cond
         ((not (= (at cc-core 0) 0))
@@ -1587,9 +1588,10 @@
                  (sdk-c-run-modes pre nil (sh/path-join wdir "sdk_c_p1") "valgrind_p1" all-m 0))
               0)))))
 
-;; Build the standalone and packaged leaf variants with the same checks as the mobile builds.
+;; Build the standalone and packaged leaf variants, and the C header amm_core.c includes, with the mobile builds' checks.
 (def- sdk-c-leaf ((alien str) (htgt str) (wdir str) (opt str) (name str)) -> (tuple i64 str str) (!fs-ro !exec)
   (sh/exec-cmd (list (timeout-path) "120" alien "--alien-s" "--hidden" "--target" htgt opt "--verify-ir" "--caps" "none"
+                     "--emit-header" (sh/path-join wdir "amm_leaf_s.h")
                      "--file" "lib/media_core_leaf_s.aln" "--out-obj" (sh/path-join wdir name)) ""))
 
 ;; Build the Typed Alien-S atomic context leaf (.als), optionally with --tsan-atomics.
@@ -1598,13 +1600,15 @@
                        (append (if tsan (list "--tsan-atomics") nil)
                                (list "--file" "tests/media/sdk_c_state.als" "--out-obj" (sh/path-join wdir name)))) ""))
 
-;; Builds the per-profile Alien --lib objects, the Pure-Alien driver + worker, and the Typed Alien-S leaves; returns a failure tag or "".
+;; Builds the per-profile Alien --lib objects and native C headers, the Pure-Alien driver + worker, and the Typed Alien-S leaves; returns a failure tag or "".
 (def- sdk-c-objects ((alien str) (htgt str) (wdir str)) -> str (!io !fs-ro !exec)
   (let* ((lib0 (sh/exec-cmd (list (timeout-path) "300" alien "-O2" "--out-obj" (sh/path-join wdir "amm_p0.o") "--lib"
                                   "--strict-types" "--strict-c-abi" "--lib-prefix" "amm_" "--lib-dir" "lib"
+                                  "--emit-header" (sh/path-join wdir "p0/amm_native.h")
                                   "--file" "lib/media_ffi_decode_native.aln") ""))
          (lib1 (sh/exec-cmd (list (timeout-path) "300" alien "-O2" "--out-obj" (sh/path-join wdir "amm_p1.o") "--lib"
                                   "--strict-types" "--strict-c-abi" "--lib-prefix" "amm_" "--lib-dir" "lib"
+                                  "--emit-header" (sh/path-join wdir "p1/amm_native.h")
                                   "--file" "lib/media_ffi_full_native.aln") ""))
          (drv (sh/exec-cmd (list (timeout-path) "180" alien "-O2" "--strict-types" "--verify-ir" "--caps" "ffi,io"
                                  "--target" htgt "--lib-dir" "lib" "--file" "tests/media/sdk_c_driver.aln"
@@ -1669,7 +1673,8 @@
        (progn (print "[SKIP] sdk_c_test: unsupported host target for amm_core_leaf_s.o") (list 0 1)))
       (t
        (let* ((wdir (sh/path-join tmp "sdk_c"))
-              (_ (sh/mkdir-p wdir))
+              (_ (sh/mkdir-p (sh/path-join wdir "p0")))
+              (_ (sh/mkdir-p (sh/path-join wdir "p1")))
               (bad (sdk-c-objects alien htgt wdir)))
          (if (fx> (len bad) 0)
            (progn (print (cat "[FAIL] sdk_c_test: " bad " build failed")) (list 1 0))
@@ -1680,15 +1685,22 @@
                nil)
              r)))))))
 
-;; Verifies Typed Alien-S media core leaves (7 targets, 0 UND, 0 x18/x28, 0 JUMP_SLOT, ASan/UBSan + Valgrind).
-(def- core-leaf-s-check () -> (list i64) (!io !fs-ro !exec)
-  (let* ((r (sh/exec-cmd (list (timeout-path) "180" (alien-run) "--lib-dir" "lib"
-                               "tests/media/core_leaf_s_test.aln") ""))
+;; Runs one native SDK script and requires its exact final record. Returns (failures skips).
+(def- sdk-script-check ((script str) (secs str) (record str)) -> (list i64) (!io !fs-ro !exec)
+  (let* ((r (sh/exec-cmd (list (timeout-path) secs (alien-run) "--lib-dir" "lib" script) ""))
          (rec (terminal-record (at r 1))))
     (show (at r 1) (at r 2))
-    (if (and (= (at r 0) 0) (equal rec "MEDIA_CORE_LEAF_S_OK"))
+    (if (and (= (at r 0) 0) (equal rec record))
       (list 0 (+ (count-skips (at r 1) 0 0) (count-skips (at r 2) 0 0)))
-      (progn (print "[FAIL] tests/media/core_leaf_s_test.aln") (list 1 0)))))
+      (progn (print (cat "[FAIL] " script)) (list 1 0)))))
+
+;; Verifies the core leaves (7 targets, visibility, reserved registers, sanitizers), the documented and packaged SDK
+;; builds, and every failure path of the Android bridge.
+(def- sdk-scripts-check () -> (list i64) (!io !fs-ro !exec)
+  (let ((leaf (sdk-script-check "tests/media/core_leaf_s_test.aln" "180" "MEDIA_CORE_LEAF_S_OK"))
+        (build (sdk-script-check "tests/media/sdk_build_test.aln" "600" "SDK_BUILD_TEST_OK"))
+        (jni (sdk-script-check "tests/media/jni_fault_test.aln" "300" "JNI_FAULT_TEST_OK")))
+    (list (+ (nth 0 leaf) (+ (nth 0 build) (nth 0 jni))) (+ (nth 1 leaf) (+ (nth 1 build) (nth 1 jni))))))
 
 ;; Verifies docs/assets/alien-media-showcase.gif freshness and GIF89a structure via render_showcase_gif.aln --check.
 (def- showcase-gif-check () -> (list i64) (!io !fs-ro !exec)
@@ -1710,7 +1722,7 @@
          (r5s (r5-env-and-sandbox-check alien tmp))
          (r5e (r5-pool-cap-matrix-check alien tmp))
          (sdkc (sdk-c-check alien tmp))
-         (cls (core-leaf-s-check))
+         (cls (sdk-scripts-check))
          (rsl (routing-scale alien tmp full))
          (_ (print "=== wasm32 build and runtime parity check ==="))
          (wpl (run-wasm-parity alien tmp req-wasm-rt))

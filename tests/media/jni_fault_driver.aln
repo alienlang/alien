@@ -1,0 +1,558 @@
+;;; tests/media/jni_fault_driver.aln -- Fault-injection model of the JVM and media core for amm_jni.c.
+;;;
+;;; Supplies the JNI function table and every amm_* function that ext/media_mobile/android/jni/amm_jni.c calls, then runs
+;;; each entry point through every reachable sequence of outcomes: each fallible call can succeed, return NULL, raise an
+;;; exception, or raise one and still return a reference, and malloc and each SDK call can fail. A depth-first search
+;;; over those choices visits every path once. Every path must:
+;;; - release each reference once, and each buffer once through the function that owns its kind, by its exact address;
+;;; - stay inside the bounds of every Java array and read only live buffers;
+;;; - pass the SDK an output record that its init function prepared and that owns nothing;
+;;; - accept an output int array of exactly the length that AlienMedia.kt allocates;
+;;; - call ExceptionCheck after every JNI call that can raise, except a final ThrowNew, and never call the JVM with an
+;;;   exception pending;
+;;; - return NULL whenever an exception is pending.
+;;; Usage: jni_fault <profile 0|1> [--dump]. The last line is `JNI_FAULT_OK profile=<p> paths=<n> sha256=<trace digest>`.
+
+(import mock_jni :as mj)
+
+(extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c ctx-set "sdkb_ctx_ptr_set" ((p i64)) -> i64)
+(extern-c ctx-get "sdkb_ctx_ptr_get" () -> i64)
+(extern-c j-abi "Java_dev_alien_media_AlienMedia_nativeAbiVersion" ((e c-ptr) (c c-ptr)) -> i32)
+(extern-c j-shutdown "Java_dev_alien_media_AlienMedia_nativeShutdown" ((e c-ptr) (c c-ptr)) -> i32)
+(extern-c j-exif "Java_dev_alien_media_AlienMedia_nativeExifOrientation" ((e c-ptr) (c c-ptr) (d c-ptr)) -> i32)
+(extern-c j-decode "Java_dev_alien_media_AlienMedia_nativeDecode"
+          ((e c-ptr) (c c-ptr) (d c-ptr) (ao u32) (m c-ptr)) -> c-ptr)
+(extern-c j-region "Java_dev_alien_media_AlienMedia_nativeDecodeRegion"
+          ((e c-ptr) (c c-ptr) (d c-ptr) (x i32) (y i32) (w i32) (h i32) (m c-ptr)) -> c-ptr)
+(extern-c j-thumb "Java_dev_alien_media_AlienMedia_nativeDecodeThumbnail"
+          ((e c-ptr) (c c-ptr) (d c-ptr) (w i32) (h i32) (ao u32) (m c-ptr)) -> c-ptr)
+(extern-c j-encode "Java_dev_alien_media_AlienMedia_nativeEncode"
+          ((e c-ptr) (c c-ptr) (d c-ptr) (w i32) (h i32) (pf i32) (df i32) (q i32)) -> c-ptr)
+(extern-c j-probe "Java_dev_alien_media_AlienMedia_nativeProbe" ((e c-ptr) (c c-ptr) (d c-ptr) (m c-ptr)) -> void)
+(extern-c j-meta "Java_dev_alien_media_AlienMedia_nativeExtractMeta" ((e c-ptr) (c c-ptr) (d c-ptr)) -> c-ptr)
+
+;; Context block: +0 function table (so the block is the JNIEnv), then the counters below, the choice stack at 256,
+;; the function table at 8192, the SDK buffers at 12288, the SDK error text at 12800, the reference table at 13312, the
+;; buffer table at 14336 and the trace at 16384.
+(def- o-pending () -> i64 8)
+(def- o-unchecked () -> i64 16)
+(def- o-idx () -> i64 24)
+(def- o-n () -> i64 32)
+(def- o-refs () -> i64 40)
+(def- o-live-refs () -> i64 48)
+(def- o-blocks () -> i64 56)
+(def- o-len () -> i64 72)
+(def- o-bad () -> i64 80)
+(def- o-profile () -> i64 88)
+(def- o-exact () -> i64 96)
+(def- o-data-len () -> i64 104)
+(def- o-ints-len () -> i64 112)
+(def- choice-cap () -> i64 400)
+(def- trace-cap () -> i64 65536)
+(def- two31 () -> i64 2147483648)
+;; Java references handed out by the model start here. The three arguments below are caller-owned references.
+(def- ref-base () -> i64 4096)
+(def- arg-data () -> i64 16)
+(def- arg-ints () -> i64 32)
+
+;; Reads and writes one context counter.
+(def- g ((c int) (o i64)) -> i64 !ffi (ffi-read-i64-fx c o))
+(def- s! ((c int) (o i64) (v i64)) -> i64 !ffi (progn (ffi-write-i64 c o v) v))
+(def- add! ((c int) (o i64) (d i64)) -> i64 !ffi (s! c o (fx+ (g c o) d)))
+
+;; Appends text to the trace of the current path.
+(def- tr ((c int) (text str)) -> i64 !ffi
+  (let ((n (g c (o-len))))
+    (if (fx> (fx+ n (len text)) (trace-cap)) (error "jni_fault: trace overflow") nil)
+    (ffi-write-bytes (ffi-ptr-add c (fx+ 16384 n)) (len text) text)
+    (s! c (o-len) (fx+ n (len text)))))
+
+;; Records a broken rule in the trace and fails the path.
+(def- bad ((c int) (why str)) -> i64 !ffi
+  (progn (tr c (cat " VIOLATION[" why "]")) (add! c (o-bad) 1)))
+
+;; Takes the next choice in 0..limit-1, extending the search stack with 0 on first visit.
+(def- pick ((c int) (limit i64)) -> i64 !ffi
+  (let ((i (g c (o-idx))) (at-o (fx+ 256 (fx* 16 (g c (o-idx))))))
+    (if (fx>= i (choice-cap)) (error "jni_fault: choice stack overflow") nil)
+    (if (fx>= i (g c (o-n)))
+      (progn (s! c at-o 0) (s! c (fx+ at-o 8) limit) (s! c (o-n) (fx+ i 1)))
+      nil)
+    (s! c (o-idx) (fx+ i 1))
+    (g c at-o)))
+
+;; Advances the stack to the next unvisited path; false once every path has run.
+(def- next-path ((c int)) -> bool !ffi
+  (let ((n (g c (o-n))))
+    (if (fx<= n 0)
+      nil
+      (let* ((at-o (fx+ 256 (fx* 16 (fx- n 1)))) (v (fx+ (g c at-o) 1)))
+        (if (fx< v (g c (fx+ at-o 8)))
+          (progn (s! c at-o v) t)
+          (progn (s! c (o-n) (fx- n 1)) (next-path c)))))))
+
+;; Checks the rules for a JNI call that is not allowed while an exception is pending or unchecked.
+(def- enter ((c int) (name str)) -> i64 !ffi
+  (progn
+    (if (fx= (g c (o-pending)) 1) (bad c (cat name " with a pending exception")) nil)
+    (if (fx> (g c (o-unchecked)) 0) (bad c (cat name " before ExceptionCheck")) nil)
+    (s! c (o-unchecked) 1)))
+
+;; Table word of reference k: 0 once deleted, else 1 plus the array length (0 for a class).
+(def- ref-slot ((k i64)) -> i64 (fx+ 13312 (fx* 8 k)))
+
+;; Creates a live local reference to an array of n elements.
+(def- new-ref ((c int) (n i64)) -> i64 !ffi
+  (let ((k (g c (o-refs))))
+    (if (fx>= k 128) (error "jni_fault: too many references") nil)
+    (s! c (ref-slot k) (fx+ n 1))
+    (s! c (o-refs) (fx+ k 1))
+    (add! c (o-live-refs) 1)
+    (fx+ (ref-base) k)))
+
+;; Index of a reference made on this path, or -1.
+(def- ref-index ((c int) (r int)) -> i64 !ffi
+  (if (and (fixnump r)
+        (fx>= r (ref-base))
+        (fx< r (fx+ (ref-base) (g c (o-refs)))))
+    (fx- r (ref-base))
+    -1))
+
+;; True for a caller-owned argument or a live reference of this path.
+(def- live-ref-p ((c int) (r int)) -> bool !ffi
+  (or (= r (arg-data)) (= r (arg-ints))
+      (let ((k (ref-index c r))) (and (fx>= k 0) (fx> (g c (ref-slot k)) 0)))))
+
+;; Fails the path when a call uses NULL or a deleted reference.
+(def- need-ref ((c int) (r int)) -> i64 !ffi
+  (if (live-ref-p c r) 0 (bad c "dead reference")))
+
+;; Fails the path when elements off..off+n-1 are not all inside array r. A caller's array has length 0 until the bridge
+;; asks for its length.
+(def- need-range ((c int) (r int) (off i64) (n i64)) -> i64 !ffi
+  (let* ((k (ref-index c r))
+         (size (cond ((= r (arg-data)) (g c (o-data-len))) ((= r (arg-ints)) (g c (o-ints-len)))
+                     ((fx>= k 0) (fx- (g c (ref-slot k)) 1)) (t -1))))
+    (if (and (fx>= off 0) (fx>= n 0) (fx<= (fx+ off n) size)) 0 (bad c "outside the Java array"))))
+
+;; Outcome of a call that returns a reference to n elements: success, plain NULL, exception with NULL, or exception with a
+;; reference.
+(def- ref-result ((c int) (n i64)) -> i64 !ffi
+  (let ((k (pick c 4)))
+    (if (fx>= k 2) (s! c (o-pending) 1) nil)
+    (let ((r (if (or (fx= k 0) (fx= k 3)) (new-ref c n) 0)))
+      (tr c (cat "->" (str r) (if (fx>= k 2) "!" "") ";"))
+      r)))
+
+;; Outcome of a void call: success or an exception.
+(def- void-result ((c int)) -> i64 !ffi
+  (if (fx= (pick c 2) 1) (progn (s! c (o-pending) 1) (tr c "!;")) (tr c ";")))
+
+;; Comma-separated n signed 32-bit values at p.
+(def- ints-text ((p int) (i i64) (n i64) (acc str)) -> str !ffi
+  (if (fx>= i n) acc (ints-text p (fx+ i 1) n (cat acc (if (fx= i 0) "" ",") (str (ffi-read-i32 p (fx* 4 i)))))))
+
+;; Weighted sum of n bytes at p, enough to notice a wrong pointer, offset or length.
+(def- span-sum ((p int) (i i64) (n i64) (acc i64)) -> i64 !ffi
+  (if (fx>= i n) acc (span-sum p (fx+ i 1) n (fx+ acc (fx* (fx+ i 1) (ffi-read-u8 p i))))))
+
+;; C string at p, or a marker for NULL.
+(def- ctext ((p int)) -> str !ffi
+  (if (ffi-ptr-null? p) "NULL" (let ((r (ffi-read-cstr p 4096))) (if (null r) "UNTERMINATED" r))))
+
+;; JNI table entries.
+(def jm-exception-check ((c int)) -> i64 !ffi (progn (s! c (o-unchecked) 0) (g c (o-pending))))
+(def jm-find-class ((c int) (name int)) -> int !ffi
+  (progn (enter c "FindClass") (tr c (cat " FindClass " (ctext name))) (ref-result c 0)))
+(def jm-throw-new ((c int) (cls int) (msg int)) -> i64 !ffi
+  (progn
+    (enter c "ThrowNew") (s! c (o-unchecked) 2)
+    (need-ref c cls)
+    (if (and (fx>= (string-find (ctext msg) "must have length" 0) 0) (fx>= (g c (o-ints-len)) (g c (o-exact))))
+      (bad c "rejected an int array of sufficient length")
+      nil)
+    (tr c (cat " ThrowNew " (str cls) " \"" (ctext msg) "\""))
+    (let ((k (pick c 3)))
+      (if (fx= k 1) nil (s! c (o-pending) 1))
+      (tr c
+        (cat "->"
+          (cond
+            ((fx= k 0) "0")
+            ((fx= k 1) "-1")
+            (t "-1!"))
+          ";"))
+      (if (fx= k 0) 0 -1))))
+(def jm-delete-local-ref ((c int) (r int)) -> i64 !ffi
+  (progn
+    (tr c (cat " DeleteLocalRef " (str r) ";"))
+    (if (and (fx>= (ref-index c r) 0) (live-ref-p c r))
+      (progn (s! c (ref-slot (ref-index c r)) 0) (add! c (o-live-refs) -1))
+      (bad c "DeleteLocalRef of a dead reference"))))
+;; Lengths of the output int array: exactly what AlienMedia.kt allocates, one short, and spare room. Lengths of the data
+;; array: ordinary, one byte, empty, negative and one above the limit. Either call can also raise an exception.
+(def jm-get-array-length ((c int) (a int)) -> i64 !ffi
+  (progn
+    (enter c "GetArrayLength") (need-ref c a)
+    (let* ((ints (= a (arg-ints))) (full (if ints (g c (o-exact)) 5)) (k (pick c (if ints 7 6)))
+           (n (cond ((fx= k 1) 0) ((fx= k 2) -1) ((fx= k 3) 67108865)
+                    ((fx= k 4) (if ints (fx- full 1) 1)) ((fx= k 6) (fx+ full 1)) (t full))))
+      (if (fx= k 5) (s! c (o-pending) 1) (s! c (if ints (o-ints-len) (o-data-len)) n))
+      (tr c (cat " GetArrayLength " (str a) "->" (str n) (if (fx= k 5) "!" "") ";"))
+      n)))
+(def jm-new-object-array ((c int) (n i64) (cls int) (init int)) -> int !ffi
+  (progn (enter c "NewObjectArray") (need-ref c cls)
+         (tr c (cat " NewObjectArray " (str n) "," (str cls) "," (str init))) (ref-result c n)))
+(def jm-set-object-array-element ((c int) (a int) (i i64) (v int)) -> i64 !ffi
+  (progn (enter c "SetObjectArrayElement") (need-ref c a) (need-ref c v) (need-range c a i 1)
+         (tr c (cat " SetObjectArrayElement " (str a) "[" (str i) "]=" (str v))) (void-result c)))
+(def jm-new-byte-array ((c int) (n i64)) -> int !ffi
+  (progn (enter c "NewByteArray") (tr c (cat " NewByteArray " (str n))) (ref-result c n)))
+(def jm-get-byte-array-region ((c int) (a int) (off i64) (n i64) (buf int)) -> i64 !ffi
+  (progn
+    (enter c "GetByteArrayRegion") (need-ref c a) (need-range c a off n)
+    (tr c (cat " GetByteArrayRegion " (str a) "," (str off) "," (str n)))
+    (if (span-live-p c buf n (k-heap)) (fill-seq buf 0 (if (fx< n 64) n 64) 1) (bad c "copy into a dead buffer"))
+    (void-result c)))
+(def jm-set-byte-array-region ((c int) (a int) (off i64) (n i64) (buf int)) -> i64 !ffi
+  (progn
+    (enter c "SetByteArrayRegion") (need-ref c a) (need-range c a off n)
+    (tr c (cat " SetByteArrayRegion " (str a) "," (str off) "," (str n) ",sum="
+               (if (span-live-p c buf n 0) (str (span-sum buf 0 n 0)) "?")))
+    (if (span-live-p c buf n 0) nil (bad c "copy from a dead buffer"))
+    (void-result c)))
+(def jm-set-int-array-region ((c int) (a int) (off i64) (n i64) (buf int)) -> i64 !ffi
+  (progn
+    (enter c "SetIntArrayRegion") (need-ref c a) (need-range c a off n)
+    (tr c (cat " SetIntArrayRegion " (str a) "," (str off) "," (str n) ",[" (ints-text buf 0 n "") "]"))
+    (void-result c)))
+
+;; Writes bytes v, v+1, v+2... at p.
+(def- fill-seq ((p int) (i i64) (n i64) (v i64)) -> i64 !ffi
+  (if (fx>= i n) 0 (progn (ffi-write-u8 p i (fx+ v i)) (fill-seq p (fx+ i 1) n v))))
+
+;; A C size as a fixnum, or -1 when it is too large to be one.
+(def- small ((n int)) -> i64 (if (fixnump n) n -1))
+
+;; Buffer kinds, named by the function that must release them.
+(def- k-image () -> i64 1)
+(def- k-buffer () -> i64 2)
+(def- k-meta () -> i64 3)
+(def- k-heap () -> i64 4)
+
+;; Table entry of buffer k: address, size and kind. The kind is negated once the buffer is released.
+(def- block ((k i64)) -> i64 (fx+ 14336 (fx* 24 k)))
+(def- block-addr ((c int) (k i64)) -> int !ffi (ffi-read-ptr c (block k)))
+(def- block-size ((c int) (k i64)) -> i64 !ffi (g c (fx+ (block k) 8)))
+(def- block-kind ((c int) (k i64)) -> i64 !ffi (g c (fx+ (block k) 16)))
+
+;; Records an outstanding buffer and returns its address. Entries last for the whole path, so a second release is seen.
+(def- track ((c int) (p int) (n i64) (kind i64)) -> int !ffi
+  (let ((k (g c (o-blocks))))
+    (if (fx>= k 8) (error "jni_fault: too many buffers") nil)
+    (ffi-write-ptr c (block k) p) (s! c (fx+ (block k) 8) n) (s! c (fx+ (block k) 16) kind)
+    (s! c (o-blocks) (fx+ k 1))
+    p))
+
+;; Newest buffer at or before k that contains address p, or -1. The allocator may reuse an address, so newer ones win.
+(def- block-of ((c int) (p int) (k i64)) -> i64 !ffi
+  (cond ((or (fx< k 0) (not (fixnump p))) -1)
+        ((and (>= p (block-addr c k)) (< p (+ (block-addr c k) (block-size c k)))) k)
+        (t (block-of c p (fx- k 1)))))
+
+;; True when the n bytes at p lie inside one live buffer: the heap copy, or an SDK result when kind is 0.
+(def- span-live-p ((c int) (p int) (n i64) (kind i64)) -> bool !ffi
+  (let ((k (block-of c p (fx- (g c (o-blocks)) 1))))
+    (and (fx>= k 0) (fx>= n 0) (<= (+ p n) (+ (block-addr c k) (block-size c k)))
+         (if (fx= kind 0) (and (fx> (block-kind c k) 0) (fx< (block-kind c k) (k-heap))) (fx= (block-kind c k) kind)))))
+
+;; Releases the buffer at p through the function named what. Returns 0, or 1 after recording why p is not releasable.
+(def- release ((c int) (what str) (p int) (kind i64)) -> i64 !ffi
+  (let* ((k (block-of c p (fx- (g c (o-blocks)) 1)))
+         (why (cond ((fx< k 0) "of an unknown pointer")
+                    ((not (= p (block-addr c k))) "of an interior pointer")
+                    ((fx< (block-kind c k) 0) "of a released buffer")
+                    ((not (fx= (block-kind c k) kind)) "of a buffer it does not own")
+                    (t ""))))
+    (if (equal why "")
+      (progn (tr c (cat " " what " #" (str k) ";")) (s! c (fx+ (block k) 16) (fx- 0 kind)) 0)
+      (progn (bad c (cat what " " why)) 1))))
+
+;; Number of buffers never released.
+(def- live-blocks ((c int) (k i64) (n i64)) -> i64 !ffi
+  (if (fx>= k (g c (o-blocks))) n (live-blocks c (fx+ k 1) (if (fx> (block-kind c k) 0) (fx+ n 1) n))))
+
+;; malloc and free for amm_jni.c (see the prelude in jni_fault_test.aln). A bad free is recorded and not carried out.
+(def jm-malloc ((n int)) -> int !ffi
+  (let* ((c (ctx-get)) (k (pick c 2)))
+    (tr c (cat " malloc " (str n) (if (fx= k 0) ";" "->NULL;")))
+    (if (fx= k 0) (track c (c-malloc n) (small n) (k-heap)) 0)))
+(def jm-free ((p int)) -> i64 !ffi
+  (if (ffi-ptr-null? p) 0 (progn (if (fx= (release (ctx-get) "free" p (k-heap)) 0) (c-free p) nil) 0)))
+(export-c "jm_malloc" jm-malloc ((n u64)) -> c-ptr)
+(export-c "jm_free" jm-free ((p c-ptr)) -> void)
+
+;; An SDK result of n bytes with contents of its own. Buffers are 64 bytes apart, so no two of them touch.
+(def- own! ((c int) (n i64) (kind i64)) -> int !ffi
+  (let* ((k (g c (o-blocks))) (p (ffi-ptr-add c (fx+ 12288 (fx* 64 k)))))
+    (fill-seq p 0 n (fx* 16 (fx+ k 1)))
+    (track c p n kind)))
+
+;; Frees an SDK result and overwrites it. Freeing NULL does nothing, so it is not traced.
+(def- disown ((c int) (what str) (p int) (kind i64)) -> i64 !ffi
+  (if (ffi-ptr-null? p) 0
+    (let ((n (block-size c (block-of c p (fx- (g c (o-blocks)) 1)))))
+      (if (fx= (release c what p kind) 0) (progn (ffi-memset p 238 n) 0) 0))))
+
+;; Applies the SDK's own admission rule to an output record of `size` bytes: struct_size is set, and each of the `owned`
+;; pointers at +8, +24 and +40 is NULL.
+(def- need-record ((c int) (p int) (size i64) (owned i64)) -> i64 !ffi
+  (progn
+    (if (fx= (ffi-read-i32 p 0) size) nil (bad c "output record not initialized"))
+    (if (or (and (fx>= owned 1) (not (ffi-ptr-null? (ffi-read-ptr p 8))))
+            (and (fx>= owned 3) (or (not (ffi-ptr-null? (ffi-read-ptr p 24))) (not (ffi-ptr-null? (ffi-read-ptr p 40))))))
+      (bad c "output record already owns a buffer")
+      0)))
+
+;; Logs an SDK call with its input and scalar arguments, then picks success (0..oks-1) or an error code. Calls that the
+;; decode-only profile disables can only fail. Returns the success variant, or -code.
+(def- sdk-call ((c int) (name str) (in int) (n int) (args str) (oks i64) (full-only bool)) -> i64 !ffi
+  (let* ((none (ffi-ptr-null? in))
+         (good (and (not none) (fixnump n) (span-live-p c in (small n) (k-heap))))
+         (disabled (and full-only (fx= (g c (o-profile)) 0))))
+    (if (or good (and none disabled)) nil (bad c (cat name " input is not a live copy")))
+    (tr c (cat " " name "(" (str n) ",sum=" (if good (str (span-sum in 0 (small n) 0)) "-1") args ")"))
+    (let* ((k (pick c (fx+ (if disabled 0 oks) 3)))
+           (e (if disabled k (fx- k oks)))
+           (r (cond ((fx< e 0) k) ((fx= e 0) -7) ((fx= e 1) -4) (t -8))))
+      (tr c (cat "=" (str r) ";"))
+      r)))
+
+;; Shared scalar text for the limits record: default size, or a marker for NULL, and the auto_orient byte.
+(def- lim-text ((lim int)) -> str !ffi
+  (if (ffi-ptr-null? lim) ",lim=NULL"
+    (cat ",lim=" (str (ffi-read-u32 lim 0)) "/" (str (ffi-read-u32 lim 40)) "/ao" (str (ffi-read-u8 lim 44)))))
+
+;; Clears an ABI record and stores its size word.
+(def- init-rec ((p int) (n i64)) -> i64 !ffi (progn (ffi-memset p 0 n) (ffi-write-i32 p 0 n) 0))
+
+;; AmmImage outcomes: valid, width or pixel format above jint, output above 2 GiB, NULL with a length, empty, and height
+;; above jint.
+(def- image-out ((c int) (r i64) (out int)) -> i64 !ffi
+  (if (fx< r 0) (fx- 0 r)
+    (progn
+      (if (or (fx= r 4) (fx= r 5)) nil (ffi-write-ptr out 8 (own! c 8 (k-image))))
+      (ffi-write-i64 out 16 (cond ((fx= r 3) (two31)) ((fx= r 5) 0) (t 8)))
+      (ffi-write-i32 out 24 (if (fx= r 1) (fx- 0 (two31)) 4))
+      (ffi-write-i32 out 28 (if (fx= r 6) (fx- 0 (two31)) 2)) (ffi-write-u8 out 32 1)
+      (ffi-write-i32 out 36 (if (fx= r 2) -1 1))
+      (ffi-write-u8 out 40 6) (ffi-write-u8 out 41 1) 0)))
+
+(def jm-decode ((in int) (n int) (lim int) (out int)) -> i64 !ffi
+  (let ((c (ctx-get))) (need-record c out 48 1) (image-out c (sdk-call c "decode" in n (lim-text lim) 7 nil) out)))
+(def jm-region ((in int) (n int) (x i64) (y i64) (w i64) (h i64) (lim int) (out int)) -> i64 !ffi
+  (let ((c (ctx-get)))
+    (need-record c out 48 1)
+    (image-out c (sdk-call c "region" in n (cat "," (str x) "," (str y) "," (str w) "," (str h) (lim-text lim)) 7 t) out)))
+(def jm-thumb ((in int) (n int) (w i64) (h i64) (lim int) (out int)) -> i64 !ffi
+  (let ((c (ctx-get)))
+    (need-record c out 48 1)
+    (image-out c (sdk-call c "thumb" in n (cat "," (str w) "," (str h) (lim-text lim)) 7 t) out)))
+(def jm-encode ((in int) (n int) (w i64) (h i64) (pf i64) (df i64) (q i64) (lim int) (ob int) (ol int)) -> i64 !ffi
+  (let* ((c (ctx-get))
+         (r (sdk-call c "encode" in n (cat "," (str w) "," (str h) "," (str pf) "," (str df) "," (str (fxand q 255)) (lim-text lim)) 4 t)))
+    (if (or (fx= r 2) (fx= r 3) (fx= r -7) (fx= (g c (o-profile)) 0)) nil (ffi-write-ptr ob 0 (own! c 8 (k-buffer))))
+    (ffi-write-i64 ol 0 (cond ((fx< r 0) 0) ((fx= r 1) (two31)) ((fx= r 3) 0) (t 8)))
+    (if (fx< r 0) (fx- 0 r) 0)))
+(def jm-probe ((in int) (n int) (out int)) -> i64 !ffi
+  (let* ((c (ctx-get)) (_ (need-record c out 24 0)) (r (sdk-call c "probe" in n "" 4 t)))
+    (if (fx< r 0) (fx- 0 r)
+      (progn
+        (ffi-write-i32 out 4 (if (fx= r 1) -1 4)) (ffi-write-i32 out 8 (if (fx= r 2) -1 640))
+        (ffi-write-i32 out 12 (if (fx= r 3) -1 480)) (ffi-write-u8 out 16 3) (ffi-write-u8 out 17 8)
+        (ffi-write-u8 out 18 (if (fx= r 0) 1 0)) (ffi-write-u8 out 19 1) (ffi-write-u8 out 20 6) 0))))
+
+;; Stores one metadata span; a NULL or empty span is skipped by the bridge.
+(def- meta-slot ((c int) (out int) (i i64) (has bool) (n i64)) -> i64 !ffi
+  (progn
+    (if has (ffi-write-ptr out (fx+ 8 (fx* 16 i)) (own! c 5 (k-meta))) nil)
+    (ffi-write-i64 out (fx+ 16 (fx* 16 i)) n) 0))
+;; AmmMeta outcomes: all spans, EXIF only, none, NULL with a length and empty with a pointer, and one span above 2 GiB.
+(def jm-extract-meta ((in int) (n int) (out int)) -> i64 !ffi
+  (let* ((c (ctx-get)) (_ (need-record c out 56 3))
+         (r (sdk-call c "meta" in n "" 5 t)))
+    (if (or (fx= r 2) (fx= r -7) (fx= r -4) (fx= (g c (o-profile)) 0))
+      nil
+      (progn
+        (meta-slot c
+          out
+          0
+          (or (fx= r 0) (fx= r 4))
+          (cond
+            ((fx= r 1) 0)
+            ((fx= r 3) 5)
+            (t 3)))
+        (meta-slot c out 1 t (if (fx= r 3) 0 4))
+        (meta-slot c
+          out
+          2
+          (or (fx= r 0) (fx= r 4))
+          (cond
+            ((fx= r 4) (two31))
+            ((fx= r 0) 5)
+            (t 0)))))
+    (if (fx< r 0) (fx- 0 r) 0)))
+(def jm-exif ((in int) (n int) (out int)) -> i64 !ffi
+  (let* ((c (ctx-get)) (r (sdk-call c "exif" in n "" 1 nil)))
+    (if (fx< r 0) (fx- 0 r) (progn (ffi-write-u8 out 0 6) 0))))
+(export-c "amm_decode" jm-decode ((in c-ptr) (n u64) (lim c-ptr) (out c-ptr)) -> i32)
+(export-c "amm_decode_region" jm-region
+          ((in c-ptr) (n u64) (x u32) (y u32) (w u32) (h u32) (lim c-ptr) (out c-ptr)) -> i32)
+(export-c "amm_decode_thumbnail" jm-thumb ((in c-ptr) (n u64) (w u32) (h u32) (lim c-ptr) (out c-ptr)) -> i32)
+(export-c "amm_encode" jm-encode
+          ((in c-ptr) (n u64) (w u32) (h u32) (pf u32) (df u32) (q u32) (lim c-ptr) (ob c-ptr) (ol c-ptr)) -> i32)
+(export-c "amm_probe" jm-probe ((in c-ptr) (n u64) (out c-ptr)) -> i32)
+(export-c "amm_extract_meta" jm-extract-meta ((in c-ptr) (n u64) (out c-ptr)) -> i32)
+(export-c "amm_exif_orientation" jm-exif ((in c-ptr) (n u64) (out c-ptr)) -> i32)
+
+;; Record initializers, releases, the diagnostic, and the two argument-free entry points.
+(def jm-image-init ((p int)) -> i64 !ffi (init-rec p 48))
+(def jm-probe-init ((p int)) -> i64 !ffi (init-rec p 24))
+(def jm-meta-init ((p int)) -> i64 !ffi (init-rec p 56))
+(def jm-image-free ((p int)) -> i64 !ffi (progn (disown (ctx-get) "image_free" (ffi-read-ptr p 8) (k-image)) (init-rec p 48)))
+(def jm-buffer-free ((p int)) -> i64 !ffi (disown (ctx-get) "buffer_free" p (k-buffer)))
+(def jm-meta-free ((p int)) -> i64 !ffi
+  (let ((c (ctx-get)))
+    (disown c "meta_free icc" (ffi-read-ptr p 8) (k-meta)) (disown c "meta_free exif" (ffi-read-ptr p 24) (k-meta))
+    (disown c "meta_free xmp" (ffi-read-ptr p 40) (k-meta)) (init-rec p 56)))
+(def jm-last-error () -> int !ffi (progn (tr (ctx-get) " last_error;") (ffi-ptr-add (ctx-get) 12800)))
+(def jm-abi () -> i64 1)
+(def jm-shutdown () -> i64 !ffi (let* ((c (ctx-get)) (k (pick c 2))) (tr c " shutdown;") (fx* k 8)))
+(export-c "amm_image_init" jm-image-init ((p c-ptr)) -> void)
+(export-c "amm_probe_init" jm-probe-init ((p c-ptr)) -> void)
+(export-c "amm_meta_init" jm-meta-init ((p c-ptr)) -> void)
+(export-c "amm_image_free" jm-image-free ((p c-ptr)) -> void)
+(export-c "amm_buffer_free" jm-buffer-free ((p c-ptr)) -> void)
+(export-c "amm_meta_free" jm-meta-free ((p c-ptr)) -> void)
+(export-c "amm_last_error" jm-last-error () -> c-ptr)
+(export-c "amm_abi_version" jm-abi () -> u32)
+(export-c "amm_shutdown" jm-shutdown () -> i32)
+
+;; Installs the 11 callbacks at their specification slots. Every other slot stays NULL, so an unexpected call crashes.
+(def- install ((c int)) -> i64 !ffi
+  (let ((v (ffi-ptr-add c 8192)))
+    (ffi-write-ptr c 0 v)
+    (ffi-write-ptr v (fx* 8 (mj/jni-slot "FindClass")) (ffi-callback jm-find-class ((c c-ptr) (n c-ptr)) -> c-ptr))
+    (ffi-write-ptr v (fx* 8 (mj/jni-slot "ThrowNew")) (ffi-callback jm-throw-new ((c c-ptr) (k c-ptr) (m c-ptr)) -> i32))
+    (ffi-write-ptr v (fx* 8 (mj/jni-slot "DeleteLocalRef")) (ffi-callback jm-delete-local-ref ((c c-ptr) (r c-ptr)) -> void))
+    (ffi-write-ptr v (fx* 8 (mj/jni-slot "GetArrayLength")) (ffi-callback jm-get-array-length ((c c-ptr) (a c-ptr)) -> i32))
+    (ffi-write-ptr v (fx* 8 (mj/jni-slot "NewObjectArray"))
+                   (ffi-callback jm-new-object-array ((c c-ptr) (n i32) (k c-ptr) (i c-ptr)) -> c-ptr))
+    (ffi-write-ptr v (fx* 8 (mj/jni-slot "SetObjectArrayElement"))
+                   (ffi-callback jm-set-object-array-element ((c c-ptr) (a c-ptr) (i i32) (x c-ptr)) -> void))
+    (ffi-write-ptr v (fx* 8 (mj/jni-slot "NewByteArray")) (ffi-callback jm-new-byte-array ((c c-ptr) (n i32)) -> c-ptr))
+    (ffi-write-ptr v (fx* 8 (mj/jni-slot "GetByteArrayRegion"))
+                   (ffi-callback jm-get-byte-array-region ((c c-ptr) (a c-ptr) (o i32) (n i32) (b c-ptr)) -> void))
+    (ffi-write-ptr v (fx* 8 (mj/jni-slot "SetByteArrayRegion"))
+                   (ffi-callback jm-set-byte-array-region ((c c-ptr) (a c-ptr) (o i32) (n i32) (b c-ptr)) -> void))
+    (ffi-write-ptr v (fx* 8 (mj/jni-slot "SetIntArrayRegion"))
+                   (ffi-callback jm-set-int-array-region ((c c-ptr) (a c-ptr) (o i32) (n i32) (b c-ptr)) -> void))
+    (ffi-write-ptr v (fx* 8 (mj/jni-slot "ExceptionCheck")) (ffi-callback jm-exception-check ((c c-ptr)) -> u32))
+    0))
+
+;; Calls one entry point. `a` holds its scalar arguments, d the data array and m the output int array.
+(def- call-entry ((c int) (op str) (a (vec i64)) (d int) (m int)) -> int !ffi
+  (cond
+    ((equal op "abi") (j-abi c 0))
+    ((equal op "shutdown") (j-shutdown c 0))
+    ((equal op "exif") (j-exif c 0 d))
+    ((equal op "decode") (j-decode c 0 d (at a 0) m))
+    ((equal op "region") (j-region c 0 d (at a 0) (at a 1) (at a 2) (at a 3) m))
+    ((equal op "thumb") (j-thumb c 0 d (at a 0) (at a 1) (at a 2) m))
+    ((equal op "encode") (j-encode c 0 d (at a 0) (at a 1) (at a 2) (at a 3) (at a 4)))
+    ((equal op "probe") (progn (j-probe c 0 d m) 0))
+    (t (j-meta c 0 d))))
+
+;; Runs the current path of one scenario and returns its trace, with every ownership and result rule checked.
+(def- run-path ((c int) (op str) (a (vec i64)) (d int) (m int) (pend i64)) -> str !ffi
+  (progn
+    (ffi-memset (ffi-ptr-add c 8) 0 16) (ffi-memset (ffi-ptr-add c (o-refs)) 0 48)
+    (s! c (o-idx) 0) (s! c (o-pending) pend)
+    (s! c (o-exact) (if (equal op "probe") 8 6)) (s! c (o-data-len) 0) (s! c (o-ints-len) 0)
+    (let* ((r (call-entry c op a d m))
+           (scalar (or (equal op "abi") (equal op "shutdown") (equal op "exif")))
+           (held (if (and (not scalar) (not (= r 0))) 1 0)))
+      (tr c (cat " return " (str r) (if (fx= (g c (o-pending)) 1) " pending" "")))
+      (if (fx= held 1) (need-ref c r) nil)
+      (if (fx= (g c (o-unchecked)) 1) (bad c "returned without ExceptionCheck") nil)
+      (if (fx= (g c (o-live-refs)) held) nil (bad c "leaked local reference"))
+      (if (fx= (live-blocks c 0 0) 0) nil (bad c "leaked buffer"))
+      (if (and (fx= (g c (o-pending)) 1) (fx= held 1)) (bad c "result returned with a pending exception") nil)
+      (if (and (equal op "exif") (fx= (g c (o-pending)) 1) (not (= r 1))) (bad c "exif result with a pending exception") nil)
+      (ffi-read-str (ffi-ptr-add c 16384) (g c (o-len))))))
+
+;; Totals over all paths so far: path count, broken rules, and the running SHA-256 of every trace.
+(defstruct Tally (paths i64) (bad i64) (digest str))
+
+;; An entry point and its scalar arguments.
+(defstruct Scenario (op str) (args (vec i64)))
+
+;; Runs every path of one scenario.
+(def- run-scenario ((c int) (label str) (op str) (a (vec i64)) (d int) (m int) (pend i64) (dump bool) (st Tally)) -> Tally (!ffi !io)
+  (let* ((text (cat label (run-path c op a d m pend))) (nbad (g c (o-bad)))
+         (st2 (make-Tally (fx+ (Tally-paths st) 1) (fx+ (Tally-bad st) nbad) (sha256 (cat (Tally-digest st) text "\n")))))
+    (if (or dump (fx> nbad 0)) (print text) nil)
+    (if (next-path c) (run-scenario c label op a d m pend dump st2) st2)))
+
+;; One scenario per scalar argument set, crossed with NULL arrays and an exception that is already pending.
+(def- run-variants ((c int) (op str) (a (vec i64)) (i i64) (dump bool) (st Tally)) -> Tally (!ffi !io)
+  (if (fx>= i 8) st
+    (let ((d (if (fx= (fxand i 1) 0) (arg-data) 0)) (m (if (fx= (fxand i 2) 0) (arg-ints) 0)) (pend (fxshr i 2)))
+      (s! c (o-n) 0)
+      (run-variants c op a (fx+ i 1) dump
+        (run-scenario c (cat op (str a) " data=" (str d) " ints=" (str m) " pend=" (str pend) ":") op a d m pend dump st)))))
+
+;; Folds every scenario into the running state.
+(def- run-all ((c int) (xs (list Scenario)) (dump bool) (st Tally)) -> Tally (!ffi !io)
+  (if (null xs) st (run-all c (cdr xs) dump (run-variants c (Scenario-op (car xs)) (Scenario-args (car xs)) 0 dump st))))
+
+;; Every entry point with valid arguments and with each argument just outside its range.
+(def- scenarios () -> (list Scenario)
+  (let ((lo -2147483648) (hi 2147483647))
+    (list (make-Scenario "abi" (vec 0)) (make-Scenario "shutdown" (vec 0)) (make-Scenario "exif" (vec 0))
+          (make-Scenario "decode" (vec 0)) (make-Scenario "decode" (vec 1)) (make-Scenario "decode" (vec 2))
+          (make-Scenario "region" (vec 1 2 3 4)) (make-Scenario "region" (vec -1 0 1 1)) (make-Scenario "region" (vec 0 lo 1 1))
+          (make-Scenario "region" (vec 0 0 0 1)) (make-Scenario "region" (vec 0 0 1 -1)) (make-Scenario "region" (vec hi hi hi hi))
+          (make-Scenario "thumb" (vec 8 9 0)) (make-Scenario "thumb" (vec 65535 65535 1)) (make-Scenario "thumb" (vec 0 1 1))
+          (make-Scenario "thumb" (vec 1 0 1)) (make-Scenario "thumb" (vec 1 65536 1)) (make-Scenario "thumb" (vec lo 1 1))
+          (make-Scenario "encode" (vec 4 2 3 1 75)) (make-Scenario "encode" (vec hi hi 1 4 100)) (make-Scenario "encode" (vec 4 2 3 0 75))
+          (make-Scenario "encode" (vec 4 2 3 5 75)) (make-Scenario "encode" (vec 0 2 3 1 75)) (make-Scenario "encode" (vec 4 -1 3 1 75))
+          (make-Scenario "encode" (vec 4 2 4 1 75)) (make-Scenario "encode" (vec 4 2 0 1 75))
+          (make-Scenario "encode" (vec 4 2 3 1 101)) (make-Scenario "encode" (vec 4 2 3 1 -1))
+          (make-Scenario "probe" (vec 0)) (make-Scenario "meta" (vec 0)))))
+
+;; Lowercase hex of the bytes of d.
+(def- hex ((d str) (i i64) (acc str)) -> str
+  (if (fx>= i (len d)) acc
+    (let ((b (byte d i)))
+      (hex d (fx+ i 1) (cat acc (sub "0123456789abcdef" (fxshr b 4) (fx+ (fxshr b 4) 1))
+                            (sub "0123456789abcdef" (fxand b 15) (fx+ (fxand b 15) 1)))))))
+
+;; Entry point: exits 1 when any path breaks a rule.
+(def main () -> i64 (!io !ffi)
+  (let* ((args (cdr (sys-argv)))
+         (prof (if (and (pairp args) (equal (car args) "1")) 1 0))
+         (dump (and (pairp args) (pairp (cdr args)) (equal (nth 1 args) "--dump")))
+         (c (c-calloc 1 (fx+ 16384 (trace-cap)))))
+    (if (= c 0) (error "jni_fault: out of memory") nil)
+    (ctx-set c)
+    (install c)
+    (s! c (o-profile) prof)
+    (ffi-write-bytes (ffi-ptr-add c 12800) 16 "sdk: detail")
+    (let ((st (run-all c (scenarios) dump (make-Tally 0 0 ""))))
+      (c-free c)
+      (print (cat (if (fx= (Tally-bad st) 0) "JNI_FAULT_OK" "JNI_FAULT_BAD") " profile=" (str prof) " paths=" (str (Tally-paths st))
+                  " sha256=" (hex (Tally-digest st) 0 "")))
+      (if (fx= (Tally-bad st) 0) 0 1))))

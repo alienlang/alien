@@ -200,6 +200,10 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   `CMP_LT/JMP_IF_FALSE/ADD/JMP` loop (not app-wide), while an all-13-op mixed loop is `-7.5%` at Clang 23 `-Os`,
   `-1.6%` at GCC 11 `-O2`, and `~2-3%` higher at Clang 23 `-O2` depending on operand mix (`+2.1%` builder,
   `+3.1%` independent). Backed by 8-target audits, C11 oracle fuzzing and 85 exact-exit leaf mutants.
+- [Media SDK](media.md) builds now generate their private C headers from Alien instead of keeping hand-written copies,
+  and the Android bridge's argument checks, error texts and result packing moved from C to Typed Alien-S. A new test
+  runs the documented C11 build commands and checks the objects they produce for x86-64 Linux, AArch64 Linux and AArch64
+  macOS. A fault-injection test checks buffer, reference and array rules on 15,369 success and failure paths of the bridge.
 - The [AlienEmbed corpus generator](ml-embed.md) is now pure Alien (`bench/ml/embed/gen_corpora.aln` and
   `bench/ml/embed/gen_corpora_core.aln`) with zero Python, NumPy, PIL, or HuggingFace checkpoint dependencies.
   It generates deterministic SplitMix64 text corpora and native Baseline DCT JPEG / VP8 WebP images, publishes

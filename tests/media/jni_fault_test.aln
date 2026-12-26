@@ -1,0 +1,124 @@
+#!/usr/bin/env alien-run
+;;; tests/media/jni_fault_test.aln -- Builds and runs jni_fault_driver.aln against ext/media_mobile/android/jni/amm_jni.c.
+;;;
+;;; Both profiles must keep every ownership, bounds and exception rule on every path, and the SHA-256 of all path traces
+;;; must equal the pinned value. The pins were recorded from the bridge at commit 3855e2e475, before its entry points were
+;;; merged, never from the bridge under test.
+;;; Usage: jni_fault_test.aln [--root <checkout>] [--dump <dir>] [amm_jni.c]. Run from the repository root.
+;;; - --root takes the bridge, its headers and lib/media_core_leaf_s.aln from another checkout, so a bridge always runs with
+;;;   the leaf it was written for. The model always comes from this checkout.
+;;; - --dump also writes every trace to <dir>/profile0.txt and <dir>/profile1.txt, even when a pin differs.
+;;; - amm_jni.c replaces only the bridge source.
+;;; To update the pins after changing the model or the bridge on purpose:
+;;; 1. Check out the last accepted bridge: git worktree add <old> 3855e2e475
+;;; 2. Run this script with --root <old> --dump <a>, and again with --dump <b>.
+;;; 3. Run diff -r <a> <b>. If only the model changed, there must be no difference. Otherwise review every differing path.
+;;; 4. Pin the values from the --root <old> run, or from the new bridge once its differences are accepted.
+;;; The last line is JNI_FAULT_TEST_OK.
+
+(import mock_jni :as mj)
+(import sh :as sh)
+(import str :as s)
+
+;; Expected final line of one profile.
+(def- want ((prof str)) -> str
+  (if (equal prof "0")
+    "JNI_FAULT_OK profile=0 paths=5239 sha256=4116e0fda8ecbd0adf15475c2a291067a01d2a5747f52d5d94caf5388b3a5cca"
+    "JNI_FAULT_OK profile=1 paths=10130 sha256=7210bebdf20568c29452738cc1b51ac93acea94d00ae0d334d6f2b947edbd163"))
+
+;; Force-included before amm_jni.c so the model serves, and can fail, its heap calls.
+(def- prelude-h () -> str
+  (cat "#include <stdint.h>\n#include <stdlib.h>\nvoid *jm_malloc(uint64_t n); void jm_free(void *p);\n"
+       "#define malloc jm_malloc\n#define free jm_free\n"))
+
+;; The one SDK call that returns a struct by value, which export-c cannot express on every ABI.
+(def- limits-c () -> str
+  (cat "#include \"amm_core.h\"\n#include \"amm_leaf_s.h\"\nAmmLimits amm_limits_default(void) {\n"
+       "  AmmLimits l; (void)amm_s_limits_default((uint8_t *)&l, sizeof(l)); return l;\n}\n"))
+
+;; Alien target name of this host, or "" when unsupported.
+(def- host-target () -> str !exec
+  (let ((u (s/trim (at (sh/exec-cmd (list "uname" "-sm") "") 1))))
+    (cond ((equal u "Linux x86_64") "x86-64-linux") ((equal u "Linux aarch64") "aarch64-linux")
+          ((equal u "Darwin arm64") "aarch64-apple-darwin") (t ""))))
+
+;; Runs a build step; prints its output and returns false on failure.
+(def- step ((what str) (argv (list str))) -> bool (!io !exec)
+  (let ((r (sh/exec-cmd argv "")))
+    (or (fx= (at r 0) 0) (progn (print (cat "[FAIL] jni_fault_test " what ":\n" (at r 1) (at r 2))) nil))))
+
+;; What to test: the checkout that owns the bridge, the bridge source, and the trace directory or "".
+(defstruct Opts (root str) (bridge str) (dump str))
+
+;; Builds the leaf from root, the shared context slot and the driver, and writes the C glue into wd.
+(def- build-parts ((wd str) (tgt str) (root str)) -> bool (!io !fs !exec)
+  (progn
+    (write-file (cat wd "/jni.h") (mj/mock-jni-header))
+    (write-file (cat wd "/prelude.h") (prelude-h))
+    (write-file (cat wd "/limits.c") (limits-c))
+    (and (step "leaf" (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir" "--caps" "none"
+                            "--emit-header" (cat wd "/amm_leaf_s.h") "--file" (cat root "/lib/media_core_leaf_s.aln") "--out-obj" (cat wd "/leaf.o")))
+         (step "context slot" (list "build/alien" "--hidden" "--target" tgt "-O2" "--allow-static-mut" "--verify-ir"
+                                    "--file" "tests/media/sdk_c_state.als" "--out-obj" (cat wd "/state.o")))
+         (step "driver" (list "build/alien" "-O2" "--strict-types" "--verify-ir" "--caps" "ffi,io" "--target" tgt "--lib-dir" "lib"
+                              "--lib-dir" "tests/media" "--file" "tests/media/jni_fault_driver.aln" "--out-obj" (cat wd "/driver.o"))))))
+
+;; Links the bridge for one profile with extra compiler flags, runs every path, and compares the pinned result.
+(def- check-one ((cc str) (wd str) (o Opts) (prof str) (tag str) (extra (list str))) -> i64 (!io !exec)
+  (let ((bin (cat wd "/jni_fault_" tag prof)))
+    (if (not (step (cat "link " tag " profile " prof)
+                   (append (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Wpedantic" (cat "-DAMM_PROFILE=" prof)
+                                 "-include" (cat wd "/prelude.h") (cat "-I" wd) (cat "-I" (Opts-root o) "/ext/media_mobile/core"))
+                           (append extra (list (Opts-bridge o) (cat wd "/limits.c") (cat wd "/driver.o") (cat wd "/state.o") (cat wd "/leaf.o")
+                                               "-lpthread" "-lm" "-o" bin)))))
+      1
+      (let* ((r (sh/exec-timeout 120 nil (list bin prof) "")) (lines (s/split-lines (s/trim (at r 1)))) (got (at lines (fx- (len lines) 1))))
+        (if (and (fx= (at r 0) 0) (equal got (want prof)))
+          (progn (print (cat "[PASS] jni_fault_test " tag " " got)) 0)
+          (progn (print (cat "[FAIL] jni_fault_test " tag " profile " prof " (rc=" (str (at r 0)) ")\n  want " (want prof)
+                             "\n  got  " (sub (at r 1) 0 (if (fx> (len (at r 1)) 3000) 3000 (len (at r 1)))) (at r 2)))
+                 1))))))
+
+;; True when cc can link and run a program with flags.
+(def- san-ok ((cc str) (wd str) (flags (list str))) -> bool (!fs !exec)
+  (progn
+    (write-file (cat wd "/probe.c") "int main(void) { return 0; }\n")
+    (and (fx= (at (sh/exec-cmd (append (list cc) (append flags (list (cat wd "/probe.c") "-o" (cat wd "/probe")))) "") 0) 0)
+         (fx= (at (sh/exec-cmd (list (cat wd "/probe")) "") 0) 0))))
+
+;; Writes the traces of one profile. A missing program was already reported by its failed link.
+(def- dump-one ((wd str) (dir str) (prof str)) -> bool (!fs !exec)
+  (write-file (cat dir "/profile" prof ".txt") (at (sh/exec-timeout 120 nil (list (cat wd "/jni_fault_plain" prof) prof "--dump") "") 1)))
+
+;; Plain and ASan+UBSan runs of both profiles.
+(def- run-all ((cc str) (wd str) (o Opts) (tgt str)) -> i64 (!io !fs !exec)
+  (let ((san (list "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=all")) (dir (Opts-dump o)))
+    (if (not (build-parts wd tgt (Opts-root o))) 1
+      (fx+ (let ((fails (fx+ (check-one cc wd o "0" "plain" nil) (check-one cc wd o "1" "plain" nil))))
+             (if (equal dir "") nil (progn (sh/mkdir-p dir) (dump-one wd dir "0") (dump-one wd dir "1")))
+             fails)
+           (if (san-ok cc wd san)
+             (fx+ (check-one cc wd o "0" "asan" san) (check-one cc wd o "1" "asan" san))
+             (progn (print (cat "[SKIP] jni_fault_test ASan+UBSan: sanitizer runtime unavailable for " cc)) 0))))))
+
+;; Reads the options; nil for a bad command line. The bridge defaults to the one in root.
+(def- parse-opts ((args (list str)) (o Opts)) -> (? Opts)
+  (cond ((null args) (if (equal (Opts-bridge o) "") (make-Opts (Opts-root o) (cat (Opts-root o) "/ext/media_mobile/android/jni/amm_jni.c") (Opts-dump o)) o))
+        ((and (equal (car args) "--root") (pairp (cdr args))) (parse-opts (cddr args) (make-Opts (cadr args) (Opts-bridge o) (Opts-dump o))))
+        ((and (equal (car args) "--dump") (pairp (cdr args))) (parse-opts (cddr args) (make-Opts (Opts-root o) (Opts-bridge o) (cadr args))))
+        ((or (s/starts-with (car args) "--") (not (equal (Opts-bridge o) ""))) nil)
+        (t (parse-opts (cdr args) (make-Opts (Opts-root o) (car args) (Opts-dump o))))))
+
+;; Entry point.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((o (parse-opts (cdr (sys-argv)) (make-Opts "." "" "")))
+        (cc (or (sh/which "clang") (sh/which "gcc") ""))
+        (tgt (host-target)))
+    (cond
+      ((null o) (progn (print-err "usage: jni_fault_test.aln [--root <checkout>] [--dump <dir>] [amm_jni.c]") 2))
+      ((not (sh/file-p (Opts-bridge o))) (progn (print-err (cat "jni_fault_test: no such file: " (Opts-bridge o))) 2))
+      ((or (equal cc "") (equal tgt ""))
+       (progn (print "[SKIP] jni_fault_test: no C compiler or unsupported host") (print "JNI_FAULT_TEST_OK") 0))
+      (t (if (fx= (sh/with-temp-dir "amm-jni-fault" (lambda ((wd str)) -> i64 (run-all cc wd o tgt))) 0)
+           (progn (print "JNI_FAULT_TEST_OK") 0)
+           1)))))

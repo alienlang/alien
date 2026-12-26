@@ -1,0 +1,52 @@
+;;; tests/media/fake_sdk_tool.aln -- Stand-in for the NDK compiler, the Xcode tools, gcc and ar in sdk_build_test.aln.
+;;;
+;;; sdk_build_test.aln compiles this program and installs copies under the names of the real tools. A copy:
+;;; - fails if an object or archive named on its command line does not exist;
+;;; - checks any C sources with the host compiler, using only their include, define, language and warning flags;
+;;; - creates an empty file for the output named after -o, -output or the ar mode `rcs`.
+;;; It never links or emits code, so it cannot show that a real toolchain accepts the result.
+;;; Environment: FAKE_CC is the host compiler and FAKE_INC is one more include directory, for jni.h.
+
+(import sh :as sh)
+(import str :as s)
+
+;; What one command line asks for. Flags, sources and inputs are in reverse order.
+(defstruct Job (out str) (flags (list str)) (sources (list str)) (inputs (list str)))
+
+;; True for a flag that also makes sense for a syntax check on the host.
+(def- check-flag-p ((a str)) -> bool
+  (or (s/starts-with a "-I") (s/starts-with a "-D") (s/starts-with a "-std=")
+      (and (s/starts-with a "-W") (not (s/starts-with a "-Wl,")))))
+
+;; Sorts the arguments into a Job, ignoring those that only matter to a real tool.
+(def- parse ((args (list str)) (j Job)) -> Job
+  (if (null args) j
+    (let ((a (car args)) (more (cdr args)) (out (Job-out j)) (fs (Job-flags j)) (cs (Job-sources j)) (os (Job-inputs j)))
+      (cond ((and (or (equal a "-o") (equal a "-output") (equal a "rcs")) (pairp more)) (parse (cdr more) (make-Job (car more) fs cs os)))
+            ((check-flag-p a) (parse more (make-Job out (cons a fs) cs os)))
+            ((s/ends-with a ".c") (parse more (make-Job out fs (cons a cs) os)))
+            ((or (s/ends-with a ".o") (s/ends-with a ".a")) (parse more (make-Job out fs cs (cons a os))))
+            (t (parse more j))))))
+
+;; First input that does not exist, or "".
+(def- missing ((xs (list str))) -> str !fs-ro
+  (cond ((null xs) "") ((sh/file-p (car xs)) (missing (cdr xs))) (t (car xs))))
+
+;; Diagnostics from checking the C sources with the host compiler, or "" when they compile or there are none.
+(def- check-sources ((j Job)) -> str !exec
+  (if (null (Job-sources j)) ""
+    (let ((r (sh/exec-cmd (append (list (or (sh/getenv "FAKE_CC") "gcc") "-fsyntax-only" (cat "-I" (or (sh/getenv "FAKE_INC") ".")))
+                                  (append (reverse (Job-flags j)) (reverse (Job-sources j)))) "")))
+      (if (fx= (at r 0) 0) "" (cat "fake_sdk_tool: host compiler failed\n" (at r 1) (at r 2))))))
+
+;; Creates the output only after every check passed.
+(def- run ((j Job)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((gone (missing (Job-inputs j))) (why (if (equal gone "") (check-sources j) (cat "fake_sdk_tool: no such input: " gone))))
+    (cond ((not (equal why "")) (progn (print-err why) 1))
+          ((equal (Job-out j) "") 0)
+          (t (progn (write-file (Job-out j) "") 0)))))
+
+;; Entry point. `xcrun --show-sdk-path` prints a directory that exists.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
+  (let ((args (cdr (sys-argv))))
+    (if (member "--show-sdk-path" args) (progn (print "/") 0) (run (parse args (make-Job "" nil nil nil))))))

@@ -609,21 +609,54 @@
       (put! dst (+ 13 i) 0)
       (return (+ 13 i)))))
 
-;; Validate JNI input byte array length: 0=OK, 1=INVALID_ARG (<= 0), 3=LIMIT_EXCEEDED (> 64 MiB).
-(def amm_s_jni_check_in_len ((n i64)) -> i64
-  (if (<= n 0) (return 1))
-  (if (u> n 67108864) (return 3))
+;; Codes and texts for argument, length and range failures found by the Android bridge itself.
+(const-bytes AMM_JNI_ERRORS
+  "1amm_jni: invalid region coordinates or dimensions
+1amm_jni: invalid thumbnail max dimensions
+2amm_jni: unsupported destination container format
+1amm_jni: invalid encode dimensions, pixel format, or quality
+1amm_jni: invalid input byte array
+3amm_jni: input exceeds 64 MiB limit
+3amm_jni: output exceeds JVM array limit
+8amm_jni: null output buffer with nonzero length
+3amm_jni: decoded metadata exceeds signed jint range
+3amm_jni: probe dimensions exceed signed jint range")
+
+;; Write one bridge diagnostic to err and return its negative AmmError.
+(def- amm_s_jni_error ((err (slice u8 mut)) (index i64)) -> i64
+  (return (call-leaf amm_s_reject err AMM_JNI_ERRORS index)))
+
+;; Read signed jint i from a jint array.
+(def- amm_s_jint ((a (slice u8)) (i i64)) -> i64
+  (return (sar (shl (load-u32 a (shl i 2)) 32) 32)))
+
+;; Check the five jint arguments of a region (7), thumbnail (9) or encode (3) call before copying its input. Other kinds take none. Returns 0 or a negative AmmError with its text in err.
+(def amm_s_jni_admit ((kind i64) (args (slice u8)) (err (slice u8 mut))) -> i64
+  (if (< (len args) 20) (return -1))
+  (let ((a i64 (call-leaf amm_s_jint args 0)) (b i64 (call-leaf amm_s_jint args 1)) (c i64 (call-leaf amm_s_jint args 2))
+        (d i64 (call-leaf amm_s_jint args 3)) (e i64 (call-leaf amm_s_jint args 4)))
+    (if (and (= kind 7) (or (< a 0) (< b 0) (<= c 0) (<= d 0))) (return (call-leaf amm_s_jni_error err 1)))
+    (if (and (= kind 9) (or (<= a 0) (<= b 0) (> a 65535) (> b 65535))) (return (call-leaf amm_s_jni_error err 2)))
+    (if (= kind 3)
+      (progn
+        (if (or (< d 1) (> d 4)) (return (call-leaf amm_s_jni_error err 3)))
+        (if (or (< c 1) (> c 3) (<= a 0) (<= b 0) (< e 0) (> e 100)) (return (call-leaf amm_s_jni_error err 4)))))
+    (return 0)))
+
+;; Check a Java input array length, with 0 for a null array: 1..64 MiB, else a negative AmmError with its text in err.
+(def amm_s_jni_check_in_len ((n i64) (err (slice u8 mut))) -> i64
+  (if (<= n 0) (return (call-leaf amm_s_jni_error err 5)))
+  (if (> n 67108864) (return (call-leaf amm_s_jni_error err 6)))
   (return 0))
 
-;; Validate JNI output byte span: 0=OK, 3=LIMIT_EXCEEDED (> INT32_MAX), 8=TRAPPED (len > 0 && src == NULL).
-(def amm_s_jni_check_out_span ((src_addr i64) (n i64)) -> i64
-  (if (u> n 2147483647) (return 3))
-  (if (and (u> n 0) (= src_addr 0)) (return 8))
+;; Check an output span before NewByteArray: at most INT32_MAX bytes and not NULL with a length. Returns 0 or a negative AmmError with its text in err.
+(def amm_s_jni_check_out_span ((src_addr i64) (n i64) (err (slice u8 mut))) -> i64
+  (if (u> n 2147483647) (return (call-leaf amm_s_jni_error err 7)))
+  (if (and (u> n 0) (= src_addr 0)) (return (call-leaf amm_s_jni_error err 8)))
   (return 0))
 
-;; Validate AmmImage jint bounds and pack 6 LE i32 values into out_meta[24]; returns 1 on OK, 0 on overflow.
-(def amm_s_jni_pack_image_meta ((img (slice u8)) (out_meta (slice u8 mut))) -> i64
-  (if (or (< (len img) 48) (< (len out_meta) 24)) (return 0))
+;; Pack 6 LE i32 values into out_meta[24]; returns 0 when an AmmImage field does not fit a jint.
+(def- amm_s_jni_pack_image ((img (slice u8)) (out_meta (slice u8 mut))) -> i64
   (let ((w i64 (load-u32 img 24)) (h i64 (load-u32 img 28)) (pf i64 (load-u32 img 36)))
     (if (or (u> w 2147483647) (u> h 2147483647) (u> pf 2147483647)) (return 0))
     (put-u32! out_meta 0 w)
@@ -634,9 +667,8 @@
     (put-u32! out_meta 20 (at img 41))
     (return 1)))
 
-;; Validate AmmProbe jint bounds and pack 8 LE i32 values into out_probe[32]; returns 1 on OK, 0 on overflow.
-(def amm_s_jni_pack_probe ((pr (slice u8)) (out_probe (slice u8 mut))) -> i64
-  (if (or (< (len pr) 24) (< (len out_probe) 32)) (return 0))
+;; Pack 8 LE i32 values into out_probe[32]; returns 0 when an AmmProbe field does not fit a jint.
+(def- amm_s_jni_pack_probe ((pr (slice u8)) (out_probe (slice u8 mut))) -> i64
   (let ((fmt i64 (load-u32 pr 4)) (w i64 (load-u32 pr 8)) (h i64 (load-u32 pr 12)))
     (if (or (u> fmt 2147483647) (u> w 2147483647) (u> h 2147483647)) (return 0))
     (put-u32! out_probe 0 fmt)
@@ -649,14 +681,11 @@
     (put-u32! out_probe 28 (at pr 20))
     (return 1)))
 
-;; Validate JNI decodeRegion (kind=1) or decodeThumbnail (kind=2) signed jint arguments: 0=OK, 1=bad region, 2=bad thumb.
-(def amm_s_jni_validate_image_args ((kind i64) (a i64) (b i64) (c i64) (d i64)) -> i64
-  (if (and (= kind 1) (or (< a 0) (< b 0) (<= c 0) (<= d 0))) (return 1))
-  (if (and (= kind 2) (or (<= a 0) (<= b 0) (> a 65535) (> b 65535))) (return 2))
-  (return 0))
-
-;; Validate JNI encode signed jint arguments: 0=OK, 2=UNSUPPORTED_FORMAT, 1=INVALID_ARG.
-(def amm_s_jni_validate_encode_args ((w i64) (h i64) (pix_fmt i64) (dst_fmt i64) (quality i64)) -> i64
-  (if (or (< dst_fmt 1) (> dst_fmt 4)) (return 2))
-  (if (or (< pix_fmt 1) (> pix_fmt 3) (<= w 0) (<= h 0) (< quality 0) (> quality 100)) (return 1))
-  (return 0))
+;; Convert an AmmProbe (kind 6) or AmmImage record to the jint fields Java reads. The record must have exactly its ABI size. Returns 0 or a negative AmmError with its text in err.
+(def amm_s_jni_pack ((kind i64) (rec (slice u8)) (fields (slice u8 mut)) (err (slice u8 mut))) -> i64
+  (if (= kind 6)
+    (progn
+      (if (or (!= (len rec) 24) (< (len fields) 32)) (return -1))
+      (return (if (!= (call-leaf amm_s_jni_pack_probe rec fields) 0) 0 (call-leaf amm_s_jni_error err 10)))))
+  (if (or (!= (len rec) 48) (< (len fields) 24)) (return -1))
+  (return (if (!= (call-leaf amm_s_jni_pack_image rec fields) 0) 0 (call-leaf amm_s_jni_error err 9))))

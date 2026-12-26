@@ -1,0 +1,268 @@
+#!/usr/bin/env alien-run
+;;; tests/media/sdk_build_test.aln -- Runs every way to build the native media SDK in private trees.
+;;;
+;;; - README: the two native C11 shell blocks of ext/media_mobile/README.md run verbatim, and the program they build runs.
+;;;   Each block also runs once per other documented target, with only the target name replaced and with stand-ins for gcc
+;;;   and ar. Both Alien objects must always have the architecture of the target.
+;;; - Packagers: build_aar.aln and build_xcframework.aln run with stand-in SDK tools. They must keep intermediates out of
+;;;   the directories that ship. This does not replace a build with the real Android NDK or Xcode.
+;;; - Byte order: amm_core.c and amm_jni.c must refuse to compile for a big-endian target.
+;;; - Skips: a [SKIP] line from a build that succeeds is passed on, so the media runner counts it.
+;;; The stand-ins are copies of fake_sdk_tool.aln, which checks C sources against the generated headers.
+;;; Run from the repository root. The last line is SDK_BUILD_TEST_OK.
+
+(import mock_jni :as mj)
+(import sh :as sh)
+(import str :as s)
+
+;; Caller for the README build: decode rejects a truncated file, and probe reports whether the profile is full.
+(def- app-c () -> str
+  (cat "#include \"amm_core.h\"\n#include <stdlib.h>\n"
+       "int main(int argc, char **argv) {\n"
+       "  const uint8_t in[4] = {0x89, 'P', 'N', 'G'}; AmmImage im; AmmProbe pr; amm_image_init(&im); amm_probe_init(&pr);\n"
+       "  AmmError d = amm_decode(in, sizeof(in), NULL, &im), p = amm_probe(in, sizeof(in), &pr);\n"
+       "  int full = argc > 1 && atoi(argv[1]) == 1;\n"
+       "  if (d != AMM_ERR_CORRUPT_INPUT && d != AMM_ERR_UNSUPPORTED_FORMAT) return 1;\n"
+       "  if ((p == AMM_ERR_PROFILE_DISABLED) == full || p == AMM_OK) return 2;\n"
+       "  return amm_shutdown() == AMM_OK ? 0 : 3;\n}\n"))
+
+;; One job for sh/run-parallel: name, argv, environment, directory and time limit in seconds.
+(type Job (tuple str (list str) (list (pair str str)) str i64))
+
+;; Name, exit status, stdout, stderr and milliseconds of a finished job.
+(type Done (tuple str i64 str str i64))
+
+;; Runs a setup command that must succeed.
+(def- must ((argv (list str))) -> i64 !exec
+  (let ((r (sh/exec-cmd argv ""))) (if (fx= (at r 0) 0) 0 (error (cat "sdk_build_test setup: " (at r 2))))))
+
+;; Paths of the .aln files among the names in dir.
+(def- modules ((dir str) (names (list str)) (acc (list str))) -> (list str)
+  (if (null names) acc (modules dir (cdr names) (if (s/ends-with (car names) ".aln") (cons (cat dir (car names)) acc) acc))))
+
+;; Copies the stand-in to dir under each name.
+(def- install-tools ((tool str) (dir str) (names (list str))) -> i64 !exec
+  (if (null names) 0 (progn (must (list "cp" tool (cat dir (car names)))) (install-tools tool dir (cdr names)))))
+
+;; Environment in which the tree's stand-ins hide the real tools.
+(def- fake-env ((d str) (cc str)) -> (list (pair str str)) !exec
+  (list (cons "PATH" (cat d "/bin:" (or (sh/getenv "PATH") "/usr/bin:/bin"))) (cons "FAKE_CC" cc) (cons "FAKE_INC" d)))
+
+;; Makes a tree with the repository layout whose outputs stay private, and returns its path. The compiler refuses a
+;; symlinked --lib-dir, so its top-level modules are copied. bin holds one stand-in per name in tools.
+(def- make-tree ((root str) (tmp str) (name str) (tools (list str))) -> str (!fs !fs-ro !exec)
+  (let* ((d (sh/path-join tmp name)) (mm (cat root "/ext/media_mobile/")) (dm (cat d "/ext/media_mobile/")))
+    (must (list "mkdir" "-p" (cat d "/build") (cat d "/lib") (cat d "/bin") (cat dm "android") (cat dm "ios")))
+    (must (list "ln" "-s" (cat root "/build/alien") (cat d "/build/alien")))
+    (must (append (cons "cp" (modules (cat root "/lib/") (sys-readdir (cat root "/lib")) nil)) (list (cat d "/lib"))))
+    (must (list "ln" "-s" (cat mm "core") (cat dm "core")))
+    (must (list "ln" "-s" (cat mm "android/jni") (cat dm "android/jni")))
+    (install-tools (cat tmp "/fake_sdk_tool") (cat d "/bin/") tools)
+    d))
+
+;; Sorted file names in dir, joined by spaces.
+(def- listing ((dir str)) -> str !exec
+  (let ((r (sh/exec-cmd (list "env" "LC_ALL=C" "ls" "-A" dir) ""))) (if (fx= (at r 0) 0) (string-join (s/split-ws (at r 1)) " ") "MISSING")))
+
+;; Text of the n-th ```sh block of md, or "" when there are fewer.
+(def- sh-block ((md str) (pos i64) (n i64)) -> str
+  (let* ((open (string-find md "```sh\n" pos)) (a (fx+ open 6)) (b (if (fx< open 0) -1 (string-find md "\n```" a))))
+    (cond ((fx< b 0) "") ((fx<= n 0) (sub md a (fx+ b 1))) (t (sh-block md (fx+ b 4) (fx- n 1))))))
+
+;; Alien target name of this host, or "" when the SDK has no native build for it.
+(def- host-target () -> str !exec
+  (let ((u (s/trim (at (sh/exec-cmd (list "uname" "-sm") "") 1))))
+    (cond ((equal u "Linux x86_64") "x86-64-linux") ((equal u "Linux aarch64") "aarch64-linux")
+          ((equal u "Darwin arm64") "aarch64-apple-darwin") (t ""))))
+
+;; Prints one result line and returns the failure count.
+(def- report ((ok bool) (what str) (detail str)) -> i64 !io
+  (if ok (progn (print (cat "[PASS] sdk_build_test " what)) 0)
+    (progn (print (cat "[FAIL] sdk_build_test " what ":\n" detail)) 1)))
+
+;; Prepares a tree for README block n and returns the job that runs it with only the target name replaced. A build for this
+;; host also runs the program. A build for another target uses stand-ins for gcc and ar.
+(def- readme-job ((root str) (tmp str) (n i64) (target str) (cc str)) -> Job (!fs !fs-ro !exec)
+  (let* ((native (equal target (host-target)))
+         (d (make-tree root tmp (cat "readme-" (if (fx= n 0) "decode-" "full-") target) (if native nil (list "gcc" "ar"))))
+         (block (sh-block (read-file (cat root "/ext/media_mobile/README.md")) 0 n)))
+    (if (s/contains block "x86-64-linux") nil (error "sdk_build_test: README build commands not found"))
+    (write-file (cat d "/app.c") (app-c))
+    (write-file (cat d "/run.sh") (cat "set -eu\n" (s/replace-all block "x86-64-linux" target) (if native (cat "./app " (str n) "\n") "")))
+    (vec (sh/basename d) (list "sh" "run.sh") (if native nil (fake-env d cc)) d 240)))
+
+;; Little-endian n-byte integer at offset pos of o.
+(def- le ((o str) (pos i64) (n i64)) -> i64
+  (if (fx<= n 0) 0 (fx+ (byte o pos) (fx* 256 (le o (fx+ pos 1) (fx- n 1))))))
+
+;; Object format and machine of a relocatable file, read from its ELF (0x7f454c46) or 64-bit Mach-O (0xfeedfacf) header.
+(def- obj-arch ((path str)) -> str !fs-ro
+  (let* ((o (if (sh/file-p path) (read-file path) "")) (magic (if (fx< (len o) 20) 0 (le o 0 4))))
+    (cond ((fx= magic 1179403647) (let ((m (le o 18 2))) (cond ((fx= m 62) "ELF x86-64") ((fx= m 183) "ELF aarch64") (t (cat "ELF machine " (str m))))))
+          ((fx= magic 4277009103) (if (fx= (le o 4 4) 16777228) "Mach-O aarch64" "Mach-O other"))
+          (t "no object"))))
+
+;; Architectures of the two objects that README block n compiled from Alien, and the expected text for a target.
+(def- readme-archs ((d str) (n i64)) -> str !fs-ro
+  (let ((b (cat d "/build/media_sdk/" (if (fx= n 0) "decode" "full"))))
+    (cat (obj-arch (cat b "/amm_core_leaf_s.o")) ", " (obj-arch (cat b "/amm_native.o")))))
+(def- want-archs ((target str)) -> str
+  (let ((a (cond ((equal target "x86-64-linux") "ELF x86-64") ((equal target "aarch64-linux") "ELF aarch64") (t "Mach-O aarch64"))))
+    (cat a ", " a)))
+
+;; Replaces text that must be present, so a changed packager cannot turn this check into a no-op.
+(def- swap ((src str) (old str) (new str)) -> str
+  (if (s/contains src old) (s/replace-all src old new) (error (cat "sdk_build_test: build_xcframework.aln no longer has " old))))
+
+;; Copy of build_xcframework.aln that sees a Darwin host and calls the stand-in tools by path, because bare command
+;; names resolve only in system directories.
+(def- as-darwin ((src str) (bin str)) -> str
+  (swap (swap (swap (swap src "(list \"uname\" \"-s\")" "(list \"echo\" \"Darwin\")")
+                    "(list \"xcrun\"" (cat "(list \"" bin "/xcrun\""))
+              "(list \"libtool\"" (cat "(list \"" bin "/libtool\""))
+        "(list \"xcodebuild\"" (cat "(list \"" bin "/xcodebuild\"")))
+
+;; Tools that the two packagers call.
+(def- sdk-tools () -> (list str) (list "xcrun" "libtool" "xcodebuild" "aarch64-linux-android35-clang"))
+
+;; Prepares a tree for one packager profile, plants a stale private file where only shipped files belong, and returns
+;; the job that runs the packager with stand-in tools.
+(def- packager-job ((root str) (tmp str) (kind str) (prof str) (cc str)) -> Job (!fs !fs-ro !exec)
+  (let* ((name (cat kind "-" prof)) (d (make-tree root tmp name (sdk-tools))) (bin (cat d "/bin"))
+         (ndk (cat d "/ndk/toolchains/llvm/prebuilt/linux-x86_64"))
+         (aar (equal kind "android"))
+         (rel (if aar "ext/media_mobile/android/build_aar.aln" "ext/media_mobile/ios/build_xcframework.aln"))
+         (src (read-file (sh/path-join root rel)))
+         (stale (cat d "/ext/media_mobile/android/build/jniLibs/arm64-v8a")))
+    (must (list "mkdir" "-p" ndk stale))
+    (must (list "ln" "-s" bin (cat ndk "/bin")))
+    (write-file (cat stale "/amm_leaf_s.h") "stale\n")
+    (write-file (cat d "/jni.h") (mj/mock-jni-header))
+    (write-file (sh/path-join d rel) (if aar src (as-darwin src bin)))
+    (vec name (append (list (cat root "/build/alien-run") "--lib-dir" "lib" rel) (if (equal prof "full") (list "full") nil))
+         (cons (cons "ANDROID_NDK_HOME" (cat d "/ndk")) (fake-env d cc))
+         d 240)))
+
+;; Checks what a packager left behind: only the library beside the app, and only public headers in the framework.
+(def- shipped-ok ((d str) (kind str)) -> str !exec
+  (let ((b (cat d "/ext/media_mobile/" kind "/build")))
+    (if (equal kind "android")
+      (cat (listing (cat b "/jniLibs/arm64-v8a")) " | " (listing (cat b "/obj/arm64-v8a")))
+      (cat (listing (cat b "/headers")) " | " (listing (cat b "/ios"))))))
+
+;; Expected result of shipped-ok.
+(def- shipped-want ((kind str)) -> str
+  (if (equal kind "android")
+    "libalien_media_jni.so | amm_alien.o amm_core_leaf_s.o amm_leaf_s.h amm_native.h"
+    "amm_core.h module.modulemap | amm_alien.o amm_core.o amm_core_combined.o amm_core_leaf_s.o amm_leaf_s.h amm_native.h libAlienMediaCore.a"))
+
+;; The [SKIP] lines of a child's output, each labeled with the job name.
+(def- skips ((name str) (lines (list str)) (acc str)) -> str
+  (cond ((null lines) acc)
+        ((s/starts-with (car lines) "[SKIP]")
+         (skips name (cdr lines) (cat acc "\n[SKIP] sdk_build_test " name ": " (s/trim (sub (car lines) 6 (len (car lines)))))))
+        (t (skips name (cdr lines) acc))))
+
+;; Report of a finished job. Success keeps the child's skips from both streams, and failure keeps all of its output.
+(def- job-text ((ok bool) (r Done) (extra str)) -> str
+  (let ((name (at r 0)))
+    (if ok (cat "[PASS] sdk_build_test " name (skips name (s/split-lines (at r 2)) "") (skips name (s/split-lines (at r 3)) ""))
+      (cat "[FAIL] sdk_build_test " name " (rc=" (str (at r 1)) "):\n" (at r 2) (at r 3) extra))))
+
+;; Reports every finished job. A README job must also leave two objects for its target, and a packager job exactly the
+;; expected files.
+(def- check-jobs ((rs (list Done)) (tmp str) (fails i64)) -> i64 (!io !fs-ro !exec)
+  (if (null rs) fails
+    (let* ((r (car rs)) (name (at r 0)) (d (sh/path-join tmp name))
+           (decode (s/starts-with name "readme-decode-")) (readme (s/starts-with name "readme-"))
+           (kind (if (s/starts-with name "android") "android" "ios"))
+           (left (if readme (readme-archs d (if decode 0 1)) (shipped-ok d kind)))
+           (want (if readme (want-archs (sub name (if decode 14 12) (len name))) (shipped-want kind)))
+           (ok (and (fx= (at r 1) 0) (or readme (s/contains (at r 2) "Built ")) (equal left want))))
+      (print (job-text ok r (cat "want " want "\ngot  " left)))
+      (check-jobs (cdr rs) tmp (if ok fails (fx+ fails 1))))))
+
+;; A child that succeeds after skipping work must have its skips reported from both streams, and nothing else.
+(def- check-skips ((tmp str)) -> i64 (!io !fs-ro !exec !actors !try)
+  (let* ((script "echo 'ran, no [SKIP]'; echo '[SKIP] one: no tool'; echo '[SKIP] two: no tool' >&2")
+         (r (car (sh/run-parallel 1 (list (vec "probe" (list "sh" "-c" script) nil tmp 60)))))
+         (got (job-text (fx= (at r 1) 0) r "")))
+    (report (equal got "[PASS] sdk_build_test probe\n[SKIP] sdk_build_test probe: one: no tool\n[SKIP] sdk_build_test probe: two: no tool")
+            "skips of a successful build are passed on" got)))
+
+;; The stand-in must reject a broken C source and a missing object without creating an output, and accept good input.
+(def- check-tool ((tmp str) (cc str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((d (cat tmp "/tool-check")) (out (cat d "/out.o")) (env (fake-env d cc)) (tool (cat tmp "/fake_sdk_tool")))
+    (must (list "mkdir" "-p" d))
+    (write-file (cat d "/bad.c") "int f(void) { return missing; }\n")
+    (write-file (cat d "/good.c") "int f(void) { return VALUE; }\n")
+    (let* ((bad (at (sh/exec-env env (list tool "-c" (cat d "/bad.c") "-o" out) "") 0))
+           (gone (at (sh/exec-env env (list tool "-o" out (cat d "/none.o")) "") 0))
+           (early (sh/file-p out))
+           (good (at (sh/exec-env env (list tool "-DVALUE=1" "-Wl,-z,x" "-c" (cat d "/good.c") "-o" out) "") 0)))
+      (report (and (fx= bad 1) (fx= gone 1) (not early) (fx= good 0) (sh/file-p out))
+              "the stand-in tool rejects bad input" (cat "bad=" (str bad) " gone=" (str gone) " good=" (str good))))))
+
+;; Compiles src for the given byte order without linking; headers come from the android-full tree.
+(def- order-cc ((cc str) (root str) (d str) (src str) (extra (list str))) -> (tuple i64 str str) !exec
+  (sh/exec-cmd (append (list cc "-std=c11" "-fsyntax-only" "-DAMM_PROFILE=1" (cat "-I" d) (cat "-I" root "/ext/media_mobile/core")
+                             (cat "-I" d "/ext/media_mobile/android/build/obj/arm64-v8a"))
+                       (append extra (list (cat root "/ext/media_mobile/" src)))) ""))
+
+;; A source must compile as is and must stop at the byte-order #error when the compiler reports big-endian.
+(def- check-order ((cc str) (root str) (d str) (src str)) -> i64 (!io !exec)
+  (let ((le (order-cc cc root d src nil))
+        (be (order-cc cc root d src (list "-U__BYTE_ORDER__" "-D__BYTE_ORDER__=__ORDER_BIG_ENDIAN__"))))
+    (report (and (fx= (at le 0) 0) (not (fx= (at be 0) 0)) (s/contains (at be 2) "requires a little-endian target"))
+            (cat "big-endian build of " src " is rejected") (cat (at le 2) (at be 2)))))
+
+;; Compiles the public header alone for a bare-metal clang target.
+(def- header-cc ((clang str) (root str) (target str)) -> (tuple i64 str str) !exec
+  (sh/exec-cmd (list clang (cat "--target=" target) "-ffreestanding" "-std=c11" "-fsyntax-only" "-x" "c"
+                     (cat root "/ext/media_mobile/core/amm_core.h")) ""))
+
+;; The same check on a real big-endian target, for a public-header consumer. Needs a clang with that target.
+(def- check-be-target ((root str)) -> i64 (!io !fs-ro !exec)
+  (let ((clang (or (sh/which "clang") "")))
+    (if (or (equal clang "") (not (fx= (at (header-cc clang root "aarch64-none-elf") 0) 0)))
+      (progn (print "[SKIP] sdk_build_test aarch64_be target: no clang with AArch64 support") 0)
+      (let ((r (header-cc clang root "aarch64_be-none-elf")))
+        (report (and (not (fx= (at r 0) 0)) (s/contains (at r 2) "requires a little-endian target"))
+                "amm_core.h is rejected for aarch64_be" (at r 2))))))
+
+;; docs/media.md must send readers to the tested commands instead of carrying its own copy.
+(def- check-guide ((root str)) -> i64 (!io !fs-ro)
+  (let ((md (read-file (cat root "/docs/media.md"))))
+    (report (and (s/contains md "../ext/media_mobile/README.md#building") (not (s/contains md "--alien-s")))
+            "docs/media.md links to the tested build commands" "expected the README link and no separate --alien-s command")))
+
+;; Both README blocks for every target in the list.
+(def- readme-jobs ((root str) (tmp str) (targets (list str)) (cc str)) -> (list Job) (!fs !fs-ro !exec)
+  (if (null targets) nil
+    (cons (readme-job root tmp 0 (car targets) cc)
+          (cons (readme-job root tmp 1 (car targets) cc) (readme-jobs root tmp (cdr targets) cc)))))
+
+;; Runs all jobs for this host inside tmp and returns the failure count.
+(def- run-all ((root str) (tmp str) (cc str) (target str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (progn
+    (must (list (cat root "/build/alien") "--caps" "io,fs,exec" "--lib-dir" (cat root "/lib")
+                "--file" (cat root "/tests/media/fake_sdk_tool.aln") "--bin" (cat tmp "/fake_sdk_tool")))
+    (let* ((readme (readme-jobs root tmp (list "x86-64-linux" "aarch64-linux" "aarch64-apple-darwin") cc))
+           (android (list (packager-job root tmp "android" "decode" cc) (packager-job root tmp "android" "full" cc)))
+           (ios (if (s/contains target "linux") (list (packager-job root tmp "ios" "decode" cc) (packager-job root tmp "ios" "full" cc))
+                  (progn (print "[SKIP] sdk_build_test ios stand-in: needs a Linux host") nil)))
+           (jobs (check-jobs (sh/run-parallel 6 (append readme (append android ios))) tmp 0))
+           (d (sh/path-join tmp "android-full")))
+      (fx+ (fx+ jobs (fx+ (check-skips tmp) (check-tool tmp cc)))
+           (fx+ (fx+ (check-guide root) (check-be-target root))
+                (fx+ (check-order cc root d "core/amm_core.c") (check-order cc root d "android/jni/amm_jni.c")))))))
+
+;; Entry point.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((root (or (sh/cwd) ".")) (cc (or (sh/which "gcc") "")) (target (host-target)))
+    (cond
+      ((not (sh/file-p (cat root "/lib/media_core_leaf_s.aln"))) (progn (print-err "sdk_build_test: run from the repository root") 2))
+      ((or (equal cc "") (equal target ""))
+       (progn (print "[SKIP] sdk_build_test: gcc or a supported native host not found") (print "SDK_BUILD_TEST_OK") 0))
+      (t (let ((fails (sh/with-temp-dir "amm-sdk-build" (lambda ((tmp str)) -> i64 (run-all root tmp cc target)))))
+           (if (fx= fails 0) (progn (print "SDK_BUILD_TEST_OK") 0) 1))))))
