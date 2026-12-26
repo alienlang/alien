@@ -293,6 +293,7 @@
       "tests/stdlib/text/search_test.aln" "tests/stdlib/text/search_hostile_test.aln"
       "tests/stdlib/formats/xlsx_test.aln" "tests/stdlib/formats/xlsx_regress_test.aln"
       "tests/stdlib/formats/xlsx_r65_regress_test.aln" "tests/stdlib/formats/xlsx_xml_stream_w8l_test.aln"
+      "tests/stdlib/formats/xlsx_formula_parse_w8p_test.aln"
       "tests/stdlib/formats/xlsx_hostile_test.aln" "tests/stdlib/formats/xlsx_oracle_test.aln"
       "tests/stdlib/media/raster_test.aln" "tests/stdlib/media/raster_hostile_test.aln"
       "tests/x509_test.aln" "tests/stdlib/net/x509_hostile_test.aln" "tests/stdlib/net/x509_oracle_test.aln"

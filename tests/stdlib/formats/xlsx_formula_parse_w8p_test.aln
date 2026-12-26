@@ -1,0 +1,238 @@
+;;; tests/stdlib/formats/xlsx_formula_parse_w8p_test.aln -- Wave-8P parity, SWAR, carry-trap, boundary, and O(1)-stack test.
+;;; Pure `--strict-types --caps none`. Pinned byte-exact SHA-256 golden digest verified against unmodified bad627e20849.
+
+(import doc.xlsx_formula_parse :as xfp)
+(import doc.xlsx_types :as xt)
+(import result :as r)
+
+;; Raise on failed assertion so every backend exits non-zero on mismatch.
+(def- assert-eq ((ok bool) (msg str)) -> i64
+  (if ok 0 (error (cat "xlsx_formula_parse_w8p_test FAIL: " msg))))
+
+;; Convert a binary byte string to lowercase hex.
+(def- hex-str ((s str) (i i64) (out !strbuf)) -> str
+  (if (fx>= i (len s))
+    (strbuf-to-str out)
+    (let ((b (byte s i)) (d "0123456789abcdef"))
+      (hex-str s (fx+ i 1) (strbuf-push-byte! (strbuf-push-byte! out (byte d (fxshr b 4))) (byte d (fxand b 15)))))))
+
+;; Repeat string s k times into out.
+(def- rep-str ((s str) (k i64) (out !strbuf)) -> str
+  (if (fx<= k 0) (strbuf-to-str out) (rep-str s (fx- k 1) (strbuf-push-str! out s))))
+
+;; Append a length-prefixed string "<len>:<bytes>;" to out for unambiguous serialization.
+(def- push-lstr ((out !strbuf) (s str)) -> !strbuf
+  (strbuf-push-byte! (strbuf-push-str! (strbuf-push-byte! (strbuf-push-str! out (str (len s))) 58) s) 59))
+
+;; Append an integer followed by ';' to out.
+(def- push-int ((out !strbuf) (v i64)) -> !strbuf
+  (strbuf-push-byte! (strbuf-push-str! out (str v)) 59))
+
+;; Append an optional string tagged as "N;" or "S<len>:<bytes>;".
+(def- push-opt-str ((out !strbuf) (ms (? str))) -> !strbuf
+  (if (null ms) (strbuf-push-str! out "N;") (push-lstr (strbuf-push-byte! out 83) ms)))
+
+;; Append an exact IEEE-754 bit pattern of f64 via f64->bits for bit-exact numeric parity.
+(def- push-f64-bits ((out !strbuf) (v f64)) -> !strbuf
+  (strbuf-push-byte! (strbuf-push-str! out (str (f64->bits v))) 59))
+
+;; Work item for O(1)-stack canonical serialization of FExpr trees.
+(data SerItem
+  (SIExpr (e xfp/FExpr))
+  (SIArgs (xs (list xfp/FExpr)))
+  (SIMark (tag i64)))
+
+;; Serialize FExpr trees unambiguously in O(1) call stack (safe under --wasm-no-tail-call).
+(def- ser-expr ((stk (list SerItem)) (out !strbuf)) -> !strbuf
+  (if (null stk)
+    out
+    (let ((rest (cdr stk)))
+      (match (car stk)
+        ((SIMark tag) (ser-expr rest (strbuf-push-byte! out tag)))
+        ((SIArgs xs)
+         (if (null xs)
+           (ser-expr rest (strbuf-push-byte! out 93))
+           (ser-expr (cons (SIExpr (car xs)) (cons (SIArgs (cdr xs)) rest)) out)))
+        ((SIExpr e)
+         (match e
+           ((xfp/FLit v)
+            (let (((o1 !strbuf)
+                   (match v
+                     ((xt/XEmpty) (strbuf-push-str! out "LE;"))
+                     ((xt/XNum x) (push-f64-bits (strbuf-push-str! out "LN") x))
+                     ((xt/XStr s) (push-lstr (strbuf-push-str! out "LS") s))
+                     ((xt/XBool b) (strbuf-push-str! out (if b "LB1;" "LB0;")))
+                     ((xt/XDate d) (push-f64-bits (strbuf-push-str! out "LD") d))
+                     ((xt/XErr ec) (push-lstr (strbuf-push-str! out "LX") ec)))))
+              (ser-expr rest o1)))
+           ((xfp/FRefExpr rf)
+            (let* (((o1 !strbuf) (push-opt-str (strbuf-push-byte! out 82) (xfp/fref-sheet rf)))
+                   ((o2 !strbuf) (push-int (push-int o1 (xfp/fref-row rf)) (xfp/fref-col rf))))
+              (ser-expr rest o2)))
+           ((xfp/FRangeExpr sh r1 c1 r2 c2)
+            (let* (((o1 !strbuf) (push-opt-str (strbuf-push-byte! out 71) sh))
+                   ((o2 !strbuf) (push-int (push-int (push-int (push-int o1 r1) c1) r2) c2)))
+              (ser-expr rest o2)))
+           ((xfp/FUnary op a)
+            (let (((o1 !strbuf) (push-lstr (strbuf-push-byte! out 85) (str op))))
+              (ser-expr (cons (SIExpr a) (cons (SIMark 41) rest)) o1)))
+           ((xfp/FPostfixPct a)
+            (ser-expr (cons (SIExpr a) (cons (SIMark 37) rest)) (strbuf-push-byte! out 80)))
+           ((xfp/FBin op l rr)
+            (let (((o1 !strbuf) (push-lstr (strbuf-push-byte! out 66) (str op))))
+              (ser-expr (cons (SIExpr l) (cons (SIExpr rr) (cons (SIMark 41) rest))) o1)))
+           ((xfp/FCall nm args)
+            (let (((o1 !strbuf) (strbuf-push-byte! (push-lstr (strbuf-push-byte! out 67) nm) 91)))
+              (ser-expr (cons (SIArgs args) rest) o1)))
+           ((xfp/FEmptyArg) (ser-expr rest (strbuf-push-str! out "M;")))))))))
+
+;; Record one xlsx-parse-formula-ast result (tagged Ok + AST or Err + message) into out.
+(def- rec-parse ((src str) (md i64) (out !strbuf)) -> !strbuf
+  (match (xfp/xlsx-parse-formula-ast src md)
+    ((r/Err msg) (push-lstr (strbuf-push-byte! out 69) msg))
+    ((r/Ok expr) (ser-expr (list (SIExpr expr)) (strbuf-push-byte! out 79)))))
+
+;; Sweep every byte 0..255 across offsets 0..8: 8B SWAR lanes for skip-ws/scan-ident + parity for scan-num-span/scan-quoted.
+(def- check-swar-lanes ((b i64) (lane i64) (out !strbuf) (cnt i64)) -> (values str i64)
+  (cond
+    ((fx>= b 256) (values (strbuf-to-str out) cnt))
+    ((fx>= lane 9) (check-swar-lanes (fx+ b 1) 0 out cnt))
+    (t
+     (let* ((bs (bytes-byte b))
+            (sp (rep-str " " lane (strbuf-new 16)))
+            (id (rep-str "a" (fx+ lane 9) (strbuf-new 24)))
+            (dg (rep-str "1" (fx+ lane 1) (strbuf-new 16)))
+            (s1 (cat sp bs "A1+1234567"))
+            (s2 (cat "=" id bs "z+1234567"))
+            (s3 (cat "=" dg bs "9+1234567"))
+            (s4 (cat "=\"" sp bs "x1234567890\""))
+            (s5 (cat "='" sp bs "x1234567890'!A1"))
+            ((o1 !strbuf) (rec-parse s1 64 out))
+            ((o2 !strbuf) (rec-parse s2 64 o1))
+            ((o3 !strbuf) (rec-parse s3 64 o2))
+            ((o4 !strbuf) (rec-parse s4 64 o3))
+            ((o5 !strbuf) (rec-parse s5 64 o4)))
+       (check-swar-lanes b (fx+ lane 1) o5 (fx+ cnt 5))))))
+
+;; Test intra-word carry-trap byte pairs at offsets 0/1..6/7 and 7/8 for skip-ws/scan-ident + parity for scan-num-span/scan-quoted.
+(def- check-carry-pairs ((pairs (vec (pair i64 i64))) (pi i64) (off i64) (out !strbuf) (cnt i64)) -> (values str i64)
+  (cond
+    ((fx>= pi (len pairs)) (values (strbuf-to-str out) cnt))
+    ((fx>= off 8) (check-carry-pairs pairs (fx+ pi 1) 0 out cnt))
+    (t
+     (let* ((pr (at pairs pi))
+            (ab (cat (bytes-byte (car pr)) (bytes-byte (cdr pr))))
+            (pad-sp (rep-str " " off (strbuf-new 16)))
+            (pad-id (rep-str "a" (fx+ off 9) (strbuf-new 24)))
+            (pad-dg (rep-str "5" (fx+ off 1) (strbuf-new 16)))
+            (s1 (cat pad-sp ab "   B2+1234567"))
+            (s2 (cat "=" pad-id ab "foo+1234567"))
+            (s3 (cat "=" pad-dg ab "7+1234567"))
+            (s4 (cat "=\"" pad-sp ab "tail12345678\""))
+            (s5 (cat "='" pad-sp ab "sh12345678'!B2"))
+            ((o1 !strbuf) (rec-parse s1 64 out))
+            ((o2 !strbuf) (rec-parse s2 64 o1))
+            ((o3 !strbuf) (rec-parse s3 64 o2))
+            ((o4 !strbuf) (rec-parse s4 64 o3))
+            ((o5 !strbuf) (rec-parse s5 64 o4)))
+       (check-carry-pairs pairs pi (fx+ off 1) o5 (fx+ cnt 5))))))
+
+;; Build comprehensive edge, precedence, error-ordering, escape, ref, range, and limit boundary corpus.
+(def- build-edge-cases () -> (vec (pair str i64))
+  (let* ((max-ok (cat "=" (rep-str " " 32766 (strbuf-new 32768)) "1"))
+         (max-bad (cat "=" (rep-str " " 32767 (strbuf-new 32769)) "1"))
+         (tok-ok (cat "=SUM(1" (rep-str ",1" 4094 (strbuf-new 8200)) ")"))
+         (tok-8193 (cat "=1" (rep-str "+1" 4096 (strbuf-new 8200))))
+         (tok-bad (cat "=SUM(1" (rep-str ",1" 4095 (strbuf-new 8202)) ")"))
+         (slow-tok-bad (cat "=1e999" (rep-str "+1" 4096 (strbuf-new 8200))))
+         (slow-chunk-err (cat "=1e999" (rep-str "+1" 150 (strbuf-new 320)) "+@"))
+         (long-esc-mix (cat "=\"" (rep-str "abcdefghij" 150 (strbuf-new 1600)) "\"\""
+                            (rep-str "klmnopqrst" 150 (strbuf-new 1600)) "\""))
+         (long-lfn (cat "=" (rep-str "abcd" 80 (strbuf-new 320)) "(1)"))
+         (hi-sh (cat "=" (bytes-byte 195) (bytes-byte 137) "t" (bytes-byte 195) (bytes-byte 169) "!A1:B2")))
+    (vec
+      (cons "" 64) (cons "   \t\r\n  " 64) (cons "=" 64) (cons "  =  " 64)
+      (cons "1+2*3^4-5/6&\"ab\"<>7<=8>=9<10>11=12" 64)
+      (cons "=1+2*3-4/5^2%" 64) (cons "=--++1%%%" 64) (cons "=-2^2" 64) (cons "=2^-3" 64)
+      (cons "=0" 64) (cons "=.5" 64) (cons "=.5e+2" 64) (cons "=1.25E-4" 64) (cons "=123456789012345" 64)
+      (cons "=12345678901234567890" 64) (cons "=1e999" 64) (cons "=1e+" 64) (cons "=1e" 64) (cons "=." 64)
+      (cons "=\"\"" 64) (cons "=\"\"\"\"" 64) (cons "=\"a\"\"b\"\"c\"" 64) (cons "=\"unterminated" 64)
+      (cons "='Sheet 1'!A1" 64) (cons "='O''Brien'!$A$1:$B$2" 64) (cons "=''''''!A1" 64)
+      (cons "='unterminated!A1" 64) (cons "='NoBang'" 64) (cons "='Sheet'!" 64) (cons "='Sheet'!123" 64)
+      (cons "=TRUE" 64) (cons "=false" 64) (cons "=TrUe" 64) (cons "=TRUE()" 64) (cons "=FALSE ()" 64)
+      (cons "=TRUE!A1" 64) (cons "=FALSE !A1" 64) (cons "=true_x" 64)
+      (cons "=#DIV/0!" 64) (cons "=#VALUE!" 64) (cons "=#NAME?" 64) (cons "=#NULL!" 64)
+      (cons "=#REF!" 64) (cons "=#NUM!" 64) (cons "=#N/A" 64) (cons "=#FOO!" 64) (cons "=#div/0!" 64)
+      (cons "=_xlfn.XLOOKUP(A1,B1:B5,C1:C5)" 64) (cons "=_XLFN._XLWS.FILTER(A1:B5,C1:C5)" 64)
+      (cons "=_xlfn.(1)" 64) (cons "=_xlfn._xlws.(1)" 64) (cons "=sum(1,2)" 64)
+      (cons "=A1" 64) (cons "=$A1" 64) (cons "=A$1" 64) (cons "=$A$1" 64) (cons "=xfd1048576" 64)
+      (cons "=XFE1" 64) (cons "=A0" 64) (cons "=A1048577" 64) (cons "=C5:A1" 64)
+      (cons "=A:A" 64) (cons "=$D:$B" 64) (cons "=XFD:A" 64) (cons "=XFE:A" 64) (cons "=A:XFE" 64) (cons "=A:1" 64)
+      (cons "=Sheet1!A1:Sheet1!B2" 64) (cons "=sheet1!A1:SHEET1!B2" 64)
+      (cons "=Sheet1!A1:Sheet2!B2" 64) (cons "=A1:Sheet1!B2" 64)
+      (cons "='My ''S'''!A1:'my ''s'''!B2" 64) (cons "='S1'!A1:'S2'!B2" 64)
+      (cons "='S1'!A1:'S1'" 64) (cons "='S1'!A1:'S1'!123" 64) (cons "=Sheet1!A1:Sheet1!123" 64)
+      (cons "=FOO()" 64) (cons "=FOO(,)" 64) (cons "=FOO(,,)" 64) (cons "=FOO(1,,2,)" 64)
+      (cons "=FOO(,1)" 64) (cons "=FOO(1,2)%" 64) (cons "=FOO(1 2)" 64) (cons "=FOO(1" 64)
+      (cons "=(1+2)%" 64) (cons "=(1+2" 64) (cons "=1+2)" 64) (cons "=1 2" 64)
+      (cons "=1 + ) @" 64) (cons "=((( \"unterminated" 64) (cons "=1 + ) #BAD!" 64)
+      (cons "=A1:" 64) (cons "=A:" 64) (cons "=1e999 + @" 64) (cons slow-tok-bad 64)
+      (cons "=12345678901234567890.123456789" 64)
+      (cons "=((1))" 2) (cons "=((1))" 1) (cons "=(((1)))" 2) (cons "=((1))" 0) (cons "=((1))" -5)
+      (cons "=--1" 2) (cons "=---1" 2) (cons "=1%%" 2) (cons "=1%%%" 2)
+      (cons "=1+2+3" 2) (cons "=1+2+3+4" 2) (cons "=F(G(1))" 2) (cons "=F(G(H(1)))" 2)
+      (cons (cat "=" (rep-str "(" 64 (strbuf-new 64)) "1" (rep-str ")" 64 (strbuf-new 64))) 100)
+      (cons (cat "=" (rep-str "(" 65 (strbuf-new 65)) "1" (rep-str ")" 65 (strbuf-new 65))) 100)
+      (cons hi-sh 64) (cons max-ok 64) (cons max-bad 64) (cons tok-ok 64) (cons tok-8193 64) (cons tok-bad 64)
+      (cons slow-chunk-err 64) (cons long-esc-mix 64) (cons long-lfn 64))))
+
+;; Run all edge cases into out and return (values str count).
+(def- run-edge-cases ((xs (vec (pair str i64))) (i i64) (out !strbuf) (cnt i64)) -> (values str i64)
+  (if (fx>= i (len xs))
+    (values (strbuf-to-str out) cnt)
+    (let ((pr (at xs i)))
+      (run-edge-cases xs (fx+ i 1) (rec-parse (car pr) (cdr pr) out) (fx+ cnt 1)))))
+
+;; Verify O(1)-stack Wasm32 --wasm-no-tail-call safety on 3501-arg call, long strings, and 8 KiB ws/ident runs.
+(def- check-o1-stack () -> i64
+  (let* ((wide-args (cat "=SUM(A1" (rep-str ",B2" 3500 (strbuf-new 11000)) ")"))
+         (r1 (xfp/xlsx-parse-formula-ast wide-args 64))
+         (_ (assert-eq (match r1 ((r/Ok (xfp/FCall nm args)) (and (equal nm "SUM") (fx= (length args) 3501))) (_ nil)) "wide-args"))
+         (ws8k (cat "=" (rep-str " \t\r\n    " 1024 (strbuf-new 8192)) "A1"))
+         (r2 (xfp/xlsx-parse-formula-ast ws8k 64))
+         (_ (assert-eq (match r2 ((r/Ok (xfp/FRefExpr rf)) (and (fx= (xfp/fref-row rf) 1) (fx= (xfp/fref-col rf) 1))) (_ nil)) "ws8k"))
+         (str8k (cat "=\"" (rep-str "abcdefgh\"\"ij" 680 (strbuf-new 8200)) "\""))
+         (exp-str8k (rep-str "abcdefgh\"ij" 680 (strbuf-new 7480)))
+         (r3 (xfp/xlsx-parse-formula-ast str8k 64))
+         (_ (assert-eq (match r3 ((r/Ok (xfp/FLit (xt/XStr sv))) (and (fx= (len sv) 7480) (equal sv exp-str8k))) (_ nil)) "str8k"))
+         (id8k (cat "=" (rep-str "a0b1c2d3" 1024 (strbuf-new 8192)) "(1)"))
+         (r4 (xfp/xlsx-parse-formula-ast id8k 64))
+         (_ (assert-eq (match r4 ((r/Ok (xfp/FCall nm _)) (fx= (len nm) 8192)) (_ nil)) "id8k"))
+         (tok8193 (cat "=1" (rep-str "+1" 4096 (strbuf-new 8200))))
+         (r5 (xfp/xlsx-parse-formula-ast tok8193 64))
+         (_ (assert-eq (match r5 ((r/Err msg) (equal msg "xlsx: formula exceeds max token count")) (_ nil)) "tok8193")))
+    0))
+
+;; Compute the golden SHA-256 parity digest and exact runtime case count across all corpus categories.
+(def- compute-golden () -> (values str i64)
+  (let* ((pairs (vec (cons 127 128) (cons 255 127) (cons 255 255) (cons 128 127) (cons 127 127)
+                     (cons 64 65) (cons 90 91) (cons 96 97) (cons 122 123)
+                     (cons 47 48) (cons 57 58) (cons 8 9) (cons 13 14) (cons 11 12) (cons 10 11)
+                     (cons 31 32) (cons 32 33) (cons 33 34) (cons 35 36) (cons 38 39)
+                     (cons 45 46) (cons 94 95)))
+         (edges (build-edge-cases)))
+    (bind (s1 c1) (check-swar-lanes 0 0 (strbuf-new 65536) 0)
+      (bind (s2 c2) (check-carry-pairs pairs 0 0 (strbuf-new 65536) 0)
+        (bind (s3 c3) (run-edge-cases edges 0 (strbuf-new 16384) 0)
+          (let* ((total (fx+ (fx+ c1 c2) c3))
+                 (payload (cat s1 s2 s3 "COUNT=" (str total) ";")))
+            (values (hex-str (sha256 payload) 0 (strbuf-new 64)) total)))))))
+
+;; Entrypoint executing all Wave-8P SWAR, carry-trap, boundary, O(1)-stack, and golden-digest assertions.
+(def main () -> str
+  (let ((_ (check-o1-stack)))
+    (bind (got cnt) (compute-golden)
+      (let* ((_1 (assert-eq (fx= cnt 12520) (cat "count mismatch: got " (str cnt))))
+             (_2 (assert-eq (equal got "058514ac9a99197c2bcb13878abe4fed7b5fe63b782802edea3054a6d3a7ed84")
+                            (cat "golden SHA-256 mismatch: got " got))))
+        "ALL_TESTS_PASSED"))))
