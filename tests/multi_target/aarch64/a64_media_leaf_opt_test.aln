@@ -1,0 +1,420 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; tests/multi_target/aarch64/a64_media_leaf_opt_test.aln -- AArch64 NEON media-leaf, scalar/NEON peephole & trampoline suite.
+;;; Verifies pinned AArch64 disassembly (compatible with both GNU objdump decimal `#64` and llvm-objdump hex `#0x40`),
+;;; exact 5-way cross-target checksum parity (x86-64 -O2, aarch64 -O1, aarch64 -O2 --verify-ir, aarch64 -Os,
+;;; aarch64 -O2 --gc-size 65536), -Os compactness, alien-ir-verify --arch aarch64, and negative MIR soundness controls.
+;;; Usage: [ALIEN=...] [COMPILER=...] [IRV=...] [QEMU_AARCH64=...] [ALIEN_NO_SKIP=1] ./tests/multi_target/aarch64/a64_media_leaf_opt_test.aln
+
+(import str :as s)
+(import sh :as sh)
+(import mt_test_helpers :only (env-or find-qemu find-a64-objdump join-path no-skip-strict-mode-p))
+
+;; Execute argv `cmd`, returning stdout or failing with `label` on non-zero exit.
+(def- run-cmd ((cmd (list str)) (label str)) -> str !exec
+  (let ((r (sh/exec-cmd cmd "")))
+    (if (fx= (at r 0) 0)
+      (at r 1)
+      (error (cat "a64_media_leaf_opt_test: " label " failed (exit " (str (at r 0)) "): " (at r 2))))))
+
+;; Corpus part 1: deterministic generators, hashers, R4 byte-op/swizzle4/deinterleave/interleave/macc tests.
+(def- corpus-p1 () -> str
+  (cat "(def mk-u8 ((n i64) (seed i64) (i i64) (v !u8-vec)) -> !u8-vec\n"
+       "  (if (fx>= i n) v (mk-u8 n seed (fx+ i 1) (u8-vec-set v i (fxand (fx+ (fx* i 73) seed) 255)))))\n"
+       "(def mk-i64v ((n i64) (step i64) (bias i64) (mask i64) (i i64) (v !i64-vec)) -> !i64-vec\n"
+       "  (if (fx>= i n) v (mk-i64v n step bias mask (fx+ i 1) (i64-vec-set v i (fx+ bias (fxand (fx* i step) mask))))))\n"
+       "(def h-u8 ((v u8-vec) (i i64) (n i64) (h i64)) -> i64\n"
+       "  (if (fx>= i n) h (h-u8 v (fx+ i 1) n (fxand (fx+ (fx* h 16777619) (u8-vec-ref v i)) 1152921504606846975))))\n"
+       "(def h-i32 ((v i32-vec) (i i64) (n i64) (h i64)) -> i64\n"
+       "  (if (fx>= i n) h (h-i32 v (fx+ i 1) n (fxand (fx+ (fx* h 16777619) (fxand (i32-vec-ref v i) 4294967295)) 1152921504606846975))))\n"
+       "(def test-byteop-ops ((op i64) (n i64) (a u8-vec) (b u8-vec) (h i64)) -> i64\n"
+       "  (if (fx>= op 6) h\n"
+       "    (let ((o (u8-vec-byte-op op (u8-vec-make n 19) 0 a 0 b 0 n)))\n"
+       "      (test-byteop-ops (fx+ op 1) n a b (h-u8 o 0 n h)))))\n"
+       "(def test-byteop-lens ((ls (list i64)) (a u8-vec) (b u8-vec) (h i64)) -> i64\n"
+       "  (if (null ls) h (test-byteop-lens (cdr ls) a b (test-byteop-ops 0 (car ls) a b h))))\n"
+       "(def test-swiz-lens ((ls (list i64)) (s u8-vec) (h i64)) -> i64\n"
+       "  (if (null ls) h\n"
+       "    (let* ((np (car ls)) (nb (fx* np 4))\n"
+       "           ;; perm=1866 (BGRA: 2,1,0,3 -> zero 0xff lane fast loop) and perm=2890 (2,1,0,5 -> 0xff alpha)\n"
+       "           (o0 (u8-vec-swizzle4 (u8-vec-make nb 7) 0 s 0 1866 np))\n"
+       "           (o1 (u8-vec-swizzle4 (u8-vec-make nb 7) 0 s 0 2890 np))\n"
+       "           (o2 (u8-vec-swizzle4 (u8-vec-make nb 7) 0 s 0 2378 np)))\n"
+       "      (test-swiz-lens (cdr ls) s (h-u8 o2 0 nb (h-u8 o1 0 nb (h-u8 o0 0 nb h)))))))\n"
+       "(def test-planar-ch ((ch i64) (ls (list i64)) (s u8-vec) (h i64)) -> i64\n"
+       "  (if (null ls) h\n"
+       "    (let* ((np (car ls)) (nb (fx* np ch))\n"
+       "           (pl (u8-vec-deinterleave (u8-vec-make nb 3) 0 np s 0 ch np))\n"
+       "           (bk (u8-vec-interleave (u8-vec-make nb 5) 0 pl 0 np ch np)))\n"
+       "      (test-planar-ch ch (cdr ls) s (h-u8 bk 0 nb (h-u8 pl 0 nb h))))))\n"
+       "(def test-macc-all ((rgb u8-vec)) -> i64\n"
+       "  (let* ((o-rgb (i64-vec-from-list '(0 1 2 0)))\n"
+       "         (o-bgr (i64-vec-from-list '(2 1 0 0)))\n"
+       "         ;; (a) u16 non-negative RGBA & RGB24 fast paths (BT.601 Y: 66, 129, 25, bias=4224, sh=8)\n"
+       "         (sp-u4 (i64-vec-from-list '(3 81 66 129 25 0 4 4 4 0 4224 8)))\n"
+       "         (sp-u3 (i64-vec-from-list '(3 81 66 129 25 0 3 3 3 0 4224 8)))\n"
+       "         ;; (b) s16 signed packed RGBA & BGR24 smlal paths (BT.601 U: -38, -74, 112, bias=32896, sh=8)\n"
+       "         (sp-s4 (i64-vec-from-list '(3 81 -38 -74 112 0 4 4 4 0 32896 8)))\n"
+       "         (sp-s3 (i64-vec-from-list '(3 81 -38 -74 112 0 3 3 3 0 32896 8)))\n"
+       "         ;; (c) u16 overflow boundary (255*(200+200+200) = 153000 > 65535 -> must use smlal, not u16!)\n"
+       "         (sp-ov (i64-vec-from-list '(3 64 200 200 200 0 4 4 4 0 100 10)))\n"
+       "         ;; (d) wide coeff > 32767 (40000 -> must fall back to 32-bit mla.4s general path!)\n"
+       "         (sp-wd (i64-vec-from-list '(3 64 40000 -20000 10000 0 4 4 4 0 0 15)))\n"
+       "         (m0 (u8-vec-macc-u8 (u8-vec-make 81 0) 0 rgb rgb rgb rgb o-rgb sp-u4))\n"
+       "         (m1 (u8-vec-macc-u8 (u8-vec-make 81 0) 0 rgb rgb rgb rgb o-rgb sp-u3))\n"
+       "         (m2 (u8-vec-macc-u8 (u8-vec-make 81 0) 0 rgb rgb rgb rgb o-rgb sp-s4))\n"
+       "         (m3 (u8-vec-macc-u8 (u8-vec-make 81 0) 0 rgb rgb rgb rgb o-bgr sp-s3))\n"
+       "         (m4 (u8-vec-macc-u8 (u8-vec-make 64 0) 0 rgb rgb rgb rgb o-rgb sp-ov))\n"
+       "         (m5 (u8-vec-macc-u8 (u8-vec-make 64 0) 0 rgb rgb rgb rgb o-rgb sp-wd)))\n"
+       "    (h-u8 m5 0 64 (h-u8 m4 0 64 (h-u8 m3 0 81 (h-u8 m2 0 81 (h-u8 m1 0 81 (h-u8 m0 0 81 1))))))))\n"))
+
+;; Corpus part 2: resample-h/v16 (shift + div + saturation), crc32/adler32/crc32c, try/unwind-protect, zero-csel/stp, no-f64-fma.
+(def- corpus-p2 () -> str
+  (cat "(def test-resample ((rgb u8-vec)) -> i64\n"
+       "  (let* ((tidx (mk-i64v 160 3 0 31 0 (i64-vec-make 160 0)))\n"
+       "         (tw-s (mk-i64v 160 513 -1500 4095 0 (i64-vec-make 160 0)))\n"
+       "         (tw-d (mk-i64v 160 331 100 1023 0 (i64-vec-make 160 0)))\n"
+       "         (toff (i64-vec-from-list '(0 1 3 6 10 15 21 26 32 37 43 50 55 61 66 72 78)))\n"
+       "         (hp0 (i64-vec-from-list '(16 4 0 8192 14)))\n"
+       "         (hp1 (i64-vec-from-list '(16 4 1 500 1000)))\n"
+       "         (rh0 (u8-vec-resample-h (i32-vec-make 64 0) 0 rgb 0 tidx tw-s toff hp0))\n"
+       "         (rh1 (u8-vec-resample-h (i32-vec-make 64 0) 0 rgb 0 tidx tw-d toff hp1))\n"
+       "         ;; Vertical resample: 16 px x 4 rows, mode=0 (NEON shift+saturate) and mode=1 (div)\n"
+       "         (hbuf (u8-vec-resample-h (i32-vec-make 256 0) 0 rgb 0 tidx tw-s toff hp0))\n"
+       "         (vtidx (i64-vec-from-list '(0 1 2 3 0 2 1 3 2 0 1 2 3 1 0 2)))\n"
+       "         (vtw0 (i64-vec-from-list '(5000 -2000 14000 3000 8000 8000 -9000 20000 4096 4096 4096 4096 30000 30000 -40000 1000)))\n"
+       "         (vtw1 (i64-vec-from-list '(500 700 900 300 400 600 800 200 100 200 300 400 500 600 700 800)))\n"
+       "         (vtoff (i64-vec-from-list '(0 3 7 12 16)))\n"
+       "         (vp0 (i64-vec-from-list '(16 4 4 0 0 64 0 8192 14)))\n"
+       "         (vp1 (i64-vec-from-list '(16 4 4 0 0 64 1 250 1000)))\n"
+       "         (rv0 (u8-vec-resample-v16 (u8-vec-make 256 0) 0 hbuf 64 vtidx vtw0 vtoff vp0))\n"
+       "         (rv1 (u8-vec-resample-v16 (u8-vec-make 256 0) 0 hbuf 64 vtidx vtw1 vtoff vp1)))\n"
+       "    (h-u8 rv1 0 256 (h-u8 rv0 0 256 (h-i32 rh1 0 64 (h-i32 rh0 0 64 3))))))\n"
+       "(def test-cksum-lens ((ls (list i64)) (a u8-vec) (h i64)) -> i64\n"
+       "  (if (null ls) h\n"
+       "    (let* ((n (car ls))\n"
+       "           (c1 (fxand (crc32-ieee-u8-vec 305419896 a 0 n) 4294967295))\n"
+       "           (c2 (adler32-update 1 a 0 n))\n"
+       "           (c3 (fxand (crc32c-u8-vec 1732584193 a 0 n) 4294967295)))\n"
+       "      (test-cksum-lens (cdr ls) a (fxand (fx+ (fx* h 131) (fxor c1 (fxor c2 c3))) 1152921504606846975)))))\n"
+       ";; User kernel exercising movz 0 + csel -> xzr, movz 0 + stp-off -> xzr, and zero-f64-fma parity.\n"
+       "(def clamp-zero-pair ((x i64) (lim i64) (out !i64-vec)) -> !i64-vec\n"
+       "  (let* ((a (if (fx<= x lim) x 0))\n"
+       "         (b (if (fx>= x 0) a 0)))\n"
+       "    (i64-vec-set (i64-vec-set (i64-vec-set out 0 0) 1 0) 2 b)))\n"
+       "(def clamp-loop ((i i64) (n i64) (lim i64) (v !i64-vec) (acc i64)) -> i64\n"
+       "  (if (fx>= i n) acc\n"
+       "    (let* (((v1 !i64-vec) (clamp-zero-pair (fx- i 4) lim v))\n"
+       "           (cur (i64-vec-ref v1 2)))\n"
+       "      (clamp-loop (fx+ i 1) n lim v1 (fx+ acc cur)))))\n"
+       "(def store-q-pair ((dst !f64-vec) (a f64-vec) (i i64) (n i64)) -> !f64-vec\n"
+       "  (if (fx>= i n) dst\n"
+       "    (let ((x (f64+ (f64-vec-ref a i) 1.5)))\n"
+       "      (store-q-pair (f64-vec-set dst i x) a (fx+ i 1) n))))\n"
+       ";; Live RMW self-alias regression: a[i] + a[i]*k, a[i] + k*a[i], a[i] + a[i]*a[i] on i32-vec and f64-vec.\n"
+       "(def rmw-self-i32 ((dst !i32-vec) (a i32-vec) (k i64) (i i64) (n i64)) -> !i32-vec\n"
+       "  (if (fx>= i n) dst\n"
+       "    (let* ((v (i32-vec-ref a i))\n"
+       "           (r1 (fx+ v (fx* v k)))\n"
+       "           (r2 (fx+ r1 (fx* k r1)))\n"
+       "           (r3 (fx+ r2 (fx* r2 r2))))\n"
+       "      (rmw-self-i32 (i32-vec-set dst i (fxand r3 65535)) a k (fx+ i 1) n))))\n"
+       "(def rmw-self-f64 ((n i64)) -> i64\n"
+       "  (let* ((v (f64-vec-make n 1.75))\n"
+       "         (ax (f64-vec-axpy 2.5 v v)))\n"
+       "    (f64->int (f64* (f64-vec-ref ax (fx- n 1)) 16.0))))\n"
+       "(def test-tramps () -> i64 (!try !actors)\n"
+       "  (let* ((me (self))\n"
+       "         (t1 (xa-try (lambda () (fx+ 40 2))))\n"
+       "         (t2 (xa-try (lambda () (error \"boom\"))))\n"
+       "         (u1 (unwind-protect (fx+ 10 5) (send me 1)))\n"
+       "         (u2 (xa-try (lambda () (unwind-protect (error \"fail\") (send me 10)))))\n"
+       "         (u3 (catch-return (unwind-protect (progn (with-arena (return-val 77)) 0) (send me 100))))\n"
+       "         (s (fx+ (recv) (fx+ (recv) (recv)))))\n"
+       "    (if (and (eq (at t1 0) 'ok) (fx= (at t1 1) 42) (eq (at t2 0) 'err) (fx= u1 15) (eq (at u2 0) 'err) (fx= u3 77))\n"
+       "      s -999)))\n"
+       "(def main () -> str (!try !actors)\n"
+       "  (let* ((a (mk-u8 512 17 0 (u8-vec-make 512 0)))\n"
+       "         (b (mk-u8 512 89 0 (u8-vec-make 512 0)))\n"
+       "         (h-bo (test-byteop-lens '(0 1 15 16 31 32 63 64 65 127 128 129 257) a b 1))\n"
+       "         (h-sw (test-swiz-lens '(0 1 3 4 5 15 16 17 32 35) a 2))\n"
+       "         (h-pl (test-planar-ch 4 '(0 15 16 31 32 33 48 65) a (test-planar-ch 3 '(0 16 32 48 65) a (test-planar-ch 2 '(0 16 32 48 65) a 3))))\n"
+       "         (h-mc (test-macc-all a))\n"
+       "         (h-rs (test-resample a))\n"
+       "         (h-ck (test-cksum-lens '(0 1 2 3 4 7 8 15 16 17 31 32 33 48 63 64 65 127 128 135 512) a 5))\n"
+       "         (cz (clamp-loop 0 25 12 (i64-vec-make 4 9) 0))\n"
+       "         (sq (store-q-pair (f64-vec-make 32 0.0) (f64-vec-make 32 2.25) 0 32))\n"
+       "         (iv (rmw-self-i32 (i32-vec-make 32 0) (i32-vec-make 32 3) 5 0 32))\n"
+       "         (rmw-chk (fx+ (h-i32 iv 0 32 7) (rmw-self-f64 32)))\n"
+       "         (ap (bits->f64 4607182418800017409)) (am (bits->f64 4607182418800017407))\n"
+       "         (nfma (if (= (f64->bits (f64+ (f64* ap am) -1.0)) 0) 1 -999))\n"
+       "         (tr (test-tramps)))\n"
+       "    (cat \"BO=\" (str h-bo) \" SW=\" (str h-sw) \" PL=\" (str h-pl) \" MC=\" (str h-mc)\n"
+       "         \" RS=\" (str h-rs) \" CK=\" (str h-ck) \" CZ=\" (str cz)\n"
+       "         \" SQ=\" (str (f64->int (f64* (f64-vec-ref sq 31) 4.0))) \" RW=\" (str rmw-chk)\n"
+       "         \" NF=\" (str nfma) \" TR=\" (str tr))))\n"))
+
+;; Extract decoded instruction lines belonging to a single symbol header `sym-hdr` (e.g. `"<rt_r4_byte_op_hw>:"`).
+(def- sym-lines ((lines (list str)) (sym-hdr str) (in-s bool) (acc (list str))) -> (list str)
+  (if (null lines)
+    (reverse acc)
+    (let ((ln (car lines)))
+      (cond
+        ((fx>= (string-find ln sym-hdr 0) 0) (sym-lines (cdr lines) sym-hdr t acc))
+        ((and in-s (fx>= (string-find ln ">:" 0) 0)) (reverse acc))
+        (in-s (sym-lines (cdr lines) sym-hdr t (if (fx>= (string-find ln "\t" 0) 0) (cons ln acc) acc)))
+        (t (sym-lines (cdr lines) sym-hdr nil acc))))))
+
+;; True if every substring in `needles` appears in `ln`.
+(def- line-has-all-p ((ln str) (needles (list str))) -> bool
+  (cond
+    ((null needles) t)
+    ((fx< (string-find ln (car needles) 0) 0) nil)
+    (t (line-has-all-p ln (cdr needles)))))
+
+;; True if any line in `lines` contains all substrings in `needles` AND at least one of `any-one` (nil = no extra check).
+(def- lines-match-p ((lines (list str)) (needles (list str)) (any-one (list str))) -> bool
+  (if (null lines)
+    nil
+    (let ((ln (car lines)))
+      (if (and (line-has-all-p ln needles) (or (null any-one) (line-has-any-p ln any-one)))
+        t
+        (lines-match-p (cdr lines) needles any-one)))))
+
+;; True if `ln` contains at least one substring from `opts`.
+(def- line-has-any-p ((ln str) (opts (list str))) -> bool
+  (cond
+    ((null opts) nil)
+    ((fx>= (string-find ln (car opts) 0) 0) t)
+    (t (line-has-any-p ln (cdr opts)))))
+
+;; Assert `ok` else raise error with `msg`.
+(def- chk ((name str) (ok bool)) -> i64
+  (if ok 0 (error (cat "a64_media_leaf_opt_test FAIL: " name))))
+
+;; Assert `-Os` has strictly fewer instructions than `-O2` for symbol `sym-hdr`.
+(def- chk-os-smaller ((l-o2 (list str)) (l-os (list str)) (sym-hdr str)) -> i64
+  (let ((n2 (len (sym-lines l-o2 sym-hdr nil nil)))
+        (ns (len (sym-lines l-os sym-hdr nil nil))))
+    (chk (cat sym-hdr " -Os (" (str ns) ") < -O2 (" (str n2) ")") (and (fx> ns 0) (fx< ns n2)))))
+
+;; Convenience 2-arg wrapper extracting all decoded instructions for `sym-hdr`.
+(def- sym-insns ((lines (list str)) (sym-hdr str)) -> (list str)
+  (sym-lines lines sym-hdr nil nil))
+
+;; Extract all decoded instruction lines belonging to user `<xfn_*>` functions.
+(def- user-xfn-lines ((lines (list str)) (in-xfn bool) (acc (list str))) -> (list str)
+  (if (null lines)
+    (reverse acc)
+    (let ((ln (car lines)))
+      (cond
+        ((fx>= (string-find ln ">:" 0) 0)
+         (user-xfn-lines (cdr lines) (fx>= (string-find ln "<xfn_" 0) 0) acc))
+        (in-xfn (user-xfn-lines (cdr lines) t (cons ln acc)))
+        (t (user-xfn-lines (cdr lines) nil acc))))))
+
+;; Verify pinned AArch64 disassembly (compatible with both GNU objdump decimal `#64` and llvm-objdump hex `#0x40`).
+(def- check-disasm ((od str) (obj-o2 str) (obj-os str)) -> i64 !exec
+  (let* ((l2 (s/split-lines (run-cmd (list od "-d" obj-o2) "objdump -O2")))
+         (ls (s/split-lines (run-cmd (list od "-d" obj-os) "objdump -Os")))
+         (bo (sym-insns l2 "<rt_r4_byte_op_hw>:"))
+         (sw (sym-insns l2 "<rt_r4_swizzle4_hw>:"))
+         (di (sym-insns l2 "<rt_r4_deinterleave_hw>:"))
+         (in (sym-insns l2 "<rt_r4_interleave_hw>:"))
+         (mc (sym-insns l2 "<rt_r4_macc_u8_hw>:"))
+         (rh (sym-insns l2 "<rt_r4_resample_h_hw>:"))
+         (rv (sym-insns l2 "<rt_r4_resample_v16_hw>:"))
+         (cc (sym-insns l2 "<rt_crc32c_hw>:"))
+         (ci (sym-insns l2 "<rt_crc32_ieee_hw>:"))
+         (ad (sym-insns l2 "<rt_adler32_hw>:"))
+         (tr (sym-insns l2 "<rt_b_xa_try>:"))
+         (up (sym-insns l2 "<rt_b_unwind_protect>:"))
+         (xfn (user-xfn-lines l2 nil nil)))
+    (chk "byte_op post-index ldp/stp #64"
+      (and (lines-match-p bo '("\tldp\tq" "], ") '("#64" "#0x40"))
+           (lines-match-p bo '("\tstp\tq" "], ") '("#64" "#0x40"))))
+    (chk "swizzle4 post-index ldp/stp #64"
+      (and (lines-match-p sw '("\tldp\tq" "], ") '("#64" "#0x40"))
+           (lines-match-p sw '("\tstp\tq" "], ") '("#64" "#0x40"))))
+    (chk "deinterleave 2x paired post-index stp #32"
+      (lines-match-p di '("\tstp\tq" "], ") '("#32" "#0x20")))
+    (chk "interleave 2x paired post-index ldp #32"
+      (lines-match-p in '("\tldp\tq" "], ") '("#32" "#0x20")))
+    (chk "macc_u8 u16 mla.8h + ushl.8h + uqxtn + s16 smlal/smlal2"
+      (and (lines-match-p mc '("\tmla\t" ".8h") nil)
+           (lines-match-p mc '("\tushl\t" ".8h") nil)
+           (lines-match-p mc '("\tuqxtn\t") nil)
+           (lines-match-p mc '("\tsmlal\t") nil)
+           (lines-match-p mc '("\tsmlal2\t") nil)))
+    (chk "resample_h vectorized sshl.2d + sqxtn + sqxtn2"
+      (and (lines-match-p rh '("\tsshl\t" ".2d") nil)
+           (lines-match-p rh '("\tsqxtn\t") nil)
+           (lines-match-p rh '("\tsqxtn2\t") nil)))
+    (chk "resample_v16 vectorized sshl.2d + sqxtn + sqxtn2 + sqxtun"
+      (and (lines-match-p rv '("\tsshl\t" ".2d") nil)
+           (lines-match-p rv '("\tsqxtn\t") nil)
+           (lines-match-p rv '("\tsqxtun\t") nil)))
+    (chk "crc32c 2x paired post-index ldp #16"
+      (lines-match-p cc '("\tldp\tx3, x4, [x1], ") '("#16" "#0x10")))
+    (chk "crc32_ieee post-index ldp #64"
+      (lines-match-p ci '("\tldp\tq" "], ") '("#64" "#0x40")))
+    (chk "adler32 post-index ldp #32"
+      (lines-match-p ad '("\tldp\tq" "], ") '("#32" "#0x20")))
+    (chk "rt_b_xa_try & rt_b_unwind_protect paired saves + shared restore helper"
+      (and (lines-match-p tr '("\tstp\td9, d8,") nil)
+           (lines-match-p up '("\tstp\td9, d8,") nil)))
+    (chk "user xfn folds movz 0 + csel -> xzr and emits paired stp q"
+      (and (lines-match-p xfn '("\tcsel\t" "xzr") nil)
+           (lines-match-p xfn '("\tstp\tq") nil)))
+    (chk "zero forbidden scalar f64 fmadd" (not (lines-match-p l2 '("\tfmadd\td") nil)))
+    (chk-os-smaller l2 ls "<rt_r4_byte_op_hw>:")
+    (chk-os-smaller l2 ls "<rt_r4_swizzle4_hw>:")
+    (chk-os-smaller l2 ls "<rt_r4_deinterleave_hw>:")
+    (chk-os-smaller l2 ls "<rt_r4_interleave_hw>:")
+    (chk-os-smaller l2 ls "<rt_r4_macc_u8_hw>:")
+    (chk-os-smaller l2 ls "<rt_r4_resample_h_hw>:")
+    (chk-os-smaller l2 ls "<rt_r4_resample_v16_hw>:")
+    (chk-os-smaller l2 ls "<rt_adler32_hw>:")))
+
+;; Verify one negative RMW alias MIR case preserves both `(v-mov 31 3)` and the original RMW instruction `want-rmw`.
+(def- chk-rmw-neg ((compiler str) (name str) (mir-args str) (want-rmw str)) -> i64 !exec
+  (let ((out (run-cmd (list compiler "--call" "xa-be-a64-neon-fp-opt-ex" "--args" mir-args) name)))
+    (chk (cat name " preserves v-mov + RMW")
+      (and (fx>= (string-find out "v-mov 31 3" 0) 0)
+           (fx>= (string-find out want-rmw 0) 0)))))
+
+;; Exhaustive negative MIR controls for RMW `v-mov` fold when `vN == vD`, `vM == vD`, or `vN == vM == vD`
+;; across all three consumer forms (`v-mov`, `str-q`/`stur-q`, and `stp-q-off`).
+(def- check-rmw-alias-controls ((compiler str)) -> i64 !exec
+  (chk-rmw-neg compiler "neg-rmw-vmov-vn"
+    "(((lbl \"f\") (v-mov 31 3) (v-fmla d2 31 31 5) (v-mov 3 31) (str-q 3 0 0) (ret)) nil 65280)" "v-fmla d2 31 31 5")
+  (chk-rmw-neg compiler "neg-rmw-vmov-vm"
+    "(((lbl \"f\") (v-mov 31 3) (v-fmla d2 31 1 31) (v-mov 2 31) (str-q 2 0 0) (ret)) nil 65280)" "v-fmla d2 31 1 31")
+  (chk-rmw-neg compiler "neg-rmw-vmov-both"
+    "(((lbl \"f\") (v-mov 31 3) (v-fmla d2 31 31 31) (v-mov 3 31) (str-q 3 0 0) (ret)) nil 65280)" "v-fmla d2 31 31 31")
+  (chk-rmw-neg compiler "neg-rmw-strq-vn"
+    "(((lbl \"f\") (v-mov 31 3) (v-mla s4 31 31 5) (str-q 31 0 0) (ret)) nil 65280)" "v-mla s4 31 31 5")
+  (chk-rmw-neg compiler "neg-rmw-sturq-vm"
+    "(((lbl \"f\") (v-mov 31 3) (v-fmls s4 31 1 31) (stur-q 31 0 0) (ret)) nil 65280)" "v-fmls s4 31 1 31")
+  (chk-rmw-neg compiler "neg-rmw-strq-both"
+    "(((lbl \"f\") (v-mov 31 3) (v-mla s4 31 31 31) (str-q 31 0 0) (ret)) nil 65280)" "v-mla s4 31 31 31")
+  (chk-rmw-neg compiler "neg-rmw-stpq-vn"
+    "(((lbl \"f\") (v-mov 31 3) (v-fmla d2 31 31 5) (stp-q-off 31 4 0 0) (ret)) nil 65280)" "v-fmla d2 31 31 5")
+  (chk-rmw-neg compiler "neg-rmw-stpq-vm"
+    "(((lbl \"f\") (v-mov 31 3) (v-fmla d2 31 1 31) (stp-q-off 4 31 0 0) (ret)) nil 65280)" "v-fmla d2 31 1 31")
+  (chk-rmw-neg compiler "neg-rmw-stpq-both"
+    "(((lbl \"f\") (v-mov 31 3) (v-fmla d2 31 31 31) (stp-q-off 31 4 0 0) (ret)) nil 65280)" "v-fmla d2 31 31 31"))
+
+;; Real negative & positive direct MIR controls on the new Wave-3 optimizations.
+(def- check-mir-controls ((compiler str)) -> i64 !exec
+  (let* (;; Positive: dead `x1` in `(movz 1 0 0); (cmp-r 0 2); (csel 0 0 1 "le")` folds to `xzr` (31).
+         (p1 (run-cmd (list compiler "--call" "xa-be-a64-pp-ext-rule-w2" "--args"
+                            "((movz 1 0 0) (cmp-r 0 2) ((csel 0 0 1 \"le\") (ret)) nil nil nil t nil)") "pos-zero-csel"))
+         (_ (chk "pos zero-csel folds to xzr" (and (fx>= (string-find p1 "csel 0 0 31" 0) 0)
+                                                   (fx< (string-find p1 "movz 1 0 0" 0) 0))))
+         ;; Negative: live `x1` (read by `add-r 0 0 1` after `csel`) must NOT drop `movz 1 0 0`!
+         (n1 (run-cmd (list compiler "--call" "xa-be-a64-pp-ext-rule-w2" "--args"
+                            "((movz 1 0 0) (cmp-r 0 2) ((csel 0 0 1 \"le\") (add-r 0 0 1) (ret)) nil nil nil t nil)") "neg-zero-csel"))
+         (_ (chk "neg live zero-csel rejected (returns nil)" (equal (s/trim n1) "nil")))
+         ;; Negative: live `x1` after `(movz 1 0 0); (stp-off 1 1 29 -4)` must NOT drop `movz 1 0 0`!
+         (n2 (run-cmd (list compiler "--call" "xa-be-a64-pp-ext-rule-w2" "--args"
+                            "((movz 1 0 0) (stp-off 1 1 29 -4) ((add-r 0 0 1) (ret)) nil nil nil t nil)") "neg-zero-stp"))
+         (_ (chk "neg live zero-stp rejected (returns nil)" (equal (s/trim n2) "nil")))
+         ;; Positive: `(v-mov 31 3); (v-fmla d2 31 1 5); (v-mov 3 31)` -> single `(v-fmla d2 3 1 5)`!
+         (p3 (run-cmd (list compiler "--call" "xa-be-a64-neon-fp-opt-ex" "--args"
+                            "(((lbl \"f\") (v-mov 31 3) (v-fmla d2 31 1 5) (v-mov 3 31) (str-q 3 0 0) (ret)) nil 65280)") "pos-vmov-rmw"))
+         (_ (chk "pos v-mov RMW sandwich folds to single v-fmla"
+              (and (fx>= (string-find p3 "v-fmla d2 3 1 5" 0) 0)
+                   (fx< (string-find p3 "v-mov 31 3" 0) 0))))
+         ;; Negative: live `v3` after `(v-mov 31 3); (v-fmla d2 31 1 5); (v-mov 2 31)` must NOT clobber `v3`!
+         (n3 (run-cmd (list compiler "--call" "xa-be-a64-neon-fp-opt-ex" "--args"
+                            "(((lbl \"f\") (v-mov 31 3) (v-fmla d2 31 1 5) (v-mov 2 31) (stp-q-off 2 3 0 0) (ret)) nil 65280)") "neg-vmov-rmw"))
+         (_ (chk "neg live vS RMW sandwich preserved"
+              (and (fx>= (string-find n3 "v-mov 31 3" 0) 0)
+                   (fx>= (string-find n3 "v-fmla d2 31 1 5" 0) 0))))
+         (_ (check-rmw-alias-controls compiler))
+         ;; Positive: non-adjacent `(str-q 0 0 0); (v-fadd d2 1 2 3); (str-q 1 0 16)` sinks into `(stp-q-off 0 1 0 0)`!
+         (p4 (run-cmd (list compiler "--call" "xa-be-a64-neon-fp-opt-ex" "--args"
+                            "(((lbl \"f\") (str-q 0 0 0) (v-fadd d2 1 2 3) (str-q 1 0 16) (ret)) nil 65280)") "pos-qstpair"))
+         (_ (chk "pos non-adjacent str-q sinks into stp-q-off"
+              (fx>= (string-find p4 "stp-q-off 0 1 0 0" 0) 0)))
+         ;; Negative: middle op overwriting `q0` must NOT sink `(str-q 0 0 0)` past `(v-fadd d2 0 2 3)`!
+         (n4 (run-cmd (list compiler "--call" "xa-be-a64-neon-fp-opt-ex" "--args"
+                            "(((lbl \"f\") (str-q 0 0 0) (v-fadd d2 0 2 3) (str-q 1 0 16) (ret)) nil 65280)") "neg-qstpair"))
+         (_ (chk "neg clobbered q0 str-q NOT paired"
+              (fx< (string-find n4 "stp-q-off" 0) 0)))
+         ;; Negative: veneer-unsafe `(b tgt)` tail reading live-in `x16` must NOT be deduplicated!
+         (n5 (run-cmd (list compiler "--call" "xa-be-a64-post-diet-ex" "--args"
+                            "(((lbl \"f\") (add-i 1 16 1) (add-i 2 1 2) (add-i 3 2 3) (b \"L9\") (lbl \"L1\") (add-i 1 16 1) (add-i 2 1 2) (add-i 3 2 3) (b \"L9\") (lbl \"L9\") (ret)) \"f\" nil nil nil -64 nil nil nil -64)") "neg-btail-x16"))
+         (_ (chk "neg live-in x16 b-tail NOT deduplicated"
+              (fx< (string-find n5 ".Lbt" 0) 0)))
+         ;; Negative: integer `(b 7)` vs string `(b "7")` must NOT conflate in branch-tail dedup!
+         (n6 (run-cmd (list compiler "--call" "xa-be-a64-post-diet-ex" "--args"
+                            "(((lbl \"f\") (cbz 0 \"L1\") (add-i 1 0 1) (add-i 2 1 2) (add-i 3 2 3) (b 7) (lbl \"L1\") (add-i 1 0 1) (add-i 2 1 2) (add-i 3 2 3) (b \"7\") (lbl 7) (movz 0 11 0) (ret) (lbl \"7\") (movz 0 22 0) (ret)) \"f\" nil nil nil -64 nil nil nil -64)") "neg-btail-lbl-type"))
+         (_ (chk "neg int (b 7) vs str (b \"7\") NOT deduplicated"
+              (and (fx< (string-find n6 ".Lbt" 0) 0)
+                   (fx>= (string-find n6 "(b 7)" 0) 0)
+                   (fx>= (string-find n6 "(b \"7\")" 0) 0))))
+         ;; Positive: two identical 3-insn tails both targeting integer `(b 7)` ARE deduplicated!
+         (p6 (run-cmd (list compiler "--call" "xa-be-a64-post-diet-ex" "--args"
+                            "(((lbl \"f\") (cbz 0 \"L1\") (add-i 1 0 1) (add-i 2 1 2) (add-i 3 2 3) (b 7) (lbl \"L1\") (add-i 1 0 1) (add-i 2 1 2) (add-i 3 2 3) (b 7) (lbl 7) (ret)) \"f\" nil nil nil -64 nil nil nil -64)") "pos-btail-int"))
+         (_ (chk "pos identical int (b 7) tails ARE deduplicated"
+              (fx>= (string-find p6 ".Lbt3_f_0" 0) 0))))
+    0))
+
+;; Run the full cross-target parity, IR-verify, disassembly, and negative-control suite inside `td`.
+(def- run-suite ((alien str) (compiler str) (irv str) (qemu str) (od str) (td str)) -> i64 (!io !fs !exec)
+  (let* ((src (join-path td "media_leaf_corpus.aln"))
+         (_ (write-file src (cat (corpus-p1) (corpus-p2))))
+         (x64 (join-path td "c.x64"))
+         (a64-o1 (join-path td "c_o1.a64"))
+         (a64-o2 (join-path td "c_o2.a64"))
+         (a64-os (join-path td "c_os.a64"))
+         (obj-o2 (join-path td "c_o2.o"))
+         (obj-os (join-path td "c_os.o"))
+         (_ (run-cmd (list alien "-O2" "--target" "x86-64-linux" "--file" src "--out-elf" x64) "build x64 -O2"))
+         (_ (run-cmd (list alien "-O1" "--target" "aarch64-linux" "--file" src "--out-elf" a64-o1) "build a64 -O1"))
+         (_ (run-cmd (list alien "-O2" "--verify-ir" "--target" "aarch64-linux" "--file" src "--out-elf" a64-o2) "build a64 -O2"))
+         (_ (run-cmd (list alien "-Os" "--target" "aarch64-linux" "--file" src "--out-elf" a64-os) "build a64 -Os"))
+         (_ (run-cmd (list alien "-O2" "--target" "aarch64-linux" "--file" src "--out-obj" obj-o2) "build a64 -O2 .o"))
+         (_ (run-cmd (list alien "-Os" "--target" "aarch64-linux" "--file" src "--out-obj" obj-os) "build a64 -Os .o"))
+         (o-x64 (s/trim (run-cmd (list x64 "--call" "main") "run x64 -O2")))
+         (o-o1 (s/trim (run-cmd (list qemu a64-o1 "--call" "main") "run a64 -O1")))
+         (o-o2 (s/trim (run-cmd (list qemu a64-o2 "--call" "main") "run a64 -O2")))
+         (o-os (s/trim (run-cmd (list qemu a64-os "--call" "main") "run a64 -Os")))
+         (o-gc (s/trim (run-cmd (list qemu a64-o2 "--gc-size" "65536" "--call" "main") "run a64 GC64K")))
+         (want "\"BO=250141274333924381 SW=86842221740465582 PL=919961419082351389 MC=269330200054688141 RS=68213900423402979 CK=172031704769557851 CZ=78 SQ=15 RW=473586389564501737 NF=1 TR=111\"")
+         (_ (chk (cat "pinned exact checksum: got " o-o2) (equal o-o2 want)))
+         (_ (chk (cat "x64 == a64-O2: " o-x64 " vs " o-o2) (equal o-x64 o-o2)))
+         (_ (chk (cat "a64-O2 == a64-O1: " o-o2 " vs " o-o1) (equal o-o2 o-o1)))
+         (_ (chk (cat "a64-O2 == a64-Os: " o-o2 " vs " o-os) (equal o-o2 o-os)))
+         (_ (chk (cat "a64-O2 == a64-GC64K: " o-o2 " vs " o-gc) (equal o-o2 o-gc)))
+         (_ (run-cmd (list irv "--arch" "aarch64" "--file" src) "alien-ir-verify --arch aarch64"))
+         (_ (check-mir-controls compiler))
+         (_ (check-disasm od obj-o2 obj-os)))
+    (print (cat "PASS a64_media_leaf_opt_test: " o-o2))
+    0))
+
+;; Standalone CLI entry point honoring `QEMU_AARCH64` override and failing closed under `ALIEN_NO_SKIP=1`.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let* ((alien (env-or "ALIEN" "./build/alien"))
+         (compiler (env-or "COMPILER" "./build/alien-compiler"))
+         (irv (env-or "IRV" "./build/alien-ir-verify"))
+         (strict (no-skip-strict-mode-p))
+         (qemu (find-qemu))
+         (od (find-a64-objdump))
+         (has-irv (sh/file-p irv))
+         (has-comp (sh/file-p compiler)))
+    (cond
+      ((or (null qemu) (equal qemu ""))
+       (if strict
+         (error "a64_media_leaf_opt_test: qemu-aarch64 not found (strict mode)")
+         (progn (print "[SKIP] a64_media_leaf_opt_test: qemu-aarch64 not found") (print "PASSED-WITH-SKIPS") 0)))
+      ((equal od "")
+       (if strict
+         (error "a64_media_leaf_opt_test: aarch64-capable objdump not found (strict mode)")
+         (progn (print "[SKIP] a64_media_leaf_opt_test: objdump not found") (print "PASSED-WITH-SKIPS") 0)))
+      ((not (and has-irv has-comp))
+       (if strict
+         (error "a64_media_leaf_opt_test: alien-ir-verify or alien-compiler not found (strict mode)")
+         (progn (print "[SKIP] a64_media_leaf_opt_test: build tools not found") (print "PASSED-WITH-SKIPS") 0)))
+      (t (sh/with-temp-dir "a64_media_leaf_opt_" (lambda (td) (run-suite alien compiler irv qemu od td)))))))

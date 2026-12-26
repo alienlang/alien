@@ -6,6 +6,12 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- Optimized AArch64 NEON media-leaf and branch-tail codegen (`src/be/a64/xa_be_a64_media_leaf.aln`,
+  `src/be/a64/xa_be_a64_prog_a.aln`, `src/be/a64/xa_be_a64_prog_b.aln`): added guarded NEON copy-elision
+  (`vN != vD` / `vM != vD`) and typed branch-tail dedup keys, shrinking `hello_darwin_a64 -O2` by `-256 B`
+  `__text` (`-152 B` file) with `0` `.bss` growth and `0` x86-64 template drift; verified by
+  `tests/multi_target/aarch64/a64_media_leaf_opt_test.aln`, `xa-air-rt-selftest`, `alien-ir-verify --arch aarch64`,
+  and AArch64 TV binding (68/68 tamper kills).
 - Optimized AArch64 multicore pool, symbol-intern, and R5 media runtime hot paths across `src/air/rt/`
   (`xa_air_rt_w2_par.aln`, `xa_air_rt_w2_par_pool.aln`, `xa_air_rt_w1_r5.aln`): tightened worker-pool trap checks,
   long-symbol interning (`1.75x`), JPEG emit/decode (`4.00x`/`1.57x`), alpha splice (`2.30x`), PNG core (`1.70x`),

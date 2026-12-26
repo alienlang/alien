@@ -339,10 +339,10 @@
   (xa-std-parse-lisp "(movz 13 1 0)(lslv 13 13 11)(ldur-x 14 29 -16)(orr-r 14 14 13)(stur-x 14 29 -16)(lbl\".La_tg_go\")(br 10)(lbl\".La_tg_push_new\")(cbz 11\".La_tg_push\")(cmp-i 11 1)(bcond\"ne\"\".La_tg_init_b\")(movz 11 256 1)(b\".La_tg_push\")(lbl\".La_tg_init_b\")(movz 13 1 0)(lslv 11 13 11)(lbl\".La_tg_push\")(stp-pre 29 30 31 -2)(mov-rr 29 31)(sub-i 31 31 16)(movz 16 0 0)(stur-x 16 29 -8)(stur-x 11 29 -16)(blr 10)(lbl\"rt_tail_guard_ret\")(ldur-x 14 29 -16)(movz 15 65532 0)(movk 15 255 1)(and-r 12 14 15)(movz 11 0 0)(lbl\".La_tg_p1_lp\")(cbz 12\".La_tg_p2\")(tbz 12 0\".La_tg_p1_sk\")(bl\"rt_tail_guard_chk\")(lbl\".La_tg_p1_sk\")(ubfm 12 12 1 63)(add-i 11 11 1)(b\".La_tg_p1_lp\")(lbl\".La_tg_p2\")(tbz 14 24\".La_tg_p3\")(movz 11 1 0)(bl\"rt_tail_guard_chk\")(lbl\".La_tg_p3\")(ubfm 12 14 25 63)(movz 11 0 0)(lbl\".La_tg_p3_lp\")(cbz 12\".La_tg_done\")(tbz 12 0\".La_tg_p3_sk\")(bl\"rt_tail_guard_chk\")(lbl\".La_tg_p3_sk\")(ubfm 12 12 1 63)(add-i 11 11 1)(b\".La_tg_p3_lp\")(lbl\".La_tg_done\")(str-x 31 28 224)(mov-rr 31 29)(ldp-post 29 30 31 2)(ret)(lbl\"rt_tail_guard_chk\")(str-x 31 28 224)(cbz 11\".La_tg_ok\")(cmp-i 11 1)(bcond\"ne\"\".La_tg_c6\")(and-bm 17 0 0 2)(cbz 17\".La_tg_ok\")(b\"rt_err_i64_val\")(lbl\".La_tg_c6\")(cmp-i 11 6)(bcond\"ne\"\".La_tg_c17\")(cmp-i 0 7)(bcond\"eq\"\".La_tg_ok\")(and-bm 17 0 0 2)(cmp-i 17 1)(bcond\"eq\"\".La_tg_ok\")(b\"rt_err_type\")(lbl\".La_tg_c17\")(cmp-i 11 17)(bcond\"ne\"\".La_tg_c7\")(and-bm 17 0 0 2)(cbz 17\".La_tg_ok\")(cmp-i 17 6)(bcond\"eq\"\".La_tg_ok\")(cmp-i 17 5)(bcond\"ne\"\"rt_err_type\")(ldur-x 17 0 -5)(and-bm 17 17 61 4)(cmp-i 17 216)(bcond\"eq\"\".La_tg_ok\")(b\"rt_err_type\")(lbl\".La_tg_c7\")(cmp-i 11 7)(bcond\"ne\"\".La_tg_tags\")(and-bm 17 0 0 2)(cmp-i 17 5)(bcond\"ne\"\"rt_err_type\")(ldur-x 17 0 -5)(and-bm 17 17 61 4)(cmp-i 17 104)(bcond\"eq\"\".La_tg_ok\")(cmp-i 17 120)(bcond\"eq\"\".La_tg_ok\")(cmp-i 17 152)(bcond\"eq\"\".La_tg_ok\")(b\"rt_err_type\")(lbl\".La_tg_tags\")(and-bm 17 0 0 2)(cmp-i 11 3)(bcond\"ne\"\".La_tg_t4\")(cmp-i 17 2)(bcond\"eq\"\".La_tg_ok\")(b\"rt_err_type\")(lbl\".La_tg_t4\")(cmp-i 11 4)(bcond\"ne\"\".La_tg_t5\")(cmp-i 17 3)(bcond\"eq\"\".La_tg_ok\")(b\"rt_err_type\")(lbl\".La_tg_t5\")(cmp-i 11 5)(bcond\"ne\"\".La_tg_t9\")"))
 ;; Part 3 of 5 of the `xa-be-a64-tramp-core-ir` instruction list (concatenated in order), continuing into: Vector closure trampoline: rt_call_clo_vec(x0=clo, x1=args_vec) -> x0...
 (def- xa-be-a64-tramp-core-ir-p3 ()
-  (xa-std-parse-lisp "(cmp-i 17 1)(bcond\"eq\"\".La_tg_ok\")(b\"rt_err_type\")(lbl\".La_tg_t9\")(cmp-i 11 9)(bcond\"ne\"\".La_tg_t18\")(cmp-i 17 4)(bcond\"eq\"\".La_tg_ok\")(b\"rt_err_type\")(lbl\".La_tg_t18\")(cmp-i 11 18)(bcond\"ne\"\".La_tg_sub\")(cmp-i 17 6)(bcond\"eq\"\".La_tg_ok\")(b\"rt_err_type\")(lbl\".La_tg_sub\")(cmp-i 17 5)(bcond\"ne\"\"rt_err_type\")(ldur-x 17 0 -5)(and-bm 17 17 61 4)(cmp-i 11 2)(bcond\"ne\"\".La_tg_s8\")(cmp-i 17 216)(bcond\"eq\"\".La_tg_ok\")(b\"rt_err_type\")(lbl\".La_tg_s8\")(cmp-i 11 8)(bcond\"ne\"\".La_tg_s10\")(cmp-i 17 168)(bcond\"eq\"\".La_tg_ok\")(b\"rt_err_type\")(lbl\".La_tg_s10\")(cmp-i 11 10)(bcond\"ne\"\".La_tg_s11\")(cmp-i 17 200)(bcond\"eq\"\".La_tg_ok\")(b\"rt_err_type\")(lbl\".La_tg_s11\")(cmp-i 11 11)(bcond\"ne\"\".La_tg_s12\")(cmp-i 17 72)(bcond\"eq\"\".La_tg_ok\")(b\"rt_err_type\")(lbl\".La_tg_s12\")(cmp-i 11 12)(bcond\"ne\"\".La_tg_s13\")(cmp-i 17 136)(bcond\"eq\"\".La_tg_ok\")(b\"rt_err_type\")(lbl\".La_tg_s13\")(cmp-i 11 13)(bcond\"ne\"\".La_tg_s14\")(cmp-i 17 56)(bcond\"eq\"\".La_tg_ok\")(b\"rt_err_type\")(lbl\".La_tg_s14\")(cmp-i 11 14)(bcond\"ne\"\".La_tg_s15\")(cmp-i 17 88)(bcond\"eq\"\".La_tg_ok\")(b\"rt_err_type\")(lbl\".La_tg_s15\")(cmp-i 11 15)(bcond\"ne\"\".La_tg_s16\")(cmp-i 17 184)(bcond\"eq\"\".La_tg_ok\")(b\"rt_err_type\")(lbl\".La_tg_s16\")(cmp-i 11 16)(bcond\"ne\"\".La_tg_s19\")(cmp-i 17 248)(bcond\"eq\"\".La_tg_ok\")(b\"rt_err_type\")(lbl\".La_tg_s19\")(cmp-i 11 19)(bcond\"ne\"\".La_tg_s20\")(cmp-i 17 176)(bcond\"eq\"\".La_tg_ok\")(b\"rt_err_type\")(lbl\".La_tg_s20\")(cmp-i 11 20)(bcond\"ne\"\".La_tg_s21\")(cmp-i 17 120)(bcond\"eq\"\".La_tg_ok\")(b\"rt_err_type\")(lbl\".La_tg_s21\")(cmp-i 11 21)(bcond\"ne\"\".La_tg_s22\")(cmp-i 17 152)(bcond\"eq\"\".La_tg_ok\")(b\"rt_err_type\")(lbl\".La_tg_s22\")(cmp-i 11 22)(bcond\"ne\"\".La_tg_s23\")(cmp-i 17 64)(bcond\"eq\"\".La_tg_ok\")(b\"rt_err_type\")(lbl\".La_tg_s23\")(cmp-i 11 23)(bcond\"ne\"\"rt_err_type\")(cmp-i 17 96)(bcond\"eq\"\".La_tg_ok\")(b\"rt_err_type\")(lbl\".La_tg_ok\")(ret)(lbl\"rt_call_clo_vec\")(and-bm 16 0 0 2)(cmp-i 16 4)(bcond\"ne\"\"rt_err_notfn\")(and-bm 16 1 0 2)(cmp-i 16 5)(bcond\"ne\"\"rt_err_not_vec\")(ldur-x 16 1 -5)(and-bm 16 16 61 4)(cmp-i 16 104)(bcond\"ne\"\"rt_err_not_vec\")(ldur-x 10 0 4)(ldur-x 11 0 12)(ldur-x 12 1 3)(add-i 13 1 11)(cmp-i 12 1032)(bcond\"hi\"\"rt_err_arity\")(cmn-i 11 1)(bcond\"eq\"\".La_ccv_var\")"))
+  (xa-std-parse-lisp "(movz 16 1 0)(b\".La_tg_chk17\")(lbl\".La_tg_t9\")(cmp-i 11 9)(bcond\"ne\"\".La_tg_t18\")(movz 16 4 0)(b\".La_tg_chk17\")(lbl\".La_tg_t18\")(cmp-i 11 18)(bcond\"ne\"\".La_tg_sub\")(movz 16 6 0)(b\".La_tg_chk17\")(lbl\".La_tg_sub\")(cmp-i 17 5)(bcond\"ne\"\"rt_err_type\")(ldur-x 17 0 -5)(and-bm 17 17 61 4)(cmp-i 11 2)(bcond\"ne\"\".La_tg_s8\")(movz 16 216 0)(b\".La_tg_chk17\")(lbl\".La_tg_s8\")(cmp-i 11 8)(bcond\"ne\"\".La_tg_s10\")(movz 16 168 0)(b\".La_tg_chk17\")(lbl\".La_tg_s10\")(cmp-i 11 10)(bcond\"ne\"\".La_tg_s11\")(movz 16 200 0)(b\".La_tg_chk17\")(lbl\".La_tg_s11\")(cmp-i 11 11)(bcond\"ne\"\".La_tg_s12\")(movz 16 72 0)(b\".La_tg_chk17\")(lbl\".La_tg_s12\")(cmp-i 11 12)(bcond\"ne\"\".La_tg_s13\")(movz 16 136 0)(b\".La_tg_chk17\")(lbl\".La_tg_s13\")(cmp-i 11 13)(bcond\"ne\"\".La_tg_s14\")(movz 16 56 0)(b\".La_tg_chk17\")(lbl\".La_tg_s14\")(cmp-i 11 14)(bcond\"ne\"\".La_tg_s15\")(movz 16 88 0)(b\".La_tg_chk17\")(lbl\".La_tg_s15\")(cmp-i 11 15)(bcond\"ne\"\".La_tg_s16\")(movz 16 184 0)(b\".La_tg_chk17\")(lbl\".La_tg_s16\")(cmp-i 11 16)(bcond\"ne\"\".La_tg_s19\")(movz 16 248 0)(b\".La_tg_chk17\")(lbl\".La_tg_s19\")(cmp-i 11 19)(bcond\"ne\"\".La_tg_s20\")(movz 16 176 0)(b\".La_tg_chk17\")(lbl\".La_tg_s20\")(cmp-i 11 20)(bcond\"ne\"\".La_tg_s21\")(movz 16 120 0)(b\".La_tg_chk17\")(lbl\".La_tg_s21\")(cmp-i 11 21)(bcond\"ne\"\".La_tg_s22\")(movz 16 152 0)(b\".La_tg_chk17\")(lbl\".La_tg_s22\")(cmp-i 11 22)(bcond\"ne\"\".La_tg_s23\")(movz 16 64 0)(b\".La_tg_chk17\")(lbl\".La_tg_s23\")(cmp-i 11 23)(bcond\"ne\"\"rt_err_type\")(movz 16 96 0)(lbl\".La_tg_chk17\")(cmp-r 17 16)(bcond\"ne\"\"rt_err_type\")(lbl\".La_tg_ok\")(ret)(lbl\"rt_call_clo_vec\")(and-bm 16 0 0 2)(cmp-i 16 4)(bcond\"ne\"\"rt_err_notfn\")(and-bm 16 1 0 2)(cmp-i 16 5)(bcond\"ne\"\"rt_err_not_vec\")(ldur-x 16 1 -5)(and-bm 16 16 61 4)(cmp-i 16 104)(bcond\"ne\"\"rt_err_not_vec\")(ldur-x 10 0 4)(ldur-x 11 0 12)(ldur-x 12 1 3)(add-i 13 1 11)(cmp-i 12 1032)(bcond\"hi\"\"rt_err_arity\")(cmn-i 11 1)(bcond\"eq\"\".La_ccv_var\")"))
 ;; Part 4 of 5 of the `xa-be-a64-tramp-core-ir` instruction list (concatenated in order), starting at: Fixed-arity tail-jump path.
 (def- xa-be-a64-tramp-core-ir-p4 ()
-  (xa-std-parse-lisp "(cmp-r 12 11)(bcond\"ne\"\".La_ccv_arerr\")(mov-rr 9 0)(cmp-i 12 8)(bcond\"le\"\".La_ccv_regs\")(sub-i 14 12 8)(str-x 14 28 200)(add-i 15 28 512)(add-i 16 13 64)(movz 17 0 0)(lbl\".La_ccv_xlp\")(cmp-r 17 14)(bcond\"cs\"\".La_ccv_regs\")(ldr-rx 1 16 17 1)(str-rx 1 15 17 1)(add-i 17 17 1)(b\".La_ccv_xlp\")(lbl\".La_ccv_regs\")(cmp-i 12 1)(bcond\"lt\"\".La_ccv_go\")(ldr-x 0 13 0)(cmp-i 12 2)(bcond\"lt\"\".La_ccv_go\")(ldr-x 1 13 8)(cmp-i 12 3)(bcond\"lt\"\".La_ccv_go\")(ldr-x 2 13 16)(cmp-i 12 4)(bcond\"lt\"\".La_ccv_go\")(ldr-x 3 13 24)(cmp-i 12 5)(bcond\"lt\"\".La_ccv_go\")(ldr-x 4 13 32)(cmp-i 12 6)(bcond\"lt\"\".La_ccv_go\")(ldr-x 5 13 40)(cmp-i 12 7)(bcond\"lt\"\".La_ccv_go\")(ldr-x 6 13 48)(cmp-i 12 8)(bcond\"lt\"\".La_ccv_go\")(ldr-x 7 13 56)(lbl\".La_ccv_go\")(br 10)(lbl\".La_ccv_arerr\")(mov-rr 1 12)(b\"rt_err_arity_clo\")(lbl\".La_ccv_var\")(orr-bm 14 12 0 0)(add-i 15 14 1)(movz 16 3 0)(lslv 15 15 16)(ldr-x 16 28 504)(cbz 16\".La_ccv_stk_ok\")(add-i 16 16 16)(add-r 16 16 15)(cmp-sp 31 16)(bcond\"ls\"\"rt_sb_stack_err\")(lbl\".La_ccv_stk_ok\")(stp-pre 29 30 31 -2)(mov-rr 29 31)(sub-ext 31 31 15)(stur-x 14 29 -8)(movz 16 7 0)(stur-x 16 29 -16)(movz 15 0 0)(lbl\".La_ccv_vlp\")(cmp-r 15 12)(bcond\"cs\"\".La_ccv_vcall\")(ldr-rx 17 13 15 1)(movz 16 3 0)(lslv 16 15 16)(add-ext 16 31 16)(str-x 17 16 0)(add-i 15 15 1)(b\".La_ccv_vlp\")(lbl\".La_ccv_vcall\")(mov-rr 9 0)(mov-rr 0 12)(mov-rr 1 31)(blr 10)(ldr-x 16 28 224)(cmp-r 16 29)(bcond\"ne\"\".La_ccv_nomv\")(ldr-x 16 29 0)(str-x 16 28 224)(lbl\".La_ccv_nomv\")(mov-rr 31 29)(ldp-post 29 30 31 2)(ret)(lbl\"rt_clone_thread\")(and-bm 2 2 60 59)(sub-i 9 2 32)(str-x 0 9 0)(str-x 1 9 8)(str-x 3 9 16)(str-x 31 9 24)"))
+  (xa-std-parse-lisp "(cmp-r 12 11)(bcond\"ne\"\".La_ccv_arerr\")(mov-rr 9 0)(cmp-i 12 8)(bcond\"le\"\".La_ccv_regs\")(sub-i 14 12 8)(str-x 14 28 200)(add-i 15 28 512)(add-i 16 13 64)(movz 17 0 0)(lbl\".La_ccv_xlp\")(cmp-r 17 14)(bcond\"cs\"\".La_ccv_regs\")(ldr-rx 1 16 17 1)(str-rx 1 15 17 1)(add-i 17 17 1)(b\".La_ccv_xlp\")(lbl\".La_ccv_regs\")(mov-rr 1 12)(mov-rr 2 13)(b\".La_cclo_regs\")(lbl\".La_ccv_arerr\")(mov-rr 1 12)(b\"rt_err_arity_clo\")(lbl\".La_ccv_var\")(orr-bm 14 12 0 0)(add-i 15 14 1)(movz 16 3 0)(lslv 15 15 16)(ldr-x 16 28 504)(cbz 16\".La_ccv_stk_ok\")(add-i 16 16 16)(add-r 16 16 15)(cmp-sp 31 16)(bcond\"ls\"\"rt_sb_stack_err\")(lbl\".La_ccv_stk_ok\")(stp-pre 29 30 31 -2)(mov-rr 29 31)(sub-ext 31 31 15)(stur-x 14 29 -8)(movz 16 7 0)(stur-x 16 29 -16)(movz 15 0 0)(lbl\".La_ccv_vlp\")(cmp-r 15 12)(bcond\"cs\"\".La_ccv_vcall\")(ldr-rx 17 13 15 1)(movz 16 3 0)(lslv 16 15 16)(add-ext 16 31 16)(str-x 17 16 0)(add-i 15 15 1)(b\".La_ccv_vlp\")(lbl\".La_ccv_vcall\")(mov-rr 9 0)(mov-rr 0 12)(mov-rr 1 31)(blr 10)(ldr-x 16 28 224)(cmp-r 16 29)(bcond\"ne\"\".La_ccv_nomv\")(ldr-x 16 29 0)(str-x 16 28 224)(lbl\".La_ccv_nomv\")(mov-rr 31 29)(ldp-post 29 30 31 2)(ret)(lbl\"rt_clone_thread\")(and-bm 2 2 60 59)(sub-i 9 2 32)(str-x 0 9 0)(str-x 1 9 8)(str-x 3 9 16)(str-x 31 9 24)"))
 ;; Part 5 of 5 of the `xa-be-a64-tramp-core-ir` instruction list (concatenated in order), starting at: clone(CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND|CLONE_THREAD|CLONE_...
 (def- xa-be-a64-tramp-core-ir-p5 ()
   (xa-std-parse-lisp "(movz 0 3840 0)(movk 0 5 1)(mov-rr 1 9)(movz 2 0 0)(movz 3 0 0)(movz 4 0 0)(movz 8 220 0)(svc 0)(cbz 0\".La_clone_child\")(ret)(lbl\".La_clone_child\")(ldr-x 9 31 0)(ldr-x 0 31 8)(ldr-x 28 31 16)(add-i 31 31 32)(msr-tpidr 28)(str-x 28 28 0)(movz 29 0 0)(movz 19 7 0)(movz 20 7 0)(movz 21 7 0)(movz 22 7 0)(ldr-x 27 28 16)(ldr-x 26 28 24)(ldr-x 16 28 504)(cbnz 16\".La_clone_sg_ok\")(sub-i12 16 31 64)(str-x 16 28 504)(lbl\".La_clone_sg_ok\")(blr 9)(movz 0 0 0)(movz 8 93 0)(svc 0)"))
@@ -367,104 +367,56 @@
 ;; On a caught trap, unwind the c-str cleanup list (TC[70064]) back to the top saved at try entry.
 (def- xa-be-a64-tramp-try-ffi-unwind ()
   '((add-i12 16 28 17) (ldr-x 16 16 432) (ldur-x 0 29 -248) (cmp-r 16 0) (bcond "eq" ".La_try_noffi") (bl "rt_ffi_cleanup_unwind") (lbl ".La_try_noffi")))
-;; Try trampoline segment A: rt_b_xa_try entry, frame setup, and the callee-saved register and TC state saves.
+;; Try trampoline segment A: rt_b_xa_try entry, paired frame setup, and callee-saved + TC state saves.
 (def- xa-be-a64-tramp-try-ir-a ()
-  (list
-    ;; Error boundary: rt_b_xa_try(x0=thunk_clo) -> #(ok result) | #(err msg)
-    '(lbl "rt_b_xa_try")
-    '(ldr-x 16 28 320)
-    '(cbz 16 ".La_try_mok")
-    '(cmp-i 16 3)
-    '(bcond "ne" ".La_try_nested_err")
-    '(lbl ".La_try_mok")
-    '(and-bm 16 0 0 2)
-    '(cmp-i 16 4)
-    '(bcond "ne" ".La_try_notfn")
-    '(ldr-x 16 28 504)
-    '(cmp-sp 31 16)
-    '(bcond "ls" "rt_sb_stack_err")
-    '(stp-pre 29 30 31 -2)
-    '(mov-rr 29 31)
-    '(sub-i 31 31 320)
-    '(movz 16 6 0)
-    '(stur-x 16 29 -8)
-    '(stur-x 19 29 -16)
-    '(stur-x 20 29 -24)
-    '(stur-x 21 29 -32)
-    '(stur-x 22 29 -40)
-    '(stur-x 0 29 -48)
-    '(movz 16 7 0)
-    '(stur-x 16 29 -56)
-    '(stur-x 23 29 -64)
-    '(stur-x 24 29 -72)
-    '(stur-x 25 29 -80)
-    '(stur-d 8 29 -88)
-    '(stur-d 9 29 -96)
-    '(stur-d 10 29 -104)
-    '(stur-d 11 29 -112)
-    '(stur-d 12 29 -120)
-    '(stur-d 13 29 -128)
-    '(stur-d 14 29 -136)
-    '(stur-d 15 29 -144)
-    '(ldr-x 16 28 320)
-    '(stur-x 16 29 -152)
-    '(ldr-x 16 28 344)
-    '(stur-x 16 29 -160)
-    '(ldr-x 16 28 352)
-    '(stur-x 16 29 -168)
-    '(ldr-x 16 28 360)
-    '(stur-x 16 29 -176)
-    '(ldr-x 16 28 376)
-    '(stur-x 16 29 -184)
-    '(ldr-x 16 28 384)
-    '(stur-x 16 29 -192)
-    '(ldr-x 16 28 392)
-    '(stur-x 16 29 -200)
-    '(ldr-x 16 28 208)
-    '(stur-x 16 29 -208)
-    '(ldr-x 16 28 224)
-    '(stur-x 16 29 -216)
-    '(ldr-x 16 28 504)
-    '(stur-x 16 29 -224)
-    '(ldr-x 16 28 496)
-    '(stur-x 16 29 -240)
-    '(add-i12 17 28 15)
-    '(ldr-x 16 17 4056)
-    '(stur-x 16 29 -232)))
+  '(
+    (lbl "rt_b_xa_try") (ldr-x 16 28 320) (cbz 16 ".La_try_mok") (cmp-i 16 3) (bcond "ne" ".La_try_nested_err")
+    (lbl ".La_try_mok") (and-bm 16 0 0 2) (cmp-i 16 4) (bcond "ne" ".La_try_notfn")
+    (ldr-x 16 28 504) (cmp-sp 31 16) (bcond "ls" "rt_sb_stack_err")
+    (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 320)
+    (movz 16 6 0) (stp-off 19 16 29 -2) (stp-off 21 20 29 -4) (stp-off 0 22 29 -6)
+    (movz 16 7 0) (stp-off 23 16 29 -8) (stp-off 25 24 29 -10)
+    (stp-d-off 9 8 29 -12) (stp-d-off 11 10 29 -14) (stp-d-off 13 12 29 -16) (stp-d-off 15 14 29 -18)
+    (ldr-x 16 28 320) (stur-x 16 29 -152)
+    (ldp-off 16 17 28 43) (stp-off 17 16 29 -21)
+    (ldr-x 16 28 360) (stur-x 16 29 -176)
+    (ldp-off 16 17 28 47) (stp-off 17 16 29 -24)
+    (ldr-x 16 28 392) (ldr-x 17 28 208) (stp-off 17 16 29 -26)
+    (ldr-x 16 28 224) (ldp-off 10 17 28 62) (stp-off 17 16 29 -28) (stur-x 10 29 -240)
+    (add-i12 17 28 15) (ldr-x 16 17 4056) (stur-x 16 29 -232)))
 ;; Try trampoline segment B: catch barrier and handler install, thunk call, normal-return restore, and the
 ;; rt_try_catch TC restore.
 (def- xa-be-a64-tramp-try-ir-b ()
   (xa-append-fast (xa-be-a64-tramp-try-ir-b-p1) (xa-be-a64-tramp-try-ir-b-p2)))
 ;; Part 1 of 2 of the `xa-be-a64-tramp-try-ir-b` instruction list (concatenated in order), continuing into: Install catch barrier record on [x28+208] BEFORE publishing new unwin...
 (def- xa-be-a64-tramp-try-ir-b-p1 ()
-  (xa-std-parse-lisp "(ldr-x 16 17 1960)(str-x 16 31 0)(ldr-x 16 17 4088)(str-x 16 31 8)(ldr-x 16 17 1968)(str-x 16 31 24)(add-i12 17 28 17)(ldr-x 16 17 64)(str-x 16 31 16)(ldr-x 16 17 24)(str-x 16 31 32)(ldr-x 16 17 32)(str-x 16 31 40)(ldr-x 16 17 40)(str-x 16 31 48)(ldr-x 16 17 48)(str-x 16 31 56)(ldr-x 16 17 56)(str-x 16 31 64)(ldr-x 9 28 208)(cbz 9\".La_try_cb_zero\")(add-i 10 9 32)(add-i12 11 28 15)(add-i 11 11 1952)(cmp-r 10 11)(bcond\"ne\"\".La_try_cb_nj\")(add-i12 10 28 16)(add-i 10 10 1088)(b\".La_try_cb_push\")(lbl\".La_try_cb_nj\")(add-i12 11 28 17)(cmp-r 10 11)(bcond\"cs\"\"rt_err_catch_depth\")(b\".La_try_cb_push\")(lbl\".La_try_cb_zero\")(add-i12 10 28 2)(add-i 10 10 512)(lbl\".La_try_cb_push\")(str-x 9 10 0)(str-x 29 10 8)(mov-rr 16 31)(str-x 16 10 16)(adr-lbl 16\"rt_bad_ret\")(str-x 16 10 24)(str-x 10 28 208)(str-x 29 28 344)(mov-rr 16 31)(str-x 16 28 352)(adr-lbl 16\"rt_try_catch\")(str-x 16 28 360)(str-x 23 28 376)(str-x 24 28 384)(str-x 25 28 392)(add-i12 17 28 17)(str-x 31 17 24)(str-x 31 17 32)(str-x 31 17 40)(str-x 31 17 48)(str-x 31 17 56)(str-x 31 17 64)(ldr-x 16 28 400)(add-i12 17 28 15)(str-x 16 17 1968)(sub-i12 16 31 256)(mov-rr 17 31)(cmp-r 16 17)(bcond\"cc\"\".La_try_nw\")(movz 16 0 0)(lbl\".La_try_nw\")(ldr-x 17 28 504)(cbz 17\".La_try_fok\")(cmp-r 16 17)(bcond\"cs\"\".La_try_fok\")(mov-rr 16 17)(lbl\".La_try_fok\")(str-x 16 28 504)(movz 16 3 0)(str-x 16 28 320)(ldur-x 0 29 -48)(movz 1 0 0)(mov-rr 2 31)(bl\"rt_call_clo\")"))
-;; Part 2 of 2 of the `xa-be-a64-tramp-try-ir-b` instruction list (concatenated in order), starting at: Normal return.
+  (xa-std-parse-lisp "(ldr-x 16 17 1960)(ldr-x 10 17 4088)(stp-off 16 10 31 0)(ldr-x 16 17 1968)(str-x 16 31 24)(add-i12 17 28 17)(ldr-x 16 17 64)(str-x 16 31 16)(ldp-off 16 10 17 3)(stp-off 16 10 31 4)(ldp-off 16 10 17 5)(stp-off 16 10 31 6)(ldr-x 16 17 56)(str-x 16 31 64)(ldr-x 9 28 208)(cbz 9\".La_try_cb_zero\")(add-i 10 9 32)(add-i12 11 28 15)(add-i 11 11 1952)(cmp-r 10 11)(bcond\"ne\"\".La_try_cb_nj\")(add-i12 10 28 16)(add-i 10 10 1088)(b\".La_try_cb_push\")(lbl\".La_try_cb_nj\")(add-i12 11 28 17)(cmp-r 10 11)(bcond\"cs\"\"rt_err_catch_depth\")(b\".La_try_cb_push\")(lbl\".La_try_cb_zero\")(add-i12 10 28 2)(add-i 10 10 512)(lbl\".La_try_cb_push\")(stp-off 9 29 10 0)(mov-rr 16 31)(adr-lbl 17\"rt_bad_ret\")(stp-off 16 17 10 2)(str-x 10 28 208)(mov-rr 16 31)(stp-off 29 16 28 43)(adr-lbl 16\"rt_try_catch\")(str-x 16 28 360)(stp-off 23 24 28 47)(str-x 25 28 392)(add-i12 17 28 17)(stp-off 31 31 17 3)(stp-off 31 31 17 5)(stp-off 31 31 17 7)(ldr-x 16 28 400)(add-i12 17 28 15)(str-x 16 17 1968)(sub-i12 16 31 256)(mov-rr 17 31)(cmp-r 16 17)(bcond\"cc\"\".La_try_nw\")(movz 16 0 0)(lbl\".La_try_nw\")(ldr-x 17 28 504)(cbz 17\".La_try_fok\")(cmp-r 16 17)(bcond\"cs\"\".La_try_fok\")(mov-rr 16 17)(lbl\".La_try_fok\")(str-x 16 28 504)(movz 16 3 0)(str-x 16 28 320)(ldur-x 0 29 -48)(movz 1 0 0)(mov-rr 2 31)(bl\"rt_call_clo\")"))
+;; Part 2 of 2 of the `xa-be-a64-tramp-try-ir-b` instruction list (concatenated in order): Normal return, shared `.La_try_rest_tc`, and `rt_try_catch`.
 (def- xa-be-a64-tramp-try-ir-b-p2 ()
   '(
     ;; Normal return
-    (stur-x 0 29 -48) (ldur-x 16 29 -152) (str-x 16 28 320) (ldur-x 16 29 -160) (str-x 16 28 344)
-    (ldur-x 16 29 -168) (str-x 16 28 352) (ldur-x 16 29 -176) (str-x 16 28 360) (ldur-x 16 29 -184)
-    (str-x 16 28 376) (ldur-x 16 29 -192) (str-x 16 28 384) (ldur-x 16 29 -200) (str-x 16 28 392)
-    (ldur-x 16 29 -208) (str-x 16 28 208) (ldur-x 16 29 -216) (str-x 16 28 224) (ldur-x 16 29 -224)
-    (str-x 16 28 504) (ldur-x 16 29 -240) (str-x 16 28 496) (add-i12 17 28 15) (ldr-x 16 31 0)
-    (str-x 16 17 1960) (ldr-x 16 31 8) (str-x 16 17 4088) (ldr-x 16 31 24) (str-x 16 17 1968)
-    (add-i12 17 28 17) (ldr-x 16 31 16) (str-x 16 17 64) (ldr-x 16 31 32) (str-x 16 17 24) (ldr-x 16 31 40)
-    (str-x 16 17 32) (ldr-x 16 31 48) (str-x 16 17 40) (ldr-x 16 31 56) (str-x 16 17 48) (ldr-x 16 31 64)
-    (str-x 16 17 56) (str-x 31 28 200) (adr-lbl 0 "a64_str_ok_raw") (movz 1 2 0) (bl "rt_intern_buf")
+    (stur-x 0 29 -48) (bl ".La_try_rest_tc")
+    (adr-lbl 0 "a64_str_ok_raw") (movz 1 2 0) (bl "rt_intern_buf")
     (stur-x 0 29 -56) (b ".La_try_mkvec")
-    ;; Unwind target: rt_try_catch(x0=err_msg_val)
+    ;; Shared paired TC-state restore helper for Normal return & rt_try_catch (clobbers x10, x16, x17)
+    (lbl ".La_try_rest_tc")
+    (ldur-x 16 29 -152) (str-x 16 28 320)
+    (ldp-off 17 16 29 -21) (stp-off 16 17 28 43)
+    (ldur-x 16 29 -176) (str-x 16 28 360)
+    (ldp-off 17 16 29 -24) (stp-off 16 17 28 47)
+    (ldp-off 17 16 29 -26) (str-x 16 28 392) (str-x 17 28 208)
+    (ldp-off 17 16 29 -28) (str-x 16 28 224) (str-x 17 28 504)
+    (ldur-x 16 29 -240) (str-x 16 28 496)
+    (add-i12 17 28 15) (ldp-off 16 10 31 0) (str-x 16 17 1960) (str-x 10 17 4088)
+    (ldr-x 16 31 24) (str-x 16 17 1968)
+    (add-i12 17 28 17) (ldr-x 16 31 16) (str-x 16 17 64)
+    (ldp-off 16 10 31 4) (stp-off 16 10 17 3)
+    (ldp-off 16 10 31 6) (stp-off 16 10 17 5)
+    (ldr-x 16 31 64) (str-x 16 17 56) (str-x 31 28 200) (ret)
+    ;; Unwind target: rt_try_catch(x0=err_msg_val) -> falls through into optional ffi/otel unwind & try-ir-c
     (lbl "rt_try_catch") (ldr-x 29 28 344) (ldr-x 16 28 352) (mov-rr 31 16)
-    ;; Reload GC-updated callee-saved roots x19..x22 BEFORE any GC-capable call
-    (ldur-x 19 29 -16) (ldur-x 20 29 -24) (ldur-x 21 29 -32) (ldur-x 22 29 -40) (stur-x 0 29 -48)
-    (ldur-x 16 29 -152) (str-x 16 28 320) (ldur-x 16 29 -160) (str-x 16 28 344) (ldur-x 16 29 -168)
-    (str-x 16 28 352) (ldur-x 16 29 -176) (str-x 16 28 360) (ldur-x 16 29 -184) (str-x 16 28 376)
-    (ldur-x 16 29 -192) (str-x 16 28 384) (ldur-x 16 29 -200) (str-x 16 28 392) (ldur-x 16 29 -208)
-    (str-x 16 28 208) (ldur-x 16 29 -216) (str-x 16 28 224) (ldur-x 16 29 -224) (str-x 16 28 504)
-    (ldur-x 16 29 -240) (str-x 16 28 496) (add-i12 17 28 15) (ldr-x 16 31 0) (str-x 16 17 1960)
-    (ldr-x 16 31 8) (str-x 16 17 4088) (ldr-x 16 31 24) (str-x 16 17 1968) (add-i12 17 28 17)
-    (ldr-x 16 31 16) (str-x 16 17 64) (ldr-x 16 31 32) (str-x 16 17 24) (ldr-x 16 31 40) (str-x 16 17 32)
-    (ldr-x 16 31 48) (str-x 16 17 40) (ldr-x 16 31 56) (str-x 16 17 48) (ldr-x 16 31 64) (str-x 16 17 56)
-    (str-x 31 28 200)))
+    (ldur-x 19 29 -16) (ldur-x 20 29 -24) (ldur-x 21 29 -32) (ldur-x 22 29 -40)
+    (stur-x 0 29 -48) (bl ".La_try_rest_tc")))
 ;; Try trampoline segment C: arena unwind, result vector build, epilogue, rt_bad_ret, and rt_unwind_return.
 (def xa-be-a64-tramp-try-ir-c ()
   (list
@@ -541,24 +493,24 @@
             (xa-append-fast
               (if otel-p '((mov-rr 0 28) (mov-rr 1 28) (ldr-x 2 31 136) (ldr-x 3 31 144) (ldur-x 16 29 -240) (movz 4 1 0) (cbz 16 ".La_up_ot_go") (movz 4 0 0) (lbl ".La_up_ot_go") (bl "rt_otel_unwind_to_depth")) nil)
               (xa-be-a64-tramp-up-ir-c))))))))
-;; Segment A of AArch64 `rt_b_unwind_protect`: closure/defer-cell/stack checks, 13-root frame setup, and TC state saves.
+;; Segment A of AArch64 `rt_b_unwind_protect`: closure/defer-cell/stack checks, paired 13-root frame setup, and TC saves.
 (def- xa-be-a64-tramp-up-ir-a ()
-  (xa-std-parse-lisp "(lbl\"rt_b_unwind_protect\")(and-bm 16 0 0 2)(cmp-i 16 4)(bcond\"ne\"\".La_up_notfn\")(and-bm 16 1 0 2)(cmp-i 16 4)(bcond\"eq\"\".La_up_cok\")(cmp-i 16 5)(bcond\"ne\"\".La_up_notfn\")(ldur-x 16 1 -5)(and-bm 16 16 61 4)(cmp-i 16 104)(bcond\"ne\"\".La_up_notfn\")(ldur-x 16 1 3)(cmp-i 16 1)(bcond\"ne\"\".La_up_notfn\")(lbl\".La_up_cok\")(ldr-x 16 28 504)(cmp-sp 31 16)(bcond\"ls\"\".La_up_stkovf\")(stp-pre 29 30 31 -2)(mov-rr 29 31)(sub-i 31 31 416)(movz 16 13 0)(stur-x 16 29 -8)(stur-x 19 29 -16)(stur-x 20 29 -24)(stur-x 21 29 -32)(stur-x 22 29 -40)(stur-x 0 29 -48)(stur-x 1 29 -56)(movz 16 7 0)(stur-x 16 29 -64)(stur-x 16 29 -72)(stur-x 16 29 -80)(stur-x 16 29 -88)(stur-x 16 29 -96)(stur-x 16 29 -104)(stur-x 16 29 -112)(stur-x 23 29 -120)(stur-x 24 29 -128)(stur-x 25 29 -136)(stur-d 8 29 -144)(stur-d 9 29 -152)(stur-d 10 29 -160)(stur-d 11 29 -168)(stur-d 12 29 -176)(stur-d 13 29 -184)(stur-d 14 29 -192)(stur-d 15 29 -200)(ldr-x 16 28 320)(stur-x 16 29 -208)(ldr-x 16 28 208)(stur-x 16 29 -216)(ldr-x 16 28 224)(stur-x 16 29 -256)(stur-x 31 29 -232)(ldr-x 16 28 344)(str-x 16 31 72)(ldr-x 16 28 352)(str-x 16 31 80)(ldr-x 16 28 360)(str-x 16 31 88)(ldr-x 16 28 376)(str-x 16 31 96)(ldr-x 16 28 384)(str-x 16 31 104)(ldr-x 16 28 392)(str-x 16 31 112)(ldr-x 16 28 504)(str-x 16 31 120)(ldr-x 16 28 496)(str-x 16 31 128)(add-i12 17 28 15)(ldr-x 16 17 4056)(stur-x 16 29 -224)"))
+  (xa-std-parse-lisp "(lbl\"rt_b_unwind_protect\")(and-bm 16 0 0 2)(cmp-i 16 4)(bcond\"ne\"\".La_up_notfn\")(and-bm 16 1 0 2)(cmp-i 16 4)(bcond\"eq\"\".La_up_cok\")(cmp-i 16 5)(bcond\"ne\"\".La_up_notfn\")(ldur-x 16 1 -5)(and-bm 16 16 61 4)(cmp-i 16 104)(bcond\"ne\"\".La_up_notfn\")(ldur-x 16 1 3)(cmp-i 16 1)(bcond\"ne\"\".La_up_notfn\")(lbl\".La_up_cok\")(ldr-x 16 28 504)(cmp-sp 31 16)(bcond\"ls\"\".La_up_stkovf\")(stp-pre 29 30 31 -2)(mov-rr 29 31)(sub-i 31 31 416)(movz 16 13 0)(stp-off 19 16 29 -2)(stp-off 21 20 29 -4)(stp-off 0 22 29 -6)(movz 16 7 0)(stp-off 16 1 29 -8)(stp-off 16 16 29 -10)(stp-off 16 16 29 -12)(stp-off 16 16 29 -14)(stur-x 23 29 -120)(stp-off 25 24 29 -17)(stp-d-off 9 8 29 -19)(stp-d-off 11 10 29 -21)(stp-d-off 13 12 29 -23)(stp-d-off 15 14 29 -25)(ldr-x 16 28 320)(ldr-x 17 28 208)(stp-off 17 16 29 -27)(ldr-x 16 28 224)(stur-x 16 29 -256)(stur-x 31 29 -232)(ldp-off 16 17 28 43)(stp-off 16 17 31 9)(ldr-x 16 28 360)(str-x 16 31 88)(ldp-off 16 17 28 47)(stp-off 16 17 31 12)(ldr-x 16 28 392)(str-x 16 31 112)(ldp-off 16 17 28 62)(stp-off 17 16 31 15)(add-i12 17 28 15)(ldr-x 16 17 4056)(stur-x 16 29 -224)"))
 ;; Segment B of AArch64 `rt_b_unwind_protect`: conditional barrier + handler install, body call, MV save, and unwind head.
 (def- xa-be-a64-tramp-up-ir-b ()
   (xa-append-fast
-    (xa-std-parse-lisp "(ldr-x 16 17 1960)(str-x 16 31 0)(ldr-x 16 17 4088)(str-x 16 31 8)(ldr-x 16 17 1968)(str-x 16 31 24)(add-i12 17 28 17)(ldr-x 16 17 64)(str-x 16 31 16)(ldr-x 16 17 24)(str-x 16 31 32)(ldr-x 16 17 32)(str-x 16 31 40)(ldr-x 16 17 40)(str-x 16 31 48)(ldr-x 16 17 48)(str-x 16 31 56)(ldr-x 16 17 56)(str-x 16 31 64)(ldur-x 9 29 -216)(cbz 9\".La_up_nocb0\")(add-i 10 9 32)(add-i12 11 28 15)(add-i 11 11 1952)(cmp-r 10 11)(bcond\"ne\"\".La_up_cb_nj\")(add-i12 10 28 16)(add-i 10 10 1088)(b\".La_up_cb_push\")(lbl\".La_up_cb_nj\")(add-i12 11 28 17)(cmp-r 10 11)(bcond\"cs\"\".La_up_cdepth\")(lbl\".La_up_cb_push\")(str-x 9 10 0)(str-x 29 10 8)(mov-rr 16 31)(str-x 16 10 16)(adr-lbl 16\".La_up_ret_catch\")(str-x 16 10 24)(str-x 10 28 208)(lbl\".La_up_nocb0\")(ldur-x 16 29 -208)(cbz 16\".La_up_inst\")(cmp-i 16 3)(bcond\"ne\"\".La_up_body\")(lbl\".La_up_inst\")(str-x 29 28 344)(mov-rr 16 31)(str-x 16 28 352)(adr-lbl 16\".La_up_err_catch\")(str-x 16 28 360)(str-x 23 28 376)(str-x 24 28 384)(str-x 25 28 392)(add-i12 17 28 17)(str-x 31 17 24)(str-x 31 17 32)(str-x 31 17 40)(str-x 31 17 48)(str-x 31 17 56)(str-x 31 17 64)(ldr-x 16 28 400)(add-i12 17 28 15)(str-x 16 17 1968)(movz 16 3 0)(str-x 16 28 320)(lbl\".La_up_body\")(ldur-x 0 29 -48)(movz 1 0 0)(mov-rr 2 31)(bl\"rt_call_clo\")(stur-x 0 29 -48)(movz 10 2 0)(stur-x 10 29 -240)(ldr-x 16 28 224)(cmp-r 16 29)(bcond\"ne\"\".La_up_ok_sv\")(ldr-x 16 28 216)(stur-x 16 29 -232)(stur-x 1 29 -64)(stur-x 2 29 -72)(stur-x 3 29 -80)(stur-x 4 29 -88)(stur-x 5 29 -96)(stur-x 6 29 -104)(stur-x 7 29 -112)(b\".La_up_ok_rest\")(lbl\".La_up_ok_sv\")(stur-x 31 29 -232)(lbl\".La_up_ok_rest\")(ldur-x 16 29 -208)(str-x 16 28 320)(ldr-x 16 31 72)(str-x 16 28 344)(ldr-x 16 31 80)(str-x 16 28 352)(ldr-x 16 31 88)(str-x 16 28 360)(ldr-x 16 31 96)(str-x 16 28 376)(ldr-x 16 31 104)(str-x 16 28 384)(ldr-x 16 31 112)(str-x 16 28 392)(ldr-x 16 31 120)(str-x 16 28 504)(ldr-x 16 31 128)(str-x 16 28 496)(add-i12 17 28 15)(ldr-x 16 31 0)(str-x 16 17 1960)(ldr-x 16 31 8)(str-x 16 17 4088)(ldr-x 16 31 24)(str-x 16 17 1968)(add-i12 17 28 17)(ldr-x 16 31 16)(str-x 16 17 64)(ldr-x 16 31 32)(str-x 16 17 24)(ldr-x 16 31 40)(str-x 16 17 32)(ldr-x 16 31 48)(str-x 16 17 40)(ldr-x 16 31 56)(str-x 16 17 48)(ldr-x 16 31 64)(str-x 16 17 56)(str-x 31 28 200)(str-x 31 28 224)(ldur-x 9 29 -216)(cbz 9\".La_up_run_cln\")(ldr-x 10 28 208)(adr-lbl 16\"rt_bad_ret\")(str-x 16 10 24)(b\".La_up_run_cln\")")
-    (xa-std-parse-lisp "(lbl\".La_up_ret_catch\")(ldur-x 19 29 -16)(ldur-x 20 29 -24)(ldur-x 21 29 -32)(ldur-x 22 29 -40)(stur-x 0 29 -48)(movz 10 1 0)(stur-x 10 29 -240)(ldr-x 16 28 224)(cmp-r 16 29)(bcond\"ne\"\".La_up_ret_sv\")(ldr-x 16 28 216)(stur-x 16 29 -232)(stur-x 1 29 -64)(stur-x 2 29 -72)(stur-x 3 29 -80)(stur-x 4 29 -88)(stur-x 5 29 -96)(stur-x 6 29 -104)(stur-x 7 29 -112)(b\".La_up_unw_body\")(lbl\".La_up_ret_sv\")(stur-x 31 29 -232)(b\".La_up_unw_body\")(lbl\".La_up_err_catch\")(ldr-x 29 28 344)(ldr-x 16 28 352)(mov-rr 31 16)(ldur-x 19 29 -16)(ldur-x 20 29 -24)(ldur-x 21 29 -32)(ldur-x 22 29 -40)(stur-x 0 29 -48)(stur-x 31 29 -240)(stur-x 31 29 -232)(add-i12 17 28 18)(ldr-x 16 17 256)(str-x 16 31 152)(str-x 31 17 256)(lbl\".La_up_unw_body\")(ldur-x 16 29 -208)(str-x 16 28 320)(ldr-x 16 31 72)(str-x 16 28 344)(ldr-x 16 31 80)(str-x 16 28 352)(ldr-x 16 31 88)(str-x 16 28 360)(ldr-x 16 31 96)(str-x 16 28 376)(ldr-x 16 31 104)(str-x 16 28 384)(ldr-x 16 31 112)(str-x 16 28 392)(ldur-x 16 29 -216)(str-x 16 28 208)(ldr-x 16 31 120)(str-x 16 28 504)(ldr-x 16 31 128)(str-x 16 28 496)(add-i12 17 28 15)(ldr-x 16 31 0)(str-x 16 17 1960)(ldr-x 16 31 8)(str-x 16 17 4088)(ldr-x 16 31 24)(str-x 16 17 1968)(add-i12 17 28 17)(ldr-x 16 31 16)(str-x 16 17 64)(ldr-x 16 31 32)(str-x 16 17 24)(ldr-x 16 31 40)(str-x 16 17 32)(ldr-x 16 31 48)(str-x 16 17 40)(ldr-x 16 31 56)(str-x 16 17 48)(ldr-x 16 31 64)(str-x 16 17 56)(str-x 31 28 200)(str-x 31 28 224)")))
-;; Segment C of AArch64 `rt_b_unwind_protect`: arena unwind, single/defer-cell cleanup drain, and MV-preserving exit tail.
+    (xa-std-parse-lisp "(ldr-x 16 17 1960)(ldr-x 10 17 4088)(stp-off 16 10 31 0)(ldr-x 16 17 1968)(str-x 16 31 24)(add-i12 17 28 17)(ldr-x 16 17 64)(str-x 16 31 16)(ldp-off 16 10 17 3)(stp-off 16 10 31 4)(ldp-off 16 10 17 5)(stp-off 16 10 31 6)(ldr-x 16 17 56)(str-x 16 31 64)(ldur-x 9 29 -216)(cbz 9\".La_up_nocb0\")(add-i 10 9 32)(add-i12 11 28 15)(add-i 11 11 1952)(cmp-r 10 11)(bcond\"ne\"\".La_up_cb_nj\")(add-i12 10 28 16)(add-i 10 10 1088)(b\".La_up_cb_push\")(lbl\".La_up_cb_nj\")(add-i12 11 28 17)(cmp-r 10 11)(bcond\"cs\"\".La_up_cdepth\")(lbl\".La_up_cb_push\")(stp-off 9 29 10 0)(mov-rr 16 31)(adr-lbl 17\".La_up_ret_catch\")(stp-off 16 17 10 2)(str-x 10 28 208)(lbl\".La_up_nocb0\")(ldur-x 16 29 -208)(cbz 16\".La_up_inst\")(cmp-i 16 3)(bcond\"ne\"\".La_up_body\")(lbl\".La_up_inst\")(mov-rr 16 31)(stp-off 29 16 28 43)(adr-lbl 16\".La_up_err_catch\")(str-x 16 28 360)(stp-off 23 24 28 47)(str-x 25 28 392)(add-i12 17 28 17)(stp-off 31 31 17 3)(stp-off 31 31 17 5)(stp-off 31 31 17 7)(ldr-x 16 28 400)(add-i12 17 28 15)(str-x 16 17 1968)(movz 16 3 0)(str-x 16 28 320)(lbl\".La_up_body\")(ldur-x 0 29 -48)(movz 1 0 0)(mov-rr 2 31)(bl\"rt_call_clo\")(stur-x 0 29 -48)(movz 10 2 0)(stur-x 10 29 -240)(ldr-x 16 28 224)(cmp-r 16 29)(bcond\"ne\"\".La_up_ok_sv\")(ldr-x 16 28 216)(stur-x 16 29 -232)(stp-off 2 1 29 -9)(stp-off 4 3 29 -11)(stp-off 6 5 29 -13)(stur-x 7 29 -112)(b\".La_up_ok_rest\")(lbl\".La_up_ok_sv\")(stur-x 31 29 -232)(lbl\".La_up_ok_rest\")(bl\".La_up_rest_tc\")(ldur-x 9 29 -216)(cbz 9\".La_up_run_cln\")(ldr-x 10 28 208)(adr-lbl 16\"rt_bad_ret\")(str-x 16 10 24)(b\".La_up_run_cln\")")
+    (xa-std-parse-lisp "(lbl\".La_up_ret_catch\")(ldp-off 20 19 29 -3)(ldp-off 22 21 29 -5)(stur-x 0 29 -48)(movz 10 1 0)(stur-x 10 29 -240)(ldr-x 16 28 224)(cmp-r 16 29)(bcond\"ne\"\".La_up_ret_sv\")(ldr-x 16 28 216)(stur-x 16 29 -232)(stp-off 2 1 29 -9)(stp-off 4 3 29 -11)(stp-off 6 5 29 -13)(stur-x 7 29 -112)(b\".La_up_unw_body\")(lbl\".La_up_ret_sv\")(stur-x 31 29 -232)(b\".La_up_unw_body\")(lbl\".La_up_err_catch\")(ldr-x 29 28 344)(ldr-x 16 28 352)(mov-rr 31 16)(ldp-off 20 19 29 -3)(ldp-off 22 21 29 -5)(stur-x 0 29 -48)(stp-off 31 31 29 -30)(add-i12 17 28 18)(ldr-x 16 17 256)(str-x 16 31 152)(str-x 31 17 256)(lbl\".La_up_unw_body\")(ldur-x 16 29 -216)(str-x 16 28 208)(bl\".La_up_rest_tc\")")))
+;; Segment C of AArch64 `rt_b_unwind_protect`: arena unwind, single/defer-cell cleanup drain, shared restore helpers, and MV exit tail.
 (def- xa-be-a64-tramp-up-ir-c ()
   (xa-append-fast
-    (xa-std-parse-lisp "(add-i12 16 28 15)(ldr-x 16 16 4056)(ldur-x 17 29 -224)(cmp-r 16 17)(bcond\"ls\"\".La_up_noar\")(mov-rr 0 29)(movz 1 0 0)(bl\"rt_arena_unwind_to\")(lbl\".La_up_noar\")(ldur-x 9 29 -216)(cbz 9\".La_up_run_cln\")(add-i 10 9 32)(add-i12 11 28 15)(add-i 11 11 1952)(cmp-r 10 11)(bcond\"ne\"\".La_up_cb2_nj\")(add-i12 10 28 16)(add-i 10 10 1088)(b\".La_up_cb2_push\")(lbl\".La_up_cb2_nj\")(add-i12 11 28 17)(cmp-r 10 11)(bcond\"cs\"\".La_up_cdepth\")(lbl\".La_up_cb2_push\")(str-x 9 10 0)(str-x 29 10 8)(mov-rr 16 31)(str-x 16 10 16)(adr-lbl 16\"rt_bad_ret\")(str-x 16 10 24)(str-x 10 28 208)(lbl\".La_up_run_cln\")(ldur-x 0 29 -56)(and-bm 16 0 0 2)(cmp-i 16 5)(bcond\"eq\"\".La_up_drain\")(cmp-i 0 7)(bcond\"eq\"\".La_up_finish\")(movz 16 7 0)(stur-x 16 29 -56)(movz 1 0 0)(mov-rr 2 31)(bl\"rt_call_clo\")(b\".La_up_finish\")(lbl\".La_up_drain\")(bl\"rt_b_defer_pop\")(cmp-i 0 7)(bcond\"eq\"\".La_up_finish\")(ldur-x 16 29 -208)(cbz 16\".La_up_dinst\")(cmp-i 16 3)(bcond\"ne\"\".La_up_dlp\")(lbl\".La_up_dinst\")(str-x 29 28 344)(mov-rr 16 31)(str-x 16 28 352)(adr-lbl 16\".La_up_cln_err\")(str-x 16 28 360)(str-x 23 28 376)(str-x 24 28 384)(str-x 25 28 392)(add-i12 17 28 17)(str-x 31 17 24)(str-x 31 17 32)(str-x 31 17 40)(str-x 31 17 48)(str-x 31 17 56)(str-x 31 17 64)(ldr-x 16 28 400)(add-i12 17 28 15)(str-x 16 17 1968)(movz 16 3 0)(str-x 16 28 320)(lbl\".La_up_dlp\")(movz 1 0 0)(mov-rr 2 31)(bl\"rt_call_clo\")(ldur-x 0 29 -56)(bl\"rt_b_defer_pop\")(cmp-i 0 7)(bcond\"ne\"\".La_up_dlp\")(ldur-x 16 29 -208)(str-x 16 28 320)(ldr-x 16 31 72)(str-x 16 28 344)(ldr-x 16 31 80)(str-x 16 28 352)(ldr-x 16 31 88)(str-x 16 28 360)(ldr-x 16 31 96)(str-x 16 28 376)(ldr-x 16 31 104)(str-x 16 28 384)(ldr-x 16 31 112)(str-x 16 28 392)(ldr-x 16 31 120)(str-x 16 28 504)(ldr-x 16 31 128)(str-x 16 28 496)(add-i12 17 28 15)(ldr-x 16 31 0)(str-x 16 17 1960)(ldr-x 16 31 8)(str-x 16 17 4088)(ldr-x 16 31 24)(str-x 16 17 1968)(add-i12 17 28 17)(ldr-x 16 31 16)(str-x 16 17 64)(ldr-x 16 31 32)(str-x 16 17 24)(ldr-x 16 31 40)(str-x 16 17 32)(ldr-x 16 31 48)(str-x 16 17 40)(ldr-x 16 31 56)(str-x 16 17 48)(ldr-x 16 31 64)(str-x 16 17 56)(str-x 31 28 200)(str-x 31 28 224)(b\".La_up_finish\")")
-    (xa-std-parse-lisp "(lbl\".La_up_cln_err\")(ldr-x 29 28 344)(ldr-x 16 28 352)(mov-rr 31 16)(ldur-x 19 29 -16)(ldur-x 20 29 -24)(ldur-x 21 29 -32)(ldur-x 22 29 -40)(stur-x 0 29 -48)(stur-x 31 29 -240)(stur-x 31 29 -232)(add-i12 17 28 18)(ldr-x 16 17 256)(str-x 16 31 152)(str-x 31 17 256)(movz 16 7 0)(stur-x 16 29 -64)(stur-x 16 29 -72)(stur-x 16 29 -80)(stur-x 16 29 -88)(stur-x 16 29 -96)(stur-x 16 29 -104)(stur-x 16 29 -112)(b\".La_up_unw_body\")(lbl\".La_up_finish\")(ldur-x 16 29 -216)(str-x 16 28 208)(ldur-x 10 29 -240)(cmp-i 10 2)(bcond\"ne\"\".La_up_abn\")(ldur-x 16 29 -232)(cbnz 16\".La_up_ok_mv\")(str-x 31 28 224)(ldur-x 0 29 -48)(b\".La_up_ret_epi\")(lbl\".La_up_ok_mv\")(str-x 16 28 216)(ldr-x 16 29 0)(str-x 16 28 224)(ldur-x 0 29 -48)(ldur-x 1 29 -64)(ldur-x 2 29 -72)(ldur-x 3 29 -80)(ldur-x 4 29 -88)(ldur-x 5 29 -96)(ldur-x 6 29 -104)(ldur-x 7 29 -112)(lbl\".La_up_ret_epi\")(ldp-off 20 19 29 -3)(ldp-off 22 21 29 -5)(ldur-x 23 29 -120)(ldp-off 25 24 29 -17)(ldp-d-off 9 8 29 -19)(ldp-d-off 11 10 29 -21)(ldp-d-off 13 12 29 -23)(ldp-d-off 15 14 29 -25)(mov-rr 31 29)(ldp-post 29 30 31 2)(ret)(lbl\".La_up_abn\")(cbz 10\".La_up_rethrow\")(ldur-x 16 29 -232)(cbnz 16\".La_up_ret_mv\")(ldur-x 0 29 -48)(ldp-off 20 19 29 -3)(ldp-off 22 21 29 -5)(ldur-x 23 29 -120)(ldp-off 25 24 29 -17)(ldp-d-off 9 8 29 -19)(ldp-d-off 11 10 29 -21)(ldp-d-off 13 12 29 -23)(ldp-d-off 15 14 29 -25)(mov-rr 31 29)(ldp-post 29 30 31 2)(b\"rt_unwind_return\")(lbl\".La_up_ret_mv\")(ldr-x 9 28 208)(cbz 9\".La_up_mv_bad\")(add-i12 16 28 15)(ldr-x 16 16 4056)(cbz 16\".La_up_mv_noar\")(ldr-x 0 9 8)(mov-rr 1 9)(bl\"rt_arena_unwind_to\")(ldr-x 9 28 208)(lbl\".La_up_mv_noar\")(ldur-x 16 29 -232)(str-x 16 28 216)(ldr-x 16 9 8)(str-x 16 28 224)(ldur-x 0 29 -48)(ldur-x 1 29 -64)(ldur-x 2 29 -72)(ldur-x 3 29 -80)(ldur-x 4 29 -88)(ldur-x 5 29 -96)(ldur-x 6 29 -104)(ldur-x 7 29 -112)(ldp-off 20 19 29 -3)(ldp-off 22 21 29 -5)(ldur-x 23 29 -120)(ldp-off 25 24 29 -17)(ldp-d-off 9 8 29 -19)(ldp-d-off 11 10 29 -21)(ldp-d-off 13 12 29 -23)(ldp-d-off 15 14 29 -25)(ldr-x 16 9 0)(str-x 16 28 208)(ldr-x 29 9 8)(ldr-x 16 9 16)(mov-rr 31 16)(ldr-x 16 9 24)(br 16)(lbl\".La_up_mv_bad\")(ldp-off 20 19 29 -3)(ldp-off 22 21 29 -5)(ldur-x 23 29 -120)(ldp-off 25 24 29 -17)(ldp-d-off 9 8 29 -19)(ldp-d-off 11 10 29 -21)(ldp-d-off 13 12 29 -23)(ldp-d-off 15 14 29 -25)(mov-rr 31 29)(ldp-post 29 30 31 2)(b\"rt_bad_ret\")(lbl\".La_up_rethrow\")(str-x 31 28 224)(add-i12 17 28 18)(ldr-x 16 31 152)(str-x 16 17 256)(ldur-x 0 29 -48)(ldp-off 20 19 29 -3)(ldp-off 22 21 29 -5)(ldur-x 23 29 -120)(ldp-off 25 24 29 -17)(ldp-d-off 9 8 29 -19)(ldp-d-off 11 10 29 -21)(ldp-d-off 13 12 29 -23)(ldp-d-off 15 14 29 -25)(mov-rr 31 29)(ldp-post 29 30 31 2)(b\"rt_fatal_str\")(lbl\".La_up_notfn\")(b\"rt_err_notfn\")(lbl\".La_up_stkovf\")(b\"rt_sb_stack_err\")(lbl\".La_up_cdepth\")(b\"rt_err_catch_depth\")")))
+    (xa-std-parse-lisp "(add-i12 16 28 15)(ldr-x 16 16 4056)(ldur-x 17 29 -224)(cmp-r 16 17)(bcond\"ls\"\".La_up_noar\")(mov-rr 0 29)(movz 1 0 0)(bl\"rt_arena_unwind_to\")(lbl\".La_up_noar\")(ldur-x 9 29 -216)(cbz 9\".La_up_run_cln\")(add-i 10 9 32)(add-i12 11 28 15)(add-i 11 11 1952)(cmp-r 10 11)(bcond\"ne\"\".La_up_cb2_nj\")(add-i12 10 28 16)(add-i 10 10 1088)(b\".La_up_cb2_push\")(lbl\".La_up_cb2_nj\")(add-i12 11 28 17)(cmp-r 10 11)(bcond\"cs\"\".La_up_cdepth\")(lbl\".La_up_cb2_push\")(stp-off 9 29 10 0)(mov-rr 16 31)(adr-lbl 17\"rt_bad_ret\")(stp-off 16 17 10 2)(str-x 10 28 208)(lbl\".La_up_run_cln\")(ldur-x 0 29 -56)(and-bm 16 0 0 2)(cmp-i 16 5)(bcond\"eq\"\".La_up_drain\")(cmp-i 0 7)(bcond\"eq\"\".La_up_finish\")(movz 16 7 0)(stur-x 16 29 -56)(movz 1 0 0)(mov-rr 2 31)(bl\"rt_call_clo\")(b\".La_up_finish\")(lbl\".La_up_drain\")(bl\"rt_b_defer_pop\")(cmp-i 0 7)(bcond\"eq\"\".La_up_finish\")(ldur-x 16 29 -208)(cbz 16\".La_up_dinst\")(cmp-i 16 3)(bcond\"ne\"\".La_up_dlp\")(lbl\".La_up_dinst\")(mov-rr 16 31)(stp-off 29 16 28 43)(adr-lbl 16\".La_up_cln_err\")(str-x 16 28 360)(stp-off 23 24 28 47)(str-x 25 28 392)(add-i12 17 28 17)(stp-off 31 31 17 3)(stp-off 31 31 17 5)(stp-off 31 31 17 7)(ldr-x 16 28 400)(add-i12 17 28 15)(str-x 16 17 1968)(movz 16 3 0)(str-x 16 28 320)(lbl\".La_up_dlp\")(movz 1 0 0)(mov-rr 2 31)(bl\"rt_call_clo\")(ldur-x 0 29 -56)(bl\"rt_b_defer_pop\")(cmp-i 0 7)(bcond\"ne\"\".La_up_dlp\")(bl\".La_up_rest_tc\")(b\".La_up_finish\")")
+    (xa-std-parse-lisp "(lbl\".La_up_cln_err\")(ldr-x 29 28 344)(ldr-x 16 28 352)(mov-rr 31 16)(ldp-off 20 19 29 -3)(ldp-off 22 21 29 -5)(stur-x 0 29 -48)(stp-off 31 31 29 -30)(add-i12 17 28 18)(ldr-x 16 17 256)(str-x 16 31 152)(str-x 31 17 256)(movz 16 7 0)(stur-x 16 29 -64)(stp-off 16 16 29 -10)(stp-off 16 16 29 -12)(stp-off 16 16 29 -14)(b\".La_up_unw_body\")(lbl\".La_up_finish\")(ldur-x 16 29 -216)(str-x 16 28 208)(ldur-x 10 29 -240)(cmp-i 10 2)(bcond\"ne\"\".La_up_abn\")(ldur-x 16 29 -232)(cbnz 16\".La_up_ok_mv\")(str-x 31 28 224)(ldur-x 0 29 -48)(b\".La_up_ret_epi\")(lbl\".La_up_ok_mv\")(str-x 16 28 216)(ldr-x 16 29 0)(str-x 16 28 224)(ldur-x 0 29 -48)(ldp-off 2 1 29 -9)(ldp-off 4 3 29 -11)(ldp-off 6 5 29 -13)(ldur-x 7 29 -112)(lbl\".La_up_ret_epi\")(bl\".La_up_rest_regs\")(mov-rr 31 29)(ldp-post 29 30 31 2)(ret)(lbl\".La_up_abn\")(cbz 10\".La_up_rethrow\")(ldur-x 16 29 -232)(cbnz 16\".La_up_ret_mv\")(ldur-x 0 29 -48)(bl\".La_up_rest_regs\")(mov-rr 31 29)(ldp-post 29 30 31 2)(b\"rt_unwind_return\")(lbl\".La_up_ret_mv\")(ldr-x 9 28 208)(cbz 9\".La_up_mv_bad\")(add-i12 16 28 15)(ldr-x 16 16 4056)(cbz 16\".La_up_mv_noar\")(ldr-x 0 9 8)(mov-rr 1 9)(bl\"rt_arena_unwind_to\")(ldr-x 9 28 208)(lbl\".La_up_mv_noar\")(ldur-x 16 29 -232)(str-x 16 28 216)(ldr-x 16 9 8)(str-x 16 28 224)(ldur-x 0 29 -48)(ldp-off 2 1 29 -9)(ldp-off 4 3 29 -11)(ldp-off 6 5 29 -13)(ldur-x 7 29 -112)(bl\".La_up_rest_regs\")(ldr-x 16 9 0)(str-x 16 28 208)(ldr-x 29 9 8)(ldr-x 16 9 16)(mov-rr 31 16)(ldr-x 16 9 24)(br 16)(lbl\".La_up_mv_bad\")(bl\".La_up_rest_regs\")(mov-rr 31 29)(ldp-post 29 30 31 2)(b\"rt_bad_ret\")(lbl\".La_up_rethrow\")(str-x 31 28 224)(add-i12 17 28 18)(ldr-x 16 31 152)(str-x 16 17 256)(ldur-x 0 29 -48)(bl\".La_up_rest_regs\")(mov-rr 31 29)(ldp-post 29 30 31 2)(b\"rt_fatal_str\")(lbl\".La_up_rest_tc\")(ldur-x 16 29 -208)(str-x 16 28 320)(ldp-off 16 17 31 9)(stp-off 16 17 28 43)(ldr-x 16 31 88)(str-x 16 28 360)(ldp-off 16 17 31 12)(stp-off 16 17 28 47)(ldr-x 16 31 112)(str-x 16 28 392)(ldp-off 17 16 31 15)(stp-off 16 17 28 62)(add-i12 17 28 15)(ldp-off 16 10 31 0)(str-x 16 17 1960)(str-x 10 17 4088)(ldr-x 16 31 24)(str-x 16 17 1968)(add-i12 17 28 17)(ldr-x 16 31 16)(str-x 16 17 64)(ldp-off 16 10 31 4)(stp-off 16 10 17 3)(ldp-off 16 10 31 6)(stp-off 16 10 17 5)(ldr-x 16 31 64)(str-x 16 17 56)(str-x 31 28 200)(str-x 31 28 224)(ret)(lbl\".La_up_rest_regs\")(ldp-off 20 19 29 -3)(ldp-off 22 21 29 -5)(ldur-x 23 29 -120)(ldp-off 25 24 29 -17)(ldp-d-off 9 8 29 -19)(ldp-d-off 11 10 29 -21)(ldp-d-off 13 12 29 -23)(ldp-d-off 15 14 29 -25)(ret)(lbl\".La_up_notfn\")(b\"rt_err_notfn\")(lbl\".La_up_stkovf\")(b\"rt_sb_stack_err\")(lbl\".La_up_cdepth\")(b\"rt_err_catch_depth\")")))
 ;; Compact non-JIT AArch64 `rt_sb_longjmp` + raw-mode `rt_jit_invoke_tramp` (omits 1.6 KB sandbox JIT handler).
 (def xa-be-a64-tramp-sb-raw-ir (sblj-p shani-p crc32c-p cpu-det-p)
   (xa-append-fast
     (if sblj-p
-      '((lbl "rt_jit_invoke_tramp") (cbnz 3 ".La_jit_raw_deny") (mov-rr 10 0) (movz 16 0 0) (str-x 16 28 200) (cmp-i 1 8) (bcond "gt" "rt_err_arity") (b ".La_cclo_regs") (lbl ".La_jit_raw_deny") (movz 0 7 0) (ret) (lbl "rt_sb_longjmp") (ldr-x 29 28 344) (ldr-x 16 28 352) (mov-rr 31 16) (ldr-x 23 28 376) (ldr-x 24 28 384) (ldr-x 25 28 392) (ldr-x 16 28 360) (br 16))
+      '((lbl "rt_jit_invoke_tramp") (cbnz 3 ".La_jit_raw_deny") (mov-rr 10 0) (str-x 31 28 200) (cmp-i 1 8) (bcond "gt" "rt_err_arity") (b ".La_cclo_regs") (lbl ".La_jit_raw_deny") (movz 0 7 0) (ret) (lbl "rt_sb_longjmp") (ldr-x 29 28 344) (ldr-x 16 28 352) (mov-rr 31 16) (ldp-off 23 24 28 47) (ldr-x 25 28 392) (ldr-x 16 28 360) (br 16))
       nil)
     (xa-append-fast (if shani-p (xa-be-a64-tramp-sha256-hw-ir) nil)
       (xa-append-fast (if crc32c-p (xa-be-a64-tramp-crc32c-hw-ir) nil)
@@ -602,16 +554,19 @@
                  a1)))
       (xa-be-a64-sha256-rounds-ir (fx+ g 1) a2))))
 ;; Emit the frameless ARMv8 hardware SHA-256 multi-block compressor `rt_sha256_blocks_shani(x0=st, x1=blk, x2=nblocks)`;
-;; the state, message and scratch vector registers are zeroed before return.
+;; uses paired `ldp-q`/`stp-q` + post-index `#64` block loads and zeroes state/message/scratch vectors before return.
 (def- xa-be-a64-tramp-sha256-hw-ir ()
   (xa-append-fast
-    '((lbl "rt_sha256_blocks_shani") (cmp-i 2 0) (bcond "le" ".La_sha256_done") (adr-lbl 3 "a64_sha256_k64") (ldr-q 0 0 0) (ldr-q 1 0 16) (lbl ".La_sha256_blk") (v-mov 2 0) (v-mov 3 1) (ldr-q 4 1 0) (v-rev32 4 4) (ldr-q 5 1 16) (v-rev32 5 5) (ldr-q 6 1 32) (v-rev32 6 6) (ldr-q 7 1 48) (v-rev32 7 7) (add-i 1 1 64))
+    (list '(lbl "rt_sha256_blocks_shani") '(cmp-i 2 0) '(bcond "le" ".La_sha256_done") '(adr-lbl 3 "a64_sha256_k64")
+      '(ldp-q-off 0 1 0 0) '(lbl ".La_sha256_blk") '(v-mov 2 0) '(v-mov 3 1) '(ldp-q-off 6 7 1 2)
+      (xa-r4a-pq-post t 4 5 1 4) '(v-rev32 4 4) '(v-rev32 5 5) '(v-rev32 6 6) '(v-rev32 7 7))
     (xa-append-fast
       (xa-be-a64-sha256-rounds-ir 0 nil)
-      '((v-add s4 0 0 2) (v-add s4 1 1 3) (subs-i 2 2 1) (bcond "ne" ".La_sha256_blk") (str-q 0 0 0) (str-q 1 0 16) (v-movi0 0) (v-movi0 1) (v-movi0 2) (v-movi0 3) (v-movi0 4) (v-movi0 5) (v-movi0 6) (v-movi0 7) (v-movi0 16) (v-movi0 17) (v-movi0 18) (lbl ".La_sha256_done") (ret)))))
+      '((v-add s4 0 0 2) (v-add s4 1 1 3) (subs-i 2 2 1) (bcond "ne" ".La_sha256_blk") (stp-q-off 0 1 0 0) (v-movi0 0) (v-movi0 1) (v-movi0 2) (v-movi0 3) (v-movi0 4) (v-movi0 5) (v-movi0 6) (v-movi0 7) (v-movi0 16) (v-movi0 17) (v-movi0 18) (lbl ".La_sha256_done") (ret)))))
 ;; Emit the frameless ARMv8.0 optional / ARMv8.1 mandatory CRC32C leaf `rt_crc32c_hw(x0=seed_u32, x1=ptr, x2=len) -> x0=crc_u32`.
+;; 2x-unrolled 16B/iter paired `ldp x3, x4, [x1], #16` + `subs` loop with post-index 8/4/2/1B tails (zero size growth!).
 (def- xa-be-a64-tramp-crc32c-hw-ir ()
-  (xa-std-parse-lisp "(lbl\"rt_crc32c_hw\")(tbnz 2 63\".La_crc32c_probe\")(mvn-r 0 0)(cmp-i 2 8)(bcond\"lo\"\".La_crc32c_t4\")(lbl\".La_crc32c_q\")(ldr-x 3 1 0)(crc32cx 0 0 3)(add-i 1 1 8)(sub-i 2 2 8)(cmp-i 2 8)(bcond\"hs\"\".La_crc32c_q\")(lbl\".La_crc32c_t4\")(tbz 2 2\".La_crc32c_t2\")(ldr-w 3 1 0)(crc32cw 0 0 3)(add-i 1 1 4)(lbl\".La_crc32c_t2\")(tbz 2 1\".La_crc32c_t1\")(ldr-h 3 1 0)(crc32ch 0 0 3)(add-i 1 1 2)(lbl\".La_crc32c_t1\")(tbz 2 0\".La_crc32c_done\")(ldr-b 3 1 0)(crc32cb 0 0 3)(lbl\".La_crc32c_done\")(mvn-r 0 0)(ubfm 0 0 0 31)(ret)(lbl\".La_crc32c_probe\")(adr-lbl 16\"rt_has_sse42\")(ldr-x 0 16 0)(cbnz 0\".La_crc32c_pret\")(movz 0 2 0)(str-x 0 16 0)(lbl\".La_crc32c_pret\")(ret)"))
+  (xa-std-parse-lisp "(lbl\"rt_crc32c_hw\")(tbnz 2 63\".La_crc32c_probe\")(mvn-r 0 0)(subs-i 2 2 16)(bcond\"lo\"\".La_crc32c_t8\")(lbl\".La_crc32c_q\")(raw-u32 2831224867)(crc32cx 0 0 3)(crc32cx 0 0 4)(subs-i 2 2 16)(bcond\"hs\"\".La_crc32c_q\")(lbl\".La_crc32c_t8\")(tbz 2 3\".La_crc32c_t4\")(raw-u32 4164977699)(crc32cx 0 0 3)(lbl\".La_crc32c_t4\")(tbz 2 2\".La_crc32c_t2\")(raw-u32 3091219491)(crc32cw 0 0 3)(lbl\".La_crc32c_t2\")(tbz 2 1\".La_crc32c_t1\")(raw-u32 2017469475)(crc32ch 0 0 3)(lbl\".La_crc32c_t1\")(tbz 2 0\".La_crc32c_done\")(ldr-b 3 1 0)(crc32cb 0 0 3)(lbl\".La_crc32c_done\")(mvn-r 0 0)(ubfm 0 0 0 31)(ret)(lbl\".La_crc32c_probe\")(adr-lbl 16\"rt_has_sse42\")(ldr-x 0 16 0)(cbnz 0\".La_crc32c_pret\")(movz 0 2 0)(str-x 0 16 0)(lbl\".La_crc32c_pret\")(ret)"))
 ;; Emit `a64_env_prefix_val(x0=entry, x1=prefix) -> x0` (0 for '0', 1 for '1', -1 otherwise) and
 ;; `a64_detect_cpu_features(x0=envp)` for Linux/Android executables: probes `AT_HWCAP` CRC32/SHA2 bits and
 ;; honors `ALIEN_A64_CRC32=0/1`, `ALIEN_A64_SHA2=0/1` (gated by `AT_HWCAP`), and `ALIEN_NO_SHA_NI=1` (always wins).
@@ -828,10 +783,11 @@
 ;; or when `i1` is a store/ALU/cmp whose next instruction `r2` unconditionally kills `rt`.
 (def- xa-be-a64-fsrx-fold-next ((rt i64) (src i64) i1 r2)
   (let* ((op (car i1))
+         (is-z (fx= src 31))
          (kills-after (and (pairp r2) (xa-be-a64-peep-kills-gpr-p (car r2) rt))))
     (case op
       ((add-i sub-i add-i12 sub-i12 and-bm and-bm0 orr-bm orr-bm0 eor-bm eor-bm0 ubfm sbfm neg-r mvn-r mvn-w clz rbit rev rev32)
-       (if (and (equal (nth 2 i1) rt) (not (equal (nth 1 i1) 29)) (not (equal (nth 1 i1) 31))
+       (if (and (not is-z) (equal (nth 2 i1) rt) (not (equal (nth 1 i1) 29)) (not (equal (nth 1 i1) 31))
                 (or (equal (nth 1 i1) rt) kills-after))
          (cons op (cons (nth 1 i1) (cons src (cddr (cdr i1)))))
          nil))
@@ -842,18 +798,32 @@
                 (na (if (equal a rt) src a)) (nb (if (equal b rt) src b)))
            (if (or (not (equal na a)) (not (equal nb b))) (list op (nth 1 i1) na nb) nil))
          nil))
+      ((add-r-lsl add-r-lsr add-r-asr sub-r-lsl sub-r-lsr sub-r-asr csel csinc csinv csneg)
+       (if (and (not (equal (nth 1 i1) 29)) (not (equal (nth 1 i1) 31))
+                (or (equal (nth 1 i1) rt) kills-after))
+         (let* ((a (nth 2 i1)) (b (nth 3 i1))
+                (na (if (equal a rt) src a)) (nb (if (equal b rt) src b)))
+           (if (or (not (equal na a)) (not (equal nb b))) (list op (nth 1 i1) na nb (nth 4 i1)) nil))
+         nil))
       ((ldr-x ldur-x ldr-w ldur-w ldrsw-x ldursw-x ldr-h ldur-h ldrsh-x ldursh-x ldr-b ldur-b ldrsb-x ldursb-x)
-       (if (and (equal (nth 2 i1) rt) (not (equal (nth 1 i1) 29)) (not (equal (nth 1 i1) 31))
+       (if (and (not is-z) (equal (nth 2 i1) rt) (not (equal (nth 1 i1) 29)) (not (equal (nth 1 i1) 31))
                 (or (equal (nth 1 i1) rt) kills-after))
          (list op (nth 1 i1) src (nth 3 i1))
          nil))
+      ((ldr-rx ldr-rw ldrsw-rx ldr-rh ldrsh-rx ldr-rb ldrsb-rx)
+       (if (and (not is-z) (not (equal (nth 1 i1) 29)) (not (equal (nth 1 i1) 31))
+                (or (equal (nth 2 i1) rt) (equal (nth 3 i1) rt))
+                (or (equal (nth 1 i1) rt) kills-after))
+         (list op (nth 1 i1) (if (equal (nth 2 i1) rt) src (nth 2 i1)) (if (equal (nth 3 i1) rt) src (nth 3 i1)) (nth 4 i1))
+         nil))
       ((str-x stur-x str-w stur-w str-h stur-h str-b stur-b)
        (if (and kills-after (not (equal (nth 2 i1) 29)) (not (equal (nth 2 i1) 31))
-                (or (equal (nth 1 i1) rt) (equal (nth 2 i1) rt)))
+                (if is-z (and (equal (nth 1 i1) rt) (not (equal (nth 2 i1) rt)))
+                  (or (equal (nth 1 i1) rt) (equal (nth 2 i1) rt))))
          (list op (if (equal (nth 1 i1) rt) src (nth 1 i1)) (if (equal (nth 2 i1) rt) src (nth 2 i1)) (nth 3 i1))
          nil))
       ((cmp-i cmn-i cmp-i12 cmn-i12)
-       (if (and kills-after (equal (nth 1 i1) rt)) (list op src (nth 2 i1)) nil))
+       (if (and (not is-z) kills-after (equal (nth 1 i1) rt)) (list op src (nth 2 i1)) nil))
       ((cmp-r tst-r)
        (if (and kills-after (or (equal (nth 1 i1) rt) (equal (nth 2 i1) rt)))
          (list op (if (equal (nth 1 i1) rt) src (nth 1 i1)) (if (equal (nth 2 i1) rt) src (nth 2 i1)))
@@ -973,17 +943,22 @@
                      (ud1 (xa-be-a64-peep-live-ud f1 0 0 nil))
                      (sm1 (if (or f1-hit (fx= ud1 536870911)) nil (xa-be-a64-fsrx-kill-mask sm (fxshr ud1 29) nil))))
                 (xa-be-a64-fsrx-loop (cdr r1) smin cs-lo gc-floor fpd-env fpd-f1 sm1 (if f1-hit nil fm) (cons f1 acc) t)))
+             ((not (null cached))
+              (let* ((ni (if (fx= cached 31) (list 'movz rt 0 0) (list 'mov-rr rt cached)))
+                     (sm0 (xa-be-a64-fsrx-kill-mask sm (xa-be-a64-peep-gbit rt) nil))
+                     (sm1 (cons (cons off rt) sm0)))
+                (xa-be-a64-fsrx-loop r1 smin cs-lo gc-floor fpd-env fpd1 sm1 fm (cons ni acc) t)))
              (t
               (let* ((sm0 (xa-be-a64-fsrx-kill-mask (xa-be-a64-fsrx-kill-off sm off 8 nil) (xa-be-a64-peep-gbit rt) nil))
                      (sm1 (cons (cons off rt) sm0)))
                 (xa-be-a64-fsrx-loop r1 smin cs-lo gc-floor fpd-env fpd1 sm1 fm (cons ins acc) chg))))))
-        ;; GPR stack store `[x29, #off]`
+        ;; GPR stack store `[x29, #off]` (also caches `xzr` = 31 for zero-reload folding!)
         ((and (or (eq op 'stur-x) (eq op 'str-x)) (equal (nth 2 ins) 29)
               (numberp (nth 3 ins)) (fx< (nth 3 ins) -8) (fx>= (nth 3 ins) smin))
          (let* ((rt (nth 1 ins)) (off (nth 3 ins))
                 (sm0 (xa-be-a64-fsrx-kill-off sm off 8 nil))
                 (fm0 (xa-be-a64-fsrx-kill-off fm off 8 nil))
-                (sm1 (if (and (numberp rt) (fx>= rt 0) (fx< rt 29)) (cons (cons off rt) sm0) sm0)))
+                (sm1 (if (and (numberp rt) (or (and (fx>= rt 0) (fx< rt 29)) (fx= rt 31))) (cons (cons off rt) sm0) sm0)))
            (xa-be-a64-fsrx-loop r1 smin cs-lo gc-floor fpd-env fpd1 sm1 fm0 (cons ins acc) chg)))
         ;; Paired GPR stack load/store `[x29, #q*8]` (only cache `[-256, -8)` where `ldur-x` reaches without deep-slot addr)
         ((and (eq op 'ldp-off) (equal (nth 3 ins) 29) (numberp (nth 4 ins)))
@@ -1003,10 +978,12 @@
          (let* ((rlo (nth 1 ins)) (rhi (nth 2 ins)) (off (fx* (nth 4 ins) 8))
                 (sm0 (xa-be-a64-fsrx-kill-off sm off 16 nil))
                 (fm0 (xa-be-a64-fsrx-kill-off fm off 16 nil))
-                (sm1 (if (and (fx< off -8) (fx>= off -256) (fx>= off smin) (fx>= rlo 0) (fx< rlo 29))
+                (sm1 (if (and (fx< off -8) (fx>= off -256) (fx>= off smin)
+                              (or (and (fx>= rlo 0) (fx< rlo 29)) (fx= rlo 31)))
                        (cons (cons off rlo) sm0) sm0))
                 (off2 (fx+ off 8))
-                (sm2 (if (and (fx< off2 -8) (fx>= off2 -256) (fx>= off2 smin) (fx>= rhi 0) (fx< rhi 29))
+                (sm2 (if (and (fx< off2 -8) (fx>= off2 -256) (fx>= off2 smin)
+                              (or (and (fx>= rhi 0) (fx< rhi 29)) (fx= rhi 31)))
                        (cons (cons off2 rhi) sm1) sm1)))
            (xa-be-a64-fsrx-loop r1 smin cs-lo gc-floor fpd-env fpd1 sm2 fm0 (cons ins acc) chg)))
         ;; FP `d`-reg stack reload/store `[x29, #off]`: only `ldur-d`/`ldr-d` enters `fm` (proving `vN[127:64] == 0`);
@@ -1053,11 +1030,11 @@
                        (t nil))))
            (xa-be-a64-fsrx-loop r1 smin cs-lo gc-floor fpd-env fpd1 sm1 fm1 (cons ins acc) chg)))))))
 
-;; Public O(N) post-diet AArch64 reload forwarder & late `cset; cmp #0; csel` folder.
+;; Public O(N) post-diet AArch64 reload forwarder, late `cset; cmp #0; csel` folder & reverse-copy cleanup.
 (def xa-be-a64-fwd-stack-reload-ex (ir (smin i64) counted-p (gc-floor i64))
-  (if (fx>= smin -8) ir
-    (let ((r (xa-be-a64-fsrx-loop ir smin (if counted-p 23 19) gc-floor (xa-be-a64-peep-fpd-env ir smin) 0 nil nil nil nil)))
-      (if (null r) ir r))))
+  (let ((r (if (fx>= smin -8) nil
+             (xa-be-a64-fsrx-loop ir smin (if counted-p 23 19) gc-floor (xa-be-a64-peep-fpd-env ir smin) 0 nil nil nil nil))))
+    (xa-be-a64-pp-clean-rev-mov (if (null r) ir r))))
 
 ;;; ============================================================================
 ;;; Local Call-Free Spill-Slot Register Promotion (xa-be-a64-promote-local-spills)
@@ -1303,17 +1280,127 @@
               (list 'lslrx o0 fused tail-out tail-lout laft)
               nil)))))))
 
-;; Combined post-diet + exact-ret-vmask NEON/FP opt + local spill promotion + reload forwarding driver.
+;; Collect all label references (integer or string) in `xs` into `!map` `m` for post-diet unreferenced-label cleanup.
+(def- xa-be-a64-pd-ref-lbls (xs (m !map)) -> !map
+  (if (null xs) m
+    (let* ((ins (car xs)) (op (car ins))
+           (idx (case op
+                  ((b b-far bl u64-lbl addr) 1)
+                  ((bcond bcond-far cbz cbz-far cbnz cbnz-far adr-lbl adr-lbl-add adr-ldr-x) 2)
+                  ((tbz tbz-far tbnz tbnz-far adr-str-x) 3)
+                  (else 0)))
+           (tgt (if (fx> idx 0) (nth idx ins) nil)))
+      (xa-be-a64-pd-ref-lbls (cdr xs) (if (not (null tgt)) (put m tgt t) m)))))
+
+;; True when `ins` is a straight-line non-control, non-adr instruction eligible for identical-`b`-tail deduplication.
+(def- xa-be-a64-btail-op-ok-p (ins) -> bool
+  (case (car ins)
+    ((mov-rr movz movn movk add-i sub-i add-i12 sub-i12 add-r sub-r
+      add-r-lsl add-r-lsr add-r-asr sub-r-lsl sub-r-lsr sub-r-asr
+      and-r bic-r orr-r eor-r orn-r and-bm and-bm0 orr-bm orr-bm0 eor-bm eor-bm0
+      ubfm sbfm neg-r mvn-r mvn-w mul madd msub lslv lsrv asrv rorv clz rbit rev rev32
+      ldr-x ldur-x ldr-w ldur-w ldrsw-x ldursw-x ldr-h ldur-h ldrsh-x ldursh-x ldr-b ldur-b ldrsb-x ldursb-x
+      ldr-rx ldr-rw ldrsw-rx ldr-rh ldrsh-rx ldr-rb ldrsb-rx ldp-off
+      str-x stur-x str-w stur-w str-h stur-h str-b stur-b str-rx str-rw str-rh str-rb stp-off
+      ldr-d ldur-d ldr-s ldur-s ldr-q ldur-q ldp-d-off ldp-q-off
+      str-d stur-d str-s stur-s str-q stur-q stp-d-off stp-q-off
+      fmov-dd fmov-ss fmov-di fmov-si fmov-dx fmov-xd fmov-sx fmov-xs v-mov v-movi0) t)
+    (else nil)))
+
+;; Take first `k` instructions from reversed `buf`, verifying veneer safety (`x16`/`x17` not live-in); returns `(cons fwd-list key)` or nil.
+(def- xa-be-a64-btail-take (buf (k i64) tgt (u i64) acc)
+  (cond
+    ((fx<= k 0)
+     (if (fx= (fxand u 196608) 0)
+       (cons acc (cat (if (stringp tgt) (cat "s:" tgt) (cat "i:" (str tgt))) (cat "\t" (str acc))))
+       nil))
+    ((null buf) nil)
+    (t
+     (let* ((ins (car buf)) (ud (xa-be-a64-peep-live-ud ins 0 0 nil)))
+       (if (fx= ud 536870911) nil
+         (let* ((iu (fxand ud 536870911))
+                (id0 (fxshr ud 29))
+                (id (if (eq (car ins) 'movk) (fxor id0 (xa-be-a64-peep-gbit (nth 1 ins))) id0))
+                (nu (fxor iu (fxand u (fxxor 536870911 id)))))
+           (xa-be-a64-btail-take (cdr buf) (fx- k 1) tgt nu (cons ins acc))))))))
+
+;; Pass 1 of identical-`b`-tail dedup: count occurrences of each veneer-safe `k`-insn `(b tgt)` suffix.
+(def- xa-be-a64-btail-cnt (xs (k i64) buf cnts)
+  (if (null xs) cnts
+    (let* ((ins (car xs)) (op (car ins)))
+      (cond
+        ((xa-be-a64-xdbg-lbl-p ins) (xa-be-a64-btail-cnt (cdr xs) k buf cnts))
+        ((and (eq op 'b) (not (null (nth 1 ins))))
+         (let ((tk (xa-be-a64-btail-take buf k (nth 1 ins) 0 nil)))
+           (xa-be-a64-btail-cnt (cdr xs) k nil
+             (if (null tk) cnts (put cnts (cdr tk) (fx+ 1 (if (has cnts (cdr tk)) (get cnts (cdr tk)) 0)))))))
+        ((xa-be-a64-btail-op-ok-p ins) (xa-be-a64-btail-cnt (cdr xs) k (cons ins buf) cnts))
+        (t (xa-be-a64-btail-cnt (cdr xs) k nil cnts))))))
+
+;; Drop `k` non-`xdbg_*` instructions from the front of reversed `acc`, preserving interleaved `xdbg_*` in `dbg-rev`.
+(def- xa-be-a64-btail-pop-acc (acc (k i64) dbg-rev)
+  (cond
+    ((fx<= k 0) (cons acc dbg-rev))
+    ((null acc) (cons nil dbg-rev))
+    ((xa-be-a64-xdbg-lbl-p (car acc)) (xa-be-a64-btail-pop-acc (cdr acc) k (cons (car acc) dbg-rev)))
+    (t (xa-be-a64-btail-pop-acc (cdr acc) (fx- k 1) dbg-rev))))
+
+;; Pass 2 of identical-`b`-tail dedup: label first copy of each duplicated `k`-insn `(b tgt)` tail and branch from others.
+(def- xa-be-a64-btail-rw (xs (k i64) pfx cnts lbls (nid i64) buf acc chg)
+  (if (null xs)
+    (if chg (reverse acc) nil)
+    (let* ((ins (car xs)) (op (car ins)))
+      (cond
+        ((xa-be-a64-xdbg-lbl-p ins) (xa-be-a64-btail-rw (cdr xs) k pfx cnts lbls nid buf (cons ins acc) chg))
+        ((and (eq op 'b) (not (null (nth 1 ins))))
+         (let* ((tk (xa-be-a64-btail-take buf k (nth 1 ins) 0 nil))
+                (ky (if (null tk) nil (cdr tk)))
+                (n (if (and (not (null ky)) (has cnts ky)) (get cnts ky) 0)))
+           (if (fx< n 2)
+             (xa-be-a64-btail-rw (cdr xs) k pfx cnts lbls nid nil (cons ins acc) chg)
+             (let* ((pop (xa-be-a64-btail-pop-acc acc k nil))
+                    (base (car pop)) (dbgs (cdr pop)))
+               (if (has lbls ky)
+                 (xa-be-a64-btail-rw (cdr xs) k pfx cnts lbls nid nil
+                   (xa-cl2 'b (get lbls ky) (xa-rev-prepend dbgs base)) t)
+                 (let ((nlbl (cat pfx (str nid))))
+                   (xa-be-a64-btail-rw (cdr xs) k pfx cnts (put lbls ky nlbl) (fx+ nid 1) nil
+                     (cons ins (xa-rev-prepend (car tk) (xa-cl2 'lbl nlbl (xa-rev-prepend dbgs base)))) t)))))))
+        ((xa-be-a64-btail-op-ok-p ins) (xa-be-a64-btail-rw (cdr xs) k pfx cnts lbls nid (cons ins buf) (cons ins acc) chg))
+        (t (xa-be-a64-btail-rw (cdr xs) k pfx cnts lbls nid nil (cons ins acc) chg))))))
+
+;; Deduplicate identical veneer-safe `k`-insn `(b tgt)` tails inside one function (zero-alloc when none exist).
+(def- xa-be-a64-dedup-b-tails-k (ir fn-lbl (k i64))
+  (let ((cnts (xa-be-a64-btail-cnt ir k nil (map))))
+    (if (fx= (map-len cnts) 0)
+      ir
+      (let ((r (xa-be-a64-btail-rw ir k (cat ".Lbt" (cat (str k) (cat "_" (cat fn-lbl "_")))) cnts (map) 0 nil nil nil)))
+        (if (null r) ir r)))))
+
+;; Multi-length identical-`b`-tail dedup (`k=5` then `k=3` at `-O2`, plus `k=2` at `-Os`).
+(def- xa-be-a64-dedup-b-tails (ir fn-lbl os-p)
+  (if (or (null fn-lbl) (xa-be-a64-has-ladr-p ir))
+    ir
+    (let* ((r5 (xa-be-a64-dedup-b-tails-k ir fn-lbl 5))
+           (r3 (xa-be-a64-dedup-b-tails-k r5 fn-lbl 3)))
+      (if os-p (xa-be-a64-dedup-b-tails-k r3 fn-lbl 2) r3))))
+
+;; Combined post-diet + unref-label strip + exact-ret-vmask NEON/FP opt + local spill promotion + reload forwarding + b-tail dedup.
 (def xa-be-a64-post-diet-ex (ir fn-lbl air-l-fn no-dt-p skip-fsrx-p (smin i64) call-use-m raw-mv-p counted-p (gc-floor i64))
-  (let* ((d0 (xa-be-a64-post-diet ir fn-lbl air-l-fn no-dt-p))
+  (let* ((d0a (xa-be-a64-post-diet ir fn-lbl air-l-fn no-dt-p))
+         (d0 (if (or skip-fsrx-p (xa-be-a64-has-ladr-p d0a))
+               d0a
+               (xa-be-a64-peep-strip-unref-lbls d0a (xa-be-a64-pd-ref-lbls d0a (map)))))
          (d1 (if (or skip-fsrx-p (null air-l-fn))
                d0
-               (xa-be-a64-neon-fp-opt-ex d0 (xa-be-a64-vopt-fn-vol-p air-l-fn) (xa-be-a64-fn-ret-vmask air-l-fn)))))
-    (if skip-fsrx-p
-      d1
-      (xa-be-a64-fwd-stack-reload-ex
-        (xa-be-a64-promote-local-spills d1 smin call-use-m raw-mv-p)
-        smin counted-p gc-floor))))
+               (xa-be-a64-neon-fp-opt-ex d0 (xa-be-a64-vopt-fn-vol-p air-l-fn) (xa-be-a64-fn-ret-vmask air-l-fn))))
+         (d2 (if skip-fsrx-p
+               d1
+               (xa-be-a64-fwd-stack-reload-ex
+                 (xa-be-a64-promote-local-spills d1 smin call-use-m raw-mv-p)
+                 smin counted-p gc-floor)))
+         (os-p (and (not (null air-l-fn)) (xa-air-v-has-attr-p (xa-air-fn-attrs air-l-fn) "opt-size"))))
+    (if (or skip-fsrx-p no-dt-p) d2 (xa-be-a64-dedup-b-tails d2 fn-lbl os-p))))
 
 ;; Public O(N) pass: promote repeated `(ldur-x 16 29 off)` reloads in call-free regions into dead scratch GPRs `x8,x10..x15`.
 (def xa-be-a64-promote-local-spills (ir (smin i64) call-use-m raw-mv-p)
@@ -1429,12 +1516,12 @@
          (cons (fxor d (fxor (xa-be-a64-vbit (nth 3 ins)) (xa-be-a64-vbit (nth 4 ins)))) d)))
       (else nil))))
 
-;; Zero-alloc gate: true iff `xs` has any NEON/FP optimization candidate (`dup`, `v-mov`, `fmov`, `v-dup-d`, `ldur-q`/`ldr-q`).
+;; Zero-alloc gate: true iff `xs` has any NEON/FP optimization candidate (`dup`, `v-mov`, `fmov`, `v-dup-d`, `ldur/ldr/stur/str-q`).
 (def- xa-be-a64-vopt-has-cand-p (xs) -> bool
   (cond
     ((null xs) nil)
     ((case (car (car xs))
-       ((v-dup-elt v-dup-d v-mov fmov-dd fmov-ss fmov-dx fmov-xd ldr-q ldur-q) t)
+       ((v-dup-elt v-dup-d v-mov fmov-dd fmov-ss fmov-dx fmov-xd ldr-q ldur-q str-q stur-q) t)
        (else nil))
      t)
     (t (xa-be-a64-vopt-has-cand-p (cdr xs)))))
@@ -1907,6 +1994,40 @@
                  ((and (eq op 'v-mov) (pairp r1) (eq (car (car r1)) 'v-mov)
                        (equal (nth 1 (car r1)) (nth 2 ins)) (equal (nth 2 (car r1)) (nth 1 ins)))
                   (xa-be-a64-vopt-local-blk (cdr r1) (cdr lr1) (xa-rev-prepend (reverse d1) (cons ins acc)) t))
+                 ;; (5b) RMW copy fold: `(v-mov vD vS); (v-fmla|v-fmls|v-mla|v-bsl arr vD vN vM); (v-mov vX vD)` when `vS`,`vD` dead
+                 ;; and neither source `vN` nor `vM` aliases `vD` or `vS`.
+                 ((and (eq op 'v-mov) (pairp r1)
+                       (case (car (car r1)) ((v-fmla v-fmls v-mla v-bsl) t) (else nil))
+                       (equal (nth 2 (car r1)) (nth 1 ins))
+                       (not (equal (nth 3 (car r1)) (nth 1 ins)))
+                       (not (equal (nth 4 (car r1)) (nth 1 ins)))
+                       (not (equal (nth 3 (car r1)) (nth 2 ins)))
+                       (not (equal (nth 4 (car r1)) (nth 2 ins))))
+                  (let* ((i1 (car r1)) (vD (nth 1 ins)) (vS (nth 2 ins))
+                         (sk2 (xa-be-a64-vopt-skip-xdbg (cdr r1) (cdr lr1) d1))
+                         (r2 (nth 0 sk2)) (lr2 (nth 1 sk2)) (d2 (nth 2 sk2))
+                         (i2 (if (pairp r2) (car r2) nil))
+                         (l2 (if (pairp lr2) (car lr2) 4294967295))
+                         (vS-dead1 (fx= (fxand (car lr1) (xa-be-a64-vbit vS)) 0))
+                         (vD-dead2 (fx= (fxand l2 (xa-be-a64-vbit vD)) 0))
+                         (nrmw (list (car i1) (nth 1 i1) vS (nth 3 i1) (nth 4 i1)))
+                         (a0 (xa-rev-prepend (reverse d2) acc)))
+                    (cond
+                      ((and (not (null i2)) (eq (car i2) 'v-mov) (equal (nth 2 i2) vD) vD-dead2
+                            (equal (nth 1 i2) vS))
+                       (xa-be-a64-vopt-local-blk (cdr r2) (cdr lr2) (cons nrmw a0) t))
+                      ((and (not (null i2)) (eq (car i2) 'v-mov) (equal (nth 2 i2) vD) vD-dead2 vS-dead1)
+                       (xa-be-a64-vopt-local-blk (cdr r2) (cdr lr2) (xa-cl3 'v-mov (nth 1 i2) vS (cons nrmw a0)) t))
+                      ((and (not (null i2)) (or (eq (car i2) 'str-q) (eq (car i2) 'stur-q))
+                            (equal (nth 1 i2) vD) vD-dead2 vS-dead1)
+                       (xa-be-a64-vopt-local-blk (cdr r2) (cdr lr2)
+                         (xa-cl4 (car i2) vS (nth 2 i2) (nth 3 i2) (cons nrmw a0)) t))
+                      ((and (not (null i2)) (eq (car i2) 'stp-q-off)
+                            (or (equal (nth 1 i2) vD) (equal (nth 2 i2) vD)) vD-dead2 vS-dead1)
+                       (xa-be-a64-vopt-local-blk (cdr r2) (cdr lr2)
+                         (xa-cl5 'stp-q-off (if (equal (nth 1 i2) vD) vS (nth 1 i2))
+                           (if (equal (nth 2 i2) vD) vS (nth 2 i2)) (nth 3 i2) (nth 4 i2) (cons nrmw a0)) t))
+                      (t (xa-be-a64-vopt-local-blk r0 lr0 (cons ins acc) chg)))))
                  ;; (6) Producer retargeting into `(v-mov dD vT)` / `(fmov-dd dD dT)` / `(fmov-ss sD sT)` when `vT` dead after.
                  ((and (pairp r1)
                        (let ((op1 (car (car r1)))) (or (eq op1 'v-mov) (eq op1 'fmov-dd) (eq op1 'fmov-ss))))
@@ -2059,20 +2180,65 @@
                (fxor mid-busy (fxor (car ud) (cdr ud))) (cons ins mid-rev)))))
         (t nil)))))
 
-;; Run non-adjacent & temp-renamed `ldp-q-off` pairing over one block (`<= budget` pairs).
+;; True when `ins` is a pure register-only NEON/FP op or `xdbg_*` label (zero memory/GPR writes; safe to sink `str-q` across).
+(def- xa-be-a64-qstpair-mid-ok-p (ins) -> bool
+  (or (xa-be-a64-xdbg-lbl-p ins)
+      (case (car ins)
+        ((v-add v-sub v-mul v-mla v-smin v-smax v-umin v-umax v-uqadd v-uqsub v-uabd v-cmeq v-cmgt
+          v-fadd v-fsub v-fmul v-fdiv v-fsqrt v-fmla v-fmls v-fcmeq v-fcmgt
+          v-fmul-d2e v-fmul-s4e v-fmul-s2e v-orr v-and v-eor v-bsl v-mov v-movi0
+          v-ushr v-sshr v-shl v-dup-elt v-fcvtl v-fcvtl2 v-sxtl v-zip1-d v-zip2-d
+          fadd-d fsub-d fmul-d fdiv-d fadd-s fsub-s fmul-s fdiv-s fmov-dd fmov-ss)
+         t)
+        (else nil))))
+
+;; Sink `(str-q|stur-q q0 base off0)` across `0..4` pure register-only NEON/FP ops not writing `q0` to pair into `stp-q-off`.
+(def- xa-be-a64-qstpair-find (xs (q0 i64) (base i64) (off0 i64) (rem i64) (mid-def i64) mid-rev)
+  (if (or (null xs) (fx<= rem 0))
+    nil
+    (let* ((ins (car xs)) (op (car ins)) (r1 (cdr xs)))
+      (cond
+        ((and (or (eq op 'str-q) (eq op 'stur-q)) (equal (nth 2 ins) base)
+              (numberp (nth 3 ins))
+              (or (fx= (nth 3 ins) (fx+ off0 16)) (fx= (nth 3 ins) (fx- off0 16))))
+         (let* ((q1 (nth 1 ins)) (off1 (nth 3 ins))
+                (fwd (fx= off1 (fx+ off0 16)))
+                (lo (if fwd off0 off1))
+                (qi (/ lo 16)))
+           (if (and (fx= (fxand lo 15) 0) (fx>= qi -64) (fx<= qi 63)
+                    (fx= (fxand mid-def (xa-be-a64-vbit q0)) 0))
+             (cons (reverse (cons (list 'stp-q-off (if fwd q0 q1) (if fwd q1 q0) base qi) mid-rev)) r1)
+             nil)))
+        ((xa-be-a64-qstpair-mid-ok-p ins)
+         (let ((ud (xa-be-a64-vreg-ud ins))
+               (rem1 (if (xa-be-a64-xdbg-lbl-p ins) rem (fx- rem 1))))
+           (if (or (eq ud 'call) (null ud)) nil
+             (xa-be-a64-qstpair-find r1 q0 base off0 rem1 (fxor mid-def (cdr ud)) (cons ins mid-rev)))))
+        (t nil)))))
+
+;; Run non-adjacent & temp-renamed `ldp-q-off` load pairing and non-adjacent `stp-q-off` store pairing over one block.
 (def- xa-be-a64-qpair-blk (xs lafts (blk-lout i64) (ret-vm i64) (budget i64) acc chg)
   (if (or (null xs) (fx<= budget 0))
     (cons chg (xa-rev-prepend acc xs))
     (let* ((ins (car xs)) (op (car ins)) (r1 (cdr xs)) (lr1 (cdr lafts)))
-      (if (and (or (eq op 'ldr-q) (eq op 'ldur-q)) (numberp (nth 2 ins)) (numberp (nth 3 ins))
-               (fx= (fxand (nth 3 ins) 15) 0))
-        (let ((hit (xa-be-a64-qpair-find r1 lr1 (nth 1 ins) (nth 2 ins) (nth 3 ins) blk-lout 5 0 nil)))
-          (if (not (null hit))
-            (let* ((rest-new (cdr hit))
-                   (lafts-new (xa-be-a64-vopt-build-laft (reverse rest-new) blk-lout ret-vm nil)))
-              (xa-be-a64-qpair-blk rest-new lafts-new blk-lout ret-vm (fx- budget 1) (cons (car hit) acc) t))
-            (xa-be-a64-qpair-blk r1 lr1 blk-lout ret-vm budget (cons ins acc) chg)))
-        (xa-be-a64-qpair-blk r1 lr1 blk-lout ret-vm budget (cons ins acc) chg)))))
+      (cond
+        ((and (or (eq op 'ldr-q) (eq op 'ldur-q)) (numberp (nth 2 ins)) (numberp (nth 3 ins))
+              (fx= (fxand (nth 3 ins) 15) 0))
+         (let ((hit (xa-be-a64-qpair-find r1 lr1 (nth 1 ins) (nth 2 ins) (nth 3 ins) blk-lout 5 0 nil)))
+           (if (not (null hit))
+             (let* ((rest-new (cdr hit))
+                    (lafts-new (xa-be-a64-vopt-build-laft (reverse rest-new) blk-lout ret-vm nil)))
+               (xa-be-a64-qpair-blk rest-new lafts-new blk-lout ret-vm (fx- budget 1) (cons (car hit) acc) t))
+             (xa-be-a64-qpair-blk r1 lr1 blk-lout ret-vm budget (cons ins acc) chg))))
+        ((and (or (eq op 'str-q) (eq op 'stur-q)) (numberp (nth 2 ins)) (numberp (nth 3 ins))
+              (fx= (fxand (nth 3 ins) 15) 0))
+         (let ((hit (xa-be-a64-qstpair-find r1 (nth 1 ins) (nth 2 ins) (nth 3 ins) 5 0 nil)))
+           (if (not (null hit))
+             (let* ((rest-new (cdr hit))
+                    (lafts-new (xa-be-a64-vopt-build-laft (reverse rest-new) blk-lout ret-vm nil)))
+               (xa-be-a64-qpair-blk rest-new lafts-new blk-lout ret-vm (fx- budget 1) (xa-rev-prepend (car hit) acc) t))
+             (xa-be-a64-qpair-blk r1 lr1 blk-lout ret-vm budget (cons ins acc) chg))))
+        (t (xa-be-a64-qpair-blk r1 lr1 blk-lout ret-vm budget (cons ins acc) chg))))))
 
 ;; Scan one call-free single-entry loop `[h..be]` for repeated loop-invariant `(v-dup-elt arr vd vn idx)` to hoist into a free V-reg.
 (def- xa-be-a64-vhoist-scan-blk (xs (use-m i64) (def-m i64) dups)
