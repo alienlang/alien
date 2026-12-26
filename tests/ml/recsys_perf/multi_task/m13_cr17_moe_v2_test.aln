@@ -55,9 +55,9 @@
 ;; Verifies all 3 MoE v2 modules compile under --caps none with 0 !dyn and 0 bra.uni.
 (def- gate1a-caps! () -> bool (!io !fs-ro !exec !try)
   (let ((alien (if (sh/exec-p "build/alien") "build/alien" "alien")))
-    (check-mod-pure! alien "lib/ml/cuda_moe_v2_tc.aln")
-    (check-mod-pure! alien "lib/ml/cuda_moe_v2_f32.aln")
-    (check-mod-pure! alien "lib/ml/cuda_moe_v2.aln")
+    (check-mod-pure! alien "lib/ml/cuda_ops_mods/cuda_moe_v2_tc.aln")
+    (check-mod-pure! alien "lib/ml/cuda_ops_mods/cuda_moe_v2_f32.aln")
+    (check-mod-pure! alien "lib/ml/cuda_ops_mods/cuda_moe_v2.aln")
     (print "[PASS] Gate 1a: ml.cuda_moe_v2{,_tc,_f32} --caps none, 0 !dyn, 0 bra.uni")
     t))
 

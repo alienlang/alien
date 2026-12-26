@@ -44,7 +44,7 @@
         (vec "lib/ml/gpu_verify_v2.aln"
              (list "ml.gpu_verify_v2/v2-check-stmts" "ml.gpu_verify_v2/v2-prescan-ext" "ml.gpu_verify_v2/v2-ptx-ident-go"
                    "ml.gpu_verify_v2/v2-static-smem-layout-go" "ml.gpu_verify_v2/vc-row-ok-p") 0)
-        (vec "lib/ml/cuda_flash_attn_plan.aln"
+        (vec "lib/ml/cuda_attn_mods/cuda_flash_attn_plan.aln"
              (list "ml.cuda_flash_attn_plan/for-acc" "ml.cuda_flash_attn_plan/inline-vec-body"
                    "ml.cuda_flash_attn_plan/scalar-body" "ml.cuda_flash_attn_plan/split-regs") 49)))
 

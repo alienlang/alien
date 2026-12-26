@@ -114,16 +114,16 @@
 
 ;; Verifies ml.cuda_wukong_fm_fused and ml.cuda_wukong_tc compile under --caps none with 0 !dyn and 0 bra.uni.
 (def- gate1a-caps! () -> bool (!io !fs-ro !exec !try)
-  (let* ((code (mh/strip-comments (s/split-lines (read-file "lib/ml/cuda_wukong_fm_fused.aln")) nil))
-         (code-tc (mh/strip-comments (s/split-lines (read-file "lib/ml/cuda_wukong_tc.aln")) nil))
+  (let* ((code (mh/strip-comments (s/split-lines (read-file "lib/ml/cuda_rank_mods/cuda_wukong_fm_fused.aln")) nil))
+         (code-tc (mh/strip-comments (s/split-lines (read-file "lib/ml/cuda_rank_mods/cuda_wukong_tc.aln")) nil))
          (_nd (check "zero !dyn in cuda_wukong_fm_fused.aln" (fx= 0 (mh/count-sub code "!dyn" 0 0))))
          (_nb (check "zero bra.uni in cuda_wukong_fm_fused.aln" (fx= 0 (mh/count-sub code "bra.uni" 0 0))))
          (_nd2 (check "zero !dyn in cuda_wukong_tc.aln" (fx= 0 (mh/count-sub code-tc "!dyn" 0 0))))
          (_nb2 (check "zero bra.uni in cuda_wukong_tc.aln" (fx= 0 (mh/count-sub code-tc "bra.uni" 0 0))))
          (alien (if (sh/exec-p "build/alien") "build/alien" "alien"))
-         (r (sh/exec-cmd (list alien "--file" "lib/ml/cuda_wukong_fm_fused.aln"
+         (r (sh/exec-cmd (list alien "--file" "lib/ml/cuda_rank_mods/cuda_wukong_fm_fused.aln"
                                "--lib-dir" "lib" "--caps" "none" "--check-only") ""))
-         (r2 (sh/exec-cmd (list alien "--file" "lib/ml/cuda_wukong_tc.aln"
+         (r2 (sh/exec-cmd (list alien "--file" "lib/ml/cuda_rank_mods/cuda_wukong_tc.aln"
                                 "--lib-dir" "lib" "--caps" "none" "--check-only") "")))
     (check (cat "--caps none check-only failed: " (at r 2)) (fx= (at r 0) 0))
     (check (cat "cuda_wukong_tc --caps none check-only failed: " (at r2 2)) (fx= (at r2 0) 0))

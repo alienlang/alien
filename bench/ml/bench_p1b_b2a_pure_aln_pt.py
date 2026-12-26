@@ -500,6 +500,15 @@ CANONICAL_CLOSURE_FILES = frozenset(CANONICAL_SOURCE_FILES | {
 })
 
 
+def _check_repo_path(repo_root: Path, rel: str) -> Path:
+    p = repo_root / rel
+    if p.is_file() or not rel.startswith("lib/"):
+        return p
+    parent, name = rel.rsplit("/", 1)
+    hits = sorted((repo_root / parent).glob(f"*_mods/{name}"))
+    return hits[0] if len(hits) == 1 else p
+
+
 CANONICAL_BINARY_FILES = frozenset({
     "alien-ml-rt",
     "bench_p1b_b2a_pure_aln",
@@ -575,14 +584,18 @@ def _verify_manifest(
 
     in_checkout = (
         repo_root is not None
-        and ((repo_root / ".git").exists() or any((repo_root / rel).exists() for rel in CANONICAL_CLOSURE_FILES))
+        and (
+            (repo_root / ".git").exists()
+            or ((repo_root / "lib").is_dir() and (repo_root / "bench").is_dir())
+            or any(_check_repo_path(repo_root, rel).is_file() for rel in CANONICAL_CLOSURE_FILES)
+        )
     )
     eff_mode = ("checkout" if in_checkout else "bundle") if mode == "auto" else mode
     if eff_mode == "checkout":
         if repo_root is None:
             raise RuntimeError("Checkout verification mode requires repo_root")
         for rel, exp in cfiles.items():
-            p = repo_root / rel
+            p = _check_repo_path(repo_root, rel)
             if not p.is_file():
                 raise RuntimeError(f"Manifest closure file missing on disk: {p}")
             got = hashlib.sha256(p.read_bytes()).hexdigest()

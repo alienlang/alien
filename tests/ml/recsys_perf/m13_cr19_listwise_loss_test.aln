@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; M13 CR19-W18: Pure-.aln Fused Listwise Softmax-CE (ListNet) & Pairwise LambdaRank
-;;; Forward + Backward Verification Suite (lib/ml/cuda_listwise_rank_loss.aln).
+;;; Forward + Backward Verification Suite (lib/ml/cuda_recsys_mods/cuda_listwise_rank_loss.aln).
 ;;;
 ;;; Run from the repo root:
 ;;;   ./build/alien-run --lib-dir lib tests/ml/recsys_perf/m13_cr19_listwise_loss_test.aln
@@ -36,9 +36,9 @@
 ;; Gate 1: Pure --caps none, 0 !dyn, 0 bra.uni, 24/24 ptxas -v & CPU FD Gradcheck
 ;; ---------------------------------------------------------------------------
 
-;; Verifies lib/ml/cuda_listwise_rank_loss.aln passes --caps none with 0 !dyn.
+;; Verifies lib/ml/cuda_recsys_mods/cuda_listwise_rank_loss.aln passes --caps none with 0 !dyn.
 (def- gate-caps! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
-  (let* ((src (read-file "lib/ml/cuda_listwise_rank_loss.aln"))
+  (let* ((src (read-file "lib/ml/cuda_recsys_mods/cuda_listwise_rank_loss.aln"))
          (_nd (check "0 !dyn in cuda_listwise_rank_loss.aln"
                      (fx= (count-code-lines (s/split-lines src) "!dyn" 0) 0)))
          (probe (cat dir "/caps_probe.aln"))

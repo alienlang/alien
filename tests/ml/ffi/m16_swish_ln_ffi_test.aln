@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tests/ml/ffi/m16_swish_ln_ffi_test.aln -- End-to-end C + Alien FFI tests for
-;;; ext/ml/rt_cuda_swish_ln.h, ext/ml/rt_ffi_swish_ln.h, and lib/ml/cuda_swish_ln.aln.
+;;; ext/ml/rt_cuda_swish_ln.h, ext/ml/rt_ffi_swish_ln.h, and lib/ml/cuda_recsys_mods/cuda_swish_ln.aln.
 ;;;
 ;;; Run from the repository root:
 ;;;   ALIEN_BIN=build/alien build/alien-run --lib-dir lib tests/ml/ffi/m16_swish_ln_ffi_test.aln

@@ -160,8 +160,8 @@
       (chk-ptx-list! arch (cdr ks)))))
 
 (def- run-gate-1a! () -> bool (!io !fs)
-  (let* ((src1 (read-file "lib/ml/cuda_fused_flash_decode.aln"))
-         (src2 (read-file "lib/ml/cuda_fused_flash_decode_tc.aln"))
+  (let* ((src1 (read-file "lib/ml/cuda_attn_mods/cuda_fused_flash_decode.aln"))
+         (src2 (read-file "lib/ml/cuda_attn_mods/cuda_fused_flash_decode_tc.aln"))
          (k80 (ffd/ffd-all-kernels-for "sm_80"))
          (k90 (ffd/ffd-all-kernels-for "sm_90")))
     (assert-true "0 !dyn in lib" (and (fx= (count-sub src1 "!dyn") 0) (fx= (count-sub src2 "!dyn") 0)))

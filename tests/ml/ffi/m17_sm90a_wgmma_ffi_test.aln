@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tests/ml/ffi/m17_sm90a_wgmma_ffi_test.aln -- End-to-end C + Alien FFI tests for
-;;; ext/ml/rt_cuda_sm90a_wgmma.h, ext/ml/rt_ffi_sm90a_wgmma.h, and lib/ml/cuda_sm90a_wgmma.aln.
+;;; ext/ml/rt_cuda_sm90a_wgmma.h, ext/ml/rt_ffi_sm90a_wgmma.h, and lib/ml/cuda_ops_mods/cuda_sm90a_wgmma.aln.
 ;;;
 ;;; Run from the repository root:
 ;;;   ALIEN_BIN=build/alien build/alien-run --lib-dir lib tests/ml/ffi/m17_sm90a_wgmma_ffi_test.aln

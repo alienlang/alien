@@ -66,7 +66,7 @@
 
 ;; --caps none build of both modules (and zero !dyn in their code).
 (def- caps-none! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
-  (check "0 !dyn in cuda_flash_attn_plan" (fx= 0 (mh/count-sub (code-of (read-file "lib/ml/cuda_flash_attn_plan.aln")) "!dyn" 0 0)))
+  (check "0 !dyn in cuda_flash_attn_plan" (fx= 0 (mh/count-sub (code-of (read-file "lib/ml/cuda_attn_mods/cuda_flash_attn_plan.aln")) "!dyn" 0 0)))
   (check "0 !dyn in plan_pattern_fuse" (fx= 0 (mh/count-sub (code-of (read-file "lib/ml/plan_pattern_fuse.aln")) "!dyn" 0 0)))
   (if (not (sh/exec-p "build/alien"))
     (progn (print "[SKIP] --caps none probe: build/alien not found") t)

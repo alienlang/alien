@@ -1,7 +1,7 @@
 ;;; ext/ml/hopper/emit_hopper_soc_ptx.aln -- Build-time & CLI driver for Pure-Alien Hopper sm_90a PTX.
 ;;;
 ;;; Generates Hopper sm_90a PTX (RMSNorm, Grouped GEMM BF16/FP8, FA3 BF16/FP8) directly from
-;;; Pure-Alien emitters in lib/ml/cuda_hopper_sm90a_isa.aln + ext/ml/hopper/hopper_*.aln with
+;;; Pure-Alien emitters in lib/ml/cuda_ops_mods/cuda_hopper_sm90a_isa.aln + ext/ml/hopper/hopper_*.aln with
 ;;; zero nvcc dependency and zero checked-in PTX dumps.
 ;;; Usage:
 ;;;   alien-run --lib-dir lib ext/ml/hopper/emit_hopper_soc_ptx.aln --emit-c OUT.c

@@ -1,6 +1,6 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/recsys_perf
 ;;; M13 CR19-W9: Pure-.aln Prefix-Cached Multi-Candidate Flash-HSTU Serving Engine
-;;; Verification Suite (lib/ml/cuda_hstu_prefix_cache.aln).
+;;; Verification Suite (lib/ml/cuda_recsys_mods/cuda_hstu_prefix_cache.aln).
 ;;;
 ;;; Run from the repo root:
 ;;;   ./build/alien-run --lib-dir lib --lib-dir tests/ml/recsys_perf tests/ml/recsys_perf/sequence/m13_cr19_hstu_prefix_test.aln
@@ -25,9 +25,9 @@
 ;; Gate 1: Pure --caps none, 0 !dyn, 0 bra.uni, Contracts & ptxas -v Matrix
 ;; ---------------------------------------------------------------------------
 
-;; Verifies lib/ml/cuda_hstu_prefix_cache.aln passes --caps none with 0 !dyn and 0 bra.uni.
+;; Verifies lib/ml/cuda_recsys_mods/cuda_hstu_prefix_cache.aln passes --caps none with 0 !dyn and 0 bra.uni.
 (def- gate-caps! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
-  (let* ((src (read-file "lib/ml/cuda_hstu_prefix_cache.aln"))
+  (let* ((src (read-file "lib/ml/cuda_recsys_mods/cuda_hstu_prefix_cache.aln"))
          (_nd (check "0 !dyn in cuda_hstu_prefix_cache.aln" (fx= (mh/count-code-lines (s/split-lines src) "!dyn" 0) 0)))
          (_nb (check "0 bra.uni in cuda_hstu_prefix_cache.aln" (fx= (mh/count-code-lines (s/split-lines src) "bra.uni" 0) 0)))
          (probe (cat dir "/caps_probe.aln"))

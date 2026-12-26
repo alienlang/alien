@@ -1,4 +1,4 @@
-;;; CR7-W1: CUDA forward + autograd backward pointwise fusion (lib/ml/cuda_fuse_bwd.aln).
+;;; CR7-W1: CUDA forward + autograd backward pointwise fusion (lib/ml/cuda_ops_mods/cuda_fuse_bwd.aln).
 ;;; From the repo root:
 ;;;   build/alien -O1 --lib-dir lib --file tests/ml/recsys_perf/m13_cr7_bwd_fusion_test.aln --bin /tmp/cr7-w1
 ;;;   /tmp/cr7-w1 --call main
