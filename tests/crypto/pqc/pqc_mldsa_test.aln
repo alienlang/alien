@@ -169,7 +169,7 @@
          (check-z-bound-at gamma1 beta count 256)
          (check-z-bound-at gamma1 beta count last))))
 
-;; Test the inclusive hint limit and the strict norm cutoffs (at both index 0 and omega) in the signing decision.
+;; Test the inclusive hint limit and the strict norm cutoffs (at both index 0 and omega) in the helper reject-mask predicate.
 (def- check-reject-mask ((g i64) (gamma1 i64) (beta i64) (omega i64)) -> bool
   (let* ((size (fx+ omega 1))
          (zeros (i64-vec-make size 0))
@@ -260,7 +260,7 @@
            (fx= recon r)
            range-ok))))
 
-;; Verify decompose-ct at every critical bucket boundary and wrap-around point for a FIPS 204 gamma2.
+;; Verify decompose-ct at representative bucket boundaries and wrap-around points for a FIPS 204 gamma2.
 (def- check-decompose-boundaries ((g i64)) -> bool
   (let ((q 8380417)
         (m (if (fx= g 95232) 44 16)))
@@ -320,6 +320,28 @@
          (vec-err-msg (n/hint-unpack "abc" 4 -1) "mldsa: invalid hint length")
          (vec-err-msg (n/hint-unpack (repeat-byte 257 0) 1 256) "mldsa: invalid hint length"))))
 
+;; Check one deterministic ML-DSA-44 signing vector against both signing entrypoints, its pinned SHA-256, and verify.
+(def- check-sign-vector ((xi str) (pk str) (sk m/SigningKey) (msg str) (want-sha256 str)) -> bool
+  (let ((s (sig (m/mldsa-sign-deterministic 44 xi msg "")))
+        (s-exp (sig (m/mldsa-sign-expanded-deterministic sk msg ""))))
+    (and (equal s s-exp)
+         (equal (c/hex-encode (c/sha256 s)) want-sha256)
+         (m/mldsa-verify 44 pk msg "" s))))
+
+;; Pin deterministic ML-DSA-44 signing vectors isolating coeff-0 rejection in combine-z (z[0]), hints (r0[0]),
+;; and hint-weight accumulation (h[0] = 1 with total weight 81 > omega).
+(def- check-sign-coeff0-vectors () -> bool
+  (let* ((xi (repeat-byte 32 44))
+         (kp (keys (m/mldsa-keygen 44 xi)))
+         (pk (m/keypair-pk kp))
+         (sk (match (m/mldsa-expand-sk 44 xi) ((res/Ok v) v) ((res/Err e) (error e)))))
+    (and (check-sign-vector xi pk sk "sign-c0-1395"
+                            "2c5aa06d8580c4c37f81eb02d009c4cc26230536b4d03a5f89363b28bb847619")
+         (check-sign-vector xi pk sk "sign-c0-236"
+                            "60d10764113f27e31ae726db446b8c8827f913d2df1c3358035eb8aef4410767")
+         (check-sign-vector xi pk sk "sign-wt0-1711"
+                            "4f8106c9ee84e8e660a2fdb14f3b08c2bebb59af73114db7fd45c0b1a90dcf00"))))
+
 ;; Run functional regressions at each optimization/target configuration without capabilities.
 (def main () -> str
   (cond
@@ -331,6 +353,7 @@
                (check-sig-norm-boundaries 65 1280 20 524288 196 48 "ctx65")
                (check-sig-norm-boundaries 87 1792 20 524288 120 64 "ctx87")))
      (error "ML-DSA signature coeff-0 norm rejection"))
+    ((not (check-sign-coeff0-vectors)) (error "ML-DSA signing coeff-0 norm rejection"))
     ((not (and (check-reject-mask 95232 131072 78 80)
                (check-reject-mask 261888 524288 196 55)
                (check-reject-mask 261888 524288 120 75))) (error "ML-DSA signing reject mask"))
