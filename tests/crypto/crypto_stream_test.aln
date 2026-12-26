@@ -76,6 +76,18 @@
 (def- rep-byte ((n i64) (b i64)) -> str
   (rep-l (strbuf-new n) 0 n b))
 
+;; Return true iff `Result` is `Err` with exact error message `want`.
+(def- err-str-eq ((r (res/Result str str)) (want str)) -> bool
+  (match r ((res/Ok _v) nil) ((res/Err e) (equal e want))))
+
+;; Return true iff streaming enc step `Result` is `Err` with exact error message `want`.
+(def- err-ces-eq ((r (res/Result (pair cs/Aes256CbcEncStream str) str)) (want str)) -> bool
+  (match r ((res/Ok _v) nil) ((res/Err e) (equal e want))))
+
+;; Return true iff streaming dec step `Result` is `Err` with exact error message `want`.
+(def- err-cds-eq ((r (res/Result (pair cs/Aes256CbcDecStream str) str)) (want str)) -> bool
+  (match r ((res/Ok _v) nil) ((res/Err e) (equal e want))))
+
 ;; Flip byte at index pos by XORing with mask.
 (def- flip ((s str) (pos i64) (mask i64)) -> str
   (cat (sub s 0 pos) (bytes-byte (fxxor (byte s pos) mask)) (sub s (fx+ pos 1) (len s))))
@@ -207,8 +219,22 @@
       (ckb "raw dec rejects 31 B key" (res/err-p (cs/aes256-cbc-decrypt-raw (pat-seq 31 1 1) iv exp-ct)))
       (ckb "raw dec rejects 15 B iv" (res/err-p (cs/aes256-cbc-decrypt-raw key (pat-seq 15 1 1) exp-ct)))
       (ckb "raw dec rejects 17 B data" (res/err-p (cs/aes256-cbc-decrypt-raw key iv (pat-seq 17 1 1))))
-      (ckb "pkcs7 dec rejects empty" (res/err-p (cs/aes256-cbc-decrypt-pkcs7 key iv "")))
-      (ckb "pkcs7 dec rejects 15 B" (res/err-p (cs/aes256-cbc-decrypt-pkcs7 key iv (pat-seq 15 1 1)))))))
+      (ckb "pkcs7 enc rejects empty key"
+           (err-str-eq (cs/aes256-cbc-encrypt-pkcs7 "" iv pt) "crypto_stream: AES-256 key must be 32 bytes"))
+      (ckb "pkcs7 enc rejects 33 B key"
+           (err-str-eq (cs/aes256-cbc-encrypt-pkcs7 (pat-seq 33 1 1) iv pt) "crypto_stream: AES-256 key must be 32 bytes"))
+      (ckb "pkcs7 enc rejects 17 B iv"
+           (err-str-eq (cs/aes256-cbc-encrypt-pkcs7 key (pat-seq 17 1 1) pt) "crypto_stream: AES-256-CBC IV must be 16 bytes"))
+      (ckb "pkcs7 dec validates bad key before empty ct"
+           (err-str-eq (cs/aes256-cbc-decrypt-pkcs7 "" iv "") "crypto_stream: AES-256 key must be 32 bytes"))
+      (ckb "pkcs7 dec validates bad iv before short ct"
+           (err-str-eq (cs/aes256-cbc-decrypt-pkcs7 key (pat-seq 12 1 1) (pat-seq 15 1 1))
+                       "crypto_stream: AES-256-CBC IV must be 16 bytes"))
+      (ckb "pkcs7 dec rejects empty"
+           (err-str-eq (cs/aes256-cbc-decrypt-pkcs7 key iv "") "crypto_stream: PKCS#7 CBC ciphertext must be at least 16 bytes"))
+      (ckb "pkcs7 dec rejects 15 B"
+           (err-str-eq (cs/aes256-cbc-decrypt-pkcs7 key iv (pat-seq 15 1 1))
+                       "crypto_stream: PKCS#7 CBC ciphertext must be at least 16 bytes")))))
 
 ;; ---------------------------------------------------------------------------
 ;; 3. Encrypt-then-MAC (AES-256-CBC + PKCS#7 + HMAC-SHA256)
@@ -259,6 +285,18 @@
       (ckb "etm wrong mac-key rejected" (res/err-p (cs/aes256-cbc-hmac-sha256-open ek (flip mk 0 1) iv ad sealed)))
       (ckb "etm truncated <48 B rejected" (res/err-p (cs/aes256-cbc-hmac-sha256-open ek mk iv ad (sub sealed 0 47))))
       (ckb "etm non-block-aligned rejected" (res/err-p (cs/aes256-cbc-hmac-sha256-open ek mk iv ad (cat sealed "x"))))
+      (ckb "etm open bad enc-key len exact err"
+           (err-str-eq (cs/aes256-cbc-hmac-sha256-open (pat-seq 31 1 1) mk iv ad sealed)
+                       "crypto_stream: AES-256 enc-key must be 32 bytes"))
+      (ckb "etm open bad mac-key len exact err"
+           (err-str-eq (cs/aes256-cbc-hmac-sha256-open ek (pat-seq 33 1 1) iv ad sealed)
+                       "crypto_stream: HMAC-SHA256 mac-key must be 32 bytes"))
+      (ckb "etm open bad iv len exact err"
+           (err-str-eq (cs/aes256-cbc-hmac-sha256-open ek mk "" ad sealed)
+                       "crypto_stream: AES-256-CBC IV must be 16 bytes"))
+      (ckb "etm open empty wire uniform auth err"
+           (err-str-eq (cs/aes256-cbc-hmac-sha256-open ek mk iv ad "")
+                       "crypto_stream: authentication failed"))
       (ckb "etm bad enc-key len rejected" (res/err-p (cs/aes256-cbc-hmac-sha256-seal (pat-seq 16 1 1) mk iv ad pt)))
       (ckb "etm bad mac-key len rejected" (res/err-p (cs/aes256-cbc-hmac-sha256-seal ek (pat-seq 16 1 1) iv ad pt)))
       (ckb "etm bad iv len rejected" (res/err-p (cs/aes256-cbc-hmac-sha256-seal ek mk (pat-seq 12 1 1) ad pt))))))
@@ -448,16 +486,27 @@
       (ckb "dec-init rejects bad key" (res/err-p (cs/aes256-cbc-dec-init (pat-seq 31 1 1) iv)))
       (ckb "dec-init rejects bad iv" (res/err-p (cs/aes256-cbc-dec-init k (pat-seq 15 1 1))))
       (ckb "enc done flag set" (cs/aes256cbcencstream-done (car fe0)))
-      (ckb "enc post-final update rejected" (res/err-p (cs/aes256-cbc-enc-update (car fe0) "a")))
-      (ckb "enc post-final final rejected" (res/err-p (cs/aes256-cbc-enc-final (car fe0))))
-      (ckb "dec empty final rejected" (res/err-p (cs/aes256-cbc-dec-final cd0)))
+      (ckb "enc post-final empty update rejected"
+           (err-ces-eq (cs/aes256-cbc-enc-update (car fe0) "") "crypto_stream: CBC encrypt stream already finalized"))
+      (ckb "enc post-final update rejected"
+           (err-ces-eq (cs/aes256-cbc-enc-update (car fe0) "a") "crypto_stream: CBC encrypt stream already finalized"))
+      (ckb "enc post-final final rejected"
+           (err-ces-eq (cs/aes256-cbc-enc-final (car fe0)) "crypto_stream: CBC encrypt stream already finalized"))
+      (ckb "dec empty final rejected"
+           (err-cds-eq (cs/aes256-cbc-dec-final cd0) "crypto_stream: truncated or non-block-aligned CBC stream"))
       (ckb "dec 15 B final rejected" (res/err-p (cs/aes256-cbc-dec-final cd-15)))
       (ckb "dec 17 B final rejected" (res/err-p (cs/aes256-cbc-dec-final cd-17)))
       (ckb "dec 31 B final rejected" (res/err-p (cs/aes256-cbc-dec-final cd-31)))
-      (ckb "dec bad PKCS#7 pad rejected" (res/err-p (cs/aes256-cbc-dec-final cd-bad)))
+      (ckb "dec bad PKCS#7 pad rejected"
+           (err-cds-eq (cs/aes256-cbc-dec-final cd-bad) "crypto_stream: invalid PKCS#7 padding"))
       (ckb "dec done flag set" (cs/aes256cbcdecstream-done (car fd-ok)))
-      (ckb "dec post-final update rejected" (res/err-p (cs/aes256-cbc-dec-update (car fd-ok) (pat-seq 16 1 1))))
-      (ckb "dec post-final final rejected" (res/err-p (cs/aes256-cbc-dec-final (car fd-ok))))
+      (ckb "dec post-final empty update rejected"
+           (err-cds-eq (cs/aes256-cbc-dec-update (car fd-ok) "") "crypto_stream: CBC decrypt stream already finalized"))
+      (ckb "dec post-final update rejected"
+           (err-cds-eq (cs/aes256-cbc-dec-update (car fd-ok) (pat-seq 16 1 1))
+                       "crypto_stream: CBC decrypt stream already finalized"))
+      (ckb "dec post-final final rejected"
+           (err-cds-eq (cs/aes256-cbc-dec-final (car fd-ok)) "crypto_stream: CBC decrypt stream already finalized"))
       (ckb "4 MiB O(1)-RAM stream sha256(in)==sha256(dec(enc(in)))"
            (and (equal (car (car o1)) (cdr (car o1))) (fx= (len (car (cdr o1))) 32))))))
 
