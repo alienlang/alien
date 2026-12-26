@@ -2,7 +2,7 @@
 
 Daily engineering summaries of `main` since Alien's initial public snapshot (`9e1daddf40`, `2026-12-02`, `America/Los_Angeles`). Each daily page (~1 page) covers important new features, performance wins, bug fixes and hardening, and formal verification and testing milestones. Every community GitHub PR and issue contributor is credited with their public `@handle` and clickable PR/issue link (with no cap on how many contributors are thanked; inline or cleanly grouped on high-volume days).
 
-**Coverage:** `2026-12-02` through `2026-12-24` (`23` complete days, `7,450` first-parent commits on `main`).
+**Coverage:** `2026-12-02` through `2026-12-25` (`24` complete days, `7,973` first-parent commits on `main`).
 
 ## Unreleased
 
@@ -469,6 +469,14 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   instead of quadratic: 4,096 distinct messages take 0.22 ms instead of 20.7 ms. Every build output is byte-identical.
 
 ## Daily Entries (Newest First)
+
+- **[2026-12-25](changelog/2026-12-25.md)** (523 commits):
+  - [Alien-H](language-guide.md) now uses `::` module paths, `snake_case` names, and fewer backticks. The CLI gained JSON diagnostics, and the new [repository template](../tools/repo-template/README.md) provides trusted Git hooks and a pinned toolchain.
+  - [Core library](changelog/2026-12-25.md#measured-performance): **2.144x** geomean against the fastest eligible native rivals, with 159 of 161 workload medians ahead.
+  - [AlienBrowser](browser.md): **14.3% smaller** gzipped binary AML and **1.12x faster** first visible frame than HTML on the same repeated-card page.
+  - H100: **29 wins, 10 ties and six losses** against the strongest tested PyTorch CUDA Graph baseline in the synthetic fixed-KV suite. The [AlienDW GPU captures](changelog/2026-12-25.md#measured-performance) remain provisional.
+  - Thanks to [@tuannx](https://github.com/tuannx) for [#22](https://github.com/alienlang/alien/issues/22) and the contributions in [#33](https://github.com/alienlang/alien/pull/33), [#34](https://github.com/alienlang/alien/pull/34), [#35](https://github.com/alienlang/alien/pull/35), [#36](https://github.com/alienlang/alien/pull/36), [#37](https://github.com/alienlang/alien/pull/37), [#38](https://github.com/alienlang/alien/pull/38), [#39](https://github.com/alienlang/alien/pull/39), and [#44](https://github.com/alienlang/alien/pull/44).
+  - Thanks also to [@tuannx](https://github.com/tuannx) for the report and proposals [#40](https://github.com/alienlang/alien/issues/40), [#41](https://github.com/alienlang/alien/issues/41), [#42](https://github.com/alienlang/alien/issues/42), and [#43](https://github.com/alienlang/alien/issues/43); to [@yariv](https://github.com/yariv) for [#45](https://github.com/alienlang/alien/pull/45); and to [anthropics/rattle](https://github.com/anthropics/rattle) for inspiration. [Full credits](changelog/2026-12-25.md#community-and-project-credits).
 
 - **[2026-12-24](changelog/2026-12-24.md)** (460 commits):
   - Rename [Alien-H](language-guide.md) files from `.al` to `.alh`. Canonical `.aln` files are unchanged.
