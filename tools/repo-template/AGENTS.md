@@ -40,7 +40,9 @@ before making changes:
   and zero Markdown or HTML tables.
 - Keep every source file at or below 3,000 physical lines, every function at
   or below 150 lines (target 80-100) with a 1-2 line `;;` docblock directly
-  above it, and every directory at or below 50 direct tracked files.
+  above it, and every directory at or below 50 direct tracked files (with a
+  no-growth ratchet for pre-existing legacy directories and strict `<= 50` on
+  `--bootstrap`).
 - Format all `.aln` and `.als` files with `alien-fmt --check`.
 
 ## Canonical Commit Identity and Review Trailers

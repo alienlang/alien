@@ -901,29 +901,38 @@
   (def- dir-of-loop ((p str) (i i64)) -> str
     (cond ((fx< i 0) ".") ((fx= (at p i) 47) (sub p 0 i)) (t (dir-of-loop p (fx- i 1)))))
 
-  ;; Counts direct tracked files per directory across paths.
-  (def- count-dirs-loop ((paths (list str)) (m (map str i64))) -> (map str i64)
+  ;; Counts direct tracked files per directory across paths (deduplicating adjacent identical paths).
+  (def- count-dirs-loop ((paths (list str)) (prev str) (m (map str i64))) -> (map str i64)
     (if (null paths) m
       (let ((p (car paths)))
-        (if (fx= (len p) 0) (count-dirs-loop (cdr paths) m)
+        (if (or (fx= (len p) 0) (equal p prev)) (count-dirs-loop (cdr paths) prev m)
           (let ((d (dir-of-loop p (fx- (len p) 1))))
-            (count-dirs-loop (cdr paths) (put m d (fx+ 1 (if (has m d) (get m d) 0)))))))))
+            (count-dirs-loop (cdr paths) p (put m d (fx+ 1 (if (has m d) (get m d) 0)))))))))
 
-  ;; Collects violation messages for every directory exceeding 50 direct tracked files (redacting sensitive dir names).
-  (def- fanout-errs-loop ((dirs (list str)) (counts (map str i64)) (pats (list str)) (fshas (list str))
-                          (errs (list str))) -> (list str)
+  ;; Collects violation messages for every directory exceeding max(50, base-count) direct files (redacting sensitive dir names).
+  (def- fanout-errs-loop ((dirs (list str)) (base-counts (map str i64)) (head-counts (map str i64))
+                          (pats (list str)) (fshas (list str)) (errs (list str))) -> (list str)
     (if (null dirs) errs
-      (let* ((d (car dirs)) (c (get counts d)))
-        (fanout-errs-loop (cdr dirs) counts pats fshas
-          (if (fx> c 50)
-            (cons (cat "directory fan-out cap exceeded (> 50 direct files): " (safe-diag-path d pats fshas) " has " (str c) " files") errs)
+      (let* ((d (car dirs)) (c (get head-counts d))
+             (b (if (has base-counts d) (get base-counts d) 0))
+             (lim (if (fx> b 50) b 50)))
+        (fanout-errs-loop (cdr dirs) base-counts head-counts pats fshas
+          (if (fx> c lim)
+            (let ((sd (safe-diag-path d pats fshas)))
+              (cons (if (fx> b 50)
+                      (cat "directory fan-out cap exceeded (no growth above legacy base " (str b) " direct files): "
+                           sd " has " (str c) " files")
+                      (cat "directory fan-out cap exceeded (> 50 direct files): " sd " has " (str c) " files"))
+                errs))
             errs)))))
 
-  ;; Enforces <= 50 direct files per directory across all tracked/staged paths.
-  (def check-dir-fanout ((paths (list str)) (pats (list str)) (fshas (list str)) (errs (list str))) -> (list str)
-    (let* ((counts (count-dirs-loop paths (make-map)))
-           (dirs (s/sort-strings (map-keys counts))))
-      (fanout-errs-loop dirs counts pats fshas errs)))
+  ;; Enforces base-vs-head no-growth directory fan-out ratchet (<= max(50, base-count); empty base-paths enforces strict <= 50).
+  (def check-dir-fanout ((base-paths (list str)) (head-paths (list str)) (pats (list str)) (fshas (list str))
+                         (errs (list str))) -> (list str)
+    (let* ((base-counts (count-dirs-loop base-paths "" (make-map)))
+           (head-counts (count-dirs-loop head-paths "" (make-map)))
+           (dirs (s/sort-strings (map-keys head-counts))))
+      (fanout-errs-loop dirs base-counts head-counts pats fshas errs)))
 
   ;; Parses NUL-delimited `git diff --no-renames -z --name-status` into #(live added deleted all).
   (def parse-name-status-z ((recs (list str)) (live (list str)) (added (list str))
@@ -1056,12 +1065,19 @@
                                (not (non-aln-violation-p "Formula/alien.rb" "" (at cfg-ok 1)))
                                (non-aln-violation-p "Formula/sub/alien.rb" "" (at cfg-ok 1)))
                  "segment DP glob, broad-wildcard rejection, shebang-first guard, and extended drift" f3))
-           (f5 (st-assert (and (null (check-dir-fanout (make-n-paths "src" 50 nil) pats nil nil))
-                               (pairp (check-dir-fanout (make-n-paths "src" 51 nil) pats nil nil))
-                               (not (s/contains (car (check-dir-fanout (make-n-paths uuid 51 nil) pats nil nil)) uuid))
+           (f5 (st-assert (and (null (check-dir-fanout nil (make-n-paths "src" 50 nil) pats nil nil))
+                               (pairp (check-dir-fanout nil (make-n-paths "src" 51 nil) pats nil nil))
+                               (not (s/contains (car (check-dir-fanout nil (make-n-paths uuid 51 nil) pats nil nil)) uuid))
+                               (null (check-dir-fanout (make-n-paths "legacy" 52 nil) (make-n-paths "legacy" 52 nil) pats nil nil))
+                               (null (check-dir-fanout (make-n-paths "legacy" 52 nil) (make-n-paths "legacy" 51 nil) pats nil nil))
+                               (pairp (check-dir-fanout (make-n-paths "legacy" 52 nil) (make-n-paths "legacy" 53 nil) pats nil nil))
+                               (not (s/contains (car (check-dir-fanout (make-n-paths uuid 52 nil) (make-n-paths uuid 53 nil) pats nil nil)) uuid))
+                               (pairp (check-dir-fanout (make-n-paths "src" 50 nil) (make-n-paths "src" 51 nil) pats nil nil))
+                               (pairp (check-dir-fanout (make-n-paths "legacy" 52 nil)
+                                        (append (make-n-paths "legacy" 52 nil) (make-n-paths "newdir" 51 nil)) pats nil nil))
                                (equal (safe-diag-path (cat "src/" uuid ".py") pats nil) "<redacted-path>")
                                (equal (parse-numstat-z (list "-\t-\tsrc/x.aln" "1\t0\ta.aln") nil) (list "src/x.aln"))
                                (symlink-forbidden-p "any/link")
                                (binary-blob-p "app.wasm") (binary-blob-p "out.jar") (binary-blob-p "x.pyc"))
-                 "directory fan-out redaction, numstat binary detection, symlink, and binary blob guards" f4)))
+                 "directory fan-out ratchet, redaction, numstat binary detection, symlink, and binary blob guards" f4)))
       f5)))
