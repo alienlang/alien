@@ -3270,6 +3270,26 @@
        (print (cat "[FAIL] vision_oracle live NumPy/SciPy differential -O2: " out))
        (cons (car tally) (fx+ (cdr tally) 1))))))
 
+;; Runs check-par-digest under ALIEN_POOL_MAX_WORKERS=1,4,8,16 and requires exact bit-identical SHA-256 across all 4 pools.
+(def- vision-par-workers-parity ((repo-dir str) (bin str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
+  (let* ((want "PAR_DIGEST=a599b5a284dafd69a42c0d05574ec69bf4aabedd5dca04b2d9be7be69e4782a5")
+         (r1 (sh/exec-in-dir repo-dir (list (cons "ALIEN_POOL_MAX_WORKERS" "1")) (list bin "--call" "check-par-digest") ""))
+         (r4 (sh/exec-in-dir repo-dir (list (cons "ALIEN_POOL_MAX_WORKERS" "4")) (list bin "--call" "check-par-digest") ""))
+         (r8 (sh/exec-in-dir repo-dir (list (cons "ALIEN_POOL_MAX_WORKERS" "8")) (list bin "--call" "check-par-digest") ""))
+         (r16 (sh/exec-in-dir repo-dir (list (cons "ALIEN_POOL_MAX_WORKERS" "16")) (list bin "--call" "check-par-digest") ""))
+         (ok (and (fx= (at r1 0) 0) (s/contains (at r1 1) want)
+                  (fx= (at r4 0) 0) (s/contains (at r4 1) want)
+                  (fx= (at r8 0) 0) (s/contains (at r8 1) want)
+                  (fx= (at r16 0) 0) (s/contains (at r16 1) want))))
+    (if ok
+      (progn
+        (print "[PASS] vision_regress T1==T4==T8==T16 bit-exact SHA-256 parity -O2")
+        (cons (fx+ (car tally) 1) (cdr tally)))
+      (progn
+        (print (cat "[FAIL] vision_regress T1==T4==T8==T16 parity: T1="
+                    (cat (at r1 1) (cat " T4=" (cat (at r4 1) (cat " T8=" (cat (at r8 1) (cat " T16=" (at r16 1)))))))))
+        (cons (car tally) (fx+ (cdr tally) 1))))))
+
 ;; Builds tests/stdlib/media/vision_regress_test.aln at -O2 and bounds crash + peak RSS on large column-tiled Harris workloads.
 (def- vision-harris-mem ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
   (let* ((b (sh/path-join tmp-dir "vision_harris_mem")) (tm (sh/find-gnu-time))
@@ -3283,6 +3303,7 @@
     (if tm nil (print "[SKIP] vision Harris tiling RSS: GNU time not found"))
     (if (sh/file-p b)
       (->> built
+        (vision-par-workers-parity repo-dir b)
         (run-peak-live-case cmd "vision_regress Harris 2M threshold tiling RSS -O2" "check-harris-2m-mem" "HARRIS_2M_MEM_OK" b2m)
         (run-peak-live-case cmd "vision_regress Harris 8.37M response tiling RSS -O2" "check-harris-resp-mem" "HARRIS_RESP_MEM_OK" bresp)
         (run-peak-live-case cmd "vision_regress Harris 33.59M ring crash+RSS -O2" "check-harris-33m" "HARRIS_33M_OK" b33m))

@@ -17,6 +17,7 @@
 ;;;       plus x64 runner memory/crash checks (check-harris-33m, check-harris-resp-mem, check-harris-2m-mem).
 
 (import result :as res)
+(import crypto :as cr)
 (import image :as img)
 (import vision.vision :as vis)
 (import vision.vision_core :as vc0)
@@ -724,6 +725,395 @@
     (assert! (fx= (f64-vec-len r) (fx* 16384 132)) "16384x132 response length")
     "HARRIS_2M_MEM_OK"))
 
+;; Unwraps Ok RgbaImg or raises.
+(def- ok-rg ((r (res/Result vis/RgbaImg str)) (msg str)) -> vis/RgbaImg
+  (match r ((res/Ok v) v) ((res/Err e) (error (cat "REGRESS FAIL (" msg "): " e)))))
+
+;; Unwraps Ok SobelResult or raises.
+(def- ok-sb ((r (res/Result vis/SobelResult str)) (msg str)) -> vis/SobelResult
+  (match r ((res/Ok v) v) ((res/Err e) (error (cat "REGRESS FAIL (" msg "): " e)))))
+
+;; Pushes all bytes of u8-vec v into affine !strbuf for deterministic SHA-256 hashing.
+(def- push-u8-sb ((sb !strbuf) (v u8-vec) (i i64) (n i64)) -> !strbuf
+  (if (fx>= i n) sb (push-u8-sb (strbuf-push-byte! sb (u8-vec-ref v i)) v (fx+ i 1) n)))
+
+;; Pushes raw IEEE-754 bits of f64-vec v into affine !strbuf for bit-exact SHA-256 hashing.
+(def- push-f64-bits-sb ((sb !strbuf) (v f64-vec) (i i64) (n i64)) -> !strbuf
+  (if (fx>= i n) sb
+    (let* ((b (f64->bits (f64-vec-ref v i)))
+           ((s1 !strbuf) (strbuf-push-u32! sb (u64->i64 (u64-and b 4294967295)))))
+      (push-f64-bits-sb (strbuf-push-u32! s1 (u64->i64 (u64-and (u64-shr b 32) 4294967295))) v (fx+ i 1) n))))
+
+;; Verifies shifted border-idx identity over all y in [y0-r, y1-1+r] for strip-halo-rows.
+(def- check-halo-y ((y i64) (yend i64) (h i64) (sy0 i64) (sh i64) (border vis/BorderMode)) -> bool
+  (if (fx>= y yend) t
+    (let ((b0 (vc0/border-idx y h border))
+          (b1 (vc0/border-idx (fx- y sy0) sh border)))
+      (assert! (if (fx< b0 0) (fx< b1 0) (and (fx>= b1 0) (fx< b1 sh) (fx= (fx+ b1 sy0) b0)))
+               "strip-halo-rows shifted border-idx bit-exact")
+      (check-halo-y (fx+ y 1) yend h sy0 sh border))))
+
+;; Tests strip-halo-rows across all strips of height h and radius r for one border mode.
+(def- check-halo-strips ((ranges (vec (pair i64 i64))) (i i64) (n i64) (h i64) (r i64)
+                         (border vis/BorderMode)) -> bool
+  (if (fx>= i n) t
+    (let* ((rg (vec-ref ranges i)) (y0 (car rg)) (y1 (cdr rg))
+           (hr (vc0/strip-halo-rows y0 y1 h r border))
+           (sy0 (car hr)) (sy1 (cdr hr)) (sh (fx- sy1 sy0)))
+      (assert! (and (fx>= sy0 0) (fx< sy0 sy1) (fx<= sy1 h)) "strip-halo-rows valid bounds")
+      (check-halo-y (fx- y0 r) (fx+ y1 r) h sy0 sh border)
+      (check-halo-strips ranges (fx+ i 1) n h r border))))
+
+;; Unit tests for choose-par-strips (8 vs 16) and strip-halo-rows exactness across all 3 border modes and radii.
+(def- test-strip-halo-and-choice () -> bool
+  (assert! (fx= (vc0/choose-par-strips 2048 4194304 16 524288) 16) "2048x2048 -> 16 strips")
+  (assert! (fx= (vc0/choose-par-strips 1080 2073600 16 524288) 16) "1920x1080 -> 16 strips")
+  (assert! (fx= (vc0/choose-par-strips 1024 1048576 16 524288) 16) "1024x1024 -> 16 strips")
+  (assert! (fx= (vc0/choose-par-strips 512 524288 16 524288) 16) "1024x512 -> 16 strips")
+  (assert! (fx= (vc0/choose-par-strips 480 307200 16 524288) 8) "640x480 -> 8 strips")
+  (assert! (fx= (vc0/choose-par-strips 515 264195 16 524288) 8) "513x515 -> 8 strips")
+  (assert! (fx= (vc0/choose-par-strips 512 262144 16 524288) 8) "512x512 -> 8 strips")
+  (assert! (fx= (vc0/choose-par-strips 224 50176 16 524288) 8) "224x224 -> 8 strips")
+  (assert! (fx= (vc0/choose-par-strips 45 184365 16 524288) 8) "4097x45 -> 8 strips")
+  (let ((r10 (vc0/make-strip-ranges 10 4))
+        (r64 (vc0/make-strip-ranges 64 16))
+        (r1 (vc0/make-strip-ranges 1 8)))
+    (check-halo-strips r1 0 (vec-len r1) 1 5 'clamp)
+    (check-halo-strips r1 0 (vec-len r1) 1 5 'reflect)
+    (check-halo-strips r1 0 (vec-len r1) 1 5 'zero)
+    (check-halo-strips r10 0 (vec-len r10) 10 0 'reflect)
+    (check-halo-strips r10 0 (vec-len r10) 10 3 'reflect)
+    (check-halo-strips r10 0 (vec-len r10) 10 8 'reflect)
+    (check-halo-strips r10 0 (vec-len r10) 10 9 'reflect)
+    (check-halo-strips r10 0 (vec-len r10) 10 15 'reflect)
+    (check-halo-strips r64 0 (vec-len r64) 64 5 'clamp)
+    (check-halo-strips r64 0 (vec-len r64) 64 5 'reflect)
+    (check-halo-strips r64 0 (vec-len r64) 64 5 'zero)
+    (check-halo-strips r64 0 (vec-len r64) 64 35 'reflect)
+    (check-halo-strips r64 0 (vec-len r64) 64 70 'reflect))
+  t)
+
+;; Verifies seq == par bit-exactness on edge dimension (w x h) across all parallel vision kernels.
+(def- check-edge-dim ((w i64) (h i64) (seed i64)) -> bool
+  (let* ((px (fx* w h))
+         (g (vis/make-grayimg w h (fill-lcg (u8-vec-make px 0) 0 px seed)))
+         (rg (vis/make-rgbaimg w h (fill-lcg (u8-vec-make (fxshl px 2) 0) 0 (fxshl px 2) (fx+ seed 17))))
+         (aff (f64-vec-from-list (list 1.0 0.0 1.5 0.0 1.0 -0.5)))
+         (hom (f64-vec-from-list (list 1.02 0.01 1.0 -0.01 0.99 0.5 0.0001 0.0001 1.0)))
+         (dw (if (fx> w 1) (fx+ (fxshr w 1) 1) 1))
+         (dh (if (fx> h 1) (fx+ (fxshr h 1) 1) 1)))
+    (assert! (vis/vision-gray-equal? (ok-g (vis/vision-gaussian-blur g 2.0 'reflect) "e-g-s")
+                                     (ok-g (vis/vision-gaussian-blur-par g 2.0 'reflect) "e-g-p")) "edge gauss")
+    (assert! (vis/vision-rgba-equal? (ok-rg (vis/vision-gaussian-blur-rgba rg 2.0 'reflect) "e-rg-s")
+                                     (ok-rg (vis/vision-gaussian-blur-rgba-par rg 2.0 'reflect) "e-rg-p")) "edge gauss rgba")
+    (assert! (vis/vision-gray-equal? (ok-g (vis/vision-box-blur g 4 'reflect) "e-b-s")
+                                     (ok-g (vis/vision-box-blur-par g 4 'reflect) "e-b-p")) "edge box reflect")
+    (assert! (vis/vision-gray-equal? (ok-g (vis/vision-box-blur g 4 'zero) "e-bz-s")
+                                     (ok-g (vis/vision-box-blur-par g 4 'zero) "e-bz-p")) "edge box zero")
+    (assert! (vis/vision-gray-equal? (ok-g (vis/vision-canny g 1.2 20.0 60.0) "e-cn-s")
+                                     (ok-g (vis/vision-canny-par g 1.2 20.0 60.0) "e-cn-p")) "edge canny")
+    (assert! (vis/vision-gray-equal? (ok-g (vis/vision-resize g dw dh 'lanczos3) "e-rz-s")
+                                     (ok-g (vis/vision-resize-par g dw dh 'lanczos3) "e-rz-p")) "edge resize")
+    (assert! (vis/vision-rgba-equal? (ok-rg (vis/vision-resize-rgba rg dw dh 'bicubic) "e-rr-s")
+                                     (ok-rg (vis/vision-resize-rgba-par rg dw dh 'bicubic) "e-rr-p")) "edge resize rgba")
+    (assert! (vis/vision-rgba-equal? (ok-rg (vis/vision-resize-rgba rg dw dh 'nearest) "e-rn-s")
+                                     (ok-rg (vis/vision-resize-rgba-par rg dw dh 'nearest) "e-rn-p")) "edge resize rgba nn")
+    (assert! (vis/vision-gray-equal? (ok-g (vis/vision-warp-affine g aff w h 'clamp) "e-wa-s")
+                                     (ok-g (vis/vision-warp-affine-par g aff w h 'clamp) "e-wa-p")) "edge warp affine")
+    (assert! (vis/vision-gray-equal? (ok-g (vis/vision-warp-perspective g hom w h 'zero) "e-wp-s")
+                                     (ok-g (vis/vision-warp-perspective-par g hom w h 'zero) "e-wp-p")) "edge warp persp")
+    (assert! (vis/vision-gray-equal? (ok-g (vis/vision-erode g 1) "e-e1-s")
+                                     (ok-g (vis/vision-erode-par g 1) "e-e1-p")) "edge erode r=1")
+    (assert! (vis/vision-gray-equal? (ok-g (vis/vision-dilate g 3) "e-d3-s")
+                                     (ok-g (vis/vision-dilate-par g 3) "e-d3-p")) "edge dilate r=3")
+    (assert! (cs-eq? (ok-cs (vis/vision-harris-corners g 1.2 0.04 1.0e-5) "e-h-s")
+                     (ok-cs (vis/vision-harris-corners-par g 1.2 0.04 1.0e-5) "e-h-p")) "edge harris")
+    t))
+
+;; Independent naive RGBA nearest-neighbor oracle checking all 4 channels at every output (x, y).
+(def- check-naive-nearest-rgba ((src u8-vec) (sw i64) (sh i64) (out u8-vec) (dw i64) (dh i64)
+                                (y i64) (x i64) (tag str)) -> bool
+  (cond
+    ((fx>= y dh) t)
+    ((fx>= x dw) (check-naive-nearest-rgba src sw sh out dw dh (fx+ y 1) 0 tag))
+    (t (let* ((sy (vc0/safe-floor-i64 (f64/ (f64* (f64+ (f64 y) 0.5) (f64 sh)) (f64 dh)) 0 (fx- sh 1)))
+              (sx (vc0/safe-floor-i64 (f64/ (f64* (f64+ (f64 x) 0.5) (f64 sw)) (f64 dw)) 0 (fx- sw 1)))
+              (so (fxshl (fx+ (fx* sy sw) sx) 2))
+              (do (fxshl (fx+ (fx* y dw) x) 2)))
+         (assert! (and (fx= (u8-vec-ref out do) (u8-vec-ref src so))
+                       (fx= (u8-vec-ref out (fx+ do 1)) (u8-vec-ref src (fx+ so 1)))
+                       (fx= (u8-vec-ref out (fx+ do 2)) (u8-vec-ref src (fx+ so 2)))
+                       (fx= (u8-vec-ref out (fx+ do 3)) (u8-vec-ref src (fx+ so 3))))
+                  (cat tag " naive RGBA nearest exact"))
+         (check-naive-nearest-rgba src sw sh out dw dh y (fx+ x 1) tag)))))
+
+;; Independent naive 3x3 clamped min/max oracle for r=1 morphology at (x, y).
+(def- naive-morph1-px ((src u8-vec) (w i64) (h i64) (x i64) (y i64) (dilate-p bool)
+                       (dy i64) (dx i64) (acc i64)) -> i64
+  (cond
+    ((fx> dy 1) acc)
+    ((fx> dx 1) (naive-morph1-px src w h x y dilate-p (fx+ dy 1) -1 acc))
+    (t (let* ((sy (vc0/clamp-i64 (fx+ y dy) 0 (fx- h 1)))
+              (sx (vc0/clamp-i64 (fx+ x dx) 0 (fx- w 1)))
+              (v (u8-vec-ref src (fx+ (fx* sy w) sx)))
+              (nacc (if dilate-p (vc0/max-i64 acc v) (vc0/min-i64 acc v))))
+         (naive-morph1-px src w h x y dilate-p dy (fx+ dx 1) nacc)))))
+
+;; Verifies r=1 erode/dilate output matches naive 3x3 oracle at every pixel.
+(def- check-naive-morph1 ((src u8-vec) (out u8-vec) (w i64) (h i64) (dilate-p bool)
+                          (y i64) (x i64) (tag str)) -> bool
+  (cond
+    ((fx>= y h) t)
+    ((fx>= x w) (check-naive-morph1 src out w h dilate-p (fx+ y 1) 0 tag))
+    (t (let ((want (naive-morph1-px src w h x y dilate-p -1 -1 (if dilate-p 0 255)))
+             (got (u8-vec-ref out (fx+ (fx* y w) x))))
+         (assert! (fx= got want) (cat tag " naive 3x3 morph1 exact"))
+         (check-naive-morph1 src out w h dilate-p y (fx+ x 1) tag)))))
+
+;; Independent naive 1D clamped box sum along row y around x for radius r.
+(def- naive-box-hsum ((src u8-vec) (w i64) (y i64) (x i64) (dx i64) (r i64) (acc i64)) -> i64
+  (if (fx> dx r) acc
+    (let ((sx (vc0/clamp-i64 (fx+ x dx) 0 (fx- w 1))))
+      (naive-box-hsum src w y x (fx+ dx 1) r (fx+ acc (u8-vec-ref src (fx+ (fx* y w) sx)))))))
+
+;; Independent naive vertical sum of clamped 1D row sums for radius r (exact O(k) oracle for r > 128).
+(def- naive-box-clamp-px ((hsum i64-vec) (w i64) (h i64) (x i64) (y i64) (dy i64) (r i64) (acc i64)) -> i64
+  (if (fx> dy r)
+    (let* ((k (fx+ (fxshl r 1) 1)) (area (fx* k k)))
+      (fx/ (fx+ acc (fxshr area 1)) area))
+    (let ((sy (vc0/clamp-i64 (fx+ y dy) 0 (fx- h 1))))
+      (naive-box-clamp-px hsum w h x y (fx+ dy 1) r (fx+ acc (i64-vec-ref hsum (fx+ (fx* sy w) x)))))))
+
+;; Builds independent naive 1D clamped horizontal sums for box oracle.
+(def- build-naive-hsums ((src u8-vec) (w i64) (h i64) (r i64) (y i64) (x i64) (dst !i64-vec)) -> i64-vec
+  (cond
+    ((fx>= y h) dst)
+    ((fx>= x w) (build-naive-hsums src w h r (fx+ y 1) 0 dst))
+    (t (build-naive-hsums src w h r y (fx+ x 1)
+         (i64-vec-set dst (fx+ (fx* y w) x) (naive-box-hsum src w y x (fx- 0 r) r 0))))))
+
+;; Verifies clamped box blur output matches independent exact-rounding oracle at every pixel.
+(def- check-naive-box-clamp ((hsum i64-vec) (out u8-vec) (w i64) (h i64) (r i64) (y i64) (x i64) (tag str)) -> bool
+  (cond
+    ((fx>= y h) t)
+    ((fx>= x w) (check-naive-box-clamp hsum out w h r (fx+ y 1) 0 tag))
+    (t (let ((want (naive-box-clamp-px hsum w h x y (fx- 0 r) r 0))
+             (got (u8-vec-ref out (fx+ (fx* y w) x))))
+         (assert! (fx= got want) (cat tag " naive r>128 box exact"))
+         (check-naive-box-clamp hsum out w h r y (fx+ x 1) tag)))))
+
+;; Fills alternating 0/1 columns (exact r=129 half-rounding boundary on parallel-sized images).
+(def- fill-alt-01 ((d !u8-vec) (i i64) (n i64)) -> u8-vec
+  (if (fx>= i n) d (fill-alt-01 (u8-vec-set d i (fxand i 1)) (fx+ i 1) n)))
+
+;; Independent naive-reference tests pinning RGBA nearest resize, r=1 dilate/erode, and r=129 box-blur rounding.
+(def- test-independent-oracles () -> bool
+  (let* (;; 1. RGBA nearest resize: non-square small (29x23 -> 41x37) and parallel (257x193 -> 229x163) so xlut != ylut!
+         (rg-s (vis/make-rgbaimg 29 23 (fill-lcg (u8-vec-make (fxshl (fx* 29 23) 2) 0) 0 (fxshl (fx* 29 23) 2) 31337)))
+         (nn-s (ok-rg (vis/vision-resize-rgba rg-s 41 37 'nearest) "ora-nn-s"))
+         (nn-sp (ok-rg (vis/vision-resize-rgba-par rg-s 41 37 'nearest) "ora-nn-sp"))
+         (rg-p (vis/make-rgbaimg 257 193 (fill-lcg (u8-vec-make (fxshl (fx* 257 193) 2) 0) 0 (fxshl (fx* 257 193) 2) 41411)))
+         (nn-p (ok-rg (vis/vision-resize-rgba-par rg-p 229 163 'nearest) "ora-nn-p"))
+         ;; 2. Dilate & erode r=1: small (23x19) and parallel (200x180, px=36000 >= 32768 -> morph-hv1-strip).
+         (gm-s (vis/make-grayimg 23 19 (fill-lcg (u8-vec-make (fx* 23 19) 0) 0 (fx* 23 19) 51515)))
+         (dm-s (ok-g (vis/vision-dilate gm-s 1) "ora-d1-s"))
+         (em-s (ok-g (vis/vision-erode gm-s 1) "ora-e1-s"))
+         (gm-p (vis/make-grayimg 200 180 (fill-lcg (u8-vec-make 36000 0) 0 36000 61616)))
+         (dm-p (ok-g (vis/vision-dilate-par gm-p 1) "ora-d1-p"))
+         (em-p (ok-g (vis/vision-erode-par gm-p 1) "ora-e1-p"))
+         ;; 3. Box blur r=129 (area=67081 > 66049 -> division fallback): analytical [0, 1] boundary + LCG + parallel!
+         (g2x1 (vis/make-grayimg 2 1 (u8-vec-set (u8-vec-make 2 0) 1 1)))
+         (b2x1 (ok-g (vis/vision-box-blur g2x1 129 'clamp) "ora-b129-2x1"))
+         (gb-s (vis/make-grayimg 19 17 (fill-lcg (u8-vec-make (fx* 19 17) 0) 0 (fx* 19 17) 71717)))
+         (bb-s (ok-g (vis/vision-box-blur gb-s 129 'clamp) "ora-b129-s"))
+         (hs-s (build-naive-hsums (vis/grayimg-data gb-s) 19 17 129 0 0 (i64-vec-make (fx* 19 17) 0)))
+         ;; Parallel r=129 box blur on 200x180 alternating 0/1 columns (px=36000, triggers box-vrow-emit-div in pmap-vec).
+         (gb-p (vis/make-grayimg 200 180 (fill-alt-01 (u8-vec-make 36000 0) 0 36000)))
+         (bb-p (ok-g (vis/vision-box-blur-par gb-p 129 'clamp) "ora-b129-p")))
+    (check-naive-nearest-rgba (vis/rgbaimg-data rg-s) 29 23 (vis/rgbaimg-data nn-s) 41 37 0 0 "nn-seq")
+    (assert! (vis/vision-rgba-equal? nn-s nn-sp) "ora-nn-s seq == par")
+    (check-naive-nearest-rgba (vis/rgbaimg-data rg-p) 257 193 (vis/rgbaimg-data nn-p) 229 163 0 0 "nn-par")
+    (check-naive-morph1 (vis/grayimg-data gm-s) (vis/grayimg-data dm-s) 23 19 t 0 0 "dil1-seq")
+    (check-naive-morph1 (vis/grayimg-data gm-s) (vis/grayimg-data em-s) 23 19 nil 0 0 "ero1-seq")
+    (check-naive-morph1 (vis/grayimg-data gm-p) (vis/grayimg-data dm-p) 200 180 t 0 0 "dil1-par")
+    (check-naive-morph1 (vis/grayimg-data gm-p) (vis/grayimg-data em-p) 200 180 nil 0 0 "ero1-par")
+    ;; Exact rounding check: for [0, 1] at r=129, sum(0)=33411 < half(33540) -> 0; sum(1)=33670 >= half(33540) -> 1.
+    (assert! (and (fx= (vis/vision-gray-at b2x1 0 0) 0) (fx= (vis/vision-gray-at b2x1 1 0) 1))
+             "box r=129 exact half-rounding on [0, 1]")
+    (check-naive-box-clamp hs-s (vis/grayimg-data bb-s) 19 17 129 0 0 "box129-seq")
+    ;; On 200x180 alternating 0/1 columns (even=0, odd=1): at x=0 sum=(130*0+129*1)*259=33411->0, at x=199 sum=(130*1+129*0)*259=33670->1.
+    (assert! (and (fx= (vis/vision-gray-at bb-p 0 0) 0) (fx= (vis/vision-gray-at bb-p 199 90) 1)
+                  (fx= (vis/vision-gray-at bb-p 199 179) 1) (fx= (vis/vision-gray-at bb-p 0 179) 0))
+             "box r=129 par exact half-rounding on 200x180")
+    t))
+
+;; Pushes all Corner entries (count, x, y, f64->bits(response)) into affine !strbuf for SHA-256 hashing.
+(def- push-corners-sb ((sb !strbuf) (cs (vec vis/Corner)) (i i64) (n i64)) -> !strbuf
+  (if (fx>= i n) sb
+    (let* ((c (vec-ref cs i))
+           (b (f64->bits (vis/corner-response c)))
+           ((s1 !strbuf) (strbuf-push-u32! sb (vis/corner-x c)))
+           ((s2 !strbuf) (strbuf-push-u32! s1 (vis/corner-y c)))
+           ((s3 !strbuf) (strbuf-push-u32! s2 (u64->i64 (u64-and b 4294967295)))))
+      (push-corners-sb (strbuf-push-u32! s3 (u64->i64 (u64-and (u64-shr b 32) 4294967295))) cs (fx+ i 1) n))))
+
+;; Verifies 16-strip and 8-strip band-parallelized seq == par bit-exact parity across all kernels, wide-short/narrow-tall shapes, and errors.
+(def- test-par-scale-parity () -> bool
+  (test-strip-halo-and-choice)
+  (test-independent-oracles)
+  (check-edge-dim 1 1 11)
+  (check-edge-dim 1 64 13)
+  (check-edge-dim 64 1 17)
+  (check-edge-dim 2 2 19)
+  (check-edge-dim 3 3 23)
+  (check-edge-dim 17 19 29)
+  (check-edge-dim 31 33 31)
+  (check-edge-dim 64 64 37)
+  ;; Wide-short (h < 32, column-parallel) and narrow-tall (w < 32, row-parallel) morphology parity
+  (let* ((g8192 (vis/make-grayimg 8192 4 (fill-lcg (u8-vec-make 32768 0) 0 32768 81921)))
+         (g1024 (vis/make-grayimg 1024 4 (fill-lcg (u8-vec-make 4096 0) 0 4096 10241)))
+         (g16t (vis/make-grayimg 16 2048 (fill-lcg (u8-vec-make 32768 0) 0 32768 16204))))
+    (assert! (vis/vision-gray-equal? (ok-g (vis/vision-erode g8192 64) "ws-e64-s")
+                                     (ok-g (vis/vision-erode-par g8192 64) "ws-e64-p")) "wide-short 8192x4 r=64 erode")
+    (assert! (vis/vision-gray-equal? (ok-g (vis/vision-dilate g8192 64) "ws-d64-s")
+                                     (ok-g (vis/vision-dilate-par g8192 64) "ws-d64-p")) "wide-short 8192x4 r=64 dilate")
+    (assert! (vis/vision-gray-equal? (ok-g (vis/vision-erode g1024 16) "ws-e16-s")
+                                     (ok-g (vis/vision-erode-par g1024 16) "ws-e16-p")) "wide-short 1024x4 r=16 erode")
+    (assert! (vis/vision-gray-equal? (ok-g (vis/vision-erode g16t 64) "nt-e64-s")
+                                     (ok-g (vis/vision-erode-par g16t 64) "nt-e64-p")) "narrow-tall 16x2048 r=64 erode")
+    (assert! (vis/vision-gray-equal? (ok-g (vis/vision-dilate g16t 64) "nt-d64-s")
+                                     (ok-g (vis/vision-dilate-par g16t 64) "nt-d64-p")) "narrow-tall 16x2048 r=64 dilate"))
+  ;; Error parity on 0x0 and NaN/Inf inputs
+  (let* ((z (vis/make-grayimg 0 0 (u8-vec-make 0 0)))
+         (g8 (vis/make-grayimg 8 8 (u8-vec-make 64 100)))
+         (nan (f64/ 0.0 0.0)) (inf (f64/ 1.0 0.0)))
+    (assert! (and (is-err? (vis/vision-gaussian-blur z 1.0 'clamp)) (is-err? (vis/vision-gaussian-blur-par z 1.0 'clamp))) "0x0 gauss err")
+    (assert! (and (is-err? (vis/vision-box-blur g8 -1 'clamp)) (is-err? (vis/vision-box-blur-par g8 -1 'clamp))) "neg r box err")
+    (assert! (and (is-err? (vis/vision-gaussian-blur g8 nan 'clamp)) (is-err? (vis/vision-gaussian-blur-par g8 nan 'clamp))) "nan sigma err")
+    (assert! (and (is-err? (vis/vision-canny g8 1.0 nan inf)) (is-err? (vis/vision-canny-par g8 1.0 nan inf))) "nan canny err"))
+  ;; Odd-dim 1025x515 (527,875 px >= 524,288 -> 16-strip pmap-vec path!) + 513x515 (8-strip) + 200x200
+  (let* ((w 1025) (h 515) (px (fx* w h))
+         (g (vis/make-grayimg w h (fill-lcg (u8-vec-make px 0) 0 px 9001)))
+         (rg (vis/make-rgbaimg w h (fill-lcg (u8-vec-make (fxshl px 2) 0) 0 (fxshl px 2) 9007)))
+         (g200 (vis/make-grayimg 200 200 (fill-lcg (u8-vec-make 40000 0) 0 40000 9013)))
+         (aff (f64-vec-from-list (list 0.95 -0.18 22.0 0.18 0.95 -14.0)))
+         (hom (f64-vec-from-list (list 1.03 0.04 5.0 -0.03 0.98 3.0 0.0002 0.0001 1.0)))
+         (sb-s (ok-sb (vis/vision-sobel g) "p16-sob-s"))
+         (sb-p (ok-sb (vis/vision-sobel-par g) "p16-sob-p")))
+    (assert! (vis/vision-gray-equal? (ok-g (vis/vision-gaussian-blur g 3.0 'clamp) "p16-gc-s")
+                                     (ok-g (vis/vision-gaussian-blur-par g 3.0 'clamp) "p16-gc-p")) "par gauss clamp")
+    (assert! (vis/vision-gray-equal? (ok-g (vis/vision-gaussian-blur g 3.0 'reflect) "p16-gr-s")
+                                     (ok-g (vis/vision-gaussian-blur-par g 3.0 'reflect) "p16-gr-p")) "par gauss reflect")
+    (assert! (vis/vision-gray-equal? (ok-g (vis/vision-gaussian-blur g 3.0 'zero) "p16-gz-s")
+                                     (ok-g (vis/vision-gaussian-blur-par g 3.0 'zero) "p16-gz-p")) "par gauss zero")
+    (assert! (vis/vision-rgba-equal? (ok-rg (vis/vision-gaussian-blur-rgba rg 2.5 'clamp) "p16-rgc-s")
+                                     (ok-rg (vis/vision-gaussian-blur-rgba-par rg 2.5 'clamp) "p16-rgc-p")) "16-strip rgba gauss clamp")
+    (assert! (vis/vision-rgba-equal? (ok-rg (vis/vision-gaussian-blur-rgba rg 2.5 'reflect) "p16-rgr-s")
+                                     (ok-rg (vis/vision-gaussian-blur-rgba-par rg 2.5 'reflect) "p16-rgr-p")) "16-strip rgba gauss reflect")
+    (assert! (vis/vision-rgba-equal? (ok-rg (vis/vision-gaussian-blur-rgba rg 2.5 'zero) "p16-rgz-s")
+                                     (ok-rg (vis/vision-gaussian-blur-rgba-par rg 2.5 'zero) "p16-rgz-p")) "16-strip rgba gauss zero")
+    (assert! (vis/vision-gray-equal? (ok-g (vis/vision-box-blur g 4 'clamp) "p16-bc-s")
+                                     (ok-g (vis/vision-box-blur-par g 4 'clamp) "p16-bc-p")) "16-strip box r=4 clamp")
+    (assert! (vis/vision-gray-equal? (ok-g (vis/vision-box-blur g 17 'reflect) "p16-br-s")
+                                     (ok-g (vis/vision-box-blur-par g 17 'reflect) "p16-br-p")) "16-strip box r=17 reflect")
+    (assert! (vis/vision-gray-equal? (ok-g (vis/vision-box-blur g 17 'zero) "p16-bz-s")
+                                     (ok-g (vis/vision-box-blur-par g 17 'zero) "p16-bz-p")) "16-strip box r=17 zero")
+    ;; Exact boundary r=128 (multiply-shift max) and r=135 (>128 general div) + extreme radius 2-pass fallback
+    (assert! (vis/vision-gray-equal? (ok-g (vis/vision-box-blur g200 128 'clamp) "p16-b128-s")
+                                     (ok-g (vis/vision-box-blur-par g200 128 'clamp) "p16-b128-p")) "box r=128 exact mul-shift")
+    (assert! (vis/vision-gray-equal? (ok-g (vis/vision-box-blur g200 135 'reflect) "p16-b135-s")
+                                     (ok-g (vis/vision-box-blur-par g200 135 'reflect) "p16-b135-p")) "box r=135 fallback")
+    (assert! (and (f64v-eq? (vis/sobelresult-gx sb-s) (vis/sobelresult-gx sb-p))
+                  (f64v-eq? (vis/sobelresult-gy sb-s) (vis/sobelresult-gy sb-p))
+                  (f64v-eq? (vis/sobelresult-mag sb-s) (vis/sobelresult-mag sb-p))
+                  (f64v-eq? (vis/sobelresult-angle sb-s) (vis/sobelresult-angle sb-p))) "16-strip sobel all 4 planes")
+    (assert! (vis/vision-gray-equal? (ok-g (vis/vision-canny g 1.4 30.0 90.0) "p16-cn-s")
+                                     (ok-g (vis/vision-canny-par g 1.4 30.0 90.0) "p16-cn-p")) "16-strip canny")
+    (assert! (vis/vision-gray-equal? (ok-g (vis/vision-median g 1) "p16-m1-s")
+                                     (ok-g (vis/vision-median-par g 1) "p16-m1-p")) "16-strip median r=1")
+    (assert! (vis/vision-gray-equal? (ok-g (vis/vision-median g200 2) "p16-m2-s")
+                                     (ok-g (vis/vision-median-par g200 2) "p16-m2-p")) "16-strip median r=2")
+    (assert! (vis/vision-gray-equal? (ok-g (vis/vision-bilateral g200 2 2.5 25.0) "p16-bi-s")
+                                     (ok-g (vis/vision-bilateral-par g200 2 2.5 25.0) "p16-bi-p")) "16-strip bilateral")
+    (assert! (vis/vision-gray-equal? (ok-g (vis/vision-resize g 1025 515 'lanczos3) "p16-rl-s")
+                                     (ok-g (vis/vision-resize-par g 1025 515 'lanczos3) "p16-rl-p")) "16-strip resize lanczos3")
+    (assert! (vis/vision-gray-equal? (ok-g (vis/vision-resize g 1025 515 'nearest) "p16-rn-s")
+                                     (ok-g (vis/vision-resize-par g 1025 515 'nearest) "p16-rn-p")) "par resize nearest")
+    (assert! (vis/vision-gray-equal? (ok-g (vis/vision-resize g 2048 1025 'nearest) "p16-rn2m-s")
+                                     (ok-g (vis/vision-resize-par g 2048 1025 'nearest) "p16-rn2m-p")) "16-strip resize nearest 2MP")
+    (assert! (vis/vision-rgba-equal? (ok-rg (vis/vision-resize-rgba rg 1025 515 'lanczos3) "p16-rrl-s")
+                                     (ok-rg (vis/vision-resize-rgba-par rg 1025 515 'lanczos3) "p16-rrl-p")) "16-strip rgba resize lz3")
+    (assert! (vis/vision-rgba-equal? (ok-rg (vis/vision-resize-rgba rg 1025 515 'nearest) "p16-rrn-s")
+                                     (ok-rg (vis/vision-resize-rgba-par rg 1025 515 'nearest) "p16-rrn-p")) "16-strip rgba resize nn")
+    (assert! (vis/vision-gray-equal? (ok-g (vis/vision-warp-affine g aff w h 'reflect) "p16-wa-s")
+                                     (ok-g (vis/vision-warp-affine-par g aff w h 'reflect) "p16-wa-p")) "16-strip warp affine")
+    (assert! (vis/vision-gray-equal? (ok-g (vis/vision-warp-perspective g hom w h 'clamp) "p16-wp-s")
+                                     (ok-g (vis/vision-warp-perspective-par g hom w h 'clamp) "p16-wp-p")) "16-strip warp persp")
+    (assert! (vis/vision-gray-equal? (ok-g (vis/vision-erode g 1) "p16-e1-s")
+                                     (ok-g (vis/vision-erode-par g 1) "p16-e1-p")) "16-strip erode r=1")
+    (assert! (vis/vision-gray-equal? (ok-g (vis/vision-dilate g 1) "p16-d1-s")
+                                     (ok-g (vis/vision-dilate-par g 1) "p16-d1-p")) "16-strip dilate r=1")
+    (assert! (vis/vision-gray-equal? (ok-g (vis/vision-erode g 2) "p16-e2-s")
+                                     (ok-g (vis/vision-erode-par g 2) "p16-e2-p")) "16-strip fused erode r=2")
+    (assert! (vis/vision-gray-equal? (ok-g (vis/vision-erode g 5) "p16-e5-s")
+                                     (ok-g (vis/vision-erode-par g 5) "p16-e5-p")) "8-strip two-pass erode r=5")
+    (assert! (vis/vision-gray-equal? (ok-g (vis/vision-dilate g200 80) "p16-d80-s")
+                                     (ok-g (vis/vision-dilate-par g200 80) "p16-d80-p")) "extreme-r dilate r=80 fallback")
+    (assert! (f64v-eq? (ok-fv (vis/vision-harris-response g 1.5 0.04) "p16-hr-s")
+                       (ok-fv (vis/vision-harris-response-par g 1.5 0.04) "p16-hr-p")) "par harris resp")
+    (assert! (cs-eq? (ok-cs (vis/vision-harris-corners g 1.5 0.04 1.0e-5) "p16-hc-s")
+                     (ok-cs (vis/vision-harris-corners-par g 1.5 0.04 1.0e-5) "p16-hc-p")) "par harris corners")
+    t))
+
+;; Canonical bit-exact SHA-256 digest over 16-strip & 8-strip parallel outputs for T1 == T4 == T8 == T16 verification.
+(def check-par-digest () -> str
+  (let* ((w 1025) (h 515) (px (fx* w h))
+         (g (vis/make-grayimg w h (fill-lcg (u8-vec-make px 0) 0 px 9001)))
+         (rg (vis/make-rgbaimg w h (fill-lcg (u8-vec-make (fxshl px 2) 0) 0 (fxshl px 2) 9007)))
+         (g256 (vis/make-grayimg 256 256 (fill-lcg (u8-vec-make 65536 0) 0 65536 9019)))
+         (gws (vis/make-grayimg 8192 4 (fill-lcg (u8-vec-make 32768 0) 0 32768 9029)))
+         (aff (f64-vec-from-list (list 0.95 -0.18 22.0 0.18 0.95 -14.0)))
+         (hom (f64-vec-from-list (list 1.03 0.04 5.0 -0.03 0.98 3.0 0.0002 0.0001 1.0)))
+         (d1 (vis/grayimg-data (ok-g (vis/vision-gaussian-blur-par g 3.0 'clamp) "d-gc")))
+         (d2 (vis/rgbaimg-data (ok-rg (vis/vision-gaussian-blur-rgba-par rg 2.5 'reflect) "d-rg")))
+         (d3 (vis/grayimg-data (ok-g (vis/vision-box-blur-par g 4 'reflect) "d-bx")))
+         (d4 (ok-sb (vis/vision-sobel-par g) "d-sb"))
+         (d5 (vis/grayimg-data (ok-g (vis/vision-canny-par g 1.4 30.0 90.0) "d-cn")))
+         (d6 (vis/grayimg-data (ok-g (vis/vision-resize-par g 1024 1024 'lanczos3) "d-rz")))
+         (d7 (vis/rgbaimg-data (ok-rg (vis/vision-resize-rgba-par rg 1025 515 'bicubic) "d-rr")))
+         (d8 (vis/grayimg-data (ok-g (vis/vision-warp-affine-par g aff w h 'clamp) "d-wa")))
+         (d9 (vis/grayimg-data (ok-g (vis/vision-warp-perspective-par g hom w h 'zero) "d-wp")))
+         (d10 (vis/grayimg-data (ok-g (vis/vision-erode-par g 1) "d-e1")))
+         (d11 (vis/grayimg-data (ok-g (vis/vision-dilate-par g 5) "d-d5")))
+         (d12 (ok-fv (vis/vision-harris-response-par g 1.5 0.04) "d-hr"))
+         (d13 (ok-cs (vis/vision-harris-corners-par g 1.5 0.04 1.0e-5) "d-hc"))
+         (d14 (vis/grayimg-data (ok-g (vis/vision-bilateral-par g256 2 2.5 25.0) "d-bi")))
+         (d15 (vis/grayimg-data (ok-g (vis/vision-median-par g 1) "d-m1")))
+         (d16 (vis/grayimg-data (ok-g (vis/vision-median-par g256 2) "d-m2")))
+         (d17 (vis/grayimg-data (ok-g (vis/vision-erode-par gws 64) "d-ws")))
+         ((s0 !strbuf) (strbuf-new 65536))
+         ((s1 !strbuf) (push-u8-sb s0 d1 0 (u8-vec-len d1)))
+         ((s2 !strbuf) (push-u8-sb s1 d2 0 (u8-vec-len d2)))
+         ((s3 !strbuf) (push-u8-sb s2 d3 0 (u8-vec-len d3)))
+         ((s4a !strbuf) (push-f64-bits-sb s3 (vis/sobelresult-gx d4) 0 (f64-vec-len (vis/sobelresult-gx d4))))
+         ((s4b !strbuf) (push-f64-bits-sb s4a (vis/sobelresult-gy d4) 0 (f64-vec-len (vis/sobelresult-gy d4))))
+         ((s4c !strbuf) (push-f64-bits-sb s4b (vis/sobelresult-mag d4) 0 (f64-vec-len (vis/sobelresult-mag d4))))
+         ((s4d !strbuf) (push-f64-bits-sb s4c (vis/sobelresult-angle d4) 0 (f64-vec-len (vis/sobelresult-angle d4))))
+         ((s5 !strbuf) (push-u8-sb s4d d5 0 (u8-vec-len d5)))
+         ((s6 !strbuf) (push-u8-sb s5 d6 0 (u8-vec-len d6)))
+         ((s7 !strbuf) (push-u8-sb s6 d7 0 (u8-vec-len d7)))
+         ((s8 !strbuf) (push-u8-sb s7 d8 0 (u8-vec-len d8)))
+         ((s9 !strbuf) (push-u8-sb s8 d9 0 (u8-vec-len d9)))
+         ((s10 !strbuf) (push-u8-sb s9 d10 0 (u8-vec-len d10)))
+         ((s11 !strbuf) (push-u8-sb s10 d11 0 (u8-vec-len d11)))
+         ((s12 !strbuf) (push-f64-bits-sb s11 d12 0 (f64-vec-len d12)))
+         ((s13 !strbuf) (push-corners-sb (strbuf-push-u32! s12 (vec-len d13)) d13 0 (vec-len d13)))
+         ((s14 !strbuf) (push-u8-sb s13 d14 0 (u8-vec-len d14)))
+         ((s15 !strbuf) (push-u8-sb s14 d15 0 (u8-vec-len d15)))
+         ((s16 !strbuf) (push-u8-sb s15 d16 0 (u8-vec-len d16)))
+         ((s17 !strbuf) (push-u8-sb s16 d17 0 (u8-vec-len d17))))
+    (cat "PAR_DIGEST=" (cr/sha256-hex (strbuf-to-str s17)))))
+
 ;; Pure entry point running all adversarial-review regressions.
 (def main () -> str
   (test-h1)
@@ -737,4 +1127,5 @@
   (test-ncc-const-patch-and-lab-overflow)
   (test-f64-buf-extreme-and-negzero)
   (test-harris-column-tiling)
+  (test-par-scale-parity)
   "VISION_REGRESS_OK ALL_TESTS_PASSED")
