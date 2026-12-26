@@ -21,6 +21,11 @@
           SnappyPlain snappyplain-buf snappyplain-entries snappyplain-raw-tot snappyplain-budget try-snappy-plain-chunk
           PlainSpan plainspan-q plainspan-e plainspan-raw plainspan-n plainspan-boff plainspan-comp
           PlainPlan plainplan-spans plainplan-entries plainplan-raw-tot plainplan-max-raw plainplan-budget
+          SpanSlice spanslice-spans spanslice-base spanslice-entries spanslice-raw-tot spanslice-max-raw spanslice-weight
+          Task make-task task-chunk task-group task-rows task-budget task-with-budget
+          ParJob make-parjob parjob-ks parjob-slice parjob-weight
+          fast-plain-plan all-comp-spans? zstd-slab-spans split-zstd-spans
+          count-los-tasks pack-par-jobs job-slab-prep lpt-sort-jobs
           scan-plain-plan scan-col-slab
           scan-chunk fill-levels levels-scan-ok? codec-name)
   (import macros :only (let-result))
@@ -618,4 +623,147 @@
                  (if (or (null pl) (and (fx= codec 7) (fx> (plainplan-max-raw pl) 16777216))) nil
                    (let ((pmx (plainplan-max-raw pl)))
                      (scan-col-slab f gs0 (cdr gs) li codec (plainplan-budget pl) (fx+ base (plainplan-entries pl))
-                                    (if (fx> pmx mx) pmx mx) (plainplan-spans pl) spans))))))))))))
+                                    (if (fx> pmx mx) pmx mx) (plainplan-spans pl) spans)))))))))))
+
+  ;; Shared eligibility check and page planner for the required-PLAIN fast path across codecs 0/1/6/7 (rejects LZ4_RAW
+  ;; pages over 16 MiB and multi-frame/skippable ZSTD pages so Wasm32 --wasm-no-tail-call stays O(1)-stack).
+  (def fast-plain-plan ((s str) (c m/Chunk) (bg Budget)) -> (? PlainPlan)
+    (let* ((leaf (m/chunk-leaf c)) (ty (m/leaf-type leaf)) (codec (m/chunk-codec c)))
+      (if (not (and (or (fx= codec 0) (fx= codec 1) (fx= codec 6) (fx= codec 7))
+                    (fx= (m/leaf-def leaf) 0) (fx= (m/leaf-rep leaf) 0)
+                    (or (fx= ty 1) (fx= ty 2) (fx= ty 5) (fx= ty 6))))
+        nil
+        (let* ((tw (cond ((fx= ty 1) 4) ((fx= ty 6) 0) (t 8)))
+               (pl (scan-plain-plan s c bg tw)))
+          (if (or (null pl) (and (fx= codec 7) (fx> (plainplan-max-raw pl) 16777216)))
+            nil pl)))))
+
+  ;; True when every PlainSpan in xs is compressed (all pages of a ZSTD chunk are ZSTD-compressed).
+  (def all-comp-spans? ((xs (list PlainSpan))) -> bool
+    (or (null xs) (and (plainspan-comp (car xs)) (all-comp-spans? (cdr xs)))))
+
+  ;; Prepends reversed spans of xs onto acc in O(|xs|) steps.
+  (def- rev-prepend-spans ((xs (list PlainSpan)) (acc (list PlainSpan))) -> (list PlainSpan)
+    (if (null xs) acc (rev-prepend-spans (cdr xs) (cons (car xs) acc))))
+
+  ;; Collects combined compressed ZSTD spans and max page raw size across a multi-RG slab (-1 on uncompressed span).
+  (def zstd-slab-spans ((pls (list PlainPlan)) (mx i64) (racc (list PlainSpan))) -> (pair i64 (list PlainSpan))
+    (if (null pls) (cons mx (reverse racc))
+      (let* ((pl (car pls)) (xs (plainplan-spans pl)) (pmx (plainplan-max-raw pl)))
+        (if (not (all-comp-spans? xs)) (cons -1 nil)
+          (zstd-slab-spans (cdr pls) (if (fx> pmx mx) pmx mx) (rev-prepend-spans xs racc))))))
+
+  ;; One unit of parallel work: a chunk, its row group and its slice of the budget.
+  (struct Task (chunk m/Chunk) (group i64) (rows i64) (budget Budget))
+
+  ;; One contiguous page-slice work item of a multi-page ZSTD PlainPlan for sub-chunk parallel decoding.
+  (struct SpanSlice (spans (list PlainSpan)) (base i64) (entries i64) (raw-tot i64) (max-raw i64) (weight i64))
+
+  ;; One parallel worker unit: task index list ks (1 chunk or multi-RG THP slab), optional ZSTD SpanSlice, and LPT weight.
+  (struct ParJob (ks (list i64)) (slice (? SpanSlice)) (weight i64))
+
+  ;; Counts >=1 MiB numeric tasks so ZSTD BYTE_ARRAY coalescing only activates when worker LOS budget fits cleanly.
+  (def count-los-tasks ((tasks (vec Task)) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n) acc
+      (let* ((c (task-chunk (at tasks i))) (ty (m/leaf-type (m/chunk-leaf c))))
+        (count-los-tasks tasks (fx+ i 1) n (if (and (or (fx= ty 2) (fx= ty 5)) (fx>= (m/chunk-count c) 131072)) (fx+ acc 1) acc)))))
+
+  ;; LPT scheduling weight of a chunk task list ks (sum of chunk raw weights, +25% on ZSTD DOUBLE).
+  (def- job-lpt-w ((tasks (vec Task)) (ks (list i64)) (acc i64)) -> i64
+    (if (null ks) acc
+      (let* ((ch (task-chunk (at tasks (car ks)))) (raw (m/chunk-raw-size ch))
+             (w (if (and (fx= (m/chunk-codec ch) 6) (fx= (m/leaf-type (m/chunk-leaf ch)) 5) (fx> raw 0) (fx<= raw 576460752303423487))
+                  (fx+ raw (fxshr raw 2)) raw)))
+        (job-lpt-w tasks (cdr ks) (fx+ acc (if (fx> w 0) w 0))))))
+
+  ;; Appends sub-chunk ZSTD SpanSlice ParJobs for task idx onto reversed job list acc.
+  (def- push-slice-jobs ((idx i64) (sls (list SpanSlice)) (acc (list ParJob))) -> (list ParJob)
+    (if (null sls) acc
+      (let ((sl (car sls)))
+        (push-slice-jobs idx (cdr sls) (cons (make-parjob (list idx) sl (spanslice-weight sl)) acc)))))
+
+  ;; True when chunk c is a required >=1 MiB INT64/DOUBLE chunk eligible for parallel THP slab grouping (ZSTD requires z-ok).
+  (def- par-slab-elig? ((c m/Chunk) (z-ok bool)) -> bool
+    (let* ((lf (m/chunk-leaf c)) (ty (m/leaf-type lf)) (cd (m/chunk-codec c)))
+      (and (or (fx= ty 2) (fx= ty 5)) (fx= (m/leaf-def lf) 0) (fx= (m/leaf-rep lf) 0)
+           (or (fx<= cd 1) (and z-ok (fx= cd 6))) (fx>= (m/chunk-count c) 131072))))
+
+  ;; Takes up to rem consecutive row-group task indices for column ci while total entries <= 1048576 (codec-matched THP slab).
+  (def- take-par-slab ((tasks (vec Task)) (gi i64) (gcnt i64) (ci i64) (ncols i64) (z-el bool) (rem i64) (tot i64) (acc (list i64))) -> (list i64)
+    (if (or (fx<= rem 0) (fx>= gi gcnt)) (reverse acc)
+      (let* ((idx (fx+ (fx* gi ncols) ci)) (c (task-chunk (at tasks idx))) (cnt (m/chunk-count c)) (cd (m/chunk-codec c)))
+        (if (or (not (par-slab-elig? c z-el)) (not (if z-el (fx= cd 6) (fx<= cd 1))) (fx> (fx+ tot cnt) 1048576))
+          (reverse acc)
+          (take-par-slab tasks (fx+ gi 1) gcnt ci ncols z-el (fx- rem 1) (fx+ tot cnt) (cons idx acc))))))
+
+  ;; Takes k >= 1 PlainSpans from xs, accumulating slice entries, raw-tot, max-raw, and compressed-weighted LPT cost.
+  (def- take-span-slice ((xs (list PlainSpan)) (k i64) (base i64) (is-f64 bool)
+                         (ent i64) (rtot i64) (mx i64) (comp i64) (acc (list PlainSpan)))
+    -> (pair SpanSlice (list PlainSpan))
+    (if (or (null xs) (fx<= k 0))
+      (let* ((cw (if (fx<= comp 144115188075855871) (fxshl comp 2) comp))
+             (w0 (if (fx<= rtot (fx- 576460752303423487 cw)) (fx+ rtot cw) 576460752303423487))
+             (w (if is-f64 (fx+ w0 (fxshr w0 2)) w0)))
+        (cons (make-spanslice (reverse acc) base ent rtot mx w) xs))
+      (let* ((sp (car xs)) (r (plainspan-raw sp)) (csz (fx- (plainspan-e sp) (plainspan-q sp))))
+        (take-span-slice (cdr xs) (fx- k 1) base is-f64 (fx+ ent (plainspan-n sp)) (fx+ rtot r)
+                         (if (fx> r mx) r mx) (fx+ comp csz) (cons sp acc)))))
+
+  ;; Partitions rem-p PlainSpans into at most rem-s balanced contiguous SpanSlices in ascending entry order.
+  (def- split-spans-lp ((xs (list PlainSpan)) (rem-p i64) (rem-s i64) (base i64) (is-f64 bool) (acc (list SpanSlice)))
+    -> (list SpanSlice)
+    (if (or (null xs) (fx<= rem-s 0)) (reverse acc)
+      (let* ((k (fx/ (fx+ rem-p (fx- rem-s 1)) rem-s))
+             (pr (take-span-slice xs k base is-f64 0 0 0 0 nil))
+             (sl (car pr)))
+        (split-spans-lp (cdr pr) (fx- rem-p k) (fx- rem-s 1) (fx+ base (spanslice-entries sl)) is-f64 (cons sl acc)))))
+
+  ;; Splits a validated multi-page ZSTD PlainPlan into up to max-slices SpanSlices when raw-tot >= 64 KiB and pages >= 2.
+  (def split-zstd-spans ((pl PlainPlan) (max-slices i64) (is-f64 bool)) -> (list SpanSlice)
+    (let* ((spans (plainplan-spans pl)) (np (len spans)))
+      (if (or (fx< np 2) (fx< max-slices 2) (fx< (plainplan-raw-tot pl) 65536)) nil
+        (split-spans-lp spans np (if (fx< np max-slices) np max-slices) 0 is-f64 nil))))
+
+  ;; Builds parallel jobs: K=2/K=4 THP slabs when gcnt >= 8 (K=2 ZSTD slabs when n >= 16), or sub-chunk ZSTD page slices when max-sl >= 2.
+  (def pack-par-jobs ((s str) (tasks (vec Task)) (gi i64) (gcnt i64) (ci i64) (ncols i64) (st i64) (z-ok bool) (max-sl i64) (acc (list ParJob))) -> (vec ParJob)
+    (cond ((fx>= ci ncols) (apply vec (reverse acc)))
+          ((fx>= gi gcnt) (pack-par-jobs s tasks 0 gcnt (fx+ ci 1) ncols st z-ok max-sl acc))
+          (t (let* ((idx (fx+ (fx* gi ncols) ci)) (t1 (at tasks idx)) (c (task-chunk t1)) (cd (m/chunk-codec c))
+                    (grp (if (and (fx>= gcnt 8) (par-slab-elig? c z-ok))
+                           (take-par-slab tasks gi gcnt ci ncols (fx= cd 6) (if (fx= cd 6) 2 st) 0 nil) nil))
+                    (gl (len grp)))
+               (if (fx>= gl 2)
+                 (pack-par-jobs s tasks (fx+ gi gl) gcnt ci ncols st z-ok max-sl
+                                (cons (make-parjob grp nil (job-lpt-w tasks grp 0)) acc))
+                 (let* ((pl (if (and (fx>= max-sl 2) (fx= cd 6)) (fast-plain-plan s c (task-budget t1)) nil))
+                        (sls (if (and (not (null pl)) (all-comp-spans? (plainplan-spans pl)))
+                               (split-zstd-spans pl max-sl (fx= (m/leaf-type (m/chunk-leaf c)) 5)) nil)))
+                   (if (pairp sls)
+                     (pack-par-jobs s tasks (fx+ gi 1) gcnt ci ncols st z-ok max-sl (push-slice-jobs idx sls acc))
+                     (let ((ks (list idx)))
+                       (pack-par-jobs s tasks (fx+ gi 1) gcnt ci ncols st z-ok max-sl
+                                      (cons (make-parjob ks nil (job-lpt-w tasks ks 0)) acc))))))))))
+
+  ;; Collects chunks, total entries, and summed Budget for a grouped parallel slab job.
+  (def job-slab-prep ((tasks (vec Task)) (ks (list i64)) (tot i64) (br i64) (bp i64) (bv i64) (cs (list m/Chunk))) -> (values i64 Budget (list m/Chunk))
+    (if (null ks) (values tot (make-budget br bp bv) (reverse cs))
+      (let* ((t1 (at tasks (car ks))) (c (task-chunk t1)) (b (task-budget t1)))
+        (job-slab-prep tasks (cdr ks) (fx+ tot (m/chunk-count c)) (fx+ br (budget-raw b)) (fx+ bp (budget-pages b)) (fx+ bv (budget-values b)) (cons c cs)))))
+
+  ;; Shifts smaller-weight job indices right during LPT insertion sort (for nj <= 256).
+  (def- lpt-shift-jobs ((jobs (vec ParJob)) (ord (!vec i64)) (j i64) (idx i64) (w i64)) -> (!vec i64)
+    (if (fx< j 0) (vec-set ord 0 idx)
+      (let ((cur (vec-ref ord j)))
+        (if (fx< (parjob-weight (at jobs cur)) w)
+          (lpt-shift-jobs jobs (vec-set ord (fx+ j 1) cur) (fx- j 1) idx w)
+          (vec-set ord (fx+ j 1) idx)))))
+
+  ;; Initializes ord[0..m) = 0..m-1 and sorts [0..nj) by descending ParJob weight (when nj in 2..256).
+  (def lpt-sort-jobs ((jobs (vec ParJob)) (ord (!vec i64)) (i i64) (m i64) (nj i64) (phase i64)) -> (vec i64)
+    (cond ((fx= phase 0) (cond ((fx< i m) (lpt-sort-jobs jobs (vec-set ord i i) (fx+ i 1) m nj 0))
+                               ((and (fx> nj 1) (fx<= nj 256)) (lpt-sort-jobs jobs ord 1 m nj 1))
+                               (t (let (((done (vec i64)) ord)) done))))
+          ((fx>= i nj) (let (((done (vec i64)) ord)) done))
+          (t (let ((idx (vec-ref ord i)))
+               (lpt-sort-jobs jobs (lpt-shift-jobs jobs ord (fx- i 1) idx (parjob-weight (at jobs idx)))
+                              (fx+ i 1) m nj 1))))))

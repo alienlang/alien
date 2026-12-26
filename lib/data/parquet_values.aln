@@ -11,7 +11,7 @@
   (export Vals Ints I32s Floats Bytes Dict Prep prep-page prep-present prep-aux prep-end
           validate-page decode-dict decode-dict-ex fill-ints fill-floats fill-index byte-segs
           float-nans nan-map f64-at f32-at count-present vals-count dict-nan-map
-          all-dense-plain? slice-vals
+          all-dense-plain? slice-vals stitch-vals
           str-to-i64-into! str-to-i32v-into! str-to-f64-into!
           u8-to-i64-into! u8-to-i32v-into! u8-to-f64-into! i32-vec->i64-vec)
 
@@ -701,4 +701,138 @@
 
   ;; The NaN table of dictionary values keyed by dictionary index.
   (def dict-nan-map ((v (? Vals))) -> (map i64 int)
-    (if (null v) (map) (match v ((Floats _a ns) ns) (_ (map))))))
+    (if (null v) (map) (match v ((Floats _a ns) ns) (_ (map)))))
+
+  ;; Scalar tail copying src[i..m) into !i32-vec out[off+i..off+m).
+  (def- paste-i32-tail ((out !i32-vec) (src i32-vec) (off i64) (i i64) (m i64)) -> !i32-vec
+    (if (fx>= i m) out
+      (paste-i32-tail (i32-vec-set out (fx+ off i) (i32-vec-ref src i)) src off (fx+ i 1) m)))
+
+  ;; 8x-unrolled copy of src[0..m) into !i32-vec out[off..off+m) (param-0 PTW, high-offset-first BCE).
+  (def- paste-i32-loop ((out !i32-vec) (src i32-vec) (off i64) (i i64) (m8 i64) (m i64)) -> !i32-vec
+    (if (fx>= i m8) (paste-i32-tail out src off i m)
+      (let* ((o (fx+ off i))
+             ((v7 !i32-vec) (i32-vec-set out (fx+ o 7) (i32-vec-ref src (fx+ i 7))))
+             ((v0 !i32-vec) (i32-vec-set v7 o (i32-vec-ref src i)))
+             ((v1 !i32-vec) (i32-vec-set v0 (fx+ o 1) (i32-vec-ref src (fx+ i 1))))
+             ((v2 !i32-vec) (i32-vec-set v1 (fx+ o 2) (i32-vec-ref src (fx+ i 2))))
+             ((v3 !i32-vec) (i32-vec-set v2 (fx+ o 3) (i32-vec-ref src (fx+ i 3))))
+             ((v4 !i32-vec) (i32-vec-set v3 (fx+ o 4) (i32-vec-ref src (fx+ i 4))))
+             ((v5 !i32-vec) (i32-vec-set v4 (fx+ o 5) (i32-vec-ref src (fx+ i 5)))))
+        (paste-i32-loop (i32-vec-set v5 (fx+ o 6) (i32-vec-ref src (fx+ i 6))) src off (fx+ i 8) m8 m))))
+
+  ;; Scalar tail copying raw 64-bit lanes of src[i..m) into !i64-vec out[off+i..off+m).
+  (def- paste-i64-tail ((out !i64-vec) (src i64-vec) (off i64) (i i64) (m i64)) -> !i64-vec
+    (if (fx>= i m) out
+      (paste-i64-tail (i64-vec-set out (fx+ off i) (u64->i64 (u64-or (i64-vec-ref src i) 0))) src off (fx+ i 1) m)))
+
+  ;; 8x-unrolled raw 64-bit copy of src[0..m) into !i64-vec out[off..off+m) (param-0 PTW, high-offset-first BCE).
+  (def- paste-i64-loop ((out !i64-vec) (src i64-vec) (off i64) (i i64) (m8 i64) (m i64)) -> !i64-vec
+    (if (fx>= i m8) (paste-i64-tail out src off i m)
+      (let* ((o (fx+ off i))
+             ((v7 !i64-vec) (i64-vec-set out (fx+ o 7) (u64->i64 (u64-or (i64-vec-ref src (fx+ i 7)) 0))))
+             ((v0 !i64-vec) (i64-vec-set v7 o (u64->i64 (u64-or (i64-vec-ref src i) 0))))
+             ((v1 !i64-vec) (i64-vec-set v0 (fx+ o 1) (u64->i64 (u64-or (i64-vec-ref src (fx+ i 1)) 0))))
+             ((v2 !i64-vec) (i64-vec-set v1 (fx+ o 2) (u64->i64 (u64-or (i64-vec-ref src (fx+ i 2)) 0))))
+             ((v3 !i64-vec) (i64-vec-set v2 (fx+ o 3) (u64->i64 (u64-or (i64-vec-ref src (fx+ i 3)) 0))))
+             ((v4 !i64-vec) (i64-vec-set v3 (fx+ o 4) (u64->i64 (u64-or (i64-vec-ref src (fx+ i 4)) 0))))
+             ((v5 !i64-vec) (i64-vec-set v4 (fx+ o 5) (u64->i64 (u64-or (i64-vec-ref src (fx+ i 5)) 0)))))
+        (paste-i64-loop (i64-vec-set v5 (fx+ o 6) (u64->i64 (u64-or (i64-vec-ref src (fx+ i 6)) 0))) src off (fx+ i 8) m8 m))))
+
+  ;; Scalar tail copying src[i..m) into !f64-vec out[off+i..off+m).
+  (def- paste-f64-tail ((out !f64-vec) (src f64-vec) (off i64) (i i64) (m i64)) -> !f64-vec
+    (if (fx>= i m) out
+      (paste-f64-tail (put out (fx+ off i) (f64-vec-ref src i)) src off (fx+ i 1) m)))
+
+  ;; 8x-unrolled copy of src[0..m) into !f64-vec out[off..off+m) (param-0 PTW, high-offset-first BCE).
+  (def- paste-f64-loop ((out !f64-vec) (src f64-vec) (off i64) (i i64) (m8 i64) (m i64)) -> !f64-vec
+    (if (fx>= i m8) (paste-f64-tail out src off i m)
+      (let* ((o (fx+ off i))
+             ((v7 !f64-vec) (put out (fx+ o 7) (f64-vec-ref src (fx+ i 7))))
+             ((v0 !f64-vec) (put v7 o (f64-vec-ref src i)))
+             ((v1 !f64-vec) (put v0 (fx+ o 1) (f64-vec-ref src (fx+ i 1))))
+             ((v2 !f64-vec) (put v1 (fx+ o 2) (f64-vec-ref src (fx+ i 2))))
+             ((v3 !f64-vec) (put v2 (fx+ o 3) (f64-vec-ref src (fx+ i 3))))
+             ((v4 !f64-vec) (put v3 (fx+ o 4) (f64-vec-ref src (fx+ i 4))))
+             ((v5 !f64-vec) (put v4 (fx+ o 5) (f64-vec-ref src (fx+ i 5)))))
+        (paste-f64-loop (put v5 (fx+ o 6) (f64-vec-ref src (fx+ i 6))) src off (fx+ i 8) m8 m))))
+
+  ;; Rebases non-canonical NaN entries from slice src[0..m) (keyed 0..m-1 in sns) into chunk-wide [off..off+m) in out.
+  (def- merge-slice-nans ((src f64-vec) (sns (map i64 int)) (off i64) (i i64) (m i64) (out (!map i64 int))) -> (!map i64 int)
+    (if (fx>= i m) out
+      (let ((x (f64-vec-ref src i)))
+        (if (f64= x x)
+          (merge-slice-nans src sns off (fx+ i 1) m out)
+          (let ((b (get sns i)))
+            (merge-slice-nans src sns off (fx+ i 1) m (if (null b) out (put out (fx+ off i) b))))))))
+
+  ;; Counts total Seg entries across a list of Bytes slice Vals.
+  (def- count-slice-segs ((xs (list Vals)) (acc i64)) -> i64
+    (if (null xs) acc
+      (match (car xs)
+        ((Bytes gs) (count-slice-segs (cdr xs) (fx+ acc (len gs))))
+        (_ -1))))
+
+  ;; Returns the first Seg in xs, or nil when all segment vectors are empty.
+  (def- first-slice-seg ((xs (list Vals))) -> (? by/Seg)
+    (if (null xs) nil
+      (match (car xs)
+        ((Bytes gs) (if (fx> (len gs) 0) (at gs 0) (first-slice-seg (cdr xs))))
+        (_ nil))))
+
+  ;; Copies one Seg vector gs[i..m) into !vec out starting at k.
+  (def- paste-segs-vec ((out (!vec by/Seg)) (gs (vec by/Seg)) (k i64) (i i64) (m i64)) -> (!vec by/Seg)
+    (if (fx>= i m) out (paste-segs-vec (vec-set out (fx+ k i) (at gs i)) gs k (fx+ i 1) m)))
+
+  ;; Concatenates per-slice Bytes segment vectors in order into a single chunk-wide Vals.
+  (def- stitch-bytes-lp ((xs (list Vals)) (k i64) (out (!vec by/Seg))) -> Vals
+    (if (null xs) (let (((done (vec by/Seg)) out)) (Bytes done))
+      (match (car xs)
+        ((Bytes gs) (let ((m (len gs))) (stitch-bytes-lp (cdr xs) (fx+ k m) (paste-segs-vec out gs k 0 m))))
+        (_ (Bytes (vec))))))
+
+  ;; Pastes I32s slice vectors in order into chunk-wide !i32-vec out.
+  (def- stitch-i32-lp ((xs (list Vals)) (off i64) (out !i32-vec)) -> Vals
+    (if (null xs) (let ((done out)) (I32s done))
+      (match (car xs)
+        ((I32s a)
+         (let ((m (i32-vec-len a)))
+           (stitch-i32-lp (cdr xs) (fx+ off m)
+             (if (or (fx< off 0) (fx< m 8) (fx> off (fx- (i32-vec-len out) m)))
+               (paste-i32-tail out a off 0 m)
+               (paste-i32-loop out a off 0 (fx- m 7) m)))))
+        (_ (I32s (i32-vec-make 0 0))))))
+
+  ;; Pastes Ints slice vectors in order into chunk-wide !i64-vec out.
+  (def- stitch-i64-lp ((xs (list Vals)) (off i64) (out !i64-vec)) -> Vals
+    (if (null xs) (let ((done out)) (Ints done))
+      (match (car xs)
+        ((Ints a)
+         (let ((m (i64-vec-len a)))
+           (stitch-i64-lp (cdr xs) (fx+ off m)
+             (if (or (fx< off 0) (fx< m 8) (fx> off (fx- (i64-vec-len out) m)))
+               (paste-i64-tail out a off 0 m)
+               (paste-i64-loop out a off 0 (fx- m 7) m)))))
+        (_ (Ints (i64-vec-make 0 0))))))
+
+  ;; Pastes Floats slice vectors in order into chunk-wide !f64-vec out while rebasing any non-canonical NaN entries.
+  (def- stitch-f64-lp ((xs (list Vals)) (off i64) (out !f64-vec) (ns (!map i64 int))) -> Vals
+    (if (null xs) (let ((done out)) (Floats done ns))
+      (match (car xs)
+        ((Floats a sns)
+         (let* ((m (f64-vec-len a))
+                ((ns1 (!map i64 int)) (if (fx= (len sns) 0) ns (merge-slice-nans a sns off 0 m ns)))
+                ((o1 !f64-vec) (if (or (fx< off 0) (fx< m 8) (fx> off (fx- (f64-vec-len out) m)))
+                                 (paste-f64-tail out a off 0 m)
+                                 (paste-f64-loop out a off 0 (fx- m 7) m))))
+           (stitch-f64-lp (cdr xs) (fx+ off m) o1 ns1)))
+        (_ (Floats (f64-vec-make 0 0.0) (map))))))
+
+  ;; Concatenates ordered sub-chunk Vals slices xs into one chunk-wide Vals of cnt entries for physical type ty.
+  (def stitch-vals ((xs (list Vals)) (ty i64) (cnt i64)) -> Vals
+    (cond
+      ((fx= ty 1) (stitch-i32-lp xs 0 (i32-vec-make cnt 0)))
+      ((fx= ty 2) (stitch-i64-lp xs 0 (i64-vec-make cnt 0)))
+      ((fx= ty 5) (stitch-f64-lp xs 0 (f64-vec-make cnt 0.0) (make-map)))
+      (t (let ((tot (count-slice-segs xs 0)) (g0 (first-slice-seg xs)))
+           (if (or (fx<= tot 0) (null g0)) (Bytes (vec)) (stitch-bytes-lp xs 0 (vec-make tot g0))))))))
