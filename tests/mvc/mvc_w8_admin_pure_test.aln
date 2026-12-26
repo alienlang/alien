@@ -252,6 +252,10 @@
     (chk "unverified session 403" (fx= (status-of (plan (ac/make-adminactor 10 'operator 3 nil) t1 (su) (upd row 5 (list tag) f))) 403))
     (chk "anonymous 403" (fx= (status-of (plan (ac/make-adminactor 0 'operator 0 t) t1 (su) (upd row 5 (list tag) f))) 403))
     (chk "TenantNone 403" (fx= (status-of (plan (op 10) (ac/TenantNone) (su) (upd row 5 (list tag) f))) 403))
+    (chk "scopes that are valid without a table"
+      (and (ac/admin-scope-valid-p (ac/TenantOnly 1)) (ac/admin-scope-valid-p (ac/TenantGlobal))
+           (not (ac/admin-scope-valid-p (ac/TenantOnly 0)))
+           (not (ac/admin-scope-valid-p (ac/TenantOnly -1))) (not (ac/admin-scope-valid-p (ac/TenantNone)))))
     (chk "TenantOnly 0 403" (fx= (status-of (plan (op 10) (ac/TenantOnly 0) (su) (upd row 5 (list tag) f))) 403))
     (chk "refused step-up 403 before 404" (fx= (status-of (plan (op 10) t1 (ac/StepUpRefused) (upd nil 5 nil f))) 403))
     (chk "missing row 404 before 428" (fx= (status-of (plan (op 10) t1 (su) (upd nil 5 nil f))) 404))

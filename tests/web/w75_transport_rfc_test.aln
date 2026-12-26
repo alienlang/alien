@@ -54,12 +54,33 @@
 (def- many-hints ((r wt/WebResp) (n i64)) -> wt/WebResp
   (if (fx<= n 0) r (many-hints (wt/resp-add-header r ":early-hint" "</x.css>; rel=preload") (fx- n 1))))
 
+;; Answer to /st/NNN/k, with status NNN: a length without a body (l), an unknown one (n), what HEAD keeps of five bytes
+;; (h) or of nothing (e), five bytes with one field (b) or two (B), a page (p), or five bytes with hints (i).
+(def- by-status ((p str)) -> wt/WebResp
+  (let* ((d (lambda ((i i64)) -> i64 (fx- (byte p i) 48))) (k (sub p 8 9))
+         (st (fx+ (fx* 100 (d 4)) (fx+ (fx* 10 (d 5)) (d 6))))
+         (with (lambda ((more (list (pair str str))) (b wt/RespBody)) -> wt/WebResp
+                 (wt/make-webresp st (cons (cons "content-type" "text/plain; charset=utf-8") more) nil b nil))))
+    (cond
+      ((equal k "l") (with nil (wt/RespHeadLen 12)))
+      ((equal k "n") (with nil (wt/RespHeadLen -1)))
+      ((equal k "h") (with nil (wt/resp-head-body (wt/RespBytes "12345"))))
+      ((equal k "e") (with nil (wt/resp-head-body (wt/RespEmpty))))
+      ((equal k "b") (with nil (wt/RespBytes "12345")))
+      ((equal k "p") (wt/resp-html-safe st nil (html/html-render-safe (html/h-el 'p nil (list (html/h-text "x"))))))
+      ((equal k "B") (with (list (cons "x-a" "b")) (wt/RespBytes "12345")))
+      (t (wt/resp-with-early-hints (with nil (wt/RespBytes "12345")) (hints))))))
+
 ;; Route by path: HEAD framing fixtures, early-hint fixtures and fail-closed misuse.
 (def- reply ((req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp
   (let ((p (wt/webreq-path req)))
     (cond
       ((equal p "/len") (head-len 1234))
       ((equal p "/omit") (head-len -1))
+      ((equal p "/len-204") (wt/make-webresp 204 nil nil (wt/RespHeadLen 5) nil))
+      ((equal p "/len-304") (wt/make-webresp 304 nil nil (wt/RespHeadLen 5) nil))
+      ((equal p "/hints-asset") (wt/resp-with-early-hints (wt/make-webresp 200 nil nil (wt/RespAssetId "a") nil)
+                                                          (hints)))
       ((equal p "/plain") (wt/resp-text 200 "hello"))
       ((equal p "/empty") (wt/resp-empty 200))
       ((equal p "/hints") (wt/resp-with-early-hints (wt/resp-text 200 "hinted") (hints)))
@@ -70,6 +91,7 @@
       ((equal p "/hints-many") (many-hints (wt/resp-text 200 "x") 17))
       ((equal p "/hints-sp") (wt/resp-add-header (wt/resp-with-early-hints (wt/resp-text 200 "x") (hints)) ":early-hint"
                                "</app.js>; rel=preload "))
+      ((string-eq-at p 0 "/st/") (by-status p))
       ((equal p "/hints-3") (wt/resp-with-early-hints (wt/resp-text 200 "three") (three-hints)))
       (t (wt/resp-text 404 "not found")))))
 
@@ -223,6 +245,39 @@
          (chk "H3 GET 304 slow path suppresses body" (and (fx= (h3/h3response-status g304-slow) 304) (equal (h3/h3response-body g304-slow) "")))
          (chk "H3 GET 204 html suppresses body" (and (fx= (h3/h3response-status g204-html) 204) (equal (h3/h3response-body g204-html) ""))))))
 
+;; Answers of every status to HEAD over HTTP/3: no body, and the length that GET has unless the status has no body.
+(def- all-h3-heads ((st i64)) -> bool
+  (or (fx= st 620)
+      (let* ((final (and (fx>= st 200) (fx<= st 599))) (bare (or (fx= st 204) (fx= st 304)))
+             (ok (lambda ((b wt/RespBody) (n i64)) -> bool
+                   (let ((r (h3s/h3-finalize-resp-for (wt/make-webresp st
+                                                        (list (cons "content-type" "text/plain; charset=utf-8")
+                                                          (cons "x-a" "b")) nil b nil) "" t)))
+                     (if (not final) (fx= (h3/h3response-status r) 500)
+                       (and (fx= (h3/h3response-status r) st) (equal (h3/h3response-body r) "")
+                            (equal (h3-cl r) (if (or bare (fx< n 0)) "" (str n)))))))))
+        (chk (cat "H3 HEAD with status " (str st))
+          (and (ok (wt/RespBytes "12345") 5) (ok (wt/RespEmpty) 0) (ok (wt/RespHeadLen 12) 12)
+               (ok (wt/RespHeadLen -1) -1)))
+        (all-h3-heads (fx+ st 1)))))
+
+;; Hints beside every status from st to 619 never reach the fields of an HTTP/3 answer. Names arrive in lower case.
+(def- all-h3-hints ((st i64)) -> bool
+  (or (fx= st 620)
+      (let ((bare (lambda ((r wt/WebResp)) -> bool
+                    (no-hint (h3/h3response-headers (h3s/h3-finalize-resp-for r "" nil)))))
+            (plain (wt/make-webresp st (list (cons "content-type" "text/plain; charset=utf-8")) nil (wt/RespBytes "x")
+                     nil)))
+        (chk (cat "H3 hints with status " (str st))
+          (and (bare (wt/resp-with-early-hints plain (hints))) (bare (wt/resp-add-header plain "X-Big" "1"))))
+        (all-h3-hints (fx+ st 1)))))
+
+;; True when no field of hs is a link, begins with a colon or has a capital letter.
+(def- no-hint ((hs (list (pair str str)))) -> bool
+  (or (null hs)
+      (let ((k (car (car hs))))
+        (and (not (equal k "link")) (not (string-eq-at k 0 ":")) (equal k (wt/ascii-lower k)) (no-hint (cdr hs))))))
+
 ;; Static bundle 206 / 416 / If-Range behavior and shared-parser parity.
 (def- test-static-range () -> bool
   (let* ((b (match (sb/static-bundle-add-asset (sb/static-bundle-empty) "/assets" "/static/msg.txt" "0123456789" "\"v1\"" nil)
@@ -232,6 +287,11 @@
          (rstrong (sb/static-bundle-handle-req b (sreq "GET" (list (cons "range" "bytes=-3") (cons "if-range" "\"v1\""))) env))
          (rweak (sb/static-bundle-handle-req b (sreq "GET" (list (cons "range" "bytes=0-1") (cons "if-range" "W/\"v1\""))) env))
          (rmiss (sb/static-bundle-handle-req b (sreq "GET" (list (cons "range" "bytes=0-1") (cons "if-range" "\"v2\""))) env))
+         (rtwo (lambda ((a str) (b2 str)) -> i64
+                 (wt/webresp-status (sb/static-bundle-handle-req b
+                                      (sreq "GET" (list (cons "range" "bytes=0-1") (cons "if-range" a)
+                                                        (cons "If-Range" b2)))
+                                      env))))
          (rdate (sb/static-bundle-handle-req b (sreq "GET" (list (cons "range" "bytes=0-1")
                                                             (cons "if-range" "Sat, 01 Jan 2000 00:00:00 GMT"))) env))
          (r416 (sb/static-bundle-handle-req b (sreq "GET" (list (cons "range" "bytes=10-"))) env))
@@ -247,6 +307,9 @@
          (chk "static If-Range strong match -> 206" (and (fx= (wt/webresp-status rstrong) 206) (equal (rbody rstrong) "789")))
          (chk "static weak If-Range -> 200" (and (fx= (wt/webresp-status rweak) 200) (equal (rbody rweak) "0123456789")))
          (chk "static mismatched If-Range -> 200" (fx= (wt/webresp-status rmiss) 200))
+         (chk "static repeated If-Range -> 200" (and (fx= (rtwo "\"v1\"" "\"v2\"") 200)
+                                                     (fx= (rtwo "\"v2\"" "\"v1\"") 200)
+                                                     (fx= (rtwo "\"v1\"" "\"v1\"") 200)))
          (chk "static date If-Range -> 200" (fx= (wt/webresp-status rdate) 200))
          (chk "static 416" (and (fx= (wt/webresp-status r416) 416) (equal (rh r416 "content-range") "bytes */10")))
          (chk "static suffix 0 -> 416" (fx= (wt/webresp-status rzero) 416))
@@ -297,7 +360,32 @@
          (chk "H1 HEAD omitted length, zero body bytes, keep-alive stays in sync"
            (and (string-eq-at pipe 0 "HTTP/1.1 200 OK\r\n") (fx> cut 0) (fx< (string-find (sub pipe 0 cut) "content-length" 0) 0)
                 (string-eq-at second 0 "HTTP/1.1 200 OK\r\n") (string-eq-at second (fx- (len second) 5) "hello")))
-         (chk "H1 RespHeadLen on GET -> 500" (string-eq-at get-w 0 "HTTP/1.1 500 ")))))
+         (chk "H1 RespHeadLen on GET -> 500" (string-eq-at get-w 0 "HTTP/1.1 500 "))
+         (h1-statuses port (list 101 103 150 199 600 619)) (h1-bodies port (list 200 201 404 500)))))
+
+;; A live server answers 500 to each of the statuses sts that is not final, whatever the kind of body.
+(def- h1-statuses ((port i64) (sts (list i64))) -> bool !io
+  (or (null sts)
+      (let ((p (cat "/st/" (str (car sts)) "/")))
+        (chk (cat "H1 status that is not final " (str (car sts)))
+          (and (string-eq-at (h1 port (req1 "GET" (cat p "b") t)) 0 "HTTP/1.1 500 ")
+               (string-eq-at (h1 port (req1 "GET" (cat p "p") t)) 0 "HTTP/1.1 500 ")
+               (string-eq-at (h1 port (req1 "HEAD" (cat p "l") t)) 0 "HTTP/1.1 500 ")))
+        (h1-statuses port (cdr sts)))))
+
+;; True when w is an answer to HEAD with status st: it ends behind the fields and gives the length n of GET.
+(def- head-only ((w str) (st i64) (n i64)) -> bool
+  (and (string-eq-at w 0 (cat "HTTP/1.1 " (str st) " ")) (contains w (cat "\r\ncontent-length: " (str n) "\r\n"))
+       (fx= (string-find w "\r\n\r\n" 0) (fx- (len w) 4))))
+
+;; HEAD for text and for a page ends behind the fields, with each final status of sts, and gives the length of GET.
+(def- h1-bodies ((port i64) (sts (list i64))) -> bool !io
+  (or (null sts)
+      (let* ((p (cat "/st/" (str (car sts)) "/")) (b (h1 port (req1 "HEAD" (cat p "b") t)))
+             (g (h1 port (req1 "HEAD" (cat p "p") t))))
+        (chk (cat "H1 HEAD of an answer with a body and status " (str (car sts)))
+          (and (head-only b (car sts) 5) (head-only g (car sts) 8)))
+        (h1-bodies port (cdr sts)))))
 
 ;; H1 103 Early Hints: keep-alive reuse, HTTP/1.0 suppression, 304/404 suppression, injection fail-closed.
 (def- test-h1-hints ((port i64)) -> bool !io
@@ -306,6 +394,9 @@
          (ka (h1 port (cat (req1 "GET" "/hints" nil) (req1 "GET" "/plain" t))))
          (after (sub ka (len block) (len ka)))
          (h10 (h1 port "GET /hints HTTP/1.0\r\n\r\n"))
+         (h10-head (h1 port "HEAD /hints-head HTTP/1.0\r\n\r\n"))
+         (asset (h1 port (req1 "HEAD" "/hints-asset" t)))
+         (h10-asset (h1 port "HEAD /hints-asset HTTP/1.0\r\n\r\n"))
          (hd (h1 port (req1 "HEAD" "/hints-head" t)))
          (nf (h1 port (req1 "GET" "/hints-404" t)))
          (nm (h1 port (req1 "GET" "/hints-304" t)))
@@ -318,6 +409,12 @@
                 (not (contains after "early-hint")) (not (contains after "\r\nlink:"))))
          (chk "H1 103 before a RespHeadLen HEAD" (and (string-eq-at hd 0 block) (contains hd "\r\ncontent-length: 6\r\n")))
          (chk "H1 HTTP/1.0 never gets 103" (and (string-eq-at h10 0 "HTTP/1.1 200 OK\r\n") (not (contains h10 " 103 "))))
+         (chk "nor does it before a declared length" (and (string-eq-at h10-head 0 "HTTP/1.1 200 OK\r\n")
+                                                          (not (contains h10-head " 103 "))))
+         (chk "H1 103 before a stored file" (and (string-eq-at asset 0 block)
+                                                 (contains asset "\r\ncontent-length: 7\r\n")))
+         (chk "but not with HTTP/1.0" (and (string-eq-at h10-asset 0 "HTTP/1.1 200 OK\r\n")
+                                           (not (contains h10-asset " 103 "))))
          (chk "H1 404 never gets 103" (string-eq-at nf 0 "HTTP/1.1 404 "))
          (chk "H1 304 never gets 103" (string-eq-at nm 0 "HTTP/1.1 304 "))
          (chk "H1 CRLF early hint fails closed" (and (string-eq-at crlf 0 "HTTP/1.1 500 ") (not (contains crlf "x-injected"))))
@@ -370,6 +467,8 @@
   (let ((hl (h2-req c "HEAD" "/len"))
         (ho (h2-req c "HEAD" "/omit"))
         (hp (h2-req c "HEAD" "/plain"))
+        (n204 (h2-req c "HEAD" "/len-204"))
+        (n304 (h2-req c "HEAD" "/len-304"))
         (bad (h2-req c "GET" "/len"))
         (hints (h2-req c "GET" "/hints"))
         (sp (h2-req c "GET" "/hints-sp"))
@@ -390,6 +489,8 @@
                                                    (equal (at hl 2) "")))
          (chk "H2 HEAD omitted length" (and (fx= (at ho 0) 200) (not (has (at ho 1) "content-length")) (equal (at ho 2) "")))
          (chk "H2 body-bearing HEAD unchanged" (and (fx= (at hp 0) 200) (equal (at hp 2) "")))
+         (chk "H2 HEAD 204 and 304 have no length" (and (fx= (at n204 0) 204) (not (has (at n204 1) "content-length"))
+                                                        (fx= (at n304 0) 304) (not (has (at n304 1) "content-length"))))
          (chk "H2 RespHeadLen on GET -> 500" (fx= (at bad 0) 500))
          (chk "H2 client skips 103, final fields clean" (and (fx= (at hints 0) 200) (equal (at hints 2) "hinted")
                                                             (not (has (at hints 1) "link"))
@@ -408,6 +509,41 @@
          (chk "H2 q-tail 8B '#' rejected 400" (fx= (at h-vt05h 0) 400))
          (chk "H2 q-tail 8B obs-text rejected 400" (fx= (at h-vt05o 0) 400))
          (chk "H2 tail-word %20 reaches handler (404, not 400)" (fx= (at h-vt12 0) 404)))))
+
+;; True for a status that a handler may give as its last one, and for one of those without a body.
+(def- final-st ((st i64)) -> bool (and (fx>= st 200) (fx<= st 599)))
+(def- bare-st ((st i64)) -> bool (or (fx= st 204) (fx= st 304)))
+
+;; HEAD for /st/ with final status st and kind k over HTTP/2 gives no body and the length n, "" for none.
+(def- h2-head ((c h2/H2Client) (st i64) (k str) (n str)) -> bool !actors
+  (let ((r (h2-req c "HEAD" (cat "/st/" (str st) "/" k))))
+    (and (equal (at r 2) "") (fx= (at r 0) st) (equal (get-or (at r 1) "content-length" "") (if (bare-st st) "" n))
+         (equal (get-or (at r 1) "x-content-type-options" "") "nosniff"))))
+
+;; HEAD and GET for an answer with a body give the final status st, and only GET gives the body.
+(def- h2-body ((c h2/H2Client) (st i64) (k str) (body str)) -> bool !actors
+  (let* ((p (cat "/st/" (str st) "/" k)) (h (h2-req c "HEAD" p)) (g (h2-req c "GET" p)))
+    (and (fx= (at h 0) st) (equal (at h 2) "") (fx= (at g 0) st) (equal (at g 2) (if (bare-st st) "" body)))))
+
+;; True when GET for /st/ with status st and kind k over HTTP/2 gives 500 and nothing of what the handler made.
+(def- h2-refuses ((c h2/H2Client) (st i64) (k str)) -> bool !actors
+  (let ((r (h2-req c "GET" (cat "/st/" (str st) "/" k))))
+    (and (fx= (at r 0) 500) (equal (at r 2) "Internal Server Error"))))
+
+;; Every status from st to 619 over HTTP/2: no answer to HEAD has a body, one that only declares a length or keeps the
+;; one of GET has that length unless the status has no body, and GET gets no such answer. A status that is not final
+;; becomes 500. That is checked with GET only: today the server's own 500 to HEAD brings its text along, and the client
+;; gives up that stream. Whether it should is an open question.
+(def- all-h2-heads ((c h2/H2Client) (st i64)) -> bool !actors
+  (or (fx= st 620)
+      (progn
+        (chk (cat "H2 HEAD with status " (str st))
+          (and (h2-refuses c st "l") (h2-refuses c st "n")
+               (if (final-st st)
+                 (and (h2-head c st "l" "12") (h2-head c st "n" "") (h2-head c st "h" "5") (h2-head c st "e" "0")
+                      (h2-body c st "b" "12345") (h2-body c st "B" "12345") (h2-body c st "p" "<p>x</p>"))
+                 (and (h2-refuses c st "b") (h2-refuses c st "B") (h2-refuses c st "p")))))
+        (all-h2-heads c (fx+ st 1)))))
 
 ;; Read TLS records until n frames are decoded or the stream ends (END_STREAM on stream 1), answering SETTINGS.
 (def- raw-frames ((conn tls/TLSConnection) (buf str) (acc (list h2/H2Frame)) (dl i64)) -> (list h2/H2Frame) !io
@@ -552,11 +688,91 @@
          (chk "H2 trailing-SP hint never yields an empty 103"
            (and (fx= (len sp) 1) (equal (field (car sp) ":status") "500") (equal (field (car sp) "link") ""))))))
 
+;; Read frames from conn, of which buf is there already, until stream sid ends. Gives the connection, what is left of
+;; buf, the state of HPACK and the header blocks of sid.
+(def- blocks-of ((conn tls/TLSConnection) (buf str) (hp h2/HpackCtx) (sid i64) (acc (list (list (pair str str))))
+                 (dl i64))
+    -> (tuple tls/TLSConnection str h2/HpackCtx (list (list (pair str str)))) !io
+  (match (h2/acr-h2-decode-frame buf 16384)
+    ((h2/H2FrameErr _ d) (error (cat "raw h2 frame error: " d)))
+    ((h2/H2FrameNeedMore)
+     (let* ((left (fx/ (fx- dl (net/acr-monotonic-ns)) 1000000))
+            (rd (need "raw h2 read" (if (fx<= left 0) nil (tls/acr-tls-read conn left)))))
+       (if (stringp (cdr rd)) (blocks-of (car rd) (cat buf (cdr rd)) hp sid acc dl) (error "raw h2 closed"))))
+    ((h2/H2FrameOk f rest)
+     (let* ((ft (h2/h2frame-ftype f)) (end (not (fx= (fxand (h2/h2frame-flags f) 1) 0)))
+            (c1 (if (not (and (fx= ft 4) (not end))) conn
+                  (need "settings ack" (tls/acr-tls-write conn (h2/acr-h2-frame-settings-ack))))))
+       (cond
+         ((not (and (fx= (h2/h2frame-stream-id f) sid) (fx<= ft 1))) (blocks-of c1 rest hp sid acc dl))
+         ((fx= ft 0) (if end (vec c1 rest hp (reverse acc)) (blocks-of c1 rest hp sid acc dl)))
+         (t (match (h2/acr-h2-hpack-decode hp (h2/h2frame-payload f))
+              ((h2/HpackErr d) (error (cat "raw hpack: " d)))
+              ((h2/HpackOk hs hp1)
+               (if end (vec c1 rest hp1 (reverse (cons hs acc))) (blocks-of c1 rest hp1 sid (cons hs acc) dl))))))))))
+
+;; The final fields hs of an answer with status st show nothing of the hints.
+(def- no-trace ((hs (list (pair str str))) (st i64)) -> bool
+  (and (equal (field hs ":status") (str st)) (equal (field hs "link") "") (equal (field hs ":early-hints") "")
+       (equal (field hs ":early-hint") "")))
+
+;; Hints beside every status from st to 599 over HTTP/2, on one connection: only 2xx and 3xx without 304 are announced
+;; by a 103, and the final fields never show them.
+(def- all-h2-hints ((conn tls/TLSConnection) (buf str) (hp h2/HpackCtx) (st i64)) -> bool !io
+  (if (fx= st 600) (progn (tls/acr-tls-close conn) t)
+    (let* ((sid (fx+ (fx* 2 (fx- st 200)) 1))
+           (blk (car (h2/acr-h2-hpack-encode (h2/acr-h2-hpack-new 0)
+                       (list (cons ":method" "GET") (cons ":scheme" "https") (cons ":authority" "localhost")
+                             (cons ":path" (cat "/st/" (str st) "/i")))
+                       nil)))
+           (c1 (need "raw write" (tls/acr-tls-write conn (h2/acr-h2-encode-frame 1 5 sid blk))))
+           (r (blocks-of c1 buf hp sid nil (fx+ (net/acr-monotonic-ns) 10000000000))) (bs (at r 3)))
+      (chk (cat "H2 hints with status " (str st))
+        (if (and (fx< st 400) (not (fx= st 304)))
+          (and (fx= (len bs) 2) (equal (field (nth 0 bs) ":status") "103")
+               (equal (field (nth 0 bs) "link") "</app.css>; rel=preload; as=style, </app.js>; rel=preload; as=script")
+               (no-trace (nth 1 bs) st))
+          (and (fx= (len bs) 1) (no-trace (nth 0 bs) st))))
+      (all-h2-hints (at r 0) (at r 1) (at r 2) (fx+ st 1)))))
+
+;; The same connection from its start.
+(def- test-h2-hints ((port i64) (pin str)) -> bool (!io !fs-ro)
+  (let ((c (need "raw tls" (tls/acr-tls-connect-opts "127.0.0.1" port "localhost" (map 'pin pin 'alpn "h2")))))
+    (all-h2-hints (need "raw write" (tls/acr-tls-write c (cat (h2/acr-h2-preface) (h2/acr-h2-frame-settings nil)))) ""
+      (h2/acr-h2-hpack-new 4096) 200)))
+
+;; Send raw request bytes over a fresh HTTPS/1.1 connection and read the full reply.
+(def- tls-h1 ((port i64) (pin str) (wire str)) -> str (!io !fs-ro)
+  (let* ((c (need "tls h1" (tls/acr-tls-connect-opts "127.0.0.1" port "localhost" (map 'pin pin 'alpn "http/1.1"))))
+         (c1 (need "tls h1 write" (tls/acr-tls-write c wire)))
+         (out (tls-read-all c1 "" (fx+ (net/acr-monotonic-ns) 5000000000))))
+    (tls/acr-tls-close c1)
+    out))
+
+;; HTTPS/1.1 has a loop of its own. HEAD for text and for a page gives the length of GET and no body, with each final
+;; status of sts, and the next answer on the same connection follows at once. An answer that only declares a length
+;; goes to HEAD only.
+(def- tls-h1-heads ((port i64) (pin str) (sts (list i64))) -> bool (!io !fs-ro)
+  (or (null sts)
+      (let* ((st (car sts)) (p (cat "/st/" (str st) "/"))
+             (two (tls-h1 port pin (cat (req1 "HEAD" (cat p "b") nil) (req1 "GET" "/plain" t))))
+             (cut (fx+ (string-find two "\r\n\r\n" 0) 4)))
+        (chk (cat "HTTPS/1.1 HEAD with status " (str st))
+          (and (head-only (tls-h1 port pin (req1 "HEAD" (cat p "b") t)) st 5)
+               (head-only (tls-h1 port pin (req1 "HEAD" (cat p "p") t)) st 8)
+               (head-only (tls-h1 port pin (req1 "HEAD" (cat p "l") t)) st 12)
+               (string-eq-at (tls-h1 port pin (req1 "GET" (cat p "l") t)) 0 "HTTP/1.1 500 ")
+               (fx> cut 4) (head-only (sub two 0 cut) st 5) (string-eq-at two cut "HTTP/1.1 200 OK\r\n")
+               (string-eq-at two (fx- (len two) 9) "\r\n\r\nhello")))
+        (tls-h1-heads port pin (cdr sts)))))
+
 ;; HTTPS/1.1 gets the same 103 block before its final response.
 (def- test-tls-h1 ((port i64) (pin str)) -> bool (!io !fs-ro)
-  (let* ((c (need "tls h1" (tls/acr-tls-connect-opts "127.0.0.1" port "localhost" (map 'pin pin 'alpn "http/1.1"))))
-         (c1 (need "tls h1 write" (tls/acr-tls-write c (req1 "GET" "/hints" t))))
-         (wire (tls-read-all c1 "" (fx+ (net/acr-monotonic-ns) 5000000000))))
+  (let ((wire (tls-h1 port pin (req1 "GET" "/hints" t))) (old (tls-h1 port pin "GET /hints HTTP/1.0\r\n\r\n")))
+    (tls-h1-heads port pin (list 200 201 404 500))
+    (chk "HTTPS/1.1 status that is not final"
+      (string-eq-at (tls-h1 port pin (req1 "GET" "/st/150/b" t)) 0 "HTTP/1.1 500 "))
+    (chk "HTTPS/1.0 never gets 103" (and (string-eq-at old 0 "HTTP/1.1 200 OK\r\n") (not (contains old " 103 "))))
     (chk "HTTPS/1.1 103 then 200" (and (string-eq-at wire 0 "HTTP/1.1 103 Early Hints\r\nlink: </app.css>")
                                        (contains wire "\r\n\r\nHTTP/1.1 200 OK\r\n") (contains wire "\r\n\r\nhinted")))))
 
@@ -578,7 +794,8 @@
               (c (need "h2 tls" (tls/acr-tls-connect-opts "127.0.0.1" port "localhost" (map 'pin pin 'alpn "h2"))))
               (split (need "h2 split" (gt/tls-split c)))
               (cl (need "h2 client" (h2/acr-h2-connect-transport (car split) "localhost" "https")))
-              (ok (and (test-h2-client cl) (test-h2-raw port pin) (test-h2-authority-live port pin) (test-tls-h1 port pin))))
+              (ok (and (test-h2-client cl) (all-h2-heads cl 100) (test-h2-raw port pin) (test-h2-hints port pin)
+                        (test-h2-authority-live port pin) (test-tls-h1 port pin))))
          (h2/acr-h2-close cl)
          (ts/tls-web-server-stop s)
          ok)))))
@@ -610,7 +827,9 @@
                      (chk "H3 HEAD empty body keeps 0" (equal (h3-cl he) "0"))
                      (chk "H3 RespHeadLen on GET -> 500" (fx= (h3/h3response-status bad) 500))
                      (chk "H3 drops early hints" (and (fx= (h3/h3response-status gh) 200) (equal (h3/h3response-body gh) "hinted")
-                                                      (equal (h3/h3-header-get (h3/h3response-headers gh) "link") ""))))))
+                                                      (equal (h3/h3-header-get (h3/h3response-headers gh) "link") "")
+                                                      (equal "" (h3/h3-header-get (h3/h3response-headers gh)
+                                                                                  ":early-hint")))))))
        (h3s/h3-client-close cl)
        (h3s/h3-server-stop s)
        ok))))
@@ -623,8 +842,13 @@
   (test-static-range)
   (test-range-field-units)
   (test-h3-finalize-units)
+  (all-h3-heads 100)
+  (all-h3-hints 100)
   (test-h2-authority-units)
-  (match (srv/web-server-start 0 (lambda ((q wt/WebReq) (e wt/ReqEnv)) -> wt/WebResp (reply q e)))
+  (match (srv/web-server-start-opts 0 (lambda ((q wt/WebReq) (e wt/ReqEnv)) -> wt/WebResp (reply q e))
+           (srv/web-opts-with-assets (srv/default-web-opts)
+             (map "a" (match (wt/verified-asset-create "/nowhere" "/a.txt" "text/plain; charset=utf-8" 7 "\"a\"" nil)
+                        ((res/Ok a) a) ((res/Err e) (error e))))))
     ((res/Err e) (error e))
     ((res/Ok w)
      (let ((port (srv/web-server-port w)))

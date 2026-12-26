@@ -297,7 +297,7 @@
               (chk (cat label "-code") (fx= (close-code-of f) want-code))))))))
 
 ;; Test > 1,024 cumulative raw frame bytes (171 x 6-byte empty masked Pong = 1,026 raw bytes) -> Close 1009,
-;; and client application text/binary data frames -> Close 1008.
+;; the same when the last frame has not come as a whole, and client application text/binary data frames -> Close 1008.
 (def- test-dev-reload-rx-cap ((port i64)) -> bool !io
   (let* ((empty-pong (match (ws/ws-encode-masked-frame t (ws/WS-OP-PONG) "1234" "") ((res/Ok s) s) (_ "")))
          (flood-wire (repeat-str empty-pong 171 nil))
@@ -305,6 +305,8 @@
          (bin-frame (match (ws/ws-encode-masked-frame t (ws/WS-OP-BIN) "5678" "hi") ((res/Ok s) s) (_ ""))))
     (and
       (expect-client-close-code "dr-raw-cap-1009" port flood-wire 1009)
+      (expect-client-close-code "dr-raw-cap-partial-1009" port
+                                (cat (repeat-str empty-pong 170 nil) (sub empty-pong 0 5)) 1009)
       (expect-client-close-code "dr-client-text-1008" port txt-frame 1008)
       (expect-client-close-code "dr-client-bin-1008" port bin-frame 1008))))
 
@@ -396,6 +398,46 @@
               (chk "dr-stop-close-1000-c2" stop-c2-ok)
               (chk "dr-immediate-rebind-fresh-sid" rebind-ok)))))))
 
+;; Send a valid upgrade request and return the socket without waiting for an answer.
+(def- connect-raw ((port i64)) -> i64 !io
+  (let* ((ps (str port)) (wire (build-ws-req "/__alien_dev/ws" (cat "127.0.0.1:" ps) (cat "http://127.0.0.1:" ps) "alien-dev-v1"))
+         (fd (or (net/acr-tcp-connect-opt "127.0.0.1" port 2000) (error "FAIL: connect-raw"))))
+    (tcp-write-all fd wire 0 (len wire) 2000)
+    fd))
+
+;; Join the hub as n clients one after the other and return the sockets, newest first.
+(def- join-n ((srv dr/DevReloadServer) (n i64) (k i64) (fds (list i64))) -> (list i64) (!io !actors)
+  (if (fx= k n) fds
+    (let ((c (connect-valid-client (dr/dev-reload-port srv))))
+      (chk (cat "dr-hub-client-" (str (fx+ k 1))) (wait-client-count srv (fx+ k 1) 200))
+      (join-n srv n (fx+ k 1) (cons (at c 0) fds)))))
+
+;; Close every socket of fds.
+(def- close-all ((fds (list i64))) -> bool !io
+  (if (null fds) t (progn (net/acr-tcp-close (car fds)) (close-all (cdr fds)))))
+
+;; The hub has room for 8 clients: a ninth is not counted, and a client that leaves makes room. After a failed build a
+;; new client gets the error and not the last good image.
+(def- test-dev-reload-hub () -> bool (!io !fs-ro !actors)
+  (match (dr/dev-reload-start-with 0 "alienpic" 1 "AMBCold")
+    ((res/Err e) (chk (cat "dr-hub-start: " e) nil))
+    ((res/Ok srv)
+     (let* ((fds (join-n srv 8 0 nil)) (ninth (connect-raw (dr/dev-reload-port srv))) (_w (recv-match ((:after 300) nil)))
+            (full (dr/dev-reload-client-count srv)) (_c (net/acr-tcp-close (car fds))) (left (wait-client-count srv 7 200))
+            (e (dr/dev-reload-publish-error srv "broken-build")) (c (connect-valid-client (dr/dev-reload-port srv)))
+            (dl (fx+ (net/acr-monotonic-ns) 2000000000))
+            (rest (match (read-ws-frame (at c 0) (at c 2) dl) ((res/Ok fr) (cdr fr)) ((res/Err m) (error (cat "FAIL: dr-hub hello: " m)))))
+            (next (match (read-ws-frame (at c 0) rest dl) ((res/Ok fr) (car fr)) ((res/Err m) (error (cat "FAIL: dr-hub second frame: " m))))))
+       (net/acr-tcp-close ninth)
+       (net/acr-tcp-close (at c 0))
+       (close-all (cdr fds))
+       (dr/dev-reload-stop srv)
+       (and (chk "dr-hub-eight-clients" (fx= full 8))
+            (chk "dr-hub-client-left" left)
+            (chk "dr-hub-error-counts" (and (fx= (car e) 2) (fx= (cdr e) 7)))
+            (chk "dr-hub-new-client-gets-the-error"
+              (and (fx= (ws/wsframedata-opcode next) (ws/WS-OP-TEXT)) (fx>= (string-find (ws/wsframedata-payload next) "broken-build" 0) 0))))))))
+
 ;; Verify duplicate Host headers, mismatched authority, and OOB u32-le offsets fail closed.
 (def- test-dev-reload-host-and-bounds () -> bool
   (let* ((base-hdrs (list (cons "origin" "http://localhost:8080") (cons "upgrade" "websocket")
@@ -423,6 +465,7 @@
   (and (test-profile-a-csp)
        (test-static-bundle)
        (test-dev-reload-host-and-bounds)
-       (test-dev-reload-live))
+       (test-dev-reload-live)
+       (test-dev-reload-hub))
   (print "slice_w_dev_reload_test: ALL PASS")
   0)

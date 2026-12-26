@@ -76,6 +76,22 @@
       (check "two Writer batches reclaim exactly the orphan fixtures" (and (fx= (fx+ (car p1) (car p2)) 67) (null (cdr p2))))
       (check "committed key remains" (equal (must-quiet "committed blob" (storage/storage-get! repo b 1 key)) "GIF89a")))))
 
+;; While an upload is in progress, its file and every newer one stay, although no row names them yet. The sweep takes
+;; them once the upload has ended without a row.
+(def- active-sweep-case ((repo mdl/MvcRepo) (b storage/StorageBackend) (root str) (hash str)) -> bool (!fs !fs-ro !io !actors !try)
+  (let* ((key (lambda ((gen str)) -> sc/ObjectKey (must-quiet "upload key" (sc/storage-object-key "t-1" hash gen))))
+         (now (key "0000000000000003"))
+         (newer (key "00000000000000f0"))
+         (path (lambda ((k sc/ObjectKey)) -> str (cat root "/" (sc/storage-object-path k))))
+         (sweep (lambda () -> i64 (must-quiet "active sweep" (storage/storage-local-sweep-orphans! repo b 1))))
+         (a (storage/storage-active-uploads b))
+         (ref (or (active/begin! a now) (error "FAIL: begin upload"))))
+    (check "write the files of two uploads" (and (bytes-write-file "one" (path now) 384) (bytes-write-file "two" (path newer) 384)))
+    (check "a sweep leaves an upload in progress and all newer ones" (fx= (sweep) 0))
+    (check "both files are there" (and (equal (read-file (path now)) "one") (equal (read-file (path newer)) "two")))
+    (check "end upload" (active/end! a ref))
+    (check "a later sweep takes both" (fx= (sweep) 2))))
+
 ;; Exercise durable per-tenant generations, authoritative authorization, tamper checks and exact orphan removal.
 (def- local-case ((repo mdl/MvcRepo) (root str)) -> bool (!fs !fs-ro !io !actors !try !exec)
   (let* ((p (sc/storage-default-policy)) (b (must-quiet "local root" (storage/storage-local-init root 4194304)))
@@ -101,6 +117,7 @@
     (check "not a directory" (res/err-p (storage/storage-local-init (cat root "/" (sc/storage-object-path k2)) 4194304)))
     (replacement-case repo b root k2)
     (paged-sweep-case repo b root k2)
+    (active-sweep-case repo b root (sc/objectkey-sha256-hex k2))
     (storage/storage-stop b)))
 
 ;; Hold a reservation until explicitly released or killed, optionally with an active object lease too.

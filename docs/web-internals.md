@@ -45,6 +45,8 @@ PATH="$PWD/build:$PATH" ./bench/verify/run_verify.aln --verify-acr-file bench/ve
 
 The gate checks the file, runs Lean with warnings treated as errors, and audits axiom reports. A missing Lean binary is not a pass.
 
+The Wave 6 to 8 suites below are models written by hand. They do not read the shipped code, so a change in the code cannot break them. The [guarantee map](designs/compiler/lean-coupling-remediation-design.md) lists the tests that check the code itself.
+
 Additional Lean 4 proof suites across [`bench/verify/web/`](../bench/verify/web/) bring the total to **925 public / 1,170 total** theorems (`0 sorry`, zero skipped proof steps inside Lean):
 
 - **Production-battery models ([`AlienWebWave6Safety.lean`](../bench/verify/web/AlienWebWave6Safety.lean), `make verify-wave6`):** **194** public theorems covering SSRF classification, webhook dual-key replay, telemetry cardinality, mail header CRLF safety, upload key containment, drain termination, and unified nonce allocation ([design](designs/web/alien-web-wave6-design.md)).
@@ -67,6 +69,12 @@ build/alien-runner web --full -j 4                       # standalone no-make ru
 
 Or run individual suites from the repository root. Pure suites build under `--caps none`; the others need `--acr`. Most headers also list `-O1`, `-O2` and `ALIEN_ACR_SIM_SEED` variants; keep `-O1` and `-O2` results identical.
 
+- **[`web_domain_test`](../tests/web/pure/web_domain_test.aln)**
+  - **Covers:** Whole input domains of small decisions: header bytes, webhook targets, conditional requests, rate limits and stream credit
+  - **Command:** `./build/alien --strict-types --caps none --lib-dir lib --file tests/web/pure/web_domain_test.aln --run main`
+- **[`web_words_test`](../tests/web/pure/web_words_test.aln)**, **[`web_rules_test`](../tests/web/pure/web_rules_test.aln)**
+  - **Covers:** Every length and place of the word-wise loops (escaping, routes, tokens), and rules over all small cases (JWT claims, token buckets, ranges, static files, answers to `HEAD`, WebSocket masks, outgoing requests)
+  - **Command:** `./build/alien --strict-types --caps none --lib-dir lib --file tests/web/pure/web_words_test.aln --run main`
 - **[`pure_web_test`](../tests/web/pure/pure_web_test.aln)**
   - **Covers:** Routing, HTML, middleware (JWT, cookies, CSRF, gzip), RPC projections
   - **Command:** `./build/alien --strict-types --caps none --lib-dir lib --file tests/web/pure/pure_web_test.aln --run main`

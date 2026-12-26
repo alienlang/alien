@@ -15,7 +15,7 @@
   (import datetime :as dt)
   (import db.types :as dbt)
   (import acr_net :as net)
-  (export StorageBackend storage-local-init storage-memory-init storage-s3-init storage-with-range-cap storage-stop
+  (export StorageBackend storage-active-uploads storage-local-init storage-memory-init storage-s3-init storage-with-range-cap storage-stop
     StoredBlob storedblob-key storedblob-filename storedblob-mime
     storage-upload-webreq! storage-stream-upload-fd! storage-get! storage-download! storage-download-range! storage-delete!
     StorageSweepCursor storage-local-sweep-page! storage-local-sweep-orphans!)
@@ -45,6 +45,9 @@
   ;; Extract the common upload and reader registry.
   (def- registry ((b StorageBackend)) -> active/ActiveUploads
     (match b ((LocalFsStore _ _ _ a) a) ((MemoryStore _ _ _ a) a) ((S3SigV4Store _ _ _ _ a) a)))
+
+  ;; Registry of the uploads in progress of b, for tests that hold one open during a sweep.
+  (def storage-active-uploads ((b StorageBackend)) -> active/ActiveUploads (registry b))
 
   ;; Return an lstat mode without following the leaf or accepting malformed metadata.
   (def- local-mode ((p str)) -> i64 (!fs-ro !try)

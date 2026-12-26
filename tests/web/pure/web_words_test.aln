@@ -1,0 +1,348 @@
+;;; tests/web/pure/web_words_test.aln -- Web code that looks at whole machine words, for every length and place
+;;; The HTML escapers, the lower-case fold and the router read 2, 4, 7, 8 or 16 bytes at a time and choose the way by
+;;; the length. A mistake in one of the ways shows only at some lengths and places, so each byte that matters stands at
+;;; each place of texts of all lengths here. The expected answers come from loops over single bytes.
+;;;   1. HTML text, attributes, user ids, JSON in a script, and addresses with all allowed and some other beginnings.
+;;;   2. Routes with names of 1 to 6 letters, numbers of up to 20 digits and texts, each with one other byte.
+;;;   3. CSRF tokens with one bit turned, origins of requests, PKCE verifiers, and weights of codings.
+
+(import result :as res)
+(import crypto :as crypto)
+(import web.html_escape :as esc)
+(import web.html :as html)
+(import web.types :as wt)
+(import web.router :as wr)
+(import web.http_cond :as hc)
+(import web.mw :as mw)
+(import web.auth :as auth)
+
+;; Abort with label unless ok holds.
+(def- check ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "web_words_test FAIL: " label))))
+
+;; n letters, and s with byte i replaced by b.
+(def- letters ((n i64)) -> str (if (fx= n 0) "" (cat (letters (fx- n 1)) (bytes-byte (fx+ 97 (fxmod n 26))))))
+(def- with-byte ((s str) (i i64) (b i64)) -> str (cat (sub s 0 i) (bytes-byte b) (sub s (fx+ i 1) (len s))))
+
+;; ---------------------------------------------------------------------------
+;; 1. HTML
+;; ---------------------------------------------------------------------------
+
+;; True for a control byte.
+(def- ctl ((b i64)) -> bool (or (fx< b 32) (fx= b 127)))
+
+;; Byte b as HTML shows it, or "" for a control byte when strip is true.
+(def- shown ((b i64) (strip bool)) -> str
+  (case b (38 "&amp;") (60 "&lt;") (62 "&gt;") (34 "&quot;") (39 "&#x27;")
+        (t (if (and strip (ctl b)) "" (bytes-byte b)))))
+
+;; All of s, byte by byte.
+(def- escaped ((s str) (i i64) (strip bool) (sb !strbuf)) -> str
+  (if (fx= i (len s)) (strbuf-to-str sb) (escaped s (fx+ i 1) strip (strbuf-push-str! sb (shown (byte s i) strip)))))
+
+;; True when s begins with p, whatever the case of its letters.
+(def- begins ((s str) (p str)) -> bool
+  (and (fx>= (len s) (len p)) (equal (lower (sub s 0 (len p)) 0) p)))
+
+;; s with small letters for A to Z.
+(def- lower ((s str) (i i64)) -> str
+  (if (fx= i (len s)) "" (let ((b (byte s i))) (cat (bytes-byte (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))
+                                                    (lower s (fx+ i 1))))))
+
+;; True when s has a control byte or a backslash.
+(def- bad-byte ((s str) (i i64)) -> bool
+  (and (fx< i (len s)) (or (ctl (byte s i)) (fx= (byte s i) 92) (bad-byte s (fx+ i 1)))))
+
+;; An address may be used when it has no bad byte and begins with https, http or mailto, with one slash, a dot path, a
+;; question mark or a hash sign.
+(def- address-ok ((u str)) -> bool
+  (and (not (bad-byte u 0)) (not (begins u "//"))
+       (or (begins u "https://") (begins u "http://") (begins u "mailto:") (begins u "/") (begins u "./")
+           (begins u "../") (begins u "#") (begins u "?"))))
+
+;; Every escaper on s.
+(def- check-text ((s str)) -> bool
+  (let ((text (escaped s 0 nil (strbuf-new 64))) (attr (escaped s 0 t (strbuf-new 64))))
+    (check (cat "text of " s)
+      (and (equal (esc/html-escape-text s) text) (equal (strbuf-to-str (esc/strbuf-push-html-text! (strbuf-new 16) s))
+                                                        text)
+           (fx= (esc/html-escaped-len s) (len text))))
+    (check (cat "attribute of " s) (and (equal (esc/html-escape-attr s) attr)
+                                        (equal (strbuf-to-str (esc/strbuf-push-html-attr! (strbuf-new 16) s)) attr)))
+    (check (cat "user id of " s) (equal (strbuf-to-str (esc/strbuf-push-user-id! (strbuf-new 16) s)) (cat "u-" attr)))
+    (check (cat "small letters of " s) (equal (wt/ascii-lower s) (lower s 0)))))
+
+;; Both writers of addresses on u.
+(def- check-address ((u str)) -> bool
+  (let ((ok (address-ok u)))
+    (check (cat "address " u)
+      (and (equal (esc/html-safe-url u) (if ok u "#blocked-url"))
+           (equal (strbuf-to-str (esc/strbuf-push-safe-url! (strbuf-new 16) u))
+                  (if ok (escaped u 0 nil (strbuf-new 64)) "#blocked-url"))))))
+
+;; Bytes that some escaper treats in its own way, and their neighbours.
+(def- telling () -> (list i64)
+  (list 0 9 10 31 32 33 34 35 38 39 40 46 47 59 60 61 62 63 64 65 90 91 92 93 96 126 127 128 191 226 255))
+
+;; Each byte of bs at place i of n letters, alone and behind all beginnings of addresses. A second special byte stands
+;; further back, so that the search goes on behind the first.
+(def- place ((bs (list i64)) (a str) (i i64)) -> bool
+  (or (null bs)
+      (let* ((s (with-byte a i (car bs))) (j (fxmod (fx+ (fx* i 5) (car bs)) (len a))))
+        (check-text s)
+        (check-text (with-byte s j 38))
+        (check-text (with-byte s j 31))
+        (starts (list "/" "https://" "http://" "mailto:" "./" "../" "#" "?" "HTTPS://" "hTtp://" "//" "" "javascript:"
+                      "https:/" "h") s)
+        (place (cdr bs) a i))))
+
+;; Address s behind each of ps.
+(def- starts ((ps (list str)) (s str)) -> bool
+  (or (null ps) (progn (check-address (cat (car ps) s)) (starts (cdr ps) s))))
+
+;; Texts of n bytes up to 72, over the steps at 8, 16, 32 and 64.
+(def- all-texts ((n i64) (i i64)) -> bool
+  (cond
+    ((fx> n 72) t)
+    ((fx= i n) (all-texts (fx+ n (if (fx< n 42) 1 5)) 0))
+    (t (place (telling) (letters n) i) (all-texts n (fx+ i 1)))))
+
+;; JSON inside a script: no angle bracket, no ampersand, and neither of the two line ends of JavaScript.
+(def- test-script () -> bool
+  (let* ((line (lambda ((b i64)) -> str (cat (bytes-byte 226) (bytes-byte 128) (bytes-byte b))))
+         (s (cat "\"<a>&" (line 168) (line 169) (line 170) "</script>\"")))
+    (check "JSON in a script"
+      (match (html/html-escape-json-script s)
+        ((res/Ok o) (equal o (cat "\"\\u003ca\\u003e\\u0026\\u2028\\u2029" (line 170) "\\u003c/script\\u003e\"")))
+        ((res/Err _) nil)))
+    (check "names that a page must keep"
+      (and (esc/html-reserved-dom-id-p "aw-x") (esc/html-reserved-dom-id-p "AW-x")
+           (esc/html-reserved-dom-id-p (cat "a" (bytes-byte 0) "w-x")) (esc/html-reserved-dom-id-p "Cookie")
+           (not (esc/html-reserved-dom-id-p "aw")) (not (esc/html-reserved-dom-id-p "u-aw-x"))))))
+
+;; ---------------------------------------------------------------------------
+;; 2. Routes
+;; ---------------------------------------------------------------------------
+
+;; Name k of a route, k letters that begin with a different one each.
+(def- name ((k i64)) -> str (sub (at (vec "" "a" "bc" "cde" "defg" "efghi" "fghijk") k) 0 k))
+
+;; Routes 1 to 6 of kind w: a number, a text, or a number, a name and a text behind the name.
+(def- router-of ((method str) (w i64)) -> wr/Router
+  (let* ((spec (lambda ((k i64)) -> wr/RouteSpec
+                 (wr/make-routespec method (cat "/" (name k)
+                                                (case w (0 "/:p<i64>") (1 "/:p<str>")
+                                                      (t (cat "/:p<i64>/" (name (fx- 7 k)) "/:q<str>")))) k))))
+    (match (wr/router-build (list (spec 1) (spec 2) (spec 3) (spec 4) (spec 5) (spec 6))) ((res/Ok r) r)
+      ((res/Err e) (error (wt/web-err-msg e))))))
+
+;; True when s is a number of 1 to 18 digits, and when it is one part of a path: not empty, no slash, no dot name.
+(def- number-ok ((s str) (i i64)) -> bool
+  (and (fx> (len s) 0) (fx<= (len s) 18)
+       (or (fx= i (len s)) (and (fx>= (byte s i) 48) (fx<= (byte s i) 57) (number-ok s (fx+ i 1))))))
+(def- part-ok ((s str)) -> bool (and (fx> (len s) 0) (not (equal s ".")) (not (equal s ".."))
+                                     (fx< (string-find s "/" 0) 0)))
+
+;; The router finds route k with the parameters ps on path, or nothing when k is 0. With HEAD it answers the same.
+(def- finds ((r wr/Router) (path str) (k i64) (ps (list str))) -> bool
+  (let ((ok (lambda ((o wr/RouteOutcome)) -> bool
+              (match o
+                ((wr/RouteHit m) (and (fx= (wr/routematch-id m) k) (fx= (len (wr/routematch-params m)) (len ps))
+                                      (equal (cdr (at (wr/routematch-params m) 0)) (car ps))
+                                      (or (null (cdr ps)) (equal (cdr (at (wr/routematch-params m) 1))
+                                                            (car (cdr ps))))))
+                (_ (fx= k 0))))))
+    (check (cat "route of " path) (and (funcall ok (wr/router-match r "GET" path))
+                                       (funcall ok (wr/router-match-with-head r "HEAD" path))))))
+
+;; Paths of route k of all kinds with the number d and the text s.
+(def- paths ((rs (vec wr/Router)) (k i64) (d str) (s str)) -> bool
+  (let ((num (number-ok d 0)) (part (part-ok s)) (head (cat "/" (name k) "/")) (mid (cat "/" (name (fx- 7 k)) "/")))
+    (finds (at rs 0) (cat head d) (if num k 0) (list d))
+    (finds (at rs 1) (cat head s) (if part k 0) (list s))
+    (finds (at rs 2) (cat head d mid s) (if (and num part) k 0) (list d s))))
+
+;; Numbers of n digits and texts of n letters with one of bs at place i.
+(def- odd-parts ((rs (vec wr/Router)) (k i64) (n i64) (i i64) (bs (list i64))) -> bool
+  (or (null bs)
+      (let ((d (sub "12345678901234567890123" 0 n)))
+        (paths rs k (with-byte d i (car bs)) "ok")
+        (paths rs k "7" (with-byte (letters n) i (car bs)))
+        (odd-parts rs k n i (cdr bs)))))
+
+;; Texts of dots and slashes: only . and .. are no names, and a slash begins another part.
+(def- dots ((rs (vec wr/Router)) (k i64) (xs (list str))) -> bool
+  (or (null xs) (progn (paths rs k "7" (car xs)) (dots rs k (cdr xs)))))
+
+;; Routes that are for another method alone find the same texts, and nobody finds them with GET.
+(def- other-methods ((ms (list str)) (xs (list str))) -> bool
+  (cond
+    ((null ms) t)
+    ((null xs) (other-methods (cdr ms) (list "." ".." "..." ".a" "a" "/" "/a" "a/" "")))
+    (t (let* ((m (car ms)) (r (router-of m 1)) (path (cat "/" (name 3) "/" (car xs))) (k (if (part-ok (car xs)) 3 0))
+              (id (lambda ((o wr/RouteOutcome)) -> i64 (match o ((wr/RouteHit h) (wr/routematch-id h)) (_ 0)))))
+         (check (cat m " route of " path)
+           (and (fx= (funcall id (wr/router-match r m path)) k)
+                (fx= (funcall id (wr/router-match-with-head r m path)) k)
+                (fx= (funcall id (wr/router-match-with-head r "GET" path)) 0)))
+         (if (null (cdr xs)) (other-methods (cdr ms) nil) (other-methods ms (cdr xs)))))))
+
+;; Every place of parts of up to 20 bytes, and every byte of the names changed.
+(def- all-paths ((rs (vec wr/Router)) (k i64) (n i64) (i i64)) -> bool
+  (cond
+    ((fx= k 7) t)
+    ((fx= n 21) (all-paths rs (fx+ k 1) 0 0))
+    ((fx>= i n) (paths rs k (sub "12345678901234567890123" 0 n) (letters n))
+     (dots rs k (list "." ".." "..." ".a" "a." "..a" "/" "/a" "a/" "//")) (all-paths rs k (fx+ n 1) 0))
+    (t (odd-parts rs k n i (list 0 45 46 47 48 57 58 97 127 128 175 255)) (all-paths rs k n (fx+ i 1)))))
+(def- all-names ((rs (vec wr/Router)) (k i64) (i i64)) -> bool
+  (cond
+    ((fx= k 7) t)
+    ((fx= i k) (all-names rs (fx+ k 1) 0))
+    (t (let* ((n1 (with-byte (name k) i 122)) (n2 (name (fx- 7 k))) (j (fxmod i (len n2))))
+         (finds (at rs 0) (cat "/" n1 "/7") 0 nil) (finds (at rs 1) (cat "/" n1 "/x") 0 nil)
+         (finds (at rs 2) (cat "/" n1 "/7/" n2 "/x") 0 nil)
+         (finds (at rs 2) (cat "/" (name k) "/7/" (with-byte n2 j 122) "/x") 0 nil)
+         (all-names rs k (fx+ i 1))))))
+
+;; Paths that are written in another way than the route: a slash at the end, two slashes, dots.
+(def- test-odd-paths ((rs (vec wr/Router))) -> bool
+  (let ((none (lambda ((w i64) (p str)) -> bool (finds (at rs w) p 0 nil))))
+    (and (none 0 "/a/7/") (none 0 "//a/7") (none 0 "/a//7") (none 0 "/a") (none 0 "a/7") (none 0 "") (none 0 "/")
+         (none 1 "/a/x/") (none 1 "/a/./x") (none 1 "/x/../a/x")
+         (none 2 "/a/7/fghijk/x/") (none 2 "/a/7//fghijk/x") (none 2 "/a/7/fghijk") (none 2 "/a/7/fghijk/"))))
+
+;; ---------------------------------------------------------------------------
+;; 3. Tokens
+;; ---------------------------------------------------------------------------
+
+;; Bytes of base64 text, and back.
+(def- decoded ((s str)) -> str (match (crypto/base64url-nopad-decode s) ((res/Ok x) x)
+                                 ((res/Err _) (error "web_words_test FAIL: base64"))))
+
+;; n zero bytes.
+(def- zeros ((n i64)) -> str (if (fx= n 0) "" (cat (bytes-byte 0) (zeros (fx- n 1)))))
+
+;; A request may change something when its one Origin is the page's own, or without Origin when the browser says that it
+;; comes from the same origin. Each header counts once only, even when it says the same twice.
+(def- test-origin () -> bool
+  (let* ((o "https://a.test") (evil "https://b.test")
+         (ok (lambda ((hs (list (pair str str)))) -> bool
+               (mw/req-origin-same-p (wt/make-webreq (wt/ProtoH1) "POST" "/" "" "a.test" hs (vec) (wt/ReqEmpty)
+                                                     "127.0.0.1" "" 0 "") o)))
+         (h (lambda ((v str)) -> (pair str str) (cons "Origin" v)))
+         (site (lambda ((v str)) -> (pair str str) (cons "Sec-Fetch-Site" v))))
+    (check "origins that may" (and (ok (list (h o))) (ok (list (cons "origin" o) (site "same-origin")))
+                                   (ok (list (site "same-origin") (cons "x-other" "1")))))
+    (check "origins that may not"
+      (not (or (ok nil) (ok (list (h evil))) (ok (list (h "null"))) (ok (list (h ""))) (ok (list (h o) (h o)))
+               (ok (list (h o) (h evil))) (ok (list (h evil) (h o)))
+               (ok (list (h o) (site "cross-site"))) (ok (list (site "same-site"))) (ok (list (site "none")))
+               (ok (list (site "same-origin") (site "same-origin")))
+               (ok (list (h evil) (site "same-origin"))))))
+    (check "a page without an origin of its own"
+      (let ((r (wt/make-webreq (wt/ProtoH1) "POST" "/" "" "a.test" (list (h "null") (site "same-origin")) (vec)
+                               (wt/ReqEmpty) "127.0.0.1" "" 0 "")))
+        (not (or (mw/req-origin-same-p r "null") (mw/req-origin-same-p r "")))))))
+
+;; Token raw with bit k turned is refused.
+(def- all-bits ((secret str) (raw str) (k i64)) -> bool
+  (or (fx= k 512)
+      (let ((i (fx/ k 8)))
+        (check (cat "a token with bit " (str k) " turned")
+          (not (mw/csrf-verify-token secret "session"
+                                     (crypto/base64url-nopad-encode (with-byte raw i
+                                                                      (fxxor (byte raw i) (fxshl 1 (fxmod k 8))))))))
+        (all-bits secret raw (fx+ k 1)))))
+
+;; A token is good for its secret and session only, looks different under each mask, and stays good under a new one.
+(def- test-csrf () -> bool
+  (let* ((secret (letters 32)) (other (with-byte secret 31 48)) (m1 (letters 32)) (m2 (with-byte m1 9 1))
+         (make (lambda ((m str)) -> str (match (mw/csrf-make-token secret "session" m) ((res/Ok x) x)
+                                          ((res/Err e) (error e))))) (t1 (make m1)))
+    (check "a good token" (and (mw/csrf-verify-token secret "session" t1)
+                               (mw/csrf-verify-token secret "session" (make m2)) (not (equal t1 (make m2)))))
+    (check "another secret or session"
+           (not (or (mw/csrf-verify-token other "session" t1) (mw/csrf-verify-token secret "session2" t1)
+                    (mw/csrf-verify-token secret "" t1))))
+    ;; Somebody who knows how tokens are made cannot use one for no session at all.
+    (check "a token for an empty session"
+      (not (mw/csrf-verify-token secret ""
+                                 (crypto/base64url-nopad-encode (cat (zeros 32)
+                                                                  (crypto/hmac-sha256 secret "aw-csrf-v1|"))))))
+    (check "such a token for a session is a good one"
+      (mw/csrf-verify-token secret "session"
+                            (crypto/base64url-nopad-encode (cat (zeros 32)
+                                                             (crypto/hmac-sha256 secret "aw-csrf-v1|session")))))
+    (check "a new mask" (let ((x (mw/csrf-verify-and-remask secret "session" t1 m2)))
+                          (and (not (null x)) (equal x (make m2)))))
+    (check "a short or long token"
+           (not (or (mw/csrf-verify-token secret "session" "")
+                    (mw/csrf-verify-token secret "session" (crypto/base64url-nopad-encode (sub (decoded t1) 0 63)))
+                                            (mw/csrf-verify-token secret "session"
+                                              (crypto/base64url-nopad-encode (cat (decoded t1) "x"))))))
+    (all-bits secret (decoded t1) 0)))
+
+;; Every byte at the first, a middle and the last place of a PKCE verifier: letters, digits and four signs (RFC 7636).
+(def- all-verifiers ((b i64)) -> bool
+  (or (fx= b 256)
+      (let* ((v (letters 43)) (ok (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 65) (fx<= b 90))
+                                      (and (fx>= b 97) (fx<= b 122)) (fx= b 45) (fx= b 46) (fx= b 95) (fx= b 126)))
+             (one (lambda ((i i64)) -> bool (eq (auth/pkce-verifier-valid-p (with-byte v i b)) ok))))
+        (check (cat "PKCE byte " (str b)) (and (one 0) (one 20) (one 42)))
+        (all-verifiers (fx+ b 1)))))
+
+;; Sizes of a verifier, and its challenge with one letter changed.
+(def- all-challenges ((c str) (i i64)) -> bool
+  (or (fx= i (len c))
+      (progn (check (cat "a challenge changed at " (str i))
+                    (not (auth/pkce-verify-s256 (letters 43) (with-byte c i (if (fx= (byte c i) 65) 66 65)))))
+                    (all-challenges c (fx+ i 1)))))
+(def- test-pkce () -> bool
+  (let ((v (letters 43)))
+    (check "sizes of a verifier" (and (not (auth/pkce-verifier-valid-p (letters 42))) (auth/pkce-verifier-valid-p v)
+                                      (auth/pkce-verifier-valid-p (letters 128))
+                                      (not (auth/pkce-verifier-valid-p (letters 129)))))
+    (match (auth/pkce-code-challenge-s256 v)
+      ((res/Ok c) (check "its own challenge" (auth/pkce-verify-s256 v c)) (all-challenges c 0))
+      ((res/Err e) (error e)))))
+
+;; A coding is chosen only with a weight above 0: 0 to 1 with at most three decimals (RFC 9110 Section 12.4.2). A weight
+;; that is no such number refuses the coding, also beside a star.
+(def- weights ((xs (list (pair str bool)))) -> bool
+  (or (null xs)
+      (let* ((w (car (car xs))) (on (cdr (car xs)))
+             (br (lambda ((line str)) -> bool (match (hc/ae-negotiate (hc/ae-parse (list line)) (list (hc/CodingBr)))
+                                                ((hc/CodingBr) t) (_ nil))))
+             (gz (lambda ((line str)) -> bool
+                   (match (hc/ae-negotiate (hc/ae-parse (list line)) (list (hc/CodingGzip) (hc/CodingBr)))
+                     ((hc/CodingGzip) t) (_ nil)))))
+        (check (cat "weight " w) (and (eq (br (cat "br;q=" w)) on) (eq (br (cat "BR ; Q=" w ", identity;q=0")) on)
+                                      (eq (br (cat "*, br;q=" w ", identity;q=0")) on)
+                                      (eq (gz (cat "br;q=0, gzip;q=" w)) on) (eq (br (cat "*;q=" w ", identity;q=0"))
+                                                                               on)))
+        (weights (cdr xs)))))
+(def- test-weights () -> bool
+  (weights (list (cons "1" t) (cons "1." t) (cons "1.0" t) (cons "1.000" t) (cons "0.001" t) (cons "0.01" t)
+                 (cons "0.1" t) (cons "0.999" t) (cons "0" nil) (cons "0." nil)
+                 (cons "0.0" nil) (cons "0.000" nil) (cons "" nil) (cons "." nil) (cons ".5" nil) (cons "00.5" nil)
+                 (cons "2" nil) (cons "1.001" nil) (cons "0.0001" nil)
+                 (cons "0.5x" nil) (cons "0,5" nil) (cons "-1" nil) (cons "0.5;x" nil))))
+
+;; Entry point: 42 when everything holds.
+(def main () -> i64
+  (check-text "")
+  (check-address "")
+  (all-texts 1 0)
+  (test-script)
+  (let ((rs (vec (router-of "GET" 0) (router-of "GET" 1) (router-of "GET" 2))))
+    (all-paths rs 1 0 0)
+    (all-names rs 1 0)
+    (test-odd-paths rs))
+  (test-csrf)
+  (test-origin)
+  (other-methods (list "HEAD" "POST" "DELETE") (list "." ".." "a"))
+  (all-verifiers 0)
+  (test-pkce)
+  (test-weights)
+  42)

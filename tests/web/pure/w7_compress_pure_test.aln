@@ -36,6 +36,63 @@
           ((cc/CompressSkip why eligible) (and (not eligible) (match why ((cc/SkipFloor) t) (_ nil)))) (_ nil)))
       (markers (cdr xs) p g env))))
 
+;; What compress-decide does with a request of method and hs and an answer r: applies, or the reason why not.
+(def- verdict ((method str) (hs (list (pair str str))) (r wt/WebResp)) -> str
+  (match (cc/compress-decide (plan (cc/EtagWeaken)) (cc/CompressPublic "public")
+                             (req method "/a" (cons (cons "Accept-Encoding" "gzip") hs) (wt/ReqEmpty))
+           (wt/make-reqenv 0 0 "" nil "" "") r)
+    ((cc/CompressApply _) "yes")
+    ((cc/CompressSkip why _) (match why ((cc/SkipMethodOrRange) "range") ((cc/SkipEncoded) "encoded")
+                               ((cc/SkipFloor) "floor") ((cc/SkipPrivate) "private") (_ "other")))))
+
+;; r with one trailer.
+(def- trailing ((r wt/WebResp) (k str) (v str)) -> wt/WebResp
+  (wt/make-webresp (wt/webresp-status r) (wt/webresp-headers r) (list (cons k v)) (wt/webresp-body r)
+                   (wt/webresp-raw-html-unsafe r)))
+
+;; Parts, encoded answers and other methods are never compressed, for each sign alone. Fields that carry a secret or a
+;; cookie count behind the body too.
+(def- test-never () -> bool
+  (let* ((r (wt/resp-text 200 (b/repeat-byte 65 1024)))
+         (st (lambda ((n i64)) -> wt/WebResp (wt/resp-text n (b/repeat-byte 65 1024)))))
+    (and (chk "an answer that may be compressed"
+              (and (equal (verdict "GET" nil r) "yes") (equal (verdict "HEAD" nil r) "yes")
+                   (equal (verdict "GET" (list (cons "X-A" "1")) (trailing r "x-a" "1")) "yes")))
+         (chk "a request for a part" (equal (verdict "GET" (list (cons "Range" "bytes=0-1")) r) "range"))
+         (chk "a condition on a part" (equal (verdict "GET" (list (cons "If-Range" "\"x\"")) r) "range"))
+         (chk "status 206" (equal (verdict "GET" nil (st 206)) "range"))
+         (chk "an answer with Content-Range"
+              (equal (verdict "GET" nil (wt/resp-with-header r "Content-Range" "bytes 0-1023/2048")) "range"))
+         (chk "answers without a body" (and (equal (verdict "GET" nil (st 204)) "range")
+                                            (equal (verdict "GET" nil (st 304)) "range")))
+         (chk "other methods" (and (equal (verdict "POST" nil r) "range") (equal (verdict "PUT" nil r) "range")
+                                   (equal (verdict "DELETE" nil r) "range")))
+         (chk "an encoded answer" (and (equal (verdict "GET" nil (wt/resp-with-header r "Content-Encoding" "gzip"))
+                                              "encoded")
+                                              (equal (verdict "GET" nil (wt/resp-with-header r "content-encoding" "br"))
+                                                     "encoded")))
+         (chk "a secret behind the body" (and (equal (verdict "GET" nil (trailing r "X-CSRF-Token" "a")) "floor")
+                                              (equal (verdict "GET" nil (trailing r "x-aw-grant" "a")) "floor")
+                                              (equal (verdict "GET" nil (trailing r "Set-Cookie" "a=b")) "floor")
+                                              (equal (verdict "GET" nil (trailing r "Cache-Control" "no-transform"))
+                                                     "floor")))
+         (chk "a private answer" (and (equal (verdict "GET" nil (wt/resp-with-header r "Cache-Control" "no-store"))
+                                             "private")
+                                             (equal (verdict "GET" nil (trailing r "Cache-Control" "private"))
+                                                    "private"))))))
+
+;; An answer to HEAD that only declares a length is no answer with that many bytes: it is not compressed, and its tag is
+;; not compared, since nobody checked that it belongs to those bytes.
+(def- test-declared () -> bool
+  (let* ((r (wt/make-webresp 200 (list (cons "content-type" "text/plain; charset=utf-8")) nil (wt/RespHeadLen 1024)
+                             nil))
+         (q (req "HEAD" "/a" (list (cons "If-None-Match" "\"x\"")) (wt/ReqEmpty)))
+         (out (cnd/conditional-select (hc/EtagGenStrong 4096) q (wt/resp-with-header r "ETag" "\"x\""))))
+    (and (chk "a declared length is not compressed" (equal (verdict "HEAD" nil r) "other"))
+         (chk "the answer stays as it is, without the tag"
+           (and (fx= (wt/webresp-status out) 200) (null (hd out "etag"))
+                (match (wt/webresp-body out) ((wt/RespHeadLen n) (fx= n 1024)) (_ nil)))))))
+
 ;; Check head certification, method qualification, and non-overridable sensitivity.
 (def- test-policy () -> bool
   (let* ((env (wt/make-reqenv 0 0 "" nil "" "")) (p (plan (cc/EtagWeaken)))
@@ -185,6 +242,7 @@
 
 ;; Pure entry point compiled independently at both optimization levels.
 (def main () -> str
-  (if (and (test-policy) (test-selection) (test-forbidden-stacks) (test-apply) (test-level-tags)
+  (if (and (test-policy) (test-never) (test-declared) (test-selection) (test-forbidden-stacks) (test-apply)
+           (test-level-tags)
            (encoder-call-probe 0) (encoder-call-probe 1) (encoder-call-probe 2))
     "PASS w7_compress_pure_test" (error "FAIL w7_compress_pure_test")))

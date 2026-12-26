@@ -1,0 +1,404 @@
+;;; tests/web/pure/web_rules_test.aln -- Rules of the web layer over all small cases, against rules written here
+;;; Every group below had one test case or none for some of its rules, so that a removed check went unnoticed:
+;;;   1. JWT: audience, issuer, the header fields that would name another key, and the types of the claims.
+;;;   2. Token buckets: seeded requests against a bucket on whole numbers and a plain list of names.
+;;;   3. Entity tags with every byte, two weights for one coding, all small ranges, and If-Range.
+;;;   4. Static files: headers of each kind of answer, and which paths may be kept. Policies for good and bad nonces.
+;;; Answers
+;;;      to HEAD and links sent ahead, for every status.
+;;;   5. WebSocket masks with four different bytes, over all steps of the length.
+;;;   6. Outgoing requests: names of hosts, which statuses are tried again, and reservations.
+
+(import result :as res)
+(import crypto :as crypto)
+(import web.types :as wt)
+(import web.auth :as auth)
+(import web.h1 :as h1)
+(import web.html :as html)
+(import web.http_cond :as hc)
+(import web.mw :as mw)
+(import web.static_bundle :as sb)
+(import web.ws :as ws)
+(import web.webhook_core :as wh)
+(import web.client_core :as cc)
+
+;; Abort with label unless ok holds.
+(def- check ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "web_rules_test FAIL: " label))))
+
+;; True for a success.
+(def- (good a) ((r (res/Result a str))) -> bool (match r ((res/Ok _) t) ((res/Err _) nil)))
+
+;; Byte b repeated n times.
+(def- fill ((n i64) (b i64)) -> str (strbuf-to-str (fill-loop n b (strbuf-new (fx+ n 1)))))
+(def- fill-loop ((n i64) (b i64) (sb !strbuf)) -> !strbuf
+  (if (fx= n 0) sb (fill-loop (fx- n 1) b (strbuf-push-byte! sb b))))
+
+;; ---------------------------------------------------------------------------
+;; 1. JWT
+;; ---------------------------------------------------------------------------
+
+;; Token with a header and claims of our choice, signed with secret.
+(def- token ((secret str) (head str) (claims str)) -> str
+  (let ((s (cat (crypto/base64url-nopad-encode head) "." (crypto/base64url-nopad-encode claims))))
+    (cat s "." (crypto/base64url-nopad-encode (crypto/hmac-sha256 secret s)))))
+
+;; Claims x beside a valid end.
+(def- test-jwt () -> bool
+  (let* ((k (fill 32 107)) (plain "{\"alg\":\"HS256\"}")
+         (ok (lambda ((x str) (iss (? str)) (aud (? str))) -> bool
+               (good (auth/jwt-verify-hs256 k (token k plain (cat "{\"exp\":2000" x "}")) 1500 iss aud))))
+         (head (lambda ((x str)) -> bool
+                 (good (auth/jwt-verify-hs256 k (token k (cat "{\"alg\":\"HS256\"" x "}") "{\"exp\":2000}") 1500 nil
+                                              nil)))))
+    (check "audiences"
+      (and (ok ",\"aud\":\"a\"" nil "a") (ok ",\"aud\":[\"a\",\"b\"]" nil "a") (ok ",\"aud\":[\"b\",\"a\"]" nil "a")
+           (ok ",\"aud\":[\"b\",\"a\",\"c\"]" nil "a") (ok ",\"aud\":\"a\"" nil nil)
+           (not (ok "" nil "a")) (not (ok ",\"aud\":\"b\"" nil "a")) (not (ok ",\"aud\":[]" nil "a"))
+           (not (ok ",\"aud\":[\"b\",\"c\"]" nil "a"))
+           (not (ok ",\"aud\":[\"a\",7]" nil "a")) (not (ok ",\"aud\":[7]" nil nil)) (not (ok ",\"aud\":7" nil nil))
+           (not (ok ",\"aud\":{}" nil nil))))
+    (check "issuers"
+      (and (ok ",\"iss\":\"i\"" "i" nil) (ok ",\"iss\":\"i\"" nil nil) (ok "" nil nil) (not (ok "" "i" nil))
+           (not (ok ",\"iss\":\"j\"" "i" nil)) (not (ok ",\"iss\":7" nil nil)) (not (ok ",\"iss\":\"\"" "i" nil))))
+    (check "subjects and times" (and (ok ",\"sub\":\"s\",\"iat\":7,\"nbf\":1500" nil nil)
+                                     (not (ok ",\"sub\":7" nil nil)) (not (ok ",\"iat\":\"7\"" nil nil))
+                                     (not (ok ",\"iat\":[]" nil nil)) (not (ok ",\"nbf\":\"7\"" nil nil))
+                                     (not (ok ",\"nbf\":1501" nil nil))))
+    (check "a header without the names of other keys"
+      (and (head "") (head ",\"typ\":\"JWT\",\"kid\":\"1\"") (not (head ",\"jku\":\"https://a.test\""))
+           (not (head ",\"jwk\":{}")) (not (head ",\"x5u\":\"u\"")) (not (head ",\"x5c\":[]"))
+           (not (head ",\"crit\":[\"exp\"]")) (not (head ",\"b64\":false")) (not (head ",\"kid\":7"))
+           (not (head ",\"typ\":7"))))))
+
+;; ---------------------------------------------------------------------------
+;; 2. Token buckets
+;; ---------------------------------------------------------------------------
+
+;; One bucket of the list model: name, thousandths of tokens, time of the last look. Oldest first.
+(type Bk (tuple str i64 i64))
+
+;; Next state of the generator, 31 bits, and a number in [0, n) from it.
+(def- next-seed ((s i64)) -> i64 (fxand (fx+ (fx* s 1103515245) 12345) 2147483647))
+(def- pick ((s i64) (n i64)) -> i64 (fxmod (fxshr s 9) n))
+
+;; Bucket k of xs, or nil, and xs with it replaced by b.
+(def- find-bk ((xs (list Bk)) (k str)) -> (? Bk)
+  (cond ((null xs) nil) ((equal (at (car xs) 0) k) (car xs)) (t (find-bk (cdr xs) k))))
+(def- set-bk ((xs (list Bk)) (b Bk)) -> (list Bk)
+  (cond ((null xs) (list b)) ((equal (at (car xs) 0) (at b 0)) (cons b (cdr xs)))
+    (t (cons (car xs) (set-bk (cdr xs) b)))))
+
+;; n requests: at most 4 tokens, 3 more in a second, room for 3 of 6 names. The first name goes when a fourth comes.
+;; Time may step back, which gives nothing, and a request may cost nothing, less than nothing, or more than fits.
+(def- buckets ((rl auth/RateLimiter) (xs (list Bk)) (now i64) (s i64) (n i64)) -> bool
+  (or (fx= n 0)
+      (let* ((s1 (next-seed s)) (s2 (next-seed s1)) (s3 (next-seed s2)) (k (cat "k" (str (pick s1 6))))
+             (t1 (fx+ now (fx- (pick s2 900) 150))) (cost (fx- (pick s3 7) 1))
+             (old (find-bk xs k)) (prev (if (null old) t1 (at old 2))) (seen (if (fx> t1 prev) t1 prev))
+             (full (if (null old) 4000 (fx+ (at old 1) (fx* 3 (fx- seen prev))))) (have (if (fx> full 4000) 4000 full))
+             (need (fx* 1000 (cond ((fx< cost 0) 0) ((fx> cost 4) 5) (t cost))))
+             (ok (fx>= have need)) (left (if ok (fx- have need) have))
+             (kept (if (and (null old) (fx= (len xs) 3)) (cdr xs) xs)) (ys (set-bk kept (vec k left seen)))
+             (r (auth/rate-limiter-check rl k t1 cost)) (rl1 (auth/ratelimitres-limiter r)))
+        (check (cat "request of " k " for " (str cost) " at " (str t1))
+          (and (eq (auth/ratelimitres-allowed r) ok) (fx= (auth/ratelimitres-remaining r) (fx/ left 1000))
+               (fx= (auth/ratelimitres-retry-after-ms r) (if ok 0 (fx/ (fx+ (fx- need have) 2) 3)))))
+        (check "the names that are kept" (and (fx= (len (auth/ratelimiter-buckets rl1)) (len ys))
+                                              (all-in ys (auth/ratelimiter-buckets rl1))))
+        (buckets rl1 ys t1 s3 (fx- n 1)))))
+
+;; Every bucket of xs is in m with the same tokens and time.
+(def- all-in ((xs (list Bk)) (m (map str auth/RateBucket))) -> bool
+  (or (null xs)
+      (let ((b (get m (at (car xs) 0)))) (and (not (null b)) (fx= (auth/ratebucket-tokens-milli b) (at (car xs) 1))
+                                              (fx= (auth/ratebucket-last-ms b) (at (car xs) 2)) (all-in (cdr xs) m)))))
+
+;; Seeds s .. 1.
+(def- all-buckets ((s i64)) -> bool
+  (or (fx= s 0)
+      (match (auth/rate-limiter-new (auth/make-ratelimitcfg 4 3 3))
+        ((res/Ok rl) (buckets rl nil 5000 (fx* s 7919) 400) (all-buckets (fx- s 1))) ((res/Err e) (error e)))))
+
+;; ---------------------------------------------------------------------------
+;; 3. Tags, weights and ranges
+;; ---------------------------------------------------------------------------
+
+;; Byte b inside an entity tag: visible bytes but no quote, and all from 128 on (RFC 9110 Section 8.8.3).
+(def- all-tags ((b i64)) -> bool
+  (or (fx= b 256)
+      (let ((ok (or (fx= b 33) (and (fx>= b 35) (fx<= b 126)) (fx>= b 128))) (x (bytes-byte b)))
+        (check (cat "tag byte " (str b))
+          (and (eq (not (null (hc/etag-parse (cat "\"a" x "b\"")))) ok)
+               (eq (not (null (hc/etag-parse (cat "W/\"" x "\"")))) ok)))
+        (all-tags (fx+ b 1)))))
+
+;; A coding that is named twice has the lower weight. If-Range needs one strong tag that is the current one.
+(def- test-twice () -> bool
+  (let ((br (lambda ((lines (list str))) -> bool (match (hc/ae-negotiate (hc/ae-parse lines) (list (hc/CodingBr)))
+                                                   ((hc/CodingBr) t) (_ nil))))
+        (may (lambda ((lines (list str))) -> bool (hc/if-range-permits-p lines "\"x\""))))
+    (check "a coding named twice" (and (br (list "br, br;q=0.5")) (not (br (list "br;q=1, br;q=0")))
+                                       (not (br (list "br;q=0, br;q=1"))) (not (br (list "br" "br;q=0")))
+                                       (not (br (list "br;q=0" "br")))))
+    (check "If-Range" (and (may nil) (may (list "\"x\"")) (not (may (list "\"x\"" "\"x\"")))
+                           (not (may (list "W/\"x\""))) (not (may (list "\"y\""))) (not (may (list "x")))
+                           (not (may (list "Thu, 01 Jan 1970 00:00:00 GMT")))
+                           (not (hc/if-range-permits-p (list "W/\"x\"") "W/\"x\""))
+                           (not (hc/if-range-permits-p (list "\"x\"") "W/\"x\""))))))
+
+;; What a range must give of total bytes: 0 all of it, -1 nothing that fits, else start * 100 + end + 1.
+(def- outcome ((hdr str) (total i64)) -> i64
+  (match (hc/range-select hdr total) ((hc/RangeNone) 0) ((hc/RangeNotSatisfiable) -1)
+    ((hc/RangeOk a b) (fx+ (fx* a 100) (fx+ b 1)))))
+
+;; bytes=a-b, bytes=a- and bytes=-b for a and b up to 8 of 0 to 7 bytes. k counts them.
+(def- all-ranges ((k i64)) -> bool
+  (or (fx= k 648)
+      (let* ((a (fxmod k 9)) (b (fxmod (fx/ k 9) 9)) (total (fx/ k 81)) (last (fx- total 1)))
+        (check (cat "range " (str a) "-" (str b) " of " (str total))
+          (and (fx= (outcome (cat "bytes=" (str a) "-" (str b)) total)
+                    (cond ((fx> a b) 0) ((fx>= a total) -1) (t (fx+ (fx* a 100) (fx+ (if (fx> b last) last b) 1)))))
+               (eq (null (hc/range-spec-parse (cat "bytes=" (str a) "-" (str b)))) (fx> a b))
+               (fx= (outcome (cat "Bytes=" (str a) "-") total) (if (fx>= a total) -1 (fx+ (fx* a 100) total)))
+               (fx= (outcome (cat "bytes=-" (str b)) total)
+                    (cond ((fx= b 0) -1) ((fx= total 0) 0)
+                      (t (fx+ (fx* 100 (if (fx>= b total) 0 (fx- total b))) total))))))
+        (all-ranges (fx+ k 1)))))
+
+;; Fields that are no single range of bytes are as if they were not there.
+(def- no-ranges ((xs (list str))) -> bool
+  (or (null xs) (progn (check (cat "no range: " (car xs)) (fx= (outcome (car xs) 10) 0)) (no-ranges (cdr xs)))))
+
+;; ---------------------------------------------------------------------------
+;; 4. Static files
+;; ---------------------------------------------------------------------------
+
+;; Value of header k in r, or "-".
+(def- header ((r wt/WebResp) (k str)) -> str
+  (let ((v (hc/header-values (wt/webresp-headers r) k))) (if (null v) "-" (car v))))
+
+;; b with one more file.
+(def- with-file ((b sb/StaticBundle) (path str) (body str) (tag str)) -> sb/StaticBundle
+  (match (sb/static-bundle-add-asset b "/srv" path body tag t) ((res/Ok x) x) ((res/Err e) (error e))))
+
+;; The answers to requests for files, each kind with the headers that keep a browser from guessing or framing.
+(def- test-files () -> bool
+  (let* ((b (with-file (with-file (with-file (with-file (sb/static-bundle-empty) "/index.html" "<p>" "\"i\"") "/a.js"
+                                             "0123456789" "\"a\"") "/SW.js" "sw" "\"s\"") "/v/1/x.png" "png" "\"p\""))
+         (ask (lambda ((m str) (path str) (hs (list (pair str str)))) -> wt/WebResp
+                (sb/static-bundle-handle-req b (wt/make-webreq (wt/ProtoH1) m path "" "a.test" hs (vec) (wt/ReqEmpty)
+                                                 "127.0.0.1" "" 0 "") (wt/make-reqenv 0 0 "" nil "" ""))))
+         (safe (lambda ((r wt/WebResp) (st i64)) -> bool
+                 (and (fx= (wt/webresp-status r) st) (equal (header r "x-content-type-options") "nosniff"))))
+         (whole (lambda ((r wt/WebResp) (st i64)) -> bool
+                  (and (safe r st) (equal (header r "x-frame-options") "DENY")
+                       (equal (header r "referrer-policy") "strict-origin-when-cross-origin")
+                       (fx>= (string-find (header r "content-security-policy") "frame-ancestors 'none'" 0) 0))))
+         (r1 (ask "GET" "/a.js" nil)) (part (ask "GET" "/a.js" (list (cons "range" "bytes=2-3"))))
+         (late (ask "GET" "/a.js" (list (cons "range" "bytes=10-"))))
+         (head (ask "HEAD" "/a.js" (list (cons "range" "bytes=2-3")))))
+    (check "a file" (and (whole r1 200) (equal (header r1 "etag") "\"a\"")
+                         (equal (header r1 "cache-control") "public, max-age=3600")
+                         (equal (header r1 "accept-ranges") "bytes")))
+    (check "a part of a file" (and (whole part 206) (equal (header part "content-range") "bytes 2-3/10")
+                                   (match (wt/webresp-body part) ((wt/RespBytes x) (equal x "23")) (_ nil))))
+    (check "no such part" (and (safe late 416) (equal (header late "content-range") "bytes */10")))
+    (check "a question about a file has no part" (and (whole head 200) (equal (header head "content-range") "-")))
+    (check "no such file, no such method" (and (safe (ask "GET" "/b.js" nil) 404) (safe (ask "POST" "/a.js" nil) 405)
+                                               (equal (header (ask "PUT" "/a.js" nil) "allow") "GET, HEAD")))
+    (check "paths that no request has" (and (safe (ask "GET" "/a.js?x" nil) 400) (safe (ask "GET" "/a.js#x" nil) 400)
+                                            (safe (ask "GET" "/../a.js" nil) 400) (safe (ask "GET" "/a\\b" nil) 400)
+                                            (safe (ask "GET" "a.js" nil) 400)
+                                            (safe (ask "GET" (cat "/a" (bytes-byte 0)) nil) 400)))
+    (check "pages and the script of a service worker are asked for each time"
+      (and (equal (header (ask "GET" "/" nil) "cache-control") "no-cache")
+           (equal (header (ask "GET" "/index.html" nil) "cache-control") "no-cache")
+           (equal (header (ask "GET" "/SW.js" nil) "cache-control") "no-cache")
+           (equal (header (ask "GET" "/v/1/x.png" nil) "cache-control") "public, max-age=31536000, immutable")))
+    (check "names in capitals are the same kinds of file"
+      (and (equal (sb/static-bundle-cache-control-for-path "/A.WebManifest") "no-cache")
+           (equal (sb/static-bundle-cache-control-for-path "/v/1/A.HTML") "no-cache")
+           (equal (sb/static-bundle-cache-control-for-path "/v/1/A.Htm") "no-cache")
+           (equal (sb/static-bundle-mime-for-path "/A.HTML") (sb/static-bundle-mime-for-path "/a.html"))
+           (equal (sb/static-bundle-mime-for-path "/A.SVG") "image/svg+xml")
+           (equal (sb/static-bundle-mime-for-path "/A.Wasm") "application/wasm")))
+    (check "a file that did not change" (let ((r (ask "GET" "/a.js" (list (cons "if-none-match" "\"a\"")))))
+                                          (and (fx= (wt/webresp-status r) 304)
+                                               (equal (header r "x-content-type-options") "nosniff"))))))
+
+;; Pages with nonces: a good one stands in the policy once, a bad one makes a policy without any nonce, and nothing of
+;; it gets into the policy (strict-dynamic only beside a nonce).
+(def- nonces ((ns (list str)) (good bool)) -> bool
+  (or (null ns)
+      (let* ((n (car ns)) (a (mw/csp-policy-str-opt n (mw/default-csp-cfg)))
+             (b (mw/csp-policy-str-opt n (mw/wasm-csp-cfg 0)))
+             (has (lambda ((s str) (x str)) -> bool (fx>= (string-find s x 0) 0)))
+             (ok (lambda ((s str)) -> bool
+                   (if good (and (has s (cat "'nonce-" n "' 'strict-dynamic'"))
+                                 (fx< (string-find s "nonce-" (fx+ (string-find s "nonce-" 0) 1)) 0))
+                                 (not (or (has s "nonce") (has s "strict-dynamic") (has s "*")))))))
+        (check (cat "policy for nonce " n) (and (ok a) (ok b) (not (has a "unsafe")) (not (has b "'unsafe-eval'"))
+                                                (not (has b "unsafe-inline"))))
+        (nonces (cdr ns) good))))
+(def- test-nonces () -> bool
+  (nonces (list "0123456789abcdef" "AAAAAAAAAAAAAAAAAAAAAA" "ab+/-_0123456789ABCD") t)
+  (nonces (list "" "x" "0123456789abcde" "x'; script-src *" "0123456789abcdef'; script-src *" "0123456789abcdef "
+                "0123456789abcdef\r\n" "0123456789abcdef;" (fill 129 97) (cat (fill 20 97) (bytes-byte 200))) nil))
+
+;; The length that the answer w to HEAD tells, -1 when it tells none, and -2 when a body follows.
+(def- told-by ((w str)) -> i64
+  (let ((i (string-find w "content-length: " 0)) (n (len w)))
+    (cond
+      ((or (not (string-eq-at w (fx- n 4) "\r\n\r\n")) (fx< (string-find w "\r\n\r\n" 0) (fx- n 4))) -2)
+      ((fx< i 0) -1)
+      (t (let ((x (wt/parse-nonneg-i64-strict (sub w (fx+ i 16) (string-find w "\r" i))))) (if (null x) -4 x))))))
+
+;; Answers of every status to GET and HEAD, as HTTP/1.1 sends them. HEAD never has a body. It says how long the answer
+;; to GET is, but nothing about a length for 204, for 304 and for a page that is made while it is sent. Links go ahead
+;; of the statuses 200 to 399 except 304.
+(def- all-answers ((st i64)) -> bool
+  (or (fx= st 620)
+    (let* ((final (and (fx>= st 200) (fx<= st 599)))
+           (bare (or (fx= st 204) (fx= st 304)))
+           (page (html/html-render-table-page-safe "P" 0 3 (lambda ((i i64)) -> str (str i))
+                                                   (lambda ((i i64)) -> str (cat "https://a.test/" (str i))) "l"))
+           (answer (lambda ((b wt/RespBody)) -> wt/WebResp
+                     (wt/make-webresp st (list (cons "content-type" "text/html")) nil b t)))
+           (told
+             (lambda ((b wt/RespBody)) -> i64
+               (let ((x (match (h1/web-serialize-h1-parts (answer b) t t)
+                          ((res/Err _) -3) ((res/Ok p) (told-by (cat (car p) (cdr p))))))
+                     (y (match (h1/web-serialize-h1-response (answer b) t t) ((res/Err _) -3)
+                          ((res/Ok w) (told-by w)))))
+                 (if (fx= x y) x -5))))
+           (small (html/html-render-safe (html/h-el 'p nil (list (html/h-text "text")))))
+           (want (lambda ((n i64)) -> i64 (cond ((not final) -3) (bare -1) (t n)))))
+      (check (cat "HEAD with status " (str st))
+        (and (fx= (told (wt/resp-head-body (wt/RespBytes "12345"))) (want 5))
+             (fx= (told (wt/resp-head-body (wt/RespEmpty))) (want 0))
+             (fx= (told (wt/resp-head-body (wt/RespHtml page))) (want -1))
+             (fx= (told (wt/RespHtml small)) (want (html/safehtml-byte-len small)))
+             (fx= (told (wt/resp-head-body (wt/RespHtml small))) (want (html/safehtml-byte-len small)))
+             (fx= (told (wt/RespHeadLen 1234)) (want 1234)) (fx= (told (wt/RespHeadLen -1)) (want -1))
+             (fx= (told (wt/RespHeadLen -7)) (want -1))
+             (fx= (told (wt/RespBytes "12345")) (want 5))))
+      (check (cat "no declared length for GET with status " (str st))
+             (match (h1/web-serialize-h1-parts (answer (wt/RespHeadLen 5)) nil t) ((res/Err _) t) ((res/Ok _) nil)))
+      (let ((sent (h1/web-serialize-h1-early-hints (hinted st 2))))
+        (check (cat "links ahead of status " (str st))
+          (equal sent (if (and (fx>= st 200) (fx<= st 399) (not (fx= st 304)))
+                        "HTTP/1.1 103 Early Hints\r\nlink: </a>\r\nlink: </a>\r\n\r\n" ""))))
+      (all-answers (fx+ st 1)))))
+(def- hinted ((st i64) (n i64)) -> wt/WebResp (wt/make-webresp st (links n) nil (wt/RespEmpty) nil))
+(def- links ((n i64)) -> (list (pair str str))
+  (if (fx= n 0) nil (cons (cons (wt/EARLY-HINT-FIELD) "</a>") (links (fx- n 1)))))
+
+;; Byte b inside a link, at its end and at its start: visible bytes and blanks, no blank at the end, and < at the start.
+(def- all-link-bytes ((b i64)) -> bool
+  (or (fx= b 256)
+      (let ((x (bytes-byte b)) (seen (and (fx>= b 32) (fx<= b 126))))
+        (check (cat "link byte " (str b))
+          (and (eq (wt/early-hint-value-ok-p (cat "</a>;" x "x")) seen)
+               (eq (wt/early-hint-value-ok-p (cat "</a>;" x)) (and seen (fx> b 32)))
+               (eq (wt/early-hint-value-ok-p (cat x "/a>")) (fx= b 60))
+               (eq (wt/early-hint-value-ok-p (cat "</" x "a>")) seen)))
+        (all-link-bytes (fx+ b 1)))))
+
+;; Answers with no links, as many as are allowed, and one more.
+(def- test-hint-counts () -> bool
+  (check "no links, sixteen and seventeen"
+    (and (equal (h1/web-serialize-h1-early-hints (hinted 200 0)) "")
+         (fx> (len (h1/web-serialize-h1-early-hints (hinted 200 16))) 0)
+         (equal (h1/web-serialize-h1-early-hints (hinted 200 17)) ""))))
+
+;; ---------------------------------------------------------------------------
+;; 5. WebSocket masks
+;; ---------------------------------------------------------------------------
+
+;; s with byte i changed by byte i modulo 4 of the key.
+(def- masked ((s str) (key str) (i i64) (sb !strbuf)) -> str
+  (if (fx= i (len s)) (strbuf-to-str sb)
+    (masked s key (fx+ i 1) (strbuf-push-byte! sb (fxxor (byte s i) (byte key (fxmod i 4)))))))
+
+;; Client frames of ns bytes: the length in 1, 3 or 9 bytes, then the key and the masked bytes, and back. A server frame
+;; has no key, and each side refuses what only the other one may send.
+(def- masks ((ns (list i64))) -> bool
+  (or (null ns)
+      (let* ((n (car ns)) (key (cat (bytes-byte 1) (bytes-byte 34) (bytes-byte 200) (bytes-byte 255))) (s (fill n 90))
+             (b1 (bytes-byte 130))
+             (size (cond ((fx< n 126) (bytes-byte (fx+ 128 n)))
+                     ((fx< n 65536) (cat (bytes-byte 254) (bytes-byte (fx/ n 256)) (bytes-byte (fxmod n 256))))
+                         (t (cat (bytes-byte 255) (fill 4 0) (bytes-byte 0) (bytes-byte (fx/ n 65536))
+                                 (bytes-byte (fxmod (fx/ n 256) 256)) (bytes-byte (fxmod n 256))))))
+             (wire (cat b1 size key (masked s key 0 (strbuf-new (fx+ n 1)))))
+             (is (lambda ((r ws/WsDecodeResult) (total i64)) -> bool
+                   (match r ((ws/WsFrame f used) (and (equal (ws/wsframedata-payload f) s) (fx= used total))) (_ nil))))
+                   (bad (lambda ((r ws/WsDecodeResult)) -> bool (match r ((ws/WsErr c _) (fx= c 1002)) (_ nil))))
+             (plain (ws/ws-encode-frame t 2 s)))
+        (check (cat "a client frame of " (str n) " bytes")
+               (and (match (ws/ws-encode-masked-frame t 2 key s) ((res/Ok w) (equal w wire)) ((res/Err _) nil))
+                    (is (ws/ws-decode-frame wire t 100000) (len wire)) (bad (ws/ws-decode-server-frame wire 100000))))
+        (check (cat "a server frame of " (str n) " bytes")
+               (and (is (ws/ws-decode-server-frame plain 100000) (len plain)) (bad (ws/ws-decode-frame plain t 100000))
+                    (fx= (len plain) (fx- (len wire) 4))))
+        (masks (cdr ns)))))
+
+;; ---------------------------------------------------------------------------
+;; 6. Outgoing requests
+;; ---------------------------------------------------------------------------
+
+;; Addresses that a webhook may have, and others that may not.
+(def- urls ((xs (list str)) (ok bool)) -> bool
+  (or (null xs)
+      (progn (check (cat "webhook address " (car xs))
+                    (eq (match (wh/webhook-validate-url (wh/webhook-default-ssrf-policy) (car xs)) ((res/Ok _) t)
+                          ((res/Err _) nil)) ok)) (urls (cdr xs) ok))))
+(def- test-urls () -> bool
+  (urls (list "https://a.test/" "https://a.test" "https://a-b.test/x?y=1" (cat "https://" (fill 63 97) ".test/")) t)
+  (urls (list "http://a.test/" "http://a.test:443/" "http://a.test:80/" "https://a.test:444/" "https://a.test:0/"
+              "https://-a.test/" "https://a-.test/" "https://a..test/" "https://.test/" "https://a%2etest/"
+              (cat "https://" (fill 64 97) ".test/") "https://u@a.test/"
+              "https://u:p@a.test/" "https://a.test/#f" "https:///x" "https://a_b.test/" "https://a.test./"
+              "ftp://a.test/" "//a.test/" "" "https://[::1/") nil))
+
+;; Answers that are tried again: 429, 502, 503 and 504 for a method that may be repeated, while tries are left.
+(def- all-statuses ((p cc/ClientPlan) (st i64)) -> bool
+  (or (fx= st 600)
+      (let ((again (lambda ((m str) (used i64)) -> bool
+                     (match (cc/client-retry-next p m (cc/HopStatus st nil) used 0 60000) ((cc/RetryAfter _) t)
+                       (_ nil)))) (may (not (null (member st (list 429 502 503 504))))))
+        (check (cat "status " (str st) " is tried again")
+          (and (eq (again "GET" 0) may) (eq (again "GET" 1) may) (eq (again "PUT" 0) may) (eq (again "DELETE" 0) may)
+               (not (again "GET" 2)) (not (again "POST" 0)) (not (again "PATCH" 0))))
+        (all-statuses p (fx+ st 1)))))
+
+;; A call takes the bytes that it reserved, no more and no less, and only once.
+(def- test-reservation ((p cc/ClientPlan)) -> bool
+  (let* ((r (cc/gate-reserve (cc/gate-state-new p) 7 100 9000 1000)) (st (cdr r))
+         (takes (lambda ((s cc/GateState) (ref i64) (n i64)) -> bool (car (cc/gate-handoff-call s ref n)))))
+    (check "a reservation" (and (car r) (fx= (cc/gatestate-queued-bytes st) 100)))
+    (check "its call" (and (takes st 7 100) (not (takes st 7 99)) (not (takes st 7 101)) (not (takes st 8 100))
+                           (takes st 8 0)))
+    (check "not twice" (not (takes (cdr (cc/gate-handoff-call st 7 100)) 7 100)))
+    (check "a second reservation under the same number" (not (car (cc/gate-reserve st 7 10 9000 1000))))))
+
+;; Entry point: 42 when everything holds.
+(def main () -> i64
+  (test-jwt)
+  (all-buckets 40)
+  (all-tags 0)
+  (test-twice)
+  (all-ranges 0)
+  (no-ranges (list "" "bytes" "bytes=" "bytes=-" "bytes=a-b" "bytes=1" "bytes=1-2,3-4" "bytes=1-2," "items=1-2"
+                   "bytes=+1-2" "bytes=1--2" "bytes= 1 - 2" "bytes=99999999999999999999-"))
+  (test-files)
+  (test-nonces)
+  (all-answers 90)
+  (test-hint-counts)
+  (all-link-bytes 0)
+  (masks (list 0 1 2 3 4 5 6 7 8 9 124 125 126 127 128 255 256 257 65534 65535 65536 65537))
+  (test-urls)
+  (match (cc/client-cfg-validate (cc/client-cfg-default)) ((res/Ok p) (all-statuses p 100) (test-reservation p))
+    ((res/Err e) (error e)))
+  42)
