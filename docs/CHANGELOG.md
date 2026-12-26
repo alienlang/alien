@@ -606,6 +606,10 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   - On a virtualized Apple M4 Pro, it reports `1.044x` faster NBody by wall time.
   - Guarded AArch64 binaries did not grow. The checked x86-64 and Wasm32 outputs are byte-identical.
 
+- One Typed Alien-S leaf now decodes and checks each [AlienTouch](touch.md) event record, replacing a C loop around the
+  checks, and the State check after every update walks its schema once instead of twice. In microbenchmarks, events
+  without text decode up to 1.6x faster on x86-64 and 2.0x to 2.8x faster in Wasm, long text takes about as long as
+  before, and State with named types checks 1.3x to 1.7x faster. Each web engine shrinks slightly.
 - The [AlienOS Capstone](../examples/alien_os/unified_x64/README.md#kernel-test-scripts) in-kernel tests are now
   declarative scripts in ordinary Alien, compiled into one step table and run by a single small Alien-S leaf. This
   replaced seven hand-written state machines with 61% less source and kept every check, failure tag and banner.

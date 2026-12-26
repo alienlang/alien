@@ -171,10 +171,12 @@
        "bool ref_id(const uint8_t *, uint32_t, uint32_t);\n"
        "bool ref_nul(const uint8_t *, uint32_t);\n"
        "int ref_effect(const uint8_t *, uint32_t);\n"
-       "int64_t am_codec_s_event(const uint8_t *, int64_t, const uint8_t *, int64_t, int64_t);\n"
+       "int64_t am_codec_s_event(const uint8_t *, int64_t, uint8_t *, int64_t, int64_t, int64_t);\n"
        "int64_t am_codec_s_scan(const uint8_t *, int64_t, int64_t, int64_t);\n"
+       "int64_t am_codec_t_seed(uint8_t *, int64_t, int64_t);\n"
+       "int64_t am_codec_t_packet(uint8_t *, int64_t, int64_t);\n"
        "enum { FIXED = AM_AMEV_HDR_SIZE + AM_AMEV_REC_HDR_SIZE, MISMATCH = 42 };\n"
-       "static uint8_t wire[AM_NATIVE_EFF_BODY_MAX + FIXED + AM_NATIVE_EFF_SVC_MAX + 2];\n"
+       "static uint8_t wire[FIXED + UINT16_MAX + 1];\n"
        "static int same(uint32_t profile, const uint8_t *w, size_t len, uint32_t capacity) {\n"
        "    AmEvHdr ha, hb;\n"
        "    AmEvRec ra[2], rb[2];\n"
@@ -186,39 +188,7 @@
        "    int b = ref_decode(profile, w, len, &hb, capacity ? rb : NULL, capacity);\n"
        "    return a == b && !am_memcmp(&ha, &hb, sizeof ha) && !am_memcmp(ra, rb, sizeof ra);\n"
        "}\n"
-       "static uint32_t seed(uint8_t kind) {\n"
-       "    am_memset(wire, 0, 2 * FIXED + 4);\n"
-       "    am_wr_u32(wire, AM_MAGIC_AMEV);\n"
-       "    am_wr_u16(wire + 4, AM_PROTO_VERSION);\n"
-       "    am_wr_u32(wire + 16, 1);\n"
-       "    uint8_t *r = wire + AM_AMEV_HDR_SIZE;\n"
-       "    r[0] = kind;\n"
-       "    switch (kind) {\n"
-       "        case AM_EV_VIEWPORT: am_wr_u64(r + 16, 16); break;\n"
-       "        case AM_EV_PINCH: am_wr_u64(r + 16, 16); break;\n"
-       "        case AM_EV_REFRESH: am_wr_u64(r + 16, 1024); break;\n"
-       "        case AM_EV_SWIPE:\n"
-       "            am_wr_u64(r + 16, 768);\n"
-       "            am_wr_u32(r + 24, 2);\n"
-       "            am_wr_u32(r + 36, 1);\n"
-       "            break;\n"
-       "        default: break;\n"
-       "    }\n"
-       "    switch (kind) {\n"
-       "        case AM_EV_PINCH: case AM_EV_PAN: case AM_EV_DOUBLE_TAP:\n"
-       "        case AM_EV_NATIVE_EVENT: case AM_EV_REFRESH: case AM_EV_SWIPE: case AM_EV_LONG_PRESS:\n"
-       "            am_wr_u32(r + 4, 1);\n"
-       "            am_wr_u32(r + 8, 1);\n"
-       "            break;\n"
-       "        default: break;\n"
-       "    }\n"
-       "    if (kind == AM_EV_VIEWPORT || kind == AM_EV_INSETS) am_wr_u32(r + 40, 1);\n"
-       "    if (kind != AM_EV_DEEP_LINK) return FIXED;\n"
-       "    am_wr_u16(r + 2, 2);\n"
-       "    wire[FIXED] = '/';\n"
-       "    wire[FIXED + 1] = 'a';\n"
-       "    return FIXED + 2;\n"
-       "}\n"))
+       "static uint32_t seed(uint8_t kind) { return (uint32_t)am_codec_t_seed(wire, sizeof wire, kind); }\n"))
 
 ;; Exercise each field at the shared wire boundaries, not just randomly rejected packets.
 (def- fixture-events () -> str
@@ -294,7 +264,11 @@
        "        if (kind == AM_EV_DEEP_LINK) wire[FIXED] = '/';\n"
        "        for (uint32_t n = 0; n <= 4097; ++n) {\n"
        "            am_wr_u16(wire + AM_AMEV_HDR_SIZE + 2, (uint16_t)n);\n"
+       "            uint8_t *z = wire + FIXED + n - (n != 0U), last = *z;\n"
        "            if (!same(AM_PROFILE_UI_V1, wire, FIXED + n, 2)) return MISMATCH;\n"
+       "            *z = 0;\n"
+       "            if (!same(AM_PROFILE_UI_V1, wire, FIXED + n, 2)) return MISMATCH;\n"
+       "            *z = last;\n"
        "        }\n"
        "        for (uint32_t b = 0; b <= UINT8_MAX; ++b) {\n"
        "            wire[FIXED + 1] = (uint8_t)b;\n"
@@ -304,7 +278,7 @@
        "    }\n"
        "    am_memset(wire, 'a', sizeof wire);\n"
        "    wire[AM_NATIVE_EFF_SVC_MAX] = '\\n';\n"
-       "    for (uint32_t n = 0; n <= sizeof wire; ++n) {\n"
+       "    for (uint32_t n = 0; n <= AM_NATIVE_EFF_SVC_MAX + AM_NATIVE_EFF_BODY_MAX + 2; ++n) {\n"
        "        if (am_eff_native_validate_payload(wire, n) != ref_effect(wire, n)) return MISMATCH;\n"
        "    }\n"
        "    wire[AM_NATIVE_EFF_SVC_MAX] = 'a';\n"
@@ -314,21 +288,35 @@
        "    return 0;\n"
        "}\n"))
 
-;; The decoder never passes these shapes, so call the leaf directly to pin its total signature.
-(def- fixture-guards () -> str
-  (cat "static int guards(void) {\n"
-       "    AmEvRec e;\n"
-       "    am_memset(&e, 0, sizeof e);\n"
-       "    const uint8_t *p = (const uint8_t *)&e;\n"
-       "    int64_t n = (int64_t)offsetof(AmEvRec, str);\n"
-       "    if (am_codec_s_scan((const uint8_t *)\"a\", 1, 1, 3) != 0) return MISMATCH;\n"
-       "    if (am_codec_s_event(NULL, n, NULL, 0, 2) != -1) return MISMATCH;\n"
-       "    if (am_codec_s_event(p, n - 1, NULL, 0, 2) != -1) return MISMATCH;\n"
-       "    for (uint32_t kind = AM_EV_LIFECYCLE + 1; kind <= UINT8_MAX; ++kind) {\n"
-       "        e.kind = (uint8_t)kind;\n"
-       "        if (am_codec_s_event(p, n, NULL, 0, 2) != -1) return MISMATCH;\n"
+;; Text and record faults together, across two records: bad UTF-8 wins, then the first bad record stops the batch.
+(def- fixture-packets () -> str
+  (cat "static int packets(void) {\n"
+       "    for (uint32_t k = 0; k < 3012; ++k) {\n"
+       "        int64_t n = am_codec_t_packet(wire, sizeof wire, k);\n"
+       "        if (!same(k / 20 % 3, wire, (size_t)n, 2)) return MISMATCH;\n"
        "    }\n"
        "    return 0;\n"
+       "}\n"))
+
+;; The decoder never passes these shapes, so call the leaf directly: null and short spans are invalid, and the text is
+;; left to the caller, since this NATIVE_EVENT holds only NULs.
+(def- fixture-guards () -> str
+  (cat "static int guards(void) {\n"
+       "    AmEvRec e, keep;\n"
+       "    uint8_t *r = (uint8_t *)&e;\n"
+       "    const uint8_t *w = wire + AM_AMEV_HDR_SIZE;\n"
+       "    seed(AM_EV_NATIVE_EVENT);\n"
+       "    am_wr_u16(wire + AM_AMEV_HDR_SIZE + 2, 3);\n"
+       "    am_memset(&e, 0xa5, sizeof e);\n"
+       "    keep = e;\n"
+       "    if (am_codec_s_event(w, 43, r, 64, 2, 7) != 65536 || am_codec_s_event(w, 47, r, 63, 2, 7) != 65536 ||\n"
+       "        am_codec_s_event(NULL, 47, r, 64, 2, 7) != 65536 || am_codec_s_event(w, 47, NULL, 64, 2, 7) != 65536 ||\n"
+       "        am_codec_s_event(w, INT64_MIN, r, 64, 2, 7) != 65536 || am_memcmp(&e, &keep, sizeof e)) return MISMATCH;\n"
+       "    if (am_codec_s_event(w, 46, r, 64, 2, 7) != 65536 || e.str != keep.str) return MISMATCH;\n"
+       "    if (am_codec_s_event(w, 47, r, 64, 2, 7) != 3 || (uintptr_t)e.str != 7U) return MISMATCH;\n"
+       "    wire[AM_AMEV_HDR_SIZE + 40] = 1;\n"
+       "    if (am_codec_s_event(w, 47, r, 64, 2, 7) != 65539) return MISMATCH;\n"
+       "    return am_codec_s_scan((const uint8_t *)\"a\", 1, 1, 3) == 0 ? 0 : MISMATCH;\n"
        "}\n"))
 
 ;; Reproducible, biased packet mutations reach both framing failures and validated records.
@@ -363,6 +351,7 @@
        "int main(void) {\n"
        "    int rc = fields();\n"
        "    if (!rc) rc = bytes();\n"
+       "    if (!rc) rc = packets();\n"
        "    if (!rc) rc = fuzz();\n"
        "    if (!rc) rc = guards();\n"
        "    return rc;\n"
@@ -383,43 +372,69 @@
 (def- mutants () -> (list (tuple str str))
   (list (vec "mask 0x2042" "mask 0x204a")
         (vec "mask 0x388)" "mask 0x380)")
-        (vec "(u> kind 19)" "(u> kind 20)")
+        (vec "(* profile 5) 8)" "(* profile 5) 9)")
+        (vec "(* profile 5) 8)" "(* profile 4) 8)")
+        (vec "(= kind 10)" "(= kind 9)")
+        (vec "(sar (shl a 5) 5)" "(sar (shl a 4) 4)")
+        (vec "mask 0x44210" "mask 0x44250")
+        (vec "(!= (at w 1) 0)" "(= (at w 1) 2)")
+        (vec "(put-u64! r 44 de)" "(put-u64! r 44 bc)")
+        (vec "(bit-and bc 4294967295)" "(shr bc 32)")
+        (vec "(< (- (len w) n) 44)" "(< (- (len w) n) 43)")
+        (vec "r 0 text)" "r 0 (+ text 1))")
+        (vec "(set! mask 0)" "(set! mask 2)")
         (vec "mask 0x86382" "mask 0x86302")
         (vec "mask 0x79808" "mask 0x79800")
         (vec "(or (= node 0) (= handler 0))" "(and (= node 0) (= handler 0))")
         (vec "mask 0x30800" "mask 0x20800")
         (vec "mask 0x38840" "mask 0x38800")
+        (vec "mask 0x38840" "mask 0x38040")
         (vec "(- aux 1) 4294967038" "(- aux 1) 4294967039")
-        (vec "(bit-or b c) (field-get AmCodecEvent arg3 r 0)" "c (field-get AmCodecEvent arg3 r 0)")
-        (vec "(bit-or b c) (field-get AmCodecEvent arg3 r 0)" "b (field-get AmCodecEvent arg3 r 0)")
-        (vec "(bit-or (bit-or b c) (field-get AmCodecEvent arg3 r 0))" "(bit-or b c)")
-        (vec "(u> (- a 16) 112)" "(u> (- a 16) 113)")
-        (vec "(u> e 536870911)" "(u> e 536870912)")
-        (vec "(bit-or a e) 0" "a 0")
-        (vec "mask 0xe5088" "mask 0xe4088")
+        (vec "(bit-or (bit-or b c) (bit-or" "(bit-or c (bit-or")
+        (vec "(bit-or (bit-or b c) (bit-or" "(bit-or b (bit-or")
+        (vec "(bit-or (load-u32 w 32) e)" "e")
+        (vec "(bit-or (load-u32 w 32) e)" "(load-u32 w 32)")
+        (vec "mask 0xe7088" "mask 0xe6088")
+        (vec "mask 0xe7088" "mask 0xe5088")
         (vec "(u> e 3)" "(u> e 4)")
+        (vec "mask 0x6088) 0) (!= a" "mask 0x6080) 0) (!= a")
+        (vec "mask 0x6088) 0) (!= a" "mask 0x4088) 0) (!= a")
+        (vec "mask 0x6088) 0) (!= a" "mask 0x2088) 0) (!= a")
+        (vec "mask 0xa5008" "mask 0xa4008")
+        (vec "mask 0xa5008" "mask 0x85008")
+        (vec "mask 0xa5008" "mask 0xa1008")
+        (vec "mask 0x85088" "mask 0x85008")
+        (vec "mask 0x85088" "mask 0x5088")
+        (vec "(- a 16) 112" "(- a 16) 113")
         (vec "(u> a 1099511627776)" "(u> a 1099511627777)")
         (vec "(< b 0)" "(< b -1)")
+        (vec "mask 0xc90a0" "mask 0xc9080")
+        (vec "mask 0xc90a0" "mask 0xc10a0")
         (vec "(u> b 1)" "(u> b 2)")
         (vec "(- a 16) 4080" "(- a 16) 4081")
-        (vec "kind 17) (!= b 0" "kind 17) (> b 0")
-        (vec "(u>= b 8)" "(u>= b 9)")
-        (vec "(bit-or b c) 0" "b 0")
+        (vec "(+ b 536870912) 30" "(+ b 536870912) 31")
+        (vec "(u> b 7)" "(u> b 8)")
         (vec "(- a 1024)" "(- a 1023)")
-        (vec "kind 19) (u> a 4)" "kind 19) (u> a 5)")
-        (vec "kind 3) (!= a 0)" "kind 3) (> a 0)")
-        (vec "(> (len s) 2048)" "(> (len s) 2049)")
-        (vec "(> (len s) 4096)" "(> (len s) 4097)")
+        (vec "(= kind 19) (u> a 4)" "(= kind 19) (u> a 5)")
         (vec "(+ a 2147483648) 32" "(+ a 2147483648) 33")
-        (vec "(< primary 768)" "(< primary 767)")
-        (vec "(< primary (+ other other))" "(<= primary (+ other other))")
-        (vec "(- ms 1) 499" "(- ms 1) 500")
+        (vec "(> n 4096)" "(> n 4097)")
+        (vec "(if (<= b 2) a c)" "(if (<= b 3) a c)")
+        (vec "(= (bit-and b 1) 1)" "(= (bit-and b 1) 0)")
+        (vec "(- b 1) 3" "(- b 1) 4")
+        (vec "(- e 1) 499" "(- e 1) 500")
+        (vec "(< axis 768)" "(< axis 767)")
+        (vec "(< axis twice)" "(<= axis twice)")
+        (vec "(< (+ axis twice) 0)" "(<= (+ axis twice) 0)")
+        (vec "(return n)" "(return 0)")
         (vec "(= c 95)" "(= c 94)")
         (vec "(= c 46)" "(= c 47)")
         (vec "(if (= c 0) (return 1))" "(if (= c 1) (return 1))")
         (vec "(u> mode 2)" "(u> mode 3)")
         (vec "(> (len s) limit)" "(> (len s) (+ limit 1))")
-        (vec "mask 0x38840" "mask 0x38040")))
+        (vec "(and (= c 47) (!= prev 47))" "(and (= c 48) (!= prev 47))")
+        (vec "(!= prev 47)" "(!= prev 48)")
+        (vec "(!= i 1)" "(!= i 2)")
+        (vec "(!= (at s 0) 47)" "(= (at s 0) 48)")))
 
 ;; Reject ambiguous or stale edits instead of compiling a different mutant than advertised.
 (def- mutate ((src str) (m (tuple str str))) -> str
@@ -451,10 +466,13 @@
                          (list "-c" p "-o" o)))
       (cc-objs-loop cc dir flags (cdr paths) (cons o out)))))
 
-;; Build once per host profile. Mutants relink only the leaf and these three fixed objects.
-(def- cc-objs ((cc str) (dir str) (out str) (flags (list str))) -> (list str) (!exec !fs !fs-ro)
+;; Build once per host profile. Mutants relink only the leaf and these four fixed objects.
+(def- cc-objs ((cc str) (dir str) (out str) (target str) (flags (list str))) -> (list str) (!exec !fs !fs-ro)
   (if (not (sh/mkdir-p out)) (error (cat "cannot create codec output directory: " out)) nil)
-  (cc-objs-loop cc out flags (list "ext/touch/core/am_codec.c" (cat dir "/oracle.c") (cat dir "/fixture.c")) nil))
+  (let ((cases (cat out "/cases.o")))
+    (leaf "tests/touch/leaf_s/codec_cases.als" cases target "-Os" nil)
+    (cons cases (cc-objs-loop cc out flags (list "ext/touch/core/am_codec.c" (cat dir "/oracle.c")
+                                                 (cat dir "/fixture.c")) nil))))
 
 ;; Node runs the same fixture, oracle and am_codec.c against the wasm32 leaf.
 (def- wasm-check ((cc str) (dir str) (source str)) -> i64 (!exec !fs !fs-ro !io)
@@ -462,7 +480,7 @@
     (if (or (null wld) (null node))
       (progn (print "[SKIP] codec Wasm32 parity: wasm-ld or node not found") 1)
       (let* ((flags (list "--target=wasm32" "-ffreestanding" "-fno-builtin" "-DCODEC_WASM" "-O2"))
-             (out (cat dir "/wasm")) (objs (cc-objs cc dir out flags))
+             (out (cat dir "/wasm")) (objs (cc-objs cc dir out "wasm32-none" flags))
              (obj (cat out "/leaf.o")) (mod (cat out "/codec.wasm"))
              (js (cat "const m = new WebAssembly.Module(require('fs').readFileSync(process.argv[1]));\n"
                       "process.exit(new WebAssembly.Instance(m, {}).exports.run());\n")))
@@ -487,7 +505,7 @@
         (write-file uses (cat "#include <stdint.h>\n"
                               (s/join-nonempty (protos (s/split-lines (read-file "ext/touch/core/am_codec.c"))) "\n")
                               "\nint64_t am_uses(const uint8_t *p, int64_t n) {\n"
-                              "    return am_codec_s_scan(p, n, n, 0) + am_codec_s_event(p, n, p, n, 2);\n}\n"))
+                              "    return am_codec_s_scan(p, n, n, 0) + am_codec_s_event(p, n, 0, 0, 2, 0);\n}\n"))
         (exact 0 "codec .so link" (list cc "-shared" "-fPIC" "-O2" uses obj "-o" so))
         (if (or (s/contains (exact 0 "readelf -rW" (list re "-rW" so)) "am_codec_s_")
                 (s/contains (exact 0 "readelf --dyn-syms" (list re "-W" "--dyn-syms" so)) "am_codec_s_"))
@@ -506,7 +524,7 @@
     (if (or (null qemu) (null ld))
       (progn (print (cat "[SKIP] codec AArch64: " (if (null qemu) "qemu-aarch64" "ld.lld") " not found")) 1)
       (let* ((flags (list "--target=aarch64-linux-gnu" "-ffreestanding" "-fno-builtin" "-DCODEC_QEMU" "-Os" "-fPIC"))
-             (out (cat dir "/qemu")) (objs (cc-objs cc dir out flags)) (obj (cat out "/leaf.o")))
+             (out (cat dir "/qemu")) (objs (cc-objs cc dir out "aarch64-linux" flags)) (obj (cat out "/leaf.o")))
         (leaf source obj "aarch64-linux" "-Os" nil)
         (link-run (list ld "-static" "--gc-sections") objs obj (cat out "/codec-test") (list qemu) 0 "QEMU parity")
         (print "[PASS] codec QEMU AArch64 differential parity")
@@ -524,13 +542,13 @@
       (check-mutants target dir src linker objs (cdr cases) (+ index 1)))))
 
 ;; A clang without its sanitizer runtime is a missing optional tool, so report a counted skip instead of linking.
-(def- san-check ((cc str) (dir str) (linker (list str)) (obj str) (san (list str))) -> i64 (!exec !fs !fs-ro !io)
+(def- san-check ((cc str) (dir str) (target str) (linker (list str)) (obj str) (san (list str))) -> i64 (!exec !fs !fs-ro !io)
   (let ((src (cat dir "/san_probe.c")) (bin (cat dir "/san_probe")) (out (cat dir "/san")))
     (write-file src "int main(void) { return 0; }\n")
     (if (and (= (at (sh/exec-cmd (append (list cc) san (list src "-o" bin)) "") 0) 0)
              (= (at (sh/exec-cmd (list bin) "") 0) 0))
       (progn
-        (link-run (append linker san) (cc-objs cc dir out (append (list "-O1" "-fPIC") san))
+        (link-run (append linker san) (cc-objs cc dir out target (append (list "-O1" "-fPIC") san))
                   obj (cat out "/codec-test") nil 0 "ASan/UBSan parity")
         (print "[PASS] codec ASan/UBSan")
         0)
@@ -545,11 +563,12 @@
          (san (list "-fsanitize=address,undefined" "-fno-sanitize-recover=all" "-fno-omit-frame-pointer")))
     (write-file (cat dir "/oracle.c") (cat (oracle-bytes) (oracle-record) (oracle-decode)))
     (write-file (cat dir "/fixture.c")
-                (cat (fixture-prefix) (fixture-events) (fixture-strings) (fixture-guards) (fixture-fuzz)))
-    (let ((objs (cc-objs cc dir o2 (list "-O2" "-fPIC"))) (o2-obj (cat o2 "/leaf.o")))
+                (cat (fixture-prefix) (fixture-events) (fixture-strings) (fixture-packets) (fixture-guards)
+                     (fixture-fuzz)))
+    (let ((objs (cc-objs cc dir o2 target (list "-O2" "-fPIC"))) (o2-obj (cat o2 "/leaf.o")))
       (leaf source o2-obj target "-O2" nil)
       (link-run linker objs o2-obj (cat o2 "/codec-test") nil 0 "host -O2 parity"))
-    (let* ((objs (cc-objs cc dir os (list "-Os" "-fPIC"))) (src (read-file source))
+    (let* ((objs (cc-objs cc dir os target (list "-Os" "-fPIC"))) (src (read-file source))
            (_ (leaf source obj target "-Os" nil))
            (_ (link-run linker objs obj bin nil 0 "host -Os parity"))
            (so-skips (so-check cc dir obj)))
@@ -559,7 +578,7 @@
       (check-mutants target dir src linker objs cases 1)
       (print (cat "[PASS] codec host -O2/-Os; " (str (len cases)) " exact-exit mutants"))
       (if (not (null vg)) (print "[PASS] codec Valgrind"))
-      (+ so-skips (if (null vg) 1 0) (san-check san-cc dir (list san-cc "-Wl,--gc-sections") obj san)
+      (+ so-skips (if (null vg) 1 0) (san-check san-cc dir target (list san-cc "-Wl,--gc-sections") obj san)
          (qemu-check cc dir source) (wasm-check cc dir source)))))
 
 ;; The clang triple matching each leaf_obj_audit target, for compiling the emitted header.
@@ -581,7 +600,7 @@
 (def- prefixed ((pre str) (names (list str))) -> (list str)
   (if (null names) nil (cons (cat pre (car names)) (prefixed pre (cdr names)))))
 
-;; Pin every emitted struct-layout macro to the AmEvRec prefix that am_codec.c passes to the leaf.
+;; Pin every emitted struct-layout macro to AmEvRec, which am_codec.c passes to the leaf.
 (def- layout-pins ((fields (list str))) -> str
   (if (null fields) ""
     (cat "_Static_assert(amcodecevent_OFF_" (car fields) " == offsetof(AmEvRec, " (car fields) "), \""
@@ -593,9 +612,9 @@
         (base (list cc (cat "--target=" triple) "-ffreestanding" "-std=c11" "-Wall" "-Wextra" "-Werror"
                     "-fsyntax-only" "-Iext/touch/core" "-include" hdr)))
     (write-file tu (cat "#include \"am_runtime.h\"\n"
-                        "_Static_assert(amcodecevent_SIZEOF == offsetof(AmEvRec, str), \"prefix\");\n"
+                        "_Static_assert(amcodecevent_SIZEOF == sizeof(AmEvRec), \"size\");\n"
                         (layout-pins (list "kind" "str_len" "target_node_id" "handler_id" "timestamp_ms" "arg0"
-                                           "arg1" "arg2" "arg3" "arg4" "arg1_u" "arg3_u" "arg4_u" "aux_seq"))))
+                                           "arg1" "arg2" "arg3" "arg4" "arg1_u" "arg3_u" "arg4_u" "aux_seq" "str"))))
     (exact 0 (cat "header pins " triple) (append base (list tu)))
     (exact 0 (cat "header vs am_codec.c " triple) (append base (list "ext/touch/core/am_codec.c")))))
 

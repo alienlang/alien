@@ -526,9 +526,7 @@
 ;; Boundary checks for direct leaf ABI, high-byte SD_REF, 64 KiB cap, C guards and lenient am_sd_index.
 (def- schema-guards-unit () -> str
   (cat
-    "static uint32_t put_name(uint8_t *b, uint32_t p, uint16_t nl, uint8_t ch) {\n"
-    "  am_wr_u16(b + p, nl); memset(b + p + 2, ch, nl); return p + 2U + nl;\n"
-    "}\n"
+    "int64_t am_codec_t_limit(uint8_t *, int64_t, int64_t);\nint64_t am_codec_t_desc(uint8_t *, int64_t, int64_t);\n"
     "static int test_schema_guards(void) {\n"
     "  static uint8_t big[65537];\n"
     "  const uint8_t r0[] = {8, 0, 0}, rmax[] = {8, 0xFF, 0xFF};\n"
@@ -544,55 +542,20 @@
     "  CHK(am_core_s_sd_expr(hi, 3, 0, 0x012C) == 3 && am_core_s_sd_expr(hi, 3, 0, 0x012B) == AM_ERR_VERIFY, 80);\n"
     "  CHK(am_core_s_sd_expr(b6f, 3, 0, 0x7000) == 3 && am_core_s_sd_expr(b6f, 3, 0, 0x6FFF) == AM_ERR_VERIFY, 81);\n"
     "  CHK(am_core_s_sd_expr(b70, 3, 0, 0x7000) == AM_ERR_VERIFY && am_core_s_sd_expr(b70, 3, 0, 0x7001) == 3, 82);\n"
-    "  /* High-byte SD_REF descriptor (tc = 0x012C = 300, idx = 0x012B valid vs 0x012C rejected). */\n"
-    "  uint32_t p = 2; am_wr_u16(big, 0x012C);\n"
-    "  for (unsigned i = 0; i < 0x012C; ++i) {\n"
-    "    big[p++] = 6; p = put_name(big, p, 1, 'a'); am_wr_u16(big + p, 0); p += 2;\n"
+    "  /* Each even case sits on a descriptor limit and the odd one after it is just past. */\n"
+    "  for (int64_t k = 0; k < 14; ++k) {\n"
+    "    uint32_t n = (uint32_t)am_codec_t_limit(big, sizeof big, k); int want = k & 1 ? AM_ERR_VERIFY : AM_OK;\n"
+    "    CHK(ref_schema(big, n) == want && am_schema_check(big, n) == want, 83);\n"
     "  }\n"
-    "  big[p++] = 8; big[p++] = 0x2B; big[p++] = 0x01;\n"
-    "  CHK(ref_schema(big, p) == AM_OK && am_schema_check(big, p) == AM_OK, 83);\n"
-    "  big[p - 2] = 0x2C;\n"
-    "  CHK(ref_schema(big, p) == AM_ERR_VERIFY && am_schema_check(big, p) == AM_ERR_VERIFY, 84);\n"
-    "  /* Valid 65,536-byte descriptor and 65,537-byte rejection. */\n"
-    "  p = 2; am_wr_u16(big, 1); big[p++] = 6; p = put_name(big, p, 1, 'S'); am_wr_u16(big + p, 255); p += 2;\n"
-    "  for (unsigned i = 0; i < 254; ++i) { p = put_name(big, p, 254, 'a'); big[p++] = 0; }\n"
-    "  uint32_t last_f = p; p = put_name(big, p, 246, 'a'); big[p++] = 0; big[p++] = 0;\n"
-    "  CHK(p == 65536 && ref_schema(big, p) == AM_OK && am_schema_check(big, p) == AM_OK, 85);\n"
-    "  CHK(am_core_s_sd_expr(big, 65536, 65535, 1) == 65536, 86);\n"
-    "  p = put_name(big, last_f, 247, 'a'); big[p++] = 0; big[p++] = 0;\n"
-    "  CHK(p == 65537 && ref_schema(big, p) == AM_ERR_VERIFY && am_schema_check(big, p) == AM_ERR_VERIFY, 87);\n"
+    "  CHK(am_codec_t_limit(big, sizeof big, 6) == 65536 && am_core_s_sd_expr(big, 65536, 65535, 1) == 65536, 84);\n"
     "  return 0;\n}\n"))
 
-;; Directed C-guard boundary mutants and lenient (non-strict) am_sd_index checks.
+;; C guards against an ADT without constructors and too many types, and lenient (non-strict) am_sd_index checks.
 (def- schema-cguards-unit () -> str
   (cat
     "static int test_schema_cguards(void) {\n"
-    "  static uint8_t big[4096]; uint8_t abuf[4096]; AmArena ar; AmExecCtx ctx;\n"
+    "  uint8_t abuf[4096]; AmArena ar; AmExecCtx ctx;\n"
     "  uint32_t *types = NULL, tc_out = 0;\n"
-    "  /* Name length boundaries: 0, 255, 256 (struct name and field name). */\n"
-    "  static const uint16_t nlens[3] = {0, 255, 256};\n"
-    "  for (unsigned k = 0; k < 3; ++k) {\n"
-    "    uint32_t p = 2; am_wr_u16(big, 1); big[p++] = 6; p = put_name(big, p, nlens[k], 'n');\n"
-    "    am_wr_u16(big + p, 0); p += 2; big[p++] = 0;\n"
-    "    int want = nlens[k] == 255 ? AM_OK : AM_ERR_VERIFY;\n"
-    "    CHK(ref_schema(big, p) == want && am_schema_check(big, p) == want, 88);\n"
-    "    p = 2; am_wr_u16(big, 1); big[p++] = 6; p = put_name(big, p, 1, 'S'); am_wr_u16(big + p, 1); p += 2;\n"
-    "    p = put_name(big, p, nlens[k], 'f'); big[p++] = 0; big[p++] = 0;\n"
-    "    CHK(ref_schema(big, p) == want && am_schema_check(big, p) == want, 89);\n"
-    "  }\n"
-    "  /* Count/field caps (255 vs 256) and ADT 0-ctor rejection. */\n"
-    "  for (uint16_t cnt = 255; cnt <= 256; ++cnt) {\n"
-    "    uint32_t p = 2; am_wr_u16(big, 1); big[p++] = 6; p = put_name(big, p, 1, 'S');\n"
-    "    am_wr_u16(big + p, cnt); p += 2;\n"
-    "    for (unsigned j = 0; j < cnt; ++j) { p = put_name(big, p, 1, 'f'); big[p++] = 0; }\n"
-    "    big[p++] = 0;\n"
-    "    int want = cnt == 255 ? AM_OK : AM_ERR_VERIFY;\n"
-    "    CHK(ref_schema(big, p) == want && am_schema_check(big, p) == want, 90);\n"
-    "    p = 2; am_wr_u16(big, 1); big[p++] = 7; p = put_name(big, p, 1, 'A'); am_wr_u16(big + p, 1); p += 2;\n"
-    "    p = put_name(big, p, 1, 'C'); am_wr_u16(big + p, cnt); p += 2;\n"
-    "    memset(big + p, 0, cnt); p += cnt; big[p++] = 0;\n"
-    "    CHK(ref_schema(big, p) == want && am_schema_check(big, p) == want, 91);\n"
-    "  }\n"
     "  const uint8_t adt0[] = {1,0, 7,1,0,'A',0,0, 0};\n"
     "  CHK(ref_schema(adt0, sizeof adt0) == AM_ERR_VERIFY, 92);\n"
     "  CHK(am_schema_check(adt0, sizeof adt0) == AM_ERR_VERIFY, 920);\n"
@@ -611,6 +574,43 @@
     "  CHK(am_sd_index(&ctx, len_empty, 7, &types, &tc_out) == AM_ERR_VERIFY, 101);\n"
     "  const uint8_t len_badref[] = {1,0, 6,0,0, 1,0, 0,0, 8,1,0, 0};\n"
     "  CHK(am_sd_index(&ctx, len_badref, sizeof len_badref, &types, &tc_out) == AM_ERR_VERIFY, 102);\n"
+    "  return 0;\n}\n"))
+
+;; Strict descriptor walks through the public State API: status order with a full arena, arena use, and offsets above 32,767.
+(def- schema-state-unit () -> str
+  (cat
+    "static int state_rc(AmExecCtx *ctx, AmVal v, const uint8_t *d, uint32_t n, size_t room, int want) {\n"
+    "  uint8_t out[256]; uint32_t len = 0; AmArena *a = ctx->arena; size_t used = a->used, cap = a->cap;\n"
+    "  a->cap = used + room;\n"
+    "  int c = am_state_conforms(ctx, v, d, n), e = am_amst_encode(ctx, v, d, n, out, sizeof out, &len);\n"
+    "  a->cap = cap;\n"
+    "  return c == want && e == want && a->used == used;\n"
+    "}\n"
+    "static int test_schema_state(void) {\n"
+    "  static uint64_t abuf[64]; static uint8_t d[40000]; uint8_t out[256]; uint32_t len = 0, tc = 0, *types = NULL;\n"
+    "  AmArena ar; AmExecCtx ctx; int err = 0; memset(&ctx, 0, sizeof ctx);\n"
+    "  am_arena_init(&ar, (uint8_t *)abuf, sizeof abuf, 1);\n"
+    "  ctx.arena = &ar; ctx.spaces[0] = &ar; ctx.nspaces = 1; ctx.fuel = ctx.work = 1 << 20;\n"
+    "  AmVal f = am_val_from_i59(7), v = am_rt_mk_struct(&ctx, am_struct_tag(1, 0), &f, 1, &err), back = AM_NIL;\n"
+    "  AmVal v2 = am_rt_mk_struct(&ctx, am_struct_tag(2, 0), &f, 1, &err);\n"
+    "  for (int64_t k = 1; k < 8; ++k) {\n"
+    "    uint32_t n = (uint32_t)am_codec_t_desc(d, sizeof d, k);\n"
+    "    CHK(state_rc(&ctx, v, d, n, 0, AM_ERR_VERIFY) && state_rc(&ctx, v, d, n, 64, AM_ERR_VERIFY), 103);\n"
+    "  }\n"
+    "  uint32_t n = (uint32_t)am_codec_t_desc(d, sizeof d, 0);\n"
+    "  CHK(err == 0 && state_rc(&ctx, v, d, n, 8, AM_OK) && state_rc(&ctx, v, d, n, 7, AM_ERR_OOM) && state_rc(&ctx, v, d, n, 0, AM_ERR_OOM), 104);\n"
+    "  CHK(state_rc(&ctx, v, NULL, 9, 0, AM_ERR_VERIFY) && state_rc(&ctx, v2, d, n, 8, AM_ERR_SCHEMA_MISMATCH), 105);\n"
+    "  size_t used = ar.used, cap = ar.cap;\n"
+    "  CHK(am_amst_encode(&ctx, v, d, n, out, sizeof out, &len) == AM_OK, 106);\n"
+    "  ar.cap = used;\n"
+    "  CHK(am_amst_decode_direct(&ctx, out, len, d, n, &back) == AM_ERR_OOM && back == AM_NIL, 107);\n"
+    "  CHK(am_sd_index(&ctx, d, n + 1, &types, &tc) == AM_ERR_OOM && types == NULL && tc == 0, 108);\n"
+    "  ar.cap = cap;\n"
+    "  CHK(am_amst_decode_direct(&ctx, out, len, d, n, &back) == AM_OK && am_state_conforms(&ctx, back, d, n) == AM_OK, 109);\n"
+    "  /* The second type starts past 32,767. */\n"
+    "  n = (uint32_t)am_codec_t_desc(d, sizeof d, 8);\n"
+    "  CHK(am_state_conforms(&ctx, v2, d, n) == AM_OK && am_state_conforms(&ctx, v, d, n) == AM_ERR_SCHEMA_MISMATCH, 110);\n"
+    "  CHK(am_sd_index(&ctx, d, n, &types, &tc) == (int)(n - 3) && tc == 2 && types[0] == 2 && types[1] == n - 13, 111);\n"
     "  return 0;\n}\n"))
 
 ;; Probe every depth boundary, all first-byte tags, truncated inputs, and seeded descriptor mutations.
@@ -645,6 +645,7 @@
     "  }\n"
     "  int rc = test_schema_guards(); if (rc) return rc;\n"
     "  rc = test_schema_cguards(); if (rc) return rc;\n"
+    "  rc = test_schema_state(); if (rc) return rc;\n"
     "  puts(\"[OK] AMSD C11 oracle: exact offsets, depth, tags, ABI guards, C guards and mutations\");\n"
     "  return 0;\n"
     "}\n"))
@@ -737,6 +738,12 @@
                                           (sh/path-join root "ext/touch/core/am_codec_leaf_s.aln")
                                           "--out-obj" codec) ""))
                (_ (if (= (at codec-r 0) 0) nil (error (at codec-r 2))))
+               (cases (sh/path-join wd "codec_cases.o"))
+               (cases-r (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden"
+                                          "--target" htgt "-Os" "--verify-ir" "--file"
+                                          (sh/path-join root "tests/touch/leaf_s/codec_cases.als")
+                                          "--out-obj" cases) ""))
+               (_ (if (= (at cases-r 0) 0) nil (error (at cases-r 2))))
                (leaves (list obj aot-obj (layout-obj wd) (rec-obj wd) codec))
                (core-cs (join-paths root (list "ext/touch/core/am_codec.c" "ext/touch/core/am_layout.c"
                                                "ext/touch/core/am_reconcile.c" "ext/touch/core/am_runtime.c"
@@ -761,13 +768,13 @@
                (r-iso (if (fx>= r-so 0) (check-aot-only-isolation cc root wd leaves rl-obj) -1))
                (src (sh/path-join wd "am_core_leaf_unit.c"))
                (_ (write-file src (cat (unit-c-part1 hdr aot-hdr rl-hdr) (schema-oracle)
-                                        (schema-guards-unit) (schema-cguards-unit) (schema-unit)
+                                        (schema-guards-unit) (schema-cguards-unit) (schema-state-unit) (schema-unit)
                                         (unit-c-part2))))
                (b-o2 (sh/path-join wd "am_core_leaf_unit_o2"))
                (c-o2 (if (and (fx>= r-iso 0) (fx= (at r-vm 0) 0))
                        (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
                                                   (cat "-I" inc-core) src)
-                                            core-cs leaves (list rl-obj vm-obj "-o" b-o2)) "")
+                                            core-cs leaves (list rl-obj vm-obj cases "-o" b-o2)) "")
                        (list 1 "" (at r-vm 2))))
                (e-o2 (if (fx= (at c-o2 0) 0) (sh/exec-cmd (list b-o2) "") (list 1 "" (at c-o2 2))))
                (san-fl (list "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined" "-fno-omit-frame-pointer"))
@@ -777,7 +784,7 @@
                                  (cs (sh/exec-cmd (append (list san-cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
                                                                 (cat "-I" inc-core))
                                                           san-fl (list src) core-cs leaves
-                                                          (list rl-obj vm-obj "-o" b-s)) ""))
+                                                          (list rl-obj vm-obj cases "-o" b-s)) ""))
                                  (es (if (fx= (at cs 0) 0) (sh/exec-cmd (list b-s) "") (list 1 "" (at cs 2)))))
                             (if (fx= (at es 0) 0)
                               (progn (print "[OK] test_core_leaf_s (ASan+UBSan: 0 errors)") 0)
