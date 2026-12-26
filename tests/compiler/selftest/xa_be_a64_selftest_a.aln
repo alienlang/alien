@@ -2135,6 +2135,20 @@
                   (xa-be-a64-parse-ir "((lbl \"xfn_j\") (cbz 2 20) (movz 1 0 0) (lbl 5) (lbl \"xjtb_3\") (add-i 16 0 16) (ldr-rx 6 16 1 3) (add-i 1 1 1) (cmp-i 1 10) (bcond \"lt\" 5) (ret) (lbl 20) (adr-lbl 16 \"xjtbl_9\") (ldr-rx 16 16 3 1) (br 16))")))
         (ir-x16 (xa-be-a64-peep-post
                   (xa-be-a64-parse-ir "((lbl \"xfn_x16\") (movz 1 0 0) (lbl 5) (add-i 16 0 16) (ldr-rx 2 16 1 3) (ldr-rx 3 16 4 3) (add-i 16 0 16) (ldr-rx 6 16 7 3) (add-i 1 1 1) (cmp-i 1 10) (bcond \"lt\" 5) (add-r 0 2 3) (add-r 0 0 6) (ret))")))
+        (ir-x16-nb (xa-be-a64-peep-post
+                     (xa-be-a64-parse-ir "((lbl \"xfn_x16nb\") (movz 1 0 0) (lbl 5) (add-i 16 0 16) (ldr-rx 2 16 1 3) (add-r 3 16 4) (add-i 16 0 16) (ldr-rx 6 16 7 3) (add-i 1 1 1) (cmp-i 1 10) (bcond \"lt\" 5) (add-r 0 2 3) (add-r 0 0 6) (ret))")))
+        (ir-subc (xa-be-a64-peep-post
+                   (xa-be-a64-parse-ir "((lbl \"xfn_sc\") (sub-i 5 7 6) (cmp-i 7 6) (csel 5 5 31 \"cs\") (mov-rr 0 5) (ret))")))
+        (ir-idxo (xa-be-a64-peep-post
+                   (xa-be-a64-parse-ir "((lbl \"xfn_io\") (sub-i 3 0 1) (add-i 16 1 11) (ldr-rb 3 16 3 0) (mov-rr 0 3) (ret))")))
+        (ir-mm4z (xa-be-a64-peep-post
+                   (xa-be-a64-parse-ir "((lbl \"xfn_mm4\") (v-ushr s4 31 5 31) (v-usra d2 31 31 31) (v-umov-b 8 31 0) (v-umov-b 17 31 8) (add-r-lsl 8 8 17 2) (cbnz 8 9) (movz 0 1 0) (ret) (lbl 9) (movz 0 0 0) (ret))")))
+        (ir-pcmm (xa-be-a64-peep-post
+                   (xa-be-a64-parse-ir "((lbl \"xfn_pcm\") (v-ushr b16 31 1 7) (v-usra h8 31 31 7) (v-usra s4 31 31 14) (v-usra d2 31 31 28) (v-ins-b1-8 31 31) (v-umov-h 0 31 0) (fmov-dx 31 0) (cnt-8b 31 31) (addv-8b 31 31) (fmov-xd 0 31) (ret))")))
+        (ir-qp (xa-be-a64-peep-post
+                 (xa-be-a64-parse-ir "((lbl \"xfn_qp\") (add-i 8 2 16) (ldr-rq 3 0 2 0) (ldr-rq 4 0 8 0) (str-rq 3 1 2 0) (add-i 8 2 16) (str-rq 4 1 8 0) (ret))")))
+        (ir-hcmp (xa-be-a64-peep-post
+                   (xa-be-a64-parse-ir "((lbl \"xfn_hcmp\") (cmp-i 1 10) (bcond \"lt\" 5) (ret) (lbl 5) (add-i 16 0 16) (ldr-rx 2 16 1 3) (add-i 1 1 1) (cmp-i 1 10) (bcond \"lt\" 5) (mov-rr 0 2) (ret))")))
         (ir-rmv (xa-be-a64-peep-post
                   (xa-be-a64-parse-ir "((lbl \"xfn_rmv\") (cmp-r 0 2) (cset 1 \"eq\") (cbz 1 7) (movz 0 1 0) (str-x 31 28 224) (ret) (lbl 7) (movz 0 2 0) (str-x 31 28 224) (ret))")))
         (ir-ab (xa-be-a64-peep-post
@@ -2177,8 +2191,23 @@
         (ir-ctu (xa-be-a64-peep-dedup-traps
                   (xa-be-a64-parse-ir "((stur-x 2 28 208) (cbz 0 10) (cbz 1 11) (ret) (lbl 10) (bl \"rt_prim_oob\") (brk 0) (lbl 11) (bl \"rt_prim_oob\") (brk 0))"))))
     (and (xa-be-a64-ir-has-exact-op-p ir-jtb (list 'add-i 16 0 16))
-         (xa-be-a64-ir-has-exact-op-p ir-x16 (list 'add-i 16 0 16))
-         (xa-be-a64-ir-has-exact-op-p ir-x16 (list 'ldr-rx 3 16 4 3))
+         (not (xa-be-a64-ir-has-exact-op-p ir-x16 (list 'add-i 16 0 16)))
+         (xa-be-a64-ir-has-exact-op-p ir-x16 (list 'ldr-rx 3 15 4 3))
+         (xa-be-a64-ir-has-exact-op-p ir-x16-nb (list 'add-i 16 0 16))
+         (xa-be-a64-ir-has-exact-op-p ir-x16-nb (list 'add-r 3 16 4))
+         (xa-be-a64-ir-has-exact-op-p ir-subc (list 'subs-i 5 7 6))
+         (not (xa-be-a64-ir-has-op-p ir-subc 'cmp-i))
+         (xa-be-a64-ir-has-exact-op-p ir-idxo (list 'add-i 16 1 10))
+         (not (xa-be-a64-ir-has-op-p ir-idxo 'sub-i))
+         (xa-be-a64-ir-has-exact-op-p ir-mm4z (list 'v-sminv 's4 31 5))
+         (xa-be-a64-ir-has-exact-op-p ir-mm4z (list 'tbnz 8 31 9))
+         (xa-be-a64-ir-has-exact-op-p ir-pcmm (list 'v-addv 'b16 31 31))
+         (not (xa-be-a64-ir-has-op-p ir-pcmm 'cnt-8b))
+         (xa-be-a64-ir-has-exact-op-p ir-qp (list 'ldp-q-off 3 4 16 0))
+         (xa-be-a64-ir-has-exact-op-p ir-qp (list 'stp-q-off 3 4 16 0))
+         (equal (nth 1 ir-hcmp) (list 'add-i 15 0 16))
+         (equal (nth 2 ir-hcmp) (list 'cmp-i 1 10))
+         (equal (nth 3 ir-hcmp) (list 'bcond "lt" 5))
          (xa-be-a64-ir-has-exact-op-p ir-rmv (list 'cset 1 "eq"))
          (xa-be-a64-ir-has-exact-op-p ir-ab (list 'and-bm 16 3 63 0))
          (xa-be-a64-ir-has-exact-op-p ir-dt (list 'lbl 11))
@@ -2201,7 +2230,88 @@
          (xa-be-a64-ir-has-exact-op-p ir-ctu (list 'lbl 11))
          (null (xa-be-a64-peep-fold-csel-op '(add-i 31 0 1) '(csel 1 31 2 "eq")))
          (null (xa-be-a64-peep-fold-csel-op '(neg-r 31 0) '(csel 1 31 2 "eq")))
-         (null (xa-be-a64-peep-fold-csel-op '(mvn-r 31 0) '(csel 1 2 31 "eq"))))))
+         (null (xa-be-a64-peep-fold-csel-op '(mvn-r 31 0) '(csel 1 2 31 "eq")))
+         (xa-be-a64-scalar-peep-neg-selftest))))
+
+;; Negative regression selftests for AArch64 post-RA scalar/NEON peepholes and natural-loop hoisting:
+;; FP `q16` vs GPR `x16`, `ldar-x 16` kill, `movk` base mutation, dead-`x16` fallthrough carry (C3), irreducible loop,
+;; `rd==17`/live-`x17` popcnt, `cmp-sp` operand-1 read, `bl` preservation on `qpair`/`idx-off`/`movemask_4s`,
+;; IPRA `call-use-m` preservation across `bl`, and live-`v31` refusal (`v-umov-b`, `v-sxtl`, 3-op `v-eor`,
+;; RMW `v-fcvtn2-h`, arbitrary `bl; brk`).
+(def xa-be-a64-scalar-peep-neg-selftest ()
+  (let ((ir-q16 (xa-be-a64-peep-post
+                  (xa-be-a64-parse-ir "((lbl \"xfn_q16\") (movz 1 0 0) (lbl 5) (add-i 16 0 16) (ldr-rq 16 16 1 0) (add-r 3 16 4) (add-i 1 1 1) (cmp-i 1 10) (bcond \"lt\" 5) (mov-rr 0 3) (ret))")))
+        (ir-ldar (xa-be-a64-peep-post
+                   (xa-be-a64-parse-ir "((lbl \"xfn_ldar\") (movz 1 0 0) (lbl 5) (add-i 16 0 16) (ldr-rx 2 16 1 3) (ldar-x 16 0) (ldr-rx 3 16 4 3) (add-i 1 1 1) (cmp-i 1 10) (bcond \"lt\" 5) (add-r 0 2 3) (ret))")))
+        (ir-movk (xa-be-a64-peep-post
+                   (xa-be-a64-parse-ir "((lbl \"xfn_mk\") (movz 1 0 0) (lbl 5) (add-i 16 0 16) (ldr-rx 2 16 1 3) (movk 0 1 1) (add-i 1 1 1) (cmp-i 1 10) (bcond \"lt\" 5) (mov-rr 0 2) (ret))")))
+        (ir-ftd (xa-be-a64-peep-post
+                  (xa-be-a64-parse-ir "((lbl \"xfn_ftd\") (movz 1 0 0) (lbl 5) (add-i 16 0 16) (ldr-rx 2 16 1 3) (cbz 2 9) (ldar-x 16 4) (ldr-rx 3 16 1 3) (lbl 9) (add-i 1 1 1) (cmp-i 1 10) (bcond \"lt\" 5) (add-r 0 2 3) (ret))")))
+        (ir-ftd2 (xa-be-a64-peep-post
+                   (xa-be-a64-parse-ir "((lbl \"xfn_ftd2\") (movz 1 0 0) (lbl 5) (add-i 16 0 16) (ldr-rx 2 16 1 3) (cbz 2 9) (add-i 16 4 0) (ldr-rx 3 16 1 3) (lbl 9) (add-i 1 1 1) (cmp-i 1 10) (bcond \"lt\" 5) (add-r 0 2 3) (ret))")))
+        (ir-irr (xa-be-a64-peep-post
+                  (xa-be-a64-parse-ir "((lbl \"xfn_irr\") (cbz 4 6) (lbl 5) (add-i 1 1 1) (lbl 6) (add-i 16 0 16) (ldr-rx 2 16 1 3) (cmp-i 1 10) (bcond \"lt\" 5) (mov-rr 0 2) (ret))")))
+        (ir-pc17 (xa-be-a64-peep-post
+                   (xa-be-a64-parse-ir "((lbl \"xfn_pc17\") (v-ushr s4 31 5 31) (v-usra d2 31 31 31) (v-umov-b 17 31 0) (v-umov-b 17 31 8) (add-r-lsl 17 17 17 2) (fmov-dx 31 17) (cnt-8b 31 31) (addv-8b 31 31) (fmov-xd 0 31) (ret))")))
+        (ir-pcl17 (xa-be-a64-peep-post
+                    (xa-be-a64-parse-ir "((lbl \"xfn_pcl17\") (v-ushr s4 31 5 31) (v-usra d2 31 31 31) (v-umov-b 3 31 0) (v-umov-b 17 31 8) (add-r-lsl 3 3 17 2) (fmov-dx 31 3) (cnt-8b 31 31) (addv-8b 31 31) (fmov-xd 0 31) (add-r 0 0 17) (ret))")))
+        (ir-qpbl (xa-be-a64-peep-post
+                   (xa-be-a64-parse-ir "((lbl \"xfn_qpbl\") (add-i 12 2 16) (ldr-rq 3 0 2 0) (ldr-rq 4 0 12 0) (bl \"xfn_h\") (ret))")))
+        (ir-qpxb (xa-be-a64-peep-post
+                   (xa-be-a64-parse-ir "((lbl \"xfn_qpxb\") (add-i 12 2 16) (ldr-rq 3 0 2 0) (ldr-rq 4 0 12 0) (b 9) (lbl 9) (bl \"leaf_reads_x12\") (ret))")))
+        (ir-qpcsp (xa-be-a64-peep-post
+                    (xa-be-a64-parse-ir "((lbl \"xfn_qpcsp\") (add-i 8 2 16) (ldr-rq 3 0 2 0) (ldr-rq 4 0 8 0) (cmp-sp 16 0) (cset 0 \"eq\") (ret))")))
+        (ir-idxbl (xa-be-a64-peep-post
+                    (xa-be-a64-parse-ir "((lbl \"xfn_idxbl\") (sub-i 3 0 1) (add-i 16 1 11) (ldr-rb 3 16 3 0) (b 9) (lbl 9) (bl \"leaf_reads_x16\") (ret))")))
+        (ir-idxbl-tc (xa-be-a64-peep-post
+                       (xa-be-a64-parse-ir "((lbl \"xfn_idxbltc\") (sub-i 3 0 1) (add-i 16 1 11) (ldr-rb 3 16 3 0) (b 9) (lbl 9) (bl \"xfn_leaf_reads_x16\") (ret) (b \"xfn_leaf_reads_x16\"))")))
+        (ir-mm4b17 (xa-be-a64-peep-post
+                     (xa-be-a64-parse-ir "((lbl \"xfn_mm4b17\") (v-ushr s4 31 5 31) (v-usra d2 31 31 31) (v-umov-b 8 31 0) (v-umov-b 17 31 8) (add-r-lsl 8 8 17 2) (cbnz 8 9) (movz 0 1 0) (ret) (lbl 9) (bl \"leaf_reads_x17\") (ret))")))
+        (ir-ipra-ho (xa-be-a64-peep-post-ex
+                      (xa-be-a64-parse-ir "((lbl \"xfn_iho\") (movz 1 0 0) (lbl 5) (add-i 16 0 16) (ldr-rx 2 16 1 3) (add-i 1 1 1) (cmp-i 1 10) (bcond \"lt\" 5) (bl \"xfn_lf\") (add-r 0 2 15) (ret))")
+                      (put (map) "xfn_lf" (cons 1 1))))
+        (ir-ipra-mm (xa-be-a64-peep-post-ex
+                      (xa-be-a64-parse-ir "((lbl \"xfn_imm\") (v-ushr s4 31 5 31) (v-usra d2 31 31 31) (v-umov-b 8 31 0) (v-umov-b 17 31 8) (add-r-lsl 8 8 17 2) (cbnz 8 9) (bl \"xfn_lf\") (mov-rr 0 8) (ret) (lbl 9) (movz 0 0 0) (ret))")
+                      (put (map) "xfn_lf" (cons 1 1))))
+        (ir-mm4v (xa-be-a64-peep-post
+                   (xa-be-a64-parse-ir "((lbl \"xfn_mm4v\") (v-ushr s4 31 5 31) (v-usra d2 31 31 31) (v-umov-b 8 31 0) (v-umov-b 17 31 8) (add-r-lsl 8 8 17 2) (cbnz 8 9) (v-umov-b 0 31 0) (ret) (lbl 9) (movz 0 0 0) (ret))")))
+        (ir-mm4sx (xa-be-a64-peep-post
+                    (xa-be-a64-parse-ir "((lbl \"xfn_mm4sx\") (v-ushr s4 31 5 31) (v-usra d2 31 31 31) (v-umov-b 8 31 0) (v-umov-b 17 31 8) (add-r-lsl 8 8 17 2) (cbnz 8 9) (v-sxtl 2 31) (ret) (lbl 9) (movz 0 0 0) (ret))")))
+        (ir-mm4e3 (xa-be-a64-peep-post
+                    (xa-be-a64-parse-ir "((lbl \"xfn_mm4e3\") (v-ushr s4 31 5 31) (v-usra d2 31 31 31) (v-umov-b 8 31 0) (v-umov-b 17 31 8) (add-r-lsl 8 8 17 2) (cbnz 8 9) (v-eor 2 31 6) (ret) (lbl 9) (movz 0 0 0) (ret))")))
+        (ir-mm4f2 (xa-be-a64-peep-post
+                    (xa-be-a64-parse-ir "((lbl \"xfn_mm4f2\") (v-ushr s4 31 5 31) (v-usra d2 31 31 31) (v-umov-b 8 31 0) (v-umov-b 17 31 8) (add-r-lsl 8 8 17 2) (cbnz 8 9) (v-fcvtn2-h 31 6) (ret) (lbl 9) (movz 0 0 0) (ret))")))
+        (ir-mm4bl (xa-be-a64-peep-post
+                    (xa-be-a64-parse-ir "((lbl \"xfn_mm4bl\") (v-ushr s4 31 5 31) (v-usra d2 31 31 31) (v-umov-b 8 31 0) (v-umov-b 17 31 8) (add-r-lsl 8 8 17 2) (cbnz 8 9) (movz 0 1 0) (ret) (lbl 9) (bl \"foo\") (brk 0))")))
+        (air-ipra-mm (nth 1 (xa-be-a64-compile-air-str-mir
+                              "(air-module t (attrs privileged) (func lf ((x i64)) -> (i64) (attrs (effects) noguard no-tc) (block e ((x i64)) (= (a i64) (l.mul x (i 3))) (= (b i64) (l.add a (i 7))) (ret b))) (func cl ((q i64) (n i64)) -> (i64) (attrs (effects read write alloc move hp trap div) noguard no-tc) (block e ((q i64) (n i64)) (= (p ptr) (l.i64.to.ptr q)) (= (v0 i64) (l.load (type i64) p (i 512))) (= (v1 i64) (l.load (type i64) p (i 520))) (= (v2 i64) (l.load (type i64) p (i 528))) (= (v3 i64) (l.load (type i64) p (i 536))) (= (v4 i64) (l.load (type i64) p (i 544))) (= (v5 i64) (l.load (type i64) p (i 552))) (= (v6 i64) (l.load (type i64) p (i 560))) (= (v7 i64) (l.load (type i64) p (i 568))) (= (v8 i64) (l.load (type i64) p (i 576))) (= (v9 i64) (l.load (type i64) p (i 584))) (= (s4 (vec i32 4)) (v.load (type (vec i32 4)) p (i 464))) (= (m i64) (v.movemask (type (vec i32 4)) s4)) (= (c b1) (l.ne m (i 0))) (br c aa bb)) (block bb () (ret (i 0))) (block aa () (= (s5 (vec i32 4)) (v.load (type (vec i32 4)) p (i 448))) (= (mm i64) (v.movemask (type (vec i32 4)) s5)) (l.store (type i64) p (i 0) mm) (= (r i64) (call.rt (sym lf) n) (attr nogc t)) (= (z i64) (l.add r m)) (= (a1 i64) (l.add z v0)) (= (a2 i64) (l.add a1 v1)) (= (a3 i64) (l.add a2 v2)) (= (a4 i64) (l.add a3 v3)) (= (a5 i64) (l.add a4 v4)) (= (a6 i64) (l.add a5 v5)) (= (a7 i64) (l.add a6 v6)) (= (a8 i64) (l.add a7 v7)) (= (a9 i64) (l.add a8 v8)) (= (a10 i64) (l.add a9 v9)) (ret a10))))")))
+        (air-ipra-link (nth 1 (xa-be-a64-compile-air-str-mir
+                                "(air-module t (attrs privileged) (func lf ((x i64)) -> (i64) (attrs (effects) noguard no-tc) (block e ((x i64)) (= (a i64) (l.mul x (i 3))) (= (b i64) (l.add a (i 7))) (ret b))) (func cl ((q i64) (n i64)) -> (i64) (attrs (effects read write alloc move hp trap div) noguard no-tc) (block e ((q i64) (n i64)) (= (p ptr) (l.i64.to.ptr q)) (= (v0 i64) (l.load (type i64) p (i 512))) (= (v1 i64) (l.load (type i64) p (i 520))) (= (v2 i64) (l.load (type i64) p (i 528))) (= (v3 i64) (l.load (type i64) p (i 536))) (= (v4 i64) (l.load (type i64) p (i 544))) (= (v5 i64) (l.load (type i64) p (i 552))) (= (v6 i64) (l.load (type i64) p (i 560))) (= (v7 i64) (l.load (type i64) p (i 568))) (= (v8 i64) (l.load (type i64) p (i 576))) (= (v9 i64) (l.load (type i64) p (i 584))) (= (s4 (vec i32 4)) (v.load (type (vec i32 4)) p (i 464))) (= (m i64) (v.movemask (type (vec i32 4)) s4)) (= (c b1) (l.ne m (i 0))) (br c aa bb)) (block bb () (ret (i 0))) (block aa () (= (s5 (vec i32 4)) (v.load (type (vec i32 4)) p (i 448))) (= (mm i64) (v.movemask (type (vec i32 4)) s5)) (l.store (type i64) p (i 0) mm) (= (r i64) (call (sym lf) n) (attr nogc t)) (= (z i64) (l.add r m)) (= (a1 i64) (l.add z v0)) (= (a2 i64) (l.add a1 v1)) (= (a3 i64) (l.add a2 v2)) (= (a4 i64) (l.add a3 v3)) (= (a5 i64) (l.add a4 v4)) (= (a6 i64) (l.add a5 v5)) (= (a7 i64) (l.add a6 v6)) (= (a8 i64) (l.add a7 v7)) (= (a9 i64) (l.add a8 v8)) (= (a10 i64) (l.add a9 v9)) (ret a10))))"))))
+    (and (xa-be-a64-ir-has-exact-op-p ir-q16 (list 'add-i 16 0 16))
+         (xa-be-a64-ir-has-exact-op-p ir-ldar (list 'ldr-rx 3 16 4 3))
+         (xa-be-a64-ir-has-exact-op-p ir-movk (list 'add-i 16 0 16))
+         (xa-be-a64-ir-has-exact-op-p ir-ftd (list 'ldr-rx 3 16 1 3))
+         (xa-be-a64-ir-has-exact-op-p ir-ftd2 (list 'ldr-rx 3 16 1 3))
+         (xa-be-a64-ir-has-exact-op-p ir-irr (list 'add-i 16 0 16))
+         (xa-be-a64-ir-has-op-p ir-pc17 'cnt-8b)
+         (xa-be-a64-ir-has-op-p ir-pcl17 'cnt-8b)
+         (not (xa-be-a64-ir-has-op-p ir-qpbl 'ldp-q-off))
+         (not (xa-be-a64-ir-has-op-p ir-qpxb 'ldp-q-off))
+         (not (xa-be-a64-ir-has-op-p ir-qpcsp 'ldp-q-off))
+         (xa-be-a64-ir-has-op-p ir-idxbl 'sub-i)
+         (xa-be-a64-ir-has-op-p ir-idxbl-tc 'sub-i)
+         (not (xa-be-a64-ir-has-op-p ir-mm4b17 'v-sminv))
+         (not (xa-be-a64-ir-has-exact-op-p ir-ipra-ho (list 'add-i 15 0 16)))
+         (xa-be-a64-ir-has-exact-op-p ir-ipra-ho (list 'add-i 14 0 16))
+         (not (xa-be-a64-ir-has-op-p ir-ipra-mm 'v-sminv))
+         (not (xa-be-a64-ir-has-op-p ir-mm4v 'v-sminv))
+         (not (xa-be-a64-ir-has-op-p ir-mm4sx 'v-sminv))
+         (not (xa-be-a64-ir-has-op-p ir-mm4e3 'v-sminv))
+         (not (xa-be-a64-ir-has-op-p ir-mm4f2 'v-sminv))
+         (not (xa-be-a64-ir-has-op-p ir-mm4bl 'v-sminv))
+         (not (xa-be-a64-ir-has-op-p air-ipra-mm 'v-sminv))
+         (xa-be-a64-ir-has-exact-op-p air-ipra-link (list 'bl "xfn_lf"))
+         (not (xa-be-a64-ir-has-op-p air-ipra-link 'v-sminv)))))
 
 ;; Combined P9 AArch64 peephole/NHR/f64-constant selftest returning t, or raising with the failing group's name.
 (def xa-be-a64-p9-peep-selftest ()

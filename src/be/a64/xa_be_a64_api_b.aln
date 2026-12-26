@@ -1626,7 +1626,8 @@
       (if (fx< mask 0)
         ipra
         (vec (vec-ref ipra 0) (put (vec-ref ipra 1) (xa-air-fn-name fn) mask)
-             (xa-be-a64-ipra-put-lbls ir mask (vec-ref ipra 2)) (vec-ref ipra 3))))))
+             (put (xa-be-a64-ipra-put-lbls ir mask (vec-ref ipra 2)) (xa-air-fn-name fn) mask)
+             (vec-ref ipra 3))))))
 
 ;; Prepend `(align32)` before any raw leaf called by another function in the module.
 (def- xa-be-a64-ipra-align (ir fn ipra)
@@ -1702,15 +1703,40 @@
           (put acc k (cons u (fxor (fxor (get ipra-lbl-m k) 1) 196608)))
           acc)))))
 
-;; Return `call-use-m` enriched with exact IPRA clobber masks for downstream peephole/liveness passes.
-(def- xa-be-a64-ipra-patch-cuse (cuse ipra-lbl-m)
-  (if (or (null cuse) (null ipra-lbl-m) (fx= (map-len ipra-lbl-m) 0))
+;; Scan instructions `insts[j..n)` in one AIR block and enrich `acc` with IPRA `(arg-use . clobber-def)` for any
+;; `call.rt`/`call`/`call.u` callee recorded in `ipra-lbl-m` (`O(insts_in_blk)`).
+(def- xa-be-a64-ipra-patch-cuse-insts (insts j n ipra-lbl-m acc)
+  (if (fx>= j n)
+    acc
+    (let* ((ins (xa-air-v-inst-at insts j))
+           (op (str (xa-air-inst-op ins))))
+      (xa-be-a64-ipra-patch-cuse-insts insts (fx+ j 1) n ipra-lbl-m
+        (if (or (equal op "call.rt") (equal op "call") (equal op "call.u"))
+          (let* ((args (xa-air-inst-args ins))
+                 (callee (if (pairp args) (xa-air-v-callee-name args) nil)))
+            (if (and (stringp callee) (has ipra-lbl-m callee) (not (has acc callee)))
+              (let* ((nargs (xa-list-len (cdr args)))
+                     (u (if (fx< nargs 8) (fx- (fxshl 1 nargs) 1) 255)))
+                (put acc callee (cons u (fxor (fxor (get ipra-lbl-m callee) 1) 196608))))
+              acc))
+          acc)))))
+
+;; Scan all AIR blocks `blks[i..n)` of one function to enrich `acc` with IPRA callees (`O(insts_in_fn)`).
+(def- xa-be-a64-ipra-patch-cuse-blks (blks i n ipra-lbl-m acc)
+  (if (fx>= i n)
+    acc
+    (let ((insts (xa-air-blk-insts (xa-air-v-blk-at blks i))))
+      (xa-be-a64-ipra-patch-cuse-blks blks (fx+ i 1) n ipra-lbl-m
+        (xa-be-a64-ipra-patch-cuse-insts insts 0 (xa-air-v-ninsts insts) ipra-lbl-m acc)))))
+
+;; Return `call-use-m` enriched with exact IPRA clobber masks for downstream peephole/liveness passes in `O(|cuse| + |fn|)`.
+(def- xa-be-a64-ipra-patch-cuse (cuse ipra-lbl-m air-fn)
+  (if (or (null ipra-lbl-m) (fx= (map-len ipra-lbl-m) 0))
     cuse
-    (map-fold
-      (lambda (acc k u)
-        (if (and (not (pairp u)) (has ipra-lbl-m k))
-          (put acc k (cons u (fxor (fxor (get ipra-lbl-m k) 1) 196608))) acc))
-      cuse cuse)))
+    (let* ((c0 (if (mapp cuse) (xa-be-a64-ipra-patch-cuse-loop (map-keys cuse) cuse ipra-lbl-m cuse) (map)))
+           (blks (xa-air-fn-blocks air-fn))
+           (c1 (xa-be-a64-ipra-patch-cuse-blks blks 0 (xa-air-v-nblks blks) ipra-lbl-m c0)))
+      (if (and (null cuse) (fx= (map-len c1) 0)) nil c1))))
 
 ;; True when GPR `r` is dead at label `lbl` using `lbl-m` and `lin-m` (dense `i64-vec` or map) from AArch64 liveness.
 (def xa-be-a64-pp-dead-at-lbl-p (r lbl lbl-m lin-m)
@@ -2363,7 +2389,7 @@
          (bmap (nth 3 mir-res))
          (clo-self-vids (nth 4 mir-res))
          (fscan (nth 5 mir-res))
-         (call-use-m (xa-be-a64-ipra-patch-cuse (nth 6 mir-res) ipra-lbl-m))
+         (call-use-m (xa-be-a64-ipra-patch-cuse (nth 6 mir-res) ipra-lbl-m air-l-fn))
          (ra-res (nth 2 rm))
          (ra-chk (if check-p (xa-air-ra-check-result mfn target ra-res) (list t nil))))
     (if (null (nth 0 ra-chk))
@@ -2454,7 +2480,7 @@
              (ir-scm (if isr-p (car sw-res) (xa-be-a64-peep-sink-cold-mov (car sw-res))))
              (ir-thr (xa-be-a64-peep-thread-jmps-late ir-scm bp-lbls))
              (has-vol (xa-be-a64-fn-has-vol-p blks 0 nblks))
-             (ir-post (if isr-p ir-thr (xa-be-a64-peep-post ir-thr)))
+             (ir-post (if isr-p ir-thr (xa-be-a64-peep-post-ex ir-thr call-use-m)))
              (ir-sprel (if (or isr-p leaf-cabi-p ev-p) ir-post (xa-be-a64-sp-rel-deep-slots ir-post fr)))
              (ir-pair0 (if leaf-cabi-p ir-sprel (xa-be-a64-peep-pair-ldst-bp ir-sprel (or has-vol isr-p) bp-lbls)))
              (ir-pair (if (or isr-p leaf-cabi-p fast-ra-p (not (xa-cmod-o2-p cmod1)) (xa-cmod-opt-size-p cmod1))

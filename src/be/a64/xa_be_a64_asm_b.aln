@@ -2303,7 +2303,7 @@
        (let ((a (cadr ins)) (b (nth 2 ins)))
          (fxor (if (and (fx>= a 0) (fx<= a 28)) (fxshl 1 a) 0)
            (if (and (fx>= b 0) (fx<= b 28)) (fxshl 1 b) 0))))
-      ((cmp-i cbz cbnz tbz tbnz tst-bm movk cmn-i cmp-i12 tst-bm0 cbz-far cbnz-far)
+      ((cmp-i cbz cbnz tbz tbnz tst-bm cmn-i cmp-i12 tst-bm0 cbz-far cbnz-far)
        (let ((a (cadr ins)))
          (if (and (fx>= a 0) (fx<= a 28)) (fxshl 1 a) 0)))
       (bl
@@ -2347,6 +2347,7 @@
        (let ((a (cadr ins)) (b (nth 2 ins)))
          (fxor (if (and (fx>= a 0) (fx<= a 28)) (fxshl 1 a) 0)
            (if (and (fx>= b 0) (fx<= b 28)) (fxshl 1 (fx+ b 29)) 0))))
+      (movk (let ((d (cadr ins))) (if (and (fx>= d 0) (fx<= d 28)) (fxor (fxshl 1 d) (fxshl 1 (fx+ d 29))) 0)))
       (else (xa-be-a64-peep-live-ud-cold ins op bl-use)))))
 
 ;; Check whether `ins` is a pure single-GPR-defining instruction safe to delete when its destination `0..25` is dead.
@@ -2457,7 +2458,7 @@
     (else nil)))
 
 ;; Look up 29-bit live-in mask for branch target `tgt` (treating noreturn traps with `trap-live` and unknown labels conservatively).
-(def- xa-be-a64-post-tgt-lin (tgt lbl-m lin trap-live)
+(def xa-be-a64-post-tgt-lin (tgt lbl-m lin trap-live)
   (let ((tbid (get lbl-m tgt)))
     (cond
       ((not (null tbid))
@@ -2524,7 +2525,7 @@
         (t (cons 'fail nil))))))
 
 ;; True when block `fwd` has no referenced or non-local label at entry (pure fallthrough from predecessor).
-(def- xa-be-a64-post-pure-ft-p (fwd ref-m)
+(def xa-be-a64-post-pure-ft-p (fwd ref-m)
   (cond
     ((null fwd) t)
     ((eq (car (car fwd)) 'lbl)
@@ -2564,20 +2565,23 @@
 
 ;; Walk forward basic blocks, applying exact-liveness `cset + and-r/orr-r`, `cset/and-bit + cbz`,
 ;; `cset + tst-r + bcond -> ccmp-i`, and narrow-load `lsl #3` compare/mask unscaling.
-(def- xa-be-a64-post-live-walk (blks lbl-m lin ref-m flag-m b1-m tc-m trap-live acc chg)
+;; `cm-pair` is `(call-use-m . tc-m)`: direct `bl` uses `call-use-m` while tail-branch exits use `tc-m`.
+(def- xa-be-a64-post-live-walk (blks bv0 lbl-m lin ref-m flag-m b1-m cm-pair trap-live v31-memo acc chg)
   (if (null blks)
     (cons chg (reverse acc))
     (let* ((blk (car blks))
            (bid (nth 0 blk))
-           (lout (xa-be-a64-peep-blk-live-out (nth 4 blk) (nth 5 blk) (nth 6 blk) (fx+ bid 1) lbl-m lin trap-live nil))
+           (lout (xa-be-a64-peep-blk-live-out (nth 4 blk) (nth 5 blk) (nth 6 blk) (fx+ bid 1) lbl-m lin trap-live (cdr cm-pair)))
            (b1-in (if (null b1-m) 0 (let ((v (get b1-m bid))) (if (null v) 0 v))))
            (next-fwd (if (and (nth 6 blk) (pairp (cdr blks))) (reverse (nth 1 (cadr blks))) nil))
-           (tr (xa-be-a64-post-rw-blk-tail-ex (nth 1 blk) lout b1-in next-fwd flag-m tc-m))
-           (chg1 (or chg (car tr)))
-           (fwd (reverse (cdr tr)))
+           (tr (xa-be-a64-post-rw-blk-tail-ex (nth 1 blk) lout b1-in next-fwd flag-m (car cm-pair)))
+           (bo (xa-be-a64-post-blk-opt (reverse (cdr tr)) bid bv0 lbl-m lout v31-memo nil nil))
+           (chg1 (or chg (car tr) (nth 0 bo)))
+           (fwd (nth 1 bo))
+           (v31-memo1 (nth 2 bo))
            (zf (xa-be-a64-post-find-zld-lsl3 fwd nil)))
       (if (null zf)
-        (xa-be-a64-post-live-walk (cdr blks) lbl-m lin ref-m flag-m b1-m tc-m trap-live (xa-rev-prepend fwd acc) chg1)
+        (xa-be-a64-post-live-walk (cdr blks) bv0 lbl-m lin ref-m flag-m b1-m cm-pair trap-live v31-memo1 (xa-rev-prepend fwd acc) chg1)
         (let* ((pref-rev (car zf))
                (r (car (cdr zf)))
                (tail (cdr (cdr zf)))
@@ -2586,18 +2590,18 @@
           (cond
             ((eq (car r0) 'done)
              (let ((nfwd (xa-append-fast (reverse pref-rev) (cdr r0))))
-               (xa-be-a64-post-live-walk (cdr blks) lbl-m lin ref-m flag-m b1-m tc-m trap-live (xa-rev-prepend nfwd acc) t)))
+               (xa-be-a64-post-live-walk (cdr blks) bv0 lbl-m lin ref-m flag-m b1-m cm-pair trap-live v31-memo1 (xa-rev-prepend nfwd acc) t)))
             ((and (eq (car r0) 'cont) (nth 6 blk))
              (let ((ch (xa-be-a64-post-unscale-chain (cdr blks) r rbit lbl-m lin ref-m trap-live 16 nil)))
                (if (null ch)
-                 (xa-be-a64-post-live-walk (cdr blks) lbl-m lin ref-m flag-m b1-m tc-m trap-live (xa-rev-prepend fwd acc) chg1)
+                 (xa-be-a64-post-live-walk (cdr blks) bv0 lbl-m lin ref-m flag-m b1-m cm-pair trap-live v31-memo1 (xa-rev-prepend fwd acc) chg1)
                  (let* ((nfwd0 (xa-append-fast (reverse pref-rev) (cdr r0)))
                         (acc1 (xa-air-rt-pal-concat-rev (car ch) (xa-rev-prepend nfwd0 acc))))
-                   (xa-be-a64-post-live-walk (cdr ch) lbl-m lin ref-m flag-m b1-m tc-m trap-live acc1 t)))))
-            (t (xa-be-a64-post-live-walk (cdr blks) lbl-m lin ref-m flag-m b1-m tc-m trap-live (xa-rev-prepend fwd acc) chg1))))))))
+                   (xa-be-a64-post-live-walk (cdr ch) bv0 lbl-m lin ref-m flag-m b1-m cm-pair trap-live v31-memo1 acc1 t)))))
+            (t (xa-be-a64-post-live-walk (cdr blks) bv0 lbl-m lin ref-m flag-m b1-m cm-pair trap-live v31-memo1 (xa-rev-prepend fwd acc) chg1))))))))
 
 ;; True when `op` is a reg-indexed load/store whose base register is operand 2 (`(op rt base idx ...)`).
-(def- xa-be-a64-post-idx-mem-p (op)
+(def xa-be-a64-post-idx-mem-p (op)
   (case op
     ((ldr-rb ldrsb-rx ldr-rh ldrsh-rx ldr-rw ldrsw-rx ldr-rx
       str-rb str-rh str-rw str-rx
@@ -2616,70 +2620,13 @@
        (or (not (case (car i1) ((str-rb str-rh str-rw str-rx) t) (else nil))) (not (equal (nth 1 i1) 16)))))
 
 ;; Return the first local label at the start of a block's forward instructions `fwd`, or nil.
-(def- xa-be-a64-post-blk-entry-lbl (fwd)
+(def xa-be-a64-post-blk-entry-lbl (fwd)
   (if (and (pairp fwd) (eq (car (car fwd)) 'lbl) (xa-be-x64-peep-local-lbl-p (nth 1 (car fwd))))
     (nth 1 (car fwd))
     nil))
 
-;; Find the largest block id `>= bid-h` in `bvec[i..n)` that branches to `lh`, or -1.
-(def- xa-be-a64-post-find-max-back (bvec i n lh best)
-  (if (fx>= i n)
-    best
-    (let* ((succs (nth 4 (vec-ref bvec i))) (nb (if (and (pairp succs) (equal (car succs) lh)) i best)))
-      (xa-be-a64-post-find-max-back bvec (fx+ i 1) n lh nb))))
-
-;; True when no block outside `[lo .. hi]` has a branch targeting block `target-bid`.
-(def- xa-be-a64-post-only-in-range-p (bvec i n lo hi target-bid lbl-m)
-  (cond
-    ((fx>= i n) t)
-    ((and (fx>= i lo) (fx<= i hi)) (xa-be-a64-post-only-in-range-p bvec (fx+ i 1) n lo hi target-bid lbl-m))
-    (t
-     (let* ((succs (nth 4 (vec-ref bvec i)))
-            (sl (if (pairp succs) (car succs) nil))
-            (tb (if (null sl) nil (get lbl-m sl))))
-       (if (and (not (null tb)) (fx= tb target-bid))
-         nil
-         (xa-be-a64-post-only-in-range-p bvec (fx+ i 1) n lo hi target-bid lbl-m))))))
-
-;; Collect out-of-line cold loop-wrap blocks `k > hi` (no fallthrough entry, only entered from `[lo .. hi]`, e.g. negative-index
-;; checks) jumping back into `[lo .. hi]`; returns `(ok . cold-bids)` or `(nil . nil)` if any true external entry exists.
-(def- xa-be-a64-post-check-ext-entries (bvec i n lo hi lbl-m cold-acc)
-  (cond
-    ((fx>= i n) (cons t cold-acc))
-    ((and (fx>= i lo) (fx<= i hi)) (xa-be-a64-post-check-ext-entries bvec (fx+ i 1) n lo hi lbl-m cold-acc))
-    (t
-     (let* ((succs (nth 4 (vec-ref bvec i)))
-            (sl (if (pairp succs) (car succs) nil))
-            (tb (if (null sl) nil (get lbl-m sl))))
-       (if (and (not (null tb)) (fx>= tb lo) (fx<= tb hi))
-         (if (and (fx> i hi) (not (nth 6 (vec-ref bvec (fx- i 1))))
-                  (xa-be-a64-post-only-in-range-p bvec 0 n lo hi i lbl-m))
-           (xa-be-a64-post-check-ext-entries bvec (fx+ i 1) n lo hi lbl-m (cons i cold-acc))
-           (cons nil nil))
-         (xa-be-a64-post-check-ext-entries bvec (fx+ i 1) n lo hi lbl-m cold-acc))))))
-
-;; Merge call-freedom and touch/write/exit-live masks of out-of-line cold wrap blocks `cold-bids` into loop summary `sum`.
-(def- xa-be-a64-post-merge-cold-wrap (bvec cold-bids lo hi lbl-m lin trap-live touch write ex-live)
-  (if (null cold-bids)
-    (list t touch write ex-live)
-    (let* ((bid (car cold-bids))
-           (blk (vec-ref bvec bid))
-           (im (xa-be-a64-post-loop-ins-masks (nth 1 blk) touch write)))
-      (if (not (nth 0 im))
-        (list nil 0 0 0)
-        (let* ((el1 (if (nth 6 blk)
-                      (fxor ex-live (let ((nb (fx+ bid 1)))
-                                      (cond
-                                        ((mapp lin) (let ((v (get lin nb))) (if (null v) 0 v)))
-                                        ((and (fx>= nb 0) (fx< nb (i64-vec-len lin)))
-                                         (let ((v (i64-vec-ref lin nb))) (if (fx< v 0) 0 v)))
-                                        (t 0))))
-                      ex-live)))
-          (xa-be-a64-post-merge-cold-wrap bvec (cdr cold-bids) lo hi lbl-m lin trap-live
-            (nth 1 im) (nth 2 im) (fxor el1 (nth 5 blk))))))))
-
 ;; Scan instructions of one loop block for call-freedom and accumulate `(ok touch write)` masks.
-(def- xa-be-a64-post-loop-ins-masks (insns touch write)
+(def xa-be-a64-post-loop-ins-masks (insns touch write)
   (if (null insns)
     (list t touch write)
     (let* ((ins (car insns)) (op (car ins)))
@@ -2690,124 +2637,27 @@
                (d (fxand (fxshr ud 29) 536870911)))
           (xa-be-a64-post-loop-ins-masks (cdr insns) (fxor touch (fxor u d)) (fxor write d)))))))
 
-;; Scan loop blocks `[i .. hi]` for call-freedom, reg touch/write masks, and exit live-in mask.
-(def- xa-be-a64-post-loop-summary (bvec i hi lo lbl-m lin trap-live touch write ex-live)
-  (if (fx> i hi)
-    (list t touch write ex-live)
-    (let* ((blk (vec-ref bvec i)) (im (xa-be-a64-post-loop-ins-masks (nth 1 blk) touch write)))
-      (if (not (nth 0 im))
-        (list nil 0 0 0)
-        (let* ((succs (nth 4 blk))
-               (sl (if (pairp succs) (car succs) nil))
-               (tb (if (null sl) nil (get lbl-m sl)))
-               (el1 (cond
-                      ((null sl) ex-live)
-                      ((and (not (null tb)) (fx>= tb lo) (fx<= tb hi)) ex-live)
-                      (t (fxor ex-live (xa-be-a64-post-tgt-lin sl lbl-m lin trap-live)))))
-               (el2 (if (and (fx= i hi) (nth 6 blk))
-                      (fxor el1 (let ((nb (fx+ hi 1)))
-                                  (cond
-                                    ((mapp lin) (let ((v (get lin nb))) (if (null v) 0 v)))
-                                    ((and (fx>= nb 0) (fx< nb (i64-vec-len lin)))
-                                     (let ((v (i64-vec-ref lin nb))) (if (fx< v 0) 0 v)))
-                                    (t 0))))
-                      (fxor el1 (nth 5 blk)))))
-          (xa-be-a64-post-loop-summary bvec (fx+ i 1) hi lo lbl-m lin trap-live (nth 1 im) (nth 2 im) el2))))))
-
 ;; Build list of free caller-saved scratch registers in `{15..8}` absent from `busy`.
-(def- xa-be-a64-post-free-regs (r busy acc)
+(def xa-be-a64-post-free-regs (r busy acc)
   (if (fx> r 15)
     acc
     (xa-be-a64-post-free-regs (fx+ r 1) busy (if (fx= (fxand busy (fxshl 1 r)) 0) (cons r acc) acc))))
 
-;; Prove `x16` is dead across the remainder of a basic block `tail` given exact block live-out `lout`.
+;; Prove `x16` is dead across the remainder of a basic block `tail` given exact block live-out `lout`
+;; (driven by `xa-be-a64-peep-live-ud`; fails closed on calls/indirect branches/unknown ops).
 (def xa-be-a64-post-x16-dead-blk-p (tail lout)
   (if (null tail)
     (fx= (fxand lout 65536) 0)
     (let* ((ins (car tail)) (op (car ins)))
-      (cond
-        ((xa-be-a64-peep-kills-gpr-p ins 16) t)
-        ((or (eq op 'b) (eq op 'bcond) (eq op 'ret) (eq op 'brk)) (xa-be-a64-post-x16-dead-blk-p (cdr tail) lout))
-        ((or (eq op 'cbz) (eq op 'cbnz) (eq op 'tbz) (eq op 'tbnz))
-         (if (equal (nth 1 ins) 16) nil (xa-be-a64-post-x16-dead-blk-p (cdr tail) lout)))
-        ((xa-be-a64-peep-not-reads-gpr-p ins 16) (xa-be-a64-post-x16-dead-blk-p (cdr tail) lout))
-        (t nil)))))
-
-;; Collect loop-invariant `(base . disp)` pairs inside `fwd` eligible for hoisting into `free-rs`.
-(def- xa-be-a64-post-collect-a16 (fwd lout lwrite free-rs pm hoists)
-  (if (or (null fwd) (null (cdr fwd)) (null free-rs))
-    (list pm hoists free-rs)
-    (let ((i0 (car fwd)) (i1 (cadr fwd)) (tail (cddr fwd)))
-      (if (and (xa-be-a64-post-add16-pair-p i0 i1) (let ((b (nth 2 i0))) (fx= (fxand lwrite (fxshl 1 b)) 0))
-               (xa-be-a64-post-x16-dead-blk-p tail lout))
-        (let ((key (cons (nth 2 i0) (nth 3 i0))))
-          (if (has pm key)
-            (xa-be-a64-post-collect-a16 tail lout lwrite free-rs pm hoists)
-            (let ((rf (car free-rs)))
-              (xa-be-a64-post-collect-a16 tail lout lwrite (cdr free-rs)
-                (put pm key rf) (xa-cl4 'add-i rf (nth 2 i0) (nth 3 i0) hoists)))))
-        (xa-be-a64-post-collect-a16 (cdr fwd) lout lwrite free-rs pm hoists)))))
-
-;; Collect hoistable `(base . disp)` pairs across loop blocks `[i .. hi]`.
-(def- xa-be-a64-post-collect-loop-a16 (bvec i hi lbl-m lin trap-live lwrite free-rs pm hoists)
-  (if (or (fx> i hi) (null free-rs))
-    (cons pm (reverse hoists))
-    (let* ((blk (vec-ref bvec i))
-           (lout (xa-be-a64-peep-blk-live-out (nth 4 blk) (nth 5 blk) (nth 6 blk) (fx+ i 1) lbl-m lin trap-live nil))
-           (r (xa-be-a64-post-collect-a16 (reverse (nth 1 blk)) lout lwrite free-rs pm hoists)))
-      (xa-be-a64-post-collect-loop-a16 bvec (fx+ i 1) hi lbl-m lin trap-live lwrite (nth 2 r) (nth 0 r) (nth 1 r)))))
-
-;; Rewrite hoisted `(add-i 16 base disp); (op rt 16 idx ...)` pairs in `fwd` to `(op rt rf idx ...)`,
-;; verifying `x16` is dead after each individual rewritten site so live `x16` consumers are never broken.
-(def- xa-be-a64-post-rw-a16 (fwd lout pm acc)
-  (cond
-    ((null fwd) (reverse acc))
-    ((null (cdr fwd)) (reverse (cons (car fwd) acc)))
-    (t
-     (let ((i0 (car fwd)) (i1 (cadr fwd)) (tail (cddr fwd)))
-       (if (and (xa-be-a64-post-add16-pair-p i0 i1) (xa-be-a64-post-x16-dead-blk-p tail lout))
-         (let ((rf (get pm (cons (nth 2 i0) (nth 3 i0)))))
-           (if (null rf)
-             (xa-be-a64-post-rw-a16 (cdr fwd) lout pm (cons i0 acc))
-             (let ((ni1 (cons (car i1) (cons (nth 1 i1) (cons rf (cdr (cdr (cdr i1))))))))
-               (xa-be-a64-post-rw-a16 tail lout pm (cons ni1 acc)))))
-         (xa-be-a64-post-rw-a16 (cdr fwd) lout pm (cons i0 acc)))))))
-
-;; Emit rewritten loop blocks `[i .. hi]` onto reversed `acc`, passing each block's exact `lout` for per-site `x16` safety.
-(def- xa-be-a64-post-emit-hoisted-loop (bvec i hi lbl-m lin trap-live pm acc)
-  (if (fx> i hi)
-    acc
-    (let* ((blk (vec-ref bvec i))
-           (lout (xa-be-a64-peep-blk-live-out (nth 4 blk) (nth 5 blk) (nth 6 blk) (fx+ i 1) lbl-m lin trap-live nil))
-           (nfwd (xa-be-a64-post-rw-a16 (reverse (nth 1 blk)) lout pm nil)))
-      (xa-be-a64-post-emit-hoisted-loop bvec (fx+ i 1) hi lbl-m lin trap-live pm (xa-rev-prepend nfwd acc)))))
-
-;; Walk block vector `bvec[i..n)`, hoisting loop-invariant `(add-i 16 base disp)` out of call-free single-entry loops
-;; into dead caller-saved registers `x8..x15` right before the loop header label (0 privileged AIR ops, 100% GC-safe).
-(def- xa-be-a64-post-hoist-loop-walk (bvec i n lbl-m lin trap-live acc chg)
-  (if (fx>= i n)
-    (cons chg (reverse acc))
-    (let* ((blk (vec-ref bvec i))
-           (fwd (reverse (nth 1 blk)))
-           (lh (if (and (fx> i 0) (nth 6 (vec-ref bvec (fx- i 1)))) (xa-be-a64-post-blk-entry-lbl fwd) nil))
-           (hi (if (null lh) -1 (xa-be-a64-post-find-max-back bvec i n lh -1)))
-           (ext (if (fx< hi i) (cons nil nil) (xa-be-a64-post-check-ext-entries bvec 0 n i hi lbl-m nil))))
-      (if (not (car ext))
-        (xa-be-a64-post-hoist-loop-walk bvec (fx+ i 1) n lbl-m lin trap-live (xa-rev-prepend fwd acc) chg)
-        (let* ((sum0 (xa-be-a64-post-loop-summary bvec i hi i lbl-m lin trap-live 0 0 0))
-               (sum (if (nth 0 sum0)
-                      (xa-be-a64-post-merge-cold-wrap bvec (cdr ext) i hi lbl-m lin trap-live (nth 1 sum0) (nth 2 sum0) (nth 3 sum0))
-                      sum0))
-               (free-rs (if (nth 0 sum) (xa-be-a64-post-free-regs 8 (fxor (nth 1 sum) (nth 3 sum)) nil) nil)))
-          (if (null free-rs)
-            (xa-be-a64-post-hoist-loop-walk bvec (fx+ i 1) n lbl-m lin trap-live (xa-rev-prepend fwd acc) chg)
-            (let* ((hc (xa-be-a64-post-collect-loop-a16 bvec i hi lbl-m lin trap-live (nth 2 sum) free-rs (map) nil))
-                   (pm (car hc))
-                   (hoists (cdr hc)))
-              (if (null hoists)
-                (xa-be-a64-post-hoist-loop-walk bvec (fx+ i 1) n lbl-m lin trap-live (xa-rev-prepend fwd acc) chg)
-                (let ((acc1 (xa-be-a64-post-emit-hoisted-loop bvec i hi lbl-m lin trap-live pm (xa-rev-prepend hoists acc))))
-                  (xa-be-a64-post-hoist-loop-walk bvec (fx+ hi 1) n lbl-m lin trap-live acc1 t))))))))))
+      (if (case op ((bl blr br svc hvc smc raw-u32) t) (else nil))
+        nil
+        (let* ((ud (xa-be-a64-peep-live-ud ins 477630463 477626369 nil))
+               (u (fxand ud 536870911))
+               (d (fxand (fxshr ud 29) 536870911)))
+          (cond
+            ((not (fx= (fxand u 65536) 0)) nil)
+            ((not (fx= (fxand d 65536) 0)) t)
+            (t (xa-be-a64-post-x16-dead-blk-p (cdr tail) lout))))))))
 
 ;; True when `xs` contains an indirect branch (`br`) or any non-local label after function entry (e.g. jump-table targets `xjtb_*`).
 (def- xa-be-a64-post-unsafe-cfg-p (xs first-p)
@@ -2840,6 +2690,11 @@
                 (equal (nth 1 i1) (nth 2 i1)) (equal (nth 3 i1) 61) (equal (nth 4 i1) 60))
            (and (or (eq (car i0) 'ubfm) (eq (car i0) 'sbfm))
                 (case (car i1) ((add-r sub-r and-r orr-r eor-r cmp-r tst-r) t) (else nil)))
+           (eq (car i0) 'v-ushr)
+           (and (eq (car i0) 'add-i) (equal (nth 3 i0) 16) (eq (car i1) 'ldr-rq))
+           (and (eq (car i0) 'str-rq) (eq (car i1) 'add-i) (equal (nth 3 i1) 16))
+           (and (or (eq (car i0) 'sub-i) (eq (car i0) 'add-i)) (eq (car i1) 'add-i) (equal (nth 1 i1) 16))
+           (and (eq (car i0) 'add-i) (equal (nth 1 i0) 16) (or (eq (car i1) 'sub-i) (eq (car i1) 'add-i)))
            (xa-be-a64-post-add16-pair-p i0 i1)))
      t)
     (t (xa-be-a64-peep-has-post-live-p (cdr xs)))))
@@ -2854,13 +2709,13 @@
     (t (xa-be-a64-post-has-cset-b1-p (cdr xs)))))
 
 ;; Walk block vector `bvec[i..n)`, sharing `(add-i 16 idx 11)` across multi-array indexed vector ops per block.
-(def- xa-be-a64-post-share-idx11-walk (bvec i n lbl-m lin trap-live acc chg)
+(def- xa-be-a64-post-share-idx11-walk (bvec i n lbl-m lin tc-m trap-live acc chg)
   (if (fx>= i n)
     (cons chg (reverse acc))
     (let* ((blk (vec-ref bvec i))
-           (lout (xa-be-a64-peep-blk-live-out (nth 4 blk) (nth 5 blk) (nth 6 blk) (fx+ i 1) lbl-m lin trap-live nil))
+           (lout (xa-be-a64-peep-blk-live-out (nth 4 blk) (nth 5 blk) (nth 6 blk) (fx+ i 1) lbl-m lin trap-live tc-m))
            (r (xa-be-a64-post-share-idx11-blk (reverse (nth 1 blk)) lout nil nil)))
-      (xa-be-a64-post-share-idx11-walk bvec (fx+ i 1) n lbl-m lin trap-live
+      (xa-be-a64-post-share-idx11-walk bvec (fx+ i 1) n lbl-m lin tc-m trap-live
         (xa-rev-prepend (cdr r) acc) (or chg (car r))))))
 
 ;; True when `xs` holds at least one `(add-i 16 _ 11)` instruction (fast zero-alloc gate for multi-array idx11 sharing).
@@ -2870,24 +2725,25 @@
     ((and (eq (car (car xs)) 'add-i) (equal (nth 1 (car xs)) 16) (equal (nth 3 (car xs)) 11)) t)
     (t (xa-be-a64-post-has-add11-p (cdr xs)))))
 
-;; Collect external `xfn_*` tail-call targets in `xs` into a conservative `call-use-m` (`x0..x11` live; `x12..x15` never AArch64 ABI args).
-(def- xa-be-a64-post-tc-use-map (xs (m !map)) -> !map
+;; Merge external `xfn_*` tail-call targets in `xs` into `m` (`x0..x11` live) without overwriting existing IPRA entries.
+(def- xa-be-a64-post-tc-use-map (xs (m map)) -> map
   (if (null xs)
     m
     (let* ((ins (car xs)) (op (car ins)))
-      (if (and (eq op 'b) (stringp (nth 1 ins)) (xa-be-a64-str-pfx-p (nth 1 ins) "xfn_"))
+      (if (and (eq op 'b) (stringp (nth 1 ins)) (xa-be-a64-str-pfx-p (nth 1 ins) "xfn_") (not (has m (nth 1 ins))))
         (xa-be-a64-post-tc-use-map (cdr xs) (put m (nth 1 ins) 4095))
         (xa-be-a64-post-tc-use-map (cdr xs) m)))))
 
 ;; Run GC-root-safe backward-liveness post-RA pass (skips functions with local `adr-lbl`, `br`, or non-entry non-local labels such as `xjtb_*`):
-;; applies `cset`/`and-bit` fusion, `cset + tst-r -> ccmp-i`, narrow-load `lsl #3` unscaling, call-free loop `(add-i 16 base disp)` hoisting,
-;; and multi-array `(add-i 16 idx 11)` intra-block sharing.
-(def xa-be-a64-peep-post-live-ex (ir ref-m flag-m)
+;; keeps direct `bl` uses (`call-use-m`, with `bl-use = 477827071` marking `x16`/`x17` live on unknown `bl`) strictly
+;; separate from tail-branch `b "xfn_*"` exit masks (`tc-m`), and applies `cset`/`and-bit` fusion, `cset + tst-r -> ccmp-i`,
+;; narrow-load `lsl #3` unscaling, call-free loop `(add-i 16 base disp)` hoisting, and multi-array `(add-i 16 idx 11)` sharing.
+(def xa-be-a64-peep-post-live-ex (ir ref-m flag-m call-use-m)
   (if (xa-be-a64-post-unsafe-cfg-p ir t)
     ir
-    (let* ((tc-m0 (xa-be-a64-post-tc-use-map ir (map)))
+    (let* ((tc-m0 (xa-be-a64-post-tc-use-map ir (if (mapp call-use-m) call-use-m (map))))
            (tc-m (if (fx> (map-len tc-m0) 0) tc-m0 nil))
-           (sp (xa-be-a64-peep-split-blks-ex ir 0 nil nil nil 0 0 477630463 477626369 tc-m t nil (map) nil))
+           (sp (xa-be-a64-peep-split-blks-ex ir 0 nil nil nil 0 0 477827071 477626369 call-use-m t nil (map) nil))
            (rev-blks (nth 0 sp))
            (lbl-m (nth 1 sp))
            (has-ladr (nth 2 sp)))
@@ -2899,10 +2755,10 @@
                (b1-m (if (xa-be-a64-post-has-cset-b1-p ir)
                        (xa-be-a64-post-b1-solve bv0 lbl-m (put (map) 0 0) 32)
                        nil))
-               (res (xa-be-a64-post-live-walk fwd-blks lbl-m lin ref-m flag-m b1-m tc-m 477626369 nil nil))
+               (res (xa-be-a64-post-live-walk fwd-blks bv0 lbl-m lin ref-m flag-m b1-m (cons call-use-m tc-m) 477626369 (cons (map) (map)) nil nil))
                (ir1 (if (car res) (cdr res) ir))
                (bvec (if (car res)
-                       (let* ((sp2 (xa-be-a64-peep-split-blks-ex ir1 0 nil nil nil 0 0 477630463 477626369 tc-m t nil (map) nil)))
+                       (let* ((sp2 (xa-be-a64-peep-split-blks-ex ir1 0 nil nil nil 0 0 477827071 477626369 call-use-m t nil (map) nil)))
                          (if (nth 2 sp2)
                            nil
                            (list (xa-air-list-to-vec (reverse (nth 0 sp2))) (nth 1 sp2)
@@ -2910,13 +2766,12 @@
                        (list bv0 lbl-m lin))))
           (if (null bvec)
             ir1
-            (let* ((hr (xa-be-a64-post-hoist-loop-walk (nth 0 bvec) 0 (vec-len (nth 0 bvec))
-                         (nth 1 bvec) (nth 2 bvec) 477626369 nil nil))
+            (let* ((hr (xa-be-a64-post-hoist-loops-ex (nth 0 bvec) (nth 1 bvec) (nth 2 bvec) ref-m tc-m 477626369))
                    (ir2 (if (car hr) (cdr hr) ir1)))
               (if (not (xa-be-a64-post-has-add11-p ir2))
                 ir2
                 (let ((bv2 (if (car hr)
-                             (let* ((sp3 (xa-be-a64-peep-split-blks-ex ir2 0 nil nil nil 0 0 477630463 477626369 tc-m t nil (map) nil)))
+                             (let* ((sp3 (xa-be-a64-peep-split-blks-ex ir2 0 nil nil nil 0 0 477827071 477626369 call-use-m t nil (map) nil)))
                                (if (nth 2 sp3)
                                  nil
                                  (list (xa-air-list-to-vec (reverse (nth 0 sp3))) (nth 1 sp3)
@@ -2925,7 +2780,7 @@
                   (if (null bv2)
                     ir2
                     (let ((sr (xa-be-a64-post-share-idx11-walk (nth 0 bv2) 0 (vec-len (nth 0 bv2))
-                                (nth 1 bv2) (nth 2 bv2) 477626369 nil nil)))
+                                (nth 1 bv2) (nth 2 bv2) tc-m 477626369 nil nil)))
                       (if (car sr) (cdr sr) ir2))))))))))))
 
 ;; Save the 15 reentrant TC slots into `[x9 + (st-off - 288)]` onto `acc` (no trailing `ret`).

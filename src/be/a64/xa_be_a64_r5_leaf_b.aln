@@ -1203,3 +1203,713 @@
   (if (not (xa-be-a64-has2-imm16-p ir 0)) ir
     (let ((r (xa-be-a64-reuse-imm16-loop ir nil nil nil)))
       (if (null r) ir r))))
+
+;; ============================================================================
+;; AArch64 Scalar / Peephole / Loop-Hoist / Cross-Guard Clustering Helpers
+;; ============================================================================
+
+;; Fold `(sub-i|sub-i12|sub-r d rn x); (cmp-i|cmp-i12|cmp-r rn x)` and `(add-i|add-i12 d rn x); (cmn-i|cmn-i12 rn x)`
+;; into a single flag-setting `subs-*`/`adds-*` when `d` does not alias `rn` (or `rm`): identical result and NZCV flags.
+(def xa-be-a64-peep-fold-sub-cmp (ins ins1 rest)
+  (if (null ins1)
+    nil
+    (let ((op (car ins))
+          (op1 (car ins1))
+          (d (nth 1 ins))
+          (rn (nth 2 ins)))
+      (cond
+        ((not (and (numberp d) (numberp rn) (fx< d 31) (fx< rn 31) (not (fx= d rn))))
+         nil)
+        ((and (eq op 'sub-i) (eq op1 'cmp-i) (equal (nth 1 ins1) rn) (equal (nth 2 ins1) (nth 3 ins)))
+         (xa-cl4 'subs-i d rn (nth 3 ins) rest))
+        ((and (eq op 'sub-i12) (eq op1 'cmp-i12) (equal (nth 1 ins1) rn) (equal (nth 2 ins1) (nth 3 ins)))
+         (xa-cl4 'subs-i12 d rn (nth 3 ins) rest))
+        ((and (eq op 'sub-r) (eq op1 'cmp-r) (numberp (nth 3 ins)) (fx< (nth 3 ins) 31) (not (fx= d (nth 3 ins)))
+              (equal (nth 1 ins1) rn) (equal (nth 2 ins1) (nth 3 ins)))
+         (xa-cl4 'subs-r d rn (nth 3 ins) rest))
+        ((and (eq op 'add-i) (eq op1 'cmn-i) (equal (nth 1 ins1) rn) (equal (nth 2 ins1) (nth 3 ins)))
+         (xa-cl4 'adds-i d rn (nth 3 ins) rest))
+        ((and (eq op 'add-i12) (eq op1 'cmn-i12) (equal (nth 1 ins1) rn) (equal (nth 2 ins1) (nth 3 ins)))
+         (xa-cl4 'adds-i12 d rn (nth 3 ins) rest))
+        (t nil)))))
+
+;; Fail-closed straight-line dead check for GPR `r` (`0..28`) driven by `xa-be-a64-peep-live-ud`.
+;; Never assumes `bl`/`blr`/`br` kills `r`; allows `(ret)` only for caller-saved `x8..x17`.
+(def- xa-be-a64-r5-gpr-dead-nobl-p (xs (r i64) (fuel i64)) -> bool
+  (cond
+    ((or (null xs) (fx<= fuel 0)) nil)
+    (t
+     (let* ((ins (car xs)) (op (car ins)))
+       (cond
+         ((eq op 'ret) (and (fx>= r 8) (fx<= r 17)))
+         ((case op ((bl blr br b b-far bcond bcond-far cbz cbz-far cbnz cbnz-far tbz tbz-far tbnz tbnz-far
+                     lbl brk svc hvc smc raw-u32) t) (else nil))
+          nil)
+         (t
+          (let* ((ud (xa-be-a64-peep-live-ud ins 477630463 477626369 nil))
+                 (rbit (fxshl 1 r))
+                 (u (fxand ud 536870911))
+                 (d (fxand (fxshr ud 29) 536870911)))
+            (cond
+              ((not (fx= (fxand u rbit) 0)) nil)
+              ((not (fx= (fxand d rbit) 0)) t)
+              (t (xa-be-a64-r5-gpr-dead-nobl-p (cdr xs) r (fx- fuel 1)))))))))))
+
+;; Match trailing 4-insn NEON popcnt `(fmov-dx 31 rd); (cnt-8b 31 31); (addv-8b 31 31); (fmov-xd rd2 31)`, returning `(rd2 . tail)`.
+(def- xa-be-a64-peep-popcnt-tail (xs rd)
+  (if (not (and (pairp xs) (pairp (cdr xs)) (pairp (cddr xs)) (pairp (cdr (cddr xs)))))
+    nil
+    (let ((i0 (nth 0 xs)) (i1 (nth 1 xs)) (i2 (nth 2 xs)) (i3 (nth 3 xs)) (tail (cdr (cdr (cddr xs)))))
+      (if (and (equal i0 (list 'fmov-dx 31 rd)) (equal i1 '(cnt-8b 31 31)) (equal i2 '(addv-8b 31 31))
+               (eq (car i3) 'fmov-xd) (equal (nth 2 i3) 31) (numberp (nth 1 i3)) (fx< (nth 1 i3) 31)
+               (or (equal (nth 1 i3) rd) (xa-be-a64-r5-gpr-dead-nobl-p tail rd 12)))
+        (cons (nth 1 i3) tail)
+        nil))))
+
+;; Fold `popcnt(movemask_{b16,h8,s4}(vn))` (9-10 insns) into 3 insns `(v-ushr arr 31 vn sh); (v-addv arr 31 31); (v-umov-* rd2 31 0)`.
+(def xa-be-a64-peep-fold-popcnt-mm (ins rest)
+  (if (not (and (eq (car ins) 'v-ushr) (equal (nth 2 ins) 31)))
+    nil
+    (let ((arr (nth 1 ins)) (sh (nth 4 ins)))
+      (cond
+        ((and (eq arr 'b16) (equal sh 7)
+              (pairp rest) (pairp (cdr rest)) (pairp (cddr rest)) (pairp (cdr (cddr rest)))
+              (pairp (cddr (cddr rest)))
+              (equal (nth 0 rest) '(v-usra h8 31 31 7))
+              (equal (nth 1 rest) '(v-usra s4 31 31 14))
+              (equal (nth 2 rest) '(v-usra d2 31 31 28))
+              (equal (nth 3 rest) '(v-ins-b1-8 31 31))
+              (let ((u (nth 4 rest))) (and (eq (car u) 'v-umov-h) (equal (nth 2 u) 31) (equal (nth 3 u) 0) (fx< (nth 1 u) 31))))
+         (let* ((rd (nth 1 (nth 4 rest)))
+                (pt (xa-be-a64-peep-popcnt-tail (cdr (cddr (cddr rest))) rd)))
+           (if (null pt) nil (cons ins (xa-cl4 'v-addv 'b16 31 31 (xa-cl4 'v-umov-b (car pt) 31 0 (cdr pt)))))))
+        ((and (eq arr 'h8) (equal sh 15)
+              (pairp rest) (pairp (cdr rest)) (pairp (cddr rest)) (pairp (cdr (cddr rest)))
+              (pairp (cddr (cddr rest)))
+              (equal (nth 0 rest) '(v-usra s4 31 31 15))
+              (equal (nth 1 rest) '(v-usra d2 31 31 30))
+              (let ((u0 (nth 2 rest)) (u1 (nth 3 rest)) (ad (nth 4 rest)))
+                (and (eq (car u0) 'v-umov-b) (equal (nth 2 u0) 31) (equal (nth 3 u0) 0)
+                     (fx< (nth 1 u0) 31) (not (fx= (nth 1 u0) 17))
+                     (equal u1 '(v-umov-b 17 31 8))
+                     (equal ad (list 'add-r-lsl (nth 1 u0) (nth 1 u0) 17 4)))))
+         (let* ((rd (nth 1 (nth 2 rest)))
+                (pt (xa-be-a64-peep-popcnt-tail (cdr (cddr (cddr rest))) rd)))
+           (if (and (not (null pt))
+                    (or (equal (car pt) 17) (xa-be-a64-r5-gpr-dead-nobl-p (cdr pt) 17 16)))
+             (cons ins (xa-cl4 'v-addv 'h8 31 31 (xa-cl4 'v-umov-h (car pt) 31 0 (cdr pt))))
+             nil)))
+        ((and (eq arr 's4) (equal sh 31)
+              (pairp rest) (pairp (cdr rest)) (pairp (cddr rest)) (pairp (cdr (cddr rest)))
+              (equal (nth 0 rest) '(v-usra d2 31 31 31))
+              (let ((u0 (nth 1 rest)) (u1 (nth 2 rest)) (ad (nth 3 rest)))
+                (and (eq (car u0) 'v-umov-b) (equal (nth 2 u0) 31) (equal (nth 3 u0) 0)
+                     (fx< (nth 1 u0) 31) (not (fx= (nth 1 u0) 17))
+                     (equal u1 '(v-umov-b 17 31 8))
+                     (equal ad (list 'add-r-lsl (nth 1 u0) (nth 1 u0) 17 2)))))
+         (let* ((rd (nth 1 (nth 1 rest)))
+                (pt (xa-be-a64-peep-popcnt-tail (cdr (cdr (cddr rest))) rd)))
+           (if (and (not (null pt))
+                    (or (equal (car pt) 17) (xa-be-a64-r5-gpr-dead-nobl-p (cdr pt) 17 16)))
+             (cons ins (xa-cl4 'v-addv 's4 31 31 (xa-cl4 'v-umov-s (car pt) 31 0 (cdr pt))))
+             nil)))
+        (t nil)))))
+
+;; Fold adjacent offset-0 and offset-16 `ldr-rq`/`str-rq` pairs (with dead temp `r = idx + 16` and dead `x16`,
+;; never treating `bl` as killing either) into 2-insn `(add-r 16 base idx); (ldp-q-off|stp-q-off q1 q2 16 0)`.
+(def xa-be-a64-peep-fold-qpair (ins rest)
+  (if (not (and (pairp rest) (pairp (cdr rest))))
+    nil
+    (let ((op (car ins)) (i1 (car rest)) (i2 (cadr rest)) (tail (cddr rest)))
+      (cond
+        ((and (eq op 'add-i) (equal (nth 3 ins) 16) (eq (car i1) 'ldr-rq) (eq (car i2) 'ldr-rq)
+              (equal (nth 4 i1) 0) (equal (nth 4 i2) 0))
+         (let ((r (nth 1 ins)) (idx (nth 2 ins)) (q1 (nth 1 i1)) (base (nth 2 i1)) (q2 (nth 1 i2)))
+           (if (and (fx< r 29) (fx< idx 29) (fx< base 29) (not (fx= r idx)) (not (fx= r base))
+                    (not (fx= r 16)) (not (fx= idx 16)) (not (fx= base 16))
+                    (equal (nth 3 i1) idx) (equal (nth 2 i2) base) (equal (nth 3 i2) r)
+                    (not (equal q1 q2))
+                    (xa-be-a64-r5-gpr-dead-nobl-p tail r 12) (xa-be-a64-r5-gpr-dead-nobl-p tail 16 12))
+             (xa-cl4 'add-r 16 base idx (xa-cl5 'ldp-q-off q1 q2 16 0 tail))
+             nil)))
+        ((and (eq op 'str-rq) (equal (nth 4 ins) 0) (eq (car i1) 'add-i) (equal (nth 3 i1) 16)
+              (eq (car i2) 'str-rq) (equal (nth 4 i2) 0))
+         (let ((q1 (nth 1 ins)) (base (nth 2 ins)) (idx (nth 3 ins)) (r (nth 1 i1)) (q2 (nth 1 i2)))
+           (if (and (fx< r 29) (fx< idx 29) (fx< base 29) (not (fx= r idx)) (not (fx= r base))
+                    (not (fx= r 16)) (not (fx= idx 16)) (not (fx= base 16))
+                    (equal (nth 2 i1) idx) (equal (nth 2 i2) base) (equal (nth 3 i2) r)
+                    (xa-be-a64-r5-gpr-dead-nobl-p tail r 12) (xa-be-a64-r5-gpr-dead-nobl-p tail 16 12))
+             (xa-cl4 'add-r 16 base idx (xa-cl5 'stp-q-off q1 q2 16 0 tail))
+             nil)))
+        (t nil)))))
+
+;; Return index shift amount (`0..3`) for indexed mem op `op` with scale bit `sbit`, or `-1` if unsupported.
+(def- xa-be-a64-post-idx-shift (op sbit) -> i64
+  (cond
+    ((not (numberp sbit)) -1)
+    ((case op ((ldr-rb ldrsb-rx str-rb) t) (else nil)) (if (or (fx= sbit 0) (fx= sbit 1)) 0 -1))
+    ((case op ((ldr-rh ldrsh-rx str-rh) t) (else nil))
+     (cond
+       ((fx= sbit 1) 1)
+       ((fx= sbit 0) 0)
+       (t -1)))
+    ((case op ((ldr-rw ldrsw-rx str-rw) t) (else nil))
+     (cond
+       ((fx= sbit 1) 2)
+       ((fx= sbit 0) 0)
+       (t -1)))
+    ((case op ((ldr-rx str-rx) t) (else nil))
+     (cond
+       ((fx= sbit 1) 3)
+       ((fx= sbit 0) 0)
+       (t -1)))
+    (t -1)))
+
+;; True when `op` is an indexed store whose value register is operand 1.
+(def- xa-be-a64-post-idx-st-p (op) -> bool
+  (case op ((str-rb str-rh str-rw str-rx str-rd str-rs str-rq) t) (else nil)))
+
+;; Single-pass O(N) backward liveness step for one instruction: updates a GPR live-mask, failing closed (`536870911`)
+;; on calls/indirect branches/syscalls/raw words.
+(def- xa-be-a64-post-live-step-bwd (ins (live i64)) -> i64
+  (let ((op (car ins)))
+    (if (case op ((bl blr br svc hvc smc raw-u32) t) (else nil))
+      536870911
+      (let* ((ud (xa-be-a64-peep-live-ud ins 477630463 477626369 nil))
+             (u (fxand ud 536870911))
+             (d (fxand (fxshr ud 29) 536870911)))
+        (fxor u (fxand live (fxxor 536870911 d)))))))
+
+;; Precompute parallel post-instruction `(live-cfg . live-local)` masks in one O(N) backward pass over reversed block `rxs`.
+;; `live-local` starts fail-closed (`536870911`) at block exit (except `(ret)` clears caller-saved scratch `x8..x17`),
+;; so `qpair` never trusts `lout` across a block boundary to a successor `bl`.
+(def- xa-be-a64-post-blk-suf-live (rxs (lc i64) (ll i64) acc)
+  (if (null rxs)
+    acc
+    (let* ((ins (car rxs))
+           (op (car ins))
+           (ll0 (if (eq op 'ret) (fxxor 536870911 261888) ll))
+           (nc (xa-be-a64-post-live-step-bwd ins lc))
+           (nl (if (eq op 'ret) ll0 (xa-be-a64-post-live-step-bwd ins ll0))))
+      (xa-be-a64-post-blk-suf-live (cdr rxs) nc nl (cons (cons lc ll0) acc)))))
+
+;; Try folding `(sub-i|add-i idx r k)` + `(add-i 16 base disp)` (either order) + `(mem rt 16 idx sbit)` into
+;; `(add-i 16 base new-disp); (mem rt 16 r sbit)` (or `(mem rt base r sbit)` when `new-disp == 0`), exact mod 2^64.
+;; Uses O(1) precomputed post-`i2` liveness (`lc` for `x0..x11`, fail-closed block-local `ll` for `x12..x17`).
+(def- xa-be-a64-post-try-idx-off (i0 i1 i2 (lc i64) (ll i64))
+  (let* ((ord1 (and (or (eq (car i0) 'sub-i) (eq (car i0) 'add-i)) (eq (car i1) 'add-i) (equal (nth 1 i1) 16)))
+         (ord2 (and (not ord1) (eq (car i0) 'add-i) (equal (nth 1 i0) 16) (or (eq (car i1) 'sub-i) (eq (car i1) 'add-i))))
+         (ai
+           (cond
+             (ord1 i0)
+             (ord2 i1)
+             (t nil)))
+         (bi
+           (cond
+             (ord1 i1)
+             (ord2 i0)
+             (t nil))))
+    (if (null ai)
+      nil
+      (let* ((mop (car i2)) (sh (xa-be-a64-post-idx-shift mop (nth 4 i2))))
+        (if (fx< sh 0)
+          nil
+          (let* ((idx (nth 1 ai)) (r (nth 2 ai)) (k (nth 3 ai))
+                 (base (nth 2 bi)) (disp (nth 3 bi))
+                 (rt (nth 1 i2)) (st-p (xa-be-a64-post-idx-st-p mop))
+                 (nd (if (eq (car ai) 'sub-i) (fx- disp (fxshl k sh)) (fx+ disp (fxshl k sh))))
+                 (idx-m (if (and (fx>= idx 12) (fx<= idx 17)) ll lc)))
+            (if (and (fx< idx 29) (fx< r 29) (fx< base 29) (not (fx= idx r)) (not (fx= idx 16))
+                     (not (fx= r 16)) (not (fx= base 16)) (not (fx= base idx))
+                     (fx>= nd 0) (fx<= nd 4095)
+                     (equal (nth 2 i2) 16) (equal (nth 3 i2) idx)
+                     (or (not st-p) (and (not (equal rt idx)) (not (equal rt 16))))
+                     (or (and (not st-p) (equal rt idx)) (fx= (fxand idx-m (fxshl 1 idx)) 0))
+                     (fx= (fxand lc 65536) 0))
+              (if (fx= nd 0)
+                (list (list mop rt base r (nth 4 i2)))
+                (list (list 'add-i 16 base nd) (list mop rt 16 r (nth 4 i2))))
+              nil)))))))
+
+;; Classify `ins`'s effect on FP/SIMD scratch `v31` using the canonical `xa-be-a64-peep-kills-fpr-p` and
+;; `xa-be-a64-peep-not-reads-fpr-p` helpers plus `xa-be-a64-peep-noreturn-trap-p` (fail-closed on arbitrary `bl`).
+(def- xa-be-a64-post-v31-step (ins)
+  (let ((op (car ins)))
+    (cond
+      ((or (eq op 'ret) (eq op 'brk)
+           (and (eq op 'bl) (xa-be-a64-peep-noreturn-trap-p (nth 1 ins))))
+       'kill)
+      ((case op ((b bcond cbz cbnz tbz tbnz) t) (else nil)) 'br)
+      ((xa-be-a64-peep-kills-fpr-p ins 31) 'kill)
+      ((xa-be-a64-peep-not-reads-fpr-p ins 31) 'keep)
+      (t 'use))))
+
+;; Summarize one block's `v31` effect once (`'kill`, `'use`, or `'pass`) by scanning forward instructions `xs`.
+(def- xa-be-a64-post-v31-blk-scan (xs)
+  (if (null xs)
+    'pass
+    (let ((st (xa-be-a64-post-v31-step (car xs))))
+      (cond
+        ((eq st 'kill) 'kill)
+        ((eq st 'use) 'use)
+        ((eq st 'br) 'pass)
+        (t (xa-be-a64-post-v31-blk-scan (cdr xs)))))))
+
+;; Cache `t` in `res-m` for every block in `ks` (all blocks in a closed `v31`-dead DFS component).
+(def- xa-be-a64-post-v31-mark-dead (ks res-m)
+  (if (null ks) res-m (xa-be-a64-post-v31-mark-dead (cdr ks) (put res-m (car ks) t))))
+
+;; Tail-recursive memoized fail-closed CFG worklist search verifying `v31` is overwritten or reaches
+;; `ret`/`brk`/known-noreturn-trap before any read from `wl`. Caches each block's instruction scan (`blk-m`)
+;; and proven-dead / `'use` block results (`res-m`) across candidates, bounded to 512 visits per candidate.
+;; Returns `(list ok vis1 blk-m1 res-m1)`.
+(def- xa-be-a64-post-v31-bfs (wl (bvec vec) lbl-m vis blk-m res-m (fuel i64))
+  (if (null wl)
+    (list t vis blk-m res-m)
+    (let ((bid (car wl)) (rest (cdr wl)))
+      (cond
+        ((has res-m bid)
+         (if (get res-m bid)
+           (xa-be-a64-post-v31-bfs rest bvec lbl-m vis blk-m res-m fuel)
+           (list nil vis blk-m res-m)))
+        ((has vis bid) (xa-be-a64-post-v31-bfs rest bvec lbl-m vis blk-m res-m fuel))
+        ((or (fx<= fuel 0) (fx< bid 0) (fx>= bid (vec-len bvec))) (list nil vis blk-m res-m))
+        (t
+         (let* ((blk (vec-ref bvec bid))
+                (st (if (has blk-m bid) (get blk-m bid) (xa-be-a64-post-v31-blk-scan (reverse (nth 1 blk)))))
+                (bm1 (if (has blk-m bid) blk-m (put blk-m bid st))))
+           (cond
+             ((eq st 'kill) (xa-be-a64-post-v31-bfs rest bvec lbl-m vis bm1 (put res-m bid t) (fx- fuel 1)))
+             ((eq st 'use) (list nil vis bm1 (put res-m bid nil)))
+             (t
+              (let* ((vis1 (put vis bid t))
+                     (succs (nth 4 blk))
+                     (sl (if (pairp succs) (car succs) nil))
+                     (ft-p (nth 6 blk)))
+                (cond
+                  ((and (null sl) (not ft-p)) (list nil vis1 bm1 (put res-m bid nil)))
+                  ((null sl) (xa-be-a64-post-v31-bfs (cons (fx+ bid 1) rest) bvec lbl-m vis1 bm1 res-m (fx- fuel 1)))
+                  (t
+                   (let ((tb (get lbl-m sl)))
+                     (if (null tb)
+                       (list nil vis1 bm1 (put res-m bid nil))
+                       (xa-be-a64-post-v31-bfs (if ft-p (cons tb (cons (fx+ bid 1) rest)) (cons tb rest))
+                         bvec lbl-m vis1 bm1 res-m (fx- fuel 1)))))))))))))))
+
+;; Top-level memoized `v31`-deadness query for `bid`: updates `(blk-m . res-m)` and returns `(ok . memo1)`.
+(def- xa-be-a64-post-v31-dead-q ((bid i64) (bvec vec) lbl-m memo)
+  (let* ((bm (car memo)) (rm (cdr memo)))
+    (if (has rm bid)
+      (cons (get rm bid) memo)
+      (let* ((r (xa-be-a64-post-v31-bfs (list bid) bvec lbl-m (map) bm rm 512))
+             (ok (nth 0 r))
+             (rm1 (if ok (xa-be-a64-post-v31-mark-dead (map-keys (nth 1 r)) (nth 3 r)) (nth 3 r))))
+        (cons ok (cons (nth 2 r) rm1))))))
+
+;; Try folding 6-insn `movemask_4s(vn) == 0 / != 0` block tail `(v-ushr s4 31 vn 31); (v-usra d2 31 31 31);
+;; (v-umov-b rd 31 0); (v-umov-b 17 31 8); (add-r-lsl rd rd 17 2); (cbz|cbnz rd tgt)` with `rd`, `x17`, and `v31`
+;; proven dead on both successors into 3 insns `(v-sminv s4 31 vn); (fmov-xs rd 31); (tbz|tbnz rd 31 tgt)`.
+;; Returns `(folded-or-nil . memo1)`.
+(def- xa-be-a64-post-try-mm4s-br (xs (bid i64) bvec lbl-m lout memo)
+  (if (not (and (pairp xs) (pairp (cdr xs)) (pairp (cddr xs))
+                (pairp (cdr (cddr xs))) (pairp (cddr (cddr xs)))
+                (pairp (cdr (cddr (cddr xs)))) (null (cddr (cddr (cddr xs))))))
+    (cons nil memo)
+    (let ((i0 (nth 0 xs)) (i1 (nth 1 xs)) (i2 (nth 2 xs))
+          (i3 (nth 3 xs)) (i4 (nth 4 xs)) (i5 (nth 5 xs)))
+      (if (and (eq (car i0) 'v-ushr) (eq (nth 1 i0) 's4) (equal (nth 2 i0) 31) (equal (nth 4 i0) 31)
+               (equal i1 '(v-usra d2 31 31 31))
+               (eq (car i2) 'v-umov-b) (equal (nth 2 i2) 31) (equal (nth 3 i2) 0)
+               (equal i3 '(v-umov-b 17 31 8))
+               (eq (car i4) 'add-r-lsl)
+               (or (eq (car i5) 'cbz) (eq (car i5) 'cbnz)))
+        (let* ((rd (nth 1 i2))
+               (tb (get lbl-m (nth 2 i5))))
+          (if (and (fx< rd 29) (not (fx= rd 17))
+                   (equal i4 (list 'add-r-lsl rd rd 17 2))
+                   (equal (nth 1 i5) rd)
+                   (fx= (fxand lout (fxshl 1 rd)) 0)
+                   (fx= (fxand lout 131072) 0)
+                   (not (null tb)))
+            (let* ((q1 (xa-be-a64-post-v31-dead-q tb bvec lbl-m memo))
+                   (q2 (if (car q1) (xa-be-a64-post-v31-dead-q (fx+ bid 1) bvec lbl-m (cdr q1)) q1)))
+              (if (car q2)
+                (cons (list (list 'v-sminv 's4 31 (nth 3 i0))
+                            (list 'fmov-xs rd 31)
+                            (list (if (eq (car i5) 'cbz) 'tbz 'tbnz) rd 31 (nth 2 i5)))
+                      (cdr q2))
+                (cons nil (cdr q2))))
+            (cons nil memo)))
+        (cons nil memo)))))
+
+;; Fold adjacent offset-0 and offset-16 `ldr-rq`/`str-rq` pairs into 2-insn `(add-r 16 base idx); (ldp-q-off|stp-q-off q1 q2 16 0)`
+;; using strictly block-local fail-closed liveness `ll` (O(1) lookup; never trusts `lout` across a block boundary).
+(def- xa-be-a64-post-try-qpair (i0 i1 i2 (ll i64))
+  (let ((op (car i0)))
+    (cond
+      ((and (eq op 'add-i) (equal (nth 3 i0) 16) (eq (car i1) 'ldr-rq) (eq (car i2) 'ldr-rq)
+            (equal (nth 4 i1) 0) (equal (nth 4 i2) 0))
+       (let ((r (nth 1 i0)) (idx (nth 2 i0)) (q1 (nth 1 i1)) (base (nth 2 i1)) (q2 (nth 1 i2)))
+         (if (and (fx< r 29) (fx< idx 29) (fx< base 29) (not (fx= r idx)) (not (fx= r base))
+                  (not (fx= r 16)) (not (fx= idx 16)) (not (fx= base 16))
+                  (equal (nth 3 i1) idx) (equal (nth 2 i2) base) (equal (nth 3 i2) r)
+                  (not (equal q1 q2))
+                  (fx= (fxand ll (fxshl 1 r)) 0) (fx= (fxand ll 65536) 0))
+           (list (list 'add-r 16 base idx) (list 'ldp-q-off q1 q2 16 0))
+           nil)))
+      ((and (eq op 'str-rq) (equal (nth 4 i0) 0) (eq (car i1) 'add-i) (equal (nth 3 i1) 16)
+            (eq (car i2) 'str-rq) (equal (nth 4 i2) 0))
+       (let ((q1 (nth 1 i0)) (base (nth 2 i0)) (idx (nth 3 i0)) (r (nth 1 i1)) (q2 (nth 1 i2)))
+         (if (and (fx< r 29) (fx< idx 29) (fx< base 29) (not (fx= r idx)) (not (fx= r base))
+                  (not (fx= r 16)) (not (fx= idx 16)) (not (fx= base 16))
+                  (equal (nth 2 i1) idx) (equal (nth 2 i2) base) (equal (nth 3 i2) r)
+                  (fx= (fxand ll (fxshl 1 r)) 0) (fx= (fxand ll 65536) 0))
+           (list (list 'add-r 16 base idx) (list 'stp-q-off q1 q2 16 0))
+           nil)))
+      (t nil))))
+
+;; O(N) forward rewrite loop over `xs` paired with precomputed post-instruction `(live-cfg . live-local)` list `sl`.
+;; Threads `v31-memo` and returns `(list chg nfwd v31-memo1)`.
+(def- xa-be-a64-post-blk-opt-walk (xs sl (bid i64) bvec lbl-m lout v31-memo acc chg)
+  (if (null xs)
+    (list chg (reverse acc) v31-memo)
+    (let* ((i0 (car xs)) (op0 (car i0))
+           (mmr (if (eq op0 'v-ushr) (xa-be-a64-post-try-mm4s-br xs bid bvec lbl-m lout v31-memo) (cons nil v31-memo)))
+           (mm (car mmr))
+           (memo1 (cdr mmr)))
+      (cond
+        ((not (null mm))
+         (list t (reverse (xa-rev-prepend mm acc)) memo1))
+        ((and (pairp (cdr xs)) (pairp (cddr xs))
+              (or (eq op0 'sub-i) (eq op0 'add-i) (eq op0 'str-rq)))
+         (let* ((s2 (nth 2 sl)) (lc (car s2)) (ll (cdr s2))
+                (fo (or (if (eq op0 'str-rq) nil (xa-be-a64-post-try-idx-off i0 (nth 1 xs) (nth 2 xs) lc ll))
+                        (if (eq op0 'sub-i) nil (xa-be-a64-post-try-qpair i0 (nth 1 xs) (nth 2 xs) ll)))))
+           (if (null fo)
+             (xa-be-a64-post-blk-opt-walk (cdr xs) (cdr sl) bid bvec lbl-m lout memo1 (cons i0 acc) chg)
+             (xa-be-a64-post-blk-opt-walk (cdr (cddr xs)) (cdr (cddr sl)) bid bvec lbl-m lout memo1 (xa-rev-prepend fo acc) t))))
+        (t (xa-be-a64-post-blk-opt-walk (cdr xs) (cdr sl) bid bvec lbl-m lout memo1 (cons i0 acc) chg))))))
+
+;; Per-block O(N) exact-liveness forward pass for `xa-be-a64-post-live-walk`: index-offset folding, block-local
+;; `ldr-rq`/`str-rq` pair folding, and memoized `movemask_4s` zero-branch. Returns `(list chg nfwd v31-memo1)`.
+(def xa-be-a64-post-blk-opt (xs (bid i64) bvec lbl-m lout v31-memo acc chg)
+  (if (null xs)
+    (list chg (reverse acc) v31-memo)
+    (let ((sl (xa-be-a64-post-blk-suf-live (reverse xs) lout 536870911 nil)))
+      (xa-be-a64-post-blk-opt-walk xs sl bid bvec lbl-m lout v31-memo acc chg))))
+
+;; ============================================================================
+;; Generalized Loop-Invariant `(add-i 16 base disp)` Hoisting
+;; ============================================================================
+
+;; Build predecessor vector `preds[0..n)` (list of predecessor block indices for each block) from `bvec` and `lbl-m`.
+(def- xa-be-a64-post-build-preds-loop ((bvec vec) (i i64) (n i64) lbl-m pm)
+  (if (fx>= i n)
+    pm
+    (let* ((blk (vec-ref bvec i))
+           (succs (nth 4 blk))
+           (sl (if (pairp succs) (car succs) nil))
+           (tb (if (null sl) nil (get lbl-m sl)))
+           (pm1 (if (and (not (null tb)) (fx>= tb 0) (fx< tb n))
+                  (put pm tb (cons i (if (has pm tb) (get pm tb) nil)))
+                  pm))
+           (pm2 (if (and (nth 6 blk) (fx< (fx+ i 1) n))
+                  (let ((nb (fx+ i 1)))
+                    (if (and (not (null tb)) (fx= tb nb))
+                      pm1
+                      (put pm1 nb (cons i (if (has pm1 nb) (get pm1 nb) nil)))))
+                  pm1)))
+      (xa-be-a64-post-build-preds-loop bvec (fx+ i 1) n lbl-m pm2))))
+
+;; Build reverse-CFG predecessor map `bid -> list of pred bids` over `bvec`.
+(def xa-be-a64-post-build-preds ((bvec vec) lbl-m)
+  (xa-be-a64-post-build-preds-loop bvec 0 (vec-len bvec) lbl-m (map)))
+
+;; Prepend edge pairs `(pred . target)` for all `p` in `ps` onto `wl`.
+(def- xa-be-a64-post-push-edges (ps (tgt i64) wl)
+  (if (null ps) wl (xa-be-a64-post-push-edges (cdr ps) tgt (cons (cons (car ps) tgt) wl))))
+
+;; Exact single-entry natural-loop backward BFS from edge worklist `wl` (`(pred . tgt)` pairs):
+;; supports both standard (`entry == lo`) and rotated (`entry > lo`) single-entry loops, while rejecting ANY
+;; multi-entry / irreducible loop (more than one distinct `(ext-p . entry-blk)` edge entering `lset` from `< lo`),
+;; any predecessor-less block, or loops > 160 blocks. Returns `(list lset ext-p entry-blk)` or `nil`.
+(def- xa-be-a64-post-nat-loop (wl (lo i64) preds-m lset (ext-p i64) (entry-blk i64) (cnt i64))
+  (cond
+    ((null wl) (if (fx>= ext-p 0) (list lset ext-p entry-blk) nil))
+    ((fx> cnt 160) nil)
+    (t
+     (let* ((e (car wl)) (u (car e)) (v (cdr e)))
+       (cond
+         ((has lset u) (xa-be-a64-post-nat-loop (cdr wl) lo preds-m lset ext-p entry-blk cnt))
+         ((fx< u lo)
+          (if (or (fx< ext-p 0) (and (fx= ext-p u) (fx= entry-blk v)))
+            (xa-be-a64-post-nat-loop (cdr wl) lo preds-m lset u v cnt)
+            nil))
+         (t
+          (let ((ps (if (has preds-m u) (get preds-m u) nil)))
+            (if (null ps)
+              nil
+              (xa-be-a64-post-nat-loop (xa-be-a64-post-push-edges ps u (cdr wl)) lo preds-m
+                (put lset u t) ext-p entry-blk (fx+ cnt 1))))))))))
+
+;; True when `op` is a base-offset memory op whose base register is operand 2 and (if store) value is operand 1.
+(def- xa-be-a64-post-off-mem-kind (op)
+  (case op
+    ((ldr-x ldur-x ldr-w ldur-w ldrsw-x ldursw-x ldr-h ldur-h ldrsh-x ldursh-x ldr-b ldur-b ldrsb-x ldursb-x
+      ldr-d ldur-d ldr-s ldur-s ldr-q ldur-q) 'ld)
+    ((str-x stur-x str-w stur-w str-h stur-h str-b stur-b str-d stur-d str-s stur-s str-q stur-q) 'st)
+    (else nil)))
+
+;; True when `ins` is a safe consumer of `x16` as a base register (indexed or offset load/store with `16` ONLY as base).
+(def- xa-be-a64-post-x16-base-use-p (ins) -> bool
+  (let ((op (car ins)))
+    (cond
+      ((xa-be-a64-post-idx-mem-p op)
+       (and (equal (nth 2 ins) 16) (not (equal (nth 3 ins) 16))
+            (or (not (xa-be-a64-post-idx-st-p op)) (not (equal (nth 1 ins) 16)))))
+      ((not (null (xa-be-a64-post-off-mem-kind op)))
+       (and (equal (nth 2 ins) 16)
+            (or (eq (xa-be-a64-post-off-mem-kind op) 'ld) (not (equal (nth 1 ins) 16)))))
+      (t nil))))
+
+;; Replace base register `16` with `rf` in a validated `xa-be-a64-post-x16-base-use-p` instruction.
+(def- xa-be-a64-post-sub-x16-base (ins rf)
+  (cons (car ins) (cons (nth 1 ins) (cons rf (cdr (cddr ins))))))
+
+;; Validate that every read of GPR `x16` in `tail` (and up to `rem-ft` pure-fallthrough successor blocks inside `lset`)
+;; is a base-only memory access, driven directly by `xa-be-a64-peep-live-ud` (distinguishes FP `q16`/`d16`/`s16` from GPR `x16`
+;; and catches every GPR-writing opcode including atomics and extended adds).
+(def- xa-be-a64-post-x16-span-ok-p (tail (bid i64) bvec lset lbl-m lin ref-m tc-m trap-live (cnt i64) (rem-ft i64)) -> bool
+  (if (null tail)
+    (let* ((blk (vec-ref bvec bid))
+           (lout (xa-be-a64-peep-blk-live-out (nth 4 blk) (nth 5 blk) (nth 6 blk) (fx+ bid 1) lbl-m lin trap-live tc-m)))
+      (cond
+        ((fx= (fxand lout 65536) 0) (fx>= cnt 1))
+        ((and (fx> rem-ft 0) (nth 6 blk) (has lset (fx+ bid 1)))
+         (let* ((succs (nth 4 blk))
+                (sl (if (pairp succs) (car succs) nil))
+                (t-live (if (null sl) 0 (xa-be-a64-post-tgt-lin sl lbl-m lin trap-live)))
+                (nblk (vec-ref bvec (fx+ bid 1)))
+                (nfwd (reverse (nth 1 nblk))))
+           (if (and (fx= (fxand t-live 65536) 0) (xa-be-a64-post-pure-ft-p nfwd ref-m))
+             (xa-be-a64-post-x16-span-ok-p nfwd (fx+ bid 1) bvec lset lbl-m lin ref-m tc-m trap-live cnt (fx- rem-ft 1))
+             nil)))
+        (t nil)))
+    (let* ((ins (car tail)) (op (car ins)))
+      (if (case op ((bl blr br svc hvc smc raw-u32) t) (else nil))
+        nil
+        (let* ((ud (xa-be-a64-peep-live-ud ins 477630463 477626369 nil))
+               (u (fxand ud 536870911))
+               (d (fxand (fxshr ud 29) 536870911)))
+          (cond
+            ((xa-be-a64-post-x16-base-use-p ins)
+             (if (not (fx= (fxand d 65536) 0))
+               t
+               (xa-be-a64-post-x16-span-ok-p (cdr tail) bid bvec lset lbl-m lin ref-m tc-m trap-live (fx+ cnt 1) rem-ft)))
+            ((not (fx= (fxand u 65536) 0)) nil)
+            ((not (fx= (fxand d 65536) 0)) (fx>= cnt 1))
+            (t (xa-be-a64-post-x16-span-ok-p (cdr tail) bid bvec lset lbl-m lin ref-m tc-m trap-live cnt rem-ft))))))))
+
+;; Summarize call-freedom, reg touch/write masks, and exit live-in mask across all blocks in `bids` of `lset`.
+(def- xa-be-a64-post-lset-summary (bids bvec lset lbl-m lin trap-live touch write ex-live)
+  (if (null bids)
+    (list t touch write ex-live)
+    (let* ((bid (car bids))
+           (blk (vec-ref bvec bid))
+           (im (xa-be-a64-post-loop-ins-masks (nth 1 blk) touch write)))
+      (if (not (nth 0 im))
+        (list nil 0 0 0)
+        (let* ((succs (nth 4 blk))
+               (sl (if (pairp succs) (car succs) nil))
+               (tb (if (null sl) nil (get lbl-m sl)))
+               (el1 (cond
+                      ((null sl) ex-live)
+                      ((and (not (null tb)) (has lset tb)) ex-live)
+                      (t (fxor ex-live (xa-be-a64-post-tgt-lin sl lbl-m lin trap-live)))))
+               (el2 (if (and (nth 6 blk) (not (has lset (fx+ bid 1))))
+                      (fxor el1 (let ((nb (fx+ bid 1)))
+                                  (cond
+                                    ((mapp lin) (let ((v (get lin nb))) (if (null v) 0 v)))
+                                    ((and (fx>= nb 0) (fx< nb (i64-vec-len lin)))
+                                     (let ((v (i64-vec-ref lin nb))) (if (fx< v 0) 0 v)))
+                                    (t 0))))
+                      el1)))
+          (xa-be-a64-post-lset-summary (cdr bids) bvec lset lbl-m lin trap-live
+            (nth 1 im) (nth 2 im) (fxor el2 (nth 5 blk))))))))
+
+;; Collect hoistable `(add-i 16 base disp)` pairs inside `fwd` of block `bid` using multi-use & fallthrough span safety.
+(def- xa-be-a64-post-collect-a16-ex (fwd (bid i64) bvec lset lbl-m lin ref-m tc-m trap-live lwrite free-rs pm hoists)
+  (if (or (null fwd) (null free-rs))
+    (list pm hoists free-rs)
+    (let ((i0 (car fwd)) (tail (cdr fwd)))
+      (if (and (eq (car i0) 'add-i) (equal (nth 1 i0) 16)
+               (let ((b (nth 2 i0)) (disp (nth 3 i0)))
+                 (and (fx>= b 0) (fx<= b 28) (not (fx= b 16)) (fx>= disp 1) (fx<= disp 4095)
+                      (fx= (fxand lwrite (fxshl 1 b)) 0)))
+               (xa-be-a64-post-x16-span-ok-p tail bid bvec lset lbl-m lin ref-m tc-m trap-live 0 3))
+        (let ((key (cons (nth 2 i0) (nth 3 i0))))
+          (if (has pm key)
+            (xa-be-a64-post-collect-a16-ex tail bid bvec lset lbl-m lin ref-m tc-m trap-live lwrite free-rs pm hoists)
+            (let ((rf (car free-rs)))
+              (xa-be-a64-post-collect-a16-ex tail bid bvec lset lbl-m lin ref-m tc-m trap-live lwrite (cdr free-rs)
+                (put pm key rf) (xa-cl4 'add-i rf (nth 2 i0) (nth 3 i0) hoists)))))
+        (xa-be-a64-post-collect-a16-ex tail bid bvec lset lbl-m lin ref-m tc-m trap-live lwrite free-rs pm hoists)))))
+
+;; Collect hoistable `(base . disp)` pairs across all loop blocks `bids` of `lset`.
+(def- xa-be-a64-post-collect-lset-a16 (bids bvec lset lbl-m lin ref-m tc-m trap-live lwrite free-rs pm hoists)
+  (if (or (null bids) (null free-rs))
+    (cons pm (reverse hoists))
+    (let* ((bid (car bids))
+           (fwd (reverse (nth 1 (vec-ref bvec bid))))
+           (r (xa-be-a64-post-collect-a16-ex fwd bid bvec lset lbl-m lin ref-m tc-m trap-live lwrite free-rs pm hoists)))
+      (xa-be-a64-post-collect-lset-a16 (cdr bids) bvec lset lbl-m lin ref-m tc-m trap-live lwrite (nth 2 r) (nth 0 r) (nth 1 r)))))
+
+;; Rewrite hoisted `(add-i 16 base disp)` spans in block `fwd`, threading active `cur-rf` (or `nil`) across instructions
+;; using exact GPR def bits from `xa-be-a64-peep-live-ud` and returning `(nfwd . exit-rf)`.
+(def- xa-be-a64-post-rw-a16-ex (fwd (bid i64) bvec lset lbl-m lin ref-m tc-m trap-live pm cur-rf acc)
+  (if (null fwd)
+    (cons (reverse acc) cur-rf)
+    (let ((ins (car fwd)) (tail (cdr fwd)))
+      (cond
+        ((and (eq (car ins) 'add-i) (equal (nth 1 ins) 16)
+              (has pm (cons (nth 2 ins) (nth 3 ins)))
+              (xa-be-a64-post-x16-span-ok-p tail bid bvec lset lbl-m lin ref-m tc-m trap-live 0 3))
+         (let ((rf (get pm (cons (nth 2 ins) (nth 3 ins)))))
+           (xa-be-a64-post-rw-a16-ex tail bid bvec lset lbl-m lin ref-m tc-m trap-live pm rf acc)))
+        ((not (null cur-rf))
+         (let* ((ud (xa-be-a64-peep-live-ud ins 477630463 477626369 nil))
+                (defs-x16 (not (fx= (fxand (fxshr ud 29) 65536) 0))))
+           (cond
+             ((xa-be-a64-post-x16-base-use-p ins)
+              (xa-be-a64-post-rw-a16-ex tail bid bvec lset lbl-m lin ref-m tc-m trap-live pm
+                (if defs-x16 nil cur-rf) (cons (xa-be-a64-post-sub-x16-base ins cur-rf) acc)))
+             (defs-x16
+              (xa-be-a64-post-rw-a16-ex tail bid bvec lset lbl-m lin ref-m tc-m trap-live pm nil (cons ins acc)))
+             (t (xa-be-a64-post-rw-a16-ex tail bid bvec lset lbl-m lin ref-m tc-m trap-live pm cur-rf (cons ins acc))))))
+        (t (xa-be-a64-post-rw-a16-ex tail bid bvec lset lbl-m lin ref-m tc-m trap-live pm nil (cons ins acc)))))))
+
+;; Return `(pre-blk mode extra-busy)` for hoisting into unique external predecessor `ext-p` of `lset`, or nil.
+(def- xa-be-a64-post-preheader-plan ((lo i64) (ext-p i64) lset bvec lbl-m lin tc-m trap-live)
+  (if (or (fx< ext-p 0) (fx>= ext-p lo))
+    nil
+    (let* ((pblk (vec-ref bvec ext-p))
+           (succs (nth 4 pblk))
+           (sl (if (pairp succs) (car succs) nil))
+           (tb (if (null sl) nil (get lbl-m sl))))
+      (if (and (fx= ext-p (fx- lo 1)) (nth 6 pblk) (or (null tb) (not (has lset tb))))
+        (list ext-p 'after-end 0)
+        (let* ((rev-ins (nth 1 pblk))
+               (term (if (pairp rev-ins) (car rev-ins) nil))
+               (top (if (null term) nil (car term))))
+          (cond
+            ((case top ((b cbz cbnz tbz tbnz) t) (else nil))
+             (let* ((lout-p (xa-be-a64-peep-blk-live-out (nth 4 pblk) (nth 5 pblk) (nth 6 pblk)
+                              (fx+ ext-p 1) lbl-m lin trap-live tc-m))
+                    (tu (fxand (xa-be-a64-peep-live-ud term 477630463 477626369 nil) 536870911)))
+               (list ext-p 'before-term (fxor lout-p tu))))
+            ((and (eq top 'bcond) (pairp (cdr rev-ins)))
+             (let* ((prev (car (cdr rev-ins)))
+                    (pop (car prev)))
+               (if (case pop ((cmp-i cmp-i12 cmp-r cmn-i cmn-i12 cmn-r tst-bm tst-r) t) (else nil))
+                 (let* ((lout-p (xa-be-a64-peep-blk-live-out (nth 4 pblk) (nth 5 pblk) (nth 6 pblk)
+                                  (fx+ ext-p 1) lbl-m lin trap-live tc-m))
+                        (pu (fxand (xa-be-a64-peep-live-ud prev 477630463 477626369 nil) 536870911)))
+                   (list ext-p 'before-term2 (fxor lout-p pu)))
+                 nil)))
+            (t nil)))))))
+
+;; True when any block id in `bids` is already present in `used-m`.
+(def- xa-be-a64-post-any-in-m-p (bids used-m) -> bool
+  (cond ((null bids) nil) ((has used-m (car bids)) t) (t (xa-be-a64-post-any-in-m-p (cdr bids) used-m))))
+
+;; Insert all block ids in `bids` into `m` with value `val`.
+(def- xa-be-a64-post-put-all (bids val m)
+  (if (null bids) m (xa-be-a64-post-put-all (cdr bids) val (put m (car bids) val))))
+
+;; True when `ps` contains at least one back-edge predecessor `p >= lo`.
+(def- xa-be-a64-post-has-back-p (ps (lo i64)) -> bool
+  (cond ((null ps) nil) ((fx>= (car ps) lo) t) (t (xa-be-a64-post-has-back-p (cdr ps) lo))))
+
+;; Scan all candidate loops in `bvec[i..n)`, populating `(pre-m rw-m)` via O(deg) predecessor lookup and exact
+;; single-entry natural-loop BFS (both standard and rotated loops) without overlapping loops.
+(def- xa-be-a64-post-hoist-plan ((bvec vec) (i i64) (n i64) lbl-m lin ref-m tc-m preds-m trap-live pre-m rw-m used-m)
+  (if (fx>= i n)
+    (list pre-m rw-m)
+    (let* ((blk (vec-ref bvec i))
+           (fwd (reverse (nth 1 blk)))
+           (lh (if (and (fx> i 0) (not (has used-m i))) (xa-be-a64-post-blk-entry-lbl fwd) nil))
+           (lps (if (and (not (null lh)) (has preds-m i)) (get preds-m i) nil)))
+      (if (not (xa-be-a64-post-has-back-p lps i))
+        (xa-be-a64-post-hoist-plan bvec (fx+ i 1) n lbl-m lin ref-m tc-m preds-m trap-live pre-m rw-m used-m)
+        (let* ((nl (xa-be-a64-post-nat-loop (xa-be-a64-post-push-edges lps i nil) i preds-m (put (map) i t) -1 -1 1))
+               (lset (if (null nl) nil (nth 0 nl)))
+               (plan (if (null nl) nil (xa-be-a64-post-preheader-plan (nth 2 nl) (nth 1 nl) lset bvec lbl-m lin tc-m trap-live)))
+               (bids (if (null plan) nil (map-keys lset))))
+          (if (or (null plan) (has used-m (nth 0 plan)) (has pre-m (nth 0 plan))
+                  (xa-be-a64-post-any-in-m-p bids used-m))
+            (xa-be-a64-post-hoist-plan bvec (fx+ i 1) n lbl-m lin ref-m tc-m preds-m trap-live pre-m rw-m used-m)
+            (let* ((sum (xa-be-a64-post-lset-summary bids bvec lset lbl-m lin trap-live 0 0 0))
+                   (busy (fxor (fxor (nth 1 sum) (nth 3 sum)) (nth 2 plan)))
+                   (free-rs (if (nth 0 sum) (xa-be-a64-post-free-regs 8 busy nil) nil)))
+              (if (null free-rs)
+                (xa-be-a64-post-hoist-plan bvec (fx+ i 1) n lbl-m lin ref-m tc-m preds-m trap-live pre-m rw-m used-m)
+                (let* ((hc (xa-be-a64-post-collect-lset-a16 bids bvec lset lbl-m lin ref-m tc-m trap-live (nth 2 sum) free-rs (map) nil))
+                       (pm (car hc))
+                       (hoists (cdr hc)))
+                  (if (null hoists)
+                    (xa-be-a64-post-hoist-plan bvec (fx+ i 1) n lbl-m lin ref-m tc-m preds-m trap-live pre-m rw-m used-m)
+                    (let* ((pbid (nth 0 plan))
+                           (pre-m1 (put pre-m pbid (cons (nth 1 plan) hoists)))
+                           (rw-m1 (xa-be-a64-post-put-all bids (cons pm lset) rw-m))
+                           (used-m1 (put (xa-be-a64-post-put-all bids t used-m) pbid t)))
+                      (xa-be-a64-post-hoist-plan bvec (fx+ i 1) n lbl-m lin ref-m tc-m preds-m trap-live pre-m1 rw-m1 used-m1))))))))))))
+
+;; Insert `hoists` before the last two instructions (`cmp/cmn/tst + bcond`) to preserve AArch64 macro-op fusion.
+(def- xa-be-a64-post-ins-before-last2 (fwd hoists acc)
+  (cond
+    ((or (null fwd) (null (cdr fwd)) (null (cdr (cdr fwd)))) (xa-append-fast (reverse acc) (xa-append-fast hoists fwd)))
+    (t (xa-be-a64-post-ins-before-last2 (cdr fwd) hoists (cons (car fwd) acc)))))
+
+;; Insert `hoists` immediately before the last instruction (branch terminator) of forward list `fwd`.
+(def- xa-be-a64-post-ins-before-last (fwd hoists acc)
+  (cond
+    ((null fwd) (xa-append-fast (reverse acc) hoists))
+    ((null (cdr fwd)) (xa-append-fast (reverse acc) (xa-append-fast hoists fwd)))
+    (t (xa-be-a64-post-ins-before-last (cdr fwd) hoists (cons (car fwd) acc)))))
+
+;; Emit all blocks `bvec[i..n)` applying planned `pre-m` hoist insertions and `rw-m` rewrites (with fallthrough `carry`).
+(def- xa-be-a64-post-hoist-emit ((bvec vec) (i i64) (n i64) lbl-m lin ref-m tc-m trap-live pre-m rw-m carry acc)
+  (if (fx>= i n)
+    (reverse acc)
+    (let* ((blk (vec-ref bvec i))
+           (fwd0 (reverse (nth 1 blk)))
+           (rwe (if (has rw-m i) (get rw-m i) nil))
+           (cin (if (and (not (null carry)) (not (null rwe)) (xa-be-a64-post-pure-ft-p fwd0 ref-m)) carry nil))
+           (rr (if (null rwe)
+                 (cons fwd0 nil)
+                 (xa-be-a64-post-rw-a16-ex fwd0 i bvec (cdr rwe) lbl-m lin ref-m tc-m trap-live (car rwe) cin nil)))
+           (fwd1 (car rr))
+           (lout (if (and (not (null (cdr rr))) (nth 6 blk) (not (null rwe)) (has (cdr rwe) (fx+ i 1)))
+                   (xa-be-a64-peep-blk-live-out (nth 4 blk) (nth 5 blk) (nth 6 blk) (fx+ i 1) lbl-m lin trap-live tc-m)
+                   0))
+           (next-carry (if (not (fx= (fxand lout 65536) 0)) (cdr rr) nil))
+           (pe (if (has pre-m i) (get pre-m i) nil))
+           (fwd2 (cond
+                   ((null pe) fwd1)
+                   ((eq (car pe) 'after-end) (xa-append-fast fwd1 (cdr pe)))
+                   ((eq (car pe) 'before-term2) (xa-be-a64-post-ins-before-last2 fwd1 (cdr pe) nil))
+                   (t (xa-be-a64-post-ins-before-last fwd1 (cdr pe) nil)))))
+      (xa-be-a64-post-hoist-emit bvec (fx+ i 1) n lbl-m lin ref-m tc-m trap-live pre-m rw-m next-carry
+        (xa-rev-prepend fwd2 acc)))))
+
+;; Generalized loop-invariant `(add-i 16 base disp)` hoist entry supporting fallthrough, rotated, single-preheader
+;; branch loops, multi-block cold-wrap subgraphs, multi-use `x16` blocks, and fallthrough-chained `x16` uses.
+(def xa-be-a64-post-hoist-loops-ex ((bvec vec) lbl-m lin ref-m tc-m trap-live)
+  (let* ((n (vec-len bvec))
+         (preds-m (xa-be-a64-post-build-preds bvec lbl-m))
+         (pl (xa-be-a64-post-hoist-plan bvec 0 n lbl-m lin ref-m tc-m preds-m trap-live (map) (map) (map)))
+         (pre-m (nth 0 pl))
+         (rw-m (nth 1 pl)))
+    (if (fx= (map-len pre-m) 0)
+      (cons nil nil)
+      (cons t (xa-be-a64-post-hoist-emit bvec 0 n lbl-m lin ref-m tc-m trap-live pre-m rw-m nil nil)))))
