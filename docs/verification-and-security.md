@@ -807,13 +807,13 @@ a pin. Other changes to the layout of a Lean model may.
 ### Complete Lean 4 Verification Inventory
 
 Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`),
-**456** Lean 4 proof files prove **17,392 public / 24,764 total deduplicated theorems** with
+**458** Lean 4 proof files prove **17,449 public / 24,823 total deduplicated theorems** with
 **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in
 [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private
 helpers).
 
 `make check-lean-extraction` runs the fast zero-Lean parallel extraction-drift gate
-([`bench/verify/check-lean-extraction.aln`](../bench/verify/check-lean-extraction.aln), `~5-10 s` across 160
+([`bench/verify/check-lean-extraction.aln`](../bench/verify/check-lean-extraction.aln), `~5-10 s` across 161
 deterministic checks covering 100% of `alien-lean`, `os_*_extract`, `os_whole_audit`, `audio_rt`,
 `mvc-privacy`, browser, and Web W7/W8 targets plus all `check*extraction.aln` scripts with fail-closed
 `--check-manifest` auditing, transitive `.aln` import closure, and `< 0.2 s` targeted `--trusted-mode`
@@ -831,7 +831,7 @@ the approved recovery process.
 `make verify` runs the core suites and live compiler gates together with:
 - **Runtime, TV, ML, MoE, crypto, MVC, Zstd, Checked Codec Emitter, f32 Math, SwissTable, Checked
   Wire/DNS/WebSocket/ASN.1/QUIC/TLS
-  1.3/HTTP/2/CBOR/Protobuf/MessagePack/JWT/HTTP/1.1/URI/PEM/X.509/COSE/Multipart/SSHv2/ELF64/PE32+COFF/Mach-O/PCAP+PCAPNG/NetPkt/RTP+RTCP/PNG/Tar/Zip/Gzip+Zlib/XAOA/GIF/WAV/BMP/WebP/Zstd/LZ4/FLAC/JPEG/Bzip2/XZ/Brotli/TTF/Snappy/SQLite3/Ogg/MP4/TIFF/Parquet/EBML/RESP/MySQL/PostgreSQL/MQTT/Arrow IPC/PDF
+  1.3/HTTP/2/CBOR/Protobuf/MessagePack/JWT/HTTP/1.1/URI/PEM/X.509/COSE/Multipart/SSHv2/ELF64/PE32+COFF/Mach-O/PCAP+PCAPNG/NetPkt/RTP+RTCP/PNG/Tar/Zip/Gzip+Zlib/XAOA/GIF/WAV/BMP/WebP/Zstd/LZ4/FLAC/JPEG/Bzip2/XZ/Brotli/TTF/Snappy/SQLite3/Ogg/MP4/TIFF/Parquet/EBML/RESP/MySQL/PostgreSQL/MQTT/Arrow IPC/PDF/IMAP4
   Codecs & TV x86-64 / Validators:** `make verify-acr`, `make verify-tv`, `make verify-ml`,
   `make verify-moe`, `make verify-crypto`, `make verify-mvc`, `make verify-zstd`, `make verify-codec`,
   `make verify-f32-math`, `make verify-swiss-map`, `make verify-wire-checked`, `make verify-dns-checked`,
@@ -849,7 +849,7 @@ the approved recovery process.
   `make verify-pe-checked`, `make verify-snappy-checked`, `make verify-macho-checked`,
   `make verify-sqlite-checked`, `make verify-ogg-checked`, `make verify-mp4-checked`,
   `make verify-pcap-checked`, `make verify-net-pkt-checked`, `make verify-rtp-rtcp-checked`,
-  `make verify-brotli-checked`, `make verify-tiff-checked`, `make verify-mqtt-checked`, `make verify-parquet-checked`, `make verify-ebml-checked`, `make verify-resp-checked`, `make verify-mysql-checked`, `make verify-arrow-ipc-checked`, `make verify-pgwire-checked`, `make verify-pdf-checked`, `make verify-tv-x86`, `make verify-tv-validators`
+  `make verify-brotli-checked`, `make verify-tiff-checked`, `make verify-mqtt-checked`, `make verify-parquet-checked`, `make verify-ebml-checked`, `make verify-resp-checked`, `make verify-mysql-checked`, `make verify-arrow-ipc-checked`, `make verify-imap-checked`, `make verify-pgwire-checked`, `make verify-pdf-checked`, `make verify-tv-x86`, `make verify-tv-validators`
 - **Parallel domain batch (`make verify-domains`):** `verify-web-core`, `verify-wave6`, `verify-wave7`, `verify-wave75`, `verify-wave8`, `verify-db`, `verify-db-mobile`, `verify-media`, `verify-dw`, `verify-playground`, `verify-browser`, `verify-touch`, `verify-contracts`
 - **OS, Typed Alien-S, interlock, audio, games, mobile ML, diffusion, OpenTelemetry, AlienTrain-GPU,
   AlienVLM, AlienDW-GPU & Typed Extraction Support/Pilots:** `make verify-os`, `make verify-os-extract`,
@@ -4350,6 +4350,42 @@ the approved recovery process.
     preflight return `-12` for invalid requests, including payloads above 64 MiB. `-into` leaves the
     destination unchanged on failure; the allocating wrapper returns an empty vector.
     Clean-room checked-wire design inspired by [anthropics/rattle](https://github.com/anthropics/rattle).
+- **Checked RFC 9051 / 3501 IMAP4 Anti-Smuggling Wire Protocol Codec (checked codec 60):**
+  - **Directory / Files:** [`bench/verify/imap_checked/`](../bench/verify/imap_checked/) (`ImapCheckedExtracted`, `ImapCheckedProof`)
+  - **Files:** 2
+  - **Public Theorems:** 57
+  - **Total Theorems:** 59
+  - **Make Target / Notes:** `make verify-imap-checked IMAP_MUTANT_JOBS=1` verifies 96 typed roots from
+    [`lib/checked_mods/imap_checked.aln`](../lib/checked_mods/imap_checked.aln) under Lean 4.36.0
+    (23 extracted fuel-bound `*_spec` / `*_aval_bridge` theorems + 34 public / 36 total companion theorems,
+    including 17 universal quantified safety/anti-smuggling/CRLF/tag/astring/overflow/server-nonsync-ban/policy/rollback
+    theorems and 17 exact prefix-completeness, `max-line` hardening, RFC 9051 grammar (`$`, `}` `ATOM-CHAR`,
+    nested `[` inside response-code parens, quoted UTF-8 mailbox names), role-scoped command/response
+    (`SUBSCRIBE`/`UNSUBSCRIBE`/`UNSELECT`/`LSUB`/`* ESEARCH`/`* ENABLED`, 2-arg `LOGIN`, non-empty `FETCH`,
+    no bare `+\r\n`, no trailing garbage after `* <n> FETCH (...)`) and encoder roundtrip theorems; 0 `sorry`,
+    0 custom axioms, 0 `AValModel`, 0 `maxHeartbeats`/`maxRecDepth` overrides, 0 dead private theorems).
+  - **Mutation & Fuzz Gate:** [`test-imap-mutants.aln`](../bench/verify/imap_checked/test-imap-mutants.aln)
+    checks 84 non-equivalent production mutations pinning 34/34 public companion theorems with veto-checked
+    runtime assertion failure, direct `rc=1` Lean rejection inside the theorem's own source lines, and a
+    kernel proof of `Not(theorem)` audited against `{propext, Classical.choice, Quot.sound}` via
+    `verify_mutants/check-refute-axioms-ok?` (plus compiled positive/negative self-controls for both
+    runtime-kill taint and disallowed refutation axioms), 500,000 structured multi-message client/server
+    pipelines and 10,000 raw byte slices with prefix replay.
+  - **Policy, Scope & Errors:** Flags `0..31`: bit `1` server response mode (`0` = client command mode), bit
+    `2` allow client RFC 7888 `{N+}` non-sync literals (RFC 7888 / 9051 forbids server-to-client `{N+}` even
+    when bit `2` is set), bit `4` LITERAL- (`{N+}` capped at `4096`), bit `8` allow `~{N}` binary literal8
+    (permits NUL in `~{N}`; `imap-encode-literal` rejects embedded NUL unless literal8 `~{N}` is used), bit
+    `16` strict (forbids unknown verbs, multi-digit leading zero literal sizes and NUL in non-binary `{N}`).
+    Scope: single-line command/response wire framing and counted literals (`{N}`, `{N+}`, `~{N}`); stateful
+    mode transitions (`STARTTLS` TLS upgrade, `AUTHENTICATE` SASL challenge-response rounds, `IDLE`
+    continuation/`DONE` termination) are session-layer responsibilities and callers must not pipeline commands
+    across `STARTTLS`/`AUTHENTICATE`/`IDLE` boundaries. Status: `0` ok, `-1` args/short meta, `-2` incomplete
+    (every strict prefix of a valid message within `max-line` returns `-2`), `-3` CRLF/CTL/UTF-8/framing, `-4`
+    tag/number/seq-set/overflow, `-5` syntax/parens/quotes/brackets, `-6` `max-line`, `-7` `max-msgs`, `-8`
+    `max-literal`/`max-literals`, `-9` `max-depth`, `-10` policy. Reuse `imap-meta-new` with
+    `imap-validate-into` for `0 B` steady-state GC at `-O1`/`-O2`; failed messages roll back all seven prefix
+    counters atomically. Clean-room checked-wire design inspired by
+    [anthropics/rattle](https://github.com/anthropics/rattle).
 - **AlienServe-Scale Multi-GPU Tensor Parallelism (Sharding, Staging Slab & Collective Protocol Models):**
   - **Directory / Files:** [`bench/verify/serve_scale/`](../bench/verify/serve_scale/) (`TpShardArenaProofs`, `TpCollectiveProtocolProofs`)
   - **Files:** 2
@@ -4424,9 +4460,9 @@ the approved recovery process.
     `mul_div_go_spec` V-06 termination-measure non-negativity).
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
-  - **Files:** **456**
-  - **Public Theorems:** **17,392**
-  - **Total Theorems:** **24,764**
+  - **Files:** **458**
+  - **Public Theorems:** **17,449**
+  - **Total Theorems:** **24,823**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**

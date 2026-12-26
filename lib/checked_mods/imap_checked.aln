@@ -1,0 +1,690 @@
+;;; RFC 9051 / RFC 3501 IMAP4rev1/rev2 anti-smuggling framing validator and checked encoders.
+;;; Pure, zero-allocation steady-state validation via caller-owned eight-slot !i64-vec metadata.
+;;; Flags (0..31): 1 server responses (0 = client commands), 2 allow client {N+} non-sync literals
+;;; (RFC 7888 / 9051 forbids server-to-client {N+} even when bit 2 is set), 4 RFC 7888 LITERAL-
+;;; (cap {N+} at 4096), 8 allow ~{N} binary literal8 (permits NUL in ~{N}), 16 strict (forbid
+;;; unknown verbs, multi-digit leading zero literal sizes, NUL in non-binary {N}).
+;;; Scope: single-line command/response wire framing and counted literals ({N}, {N+}, ~{N}).
+;;; Stateful mode switches (STARTTLS TLS upgrade, AUTHENTICATE SASL continuation rounds, IDLE
+;;; continuation/DONE termination) are session-layer responsibilities; callers MUST NOT pipeline
+;;; commands across STARTTLS / AUTHENTICATE / IDLE boundaries.
+;;; Meta slots [0..7]: [0]=rc, [1]=msgs, [2]=consumed, [3]=last-kind, [4]=literals,
+;;; [5]=literal-bytes, [6]=peak-depth, [7]=peak-line-len.
+;;; Errors: -1 args/meta, -2 incomplete, -3 CRLF/CTL/UTF-8/framing, -4 tag/number/seq-set/overflow,
+;;; -5 syntax/grammar/parens/quotes/brackets, -6 max-line, -7 max-msgs, -8 max-literal(s),
+;;; -9 max-depth, -10 policy.
+(module imap_checked
+  (export imap-flag-server imap-flag-allow-nonsync imap-flag-literal-minus
+          imap-flag-allow-binary imap-flag-strict
+          imap-meta-new imap-meta-rc imap-meta-msgs imap-meta-consumed imap-meta-kind
+          imap-meta-literals imap-meta-lit-bytes imap-meta-depth imap-meta-max-line
+          imap-tag-char? imap-text-char? imap-seq-set?
+          imap-validate-into imap-validate
+          imap-encode-literal imap-encode-noop imap-encode-logout imap-encode-login
+          imap-encode-select imap-encode-fetch imap-encode-tagged-resp
+          imap-encode-untagged-status imap-encode-continuation)
+
+  ;; Policy flag bit for server response mode (0 selects client command mode).
+  (def imap-flag-server () -> i64 1)
+  ;; Policy flag bit enabling RFC 7888 client non-synchronizing {N+} literals.
+  (def imap-flag-allow-nonsync () -> i64 2)
+  ;; Policy flag bit enabling RFC 7888 LITERAL- (capping {N+} at 4096 octets).
+  (def imap-flag-literal-minus () -> i64 4)
+  ;; Policy flag bit enabling RFC 3516/9051 ~{N} binary literal8 payloads.
+  (def imap-flag-allow-binary () -> i64 8)
+  ;; Policy flag bit enabling strict verb, leading-zero and non-binary NUL checks.
+  (def imap-flag-strict () -> i64 16)
+
+  ;; Allocate the caller-owned eight-slot transaction record once.
+  (def imap-meta-new () -> !i64-vec (i64-vec-make 8 0))
+  ;; Read one metadata slot; a short caller record has no readable fields.
+  (def- field ((m &i64-vec) (i i64)) -> i64
+    (if (and (>= (i64-vec-len m) 8) (>= i 0) (< i (i64-vec-len m))) (i64-vec-ref m i) -1))
+  ;; Total metadata update, safe even on a short caller record.
+  (def- store ((m !i64-vec) (i i64) (v i64)) -> !i64-vec
+    (if (and (>= i 0) (< i (i64-vec-len m))) (i64-vec-set m i v) m))
+  ;; Total byte load; out-of-range indices yield -1 instead of normalizing.
+  (def- load ((b &u8-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (u8-vec-len b))) (u8-vec-ref b i) -1))
+  ;; Total byte write for encoder output buffers.
+  (def- write-byte ((b !u8-vec) (i i64) (v i64)) -> !u8-vec
+    (if (and (>= i 0) (< i (u8-vec-len b)) (>= v 0) (<= v 255)) (u8-vec-set b i v) b))
+
+  ;; Status code of the last validation (0 on success, -1..-10 on error).
+  (def imap-meta-rc ((m &i64-vec)) -> i64 (field m 0))
+  ;; Count of fully committed complete messages in the prefix.
+  (def imap-meta-msgs ((m &i64-vec)) -> i64 (field m 1))
+  ;; Committed wire bytes consumed relative to the requested start offset.
+  (def imap-meta-consumed ((m &i64-vec)) -> i64 (field m 2))
+  ;; Kind of last committed message (client verb id 1..31/99; server 1=untagged 2=cont 3=tagged).
+  (def imap-meta-kind ((m &i64-vec)) -> i64 (field m 3))
+  ;; Count of counted literals committed across the prefix.
+  (def imap-meta-literals ((m &i64-vec)) -> i64 (field m 4))
+  ;; Total counted literal payload octets committed across the prefix.
+  (def imap-meta-lit-bytes ((m &i64-vec)) -> i64 (field m 5))
+  ;; Peak parenthesized list nesting depth across the committed prefix.
+  (def imap-meta-depth ((m &i64-vec)) -> i64 (field m 6))
+  ;; Peak logical line segment length (bytes before CRLF) across the committed prefix.
+  (def imap-meta-max-line ((m &i64-vec)) -> i64 (field m 7))
+
+  ;; Write all eight metadata slots atomically, leaving any extra caller slots untouched.
+  (def- record ((m !i64-vec) (rc i64) (msgs i64) (used i64) (kind i64)
+                (lits i64) (lbytes i64) (peak i64) (mline i64)) -> !i64-vec
+    (store (store (store (store (store (store (store (store m 0 rc) 1 msgs) 2 used) 3 kind)
+                                4 lits) 5 lbytes) 6 peak) 7 mline))
+  ;; Single-byte closed range test.
+  (def- between ((c i64) (lo i64) (hi i64)) -> bool (and (>= c lo) (<= c hi)))
+  ;; Test whether a policy mask bit is set in flags.
+  (def- enabled? ((f i64) (mask i64)) -> bool (not (= (fxand f mask) 0)))
+  ;; Return the larger of two integers.
+  (def- hi ((a i64) (b i64)) -> i64 (if (> a b) a b))
+  ;; Missing lookahead never matches a wire byte.
+  (def- peek ((b &u8-vec) (p i64) (e i64)) -> i64 (if (< p e) (load b p) -1))
+  ;; Uppercase ASCII letters for case-insensitive IMAP verb matching.
+  (def- upper ((c i64)) -> i64 (if (between c 97 122) (- c 32) c))
+  ;; RFC 9051 tag character: printable ASCII excluding (, ), {, SP, %, *, ", \, +, CTL.
+  (def imap-tag-char? ((c i64)) -> bool
+    (and (between c 33 126)
+         (not (or (= c 34) (= c 37) (between c 40 43) (= c 92) (= c 123)))))
+  ;; RFC 9051 ASTRING-CHAR: printable ASCII excluding (, ), {, SP, %, *, ", \, CTL ('+' and '}' allowed).
+  (def- astring-char? ((c i64)) -> bool
+    (and (between c 33 126)
+         (not (or (= c 34) (= c 37) (between c 40 42) (= c 92) (= c 123)))))
+  ;; Printable 7-bit ASCII line character (SP through ~; excludes NUL, CR, LF, CTL, DEL, high bytes).
+  (def imap-text-char? ((c i64)) -> bool (between c 32 126))
+  ;; RFC 3629 UTF-8 continuation byte (0x80..0xBF).
+  (def- utf8-tail? ((c i64)) -> bool (between c 128 191))
+  ;; Return err when c is printable ASCII, else -3 for framing/control bytes.
+  (def- bad-char ((c i64) (err i64)) -> i64 (if (imap-text-char? c) err -3))
+
+  ;; Check exact CRLF terminator at p within [0..e); distinguish incomplete (-2) from bad framing (-3).
+  (def- check-crlf ((b &u8-vec) (p i64) (e i64)) -> i64
+    (cond ((>= p e) -2) ((not (= (load b p) 13)) -3)
+          ((>= (+ p 1) e) -2) ((not (= (load b (+ p 1)) 10)) -3) (t 0)))
+  ;; Require SP (0x20) at p within [0..e); return 0 on SP, -2 on EOF, err on valid CRLF, -3 on CTL/bad CR.
+  (def- expect-sp ((b &u8-vec) (p i64) (e i64) (err i64)) -> i64
+    (cond ((>= p e) -2) ((= (load b p) 32) 0)
+          ((= (load b p) 13) (let ((t0 (check-crlf b p e))) (if (< t0 0) t0 err)))
+          (t (bad-char (load b p) err))))
+  ;; Return true iff b[p..p+left) contains an embedded NUL octet.
+  (def- has-nul? ((b &u8-vec) (p i64) (left i64)) -> bool
+    (requires (>= left 0))
+    (decreases left)
+    (if (<= left 0) nil (or (= (load b p) 0) (has-nul? b (+ p 1) (- left 1)))))
+  ;; Overflow-safe unsigned decimal parser over b[p..p+left); returns -4 on non-digit or fixnum overflow.
+  (def- parse-dec ((b &u8-vec) (p i64) (acc i64) (left i64)) -> i64
+    (requires (>= left 0))
+    (decreases left)
+    (if (<= left 0) acc
+      (let ((d (- (load b p) 48)))
+        (if (or (< d 0) (> d 9) (> acc 115292150460684697) (and (= acc 115292150460684697) (> d 5)))
+          -4 (parse-dec b (+ p 1) (+ (* acc 10) d) (- left 1))))))
+  ;; Advance past a maximal run: 0=digit, 1=tag-char, 2=ASCII-letter, 3=non-SP-printable, 4=astring-char.
+  (def- skip-run ((b &u8-vec) (p i64) (mode i64) (left i64)) -> i64
+    (requires (>= left 0))
+    (decreases left)
+    (cond ((<= left 0) p)
+          ((= mode 0) (if (between (load b p) 48 57) (skip-run b (+ p 1) 0 (- left 1)) p))
+          ((= mode 1) (if (imap-tag-char? (load b p)) (skip-run b (+ p 1) 1 (- left 1)) p))
+          ((= mode 2) (if (between (upper (load b p)) 65 90) (skip-run b (+ p 1) 2 (- left 1)) p))
+          ((= mode 4) (if (astring-char? (load b p)) (skip-run b (+ p 1) 4 (- left 1)) p))
+          (t (if (between (load b p) 33 126) (skip-run b (+ p 1) 3 (- left 1)) p))))
+  ;; Advance past ASCII SP bytes within [p..e) enforcing max-line before EOF.
+  (def- skip-sp ((b &u8-vec) (p i64) (e i64) (lstart i64) (ml i64) (left i64)) -> i64
+    (requires (>= left 0))
+    (decreases left)
+    (cond ((> (- p lstart) ml) -6) ((>= p e) -2) ((<= left 0) -2)
+          ((= (load b p) 32) (skip-sp b (+ p 1) e lstart ml (- left 1))) (t p)))
+  ;; Parse one sequence-set atom (either "*" or nz-number 1..4294967295) at p within [p..e).
+  (def- seq-atom ((b &u8-vec) (p i64) (e i64)) -> i64
+    (cond ((>= p e) -1) ((= (load b p) 42) (+ p 1)) ((not (between (load b p) 49 57)) -1)
+          (t (let ((q (skip-run b p 0 (- e p))))
+               (if (< q p) -1
+                 (let ((v (parse-dec b p 0 (- q p)))) (if (and (>= v 1) (<= v 4294967295)) q -1)))))))
+  ;; Validate comma-separated sequence-set items over b[p..e).
+  (def- seq-loop ((b &u8-vec) (p i64) (e i64) (left i64)) -> bool
+    (requires (>= left 0))
+    (decreases left)
+    (cond ((<= left 0) nil) ((>= p e) nil)
+          (t (let ((q (seq-atom b p e)))
+               (cond ((< q 0) nil) ((= q e) t)
+                     ((= (load b q) 44) (seq-loop b (+ q 1) e (- left 1)))
+                     ((= (load b q) 58)
+                      (let ((r (seq-atom b (+ q 1) e)))
+                        (cond ((< r 0) nil) ((= r e) t)
+                              ((= (load b r) 44) (seq-loop b (+ r 1) e (- left 1))) (t nil))))
+                     (t nil))))))
+  ;; RFC 9051 sequence-set: standalone "$" (seq-last-command) or comma-separated seq-items.
+  (def- seq-valid? ((b &u8-vec) (p i64) (e i64)) -> bool
+    (and (< p e) (or (and (= (- e p) 1) (= (load b p) 36)) (seq-loop b p e (- e p)))))
+  ;; Public RFC 9051 sequence-set validator on slice b[off..end).
+  (def imap-seq-set? ((b &u8-vec) (off i64) (end i64)) -> bool
+    (and (>= off 0) (< off end) (<= end (u8-vec-len b)) (seq-valid? b off end)))
+  ;; Injective case-insensitive packing of 1..12 ASCII letters into a 60-bit non-negative key (0 otherwise).
+  (def- pack-word ((b &u8-vec) (p i64) (acc i64) (left i64)) -> i64
+    (requires (>= left 0))
+    (decreases left)
+    (if (<= left 0) acc
+      (let ((u (upper (load b p))))
+        (if (between u 65 90) (pack-word b (+ p 1) (+ (* acc 32) (- u 64)) (- left 1)) 0))))
+  ;; Pack word slice b[p..q) if 1 <= q - p <= 12, else 0.
+  (def- word-key ((b &u8-vec) (p i64) (q i64)) -> i64
+    (if (and (> q p) (<= (- q p) 12)) (pack-word b p 0 (- q p)) 0))
+  ;; Map packed client verb key to command id 1..31 (1..9/28 0-arg, 10..22/29..31 args, 23..26 seq, 27 UID).
+  (def- cmd-id ((k i64)) -> i64
+    (cond ((= k 107203534399129) 1) ((= k 474608) 2) ((= k 418627252) 3) ((= k 674362970515) 4)
+          ((= k 3413099) 5) ((= k 3554917) 6) ((= k 6191495397) 7) ((= k 299397) 8)
+          ((= k 15441669391461) 9) ((= k 60385366109161093) 10) ((= k 13081902) 11)
+          ((= k 643175540) 12) ((= k 6175499717) 13) ((= k 119703173) 14) ((= k 139859589) 15)
+          ((= k 609682853) 16) ((= k 403060) 17) ((= k 658559667) 18) ((= k 50861508) 19)
+          ((= k 642828392) 20) ((= k 182487429) 21) ((= k 292) 22) ((= k 6475880) 23)
+          ((= k 20594245) 24) ((= k 114201) 25) ((= k 442053) 26) ((= k 21796) 27)
+          ((= k 737230066804) 28) ((= k 21615064196165) 29) ((= k 24158094317134917) 30)
+          ((= k 413346) 31) (t 0)))
+  ;; Map packed server status key: 1=OK, 2=NO, 3=BAD, 4=PREAUTH, 5=BYE, 0=other.
+  (def- status-id ((k i64)) -> i64
+    (cond ((= k 491) 1) ((= k 463) 2) ((= k 2084) 3) ((= k 17789146760) 4) ((= k 2853) 5) (t 0)))
+  ;; Map packed untagged data verb: 1=opt-args (CAPABILITY/SEARCH/ESEARCH/ENABLED), 2=req-args, 0=unknown.
+  (def- untagged-data-kind ((k i64)) -> i64
+    (cond ((or (= k 107203534399129) (= k 642828392) (= k 6011537512) (= k 5839597732)) 1)
+          ((or (= k 6685939) (= k 403060) (= k 658559667) (= k 15441669391461) (= k 413346) (= k 292)) 2)
+          (t 0)))
+  ;; Map packed numeric untagged verb: 1=EXISTS/RECENT (n>=0, 0-arg), 2=EXPUNGE (n>=1, 0-arg), 3=FETCH (n>=1, list).
+  (def- numeric-kind ((k i64)) -> i64
+    (cond ((or (= k 193253011) (= k 609326548)) 1) ((= k 6191495397) 2) ((= k 6475880) 3) (t 0)))
+
+  ;; Verify delimiter immediately after a quoted string or counted literal (CR, SP, or ')').
+  (def- post-delim ((b &u8-vec) (p i64) (e i64)) -> i64
+    (if (>= p e) -2 (let ((c (load b p))) (if (or (= c 13) (= c 32) (= c 41)) 0 (bad-char c -5)))))
+  ;; Raise metadata slot to at least v without reading m after consumption.
+  (def- bump ((m !i64-vec) (slot i64) (v i64)) -> !i64-vec
+    (let ((cur (field m slot))) (store m slot (hi cur v))))
+  ;; Check exact CRLF at p with no extra arguments, enforcing max-line before EOF and updating peak line length.
+  (def- end-line ((b &u8-vec) (p i64) (e i64) (lstart i64) (ml i64) (m !i64-vec)) -> !i64-vec
+    (cond ((> (- p lstart) ml) (store m 0 -6)) ((>= p e) (store m 0 -2))
+          ((= (load b p) 13)
+           (let ((t0 (check-crlf b p e)))
+             (if (< t0 0) (store m 0 t0) (store (bump m 7 (- p lstart)) 0 (+ p 2)))))
+          (t (store m 0 (bad-char (load b p) -5)))))
+
+  ;; Validate one RFC 9051 / 3629 UTF-8 multibyte sequence at p (c >= 128); returns next index or error.
+  (def- utf8-step ((b &u8-vec) (p i64) (e i64) (lstart i64) (ml i64)) -> i64
+    (let ((c (load b p)))
+      (cond
+        ((between c 194 223)
+         (cond ((> (- (+ p 1) lstart) ml) -6) ((>= (+ p 1) e) -2) ((utf8-tail? (load b (+ p 1))) (+ p 2)) (t -3)))
+        ((between c 224 239)
+         (cond ((> (- (+ p 1) lstart) ml) -6) ((>= (+ p 1) e) -2)
+               (t (let ((b1 (load b (+ p 1))))
+                    (cond ((not (cond ((= c 224) (between b1 160 191)) ((= c 237) (between b1 128 159)) (t (utf8-tail? b1)))) -3)
+                          ((> (- (+ p 2) lstart) ml) -6) ((>= (+ p 2) e) -2)
+                          ((utf8-tail? (load b (+ p 2))) (+ p 3)) (t -3))))))
+        ((between c 240 244)
+         (cond ((> (- (+ p 1) lstart) ml) -6) ((>= (+ p 1) e) -2)
+               (t (let ((b1 (load b (+ p 1))))
+                    (cond ((not (cond ((= c 240) (between b1 144 191)) ((= c 244) (between b1 128 143)) (t (utf8-tail? b1)))) -3)
+                          ((> (- (+ p 2) lstart) ml) -6) ((>= (+ p 2) e) -2) ((not (utf8-tail? (load b (+ p 2)))) -3)
+                          ((> (- (+ p 3) lstart) ml) -6) ((>= (+ p 3) e) -2)
+                          ((utf8-tail? (load b (+ p 3))) (+ p 4)) (t -3))))))
+        (t -3))))
+
+  ;; Scan RFC 9051 quoted string (ASCII + UTF-8 multibyte) after opening '"'; returns index after '"' or error.
+  (def- scan-quoted ((b &u8-vec) (p i64) (e i64) (lstart i64) (ml i64) (left i64)) -> i64
+    (requires (>= left 0))
+    (decreases left)
+    (cond ((> (- p lstart) ml) -6) ((>= p e) -2) ((<= left 0) -2)
+          (t (let ((c (load b p)))
+               (cond ((= c 34) (+ p 1))
+                     ((= c 92)
+                      (cond ((> (- (+ p 1) lstart) ml) -6) ((>= (+ p 1) e) -2)
+                            ((or (= (load b (+ p 1)) 34) (= (load b (+ p 1)) 92))
+                             (scan-quoted b (+ p 2) e lstart ml (- left 1))) (t -5)))
+                     ((>= c 128)
+                      (let ((q (utf8-step b p e lstart ml))) (if (< q 0) q (scan-quoted b q e lstart ml (- left 1)))))
+                     ((not (imap-text-char? c)) -3)
+                     (t (scan-quoted b (+ p 1) e lstart ml (- left 1))))))))
+  ;; Scan strict line text up to exact CRLF, enforcing max-line before EOF and recording peak line length.
+  (def- scan-text ((b &u8-vec) (p i64) (e i64) (lstart i64) (ml i64) (m !i64-vec) (left i64)) -> !i64-vec
+    (requires (>= left 0))
+    (decreases left)
+    (cond ((> (- p lstart) ml) (store m 0 -6)) ((>= p e) (store m 0 -2)) ((<= left 0) (store m 0 -2))
+          ((= (load b p) 13) (end-line b p e lstart ml m))
+          ((not (imap-text-char? (load b p))) (store m 0 -3))
+          (t (scan-text b (+ p 1) e lstart ml m (- left 1)))))
+  ;; Scan non-empty [resp-code] content after '['; allows nested '[' inside parens (e.g. [PERMANENTFLAGS (a[b)]).
+  (def- scan-bracket ((b &u8-vec) (p i64) (e i64) (lstart i64) (ml i64) (md i64) (pd i64)
+                      (seen bool) (m !i64-vec) (left i64)) -> !i64-vec
+    (requires (>= left 0))
+    (decreases left)
+    (cond ((> (- p lstart) ml) (store m 0 -6)) ((>= p e) (store m 0 -2)) ((<= left 0) (store m 0 -2))
+          (t (let ((c (load b p)))
+               (cond ((= c 93) (if (and seen (= pd 0)) (store m 0 (+ p 1)) (store m 0 -5)))
+                     ((= c 40) (if (>= pd md) (store m 0 -9)
+                                 (scan-bracket b (+ p 1) e lstart ml md (+ pd 1) t (bump m 6 (+ pd 1)) (- left 1))))
+                     ((= c 41) (if (<= pd 0) (store m 0 -5)
+                                 (scan-bracket b (+ p 1) e lstart ml md (- pd 1) t m (- left 1))))
+                     ((= c 91) (if (> pd 0) (scan-bracket b (+ p 1) e lstart ml md pd t m (- left 1)) (store m 0 -5)))
+                     ((= c 13) (store m 0 -5))
+                     ((not (imap-text-char? c)) (store m 0 -3))
+                     (t (scan-bracket b (+ p 1) e lstart ml md pd t m (- left 1))))))))
+  ;; Validate optional [resp-code] followed by strict response text and CRLF.
+  (def- scan-resp-text ((b &u8-vec) (p i64) (e i64) (lstart i64) (ml i64) (md i64) (m !i64-vec)) -> !i64-vec
+    (cond ((> (- p lstart) ml) (store m 0 -6)) ((>= p e) (store m 0 -2))
+          ((= (load b p) 91)
+           (let* (((a !i64-vec) (scan-bracket b (+ p 1) e lstart ml md 0 nil m (- e p))) (q (field a 0)))
+             (cond ((< q 0) a) ((> (- q lstart) ml) (store a 0 -6)) ((>= q e) (store a 0 -2))
+                   ((= (load b q) 32) (scan-text b (+ q 1) e lstart ml a (- e q)))
+                   (t (end-line b q e lstart ml a)))))
+          (t (scan-text b p e lstart ml m (- e p)))))
+  ;; Validate counted literal payload policy (forbids server {N+}), budgets and NUL rules; update slots 0,4,5,7.
+  (def- finish-literal ((b &u8-vec) (pay i64) (e i64) (n i64) (nonsync bool) (bin bool)
+                        (seg i64) (f i64) (mlit i64) (mlits i64) (m !i64-vec)) -> !i64-vec
+    (let ((lc (field m 4)) (lb (field m 5)) (ml0 (field m 7)))
+      (cond ((< n 0) (store m 0 -4))
+            ((and nonsync (or (enabled? f 1) (not (enabled? f 2)))) (store m 0 -10))
+            ((and nonsync (enabled? f 4) (> n 4096)) (store m 0 -10))
+            ((>= lc mlits) (store m 0 -8)) ((> n mlit) (store m 0 -8)) ((> n (- e pay)) (store m 0 -2))
+            ((and (not bin) (enabled? f 16) (has-nul? b pay n)) (store m 0 -10))
+            (t (let* ((after (+ pay n)) (d (post-delim b after e)))
+                 (if (< d 0) (store m 0 d)
+                   (store (store (store (store m 4 (+ lc 1)) 5 (+ lb n)) 7 (hi ml0 seg)) 0 after)))))))
+  ;; Parse {N}\r\n / {N+}\r\n / ~{N}\r\n / ~{N+}\r\n starting at '{', enforcing max-line before EOF on digit runs.
+  (def- scan-literal ((b &u8-vec) (brace i64) (e i64) (bin bool) (lstart i64)
+                      (f i64) (ml i64) (mlit i64) (mlits i64) (m !i64-vec)) -> !i64-vec
+    (cond ((and bin (not (enabled? f 8))) (store m 0 -10))
+          ((> (- (+ brace 1) lstart) ml) (store m 0 -6)) ((>= (+ brace 1) e) (store m 0 -2))
+          (t (let* ((d0 (+ brace 1)) (d1 (skip-run b d0 0 (- e d0))) (dlen (- d1 d0)))
+               (cond ((> (- d1 lstart) ml) (store m 0 -6)) ((>= d1 e) (store m 0 -2)) ((<= dlen 0) (store m 0 -4))
+                     ((and (enabled? f 16) (> dlen 1) (= (load b d0) 48)) (store m 0 -4))
+                     (t (let* ((n (parse-dec b d0 0 dlen)) (ns (= (load b d1) 43)) (rbr (if ns (+ d1 1) d1)))
+                          (cond ((< n 0) (store m 0 -4)) ((> (- rbr lstart) ml) (store m 0 -6))
+                                ((>= rbr e) (store m 0 -2)) ((not (= (load b rbr) 125)) (store m 0 -4))
+                                ((> (- (+ rbr 1) lstart) ml) (store m 0 -6))
+                                (t (let ((cr (+ rbr 1)) (t0 (check-crlf b (+ rbr 1) e)))
+                                     (if (< t0 0) (store m 0 t0)
+                                       (finish-literal b (+ cr 2) e n ns bin (- cr lstart) f mlit mlits m))))))))))))
+
+  ;; Handle quoted string, counted literal ({N} or ~{N}), or plain '~' in argument position ('}' is ATOM-CHAR).
+  (def- scan-special ((b &u8-vec) (p i64) (e i64) (c i64) (lstart i64) (tok bool) (f i64)
+                      (ml i64) (mlit i64) (mlits i64) (m !i64-vec)) -> !i64-vec
+    (cond ((= c 34)
+           (cond ((not tok) (store m 0 -5)) ((> (- (+ p 1) lstart) ml) (store m 0 -6))
+                 ((>= (+ p 1) e) (store m 0 -2))
+                 (t (let* ((q (scan-quoted b (+ p 1) e lstart ml (- e (+ p 1))))
+                           (d (if (< q 0) q (post-delim b q e))))
+                      (store m 0 (if (< d 0) d q))))))
+          ((= c 123) (if (not tok) (store m 0 -5) (scan-literal b p e nil lstart f ml mlit mlits m)))
+          ((and (= c 126) (= (peek b (+ p 1) e) 123))
+           (if (not tok) (store m 0 -5) (scan-literal b (+ p 1) e t lstart f ml mlit mlits m)))
+          (t (store m 0 (+ p 1)))))
+  ;; Tail-recursive argument scanner tracking balanced parens (bounded by max-depth), quotes and literals.
+  (def- scan-args ((b &u8-vec) (p i64) (e i64) (lstart i64) (depth i64) (tok bool) (one-list bool)
+                   (f i64) (ml i64) (mlit i64) (mlits i64) (md i64) (m !i64-vec) (left i64)) -> !i64-vec
+    (requires (>= left 0))
+    (decreases left)
+    (cond
+      ((> (- p lstart) ml) (store m 0 -6)) ((>= p e) (store m 0 -2)) ((<= left 0) (store m 0 -2))
+      (t (let ((c (load b p)))
+           (cond
+             ((= c 13) (if (not (= depth 0)) (store m 0 -5) (end-line b p e lstart ml m)))
+             ((not (imap-text-char? c)) (store m 0 -3))
+             ((= c 32) (scan-args b (+ p 1) e lstart depth t one-list f ml mlit mlits md m (- left 1)))
+             ((= c 40) (if (>= depth md) (store m 0 -9)
+                         (scan-args b (+ p 1) e lstart (+ depth 1) t one-list f ml mlit mlits md (bump m 6 (+ depth 1)) (- left 1))))
+             ((= c 41)
+              (cond ((<= depth 0) (store m 0 -5))
+                    ((and one-list (= depth 1)) (end-line b (+ p 1) e lstart ml m))
+                    (t (scan-args b (+ p 1) e lstart (- depth 1) nil one-list f ml mlit mlits md m (- left 1)))))
+             ((or (= c 34) (= c 123) (= c 126))
+              (let* (((a !i64-vec) (scan-special b p e c lstart tok f ml mlit mlits m)) (q (field a 0))
+                     (nl (if (or (= c 123) (and (= c 126) (> (- q p) 1))) q lstart)))
+                (if (< q 0) a (scan-args b q e nl depth nil one-list f ml mlit mlits md a (- left 1)))))
+             (t (scan-args b (+ p 1) e lstart depth nil one-list f ml mlit mlits md m (- left 1))))))))
+
+  ;; Require non-empty argument list starting at p (cannot be immediate CRLF).
+  (def- req-args ((b &u8-vec) (p i64) (e i64) (lstart i64) (f i64)
+                  (ml i64) (mlit i64) (mlits i64) (md i64) (m !i64-vec)) -> !i64-vec
+    (cond ((> (- p lstart) ml) (store m 0 -6)) ((>= p e) (store m 0 -2))
+          ((= (load b p) 13) (store m 0 -5)) ((not (imap-text-char? (load b p))) (store m 0 -3))
+          (t (scan-args b p e lstart 0 t nil f ml mlit mlits md m (- e p)))))
+  ;; Validate client FETCH items: non-empty; if starting with '(', reject empty "()" / "( )".
+  (def- parse-fetch-args ((b &u8-vec) (p i64) (e i64) (lstart i64) (f i64)
+                          (ml i64) (mlit i64) (mlits i64) (md i64) (m !i64-vec)) -> !i64-vec
+    (cond ((> (- p lstart) ml) (store m 0 -6)) ((>= p e) (store m 0 -2))
+          ((= (load b p) 40)
+           (let ((q (skip-sp b (+ p 1) e lstart ml (- e (+ p 1)))))
+             (cond ((< q 0) (store m 0 q)) ((= (load b q) 41) (store m 0 -5))
+                   (t (req-args b p e lstart f ml mlit mlits md m)))))
+          (t (req-args b p e lstart f ml mlit mlits md m))))
+  ;; Parse one IMAP astring (quoted string, counted literal, or 1*ASTRING-CHAR) at p.
+  (def- scan-astring ((b &u8-vec) (p i64) (e i64) (lstart i64) (f i64)
+                      (ml i64) (mlit i64) (mlits i64) (m !i64-vec)) -> !i64-vec
+    (cond ((> (- p lstart) ml) (store m 0 -6)) ((>= p e) (store m 0 -2))
+          (t (let ((c (load b p)))
+               (cond
+                 ((or (= c 34) (= c 123) (and (= c 126) (= (peek b (+ p 1) e) 123)))
+                  (scan-special b p e c lstart t f ml mlit mlits m))
+                 ((= c 13) (store m 0 -5)) ((not (imap-text-char? c)) (store m 0 -3))
+                 (t (let ((q (skip-run b p 4 (- e p))))
+                      (cond ((> (- q lstart) ml) (store m 0 -6)) ((<= q p) (store m 0 -5))
+                            ((>= q e) (store m 0 -2)) (t (store m 0 q))))))))))
+  ;; Parse LOGIN <userid> SP <password> CRLF (exact 2 astrings; rejects missing password or extra args).
+  (def- parse-login ((b &u8-vec) (p i64) (e i64) (lstart i64) (f i64)
+                     (ml i64) (mlit i64) (mlits i64) (m !i64-vec)) -> !i64-vec
+    (let* (((a !i64-vec) (scan-astring b p e lstart f ml mlit mlits m)) (q (field a 0)))
+      (if (< q 0) a
+        (let* ((nl1 (if (or (= (load b p) 123) (and (= (load b p) 126) (> (- q p) 1))) q lstart))
+               (sp (expect-sp b q e -5)))
+          (if (< sp 0) (store a 0 sp)
+            (let* ((p2 (+ q 1)) ((z !i64-vec) (scan-astring b p2 e nl1 f ml mlit mlits a)) (r (field z 0)))
+              (if (< r 0) z
+                (let ((nl2 (if (or (= (load b p2) 123) (and (= (load b p2) 126) (> (- r p2) 1))) r nl1)))
+                  (end-line b r e nl2 ml z)))))))))
+  ;; Require SP at q then non-empty args, or optional SP + args when opt=t.
+  (def- after-verb ((b &u8-vec) (q i64) (e i64) (lstart i64) (opt bool) (f i64)
+                    (ml i64) (mlit i64) (mlits i64) (md i64) (m !i64-vec)) -> !i64-vec
+    (cond
+      ((= (peek b q e) 32) (req-args b (+ q 1) e lstart f ml mlit mlits md m))
+      (opt (end-line b q e lstart ml m))
+      (t (store m 0 (expect-sp b q e -5)))))
+  ;; Parse sequence-set at p, then kind: 0=CRLF (UID EXPUNGE), 1=SP+args, 2=SP+fetch-items.
+  (def- seq-then ((b &u8-vec) (p i64) (e i64) (lstart i64) (kind i64) (f i64)
+                  (ml i64) (mlit i64) (mlits i64) (md i64) (m !i64-vec)) -> !i64-vec
+    (cond ((> (- p lstart) ml) (store m 0 -6)) ((>= p e) (store m 0 -2))
+          (t (let ((q (skip-run b p 3 (- e p))))
+               (cond ((> (- q lstart) ml) (store m 0 -6)) ((<= q p) (store m 0 (bad-char (load b p) -4)))
+                     ((>= q e) (store m 0 -2)) ((not (seq-valid? b p q)) (store m 0 -4))
+                     ((= kind 0) (end-line b q e lstart ml m))
+                     ((= kind 2)
+                      (let ((sp (expect-sp b q e -5)))
+                        (if (< sp 0) (store m 0 sp) (parse-fetch-args b (+ q 1) e lstart f ml mlit mlits md m))))
+                     (t (after-verb b q e lstart nil f ml mlit mlits md m)))))))
+  ;; Validate UID subcommand (COPY/MOVE/FETCH/STORE/SEARCH/EXPUNGE) at p after "UID ".
+  (def- parse-uid ((b &u8-vec) (p i64) (e i64) (lstart i64) (f i64)
+                   (ml i64) (mlit i64) (mlits i64) (md i64) (m !i64-vec)) -> !i64-vec
+    (cond ((> (- p lstart) ml) (store m 0 -6)) ((>= p e) (store m 0 -2))
+          (t (let ((q (skip-run b p 2 (- e p))))
+               (cond ((> (- q lstart) ml) (store m 0 -6)) ((= q p) (store m 0 (bad-char (load b p) -5)))
+                     ((>= q e) (store m 0 -2))
+                     (t (let ((sp (expect-sp b q e -5)) (sub (cmd-id (word-key b p q))))
+                          (cond ((< sp 0) (store m 0 sp))
+                                ((= sub 23) (seq-then b (+ q 1) e lstart 2 f ml mlit mlits md m))
+                                ((or (= sub 24) (= sub 25) (= sub 26)) (seq-then b (+ q 1) e lstart 1 f ml mlit mlits md m))
+                                ((= sub 7) (seq-then b (+ q 1) e lstart 0 f ml mlit mlits md m))
+                                ((= sub 20) (req-args b (+ q 1) e lstart f ml mlit mlits md m))
+                                (t (store m 0 -5))))))))))
+  ;; Dispatch a parsed client command verb id (0..31) after verb end q.
+  (def- dispatch-cmd ((b &u8-vec) (q i64) (e i64) (lstart i64) (cid i64) (f i64)
+                      (ml i64) (mlit i64) (mlits i64) (md i64) (m !i64-vec)) -> !i64-vec
+    (if (= cid 0)
+      (if (enabled? f 16) (store m 0 -10) (after-verb b q e lstart t f ml mlit mlits md (store m 3 99)))
+      (let* (((m1 !i64-vec) (store m 3 cid)) (sp (expect-sp b q e -5)))
+        (cond ((or (<= cid 9) (= cid 28)) (end-line b q e lstart ml m1)) ((< sp 0) (store m1 0 sp))
+              ((= cid 11) (parse-login b (+ q 1) e lstart f ml mlit mlits m1))
+              ((or (<= cid 22) (>= cid 29)) (req-args b (+ q 1) e lstart f ml mlit mlits md m1))
+              ((= cid 23) (seq-then b (+ q 1) e lstart 2 f ml mlit mlits md m1))
+              ((<= cid 26) (seq-then b (+ q 1) e lstart 1 f ml mlit mlits md m1))
+              (t (parse-uid b (+ q 1) e lstart f ml mlit mlits md m1))))))
+
+  ;; Parse one client command line: <tag> SP <cmd> [SP <args>] CRLF.
+  (def- parse-client ((b &u8-vec) (p i64) (e i64) (f i64)
+                      (ml i64) (mlit i64) (mlits i64) (md i64) (m !i64-vec)) -> !i64-vec
+    (if (>= p e) (store m 0 -2)
+      (let* ((t1 (skip-run b p 1 (- e p))) (sp (expect-sp b t1 e -4)))
+        (cond ((> (- t1 p) ml) (store m 0 -6)) ((<= t1 p) (store m 0 (bad-char (load b p) -4)))
+              ((< sp 0) (store m 0 sp))
+              (t (let ((c0 (+ t1 1)))
+                   (cond ((> (- c0 p) ml) (store m 0 -6)) ((>= c0 e) (store m 0 -2))
+                         (t (let ((c1 (skip-run b c0 2 (- e c0))))
+                              (cond ((> (- c1 p) ml) (store m 0 -6)) ((<= c1 c0) (store m 0 (bad-char (load b c0) -5)))
+                                    ((>= c1 e) (store m 0 -2))
+                                    (t (dispatch-cmd b c1 e p (cmd-id (word-key b c0 c1)) f ml mlit mlits md m))))))))))))
+
+  ;; Parse server "* <n> FETCH (...)" single non-empty msg-att list with no trailing garbage before CRLF.
+  (def- parse-numeric-fetch ((b &u8-vec) (p0 i64) (e i64) (lstart i64) (f i64)
+                             (ml i64) (mlit i64) (mlits i64) (md i64) (m !i64-vec)) -> !i64-vec
+    (cond ((> (- p0 lstart) ml) (store m 0 -6)) ((>= p0 e) (store m 0 -2))
+          ((not (= (load b p0) 40)) (store m 0 (bad-char (load b p0) -5))) ((>= 0 md) (store m 0 -9))
+          (t (let ((q (skip-sp b (+ p0 1) e lstart ml (- e (+ p0 1)))))
+               (cond ((< q 0) (store m 0 q)) ((= (load b q) 41) (store m 0 -5))
+                     (t (scan-args b (+ p0 1) e lstart 1 t t f ml mlit mlits md (bump m 6 1) (- e (+ p0 1)))))))))
+
+  ;; Parse numeric untagged server response: <n> SP (EXISTS|RECENT|EXPUNGE|FETCH ...).
+  (def- parse-numeric ((b &u8-vec) (p i64) (e i64) (lstart i64) (f i64)
+                       (ml i64) (mlit i64) (mlits i64) (md i64) (m !i64-vec)) -> !i64-vec
+    (cond ((> (- p lstart) ml) (store m 0 -6)) ((>= p e) (store m 0 -2))
+          (t (let* ((d1 (skip-run b p 0 (- e p))) (dlen (- d1 p)))
+               (cond ((> (- d1 lstart) ml) (store m 0 -6)) ((<= dlen 0) (store m 0 -4)) ((>= d1 e) (store m 0 -2))
+                     (t (let* ((n (parse-dec b p 0 dlen)) (sp (expect-sp b d1 e -4)))
+                          (cond ((or (< n 0) (> n 4294967295) (and (enabled? f 16) (> dlen 1) (= (load b p) 48))) (store m 0 -4))
+                                ((< sp 0) (store m 0 sp))
+                                (t (let ((v0 (+ d1 1)))
+                                     (cond ((> (- v0 lstart) ml) (store m 0 -6)) ((>= v0 e) (store m 0 -2))
+                                           (t (let ((v1 (skip-run b v0 2 (- e v0))))
+                                                (cond ((> (- v1 lstart) ml) (store m 0 -6))
+                                                      ((<= v1 v0) (store m 0 (bad-char (load b v0) -5)))
+                                                      ((>= v1 e) (store m 0 -2))
+                                                      (t (let ((nk (numeric-kind (word-key b v0 v1))) (sp2 (expect-sp b v1 e -5)))
+                                                           (cond ((= nk 1) (end-line b v1 e lstart ml m))
+                                                                 ((= nk 2) (if (= n 0) (store m 0 -4) (end-line b v1 e lstart ml m)))
+                                                                 ((= nk 3)
+                                                                  (cond ((= n 0) (store m 0 -4)) ((< sp2 0) (store m 0 sp2))
+                                                                        (t (parse-numeric-fetch b (+ v1 1) e lstart f ml mlit mlits md m))))
+                                                                 (t (store m 0 -5)))))))))))))))))))
+
+  ;; Parse untagged server response starting at p (where b[p] == '*').
+  (def- parse-untagged ((b &u8-vec) (p i64) (e i64) (f i64)
+                        (ml i64) (mlit i64) (mlits i64) (md i64) (m !i64-vec)) -> !i64-vec
+    (let* (((m1 !i64-vec) (store m 3 1)) (sp0 (expect-sp b (+ p 1) e -5)))
+      (cond ((> 1 ml) (store m1 0 -6)) ((< sp0 0) (store m1 0 sp0))
+            ((> 2 ml) (store m1 0 -6)) ((>= (+ p 2) e) (store m1 0 -2))
+            ((between (load b (+ p 2)) 48 57) (parse-numeric b (+ p 2) e p f ml mlit mlits md m1))
+            (t (let* ((v0 (+ p 2)) (v1 (skip-run b v0 2 (- e v0))))
+                 (cond ((> (- v1 p) ml) (store m1 0 -6)) ((= v1 v0) (store m1 0 (bad-char (load b v0) -5)))
+                       ((>= v1 e) (store m1 0 -2))
+                       (t (let* ((k (word-key b v0 v1)) (st (status-id k)) (dk (untagged-data-kind k))
+                                 (sp1 (expect-sp b v1 e -5)))
+                            (cond ((> st 0) (if (< sp1 0) (store m1 0 sp1) (scan-resp-text b (+ v1 1) e p ml md m1)))
+                                  ((= dk 1) (after-verb b v1 e p t f ml mlit mlits md m1))
+                                  ((= dk 2) (after-verb b v1 e p nil f ml mlit mlits md m1))
+                                  ((enabled? f 16) (store m1 0 -10))
+                                  (t (after-verb b v1 e p t f ml mlit mlits md m1)))))))))))
+
+  ;; Parse tagged server completion: <tag> SP (OK|NO|BAD) SP [resp-code] text CRLF.
+  (def- parse-tagged ((b &u8-vec) (p i64) (e i64) (ml i64) (md i64) (m !i64-vec)) -> !i64-vec
+    (if (>= p e) (store m 0 -2)
+      (let* ((t1 (skip-run b p 1 (- e p))) (sp0 (expect-sp b t1 e -4)))
+        (cond ((> (- t1 p) ml) (store m 0 -6)) ((<= t1 p) (store m 0 (bad-char (load b p) -4)))
+              ((< sp0 0) (store m 0 sp0))
+              (t (let ((s0 (+ t1 1)))
+                   (cond ((> (- s0 p) ml) (store m 0 -6)) ((>= s0 e) (store m 0 -2))
+                         (t (let ((s1 (skip-run b s0 2 (- e s0))))
+                              (cond ((> (- s1 p) ml) (store m 0 -6))
+                                    ((<= s1 s0) (store m 0 (bad-char (load b s0) -5)))
+                                    ((>= s1 e) (store m 0 -2))
+                                    (t (let ((st (status-id (word-key b s0 s1))) (sp1 (expect-sp b s1 e -5)))
+                                         (cond ((or (< st 1) (> st 3)) (store m 0 -5)) ((< sp1 0) (store m 0 sp1))
+                                               (t (scan-resp-text b (+ s1 1) e p ml md m)))))))))))))))
+
+  ;; Parse continuation (+ SP [text] CRLF), untagged (* ...) or tagged completion.
+  (def- parse-server ((b &u8-vec) (p i64) (e i64) (f i64)
+                      (ml i64) (mlit i64) (mlits i64) (md i64) (m !i64-vec)) -> !i64-vec
+    (if (>= p e) (store m 0 -2)
+      (let ((c (load b p)))
+        (cond ((= c 42) (parse-untagged b p e f ml mlit mlits md m))
+              ((= c 43)
+               (let* (((m1 !i64-vec) (store m 3 2)) (sp (expect-sp b (+ p 1) e -5)))
+                 (cond ((> 1 ml) (store m1 0 -6)) ((< sp 0) (store m1 0 sp))
+                       ((> 2 ml) (store m1 0 -6)) ((>= (+ p 2) e) (store m1 0 -2))
+                       (t (scan-text b (+ p 2) e p ml m1 (- e (+ p 2)))))))
+              (t (parse-tagged b p e ml md (store m 3 3)))))))
+
+  ;; Atomic commit or full prefix rollback after parsing one message.
+  (def- finish ((m !i64-vec) (rc i64) (off i64) (msgs i64) (used i64) (kind i64)
+                (lits i64) (lbytes i64) (peak i64) (mline i64)) -> !i64-vec
+    (if (< rc 0) (record m rc msgs used kind lits lbytes peak mline)
+      (let ((k1 (field m 3)) (l1 (field m 4)) (b1 (field m 5)) (p1 (field m 6)) (ml1 (field m 7)))
+        (record m 0 (+ msgs 1) (- rc off) k1 l1 b1 p1 ml1))))
+
+  ;; Validate a pipelined multi-message stream, snapshotting committed prefix counters before each message.
+  (def- pipeline ((b &u8-vec) (off i64) (p i64) (e i64) (f i64) (ml i64) (mlit i64) (mlits i64)
+                  (md i64) (mm i64) (m !i64-vec) (fuel i64)) -> !i64-vec
+    (requires (>= fuel 0))
+    (decreases fuel)
+    (cond ((>= p e) m) ((>= (field m 1) mm) (store m 0 -7)) ((<= fuel 0) (store m 0 -2))
+          (t (let* ((msgs (field m 1)) (used (field m 2)) (kind (field m 3)) (lits (field m 4))
+                    (lbytes (field m 5)) (peak (field m 6)) (mline (field m 7))
+                    ((a !i64-vec) (if (enabled? f 1) (parse-server b p e f ml mlit mlits md m)
+                                    (parse-client b p e f ml mlit mlits md m)))
+                    (q (field a 0))
+                    ((z !i64-vec) (finish a q off msgs used kind lits lbytes peak mline)))
+               (if (< q 0) z (pipeline b off q e f ml mlit mlits md mm z (- fuel 1)))))))
+
+  ;; Check all public validation arguments before buffer access.
+  (def- valid? ((n i64) (off i64) (end i64) (f i64) (ml i64) (mlit i64) (mlits i64) (md i64) (mm i64)) -> bool
+    (and (>= off 0) (>= end off) (<= end n) (>= f 0) (<= f 31)
+         (>= ml 0) (>= mlit 0) (>= mlits 0) (>= md 0) (>= mm 0)))
+
+  ;; Validate an IMAP4 client or server TCP stream into a reusable eight-slot record (0 B steady-state GC).
+  (def imap-validate-into ((b &u8-vec) (off i64) (end i64) (flags i64) (max-line i64)
+                           (max-literal i64) (max-literals i64) (max-depth i64) (max-msgs i64)
+                           (m !i64-vec)) -> !i64-vec
+    (cond ((< (i64-vec-len m) 8) (if (= (i64-vec-len m) 0) m (store m 0 -1)))
+          ((not (valid? (u8-vec-len b) off end flags max-line max-literal max-literals max-depth max-msgs))
+           (record m -1 0 0 0 0 0 0 0))
+          (t (pipeline b off off end flags max-line max-literal max-literals max-depth max-msgs
+                       (record m 0 0 0 0 0 0 0 0) (- end off)))))
+
+  ;; One-shot IMAP4 stream validator allocating a fresh eight-slot metadata vector.
+  (def imap-validate ((b &u8-vec) (off i64) (end i64) (flags i64) (max-line i64)
+                      (max-literal i64) (max-literals i64) (max-depth i64) (max-msgs i64)) -> !i64-vec
+    (imap-validate-into b off end flags max-line max-literal max-literals max-depth max-msgs (imap-meta-new)))
+
+  ;; Copy left bytes from b[i..] into out[p..].
+  (def- copy ((b &u8-vec) (out !u8-vec) (p i64) (i i64) (left i64)) -> !u8-vec
+    (requires (>= left 0))
+    (decreases left)
+    (if (<= left 0) out (copy b (write-byte out p (load b i)) (+ p 1) (+ i 1) (- left 1))))
+
+  ;; Join two non-empty wire fragments; return empty failure sentinel on empty input or overflow.
+  (def- join ((a &u8-vec) (b &u8-vec)) -> !u8-vec
+    (let* ((n (u8-vec-len a)) (k (u8-vec-len b)) (total (+ n k)))
+      (if (and (> n 0) (> k 0) (>= total 0) (<= total 268435456))
+        (copy b (copy a (u8-vec-make total 0) 0 0 n) n 0 k) (u8-vec-make 0 0))))
+
+  ;; Build a one-byte vector.
+  (def- octet ((c i64)) -> !u8-vec (if (and (>= c 0) (<= c 255)) (u8-vec-make 1 c) (u8-vec-make 0 0)))
+  ;; Build a two-byte vector.
+  (def- pair2 ((a i64) (b i64)) -> !u8-vec
+    (if (and (>= a 0) (<= a 255) (>= b 0) (<= b 255)) (write-byte (u8-vec-make 2 a) 1 b) (u8-vec-make 0 0)))
+  ;; Build a four-byte ASCII vector.
+  (def- w4 ((a i64) (b i64) (c i64) (d i64)) -> !u8-vec (join (pair2 a b) (pair2 c d)))
+
+  ;; Emit non-negative decimal integer (most significant digit first).
+  (def- decimal ((x i64) (fuel i64)) -> !u8-vec
+    (requires (>= fuel 0))
+    (decreases fuel)
+    (cond ((<= fuel 0) (octet (+ 48 (if (between x 0 9) x 0))))
+          ((< x 10) (octet (+ 48 (if (between x 0 9) x 0))))
+          (t (join (decimal (/ x 10) (- fuel 1)) (octet (+ 48 (mod x 10)))))))
+
+  ;; Check all bytes of b[i..n) satisfy predicate code: 0=tag, 2=text, 3=fetch-item.
+  (def- all-ok? ((b &u8-vec) (i i64) (kind i64) (depth i64) (left i64)) -> bool
+    (requires (>= left 0))
+    (decreases left)
+    (if (<= left 0) (= depth 0)
+      (let ((c (load b i)))
+        (cond ((= kind 0) (and (imap-tag-char? c) (all-ok? b (+ i 1) 0 0 (- left 1))))
+              ((= kind 2) (and (imap-text-char? c) (all-ok? b (+ i 1) 2 0 (- left 1))))
+              ((= c 40) (all-ok? b (+ i 1) 3 (+ depth 1) (- left 1)))
+              ((= c 41) (and (> depth 0) (all-ok? b (+ i 1) 3 (- depth 1) (- left 1))))
+              (t (and (imap-text-char? c) (not (= c 34)) (not (= c 123)) (not (= c 125))
+                      (all-ok? b (+ i 1) 3 depth (- left 1))))))))
+
+  ;; Check quoted-string payload: printable ASCII (no '"' or '\') plus valid RFC 9051 UTF-8 sequences.
+  (def- qstr-ok? ((b &u8-vec) (i i64) (n i64) (left i64)) -> bool
+    (requires (>= left 0))
+    (decreases left)
+    (cond ((>= i n) t) ((<= left 0) nil)
+          (t (let ((c (load b i)))
+               (cond ((>= c 128) (let ((q (utf8-step b i n 0 n))) (and (> q i) (qstr-ok? b q n (- left 1)))))
+                     ((and (imap-text-char? c) (not (= c 34)) (not (= c 92))) (qstr-ok? b (+ i 1) n (- left 1)))
+                     (t nil))))))
+
+  ;; Return true iff b[i..n) contains no empty parenthesized group "()" or "(  )".
+  (def- no-empty-parens? ((b &u8-vec) (i i64) (n i64) (after-lp bool) (left i64)) -> bool
+    (requires (>= left 0))
+    (decreases left)
+    (cond ((>= i n) t) ((<= left 0) nil)
+          (t (let ((c (load b i)))
+               (cond ((= c 40) (no-empty-parens? b (+ i 1) n t (- left 1)))
+                     ((= c 32) (no-empty-parens? b (+ i 1) n after-lp (- left 1)))
+                     ((= c 41) (and (not after-lp) (no-empty-parens? b (+ i 1) n nil (- left 1))))
+                     (t (no-empty-parens? b (+ i 1) n nil (- left 1))))))))
+
+  ;; True iff tag is a valid non-empty IMAP tag.
+  (def- tag-ok? ((t0 &u8-vec)) -> bool (let ((n (u8-vec-len t0))) (and (> n 0) (all-ok? t0 0 0 0 n))))
+  ;; True iff s is valid response text (printable ASCII, no leading '[' to avoid unvalidated brackets).
+  (def- resp-text-ok? ((s &u8-vec)) -> bool
+    (let ((n (u8-vec-len s))) (and (or (= n 0) (not (= (load s 0) 91))) (all-ok? s 0 2 0 n))))
+  ;; Wrap a validated quoted-string payload in double quotes.
+  (def- wrap-q ((s &u8-vec)) -> !u8-vec
+    (if (= (u8-vec-len s) 0) (pair2 34 34) (join (octet 34) (join s (octet 34)))))
+  ;; Return ASCII wire token for server status code 0=OK, 1=NO, 2=BAD, 3=PREAUTH, 4=BYE.
+  (def- status-word ((s i64)) -> !u8-vec
+    (cond ((= s 0) (pair2 79 75)) ((= s 1) (pair2 78 79)) ((= s 2) (join (pair2 66 65) (octet 68)))
+          ((= s 3) (join (w4 80 82 69 65) (join (pair2 85 84) (octet 72)))) (t (join (pair2 66 89) (octet 69)))))
+
+  ;; Encode non-binary counted literal {N}\r\n<data> or {N+}\r\n<data>; rejects embedded NUL (use ~{N}).
+  (def imap-encode-literal ((data &u8-vec) (nonsync bool)) -> !u8-vec
+    (let ((n (u8-vec-len data)))
+      (if (or (< n 0) (> n 268435456) (has-nul? data 0 n)) (u8-vec-make 0 0)
+        (let* ((tail (if nonsync (join (pair2 43 125) (pair2 13 10)) (join (octet 125) (pair2 13 10))))
+               ((hdr !u8-vec) (join (octet 123) (join (decimal n 18) tail))))
+          (if (= n 0) hdr (join hdr data))))))
+  ;; Encode <tag> NOOP\r\n; returns empty vector if tag is invalid.
+  (def imap-encode-noop ((tag &u8-vec)) -> !u8-vec
+    (if (not (tag-ok? tag)) (u8-vec-make 0 0) (join tag (join (octet 32) (join (w4 78 79 79 80) (pair2 13 10))))))
+  ;; Encode <tag> LOGOUT\r\n; returns empty vector if tag is invalid.
+  (def imap-encode-logout ((tag &u8-vec)) -> !u8-vec
+    (if (not (tag-ok? tag)) (u8-vec-make 0 0)
+      (join tag (join (octet 32) (join (join (w4 76 79 71 79) (pair2 85 84)) (pair2 13 10))))))
+  ;; Encode <tag> LOGIN "<user>" "<pass>"\r\n; rejects invalid tag or unsafe quote/CTL/UTF-8 bytes.
+  (def imap-encode-login ((tag &u8-vec) (user &u8-vec) (pass &u8-vec)) -> !u8-vec
+    (let ((un (u8-vec-len user)) (pn (u8-vec-len pass)))
+      (if (not (and (tag-ok? tag) (qstr-ok? user 0 un un) (qstr-ok? pass 0 pn pn)))
+        (u8-vec-make 0 0)
+        (join tag (join (join (octet 32) (join (w4 76 79 71 73) (pair2 78 32)))
+                        (join (wrap-q user) (join (octet 32) (join (wrap-q pass) (pair2 13 10)))))))))
+  ;; Encode <tag> SELECT "<mailbox>"\r\n; accepts RFC 9051 UTF-8 mailbox names, rejects empty/unsafe bytes.
+  (def imap-encode-select ((tag &u8-vec) (mailbox &u8-vec)) -> !u8-vec
+    (let ((mn (u8-vec-len mailbox)))
+      (if (not (and (tag-ok? tag) (> mn 0) (qstr-ok? mailbox 0 mn mn)))
+        (u8-vec-make 0 0)
+        (join tag (join (join (octet 32) (join (w4 83 69 76 69) (join (pair2 67 84) (octet 32))))
+                        (join (wrap-q mailbox) (pair2 13 10)))))))
+  ;; Encode <tag> [UID ]FETCH <seq> <items>\r\n; rejects invalid tag, seq-set, empty "()" or unsafe items.
+  (def imap-encode-fetch ((tag &u8-vec) (seq &u8-vec) (items &u8-vec) (uid bool)) -> !u8-vec
+    (let ((in (u8-vec-len items)))
+      (if (not (and (tag-ok? tag) (imap-seq-set? seq 0 (u8-vec-len seq)) (> in 0)
+                    (not (= (load items 0) 32)) (not (= (load items (- in 1)) 32))
+                    (all-ok? items 0 3 0 in) (no-empty-parens? items 0 in nil in)))
+        (u8-vec-make 0 0)
+        (let* ((f0 (join (w4 70 69 84 67) (pair2 72 32)))
+               (verb (if uid (join (octet 32) (join (w4 85 73 68 32) f0)) (join (octet 32) f0))))
+          (join tag (join verb (join seq (join (octet 32) (join items (pair2 13 10))))))))))
+  ;; Encode server tagged completion: <tag> (OK|NO|BAD) <text>\r\n (status: 0=OK, 1=NO, 2=BAD).
+  (def imap-encode-tagged-resp ((tag &u8-vec) (status i64) (text &u8-vec)) -> !u8-vec
+    (if (not (and (tag-ok? tag) (between status 0 2) (resp-text-ok? text))) (u8-vec-make 0 0)
+      (let ((body (if (= (u8-vec-len text) 0) (pair2 13 10) (join text (pair2 13 10)))))
+        (join tag (join (octet 32) (join (status-word status) (join (octet 32) body)))))))
+  ;; Encode server untagged status: * (OK|NO|BAD|PREAUTH|BYE) <text>\r\n (status: 0..4).
+  (def imap-encode-untagged-status ((status i64) (text &u8-vec)) -> !u8-vec
+    (if (not (and (between status 0 4) (resp-text-ok? text))) (u8-vec-make 0 0)
+      (let ((body (if (= (u8-vec-len text) 0) (pair2 13 10) (join text (pair2 13 10)))))
+        (join (pair2 42 32) (join (status-word status) (join (octet 32) body))))))
+  ;; Encode server continuation: + <text>\r\n; rejects empty text (no bare +\r\n) and CR/LF/NUL/CTL.
+  (def imap-encode-continuation ((text &u8-vec)) -> !u8-vec
+    (let ((n (u8-vec-len text)))
+      (if (or (= n 0) (not (all-ok? text 0 2 0 n))) (u8-vec-make 0 0)
+        (join (pair2 43 32) (join text (pair2 13 10)))))))
