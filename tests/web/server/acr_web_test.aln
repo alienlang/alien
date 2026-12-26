@@ -995,7 +995,474 @@
                    (chk "w18-r4 repeated stop after normal stop fails closed (nil) promptly with port closed"
                      (and (not stop2) (fx< rep-ms 500) closed2)))))))))
 
-(def main () -> i64 (!io !fs-ro !actors !try)
+;; ---------------------------------------------------------------------------
+;; Ends of TLS connections and stops: no socket of the server stays open
+;; ---------------------------------------------------------------------------
+
+;; The descriptors ns of this process that are sockets, as "number=socket:[inode]".
+(def- sock-names ((ns (list str)) (acc (list str))) -> (list str) (!fs-ro !try)
+  (if (null ns) acc
+    (let ((r (xa-try (lambda () -> str (sys-readlink (cat "/proc/self/fd/" (car ns)))))))
+      (sock-names (cdr ns)
+        (if (and (vecp r) (eq (at r 0) 'ok) (stringp (at r 1)) (string-eq-at (at r 1) 0 "socket:"))
+          (cons (cat (car ns) "=" (at r 1)) acc)
+          acc)))))
+
+;; Every socket that this process has open.
+(def- socks () -> (list str) (!fs-ro !try) (sock-names (sys-readdir "/proc/self/fd") nil))
+
+;; True when s is one of xs.
+(def- one-of ((s str) (xs (list str))) -> bool (and (not (null xs)) (or (equal s (car xs)) (one-of s (cdr xs)))))
+
+;; Those of xs that are not in ys.
+(def- without ((xs (list str)) (ys (list str))) -> (list str)
+  (cond ((null xs) nil) ((one-of (car xs) ys) (without (cdr xs) ys)) (t (cons (car xs) (without (cdr xs) ys)))))
+
+;; Wait up to ms until at most n sockets are open that are not in base.
+(def- left-p ((base (list str)) (n i64) (ms i64)) -> bool (!fs-ro !actors !try)
+  (cond ((fx<= (len (without (socks) base)) n) t)
+        ((fx<= ms 0) nil)
+        (t (progn (recv-match ((:after 20) t)) (left-p base n (fx- ms 20))))))
+
+;; s, 2^k times.
+(def- end-double ((s str) (k i64)) -> str (if (fx<= k 0) s (end-double (cat s s) (fx- k 1))))
+
+;; What the other processes of these tests tell: the process of a handler, and whether a stop was clean. They have types
+;; of their own, since late answers of killed connections may come in between.
+(data EndMsg (EndHandler (p (pid sym))) (EndStopped (clean bool)))
+
+;; A server with one acceptor. Its handler tells me its process. Then /hold waits, /big has a long answer, and any other
+;; path a short one.
+(def- end-serve ((ck (pair str str)) (me (pid EndMsg))) -> tsplit/TlsWebServer (!io !fs-ro !actors !try)
+  (match (tsplit/tls-web-server-start 0 1 (car ck) (cdr ck)
+           (lambda ((req wt/WebReq) (_env wt/ReqEnv)) -> wt/WebResp
+             (progn
+               (send me (EndHandler (self)))
+               (cond ((equal (wt/webreq-path req) "/hold")
+                      (progn (recv-match ('never t) ((:after 30000) nil)) (wt/resp-text 200 "late")))
+                     ((equal (wt/webreq-path req) "/big") (wt/resp-text 200 (end-double "0123456789abcdef" 22)))
+                     (t (wt/resp-text 200 "ok"))))))
+    ((res/Ok s) s)
+    ((res/Err e) (error e))))
+
+;; Send GET path as the first request of a new HTTP/2 connection and return it with the process of the handler. The
+;; windows are as large as they can be, so that only the socket holds an answer back.
+(def- end-request ((port i64) (pub str) (path str)) -> (pair tls/TLSConnection (pid sym)) (!io !fs-ro !actors)
+  (let* ((c (tls/acr-tls-connect-opts "127.0.0.1" port "localhost" (map 'pin pub 'alpn "h2")))
+         (hs (list (cons ":method" "GET") (cons ":scheme" "https") (cons ":authority" "localhost") (cons ":path" path)))
+         (c1 (if (null c) nil
+               (tls/acr-tls-write c
+                 (cat (h2/acr-h2-preface) (h2/acr-h2-frame-settings (list (cons 4 2147483647)))
+                      (h2/acr-h2-frame-window-update 0 2147418112)
+                      (h2/acr-h2-encode-frame 1 5 1 (car (h2/acr-h2-hpack-encode (h2/acr-h2-hpack-new 4096) hs nil))))))))
+    (if (null c1) (error "FAIL: end-request: no connection")
+      (cons c1 (recv-match ((EndHandler p) p) ((:after 40000) (error "FAIL: end-request: no handler")))))))
+
+;; Read c until n bytes have come.
+(def- end-read ((c tls/TLSConnection) (n i64)) -> tls/TLSConnection !io
+  (if (fx<= n 0) c
+    (let ((r (tls/acr-tls-read c 10000)))
+      (if (or (null r) (not (stringp (cdr r)))) (error "FAIL: end-read") (end-read (car r) (fx- n (len (cdr r))))))))
+
+;; True when the server ends c before 30 seconds of silence. This closes c.
+(def- end-seen ((c tls/TLSConnection)) -> bool !io
+  (let* ((t0 (net/acr-monotonic-ns)) (r (tls/acr-tls-read c 30000)))
+    (cond ((null r) (fx< (fx- (net/acr-monotonic-ns) t0) 29000000000))
+          ((stringp (cdr r)) (end-seen (car r)))
+          (t (progn (tls/acr-tls-close (car r)) t)))))
+
+;; Number of a new process. Numbers rise by one with each process.
+(def- end-mark () -> i64 !actors
+  (let (((p (pid sym)) (spawn (lambda () -> sym 'mark) nil))) (sup/pid-local-id p)))
+
+;; Stop s within ms.
+(def- end-stop ((s tsplit/TlsWebServer) (ms i64)) -> bool (!io !actors)
+  (tsplit/tls-web-server-stop-deadline s (fx+ (net/acr-monotonic-ns) (fx* ms 1000000))))
+
+;; End the process p with a kill. True when it was alive.
+(def- end-kill ((p (pid sym))) -> bool !actors
+  (monitor p)
+  (sup/exit-actor p 'kill)
+  (recv-match ((list 'down q why) :when (equal q p) (and (not (eq why 'normal)) (not (eq why 'noproc))))
+              ((:after 20000) nil)))
+
+;; The coordinator of the connection that came right after the process numbered mark: the acceptor starts it first.
+(def- end-coord ((mark i64)) -> (pid sym) !net (make-pid 0 (fx+ mark 1)))
+
+;; Tell each process numbered from n to below hi to write nothing to its TLS connection, and to answer me.
+(def- end-ask ((n i64) (hi i64) (me (pid h2/H2TransportReply))) -> bool (!actors !net)
+  (or (fx>= n hi)
+      (let (((p (pid h2/H2TransportCmd)) (make-pid 0 n)))
+        (send p (h2/H2TrWrite me "" 1000))
+        (end-ask (fx+ n 1) hi me))))
+
+;; Number of the process from n to below hi that writes to a TLS connection. It is the one that says that it has
+;; written. The others leave such a message alone or refuse.
+(def- end-writer ((n i64) (hi i64)) -> i64 (!actors !net)
+  (let (((me (pid h2/H2TransportReply)) (self)))
+    (end-ask n hi me)
+    (recv-match ((h2/H2TrWriteRes q w) :when (not (null w)) (sup/pid-local-id q))
+                ((:after 40000) (error "FAIL: end-writer")))))
+
+;; Wait until no process numbered from n to below hi is alive, up to 40 seconds for each.
+(def- end-gone ((n i64) (hi i64)) -> bool (!actors !net)
+  (or (fx>= n hi)
+      (let (((p (pid sym)) (make-pid 0 n)))
+        (monitor p)
+        (and (recv-match ((list 'down q _) :when (equal q p) t) ((:after 40000) nil)) (end-gone (fx+ n 1) hi)))))
+
+;; Wait until each acceptor of ps has ended by itself.
+(def- end-acceptors ((ps (list (pid tsplit/TlsAccMsg)))) -> bool !actors
+  (or (null ps) (and (wait-acc-down (car ps) 40000) (end-acceptors (cdr ps)))))
+
+;; Open listeners until one has a number of ns, which is that of a socket closed meanwhile. Gives that one and those
+;; opened before it with a lower number, which have to stay so that the system gives the number out. Listeners with a
+;; higher number are closed again. Nil when none gets it before dl.
+(def- end-take ((ns (list i64)) (low (list i64)) (dl i64)) -> (list i64) (!io !actors)
+  (let* ((l (net/acr-tcp-listen-opt 0)) (h (if (null l) -1 (car l))) (n (fxand h 1048575)))
+    (cond ((and (fx>= h 0) (any-is n ns)) (cons h low))
+          ((and (fx>= h 0) (fx< n (least ns))) (end-take ns (cons h low) dl))
+          ((fx> (net/acr-monotonic-ns) dl) (progn (end-shut (cons h low)) nil))
+          (t (progn (net/acr-tcp-close h) (recv-match ((:after 1) t)) (end-take ns low dl))))))
+
+;; True when n is one of xs, and the least of xs.
+(def- any-is ((n i64) (xs (list i64))) -> bool (and (not (null xs)) (or (fx= n (car xs)) (any-is n (cdr xs)))))
+(def- least ((xs (list i64))) -> i64
+  (if (null xs) 1048576 (let ((r (least (cdr xs)))) (if (fx< (car xs) r) (car xs) r))))
+
+;; Close every handle of hs. True when each was open.
+(def- end-shut ((hs (list i64))) -> bool !io
+  (or (null hs) (let ((ok (net/acr-tcp-close (car hs)))) (and (end-shut (cdr hs)) ok))))
+
+;; The number that s begins with, from index i on with acc before it.
+(def- digits ((s str) (i i64) (acc i64)) -> i64
+  (let ((d (if (fx< i (len s)) (fx- (byte s i) 48) -1)))
+    (if (or (fx< d 0) (fx> d 9)) acc (digits s (fx+ i 1) (fx+ (fx* acc 10) d)))))
+
+;; The numbers of socket names.
+(def- sock-numbers ((xs (list str))) -> (list i64)
+  (if (null xs) nil (cons (digits (car xs) 0 0) (sock-numbers (cdr xs)))))
+
+;; A coordinator is killed while its request for path goes on or is answered. The server closes the connection, once: a
+;; listener takes the number as soon as it is free, and stays open until the processes of the connection have ended. The
+;; client sees the end, and a stop afterwards is clean. With 'legacy the acceptor has ended before that, with 'killed it
+;; was killed.
+(def- test-end-killed ((ck (pair str str)) (pub str) (path str) (how sym)) -> bool (!io !fs-ro !actors !try !net)
+  (let* ((l (cat "end: killed at " path " " (str how) ": ")) (base (socks))
+         ((me (pid EndMsg)) (self)) (s (end-serve ck me)) (sv (socks)) (mark (end-mark))
+         (cw (end-request (tsplit/tls-web-server-port s) pub path)) (hi (sup/pid-local-id (cdr cw)))
+         (opened (without (socks) sv)) (ps (tsplit/tlswebserver-stop-pids s))
+         (ready (cond ((eq how 'legacy) (progn (mon-acc-pids ps) (tsplit/tls-web-server-stop s) (end-acceptors ps)))
+                      ((eq how 'killed) (kill-and-wait-pids ps))
+                      (t t)))
+         (killed (end-kill (end-coord mark)))
+         (mine (end-take (sock-numbers opened) nil (fx+ (net/acr-monotonic-ns) 40000000000))))
+    (chk (cat l "two sockets for one connection") (fx= (len opened) 2))
+    (chk (cat l "the acceptor is as it should be") ready)
+    (chk (cat l "a living coordinator is killed") killed)
+    (chk (cat l "its socket is closed and the number is free") (not (null mine)))
+    (chk (cat l "every process of the connection ends, up to its handler") (end-gone (fx+ mark 1) hi))
+    (chk (cat l "the client sees the end") (end-seen (car cw)))
+    (chk (cat l "a stop afterwards is clean when the acceptor lives") (or (end-stop s 20000) (not (eq how 'served))))
+    (chk (cat l "the listeners of someone else are still open") (end-shut mine))
+    (chk (cat l "no socket is left") (left-p base 0 20000))))
+
+;; The guard of the connection that came right after the process numbered mark: the coordinator starts it first.
+(def- end-guard ((mark i64)) -> (pid sym) !net (make-pid 0 (fx+ mark 2)))
+
+;; Close every client of cs.
+(def- end-close ((cs (list tls/TLSConnection))) -> bool !io
+  (or (null cs) (progn (tls/acr-tls-close (car cs)) (end-close (cdr cs)))))
+
+;; An idle connection whose writer, or with guard whose guard is killed, ends by itself, and the client sees it. A stop
+;; afterwards is clean.
+(def- test-end-idle ((ck (pair str str)) (pub str) (guard bool)) -> bool (!io !fs-ro !actors !try !net)
+  (let* ((l (cat "end: idle without its " (if guard "guard: " "writer: "))) (base (socks))
+         ((me (pid EndMsg)) (self)) (s (end-serve ck me)) (mark (end-mark))
+         (cw (end-request (tsplit/tls-web-server-port s) pub "/")) (hi (sup/pid-local-id (cdr cw)))
+         ((w (pid sym)) (make-pid 0 (end-writer (fx+ mark 1) hi))))
+    (chk (cat l "a living process is killed") (end-kill (if guard (end-guard mark) w)))
+    (chk (cat l "every other one ends") (end-gone (fx+ mark 1) hi))
+    (chk (cat l "the client sees the end") (end-seen (car cw)))
+    (chk (cat l "a stop afterwards is clean") (end-stop s 20000))
+    (chk (cat l "no socket is left") (left-p base 0 20000))))
+
+;; Make n connections and kill the guard and the writer of each at once. Gives the clients.
+(def- end-orphans ((port i64) (pub str) (n i64) (acc (list tls/TLSConnection))) -> (list tls/TLSConnection)
+  (!io !fs-ro !actors !net)
+  (if (fx= n 0) acc
+    (let* ((mark (end-mark)) (cw (end-request port pub "/")) (w (end-writer (fx+ mark 1) (sup/pid-local-id (cdr cw))))
+           ((p (pid sym)) (make-pid 0 w)))
+      (sup/exit-actor (end-guard mark) 'kill)
+      (sup/exit-actor p 'kill)
+      (end-orphans port pub (fx- n 1) (cons (car cw) acc)))))
+
+;; A stop within ms closes connections that have lost their writers and guards, which nobody else may do.
+(def- test-end-orphans ((ck (pair str str)) (pub str) (ms i64)) -> bool (!io !fs-ro !actors !try !net)
+  (let* ((base (socks)) ((me (pid EndMsg)) (self)) (s (end-serve ck me))
+         (cs (end-orphans (tsplit/tls-web-server-port s) pub 3 nil)))
+    (end-stop s ms)
+    (chk (cat "end: a stop within " (str ms) " closes connections without writer and guard") (left-p base 3 20000))
+    (end-close cs)
+    (chk "end: no socket is left without writer and guard" (left-p base 0 20000))))
+
+;; Kill every process numbered from n to below hi, but not the one numbered w.
+(def- end-kill-range ((n i64) (hi i64) (w i64)) -> bool (!actors !net)
+  (or (fx>= n hi)
+      (let (((p (pid sym)) (make-pid 0 n)))
+        (if (fx= n w) nil (sup/exit-actor p 'kill))
+        (end-kill-range (fx+ n 1) hi w))))
+
+;; All processes of a connection but its writer are killed, also those that should clean up. The acceptor closes the
+;; socket and ends the writer.
+(def- test-end-only-writer ((ck (pair str str)) (pub str)) -> bool (!io !fs-ro !actors !try !net)
+  (let* ((base (socks)) ((me (pid EndMsg)) (self)) (s (end-serve ck me)) (mark (end-mark))
+         (cw (end-request (tsplit/tls-web-server-port s) pub "/")) (hi (sup/pid-local-id (cdr cw)))
+         (w (end-writer (fx+ mark 1) hi)))
+    (end-kill-range (fx+ mark 1) (fx+ hi 1) w)
+    (chk "end: a writer that is left alone ends" (end-gone (fx+ mark 1) hi))
+    (chk "end: its socket is closed" (left-p base 2 20000))
+    (tls/acr-tls-close (car cw))
+    (chk "end: a stop after that is clean" (end-stop s 20000))
+    (chk "end: no socket is left of a writer alone" (left-p base 0 20000))))
+
+;; Number of key slots that are free: take all of them and give them back.
+(def- end-free ((hs (list i64)) (n i64)) -> i64 !try
+  (let ((r (xa-try (lambda () -> i64 (secret-slot-from-bytes "0123456789abcdef0123456789abcdef")))))
+    (if (and (vecp r) (eq (at r 0) 'ok)) (end-free (cons (at r 1) hs) (fx+ n 1)) (progn (end-wipe hs) n))))
+(def- end-wipe ((hs (list i64))) -> bool (or (null hs) (progn (secret-slot-wipe! (car hs)) (end-wipe (cdr hs)))))
+
+;; Wait up to ms until at least n key slots are free.
+(def- free-p ((n i64) (ms i64)) -> bool (!actors !try)
+  (cond ((fx>= (end-free nil 0) n) t)
+        ((fx<= ms 0) nil)
+        (t (progn (recv-match ((:after 50) t)) (free-p n (fx- ms 50))))))
+
+;; Wait until process number n has been started, or until dl.
+(def- end-started ((n i64) (dl i64)) -> bool (!io !actors !net)
+  (let (((p (pid sym)) (make-pid 0 n)))
+    (monitor p)
+    (cond ((not (recv-match ((list 'down q _) :when (equal q p) t) ((:after 1) nil))) t)
+          ((fx> (net/acr-monotonic-ns) dl) nil)
+          (t (end-started n dl)))))
+
+;; n connections whose coordinator, guard or both are killed while the connection is handed over: as soon as the writer
+;; is there, or for every other one the guard. Whatever has been started by then ends, and the socket is closed. Each
+;; kill has to hit a short time, so a run that passes does not show that every moment is covered.
+(def- test-end-handover ((s tsplit/TlsWebServer) (pub str) (n i64)) -> bool (!io !fs-ro !actors !try !net)
+  (or (fx= n 0)
+      (let* ((base (socks)) (port (tsplit/tls-web-server-port s)) ((out (pid sym)) (self))
+             ((cl (pid sym))
+              (spawn (lambda () -> bool
+                       (progn
+                         (recv-match ('go t))
+                         (let ((c (tls/acr-tls-connect-opts "127.0.0.1" port "localhost" (map 'pin pub 'alpn "h2"))))
+                           (send out 'connected)
+                           (recv-match ('close t))
+                           (if (null c) nil (tls/acr-tls-close c))
+                           t)))
+                     nil))
+             (mark (end-mark)))
+        (send cl 'go)
+        (end-started (fx+ mark (if (fx= (fxand n 1) 0) 2 3)) (fx+ (net/acr-monotonic-ns) 20000000000))
+        (if (fx= (fxmod n 3) 0) nil (sup/exit-actor (end-coord mark) 'kill))
+        (if (fx= (fxmod n 3) 1) nil (sup/exit-actor (end-guard mark) 'kill))
+        (recv-match ('connected t) ((:after 40000) (error "FAIL: end: no client")))
+        (send cl 'close)
+        (chk "end: nothing of a connection is left when it dies in the handover" (end-gone (fx+ mark 1) (end-mark)))
+        (chk "end: nor its socket" (left-p base 0 20000))
+        (test-end-handover s pub (fx- n 1)))))
+
+;; The handover test on a server of its own.
+(def- test-end-handovers ((ck (pair str str)) (pub str) (n i64)) -> bool (!io !fs-ro !actors !try !net)
+  (let* (((me (pid EndMsg)) (self)) (s (end-serve ck me)))
+    (test-end-handover s pub n)
+    (chk "end: a stop after the handovers is clean" (end-stop s 20000))))
+
+;; A client whose handshake is done when the acceptor is killed, so that nobody admits it. Its coordinator is killed too,
+;; as soon as it has a guard, which closes the socket. It gives up by itself after a second, so on a slow machine it may
+;; be gone before that is seen. Then this is tried again, up to n times.
+(def- test-end-early ((ck (pair str str)) (pub str) (n i64)) -> bool (!io !fs-ro !actors !try !net)
+  (let* ((base (socks)) ((me (pid EndMsg)) (self)) (s (end-serve ck me)) (mark (end-mark))
+         (c (tls/acr-tls-connect-opts "127.0.0.1" (tsplit/tls-web-server-port s) "localhost" (map 'pin pub 'alpn "h2")))
+         (_k (kill-and-wait-pids (tsplit/tlswebserver-stop-pids s)))
+         (guarded (end-started (fx+ mark 2) (fx+ (net/acr-monotonic-ns) 1500000000))))
+    (sup/exit-actor (end-coord mark) 'kill)
+    (end-stop s 1000)
+    (chk "end: a connection that nobody admitted is closed" (left-p base 1 20000))
+    (if (null c) nil (tls/acr-tls-close c))
+    (chk "end: no socket is left that nobody admitted" (left-p base 0 20000))
+    (or guarded (and (chk "end: a connection has a guard before it is admitted" (fx> n 1)) (test-end-early ck pub (fx- n 1))))))
+
+;; The guard, or with coord the coordinator, is killed before the connection is handed over, while it waits to be
+;; admitted. The connection is closed and none of its key slots stays in use.
+(def- test-end-slots ((ck (pair str str)) (pub str) (coord bool)) -> bool (!io !fs-ro !actors !try !net)
+  (let* ((l (if coord "end: no coordinator before the handover: " "end: no guard before the handover: ")) (base (socks))
+         ((me (pid EndMsg)) (self)) (s (end-serve ck me)) (free (end-free nil 0)) (mark (end-mark))
+         (c (tls/acr-tls-connect-opts "127.0.0.1" (tsplit/tls-web-server-port s) "localhost" (map 'pin pub 'alpn "h2"))))
+    (end-started (fx+ mark 2) (fx+ (net/acr-monotonic-ns) 2000000000))
+    (sup/exit-actor (if coord (end-coord mark) (end-guard mark)) 'kill)
+    (chk (cat l "its processes end") (end-gone (fx+ mark 1) (end-mark)))
+    (chk (cat l "its socket is closed") (left-p base 2 20000))
+    (if (null c) nil (tls/acr-tls-close c))
+    (chk (cat l "every key slot is free again") (free-p free 20000))
+    (end-stop s 20000)
+    (chk (cat l "no socket is left") (left-p base 0 20000))))
+
+;; The coordinator, the guard and the writer are killed at once, so that the reader still waits for the client. The
+;; acceptor closes the socket.
+(def- test-end-triple ((ck (pair str str)) (pub str)) -> bool (!io !fs-ro !actors !try !net)
+  (let* ((base (socks)) ((me (pid EndMsg)) (self)) (s (end-serve ck me)) (mark (end-mark))
+         (cw (end-request (tsplit/tls-web-server-port s) pub "/")) (hi (sup/pid-local-id (cdr cw)))
+         ((w (pid sym)) (make-pid 0 (end-writer (fx+ mark 1) hi))))
+    (sup/exit-actor (end-guard mark) 'kill)
+    (sup/exit-actor w 'kill)
+    (sup/exit-actor (end-coord mark) 'kill)
+    (chk "end: only the reader is left, and ends" (end-gone (fx+ mark 1) hi))
+    (chk "end: its socket is closed too" (left-p base 2 20000))
+    (tls/acr-tls-close (car cw))
+    (chk "end: a stop after a triple kill is clean" (end-stop s 20000))
+    (chk "end: no socket is left of a triple kill" (left-p base 0 20000))))
+
+;; Close the socket of c without a word of TLS, and wipe its keys.
+(def- end-drop ((c tls/TLSConnection)) -> bool !io
+  (match c ((tls/TLSConnection fd _ _ _ _ _ _ _ _ _ _) (progn (net/acr-tcp-close fd) (tls/acr-tls-scrub c) t))))
+
+;; n stops during which a client drops its connection without a goodbye. That is no fault of the server, so the stop is
+;; clean. This counts when the connection has ended before the acceptor looks at the order to stop, which has been sent
+;; before: the listener is open until then. Else this is tried again, up to m times.
+(def- test-end-dropped ((ck (pair str str)) (pub str) (n i64) (m i64)) -> bool (!io !fs-ro !actors !try !net)
+  (or (fx= n 0)
+      (let* ((base (socks)) ((me (pid EndMsg)) (self)) (s (end-serve ck me)) (listener (car (without (socks) base)))
+             (mark (end-mark)) (cw (end-request (tsplit/tls-web-server-port s) pub "/"))
+             (acc (car (tsplit/tlswebserver-stop-pids s))) ((rep (pid tsplit/TlsStopReply)) (self))
+             (_s (send acc (tsplit/TlsAccStopDeadline (fx+ (net/acr-monotonic-ns) 20000000000) rep mark)))
+             (_d (end-drop (car cw)))
+             (ended (end-gone (fx+ mark 1) (fx+ mark 2))) (counts (one-of listener (socks)))
+             (clean (recv-match ((tsplit/TlsStopAck tag _ ok) :when (fx= tag mark) ok)
+                                ((:after 60000) (error "FAIL: end: no answer to a stop")))))
+        (chk "end: a dropped connection ends" ended)
+        (chk "end: clean when a client drops its connection during the stop" (or clean (not counts)))
+        (chk "end: no socket is left of a dropped connection" (left-p base 0 20000))
+        (chk "end: a connection is dropped before the acceptor looks" (or counts (fx> m 1)))
+        (test-end-dropped ck pub (if counts (fx- n 1) n) (fx- m 1)))))
+
+;; n stops during which a connection ends uncleanly, because its coordinator or with writer its writer is killed. The
+;; order to stop is in the mailbox of the acceptor before that, so the stop must not be clean, whether the acceptor finds
+;; both in one look at its messages, which is likely since it looks every 250 milliseconds, or not. A process that has
+;; ended before the kill does not count, and this is tried again, up to m times.
+(def- test-end-unclean ((ck (pair str str)) (pub str) (writer bool) (n i64) (m i64)) -> bool
+  (!io !fs-ro !actors !try !net)
+  (or (fx= n 0)
+      (let* ((base (socks)) ((me (pid EndMsg)) (self)) (s (end-serve ck me)) (mark (end-mark))
+             (cw (end-request (tsplit/tls-web-server-port s) pub "/")) (hi (sup/pid-local-id (cdr cw)))
+             ((p (pid sym)) (if writer (make-pid 0 (end-writer (fx+ mark 1) hi)) (end-coord mark)))
+             (acc (car (tsplit/tlswebserver-stop-pids s))) ((rep (pid tsplit/TlsStopReply)) (self))
+             (_s (send acc (tsplit/TlsAccStopDeadline (fx+ (net/acr-monotonic-ns) 20000000000) rep mark)))
+             (alive (end-kill p))
+             (clean (recv-match ((tsplit/TlsStopAck tag _ ok) :when (fx= tag mark) ok)
+                                ((:after 60000) (error "FAIL: end: no answer to a stop")))))
+        (chk (cat "end: not clean when a connection ends uncleanly during the stop, writer " (str writer))
+          (not (and alive clean)))
+        (tls/acr-tls-close (car cw))
+        (chk "end: no socket is left of an unclean end" (left-p base 0 20000))
+        (chk "end: a living process is killed during a stop" (or alive (fx> m 1)))
+        (test-end-unclean ck pub writer (if alive (fx- n 1) n) (fx- m 1)))))
+
+;; A coordinator that ends by itself. The client says goodbye, or with silent only stops reading, while most of a long
+;; answer for path /big waits for it. Whatever a stop within ms finds, it is not clean while a socket of the server is
+;; open, and none stays open.
+(def- test-end-normal ((ck (pair str str)) (pub str) (path str) (silent bool) (ms i64)) -> bool
+  (!io !fs-ro !actors !try)
+  (let* ((l (cat "end: " (if silent "silent client" "goodbye") " at " path ": ")) (base (socks))
+         ((me (pid EndMsg)) (self)) (s (end-serve ck me))
+         (c (end-read (car (end-request (tsplit/tls-web-server-port s) pub path)) (if (equal path "/big") 20000 1)))
+         (c1 (if silent c (tls/acr-tls-write c (h2/acr-h2-frame-goaway 0 0 ""))))
+         (_w (recv-match ((:after 500) t)))
+         (clean (end-stop s ms)) (n (len (without (socks) base))))
+    (chk (cat l "a clean stop has closed every socket") (or (not clean) (fx<= n 1)))
+    (chk (cat l "only the client is left") (left-p base 1 20000))
+    (tls/acr-tls-close (or c1 c))
+    (chk (cat l "no socket is left") (left-p base 0 20000))))
+
+;; n clients that read the begin of a long answer and then nothing more. With goodbye they say so.
+(def- end-stuck ((port i64) (pub str) (goodbye bool) (n i64) (acc (list tls/TLSConnection))) -> (list tls/TLSConnection)
+  (!io !fs-ro !actors)
+  (if (fx= n 0) acc
+    (let* ((c (end-read (car (end-request port pub "/big")) 20000))
+           (c1 (if goodbye (tls/acr-tls-write c (h2/acr-h2-frame-goaway 0 0 "")) nil)))
+      (end-stuck port pub goodbye (fx- n 1) (cons (or c1 c) acc)))))
+
+;; A stop within ms closes every one of n stuck connections, also those that it reaches when its time is over.
+(def- test-end-many ((ck (pair str str)) (pub str) (goodbye bool) (n i64) (ms i64)) -> bool (!io !fs-ro !actors !try)
+  (let* ((base (socks)) ((me (pid EndMsg)) (self)) (s (end-serve ck me))
+         (cs (end-stuck (tsplit/tls-web-server-port s) pub goodbye n nil)))
+    (chk "end: a stop of many stuck connections is not clean" (not (end-stop s ms)))
+    (chk "end: only the stuck clients are left" (left-p base n 20000))
+    (end-close cs)
+    (chk "end: no socket is left of many" (left-p base 0 20000))))
+
+;; Stops within each limit of mss, right after the handler began, when the acceptor has the longest wait before it. The
+;; listener is closed when the stop returns, the client sees the end, and no socket is left. A limit of at most 250 ms
+;; leaves no time for the connection, so the stop is not clean.
+(def- test-stop-limits ((ck (pair str str)) (pub str) (path str) (mss (list i64))) -> bool (!io !fs-ro !actors !try)
+  (or (null mss)
+      (let* ((l (cat "end: stop at " path " within " (str (car mss)) ": ")) (base (socks))
+             ((me (pid EndMsg)) (self)) (s (end-serve ck me)) (port (tsplit/tls-web-server-port s))
+             (c (car (end-request port pub path))) (clean (end-stop s (car mss))) (shut (port-closed-p port)))
+        (chk (cat l "the listener is closed") shut)
+        (chk (cat l "not clean") (or (not clean) (fx> (car mss) 250)))
+        (chk (cat l "only the client is left") (left-p base 1 20000))
+        (chk (cat l "the client sees the end") (end-seen c))
+        (chk (cat l "no socket is left") (left-p base 0 20000))
+        (test-stop-limits ck pub path (cdr mss)))))
+
+;; A second close of a handle does not reach the socket that has its number now.
+(def- test-second-close () -> bool !io
+  (let* ((a (or (net/acr-tcp-listen-opt 0) (cons -1 0))) (first (net/acr-tcp-close (car a)))
+         (b (or (net/acr-tcp-listen-opt 0) (cons -1 0))) (second (net/acr-tcp-close (car a))))
+    (chk "end: a second close closes nothing"
+      (and first (not second) (fx= (fxand (car a) 1048575) (fxand (car b) 1048575)) (net/acr-tcp-close (car b))))))
+
+;; Ends of connections and stops with little time.
+(def- all-tls-ends () -> bool (!io !fs-ro !actors !try !net)
+  (let* ((ck (tls/acr-tls-self-signed-cert)) (pub (or (tls/acr-tls-cert-pubkey (car ck)) "")))
+    (and (test-second-close)
+         (test-end-killed ck pub "/" 'served)
+         (test-end-killed ck pub "/hold" 'served)
+         (test-end-killed ck pub "/" 'legacy)
+         (test-end-killed ck pub "/" 'killed)
+         (test-end-idle ck pub nil)
+         (test-end-idle ck pub t)
+         (test-end-orphans ck pub 50)
+         (test-end-early ck pub 20)
+         (test-end-slots ck pub nil)
+         (test-end-slots ck pub t)
+         (test-end-triple ck pub)
+         (test-end-dropped ck pub 2 50)
+         (test-end-only-writer ck pub)
+         (test-end-handovers ck pub 6)
+         (test-end-many ck pub t 20 1000)
+         (test-end-unclean ck pub nil 2 50)
+         (test-end-unclean ck pub t 2 50)
+         (test-end-normal ck pub "/" nil 5000)
+         (test-end-normal ck pub "/big" nil 1000)
+         (test-end-normal ck pub "/big" t 6000)
+         (test-stop-limits ck pub "/" (list 0 50 250 400))
+         (test-stop-limits ck pub "/hold" (list 0 50 250 400)))))
+
+;; The same in a process of its own, so that no late answer of a killed connection reaches another test.
+(def- test-tls-ends () -> bool (!io !fs-ro !actors !try !net)
+  (let (((me (pid EndMsg)) (self)))
+    (spawn (lambda () -> bool
+             (let* ((r (xa-try all-tls-ends)) (ok (and (vecp r) (eq (at r 0) 'ok) (at r 1))))
+               (if ok nil (print r))
+               (send me (EndStopped (if ok t nil)))
+               t))
+           nil)
+    (chk "ends of TLS connections" (recv-match ((EndStopped ok) ok) ((:after 600000) nil)))))
+
+(def main () -> i64 (!io !fs-ro !actors !try !net)
   (if (and (test-qpack-huff)
            (test-http1-live)
            (test-http1-ka-timeout)
@@ -1005,6 +1472,7 @@
            (test-tls-read-head-fragmented)
            (test-tls-split-hostile)
            (test-tls-split-hostile-live)
+           (test-tls-ends)
            (test-tls-shutdown-drain-o1)
            (test-alnr-live)
            (test-admission-lease-cdc)

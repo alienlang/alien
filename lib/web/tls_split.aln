@@ -5,9 +5,15 @@
 ;;;       * Handshake ('hs): acr-tls-accept-fd-opts owns closing cfd on failure -> returns nil directly (zero double-close).
 ;;;       * H1 ('h1): requests synchronous TlsAccH1Active admission from acceptor BEFORE serving; if acceptor is stopping
 ;;;         or already stopped, closes cfd cleanly and exits without serving any post-shutdown HTTP/1.1 requests.
-;;;       * H2 ('h2): calls tls-h2-transport FIRST, then sends TlsAccH2Transferred so acceptor marks cfd=-1 and
-;;;         never force-kills or double-closes H2 actors/sockets.
-;;;   - One-shot H2 handoff: tls-h2-transport consumes the handshaken TLSConnection through acr_grpc_tls/tls-split
+;;;       * H2 ('h2): a guard starts the transport for the coordinator, which then sends TlsAccH2Transferred so acceptor
+;;;         marks cfd=-1. The transport writer owns the socket. The coordinator exits normally only once the socket is
+;;;         closed, by the writer or else by itself. The guard ends the connection when the coordinator or the writer
+;;;         has died, the reader and writer end when the guard has, and a stop waits for the guard ('h2-end). A legacy
+;;;         stop forgets its H2 connections, so after it only their guards close them.
+;;;       * Not covered: an acceptor and a connection actor that are both killed leave the socket open before that
+;;;         connection has a guard, which it gets right after the handshake, and for all of an H1 connection. An idle H2
+;;;         connection whose guard and writer are both killed stays open until its client ends it or a deadline stop comes.
+;;;   - One-shot H2 handoff: tls-h2-transport consumes the handshaken TLSConnection through acr_grpc_tls/tls-split-owned
 ;;;     (which calls acr-tls-handoff), so the pre-split state (and any copy) is rejected for every later read,
 ;;;     write or close_notify.
 ;;;   - O(N) incremental TLS header scanning via 3-byte overlap tail (zero O(N^2) allocations).
@@ -19,7 +25,7 @@
 
 (module web.tls_split
   (export
-    TlsAccMsg TlsStopReply
+    TlsAccMsg TlsAccStopDeadline TlsStopReply TlsStopAck
     TlsWebServer make-tlswebserver tlswebserver-port tlswebserver-stop-pids tlswebserver-lfds
     tls-web-server-start tls-web-server-start-opts tls-web-server-port
     tls-web-server-stop tls-web-server-stop-deadline tls-head-scan-chunk
@@ -50,11 +56,14 @@
   ;; Internal acceptor control signal tracking exact TLS connection phase ('hs -> 'h1 | 'h2-init -> 'h2) with shutdown-safe gates.
   (data TlsAccMsg (TlsAccStop) (TlsAccStopDeadline (dl-ns i64) (reply (pid TlsStopReply)) (tag i64))
     (TlsAccH1Active (spid (pid sym)) (reply (pid bool))) (TlsAccH2Active (spid (pid sym)) (reply (pid bool)))
-    (TlsAccH2Transferred (spid (pid sym)) (h2pid (pid h2c/H2SrvCoordMsg)) (tr (? h2/H2Transport)))
+    (TlsAccH2Transferred (spid (pid sym)) (ht H2Track))
     (TlsAccH2Done (spid (pid sym)) (clean bool)))
 
-  ;; Tracked H2 coordinator, transport actors, and underlying FD for clean forced-kill teardown.
-  (struct H2Track (coord (pid h2c/H2SrvCoordMsg)) (tr (? h2/H2Transport)) (cfd i64))
+  ;; Tracked H2 coordinator, transport actors, underlying FD and guard for clean forced-kill teardown.
+  (struct H2Track (coord (pid h2c/H2SrvCoordMsg)) (tr (? h2/H2Transport)) (cfd i64) (guard (pid sym)))
+
+  ;; Transport that the guard of an H2 connection has started for its coordinator.
+  (data TlsH2Split (TlsH2SplitDone (tr (? h2/H2Transport))))
 
   ;; Per-connection pre-allocated H2 constants avoiding per-request HAMT and singleton allocations.
   (struct H2FastCtx (proto wt/WebProto) (empty-body wt/ReqBody) (empty-params (vec (pair str str)))
@@ -431,18 +440,64 @@
                                                  (t
                                                   (progn (tls/acr-tls-close-notify c3) t))))))))))))))))))))))))))
 
-  ;; Consume an ALPN "h2" TLSConnection through the one-shot gt/tls-split handoff (handling owed KeyUpdates).
-  ;; On ALPN mismatch, close only if conn is still live via tls/acr-tls-close (zero raw fd bypass).
+  ;; Consume an ALPN "h2" TLSConnection through the one-shot gt/tls-split-owned handoff (handling owed KeyUpdates).
+  ;; On ALPN mismatch, close only if conn is still live via tls/acr-tls-close (zero raw fd bypass). The transport ends
+  ;; with this process.
   (def- tls-h2-transport ((conn tls/TLSConnection)) -> (? h2/H2Transport) (!io !actors !try)
     (if (equal (tls/acr-tls-alpn conn) "h2")
-      (let ((sp (gt/tls-split conn))) (if (null sp) nil (car sp)))
+      (let ((sp (gt/tls-split-owned conn (self)))) (if (null sp) nil (car sp)))
       (progn (tls/acr-tls-close conn) nil)))
+
+  ;; Watch the writer of tr, so that this process learns how it ends.
+  (def- tls-h2-watch ((tr (? h2/H2Transport))) -> bool !actors
+    (match tr ((h2/H2ActorTransport _ wr) (monitor wr) t) (_ nil)))
+
+  ;; End an H2 transport after its protocol is over: wait up to ms for its writer actor, which this process watches, to
+  ;; close the socket (asking it to when ask is set), else kill it. The close at the end reaches only a socket that
+  ;; nobody closed before, since the handle of a closed one is stale even when its number is in use again. True iff the
+  ;; writer ended by itself and the socket was closed.
+  (def- tls-h2-finish ((tr (? h2/H2Transport)) (cfd i64) (ask bool) (ms i64)) -> bool (!io !actors)
+    (match tr
+      ((h2/H2ActorTransport rd wr)
+       (let* (((rep (pid h2/H2TransportReply)) (self))
+              (_a (if ask (send wr (h2/H2TrClose rep)) nil))
+              (end (recv-match ((list 'down p why) :when (equal p wr) (if (eq why 'normal) 'normal 'killed))
+                               ((:after ms) 'late))))
+         (if (not (eq end 'late)) nil
+           (progn
+             (sup/exit-actor wr 'kill)
+             (recv-match ((list 'down p _) :when (equal p wr) t) ((:after 1000) nil))))
+         (let ((left (net/acr-tcp-close cfd)))
+           (send rd (h2/H2TrClose rep))
+           (and (eq end 'normal) (not left)))))
+      (_ (not (net/acr-tcp-close cfd)))))
+
+  ;; Start the guard of an H2 connection. On 'split it starts the transport and hands it to the coordinator. It ends the
+  ;; connection when the coordinator has ended, however and whenever that happens and whether or not the acceptor still
+  ;; lives, and when the writer has: a closed socket wakes the reader, and by that the coordinator. Without a transport
+  ;; it wipes the keys of conn, even if somebody has closed the socket already, but only once the coordinator has ended.
+  (def- tls-h2-guard ((conn tls/TLSConnection) (cfd i64) (coord (pid TlsH2Split))) -> (pid sym) (!io !actors !try)
+    (spawn (lambda () -> sym
+             (progn
+               (monitor coord)
+               (let* ((go (recv-match ('split t) ((list 'down p _) :when (equal p coord) nil)))
+                      (tr (if go (tls-h2-transport conn) nil)))
+                 (tls-h2-watch tr)
+                 (if go (send coord (TlsH2SplitDone tr)) nil)
+                 (if (or (not go) (recv-match ((list 'down p _) (equal p coord))))
+                   (progn
+                     (if (null tr) (tls/acr-tls-close-scrub conn) nil)
+                     (tls-h2-finish tr cfd t 1000))
+                   (net/acr-tcp-close cfd)))
+               'closed))
+           nil))
 
   ;; Single-owner TLS connection actor with strict 3-phase FD ownership:
   ;;   1. Handshake: acr-tls-accept-fd-opts owns closing cfd on failure -> return nil directly (ZERO double-close!).
-  ;;   2. ALPN "h2": requests synchronous TlsAccH2Active before split (closing cleanly if stopping); after split
-  ;;      sends TlsAccH2Transferred with its H2SrvCoordMsg pid and H2Transport, enforces h2-max-body via
-  ;;      acr-h2-serve-transport-opts, and reports TlsAccH2Done clean status on exit.
+  ;;   2. ALPN "h2": starts its guard, requests synchronous TlsAccH2Active before the guard splits (closing cleanly if
+  ;;      stopping); then sends TlsAccH2Transferred with its H2SrvCoordMsg pid and H2Transport, enforces h2-max-body via
+  ;;      acr-h2-serve-transport-opts, waits until the transport has closed the socket (its last writes may take a
+  ;;      while), and reports TlsAccH2Done clean status on exit. So a normal exit means that the socket is closed.
   ;;   3. ALPN "http/1.1": announces TlsAccH1Active, runs serve-tls-h1 with h1-max-body, and closes cfd on normal exit.
   (def- (tls-conn-actor !e) ((cfd i64) (acc-pid (pid TlsAccMsg)) (cfg tls/TLSServerCfg)
                              (h1-max-body i64) (h2-max-body i64) (wall-off-s i64)
@@ -456,22 +511,29 @@
               (peer (or (net/acr-tcp-peer-addr cfd) ""))
               ((me (pid sym)) (self)))
           (if (equal alpn "h2")
-            (let (((rep (pid bool)) (self)))
+            (let* (((rep (pid bool)) (self)) ((me-sp (pid TlsH2Split)) (self)) (guard (tls-h2-guard conn cfd me-sp)))
               (send acc-pid (TlsAccH2Active me rep))
               (let ((go (recv-match (ok ok) ((:after 1000) nil))))
                 (if (not go)
                   (progn (tls/acr-tls-close-notify conn) (net/acr-tcp-close cfd) nil)
-                  (let ((tr (tls-h2-transport conn))
-                        ((me-h2 (pid h2c/H2SrvCoordMsg)) (self)))
-                    (send acc-pid (TlsAccH2Transferred me me-h2 tr))
+                  (let* (((me-h2 (pid h2c/H2SrvCoordMsg)) (self))
+                         (_g (progn (monitor guard) (send guard 'split)))
+                         (tr (recv-match ((TlsH2SplitDone x) x) ((list 'down p _) :when (equal p guard) nil)))
+                         (_w (tls-h2-watch tr)))
+                    (send acc-pid (TlsAccH2Transferred me (make-h2track me-h2 tr cfd guard)))
                     (if (null tr)
-                      (progn (send acc-pid (TlsAccH2Done me nil)) nil)
+                      (progn
+                        (tls/acr-tls-close conn)
+                        (net/acr-tcp-close cfd)
+                        (send acc-pid (TlsAccH2Done me nil))
+                        nil)
                       (let* ((ctx (make-h2-fast-ctx peer))
                              (res (h2/acr-h2-serve-transport-opts tr
                                     (lambda ((hreq h2/H2ReqMap)) -> h2/H2RespMap
                                       (dispatch-h2-req hreq pcert wall-off-s ctx handler))
-                                    h2-max-body 128)))
-                        (send acc-pid (TlsAccH2Done me (not (eq res 'timeout))))
+                                    h2-max-body 128))
+                             (shut (tls-h2-finish tr cfd nil 30000)))
+                        (send acc-pid (TlsAccH2Done me (and shut (not (eq res 'timeout)))))
                         t))))))
             (let (((rep (pid bool)) (self)))
               (send acc-pid (TlsAccH1Active me rep))
@@ -482,7 +544,8 @@
                 (net/acr-tcp-close cfd)
                 t)))))))
 
-  ;; Stop request descriptor returned by tls-drain-msgs (stop-mode: 0 running, 1 legacy stop, 2 deadline stop).
+  ;; Stop request descriptor returned by tls-drain-msgs (stop-mode: 0 running, 1 legacy stop, 2 deadline stop,
+  ;; 3 deadline stop during which a connection has ended uncleanly).
   (struct TlsDrainRes
     (mode i64)
     (dl-ns i64)
@@ -491,14 +554,46 @@
     (am (map (pid sym) (pair sym i64)))
     (h2m (map (pid sym) H2Track)))
 
+  ;; Ask both transport actors of ht to end, without waiting, and close the socket whatever they do.
+  (def- tls-h2-drop ((ht H2Track)) -> bool (!io !actors)
+    (match (h2track-tr ht)
+      ((h2/H2ActorTransport rd wr)
+       (let (((rep (pid h2/H2TransportReply)) (self)))
+         (send wr (h2/H2TrClose rep))
+         (send rd (h2/H2TrClose rep))))
+      (_ nil))
+    (net/acr-tcp-close (h2track-cfd ht)))
+
+  ;; Account for the end of connection actor from and return the new (am . h2m). A killed one leaves its socket open.
+  ;; For H2 its guard closes it and takes over the entry in phase 'h2-end, so that the connection counts until then.
+  ;; Any other socket, and that of a guard which was killed or is gone already, is closed here.
+  (def- tls-conn-down ((am (map (pid sym) (pair sym i64))) (h2m (map (pid sym) H2Track)) (from (pid sym)) (killed bool))
+    -> (pair (map (pid sym) (pair sym i64)) (map (pid sym) H2Track)) (!io !actors)
+    (let ((ent (get am from)) (ht (get h2m from)) (am1 (del am from)) (h2m1 (del h2m from)))
+      (cond
+        ((or (null ent) (not killed)) (cons am1 h2m1))
+        ((null ht)
+         (if (fx>= (cdr ent) 0) (net/acr-tcp-close (cdr ent)) nil)
+         (cons am1 h2m1))
+        ((eq (car ent) 'h2)
+         (let ((g (h2track-guard ht)))
+           (monitor g)
+           (cons (put am1 g (cons 'h2-end (h2track-cfd ht))) (put h2m1 g ht))))
+        (t (tls-h2-drop ht) (cons am1 h2m1)))))
+
+  ;; True iff the end of connection actor from makes a stop unclean: a tracked one was killed. The guard of a
+  ;; connection that was lost before does not count again.
+  (def- tls-down-unclean-p ((am (map (pid sym) (pair sym i64))) (from (pid sym)) (killed bool)) -> bool
+    (let ((ent (get am from))) (and killed (not (null ent)) (not (eq (car ent) 'h2-end)))))
+
   ;; Process pending phase-transition and DOWN notices non-blockingly; am maps pid -> (phase . cfd),
   ;; h2m tracks transferred H2 coordinator pids, transport actors, and FDs for bounded/forced teardown.
   (def- tls-drain-msgs ((am (map (pid sym) (pair sym i64))) (h2m (map (pid sym) H2Track))
                         (mode i64) (dl-ns i64) (reply (? (pid TlsStopReply))) (tag i64))
     -> TlsDrainRes (!io !actors)
     (recv-match
-      ((TlsAccStop) (tls-drain-msgs am h2m (if (fx= mode 2) 2 1) dl-ns reply tag))
-      ((TlsAccStopDeadline dl rep tg) (tls-drain-msgs am h2m 2 dl rep tg))
+      ((TlsAccStop) (tls-drain-msgs am h2m (if (fx>= mode 2) mode 1) dl-ns reply tag))
+      ((TlsAccStopDeadline dl rep tg) (tls-drain-msgs am h2m (if (fx= mode 3) 3 2) dl rep tg))
       ((TlsAccH1Active spid rep)
        (if (fx> mode 0)
          (progn (send rep nil) (tls-drain-msgs am h2m mode dl-ns reply tag))
@@ -511,18 +606,18 @@
          (let ((ent (get am spid)))
            (send rep (not (null ent)))
            (tls-drain-msgs (if (null ent) am (put am spid (cons 'h2-init (cdr ent)))) h2m mode dl-ns reply tag))))
-      ((TlsAccH2Transferred spid h2pid tr)
+      ((TlsAccH2Transferred spid ht)
        (let ((ent (get am spid)))
          (tls-drain-msgs (if (null ent) am (put am spid (cons 'h2 -1)))
-           (if (null ent) h2m (put h2m spid (make-h2track h2pid tr (cdr ent)))) mode dl-ns reply tag)))
-      ((TlsAccH2Done _spid _clean)
-       (tls-drain-msgs am h2m mode dl-ns reply tag))
+           (if (null ent) h2m (put h2m spid ht)) mode dl-ns reply tag)))
+      ((TlsAccH2Done _spid clean)
+       (tls-drain-msgs am h2m (if (and (fx= mode 2) (not clean)) 3 mode) dl-ns reply tag))
+      ((h2/H2TrCloseRes _ _) (tls-drain-msgs am h2m mode dl-ns reply tag))
       ((list 'down from reason)
-       (let ((ent (get am from)))
-         (if (and (not (null ent)) (not (eq (car ent) 'h2)) (fx>= (cdr ent) 0) (not (eq reason 'normal)))
-           (net/acr-tcp-close (cdr ent))
-           nil)
-         (tls-drain-msgs (del am from) (del h2m from) mode dl-ns reply tag)))
+       (let* ((killed (not (eq reason 'normal)))
+              (mode1 (if (and (fx= mode 2) (tls-down-unclean-p am from killed)) 3 mode))
+              (nx (tls-conn-down am h2m from killed)))
+         (tls-drain-msgs (car nx) (cdr nx) mode1 dl-ns reply tag)))
       ((:after 0) (make-tlsdrainres mode dl-ns reply tag am h2m))))
 
   ;; Kill ONLY confirmed 'h1 connection actors; never force-kill 'hs (may hand off to H2!) or 'h2 actors!
@@ -561,19 +656,22 @@
           nil)
         (tls-close-rem-h1 (cdr ks) am))))
 
-  ;; Send kill signals to every remaining tracked connection actor on deadline expiry.
-  (def- tls-send-kills ((ks (list (pid sym)))) -> bool !actors
+  ;; Send kill signals to every remaining tracked connection actor on deadline expiry, but not to a guard, which ends
+  ;; its connection in bounded time.
+  (def- tls-send-kills ((ks (list (pid sym))) (am (map (pid sym) (pair sym i64)))) -> bool !actors
     (if (null ks)
       t
-      (progn
-        (sup/exit-actor (car ks) 'kill)
-        (tls-send-kills (cdr ks)))))
+      (let ((ent (get am (car ks))))
+        (if (and (not (null ent)) (eq (car ent) 'h2-end)) nil (sup/exit-actor (car ks) 'kill))
+        (tls-send-kills (cdr ks) am))))
 
   ;; Shut down a tracked H2 transport cleanly without double-closing cfd: kills blocked reader,
-  ;; requests H2TrClose on monitored writer within dl-ns, and force-kills/closes only if writer stalls.
+  ;; requests H2TrClose on monitored writer within dl-ns, and force-kills it only if it stalls. The socket is closed
+  ;; here in any case, since a dead or a stalled writer may not have done it, or there is no transport, and a stale
+  ;; handle closes nothing.
   (def- tls-kill-h2-transport ((tr (? h2/H2Transport)) (cfd i64) (dl-ns i64)) -> bool (!io !actors)
     (if (null tr)
-      nil
+      (net/acr-tcp-close cfd)
       (match tr
         ((h2/H2TcpTransport fd) (net/acr-tcp-close fd))
         ((h2/H2ActorTransport rd wr)
@@ -583,27 +681,30 @@
            (sup/exit-actor rd 'kill)
            (monitor wr)
            (send wr (h2/H2TrClose rep))
-           (let ((closed-by-wr (recv-match
-                                 ((h2/H2TrCloseRes from _) :when (equal from wr) t)
-                                 ((list 'down p _) :when (equal p wr) t)
-                                 ((:after wait-ms) nil))))
-             (if closed-by-wr
-               t
-               (progn
-                 (sup/exit-actor wr 'kill)
-                 (let ((killed-wr (recv-match
-                                    ((list 'down p reason) :when (equal p wr) (not (eq reason 'normal)))
-                                    ((:after 40) nil))))
-                   (if (and killed-wr (fx>= cfd 0)) (net/acr-tcp-close cfd) nil)
-                   nil)))))))))
+           (if (recv-match
+                 ((h2/H2TrCloseRes from _) :when (equal from wr) t)
+                 ((list 'down p _) :when (equal p wr) t)
+                 ((:after wait-ms) nil))
+             nil
+             (sup/exit-actor wr 'kill))
+           (net/acr-tcp-close cfd))))))
 
-  ;; Clean up any H2 transport entries still remaining if kill confirmation times out.
-  (def- tls-kill-rem-h2 ((ks (list (pid sym))) (h2m (map (pid sym) H2Track)) (dl-ns i64)) -> bool (!io !actors)
+  ;; Close the socket of every remaining killed actor that has one and has not confirmed its end.
+  (def- tls-close-rem ((ks (list (pid sym))) (am (map (pid sym) (pair sym i64)))) -> bool !io
+    (if (null ks)
+      nil
+      (let ((ent (get am (car ks))))
+        (if (and (not (null ent)) (fx>= (cdr ent) 0)) (net/acr-tcp-close (cdr ent)) nil)
+        (tls-close-rem (cdr ks) am))))
+
+  ;; End any H2 transport entries still remaining if kill confirmation times out. This waits for none of them and does
+  ;; not look at the mailbox, so the work grows only with their number.
+  (def- tls-kill-rem-h2 ((ks (list (pid sym))) (h2m (map (pid sym) H2Track))) -> bool (!io !actors)
     (if (null ks)
       nil
       (let ((ht (get h2m (car ks))))
-        (if (not (null ht)) (tls-kill-h2-transport (h2track-tr ht) (h2track-cfd ht) dl-ns) nil)
-        (tls-kill-rem-h2 (cdr ks) h2m dl-ns))))
+        (if (not (null ht)) (tls-h2-drop ht) nil)
+        (tls-kill-rem-h2 (cdr ks) h2m))))
 
   ;; Confirm DOWN notices for force-killed actors before closing 'hs/'h1/'h2-init FDs and cleaning up H2 transports.
   (def- tls-reap-killed ((am (map (pid sym) (pair sym i64))) (h2m (map (pid sym) H2Track)) (kill-dl i64)) -> bool (!io !actors)
@@ -611,14 +712,14 @@
       nil
       (let ((rem-ms (rem-ms-until kill-dl)))
         (if (fx<= rem-ms 0)
-          (tls-kill-rem-h2 (map-keys h2m) h2m kill-dl)
+          (progn (tls-close-rem (map-keys am) am) (tls-kill-rem-h2 (map-keys h2m) h2m))
           (recv-match
             ((TlsAccH1Active _spid reply) (send reply nil) (tls-reap-killed am h2m kill-dl))
             ((TlsAccH2Active _spid reply) (send reply nil) (tls-reap-killed am h2m kill-dl))
-            ((TlsAccH2Transferred spid h2pid tr)
+            ((TlsAccH2Transferred spid ht)
              (let ((ent (get am spid)))
                (tls-reap-killed (if (null ent) am (put am spid (cons 'h2 -1)))
-                 (if (null ent) h2m (put h2m spid (make-h2track h2pid tr (cdr ent)))) kill-dl)))
+                 (if (null ent) h2m (put h2m spid ht)) kill-dl)))
             ((TlsAccH2Done _spid _clean) (tls-reap-killed am h2m kill-dl))
             ((list 'down from reason)
              (let ((ent (get am from))
@@ -629,12 +730,12 @@
                   (net/acr-tcp-close (cdr ent)))
                  (t nil))
                (tls-reap-killed (del am from) (del h2m from) kill-dl)))
-            ((:after rem-ms) (tls-kill-rem-h2 (map-keys h2m) h2m kill-dl)))))))
+            ((:after rem-ms) (tls-reap-killed am h2m kill-dl)))))))
 
   ;; Force-kill all remaining connection actors, confirm kill before closing 'hs/'h1/'h2-init FDs,
   ;; and tear down tracked H2 transport actors/sockets within the inner-deadline safety margin.
   (def- tls-force-kill-rem ((am (map (pid sym) (pair sym i64))) (h2m (map (pid sym) H2Track))) -> bool (!io !actors)
-    (tls-send-kills (map-keys am))
+    (tls-send-kills (map-keys am) am)
     (tls-reap-killed am h2m (sat-add-ns (net/acr-monotonic-ns) 180000000))
     nil)
 
@@ -648,7 +749,7 @@
           (recv-match
             ((TlsAccH1Active _spid reply) (send reply nil) (tls-shutdown-drain-loop am non-h2-count dl-ns))
             ((TlsAccH2Active _spid reply) (send reply nil) (tls-shutdown-drain-loop am non-h2-count dl-ns))
-            ((TlsAccH2Transferred spid _h2pid _tr)
+            ((TlsAccH2Transferred spid _ht)
              (let ((ent (get am spid)))
                (if (null ent)
                  (tls-shutdown-drain-loop am non-h2-count dl-ns)
@@ -687,21 +788,18 @@
             ((TlsAccH2Active _spid reply)
              (send reply nil)
              (tls-shutdown-drain-deadline am h2m dl-ns all-clean))
-            ((TlsAccH2Transferred spid h2pid tr)
-             (send h2pid (h2c/H2SrvStopConn))
+            ((TlsAccH2Transferred spid ht)
+             (send (h2track-coord ht) (h2c/H2SrvStopConn))
              (let ((ent (get am spid)))
                (tls-shutdown-drain-deadline (if (null ent) am (put am spid (cons 'h2 -1)))
-                 (if (null ent) h2m (put h2m spid (make-h2track h2pid tr (cdr ent)))) dl-ns all-clean)))
+                 (if (null ent) h2m (put h2m spid ht)) dl-ns all-clean)))
             ((TlsAccH2Done _spid clean)
              (tls-shutdown-drain-deadline am h2m dl-ns (and all-clean clean)))
             ((list 'down from reason)
-             (let* ((ent (get am from))
-                    (was-h2 (and (not (null ent)) (eq (car ent) 'h2)))
-                    (c1 (if (and (not (null ent)) (not (eq reason 'normal))) nil all-clean)))
-               (if (and (not (null ent)) (not was-h2) (fx>= (cdr ent) 0) (not (eq reason 'normal)))
-                 (net/acr-tcp-close (cdr ent))
-                 nil)
-               (tls-shutdown-drain-deadline (del am from) (del h2m from) dl-ns c1)))
+             (let* ((killed (not (eq reason 'normal)))
+                    (c1 (if (tls-down-unclean-p am from killed) nil all-clean))
+                    (nx (tls-conn-down am h2m from killed)))
+               (tls-shutdown-drain-deadline (car nx) (cdr nx) dl-ns c1)))
             ((:after rem-ms) (tls-force-kill-rem am h2m)))))))
 
   ;; Multi-acceptor SO_REUSEPORT TLS 1.3 ALPN accept loop with zero double-close and serialized H1/H2 shutdown.
@@ -715,14 +813,14 @@
            (am1 (tlsdrainres-am dr))
            (h2m1 (tlsdrainres-h2m dr)))
       (cond
-        ((fx= mode 2)
+        ((fx>= mode 2)
          (net/acr-tcp-close lfd)
          (let (((acc-me (pid TlsAccMsg)) (self))
                (rep (tlsdrainres-reply dr)))
            (if (not (null rep)) (send rep (TlsStopLfdClosed (tlsdrainres-tag dr) acc-me)) nil)
            (tls-kill-h1-only (map-keys am1) am1)
            (tls-stop-all-h2 (map-keys h2m1) h2m1)
-           (let ((ok (tls-shutdown-drain-deadline am1 h2m1 (tlsdrainres-dl-ns dr) t)))
+           (let ((ok (tls-shutdown-drain-deadline am1 h2m1 (tlsdrainres-dl-ns dr) (fx= mode 2))))
              (if (not (null rep)) (send rep (TlsStopAck (tlsdrainres-tag dr) acc-me ok)) nil)
              ok)))
         ((fx= mode 1)
@@ -936,7 +1034,8 @@
   ;; On an already-expired deadline (dl-ns <= now), closes listeners immediately to wake acceptors
   ;; and grants one bounded 600 ms teardown grace so mode 2 force-tears down active H1/HS/H2 transports
   ;; before returning nil. Fail-closed: returns t ONLY when every live acceptor confirms clean H1/HS/H2
-  ;; drain via TlsStopAck and exits 'normal before dl-ns.
+  ;; drain via TlsStopAck and exits 'normal before dl-ns. A forced stop can return nil shortly before its last sockets
+  ;; are gone: the system frees a closed one only when a read or write that still uses it has woken up.
   (def tls-web-server-stop-deadline ((srv TlsWebServer) (dl-ns i64)) -> bool (!io !actors)
     (let* ((ps (tlswebserver-stop-pids srv))
            (pend (zip-acc-lfds ps (tlswebserver-lfds srv) (map)))

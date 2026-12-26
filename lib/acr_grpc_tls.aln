@@ -11,7 +11,7 @@
     tls-until tls-left tls-dir-live tls-dir-next tls-dir-rotate
     tls-record-write tls-write-update tls-record-read tls-ticket-ok
     tr-watch tr-read tr-write-all tr-close
-    GrpcTlsCtl GrpcTlsKeyUpdate GrpcTlsPeerUpdated tls-split)
+    GrpcTlsCtl GrpcTlsKeyUpdate GrpcTlsPeerUpdated tls-split tls-split-owned)
   (import acr_net :as net)
   (import acr_h2 :as h2)
   (import acr_tls :as tls)
@@ -297,9 +297,16 @@
                (progn (tls-dir-wipe! ready) nil))
               (t (tls-write-data fd (tls-dir-next ready) data end until))))))))
 
+  ;; Send close_notify, wipe the keys and close the socket, unless the writer has failed before. True iff the writer
+  ;; closed the socket, now or then.
+  (def- tls-writer-end ((fd i64) (d (? GrpcTlsDir)) (closed bool)) -> bool (!io !actors)
+    (if (null d) closed
+      (progn (tls-record-write fd d 21 (gc/u16-be 256) (tls-until 500)) (tls-dir-wipe! d) (net/acr-tcp-close fd))))
+
   ;; Serialize all writes and close_notify. A failed or partial record write closes the socket
-  ;; without attempting another encrypted record at that record number.
-  (def- tls-writer-loop ((fd i64) (d (? GrpcTlsDir)) (closed bool)) -> sym (!io !actors !try)
+  ;; without attempting another encrypted record at that record number. A writer with an owner also ends when the owner
+  ;; does. A socket that it cannot close was closed by somebody else, for example by the reader, so that is no error.
+  (def- tls-writer-loop ((fd i64) (d (? GrpcTlsDir)) (closed bool) (owner (? (pid sym)))) -> sym (!io !actors !try)
     (let ((me (self)))
       (recv-match
         ((h2/H2TrWrite reply data ms)
@@ -307,28 +314,29 @@
                 (_w (if (and (not (null d)) (null next)) (tls-dir-wipe! d) nil))
                 (done (if (or (null d) (not (null next))) closed (net/acr-tcp-close fd))))
            (if (grpc-send reply (h2/H2TrWriteRes me (if (null next) nil (len data))))
-             (tls-writer-loop fd next done)
+             (tls-writer-loop fd next done owner)
              (progn (if (null next) nil (progn (tls-dir-wipe! next) (net/acr-tcp-close fd))) 'reply-failed))))
         ((GrpcTlsKeyUpdate request)
-         (tls-writer-update fd d closed request))
+         (tls-writer-update fd d closed request owner))
         ((GrpcTlsPeerUpdated)
-         (tls-writer-update fd d closed nil))
+         (tls-writer-update fd d closed nil owner))
         ((h2/H2TrRead reply _ _)
          (grpc-send reply (h2/H2TrReadRes me nil))
-         (tls-writer-loop fd d closed))
+         (tls-writer-loop fd d closed owner))
         ((h2/H2TrClose reply)
-         (let ((done (if (null d) closed
-                       (progn (tls-record-write fd d 21 (gc/u16-be 256) (tls-until 500)) (tls-dir-wipe! d) (net/acr-tcp-close fd)))))
+         (let* ((did (tls-writer-end fd d closed)) (done (or did (not (null owner)))))
            (grpc-send reply (h2/H2TrCloseRes me done))
            (if done 'closed (error "TLS socket close unconfirmed"))))
-        (_ (tls-writer-loop fd d closed)))))
+        ((list 'down p _) :when (equal p owner) (tls-writer-end fd d closed) 'closed)
+        (_ (tls-writer-loop fd d closed owner)))))
 
   ;; An explicit or peer-requested update follows the same failure-to-close rule as application writes.
-  (def- tls-writer-update ((fd i64) (d (? GrpcTlsDir)) (closed bool) (request bool)) -> sym (!io !actors !try)
-    (if (null d) (tls-writer-loop fd nil closed)
+  (def- tls-writer-update ((fd i64) (d (? GrpcTlsDir)) (closed bool) (request bool) (owner (? (pid sym)))) -> sym
+    (!io !actors !try)
+    (if (null d) (tls-writer-loop fd nil closed owner)
       (let ((next (tls-write-update fd d request (tls-until 1500))))
         (if (null next) (tls-dir-wipe! d) nil)
-        (tls-writer-loop fd next (if (null next) (net/acr-tcp-close fd) nil)))))
+        (tls-writer-loop fd next (if (null next) (net/acr-tcp-close fd) nil) owner))))
 
   ;; Consume post-handshake messages in order. KeyUpdate changes read epochs immediately and
   ;; queues exactly one write notification for each update_requested, never for an unrequested update.
@@ -383,7 +391,8 @@
 
   ;; Read for the H2 consumer; terminal reads end the actor, which the consumer can monitor. buf holds
   ;; decrypted bytes not yet delivered, raw the ciphertext read ahead.
-  (def- tls-reader-loop ((fd i64) (d GrpcTlsDir) (buf str) (raw str) (client bool) (writer (pid GrpcTlsCtl)))
+  (def- tls-reader-loop ((fd i64) (d GrpcTlsDir) (buf str) (raw str) (client bool) (writer (pid GrpcTlsCtl))
+                         (owner (? (pid sym))))
       -> sym (!io !actors !try)
     (let ((me (self)))
       (recv-match
@@ -400,22 +409,33 @@
                     (n (len data))
                     (take (if (fx> max-bytes 0) (gc/imin n max-bytes) n)))
                (if (grpc-send reply (h2/H2TrReadRes me (sub data 0 take)))
-                 (tls-reader-loop fd (at r 0) (sub data take n) (at r 2) client writer)
+                 (tls-reader-loop fd (at r 0) (sub data take n) (at r 2) client writer owner)
                  (progn (tls-dir-wipe! (at r 0)) 'reply-failed))))))
         ((h2/H2TrClose reply) (tls-dir-wipe! d) (grpc-send reply (h2/H2TrCloseRes me t)) 'closed)
-        ((h2/H2TrWrite reply _ _) (grpc-send reply (h2/H2TrWriteRes me nil)) (tls-reader-loop fd d buf raw client writer))
-        (_ (tls-reader-loop fd d buf raw client writer)))))
+        ;; A reader that waits for the socket instead wakes when the writer closes it.
+        ((list 'down p _) :when (equal p owner) (tls-dir-wipe! d) 'closed)
+        ((h2/H2TrWrite reply _ _) (grpc-send reply (h2/H2TrWriteRes me nil)) (tls-reader-loop fd d buf raw client writer owner))
+        (_ (tls-reader-loop fd d buf raw client writer owner)))))
+
+  ;; Let a new transport actor watch the owner of its connection, if there is one.
+  (def- tls-watch-owner ((owner (? (pid sym)))) -> bool !actors
+    (if (null owner) nil (progn (monitor owner) t)))
 
   ;; Publish a transport only after both actors have started. Partial startup closes the owned socket and
-  ;; terminates the unpublished writer, which cannot have received a write request yet.
-  (def- tls-start-split ((fd i64) (out GrpcTlsDir) (in GrpcTlsDir) (raw str) (client bool))
+  ;; terminates the unpublished writer, which cannot have received a write request yet. With an owner both actors
+  ;; watch it from their first step on.
+  (def- tls-start-split ((fd i64) (out GrpcTlsDir) (in GrpcTlsDir) (raw str) (client bool) (owner (? (pid sym))))
       -> (? (pair h2/H2Transport (pid GrpcTlsCtl))) (!io !actors !try)
-    (let ((w (xa-try (lambda () (spawn (lambda () (tls-writer-loop fd out nil)) nil)))))
+    (let ((w (xa-try (lambda ()
+                       (spawn (lambda () (progn (tls-watch-owner owner) (tls-writer-loop fd out nil owner))) nil)))))
       (if (not (and (vecp w) (eq (at w 0) 'ok)))
         (progn (tls-dir-wipe! out) (tls-dir-wipe! in) (net/acr-tcp-close fd) nil)
         (let* (((w-ctl (pid GrpcTlsCtl)) (at w 1))
                ((w-cmd (pid h2/H2TransportCmd)) (at w 1))
-               (r (xa-try (lambda () (spawn (lambda () (tls-reader-loop fd in "" raw client w-ctl)) nil)))))
+               (r (xa-try (lambda ()
+                            (spawn (lambda ()
+                                     (progn (tls-watch-owner owner) (tls-reader-loop fd in "" raw client w-ctl owner)))
+                                   nil)))))
           (if (not (and (vecp r) (eq (at r 0) 'ok)))
             (progn (tls-dir-wipe! out) (tls-dir-wipe! in) (net/acr-tcp-close fd) (sup/exit-actor w-cmd 'kill) nil)
             (cons (h2/H2ActorTransport (at r 1) w-cmd) w-ctl))))))
@@ -426,6 +446,12 @@
   ;; close. The reader starts with the ciphertext conn had already read ahead. TLSConnection carries
   ;; two Word64 structs with the high and low lanes at slots 1 and 2; preserve both if the caller has used TLS I/O.
   (def tls-split ((conn tls/TLSConnection)) -> (? (pair h2/H2Transport (pid GrpcTlsCtl))) (!io !actors !try)
+    (tls-split-owned conn nil))
+
+  ;; The same with an owner. When it ends, for whatever reason, the writer closes the socket and both actors wipe their
+  ;; keys and end, also when that happens before anybody has learned of them.
+  (def tls-split-owned ((conn tls/TLSConnection) (owner (? (pid sym))))
+      -> (? (pair h2/H2Transport (pid GrpcTlsCtl))) (!io !actors !try)
     (let ((owned (tls/acr-tls-handoff conn)))
       (if (null owned) nil
         (match owned
@@ -438,4 +464,4 @@
                   (in (if client s c))
                   (ready (if (tls/acr-tls-update-owed owned) (tls-write-update fd out nil (tls-until 1500)) out)))
              (if (null ready) (progn (tls-dir-wipe! out) (tls-dir-wipe! in) (net/acr-tcp-close fd) nil)
-               (tls-start-split fd ready in raw client)))))))))
+               (tls-start-split fd ready in raw client owner)))))))))

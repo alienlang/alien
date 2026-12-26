@@ -139,7 +139,7 @@
         (aln-job root "gates/w8_verify_neg_test" (list "--caps" "io,fs,fs-ro,exec") "main" "PASS w8_verify_neg_test" nil 240)
         (aln-job-opt root "gates/w8_verify_neg_test" "-O1" (list "--caps" "io,fs,fs-ro,exec") "main" "PASS w8_verify_neg_test" nil 240)
         (aln-job root "gates/w8_static_gates_test" (list "--caps" "fs-ro") "main" "42" nil 120)
-        (acr-job root "server/acr_web_test" "main" "42")
+        (aln-job root "server/acr_web_test" (list "--acr") "main" "42" nil 240)
         (acr-job root "server/web_life_test" "main" "42")
         (aln-job-opt root "server/web_life_test" "-O1" (list "--acr") "main" "42" nil 120)
         (acr-job root "server/proxy_unified_test" "main" "PASS proxy_unified_test")
