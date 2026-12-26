@@ -166,7 +166,7 @@ Green actors, gradual-to-strict types, machine-checked proofs, and 10-syntax ren
     - 14/14 C matrix (**13/14 `#1`**, **11/11** classic, `Havlak` sole `Active WIP`):
       - **1.74x** faster than Clang `-O3` (**1.98x** on the 11 classic benchmarks)
       - **1.66x** faster than GCC `-O3` (**1.88x** on the 11 classic benchmarks)
-    - vs [Rattle](bench/rattle/README.md): **1.60x** faster (`11/14 #1`, `3` Active WIP)
+    - On the 14 AWFY workloads, Alien is **1.772x** faster by geometric mean than the fastest [Rattle](bench/rattle/README.md) arm, with **14/14 wins**.
     - 11-workload multi-language matrix:
       - **1.46x** faster than C
       - **1.53x** faster than C++
@@ -204,7 +204,7 @@ Green actors, gradual-to-strict types, machine-checked proofs, and 10-syntax ren
     - **5.1x** fewer handwritten Lean 4 proof lines than C11
     - **53x** fewer manual hypotheses than C11
   - **271-module** compiler (**251** core + **20** ACR) targeting **[12 platforms](docs/multi-target.md#1-supported-targets--default-static-invariant)** at a [Stage-2 == Stage-3 fixed point](docs/language-intro.md#quickstart) (compiles itself twice into byte-identical binaries).
-- **Fast, Zero-Dependency Standard Library ([`lib/`](lib/README.md), 2,081 library modules across 38 core benchmark suites; 112 specialized scientific/engineering suites in [`alienlang/alien-sci`](https://github.com/alienlang/alien-sci)):**
+- **Fast, Zero-Dependency Standard Library ([`lib/`](lib/README.md), 2,098 library modules across 38 core benchmark suites; 112 specialized scientific/engineering suites in [`alienlang/alien-sci`](https://github.com/alienlang/alien-sci)):**
   - **Overall core stdlib ([`stdlib_summary.json`](bench/stdlib_summary.json), `34/34` native suites `#1`):**
     - **2.144x** geometric mean speedup over the fastest eligible native rival per workload (`min(C, Rust, Go)`)
     - **2.196x** vs C and native command-line tools
@@ -576,7 +576,7 @@ export function debitSafe(balance: bigint, spend: bigint): bigint {
   <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/ml-overview-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/ml-overview-4-light.svg"><img src="docs/assets/bench/ml-overview-4-light.svg" alt="Alien-ML diffusion, embedding, RecSys, vision-language and Whisper speedup vs the fastest rival" width="390"></picture>
 </p>
 
-**Active WIP (optimization in progress):** Every result where Alien trails is being worked on. Where Alien already leads on average, the goal is to close the trailing cells and broaden the lead. [What is trailing](docs/benchmarks.md#readme-overview-charts-sources-and-method)
+**Benchmark gaps:** The overview charts flag measured losses and near ties. See the [per-metric breakdown](docs/benchmarks.md#readme-overview-charts-sources-and-method).
 
 **Chart details:** Starred rows and the multi-GPU and training charts were measured on kernels that predate the Pure-Alien PTX port. [Sources and method](docs/benchmarks.md#readme-overview-charts-sources-and-method) | [A100 latency charts](docs/benchmarks.md#stack-charts-nvidia-a100-gpu-aliendb-alienweb--aliendw) | [Full ML scorecards](docs/benchmarks.md#5-alien-ml-benchmarks-vs-pytorch--quantized-inference)
 
@@ -1297,7 +1297,7 @@ def app_routes() -> res.Result[route.Router, web.Weberr]:
 
 ## 6. Database (AlienDB)
 
-**AlienDB ([`lib/db/`](lib/db/), 64 modules: 27 core/lite + 37 opt-in)** scales from a **32.6 KiB** gzipped embedded Wasm library (`10.08x` smaller than `sql.js`; `82.3 KiB` full multimodal) to multi-process `ALNR` TCP/mTLS clusters with 2PC, quorum replication, rolling membership, and HA Raft.
+**AlienDB ([`lib/db/`](lib/db/), 64 top-level modules: 27 core/lite + 37 opt-in)** scales from a **32.6 KiB** gzipped embedded Wasm library (`10.08x` smaller than `sql.js`; `82.3 KiB` full multimodal) to multi-process `ALNR` TCP/mTLS clusters with 2PC, quorum replication, rolling membership, and HA Raft.
 It executes **AlienQL (AQL)** natively over B+Tree, 4 KiB pager, columnar, HNSW, BM25, and `JSONB`/GIN storage (SQL is render-only for export).
 
 - **Transactional, cluster & bulk-ingest throughput ([full tables](docs/db-internals.md#11-head-to-head-benchmarks-7-databases--mobile-hardware)):**
