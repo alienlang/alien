@@ -154,6 +154,7 @@
       "tests/multi_target/aarch64/a64_rt_sys_gc_test.aln"
       "tests/multi_target/aarch64/a64_rt_poly_io_test.aln"
       "tests/multi_target/aarch64/a64_rt_par_r5_test.aln"
+      "tests/multi_target/aarch64/a64_rt_str_data_test.aln"
       "tests/multi_target/aarch64/a64_macho_short_tramp_test.aln"
       "tests/multi_target/aarch64/a64_p3_sched_abi_test.aln"
       "tests/multi_target/aarch64/a64_macho_compact_test.aln"

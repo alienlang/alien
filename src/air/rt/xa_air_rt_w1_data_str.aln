@@ -99,8 +99,15 @@
           (if (== (and wa 7) 2)
             (progn
               (if (== (and wb 7) 2)
-                (tailcall "rt_w1d_eq_bytes_val" (+ wa 14) (load i64 (i64->ptr (- wa 2)) 8)
-                  (+ wb 14) (load i64 (i64->ptr (- wb 2)) 8)))
+                (impl
+                  (aarch64-os (tailcall "rt_w1d_eq_bytes_val" (+ wa 14) (load i64 (i64->ptr (- wa 2)) 8)
+                                (+ wb 14) (load i64 (i64->ptr (- wb 2)) 8)))
+                  (aarch64
+                    (if (== wa wb) (ret (true)))
+                    (tailcall "rt_w1d_eq_bytes_val" (+ wa 14) (load i64 (i64->ptr wa) 6)
+                      (+ wb 14) (load i64 (i64->ptr wb) 6)))
+                  (portable (tailcall "rt_w1d_eq_bytes_val" (+ wa 14) (load i64 (i64->ptr (- wa 2)) 8)
+                              (+ wb 14) (load i64 (i64->ptr (- wb 2)) 8)))))
               (if (or (!= (and wb 7) 5) (!= (and (load i64 (i64->ptr (- wb 5)) 0) 248) 200))
                 (tailcall "rt_w1d_slice_eq_full" a b))
               (let ((spb ptr (i64->ptr (- wb 5))))
@@ -224,7 +231,8 @@
         (set! a (ptr+ a 32)) (set! b (ptr+ b 32)) (set! k (- k 1)))
       (ret (true)))))
 
-;; AArch64 NEON 16..32B return form and 32B/iter loop form for `a`/`b` and length `n`.
+;; AArch64 NEON 16..32B return form and 32B/iter loop form for `-Os`, plus straight-line `vxor`/`vor`/`vred or`
+;; 16..32B and 32..63B forms for `-O2` (zero SMAXV stall, zero loop on 32..63B).
 (def- xa-air-rt-w1d-eq-a64-parts ()
   (cons
     '(ret (select (== (vred max (vadd (veq (vload (vec i8 16) a 0) (vload (vec i8 16) b 0))
@@ -240,6 +248,18 @@
            (ret (nil)))
         (set! a (ptr+ a 32)) (set! b (ptr+ b 32)) (set! k (- k 1)))
       (ret (true)))))
+
+;; AArch64 `-O2` branchless `vxor`/`vor`/`vred or` NEON equality forms for 16..32B (car) and 32..63B (cdr).
+(def- xa-air-rt-w1d-eq-a64-o2-parts ()
+  (cons
+    '(ret (select (== (vred or (vor (vxor (vload (vec i64 2) a 0) (vload (vec i64 2) b 0))
+                                    (vxor (vload (vec i64 2) a (- n 16)) (vload (vec i64 2) b (- n 16))))) 0)
+            (true) (nil)))
+    '(ret (select (== (vred or (vor (vor (vxor (vload (vec i64 2) a 0) (vload (vec i64 2) b 0))
+                                         (vxor (vload (vec i64 2) a 16) (vload (vec i64 2) b 16)))
+                                    (vor (vxor (vload (vec i64 2) a (- n 32)) (vload (vec i64 2) b (- n 32)))
+                                         (vxor (vload (vec i64 2) a (- n 16)) (vload (vec i64 2) b (- n 16)))))) 0)
+            (true) (nil)))))
 
 ;; Part 3 of the Group C slice/string routine bundle (`rt_str_range_eq` .. `rt_str_range_to_sym`).
 (def- xa-air-rt-w1d-slice-part-03 ()
@@ -306,6 +326,7 @@
 ;; `rt_b_string_eq_at`, inline < 16B and 16..32B SIMD checks, tailcalling `rt_w1d_eq_bytes_val` for > 32B.
 (def- xa-air-rt-w1d-slice-part-04a ()
   (let ((a64 (xa-air-rt-w1d-eq-a64-parts))
+        (a64-o2 (xa-air-rt-w1d-eq-a64-o2-parts))
         (eq16 '(ret (select (== (and (vmask (veq (vload (vec i8 16) a 0) (vload (vec i8 16) b 0)))
                                      (vmask (veq (vload (vec i8 16) a (- n 16)) (vload (vec i8 16) b (- n 16))))) 65535)
                               (true) (nil)))))
@@ -321,16 +342,18 @@
                    (n i64 (load i64 (i64->ptr wsub) 6)))
               (if (or (< slen n) (u> i (- slen n))) (ret (nil)))
               (let ((a ptr (i64->ptr (+ ws (+ i 14)))) (b ptr (i64->ptr (+ wsub 14))))
-                (if (< n 16) __SHORT_EQ__) (if (<= n 32) (impl (x86-64 __EQ16__) (aarch64 __A64_16__)))
+                (if (< n 16) __SHORT_EQ__)
+                (if (<= n 32) (impl (x86-64 __EQ16__) (aarch64-os __A64_16__) (aarch64 __A64_O2_16__)))
                 (tailcall "rt_w1d_eq_bytes_val" (+ ws (+ i 14)) n (+ wsub 14) n))))))
       (list
         (cons '__SHORT_EQ__ (cons 'progn (xa-air-rt-w1d-short-eq 'n))) (cons '__EQ16__ eq16)
-        (cons '__A64_16__ (car a64))))))
+        (cons '__A64_16__ (car a64)) (cons '__A64_O2_16__ (car a64-o2))))))
 
 ;; Part 4b of the Group C slice/string routine bundle assembled by xa-air-rt-w1d-slice-routines:
-;; `rt_w1d_eq_bytes_val`, with straight-line 16..32B and prefix-first 32B SSE2/NEON matching.
+;; `rt_w1d_eq_bytes_val`, with straight-line 16..32B and 32..63B NEON matching on AArch64 `-O2`.
 (def- xa-air-rt-w1d-slice-part-04b ()
   (let ((a64 (xa-air-rt-w1d-eq-a64-parts))
+        (a64-o2 (xa-air-rt-w1d-eq-a64-o2-parts))
         (short (cons 'let (cons '((a ptr (i64->ptr pa)) (b ptr (i64->ptr pb))) (xa-air-rt-w1d-short-eq 'n)))))
     (xa-air-rt-pal-ffi-sub
       '(
@@ -346,14 +369,14 @@
               (if (>= n 16)
                 (let ((a ptr (i64->ptr pa)) (b ptr (i64->ptr pb)))
                   (if (>= n 64) (tailcall "rt_w1x_eq_bytes_avx_val" a b n))
-                  (if (>= n 32) __A64_32__) __A64_16__))
+                  (if (>= n 32) __A64_O2_32__) __A64_O2_16__))
               __SHORT_EQ__)
             (portable (ret (if (!= (call "rt_w1d_eq_bytes_raw" pa n pb lb) 0) (true) (nil)))))))
       (list
         (cons '__SHORT_EQ__ short)
         (cons '__X64_LET__ (cons 'let (cons '((a ptr (i64->ptr pa)) (b ptr (i64->ptr pb))) (xa-air-rt-w1d-eq-x64-16))))
-        (cons '__A64_32__ (cdr a64))
-        (cons '__A64_16__ (car a64))))))
+        (cons '__A64_32__ (cdr a64)) (cons '__A64_16__ (car a64))
+        (cons '__A64_O2_32__ (cdr a64-o2)) (cons '__A64_O2_16__ (car a64-o2))))))
 
 ;; Part 5 of the Group C slice/string routine bundle assembled by xa-air-rt-w1d-slice-routines:
 ;; `rt_w1d_string_eq_at_full` .. `rt_w1d_sfind_verify_resume` (4 routines), verbatim in template order.
@@ -379,22 +402,41 @@
   )))))")
     (parse-s "rt_w1d_sfind_tail" ((hp ptr) (np ptr) ($x7 si lim nlen)) (val) (attrs noguard)
       "(routine\"rt_w1d_sfind_tail\"((hp ptr)(np ptr)($x7 si lim nlen))val($x8(li(- nlen 1)c0($x5 np 0)clast
-  ($x5 np li)pos si)(while(<= pos lim)($x11(and(==($x5 hp pos)c0)(==($x5 hp(+ pos li))clast))($x14(== li 1)(
-  fix-word(shl pos 3)))(tailcall\"rt_w1d_sfind_verify_resume\"hp np pos lim(+ li 1)1 1))($x23 pos 1))(ret(
-  i64->val -8))))")
+  ($x5 np li)pos si)(impl(aarch64-os(while(<= pos lim)($x11(and(==($x5 hp pos)c0)(==($x5 hp(+ pos li))clast))
+  ($x14(== li 1)(fix-word(shl pos 3)))(tailcall\"rt_w1d_sfind_verify_resume\"hp np pos lim(+ li 1)1 1))($x23
+  pos 1)))(aarch64(while(<= pos lim)($x11(and(==($x5 hp pos)c0)(==($x5 hp(+ pos li))clast))($x14(== li 1)(
+  fix-word(shl pos 3)))(if(<= nlen 16)(let((cand ptr(ptr+ hp pos)))($x14(if(== nlen 3)(==($x5 cand 1)($x5 np
+  1))(if(<= nlen 7)(and(==($x29 cand 0)($x29 np 0))(==($x29 cand(- nlen 4))($x29 np(- nlen 4))))(and(==(load
+  i64 cand 0)(load i64 np 0))(==(load i64 cand(- nlen 8))(load i64 np(- nlen 8))))))(fix-word(shl pos 3))))(
+  tailcall\"rt_w1d_sfind_verify_resume\"hp np pos lim(+ li 1)1 1)))($x23 pos 1)))(portable(while(<= pos lim)(
+  $x11(and(==($x5 hp pos)c0)(==($x5 hp(+ pos li))clast))($x14(== li 1)(fix-word(shl pos 3)))(tailcall
+  \"rt_w1d_sfind_verify_resume\"hp np pos lim(+ li 1)1 1))($x23 pos 1))))(ret(i64->val -8))))")
     (parse-s "rt_w1d_sfind_verify_resume" ((hp ptr) (np ptr) ($x7 pos lim nlen m_in step)) (val) (attrs noguard)
       "(routine\"rt_w1d_sfind_verify_resume\"((hp ptr)(np ptr)($x7 pos lim nlen m_in step))val($x9(last_idx(
-  - nlen 1)mm m_in work 0 wlim(select(>= step 16)(shl step 2)256))(while(!= mm 0)(let*((off i64(ctz mm))(
-  cand ptr(ptr+ hp(+ pos off)))(j i64 1))(while(and(<=(+ j 8)last_idx)(==(load i64 cand j)(load i64 np j)))(
-  $x23 j 8))($x15(and(<=(+ j 4)last_idx)(==($x29 cand j)($x29 np j)))j(+ j 4))(while(and(< j last_idx)(==(
-  $x5 cand j)($x5 np j)))($x23 j 1))($x14(== j last_idx)(fix-word(shl(+ pos off)3)))($x23 work j)($x16(>
-  work wlim)\"rt_w1d_sfind_twoway\"hp np(+(+ pos off)1)lim nlen))(set! mm(and mm(- mm 1))))($x9(nxt(+ pos
-  step))($x14(> nxt lim)(i64->val -8))($x9(span(- lim nxt))(impl(x86-64($x16(and(>= span 31)(!=($x6(sym-addr
-  \"rt_has_avx2_fma\")0)0))\"rt_w1d_sfind_avx2\"hp np nxt lim nlen)($x16(>= span 15)\"rt_w1d_sfind_sse2\"hp
-  np nxt lim nlen)($x16(>= span 7)\"rt_w1d_sfind_tail8\"hp np nxt lim nlen)(tailcall\"rt_w1d_sfind_tail\"hp
-  np nxt lim nlen))(aarch64($x16(>= span 15)\"rt_w1d_sfind_neon\"hp np nxt lim nlen)($x16(>= span 7)
-  \"rt_w1d_sfind_tail8\"hp np nxt lim nlen)(tailcall\"rt_w1d_sfind_tail\"hp np nxt lim nlen))(portable(
-  tailcall\"rt_w1d_sfind_swar\"hp np nxt lim nlen)))))))")))
+  - nlen 1)mm m_in work 0 wlim(select(>= step 16)(shl step 2)256))(impl(aarch64-os(while(!= mm 0)(let*((off
+  i64(ctz mm))(cand ptr(ptr+ hp(+ pos off)))(j i64 1))(while(and(<=(+ j 8)last_idx)(==(load i64 cand j)(load
+  i64 np j)))($x23 j 8))($x15(and(<=(+ j 4)last_idx)(==($x29 cand j)($x29 np j)))j(+ j 4))(while(and(< j
+  last_idx)(==($x5 cand j)($x5 np j)))($x23 j 1))($x14(== j last_idx)(fix-word(shl(+ pos off)3)))($x23 work j
+  )($x16(> work wlim)\"rt_w1d_sfind_twoway\"hp np(+(+ pos off)1)lim nlen))(set! mm(and mm(- mm 1)))))(aarch64
+  (if(<= nlen 16)(while(!= mm 0)(let*((off i64(ctz mm))(cand ptr(ptr+ hp(+ pos off))))($x14(if(<= nlen 3)(or
+  (== nlen 2)(==($x5 cand 1)($x5 np 1)))(if(<= nlen 7)(and(==($x29 cand 0)($x29 np 0))(==($x29 cand(- nlen 4)
+  )($x29 np(- nlen 4))))(and(==(load i64 cand 0)(load i64 np 0))(==(load i64 cand(- nlen 8))(load i64 np(-
+  nlen 8))))))(fix-word(shl(+ pos off)3)))($x23 work last_idx)($x16(> work wlim)\"rt_w1d_sfind_twoway\"hp np(
+  +(+ pos off)1)lim nlen))(set! mm(and mm(- mm 1))))(while(!= mm 0)(let*((off i64(ctz mm))(cand ptr(ptr+ hp(+
+  pos off)))(j i64 0)(ok i64 1))(while(<=(+ j 16)last_idx)(if(!=(vred or(vxor(vload(vec i64 2)cand j)(vload(
+  vec i64 2)np j)))0)(progn(set! ok 0)(break)))($x23 j 16))(if(and(!= ok 0)(==(vred or(vxor(vload(vec i64 2)
+  cand(- last_idx 16))(vload(vec i64 2)np(- last_idx 16))))0))(ret(fix-word(shl(+ pos off)3))))($x23 work(+ j
+  16))($x16(> work wlim)\"rt_w1d_sfind_twoway\"hp np(+(+ pos off)1)lim nlen))(set! mm(and mm(- mm 1))))))(
+  portable(while(!= mm 0)(let*((off i64(ctz mm))(cand ptr(ptr+ hp(+ pos off)))(j i64 1))(while(and(<=(+ j 8)
+  last_idx)(==(load i64 cand j)(load i64 np j)))($x23 j 8))($x15(and(<=(+ j 4)last_idx)(==($x29 cand j)($x29
+  np j)))j(+ j 4))(while(and(< j last_idx)(==($x5 cand j)($x5 np j)))($x23 j 1))($x14(== j last_idx)(
+  fix-word(shl(+ pos off)3)))($x23 work j)($x16(> work wlim)\"rt_w1d_sfind_twoway\"hp np(+(+ pos off)1)lim
+  nlen))(set! mm(and mm(- mm 1))))))($x9(nxt(+ pos step))($x14(> nxt lim)(i64->val -8))($x9(span(- lim nxt))(
+  impl(x86-64($x16(and(>= span 31)(!=($x6(sym-addr\"rt_has_avx2_fma\")0)0))\"rt_w1d_sfind_avx2\"hp np nxt lim
+  nlen)($x16(>= span 15)\"rt_w1d_sfind_sse2\"hp np nxt lim nlen)($x16(>= span 7)\"rt_w1d_sfind_tail8\"hp np
+  nxt lim nlen)(tailcall\"rt_w1d_sfind_tail\"hp np nxt lim nlen))(aarch64($x16(>= span 15)
+  \"rt_w1d_sfind_neon\"hp np nxt lim nlen)($x16(>= span 7)\"rt_w1d_sfind_tail8\"hp np nxt lim nlen)(tailcall
+  \"rt_w1d_sfind_tail\"hp np nxt lim nlen))(portable(tailcall\"rt_w1d_sfind_swar\"hp np nxt lim nlen)))))))")))
 
 ;; Part 6a of the Group C slice/string routine bundle assembled by xa-air-rt-w1d-slice-routines:
 ;; `rt_w1d_sfind_sse2` (moved `rt_w1d_sfind_tail8` to xa-air-rt-w1d-poly-part-20 to keep shard LOC < 3000).
@@ -449,20 +491,32 @@
   pos(-(ptr->i64 cur0)(ptr->i64 hp)))($x14(> pos lim)(i64->val -8))(tailcall\"rt_w1d_sfind_tail\"hp np pos
   lim nlen))))(aarch64(if(<(- lim si)15)(tailcall\"rt_w1d_sfind_tail\"hp np si lim nlen))(let*((cur0 ptr(
   ptr+ hp si))(cur1 ptr(ptr+ cur0(- nlen 1)))(end16 i64(+(ptr->i64 hp)(- lim 15)))(vc0(vec i8 16)(vbcast(
-  vec i8 16)($x5 np 0)))(vcl(vec i8 16)(vbcast(vec i8 16)($x5 np(- nlen 1)))))(if(u<=(+(ptr->i64 cur0)16)
-  end16)($x9(end32(- end16 16))(while(u<=(ptr->i64 cur0)end32)(let*((h0(vec i8 16)(vand(veq(vload(vec i8 16)
+  vec i8 16)($x5 np 0)))(vcl(vec i8 16)(vbcast(vec i8 16)($x5 np(- nlen 1)))))(if(u<=(+(ptr->i64 cur0)48)
+  end16)($x9(end64(- end16 48))(while(u<=(ptr->i64 cur0)end64)(let*((h0(vec i8 16)(vand(veq(vload(vec i8 16)
   cur0 0)vc0)(veq(vload(vec i8 16)cur1 0)vcl)))(h1(vec i8 16)(vand(veq(vload(vec i8 16)cur0 16)vc0)(veq(
-  vload(vec i8 16)cur1 16)vcl))))($x12(vred min(vor h0 h1))($x9(m(or(vmask h0)(shl(vmask h1)16))pos(-(
-  ptr->i64 cur0)(ptr->i64 hp)))($x14(== nlen 2)(fix-word(shl(+ pos(ctz m))3)))(tailcall
-  \"rt_w1d_sfind_verify_resume\"hp np pos lim nlen m 32))))($x10 cur0(ptr+ cur0 32)cur1(ptr+ cur1 32)))))(if
-  (u<=(ptr->i64 cur0)end16)(progn(let((h(vec i8 16)(vand(veq(vload(vec i8 16)cur0 0)vc0)(veq(vload(vec i8 16
-  )cur1 0)vcl))))($x12(vred min h)($x9(m(vmask h)pos(-(ptr->i64 cur0)(ptr->i64 hp)))($x14(== nlen 2)(
-  fix-word(shl(+ pos(ctz m))3)))(tailcall\"rt_w1d_sfind_verify_resume\"hp np pos lim nlen m 16))))($x10 cur0
-  (ptr+ cur0 16)cur1(ptr+ cur1 16))))($x9(pos(-(ptr->i64 cur0)(ptr->i64 hp))last(- lim 15))(if(<= pos lim)(
-  let((h(vec i8 16)(vand(veq(vload(vec i8 16)hp last)vc0)(veq(vload(vec i8 16)hp(+ last(- nlen 1)))vcl))))(
-  $x12(vred min h)($x9(m(shr(vmask h)(- pos last)))($x11(!= m 0)($x14(== nlen 2)(fix-word(shl(+ pos(ctz m))
-  3)))(tailcall\"rt_w1d_sfind_verify_resume\"hp np pos lim nlen m 16))))))(ret(i64->val -8)))))(portable(
-  tailcall\"rt_w1d_sfind_tail\"hp np si lim nlen))))")
+  vload(vec i8 16)cur1 16)vcl)))(h01(vec i8 16)(vor h0 h1))(h2(vec i8 16)(vand(veq(vload(vec i8 16)cur0 32)
+  vc0)(veq(vload(vec i8 16)cur1 32)vcl)))(h3(vec i8 16)(vand(veq(vload(vec i8 16)cur0 48)vc0)(veq(vload(vec
+  i8 16)cur1 48)vcl)))(h23(vec i8 16)(vor h2 h3)))($x12(vred min(vor h01 h23))($x9(pos(-(ptr->i64 cur0)(
+  ptr->i64 hp)))($x12(vred min h01)($x12(vred min h0)($x9(m(vmask h0))($x14(== nlen 2)(fix-word(shl(+ pos(
+  ctz m))3)))(tailcall\"rt_w1d_sfind_verify_resume\"hp np pos lim nlen m 16))($x9(m(vmask h1)p1(+ pos 16))(
+  $x14(== nlen 2)(fix-word(shl(+ p1(ctz m))3)))(tailcall\"rt_w1d_sfind_verify_resume\"hp np p1 lim nlen m 16
+  )))($x12(vred min h2)($x9(m(vmask h2)p2(+ pos 32))($x14(== nlen 2)(fix-word(shl(+ p2(ctz m))3)))(tailcall
+  \"rt_w1d_sfind_verify_resume\"hp np p2 lim nlen m 16))($x9(m(vmask h3)p3(+ pos 48))($x14(== nlen 2)(
+  fix-word(shl(+ p3(ctz m))3)))(tailcall\"rt_w1d_sfind_verify_resume\"hp np p3 lim nlen m 16)))))))($x10 cur0(
+  ptr+ cur0 64)cur1(ptr+ cur1 64)))))(if(u<=(+(ptr->i64 cur0)16)end16)(progn(let*((h0(vec i8 16)(vand(veq(
+  vload(vec i8 16)cur0 0)vc0)(veq(vload(vec i8 16)cur1 0)vcl)))(h1(vec i8 16)(vand(veq(vload(vec i8 16)cur0
+  16)vc0)(veq(vload(vec i8 16)cur1 16)vcl))))($x12(vred min(vor h0 h1))($x9(pos(-(ptr->i64 cur0)(ptr->i64 hp
+  )))($x12(vred min h0)($x9(m(vmask h0))($x14(== nlen 2)(fix-word(shl(+ pos(ctz m))3)))(tailcall
+  \"rt_w1d_sfind_verify_resume\"hp np pos lim nlen m 16))($x9(m(vmask h1)p1(+ pos 16))($x14(== nlen 2)(
+  fix-word(shl(+ p1(ctz m))3)))(tailcall\"rt_w1d_sfind_verify_resume\"hp np p1 lim nlen m 16))))))($x10 cur0(
+  ptr+ cur0 32)cur1(ptr+ cur1 32))))(if(u<=(ptr->i64 cur0)end16)(progn(let((h(vec i8 16)(vand(veq(vload(vec
+  i8 16)cur0 0)vc0)(veq(vload(vec i8 16)cur1 0)vcl))))($x12(vred min h)($x9(m(vmask h)pos(-(ptr->i64 cur0)(
+  ptr->i64 hp)))($x14(== nlen 2)(fix-word(shl(+ pos(ctz m))3)))(tailcall\"rt_w1d_sfind_verify_resume\"hp np
+  pos lim nlen m 16))))($x10 cur0(ptr+ cur0 16)cur1(ptr+ cur1 16))))($x9(pos(-(ptr->i64 cur0)(ptr->i64 hp))
+  last(- lim 15))(if(<= pos lim)(let((h(vec i8 16)(vand(veq(vload(vec i8 16)hp last)vc0)(veq(vload(vec i8 16
+  )hp(+ last(- nlen 1)))vcl))))($x12(vred min h)($x9(m(shr(vmask h)(- pos last)))($x11(!= m 0)($x14(== nlen
+  2)(fix-word(shl(+ pos(ctz m))3)))(tailcall\"rt_w1d_sfind_verify_resume\"hp np pos lim nlen m 16))))))(ret(
+  i64->val -8)))))(portable(tailcall\"rt_w1d_sfind_tail\"hp np si lim nlen))))")
     (parse-s "rt_w1d_sfind_swar" ((hp ptr) (np ptr) ($x7 si lim nlen)) (val) (attrs noguard)
       "(routine\"rt_w1d_sfind_swar\"((hp ptr)(np ptr)($x7 si lim nlen))->(val)(attrs noguard)($x8(c0($x5 np
   0)swar_lim(- lim 7)pos si)(if(<= pos swar_lim)($x8(last_idx(- nlen 1)clast($x5 np last_idx)ones
@@ -799,7 +853,10 @@
                   (dp ptr (i64->ptr (+ cur 16)))
                   (wi i64 (val->i64 init)))
               (store i64 pp 0 (or (shl totb 8) 104)) (store i64 pp 8 n)
-              (if (>= n 24) (tailcall "rt_w1x_fill64" dp n wi (i64->val (or cur 5))))
+              (impl
+                (aarch64-os (if (>= n 24) (tailcall "rt_w1x_fill64" dp n wi (i64->val (or cur 5)))))
+                (aarch64 (if (>= n 8) (tailcall "rt_w1x_fill64" dp n wi (i64->val (or cur 5)))))
+                (portable (if (>= n 24) (tailcall "rt_w1x_fill64" dp n wi (i64->val (or cur 5))))))
               (let ((k i64 n))
                 (while (>= k 8)
                   (store i64 dp 0 wi) (store i64 dp 8 wi) (store i64 dp 16 wi) (store i64 dp 24 wi)
@@ -1210,29 +1267,33 @@
       (ret (* a b)))
     (parse-s "rt_w1d_u8_move" (($x7 d s n)) nil (attrs noguard)
       "(routine\"rt_w1d_u8_move\"(($x7 d s n))->()(attrs noguard)(if(or(== d s)(== n 0))(ret))($x11(or(u<=(+
-  s n)d)(u<=(+ d n)s))(impl(aarch64-os(memcpy(i64->ptr d)(i64->ptr s)n))(aarch64(if(u>= n 64)(tailcall
-  \"rt_w1f_u8_copy_avx\"d s n)(memcpy(i64->ptr d)(i64->ptr s)n)))(portable(memcpy(i64->ptr d)(i64->ptr s)n))
-  )(ret))(if(u< d s)($x9(gap(- s d)i 0)(if(u>= gap 64)(while(u< i n)($x9(k(if(u< gap(- n i))gap(- n i)))(
-  impl(aarch64-os(memcpy(i64->ptr(+ d i))(i64->ptr(+ s i))k))(aarch64(if(u>= k 64)(call-void
-  \"rt_w1f_u8_copy_avx\"(+ d i)(+ s i)k)(memcpy(i64->ptr(+ d i))(i64->ptr(+ s i))k)))(portable(memcpy(
-  i64->ptr(+ d i))(i64->ptr(+ s i))k)))($x23 i k)))(progn(impl(aarch64-os(progn))(aarch64(while(u<=(+ i 16)n
-  )(vstore(vec i8 16)(i64->ptr(+ d i))0(vload(vec i8 16)(i64->ptr(+ s i))0))($x23 i 16)))(portable(progn)))(
-  while(u<=(+ i 8)n)($x45(+ d i)0($x6(+ s i)0))($x23 i 8))(while(u< i n)(store i8(i64->ptr(+ d i))0(load i8(
-  i64->ptr(+ s i))0))($x23 i 1)))))($x9(gap(- d s)j n)(if(u>= gap 64)(while(u> j 0)($x9(k(if(u< gap j)gap j)
-  )($x24 j k)(impl(aarch64-os(memcpy(i64->ptr(+ d j))(i64->ptr(+ s j))k))(aarch64(if(u>= k 64)(call-void
-  \"rt_w1f_u8_copy_avx\"(+ d j)(+ s j)k)(memcpy(i64->ptr(+ d j))(i64->ptr(+ s j))k)))(portable(memcpy(
-  i64->ptr(+ d j))(i64->ptr(+ s j))k)))))(progn(impl(aarch64-os(progn))(aarch64(while(u>= j 16)($x24 j 16)(
-  vstore(vec i8 16)(i64->ptr(+ d j))0(vload(vec i8 16)(i64->ptr(+ s j))0))))(portable(progn)))(while(u>= j 8
-  )($x24 j 8)($x45(+ d j)0($x6(+ s j)0)))(while(u> j 0)($x24 j 1)(store i8(i64->ptr(+ d j))0(load i8(
-  i64->ptr(+ s j))0)))))))(ret))")
+  s n)d)(u<=(+ d n)s))(impl(aarch64-os(memcpy(i64->ptr d)(i64->ptr s)n))(aarch64(tailcall
+  \"rt_w1f_u8_copy_fast\"d s n))(portable(memcpy(i64->ptr d)(i64->ptr s)n)))(ret))(if(u< d s)($x9(gap(- s d)
+  i 0)(if(u>= gap 64)(while(u< i n)($x9(k(if(u< gap(- n i))gap(- n i)))(impl(aarch64-os(memcpy(i64->ptr(+ d i
+  ))(i64->ptr(+ s i))k))(aarch64(call-void\"rt_w1f_u8_copy_fast\"(+ d i)(+ s i)k))(portable(memcpy(i64->ptr(+
+  d i))(i64->ptr(+ s i))k)))($x23 i k)))(progn(impl(aarch64-os(progn))(aarch64(if(u>= gap 32)(while(u<=(+ i
+  32)n)(let((v0(vec i8 16)(vload(vec i8 16)(i64->ptr(+ s i))0))(v1(vec i8 16)(vload(vec i8 16)(i64->ptr(+ s i
+  ))16)))(vstore(vec i8 16)(i64->ptr(+ d i))0 v0)(vstore(vec i8 16)(i64->ptr(+ d i))16 v1))($x23 i 32)))(
+  while(u<=(+ i 16)n)(vstore(vec i8 16)(i64->ptr(+ d i))0(vload(vec i8 16)(i64->ptr(+ s i))0))($x23 i 16)))(
+  portable(progn)))(while(u<=(+ i 8)n)($x45(+ d i)0($x6(+ s i)0))($x23 i 8))(while(u< i n)(store i8(i64->ptr(
+  + d i))0(load i8(i64->ptr(+ s i))0))($x23 i 1)))))($x9(gap(- d s)j n)(if(u>= gap 64)(while(u> j 0)($x9(k(if
+  (u< gap j)gap j))($x24 j k)(impl(aarch64-os(memcpy(i64->ptr(+ d j))(i64->ptr(+ s j))k))(aarch64(call-void
+  \"rt_w1f_u8_copy_fast\"(+ d j)(+ s j)k))(portable(memcpy(i64->ptr(+ d j))(i64->ptr(+ s j))k)))))(progn(impl
+  (aarch64-os(progn))(aarch64(if(u>= gap 32)(while(u>= j 32)($x24 j 32)(let((v0(vec i8 16)(vload(vec i8 16)(
+  i64->ptr(+ s j))0))(v1(vec i8 16)(vload(vec i8 16)(i64->ptr(+ s j))16)))(vstore(vec i8 16)(i64->ptr(+ d j)
+  )0 v0)(vstore(vec i8 16)(i64->ptr(+ d j))16 v1))))(while(u>= j 16)($x24 j 16)(vstore(vec i8 16)(i64->ptr(+
+  d j))0(vload(vec i8 16)(i64->ptr(+ s j))0))))(portable(progn)))(while(u>= j 8)($x24 j 8)($x45(+ d j)0($x6(
+  + s j)0)))(while(u> j 0)($x24 j 1)(store i8(i64->ptr(+ d j))0(load i8(i64->ptr(+ s j))0)))))))(ret))")
     (parse-s "rt_w1d_blit2d_rows" (($x7 dp dst sp sst w rows)) () (attrs noguard)
       "(routine\"rt_w1d_blit2d_rows\"(($x7 dp dst sp sst w rows))->()(attrs noguard)($x13 dst($x9(s1(+ sp(*(
-  - rows 1)sst)))(impl(aarch64($x16(u>= w 32)\"rt_w1f_u8_copy_avx\"dp s1 w))(portable($x16(and(u>= w 32)(!=($x6(
-  sym-addr\"rt_has_avx2_fma\")0)0))\"rt_w1f_u8_copy_avx\"dp s1 w)))(memcpy(i64->ptr dp)(i64->ptr s1)w)(ret)))(
-  let((k i64(if(u< dst w)dst w)))(impl(aarch64($x16(u>= k 32)\"rt_w1f_blit2d_rows_avx\"dp dst sp sst w rows))(
-  portable($x16(and(u>= k 32)(!=($x6(sym-addr\"rt_has_avx2_fma\")0)0))\"rt_w1f_blit2d_rows_avx\"dp dst sp sst w
-  rows)))($x9(r rows d dp s sp)(while(> r 1)(memcpy(i64->ptr d)(i64->ptr s)k)($x23 d dst)($x23 s sst)($x24 r 1
-  ))(memcpy(i64->ptr d)(i64->ptr s)w)))(ret))")
+  - rows 1)sst)))(impl(aarch64-os($x16(u>= w 32)\"rt_w1f_u8_copy_avx\"dp s1 w))(aarch64($x16(u>= w 16)
+  \"rt_w1f_u8_copy_avx\"dp s1 w))(portable($x16(and(u>= w 32)(!=($x6(sym-addr\"rt_has_avx2_fma\")0)0))
+  \"rt_w1f_u8_copy_avx\"dp s1 w)))(memcpy(i64->ptr dp)(i64->ptr s1)w)(ret)))(let((k i64(if(u< dst w)dst w)))(
+  impl(aarch64-os($x16(u>= k 32)\"rt_w1f_blit2d_rows_avx\"dp dst sp sst w rows))(aarch64($x16(u>= k 16)
+  \"rt_w1f_blit2d_rows_avx\"dp dst sp sst w rows))(portable($x16(and(u>= k 32)(!=($x6(sym-addr
+  \"rt_has_avx2_fma\")0)0))\"rt_w1f_blit2d_rows_avx\"dp dst sp sst w rows)))($x9(r rows d dp s sp)(while(> r 1
+  )(memcpy(i64->ptr d)(i64->ptr s)k)($x23 d dst)($x23 s sst)($x24 r 1))(memcpy(i64->ptr d)(i64->ptr s)w)))(
+  ret))")
     (parse-s "rt_w1d_blit2d_self" ((d val) ($x7 doff soff st w rows)) (val) (attrs noguard)
       "(routine\"rt_w1d_blit2d_self\"((d val)($x7 doff soff st w rows))val(if(u<= st w)(call-void
   \"rt_w1d_u8_move\"(+(val->i64 d)(+ 11 doff))(+(val->i64 d)(+ 11 soff))($x22(- rows 1)st w))(if(u< doff
@@ -1441,7 +1502,10 @@
              (base i64 (and (+ 23 (shl n 2)) -8))
              (p i64 (call "rt_w1d_vec_alloc" base 184 n))
              (c i64 (or p 5)))
-        (memcpy (i64->ptr (+ p 16)) (i64->ptr (+ (- (val->i64 g) 5) 16)) (- base 16))
+        (impl
+          (aarch64-os (memcpy (i64->ptr (+ p 16)) (i64->ptr (+ (- (val->i64 g) 5) 16)) (- base 16)))
+          (aarch64 (if (> (- base 16) 0) (call-void "rt_w1f_u8_copy_fast" (+ p 16) (+ (- (val->i64 g) 5) 16) (- base 16))))
+          (portable (memcpy (i64->ptr (+ p 16)) (i64->ptr (+ (- (val->i64 g) 5) 16)) (- base 16))))
         (if (== (call "rt_w1d_rng_run" c (sar (val->i64 ob_v) 3) (sar (val->i64 mt_v) 3) (val->i64 s) (sar (val->i64 b_v) 3)
                   (load f64 (i64->ptr (val->i64 qadd)) 3) (val->i64 fl) (sar (val->i64 dim_v) 3) (sar (val->i64 rs_v) 3)
                   (sar (val->i64 mc_v) 3)) 0)
@@ -1621,13 +1685,23 @@
       (ret res))
     (list (cons '__CND__ cnd))))
 
-;; Emits the single-segment 3-way memcpy / `rt_w1d_vecx_fin` copy dispatch for `vec-push` and `vec-sub`.
+;; Emits the single-segment 3-way memcpy / `rt_w1d_vecx_fin` copy dispatch for `vec-push` and `vec-sub`
+;; (NEON `rt_w1f_u8_copy_fast` on AArch64 `-O2`).
 (def- xa-air-rt-w1d-vecx-copy1 (src nb)
   (xa-air-rt-pal-ffi-sub
-    '(if (u< (- __NB__ 1) 255) (memcpy (i64->ptr (+ p 16)) (i64->ptr __SRC__) __NB__)
-      (if (u< (- __NB__ 256) 192)
-         (tailcall "rt_w1d_vecx_fin" (i64->val (or p 5)) __SRC__ __NB__ 0 0)
-         (if (> __NB__ 0) (memcpy (i64->ptr (+ p 16)) (i64->ptr __SRC__) __NB__))))
+    '(impl
+       (aarch64-os
+         (if (u< (- __NB__ 1) 255) (memcpy (i64->ptr (+ p 16)) (i64->ptr __SRC__) __NB__)
+           (if (u< (- __NB__ 256) 192)
+              (tailcall "rt_w1d_vecx_fin" (i64->val (or p 5)) __SRC__ __NB__ 0 0)
+              (if (> __NB__ 0) (memcpy (i64->ptr (+ p 16)) (i64->ptr __SRC__) __NB__)))))
+       (aarch64
+         (if (> __NB__ 0) (call-void "rt_w1f_u8_copy_fast" (+ p 16) __SRC__ __NB__)))
+       (portable
+         (if (u< (- __NB__ 1) 255) (memcpy (i64->ptr (+ p 16)) (i64->ptr __SRC__) __NB__)
+           (if (u< (- __NB__ 256) 192)
+              (tailcall "rt_w1d_vecx_fin" (i64->val (or p 5)) __SRC__ __NB__ 0 0)
+              (if (> __NB__ 0) (memcpy (i64->ptr (+ p 16)) (i64->ptr __SRC__) __NB__))))))
     (list (cons '__SRC__ src) (cons '__NB__ nb))))
 
 ;; Emits the cross-target fast byte copy for frameless nursery vecx fast paths (`rt_b_vecx_{append,push,sub}`).
@@ -1719,13 +1793,25 @@
                   (pp ptr (i64->ptr p)) (oa i64 (- (val->i64 a) 5)) (ob i64 (- (val->i64 b) 5))
                   (ba i64 (shl na sh)) (bb i64 (shl nb sh)))
                 (if (and (!= sub 104) (> n 0)) (store i64 pp (- base 8) 0))
-                (if (or (u< (- ba 256) 192) (u< (- bb 256) 192))
-                (tailcall "rt_w1d_vecx_fin" (i64->val (or p 5)) (+ oa 16) ba (+ ob 16) bb)
-                (progn
-                  (if (> ba 0) (memcpy (i64->ptr (+ p 16)) (i64->ptr (+ oa 16)) ba))
-                  (if (> bb 0) (memcpy (i64->ptr (+ (+ p 16) ba)) (i64->ptr (+ ob 16)) bb))))
+                (impl
+                  (aarch64-os
+                    (if (or (u< (- ba 256) 192) (u< (- bb 256) 192))
+                      (tailcall "rt_w1d_vecx_fin" (i64->val (or p 5)) (+ oa 16) ba (+ ob 16) bb)
+                      (progn
+                        (if (> ba 0) (memcpy (i64->ptr (+ p 16)) (i64->ptr (+ oa 16)) ba))
+                        (if (> bb 0) (memcpy (i64->ptr (+ (+ p 16) ba)) (i64->ptr (+ ob 16)) bb)))))
+                  (aarch64
+                    (if (> ba 0) (call-void "rt_w1f_u8_copy_fast" (+ p 16) (+ oa 16) ba))
+                    (if (> bb 0) (call-void "rt_w1f_u8_copy_fast" (+ (+ p 16) ba) (+ ob 16) bb)))
+                  (portable
+                    (if (or (u< (- ba 256) 192) (u< (- bb 256) 192))
+                      (tailcall "rt_w1d_vecx_fin" (i64->val (or p 5)) (+ oa 16) ba (+ ob 16) bb)
+                      (progn
+                        (if (> ba 0) (memcpy (i64->ptr (+ p 16)) (i64->ptr (+ oa 16)) ba))
+                        (if (> bb 0) (memcpy (i64->ptr (+ (+ p 16) ba)) (i64->ptr (+ ob 16)) bb))))))
                 __WB_RET__)))))
-      ;; Frameless nursery bump-alloc fast path for unboxed typed (vec-append a b) (< 256 KiB, non-sandbox).
+      ;; Frameless nursery bump-alloc fast path for unboxed typed (vec-append a b) (< 256 KiB, non-sandbox),
+      ;; plus boxed vecs outside arenas in the young nursery on AArch64 `-O2`.
       (routine "rt_b_vecx_append" ((a val) (b val)) -> (val) (attrs noguard)
         (let ((wa i64 (val->i64 a)) (wb i64 (val->i64 b)))
           (if (or (!= (and wa 7) 5) (!= (and wb 7) 5) (== (tc-load sandbox) 2))
@@ -1734,6 +1820,14 @@
             ((oa ptr (i64->ptr (- wa 5))) (ob ptr (i64->ptr (- wb 5))) (sub i64 (and (load i64 oa 0) 248))
               (sh i64 (select (or (== sub 136) (== sub 56)) 3
                            (select (or (== sub 88) (== sub 184)) 2 (select (== sub 248) 0 -1)))))
+            (impl
+              (aarch64-os (progn))
+              (aarch64
+                (if (and (== sub 104) (== (tc-load arena-depth) 0))
+                  (let ((ns i64 (tc-load nursery-start)))
+                    (if (u< (- (hp-get) ns) (- (tc-load nursery-end) ns))
+                      (set! sh 3)))))
+              (portable (progn)))
             (if (or (< sh 0) (!= sub (and (load i64 ob 0) 248))) (tailcall "rt_w1d_vecx_append_slow" a b))
             (let*
               ((na i64 (load i64 oa 8)) (nb i64 (load i64 ob 8)) (n i64 (+ na nb))
@@ -1795,7 +1889,15 @@
                     (if (and (== (and wx 7) 0) (u<= (+ (sar wx 3) 2147483648) 4294967295))
                       (progn (set! sh 2) (set! lane (sar wx 3))))
                     (if (and (== sub 248) (== (and wx 7) 0) (u<= (sar wx 3) 255))
-                      (progn (set! sh 0) (set! lane (sar wx 3))))))))
+                      (progn (set! sh 0) (set! lane (sar wx 3)))
+                      (impl
+                        (aarch64-os (progn))
+                        (aarch64
+                          (if (and (== sub 104) (== (tc-load arena-depth) 0))
+                            (let ((ns i64 (tc-load nursery-start)))
+                              (if (u< (- (hp-get) ns) (- (tc-load nursery-end) ns))
+                                (progn (set! sh 3) (set! lane wx))))))
+                        (portable (progn))))))))
             (if (< sh 0) (tailcall "rt_w1d_vecx_push_slow" v x))
             (let*
               ((nv i64 (load i64 op 8)) (n i64 (+ nv 1)) (bv i64 (shl nv sh))
@@ -1849,6 +1951,14 @@
                 (sh i64 (select (or (== sub 136) (== sub 56)) 3
                              (select (or (== sub 88) (== sub 184)) 2
                                (select (== sub 248) 0 -1)))))
+              (impl
+                (aarch64-os (progn))
+                (aarch64
+                  (if (and (== sub 104) (== (tc-load arena-depth) 0))
+                    (let ((ns i64 (tc-load nursery-start)))
+                      (if (u< (- (hp-get) ns) (- (tc-load nursery-end) ns))
+                        (set! sh 3)))))
+                (portable (progn)))
               (if (< sh 0) (tailcall "rt_w1d_vecx_sub_slow" v lo_v hi_v))
               (let ((lo i64 (sar wlo 3)) (hi i64 (sar whi 3)) (nv i64 (load i64 op 8)))
                 (if (or (< lo 0) (> lo hi) (> hi nv)) (tailcall "rt_w1d_vecx_sub_slow" v lo_v hi_v))
@@ -1909,6 +2019,12 @@
     '(vor (veq __V__ k34) (vor (veq (vor __V__ k1) k39) (veq (vor __V__ k2) k62)))
     (list (cons '__V__ v))))
 
+;; Emits the 5 register-immediate `MOVI` splat bindings for the AArch64 NEON HTML classifier (zero memory loads).
+(def- xa-air-rt-w1d-html-splats-a64 ()
+  '((k34 (vec i8 16) (vbcast (vec i8 16) 34)) (k1 (vec i8 16) (vbcast (vec i8 16) 1))
+    (k39 (vec i8 16) (vbcast (vec i8 16) 39)) (k2 (vec i8 16) (vbcast (vec i8 16) 2))
+    (k62 (vec i8 16) (vbcast (vec i8 16) 62))))
+
 ;; Emits the 6 `let*` bindings loading the HTML splat table rows at vector width `w` (16 or 32).
 (def- xa-air-rt-w1d-html-splats (w)
   (xa-air-rt-pal-ffi-sub
@@ -1960,7 +2076,18 @@
                     (if (and (>= (- slen p2) 64) (!= (load i64 (i64->ptr (sym-addr "rt_has_avx2_fma")) 0) 0))
                       (tailcall "rt_w1x_html_special_avx" sp p2 slen))
                     (tailcall "rt_w1x_html_special_sse" sp p2 slen)))
-                (aarch64 (tailcall "rt_w1x_html_special_sse" sp pos slen))
+                (aarch64-os (tailcall "rt_w1d_html_special_words" sp pos slen))
+                (aarch64
+                  (let* __SPLATS16_A64_ENTRY__
+                    (if (!= (vred min e0) 0) (ret (fix-word (shl (+ pos (ctz (vmask e0))) 3))))
+                    (if (> (+ p2 16) slen)
+                      (progn (if (>= p2 slen) (ret (i64->val -8)))
+                        (let* ((last i64 (- slen 16))
+                               (w (vec i8 16) (vload (vec i8 16) sp last))
+                               (e2 (vec i8 16) __CLSW__))
+                          (if (!= (vred min e2) 0) (ret (fix-word (shl (+ last (ctz (vmask e2))) 3))))
+                          (ret (i64->val -8)))))
+                    (tailcall "rt_w1x_html_special_sse" sp p2 slen)))
                 (portable (tailcall "rt_w1d_html_special_words" sp pos slen)))))))
       (routine "rt_w1d_html_special_full" ((s val) (start val)) -> (val) (attrs noguard)
         (let ((ws i64 (val->i64 s)) (wstart i64 (val->i64 start)))
@@ -2000,6 +2127,11 @@
           (list '(v (vec i8 16) (vload (vec i8 16) sp pos))
                 (list 'm 'i64 (list 'vmask (xa-air-rt-w1d-html-cls 'v)))
                 '(p2 i64 (+ pos 16)))))
+      (cons '__SPLATS16_A64_ENTRY__
+        (xa-append-fast (xa-air-rt-w1d-html-splats-a64)
+          (list '(v (vec i8 16) (vload (vec i8 16) sp pos))
+                (list 'e0 '(vec i8 16) (xa-air-rt-w1d-html-cls 'v))
+                '(p2 i64 (+ pos 16)))))
       (cons '__CLSW__ (xa-air-rt-w1d-html-cls 'w)) (cons '__SWAR1__ (xa-air-rt-w1d-html-swar '(load i64 sp pos) nil))
       (cons '__SWAR2__ (xa-air-rt-w1d-html-swar '(shr (load i64 sp (- slen 8)) (shl (- (+ pos 8) slen) 3)) '((ret (i64->val -8))))))))
 
@@ -2033,7 +2165,7 @@
                   (cons '__HPOS__ hit-pos) (cons '__HLAST__ hit-last)))
           (if vz '((vzeroupper) (ret (i64->val -8))) '((ret (i64->val -8)))))))))
 
-;; The 16-byte and AVX2 vector kernels of bytes-find-html-special.
+;; The 16-byte and AVX2 vector kernels of bytes-find-html-special (64B/iter `MOVI` NEON on AArch64 `-O2`).
 (def- xa-air-rt-w1d-html-scan-b ()
   (xa-air-rt-pal-ffi-sub
     '(
@@ -2041,17 +2173,37 @@
         (impl (x86-64 __SSE_X64__)
           (aarch64-os (tailcall "rt_w1d_html_special_words" sp pos slen))
           (aarch64
-            (let* __SPLATS16__
-              (while (<= (+ pos 32) slen)
+            (let* __SPLATS16_A64__
+              (while (<= (+ pos 64) slen)
+                (let* ((v0 (vec i8 16) (vload (vec i8 16) sp pos))
+                       (v1 (vec i8 16) (vload (vec i8 16) sp (+ pos 16)))
+                       (e0 (vec i8 16) __C0__)
+                       (e1 (vec i8 16) __C1__)
+                       (e01 (vec i8 16) (vor e0 e1))
+                       (v2 (vec i8 16) (vload (vec i8 16) sp (+ pos 32)))
+                       (v3 (vec i8 16) (vload (vec i8 16) sp (+ pos 48)))
+                       (e2 (vec i8 16) __C2__)
+                       (e3 (vec i8 16) __C3__)
+                       (e23 (vec i8 16) (vor e2 e3)))
+                  (if (!= (vred min (vor e01 e23)) 0)
+                    (if (!= (vred min e01) 0)
+                      (if (!= (vred min e0) 0)
+                        (ret (fix-word (shl (+ pos (ctz (vmask e0))) 3)))
+                        (ret (fix-word (shl (+ (+ pos 16) (ctz (vmask e1))) 3))))
+                      (if (!= (vred min e2) 0)
+                        (ret (fix-word (shl (+ (+ pos 32) (ctz (vmask e2))) 3)))
+                        (ret (fix-word (shl (+ (+ pos 48) (ctz (vmask e3))) 3)))))))
+                (set! pos (+ pos 64)))
+              (if (<= (+ pos 32) slen)
                 (let* ((v0 (vec i8 16) (vload (vec i8 16) sp pos))
                        (v1 (vec i8 16) (vload (vec i8 16) sp (+ pos 16)))
                        (e0 (vec i8 16) __C0__)
                        (e1 (vec i8 16) __C1__))
                   (if (!= (vred min (vor e0 e1)) 0)
-                    (let ((m0 i64 (vmask e0)))
-                      (if (!= m0 0) (ret (fix-word (shl (+ pos (ctz m0)) 3))))
-                      (ret (fix-word (shl (+ (+ pos 16) (ctz (vmask e1))) 3))))))
-                (set! pos (+ pos 32)))
+                    (if (!= (vred min e0) 0)
+                      (ret (fix-word (shl (+ pos (ctz (vmask e0))) 3)))
+                      (ret (fix-word (shl (+ (+ pos 16) (ctz (vmask e1))) 3)))))
+                  (set! pos (+ pos 32))))
               (if (<= (+ pos 16) slen)
                 (let* ((v (vec i8 16) (vload (vec i8 16) sp pos)) (e (vec i8 16) __CV__))
                   (if (!= (vred min e) 0) (ret (fix-word (shl (+ pos (ctz (vmask e))) 3))))
@@ -2070,8 +2222,10 @@
           (portable (tailcall "rt_w1x_html_special_sse" sp pos slen)))))
     (list
       (cons '__SSE_X64__ (xa-air-rt-w1d-html-x64-body 16 32 nil))
-      (cons '__AVX_X64__ (xa-air-rt-w1d-html-x64-body 32 64 1)) (cons '__SPLATS16__ (xa-air-rt-w1d-html-splats 16))
+      (cons '__AVX_X64__ (xa-air-rt-w1d-html-x64-body 32 64 1))
+      (cons '__SPLATS16_A64__ (xa-air-rt-w1d-html-splats-a64))
       (cons '__C0__ (xa-air-rt-w1d-html-cls 'v0)) (cons '__C1__ (xa-air-rt-w1d-html-cls 'v1))
+      (cons '__C2__ (xa-air-rt-w1d-html-cls 'v2)) (cons '__C3__ (xa-air-rt-w1d-html-cls 'v3))
       (cons '__CV__ (xa-air-rt-w1d-html-cls 'v)))))
 
 ;; Returns the bytes-find-html-special routines (entry, full checks, SWAR word scan, 16-byte and AVX2 kernels).

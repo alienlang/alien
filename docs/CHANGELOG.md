@@ -6,6 +6,13 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- Optimized AArch64 string, HTML-scan, and vector data runtime kernels (`src/air/rt/xa_air_rt_w1_data_str.aln`,
+  `src/air/rt/xa_air_rt_core_str.aln`): frameless nursery bump + 16B/64B NEON & 8B SWAR `string-downcase`,
+  overlap-safe NEON `rt_w1d_u8_move`, lowered NEON thresholds in `rt_b_vec_make`/`rt_w1d_blit2d_rows`, NEON
+  `rt_vec_slow`/`rt_vec_set_raw`, and boxed `vec-append`/`vec-push`/`vec-sub` fast paths (`vecx 1.44x`,
+  `eq48 1.43x`, `html4k 1.28x`, `dc64 1.20x`, `find 1.14x`) with `+0 B` `hello_darwin_a64` delta, `0` `.bss`
+  growth, and `0` x86-64 template drift; verified by `tests/multi_target/aarch64/a64_rt_str_data_test.aln`,
+  `xa-air-rt-selftest`, `alien-ir-verify`, and AArch64 TV binding (68/68 tamper kills).
 - Optimized AArch64 GC scanning, write barriers, remset compaction, sparse handle bitmaps, and weak-symbol
   sweeping (`src/air/rt/xa_air_rt_w1_sys_gc.aln`, `src/air/rt/xa_air_rt_w1_sys_gc_b.aln`): zero-spill root/frame
   leaves, 5-insn immediate-tag write-barrier fast exit (`rt_rem_slot`), `ctz` (`rbit+clz`) 62-bit handle

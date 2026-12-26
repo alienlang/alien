@@ -243,27 +243,27 @@ The opt-in [`lib/macros.aln`](#11-standard-pure-macro-library-libmacrosaln-15-ma
 
 These **12** 1-token defaults are statically specialized when operand types are known (eliminating dispatch overhead and enabling guarded [`rt_fbip_*`](../src/xa_air_rt_w1_data_pvec.aln#L379) reuse on `!T` unique handles) and fall back to dynamic dispatch on `any`.
 
-- **[`len`](../src/air/rt/xa_air_rt_core_str.aln#L453):**
+- **[`len`](../src/air/rt/xa_air_rt_core_str.aln#L487):**
   - **Signature:** `(len x)`
   - **Cap:** `pure`
   - **Supported Types & Behavior:** Length / count of `str`, `vec`, `struct`, `data`, `map`, `slice`, `i64-vec`, `f64-vec`, `f32-vec`, `i32-vec`, `u8-vec`, `pair`/`list` (`nil` -> `0`).
-- **[`at`](../src/air/rt/xa_air_rt_core_str.aln#L458):**
+- **[`at`](../src/air/rt/xa_air_rt_core_str.aln#L492):**
   - **Signature:** `(at coll idx)`
   - **Cap:** `pure`
   - **Supported Types & Behavior:** Indexed element read on `str` (byte code), `vec`, `(tuple T1 T2 ...)`, `struct`, `data`, `slice` (byte code), `i64-vec`, `f64-vec`, `f32-vec`, `i32-vec`, `u8-vec`, `pair`/`list`. Accepts negative indices on `vec`, `tuple`, and `str`. On `(tuple T1 ... TN)` with a constant integer index `k` (including negative `k`), types the result as `Tk` and rejects out-of-bounds indices at compile time. Statically rejected on `(pvec T)` (use `pvec-ref` or `pvec-get-or`).
-- **[`put`](../src/air/rt/xa_air_rt_core_str.aln#L467):**
+- **[`put`](../src/air/rt/xa_air_rt_core_str.aln#L501):**
   - **Signature:** `(put coll k v)`
   - **Cap:** `pure`
   - **Supported Types & Behavior:** Functional update returning a new collection for `map`, `vec`, `(tuple T1 T2 ...)`, `struct`, `data`, `i64-vec`, `f64-vec`, `f32-vec`, `i32-vec`, `u8-vec`. On `(tuple T1 ... TN)` with a constant integer index `k`, checks `v` against `Tk`, rejects out-of-bounds indices statically, and preserves the tuple type. On an affine unique `!T` handle, can use guarded in-place [`rt_fbip_*`](../src/xa_air_rt_w1_data_pvec.aln#L379) reuse. Statically rejected on `(pvec T)` (use `pvec-set`).
-- **[`str`](../src/air/rt/xa_air_rt_core_str.aln#L317):**
+- **[`str`](../src/air/rt/xa_air_rt_core_str.aln#L340):**
   - **Signature:** `(str x)`
   - **Cap:** `pure`
   - **Supported Types & Behavior:** Convert `str` (identity), `i64`/BigInt, `f64` (shortest Ryu decimal), `sym` (raw unescaped name), `slice`, or any compound value (`format-sexp`) to string.
-- **[`sym`](../src/air/rt/xa_air_rt_core_str.aln#L314):**
+- **[`sym`](../src/air/rt/xa_air_rt_core_str.aln#L337):**
   - **Signature:** `(sym x)`
   - **Cap:** `pure`
   - **Supported Types & Behavior:** Intern `sym` (identity), `str`, or `slice` into a symbol (ASCII-only lowercase folding).
-- **[`int`](../src/air/rt/xa_air_rt_core_str.aln#L339):**
+- **[`int`](../src/air/rt/xa_air_rt_core_str.aln#L362):**
   - **Signature:** `(int x)`
   - **Cap:** `pure`
   - **Supported Types & Behavior:** Convert `i64`/BigInt (identity), `f64` (`f64->int`), or `str` (lenient integer parse) to exact integer.
@@ -416,7 +416,7 @@ Integers use tagged 61-bit fixnums on the fast path and automatically promote to
   - **Signature:** `(string-length s)`
   - **Cap:** `pure`
   - **Description:** Byte length of string `s` (explicit string equivalent of `len`).
-- **[`string-ref`](../src/air/rt/xa_air_rt_core_str.aln#L285):**
+- **[`string-ref`](../src/air/rt/xa_air_rt_core_str.aln#L308):**
   - **Signature:** `(string-ref s i)`
   - **Cap:** `pure`
   - **Description:** Single-byte string at offset `i` of `s`.
@@ -428,11 +428,11 @@ Integers use tagged 61-bit fixnums on the fast path and automatically promote to
   - **Signature:** `(substring s start end)`
   - **Cap:** `pure`
   - **Description:** Byte substring `[start, end)` of string `s` (explicit equivalent of `sub`).
-- **[`string-downcase`](../src/air/rt/xa_air_rt_core_str.aln#L255):**
+- **[`string-downcase`](../src/air/rt/xa_air_rt_core_str.aln#L256):**
   - **Signature:** `(string-downcase s)`
   - **Cap:** `pure`
   - **Description:** ASCII lowercase copy of string `s`.
-- **[`char-code`](../src/air/rt/xa_air_rt_core_str.aln#L291):**
+- **[`char-code`](../src/air/rt/xa_air_rt_core_str.aln#L314):**
   - **Signature:** `(char-code s)`
   - **Cap:** `pure`
   - **Description:** Unsigned byte value (`0..255`) of the first byte of string `s`.
@@ -440,19 +440,19 @@ Integers use tagged 61-bit fixnums on the fast path and automatically promote to
   - **Signature:** `(char-code-at s idx)`
   - **Cap:** `pure`
   - **Description:** Unsigned byte value (`0..255`) at byte offset `idx` in `s` (explicit equivalent of `byte`).
-- **[`symbol-to-string`](../src/air/rt/xa_air_rt_core_str.aln#L295):**
+- **[`symbol-to-string`](../src/air/rt/xa_air_rt_core_str.aln#L318):**
   - **Signature:** `(symbol-to-string sym)`
   - **Cap:** `pure`
   - **Description:** Raw unescaped name string of symbol `sym`.
-- **[`string-to-symbol`](../src/air/rt/xa_air_rt_core_str.aln#L299):**
+- **[`string-to-symbol`](../src/air/rt/xa_air_rt_core_str.aln#L322):**
   - **Signature:** `(string-to-symbol s)`
   - **Cap:** `pure`
   - **Description:** Intern string `s` into a symbol (ASCII-only lowercase folding).
-- **[`number-to-string`](../src/air/rt/xa_air_rt_core_str.aln#L325):**
+- **[`number-to-string`](../src/air/rt/xa_air_rt_core_str.aln#L348):**
   - **Signature:** `(number-to-string n)`
   - **Cap:** `pure`
   - **Description:** Decimal string representation of exact integer `n`.
-- **[`string-to-number`](../src/air/rt/xa_air_rt_core_str.aln#L332):**
+- **[`string-to-number`](../src/air/rt/xa_air_rt_core_str.aln#L355):**
   - **Signature:** `(string-to-number s)`
   - **Cap:** `pure`
   - **Description:** Lenient decimal integer parse of string `s`.
@@ -529,7 +529,7 @@ targets and in `alien-eval`. See
   - **Signature:** `(parse-lisp src)`
   - **Cap:** `pure`
   - **Description:** Parse string `src` into a list of S-expressions (supports `#(...)`, `|...|`, `f64` literals). Available in AOT, `--jit-aln`, and both sandbox tiers. Raises `Expected string` on non-string input, or `Unexpected ')'`, `Unclosed '(' ...`, `Dangling quote ...`, `Unterminated string literal`, or `Unterminated |symbol|` on malformed input. For pure non-trapping parsing, see [`try-parse-lisp`](#safe-container-lookups--pure-parse-embedded-stdlib-6).
-- **[`format-sexp`](../src/air/rt/xa_air_rt_core_str.aln#L478):**
+- **[`format-sexp`](../src/air/rt/xa_air_rt_core_str.aln#L512):**
   - **Signature:** `(format-sexp x)`
   - **Cap:** `pure`
   - **Description:** Print `x` as a round-trippable S-expression string (Ryu shortest decimal for `f64`, `|...|` escaping for special symbols).
@@ -553,11 +553,11 @@ targets and in `alien-eval`. See
   - **Signature:** `(read-line)`
   - **Cap:** `!io`
   - **Description:** Read one newline-delimited line from stdin (stripping optional `\r\n`, dynamic buffer growth up to 16 MiB, or `nil` on EOF).
-- **[`print`](../src/air/rt/xa_air_rt_core_str.aln#L501):**
+- **[`print`](../src/air/rt/xa_air_rt_core_str.aln#L535):**
   - **Signature:** `(print x ...)`
   - **Cap:** `!io`
   - **Description:** Print formatted value(s) to stdout.
-- **[`print-err`](../src/air/rt/xa_air_rt_core_str.aln#L502):**
+- **[`print-err`](../src/air/rt/xa_air_rt_core_str.aln#L536):**
   - **Signature:** `(print-err x ...)`
   - **Cap:** `!io`
   - **Description:** Print formatted value(s) to stderr.
@@ -569,7 +569,7 @@ targets and in `alien-eval`. See
   - **Signature:** `(cli-args)`
   - **Cap:** `!io`
   - **Description:** Return program user arguments (after `--` or runtime flags) as a list of strings.
-- **[`error`](../src/air/rt/xa_air_rt_core_str.aln#L522):**
+- **[`error`](../src/air/rt/xa_air_rt_core_str.aln#L556):**
   - **Signature:** `(error msg ...)`
   - **Cap:** `pure`
   - **Description:** Abort execution with a `LispError` diagnostic (trappable by `xa-try` or sandbox). The message joins every argument with single spaces (strings verbatim, other values as `format-sexp` prints them), caught or uncaught, on every backend: `(xa-try (lambda () (error "bad" 2)))` returns `#(err "bad 2")`, and an argument-free `(error)` reports `error`. Inside `xa-jit-sandbox` a message with a compound heap argument is reported as `Sandbox runtime error`.
@@ -603,11 +603,11 @@ Use `len`, `at`, and `put` from [Section 1](#1-1-token-type-directed-polymorphic
   - **Signature:** `#(e1 e2 ...)`
   - **Cap:** `pure`
   - **Description:** Flat immutable vector literal whose elements are unevaluated quoted data (`#(...)`, `'#(...)`, `(quote #(...))` are equivalent; supports thousands of elements; also constructs fixed-arity `(tuple T1 T2 ...)`).
-- **[`vec`](../src/air/rt/xa_air_rt_core_str.aln#L372):**
+- **[`vec`](../src/air/rt/xa_air_rt_core_str.aln#L401):**
   - **Signature:** `(vec x ...)`
   - **Cap:** `pure`
   - **Description:** Construct a flat vector or fixed-arity `(tuple T1 T2 ...)` from 0+ elements (inlined up to 12 elements in `-O2`; unbounded via `apply`). **Uniqueness**: `(vec ...)` and `(apply vec xs)` (when `vec` is the builtin, not a local or user definition) always allocate a fresh vector, `n = 0` included, so `(let (((v (!vec T)) (apply vec xs))) ...)` binds an affine `!vec` that updates in place.
-- **[`vec-make`](../src/air/rt/xa_air_rt_w1_data_str.aln#L785):**
+- **[`vec-make`](../src/air/rt/xa_air_rt_w1_data_str.aln#L839):**
   - **Signature:** `(vec-make n init)`
   - **Cap:** `pure`
   - **Description:** `i64 a -> (vec a)`, or `(vec a N)` for a literal count `N`. Allocates a fresh `n`-slot flat vector with every slot holding `init` (shared, not copied). `0 <= n <= 33554432`; raises `Expected integer` for a non-integer count and `Vector size out of range` past the cap. **Uniqueness**: the result is a fresh `!vec`; a `!T` `init` (a unique variable or a fresh unique value) is rejected at compile time, since every slot would alias one unique handle.
@@ -615,15 +615,15 @@ Use `len`, `at`, and `put` from [Section 1](#1-1-token-type-directed-polymorphic
   - **Signature:** `(vecp x)`
   - **Cap:** `pure`
   - **Description:** `t` iff `x` is a flat vector (narrows `(? T)` / `any`).
-- **[`vec-len`](../src/air/rt/xa_air_rt_core_str.aln#L396):**
+- **[`vec-len`](../src/air/rt/xa_air_rt_core_str.aln#L425):**
   - **Signature:** `(vec-len v)`
   - **Cap:** `pure`
   - **Description:** Number of elements in flat vector or tuple `v`.
-- **[`vec-ref`](../src/air/rt/xa_air_rt_core_str.aln#L408):**
+- **[`vec-ref`](../src/air/rt/xa_air_rt_core_str.aln#L437):**
   - **Signature:** `(vec-ref v i)`
   - **Cap:** `pure`
   - **Description:** Indexed read on flat vector or tuple `v` (accepts negative indices; infers exact slot type `Tk` and checks bounds statically on `(tuple ...)` with constant `i`; statically rejected on `(pvec T)`).
-- **[`vec-set`](../src/air/rt/xa_air_rt_core_str.aln#L444):**
+- **[`vec-set`](../src/air/rt/xa_air_rt_core_str.aln#L478):**
   - **Signature:** `(vec-set v i val)`
   - **Cap:** `pure`
   - **Description:** Functional update on flat vector or tuple `v` (in-place FBIP on `(!vec T)`; checks `val` against `Tk` and bounds statically on `(tuple ...)` with constant `i`; statically rejected on `(pvec T)`).
@@ -776,11 +776,11 @@ Zero-copy views into immutable strings (escape-eliminated in `-O2` when non-esca
   - **Signature:** `(slice-u64-at sl off)`
   - **Cap:** `pure`
   - **Description:** Decode unsigned 64-bit little-endian integer (`[0, 2^64 - 1]`) at byte offset `off` (`0 <= off <= (slice-len sl) - 8`) from slice `sl`; tags values `< 2^60` inline and keeps results unboxed in raw `i64` registers when consumed by `u64` operations across x86-64, AArch64, and Wasm32.
-- **[`slice-to-string`](../src/air/rt/xa_air_rt_w1_data_str.aln#L168):**
+- **[`slice-to-string`](../src/air/rt/xa_air_rt_w1_data_str.aln#L175):**
   - **Signature:** `(slice-to-string sl)`
   - **Cap:** `pure`
   - **Description:** Materialize slice `sl` into a new string.
-- **[`slice-to-symbol`](../src/air/rt/xa_air_rt_w1_data_str.aln#L176):**
+- **[`slice-to-symbol`](../src/air/rt/xa_air_rt_w1_data_str.aln#L183):**
   - **Signature:** `(slice-to-symbol sl)`
   - **Cap:** `pure`
   - **Description:** Intern slice `sl` directly as a symbol without intermediate string allocation.
@@ -795,11 +795,11 @@ Zero-copy views into immutable strings (escape-eliminated in `-O2` when non-esca
 
 ### Zero-Allocation String Helpers
 
-- **[`string-eq-at`](../src/air/rt/xa_air_rt_w1_data_str.aln#L314):**
+- **[`string-eq-at`](../src/air/rt/xa_air_rt_w1_data_str.aln#L335):**
   - **Signature:** `(string-eq-at s offset lit)`
   - **Cap:** `pure`
   - **Description:** `t` iff string `s` matches `lit` starting at byte `offset`; negative or out-of-range offsets (including BigInts) return `nil`.
-- **[`string-find`](../src/air/rt/xa_air_rt_w1_data_str.aln#L513):**
+- **[`string-find`](../src/air/rt/xa_air_rt_w1_data_str.aln#L567):**
   - **Signature:** `(string-find s needle start)`
   - **Cap:** `pure`
   - **Description:** Byte index of first occurrence of `needle` in `s` at or after `start`, or `-1` if not found.
@@ -1234,19 +1234,19 @@ uniquely owned `!f64-vec` / `!i32-vec` in mutable memory, otherwise a copy is re
   - **Signature:** `(f32-beam-step s b q fl stride ids off cnt skip sl)`
   - **Cap:** `pure`
   - **Description:** One best-first expansion: stamp the listed rows not yet visited (generation in `s[sl-1]`, `i32` stamps from lane `sl`), score them with one gather-dot over `stride` lanes, merge them, then pop the best candidate into `s[b-1]` (`-1` when the search is over).
-- **[`f32-vec-rng-select`](../src/air/rt/xa_air_rt_w1_data_str.aln#L1437):**
+- **[`f32-vec-rng-select`](../src/air/rt/xa_air_rt_w1_data_str.aln#L1498):**
   - **Signature:** `(f32-vec-rng-select g ob mt s b qadd fl dim stride mc)`
   - **Cap:** `pure`
   - **Description:** Diversity (relative-neighborhood) pruning: walk the sorted results of beam `b` (key + `qadd` = distance to the query) and keep up to `mt` rows of the augmented slab `fl` (vector lanes then a weighted norm lane) unless a kept row is closer to the candidate than the query (`mc` 0 = L2, 1 = cosine, 2 = inner product); writes the count to `g[ob]` and the ids after it.
-- **[`f32-beam-search`](../src/air/rt/xa_air_rt_w1_data_str.aln#L957):**
+- **[`f32-beam-search`](../src/air/rt/xa_air_rt_w1_data_str.aln#L1014):**
   - **Signature:** `(f32-beam-search s b q fl stride g gb gs skip sl)`
   - **Cap:** `pure`
   - **Description:** A whole best-first graph walk in one call: from the candidate in `s[b-1]`, repeat `f32-beam-step` over slot `u`'s adjacency block `[cnt, ids...]` at `g[gb + u*gs]` (every slot, count and id checked per hop) until the search is over. Without a skip mask and with no pending candidate the frontier is kept as one sorted pool in the result entries, and the walk ends with a descending (max-heap) result block, no candidates and `-1` in `s[b-1]`.
-- **[`u8-vec-hamming-rows`](../src/air/rt/xa_air_rt_w1_data_str.aln#L1167):**
+- **[`u8-vec-hamming-rows`](../src/air/rt/xa_air_rt_w1_data_str.aln#L1224):**
   - **Signature:** `(u8-vec-hamming-rows q codes nb start cnt out)`
   - **Cap:** `pure`
   - **Description:** `out[i]` = Hamming distance (XOR + popcount) of `q[0..nb)` and code row `start+i` (bytes `[r*nb, r*nb+nb)`) as an `f64`, for `i < cnt`; returns `out`.
-- **[`u8-vec-adc-rows`](../src/air/rt/xa_air_rt_w1_data_str.aln#L1170):**
+- **[`u8-vec-adc-rows`](../src/air/rt/xa_air_rt_w1_data_str.aln#L1227):**
   - **Signature:** `(u8-vec-adc-rows codes m lut start cnt out)`
   - **Cap:** `pure`
   - **Description:** Product-quantization ADC: `out[i]` = sum over `j < m` of `lut[256*j + row[j]]` for code row `start+i` (`m` bytes), in four interleaved partial sums; an `out` that is `lut` itself is copied first.
@@ -1444,11 +1444,11 @@ uniquely owned `!f64-vec` / `!i32-vec` in mutable memory, otherwise a copy is re
   - **Signature:** `(u8-vec-copy-str v offset s)`
   - **Cap:** `pure`
   - **Description:** Replace `len(s)` bytes at a nonnegative offset. Shared vectors are unchanged; an affine destination can be reused. The entire range must fit before any byte is written.
-- **[`u8-vec-copy-str-2d`](../src/air/rt/xa_air_rt_w1_data_str.aln#L1260):**
+- **[`u8-vec-copy-str-2d`](../src/air/rt/xa_air_rt_w1_data_str.aln#L1321):**
   - **Signature:** `(u8-vec-copy-str-2d v offset stride rows s)`
   - **Cap:** `pure`
   - **Description:** Write `s` into `rows` rows of `v`, row `r` at `offset + r * stride`, in ascending order (an overlapping later row wins). Same checks, errors and sharing as `u8-vec-copy-str`: the whole rectangle must fit before any byte is written, and `rows = 0` or an empty `s` only checks `offset <= len(v)`.
-- **[`u8-vec-blit-2d`](../src/air/rt/xa_air_rt_w1_data_str.aln#L1270):**
+- **[`u8-vec-blit-2d`](../src/air/rt/xa_air_rt_w1_data_str.aln#L1331):**
   - **Signature:** `(u8-vec-blit-2d dst dst-off dst-stride src src-off src-stride row-bytes rows)`
   - **Cap:** `pure`
   - **Description:** Copy a `rows` by `row-bytes` rectangle of `src` (row `r` at `src-off + r * src-stride`) into `dst` (row `r` at `dst-off + r * dst-stride`) and return the updated `dst`. Both rectangles must fit before any byte is written. `src` is read as it was before the call even when it is `dst` itself, so an affine `!u8-vec` scrolls in place when named as both.
@@ -1551,7 +1551,7 @@ Fixed-width integer loads (`bytes-u16-at`, `bytes-u32-at`, `bytes-u56-at`, `byte
   - **Signature:** `(bytes-find-byte s idx byte)`
   - **Cap:** `pure`
   - **Description:** Find next occurrence of `byte` (`0..255`) in `s` starting at `idx`, or `-1`.
-- **[`bytes-find-html-special`](../src/air/rt/xa_air_rt_w1_data_str.aln#L1939):**
+- **[`bytes-find-html-special`](../src/air/rt/xa_air_rt_w1_data_str.aln#L2055):**
   - **Signature:** `(bytes-find-html-special s idx)`
   - **Cap:** `pure`
   - **Description:** Index of the first HTML special byte (`"`, `&`, `'`, `<`, `>`) at or after `idx`, or `-1`; no other byte matches. Same checks as `bytes-find-byte` (a negative `idx` scans from 0). Zero-allocation SSE2/AVX2/NEON scan with a SWAR path for short ranges and `wasm32`.
@@ -1835,11 +1835,11 @@ The pure `strbuf-push-backref!` byte-builder operation takes `(builder distance 
 
 These cryptographic primitives are implemented in Alien-S runtime IR, verified in `make test` against FIPS 180-4 and RFC 4231 test vectors, fuel-metered inside `xa-jit-sandbox`, and power Alien's authenticated TCP actor transport.
 
-- **[`sha256`](../src/air/rt/xa_air_rt_w1_data_str.aln#L619):**
+- **[`sha256`](../src/air/rt/xa_air_rt_w1_data_str.aln#L673):**
   - **Signature:** `(sha256 s)`
   - **Cap:** `pure`
   - **Description:** Return the 32-byte raw SHA-256 digest of byte string `s` as an immutable string (FIPS 180-4). Available in `xa-jit-sandbox`.
-- **[`hmac-sha256`](../src/air/rt/xa_air_rt_w1_data_str.aln#L728):**
+- **[`hmac-sha256`](../src/air/rt/xa_air_rt_w1_data_str.aln#L782):**
   - **Signature:** `(hmac-sha256 key msg)`
   - **Cap:** `pure`
   - **Description:** Return the 32-byte raw HMAC-SHA256 digest as an immutable string; accepts keys of any length per RFC 2104 / RFC 4231. Available in `xa-jit-sandbox`.
@@ -2503,7 +2503,7 @@ Tier 2 `seccomp-bpf` guarantees, see
   - **Signature:** `(sys-argv)`
   - **Cap:** `!io`
   - **Description:** Raw process `argv` vector from the Linux kernel as a list of strings. On Win64, the UTF-8 form of `GetCommandLineW`; a command line that is not valid UTF-16 (unpaired surrogate) ends the program at startup with exit code 1.
-- **[`sys-time-ns`](../src/air/rt/xa_air_rt_core_str.aln#L539):**
+- **[`sys-time-ns`](../src/air/rt/xa_air_rt_core_str.aln#L573):**
   - **Signature:** `(sys-time-ns)`
   - **Cap:** `!io`
   - **Description:** Current monotonic/system timestamp in nanoseconds.
