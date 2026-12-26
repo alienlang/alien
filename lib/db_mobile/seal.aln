@@ -4,8 +4,8 @@
 ;;; ADMN 64 KiB sealed manifest slots, ADMS chunked segments (full, ADMS-validated, and random-access chunk open),
 ;;; ADML sealed log headers and per-frame AEAD with bounded tail scanning, and ADMC sealed sync envelopes.
 ;;; Ownership contract: SealKeyRing is linear (single-owner); callers must thread sealout-ring and discard
-;;; pre-wipe aliases. Under Wasm32 Option 6A, Web shells terminate the Worker on close/lock to clear Wasm linear
-;;; memory (Option 6B SecretSlot is available if in-Worker wipe is required).
+;;; pre-wipe aliases. A wipe erases the key bytes only under native and Wasm32 Option 6B; the header of
+;;; seal_key_wasm.aln says what Option 6A leaves in memory and when the Worker ends.
 (module db_mobile.seal
   (export ADME-MAGIC ADME-VERSION ADME-SUITE-CHACHA20-POLY1305
     ADME-ROLE-SEGMENT ADME-ROLE-LOG ADME-ROLE-SYNC
@@ -244,9 +244,8 @@
 
   ;; Linear single-owner key ring holding derived role PRKs and a bounded 64-salt history guardrail.
   ;; Callers MUST thread sealout-ring into subsequent calls and replace kr with the wiped ring returned by
-  ;; seal-keyring-wipe! (stale pre-wipe aliases must never be reused: native SecretSlot wipes the slab
-  ;; deterministically, while Web shells under Wasm32 Option 6A terminate the Worker on close/lock to clear
-  ;; Wasm linear memory, with Option 6B SecretSlot available if in-Worker wipe is required).
+  ;; seal-keyring-wipe!; stale pre-wipe aliases must never be reused. Native and Wasm32 Option 6B erase the SecretSlots;
+  ;; Option 6A does not erase key bytes, and closing does not end the default Worker (see seal_key_wasm.aln's header).
   (struct SealKeyRing
     (backend SealBackend)
     (suite-id i64)
@@ -410,84 +409,77 @@
            (_w (funcall (sealbackend-wipe! be) ks)))
       prk))
 
-  ;; Wipe optional SealKey handles helper (ensures error paths never leak SecretSlots).
-  (def- wipe-opt-keys! ((be SealBackend) (k1 (? SealKey)) (k2 (? SealKey))) -> bool
-    (let ((wipe (sealbackend-wipe! be)))
-      (progn
-        (if (not (null k1)) (funcall wipe k1) nil)
-        (if (not (null k2)) (funcall wipe k2) nil)
-        t)))
+  ;; Wipe one optional input key through be, then its SecretSlot directly: be cannot erase a slot from another backend.
+  ;; Runs on validation errors only, not when the runtime raises (see keyring-from-handles).
+  ;; Both wipes ignore empty and already wiped handles. The second is also safe for boxed Wasm keys, which all have id 1:
+  ;; a slot id is (generation << 12) | index and generations start at 1, so live ids start at 4096. Id 1 would be
+  ;; generation 0, which secret-slot-wipe! ignores.
+  (def- wipe-opt-key! ((be SealBackend) (k (? SealKey))) -> bool
+    (if (null k)
+      nil
+      (progn (funcall (sealbackend-wipe! be) k) (secret-slot-wipe! (sealkey-id k)))))
 
-  ;; True iff a SealKey holds exactly 32 bytes (works for both closure-boxed keys and non-moving SecretSlots).
-  (def- sealkey-len-32-p ((k SealKey)) -> bool
-    (let ((b (funcall (sealkey-box k))))
-      (if (fx> (len b) 0)
-        (fx= (len b) 32)
-        (let ((id (sealkey-id k)))
-          (and (fx> id 0) (secret-slot-live-p id) (fx= (secret-slot-len id) 32))))))
-
-  ;; True iff a 32-byte SealKey is all-zero, checked in constant time with ZERO extra SecretSlot allocations
+  ;; True iff the key be holds for k is all-zero, checked in constant time with ZERO extra SecretSlot allocations
   ;; and ZERO GC-heap exposure of the key (evaluates Poly1305 AEAD tag of empty plaintext under key vs all-zero key).
+  ;; Asks be rather than reading k's box, because a handle can carry both a slot and a box and be derives from only one.
+  ;; k must be live on be, or be raises.
   (def- sealkey-zero32-p ((be SealBackend) (k SealKey)) -> bool
-    (let ((b (funcall (sealkey-box k))))
-      (if (fx> (len b) 0)
-        (not (ct-nonzero-p b))
-        (let* ((ztag (bytes-chacha20-poly1305-seal (strbuf-to-str (sg/push-zeros! (strbuf-new 32) 32))
-                                                   (zero-nonce-12) "" ""))
-               (ktag (funcall (sealbackend-aead-seal be) k (zero-nonce-12) "" "")))
-          (ct-bytes-eq ktag ztag)))))
+    (let* ((ztag (bytes-chacha20-poly1305-seal (strbuf-to-str (sg/push-zeros! (strbuf-new 32) 32))
+                                               (zero-nonce-12) "" ""))
+           (ktag (funcall (sealbackend-aead-seal be) k (zero-nonce-12) "" "")))
+      (ct-bytes-eq ktag ztag)))
 
-  ;; Construct a validated SealKeyRing from pre-imported, pre-validated 32-byte SealKey handles (caller already
-  ;; checked non-zero and separation in constant time without allocating extra SecretSlots; wipes keys on error/exit).
+  ;; True iff k holds a live 32-byte key of backend be that, when zero-check? is set, is not all-zero.
+  (def- input-key-ok-p ((be SealBackend) (k SealKey) (zero-check? bool)) -> bool
+    (and (funcall (sealbackend-live-p be) k) (not (and zero-check? (sealkey-zero32-p be k)))))
+
+  ;; First error in the inputs of a key ring built from handles, or nil. Derivation raises on a bad handle and wipes each
+  ;; input as it goes, so every handle, and the two being distinct, must be checked before any key is derived.
+  (def- input-keys-err ((be SealBackend) (suite-id i64) (db-id (? str)) (dek-k (? SealKey)) (group-id i64)
+                        (sy-k (? SealKey)) (zero-check? bool)) -> (? SealErr)
+    (cond
+      ((not (fx= suite-id (ADME-SUITE-CHACHA20-POLY1305))) (SealUnsupportedSuite))
+      ((and (null dek-k) (null sy-k)) (SealBadKey))
+      ((and (not (null dek-k)) (or (null db-id) (not (fx= (len db-id) 32)) (not (ct-nonzero-p db-id)))) (SealBadDbId))
+      ((and (not (null dek-k)) (not (input-key-ok-p be dek-k zero-check?))) (SealBadKey))
+      ((and (not (null sy-k))
+            (or (not (input-key-ok-p be sy-k zero-check?)) (fx< group-id 1) (not (sg/u60-valid-p group-id))))
+       (SealBadKey))
+      ((and (not (null dek-k)) (not (null sy-k)) (funcall (sealbackend-ct-eq be) dek-k sy-k))
+       (SealKeySeparationViolation))
+      (t nil)))
+
+  ;; Validate the input handles, then derive the ring. Consumes both inputs: wiped on every validation error, and by
+  ;; derivation. Exception: if the SecretSlot table fills up during derivation, the runtime raises, and the keys derived
+  ;; so far and any input not yet consumed (such as the sync key) stay live.
+  (def- keyring-from-handles ((be SealBackend) (suite-id i64) (db-id (? str)) (dek-k (? SealKey)) (group-id i64)
+                              (sy-k (? SealKey)) (zero-check? bool)) -> (res/Result SealKeyRing SealErr)
+    (let ((err (input-keys-err be suite-id db-id dek-k group-id sy-k zero-check?)))
+      (if (not (null err))
+        (progn (wipe-opt-key! be dek-k) (wipe-opt-key! be sy-k) (res/Err err))
+        (let* ((has-ar (not (null dek-k)))
+               (has-sy (not (null sy-k)))
+               (did (if (and has-ar (not (null db-id))) db-id ""))
+               (ar-prks (if (not (null dek-k))
+                          (derive-atrest-prks be dek-k did)
+                          (cons (seal-key-empty) (cons (seal-key-empty) (seal-key-empty)))))
+               (prk-sy (if (not (null sy-k)) (derive-sync-prk be sy-k group-id) (seal-key-empty))))
+          (res/Ok (make-sealkeyring be suite-id has-ar did
+                                    (car ar-prks) (car (cdr ar-prks)) (cdr (cdr ar-prks))
+                                    has-sy (if has-sy group-id 0) prk-sy nil nil))))))
+
+  ;; Construct a validated SealKeyRing from imported SealKey handles whose bytes the caller already checked to be
+  ;; non-zero. Everything else is checked here: a handle without a live 32-byte key of be gives SealBadKey. Wipes the
+  ;; input keys on every validation error and right after derivation on success (exception: see keyring-from-handles).
   (def seal-keyring-new-from-keys-prechecked ((be SealBackend) (suite-id i64) (db-id (? str)) (dek-k (? SealKey))
                                               (group-id i64) (sy-k (? SealKey))) -> (res/Result SealKeyRing SealErr)
-    (let ((has-ar (not (null dek-k)))
-          (has-sy (not (null sy-k))))
-      (cond
-        ((not (fx= suite-id (ADME-SUITE-CHACHA20-POLY1305)))
-         (progn (wipe-opt-keys! be dek-k sy-k) (res/Err (SealUnsupportedSuite))))
-        ((and (not has-ar) (not has-sy)) (res/Err (SealBadKey)))
-        ((and has-ar (or (null db-id) (not (fx= (len db-id) 32)) (not (ct-nonzero-p db-id))))
-         (progn (wipe-opt-keys! be dek-k sy-k) (res/Err (SealBadDbId))))
-        ((and has-sy (or (fx< group-id 1) (not (sg/u60-valid-p group-id))))
-         (progn (wipe-opt-keys! be dek-k sy-k) (res/Err (SealBadKey))))
-        (t (let* ((did (if (and has-ar (not (null db-id))) db-id ""))
-                  (ar-prks (if (not (null dek-k))
-                             (derive-atrest-prks be dek-k did)
-                             (cons (seal-key-empty) (cons (seal-key-empty) (seal-key-empty)))))
-                  (prk-sy (if (not (null sy-k)) (derive-sync-prk be sy-k group-id) (seal-key-empty))))
-             (res/Ok (make-sealkeyring be suite-id has-ar did
-                                       (car ar-prks) (car (cdr ar-prks)) (cdr (cdr ar-prks))
-                                       has-sy (if has-sy group-id 0) prk-sy nil nil)))))))
+    (keyring-from-handles be suite-id db-id dek-k group-id sy-k nil))
 
-  ;; Construct a validated SealKeyRing from pre-imported 32-byte SealKey handles (zero GC-heap master key copies).
-  ;; Always wipes input keys (both on every validation failure and immediately after PRK derivation on success).
+  ;; Construct a validated SealKeyRing from imported SealKey handles, also rejecting all-zero keys. Same errors and
+  ;; wiping as seal-keyring-new-from-keys-prechecked.
   (def seal-keyring-new-from-keys ((be SealBackend) (suite-id i64) (db-id (? str)) (dek-k (? SealKey))
                                    (group-id i64) (sy-k (? SealKey))) -> (res/Result SealKeyRing SealErr)
-    (let ((has-ar (not (null dek-k)))
-          (has-sy (not (null sy-k))))
-      (cond
-        ((not (fx= suite-id (ADME-SUITE-CHACHA20-POLY1305)))
-         (progn (wipe-opt-keys! be dek-k sy-k) (res/Err (SealUnsupportedSuite))))
-        ((and (not has-ar) (not has-sy)) (res/Err (SealBadKey)))
-        ((and has-ar (or (null db-id) (not (fx= (len db-id) 32)) (not (ct-nonzero-p db-id))))
-         (progn (wipe-opt-keys! be dek-k sy-k) (res/Err (SealBadDbId))))
-        ((and (not (null dek-k)) (or (not (sealkey-len-32-p dek-k)) (sealkey-zero32-p be dek-k)))
-         (progn (wipe-opt-keys! be dek-k sy-k) (res/Err (SealBadKey))))
-        ((and (not (null sy-k))
-              (or (not (sealkey-len-32-p sy-k)) (sealkey-zero32-p be sy-k)
-                  (fx< group-id 1) (not (sg/u60-valid-p group-id))))
-         (progn (wipe-opt-keys! be dek-k sy-k) (res/Err (SealBadKey))))
-        ((and (not (null dek-k)) (not (null sy-k)) (funcall (sealbackend-ct-eq be) dek-k sy-k))
-         (progn (wipe-opt-keys! be dek-k sy-k) (res/Err (SealKeySeparationViolation))))
-        (t (let* ((did (if (and has-ar (not (null db-id))) db-id ""))
-                  (ar-prks (if (not (null dek-k))
-                             (derive-atrest-prks be dek-k did)
-                             (cons (seal-key-empty) (cons (seal-key-empty) (seal-key-empty)))))
-                  (prk-sy (if (not (null sy-k)) (derive-sync-prk be sy-k group-id) (seal-key-empty))))
-             (res/Ok (make-sealkeyring be suite-id has-ar did
-                                       (car ar-prks) (car (cdr ar-prks)) (cdr (cdr ar-prks))
-                                       has-sy (if has-sy group-id 0) prk-sy nil nil)))))))
+    (keyring-from-handles be suite-id db-id dek-k group-id sy-k t))
 
   ;; Construct a validated SealKeyRing for at-rest, sync, or both; enforces suite=1, CT non-zero db_id,
   ;; group_id in 1..2^60-1, uniform 32-byte DEK_atrest / K_sync with CT separation, and immediate wipe of
