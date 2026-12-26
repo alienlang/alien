@@ -469,10 +469,27 @@
     (and (not (null ghit)) (not (null (xa-sb-get-val (cat " ?fneffdecl:" fn) stypes)))
       (not (null (xa-fncap-rawt-nom-evars (car ghit) nil))))))
 
+;; True when an ADT `match` field-read marker's declared field type in ` ?typmeta:<tname>` publishes effect variables
+;; bound by the ADT header and every callable slot is effect-annotated (never trusting a user-overridden accessor).
+(def- xa-fncap-mfld-ret-evars-p (rhs spec stypes)
+  (let* ((tname (nth 1 spec))
+         (dh (if (null stypes) nil (xa-sb-get-val (cat "data:" tname) stypes)))
+         (tm (if (null stypes) nil (xa-sb-get-val (cat " ?typmeta:" tname) stypes))))
+    (cond
+      ((and tm (pairp rhs) (numberp (xa-nth-safe 2 rhs)))
+       (let ((raw (xa-gtyp-mfld-raw (nth 2 spec) (- (nth 2 rhs) 1) (nth 2 tm))))
+         (if (null raw)
+           nil
+           (let ((revs (xa-fncap-rawt-evars (list (cdr raw)) nil)))
+             (and (not (null revs))
+               (xa-fncap-evars-all-in-p revs (xa-hdr-effparams-only (nth 1 tm) nil))
+               (xa-fncap-rawt-calls-eff-p (list (cdr raw))))))))
+      ((or dh tm) nil)
+      (t (xa-fncap-fn-ret-evars-p (str (car spec)) stypes)))))
+
 ;; Tests whether a dynamic call target expression is EFFECT-TRACKED: an effect-annotated binding, a
-;; projection out of one (seen through a `__xa_uniq` binder tag), an ADT `match` field read whose accessor would be
-;; tracked (the checker types the binder as that accessor call), or a call to a function whose declared return type
-;; publishes an effect variable.
+;; projection out of one (seen through a `__xa_uniq` binder tag), an ADT `match` field read whose declared field type
+;; publishes effect variables, or a call to a function whose declared return type publishes an effect variable.
 ;; The effect checker already charges the caller for such a call, so it is not the unaccounted `any`-typed
 ;; dynamic call that `!dyn` isolation exists to catch; `xa-fncap-pass2-loop` exempts it.
 (def- xa-fncap-eff-tracked-p (e bnd stypes depth)
@@ -486,7 +503,7 @@
     ((xa-trdyn-dynm-callee-p e) t)
     ((and (equal (str (car e)) "__xa_uniq") (pairp (cdr (cdr e))))
      (let ((spec (xa-gtyp-mfld-spec (cdr e))))
-       (or (and (not (null spec)) (xa-fncap-fn-ret-evars-p (str (car spec)) stypes))
+       (or (and (not (null spec)) (xa-fncap-mfld-ret-evars-p (nth 2 e) spec stypes))
          (xa-fncap-eff-tracked-p (nth 2 e) bnd stypes (+ depth 1)))))
     (t
      (let ((hn (string-downcase (str (car e)))))

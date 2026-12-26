@@ -961,28 +961,140 @@
           (xa-gtyp-flag-cands-idx (cdr names) funs st0 gidx grtbl decl (if (null c) acc (cons c acc))))))))
 
 ;; Instantiates a polymorphic callee's result: a parameter whose result slots its body proves empty becomes bottom,
-;; and so does a bottom-preserving parameter whose every argument slot is bottom; the rest keep their variables.
-(def- xa-gtyp-call-ret-tmap (hn tmap iptypes arg_vals subst grtbl)
-  (if (null tmap)
-    nil
-    (let ((bot (xa-sb-get-val (cat " ?bot:" hn) grtbl)) (pres (xa-sb-get-val (cat " ?pres:" hn) grtbl)))
-      (xa-gtyp-call-ret-pres pres iptypes arg_vals subst (xa-gtyp-call-ret-bot bot tmap)))))
+;; and so does a bottom-preserving parameter whose every argument slot is bottom; the rest keep their variables. A
+;; sibling's proven constructor has no body to probe, but it only stores its arguments: each of its parameters is
+;; bottom-preserving, and one that no argument slot mentions is empty.
+(def- xa-gtyp-call-ret-tmap (hn rawret tmap iptypes arg_vals subst grtbl state)
+  (cond
+    ((null tmap) nil)
+    ((xa-xctor-p hn rawret state)
+     (xa-gtyp-call-ret-pres (map-fold (lambda (acc k _v) (cons k acc)) nil tmap) 0 iptypes arg_vals subst tmap))
+    (t
+     (let ((bot (xa-sb-get-val (cat " ?bot:" hn) grtbl)) (pres (xa-sb-get-val (cat " ?pres:" hn) grtbl)))
+       (xa-gtyp-call-ret-pres pres 1 iptypes arg_vals subst (xa-gtyp-call-ret-bot bot tmap))))))
 
 ;; Binds every body-proven bottom parameter to "__err__".
 (def- xa-gtyp-call-ret-bot (qs tmap)
   (if (null qs) tmap (xa-gtyp-call-ret-bot (cdr qs) (xa-avl-put (car qs) "__err__" tmap))))
 
-;; Binds a bottom-preserving parameter to "__err__" when its variable is still unbound and all of its argument slots
-;; are bottom.
-(def- xa-gtyp-call-ret-pres (qs iptypes arg_vals subst tmap)
+;; Raises the status of wanted variable key `k` in `occ` from `old` to `v` (0 none, 1 every slot so far bottom,
+;; 2 some slot carries a value), returning `(occ . live)` with `live` counting the wanted variables not yet at 2.
+(def- xa-gtyp-occ-all-note (k old v occ live)
+  (if (fx>= old v)
+    (cons occ live)
+    (cons (xa-avl-put k v occ) (if (fx= v 2) (fx- live 1) live))))
+
+;; Marks every wanted variable of a type `xa-gtyp-occ-all-loop` cannot pair with an actual slot as carrying a value,
+;; in one explicit-stack walk that visits exactly the slots `xa-gtyp-occurs-n` does with no substitution, size budget
+;; included. The caller does not descend into that type again, so those slots still cost one visit in all.
+(def- xa-gtyp-occ-all-occurs-loop (stk n occ live)
+  (if (or (null stk) (fx= live 0))
+    (cons occ live)
+    (let* ((t0 (car stk))
+           (rem (cdr stk))
+           (n1 (fx+ n 1))
+           (_c (xa-gtyp-size-chk-in n1 (* 4 (xa-gtyp-size-lim)) nil)))
+      (cond
+        ((and (pairp t0) (equal (car t0) "uv"))
+         (let* ((k (xa-gtyp-uv-key (nth 1 t0)))
+                (old (xa-sb-get-val k occ))
+                (r (if (null old) (cons occ live) (xa-gtyp-occ-all-note k old 2 occ live))))
+           (xa-gtyp-occ-all-occurs-loop rem n1 (car r) (cdr r))))
+        ((and (pairp t0) (or (equal (car t0) "g") (equal (car t0) "m")))
+         (let* ((s1 (xa-rev-prepend (nth 2 t0) rem))
+                (lits (xa-nth-safe 3 t0))
+                (s2 (if (pairp lits) (xa-rev-prepend lits s1) s1)))
+           (xa-gtyp-occ-all-occurs-loop s2 n1 occ live)))
+        ((and (pairp t0) (equal (car t0) "h"))
+         (let ((lits (xa-nth-safe 2 t0)))
+           (xa-gtyp-occ-all-occurs-loop (if (pairp lits) (xa-rev-prepend lits rem) rem) n1 occ live)))
+        ((and (pairp t0) (equal (car t0) "values"))
+         (xa-gtyp-occ-all-occurs-loop (xa-rev-prepend (nth 1 t0) rem) n1 occ live))
+        ((xa-gtyp-or-p t0) (xa-gtyp-occ-all-occurs-loop (xa-rev-prepend (nth 1 t0) rem) n1 occ live))
+        ((and (xa-gtyp-ja-p t0) (pairp (nth 1 t0)))
+         (xa-gtyp-occ-all-occurs-loop (xa-rev-prepend (nth 1 t0) rem) n1 occ live))
+        ((and (pairp t0) (equal (car t0) "?")) (xa-gtyp-occ-all-occurs-loop (cons (nth 1 t0) rem) n1 occ live))
+        ((and (pairp t0) (equal (car t0) "fn"))
+         (xa-gtyp-occ-all-occurs-loop (cons (nth 2 t0) (xa-rev-prepend (nth 1 t0) rem)) n1 occ live))
+        ((and (pairp t0) (equal (car t0) "u"))
+         (xa-gtyp-occ-all-occurs-loop (cons (nth 1 t0) (cons (nth 2 t0) rem)) n1 occ live))
+        ((xa-gtyp-vn-p t0) (xa-gtyp-occ-all-occurs-loop (cons (nth 2 t0) (cons (nth 3 t0) rem)) n1 occ live))
+        ((xa-vlin-p t0) (xa-gtyp-occ-all-occurs-loop (xa-ffi-cstr-saved-regs (nth 2 t0) rem) n1 occ live))
+        (t (xa-gtyp-occ-all-occurs-loop rem n1 occ live))))))
+
+;; `xa-gtyp-occ-bot-loop` for every wanted variable at once: one explicit-stack traversal of the `(parameter . actual)`
+;; pairs in `stk` records each variable's status in `occ`, where a scalar slot costs the same however many phantom
+;; parameters the callee has. It follows the same pairs in the same order, and it stops once no wanted variable is
+;; left below 2, just as the single-variable walk stops at 2.
+(def- xa-gtyp-occ-all-loop (stk subst occ live)
+  (if (or (null stk) (fx= live 0)) occ
+    (let* ((pt (car (car stk))) (at (cdr (car stk))) (rem (cdr stk)))
+      (if (not (pairp pt))
+        (xa-gtyp-occ-all-loop rem subst occ live)
+        (let ((cp (car pt)))
+          (cond
+            ((equal cp "uv")
+             (let* ((k (xa-gtyp-uv-key (nth 1 pt))) (old (xa-sb-get-val k occ)))
+               (if (null old)
+                 (xa-gtyp-occ-all-loop rem subst occ live)
+                 (let ((r (xa-gtyp-occ-all-note k old (if (equal (xa-gtyp-deref at subst) "__err__") 1 2) occ live)))
+                   (xa-gtyp-occ-all-loop rem subst (car r) (cdr r))))))
+            ((equal cp "?")
+             (let ((d (xa-gtyp-deref at subst)))
+               (xa-gtyp-occ-all-loop
+                 (cons (cons (nth 1 pt)
+                         (cond ((or (equal d "__err__") (equal d "nil")) "__err__")
+                               ((xa-gtyp-tag-p d "?") (nth 1 d))
+                               (t d))) rem)
+                 subst occ live)))
+            ((equal cp "g")
+             (let ((d (xa-gtyp-deref at subst)) (pargs (nth 2 pt)))
+               (xa-gtyp-occ-all-loop
+                 (cond
+                   ((equal d "__err__") (xa-gtyp-push-pairs pargs pargs rem))
+                   ((and (xa-gtyp-tag-p d "g") (equal (nth 1 d) (nth 1 pt))
+                         (fx= (xa-list-len (nth 2 d)) (xa-list-len pargs)))
+                    (xa-gtyp-push-pairs pargs (nth 2 d) rem))
+                   (t (xa-gtyp-fold-push-pair pargs nil rem)))
+                 subst occ live)))
+            (t (let ((r (xa-gtyp-occ-all-occurs-loop (list pt) 0 occ live)))
+                 (xa-gtyp-occ-all-loop rem subst (car r) (cdr r))))))))))
+
+;; Collects the parameters of `qs` whose variable is still unbound, as `(pairs occ live)`: each `(name . key)` in
+;; `pairs`, every distinct key seeded to 0 in `occ`, and the count of those keys. Names with no variable, or one the
+;; arguments already bound, never reach the traversal.
+(def- xa-gtyp-call-ret-unbound (qs subst tmap pairs occ live)
   (if (null qs)
-    tmap
+    (list pairs occ live)
     (let* ((hit (xa-avl-get (car qs) tmap))
            (u (if (null hit) nil (cdr hit)))
-           (d (if (xa-gtyp-tag-p u "uv") (xa-gtyp-deref u subst) nil))
-           (allbot (and (xa-gtyp-tag-p d "uv")
-                        (equal (xa-gtyp-occ-bot-loop (xa-gtyp-push-pairs iptypes arg_vals nil) (nth 1 u) subst 0) 1))))
-      (xa-gtyp-call-ret-pres (cdr qs) iptypes arg_vals subst (if allbot (xa-avl-put (car qs) "__err__" tmap) tmap)))))
+           (d (if (xa-gtyp-tag-p u "uv") (xa-gtyp-deref u subst) nil)))
+      (if (not (xa-gtyp-tag-p d "uv"))
+        (xa-gtyp-call-ret-unbound (cdr qs) subst tmap pairs occ live)
+        (let* ((k (xa-gtyp-uv-key (nth 1 u))) (new (null (xa-sb-get-val k occ))))
+          (xa-gtyp-call-ret-unbound (cdr qs) subst tmap (cons (cons (car qs) k) pairs)
+            (if new (xa-avl-put k 0 occ) occ) (if new (fx+ live 1) live)))))))
+
+;; Binds each `(name . key)` of `pairs` to "__err__" when its status in `occ` lies in [`lo`, 2).
+(def- xa-gtyp-call-ret-bind (pairs lo occ tmap)
+  (if (null pairs)
+    tmap
+    (let ((v (xa-sb-get-val (cdr (car pairs)) occ)))
+      (xa-gtyp-call-ret-bind (cdr pairs) lo occ
+        (if (and (fx>= v lo) (fx< v 2)) (xa-avl-put (car (car pairs)) "__err__" tmap) tmap)))))
+
+;; Binds a bottom-preserving parameter to "__err__" when its variable is still unbound and all of its argument slots
+;; are bottom, of which there must be some when `lo` is 1 (0: none will do). One pass seeds the unbound variables, one
+;; traversal of the arguments settles all of them, and one pass binds the results, so a constructor with `P` phantom
+;; parameters and `A` argument slots costs `O(P + A)` rather than a rebuilt argument worklist per parameter.
+(def- xa-gtyp-call-ret-pres (qs lo iptypes arg_vals subst tmap)
+  (if (null qs)
+    tmap
+    (let ((u (xa-gtyp-call-ret-unbound qs subst tmap nil nil 0)))
+      (if (null (car u))
+        tmap
+        (xa-gtyp-call-ret-bind (car u) lo
+          (xa-gtyp-occ-all-loop (xa-gtyp-push-pairs iptypes arg_vals nil) subst (nth 1 u) (nth 2 u)) tmap)))))
 
 ;; Erases the call's own unbound type variables in its result (`uvset` built from `terms`) to `any`.
 (def- xa-gtyp-erase-call-uvs (r0 terms)
@@ -1043,14 +1155,14 @@
                      (xa-gtyp-eff-subst-one (xa-gtyp-fn-cap-eff hn st0) fneff emap 'subst nil) state))))
     (cond
       ((not (null rawret))
-       (let* ((rtmap (xa-gtyp-call-ret-tmap hn tmap1 iptypes av (car dyn2) grtbl))
+       (let* ((rtmap (xa-gtyp-call-ret-tmap hn rawret tmap1 iptypes av (car dyn2) grtbl state))
               (iret0 (xa-gtyp-raw-eval rawret rtmap st0 nil))
               (iret (if (null fneff) iret0 (xa-gtyp-rw-eff-eval iret0 fneff emap 'substt nil)))
               (r0 (if (null rtmap) iret (xa-gtyp-resolve-eval iret (car dyn2) nil))))
          (cons (if (null rtmap) r0 (xa-gtyp-erase-call-uvs r0 (cons iret iptypes))) dyn2)))
       ((xa-gtyp-widened-p grhit) (cons nil dyn2))
       ((not (null grhit))
-       (let* ((rtmap (xa-gtyp-call-ret-tmap hn tmap1 iptypes av (car dyn2) grtbl))
+       (let* ((rtmap (xa-gtyp-call-ret-tmap hn rawret tmap1 iptypes av (car dyn2) grtbl state))
               (ufr (xa-gtyp-fresh-uvs-eval grhit rtmap nil nil (cdr dyn2)))
               (dyn3 (cons (car dyn2) (nth 2 ufr)))
               (iret (if (null fneff) (car ufr) (xa-gtyp-rw-eff-eval (car ufr) fneff emap 'substt nil)))
@@ -1815,26 +1927,56 @@
       (xa-gtyp-cont ret env kstk state dyn)
       (xa-gtyp-eval (car args) env (cons (vec 4 (xa-gtyp-push-pairs-env (cdr args) env) t (vec 12 ret env hn)) kstk) state dyn))))
 
-;; `(accessor type)` spec of an ADT `match` field-read marker `(__xa_uniq nil (vec-ref v i) nil (quote spec))`
+;; `(accessor type variant [hint])` spec of an ADT `match` field-read marker `(__xa_uniq nil (vec-ref v i) nil (quote spec))`
 ;; emitted by `xa-mac-adt-fld-proj`, or nil for any other `__xa_uniq` form (Wave-T18 `__xa_` specs included).
 (def xa-gtyp-mfld-spec (args)
   (if (and (pairp args) (null (xa-mty-marker-spec args)) (null (car args)) (pairp (cdr args)) (pairp (cdr (cdr args))) (null (nth 2 args))
         (pairp (cdr (cdr (cdr args)))) (null (cdr (cdr (cdr (cdr args))))))
     (let ((q (nth 3 args)))
       (if (and (pairp q) (equal (car q) 'quote) (pairp (cdr q)) (pairp (nth 1 q))
-            (symbolp (car (nth 1 q))) (pairp (cdr (nth 1 q))) (stringp (nth 1 (nth 1 q))) (null (xa-trdyn-mspec args)))
+            (symbolp (car (nth 1 q))) (pairp (cdr (nth 1 q))) (stringp (nth 1 (nth 1 q)))
+            (pairp (cdr (cdr (nth 1 q)))) (stringp (nth 2 (nth 1 q))) (null (xa-trdyn-mspec args)))
         (nth 1 q)
         nil))
     nil))
 
-;; Types an ADT `match` field binder directly against the generated accessor's module signature (`xa-gtyp-apcv-user`),
-;; bypassing local lexical shadowing of `acc` because runtime projection lowers to `__xa_b_vec-ref` and never calls
-;; the shadowed local. Under `--strict-types`, rigid type parameters evaluate `rhs` directly, while a non-ADT scrutinee
-;; or missing accessor binds a fresh opaque rigid type instead of `any`. A matched union holding a newtype over the
-;; ADT is refused (`xa-mty-chk-nom-member`): the variant test passes the newtype's erased values too.
+;; Declared raw type of slot `i` (0-based) of exact variant `vname` in raw variant list `rvs`, as `(cons t raw)`; else nil.
+(def xa-gtyp-mfld-raw (vname i rvs)
+  (cond
+    ((or (null rvs) (fx< i 0)) nil)
+    ((and (pairp (car rvs)) (equal (car (car rvs)) vname))
+     (let ((ft (xa-nth-safe (+ i 1) (car rvs))))
+       (if (or (null ft) (equal ft 0)) nil (cons t ft))))
+    (t (xa-gtyp-mfld-raw vname i (cdr rvs)))))
+
+;; Types a `match` field binder from the ADT declaration `tm` (`" ?typmeta:"`): evaluates `raw` (`(cons t field-type)`)
+;; under an unspellable synthetic key `syn` with explicit ` ?gfntp:`/` ?gfneff:`/` ?fneff:` entries, so user overrides
+;; on `acc` can never inject bogus type variables, effect variables, or spurious capability requirements. The projection
+;; never calls `acc`, so the call's generic re-check record is dropped.
+(def- xa-gtyp-mfld-ty (acc raw tname tm vs vt env state dyn)
+  (let* ((st0 (vec-ref state 3))
+         (syn (cat " ?mfld:" acc))
+         (tps (nth 1 tm))
+         (pt (if (null tps) (sym tname) (cons (sym tname) (xa-mac-strs-to-syms tps nil))))
+         (st1 (xa-sb-put (cat " ?gfntp:" syn) (if (null tps) nil (xa-nt-plain-tps tps nil))
+                (xa-sb-put (cat " ?gfneff:" syn) (if (null tps) nil (xa-hdr-effparams-only tps nil))
+                  (xa-sb-put (cat " ?fneff:" syn) nil st0))))
+         (s0 (car dyn))
+         (old (if (null s0) nil (get s0 " ?efftp-refs")))
+         (r (xa-gtyp-apcv-gen syn (list vs) (list vt) env state dyn 1 (cons (list pt) (cdr raw)) nil
+              (vec-ref state 0) (vec-ref state 2) st1 nil nil))
+         (s1 (car (cdr r))))
+    (if (or (null s1) (eq (get s1 " ?efftp-refs") old))
+      r
+      (cons (car r) (cons (xa-avl-put " ?efftp-refs" old s1) (cdr (cdr r)))))))
+
+;; Types an ADT `match` field binder by the ADT's declaration (`xa-gtyp-mfld-ty`), never falling back to a user
+;; accessor signature when `data:` / `?typmeta:` exists for `tname`. Under `--strict-types`, rigid type parameters
+;; evaluate `rhs` directly, while a non-ADT scrutinee binds a fresh opaque rigid type instead of `any`. A matched
+;; union holding a newtype over the ADT is refused (`xa-mty-chk-nom-member`): the variant test passes erased values too.
 (def- xa-gtyp-eval-mfld (rhs spec env kstk state dyn)
   (let* ((vs (if (and (pairp rhs) (pairp (cdr rhs)) (symbolp (nth 1 rhs)) (not (null (nth 1 rhs)))) (nth 1 rhs) nil))
-         (acc (str (car spec))) (tname (nth 1 spec))
+         (acc (str (car spec))) (tname (nth 1 spec)) (vname (nth 2 spec))
          (av (if (null vs) nil (xa-gtyp-try-atom-val vs (car env))))
          (vt (if (null av) nil (xa-gtyp-deref (cdr av) (car dyn))))
          (adt-p (or (and (stringp vt) (equal vt (cat "struct:" tname)))
@@ -1848,9 +1990,14 @@
          (xa-gtyp-cont (list "tp" (cons nil (cat "#mf:" (str gid)))) env kstk state (cons (car dyn) (+ gid 1)))))
       ((null vs) (xa-gtyp-cont nil env kstk state dyn))
       (t
-       (let* ((ghit (xa-gtyp-raw-signature acc state))
-              (res (xa-gtyp-apcv-user acc (list vs) (list (if adt-p vt nil)) env state dyn 1 ghit
-                     (vec-ref state 0) (vec-ref state 2) (vec-ref state 3) (vec-ref state 6))))
+       (let* ((dh (xa-sb-get-val (cat "data:" tname) (vec-ref state 3)))
+              (tm (xa-sb-get-val (cat " ?typmeta:" tname) (vec-ref state 3)))
+              (raw (if (and tm (numberp (xa-nth-safe 2 rhs))) (xa-gtyp-mfld-raw vname (- (nth 2 rhs) 1) (nth 2 tm)) nil))
+              (res (cond
+                     ((not (null raw)) (xa-gtyp-mfld-ty acc raw tname tm vs (if adt-p vt nil) env state dyn))
+                     ((or dh tm) (cons nil dyn))
+                     (t (xa-gtyp-apcv-user acc (list vs) (list (if adt-p vt nil)) env state dyn 1 (xa-gtyp-raw-signature acc state)
+                          (vec-ref state 0) (vec-ref state 2) (vec-ref state 3) (vec-ref state 6))))))
          (if (and (null kstk) (null (vec-ref state 8))) res (xa-gtyp-cont (car res) env kstk state (cdr res))))))))
 
 ;; Checks a typed uniqueness/let-annotation wrapper (including bidirectional typed-lambda, effect, and branch checks),

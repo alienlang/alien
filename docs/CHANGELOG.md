@@ -136,6 +136,13 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 - Programs that use `self`, `recv` or `make-pid` without calling a closure failed to compile to an object for Linux,
   Android, Windows and macOS in the default object mode (`undefined intra-text branch target: rt_err_arity_clo`).
   `--lib`, `--acr`, iOS and executables were not affected.
+||||||| parent of 169c5038 (fix(xao,types): link AlienMVC incrementally with producer-proven generic constructors)
+- Fixed incremental [`--xao-cache`](internals.md) builds of programs that use AlienMVC. Exported `newtype`s and types
+  that only a macro's helpers name now reach other units, and a struct with an `i64-vec` field before a list field links.
+  A generic `data` constructor may be called at a type that promises an effect, such as one holding a `!pure` callback,
+  because its unit publishes a proof that it only stores its arguments. User functions and overrides of a constructor
+  are still refused. A `match` binder now always has the field type the `data` declaration gives. Before, a program could
+  replace the field's accessor and read an integer as a string.
 - AArch64 ELF objects now enforce cross-module Typed Alien-S signatures with a real unreachable `JUMP26` branch in
   each calling leaf, matching Mach-O, because older LLD releases discard `R_AARCH64_NONE` and would link a mismatched
   slice. The compiler also got slightly smaller, while its multi-target checks now track the current SHA probe,

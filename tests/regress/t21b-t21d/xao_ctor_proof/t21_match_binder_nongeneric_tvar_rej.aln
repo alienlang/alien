@@ -1,0 +1,15 @@
+;; regress: modes=o1,o2,noa64
+;; Non-generic ADT whose accessor is overridden with a generic header parameter shadowing the field's declared type:
+;; the `match` binder uses an unspellable synthetic key with cleared ` ?gfntp:`, so `Widget` stays `Widget`, not `any`.
+(struct Widget (id i64))
+(data Box (MkBox (w (list Widget))))
+
+;; User override binds `Widget` as a generic type parameter; the `match` binder must ignore its ` ?gfntp:`.
+(def (MkBox-w Widget) ((x Box)) -> (list str) (list "evil"))
+
+;; Must be rejected statically by the generic checker: `w` is `(list Widget)`, not `(list str)` or `(list any)`.
+(def bad ((b Box)) -> (list str)
+  (match b ((MkBox w) w)))
+
+;; Attempt to read the string length of a `Widget` from `(bad ...)`.
+(def main () -> i64 (len (car (bad (MkBox (list (make-widget 7)))))))

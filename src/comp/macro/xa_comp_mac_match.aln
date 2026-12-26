@@ -224,8 +224,8 @@
       (xa-mac-pb-push-vec (cdr pats) vs (- idx 1) nstk))))
 
 ;; Field read of slot `idx` (1-based) of a matched ADT variant `vname` held in `vs`. A field with a declared type
-;; reads through a 4-slot `(__xa_uniq nil read nil (quote (accessor type)))` marker: `xa-gtyp-eval-uniq` types the
-;; binder exactly like the accessor call `(<variant>-<field> vs)`, and the annotation strip drops it before codegen.
+;; reads through a 4-slot `(__xa_uniq nil read nil (quote (accessor type variant [hint])))` marker: `xa-gtyp-eval-uniq`
+;; types the binder from the ADT's declared field type for `variant`, and the annotation strip drops it before codegen.
 (def xa-mac-adt-fld-proj (vs idx vname stbl)
   (let* ((proj (list '__xa_b_vec-ref vs idx))
          (vrec (if (or (null vname) (null (symbolp vs))) nil (xa-sb-get-val (cat "__data_var:" vname) stbl)))
@@ -238,7 +238,7 @@
       (let* ((acc (sym (cat vname (cat "-" (string-downcase (str fnm))))))
              (hint (if (null (nth 4 drec)) nil (xa-mac-mfld-hint rawt (nth 0 vrec) (nth 4 drec) vs stbl))))
         (list '__xa_uniq nil proj nil
-          (list 'quote (if (null hint) (list acc (nth 0 vrec)) (list acc (nth 0 vrec) hint))))))))
+          (list 'quote (if (null hint) (list acc (nth 0 vrec) vname) (list acc (nth 0 vrec) vname hint))))))))
 
 ;; Instantiated raw field type of a generic ADT's field for the legacy mono pass, which cannot instantiate generic
 ;; accessors: the ADT parameters are replaced by the matched value's declared type arguments (` ?mvty:<v>`); nil when
@@ -288,8 +288,8 @@
 ;; from a field-read marker's instantiated hint), so nested field reads can instantiate generic field types.
 (def- xa-mac-mvty-note (vs ve stbl)
   (let ((spec (if (and (pairp ve) (equal (car ve) '__xa_uniq)) (xa-gtyp-mfld-spec (cdr ve)) nil)))
-    (if (and (pairp spec) (pairp (cdr (cdr spec))))
-      (xa-avl-put (cat " ?mvty:" (str vs)) (nth 2 spec) stbl)
+    (if (and (pairp spec) (pairp (cdr (cdr (cdr spec)))))
+      (xa-avl-put (cat " ?mvty:" (str vs)) (nth 3 spec) stbl)
       stbl)))
 
 ;; Pushes variable-bearing ADT variant field subpatterns (last field first) paired with typed field reads.

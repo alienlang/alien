@@ -1,0 +1,17 @@
+;; regress: modes=o1,o2,noa64
+;; Two variants whose `<variant>-<field>` accessor names collide (`A-B-c` vs `A-b-c`): a `match` binder identifies
+;; its exact variant from the pattern and never falls back to a user-overridden accessor claiming `!pure`.
+(data (Ambig !e) (A-B (c (fn () i64 !e))) (A (b-c (fn () i64 !e))))
+
+;; User override claims a pure callback; neither variant's `match` binder may use this signature.
+(def (A-B-c !e) ((x (Ambig !e))) -> (fn () i64 !pure) (lambda () -> i64 0))
+
+;; Must be rejected statically in `escape`: `f` has declared field type `(fn () i64 !io)` in pure `escape`.
+(def escape ((x (Ambig !io))) -> i64
+  (match x
+    ((A-B f) (funcall f))
+    ((A f) (funcall f))))
+
+;; Build an `!io` variant cleanly in `!io` `main` and hand it to pure `escape`.
+(def main () -> i64 !io
+  (escape (A-B (lambda () -> i64 !io (progn (print "boom") 1)))))

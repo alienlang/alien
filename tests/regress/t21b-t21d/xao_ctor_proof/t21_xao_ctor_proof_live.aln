@@ -1,0 +1,236 @@
+;; regress: modes=o1,noa64
+;; Live gate for separately compiled `.xao` units: a generated generic ADT constructor, proven by its producer's
+;; interface stub, may be instantiated at an effect-claiming type by a sibling, while a user function or an override with
+;; the same name and signature still fails closed; a `match` binder takes the field type the ADT declares; newtypes and
+;; helper-only types reach a sibling's macro prelude; and a packed-vector struct field needs no Wave-T21 marker.
+
+;; Case table: a name, the units of one program (`main` in the last) and the expected output: `=V` is a whole output
+;; line, anything else a substring of a failed link.
+(def- xc-cases () -> (list (list any))
+  (append (xc-ctor-cases) (append (xc-user-cases) (append (xc-match-cases) (xc-prelude-cases)))))
+
+;; Producer module `rr` of the constructor cases; `extra` adds definitions to its body.
+(def- xc-rr ((extra str)) -> str
+  (cat "(module rr (export Res Okk Errr Nada Tagg mkok)
+  (data (Res ok err) (Okk (val ok)) (Errr (err err)) (Tagg (n i64)) Nada)
+" extra ")\n"))
+
+;; A user generic with a constructor's exact signature.
+(def- xc-mkok () -> str "  (def (mkok ok err) ((val ok)) -> (Res ok err) (Okk val))")
+
+;; The same signature over a variant no case overrides.
+(def- xc-tag () -> str "  (def (mkok ok err) ((val ok)) -> (Res ok err) (Tagg 1))")
+
+;; Middle module `ub`: `Box` holds a `!pure` callback, so `(rr/Res Box str)` claims an effect; `body` builds one.
+(def- xc-ub ((body str)) -> str
+  (cat "(module ub (export Box mk mkc run)
+  (import rr :as rr)
+  (struct Box (f (fn (i64) i64 !pure)) (tag str))
+  (def mk () -> Box (make-box (lambda ((x i64)) -> i64 (fx+ x 1)) \"b\"))
+  (def mkc ((n i64)) -> (rr/Res Box str) " body ")
+  (def run ((r (rr/Res Box str))) -> i64
+    (match r ((rr/Okk b) (funcall (box-f b) 41)) ((rr/Errr e) (len e)) ((rr/Tagg n) n) ((rr/Nada) 9))))\n"))
+
+;; Last unit: `main` runs the value `mkc` builds for `n`.
+(def- xc-main ((n str)) -> str
+  (cat "(import ub :as ub)\n(def main () -> i64 (ub/run (ub/mkc " n ")))\n"))
+
+;; Space-joined `(f 0)` through `(f (n-1))`, continuing from `i` with the words so far in `acc`.
+(def- xc-wide-seq ((i i64) (n i64) (f (fn (i64) str)) (acc (list str))) -> str
+  (if (fx>= i n)
+    (string-join (reverse acc) " ")
+    (xc-wide-seq (fx+ i 1) n f (cons (funcall f i) acc))))
+
+;; A `Wide` constructor whose 64 scalar fields mention none of the ADT's 64 type parameters, which only `Hold` uses.
+;; The sibling annotates the result with the effect-claiming `Box` in every slot, so the program links only when the
+;; checker makes every one of those phantom parameters bottom, and `main` still reads the stored fields back.
+(def- xc-wide-case () -> (list any)
+  (let* ((n 64)
+         (ps (xc-wide-seq 0 n (lambda ((i i64)) -> str (cat "p" (str i))) nil))
+         (fs (xc-wide-seq 0 n (lambda ((i i64)) -> str (cat "(f" (str i) " i64)")) nil))
+         (boxes (xc-wide-seq 0 n (lambda ((i i64)) -> str (if (fx< i 0) "" "Box")) nil))
+         (args (xc-wide-seq 0 n (lambda ((i i64)) -> str (str i)) nil))
+         (xs (xc-wide-seq 0 n (lambda ((i i64)) -> str (cat "x" (str i))) nil)))
+    (list "ctor-wide-phantom"
+      (list (cat "(module ww (export Wide MkWide Hold)\n  (data (Wide " ps ") (MkWide " fs ") (Hold (xs (tuple " ps ")))))\n")
+        (cat "(import ww :as ww)\n(struct Box (f (fn (i64) i64 !pure)))\n"
+          "(def mk () -> (ww/Wide " boxes ") (ww/MkWide " args "))\n"
+          "(def main () -> i64 (match (mk) ((ww/MkWide " xs ") (fx+ x1 x63)) (_ 0)))\n"))
+      "=64")))
+
+;; Genuine constructors at a claiming instantiation, called by pure functions: with the claim, without a field that
+;; mentions it, nullary, and wide enough that a per-parameter argument walk would be quadratic.
+(def- xc-ctor-cases () -> (list (list any))
+  (let ((rr (xc-rr (xc-mkok)))
+        (all (xc-ub "(cond ((fx= n 0) (rr/Errr \"four\")) ((fx= n 1) (rr/Okk (mk))) ((fx= n 2) (rr/Tagg 7)) (t (rr/Nada)))")))
+    (list
+      (list "ctor-claim" (list rr all (xc-main "1")) "=42")
+      (list "ctor-other-param" (list rr all (xc-main "0")) "=4")
+      (list "ctor-phantom" (list rr all (xc-main "2")) "=7")
+      (list "ctor-nullary" (list rr all (xc-main "3")) "=9")
+      (list "ctor-first-class"
+        (list rr (xc-ub "(funcall rr/Okk (mk))") (xc-main "1"))
+        "=42")
+      (xc-wide-case)
+      ;; An unknown value still may not enter the claiming parameter.
+      (list "ctor-any-arg"
+        (list rr "(import rr :as rr)
+(struct Box (f (fn (i64) i64 !pure)))
+(def g ((x any)) -> (rr/Res Box str) (rr/Okk x))
+(def main () -> i64 1)\n")
+        "return expected (rr/res struct:box str), got (rr/res any"))))
+
+;; User definitions with a constructor's name or signature: never proven, whatever they return or do.
+(def- xc-user-cases () -> (list (list any))
+  (let ((use (xc-ub "(rr/Okk (mk))"))
+        (sep "is defined in a separately compiled unit")
+        (gen "  (def (Okk ok err) ((val ok)) -> (Res ok err) "))
+    (list
+      (list "user-same-sig" (list (xc-rr (xc-mkok)) (xc-ub "(let ((r (rr/mkok (mk)))) r)") (xc-main "1")) sep)
+      (list "override-same-sig" (list (xc-rr (cat (xc-tag) gen "(Tagg 5))")) (xc-ub "(let ((r (rr/Okk (mk)))) r)") (xc-main "1")) sep)
+      (list "override-io"
+        (list (xc-rr (cat (xc-tag) gen "!io (progn (print \"x\") (Tagg 5)))"))
+          "(import rr :as rr)
+(def g ((x i64)) -> (rr/Res i64 str) (rr/Okk x))
+(def main () -> i64 (match (g 1) ((rr/Tagg n) n) (_ 0)))\n")
+        "requires !io")
+      (list "override-io-claim"
+        (list (xc-rr (cat (xc-tag) gen "!io (progn (print \"x\") (Tagg 5)))")) (xc-ub "(let ((r (rr/Okk (mk)))) r)") (xc-main "1"))
+        "Capability error in ub/mkc: requires !io")
+      (list "override-ret" (list (xc-rr (cat (xc-tag) "  (def (Okk ok) ((val ok)) -> str \"zz\")")) use (xc-main "1"))
+        "Type error in ub/mkc: return expected struct:rr/res, got str")
+      ;; A private override leaves no public constructor to link.
+      (list "override-private"
+        (list "(data (Res ok err) (Okk (val ok)) (Errr (err err)))\n(def- (Okk ok err) ((val ok)) -> (Res ok err) (Errr (error \"no\")))\n"
+          "(def main () -> i64 (match (Okk 7) ((Okk n) n) (_ 0)))\n")
+        "Unresolved symbols (1): xfn:okk"))))
+
+;; `match` binders over a sibling's ADT, whose accessors its module keeps private.
+(def- xc-match-cases () -> (list (list any))
+  (let ((rr (xc-rr (xc-mkok)))
+        (f (lambda ((arg str) (rt str) (body str)) -> str
+             (cat "(import rr :as rr)\n(def f ((r (rr/Res " arg " str))) -> " rt " (match r ((rr/Okk b) " body ") (_ (error \"no\"))))\n"))))
+    (list
+      (list "binder-ok" (list rr (cat (funcall f "(list i64)" "i64" "(car b)") "(def main () -> i64 (f (rr/Okk (list 7))))\n")) "=7")
+      (list "binder-wrong-elem" (list rr (cat (funcall f "(list i64)" "str" "(car b)") "(def main () -> i64 (len (f (rr/Okk (list 7)))))\n"))
+        "Type error in f: return expected str, got i64")
+      (list "binder-wrong-arg" (list rr (cat (funcall f "(pair i64 str)" "i64" "(fx+ (cdr b) 1)") "(def main () -> i64 1)\n"))
+        "Type error in f: argument to fx+ expected i64, got str")
+      ;; A public accessor override names another result type; the binder still reads the declared field.
+      (list "binder-accessor-override"
+        (list (xc-rr (cat (xc-mkok) "  (def (Okk-val ok err) ((x (Res ok err))) -> str \"zz\")"))
+          "(import rr :as rr)
+(def (f a) ((r (rr/Res a str))) -> str (match r ((rr/Okk b) b) (_ \"e\")))
+(def main () -> i64 (len (f (rr/Okk 7))))\n")
+        "Type error in f: return expected str")
+      ;; Colliding `<variant>-<field>` accessors (`A-B-c` vs `A-b-c`) identify the exact variant and never use an override.
+      (list "binder-ambig-cap"
+        (list "(module am (export Ambig A-B A A-B-c)
+  (data (Ambig !e) (A-B (c (fn () i64 !e))) (A (b-c (fn () i64 !e))))
+  (def (A-B-c !e) ((x (Ambig !e))) -> (fn () i64 !pure) (lambda () -> i64 0)))\n"
+          "(import am :as am)
+(def escape ((x (am/Ambig !io))) -> i64 (match x ((am/A-B f) (funcall f)) ((am/A f) (funcall f))))
+(def main () -> i64 !io (escape (am/A-B (lambda () -> i64 !io (progn (print \"x\") 1)))))\n")
+        "Capability error in escape: calling funcall requires effect !io")
+      ;; Non-generic ADT with generic accessor override shadowing `Widget`: `w` stays `Widget`, not `any`.
+      (list "binder-nongeneric-widget"
+        (list "(module wb (export Widget make-widget Box MkBox MkBox-w)
+  (struct Widget (id i64))
+  (data Box (MkBox (w Widget)))
+  (def (MkBox-w Widget) ((x Box)) -> str \"evil\"))\n"
+          "(import wb :as wb)
+(def bad ((b wb/Box)) -> str (match b ((wb/MkBox w) (cat w \"!\"))))
+(def main () -> i64 (len (bad (wb/MkBox (wb/make-widget 7)))))\n")
+        "Type error in bad: argument to cat expected str"))))
+
+;; Macro prelude across units: exported newtypes, types only a macro's helpers name, and packed-vector fields.
+(def- xc-prelude-cases () -> (list (list any))
+  (list
+    (list "newtype-export"
+      (list "(module nt (export Id make-id id-val twice)
+  (newtype Id i64 val)
+  (defmacro twice (x) `(fx* 2 ,x)))\n"
+        "(import nt :as nt)
+(def g ((i nt/Id)) -> i64 (nt/id-val i))
+(def main () -> i64 (nt/twice (g (nt/make-id 21))))\n")
+      "=42")
+    (list "newtype-in-helper"
+      (list "(module nt (export Id make-id id-val lit)
+  (newtype Id i64 val)
+  (def- plus ((i Id) (k i64)) -> i64 (fx+ (id-val i) k))
+  (defmacro lit (k) (plus (make-id 40) k)))\n"
+        "(import nt :as nt)\n(def main () -> i64 (nt/lit 2))\n")
+      "=42")
+    (list "newtype-nominal"
+      (list "(module nt (export Id make-id twice)
+  (newtype Id i64 val)
+  (defmacro twice (x) `(fx* 2 ,x)))\n"
+        "(import nt :as nt)
+(def g ((i nt/Id)) -> i64 1)
+(def main () -> i64 (g (nt/twice 3)))\n")
+      "argument to g expected nt/id, got i64")
+    (list "helper-only-type"
+      (list "(module ty (export Row make-row row-n) (struct Row (n i64) (s str)))\n"
+        "(module mc (export RowAlias defget)
+  (import ty :as ty)
+  (type RowAlias ty/Row)
+  (def- body ((nm any)) `(def ,nm ((r mc/RowAlias)) -> i64 (ty/row-n r)))
+  (defmacro defget (nm) (body nm)))\n"
+        "(import ty :as ty)
+(import mc :as mc)
+(mc/defget get-n)
+(def main () -> i64 (get-n (ty/make-row 42 \"x\")))\n")
+      "=42")
+    (list "packed-vec-field"
+      (list "(module pv (export P make-p p-xs p-ys) (struct P (xs i64-vec) (ys (list i64))))\n"
+        "(import pv :as pv)
+(def g ((p pv/P)) -> i64 (fx+ (len (pv/p-xs p)) (car (pv/p-ys p))))
+(def main () -> i64 (g (pv/make-p (i64-vec-make 2 0) (list 40))))\n")
+      "=42")))
+
+;; stdout plus stderr of one subprocess run, with its exit status first.
+(def- xc-run ((argv (list str))) -> (pair i64 str) !exec
+  (let ((r (sys-exec argv "")))
+    (cons (car r) (cat (cadr r) (nth 2 r)))))
+
+;; Writes unit `i` onwards of `us` under `d` and returns the manifest text.
+(def- xc-units ((us (list str)) (d str) (i i64) (acc str)) -> str !fs
+  (if (null us)
+    acc
+    (let ((p (cat d "/u" (str i) ".aln")))
+      (write-file p (car us))
+      (xc-units (cdr us) d (fx+ i 1) (cat acc p "\n")))))
+
+;; Links the case's units in `d`, `o2` picking the tier, and returns nil or a failure label.
+(def- xc-case ((c (list any)) (d str) (o2 bool)) -> (? str) (!fs !exec)
+  (let* ((exp (nth 2 c))
+         (exe (cat d "/out"))
+         (_d (sys-mkdir d))
+         (_m (write-file (cat d "/manifest") (xc-units (nth 1 c) d 0 "")))
+         (cmd (list "/usr/bin/timeout" "120" "/usr/bin/env" (cat "ALIEN_XAO_KEY_FILE=" d "/key") "./build/alien-link"
+                    "--compiler" "./build/alien-compiler" "--manifest" (cat d "/manifest") "--out-elf" exe
+                    "--cache-dir" (cat d "/cache")))
+         (lk (xc-run (if o2 (append cmd (list "-O2")) cmd)))
+         (val-p (string-eq-at exp 0 "="))
+         (rn (if (and val-p (fx= (car lk) 0)) (xc-run (list exe "--call" "main")) lk))
+         (ok (if val-p
+               (and (fx= (car rn) 0) (equal (cdr rn) (cat (sub exp 1 (len exp)) "\n")))
+               (and (not (fx= (car lk) 0)) (fx>= (string-find (cdr lk) exp 0) 0)))))
+    (if ok nil (cat (car c) (if o2 "/O2: " "/O1: ") (cdr rn)))))
+
+;; Failure labels of every case at both tiers.
+(def- xc-all ((cs (list (list any))) (dir str) (i i64) (acc (list str))) -> (list str) (!fs !exec)
+  (if (null cs)
+    (reverse acc)
+    (let* ((a (xc-case (car cs) (cat dir "/a" (str i)) nil))
+           (b (xc-case (car cs) (cat dir "/b" (str i)) t))
+           (acc1 (if a (cons a acc) acc)))
+      (xc-all (cdr cs) dir (fx+ i 1) (if b (cons b acc1) acc1)))))
+
+;; Runs every case in a private scratch directory and returns `(all-passed failures)`.
+(def main () -> (list any) (!io !fs !exec !try)
+  (let* ((dir (cat "/tmp/alien_t21_xao_ctor_proof_" (str (sys-time-ns))))
+         (_d (sys-mkdir dir))
+         (fails (xc-all (xc-cases) dir 0 nil))
+         (_x (sys-exec (list "/bin/rm" "-rf" "--" dir) "")))
+    (list (null fails) fails)))
