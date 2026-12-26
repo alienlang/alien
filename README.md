@@ -204,7 +204,7 @@ Green actors, gradual-to-strict types, machine-checked proofs, and 10-syntax ren
     - **5.1x** fewer handwritten Lean 4 proof lines than C11
     - **53x** fewer manual hypotheses than C11
   - **271-module** compiler (**251** core + **20** ACR) targeting **[12 platforms](docs/multi-target.md#1-supported-targets--default-static-invariant)** at a [Stage-2 == Stage-3 fixed point](docs/language-intro.md#quickstart) (compiles itself twice into byte-identical binaries).
-- **Fast, Zero-Dependency Standard Library ([`lib/`](lib/README.md), 2,069 library modules across 38 core benchmark suites; 112 specialized scientific/engineering suites in [`alienlang/alien-sci`](https://github.com/alienlang/alien-sci)):**
+- **Fast, Zero-Dependency Standard Library ([`lib/`](lib/README.md), 2,081 library modules across 38 core benchmark suites; 112 specialized scientific/engineering suites in [`alienlang/alien-sci`](https://github.com/alienlang/alien-sci)):**
   - **Overall core stdlib ([`stdlib_summary.json`](bench/stdlib_summary.json), `34/34` native suites `#1`):**
     - **2.144x** geometric mean speedup over the fastest eligible native rival per workload (`min(C, Rust, Go)`)
     - **2.196x** vs C and native command-line tools
@@ -550,9 +550,10 @@ export function debitSafe(balance: bigint, spend: bigint): bigint {
     - `4xA100` 70B GRPO/DPO/real-corpus ([`GRPO`](bench/ml/results_msl_4gpu_70b_grpo_oss.json) | [`convergence`](bench/ml/results_msl_real_weights_convergence_oss.json)): **1.4x-3.2x** faster
   - **RecSys, GBDT & Multimodal:**
     - DLRM/HSTU RecSys pipelines vs PyTorch on A100 ([full-stack](bench/ml/results_a100_recsys_fullstack.json) | [v2](bench/ml/results_a100_recsys_fullstack_v2.json)): **1.4x-5.1x** faster (H100 43/43 RecSys sweep [`results_h100_recsys.json`](bench/ml/results/results_h100_recsys.json) is `provisional_offline_host_pytorch`)
-    - GPU GBDT vs CatBoost/LightGBM/XGBoost ([GBDT](bench/ml/results_a100_gbdt_oblivious.json)):
-      - Training: **3x-218x** faster
-      - Inference: **12x-74x** faster
+    - [Provisional H100 full-stack RecSys](docs/ml-recsys.md): **1.12x-1.99x** across ten serving and training cells vs the recorded PyTorch `torch.compile` + CUDA Graph baseline. That comparator is not yet reproducible from this repository.
+    - GPU GBDT on A100 vs PyTorch manual CUDA Graph ([benchmark breakdown](docs/ml-recsys.md)):
+      - Training: **3x-218x** faster across the tested GBDT variants
+      - Inference: **12x-74x** faster for 100 trees
     - Multimodal Whisper/Qwen3-VL/Flux vs PyTorch ([multimodal](bench/ml/results_a100_multimodal_oss.json)): **1.1x-22x** faster
     - Pure-Alien `.aln -> PTX` Whisper-large-v3 ASR ([`A100`](bench/ml/audio_gpu/certified_a100_sm80.json) | [`H100`](bench/ml/audio_gpu/certified_h100_sm90a.json)):
       - vs Hugging Face eager: **1.06x-5.70x** faster (`2.35x-5.70x` on A100)

@@ -39,16 +39,16 @@
   - Separate intentional fail-closed GPU trap sessions (4/4 matched valid-control + CUDA `719` trap: OOB feat, `smem=0`, short `nw`, NaN hyperparameter); positive-path `compute-sanitizer` runs use `--skip-trap 1` so intentional traps are isolated from zero-error memory/race/init/sync verification.
 - Existing regression suites `tests/ml/recsys/cuda_layers/m26_cuda_gbdt_oblivious_test.aln` and `tests/ml/cpu/hot_kernels/` (`m50`, `m63`, `m65`, `m66`) pass with zero optimizer fallback cap changes.
 
-## Certified Dual-Arch ABBA Scorecards (34/34 WIN vs Best PyTorch)
+## Provisional Dual-Arch Benchmark Scorecards
 
-Interleaved 3-round ABBA (`A1-B1-B2-A2-A3-B3`, median latency) against PyTorch 2.17.0a0 (CUDA 13.3, Triton 3.8.0) Eager, Manual CUDAGraph, and `torch.compile + CUDAGraph`:
+The recorded H100 capture uses three interleaved A/B rounds (`A1-B1-B2-A2-A3-B3`, median latency) against PyTorch `2.17.0a0` (CUDA 13.3, Triton 3.8.0). It reports eager, manual CUDA Graph, and `torch.compile` + CUDA Graph baselines. The checked-in comparator scripts do not include the `torch.compile` arm, and no matching public wheel has been verified. The embedded A100 ratios lack raw PyTorch latencies. These are provisional performance results, separate from the hardware correctness checks above.
 
 - **NVIDIA H100 (`sm_90a`, 95 GiB) -- 17/17 WIN, overall geomean 3.57x vs `torch.compile + CUDAGraph`:**
   - RecSys Fullstack v1 (`bench/ml/recsys/results_h100_recsys_fullstack.json`, 5/5 WIN, geomean 1.53x vs `torch.compile+CG`): serve 65.0 / 79.6 / 155.7 us (1.12x / 1.51x / 1.99x vs `torch.compile+CG`; 1.54x to 2.39x vs Manual CG; 2.62x to 5.11x vs Eager), train 575.5 / 828.1 us (1.51x / 1.64x vs `torch.compile+CG`; 1.67x / 1.80x vs Manual CG).
   - RecSys Fullstack v2 (`bench/ml/recsys/results_h100_recsys_fullstack_v2.json`, 5/5 WIN, geomean 1.53x vs `torch.compile+CG`): serve 96.5 / 165.4 / 249.9 us (1.24x / 1.68x / 1.98x vs `torch.compile+CG`; 1.98x to 2.63x vs Manual CG), train 623.3 / 865.6 us (1.32x / 1.53x vs `torch.compile+CG`; 1.67x / 1.86x vs Manual CG).
   - Oblivious GBDT (`bench/ml/recsys/results_h100_gbdt_oblivious.json`, 7/7 WIN, geomean 12.04x vs `torch.compile+CG`): 1-tree train 1.11 / 3.84 / 6.61 / 29.34 / 6.83 ms (3.52x to 29.18x vs `torch.compile+CG`; 5.11x to 53.19x vs Manual CG), 100-tree infer 52.0 / 251.4 us (7.88x / 11.49x vs `torch.compile+CG`; 123.73x / 50.66x vs Manual CG).
-- **NVIDIA A100 (`sm_80`, 80 GiB) -- 17/17 WIN, overall geomean 3.36x vs `torch.compile + CUDAGraph`:**
-  - RecSys Fullstack v1 (5/5 WIN, geomean 1.45x vs `torch.compile+CG`): 1.30x to 1.75x vs `torch.compile+CG` (1.38x to 2.46x vs Manual CG).
-  - RecSys Fullstack v2 (5/5 WIN, geomean 1.45x vs `torch.compile+CG`): 1.26x to 1.83x vs `torch.compile+CG` (1.54x to 2.29x vs Manual CG).
-  - Oblivious GBDT (7/7 WIN, geomean 11.16x vs `torch.compile+CG`): 3.59x to 22.36x vs `torch.compile+CG` (4.11x to 111.83x vs Manual CG; 100-tree infer 70.9 / 428.1 us).
-- **Combined dual-arch (34/34 WIN):** overall geomean 3.47x vs best PyTorch (`torch.compile + CUDAGraph`), 172/172 dual-toolchain Gate S (`ptxas` 12.8 & 13.0, 0 warnings/spills/stack), 0/0/0/0 4-tool `compute-sanitizer` Gate M on both A100 and H100, and unanimous 3/3 adversarial review (`gemini-4-neon`, `claude-opus-5-6`, `gpt-6.2-sol`, `0C/0H/0M`).
+- **NVIDIA A100 (`sm_80`) -- 17/17 reported wins, 3.36x geometric mean from the embedded best-PyTorch ratios:**
+  - RecSys Fullstack v1: 1.30x to 1.75x (5 cells, 1.45x geometric mean).
+  - RecSys Fullstack v2: 1.26x to 1.83x (5 cells, 1.45x geometric mean).
+  - Oblivious GBDT: 3.59x to 22.36x (7 cells, 11.16x geometric mean). The recorded Alien latencies for 100-tree inference are 70.9 and 428.1 us.
+- The two GPUs' performance figures are reported separately. Dual-toolchain Gate S (`ptxas` 12.8 and 13.0) reports 172/172 passes with no warnings, spills, or stack usage. The four `compute-sanitizer` checks report no errors on either GPU.

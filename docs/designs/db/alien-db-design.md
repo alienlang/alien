@@ -76,7 +76,7 @@ Linked only when imported (opt-in modules import core, never the reverse):
 
 - **Formal proofs:** `434` public proofs (`356` Lean 4.36.0 model theorems + `68` theorems over `alien-lean` extractions of `11` shipped `lib/db` modules with `0`-drift gate + `10` `--verify` contracts; `0 sorry`, Init-only)
 - **Chaos & fuzzing:** `12,100` chaos-swarm trials (`0` lingering processes) and `4,000+` fuzz seeds
-- **CI coverage:** `make test-db` selects 65 suites.
+- **CI coverage:** `make test-db` selects 66 suites.
 
 </blockquote>
 
@@ -679,7 +679,7 @@ All benchmarks run on quiet hardware with alternating arm order, explicit warmup
 **`PROOFS & RELIABILITY`**
 
 - **Machine-checked proofs:** `434` public proofs (`356` model + `68` extracted-code across `11` modules + `10` `--verify`, `0 sorry`)
-- **Strict build gate:** the DB library is checked with `--strict-types -O2`. `make test-db` selects 65 suites.
+- **Strict build gate:** the DB library is checked with `--strict-types -O2`. `make test-db` selects 66 suites.
 - **Chaos testing:** `12,100` chaos-swarm trials (`0` lingering processes)
 
 </blockquote>

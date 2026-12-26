@@ -37,7 +37,7 @@ For full architectural rationale, binary format layouts, and formal proof tables
 
 **AlienDB Pay-For-What-You-Use Architecture:**
 
-- `lib/db/` has 64 modules (41,810 lines). All compile with `--strict-types -O2`.
+- `lib/db/` has 64 modules (41,730 lines). All compile with `--strict-types -O2`.
   - 27 core and lite modules.
   - 37 opt-in modules.
 - `lib/db_mobile/` has 61 mobile storage modules (46,567 lines).
