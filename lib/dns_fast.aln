@@ -4,8 +4,9 @@
 (module dns_fast
   (import result :as res)
   (export sanitize-err-loop trunc-name
-          parse-label-fast fmt-wire-labels cmp-labels-rev
+          parse-label-fast fmt-wire-labels fmt-wire-validated cmp-labels-rev
           parse-name-wire-loop labels-to-wire-str wire-labels-rev wire-ci-eq?
+          wire-cmp-canonical
           dns-ipv4-parse-fast dns-ipv4-format-fast dns-ipv6-parse-fast dns-ipv6-format-fast
           b64u-enc-loop b64u-dec-loop b64u-encode-wire b64u-decode-wire
           dec-txt-fast txt-list-len emit-txt-strs
@@ -13,7 +14,7 @@
           dns-type-name-fast dns-class-name-fast dns-rcode-name-fast
           valid-wire-labels-fast? valid-wire-full? pack-edns-ttl caa-tag-valid? pack-hdr-w0 str-eq-mode? str-list-eq?
           modeled-rtype? raw-txt-list-len check-txt-list clamp-u check-u dns-name-parse-wire dec-name-comp-wire
-          CompTab comp-tab-new comp-plan-wire comp-record-wire emit-planned-name)
+          CompTab comp-tab-new comp-plan-record emit-planned-name suffix-hash-ci)
 
   ;; Appends a big-endian uint16 to sb inline (caller has checked room).
   (defmacro put-be16 (sb v)
@@ -25,6 +26,110 @@
        (strbuf-push-u32! ,sb (fxor (fxor (fxand (fxshr pb32--v 24) 255) (fxand (fxshr pb32--v 8) 65280))
                                    (fxor (fxand (fxshl pb32--v 8) 16711680) (fxshl (fxand pb32--v 255) 24))))))
 
+  ;; Carry-free 8B u64 SWAR exact byte-match raw high-bit (lane bit 7 is 1 iff byte == b; caller masks & c80).
+  (defmacro swar8-eq-raw (w b)
+    `(let ((__ex (u64-xor ,w ,(* b 72340172838076673))))
+       (u64-not (u64-or (u64+ (u64-and __ex 9187201950435737471) 9187201950435737471) __ex))))
+
+  ;; Carry-free 8B u64 SWAR uppercase A..Z mask (0x80 in lane k iff 'A' <= b <= 'Z', non-ASCII/UTF-8 safe).
+  (defmacro swar8-upper-mask (w)
+    `(let* ((__uw ,w) (__ul (u64-and __uw 9187201950435737471)))
+       (u64-and (u64-and (u64-xor (u64+ __ul 4557430888798830399) (u64+ __ul 2676586395008836901))
+                         (u64-not __uw))
+                9259542123273814144)))
+
+  ;; Carry-free 8B u64 SWAR ASCII lowercase (A..Z -> a..z, all other octets 0x00..0xFF unchanged).
+  (defmacro swar8-lower (w)
+    `(let* ((__lw ,w) (__lu (swar8-upper-mask __lw)))
+       (u64-or __lw (u64-shr __lu 2))))
+
+  ;; Carry-free 4B u32 fixnum SWAR uppercase A..Z mask (0x80 in lane k iff 'A' <= b <= 'Z').
+  (defmacro swar4-upper-mask (w)
+    `(let* ((__u4w ,w) (__u4l (fxand __u4w 2139062143)))
+       (fxand (fxand (fxxor (fx+ __u4l 1061109567) (fx+ __u4l 623191333)) (fxxor __u4w -1)) 2155905152)))
+
+  ;; Carry-free 4B u32 fixnum SWAR ASCII lowercase (A..Z -> a..z, all other octets unchanged).
+  (defmacro swar4-lower (w)
+    `(let* ((__l4w ,w) (__l4u (swar4-upper-mask __l4w)))
+       (fxor __l4w (fxshr __l4u 2))))
+
+  ;; Carry-free 8B u64 SWAR detector for RFC 1035 label bytes needing escape (<=32, >=127, '.', or '\\').
+  (defmacro swar8-fmt-bad (w)
+    `(let* ((__fw ,w) (__fl (u64-and __fw 9187201950435737471)))
+       (u64-and (u64-or (u64-or __fw (u64+ __fl 72340172838076673))
+                        (u64-or (u64-not (u64+ __fl 6872316419617283935))
+                                (u64-or (swar8-eq-raw __fw 46) (swar8-eq-raw __fw 92))))
+                9259542123273814144)))
+
+  ;; Carry-free 4B u32 fixnum SWAR detector for RFC 1035 label bytes needing escape (<=32, >=127, '.', or '\\').
+  (defmacro swar4-fmt-bad (w)
+    `(let* ((__f4w ,w) (__f4l (fxand __f4w 2139062143))
+            (__x46 (fxxor __f4w 774778414)) (__x92 (fxxor __f4w 1549556828))
+            (__e46 (fxxor (fxor (fx+ (fxand __x46 2139062143) 2139062143) __x46) -1))
+            (__e92 (fxxor (fxor (fx+ (fxand __x92 2139062143) 2139062143) __x92) -1)))
+       (fxand (fxor (fxor __f4w (fx+ __f4l 16843009))
+                    (fxor (fxxor (fx+ __f4l 1600085855) -1) (fxor __e46 __e92)))
+              2155905152)))
+
+  ;; Carry-free 8B u64 SWAR detector for non-printable ASCII bytes (<32 or >=127).
+  (defmacro swar8-nonprint (w)
+    `(let* ((__pw ,w) (__pl (u64-and __pw 9187201950435737471)))
+       (u64-and (u64-or __pw (u64-or (u64+ __pl 72340172838076673) (u64-not (u64+ __pl 6944656592455360608))))
+                9259542123273814144)))
+
+  ;; Carry-free 8B u64 SWAR detector for non-alphanumeric ASCII bytes (outside 0-9, A-Z, a-z).
+  (defmacro swar8-non-alnum (w)
+    `(let* ((__aw ,w) (__al (u64-and __aw 9187201950435737471))
+            (__aci (u64-or __al 2314885530818453536))
+            (__aa (u64-xor (u64+ __aci 2242545357980376863) (u64+ __aci 361700864190383365)))
+            (__ad (u64-xor (u64+ __al 5787213827046133840) (u64+ __al 5063812098665367110))))
+       (u64-and (u64-or __aw (u64-not (u64-or __aa __ad))) 9259542123273814144)))
+
+  ;; Compile-time 128-byte ASCII LUT for strict base64url decoding (valid -> 48+val, invalid -> 47).
+  (defmacro make-b64u-dec-lut ()
+    (let ((go (lambda (self i acc)
+                (if (= i 128) (bytes-concat (reverse acc))
+                  (let ((v (cond
+                             ((and (>= i 65) (<= i 90)) (- i 65))
+                             ((and (>= i 97) (<= i 122)) (- i 71))
+                             ((and (>= i 48) (<= i 57)) (+ i 4))
+                             ((= i 45) 62)
+                             ((= i 95) 63)
+                             (t -1))))
+                    (self self (+ i 1) (cons (bytes-byte (+ 48 v)) acc)))))))
+      (go go 0 nil)))
+
+  ;; Compile-time 128-byte ASCII LUT for hex digit decoding (valid -> 48+val, invalid -> 47).
+  (defmacro make-hex-lut ()
+    (let ((go (lambda (self i acc)
+                (if (= i 128) (bytes-concat (reverse acc))
+                  (let ((v (cond
+                             ((and (>= i 48) (<= i 57)) (- i 48))
+                             ((and (>= i 65) (<= i 70)) (- i 55))
+                             ((and (>= i 97) (<= i 102)) (- i 87))
+                             (t -1))))
+                    (self self (+ i 1) (cons (bytes-byte (+ 48 v)) acc)))))))
+      (go go 0 nil)))
+
+  ;; Compile-time 256-byte LUT for RFC 1035 label escaping (0 = clean 33..126 except '.' and '\\', 1 = escape).
+  (defmacro make-fmt-lut ()
+    (let ((go (lambda (self i acc)
+                (if (= i 256) (bytes-concat (reverse acc))
+                  (let ((bad (if (and (>= i 33) (<= i 126) (not (= i 46)) (not (= i 92))) 0 1)))
+                    (self self (+ i 1) (cons (bytes-byte bad) acc)))))))
+      (go go 0 nil)))
+
+  ;; Static 64-byte RFC 4648 Section 5 base64url encode table.
+  (def- b64u-enc-lut () -> str "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_")
+  ;; Static 128-byte RFC 4648 Section 5 base64url decode table (+48 bias; invalid = 47).
+  (def- b64u-dec-lut () -> str (make-b64u-dec-lut))
+  ;; Static 128-byte ASCII hex decode table (+48 bias; invalid = 47).
+  (def- hex-dec-lut () -> str (make-hex-lut))
+  ;; Static 16-byte lowercase hex digit table.
+  (def- hex-enc-lut () -> str "0123456789abcdef")
+  ;; Static 256-byte RFC 1035 label clean-byte LUT (0 = clean, 1 = needs escape).
+  (def- fmt-bad-lut () -> str (make-fmt-lut))
+
   ;; Erases a static type after explicit runtime checks without allocating.
   (def- (cast a b) ((x a)) -> b (let ((y (if (eq 0 1) 0 x))) y))
   ;; Unchecked car/cdr on a value already verified with pairp.
@@ -34,33 +139,47 @@
   ;; True when c is an ASCII decimal digit 0..9.
   (def- digit? ((c i64)) -> bool (and (fx>= c 48) (fx<= c 57)))
 
-  ;; Inner loop sanitizing bytes s[i..end) to printable ASCII into sb.
+  ;; Appends decimal representation of octet v (0..255) directly into sb with zero division.
+  (def- push-u8-dec! ((sb !strbuf) (v i64)) -> !strbuf
+    (cond
+      ((fx< v 10) (strbuf-push-byte! sb (fx+ 48 v)))
+      ((fx< v 100)
+       (let* ((d1 (fxshr (fx* v 205) 11)) (d0 (fx- v (fx* d1 10))))
+         (strbuf-push-u16! sb (fxor (fx+ 48 d1) (fxshl (fx+ 48 d0) 8)))))
+      (t (let* ((d2 (if (fx>= v 200) 2 1)) (r (fx- v (if (fx= d2 2) 200 100)))
+                (d1 (fxshr (fx* r 205) 11)) (d0 (fx- r (fx* d1 10))))
+           (strbuf-push-byte! (strbuf-push-u16! sb (fxor (fx+ 48 d2) (fxshl (fx+ 48 d1) 8))) (fx+ 48 d0))))))
+
+  ;; Scans s[i..end) via carry-free 8B SWAR for first non-printable byte (<32 or >=127), returning end when clean.
+  (def- scan-print-end ((s str) (i i64) (end i64)) -> i64
+    (cond
+      ((fx>= i end) end)
+      ((fx<= 8 (fx- end i))
+       (let ((m (swar8-nonprint (bytes-u64-at s i))))
+         (if (u64= m 0) (scan-print-end s (fx+ i 8) end) (fx+ i (fxshr (i64-ctz m) 3)))))
+      (t (let ((c (byte s i))) (if (and (fx>= c 32) (fx<= c 126)) (scan-print-end s (fx+ i 1) end) i)))))
+
+  ;; Inner loop sanitizing bytes s[i..end) to printable ASCII into sb using bulk clean-span copies.
   (def- sanitize-err-go ((s str) (i i64) (end i64) (sb !strbuf)) -> str
-    (if (fx>= i end)
-      (strbuf-to-str sb)
-      (let ((c (byte s i)))
-        (sanitize-err-go s (fx+ i 1) end (strbuf-push-byte! sb (if (and (fx>= c 32) (fx<= c 126)) c 63))))))
+    (let* ((j (scan-print-end s i end))
+           ((s1 !strbuf) (if (fx> j i) (strbuf-push-slice! sb s i j) sb)))
+      (if (fx>= j end) (strbuf-to-str s1)
+        (sanitize-err-go s (fx+ j 1) end (strbuf-push-byte! s1 63)))))
 
   ;; Sanitizes bytes s[i..end) to printable ASCII (replacing controls and non-ASCII with '?') into sb.
   (def sanitize-err-loop ((s str) (i i64) (end i64) (sb !strbuf)) -> str
     (let* ((n (len s))
-           (lo
-             (cond
-               ((fx< i 0) 0)
-               ((fx> i n) n)
-               (t i)))
-           (hi
-             (cond
-               ((fx< end lo) lo)
-               ((fx> end n) n)
-               (t end))))
+           (lo (cond ((fx< i 0) 0) ((fx> i n) n) (t i)))
+           (hi (cond ((fx< end lo) lo) ((fx> end n) n) (t end))))
       (sanitize-err-go s lo hi sb)))
 
   ;; Truncates a user-supplied name to at most 64 printable ASCII bytes plus "..." for safe error messages.
   (def trunc-name ((s str)) -> str
     (let* ((n (string-length s))
            (cut (if (fx<= n 64) n 64))
-           (clean (sanitize-err-loop s 0 cut (strbuf-new cut))))
+           (clean (if (fx= (scan-print-end s 0 cut) cut)
+                    (if (fx= cut n) s (sub s 0 cut))
+                    (sanitize-err-go s 0 cut (strbuf-new cut)))))
       (if (fx<= n 64) clean (cat clean "..."))))
 
   ;; Lowercases an ASCII uppercase byte A..Z, leaving all other octets unchanged (RFC 4343).
@@ -87,8 +206,16 @@
           ((fx>= (strbuf-len lbl) 63) (values "label exceeds 63 bytes" i ""))
           (t (parse-label-esc s (fx+ i 1) n (strbuf-push-byte! lbl c)))))))
 
-  ;; Inner loop scanning one plain label span from validated bounds.
-  (def- parse-label-fast-go ((s str) (start i64) (i i64) (n i64)) -> (values str i64 (? str) i64)
+  ;; Carry-free 8B SWAR scanner for next '.' or '\\' within s[i..lim) (lim <= start + 63).
+  (def- scan-label-swar ((s str) (i i64) (lim i64)) -> i64
+    (if (and (fx< i lim) (fx<= 8 (fx- lim i)))
+      (let* ((w (bytes-u64-at s i))
+             (m (u64-and (u64-or (swar8-eq-raw w 46) (swar8-eq-raw w 92)) 9259542123273814144)))
+        (if (u64= m 0) (scan-label-swar s (fx+ i 8) lim) (fx+ i (fxshr (i64-ctz m) 3))))
+      i))
+
+  ;; Scalar tail scanning one plain label span from validated bounds (preserves exact error priority at ll == 63).
+  (def- parse-label-tail ((s str) (start i64) (i i64) (n i64)) -> (values str i64 (? str) i64)
     (let ((ll (fx- i start)))
       (cond
         ((fx>= i n) (values "" i nil ll))
@@ -100,149 +227,304 @@
                       (parse-label-esc s i n (strbuf-push-slice! (strbuf-new 64) s start i))
                   (values err next lbl (string-length lbl))))
                ((fx>= ll 63) (values "label exceeds 63 bytes" i nil 0))
-               (else (parse-label-fast-go s start (fx+ i 1) n))))))))
+               (else (parse-label-tail s start (fx+ i 1) n))))))))
 
-  ;; Scan the plain label span without slicing it; only escaped labels need a temporary byte string.
+  ;; Scan the plain label span via 8B carry-free SWAR without slicing; only escaped labels allocate a temp string.
   (def parse-label-fast ((s str) (start i64) (i i64) (n i64)) -> (values str i64 (? str) i64)
-    (if (or (fx< start 0) (fx< i start) (fx> n (len s)))
-      (values "invalid label bounds" i nil 0)
-      (parse-label-fast-go s start i n)))
+    (cond
+      ((or (fx< start 0) (fx< i start) (fx> n (len s))) (values "invalid label bounds" i nil 0))
+      ((fx>= i n) (values "" i nil (fx- i start)))
+      (t (let* ((lim (if (fx<= (fx- n start) 63) n (fx+ start 63)))
+                (j (if (and (fx< i lim) (fx<= 8 (fx- lim i))) (scan-label-swar s i lim) i)))
+           (parse-label-tail s start j n)))))
 
-  ;; Pushes a 3-digit zero-padded decimal escape \DDD for octet b into sb.
+  ;; Pushes a 3-digit zero-padded decimal escape \DDD for octet b into sb in one u32 store (zero division).
   (def- push-dec3 ((sb !strbuf) (b i64)) -> !strbuf
-    (let* ((d0 (fx/ b 100)) (r0 (fx- b (fx* d0 100))) (d1 (fx/ r0 10)) (d2 (fx- r0 (fx* d1 10)))
-           ((s1 !strbuf) (strbuf-push-byte! sb 92)) ((s2 !strbuf) (strbuf-push-byte! s1 (fx+ 48 d0)))
-           ((s3 !strbuf) (strbuf-push-byte! s2 (fx+ 48 d1))))
-      (strbuf-push-byte! s3 (fx+ 48 d2))))
+    (let* ((d0 (cond ((fx>= b 200) 2) ((fx>= b 100) 1) (t 0)))
+           (r0 (fx- b (fx* d0 100))) (d1 (fxshr (fx* r0 205) 11)) (d2 (fx- r0 (fx* d1 10))))
+      (strbuf-push-u32! sb (fxor 92 (fxor (fxshl (fx+ 48 d0) 8) (fxor (fxshl (fx+ 48 d1) 16) (fxshl (fx+ 48 d2) 24)))))))
 
-  ;; Appends one label slice w[i..end) to sb with RFC 1035 escaping (\., \\, and \DDD for <=32 or >=127).
-  (def- fmt-label-bytes ((w str) (i i64) (end i64) (sb !strbuf)) -> !strbuf
+  ;; Cold scalar RFC 1035 escape loop for label bytes w[i..end) after a special byte is hit.
+  (def- fmt-label-esc ((w str) (i i64) (end i64) (sb !strbuf)) -> !strbuf
     (if (fx>= i end) sb
       (let ((c (byte w i)))
-        (cond
-          ((or (fx= c 46) (fx= c 92))
-           (fmt-label-bytes w (fx+ i 1) end (strbuf-push-byte! (strbuf-push-byte! sb 92) c)))
-          ((or (fx<= c 32) (fx>= c 127)) (fmt-label-bytes w (fx+ i 1) end (push-dec3 sb c)))
-          (t (fmt-label-bytes w (fx+ i 1) end (strbuf-push-byte! sb c)))))))
+        (fmt-label-esc w (fx+ i 1) end
+          (cond
+            ((or (fx= c 46) (fx= c 92)) (strbuf-push-u16! sb (fxor 92 (fxshl c 8))))
+            ((or (fx<= c 32) (fx>= c 127)) (push-dec3 sb c))
+            (t (strbuf-push-byte! sb c)))))))
+
+  ;; Single-pass carry-free 8B/4B SWAR + 0-BCE 256B LUT validate+copy for label slice w[i..end) plus trailing '.'.
+  (def- fmt-label-dot ((w str) (i i64) (end i64) (sb !strbuf) (lut str)) -> !strbuf
+    (let ((rem (fx- end i)))
+      (cond
+        ((fx>= rem 8)
+         (let ((u (bytes-u64-at w i)))
+           (if (u64= (swar8-fmt-bad u) 0)
+             (fmt-label-dot w (fx+ i 8) end (strbuf-push-u64! sb u) lut)
+             (strbuf-push-byte! (fmt-label-esc w i end sb) 46))))
+        ((fx>= rem 4)
+         (let ((u4 (bytes-u32-at w i)))
+           (if (fx= (swar4-fmt-bad u4) 0)
+             (fmt-label-dot w (fx+ i 4) end (strbuf-push-u32! sb u4) lut)
+             (strbuf-push-byte! (fmt-label-esc w i end sb) 46))))
+        ((fx= rem 3)
+         (let ((c0 (byte w i)) (c1 (byte w (fx+ i 1))) (c2 (byte w (fx+ i 2))))
+           (if (fx= (fxor (byte lut c0) (fxor (byte lut c1) (byte lut c2))) 0)
+             (strbuf-push-u32! sb (fxor (fxor c0 (fxshl c1 8)) (fxor (fxshl c2 16) 771751936)))
+             (strbuf-push-byte! (fmt-label-esc w i end sb) 46))))
+        ((fx= rem 2)
+         (let ((c0 (byte w i)) (c1 (byte w (fx+ i 1))))
+           (if (fx= (fxor (byte lut c0) (byte lut c1)) 0)
+             (strbuf-push-byte! (strbuf-push-u16! sb (fxor c0 (fxshl c1 8))) 46)
+             (strbuf-push-byte! (fmt-label-esc w i end sb) 46))))
+        ((fx= rem 1)
+         (let ((c0 (byte w i)))
+           (if (fx= (byte lut c0) 0)
+             (strbuf-push-u16! sb (fxor c0 11776))
+             (strbuf-push-byte! (fmt-label-esc w i end sb) 46))))
+        (t (strbuf-push-byte! sb 46)))))
+
+  ;; Internal worker formatting all labels of wire string w[i..wn) into sb with trailing dots.
+  (def- fmt-wire-go ((w str) (i i64) (wn i64) (sb !strbuf) (lut str)) -> !strbuf
+    (if (fx>= i wn) sb
+      (let ((ll (byte w i)))
+        (if (or (fx= ll 0) (fx> ll 63)) sb
+          (let ((end (fx+ (fx+ i 1) ll)))
+            (if (fx> end wn) sb (fmt-wire-go w end wn (fmt-label-dot w (fx+ i 1) end sb lut) lut)))))))
 
   ;; Formats all labels of wire string w starting at i into sb with trailing dots (guards invalid/truncated wire).
   (def fmt-wire-labels ((w str) (i i64) (sb !strbuf)) -> !strbuf
-    (let ((wn (len w)))
-      (if (or (fx< i 0) (fx>= i wn)) sb
-        (let ((ll (byte w i)))
-          (if (or (fx= ll 0) (fx> ll 63)) sb
-            (let ((end (fx+ (fx+ i 1) ll)))
-              (if (fx> end wn) sb
-                (fmt-wire-labels w end (strbuf-push-byte! (fmt-label-bytes w (fx+ i 1) end sb) 46)))))))))
+    (let ((wn (len w))) (if (or (fx< i 0) (fx>= i wn)) sb (fmt-wire-go w i wn sb (fmt-bad-lut)))))
 
-  ;; Compares two raw label byte strings case-insensitively per RFC 4034 Section 6.1, returning -1, 0, or 1.
-  (def- cmp-label-ci ((a str) (b str) (i i64) (na i64) (nb i64)) -> i64
+  ;; Single-pass validate+format worker for dns-name-format (returns "." on any invalid/forged wire string).
+  (def- fmt-valid-go ((w str) (i i64) (last i64) (sb !strbuf) (lut str)) -> str
     (cond
-      ((and (fx>= i na) (fx>= i nb)) 0) ((fx>= i na) -1) ((fx>= i nb) 1)
-      (t (let ((ca (ascii-lower (byte a i))) (cb (ascii-lower (byte b i))))
-           (cond ((fx< ca cb) -1) ((fx> ca cb) 1) (t (cmp-label-ci a b (fx+ i 1) na nb)))))))
+      ((fx= i last) (strbuf-to-str sb))
+      ((fx> i last) ".")
+      (t (let ((ll (byte w i)))
+           (if (or (fx= ll 0) (fx> ll 63)) "."
+             (let ((end (fx+ (fx+ i 1) ll)))
+               (if (fx> end last) "." (fmt-valid-go w end last (fmt-label-dot w (fx+ i 1) end sb lut) lut))))))))
+
+  ;; Single-pass RFC 1035 wire validator and presentation formatter (eliminates double wire walk).
+  (def fmt-wire-validated ((w str)) -> str
+    (let ((wn (string-length w)))
+      (cond
+        ((or (fx<= wn 1) (fx> wn 255) (not (fx= (byte w (fx- wn 1)) 0))) ".")
+        (t (fmt-valid-go w 0 (fx- wn 1) (strbuf-new (fx+ wn 8)) (fmt-bad-lut))))))
+
+  ;; Scalar tail comparing remaining m = min(na, nb) bytes (< 4) case-insensitively.
+  (def- cmp-span-tail ((a str) (oa i64) (na i64) (b str) (ob i64) (nb i64)) -> i64
+    (cond
+      ((or (fx= na 0) (fx= nb 0)) (cond ((fx< na nb) -1) ((fx> na nb) 1) (t 0)))
+      (t (let ((ca (ascii-lower (byte a oa))) (cb (ascii-lower (byte b ob))))
+           (cond ((fx< ca cb) -1) ((fx> ca cb) 1) (t (cmp-span-tail a (fx+ oa 1) (fx- na 1) b (fx+ ob 1) (fx- nb 1))))))))
+
+  ;; Compares wire label slices a[oa..oa+na) and b[ob..ob+nb) case-insensitively via carry-free 8B/4B SWAR.
+  (def- cmp-span-ci ((a str) (oa i64) (na i64) (b str) (ob i64) (nb i64)) -> i64
+    (let ((m (if (fx< na nb) na nb)))
+      (cond
+        ((fx>= m 8)
+         (let ((wa (bytes-u64-at a oa)) (wb (bytes-u64-at b ob)))
+           (if (u64= wa wb) (cmp-span-ci a (fx+ oa 8) (fx- na 8) b (fx+ ob 8) (fx- nb 8))
+             (let ((la (swar8-lower wa)) (lb (swar8-lower wb)))
+               (if (u64= la lb) (cmp-span-ci a (fx+ oa 8) (fx- na 8) b (fx+ ob 8) (fx- nb 8))
+                 (let* ((sh (fxand (i64-ctz (u64-xor la lb)) -8))
+                        (ra (u64->i64 (u64-and (u64-shr la sh) 255))) (rb (u64->i64 (u64-and (u64-shr lb sh) 255)))
+                        (ca (if (fixnump ra) ra 0)) (cb (if (fixnump rb) rb 0)))
+                   (if (fx< ca cb) -1 1)))))))
+        ((fx>= m 4)
+         (let ((wa (bytes-u32-at a oa)) (wb (bytes-u32-at b ob)))
+           (if (fx= wa wb) (cmp-span-tail a (fx+ oa 4) (fx- na 4) b (fx+ ob 4) (fx- nb 4))
+             (let ((la (swar4-lower wa)) (lb (swar4-lower wb)))
+               (if (fx= la lb) (cmp-span-tail a (fx+ oa 4) (fx- na 4) b (fx+ ob 4) (fx- nb 4))
+                 (let* ((sh (fxand (i64-ctz (fxxor la lb)) -8))
+                        (ca (fxand (fxshr la sh) 255)) (cb (fxand (fxshr lb sh) 255)))
+                   (if (fx< ca cb) -1 1)))))))
+        (t (cmp-span-tail a oa na b ob nb)))))
 
   ;; Compares reversed label lists (right-to-left) per RFC 4034 Section 6.1 canonical DNS name order.
   (def cmp-labels-rev ((la (list str)) (lb (list str))) -> i64
     (cond
       ((and (null la) (null lb)) 0) ((null la) -1) ((null lb) 1)
-      (t (let* ((a (car la)) (b (car lb)) (c (cmp-label-ci a b 0 (string-length a) (string-length b))))
+      (t (let* ((a (car la)) (b (car lb)) (c (cmp-span-ci a 0 (string-length a) b 0 (string-length b))))
            (if (fx= c 0) (cmp-labels-rev (cdr la) (cdr lb)) c)))))
 
-  ;; Parses one decimal IPv4 octet s[lo..hi) without leading zeros, returning 0..255 or -1.
-  (def- parse-v4-octet ((s str) (lo i64) (hi i64)) -> i64
-    (let ((d (fx- hi lo)))
-      (if (or (fx< d 1) (fx> d 3) (and (fx> d 1) (fx= (byte s lo) 48))) -1
-        (let ((c0 (byte s lo)))
-          (cond ((not (digit? c0)) -1) ((fx= d 1) (fx- c0 48))
-                ((fx= d 2) (let ((c1 (byte s (fx+ lo 1)))) (if (digit? c1) (fx+ (fx* (fx- c0 48) 10) (fx- c1 48)) -1)))
-                (t (let ((c1 (byte s (fx+ lo 1))) (c2 (byte s (fx+ lo 2))))
-                     (if (and (digit? c1) (digit? c2))
-                       (let ((v (fx+ (fx* (fx- c0 48) 100) (fx+ (fx* (fx- c1 48) 10) (fx- c2 48))))) (if (fx<= v 255) v -1)) -1))))))))
+  ;; Single-pass RFC 1035 validator + LIFO label-offset packer (cnt = -1 invalid, 0..7 packed, 8 valid >7 labels).
+  (def- valid-pack-go ((w str) (i i64) (last i64) (pack i64) (cnt i64)) -> (values i64 i64)
+    (cond
+      ((fx= i last) (values pack cnt))
+      ((fx> i last) (values 0 -1))
+      (t (let ((ll (byte w i)))
+           (if (or (fx= ll 0) (fx> ll 63)) (values 0 -1)
+             (let ((nxt (fx+ (fx+ i 1) ll)))
+               (if (fx< cnt 7) (valid-pack-go w nxt last (fxor (fxshl pack 8) i) (fx+ cnt 1))
+                 (valid-pack-go w nxt last 0 8))))))))
 
-  ;; Parses four dotted IPv4 octets in s[lo..hi) into a 32-bit packed word, or -1 on syntax error.
-  (def- parse-v4-span ((s str) (lo i64) (hi i64) (left i64) (acc i64)) -> i64
-    (let* ((dot (bytes-find-byte-in s lo hi 46)) (has-dot (fx>= dot 0)))
-      (if (equal has-dot (fx= left 1)) -1
-        (let ((oct (parse-v4-octet s lo (if has-dot dot hi))))
-          (if (fx< oct 0) -1
-            (let ((next (fxor (fxshl acc 8) oct))) (if has-dot (parse-v4-span s (fx+ dot 1) hi (fx- left 1) next) next)))))))
+  ;; Validates w as a 1..255 B RFC 1035 wire string and packs <= 7 label offsets into one 56-bit LIFO fixnum.
+  (def- valid-pack-wire ((w str)) -> (values i64 i64)
+    (let ((wn (string-length w)))
+      (if (or (fx<= wn 0) (fx> wn 255) (not (fx= (byte w (fx- wn 1)) 0))) (values 0 -1)
+        (valid-pack-go w 0 (fx- wn 1) 0 0))))
+
+  ;; Compares packed right-to-left label offsets of wa and wb with zero heap allocation.
+  (def- cmp-packed-labels ((wa str) (pa i64) (ca i64) (wb str) (pb i64) (cb i64)) -> i64
+    (cond
+      ((and (fx= ca 0) (fx= cb 0)) 0) ((fx= ca 0) -1) ((fx= cb 0) 1)
+      (t (let* ((oa (fxand pa 255)) (ob (fxand pb 255))
+                (c (cmp-span-ci wa (fx+ oa 1) (byte wa oa) wb (fx+ ob 1) (byte wb ob))))
+           (if (fx= c 0) (cmp-packed-labels wa (fxshr pa 8) (fx- ca 1) wb (fxshr pb 8) (fx- cb 1)) c)))))
+
+  ;; Zero-alloc RFC 4034 Section 6.1 canonical comparison of two wire strings (validates + packs in 1 pass).
+  (def wire-cmp-canonical ((wa str) (wb str)) -> i64
+    (let ((la (string-length wa))
+          (lb (string-length wb)))
+      (cond
+        ((and (fx<= la 255) (fx<= lb 255))
+         (if (equal wa wb) 0
+           (bind ((pa i64) (ca0 i64)) (valid-pack-wire wa)
+             (bind ((pb i64) (cb0 i64)) (valid-pack-wire wb)
+               (let ((ca (if (fx< ca0 0) 0 ca0)) (cb (if (fx< cb0 0) 0 cb0)))
+                 (if (and (fx<= ca 7) (fx<= cb 7))
+                   (cmp-packed-labels wa pa ca wb pb cb)
+                   (cmp-labels-rev (if (fx< ca0 0) nil (wire-labels-rev wa 0 nil))
+                                   (if (fx< cb0 0) nil (wire-labels-rev wb 0 nil)))))))))
+        ((and (fx> la 255) (fx> lb 255)) 0)
+        ((fx> la 255) (bind ((_pb i64) (cb0 i64)) (valid-pack-wire wb) (if (fx> cb0 0) -1 0)))
+        (t (bind ((_pa i64) (ca0 i64)) (valid-pack-wire wa) (if (fx> ca0 0) 1 0))))))
+
+  ;; Single-pass dotted-quad IPv4 parser over s[i..n), returning packed 32-bit word or -1 on syntax error.
+  (def- parse-v4-loop ((s str) (i i64) (n i64) (left i64) (acc i64)) -> i64
+    (if (fx>= i n) -1
+      (let ((d0 (fx- (byte s i) 48)))
+        (if (or (fx< d0 0) (fx> d0 9)) -1
+          (let ((i1 (fx+ i 1)))
+            (bind ((oct i64) (end i64))
+                  (cond
+                    ((or (fx>= i1 n) (fx< (fx- (byte s i1) 48) 0) (fx> (fx- (byte s i1) 48) 9)) (values d0 i1))
+                    ((fx= d0 0) (values -1 i1))
+                    (t (let ((d1 (fx- (byte s i1) 48)) (i2 (fx+ i 2)))
+                         (if (or (fx>= i2 n) (fx< (fx- (byte s i2) 48) 0) (fx> (fx- (byte s i2) 48) 9))
+                           (values (fx+ (fx* d0 10) d1) i2)
+                           (let ((v (fx+ (fx* d0 100) (fx+ (fx* d1 10) (fx- (byte s i2) 48)))))
+                             (values (if (fx<= v 255) v -1) (fx+ i 3)))))))
+              (cond
+                ((fx< oct 0) -1)
+                ((fx= left 1) (if (fx= end n) (fxor (fxshl acc 8) oct) -1))
+                ((and (fx< end n) (fx= (byte s end) 46)) (parse-v4-loop s (fx+ end 1) n (fx- left 1) (fxor (fxshl acc 8) oct)))
+                (t -1))))))))
 
   ;; Converts a dotted-quad IPv4 string into its 4-byte A RDATA representation.
   (def (dns-ipv4-parse-fast a) ((raw a)) -> (res/Result str str)
     (if (not (stringp raw)) (res/Err "dns: IPv4 address must be a string")
       (let* ((s (str raw)) (n (string-length s)))
         (if (or (fx< n 7) (fx> n 15)) (res/Err (cat "dns: invalid IPv4 address '" (trunc-name s) "'"))
-          (let ((w (parse-v4-span s 0 n 4 0)))
+          (let ((w (parse-v4-loop s 0 n 4 0)))
             (if (fx< w 0) (res/Err (cat "dns: invalid IPv4 address '" (trunc-name s) "'"))
               (res/Ok (strbuf-to-str (put-be32 (strbuf-new 4) w)))))))))
 
-  ;; Formats a 4-byte A RDATA string as a dotted-quad IPv4 string.
+  ;; Formats a 4-byte A RDATA string as a dotted-quad IPv4 string without rt_strbuf_push_i64.
   (def (dns-ipv4-format-fast a) ((raw a)) -> (res/Result str str)
     (if (not (and (stringp raw) (fx= (string-length (str raw)) 4))) (res/Err "dns: A RDATA must be exactly 4 bytes")
-      (let* ((b (str raw)) ((s1 !strbuf) (strbuf-push-byte! (strbuf-push-i64! (strbuf-new 15) (byte b 0)) 46))
-             ((s2 !strbuf) (strbuf-push-byte! (strbuf-push-i64! s1 (byte b 1)) 46))
-             ((s3 !strbuf) (strbuf-push-byte! (strbuf-push-i64! s2 (byte b 2)) 46)))
-        (res/Ok (strbuf-to-str (strbuf-push-i64! s3 (byte b 3)))))))
+      (let* ((b (str raw))
+             ((s1 !strbuf) (strbuf-push-byte! (push-u8-dec! (strbuf-new 15) (byte b 0)) 46))
+             ((s2 !strbuf) (strbuf-push-byte! (push-u8-dec! s1 (byte b 1)) 46))
+             ((s3 !strbuf) (strbuf-push-byte! (push-u8-dec! s2 (byte b 2)) 46)))
+        (res/Ok (strbuf-to-str (push-u8-dec! s3 (byte b 3)))))))
 
-  ;; Hex digit value 0..15 or -1.
-  (def- hex-digit-val ((c i64)) -> i64
-    (cond ((and (fx>= c 48) (fx<= c 57)) (fx- c 48)) ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
-          ((and (fx>= c 97) (fx<= c 102)) (fx- c 87)) (t -1)))
+  ;; Stores one big-endian-order 16-bit hextet h at slot idx (0..7) across three 48-bit i64 words (w0, w1, w2).
+  (def- v6-put ((w0 i64) (w1 i64) (w2 i64) (idx i64) (h i64)) -> (values i64 i64 i64)
+    (let ((b (fxor (fxshr h 8) (fxshl (fxand h 255) 8))))
+      (cond
+        ((fx< idx 3) (values (fxor w0 (fxshl b (fxshl idx 4))) w1 w2))
+        ((fx< idx 6) (values w0 (fxor w1 (fxshl b (fxshl (fx- idx 3) 4))) w2))
+        (t (values w0 w1 (fxor w2 (fxshl b (fxshl (fx- idx 6) 4))))))))
 
-  ;; Parses a 1..4 digit hex hextet in s[lo..hi), returning 0..65535 or -1.
-  (def- parse-hex16 ((s str) (lo i64) (hi i64) (acc i64)) -> i64
-    (if (fx>= lo hi) acc (let ((d (hex-digit-val (byte s lo)))) (if (fx< d 0) -1 (parse-hex16 s (fx+ lo 1) hi (fxor (fxshl acc 4) d))))))
+  ;; Reads one big-endian-order 16-bit slot (0..7) from (w0, w1, w2).
+  (def- v6-slot ((w0 i64) (w1 i64) (w2 i64) (idx i64)) -> i64
+    (fxand
+      (cond
+        ((fx< idx 3) (fxshr w0 (fxshl idx 4)))
+        ((fx< idx 6) (fxshr w1 (fxshl (fx- idx 3) 4)))
+        (t (fxshr w2 (fxshl (fx- idx 6) 4))))
+      65535))
 
-  ;; Parses colon-separated IPv6 groups in s[lo..hi) into 9-slot !i64-vec v (slot 8 holds count, or -1 on error).
-  (def- parse-v6-half ((s str) (lo i64) (hi i64) (idx i64) (v !i64-vec) (allow-v4 bool)) -> !i64-vec
-    (cond
-      ((fx= lo hi) (i64-vec-set v 8 idx)) ((fx>= idx 8) (i64-vec-set v 8 -1))
-      (t (let* ((col (bytes-find-byte-in s lo hi 58)) (end (if (fx>= col 0) col hi)) (sz (fx- end lo)) (dot (bytes-find-byte-in s lo end 46)))
-           (cond
-             ((and allow-v4 (fx= end hi) (fx>= dot 0) (fx<= idx 6))
-              (let ((w (parse-v4-span s lo hi 4 0)))
-                (if (fx< w 0) (i64-vec-set v 8 -1)
-                  (i64-vec-set (i64-vec-set (i64-vec-set v idx (fxand (fxshr w 16) 65535)) (fx+ idx 1) (fxand w 65535)) 8 (fx+ idx 2)))))
-             ((or (fx< sz 1) (fx> sz 4)) (i64-vec-set v 8 -1))
-             (t (let ((h (parse-hex16 s lo end 0)))
-                  (cond ((fx< h 0) (i64-vec-set v 8 -1)) ((fx= end hi) (i64-vec-set (i64-vec-set v idx h) 8 (fx+ idx 1)))
-                        ((fx= (fx+ end 1) hi) (i64-vec-set v 8 -1)) (t (parse-v6-half s (fx+ end 1) hi (fx+ idx 1) (i64-vec-set v idx h) allow-v4))))))))))
+  ;; Scans 0..5 hex digits from s[i..n) via 128B LUT, returning (values end val).
+  (def- scan-hex4 ((s str) (i i64) (n i64) (lim i64) (acc i64) (lut str)) -> (values i64 i64)
+    (if (or (fx>= i n) (fx>= i lim)) (values i acc)
+      (let ((c (byte s i)))
+        (if (fx>= c 128) (values i acc)
+          (let ((d (fx- (byte lut c) 48)))
+            (if (fx< d 0) (values i acc) (scan-hex4 s (fx+ i 1) n lim (fxor (fxshl acc 4) d) lut)))))))
 
-  ;; Packs 8 hextets from v with optional zero-compression gap into a 16-byte AAAA RDATA string.
-  (def- pack-v6-bytes ((v !i64-vec) (gap i64) (pad i64) (i i64) (sb !strbuf)) -> str
-    (if (fx>= i 8) (strbuf-to-str sb)
-      (let ((h (cond ((fx< i gap) (i64-vec-ref v i)) ((fx< i (fx+ gap pad)) 0) (t (i64-vec-ref v (fx- i pad))))))
-        (pack-v6-bytes v gap pad (fx+ i 1) (put-be16 sb h)))))
+  ;; Single-pass zero-alloc RFC 4291 IPv6 parser packing hextets into (w0, w1, w2); cg packs (gap+1)<<4 | cnt.
+  (def- parse-v6-go ((s str) (i i64) (n i64) (cg i64) (w0 i64) (w1 i64) (w2 i64) (lut str))
+    -> (values i64 i64 i64 i64)
+    (let ((cnt (fxand cg 15)) (gap (fx- (fxshr cg 4) 1)))
+      (if (fx>= cnt 8) (values -1 0 0 0)
+        (bind ((end i64) (val i64)) (scan-hex4 s i n (fx+ i 5) 0 lut)
+          (let ((dlen (fx- end i)))
+            (cond
+              ((and (fx< end n) (fx= (byte s end) 46) (fx> dlen 0) (fx<= cnt 6))
+               (let ((w (parse-v4-loop s i n 4 0)))
+                 (if (fx< w 0) (values -1 0 0 0)
+                   (bind ((a0 i64) (a1 i64) (a2 i64)) (v6-put w0 w1 w2 cnt (fxand (fxshr w 16) 65535))
+                     (bind ((b0 i64) (b1 i64) (b2 i64)) (v6-put a0 a1 a2 (fx+ cnt 1) (fxand w 65535))
+                       (values (fx+ cg 2) b0 b1 b2))))))
+              ((or (fx= dlen 0) (fx> dlen 4)) (values -1 0 0 0))
+              (t (bind ((a0 i64) (a1 i64) (a2 i64)) (v6-put w0 w1 w2 cnt val)
+                   (let ((cnt1 (fx+ cnt 1)) (cg1 (fx+ cg 1)))
+                     (cond
+                       ((fx= end n) (values cg1 a0 a1 a2))
+                       ((not (fx= (byte s end) 58)) (values -1 0 0 0))
+                       (t (let ((j (fx+ end 1)))
+                            (cond
+                              ((fx>= j n) (values -1 0 0 0))
+                              ((fx= (byte s j) 58)
+                               (if (fx>= gap 0) (values -1 0 0 0)
+                                 (let ((j2 (fx+ j 1)) (cg2 (fxor (fxshl (fx+ cnt1 1) 4) cnt1)))
+                                   (cond ((fx= j2 n) (values cg2 a0 a1 a2))
+                                         ((fx= (byte s j2) 58) (values -1 0 0 0))
+                                         (t (parse-v6-go s j2 n cg2 a0 a1 a2 lut))))))
+                              (t (parse-v6-go s j n cg1 a0 a1 a2 lut)))))))))))))))
 
-  ;; Converts an RFC 4291 / RFC 5952 IPv6 string into its 16-byte AAAA RDATA representation.
+  ;; Emits 16-byte AAAA RDATA from (w0, w1, w2) inserting pad zero hextets at gap.
+  (def- emit-v6-gap ((w0 i64) (w1 i64) (w2 i64) (gap i64) (pad i64) (k i64) (sb !strbuf)) -> str
+    (if (fx>= k 8) (strbuf-to-str sb)
+      (let ((w (cond ((fx< k gap) (v6-slot w0 w1 w2 k)) ((fx< k (fx+ gap pad)) 0) (t (v6-slot w0 w1 w2 (fx- k pad))))))
+        (emit-v6-gap w0 w1 w2 gap pad (fx+ k 1) (strbuf-push-u16! sb w)))))
+
+  ;; Converts an RFC 4291 / RFC 5952 IPv6 string into its 16-byte AAAA RDATA representation (zero heap vec).
   (def (dns-ipv6-parse-fast a) ((raw a)) -> (res/Result str str)
     (if (not (stringp raw)) (res/Err "dns: IPv6 address must be a string")
       (let* ((s (str raw)) (n (string-length s)))
         (if (or (fx< n 2) (fx> n 45)) (res/Err (cat "dns: invalid IPv6 address '" (trunc-name s) "'"))
-          (let ((gap (string-find s "::" 0)) ((v !i64-vec) (i64-vec-make 9 0)))
-            (cond
-              ((fx< gap 0)
-               (let (((gs !i64-vec) (parse-v6-half s 0 n 0 v t)))
-                 (if (fx= (i64-vec-ref gs 8) 8) (res/Ok (pack-v6-bytes gs 8 0 0 (strbuf-new 16)))
-                   (res/Err (cat "dns: invalid IPv6 address '" (trunc-name s) "'")))))
-              ((fx>= (string-find s "::" (fx+ gap 2)) 0) (res/Err (cat "dns: invalid IPv6 address '" (trunc-name s) "'")))
-              (t (let* (((h1 !i64-vec) (parse-v6-half s 0 gap 0 v nil)) (c1 (i64-vec-ref h1 8)))
-                   (if (or (fx< c1 0) (fx>= c1 8)) (res/Err (cat "dns: invalid IPv6 address '" (trunc-name s) "'"))
-                     (let* (((h2 !i64-vec) (parse-v6-half s (fx+ gap 2) n c1 h1 t)) (c2 (i64-vec-ref h2 8)))
-                       (if (and (fx>= c2 c1) (fx< c2 8)) (res/Ok (pack-v6-bytes h2 c1 (fx- 8 c2) 0 (strbuf-new 16)))
-                         (res/Err (cat "dns: invalid IPv6 address '" (trunc-name s) "'")))))))))))))
+          (bind ((cg i64) (w0 i64) (w1 i64) (w2 i64))
+                (if (fx= (byte s 0) 58)
+                  (cond ((not (fx= (byte s 1) 58)) (values -1 0 0 0))
+                        ((fx= n 2) (values 16 0 0 0))
+                        ((fx= (byte s 2) 58) (values -1 0 0 0))
+                        (t (parse-v6-go s 2 n 16 0 0 0 (hex-dec-lut))))
+                  (parse-v6-go s 0 n 0 0 0 0 (hex-dec-lut)))
+            (if (fx< cg 0) (res/Err (cat "dns: invalid IPv6 address '" (trunc-name s) "'"))
+              (let ((cnt (fxand cg 15)) (gap (fx- (fxshr cg 4) 1)))
+                (cond
+                  ((fx< gap 0)
+                   (if (fx= cnt 8) (res/Ok (emit-v6-gap w0 w1 w2 8 0 0 (strbuf-new 16)))
+                     (res/Err (cat "dns: invalid IPv6 address '" (trunc-name s) "'"))))
+                  ((fx< cnt 8) (res/Ok (emit-v6-gap w0 w1 w2 gap (fx- 8 cnt) 0 (strbuf-new 16))))
+                  (t (res/Err (cat "dns: invalid IPv6 address '" (trunc-name s) "'")))))))))))
 
-  ;; Lowercase ASCII hex character for nibble 0..15.
-  (def- hex-ch ((d i64)) -> i64 (if (fx< d 10) (fx+ 48 d) (fx+ 87 d)))
-
-  ;; Pushes a 16-bit integer h as minimal lowercase hex into sb.
-  (def- push-hex16-min ((sb !strbuf) (h i64)) -> !strbuf
+  ;; Pushes a 16-bit integer h as minimal lowercase hex into sb via 16B LUT and word stores.
+  (def- push-hex16-min ((sb !strbuf) (h i64) (lut str)) -> !strbuf
     (let ((d3 (fxand (fxshr h 12) 15)) (d2 (fxand (fxshr h 8) 15)) (d1 (fxand (fxshr h 4) 15)) (d0 (fxand h 15)))
-      (cond ((fx> d3 0) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb (hex-ch d3)) (hex-ch d2)) (hex-ch d1)) (hex-ch d0)))
-            ((fx> d2 0) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb (hex-ch d2)) (hex-ch d1)) (hex-ch d0)))
-            ((fx> d1 0) (strbuf-push-byte! (strbuf-push-byte! sb (hex-ch d1)) (hex-ch d0)))
-            (t (strbuf-push-byte! sb (hex-ch d0))))))
+      (cond
+        ((fx> d3 0) (strbuf-push-u32! sb (fxor (fxor (byte lut d3) (fxshl (byte lut d2) 8))
+                                               (fxor (fxshl (byte lut d1) 16) (fxshl (byte lut d0) 24)))))
+        ((fx> d2 0) (strbuf-push-byte! (strbuf-push-u16! sb (fxor (byte lut d2) (fxshl (byte lut d1) 8))) (byte lut d0)))
+        ((fx> d1 0) (strbuf-push-u16! sb (fxor (byte lut d1) (fxshl (byte lut d0) 8))))
+        (t (strbuf-push-byte! sb (byte lut d0))))))
 
   ;; Reads the i-th big-endian 16-bit hextet from 16-byte AAAA RDATA b.
   (def- v6-hextet ((b str) (i i64)) -> i64 (bytes-u16be-at b (fxshl i 1)))
@@ -255,19 +537,18 @@
           (t (v6-best-zeros b (fx+ i 1) -1 0 best-s best-l))))
 
   ;; Renders all 8 hextets of 16-byte b using RFC 5952 zero compression [zs .. zs+zl).
-  (def- fmt-v6-loop ((b str) (i i64) (zs i64) (zl i64) (sb !strbuf)) -> str
+  (def- fmt-v6-loop ((b str) (i i64) (zs i64) (zl i64) (sb !strbuf) (lut str)) -> str
     (cond
       ((fx>= i 8) (strbuf-to-str sb))
       ((and (fx>= zl 2) (fx= i zs))
-       (fmt-v6-loop b (fx+ i zl) zs zl (strbuf-push-str! sb "::")))
+       (fmt-v6-loop b (fx+ i zl) zs zl (strbuf-push-u16! sb 14906) lut))
       (t (let ((need-sep (and (fx> i 0) (not (and (fx>= zl 2) (fx= i (fx+ zs zl)))))))
            (fmt-v6-loop b (fx+ i 1) zs zl
-             (push-hex16-min (if need-sep (strbuf-push-byte! sb 58) sb) (v6-hextet b i)))))))
+             (push-hex16-min (if need-sep (strbuf-push-byte! sb 58) sb) (v6-hextet b i) lut) lut)))))
 
   ;; True when 16-byte AAAA RDATA b is an IPv4-mapped IPv6 address (::ffff:0:0/96, RFC 5952 Section 5).
   (def- v6-is-v4-mapped? ((b str)) -> bool
-    (and (fx= (v6-hextet b 0) 0) (fx= (v6-hextet b 1) 0) (fx= (v6-hextet b 2) 0)
-         (fx= (v6-hextet b 3) 0) (fx= (v6-hextet b 4) 0) (fx= (v6-hextet b 5) 65535)))
+    (and (u64= (bytes-u64-at b 0) 0) (fx= (bytes-u32-at b 8) 4294901760)))
 
   ;; Formats a 16-byte AAAA RDATA string as a canonical RFC 5952 lowercase compressed IPv6 string.
   (def (dns-ipv6-format-fast a) ((raw a)) -> (res/Result str str)
@@ -275,62 +556,100 @@
       (res/Err "dns: AAAA RDATA must be exactly 16 bytes")
       (let ((b (str raw)))
         (if (v6-is-v4-mapped? b)
-          (res/Ok (cat "::ffff:" (str (byte b 12)) "." (str (byte b 13)) "." (str (byte b 14)) "." (str (byte b 15))))
+          (let* (((s0 !strbuf) (strbuf-push-str! (strbuf-new 24) "::ffff:"))
+                 ((s1 !strbuf) (strbuf-push-byte! (push-u8-dec! s0 (byte b 12)) 46))
+                 ((s2 !strbuf) (strbuf-push-byte! (push-u8-dec! s1 (byte b 13)) 46))
+                 ((s3 !strbuf) (strbuf-push-byte! (push-u8-dec! s2 (byte b 14)) 46)))
+            (res/Ok (strbuf-to-str (push-u8-dec! s3 (byte b 15)))))
           (bind ((zs i64) (zl i64)) (v6-best-zeros b 0 -1 0 -1 0)
-            (res/Ok (fmt-v6-loop b 0 zs zl (strbuf-new 40))))))))
+            (res/Ok (fmt-v6-loop b 0 zs zl (strbuf-new 40) (hex-enc-lut))))))))
 
-  ;; RFC 4648 Section 5 base64url alphabet byte for 6-bit index 0..63.
-  (def- b64u-ch ((v i64)) -> i64
-    (cond ((fx< v 26) (fx+ 65 v)) ((fx< v 52) (fx+ 71 v)) ((fx< v 62) (fx- v 4)) ((fx= v 62) 45) (t 95)))
+  ;; Encodes 3 bytes (b0, b1, b2) via 64B LUT tbl into one packed little-endian u32 of 4 base64url chars.
+  (defmacro b64u-pack4 (tbl b0 b1 b2)
+    `(fxor (fxor (byte ,tbl (fxshr ,b0 2)) (fxshl (byte ,tbl (fxor (fxshl (fxand ,b0 3) 4) (fxshr ,b1 4))) 8))
+           (fxor (fxshl (byte ,tbl (fxor (fxshl (fxand ,b1 15) 2) (fxshr ,b2 6))) 16) (fxshl (byte ,tbl (fxand ,b2 63)) 24))))
 
-  ;; Decodes one strict RFC 4648 Section 5 base64url character to 0..63, or -1 on invalid byte.
-  (def- b64u-val ((c i64)) -> i64
-    (cond ((and (fx>= c 65) (fx<= c 90)) (fx- c 65)) ((and (fx>= c 97) (fx<= c 122)) (fx- c 71))
-          ((and (fx>= c 48) (fx<= c 57)) (fx+ c 4)) ((fx= c 45) 62) ((fx= c 95) 63) (t -1)))
-
-  ;; Inner base64url encoder over validated slice s[i..n).
-  (def- b64u-enc-go ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+  ;; Inner 0-BCE LUT base64url encoder over validated slice s[i..n) (6B -> u64 inner loop + 3B/tail).
+  (def- b64u-enc-go ((s str) (i i64) (n i64) (sb !strbuf) (tbl str)) -> str
     (let ((rem (fx- n i)))
       (cond
+        ((fx>= rem 6)
+         (let* ((w0 (bytes-u32-at s i)) (b0 (fxand w0 255)) (b1 (fxand (fxshr w0 8) 255))
+                (b2 (fxand (fxshr w0 16) 255)) (b3 (fxshr w0 24))
+                (b4 (byte s (fx+ i 4))) (b5 (byte s (fx+ i 5)))
+                (o0 (b64u-pack4 tbl b0 b1 b2)) (o1 (b64u-pack4 tbl b3 b4 b5)))
+           (b64u-enc-go s (fx+ i 6) n (strbuf-push-u64! sb (u64-or o0 (u64-shl o1 32))) tbl)))
+        ((fx>= rem 3)
+         (let ((b0 (byte s i)) (b1 (byte s (fx+ i 1))) (b2 (byte s (fx+ i 2))))
+           (b64u-enc-go s (fx+ i 3) n (strbuf-push-u32! sb (b64u-pack4 tbl b0 b1 b2)) tbl)))
         ((fx= rem 0) (strbuf-to-str sb))
-        ((fx= rem 1) (let ((b0 (byte s i))) (strbuf-to-str (strbuf-push-u16! sb (fxor (b64u-ch (fxshr b0 2)) (fxshl (b64u-ch (fxshl (fxand b0 3) 4)) 8))))))
-        ((fx= rem 2) (let* ((b0 (byte s i)) (b1 (byte s (fx+ i 1)))
-                            ((s1 !strbuf) (strbuf-push-u16! sb (fxor (b64u-ch (fxshr b0 2)) (fxshl (b64u-ch (fxor (fxshl (fxand b0 3) 4) (fxshr b1 4))) 8)))))
-                       (strbuf-to-str (strbuf-push-byte! s1 (b64u-ch (fxshl (fxand b1 15) 2))))))
-        (t (let* ((b0 (byte s i)) (b1 (byte s (fx+ i 1))) (b2 (byte s (fx+ i 2)))
-                  (w (fxor (fxor (b64u-ch (fxshr b0 2)) (fxshl (b64u-ch (fxor (fxshl (fxand b0 3) 4) (fxshr b1 4))) 8))
-                           (fxor (fxshl (b64u-ch (fxor (fxshl (fxand b1 15) 2) (fxshr b2 6))) 16) (fxshl (b64u-ch (fxand b2 63)) 24)))))
-             (b64u-enc-go s (fx+ i 3) n (strbuf-push-u32! sb w)))))))
+        ((fx= rem 1)
+         (let ((b0 (byte s i)))
+           (strbuf-to-str (strbuf-push-u16! sb (fxor (byte tbl (fxshr b0 2)) (fxshl (byte tbl (fxshl (fxand b0 3) 4)) 8))))))
+        (t (let* ((b0 (byte s i)) (b1 (byte s (fx+ i 1)))
+                  ((s1 !strbuf) (strbuf-push-u16! sb (fxor (byte tbl (fxshr b0 2))
+                                                           (fxshl (byte tbl (fxor (fxshl (fxand b0 3) 4) (fxshr b1 4))) 8)))))
+             (strbuf-to-str (strbuf-push-byte! s1 (byte tbl (fxshl (fxand b1 15) 2)))))))))
 
-  ;; Encodes bytes s[i..n) to unpadded base64url into sb using u32 stores per 3-byte block.
+  ;; Encodes bytes s[i..n) to unpadded base64url into sb using 0-BCE LUT and u64/u32 stores.
   (def b64u-enc-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
-    (if (or (fx< i 0) (fx< n i) (fx> n (len s))) (strbuf-to-str sb) (b64u-enc-go s i n sb)))
+    (if (or (fx< i 0) (fx< n i) (fx> n (len s))) (strbuf-to-str sb) (b64u-enc-go s i n sb (b64u-enc-lut))))
 
-  ;; Inner strict unpadded base64url decoder over validated slice s[i..n).
-  (def- b64u-dec-go ((s str) (i i64) (n i64) (sb !strbuf)) -> (res/Result str str)
+  ;; Decodes one strict base64url byte via 128B LUT tbl, returning 0..63 or -1.
+  (def- b64u-val-lut ((tbl str) (c i64)) -> i64
+    (if (fx< c 128) (fx- (byte tbl c) 48) -1))
+
+  ;; Inner strict unpadded base64url decoder over validated slice s[i..n) using 0-BCE 128B LUT and 8B->6B loop.
+  (def- b64u-dec-go ((s str) (i i64) (n i64) (sb !strbuf) (tbl str)) -> (res/Result str str)
     (let ((rem (fx- n i)))
       (cond
+        ((fx>= rem 8)
+         (let ((w0 (bytes-u32-at s i)) (w1 (bytes-u32-at s (fx+ i 4))))
+           (if (not (fx= (fxand (fxor w0 w1) 2155905152) 0))
+             (res/Err "dns: invalid DoH base64url character")
+             (let ((v0 (fx- (byte tbl (fxand w0 127)) 48)) (v1 (fx- (byte tbl (fxand (fxshr w0 8) 127)) 48))
+                   (v2 (fx- (byte tbl (fxand (fxshr w0 16) 127)) 48)) (v3 (fx- (byte tbl (fxand (fxshr w0 24) 127)) 48))
+                   (v4 (fx- (byte tbl (fxand w1 127)) 48)) (v5 (fx- (byte tbl (fxand (fxshr w1 8) 127)) 48))
+                   (v6 (fx- (byte tbl (fxand (fxshr w1 16) 127)) 48)) (v7 (fx- (byte tbl (fxand (fxshr w1 24) 127)) 48)))
+               (if (fx< (fxor (fxor (fxor v0 v1) (fxor v2 v3)) (fxor (fxor v4 v5) (fxor v6 v7))) 0)
+                 (res/Err "dns: invalid DoH base64url character")
+                 (let* ((o0 (fxor (fxshl v0 2) (fxshr v1 4)))
+                        (o1 (fxor (fxshl (fxand v1 15) 4) (fxshr v2 2)))
+                        (o2 (fxor (fxshl (fxand v2 3) 6) v3))
+                        (o3 (fxor (fxshl v4 2) (fxshr v5 4)))
+                        (o4 (fxor (fxshl (fxand v5 15) 4) (fxshr v6 2)))
+                        (o5 (fxor (fxshl (fxand v6 3) 6) v7))
+                        ((s1 !strbuf) (strbuf-push-u32! sb (fxor (fxor o0 (fxshl o1 8)) (fxor (fxshl o2 16) (fxshl o3 24))))))
+                   (b64u-dec-go s (fx+ i 8) n (strbuf-push-u16! s1 (fxor o4 (fxshl o5 8))) tbl)))))))
+        ((fx>= rem 4)
+         (let ((w0 (bytes-u32-at s i)))
+           (if (not (fx= (fxand w0 2155905152) 0))
+             (res/Err "dns: invalid DoH base64url character")
+             (let ((v0 (fx- (byte tbl (fxand w0 127)) 48)) (v1 (fx- (byte tbl (fxand (fxshr w0 8) 127)) 48))
+                   (v2 (fx- (byte tbl (fxand (fxshr w0 16) 127)) 48)) (v3 (fx- (byte tbl (fxand (fxshr w0 24) 127)) 48)))
+               (if (fx< (fxor (fxor v0 v1) (fxor v2 v3)) 0)
+                 (res/Err "dns: invalid DoH base64url character")
+                 (let (((s1 !strbuf) (strbuf-push-u16! sb (fxor (fxor (fxshl v0 2) (fxshr v1 4))
+                                                                (fxshl (fxor (fxshl (fxand v1 15) 4) (fxshr v2 2)) 8)))))
+                   (b64u-dec-go s (fx+ i 4) n (strbuf-push-byte! s1 (fxor (fxshl (fxand v2 3) 6) v3)) tbl)))))))
         ((fx= rem 0) (res/Ok (strbuf-to-str sb)))
         ((fx= rem 1) (res/Err "dns: invalid DoH base64url length"))
-        ((fx= rem 2) (let ((v0 (b64u-val (byte s i))) (v1 (b64u-val (byte s (fx+ i 1)))))
-                       (cond ((or (fx< v0 0) (fx< v1 0)) (res/Err "dns: invalid DoH base64url character"))
+        ((fx= rem 2) (let ((v0 (b64u-val-lut tbl (byte s i))) (v1 (b64u-val-lut tbl (byte s (fx+ i 1)))))
+                       (cond ((fx< (fxor v0 v1) 0) (res/Err "dns: invalid DoH base64url character"))
                              ((not (fx= (fxand v1 15) 0)) (res/Err "dns: non-zero trailing bits in DoH base64url"))
                              (t (res/Ok (strbuf-to-str (strbuf-push-byte! sb (fxor (fxshl v0 2) (fxshr v1 4)))))))))
-        ((fx= rem 3) (let ((v0 (b64u-val (byte s i))) (v1 (b64u-val (byte s (fx+ i 1)))) (v2 (b64u-val (byte s (fx+ i 2)))))
-                       (cond ((or (fx< v0 0) (fx< v1 0) (fx< v2 0)) (res/Err "dns: invalid DoH base64url character"))
-                             ((not (fx= (fxand v2 3) 0)) (res/Err "dns: non-zero trailing bits in DoH base64url"))
-                             (t (res/Ok (strbuf-to-str (strbuf-push-u16! sb (fxor (fxor (fxshl v0 2) (fxshr v1 4)) (fxshl (fxor (fxshl (fxand v1 15) 4) (fxshr v2 2)) 8)))))))))
-        (t (let ((v0 (b64u-val (byte s i))) (v1 (b64u-val (byte s (fx+ i 1))))
-                 (v2 (b64u-val (byte s (fx+ i 2)))) (v3 (b64u-val (byte s (fx+ i 3)))))
-             (if (or (fx< v0 0) (fx< v1 0) (fx< v2 0) (fx< v3 0)) (res/Err "dns: invalid DoH base64url character")
-               (let (((s1 !strbuf) (strbuf-push-u16! sb (fxor (fxor (fxshl v0 2) (fxshr v1 4)) (fxshl (fxor (fxshl (fxand v1 15) 4) (fxshr v2 2)) 8)))))
-                 (b64u-dec-go s (fx+ i 4) n (strbuf-push-byte! s1 (fxor (fxshl (fxand v2 3) 6) v3))))))))))
+        (t (let ((v0 (b64u-val-lut tbl (byte s i))) (v1 (b64u-val-lut tbl (byte s (fx+ i 1))))
+                 (v2 (b64u-val-lut tbl (byte s (fx+ i 2)))))
+             (cond ((fx< (fxor v0 (fxor v1 v2)) 0) (res/Err "dns: invalid DoH base64url character"))
+                   ((not (fx= (fxand v2 3) 0)) (res/Err "dns: non-zero trailing bits in DoH base64url"))
+                   (t (res/Ok (strbuf-to-str (strbuf-push-u16! sb (fxor (fxor (fxshl v0 2) (fxshr v1 4))
+                                                                        (fxshl (fxor (fxshl (fxand v1 15) 4) (fxshr v2 2)) 8))))))))))))
 
   ;; Decodes strict unpadded base64url s[i..n) into sb, rejecting non-zero trailing bits and invalid bounds.
   (def b64u-dec-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> (res/Result str str)
     (if (or (fx< i 0) (fx< n i) (fx> n (len s)))
       (res/Err "dns: invalid DoH base64url length")
-      (b64u-dec-go s i n sb)))
+      (b64u-dec-go s i n sb (b64u-dec-lut))))
 
   ;; Mnemonic for a validated DNS RR type code (0..65535), or "TYPEn" per RFC 3597.
   (def- dns-type-name-fast ((v i64)) -> str
@@ -373,9 +692,14 @@
   ;; True when c is ASCII alphanumeric.
   (def- alnum-fast? ((c i64)) -> bool (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122))))
 
-  ;; Inner loop validating CAA tag bytes s[i..n) as ASCII alphanumeric.
+  ;; Inner carry-free 8B SWAR loop validating CAA tag bytes s[i..n) as ASCII alphanumeric.
   (def- caa-tag-valid-go? ((s str) (i i64) (n i64)) -> bool
-    (cond ((fx>= i n) t) ((alnum-fast? (byte s i)) (caa-tag-valid-go? s (fx+ i 1) n)) (t nil)))
+    (cond
+      ((fx>= i n) t)
+      ((fx<= 8 (fx- n i))
+       (if (u64= (swar8-non-alnum (bytes-u64-at s i)) 0) (caa-tag-valid-go? s (fx+ i 8) n) nil))
+      ((alnum-fast? (byte s i)) (caa-tag-valid-go? s (fx+ i 1) n))
+      (t nil)))
 
   ;; True when every byte of tag s[i..n) is ASCII alphanumeric (RFC 8659 Section 4.1.1).
   (def caa-tag-valid? ((s str) (i i64) (n i64)) -> bool
@@ -398,20 +722,65 @@
     (cond ((and (null xs) (null ys)) t) ((or (null xs) (null ys)) nil)
           ((equal (car xs) (car ys)) (str-list-eq? (cdr xs) (cdr ys))) (t nil)))
 
-  ;; Copies validated presentation labels from s[i..n) directly into their uncompressed RFC 1035 wire string.
-  (def parse-name-wire-loop ((s str) (i i64) (n i64) (out !strbuf)) -> (res/Result str str)
-    (if (fx>= i n)
-      (res/Ok (strbuf-to-str (strbuf-push-byte! out 0)))
-      (bind ((err str) (next-i i64) (lbl (? str)) (ll i64)) (parse-label-fast s i i n)
+  ;; Inline 8B/4B/tail copy loop appending s[i..end) to sb without rt_fbip_strbuf_push_slice overhead.
+  (def- push-bytes-fast! ((sb !strbuf) (s str) (i i64) (end i64)) -> !strbuf
+    (let ((rem (fx- end i)))
+      (cond
+        ((fx>= rem 8) (push-bytes-fast! (strbuf-push-u64! sb (bytes-u64-at s i)) s (fx+ i 8) end))
+        ((fx>= rem 4) (push-bytes-fast! (strbuf-push-u32! sb (bytes-u32-at s i)) s (fx+ i 4) end))
+        ((fx= rem 3) (strbuf-push-byte! (strbuf-push-u16! sb (bytes-u16-at s i)) (byte s (fx+ i 2))))
+        ((fx= rem 2) (strbuf-push-u16! sb (bytes-u16-at s i)))
+        ((fx= rem 1) (strbuf-push-byte! sb (byte s i)))
+        (t sb))))
+
+  ;; Scans s[i..lim) for next '.' or '\\' using carry-free 8B SWAR + scalar tail.
+  (def- scan-dot-bs ((s str) (i i64) (lim i64)) -> i64
+    (cond
+      ((fx>= i lim) lim)
+      ((fx<= 8 (fx- lim i))
+       (let* ((w (bytes-u64-at s i))
+              (m (u64-and (u64-or (swar8-eq-raw w 46) (swar8-eq-raw w 92)) 9259542123273814144)))
+         (if (u64= m 0) (scan-dot-bs s (fx+ i 8) lim) (fx+ i (fxshr (i64-ctz m) 3)))))
+      (t (let ((c (byte s i))) (if (or (fx= c 46) (fx= c 92)) i (scan-dot-bs s (fx+ i 1) lim))))))
+
+  ;; Inner 1-pass 8B SWAR copier from validated presentation slice s[i..n) into uncompressed RFC 1035 wire bytes.
+  (def- parse-name-wire-go ((s str) (i i64) (n i64) (out !strbuf)) -> (res/Result str str)
+    (if (fx>= i n) (res/Ok (strbuf-to-str (strbuf-push-byte! out 0)))
+      (let* ((lim (if (fx<= (fx- n i) 63) n (fx+ i 63)))
+             (j (if (fx<= 8 (fx- lim i))
+                  (let* ((w (bytes-u64-at s i))
+                         (m (u64-and (u64-or (swar8-eq-raw w 46) (swar8-eq-raw w 92)) 9259542123273814144)))
+                    (if (not (u64= m 0)) (fx+ i (fxshr (i64-ctz m) 3)) (scan-dot-bs s (fx+ i 8) lim)))
+                  (scan-dot-bs s i lim)))
+             (ll (fx- j i)))
         (cond
-          ((fx> (len err) 0) (res/Err (cat "dns: invalid domain name '" (trunc-name s) "': " err)))
-          ((fx= ll 0) (res/Err (cat "dns: invalid domain name '" (trunc-name s) "': empty label")))
-          ((fx> (fx+ (strbuf-len out) (fx+ 1 ll)) 254)
-           (res/Err (cat "dns: invalid domain name '" (trunc-name s) "': exceeds 255 wire bytes")))
-          (else (let (((s1 !strbuf) (strbuf-push-byte! out ll)))
-                  (parse-name-wire-loop s next-i n
-                                        (if (null lbl) (strbuf-push-slice! s1 s i (fx+ i ll))
-                                          (strbuf-push-str! s1 lbl)))))))))
+          ((and (fx> ll 0) (or (fx= j n) (and (fx< j n) (fx= (byte s j) 46)))
+                (fx<= (fx+ (strbuf-len out) (fx+ 1 ll)) 254))
+           (let (((s1 !strbuf)
+                  (cond
+                    ((fx= ll 3) (strbuf-push-u32! out (fxor 3 (fxor (fxshl (byte s i) 8)
+                                                        (fxor (fxshl (byte s (fx+ i 1)) 16) (fxshl (byte s (fx+ i 2)) 24))))))
+                    ((fx= ll 1) (strbuf-push-u16! out (fxor 1 (fxshl (byte s i) 8))))
+                    ((and (fx= ll 7) (fx< j n)) (strbuf-push-u64! out (u64-or 7 (u64-shl (bytes-u64-at s i) 8))))
+                    ((fx= ll 4) (strbuf-push-u32! (strbuf-push-byte! out 4) (bytes-u32-at s i)))
+                    (t (push-bytes-fast! (strbuf-push-byte! out ll) s i j)))))
+             (if (fx= j n) (res/Ok (strbuf-to-str (strbuf-push-byte! s1 0)))
+               (parse-name-wire-go s (fx+ j 1) n s1))))
+          (t (bind ((err str) (next-i i64) (lbl (? str)) (ll2 i64)) (parse-label-fast s i j n)
+               (cond
+                 ((fx> (len err) 0) (res/Err (cat "dns: invalid domain name '" (trunc-name s) "': " err)))
+                 ((fx= ll2 0) (res/Err (cat "dns: invalid domain name '" (trunc-name s) "': empty label")))
+                 ((fx> (fx+ (strbuf-len out) (fx+ 1 ll2)) 254)
+                  (res/Err (cat "dns: invalid domain name '" (trunc-name s) "': exceeds 255 wire bytes")))
+                 (t (let (((s1 !strbuf) (strbuf-push-byte! out ll2)))
+                      (parse-name-wire-go s next-i n
+                        (if (null lbl) (push-bytes-fast! s1 s i (fx+ i ll2)) (strbuf-push-str! s1 lbl))))))))))))
+
+  ;; Copies validated presentation labels from s[i..n) directly into uncompressed RFC 1035 wire bytes (1-pass 8B SWAR).
+  (def parse-name-wire-loop ((s str) (i i64) (n i64) (out !strbuf)) -> (res/Result str str)
+    (if (or (fx< i 0) (fx> n (len s)))
+      (res/Err (cat "dns: invalid domain name '" (trunc-name s) "': invalid label bounds"))
+      (parse-name-wire-go s i n out)))
 
   ;; Builds a validated RFC 1035 wire string from a proper list of raw byte label strings (nil produces 0x00).
   (def (labels-to-wire-str a) ((xs a) (out !strbuf)) -> (res/Result str str)
@@ -436,11 +805,22 @@
             (let ((end (fx+ (fx+ i 1) ll)))
               (if (fx> end wn) acc (wire-labels-rev w end (cons (sub w (fx+ i 1) end) acc)))))))))
 
-  ;; Inner byte-by-byte RFC 4343 case-insensitive comparison over validated bounds.
+  ;; Inner carry-free 8B/4B SWAR RFC 4343 case-insensitive comparison over validated bounds.
   (def- wire-ci-eq-go? ((a str) (b str) (i i64) (n i64)) -> bool
-    (cond ((fx>= i n) t) ((fx= (ascii-lower (byte a i)) (ascii-lower (byte b i))) (wire-ci-eq-go? a b (fx+ i 1) n)) (t nil)))
+    (cond
+      ((fx>= i n) t)
+      ((fx<= 8 (fx- n i))
+       (let ((wa (bytes-u64-at a i)) (wb (bytes-u64-at b i)))
+         (if (or (u64= wa wb) (u64= (swar8-lower wa) (swar8-lower wb)))
+           (wire-ci-eq-go? a b (fx+ i 8) n) nil)))
+      ((fx<= 4 (fx- n i))
+       (let ((wa (bytes-u32-at a i)) (wb (bytes-u32-at b i)))
+         (if (or (fx= wa wb) (fx= (swar4-lower wa) (swar4-lower wb)))
+           (wire-ci-eq-go? a b (fx+ i 4) n) nil)))
+      ((fx= (ascii-lower (byte a i)) (ascii-lower (byte b i))) (wire-ci-eq-go? a b (fx+ i 1) n))
+      (t nil)))
 
-  ;; Byte-by-byte RFC 4343 case-insensitive comparison of two equal-length wire strings.
+  ;; Carry-free 8B SWAR RFC 4343 case-insensitive comparison of two equal-length wire strings.
   (def wire-ci-eq? ((a str) (b str) (i i64) (n i64)) -> bool
     (and (fx>= i 0) (fx<= n (len a)) (fx<= n (len b)) (wire-ci-eq-go? a b i n)))
 
@@ -519,7 +899,7 @@
   (def b64u-encode-wire ((wire str)) -> str
     (let* ((n (len wire)) (r (fx- n (fx* (fx/ n 3) 3)))
            (out-len (fx+ (fx* (fx/ n 3) 4) (if (fx= r 0) 0 (fx+ r 1)))))
-      (b64u-enc-loop wire 0 n (strbuf-new out-len))))
+      (b64u-enc-go wire 0 n (strbuf-new out-len) (b64u-enc-lut))))
 
   ;; Validates and decodes an unpadded RFC 8484 base64url ?dns= parameter capped to max-b wire bytes.
   ;; Clamps max-b into [0, 67108864] so extreme caller caps never wrap 61-bit fixnum arithmetic in max-enc.
@@ -532,7 +912,7 @@
         (cond
           ((fx> n max-enc) (res/Err "dns: DoH parameter exceeds max-bytes"))
           ((fx= (fxand n 3) 1) (res/Err "dns: invalid DoH base64url length"))
-          (t (b64u-dec-go s 0 n (strbuf-new (fx/ (fx* n 3) 4))))))))
+          (t (b64u-dec-go s 0 n (strbuf-new (fx/ (fx* n 3) 4)) (b64u-dec-lut)))))))
 
   ;; Maps negative encoder validation sentinel codes to canonical error strings.
   (def enc-code-err ((code i64)) -> str
@@ -541,26 +921,49 @@
           (t "dns: message must be a valid DnsMessage value")))
 
   ;; === RFC 1035 Section 4.1.4 suffix compression dictionary ===
-  ;; Recorded suffix occurrence; key holds O(1) (len<<8|first) in flat mode or 56-bit hash in HAMT mode, and hops
-  ;; counts the compression pointers a decoder follows from pkt-off to the end of the name.
+  ;; Recorded suffix occurrence; key holds O(1) (len<<16 | first<<8 | last) in flat mode or 56-bit hash in HAMT mode,
+  ;; and hops counts the compression pointers a decoder follows from pkt-off to the end of the name.
   (struct CompEntry (key i64) (wire str) (off i64) (pkt-off i64) (hops i64))
   ;; Hybrid suffix dictionary: zero-map flat list for <= 16 entries, HAMT map by 56-bit suffix hash beyond 16;
   ;; lim is the max-pointer-hops budget that every emitted name stays within.
   (struct CompTab (count i64) (flat (list CompEntry)) (buckets (? (map i64 (list CompEntry)))) (lim i64))
   ;; Constructs an empty suffix compression table with per-name pointer-hop budget hops.
   (def comp-tab-new ((hops i64)) -> CompTab (make-comptab 0 nil nil hops))
-  ;; Computes O(1) fingerprint (slen<<8 | ascii-lower(first-char)) for a non-root wire suffix w[off..wlen).
-  (def- suffix-fp ((w str) (off i64) (wlen i64)) -> i64 (fxor (fxshl (fx- wlen off) 8) (ascii-lower (byte w (fx+ off 1)))))
-  ;; Computes 56-bit case-insensitive FNV-1a hash of wire suffix w[i..n).
+  ;; Computes O(1) fingerprint (slen<<16 | lower(b1)<<8 | lower(b_last)) for a non-root wire suffix w[off..wlen).
+  (def- suffix-fp ((w str) (off i64) (wlen i64)) -> i64
+    (fxor (fxshl (fx- wlen off) 16)
+          (fxor (fxshl (ascii-lower (byte w (fx+ off 1))) 8) (ascii-lower (byte w (fx- wlen 2))))))
+  ;; Computes 56-bit case-insensitive hash of wire suffix w[i..n) via carry-free 8B/4B SWAR (2x32-bit FNV, zero lane folding).
   (def- hash-suffix-ci ((w str) (i i64) (n i64) (h i64)) -> i64
-    (if (fx>= i n) h
-      (hash-suffix-ci w (fx+ i 1) n (fxand (fx* (fxxor h (ascii-lower (byte w i))) 1099511628211) 72057594037927935))))
-  ;; Compares wire suffixes wa[oa..na) and wb[ob..nb) case-insensitively with a 4-byte exact-word fast path.
+    (cond
+      ((fx>= i n) h)
+      ((fx<= 8 (fx- n i))
+       (let* ((lw (swar8-lower (bytes-u64-at w i)))
+              (lo0 (u64->i64 (u64-and lw 4294967295))) (hi0 (u64->i64 (u64-shr lw 32)))
+              (lo32 (if (fixnump lo0) lo0 0)) (hi32 (if (fixnump hi0) hi0 0))
+              (h1 (fxand (fx* (fxxor h lo32) 1099511628211) 72057594037927935))
+              (h2 (fxand (fx* (fxxor h1 hi32) 1099511628211) 72057594037927935)))
+         (hash-suffix-ci w (fx+ i 8) n h2)))
+      ((fx<= 4 (fx- n i))
+       (let ((k (swar4-lower (bytes-u32-at w i))))
+         (hash-suffix-ci w (fx+ i 4) n (fxand (fx* (fxxor h k) 1099511628211) 72057594037927935))))
+      (t (hash-suffix-ci w (fx+ i 1) n (fxand (fx* (fxxor h (ascii-lower (byte w i))) 1099511628211) 72057594037927935)))))
+  ;; Computes the 56-bit case-insensitive FNV hash of a whole wire string w.
+  (def suffix-hash-ci ((w str)) -> i64 (hash-suffix-ci w 0 (len w) 2166136261))
+  ;; Compares wire suffixes wa[oa..na) and wb[ob..nb) case-insensitively with carry-free 8B/4B SWAR.
   (def- suffix-ci-eq-loop? ((wa str) (oa i64) (na i64) (wb str) (ob i64)) -> bool
-    (cond ((fx>= oa na) t)
-          ((and (fx<= (fx+ oa 4) na) (fx= (bytes-u32-at wa oa) (bytes-u32-at wb ob))) (suffix-ci-eq-loop? wa (fx+ oa 4) na wb (fx+ ob 4)))
-          ((fx= (ascii-lower (byte wa oa)) (ascii-lower (byte wb ob))) (suffix-ci-eq-loop? wa (fx+ oa 1) na wb (fx+ ob 1)))
-          (t nil)))
+    (cond
+      ((fx>= oa na) t)
+      ((fx<= 8 (fx- na oa))
+       (let ((a8 (bytes-u64-at wa oa)) (b8 (bytes-u64-at wb ob)))
+         (if (or (u64= a8 b8) (u64= (swar8-lower a8) (swar8-lower b8)))
+           (suffix-ci-eq-loop? wa (fx+ oa 8) na wb (fx+ ob 8)) nil)))
+      ((fx<= 4 (fx- na oa))
+       (let ((a4 (bytes-u32-at wa oa)) (b4 (bytes-u32-at wb ob)))
+         (if (or (fx= a4 b4) (fx= (swar4-lower a4) (swar4-lower b4)))
+           (suffix-ci-eq-loop? wa (fx+ oa 4) na wb (fx+ ob 4)) nil)))
+      ((fx= (ascii-lower (byte wa oa)) (ascii-lower (byte wb ob))) (suffix-ci-eq-loop? wa (fx+ oa 1) na wb (fx+ ob 1)))
+      (t nil)))
   ;; Searches a flat list by O(1) fingerprint key before comparing bytes, returning pkt-off<<8 | hops or miss (-1/-2).
   (def- comp-find-flat ((es (list CompEntry)) (fp i64) (w str) (off i64) (wlen i64) (lim i64) (miss i64)) -> i64
     (if (null es) miss
@@ -621,39 +1024,40 @@
             (cond ((or (fx< poff 12) (fx> poff 16383)) (comp-record-flat c fl w npos stop-pos base-off wlen hops lim))
                   ((fx< c 16) (comp-record-flat (fx+ c 1) (cons (make-compentry (suffix-fp w pos wlen) w pos poff hops) fl) w npos stop-pos base-off wlen hops lim))
                   (t (comp-record-map (make-comptab 17 nil (comp-promote (cons (make-compentry 0 w pos poff hops) fl) (map)) lim) w npos stop-pos base-off wlen hops))))))))
-  ;; Records every suffix of w with label offset pos < stop-pos at base-off + pos (needing hops hops) into ct.
-  (def- comp-record ((ct CompTab) (w str) (pos i64) (stop-pos i64) (base-off i64) (wlen i64) (hops i64)) -> CompTab
-    (if (fx<= (comptab-count ct) 16)
-      (comp-record-flat (comptab-count ct) (comptab-flat ct) w pos stop-pos base-off wlen hops (comptab-lim ct))
-      (comp-record-map ct w pos stop-pos base-off wlen hops)))
   ;; Emits a previously planned name (prefix pre + pointer hit, or full wire w when hit < 0) into sb.
   (def emit-planned-name ((sb !strbuf) (w str) (pre i64) (hit i64)) -> !strbuf
     (if (and (fx>= hit 0) (fx>= pre 0) (fx<= pre (len w)))
       (put-be16 (if (fx> pre 0) (strbuf-push-slice! sb w 0 pre) sb) (fxor 49152 hit))
       (strbuf-push-str! sb w)))
-  ;; Plans name compression against ct (root '.' never compresses), returning (values prefix-len hit-off hops).
-  (def comp-plan-wire ((ct CompTab) (w str) (wlen i64)) -> (values i64 i64 i64)
-    (if (or (fx<= wlen 1) (fx> wlen (len w)))
-      (values
-        (cond
-          ((fx< wlen 0) 0)
-          ((fx> wlen (len w)) (len w))
-          (t wlen))
-        -1
-        0)
-      (comp-plan ct w 0 wlen)))
-  ;; Records newly emitted uncompressed label prefixes of w at base-off into ct, each needing hops pointer hops.
-  (def comp-record-wire ((ct CompTab) (w str) (wlen i64) (pre i64) (hit i64) (hops i64) (base-off i64)) -> CompTab
-    (if (or (fx<= wlen 1) (fx> wlen (len w)))
-      ct
-      (let ((stop
-              (if (fx>= hit 0)
-                (cond
-                  ((fx< pre 0) 0)
-                  ((fx> pre wlen) wlen)
-                  (t pre))
-                (fx- wlen 1))))
-        (comp-record ct w 0 stop base-off wlen hops))))
+  ;; Inserts suffix (w, pos) with precomputed 56-bit hash h into a HAMT-mode CompTab when pkt-off is in 12..16383.
+  (def- comp-insert-hashed ((ct CompTab) (h i64) (w str) (off i64) (pkt-off i64) (hops i64)) -> CompTab
+    (if (or (fx< pkt-off 12) (fx> pkt-off 16383)) ct
+      (let* ((b (comptab-buckets ct)) (m (if (null b) (map) b)) (e (make-compentry h w off pkt-off hops)))
+        (make-comptab (fx+ (comptab-count ct) 1) nil (put m h (cons e (get-or m h nil))) (comptab-lim ct)))))
+  ;; Plans and records a wire name in HAMT mode reusing the 0-th label hash without re-hashing on 1-label+suffix hits.
+  (def- comp-plan-record-map ((ct CompTab) (w str) (wlen i64) (base-off i64)) -> (values CompTab i64 i64)
+    (let ((b (comptab-buckets ct)) (lim (comptab-lim ct)))
+      (if (null b)
+        (values (comp-record-map ct w 0 (fx- wlen 1) base-off wlen 0) wlen -1)
+        (let* ((h0 (hash-suffix-ci w 0 wlen 2166136261))
+               (hit0 (comp-find-hash (get-or b h0 nil) h0 w 0 wlen lim -1)))
+          (cond
+            ((fx>= hit0 0) (values ct 0 (fxshr hit0 8)))
+            ((fx= hit0 -2)
+             (values (comp-record-map (comp-insert-hashed ct h0 w 0 base-off 0) w (fx+ 1 (byte w 0)) (fx- wlen 1) base-off wlen 0) wlen -1))
+            (t (let ((p1 (fx+ 1 (byte w 0))))
+                 (bind ((pre i64) (hit i64) (nh i64)) (comp-plan ct w p1 wlen)
+                   (let ((stop (if (fx>= hit 0) pre (fx- wlen 1))))
+                     (values (comp-record-map (comp-insert-hashed ct h0 w 0 base-off nh) w p1 stop base-off wlen nh) pre hit))))))))))
+  ;; Fused plan+record for wire name w at base-off, returning (values next-ct pre hit).
+  (def comp-plan-record ((ct CompTab) (w str) (wlen i64) (base-off i64)) -> (values CompTab i64 i64)
+    (cond
+      ((or (fx<= wlen 1) (fx> wlen (len w)))
+       (values ct (cond ((fx< wlen 0) 0) ((fx> wlen (len w)) (len w)) (t wlen)) -1))
+      ((fx> (comptab-count ct) 16) (comp-plan-record-map ct w wlen base-off))
+      (t (bind ((pre i64) (hit i64) (nh i64)) (comp-plan ct w 0 wlen)
+           (let ((stop (if (fx>= hit 0) pre (fx- wlen 1))))
+             (values (comp-record-flat (comptab-count ct) (comptab-flat ct) w 0 stop base-off wlen nh (comptab-lim ct)) pre hit))))))
   ;; Clamps any value to [0, ceiling] (ceiling < 2^53): exact integers saturate, non-integers give 0.
   (def (clamp-u a) ((v a) (ceiling i64)) -> i64
     (cond
@@ -699,7 +1103,7 @@
           ((fx> n 1024) (res/Err (cat "dns: invalid domain name '" (trunc-name s) "': exceeds 255 wire bytes")))
           ((and (fx= n 1) (fx= (byte s 0) 46)) (res/Ok (bytes-byte 0)))
           ((fx= (byte s 0) 46) (res/Err (cat "dns: invalid domain name '" (trunc-name s) "': empty leading label")))
-          (t (parse-name-wire-loop s 0 n (strbuf-new (fx+ n 2))))))))
+          (t (parse-name-wire-go s 0 n (strbuf-new (fx+ n 2))))))))
   ;; Multi-hop compressed wire-name decoder returning (values wire-str next-pos used-nb err) for 2+ hop chains.
   (def dec-name-comp-wire ((wire str) (cur i64) (np-hops i64) (sb !strbuf) (visited (map i64 bool))
                            (used-nb i64) (cfg i64)) -> (values str i64 i64 str)
