@@ -2278,7 +2278,7 @@
 ;; Prebuild core canonical stdlib modules into `store-dir` (`make stdlib-cache`).
 (def xal-sc-prebuild-stdlib-mode ((store-dir str) (compiler-bin str) (ntgt any) (tc-mode str) (wb-pair xal-IntPair)) (!io !fs !exec !actors !try)
   (let* ((std-root0 (xal-sc-mode-hex-val tc-mode "stdroot")) (std-root (if (fx> (len std-root0) 0) std-root0 "lib"))
-         (mods (list "result.aln" "json_scan.aln" "sjson.aln" "crypto_hash.aln" "crypto_field25519.aln"
+         (mods (list "internal_util.aln" "result.aln" "json_scan.aln" "sjson.aln" "crypto_hash.aln" "crypto_field25519.aln"
                      "crypto_scalar25519.aln" "crypto_ecc_vm.aln" "crypto.aln" "str.aln" "cli.aln")))
     (bind (bdir berr) (xal-mktemp-dir "xa_prebuild_std") (if berr (values nil berr)
         (let* ((dummy (xal-path-join bdir "prebuild_entry.aln")) (man (xal-path-join bdir "prebuild.manifest"))
