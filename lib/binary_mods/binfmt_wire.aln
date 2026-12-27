@@ -22,7 +22,7 @@
           fits? table-fits? align-up
           u16-at u32-at i32-at u64-at i64-at u64-fit-at u64-from-limbs i64-from-limbs
           find-nul-bounded read-cstr read-cstr-at read-fixed-cstr
-          read-uleb128 read-uleb128-u32 read-sleb128
+          read-uleb128 read-uleb128-u32 read-sleb128 read-sleb128-values
           bytes-to-hex int-to-hex format-uuid
           list-to-vec sort-list)
 
@@ -410,28 +410,36 @@
   (def read-uleb128-u32 ((s str) (off i64) (end i64)) -> (r/Result (pair i64 i64) str)
     (if (or (fx< off 0) (fx> end (len s)) (fx>= off end))
       (r/Err "binfmt: truncated uleb128")
-      (let ((b0 (byte s off)))
-        (if (fx< b0 128)
-          (r/Ok (cons b0 (fx+ off 1)))
-          (match (uleb-fx-loop s (fx+ off 1) end 7 (fxand b0 127))
-            ((r/Err e) (r/Err e))
-            ((r/Ok pr)
-             (let ((v (car pr)))
-               (if (or (not (fixnump v)) (fx> v 4294967295))
-                 (r/Err "binfmt: uleb128 exceeds u32")
-                 (r/Ok (cons v (cdr pr)))))))))))
+      (let* ((b0 (byte s off))
+             (p (fx+ off 1)))
+        (cond
+          ((fx< b0 128) (r/Ok (cons b0 p)))
+          ((fx>= p end) (r/Err "binfmt: truncated uleb128"))
+          (t
+           (let* ((b1 (byte s p))
+                  (v (fxor (fxand b0 127) (fxshl (fxand b1 127) 7)))
+                  (np (fx+ p 1)))
+             (if (fx< b1 128)
+               (r/Ok (cons v np))
+               (match (uleb-fx-loop s np end 14 v)
+                 ((r/Err e) (r/Err e))
+                 ((r/Ok pr)
+                  (let ((wide (car pr)))
+                    (if (or (not (fixnump wide)) (fx> wide 4294967295))
+                      (r/Err "binfmt: uleb128 exceeds u32")
+                      (r/Ok (cons wide (cdr pr))))))))))))))
 
   ;; Finish 9th/10th byte (shift 56 or 63) of a 64-bit SLEB128 with exact two-limb sign extension.
-  (def- sleb-wide ((s str) (p i64) (end i64) (shift i64) (lo i64) (hi i64)) -> (r/Result (pair int i64) str)
+  (def- sleb-wide ((s str) (p i64) (end i64) (shift i64) (lo i64) (hi i64)) -> (values int i64 str)
     (if (fx>= p end)
-      (r/Err "binfmt: truncated sleb128")
+      (values 0 -1 "binfmt: truncated sleb128")
       (let* ((b (byte s p))
              (d (fxand b 127))
              (np (fx+ p 1)))
         (cond
-          ((fx> shift 63) (r/Err "binfmt: sleb128 exceeds 64 bits"))
+          ((fx> shift 63) (values 0 -1 "binfmt: sleb128 exceeds 64 bits"))
           ((and (fx= shift 63) (not (or (fx= b 0) (fx= b 127))))
-           (r/Err "binfmt: sleb128 overflows i64"))
+           (values 0 -1 "binfmt: sleb128 overflows i64"))
           (t
            (let ((h (fxor hi (fxand (fxshl d (fx- shift 32)) 4294967295))))
              (if (fx>= b 128)
@@ -441,30 +449,35 @@
                       (h2 (if (and neg (fx< nsh 64))
                             (fxor h (fxand (fxshl 4294967295 (fx- nsh 32)) 4294967295))
                             h)))
-                 (r/Ok (cons (i64-from-limbs lo h2) np))))))))))
+                 (values (i64-from-limbs lo h2) np "")))))))))
 
   ;; Fast single-fixnum SLEB128 loop for bytes 2..8 (shift 7..49, fits in signed 56-bit fixnum).
-  (def- sleb-fx-loop ((s str) (p i64) (end i64) (shift i64) (acc i64)) -> (r/Result (pair int i64) str)
+  (def- sleb-fx-loop ((s str) (p i64) (end i64) (shift i64) (acc i64)) -> (values int i64 str)
     (if (fx>= p end)
-      (r/Err "binfmt: truncated sleb128")
+      (values 0 -1 "binfmt: truncated sleb128")
       (let* ((b (byte s p))
              (v (fxor acc (fxshl (fxand b 127) shift)))
              (np (fx+ p 1)))
         (cond
           ((fx< b 128)
            (let ((sv (if (fx>= b 64) (fx- v (fxshl 1 (fx+ shift 7))) v)))
-             (r/Ok (cons sv np))))
+             (values sv np "")))
           ((fx= shift 49) (sleb-wide s np end 56 (fxand v 4294967295) (fxshr v 32)))
           (t (sleb-fx-loop s np end (fx+ shift 7) v))))))
 
-  ;; Decode a signed 64-bit LEB128 integer at off within [off, end), returning (value . next-off).
-  (def read-sleb128 ((s str) (off i64) (end i64)) -> (r/Result (pair int i64) str)
+  ;; Decode a signed 64-bit LEB128 without boxing the result; next-off is -1 on error.
+  (def read-sleb128-values ((s str) (off i64) (end i64)) -> (values int i64 str)
     (if (or (fx< off 0) (fx> end (len s)) (fx>= off end))
-      (r/Err "binfmt: truncated sleb128")
+      (values 0 -1 "binfmt: truncated sleb128")
       (let ((b0 (byte s off)))
         (if (fx< b0 128)
-          (r/Ok (cons (if (fx>= b0 64) (fx- b0 128) b0) (fx+ off 1)))
+          (values (if (fx>= b0 64) (fx- b0 128) b0) (fx+ off 1) "")
           (sleb-fx-loop s (fx+ off 1) end 7 (fxand b0 127))))))
+
+  ;; Decode a signed 64-bit LEB128 integer at off within [off, end), returning (value . next-off).
+  (def read-sleb128 ((s str) (off i64) (end i64)) -> (r/Result (pair int i64) str)
+    (bind (value next err) (read-sleb128-values s off end)
+      (if (fx< next 0) (r/Err err) (r/Ok (cons value next)))))
 
   ;; Hex and UUID formatters
 
