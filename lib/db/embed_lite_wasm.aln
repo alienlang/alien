@@ -4,7 +4,7 @@
 ;;; column projections, packed ingest and incremental reactive views.
 ;;; Multimodal Wasm apps opt into lib/db/embed_wasm.aln explicitly.
 ;;; Exports skip with-arena: wasm32 latency and peak memory measured the same without it, and leaving
-;;; the arena evacuation runtime unlinked keeps the release binary about 2.5 KB (gzip) smaller.
+;;; the arena evacuation runtime unlinked keeps the release binary about 1.8 KB (gzip) smaller.
 
 (module db.embed_lite_wasm
   (export
@@ -35,15 +35,6 @@
   ;; 1. Row Bounds, Transactions & Deterministic Fixture Loads
   ;; ---------------------------------------------------------------------------
 
-  ;; Bound rows consistently with the other Wasm profiles.
-  (def- max-rows () -> i64 (acct/max-rows))
-
-  ;; Reject row counts outside the shared Wasm row budget.
-  (def- valid-rows-p ((n i64)) -> bool (acct/valid-rows-p n))
-
-  ;; Keep the caller's code and derive tier from the primary key.
-  (def- account-row ((id i64) (bal i64) (code i64)) -> dbt/DbRow (acct/account-row id bal code))
-
   ;; These pure transaction operations thread their state through Alien callers.
   ;; The scalar C ABI cannot retain a heap root. The optional host adapter uses a caller-owned raw buffer.
 
@@ -62,7 +53,7 @@
     (let* ((size (len buf)) (n (if (fx> size 0) (at buf 0) -1)))
       (cond
         ((fx= size 0) (i64-vec-make 1 -1))
-        ((or (fx< n 0) (fx>= n (max-rows))) (i64-vec-set buf 0 -1))
+        ((or (fx< n 0) (fx>= n (acct/max-rows))) (i64-vec-set buf 0 -1))
         (t (stage-at buf pk bal code n size (fx+ 1 (fx* n 3)))))))
 
   ;; Append to an existing buffer, or grow it geometrically if the next row does not fit.
@@ -71,7 +62,7 @@
       ((fx> off size) (i64-vec-set buf 0 -1))
       ((fx> (fx+ off 3) size)
        (let* ((next (if (fx= n 0) 256 (fx* n 2)))
-              (capacity (if (fx> next (max-rows)) (max-rows) next)))
+              (capacity (if (fx> next (acct/max-rows)) (acct/max-rows) next)))
          (alndb-wasm-stage-insert (stage-copy buf (i64-vec-make (fx+ 1 (fx* 3 capacity)) 0) 0 off) pk bal code)))
       (t (i64-vec-set (write-stage buf pk bal code off) 0 (fx+ n 1)))))
 
@@ -83,7 +74,7 @@
   (def- staged-rows ((buf &i64-vec) (out (!vec dbt/DbRow)) (i i64) (n i64)) -> (vec dbt/DbRow)
     (if (fx= i n) out
       (let ((off (fx+ 1 (fx* 3 i))))
-        (staged-rows buf (put out i (account-row (at buf off) (at buf (fx+ off 1)) (at buf (fx+ off 2))))
+        (staged-rows buf (put out i (acct/account-row (at buf off) (at buf (fx+ off 1)) (at buf (fx+ off 2))))
           (fx+ i 1) n))))
 
   ;; Commit inserts and the balance projection atomically. Any duplicate PK leaves snap unchanged.
@@ -91,7 +82,7 @@
     (let ((n (if (fx> (len buf) 0) (at buf 0) -1)))
       (cond
         ((fx= n 0) (res/Ok snap))
-        ((or (not (valid-rows-p n)) (fx< (len buf) (fx+ 1 (fx* 3 n))))
+        ((or (not (acct/valid-rows-p n)) (fx< (len buf) (fx+ 1 (fx* 3 n))))
          (res/Err (dbt/DbErrConstraint "invalid or oversized accounts transaction")))
         (t (commit-lanes snap buf n)))))
 
@@ -99,7 +90,7 @@
   (def- commit-lanes ((snap st/DbSnap) (lanes i64-vec) (n i64)) -> (res/Result st/DbSnap dbt/DbErr)
     (let ((fast (acct/load-ordered-lanes snap lanes 1 n)))
       (if fast (st/db-ensure-col-segment fast 1 2)
-        (commit-rows snap (acct/empty-accounts-p snap) (staged-rows lanes (vec-make n (account-row 0 0 0)) 0 n)))))
+        (commit-rows snap (acct/empty-accounts-p snap) (staged-rows lanes (vec-make n (acct/account-row 0 0 0)) 0 n)))))
 
   ;; Reuse the general integer or store path for unordered, wide or nonempty transactions.
   (def- commit-rows ((snap st/DbSnap) (empty bool) (rows (vec dbt/DbRow))) -> (res/Result st/DbSnap dbt/DbErr)
@@ -114,7 +105,7 @@
 
   ;; Autocommit a single upsert, replacing an existing PK unlike an insert-only transaction.
   (def alndb-wasm-put ((snap st/DbSnap) (pk i64) (bal i64) (code i64)) -> (res/Result st/DbSnap dbt/DbErr)
-    (st/db-snap-put snap 1 (account-row pk bal code)))
+    (st/db-snap-put snap 1 (acct/account-row pk bal code)))
 
   ;; Ascending fixture PKs are distinct, so the lite diagnostic needs no general upsert path (nil on failure).
   (def- fill-snap-loop ((snap st/DbSnap) (i i64) (n i64)) -> (? st/DbSnap)
@@ -136,7 +127,7 @@
 
   ;; Measure a known-size fixture load plus balance projection, not public transaction staging.
   (def alndb-wasm-build-staged ((n i64)) -> i64
-    (if (not (valid-rows-p n)) -1
+    (if (not (acct/valid-rows-p n)) -1
       (let ((snap (build-accounts-snap n)))
         (if (and snap (res/ok-p (st/db-build-col-segment snap 1 2))) (st/db-snap-count snap 1) -1))))
 
@@ -153,27 +144,26 @@
 
   ;; Build a real DbSnap with n_rows rows and B+Tree idx_code via transactional batch load, returning row count.
   (def alndb-wasm-build-10k ((n-rows i64)) -> i64
-    (if (not (valid-rows-p n-rows)) -1 (count-or-fail (build-accounts-snap n-rows))))
+    (if (not (acct/valid-rows-p n-rows)) -1 (count-or-fail (build-accounts-snap n-rows))))
 
   (export-c "alndb_wasm_build_10k" alndb-wasm-build-10k ((n_rows i64)) -> i64)
 
   ;; Build a real DbSnap with n_rows rows via persistent single-row writes (single-row baseline), returning row count.
   (def alndb-wasm-build-10k-single ((n-rows i64)) -> i64
-    (if (not (valid-rows-p n-rows)) -1 (count-or-fail (fill-snap-loop (acct/open-accounts) 0 n-rows))))
+    (if (not (acct/valid-rows-p n-rows)) -1 (count-or-fail (fill-snap-loop (acct/open-accounts) 0 n-rows))))
 
   (export-c "alndb_wasm_build_10k_single" alndb-wasm-build-10k-single ((n_rows i64)) -> i64)
 
   ;; Transactional batch ingest from a packed JS linear-memory buffer: builds DbSnap + B+Tree idx_code in one pass.
   ;; Returns row count when thresh < 0, or builds ColSegment and returns filtered SUM(balance >= thresh) when thresh >= 0.
   (def alndb-wasm-put-batch ((buf str) (n-rows i64) (thresh i64)) -> i64
-    (with-arena
-      (acct/batch-result (acct/load-packed-rows buf n-rows) thresh)))
+    (acct/batch-result (acct/load-packed-rows buf n-rows) thresh))
 
   (export-c "alndb_put_batch" alndb-wasm-put-batch ((buf c-str) (n_rows i64) (thresh i64)) -> i64)
 
   ;; Build real DbSnap (n_rows) and run n_lookups (capped at 1,000,000) PK point lookups, returning balance sum.
   (def alndb-wasm-pk-batch ((n-rows i64) (n-lookups i64)) -> i64
-    (if (or (not (valid-rows-p n-rows)) (fx< n-lookups 0) (fx> n-lookups 1000000))
+    (if (or (not (acct/valid-rows-p n-rows)) (fx< n-lookups 0) (fx> n-lookups 1000000))
       -1
       (let ((snap (build-accounts-snap n-rows)))
         (if snap (core/pk-sum (acct/account-rows snap) n-rows n-lookups) -1))))
@@ -182,7 +172,7 @@
 
   ;; Build real DbSnap (n_rows) and run n_lookups (capped at 200,000) B+Tree secondary-index lookups.
   (def alndb-wasm-idx-batch ((n-rows i64) (n-lookups i64)) -> i64
-    (if (or (not (valid-rows-p n-rows)) (fx< n-lookups 0) (fx> n-lookups 200000))
+    (if (or (not (acct/valid-rows-p n-rows)) (fx< n-lookups 0) (fx> n-lookups 200000))
       -1
       (let ((snap (build-accounts-snap n-rows)))
         (if snap (core/idx-sum (acct/index-tree snap) (acct/account-rows snap) n-rows n-lookups) -1))))
@@ -191,7 +181,7 @@
 
   ;; Build the balance ColSegment directly from the fixture and execute reps (capped at 10,000) filtered SUM (>= thresh) scans.
   (def alndb-wasm-sum-ge ((n-rows i64) (thresh i64) (reps i64)) -> i64
-    (if (or (not (valid-rows-p n-rows)) (fx<= reps 0) (fx> reps 10000))
+    (if (or (not (acct/valid-rows-p n-rows)) (fx<= reps 0) (fx> reps 10000))
       -1
       (core/fixture-sum-ge-reps n-rows thresh reps)))
 
