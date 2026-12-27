@@ -2,7 +2,7 @@
 ;;; 100% pure (--caps none --strict-types), zero !dyn. Verifies total bounds, header, directory alignment/pad,
 ;;; and IEEE CRC-32 BEFORE decoding any section; enforces dual O(N) tree + property-slice partition checks,
 ;;; unique STRS (sorted in v1 and v2; texts in first-use order, then any order, in v3), sorted unique STYL/CAPS, per-kind sentinel/flag/media rules, and AMLV1 bytecode verification.
-;;; Specification: docs/ALIEN-BROWSER-DESIGN.md §3.4.
+;;; Specification: docs/ALIEN-BROWSER-DESIGN.md Section 3.4.
 
 (module browser.aml_bin
   (export aml-encode-bin aml-encode-bin-v2 aml-decode-bin aml-decode-bin-opts aml-decode-bin-audited)
@@ -26,30 +26,6 @@
   ;; Zero-copy IEEE CRC-32 of AMLB buffer skipping the 4-byte CRC field at [16..20).
   (def- aml-crc32-header-body ((buf str) (n i64)) -> i64 (if (fx< n 20) 0
       (crc32-ieee-str (crc32-ieee-str 0 buf 0 16) buf 20 (fx- n 20))))
-  ;; Fast local unsigned byte-order less-than comparison (avoids BCE loop-versioning prelude on short strings).
-  (def- bytes-lt-go? ((a str) (b str) (i i64) (na i64) (nb i64)) -> bool
-    (cond
-      ((fx>= i nb) nil)
-      ((fx>= i na) t)
-      (t (let ((ba (byte a i)) (bb (byte b i)))
-           (if (fx= ba bb) (bytes-lt-go? a b (fx+ i 1) na nb) (fx< ba bb))))))
-  ;; Unrolled 0/4-byte big-endian word prefix compare before scalar tail (zero loop prologue for <= 8B prefixes).
-  (def- bytes-lt? ((a str) (b str)) -> bool
-    (let ((na (len a))
-          (nb (len b)))
-      (cond
-        ((or (fx= na 0) (fx= nb 0)) (fx< na nb))
-        ((not (fx= (byte a 0) (byte b 0))) (fx< (byte a 0) (byte b 0)))
-        ((and (fx>= na 4) (fx>= nb 4))
-         (let ((wa (bytes-u32be-at a 0))
-               (wb (bytes-u32be-at b 0)))
-           (cond
-             ((not (fx= wa wb)) (fx< wa wb))
-             ((and (fx>= na 8) (fx>= nb 8))
-              (let ((wa1 (bytes-u32be-at a 4)) (wb1 (bytes-u32be-at b 4)))
-                (if (not (fx= wa1 wb1)) (fx< wa1 wb1) (bytes-lt-go? a b 8 na nb))))
-             (t (bytes-lt-go? a b 4 na nb)))))
-        (t (bytes-lt-go? a b 1 na nb)))))
   ;; Zero-alloc packed canonical LEB128 uvarint reader loop: returns `(next-pos << 32) | val`, or -1 on error (1..5 bytes, [0..2^32-1]).
   (def- read-uv-pk-go ((buf str) (pos i64) (end i64) (sh i64) (acc i64)) -> i64
     (if (fx>= pos end) -1 (let ((b (byte buf pos))) (cond ((or (fx= sh 28) (fx< b 128))
@@ -106,7 +82,7 @@
               (let* ((s (ss buf p1 p2)) (sc (ascii-scan-code s 0 sl)))
                 (cond
                   ((and (fx= sc 2) (not (utf8-ok? s))) (res/Err "ERR_UTF8:"))
-                  ((or (fx= sc 1) (and (fx= sc 2) (str-has-nul? s 0 sl)) (and has-prev sorted? (not (bytes-lt? prev s)))) (res/Err "ERR_BINARY:"))
+                  ((or (fx= sc 1) (and (fx= sc 2) (fx>= (bytes-find-byte s 0 0) 0)) (and has-prev sorted? (not (enc/aml-bytes-lt? prev s)))) (res/Err "ERR_BINARY:"))
                   (t (decode-strs-any-loop buf p2 end (fx+ idx 1) cnt s t sorted? v2? (fx+ cum-bytes sl) max-bytes (vec-set out idx s)))))))))))
   ;; Fast zero-TLS STRS v3 clean-ASCII decoder (`ec = (end << 20) | cnt`).
   (def- decode-strs-v2-clean ((buf str) (pos i64) (ec i64) (idx i64) (out (!vec str))) -> (res/Result (vec str) str)
@@ -159,7 +135,7 @@
              (cond
                (v2? (read-uvarint buf off end))
                ((fx< slen 4) (res/Err "ERR_BINARY:"))
-               (t (res/Ok (cons (enc/aml-u32-le-str buf off) (fx+ off 4)))))))
+               (t (res/Ok (cons (u32-at buf off) (fx+ off 4)))))))
       (match rcp
         ((res/Err e) (res/Err e))
         ((res/Ok cp)
@@ -583,7 +559,7 @@
   ;; Read u16-length-prefixed sorted unique UTF-8 origin list inside CAPS.
   (def- read-origins-u16 ((buf str) (pos i64) (end i64) (cnt i64) (prev str) (has-prev bool) (acc (list str))) -> (res/Result (pair (list str) i64) str)
     (cond ((fx= cnt 0) (res/Ok (cons (reverse acc) pos))) ((fx> (fx+ pos 2) end) (res/Err "ERR_BINARY:")) (t
-       (let ((ol (enc/aml-u16-le-str buf pos))) (if (or (fx= ol 0) (fx> (fx+ (fx+ pos 2) ol) end)) (res/Err "ERR_BINARY:")
+       (let ((ol (u16-at buf pos))) (if (or (fx= ol 0) (fx> (fx+ (fx+ pos 2) ol) end)) (res/Err "ERR_BINARY:")
            (let ((s (ss buf (fx+ pos 2) (fx+ (fx+ pos 2) ol)))) (cond ((not (utf8-ok? s)) (res/Err "ERR_UTF8:"))
                ((and has-prev (not (enc/aml-bytes-lt? prev s))) (res/Err "ERR_BINARY:"))
                (t (read-origins-u16 buf (fx+ (fx+ pos 2) ol) end (fx- cnt 1) s t (cons s acc))))))))))
@@ -599,9 +575,9 @@
   ;; Read embed_policy_count records inside CAPS.
   (def- read-embed-policies ((buf str) (pos i64) (end i64) (cnt i64) (acc (list ast/EmbedPolicy))) -> (res/Result (pair (list ast/EmbedPolicy) i64) str)
     (cond ((fx= cnt 0) (res/Ok (cons (reverse acc) pos))) ((fx> (fx+ pos 16) end) (res/Err "ERR_BINARY:")) (t
-       (let ((cm (enc/aml-u32-le-str buf pos)) (sq (enc/aml-u32-le-str buf (fx+ pos 4)))
-             (nc (enc/aml-u16-le-str buf (fx+ pos 8))) (ic (enc/aml-u16-le-str buf (fx+ pos 10)))
-             (ec (enc/aml-u16-le-str buf (fx+ pos 12))) (rsv (enc/aml-u16-le-str buf (fx+ pos 14))))
+       (let ((cm (u32-at buf pos)) (sq (u32-at buf (fx+ pos 4)))
+             (nc (u16-at buf (fx+ pos 8))) (ic (u16-at buf (fx+ pos 10)))
+             (ec (u16-at buf (fx+ pos 12))) (rsv (u16-at buf (fx+ pos 14))))
          (if (or (not (fx= rsv 0)) (fx> nc 16) (fx> ic 16) (fx> ec 16)) (res/Err "ERR_BINARY:")
            (match (read-3-origins buf (fx+ pos 16) end nc ic ec) ((res/Err e) (res/Err e))
              ((res/Ok o3) (read-embed-policies buf (at o3 3) end (fx- cnt 1)
@@ -610,9 +586,9 @@
   (def- decode-caps-sec ((buf str) (off i64) (slen i64)) -> (res/Result ast/CapManifest str)
     (let ((end (fx+ off slen)))
       (if (fx< slen 16) (res/Err "ERR_BINARY:")
-        (let ((cm (enc/aml-u32-le-str buf off)) (sq (enc/aml-u32-le-str buf (fx+ off 4)))
-              (nc (enc/aml-u16-le-str buf (fx+ off 8))) (ic (enc/aml-u16-le-str buf (fx+ off 10)))
-              (ec (enc/aml-u16-le-str buf (fx+ off 12))) (epc (enc/aml-u16-le-str buf (fx+ off 14))))
+        (let ((cm (u32-at buf off)) (sq (u32-at buf (fx+ off 4)))
+              (nc (u16-at buf (fx+ off 8))) (ic (u16-at buf (fx+ off 10)))
+              (ec (u16-at buf (fx+ off 12))) (epc (u16-at buf (fx+ off 14))))
           (if (or (fx> nc 16) (fx> ic 16) (fx> ec 16) (fx> epc 4)) (res/Err "ERR_BINARY:")
             (match (read-3-origins buf (fx+ off 16) end nc ic ec) ((res/Err e) (res/Err e))
               ((res/Ok o3)
@@ -620,13 +596,10 @@
                  ((res/Ok r4)
                   (if (not (fx= (cdr r4) end)) (res/Err "ERR_BINARY:")
                     (res/Ok (ast/make-capmanifest cm sq (at o3 0) (at o3 1) (at o3 2) (car r4)))))))))))))
-  ;; Check NUL byte presence in string slice.
-  (def- str-has-nul? ((s str) (i i64) (n i64)) -> bool (cond ((fx>= i n) nil) ((fx= (byte s i) 0) t)
-      (t (str-has-nul? s (fx+ i 1) n))))
   ;; Decode META section (exact 12 bytes).
   (def- decode-meta-sec ((buf str) (off i64) (slen i64) (strs (vec str))) -> (res/Result ast/AmlMeta str)
-    (if (not (fx= slen 12)) (res/Err "ERR_BINARY:") (let ((ti (enc/aml-u32-le-str buf off))
-            (li (enc/aml-u32-le-str buf (fx+ off 4))) (di (enc/aml-u32-le-str buf (fx+ off 8))) (sn (len strs)))
+    (if (not (fx= slen 12)) (res/Err "ERR_BINARY:") (let ((ti (u32-at buf off))
+            (li (u32-at buf (fx+ off 4))) (di (u32-at buf (fx+ off 8))) (sn (len strs)))
         (if (or (fx>= ti sn) (fx>= li sn) (fx>= di sn)) (res/Err "ERR_BINARY:")
           (res/Ok (ast/make-amlmeta (at strs ti) (at strs li) (at strs di)))))))
   ;; Signed 16-bit and 32-bit little-endian readers at offset o in buf (zero cross-module calls).
@@ -661,7 +634,7 @@
        (match (decode-style-rec-at buf pos) ((res/Err e) (res/Err e))
          ((res/Ok cs) (decode-styl-loop buf (fx+ pos 64) (fx- rem 1) t (cons cs acc)))))))
   (def- decode-styl-sec ((buf str) (off i64) (slen i64) (lims lim/BrowserLimits)) -> (res/Result (vec ast/ComputedStyle) str)
-    (if (fx< slen 4) (res/Err "ERR_BINARY:") (let ((cnt (enc/aml-u32-le-str buf off))) (cond
+    (if (fx< slen 4) (res/Err "ERR_BINARY:") (let ((cnt (u32-at buf off))) (cond
           ((or (fx= cnt 0) (fx> cnt (lim/browserlimits-max-styles lims))) (res/Err "ERR_LIMIT:"))
           ((not (fx= (fx+ 4 (fx* cnt 64)) slen)) (res/Err "ERR_BINARY:"))
           (t (decode-styl-loop buf (fx+ off 4) cnt nil nil))))))
@@ -677,7 +650,7 @@
         (if (or (fx< exp-vk 0) (not (fx= vk exp-vk)) (not (fx= vb 0)) (fx<= kid prev-k)
                 (and (fx= vk (ast/VK-STR-ID)) (fx>= va (len strs))) (and (fx= vk (ast/VK-BOOL)) (fx> va 1)))
           (res/Err "ERR_BINARY:")
-          (let ((vi (if (fx= vk (ast/VK-I64-Q4)) (enc/aml-i32-le-str buf (fx+ off 4)) va))
+          (let ((vi (if (fx= vk (ast/VK-I64-Q4)) (i32-at buf (fx+ off 4)) va))
                 (vs (if (fx= vk (ast/VK-STR-ID)) (at strs va) "")))
             (decode-node-props buf pbase (fx+ po 1) (fx- rem 1) kid strs (or has-media (ast/prop-key-is-media? kid))
               (cons (ast/make-amlprop kid vk vi vs) acc)))))))
@@ -743,8 +716,8 @@
   (def- decode-fields-loop ((buf str) (pos i64) (rem i64) (strs (vec str)) (acc (list ast/AmlStateField)))
       -> (res/Result (pair (list ast/AmlStateField) i64) str)
     (if (fx= rem 0) (res/Ok (cons (reverse acc) pos))
-      (let* ((nid (enc/aml-u32-le-str buf pos)) (tt (lim/lim-b-at buf (fx+ pos 4)))
-             (p1 (lim/lim-b-at buf (fx+ pos 5))) (p2 (enc/aml-u16-le-str buf (fx+ pos 6)))
+      (let* ((nid (u32-at buf pos)) (tt (lim/lim-b-at buf (fx+ pos 4)))
+             (p1 (lim/lim-b-at buf (fx+ pos 5))) (p2 (u16-at buf (fx+ pos 6)))
              (iv (enc/aml-i64-le-str buf (fx+ pos 8))))
         (if (or (fx>= nid (len strs)) (fx> tt 4) (not (fx= p1 0)) (not (fx= p2 0))
                 (and (fx= tt (ast/FT-I64)) (fx= iv 288230376151711744))
@@ -758,8 +731,8 @@
   (def- (decode-u16-8-loop a) ((buf str) (pos i64) (rem i64) (prev-id i64) (mk (fn (i64 i64 i64) a)) (acc (list a)))
       -> (res/Result (pair (list a) i64) str)
     (if (fx= rem 0) (res/Ok (cons (reverse acc) pos))
-      (let ((id (enc/aml-u16-le-str buf pos)) (ty (lim/lim-b-at buf (fx+ pos 2)))
-            (pad (lim/lim-b-at buf (fx+ pos 3))) (epc (enc/aml-u32-le-str buf (fx+ pos 4))))
+      (let ((id (u16-at buf pos)) (ty (lim/lim-b-at buf (fx+ pos 2)))
+            (pad (lim/lim-b-at buf (fx+ pos 3))) (epc (u32-at buf (fx+ pos 4))))
         (if (or (fx<= id prev-id) (not (fx= pad 0))) (res/Err "ERR_BINARY:")
           (decode-u16-8-loop buf (fx+ pos 8) (fx- rem 1) id mk (cons (funcall mk id ty epc) acc))))))
   ;; Copy slice `[off..off+n)` from byte string into a fresh `u8-vec`.
@@ -768,10 +741,10 @@
   (def- decode-actn-sec ((buf str) (off i64) (slen i64) (strs (vec str)) (allow-eff bool) (lims lim/BrowserLimits))
       -> (res/Result ast/AmlActn str)
     (if (fx< slen 20) (res/Err "ERR_BINARY:")
-      (let* ((fc (enc/aml-u16-le-str buf off)) (hc (enc/aml-u16-le-str buf (fx+ off 2)))
-             (ec (enc/aml-u16-le-str buf (fx+ off 4))) (rsv (enc/aml-u16-le-str buf (fx+ off 6)))
-             (cb (enc/aml-u32-le-str buf (fx+ off 8))) (mf (enc/aml-u32-le-str buf (fx+ off 12)))
-             (mw (enc/aml-u32-le-str buf (fx+ off 16)))
+      (let* ((fc (u16-at buf off)) (hc (u16-at buf (fx+ off 2)))
+             (ec (u16-at buf (fx+ off 4))) (rsv (u16-at buf (fx+ off 6)))
+             (cb (u32-at buf (fx+ off 8))) (mf (u32-at buf (fx+ off 12)))
+             (mw (u32-at buf (fx+ off 16)))
              (need (fx+ (fx+ (fx+ (fx+ 20 (fx* fc 16)) (fx* hc 8)) (fx* ec 8)) cb)))
         (if (or (not (fx= rsv 0)) (fx> fc 64) (fx> cb 65536) (not (fx= need slen))) (res/Err "ERR_BINARY:")
           (match (decode-fields-loop buf (fx+ off 20) fc strs nil) ((res/Err e) (res/Err e))
@@ -795,7 +768,7 @@
   (def- decode-node-v1-sec ((buf str) (noff i64) (nlen i64) (styl-cnt i64) (ep-cnt i64) (hc i64) (ec i64)
                             (strs (vec str)) (lims lim/BrowserLimits)) -> (res/Result (pair ast/AmlNode bool) str)
     (if (fx< nlen 8) (res/Err "ERR_BINARY:")
-      (let ((nc (enc/aml-u32-le-str buf noff)) (pc (enc/aml-u32-le-str buf (fx+ noff 4)))) (cond
+      (let ((nc (u32-at buf noff)) (pc (u32-at buf (fx+ noff 4)))) (cond
           ((or (fx= nc 0) (fx> nc (lim/browserlimits-max-nodes lims))) (res/Err "ERR_LIMIT:"))
           ((not (fx= (fx+ (fx+ 8 (fx* nc 32)) (fx* pc 12)) nlen)) (res/Err "ERR_BINARY:")) (t
            (match (decode-nodes-loop buf (fx+ noff 8) (fx+ (fx+ noff 8) (fx* nc 32))
