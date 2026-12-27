@@ -515,6 +515,422 @@
     (check-f64-vec-rt-loop fv64 fv64-rt 0 8)))
 
 ;; ---------------------------------------------------------------------------
+;; 4b. Bulk vector pack edge pins: NaN guard, chunk boundaries, large vectors
+;; ---------------------------------------------------------------------------
+;;
+;; A guard tag of 'clean means the lane total is not NaN, so a vector above the
+;; library threshold must take the bulk copy. A tag of 'nan-total means the
+;; total is NaN, whether a NaN lane caused it or opposite infinities did, and
+;; the scalar canonicalizing loop must run instead. Raw bit patterns enter
+;; through bytes-to-f32-vec / bytes-to-f64-vec because the scalar decoders
+;; canonicalize NaNs, which would hide exactly the payloads under test.
+
+;; Assert that two u8-vecs have the same length and identical bytes throughout.
+(def assert-u8-eq (label expected actual)
+  (assert-eq (cat label " len") (u8-vec-len expected) (u8-vec-len actual))
+  (assert-true (cat label " bytes") (u8-vec-eq-range expected 0 actual 0 (u8-vec-len expected))))
+
+;; Write a list of u32 words into affine u8-vec out starting at lane i.
+(def u32-list-to-u8-loop (bs out i)
+  (if (null bs)
+    out
+    (u32-list-to-u8-loop (cdr bs) (u8-vec-set-u32 out (fxshl i 2) (car bs)) (fx+ i 1))))
+
+;; Build the little-endian u8-vec holding exactly the given u32 words.
+(def u32-list-to-u8 (bs)
+  (u32-list-to-u8-loop bs (u8-vec-make (fxshl (len bs) 2) 0) 0))
+
+;; Write a list of (lo32 . hi32) pairs into affine u8-vec out starting at lane i.
+(def pair-list-to-u8-loop (bs out i)
+  (if (null bs)
+    out
+    (let* ((b (car bs))
+           (o1 (u8-vec-set-u32 out (fxshl i 3) (car b))))
+      (pair-list-to-u8-loop (cdr bs) (u8-vec-set-u32 o1 (fx+ (fxshl i 3) 4) (cdr b)) (fx+ i 1)))))
+
+;; Build the little-endian u8-vec holding exactly the given (lo32 . hi32) pairs.
+(def pair-list-to-u8 (bs)
+  (pair-list-to-u8-loop bs (u8-vec-make (fxshl (len bs) 3) 0) 0))
+
+;; Repeat pattern pat cyclically into a list of n entries, accumulating in reverse.
+(def tile-list-loop (pat pn i n acc)
+  (if (fx>= i n)
+    (reverse acc)
+    (tile-list-loop pat pn (fx+ i 1) n (cons (nth (fxmod i pn) pat) acc))))
+
+;; Repeat pattern pat cyclically into a list of n entries.
+(def tile-list (pat n)
+  (tile-list-loop pat (len pat) 0 n nil))
+
+;; Canonicalize each NaN binary32 pattern to 0x7fc00000, keeping every other pattern verbatim.
+(def canon-f32-bits-list (bs)
+  (if (null bs)
+    nil
+    (cons (if (f32-bits-nan-p (car bs)) 2143289344 (car bs)) (canon-f32-bits-list (cdr bs)))))
+
+;; Check whether a (lo32 . hi32) binary64 pattern encodes NaN.
+(def f64-bits-nan-p (b)
+  (and (fx= (fxand (cdr b) 2146435072) 2146435072)
+       (or (not (fx= (car b) 0)) (not (fx= (fxand (cdr b) 1048575) 0)))))
+
+;; Canonicalize each NaN binary64 pattern to 0x7ff8000000000000, keeping the rest verbatim.
+(def canon-f64-bits-list (bs)
+  (if (null bs)
+    nil
+    (cons (if (f64-bits-nan-p (car bs)) (cons 0 2146959360) (car bs))
+          (canon-f64-bits-list (cdr bs)))))
+
+;; Assert the lane total matches a guard tag ('clean, 'nan-total, or 'any).
+(def assert-pack-guard (label s guard)
+  (cond
+    ((eq guard 'clean) (assert-true (cat label " total is not NaN") (f64= s s)))
+    ((eq guard 'nan-total) (assert-false (cat label " total is NaN") (f64= s s)))
+    (t nil)))
+
+;; Pack raw binary32 patterns and check exact bytes plus unpack/repack parity.
+(def check-pack32-case (label bs guard)
+  (let* ((n (len bs))
+         (v (bytes-to-f32-vec (u32-list-to-u8 bs) 0 n))
+         (packed (bc/pack-f32-vec-le v)))
+    (assert-pack-guard label (f32-vec-sum v) guard)
+    (assert-u8-eq label (u32-list-to-u8 (canon-f32-bits-list bs)) packed)
+    (let ((rt (bc/unpack-f32-vec-le packed)))
+      (assert-eq (cat label " unpack len") n (f32-vec-len rt))
+      (assert-u8-eq (cat label " unpack/repack") packed (bc/pack-f32-vec-le rt)))))
+
+;; Pack raw binary64 patterns and check exact bytes plus unpack/repack parity.
+(def check-pack64-case (label bs guard)
+  (let* ((n (len bs))
+         (v (bytes-to-f64-vec (pair-list-to-u8 bs) 0 n))
+         (packed (bc/pack-f64-vec-le v)))
+    (assert-pack-guard label (f64-vec-sum v) guard)
+    (assert-u8-eq label (pair-list-to-u8 (canon-f64-bits-list bs)) packed)
+    (let ((rt (bc/unpack-f64-vec-le packed)))
+      (assert-eq (cat label " unpack len") n (f64-vec-len rt))
+      (assert-u8-eq (cat label " unpack/repack") packed (bc/pack-f64-vec-le rt)))))
+
+;; Finite binary32 extremes: signed zeros, subnormals, min normals, 1, pi, and max.
+(def pack32-finite-bits ()
+  (list 0 2147483648 1 2147483649 8388607 2155872255 8388608 2155872256
+        1065353216 3212836864 1078530011 3226013659 2139095039 4286578687))
+
+;; Binary32 NaNs: min and max signaling, canonical, quiet payloads, negative, all ones.
+(def pack32-nan-bits ()
+  (list 2139095041 2143289343 2143289344 2143289345 2147483647
+        4286578689 4290847557 4294967295))
+
+;; Modest finite binary64 values whose total can't overflow: zeros, subnormals, 1, pi.
+(def pack64-modest-bits ()
+  (list (cons 0 0) (cons 0 2147483648) (cons 1 0) (cons 1 2147483648)
+        (cons 4294967295 1048575) (cons 4294967295 2148532223)
+        (cons 0 1048576) (cons 0 2148532224)
+        (cons 0 1072693248) (cons 0 3220176896) (cons 1413754136 1074340347)))
+
+;; Binary64 NaNs: min and max signaling, canonical, quiet payloads, negative, all ones.
+(def pack64-nan-bits ()
+  (list (cons 1 2146435072) (cons 4294967295 2146959359) (cons 0 2146959360)
+        (cons 1 2146959360) (cons 4294967295 2147483647) (cons 1 4293918720)
+        (cons 1450744508 4294447668) (cons 4294967295 4294967295)))
+
+;; Check every binary32 pattern on its own as a one-element vector.
+(def check-pack32-singles (bs)
+  (if (null bs)
+    t
+    (progn
+      (check-pack32-case (cat "pack32 single " (str (car bs))) (list (car bs)) 'any)
+      (check-pack32-singles (cdr bs)))))
+
+;; Check every binary64 pattern on its own as a one-element vector.
+(def check-pack64-singles (bs)
+  (if (null bs)
+    t
+    (progn
+      (check-pack64-case (cat "pack64 single " (format-sexp (car bs))) (list (car bs)) 'any)
+      (check-pack64-singles (cdr bs)))))
+
+;; Pin f32 pack at the threshold, across chunk boundaries, and on each guard outcome.
+(def test-pack32-edge-vectors ()
+  (let* ((fin (pack32-finite-bits))
+         (pos (append fin (list 2139095040)))
+         (neg (append fin (list 4286578688)))
+         (both (append fin (list 2139095040 4286578688)))
+         (nans (append fin (pack32-nan-bits))))
+    (check-pack32-case "pack32 empty" nil 'any)
+    (check-pack32-singles (append both (pack32-nan-bits)))
+    ;; 16 lanes stays scalar by size; 17 lanes with a clean total copies in bulk.
+    (check-pack32-case "pack32 16 finite" (tile-list fin 16) 'clean)
+    (check-pack32-case "pack32 17 +inf" (tile-list pos 17) 'clean)
+    (check-pack32-case "pack32 17 -inf" (tile-list neg 17) 'clean)
+    (check-pack32-case "pack32 64 finite extremes" (tile-list fin 64) 'clean)
+    (check-pack32-case "pack32 64 +inf only" (tile-list pos 64) 'clean)
+    (check-pack32-case "pack32 64 -inf only" (tile-list neg 64) 'clean)
+    ;; The copies move stored bytes, so a whole vector of -0.0 keeps every sign bit.
+    (check-pack32-case "pack32 64 all -0.0" (tile-list (list 2147483648) 64) 'clean)
+    (check-pack32-case "pack32 65 NaN payloads" (tile-list nans 65) 'nan-total)
+    (check-pack32-case "pack32 64 mixed inf" (tile-list both 64) 'nan-total)
+    ;; One full 4096-lane chunk plus a tail, with a signaling NaN in the tail.
+    (check-pack32-case "pack32 4097 +inf" (tile-list pos 4097) 'clean)
+    (check-pack32-case "pack32 4097 sNaN last"
+                       (append (tile-list fin 4096) (list 2139095041)) 'nan-total)
+    (check-pack32-case "pack32 4097 mixed inf ends"
+                       (append (list 2139095040) (append (tile-list fin 4095) (list 4286578688)))
+                       'nan-total)))
+
+;; Pin f64 pack at the threshold, across chunk boundaries, and on each guard outcome.
+(def test-pack64-edge-vectors ()
+  (let* ((mod (pack64-modest-bits))
+         (pinf (cons 0 2146435072))
+         (ninf (cons 0 4293918720))
+         (pmax (cons 4294967295 2146435071))
+         (nmax (cons 4294967295 4293918719))
+         (pos (append mod (list pinf)))
+         (neg (append mod (list ninf)))
+         (both (append mod (list pinf ninf)))
+         (nans (append mod (pack64-nan-bits))))
+    (check-pack64-case "pack64 empty" nil 'any)
+    (check-pack64-singles (append (append both (list pmax nmax)) (pack64-nan-bits)))
+    ;; 31 lanes stays scalar by size; 32 lanes with a clean total copies in bulk.
+    (check-pack64-case "pack64 31 +inf" (tile-list pos 31) 'clean)
+    (check-pack64-case "pack64 32 +inf" (tile-list pos 32) 'clean)
+    (check-pack64-case "pack64 32 -inf" (tile-list neg 32) 'clean)
+    (check-pack64-case "pack64 64 modest" (tile-list mod 64) 'clean)
+    (check-pack64-case "pack64 64 all -0.0" (tile-list (list (cons 0 2147483648)) 64) 'clean)
+    ;; One-signed extremes overflow the total to a lone infinity, which still copies in bulk.
+    (check-pack64-case "pack64 64 +max overflow" (tile-list (append mod (list pmax)) 64) 'clean)
+    (check-pack64-case "pack64 64 -max overflow" (tile-list (append mod (list nmax)) 64) 'clean)
+    ;; Opposite extremes may or may not make the total NaN, depending on the target's
+    ;; accumulation order. Either path owes the same bytes, so the guard stays unpinned.
+    (check-pack64-case "pack64 64 mixed max" (tile-list (append mod (list pmax nmax)) 64) 'any)
+    (check-pack64-case "pack64 65 NaN payloads" (tile-list nans 65) 'nan-total)
+    (check-pack64-case "pack64 64 mixed inf" (tile-list both 64) 'nan-total)
+    ;; One full 2048-lane chunk plus a tail, with a signaling NaN in the tail.
+    (check-pack64-case "pack64 2049 -inf" (tile-list neg 2049) 'clean)
+    (check-pack64-case "pack64 2049 sNaN last"
+                       (append (tile-list mod 2048) (list (cons 1 2146435072))) 'nan-total)
+    (check-pack64-case "pack64 2049 mixed inf ends"
+                       (append (list pinf) (append (tile-list mod 2047) (list ninf)))
+                       'nan-total)))
+
+;; The typed scalar reference packs below repeat the pre-bulk algorithms.
+;; They serve as the large-vector oracle, and the bench times them as "before".
+
+;; Reference little-endian u32 store, one byte at a time.
+(def ref-put-u32-le ((v !u8-vec) (off i64) (u i64)) -> !u8-vec
+  (let* ((m (fxand u 4294967295))
+         ((v1 !u8-vec) (put v off (fxand m 255)))
+         ((v2 !u8-vec) (put v1 (fx+ off 1) (fxand (fxshr m 8) 255)))
+         ((v3 !u8-vec) (put v2 (fx+ off 2) (fxand (fxshr m 16) 255))))
+    (put v3 (fx+ off 3) (fxand (fxshr m 24) 255))))
+
+;; Reference scalar f32 pack loop over lanes [i, n).
+(def ref-pack32-loop ((fv f32-vec) (out !u8-vec) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n)
+    out
+    (let (((o1 !u8-vec) (ref-put-u32-le out (fxshl i 2) (bc/f32-rounded-to-bits (f32-vec-ref fv i)))))
+      (ref-pack32-loop fv o1 (fx+ i 1) n))))
+
+;; Reference scalar pack of a whole f32-vec.
+(def ref-pack32 ((fv f32-vec)) -> u8-vec
+  (let* ((n (f32-vec-len fv))
+         ((out !u8-vec) (u8-vec-make (fxshl n 2) 0)))
+    (ref-pack32-loop fv out 0 n)))
+
+;; Reference scalar f64 pack loop over lanes [i, n), one word store per lane.
+(def ref-pack64-loop ((fv f64-vec) (out !u8-vec) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n)
+    out
+    (let* ((x (f64-vec-ref fv i))
+           ((o1 !u8-vec) (u8-vec-set-u64 out (fxshl i 3)
+                                         (if (f64= x x) (f64->bits x) (u64-shl 2146959360 32)))))
+      (ref-pack64-loop fv o1 (fx+ i 1) n))))
+
+;; Reference scalar pack of a whole f64-vec.
+(def ref-pack64 ((fv f64-vec)) -> u8-vec
+  (let* ((n (f64-vec-len fv))
+         ((out !u8-vec) (u8-vec-make (fxshl n 3) 0)))
+    (ref-pack64-loop fv out 0 n)))
+
+;; Fill lanes [i, n) with modest varying f32 values that can't overflow a total.
+(def large-f32-fill ((v !f32-vec) (i i64) (n i64)) -> !f32-vec
+  (if (fx>= i n)
+    v
+    (large-f32-fill (f32-vec-set v i (f64* (f64 (fx- (fxand i 4095) 2048)) 0.001953125))
+                    (fx+ i 1) n)))
+
+;; Fill lanes [i, n) with modest varying f64 values that can't overflow a total.
+(def large-f64-fill ((v !f64-vec) (i i64) (n i64)) -> !f64-vec
+  (if (fx>= i n)
+    v
+    (large-f64-fill (f64-vec-set v i (f64* (f64 (fx- (fxand i 4095) 2048)) 0.001953125))
+                    (fx+ i 1) n)))
+
+;; Build an n-lane f32-vec with signed zeros and subnormals on chunk edges and +inf last.
+(def make-large-f32 ((n i64)) -> f32-vec
+  (let* ((v0 (large-f32-fill (f32-vec-make n 0.0) 0 n))
+         (v1 (f32-vec-set (f32-vec-set v0 0 -0.0) 1 (bc/bits-to-f32 1)))
+         (v2 (f32-vec-set (f32-vec-set v1 4095 -0.0) 4096 (bc/bits-to-f32 8388607)))
+         (v3 (f32-vec-set v2 4097 (bc/bits-to-f32 2147483649))))
+    (f32-vec-set v3 (fx- n 1) (num/f64-inf))))
+
+;; Build an n-lane f64-vec with signed zeros and subnormals on chunk edges and -inf last.
+(def make-large-f64 ((n i64)) -> f64-vec
+  (let* ((v0 (large-f64-fill (f64-vec-make n 0.0) 0 n))
+         (v1 (f64-vec-set (f64-vec-set v0 0 -0.0) 1 (bc/bits-to-f64 (cons 1 0))))
+         (v2 (f64-vec-set (f64-vec-set v1 2047 -0.0) 2048 (bc/bits-to-f64 (cons 4294967295 1048575))))
+         (v3 (f64-vec-set v2 2049 (bc/bits-to-f64 (cons 1 2147483648)))))
+    (f64-vec-set v3 (fx- n 1) (num/f64-ninf))))
+
+;; Check a 262,144-lane clean f32 vector against the scalar reference and round-trip it.
+(def test-pack32-large ()
+  (let* ((n 262144)
+         (v (make-large-f32 n))
+         (packed (bc/pack-f32-vec-le v)))
+    (assert-pack-guard "pack32 large" (f32-vec-sum v) 'clean)
+    (assert-u8-eq "pack32 large" (ref-pack32 v) packed)
+    (assert-u8-eq "pack32 large unpack/repack" packed
+                  (bc/pack-f32-vec-le (bc/unpack-f32-vec-le packed)))))
+
+;; Check a 262,144-lane clean f64 vector against the scalar reference and round-trip it.
+(def test-pack64-large ()
+  (let* ((n 262144)
+         (v (make-large-f64 n))
+         (packed (bc/pack-f64-vec-le v)))
+    (assert-pack-guard "pack64 large" (f64-vec-sum v) 'clean)
+    (assert-u8-eq "pack64 large" (ref-pack64 v) packed)
+    (assert-u8-eq "pack64 large unpack/repack" packed
+                  (bc/pack-f64-vec-le (bc/unpack-f64-vec-le packed)))))
+
+;; Check long f32 fallbacks, where opposite infinities and a trailing NaN span total chunks.
+(def test-pack32-large-fallback ()
+  (let* ((n 70001)
+         (base (large-f32-fill (f32-vec-make n 0.0) 0 n))
+         (mixed (f32-vec-set (f32-vec-set base 0 (num/f64-inf)) (fx- n 1) (num/f64-ninf)))
+         (nan-v (f32-vec-set base (fx- n 1) (num/f64-nan))))
+    (assert-pack-guard "pack32 long mixed inf" (f32-vec-sum mixed) 'nan-total)
+    (assert-u8-eq "pack32 long mixed inf" (ref-pack32 mixed) (bc/pack-f32-vec-le mixed))
+    (assert-pack-guard "pack32 long NaN last" (f32-vec-sum nan-v) 'nan-total)
+    (assert-u8-eq "pack32 long NaN last" (ref-pack32 nan-v) (bc/pack-f32-vec-le nan-v))))
+
+;; Check long f64 fallbacks, where opposite infinities and a trailing NaN span total chunks.
+(def test-pack64-large-fallback ()
+  (let* ((n 70001)
+         (base (large-f64-fill (f64-vec-make n 0.0) 0 n))
+         (mixed (f64-vec-set (f64-vec-set base 0 (num/f64-inf)) (fx- n 1) (num/f64-ninf)))
+         (nan-v (f64-vec-set base (fx- n 1) (num/f64-nan))))
+    (assert-pack-guard "pack64 long mixed inf" (f64-vec-sum mixed) 'nan-total)
+    (assert-u8-eq "pack64 long mixed inf" (ref-pack64 mixed) (bc/pack-f64-vec-le mixed))
+    (assert-pack-guard "pack64 long NaN last" (f64-vec-sum nan-v) 'nan-total)
+    (assert-u8-eq "pack64 long NaN last" (ref-pack64 nan-v) (bc/pack-f64-vec-le nan-v))))
+
+;; Byte parity alone can't prove the bulk path runs, because both paths owe
+;; identical bytes by design, and timing would make the suite flaky. These
+;; pins therefore read the library source and check the dispatch shapes
+;; themselves, so reverting either packer to scalar-only fails here even
+;; though every byte in the cases above would still match.
+
+;; Extract one top-level definition from src, from marker to its blank line.
+(def pack-source-def (label src marker)
+  (let* ((lo (string-find src marker 0))
+         (hi (if (fx< lo 0) -1 (string-find src "\n\n" lo))))
+    (assert-true (cat label " definition found") (fx>= lo 0))
+    (assert-true (cat label " definition bounded") (fx> hi lo))
+    (sub src lo hi)))
+
+;; Assert that a definition body contains every expected fragment.
+(def assert-source-contains (label body needles)
+  (if (null needles)
+    t
+    (progn
+      (assert-true (cat label " contains " (car needles))
+                   (fx>= (string-find body (car needles) 0) 0))
+      (assert-source-contains label body (cdr needles)))))
+
+;; Pin both packers to their sum guard and bulk branch, and both loops to the bulk primitives.
+(def test-bulk-pack-dispatch () !fs-ro
+  (let* ((src (read-file "lib/ml/bin_codec.aln"))
+         (p32 (pack-source-def "pack-f32-vec-le" src "  (def pack-f32-vec-le "))
+         (p64 (pack-source-def "pack-f64-vec-le" src "  (def pack-f64-vec-le "))
+         (b32 (pack-source-def "pack-f32-bulk-loop" src "  (def- pack-f32-bulk-loop "))
+         (b64 (pack-source-def "pack-f64-bulk-loop" src "  (def- pack-f64-bulk-loop ")))
+    (assert-source-contains
+      "pack-f32-vec-le dispatch" p32
+      (list "(fx> n 16)"
+            "(f32-vec-sum fv)"
+            (cat "(if (f64= s s)\n"
+                 "            (pack-f32-bulk-loop fv (u8-vec-make (fxshl n 2) 0) 0 n)\n"
+                 "            (pack-f32-scalar fv n))")))
+    (assert-source-contains
+      "pack-f64-vec-le dispatch" p64
+      (list "(fx>= n 32)"
+            "(f64-vec-sum fv)"
+            (cat "(if (f64= s s)\n"
+                 "            (pack-f64-bulk-loop fv (u8-vec-make (fxshl n 3) 0) 0 n)\n"
+                 "            (pack-f64-scalar fv n))")))
+    (assert-source-contains
+      "pack-f32-bulk-loop primitives" b32
+      (list "4096" "(bytes-from-tvec fv i k)" "(u8-vec-copy-str out (fxshl i 2)"))
+    (assert-source-contains
+      "pack-f64-bulk-loop primitives" b64
+      (list "2048" "(bytes-from-tvec fv i k)" "(u8-vec-copy-str out (fxshl i 3)"))))
+
+;; Run every bulk pack edge pin, from dispatch shapes through 262,144 lanes.
+(def test-bulk-pack-edge-vectors () !fs-ro
+  (test-bulk-pack-dispatch)
+  (test-pack32-edge-vectors)
+  (test-pack64-edge-vectors)
+  (test-pack32-large)
+  (test-pack64-large)
+  (test-pack32-large-fallback)
+  (test-pack64-large-fallback))
+
+;; Before-versus-after pack timing at N = 262,144. This stays out of main because
+;; wall times would break exact stdout parity across modes and targets; run it with
+;;   build/alien -O2 --lib-dir lib --file tests/ml/core/m0_num_test.aln --run bench-pack
+
+;; Consume a packed buffer so a timed pack can't be discarded as dead code.
+(def pack-bench-sink (u)
+  (fx+ (u8-vec-len u) (u8-vec-ref u (fx- (u8-vec-len u) 1))))
+
+;; Run f reps times, returning (best-ns . sink) so a GC pause can't skew the row.
+(def pack-bench-loop (f r reps best acc) !io
+  (if (fx>= r reps)
+    (cons best acc)
+    (let* ((t0 (sys-time-ns))
+           (u (f))
+           (dt (fx- (sys-time-ns) t0)))
+      (pack-bench-loop f (fx+ r 1) reps
+                       (if (or (fx= best 0) (fx< dt best)) dt best)
+                       (fx+ acc (pack-bench-sink u))))))
+
+;; Return (best-ms . sink) for f over reps runs after two warmup runs.
+(def pack-bench-ms (f reps) !io
+  (let* ((w (fx+ (pack-bench-sink (f)) (pack-bench-sink (f))))
+         (r (pack-bench-loop f 0 reps 0 w)))
+    (cons (f64/ (f64 (car r)) 1000000.0) (cdr r))))
+
+;; Print one before/after row as relative gain first, then the two best times.
+(def bench-pack-row (label before after) !io
+  (print (cat label " N=262144 speedup=" (f64->str (f64/ (car before) (car after))) "x"
+              " scalar-ms=" (f64->str (car before))
+              " bulk-ms=" (f64->str (car after))
+              " sink=" (str (fx+ (cdr before) (cdr after))))))
+
+;; Time scalar reference and library packs of clean 262,144-lane vectors, 32 runs each.
+(def bench-pack () !io
+  (let* ((n 262144)
+         (v32 (make-large-f32 n))
+         (v64 (make-large-f64 n)))
+    (assert-u8-eq "bench f32 parity" (ref-pack32 v32) (bc/pack-f32-vec-le v32))
+    (assert-u8-eq "bench f64 parity" (ref-pack64 v64) (bc/pack-f64-vec-le v64))
+    (bench-pack-row "pack-f32-vec-le"
+                    (pack-bench-ms (lambda () (ref-pack32 v32)) 32)
+                    (pack-bench-ms (lambda () (bc/pack-f32-vec-le v32)) 32))
+    (bench-pack-row "pack-f64-vec-le"
+                    (pack-bench-ms (lambda () (ref-pack64 v64)) 32)
+                    (pack-bench-ms (lambda () (bc/pack-f64-vec-le v64)) 32))
+    0))
+
+;; ---------------------------------------------------------------------------
 ;; 5. High-precision 60-digit libm fixtures + special cases (ml.math_pure)
 ;; ---------------------------------------------------------------------------
 
@@ -1083,6 +1499,8 @@
         (test-fma-golden golden)
         (print "M0-4: ml.bin_codec exhaustive 65,536 f16 + 65,536 bf16 + corners + LE pack/unpack...")
         (test-bin-codec-exhaustive)
+        (print "M0-4b: ml.bin_codec bulk pack edge vectors + 262,144-lane parity...")
+        (test-bulk-pack-edge-vectors)
         (print "M0-5: ml.math_pure 60-digit libm fixtures + special cases...")
         (test-math-pure-golden golden)
         (print "M0-6: ml.philox Random123 vectors + uniform/normal f32-vec...")
