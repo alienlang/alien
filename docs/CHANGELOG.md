@@ -80,6 +80,9 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   step and the touch arbiter with `collapse-step` in `lib/touch_kit/kernel.aln` on 5,955 steps, as numbers and as BigInt, and
   checks how a list returns to its committed position where the browser rounds scroll positions. Repeated branches in
   `touch_kit_scroll.mjs` are gone. It behaves as before and is 179 bytes smaller.
+- The fresh Wasm swap test forces GC before sampling, checks young-heap headroom, and uses the median of five
+  sample deltas with concurrent recompilation disabled. It requires exactly 0 B of growth and checks that a single
+  boxed double in the swap loop fails with exactly 16 B.
 - The Linux periodic audio runner uses Typed Alien-S for deadline arithmetic, clock conversion, timing
   samples, percentile and overrun accounting, and buffer validation. The Linux thread adapter still
   handles absolute sleeps, clock reads, and kernel callbacks.
