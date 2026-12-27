@@ -18,7 +18,7 @@
   (export tokens starts-with has-item find-from field sample-checksum decimal-p hex-p median-line median-value fmt-ratio3 table-bullets
           parse-stat proc-pid proc-start proc-sid proc-ppid proc-dead proc-get proc-tree signal! stop-tree! tree-hwm-kb
           env-or env-count env-flag env-names time-limit find-on-path find-tool find-node alien-argv nap
-          bounded run-job run-checked run-logged run-filtered
+          bounded bounded-node-wasm run-job run-checked run-logged run-filtered
           Proc make-proc Server server-pid server-root spawn-server! wait-ready! stop-server! with-server!
           with-client! ask-client!
           Workload workload-mode workload-title workload-clients workload-reqs core-workloads parse-workloads
@@ -401,12 +401,20 @@
         ((fx>= (bytes-find-byte v 0 47) 0) v)
         (t (let ((hit (find-on-path v))) (if (null hit) v hit))))))
 
-  ;; Prefix for a child: C locale, further NAME=value settings, private files and a soft 8 GiB address-space limit, so a
-  ;; runaway compiler or fan-out actor fails instead of exhausting the host.
-  (def bounded ((settings StrList) (argv StrList)) -> StrList
+  ;; Prefix for a child: C locale, further NAME=value settings, private files and a soft address-space limit in KiB.
+  (def- bounded-as ((kib i64) (settings StrList) (argv StrList)) -> StrList
     (append (list "/usr/bin/env" "LC_ALL=C")
       (append settings
-        (append (list "/bin/sh" "-c" "umask 077 && ulimit -S -v 8388608 && exec \"$@\"" "_") argv))))
+        (append (list "/bin/sh" "-c" "umask 077 && ulimit -S -v \"$1\" && shift && exec \"$@\"" "_" (str kib)) argv))))
+
+  ;; Keep the 8 GiB limit for compilers and other native jobs, including fan-out actors.
+  (def bounded ((settings StrList) (argv StrList)) -> StrList
+    (bounded-as 8388608 settings argv))
+
+  ;; V8 can reserve about 10 GiB of virtual space per Wasm memory. Allow room for both Node's Undici parser and the
+  ;; Alien client module, plus the process itself, without removing the limit or changing Wasm bounds checks.
+  (def bounded-node-wasm ((settings StrList) (argv StrList)) -> StrList
+    (bounded-as 25165824 settings argv))
 
   ;; Prefix that gives argv its own session (when setsid is installed) without changing its pid.
   (def- in-session ((argv StrList)) -> StrList (!fs-ro !exec)
