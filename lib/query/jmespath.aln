@@ -427,8 +427,8 @@
              ((ps/JmCall fid args)
               (if (and (fx= fid 8) (fx= (len args) 1) (match (at args 0) ((ps/JmCurrent) t) (_ nil)))
                 (match l
-                  ((ps/JmFilter fl fr fc) (ev-len-filter cx fl fr fc cur s))
-                  ((ps/JmProj fl fr) (ev-len-proj cx fl fr cur s))
+                  ((ps/JmFilter fl fr fc) (ev-len-filter cx fl fr fc cur s 2))
+                  ((ps/JmProj fl fr) (ev-len-proj cx fl fr cur s 2))
                   (_ (bind ((v jp/JVal) (s1 i64) (e (? str))) (ev cx l cur s)
                        (if (not (null e)) (values v s1 e) (ev cx r v s1)))))
                 (bind ((v jp/JVal) (s1 i64) (e (? str))) (ev cx l cur s)
@@ -834,14 +834,13 @@
          (cond
            ((not (null (ps/ref-of a0)))
             (type-err cx fid 0 "a value, not an expression reference"))
-           ((and (fx= fid 20) (match a0 ((ps/JmProj _ _) t) (_ nil)))
-            (match a0 ((ps/JmProj pl pr) (ev-sum-proj cx pl pr cur s)) (_ (err cx "jmespath: unreachable"))))
-           ((and (or (fx= fid 10) (fx= fid 13)) (match a0 ((ps/JmProj _ _) t) (_ nil)))
-            (match a0 ((ps/JmProj pl pr) (ev-ext-proj cx fid pl pr cur s)) (_ (err cx "jmespath: unreachable"))))
            ((and (fx= fid 8) (match a0 ((ps/JmProj _ _) t) (_ nil)))
-            (match a0 ((ps/JmProj pl pr) (ev-len-proj cx pl pr cur s)) (_ (err cx "jmespath: unreachable"))))
+            (match a0 ((ps/JmProj pl pr) (ev-len-proj cx pl pr cur s 0)) (_ (err cx "jmespath: unreachable"))))
            ((and (fx= fid 8) (match a0 ((ps/JmFilter _ _ _) t) (_ nil)))
-            (match a0 ((ps/JmFilter fl fr fc) (ev-len-filter cx fl fr fc cur s)) (_ (err cx "jmespath: unreachable"))))
+            (match a0 ((ps/JmFilter fl fr fc) (ev-len-filter cx fl fr fc cur s 0)) (_ (err cx "jmespath: unreachable"))))
+           ((and (or (fx= fid 20) (fx= fid 10) (fx= fid 13))
+                 (match a0 ((ps/JmProj _ r) (agg-proj-leaf? r)) (_ nil)))
+            (match a0 ((ps/JmProj pl pr) (ev-agg-proj cx fid pl pr cur s)) (_ (err cx "jmespath: unreachable"))))
            (t
             (bind ((a jp/JVal) (s1 i64) (e (? str))) (ev cx a0 cur s)
               (if (not (null e)) (err cx e) (call-val1 cx fid a s1)))))))
@@ -886,7 +885,7 @@
            (else
             (if (fx= n 0)
               (values (cx-null cx) s nil)
-              (best-ref-loop cx fid r xs 0 n s 0 (cx-null cx) (cx-null cx) (fx= fid 11)))))))
+              (best-ref-loop cx fid r xs 0 n s 0 (cx-null cx) (cx-null cx) (fx= fid 11) s))))))
       (_ (type-err cx fid (if (fx= fid 9) 1 0) "an array"))))
 
   ;; map: evaluates r over every element directly into an affine vector (zero cons cells).
@@ -896,11 +895,14 @@
       (bind ((v jp/JVal) (s1 i64) (e (? str))) (ev cx r (at xs i) s)
         (if (not (null e)) (values v s1 e) (map-loop cx r xs (fx+ i 1) n s1 (put out i v))))))
 
-  ;; Single-pass max_by / min_by over xs[i..n) with zero pair or list allocation.
+  ;; Selects a stable extreme without allocating pairs. For sort_by()[0], unordered keys require the full sort.
   (def- best-ref-loop ((cx Cx) (fid i64) (r ps/Jm) (xs (vec jp/JVal)) (i i64) (n i64) (s i64)
-                       (kind i64) (bk jp/JVal) (bv jp/JVal) (max? bool)) -> ER
+                       (kind i64) (bk jp/JVal) (bv jp/JVal) (max? bool) (start i64)) -> ER
     (if (fx>= i n)
-      (values bv s nil)
+      (if (fx= fid 18)
+        (let ((left (fx- s (fx* n (fx+ 1 (ps/jp-log2 n 0))))))
+          (if (fx<= left 0) (out-of-steps cx) (values bv (fx- left 1) nil)))
+        (values bv s nil))
       (let ((x (at xs i)))
         (bind ((k jp/JVal) (s1 i64) (e (? str))) (ev cx r x s)
           (if (not (null e))
@@ -909,11 +911,14 @@
               (cond
                 ((or (fx= kk 0) (and (fx> kind 0) (not (fx= kk kind))))
                  (err cx (cat "jmespath: invalid-type: " (ps/fn-name fid) "() expression must yield all numbers or all strings")))
-                ((fx= kind 0) (best-ref-loop cx fid r xs (fx+ i 1) n s1 kk k x max?))
+                ((fx= kind 0) (best-ref-loop cx fid r xs (fx+ i 1) n s1 kk k x max? start))
                 (t (let ((c (order k bk)))
-                     (if (if max? (fx> c 0) (fx< c 0))
-                       (best-ref-loop cx fid r xs (fx+ i 1) n s1 kind k x max?)
-                       (best-ref-loop cx fid r xs (fx+ i 1) n s1 kind bk bv max?)))))))))))
+                     (cond
+                       ((and (fx= c 2) (fx= fid 18))
+                        (bind ((sorted jp/JVal) (s2 i64) (e2 (? str))) (call-ref cx fid r (jp/JArr xs) start)
+                          (sort-first-index cx sorted s2 e2)))
+                       ((if max? (fx> c 0) (fx< c 0)) (best-ref-loop cx fid r xs (fx+ i 1) n s1 kind k x max? start))
+                       (t (best-ref-loop cx fid r xs (fx+ i 1) n s1 kind bk bv max? start))))))))))))
 
   ;; Computes interleaved [k0, v0, k1, v1, ...] into one affine !vec and tail-calls sort-kv (zero cons cells).
   (def- key-sort-loop ((cx Cx) (fid i64) (r ps/Jm) (xs (vec jp/JVal)) (i i64) (n i64) (s i64)
@@ -1003,35 +1008,50 @@
       (let ((x (at xs i)) (p (fxshl i 1)))
         (pack-self-kv xs (fx+ i 1) n (put (put out p x) (fx+ p 1) x)))))
 
-  ;; Fused sum(l[*].r) avoiding intermediate projected array allocation while preserving exact step/type semantics.
-  (def- ev-sum-proj ((cx Cx) (l ps/Jm) (r ps/Jm) (cur jp/JVal) (s i64)) -> ER
+  ;; These projection expressions each cost one step and cannot fail once that step is available.
+  (def- agg-proj-leaf? ((r ps/Jm)) -> bool
+    (match r ((ps/JmField _) t) ((ps/JmCurrent) t) ((ps/JmLit _) t) (_ nil)))
+
+  ;; Fuses a leaf projection only when all its visits and at most one aggregate step per element fit.
+  ;; Otherwise the full projection must run before the aggregate can validate or charge for any value.
+  (def- ev-agg-proj ((cx Cx) (fid i64) (l ps/Jm) (r ps/Jm) (cur jp/JVal) (s i64)) -> ER
     (if (fx<= s 0) (out-of-steps cx)
       (bind ((base jp/JVal) (s1 i64) (e (? str))) (ev cx l cur (fx- s 1))
         (if (not (null e)) (values base s1 e)
           (match base
-            ((jp/JArr xs) (sum-proj-fx cx r xs 0 (len xs) 0 s1))
-            (_ (type-err cx 20 0 "an array of numbers")))))))
+            ((jp/JArr xs)
+             (let ((n (len xs)))
+               (cond
+                 ((fx= n 0) (call-val1 cx fid (cx-empty-arr cx) s1))
+                 ((fx>= s1 (fx* n 2))
+                  (if (fx= fid 20)
+                    (sum-proj-fx cx r xs 0 n 0 s1)
+                    (ext-proj-loop cx fid r xs 0 n 0 (cx-null cx) (fx= fid 10) s1)))
+                 (t
+                  (bind ((a jp/JVal) (s2 i64) (e2 (? str)))
+                        (proj-loop cx r xs 0 n s1 (vec-make n (cx-null cx)) 0)
+                    (if (not (null e2)) (values a s2 e2) (call-val1 cx fid a s2)))))))
+            (_ (call-val1 cx fid (cx-null cx) s1)))))))
 
   ;; Accumulates fixnum sum over non-null projected values r(xs[i]), transitioning to f64 or BigInt as needed.
   (def- sum-proj-fx ((cx Cx) (r ps/Jm) (xs (vec jp/JVal)) (i i64) (n i64) (acc i64) (s i64)) -> ER
     (if (fx>= i n)
       (values (jp/JInt acc) s nil)
-      (bind ((v jp/JVal) (s1 i64) (e (? str))) (ev cx r (at xs i) s)
+      (bind ((v jp/JVal) (s1 i64) (e (? str))) (ev-leaf cx r (at xs i) s)
         (if (not (null e))
           (values v s1 e)
           (match v
             ((jp/JNull) (sum-proj-fx cx r xs (fx+ i 1) n acc s1))
             ((jp/JInt y)
               (cond
-                ((fx<= s1 0) (out-of-steps cx))
                 ((and (fx>= acc -288230376151711743) (fx<= acc 288230376151711743)
                       (fx>= y -288230376151711743) (fx<= y 288230376151711743))
                  (sum-proj-fx cx r xs (fx+ i 1) n (fx+ acc y) (fx- s1 1)))
                 (t (sum-proj-big cx r xs (fx+ i 1) n (+ acc y) (fx- s1 1)))))
             ((jp/JFloat y)
-             (if (fx<= s1 0) (out-of-steps cx) (sum-proj-flt cx r xs (fx+ i 1) n (f64+ (f64 acc) y) (fx- s1 1))))
+             (sum-proj-flt cx r xs (fx+ i 1) n (f64+ (f64 acc) y) (fx- s1 1)))
             ((jp/JBig d)
-             (if (fx<= s1 0) (out-of-steps cx) (sum-proj-big cx r xs (fx+ i 1) n (+ acc (int d)) (fx- s1 1))))
+             (sum-proj-big cx r xs (fx+ i 1) n (+ acc (int d)) (fx- s1 1)))
             (_ (type-err cx 20 0 "an array of numbers")))))))
 
   ;; Float continuation of fused sum(l[*].r).
@@ -1040,41 +1060,32 @@
       (if (not (jpt/json-valid-number? (jp/JFloat facc)))
         (err cx "jmespath: invalid-value: sum overflows the double range")
         (values (jp/JFloat facc) s nil))
-      (bind ((v jp/JVal) (s1 i64) (e (? str))) (ev cx r (at xs i) s)
+      (bind ((v jp/JVal) (s1 i64) (e (? str))) (ev-leaf cx r (at xs i) s)
         (if (not (null e)) (values v s1 e)
           (match v
             ((jp/JNull) (sum-proj-flt cx r xs (fx+ i 1) n facc s1))
-            ((jp/JFloat y) (if (fx<= s1 0) (out-of-steps cx) (sum-proj-flt cx r xs (fx+ i 1) n (f64+ facc y) (fx- s1 1))))
-            ((jp/JInt y) (if (fx<= s1 0) (out-of-steps cx) (sum-proj-flt cx r xs (fx+ i 1) n (f64+ facc (f64 y)) (fx- s1 1))))
-            ((jp/JBig d) (if (fx<= s1 0) (out-of-steps cx) (sum-proj-flt cx r xs (fx+ i 1) n (f64+ facc (f64 (int d))) (fx- s1 1))))
+            ((jp/JFloat y) (sum-proj-flt cx r xs (fx+ i 1) n (f64+ facc y) (fx- s1 1)))
+            ((jp/JInt y) (sum-proj-flt cx r xs (fx+ i 1) n (f64+ facc (f64 y)) (fx- s1 1)))
+            ((jp/JBig d) (sum-proj-flt cx r xs (fx+ i 1) n (f64+ facc (f64 (int d))) (fx- s1 1)))
             (_ (type-err cx 20 0 "an array of numbers")))))))
 
   ;; Arbitrary-precision integer continuation of fused sum(l[*].r).
   (def- sum-proj-big ((cx Cx) (r ps/Jm) (xs (vec jp/JVal)) (i i64) (n i64) (iacc int) (s i64)) -> ER
     (if (fx>= i n) (values (int-val iacc) s nil)
-      (bind ((v jp/JVal) (s1 i64) (e (? str))) (ev cx r (at xs i) s)
+      (bind ((v jp/JVal) (s1 i64) (e (? str))) (ev-leaf cx r (at xs i) s)
         (if (not (null e)) (values v s1 e)
           (match v
             ((jp/JNull) (sum-proj-big cx r xs (fx+ i 1) n iacc s1))
-            ((jp/JFloat y) (if (fx<= s1 0) (out-of-steps cx) (sum-proj-flt cx r xs (fx+ i 1) n (f64+ (f64 iacc) y) (fx- s1 1))))
+            ((jp/JFloat y) (sum-proj-flt cx r xs (fx+ i 1) n (f64+ (f64 iacc) y) (fx- s1 1)))
             (_ (if (num-p? v)
-                 (if (fx<= s1 0) (out-of-steps cx) (sum-proj-big cx r xs (fx+ i 1) n (+ iacc (int-of v)) (fx- s1 1)))
+                 (sum-proj-big cx r xs (fx+ i 1) n (+ iacc (int-of v)) (fx- s1 1))
                  (type-err cx 20 0 "an array of numbers"))))))))
-
-  ;; Fused max(l[*].r) / min(l[*].r) without allocating an intermediate projected array.
-  (def- ev-ext-proj ((cx Cx) (fid i64) (l ps/Jm) (r ps/Jm) (cur jp/JVal) (s i64)) -> ER
-    (if (fx<= s 0) (out-of-steps cx)
-      (bind ((base jp/JVal) (s1 i64) (e (? str))) (ev cx l cur (fx- s 1))
-        (if (not (null e)) (values base s1 e)
-          (match base
-            ((jp/JArr xs) (ext-proj-loop cx fid r xs 0 (len xs) 0 (cx-null cx) (fx= fid 10) s1))
-            (_ (type-err cx fid 0 "an array of numbers or an array of strings")))))))
 
   ;; Single-pass max/min accumulator over non-null projected values r(xs[i]).
   (def- ext-proj-loop ((cx Cx) (fid i64) (r ps/Jm) (xs (vec jp/JVal)) (i i64) (n i64)
                        (kind i64) (best jp/JVal) (max? bool) (s i64)) -> ER
     (if (fx>= i n) (values best s nil)
-      (bind ((v jp/JVal) (s1 i64) (e (? str))) (ev cx r (at xs i) s)
+      (bind ((v jp/JVal) (s1 i64) (e (? str))) (ev-leaf cx r (at xs i) s)
         (if (not (null e)) (values v s1 e)
           (match v
             ((jp/JNull) (ext-proj-loop cx fid r xs (fx+ i 1) n kind best max? s1))
@@ -1082,20 +1093,28 @@
                  (cond
                    ((or (fx= k 0) (and (fx> kind 0) (not (fx= k kind))))
                     (type-err cx fid 0 "an array of numbers or an array of strings"))
-                   ((fx<= s1 0) (out-of-steps cx))
                    ((fx= kind 0) (ext-proj-loop cx fid r xs (fx+ i 1) n k v max? (fx- s1 1)))
                    (t (let ((c (order v best)))
                         (ext-proj-loop cx fid r xs (fx+ i 1) n kind
-                          (if (if max? (fx> c 0) (fx< c 0)) v best) max? (fx- s1 (fx+ 1 (str-cost v))))))))))))))
+                          (if (if max? (fx> c 0) (fx< c 0)) v best) max? (fx- s1 1))))))))))))
 
-  ;; Fused length(l[*].r) counting non-null projected values without allocating an intermediate array.
-  (def- ev-len-proj ((cx Cx) (l ps/Jm) (r ps/Jm) (cur jp/JVal) (s i64)) -> ER
+  ;; Completes fused length after projection, charging the pipe's call and @ visits before checking type.
+  (def- finish-len-proj ((cx Cx) (v jp/JVal) (s i64) (e (? str)) (tail-cost i64)) -> ER
+    (cond
+      ((not (null e)) (values v s e))
+      ((and (fx> tail-cost 0) (fx< s tail-cost)) (out-of-steps cx))
+      (t (match v ((jp/JNull) (fn-length cx v (fx- s tail-cost))) (_ (values v (fx- s tail-cost) nil))))))
+
+  ;; Counts non-null projected values without allocating an intermediate array.
+  (def- ev-len-proj ((cx Cx) (l ps/Jm) (r ps/Jm) (cur jp/JVal) (s i64) (tail-cost i64)) -> ER
     (if (fx<= s 0) (out-of-steps cx)
       (bind ((base jp/JVal) (s1 i64) (e (? str))) (ev cx l cur (fx- s 1))
         (if (not (null e)) (values base s1 e)
           (match base
-            ((jp/JArr xs) (len-proj-loop cx r xs 0 (len xs) 0 s1))
-            (_ (type-err cx 8 0 "a string, an array or an object")))))))
+            ((jp/JArr xs)
+             (bind ((v jp/JVal) (s2 i64) (e2 (? str))) (len-proj-loop cx r xs 0 (len xs) 0 s1)
+               (finish-len-proj cx v s2 e2 tail-cost)))
+            (_ (finish-len-proj cx (cx-null cx) s1 nil tail-cost)))))))
 
   ;; Counts non-null results of r over xs[i..n).
   (def- len-proj-loop ((cx Cx) (r ps/Jm) (xs (vec jp/JVal)) (i i64) (n i64) (cnt i64) (s i64)) -> ER
@@ -1106,14 +1125,16 @@
             ((jp/JNull) (len-proj-loop cx r xs (fx+ i 1) n cnt s1))
             (_ (len-proj-loop cx r xs (fx+ i 1) n (fx+ cnt 1) s1)))))))
 
-  ;; Fused length(l[?c].r) / l[?c].r | length(@) counting filtered matches with zero array allocation.
-  (def- ev-len-filter ((cx Cx) (l ps/Jm) (r ps/Jm) (c ps/Jm) (cur jp/JVal) (s i64)) -> ER
+  ;; Counts non-null filter matches without allocating an intermediate array.
+  (def- ev-len-filter ((cx Cx) (l ps/Jm) (r ps/Jm) (c ps/Jm) (cur jp/JVal) (s i64) (tail-cost i64)) -> ER
     (if (fx<= s 0) (out-of-steps cx)
       (bind ((base jp/JVal) (s1 i64) (e (? str))) (ev cx l cur (fx- s 1))
         (if (not (null e)) (values base s1 e)
           (match base
-            ((jp/JArr xs) (len-filter-loop cx r c xs 0 (len xs) 0 s1))
-            (_ (type-err cx 8 0 "a string, an array or an object")))))))
+            ((jp/JArr xs)
+             (bind ((v jp/JVal) (s2 i64) (e2 (? str))) (len-filter-loop cx r c xs 0 (len xs) 0 s1)
+               (finish-len-proj cx v s2 e2 tail-cost)))
+            (_ (finish-len-proj cx (cx-null cx) s1 nil tail-cost)))))))
 
   ;; Counts elements of xs[i..n) where c is truthy and r yields non-null.
   (def- len-filter-loop ((cx Cx) (r ps/Jm) (c ps/Jm) (xs (vec jp/JVal)) (i i64) (n i64) (cnt i64) (s i64)) -> ER
@@ -1130,7 +1151,13 @@
                    ((jp/JNull) (len-filter-loop cx r c xs (fx+ i 1) n cnt s2))
                    (_ (len-filter-loop cx r c xs (fx+ i 1) n (fx+ cnt 1) s2)))))))))))
 
-  ;; Fused sort_by(arr, &key)[0]: finds the first minimum-key element in one zero-alloc pass with exact sort_by checks.
+  ;; Applies the index node after an ordinary sort_by call.
+  (def- sort-first-index ((cx Cx) (v jp/JVal) (s i64) (e (? str))) -> ER
+    (cond ((not (null e)) (values v s e))
+          ((fx<= s 0) (out-of-steps cx))
+          (t (values (ev-index cx v 0) (fx- s 1) nil))))
+
+  ;; Fused sort_by(arr, &key)[0]: finds the first minimum-key element in one pass over ordered keys.
   (def- ev-sort-by-first ((cx Cx) (args (vec ps/Jm)) (cur jp/JVal) (s i64)) -> ER
     (if (fx<= s 0) (out-of-steps cx)
       (let* ((s0 (fx- s 1)) (a0 (at args 0)) (a1 (at args 1)) (r0 (ps/ref-of a0)) (r1 (ps/ref-of a1)))
@@ -1141,19 +1168,11 @@
                 ((jp/JArr xs)
                  (let ((n (len xs)))
                    (if (fx= n 0)
-                     (if (fx<= s1 0) (out-of-steps cx) (values (cx-null cx) (fx- s1 1) nil))
-                     (let ((cost (fx* n (fx+ 1 (ps/jp-log2 n 0)))))
-                       (bind ((v jp/JVal) (s2 i64) (e2 (? str)))
-                             (best-ref-loop cx 18 r1 xs 0 n s1 0 (cx-null cx) (cx-null cx) nil)
-                         (cond ((not (null e2)) (values v s2 e2))
-                               ((fx> cost s2) (out-of-steps cx))
-                               ((fx<= (fx- s2 cost) 0) (out-of-steps cx))
-                               (t (values v (fx- (fx- s2 cost) 1) nil))))))))
+                     (sort-first-index cx arr s1 nil)
+                     (best-ref-loop cx 18 r1 xs 0 n s1 0 (cx-null cx) (cx-null cx) nil s1))))
                 (_ (type-err cx 18 0 "an array")))))
           (bind ((v jp/JVal) (s1 i64) (e (? str))) (call cx 18 args cur s0)
-            (cond ((not (null e)) (values v s1 e))
-                  ((fx<= s1 0) (out-of-steps cx))
-                  (t (values (ev-index cx v 0) (fx- s1 1) nil))))))))
+            (sort-first-index cx v s1 e))))))
 
   ;; Unary value-only built-in functions.
   (def- call-val1 ((cx Cx) (fid i64) (a jp/JVal) (s i64)) -> ER
