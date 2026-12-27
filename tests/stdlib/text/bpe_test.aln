@@ -362,7 +362,9 @@
          (p0 (ok (bm/encode-piece raw big 0 2097152)))
          (p1 (ok (bm/encode-piece raw big 0 2097157)))
          (p2 (ok (bm/encode-piece raw big 5 2097157)))
-         (p3 (ok (bm/encode-piece raw big 5 2097162))))
+         (p3 (ok (bm/encode-piece raw big 5 2097162)))
+         (late (cat (sub z2m 0 1048576) "aa"))
+         (p4 (ok (bm/encode-piece raw late 0 (len late)))))
     (and (check (fx= (len p0) (fx* 4 2097150)) "n=2097152 off=0 exact length (aaab -> 257,98)")
          (check (and (fx= (bytes-u32-at p0 0) 257) (fx= (bytes-u32-at p0 4) 98)
                      (fx= (bytes-u32-at p0 (fx- (len p0) 4)) 122)) "n=2097152 off=0 tokens")
@@ -371,7 +373,9 @@
          (check (and (fx= (bytes-u32-at p2 0) 122) (fx= (bytes-u32-at p2 (fx- (len p2) 4)) 122)) "n=2097152 off=5 tokens")
          (check (fx= (len p3) (fx* 4 2097157)) "n=2097157 off=5 exact length (all z)")
          (check (equal (sub big 0 2097152) (ok (b/bpe-decode-bytes raw (bm/packed-to-ids p0)))) "n=2097152 round-trip")
-         (check (equal (sub big 5 2097162) (ok (b/bpe-decode-bytes raw (bm/packed-to-ids p3)))) "n=2097157 off=5 round-trip"))))
+         (check (equal (sub big 5 2097162) (ok (b/bpe-decode-bytes raw (bm/packed-to-ids p3)))) "n=2097157 off=5 round-trip")
+         (check (and (fx= (len p4) (fx* 4 1048577)) (fx= (bytes-u32-at p4 (fx- (len p4) 4)) 256))
+           "merge starting at byte 2^20 is not dropped"))))
 
 ;; Builds 64 distinct WordPiece inputs (ASCII, accented Unicode, CJK, punctuation, skewed slot 0) to kill swap mutants.
 (def- w3f-wp-inputs ((i i64) (n i64) (out (!vec str))) -> (vec str)

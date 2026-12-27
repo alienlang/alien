@@ -13,12 +13,13 @@
         (if (fx<= v key) (i64-vec-set h i key)
           (sift-up (i64-vec-set h i v) p key)))))
 
-  ;; Appends one packed candidate key at h[0]+1 and restores the heap invariant.
+  ;; Appends one packed candidate key at h[0]+1 and restores the heap invariant. The key keeps only the
+  ;; 20-bit rank above a 28-bit position, since the rank alone identifies the merge and n stays below 2^28.
   (defmacro enqueue (h p i)
     `(let (((h# !i64-vec) ,h) (p# ,p))
        (if (fx< p# 0) h#
          (let ((nx# (fx+ (i64-vec-ref h# 0) 1)))
-           (sift-up (i64-vec-set h# 0 nx#) nx# (fxor (fxshl p# 20) ,i))))))
+           (sift-up (i64-vec-set h# 0 nx#) nx# (fxor (fxshl (fxshr p# 20) 28) ,i))))))
 
   ;; Restores the lower heap after removing the root; n is the last live lane.
   ;; @opt-hot
@@ -73,10 +74,11 @@
                     (h !i64-vec)) -> i32-vec
     (let ((size (i64-vec-ref h 0)))
       (if (fx= size 0) nodes
-        (let* ((key (i64-vec-ref h 1)) (i (fxand key 1048575)) (p (fxshr key 20)) (left (fx- size 1))
+        (let* ((key (i64-vec-ref h 1)) (i (fxand key 268435455)) (rank (fxshr key 28))
+               (p (candidate model s off n nodes i)) (left (fx- size 1))
                ((root !i64-vec) (if (fx= left 0) h (let ((last (i64-vec-ref h size))) (sift-down h 1 left last))))
                ((hh !i64-vec) (i64-vec-set root 0 left)))
-          (if (not (fx= p (candidate model s off n nodes i)))
+          (if (or (fx< p 0) (not (fx= (fxshr p 20) rank)))
             (merge-loop model s off n nodes hh)
             (let* ((lane (fx* i 3)) (j (fx+ lane 1)) (prev (i32-vec-ref nodes lane))
                    (right (i32-vec-ref nodes j)) (right-next (fx+ (fx* right 3) 1))
