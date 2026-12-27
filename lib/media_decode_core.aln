@@ -246,7 +246,7 @@
            (res/Ok (make-PngBudget w h out-ch out-depth norm-ch exp-s tot-idat
                                    b-png w-png w-pf rem-work)))))))
 
-  ;; Zero-allocation PNG chunk preflight walk debiting 32 work units before each chunk header (9 packed params).
+  ;; Debits 32 work units per PNG chunk and reads its four-byte type once after the header bounds check.
   (def- walk-png-chunks ((data str) (flim mf/FrameLimits) (pos-plte i64) (p-ihdr i64)
                          (p-icnt i64) (exp-s i64) (tot-idat i64) (w-pf i64) (rem i64)) -> (res/Result PngBudget str)
     (let ((dlen (len data))
@@ -260,14 +260,14 @@
          (let* ((rem1 (fx- rem 32))
                 (wpf1 (fx+ w-pf 32))
                 (clen (u32be data pos))
-                (tpos (fx+ pos 4))
+                (ctype (bytes-u32-at data (fx+ pos 4)))
                 (dpos (fx+ pos 8))
                 (next (fx+ dpos (fx+ clen 4)))
                 (saw-ihdr? (fx= (fxand (fxshr p-ihdr 51) 1) 1)))
            (cond
              ((or (fx>= clen 2147483648) (fx> next dlen)) (png-walk-err 4))
              ((not saw-ihdr?)
-              (if (or (not (string-eq-at data tpos "IHDR")) (not (fx= clen 13)))
+              (if (or (not (fx= ctype 1380206665)) (not (fx= clen 13))) ; IHDR
                 (png-walk-err 5)
                 (let* ((iw (u32be data dpos))
                        (ih (u32be data (fx+ dpos 4)))
@@ -291,23 +291,23 @@
                                                            (fxor (fxshl iim 50)
                                                                  (fxor 2251799813685248 enf-bit))))))))
                        (walk-png-chunks data flim next nihdr 0 es 0 wpf1 rem1)))))))
-             ((string-eq-at data tpos "IHDR") (png-walk-err 8))
-             ((string-eq-at data tpos "PLTE")
+             ((fx= ctype 1380206665) (png-walk-err 8)) ; IHDR
+             ((fx= ctype 1163152464) ; PLTE
               (if (or (fx< clen 3) (fx> clen 768) (not (fx= (fxmod clen 3) 0)))
                 (png-walk-err 9)
                 (walk-png-chunks data flim (fxor next (fxshl (fx/ clen 3) 35)) p-ihdr p-icnt exp-s tot-idat wpf1 rem1)))
-             ((string-eq-at data tpos "tRNS")
+             ((fx= ctype 1397641844) ; tRNS
               (let* ((ct (fxand (fxshr p-ihdr 42) 7))
                      (eff-trns (or (fx= ct 0) (fx= ct 2) (and (fx= ct 3) (fx> clen 0))))
                      (nihdr (if eff-trns (fxor p-ihdr 4503599627370496) p-ihdr)))
                 (walk-png-chunks data flim (fxor next plte-hi) nihdr p-icnt exp-s tot-idat wpf1 rem1)))
-             ((string-eq-at data tpos "IDAT")
+             ((fx= ctype 1413563465) ; IDAT
               (let* ((ic1 (fx+ (fxand p-icnt 1073741823) 1))
                      (ne0 (fxshr p-icnt 30))
                      (ne1 (if (fx> clen 0) (fx+ ne0 1) ne0)))
                 (walk-png-chunks data flim (fxor next plte-hi) p-ihdr
                                  (fxor ic1 (fxshl ne1 30)) exp-s (fx+ tot-idat clen) wpf1 rem1)))
-             ((string-eq-at data tpos "IEND")
+             ((fx= ctype 1145980233) ; IEND
               (cond
                 ((not (fx= clen 0)) (png-walk-err 10))
                 ((not (fx= next dlen)) (png-walk-err 11))

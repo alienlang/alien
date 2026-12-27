@@ -423,13 +423,12 @@
                   (vig-scale-rgb! b1 pm gvm)))))
           b1))))
 
-  ;; Film grain stage across one rgb8 row at global y using inline overflow-free mul32-inl hash.
-  (def- grain-row! ((buf !u8-vec) (pi i64) (amt i64) (ys-hash i64) (x i64) (w i64)) -> !u8-vec
+  ;; Applies grain to one RGB row, advancing the hash input by its X coefficient modulo 2^32.
+  (def- grain-row! ((buf !u8-vec) (pi i64) (amt i64) (h0 i64) (x i64) (w i64)) -> !u8-vec
     (if (fx>= x w)
       buf
-      (let* ((h0 (fxand (fx+ (mul32-inl x 374761393) ys-hash) 4294967295))
-             (h1 (mul32-inl (fxxor h0 (fxshr h0 13)) 1274126177))
-             (h2 (fxand (fxxor h1 (fxshr h1 16)) 4294967295))
+      (let* ((h1 (mul32-inl (fxxor h0 (fxshr h0 13)) 1274126177))
+             (h2 (fxxor h1 (fxshr h1 16)))
              (noise (rshift-q8 (fx* (fx- (fxand h2 255) (fxand (fxshr h2 8) 255)) amt)))
              (rg (u8-vec-u16-at buf pi))
              (nr (clamp-u8-inl (fx+ (fxand rg 255) noise)))
@@ -437,15 +436,14 @@
              (nb (clamp-u8-inl (fx+ (u8-vec-ref buf (fx+ pi 2)) noise)))
              ((b0 !u8-vec) (u8-vec-set-u16 buf pi (fxor nr (fxshl ng 8))))
              ((b1 !u8-vec) (u8-vec-set b0 (fx+ pi 2) nb)))
-        (grain-row! b1 (fx+ pi 3) amt ys-hash (fx+ x 1) w))))
+        (grain-row! b1 (fx+ pi 3) amt (fxand (fx+ h0 374761393) 4294967295) (fx+ x 1) w))))
 
-  ;; Film grain stage across one straight rgba8 row via u8-vec-u32-at + u8-vec-set-u32 (alpha preserved).
-  (def- grain-row4! ((buf !u8-vec) (pi i64) (amt i64) (ys-hash i64) (x i64) (w i64)) -> !u8-vec
+  ;; Applies the same grain hash to one RGBA row while preserving alpha.
+  (def- grain-row4! ((buf !u8-vec) (pi i64) (amt i64) (h0 i64) (x i64) (w i64)) -> !u8-vec
     (if (fx>= x w)
       buf
-      (let* ((h0 (fxand (fx+ (mul32-inl x 374761393) ys-hash) 4294967295))
-             (h1 (mul32-inl (fxxor h0 (fxshr h0 13)) 1274126177))
-             (h2 (fxand (fxxor h1 (fxshr h1 16)) 4294967295))
+      (let* ((h1 (mul32-inl (fxxor h0 (fxshr h0 13)) 1274126177))
+             (h2 (fxxor h1 (fxshr h1 16)))
              (noise (rshift-q8 (fx* (fx- (fxand h2 255) (fxand (fxshr h2 8) 255)) amt)))
              (px (u8-vec-u32-at buf pi))
              (nr (clamp-u8-inl (fx+ (fxand px 255) noise)))
@@ -453,7 +451,7 @@
              (nb (clamp-u8-inl (fx+ (fxand (fxshr px 16) 255) noise)))
              (out (fxor nr (fxor (fxshl ng 8) (fxor (fxshl nb 16) (fxand px -16777216)))))
              ((b0 !u8-vec) (u8-vec-set-u32 buf pi out)))
-        (grain-row4! b0 (fx+ pi 4) amt ys-hash (fx+ x 1) w))))
+        (grain-row4! b0 (fx+ pi 4) amt (fxand (fx+ h0 374761393) 4294967295) (fx+ x 1) w))))
 
   ;; Runs a prebuilt 256-byte brightness/contrast LUT stage across band rows via R4 u8-vec-lut256.
   (def- lut-stage-rows! ((lut u8-vec) (buf !u8-vec) (in-p !u8-vec)
@@ -528,18 +526,18 @@
              ((b1 !u8-vec) (vig-row-fast! buf roff w ch gtab (fx* dy2 dy2) max-r2 half-r2 dx0 vig-lim r2-vig)))
         (vig-stage-rows! gtab max-r2 half-r2 dx0 vig-lim r2-vig b1 off stride w full-h y0 (fx+ r 1) rows ch))))
 
-  ;; Runs FilterGrain across band rows.
-  (def- grain-stage-rows! ((amt i64) (seed i64) (buf !u8-vec)
-                           (off i64) (stride i64) (w i64) (y0 i64) (r i64) (rows i64) (ch i64)) -> !u8-vec
+  ;; Runs FilterGrain across band rows, stepping the initial hash by its Y coefficient modulo 2^32.
+  (def- grain-stage-rows! ((amt i64) (ys-hash i64) (buf !u8-vec)
+                           (off i64) (stride i64) (w i64) (r i64) (rows i64) (ch i64)) -> !u8-vec
     (if (fx>= r rows)
       buf
       (let* ((roff (mg/plane-row-offset off stride r))
-             (ysh (fxand (fx+ (mul32 (fx+ y0 r) 668265263) (mul32 seed 2654435761)) 4294967295))
              ((b1 !u8-vec)
               (if (fx= ch 4)
-                (grain-row4! buf roff amt ysh 0 w)
-                (grain-row! buf roff amt ysh 0 w))))
-        (grain-stage-rows! amt seed b1 off stride w y0 (fx+ r 1) rows ch))))
+                (grain-row4! buf roff amt ys-hash 0 w)
+                (grain-row! buf roff amt ys-hash 0 w))))
+        (grain-stage-rows! amt (fxand (fx+ ys-hash 668265263) 4294967295)
+                           b1 off stride w (fx+ r 1) rows ch))))
 
   ;; Initializes constant fields of the 12-entry R4 macc spec vector for planar filter stages.
   (def- init-planar-spec! ((spec !i64-vec) (w i64) (nl i64)) -> !i64-vec
@@ -596,7 +594,10 @@
                  (vig-stage-rows! gtab max-r2 half-r2 (fx- 1 w) vig-lim r2-vig
                                   buf off stride w full-h y0 0 rows ch)))))
           ((FilterGrain amt seed)
-           (grain-stage-rows! amt seed buf off stride w y0 0 rows ch))
+           (if (fx= amt 0)
+             buf
+             (let ((ys-hash (fxand (fx+ (mul32 y0 668265263) (mul32 seed 2654435761)) 4294967295)))
+               (grain-stage-rows! amt ys-hash buf off stride w 0 rows ch))))
           (_ buf)))))
 
   ;; Walks stages in order (strictly self-tail-recursive with single tail call for O(1) Wasm32 stack).

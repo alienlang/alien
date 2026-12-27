@@ -169,21 +169,28 @@
       dst
       (expand-ga8-go! dst src i npx)))
 
-  ;; Inner 16-to-8 loop via u8-vec-u16-at.
-  (def- downsample-16-go! ((dst !u8-vec) (src u8-vec) (i i64) (nsamples i64)) -> !u8-vec
-    (if (fx>= i nsamples)
+  ;; Rounds two big-endian samples in separate 32-bit lanes. The packed sum stays below 2^56.
+  (def- downsample-16-go! ((dst !u8-vec) (src u8-vec) (i i64) (paired-end i64)) -> !u8-vec
+    (if (fx>= i paired-end)
       dst
-      (let* ((w (u8-vec-u16-at src (fxshl i 1)))
-             (v (fxor (fxshl (fxand w 255) 8) (fxshr w 8)))
-             (b (fxshr (fx+ (fx* v 255) 32895) 16))
-             ((d1 !u8-vec) (u8-vec-set dst i b)))
-        (downsample-16-go! d1 src (fx+ i 1) nsamples))))
+      (let* ((w (u8-vec-u32-at src (fxshl i 1)))
+             (swapped (fxor (fxshl (fxand w 16711935) 8) (fxand (fxshr w 8) 16711935)))
+             (lanes (fxor (fxshl (fxand swapped 4294901760) 16) (fxand swapped 65535)))
+             (scaled (fx+ (fx* lanes 255) (fx+ (fxshl 32895 32) 32895)))
+             (b (fxor (fxand (fxshr scaled 16) 255) (fxand (fxshr scaled 40) 65280))))
+        (downsample-16-go! (u8-vec-set-u16 dst i b) src (fx+ i 2) paired-end))))
 
   ;; Downsamples n big-endian 16-bit samples to 8-bit via (v * 255 + 32895) >> 16 (totality-guarded).
   (def downsample-16-to-8! ((dst !u8-vec) (src u8-vec) (i i64) (nsamples i64)) -> !u8-vec
-    (if (or (fx< i 0) (fx< nsamples 0) (fx> nsamples 268435456) (fx> (fxshl nsamples 1) (u8-vec-len src)) (fx> nsamples (u8-vec-len dst)))
+    (if (or (fx< i 0) (fx>= i nsamples) (fx> nsamples 268435456) (fx> (fxshl nsamples 1) (u8-vec-len src)) (fx> nsamples (u8-vec-len dst)))
       dst
-      (downsample-16-go! dst src i nsamples)))
+      (let* ((paired-end (fx- nsamples (fxand (fx- nsamples i) 1)))
+             ((out !u8-vec) (downsample-16-go! dst src i paired-end)))
+        (if (fx= paired-end nsamples)
+          out
+          (let* ((w (u8-vec-u16-at src (fxshl paired-end 1)))
+                 (v (fxor (fxshl (fxand w 255) 8) (fxshr w 8))))
+            (u8-vec-set out paired-end (fxshr (fx+ (fx* v 255) 32895) 16)))))))
 
   ;; Inner fused GA16 -> RGBA8 loop via u8-vec-u32-at and u8-vec-set-u32.
   (def- downsample-ga16-go! ((dst !u8-vec) (src u8-vec) (i i64) (npx i64)) -> !u8-vec

@@ -47,20 +47,18 @@
                     (fxor (fxand (fxshr w 8) 65280)
                           (fxand (fxshr w 24) 255)))))))
 
-  ;; Scans validated IFD0 entries 0..count-1 in str for first tag 0x0112; returns Ok 0 when absent.
-  (def- scan-ifd0-str ((buf str) (base i64) (i i64) (count i64) (is-le bool)) -> (res/Result i64 str)
-    (if (fx>= i count)
-      (res/Ok 0)
-      (let* ((p (fx+ base (fx* i 12)))
-             (tag (rd16-str buf p is-le)))
-        (if (fx= tag 274)
-          (let ((ty (rd16-str buf (fx+ p 2) is-le))
-                (cnt (rd32-str buf (fx+ p 4) is-le))
-                (v (rd16-str buf (fx+ p 8) is-le)))
-            (if (and (fx= ty 3) (fx= cnt 1) (fx>= v 1) (fx<= v 8))
-              (res/Ok v)
-              (err-exif "exif: invalid orientation tag")))
-          (scan-ifd0-str buf base (fx+ i 1) count is-le)))))
+  ;; Compares the on-wire tag before decoding the matching entry; returns Ok 0 when absent.
+  (def- scan-ifd0-str ((buf str) (p i64) (i i64) (count i64) (is-le bool)) -> (res/Result i64 str)
+    (cond
+      ((fx>= i count) (res/Ok 0))
+      ((fx= (bytes-u16-at buf p) (if is-le 274 4609))
+       (let ((ty (rd16-str buf (fx+ p 2) is-le))
+             (cnt (rd32-str buf (fx+ p 4) is-le))
+             (v (rd16-str buf (fx+ p 8) is-le)))
+         (if (and (fx= ty 3) (fx= cnt 1) (fx>= v 1) (fx<= v 8))
+           (res/Ok v)
+           (err-exif "exif: invalid orientation tag"))))
+      (t (scan-ifd0-str buf (fx+ p 12) (fx+ i 1) count is-le))))
 
   ;; Parses TIFF IFD0 orientation from buf[off..off+len); returns Ok 0 if tag 0x0112 is absent, Ok 1..8, or Err.
   (def exif-parse-tiff-orientation-opt ((buf str) (off i64) (slen i64)) -> (res/Result i64 str)
@@ -91,20 +89,18 @@
       ((res/Err e) (err-exif e))
       ((res/Ok o) (res/Ok (if (fx= o 0) 1 o)))))
 
-  ;; Scans validated IFD0 entries 0..count-1 in u8-vec for first tag 0x0112; returns Ok 1 when absent.
-  (def- scan-ifd0-u8 ((buf u8-vec) (base i64) (i i64) (count i64) (is-le bool)) -> (res/Result i64 str)
-    (if (fx>= i count)
-      (res/Ok 1)
-      (let* ((p (fx+ base (fx* i 12)))
-             (tag (rd16-u8 buf p is-le)))
-        (if (fx= tag 274)
-          (let ((ty (rd16-u8 buf (fx+ p 2) is-le))
-                (cnt (rd32-u8 buf (fx+ p 4) is-le))
-                (v (rd16-u8 buf (fx+ p 8) is-le)))
-            (if (and (fx= ty 3) (fx= cnt 1) (fx>= v 1) (fx<= v 8))
-              (res/Ok v)
-              (err-exif "exif: invalid orientation tag")))
-          (scan-ifd0-u8 buf base (fx+ i 1) count is-le)))))
+  ;; Compares the on-wire tag in a validated byte vector; returns Ok 1 when absent.
+  (def- scan-ifd0-u8 ((buf u8-vec) (p i64) (i i64) (count i64) (is-le bool)) -> (res/Result i64 str)
+    (cond
+      ((fx>= i count) (res/Ok 1))
+      ((fx= (u8-vec-u16-at buf p) (if is-le 274 4609))
+       (let ((ty (rd16-u8 buf (fx+ p 2) is-le))
+             (cnt (rd32-u8 buf (fx+ p 4) is-le))
+             (v (rd16-u8 buf (fx+ p 8) is-le)))
+         (if (and (fx= ty 3) (fx= cnt 1) (fx>= v 1) (fx<= v 8))
+           (res/Ok v)
+           (err-exif "exif: invalid orientation tag"))))
+      (t (scan-ifd0-u8 buf (fx+ p 12) (fx+ i 1) count is-le))))
 
   ;; Parses TIFF IFD0 orientation from u8-vec[off..off+len), mapping absent tag 0x0112 to Ok 1.
   (def exif-parse-tiff-orientation-u8 ((buf u8-vec) (off i64) (slen i64)) -> (res/Result i64 str)
