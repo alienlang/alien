@@ -51,9 +51,13 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Validate RFC 3629 UTF-8 encoding of string s over [i, n), rejecting overlongs and surrogates.
+  ;; Service names are almost always ASCII, so a word with no high bit set passes seven bytes at once.
   (def- utf8-valid-loop ((s str) (i i64) (n i64)) -> bool
-    (if (fx>= i n)
-      t
+    (cond
+      ((fx>= i n) t)
+      ((and (fx<= (fx+ i 7) n) (fx= (fxand (bytes-u56-at s i) 36170086419038336) 0))
+       (utf8-valid-loop s (fx+ i 7) n))
+      (t
       (let ((b0 (byte s i)))
         (cond
           ((fx<= b0 127) (utf8-valid-loop s (fx+ i 1) n))
@@ -82,7 +86,7 @@
                          ((fx= b0 244) (and (fx>= b1 128) (fx<= b1 143)))
                          (t (_cu/utf8-cont-p b1)))
                        (utf8-valid-loop s (fx+ i 4) n)))))
-          (t nil)))))
+          (t nil))))))
 
   ;; Find the LAST occurrence of field number num in fields (proto3 scalar last-wins semantics).
   (def- find-last-field ((fields (list pb/ProtoField)) (num i64) (best (? pb/ProtoField))) -> (? pb/ProtoField)

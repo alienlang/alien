@@ -237,6 +237,27 @@
   (check "b64 rejects one missing padding character" (null (grpc/grpc-base64-decode "Zg=")))
   (check "b64 rejects excess padding" (null (grpc/grpc-base64-decode "Zg===")))
   (check "b64 rejects nonzero padding bits" (null (grpc/grpc-base64-decode "Zh==")))
+  ;; The word-at-a-time scans must agree with the byte tests at every boundary, including a dirty
+  ;; byte in each lane of a seven-byte word, edge spaces, and non-canonical Base64 tails.
+  (check "pct clean long unchanged"
+         (equal (grpc/grpc-pct-encode "unknown method /pkg.Service/Method here")
+                "unknown method /pkg.Service/Method here"))
+  (check "pct dirty in later word" (equal (grpc/grpc-pct-encode "abcdefghijklmn%op") "abcdefghijklmn%25op"))
+  (check "pct control at word end"
+         (equal (grpc/grpc-pct-encode (cat "abcdef" (bytes-byte 1) "ghijklm")) "abcdef%01ghijklm"))
+  (check "pct trailing space after long run"
+         (equal (grpc/grpc-pct-encode "abcdefghijklmno ") "abcdefghijklmno%20"))
+  (check "pct leading space before long run"
+         (equal (grpc/grpc-pct-encode " abcdefghijklmno") "%20abcdefghijklmno"))
+  (check "pct decode plain long unchanged"
+         (equal (grpc/grpc-pct-decode "abcdefghijklmnop qrstuv") "abcdefghijklmnop qrstuv"))
+  (check "pct decode dense escapes" (equal (grpc/grpc-pct-decode "%61%62%63x%64%65") "abcxde"))
+  (check "pct decode malformed then valid" (equal (grpc/grpc-pct-decode "%zz%61%%62") "%zza%b"))
+  (check "b64 rejects nonzero 3-sextet tail bits" (null (grpc/grpc-base64-decode "Zm9=")))
+  (check "b64 rejects junk in later group" (null (grpc/grpc-base64-decode "Zm9vZm9!")))
+  (check "b64 long round trip"
+         (equal (need "b64long" (grpc/grpc-base64-decode (grpc/grpc-base64-encode "0123456789abcdef0123456789")))
+                "0123456789abcdef0123456789"))
   (check "timeout 250m" (fx= (grpc/grpc-parse-timeout "250m") 250))
   (check "timeout 2S" (fx= (grpc/grpc-parse-timeout "2S") 2000))
   (check "timeout 1M" (fx= (grpc/grpc-parse-timeout "1M") 60000))

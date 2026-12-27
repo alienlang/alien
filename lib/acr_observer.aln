@@ -331,16 +331,18 @@
   (def- state-supervisors ((st ObsState)) -> (list ObsSupNode)
     (let ((sups (obsstate-sups st))) (collect-by-ids sups (sort-i64-list (map-keys sups)) nil)))
 
-  ;; Count live and dead processes in procs list as (live . dead).
-  (def- count-status-loop ((ps (list ObsProcess)) (live i64) (dead i64)) -> (pair i64 i64)
+  ;; Count live and dead processes as (live . dead), walking the map directly because a total does
+  ;; not need the sorted order a listing does.
+  (def- count-status-loop ((procs (map i64 ObsProcess)) (ks (list i64)) (live i64) (dead i64)) -> (pair i64 i64)
     (cond
-      ((null ps) (cons live dead))
-      ((eq (obsprocess-status (car ps)) 'alive) (count-status-loop (cdr ps) (fx+ live 1) dead))
-      (t (count-status-loop (cdr ps) live (fx+ dead 1)))))
+      ((null ks) (cons live dead))
+      ((eq (obsprocess-status (get procs (car ks))) 'alive)
+       (count-status-loop procs (cdr ks) (fx+ live 1) dead))
+      (t (count-status-loop procs (cdr ks) live (fx+ dead 1)))))
 
   ;; Compute an ObsSummary snapshot from current engine state and monotonic elapsed time.
   (def- compute-summary ((st ObsState) (now-ms i64)) -> ObsSummary
-    (let* ((ld (count-status-loop (state-processes st) 0 0))
+    (let* ((ld (count-status-loop (obsstate-procs st) (map-keys (obsstate-procs st)) 0 0))
            (live (car ld)) (dead (cdr ld)) (ring (obsstate-ring st))
            (total-ev (fx- (eventring-next-seq ring) 1))
            (total-msgs (obsstate-total-messages st))
@@ -422,20 +424,22 @@
                        ("status" "\"unknown\"") ("role" "\"actor\"")))))
         (sup-child-procs-json (cdr child-ids) procs (cons item acc)))))
 
-  ;; Filter supervisor nodes whose parent-id equals target-parent.
-  (def- filter-child-sups ((nodes (list ObsSupNode)) (target-parent i64)
-                           (acc (list ObsSupNode))) -> (list ObsSupNode)
+  ;; Group supervisor nodes by parent-id in one walk. The caller passes them newest first, so each
+  ;; group comes out in the registration order a filter over the whole list used to produce.
+  (def- sup-children-loop ((nodes (list ObsSupNode)) (kids (map i64 (list ObsSupNode))))
+      -> (map i64 (list ObsSupNode))
     (if (null nodes)
-      (reverse acc)
-      (let ((n (car nodes)))
-        (filter-child-sups (cdr nodes) target-parent
-          (if (fx= (obssupnode-parent-id n) target-parent) (cons n acc) acc)))))
+      kids
+      (let* ((n (car nodes)) (pid (obssupnode-parent-id n)))
+        (sup-children-loop (cdr nodes) (put kids pid (cons n (get-or kids pid nil)))))))
 
   ;; Serialize one supervisor node and its nested sub-supervisors (bounded depth for cycle safety).
-  (def- sup-node-to-json ((node ObsSupNode) (all-sups (list ObsSupNode))
+  ;; Children come from the map built once per tree, so a wide topology no longer rescans every
+  ;; supervisor for every node it prints.
+  (def- sup-node-to-json ((node ObsSupNode) (kids (map i64 (list ObsSupNode)))
                           (procs (map i64 ObsProcess)) (depth i64)) -> str
-    (let* ((sub-sups (if (fx<= depth 0) nil (filter-child-sups all-sups (obssupnode-id node) nil)))
-           (sub-json (sup-list-to-json sub-sups all-sups procs (fx- depth 1) nil)))
+    (let* ((sub-sups (if (fx<= depth 0) nil (get-or kids (obssupnode-id node) nil)))
+           (sub-json (sup-list-to-json sub-sups kids procs (fx- depth 1) nil)))
       (obs-json-object
         ("id" (str (obssupnode-id node))) ("pid" (json-str (cat "sup#" (str (obssupnode-id node)))))
         ("name" (json-str (obssupnode-name node))) ("strategy" (json-str (obssupnode-strategy node)))
@@ -445,16 +449,17 @@
         ("sub_supervisors" sub-json))))
 
   ;; Serialize a list of supervisor nodes into a JSON array string.
-  (def- sup-list-to-json ((nodes (list ObsSupNode)) (all-sups (list ObsSupNode))
+  (def- sup-list-to-json ((nodes (list ObsSupNode)) (kids (map i64 (list ObsSupNode)))
                           (procs (map i64 ObsProcess)) (depth i64) (acc (list str))) -> str
     (if (null nodes) (cat "[" (join-str (reverse acc) ",") "]")
-      (sup-list-to-json (cdr nodes) all-sups procs depth
-        (cons (sup-node-to-json (car nodes) all-sups procs depth) acc))))
+      (sup-list-to-json (cdr nodes) kids procs depth
+        (cons (sup-node-to-json (car nodes) kids procs depth) acc))))
 
   ;; Serialize the full supervisor topology starting from root supervisors (parent-id == 0).
   (def- tree-to-json ((st ObsState)) -> str
-    (let ((all-sups (state-supervisors st)))
-      (sup-list-to-json (filter-child-sups all-sups 0 nil) all-sups (obsstate-procs st) 16 nil)))
+    (let* ((all-sups (state-supervisors st))
+           (kids (sup-children-loop (reverse all-sups) (map))))
+      (sup-list-to-json (get-or kids 0 nil) kids (obsstate-procs st) 16 nil)))
 
   ;; Serialize a full live snapshot JSON object for WebSocket initial sync and dashboard refresh.
   (def- snapshot-to-json ((st ObsState) (now-ms i64)) -> str

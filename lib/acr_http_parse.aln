@@ -274,7 +274,7 @@
   (def- int-to-hex-loop ((n i64) (acc (list str))) -> str
     (if (fx= n 0)
       (bytes-concat acc)
-      (int-to-hex-loop (/ n 16) (cons (nibble-to-hex (mod n 16)) acc))))
+      (int-to-hex-loop (fxshr n 4) (cons (nibble-to-hex (fxand n 15)) acc))))
 
   ;; Formats a non-negative integer as a lowercase hexadecimal string.
   (def int-to-hex ((n i64)) -> str
@@ -516,18 +516,20 @@
   ;; looked up before it is stored, and the duplicate buffer is allocated only when one repeats.
   ;; The first CR must be followed by LF within the range; token and value checks reject bare LF and
   ;; obs-fold. The final field line ends at n because the caller has already found the head delimiter.
+  ;; When a large body follows the head both searches stay inside it, so a malformed line never scans
+  ;; the body; an ordinary head keeps the plain searches, whose tails are short either way.
   (def- parse-headers-loop ((raw str) (pos i64) (n i64) (acc HttpHeaders)
                             (dups (? (map str (list str)))) (reject-dup-host bool)) -> (? HttpHeaders)
     (if (fx>= pos n)
       (if (null dups) acc (merge-dups-loop acc dups (map-keys dups)))
-      (let* ((cr (bytes-find-byte raw pos 13))
+      (let* ((cr (if (fx> (fx- (len raw) n) 1024) (bytes-find-byte-in raw pos n 13) (bytes-find-byte raw pos 13)))
              (eol (if (and (fx>= cr 0) (fx< cr n)) cr n))
              (next-pos (fx+ eol 2)))
         (cond
           ((and (fx< eol n) (or (fx>= (fx+ eol 1) n) (not (fx= (byte raw (fx+ eol 1)) 10)))) nil)
           ((fx= eol pos) nil)
           (t
-           (let* ((colon (bytes-find-byte raw pos 58))
+           (let* ((colon (if (fx> (fx- (len raw) n) 1024) (bytes-find-byte-in raw pos eol 58) (bytes-find-byte raw pos 58)))
                   (k (if (and (fx> colon pos) (fx< colon eol)) (parse-header-name raw pos colon) nil)))
              (if (or (null k) (not (fast-no-ctl-p raw (fx+ colon 1) eol)))
                nil
@@ -612,7 +614,7 @@
                         ((string-eq-at raw start "PUT ") "PUT")
                         ((string-eq-at raw start "DELETE ") "DELETE")
                         (t nil)))
-           (sp1 (if (null known) (bytes-find-byte raw start 32) (fx+ start (string-length known))))
+           (sp1 (if (null known) (if (fx> (fx- (len raw) n) 1024) (bytes-find-byte-in raw start n 32) (bytes-find-byte raw start 32)) (fx+ start (string-length known))))
            (tlo (fx+ sp1 1))
            (sp2 (fx- n 9)))
       (if (not (and (fx> sp1 start) (fx< tlo sp2) (fx= (byte raw sp2) 32)
@@ -1318,14 +1320,24 @@
           ((fx> (len (at rd 2)) rem) (make-dlres 'too-large "body too large" "" (at rd 1)))
           (t (read-until-eof-dl (at rd 1) (cons (at rd 2) parts) (fx+ total (len (at rd 2))) max-body dl))))))
 
-  ;; Accumulates s[i..n) into sb omitting all RFC 9110 forbidden control bytes (0x00..0x08, 0x0A..0x1F, 0x7F).
+  ;; Returns the end of the control-free run starting at i. A visible 7-byte word extends it at once,
+  ;; and HTAB or obs-text takes the exact byte test, so the run stops only on a byte the caller drops.
+  (def- clean-run-end ((s str) (i i64) (n i64)) -> i64
+    (cond
+      ((fx>= i n) i)
+      ((and (fx<= (fx+ i 7) n) (visible-ascii-word-p (bytes-u56-at s i))) (clean-run-end s (fx+ i 7) n))
+      ((ctl-byte-p (byte s i)) i)
+      (t (clean-run-end s (fx+ i 1) n))))
+
+  ;; Accumulates s[i..n) into sb omitting all RFC 9110 forbidden control bytes (0x00..0x08, 0x0A..0x1F,
+  ;; 0x7F). Clean text moves as whole slices, since a dirty value is usually clean apart from a byte or two.
   (def- strip-ctl-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
     (if (fx>= i n)
       (strbuf-to-str sb)
-      (let ((c (byte s i)))
-        (if (ctl-byte-p c)
-          (strip-ctl-loop s (fx+ i 1) n sb)
-          (strip-ctl-loop s (fx+ i 1) n (strbuf-push-byte! sb c))))))
+      (let ((j (clean-run-end s i n)))
+        (if (fx> j i)
+          (strip-ctl-loop s j n (strbuf-push-slice! sb s i j))
+          (strip-ctl-loop s (fx+ i 1) n sb)))))
 
   ;; Sanitize a header value string by removing all RFC 9110/9112 forbidden CTL bytes (CR, LF, NUL, 0x01..0x08,
   ;; 0x0B..0x1F, 0x7F), preserving HTAB (0x09) and obs-text (>= 0x80); zero-copy when clean.

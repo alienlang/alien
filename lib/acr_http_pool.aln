@@ -267,10 +267,18 @@
 
   ;; Reject caller-controlled HTTP/1.1 framing and connection headers (case-insensitive, OWS-trimmed) so a
   ;; caller cannot smuggle pipelined requests or desynchronize keep-alive state on a pooled connection.
+  ;; The trimmed name is compared in place by length, since this runs for every header of every request
+  ;; and neither a trim copy nor a lowercase copy can change what the comparison decides.
   (def- pool-h1-headers-safe-p ((headers (map str str)) (keys (list str))) -> bool
     (if (null keys) t
-      (let ((name (hp/http-ascii-lower (hp/http-trim-ows (car keys)))))
-        (and (not (or (equal name "transfer-encoding") (equal name "content-length") (equal name "connection")))
+      (let* ((k (car keys))
+             (lo (hp/http-trim-left k 0 (len k)))
+             (hi (hp/http-trim-right k lo (len k))))
+        (and (not (case (fx- hi lo)
+                    (10 (hp/http-eq-ci-slice-p k lo hi "connection"))
+                    (14 (hp/http-eq-ci-slice-p k lo hi "content-length"))
+                    (17 (hp/http-eq-ci-slice-p k lo hi "transfer-encoding"))
+                    (else nil)))
              (pool-h1-headers-safe-p headers (cdr keys))))))
 
   ;; Pool key binding partition-key, scheme, dial-ip, port, authority, body cap (an H2 connection's max-body) and,

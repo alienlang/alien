@@ -434,6 +434,22 @@
     (check "resp3 samples" (check-resp-list samples 0)))
   (check "resp2 $-1 null" (equal (redis/resp-decode "$-1\r\n") (Ok (redis/RespNull))))
   (check "resp2 *-1 null" (equal (redis/resp-decode "*-1\r\n") (Ok (redis/RespNull))))
+  ;; Nulls, empty aggregates, and errors stay on the flat decoder, with the same values and offsets
+  ;; the general decoder produced, and hostile neighbours still fail closed.
+  (check "resp nested nulls and empties"
+         (equal (redis/resp-decode "*5\r\n$-1\r\n*-1\r\n*0\r\n%0\r\n-ERR bad\r\n")
+                (Ok (redis/RespArray (list (redis/RespNull) (redis/RespNull) (redis/RespArray nil)
+                                           (redis/RespMap nil) (redis/RespError "ERR bad"))))))
+  (check "resp map null value"
+         (equal (redis/resp-decode "%1\r\n$1\r\nk\r\n$-1\r\n")
+                (Ok (redis/RespMap (list (cons (redis/RespBulk "k") (redis/RespNull)))))))
+  (check "resp $-2 still rejected" (is-err (redis/resp-decode "$-2\r\n")))
+  (check "resp %-1 still rejected" (is-err (redis/resp-decode "%-1\r\n")))
+  (check "resp bare LF error still rejected" (is-err (redis/resp-decode "-ERR\n")))
+  (check "resp null offset exact"
+         (match (redis/resp-decode-at "xx$-1\r\n:1\r\n" 2)
+           ((Ok pr) (and (equal (car pr) (redis/RespNull)) (fx= (cdr pr) 7)))
+           ((Err _) nil)))
   (check "resp depth 64 accepted"
     (is-ok (redis/resp-decode (cat (repeat-str "*1\r\n" 64 nil) "+ok\r\n"))))
   (check "fuzz resp depth > 64"

@@ -104,10 +104,7 @@
 
   ;; Decode an unsigned 32-bit big-endian integer starting at pos (caller ensures pos+4 <= len).
   (def- decode-u32-be ((s str) (pos i64)) -> i64
-    (fxor (fxshl (byte s pos) 24)
-      (fxor (fxshl (byte s (fx+ pos 1)) 16)
-        (fxor (fxshl (byte s (fx+ pos 2)) 8)
-          (byte s (fx+ pos 3))))))
+    (bytes-u32be-at s pos))
 
   ;; Convert a signed 61-bit Alien i64 into a full 64-bit two's-complement ProtoU64.
   (def proto-i64-to-u64 ((n i64)) -> ProtoU64
@@ -490,13 +487,13 @@
   ;; Return t iff b is a UTF-8 continuation byte (0x80..0xBF).
   (defmacro utf8-cont-p (b) `(let ((__b ,b)) (and (fx>= __b 128) (fx<= __b 191))))
 
-  ;; Validate RFC 3629 UTF-8 bytes in s at pos, skipping ASCII four bytes at a time and rejecting
+  ;; Validate RFC 3629 UTF-8 bytes in s at pos, skipping ASCII seven bytes at a time and rejecting
   ;; overlongs, surrogates, and code points above U+10FFFF through the second-byte range.
   (def- valid-utf8-loop ((s str) (pos i64) (n i64)) -> bool
     (cond
       ((fx>= pos n) t)
-      ((and (fx<= (fx+ pos 4) n) (fx= (fxand (bytes-u32-at s pos) 2155905152) 0))
-       (valid-utf8-loop s (fx+ pos 4) n))
+      ((and (fx<= (fx+ pos 7) n) (fx= (fxand (bytes-u56-at s pos) 36170086419038336) 0))
+       (valid-utf8-loop s (fx+ pos 7) n))
       (t
        (let* ((b0 (byte s pos))
               (w (cond ((fx< b0 128) 1) ((and (fx>= b0 194) (fx<= b0 223)) 2)
@@ -889,16 +886,26 @@
          (Err "grpc: trailing bytes after frame")
          (Ok (car p))))))
 
-  ;; Decode a sequence of concatenated gRPC frames from a stream buffer.
+  ;; Decode a sequence of concatenated gRPC frames from a stream buffer, reading each 5-byte header
+  ;; in place so a stream of small frames allocates no per-frame Result or pair. The checks and error
+  ;; strings are exactly the ones grpc-decode-frame-at makes, in the same order.
   (def- grpc-decode-stream-loop ((buf str) (n i64) (pos i64) (count i64) (acc (list GrpcFrame)))
       -> (Result (list GrpcFrame) str)
     (cond
       ((fx= pos n) (Ok (reverse acc)))
       ((fx>= count 1048576) (Err "grpc: exceeds maximum frame count"))
+      ((fx> pos (fx- n 5)) (Err "incomplete: gRPC 5-byte header truncated"))
       (t
-       (match (grpc-decode-frame-at buf pos)
-         ((Err e) (Err e))
-         ((Ok p) (grpc-decode-stream-loop buf n (cdr p) (fx+ count 1) (cons (car p) acc)))))))
+       (let ((cflag (byte buf pos)) (plen (bytes-u32be-at buf (fx+ pos 1))))
+         (cond
+           ((and (not (fx= cflag 0)) (not (fx= cflag 1)))
+            (Err "grpc: invalid compressed flag (must be 0 or 1)"))
+           ((fx> plen 16777216) (Err "grpc: frame length exceeds 16 MiB bound"))
+           ((fx> plen (fx- n (fx+ pos 5))) (Err "incomplete: gRPC payload truncated"))
+           (t
+            (let* ((start (fx+ pos 5)) (end (fx+ start plen)))
+              (grpc-decode-stream-loop buf n end (fx+ count 1)
+                (cons (make-grpcframe (fx= cflag 1) (sub buf start end)) acc)))))))))
 
   ;; Decode all gRPC 5-byte length-prefixed frames from buf, failing closed on any truncation.
   (def grpc-decode-stream ((buf str)) -> (Result (list GrpcFrame) str)

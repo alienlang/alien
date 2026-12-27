@@ -690,17 +690,39 @@
         (if (fx< np 0) (dlf-miss) (values np (RespInt (fx- 0 v)))))
       (dlf-miss)))
 
-  ;; Decode one flat RESP3 leaf ($, _, #, :, +) at pos, returning (values next-pos val) or (-1, RespNull) to bail out.
-  ;; Shared by both decode-seq-fast and decode-map-fast (single-word u16/u32 checks for _, #t/#f, and +OK\r\n).
+  ;; Decode the flat leaves an ordinary reply rarely carries: an error line, or a null or empty
+  ;; aggregate. Keeping them out of decode-leaf-fast leaves that hot decoder the size it was.
+  (def- decode-leaf-rare ((buf str) (n i64) (prefix i64) (lstart i64)) -> (values i64 RespVal)
+    (cond
+        ((fx= prefix 45)
+         (let ((cr (find-crlf buf n lstart)))
+           (if (fx< cr 0) (dlf-miss) (values (fx+ cr 2) (RespError (sub buf lstart cr))))))
+        ((or (fx= prefix 42) (fx= prefix 37))
+         (cond
+           ((and (fx= prefix 42) (fx<= (fx+ lstart 4) n) (fx= (bytes-u32-at buf lstart) 168636717))
+            (values (fx+ lstart 4) (RespNull)))
+           ((and (fx<= (fx+ lstart 3) n) (fx= (byte buf lstart) 48)
+                 (fx= (bytes-u16-at buf (fx+ lstart 1)) 2573))
+            (values (fx+ lstart 3) (if (fx= prefix 42) (RespArray nil) (RespMap nil))))
+           (t (dlf-miss))))
+      (t (dlf-miss))))
+
+  ;; Decode one flat RESP3 leaf ($, _, #, :, +, -, and the empty or null aggregates) at pos, returning
+  ;; (values next-pos val) or (-1, RespNull) to bail out. Shared by decode-seq-fast and decode-map-fast,
+  ;; with single-word checks for _, #t/#f, +OK, $-1, *-1, *0, and %0, so a cache miss or an empty
+  ;; reply inside an array no longer abandons the flat decoder for the general one.
   (def- decode-leaf-fast ((buf str) (n i64) (pos i64)) -> (values i64 RespVal)
     (let ((prefix (byte buf pos)) (lstart (fx+ pos 1)))
       (cond
         ((fx= prefix 36)
          (let ((pk (fast-bulk-packed buf n lstart)))
-           (if (fx>= pk 0)
-             (let* ((bs (fxshr pk 25)) (end (fx+ bs (fxand pk 33554431))))
-               (values (fx+ end 2) (RespBulk (sub buf bs end))))
-             (dlf-miss))))
+           (cond
+             ((fx>= pk 0)
+              (let* ((bs (fxshr pk 25)) (end (fx+ bs (fxand pk 33554431))))
+                (values (fx+ end 2) (RespBulk (sub buf bs end)))))
+             ((and (fx<= (fx+ lstart 4) n) (fx= (bytes-u32-at buf lstart) 168636717))
+              (values (fx+ lstart 4) (RespNull)))
+             (t (dlf-miss)))))
         ((fx= prefix 95)
          (if (and (fx< (fx+ pos 2) n) (fx= (bytes-u16-at buf lstart) 2573))
            (values (fx+ pos 3) (RespNull)) (dlf-miss)))
@@ -721,7 +743,7 @@
            (values (fx+ pos 5) (RespSimple "OK"))
            (let ((cr (find-crlf buf n lstart)))
              (if (fx< cr 0) (dlf-miss) (values (fx+ cr 2) (RespSimple (sub buf lstart cr)))))))
-        (t (dlf-miss)))))
+        (t (decode-leaf-rare buf n prefix lstart)))))
 
   ;; Purely self-tail-recursive flat DecSeq leaf decoder returning (values npos rem items) (zero DecSeq/Ok/DecAttr churn!).
   (def- decode-seq-fast ((buf str) (n i64) (pos i64) (rem i64) (items (list RespVal)))
@@ -795,7 +817,7 @@
         ((or (fx= prefix 42) (fx= prefix 37))
          (bind ((p0 i64) (cnt i64)) (parse-uint-crlf buf (fx+ pos 1) n)
            (cond
-             ((or (fx< p0 0) (fx<= cnt 0) (fx> cnt 65536)) (dlf-miss))
+             ((or (fx< p0 0) (fx<= cnt 0) (fx> cnt 65536)) (decode-leaf-rare buf n prefix (fx+ pos 1)))
              ((fx= prefix 42)
               (bind ((p2 i64) (r2 i64) (its2 (list RespVal))) (decode-seq-fast buf n p0 cnt nil)
                 (if (fx= r2 0) (values p2 (RespArray (reverse its2))) (dlf-miss))))
