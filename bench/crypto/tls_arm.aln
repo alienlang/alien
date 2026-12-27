@@ -1,8 +1,10 @@
 ;;; bench/crypto/tls_arm.aln -- Alien -O2 arm for RFC 8446 TLS 1.3 SansIO, RFC 9001 QUIC SansIO,
 ;;; and Noise rev 34 AESGCM head-to-head benchmarks against OpenSSL 3.5.9 libssl/libcrypto.
 ;;; Usage: tls_arm --call main --args '("<action>")'
-;;; Actions: verify | <workload> (11 workloads covering 1-RTT/PQ/HRR/mTLS handshakes, 16KiB/1200B TLS 1.3
+;;; Actions: verify | <workload> (11 workloads covering 1-RTT/PQ/HRR/mTLS client handshakes, 16KiB/1200B TLS 1.3
 ;;; records across all 3 cipher suites, QUIC 1-RTT packet protection + HP mask, and Noise AESGCM 10MiB).
+;;; The tls13_client_* workloads time the production client only. The server here is a minimal one for the benchmark, and it
+;;; runs outside the clock. A timed run prints "<ms> cpus=<list>" with the CPUs that the process may really use.
 
 (import result :as r)
 (import crypto :as c)
@@ -36,10 +38,10 @@
 ;; Fixed per-workload iteration counts (identical to bench/crypto/tls_baseline_openssl.c).
 (def- iters ((w str)) -> i64
   (cond
-    ((equal w "tls13_hs_x25519_aes128") 200)
-    ((equal w "tls13_hs_pq_aes256") 200)
-    ((equal w "tls13_hs_hrr_cookie") 200)
-    ((equal w "tls13_hs_mtls_pq") 200)
+    ((equal w "tls13_client_x25519_aes128") 200)
+    ((equal w "tls13_client_pq_aes256") 200)
+    ((equal w "tls13_client_hrr_cookie") 200)
+    ((equal w "tls13_client_mtls_pq") 200)
     ((equal w "tls13_rec_aes128gcm_16k") 20000)
     ((equal w "tls13_rec_aes128gcm_1200b") 50000)
     ((equal w "tls13_rec_aes256gcm_16k") 20000)
@@ -275,23 +277,30 @@
 ;; Run n complete 1-RTT TLS 1.3 handshakes (classic X25519 AES-128-GCM or PQ X25519MLKEM768 AES-256-GCM + optional mTLS).
 ;; Production SansIO client (`lib/acr_tls_sansio_core.aln`) paired with a minimal bench responder executing all server
 ;; crypto, stateless HMAC-SHA256 HRR cookie verification + transcript reconstruction, and RFC 8446 mTLS/Finished checks.
+;; Returns the last Finished bytes and the nanoseconds spent in the client (cns), without the responder.
 (def- bench-tls-hs-loop ((i i64) (n i64) (cipher i64) (kex-pol i64) (hrr-p bool)
                         (cfg tls/SansIoCfg) (srv-der str) (ed-key c/Ed25519Key) (ck-key str)
                         (cred (? tls/SansIoClientCred)) (cli-roots (? (list xext/X509Cert))) (cr-msg str)
-                        (seed str) (acc str)) -> str
+                        (seed str) (acc str) (cns i64)) -> (pair str i64) !io
   (if (fx>= i n)
-    acc
+    (cons acc cns)
     (let* ((hl (tc/tls-cipher-hash-len cipher))
+           (t0 (sys-time-ns))
            (i0 (ok! (tls/sansio-init-ch cfg seed 4096)))
+           (t1 (sys-time-ns))
            (ctx0 (car i0)) (ch1-rec (cdr i0))
            (ctx-ch
              (if (not hrr-p)
-               (cons ctx0 ch1-rec)
-               (let ((hrr-msg (mk-hrr-msg cipher 0 (mk-stateless-cookie hl ck-key (sub ch1-rec 5 (len ch1-rec))))))
-                 (match (tls/sansio-on-hs-record ctx0 cfg (tls/sansio-build-record 22 3 hrr-msg) 3 1750000000000 1750000005000 4096)
-                   ((tls/SansStepOk c-h ch2 _) (cons c-h ch2))
+               (cons (cons ctx0 ch1-rec) 0)
+               (let* ((hrr-msg (mk-hrr-msg cipher 0 (mk-stateless-cookie hl ck-key (sub ch1-rec 5 (len ch1-rec)))))
+                      (rec (tls/sansio-build-record 22 3 hrr-msg))
+                      (h0 (sys-time-ns))
+                      (st (tls/sansio-on-hs-record ctx0 cfg rec 3 1750000000000 1750000005000 4096))
+                      (h1 (sys-time-ns)))
+                 (match st
+                   ((tls/SansStepOk c-h ch2 _) (cons (cons c-h ch2) (fx- h1 h0)))
                    (_ (error "tls_arm: hrr failed"))))))
-           (ctx1 (car ctx-ch)) (ch-act (cdr ctx-ch))
+           (ctx1 (car (car ctx-ch))) (ch-act (cdr (car ctx-ch)))
            (pch (parse-ch-kex ch-act))
            (ch-msg (car pch)) (got-ck (car (cdr pch)))
            (grp (car (cdr (cdr pch)))) (cshare (cdr (cdr (cdr pch))))
@@ -307,14 +316,17 @@
                     (cat ch-msg sh-msg)))
            (ef (build-enc-flight cipher tr-sh (cdr kex-pr) cr-msg srv-der ed-key))
            (fl (cat (tls/sansio-build-record 22 3 sh-msg) (car ef)))
-           (st (tls/sansio-on-hs-record-mtls ctx1 cfg cred fl 3 1750000000000 1750000005000 4096)))
+           (t2 (sys-time-ns))
+           (st (tls/sansio-on-hs-record-mtls ctx1 cfg cred fl 3 1750000000000 1750000005000 4096))
+           (t3 (sys-time-ns)))
       (match st
         ((tls/SansStepDone ctx-rdy cfin _)
          (progn
            (must (srv-verify-cfin cipher (car (cdr ef)) (cdr (cdr ef)) cfin cli-roots) "cfin")
-           (tls/sansio-scrub-ctx! ctx-rdy)
-           (bench-tls-hs-loop (fx+ i 1) n cipher kex-pol hrr-p cfg srv-der ed-key ck-key cred cli-roots cr-msg
-             (sha256 (sub cfin 0 32)) (sub cfin 0 32))))
+           (let* ((t4 (sys-time-ns)) (_s (tls/sansio-scrub-ctx! ctx-rdy)) (t5 (sys-time-ns)))
+             (bench-tls-hs-loop (fx+ i 1) n cipher kex-pol hrr-p cfg srv-der ed-key ck-key cred cli-roots cr-msg
+               (sha256 (sub cfin 0 32)) (sub cfin 0 32)
+               (fx+ cns (fx+ (fx- t1 t0) (fx+ (cdr ctx-ch) (fx+ (fx- t3 t2) (fx- t5 t4)))))))))
         (_ (error "tls_arm: hs failed"))))))
 
 ;; Setup fixtures once outside timing, optionally warm up `wu` rounds, then run `n` TLS 1.3 handshakes.
@@ -334,12 +346,14 @@
          (cfg (tls/make-sansiocfg 1 kex-pol "bench.example" "" (list srv-der) nil 100))
          (seed0 (gen 32 53 7))
          (_wu (if (fx> wu 0)
-                (bench-tls-hs-loop 0 wu cipher kex-pol hrr-p cfg srv-der ed-key ck-key cred cli-roots cr-msg seed0 "")
-                ""))
-         (t0 (sys-time-ns))
-         (out (bench-tls-hs-loop 0 n cipher kex-pol hrr-p cfg srv-der ed-key ck-key cred cli-roots cr-msg seed0 ""))
-         (t1 (sys-time-ns)))
-    (cons (c/sha256-hex out) (f64/ (f64 (fx- t1 t0)) 1000000.0))))
+                (bench-tls-hs-loop 0 wu cipher kex-pol hrr-p cfg srv-der ed-key ck-key cred cli-roots cr-msg seed0 "" 0)
+                (cons "" 0)))
+         (out (bench-tls-hs-loop 0 n cipher kex-pol hrr-p cfg srv-der ed-key ck-key cred cli-roots cr-msg seed0 "" 0)))
+    (cons (c/sha256-hex (car out)) (f64/ (f64 (cdr out)) 1000000.0))))
+
+;; Copy a record once, as a read from a socket does (the OpenSSL arm copies it once in its transport).
+(def- receive ((wire str)) -> str
+  (strbuf-to-str (strbuf-push-str! (strbuf-new (len wire)) wire)))
 
 ;; Run n rounds of TLS 1.3 record seal + open via sansio-seal-app / sansio-open-app (full RFC 8446 record layer).
 ;; When `chk-p` is true (verify mode), asserts byte-for-byte round-trip plaintext equality on every iteration.
@@ -348,7 +362,7 @@
     (cons ctx pt)
     (match (tls/sansio-seal-app ctx pt 16645)
       ((tls/SansStepOk c1 wire _)
-       (match (tls/sansio-open-app c1 wire 16384)
+       (match (tls/sansio-open-app c1 (receive wire) 16384)
          ((tls/SansStepOk c2 out _)
           (if (and chk-p (not (equal out pt)))
             (error "tls_arm: record plaintext mismatch")
@@ -457,10 +471,10 @@
 ;; Dispatch one workload with `wu` warmup rounds and `n` timed/verified rounds: returns `(sha256-hex . elapsed-ms)`.
 (def- run-workload ((w str) (wu i64) (n i64) (chk-p bool)) -> (pair str f64) !io
   (cond
-    ((equal w "tls13_hs_x25519_aes128") (run-tls-hs wu n (tls/SANSIO-CS-AES128-GCM) 2 nil nil))
-    ((equal w "tls13_hs_pq_aes256") (run-tls-hs wu n (tls/SANSIO-CS-AES256-GCM) 1 nil nil))
-    ((equal w "tls13_hs_hrr_cookie") (run-tls-hs wu n (tls/SANSIO-CS-AES128-GCM) 2 t nil))
-    ((equal w "tls13_hs_mtls_pq") (run-tls-hs wu n (tls/SANSIO-CS-AES256-GCM) 1 nil t))
+    ((equal w "tls13_client_x25519_aes128") (run-tls-hs wu n (tls/SANSIO-CS-AES128-GCM) 2 nil nil))
+    ((equal w "tls13_client_pq_aes256") (run-tls-hs wu n (tls/SANSIO-CS-AES256-GCM) 1 nil nil))
+    ((equal w "tls13_client_hrr_cookie") (run-tls-hs wu n (tls/SANSIO-CS-AES128-GCM) 2 t nil))
+    ((equal w "tls13_client_mtls_pq") (run-tls-hs wu n (tls/SANSIO-CS-AES256-GCM) 1 nil t))
     ((equal w "tls13_rec_aes128gcm_16k") (run-tls-rec wu n (tls/SANSIO-CS-AES128-GCM) 16384 chk-p))
     ((equal w "tls13_rec_aes128gcm_1200b") (run-tls-rec wu n (tls/SANSIO-CS-AES128-GCM) 1200 chk-p))
     ((equal w "tls13_rec_aes256gcm_16k") (run-tls-rec wu n (tls/SANSIO-CS-AES256-GCM) 16384 chk-p))
@@ -472,7 +486,7 @@
 
 ;; Ordered list of all 11 TLS/QUIC/Noise workloads.
 (def- all-workloads () -> (list str)
-  (list "tls13_hs_x25519_aes128" "tls13_hs_pq_aes256" "tls13_hs_hrr_cookie" "tls13_hs_mtls_pq"
+  (list "tls13_client_x25519_aes128" "tls13_client_pq_aes256" "tls13_client_hrr_cookie" "tls13_client_mtls_pq"
         "tls13_rec_aes128gcm_16k" "tls13_rec_aes128gcm_1200b" "tls13_rec_aes256gcm_16k" "tls13_rec_chacha20_16k"
         "quic_1rtt_1200b" "quic_1rtt_16k" "noise_xx_aesgcm_10m"))
 
@@ -486,15 +500,23 @@
            (res (run-workload w 0 vn t)))
       (verify-loop (cdr ws) (cons (cat w "/" (str vn) "=" (car res)) acc)))))
 
-;; Warm up then time one steady-state workload (setup/teardown outside timing), returning elapsed ms as a string.
-(def- time-workload ((w str)) -> str !io
+;; CPUs this process may use, read back from the kernel: some containers accept a taskset request and ignore it.
+(def- cpus () -> str !fs-ro
+  (let* ((s (read-file "/proc/self/status"))
+         (k (string-find s "Cpus_allowed_list:" 0)))
+    (if (fx< k 0)
+      "unknown"
+      (sub s (fx+ k 19) (string-find s "\n" k)))))
+
+;; Warm up then time one steady-state workload (setup/teardown outside timing), returning "<elapsed ms> cpus=<list>".
+(def- time-workload ((w str)) -> str (!io !fs-ro)
   (let* ((n (iters w))
          (wu (let ((q (fx/ n 10))) (if (fx< q 1) 1 q)))
          (res (run-workload w wu n nil)))
-    (str (cdr res))))
+    (cat (str (cdr res)) " cpus=" (cpus))))
 
 ;; Benchmark arm entry point.
-(def main ((action str)) -> str !io
+(def main ((action str)) -> str (!io !fs-ro)
   (if (equal action "verify")
     (verify-loop (all-workloads) nil)
     (time-workload action)))

@@ -1,7 +1,10 @@
 /* bench/crypto/tls_baseline_openssl.c -- OpenSSL 3.5.9 libssl/libcrypto arm for the RFC 8446 TLS 1.3 SansIO,
  * RFC 9001 QUIC 1-RTT packet protection, and Noise rev 34 AESGCM benchmark suite.
  * Build: gcc -std=c11 -O3 -march=native -Wall -Wextra -Werror tls_baseline_openssl.c -o tls-openssl -lssl -lcrypto
- * Usage: tls-openssl version | tls-openssl verify | tls-openssl <workload> */
+ * Usage: tls-openssl version | tls-openssl verify | tls-openssl <workload>
+ * The tls13_client_* workloads time the client only: creating the connection, every SSL_do_handshake call and
+ * freeing it. Reading the verdict is outside the clock. The server runs between these calls, outside the clock, because the
+ * Alien arm has only a minimal server. */
 #define _POSIX_C_SOURCE 200809L
 #include <openssl/bio.h>
 #include <openssl/crypto.h>
@@ -83,12 +86,16 @@ static int vck(SSL *s, const unsigned char *c, size_t l) {
   return l == 15 && memcmp(c, "bench-cookie-v1", 15) == 0;
 }
 
-/* Drive client & server SSL objects over in-memory BIO pairs to completion (including optional SSL_stateless HRR). */
-static void drive_hs(SSL *cli, SSL *srv, int hrr) {
+/* Drive client & server SSL objects over in-memory BIO pairs to completion (including optional SSL_stateless HRR). Returns the
+ * milliseconds spent in the client. */
+static double drive_hs(SSL *cli, SSL *srv, int hrr) {
+  double cli_ms = 0.0;
   int c_done = 0, s_done = 0, st_done = !hrr;
   for (int guard = 0; guard < 64 && (!c_done || !s_done); guard++) {
     if (!c_done) {
+      double t = now_ms();
       int r = SSL_do_handshake(cli);
+      cli_ms += now_ms() - t;
       if (r == 1) c_done = 1;
       else must(SSL_get_error(cli, r) == SSL_ERROR_WANT_READ || SSL_get_error(cli, r) == SSL_ERROR_WANT_WRITE, "cli hs");
     }
@@ -103,6 +110,46 @@ static void drive_hs(SSL *cli, SSL *srv, int hrr) {
     }
   }
   must(c_done && s_done, "hs finish");
+  return cli_ms;
+}
+
+/* One-direction transport for the record workloads: a write hands over the pointer, and the read copies the record once, as
+ * a read from a socket does. The Alien arm copies each record once as well. The pointer stays valid, because every record is
+ * read before the next one is written. */
+static const char *hand_p;
+static int hand_n;
+static int hand_write(BIO *b, const char *p, int n) {
+  BIO_clear_retry_flags(b);
+  hand_p = p;
+  hand_n = n;
+  return n;
+}
+static int hand_read(BIO *b, char *p, int n) {
+  BIO_clear_retry_flags(b);
+  if (hand_n == 0) {
+    BIO_set_retry_read(b);
+    return -1;
+  }
+  if (n > hand_n) n = hand_n;
+  memcpy(p, hand_p, (size_t)n);
+  hand_p += n;
+  hand_n -= n;
+  return n;
+}
+static long hand_ctrl(BIO *b, int cmd, long l, void *p) {
+  (void)b; (void)l; (void)p;
+  return cmd == BIO_CTRL_FLUSH;
+}
+static BIO *hand_bio(void) {
+  static BIO_METHOD *m;
+  if (!m) {
+    m = BIO_meth_new(BIO_get_new_index() | BIO_TYPE_SOURCE_SINK, "handover");
+    must(m && BIO_meth_set_write(m, hand_write) && BIO_meth_set_read(m, hand_read) && BIO_meth_set_ctrl(m, hand_ctrl), "bio meth");
+  }
+  BIO *b = BIO_new(m);
+  must(b != NULL, "bio");
+  BIO_set_init(b, 1);
+  return b;
 }
 
 static double w_tls_hs(int wu, int n, const char *suite, const char *grp, int hrr, int mtls, char hex65[65]) {
@@ -141,27 +188,32 @@ static double w_tls_hs(int wu, int n, const char *suite, const char *grp, int hr
   unsigned char acc[32] = {0};
   for (int phase = 0; phase < 2; phase++) {
     int count = (phase == 0) ? wu : n;
-    double t0 = (phase == 1) ? now_ms() : 0.0;
+    double dt = 0.0;
     for (int i = 0; i < count; i++) {
-      SSL *cli = SSL_new(cctx), *srv = SSL_new(sctx);
+      SSL *srv = SSL_new(sctx);
       BIO *b1 = NULL, *b2 = NULL;
-      must(cli && srv && BIO_new_bio_pair(&b1, 65536, &b2, 65536), "pair");
-      SSL_set_bio(cli, b1, b1);
+      must(srv && BIO_new_bio_pair(&b1, 65536, &b2, 65536), "pair");
       SSL_set_bio(srv, b2, b2);
-      SSL_set_connect_state(cli);
       SSL_set_accept_state(srv);
+      double t = now_ms();
+      SSL *cli = SSL_new(cctx);
+      must(cli != NULL, "client");
+      SSL_set_bio(cli, b1, b1);
+      SSL_set_connect_state(cli);
       must(SSL_set_tlsext_host_name(cli, "bench.example"), "sni");
       must(SSL_set1_host(cli, "bench.example"), "host");
-      drive_hs(cli, srv, hrr);
+      dt += now_ms() - t;
+      dt += drive_hs(cli, srv, hrr);
       must(SSL_get_verify_result(cli) == X509_V_OK, "cli verify");
       if (mtls) must(SSL_get_verify_result(srv) == X509_V_OK, "srv verify");
       size_t fl = SSL_get_finished(cli, acc, 32);
       must(fl >= 32, "fin");
+      t = now_ms();
       SSL_free(cli);
+      dt += now_ms() - t;
       SSL_free(srv);
     }
     if (phase == 1) {
-      double dt = now_ms() - t0;
       sha256_hex(acc, 32, hex65);
       SSL_CTX_free(sctx); SSL_CTX_free(cctx);
       X509_free(scert); EVP_PKEY_free(skey);
@@ -192,6 +244,8 @@ static double w_tls_rec(int wu, int n, int chk, int plen, const char *suite, cha
   SSL_set_bio(cli, b1, b1); SSL_set_bio(srv, b2, b2);
   SSL_set_connect_state(cli); SSL_set_accept_state(srv);
   drive_hs(cli, srv, 0);
+  SSL_set0_wbio(cli, hand_bio());
+  SSL_set0_rbio(srv, hand_bio());
 
   static unsigned char buf[16384], rx[16384];
   unsigned char *cur = buf, *nxt = rx;
@@ -303,10 +357,10 @@ static double w_noise_aesgcm_10m(int wu, int n, int chk, char hex65[65]) {
 }
 
 static int iters_of(const char *w) {
-  if (strcmp(w, "tls13_hs_x25519_aes128") == 0) return 200;
-  if (strcmp(w, "tls13_hs_pq_aes256") == 0) return 200;
-  if (strcmp(w, "tls13_hs_hrr_cookie") == 0) return 200;
-  if (strcmp(w, "tls13_hs_mtls_pq") == 0) return 200;
+  if (strcmp(w, "tls13_client_x25519_aes128") == 0) return 200;
+  if (strcmp(w, "tls13_client_pq_aes256") == 0) return 200;
+  if (strcmp(w, "tls13_client_hrr_cookie") == 0) return 200;
+  if (strcmp(w, "tls13_client_mtls_pq") == 0) return 200;
   if (strcmp(w, "tls13_rec_aes128gcm_16k") == 0) return 20000;
   if (strcmp(w, "tls13_rec_aes128gcm_1200b") == 0) return 50000;
   if (strcmp(w, "tls13_rec_aes256gcm_16k") == 0) return 20000;
@@ -319,10 +373,10 @@ static int iters_of(const char *w) {
 }
 
 static double run_w(const char *w, int wu, int n, int chk, char hex65[65]) {
-  if (strcmp(w, "tls13_hs_x25519_aes128") == 0) return w_tls_hs(wu, n, "TLS_AES_128_GCM_SHA256", "X25519", 0, 0, hex65);
-  if (strcmp(w, "tls13_hs_pq_aes256") == 0) return w_tls_hs(wu, n, "TLS_AES_256_GCM_SHA384", "X25519MLKEM768", 0, 0, hex65);
-  if (strcmp(w, "tls13_hs_hrr_cookie") == 0) return w_tls_hs(wu, n, "TLS_AES_128_GCM_SHA256", "X25519", 1, 0, hex65);
-  if (strcmp(w, "tls13_hs_mtls_pq") == 0) return w_tls_hs(wu, n, "TLS_AES_256_GCM_SHA384", "X25519MLKEM768", 0, 1, hex65);
+  if (strcmp(w, "tls13_client_x25519_aes128") == 0) return w_tls_hs(wu, n, "TLS_AES_128_GCM_SHA256", "X25519", 0, 0, hex65);
+  if (strcmp(w, "tls13_client_pq_aes256") == 0) return w_tls_hs(wu, n, "TLS_AES_256_GCM_SHA384", "X25519MLKEM768", 0, 0, hex65);
+  if (strcmp(w, "tls13_client_hrr_cookie") == 0) return w_tls_hs(wu, n, "TLS_AES_128_GCM_SHA256", "X25519", 1, 0, hex65);
+  if (strcmp(w, "tls13_client_mtls_pq") == 0) return w_tls_hs(wu, n, "TLS_AES_256_GCM_SHA384", "X25519MLKEM768", 0, 1, hex65);
   if (strcmp(w, "tls13_rec_aes128gcm_16k") == 0) return w_tls_rec(wu, n, chk, 16384, "TLS_AES_128_GCM_SHA256", hex65);
   if (strcmp(w, "tls13_rec_aes128gcm_1200b") == 0) return w_tls_rec(wu, n, chk, 1200, "TLS_AES_128_GCM_SHA256", hex65);
   if (strcmp(w, "tls13_rec_aes256gcm_16k") == 0) return w_tls_rec(wu, n, chk, 16384, "TLS_AES_256_GCM_SHA384", hex65);
@@ -334,6 +388,15 @@ static double run_w(const char *w, int wu, int n, int chk, char hex65[65]) {
   return 0.0;
 }
 
+/* Print " cpus=<list>" (see print_cpus in baseline_openssl.c). */
+static void print_cpus(void) {
+  char line[4096];
+  FILE *f = fopen("/proc/self/status", "r");
+  while (f && fgets(line, sizeof line, f))
+    if (!strncmp(line, "Cpus_allowed_list:", 18)) printf(" cpus=%s", line + 18 + strspn(line + 18, " \t"));
+  if (f) fclose(f);
+}
+
 int main(int argc, char **argv) {
   if (argc != 2) die("usage: tls-openssl version|verify|<workload>");
   if (strcmp(argv[1], "version") == 0) {
@@ -341,7 +404,7 @@ int main(int argc, char **argv) {
     return 0;
   }
   static const char *ws[11] = {
-    "tls13_hs_x25519_aes128", "tls13_hs_pq_aes256", "tls13_hs_hrr_cookie", "tls13_hs_mtls_pq",
+    "tls13_client_x25519_aes128", "tls13_client_pq_aes256", "tls13_client_hrr_cookie", "tls13_client_mtls_pq",
     "tls13_rec_aes128gcm_16k", "tls13_rec_aes128gcm_1200b", "tls13_rec_aes256gcm_16k", "tls13_rec_chacha20_16k",
     "quic_1rtt_1200b", "quic_1rtt_16k", "noise_xx_aesgcm_10m"
   };
@@ -359,6 +422,7 @@ int main(int argc, char **argv) {
   int wu = n / 10;
   if (wu < 1) wu = 1;
   double dt = run_w(argv[1], wu, n, 0, hx);
-  printf("%.3f\n", dt);
+  printf("%.3f", dt);
+  print_cpus();
   return 0;
 }
