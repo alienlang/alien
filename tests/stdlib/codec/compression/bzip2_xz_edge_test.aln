@@ -5,6 +5,7 @@
 (import compress.bzip2_bwt :as bwt)
 (import compress.bzip2_rle :as brle)
 (import compress.bzip2_decode :as bzd)
+(import compress.bzip2_encode :as bze)
 (import compress.xz :as xz)
 (import compress.xz_wire :as w)
 (import compress.lzma :as lz)
@@ -665,6 +666,27 @@
          (cap1-u (fx= (u8-vec-u56-at du1 0) 0)))
     (and ok-s cap1-s ok-u cap1-u)))
 
+;; Fills n bytes from the fixed-seed generator with skewed values, so runs, short and long MTF ranks all occur.
+(def- skewed-bytes ((n i64) (x i64) (out !strbuf)) -> str
+  (if (fx= n 0) (strbuf-to-str out)
+    (let ((y (rng x)))
+      (skewed-bytes (fx- n 1) y (strbuf-push-byte! out (fxand (fxshr y 8) (fxshr 255 (fxand y 7))))))))
+
+;; Round-trips one block past the 2^20 packed suffix-array limit, which only a direct encode-block-range caller can ask for.
+(def- bzip-oversized-block () -> bool
+  (let ((s (b/repeat-pattern (skewed-bytes 5000 2463534242 (strbuf-new 5000)) 1100000)))
+    (match (bze/encode-block-range s (i64-vec-make 1 0) 0 1 2000000 2000000 4000000 (bb/crc-table (len s)))
+      ((res/Err _) nil)
+      ((res/Ok r)
+       (let* ((pend (car (cdr r))) (bc (fxand pend 63)) (last (fxshl (fxshr pend 6) (fx- 32 bc)))
+              (wire (cat (car r) (bytes-byte (fxshr last 24)) (bytes-byte (fxand (fxshr last 16) 255))
+                         (bytes-byte (fxand (fxshr last 8) 255)) (bytes-byte (fxand last 255)))))
+         (match (bzd/parse-block wire 80 2000000)
+           ((bzd/ParsedErr _) nil)
+           ((bzd/ParsedOk data orig _ end _)
+            (and (fx> (len data) 1048576) (fx= end (fx+ (fx- (fxshl (len wire) 3) 32) bc))
+                 (equal (brle/decode (bwt/inverse data orig) nil 1100000) (res/Ok s))))))))))
+
 ;; Verifies wide >8 MiB BWT streams with real RLE1 4-byte runs, cap-1 rejection, truncation, and buffer growth.
 (def- bzip-bwt-wide-rle1 () -> bool
   (let* ((z1 (bytes-byte 0))
@@ -757,6 +779,7 @@
         ((not (lzma-range-wrap)) "LZMA range 61-bit wraparound regression")
         ((not (bzip-rle-dual-edges)) "Bzip2 RLE1/dual-BWT edge failure")
         ((not (bzip-lzma-forged-edges)) "Bzip2 RLE/BWT or LZMA forged-props edge failure")
+        ((not (bzip-oversized-block)) "Bzip2 oversized packed-SA block regression")
         ((not (bzip-bwt-wide-8m)) "Bzip2 wide >8 MiB BWT inversion regression")
         ((not (bzip-bwt-wide-rle1)) "Bzip2 wide >8 MiB RLE1 regression")
         ((not (bzip-meet-fallback)) "Bzip2 bidirectional cycle-meet fallback regression")
