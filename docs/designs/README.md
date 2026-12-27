@@ -74,7 +74,7 @@ Canonical live doc: [`../games.md`](../games.md)
 
 - [`alien-games-design.md`](games/alien-games-design.md) (formerly `docs/ALIEN-GAMES-DESIGN.md`)
 
-## Mobile Media & Codecs (`docs/designs/media/`, 12 docs)
+## Mobile Media & Codecs (`docs/designs/media/`, 13 docs)
 
 Canonical live doc: [`../media.md`](../media.md)
 
@@ -90,6 +90,7 @@ Canonical live doc: [`../media.md`](../media.md)
 - [`alien-mobile-media-w7-addendum.md`](media/alien-mobile-media-w7-addendum.md) (formerly `docs/ALIEN-MOBILE-MEDIA-W7-ADDENDUM.md`)
 - [`alien-mobile-media-w8-addendum.md`](media/alien-mobile-media-w8-addendum.md) (formerly `docs/ALIEN-MOBILE-MEDIA-W8-ADDENDUM.md`)
 - [`alien-mobile-media-w9-addendum.md`](media/alien-mobile-media-w9-addendum.md) (formerly `docs/ALIEN-MOBILE-MEDIA-W9-ADDENDUM.md`)
+- [`zstd-dict-compression-intake.md`](media/zstd-dict-compression-intake.md) -- Intake for opt-in Pure-Alien RFC 8878 dictionary compression (draft v2, under design review).
 
 ## Alien-ML & GPU (`docs/designs/ml/`, 24 docs)
 
