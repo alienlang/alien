@@ -1052,10 +1052,10 @@
            (if (null der) (res/Err (pem-err-msg -10))
              (res/Ok (u8-vec-copy-str (u8-vec-make (len der) 0) 0 der))))))))
 
-  ;; Like `pem-decode-checked`, for private keys. Treated as public: the labels, line structure, padding, the bytes that
-  ;; are not data characters, and the outcome. Where a block has several faults, the message may name another one of
-  ;; them. Work and memory depend on the text up to the end of the block, not on what follows it, and never reach past
-  ;; max-pem.
+  ;; Like `pem-decode-checked`, for private keys. Treated as public: the labels, line structure, padding, the position
+  ;; and value of any byte that is not a data character, and the outcome. Where a block has several faults, the message
+  ;; may name another one of them. Work and memory depend on the text up to the end of the block, not on what follows
+  ;; it, and reach at most 8 bytes past max-pem.
   (def pem-decode-secret-checked ((buf &u8-vec) (pos i64) (end i64) (flags i64)
                                   (allowed-label-mask i64) (max-pem i64) (max-der i64)) -> (res/Result u8-vec str)
     (let ((bs (pem-find-begin buf pos end flags max-pem max-der)))
