@@ -35,18 +35,22 @@
       ((fx< k end) (fill-fast-range (i64-vec-set tab k e) (fx+ k 1) end e))
       (t tab)))
 
-  ;; Populates fused table slots at tab[1312..] for all 2^sz extra-bit combinations v in 0..(1<<sz)-1.
-  (def- fill-fused-vals ((tab !i64-vec) (cd i64) (l i64) (r i64) (sz i64) (v i64) (vlim i64)) -> !i64-vec
-    (if (fx>= v vlim)
+  ;; Writes adjacent fused entries whose decoded coefficients increase by one.
+  (def- fill-fused-span ((tab !i64-vec) (lo i64) (end i64) (step i64) (ent i64)) -> !i64-vec
+    (if (fx>= lo end)
       tab
-      (let* ((tot (fx+ l sz))
-             (sh (fx- 10 tot))
-             (pref (fxor (fxshl cd sz) v))
-             (lo (fx+ 1312 (fxshl pref sh)))
-             (hi (fx+ lo (fxshl 1 sh)))
-             (ext (if (fx< v (fxshl 1 (fx- sz 1))) (fx+ v (fx+ (fxshl -1 sz) 1)) v))
-             (ent (fxor (fxor tot 32) (fxor (fxshl r 6) (fxshl (fx+ ext 2048) 10)))))
-        (fill-fused-vals (fill-fast-range tab lo hi ent) cd l r sz (fx+ v 1) vlim))))
+      (let ((hi (fx+ lo step)))
+        (fill-fused-span (fill-fast-range tab lo hi ent) hi end step (fx+ ent 1024)))))
+
+  ;; Splits the extra-bit combinations into negative and positive magnitudes at the JPEG sign bit.
+  (def- fill-fused-vals ((tab !i64-vec) (lo i64) (hi i64) (l i64) (r i64) (sz i64)) -> !i64-vec
+    (let* ((total (fx+ l sz))
+           (step (fxshl 1 (fx- 10 total)))
+           (mid (fxshr (fx+ lo hi) 1))
+           (base (fxor (fxor total 32) (fxor (fxshl r 6) (fxshl 2048 10))))
+           (neg (fx+ base (fxshl (fx- 1 (fxshl 1 sz)) 10)))
+           (pos (fx+ base (fxshl 1 (fx+ sz 9)))))
+      (fill-fused-span (fill-fused-span tab lo mid step neg) mid hi step pos)))
 
   ;; Fills standard (0..1023) and fused (1312..2335) fast-table entries for cnt codes of length l (1..10).
   (def- fill-fast-len ((tab !i64-vec) (tc i64) (l i64) (cd i64) (idx i64) (cnt i64)) -> !i64-vec
@@ -65,7 +69,7 @@
                 ((and (fx= tc 0) (fx= sz 0))
                  (fill-fast-range t1 (fx+ 1312 lo) (fx+ 1312 hi) (fxor (fxor l 32) (fxshl 2048 10))))
                 ((and (fx> sz 0) (fx<= sz 11) (fx<= (fx+ l sz) 10))
-                 (fill-fused-vals t1 cd l r sz 0 (fxshl 1 sz)))
+                 (fill-fused-vals t1 (fx+ 1312 lo) (fx+ 1312 hi) l r sz))
                 (t (fill-fast-range t1 (fx+ 1312 lo) (fx+ 1312 hi) (fxor (fxshl sym 6) l))))))
         (fill-fast-len t2 tc l (fx+ cd 1) (fx+ idx 1) (fx- cnt 1)))))
 

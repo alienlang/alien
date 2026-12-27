@@ -1528,6 +1528,23 @@
           (and (fx= (img/image-width im) w) (fx= (img/image-height im) h) (fx= (img/image-channels im) och)
                (u8-vec-eq-range (img/image-bytes im) 0 (vec-ref sto 0) 0 (fx* (fx* w h) och)))))))))
 
+;; Checks the largest legal index and first illegal index at each position in the span.
+(def- check-pal8-threshold-lanes ((row !u8-vec) (pn i64) (i i64)) -> bool
+  (if (fx= i 17)
+    t
+    (let (((bad !u8-vec) (u8-vec-set row i pn)))
+      (and (not (pg/palette-span-valid? bad 2 17 pn))
+           (check-pal8-threshold-lanes (u8-vec-set bad i (fx- pn 1)) pn (fx+ i 1))))))
+
+;; Covers every palette size, two seven-byte loads, a scalar tail, and out-of-span bytes.
+(def- check-pal8-thresholds ((pn i64)) -> bool
+  (if (fx= pn 256)
+    (pg/palette-span-valid? (u8-vec-make 18 255) 2 17 pn)
+    (let (((row !u8-vec) (u8-vec-fill (u8-vec-make 18 255) 2 15 (fx- pn 1))))
+      (and (pg/palette-span-valid? row 2 17 pn)
+           (check-pal8-threshold-lanes row pn 2)
+           (check-pal8-thresholds (fx+ pn 1))))))
+
 ;; Verifies odd widths 1..33 Pal8 + tRNS across all 5 filters (both pn=37 and pn=256).
 (def- check-pal8-odd-widths ((ws (list i64))) -> bool
   (if (null ws)
@@ -2171,6 +2188,7 @@
     ((not (test-w4b-unfilter-u8)) "FAIL: test-w4b-unfilter-u8")
     ((not (test-wide-row-64k)) "FAIL: test-wide-row-64k")
     ((not (test-pal8-fast-path)) "FAIL: test-pal8-fast-path")
+    ((not (check-pal8-thresholds 1)) "FAIL: check-pal8-thresholds")
     ((not (test-r5-zlib-stack-and-bounds)) "FAIL: test-r5-zlib-stack-and-bounds")
     ((not (test-chunked-inflate-stack-safe)) "FAIL: test-chunked-inflate-stack-safe")
     ((not (test-empty-and-dup-trns)) "FAIL: test-empty-and-dup-trns")

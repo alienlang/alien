@@ -28,7 +28,8 @@
   ;; Compacts occupied histogram buckets into dense i64-vec dense[0..m) while recording bucket keys in occ[0..m).
   (def- compact-occ ((hist i32-vec) (dense !i64-vec) (occ !i32-vec) (i i64) (m i64) (first i64)) -> (values i64-vec i64 i32-vec i64)
     (if (fx= i 4096)
-      (bind ((pal i64-vec) (npal i64)) (select dense m (i64-vec-make 256 0) first)
+      (bind ((pal i64-vec) (npal i64))
+        (select (heapify! dense (fx- (fxshr m 1) 1) m) m (i64-vec-make 256 0) first)
         (values pal npal occ m))
       (let ((c (i32-vec-ref hist i)))
         (if (fx= c 0)
@@ -36,26 +37,43 @@
           (compact-occ hist (i64-vec-set dense m (fxor (fxshl c 24) (i32-vec-ref hist (fx+ i 4096))))
                        (i32-vec-set occ m i) (fx+ i 1) (fx+ m 1) first)))))
 
-  ;; Finds the most-populated remaining bucket by count (RGB and ascending bin break ties), returning (values best v).
-  (def- popular ((hist &i64-vec) (m i64) (i i64) (best i64) (v i64)) -> (values i64 i64)
-    (if (fx= i m)
-      (values best v)
-      (let ((x (i64-vec-ref hist i)))
-        (if (fx> x v) (popular hist m (fx+ i 1) i x) (popular hist m (fx+ i 1) best v)))))
+  ;; Pushes a hole down a max-heap until the packed count and RGB key fits.
+  (def- sift-down! ((heap !i64-vec) (i i64) (n i64) (v i64)) -> !i64-vec
+    (let ((left (fx+ (fxshl i 1) 1)))
+      (if (fx>= left n)
+        (i64-vec-set heap i v)
+        (let* ((right (fx+ left 1))
+               (lv (i64-vec-ref heap left))
+               (rv (if (fx< right n) (i64-vec-ref heap right) 0))
+               (hi (if (fx> rv lv) right left))
+               (hv (if (fx> rv lv) rv lv)))
+          (if (fx<= hv v)
+            (i64-vec-set heap i v)
+            (sift-down! (i64-vec-set heap i hv) hi n v))))))
+
+  ;; Builds a max-heap bottom-up in linear time over the occupied buckets.
+  (def- heapify! ((heap !i64-vec) (i i64) (n i64)) -> !i64-vec
+    (if (fx< i 0)
+      heap
+      (let ((v (i64-vec-ref heap i)))
+        (heapify! (sift-down! heap i n v) (fx- i 1) n))))
 
   ;; Duplicates a real opaque entry to pad unused palette entries without introducing colors.
   (def- pad-palette ((pal !i64-vec) (n i64)) -> i64-vec
     (cond ((or (fx= n 0) (fx= n 256)) pal)
           (t (pad-palette (i64-vec-set pal n (i64-vec-ref pal (fx- n 1))) (fx+ n 1)))))
 
-  ;; Fills the palette from the most popular bins, returning (values padded-palette distinct-count) in O(1) stack.
-  (def- select ((hist !i64-vec) (m i64) (pal !i64-vec) (count i64)) -> (values i64-vec i64)
-    (if (fx= count 256)
-      (values pal 256)
-      (bind ((best i64) (v i64)) (popular hist m 0 0 0)
-        (if (fx= v 0)
-          (values (pad-palette pal count) count)
-          (select (i64-vec-set hist best 0) m (i64-vec-set pal count (fxand v 16777215)) (fx+ count 1))))))
+  ;; Pops only the buckets that fit the palette, in descending count then RGB order.
+  ;; Distinct buckets have distinct representative RGB values, so packed keys cannot tie.
+  (def- select ((heap !i64-vec) (n i64) (pal !i64-vec) (count i64)) -> (values i64-vec i64)
+    (cond
+      ((fx= count 256) (values pal count))
+      ((fx= n 0) (values (pad-palette pal count) count))
+      (t (let* ((v (i64-vec-ref heap 0))
+                (last (fx- n 1))
+                (tail (i64-vec-ref heap last)))
+           (select (if (fx= last 0) heap (sift-down! heap 0 last tail))
+                   last (i64-vec-set pal count (fxand v 16777215)) (fx+ count 1))))))
 
   ;; Insertion-sorts a single entry v (packed (orig_idx << 24) | rgb, keyed by low-byte R) into spal[0..j].
   (def- sort-ins ((spal !i64-vec) (j i64) (v i64) (vr i64)) -> !i64-vec
