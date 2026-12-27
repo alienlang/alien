@@ -3187,7 +3187,12 @@ All major subsystem and formal-verification runners support parallel execution a
   - **Parallelism & Tier Knobs:** `CC`
 - **`make test-touch`:**
   - **Runner / Behavior:** `tests/touch/run_touch_tests.aln` (consolidated mobile VM/AOT/Wasm32/MVC suite) plus `make test-touch-kit`
-  - **Parallelism & Tier Knobs:** none
+  - **Host sources:** [`tests/touch/host_sources_test.aln`](../tests/touch/host_sources_test.aln) compiles the Swift, Kotlin and Java
+    files under `ext` and `examples`, one module at a time. A new file must be added to its list. Java and Kotlin see
+    `android-35/android.jar` in `$ANDROID_HOME`, or stubs without it. Compose is always a stub, Swift branches for Darwin are
+    only parsed, and so are the three files that need UIKit or SwiftUI; `--apple` type-checks those on macOS.
+  - **Parallelism & Tier Knobs:** `ALIEN_REQUIRE_HOST_COMPILERS=1` fails on a missing `javac`, `kotlinc` or its Compose plugin,
+    `swiftc`, timer or `android.jar` instead of skipping (CI)
 - **`make test-touch-kit`:**
   - **Runner / Behavior:** `tests/touch_kit/run_touch_kit_tests.aln` (AlienTouch Kit opt-in UI & App Services unit, parity, zero-bloat, and Web companion adapter suite)
   - **Parallelism & Tier Knobs:** none

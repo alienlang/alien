@@ -1064,7 +1064,9 @@ jobs:
               ;;
             7)
               echo "::group::make test-touch"
-              if ! ALIEN_TOUCH_SLOW_HOST=1 make test-touch; then FAILED+=("test-touch"); fi
+              # The runner image has kotlinc, swiftc, JDK 21 and Android SDK 35, so here host_sources_test must compile
+              # every Swift, Kotlin and Java host file.
+              if ! ALIEN_TOUCH_SLOW_HOST=1 ALIEN_REQUIRE_HOST_COMPILERS=1 make test-touch; then FAILED+=("test-touch"); fi
               echo "::endgroup::"
               echo "::group::make test-touch-native-codegen"
               if ! make test-touch-native-codegen; then FAILED+=("test-touch-native-codegen"); fi
@@ -1626,6 +1628,14 @@ jobs:
           fi
           swift test --disable-sandbox --package-path "$pkg" | tee swift-test.txt
           grep -F 'Executed 1 test, with 0 failures' swift-test.txt
+
+      # This step was written without a Mac to try it on. Remove continue-on-error after its first green run.
+      - name: Type-check the Swift host files that need UIKit or SwiftUI
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          build/alien-run --lib-dir lib tests/touch/host_sources_test.aln --apple
 
       - name: Apple Silicon NEON/SDOT parity and Metal shader compile
         shell: bash

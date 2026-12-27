@@ -1,0 +1,213 @@
+;;; tests/touch/host_source_stubs.aln -- Signatures of the Android and Compose classes that host_sources_test.aln compiles
+;;; against where it has no Android SDK. CI has one, and uses these only for Compose.
+;;; The Android SDK leaf suite writes the android.* classes that it also runs (test_android_sdk_leaf_s.aln --stubs).
+;;; `java-patches` makes those as strict as the platform, and the rest adds what only other host files use. Bodies do
+;;; nothing: the files are compiled and never run. Every signature and constant here is the one of Android 15; what the
+;;; leaf suite needs for its own runs, such as public constructors and fields, stays looser than the platform.
+
+(module host_source_stubs
+  (export java-patches java-members java-classes compose-runtime compose-ui)
+
+  ;; Texts to replace in the classes of the leaf suite, as (file old new). A text that is not there is an error.
+  (def java-patches () -> (list (list str))
+    (list
+      (list "android/animation/Animator.java" "public class" "public abstract class")
+      (list "android/animation/ObjectAnimator.java" "public class" "public final class")
+      (list "android/content/res/AssetManager.java" "public class" "public final class")
+      (list "android/content/res/Configuration.java" "public class" "public final class")
+      (list "android/graphics/Bitmap.java" "public class" "public final class")
+      (list "android/graphics/Outline.java" "public class" "public final class")
+      (list "android/os/Bundle.java" "public class" "public final class")
+      (list "android/view/MotionEvent.java" "public class" "public final class")
+      (list "android/view/ViewOutlineProvider.java" "public class" "public abstract class")
+      (list "android/view/ViewOutlineProvider.java" "= new ViewOutlineProvider()" "= null")
+      (list "android/view/Window.java" "public class" "public abstract class")
+      (list "android/view/inputmethod/InputMethodManager.java" "public class" "public final class")
+      (list "android/widget/CompoundButton.java" "public class" "public abstract class")
+      (list "android/content/Context.java" "public class Context {" "public abstract class Context {")
+      (list "android/app/Instrumentation.java" "new Context()" "new Context() {}")
+      (list "android/app/Activity.java" "new OnBackInvokedDispatcher()" "null")
+      (list "android/app/Dialog.java" "new OnBackInvokedDispatcher()" "null")
+      (list "android/graphics/Bitmap.java" "public Bitmap(int w, int h)" "Bitmap(int w, int h)")
+      (list "android/graphics/drawable/Drawable.java" "public class Drawable" "public abstract class Drawable")
+      (list "android/graphics/drawable/Drawable.java" "public void setColorFilter(ColorFilter f) {}" "public abstract void setColorFilter(ColorFilter f);")
+      (list "android/graphics/drawable/Drawable.java" "public void setAlpha(int a) {}" "public abstract void setAlpha(int a);")
+      (list "android/widget/ImageView.java" "new Drawable()" "new android.graphics.drawable.ColorDrawable(0)")))
+
+  ;; The members that every concrete Drawable has to define.
+  (def- drawable-members () -> str
+    (cat "public void draw(android.graphics.Canvas c) {} public void setAlpha(int a) {} @Deprecated public int getOpacity() { return 0; }\n"
+         "public void setColorFilter(android.graphics.ColorFilter f) {}"))
+
+  ;; Members for the classes of the leaf suite, as (file . members).
+  (def java-members () -> (list (pair str str))
+    (list
+      (cons "android/R.java" "public static final class layout { public static final int simple_spinner_item = 0x01090008, simple_spinner_dropdown_item = 0x01090009; }")
+      (cons "android/content/Context.java"
+        (cat "public static final int MODE_PRIVATE = 0; public static final String VIBRATOR_SERVICE = \"vibrator\", CLIPBOARD_SERVICE = \"clipboard\";\n"
+             "public Object getSystemService(String n) { return null; } public void startActivity(Intent i) {}\n"
+             "public SharedPreferences getSharedPreferences(String n, int mode) { return null; } public java.io.File getDataDir() { return null; }"))
+      (cons "android/content/Intent.java"
+        (cat "public static final String ACTION_SEND = \"android.intent.action.SEND\";\n"
+             "public static final String EXTRA_TEXT = \"android.intent.extra.TEXT\", EXTRA_SUBJECT = \"android.intent.extra.SUBJECT\";\n"
+             "public static final int FLAG_ACTIVITY_NEW_TASK = 0x10000000;\n"
+             "public Intent() {} public Intent(String a) {} public Intent(String a, android.net.Uri u) {}\n"
+             "public Intent addFlags(int f) { return this; } public Intent setType(String t) { return this; }\n"
+             "public Intent putExtra(String k, String v) { return this; } public static Intent createChooser(Intent i, CharSequence t) { return i; }"))
+      (cons "android/net/Uri.java"
+        "public static Uri parse(String s) { return null; } public abstract String getHost(); public abstract String getPath();")
+      (cons "android/app/Activity.java" "protected void onPause() {} protected void onResume() {} public boolean onTouchEvent(android.view.MotionEvent e) { return false; }")
+      (cons "android/os/Handler.java"
+        "public final boolean postAtTime(Runnable r, long ms) { return true; } public final boolean postAtFrontOfQueue(Runnable r) { return true; }")
+      (cons "android/util/TypedValue.java"
+        (cat "public static final int COMPLEX_UNIT_DIP = 1, COMPLEX_UNIT_SP = 2;\n"
+             "public static float applyDimension(int unit, float v, DisplayMetrics m) { return v; }"))
+      (cons "android/graphics/Color.java" "public static int argb(int a, int r, int g, int b) { return 0; }")
+      (cons "android/graphics/Typeface.java" "public static final Typeface MONOSPACE = DEFAULT;")
+      (cons "android/graphics/Rect.java" "public final int width() { return 0; } public final int height() { return 0; }")
+      (cons "android/graphics/Canvas.java" "public void drawRoundRect(RectF r, float x, float y, Paint p) {}")
+      (cons "android/graphics/Paint.java"
+        (cat "public enum Style { FILL, STROKE, FILL_AND_STROKE } public void setStyle(Style s) {} public void setStrokeWidth(float w) {}\n"
+             "public void setColor(int c) {} public void setAlpha(int a) {} public ColorFilter setColorFilter(ColorFilter f) { return f; }"))
+      (cons "android/graphics/drawable/Drawable.java"
+        "public final android.graphics.Rect getBounds() { return null; } public abstract void draw(android.graphics.Canvas c); @Deprecated public abstract int getOpacity();")
+      (cons "android/graphics/drawable/ColorDrawable.java" (drawable-members))
+      (cons "android/graphics/drawable/GradientDrawable.java" (drawable-members))
+      (cons "android/view/MotionEvent.java" "public final float getX() { return 0; } public final float getY() { return 0; }")
+      (cons "android/view/ViewGroup.java" "@Override protected abstract void onLayout(boolean c, int l, int t, int r, int b);")
+      (cons "android/widget/FrameLayout.java" "@Override protected void onLayout(boolean c, int l, int t, int r, int b) {}")
+      (cons "android/widget/ProgressBar.java" "public void setMax(int m) {} public void setProgress(int p) {}")
+      (cons "android/view/View.java"
+        (cat "public interface OnKeyListener { boolean onKey(View v, int k, KeyEvent e); } public void setOnKeyListener(OnKeyListener l) {}\n"
+             "public void bringToFront() {}\n"
+             "public final <T extends View> T findViewWithTag(Object tag) { return null; } public android.content.res.Resources getResources() { return null; }\n"
+             "public boolean onTouchEvent(MotionEvent e) { return false; }"))
+      (cons "android/widget/TextView.java" "public void setTextSize(float sp) {} public void setEllipsize(android.text.TextUtils.TruncateAt w) {}")))
+
+  ;; Whole classes, as (file . text after the package line).
+  (def java-classes () -> (list (pair str str))
+    (list
+      (cons "android/content/SharedPreferences.java"
+        (cat "public interface SharedPreferences {\n  String getString(String k, String d); int getInt(String k, int d); long getLong(String k, long d); boolean contains(String k); Editor edit();\n"
+             "  interface Editor { Editor putString(String k, String v); Editor putInt(String k, int v); Editor putLong(String k, long v); Editor remove(String k); boolean commit(); void apply(); }\n}\n"))
+      (cons "android/content/ClipData.java" "public class ClipData { ClipData() {} public static ClipData newPlainText(CharSequence l, CharSequence t) { return null; } }\n")
+      (cons "android/content/ClipboardManager.java" "public class ClipboardManager { ClipboardManager() {} public void setPrimaryClip(ClipData c) {} }\n")
+      (cons "android/text/TextUtils.java" "public class TextUtils { TextUtils() {} public enum TruncateAt { START, MIDDLE, END, MARQUEE } }\n")
+      (cons "android/util/Base64.java"
+        (cat "public class Base64 {\n  Base64() {}\n  public static final int NO_WRAP = 2;\n  public static String encodeToString(byte[] b, int f) { return null; }\n"
+             "  public static byte[] decode(String s, int f) { return null; }\n}\n"))
+      (cons "android/os/Vibrator.java"
+        "public abstract class Vibrator { Vibrator() {} public abstract boolean hasVibrator(); @Deprecated public void vibrate(long ms) {} public void vibrate(VibrationEffect e) {} }\n")
+      (cons "android/os/VibrationEffect.java"
+        "public abstract class VibrationEffect { VibrationEffect() {} public static final int DEFAULT_AMPLITUDE = -1; public static VibrationEffect createOneShot(long ms, int a) { return null; } }\n")
+      (cons "android/security/keystore/KeyProperties.java"
+        (cat "public abstract class KeyProperties {\n  private KeyProperties() {}\n  public static final String KEY_ALGORITHM_AES = \"AES\", BLOCK_MODE_GCM = \"GCM\", ENCRYPTION_PADDING_NONE = \"NoPadding\";\n"
+             "  public static final int PURPOSE_ENCRYPT = 1, PURPOSE_DECRYPT = 2;\n}\n"))
+      (cons "android/security/keystore/KeyGenParameterSpec.java"
+        (cat "public final class KeyGenParameterSpec implements java.security.spec.AlgorithmParameterSpec {\n  KeyGenParameterSpec() {}\n  public static final class Builder {\n"
+             "    public Builder(String a, int p) {} public Builder setBlockModes(String... m) { return this; }\n"
+             "    public Builder setEncryptionPaddings(String... p) { return this; } public KeyGenParameterSpec build() { return null; }\n  }\n}\n"))
+      (cons "android/graphics/PixelFormat.java" "public class PixelFormat { public static final int TRANSLUCENT = -3; }\n")
+      (cons "android/graphics/RectF.java"
+        "public class RectF { public RectF(Rect r) {} public final float width() { return 0; } public final float height() { return 0; } public void inset(float x, float y) {} }\n")
+      (cons "android/widget/LinearLayout.java"
+        (cat "import android.content.Context;\npublic class LinearLayout extends android.view.ViewGroup {\n  public static final int HORIZONTAL = 0, VERTICAL = 1;\n"
+             "  public LinearLayout(Context c) { super(c); }\n  public void setOrientation(int o) {} public void setGravity(int g) {}\n"
+             "  @Override protected void onLayout(boolean c, int l, int t, int r, int b) {}\n"
+             "  public static class LayoutParams extends android.view.ViewGroup.MarginLayoutParams {\n"
+             "    public LayoutParams(int w, int h) { super(w, h); } public LayoutParams(int w, int h, float weight) { super(w, h); }\n  }\n}\n"))
+      (cons "android/widget/Button.java" "public class Button extends TextView { public Button(android.content.Context c) { super(c); } }\n")
+      (cons "android/widget/SeekBar.java"
+        (cat "public class SeekBar extends ProgressBar {\n  public SeekBar(android.content.Context c) { super(c); }\n"
+             "  public interface OnSeekBarChangeListener { void onProgressChanged(SeekBar s, int p, boolean u); void onStartTrackingTouch(SeekBar s); void onStopTrackingTouch(SeekBar s); }\n"
+             "  public void setOnSeekBarChangeListener(OnSeekBarChangeListener l) {}\n}\n"))
+      (cons "android/window/OnBackInvokedDispatcher.java"
+        (cat "public interface OnBackInvokedDispatcher {\n  int PRIORITY_DEFAULT = 0, PRIORITY_OVERLAY = 1000000;\n"
+             "  void registerOnBackInvokedCallback(int p, OnBackInvokedCallback c);\n  void unregisterOnBackInvokedCallback(OnBackInvokedCallback c);\n}\n"))
+      (cons "android/database/DataSetObserver.java" "public abstract class DataSetObserver {}\n")
+      (cons "android/widget/Adapter.java"
+        (cat "import android.database.DataSetObserver;\nimport android.view.*;\npublic interface Adapter {\n"
+             "  void registerDataSetObserver(DataSetObserver o); void unregisterDataSetObserver(DataSetObserver o);\n"
+             "  int getCount(); Object getItem(int i); long getItemId(int i); boolean hasStableIds(); boolean isEmpty();\n"
+             "  View getView(int i, View v, ViewGroup g); int getItemViewType(int i); int getViewTypeCount();\n}\n"))
+      (cons "android/widget/SpinnerAdapter.java"
+        "import android.view.*;\npublic interface SpinnerAdapter extends Adapter { View getDropDownView(int i, View v, ViewGroup g); }\n")
+      (cons "android/widget/ArrayAdapter.java"
+        (cat "import android.database.DataSetObserver;\nimport android.view.*;\npublic class ArrayAdapter<T> implements SpinnerAdapter {\n"
+             "  public void registerDataSetObserver(DataSetObserver o) {} public void unregisterDataSetObserver(DataSetObserver o) {}\n"
+             "  public int getCount() { return 0; } public T getItem(int i) { return null; } public long getItemId(int i) { return 0; }\n"
+             "  public boolean hasStableIds() { return false; } public boolean isEmpty() { return true; }\n"
+             "  public View getView(int i, View v, ViewGroup g) { return v; } public View getDropDownView(int i, View v, ViewGroup g) { return v; }\n"
+             "  public int getItemViewType(int i) { return 0; } public int getViewTypeCount() { return 1; }\n  public ArrayAdapter(android.content.Context c, int layout, java.util.List<T> items) {}\n"
+             "  public void setDropDownViewResource(int id) {}\n}\n"))
+      (cons "android/widget/AdapterView.java"
+        (cat "public abstract class AdapterView<T extends Adapter> extends android.view.ViewGroup {\n  public AdapterView(android.content.Context c) { super(c); }\n"
+             "  @Override protected void onLayout(boolean c, int l, int t, int r, int b) {}\n"
+             "  public Object getItemAtPosition(int i) { return null; } public void setOnItemSelectedListener(OnItemSelectedListener l) {}\n"
+             "  public interface OnItemSelectedListener { void onItemSelected(AdapterView<?> p, android.view.View v, int i, long id); void onNothingSelected(AdapterView<?> p); }\n}\n"))
+      (cons "android/widget/Spinner.java"
+        (cat "public class Spinner extends AdapterView<SpinnerAdapter> {\n  public Spinner(android.content.Context c) { super(c); }\n"
+             "  public void setAdapter(SpinnerAdapter a) {} public void setSelection(int i, boolean animate) {} public void setSelection(int i) {}\n}\n"))
+      ;; Audio and OpenGL classes of the game host.
+      (cons "android/media/AudioAttributes.java"
+        (cat "public final class AudioAttributes {\n  AudioAttributes() {}\n  public static final int USAGE_GAME = 14, CONTENT_TYPE_SONIFICATION = 4;\n  public static class Builder {\n"
+             "    public Builder setUsage(int u) { return this; } public Builder setContentType(int t) { return this; } public AudioAttributes build() { return null; }\n  }\n}\n"))
+      (cons "android/media/AudioFormat.java"
+        (cat "public final class AudioFormat {\n  AudioFormat() {}\n  public static final int CHANNEL_OUT_MONO = 4, ENCODING_PCM_16BIT = 2;\n  public static class Builder {\n"
+             "    public Builder setEncoding(int e) { return this; } public Builder setSampleRate(int r) { return this; }\n"
+             "    public Builder setChannelMask(int m) { return this; } public AudioFormat build() { return null; }\n  }\n}\n"))
+      (cons "android/media/AudioTrack.java"
+        (cat "public class AudioTrack {\n  AudioTrack() {}\n  public static final int MODE_STREAM = 1, STATE_INITIALIZED = 1, PLAYSTATE_PLAYING = 3, WRITE_NON_BLOCKING = 1;\n"
+             "  public static int getMinBufferSize(int rate, int mask, int enc) { return 0; } public int getState() { return 0; } public int getPlayState() { return 0; }\n"
+             "  public void play() {} public void pause() {} public void stop() {} public void release() {}\n"
+             "  public int write(short[] d, int off, int n, int mode) { return 0; }\n  public static class Builder {\n"
+             "    public Builder setAudioAttributes(AudioAttributes a) { return this; } public Builder setAudioFormat(AudioFormat f) { return this; }\n"
+             "    public Builder setBufferSizeInBytes(int n) { return this; } public Builder setTransferMode(int m) { return this; } public AudioTrack build() { return null; }\n  }\n}\n"))
+      (cons "javax/microedition/khronos/egl/EGLConfig.java" "public abstract class EGLConfig {}\n")
+      (cons "javax/microedition/khronos/opengles/GL10.java" "public interface GL10 {}\n")
+      (cons "android/opengl/GLSurfaceView.java"
+        (cat "import javax.microedition.khronos.egl.EGLConfig;\nimport javax.microedition.khronos.opengles.GL10;\n"
+             "public class GLSurfaceView extends android.view.View {\n  public static final int RENDERMODE_CONTINUOUSLY = 1;\n  public GLSurfaceView(android.content.Context c) { super(c); }\n"
+             "  public interface Renderer { void onSurfaceCreated(GL10 g, EGLConfig c); void onSurfaceChanged(GL10 g, int w, int h); void onDrawFrame(GL10 g); }\n"
+             "  public void setEGLContextClientVersion(int v) {} public void setEGLConfigChooser(int r, int g, int b, int a, int d, int s) {}\n"
+             "  public void setRenderer(Renderer r) {} public void setRenderMode(int m) {} public void queueEvent(Runnable r) {} public void onPause() {} public void onResume() {}\n}\n"))))
+
+  ;; The declarations that the Compose compiler plugin looks up, and those of AlienComposeBridge.kt. The plugin wants them
+  ;; compiled, so they are a module of their own.
+  (def compose-runtime () -> (list (pair str str))
+    (list
+      (cons "Runtime.kt"
+        (cat "package androidx.compose.runtime\n@Retention(AnnotationRetention.BINARY)\n"
+             "@Target(AnnotationTarget.FUNCTION, AnnotationTarget.TYPE, AnnotationTarget.TYPE_PARAMETER, AnnotationTarget.PROPERTY_GETTER)\n"
+             "annotation class Composable\nannotation class ComposableTarget(val applier: String)\nannotation class Stable\nannotation class StableMarker\n"
+             "object ComposeVersion { const val version: Int = 12000 }\ninterface MutableState<T> { var value: T }\n"
+             "fun <T> mutableStateOf(value: T): MutableState<T> = TODO()\nval currentComposer: Composer @Composable get() = TODO()\n"
+             "interface ScopeUpdateScope { fun updateScope(block: (Composer, Int) -> Unit) }\ninterface Composer {\n  val skipping: Boolean\n"
+             "  fun startRestartGroup(key: Int): Composer\n  fun endRestartGroup(): ScopeUpdateScope?\n  fun startReplaceGroup(key: Int)\n  fun endReplaceGroup()\n"
+             "  fun startReplaceableGroup(key: Int)\n  fun endReplaceableGroup()\n  fun startMovableGroup(key: Int, dataKey: Any?)\n  fun endMovableGroup()\n"
+             "  fun startDefaults()\n  fun endDefaults()\n  fun skipCurrentGroup()\n  fun skipToGroupEnd()\n  fun joinKey(left: Any?, right: Any?): Any\n"
+             "  fun changed(value: Any?): Boolean\n  fun changedInstance(value: Any?): Boolean\n  fun rememberedValue(): Any?\n"
+             "  fun updateRememberedValue(value: Any?)\n  fun shouldExecute(parametersChanged: Boolean, flags: Int): Boolean\n}\n"
+             "fun sourceInformation(composer: Composer, sourceInformation: String) {}\n"
+             "fun sourceInformationMarkerStart(composer: Composer, key: Int, sourceInformation: String) {}\nfun sourceInformationMarkerEnd(composer: Composer) {}\n"
+             "fun isTraceInProgress(): Boolean = false\nfun traceEventStart(key: Int, dirty1: Int, dirty2: Int, info: String) {}\nfun traceEventEnd() {}\n"
+             "fun updateChangedFlags(flags: Int): Int = flags\n"))
+      (cons "Internal.kt"
+        (cat "package androidx.compose.runtime.internal\nimport androidx.compose.runtime.Composer\nannotation class StabilityInferred(val parameters: Int)\n"
+             "annotation class FunctionKeyMeta(val key: Int, val startOffset: Int, val endOffset: Int)\ninterface ComposableLambda\n"
+             "fun composableLambda(composer: Composer, key: Int, tracked: Boolean, block: Any): ComposableLambda = TODO()\n"
+             "fun composableLambdaInstance(key: Int, tracked: Boolean, block: Any): ComposableLambda = TODO()\n"
+             "fun rememberComposableLambda(key: Int, tracked: Boolean, block: Any, composer: Composer?, changed: Int): ComposableLambda = TODO()\n"))))
+
+  ;; The other Compose and AndroidX declarations of AlienComposeBridge.kt, as (file . text).
+  (def compose-ui () -> (list (pair str str))
+    (list
+      (cons "Platform.kt"
+        (cat "package androidx.compose.ui.platform\nimport androidx.compose.runtime.Composable\ninterface ViewCompositionStrategy {\n"
+             "  object DisposeOnDetachedFromWindowOrReleasedFromPool : ViewCompositionStrategy\n}\n"
+             "class ComposeView(context: android.content.Context) : android.view.ViewGroup(context) {\n"
+             "  override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {}\n"
+             "  fun setViewCompositionStrategy(strategy: ViewCompositionStrategy) {}\n  fun setContent(content: @Composable () -> Unit) {}\n  fun disposeComposition() {}\n}\n"))
+      (cons "Lifecycle.kt" "package androidx.lifecycle\ninterface LifecycleOwner\nfun android.view.View.findViewTreeLifecycleOwner(): LifecycleOwner? = null\n")
+      (cons "SavedState.kt"
+        "package androidx.savedstate\ninterface SavedStateRegistryOwner\nfun android.view.View.findViewTreeSavedStateRegistryOwner(): SavedStateRegistryOwner? = null\n"))))

@@ -540,6 +540,10 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   ones under Wine and compares exit status, standard output and standard error. It groups differences by signature and
   shrinks the first case of each group. A fixed seed set runs in `make test-mt` when Wine is installed. One known
   difference stays out of that set: stock `spawn` does not work on Windows yet.
+- **CI compiles the Swift, Kotlin and Java host files of the mobile SDKs and examples.** No required check covered 19 of them.
+  Java and Kotlin are checked against Android 15 and the class library of Java 8. Three Swift files that need UIKit or
+  SwiftUI are only parsed on Linux. A [new test](../tests/touch/host_sources_test.aln) fails for a host file that it does
+  not list.
 - **The mobile database SDKs build and shut down again.** `AlienDB.kt` called a function that does not exist, so no
   Android app could compile it. On iOS, shutting down one of two open databases and releasing it freed its native
   shell twice and crashed. Two new suites compile the SDK files with `kotlinc` and `swiftc`; they skip without them.
