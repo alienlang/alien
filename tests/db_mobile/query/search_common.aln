@@ -1,0 +1,302 @@
+;;; Search test search common.
+
+(module search_common
+  (import result :as res)
+  (import common_util :as _cu)
+  (import db.types :as dbt)
+  (import db_mobile.search_norm :as sn)
+  (import db_mobile.search_util :as su)
+  (import db_mobile.search :as sr)
+  (import db_mobile.search_merge :as smg)
+  (import db_mobile.search_measure :as sme)
+  (import db_mobile.search_seg :as sseg)
+  (import db_mobile.search_view :as sv)
+  (import db_mobile.search_attach :as sa)
+
+  (export chk err-code StepRes make-stepres stepres-ok stepres-idx stepres-om oracle-query hits-bit-eq-oracle-p query-matches-oracle-p mk-sdef mk-doc put-step del-step rep-str i64-eq-list big-tok)
+
+
+  ;; Fail-closed assertion helper.
+  (def chk ((_name str) (ok bool)) -> bool ok)
+
+  ;; Extract SearchErr code (0 when Ok).
+  (def (err-code a) ((r (res/Result a sr/SearchErr))) -> i64
+    (match r ((res/Ok _) 0) ((res/Err e) (sr/search-err-code e))))
+
+  ;; Explicit step result carrying ok? flag so an unexpected search-put error can never be silently dropped.
+  (struct StepRes (ok bool) (idx sr/SearchIndex) (om (map i64 (vec dbt/DbVal))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Independent Brute-Force Oracle (section 7.7: shares ONLY search_norm!)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Independent prefix byte comparison loop (100% tail-recursive).
+  (def- o-pref-loop ((s str) (p str) (i i64) (np i64)) -> bool
+    (cond ((fx>= i np) t) ((not (fx= (char-code-at s i) (char-code-at p i))) nil) (t (o-pref-loop s p (fx+ i 1) np))))
+
+  ;; Independent prefix predicate.
+  (def- o-has-pref ((s str) (p str)) -> bool (if (fx< (len s) (len p)) nil (o-pref-loop s p 0 (len p))))
+
+  ;; Count token frequencies in one field independently (100% tail-recursive).
+  (def- o-count-toks ((ts (list sn/SearchToken)) (m (map str i64))) -> (map str i64)
+    (if (null ts)
+      m
+      (let* ((t0 (sn/searchtoken-text (car ts)))
+             (c (if (has m t0) (get m t0) 0)))
+        (o-count-toks (cdr ts) (put m t0 (fx+ c 1))))))
+
+  ;; Tokenize field col of row independently, returning `(decoded-len . term-tf-map)`.
+  (def- o-field-info ((row (vec dbt/DbVal)) (ci i64)) -> (pair i64 (map str i64))
+    (match (vec-ref row ci)
+      ((dbt/DbText s)
+       (match (sn/tokenize-text s)
+         ((res/Ok toks) (cons (sn/norm-decode (sn/norm-encode (len toks))) (o-count-toks toks (map))))
+         ((res/Err _) (cons 0 (map)))))
+      (_ (cons 0 (map)))))
+
+  ;; Independent decoded field-length sum for field f across all live rows in oracle map om (tail-rec).
+  (def- o-sum-field-lens ((pks (list i64)) (om (map i64 (vec dbt/DbVal))) (ci i64) (acc i64)) -> i64
+    (if (null pks)
+      acc
+      (let ((dl (car (o-field-info (get om (car pks)) ci))))
+        (o-sum-field-lens (cdr pks) om ci (fx+ acc dl)))))
+
+  ;; True iff any search field of row contains exact term tm (100% tail-recursive).
+  (def- o-doc-has-term-f ((row (vec dbt/DbVal)) (fs (vec sr/FieldSpec)) (i i64) (nf i64) (tm str)) -> bool
+    (if (fx>= i nf)
+      nil
+      (let ((m (cdr (o-field-info row (sr/fieldspec-col-idx (vec-ref fs i))))))
+        (if (has m tm) t (o-doc-has-term-f row fs (fx+ i 1) nf tm)))))
+
+  ;; Independent live document frequency n_t of exact term tm across all rows in om (tail-rec).
+  (def- o-term-df ((pks (list i64)) (om (map i64 (vec dbt/DbVal))) (fs (vec sr/FieldSpec)) (tm str) (acc i64)) -> i64
+    (if (null pks)
+      acc
+      (let ((hit (o-doc-has-term-f (get om (car pks)) fs 0 (vec-len fs) tm)))
+        (o-term-df (cdr pks) om fs tm (if hit (fx+ acc 1) acc)))))
+
+  ;; Independent BM25 score(tm, row) summing ascending fields 0..nf-1 (tail-rec).
+  (def- o-score-term ((row (vec dbt/DbVal)) (fs (vec sr/FieldSpec)) (avgs (vec f64)) (idf f64) (tm str)
+                      (f i64) (nf i64) (acc f64)) -> f64
+    (if (fx>= f nf)
+      acc
+      (let* ((fi (o-field-info row (sr/fieldspec-col-idx (vec-ref fs f))))
+             (dl (car fi)) (tmap (cdr fi)))
+        (if (not (has tmap tm))
+          (o-score-term row fs avgs idf tm (fx+ f 1) nf acc)
+          (let* ((tf (get tmap tm))
+                 (w (sr/fieldspec-weight (vec-ref fs f)))
+                 (sc (match (sn/bm25-field-score w idf tf dl (vec-ref avgs f)) ((res/Ok v) v) ((res/Err _) 0.0))))
+            (o-score-term row fs avgs idf tm (fx+ f 1) nf (f64+ acc sc)))))))
+
+  ;; Add keys matching prefix pref into acc map (100% tail-recursive).
+  (def- o-add-pref-keys ((ks (list str)) (pref str) (acc (map str bool))) -> (map str bool)
+    (if (null ks)
+      acc
+      (o-add-pref-keys (cdr ks) pref (if (o-has-pref (car ks) pref) (put acc (car ks) t) acc))))
+
+  ;; Collect all distinct terms in row across all fields matching prefix pref (tail-rec).
+  (def- o-doc-pref-terms ((row (vec dbt/DbVal)) (fs (vec sr/FieldSpec)) (i i64) (nf i64) (pref str)
+                          (acc (map str bool))) -> (list str)
+    (if (fx>= i nf)
+      (map-keys acc)
+      (let ((m (cdr (o-field-info row (sr/fieldspec-col-idx (vec-ref fs i))))))
+        (o-doc-pref-terms row fs (fx+ i 1) nf pref (o-add-pref-keys (map-keys m) pref acc)))))
+
+  ;; Independent MAX score over matching prefix terms in row (tail-rec).
+  (def- o-score-pref-max ((pks-all (list i64)) (om (map i64 (vec dbt/DbVal))) (row (vec dbt/DbVal))
+                          (fs (vec sr/FieldSpec)) (avgs (vec f64)) (n-live i64) (ts (list str))
+                          (has-b bool) (best f64)) -> f64
+    (if (null ts)
+      (if has-b best 0.0)
+      (let* ((tm (car ts))
+             (df (o-term-df pks-all om fs tm 0))
+             (idf (match (sn/bm25-idf n-live df) ((res/Ok v) v) ((res/Err _) 0.0)))
+             (sc (o-score-term row fs avgs idf tm 0 (vec-len fs) 0.0))
+             (nb (if (or (not has-b) (f64> sc best)) sc best)))
+        (o-score-pref-max pks-all om row fs avgs n-live (cdr ts) t nb))))
+
+  ;; Evaluate one doc against all query tokens in order; returns (matched? . score) (tail-rec).
+  (def- o-eval-doc ((pks-all (list i64)) (om (map i64 (vec dbt/DbVal))) (row (vec dbt/DbVal)) (fs (vec sr/FieldSpec))
+                    (avgs (vec f64)) (n-live i64) (toks (list sn/SearchToken)) (ends-sep bool) (all-pref bool)
+                    (acc f64)) -> (pair bool f64)
+    (if (null toks)
+      (cons t acc)
+      (let* ((tk (car toks))
+             (tstr (sn/searchtoken-text tk))
+             (cplen (sn/searchtoken-cp-len tk))
+             (is-pref (or all-pref (and (null (cdr toks)) (not ends-sep)))))
+        (if (not is-pref)
+          (if (not (o-doc-has-term-f row fs 0 (vec-len fs) tstr))
+            (cons nil 0.0)
+            (let* ((df (o-term-df pks-all om fs tstr 0))
+                   (idf (match (sn/bm25-idf n-live df) ((res/Ok v) v) ((res/Err _) 0.0)))
+                   (sc (o-score-term row fs avgs idf tstr 0 (vec-len fs) 0.0)))
+              (o-eval-doc pks-all om row fs avgs n-live (cdr toks) ends-sep all-pref (f64+ acc sc))))
+          (let ((mts (o-doc-pref-terms row fs 0 (vec-len fs) tstr (map))))
+            (if (null mts)
+              (cons nil 0.0)
+              (let ((sc (if (fx< cplen 3) 0.0 (o-score-pref-max pks-all om row fs avgs n-live mts nil 0.0))))
+                (o-eval-doc pks-all om row fs avgs n-live (cdr toks) ends-sep all-pref (f64+ acc sc)))))))))
+
+  ;; Oracle decoded-sum for default static rank (tail-rec).
+  (def- o-decoded-sum ((row (vec dbt/DbVal)) (fs (vec sr/FieldSpec)) (i i64) (nf i64) (acc i64)) -> i64
+    (if (fx>= i nf)
+      acc
+      (o-decoded-sum row fs (fx+ i 1) nf (fx+ acc (car (o-field-info row (sr/fieldspec-col-idx (vec-ref fs i))))))))
+
+  ;; Oracle hit entry with static rank data for sorting.
+  (struct OHit (pk i64) (score f64) (has-rk bool) (rk i64) (dsum i64))
+
+  ;; Compare two OHits identically to section 7.3/7.4.
+  (def- o-cmp-hit ((a OHit) (b OHit) (rks sr/StaticRankSpec)) -> i64
+    (cond
+      ((f64> (ohit-score a) (ohit-score b)) -1)
+      ((f64< (ohit-score a) (ohit-score b)) 1)
+      (t
+       (let ((rc
+               (cond
+                 ((sr/staticrankspec-has-col rks)
+                  (cond
+                    ((and (not (ohit-has-rk a)) (not (ohit-has-rk b))) 0)
+                    ((not (ohit-has-rk a)) 1)
+                    ((not (ohit-has-rk b)) -1)
+                    ((fx= (ohit-rk a) (ohit-rk b)) 0)
+                    ((sr/staticrankspec-desc rks) (if (fx> (ohit-rk a) (ohit-rk b)) -1 1))
+                    (t (if (fx< (ohit-rk a) (ohit-rk b)) -1 1))))
+                 ((fx< (ohit-dsum a) (ohit-dsum b)) -1)
+                 ((fx> (ohit-dsum a) (ohit-dsum b)) 1)
+                 (t 0))))
+         (cond
+           ((not (fx= rc 0)) rc)
+           ((fx< (ohit-pk a) (ohit-pk b)) -1)
+           ((fx> (ohit-pk a) (ohit-pk b)) 1)
+           (t 0))))))
+
+  ;; Prepend reversed OHit list onto tail (100% tail-recursive).
+  (def- o-rev-app ((rev (list OHit)) (tail (list OHit))) -> (list OHit)
+    (if (null rev) tail (o-rev-app (cdr rev) (cons (car rev) tail))))
+
+  ;; Insert one OHit into sorted oracle hit list (100% tail-recursive).
+  (def- o-ins-hit ((h OHit) (xs (list OHit)) (rks sr/StaticRankSpec) (acc (list OHit))) -> (list OHit)
+    (cond
+      ((null xs) (reverse (cons h acc)))
+      ((fx<= (o-cmp-hit h (car xs) rks) 0) (o-rev-app acc (cons h xs)))
+      (t (o-ins-hit h (cdr xs) rks (cons (car xs) acc)))))
+
+  ;; Sort OHit list for the small test oracle (100% tail-recursive).
+  (def- o-sort-hits ((xs (list OHit)) (rks sr/StaticRankSpec) (acc (list OHit))) -> (list OHit)
+    (if (null xs) acc (o-sort-hits (cdr xs) rks (o-ins-hit (car xs) acc rks nil))))
+
+  ;; Build per-field avglen vector for oracle map om (100% tail-recursive).
+  (def- o-build-avgs ((pks (list i64)) (om (map i64 (vec dbt/DbVal))) (fs (vec sr/FieldSpec)) (n i64)
+                      (i i64) (nf i64) (out (vec f64))) -> (vec f64)
+    (if (fx>= i nf)
+      out
+      (let* ((s (o-sum-field-lens pks om (sr/fieldspec-col-idx (vec-ref fs i)) 0))
+             (avg (if (fx<= n 0) 0.0 (f64/ (f64 s) (f64 n)))))
+        (o-build-avgs pks om fs n (fx+ i 1) nf (vec-set out i avg)))))
+
+  ;; Collect matching oracle OHits across all live PKs (100% tail-recursive).
+  (def- o-collect-hits ((pks (list i64)) (pks-all (list i64)) (om (map i64 (vec dbt/DbVal))) (sd sr/SearchDef)
+                        (avgs (vec f64)) (n i64) (toks (list sn/SearchToken)) (ends-sep bool) (all-pref bool)
+                        (acc (list OHit))) -> (list OHit)
+    (if (null pks)
+      acc
+      (let* ((pk (car pks)) (row (get om pk))
+             (fs (sr/searchdef-fields sd))
+             (rks (sr/searchdef-rank sd))
+             (ev (o-eval-doc pks-all om row fs avgs n toks ends-sep all-pref 0.0)))
+        (if (not (car ev))
+          (o-collect-hits (cdr pks) pks-all om sd avgs n toks ends-sep all-pref acc)
+          (let* ((has-rk (and (sr/staticrankspec-has-col rks)
+                              (match (vec-ref row (sr/staticrankspec-col-idx rks)) ((dbt/DbInt _) t) (_ nil))))
+                 (rk-v (if has-rk (match (vec-ref row (sr/staticrankspec-col-idx rks)) ((dbt/DbInt v) v) (_ 0)) 0))
+                 (ds (o-decoded-sum row fs 0 (vec-len fs) 0)))
+            (o-collect-hits (cdr pks) pks-all om sd avgs n toks ends-sep all-pref
+                            (cons (make-ohit pk (cdr ev) has-rk rk-v ds) acc)))))))
+
+  ;; Take top k OHits (100% tail-recursive).
+  (def- o-take-ohits ((xs (list OHit)) (k i64) (acc (list OHit))) -> (list OHit)
+    (if (or (null xs) (fx<= k 0)) (reverse acc) (o-take-ohits (cdr xs) (fx- k 1) (cons (car xs) acc))))
+
+  ;; Complete independent oracle query returning top-k OHits.
+  (def oracle-query ((om (map i64 (vec dbt/DbVal))) (sd sr/SearchDef) (q str) (k i64) (all-pref bool)) -> (list OHit)
+    (match (sn/tokenize-query q)
+      ((res/Err _) nil)
+      ((res/Ok tq)
+       (let* ((toks (sn/tokenizedquery-tokens tq))
+              (pks (map-keys om))
+              (n (len pks)))
+         (if (or (null toks) (fx= n 0))
+           nil
+           (let* ((fs (sr/searchdef-fields sd))
+                  (avgs (o-build-avgs pks om fs n 0 (vec-len fs) (vec-make (vec-len fs) 0.0)))
+                  (hs (o-collect-hits pks pks om sd avgs n toks (sn/tokenizedquery-ends-with-sep tq) all-pref nil))
+                  (sorted (o-sort-hits hs (sr/searchdef-rank sd) nil)))
+             (o-take-ohits sorted k nil)))))))
+
+  ;; Assert exact BIT-FOR-BIT (`= (f64->bits a) (f64->bits b)`) equality between SearchHit list and oracle OHit list!
+  (def hits-bit-eq-oracle-p ((got (list sr/SearchHit)) (want (list OHit))) -> bool
+    (cond
+      ((and (null got) (null want)) t)
+      ((or (null got) (null want)) nil)
+      (t (let ((g (car got)) (w (car want)))
+           (if (and (fx= (sr/searchhit-pk g) (ohit-pk w))
+                    (= (f64->bits (sr/searchhit-score g)) (f64->bits (ohit-score w))))
+             (hits-bit-eq-oracle-p (cdr got) (cdr want))
+             nil)))))
+
+  ;; Helper: assert search-query matches independent oracle BIT-FOR-BIT!
+  (def query-matches-oracle-p ((idx sr/SearchIndex) (om (map i64 (vec dbt/DbVal))) (sd sr/SearchDef)
+                                (q str) (k i64) (all-pref bool)) -> bool
+    (match (sr/search-query idx q (sr/make-searchopts k all-pref 1) nil)
+      ((res/Err _) nil)
+      ((res/Ok qr) (hits-bit-eq-oracle-p (sr/searchqueryresult-hits qr) (oracle-query om sd q k all-pref)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Fixtures & Test Groups
+  ;; ---------------------------------------------------------------------------
+
+  ;; Build 2-field SearchDef (col 1 title weight 2.5, col 2 body weight 1.0) with nullable i64 rank col 3.
+  (def mk-sdef ((has-rk bool) (rk-desc bool)) -> sr/SearchDef
+    (let* ((fs (vec-set (vec-set (vec-make 2 (sr/make-fieldspec 1 2.5)) 0 (sr/make-fieldspec 1 2.5))
+                        1 (sr/make-fieldspec 2 1.0)))
+           (rk (sr/make-staticrankspec has-rk 3 rk-desc)))
+      (sr/make-searchdef 1 1 fs rk)))
+
+  ;; Build 4-column row `(pk, title, body, rank-val)`.
+  (def mk-doc ((pk i64) (title dbt/DbVal) (body dbt/DbVal) (rk dbt/DbVal)) -> (vec dbt/DbVal)
+    (vec-set (vec-set (vec-set (vec-set (vec-make 4 (dbt/DbNull)) 0 (dbt/DbInt pk)) 1 title) 2 body) 3 rk))
+
+  ;; Put doc into BOTH SearchIndex and oracle map, propagating ok? so errors are never silently masked.
+  (def put-step ((st StepRes) (pk i64) (row (vec dbt/DbVal))) -> StepRes
+    (if (not (stepres-ok st))
+      st
+      (match (sr/search-put (stepres-idx st) pk row t)
+        ((res/Ok i1) (make-stepres t i1 (put (stepres-om st) pk row)))
+        ((res/Err _) (make-stepres nil (stepres-idx st) (stepres-om st))))))
+
+  ;; Delete pk from BOTH SearchIndex and oracle map, propagating ok?.
+  (def del-step ((st StepRes) (pk i64)) -> StepRes
+    (if (not (stepres-ok st))
+      st
+      (make-stepres t (sr/search-delete (stepres-idx st) pk) (del (stepres-om st) pk))))
+
+  ;; Repeat string `s` n times into a str (100% tail-recursive).
+  (def rep-str ((s str) (n i64) (sb !strbuf)) -> str
+    (if (fx<= n 0) (strbuf-to-str sb) (rep-str s (fx- n 1) (strbuf-push-str! sb s))))
+
+  ;; Compare two i64 lists for equality (tail-rec).
+  (def i64-eq-list ((a (list i64)) (b (list i64))) -> bool
+    (cond ((and (null a) (null b)) t) ((or (null a) (null b)) nil)
+          ((fx= (car a) (car b)) (i64-eq-list (cdr a) (cdr b))) (t nil)))
+
+  ;; Group 1: Def/arg/UTF-8/unavailable validation, empty queries, exact multi-field BM25 bit-for-bit equality,
+  ;; fold-v1 ligatures, combining marks, multi-byte UTF-8 (Greek & CJK) 1/2/3-cp prefixes, weight 0 & 1000,
+  ;; all-NULL docs (avglen=0), and high-token norm quantization (2001 tokens -> norm byte 159).
+
+  (def big-tok ((i i64) (sb !strbuf)) -> str
+    (let (((s1 !strbuf) (strbuf-push-byte! sb (fx+ 98 (fxmod i 24)))))
+      (if (fx< i 24) (strbuf-to-str s1) (big-tok (fx/ i 24) s1))))
+)

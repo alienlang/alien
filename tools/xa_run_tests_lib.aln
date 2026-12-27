@@ -378,7 +378,8 @@
       "lib/game/replay.aln" "tests/game/replay_test.aln"
       "tests/db_mobile/host/jni_leaf_unit_driver.aln"
       "tests/db_mobile/host/packaged_consumer_jni_mocks.aln"
-      "tests/db_mobile/host/packaged_consumer_jni_driver.aln"))
+      "tests/db_mobile/host/packaged_consumer_jni_driver.aln"
+      "tests/db_mobile/query/search_common.aln" "tests/db_mobile/query/search_cases_a.aln" "tests/db_mobile/query/search_cases_b.aln" "tests/db_mobile/query/search_cases_c.aln" "tests/db_mobile/query/search_cases_d.aln" "tests/db_mobile/posix_fixtures_b/h.aln" "tests/db_mobile/posix_fixtures_b/n_bridge.aln" "tests/db_mobile/posix_fixtures_b/n_wb.aln"))
 
   ;; Formatter manifest for test sources in the runner's original order; every entry is a path string passed to alien-fmt.
   (def xrt-fmt-check-test-files () -> (list str)
