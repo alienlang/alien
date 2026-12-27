@@ -450,6 +450,15 @@
                "3aeca96a")
           (cat "f6a00f76e9751f253fb6ba9b4f8ad6f4d1841eb7e6b6ce5b55ff99d7a7322b886ea96cf72ea5c0e725f3a545"
                "dbc8466c") nil)
+        (make-p384case "small x(R), r = x(R) + p - n (r + n < 2^384)" (cat "04ee4447d8ffa9059b5c22a821bf5ba40b4fd1dbbf26417eaa4b8cbe5794c5a4ff1b67796c512c943c6699bf"
+               "cbdf169f97679a90604b6c4c749c7b0b19e8002d3d04346f25cfdeaf8e2e59dcb1b7b6a5cc503ec688ee0d25"
+               "40b6bf4cf6992c3890")
+          (cat "151359729f962564351efc2d1629dd2e4f338ec766b7e2e08be3d67ef3c959ef352594a9bbbb0a565a3c8591"
+               "557a6d27")
+          (cat "000000000000000000000000000000000000000000000000389cb27e0bc8d21fa7e5f2563bcd86a4740f0f8c"
+               "9c6d942b")
+          (cat "000000000000000000000000000000000000000000000000389cb27e0bc8d21fa7e5f2563bcd86a4740f0f8c"
+               "9c6d942b") nil)
         (make-p384case "x(R) >= n, r + 1" (cat "04b53573fb8ad6160c9b27b68a02732ae02bed8b7cdc8f86b5d7e4815374d57d0af8fcc40e4d50b209bb9ffa"
                "728995a159ab6c829ca9f85210225a2d135eaf3d9fac5d9194687b118f93d09a81ef00edcc09efb112b16b7a"
                "5bd5ca68691a13b851")
