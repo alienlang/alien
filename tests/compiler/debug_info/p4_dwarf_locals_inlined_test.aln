@@ -1066,6 +1066,37 @@
                                  (and (fx= (car rt) 0) (fx>= (car xat) 1) (fx= (cdr xat) 0))
                                  (cat "abstract=" (cat (str (car xat)) (cat " line1=" (str (cdr xat))))))))))))))
 
+;; A `u64` shift count is an exact integer reduced modulo 64, so one past the fixnum range reaches AIR-L as a
+;; BigInt `imm-i`. The `-g` locals scan looks for the fixnum tag `l.shl 3` in that same instruction stream, and it
+;; must not read such a count as a fixnum. Public definitions keep the shift alive through inlining.
+(def- test-bigint-shift-g ((cli str) (work str)) -> i64 (!io !fs !exec !try)
+  (let* ((src (sh/path-join work "bigint_shift.aln"))
+         (plain (sh/path-join work "bigint_shift_O2"))
+         (dbg (sh/path-join work "bigint_shift_O2_g"))
+         (dbg1 (sh/path-join work "bigint_shift_O1_g"))
+         (a64 (sh/path-join work "bigint_shift_a64_g"))
+         (wasm (sh/path-join work "bigint_shift_g.wasm"))
+         (_ (write-file src
+              (cat "(def dw-shl-big ((x i64)) (u64-shl x 12345678901234567890))\n"
+                   "(def dw-shl-edge ((x i64)) (u64-shl x 1152921504606846976))\n"
+                   "(def dw-shl-neg ((x i64)) (u64-shl x -1152921504606846977))\n"
+                   "(def main () (list (dw-shl-big 3) (dw-shl-edge 3) (dw-shl-neg 3)))\n")))
+         (rp (run-cmd (list cli "--file" src "--bin" plain "-O2")))
+         (rd (run-cmd (list cli "--file" src "--bin" dbg "-O2" "-g")))
+         (rd1 (run-cmd (list cli "--file" src "--bin" dbg1 "-O1" "-g")))
+         (ra (run-cmd (list cli "--target" "aarch64-linux" "--file" src "--bin" a64 "-O2" "-g")))
+         (rw (run-cmd (list cli "--target" "wasm32-wasi" "--file" src "--out-obj" wasm "-O2" "-g")))
+         (run (if (fx= (car rd) 0) (run-cmd (list dbg "--call" "main")) (cons 1 ""))))
+    (fx+ (chk "BigInt u64 shift counts build at -O1/-O2 -g with 0-byte loaded drift"
+              (and (fx= (car rp) 0) (fx= (car rd) 0) (fx= (car rd1) 0) (elf-loaded-eq-p plain dbg))
+              (cat (cdr rp) (cat (cdr rd) (cdr rd1))))
+         (fx+ (chk "BigInt u64 shift counts keep their modulo-64 result under -g"
+                   (and (fx= (car run) 0) (equal (cdr run) "(786432 3 9223372036854775808)\n"))
+                   (cdr run))
+              (chk "BigInt u64 shift counts build for AArch64 and Wasm32 at -O2 -g"
+                   (and (fx= (car ra) 0) (fx= (car rw) 0))
+                   (cat (cdr ra) (cdr rw)))))))
+
 ;; Entry point: create isolated temp workspace and verify locals + inlined frames on all 3 targets.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
   (let* ((cwd0 (sh/cwd))
@@ -1091,7 +1122,8 @@
                                                     (test-n2-fpr-overwrite cli lib work dd objd))
                                                (fx+ (fx+ (test-n3-jt-join cli lib work dd objd)
                                                          (test-n4-fused-len-gdb cli lib work dd gdb))
-                                                    (test-n5-dwarf-soundness cli work dd objd))))))))))))
+                                                    (fx+ (test-n5-dwarf-soundness cli work dd objd)
+                                                         (test-bigint-shift-g cli work)))))))))))))
     (if (fx= fails 0)
       (progn (print "p4-dwarf-locals-inlined: ALL PASS") 0)
       (progn (print (cat "p4-dwarf-locals-inlined: " (cat (str fails) " check(s) failed"))) 1))))
