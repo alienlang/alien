@@ -1228,6 +1228,8 @@
           (mem-str-p lo
             (list "makefile" "gnumakefile" "lib/non_aln_scope.aln" "lib/topic-folders"
                   "lib/devtools/ci_coverage.aln"
+                  "tools/xao_linker/xa_xao_build.aln" "tools/xao_linker/xa_xao_build_b.aln"
+                  "tools/xao_linker/xa_xao_cli.aln"
                   "tools/scripts/check_pre_push.aln" "tools/scripts/bisect_perf_guard.aln"
                   "tools/scripts/check-lean-extraction.aln" "tools/scripts/check-test-hygiene.aln"
                   "tools/scripts/check-ml-rt-size.aln" "tools/scripts/check-oss-hygiene.aln"
