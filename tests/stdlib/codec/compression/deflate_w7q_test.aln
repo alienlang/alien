@@ -2,7 +2,8 @@
 ;;; Covers rle1-run! coalesced dist==1 RLE inflate (Mode 0/1, C1 literal-pair aliasing, RLE-to-checked-refill
 ;;; handoff, exact error tags, -into! and -into-ctx! APIs), compacted copy-flat-match! (dist 1..16 overlaps),
 ;;; windowed >256 KiB remainders, unified bc0 chain-search/l6-search-leaf/l6-search-slow EOF 274B boundary,
-;;; and 0-BCE scan-chunk-bin!/tj-ext-shared/search-h3 golden bit-identity parity across L4/L5/L6/L9.
+;;; 0-BCE scan-chunk-bin!/tj-ext-shared/search-h3 golden bit-identity parity across L4/L5/L6/L9, and L2..L6 generic
+;;; hash-chain golden streams (ring wrap, distance limits, literal skipping, every match length, input tails, epochs).
 
 (import deflate :as z)
 (import result :as r)
@@ -312,6 +313,98 @@
          (err-is (z/deflate-decompress-limit rle-trunc 0) "deflate: output exceeds limit")
          (into-err-is (z/deflate-decompress-into! rle-trunc (u8-vec-make 0 0) 0) -1 "deflate: output exceeds limit"))))
 
+;; Appends k letters derived from word seed w.
+(def- word-go ((w i64) (k i64) (sb !strbuf)) -> !strbuf
+  (if (fx<= k 0) sb
+    (let ((x (fxand (fx+ (fx* w 1664525) 1013904223) 2147483647)))
+      (word-go x (fx- k 1) (strbuf-push-byte! sb (fx+ 97 (fxmod (fxshr x 11) 26)))))))
+
+;; Generates at least n bytes of pseudo-English, words of 2 to 9 letters from a 512-word vocabulary.
+(def- words ((n i64) (st i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb)
+    (let* ((nx (fxand (fx+ (fx* st 1103515245) 12345) 2147483647))
+           (w (fxand (fx* (fxand (fxshr nx 13) 511) 48271) 1048575)) (k (fx+ 2 (fxand w 7))))
+      (words (fx- n (fx+ k 1)) nx (strbuf-push-byte! (word-go w k sb) 32)))))
+
+;; Generates n bytes over a 64-letter alphabet, like base64: few matches, but too compressible to store.
+(def- b64ish ((n i64) (st i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb)
+    (let ((nx (fxand (fx+ (fx* st 1103515245) 12345) 2147483647)))
+      (b64ish (fx- n 1) nx (strbuf-push-byte! sb (fx+ 48 (fxand (fxshr nx 16) 63)))))))
+
+;; Appends a copy of every length k..258 from scattered places in src, each closed by a byte src never holds.
+(def- all-lens ((src str) (k i64) (sb !strbuf)) -> str
+  (if (fx> k 258) (strbuf-to-str sb)
+    (let ((o (fxmod (fx* k 7919) (fx- (len src) 258))))
+      (all-lens src (fx+ k 1)
+                (strbuf-push-byte! (strbuf-push-str! sb (substring src o (fx+ o k))) (fxor 128 (fxand k 127)))))))
+
+;; Folds length and CRC-32 of the raw streams of s into acc, from level lv to 3, or to 6 for inputs under 32 KiB (the
+;; ones the generic chain always encodes). Returns -1 when a stream does not inflate back.
+(def- mid-sig ((s str) (lv i64) (acc i64)) -> i64
+  (if (or (fx> lv (if (fx< (len s) 32768) 6 3)) (fx< acc 0)) acc
+    (let ((c (z/deflate-compress-level s lv)))
+      (if (ok-is (z/deflate-decompress c) s)
+        (mid-sig s (fx+ lv 1) (fxand (fx+ (fx* acc 1000003) (fxxor (len c) (z/crc32 c))) 1099511627775))
+        -1))))
+
+;; Folds mid-sig over every prefix of s with length n..hi, which moves the last match over each input tail.
+(def- prefix-sig ((s str) (n i64) (hi i64) (acc i64)) -> i64
+  (if (fx> n hi) acc (prefix-sig s (fx+ n 1) hi (mid-sig (substring s 0 n) 2 acc))))
+
+;; Checks that every stream in cs equals the standalone level lv stream of the matching payload.
+(def- same-streams? ((ps (list str)) (cs (list str)) (lv i64)) -> bool
+  (cond ((null ps) (null cs))
+        ((null cs) nil)
+        (t (and (equal (car cs) (z/deflate-compress-level (car ps) lv)) (same-streams? (cdr ps) (cdr cs) lv)))))
+
+;; Checks batch streams at levels lv..6 against standalone ones, starting at epoch ep.
+(def- batch-ok? ((ps (list str)) (lv i64) (ep i64)) -> bool
+  (or (fx> lv 6)
+      (and (match (z/deflate-compress-batch-at-epoch ps lv 67108864 ep)
+             ((r/Ok cs) (same-streams? ps cs lv))
+             ((r/Err _) nil))
+           (batch-ok? ps (fx+ lv 1) ep))))
+
+;; Checks the exact one-payload batch stream at level lv and inflates it back. A batch always gets the full fixed
+;; workspace, so this payload takes the all-literals stride skip, including its interior inserts and 64-byte fill.
+(def- batch-skip-ok? ((s str) (lv i64)) -> bool
+  (match (z/deflate-compress-batch (list s) lv 67108864)
+    ((r/Ok cs) (and (not (null cs)) (null (cdr cs)) (golden-is (car cs) 23402 3903901755)
+                    (ok-is (z/deflate-decompress (car cs)) s)))
+    ((r/Err _) nil)))
+
+;; Joins the first d bytes of s and its first 3000 again, so every long match sits exactly d back.
+(def- far-copy ((s str) (d i64)) -> str (cat (substring s 0 d) (substring s 0 3000)))
+
+;; Places a 3-byte match exactly d back in s: 4096 is the farthest one worth a token.
+(def- near-3 ((s str) (d i64)) -> str (cat "~|}" (cat (substring s 3 d) (cat "~|}" (substring s d 6000)))))
+
+;; Runs the L2..L6 generic hash-chain checks. The golden values pin the exact streams.
+(def- mid-checks ((t0 Tally)) -> Tally
+  (let* ((txt (words 70000 5 (strbuf-new 70016))) (b64 (b64ish 40000 9 (strbuf-new 40000)))
+         (head (substring txt 0 31000)) (lens (all-lens head 3 (strbuf-push-str! (strbuf-new 66000) head)))
+         (noise (cat (rep (substring txt 0 500) 8) (cat (prng 26000 0 3 (strbuf-new 26000)) (substring txt 0 2000))))
+         (batch-b64 (b64ish 31000 9 (strbuf-new 31000))))
+    (->> t0
+      (check "mid-text-golden" (fx= (mid-sig txt 2 1) 990830159014))
+      (check "mid-text-31k-golden" (fx= (mid-sig head 2 1) 23725249843))
+      (check "mid-b64-golden" (fx= (mid-sig b64 2 1) 156861726553))
+      (check "mid-b64-31k-golden" (fx= (mid-sig (substring b64 0 31000) 2 1) 436557816437))
+      (check "mid-b64-text-golden" (fx= (mid-sig (cat b64 (cat (substring txt 0 9000) b64)) 2 1) 890779711222))
+      (check "mid-noise-golden" (fx= (mid-sig noise 2 1) 261342304446))
+      (check "mid-all-lengths-golden" (fx= (mid-sig lens 2 1) 868522303090))
+      (check "mid-distance-32767-golden" (fx= (mid-sig (far-copy txt 32767) 2 1) 595380387153))
+      (check "mid-distance-32768-golden" (fx= (mid-sig (far-copy txt 32768) 2 1) 924678815181))
+      (check "mid-distance-32769-golden" (fx= (mid-sig (far-copy txt 32769) 2 1) 69325129892))
+      (check "mid-3-byte-limit-golden" (fx= (mid-sig (near-3 b64 4097) 2 (mid-sig (near-3 b64 4096) 2 1)) 885016023979))
+      (check "mid-tails-golden" (fx= (prefix-sig txt 0 48 1) 633175822983))
+      (check "mid-table-512-golden" (fx= (prefix-sig txt 508 516 1) 875573597169))
+      (check "mid-table-8192-golden" (fx= (prefix-sig txt 8186 8194 1) 335391063034))
+      (check "mid-batch-epoch-wrap" (batch-ok? (list txt "" (far-copy txt 32768) b64 (substring txt 0 700) lens) 2 134100000))
+      (check "mid-batch-skip-L4-golden" (batch-skip-ok? batch-b64 4))
+      (check "mid-batch-skip-L6-golden" (batch-skip-ok? batch-b64 6)))))
+
 ;; Runs all Wave-7Q regression and adversarial checks and returns final Tally.
 (def- run-all () -> Tally
   (let* ((t0 (make-tally nil 0))
@@ -395,7 +488,7 @@
                      (and (golden-is cw6 32805 1048932849) (ok-is (z/zlib-decompress cw6) win32)) t24))
          (t26 (check "win32k-L9-golden"
                      (and (golden-is cw9 32812 1389331079) (ok-is (z/zlib-decompress cw9) win32)) t25)))
-    t26))
+    (mid-checks t26)))
 
 ;; Formats failed test labels into a space-separated string.
 (def- fmt-fails ((xs (list str)) (acc str)) -> str
