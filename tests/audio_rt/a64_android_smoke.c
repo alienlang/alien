@@ -13,7 +13,6 @@
  *      `adsp_aa_data_callback` rendering check. */
 #define _POSIX_C_SOURCE 200809L
 
-#include <math.h>
 #include <stdalign.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -32,6 +31,10 @@ ADSP_DECLARE_KERNEL(adsp_w2_svf16);
 ADSP_DECLARE_KERNEL(adsp_w3_synth64);
 ADSP_DECLARE_KERNEL(adsp_w6_comp_lim);
 
+/* Typed Alien-S smoke logic (a64_smoke_s.aln; generated header). */
+#include "a64_smoke_s.h"
+_Static_assert(ADSP_OK == 0 && ADSP_ERR_ARG == -2, "a64_smoke_s.aln plan return codes");
+
 static int g_fails = 0;
 
 #define CHECK(cond, msg)                                                                  \
@@ -41,20 +44,6 @@ static int g_fails = 0;
       g_fails++;                                                                          \
     }                                                                                     \
   } while (0)
-
-static void fill_signal(float *in0, float *in1) {
-  for (uint32_t i = 0; i < 128u; i++) {
-    in0[i] = (float)(((double)((i * 5u + 1u) % 16u) - 7.5) * 0.1);
-    in1[i] = (float)(((double)((i * 7u + 3u) % 16u) - 7.5) * 0.1);
-  }
-}
-
-/* Print one 128-frame block as `TAG_k` + 128 lowercase f32 hex words (refs_fused.txt line format). */
-static void dump_block(const char *tag, int k, const float *b) {
-  printf("%s_%d", tag, k);
-  for (uint32_t i = 0; i < 128u; i++) { uint32_t u = 0; memcpy(&u, &b[i], 4u); printf(" %08x", u); }
-  printf("\n");
-}
 
 /* Native AAPCS64/FPCR isolation checks apply only to direct NEON objects on Android AArch64 (Android keeps x18
  * reserved); portable hosts run the C11 kernels directly for the 0-ULP parity dump. */
@@ -123,10 +112,8 @@ static __attribute__((noinline)) int32_t call_a64_checked(
 }
 #endif
 
-/* One certification kernel: dump tags (NULL second tag = mono), input count, and C ABI entry points. */
+/* One certification kernel's C ABI entry points; tags, inputs, and call order live in a64_smoke_s.aln. */
 struct cert_kernel {
-  const char *tag0, *tag1;
-  uint32_t n_in;
   uint32_t (*slab_bytes)(void);
   uint32_t (*slab_align)(void);
   int32_t (*init)(void *, uint32_t);
@@ -148,41 +135,43 @@ static int32_t cert_call(const struct cert_kernel *k, int is_init, void *s, cons
 
 static void test_direct_neon_parity_and_abi(void) {
   static const struct cert_kernel ks[4] = {
-    {"W1_L", "W1_R", 2u, adsp_w1_biquad8_slab_bytes, adsp_w1_biquad8_slab_align, adsp_w1_biquad8_init, adsp_w1_biquad8_process},
-    {"W2_O", NULL, 1u, adsp_w2_svf16_slab_bytes, adsp_w2_svf16_slab_align, adsp_w2_svf16_init, adsp_w2_svf16_process},
-    {"W3_L", "W3_R", 0u, adsp_w3_synth64_slab_bytes, adsp_w3_synth64_slab_align, adsp_w3_synth64_init, adsp_w3_synth64_process},
-    {"W6_L", "W6_R", 2u, adsp_w6_comp_lim_slab_bytes, adsp_w6_comp_lim_slab_align, adsp_w6_comp_lim_init, adsp_w6_comp_lim_process}
+    {adsp_w1_biquad8_slab_bytes, adsp_w1_biquad8_slab_align, adsp_w1_biquad8_init, adsp_w1_biquad8_process},
+    {adsp_w2_svf16_slab_bytes, adsp_w2_svf16_slab_align, adsp_w2_svf16_init, adsp_w2_svf16_process},
+    {adsp_w3_synth64_slab_bytes, adsp_w3_synth64_slab_align, adsp_w3_synth64_init, adsp_w3_synth64_process},
+    {adsp_w6_comp_lim_slab_bytes, adsp_w6_comp_lim_slab_align, adsp_w6_comp_lim_init, adsp_w6_comp_lim_process}
   };
+  static const char *msgs[3] = {"kernel init ABI", "W1 err ABI", "direct NEON process + ABI"};
   static float dumps[28][128];
-  const char *dtag[28];
-  int dk[28], nd = 0, ok = 0, mls[4] = { 0, 0, 0, 0 };
-  alignas(64) float in0[128], in1[128], o0[128], o1[128];
-  fill_signal(in0, in1);
-  const float *ins[2] = { in0, in1 };
+  static int64_t plan[21][8];
+  static char line[1160];
+  int ok = 0, mls[4] = { 0, 0, 0, 0 };
+  alignas(64) float inbuf[256], o0[128], o1[128];
+  CHECK(adsp_s_smoke_fill((uint8_t *)inbuf, (int64_t)sizeof(inbuf)) == 0, "smoke signal");
+  int64_t nplan = adsp_s_smoke_plan((uint8_t *)plan, (int64_t)sizeof(plan));
+  CHECK(nplan == 21, "smoke parity plan");
+  const float *ins[2] = { inbuf, inbuf + 128 };
   float *outs[2] = { o0, o1 };
   void *slabs[4] = { NULL, NULL, NULL, NULL };
   for (int ki = 0; ki < 4; ki++) slabs[ki] = adsp_slab_alloc(ks[ki].slab_bytes(), ks[ki].slab_align(), &mls[ki]);
   int have = slabs[0] && slabs[1] && slabs[2] && slabs[3];
   CHECK(have, "slab allocations");
   /* The hostile FPCR (RTZ|FZ|DN) / FPSR (IOC|IXC) window spans only checked kernel calls and in-memory block
-   * captures (no allocation or stdio on the success path); blocks are printed after FP state is restored. */
+   * captures (no allocation, leaf call, or stdio on the success path); plan entries are documented
+   * in a64_smoke_s.aln, and blocks print after FP state is restored. */
 #if defined(__aarch64__) && defined(__ANDROID__)
   uint64_t orig_fpcr = adsp_a64_read_fpcr(), orig_fpsr = adsp_a64_read_fpsr();
   adsp_a64_write_fpcr((orig_fpcr & ~(3ull << 22)) | (3ull << 22) | (1ull << 24) | (1ull << 25));
   adsp_a64_write_fpsr(orig_fpsr | (1ull << 0) | (1ull << 4));
   uint64_t armed_fpcr = adsp_a64_read_fpcr(), armed_fpsr = adsp_a64_read_fpsr();
 #endif
-  for (int ki = 0; ki < 4 && have; ki++) {
-    const struct cert_kernel *k = &ks[ki];
-    CHECK(cert_call(k, 1, slabs[ki], NULL, NULL, 48000u, &ok) == ADSP_OK && ok, "kernel init ABI");
-    if (ki == 0) CHECK(cert_call(k, 0, slabs[ki], NULL, NULL, 999u, &ok) == ADSP_ERR_ARG && ok, "W1 err ABI");
-    for (int t = 0; t < 4; t++) {
-      CHECK(cert_call(k, 0, slabs[ki], k->n_in ? ins : NULL, outs, 128u, &ok) == ADSP_OK && ok, "direct NEON process + ABI");
-      for (int c = 0; c < (k->tag1 ? 2 : 1); c++, nd++) {
-        dtag[nd] = c ? k->tag1 : k->tag0; dk[nd] = t;
-        memcpy(dumps[nd], outs[c], sizeof(dumps[nd]));
-      }
-    }
+  for (int64_t e = 0; e < nplan && have; e++) {
+    const int64_t *en = plan[e];
+    const struct cert_kernel *k = &ks[en[1]];
+    int32_t rc = cert_call(k, en[0] == 0, slabs[en[1]], en[0] == 1 ? ins : NULL, (en[0] == 1 || en[0] == 2) ? outs : NULL,
+                           (uint32_t)en[2], &ok);
+    CHECK(rc == en[3] && ok, msgs[en[4]]);
+    if (en[5] >= 0) memcpy(dumps[en[5]], o0, sizeof(o0));
+    if (en[6] >= 0) memcpy(dumps[en[6]], o1, sizeof(o1));
   }
 #if defined(__aarch64__) && defined(__ANDROID__)
   CHECK(adsp_a64_read_fpcr() == armed_fpcr && adsp_a64_read_fpsr() == armed_fpsr,
@@ -190,7 +179,11 @@ static void test_direct_neon_parity_and_abi(void) {
   adsp_a64_write_fpcr(orig_fpcr);
   adsp_a64_write_fpsr(orig_fpsr);
 #endif
-  for (int i = 0; i < nd; i++) dump_block(dtag[i], dk[i], dumps[i]);
+  for (int i = 0; have && i < 28; i++) {
+    int64_t ln = adsp_s_smoke_dump((const uint8_t *)dumps, (int64_t)sizeof(dumps), i, (uint8_t *)line, (int64_t)sizeof(line));
+    CHECK(ln == 1159, "smoke dump line");
+    if (ln > 0) fwrite(line, 1u, (size_t)ln, stdout);
+  }
   for (int ki = 0; ki < 4; ki++) if (slabs[ki]) adsp_slab_free(slabs[ki], ks[ki].slab_bytes(), mls[ki]);
 }
 
@@ -208,8 +201,7 @@ static void test_android_aaudio_smoke(void) {
   alignas(64) float inter[256];
   memset(inter, 0, sizeof(inter));
   CHECK(adsp_aa_data_callback(ctx, inter, 128) == ADSP_AA_CONTINUE, "AA direct NEON callback");
-  float energy = 0.0f;
-  for (int i = 0; i < 256; i++) energy += fabsf(inter[i]);
+  float energy = adsp_s_smoke_energy1((const uint8_t *)inter, (int64_t)sizeof(inter), 256);
   CHECK(energy > 0.01f, "AA direct NEON nonzero render");
   adsp_aa_ctx_destroy(ctx);
   adsp_slab_free(slab, vt.slab_bytes(), ml);

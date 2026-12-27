@@ -159,7 +159,7 @@
          (e6 (write-res (cat "emit-c11-header(" nm ")") (sh/path-join dir (cat nm ".h")) (c11/emit-c11-header p))))
     (fx+ e1 (fx+ e2 (fx+ e3 (fx+ e4 (fx+ e5 e6)))))))
 
-;; Compile Typed Alien-S native, shim, and interpose leaf modules for Android API-29, macOS 14, iOS 17, and iOS-Sim 17.
+;; Compile Typed Alien-S native, shim, interpose, and smoke leaf modules for Android API-29, macOS 14, iOS 17, and iOS-Sim 17.
 ;; Each compile also generates the module header with `--emit-header` in `dir`, which every Android and
 ;; Apple C compile below already has on its include path. The header text is the same on all of these
 ;; little-endian targets, and the compiles here are sequential, so one copy per module is enough.
@@ -168,9 +168,10 @@
          (s1 (sh/path-join root "lib/audio_rt/adsp_native_leaf_s.aln"))
          (s2 (sh/path-join root "ext/audio_rt/native/adsp_shim_leaf_s.aln"))
          (s3 (sh/path-join root "ext/audio_rt/native/adsp_interpose_s.aln"))
+         (s4 (sh/path-join root "tests/audio_rt/a64_smoke_s.aln"))
          (run1 (lambda ((src str) (tgt str) (extra (list str)) (out str)) -> i64
                  (let ((r (sh/exec-cmd (append (list ab "--alien-s" "--hidden" "-O2" "--verify-ir" "--target" tgt)
-                                               (append (if (equal src s2) (cons "--allow-fp-simd" extra) extra)
+                                               (append (if (or (equal src s2) (equal src s4)) (cons "--allow-fp-simd" extra) extra)
                                                        (list "--file" src "--out-obj" out
                                                              "--emit-header"
                                                              (sh/path-join dir (cat (sub (sh/basename src) 0 (fx- (len (sh/basename src)) 3)) "h"))))) "")))
@@ -178,13 +179,17 @@
                      (progn (print-err (cat "[FAIL] " src " (" tgt "):\n" (at r 1) (at r 2))) 1)))))
          (e1 (fx+ (fx+ (run1 s1 "aarch64-linux-android" (list "--android-api" "29") (sh/path-join dir "adsp_native_leaf_s_android.o"))
                        (run1 s2 "aarch64-linux-android" (list "--android-api" "29") (sh/path-join dir "adsp_shim_leaf_s_android.o")))
-                  (run1 s3 "aarch64-linux-android" (list "--android-api" "29") (sh/path-join dir "adsp_interpose_s_android.o"))))
+                  (fx+ (run1 s3 "aarch64-linux-android" (list "--android-api" "29") (sh/path-join dir "adsp_interpose_s_android.o"))
+                       (run1 s4 "aarch64-linux-android" (list "--android-api" "29") (sh/path-join dir "a64_smoke_s_android.o")))))
          (e2 (fx+ (run1 s1 "aarch64-apple-darwin" (list "--minos" "14.0") (sh/path-join dir "adsp_native_leaf_s_macos.o"))
-                  (run1 s2 "aarch64-apple-darwin" (list "--minos" "14.0") (sh/path-join dir "adsp_shim_leaf_s_macos.o"))))
+                  (fx+ (run1 s2 "aarch64-apple-darwin" (list "--minos" "14.0") (sh/path-join dir "adsp_shim_leaf_s_macos.o"))
+                       (run1 s4 "aarch64-apple-darwin" (list "--minos" "14.0") (sh/path-join dir "a64_smoke_s_macos.o")))))
          (e3 (fx+ (run1 s1 "aarch64-apple-ios" (list "--minos" "17.0") (sh/path-join dir "adsp_native_leaf_s_ios.o"))
-                  (run1 s2 "aarch64-apple-ios" (list "--minos" "17.0") (sh/path-join dir "adsp_shim_leaf_s_ios.o"))))
+                  (fx+ (run1 s2 "aarch64-apple-ios" (list "--minos" "17.0") (sh/path-join dir "adsp_shim_leaf_s_ios.o"))
+                       (run1 s4 "aarch64-apple-ios" (list "--minos" "17.0") (sh/path-join dir "a64_smoke_s_ios.o")))))
          (e4 (fx+ (run1 s1 "aarch64-apple-ios-sim" (list "--minos" "17.0") (sh/path-join dir "adsp_native_leaf_s_iossim.o"))
-                  (run1 s2 "aarch64-apple-ios-sim" (list "--minos" "17.0") (sh/path-join dir "adsp_shim_leaf_s_iossim.o")))))
+                  (fx+ (run1 s2 "aarch64-apple-ios-sim" (list "--minos" "17.0") (sh/path-join dir "adsp_shim_leaf_s_iossim.o"))
+                       (run1 s4 "aarch64-apple-ios-sim" (list "--minos" "17.0") (sh/path-join dir "a64_smoke_s_iossim.o"))))))
     (fx+ e1 (fx+ e2 (fx+ e3 e4)))))
 
 ;; Emit all 5 certification kernels, Typed Alien-S native leaf objects, and write `refs_fused.txt` + `w3_proc_size.txt`.
@@ -222,6 +227,11 @@
         "adsp_s_ip_mul_ovf" "adsp_s_ip_chk_bounds" "adsp_s_ip_init_try" "adsp_s_ip_init_finish"
         "adsp_s_ip_init_is_ready" "adsp_s_ip_depth_step" "adsp_s_ip_should_trap"
         "adsp_s_ip_open_needs_mode" "adsp_s_ip_fmt_violation"))
+
+;; Expected 9 hidden Typed Alien-S leaves in `tests/audio_rt/a64_smoke_s.aln`.
+(def- smoke-leaf-expected-syms () -> (list str)
+  (list "adsp_s_smoke_fill" "adsp_s_smoke_plan" "adsp_s_smoke_dump" "adsp_s_smoke_energy1" "adsp_s_smoke_energy2"
+        "adsp_s_smoke_w3_flag" "adsp_s_smoke_parse_u32" "adsp_s_smoke_bt_classify" "adsp_s_smoke_bt_verdict"))
 
 ;; Return first `readelf -sW` line exposing a non-HIDDEN (`DEFAULT`/`PROTECTED`) `adsp_s_*` symbol, or "".
 (def- first-bad-adsp-vis ((lines (list str))) -> str
@@ -348,7 +358,7 @@
                                  (sh/path-join root "tests/audio_rt/a64_android_smoke.c")
                                  (sh/path-join root "ext/audio_rt/native/adsp_gate.c")
                                  (sh/path-join dir "adsp_native_leaf_s_android.o")
-                                 (sh/path-join dir "adsp_shim_leaf_s_android.o")
+                                 (sh/path-join dir "adsp_shim_leaf_s_android.o") (sh/path-join dir "a64_smoke_s_android.o")
                                  (sh/path-join root "ext/audio_rt/android/adsp_aaudio_core.c")
                                  (sh/path-join root "ext/audio_rt/android/adsp_aaudio_host.c")
                                  (sh/path-join dir "adsp_w1_gain_mix_android.o")
@@ -377,10 +387,191 @@
 ;; with `--emit-header` next to the object; returns the exit code.
 (def- compile-host-leaf ((ab str) (root str) (tgt str) (src str) (out str)) -> i64 !exec
   (at (sh/exec-cmd (append (list ab "--alien-s" "--hidden" "-O2" "--verify-ir" "--target" tgt)
-                           (append (if (s/ends-with src "adsp_shim_leaf_s.aln") (list "--allow-fp-simd") nil)
+                           (append (if (or (s/ends-with src "adsp_shim_leaf_s.aln") (s/ends-with src "a64_smoke_s.aln")) (list "--allow-fp-simd") nil)
                                    (list "--file" (sh/path-join root src) "--out-obj" out
                                          "--emit-header"
                                          (sh/path-join (sh/dirname out) (cat (sub (sh/basename src) 0 (fx- (len (sh/basename src)) 3)) "h"))))) "") 0))
+
+;; Differential reference for `a64_smoke_s.aln`, kept as the original C formulas.
+;; Covers the signal, the full plan, random and edge dump blocks, energy sums over random
+;; finite, subnormal, infinite, and NaN frames, --w3-size parsing against strtoul, and
+;; backtrace classification over random address words. The harness prints its case count.
+(def- smoke-leaf-harness-c () -> str
+  (cat
+    "#include <math.h>\n"
+    "#include <stdint.h>\n"
+    "#include <stdio.h>\n"
+    "#include <stdlib.h>\n"
+    "#include <string.h>\n"
+    "#include \"a64_smoke_s.h\"\n"
+    "static int fails = 0;\n"
+    "static long cases = 0;\n"
+    "#define CHK(c) do { cases++; if (!(c)) { fprintf(stderr, \"FAIL %d\\n\", __LINE__); fails++; } } while (0)\n"
+    "static uint64_t rng = 0x9e3779b97f4a7c15ull;\n"
+    "static uint32_t rnd(void) { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; return (uint32_t)(rng >> 32); }\n"
+    "static uint32_t fbits(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }\n"
+    "/* Exact bits, except NaN payloads: they follow the add operand each compiler picks, and the\n"
+    " * harnesses only observe an ordered comparison and %.4f, which treat every NaN the same. */\n"
+    "static int same_f32(float x, float y) { return fbits(x) == fbits(y) || (isnan(x) && isnan(y)); }\n"
+    "static void put32(uint8_t *p, uint32_t u) { memcpy(p, &u, 4); }\n"
+    "static int64_t ref_parse(const char *arg) {\n"
+    "  char *end = NULL;\n"
+    "  unsigned long v = strtoul(arg, &end, 10);\n"
+    "  if (end && end != arg && *end == '\\0' && arg[0] >= '0' && arg[0] <= '9' && v <= 0xFFFFFFFFul) return (int64_t)(uint32_t)v;\n"
+    "  return -1;\n"
+    "}\n"
+    "int main(void) {\n"
+    "  static uint8_t ins[1024];\n"
+    "  CHK(adsp_s_smoke_fill(ins, 1023) == -1);\n"
+    "  CHK(adsp_s_smoke_fill(ins, sizeof ins) == 0);\n"
+    "  for (uint32_t i = 0; i < 128u; i++) {\n"
+    "    float a = (float)(((double)((i * 5u + 1u) % 16u) - 7.5) * 0.1);\n"
+    "    float b = (float)(((double)((i * 7u + 3u) % 16u) - 7.5) * 0.1);\n"
+    "    uint32_t x, y; memcpy(&x, ins + i * 4u, 4); memcpy(&y, ins + 512 + i * 4u, 4);\n"
+    "    CHK(x == fbits(a)); CHK(y == fbits(b));\n"
+    "  }\n"
+    "  static int64_t plan[21][8], want[21][8];\n"
+    "  const int nin[4] = {2, 1, 0, 2}, ntag[4] = {2, 1, 2, 2};\n"
+    "  int e = 0, nd = 0;\n"
+    "  for (int ki = 0; ki < 4; ki++) {\n"
+    "    want[e][0] = 0; want[e][1] = ki; want[e][2] = 48000; want[e][3] = 0; want[e][4] = 0; want[e][5] = -1; want[e][6] = -1; e++;\n"
+    "    if (ki == 0) { want[e][0] = 3; want[e][1] = 0; want[e][2] = 999; want[e][3] = -2; want[e][4] = 1; want[e][5] = -1; want[e][6] = -1; e++; }\n"
+    "    for (int t = 0; t < 4; t++) {\n"
+    "      want[e][0] = nin[ki] ? 1 : 2; want[e][1] = ki; want[e][2] = 128; want[e][3] = 0; want[e][4] = 2;\n"
+    "      want[e][5] = nd; want[e][6] = ntag[ki] == 2 ? nd + 1 : -1; nd += ntag[ki]; e++;\n"
+    "    }\n"
+    "  }\n"
+    "  CHK(adsp_s_smoke_plan((uint8_t *)plan, sizeof plan - 1) == -1);\n"
+    "  CHK(adsp_s_smoke_plan((uint8_t *)plan, sizeof plan) == 21 && e == 21 && nd == 28);\n"
+    "  CHK(memcmp(plan, want, sizeof plan) == 0);\n"
+    "  static uint8_t dumps[28 * 512];\n"
+    "  for (int i = 0; i < 28 * 128; i++) put32(dumps + i * 4, rnd());\n"
+    "  const uint32_t edges[] = {0, 0x80000000u, 0xffffffffu, 0x7fc00000u, 0x7f800000u, 1, 0x007fffffu, 0xdeadbeefu};\n"
+    "  for (size_t i = 0; i < sizeof edges / 4; i++) { put32(dumps + i * 4, edges[i]); put32(dumps + 27 * 512 + 480 + i * 4, edges[i]); }\n"
+    "  const char *tags[28];\n"
+    "  const char *base[7] = {\"W1_L\", \"W1_R\", \"W2_O\", \"W3_L\", \"W3_R\", \"W6_L\", \"W6_R\"};\n"
+    "  int ti = 0;\n"
+    "  for (int t = 0; t < 4; t++) { tags[ti++] = base[0]; tags[ti++] = base[1]; }\n"
+    "  for (int t = 0; t < 4; t++) tags[ti++] = base[2];\n"
+    "  for (int t = 0; t < 4; t++) { tags[ti++] = base[3]; tags[ti++] = base[4]; }\n"
+    "  for (int t = 0; t < 4; t++) { tags[ti++] = base[5]; tags[ti++] = base[6]; }\n"
+    "  for (int idx = 0; idx < 28; idx++) {\n"
+    "    char got[1160], ref[1160];\n"
+    "    int k = idx < 8 ? idx / 2 : idx < 12 ? idx - 8 : idx < 20 ? (idx - 12) / 2 : (idx - 20) / 2;\n"
+    "    int pos = snprintf(ref, sizeof ref, \"%s_%d\", tags[idx], k);\n"
+    "    for (int i = 0; i < 128; i++) { uint32_t u; memcpy(&u, dumps + idx * 512 + i * 4, 4); pos += snprintf(ref + pos, sizeof ref - (size_t)pos, \" %08x\", u); }\n"
+    "    ref[pos++] = '\\n';\n"
+    "    int64_t ln = adsp_s_smoke_dump(dumps, sizeof dumps, idx, (uint8_t *)got, sizeof got);\n"
+    "    CHK(ln == pos && memcmp(got, ref, (size_t)pos) == 0);\n"
+    "  }\n"
+    "  char line[1160];\n"
+    "  CHK(adsp_s_smoke_dump(dumps, sizeof dumps, -1, (uint8_t *)line, sizeof line) == -1);\n"
+    "  CHK(adsp_s_smoke_dump(dumps, sizeof dumps, 28, (uint8_t *)line, sizeof line) == -1);\n"
+    "  CHK(adsp_s_smoke_dump(dumps, sizeof dumps, 0, (uint8_t *)line, 1158) == -1);\n"
+    "  CHK(adsp_s_smoke_dump(dumps, 14335, 0, (uint8_t *)line, sizeof line) == -1);\n"
+    "  CHK(adsp_s_smoke_dump(dumps, -1, 0, (uint8_t *)line, sizeof line) == -1);\n"
+    "  static uint8_t a[1024], b[1024];\n"
+    "  for (int trial = 0; trial < 400; trial++) {\n"
+    "    int n = (int)(rnd() % 257u);\n"
+    "    for (int i = 0; i < 256; i++) {\n"
+    "      uint32_t x = rnd(), y = rnd();\n"
+    "      if (trial % 3 == 0) { x = (x & 0x807fffffu) | ((uint32_t)(100 + rnd() % 60u) << 23); y = (y & 0x807fffffu) | ((uint32_t)(100 + rnd() % 60u) << 23); }\n"
+    "      if (trial % 37 == 0 && i == 3) x = 0x7fc00000u;\n"
+    "      if (trial % 41 == 0 && i == 5) y = 0x7f800000u;\n"
+    "      if (trial % 43 == 0 && i < 8) { x = i; y = 0x80000000u + (uint32_t)i; }\n"
+    "      put32(a + i * 4, x); put32(b + i * 4, y);\n"
+    "    }\n"
+    "    float e1 = 0.0f, e2 = 0.0f;\n"
+    "    for (int i = 0; i < n; i++) { float x, y; memcpy(&x, a + i * 4, 4); memcpy(&y, b + i * 4, 4); e1 += fabsf(x); e2 += fabsf(x) + fabsf(y); }\n"
+    "    CHK(same_f32(adsp_s_smoke_energy1(a, sizeof a, n), e1));\n"
+    "    CHK(same_f32(adsp_s_smoke_energy2(a, sizeof a, b, sizeof b, n), e2));\n"
+    "  }\n"
+    "  CHK(same_f32(adsp_s_smoke_energy1(a, sizeof a, -1), 0.0f));\n"
+    "  CHK(same_f32(adsp_s_smoke_energy1(a, sizeof a, 257), 0.0f));\n"
+    "  CHK(same_f32(adsp_s_smoke_energy1(a, sizeof a, (int64_t)0x4000000000000000ll), 0.0f));\n"
+    "  CHK(same_f32(adsp_s_smoke_energy1(a, sizeof a, (int64_t)0x2000000000000000ll), 0.0f));\n"
+    "  CHK(same_f32(adsp_s_smoke_energy1(a, -4, 0), 0.0f));\n"
+    "  CHK(same_f32(adsp_s_smoke_energy2(a, sizeof a, b, sizeof b, -1), 0.0f));\n"
+    "  CHK(same_f32(adsp_s_smoke_energy2(a, sizeof a, b, sizeof b, 257), 0.0f));\n"
+    "  CHK(same_f32(adsp_s_smoke_energy2(a, sizeof a, b, sizeof b, (int64_t)0x4000000000000000ll), 0.0f));\n"
+    "  CHK(same_f32(adsp_s_smoke_energy2(a, sizeof a, b, sizeof b, (int64_t)0x2000000000000000ll), 0.0f));\n"
+    "  CHK(same_f32(adsp_s_smoke_energy2(a, -4, b, sizeof b, 0), 0.0f));\n"
+    "  const char *strs[] = {\"\", \"0\", \"00\", \"1\", \"48000\", \"4294967295\", \"4294967296\", \"99999999999999999999999\",\n"
+    "    \" 1\", \"1 \", \"+1\", \"-1\", \"1x\", \"x1\", \"0x10\", \"010\", \"18446744073709551615\", \"18446744073709551616\", \"--w3-size\", \":\", \"9:\", \"4294967295x\", \"0004294967295\", \"0004294967296\"};\n"
+    "  for (size_t i = 0; i < sizeof strs / sizeof *strs; i++)\n"
+    "    CHK(adsp_s_smoke_parse_u32((const uint8_t *)strs[i], (int64_t)strlen(strs[i])) == ref_parse(strs[i]));\n"
+    "  const char alpha[] = \"0123456789x+- \\t\";\n"
+    "  for (int trial = 0; trial < 3000; trial++) {\n"
+    "    char s[24]; int n = (int)(rnd() % 20u);\n"
+    "    for (int i = 0; i < n; i++) s[i] = alpha[rnd() % (sizeof alpha - 1)];\n"
+    "    s[n] = '\\0';\n"
+    "    CHK(adsp_s_smoke_parse_u32((const uint8_t *)s, n) == ref_parse(s));\n"
+    "  }\n"
+    "  CHK(adsp_s_smoke_w3_flag((const uint8_t *)\"--w3-size\", 9) == 1);\n"
+    "  CHK(adsp_s_smoke_w3_flag((const uint8_t *)\"--w3-siz\", 8) == 0);\n"
+    "  CHK(adsp_s_smoke_w3_flag((const uint8_t *)\"--w3-sizex\", 10) == 0);\n"
+    "  CHK(adsp_s_smoke_w3_flag((const uint8_t *)\"--W3-size\", 9) == 0);\n"
+    "  CHK(adsp_s_smoke_parse_u32((const uint8_t *)\"123\", -1) == -1);\n"
+    "  CHK(adsp_s_smoke_parse_u32((const uint8_t *)\"123\", (int64_t)INT64_MIN) == -1);\n"
+    "  for (int trial = 0; trial < 20000; trial++) {\n"
+    "    uintptr_t lo = 0x100000000ull + (rnd() & 0xfffff0u);\n"
+    "    uintptr_t hi = lo + 256 + (rnd() % 8192u);\n"
+    "    uintptr_t caller = 0x16f000000ull + (rnd() & 0xfffff0u);\n"
+    "    uintptr_t pc = trial % 2 ? lo - 200 + rnd() % 9000u : (uintptr_t)rnd() << 16;\n"
+    "    uintptr_t fp = trial % 3 ? caller - 70000 + rnd() % 140000u : (uintptr_t)rnd() << 12;\n"
+    "    if (trial % 5 == 0) fp &= ~(uintptr_t)15;\n"
+    "    if (trial % 101 == 0) caller = rnd() % 140000u;\n"
+    "    int64_t ref = 0;\n"
+    "    if (pc >= lo + 80u && pc + 80u < hi)\n"
+    "      ref = (caller > 65536u && fp >= caller - 65536u && fp < caller && (fp & 15u) == 0u) ? 2 : 1;\n"
+    "    CHK(adsp_s_smoke_bt_classify((int64_t)pc, (int64_t)fp, (int64_t)lo, (int64_t)hi, (int64_t)caller) == ref);\n"
+    "    CHK(adsp_s_smoke_bt_verdict((int64_t)fp, (int64_t)caller, (int64_t)(trial % 7 ? pc : 0)) ==\n"
+    "        (fp == caller && (trial % 7 ? pc : 0) != 0));\n"
+    "  }\n"
+    "  {\n"
+    "    uintptr_t lo = 0x100000000ull, hi = lo + 4096, caller = 0x200000000ull;\n"
+    "    CHK(adsp_s_smoke_bt_classify((int64_t)(lo + 80), (int64_t)(caller - 65536), (int64_t)lo, (int64_t)hi, (int64_t)caller) == 2);\n"
+    "    CHK(adsp_s_smoke_bt_classify((int64_t)(lo + 79), (int64_t)(caller - 65536), (int64_t)lo, (int64_t)hi, (int64_t)caller) == 0);\n"
+    "    uintptr_t hlo = 0x8000000000000000ull, hhi = hlo + 4096, hcal = 0x8000000100000000ull;\n"
+    "    CHK(adsp_s_smoke_bt_classify((int64_t)(hlo + 80), (int64_t)(hcal - 65536), (int64_t)hlo, (int64_t)hhi, (int64_t)hcal) == 2);\n"
+    "    CHK(adsp_s_smoke_bt_classify((int64_t)(hlo + 79), (int64_t)(hcal - 65536), (int64_t)hlo, (int64_t)hhi, (int64_t)hcal) == 0);\n"
+    "    CHK(adsp_s_smoke_bt_classify((int64_t)(hlo + 80), (int64_t)(hcal - 65552), (int64_t)hlo, (int64_t)hhi, (int64_t)hcal) == 1);\n"
+    "    CHK(adsp_s_smoke_bt_classify((int64_t)(hi - 81), (int64_t)(caller - 16), (int64_t)lo, (int64_t)hi, (int64_t)caller) == 2);\n"
+    "    CHK(adsp_s_smoke_bt_classify((int64_t)(hi - 80), (int64_t)(caller - 16), (int64_t)lo, (int64_t)hi, (int64_t)caller) == 0);\n"
+    "    CHK(adsp_s_smoke_bt_classify((int64_t)(lo + 80), (int64_t)(caller - 65552), (int64_t)lo, (int64_t)hi, (int64_t)caller) == 1);\n"
+    "    CHK(adsp_s_smoke_bt_classify((int64_t)(lo + 80), (int64_t)caller, (int64_t)lo, (int64_t)hi, (int64_t)caller) == 1);\n"
+    "    CHK(adsp_s_smoke_bt_classify((int64_t)(lo + 80), (int64_t)(caller - 8), (int64_t)lo, (int64_t)hi, (int64_t)caller) == 1);\n"
+    "    CHK(adsp_s_smoke_bt_classify((int64_t)(lo + 80), 0, (int64_t)lo, (int64_t)hi, 65536) == 1);\n"
+    "    CHK(adsp_s_smoke_bt_verdict((int64_t)caller, (int64_t)caller, (int64_t)lo) == 1);\n"
+    "    CHK(adsp_s_smoke_bt_verdict((int64_t)caller, (int64_t)caller, 0) == 0);\n"
+    "    CHK(adsp_s_smoke_bt_verdict((int64_t)(caller - 16), (int64_t)caller, (int64_t)lo) == 0);\n"
+    "  }\n"
+    "  printf(\"a64_smoke_s cases=%ld fails=%d\\n\", cases, fails);\n"
+    "  return fails != 0;\n"
+    "}\n"))
+
+;; Build and run the smoke-leaf differential harness on a Linux host.
+(def- check-smoke-leaf-host ((root str) (dir str)) -> i64 (!io !fs !exec)
+  (let ((tgt (host-linux-target)) (cc (find-tool "clang")))
+    (cond
+      ((equal tgt "") (progn (print "[SKIP] platform_cert_test (a64_smoke_s differential): non-Linux host") 0))
+      ((null cc) (progn (print "[SKIP] platform_cert_test (a64_smoke_s differential): clang not found") 0))
+      (t
+       (let* ((ab (sh/path-join root "build/alien"))
+              (obj (sh/path-join dir "a64_smoke_s_host.o"))
+              (src (sh/path-join dir "a64_smoke_s_unit.c"))
+              (bin (sh/path-join dir "a64_smoke_s_unit"))
+              (rl (compile-host-leaf ab root tgt "tests/audio_rt/a64_smoke_s.aln" obj))
+              (_w (write-file src (smoke-leaf-harness-c)))
+              (rb (sh/exec-cmd (list (or cc "clang") "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math"
+                                     "-Wall" "-Wextra" "-Werror" (cat "-I" dir) src obj "-lm" "-o" bin) "")))
+         (cond
+           ((not (fx= rl 0)) (progn (print-err "[FAIL] host a64_smoke_s.aln compile") 1))
+           ((not (fx= (at rb 0) 0)) (progn (print-err (cat "[FAIL] a64_smoke_s unit build:\n" (at rb 2))) 1))
+           (t (let ((rr (sh/exec-cmd (list bin) "")))
+                (if (fx= (at rr 0) 0)
+                  (progn (print (cat "[OK] platform_cert_test (a64_smoke_s differential: " (s/trim (at rr 1)) ")")) 0)
+                  (progn (print-err (cat "[FAIL] a64_smoke_s differential:\n" (at rr 1) (at rr 2))) 1))))))))))
 
 ;; Build + run `a64_android_smoke.c` on a Linux host over the emitted C11 kernels and host Typed Alien-S
 ;; leaves (portable direct calls; native ABI/FPCR checks stay Android-only), then compare blocks 0-ULP against refs.
@@ -393,14 +584,16 @@
        (let* ((ab (sh/path-join root "build/alien"))
               (nl (sh/path-join dir "adsp_native_leaf_s_host.o"))
               (sl (sh/path-join dir "adsp_shim_leaf_s_host.o"))
+              (kl (sh/path-join dir "a64_smoke_s_host.o"))
               (bin (sh/path-join dir "a64_android_smoke_host"))
               (rl (fx+ (compile-host-leaf ab root tgt "lib/audio_rt/adsp_native_leaf_s.aln" nl)
-                       (compile-host-leaf ab root tgt "ext/audio_rt/native/adsp_shim_leaf_s.aln" sl)))
+                       (fx+ (compile-host-leaf ab root tgt "ext/audio_rt/native/adsp_shim_leaf_s.aln" sl)
+                            (compile-host-leaf ab root tgt "tests/audio_rt/a64_smoke_s.aln" kl))))
               (rb (sh/exec-cmd (list (or cc "clang") "-std=c11" "-O2" "-ffp-contract=off" "-Wall" "-Wextra" "-Werror"
                                      (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" dir)
                                      (sh/path-join root "tests/audio_rt/a64_android_smoke.c")
                                      (sh/path-join root "ext/audio_rt/native/adsp_gate.c")
-                                     (sh/path-join root "ext/audio_rt/android/adsp_aaudio_core.c") nl sl
+                                     (sh/path-join root "ext/audio_rt/android/adsp_aaudio_core.c") nl sl kl
                                      (sh/path-join dir "adsp_w1_gain_mix.c") (sh/path-join dir "adsp_w1_biquad8.c")
                                      (sh/path-join dir "adsp_w2_svf16.c") (sh/path-join dir "adsp_w3_synth64.c")
                                      (sh/path-join dir "adsp_w6_comp_lim.c") "-lm" "-o" bin) "")))
@@ -447,7 +640,7 @@
                                (sh/path-join root "tests/audio_rt/a64_mac_smoke.c")
                                (sh/path-join root "ext/audio_rt/native/adsp_gate.c")
                                (sh/path-join dir "adsp_native_leaf_s_iossim.o")
-                               (sh/path-join dir "adsp_shim_leaf_s_iossim.o")
+                               (sh/path-join dir "adsp_shim_leaf_s_iossim.o") (sh/path-join dir "a64_smoke_s_iossim.o")
                                (sh/path-join root "ext/audio_rt/apple/adsp_coreaudio_core.c")
                                (sh/path-join root "ext/audio_rt/apple/adsp_coreaudio_host.c")
                                (sh/path-join dir "adsp_w1_gain_mix_iossim.o")
@@ -483,7 +676,7 @@
                                    (sh/path-join root "tests/audio_rt/a64_mac_smoke.c")
                                    (sh/path-join root "ext/audio_rt/native/adsp_gate.c")
                                    (sh/path-join dir "adsp_native_leaf_s_macos.o")
-                                   (sh/path-join dir "adsp_shim_leaf_s_macos.o")
+                                   (sh/path-join dir "adsp_shim_leaf_s_macos.o") (sh/path-join dir "a64_smoke_s_macos.o")
                                    (sh/path-join root "ext/audio_rt/apple/adsp_coreaudio_core.c")
                                    (sh/path-join root "ext/audio_rt/apple/adsp_coreaudio_host.c")
                                    (sh/path-join dir "adsp_w1_gain_mix_macos.o")
@@ -531,12 +724,14 @@
                       (progn (print "[SKIP] platform_cert_test (ELF64 readelf): readelf not found") 0)))
              (r-leaf (fx+ (fx+ (audit-a64-leaf-elf re (sh/path-join work "adsp_native_leaf_s_android.o") nil)
                                (audit-a64-leaf-elf re (sh/path-join work "adsp_shim_leaf_s_android.o") (shim-leaf-expected-syms)))
-                          (audit-a64-leaf-elf re (sh/path-join work "adsp_interpose_s_android.o") (interpose-leaf-expected-syms))))
+                          (fx+ (audit-a64-leaf-elf re (sh/path-join work "adsp_interpose_s_android.o") (interpose-leaf-expected-syms))
+                               (audit-a64-leaf-elf re (sh/path-join work "a64_smoke_s_android.o") (smoke-leaf-expected-syms)))))
              (r-ndk (check-android-ndk-link root work re))
              (r-par (refs-parity-selftest (read-file (sh/path-join work "refs_fused.txt"))))
+             (r-smoke (check-smoke-leaf-host root work))
              (r-host (check-host-android-smoke root work))
              (r-apl (check-apple-sdk root work))
-             (fails (fx+ r-emit (fx+ r-elf (fx+ r-leaf (fx+ r-ndk (fx+ r-par (fx+ r-host r-apl))))))))
+             (fails (fx+ r-emit (fx+ r-elf (fx+ r-leaf (fx+ r-ndk (fx+ r-par (fx+ r-smoke (fx+ r-host r-apl)))))))))
         (progn
           (if (not is-export) (sh/rm-rf work) 0)
           (if (fx= fails 0)
