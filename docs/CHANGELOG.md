@@ -130,6 +130,9 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   across the two WebAssembly modules, while C keeps the binary32 returns that have to preserve signaling NaNs, plus the typed calls native sanitizer builds need to check each implementation. Alien also
   judges Wasm replays, supplies the relaxed-SIMD probe, and handles the AArch64 floating-point environment and bracketed
   scale, so the C and JavaScript harness loses 44 lines and gains exact type pins for every slot Alien calls.
+- Small test gaps from recent reviews are closed: `ORDER BY` over wildcards and repeated aggregates, live query results
+  of an unknown shape, a wrapped benchmark clock, malformed Swift number literals, and the visibility and exact C types
+  of the Vulkan entry points that the P10 driver calls.
 - **The AUv3 render decisions now live in Typed Alien-S.** A render machine in the plugin leaf module
   validates buffers, drains note-offs, applies dirty parameters and events, allocates voices and arms
   the suffix scan, while the C file keeps only what the compiler can't express yet: the public

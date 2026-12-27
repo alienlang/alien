@@ -12,7 +12,7 @@
 (import ml.runtime_build :as rb)
 (import sh :as sh)
 (import str :as s)
-(import mt_test_helpers :only (all-substr-p exec-sh first-missing no-skip-mode-p nul-cstr record-optional-skip
+(import mt_test_helpers :only (all-substr-p exec-sh first-missing native-target no-skip-mode-p nul-cstr record-optional-skip
                                record-tag4 section-named sh-quote u16-le vk-kernel-names which-or-empty))
 
 ;; Record PASS when ok, else FAIL with the detail text.
@@ -240,7 +240,6 @@
 ;; Build the driver: Pure-Alien driver + C11 shim, backend + dispatch TUs in strict C99; returns "" or the diagnostic.
 (def- p10-build-driver ((cc str) (tmp str) (exe str)) -> str (!fs !exec)
   (let* ((gen-dir (cat tmp "/spv_gen"))
-         (_mk (sh/mkdir-p gen-dir))
          (ar (cond ((sh/file-p "build/alien-run") "build/alien-run")
                    ((fx> (len (which-or-empty "alien-run")) 0) (which-or-empty "alien-run"))
                    (t "alien-run")))
@@ -250,8 +249,8 @@
          (vf (cond ((sh/file-p "build/alien-ir-verify") "build/alien-ir-verify")
                    ((fx> (len (which-or-empty "alien-ir-verify")) 0) (which-or-empty "alien-ir-verify"))
                    (t "alien-ir-verify")))
-         (gr (p10-run (list ar "--lib-dir" "lib" (p10-shader-cli)
-                            "--out-dir" gen-dir "--only" "vulkan-spirv")))
+         (ge (p10-ensure-spirv-gen tmp))
+         (gr (list (if (equal ge "") 0 1) "" ge))
          (spv-o (cat gen-dir "/vulkan_spirv_leaves.o"))
          (vkops-o (cat gen-dir "/rt_vulkan_ops_leaves.o"))
          (neon-o (cat gen-dir "/rt_neon_leaves.o"))
@@ -289,11 +288,280 @@
               (p10-run (append (list cc "-std=c99") fl (list "-c" "ext/ml/rt_vulkan_dispatch.c" "-o" (cat tmp "/p10disp.o"))))
               o))
          (l (if (and (fx= (nth 0 da) 0) (fx= (nth 0 d) 0) (fx= (nth 0 o) 0) (fx= (nth 0 p) 0))
-              (p10-run (list cc (cat tmp "/p10drv_aln.o") (cat tmp "/p10drv.o") (cat tmp "/p10ops.o") (cat tmp "/p10disp.o") spv-o vkops-o neon-o "-o" exe "-ldl" "-lm" "-pthread"))
+              (p10-run (append (list cc (cat tmp "/p10drv_aln.o") (cat tmp "/p10drv.o") (cat tmp "/p10ops.o") (cat tmp "/p10disp.o") spv-o vkops-o neon-o)
+                               (append (if (equal (native-target) "aarch64-apple-darwin") nil (list "-rdynamic" "-Wl,--hash-style=both"))
+                                       (list "-o" exe "-ldl" "-lm" "-pthread"))))
               (list 1 "" ""))))
     (if (fx= (nth 0 l) 0)
       ""
       (s/trunc (cat (nth 2 gr) (nth 2 lr) (nth 2 nr) (nth 2 da) (nth 2 d) (nth 2 o) (nth 2 p) (nth 2 l)) 600 "..."))))
+
+;; C types of the rt_vulkan_* functions that only the P10 shim calls. The other names it calls are rows of the M13
+;; table, which ml_abi_check.aln compiles against rt_vulkan_ops.h.
+(def- p10-vk-rows () -> (list (pair str str))
+  (list (cons "rt_vulkan_run_job" "RtVulkanStatus (*)(RtVulkanCtx *, const RtVulkanJob *)")
+        (cons "rt_vulkan_embed_f32"
+              "RtVulkanStatus (*)(RtVulkanCtx *, uint64_t, uint64_t, uint64_t, uint32_t, uint32_t, uint32_t, RtVulkanIdKind)")
+        (cons "rt_vulkan_sdpa_f32"
+              (cat "RtVulkanStatus (*)(RtVulkanCtx *, uint64_t, uint64_t, uint64_t, uint64_t, uint32_t, uint32_t, uint32_t, "
+                   "uint32_t, uint32_t, uint32_t, uint32_t, float, bool)"))
+        (cons "rt_vulkan_embed_ids_ok" "bool (*)(const void *, uint32_t, uint32_t, RtVulkanIdKind)")))
+
+;; Drifted rows, each of which must be refused: a const added to a pointee, one dropped, and a result that converts.
+(def- p10-vk-drifts () -> (list (pair str str))
+  (list (cons "rt_vulkan_run_job" "RtVulkanStatus (*)(const RtVulkanCtx *, const RtVulkanJob *)")
+        (cons "rt_vulkan_run_job" "RtVulkanStatus (*)(RtVulkanCtx *, RtVulkanJob *)")
+        (cons "rt_vulkan_embed_ids_ok" "int (*)(const void *, uint32_t, uint32_t, RtVulkanIdKind)")))
+
+;; C assertions that every function of rows has exactly its row's type.
+(def- p10-vk-asserts ((rows (list (pair str str))) (acc str)) -> str
+  (if (null rows)
+    acc
+    (let ((n (car (car rows))))
+      (p10-vk-asserts (cdr rows)
+        (cat acc "_Static_assert(_Generic(&" n ", " (cdr (car rows)) ": 1, default: 0), \"row " n "\");\n")))))
+
+;; Compile the assertions of rows against rt_vulkan_dispatch.h; returns "" or the diagnostic.
+(def- p10-vk-types ((cc str) (rows (list (pair str str)))) -> str !exec
+  (let ((r (sys-exec (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-Iext/ml" "-fsyntax-only" "-x" "c" "-")
+                     (cat "#include \"rt_vulkan_dispatch.h\"\n" (p10-vk-asserts rows "")))))
+    (if (fx= (nth 0 r) 0) "" (cat "cc: " (nth 2 r)))))
+
+;; Names of the drifted rows that cc accepts or refuses without naming the row.
+(def- p10-vk-accepted ((cc str) (rows (list (pair str str))) (acc str)) -> str !exec
+  (if (null rows)
+    acc
+    (p10-vk-accepted cc (cdr rows)
+      (if (s/contains (p10-vk-types cc (list (car rows))) (cat "row " (car (car rows)))) acc (cat acc " accepts " (cdr (car rows)))))))
+
+;; ml_abi_check.aln in one of its Vulkan modes.
+(def- p10-ml-abi ((args (list str))) -> any (!fs-ro !exec)
+  (let ((ar (if (sh/file-p "build/alien-run") "build/alien-run" "alien-run")))
+    (p10-run (append (list ar "--lib-dir" "lib" "tests/ml/fixtures/ml_abi_check.aln") args))))
+
+;; Exact signatures. The shim is C, so a header that gains a const, or a wider parameter, still compiles and runs.
+(def- p10-vk-signatures ((st any) (cc str)) -> any (!io !fs-ro !exec)
+  (let* ((m (p10-ml-abi (list "vulkan" cc)))
+         (bad (cat (p10-vk-types cc (p10-vk-rows)) (p10-vk-accepted cc (p10-vk-drifts) "")
+                   (if (fx= (nth 0 m) 0) "" (cat (nth 1 m) (nth 2 m))))))
+    (p10-check st "rt_vulkan_* signatures of the P10 shim match the headers exactly; 3 drifted P10 rows are refused"
+      (fx= (len bad) 0) (s/trunc bad 600 "..."))))
+
+;; off, when b holds n bytes there. Like every step of this reader it stops with an error at the first oddity.
+(def- p10-elf-span ((b str) (off i64) (n i64)) -> i64
+  (if (p10-in-range b off n) off (error "ELF table outside the file")))
+
+;; 64-bit field at off, which no real file fills above 2^48.
+(def- p10-elf-u48 ((b str) (off i64)) -> i64
+  (let ((v (p10-u64 b (p10-elf-span b off 8)))) (if (fx< v 0) (error "ELF field above 2^48") v)))
+
+;; The n program headers at off as (type file-offset address file-size header-offset).
+(def- p10-elf-segments ((b str) (off i64) (n i64) (acc any)) -> any
+  (if (fx<= n 0)
+    (reverse acc)
+    (let ((fo (p10-elf-u48 b (fx+ off 8))) (size (p10-elf-u48 b (fx+ off 32))))
+      (p10-elf-span b fo size)
+      (p10-elf-segments b (fx+ off 56) (fx- n 1) (cons (list (p10-u32 b off) fo (p10-elf-u48 b (fx+ off 16)) size off) acc)))))
+
+;; The PT_LOAD segment whose file part holds all n bytes at address va.
+(def- p10-load-of ((segs any) (va i64) (n i64)) -> any
+  (cond
+    ((null segs) (error "ELF address range outside every load segment"))
+    ((let ((s (car segs))) (and (fx= (nth 0 s) 1) (fx>= va (nth 2 s)) (fx<= (fx+ va n) (fx+ (nth 2 s) (nth 3 s))))) (car segs))
+    (t (p10-load-of (cdr segs) va n))))
+
+;; File offset of the n bytes at address va.
+(def- p10-elf-at ((b str) (segs any) (va i64) (n i64)) -> i64
+  (let ((s (p10-load-of segs va n))) (p10-elf-span b (fx+ (nth 1 s) (fx- va (nth 2 s))) n)))
+
+;; File offset of the value of dynamic entry tag in b[at..end), or found when there is none.
+(def- p10-elf-slot ((b str) (at i64) (end i64) (tag i64) (found i64)) -> i64
+  (cond
+    ((fx> (fx+ at 16) end) (error "ELF dynamic table without DT_NULL"))
+    ((fx= (p10-u64 b at) 0) found)
+    ((not (fx= (p10-u64 b at) tag)) (p10-elf-slot b (fx+ at 16) end tag found))
+    ((fx>= found 0) (error "ELF dynamic entry given twice"))
+    (t (p10-elf-slot b (fx+ at 16) end tag (fx+ at 8)))))
+
+;; The segments of type ty.
+(def- p10-segs-of ((segs any) (ty i64)) -> any
+  (cond ((null segs) nil) ((fx= (nth 0 (car segs)) ty) (cons (car segs) (p10-segs-of (cdr segs) ty))) (t (p10-segs-of (cdr segs) ty))))
+
+;; ELF64 image b as (b segments slot), where slot gives the file offset of a dynamic entry's value, or -1.
+(def- p10-elf-open ((b str)) -> any
+  (if (or (not (p10-in-range b 0 64)) (not (s/starts-with b (cat (bytes-byte 127) "ELF" (bytes-byte 2) (bytes-byte 1)))) (not (fx= (u16-le b 54) 56)))
+    (error "not a little-endian ELF64 file")
+    (let* ((n (u16-le b 56)) (segs (p10-elf-segments b (p10-elf-span b (p10-elf-u48 b 32) (fx* n 56)) n nil)) (dyns (p10-segs-of segs 2)))
+      (if (not (fx= (len dyns) 1))
+        (error "ELF file without exactly one PT_DYNAMIC")
+        (let* ((size (nth 3 (car dyns))) (at (p10-elf-at b segs (nth 2 (car dyns)) size)))
+          (list b segs (lambda ((tag i64)) -> i64 (p10-elf-slot b at (fx+ at size) tag -1))))))))
+
+;; Value of dynamic entry tag, which must exist.
+(def- p10-elf-tag ((im any) (tag i64)) -> i64 (p10-elf-u48 (nth 0 im) (funcall (nth 2 im) tag)))
+
+;; 32-bit word at address va.
+(def- p10-elf-word ((im any) (va i64)) -> i64 (p10-u32 (nth 0 im) (p10-elf-at (nth 0 im) (nth 1 im) va 4)))
+
+;; File offset of dynamic symbol i.
+(def- p10-dyn-sym ((im any) (i i64)) -> i64 (p10-elf-at (nth 0 im) (nth 1 im) (fx+ (p10-elf-tag im 6) (fx* 24 i)) 24))
+
+;; True when dynamic symbol i is defined and called name, whatever its type and visibility: dlsym finds every such symbol.
+(def- p10-dyn-match ((im any) (i i64) (name str)) -> bool
+  (let* ((b (nth 0 im)) (e (p10-dyn-sym im i)) (size (p10-elf-tag im 10)))
+    (and (equal (p10-elf-name b (list "" 0 0 (p10-elf-at b (nth 1 im) (p10-elf-tag im 5) size) size) (p10-u32 b e)) name)
+         (not (fx= (u16-le b (fx+ e 6)) 0)) (not (fx= (p10-u64 b (fx+ e 8)) 0)))))
+
+;; True when dynamic symbol i is a global or weak function of default visibility.
+(def- p10-dyn-func ((im any) (i i64)) -> bool
+  (let* ((b (nth 0 im)) (e (p10-dyn-sym im i)) (info (byte b (fx+ e 4))))
+    (and (or (fx= info 18) (fx= info 34)) (fx= (fxand (byte b (fx+ e 5)) 3) 0))))
+
+;; The two hash functions over the bytes of s from i on; h starts at 5381 for DT_GNU_HASH and at 0 for DT_HASH.
+(def- p10-gnu-hash ((s str) (i i64) (h i64)) -> i64
+  (if (fx>= i (len s)) h (p10-gnu-hash s (fx+ i 1) (fxand (fx+ (fx* h 33) (byte s i)) 4294967295))))
+(def- p10-sysv-hash ((s str) (i i64) (h i64)) -> i64
+  (if (fx>= i (len s)) h
+    (let ((v (fx+ (fx* h 16) (byte s i)))) (p10-sysv-hash s (fx+ i 1) (fxand (fxxor v (fxand (fxshr v 24) 240)) 268435455)))))
+
+;; Tags of the two hash tables.
+(def- P10-DT-HASH () -> i64 4)
+(def- P10-DT-GNU-HASH () -> i64 1879047925)
+
+;; First symbol from i on, in the chain whose word for symbol 0 would be at address zero, with name's hash h and name, or 0.
+;; A word is a hash without its last bit, which ends the chain.
+(def- p10-gnu-chain ((im any) (name str) (h i64) (zero i64) (i i64)) -> i64
+  (let ((w (p10-elf-word im (fx+ zero (fx* 4 i)))))
+    (cond
+      ((and (fx= (fxshr w 1) (fxshr h 1)) (p10-dyn-match im i name)) i)
+      ((fx= (fxand w 1) 1) 0)
+      (t (p10-gnu-chain im name h zero (fx+ i 1))))))
+
+;; Symbol that a loader finds for name in DT_GNU_HASH, or 0: both bloom bits, then the bucket, then its chain.
+(def- p10-gnu-find ((im any) (name str)) -> i64
+  (let* ((at (p10-elf-tag im (P10-DT-GNU-HASH))) (nb (p10-elf-word im at)) (first (p10-elf-word im (fx+ at 4)))
+         (words (p10-elf-word im (fx+ at 8))) (shift (p10-elf-word im (fx+ at 12))) (h (p10-gnu-hash name 0 5381))
+         (buckets (fx+ at (fx+ 16 (fx* 8 words)))))
+    (p10-elf-at (nth 0 im) (nth 1 im) at (fx+ 16 (fx+ (fx* 8 words) (fx* 4 nb))))
+    (if (or (fx= nb 0) (fx= words 0) (not (fx= (fxand words (fx- words 1)) 0)) (fx> shift 31))
+      (error "malformed DT_GNU_HASH header")
+      (let* ((bloom (fx+ at (fx+ 16 (fx* 8 (fxand (fxshr h 6) (fx- words 1))))))
+             (bit (lambda ((k i64)) -> i64 (fxand (fxshr (p10-elf-word im (fx+ bloom (fxand (fxshr k 3) 4))) (fxand k 31)) 1)))
+             (i (p10-elf-word im (fx+ buckets (fx* 4 (fxmod h nb))))))
+        (cond
+          ((or (fx= (funcall bit h) 0) (fx= (funcall bit (fxshr h shift)) 0) (fx= i 0)) 0)
+          ((fx< i first) (error "DT_GNU_HASH bucket before the first hashed symbol"))
+          (t (p10-gnu-chain im name h (fx- (fx+ buckets (fx* 4 nb)) (fx* 4 first)) i)))))))
+
+;; First symbol called name in the DT_HASH chain that starts at symbol i, or 0. The chain table at address chain has n
+;; words, so a walk of more than left = n steps repeats itself.
+(def- p10-sysv-chain ((im any) (name str) (chain i64) (n i64) (left i64) (i i64)) -> i64
+  (cond
+    ((fx= i 0) 0)
+    ((or (fx>= i n) (fx= left 0)) (error "DT_HASH chain leaves its table or repeats a symbol"))
+    ((p10-dyn-match im i name) i)
+    (t (p10-sysv-chain im name chain n (fx- left 1) (p10-elf-word im (fx+ chain (fx* 4 i)))))))
+
+;; Symbol that a loader finds for name in DT_HASH, or 0: the bucket, then its chain.
+(def- p10-sysv-find ((im any) (name str)) -> i64
+  (let* ((at (p10-elf-tag im (P10-DT-HASH))) (nb (p10-elf-word im at)) (n (p10-elf-word im (fx+ at 4))))
+    (p10-elf-at (nth 0 im) (nth 1 im) at (fx+ 8 (fx* 4 (fx+ nb n))))
+    (if (fx= nb 0) (error "DT_HASH without buckets")
+      (p10-sysv-chain im name (fx+ at (fx+ 8 (fx* 4 nb))) n n (p10-elf-word im (fx+ at (fx+ 8 (fx* 4 (fxmod (p10-sysv-hash name 0 0) nb)))))))))
+
+;; Symbol that name resolves to, or 0. Loaders use either table, so both must give the same answer.
+(def- p10-dyn-find ((im any) (name str)) -> i64
+  (let ((i (p10-gnu-find im name)))
+    (if (fx= i (p10-sysv-find im name)) i (error (cat "DT_GNU_HASH and DT_HASH disagree on " name)))))
+
+;; The names that don't resolve to a function that callers can use.
+(def- p10-dyn-missing ((im any) (names (list str))) -> (list str)
+  (if (null names) nil
+    (let ((i (p10-dyn-find im (car names))) (rest (p10-dyn-missing im (cdr names))))
+      (if (and (not (fx= i 0)) (p10-dyn-func im i)) rest (cons (car names) rest)))))
+
+;; "" when the audit still finds an exported symbol whose type or visibility says something else, and refuses it as a
+;; function: a control that must be absent can't hide behind either. Else the change that hid it.
+(def- p10-hidden-by ((b str) (name str)) -> str !try
+  (let* ((im (p10-elf-open b)) (e (p10-dyn-sym im (p10-dyn-find im name))))
+    (p10-hidden-loop name (list (cons "STV_PROTECTED" (p10-patched b (fx+ e 5) 3 1))
+                                (cons "GLOBAL OBJECT" (p10-patched b (fx+ e 4) 17 1))
+                                (cons "GLOBAL NOTYPE" (p10-patched b (fx+ e 4) 16 1))))))
+(def- p10-hidden-loop ((name str) (xs (list (pair str str)))) -> str
+  (if (null xs) ""
+    (let ((im (p10-elf-open (cdr (car xs)))))
+      (if (or (fx= (p10-dyn-find im name) 0) (null (p10-dyn-missing im (list name)))) (car (car xs)) (p10-hidden-loop name (cdr xs))))))
+
+;; "" when a loader of ELF64 image b resolves every one of names but not vkops_job_check, else what is wrong. It reads
+;; through PT_DYNAMIC, so a file without section headers gives the same answer.
+(def- p10-dyn-problem ((b str) (names (list str))) -> str !try
+  (let ((r (xa-try (lambda () -> str
+             (let* ((im (p10-elf-open b)) (bad (p10-dyn-missing im names)))
+               (cond
+                 ((not (null bad)) (cat "missing: " (string-join bad " ")))
+                 ((not (fx= (p10-dyn-find im "vkops_job_check") 0)) "exported: vkops_job_check")
+                 ((fx= (p10-elf-tag im 11) 24) "")
+                 (t "DT_SYMENT isn't 24")))))))
+    (if (eq (at r 0) 'ok) (at r 1) (str (at r 1)))))
+
+;; v as n little-endian bytes, and image b with them at off.
+(def- p10-le ((v i64) (n i64)) -> str (if (fx<= n 0) "" (cat (bytes-byte (fxand v 255)) (p10-le (fxshr v 8) (fx- n 1)))))
+(def- p10-patched ((b str) (off i64) (v i64) (n i64)) -> str (cat (sub b 0 off) (p10-le v n) (sub b (fx+ off n) (len b))))
+
+;; Image b with the bucket of hash h, among the n at offset at, and the next bucket exchanged.
+(def- p10-swapped ((b str) (at i64) (n i64) (h i64)) -> str
+  (let ((x (fx+ at (fx* 4 (fxmod h n)))) (y (fx+ at (fx* 4 (fxmod (fx+ h 1) n)))))
+    (p10-patched (p10-patched b x (p10-u32 b y) 4) y (p10-u32 b x) 4)))
+
+;; Damaged copies of ELF image b as (fault . copy). In each of them a loader misses rt_vulkan_run_job or reads outside a table.
+(def- p10-elf-faults ((b str)) -> (list (pair str str))
+  (let* ((im (p10-elf-open b)) (segs (nth 1 im)) (slot (nth 2 im)) (strs (p10-elf-tag im 5)) (load (p10-load-of segs strs 1))
+         (last (lambda ((tag i64)) -> i64 (let ((s (p10-load-of segs (p10-elf-tag im tag) 1))) (fx- (fx+ (nth 2 s) (nth 3 s)) 1))))
+         (job "rt_vulkan_run_job") (h (p10-gnu-hash job 0 5381))
+         (elf (p10-elf-at b segs (p10-elf-tag im (P10-DT-HASH)) 8)) (gnu (p10-elf-at b segs (p10-elf-tag im (P10-DT-GNU-HASH)) 16))
+         (nb (p10-u32 b gnu)) (words (p10-u32 b (fx+ gnu 8))) (buckets (fx+ gnu (fx+ 16 (fx* 8 words))))
+         (chain (fx+ (fx+ buckets (fx* 4 nb)) (fx* 4 (fx- (p10-gnu-find im job) (p10-u32 b (fx+ gnu 4)))))))
+    (list (cons "cut magic" (sub b 0 3))
+          (cons "no program headers" (p10-patched b 56 0 2))
+          (cons "load segment ends in the string table" (p10-patched b (fx+ (nth 4 load) 32) (fx+ 1 (fx- strs (nth 2 load))) 8))
+          (cons "load offset 2^48 - 1" (p10-patched b (fx+ (nth 4 load) 8) 281474976710655 8))
+          (cons "DT_STRSZ 1" (p10-patched b (funcall slot 10) 1 8))
+          (cons "DT_HASH at the end of its segment" (p10-patched b (funcall slot (P10-DT-HASH)) (funcall last (P10-DT-HASH)) 8))
+          (cons "DT_GNU_HASH at the end of its segment"
+                (p10-patched b (funcall slot (P10-DT-GNU-HASH)) (funcall last (P10-DT-GNU-HASH)) 8))
+          (cons "no DT_HASH buckets" (p10-patched b elf 0 4))
+          (cons "no DT_GNU_HASH buckets" (p10-patched b gnu 0 4))
+          (cons "empty DT_HASH bucket table" (p10-patched b (fx+ elf 8) 0 (fx* 4 (p10-u32 b elf))))
+          (cons "DT_HASH chain count 2^32 - 1" (p10-patched b (fx+ elf 4) 4294967295 4))
+          (cons "exchanged DT_HASH buckets" (p10-swapped b (fx+ elf 8) (p10-u32 b elf) (p10-sysv-hash job 0 0)))
+          (cons "exchanged DT_GNU_HASH buckets" (p10-swapped b buckets nb h))
+          (cons "empty bloom filter" (p10-patched b (fx+ gnu 16) 0 (fx* 8 words)))
+          (cons "changed chain hash" (p10-patched b chain (fxxor (p10-u32 b chain) 2) 4)))))
+
+;; Names of the damaged copies that pass the audit.
+(def- p10-faults-read ((xs (list (pair str str))) (names (list str)) (acc str)) -> str !try
+  (if (null xs) acc
+    (p10-faults-read (cdr xs) names (if (equal (p10-dyn-problem (cdr (car xs)) names) "") (cat acc "accepts " (car (car xs)) "; ") acc))))
+
+;; Dynamic symbols of the linked driver. A static link succeeds whatever the visibility is, so only a loader's lookup
+;; shows a function that shared-library callers can't reach. The hidden leaf vkops_job_check, which rt_vulkan_run_job
+;; calls, is the control: it must not resolve. Only a Mach-O driver skips. Any other file must pass as ELF64, with or
+;; without section headers, and its damaged copies must not.
+(def- p10-vk-dynamic ((st any) (exe str)) -> any (!io !fs-ro !exec !try)
+  (let ((b (read-file exe)))
+    (if (s/starts-with b (cat (bytes-byte 207) (bytes-byte 250) (bytes-byte 237) (bytes-byte 254)))
+      (record-optional-skip st "dynamic symbols of the P10 driver: a Mach-O file")
+      (let* ((m (p10-ml-abi (list "vulkan-symbols")))
+             (names (p10-names-loop (p10-vk-rows) (s/split-ws (nth 1 m))))
+             (bad (p10-dyn-problem b names))
+             (why (cond
+                    ((or (not (fx= (nth 0 m) 0)) (fx<= (len names) (len (p10-vk-rows)))) (cat "no symbol table to compare: " (nth 2 m)))
+                    ((not (equal bad "")) bad)
+                    ((not (equal (p10-dyn-problem (p10-patched (p10-patched b 40 0 8) 58 0 6) names) "")) "needs section headers")
+                    ((not (equal (p10-hidden-by b "rt_vulkan_run_job") "")) (cat "absent once changed to " (p10-hidden-by b "rt_vulkan_run_job")))
+                    (t (p10-faults-read (p10-elf-faults b) names "")))))
+        (p10-check st "a loader finds every rt_vulkan_* function of both tables in the linked P10 driver, but not hidden vkops_job_check; 15 damaged copies fail"
+          (equal why "") (s/trunc why 600 "..."))))))
 
 ;; Lines of out that start with prefix (after leading blanks).
 (def- p10-lines-with ((lines (list str)) (prefix str) (acc (list str))) -> (list str)
@@ -358,6 +626,8 @@
 
 ;; Valgrind Memcheck of the Pure-Alien P10 driver and the shared Pure-Alien SPIR-V interpreter (the -O2 Alien object's
 ;; foreign-memory reads of C heap words are not ASan-instrumented); optional extra skipped only when valgrind is absent.
+;; Memcheck sees the C heap, which holds the SPIR-V words, but not the buffers of ffi-alloc-buf. So --large-once leaves
+;; the three slow SDPA shapes out of the second pass, where they would only read the same words again.
 (def- p10-valgrind ((st any) (exe str)) -> any (!io !fs-ro !exec)
   (let ((vg (which-or-empty "valgrind"))
         (timer (let ((t1 (which-or-empty "timeout"))) (if (fx> (len t1) 0) t1 (which-or-empty "gtimeout"))))
@@ -366,7 +636,7 @@
       (record-optional-skip st "Valgrind Memcheck of the Pure-Alien P10 driver: valgrind not found")
       (let* ((r (p10-run (append (if (fx> (len timer) 0) (list timer "1800") nil)
                                  (list vg "-q" "--error-exitcode=99" "--leak-check=full"
-                                       "--errors-for-leak-kinds=definite,indirect" exe))))
+                                       "--errors-for-leak-kinds=definite,indirect" exe "--large-once"))))
              (out (nth 1 r)))
         (p10-check st label (and (fx= (nth 0 r) 0) (s/contains out "failures=0") (s/contains out "P10_VULKAN_LLM_DRIVER_PASSED"))
                    (s/trunc (cat "rc=" (str (nth 0 r)) " " (nth 2 r)) 600 "..."))))))
@@ -379,7 +649,9 @@
            (err (p10-build-driver (car ccs) tmp exe))
            (s0 (p10-check st (cat (sh/basename (car ccs)) " driver build (driver C11, backend + dispatch strict C99)")
                  (fx= (len err) 0) err)))
-      (if (fx= (len err) 0) (p10-valgrind (p10-run-driver s0 exe tmp) exe) s0))))
+      (if (fx= (len err) 0)
+        (p10-valgrind (p10-run-driver (p10-vk-dynamic (p10-vk-signatures s0 (car ccs)) exe) exe tmp) exe)
+        s0))))
 
 ;; ---------------------------------------------------------------------------
 ;; Pillar 3: aarch64-android ELF64 object and shared-library link plan
@@ -433,6 +705,11 @@
      (p10-wx-secs (cdr secs) (cons (nth 0 (car secs)) acc)))
     (t (p10-wx-secs (cdr secs) acc))))
 
+;; The name at offset off of string table strtab, which must end inside the table.
+(def- p10-elf-name ((b str) (strtab any) (off i64)) -> str
+  (let ((nm (if (fx< off (nth 4 strtab)) (nul-cstr b (fx+ (nth 3 strtab) off)) "")))
+    (if (fx< (fx+ off (len nm)) (nth 4 strtab)) nm (error "ELF symbol name outside its string table"))))
+
 ;; Defined GLOBAL / WEAK symbols of .symtab as (name . st_other); undefined imports are skipped.
 (def- p10-elf-globals ((b str) (symtab any) (strtab any) (i i64) (n i64) (acc any)) -> any
   (if (fx>= i n)
@@ -440,7 +717,7 @@
     (let* ((e (fx+ (nth 3 symtab) (fx* i 24)))
            (bind (fxshr (char-code-at b (fx+ e 4)) 4))
            (shndx (u16-le b (fx+ e 6)))
-           (nm (nul-cstr b (fx+ (nth 3 strtab) (p10-u32 b e)))))
+           (nm (p10-elf-name b strtab (p10-u32 b e))))
       (p10-elf-globals b symtab strtab (fx+ i 1) n
         (if (and (or (fx= bind 1) (fx= bind 2)) (not (fx= shndx 0)))
           (cons (cons nm (fxand (char-code-at b (fx+ e 5)) 3)) acc)

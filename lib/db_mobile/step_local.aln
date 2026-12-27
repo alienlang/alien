@@ -13,7 +13,7 @@
     fast-get-body-vcache fast-range-body-vcache
     fast-get-prepare-vcache fast-get-emit-span fast-range-is-stateless-p
     patch-row-vals lookup-staged-row-vcache put-overlay put-overlay-checked
-    handle-query handle-subscribe handle-unsubscribe handle-sub-result
+    handle-query handle-subscribe handle-unsubscribe handle-sub-result live-visible-bytes
     handle-persist-failed handle-written handle-manifest-report handle-maintain-common
     handle-persisted-with handle-flushed-with finish-ckpt-start-resp
     handle-ckpt-read-chunk step-ckpt-attach-ext handle-ckpt-attach-ext)
@@ -694,13 +694,17 @@
                (t (sl-vblk-err vc nil nil (sc/STATUS-BAD-REQUEST))))))))))
 
   ;; Encode only what the app can see, for change detection: a row page (rows, has-more, next key), or values or groups.
-  ;; The handle, LSN, work and heap of the envelope can differ between two checks of the same result.
-  (def- live-visible-bytes ((env pr/Mv)) -> str
+  ;; The handle, LSN, work and heap of the envelope can differ between two checks of the same result. A row envelope has
+  ;; 7 fields and the other two have 5. Any other shape counts as a whole, which can only report a change too often.
+  (def live-visible-bytes ((env pr/Mv)) -> str
     (match env
       ((pr/MvList xs)
-       (sc/mv-ok-resp (pr/MvList (if (fx= (vec-len xs) 7)
-                                   (vec (vec-ref xs 2) (vec-ref xs 3) (vec-ref xs 4))
-                                   (vec (vec-ref xs 2))))))
+       (let ((n (vec-len xs)))
+         (if (and (not (fx= n 7)) (not (fx= n 5)))
+           (sc/mv-ok-resp env)
+           (sc/mv-ok-resp (pr/MvList (if (fx= n 7)
+                                       (vec (vec-ref xs 2) (vec-ref xs 3) (vec-ref xs 4))
+                                       (vec (vec-ref xs 2))))))))
       (_ (sc/mv-ok-resp env))))
 
   ;; Execute amode=0 (row) query spec threading VerifiedCache and encoding ADMR directly.

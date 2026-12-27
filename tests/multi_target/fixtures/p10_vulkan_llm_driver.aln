@@ -453,8 +453,8 @@
     (ffi-free-buf ref (fx* (fx+ qn 1) 8)) (ffi-free-buf pc 40)
     0))
 
-;; Run the full kernel parity matrix on backend bk (0=interp, 1=live).
-(def- kernel-suite ((st int) (bk i64)) -> i64 (!io !ffi)
+;; Run the full kernel parity matrix on backend bk (0=interp, 1=live), without its three large SDPA shapes unless large.
+(def- kernel-suite ((st int) (bk i64) (large bool)) -> i64 (!io !ffi)
   (let ((before (ffi-read-i64 st 8)))
     (t-embed st bk 37 67 50 (ID-I32) nil) (t-embed st bk 1 1 1 (ID-I32) nil) (t-embed st bk 130 8 1000 (ID-I32) nil)
     (if (fx= bk 0) (t-embed st bk 9 33 17 (ID-I32) t) nil)
@@ -464,10 +464,12 @@
     (if (fx= bk 0) (t-embed st bk 9 33 17 (ID-U32) t) nil)
     (t-q4 st bk 13 96 32) (t-q4 st bk 70 256 32) (t-q4 st bk 5 64 16)
     (t-q4 st bk 3 6 2) (t-q4 st bk 1 32 32) (t-q4 st bk 4 0 32)
-    (t-sdpa st bk 1 4 2 5 37 40 72 0.117851 t 0)
-    (t-sdpa st bk 2 2 2 3 70 70 16 0.25 nil 0)
+    (if large
+      (progn (t-sdpa st bk 1 4 2 5 37 40 72 0.117851 t 0)
+             (t-sdpa st bk 2 2 2 3 70 70 16 0.25 nil 0)
+             (t-sdpa st bk 1 8 2 1 130 160 64 0.125 t 0))
+      nil)
     (t-sdpa st bk 1 2 1 6 4 4 8 0.35 t 0)
-    (t-sdpa st bk 1 8 2 1 130 160 64 0.125 t 0)
     (t-sdpa st bk 1 2 2 3 0 4 5 0.5 t 0)
     (t-sdpa st bk 1 2 1 4 9 12 5 0.5 t 1)
     (t-sdpa st bk 1 2 1 4 9 12 5 0.5 t 2)
@@ -638,18 +640,19 @@
     (ffi-free-buf kk 16) (ffi-free-buf vv 16) (ffi-free-buf oo 8)
     0))
 
-;; Parse CLI arguments into (dump-dir loader require-live).
-(def- parse-args ((args (list str)) (dd str) (ld str) (rl bool)) -> (list any)
+;; Parse CLI arguments into (dump-dir loader require-live large-once).
+(def- parse-args ((args (list str)) (dd str) (ld str) (rl bool) (once bool)) -> (list any)
   (cond
-    ((null args) (list dd ld rl))
-    ((and (equal (car args) "--dump-spv") (not (null (cdr args)))) (parse-args (cdr (cdr args)) (car (cdr args)) ld rl))
-    ((and (equal (car args) "--loader") (not (null (cdr args)))) (parse-args (cdr (cdr args)) dd (car (cdr args)) rl))
-    ((equal (car args) "--require-live") (parse-args (cdr args) dd ld t))
+    ((null args) (list dd ld rl once))
+    ((and (equal (car args) "--dump-spv") (not (null (cdr args)))) (parse-args (cdr (cdr args)) (car (cdr args)) ld rl once))
+    ((and (equal (car args) "--loader") (not (null (cdr args)))) (parse-args (cdr (cdr args)) dd (car (cdr args)) rl once))
+    ((equal (car args) "--require-live") (parse-args (cdr args) dd ld t once))
+    ((equal (car args) "--large-once") (parse-args (cdr args) dd ld rl t))
     (t (list "ERR" "" nil))))
 
 ;; Entry point: emit/audit SPIR-V, run 21 mutations, run interpreter + optional live GPU suite.
 (def main () -> i64 (!io !fs !ffi)
-  (let* ((pa (parse-args (cdr (sys-argv)) "" "" nil))
+  (let* ((pa (parse-args (cdr (sys-argv)) "" "" nil nil))
          (dump-dir (nth 0 pa)) (loader (nth 1 pa)) (req-live (nth 2 pa)))
     (if (equal dump-dir "ERR")
       2
@@ -663,8 +666,8 @@
             (print (cat "failures=" (str fl))) (ffi-free-buf st 64) 1)
           (progn
             (verifier-mutations st)
-            (ffi-write-i64 st 48 65535) (kernel-suite st 0)
-            (ffi-write-i64 st 48 2) (kernel-suite st 0)
+            (ffi-write-i64 st 48 65535) (kernel-suite st 0 t)
+            (ffi-write-i64 st 48 2) (kernel-suite st 0 (not (nth 3 pa)))
             (ffi-write-i64 st 48 65535)
             (print (cat "[INFO] interp max_abs_err embed=" (str (ffi-read-f64 st 24))
                         " q4_g32=" (str (ffi-read-f64 st 32)) " sdpa=" (str (ffi-read-f64 st 40))))
@@ -675,7 +678,7 @@
               (if (fx= ist 0)
                 (progn
                   (ffi-write-f64 st 24 0.0) (ffi-write-f64 st 32 0.0) (ffi-write-f64 st 40 0.0)
-                  (kernel-suite st 1)
+                  (kernel-suite st 1 t)
                   (live-jobs-and-neg st)
                   (st-inc-chk st (= (c-vk-active) 0) "active_handles == 0")
                   (st-inc-chk st (fx= (c-vk-infook) 1) "live_bytes == 0")

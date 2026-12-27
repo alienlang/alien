@@ -747,7 +747,14 @@
      (and (equal (sm/sqlresult-cols sr) (vec label label))
           (equal (sm/sqlresult-rows sr) expected)))))
 
-;; Repeating a plain column or a grouped aggregate leaves an unambiguous sort key.
+;; Status of sql: 0 when it runs, else its SqlErr code.
+(def- sql-code ((snap en/DbSnap) (sql str)) -> i64
+  (match (sm/sql-exec-snap snap sql 1000)
+    ((res/Err e) (sm/sql-err-code e))
+    ((res/Ok _) 0)))
+
+;; Repeating a plain column or an aggregate, grouped or not, leaves an unambiguous sort key. A wildcard over a self
+;; join repeats labels of different columns, and `uid` names two distinct labels, so both stay refused (5).
 (def- g6-sql-repeated-order-key () -> bool
   (let* ((snap (en/engine-pub-snap (mk-seeded-engine)))
          (col (check-order snap "SELECT id, id FROM users ORDER BY id DESC" "id"
@@ -756,8 +763,16 @@
                       (vec (dbt/DbInt 1) (dbt/DbInt 1)))))
          (agg (check-order snap "SELECT COUNT(*), COUNT(*) FROM users GROUP BY region ORDER BY COUNT(*) DESC" "COUNT(*)"
                 (list (vec (dbt/DbInt 2) (dbt/DbInt 2))
-                      (vec (dbt/DbInt 1) (dbt/DbInt 1))))))
-    (and col agg)))
+                      (vec (dbt/DbInt 1) (dbt/DbInt 1)))))
+         (one (check-order snap "SELECT COUNT(*), COUNT(*) FROM users ORDER BY COUNT(*)" "COUNT(*)"
+                (list (vec (dbt/DbInt 3) (dbt/DbInt 3)))))
+         (self "SELECT * FROM users JOIN users ON users.tier = users.tier")
+         (join " FROM users JOIN orders ON users.id = orders.uid"))
+    (and col agg one
+         (fx= (sql-code snap self) 0)
+         (fx= (sql-code snap (cat self " ORDER BY users.id")) 5)
+         (fx= (sql-code snap (cat "SELECT uid, uid, oid" join " ORDER BY uid")) 0)
+         (fx= (sql-code snap (cat "SELECT uid, uid, orders.uid" join " ORDER BY uid")) 5))))
 
 ;; Run all test groups; return 0 on pass else 1-based failing group index.
 (def main () -> i64

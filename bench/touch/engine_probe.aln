@@ -94,16 +94,18 @@
 (def- stats-from ((app int) (out int) (i i64)) -> i64 !ffi
   (if (fx>= i 8) 0 (progn (ffi-write-i32 out (fx* i 4) (fx+ 1000 i)) (stats-from app out (fx+ i 1)))))
 
-;; clock_gettime on the fake clock. Read n of overflow:n gets a seconds field far enough in the
-;; past that scaling the interval to nanoseconds overflows i64, and nsec:n answers read n with
-;; the largest legal tv_nsec and the next read with one past it.
+;; clock_gettime on the fake clock. overflow:n answers read n with 290,448,383 ns and the next read
+;; with 18,446,744,074 s, whose nanoseconds pass i64 and wrap to 290,448,384. Unchecked, that would
+;; look like a valid interval of 1 ns, so only the multiplication check can refuse it. nsec:n answers
+;; read n with the largest legal tv_nsec and the next read with one past it.
 (def probe-clock ((clock i64) (ts int)) -> i64 !ffi
   (let* ((n (c-reads)) (rc (c-clock clock ts)))
     (if (not (fx= rc 0))
       rc
       (progn
         (cond
-          ((fault? "overflow" n) (progn (ffi-write-i64 ts 0 -18446744074) (ffi-write-i64 ts 8 0)))
+          ((fault? "overflow" n) (progn (ffi-write-i64 ts 0 0) (ffi-write-i64 ts 8 290448383)))
+          ((fault? "overflow" (fx- n 1)) (progn (ffi-write-i64 ts 0 18446744074) (ffi-write-i64 ts 8 0)))
           ((fault? "nsec" n) (progn (ffi-write-i64 ts 0 0) (ffi-write-i64 ts 8 999999999)))
           ((fault? "nsec" (fx- n 1)) (progn (ffi-write-i64 ts 0 0) (ffi-write-i64 ts 8 1000000000)))
           (t 0))
