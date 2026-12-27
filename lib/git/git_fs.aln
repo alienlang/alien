@@ -666,18 +666,18 @@
       ((res/Err m) (res/Err m))
       ((res/Ok pr) (res/Ok (car pr)))))
 
-  ;; Collect the 40-hex OID lines of a shallow file from pos into acc.
+  ;; Collect the OIDs of a shallow file from pos into acc. Like git, each line must start with 40 hex digits and any text
+  ;; after them, such as the CR of a CRLF line end, is ignored.
   (def- shallow-loop ((txt str) (pos i64) (acc (map str bool))) -> (res/Result (map str bool) str)
     (if (fx>= pos (len txt))
       (res/Ok acc)
       (match (obj/oid-from-hex-span txt pos)
         ((res/Err _) (res/Err "git: malformed shallow file"))
         ((res/Ok oid)
-         (if (and (fx< (fx+ pos 40) (len txt)) (not (fx= (byte txt (fx+ pos 40)) 10)))
-           (res/Err "git: malformed shallow file")
-           (shallow-loop txt (fx+ pos 41) (put acc oid t)))))))
+         (let ((nl (bytes-find-byte-in txt (fx+ pos 40) (len txt) 10)))
+           (if (fx< nl 0) (res/Ok (put acc oid t)) (shallow-loop txt (fx+ nl 1) (put acc oid t))))))))
 
-  ;; Load <commondir>/shallow (one commit OID per line, written by clone --depth) as a set; empty when the file is absent.
+  ;; Load <commondir>/shallow (a commit OID on each line, written by clone --depth) as a set; empty when the file is absent.
   (def- load-shallow ((repo GitFsRepo)) -> (res/Result (map str bool) str) (!fs-ro !try)
     (let ((p (path-join (gitfsrepo-commondir repo) "shallow")))
       (match (try-stat p)

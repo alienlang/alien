@@ -615,6 +615,40 @@
             (cons "short parent" (cat tree "parent 1234\n" long-au co))
             (cons "parent with CR" (cat tree (sub par 0 47) "\r\n" au co))))))
 
+;; Write each (label . text) as the shallow file and compare the walk from tip with git.
+(def- check-shallow-texts ((git-bin str) (dir str) (tip str) (cases (list (pair str str)))) -> bool (!io !fs !exec !try)
+  (if (null cases)
+    t
+    (let ((_s (write-file (sh/path-join dir ".git/shallow") (cdr (car cases)))))
+      (and (check-rev-list-match git-bin dir tip (cat "shallow file with " (car (car cases))))
+           (check-shallow-texts git-bin dir tip (cdr cases))))))
+
+;; Git reads 40 hex digits at the start of each shallow line and ignores the rest, but every line must have them.
+(def- test-shallow-file-format ((git-bin str) (td str)) -> bool (!io !fs !exec !try)
+  (let* ((r (sh/path-join td "sh_format"))
+         (_mk (sh/mkdir-p r))
+         (_i (git-cmd git-bin r (list "init" "-q" "-b" "main") "1700002200" ""))
+         (_c0 (commit-file git-bin r "0" "1700002200"))
+         (_c1 (commit-file git-bin r "1" "1700002201"))
+         (_c2 (commit-file git-bin r "2" "1700002202"))
+         (hexes (git-cmd git-bin r (list "rev-list" "HEAD") "1700002202" ""))
+         (tip (nth 0 (parse-hex-lines hexes 0 (len hexes) nil)))
+         (o (sub hexes 41 81))
+         (z "1111111111111111111111111111111111111111"))
+    (check-shallow-texts git-bin r tip
+      (list (cons "LF" (cat z "\n" o "\n"))
+            (cons "CRLF" (cat z "\r\n" o "\r\n"))
+            (cons "text after a space" (cat z " a b\n" o " c\n"))
+            (cons "text right after the id" (cat z "abc\n" o "xyz\n"))
+            (cons "no final newline" (cat z "\n" o))
+            (cons "CR at the end" (cat z "\r\n" o "\r"))
+            (cons "no lines" "")
+            (cons "an empty line" (cat o "\n\n" z "\n"))
+            (cons "an empty CRLF line" (cat o "\r\n\r\n"))
+            (cons "39 digits and CRLF" (cat (sub o 0 39) "\r\n"))
+            (cons "a leading space" (cat " " o "\n"))
+            (cons "a comment line" (cat o "\n# x\n"))))))
+
 ;; An index written with index.skipHash=true ends in zero bytes and must list the same entries as git ls-files.
 (def- test-skip-hash-index ((git-bin str) (td str)) -> bool (!io !fs !exec !try)
   (let* ((r (sh/path-join td "repo_skiphash"))
@@ -845,7 +879,7 @@
          ;; Phase H: M2/M3/M4/LOW live hardening regressions
          (_p7 (run-live-hardening git-bin td))
          ;; Phase I: shallow clones, index.skipHash, and pseudo refs
-         (_p8 (and (test-shallow-clone git-bin td) (test-shallow-commit-headers git-bin td)))
+         (_p8 (and (test-shallow-clone git-bin td) (test-shallow-commit-headers git-bin td) (test-shallow-file-format git-bin td)))
          (_p9 (test-skip-hash-index git-bin td))
          (_p10 (test-pseudo-refs git-bin td))
          (_p11 (test-per-worktree-refs git-bin td))
