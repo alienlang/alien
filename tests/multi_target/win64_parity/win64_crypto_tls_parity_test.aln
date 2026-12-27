@@ -1,33 +1,53 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
-;;; tests/multi_target/platforms/win64_crypto_tls_parity_test.aln -- crypto, random numbers and TLS on Linux and Win64
+;;; tests/multi_target/win64_parity/win64_crypto_tls_parity_test.aln -- crypto, random numbers and TLS on Linux and Win64
 ;;; Builds each program for both targets at -O1 and -O2. The Linux run proves the expected output, and given a linker
 ;;; and a runner the Win64 program must print the same. Programs:
-;;; 1. fixtures/leaf_cabi/pc_win64_crypto_parity.aln: published vectors, digests over many sizes, and the system random
-;;;    source, whose draws must also differ between processes.
+;;; 1. fixtures/leaf_cabi/pc_win64_crypto_parity.aln: published vectors and digests over many sizes for SHA-256 and
+;;;    SHA-512, HMAC and HKDF, AES-128-GCM, AES-256-GCM and ChaCha20-Poly1305 (each with additional data, and with
+;;;    tampered tags, ciphertext, additional data and nonces refused), X25519 agreement and Ed25519 signing, plus the
+;;;    system random source, whose draws must also differ between processes.
 ;;; 2. The same with pc_win64_crypto_abi.aln, on Win64 only: crypto called from machine code that fills the nonvolatile
 ;;;    registers, the C interface of lib/secret_mods/crypto_cabi.aln, and a BCryptGenRandom that fails.
-;;; 3. fixtures/leaf_cabi/pc_win64_tls_parity.aln: TLS 1.3 client and server on the ACR runtime.
-;;; 4. The suites under tests/ that need no other process or Linux file: see `suites`.
-;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/platforms/win64_crypto_tls_parity_test.aln [--no-skip]
-;;; Env: WIN64_LINK (executable run as `$WIN64_LINK <obj> <exe> [<obj or linker option>...]`), WIN64_RUN (Windows program
-;;; runner, else `wine` on PATH), WINEPREFIX (used and left running, else a private prefix whose server is stopped at the
-;;; end), WINESERVER (else the one beside the runner or on PATH), JOBS (parallel processes, default half the cores and at
-;;; most 8), TMPDIR (parent of the private scratch directory), ALIEN_NO_SKIP and CI (see `strict`).
+;;; 3. fixtures/win64_crypto_tls_parity/p256.aln: the P-256 bytes themselves, where the curve suite below reports only
+;;;    counts. RFC 6979 ECDSA, a published ECDH exchange, and chains that derive each step from the one before.
+;;; 4. fixtures/win64_crypto_tls_parity/sansio.aln: TLS 1.3 with no socket and every seed fixed, so the ClientHello, the
+;;;    server flight, the client Finished and each encrypted record have one right answer on both targets.
+;;; 5. fixtures/leaf_cabi/pc_win64_tls_parity.aln: live TLS 1.3 client and server on the ACR runtime.
+;;; 6. The suites under tests/ that need no other process or Linux file: see `suites`.
+;;; win64_parity_harness.aln finds the tools, owns the scratch directory and a private Wine prefix through its supervisor,
+;;; stops Wine and cleans up, also after a signal, and judges the objects and programs. Its header has the variables, the
+;;; exit codes and when a missing tool is a skip, and win64_parity_harness_self_test.aln checks that shared code, cancelled
+;;; runs included. This suite generates its sources, gives some programs several runs and pools the builds, links and runs
+;;; as separate fanouts through `h/run-files`, because pooling every phase keeps the wall time down under the budget.
+;;; Only the Windows runs get a Wine prefix, and it is the one the harness chose; every other command has WINEPREFIX unset,
+;;; so no compiler, linker or Linux program can inherit a caller's prefix. ALIEN_NO_SKIP counts on hosted CI too when it
+;;; has one Windows tool, and CI on its own counts as well: only the lack of both a linker and a runner is a skip there.
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/win64_parity/win64_crypto_tls_parity_test.aln [--no-skip]
+;;; Env: the variables of the harness, plus JOBS (parallel processes, default half the cores and at most 8) and
+;;; ALIEN_MT_JOBS (how many suites run-mt-ci runs at once; more than one caps this suite at two processes, JOBS included).
 
 (import sh :as sh)
 (import str :as s)
-(import mt_test_helpers :only (env-or first-exe no-skip-mode-p which-or-empty tally3-check tally3-skip))
-
+(import win64_parity_harness :as h)
+(import mt_test_helpers :only (env-or tally3-check tally3-skip-reason wine-skips-fail-p))
 ;; A program: its name, source file, whether it needs the ACR runtime, whether Linux runs it too, and its runs. A run is
 ;; a name with arguments.
 (struct Prog (name str) (src str) (acr bool) (linux bool) (runs (list (pair str (list str)))))
 
 ;; One command to run in the pool, and results by name: exit status, output, and errors.
-(type Job (tuple str (list str) (list (pair str str)) (? str) i64))
+(type Job (tuple str (list str) h/Vars i64))
 (type Results (map str (tuple i64 str str)))
 
-;; What every step needs: scratch directory, linker and Windows runner ("" when missing), and environment of Windows runs.
-(struct Env (dir str) (link str) (run str) (jobs i64) (vars (list (pair str str))))
+;; What every step needs: the scratch directory and budget of the harness, its tools, how many processes may run at once,
+;; and the variables of a Windows run.
+(struct Ctx (env h/Env) (tools h/Tools) (jobs i64) (vars h/Vars))
+
+;; Scratch directory of the suite.
+(def- dir-of ((e Ctx)) -> str (h/env-dir (ctx-env e)))
+
+;; Variables of a command that is not a Windows run. WINEPREFIX goes away rather than staying as the caller set it, so the
+;; only prefix any process of this suite ever sees is the one the harness put on the Windows runs themselves.
+(def- no-wine () -> h/Vars (list (cons "WINEPREFIX" nil)))
 
 ;; Test suites that also hold on Windows, without the directory and `_test.aln`. secret_slot_residue and csprng_secret
 ;; stay out because they read /proc.
@@ -72,6 +92,8 @@
           nil t (list vectors (cons " random1" (list "random")) (cons " random2" (list "random")) (cons " random3" (list "random"))))
         (make-prog "abi" (extend (cat dir "/abi-main.aln") parity (read-file (cat fix "crypto_abi.aln"))) nil nil
           (list (cons " registers" (list "abi")) (cons " faults" (list "faults"))))
+        (make-prog "p256-bytes" "tests/multi_target/fixtures/win64_crypto_tls_parity/p256.aln" nil t (list (cons "" nil)))
+        (make-prog "sansio" "tests/multi_target/fixtures/win64_crypto_tls_parity/sansio.aln" nil t (list (cons "" nil)))
         (make-prog "tls" (cat fix "tls_parity.aln") t t (list (cons "" nil))))
       (suite-progs dir (suites) nil))))
 
@@ -79,48 +101,64 @@
 
 ;; Name of a step, and the path of what it builds.
 (def- step ((os str) (opt str) (name str)) -> str (cat os " " opt " " name))
-(def- out-path ((e Env) (opt str) (p Prog) (ext str)) -> str (cat (env-dir e) "/" (prog-name p) opt ext))
+(def- out-path ((e Ctx) (opt str) (p Prog) (ext str)) -> str (cat (dir-of e) "/" (prog-name p) opt ext))
 
 ;; Compiler jobs for one program at one level.
-(def- build-jobs ((e Env) (opt str) (p Prog)) -> (list Job)
+(def- build-jobs ((e Ctx) (opt str) (p Prog)) -> (list Job)
   (let* ((base (append (list "./build/alien") (append (if (prog-acr p) (list "--acr") nil) (list "--lib-dir" "lib" opt "--file" (prog-src p)))))
          (win (vec (step "build win64" opt (prog-name p))
-                (append base (list "--target" "x86-64-pc-windows-msvc" "--out-obj" (out-path e opt p ".obj"))) nil nil 300)))
+                (append base (list "--target" "x86-64-pc-windows-msvc" "--out-obj" (out-path e opt p ".obj"))) (no-wine) 300)))
     (if (prog-linux p)
-      (list (vec (step "build linux" opt (prog-name p)) (append base (list "--bin" (out-path e opt p ".bin"))) nil nil 300) win)
+      (list (vec (step "build linux" opt (prog-name p)) (append base (list "--bin" (out-path e opt p ".bin"))) (no-wine) 300) win)
       (list win))))
 
 ;; Compiler job for the C interface library, which the calling-convention program links.
-(def- lib-job ((e Env) (opt str)) -> Job
+(def- lib-job ((e Ctx) (opt str)) -> Job
   (vec (step "build win64" opt "library")
     (list "./build/alien" "--lib-dir" "lib" opt "--target" "x86-64-pc-windows-msvc" "--lib" "--strict-c-abi" "--file" "lib/secret_mods/crypto_cabi.aln"
-          "--out-obj" (cat (env-dir e) "/library" opt ".obj")) nil nil 300))
+          "--out-obj" (cat (dir-of e) "/library" opt ".obj")) (no-wine) 300))
 
-;; Linker job for one program at one level.
-(def- link-jobs ((e Env) (opt str) (p Prog)) -> (list Job)
-  (list (vec (step "link win64" opt (prog-name p))
-          (append (list (env-link e) (out-path e opt p ".obj") (out-path e opt p ".exe"))
-            (if (prog-linux p) nil (cons (cat (env-dir e) "/library" opt ".obj") (exports)))) nil nil 120)))
+;; Linker job for one program at one level, as `h/link-all` builds the command: a wrapper in WIN64_LINK gets the object, the
+;; program and then what only this program needs, while lld-link gets that first, then the program, the object and the import
+;; libraries. Only the calling-convention program needs more, its C interface library and the functions it exports.
+(def- link-jobs ((e Ctx) (opt str) (p Prog)) -> (list Job)
+  (let* ((obj (out-path e opt p ".obj")) (exe (out-path e opt p ".exe")) (tools (ctx-tools e))
+         (more (if (prog-linux p) nil (cons (cat (dir-of e) "/library" opt ".obj") (exports))))
+         (files (if (null (h/tools-libs tools)) (append (list obj exe) more) (append more (list (cat "/out:" exe) obj) (h/tools-libs tools)))))
+    (list (vec (step "link win64" opt (prog-name p)) (append (h/tools-linker tools) files) (no-wine) 120))))
 
 ;; Jobs that run one program at one level, on Linux or through the Windows runner.
-(def- run-jobs ((e Env) (win bool) (opt str) (p Prog)) -> (list Job)
+(def- run-jobs ((e Ctx) (win bool) (opt str) (p Prog)) -> (list Job)
   (if (or win (prog-linux p)) (run-jobs-loop e win opt p (prog-runs p) nil) nil))
-(def- run-jobs-loop ((e Env) (win bool) (opt str) (p Prog) (runs (list (pair str (list str)))) (acc (list Job))) -> (list Job)
+(def- run-jobs-loop ((e Ctx) (win bool) (opt str) (p Prog) (runs (list (pair str (list str)))) (acc (list Job))) -> (list Job)
   (if (null runs) acc
     (let* ((args (cdr (car runs))) (tail (if (null args) nil (cons "--" args))) (name (cat (prog-name p) (car (car runs))))
-           (job (if win (vec (step "win64" opt name) (append (list (env-run e) (out-path e opt p ".exe")) tail) (env-vars e) nil 240)
-                  (vec (step "linux" opt name) (cons (out-path e opt p ".bin") tail) nil nil 240))))
+           (job (if win
+                  (vec (step "win64" opt name) (append (list (h/tools-runner (ctx-tools e)) (out-path e opt p ".exe")) tail) (ctx-vars e) 240)
+                  (vec (step "linux" opt name) (cons (out-path e opt p ".bin") tail) (no-wine) 240))))
       (run-jobs-loop e win opt p (cdr runs) (cons job acc)))))
 
 ;; Jobs of f for every program at both levels.
 (def- both-levels ((ps (list Prog)) (f (fn (str Prog) (list Job))) (acc (list Job))) -> (list Job)
   (if (null ps) acc (both-levels (cdr ps) f (append (f "-O1" (car ps)) (append (f "-O2" (car ps)) acc)))))
 
-;; Run jobs and add their results to rs.
-(def- run-all ((e Env) (jobs (list Job)) (rs Results)) -> Results (!io !fs-ro !exec !actors !try)
-  (note-results (sh/run-parallel (env-jobs e) jobs) rs))
-(def- note-results ((xs (list (tuple str i64 str str i64))) (rs Results)) -> Results
-  (if (null xs) rs (note-results (cdr xs) (put rs (at (car xs) 0) (vec (at (car xs) 1) (at (car xs) 2) (at (car xs) 3))))))
+;; True when a linker and a runner are both there, so Windows programs can really run.
+(def- live? ((e Ctx)) -> bool (equal (h/missing (ctx-tools e)) ""))
+
+;; The jobs as the harness runs them. Each needs files of its own, and n keeps the jobs of one fanout apart; a later fanout
+;; reuses the names, because the harness has already read the results of the one before.
+(def- harness-jobs ((e Ctx) (n i64) (jobs (list Job))) -> (list h/Job)
+  (if (null jobs) nil
+    (let ((j (car jobs)))
+      (cons (vec (at j 2) (at j 3) (cat (dir-of e) "/job" (str n)) (at j 1)) (harness-jobs e (fx+ n 1) (cdr jobs))))))
+
+;; Run jobs below the supervisor of the harness, several at once, and add their results to rs. Only the shell and `timeout`
+;; of a command carry a mark there, and its process group is recorded before the command starts, so a command that cleans
+;; its own environment is still found in its group, and no command of this suite runs unrecorded.
+(def- run-all ((e Ctx) (jobs (list Job)) (rs Results)) -> Results (!io !fs-ro !exec !actors !try)
+  (if (null jobs) rs (note-results jobs (h/run-files (ctx-env e) (ctx-jobs e) (harness-jobs e 0 jobs)) rs)))
+(def- note-results ((jobs (list Job)) (xs (list h/Run)) (rs Results)) -> Results
+  (if (null jobs) rs (note-results (cdr jobs) (cdr xs) (put rs (at (car jobs) 0) (car xs)))))
 
 ;; ---- Checks ----
 
@@ -162,7 +200,7 @@
     (t t)))
 
 ;; Checks for the runs of one program at one level.
-(def- check-runs ((st (list i64)) (e Env) (rs Results) (opt str) (p Prog) (runs (list (pair str (list str))))) -> (list i64) !io
+(def- check-runs ((st (list i64)) (e Ctx) (rs Results) (opt str) (p Prog) (runs (list (pair str (list str))))) -> (list i64) !io
   (if (null runs) st
     (let* ((name (cat (prog-name p) (car (car runs)))) (l (result rs (step "linux" opt name))) (w (result rs (step "win64" opt name)))
            (first (result rs (step "linux" "-O1" name)))
@@ -172,24 +210,33 @@
                   st))
            (label (cat "Win64 " opt " " name (if (prog-linux p) " prints what Linux prints" " passes"))))
       (check-runs
-        (cond ((equal (env-link e) "") (tally3-skip st1 label "WIN64_LINK")) ((equal (env-run e) "") (tally3-skip st1 label "wine"))
+        (cond ((not (equal (h/tools-no-linker (ctx-tools e)) "")) (tally3-skip-reason st1 label (cat (h/tools-no-linker (ctx-tools e)) " not found")))
+              ((not (equal (h/tools-no-runner (ctx-tools e)) "")) (tally3-skip-reason st1 label (cat (h/tools-no-runner (ctx-tools e)) " not found")))
               (t (check st1 label (and (passed w) (same-output rs opt p (car (car runs)) w)) w)))
         e rs opt p (cdr runs)))))
 
-;; Checks for one program at one level. Its Win64 object must build even where nothing can link or run it.
-(def- check-prog ((st (list i64)) (e Env) (rs Results) (opt str) (p Prog)) -> (list i64) (!io !fs-ro)
+;; Checks for one program at one level. Its Win64 object must build even where nothing can link or run it, and the harness checks
+;; judge the object and, once a linker has made it, the program itself: a complete AMD64 object that needs only Windows, and a
+;; PE32+ program whose imports are system libraries by their exact names, with no C runtime and no delayed imports.
+(def- check-prog ((st (list i64)) (e Ctx) (rs Results) (opt str) (p Prog)) -> (list i64) (!io !fs-ro !try)
   (let* ((b (result rs (step "build win64" opt (prog-name p)))) (built (fx= (at b 0) 0))
          (st1 (check st (cat "Win64 " opt " " (prog-name p) " compiles") built b))
+         (st1 (if built
+                (tally3-check st1 (cat "Win64 " opt " " (prog-name p) " is an AMD64 COFF object")
+                  (h/amd64-coff? (sh/read-file-or (out-path e opt p ".obj") "")))
+                st1))
          (bl (result rs (step "build linux" opt (prog-name p)))) (li (result rs (step "link win64" opt (prog-name p))))
          (st2 (if (and (prog-linux p) (not (fx= (at bl 0) 0))) (check st1 (cat "Linux " opt " " (prog-name p) " compiles") nil bl) st1))
          (st3 (if (and built (member (prog-name p) (list "parity" "tls")))
                 (tally3-check st2 (cat "Win64 " opt " " (prog-name p) " imports BCryptGenRandom")
                   (s/contains (read-file (out-path e opt p ".obj")) (cat "BCryptGenRandom" (bytes-byte 0))))
                 st2))
-         (st4 (if (or (equal (env-link e) "") (equal (env-run e) "") (fx= (at li 0) 0)) st3
-                (check st3 (cat "Win64 " opt " " (prog-name p) " links") nil li))))
+         (st4 (cond ((not (equal (h/tools-no-linker (ctx-tools e)) "")) st3)
+                ((not (fx= (at li 0) 0)) (check st3 (cat "Win64 " opt " " (prog-name p) " links") nil li))
+                (t (tally3-check st3 (cat "Win64 " opt " " (prog-name p) " is an AMD64 program")
+                     (h/amd64-exe? (sh/read-file-or (out-path e opt p ".exe") "")))))))
     (check-runs st4 e rs opt p (prog-runs p))))
-(def- check-progs ((st (list i64)) (e Env) (rs Results) (ps (list Prog))) -> (list i64) (!io !fs-ro)
+(def- check-progs ((st (list i64)) (e Ctx) (rs Results) (ps (list Prog))) -> (list i64) (!io !fs-ro !try)
   (if (null ps) st (check-progs (check-prog (check-prog st e rs "-O1" (car ps)) e rs "-O2" (car ps)) e rs (cdr ps))))
 
 ;; The C interface library must build at one level, whether or not something can link it.
@@ -214,49 +261,91 @@
     (tally3-check st (cat (str (len ks)) " processes draw different random bytes")
       (and (fx>= (len ks) 6) (fx= (len ds) (len ks)) (fx= (distinct ds (make-map)) (len ds))))))
 
-;; Build, link, run, and compare everything.
-(def- check-all ((e Env)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
-  (let* ((ps (progs (env-dir e))) (live (not (or (equal (env-link e) "") (equal (env-run e) ""))))
-         (libs (list (lib-job e "-O1") (lib-job e "-O2")))
-         (r1 (run-all e (append libs (both-levels ps (lambda ((o str) (p Prog)) -> (list Job) (build-jobs e o p)) nil)) (make-map)))
-         (r2 (if live (run-all e (both-levels ps (lambda ((o str) (p Prog)) -> (list Job) (link-jobs e o p)) nil) r1) r1))
+;; A deterministic program must print the same bytes on Windows as on Linux, not merely the same lines once the unstable
+;; ones are dropped, and the comparison that decides must refuse changed copies of its real output. The other programs
+;; print speeds, random draws or the verdicts of suites that report counts, so the line comparison above is theirs.
+(def- check-deterministic ((st (list i64)) (rs Results) (live bool) (name str)) -> (list i64) !io
+  (let* ((want (at (result rs (step "linux" "-O1" name)) 1))
+         (st1 (tally3-check st (cat "the comparison refuses changed " name " bytes") (h/tampering-refused? want)))
+         (exact (lambda ((st (list i64)) (opt str)) -> (list i64)
+                  (tally3-check st (cat "Win64 " opt " " name " prints the same bytes as Linux")
+                    (h/same? want (at (result rs (step "win64" opt name)) 1))))))
+    (if live (exact (exact st1 "-O1") "-O2") st1)))
+
+;; Build, link, run, and compare everything. The Windows prefix is warmed by one program first, through the same supervised
+;; command as every other Windows run, because several programs creating it at once would race. There is no unmarked
+;; program for a prefix the caller gave: the harness records the group of this one, removes the mark from the command
+;; itself, and leaves a given prefix and its server alone.
+(def- check-all ((st (list i64)) (e Ctx)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((ps (progs (dir-of e))) (live (live? e))
+         (r1 (run-all e (append (list (lib-job e "-O1") (lib-job e "-O2"))
+                          (both-levels ps (lambda ((o str) (p Prog)) -> (list Job) (build-jobs e o p)) nil)) (make-map)))
+         (r2 (if (equal (h/tools-no-linker (ctx-tools e)) "")
+               (run-all e (both-levels ps (lambda ((o str) (p Prog)) -> (list Job) (link-jobs e o p)) nil) r1) r1))
          (r3 (run-all e (both-levels ps (lambda ((o str) (p Prog)) -> (list Job) (run-jobs e nil o p)) nil) r2))
-         (r4 (if live (run-all e (both-levels ps (lambda ((o str) (p Prog)) -> (list Job) (run-jobs e t o p)) nil) r3) r3)))
-    (check-draws (check-progs (check-library (check-library (list 0 0 0) r4 "-O1") r4 "-O2") e r4 ps) r4)))
+         (warm (if live
+                 (h/run-file (ctx-env e) (ctx-vars e) 120 (cat (dir-of e) "/warm") (list (h/tools-runner (ctx-tools e)) "cmd" "/c" "exit 0"))
+                 (vec 0 "" "")))
+         (r4 (if live (run-all e (both-levels ps (lambda ((o str) (p Prog)) -> (list Job) (run-jobs e t o p)) nil) r3) r3))
+         (st1 (if live (check st "the Windows runner starts" (fx= (at warm 0) 0) warm) st))
+         (st2 (check-draws (check-progs (check-library (check-library st1 r4 "-O1") r4 "-O2") e r4 ps) r4)))
+    (check-deterministic (check-deterministic st2 r4 live "p256-bytes") r4 live "sansio")))
 
-;; The wineserver that belongs to the Windows runner, or "".
-(def- wine-server ((run str)) -> str (!fs-ro !exec)
-  (let ((exe (if (s/contains run "/") run (which-or-empty run))))
-    (first-exe (list (env-or "WINESERVER" "") (cat (sh/dirname (or (sh/realpath exe) exe)) "/wineserver") (which-or-empty "wineserver")))))
+;; ---- Policy ----
 
-;; Run every check. Without $WINEPREFIX the Windows runs get a prefix in the scratch directory, created before several of
-;; them start at once, and its server is stopped even after an error. Wine processes of the caller are left alone.
-(def- check-with ((dir str) (link str) (run str)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
-  (let* ((own (equal (env-or "WINEPREFIX" "") "")) (quiet (list (cons "WINEDEBUG" "-all"))) (prefix (cat dir "/wine"))
-         (vars (if own (cons (cons "WINEPREFIX" prefix) quiet) quiet)) (e (make-env dir link run (job-count) vars))
-         (server (if (or (not own) (equal link "") (equal run "")) "" (wine-server run))))
-    (if (equal server "") (check-all e)
-      (unwind-protect
-        (progn (sh/exec-env vars (list "timeout" "120" run "cmd" "/c" "exit 0") "") (check-all e))
-        (sh/exec-env vars (list "timeout" "60" server "-k") "")))))
+;; True when a missing tool fails the run: an explicit --no-skip and ALIEN_REQUIRE_WINE always count, and so do
+;; ALIEN_NO_SKIP and CI on their own. Hosted CI sets CI=true and gives ALIEN_NO_SKIP=1 to every suite, but those machines
+;; have neither a linker nor Wine, so that pair may still skip when both are missing. When one tool is there and the other
+;; is not, something was set up wrong, and the run fails. The harness already refuses some of these before the body; the
+;; ones it would let skip, such as CI on its own or hosted CI with one tool, still fail here.
+(def- demanded? ((explicit bool) (require str) (no-skip str) (ci str) (no-link bool) (no-run bool)) -> bool
+  (and (or no-link no-run)
+       (or (wine-skips-fail-p explicit require no-skip ci)
+           (and (equal ci "true") (equal no-skip "1") (or (not no-link) (not no-run))))))
 
-;; True when a skip fails the run: with --no-skip, ALIEN_NO_SKIP, or CI=1. Hosted Linux CI sets CI=true, and run-mt-ci.aln
-;; gives ALIEN_NO_SKIP=1 to every suite there, but those machines have neither linker nor Wine. So with CI=true,
-;; ALIEN_NO_SKIP counts only when one of the two is there, and the other one is missing by mistake.
-(def- strict ((link str) (run str)) -> bool (!io !exec)
-  (and (no-skip-mode-p)
-       (or (not (null (member "--no-skip" (sys-argv)))) (not (equal (env-or "CI" "") "true")) (not (equal (cat link run) "")))))
+;; The policy on the rows that matter.
+(def- policy-ok () -> bool
+  (let ((d demanded?))
+    (and (not (d nil "" "1" "true" t t)) (d nil "" "1" "true" t nil) (d nil "" "1" "true" nil t) (not (d nil "" "1" "true" nil nil))
+         (d t "" "" "" t t) (d nil "1" "" "" t t) (d nil "" "" "true" t t) (d nil "" "" "yes" nil t) (d nil "" "1" "" t nil)
+         (not (d nil "" "" "" t t)) (not (d nil "0" "false" "false" t t)) (not (d t "1" "1" "1" nil nil)))))
 
-;; Parallel processes: $JOBS, else half the cores, from 2 to 8.
-(def- job-count () -> i64 (!io !fs-ro !exec !try)
-  (let ((n (string-to-number (env-or "JOBS" "0"))) (half (fxshr (sh/nproc) 1)))
-    (cond ((fx> n 0) n) ((fx< half 2) 2) ((fx> half 8) 8) (t half))))
+;; Why a missing tool fails this run, naming the argument or the variable that actually demanded the tools.
+(def- demanded-why ((explicit bool)) -> str !exec
+  (let* ((ci (env-or "CI" "")) (no-skip (env-or "ALIEN_NO_SKIP" ""))
+         (on? (lambda ((v str)) -> bool (not (member v (list "" "0" "false"))))))
+    (cond (explicit "--no-skip")
+      ((on? (env-or "ALIEN_REQUIRE_WINE" "")) "ALIEN_REQUIRE_WINE")
+      ((and (equal ci "true") (equal no-skip "1")) "CI=true with ALIEN_NO_SKIP=1, and one Windows tool is present")
+      ((and (on? no-skip) (on? ci)) "ALIEN_NO_SKIP and CI")
+      ((on? no-skip) "ALIEN_NO_SKIP")
+      (t "CI"))))
 
+;; Parallel processes for values of JOBS and ALIEN_MT_JOBS and a number of cores. Alone, this suite uses JOBS when that is
+;; positive and else half the cores, from 2 to 8. ALIEN_MT_JOBS says how many suites run-mt-ci runs at once, and it does not
+;; say how many compilers this one may add: more than one suite, or a value that is no positive number, therefore caps
+;; this suite at two processes, whatever JOBS asked for. Compilers of these programs are the heavy part of the machine, so
+;; eight of them beside three other suites is how a run runs out of memory.
+(def- jobs-for ((jobs str) (suites str) (cores i64)) -> i64
+  (let* ((n (or (s/parse-pos-int jobs) 0)) (half (fxshr cores 1))
+         (alone (cond ((fx> n 0) n) ((fx< half 2) 2) ((fx> half 8) 8) (t half)))
+         (beside (and (not (equal suites "")) (not (fx= (or (s/parse-pos-int suites) 0) 1)))))
+    (if (and beside (fx> alone 2)) 2 alone)))
+
+;; The checks of the policy and the process cap, then all others unless a missing tool is an error.
+(def- suite ((env h/Env) (tools h/Tools)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((explicit (equal (cdr (sys-argv)) (list "--no-skip")))
+         (st (tally3-check (list 0 0 0) "hosted CI skips Windows programs only when it has neither a linker nor a runner" (policy-ok)))
+         (st (tally3-check st "other suites cap this one at two processes, also with JOBS"
+               (and (fx= (jobs-for "" "" 16) 8) (fx= (jobs-for "" "1" 16) 8) (fx= (jobs-for "" "4" 16) 2)
+                    (fx= (jobs-for "8" "4" 16) 2) (fx= (jobs-for "" "many" 16) 2) (fx= (jobs-for "3" "" 16) 3) (fx= (jobs-for "" "" 2) 2)))))
+    (if (demanded? explicit (env-or "ALIEN_REQUIRE_WINE" "") (env-or "ALIEN_NO_SKIP" "") (env-or "CI" "")
+          (not (equal (h/tools-no-linker tools) "")) (not (equal (h/tools-no-runner tools) "")))
+      (tally3-check st (cat (h/missing tools) " not found (" (demanded-why explicit) ")") nil)
+      (check-all st (make-ctx env tools (jobs-for (env-or "JOBS" "") (env-or "ALIEN_MT_JOBS" "") (or (sh/nproc) 1))
+                      (h/wine-vars env tools))))))
+
+;; Exit code as for every suite of the harness. Its commands have 520 seconds, which leaves time to stop Wine inside the
+;; timeout run-mt-ci gives the suite.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
-  (let* ((link (env-or "WIN64_LINK" "")) (run (env-or "WIN64_RUN" (which-or-empty "wine")))
-         (st (sh/with-temp-dir "alien-win64-crypto" (lambda ((dir str)) -> (list i64) (check-with dir link run))))
-         (skipped (fx> (nth 2 st) 0)) (refused (and skipped (strict link run))) (bad (or refused (fx> (nth 1 st) 0))))
-    (if refused (print "  [FAIL] skipped checks are not allowed with --no-skip or ALIEN_NO_SKIP") nil)
-    (print (cat "=== win64_crypto_tls_parity_test: PASS=" (str (nth 0 st)) " FAIL=" (str (nth 1 st)) " SKIP=" (str (nth 2 st)) " "
-             (cond (bad "FAILED") (skipped "PASSED-WITH-SKIPS") (t "PASSED")) " ==="))
-    (if bad 1 0)))
+  (h/suite-main "win64_crypto_tls_parity" (cdr (sys-argv)) 520 suite))
