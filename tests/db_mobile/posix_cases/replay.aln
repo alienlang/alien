@@ -1,0 +1,173 @@
+;;; Edition protocol and open-handle replay across plain, sanitized and mutant builds.
+(module posix_cases.replay
+  (export check-replay)
+  (import sh :as sh)
+  (import str :as s)
+  (import san_probe :as sp)
+  (import posix_cases.support :as support)
+  (import posix_cases.whitebox :as whitebox)
+
+  ;; Compile the replay suites, the shared layout shim and the adapter to objects in wd, keep the store leaf header and
+  ;; prove under strict C11 that the adm_leaf_s.h prototypes of its leaves match it. Nil on success.
+  (def- build-flow ((root str) (wd str) (cc str) (tgt str)) -> (? str) (!io !fs !exec)
+    (let* ((core-dir (sh/path-join root "ext/db_mobile/core")) (alien (sh/path-join root "build/alien"))
+           (cdir (sh/path-join root "tests/db_mobile/c_core")) (tu (sh/path-join wd "flow_hdr.c"))
+           (_w (write-file tu "#include \"adm_store_posix.c\"\n#include \"flow_leaf.h\"\n"))
+           (suite (lambda ((k str)) -> (list (list str))
+                    (list (list alien "--target" tgt "--strict-types" "-O2" "--lib-dir" (sh/path-join root "lib")
+                                "--lib-dir" cdir "--file" (sh/path-join cdir (cat "posix_leaf_s_" k ".aln"))
+                                "--out-obj" (sh/path-join wd (cat k ".o")))
+                          (append (replay-cc root k cc (list "-Wall" "-Wextra" "-Werror" "-Wpedantic" "-c"))
+                                  (list (sh/path-join core-dir "adm_store_posix.c") "-o"
+                                        (sh/path-join wd (cat k "_posix.o")))))))
+           (cmds (list (list alien "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
+                             "--emit-header" (sh/path-join wd "flow_leaf.h")
+                             "--file" (sh/path-join root "lib/db_mobile/adm_store_leaf_s.aln")
+                             "--out-obj" (sh/path-join wd "flow_leaf.o"))
+                       (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-fsyntax-only" (cat "-I" core-dir)
+                             (cat "-I" wd) tu)
+                       (list cc "-std=c11" "-O1" "-c" (cat "-I" core-dir) (sh/path-join cdir "adm_test_posix_shim.c")
+                             "-o" (sh/path-join wd "flow_shim.o")))))
+      (first-failure (append (suite "flow") (append (suite "io") cmds)))))
+
+  ;; Run cmds in order; the output of the first that fails, or nil.
+  (def- first-failure ((cmds (list (list str)))) -> (? str) !exec
+    (if (null cmds)
+      nil
+      (let ((rc (sh/exec-cmd (car cmds) "")))
+        (if (fx= (at rc 0) 0) (first-failure (cdr cmds)) (cat (at rc 1) (at rc 2))))))
+
+  ;; Compiler prefix that renames the adapter's traced system calls to the exports of replay suite k: "flow" for the
+  ;; edition protocols, "io" for the file operations of an open handle.
+  (def- replay-cc ((root str) (k str) (cc str) (flags (list str))) -> (list str)
+    (append (list cc "-std=c11" "-O0" (cat "-I" (sh/path-join root "ext/db_mobile/core")))
+            (append (support/each (lambda ((f str)) -> str (cat "-D" f "=" k "_" f))
+                          (append (list "fsync" "fdatasync" "pwrite" "unlinkat" "getrandom")
+                                  (if (equal k "flow")
+                                    (list "mkdirat" "lseek")
+                                    (list "openat" "close" "fstat" "fstatat" "ftruncate"))))
+                    flags)))
+
+  ;; Link command of replay suite k with adapter src (C source or object) and store leaf object leaf.
+  (def- replay-link ((root str) (wd str) (k str) (cc str) (flags (list str)) (src str) (leaf str) (exe str)) -> (list str)
+    (append (replay-cc root k cc flags)
+            (append (list src leaf)
+                    (append (support/each (lambda ((f str)) -> str (sh/path-join wd f))
+                                  (list (cat k ".o") "flow_shim.o" "cleaf.o" "pleaf_host.o" "core_s.o" "hc.o"))
+                            (list "-lpthread" "-lm" "-o" exe)))))
+
+  ;; File of mutant i of suite k: ext "c" or "aln" is its source, "o" the leaf object, "" the program.
+  (def- fm-file ((wd str) (k str) (leaf-p bool) (i i64) (ext str)) -> str
+    (sh/path-join wd (cat k (if leaf-p "_leaf_m" "_c_m") (str i) (if (equal ext "") "" ".") ext)))
+
+  ;; Failure label of mutant i of suite k.
+  (def- fm-label ((k str) (leaf-p bool) (m (vec any)) (i i64)) -> str
+    (cat "[FAIL] posix_leaf_s " k (if leaf-p " leaf" " adapter") " mutant " (str i) " (" (at m 0) ")"))
+
+  ;; Write every mutant of src; returns the number that could not be written.
+  (def- write-fmutants ((wd str) (k str) (src str) (leaf-p bool) (xs (list (vec any))) (i i64) (bad i64)) -> i64 (!io !fs)
+    (if (null xs)
+      bad
+      (let ((ok (support/write-mutant src (car xs) (fm-file wd k leaf-p i (if leaf-p "aln" "c")) (fm-label k leaf-p (car xs) i))))
+        (write-fmutants wd k src leaf-p (cdr xs) (fx+ i 1) (if ok bad (fx+ bad 1))))))
+
+  ;; Number of mutants without a clean leaf compile (cs) and link (rs) and the exact kill in run es.
+  (def- fmutant-verdicts ((k str) (leaf-p bool) (xs (list (vec any))) (cs (list any)) (rs (list any)) (es (list any)) (i i64)
+                          (bad i64)) -> i64 !io
+    (if (null xs)
+      bad
+      (let* ((label (fm-label k leaf-p (car xs) i)) (c (if (null cs) (list 0 "" "") (car cs)))
+             (b (if (fx= (car c) 0) (car rs) c))
+             (r (if (fx= (car b) 0)
+                  (support/mutant-verdict label (car es) (cat "[MISMATCH] posix_leaf_s " k " " (at (car xs) 3)))
+                  (progn (print-err (cat label ": build failed: " (cadr b) (nth 2 b))) 1))))
+        (fmutant-verdicts k leaf-p (cdr xs) (if (null cs) nil (cdr cs)) (cdr rs) (cdr es) (fx+ i 1) (fx+ bad r)))))
+
+  ;; Kill every mutant of src with suite k, the store leaf when leaf-p and else the adapter; returns the number not killed.
+  (def- run-fmutants ((root str) (wd str) (k str) (cc str) (tgt str) (src str) (leaf-p bool) (xs (list (vec any)))) -> i64
+        (!io !fs !fs-ro !exec !actors !try)
+    (let ((n (len xs)) (bad (write-fmutants wd k src leaf-p xs 0 0)))
+      (if (fx> bad 0)
+        bad
+        (let* ((cs (if leaf-p
+                     (support/batch wd (support/commands 0 n (lambda ((i i64)) -> (list str)
+                       (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--target" tgt "-O2" "--file"
+                             (fm-file wd k t i "aln") "--out-obj" (fm-file wd k t i "o")))))
+                     nil))
+               (rs (support/batch wd (support/commands 0 n (lambda ((i i64)) -> (list str)
+                     (replay-link root wd k cc nil (if leaf-p (sh/path-join wd (cat k "_posix.o")) (fm-file wd k nil i "c"))
+                                (if leaf-p (fm-file wd k t i "o") (sh/path-join wd "flow_leaf.o"))
+                                (fm-file wd k leaf-p i ""))))))
+               (es (support/batch wd (support/commands 0 n (lambda ((i i64)) -> (list str) (list (fm-file wd k leaf-p i "")))))))
+          (fmutant-verdicts k leaf-p xs cs rs es 0 0)))))
+
+  ;; Path of exactly n bytes below dir p, in components of at most 200 bytes.
+  (def- long-path ((p str) (n i64)) -> str
+    (let* ((left (fx- (fx- n (len p)) 1)) (k (cond ((fx<= left 200) left) ((fx= left 201) 199) (t 200))))
+      (if (fx<= left 0) p (long-path (cat p "/" (s/repeat "d" k)) n))))
+
+  ;; Run the replay program exe with TMPDIR at each length limit and beyond. The resolved limit gets a link to a
+  ;; real path of 884 bytes, which passes, while links to 885 or 2705 bytes and the literal 2705 are refused. The
+  ;; given limit needs its own cases, because a long link to a short directory is the only shape that reaches it:
+  ;; links of 479 and 480 bytes pass and one of 481 doesn't, so widening either limit alone fails here. A refusal
+  ;; means exit 1, a message and nothing left behind.
+  (def- check-tmpdir ((wd str) (exe str)) -> i64 (!io !fs-ro !exec !actors !try)
+    (let* ((real (s/trim (at (sh/exec-cmd (list "realpath" wd) "") 1)))
+           (paths (support/each (lambda ((n i64)) -> str (long-path real n)) (list 884 885 2705)))
+           (given (support/each (lambda ((n i64)) -> str (long-path real n)) (list 479 480 481)))
+           (short (cat real "/g"))
+           (link (lambda ((p str)) -> str (cat wd "/len" (str (len p)))))
+           (err (first-failure (append (list (append (list "mkdir" "-p" short)
+                                                     (append paths (support/each (lambda ((p str)) -> str (sh/dirname p)) given))))
+                                       (append (support/each (lambda ((p str)) -> any (list "ln" "-s" p (link p))) paths)
+                                               (support/each (lambda ((p str)) -> any (list "ln" "-s" short p)) given)))))
+           (rs (if err nil (support/batch wd (support/each (lambda ((d str)) -> any (list "/usr/bin/env" (cat "TMPDIR=" d) exe))
+                                           (append (support/each link paths) (append (cdr (cdr paths)) given))))))
+           (left (if err "" (at (sh/exec-cmd (cons "ls" (cons "-A" (cons short (support/each link paths)))) "") 1)))
+           (refused (lambda ((r any)) -> bool (and (fx= (car r) 1) (s/contains (cadr r) "flow: TMPDIR is too long")))))
+      (if (and (not err) (fx= (len (nth 0 given)) 479) (fx= (len (nth 2 given)) 481)
+               (all-pass "flow" (list (car rs) (nth 4 rs) (nth 5 rs)))
+               (refused (nth 1 rs)) (refused (nth 2 rs)) (refused (nth 3 rs)) (refused (nth 6 rs))
+               (not (s/contains left "adm_flow_")))
+        0
+        (progn (print-err (cat "[FAIL] posix_leaf_s long TMPDIR: " (or err "") left
+                               (string-join (support/each (lambda ((r any)) -> str
+                                                    (cat (str (car r)) " " (cadr r) (nth 2 r))) rs) "")))
+               1))))
+
+  ;; Checks (8) and (9): replay suite k. It must pass on the real sources, plain and under Clang ASan/UBSan, before the
+  ;; mutants of the leaf (ls) and of the adapter (cs) count.
+  (def check-replay ((root str) (wd str) (k str) (cc str) (tgt str) (ls (list (vec any))) (cs (list (vec any)))) -> i64
+        (!io !fs !fs-ro !exec !actors !try)
+    (let* ((posix (sh/path-join root "ext/db_mobile/core/adm_store_posix.c")) (leaf (sh/path-join wd "flow_leaf.o"))
+           (err (or (if (sh/file-p (sh/path-join wd "hc.o")) nil (whitebox/build-wb-deps root wd tgt))
+                    (if (sh/file-p (sh/path-join wd "flow_shim.o")) nil (build-flow root wd cc tgt))))
+           (san (sp/san-cc-or-skip! 'asan-ubsan nil (cat "posix_leaf_s " k " suite ASan/UBSan")))
+           (fl (list "-fsanitize=address,undefined" "-fno-sanitize-recover=all"))
+           (base (sh/path-join wd (cat k "_base"))) (sexe (sh/path-join wd (cat k "_san")))
+           (links (cons (replay-link root wd k cc nil (sh/path-join wd (cat k "_posix.o")) leaf base)
+                        (if (null san) nil (list (replay-link root wd k san fl posix leaf sexe)))))
+           (bad (or err (first-failure links)))
+           (rs (if bad (list (list -999 "" bad)) (support/batch wd (cons (list base)
+                                   ;; A trailing slash in TMPDIR must not change the traces.
+                                   (cons (list "/usr/bin/env" (cat "TMPDIR=" wd "/") base)
+                                         (if (null san) nil (list (list sexe)))))))))
+      (if (or (not (all-pass k rs)) (and (equal k "flow") (not (fx= (check-tmpdir wd base) 0))))
+        1
+        (let* ((src (read-file (sh/path-join root "lib/db_mobile/adm_store_leaf_s.aln")))
+               (a (run-fmutants root wd k cc tgt src t ls)) (b (run-fmutants root wd k cc tgt (read-file posix) nil cs)))
+          (print (s/trim (cadr (car rs))))
+          (if (fx= (fx+ a b) 0)
+            (progn (print (cat "[PASS] posix_leaf_s " k " mutants: " (str (len ls)) " leaf and " (str (len cs))
+                               " adapter mutants killed (raw exit 3, exact first [MISMATCH] line)")) 0)
+            1)))))
+
+  ;; True when every run in rs of suite k passed; the first that did not is reported.
+  (def- all-pass ((k str) (rs (list any))) -> bool !io
+    (cond
+      ((null rs) t)
+      ((and (fx= (car (car rs)) 0) (s/contains (cadr (car rs)) (cat "[PASS] posix_leaf_s " k))) (all-pass k (cdr rs)))
+      (t (print-err (cat "[FAIL] posix_leaf_s " k " suite raw=" (str (car (car rs))) ": " (cadr (car rs))
+                         (nth 2 (car rs))))
+         nil)))
+)

@@ -1,0 +1,275 @@
+;;; Direct POSIX leaf and slim C adapter mutant builds and exact kill checks.
+(module posix_cases.mutants
+  (export check-mutants check-zmutants)
+  (import sh :as sh)
+  (import str :as s)
+  (import posix_leaf_s_mutants :as pm)
+  (import posix_leaf_s_fixtures :as plf)
+  (import posix_leaf_s_fixtures_b :as plb)
+  (import posix_leaf_s_stat :as pst)
+  (import host.posix_leaf_s_state :as ps)
+  (import posix_cases.support :as support)
+  (import posix_cases.whitebox :as whitebox)
+
+  ;; Wave 12F/12L/12S leaf mutants (label, fragment occurring exactly once in the leaf source, replacement, and the exact
+  ;; "<wave> <check> case <i> got <g> want <w>" tail of the first [MISMATCH] line the bridge must print for it).
+  (def- w-mutants () -> (list (vec any))
+    (list (vec "destroy of an absent name opens" "((= k 2) (return (if (= mode 1) 2 0)))"
+               "((= k 2) (return (if (= mode 1) 2 1)))" "w12f name_dir_plan case 424 got 1 want 0")
+          (vec "open failure ENOTDIR maps to PERSIST" "(if (= k 1) (return -7))" "(if (= k 0) (return -7))"
+               "w12f name_dir_plan case 332 got -7 want -4")
+          (vec "manifest.1 resolves to m0" "(if (and (= d 49) (>= m1 0)) (return m1))"
+               "(if (and (= d 49) (>= m1 0)) (return m0))" "w12f pinned_fd case 41 got -1 want 4")
+          (vec "active log with lseq 0" "(if (or (< lfd 0) (<= lseq 0)) (return -1))"
+               "(if (or (< lfd 0) (< lseq 0)) (return -1))" "w12f pinned_fd case 83 got 0 want -1")
+          (vec "short dst reads as bad args" "(if (> n (/ dl w)) (return -3))" "(if (> n (/ dl w)) (return -2))"
+               "w12f rows_copy case 0 got -2 want -3")
+          (vec "negative row count admitted" "(< w 1) (< n 0)" "(< w 1) (< n -1)" "w12f rows_copy case 38 got -1 want -2")
+          (vec "hex accepts g" "(or (< c 97) (> c 102))" "(or (< c 97) (> c 103))" "w12f name_class case 18 got 1 want 0")
+          (vec "log-1 classed post-create" "(if (= k -1) 2 3)" "(if (= k -1) 3 3)"
+               "w12f name_class case 3 got 3 want 2")
+          (vec "seg lone 0 rejected" "(= (at s i) 48)) (return seq)" "(= (at s i) 48)) (return -1)"
+               "w12f name_class case 5 got 0 want 3")
+          (vec "u60 overflow accepted" "(if (< seq 0) (return -1))" "(if (< seq 0) (return 0))"
+               "w12f name_class case 12 got 3 want 0")
+          (vec "flock EAGAIN maps to PERSIST" "((or (= k 9) (= k 10)) -5)" "((or (= k 9) (= k 10)) -7)"
+               "w12l errno_status case 245 got -7 want -5")
+          (vec "unlink ENOENT is a failure" "((= site 15) (return (if (= k 0) 0 -7)))"
+               "((= site 15) (return (if (= k 0) -7 -7)))" "w12l errno_status case 17 got -7 want 0")
+          (vec "op 1 other errno fails" "7 0 6 6 0 0 0 0 0" "7 7 6 6 7 7 7 7 7" "w12l errno_status case 29 got -7 want 0")
+          (vec "last errno slot ignored" "(= v err)) (set! k i))" "(= v err) (< i 16)) (set! k i))"
+               "w12l errno_status case 437 got -16 want 0")
+          (vec "engine EISDIR always CORRUPT" "((= k 5) (return (if (= site 11) -6 -7)))" "((= k 5) (return -6))"
+               "w12l errno_status case 142 got -6 want -7")
+          (vec "exact 68-byte errno table rejected" "(< (len errs) 68)" "(< (len errs) 69)"
+               "w12l errno_status case 2 got -1 want -3")
+          (vec "site 20 accepted" "(< site 0) (> site 19))" "(< site 0) (> site 20))"
+               "w12l errno_status case 22 got -16 want -1")
+          (vec "dot-dot component accepted" "(= (at rel (+ start 1)) 46)) (return -1))"
+               "(= (at rel (+ start 1)) 47)) (return -1))" "w12l comp_next case 88 got 2 want -1")
+          (vec "256-byte component accepted" "(lim i64 (if (< cap 256) cap 256))" "(lim i64 (if (< cap 257) cap 257))"
+               "w12l comp_next case 229 got 257 want -1")
+          (vec "embedded NUL accepted" "(if (= (at rel p) 0) (return -1))" "(if (< (at rel p) 0) (return -1))"
+               "w12l comp_next case 286 got 4 want -1")
+          (vec "component scan unbounded" "(< (- p start) lim)" "(< (- p start) n)"
+               "w12l guard comp_next overscan case 0 got -2 want -1")
+          (vec "zero errno entry accepted" "(or (<= v 0) (> v 2147483647))" "(or (< v 0) (> v 2147483647))"
+               "w12l errno_status case 8556 got -7 want -1")
+          (vec "last errno entry unchecked" "(if (or (<= v 0) (> v 2147483647)) (return -2))"
+               "(if (and (< i 16) (or (<= v 0) (> v 2147483647))) (return -2))"
+               "w12l errno_status case 9778 got -3 want -1")
+          (vec "negative errno entry accepted" "(> v 2147483647)" "(> v 4294967295)"
+               "w12l errno_status case 11000 got -3 want -1")
+          (vec "flock EWOULDBLOCK slot ignored" "((or (= k 9) (= k 10)) -5)" "((= k 9) -5)"
+               "w12l errno_status case 13427 got -7 want -5")
+          (vec "trailing / kept" "(put! comp cl 0)\n        (while (and (< p n) (= (at rel p) 47)) (set! p (+ p 1)))"
+               "(put! comp cl 0)" "w12l comp_next case 55 got 1 want 2")
+          (vec "component left unterminated" "(put! comp cl 0)" "(put! comp cl 1)"
+               "w12l comp_next bytes case 33 got 0 want 1")
+          (vec "129-byte boot id accepted" "(> n 128)" "(> n 129)" "w12s boot_ok case 25 got 1 want 0")
+          (vec "lone dot boot id accepted" "(= (at b 0) 46)" "(= (at b 0) 47)" "w12s boot_ok case 1 got 1 want 0")
+          (vec "reserved unknown accepted" "1852534389)" "1852534390)" "w12s boot_ok case 12 got 1 want 0")
+          (vec "unknown tail word ignored" "1853321070" "1853321071" "w12s boot_ok case 12 got 1 want 0")
+          (vec "colon rejected" "576284830442979328" "288054454291267584" "w12s boot_ok case 8 got 0 want 1")
+          (vec "underscore rejected" "576460745995190270" "576460743847706622" "w12s boot_ok case 7 got 0 want 1")
+          (vec "high byte accepted" "(> c 127)" "(> c 255)" "w12s boot_ok case 36 got 1 want 0")
+          (vec "NULL boot id accepted" "(if (or (slice-null? b) (< n 1)"
+               "(if (slice-null? b) (return 1))\n    (if (or (< n 1)" "w12s boot_ok case 4296 got 1 want 0")
+          (vec "unknown boot reads inactive" "(= (call-leaf adm_sp_s_boot_ok b) 0) (return 1))"
+               "(= (call-leaf adm_sp_s_boot_ok b) 0) (return 0))" "w12s intent_active case 1 got 0 want 1")
+          (vec "invalid suffix reads inactive" "(= (call-leaf adm_sp_s_boot_ok sfx) 0) (return 1))"
+               "(= (call-leaf adm_sp_s_boot_ok sfx) 0) (return 0))" "w12s intent_active case 0 got 0 want 1")
+          (vec "suffix length ignored" "adm_sp_s_prefix_eq sfx (- n 15) b)" "adm_sp_s_prefix_eq sfx (len b) b)"
+               "w12s intent_active case 11 got 1 want 0")
+          (vec "suffix offset by one" "(slice-sub nm 15 (- n 15))" "(slice-sub nm 14 (- n 14))"
+               "w12s intent_active case 0 got 0 want 1")
+          (vec "prefix tail unchecked" "(!= (load-u64 nm 7) 3270850745676686893)" "(!= (load-u64 nm 7) (load-u64 nm 7))"
+               "w12s intent_active case 23 got 1 want 0")))
+
+  ;; Plain -O1 compile of the hosted W12F/W12L bridge to wd/w12_plain.o (once); returns the exec result.
+  (def- w12-plain-obj ((wd str) (cc str)) -> (tuple i64 str str) !exec
+    (sh/exec-cmd (list cc "-std=c11" "-O1" "-Wall" "-Wextra" "-Werror" "-Wpedantic" "-c"
+                       (sh/path-join wd "pleaf_w12f.c") "-o" (sh/path-join wd "w12_plain.o"))
+                 ""))
+
+  ;; Link the plain bridge object with leaf object obj and the host oracle leaves into exe; returns the exec result.
+  (def- w12-link ((wd str) (cc str) (obj str) (exe str)) -> (tuple i64 str str) !exec
+    (sh/exec-cmd (append (list cc (sh/path-join wd "w12_plain.o") obj) (append (support/oracle-objs wd "host") (list "-o" exe)))
+                 ""))
+
+  ;; Kill status of one mutant: 0 when its leaf compiles, the bridge links, the raw sys-exec status is exactly 3 (a
+  ;; signal death reports < 0 and fails), the first [MISMATCH] line equals want byte for byte, and no [PASS] is printed.
+  (def- run-mutant ((root str) (wd str) (cc str) (tgt str) (src str) (i i64) (m (vec any))) -> i64 (!io !fs !exec)
+    (let* ((old (at m 1)) (hit (s/index-of src old)) (tag (cat "w12_mut" (str i)))
+           (label (cat "[FAIL] posix_leaf_s leaf mutant " (str i) " (" (at m 0) ")")))
+      (if (or (fx< hit 0) (not (fx= hit (s/last-index-of src old))))
+        (progn (print-err (cat label ": fragment not unique")) 1)
+        (let* ((msrc (sh/path-join wd (cat tag ".aln")))
+               (mobj (sh/path-join wd (cat tag ".o")))
+               (exe (sh/path-join wd tag))
+               (_w (write-file msrc (cat (sub src 0 hit) (at m 2) (sub src (fx+ hit (len old)) (len src)))))
+               (rc (support/compile-s-obj root msrc tgt mobj))
+               (rb (if (fx= (at rc 0) 0) (w12-link wd cc mobj exe) rc)))
+          (cond
+            ((not (fx= (at rc 0) 0)) (progn (print-err (cat label ": leaf compile failed: " (at rc 2))) 1))
+            ((not (fx= (at rb 0) 0)) (progn (print-err (cat label ": bridge link failed: " (at rb 1) (at rb 2))) 1))
+            (t (support/mutant-verdict label (sys-exec (list exe) "") (cat "[MISMATCH] posix_leaf_s " (at m 3)))))))))
+
+  ;; Run every mutant in order; returns the number not killed.
+  (def- run-mutants ((root str) (wd str) (cc str) (tgt str) (src str) (xs (list (vec any))) (i i64) (bad i64)) -> i64
+        (!io !fs !exec)
+    (if (null xs)
+      bad
+      (run-mutants root wd cc tgt src (cdr xs) (fx+ i 1) (fx+ bad (run-mutant root wd cc tgt src i (car xs))))))
+
+  ;; Require a passing unmutated bridge before testing leaf mutants against the hosted oracles.
+  ;; A broken baseline must never count as a kill, even without sanitizers or Valgrind.
+  (def check-mutants ((root str) (wd str) (cc str) (tgt str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((rb (w12-plain-obj wd cc))
+           (rl (if (fx= (at rb 0) 0) (w12-link wd cc (sh/path-join wd "pleaf_host.o") (sh/path-join wd "w12_base")) rb))
+           (ex (if (fx= (at rl 0) 0) (sys-exec (list (sh/path-join wd "w12_base")) "") (list -999 "" ""))))
+      (cond
+        ((not (fx= (at rb 0) 0)) (progn (print-err (cat "[FAIL] posix_leaf_s plain bridge build: " (at rb 2))) 1))
+        ((not (fx= (at rl 0) 0)) (progn (print-err (cat "[FAIL] posix_leaf_s plain baseline link: " (at rl 2))) 1))
+        ((not (and (fx= (car ex) 0)
+                   (s/contains (cadr ex)
+                               (cat "[PASS] posix_leaf_s w12f+w12l+w12s+w12z+w13c+w13h+w13s+"
+                                    "w14f+w14s+w14w+w15d+w16e+w16k+w16r+w16x"))))
+         (progn (print-err (cat "[FAIL] posix_leaf_s unmutated plain baseline raw=" (str (car ex)) ": " (cadr ex)
+                                (nth 2 ex)))
+                1))
+        (t (let* ((src (read-file (sh/path-join root "ext/db_mobile/core/adm_store_posix_leaf_s.aln")))
+                  (front (append (append (w-mutants) (plf/scan-mutants)) (append (pm/pick-mutants) (pm/path-mutants))))
+                  (ms (append front
+                              (append (plf/z-leaf-mutants) (append (plf/q-leaf-mutants)
+                                      (append (pm/h-leaf-mutants)
+                                              (append (pm/n-leaf-mutants)
+                                                      (append (pm/f-leaf-mutants) (pm/io-leaf-mutants))))))))
+                  (all (append ms (append (pst/vec-stat-mutants) (append (pst/reg-mutants) (ps/state-mutants)))))
+                  (bad (run-mutants root wd cc tgt src all 0 0)))
+             (if (fx= bad 0)
+               (progn (print (cat "[PASS] posix_leaf_s W12F to W16X leaf mutants: plain bridge build + "
+                                  "unmutated baseline raw exit 0 + [PASS]; " (str (len all)) "/" (str (len all))
+                                  " killed (leaf compile + "
+                                  "link checked separately, raw exit 3, exact untrimmed first [MISMATCH] line, "
+                                  "no [PASS])"))
+                      0)
+               1))))))
+
+  ;; Plain -O0 build command of the slim W12Z whitebox driver wd/zwb.c into exe against the adm_store_posix.c found first
+  ;; on the include path (dir, then the real core dir), linked with the whitebox leaf objects and wd/zcore.o.
+  (def- z-argv ((root str) (wd str) (cc str) (dir str) (exe str)) -> (list str)
+    (append (list cc "-std=c11" "-O0" "-DADM_NO_NATIVE_ENGINE" "-DADM_TEST_FAULT_INJECT" (cat "-I" dir)
+                  (cat "-I" (sh/path-join root "ext/db_mobile/core")) (sh/path-join wd "zwb.c"))
+            (list (sh/path-join wd "zcore.o") (sh/path-join wd "hc.o") (sh/path-join wd "cleaf.o")
+                  (sh/path-join wd "sleaf.o") (sh/path-join wd "pleaf_host.o") (sh/path-join wd "core_s.o")
+                  "-lpthread" "-lm" "-o" exe)))
+
+  ;; Run the z-argv build.
+  (def- z-build ((root str) (wd str) (cc str) (dir str) (exe str)) -> (tuple i64 str str) !exec
+    (sh/exec-cmd (z-argv root wd cc dir exe) ""))
+
+  ;; The first stdout line starting with "[FAIL] posix_leaf_s w12z" (untrimmed), or "" when there is none.
+  (def- first-zfail ((out str)) -> str
+    (let ((i (s/index-of out "[FAIL] posix_leaf_s w12z")))
+      (if (fx< i 0)
+        ""
+        (let* ((rest (sub out i (len out))) (nl (s/index-of rest "\n")))
+          (if (fx< nl 0) rest (sub rest 0 nl))))))
+
+  ;; Directory of C adapter mutant i, and its failure label.
+  (def- zm-dir ((wd str) (i i64)) -> str (sh/path-join wd (cat "zm" (str i))))
+  (def- zm-label ((m (vec any)) (i i64)) -> str (cat "[FAIL] posix_leaf_s C adapter mutant " (str i) " (" (at m 0) ")"))
+
+  ;; Write every C adapter mutant into its own directory; returns the number that could not be written.
+  (def- write-zmutants ((wd str) (src str) (xs (list (vec any))) (i i64) (bad i64)) -> i64 (!io !fs !exec)
+    (if (null xs)
+      bad
+      (let* ((dir (zm-dir wd i)) (_m (sh/mkdir-p dir))
+             (ok (support/write-mutant src (car xs) (sh/path-join dir "adm_store_posix.c") (zm-label (car xs) i))))
+        (write-zmutants wd src (cdr xs) (fx+ i 1) (if ok bad (fx+ bad 1))))))
+
+  ;; Require a successful build and raw exit 1 on a fresh tree with the exact first failure and no pass.
+  (def- zmutant-verdict ((m (vec any)) (i i64) (rb any) (ex any)) -> i64 !io
+    (let ((label (zm-label m i)) (got (first-zfail (cadr ex)))
+          (want (cat "[FAIL] posix_leaf_s w12z..w16x check " (at m 3))))
+      (cond
+        ((not (fx= (car rb) 0)) (progn (print-err (cat label ": build failed: " (cadr rb) (nth 2 rb))) 1))
+        ((and (fx= (car ex) 1) (equal got want) (not (s/contains (cadr ex) "[PASS]"))) 0)
+        (t (print-err (cat label " not killed as expected (want raw exit 1 + \"" want "\"): raw=" (str (car ex))
+                           " first=\"" got "\" " (cadr ex) (nth 2 ex)))
+           1))))
+
+  ;; Number of C adapter mutants whose build rs or run es is not the expected kill.
+  (def- zmutant-verdicts ((xs (list (vec any))) (rs (list any)) (es (list any)) (i i64) (bad i64)) -> i64 !io
+    (if (null xs)
+      bad
+      (zmutant-verdicts (cdr xs) (cdr rs) (cdr es) (fx+ i 1) (fx+ bad (zmutant-verdict (car xs) i (car rs) (car es))))))
+
+  ;; Build and run every C adapter mutant; returns the number not killed.
+  (def- run-zmutants ((root str) (wd str) (cc str) (src str) (xs (list (vec any)))) -> i64
+        (!io !fs !fs-ro !exec !actors !try)
+    (let* ((n (len xs)) (bad (write-zmutants wd src xs 0 0))
+           (exe (lambda ((i i64)) -> str (sh/path-join (zm-dir wd i) "zwb"))))
+      (if (fx> bad 0)
+        bad
+        (let ((rs (support/batch wd (support/commands 0 n (lambda ((i i64)) -> (list str) (z-argv root wd cc (zm-dir wd i) (exe i))))))
+              (es (support/batch wd (support/commands 0 n (lambda ((i i64)) -> (list str)
+                                            (list (exe i) (sh/path-join (zm-dir wd i) "tree")))))))
+          (zmutant-verdicts xs rs es 0 0)))))
+
+  ;; Compiler for the C adapter mutants: Clang, whose -O0 build of the driver is about three times faster than GCC's,
+  ;; when it is present and the unmutated driver passes under it; otherwise cc.
+  (def- zmutant-cc ((root str) (wd str) (cc str)) -> str (!io !fs !fs-ro !exec)
+    (let ((clang (sh/sys-which "clang")))
+      (if (null clang)
+        cc
+        (let* ((exe (sh/path-join wd "zwb_clang"))
+               (tree (sh/path-join wd "ztree_clang"))
+               (rb (z-build root wd clang (sh/path-join root "ext/db_mobile/core") exe))
+               (ex (if (fx= (at rb 0) 0) (sys-exec (list exe tree) "") (list -999 "" (at rb 2))))
+               (_rm (sh/rm-rf tree)))
+          (if (and (fx= (car ex) 0) (s/contains (cadr ex) "[PASS] posix_leaf_s w12z..w16x whitebox"))
+            clang
+            (progn (print (cat "posix_leaf_s: C adapter mutants use " cc "; the Clang baseline failed: "
+                               (cadr ex) (nth 2 ex)))
+                   cc))))))
+
+  ;; Check (6): W12Z C adapter mutant-kill gate. wd/zcore.o (adm_core.c) and the whitebox leaf objects build once; the
+  ;; slim driver over the unmodified adm_store_posix.c must exit raw 0 with its [PASS] line before any mutant counts.
+  (def check-zmutants ((root str) (wd str) (cc str) (tgt str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+    (let* ((core-dir (sh/path-join root "ext/db_mobile/core"))
+           (err (if (sh/file-p (sh/path-join wd "hc.o")) nil (whitebox/build-wb-deps root wd tgt)))
+           (_w (write-file (sh/path-join wd "zwb.c") (cat (whitebox/whitebox-src) (plf/z-wb) (plf/q-wb) (plb/h-wb) (plb/n-wb)
+                                                           (pst/vec-stat-wb) (pst/reg-wb) (plf/z-main))))
+           (rc (if (null err)
+                 (sh/exec-cmd (list cc "-std=c11" "-O0" "-c" "-DADM_NO_NATIVE_ENGINE" "-DADM_TEST_FAULT_INJECT"
+                                    (cat "-I" core-dir) (sh/path-join core-dir "adm_core.c") "-o"
+                                    (sh/path-join wd "zcore.o"))
+                              "")
+                 (list 1 "" err)))
+           (rb (if (fx= (at rc 0) 0) (z-build root wd cc core-dir (sh/path-join wd "zwb_base")) rc))
+           (ex (if (fx= (at rb 0) 0)
+                 (sys-exec (list (sh/path-join wd "zwb_base") (sh/path-join wd "ztree")) "")
+                 (list -999 "" ""))))
+      (cond
+        ((not (fx= (at rb 0) 0)) (progn (print-err (cat "[FAIL] posix_leaf_s W12Z slim driver build: " (at rb 2))) 1))
+        ((not (and (fx= (car ex) 0)
+                   (s/contains (cadr ex)
+                               "[PASS] posix_leaf_s w12z..w16x whitebox")))
+         (progn (print-err (cat "[FAIL] posix_leaf_s W12Z slim baseline raw=" (str (car ex)) ": " (cadr ex) (nth 2 ex)))
+                1))
+        (t (let* ((src (read-file (sh/path-join core-dir "adm_store_posix.c")))
+                  (front (append (plf/z-c-mutants) (plf/scan-c-mutants)))
+                  (ms (append (append front (append (pm/pick-c-mutants) (pm/path-c-mutants)))
+                              (append (plf/q-c-mutants) (append (pm/h-c-mutants)
+                                      (append (pm/n-c-mutants) (pm/f-c-mutants))))))
+                  (all (append ms (append (pst/vec-stat-c-mutants) (pst/reg-c-mutants))))
+                  (bad (run-zmutants root wd (zmutant-cc root wd cc) src all)))
+             (if (fx= bad 0)
+               (progn (print (cat "[PASS] posix_leaf_s W12Z to W16X C adapter mutants: slim whitebox baseline raw "
+                                  "exit 0 + [PASS]; " (str (len all)) "/" (str (len all)) " killed (each mutated "
+                                  "adm_store_posix.c rebuilt, raw exit 1, exact untrimmed first [FAIL] line, no [PASS])"))
+                      0)
+               1))))))
+)
