@@ -44,15 +44,14 @@
            (na (m/safe-round-i64 (f64* (f64 (fx+ (color-a c) 0)) op) 0 255)))
       (make-color (color-r c) (color-g c) (color-b c) na)))
 
-  ;; Packs straight RGBA channels (clamped to 0..255) into a signed 32-bit little-endian pixel word for i32-vec.
+  ;; Packs straight RGBA channels in 0..255 into a signed 32-bit pixel word.
   (def- pack-rgba-i32 ((r i64) (g i64) (b i64) (a i64)) -> i64
-    (let* ((cr (clamp-u8 r)) (cg (clamp-u8 g)) (cb (clamp-u8 b)) (ca (clamp-u8 a))
-           (sa (if (fx>= ca 128) (fx- ca 256) ca)))
-      (fxor (fxshl sa 24) (fxor cr (fxor (fxshl cg 8) (fxshl cb 16))))))
+    (let ((sa (fx- (fxxor a 128) 128)))
+      (fxor (fxshl sa 24) (fxor r (fxor (fxshl g 8) (fxshl b 16))))))
 
   ;; Packs a Color into a signed 32-bit little-endian pixel word.
   (def color-pack-i32 ((c Color)) -> i64
-    (pack-rgba-i32 (color-r c) (color-g c) (color-b c) (color-a c)))
+    (pack-rgba-i32 (clamp-u8 (color-r c)) (clamp-u8 (color-g c)) (clamp-u8 (color-b c)) (clamp-u8 (color-a c))))
 
   ;; Gradient color stop at offset in [0.0, 1.0].
   (struct GradStop
@@ -169,14 +168,12 @@
     (let ((n (i32-vec-len px)))
       (px32-to-u8-chunk-mut px 0 n (u8-vec-make (fxshl n 2) 0))))
 
-  ;; Packs u8-vec RGBA bytes into an affine !i32-vec.
-  (def- u8-to-px32-loop ((src u8-vec) (i i64) (n i64) (dst !i32-vec)) -> !i32-vec
+  ;; Reads one little-endian word per pixel and sign-extends it for i32-vec.
+  (def- u8-to-px32-loop ((src &u8-vec) (i i64) (n i64) (dst !i32-vec)) -> !i32-vec
     (if (fx>= i n)
       dst
-      (let* ((off (fxshl i 2))
-             (w (pack-rgba-i32 (u8-vec-ref src off) (u8-vec-ref src (fx+ off 1))
-                               (u8-vec-ref src (fx+ off 2)) (u8-vec-ref src (fx+ off 3)))))
-        (u8-to-px32-loop src (fx+ i 1) n (i32-vec-set dst i w)))))
+      (let ((w (u8-vec-u32-at src (fxshl i 2))))
+        (u8-to-px32-loop src (fx+ i 1) n (i32-vec-set dst i (fx- (fxxor w 2147483648) 2147483648))))))
 
   ;; Converts a row-major RGBA u8-vec into a packed affine !i32-vec.
   (def u8vec-to-px32 ((src u8-vec)) -> !i32-vec
@@ -405,18 +402,20 @@
                        (dr (fxand dp 255))
                        (dg (fxand (fxshr dp 8) 255))
                        (db (fxand (fxshr dp 16) 255))
-                       (or1 (clamp-u8 (fx/ (fx+ (fx+ (fx* sr eff-a) (fx* dr da-rem)) half) oa)))
-                       (og1 (clamp-u8 (fx/ (fx+ (fx+ (fx* sg eff-a) (fx* dg da-rem)) half) oa)))
-                       (ob1 (clamp-u8 (fx/ (fx+ (fx+ (fx* sb eff-a) (fx* db da-rem)) half) oa))))
-                  (i32-vec-set px pi (pack-rgba-i32 or1 og1 ob1 (clamp-u8 oa))))))))))
+                       ;; Alpha is at most 255 and each channel numerator before rounding is at most 255*oa.
+                       (or1 (fx/ (fx+ (fx+ (fx* sr eff-a) (fx* dr da-rem)) half) oa))
+                       (og1 (fx/ (fx+ (fx+ (fx* sg eff-a) (fx* dg da-rem)) half) oa))
+                       (ob1 (fx/ (fx+ (fx+ (fx* sb eff-a) (fx* db da-rem)) half) oa)))
+                  (i32-vec-set px pi (pack-rgba-i32 or1 og1 ob1 oa)))))))))
 
   ;; Converts signed winding accumulator acc into pixel coverage in [0.0, 1.0] for even-odd rule (NaN/Inf safe).
   (def- evenodd-cov ((acc f64)) -> f64
-    (if (not (f64= (f64- acc acc) 0.0))
-      0.0
-      (let* ((a (if (f64< acc 0.0) (f64- 0.0 acc) acc))
-             (r (f64- a (f64* 2.0 (loc-floor-f (f64* a 0.5))))))
-        (if (f64> r 1.0) (f64- 2.0 r) r))))
+    (let ((a (if (f64< acc 0.0) (f64- 0.0 acc) acc)))
+      (cond
+        ((not (f64= (f64- a a) 0.0)) 0.0)
+        ((not (f64> a 1.0)) a)
+        (t (let ((r (f64- a (f64* 2.0 (loc-floor-f (f64* a 0.5))))))
+             (if (f64> r 1.0) (f64- 2.0 r) r))))))
 
   ;; Low field of a packed pixel-coordinate pair lo | hi << 28 (both in [0, 2^28): i32-vec lanes stay below 2^27).
   (def- pk-lo ((p i64)) -> i64 (fxand p 268435455))
@@ -1139,12 +1138,12 @@
     (if (fx<= rem 0)
       px
       (let* ((acc1 (f64+ acc (f64-vec-ref delta di)))
-             (cov (evenodd-cov acc1)))
-        (if (not (f64> cov 0.00195))
-          (sweep-row-solid-eo! px delta (fx+ di 1) (fx+ pi 1) (fx- rem 1) acc1 opw sa fsa)
-          (let* ((ea (if (f64< cov 0.99805) (f64->int (f64+ (f64* fsa cov) 0.5)) sa))
-                 ((px !i32-vec) (blend-word-cold! px pi opw ea 1)))
-            (sweep-row-solid-eo! px delta (fx+ di 1) (fx+ pi 1) (fx- rem 1) acc1 opw sa fsa))))))
+             (cov (evenodd-cov acc1))
+             ((px !i32-vec)
+              (if (f64> cov 0.00195)
+                (blend-word-cold! px pi opw (if (f64< cov 0.99805) (f64->int (f64+ (f64* fsa cov) 0.5)) sa) 1)
+                px)))
+        (sweep-row-solid-eo! px delta (fx+ di 1) (fx+ pi 1) (fx- rem 1) acc1 opw sa fsa))))
 
   ;; Sweeps all rows of an even-odd solid strip, skipping empty rows.
   (def- sweep-strip-solid-eo-rows! ((px !i32-vec) (delta &f64-vec) (stride i64) (w i64) (bx0 i64) (bw i64)
@@ -1909,15 +1908,17 @@
              ((dst !u8-vec) (u8-vec-copy-str dst (fxshl i 2) s)))
         (px32-to-u8-chunk-mut px (fx+ i cnt) n dst))))
 
-  ;; Rasterizes packed Edges into an affine RGBA !u8-vec buffer (no-op if buffer is undersized for w x h).
+  ;; Rasterizes packed Edges into an affine RGBA !u8-vec buffer, reusing it when there are no trailing bytes.
   (def raster-fill-edges-buf ((buf !u8-vec) (w i64) (h i64) (clip ClipRect)
                               (ed rp/Edges) (fill-rule sym) (paint Paint)) -> !u8-vec
     (if (or (fx<= w 0) (fx<= h 0) (fx> w (fx/ (fxshr (u8-vec-len buf) 2) h)))
       buf
-      (let* (((px !i32-vec) (u8vec-to-px32 buf))
+      (let* ((len (u8-vec-len buf))
+             (n (fxshr len 2))
+             ((px !i32-vec) (u8-to-px32-loop buf 0 n (i32-vec-make n 0)))
              ((px !i32-vec) (px32-fill-edges px w h clip ed fill-rule paint))
-             (n (i32-vec-len px)))
-        (px32-to-u8-chunk-mut px 0 n (u8-vec-make (fxshl n 2) 0)))))
+             ((dst !u8-vec) (if (fx= (fxand len 3) 0) buf (u8-vec-make (fxshl n 2) 0))))
+        (px32-to-u8-chunk-mut px 0 n dst))))
 
   ;; Steps linear gradient t0 by k exact additions of dtdy (0-ULP sequential strip-offset parity).
   (def- step-lin-t0 ((t0 f64) (dtdy f64) (k i64)) -> f64 (if (fx<= k 0) t0 (step-lin-t0 (f64+ t0 dtdy) dtdy (fx- k 1))))
