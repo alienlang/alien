@@ -387,9 +387,111 @@
 
 (def- fast-ext-lit-sweep () -> bool (fast-ext-lit-step 15))
 
+;; Writes a sequence with distance d and match length m >= 4 after the literals lit.
+(def- seq-of ((lit str) (d i64) (m i64)) -> str
+  (let ((n (len lit)))
+    (cat (bytes-byte (fxor (fxshl (if (fx< n 15) n 15) 4) (if (fx< m 19) (fx- m 4) 15)))
+         (if (fx< n 15) "" (len-ext (fx- n 15))) lit (bytes-byte (fxand d 255)) (bytes-byte (fxshr d 8))
+         (if (fx< m 19) "" (len-ext (fx- m 19))))))
+
+;; Expands a match at distance d independently of the decoder.
+(def- expand ((lit str) (d i64) (m i64)) -> str
+  (cat lit (sub (repeat-bytes (sub lit (fx- (len lit) d) (len lit)) (fx+ 1 (fx/ m d))) 0 m)))
+
+;; Decodes one overlapping match, in a sequence of its own so the wide loop takes it, twice: far from the block end for the wide copies, and close to it for the exact ones.
+;; Every output cap below the full size must fail with the limit error, also where the wide loop runs past the cap.
+(def- overlap-case ((d i64) (m i64)) -> bool
+  (let* ((lit (seq-bytes 0 d (strbuf-new d))) (tail (seq-bytes 7 97 (strbuf-new 90)))
+         (body (cat (seq-of lit d 4) (seq-of "" d m))) (want (expand lit d (fx+ m 4))) (label (cat "overlap d=" (str d) " m=" (str m)))
+         (far (cat body (bytes-byte 240) (bytes-byte 75) tail)) (all (cat want tail)) (n (len all)))
+    (and (expect label (l/block-decompress far) all)
+         (expect (cat label " near the end") (l/block-decompress (cat body (bytes-byte 128) (sub tail 0 8)))
+                 (cat want (sub tail 0 8)))
+         (expect (cat label " at the cap") (l/block-decompress-limit far n) all)
+         (reject (cat label " cap in tail") (l/block-decompress-limit far (fx- n 1)) "compression: output exceeds limit")
+         (reject (cat label " cap in match") (l/block-decompress-limit far (fx- (len want) 1)) "compression: output exceeds limit"))))
+
+;; Crosses every copy width of the decoder (4, 8, 16, 32 and 64 bytes) with every match length tier.
+(def- overlap-grid ((ds (list i64)) (ms (list i64)) (all-ms (list i64))) -> bool
+  (cond ((null ds) t)
+        ((null ms) (overlap-grid (cdr ds) all-ms all-ms))
+        (t (and (overlap-case (car ds) (car ms)) (overlap-grid ds (cdr ms) all-ms)))))
+
+;; Runs the copy grid with the distances and lengths on both sides of each width.
+(def- overlap-suite () -> bool
+  (let ((ms (list 4 8 9 16 17 18 19 32 33 64 65 128 129 192 193 256 257 273 274 600)))
+    (overlap-grid (list 1 2 3 4 7 8 9 15 16 17 31 32 33 63 64 65 100 127 128 129 300) ms ms)))
+
+;; The last match must start 12 bytes before the end, whether the wide loop or the exact parser decoded it. In a frame,
+;; more input follows the block, so only the decoder's own margin keeps the wide loop away from its end.
+(def- final-rule-margins () -> bool
+  (let* ((head (repeat-bytes (seq-of "abcdefgh" 8 8) 12)) (raw (repeat-bytes "abcdefghabcdefgh" 12))
+         (last (seq-of "" 8 4)) (msg "lz4: invalid final literals") (more (repeat-bytes "stored--" 16))
+         (framed (lambda ((b str)) -> str
+                   (cat (header 96 "") (bytes-u32 (len b)) b (bytes-u32 2147483776) more (bytes-u32 0))))
+         (good (cat head last (hex "803132333435363738"))) (late (cat head last (hex "7031323334353637")))
+         (short (cat head (seq-of "" 8 60) (hex "4031323334"))) (wide (cat head (seq-of "ABCDEFGHIJKLMN" 8 4) (hex "60313233343536"))) (cut (sub good 0 (fx- (len good) 1))))
+    (and (expect "match 12 bytes before the end" (l/block-decompress good) (cat raw "abcd12345678"))
+         (reject "match 11 bytes before the end" (l/block-decompress late) msg)
+         (reject "four final literals" (l/block-decompress short) msg)
+         (expect "framed match 12 bytes before the end" (l/frame-decompress (framed good)) (cat raw "abcd12345678" more))
+         (reject "framed match 11 bytes before the end" (l/frame-decompress (framed late)) msg)
+         (reject "framed four final literals" (l/frame-decompress (framed short)) msg)
+         (reject "framed match after 14 literals" (l/frame-decompress (framed wide)) msg)
+         (reject "framed block cut in its literals" (l/frame-decompress (framed cut)) "lz4: truncated literals"))))
+
+;; A frame block may not outgrow its declared maximum even when the shared output buffer still has room.
+(def- block-maximum () -> bool
+  (let* ((lit (seq-bytes 0 64 (strbuf-new 64))) (fill (cat (bytes-byte 240) (bytes-byte 49) lit))
+         (frame-of (lambda ((m i64)) -> str
+                     (let ((blk (cat (seq-of lit 64 m) fill)))
+                       (cat (header 96 "") (repeat-bytes (cat (bytes-u32 (len blk)) blk) 3) (bytes-u32 0)))))
+         (full (cat (expand lit 64 65408) lit)))
+    (and (expect "three full blocks" (l/frame-decompress (frame-of 65408)) (cat full full full))
+         (reject "block one byte past its maximum" (l/frame-decompress (frame-of 65409)) "lz4: block exceeds maximum size"))))
+
+;; Round-trips block and frame sizes around the output buffer steps, and stores what does not shrink.
+(def- size-steps ((ns (list i64)) (text str) (noise str)) -> bool
+  (if (null ns) t
+    (let* ((n (car ns)) (a (sub text 0 n)) (b (sub noise 0 n)) (both (cat b a))
+           (frame-ok (lambda ((label str) (s str)) -> bool
+                       (match (l/lz4-compress-opts-par s 4 t t 1)
+                         ((res/Err e) (error e))
+                         ((res/Ok w) (and (fx<= (len w) (fx+ (len s) (fx+ 23 (fx* 8 (fx+ 1 (fx/ (len s) 65536))))))
+                                          (expect (cat label (str n)) (l/frame-decompress w) s)))))))
+      (and (round-trip a) (round-trip b) (round-trip both) (frame-ok "text frame " a) (frame-ok "noise frame " b)
+           (frame-ok "mixed frame " both) (size-steps (cdr ns) text noise)))))
+
+;; Pseudo-random bytes from a 31-bit linear congruential generator.
+(def- noise-bytes ((x i64) (n i64) (out !strbuf)) -> str
+  (if (fx= n 0) (strbuf-to-str out)
+    (let ((y (fxand (fx+ (fx* x 1103515245) 12345) 2147483647)))
+      (noise-bytes y (fx- n 1) (strbuf-push-byte! out (fxand (fxshr y 16) 255))))))
+
+;; Encodes a repeated phrase around literal runs of k bytes, which crosses every inline literal width of the encoder.
+(def- encoder-literal-sweep ((k i64) (noise str)) -> bool
+  (if (fx> k 70) t
+    (let* ((m "=repeated phrase=") (run (lambda ((i i64)) -> str (sub noise (fx* i 80) (fx+ (fx* i 80) k)))))
+      (and (round-trip (cat m (run 1) m (run 2) m (run 3) m (run 4) m (sub noise 0 80)))
+           (encoder-literal-sweep (fx+ k 1) noise)))))
+
+;; Pins the sizes of one long match, and of a block that would encode to exactly its own size and is stored instead.
+(def- encoder-sizes () -> bool
+  (let* ((lit (seq-bytes 0 20 (strbuf-new 20))) (even (cat lit (sub lit 1 6) (hex "808182838485868788898a8b8c8d")))
+         (size (lambda ((r (res/Result str str))) -> i64 (match r ((res/Ok w) (len w)) ((res/Err e) (error e)))))
+         (frame (match (l/lz4-compress-opts-par even 4 nil nil 1) ((res/Ok w) w) ((res/Err e) (error e)))))
+    (and (fx= (size (l/block-compress (repeat-bytes "a" 1000))) 18) (fx= (size (l/block-compress even)) (len even))
+         (fx= (bytes-u32-at frame 15) (fxor 2147483648 (len even))) (expect "even block" (l/frame-decompress frame) even))))
+
+;; Runs the size steps over text-like and incompressible input.
+(def- size-step-suite () -> bool
+  (size-steps (list 1 14 15 16 73 74 100 4095 4097 65535 65536 65537 140000 262144 262145)
+              (sub (repeat-bytes "size step text 0123456789, the quick brown fox. " 5600) 0 262145)
+              (noise-bytes 42 262145 (strbuf-new 262145))))
+
 ;; Tests independent XXH32 vectors, raw and framed decode, error paths, and the greedy encoder.
 (def main () -> str
-  (if (and (frames) (blocks) (short-token-bounds) (stored-margins) (literal-word-margins) (match-extension-margins) (block-independence-bounds) (o1-stack-regressions) (bulk-copy-growth) (xxh32-margins) (extend-length-guards) (lz4-par-suite) (lz4-r3-mutant-suite) (fast-ext-lit-sweep) (round-trip "") (round-trip (hex "00"))
+  (if (and (frames) (blocks) (short-token-bounds) (stored-margins) (literal-word-margins) (match-extension-margins) (block-independence-bounds) (o1-stack-regressions) (bulk-copy-growth) (xxh32-margins) (extend-length-guards) (lz4-par-suite) (lz4-r3-mutant-suite) (fast-ext-lit-sweep) (overlap-suite) (final-rule-margins) (block-maximum) (size-step-suite) (encoder-literal-sweep 0 (noise-bytes 7 480 (strbuf-new 480))) (encoder-sizes) (round-trip "") (round-trip (hex "00"))
            (round-trip (hex "00ffaa30313233343500ffaa30313233343500ffaa30313233343500ffaa30313233343521"))
            (fx= (l/xxh32 "") 46947589) (fx= (l/xxh32 "hello") 4211111929))
     "ALL_TESTS_PASSED lz4" "FAIL lz4"))
