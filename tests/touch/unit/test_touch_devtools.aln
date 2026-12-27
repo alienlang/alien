@@ -1,4 +1,4 @@
-;;; tests/touch/unit/test_touch_devtools.aln -- Wave 12E verification for lib/touch/devtools.aln
+;;; tests/touch/unit/test_touch_devtools.aln -- Wave 12E verification for lib/touch/host_mods/devtools.aln
 ;;; (JSON escaping, 120 Hz telemetry budget, 64-turn AmDevTape scrubber, .aln regression export,
 ;;; and self-contained HTML companion emission via touch_dev_daemon --inspect).
 

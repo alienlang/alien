@@ -10,14 +10,14 @@ and Milestone 3 Android Wave 3 host/reconciler (`43c8273a7`).
 
 ### A.1 Compatibility and registry
 
-Authority: [`proto_ids.aln`](../../../lib/touch/proto_ids.aln), [`am_protocol.h`](../../../ext/touch/core/am_protocol.h), [`am_bc_spec.h`](../../../ext/touch/core/am_bc_spec.h), [`codec.aln`](../../../lib/touch/codec.aln), [`am_codec.c`](../../../ext/touch/core/am_codec.c), [`AmProtocol.java`](../../../ext/touch/android/src/main/java/com/alien/touch/AmProtocol.java).
+Authority: [`proto_ids.aln`](../../../lib/touch/proto_ids.aln), [`am_protocol.h`](../../../ext/touch/core/am_protocol.h), [`am_bc_spec.h`](../../../ext/touch/core/am_bc_spec.h), [`codec.aln`](../../../lib/touch/runtime_mods/codec.aln), [`am_codec.c`](../../../ext/touch/core/am_codec.c), [`AmProtocol.java`](../../../ext/touch/android/src/main/java/com/alien/touch/AmProtocol.java).
 
 - **Frozen framing (unchanged):** `AMBP` (`0x50424D41` v1, 20 B hdr, opcodes `0x01..0x0F`, 4 MiB / 65,536 ops, `FULL_RESET`); `AMEV` (`0x56454D41` v1, 20 B hdr, 44 B prefix, 1 MiB / 1,024 recs, `REQUEST_RESET`/`QUARANTINE_ASYNC`); `AMBC` (`0x43424D41` v1, 48 B hdr, 36 opcodes `0..35`, 4 MiB + SHA-256).
 
 ### A.2 Immutable profiles and artifact admission
 
 - **Profiles:** `AM_PROFILE_LEGACY_V1=0` (default), `AM_PROFILE_WAVE3_V1=1` (all-or-nothing opt-in), `AM_PROFILE_UI_V1=2`; compact slab tiers `AM_SLAB_{WIDGET,COMPACT,FEED,MAX}`.
-- **Profile-aware entrypoints:** Frontend `fe-compile-profile` (extends [`fe-compile`](../../../lib/touch/fe.aln) ); pure [`app-init-profile`](../../../lib/touch/app.aln) (exact parity with C `am_bc_verify_sized_profile` in [`am_vm.c`](../../../ext/touch/core/am_vm.c) & `am_app_register_aot` in [`am_runtime.c`](../../../ext/touch/core/am_runtime.c) ); C core `am_app_create_with_config_profile`
+- **Profile-aware entrypoints:** Frontend `fe-compile-profile` (extends [`fe-compile`](../../../lib/touch/fe.aln) ); pure [`app-init-profile`](../../../lib/touch/runtime_mods/app.aln) (exact parity with C `am_bc_verify_sized_profile` in [`am_vm.c`](../../../ext/touch/core/am_vm.c) & `am_app_register_aot` in [`am_runtime.c`](../../../ext/touch/core/am_runtime.c) ); C core `am_app_create_with_config_profile`
   ([`am_runtime.h`](../../../ext/touch/core/am_runtime.h), extending [`am_aot_rt.h`](../../../ext/touch/core/am_aot_rt.h) ); UIKit `am_ios_host_create_with_config_profile` ([`am_ios_reconciler.h`](../../../ext/touch/ios/am_ios_reconciler.h), [`AMUIKitHost.h`](../../../ext/touch/ios/AMUIKitHost.h) ); Android `nativeCreateWithTierProfile`
   ([`AlienJniBridge.java`](../../../ext/touch/android/src/main/java/com/alien/touch/AlienJniBridge.java), [`AlienTouchHost.java`](../../../ext/touch/android/src/main/java/com/alien/touch/AlienTouchHost.java) ).
 - **Artifact binding & reload boundary:** Checked build driver emits `key=value` descriptor (`surface`, `kind`, `target`, `prefix`, `sha256`); packagers/linkers verify exact digest and `<prefix>_surface_profile` before admission (`AM_ERR_INVALID` fail-closed). Network `am_app_hot_reload` stays legacy-only; Wave 3 uses `am_app_hot_reload_local_wave3`.

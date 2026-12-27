@@ -1,6 +1,6 @@
 ;;; examples/alienpic/mvc/alienpic_db.aln -- Pure AlienDB Mobile engine (lib/db_mobile/{log,registers,search_norm})
 ;;; for standalone AlienPic across Web (Wasm32), iOS, and Android.
-;;; Zero server db.store / web.* / mvc.* bloat; validated against touch.bridge.db.v1 (lib/touch/bridges.aln).
+;;; Zero server db.store / web.* / mvc.* bloat; validated against touch.bridge.db.v1 (lib/touch/runtime_mods/bridges.aln).
 ;;; Provides salted CRC32C ADML v1 WAL replay, 60-bit HLC LWW register multi-device sync, and fold-v1 BM25 search.
 ;;; 100% pure (--caps none --strict-types), zero !dyn, zero I/O.
 

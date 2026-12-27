@@ -2,7 +2,7 @@
 
 - **Status:** approved (Wave 0 design gate passed across 12 rounds of three-model independent adversarial review; final Round 12 MEDIUM dispositions folded in).
 - **Scope:** Pure-Alien `MIR-Mob` native source backends `#5` (Swift 6 + SwiftUI) and `#6` (Kotlin + Jetpack Compose Material 3), CLI and eject/codegen project generators, 5-engine semantic parity harness, and matched-scope benchmarks.
-- **Dependencies:** `lib/touch/{fe,fe_builtins,proto_ids,gen_proto_ids,codec,app,bc_emit,aot_c11,aot_arm64,aot_wasm}.aln`.
+- **Dependencies:** `lib/touch/{fe,fe_builtins,proto_ids,gen_proto_ids,bc_emit,aot_c11,aot_arm64,aot_wasm}.aln`, `lib/touch/runtime_mods/{codec,app}.aln`.
 
 ## Round 12 Finding Disposition Summary
 
@@ -16,7 +16,7 @@ Alongside AlienTouch's four compiled `MIR-Mob` backends (`AMBC v1`, C11 AOT, ARM
 
 - **Backend #5 (`lib/touch/aot_swift.aln`):** Standalone Swift 6 + SwiftUI (`--target swiftui` / `examples/touch/emit_swift.aln`), zero `libalien_touch.a` / `libalien_runtime` dependency.
 - **Backend #6 (`lib/touch/aot_kotlin.aln`):** Standalone Kotlin + Jetpack Compose Material 3 (`--target compose` / `examples/touch/emit_kotlin.aln`), zero Alien runtime dependency.
-- **Codegen & Eject Driver (`lib/touch/native_project.aln` + `examples/touch/touch_cli.aln` + `Makefile`):** `--mode codegen` (single deterministic `.swift`/`.kt` file), `--mode eject` (standalone Xcode/SwiftPM or Android Gradle scaffold with atomic non-clobbering writes and asset packaging), orthogonal `--headless` (pure logic + `AMST v1` + validators for `swiftc`/`kotlinc`), and `--release` (Swift `-O` / Gradle R8).
+- **Codegen & Eject Driver (`lib/touch/host_mods/native_project.aln` + `examples/touch/touch_cli.aln` + `Makefile`):** `--mode codegen` (single deterministic `.swift`/`.kt` file), `--mode eject` (standalone Xcode/SwiftPM or Android Gradle scaffold with atomic non-clobbering writes and asset packaging), orthogonal `--headless` (pure logic + `AMST v1` + validators for `swiftc`/`kotlinc`), and `--release` (Swift `-O` / Gradle R8).
 
 ### 1.2 Architectural Invariants & Zero-Bloat Boundary
 
@@ -55,7 +55,7 @@ Alongside AlienTouch's four compiled `MIR-Mob` backends (`AMBC v1`, C11 AOT, ARM
   immutable array-backed classes with typed getters + `Builder`.
 - **StateHolder, `ViewModel` & Compose M3 Renderer:** Mirrors Section 2.2's dedicated 8 MiB turn worker thread, cap check, transactional commit, `mountId`/`rowInstanceId`/`AlienEffectReceipt`, `AM_ROLLOVER_LIMIT` checks, `0xRRGGBBAA -> Color(r,g,b,a)`, and all 13 `AmViewKind` values (`OutlinedTextField`, `LazyColumn`, `SPACER`, `NATIVE`).
 
-### 2.4 Pure Project Manifest & Atomic Filesystem Writer (`lib/touch/native_project.aln`)
+### 2.4 Pure Project Manifest & Atomic Filesystem Writer (`lib/touch/host_mods/native_project.aln`)
 
 - **Pure manifest (`--caps none`):** `swift-project-manifest` and `kotlin-project-manifest` return `(list ProjectFile)` + `(list AssetCopy)`, rejecting empty, absolute, `..`, or invalid path segments.
 - **Safe confinement & atomic publication (`NCG-36`):** Component-wise `openat(..., O_RDONLY|O_DIRECTORY|O_NOFOLLOW)` traversal + `O_NOFOLLOW|O_NONBLOCK` + `fstat` (`S_ISREG`) for `--assets-dir` reads. Cooperating writers lock `<target>.eject.lock` (`O_CREAT|O_EXCL`). Default `--mode eject` stages into `<target>.eject-stage.<pid>.<nonce>` and publishes via non-clobbering `renameat2(..., RENAME_NOREPLACE)` /

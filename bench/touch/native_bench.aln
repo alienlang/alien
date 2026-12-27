@@ -75,7 +75,7 @@
   -> (res/Result (pair BenchState (list ui/Effect)) i64)
   (let ((_ ev)) (res/Ok (cons st nil))))
 
-;; Shared text measurer: matches lib/touch/layout.aln callback order
+;; Shared text measurer: matches lib/touch/runtime_mods/layout.aln callback order
 ;; (text font-id font-weight font-size-q4 max-w-q4) and bench_measure_reply in engine_leaf_s.als.
 (def- bench-measure ((text str) (font-id i64) (font-weight i64)
                      (font-size-q4 i64) (max-w-q4 i64)) -> (pair i64 i64)

@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; examples/alien_browser/web/minify_web_assets.aln -- Minify the AlienBrowser web shell's JS & CSS
-;;; Reuses shared `lib/touch/web_bundle.aln` (`minify-glue-js`) for ES modules (`node --check` verified) and a
+;;; Reuses shared `lib/touch/host_mods/web_bundle.aln` (`minify-glue-js`) for ES modules (`node --check` verified) and a
 ;;; single-pass O(N) zero-sentinel W3C CSS Syntax Level 3 minifier (`minify-css-safe`) for stylesheets.
 ;;; Run: ./build/alien-run --lib-dir lib examples/alien_browser/web/minify_web_assets.aln -- <out-dir>
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tests/touch/unit/test_web_bundle.aln -- Unit and fail-closed regression tests
-;;; for lib/touch/web_bundle.aln (pure ES module IIFE bundler).
+;;; for lib/touch/host_mods/web_bundle.aln (pure ES module IIFE bundler).
 
 (import str :as s)
 (import result :as res)

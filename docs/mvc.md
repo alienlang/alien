@@ -673,8 +673,8 @@ The emitted file flattens `Post`, `PostChangeset`, `TouchBeforeOutcome`, `FieldE
 - **Pure-Alien Offline-First Desktop Host ([`lib/mvc/shell_mods/desktop.aln`](../lib/mvc/shell_mods/desktop.aln) + [`lib/mvc/shell_mods/display.aln`](../lib/mvc/shell_mods/display.aln))**:
   - Runs over **one authoritative `DiskDb` root** (`disk-db-open-mode` 4-arg + empty-dir-only `disk-db-create` + atomic `disk-db-exec-txn-checked` with reserved sync metadata table `65500`).
   - Lays out `defui-view` trees via `AM_PROFILE_UI_V1`, validates via `browser.paint/compositor-validate-display-list` (`HIT-ACTION` bounds-checked everywhere), caches full-frame RGBA/PNG pixels via built-in SHA-256 `mvc-display-frame-fingerprint` (unconditionally refreshing hit bindings), and closes cleanly with checkpoint + fence + FD checks.
-- **Pure-Alien `AMBP v1` Desktop Host ([`lib/touch/desktop_host.aln`](../lib/touch/desktop_host.aln))**:
-  - Zero-dependency pure Alien (`--caps none --strict-types`) host driving [`lib/touch/app.aln`](../lib/touch/app.aln) (`AM_PROFILE_UI_V1`) with the full 4-phase commit/recovery protocol (shadow validation, pre-reserved `AMEF` FIFO, pre-swap input quarantine gate, bounded recovery resets).
+- **Pure-Alien `AMBP v1` Desktop Host ([`lib/touch/host_mods/desktop_host.aln`](../lib/touch/host_mods/desktop_host.aln))**:
+  - Zero-dependency pure Alien (`--caps none --strict-types`) host driving [`lib/touch/runtime_mods/app.aln`](../lib/touch/runtime_mods/app.aln) (`AM_PROFILE_UI_V1`) with the full 4-phase commit/recovery protocol (shadow validation, pre-reserved `AMEF` FIFO, pre-swap input quarantine gate, bounded recovery resets).
   - Includes a headless RGBA/PPM rasterizer fixture verified by [`tests/touch/unit/test_desktop_host.aln`](../tests/touch/unit/test_desktop_host.aln).
 
 ### 9.5 AlienOS Capability-Isolated Domains (`mvc.os`)

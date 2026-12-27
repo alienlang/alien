@@ -27,7 +27,7 @@
   ;; Maximum database name length in bytes (storage design section 6.6; encoded length at most 240 bytes).
   (def- DB-NAME-MAX-BYTES () -> i64 120)
 
-  ;; Maximum database name length addressable through touch.bridge.db.v1 (lib/touch/bridges.aln bridge-valid-id?).
+  ;; Maximum database name length addressable through touch.bridge.db.v1 (lib/touch/runtime_mods/bridges.aln bridge-valid-id?).
   (def- DB-BRIDGE-NAME-MAX-BYTES () -> i64 64)
 
   ;; Maximum table, column, or index identifier length in bytes.

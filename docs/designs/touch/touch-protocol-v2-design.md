@@ -48,7 +48,7 @@ layout_flags_valid(f) :=
   - `n == 18` -> Layout v2 style where `el[17]` is decoded into signed `int64_t v` via `am_val_get_i64` and validated strictly as `v >= 0 && v <= 63` (preventing negative signed-to-unsigned wrap) AND `(v & 3) <= 2 && ((v >> 2) & 7) <= 5` **before** casting to `uint8_t`; any out-of-range value or reserved bit fails closed with `AM_ERR_INVALID`.
 - `touch.fe` (`lib/touch/fe.aln`) extends `make-style` to accept `17` or `18` args and adds pure builtin helper `pack-layout-flags (wrap align-content rtl)`. No new `AMBC v1` opcodes, no new `AMBP v1` opcodes, and zero ABI changes across `bc_emit.aln`, `aot_c11_emit.aln`, `aot_arm64*.aln`, or `aot_wasm32*.aln`.
 
-### 1.3 Layout Engine Semantics (`ext/touch/core/am_layout.c` & `lib/touch/layout.aln`)
+### 1.3 Layout Engine Semantics (`ext/touch/core/am_layout.c` & `lib/touch/runtime_mods/layout.aln`)
 
 All coordinates remain exact `q4` signed 32-bit integers (`1/16 pt`) bounded by `[0, AM_Q4_COORD_MAX]`, with fuel/work accounting charged identically to v1:
 
@@ -79,7 +79,7 @@ All coordinates remain exact `q4` signed 32-bit integers (`1/16 pt`) bounded by 
      x_rtl = clamp(raw_x, 0, AM_Q4_COORD_MAX)
      ```
    - `am_layout.c` never pre-swaps `pad_left_q4`/`pad_right_q4` before mirroring, eliminating any double-swap. `insets-logical->physical` remains a standalone pure-Alien utility in `lib/touch/layout_v2.aln` for callers that do not mirror outer coordinates.
-4. **Pure-Alien Mirror (`lib/touch/layout.aln`, `lib/touch/ui.aln`, `lib/touch/dsl.aln`):**
+4. **Pure-Alien Mirror (`lib/touch/runtime_mods/layout.aln`, `lib/touch/runtime_mods/ui.aln`, `lib/touch/runtime_mods/dsl.aln`):**
    - `Style` adds `layout-flags` (default `0`), keeping `make-style` backward-compatible alongside `make-style-v2`, `pack-layout-flags`, `style-with-wrap`, `style-with-align-content`, and `style-with-rtl`.
    - `touch.layout` follows the exact same Pass-1 width finalization, Pass-2 wrap placement, and single-pass clamped RTL mirror, guaranteeing bit-exact `q4` parity with `ext/touch/core/am_layout.c`.
 

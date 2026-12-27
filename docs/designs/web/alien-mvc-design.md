@@ -136,7 +136,7 @@ Lean 4.36.0 (`Init`-only, 0 `sorry`, 0 `admit`, 0 custom axioms), 6 pure state m
   - Web prereqs: `lib/web/html.aln` (~1,180 LOC, `!pure`), `lib/web/data.aln` (~640, `AmortizedLease`), `lib/web/proxy.aln` (`<= 1,400`, `TrustedProxyCfg`, `DrainCoord`).
   - Pure `lib/mvc/` (each `<= 2,000`): `core.aln` (~200), `changeset.aln` (~320), `schema.aln` (~480), `types.aln` (~280), `params.aln` (~460), `view.aln` (~560), `form.aln` (~340), `session.aln` (~440), `router.aln` (~500), `controller.aln` (~380), `test_pure.aln` (~320).
   - ACR `lib/mvc/`: `migrate.aln` (~300), `model.aln` (~700), `stream.aln` (~540), `job.aln` (~480), `app.aln` (~1,100), `test_acr.aln` (~260). Tools/proofs: `tools/mvc/alien_mvc.aln` (~750 / 3,000), `examples/mvc/alienmvc_board.aln` (~150), `bench/verify/mvc/AlienMvcSafety.lean` (~1,400), `tests/mvc/*.aln`, `bench/web/mvc/*`.
-  - Ownership: web owner owns `lib/mvc/*`, `tools/mvc/`, `examples/mvc/`, `tests/mvc/`, `bench/web/mvc/`; mobile owner `lib/touch/mvc.aln` (via `mvc.core` + `mvc.schema` / `gen touch-schema`); crypto owner the primitives; ACR owner coordinates Phase 4 `src/` edits.
+  - Ownership: web owner owns `lib/mvc/*`, `tools/mvc/`, `examples/mvc/`, `tests/mvc/`, `bench/web/mvc/`; mobile owner `lib/touch/runtime_mods/mvc.aln` (via `mvc.core` + `mvc.schema` / `gen touch-schema`); crypto owner the primitives; ACR owner coordinates Phase 4 `src/` edits.
 - **11.2 Phased Delivery Plan:**
   - **Phase 0:** unanimous 3/3 `APPROVE (0C/0H/0M)`.
   - **Phase 1:** `SafeHtmlBuilder`/`SafeHtmlFragment` extensions + pure `lib/mvc/{core,changeset,schema,types,params,view,form,session,router,controller,test_pure}.aln` + `tests/mvc/mvc_core_test.aln` (incl. `.xao`/`wasm32`).

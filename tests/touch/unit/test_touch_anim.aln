@@ -1,5 +1,5 @@
 #!/usr/bin/env alien-run
-;;; tests/touch/unit/test_touch_anim.aln -- Pure-Alien lib/touch/anim.aln unit tests,
+;;; tests/touch/unit/test_touch_anim.aln -- Pure-Alien lib/touch/runtime_mods/anim.aln unit tests,
 ;;; C11 UBSan test_anim_engine.aln execution, and freestanding zero-libc audit.
 
 (import touch.anim :as a)
@@ -330,7 +330,7 @@
                            (cat "test_anim_engine failed: " (at r-run 2)))))
             0))))))
 
-;; Entry point: verify pure-Alien lib/touch/anim.aln and C11 am_anim.{h,c} end-to-end.
+;; Entry point: verify pure-Alien lib/touch/runtime_mods/anim.aln and C11 am_anim.{h,c} end-to-end.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (progn
     (test-springs)
@@ -347,7 +347,7 @@
              "decay-step in-bounce NaN target fails closed to finite settled state")
       (if (not (f64> (a/springstate-pos od-s) 0.0))
         (error "extreme overdamped zeta=1e8 spring failed to move")
-        (print "[PASS] lib/touch/anim.aln: all pure-Alien physics checks passed")))
+        (print "[PASS] lib/touch/runtime_mods/anim.aln: all pure-Alien physics checks passed")))
     (run-c11-checks)
     (print "[PASS] test_touch_anim: pure-Alien + C11 UBSan + freestanding checks passed")
     0))
