@@ -286,7 +286,7 @@
     (if (null sels)
       t
       (let ((r (sh/exec-env (list (cons "TMPDIR" tmp))
-                            (list arun "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln"
+                            (list arun "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels" "ext/ml/kernels/emit_ml_ptx.aln"
                                   "--out-dir" dir "--only" (car sels)) "")))
         (if (fx= (at r 0) 0)
           (emit-overlay-loop arun tmp dir (cdr sels))

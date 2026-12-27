@@ -611,7 +611,7 @@
          (alien (if (sh/exec-p "build/alien") "build/alien" (or (sh/which "alien") "build/alien")))
          (pdir (sh/realpath dir))
          (ov (sh/exec-env (list (cons "TMPDIR" pdir))
-                          (list ar "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln" "--out-dir" pdir) ""))
+                          (list ar "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels" "ext/ml/kernels/emit_ml_ptx.aln" "--out-dir" pdir) ""))
          (_ov (check (cat "emit PTX overlays (" name "): " (at ov 2)) (fx= 0 (at ov 0))))
          (lr (sh/exec-cmd (list ar "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln" "--out-dir" pdir) ""))
          (_lr (check (cat "compile freestanding rt_lib leaves (" name "): " (at lr 2)) (fx= 0 (at lr 0))))
@@ -1117,7 +1117,7 @@
       (let* ((ar (let ((w (if (sh/exec-p "build/alien-run") "build/alien-run" (sh/which "alien-run")))) (if (stringp w) w (error "alien-run not found"))))
              (pdir (sh/realpath dir))
              (ov (sh/exec-env (list (cons "TMPDIR" pdir))
-                              (list ar "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln"
+                              (list ar "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels" "ext/ml/kernels/emit_ml_ptx.aln"
                                     "--out-dir" pdir "--only" "plan-ops") ""))
              (_ov (check (cat "emit plan-ops PTX overlay: " (at ov 2)) (fx= 0 (at ov 0))))
              (src (sh/path-join pdir "ptx_extract.c"))

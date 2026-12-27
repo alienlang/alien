@@ -155,10 +155,10 @@
          (_m1 (sh/mkdir-p d1))
          (_m2 (sh/mkdir-p d2))
          (r1 (sh/exec-env (list (cons "TMPDIR" d1))
-                          (list ar "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln"
+                          (list ar "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels" "ext/ml/kernels/emit_ml_ptx.aln"
                                 "--out-dir" d1 "--only" "tbe-fast") ""))
          (r2 (sh/exec-env (list (cons "TMPDIR" d2))
-                          (list ar "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln"
+                          (list ar "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels" "ext/ml/kernels/emit_ml_ptx.aln"
                                 "--out-dir" d2 "--only" "tbe-fast") ""))
          (_c1 (chk! (cat "emit tbe-fast #1: " (at r1 2)) (fx= (at r1 0) 0)))
          (_c2 (chk! (cat "emit tbe-fast #2: " (at r2 2)) (fx= (at r2 0) 0)))

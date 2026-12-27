@@ -203,7 +203,7 @@
 (def- gate-purity-and-lint! () -> bool (!io !fs-ro !exec)
   (let* ((alien (find-alien-bin))
          (arun (find-alien-run))
-         (r1 (sh/exec-cmd (list alien "--lib-dir" "lib" "--caps" "none" "--check-only"
+         (r1 (sh/exec-cmd (list alien "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels" "--caps" "none" "--check-only"
                                 "--file" "ext/ml/kernels/emit_plan_ops_multi.aln") ""))
          (_1 (assert-true (cat "emit_plan_ops_multi --caps none: " (at r1 2)) (fx= (at r1 0) 0)))
          (r2 (sh/exec-cmd (list arun "--lib-dir" "lib" "tools/scripts/check-pure-aln-gpu.aln" "--check") ""))
@@ -216,7 +216,7 @@
   (let* ((arun (find-alien-run))
          (pdir (sh/realpath tmpdir))
          (r (sh/exec-env (list (cons "TMPDIR" pdir))
-                         (list arun "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln"
+                         (list arun "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels" "ext/ml/kernels/emit_ml_ptx.aln"
                                "--out-dir" pdir "--only" "plan-ops") ""))
          (_r (assert-true (cat "emit_ml_ptx --only plan-ops: " (at r 2)) (fx= (at r 0) 0)))
          (hdr (read-file (sh/path-join pdir "rt_cuda_plan_ops_ptx.h")))

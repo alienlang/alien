@@ -119,7 +119,7 @@
 (def- verify-overlay ((dir str) (target str) (fname str) (sym str) (is-macro bool)
                       (n-entries i64) (specs (list (pair str (list str)))) (must-have (list str))) -> bool
                      (!io !fs-ro !exec !try)
-  (let* ((r (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln"
+  (let* ((r (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels" "ext/ml/kernels/emit_ml_ptx.aln"
                                "--out-dir" dir "--only" target) ""))
          (_rc (check! (cat target ": emit_ml_ptx exit 0: " (at r 2)) (fx= (at r 0) 0)))
          (hdr (sh/read-file-or (sh/path-join dir fname) ""))
@@ -667,7 +667,7 @@
 
 ;; Verifies Blackwell sm_100f 2-CTA cluster FA4 forward overlay (3-block resident streaming, coalesced TMEM stores).
 (def- verify-fa4-cg2-sm100 ((td str)) -> bool (!io !fs-ro !exec !try)
-  (let* ((r (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln"
+  (let* ((r (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels" "ext/ml/kernels/emit_ml_ptx.aln"
                                "--out-dir" td "--only" "flash-fa4-cg2-sm100") ""))
          (_rc (check! (cat "flash-fa4-cg2-sm100: emit exit 0: " (at r 2)) (fx= (at r 0) 0)))
          (hdr (sh/read-file-or (sh/path-join td "rt_cuda_flash_fa4_cg2_sm100_ptx.h") ""))

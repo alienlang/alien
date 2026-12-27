@@ -71,7 +71,7 @@
          (ar (if (sh/exec-p "build/alien-run") "build/alien-run"
                (let ((w (sh/which "alien-run"))) (if (stringp w) w "alien-run"))))
          (r (sh/exec-env (list (cons "TMPDIR" gen))
-                         (list ar "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln"
+                         (list ar "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels" "ext/ml/kernels/emit_ml_ptx.aln"
                                "--out-dir" gen "--only" "hstu-fast") "")))
     (check (cat "emit hstu-fast overlay: " (at r 2)) (fx= 0 (at r 0)))
     gen))
@@ -186,10 +186,10 @@
     (print (cat "[PASS] " label))
     t))
 
-;; SHA-256 over every ext/ml .c / .h and ext/ml/kernels/*.aln emitter (name and contents, sorted).
+;; SHA-256 over every ext/ml .c / .h and ext/ml/kernels source, topic folders included (name and contents, sorted).
 (def- src-digest () -> str !fs-ro
   (let* ((ch (digest-parts "ext/ml" (s/sort-strings (sys-readdir "ext/ml")) nil))
-         (kn (digest-aln-parts "ext/ml/kernels" (s/sort-strings (sys-readdir "ext/ml/kernels")) nil)))
+         (kn (digest-aln-parts "ext/ml/kernels" (rb/kernel-source-files "ext/ml/kernels") nil)))
     (s/bytes-to-hex (sha256 (string-join (append ch kn) "\n")))))
 
 ;; Tail loop of src-digest: "name:sha256" of each .c / .h entry under dir.
@@ -202,11 +202,11 @@
                          acc)))
     (t (digest-parts dir (cdr names) acc))))
 
-;; Tail loop of src-digest: "kernels/name:sha256" of each .aln emitter entry under dir.
+;; Tail loop of src-digest: "kernels/name:sha256" of each .aln / .als source under dir.
 (def- digest-aln-parts ((dir str) (names (list str)) (acc (list str))) -> (list str) !fs-ro
   (cond
     ((null names) (reverse acc))
-    ((s/ends-with (car names) ".aln")
+    ((or (s/ends-with (car names) ".aln") (s/ends-with (car names) ".als"))
      (digest-aln-parts dir (cdr names)
                        (cons (cat "kernels/" (car names) ":" (s/bytes-to-hex (sha256 (read-file (sh/path-join dir (car names))))))
                              acc)))

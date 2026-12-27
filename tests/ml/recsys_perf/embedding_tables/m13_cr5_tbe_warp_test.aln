@@ -269,7 +269,7 @@
          (ar (if (sh/exec-p "build/alien-run") "build/alien-run"
                (let ((w (sh/which "alien-run"))) (if (stringp w) w "alien-run"))))
          (r (sh/exec-env (list (cons "TMPDIR" gen))
-                         (list ar "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln"
+                         (list ar "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels" "ext/ml/kernels/emit_ml_ptx.aln"
                                "--out-dir" gen "--only" "tbe-fast") "")))
     (check (cat "emit tbe-fast overlay: " (at r 2)) (fx= 0 (at r 0)))
     gen))

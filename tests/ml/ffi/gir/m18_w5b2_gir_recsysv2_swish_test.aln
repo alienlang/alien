@@ -456,10 +456,10 @@
   (test-cabi-primitives!)
   (sh/with-temp-dir "m18_w5b2_gir"
     (lambda (tmp)
-      (let* ((r1 (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln"
+      (let* ((r1 (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels" "ext/ml/kernels/emit_ml_ptx.aln"
                                     "--out-dir" tmp "--only" "recsys-v2") ""))
              (_o1 (check! (cat "emit_ml_ptx --only recsys-v2 failed: " (at r1 2)) (fx= (at r1 0) 0)))
-             (r2 (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln"
+             (r2 (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels" "ext/ml/kernels/emit_ml_ptx.aln"
                                     "--out-dir" tmp "--only" "swish-ln") ""))
              (_o2 (check! (cat "emit_ml_ptx --only swish-ln failed: " (at r2 2)) (fx= (at r2 0) 0)))
              (rv2-hdr (read-file (sh/path-join tmp "rt_cuda_recsys_v2_ptx.h")))

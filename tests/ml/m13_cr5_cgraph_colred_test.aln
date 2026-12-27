@@ -220,7 +220,7 @@
 ;; A libc-only program (RT_CUDA_COLRED_PTX_ONLY) printing RT_CUDA_COLRED_PTX, or with an argument the
 ;; RT_COLRED_TRUSTED table as "name nparams bx sha256" lines; returns its path.
 (def- colred-tool ((cc str) (dir str)) -> str (!io !fs !fs-ro !exec !try)
-  (let* ((gen (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln"
+  (let* ((gen (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels" "ext/ml/kernels/emit_ml_ptx.aln"
                                  "--out-dir" dir "--only" "colred") ""))
          (_g (check (fx= 0 (at gen 0)) (cat "emit colred overlay: " (at gen 2))))
          (src (sh/path-join dir "colred_tool.c")) (bin (sh/path-join dir "colred_tool"))

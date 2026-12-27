@@ -919,7 +919,7 @@
   (let* ((ar (if (sh/exec-p "build/alien-run") "build/alien-run" (sh/which "alien-run")))
          (_chk (if (null ar) (error "gate2_builtin_ptx: alien-run not found for emit_ml_ptx.aln") nil))
          (res (sh/exec-env (list (cons "TMPDIR" tmp-dir))
-                           (list (str ar) "--lib-dir" "lib"
+                           (list (str ar) "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels"
                                  "ext/ml/kernels/emit_ml_ptx.aln" "--out-dir" ptx-dir) "")))
     (if (fx= (at res 0) 0)
       t

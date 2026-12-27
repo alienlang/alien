@@ -1247,7 +1247,7 @@
 ;; Runs emit_ml_ptx.aln --only pack into out-dir and fails closed on non-zero exit.
 (def- emit-pack! ((ar str) (td str) (out-dir str) (pack str)) -> bool (!io !fs !fs-ro !exec)
   (let ((res (sh/exec-env (list (cons "TMPDIR" td))
-                          (list ar "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln"
+                          (list ar "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels" "ext/ml/kernels/emit_ml_ptx.aln"
                                 "--out-dir" out-dir "--only" pack) "")))
     (check! (cat "emit_ml_ptx --only " pack ": " (at res 2)) (fx= (at res 0) 0))))
 

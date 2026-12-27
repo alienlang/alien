@@ -54,7 +54,7 @@
            (if (and (fx> (len env-ld) 0) (sh/exists-p libso))
              t
              (and (run-cmd! "emit PTX overlays"
-                            (list ar "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln" "--out-dir" ptx-dir)
+                            (list ar "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels" "ext/ml/kernels/emit_ml_ptx.aln" "--out-dir" ptx-dir)
                             (list (cons "TMPDIR" ptx-dir)))
                   (run-cmd! "emit Hopper SoC PTX overlay"
                             (list ar "--lib-dir" "lib" "ext/ml/hopper/emit_hopper_soc_ptx.aln" "--emit-c"

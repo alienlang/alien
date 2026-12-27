@@ -1488,7 +1488,7 @@
          (ptx-dir (sh/path-join tmp "ptx"))
          (_mk (sh/mkdir-p ptx-dir))
          (ok-p1 (ch/run-step! "emit dw-stream PTX"
-                              (list arun "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln"
+                              (list arun "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels" "ext/ml/kernels/emit_ml_ptx.aln"
                                     "--out-dir" ptx-dir "--only" "dw-stream")))
          (ok-p2 (ch/run-step! "emit hopper-soc PTX"
                               (list arun "--lib-dir" "lib" "ext/ml/hopper/emit_hopper_soc_ptx.aln"

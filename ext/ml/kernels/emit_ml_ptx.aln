@@ -3,7 +3,7 @@
 ;;; Emits C11 *_ptx.h overlay headers into --out-dir directly from Pure-Alien (--caps none)
 ;;; PTX emitters with zero checked-in PTX dumps, zero Python, and zero nvcc.
 ;;; Usage:
-;;;   alien-run --lib-dir lib ext/ml/kernels/emit_ml_ptx.aln --out-dir DIR [--only NAME] [--lib-dir LIB]
+;;;   alien-run --lib-dir lib --lib-dir ext/ml/kernels ext/ml/kernels/emit_ml_ptx.aln --out-dir DIR [--only NAME] [--lib-dir LIB]
 ;;;   NAME in: all (default), sym, fp8, swish-ln, jagged-bmm-attn, sm90a,
 ;;;            nccl-p2p, dist-shm-dma, cublaslt-silu, dist-oneshot, 8gpu-scale,
 ;;;            cuda-kernels, recsys-v2, recsys, lora, paged-attn, plan-ops,
@@ -291,26 +291,26 @@
            (end (if (fx< z 0) n z)))
       (split-nul-args s (fx+ end 1) n (cons (sub s i end) acc)))))
 
-;; Returns the --lib-dir value among alien-run's own options (those before the first .aln script argument), or nil.
-(def- cmdline-lib-dir ((argv (list str))) -> (? str)
+;; Returns the --lib-dir values among alien-run's own options (those before the first .aln script argument), in order.
+(def- cmdline-lib-dirs ((argv (list str)) (acc (list str))) -> (list str)
   (cond
-    ((null argv) nil)
-    ((s-ends-aln-p (car argv)) nil)
-    ((and (equal (car argv) "--lib-dir") (not (null (cdr argv)))) (car (cdr argv)))
-    (t (cmdline-lib-dir (cdr argv)))))
+    ((null argv) (reverse acc))
+    ((s-ends-aln-p (car argv)) (reverse acc))
+    ((and (equal (car argv) "--lib-dir") (not (null (cdr argv)))) (cmdline-lib-dirs (cdr (cdr argv)) (cons (car (cdr argv)) acc)))
+    (t (cmdline-lib-dirs (cdr argv) acc))))
 
 ;; True when p ends with ".aln".
 (def- s-ends-aln-p ((p str)) -> bool
   (let ((n (len p)))
     (and (fx>= n 4) (equal (sub p (fx- n 4) n) ".aln"))))
 
-;; Reads the explicit --lib-dir handed to the parent alien-run process (nil when the parent is not alien-run or has none).
-(def- parent-lib-dir () -> (? str) (!fs-ro !try)
+;; Reads every --lib-dir handed to the parent alien-run process (nil when the parent is not alien-run or has none).
+(def- parent-lib-dirs () -> (list str) (!fs-ro !try)
   (let ((ppid (parent-pid-str)))
     (if (or (fx= (len ppid) 0) (null (parent-alien-run)))
       nil
       (let ((raw (sh/read-file-or (cat "/proc/" ppid "/cmdline") "")))
-        (cmdline-lib-dir (split-nul-args raw 0 (len raw) nil))))))
+        (cmdline-lib-dirs (split-nul-args raw 0 (len raw) nil) nil)))))
 
 ;; True unless an explicit script --lib-dir names something other than an existing directory; reports that on stderr
 ;; so an explicit but wrong library root fails closed instead of silently falling back to another candidate.
@@ -319,13 +319,23 @@
     (progn (print-err (cat "emit_ml_ptx: --lib-dir is not an existing directory: " explicit)) nil)
     t))
 
-;; Chooses the lib dir for the sub-runner: explicit script --lib-dir (an invalid one is an error, never skipped),
-;; parent alien-run --lib-dir, $ALIEN_LIB_DIR, script-relative <root>/lib, then "lib"; fallback candidates must be
-;; existing directories. Returns nil after reporting an invalid explicit --lib-dir.
-(def- resolve-lib-dir ((explicit (? str)) (root-lib str)) -> (? str) (!io !fs-ro !exec !try)
-  (if (explicit-lib-ok-p explicit)
-    (first-dir-or (list explicit (parent-lib-dir) (sh/getenv "ALIEN_LIB_DIR") root-lib) "lib")
-    nil))
+;; Chooses the library roots for the sub-runner: explicit script --lib-dir (an invalid one is an error, never skipped),
+;; else every --lib-dir of the parent alien-run in order, else one of $ALIEN_LIB_DIR, script-relative <root>/lib and
+;; "lib"; fallback candidates must be existing directories. Returns nil after reporting an invalid explicit --lib-dir.
+(def- resolve-lib-dirs ((explicit (? str)) (root-lib str)) -> (list str) (!io !fs-ro !exec !try)
+  (cond
+    ((not (explicit-lib-ok-p explicit)) nil)
+    ((stringp explicit) (list explicit))
+    (t (or (existing-dirs (parent-lib-dirs) nil)
+           (list (first-dir-or (list (sh/getenv "ALIEN_LIB_DIR") root-lib) "lib"))))))
+
+;; Keeps the elements of dirs that name existing directories, in order.
+(def- existing-dirs ((dirs (list str)) (acc (list str))) -> (list str) !fs-ro
+  (if (null dirs) (reverse acc) (existing-dirs (cdr dirs) (if (sh/dir-p (car dirs)) (cons (car dirs) acc) acc))))
+
+;; Turns library roots into --lib-dir arguments.
+(def- lib-dir-args ((dirs (list str))) -> (list str)
+  (if (null dirs) nil (cons "--lib-dir" (cons (car dirs) (lib-dir-args (cdr dirs))))))
 
 ;; Returns the first non-empty string in cands that names an existing directory, else dflt.
 (def- first-dir-or ((cands (list (? str))) (dflt str)) -> str (!fs-ro)
@@ -359,7 +369,7 @@
          (kdir (sh/dirname script))
          (root (sh/dirname (sh/dirname (sh/dirname kdir))))
          (w3e-script (sh/path-join kdir "emit_ml_ptx_w3e.aln"))
-         (lib-dir (resolve-lib-dir explicit-lib (sh/path-join root "lib")))
+         (lib-dirs (resolve-lib-dirs explicit-lib (sh/path-join root "lib")))
          (ar (resolve-alien-run root))
          (w3e-lr (pth/safe-lstat w3e-script))
          (w3e-only (cond
@@ -367,14 +377,15 @@
                      ((str-in-list-p only (w3e-selector-names)) only)
                      (t "ptx"))))
     (cond
-      ((not (stringp lib-dir)) nil)
+      ((null lib-dirs) nil)
       ((not (stringp ar))
        (progn (print-err "emit_ml_ptx: executable alien-run not found (set ALIEN_RUN or PATH)") nil))
       ((not (and (eq (car w3e-lr) 'ok) (pth/reg-stat-p (cdr w3e-lr))))
        (progn (print-err (cat "emit_ml_ptx: missing or non-regular sub-runner: " w3e-script)) nil))
       (t
-       (let ((res (sh/exec-env (list (cons "ALIEN_RUN" ar) (cons "ALIEN_LIB_DIR" lib-dir))
-                               (list ar "--lib-dir" lib-dir w3e-script "--out-dir" dir "--only" w3e-only) "")))
+       (let ((res (sh/exec-env (list (cons "ALIEN_RUN" ar))
+                               (cons ar (append (lib-dir-args (if (member kdir lib-dirs) lib-dirs (append lib-dirs (list kdir))))
+                                                (list w3e-script "--out-dir" dir "--only" w3e-only))) "")))
          (if (fx= (at res 0) 0)
            t
            (progn

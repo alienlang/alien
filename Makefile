@@ -1017,7 +1017,7 @@ ML_HOPPER_SOC_SRCS := $(ML_RT_DIR)/rt_cuda_hopper_soc.c
 ML_HSOC_LEAVES_O := $(ML_RT_BUILD)/rt_hopper_soc_leaves.o
 ML_HSOC_ALN_SRCS := lib/common_util.aln lib/ml/cuda_ptx_util.aln lib/sh.aln lib/ml/cuda_ops_mods/cuda_hopper_sm90a_isa.aln $(wildcard $(ML_RT_DIR)/hopper/hopper_*.aln $(ML_RT_DIR)/hopper/hopper_*.als) $(ML_RT_DIR)/hopper/emit_hopper_soc_ptx.aln
 ML_HSOC_PTX_C := $(ML_RT_BUILD)/rt_cuda_hopper_soc_ptx.c
-ML_KERNEL_ALN_SRCS := lib/common_util.aln lib/crypto.aln lib/crypto_ecc_vm.aln lib/crypto_field25519.aln lib/crypto_hash.aln lib/crypto_scalar25519.aln lib/ml/bin_codec.aln lib/ml/math_pure.aln lib/ml/num.aln lib/ml/cuda_ops_mods/cuda_gemm_sym.aln lib/ml/cuda_ptx_util.aln lib/ml/gpu_ir.aln lib/ml/gpu_mods/gpu_verify_v2.aln lib/ml/ptx_mods/ptx_emit.aln lib/ml/ptx_mods/ptx_emit_sm80.aln lib/ml/ptx_mods/ptx_opt.aln lib/ml/ptx_mods/ptx_parse.aln lib/ml/ptx_mods/ptx_verify_isa.aln lib/ml/ptx_mods/ptx_verify_o2.aln lib/ml/gpu_mods/gpu_math.aln lib/ptx_mods/ptx_emit_cabi.aln lib/ptx_mods/ptx_emit_cabi_sm100.aln lib/ptx_mods/ptx_emit_cabi_verify.aln lib/result.aln lib/sh.aln lib/str.aln $(filter-out %/emit_shaders_cli.aln,$(wildcard $(ML_RT_DIR)/kernels/*.aln $(ML_RT_DIR)/kernels/*.als))
+ML_KERNEL_ALN_SRCS := lib/common_util.aln lib/crypto.aln lib/crypto_ecc_vm.aln lib/crypto_field25519.aln lib/crypto_hash.aln lib/crypto_scalar25519.aln lib/ml/bin_codec.aln lib/ml/math_pure.aln lib/ml/num.aln lib/ml/cuda_ops_mods/cuda_gemm_sym.aln lib/ml/cuda_ptx_util.aln lib/ml/gpu_ir.aln lib/ml/gpu_mods/gpu_verify_v2.aln lib/ml/ptx_mods/ptx_emit.aln lib/ml/ptx_mods/ptx_emit_sm80.aln lib/ml/ptx_mods/ptx_opt.aln lib/ml/ptx_mods/ptx_parse.aln lib/ml/ptx_mods/ptx_verify_isa.aln lib/ml/ptx_mods/ptx_verify_o2.aln lib/ml/gpu_mods/gpu_math.aln lib/ptx_mods/ptx_emit_cabi.aln lib/ptx_mods/ptx_emit_cabi_sm100.aln lib/ptx_mods/ptx_emit_cabi_verify.aln lib/result.aln lib/sh.aln lib/str.aln $(filter-out %/emit_shaders_cli.aln,$(wildcard $(ML_RT_DIR)/kernels/*.aln $(ML_RT_DIR)/kernels/*.als $(ML_RT_DIR)/kernels/*_mods/*.aln $(ML_RT_DIR)/kernels/*_mods/*.als)) $(ML_RT_DIR)/kernels/TOPIC-FOLDERS
 ML_GEN_PTX_NAMES := rt_cuda_gemm_sym_ptx.h rt_cublaslt_fp8_ptx.h rt_cuda_swish_ln_ptx.h rt_cuda_jagged_bmm_attn_ptx.h rt_cuda_sm90a_wgmma_ptx.h \
 	rt_nccl_p2p_ptx.h rt_dist_shm_dma_ptx.h rt_cublaslt_silu_ptx.h rt_dist_oneshot_mm_ptx.h rt_cuda_8gpu_scale_ptx.h \
 	rt_cuda_kernels_ptx.h rt_cuda_recsys_v2_ptx.h rt_cuda_recsys_ptx.h rt_cuda_lora_ptx.h rt_cuda_paged_attn_ptx.h \
@@ -1551,7 +1551,7 @@ $(ML_GEN_PTX_STAMP): $(ML_KERNEL_ALN_SRCS) Makefile | build/alien build/alien-ru
 	$(ML_CHECK_NO_SYMLINK_BUILD_SH); \
 	mkdir -p "$(ML_RT_BUILD_ABS)"; \
 	d="$(ML_RT_BUILD_ABS)"; \
-	$(SCRIPT_CACHE_SH); TMPDIR="$$d" PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib \
+	$(SCRIPT_CACHE_SH); TMPDIR="$$d" PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib --lib-dir $(ML_RT_DIR)/kernels \
 		$(ML_RT_DIR)/kernels/emit_ml_ptx.aln --out-dir "$$d" --only ptx
 	@touch $@
 
@@ -1562,30 +1562,33 @@ $(ML_GEN_PTX_HEADERS): $(ML_GEN_PTX_STAMP)
 		$(ML_CHECK_NO_SYMLINK_BUILD_SH); \
 		mkdir -p "$(ML_RT_BUILD_ABS)"; \
 		d="$(ML_RT_BUILD_ABS)"; \
-		$(SCRIPT_CACHE_SH); TMPDIR="$$d" PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib \
+		$(SCRIPT_CACHE_SH); TMPDIR="$$d" PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib --lib-dir $(ML_RT_DIR)/kernels \
 			$(ML_RT_DIR)/kernels/emit_ml_ptx.aln --out-dir "$$d" --only ptx; \
 		touch $(ML_GEN_PTX_STAMP); \
 	fi
 
+# Shader CLI sources wherever their topic folder is, and the topic folder marker. A file found nowhere keeps its flat path.
+ML_SHADER_CLI_DEPS := $(ML_RT_DIR)/kernels/TOPIC-FOLDERS $(foreach f,$(ML_SHADER_CLI_ALN_SRCS),$(or $(wildcard $(f) $(ML_RT_DIR)/kernels/*_mods/$(notdir $(f))),$(f)))
+
 # Emits Pure-Alien Vulkan SPIR-V 1.0 shader + opcode-LUT overlay independently of CUDA PTX overlays.
-$(ML_GEN_SPIRV_HEADER): $(ML_SHADER_CLI_ALN_SRCS) Makefile | build/alien build/alien-run
+$(ML_GEN_SPIRV_HEADER): $(ML_SHADER_CLI_DEPS) Makefile | build/alien build/alien-run
 	@set -eu; \
 	$(ML_CHECK_NO_SYMLINK_BUILD_SH); \
 	if [ -L "$@" ]; then echo "ERROR: symlinked generated SPIR-V header refused: $@" >&2; exit 1; fi; \
 	mkdir -p "$(ML_RT_BUILD_ABS)"; \
 	d="$(ML_RT_BUILD_ABS)"; \
-	$(SCRIPT_CACHE_SH); TMPDIR="$$d" PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib \
+	$(SCRIPT_CACHE_SH); TMPDIR="$$d" PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib --lib-dir $(ML_RT_DIR)/kernels \
 		$(ML_RT_DIR)/kernels/emit_shaders_cli.aln --out-dir "$$d" --only vulkan-spirv; \
 	touch "$@"
 
 # Emits Pure-Alien Metal Shading Language (MSL) library overlay independently of CUDA PTX overlays.
-$(ML_GEN_MSL_HEADER): $(ML_SHADER_CLI_ALN_SRCS) Makefile | build/alien build/alien-run
+$(ML_GEN_MSL_HEADER): $(ML_SHADER_CLI_DEPS) Makefile | build/alien build/alien-run
 	@set -eu; \
 	$(ML_CHECK_NO_SYMLINK_BUILD_SH); \
 	if [ -L "$@" ]; then echo "ERROR: symlinked generated MSL header refused: $@" >&2; exit 1; fi; \
 	mkdir -p "$(ML_RT_BUILD_ABS)"; \
 	d="$(ML_RT_BUILD_ABS)"; \
-	$(SCRIPT_CACHE_SH); TMPDIR="$$d" PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib \
+	$(SCRIPT_CACHE_SH); TMPDIR="$$d" PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib --lib-dir $(ML_RT_DIR)/kernels \
 		$(ML_RT_DIR)/kernels/emit_shaders_cli.aln --out-dir "$$d" --only metal-msl; \
 	touch "$@"
 

@@ -684,9 +684,9 @@
   (let ((ar (resolve-alien-run)))
     (sh/with-temp-dir "m18_w5b5_emit_"
       (lambda ((dir str))
-        (run-emitter! "recsys" (list ar "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln" "--out-dir" dir "--only" "recsys"))
-        (run-emitter! "cublaslt-silu" (list ar "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln" "--out-dir" dir "--only" "cublaslt-silu"))
-        (run-emitter! "8gpu-scale" (list ar "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln" "--out-dir" dir "--only" "8gpu-scale"))
+        (run-emitter! "recsys" (list ar "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels" "ext/ml/kernels/emit_ml_ptx.aln" "--out-dir" dir "--only" "recsys"))
+        (run-emitter! "cublaslt-silu" (list ar "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels" "ext/ml/kernels/emit_ml_ptx.aln" "--out-dir" dir "--only" "cublaslt-silu"))
+        (run-emitter! "8gpu-scale" (list ar "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels" "ext/ml/kernels/emit_ml_ptx.aln" "--out-dir" dir "--only" "8gpu-scale"))
         (run-emitter! "h100-b2" (list ar "--lib-dir" "lib" "ext/ml/hopper/emit_h100_b2_ptx.aln" "--emit-ptx" dir))
         (run-emitter! "hopper-soc" (list ar "--lib-dir" "lib" "ext/ml/hopper/emit_hopper_soc_ptx.aln" "--emit-ptx" dir))
         (let* ((h-rec (sh/read-file-or (sh/path-join dir "rt_cuda_recsys_ptx.h") ""))

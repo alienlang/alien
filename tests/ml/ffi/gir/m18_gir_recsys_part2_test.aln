@@ -193,9 +193,9 @@
 ;; Verifies purity, structural/Oracle-2 ISA checks, entry ordering, and opcode invariants.
 (def- test-gate1-isa-and-purity! ((main-ptx str) (d64-ptx str) (main-ents (list str)) (d64-ents (list str))
                                   (mmap any) (dmap any)) -> bool (!io !exec)
-  (let ((c1 (sh/exec-cmd (list "build/alien" "--caps" "none" "--check-only" "--lib-dir" "lib"
+  (let ((c1 (sh/exec-cmd (list "build/alien" "--caps" "none" "--check-only" "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels"
                                "--file" "ext/ml/kernels/emit_recsys_part2_ops.aln") ""))
-        (c2 (sh/exec-cmd (list "build/alien" "--caps" "none" "--check-only" "--lib-dir" "lib"
+        (c2 (sh/exec-cmd (list "build/alien" "--caps" "none" "--check-only" "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels"
                                "--file" "ext/ml/kernels/emit_recsys_part2.aln") "")))
     (check! (cat "emit_recsys_part2_ops --caps none check: " (at c1 2)) (fx= (at c1 0) 0))
     (check! (cat "emit_recsys_part2 --caps none check: " (at c2 2)) (fx= (at c2 0) 0)))
@@ -776,7 +776,7 @@
          (_td (check! "mktemp-dir succeeded" (and (stringp td) (fx> (len td) 0))))
          (res (xa-try
                 (lambda () -> i64
-                  (let* ((ov (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib"
+                  (let* ((ov (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels"
                                                 "ext/ml/kernels/emit_ml_ptx.aln"
                                                 "--out-dir" td "--only" "recsys") ""))
                          (_ov (check! (cat "emit_ml_ptx --only recsys: " (at ov 2)) (fx= (at ov 0) 0)))

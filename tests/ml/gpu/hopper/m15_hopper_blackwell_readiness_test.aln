@@ -212,7 +212,7 @@
 (def- check-fa4-cg2-ptx! ((ptxas str) (tmp str) (canon-tmp str) (ptx-dir str) (archs (list str)))
   -> nil (!io !fs !fs-ro !exec !try)
   (let ((gen (sh/exec-env (list (cons "TMPDIR" canon-tmp))
-                          (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln"
+                          (list "build/alien-run" "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels" "ext/ml/kernels/emit_ml_ptx.aln"
                                 "--out-dir" ptx-dir "--only" "flash-fa4-cg2-sm100") "")))
     (assert! (fx= (at gen 0) 0) (cat "emit_ml_ptx.aln --only flash-fa4-cg2-sm100 failed: " (at gen 2)))
     (check-fa4-cg2-archs! ptxas tmp (sh/path-join ptx-dir "rt_cuda_flash_fa4_cg2_sm100_ptx.h") archs)))
@@ -229,10 +229,10 @@
                (canon-tmp (if (car cr) (cdr cr) (error (cat "canonicalizing temp dir failed: " (cdr cr)))))
                (ptx-dir (sh/path-join canon-tmp "ptx"))
                (gen (sh/exec-env (list (cons "TMPDIR" canon-tmp))
-                                 (list "build/alien-run" "--lib-dir" "lib"
+                                 (list "build/alien-run" "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels"
                                        "ext/ml/kernels/emit_ml_ptx.aln" "--out-dir" ptx-dir "--only" "sm90a") ""))
                (gen-nv (sh/exec-env (list (cons "TMPDIR" canon-tmp))
-                                    (list "build/alien-run" "--lib-dir" "lib"
+                                    (list "build/alien-run" "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels"
                                           "ext/ml/kernels/emit_ml_ptx.aln" "--out-dir" ptx-dir "--only" "nvfp4") ""))
                (sm90-hdr (sh/path-join ptx-dir "rt_cuda_sm90a_wgmma_ptx.h"))
                (nvfp4-hdr (sh/path-join ptx-dir "rt_cuda_nvfp4_ptx.h")))
@@ -646,7 +646,7 @@
                  (dlp-leaf-o (sh/path-join ptx-dir "rt_dlpack_leaves.o"))
                  (dw-leaf-o (sh/path-join ptx-dir "rt_dw_stream_leaves.o"))
                  (r-p1 (sh/exec-env (list (cons "TMPDIR" canon-tmp))
-                                    (list runner "--lib-dir" "lib"
+                                    (list runner "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels"
                                           "ext/ml/kernels/emit_ml_ptx.aln" "--out-dir" ptx-dir) ""))
                  (_okp1 (assert! (fx= (at r-p1 0) 0) (cat "emit_ml_ptx.aln failed: " (at r-p1 2))))
                  (r-p2 (sh/exec-env (list (cons "TMPDIR" canon-tmp))

@@ -517,7 +517,7 @@
   (let* ((ar (if (sh/exec-p "build/alien-run") "./build/alien-run" "alien-run"))
          (ptx-dir (sh/path-join td dir))
          (gen (sh/exec-env (list (cons "TMPDIR" td))
-                           (list ar "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln"
+                           (list ar "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels" "ext/ml/kernels/emit_ml_ptx.aln"
                                  "--out-dir" ptx-dir "--only" "jagged-bmm-attn") "")))
     (check! (cat "emit_ml_ptx --only jagged-bmm-attn exit 0: " (at gen 2)) (fx= (at gen 0) 0))
     (read-file (sh/path-join ptx-dir "rt_cuda_jagged_bmm_attn_ptx.h"))))

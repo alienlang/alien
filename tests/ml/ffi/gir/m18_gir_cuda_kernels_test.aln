@@ -293,7 +293,7 @@
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((alien (find-alien))
          (ar (find-alien-run))
-         (cap-res (sh/exec-cmd (list alien "--caps" "none" "--lib-dir" "lib"
+         (cap-res (sh/exec-cmd (list alien "--caps" "none" "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels"
                                      "--file" "ext/ml/kernels/emit_cuda_kernels.aln" "--check-only") ""))
          (ck-src (read-file "ext/ml/kernels/emit_cuda_kernels.aln"))
          (hk-src (read-file "ext/ml/kernels/emit_cuda_kernels_half.aln")))
@@ -311,10 +311,10 @@
                     (let* ((d1 (sh/path-join td "o1"))
                            (d2 (sh/path-join td "o2"))
                            (r1 (sh/exec-env (list (cons "TMPDIR" td))
-                                            (list ar "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln"
+                                            (list ar "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels" "ext/ml/kernels/emit_ml_ptx.aln"
                                                   "--out-dir" d1 "--only" "cuda-kernels") ""))
                            (r2 (sh/exec-env (list (cons "TMPDIR" td))
-                                            (list ar "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln"
+                                            (list ar "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels" "ext/ml/kernels/emit_ml_ptx.aln"
                                                   "--out-dir" d2 "--only" "cuda-kernels") "")))
                       (check! (cat "emit cuda-kernels #1: " (at r1 2)) (fx= (at r1 0) 0))
                       (check! (cat "emit cuda-kernels #2: " (at r2 2)) (fx= (at r2 0) 0))

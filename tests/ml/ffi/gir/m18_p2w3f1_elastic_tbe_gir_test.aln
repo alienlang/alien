@@ -906,7 +906,7 @@
 (def- verify-source-and-header! ((alien str)) -> bool (!io !fs-ro !exec !try)
   (let* ((ef "ext/ml/kernels/emit_elastic_tbe.aln")
          (hf "ext/ml/rt_cuda_elastic_tbe.h")
-         (cap-res (sh/exec-cmd (list alien "--caps" "none" "--lib-dir" "lib" "--file" ef "--check-only") ""))
+         (cap-res (sh/exec-cmd (list alien "--caps" "none" "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels" "--file" ef "--check-only") ""))
          (eraw (read-file ef))
          (elines (s/split-lines eraw))
          (ecode (strip-aln-comments eraw 0 (len eraw) nil nil (strbuf-new (len eraw))))
@@ -939,10 +939,10 @@
                     (let* ((d1 (sh/path-join td "o1"))
                            (d2 (sh/path-join td "o2"))
                            (r1 (sh/exec-env (list (cons "TMPDIR" td))
-                                            (list ar "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln"
+                                            (list ar "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels" "ext/ml/kernels/emit_ml_ptx.aln"
                                                   "--out-dir" d1 "--only" "elastic-tbe") ""))
                            (r2 (sh/exec-env (list (cons "TMPDIR" td))
-                                            (list ar "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln"
+                                            (list ar "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels" "ext/ml/kernels/emit_ml_ptx.aln"
                                                   "--out-dir" d2 "--only" "elastic-tbe") "")))
                       (check! (cat "emit elastic-tbe #1: " (at r1 2)) (fx= (at r1 0) 0))
                       (check! (cat "emit elastic-tbe #2: " (at r2 2)) (fx= (at r2 0) 0))

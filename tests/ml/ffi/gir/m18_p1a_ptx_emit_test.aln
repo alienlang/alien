@@ -95,7 +95,7 @@
 ;; Emits one --only overlay target into dir via emit_ml_ptx.aln.
 (def- emit-overlay! ((ar str) (dir str) (only str)) -> bool (!io !fs-ro !exec)
   (let ((r (sh/exec-env (list (cons "TMPDIR" dir))
-                        (list ar "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln"
+                        (list ar "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels" "ext/ml/kernels/emit_ml_ptx.aln"
                               "--out-dir" dir "--only" only) "")))
     (check! (cat "emit --only " only ": " (at r 2)) (fx= (at r 0) 0))))
 
@@ -104,12 +104,22 @@
 (def- verify-lib-dir-fail-closed! ((ar str) (dir str)) -> bool (!io !fs-ro !exec)
   (let* ((bad (sh/path-join dir "no-such-lib-dir"))
          (r (sh/exec-env (list (cons "TMPDIR" dir))
-                         (list ar "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln"
+                         (list ar "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels" "ext/ml/kernels/emit_ml_ptx.aln"
                                "--out-dir" dir "--only" "kv-xfer" "--lib-dir" bad) "")))
     (check! "emit_ml_ptx --lib-dir <missing dir> exits non-zero" (not (fx= (at r 0) 0)))
     (check! "emit_ml_ptx --lib-dir <missing dir> names the bad directory on stderr"
             (s/contains (at r 2) (cat "--lib-dir is not an existing directory: " bad)))
     (check! "emit_ml_ptx --lib-dir <missing dir> writes no overlay" (not (sh/file-p (sh/path-join dir "rt_cuda_kv_xfer_ptx.h"))))))
+
+;; Every library root of alien-run must reach the sub-runner that emits this overlay, in either order.
+(def- verify-lib-dir-order! ((ar str) (dir str)) -> bool (!io !fs-ro !exec !try)
+  (let* ((out (sh/path-join dir "reversed"))
+         (r (sh/exec-env (list (cons "TMPDIR" dir))
+                         (list ar "--lib-dir" "ext/ml/kernels" "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln"
+                               "--out-dir" out "--only" "kv-xfer") "")))
+    (check! (cat "emit_ml_ptx with ext/ml/kernels before lib: " (at r 2)) (fx= (at r 0) 0))
+    (check! "library root order does not change the overlay"
+            (equal (slurp! (sh/path-join out "rt_cuda_kv_xfer_ptx.h")) (slurp! (sh/path-join dir "rt_cuda_kv_xfer_ptx.h"))))))
 
 ;; Builds standard 13-param type signature for QUANT_* linear/MMA kernels.
 (def- quant-linear-tys () -> (list str)
@@ -328,6 +338,7 @@
                            (verify-group-a! ar pdir)
                            (verify-group-bc! ar pdir)
                            (verify-group-d! ar pdir)
+                           (verify-lib-dir-order! ar pdir)
                            (verify-retired-headers!
                              '("ext/ml/rt_cuda_kv_quant.h" "ext/ml/rt_cuda_kimi_fp8.h"
                                "ext/ml/rt_cuda_paged_attn.h" "ext/ml/rt_cuda_kv_xfer.h"

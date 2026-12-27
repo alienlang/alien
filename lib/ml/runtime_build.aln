@@ -8,7 +8,7 @@
   (import sh :as sh)
   (import san_probe :as sp)
   (export build-daemon san-cc-for prepare-ptx-overlays emit-ptx-overlays emit-ptx-overlays-into w2-leaf-flags build-w5a-leaves w5a-leaf-flags
-          build-c1-leaf-objs c1-leaf-flags compute-rt-src-hash rt-lib-inputs cpu-leaf-link-flags cpu-leaf-link-flags-at cpu-leaf-cache-key cpu-leaf-defs cpu-leaf-objs overlay-compile-flags with-cpu-leaves)
+          build-c1-leaf-objs c1-leaf-flags compute-rt-src-hash kernel-source-files rt-lib-inputs cpu-leaf-link-flags cpu-leaf-link-flags-at cpu-leaf-cache-key cpu-leaf-defs cpu-leaf-objs overlay-compile-flags with-cpu-leaves)
 
   ;; True iff directory entry e is a runtime *.{c,h,m} source.
   (def- c-source-ext-p ((e str)) -> bool
@@ -188,14 +188,20 @@
                 ((cc-defines-bf16-p cc ex) ex)
                 (t (list "-march=native")))))))
 
-  ;; Computes the daemon cache key over ext/ml/*.{c,h,m}, ext/ml/kernels/*.aln, emitter lib deps, resolved leaf tools, mode, the
-  ;; W1C CPU leaf recipe (a leaf flag change rebuilds the daemon that links the leaf), and host ISA.
+  ;; Sorted .aln and .als files of kernel library root kdir, those in topic folders as <topic>_mods/<file>; nil when kdir
+  ;; is missing. Raises on what module lookup refuses, so a cache key never leaves a source out.
+  (def kernel-source-files ((kdir str)) -> (list str) !fs-ro
+    (if (sh/dir-p kdir) (s/sort-strings (keep-if mp/alien-source-p (mp/library-files kdir) nil)) nil))
+
+  ;; Computes the daemon cache key over ext/ml/*.{c,h,m}, the ext/ml/kernels sources and their topic folders, emitter lib
+  ;; deps, resolved leaf tools, mode, the W1C CPU leaf recipe (a leaf flag change rebuilds the daemon that links the leaf), and host ISA.
   (def compute-rt-src-hash ((repo-root str) (src-dir str) (asan-p bool) (gen-ptx-p bool)
                             (gen-spirv-p bool) (gen-msl-p bool)) -> str (!fs-ro !exec)
     (let* ((entries (sys-readdir src-dir))
            (c-h-files (s/sort-strings (keep-if c-source-ext-p entries nil)))
-           (kdir (sh/path-join src-dir "kernels"))
-           (k-files (if (sh/dir-p kdir) (s/sort-strings (keep-if (lambda ((e str)) -> bool (s/ends-with e ".aln")) (sys-readdir kdir) nil)) nil))
+           (kdir0 (sh/path-join src-dir "kernels"))
+           (kdir (or (sh/realpath kdir0) kdir0))
+           (k-files (kernel-source-files kdir))
            (lib-deps (rt-lib-inputs gen-ptx-p))
            (mode-tag (cat (if asan-p
                             "rt-v7:asan=1:no-recover:-march=native-ffp-contract=off"
@@ -439,7 +445,7 @@
                       (cons 'err "ML leaves: missing SafeTensors/BulkIO object"))
                      (leaf-only-p (cons 'ok lflags))
                      (t
-                      (let* ((argv (append (list (str ar) "--lib-dir" lib-dir emit-script "--out-dir" ptx-dir)
+                      (let* ((argv (append (list (str ar) "--lib-dir" lib-dir "--lib-dir" (sh/dirname emit-script) emit-script "--out-dir" ptx-dir)
                                            (if (or (fx= (len only) 0) (equal only "all")) nil (list "--only" only))))
                              (res (sh/exec-env (list (cons "TMPDIR" ptx-dir) (cons "ALIEN_RUN" (str ar))
                                                     (cons "ALIEN_LIB_DIR" lib-dir)) argv ""))
