@@ -6,7 +6,7 @@
 ;;;   2. Gate 2 (Production Caller Link): verifies lib/os/keystore_mods/keystore_user.aln, lib/os/pkg_install.aln, and
 ;;;      lib/os/boot_mods/boot_ops_v2.aln import os.boot_m5_sm and invoke all 16 extracted state-machine functions directly.
 ;;;   3. Gate 3 (Zero-Drift Mechanical Extraction): re-extracts OsBootM5SmExtracted.lean from lib/os/boot_mods/boot_m5_sm.aln
-;;;      via build/alien --expand-macros + build/alien-lean --import-prelude and requires byte-for-byte identity.
+;;;      via build/alien --expand-macros + build/alien-lean --import-prelude --untyped and requires identical bytes.
 ;;;   4. Gate 4 (Official Repo Verifier run_verify.aln --verify-acr-file): verifies exact Lean 4.36.0, 47/47 public
 ;;;      theorem #print axioms coverage against {propext, Quot.sound, Classical.choice}, strict local-only imports,
 ;;;      and full static denylist across OsBootM5SmExtracted.lean & OsBootM5Safety.lean (0 sorry, 0 axiom, 0 warnings).
@@ -173,7 +173,8 @@
                                 "--lib-dir" (sh/path-join root "lib") "--out" exp) "")))
     (if (not (fx= (at r1 0) 0)) nil
       (let ((r2 (sh/exec-cmd (list (sh/path-join root "build/alien-lean") "--file" exp "--roots" (m5-sm-roots)
-                                   "--module" "OsBootM5SmExtracted" "--import-prelude" "--out" out-lean) "")))
+                                   "--module" "OsBootM5SmExtracted" "--import-prelude" "--untyped"
+                                   "--out" out-lean) "")))
         (fx= (at r2 0) 0)))))
 
 (def- test-zero-drift-extract ((root str) (td str)) -> bool (!io !fs !fs-ro !exec)

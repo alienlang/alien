@@ -45,7 +45,7 @@ Archived: review rounds 1-29 (final `v31.0`, incl. the FLOW rank-3 guard locator
 
 ### 3.5 Extraction & Verification Pipeline
 
-Extracted via `build/alien --expand-macros` + `build/alien-lean --module OsNetAccessExtracted --import-prelude`, checked by `make verify-aliennet` (`bench/verify/run_verify.aln --verify-acr-file`) with `#print axioms` audits and semantic mutation kills in `tests/run_os_net_access_test.aln`.
+Extracted via `build/alien --expand-macros` + `build/alien-lean --module OsNetAccessExtracted --import-prelude --untyped`, checked by `make verify-aliennet` (`bench/verify/run_verify.aln --verify-acr-file`) with `#print axioms` audits and semantic mutation kills in `tests/run_os_net_access_test.aln`.
 
 ## 4. NetBroker Semantics
 

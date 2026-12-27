@@ -943,13 +943,13 @@
       "make crypto-extract")
     (direct-entry "os-vault-sm" "lib/os/vault_sm.aln" "OsVaultSmExtracted"
       "bench/verify/vault/OsVaultSmExtracted.lean" t nil (list "bench/verify/vault/OsVaultStateSafety.lean")
-      "./build/alien-lean --file lib/os/vault_sm.aln --module OsVaultSmExtracted --import-prelude --out bench/verify/vault/OsVaultSmExtracted.lean")
+      "./build/alien-lean --file lib/os/vault_sm.aln --module OsVaultSmExtracted --import-prelude --untyped --out bench/verify/vault/OsVaultSmExtracted.lean")
     (direct-entry "os-vault-ext" "lib/os/vault_ext_access.aln" "OsVaultExtExtracted"
       "bench/verify/vault/OsVaultExtExtracted.lean" t nil (list "bench/verify/vault/OsVaultExtSafety.lean")
-      "./build/alien-lean --file lib/os/vault_ext_access.aln --module OsVaultExtExtracted --import-prelude --out bench/verify/vault/OsVaultExtExtracted.lean")
+      "./build/alien-lean --file lib/os/vault_ext_access.aln --module OsVaultExtExtracted --import-prelude --untyped --out bench/verify/vault/OsVaultExtExtracted.lean")
     (direct-entry "os-vault-v2-sm" "lib/os/vault_v2_sm.aln" "OsVaultV2SmExtracted"
       "bench/verify/vault/OsVaultV2SmExtracted.lean" t nil (list "bench/verify/vault/OsVaultV2StateSafety.lean")
-      "./build/alien-lean --file lib/os/vault_v2_sm.aln --module OsVaultV2SmExtracted --import-prelude --out bench/verify/vault/OsVaultV2SmExtracted.lean")))
+      "./build/alien-lean --file lib/os/vault_v2_sm.aln --module OsVaultV2SmExtracted --import-prelude --untyped --out bench/verify/vault/OsVaultV2SmExtracted.lean")))
 
 ;; Return the complete deterministic manifest of all Lean extraction-drift checks.
 (def- full-manifest () -> (list CheckEntry)
@@ -1623,8 +1623,7 @@
          (rel (nth 1 row))
          (out (cat stem ".lean"))
          (argv (append (list lean "--file" input "--roots" (nth 3 row) "--module" name)
-                       (append (if (equal (suite-flags su) "typed") (list "--typed") nil)
-                               (list "--import-prelude" "--out" out))))
+                       (list (if (equal (suite-flags su) "typed") "--typed" "--untyped") "--import-prelude" "--out" out)))
          (r (sh/exec-in-dir root nil argv "")))
     (if (not (fx= (at r 0) 0))
       (progn (print-err (cat "[FAIL] alien-lean " name ": " (at r 1) (at r 2))) 1)
@@ -1768,8 +1767,8 @@
       ((eq k 'script) (s/join-nonempty cs " "))
       ((eq k 'direct-lean)
        (cat "build/alien-lean --file " (nth 0 cs) " --module " (nth 1 cs)
-            (if (equal (nth 3 cs) "1") " --import-prelude" "")
-            (if (fx> (len cs) 4) " --typed" "") " (cmp " (nth 2 cs) ")"))
+            (if (equal (nth 3 cs) "1") (if (fx> (len cs) 4) " --import-prelude --typed" " --import-prelude --untyped") "")
+            " (cmp " (nth 2 cs) ")"))
       ((eq k 'direct-lean-prefix)
        (cat "build/alien-lean --file " (nth 0 cs) " (prefix cmp " (nth 2 cs) ")"))
       ((eq k 'mvc-privacy-cert)
@@ -2216,7 +2215,7 @@
          (typed (or (and (fx> (len cs) 4) (equal (nth 4 cs) "typed"))
                     (and prelude (s/contains (read-repo-regular-file-or root (nth 2 cs) "") "\nimport AlienTypedPrelude\n")))))
     (append (list tool "--file" (sh/path-join root (car cs)) "--module" (nth 1 cs))
-            (if prelude (list "--import-prelude") nil) (if typed (list "--typed") nil) (list "--out" out-p))))
+            (if prelude (list "--import-prelude" (if typed "--typed" "--untyped")) nil) (list "--out" out-p))))
 
 ;; Build sh/run-parallel JobSpec list for all selected entries (runs validators strictly from scripts-root).
 (def- build-job-specs ((entries (list CheckEntry)) (root str) (scripts-root str) (lib-dir str)
@@ -2509,7 +2508,7 @@
         "module traversal and import source injection rejected" 0)
       (st-assert (and (car (index-suite-entries-checked (list direct) (map) (map)))
                       (member "--typed" (direct-lean-argv "tool" root (checkentry-cmd-spec direct) "out"))
-                      (not (member "--typed" (direct-lean-argv "tool" root (list src "Test" "absent.lean" "1") "out"))))
+                      (member "--untyped" (direct-lean-argv "tool" root (list src "Test" "absent.lean" "1") "out")))
         "direct typed pin holds without a typed import; unpinned defaults stay untyped")
       (st-assert (eq (test-suite-flags root "-" "typed" "typed") 'selected) "matching typed upgrade selected for extraction")
       (st-assert (eq (test-suite-flags root "typed" "-" "-") 'rejected) "typed suite downgrade rejected")

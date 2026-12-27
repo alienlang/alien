@@ -57,7 +57,7 @@
          (parse-extract-args (cddr args) fp rs (cadr args) op ex))
         ((and (equal a "--out") (pairp (cdr args)))
          (parse-extract-args (cddr args) fp rs md (cadr args) ex))
-        ((or (equal a "--import-prelude") (equal a "--typed") (equal a "--aval-partial-vecs"))
+        ((or (equal a "--import-prelude") (equal a "--typed") (equal a "--untyped") (equal a "--aval-partial-vecs"))
          (parse-extract-args (cdr args) fp rs md op (cons a ex)))
         (t (values nil "" "" "" "" nil (cat "unknown extract arg: " a)))))))
 

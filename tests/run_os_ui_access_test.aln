@@ -851,7 +851,7 @@
                                 (sh/path-join root "lib") "--out" expanded) ""))
          (r2 (if (fx= (at r1 0) 0)
                (sh/exec-cmd (list (sh/path-join root "build/alien-lean") "--file" expanded "--roots" (ui-roots)
-                                  "--module" "OsUiAccessExtracted" "--import-prelude" "--out" out) "")
+                                  "--module" "OsUiAccessExtracted" "--import-prelude" "--untyped" "--out" out) "")
                r1))
          (r3 (if (fx= (at r2 0) 0)
                (sh/exec-cmd (list "env" (cat "LEAN_PATH=" lp) lean-bin (cat "--root=" dir) "-o"

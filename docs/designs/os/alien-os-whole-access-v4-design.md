@@ -202,7 +202,7 @@ Roots:
 
 - **Exact two-step extraction (matching `bench/verify/run_verify.aln`):**
   1. `./build/alien --expand-macros --file lib/os/whole_mods/whole_v4_access.aln --lib-dir lib --out <tmp_expanded.aln>`
-  2. `./build/alien-lean --file <tmp_expanded.aln> --roots <12 V4 roots> --module OsWholeSystemV4Extracted --import-prelude --out bench/verify/whole_v4/OsWholeSystemV4Extracted.lean`
+  2. `./build/alien-lean --file <tmp_expanded.aln> --roots <12 V4 roots> --module OsWholeSystemV4Extracted --import-prelude --untyped --out bench/verify/whole_v4/OsWholeSystemV4Extracted.lean`
 - **Flat-name `Init`-only allowlist:** `OsWholeSystemSafetyV4.lean` uses flat import keys (as in `bench/verify/run_verify.aln`), importing ONLY `Init` transitively via `AlienPrelude`, `OsWholeSystemV4Extracted`, and the independent frozen peer extracts:
   - Peer extracts: (`OsWholeSystemExtracted`, `OsNetAccessExtracted`, `OsVaultPqExtracted`, `OsNetWlV4Extracted`, `OsNetTcpExtracted`, `OsNetTlsNativeExtracted`, `OsNetQuicExtracted`, `OsNetH3Extracted`, `OsBootM5SmExtracted`, `OsUiMediaSmExtracted`, `OsUiSessionSmExtracted`, `OsDevAccessExtracted`).
   - `OsVaultPqExtracted`, `OsWholeSystemV4Extracted`, `OsWholeSystemSafetyV4` are registered in `bench/verify/run_verify.aln` (`0 sorry`, `0` user axioms, `0 native_decide`, `-DwarningAsError=true`, `100% #print axioms`, 0-drift re-extraction).

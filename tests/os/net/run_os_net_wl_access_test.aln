@@ -500,7 +500,8 @@
                                     "--lib-dir" mdir "--out" expf) ""))
              (r2 (if (fx= (at r1 0) 0)
                    (sh/exec-cmd (list (sh/path-join root "build/alien-lean") "--file" expf "--roots" (wl-roots-csv)
-                                      "--module" mod "--import-prelude" "--out" (sh/path-join ldir (cat mod ".lean"))) "")
+                                      "--module" mod "--import-prelude" "--untyped"
+                                      "--out" (sh/path-join ldir (cat mod ".lean"))) "")
                    r1)))
         (if (not (fx= (at r2 0) 0))
           (res/Err (cat (at m 0) ": extraction failed: " (at r2 2)))

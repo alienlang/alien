@@ -29,7 +29,7 @@
           find-thm-span index-thm-spans ThmSpan make-ThmSpan ThmSpan-lo ThmSpan-lo-col ThmSpan-hi ThmSpan-hi-col
           index-thm-col-spans find-thm-col-span extract-lean-defs missing-extracted-defs
           extract-lean-def-sigs diff-extracted-sigs diff-extracted-sigs-for-proof extract-refute-thms parse-axioms-output
-          check-refute-axioms-ok? diag-hits-target-error? diag-hit-snippet diag-hit-col-snippet
+          check-refute-axioms-ok? seal-lean-fuel seal-lean-fuel-native prune-lean-fuel-native diag-hits-target-error? diag-hit-snippet diag-hit-col-snippet
           diag-hit-spans-snippet sanitize-json-str
           parse-manifest extract-aln-imports filter-mutants suite-passed? suite-exit-code report->json
           format-summary print-report discover-lean run-mutant-suite)
@@ -49,9 +49,13 @@
                       (elapsed-ms i64) (positive-ok bool) (outcomes (list MutantOutcome)) (error-msg str))
   ;; Runtime options (Lean override, parallelism, ID filter, JSON mode, tool binaries).
   (struct RunOpts (lean-bin str) (jobs i64) (only-ids (list str)) (json-out bool) (quiet bool) (alien-bin str) (alien-lean-bin str))
-  ;; Internal execution context bundling resolved binaries, Lean path, and control signature index.
+  ;; Per-root pruned-native control: whether the clean proof compiled against the fuel-free pruned slice,
+  ;; and the exact sorted AlienNative defs that slice kept. The defs mean nothing when the control failed.
+  (struct PrunedCtrl (ok bool) (defs (list str)))
+  ;; Internal execution context bundling resolved binaries, Lean path, control signature index, and controls.
   (struct RunCtx (suite MutantSuite) (opts RunOpts) (alien str) (alen str) (lean str) (lver str)
-                 (roots str) (base str) (oracle-p bool) (ctrl-sigs (map str (map str str))))
+                 (roots str) (base str) (oracle-p bool) (ctrl-sigs (map str (map str str)))
+                 (ctrl-pruned (map str PrunedCtrl)))
   ;; Column-aware 1-indexed line / 0-indexed column theorem span (`hi-col = -1` means full end of line `hi`) (Sol H1).
   (struct ThmSpan (lo i64) (lo-col i64) (hi i64) (hi-col i64))
   ;; Prepared per-mutant workspace metadata shared across parallel execution stages.
@@ -61,6 +65,11 @@
   (struct SpanAcc (scopes (list (pair sym str))) (open-name str) (open-qname str) (open-start i64)
                   (open-col i64) (open-indent i64) (pending-start i64) (pending-col i64) (pending-indent i64)
                   (spans (map str ThmSpan)))
+  ;; Parsed header of a fueled Lean `def` for in-place fuel sealing.
+  (struct FuelHdr (binders str) (names str) (rest str) (fueled bool) (ok bool))
+  ;; One command-sized piece of an extraction, with its comments and strings masked beside the raw lines.
+  ;; The kind is 'def, 'bridge, 'print, 'mutual, 'mutual-end, or 'text for everything pruning must keep.
+  (struct PruneChunk (kind sym) (name str) (native bool) (fueled bool) (lines (list str)) (code (list str)))
 
   ;; Construct a single-edit mutant targeting the suite's default source file.
   (def make-mutant ((id str) (thm str) (needle str) (repl str)) -> MutantSpec (make-MutantSpec id thm (list (make-MutantEdit "" needle repl)) "" "" ""))
@@ -686,14 +695,23 @@
              (norm-sig-ws-loop text (fx+ i 1) n t nil -1 (strbuf-push-byte! sb 32))))
           (t (norm-sig-ws-loop text (fx+ i 1) n nil nil -1 (strbuf-push-byte! sb c)))))))
 
+  ;; True iff the active Lean namespace stack includes `AlienNative`.
+  (def- in-native-ns? ((scopes (list (pair sym str)))) -> bool
+    (pairp (member "AlienNative" (active-ns scopes nil))))
+
+  ;; Prefix every declaration inside `namespace AlienNative` with `"native:"`.
+  (def- sig-key ((scopes (list (pair sym str))) (k str)) -> str
+    (if (in-native-ns? scopes) (cat "native:" k) k))
+
   ;; Normalize accumulated signature text preserving literal contents verbatim and insert under key k into sigs map (Sol M2).
   (def- put-norm-sig ((sigs (map str str)) (k str) (parts-rev (list str))) -> (map str str)
     (let ((joined (string-join (reverse parts-rev) "\n")))
       (put sigs k (norm-sig-ws-loop joined 0 (len joined) nil nil -1 (strbuf-new (len joined))))))
 
   ;; Collect full paren-balanced `def` headers AND complete `inductive`/`structure` blocks preserving standalone & multiline literals (Opus M2/Sol M2/M3/L1).
-  (def- extract-sigs-loop ((lines (list str)) (depth i64) (in-str bool) (raw-h i64) (kind sym) (cur-k str) (cur-ind i64)
-                           (dp i64) (db i64) (dc i64) (parts (list str)) (sigs (map str str)) (order (list str)))
+  (def- extract-sigs-loop ((lines (list str)) (depth i64) (in-str bool) (raw-h i64) (scopes (list (pair sym str)))
+                           (kind sym) (cur-k str) (cur-ind i64) (dp i64) (db i64) (dc i64)
+                           (parts (list str)) (sigs (map str str)) (order (list str)))
       -> (values (map str str) (list str))
     (if (null lines)
       (values (if (eq kind 'none) sigs (put-norm-sig sigs cur-k parts)) (reverse order))
@@ -713,61 +731,387 @@
                 ((eq kind 'def)
                  (cond
                    ((and (not in-lit) (not has-keep))
-                    (extract-sigs-loop (cdr lines) depth2 in-str2 raw-h2 'def cur-k cur-ind dp db dc parts sigs order))
+                    (extract-sigs-loop (cdr lines) depth2 in-str2 raw-h2 scopes 'def cur-k cur-ind dp db dc parts sigs order))
                    ((and (not in-lit) has-code (fx= dp 0) (fx= db 0) (fx= dc 0)
                          (or (fx= (byte code c0) 124) (lean-cmd-boundary-at? code c0 cn)))
-                    (extract-sigs-loop lines depth in-str raw-h 'none "" 0 0 0 0 nil (put-norm-sig sigs cur-k parts) order))
+                    (extract-sigs-loop lines depth in-str raw-h scopes 'none "" 0 0 0 0 nil (put-norm-sig sigs cur-k parts) order))
                    (t (bind ((eqi i64) (dp2 i64) (db2 i64) (dc2 i64)) (find-top-assign t0 0 (len t0) dp db dc)
                         (if (fx>= eqi 0)
-                          (extract-sigs-loop (cdr lines) depth2 in-str2 raw-h2 'none "" 0 0 0 0 nil
+                          (extract-sigs-loop (cdr lines) depth2 in-str2 raw-h2 scopes 'none "" 0 0 0 0 nil
                             (put-norm-sig sigs cur-k (cons (sub kt0 0 eqi) parts)) order)
-                          (extract-sigs-loop (cdr lines) depth2 in-str2 raw-h2 'def cur-k cur-ind dp2 db2 dc2
+                          (extract-sigs-loop (cdr lines) depth2 in-str2 raw-h2 scopes 'def cur-k cur-ind dp2 db2 dc2
                             (cons kt0 parts) sigs order))))))
                 ((or (eq kind 'ind) (eq kind 'struct))
                  (cond
                    ((and (not in-lit) (not has-keep))
-                    (extract-sigs-loop (cdr lines) depth2 in-str2 raw-h2 kind cur-k cur-ind 0 0 0 parts sigs order))
+                    (extract-sigs-loop (cdr lines) depth2 in-str2 raw-h2 scopes kind cur-k cur-ind 0 0 0 parts sigs order))
                    ((and (not in-lit) has-code
                          (or (and (lean-cmd-boundary-at? code c0 cn) (not (equal first-c "deriving")))
                              (and (fx<= cont-ind cur-ind) (not (or (fx= (byte code c0) 124) (member first-c (list "where" "deriving")))))))
-                    (extract-sigs-loop lines depth in-str raw-h 'none "" 0 0 0 0 nil (put-norm-sig sigs cur-k parts) order))
-                   (t (extract-sigs-loop (cdr lines) depth2 in-str2 raw-h2 kind cur-k cur-ind 0 0 0 (cons kt0 parts) sigs order))))
+                    (extract-sigs-loop lines depth in-str raw-h scopes 'none "" 0 0 0 0 nil (put-norm-sig sigs cur-k parts) order))
+                   (t (extract-sigs-loop (cdr lines) depth2 in-str2 raw-h2 scopes kind cur-k cur-ind 0 0 0 (cons kt0 parts) sigs order))))
                 ((or in-lit (not has-code))
-                 (extract-sigs-loop (cdr lines) depth2 in-str2 raw-h2 'none "" 0 0 0 0 nil sigs order))
+                 (extract-sigs-loop (cdr lines) depth2 in-str2 raw-h2 scopes 'none "" 0 0 0 0 nil sigs order))
                 (t (let* ((m0 (strip-mods-pos code c0 cn)) (te (scan-ident-end code m0 cn))
                           (tok (if (fx> te m0) (sub code m0 te) "")))
                      (cond
                        ((and (equal tok "def") (or (fx>= te cn) (ws-byte? (byte code te))))
                         (let* ((rp (skip-ws-col code te cn)) (ne (scan-ident-end code rp cn))
                                (nm (if (fx> ne rp) (sub code rp ne) ""))
+                               (k (sig-key scopes nm))
                                (rest (sub code rp cn)) (krest (sub keep rp (len keep))))
                           (if (fx= (len nm) 0)
-                            (extract-sigs-loop (cdr lines) depth2 in-str2 raw-h2 'none "" 0 0 0 0 nil sigs order)
+                            (extract-sigs-loop (cdr lines) depth2 in-str2 raw-h2 scopes 'none "" 0 0 0 0 nil sigs order)
                             (bind ((eqi i64) (dp2 i64) (db2 i64) (dc2 i64)) (find-top-assign rest 0 (len rest) 0 0 0)
                               (if (fx>= eqi 0)
-                                (extract-sigs-loop (cdr lines) depth2 in-str2 raw-h2 'none "" 0 0 0 0 nil
-                                  (put-norm-sig sigs nm (list (sub krest 0 eqi))) (cons nm order))
-                                (extract-sigs-loop (cdr lines) depth2 in-str2 raw-h2 'def nm ind dp2 db2 dc2
+                                (extract-sigs-loop (cdr lines) depth2 in-str2 raw-h2 scopes 'none "" 0 0 0 0 nil
+                                  (put-norm-sig sigs k (list (sub krest 0 eqi))) (cons nm order))
+                                (extract-sigs-loop (cdr lines) depth2 in-str2 raw-h2 scopes 'def k ind dp2 db2 dc2
                                   (list krest) sigs (cons nm order)))))))
                        ((and (or (equal tok "inductive") (equal tok "structure")) (or (fx>= te cn) (ws-byte? (byte code te))))
                         (let* ((rp (skip-ws-col code te cn)) (ne (scan-ident-end code rp cn))
                                (nm (if (fx> ne rp) (sub code rp ne) ""))
+                               (k (sig-key scopes (cat tok ":" nm)))
                                (krest (sub keep rp (len keep))) (knd (if (equal tok "inductive") 'ind 'struct)))
                           (if (fx= (len nm) 0)
-                            (extract-sigs-loop (cdr lines) depth2 in-str2 raw-h2 'none "" 0 0 0 0 nil sigs order)
-                            (extract-sigs-loop (cdr lines) depth2 in-str2 raw-h2 knd (cat tok ":" nm) ind 0 0 0
+                            (extract-sigs-loop (cdr lines) depth2 in-str2 raw-h2 scopes 'none "" 0 0 0 0 nil sigs order)
+                            (extract-sigs-loop (cdr lines) depth2 in-str2 raw-h2 scopes knd k ind 0 0 0
                               (list (cat tok " " krest)) sigs order))))
-                       (t (extract-sigs-loop (cdr lines) depth2 in-str2 raw-h2 'none "" 0 0 0 0 nil sigs order))))))))))))
+                       (t (let ((sc2 (step-scopes-at code c0 cn scopes)))
+                            (extract-sigs-loop (cdr lines) depth2 in-str2 raw-h2 sc2 'none "" 0 0 0 0 nil sigs order)))))))))))))
 
   ;; Extract map of `def` headers + `inductive:<Name>`/`structure:<Name>` blocks from extracted Lean source.
   (def extract-lean-def-sigs ((text str)) -> (map str str)
     (bind ((sigs (map str str)) (_ord (list str)))
-      (extract-sigs-loop (s/split-lines text) 0 nil -1 'none "" 0 0 0 0 nil (make-map) nil) sigs))
+      (extract-sigs-loop (s/split-lines text) 0 nil -1 nil 'none "" 0 0 0 0 nil (make-map) nil) sigs))
 
   ;; Extract all `def <name>` declaration names from extracted Lean source.
   (def extract-lean-defs ((text str)) -> (list str)
     (bind ((_sigs (map str str)) (ord (list str)))
-      (extract-sigs-loop (s/split-lines text) 0 nil -1 'none "" 0 0 0 0 nil (make-map) nil) ord))
+      (extract-sigs-loop (s/split-lines text) 0 nil -1 nil 'none "" 0 0 0 0 nil (make-map) nil) ord))
+
+  ;; End byte offset of a balanced `()`, `[]`, or `{}` binder group starting at `i`, or -1.
+  (def- fuel-group-end ((w str) (i i64) (n i64) (d i64)) -> i64
+    (if (fx>= i n) -1
+      (let* ((c (byte w i))
+             (e (cond ((or (fx= c 40) (fx= c 91) (fx= c 123)) (fx+ d 1))
+                      ((or (fx= c 41) (fx= c 93) (fx= c 125)) (fx- d 1))
+                      (t d))))
+        (if (fx= e 0) (fx+ i 1) (fuel-group-end w (fx+ i 1) n e)))))
+
+  ;; Parse Lean `def` binders from byte `i`, stripping one `(fuel : Nat)` or `(fuel : _root_.Nat)` binder.
+  (def- parse-fuel-binders ((w str) (i i64) (n i64) (binders (list str)) (names (list str)) (fueled bool)) -> FuelHdr
+    (let ((p (skip-ws-col w i n)))
+      (if (fx>= p n) (make-FuelHdr "" "" "" nil nil)
+        (let ((c (byte w p)))
+          (if (not (or (fx= c 40) (fx= c 91) (fx= c 123)))
+            (let ((rest (sub w p n)))
+              (make-FuelHdr (bytes-concat (reverse binders)) (bytes-concat (reverse names)) rest fueled
+                (and fueled (s/starts-with rest ": ") (s/ends-with rest " :="))))
+            (let ((e (fuel-group-end w p n 0)))
+              (if (fx< e 0) (make-FuelHdr "" "" "" nil nil)
+                (let ((g (sub w p e)))
+                  (cond
+                    ((or (equal g "(fuel : Nat)") (equal g "(fuel : _root_.Nat)"))
+                     (if fueled (make-FuelHdr "" "" "" nil nil)
+                       (parse-fuel-binders w e n binders names t)))
+                    ((fx= c 40)
+                     (let ((colon (string-find g " : " 0)))
+                       (if (fx<= colon 1) (make-FuelHdr "" "" "" nil nil)
+                         (let ((pnm (s/trim (sub g 1 colon))))
+                           (if (or (fx= (len pnm) 0) (equal pnm "_")
+                                   (not (fx= (scan-ident-end pnm 0 (len pnm)) (len pnm))))
+                             (make-FuelHdr "" "" "" nil nil)
+                             (parse-fuel-binders w e n (cons g (cons " " binders)) (cons pnm (cons " " names)) fueled))))))
+                    (t (parse-fuel-binders w e n (cons g (cons " " binders)) names fueled)))))))))))
+
+  ;; True iff comment/string-stripped line `code` contains both standalone `match` and `fuel` tokens (fail-closed on any match-on-fuel shape).
+  (def- line-matches-fuel? ((code str)) -> bool
+    (and (has-word-tok? code "match" 0) (has-word-tok? code "fuel" 0)))
+
+  ;; Parse a single-line fueled `def <name> ... :=` header into `(values ok name hdr)`.
+  (def- parse-fueled-def-line ((ln str)) -> (values bool str FuelHdr)
+    (if (not (s/starts-with ln "def ")) (values nil "" (make-FuelHdr "" "" "" nil nil))
+      (let* ((n (len ln)) (ne (scan-ident-end ln 4 n)) (nm (if (fx> ne 4) (sub ln 4 ne) "")))
+        (if (or (fx= (len nm) 0) (fx>= ne n) (not (ws-byte? (byte ln ne))))
+          (values nil "" (make-FuelHdr "" "" "" nil nil))
+          (let ((h (parse-fuel-binders ln ne n nil nil nil)))
+            (values (FuelHdr-ok h) nm h))))))
+
+  ;; Tail-recursively prepend elements of `rev-xs` in original order onto reversed accumulator `acc`.
+  (def- push-rev-list ((xs (list str)) (acc (list str))) -> (list str)
+    (if (null xs) acc (push-rev-list (cdr xs) (cons (car xs) acc))))
+
+  ;; Single-pass in-place fuel sealer preserving all fuel-free decls (including `AlienNative` leaves) and failing closed on unrecognized shapes.
+  ;; When `native-only` is true, only fueled defs inside `namespace AlienNative` are sealed (leaving boxed partial-correctness proofs intact).
+  (def- seal-fuel-loop ((lines (list str)) (native-only bool) (depth i64) (in-str bool) (raw-h i64) (scopes (list (pair sym str)))
+                        (in-mut bool) (mut-lines (list str)) (mut-decls (list str))
+                        (seen (map str bool)) (changed bool) (out (list str))) -> (values bool bool str)
+    (if (null lines)
+      (if in-mut (values nil nil "") (values t changed (string-join (reverse out) "\n")))
+      (let ((raw (car lines))
+            (rn (len (car lines)))
+            (in-lit (or in-str (fx>= raw-h 0))))
+        (bind ((code str) (depth2 i64) (in-str2 bool) (raw-h2 i64))
+          (strip-lean-line-loop raw 0 rn depth in-str raw-h nil (strbuf-new rn))
+          (let ((tr (s/trim code))
+                (has-next (pairp (cdr lines))))
+            (cond
+              ((and (not in-lit) (fx= depth 0) (fx= depth2 0) (not in-str2) (fx< raw-h2 0)
+                    has-next (equal (cadr lines) "  match fuel with"))
+               (cond
+                 ((and native-only (not (in-native-ns? scopes)))
+                  (if in-mut
+                    (seal-fuel-loop (cddr lines) native-only 0 nil -1 scopes t
+                      (cons "  match fuel with" (cons raw mut-lines)) mut-decls seen changed out)
+                    (seal-fuel-loop (cddr lines) native-only 0 nil -1 scopes nil nil nil seen changed
+                      (cons "  match fuel with" (cons raw out)))))
+                 ((or (not (equal raw code)) (not (pairp (cddr lines))) (not (pairp (cdr (cddr lines)))))
+                  (values nil nil ""))
+                 (t
+                  (let ((arm0 (car (cddr lines))) (arm1 (cadr (cddr lines))))
+                    (bind ((ok bool) (nm str) (hdr FuelHdr)) (parse-fueled-def-line raw)
+                      (bind ((a0c str) (ad i64) (as bool) (ar i64))
+                        (strip-lean-line-loop arm0 0 (len arm0) 0 nil -1 nil (strbuf-new (len arm0)))
+                        (let ((skey (cat (string-join (active-ns scopes nil) ".") ":" nm)))
+                          (if (or (not ok) (not (s/starts-with arm0 "  | 0 => "))
+                                  (fx= (len (s/trim (sub arm0 9 (len arm0)))) 0)
+                                  (not (s/starts-with arm1 "  | "))
+                                  (not (fx= ad 0)) as (fx>= ar 0) (line-matches-fuel? a0c) (has seen skey))
+                            (values nil nil "")
+                            (let* ((oname (cat "__xal_fuel_exhausted_" nm))
+                                   (odecl (cat "opaque " oname (FuelHdr-binders hdr) " " (FuelHdr-rest hdr) " " (sub arm0 9 (len arm0))))
+                                   (narm0 (cat "  | 0 => " oname (FuelHdr-names hdr)))
+                                   (seen2 (put seen skey t))
+                                   (rest (cdr (cddr lines))))
+                              (if in-mut
+                                (seal-fuel-loop rest native-only 0 nil -1 scopes t
+                                  (cons narm0 (cons "  match fuel with" (cons raw mut-lines)))
+                                  (cons odecl mut-decls) seen2 t out)
+                                (let ((out2 (if (and (pairp out) (s/starts-with (s/trim-left (car out)) "/--")
+                                                     (s/ends-with (s/trim-right (car out)) "-/"))
+                                              (cons narm0 (cons "  match fuel with" (cons raw (cons (car out) (cons odecl (cdr out))))))
+                                              (cons narm0 (cons "  match fuel with" (cons raw (cons odecl out)))))))
+                                  (seal-fuel-loop rest native-only 0 nil -1 scopes nil nil nil seen2 t out2))))))))))))
+              ((and (not in-lit) (line-matches-fuel? code))
+               (if (and native-only (not (in-native-ns? scopes)))
+                 (if in-mut
+                   (seal-fuel-loop (cdr lines) native-only depth2 in-str2 raw-h2 scopes t (cons raw mut-lines) mut-decls seen changed out)
+                   (seal-fuel-loop (cdr lines) native-only depth2 in-str2 raw-h2 scopes nil nil nil seen changed (cons raw out)))
+                 (values nil nil "")))
+              ((and (not in-lit) (fx= depth 0) (equal tr "mutual"))
+               (if in-mut (values nil nil "")
+                 (seal-fuel-loop (cdr lines) native-only depth2 in-str2 raw-h2 (step-scopes-at code 0 (len code) scopes)
+                   t (list raw) nil seen changed out)))
+              ((and in-mut (not in-lit) (fx= depth 0) (equal tr "end"))
+               (let ((out2 (push-rev-list (reverse (cons raw mut-lines)) (push-rev-list (reverse mut-decls) out))))
+                 (seal-fuel-loop (cdr lines) native-only depth2 in-str2 raw-h2 (step-scopes-at code 0 (len code) scopes)
+                   nil nil nil seen changed out2)))
+              (t (let ((sc2 (if (or in-lit (fx> depth 0)) scopes (step-scopes-at code 0 (len code) scopes))))
+                   (if in-mut
+                     (seal-fuel-loop (cdr lines) native-only depth2 in-str2 raw-h2 sc2 t (cons raw mut-lines) mut-decls seen changed out)
+                     (seal-fuel-loop (cdr lines) native-only depth2 in-str2 raw-h2 sc2 nil nil nil seen changed (cons raw out)))))))))))
+
+  ;; Seal every fueled `def` (boxed, Alien-S, and `namespace AlienNative`, standalone or `mutual`) with an irreducible
+  ;; zero-axiom `opaque` sentinel taking its own arguments; returns `ext` unchanged if fuel-free, or `""` on error.
+  (def seal-lean-fuel ((ext str)) -> str
+    (cond ((s/contains ext "__xal_fuel_exhausted_") "")
+          ((not (s/contains ext "fuel")) ext)
+          (t (bind ((ok bool) (changed bool) (txt str))
+               (seal-fuel-loop (s/split-str ext "\n") nil 0 nil -1 nil nil nil nil (make-map) nil nil)
+               (cond ((not ok) "") (changed txt) (t ext))))))
+
+  ;; Seal only `namespace AlienNative` fueled defs (used for proof-file & clean-slice controls without breaking boxed partial-correctness inductions).
+  (def seal-lean-fuel-native ((ext str)) -> str
+    (cond ((s/contains ext "__xal_fuel_exhausted_") "")
+          ((or (not (s/contains ext "fuel")) (not (s/contains ext "AlienNative"))) ext)
+          (t (bind ((ok bool) (changed bool) (txt str))
+               (seal-fuel-loop (s/split-str ext "\n") t 0 nil -1 nil nil nil nil (make-map) nil nil)
+               (cond ((not ok) "") (changed txt) (t ext))))))
+
+  ;; Split a masked command line into its keyword and the name after it, past attributes and modifiers.
+  (def- prune-head ((code str)) -> (values str str)
+    (let* ((n (len code)) (m0 (strip-mods-pos code 0 n)) (te (scan-ident-end code m0 n))
+           (np (skip-ws-col code te n)) (ne (scan-ident-end code np n)))
+      (values (if (fx> te m0) (sub code m0 te) "") (if (fx> ne np) (sub code np ne) ""))))
+  ;; True iff nm is one plain identifier, since a dotted name would split into tokens when references are read.
+  (def- prune-plain-name? ((nm str)) -> bool
+    (and (fx> (len nm) 0) (fx< (string-find nm "." 0) 0) (fx= (scan-kw-end nm 0 (len nm)) (len nm))))
+  ;; The name in an exact trailing `#print axioms AlienNative.<name>` line, or "" for any other line.
+  (def- prune-print-name ((code str)) -> str
+    (let* ((tr (s/trim code)) (pfx "#print axioms AlienNative."))
+      (if (not (s/starts-with tr pfx)) ""
+        (let ((nm (sub tr (len pfx) (len tr)))) (if (prune-plain-name? nm) nm "")))))
+  ;; True iff a `mutual` scope is open, so an unnamed `end` closes that block rather than a namespace.
+  (def- prune-in-mutual? ((scopes (list (pair sym str)))) -> bool
+    (and (pairp scopes) (or (eq (car (car scopes)) 'mutual) (prune-in-mutual? (cdr scopes)))))
+  ;; Classify one command boundary with the sealer's scopes and fueled-header parser, as
+  ;; `(values ok kind name native fueled)`. Extraction shapes this does not know fail closed inside AlienNative.
+  (def- prune-start ((raw str) (code str) (scopes (list (pair sym str)))) -> (values bool sym str bool bool)
+    (let ((native (in-native-ns? scopes)) (pn (prune-print-name code)))
+      (if (fx> (len pn) 0) (values t 'print pn nil nil)
+        (bind ((tok str) (nm str)) (prune-head code)
+          (cond
+            ((not native) (values t 'text "" nil nil))
+            ((equal tok "def")
+             (bind ((fok bool) (fnm str) (_hdr FuelHdr)) (parse-fueled-def-line raw)
+               (values (and (prune-plain-name? nm) (or (not fok) (equal fnm nm))) 'def nm t fok)))
+            ((and (or (equal tok "theorem") (equal tok "lemma")) (s/ends-with nm "_aval_bridge"))
+             (values (prune-plain-name? nm) 'bridge nm t nil))
+            ((equal tok "mutual") (values (not (prune-in-mutual? scopes)) 'mutual "" t nil))
+            ((and (equal tok "end") (fx= (len nm) 0) (prune-in-mutual? scopes)) (values t 'mutual-end "" t nil))
+            ((member tok (list "theorem" "lemma" "structure" "deriving" "end")) (values t 'text "" t nil))
+            (t (values nil 'text "" t nil)))))))
+  ;; Close the chunk being built, restoring line order, unless nothing is open yet.
+  (def- prune-push ((cur PruneChunk) (chunks (list PruneChunk))) -> (list PruneChunk)
+    (if (eq (PruneChunk-kind cur) 'none) chunks
+      (cons (make-PruneChunk (PruneChunk-kind cur) (PruneChunk-name cur) (PruneChunk-native cur)
+              (PruneChunk-fueled cur) (reverse (PruneChunk-lines cur)) (reverse (PruneChunk-code cur))) chunks)))
+  ;; Add a continuation, blank, or comment line to the chunk being built, opening plain text at the start.
+  (def- prune-add-line ((cur PruneChunk) (raw str) (code str)) -> PruneChunk
+    (let ((c (if (eq (PruneChunk-kind cur) 'none) (make-PruneChunk 'text "" nil nil nil nil) cur)))
+      (make-PruneChunk (PruneChunk-kind c) (PruneChunk-name c) (PruneChunk-native c) (PruneChunk-fueled c)
+        (cons raw (PruneChunk-lines c)) (cons code (PruneChunk-code c)))))
+  ;; Cut an extraction into command-sized chunks in one pass, reusing the sealer's masking and scope stack.
+  ;; Comments, blanks, termination clauses, and body lines stay with the command they follow, and a file that
+  ;; ends inside a literal, comment, or scope fails closed.
+  (def- prune-parse-loop ((lines (list str)) (depth i64) (in-str bool) (raw-h i64) (scopes (list (pair sym str)))
+                          (cur PruneChunk) (chunks (list PruneChunk))) -> (values bool (list PruneChunk))
+    (if (null lines)
+      (values (and (fx= depth 0) (not in-str) (fx< raw-h 0) (null scopes)) (reverse (prune-push cur chunks)))
+      (let* ((raw (car lines)) (rn (len raw)) (in-lit (or in-str (fx>= raw-h 0))))
+        (bind ((code str) (depth2 i64) (in-str2 bool) (raw-h2 i64))
+          (strip-lean-line-loop raw 0 rn depth in-str raw-h nil (strbuf-new rn))
+          (let* ((bnd (and (not in-lit) (fx= depth 0) (fx> (len (s/trim code)) 0)
+                           (lean-cmd-boundary-at? code 0 (len code))))
+                 (sc2 (if (or in-lit (fx> depth 0)) scopes (step-scopes-at code 0 (len code) scopes))))
+            (if (not bnd)
+              (prune-parse-loop (cdr lines) depth2 in-str2 raw-h2 sc2 (prune-add-line cur raw code) chunks)
+              (bind ((ok bool) (kind sym) (nm str) (native bool) (fueled bool)) (prune-start raw code scopes)
+                (if (not ok) (values nil nil)
+                  (prune-parse-loop (cdr lines) depth2 in-str2 raw-h2 sc2
+                    (make-PruneChunk kind nm native fueled (list raw) (list code)) (prune-push cur chunks))))))))))
+  ;; True iff the chunk is a native def or bridge, which pruning may remove and other chunks may name.
+  (def- prune-removable? ((c PruneChunk)) -> bool
+    (or (eq (PruneChunk-kind c) 'def) (eq (PruneChunk-kind c) 'bridge)))
+  ;; Index removable names once, refusing a repeat because a reference could not say which declaration it means.
+  (def- prune-names ((chunks (list PruneChunk)) (m (map str bool))) -> (values bool (map str bool))
+    (if (null chunks) (values t m)
+      (let ((c (car chunks)))
+        (cond ((not (prune-removable? c)) (prune-names (cdr chunks) m))
+              ((has m (PruneChunk-name c)) (values nil m))
+              (t (prune-names (cdr chunks) (put m (PruneChunk-name c) t)))))))
+  ;; Read identifier tokens from one masked line, keeping each removable name it mentions exactly once.
+  ;; Masking matters here, because a string or comment that spells a name does not refer to it.
+  (def- prune-scan-toks ((code str) (i i64) (n i64) (names (map str bool)) (seen (map str bool)) (acc (list str))) -> (values (map str bool) (list str))
+    (cond
+      ((fx>= i n) (values seen acc))
+      ((not (lean-word-byte? (byte code i)))
+       (prune-scan-toks code (fx+ i 1) n names seen acc))
+      (t
+       (let* ((e (scan-kw-end code i n)) (tok (sub code i e)))
+         (if (and (has names tok) (not (has seen tok)))
+           (prune-scan-toks code e n names (put seen tok t) (cons tok acc))
+           (prune-scan-toks code e n names seen acc))))))
+  ;; Collect the removable names one chunk mentions across all of its masked lines.
+  (def- prune-refs ((code (list str)) (names (map str bool)) (seen (map str bool)) (acc (list str))) -> (list str)
+    (if (null code) acc
+      (bind ((seen2 (map str bool)) (acc2 (list str)))
+        (prune-scan-toks (car code) 0 (len (car code)) names seen acc)
+        (prune-refs (cdr code) names seen2 acc2))))
+  ;; Point each referenced name back at the chunk that mentions it, so removal can walk callers directly.
+  (def- prune-add-edges ((refs (list str)) (from str) (rev (map str (list str)))) -> (map str (list str))
+    (if (null refs) rev
+      (prune-add-edges (cdr refs) from (put rev (car refs) (cons from (get-or rev (car refs) nil))))))
+  ;; Build the caller index in one pass over the removable chunks, reading each masked line once.
+  (def- prune-caller-index ((chunks (list PruneChunk)) (names (map str bool)) (rev (map str (list str))))
+      -> (map str (list str))
+    (if (null chunks) rev
+      (let ((c (car chunks)))
+        (prune-caller-index (cdr chunks) names
+          (if (prune-removable? c)
+            (prune-add-edges (prune-refs (PruneChunk-code c) names (make-map) nil) (PruneChunk-name c) rev)
+            rev)))))
+  ;; Remove every name reachable from the queue through callers, which is the fixed point pruning needs.
+  ;; Each declaration leaves the queue once and each caller edge is read once, so this stays linear.
+  (def- prune-close ((q (list str)) (rev (map str (list str))) (removed (map str bool))) -> (map str bool)
+    (cond
+      ((null q) removed)
+      ((has removed (car q)) (prune-close (cdr q) rev removed))
+      (t
+       (prune-close (append (get-or rev (car q) nil) (cdr q)) rev (put removed (car q) t)))))
+  ;; Names of the native defs that take fuel, including wrappers that pass fuel on without matching on it.
+  (def- prune-fueled-names ((chunks (list PruneChunk)) (acc (list str))) -> (list str)
+    (if (null chunks) acc
+      (prune-fueled-names (cdr chunks)
+        (if (PruneChunk-fueled (car chunks)) (cons (PruneChunk-name (car chunks)) acc) acc))))
+  ;; True iff pruning keeps the chunk, which drops removed defs, their bridges, and their axiom prints.
+  (def- prune-kept? ((c PruneChunk) (removed (map str bool))) -> bool
+    (not (and (or (prune-removable? c) (eq (PruneChunk-kind c) 'print)) (has removed (PruneChunk-name c)))))
+  ;; Split off one mutual block, returning its body and the rest starting at the closing `end`.
+  (def- prune-mutual-body ((chunks (list PruneChunk)) (acc (list PruneChunk)))
+      -> (values bool (list PruneChunk) (list PruneChunk))
+    (cond ((null chunks) (values nil nil nil))
+          ((eq (PruneChunk-kind (car chunks)) 'mutual-end) (values t (reverse acc) chunks))
+          ((eq (PruneChunk-kind (car chunks)) 'mutual) (values nil nil nil))
+          (t (prune-mutual-body (cdr chunks) (cons (car chunks) acc)))))
+  ;; True iff any chunk in a mutual body survives, since Lean rejects a mutual block with nothing in it.
+  (def- prune-any-kept? ((chunks (list PruneChunk)) (removed (map str bool))) -> bool
+    (and (pairp chunks) (or (prune-kept? (car chunks) removed) (prune-any-kept? (cdr chunks) removed))))
+  ;; Emit the surviving lines in order, dropping the wrapper too when a whole mutual block was fueled.
+  (def- prune-emit ((chunks (list PruneChunk)) (removed (map str bool)) (acc (list str)))
+      -> (values bool (list str))
+    (if (null chunks) (values t (reverse acc))
+      (let ((c (car chunks)))
+        (if (eq (PruneChunk-kind c) 'mutual)
+          (bind ((ok bool) (body (list PruneChunk)) (rest (list PruneChunk)))
+            (prune-mutual-body (cdr chunks) nil)
+            (cond ((not ok) (values nil nil))
+                  ((prune-any-kept? body removed)
+                   (prune-emit (append body rest) removed (push-all-rev (PruneChunk-lines c) acc)))
+                  (t (prune-emit (cdr rest) removed acc))))
+          (prune-emit (cdr chunks) removed
+            (if (prune-kept? c removed) (push-all-rev (PruneChunk-lines c) acc) acc))))))
+  ;; Surviving native def names in chunk order, before the caller sorts them for exact comparison.
+  (def- prune-surviving ((chunks (list PruneChunk)) (removed (map str bool)) (acc (list str))) -> (list str)
+    (if (null chunks) acc
+      (let ((c (car chunks)))
+        (prune-surviving (cdr chunks) removed
+          (if (and (eq (PruneChunk-kind c) 'def) (not (has removed (PruneChunk-name c))))
+            (cons (PruneChunk-name c) acc) acc)))))
+  ;; True iff any masked line still carries the standalone `fuel` token.
+  (def- prune-code-fuel? ((code (list str))) -> bool
+    (and (pairp code) (or (has-word-tok? (car code) "fuel" 0) (prune-code-fuel? (cdr code)))))
+  ;; True iff a surviving native chunk still mentions fuel, which catches shapes the header parser refuses.
+  ;; A wrapper that only passes fuel on has no `match fuel`, so the sealer alone could not prove this slice clean.
+  (def- prune-native-fuel? ((chunks (list PruneChunk))) -> bool
+    (and (pairp chunks)
+         (or (and (PruneChunk-native (car chunks)) (prune-code-fuel? (PruneChunk-code (car chunks))))
+             (prune-native-fuel? (cdr chunks)))))
+  ;; Cut every fueled AlienNative def out of an extraction, along with the defs, bridges, and axiom prints
+  ;; that reach it, returning `(values pruned-txt surviving-native-defs changed ok)`. The result is read back
+  ;; before it is trusted: the sealer must leave it unchanged, no native fuel token may remain, and the
+  ;; surviving defs must match. Over-removal stays sound, because callers compile the proof against the slice.
+  (def prune-lean-fuel-native ((ext str)) -> (values str (list str) bool bool)
+    (bind ((ok bool) (chunks (list PruneChunk)))
+      (prune-parse-loop (s/split-str ext "\n") 0 nil -1 nil (make-PruneChunk 'none "" nil nil nil nil) nil)
+      (if (not ok) (values "" nil nil nil)
+        (bind ((nok bool) (names (map str bool))) (prune-names chunks (make-map))
+          (if (not nok) (values "" nil nil nil)
+            (let* ((removed (prune-close (prune-fueled-names chunks nil)
+                              (prune-caller-index chunks names (make-map)) (make-map)))
+                   (defs (s/sort-strings (prune-surviving chunks removed nil))))
+              (bind ((eok bool) (lines (list str))) (prune-emit chunks removed nil)
+                (if (not eok) (values "" nil nil nil)
+                  (let ((pruned (string-join lines "\n")))
+                    (bind ((rok bool) (rchunks (list PruneChunk)))
+                      (prune-parse-loop (s/split-str pruned "\n") 0 nil -1 nil
+                        (make-PruneChunk 'none "" nil nil nil nil) nil)
+                      (if (and rok (equal (seal-lean-fuel-native pruned) pruned)
+                               (not (prune-native-fuel? rchunks)) (null (prune-fueled-names rchunks nil))
+                               (equal (s/sort-strings (prune-surviving rchunks (make-map) nil)) defs))
+                        (values pruned defs (not (equal pruned ext)) t)
+                        (values "" nil nil nil))))))))))))
 
   ;; Strip a leading `(fuel : Nat)` binder solely on non-`_typed` untyped `AVal` wrapper defs.
   (def- strip-aval-fuel-sig ((k str) (sig str)) -> str
@@ -803,25 +1147,61 @@
   ;; True iff any proof/sibling/oracle text contains Lean macros/elaborators outside comments/strings (Sol H2).
   (def- any-text-uses-macro? ((texts (list str)) (kws (list str))) -> bool
     (and (pairp texts) (or (lines-use-macro? (s/split-lines (car texts)) kws 0 nil -1) (any-text-uses-macro? (cdr texts) kws))))
-  ;; Return any missing declarations or changed def header signatures between control and mutant extractions (Opus M2/Sol H2/Opus L1).
-  (def- diff-sigs-loop ((ks (list str)) (ctrl (map str str)) (mut (map str str)) (ptexts (list str)) (mchk i64) (errs (list str))) -> (list str)
-    (if (null ks) (reverse errs)
+  ;; Whether this mutant's proof texts name `AlienNative`, as 1 or -1, with the shared-text answer beside it.
+  ;; Callers run this only for a native mismatch, so a body-only mutant never scans the proof at all. The
+  ;; mutant's own texts come first, since a hit there leaves the shared texts unscanned for a later mutant.
+  (def- resolve-uses-native ((own (list str)) (shared (list str)) (nchk i64)) -> (values i64 i64)
+    (cond ((any-text-uses-ident? own "AlienNative") (values 1 nchk))
+          ((not (fx= nchk 0)) (values nchk nchk))
+          (t (let ((hit (if (any-text-uses-ident? shared "AlienNative") 1 -1))) (values hit hit)))))
+  ;; True iff a changed or missing header cannot reach the proof, plus the native-use state that decided it:
+  ;; a native header that no text names through `AlienNative`, or `(fuel : Nat)` drift on an unused boxed
+  ;; wrapper. `uses` and `nchk` hold 0 until a native mismatch needs them, then 1 or -1.
+  (def- unused-drift? ((k str) (cs str) (ms str) (texts (list str)) (own (list str)) (shared (list str))
+                       (nchk i64) (uses i64)) -> (values bool i64 i64)
+    (if (s/starts-with k "native:")
+      (if (fx= uses 0)
+        (bind ((u2 i64) (n2 i64)) (resolve-uses-native own shared nchk) (values (fx= u2 -1) n2 u2))
+        (values (fx= uses -1) nchk uses))
+      (values (and (fx> (len ms) 0) (equal (strip-aval-fuel-sig k cs) (strip-aval-fuel-sig k ms))
+                   (not (any-text-uses-ident? texts k))) nchk uses)))
+  ;; Collect the headers that went missing or changed, in control order. This pass reads no proof text,
+  ;; so the common body-only mutant costs one map lookup per signature and nothing more.
+  (def- sig-mismatches ((ks (list str)) (ctrl (map str str)) (mut (map str str)) (acc (list (list str))))
+      -> (list (list str))
+    (if (null ks) (reverse acc)
       (let* ((k (car ks)) (cs (get-or ctrl k "")) (ms (get-or mut k "")))
-        (cond ((not (has mut k)) (diff-sigs-loop (cdr ks) ctrl mut ptexts mchk (cons (cat "missing def " k) errs)))
-              ((equal cs ms) (diff-sigs-loop (cdr ks) ctrl mut ptexts mchk errs))
-              ((and (pairp ptexts) (fx> (len (car ptexts)) 0) (fx> (len k) 0) (not (fx= mchk -1))
-                    (equal (strip-aval-fuel-sig k cs) (strip-aval-fuel-sig k ms))
-                    (not (any-text-uses-ident? ptexts k)))
-               (let ((m2 (if (fx= mchk 0) (if (any-text-uses-macro? ptexts (lean-macro-keywords)) -1 1) mchk)))
-                 (if (fx= m2 1) (diff-sigs-loop (cdr ks) ctrl mut ptexts 1 errs)
-                   (diff-sigs-loop (cdr ks) ctrl mut ptexts -1 (cons (cat "signature changed for " k) errs)))))
-              (t (diff-sigs-loop (cdr ks) ctrl mut ptexts mchk (cons (cat "signature changed for " k) errs)))))))
-  ;; Compare control vs mutant def signatures, allowing leading `(fuel : Nat)` drift only on unreferenced AVal wrappers when proof texts contain no Lean macros (Sol H2/Opus L1).
+        (if (and (has mut k) (equal cs ms)) (sig-mismatches (cdr ks) ctrl mut acc)
+          (sig-mismatches (cdr ks) ctrl mut
+            (cons (list k cs ms (cat (if (has mut k) "signature changed for " "missing def ") k)) acc))))))
+  ;; Apply the unused-drift and macro policy to real mismatches only, returning the errors that stand
+  ;; plus the shared native-use answer for the next mutant.
+  (def- judge-sig-mismatches ((bad (list (list str))) (ptexts (list str)) (own (list str)) (shared (list str))
+                              (nchk i64) (uses i64) (mchk i64) (errs (list str))) -> (values (list str) i64)
+    (if (null bad) (values (reverse errs) nchk)
+      (let* ((row (car bad)) (k (nth 0 row)) (err (nth 3 row)))
+        (if (and (pairp ptexts) (fx> (len (car ptexts)) 0) (fx> (len k) 0) (not (fx= mchk -1)))
+          (bind ((drift bool) (n2 i64) (u2 i64))
+            (unused-drift? k (nth 1 row) (nth 2 row) ptexts own shared nchk uses)
+            (if (not drift)
+              (judge-sig-mismatches (cdr bad) ptexts own shared n2 u2 mchk (cons err errs))
+              (let ((m2 (if (fx= mchk 0) (if (any-text-uses-macro? ptexts (lean-macro-keywords)) -1 1) mchk)))
+                (judge-sig-mismatches (cdr bad) ptexts own shared n2 u2 m2 (if (fx= m2 1) errs (cons err errs))))))
+          (judge-sig-mismatches (cdr bad) ptexts own shared nchk uses mchk (cons err errs))))))
+  ;; Compare signatures for one mutant whose proof texts split into its own and the texts every mutant in the
+  ;; suite shares, threading the shared native-use answer (`nchk`) through the caller.
+  (def- diff-sigs-for-suited-proof ((ctrl (map str str)) (mut (map str str)) (ptexts (list str))
+                                    (own (list str)) (shared (list str)) (nchk i64)) -> (values (list str) i64)
+    (let ((bad (sig-mismatches (map-keys ctrl) ctrl mut nil)))
+      (if (null bad) (values nil nchk) (judge-sig-mismatches bad ptexts own shared nchk 0 0 nil))))
+  ;; Compare control vs mutant def signatures, allowing only unused-drift? and only when the proof texts contain no Lean macros (Sol H2/Opus L1).
   (def diff-extracted-sigs-for-proof ((ctrl (map str str)) (mut (map str str)) (proof-texts (list str))) -> (list str)
-    (diff-sigs-loop (map-keys ctrl) ctrl mut proof-texts 0 nil))
+    (bind ((diffs (list str)) (_nchk i64))
+      (diff-sigs-for-suited-proof ctrl mut proof-texts nil proof-texts 0) diffs))
   ;; Compare all control def signatures against mutant def signatures strictly (no fuel exemption without proof context).
   (def diff-extracted-sigs ((ctrl (map str str)) (mut (map str str))) -> (list str)
-    (diff-sigs-loop (map-keys ctrl) ctrl mut nil -1 nil))
+    (bind ((diffs (list str)) (_nchk i64))
+      (judge-sig-mismatches (sig-mismatches (map-keys ctrl) ctrl mut nil) nil nil nil 0 0 -1 nil) diffs))
 
   ;; Build set map from list of strings and return control names missing from mutant names.
   (def- list->set ((xs (list str)) (m (map str bool))) -> (map str bool)
@@ -901,7 +1281,20 @@
     (if (not (s/starts-with nm "_private.")) nm
       (let ((z (string-find nm ".0." 9))) (if (fx>= z 0) (sub nm (fx+ z 3) (len nm)) nm))))
 
-  ;; Linear O(N) multiline `#print axioms` parser supporting apostrophe `'` identifiers and rejecting duplicates (Sol M2/Opus L2).
+  ;; Record one axiom report: an identical repeat is a no-op, because a proof file may already print the
+  ;; report the harness appends. Any other repeat, even a subset or a reordering, disagrees with the first
+  ;; and fails closed, so a stray line can never stand in for the harness's own query.
+  (def- record-axiom-report ((tbl (map str (list str))) (nm str) (axs (list str))) -> (values bool (map str (list str)))
+    (cond ((not (has tbl nm)) (values t (put tbl nm axs)))
+          ((equal (get-or tbl nm nil) axs) (values t tbl))
+          (t (values nil tbl))))
+  ;; Continue the axiom scan only when the completed report for nm was accepted.
+  (def- parse-axioms-next ((lines (list str)) (tbl (map str (list str))) (nm str) (axs (list str)))
+      -> (values bool (map str (list str)))
+    (bind ((ok bool) (tbl2 (map str (list str)))) (record-axiom-report tbl nm axs)
+      (if ok (parse-axioms-loop lines "" nil tbl2) (values nil tbl))))
+  ;; Linear O(N) multiline `#print axioms` parser supporting apostrophe `'` identifiers. Identical repeats
+  ;; are idempotent; a conflicting, empty, unterminated or trailing-junk report fails closed.
   (def- parse-axioms-loop ((lines (list str)) (cur-thm str) (cur-parts (list str)) (tbl (map str (list str))))
       -> (values bool (map str (list str)))
     (if (null lines)
@@ -913,21 +1306,22 @@
              (if (fx< rb 0) (parse-axioms-loop (cdr lines) cur-thm (cons ln cur-parts) tbl)
                (let* ((joined (string-join (reverse (cons (sub ln 0 rb) cur-parts)) " "))
                       (axs (collect-nonempty (s/split-str joined ",") nil)))
-                 (if (has tbl cur-thm) (values nil tbl)
-                   (parse-axioms-loop (cdr lines) "" nil (put tbl cur-thm axs)))))))
+                 (if (and (pairp axs) (fx= (fx+ rb 1) (len ln)))
+                   (parse-axioms-next (cdr lines) tbl cur-thm axs) (values nil tbl))))))
           ((s/starts-with ln "'")
            (let* ((s0 "' does not depend on any axioms") (s1 "' depends on axioms: [")
                   (i0 (string-find ln s0 1)) (i1 (string-find ln s1 1)))
              (cond
                ((and (fx> i0 1) (fx= (fx+ i0 (len s0)) (len ln)))
-                (let ((nm (strip-private-prefix (sub ln 1 i0))))
-                  (if (has tbl nm) (values nil tbl) (parse-axioms-loop (cdr lines) "" nil (put tbl nm nil)))))
+                (parse-axioms-next (cdr lines) tbl (strip-private-prefix (sub ln 1 i0)) nil))
                ((fx> i1 1)
                 (let* ((nm (strip-private-prefix (sub ln 1 i1)))
                        (after (sub ln (fx+ i1 (len s1)) (len ln))) (rb (bytes-find-byte after 0 93)))
                   (if (fx< rb 0) (parse-axioms-loop (cdr lines) nm (list after) tbl)
                     (let ((axs (collect-nonempty (s/split-str (sub after 0 rb) ",") nil)))
-                      (if (has tbl nm) (values nil tbl) (parse-axioms-loop (cdr lines) "" nil (put tbl nm axs)))))))
+                      (if (and (pairp axs) (fx= (fx+ rb 1) (len after)))
+                        (parse-axioms-next (cdr lines) tbl nm axs) (values nil tbl))))))
+               ((or (fx> i0 1) (fx>= (string-find ln "' depends on axioms" 1) 0)) (values nil tbl))
                (t (parse-axioms-loop (cdr lines) "" nil tbl)))))
           (t (parse-axioms-loop (cdr lines) "" nil tbl))))))
 
@@ -1341,6 +1735,7 @@
         ((fx> (len larg-err) 0) larg-err) ((fx> (len earg-err) 0) earg-err)
         ((fx> (len xarg-err) 0) xarg-err) ((fx> (len perr) 0) perr)
         ((and (member "--typed" xargs) (member "--untyped" xargs)) "conflicting extraction modes")
+        ((and (or (member "--typed" xargs) (member "--untyped" xargs)) (not (member "--import-prelude" xargs))) "extraction mode requires --import-prelude")
         ((null ms) "suite has zero mutants")
         (t (let ((ora-p (fx> (len (MutantSpec-oracle (car ms))) 0)))
              (if (and (not ora-p) (fx= (len (MutantSuite-proof-file suite)) 0))
@@ -1578,10 +1973,9 @@
           (collect-distinct-roots (cdr ms) def-roots seen acc)
           (collect-distinct-roots (cdr ms) def-roots (put seen r t) (cons r acc))))))
 
-  ;; Explicit --untyped means the extractor's default, not a literal alien-lean switch.
-  (def- extract-cli-args ((args (list str)) (acc (list str))) -> (list str)
-    (if (null args) (reverse acc)
-      (extract-cli-args (cdr args) (if (equal (car args) "--untyped") acc (cons (car args) acc)))))
+  ;; Legacy manifests pin boxed extraction unless they explicitly opt into typed mode.
+  (def- extract-cli-args ((args (list str))) -> (list str)
+    (if (or (not (member "--import-prelude" args)) (member "--typed" args) (member "--untyped" args)) args (cons "--untyped" args)))
   ;; Build exact control expand -> extract -> .olean with bounded timeouts and strict-lean-args (Sol H2/M6/Opus M2).
   (def- build-control-extractions ((ctx RunCtx) (clib str) (entry str) (rlist (list str)) (idx i64)
                                    (csigs (map str (map str str))) (rdirs (map str str)))
@@ -1596,7 +1990,7 @@
           (let* ((r1 (sh/exec-timeout 120 nil (append (list (RunCtx-alien ctx) "--expand-macros")
                        (append (MutantSuite-expand-args suite) (list "--file" entry "--lib-dir" clib "--out" cexp))) ""))
                  (r2 (if (fx= (at r1 0) 0) (sh/exec-timeout 120 nil (append (list (RunCtx-alen ctx) "--file" cexp "--roots" r
-                       "--module" emod) (append (extract-cli-args (MutantSuite-extract-args suite) nil) (list "--out" cext))) "") r1))
+                       "--module" emod) (append (extract-cli-args (MutantSuite-extract-args suite)) (list "--out" cext))) "") r1))
                  (r3 (if (fx= (at r2 0) 0) (sh/exec-timeout 300 (list (cons "LEAN_PATH" (cat rdir ":" base)))
                        (append (list (RunCtx-lean ctx) "-R" rdir) (append largs (list "-o" cole cext))) "") r2))
                  (out3 (cat (at r3 1) (at r3 2))))
@@ -1606,17 +2000,117 @@
                 (if (fx= (len (map-keys sigs)) 0) (values nil csigs rdirs "positive control extraction produced zero defs")
                   (build-control-extractions ctx clib entry (cdr rlist) (fx+ idx 1) (put csigs r sigs) (put rdirs r rdir))))))))))
 
-  ;; Verify proof-file compiles cleanly with strict-lean-args, bounded timeout, and zero sorry/warnings (Sol H2/M6).
-  (def- check-ctrl-proofs ((ctx RunCtx) (rlist (list str)) (rdirs (map str str))) -> (values bool str) (!fs-ro !exec !try)
-    (if (null rlist) (values t "")
-      (let* ((suite (RunCtx-suite ctx)) (rdir (get-or rdirs (car rlist) ""))
-             (slargs (strict-lean-args (MutantSuite-lean-args suite)))
-             (res (sh/exec-timeout 300 (list (cons "LEAN_PATH" (cat rdir ":" (RunCtx-base ctx))))
-                    (append (list (RunCtx-lean ctx)) (append slargs (list (MutantSuite-proof-file suite)))) ""))
-             (out (cat (at res 1) (at res 2))))
-        (if (and (fx= (at res 0) 0) (not (ctrl-has-sorry-or-warn? out)))
-          (check-ctrl-proofs ctx (cdr rlist) rdirs)
-          (values nil (cat "positive control proof failed or emitted sorry/warning: " out))))))
+  ;; Collect all qualified theorem/lemma names and trailing open scopes from a Lean proof file (for `#print axioms` checks).
+  (def- scan-proof-thms-loop ((lines (list str)) (depth i64) (in-str bool) (raw-h i64) (pend bool)
+                              (scopes (list (pair sym str))) (thms (list str))) -> (values bool (list str) (list (pair sym str)))
+    (if (null lines) (values (not pend) (reverse thms) scopes)
+      (bind ((code str) (depth2 i64) (in-str2 bool) (raw-h2 i64))
+        (strip-lean-line-loop (car lines) 0 (len (car lines)) depth in-str raw-h nil (strbuf-new (len (car lines))))
+        (bind ((ok bool) (pend2 bool) (sc2 (list (pair sym str))) (thms2 (list str)) (_err str))
+          (scan-refute-seg code 0 pend scopes thms)
+          (if ok (scan-proof-thms-loop (cdr lines) depth2 in-str2 raw-h2 pend2 sc2 thms2)
+            (values nil nil scopes))))))
+
+  ;; Append `end` lines to close scopes left open at EOF before emitting `#print axioms`. Lean requires the
+  ;; name on a named namespace or section, and the stack holds one entry per dotted segment, so closing
+  ;; innermost first needs no grouping. Unnamed sections and `mutual` take a bare `end`.
+  (def- close-open-scopes ((scopes (list (pair sym str))) (acc (list str))) -> str
+    (if (null scopes) (string-join (reverse acc) "\n")
+      (let ((nm (cdr (car scopes))))
+        (close-open-scopes (cdr scopes) (cons (if (fx> (len nm) 0) (cat "end " nm) "end") acc)))))
+
+  ;; Resolve one target theorem short/qualified name against declared qualified names from a proof file (fail-closed if missing/ambiguous).
+  (def- match-target-qthm ((thm str) (qthms (list str)) (hit str)) -> (values bool str)
+    (if (null qthms) (values (fx> (len hit) 0) hit)
+      (let* ((q (car qthms)) (m (or (equal q thm) (s/ends-with q (cat "." thm)))))
+        (cond ((not m) (match-target-qthm thm (cdr qthms) hit))
+              ((and (fx> (len hit) 0) (not (equal hit q))) (values nil ""))
+              (t (match-target-qthm thm (cdr qthms) q))))))
+
+  ;; Collect unique qualified theorem names for all mutants targeting root `r` in proof-file mode.
+  (def- resolve-root-qthms ((ms (list MutantSpec)) (def-roots str) (r str) (qthms (list str))
+                            (seen (map str bool)) (acc (list str))) -> (values bool (list str) str)
+    (if (null ms) (values t (reverse acc) "")
+      (let* ((sp (car ms)) (r0 (MutantSpec-roots sp)) (mr (if (fx> (len r0) 0) r0 def-roots)) (thm (MutantSpec-target-thm sp)))
+        (if (or (not (equal mr r)) (has seen thm))
+          (resolve-root-qthms (cdr ms) def-roots r qthms seen acc)
+          (bind ((ok bool) (q str)) (match-target-qthm thm qthms "")
+            (if (not ok) (values nil nil (cat "cannot resolve unique theorem for axiom audit in proof file: " thm))
+              (resolve-root-qthms (cdr ms) def-roots r qthms (put seen thm t) (cons q acc))))))))
+
+  ;; Compile proof file + `#print axioms` for targeted theorems against `lp-dir:base` requiring rc=0, zero warnings/sorry, and standard axioms only.
+  (def- run-ctrl-proof-check ((ctx RunCtx) (lp-dir str) (cpath str) (qthms (list str)) (lbl str)) -> (values bool str) (!fs-ro !exec !try)
+    (let* ((slargs (strict-lean-args (MutantSuite-lean-args (RunCtx-suite ctx))))
+           (res (sh/exec-timeout 300 (list (cons "LEAN_PATH" (cat lp-dir ":" (RunCtx-base ctx))))
+                  (append (list (RunCtx-lean ctx)) (append slargs (list cpath))) ""))
+           (out (cat (at res 1) (at res 2))))
+      (if (and (fx= (at res 0) 0) (not (ctrl-has-sorry-or-warn? out))
+               (or (null qthms) (check-refute-axioms-ok? out qthms)))
+        (values t "")
+        (values nil (cat lbl ": " (s/trim out))))))
+
+  ;; Try the clean proof against the fuel-free pruned slice, which is how the kernel rather than any
+  ;; text scan decides whether the proof reaches fueled AlienNative code. A proof that uses a fueled def
+  ;; directly, through a helper, or through a caller simply fails here, and its mutants keep the old guard.
+  (def- try-ctrl-pruned ((ctx RunCtx) (rdir str) (emod str) (cpath str) (qthms (list str)) (old str)
+                         (largs (list str))) -> PrunedCtrl (!fs !exec !try)
+    (bind ((pruned str) (defs (list str)) (changed bool) (ok bool)) (prune-lean-fuel-native old)
+      (if (not (and ok changed)) (make-PrunedCtrl nil nil)
+        (let* ((pdir (sh/path-join rdir "pruned_native"))
+               (pext (sh/path-join pdir (cat emod ".lean")))
+               (pole (sh/path-join pdir (cat emod ".olean"))))
+          (if (not (and (sh/mkdir-p pdir) (sh/write-atomic pext pruned 420))) (make-PrunedCtrl nil nil)
+            (let* ((res (sh/exec-timeout 300 (list (cons "LEAN_PATH" (RunCtx-base ctx)))
+                          (append (list (RunCtx-lean ctx) "-R" pdir) (append largs (list "-o" pole pext))) ""))
+                   (out (cat (at res 1) (at res 2))))
+              (if (not (and (fx= (at res 0) 0) (not (ctrl-has-sorry-or-warn? out)))) (make-PrunedCtrl nil nil)
+                (bind ((pok bool) (_err str))
+                  (run-ctrl-proof-check ctx pdir cpath qthms "pruned AlienNative positive control")
+                  (make-PrunedCtrl pok (if pok defs nil))))))))))
+
+  ;; Verify proof-file compiles cleanly with strict-lean-args, standard axioms on every target theorem, AND passes over native-fuel-sealed clean extractions.
+  ;; Where fuel was sealed, the routine also records whether the pruned slice carried the proof, without letting that answer change the control.
+  (def- check-ctrl-proofs ((ctx RunCtx) (rlist (list str)) (rdirs (map str str)) (ms (list MutantSpec))
+                           (pruned (map str PrunedCtrl)))
+      -> (values bool (map str PrunedCtrl) str) (!fs !exec !try)
+    (if (null rlist) (values t pruned "")
+      (let* ((suite (RunCtx-suite ctx)) (r (car rlist)) (rdir (get-or rdirs r "")) (emod (MutantSuite-extracted-mod suite))
+             (pbody (sh/read-file-or (MutantSuite-proof-file suite) ""))
+             (largs (strict-lean-args (MutantSuite-lean-args suite))))
+        (bind ((tok bool) (all-q (list str)) (esc (list (pair sym str))))
+          (scan-proof-thms-loop (s/split-lines pbody) 0 nil -1 nil nil nil)
+          (if (not tok) (values nil pruned "failed to parse proof file theorem declarations for positive control axiom audit")
+            (bind ((qok bool) (qthms (list str)) (qerr str))
+              (resolve-root-qthms ms (RunCtx-roots ctx) r all-q (make-map) nil)
+              (if (not qok) (values nil pruned qerr)
+                (let* ((cpath (sh/path-join rdir "CtrlProof.lean"))
+                       (cbody (cat pbody "\n" (close-open-scopes esc nil) "\n" (print-axioms-lines qthms nil) "\n")))
+                  (if (not (sh/write-atomic cpath cbody 420))
+                    (values nil pruned "failed to write CtrlProof.lean")
+                    (bind ((ok1 bool) (err1 str))
+                      (run-ctrl-proof-check ctx rdir cpath qthms "positive control proof failed or used non-standard axioms/sorry")
+                      (if (not ok1) (values nil pruned err1)
+                        (let* ((old (sh/read-file-or (sh/path-join rdir (cat emod ".lean")) ""))
+                               (new (seal-lean-fuel-native old)))
+                          (cond
+                            ((or (equal old "") (equal new "")) (values nil pruned "cannot seal AlienNative fuel of positive control extraction"))
+                            ((equal new old) (check-ctrl-proofs ctx (cdr rlist) rdirs ms (put pruned r (make-PrunedCtrl nil nil))))
+                            (t (let* ((sdir (sh/path-join rdir "sealed_native"))
+                                      (sext (sh/path-join sdir (cat emod ".lean")))
+                                      (sole (sh/path-join sdir (cat emod ".olean"))))
+                                 (if (not (and (sh/mkdir-p sdir) (sh/write-atomic sext new 420)))
+                                   (values nil pruned "write sealed AlienNative positive control extraction failed")
+                                   (let* ((sres (sh/exec-timeout 300 (list (cons "LEAN_PATH" (RunCtx-base ctx)))
+                                                  (append (list (RunCtx-lean ctx) "-R" sdir) (append largs (list "-o" sole sext))) ""))
+                                          (sout (cat (at sres 1) (at sres 2))))
+                                     (if (not (and (fx= (at sres 0) 0) (not (ctrl-has-sorry-or-warn? sout))))
+                                       (values nil pruned (cat "compile sealed AlienNative positive control extraction failed: " (s/trim sout)))
+                                       (bind ((ok2 bool) (err2 str))
+                                         (run-ctrl-proof-check ctx sdir cpath qthms
+                                           "positive control proof depends on exhausted fuel (failed on sealed AlienNative extraction)")
+                                         (if ok2 (check-ctrl-proofs ctx (cdr rlist) rdirs ms
+                                             (put pruned r (try-ctrl-pruned ctx rdir emod cpath qthms old largs)))
+                                           (values nil pruned err2)))))))))))))))))))))
 
   ;; Collect valid column-aware ThmSpans for every theorem in thms from span index idx; fails closed if any missing/ambiguous.
   (def- lookup-thm-spans ((thms (list str)) (idx (map str ThmSpan)) (acc (list ThmSpan))) -> (values bool (list ThmSpan))
@@ -1631,36 +2125,43 @@
     (let* ((nc (sh/nproc)) (cap (cond ((fx<= nc 0) 1) ((fx< nc 16) nc) (t 16)))) (cond ((fx< j0 1) 1) ((fx> j0 cap) cap) (t j0))))
   ;; Append `--threads=1` when dispatching >1 concurrent Lean processes so total Lean worker threads stay <= `effective-jobs` (last flag wins).
   (def- lean-par-args ((slargs (list str)) (jw i64)) -> (list str) (if (fx> jw 1) (append slargs (list "--threads=1")) slargs))
-  ;; Build isolated parallel JobSpecs for control oracles (`Oracle.lean`) and refutation relevance (`Refute.lean` + ThmSpans) (Sol H1/H2/M1/M5).
+  ;; Build isolated parallel JobSpecs for control oracles (`Oracle.lean` + `#print axioms`) and refutation relevance (`Refute.lean` + ThmSpans).
   (def- build-ctrl-oracle-jobs ((ctx RunCtx) (jw i64) (odir str) (rdirs (map str str)) (ms (list MutantSpec)) (idx i64)
-                                (ojobs (list any)) (rjobs (list any)) (rids (list str)) (rmeta (list (pair str (list ThmSpan)))))
-      -> (values bool (list any) (list any) (list str) (list (pair str (list ThmSpan))) str) (!fs !try)
-    (if (null ms) (values t (reverse ojobs) (reverse rjobs) (reverse rids) (reverse rmeta) "")
-      (let* ((suite (RunCtx-suite ctx)) (sp (car ms)) (id (MutantSpec-id sp))
+                                (ojobs (list any)) (ometa (list (list str))) (rjobs (list any)) (rids (list str))
+                                (rmeta (list (pair str (list ThmSpan)))))
+      -> (values bool (list any) (list (list str)) (list any) (list str) (list (pair str (list ThmSpan))) str) (!fs !try)
+    (if (null ms) (values t (reverse ojobs) (reverse ometa) (reverse rjobs) (reverse rids) (reverse rmeta) "")
+      (let* ((suite (RunCtx-suite ctx)) (sp (car ms)) (id (MutantSpec-id sp)) (tthm (MutantSpec-target-thm sp))
              (r0 (MutantSpec-roots sp)) (r (if (fx> (len r0) 0) r0 (RunCtx-roots ctx)))
              (rdir (get-or rdirs r "")) (slargs (lean-par-args (strict-lean-args (MutantSuite-lean-args suite)) jw))
              (sub-o (sh/path-join odir (cat "o" (str idx) "_" id))) (opath (sh/path-join sub-o "Oracle.lean"))
-             (obody (cat (MutantSuite-oracle-prefix suite) "\n" (MutantSpec-oracle sp) "\n"))
              (lp (list (cons "LEAN_PATH" (cat rdir ":" (RunCtx-base ctx)))))
              (has-ref (fx> (len (MutantSpec-refute sp)) 0))
              (sub-r (sh/path-join odir (cat "r" (str idx) "_" id))) (rpath (sh/path-join sub-r "Refute.lean"))
              (rbody (if has-ref (cat (MutantSuite-oracle-prefix suite) "\n" (MutantSpec-refute sp) "\n") "")))
-        (if (not (and (sh/mkdir-p sub-o) (sh/write-atomic opath obody 420)))
-          (values nil nil nil nil nil (cat "failed to write control oracle for " id))
-          (let ((oj (vec id (append (list (RunCtx-lean ctx)) (append slargs (list opath))) lp nil 300)))
-            (if (not has-ref)
-              (build-ctrl-oracle-jobs ctx jw odir rdirs (cdr ms) (fx+ idx 1) (cons oj ojobs) rjobs rids rmeta)
-              (bind ((rok bool) (rthms (list str)) (rerr str)) (extract-refute-thms (MutantSpec-refute sp))
-                (if (not rok) (values nil nil nil nil nil (cat "invalid refutation for " id ": " rerr))
-                  (bind ((sok bool) (rspans (list ThmSpan)))
-                    (lookup-thm-spans rthms (index-thm-col-spans (s/split-lines rbody)) nil)
-                    (cond
-                      ((not sok) (values nil nil nil nil nil (cat "refutation theorem span not found for " id)))
-                      ((not (and (sh/mkdir-p sub-r) (sh/write-atomic rpath rbody 420)))
-                       (values nil nil nil nil nil (cat "failed to write control Refute.lean for " id)))
-                      (t (let ((rj (vec id (append (list (RunCtx-lean ctx)) (append slargs (list rpath))) lp nil 300)))
-                           (build-ctrl-oracle-jobs ctx jw odir rdirs (cdr ms) (fx+ idx 1) (cons oj ojobs)
-                             (cons rj rjobs) (cons id rids) (cons (cons rpath rspans) rmeta))))))))))))))
+        (bind ((ook bool) (othms (list str)) (oerr str)) (extract-refute-thms (MutantSpec-oracle sp))
+          (cond
+            ((not ook) (values nil nil nil nil nil nil (cat "invalid control oracle for " id ": " oerr)))
+            ((not (member tthm othms))
+             (values nil nil nil nil nil nil (cat "control oracle for " id " does not declare target theorem " tthm)))
+            (t (let* ((obody (cat (MutantSuite-oracle-prefix suite) "\n" (MutantSpec-oracle sp) "\n"
+                                  (print-axioms-lines othms nil) "\n")))
+                 (if (not (and (sh/mkdir-p sub-o) (sh/write-atomic opath obody 420)))
+                   (values nil nil nil nil nil nil (cat "failed to write control oracle for " id))
+                   (let ((oj (vec id (append (list (RunCtx-lean ctx)) (append slargs (list opath))) lp nil 300)))
+                     (if (not has-ref)
+                       (build-ctrl-oracle-jobs ctx jw odir rdirs (cdr ms) (fx+ idx 1) (cons oj ojobs) (cons othms ometa) rjobs rids rmeta)
+                       (bind ((rok bool) (rthms (list str)) (rerr str)) (extract-refute-thms (MutantSpec-refute sp))
+                         (if (not rok) (values nil nil nil nil nil nil (cat "invalid refutation for " id ": " rerr))
+                           (bind ((sok bool) (rspans (list ThmSpan)))
+                             (lookup-thm-spans rthms (index-thm-col-spans (s/split-lines rbody)) nil)
+                             (cond
+                               ((not sok) (values nil nil nil nil nil nil (cat "refutation theorem span not found for " id)))
+                               ((not (and (sh/mkdir-p sub-r) (sh/write-atomic rpath rbody 420)))
+                                (values nil nil nil nil nil nil (cat "failed to write control Refute.lean for " id)))
+                               (t (let ((rj (vec id (append (list (RunCtx-lean ctx)) (append slargs (list rpath))) lp nil 300)))
+                                    (build-ctrl-oracle-jobs ctx jw odir rdirs (cdr ms) (fx+ idx 1) (cons oj ojobs) (cons othms ometa)
+                                      (cons rj rjobs) (cons id rids) (cons (cons rpath rspans) rmeta))))))))))))))))))
 
   ;; Verify parallel result count & exact IDs BEFORE consuming any entries (Sol M3).
   (def- check-par-ids-loop ((ids (list str)) (res (list any))) -> (values bool str)
@@ -1670,13 +2171,13 @@
   ;; Verify exact count and IDs for PrepItem list against sh/run-parallel results (Sol M3).
   (def- prep-ids ((ps (list PrepItem)) (acc (list str))) -> (list str)
     (if (null ps) (reverse acc) (prep-ids (cdr ps) (cons (MutantSpec-id (PrepItem-spec (car ps))) acc))))
-  ;; Check positive-control oracle results requiring rc == 0 AND zero sorry/warnings (Sol H2/M3).
-  (def- verify-ctrl-oracle-loop ((ids (list str)) (res (list any))) -> (values bool str)
+  ;; Check positive-control oracle results requiring rc == 0, zero sorry/warnings, AND standard kernel axioms only (blocks native_decide / warn.sorry false).
+  (def- verify-ctrl-oracle-loop ((ids (list str)) (res (list any)) (ometa (list (list str)))) -> (values bool str)
     (if (null ids) (values t "")
-      (let* ((id (car ids)) (r (car res)) (out (cat (str (at r 2)) (str (at r 3)))))
-        (if (and (fx= (at r 1) 0) (not (ctrl-has-sorry-or-warn? out)))
-          (verify-ctrl-oracle-loop (cdr ids) (cdr res))
-          (values nil (cat "positive control oracle failed or emitted sorry/warning for " id " (rc=" (str (at r 1)) "): " (s/trim out)))))))
+      (let* ((id (car ids)) (r (car res)) (thms (car ometa)) (out (cat (str (at r 2)) (str (at r 3)))))
+        (if (and (fx= (at r 1) 0) (not (ctrl-has-sorry-or-warn? out)) (check-refute-axioms-ok? out thms))
+          (verify-ctrl-oracle-loop (cdr ids) (cdr res) (cdr ometa))
+          (values nil (cat "positive control oracle failed or used non-standard axioms/sorry for " id " (rc=" (str (at r 1)) "): " (s/trim out)))))))
   ;; Check control refutation relevance requiring rc == 1 AND clean proof error inside designated Refute.lean ThmSpan (Sol H1/M1/M5).
   (def- verify-ctrl-refute-loop ((ids (list str)) (res (list any)) (rmeta (list (pair str (list ThmSpan))))) -> (values bool str)
     (if (null ids) (values t "")
@@ -1686,8 +2187,9 @@
           (values nil (cat "refutation relevance (must fail inside refutation theorem on unmutated control) failed for "
                            id " (rc=" (str (at r 1)) "): " (s/trim out)))))))
   ;; Verify control oracles after exact ID/count validation (Sol H2/M3).
-  (def- verify-ctrl-oracles ((ids (list str)) (res (list any))) -> (values bool str)
-    (bind ((ok bool) (err str)) (check-par-ids-loop ids res) (if (not ok) (values nil (cat "positive control oracle " err)) (verify-ctrl-oracle-loop ids res))))
+  (def- verify-ctrl-oracles ((ids (list str)) (res (list any)) (ometa (list (list str)))) -> (values bool str)
+    (bind ((ok bool) (err str)) (check-par-ids-loop ids res)
+      (if (not ok) (values nil (cat "positive control oracle " err)) (verify-ctrl-oracle-loop ids res ometa))))
   ;; Verify control refutation relevance after exact ID/count validation (Sol M1/M3/M5).
   (def- verify-ctrl-refutes ((ids (list str)) (res (list any)) (rmeta (list (pair str (list ThmSpan))))) -> (values bool str)
     (bind ((ok bool) (err str)) (check-par-ids-loop ids res) (if (not ok) (values nil (cat "refutation relevance " err)) (verify-ctrl-refute-loop ids res rmeta))))
@@ -1704,8 +2206,58 @@
         (if (and (fx= (at r 0) 0) (not (ctrl-has-sorry-or-warn? out)))
           (compile-prelude-mods ctx pdir base largs (cdr mods))
           (values nil (cat "positive control " nm " failed: " out))))))
+  ;; Build fuel-sealed control extractions for every distinct root whose clean extraction contains fueled defs (fail-closed on unreadable/empty).
+  (def- build-sealed-ctrl-extractions ((ctx RunCtx) (rlist (list str)) (rdirs (map str str)) (sdirs (map str str)))
+      -> (values bool (map str str) str) (!fs !exec !try)
+    (if (null rlist) (values t sdirs "")
+      (let* ((suite (RunCtx-suite ctx)) (r (car rlist)) (rdir (get-or rdirs r ""))
+             (emod (MutantSuite-extracted-mod suite)) (largs (strict-lean-args (MutantSuite-lean-args suite)))
+             (old (sh/read-file-or (sh/path-join rdir (cat emod ".lean")) ""))
+             (new (seal-lean-fuel old)))
+        (cond
+          ((or (equal old "") (equal new "")) (values nil sdirs "cannot seal fuel of positive control extraction"))
+          ((equal new old) (build-sealed-ctrl-extractions ctx (cdr rlist) rdirs sdirs))
+          (t (let* ((sdir (sh/path-join rdir "sealed"))
+                    (sext (sh/path-join sdir (cat emod ".lean")))
+                    (sole (sh/path-join sdir (cat emod ".olean"))))
+               (if (not (and (sh/mkdir-p sdir) (sh/write-atomic sext new 420)))
+                 (values nil sdirs "write sealed positive control extraction failed")
+                 (let* ((res (sh/exec-timeout 300 (list (cons "LEAN_PATH" (RunCtx-base ctx)))
+                               (append (list (RunCtx-lean ctx) "-R" sdir) (append largs (list "-o" sole sext))) ""))
+                        (out (cat (at res 1) (at res 2))))
+                   (if (and (fx= (at res 0) 0) (not (ctrl-has-sorry-or-warn? out)))
+                     (build-sealed-ctrl-extractions ctx (cdr rlist) rdirs (put sdirs r sdir))
+                     (values nil sdirs (cat "compile sealed positive control extraction failed: " (s/trim out))))))))))))
+  ;; Build parallel JobSpecs checking every fueled-root positive control oracle against its fuel-sealed clean extraction.
+  (def- build-sealed-ctrl-oracle-jobs ((ctx RunCtx) (jw i64) (odir str) (sdirs (map str str)) (ms (list MutantSpec))
+                                       (ometa (list (list str))) (idx i64) (sjobs (list any)) (sids (list str)) (smeta (list (list str))))
+      -> (values (list any) (list str) (list (list str)))
+    (if (null ms) (values (reverse sjobs) (reverse sids) (reverse smeta))
+      (let* ((suite (RunCtx-suite ctx)) (sp (car ms)) (id (MutantSpec-id sp)) (thms (car ometa))
+             (r0 (MutantSpec-roots sp)) (r (if (fx> (len r0) 0) r0 (RunCtx-roots ctx))))
+        (if (not (has sdirs r))
+          (build-sealed-ctrl-oracle-jobs ctx jw odir sdirs (cdr ms) (cdr ometa) (fx+ idx 1) sjobs sids smeta)
+          (let* ((sdir (get-or sdirs r ""))
+                 (slargs (lean-par-args (strict-lean-args (MutantSuite-lean-args suite)) jw))
+                 (opath (sh/path-join (sh/path-join odir (cat "o" (str idx) "_" id)) "Oracle.lean"))
+                 (lp (list (cons "LEAN_PATH" (cat sdir ":" (RunCtx-base ctx)))))
+                 (sj (vec id (append (list (RunCtx-lean ctx)) (append slargs (list opath))) lp nil 300)))
+            (build-sealed-ctrl-oracle-jobs ctx jw odir sdirs (cdr ms) (cdr ometa) (fx+ idx 1)
+              (cons sj sjobs) (cons id sids) (cons thms smeta)))))))
+  ;; Confirm every positive-control inline oracle also passes with standard axioms once exhausted fuel arms of clean extractions are opaque.
+  (def- confirm-sealed-ctrl-oracles ((ctx RunCtx) (jw i64) (odir str) (rlist (list str))
+                                      (rdirs (map str str)) (ms (list MutantSpec)) (ometa (list (list str))))
+      -> (values bool str) (!io !fs !exec !actors !try)
+    (bind ((sok bool) (sdirs (map str str)) (serr str)) (build-sealed-ctrl-extractions ctx rlist rdirs (make-map))
+      (if (not sok) (values nil serr)
+        (bind ((sjobs (list any)) (sids (list str)) (smeta (list (list str))))
+          (build-sealed-ctrl-oracle-jobs ctx jw odir sdirs ms ometa 0 nil nil nil)
+          (if (null sjobs) (values t "")
+            (bind ((vok bool) (verr str)) (verify-ctrl-oracles sids (sh/run-parallel jw sjobs) smeta)
+              (if vok (values t "")
+                (values nil (cat "positive control oracle depends on exhausted fuel (failed on sealed extraction): " verr)))))))))
   ;; Execute positive control on unmutated source via exact mutant pipeline + isolated per-oracle & refutation-relevance checks.
-  (def- run-positive-control ((ctx RunCtx) (ms (list MutantSpec))) -> (values bool (map str (map str str)) str) (!io !fs !exec !actors !try)
+  (def- run-positive-control ((ctx RunCtx) (ms (list MutantSpec))) -> (values bool (map str (map str str)) (map str PrunedCtrl) str) (!io !fs !exec !actors !try)
     (let* ((suite (RunCtx-suite ctx)) (base (RunCtx-base ctx)) (largs (strict-lean-args (MutantSuite-lean-args suite)))
            (clib (sh/path-join base "ctrl_lib")) (src-dir (sh/dirname (MutantSuite-source suite)))
            (pdir (sh/dirname (MutantSuite-prelude suite)))
@@ -1716,38 +2268,41 @@
                     (append (if need-t (list (cons "AlienTypedPrelude" (sh/path-join pdir "AlienTypedPrelude.lean"))) nil)
                             (if need-s (list (cons "AlienSimp" (sh/path-join pdir "AlienSimp.lean"))) nil)))))
       (bind ((pok0 bool) (perr0 str)) (compile-prelude-mods ctx pdir base largs pmods)
-        (if (not pok0) (values nil (make-map) perr0)
+        (if (not pok0) (values nil (make-map) (make-map) perr0)
         (bind ((dok bool) (def-rel str) (derr str)) (canonical-mlib-dest (MutantSuite-source suite) t)
-          (if (not dok) (values nil (make-map) derr)
+          (if (not dok) (values nil (make-map) (make-map) derr)
             (bind ((cok bool) (cerr str))
               (if (sh/mkdir-p clib)
                 (copy-files-checked (tag-copy-files (MutantSuite-source suite) (MutantSuite-copy-libs suite) nil) src-dir clib (make-map))
                 (values nil "mkdir ctrl_lib failed"))
               (if (or (not cok) (not (stage-imported-libs (list def-rel) src-dir clib)))
-                (values nil (make-map) (if cok "stage imported libs failed in ctrl_lib" cerr))
+                (values nil (make-map) (make-map) (if cok "stage imported libs failed in ctrl_lib" cerr))
                 (let ((rlist (collect-distinct-roots ms (RunCtx-roots ctx) (make-map) nil)) (entry (sh/path-join clib def-rel)))
-                  (if (null rlist) (values nil (make-map) "missing extraction roots")
+                  (if (null rlist) (values nil (make-map) (make-map) "missing extraction roots")
                     (bind ((bok bool) (csigs (map str (map str str))) (rdirs (map str str)) (berr str))
                       (build-control-extractions ctx clib entry rlist 0 (make-map) (make-map))
                       (cond
-                        ((not bok) (values nil csigs berr))
+                        ((not bok) (values nil csigs (make-map) berr))
                         ((not (RunCtx-oracle-p ctx))
-                         (bind ((pok bool) (perr str)) (check-ctrl-proofs ctx rlist rdirs)
-                           (if pok (values t csigs "") (values nil csigs perr))))
+                         (bind ((pok bool) (pruned (map str PrunedCtrl)) (perr str))
+                           (check-ctrl-proofs ctx rlist rdirs ms (make-map))
+                           (if pok (values t csigs pruned "") (values nil csigs pruned perr))))
                         (t (let ((odir (sh/path-join base "ctrl_oracles")))
-                             (if (not (sh/mkdir-p odir)) (values nil csigs "mkdir ctrl_oracles failed")
+                             (if (not (sh/mkdir-p odir)) (values nil csigs (make-map) "mkdir ctrl_oracles failed")
                                (let ((jw (effective-jobs (RunOpts-jobs (RunCtx-opts ctx)))))
-                                 (bind ((jok bool) (ojobs (list any)) (rjobs (list any)) (rids (list str))
+                                 (bind ((jok bool) (ojobs (list any)) (ometa (list (list str))) (rjobs (list any)) (rids (list str))
                                         (rmeta (list (pair str (list ThmSpan)))) (jerr str))
-                                   (build-ctrl-oracle-jobs ctx jw odir rdirs ms 0 nil nil nil nil)
-                                   (if (not jok) (values nil csigs jerr)
+                                   (build-ctrl-oracle-jobs ctx jw odir rdirs ms 0 nil nil nil nil nil)
+                                   (if (not jok) (values nil csigs (make-map) jerr)
                                      (let ((ores (sh/run-parallel jw ojobs)))
-                                       (bind ((vok bool) (verr str)) (verify-ctrl-oracles (spec-ids ms nil) ores)
-                                         (cond ((not vok) (values nil csigs verr))
-                                               ((null rjobs) (values t csigs ""))
-                                               (t (bind ((rok bool) (rerr str))
-                                                    (verify-ctrl-refutes rids (sh/run-parallel jw rjobs) rmeta)
-                                                    (if rok (values t csigs "") (values nil csigs rerr)))))))))))))))))))))))))
+                                       (bind ((vok bool) (verr str)) (verify-ctrl-oracles (spec-ids ms nil) ores ometa)
+                                         (if (not vok) (values nil csigs (make-map) verr)
+                                           (bind ((svok bool) (sverr str)) (confirm-sealed-ctrl-oracles ctx jw odir rlist rdirs ms ometa)
+                                             (cond ((not svok) (values nil csigs (make-map) sverr))
+                                                   ((null rjobs) (values t csigs (make-map) ""))
+                                                   (t (bind ((rok bool) (rerr str))
+                                                        (verify-ctrl-refutes rids (sh/run-parallel jw rjobs) rmeta)
+                                                        (if rok (values t csigs (make-map) "") (values nil csigs (make-map) rerr)))))))))))))))))))))))))))
 
   ;; Prepare isolated scratch workspace for every mutant with transitive regular-file import staging & column-aware ThmSpans (Sol H1/M1).
   (def- prep-workspaces ((dir str) (ctx RunCtx) (pidx (map str ThmSpan)) (ms (list MutantSpec)) (idx i64)
@@ -1793,21 +2348,35 @@
   (def- print-axioms-lines ((thms (list str)) (acc (list str))) -> str
     (if (null thms) (string-join (reverse acc) "\n") (print-axioms-lines (cdr thms) (cons (cat "#print axioms " (car thms)) acc))))
 
-  ;; Build sh/run-parallel JobSpec list for stage ('expand, 'extract, 'olean, 'proof, 'refute) (Sol M1/H4).
+  ;; Build sh/run-parallel JobSpec list for a stage, including the sealed refutation and pruned replay pairs.
   (def- build-jobs ((kind sym) (ctx RunCtx) (jw i64) (preps (list PrepItem)) (acc (list any))) -> (list any)
     (if (null preps) (reverse acc)
       (let* ((suite (RunCtx-suite ctx)) (p (car preps)) (id (MutantSpec-id (PrepItem-spec p)))
              (mdir (PrepItem-mdir p)) (moln (PrepItem-moln p)) (emod (MutantSuite-extracted-mod suite))
              (exp (sh/path-join mdir (cat emod ".expanded.aln"))) (ext (sh/path-join mdir (cat emod ".lean")))
              (oln (sh/path-join moln (cat emod ".olean"))) (lp (list (cons "LEAN_PATH" (cat moln ":" (RunCtx-base ctx)))))
+             (sdir (sh/path-join mdir "sealed")) (sext (sh/path-join sdir (cat emod ".lean")))
+             (soln (sh/path-join sdir (cat emod ".olean"))) (slp (list (cons "LEAN_PATH" (cat sdir ":" (RunCtx-base ctx)))))
+             (pdir (sh/path-join mdir "pruned_native")) (pext (sh/path-join pdir (cat emod ".lean")))
+             (poln (sh/path-join pdir (cat emod ".olean"))) (plp (list (cons "LEAN_PATH" (cat pdir ":" (RunCtx-base ctx)))))
              (largs (MutantSuite-lean-args suite)) (slargs (lean-par-args (strict-lean-args largs) jw)) (lb (RunCtx-lean ctx))
              (job (cond
                     ((eq kind 'expand) (vec id (append (list (RunCtx-alien ctx) "--expand-macros") (append (MutantSuite-expand-args suite)
                       (list "--file" (PrepItem-entry p) "--lib-dir" (PrepItem-mlib p) "--out" exp))) nil nil 120))
                     ((eq kind 'extract) (vec id (append (list (RunCtx-alen ctx) "--file" exp "--roots" (PrepItem-roots p) "--module" emod)
-                      (append (extract-cli-args (MutantSuite-extract-args suite) nil) (list "--out" ext))) nil nil 120))
+                      (append (extract-cli-args (MutantSuite-extract-args suite)) (list "--out" ext))) nil nil 120))
                     ((eq kind 'olean) (vec id (append (list lb "-R" mdir) (append slargs (list "-o" oln ext))) lp nil 300))
                     ((eq kind 'proof) (vec id (append (list lb) (append slargs (list (PrepItem-proof-path p)))) lp nil 300))
+                    ((eq kind 'sealed-olean)
+                     (vec id (append (list lb "-R" sdir) (append slargs (list "-o" soln sext)))
+                          (list (cons "LEAN_PATH" (RunCtx-base ctx))) nil 300))
+                    ((eq kind 'sealed-refute)
+                     (vec id (append (list lb) (append slargs (list (sh/path-join mdir "Refute.lean")))) slp nil 300))
+                    ((eq kind 'pruned-olean)
+                     (vec id (append (list lb "-R" pdir) (append slargs (list "-o" poln pext)))
+                          (list (cons "LEAN_PATH" (RunCtx-base ctx))) nil 300))
+                    ((eq kind 'pruned-proof)
+                     (vec id (append (list lb) (append slargs (list (PrepItem-proof-path p)))) plp nil 300))
                     (t (vec id (append (list lb) (append slargs (list (sh/path-join mdir "Refute.lean")))) lp nil 300)))))
         (build-jobs kind ctx jw (cdr preps) (cons job acc)))))
 
@@ -1853,29 +2422,47 @@
         (let* ((pdir (sh/dirname proof-file)) (rd (xa-try (lambda () -> (list str) (sys-readdir pdir))))
                (ents (if (eq (at rd 0) 'ok) (at rd 1) nil)))
           (cons pbody (read-sibling-lean-loop pdir (sh/basename proof-file) (cat emod ".lean") ents nil))))))
-  ;; Verify every mutated extraction preserved all control `def` names AND full header signatures (Opus M2/Sol H2/Opus L1).
-  (def- check-extracted-sigs-stage ((ctx RunCtx) (ptexts (list str)) (preps (list PrepItem)) (ms-map (map str i64))
-                                    (outs (map str MutantOutcome)) (next (list PrepItem)))
-      -> (values (list PrepItem) (map str MutantOutcome)) (!fs-ro !try)
-    (if (null preps) (values (reverse next) outs)
-      (let* ((p (car preps)) (sp (PrepItem-spec p)) (id (MutantSpec-id sp)) (emod (MutantSuite-extracted-mod (RunCtx-suite ctx)))
+  ;; Verify every mutated extraction preserved all control `def` names AND full header signatures. `nchk`
+  ;; carries whether the shared proof texts name `AlienNative`, resolved by the first native mismatch that
+  ;; needs it and reused after that; oracle texts belong to one mutant, so they never enter it.
+  (def- check-extracted-sigs-stage ((ctx RunCtx) (ptexts (list str)) (nchk i64) (preps (list PrepItem)) (ms-map (map str i64))
+                                    (outs (map str MutantOutcome)) (next (list PrepItem))) -> (values (list PrepItem) (map str MutantOutcome)) (!fs-ro !try)
+    (if (null preps)
+      (values (reverse next) outs)
+      (let* ((p (car preps))
+             (sp (PrepItem-spec p))
+             (id (MutantSpec-id sp))
+             (emod (MutantSuite-extracted-mod (RunCtx-suite ctx)))
              (ext (sh/path-join (PrepItem-mdir p) (cat emod ".lean")))
              (ctrl (get-or (RunCtx-ctrl-sigs ctx) (PrepItem-roots p) (make-map)))
-             (pts (if (RunCtx-oracle-p ctx) (list (sh/read-file-or (PrepItem-proof-path p) "") (MutantSpec-refute sp)) ptexts))
-             (diffs (diff-extracted-sigs-for-proof ctrl (extract-lean-def-sigs (sh/read-file-or ext "")) pts)))
-        (if (null diffs) (check-extracted-sigs-stage ctx ptexts (cdr preps) ms-map outs (cons p next))
-          (check-extracted-sigs-stage ctx ptexts (cdr preps) ms-map
-            (put outs id (make-MutantOutcome id (MutantSpec-target-thm sp) "infra_error" (get-or ms-map id 0)
-                           (cat "mutated extraction signature mismatch: " (string-join diffs ", ")))) next)))))
+             (own
+               (cond
+                 ((RunCtx-oracle-p ctx)
+                  (list (sh/read-file-or (PrepItem-proof-path p) "") (MutantSpec-refute sp)))
+                 ((fx> (len (MutantSpec-refute sp)) 0) (list (MutantSpec-refute sp)))
+                 (t nil)))
+             (shared (if (RunCtx-oracle-p ctx) nil ptexts))
+             (pts (append own shared)))
+        (bind ((diffs (list str)) (n2 i64))
+          (diff-sigs-for-suited-proof ctrl (extract-lean-def-sigs (sh/read-file-or ext "")) pts own shared nchk)
+          (if (null diffs) (check-extracted-sigs-stage ctx ptexts n2 (cdr preps) ms-map outs (cons p next))
+            (check-extracted-sigs-stage ctx ptexts n2 (cdr preps) ms-map
+              (put outs id (make-MutantOutcome id (MutantSpec-target-thm sp) "infra_error" (get-or ms-map id 0)
+                             (cat "mutated extraction signature mismatch: " (string-join diffs ", ")))) next))))))
 
   ;; Walk verified proof/oracle results requiring exact rc == 1, clean target-span diagnostic, and preserving kill snippets.
   (def- collect-proof-loop ((ctx RunCtx) (preps (list PrepItem)) (res (list any)) (ms-map (map str i64))
-                            (outs (map str MutantOutcome)) (refs (list PrepItem)) (snips (map str str)))
-      -> (values (list PrepItem) (map str i64) (map str MutantOutcome) (map str str)) (!fs !try)
-    (if (null preps) (values (reverse refs) ms-map outs snips)
-      (let* ((p (car preps)) (r (car res)) (sp (PrepItem-spec p)) (id (MutantSpec-id sp))
-             (thm (MutantSpec-target-thm sp)) (rc (at r 1))
-             (tot (fx+ (get-or ms-map id 0) (at r 4))) (ms2 (put ms-map id tot))
+                            (outs (map str MutantOutcome)) (refs (list PrepItem)) (snips (map str str))) -> (values (list PrepItem) (map str i64) (map str MutantOutcome) (map str str)) (!fs !try)
+    (if (null preps)
+      (values (reverse refs) ms-map outs snips)
+      (let* ((p (car preps))
+             (r (car res))
+             (sp (PrepItem-spec p))
+             (id (MutantSpec-id sp))
+             (thm (MutantSpec-target-thm sp))
+             (rc (at r 1))
+             (tot (fx+ (get-or ms-map id 0) (at r 4)))
+             (ms2 (put ms-map id tot))
              (diag (cat (str (at r 2)) (str (at r 3))))
              (spn (PrepItem-span p))
              (snip (diag-hit-col-snippet diag (PrepItem-proof-path p) spn)))
@@ -1895,9 +2482,41 @@
              (if ok (collect-proof-loop ctx (cdr preps) (cdr res) ms2 outs (cons p refs) (put snips id snip))
                (collect-proof-loop ctx (cdr preps) (cdr res) ms2
                  (put outs id (make-MutantOutcome id thm "infra_error" tot "failed to write Refute.lean")) refs snips))))
-          (t (collect-proof-loop ctx (cdr preps) (cdr res) ms2
-               (put outs id (make-MutantOutcome id thm "killed" tot (cat "killed in " thm ": " snip))) refs snips))))))
+          (t
+           (let* ((emod (MutantSuite-extracted-mod (RunCtx-suite ctx)))
+                  (mext (sh/read-file-or (sh/path-join (PrepItem-mdir p) (cat emod ".lean")) "")))
+             (if (RunCtx-oracle-p ctx)
+               (let ((msea (seal-lean-fuel mext)))
+                 (if (or (equal mext "") (equal msea "") (not (equal msea mext)))
+                   (collect-proof-loop ctx (cdr preps) (cdr res) ms2
+                     (put outs id (make-MutantOutcome id thm "infra_error" tot
+                       "inline-oracle kill on fueled extraction requires a sealed constructive refutation")) refs snips)
+                   (collect-proof-loop ctx (cdr preps) (cdr res) ms2
+                     (put outs id (make-MutantOutcome id thm "killed" tot (cat "killed in " thm ": " snip))) refs snips)))
+               (let* ((ptxt (sh/read-file-or (PrepItem-proof-path p) ""))
+                      (nsea (seal-lean-fuel-native mext))
+                      (ctrl (get-or (RunCtx-ctrl-pruned ctx) (PrepItem-roots p) (make-PrunedCtrl nil nil))))
+                 (cond
+                   ((and (s/contains ptxt "AlienNative") (PrunedCtrl-ok ctrl)
+                         (not (equal mext "")) (not (equal nsea "")) (not (equal nsea mext)))
+                    (collect-proof-loop ctx (cdr preps) (cdr res) ms2 outs (cons p refs) snips))
+                   ((and (s/contains ptxt "AlienNative")
+                         (or (equal mext "") (equal nsea "") (not (equal nsea mext))))
+                    (collect-proof-loop ctx (cdr preps) (cdr res) ms2
+                      (put outs id (make-MutantOutcome id thm "infra_error" tot
+                        "proof-file kill on fueled AlienNative extraction requires inline-oracle mode with a sealed constructive refutation")) refs snips))
+                   (t
+                    (collect-proof-loop ctx (cdr preps) (cdr res) ms2
+                      (put outs id (make-MutantOutcome id thm "killed" tot
+                        (cat "diagnostic proof kill (no constructive refutation) in " thm ": " snip))) refs snips)))))))))))
 
+  ;; Separate refutation work from pruned candidates, which are exactly the items carrying no refutation.
+  (def- split-proof-todo ((preps (list PrepItem)) (refs (list PrepItem)) (prunes (list PrepItem))) -> (values (list PrepItem) (list PrepItem))
+    (cond
+      ((null preps) (values (reverse refs) (reverse prunes)))
+      ((fx> (len (MutantSpec-refute (PrepItem-spec (car preps)))) 0)
+       (split-proof-todo (cdr preps) (cons (car preps) refs) prunes))
+      (t (split-proof-todo (cdr preps) refs (cons (car preps) prunes)))))
   ;; Pre-validate exact parallel count + IDs BEFORE classifying proof/oracle results (Sol M3).
   (def- collect-proof-stage ((ctx RunCtx) (preps (list PrepItem)) (res (list any))
                              (ms-map (map str i64)) (outs (map str MutantOutcome)))
@@ -1905,24 +2524,148 @@
     (bind ((ok bool) (err str)) (check-par-ids-loop (prep-ids preps nil) res)
       (if (not ok) (values nil ms-map (fail-remaining preps (cat "proof " err) outs) (make-map))
         (collect-proof-loop ctx preps res ms-map outs nil (make-map)))))
-  ;; Walk verified refutation results preserving proof kill snippet alongside axiom-checked refutation status (Sol L1).
+  ;; Walk verified refutation results preserving proof kill snippet and collecting killed items for sealed-fuel check (Sol L1).
   (def- collect-refute-loop ((preps (list PrepItem)) (res (list any)) (ms-map (map str i64))
-                             (snips (map str str)) (outs (map str MutantOutcome))) -> (map str MutantOutcome)
+                             (snips (map str str)) (outs (map str MutantOutcome)) (passed (list PrepItem)))
+      -> (values (list PrepItem) (map str i64) (map str MutantOutcome))
+    (if (null preps) (values (reverse passed) ms-map outs)
+      (let* ((p (car preps)) (r (car res)) (sp (PrepItem-spec p)) (id (MutantSpec-id sp))
+             (thm (MutantSpec-target-thm sp)) (tot (fx+ (get-or ms-map id 0) (at r 4)))
+             (ms2 (put ms-map id tot)) (out (cat (str (at r 2)) (str (at r 3))))
+             (sn (get-or snips id "")) (ok (and (fx= (at r 1) 0) (check-refute-axioms-ok? out (PrepItem-ref-thms p)))))
+        (collect-refute-loop (cdr preps) (cdr res) ms2 snips
+          (put outs id (if ok
+                         (make-MutantOutcome id thm "killed" tot (cat "killed in " thm " + refutation proved: " sn))
+                         (make-MutantOutcome id thm "infra_error" tot
+                           (cat "refutation failed or used non-standard axioms/sorry: " (s/trim out)))))
+          (if ok (cons p passed) passed)))))
+  ;; Pre-validate exact parallel count + IDs BEFORE classifying constructive refutation results (Sol M3).
+  (def- collect-refute-stage ((preps (list PrepItem)) (res (list any)) (ms-map (map str i64))
+                              (snips (map str str)) (outs (map str MutantOutcome)))
+      -> (values (list PrepItem) (map str i64) (map str MutantOutcome))
+    (bind ((ok bool) (err str)) (check-par-ids-loop (prep-ids preps nil) res)
+      (if (not ok) (values nil ms-map (fail-remaining preps (cat "refutation " err) outs))
+        (collect-refute-loop preps res ms-map snips outs nil))))
+  ;; Write in-place fuel-sealed extractions for refutation kills whose module contains fueled defs.
+  (def- prep-sealed-refutes ((ctx RunCtx) (preps (list PrepItem)) (ms-map (map str i64))
+                             (outs (map str MutantOutcome)) (next (list PrepItem)))
+      -> (values (list PrepItem) (map str MutantOutcome)) (!fs !fs-ro !try)
+    (if (null preps) (values (reverse next) outs)
+      (let* ((p (car preps)) (sp (PrepItem-spec p)) (id (MutantSpec-id sp)) (thm (MutantSpec-target-thm sp))
+             (emod (MutantSuite-extracted-mod (RunCtx-suite ctx)))
+             (old (sh/read-file-or (sh/path-join (PrepItem-mdir p) (cat emod ".lean")) ""))
+             (new (seal-lean-fuel old)) (sdir (sh/path-join (PrepItem-mdir p) "sealed")))
+        (cond
+          ((or (equal old "") (equal new ""))
+           (prep-sealed-refutes ctx (cdr preps) ms-map
+             (put outs id (make-MutantOutcome id thm "infra_error" (get-or ms-map id 0)
+                            "cannot seal fuel of mutated extraction")) next))
+          ((equal new old) (prep-sealed-refutes ctx (cdr preps) ms-map outs next))
+          ((and (sh/mkdir-p sdir)
+                (sh/write-atomic (sh/path-join sdir (cat emod ".lean")) new 420))
+           (prep-sealed-refutes ctx (cdr preps) ms-map outs (cons p next)))
+          (t (prep-sealed-refutes ctx (cdr preps) ms-map
+               (put outs id (make-MutantOutcome id thm "infra_error" (get-or ms-map id 0)
+                              "cannot seal fuel of mutated extraction")) next))))))
+  ;; Confirm every fueled refutation still holds with standard axioms once exhausted fuel arms are opaque.
+  (def- collect-sealed-refute-loop ((preps (list PrepItem)) (res (list any)) (ms-map (map str i64))
+                                    (snips (map str str)) (outs (map str MutantOutcome))) -> (map str MutantOutcome)
     (if (null preps) outs
       (let* ((p (car preps)) (r (car res)) (sp (PrepItem-spec p)) (id (MutantSpec-id sp))
              (thm (MutantSpec-target-thm sp)) (tot (fx+ (get-or ms-map id 0) (at r 4)))
              (out (cat (str (at r 2)) (str (at r 3)))) (sn (get-or snips id "")))
-        (collect-refute-loop (cdr preps) (cdr res) ms-map snips
+        (collect-sealed-refute-loop (cdr preps) (cdr res) ms-map snips
           (put outs id (if (and (fx= (at r 1) 0) (check-refute-axioms-ok? out (PrepItem-ref-thms p)))
                          (make-MutantOutcome id thm "killed" tot (cat "killed in " thm " + refutation proved: " sn))
                          (make-MutantOutcome id thm "infra_error" tot
-                           (cat "refutation failed or used non-standard axioms/sorry: " (s/trim out)))))))))
-  ;; Pre-validate exact parallel count + IDs BEFORE classifying constructive refutation results (Sol M3).
-  (def- collect-refute-stage ((preps (list PrepItem)) (res (list any)) (ms-map (map str i64))
-                              (snips (map str str)) (outs (map str MutantOutcome))) -> (map str MutantOutcome)
-    (bind ((ok bool) (err str)) (check-par-ids-loop (prep-ids preps nil) res)
-      (if (not ok) (fail-remaining preps (cat "refutation " err) outs)
-        (collect-refute-loop preps res ms-map snips outs))))
+                           (cat "refutation depends on exhausted fuel (failed on sealed extraction): " (s/trim out)))))))))
+  ;; Pre-validate parallel count + IDs and confirm fueled refutations over sealed extractions.
+  (def- confirm-sealed-refutes ((ctx RunCtx) (preps (list PrepItem)) (ms-map (map str i64))
+                                (snips (map str str)) (outs (map str MutantOutcome)))
+      -> (map str MutantOutcome) (!io !fs !fs-ro !exec !actors !try)
+    (if (null preps) outs
+      (bind ((p6 (list PrepItem)) (o6 (map str MutantOutcome))) (prep-sealed-refutes ctx preps ms-map outs nil)
+        (if (null p6) o6
+          (bind ((p7 (list PrepItem)) (m7 (map str i64)) (o7 (map str MutantOutcome)))
+            (collect-ok-stage "compile sealed extraction" p6 (run-par 'sealed-olean ctx p6) ms-map o6)
+            (if (null p7) o7
+              (let ((sres (run-par 'sealed-refute ctx p7)))
+                (bind ((ok bool) (err str)) (check-par-ids-loop (prep-ids p7 nil) sres)
+                  (if (not ok) (fail-remaining p7 (cat "sealed refutation " err) o7)
+                    (collect-sealed-refute-loop p7 sres m7 snips o7))))))))))
+  ;; Write each mutant's pruned slice once pruning succeeds and the surviving defs still match the control.
+  ;; Exact equality matters in both directions, because a lost def would turn into an unknown name and a
+  ;; gained def would mean the slice no longer describes what the clean proof was checked against.
+  (def- prep-pruned-replays ((ctx RunCtx) (preps (list PrepItem)) (ms-map (map str i64))
+                             (outs (map str MutantOutcome)) (next (list PrepItem)))
+      -> (values (list PrepItem) (map str MutantOutcome)) (!fs !try)
+    (if (null preps) (values (reverse next) outs)
+      (let* ((p (car preps)) (sp (PrepItem-spec p)) (id (MutantSpec-id sp)) (thm (MutantSpec-target-thm sp))
+             (emod (MutantSuite-extracted-mod (RunCtx-suite ctx)))
+             (mext (sh/read-file-or (sh/path-join (PrepItem-mdir p) (cat emod ".lean")) ""))
+             (ctrl (get-or (RunCtx-ctrl-pruned ctx) (PrepItem-roots p) (make-PrunedCtrl nil nil)))
+             (pdir (sh/path-join (PrepItem-mdir p) "pruned_native")))
+        (bind ((pruned str) (defs (list str)) (changed bool) (ok bool)) (prune-lean-fuel-native mext)
+          (cond
+            ((not (and (PrunedCtrl-ok ctrl) ok changed (equal (seal-lean-fuel-native pruned) pruned)))
+             (prep-pruned-replays ctx (cdr preps) ms-map
+               (put outs id (make-MutantOutcome id thm "infra_error" (get-or ms-map id 0) "cannot prune fueled AlienNative defs from mutated extraction")) next))
+            ((not (equal defs (PrunedCtrl-defs ctrl)))
+             (prep-pruned-replays ctx (cdr preps) ms-map
+               (put outs id (make-MutantOutcome id thm "infra_error" (get-or ms-map id 0)
+                              (cat "pruned AlienNative def set differs from the clean control (clean "
+                                   (str (len (PrunedCtrl-defs ctrl))) ", mutant " (str (len defs)) ")"))) next))
+            ((and (sh/mkdir-p pdir) (sh/write-atomic (sh/path-join pdir (cat emod ".lean")) pruned 420))
+             (prep-pruned-replays ctx (cdr preps) ms-map outs (cons p next)))
+            (t (prep-pruned-replays ctx (cdr preps) ms-map
+                 (put outs id (make-MutantOutcome id thm "infra_error" (get-or ms-map id 0) "cannot write pruned AlienNative extraction")) next)))))))
+  ;; Keep only pruned slices that compiled with no errors, warnings, or sorry, so nothing kept names the fuel.
+  (def- collect-pruned-olean-loop ((preps (list PrepItem)) (res (list any)) (ms-map (map str i64))
+                                   (outs (map str MutantOutcome)) (next (list PrepItem)))
+      -> (values (list PrepItem) (map str i64) (map str MutantOutcome))
+    (if (null preps) (values (reverse next) ms-map outs)
+      (let* ((p (car preps)) (r (car res)) (sp (PrepItem-spec p)) (id (MutantSpec-id sp))
+             (tot (fx+ (get-or ms-map id 0) (at r 4))) (ms2 (put ms-map id tot))
+             (out (cat (str (at r 2)) (str (at r 3)))))
+        (if (and (fx= (at r 1) 0) (not (ctrl-has-sorry-or-warn? out)))
+          (collect-pruned-olean-loop (cdr preps) (cdr res) ms2 outs (cons p next))
+          (collect-pruned-olean-loop (cdr preps) (cdr res) ms2
+            (put outs id (make-MutantOutcome id (MutantSpec-target-thm sp) "infra_error" tot
+                           (cat "compile pruned AlienNative extraction failed (rc=" (str (at r 1)) "): " (s/trim out)))) next)))))
+  ;; Judge the proof replay, where only the same clean target-span failure the full module produced counts.
+  (def- collect-pruned-proof-loop ((preps (list PrepItem)) (res (list any)) (ms-map (map str i64))
+                                   (outs (map str MutantOutcome))) -> (map str MutantOutcome)
+    (if (null preps) outs
+      (let* ((p (car preps)) (r (car res)) (sp (PrepItem-spec p)) (id (MutantSpec-id sp))
+             (thm (MutantSpec-target-thm sp)) (rc (at r 1)) (tot (fx+ (get-or ms-map id 0) (at r 4)))
+             (diag (cat (str (at r 2)) (str (at r 3))))
+             (snip (diag-hit-col-snippet diag (PrepItem-proof-path p) (PrepItem-span p))))
+        (collect-pruned-proof-loop (cdr preps) (cdr res) ms-map
+          (put outs id
+            (if (and (fx= rc 1) (fx> (len snip) 0))
+              (make-MutantOutcome id thm "killed" tot
+                (cat "diagnostic proof kill on fuel-free pruned AlienNative slice in " thm ": " snip))
+              (make-MutantOutcome id thm "infra_error" tot
+                (cat "pruned AlienNative proof replay did not reproduce a clean kill in " thm
+                     " (rc=" (str rc) "): " (s/trim diag)))))))))
+  ;; Replay every candidate in parallel stages, first compiling the slices and then the proof against them.
+  ;; A mutant is killed only when pruning, the exact def set, the slice compile, and the proof failure all hold.
+  (def- confirm-pruned-replays ((ctx RunCtx) (preps (list PrepItem)) (ms-map (map str i64))
+                                (outs (map str MutantOutcome)))
+      -> (map str MutantOutcome) (!io !fs !exec !actors !try)
+    (if (null preps) outs
+      (bind ((p6 (list PrepItem)) (o6 (map str MutantOutcome))) (prep-pruned-replays ctx preps ms-map outs nil)
+        (if (null p6) o6
+          (let ((ores (run-par 'pruned-olean ctx p6)))
+            (bind ((ook bool) (oerr str)) (check-par-ids-loop (prep-ids p6 nil) ores)
+              (if (not ook) (fail-remaining p6 (cat "pruned extraction " oerr) o6)
+                (bind ((p7 (list PrepItem)) (m7 (map str i64)) (o7 (map str MutantOutcome)))
+                  (collect-pruned-olean-loop p6 ores ms-map o6 nil)
+                  (if (null p7) o7
+                    (let ((pres (run-par 'pruned-proof ctx p7)))
+                      (bind ((pok bool) (perr str)) (check-par-ids-loop (prep-ids p7 nil) pres)
+                        (if (not pok) (fail-remaining p7 (cat "pruned proof " perr) o7)
+                          (collect-pruned-proof-loop p7 pres m7 o7)))))))))))))
   ;; Assemble ordered outcomes and tally killed, survived, and infra_errors in original mutant order.
   (def- tally-outcomes ((ms (list MutantSpec)) (outs (map str MutantOutcome))
                         (acc (list MutantOutcome)) (k i64) (sv i64) (ie i64)) -> (values (list MutantOutcome) i64 i64 i64)
@@ -1941,15 +2684,27 @@
   ;; Build a fail-closed SuiteReport with exact active mutant total when preflight or control aborts early.
   (def- mk-fail-rep ((suite MutantSuite) (lver str) (tot i64) (t0 i64) (msg str)) -> SuiteReport !io
     (make-SuiteReport (MutantSuite-name suite) lver tot 0 0 1 (fx/ (fx- (sys-time-ns) t0) 1000000) nil nil msg))
+  ;; Finish a suite after the proof stage by replaying pruned candidates, then confirming refutations.
+  (def- finish-proof-stages ((ctx RunCtx) (ms (list MutantSpec)) (tot i64) (t0 i64) (todo (list PrepItem))
+                             (ms-map (map str i64)) (outs (map str MutantOutcome)) (snips (map str str)))
+      -> SuiteReport (!io !fs !exec !actors !try)
+    (bind ((refs (list PrepItem)) (prunes (list PrepItem))) (split-proof-todo todo nil nil)
+      (let ((o4 (confirm-pruned-replays ctx prunes ms-map outs)))
+        (bind ((p5 (list PrepItem)) (m5 (map str i64)) (o5a (map str MutantOutcome)))
+          (if (null refs) (values nil ms-map o4) (collect-refute-stage refs (run-par 'refute ctx refs) ms-map snips o4))
+          (let ((o5 (confirm-sealed-refutes ctx p5 m5 snips o5a)))
+            (bind ((ol (list MutantOutcome)) (k i64) (sv i64) (ie i64)) (tally-outcomes ms o5 nil 0 0 0)
+              (make-SuiteReport (MutantSuite-name (RunCtx-suite ctx)) (RunCtx-lver ctx) tot
+                k sv ie (fx/ (fx- (sys-time-ns) t0) 1000000) t ol "")))))))
   ;; Execute all parallel stages inside isolated temp directory dir.
   (def- run-stages-in-dir ((dir str) (ctx RunCtx) (pidx (map str ThmSpan)) (ms (list MutantSpec)) (t0 i64))
       -> SuiteReport (!io !fs !exec !actors !try)
     (let ((suite (RunCtx-suite ctx)) (tot (len ms)))
       (if (not (sh/mkdir-p (RunCtx-base ctx))) (mk-fail-rep suite (RunCtx-lver ctx) tot t0 "mkdir base failed")
-        (bind ((pok bool) (csigs (map str (map str str))) (perr str)) (run-positive-control ctx ms)
+        (bind ((pok bool) (csigs (map str (map str str))) (pruned (map str PrunedCtrl)) (perr str)) (run-positive-control ctx ms)
           (if (not pok) (mk-fail-rep suite (RunCtx-lver ctx) tot t0 perr)
             (let ((ctx2 (make-RunCtx suite (RunCtx-opts ctx) (RunCtx-alien ctx) (RunCtx-alen ctx) (RunCtx-lean ctx)
-                          (RunCtx-lver ctx) (RunCtx-roots ctx) (RunCtx-base ctx) (RunCtx-oracle-p ctx) csigs)))
+                          (RunCtx-lver ctx) (RunCtx-roots ctx) (RunCtx-base ctx) (RunCtx-oracle-p ctx) csigs pruned)))
               (bind ((p0 (list PrepItem)) (o0 (map str MutantOutcome))) (prep-workspaces dir ctx2 pidx ms 0 nil (make-map))
                 (bind ((p1 (list PrepItem)) (m1 (map str i64)) (o1 (map str MutantOutcome)))
                   (collect-ok-stage "expand" p0 (run-par 'expand ctx2 p0) (make-map) o0)
@@ -1957,15 +2712,12 @@
                     (collect-ok-stage "extract" p1 (run-par 'extract ctx2 p1) m1 o1)
                     (let ((ptexts (if (RunCtx-oracle-p ctx2) nil
                                     (collect-proof-texts (MutantSuite-proof-file suite) (MutantSuite-extracted-mod suite)))))
-                      (bind ((p2 (list PrepItem)) (o2 (map str MutantOutcome))) (check-extracted-sigs-stage ctx2 ptexts p2a m2 o2a nil)
+                      (bind ((p2 (list PrepItem)) (o2 (map str MutantOutcome))) (check-extracted-sigs-stage ctx2 ptexts 0 p2a m2 o2a nil)
                         (bind ((p3 (list PrepItem)) (m3 (map str i64)) (o3 (map str MutantOutcome)))
                           (collect-ok-stage "compile mutated extraction" p2 (run-par 'olean ctx2 p2) m2 o2)
                           (bind ((p4 (list PrepItem)) (m4 (map str i64)) (o4 (map str MutantOutcome)) (snips (map str str)))
                             (collect-proof-stage ctx2 p3 (run-par 'proof ctx2 p3) m3 o3)
-                            (let ((o5 (if (null p4) o4 (collect-refute-stage p4 (run-par 'refute ctx2 p4) m4 snips o4))))
-                              (bind ((ol (list MutantOutcome)) (k i64) (sv i64) (ie i64)) (tally-outcomes ms o5 nil 0 0 0)
-                                (make-SuiteReport (MutantSuite-name suite) (RunCtx-lver ctx2) tot
-                                  k sv ie (fx/ (fx- (sys-time-ns) t0) 1000000) t ol ""))))))))))))))))
+                            (finish-proof-stages ctx2 ms tot t0 p4 m4 o4 snips))))))))))))))
   ;; Run a complete Lean 4 non-vacuity mutation suite with positive control and parallel workers.
   (def run-mutant-suite ((suite MutantSuite) (opts RunOpts)) -> SuiteReport (!io !fs !exec !actors !try)
     (let* ((t0 (sys-time-ns))
@@ -1996,5 +2748,5 @@
                              (t (sh/with-temp-dir "verify-mutants"
                                   (lambda ((dir str))
                                     (run-stages-in-dir dir
-                                      (make-RunCtx suite opts alien alen lean-bin lver roots (sh/path-join dir "base") ora-p (make-map))
+                                      (make-RunCtx suite opts alien alen lean-bin lver roots (sh/path-join dir "base") ora-p (make-map) (make-map))
                                       pidx ms t0))))))))))))))))

@@ -465,58 +465,15 @@
   ;; answers an unknown function of its own arguments. Evaluation is stuck there, and two such answers are equal only when
   ;; they come from the same call. What is proved of any such unknown also holds when it is what the code computes.
 
-  ;; End of the bracket group that is open at depth d before byte i, or -1.
-  (def- group-end ((w str) (i i64) (d i64)) -> i64
-    (if (fx>= i (len w)) -1
-      (let* ((c (byte w i)) (e (cond ((member c (list 40 91 123)) (fx+ d 1)) ((member c (list 41 93 125)) (fx- d 1)) (t d))))
-        (if (fx= e 0) (fx+ i 1) (group-end w (fx+ i 1) e)))))
-
-  ;; Header of a sealed answer: binders without the fuel, the explicit names among them, and the text after the binders.
-  (struct Header (binders str) (names str) (rest str) (fueled bool))
-  ;; Read binder groups from byte i of a definition header.
-  (def- read-binders ((w str) (i i64) (h Header)) -> Header
-    (let ((c (byte-or w i)))
-      (cond ((fx= c 32) (read-binders w (fx+ i 1) h))
-            ((not (member c (list 40 91 123))) (make-Header (Header-binders h) (Header-names h) (sub w i (len w)) (Header-fueled h)))
-            (t (let ((e (group-end w i 0)))
-                 (if (fx< e 0) (make-Header "" "" "" nil)
-                   (let* ((g (sub w i e)) (colon (string-find g " : " 0)))
-                     (read-binders w e
-                       (cond ((equal g "(fuel : Nat)") (make-Header (Header-binders h) (Header-names h) "" t))
-                             ((and (fx= c 40) (fx> colon 0))
-                              (make-Header (cat (Header-binders h) " " g) (cat (Header-names h) " " (sub g 1 colon)) "" (Header-fueled h)))
-                             (t (make-Header (cat (Header-binders h) " " g) (Header-names h) "" (Header-fueled h))))))))))))
-
-  ;; Head of a match on fuel, up to the answer without fuel.
-  (def- fuel-head () -> str "  match fuel with\n  | 0 => ")
-
-  ;; Rebuild the text between the matches. `before` ends with the header of the function whose answer starts the next part.
-  ;; Returns the new text and the declarations of the unknown answers, or "" as the text when a function has another form.
-  (def- seal-parts ((before str) (parts (list str)) (out (list str)) (decls (list str))) -> (pair str str)
-    (if (null parts) (cons (string-join (reverse (cons before out)) "") (string-join (reverse decls) ""))
-      (let* ((line (car (reverse (s/split-str (s/rstrip-nl before) "\n")))) (name (if (s/starts-with line "def ") (sub line 4 (ident-end line 4)) ""))
-             (h (read-binders line (fx+ 4 (len name)) (make-Header "" "" "" nil))) (nl (string-find (car parts) "\n" 0)))
-        (if (or (equal name "") (not (Header-fueled h)) (fx< nl 0) (not (s/starts-with (Header-rest h) ": ")) (not (s/ends-with (Header-rest h) " :="))) (cons "" "")
-          (seal-parts (sub (car parts) nl (len (car parts))) (cdr parts)
-            (cons (cat before (fuel-head) name "_exhausted" (Header-names h)) out)
-            (cons (cat "opaque " name "_exhausted" (Header-binders h) " " (Header-rest h) " " (sub (car parts) 0 nl) "\n") decls))))))
-
-  ;; Extraction with sealed answers; the text itself when nothing in it takes fuel, and "" when it has another form.
-  (def- sealed ((ext str)) -> str
-    (let* ((parts (s/split-str ext (fuel-head))) (r (seal-parts (car parts) (cdr parts) nil nil)) (txt (car r))
-           (i (string-find txt "\nopen " 0)) (e (if (fx< i 0) -1 (string-find txt "\n" (fx+ i 1)))))
-      (cond ((not (fx= (len parts) (len (s/split-str ext "match fuel with")))) "")
-            ((null (cdr parts)) ext)
-            ((fx< e 0) "")
-            (t (cat (sub txt 0 (fx+ e 1)) (cdr r) (sub txt (fx+ e 1) (len txt)))))))
-
-  ;; Write the sealed extraction of every kill over recursive definitions and open the run again.
+  ;; Write the sealed extraction of every kill over recursive definitions (both boxed and AlienNative in place) and reopen it (fail-closed on empty).
   (def- seal ((rs (list Run)) (file (fn (Run) str)) (acc (list Run))) -> (list Run) (!fs !fs-ro !try)
     (if (null rs) (reverse acc)
-      (let* ((r (car rs)) (dir (cat (Run-dir r) "/sealed")) (old (sh/read-file-or (funcall file r) "")) (new (sealed old)))
+      (let* ((r (car rs)) (dir (cat (Run-dir r) "/sealed")) (old (sh/read-file-or (funcall file r) "")) (new (vm/seal-lean-fuel old)))
         (seal (cdr rs) file
-          (cons (cond ((or (not (equal (Run-status r) "KILLED")) (equal old new)) r)
-                      ((and (not (equal new "")) (sh/mkdir-p dir) (sh/write-atomic (cat dir "/" (sh/basename (funcall file r))) new 420)) (settle r "" ""))
+          (cons (cond ((not (equal (Run-status r) "KILLED")) r)
+                      ((or (equal old "") (equal new "")) (settle r "INVALID" "cannot seal the fuel of the edited extraction"))
+                      ((equal old new) r)
+                      ((and (sh/mkdir-p dir) (sh/write-atomic (cat dir "/" (sh/basename (funcall file r))) new 420)) (settle r "" ""))
                       (t (settle r "INVALID" "cannot seal the fuel of the edited extraction")))
                 acc)))))
 
@@ -839,7 +796,8 @@
            (r6 (stage ctx r5
                  (lambda ((r Run)) -> JobSpec (lean-spec ctx (funcall id r) (funcall path r) (list (funcall work r "Holds.lean"))))
                  (lambda ((r Run) (res Result)) -> Run (judge-holds r res)))))
-      (confirm-fuel ctx r6 (lambda ((r Run)) -> str (sh/path-join (Run-dir r) (ext-rel suite (run-target r)))) path)))
+      (confirm-fuel ctx r6 (lambda ((r Run)) -> str (sh/path-join (Run-dir r) (ext-rel suite (run-target r))))
+        (lambda ((_r Run)) -> str (sh/path-join (Ctx-tmp ctx) "olean")))))
 
   ;; ---------------------------------------------------------------------------
   ;; Clean control
@@ -947,8 +905,47 @@
   (def- make-clean-dirs ((ctx Ctx) (tgs (list Target))) -> bool !fs
     (or (null tgs) (and (sh/mkdir-p (sh/path-join (Ctx-tmp ctx) (cat "clean/" (Target-tag (car tgs))))) (make-clean-dirs ctx (cdr tgs)))))
 
+  ;; Prepare fuel-sealed clean extractions for every target containing fueled defs (fail-closed on unreadable/unsealable).
+  (def- prep-sealed-clean ((ctx Ctx) (tgs (list Target)) (jobs (list JobSpec)) (sdirs (map str str)))
+      -> (values (? str) (list JobSpec) (map str str)) (!fs !fs-ro !try)
+    (if (null tgs) (values nil (reverse jobs) sdirs)
+      (let* ((suite (Ctx-suite ctx)) (tg (car tgs)) (tag (Target-tag tg)) (pre (sh/path-join (Ctx-tmp ctx) "olean"))
+             (old (sh/read-file-or (in-root ctx (ext-rel suite tg)) "")) (new (vm/seal-lean-fuel old))
+             (sdir (sh/path-join (Ctx-tmp ctx) (cat "clean/" tag "/sealed")))
+             (sfile (cat sdir "/" (Target-ext tg) ".lean")) (sole (cat sdir "/" (Target-ext tg) ".olean")))
+        (cond
+          ((or (equal old "") (equal new "")) (values (cat "cannot seal fuel of clean extraction: " (ext-rel suite tg)) nil sdirs))
+          ((equal new old) (prep-sealed-clean ctx (cdr tgs) jobs sdirs))
+          ((and (sh/mkdir-p sdir) (sh/write-atomic sfile new 420))
+           (prep-sealed-clean ctx (cdr tgs)
+             (cons (olean-spec ctx (cat "sealed " (Target-ext tg)) pre sdir sfile sole) jobs) (put sdirs tag sdir)))
+          (t (values (cat "cannot write sealed clean extraction: " (ext-rel suite tg)) nil sdirs))))))
+
+  ;; Queue sealed claim replays reusing written `<clean-dir>/<thm>.lean` files against isolated `<sealed-dir>:<pre>`.
+  (def- sealed-claim-specs ((ctx Ctx) (cs (list Case)) (sdirs (map str str)) (seen (map str bool))
+                            (acc (list (pair str JobSpec)))) -> (list (pair str JobSpec))
+    (if (null cs) (reverse acc)
+      (let* ((c (car cs)) (tg (Case-target c)) (tag (Target-tag tg)) (thm (case-thm c)) (key (cat tag "." thm)))
+        (if (or (not (has sdirs tag)) (has seen key))
+          (sealed-claim-specs ctx (cdr cs) sdirs seen acc)
+          (let* ((dir (sh/path-join (Ctx-tmp ctx) (cat "clean/" tag))) (file (cat dir "/" thm ".lean"))
+                 (sdir (get-or sdirs tag "")) (lp (cat sdir ":" (sh/path-join (Ctx-tmp ctx) "olean"))))
+            (sealed-claim-specs ctx (cdr cs) sdirs (put seen key t)
+              (cons (cons (cat (Target-ns tg) ".frozen_control " (Target-ns tg) "." thm)
+                          (lean-spec ctx (cat "sealed frozen claim of " key) lp (list file)))
+                    acc)))))))
+
+  ;; Replay clean claims over isolated fuel-sealed clean extractions (strictly excluding unsealed `clean/<tag>`).
+  (def- sealed-clean-control ((ctx Ctx) (tgs (list Target)) (cs (list Case))) -> (? str) (!io !fs !fs-ro !exec !actors !try)
+    (bind ((err (? str)) (sjobs (list JobSpec)) (sdirs (map str str))) (prep-sealed-clean ctx tgs nil (make-map))
+      (cond
+        (err err)
+        ((null sjobs) nil)
+        (t (let ((why (or (control ctx sjobs) (control-claims ctx (sealed-claim-specs ctx cs sdirs (make-map) nil)))))
+             (if why (cat "clean control depends on exhausted fuel (failed on sealed extraction): " why) nil))))))
+
   ;; Clean baseline: every checker passes, re-extraction is byte-identical, and each targeted proof slice proves the
-  ;; claim its refutations negate, with the same helpers in scope and standard axioms only.
+  ;; claim its refutations negate (including over isolated fuel-sealed clean extractions), with standard axioms only.
   (def- clean-control ((ctx Ctx) (cs (list Case))) -> (? str) (!io !fs !fs-ro !exec !actors !try)
     (let* ((suite (Ctx-suite ctx)) (tgs (Suite-targets suite)) (pre (sh/path-join (Ctx-tmp ctx) "olean"))
            (base (sh/path-join (Ctx-tmp ctx) "base"))
@@ -964,7 +961,8 @@
           (clean-drift ctx tgs)
           (build-preludes ctx (Suite-preludes suite))
           (control ctx (target-specs tgs compile nil))
-          (control-claims ctx (claim-specs ctx cs (make-map) nil)))))
+          (control-claims ctx (claim-specs ctx cs (make-map) nil))
+          (sealed-clean-control ctx tgs cs))))
 
   ;; ---------------------------------------------------------------------------
   ;; Report

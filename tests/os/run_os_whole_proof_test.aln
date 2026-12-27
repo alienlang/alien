@@ -299,7 +299,8 @@
                                 (sh/path-join root "lib") "--out" ex) ""))
          (r2 (if (fx= (at r1 0) 0)
                (sh/exec-cmd (list (sh/path-join root "build/alien-lean") "--file" ex "--roots" (roots-arg) "--module"
-                                  "OsWholeSystemExtracted" "--import-prelude" "--out" (sh/path-join dir "OsWholeSystemExtracted.lean")) "")
+                                  "OsWholeSystemExtracted" "--import-prelude" "--untyped"
+                                  "--out" (sh/path-join dir "OsWholeSystemExtracted.lean")) "")
                r1)))
     (if (fx= (at r2 0) 0) t (progn (print-err (cat "[INFO] extraction failed in " dir ": " (at r2 1) (at r2 2))) nil))))
 
@@ -576,7 +577,8 @@
                                 (sh/path-join root "lib") "--out" ex) ""))
          (r2 (if (fx= (at r1 0) 0)
                (sh/exec-cmd (list (sh/path-join root "build/alien-lean") "--file" ex "--roots" (v4-roots-arg) "--module"
-                                  "OsWholeSystemV4Extracted" "--import-prelude" "--out" (sh/path-join dir "OsWholeSystemV4Extracted.lean")) "")
+                                  "OsWholeSystemV4Extracted" "--import-prelude" "--untyped"
+                                  "--out" (sh/path-join dir "OsWholeSystemV4Extracted.lean")) "")
                r1)))
     (if (fx= (at r2 0) 0) t (progn (print-err (cat "[INFO] V4 extraction failed in " dir ": " (at r2 1) (at r2 2))) nil))))
 

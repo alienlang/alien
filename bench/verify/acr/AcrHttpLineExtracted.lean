@@ -24,8 +24,19 @@ def wire_atom_p (fuel : Nat) (__xal_var_s : AVal) : AVal :=
 
 namespace AlienNative
 
--- [alien-lean --typed] omitted AcrHttpLineExtracted.AlienNative.atom_loop: unclassified or mutual recursive loop
--- [alien-lean --typed] omitted AcrHttpLineExtracted.AlienNative.wire_atom_p: unsupported body expression or callee
+def atom_loop (fuel : _root_.Nat) (__xal_var_s : (_root_.Array _root_.UInt8)) (__xal_var_i : _root_.Int64) (__xal_var_n : _root_.Int64) : _root_.Bool :=
+  match fuel with
+  | 0 => false
+  | __xal_fuel + 1 =>
+    (if ((_root_.AlienTypedPrelude.aFx61Ge (__xal_var_i) (__xal_var_n))) then (true) else ((if ((let __xal_var_b := (_root_.AlienTypedPrelude.aStrByteAtI (__xal_var_s) ((__xal_var_i).toInt)); (((_root_.AlienTypedPrelude.aFx61Le ((_root_.Int64.ofInt ((_root_.Int.ofNat (__xal_var_b).toNat)))) ((_root_.Int64.ofInt ((32 : _root_.Int)))))) || ((_root_.AlienTypedPrelude.aFx61Eq ((_root_.Int64.ofInt ((_root_.Int.ofNat (__xal_var_b).toNat)))) ((_root_.Int64.ofInt ((127 : _root_.Int))))))))) then (false) else ((atom_loop __xal_fuel __xal_var_s (_root_.AlienTypedPrelude.aFx61Add (__xal_var_i) ((_root_.Int64.ofInt ((1 : _root_.Int))))) __xal_var_n)))))
+
+-- [unbridged: manual conditional AVal/fuel bridge required; fueled native def atom_loop]
+
+def wire_atom_p (fuel : _root_.Nat) (__xal_var_s : (_root_.Array _root_.UInt8)) : _root_.Bool :=
+  (((_root_.AlienPrelude.aIsStr ((_root_.AlienTypedPrelude.aOfStr (__xal_var_s))))) && ((((_root_.AlienTypedPrelude.aFx61Gt ((_root_.Int64.ofInt ((_root_.Int.ofNat (__xal_var_s).size)))) ((_root_.Int64.ofInt ((0 : _root_.Int)))))) && ((atom_loop fuel __xal_var_s (_root_.Int64.ofInt ((0 : _root_.Int))) (_root_.Int64.ofInt ((_root_.Int.ofNat (__xal_var_s).size))))))))
+
+-- [unbridged: manual conditional AVal bridge required; reason: wire_atom_p outside total auto-bridge fragment]
+
 end AlienNative
 
 end AcrHttpLineExtracted

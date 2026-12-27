@@ -79,7 +79,7 @@
              (r2 (if (fx= (at r1 0) 0)
                    (sh/exec-cmd (append (list (sh/path-join root "build/alien-lean") "--file" exp-path
                                               "--roots" (voice-alloc-roots) "--module" "AdspHelpers")
-                                        (if typed-check-p (list "--typed") nil)
+                                        (list (if typed-check-p "--typed" "--untyped"))
                                         (list "--import-prelude" "--out" lean-path)) "")
                    (vec 1 "" "")))
              (txt (if (and (fx= (at r1 0) 0) (fx= (at r2 0) 0) (sh/file-p lean-path)) (read-file lean-path) nil))

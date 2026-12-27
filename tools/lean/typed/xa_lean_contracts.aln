@@ -356,7 +356,7 @@
                nil
                (let* ((fk0 (xal-field-type-kind-in (at opinfo 3) tp-env smap dmap))
                       (fk (if (null tps) fk0 (xal-utd-kind fk0))))
-                 (cons fk (cat (cdr r0) "." (xal-lean-ident (at opinfo 2))))))))))
+                 (cons fk (cat (cdr r0) "." (xal-nt-field-ident (at opinfo 2))))))))))
       ((and (eq okind 'set) (fx= len 2))
        (let ((r0 (xal-contract-term (nth 0 args) vt tsigs tenv nil)))
          (if (or (null r0)
@@ -371,7 +371,7 @@
                       (r1 (xal-contract-term (nth 1 args) vt tsigs tenv fk)))
                  (if (and (not (null r1)) (xal-kind-boundary-ok-p (car r1) fk t))
                    (cons (xal-strip-utd (car r0))
-                         (cat "{ " (cdr r0) " with " (xal-lean-ident (at opinfo 2)) " := " (cdr r1) " }"))
+                         (cat "{ " (cdr r0) " with " (xal-nt-field-ident (at opinfo 2)) " := " (cdr r1) " }"))
                    nil)))))))
       (t nil))))
 
@@ -2010,17 +2010,18 @@
     (t (cons t (put seen-top lid desc)))))
 
 ;; Verifies that every generated struct getter and `-with-` updater sanitizes to a unique top-level Lean name.
-(def xal-check-struct-op-names (sn fields seen-top)
+(def xal-check-struct-op-names (sn fields seen-top projections)
   (if (null fields)
     (cons t seen-top)
     (let* ((fn (car fields))
            (an (xal-lean-ident (xal-struct-op-sym-get sn fn)))
            (un (xal-lean-ident (xal-struct-op-sym-set sn fn)))
            (sl (xal-lean-ident sn))
-           (fl (xal-lean-ident fn)))
-      (xal-let-ok ((r1 (xal-reg-top-name an (cat "struct accessor " sl "." fl) seen-top nil))
+           (fl (xal-nt-field-ident fn)))
+      (xal-let-ok ((ps (xal-reg-top-name fl (cat "field " sl "." (str fn)) projections nil))
+                   (r1 (xal-reg-top-name an (cat "struct accessor " sl "." fl) seen-top nil))
                    (r2 (xal-reg-top-name un (cat "struct updater " sl "." fl) r1 nil)))
-        (xal-check-struct-op-names sn (cdr fields) r2)))))
+        (xal-check-struct-op-names sn (cdr fields) r2 ps)))))
 
 ;; Checks that all ADT constructor names and their field names stay collision-free after Lean sanitization,
 ;; registering each variant name in `seen-top` so collisions with `def` or struct ops fail closed.
@@ -2066,7 +2067,7 @@
                   (xal-let-ok-or xal-fail-vec3
                       ((r1 (xal-reg-top-name mk-ln (cat "struct " mk-ln) top1 nil))
                        (r2 (xal-reg-top-name p-ln (cat "struct " p-ln) r1 nil))
-                       (r3 (xal-check-struct-op-names tn fields r2)))
+                       (r3 (xal-check-struct-op-names tn fields r2 (map))))
                     (xal-check-tdecls-collisions (cdr tdecls) st1 seen-vars r3)))))))))))
 
 ;; Reserves a generated `_int`, `_typed`, or `_spec` sibling identifier and rejects clashes with any declaration.
@@ -2128,7 +2129,7 @@
 
 ;; Return an error string when Lean identifier `nm` appears in the `--typed` reserved set.
 (def- xal-typed-check-set (nm what reserved)
-  (if (has reserved nm) (cat what " conflicts with reserved --typed name '" nm "'") nil))
+  (if (has reserved nm) (cat what " conflicts with '" nm "' (reserved typed-native name; pass --untyped to opt out)") nil))
 
 ;; Register generated `<T>_valid` and `aOf_<T>` sibling identifiers for every struct declaration.
 (def- xal-typed-reg-siblings-tdecls (tdecls m)
@@ -2137,7 +2138,7 @@
       (if (eq (car td) 'struct)
         (let ((ln (xal-lean-type-ident nm)))
           (xal-typed-reg-siblings-tdecls (cdr tdecls)
-            (put (put m (cat ln "_valid") t) (cat "aOf_" ln) t)))
+            (put (put (put m (cat ln "_valid") t) (cat "aOf_" ln) t) (cat "unbox_" ln) t)))
         (xal-typed-reg-siblings-tdecls (cdr tdecls) m)))))
 
 ;; Register generated `<fn>_aval_bridge` sibling identifiers for every defun.
@@ -2175,7 +2176,7 @@
 
 ;; Fail closed when any type, defun, or law collides with `AlienNative` or generated `--typed` siblings.
 (def xal-check-typed-collisions (tdecls defuns laws)
-  (let* ((r0 (put (map) "AlienNative" t))
+  (let* ((r0 (put (put (put (map) "AlienNative" t) "__xal_fuel" t) "__xal_sc" t))
          (r1 (xal-typed-reg-siblings-tdecls tdecls r0))
          (r2 (xal-typed-reg-siblings-defuns defuns r1))
          (h (or (xal-typed-hit-tdecls tdecls r2) (xal-typed-hit-defuns defuns r2) (xal-typed-hit-laws laws r2))))

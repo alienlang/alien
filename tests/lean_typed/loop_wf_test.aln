@@ -24,13 +24,37 @@
                        (cons (sh/path-join repo "bench/verify/run_verify.aln") args))))
                ""))
 
+;; Require that definition `nm` has no fuel-free form in the native output `txt`.
+(def- no-wf-def (txt nm why) (!io)
+  (check (not (s/contains txt (cat "def " nm " (__"))) (cat why " must not lower as fuel-free WF")))
+
+;; A discarded unsupported call invalidates a WF candidate, a fueled cycle and their callers.
+(def- discarded-calls () -> str
+  (cat "(def broken ((x any)) -> int (case x (0 1) (t 2)))\n"
+       "(def wf-bad ((n int)) -> int (progn (broken n) (if (<= n 0) 0 (wf-bad (- n 1)))))\n"
+       "(def via-wf ((n int)) -> int (wf-bad n))\n"
+       "(def fuel-bad ((n int)) -> int (if (= n 0) 0 (progn (broken n) (fuel-user (- n 2)))))\n"
+       "(def fuel-user ((n int)) -> int (progn (fuel-bad n) 42))\n"
+       "(def via-fuel ((n int)) -> int (fuel-user n))\n"))
+
+;; A parameter named `else` is a test. Without a default clause, else-last must not become a loop step.
+(def- else-loops () -> str
+  (cat "(def else-list ((xs (list int)) (else bool)) -> int\n"
+       "  (cond ((null xs) 0) (else (+ 1 (else-list (cdr xs) else))) (t -1)))\n"
+       "(def else-down ((n int) (else bool)) -> bool\n"
+       "  (cond ((<= n 0) t) (else (else-down (- n 2) else)) (t nil)))\n"
+       "(def else-last ((n int) (else bool)) -> bool\n"
+       "  (cond ((<= n 0) t) (else (else-last (- n 2) else))))\n"))
+
 ;; CLI entry point exercising all loop classes, binder-capture immunity, 17 soundness rejections, and live Lean 4.36.0 verification.
 (def xa-cli-main () (!io !fs !exec)
   (let* ((repo (sh/cwd)) (tdir (sh/mktemp-dir "lean_wf_w2c")) (lean-bin (sh/find-lean)) (ok t)
          (wf-aln (sh/path-join tdir "wf_classes.aln"))
          (wf-lean (sh/path-join tdir "WfClassesTyped.lean"))
          (_w1 (write-file wf-aln
-                (cat "(def sum-up ((i int) (n int) (acc int)) -> int (if (>= i n) acc (sum-up (+ i 1) n (+ acc i))))\n"
+                (cat (discarded-calls)
+                     "(def _h_wf ((n i64)) -> i64 (if (<= n 0) 0 (_h_wf (- n 1))))\n"
+                     "(def sum-up ((i int) (n int) (acc int)) -> int (if (>= i n) acc (sum-up (+ i 1) n (+ acc i))))\n"
                      "(def sum-dn ((n int) (acc int)) -> int (if (<= n 0) acc (sum-dn (- n 1) (+ acc n))))\n"
                      "(def step-k ((i int) (hi int) (acc int)) -> int (if (>= i hi) acc (step-k (+ i 2) hi (+ acc i))))\n"
                      "(def fx-dn ((p i64) (n i64) (acc i64)) -> i64 (if (fx<= n 0) acc (fx-dn (fx+ p 1) (fx- n 1) (fx+ acc p))))\n"
@@ -44,6 +68,7 @@
                      "(def fold-global-collide ((i int) (n int) (acc int)) -> int (if (>= i n) acc (fold-global-collide (+ i 1) n (+ acc (___xwf_k0)))))\n"
                      "(def u64-bits ((x int) (acc int)) -> int (if (u64= x 0) acc (u64-bits (u64-shr x 1) (+ acc 1))))\n"
                      "(def fx-bits ((x i64) (acc i64)) -> i64 (if (fx<= x 0) acc (fx-bits (fxshr x 1) (fx+ acc 1))))\n"
+                     (else-loops)
                      ;; 16 inline negative soundness cases (plus bad-shrfx-u8 below = 17 total; EVERY ONE must be omitted):
                      "(def bad-comm ((i int) (n int) (acc int)) -> int (if (>= i n) acc (bad-comm (+ 2 i) n (+ acc i))))\n"
                      "(def bad-list-rebind ((xs (list int)) (other (list int))) -> int (if (null xs) 0 (let ((xs other)) (bad-list-rebind (cdr xs) other))))\n"
@@ -68,6 +93,14 @@
          (txt (if (fx= (at r1 0) 0) (read-file wf-lean) ""))
          (ns-pos (string-find txt "namespace AlienNative" 0))
          (ns-txt (if (fx>= ns-pos 0) (substring txt ns-pos (len txt)) ""))
+         (ok (and ok (check (and (s/contains ns-txt "def _h_wf (__") (s/contains ns-txt "if __xal_h_wf :"))
+                            "WF binder must not shadow _h_wf")))
+         (ok (and ok (check (and (s/contains ns-txt "omitted WfClassesTyped.AlienNative.wf_bad:")
+                                 (s/contains ns-txt "omitted WfClassesTyped.AlienNative.via_wf:")
+                                 (s/contains ns-txt "omitted WfClassesTyped.AlienNative.fuel_bad:")
+                                 (s/contains ns-txt "omitted WfClassesTyped.AlienNative.fuel_user:")
+                                 (s/contains ns-txt "omitted WfClassesTyped.AlienNative.via_fuel:"))
+                            "discarded recursive calls must invalidate callers")))
          (ok (and ok (check (s/contains ns-txt "_root_.Nat.fold") "sum_up / sum_dn must lower to _root_.Nat.fold")))
          (ok (and ok (check (s/contains ns-txt "wf_int_countup") "step_k must use wf_int_countup")))
          (ok (and ok (check (s/contains ns-txt "wf_fx61_countdown") "fx_dn must use wf_fx61_countdown")))
@@ -78,27 +111,39 @@
          (ok (and ok (check (s/contains ns-txt "def list_str_len") "list_str_len over (list str) must lower cleanly")))
          (ok (and ok (check (s/contains ns-txt "_root_.beq_iff_eq") "shr-u64 proof must qualify _root_.beq_iff_eq")))
          (ok (and ok (check (s/contains ns-txt "def fx_bits") "fx_bits must lower via fxshr")))
-         (ok (and ok (check (not (s/contains ns-txt "def bad_comm")) "commuted (+ 2 i) step must be omitted")))
-         (ok (and ok (check (not (s/contains ns-txt "def bad_list_rebind")) "list-rec inner xs rebinding must be omitted")))
-         (ok (and ok (check (not (s/contains ns-txt "def bad_mid_shadow_lo")) "interval midpoint shadowing lo must be omitted")))
-         (ok (and ok (check (not (s/contains ns-txt "def bad_sar")) "u64-sar must be omitted")))
-         (ok (and ok (check (not (s/contains ns-txt "def step_to_uncls")) "step_to must be omitted")))
-         (ok (and ok (check (not (s/contains ns-txt "def bad_bnd")) "non-invariant bound must be omitted")))
-         (ok (and ok (check (not (s/contains ns-txt "def bad_fk2")) "fx step k=2 must be omitted")))
-         (ok (and ok (check (not (s/contains ns-txt "def bad_mid")) "wrong midpoint RHS must be omitted")))
-         (ok (and ok (check (not (s/contains ns-txt "def bad_rebind_mid")) "rebinding mid in nested let must be omitted")))
-         (ok (and ok (check (not (s/contains ns-txt "def bad_let_sc")) "self-call hidden in let RHS must be omitted")))
-         (ok (and ok (check (not (s/contains ns-txt "def bad_u6le")) "signed <= on u64-shr must be omitted")))
-         (ok (and ok (check (not (s/contains ns-txt "def bad_fxeq")) "fx= on fxshr must be omitted")))
-         (ok (and ok (check (not (s/contains ns-txt "def bad_nst")) "nested self-call must be omitted")))
-         (ok (and ok (check (not (s/contains ns-txt "def bad_shru64_i64")) "shr-u64 on i64 must be omitted")))
-         (ok (and ok (check (not (s/contains ns-txt "def bad_fold_u64")) "nat-fold on narrowed u64 param must be omitted")))
-         (ok (and ok (check (not (s/contains ns-txt "def mut_a")) "3-cycle mutual recursion must be omitted")))
-         ;; Separate AST check for narrowed u8 carrier on shr-fx (legacy _spec cannot auto-prove fxshr decreases).
+         (ok (and ok (check (and (s/contains ns-txt "def else_list (__")
+                                 (s/contains ns-txt "(if (__xal_var_else) then (")
+                                 (s/contains ns-txt "def else_down (fuel : _root_.Nat)")
+                                 (s/contains ns-txt "omitted WfClassesTyped.AlienNative.else_last:"))
+                            "a parameter named else must stay a cond test in every loop class")))
+         (ok (and ok (no-wf-def ns-txt "bad_comm" "commuted (+ 2 i) step")))
+         (ok (and ok (check (s/contains ns-txt "def bad_comm (fuel : _root_.Nat)")
+                            "commuted (+ 2 i) step must fall back to fueled native def")))
+         (ok (and ok (no-wf-def ns-txt "bad_list_rebind" "list-rec inner xs rebinding")))
+         (ok (and ok (no-wf-def ns-txt "bad_mid_shadow_lo" "interval midpoint shadowing lo")))
+         (ok (and ok (no-wf-def ns-txt "bad_sar" "u64-sar")))
+         (ok (and ok (no-wf-def ns-txt "step_to_uncls" "step_to")))
+         (ok (and ok (no-wf-def ns-txt "bad_bnd" "non-invariant bound")))
+         (ok (and ok (no-wf-def ns-txt "bad_fk2" "fx step k=2")))
+         (ok (and ok (no-wf-def ns-txt "bad_mid" "wrong midpoint RHS")))
+         (ok (and ok (no-wf-def ns-txt "bad_rebind_mid" "rebinding mid in nested let")))
+         (ok (and ok (no-wf-def ns-txt "bad_let_sc" "self-call hidden in let RHS")))
+         (ok (and ok (no-wf-def ns-txt "bad_u6le" "signed <= on u64-shr")))
+         (ok (and ok (no-wf-def ns-txt "bad_fxeq" "fx= on fxshr")))
+         (ok (and ok (no-wf-def ns-txt "bad_nst" "nested self-call")))
+         (ok (and ok (no-wf-def ns-txt "bad_shru64_i64" "shr-u64 on i64")))
+         (ok (and ok (no-wf-def ns-txt "bad_fold_u64" "nat-fold on narrowed u64 param")))
+         (ok (and ok (no-wf-def ns-txt "mut_a" "3-cycle mutual recursion")))
+         (ok (and ok (check (s/contains ns-txt "mutual\ndef mut_")
+                            "3-cycle mutual recursion must lower in minimal fueled mutual block")))
+         ;; Separate AST check for narrowed u8 carrier on shr-fx (must NOT lower as fuel-free WF).
          (fxu8-aln (sh/path-join tdir "fxu8.aln"))
          (_w2 (write-file fxu8-aln "(def bad-shrfx-u8 ((x (i64 x (and (>= x 0) (<= x 255)))) (acc i64)) -> i64 (decreases x) (if (fx<= x 0) acc (bad-shrfx-u8 (fxshr x 1) acc)))\n"))
-         (r-fxu8 (run-lean-cli repo (list "--file" fxu8-aln "--typed" "--import-prelude" "--module" "FxU8Test")))
-         (ok (and ok (check (and (fx= (at r-fxu8 0) 0) (s/contains (at r-fxu8 1) "omitted FxU8Test.AlienNative.bad_shrfx_u8:")) "shr-fx on narrowed u8 must be omitted"))))
+         (r-fxu8 (run-lean-cli repo (list "--file" fxu8-aln "--import-prelude" "--module" "FxU8Test")))
+         (ok (and ok (no-wf-def (at r-fxu8 1) "bad_shrfx_u8" "shr-fx on narrowed u8")
+                      (check (and (fx= (at r-fxu8 0) 0)
+                                  (s/contains (at r-fxu8 1) "def bad_shrfx_u8 (fuel : _root_.Nat)"))
+                             "shr-fx on narrowed u8 must fall back to fueled native def"))))
     (cond
       ((not ok) (progn (sh/rm-rf tdir) 1))
       ((null lean-bin)
@@ -111,7 +156,11 @@
               (_ws (write-file sem-lean
                      (cat "import Init\nimport AlienPrelude\nimport AlienTypedPrelude\nimport WfClassesTyped\n"
                           "theorem t_no_capture_list : WfClassesTyped.AlienNative.count_list_collide [10, 20] 5 = 233 := rfl\n"
-                          "theorem t_no_capture_fold : WfClassesTyped.AlienNative.fold_global_collide 0 3 1 = 232 := rfl\n")))
+                          "open WfClassesTyped.AlienNative\n"
+                          "theorem t_no_capture_fold : fold_global_collide 0 3 1 = 232 := rfl\n"
+                          "example : else_list [4, 5] true = 2 := rfl\nexample : else_list [4, 5] false = -1 := rfl\n"
+                          "example : else_down 9 5 true = true := rfl\n"
+                          "example : else_down 9 5 false = false := rfl\n")))
               (r-s0 (sh/exec-cmd (list lean-bin "-R" (sh/path-join repo "bench/verify") "-o" (sh/path-join tdir "AlienPrelude.olean") (sh/path-join repo "bench/verify/AlienPrelude.lean")) ""))
               (r-s1 (if (fx= (at r-s0 0) 0) (sh/exec-timeout 120 (list (cons "LEAN_PATH" tdir)) (list lean-bin "-R" (sh/path-join repo "bench/verify") "-o" (sh/path-join tdir "AlienTypedPrelude.olean") (sh/path-join repo "bench/verify/AlienTypedPrelude.lean")) "") r-s0))
               (r-s2 (if (fx= (at r-s1 0) 0) (sh/exec-timeout 120 (list (cons "LEAN_PATH" tdir)) (list lean-bin "-R" tdir "-o" (sh/path-join tdir "WfClassesTyped.olean") wf-lean) "") r-s1))

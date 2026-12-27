@@ -220,7 +220,7 @@
                                 "--lib-dir" (sh/path-join root "lib") "--out" exp) "")))
     (if (not (fx= (at r1 0) 0)) nil
       (let ((r2 (sh/exec-cmd (list (sh/path-join root "build/alien-lean") "--file" exp "--roots" (sm-roots)
-                                   "--module" "OsBootSmExtracted" "--import-prelude" "--out" out-lean) "")))
+                                   "--module" "OsBootSmExtracted" "--import-prelude" "--untyped" "--out" out-lean) "")))
         (fx= (at r2 0) 0)))))
 
 (def- test-zero-drift-extract ((root str) (td str)) -> bool (!io !fs !fs-ro !exec)

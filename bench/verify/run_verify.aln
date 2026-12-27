@@ -11703,7 +11703,7 @@
 ;; Strict local-only import allowlist for AlienBrowser rendering math proof files.
 (def- rv-browser-render-imports (label)
   (cond
-    ((equal label "BrowserRenderMathExtracted.lean") (list "Init" "AlienPrelude"))
+    ((equal label "BrowserRenderMathExtracted.lean") (list "Init" "AlienPrelude" "AlienTypedPrelude"))
     ((equal label "BrowserRenderMath.lean") (list "Init" "AlienPrelude" "BrowserRenderMathExtracted"))
     (t nil)))
 
@@ -14868,15 +14868,9 @@
                               (typed-p (or (eq (at entry 1) 'extracted-typed)
                                            (and (eq (at entry 1) 'extracted) checked
                                                 (s/contains checked "\nimport AlienTypedPrelude\n"))))
-                              (lcmd (cond
-                                      ((and (null roots-s) typed-p)
-                                       (list alien-lean "--file" in-file "--module" mod "--import-prelude" "--typed" "--out" regen))
-                                      ((null roots-s)
-                                       (list alien-lean "--file" in-file "--module" mod "--import-prelude" "--out" regen))
-                                      (typed-p
-                                       (list alien-lean "--file" in-file "--roots" roots-s "--module" mod "--import-prelude" "--typed" "--out" regen))
-                                      (t
-                                       (list alien-lean "--file" in-file "--roots" roots-s "--module" mod "--import-prelude" "--out" regen))))
+                              (lcmd (append (list alien-lean "--file" in-file)
+                                            (if (null roots-s) nil (list "--roots" roots-s))
+                                            (list "--module" mod "--import-prelude" (if typed-p "--typed" "--untyped") "--out" regen)))
                               (r2 (sh/exec-timeout tsecs nil lcmd "")))
                          (if (not (fx= (at r2 0) 0))
                            (cons 'err (cat mod ": alien-lean --roots extraction failed: " (at r2 1) (at r2 2)))

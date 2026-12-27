@@ -55,7 +55,7 @@ def credit_batch (__xal_var_capacity : _root_.Int64) : _root_.Int64 :=
 -- [unbridged: manual conditional AVal bridge required; reason: credit_batch outside total auto-bridge fragment]
 
 -- [alien-lean --typed] omitted AcrSessionExtracted.AlienNative.dual_step: unsupported parameter or return type
--- [alien-lean --typed] omitted AcrSessionExtracted.AlienNative.dual_nodes: unsupported recursive signature type
+-- [alien-lean --typed] omitted AcrSessionExtracted.AlienNative.dual_nodes: unclassified or unsupported recursive def
 -- [alien-lean --typed] omitted AcrSessionExtracted.AlienNative.protocol_dual: unsupported parameter or return type
 end AlienNative
 

@@ -724,6 +724,12 @@ def aNormIdx (n : Nat) (i : Int) : Option Nat :=
 def aArrGetI {a : Type} (arr : Array a) (i : Int) (d : a) : a :=
   match aNormIdx arr.size i with | some k => arr.getD k d | none => d
 
+def aArrTakeI {a : Type} (arr : Array a) (i : Int) : Array a :=
+  if i < 0 || arr.size < i.toNat then #[] else arr.extract 0 i.toNat
+
+def aArrDropI {a : Type} (arr : Array a) (i : Int) : Array a :=
+  if i < 0 || arr.size < i.toNat then #[] else arr.extract i.toNat arr.size
+
 def aArrSetI {a : Type} (arr : Array a) (i : Int) (v : a) : Array a :=
   match aNormIdx arr.size i with | some k => arr.setIfInBounds k v | none => arr
 
@@ -1741,5 +1747,374 @@ theorem alien_dirtyMeta_len (n : Nat) : aI64VecLenTyped (alienDirtyMeta n) = (n 
     aOfI64 (Int64.ofInt (if p then a else b)) =
       if p then aOfI64 (Int64.ofInt a) else aOfI64 (Int64.ofInt b) := by
   split <;> rfl
+
+def aU8ArrMakeI (n v : Int) : Array UInt8 :=
+  if n <= 0 then #[] else Array.replicate n.toNat (UInt8.ofNat (Int.emod v 256).toNat)
+
+def aI32ArrMakeI (n v : Int) : Array Int32 :=
+  if n <= 0 then #[] else Array.replicate n.toNat (Int32.ofInt v)
+
+def aI64ArrMakeI (n v : Int) : Array Int64 :=
+  if n <= 0 then #[] else Array.replicate n.toNat (Int64.ofInt v)
+
+def aBoxedArrMakeI {a : Type} (n : Int) (v : a) : Array a :=
+  if n <= 0 then #[] else Array.replicate n.toNat v
+
+def aU8ArrU56At (s : Array UInt8) (o : Nat) : Int :=
+  Int.ofNat ((s.getD o 0).toNat + 256 * ((s.getD (o + 1) 0).toNat +
+    256 * ((s.getD (o + 2) 0).toNat + 256 * ((s.getD (o + 3) 0).toNat +
+      256 * ((s.getD (o + 4) 0).toNat + 256 * ((s.getD (o + 5) 0).toNat +
+        256 * (s.getD (o + 6) 0).toNat))))))
+
+def aU8ArrU56AtI (s : Array UInt8) (o : Int) : Int := if o < 0 then 0 else aU8ArrU56At s o.toNat
+
+def aU8ArrWriteBytes (dst : Array UInt8) (off : Nat) : List UInt8 -> Array UInt8
+  | [] => dst
+  | b :: bs => aU8ArrWriteBytes (dst.setIfInBounds off b) (off + 1) bs
+
+def aU8ArrSetWordI (w : Nat) (a : Array UInt8) (o x : Int) : Array UInt8 :=
+  if o < 0 || a.size < o.toNat + w then a
+  else aU8ArrWriteBytes a o.toNat (aLowBytes w x)
+
+-- Replace the span at `off` in one pass over the destination list, the way the boxed prelude does.
+-- The kernel sees `Array` as a list, so this stays linear there, while repeated `setIfInBounds`
+-- rebuilds the prefix for every byte and runs out of recursion depth on a 64-byte span in 96-byte
+-- arrays. Proof scanners bar compiler replacement attributes, so copy and fill choose by size: a
+-- span above 16 bytes splices only when the destination (and, for copy, the source too) has at
+-- most `aU8ArrSpliceMax` bytes, which bounds every list traversal and the compiled copies. Any
+-- larger array takes the original loop, imbalanced sizes included. That loop makes one
+-- `setIfInBounds` call per span byte and updates in place when the destination is exclusive,
+-- though a shared destination may still copy on write. Nor does the bound promise that every
+-- span at or beyond it reduces by `rfl` within the default recursion limits; the fixtures cover
+-- the 96-byte cases that do, and executable checks cover the boundaries. The equivalence
+-- proofs under each operation pin both branches to the original loops, guards and overlap included.
+private def aU8ArrSpliceMax : Nat := 128
+
+private def aU8ArrSplice (dst : Array UInt8) (off : Nat) (bs : List UInt8) : Array UInt8 :=
+  let ds := dst.toList
+  (ds.take off ++ bs.take (dst.size - off) ++ ds.drop (off + bs.length)).toArray
+
+private theorem aU8Arr_take_succ_set (l : List UInt8) (off : Nat) (b : UInt8) (h : off < l.length) :
+    (l.set off b).take (off + 1) = l.take off ++ [b] := by
+  rw [List.set_eq_take_append_cons_drop]
+  simp [h, List.take_append, List.length_take, List.take_take, Nat.min_eq_left (Nat.le_of_lt h)]
+
+private theorem aU8ArrSplice_eq (dst : Array UInt8) (off : Nat) (bs : List UInt8) :
+    aU8ArrSplice dst off bs = aU8ArrWriteBytes dst off bs := by
+  induction bs generalizing dst off with
+  | nil => simp [aU8ArrSplice, aU8ArrWriteBytes]
+  | cons b bs ih =>
+    rw [aU8ArrWriteBytes, <- ih]
+    simp only [aU8ArrSplice, List.length_cons]
+    by_cases h : off < dst.size
+    case pos =>
+      have e1 : dst.size - off = (dst.size - (off + 1)) + 1 := by omega
+      have hlen : off < dst.toList.length := h
+      have e2 : off + (bs.length + 1) = off + 1 + bs.length := by omega
+      have e3 : off < off + 1 + bs.length := by omega
+      simp [Array.setIfInBounds, h, e1, e2, e3, aU8Arr_take_succ_set _ _ _ hlen, List.drop_set]
+    case neg =>
+      have hle : dst.toList.length <= off := Nat.le_of_not_lt h
+      have e1 : dst.size - off = 0 := by omega
+      have e2 : dst.size - (off + 1) = 0 := by omega
+      simp [Array.setIfInBounds, h, e1, e2, List.take_of_length_le hle,
+        List.take_of_length_le (Nat.le_trans hle (Nat.le_succ off)),
+        List.drop_eq_nil_of_le (Nat.le_trans hle (by omega : off <= off + (bs.length + 1))),
+        List.drop_eq_nil_of_le (Nat.le_trans hle (by omega : off <= off + 1 + bs.length))]
+
+def aU8ArrCopyLoop (dst : Array UInt8) (doff : Nat) (src : Array UInt8) (soff : Nat) : Nat -> Array UInt8
+  | 0 => dst
+  | k + 1 => aU8ArrCopyLoop (dst.setIfInBounds doff (src.getD soff 0)) (doff + 1) src (soff + 1) k
+
+private theorem aU8ArrWriteBytes_copy (dst : Array UInt8) (doff : Nat) (src : Array UInt8) (soff k : Nat)
+    (h : soff + k <= src.size) :
+    aU8ArrWriteBytes dst doff ((src.toList.drop soff).take k) = aU8ArrCopyLoop dst doff src soff k := by
+  induction k generalizing dst doff soff with
+  | zero => rfl
+  | succ k ih =>
+    have hlt : soff < src.size := by omega
+    have e : (src.toList.drop soff).take (k + 1) =
+        src.getD soff 0 :: (src.toList.drop (soff + 1)).take k := by
+      have hlen : soff < src.toList.length := hlt
+      rw [List.drop_eq_getElem_cons hlen]
+      simp [Array.getD, hlt]
+    rw [e]
+    exact ih _ _ _ (by omega)
+
+def aU8ArrCopyI (dst : Array UInt8) (doff : Int) (src : Array UInt8) (soff cnt : Int) : Array UInt8 :=
+  if doff < 0 || soff < 0 || cnt <= 0 || dst.size < doff.toNat + cnt.toNat || src.size < soff.toNat + cnt.toNat then dst
+  else if 16 < cnt.toNat && dst.size <= aU8ArrSpliceMax && src.size <= aU8ArrSpliceMax then
+    aU8ArrSplice dst doff.toNat ((src.toList.drop soff.toNat).take cnt.toNat)
+  else aU8ArrCopyLoop dst doff.toNat src soff.toNat cnt.toNat
+
+-- Both copy branches equal the original loop under the original guard.
+private theorem aU8ArrCopyI_eq_loop (dst : Array UInt8) (doff : Int) (src : Array UInt8) (soff cnt : Int) :
+    aU8ArrCopyI dst doff src soff cnt =
+      if doff < 0 || soff < 0 || cnt <= 0 || dst.size < doff.toNat + cnt.toNat ||
+          src.size < soff.toNat + cnt.toNat then dst
+      else aU8ArrCopyLoop dst doff.toNat src soff.toNat cnt.toNat := by
+  unfold aU8ArrCopyI
+  by_cases h : doff < 0 || soff < 0 || cnt <= 0 || dst.size < doff.toNat + cnt.toNat ||
+      src.size < soff.toNat + cnt.toNat
+  case pos =>
+    simp [h]
+  case neg =>
+    simp only [h, Bool.false_eq_true, ite_false]
+    by_cases hk : 16 < cnt.toNat && dst.size <= aU8ArrSpliceMax && src.size <= aU8ArrSpliceMax
+    case pos =>
+      simp only [hk, ite_true]
+      rw [aU8ArrSplice_eq]
+      apply aU8ArrWriteBytes_copy
+      simp at h
+      omega
+    case neg =>
+      simp only [hk, Bool.false_eq_true, ite_false]
+
+def aU8ArrFillLoop (dst : Array UInt8) (off : Nat) (b : UInt8) : Nat -> Array UInt8
+  | 0 => dst
+  | k + 1 => aU8ArrFillLoop (dst.setIfInBounds off b) (off + 1) b k
+
+private theorem aU8ArrWriteBytes_fill (dst : Array UInt8) (off : Nat) (b : UInt8) (k : Nat) :
+    aU8ArrWriteBytes dst off (List.replicate k b) = aU8ArrFillLoop dst off b k := by
+  induction k generalizing dst off with
+  | zero => rfl
+  | succ k ih => exact ih _ _
+
+def aU8ArrFillI (dst : Array UInt8) (o cnt b : Int) : Array UInt8 :=
+  if o < 0 || cnt <= 0 || dst.size < o.toNat + cnt.toNat then dst
+  else if 16 < cnt.toNat && dst.size <= aU8ArrSpliceMax then
+    aU8ArrSplice dst o.toNat (List.replicate cnt.toNat (UInt8.ofNat (Int.emod b 256).toNat))
+  else aU8ArrFillLoop dst o.toNat (UInt8.ofNat (Int.emod b 256).toNat) cnt.toNat
+
+-- Both fill branches equal the original loop under the original guard.
+private theorem aU8ArrFillI_eq_loop (dst : Array UInt8) (o cnt b : Int) :
+    aU8ArrFillI dst o cnt b =
+      if o < 0 || cnt <= 0 || dst.size < o.toNat + cnt.toNat then dst
+      else aU8ArrFillLoop dst o.toNat (UInt8.ofNat (Int.emod b 256).toNat) cnt.toNat := by
+  unfold aU8ArrFillI
+  by_cases h : o < 0 || cnt <= 0 || dst.size < o.toNat + cnt.toNat
+  case pos =>
+    simp [h]
+  case neg =>
+    simp only [h, Bool.false_eq_true, ite_false]
+    by_cases hk : 16 < cnt.toNat && dst.size <= aU8ArrSpliceMax
+    case pos =>
+      simp only [hk, ite_true, aU8ArrSplice_eq, aU8ArrWriteBytes_fill]
+    case neg =>
+      simp only [hk, Bool.false_eq_true, ite_false]
+
+theorem aFx61Shl_eq_lit (a k : Int64) : aFx61Shl a k = aFx61ShlLit a k.toInt := rfl
+theorem aFx61Shr_eq_lit (a k : Int64) : aFx61Shr a k = aFx61ShrLit a k.toInt := rfl
+
+def aU8ArrSliceI (a : Array UInt8) (o n : Int) : Array UInt8 :=
+  if o < 0 || n <= 0 || a.size < o.toNat + n.toNat then #[]
+  else a.extract o.toNat (o.toNat + n.toNat)
+
+theorem alien_i64_ofInt_self (x : Int64) : Int64.ofInt x.toInt = x := Int64.ofInt_toInt x
+
+theorem alien_i64_ofInt_ite (c : Bool) (a b : Int) :
+    Int64.ofInt (if c = true then a else b) =
+      if c = true then Int64.ofInt a else Int64.ofInt b := by
+  cases c <;> rfl
+
+theorem aBool_false : AVal.nil = aBool false := rfl
+
+theorem aBool_true : aTrue = aBool true := rfl
+
+theorem aOfBool_false : AVal.nil = aOfBool false := rfl
+
+theorem aOfBool_true : aTrue = aOfBool true := rfl
+
+theorem aBool_and_ite_r (a b : Bool) : (if a = true then b else false) = (a && b) := by
+  cases a <;> rfl
+
+theorem aBool_or_ite_r (a b : Bool) : (if a = true then true else b) = (a || b) := by
+  cases a <;> rfl
+
+-- Keep guards on symbolic UInt64 results from reducing a large Nat literal in unary.
+-- The bridge uses these forms; ordinary simp recovers the usual comparison statements.
+def aIntLt (a b : Int) : Bool := decide (a - b < 0)
+def aIntLe (a b : Int) : Bool := decide (a - b <= 0)
+def aIntGt (a b : Int) : Bool := decide (b - a < 0)
+def aIntGe (a b : Int) : Bool := decide (b - a <= 0)
+def aIntEq (a b : Int) : Bool := decide (a - b = 0)
+
+@[simp] theorem aIntLt_eq_decide (a b : Int) : aIntLt a b = decide (a < b) := by
+  have h : a - b < 0 <-> a < b := .intro Int.lt_of_sub_neg Int.sub_neg_of_lt
+  simp only [aIntLt, h]
+@[simp] theorem aIntLe_eq_decide (a b : Int) : aIntLe a b = decide (a <= b) := by
+  have h : a - b <= 0 <-> a <= b := .intro Int.le_of_sub_nonpos Int.sub_nonpos_of_le
+  simp only [aIntLe, h]
+@[simp] theorem aIntGt_eq_decide (a b : Int) : aIntGt a b = decide (a > b) :=
+  aIntLt_eq_decide b a
+@[simp] theorem aIntGe_eq_decide (a b : Int) : aIntGe a b = decide (a >= b) :=
+  aIntLe_eq_decide b a
+@[simp] theorem aIntEq_eq_decide (a b : Int) : aIntEq a b = decide (a = b) := by
+  simp only [aIntEq, Int.sub_eq_zero]
+
+-- Match constructors rather than unfolding boxed operations on a symbolic branch.
+-- Keep shifts and rotations in the same native form on both sides of the bridge.
+theorem aAdd_int (a b : Int) : aAdd (.int a) (.int b) = .int (a + b) := rfl
+theorem aSub_int (a b : Int) : aSub (.int a) (.int b) = .int (a - b) := rfl
+theorem aMul_int (a b : Int) : aMul (.int a) (.int b) = .int (a * b) := rfl
+theorem aU64_int (a : Int) : aU64 (.int a) = .int (Int.ofNat (aU64OfInt a).toNat) := rfl
+theorem aU64Not_int (a : Int) :
+    aU64Not (.int a) = .int (Int.ofNat (~~~(aU64OfInt a)).toNat) := rfl
+theorem aU64Bswap_int (a : Int) :
+    aU64Bswap (.int a) = .int (Int.ofNat (aU64BswapU (aU64OfInt a)).toNat) := rfl
+theorem aU64Add_int (a b : Int) :
+    aU64Add (.int a) (.int b) = .int (Int.ofNat (aU64OfInt a + aU64OfInt b).toNat) := rfl
+theorem aU64Sub_int (a b : Int) :
+    aU64Sub (.int a) (.int b) = .int (Int.ofNat (aU64OfInt a - aU64OfInt b).toNat) := rfl
+theorem aU64Mul_int (a b : Int) :
+    aU64Mul (.int a) (.int b) = .int (Int.ofNat (aU64OfInt a * aU64OfInt b).toNat) := rfl
+theorem aU64And_int (a b : Int) :
+    aU64And (.int a) (.int b) = .int (Int.ofNat (aU64OfInt a &&& aU64OfInt b).toNat) := rfl
+theorem aU64Or_int (a b : Int) :
+    aU64Or (.int a) (.int b) = .int (Int.ofNat (aU64OfInt a ||| aU64OfInt b).toNat) := rfl
+theorem aU64Xor_int (a b : Int) :
+    aU64Xor (.int a) (.int b) = .int (Int.ofNat (aU64OfInt a ^^^ aU64OfInt b).toNat) := rfl
+theorem aU64Shl_int (a b : Int) :
+    aU64Shl (.int a) (.int b) = .int (Int.ofNat (aU64OfInt a <<< (aU64OfInt b &&& 63)).toNat) := rfl
+theorem aU64Shr_int (a b : Int) :
+    aU64Shr (.int a) (.int b) = .int (Int.ofNat (aU64OfInt a >>> (aU64OfInt b &&& 63)).toNat) := rfl
+theorem aU64Sar_int (a b : Int) :
+    aU64Sar (.int a) (.int b) = .int (Int.ofNat (aU64SarN (aU64OfInt a) (aU64OfInt b)).toNat) := rfl
+theorem aU64Rotl_int (a b : Int) :
+    aU64Rotl (.int a) (.int b) = .int (Int.ofNat (aU64RotlN (aU64OfInt a) (aU64OfInt b)).toNat) := rfl
+theorem aU64Rotr_int (a b : Int) :
+    aU64Rotr (.int a) (.int b) = .int (Int.ofNat (aU64RotrN (aU64OfInt a) (aU64OfInt b)).toNat) := rfl
+theorem aU64Eq_int (a b : Int) :
+    aU64Eq (.int a) (.int b) = aBool (aU64OfInt a == aU64OfInt b) := rfl
+theorem aU64Lt_int (a b : Int) :
+    aU64Lt (.int a) (.int b) = aBool (decide ((aU64OfInt a).toNat < (aU64OfInt b).toNat)) := rfl
+theorem aU64Le_int (a b : Int) :
+    aU64Le (.int a) (.int b) = aBool (decide ((aU64OfInt a).toNat <= (aU64OfInt b).toNat)) := rfl
+theorem aU64Gt_int (a b : Int) :
+    aU64Gt (.int a) (.int b) = aBool (decide ((aU64OfInt a).toNat > (aU64OfInt b).toNat)) := rfl
+theorem aU64Ge_int (a b : Int) :
+    aU64Ge (.int a) (.int b) = aBool (decide ((aU64OfInt a).toNat >= (aU64OfInt b).toNat)) := rfl
+theorem aNot_aBool (b : Bool) : aNot (aBool b) = aBool (!b) := aNot_aOfBool b
+
+theorem aLt_aIntLt (a b : Int) : aLt (.int a) (.int b) = aOfBool (aIntLt a b) := by
+  rw [aIntLt_eq_decide]; rfl
+theorem aLe_aIntLe (a b : Int) : aLe (.int a) (.int b) = aOfBool (aIntLe a b) := by
+  rw [aIntLe_eq_decide]; rfl
+theorem aGt_aIntGt (a b : Int) : aGt (.int a) (.int b) = aOfBool (aIntGt a b) := by
+  rw [aIntGt_eq_decide]; rfl
+theorem aGe_aIntGe (a b : Int) : aGe (.int a) (.int b) = aOfBool (aIntGe a b) := by
+  rw [aIntGe_eq_decide]; rfl
+theorem aNumEq_aIntEq (a b : Int) : aNumEq (.int a) (.int b) = aOfBool (aIntEq a b) := by
+  rw [aIntEq_eq_decide]; rfl
+
+theorem AVal_int_ite (c : Prop) [Decidable c] (a b : Int) :
+    (if c then AVal.int a else AVal.int b) = AVal.int (if c then a else b) := by
+  split <;> rfl
+
+theorem aOfInt_ite (c : Bool) (a b : Int) :
+    (if c = true then AVal.int a else AVal.int b) = AVal.int (if c = true then a else b) :=
+  AVal_int_ite (c = true) a b
+
+theorem aBool_ite (c a b : Bool) :
+    (if c = true then aBool a else aBool b) = aBool (if c = true then a else b) := by
+  cases c <;> rfl
+
+theorem aOfBool_ite (c a b : Bool) :
+    (if c = true then aOfBool a else aOfBool b) = aOfBool (if c = true then a else b) := by
+  cases c <;> rfl
+
+-- The reverse of `aOfI64_ite`: push a Bool branch under the box to normalize a bridge goal.
+theorem aOfI64_ite_push (c : Bool) (a b : Int64) :
+    (if c = true then aOfI64 a else aOfI64 b) = aOfI64 (if c = true then a else b) := by
+  cases c <;> rfl
+
+theorem aFx61_ite_inFix61 (c : Bool) (a b : Int64)
+    (ha : alienInFix61I64 a) (hb : alienInFix61I64 b) :
+    alienInFix61I64 (if c = true then a else b) := by
+  cases c
+  case false => exact hb
+  case true => exact ha
+
+theorem alienInFix61I64_ite (c : Bool) (a b : Int64) :
+    alienInFix61I64 (if c = true then a else b) =
+      if c = true then alienInFix61I64 a else alienInFix61I64 b := by
+  cases c <;> rfl
+
+def aFromValInt : AVal -> Int
+  | AVal.int n => n
+  | _ => 0
+
+def aFromValU8Arr : AVal -> Array UInt8
+  | AVal.u8vec xs => (xs.map (fun n => UInt8.ofNat (Int.emod n 256).toNat)).toArray
+  | _ => #[]
+
+def aFromValStr : AVal -> Array UInt8
+  | AVal.str bs => bs.toArray
+  | _ => #[]
+
+def aFromValI32Arr : AVal -> Array Int32
+  | AVal.i32vec xs => (xs.map Int32.ofInt).toArray
+  | _ => #[]
+
+def aFromValI64Arr : AVal -> Array Int64
+  | AVal.i64vec xs => (xs.map Int64.ofInt).toArray
+  | _ => #[]
+
+def aFromValBoxedVec {a : Type} (u : AVal -> a) : AVal -> Array a
+  | AVal.vec xs => (xs.map u).toArray
+  | _ => #[]
+
+def aFromValList {a : Type} (u : AVal -> a) : AVal -> List a
+  | AVal.pair h t => u h :: aFromValList u t
+  | _ => []
+
+def aIsFixVal : AVal -> Bool
+  | AVal.int n => aIsFix n
+  | _ => false
+
+-- Only a strict consumer demands a present element. On a failed type guard,
+-- leave its interpretation to the model, not an Inhabited instance.
+def aRequireSome [AValModel] {a : Type} (u : AVal -> a) : Option a -> a
+  | some x => x
+  | none => u (aUnmodelled "type" (AVal.pair AVal.nil AVal.nil))
+
+-- A dynamic value crossing a strict signature must round-trip with the same tags and contents.
+-- Out-of-domain calls have a type obligation, not a default element or a truncated integer.
+def aCheckedCast [AValModel] {a : Type} (box : a -> AVal) (unbox : AVal -> a) (v : AVal) : a :=
+  let x := unbox v
+  if box x = v then x else unbox (aUnmodelled "type" v)
+
+def aFromValOpt {a : Type} (u : AVal -> a) : AVal -> Option a
+  | AVal.nil => none
+  | v => some (u v)
+
+def aFromValPair {a b : Type} (ua : AVal -> a) (ub : AVal -> b) : AVal -> Prod a b
+  | AVal.pair x y => (ua x, ub y)
+  | _ => (ua AVal.nil, ub AVal.nil)
+
+def aFromValTuple2 {a b : Type} (ua : AVal -> a) (ub : AVal -> b) : AVal -> Prod a b
+  | AVal.vec [x, y] => (ua x, ub y)
+  | _ => (ua AVal.nil, ub AVal.nil)
+
+def aFromValTuple3 {a b c : Type} (ua : AVal -> a) (ub : AVal -> b) (uc : AVal -> c) : AVal -> Prod a (Prod b c)
+  | AVal.vec [x, y, z] => (ua x, (ub y, uc z))
+  | _ => (ua AVal.nil, (ub AVal.nil, uc AVal.nil))
+
+def aFromValTuple4 {a b c d : Type} (ua : AVal -> a) (ub : AVal -> b) (uc : AVal -> c) (ud : AVal -> d) :
+    AVal -> Prod a (Prod b (Prod c d))
+  | AVal.vec [w, x, y, z] => (ua w, (ub x, (uc y, ud z)))
+  | _ => (ua AVal.nil, (ub AVal.nil, (uc AVal.nil, ud AVal.nil)))
+
+def aOfF64 (bits : UInt64) : AVal := AVal.float bits
+
+def aOfF64Arr (a : Array UInt64) : AVal := AVal.f64vec a.toList
+
+def aFromValF64Arr : AVal -> Array UInt64
+  | AVal.f64vec xs => xs.toArray
+  | _ => #[]
+
+def aF64ArrRefI (a : Array UInt64) (i : Int) : UInt64 := aArrGetI a i 0
+
+def aF64ArrSetI (a : Array UInt64) (i : Int) (v : UInt64) : Array UInt64 := aArrSetI a i v
 
 end AlienTypedPrelude

@@ -2697,7 +2697,8 @@
 (def- xal-st-prep-neg-batches ((srcs (list str)) (tmp-dir str) (prefix str) (idx i64) (jobs (list (list str))) (keys (list any))) -> (pair list list) !fs
   (if (null srcs)
     (cons (reverse jobs) (reverse keys))
-    (let ((chunk (xal-st-neg-chunk srcs prefix idx 10 3 nil nil)))
+    ;; Refined record failures produce large proof states. Keep their batches small on single-threaded Lean.
+    (let ((chunk (xal-st-neg-chunk srcs prefix idx (if (equal prefix "T18Neg") 2 10) 3 nil nil)))
       (if (null chunk)
         (cons nil (list nil))
         (let* ((key (cat prefix (str idx)))

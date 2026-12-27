@@ -762,7 +762,7 @@
 ;; The mirror with its faults and controls.
 (def- render-math ((fs (list Fault))) -> lx/Extract (!fs-ro !try)
   (lx/make-Extract "render_math" (mirror) "BrowserRenderMathExtracted" "bench/verify/browser/BrowserRenderMathExtracted.lean"
-    (lx/export-roots (mirror) "browser.render_math") nil (fault-rows fs nil) (controls)))
+    (lx/export-roots (mirror) "browser.render_math") (list "--typed") (fault-rows fs nil) (controls)))
 
 ;; First column of every row, which names its directories.
 (def- row-ids ((rows (list (vec str))) (acc (list str))) -> (list str) (if (null rows) (reverse acc) (row-ids (cdr rows) (cons (at (car rows) 0) acc))))

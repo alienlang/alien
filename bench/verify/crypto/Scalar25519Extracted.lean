@@ -35,8 +35,8 @@ end
 namespace AlienNative
 
 -- [alien-lean --typed] omitted Scalar25519Extracted.AlienNative.crypto_scalar25519_cond_add_l: unsupported parameter or return type
--- [alien-lean --typed] omitted Scalar25519Extracted.AlienNative.crypto_scalar25519_muladd_inner: unclassified or mutual recursive loop
--- [alien-lean --typed] omitted Scalar25519Extracted.AlienNative.crypto_scalar25519_sub_l_borrow: unclassified or mutual recursive loop
+-- [alien-lean --typed] omitted Scalar25519Extracted.AlienNative.crypto_scalar25519_muladd_inner: unclassified or unsupported recursive def
+-- [alien-lean --typed] omitted Scalar25519Extracted.AlienNative.crypto_scalar25519_sub_l_borrow: unclassified or unsupported recursive def
 end AlienNative
 
 end Scalar25519Extracted

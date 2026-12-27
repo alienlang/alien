@@ -425,7 +425,7 @@ The adapters allocate only the `Result` of `os-wc-require`; no decision root all
 
 ### 4.10 Extraction Contract
 
-1. The proof driver runs `build/alien --expand-macros --file lib/os/whole_mods/whole_access.aln --lib-dir lib --out <tmp>/os_whole_access.expanded.aln`, then `build/alien-lean --file <expanded> --roots <rv-os-whole-access-roots> --module OsWholeSystemExtracted --import-prelude --out <tmp>/OsWholeSystemExtracted.lean`, and byte-compares with the checked-in file (0 drift). The expander inlines the imported kernel modules and `--roots` prunes to the named roots and their transitive callees (confirmed by scratch extraction during review).
+1. The proof driver runs `build/alien --expand-macros --file lib/os/whole_mods/whole_access.aln --lib-dir lib --out <tmp>/os_whole_access.expanded.aln`, then `build/alien-lean --file <expanded> --roots <rv-os-whole-access-roots> --module OsWholeSystemExtracted --import-prelude --untyped --out <tmp>/OsWholeSystemExtracted.lean`, and byte-compares with the checked-in file (0 drift). The expander inlines the imported kernel modules and `--roots` prunes to the named roots and their transitive callees (confirmed by scratch extraction during review).
 2. `rv-os-whole-access-roots` names the 20 roots, module-qualified (`os.whole_access/os-wc-path-sink,...`).
 3. Naming is frozen: definitions are `<module>_<symbol>` with `-` mapped to `_`, so composed roots are `os_whole_access_os_wc_flow_transfer_ok_typed` and copied callees are, for example, `os_access_os_acc_egress_allowed_core_typed` and `os_net_access_os_net_prov_ok_typed`.
 4. There is no fallback. If expansion or `--roots` extraction fails, or produces a different naming, the gate fails closed.
