@@ -96,12 +96,39 @@
     (let (((ws !u8-vec) (trip! (zc/make-cctx 19) "warm" (sub s 0 90000) (fx+ 10 (fxmod (fx* lv 3) 10)))))
       (if (equal (frame-of (pack! ws s lv)) (fresh s lv)) (reuse s (fx+ lv 1)) (error (cat "stale context state at L" (str lv)))))))
 
+;; Mixed entropy across many blocks: later blocks must never inherit unsorted tree nodes as sorted ones.
+(def- mixed () -> bool
+  (let* ((a (cat (fr/corpus "match" 300000) (fr/corpus "binary" 131072) (fr/corpus "huff" 300000)))
+         (b (cat (fr/corpus "source" 400000) (fr/corpus "binary" 131072) (fr/corpus "huff" 300000) (fr/corpus "json" 400000)))
+         (c (cat a (fr/corpus "binary" 262144) b)) (d (cat (fr/corpus "binary" 262144) a)))
+    (and (decodes? "mixed a L18" (fresh a 18) a) (decodes? "mixed a L19" (fresh a 19) a)
+         (decodes? "mixed b L18" (fresh b 18) b) (decodes? "mixed b L19" (fresh b 19) b)
+         (decodes? "mixed late L13" (fresh c 13) c) (decodes? "mixed late L15" (fresh c 15) c)
+         (decodes? "mixed random first L18" (fresh d 18) d) (decodes? "mixed random first L19" (fresh d 19) d)
+         (windowed (o/opt-begin-frame! (tables 13 (len c)) 13 0 (len c) 65536) c 0 65536 1 4 8))))
+
+;; Replaces rate bytes per thousand of s. Rates below 2% keep level 12 in the deferred trees, where substitution
+;; noise leaves many four-byte matches among longer ones; the first seed corrupted a frame before the cursor fix.
+(def- substitute ((s str) (x i64) (i i64) (out !strbuf) (rate i64)) -> !strbuf
+  (if (fx>= i (len s)) out
+    (let ((x1 (lcg x)))
+      (substitute s x1 (fx+ i 1)
+                  (strbuf-push-byte! out (if (fx< (fxmod (fxshr x1 8) 1000) rate) (fx+ 32 (fxmod (fxshr x1 16) 90)) (byte s i))) rate))))
+
+;; Round-trips substitution noise with content checksums. Short matches after several lazy tries must never move
+;; the tree cursor backwards and insert a position twice.
+(def- substitution! ((ws !u8-vec) (base str) (seed i64) (left i64)) -> !u8-vec
+  (if (fx= left 0) ws
+    (let* ((rate (if (fx= left 64) 19 (vec-ref #(4 8 12 16 19) (fxmod left 5)))) (s (strbuf-to-str (substitute base seed 0 (strbuf-new (len base)) rate))) (lv (if (fx= left 64) 12 (fx+ 12 (fxmod left 8))))
+           ((w1 !u8-vec) (zc/compress-into-cctx-checksum! ws s 0 (len s) lv t)) (ok (decodes? "substitution" (frame-of w1) s)))
+      (if ok (substitution! w1 base (lcg seed) (fx- left 1)) (error "substitution")))))
+
 ;; Runs the whole pure suite.
 (def main () -> str
   (let* ((js (fr/corpus "json" 300000))
          ((ws !u8-vec) (corpora! (zc/make-cctx 19) (fr/corpus-names) 10))
-         ((_w !u8-vec) (fuzz! (edges! ws 0) 20261226 400)))
-    (if (and (reuse (sub js 0 150000) 10) (windows) (index-limit js 10) (small-ctx js)) "ZSTD_COMP_OPT_OK ALL_TESTS_PASSED" "failed")))
+         ((_w !u8-vec) (substitution! (fuzz! (edges! ws 0) 20261226 400) (fr/corpus "match" 200000) 325747259 64)))
+    (if (and (mixed) (reuse (sub js 0 150000) 10) (windows) (index-limit js 10) (small-ctx js)) "ZSTD_COMP_OPT_OK ALL_TESTS_PASSED" "failed")))
 
 ;; Encodes `level byte | input` and returns the frame in hex for the live zstd checks. The shipped decoder checks it too.
 (def oracle-encode ((job str)) -> str
