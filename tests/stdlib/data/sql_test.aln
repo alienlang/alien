@@ -1472,6 +1472,86 @@
           (qdb dba1 "SELECT ci, cr, ct, cn, cb FROM ta")))))
 
 ;; Pure suite entry.
+;; Columnar operators
+
+;; VALUES rows of a 6-column table that starts out columnar: id, a 1..90, b 0..84, q, r and one of 13 names.
+(def- col-rows ((i i64) (n i64) (acc (list str))) -> str
+  (if (> i n) (string-join (reverse acc) ",")
+    (col-rows (+ i 1) n
+      (cons (cat "(" (str i) "," (str (+ 1 (mod (* i 37) 90))) "," (str (mod (* i 61) 85)) "," (str (mod (* i 7919) 1000)) "," (str (mod (* i 3) 4)) ".25,'n" (str (mod (* i 5) 13)) "')")
+            acc))))
+
+;; Checks that every query template returns the same rows on columnar table o as on its row-stored copy w ($ is the table).
+(def- ck-same-rows ((db sql/SqlDb) (tag str) (ts (list str)) (tl Tally)) -> Tally
+  (if (null ts) tl
+    (let* ((i (string-find (car ts) "$" 0)) (a (sub (car ts) 0 i)) (z (sub (car ts) (+ i 1) (len (car ts)))) (got (qdb db (cat a "o" z))))
+      (ck-same-rows db tag (cdr ts)
+        (ckb (cat "columnar-" tag " nonempty: " (car ts)) (> (len got) 0) (ck (cat "columnar-" tag ": " (car ts)) (qdb db (cat a "w" z)) got tl))))))
+
+;; Filters, joins, grouping, extrema and Top-K over three 512-row chunks agree with the row executor, before and after
+;; updates to negative, wide and infinite values and deletes.
+(def- t-columnar ((tl Tally)) -> Tally
+  (let* ((db0 (run (sql/sql-open)
+                (cat "CREATE TABLE o (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER, q INTEGER, r REAL, s TEXT); CREATE TABLE w (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER, q INTEGER, r REAL, s TEXT); "
+                     "CREATE TABLE c (id INTEGER PRIMARY KEY, reg TEXT, tier INTEGER, act INTEGER); INSERT INTO o VALUES " (col-rows 1 1300 nil)
+                     "; INSERT INTO w SELECT * FROM o; INSERT INTO c VALUES " (string-join (col-dims 1 80 nil) ",") ";")))
+         (db1 (run db0 (string-join (col-edits (list "o" "w") nil) "; ")))
+         (ts (list "SELECT COUNT(*), SUM(q), SUM(r), AVG(q) FROM $ WHERE q > 300 AND s <> 'n4'"
+                   "SELECT SUM(a*b), COUNT(*) FROM $ WHERE r BETWEEN 1 AND 3"
+                   "SELECT MIN(q), MAX(q), id FROM $"
+                   "SELECT MAX(r), MIN(q), MAX(a), id, s FROM $ WHERE b IN (3, 50, 84, 7)"
+                   "SELECT b, s, COUNT(*), SUM(q), AVG(r), id FROM $ GROUP BY b, s"
+                   "SELECT s, TOTAL(q), SUM(q*r) FROM $ WHERE s IN ('n1', 'n12', 'zz') GROUP BY s"
+                   "SELECT a, COUNT(*), SUM(a-q) FROM $ WHERE q < 900 GROUP BY a"
+                   "SELECT c.reg, x.s, COUNT(*), SUM(x.q*(1.0-x.r)) FROM $ x JOIN c ON x.a = c.id WHERE c.act < 3 GROUP BY c.reg, x.s"
+                   "SELECT c.tier, SUM(c.tier*x.q), MIN(x.q) FROM $ x JOIN c ON x.a = c.id GROUP BY c.tier"
+                   "SELECT id, s FROM $ WHERE q <> 5 ORDER BY s DESC, q LIMIT 25"
+                   "SELECT id, r FROM $ ORDER BY r, id DESC LIMIT 40"
+                   "SELECT x.id, c.reg, x.q FROM $ x JOIN c ON x.a = c.id WHERE x.b > 9 ORDER BY x.q DESC, c.tier LIMIT 30"
+                   "SELECT id, q FROM $ WHERE q >= 990 OR q < 5 LIMIT 9 OFFSET 4"
+                   "SELECT id, s, r FROM $ WHERE b = 11"
+                   "SELECT x.id, c.reg FROM $ x JOIN c ON x.a = c.id WHERE x.q > 700 AND c.act = 1"
+                   "SELECT EXISTS(SELECT 1 FROM $ WHERE id = 1299 AND q >= -9999999999999999)")))
+    (->> tl
+      (ck-same-rows db0 "clean" ts)
+      (ck-same-rows db1 "edited" ts))))
+
+;; Dimension rows with ids lo..hi.
+(def- col-dims ((lo i64) (hi i64) (acc (list str))) -> (list str)
+  (if (> lo hi) (reverse acc)
+    (col-dims (+ lo 1) hi (cons (cat "(" (str lo) ",'region" (str (mod lo 6)) "'," (str (mod lo 5)) "," (str (mod lo 4)) ")") acc))))
+
+;; The same edits for each table: negative and wide integers, an infinite sum, and tombstones in two chunks.
+(def- col-edits ((ns (list str)) (acc (list str))) -> (list str)
+  (if (null ns) (reverse acc)
+    (let ((t0 (car ns)))
+      (col-edits (cdr ns)
+        (cons (cat "UPDATE " t0 " SET q = -q WHERE id % 7 = 2; UPDATE " t0 " SET q = 4503599627370495 WHERE id % 500 = 1; UPDATE " t0
+                   " SET r = 1.7e308 WHERE id % 400 = 3; DELETE FROM " t0 " WHERE id % 9 = 4 AND id < 900")
+              acc)))))
+
+;; Sorts and distinct sets over more than 32 rows: sorted, reversed, long runs, ties and equal values of two types.
+(def- t-sort-runs ((tl Tally)) -> Tally
+  (let ((db (run (sql/sql-open)
+              (cat "CREATE TABLE t (k INTEGER, g INTEGER, v); INSERT INTO t VALUES " (int-triples 1 200 nil) "; INSERT INTO t VALUES (7, 0, 1.0), (7, 0, 1), (NULL, 0, NULL)")))
+        (all "SELECT COUNT(*), SUM(n * k) FROM (SELECT k, (SELECT COUNT(*) FROM t u WHERE u.k < t.k) AS n FROM t WHERE k <= 40)"))
+    (->> tl
+      (ck "sort-rank" (qdb db all) (qdb db (cat "WITH r AS (SELECT k FROM t WHERE k <= 40 ORDER BY k DESC) SELECT COUNT(*), SUM((SELECT COUNT(*) FROM t u WHERE u.k < r.k) * k) FROM r")))
+      (ck "sort-asc-head" "NULL; 1; 2; 3" (qdb db "SELECT k FROM t ORDER BY k LIMIT 4"))
+      (ck "sort-full-asc" "200" (qdb db "SELECT k FROM t ORDER BY k LIMIT 1000 OFFSET 202"))
+      (ck "sort-full-desc" "NULL" (qdb db "SELECT k FROM t ORDER BY k DESC LIMIT 1000 OFFSET 202"))
+      (ck "sort-ties-stable" "'7,1.0,1'" (qdb db "SELECT group_concat(v) FROM (SELECT v, k FROM t WHERE k > 0 ORDER BY k) WHERE k = 7"))
+      (ck "sort-mixed-key" "0, 200; 1, 199; 2, 198" (qdb db "SELECT g, MAX(k) FROM t WHERE k IS NOT NULL AND v <> 1 GROUP BY g ORDER BY g LIMIT 3"))
+      (ck "distinct-first-wins" "1; NULL" (qdb db "SELECT DISTINCT v FROM t WHERE v = 1 OR v IS NULL"))
+      (ck "union-last-wins" "NULL; 1" (qdb db "SELECT v FROM t WHERE v = 1 UNION SELECT v FROM t WHERE v = 1 OR v IS NULL"))
+      (ck "except-count" "100" (qdb db "SELECT COUNT(*) FROM (SELECT k FROM t WHERE k > 0 EXCEPT SELECT k + 100 FROM t)"))
+      (ck "intersect-pairs" "101" (qdb db "SELECT COUNT(*) FROM (SELECT k, 1 FROM t INTERSECT SELECT k + 100, 1.0 FROM t)")))))
+
+;; VALUES rows "(i, (200 - i) mod 10, i)" for i in lo..hi.
+(def- int-triples ((lo i64) (hi i64) (acc (list str))) -> str
+  (if (> lo hi) (string-join (reverse acc) ",")
+    (int-triples (+ lo 1) hi (cons (cat "(" (str lo) "," (str (mod (- 200 lo) 10)) "," (str lo) ")") acc))))
+
 (def main () -> str
   (let ((tl (->> (make-tally 0 nil)
               (fx-expr-fixtures)
@@ -1508,7 +1588,9 @@
               (t-security-dos)
               (t-wasm-stack)
               (t-swar-bounds)
-              (t-nan-params))))
+              (t-nan-params)
+              (t-columnar)
+              (t-sort-runs))))
     (if (null (tally-fails tl))
       (cat "ALL_TESTS_PASSED " (str (tally-n tl)) " checks")
       (cat "FAIL: " (string-join (reverse (tally-fails tl)) "; ")))))
