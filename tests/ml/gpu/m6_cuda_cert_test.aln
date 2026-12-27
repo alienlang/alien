@@ -1501,6 +1501,7 @@
            (launcher3 (build-mock-launcher! tmpdir "mock_cuda_dedup_launcher"
                                             rt-bin mock-cuda-so mock-cublas-so cuda-log3 "" t ""))
            (sess3 (assert-ok "start mock cuda dedup" (rt/rt-start launcher3 "cuda")))
+           (loads0 (count-substr (read-file cuda-log3) "cuModuleLoadDataEx"))
            (k-gelu (cops/cuda-op-unary-kernel 'gelu 'f32))
            (_kdedup (repeat-kernel-load! sess3 k-gelu -1 0 300))
            (tx3 (assert-ok "dedup up tx" (xrt/ml-upload-tensor! sess3 (ten/tensor-from-f32-list '(4) '(1.0 2.0 3.0 4.0)))))
@@ -1512,7 +1513,7 @@
       (assert-ok "stop mock dedup session" (rt/rt-stop sess3))
       (let* ((dedup-log (read-file cuda-log3))
              (mod-loads (count-substr dedup-log "cuModuleLoadDataEx")))
-        (assert-eq "cuModuleLoadDataEx invoked once per distinct kernel across 600 calls" 2 mod-loads)))
+        (assert-eq "cuModuleLoadDataEx invoked once per distinct kernel across 600 calls" 2 (fx- mod-loads loads0))))
     (test-mock-cuda-faults! tmpdir rt-bin mock-cuda-so mock-cublas-so)
     (test-mock-cuda-poison-reporting! tmpdir rt-bin mock-cuda-so mock-cublas-so)
     (test-mock-ptx-launch-arity! tmpdir rt-bin mock-cuda-so mock-cublas-so)
