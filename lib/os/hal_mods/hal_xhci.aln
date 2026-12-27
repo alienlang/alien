@@ -605,10 +605,7 @@
   ;; Decode packed 8-byte LE page IOVAs from DrvState.bytes starting at byte offset off.
   (def- decode-u64-list ((bs str) (off i64) (acc (list i64))) -> (list i64)
     (if (fx> (fx+ off 8) (len bs)) (reverse acc)
-      (let* ((lo (fxor (fxor (byte bs off) (fxshl (byte bs (fx+ off 1)) 8))
-                       (fxor (fxshl (byte bs (fx+ off 2)) 16) (fxshl (byte bs (fx+ off 3)) 24))))
-             (hi (fxor (fxor (byte bs (fx+ off 4)) (fxshl (byte bs (fx+ off 5)) 8))
-                       (fxor (fxshl (byte bs (fx+ off 6)) 16) (fxshl (byte bs (fx+ off 7)) 24)))))
+      (let ((lo (bytes-u32-at bs off)) (hi (bytes-u32-at bs (fx+ off 4))))
         (decode-u64-list bs (fx+ off 8) (cons (fxor lo (fxshl hi 32)) acc)))))
 
   ;; True iff every [base, end) span in xs is disjoint from [a0, a1).
@@ -937,10 +934,6 @@
   (struct XhciHidIfc
     (cfg-val i64) (ifc-num i64) (subclass i64) (protocol i64) (ep-addr i64) (ep-mps i64) (ep-interval i64))
 
-  ;; Read a little-endian u16 from buf at off.
-  (def- read-u16-le ((buf str) (off i64)) -> i64
-    (fxor (byte buf off) (fxshl (byte buf (fx+ off 1)) 8)))
-
   ;; Parse the 8-byte Device Descriptor prefix (exact bLength == 18, bDescriptorType == 1) for bMaxPacketSize0.
   (def xhci-parse-dev-desc-prefix ((buf str) (actual-len i64)) -> (res/Result i64 str)
     (cond
@@ -954,7 +947,7 @@
     (cond
       ((or (fx< actual-len 18) (fx< (len buf) 18)) (res/Err "ERR_CORRUPT"))
       ((and (fx= (byte buf 0) 18) (fx= (byte buf 1) 1))
-       (res/Ok (make-xhcidevdesc (read-u16-le buf 8) (read-u16-le buf 10) (byte buf 7) (byte buf 17))))
+       (res/Ok (make-xhcidevdesc (bytes-u16-at buf 8) (bytes-u16-at buf 10) (byte buf 7) (byte buf 17))))
       (t (res/Err "ERR_CORRUPT"))))
 
   ;; True iff a known USB descriptor type has a valid bLength (Device==18, Config>=9, Ifc>=9, EP>=7, HID>=9).
@@ -986,7 +979,7 @@
                      ((fx= btype 5)
                       (let* ((ep-addr (byte buf (fx+ off 2)))
                              (bm-attr (byte buf (fx+ off 3)))
-                             (raw-mps (read-u16-le buf (fx+ off 4)))
+                             (raw-mps (bytes-u16-at buf (fx+ off 4)))
                              (b-int (byte buf (fx+ off 6)))
                              (ep-num (fxand ep-addr 15))
                              (mps (fxand raw-mps 2047))
@@ -1012,7 +1005,7 @@
   (def xhci-parse-config-desc ((buf str) (actual-len i64)) -> (res/Result XhciHidIfc str)
     (if (or (fx< actual-len 9) (fx< (len buf) 9))
       (res/Err "ERR_CORRUPT")
-      (let ((blen (byte buf 0)) (btype (byte buf 1)) (wtotal (read-u16-le buf 2)) (cfg-val (byte buf 5)))
+      (let ((blen (byte buf 0)) (btype (byte buf 1)) (wtotal (bytes-u16-at buf 2)) (cfg-val (byte buf 5)))
         (if (or (not (fx= blen 9)) (not (fx= btype 2)) (fx= cfg-val 0) (fx< wtotal 9)
                 (fx> wtotal (XHCI-MAX-DESC-TOTAL)) (fx< actual-len wtotal) (fx< (len buf) wtotal))
           (res/Err "ERR_CORRUPT")

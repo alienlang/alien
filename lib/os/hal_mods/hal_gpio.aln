@@ -182,7 +182,7 @@
 
   ;; BCM2835 single-bit mask within its 32-bit bank register.
   (def- bcm-bank-bit ((pin i64)) -> i64
-    (fxshl 1 (if (fx< pin 32) pin (fx- pin 32))))
+    (fxshl 1 (fxand pin 31)))
 
   ;; Build next DrvState with updated phase.
   (def- next-st ((ph i64) (ws (vec i64))) -> ht/DrvState
@@ -252,12 +252,7 @@
            (ht/drv-continue (next-st 10 ws) (list (ht/MmioRd w reg-off 4 10)))))
         ((ht/EvRead tg lo _)
           (if (and (fx= ph 10) (fx= tg 10))
-            (let ((bit
-                    (cond
-                      ((fx= k (GPIO-KIND-PL061))
-                       (if (fx= (fxand lo (fxshl 1 pin)) 0) 0 1))
-                      ((fx= (fxand lo (bcm-bank-bit pin)) 0) 0)
-                      (t 1))))
+            (let ((bit (fxand (fxshr lo (fxand pin 31)) 1)))
               (ht/drv-finish (next-st 99 ws) (core/hal-ok (ht/DvInt bit) 0)))
             (ht/drv-finish st (core/hal-err 1 "ERR_STATE" tg))))
         ((ht/EvTimeout _) (ht/drv-finish st (core/hal-err 1 "ERR_DEV_TIMEOUT" ph)))
@@ -305,12 +300,7 @@
                                          (ht/Fence (ht/FENCE-WRITE))
                                          (ht/MmioRd w roff 4 20)))))))
             ((and (fx= ph 20) (fx= tg 20))
-             (let ((bit
-                     (cond
-                       ((fx= k (GPIO-KIND-PL061))
-                        (if (fx= (fxand lo (fxshl 1 pin)) 0) 0 1))
-                       ((fx= (fxand lo (bcm-bank-bit pin)) 0) 0)
-                       (t 1))))
+             (let ((bit (fxand (fxshr lo (fxand pin 31)) 1)))
                (if (fx= bit val)
                  (ht/drv-finish (next-st 99 ws) (core/hal-ok (ht/DvInt bit) 0))
                  (ht/drv-finish st (core/hal-err 3 "ERR_DEV_FAULT" bit)))))

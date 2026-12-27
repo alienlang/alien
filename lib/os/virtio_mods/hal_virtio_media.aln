@@ -298,9 +298,9 @@
           (lower-hex-loop s (fx+ i 1) n) nil))))
   (def- sha256-hex-valid? ((dig str)) -> bool (and (fx= (len dig) 64) (lower-hex-loop dig 0 64)))
   (def- repeat-chunk ((chunk str) (n i64) (acc str)) -> str
-    (cond ((fx<= n 0) acc)
-          ((fx= (fxand n 1) 1) (repeat-chunk (cat chunk chunk) (fxshr n 1) (cat acc chunk)))
-          (t (repeat-chunk (cat chunk chunk) (fxshr n 1) acc))))
+    (if (fx<= n 0) acc
+      (repeat-chunk (cat chunk chunk) (fxshr n 1)
+        (if (fx= (fxand n 1) 1) (cat acc chunk) acc))))
   (def- zero-bytes ((n i64)) -> str (if (fx<= n 0) "" (repeat-chunk (bytes-byte 0) n "")))
   (def- clampi ((v i64) (lo i64) (hi i64)) -> i64 (cond ((fx< v lo) lo) ((fx> v hi) hi) (t v)))
 

@@ -69,9 +69,9 @@
            ((s3 !strbuf) (strbuf-push-byte! s2 (ch-b c))))
       (strbuf-to-str (strbuf-push-byte! s3 (fxand c 255)))))
   (def- repeat-doubling ((chunk str) (n i64) (acc str)) -> str
-    (cond ((fx<= n 0) acc)
-          ((fx= (fxand n 1) 1) (repeat-doubling (cat chunk chunk) (fxshr n 1) (cat acc chunk)))
-          (t (repeat-doubling (cat chunk chunk) (fxshr n 1) acc))))
+    (if (fx<= n 0) acc
+      (repeat-doubling (cat chunk chunk) (fxshr n 1)
+        (if (fx= (fxand n 1) 1) (cat acc chunk) acc))))
   (def repeat-px ((px str) (n i64)) -> str (if (fx<= n 0) "" (repeat-doubling px n "")))
 
   ;; Copy 8-row full-width blocks or single prebuilt opaque rows into buf.
