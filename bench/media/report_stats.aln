@@ -1,6 +1,8 @@
 ;;; Shared statistics for the media runner and report validator.
 (module report_stats
-  (export cv-of)
+  (export cv-of samples-of all-positive round-loads arms-json)
+
+  (import str :as s)
 
   ;; The coefficient of variation of xs.
   (def cv-of ((xs (list i64))) -> f64
@@ -13,4 +15,74 @@
 
   ;; The sum of squared deviations from mean.
   (def- sum-sq ((xs (list i64)) (mean f64) (acc f64)) -> f64
-    (if (null xs) acc (sum-sq (cdr xs) mean (f64+ acc (f64* (f64- (f64 (car xs)) mean) (f64- (f64 (car xs)) mean)))))))
+    (if (null xs) acc (sum-sq (cdr xs) mean (f64+ acc (f64* (f64- (f64 (car xs)) mean) (f64- (f64 (car xs)) mean))))))
+
+  ;; The samples of a comma-separated list; -1 stands for a field that is not a number.
+  (def samples-of ((csv str)) -> (list i64)
+    (parse-all (s/split-char csv ",") nil))
+
+  ;; Parses each decimal string of xs.
+  (def- parse-all ((xs (list str)) (acc (list i64))) -> (list i64)
+    (if (null xs) (reverse acc) (let ((v (s/parse-uint (car xs)))) (parse-all (cdr xs) (cons (if (fixnump v) v -1) acc)))))
+
+  ;; The records of one arm.
+  (def- records-of ((arm str) (recs (list (list str))) (acc (list (list str)))) -> (list (list str))
+    (cond ((null recs) (reverse acc))
+          ((equal (nth 2 (car recs)) arm) (records-of arm (cdr recs) (cons (car recs) acc)))
+          (t (records-of arm (cdr recs) acc))))
+
+  ;; Prepend a round's samples in reverse order to the accumulator.
+  (def- prepend-samples ((xs (list i64)) (acc (list i64))) -> (list i64)
+    (if (null xs) acc (prepend-samples (cdr xs) (cons (car xs) acc))))
+
+  ;; Collect raw samples in original order with one final reversal, even for many rounds.
+  (def- all-samples ((recs (list (list str))) (acc (list i64))) -> (list i64)
+    (if (null recs) (reverse acc)
+      (all-samples (cdr recs) (prepend-samples (samples-of (nth 3 (car recs))) acc))))
+
+  ;; The per-round medians of the records.
+  (def- round-medians-of ((recs (list (list str))) (acc (list i64))) -> (list i64)
+    (if (null recs) (reverse acc) (round-medians-of (cdr recs) (cons (s/median-i64 (samples-of (nth 3 (car recs)))) acc))))
+
+  ;; True when every value is positive.
+  (def all-positive ((xs (list i64))) -> bool
+    (cond ((null xs) t) ((fx<= (car xs) 0) nil) (t (all-positive (cdr xs)))))
+
+  ;; One arm's statistics: the median of the round medians (the reported value), their range, the sample range and
+  ;; count, and the CV of all samples; aborts on a wrong sample count or a non-positive sample.
+  (def- arm-json ((arm str) (recs (list (list str))) (rounds i64) (reps i64)) -> (map str any) (!try)
+    (let* ((mine (records-of arm recs nil)) (all (all-samples mine nil)) (rm (round-medians-of mine nil)))
+      (cond
+        ((not (fx= (length mine) rounds)) (error (cat "bench/media: " arm " has " (str (length mine)) " rounds, expected " (str rounds))))
+        ((not (per-round-ok mine reps)) (error (cat "bench/media: a round of " arm " does not have exactly " (str reps) " samples")))
+        ((not (fx= (length all) (fx* rounds reps))) (error (cat "bench/media: " arm " has " (str (length all)) " samples, expected " (str (fx* rounds reps)))))
+        ((not (all-positive all)) (error (cat "bench/media: " arm " has a non-positive sample")))
+        ((not (same-outputs mine (nth 4 (car mine)))) (error (cat "bench/media: " arm " produced outputs of different sizes across its samples")))
+        (t (map "median_ns" (s/median-i64 rm) "round_medians_ns" (apply vec rm)
+                "round_median_range_ns" (vec (s/min-i64 rm) (s/max-i64 rm))
+                "sample_range_ns" (vec (s/min-i64 all) (s/max-i64 all)) "samples" (length all)
+                "cv" (cv-of all) "samples_ns" (apply vec all)
+                "output_bytes" (s/parse-uint (nth 4 (car mine)))
+                "samples_per_round" (apply vec (round-counts mine nil)))))))
+
+  ;; True when every round (one invocation record) has exactly reps samples.
+  (def- per-round-ok ((recs (list (list str))) (reps i64)) -> bool
+    (cond ((null recs) t) ((fx= (length (samples-of (nth 3 (car recs)))) reps) (per-round-ok (cdr recs) reps)) (t nil)))
+
+  ;; The sample count of each round, in round order.
+  (def- round-counts ((recs (list (list str))) (acc (list i64))) -> (list i64)
+    (if (null recs) (reverse acc) (round-counts (cdr recs) (cons (length (samples-of (nth 3 (car recs)))) acc))))
+
+  ;; True when every record reports the same output size.
+  (def- same-outputs ((recs (list (list str))) (n str)) -> bool
+    (cond ((null recs) t) ((equal (nth 4 (car recs)) n) (same-outputs (cdr recs) n)) (t nil)))
+
+  ;; The statistics of every arm of a row.
+  (def arms-json ((arms (list str)) (recs (list (list str))) (rounds i64) (reps i64) (acc (map str any))) -> (map str any) (!try)
+    (if (null arms) acc (arms-json (cdr arms) recs rounds reps (put acc (car arms) (arm-json (car arms) recs rounds reps)))))
+
+  ;; run-rounds groups records by round. Emit one load per round, even when adjacent rounds read the same load.
+  (def round-loads ((recs (list (list str))) (last (? str)) (acc (list str))) -> (list str)
+    (if (null recs) (reverse acc)
+      (let* ((rec (car recs)) (round (car rec)))
+        (round-loads (cdr recs) round (if (equal round last) acc (cons (nth 1 rec) acc)))))))
