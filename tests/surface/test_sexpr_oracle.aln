@@ -3,6 +3,7 @@
 (import str :as s)
 (import surface.sexpr :as sx)
 (import surface.lex :as lx)
+(import surface.smap :as sm)
 
 ;; Assert condition `ok`, printing `[FAIL]` and incrementing failure count when false.
 (def- chk ((ok bool) (label str) (fails i64)) -> i64 !io
@@ -143,13 +144,108 @@
               (equal ks3 (list 'int 'bang-eq-eq 'eq 'int 'eof)))
          "lx/tokenize maximal-munch boundary tokens for 1===-2, 1!==!f(), and 1!===2" f4)))
 
+;; Checks that escaped literals preserve plain bytes and report original source coordinates.
+(def- test-quoted-runs ((fails i64)) -> i64 !io
+  (let* ((plain (cat (s/repeat "x" 124) (bytes-byte 1) "\r\ny"))
+         (literal (cat "\"aa\\t" plain "\\x21\""))
+         (result (lx/tokenize (cat literal " next")))
+         (tokens (if (eq (at result 0) 'ok) (at (at result 1) 1) nil))
+         (f1 (chk (and (pairp tokens)
+                       (equal (lx/tok-text (car tokens)) (cat "aa\t" plain "!"))
+                       (fx= (lx/tok-end (car tokens)) (len literal))
+                       (fx= (lx/tok-line (car (cdr tokens))) 2)
+                       (fx= (lx/tok-col (car (cdr tokens))) 8))
+                  "escaped string preserves plain bytes and byte coordinates across CRLF" fails))
+         (bad-escape (lx/tokenize "\"aa\\t123456\n123\\q\""))
+         (raw-newline (lx/tokenize "`ab\\`cd\r\n`")))
+    (chk (and (equal bad-escape (vec 'err "2:4: Invalid escape sequence"))
+              (equal raw-newline (vec 'err "1:8: Unescaped newline in raw identifier")))
+         "errors after copied runs point to the original escape or newline" f1)))
+
+;; Checks that a string and a raw identifier holding `body` both decode to `decoded` and end at the right column.
+(def- check-escaped ((label str) (body str) (decoded str) (fails i64)) -> i64 !io
+  (let* ((lit (cat "\"" body "\""))
+         (raw (cat "`" body "`"))
+         (result (lx/tokenize (cat lit " " raw " next")))
+         (tokens (if (eq (at result 0) 'ok) (at (at result 1) 1) nil)))
+    (chk (and (pairp tokens)
+              (equal (lx/tok-text (car tokens)) decoded)
+              (fx= (lx/tok-end (car tokens)) (len lit))
+              (equal (lx/tok-text (car (cdr tokens))) decoded)
+              (fx= (lx/tok-col (car (cdr (cdr tokens)))) (fx+ (len lit) (fx+ (len raw) 3))))
+         label fails)))
+
+;; Exercises one-byte and \xHH escapes with 0..40 plain bytes between them, across the inline and SIMD thresholds.
+(def- test-dense-escapes ((width i64) (fails i64)) -> i64 !io
+  (if (fx> width 40) fails
+    (let* ((plain (s/repeat "a" width))
+           (tail (cat " with plain byte count " (str width)))
+           (f1 (check-escaped (cat "mixed \\t and \\x41 escapes" tail) (s/repeat (cat plain "\\t" plain "\\x41") 12)
+                              (s/repeat (cat plain "\t" plain "A") 12) fails))
+           (f2 (check-escaped (cat "dense \\x41 escapes" tail) (s/repeat (cat plain "\\x41") 24) (s/repeat (cat plain "A") 24) f1))
+           (f3 (check-escaped (cat "dense \\xeF and \\x0a escapes" tail) (s/repeat (cat plain "\\xeF\\x0a") 12)
+                              (s/repeat (cat plain (bytes-byte 239) "\n") 12) f2))
+           (bad (lx/tokenize (cat "\"" plain "\\x4g\"")))
+           (short (lx/tokenize (cat "\"" plain "\\x4")))
+           (at-col (cat "1:" (str (fx+ width 2)) ": "))
+           (f4 (chk (and (equal bad (vec 'err (cat at-col "Invalid hex digit in \\xHH escape sequence")))
+                         (equal short (vec 'err (cat at-col "Incomplete \\xHH escape sequence"))))
+                    (cat "malformed \\xHH position" tail) f3))
+           (raw-nl (lx/tokenize (cat "`\\t" plain "\n` next")))
+           (f5 (chk (equal raw-nl (vec 'err (cat "1:" (str (fx+ width 4)) ": Unescaped newline in raw identifier")))
+                    (cat "raw identifier newline after an escape" tail) f4)))
+      (test-dense-escapes (fx+ width 1) f5))))
+
+;; Checks line and column after 0..9 string lines of `width` bytes, for the next token and for an escape error.
+(def- test-line-positions ((width i64) (lines i64) (fails i64)) -> i64 !io
+  (cond
+    ((fx> width 80) fails)
+    ((fx> lines 9) (test-line-positions (fx+ width 1) 0 fails))
+    (t
+     (let* ((body (cat (s/repeat (cat (s/repeat "a" width) "\n") lines) (s/repeat "b" (fx- 9 lines))))
+            (ok (lx/tokenize (cat "\"" body "\" z")))
+            (esc (lx/tokenize (cat "\"" body "\\t\" z")))
+            (bad (lx/tokenize (cat "\"" body "\\q\"")))
+            (line (fx+ lines 1))
+            (col (fx+ (fx- 9 lines) (if (fx= lines 0) 2 1)))
+            (next-at (lambda ((r (tuple sym any)) (c i64)) -> bool
+                       (and (eq (at r 0) 'ok)
+                            (let ((tok (car (cdr (at (at r 1) 1))))) (and (fx= (lx/tok-line tok) line) (fx= (lx/tok-col tok) c)))))))
+       (test-line-positions width (fx+ lines 1)
+         (chk (and (next-at ok (fx+ col 2))
+                   (next-at esc (fx+ col 4))
+                   (equal bad (vec 'err (cat (str line) ":" (str col) ": Invalid escape sequence"))))
+              (cat "string position after " (str lines) " lines of " (str width) " bytes") fails))))))
+
+;; Checks warning strings with 0..40 ASCII bytes before each UTF-8 scalar or escape. A decoded key and a dropped space show the rewrite.
+(def- test-warning-runs ((width i64) (fails i64)) -> i64 !io
+  (if (fx> width 40) fails
+    (let* ((plain (s/repeat "a" width))
+           (utf8 (cat plain (bytes-byte 195) (bytes-byte 169) plain (bytes-byte 226) (bytes-byte 130) (bytes-byte 172)
+                      plain (bytes-byte 240) (bytes-byte 159) (bytes-byte 152) (bytes-byte 128)))
+           (sm-any (vec (vec "m.alh" "m.aln")))
+           (doc (lambda ((key str)) -> str (cat "[ {\"file\":\"x\",\"line\":1,\"" key "\":\"" key "\"}]")))
+           (out (lambda ((key str) (raw str)) -> str (cat "[{\"file\":\"x\",\"line\":1,\"" key "\":\"" raw "\"}]")))
+           (mixed (s/repeat utf8 6))
+           (escaped (cat (s/repeat (cat plain "\\n" plain "\\u00e9" plain "\\u20ac" plain "\\ud83d\\ude00" plain "\\/") 6) plain))
+           (decoded (cat (s/repeat (cat plain "\\n" utf8 plain "/") 6) plain))
+           (cut (doc (cat mixed plain (bytes-byte 226) (bytes-byte 130))))
+           (ctl (doc (cat mixed plain (bytes-byte 1)))))
+      (test-warning-runs (fx+ width 1)
+        (chk (and (equal (sm/remap-json-warnings sm-any (doc mixed)) (out mixed mixed))
+                  (equal (sm/remap-json-warnings sm-any (doc escaped)) (out decoded escaped))
+                  (equal (sm/remap-json-warnings sm-any cut) cut)
+                  (equal (sm/remap-json-warnings sm-any ctl) ctl))
+             (cat "warning strings with ASCII run length " (str width)) fails)))))
+
 ;; Entrypoint returning 0 iff all sexpr/lex oracle checks pass.
 (def main () -> i64 (!io !fs-ro !try)
   (let* ((f1 (test-reader-parity 0))
          (f2 (test-fragment-rules f1))
          (f3 (test-encode-sym f2))
          (f4 (test-ast-exact-eq f3))
-         (f5 (test-lex-smoke f4)))
-    (if (fx= f5 0)
+         (f5 (test-dense-escapes 0 (test-quoted-runs (test-lex-smoke f4))))
+         (f6 (test-warning-runs 0 (test-line-positions 0 0 f5))))
+    (if (fx= f6 0)
       (progn (print "[PASS] test_sexpr_oracle") 0)
-      (progn (print-err (cat "[FAIL] test_sexpr_oracle: " (str f5) " failure(s)")) 1))))
+      (progn (print-err (cat "[FAIL] test_sexpr_oracle: " (str f6) " failure(s)")) 1))))

@@ -198,12 +198,10 @@
   ;; Advances the stream by one token in O(1) via compact 5-field struct alloc and inline typed vec-ref.
   (def ps-next ((ps ParseState)) -> ParseState
     (let* ((ctx (parsestate-ctx ps))
-           (toks (parsectx-toks ctx))
-           (idx (parsestate-idx ps)))
-      (if (parsestate-pend ps)
-        (make-parsestate ctx idx (vec-ref toks idx) nil (parsestate-flags ps))
-        (let ((ni (if (fx< (fx+ idx 1) (parsectx-n ctx)) (fx+ idx 1) idx)))
-          (make-parsestate ctx ni (vec-ref toks ni) nil (parsestate-flags ps))))))
+           (idx (parsestate-idx ps))
+           (next (fx+ idx 1))
+           (ni (if (and (fx< next (parsectx-n ctx)) (not (parsestate-pend ps))) next idx)))
+      (make-parsestate ctx ni (vec-ref (parsectx-toks ctx) ni) nil (parsestate-flags ps))))
 
   ;; Peeks the token kind at offset off (0 = current, 1 = next) accounting for pending split tokens.
   (def ps-peek-kind ((ps ParseState) (off i64)) -> sym
@@ -232,15 +230,13 @@
              (ti (fx+ (parsestate-idx ps) (if (parsestate-pend ps) (fx- off 1) off))))
         (lx/tok-start (vec-ref (parsectx-toks ctx) (if (fx< ti n) ti (fx- n 1)))))))
 
-  ;; Returns t iff the current token is an unescaped identifier equal to kw (O(1) length + first-byte pre-filter).
+  ;; Returns t iff the current token is an unescaped identifier matching all bytes of kw.
   (def ps-is-kw ((ps ParseState) (kw str)) -> bool
     (let ((c (parsestate-cur ps)))
       (if (not (eq (lx/tok-kind c) 'ident))
         nil
-        (let ((t (lx/tok-text c))
-              (nk (len kw)))
-          (and (fx= (len t) nk)
-               (or (fx= nk 0) (and (fx= (byte t 0) (byte kw 0)) (equal t kw))))))))
+        (let ((txt (lx/tok-text c)))
+          (and (fx= (string-length txt) (string-length kw)) (string-eq-at txt 0 kw))))))
 
   ;; Returns t iff the current token is end-of-file.
   (def ps-eof-p ((ps ParseState)) -> bool

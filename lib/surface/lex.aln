@@ -8,6 +8,7 @@
           Tok make-tok tok-p
           tok-kind tok-text tok-start tok-end tok-line tok-col tok-lead tok-trail
           parse-hex-bin-int)
+  (import json_scan :as scan)
 
   ;; ---- Compact 6-field Token struct (`se = start|(end<<28)`, `lc = line|(col<<28)`: 56 B vs 72 B, 0 TLS spills) ----
 
@@ -51,9 +52,6 @@
   (defmacro ident-cont-byte? (cc)
     `(fx= (byte "0000000000000000000000000000000000000000000000001111111111000000011111111111111111111111111000010111111111111111111111111110000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000" ,cc) 49))
 
-  ;; Tests whether cc can continue a plain .alh identifier ([a-z0-9_A-Z]).
-  (def- is-ident-cont ((cc i64)) -> bool (ident-cont-byte? cc))
-
   ;; Tests whether cc is an ASCII letter [A-Za-z].
   (def- is-alpha ((cc i64)) -> bool (or (and (fx>= cc 97) (fx<= cc 122)) (and (fx>= cc 65) (fx<= cc 90))))
 
@@ -80,7 +78,9 @@
   ;; Returns packed `first-sep | (multi << 30)` iff s matches strict `[A-Za-z][A-Za-z0-9]*(sep[A-Za-z0-9]+)+`, else -1.
   (def- strict-sep-pos ((s str) (sep i64)) -> i64
     (let ((n (string-length s)))
-      (if (and (fx>= n 3) (is-alpha (byte s 0))) (strict-sep-scan s 1 n sep -1) -1)))
+      (if (and (fx>= n 3) (is-alpha (byte s 0)) (fx>= (bytes-find-byte-in s 1 (fx- n 1) sep) 0))
+        (strict-sep-scan s 1 n sep -1)
+        -1)))
 
   ;; Returns t iff s matches strict bijective snake_case [A-Za-z][A-Za-z0-9]*(_[A-Za-z0-9]+)+.
   (def is-strict-snake-p ((s str)) -> bool (fx>= (strict-sep-pos s 95) 0))
@@ -326,79 +326,194 @@
               (fx= (fxand (fxor w (fxor (fx- w 1633771873) (fx+ w 84215045))) 2155905152) 0)))
        (scan-ident s (fx+ idx 4) n))
       ((fx>= idx n) idx)
-      ((is-ident-cont (byte s idx)) (scan-ident s (fx+ idx 1) n))
+      ((ident-cont-byte? (byte s idx)) (scan-ident s (fx+ idx 1) n))
       (t idx)))
 
-  ;; Decodes one escape sequence starting at the byte right after '\', returning (values err-msg byte next-idx).
-  (def- decode-escape ((s str) (idx i64) (n i64) (term i64) (line i64) (col i64) (ol0 i64) (oc0 i64)) -> (values (? str) i64 i64)
-    (if (fx>= idx n)
-      (values (lex-err-msg ol0 oc0 (if (fx= term 34) "Unterminated string literal" "Unterminated raw identifier")) 0 idx)
-      (let ((cc (byte s idx)))
-        (cond
-          ((fx= cc 92) (values nil 92 (fx+ idx 1)))
-          ((fx= cc term) (values nil term (fx+ idx 1)))
-          ((fx= cc 110) (values nil 10 (fx+ idx 1)))
-          ((fx= cc 114) (values nil 13 (fx+ idx 1)))
-          ((fx= cc 116) (values nil 9 (fx+ idx 1)))
-          ((fx= cc 120)
-           (if (fx> (fx+ idx 3) n)
-             (values (lex-err-msg line col "Incomplete \\xHH escape sequence") 0 idx)
-             (let ((hi (hex-val (byte s (fx+ idx 1))))
-                   (lo (hex-val (byte s (fx+ idx 2)))))
-               (if (or (fx< hi 0) (fx< lo 0))
-                 (values (lex-err-msg line col "Invalid hex digit in \\xHH escape sequence") 0 idx)
-                 (values nil (fxor (fxshl hi 4) lo) (fx+ idx 3))))))
-          (t (values (lex-err-msg line col "Invalid escape sequence") 0 idx))))))
+  ;; Decodes the byte after a backslash for every escape except \xHH, or returns -1.
+  (def- simple-escape ((cc i64) (term i64)) -> i64
+    (cond
+      ((or (fx= cc 92) (fx= cc term)) cc)
+      ((fx= cc 110) 10)
+      ((fx= cc 114) 13)
+      ((fx= cc 116) 9)
+      (t -1)))
 
-  ;; Tail-recursively scans a "..." string or `...` raw-ident into a strbuf, returning (values err-msg end line col text).
-  (def- scan-quoted-sb ((s str) (idx i64) (n i64) (line i64) (col i64) (ol0 i64) (oc0 i64) (term i64) (allow-nl bool) (sb !strbuf))
-    -> (values (? str) i64 i64 i64 str)
-    (if (fx>= idx n)
-      (values (lex-err-msg ol0 oc0 (if (fx= term 34) "Unterminated string literal" "Unterminated raw identifier")) idx line col "")
-      (let ((cc (byte s idx)))
-        (cond
-          ((fx= cc term) (values nil (fx+ idx 1) line (fx+ col 1) (strbuf-to-str sb)))
-          ((fx= cc 92)
-           (bind ((err (? str)) (b i64) (nidx i64)) (decode-escape s (fx+ idx 1) n term line col ol0 oc0)
-             (if (not (null err))
-               (values err idx line col "")
-               (scan-quoted-sb s nidx n line (fx+ col (fx- nidx idx)) ol0 oc0 term allow-nl (strbuf-push-byte! sb b)))))
-          ((or (fx= cc 10) (fx= cc 13))
-           (if (not allow-nl)
-             (values (lex-err-msg line col "Unescaped newline in raw identifier") idx line col "")
-             (let ((nline (if (fx= cc 10) (fx+ line 1) line))
-                   (ncol (if (fx= cc 10) 1 (fx+ col 1))))
-               (scan-quoted-sb s (fx+ idx 1) n nline ncol ol0 oc0 term allow-nl (strbuf-push-byte! sb cc)))))
-          (t (scan-quoted-sb s (fx+ idx 1) n line (fx+ col 1) ol0 oc0 term allow-nl (strbuf-push-byte! sb cc)))))))
+  ;; Decodes two ASCII hex digits to a byte, or returns -1.
+  (def- hex-pair ((hi i64) (lo i64)) -> i64
+    (let ((h (hex-val hi)) (l (hex-val lo))) (if (or (fx< h 0) (fx< l 0)) -1 (fxor (fxshl h 4) l))))
 
-  ;; Fast-scans unescaped bytes of a "..." or `...` literal before falling back to scan-quoted-sb (zero-alloc values).
-  (def- scan-quoted-fast ((s str) (start i64) (idx i64) (n i64) (line i64) (col i64) (ol0 i64) (oc0 i64) (term i64) (allow-nl bool))
-    -> (values (? str) i64 i64 i64 str)
-    (if (fx>= idx n)
-      (values (lex-err-msg ol0 oc0 (if (fx= term 34) "Unterminated string literal" "Unterminated raw identifier")) idx line col "")
-      (let ((cc (byte s idx)))
+  ;; Scans a short tail for a quote or backslash, allowing every other byte.
+  (def- scan-string-tail ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n) n
+      (let ((b (byte s i)))
+        (if (or (fx= b 34) (fx= b 92)) i (scan-string-tail s (fx+ i 1) n)))))
+
+  ;; Finds a quote or backslash in bounded SIMD windows after the caller has checked a 32-byte prefix.
+  (def- scan-string-window ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n) n
+      (let* ((end (if (fx< (fx- n i) 128) n (fx+ i 128)))
+             (slash (bytes-find-byte-in s i end 92))
+             (close (bytes-find-byte-in s i (if (fx< slash 0) end slash) 34)))
         (cond
-          ((fx= cc term) (values nil (fx+ idx 1) line (fx+ col 1) (sub s start idx)))
+          ((fx>= close 0) close)
+          ((fx>= slash 0) slash)
+          (t (scan-string-window s end n))))))
+
+  ;; Marks quote and backslash lanes in an eight-byte word. Only the lowest marked lane is exact.
+  (defmacro string-special-mask (w)
+    `(let ((word# ,w))
+       (u64-and (u64-and (u64-not word#) 9259542123273814144)
+                (u64-or (u64- (u64-xor word# 2459565876494606882) 72340172838076673)
+                        (u64- (u64-xor word# 6655295901103053916) 72340172838076673)))))
+
+  ;; Is zero iff no byte of a four-byte word is a backslash, `term`, or (raw identifiers only) a control byte.
+  (defmacro word-stop-mask (w term)
+    `(let* ((term# ,term)
+            (quote# (fxxor ,w (fx* term# 16843009)))
+            (slash# (fxxor ,w 1549556828))
+            (stop# (fxor (fxand (fx- quote# 16843009) (fxxor quote# 4294967295))
+                         (fxand (fx- slash# 16843009) (fxxor slash# 4294967295)))))
+       (fxand 2155905152
+              (if (fx= term# 34) stop#
+                (fxor stop# (fxand (fx- ,w 538976288) (fxxor ,w 4294967295)))))))
+
+  ;; Continues a run in SWAR code up to `simd-from`, then switches to SIMD windows.
+  (def- scan-string-far ((s str) (i i64) (n i64) (simd-from i64)) -> i64
+    (cond
+      ((fx> (fx+ i 8) n) (scan-string-tail s i n))
+      ((fx>= i simd-from) (scan-string-window s i n))
+      (t
+       (let ((m (string-special-mask (bytes-u64-at s i))))
+         (if (u64= m 0) (scan-string-far s (fx+ i 8) n simd-from)
+           (fx+ i (scan/swar8-hit m)))))))
+
+  ;; Probes two words inline because most literals that reach the slow path are short.
+  (def- scan-string-run ((s str) (i i64) (n i64)) -> i64
+    (if (fx> (fx+ i 16) n) (scan-string-tail s i n)
+      (let ((first (string-special-mask (bytes-u64-at s i))))
+        (if (not (u64= first 0)) (fx+ i (scan/swar8-hit first))
+          (let ((second (string-special-mask (bytes-u64-at s (fx+ i 8)))))
+            (if (u64= second 0) (scan-string-far s (fx+ i 16) n (fx+ i 32))
+              (fx+ i (fx+ 8 (scan/swar8-hit second)))))))))
+
+  ;; Finds the closing backtick, escape, or newline of a raw identifier, or n.
+  (def- scan-raw-run ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n) n
+      (let ((b (byte s i)))
+        (if (or (fx= b 96) (fx= b 92) (fx= b 10) (fx= b 13)) i (scan-raw-run s (fx+ i 1) n)))))
+
+  ;; Selects the opener error for an unterminated string or raw identifier.
+  (def- unterminated-literal ((term i64)) -> str
+    (if (fx= term 34) "Unterminated string literal" "Unterminated raw identifier"))
+
+  ;; Decodes escapes with a fixed source stride per kind and probes 32 plain bytes inline between them.
+  (def- scan-quoted-sb ((sb !strbuf) (s str) (i i64) (term i64) (run-start i64)) -> (values (? str) i64 str)
+    (if (fx>= i (string-length s))
+      (values (unterminated-literal term) -1 "")
+      (let ((n (string-length s))
+            (cc (byte s i))
+            (next (fx+ i 1)))
+        (cond
           ((fx= cc 92)
-           (let* (((sb !strbuf) (strbuf-new (fx+ (fx- idx start) 16)))
-                  ((sb1 !strbuf) (if (fx> idx start) (strbuf-push-slice! sb s start idx) sb)))
-             (scan-quoted-sb s idx n line col ol0 oc0 term allow-nl sb1)))
-          ((or (fx= cc 10) (fx= cc 13))
-           (if (not allow-nl)
-             (values (lex-err-msg line col "Unescaped newline in raw identifier") idx line col "")
-             (let ((nline (if (fx= cc 10) (fx+ line 1) line))
-                   (ncol (if (fx= cc 10) 1 (fx+ col 1))))
-               (scan-quoted-fast s start (fx+ idx 1) n nline ncol ol0 oc0 term allow-nl))))
-          (t (scan-quoted-fast s start (fx+ idx 1) n line (fx+ col 1) ol0 oc0 term allow-nl))))))
+           (let* ((e (if (fx< next n) (byte s next) -1))
+                  (end (fx+ i 4)))
+             (cond
+               ((not (fx= e 120))
+                (let ((v (simple-escape e term)))
+                  (cond
+                    ((fx>= v 0)
+                     (scan-quoted-sb (strbuf-push-byte! sb v) s (fx+ i 2) term (fx+ i 2)))
+                    ((fx< e 0) (values (unterminated-literal term) -1 ""))
+                    (t (values "Invalid escape sequence" i "")))))
+               ((fx> end n) (values "Incomplete \\xHH escape sequence" i ""))
+               (t
+                (let ((v (hex-pair (byte s (fx+ i 2)) (byte s (fx+ i 3)))))
+                  (if (fx< v 0) (values "Invalid hex digit in \\xHH escape sequence" i "")
+                    (scan-quoted-sb (strbuf-push-byte! sb v) s end term end)))))))
+          ((fx= cc term) (values nil next (strbuf-to-str sb)))
+          ((and (fx= term 34) (fx>= (fx- i run-start) 32))
+           (let ((stop (scan-string-window s next n)))
+             (scan-quoted-sb (strbuf-push-slice! sb s i stop) s stop term run-start)))
+          ((and (not (fx= term 34)) (or (fx= cc 10) (fx= cc 13)))
+           (values "Unescaped newline in raw identifier" i ""))
+          ((fx> (fx+ i 4) n) (scan-quoted-sb (strbuf-push-byte! sb cc) s next term run-start))
+          (t
+           (let* ((w (bytes-u32-at s i)) (b1 (fxand (fxshr w 8) 255)))
+             (cond
+               ((or (fx= b1 92) (fx= b1 term))
+                ;; A lone plain byte before an escape is emitted together with it.
+                (let* ((e (if (fx= b1 92) (fxand (fxshr w 16) 255) -1)) (hex (and (fx= e 120) (fx< (fx+ i 4) n)))
+                       (v (if hex (hex-pair (fxshr w 24) (byte s (fx+ i 4))) (simple-escape e term))))
+                  (cond
+                    ((fx< v 0) (scan-quoted-sb (strbuf-push-byte! sb cc) s next term run-start))
+                    (hex (scan-quoted-sb (strbuf-push-u16! sb (fxor cc (fxshl v 8))) s (fx+ i 5) term (fx+ i 5)))
+                    (t (scan-quoted-sb (strbuf-push-u16! sb (fxor cc (fxshl v 8))) s (fx+ i 3) term (fx+ i 3))))))
+               ;; Two or three plain bytes before a backslash need no word mask.
+               ((and (or (fx= term 34) (fx> b1 31)) (or (fx= (fxand w 16711680) 6029312) (fx= (fxshr w 24) 92)))
+                (scan-quoted-sb (strbuf-push-u16! sb (fxand w 65535)) s (fx+ i 2) term run-start))
+               (t
+                (let ((m (word-stop-mask w term)))
+                  (cond
+                    ((fx= m 0) (scan-quoted-sb (strbuf-push-u32! sb w) s (fx+ i 4) term run-start))
+                    ((fx= (fxand m 32768) 0)
+                     (scan-quoted-sb (strbuf-push-u16! sb (fxand w 65535)) s (fx+ i 2) term run-start))
+                    (t (scan-quoted-sb (strbuf-push-byte! sb cc) s next term run-start))))))))))))
+
+  ;; Decodes a literal whose first run ends at j, or reports why the run is not a literal.
+  (def- scan-quoted-text ((s str) (start i64) (j i64) (n i64) (term i64)) -> (values (? str) i64 str)
+    (cond
+      ((fx>= j n) (values (unterminated-literal term) -1 ""))
+      ((fx= (byte s j) 92)
+       (let (((out !strbuf) (strbuf-new (fx+ (fx- j start) 16))))
+         (if (fx< (fx- j start) 3) (scan-quoted-sb out s start term start)
+           (scan-quoted-sb (strbuf-push-slice! out s start j) s j term j))))
+      (t (values "Unescaped newline in raw identifier" j ""))))
+
+  ;; Returns the packed position of `end`, where `bol` is the offset of column 0 on the current line.
+  ;; Counts LF lanes eight bytes at a time. The SIMD scan runs only after 32 LF-free bytes on a line.
+  (def- quoted-pos ((s str) (i i64) (end i64) (line i64) (bol i64)) -> i64
+    (let ((left (fx- end i)))
+      (cond
+        ((fx<= left 0) (pk-lc line (fx- end bol)))
+        ((fx< end 8)
+         (if (fx= (byte s i) 10) (quoted-pos s (fx+ i 1) end (fx+ line 1) i) (quoted-pos s (fx+ i 1) end line bol)))
+        ((fx< left 8)
+         ;; Reload the last eight bytes and shift out the ones already counted.
+         (let* ((w (u64-shr (bytes-u64-at s (fx- end 8)) (fxshl (fx- 8 left) 3))) (m (scan/swar8-eq w 10)))
+           (if (u64= m 0) (pk-lc line (fx- end bol))
+             (pk-lc (fx+ line (i64-popcnt m)) (fx+ (fx- left 7) (fxshr (i64-clz m) 3))))))
+        (t
+         (let ((m (scan/swar8-eq (bytes-u64-at s i) 10)) (next (fx+ i 8)))
+           (cond
+             ((not (u64= m 0))
+              (quoted-pos s next end (fx+ line (i64-popcnt m)) (fx- (fx+ i 7) (fxshr (i64-clz m) 3))))
+             ((or (fx< left 64) (fx< (fx- i bol) 32)) (quoted-pos s next end line bol))
+             (t
+              (let ((nl (bytes-find-byte-in s next end 10)))
+                (if (fx< nl 0) (pk-lc line (fx- end bol))
+                  (quoted-pos s (fx+ nl 1) end (fx+ line 1) nl))))))))))
+
+  ;; Returns the text, end offset, and packed end position of a literal whose first plain run stops at j.
+  (def- scan-quoted-fast ((s str) (start i64) (j i64) (n i64) (line i64) (col i64) (term i64)) -> (values (? str) i64 i64 str)
+    (if (and (fx< j n) (fx= (byte s j) term))
+      (let ((end (fx+ j 1))) (values nil end (quoted-end-pos s start end line col term) (sub s start j)))
+      (bind ((err (? str)) (end i64) (txt str)) (scan-quoted-text s start j n term)
+        (if (fx< end 0)
+          (values (lex-err-msg line (fx- col 1) (unterminated-literal term)) end 0 "")
+          (let ((lc (quoted-end-pos s start end line col term)))
+            (values (if (null err) nil (lex-err-msg (lc-line lc) (lc-col lc) err)) end lc txt))))))
+
+  ;; Returns the packed position of `end`. A raw identifier ends before any newline, so only strings count lines.
+  (def- quoted-end-pos ((s str) (start i64) (end i64) (line i64) (col i64) (term i64)) -> i64
+    (if (fx= term 34) (quoted-pos s start end line (fx- start col)) (pk-lc line (fx+ col (fx- end start)))))
 
   ;; Reads a backtick raw identifier starting at idx (byte after opening '`'), rejecting empty ``.
-  (def- read-raw-ident ((s str) (idx i64) (n i64) (line i64) (col i64)) -> (values (? str) i64 i64 i64 str)
-    (bind ((err (? str)) (end i64) (eline i64) (ecol i64) (txt str))
-          (scan-quoted-fast s idx idx n line col line (fx- col 1) 96 nil)
+  (def- read-raw-ident ((s str) (idx i64) (n i64) (line i64) (col i64)) -> (values (? str) i64 i64 str)
+    (bind ((err (? str)) (end i64) (lc i64) (txt str)) (scan-quoted-fast s idx (scan-raw-run s idx n) n line col 96)
       (cond
-        ((not (null err)) (values err end eline ecol ""))
-        ((fx= (len txt) 0) (values (lex-err-msg line (fx- col 1) "Empty raw identifier") end eline ecol ""))
-        (t (values nil end eline ecol txt)))))
+        ((not (null err)) (values err end lc ""))
+        ((fx= (len txt) 0) (values (lex-err-msg line (fx- col 1) "Empty raw identifier") end lc ""))
+        (t (values nil end lc txt)))))
 
   ;; Scans decimal digits and '_' separators, returning (values end has-us).
   (def- scan-dec-digits ((s str) (idx i64) (n i64) (has-us bool)) -> (values i64 bool)
@@ -597,7 +712,7 @@
            (emit-tok-and-loop s ch2 (make-tokrec 'kw txt (fxor idx (fxshl end 28)) lc lead nil)
                               end (fx+ lc (fxshl (fx- end idx) 28)) acc)))
         ((and (fx< nxt n) (fx= (byte s nxt) 96))
-         (bind ((err (? str)) (end i64) (eline i64) (ecol i64) (txt str))
+         (bind ((err (? str)) (end i64) (elc i64) (txt str))
                (read-raw-ident s (fx+ nxt 1) n (lc-line lc) (fx+ (lc-col lc) 2))
            (if (not (null err)) (vec 'err err)
              (let* ((tlen (len txt))
@@ -605,7 +720,7 @@
                                   (pairp acc) (eq (tokrec-kind (car acc)) 'kw)
                                   (cond ((fx= tlen 4) (equal txt "loop")) ((fx= tlen 3) (equal txt "for")) (t (equal txt "while"))))
                            (fxor ch1 268435456) ch1)))
-               (emit-tok-and-loop s ch2 (make-tokrec 'kw txt (fxor idx (fxshl end 28)) lc lead nil) end (pk-lc eline ecol) acc)))))
+               (emit-tok-and-loop s ch2 (make-tokrec 'kw txt (fxor idx (fxshl end 28)) lc lead nil) end elc acc)))))
         (t (emit-tok-and-loop s ch1 (make-tokrec 'colon ":" (fxor idx (fxshl nxt 28)) lc lead nil) nxt (fx+ lc 268435456) acc)))))
 
   ;; Cold fallback for escaped strings/raw-idents, non-decimal/float numbers, and rare punct (6 GPRs: zero TLS spills).
@@ -614,15 +729,19 @@
       (cond
         ((fx= cc 58) (lex-colon s idx1 ch lc lead acc))
         ((fx= cc 34)
-         (bind ((err (? str)) (end i64) (eline i64) (ecol i64) (txt str))
-               (scan-quoted-fast s nxt nxt n (lc-line lc) (fx+ (lc-col lc) 1) (lc-line lc) (lc-col lc) 34 t)
-           (if (not (null err)) (vec 'err err)
-             (emit-tok-and-loop s ch1 (make-tokrec 'str txt (fxor idx1 (fxshl end 28)) lc lead nil) end (pk-lc eline ecol) acc))))
+         (let ((j (scan-string-run s nxt n)) (line (lc-line lc)) (col (fx+ (lc-col lc) 1)))
+           (if (and (fx< j n) (fx= (byte s j) 34))
+             (let ((end (fx+ j 1)))
+               (emit-tok-and-loop s ch1 (make-tokrec 'str (sub s nxt j) (fxor idx1 (fxshl end 28)) lc lead nil)
+                                  end (quoted-pos s nxt end line (fx- nxt col)) acc))
+             (bind ((err (? str)) (end i64) (elc i64) (txt str)) (scan-quoted-fast s nxt j n line col 34)
+               (if (not (null err)) (vec 'err err)
+                 (emit-tok-and-loop s ch1 (make-tokrec 'str txt (fxor idx1 (fxshl end 28)) lc lead nil) end elc acc))))))
         ((fx= cc 96)
-         (bind ((err (? str)) (end i64) (eline i64) (ecol i64) (txt str))
+         (bind ((err (? str)) (end i64) (elc i64) (txt str))
                (read-raw-ident s nxt n (lc-line lc) (fx+ (lc-col lc) 1))
            (if (not (null err)) (vec 'err err)
-             (emit-tok-and-loop s ch1 (make-tokrec 'raw-ident txt (fxor idx1 (fxshl end 28)) lc lead nil) end (pk-lc eline ecol) acc))))
+             (emit-tok-and-loop s ch1 (make-tokrec 'raw-ident txt (fxor idx1 (fxshl end 28)) lc lead nil) end elc acc))))
         ((is-digit cc)
          (bind ((err (? str)) (nk sym) (ntxt str) (end2 i64)) (read-number s idx1 n (lc-line lc) (lc-col lc))
            (if (not (null err)) (vec 'err err)
@@ -740,7 +859,10 @@
               (if (eq (at r 0) 'ok) (let ((p (at r 1))) (vec 'ok (vec sheb (at p 0) (at p 1) (at p 2)))) r))
             (let ((eof-tok (make-tokrec 'eof "" (fxor n (fxshl n 28)) (pk-lc 1 (fx+ n 1)) nil nil)))
               (vec 'ok (vec sheb (list eof-tok) nil 1)))))
-        (let ((r (lex-loop src 0 0 1 1 t nil nil)))
+        ;; A source that starts with a token has no leading trivia to skip.
+        (let ((r (if (and (fx> n 0) (fx> (byte src 0) 32) (not (fx= (byte src 0) 47)))
+                   (lex-tok src 0 0 (pk-lc 1 1) nil nil)
+                   (lex-loop src 0 0 1 1 t nil nil))))
           (if (eq (at r 0) 'ok) (let ((p (at r 1))) (vec 'ok (vec nil (at p 0) (at p 1) (at p 2)))) r)))))
 
   ;; Tight 4x-unrolled backwards copy (`dst` arg 0 -> `__pwf`, typed `(list Tok)`, 4x fewer loop checks).

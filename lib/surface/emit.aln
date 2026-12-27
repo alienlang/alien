@@ -963,21 +963,14 @@
            (if (vec-ref p 1) (strbuf-push-byte! s1 10) s1)))
         (t sb))))
 
-  ;; Emits a list of EmitNodes space-separated directly into affine !strbuf (`sb` arg 0 -> `__pwf`, inline 1..4B atoms).
+  ;; Emits a list of EmitNodes space-separated directly into affine !strbuf.
   (def- emit-compact-list ((sb !strbuf) (items (list any)) (first bool)) -> !strbuf
     (if (null items) sb
       (let* (((nd (vec any)) (car items)) (k (vec-ref nd 0)))
         (cond
           ((eq k 'atom)
-           (let* (((p str) (vec-ref nd 1)) (pn (string-length p))
-                  ((s2 !strbuf)
-                   (cond (first (cond ((fx= pn 1) (strbuf-push-byte! sb (byte p 0))) ((fx= pn 2) (strbuf-push-u16! sb (bytes-u16-at p 0)))
-                                      ((fx= pn 4) (strbuf-push-u32! sb (bytes-u32-at p 0))) ((fx= pn 0) sb) (t (strbuf-push-str! sb p))))
-                         ((fx= pn 1) (strbuf-push-u16! sb (fxor 32 (fxshl (byte p 0) 8))))
-                         ((fx= pn 2) (strbuf-push-u16! (strbuf-push-byte! sb 32) (bytes-u16-at p 0)))
-                         ((fx= pn 4) (strbuf-push-u32! (strbuf-push-byte! sb 32) (bytes-u32-at p 0)))
-                         (t (strbuf-push-str! (strbuf-push-byte! sb 32) p)))))
-             (emit-compact-list s2 (cdr items) nil)))
+           (let (((p str) (vec-ref nd 1)))
+             (emit-compact-list (push-atom-sb! sb p (string-length p) (not first)) (cdr items) nil)))
           ((eq k 'cmt) (emit-compact-list sb (cdr items) first))
           (t (emit-compact-list (emit-compact-node (if first sb (strbuf-push-byte! sb 32)) nd) (cdr items) nil))))))
 

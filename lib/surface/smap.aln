@@ -8,6 +8,7 @@
           validate-map-headers parse-and-validate-map lookup-span lookup-line-only
           remap-diagnostics remap-json-diag remap-json-warnings
           mk-loop-rec mk-map-row mk-source-map)
+  (import json_scan :as scan)
 
   ;; ---- Record constructors ----
 
@@ -692,30 +693,40 @@
   ;; True iff byte b is a valid UTF-8 continuation byte (0x80..0xBF).
   (def- utf8-cont-p ((b i64)) -> bool (fx= (fxand b 192) 128))
 
-  ;; Returns valid RFC 3629 multi-byte UTF-8 sequence length (2..4) at s[i..n), or 0 if invalid.
-  (def- utf8-valid-len ((s str) (i i64) (n i64)) -> i64
-    (let ((b0 (byte s i)))
-      (cond
-        ((and (fx>= b0 194) (fx<= b0 223) (fx< (fx+ i 1) n)) (if (utf8-cont-p (byte s (fx+ i 1))) 2 0))
-        ((and (fx>= b0 224) (fx<= b0 239) (fx< (fx+ i 2) n))
-         (let ((b1 (byte s (fx+ i 1))) (b2 (byte s (fx+ i 2))))
-           (if (and (utf8-cont-p b1) (utf8-cont-p b2)
-                    (or (not (fx= b0 224)) (fx>= b1 160)) (or (not (fx= b0 237)) (fx<= b1 159))) 3 0)))
-        ((and (fx>= b0 240) (fx<= b0 244) (fx< (fx+ i 3) n))
-         (let ((b1 (byte s (fx+ i 1))) (b2 (byte s (fx+ i 2))) (b3 (byte s (fx+ i 3))))
-           (if (and (utf8-cont-p b1) (utf8-cont-p b2) (utf8-cont-p b3)
-                    (or (not (fx= b0 240)) (fx>= b1 144)) (or (not (fx= b0 244)) (fx<= b1 143))) 4 0)))
-        (t 0))))
+  ;; Returns the length of the RFC 3629 sequence starting with b0 at s[i..n), or 0 if invalid.
+  (def- utf8-valid-len ((s str) (i i64) (n i64) (b0 i64)) -> i64
+    (cond
+      ((fx< b0 224)
+       (if (and (fx>= b0 194) (fx< (fx+ i 1) n) (utf8-cont-p (byte s (fx+ i 1)))) 2 0))
+      ((fx< b0 240)
+       (if (fx>= (fx+ i 2) n) 0
+         (let* ((tail (bytes-u16-at s (fx+ i 1))) (b1 (fxand tail 255)))
+           (if (and (fx= (fxand tail 49344) 32896)
+                    (or (not (fx= b0 224)) (fx>= b1 160)) (or (not (fx= b0 237)) (fx<= b1 159))) 3 0))))
+      ((and (fx<= b0 244) (fx< (fx+ i 3) n))
+       (let ((b1 (byte s (fx+ i 1))) (b2 (byte s (fx+ i 2))) (b3 (byte s (fx+ i 3))))
+         (if (and (utf8-cont-p b1) (utf8-cont-p b2) (utf8-cont-p b3)
+                  (or (not (fx= b0 240)) (fx>= b1 144)) (or (not (fx= b0 244)) (fx<= b1 143))) 4 0)))
+      (t 0)))
 
-  ;; Checks whether s[i..n) consists solely of valid RFC 3629 UTF-8 byte sequences.
-  (def- valid-utf8-loop ((s str) (i i64) (n i64)) -> bool
+  ;; Validates s[i..n), calling the SIMD scan only after `run` reaches 32 clean ASCII bytes.
+  (def- valid-utf8-loop ((s str) (i i64) (n i64) (run i64)) -> bool
     (if (fx>= i n) t
       (let ((b (byte s i)))
-        (if (fx< b 128) (valid-utf8-loop s (fx+ i 1) n)
-          (let ((ulen (utf8-valid-len s i n))) (if (fx> ulen 0) (valid-utf8-loop s (fx+ i ulen) n) nil))))))
+        (cond
+          ((fx>= b 128)
+           (let ((ulen (utf8-valid-len s i n b)))
+             (if (fx> ulen 0) (valid-utf8-loop s (fx+ i ulen) n 0) nil)))
+          ((fx> (fx+ i 8) n) (valid-utf8-loop s (fx+ i 1) n run))
+          (t
+           (let ((high (u64-and (bytes-u64-at s i) 9259542123273814144)))
+             (cond
+               ((not (u64= high 0)) (valid-utf8-loop s (fx+ i (fxshr (i64-ctz high) 3)) n 0))
+               ((fx>= run 24) (valid-utf8-loop s (bytes-find-non-ascii s (fx+ i 8)) n 0))
+               (t (valid-utf8-loop s (fx+ i 8) n (fx+ run 8))))))))))
 
   ;; Returns t iff the entire string s is valid RFC 3629 UTF-8.
-  (def- valid-utf8-p ((s str)) -> bool (valid-utf8-loop s 0 (len s)))
+  (def- valid-utf8-p ((s str)) -> bool (valid-utf8-loop s 0 (len s) 0))
 
   ;; Appends RFC 8259 JSON-escaped string body for s[i..n) into out, replacing invalid UTF-8 with \ufffd.
   (def- push-json-body ((s str) (i i64) (n i64) (out !strbuf)) -> !strbuf
@@ -733,7 +744,7 @@
            (push-json-body s (fx+ i 1) n
              (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-str! out "\\u00") (hex-nib (fxand (fxshr b 4) 15))) (hex-nib (fxand b 15)))))
           ((fx>= b 128)
-           (let ((ulen (utf8-valid-len s i n)))
+           (let ((ulen (utf8-valid-len s i n b)))
              (if (fx> ulen 0) (push-json-body s (fx+ i ulen) n (strbuf-push-slice! out s i (fx+ i ulen)))
                (push-json-body s (fx+ i 1) n (strbuf-push-str! out "\\ufffd")))))
           (t (push-json-body s (fx+ i 1) n (strbuf-push-byte! out b)))))))
@@ -1474,54 +1485,104 @@
   (def- push-utf8-cp ((cp i64) (out !strbuf)) -> !strbuf
     (cond
       ((fx< cp 128) (strbuf-push-byte! out cp))
-      ((fx< cp 2048) (strbuf-push-byte! (strbuf-push-byte! out (fxor 192 (fxshr cp 6))) (fxor 128 (fxand cp 63))))
+      ((fx< cp 2048) (strbuf-push-u16! out (fxor 32960 (fxor (fxshr cp 6) (fxshl (fxand cp 63) 8)))))
       ((fx< cp 65536)
-       (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! out (fxor 224 (fxshr cp 12)))
-                                             (fxor 128 (fxand (fxshr cp 6) 63))) (fxor 128 (fxand cp 63))))
-      (t (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! out (fxor 240 (fxshr cp 18)))
-                                                                  (fxor 128 (fxand (fxshr cp 12) 63)))
-                                               (fxor 128 (fxand (fxshr cp 6) 63))) (fxor 128 (fxand cp 63))))))
+       (strbuf-push-byte! (strbuf-push-u16! out (fxor 32992 (fxor (fxshr cp 12) (fxshl (fxand (fxshr cp 6) 63) 8))))
+                          (fxor 128 (fxand cp 63))))
+      (t (strbuf-push-u32! out (fxor (fxor 2155905264 (fxshr cp 18))
+                                     (fxor (fxshl (fxand (fxshr cp 12) 63) 8)
+                                           (fxor (fxshl (fxand (fxshr cp 6) 63) 16) (fxshl (fxand cp 63) 24))))))))
 
-  ;; Decodes a JSON string body starting after opening '"' at i, returning (values ok decoded next).
-  (def- parse-jstr-body ((s str) (i i64) (n i64) (out !strbuf)) -> (values bool str i64)
-    (if (fx>= i n)
-      (let ((_ (strbuf-to-str out))) (values nil "" i))
-      (let ((b (byte s i)))
-        (cond
-          ((fx= b 34) (values t (strbuf-to-str out) (fx+ i 1)))
-          ((fx< b 32) (let ((_ (strbuf-to-str out))) (values nil "" i)))
-          ((fx= b 92)
-           (if (fx>= (fx+ i 1) n)
-             (let ((_ (strbuf-to-str out))) (values nil "" i))
-             (let ((e (byte s (fx+ i 1))))
-               (cond
-                 ((fx= e 34) (parse-jstr-body s (fx+ i 2) n (strbuf-push-byte! out 34)))
-                 ((fx= e 92) (parse-jstr-body s (fx+ i 2) n (strbuf-push-byte! out 92)))
-                 ((fx= e 47) (parse-jstr-body s (fx+ i 2) n (strbuf-push-byte! out 47)))
-                 ((fx= e 110) (parse-jstr-body s (fx+ i 2) n (strbuf-push-byte! out 10)))
-                 ((fx= e 114) (parse-jstr-body s (fx+ i 2) n (strbuf-push-byte! out 13)))
-                 ((fx= e 116) (parse-jstr-body s (fx+ i 2) n (strbuf-push-byte! out 9)))
-                 ((fx= e 98) (parse-jstr-body s (fx+ i 2) n (strbuf-push-byte! out 8)))
-                 ((fx= e 102) (parse-jstr-body s (fx+ i 2) n (strbuf-push-byte! out 12)))
-                 ((fx= e 117)
-                  (let ((cp (parse-hex4 s (fx+ i 2) n)))
-                    (cond
-                      ((fx< cp 0) (let ((_ (strbuf-to-str out))) (values nil "" i)))
-                      ((and (fx>= cp 55296) (fx<= cp 56319))
-                       (let ((lo (if (and (fx<= (fx+ i 12) n)
-                                          (fx= (byte s (fx+ i 6)) 92)
-                                          (fx= (byte s (fx+ i 7)) 117))
-                                   (parse-hex4 s (fx+ i 8) n)
-                                   -1)))
-                         (if (and (fx>= lo 56320) (fx<= lo 57343))
-                           (let ((full (fx+ 65536 (fxor (fxshl (fx- cp 55296) 10) (fx- lo 56320)))))
-                             (parse-jstr-body s (fx+ i 12) n (push-utf8-cp full out)))
-                           (let ((_ (strbuf-to-str out))) (values nil "" i)))))
-                      ((and (fx>= cp 56320) (fx<= cp 57343))
-                       (let ((_ (strbuf-to-str out))) (values nil "" i)))
-                      (t (parse-jstr-body s (fx+ i 6) n (push-utf8-cp cp out))))))
-                 (t (let ((_ (strbuf-to-str out))) (values nil "" i)))))))
-          (t (parse-jstr-body s (fx+ i 1) n (strbuf-push-byte! out b)))))))
+  ;; Marks quote, backslash and control lanes in an eight-byte word. Only the lowest marked lane is exact.
+  (defmacro jstr-stop-mask (w)
+    `(let ((word# ,w))
+       (u64-and (u64-and (u64-not word#) 9259542123273814144)
+                (u64-or (u64- word# 2314885530818453536)
+                        (u64-or (u64- (u64-xor word# 2459565876494606882) 72340172838076673)
+                                (u64- (u64-xor word# 6655295901103053916) 72340172838076673))))))
+
+  ;; Finds the first quote, backslash or control byte at or after i, or the string length. SIMD needs 32 clean ASCII bytes first.
+  (def- jstr-stop ((s str) (i i64) (run i64)) -> i64
+    (let ((n (string-length s)))
+      (if (fx> (fx+ i 8) n)
+        (if (fx>= i n) n
+          (let ((b (byte s i)))
+            (if (or (fx< b 32) (fx= b 34) (fx= b 92)) i (jstr-stop s (fx+ i 1) 0))))
+        (let* ((w (bytes-u64-at s i)) (m (jstr-stop-mask w)))
+          (cond
+            ((not (u64= m 0)) (fx+ i (scan/swar8-hit m)))
+            ((not (u64= (u64-and w 9259542123273814144) 0)) (jstr-stop s (fx+ i 8) 0))
+            ((fx< run 24) (jstr-stop s (fx+ i 8) (fx+ run 8)))
+            (t (let ((j (bytes-find-json-special s (fx+ i 8) n)))
+                 (if (and (fx< j n) (fx>= (byte s j) 128)) (jstr-stop s j 0) j))))))))
+
+  ;; Maps the byte after a backslash to its one-byte JSON escape value, or -1.
+  (def- jstr-escape ((e i64)) -> i64
+    (cond
+      ((fx= e 110) 10)
+      ((or (fx= e 34) (fx= e 92) (fx= e 47)) e)
+      ((fx= e 114) 13)
+      ((fx= e 116) 9)
+      ((fx= e 98) 8)
+      ((fx= e 102) 12)
+      (t -1)))
+
+  ;; Decodes the rest of a JSON string that contains escapes, copying runs of 8 or more plain bytes in one step.
+  (def- parse-jstr-body ((s str) (i i64) (out !strbuf)) -> (values bool str i64)
+    (let* ((n (string-length s)) (b (if (fx< i n) (byte s i) 0)))
+      (cond
+        ((fx= b 34) (values t (strbuf-to-str out) (fx+ i 1)))
+        ((fx< b 32) (let ((_ (strbuf-to-str out))) (values nil "" i)))
+        ((not (fx= b 92))
+         (cond
+           ((fx> (fx+ i 8) n) (parse-jstr-body s (fx+ i 1) (strbuf-push-byte! out b)))
+           ((fx= (byte s (fx+ i 1)) 92)
+            ;; A lone plain byte before a one-byte escape is emitted together with it.
+            (let* ((e (byte s (fx+ i 2))) (v (if (fx= e 117) -1 (jstr-escape e))))
+              (if (fx< v 0) (parse-jstr-body s (fx+ i 1) (strbuf-push-byte! out b))
+                (parse-jstr-body s (fx+ i 3) (strbuf-push-u16! out (fxor b (fxshl v 8)))))))
+           (t
+            (let ((m (jstr-stop-mask (bytes-u64-at s i))))
+              (cond
+                ((u64= m 0)
+                 (let ((j (jstr-stop s (fx+ i 8) 0))) (parse-jstr-body s j (strbuf-push-slice! out s i j))))
+                ((u64= (u64-and m 2155905152) 0)
+                 (parse-jstr-body s (fx+ i 4) (strbuf-push-u32! out (bytes-u32-at s i))))
+                ((u64= (u64-and m 32768) 0) (parse-jstr-body s (fx+ i 2) (strbuf-push-u16! out (bytes-u16-at s i))))
+                (t (parse-jstr-body s (fx+ i 1) (strbuf-push-byte! out b))))))))
+        ((fx>= (fx+ i 1) n) (let ((_ (strbuf-to-str out))) (values nil "" i)))
+        (t
+         (let* ((e (byte s (fx+ i 1))) (v (if (fx= e 117) -1 (jstr-escape e))))
+           (cond
+             ((fx>= v 0) (parse-jstr-body s (fx+ i 2) (strbuf-push-byte! out v)))
+             ((fx= e 117)
+              (let ((cp (parse-hex4 s (fx+ i 2) n)))
+                (cond
+                  ((fx< cp 0) (let ((_ (strbuf-to-str out))) (values nil "" i)))
+                  ((and (fx>= cp 55296) (fx<= cp 56319))
+                   (let ((lo (if (and (fx<= (fx+ i 12) n)
+                                      (fx= (byte s (fx+ i 6)) 92)
+                                      (fx= (byte s (fx+ i 7)) 117))
+                               (parse-hex4 s (fx+ i 8) n)
+                               -1)))
+                     (if (and (fx>= lo 56320) (fx<= lo 57343))
+                       (let ((full (fx+ 65536 (fxor (fxshl (fx- cp 55296) 10) (fx- lo 56320)))))
+                         (parse-jstr-body s (fx+ i 12) (push-utf8-cp full out)))
+                       (let ((_ (strbuf-to-str out))) (values nil "" i)))))
+                  ((and (fx>= cp 56320) (fx<= cp 57343))
+                   (let ((_ (strbuf-to-str out))) (values nil "" i)))
+                  (t (parse-jstr-body s (fx+ i 6) (push-utf8-cp cp out))))))
+             (t (let ((_ (strbuf-to-str out))) (values nil "" i)))))))))
+
+  ;; Reads a JSON string after its opening quote in UTF-8-validated s, allocating a buffer only for escapes.
+  (def- parse-jstr ((s str) (i i64) (n i64)) -> (values bool str i64)
+    (let* ((j (jstr-stop s i 0)) (b (if (fx< j n) (byte s j) 0)))
+      (cond
+        ((fx= b 34) (values t (sub s i j) (fx+ j 1)))
+        ((fx= b 92)
+         (let (((out !strbuf) (strbuf-new (fx+ (fx- j i) 16))))
+           (parse-jstr-body s j (if (fx> j i) (strbuf-push-slice! out s i j) out))))
+        (t (values nil "" j)))))
 
   ;; Validates an RFC 8259 JSON number starting at i in s[0..n), returning end offset or -1.
   (def- skip-jnum ((s str) (i i64) (n i64)) -> i64
@@ -1573,7 +1634,7 @@
         ((fx= (byte s p0) 125) (if expect-entry -1 (fx+ p0 1)))
         ((not (fx= (byte s p0) 34)) -1)
         (t
-         (bind ((ok bool) (key str) (p1 i64)) (parse-jstr-body s (fx+ p0 1) n (strbuf-new 16))
+         (bind ((ok bool) (key str) (p1 i64)) (parse-jstr s (fx+ p0 1) n)
            (if (or (not ok) (has seen key))
              -1
              (let ((p2 (skip-jws s p1 n))
@@ -1596,7 +1657,7 @@
       (let ((b (byte s i)))
         (cond
           ((fx= b 34)
-           (bind ((ok bool) (_ str) (e i64)) (parse-jstr-body s (fx+ i 1) n (strbuf-new 16))
+           (bind ((ok bool) (_ str) (e i64)) (parse-jstr s (fx+ i 1) n)
              (if ok e -1)))
           ((fx= b 123) (skip-jobj s (fx+ i 1) n nil depth (make-map)))
           ((fx= b 91) (skip-jarr s (fx+ i 1) n nil depth))
@@ -1616,7 +1677,7 @@
         ((not (fx= (byte s p0) 34)) (values nil nil p0))
         (t
          (bind ((kok bool) (key str) (p1 i64))
-           (parse-jstr-body s (fx+ p0 1) n (strbuf-new 16))
+           (parse-jstr s (fx+ p0 1) n)
            (let ((p2 (if kok (skip-jws s p1 n) -1)))
              (if (or (not kok)
                      (has seen key)
@@ -1629,7 +1690,7 @@
                  (cond
                    ((fx>= p3 n) (values nil nil p3))
                    ((fx= (byte s p3) 34)
-                    (bind ((vok bool) (val str) (p4 i64)) (parse-jstr-body s (fx+ p3 1) n (strbuf-new 32))
+                    (bind ((vok bool) (val str) (p4 i64)) (parse-jstr s (fx+ p3 1) n)
                       (if (not vok)
                         (values nil nil p3)
                         (let* ((p5 (skip-jws s p4 n))
