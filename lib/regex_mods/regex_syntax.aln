@@ -117,46 +117,29 @@
   (def- set-negate ((a i64-vec) (w i64)) -> i64-vec
     (if (fx>= w 8) a (set-negate (put a w (fxxor (at a w) 4294967295)) (fx+ w 1))))
 
-  ;; Set with the other ASCII case of each letter from byte b on added.
-  (def- set-fold ((a i64-vec) (b i64)) -> i64-vec
-    (cond
-      ((fx> b 122) a)
-      ((and (fx>= b 65) (fx<= b 90) (set-has a b)) (set-fold (set-add a (fx+ b 32)) (fx+ b 1)))
-      ((and (fx>= b 97) (set-has a b)) (set-fold (set-add a (fx- b 32)) (fx+ b 1)))
-      (t (set-fold a (fx+ b 1)))))
+  ;; Set with the other ASCII case of each letter added. A-Z and a-z sit at the same bit offsets
+  ;; of words 2 and 3, so one shared mask folds both cases at once.
+  (def- set-fold ((a i64-vec)) -> i64-vec
+    (let ((c (fxand (fxor (at a 2) (at a 3)) 134217726)))
+      (put (put a 2 (fxor (at a 2) c)) 3 (fxor (at a 3) c))))
 
-  ;; Popcount over the 8 32-bit words of byte set a from word w on (8 steps instead of 256).
-  (def- set-count-words ((a i64-vec) (w i64) (acc i64)) -> i64
-    (if (fx>= w 8) acc (set-count-words a (fx+ w 1) (fx+ acc (i64-popcnt (at a w))))))
+  ;; Member count of byte set a from word w on, by hardware popcount over at most 8 words.
+  (def- set-count ((a i64-vec) (w i64) (acc i64)) -> i64
+    (if (fx>= w 8) acc (set-count a (fx+ w 1) (fx+ acc (i64-popcnt (at a w))))))
 
-  ;; Number of members from byte b on (uses 8-word hardware popcount when b == 0).
-  (def- set-count ((a i64-vec) (b i64) (acc i64)) -> i64
-    (cond
-      ((fx= b 0) (set-count-words a 0 acc))
-      ((fx> b 255) acc)
-      (t (set-count a (fx+ b 1) (if (set-has a b) (fx+ acc 1) acc)))))
-
-  ;; Smallest member from word w on using hardware i64-ctz (at most 8 steps).
-  (def- set-first-word ((a i64-vec) (w i64)) -> i64
+  ;; Smallest member from word w on using hardware i64-ctz (at most 8 steps), or -1.
+  (def- set-first ((a i64-vec) (w i64)) -> i64
     (if (fx>= w 8)
       -1
       (let ((v (at a w)))
-        (if (fx> v 0) (fx+ (fxshl w 5) (i64-ctz v)) (set-first-word a (fx+ w 1))))))
+        (if (fx> v 0) (fx+ (fxshl w 5) (i64-ctz v)) (set-first a (fx+ w 1))))))
 
-  ;; Smallest member at or above b, or -1.
-  (def- set-first ((a i64-vec) (b i64)) -> i64
-    (cond
-      ((fx= b 0) (set-first-word a 0))
-      ((fx> b 255) -1)
-      ((set-has a b) b)
-      (t (set-first a (fx+ b 1)))))
-
-  ;; Largest member in a (scanning from byte b downward), or -1.
-  (def- set-last ((a i64-vec) (b i64)) -> i64
-    (cond
-      ((fx< b 0) -1)
-      ((set-has a b) b)
-      (t (set-last a (fx- b 1)))))
+  ;; Largest member in a at or below word w, or -1 (hardware leading-zero count, at most 8 steps).
+  (def- set-last ((a i64-vec) (w i64)) -> i64
+    (if (fx< w 0)
+      -1
+      (let ((v (at a w)))
+        (if (fx> v 0) (fx+ (fxshl w 5) (fx- 63 (i64-clz v))) (set-last a (fx- w 1))))))
 
   ;; Set of the ASCII decimal digits.
   (def- set-digit () -> i64-vec
@@ -180,12 +163,15 @@
 
   ;; Expands 4 membership bits in v into a little-endian u32 of 0/1 bytes for strbuf-push-u32!.
   (def- bits4-u32 ((v i64)) -> i64
-    (fxor (fxor (fxand v 1) (fxshl (fxand (fxshr v 1) 1) 8))
-          (fxor (fxshl (fxand (fxshr v 2) 1) 16) (fxshl (fxand (fxshr v 3) 1) 24))))
+    (let ((x (fxor (fxand v 3) (fxshl (fxand v 12) 14))))
+      (fxor (fxand x 65537) (fxshl (fxand x 131074) 7))))
 
-  ;; Appends the 32 membership bytes of word w (8 u32 writes) into out.
+  ;; Appends the 32 membership bytes of word w into out, widening a zero tail to u64 writes.
   (def- set-table-word ((v i64) (k i64) (out !strbuf)) -> !strbuf
-    (if (fx>= k 32) out (set-table-word (fxshr v 4) (fx+ k 4) (strbuf-push-u32! out (bits4-u32 v)))))
+    (cond
+      ((fx>= k 32) out)
+      ((and (fx= v 0) (fx<= (fx+ k 8) 32)) (set-table-word 0 (fx+ k 8) (strbuf-push-u64! out 0)))
+      (t (set-table-word (fxshr v 4) (fx+ k 4) (strbuf-push-u32! out (bits4-u32 v))))))
 
   ;; Appends 256 membership bytes for words w..7 into out with zero cons or 1-byte string allocations.
   (def- set-table-words ((a i64-vec) (w i64) (out !strbuf)) -> str
@@ -251,12 +237,12 @@
   ;; Node for literal byte c: a two-member set for a letter under (?i), else the byte itself.
   (def- lit-node ((c i64) (fl i64)) -> Node
     (if (and (fl-i fl) (alnum-p c) (not (digit-p c)))
-      (NSet (set-fold (set-add (set-empty) c) 65))
+      (NSet (set-fold (set-add (set-empty) c)))
       (NLit c)))
 
   ;; Node for a byte set, folding letter case under (?i).
   (def- set-node ((st i64-vec) (fl i64)) -> Node
-    (NSet (if (fl-i fl) (set-fold st 65) st)))
+    (NSet (if (fl-i fl) (set-fold st) st)))
 
   ;; One alternative as itself, several as an alternation.
   (def- mk-alt ((xs (list Node))) -> Node
@@ -512,7 +498,7 @@
 
   ;; Finishes a class: folds case under (?i), then complements a negated class.
   (def- class-done ((st Ps) (neg bool) (acc i64-vec) (i i64)) -> Pr
-    (let ((folded (if (fl-i (ps-fl st)) (set-fold acc 65) acc)))
+    (let ((folded (if (fl-i (ps-fl st)) (set-fold acc) acc)))
       (POk (NSet (if neg (set-negate folded 0) folded)) (ps-with-pos st i) t)))
 
   ;; Adds class items from offset i up to the closing ']' (a ']' first in the class is literal).
@@ -638,21 +624,26 @@
   (def- emit ((em Asm) (op i64) (a i64) (b i64)) -> Asm
     (make-asm (cons b (cons a (cons op (asm-code em)))) (fx+ (asm-pc em) 1) (asm-tabs em) (asm-tix em) (asm-tlen em)))
 
-  ;; Emitter with a 256-byte class table interned (identical tables are shared).
-  (def- intern-table ((em Asm) (tab str)) -> Asm
-    (if (has (asm-tix em) tab)
-      em
-      (make-asm (asm-code em) (asm-pc em) (cons tab (asm-tabs em)) (put (asm-tix em) tab (asm-tlen em))
-               (fx+ (asm-tlen em) 256))))
+  ;; The 8 words of set a from w on as a compact interning key in out.
+  (def- set-key-words ((a i64-vec) (w i64) (out !strbuf)) -> str
+    (if (fx>= w 8) (strbuf-to-str out) (set-key-words a (fx+ w 1) (strbuf-push-u32! out (at a w)))))
+
+  ;; Emits a class test of bits, expanding its 256-byte table only on the first sight of its bitset.
+  (def- intern-table ((em Asm) (bits i64-vec) (next i64)) -> Asm
+    (let* ((key (set-key-words bits 0 (strbuf-new 32)))
+           (off (get-or (asm-tix em) key -1)))
+      (if (fx>= off 0)
+        (emit em (op-class) off next)
+        (emit (make-asm (asm-code em) (asm-pc em) (cons (set-table bits) (asm-tabs em))
+                        (put (asm-tix em) key (asm-tlen em)) (fx+ (asm-tlen em) 256))
+              (op-class) (asm-tlen em) next))))
 
   ;; Emits a consuming test of set bits: BYTE for one member, else CLASS over its table.
   (def- emit-set ((em Asm) (bits i64-vec) (dl i64)) -> Asm
     (let ((next (fx+ (fx+ (asm-pc em) 1) dl)))
       (if (fx= (set-count bits 0 0) 1)
         (emit em (op-byte) (set-first bits 0) next)
-        (let* ((tab (set-table bits))
-               (em1 (intern-table em tab)))
-          (emit em1 (op-class) (get-or (asm-tix em1) tab 0) next)))))
+        (intern-table em bits next))))
 
   ;; Emits a SPLIT preferring pc pref when greedy, else pc other.
   (def- emit-split ((em Asm) (pref i64) (other i64) (greedy bool)) -> Asm
@@ -771,12 +762,18 @@
           ((fx= op (op-split)) (first-scan prog ctab (cons a (cons (at prog (fx+ o 2)) rest)) (put seen pc 1) bits))
           (t (first-scan prog ctab (cons (fx+ pc 1) rest) (put seen pc 1) bits))))))
 
-  ;; Set bits with the members of the class table at offset off added, from byte b on.
+  ;; Set bits with the members of the 0/1 class table at offset off added, eight bytes at a time from b on.
+  ;; The multiply gathers the low bit of each membership byte into the top byte, in order.
   (def- table-union ((bits i64-vec) (ctab str) (off i64) (b i64)) -> i64-vec
-    (cond
-      ((fx> b 255) bits)
-      ((fx= (byte ctab (fx+ off b)) 1) (table-union (set-add bits b) ctab off (fx+ b 1)))
-      (t (table-union bits ctab off (fx+ b 1)))))
+    (if (fx> b 255)
+      bits
+      (let ((w (bytes-u64-at ctab (fx+ off b))))
+        (if (u64= w 0)
+          (table-union bits ctab off (fx+ b 8))
+          (let ((wi (fxshr b 5)))
+            (table-union (put bits wi (fxor (at bits wi)
+                                            (fxshl (let ((c (u64-shr (u64* w 72624976668147840) 56))) (if (fixnump c) c 0)) (fxand b 31))))
+                         ctab off (fx+ b 8)))))))
 
   ;; True when some consuming or MATCH instruction is reachable from stack without passing \A.
   (def- anchor-scan ((prog i64-vec) (stack (list i64)) (seen !i32-vec)) -> bool
@@ -1058,7 +1055,7 @@
     (match nd
       ((NLit b) (values b b))
       ((NSet bits)
-       (let ((lo (set-first bits 0)) (hi (set-last bits 255)))
+       (let ((lo (set-first bits 0)) (hi (set-last bits 7)))
          (if (and (fx>= lo 0) (fx<= lo hi) (fx< (fx- hi lo) 128)) (values lo hi) (values -1 0))))
       ((NGroup _g x) (node-first-range x))
       ((NRep x lo _hi _g) (if (and (fx>= lo 1) (not (nullable x))) (node-first-range x) (values -1 0)))
