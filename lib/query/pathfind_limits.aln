@@ -824,32 +824,35 @@
            (i32-vec-set (i32-vec-set buf io key) (fx+ io 1) val)))
         (t (i32h-dn-tail buf h0 idx c0 sz key val)))))
 
-  ;; Fused bucket-draining + edge-relaxation unidirectional Dial loop (zero per-vertex call overhead, full pwfc).
-  (def- dial-uni-drain ((off &i32-vec) (tw &i32-vec) (n i64) (du2 i64) (slot i64) (ei i64) (hi i64) (dbuf !i32-vec)) -> !i32-vec
+  ;; Fused bucket-draining + edge-relaxation unidirectional Dial loop; sp packs pool tail and bucket slot.
+  (def- dial-uni-drain ((off &i32-vec) (tw &i32-vec) (n i64) (du2 i64) (sp i64) (ei i64) (hi i64) (sum i64) (dbuf !i32-vec)) -> !i32-vec
     (cond
       ((fx< ei hi)
        (let* ((v (i32-vec-ref tw ei))
               (nd2 (fx+ du2 (fxshl (i32-vec-ref tw (fx+ ei 1)) 1))))
          (if (not (fx< (fx+ nd2 1) (i32-vec-ref dbuf v)))
-           (dial-uni-drain off tw n du2 slot (fx+ ei 2) hi dbuf)
+           (dial-uni-drain off tw n du2 sp (fx+ ei 2) hi sum dbuf)
            (let* ((b (fxand (fxshr nd2 1) 255)) (ho (fx+ n b)) (oldh (i32-vec-ref dbuf ho))
-                  (pt (i32-vec-ref dbuf (fx+ n 273))) (po (fx+ (fx+ n 274) (fxshl pt 1)))
-                  ((b1 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set dbuf v nd2) po v)
-                                                (fx+ po 1) oldh) ho pt) (fx+ n 273) (fx+ pt 1))))
+                  (pt (fxshr sp 25)) (po (fx+ (fx+ n 274) (fxshl pt 1)))
+                  ((b1 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set dbuf v nd2) po v)
+                                                (fx+ po 1) oldh) ho pt))
+                  (nsp (fx+ sp 33554432)))
              (if (fx>= oldh 0)
-               (dial-uni-drain off tw n du2 slot (fx+ ei 2) hi b1)
+               (dial-uni-drain off tw n du2 nsp (fx+ ei 2) hi sum b1)
                (let* ((bw (fxshr b 4)) (bmo (fx+ (fx+ n 256) bw))
                       (nbm (fxor (i32-vec-ref b1 bmo) (fxshl 1 (fxand b 15))))
-                      (nsum (fxor (i32-vec-ref b1 (fx+ n 272)) (fxshl 1 bw))))
-                 (dial-uni-drain off tw n du2 slot (fx+ ei 2) hi (i32-vec-set (i32-vec-set b1 bmo nbm) (fx+ n 272) nsum))))))))
-      ((fx< slot 0) dbuf)
+                      (nsum (fxor sum (fxshl 1 bw))))
+                 (dial-uni-drain off tw n du2 nsp (fx+ ei 2) hi nsum (i32-vec-set b1 bmo nbm))))))))
+      ((fx= (fxand sp 33554431) 0) (i32-vec-set (i32-vec-set dbuf (fx+ n 273) (fxshr sp 25)) (fx+ n 272) sum))
       (t
-       (let* ((po (fx+ (fx+ n 274) (fxshl slot 1)))
-              (u (i32-vec-ref dbuf po)) (nxt (i32-vec-ref dbuf (fx+ po 1))))
+       (let* ((slot (fx- (fxand sp 33554431) 1))
+              (po (fx+ (fx+ n 274) (fxshl slot 1)))
+              (u (i32-vec-ref dbuf po)) (nxt (i32-vec-ref dbuf (fx+ po 1)))
+              (nsp (fxor (fxand sp -33554432) (fx+ nxt 1))))
          (if (not (fx= (i32-vec-ref dbuf u) du2))
-           (dial-uni-drain off tw n du2 nxt 0 0 dbuf)
-           (dial-uni-drain off tw n du2 nxt
-             (fxshl (i32-vec-ref off u) 1) (fxshl (i32-vec-ref off (fx+ u 1)) 1)
+           (dial-uni-drain off tw n du2 nsp 0 0 sum dbuf)
+           (dial-uni-drain off tw n du2 nsp
+             (fxshl (i32-vec-ref off u) 1) (fxshl (i32-vec-ref off (fx+ u 1)) 1) sum
              (i32-vec-set dbuf u (fxor du2 1))))))))
 
   ;; Bucket-draining unidirectional Dial SSSP over packed interleaved CSR (off, tw).
@@ -862,8 +865,8 @@
                (bw (fxshr b 4)) (bmo (fx+ (fx+ n 256) bw))
                (nw (fxand (i32-vec-ref dbuf bmo) (fxxor 65535 (fxshl 1 (fxand b 15)))))
                ((b1 !i32-vec) (i32-vec-set (i32-vec-set dbuf ho -1) bmo nw))
-               ((b2 !i32-vec) (if (fx= nw 0) (i32-vec-set b1 (fx+ n 272) (fxand sum (fxxor 65535 (fxshl 1 bw)))) b1))
-               ((b3 !i32-vec) (dial-uni-drain off tw n (fxshl cd 1) slot 0 0 b2)))
+               (nsum (if (fx= nw 0) (fxand sum (fxxor 65535 (fxshl 1 bw))) sum))
+               ((b3 !i32-vec) (dial-uni-drain off tw n (fxshl cd 1) (fxor (fxshl (i32-vec-ref b1 (fx+ n 273)) 25) (fx+ slot 1)) 0 0 nsum b1)))
           (dial-uni-loop off tw n cd b3)))))
 
   ;; Runs one unidirectional bucket-draining Dial SSSP from src, leaving dist[v] = dbuf[v] >> 1 (536870911 if unreachable).
@@ -923,35 +926,42 @@
            ((lm0 !i32-vec) (i32-vec-set (i32-vec-make (fx+ (fxshl n 3) 1) 536870911) (fxshl n 3) 1)))
       (build-alt-loop foff ftw roff rtw n 0 l0 b2 mind lm0)))
 
-  ;; 6-GP-param zero-spill 4-landmark ALT potential loop (o starts at 8*v, advances by 2 until (o+2)&7 == 0; ~90 asm lines!).
+  ;; 4-landmark ALT potential, two landmarks per step.
   (def- alt-pot-loop ((lm &i32-vec) (ws &i32-vec) (o i64) (q0 i64) (pt i64) (ps i64)) -> i64
     (let* ((f (i32-vec-ref lm o)) (b (i32-vec-ref lm (fx+ o 1)))
            (d0 (fx- (i32-vec-ref ws q0) f)) (pt1 (if (fx> d0 pt) d0 pt))
            (d1 (fx- b (i32-vec-ref ws (fx+ q0 1)))) (pt2 (if (fx> d1 pt1) d1 pt1))
            (d2 (fx- f (i32-vec-ref ws (fx+ q0 2)))) (ps1 (if (fx> d2 ps) d2 ps))
            (d3 (fx- (i32-vec-ref ws (fx+ q0 3)) b)) (ps2 (if (fx> d3 ps1) d3 ps1))
-           (o2 (fx+ o 2)))
-      (if (fx= (fxand o2 7) 0) (fxshr (fx- pt2 ps2) 1) (alt-pot-loop lm ws o2 (fx+ q0 4) pt2 ps2))))
+           (f2 (i32-vec-ref lm (fx+ o 2))) (b2 (i32-vec-ref lm (fx+ o 3)))
+           (e0 (fx- (i32-vec-ref ws (fx+ q0 4)) f2)) (pt3 (if (fx> e0 pt2) e0 pt2))
+           (e1 (fx- b2 (i32-vec-ref ws (fx+ q0 5)))) (pt4 (if (fx> e1 pt3) e1 pt3))
+           (e2 (fx- f2 (i32-vec-ref ws (fx+ q0 6)))) (ps3 (if (fx> e2 ps2) e2 ps2))
+           (e3 (fx- (i32-vec-ref ws (fx+ q0 7)) b2)) (ps4 (if (fx> e3 ps3) e3 ps3))
+           (o2 (fx+ o 4)))
+      (if (fx= (fxand o2 7) 0) (fxshr (fx- pt4 ps4) 1) (alt-pot-loop lm ws o2 (fx+ q0 8) pt4 ps4))))
 
-  ;; Low-register-pressure 4-landmark ALT potential (32B/node, 6-GPR loop, zero stack spills!).
+  ;; Low-register-pressure 4-landmark ALT potential.
   (def alt-pot-fast ((lm &i32-vec) (ws &i32-vec) (o i64) (q0 i64)) -> i64
     (alt-pot-loop lm ws o q0 0 0))
 
-  ;; Fallback 4-landmark ALT potential for disconnected directed graphs; returns -1073741824 when v is provably pruned.
-  (def alt-pot-step ((lm &i32-vec) (ws &i32-vec) (o i64) (q0 i64) (k i64) (pt i64) (ps i64)) -> i64
-    (if (fx>= k 4)
-      (fxshr (fx- pt ps) 1)
-      (let* ((fv (i32-vec-ref lm o)) (bv (i32-vec-ref lm (fx+ o 1)))
-             (lt (i32-vec-ref ws q0)) (tl (i32-vec-ref ws (fx+ q0 1)))
-             (ls (i32-vec-ref ws (fx+ q0 2))) (sl (i32-vec-ref ws (fx+ q0 3))))
-        (if (or (and (fx>= fv 536870911) (fx>= ls 0))
-                (and (fx>= bv 536870911) (fx>= tl 0)))
-          -1073741824
-          (let* ((pt1 (if (and (fx>= lt 0) (fx< fv 536870911)) (i64-max pt (fx- lt fv)) pt))
-                 (pt2 (if (and (fx>= tl 0) (fx< bv 536870911)) (i64-max pt1 (fx- bv tl)) pt1))
-                 (ps1 (if (and (fx>= ls 0) (fx< fv 536870911)) (i64-max ps (fx- fv ls)) ps))
-                 (ps2 (if (and (fx>= sl 0) (fx< bv 536870911)) (i64-max ps1 (fx- sl bv)) ps1)))
-            (alt-pot-step lm ws (fx+ o 2) (fx+ q0 4) (fx+ k 1) pt2 ps2))))))
+  ;; Fallback 4-landmark ALT potential for disconnected directed graphs; o starts at 8*v.
+  ;; The packed bounds carry both 29-bit potentials, and -1073741824 means v is provably pruned.
+  (def alt-pot-step ((lm &i32-vec) (ws &i32-vec) (o i64) (q0 i64) (ptps i64)) -> i64
+    (let* ((pt (fxshr ptps 29)) (ps (fxand ptps 536870911))
+           (fv (i32-vec-ref lm o)) (bv (i32-vec-ref lm (fx+ o 1)))
+           (lt (i32-vec-ref ws q0)) (tl (i32-vec-ref ws (fx+ q0 1)))
+           (ls (i32-vec-ref ws (fx+ q0 2))) (sl (i32-vec-ref ws (fx+ q0 3))))
+      (if (or (and (fx>= fv 536870911) (fx>= ls 0))
+              (and (fx>= bv 536870911) (fx>= tl 0)))
+        -1073741824
+        (let* ((pt1 (if (and (fx>= lt 0) (fx< fv 536870911)) (i64-max pt (fx- lt fv)) pt))
+               (pt2 (if (and (fx>= tl 0) (fx< bv 536870911)) (i64-max pt1 (fx- bv tl)) pt1))
+               (ps1 (if (and (fx>= ls 0) (fx< fv 536870911)) (i64-max ps (fx- fv ls)) ps))
+               (ps2 (if (and (fx>= sl 0) (fx< bv 536870911)) (i64-max ps1 (fx- sl bv)) ps1))
+               (o2 (fx+ o 2)))
+          (if (fx= (fxand o2 7) 0) (fxshr (fx- pt2 ps2) 1)
+            (alt-pot-step lm ws o2 (fx+ q0 4) (fxor (fxshl pt2 29) ps2)))))))
 
   ;; Seeds query (s, t) 4-landmark bounds into ws[ms+16..ms+32), setting ws[ms+4]=3 if landmarks prove s cannot reach t.
   (def alt-seed-st ((lm &i32-vec) (ws !i32-vec) (ms i64) (s i64) (t-node i64) (k i64)) -> !i32-vec
