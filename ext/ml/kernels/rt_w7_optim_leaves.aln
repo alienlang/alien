@@ -989,7 +989,7 @@
       (if (or (slice-null? state) (< n 1) (> n 4096)
               (= (field-get OptXfArg present state 0) 0) (!= (field-get OptXfArg dt state 0) 0)
               (< (field-get OptXfArg avail state 0) 8) (u> (field-get OptXfArg ptr state 0) -33)) (return 0))
-      (let ((per i64 (if (= verb 34) 4 16)))
+      (let ((per i64 (if (= verb 34) 8 16)))
         (if (> sms (udiv 2147483647 per)) (return 0))
         (return (* per (if (> sms 0) sms 108)))))
 

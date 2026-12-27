@@ -487,6 +487,46 @@
                                         (u/dtb dt 5) "g" (fx* q 4))))
               nil))))))
 
+  ;; Specialized inner row-reduction loop for alien_xf_rmsnorm_dw_v{4,8} (zero dt branches inside loop).
+  (def- rmsnorm-dw-row-loop ((nq i64) (dy-bf bool) (x-bf bool)) -> (list any)
+    (let ((ld4-static
+            (lambda (ptr-e bq bf ra)
+              (if bf
+                (cg/c-seq
+                  (list
+                    (cg/c-let "__u0" 'u32 (u/u32-lit 0))
+                    (cg/c-let "__u1" 'u32 (u/u32-lit 0))
+                    (cg/c-ldv 'global 'u32 2 (list "__u0" "__u1") (u/ptr-off-i64 ptr-e bq 2))
+                    (cg/c-ra-set ra 'f32 0 (cg/c-bf16x2-lo-f32 (u/v-u32 "__u0")))
+                    (cg/c-ra-set ra 'f32 1 (cg/c-bf16x2-hi-f32 (u/v-u32 "__u0")))
+                    (cg/c-ra-set ra 'f32 2 (cg/c-bf16x2-lo-f32 (u/v-u32 "__u1")))
+                    (cg/c-ra-set ra 'f32 3 (cg/c-bf16x2-hi-f32 (u/v-u32 "__u1")))))
+                (cg/c-ldv 'global 'f32 4
+                          (list (cg/c-ra-slot ra 0) (cg/c-ra-slot ra 1)
+                                (cg/c-ra-slot ra 2) (cg/c-ra-slot ra 3))
+                          (u/ptr-off-i64 ptr-e bq 4))))))
+      (list
+        (cg/c-for "r" 'i32 (u/i32-add (u/v-i32 "r0") (u/u32->i32 (u/v-u32 "ty")))
+                  (u/v-i32 "r1") (u/u32->i32 (cg/c-coord 'bdim-y))
+          (cons
+            (cg/c-let "base" 'i64 (u/i64-add (cg/c-mul-wide 'i64 'i32 (u/v-i32 "r") (u/v-i32 "D"))
+                                             (u/i32->i64 (u/v-i32 "j"))))
+            (cons
+              (cg/c-let "ir" 'f32 (cg/c-ld 'f32 'global (u/ptr-off-i64 (u/v-u64 "inv") (u/i32->i64 (u/v-i32 "r")) 4)))
+              (u/unroll-stmts 0 nq
+                (lambda (q)
+                  (let ((bq (u/i64-add (u/v-i64 "base") (u/i64-lit (fx* q 4)))))
+                    (cg/c-seq
+                      (append
+                        (list (funcall ld4-static (u/v-u64 "dy") bq dy-bf "dv")
+                              (funcall ld4-static (u/v-u64 "x") bq x-bf "xv"))
+                        (u/unroll-stmts 0 4
+                          (lambda (k)
+                            (cg/c-ra-set "acc" 'f32 (fx+ (fx* q 4) k)
+                                         (u/f32-fma (cg/c-ra-get 'f32 "dv" k)
+                                                    (u/f32-mul (cg/c-ra-get 'f32 "xv" k) (u/v-f32 "ir"))
+                                                    (cg/c-ra-get 'f32 "acc" (fx+ (fx* q 4) k)))))))))))))))))
+
   ;; Parameterized builder for alien_xf_rmsnorm_dw_v4 (nq=1, stride=132) and v8 (nq=2, stride=260).
   (def- k-rmsnorm-dw-vec ((name str) (nq i64) (pstride i64)) -> cg/CabiKernel
     (let ((n (fx* nq 4)) (sh (if (fx= nq 1) 2 3)) (dt (u/v-u32 "dt")))
@@ -510,26 +550,16 @@
           (list
             (cg/c-if (cg/c-cmp 'lt 'i32 (u/v-i32 "j") (u/v-i32 "D"))
               (list
-                (cg/c-for "r" 'i32 (u/i32-add (u/v-i32 "r0") (u/u32->i32 (u/v-u32 "ty")))
-                          (u/v-i32 "r1") (u/u32->i32 (cg/c-coord 'bdim-y))
-                  (cons
-                    (cg/c-let "base" 'i64 (u/i64-add (cg/c-mul-wide 'i64 'i32 (u/v-i32 "r") (u/v-i32 "D"))
-                                                     (u/i32->i64 (u/v-i32 "j"))))
-                    (cons
-                      (cg/c-let "ir" 'f32 (cg/c-ld 'f32 'global (u/ptr-off-i64 (u/v-u64 "inv") (u/i32->i64 (u/v-i32 "r")) 4)))
-                      (u/unroll-stmts 0 nq
-                        (lambda (q)
-                          (let ((bq (u/i64-add (u/v-i64 "base") (u/i64-lit (fx* q 4)))))
-                            (cg/c-seq
-                              (append
-                                (list (u/h-ld4-ra (u/v-u64 "dy") bq (u/dtb dt 0) "dv" 0)
-                                      (u/h-ld4-ra (u/v-u64 "x") bq (u/dtb dt 1) "xv" 0))
-                                (u/unroll-stmts 0 4
-                                  (lambda (k)
-                                    (cg/c-ra-set "acc" 'f32 (fx+ (fx* q 4) k)
-                                                 (u/f32-fma (cg/c-ra-get 'f32 "dv" k)
-                                                            (u/f32-mul (cg/c-ra-get 'f32 "xv" k) (u/v-f32 "ir"))
-                                                            (cg/c-ra-get 'f32 "acc" (fx+ (fx* q 4) k)))))))))))))))
+                (cg/c-let "dt01" 'u32 (u/u32-and dt (u/u32-lit 3)))
+                (cg/c-if (cg/c-cmp 'eq 'u32 (u/v-u32 "dt01") (u/u32-lit 1))
+                  (rmsnorm-dw-row-loop nq t nil)
+                  (list
+                    (cg/c-if (cg/c-cmp 'eq 'u32 (u/v-u32 "dt01") (u/u32-lit 0))
+                      (rmsnorm-dw-row-loop nq nil nil)
+                      (list
+                        (cg/c-if (cg/c-cmp 'eq 'u32 (u/v-u32 "dt01") (u/u32-lit 3))
+                          (rmsnorm-dw-row-loop nq t t)
+                          (rmsnorm-dw-row-loop nq nil t)))))))
               nil))
           (u/unroll-stmts 0 n
             (lambda (k)

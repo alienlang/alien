@@ -109,6 +109,22 @@
           (u/stf-val (u/v-u64 "out_p") (u/v-i64 "oi") (u/dtb (u/v-u32 "dt") 1) (u/v-f32 "o1"))
           (u/stf-val (u/v-u64 "out_p") (u/i64-add (u/v-i64 "oi") (u/v-i64 "h64")) (u/dtb (u/v-u32 "dt") 1) (u/v-f32 "o2"))))))
 
+  ;; Fast u32 div/rem of n by d: single shr/and when d is power-of-2, else single div + sub-mul.
+  (def- rope-divrem ((q-var str) (r-var str) (n-e any) (d-e any) (pfx str)) -> (list any)
+    (let ((dm1 (cat "__" pfx "_dm1")) (sh (cat "__" pfx "_sh")))
+      (list
+        (cg/c-let q-var 'u32 (u/u32-lit 0))
+        (cg/c-let r-var 'u32 (u/u32-lit 0))
+        (cg/c-let dm1 'u32 (u/u32-sub d-e (u/u32-lit 1)))
+        (cg/c-if (cg/c-cmp 'eq 'u32 (u/u32-and d-e (u/v-u32 dm1)) (u/u32-lit 0))
+          (list
+            (cg/c-let sh 'u32 (u/u32-sub (u/u32-lit 31) (cg/c-clz d-e)))
+            (cg/c-set q-var 'u32 (u/u32-shr n-e (u/v-u32 sh)))
+            (cg/c-set r-var 'u32 (u/u32-and n-e (u/v-u32 dm1))))
+          (list
+            (cg/c-set q-var 'u32 (u/u32-div n-e d-e))
+            (cg/c-set r-var 'u32 (u/u32-sub n-e (u/u32-mul (u/v-u32 q-var) d-e))))))))
+
   ;; Builds alien_xf_rope_v4 (vectorized 4 rotation pairs per thread).
   (def- k-rope-v4 () -> cg/CabiKernel
     (cg/make-cabikernel
@@ -127,34 +143,44 @@
                                           (u/i32->u32 (u/v-i32 "H")))
                                (u/v-u32 "quads")))
           (cg/c-let "e" 'u32 (u/u32-add (u/u32-mul (cg/c-coord 'bid-x) (cg/c-coord 'bdim-x)) (cg/c-coord 'tid-x)))
-          (cg/c-if (cg/c-cmp 'ge 'u32 (u/v-u32 "e") (u/v-u32 "total")) (list (cg/c-return)) nil)
-          (cg/c-let "i" 'u32 (u/u32-shl (u/u32-rem (u/v-u32 "e") (u/v-u32 "quads")) (u/u32-lit 2)))
-          (cg/c-let "t" 'u32 (u/u32-div (u/v-u32 "e") (u/v-u32 "quads")))
-          (cg/c-let "h" 'u32 (u/u32-rem (u/v-u32 "t") (u/i32->u32 (u/v-i32 "H"))))
-          (cg/c-let "tok" 'u32 (u/u32-div (u/v-u32 "t") (u/i32->u32 (u/v-i32 "H"))))
-          (cg/c-let "s" 'u32 (u/u32-rem (u/v-u32 "tok") (u/i32->u32 (u/v-i32 "S"))))
-          (cg/c-let "b" 'u32 (u/u32-div (u/v-u32 "tok") (u/i32->u32 (u/v-i32 "S"))))
-          (cg/c-let "bhsd" 'i64
-                    (u/i64-add (u/i64-mul (u/i64-add (cg/c-cast 'i64 'u64
-                                                                (cg/c-mul-wide 'u64 'u32
-                                                                               (u/u32-add (u/u32-mul (u/v-u32 "b") (u/i32->u32 (u/v-i32 "H")))
-                                                                                          (u/v-u32 "h"))
-                                                                               (u/i32->u32 (u/v-i32 "S"))))
-                                                     (u/u32->i64 (u/v-u32 "s")))
-                                          (u/i32->i64 (u/v-i32 "Dh")))
-                               (u/u32->i64 (u/v-u32 "i"))))
+          (cg/c-if (cg/c-cmp 'ge 'u32 (u/v-u32 "e") (u/v-u32 "total")) (list (cg/c-return)) nil))
+        (rope-divrem "t" "iq" (u/v-u32 "e") (u/v-u32 "quads") "q")
+        (rope-divrem "tok" "h" (u/v-u32 "t") (u/i32->u32 (u/v-i32 "H")) "h")
+        (rope-divrem "b" "s" (u/v-u32 "tok") (u/i32->u32 (u/v-i32 "S")) "s")
+        (list
+          (cg/c-let "i" 'u32 (u/u32-shl (u/v-u32 "iq") (u/u32-lit 2)))
           (cg/c-let "hi_off" 'i64 (u/i64-add (cg/c-cast 'i64 'u64 (cg/c-mul-wide 'u64 'u32 (u/v-u32 "h") (u/i32->u32 (u/v-i32 "Dh"))))
                                              (u/u32->i64 (u/v-u32 "i"))))
-          (cg/c-let "ii" 'i64
-                    (cg/c-select 'i64 (cg/c-cmp 'eq 'i32 (u/v-i32 "in_layout") (u/i32-lit 0))
-                                 (u/i64-add (cg/c-cast 'i64 'u64 (cg/c-mul-wide 'u64 'u32 (u/v-u32 "tok") (u/i32->u32 (u/v-i32 "in_ld"))))
-                                            (u/v-i64 "hi_off"))
-                                 (u/v-i64 "bhsd")))
-          (cg/c-let "oi" 'i64
-                    (cg/c-select 'i64 (cg/c-cmp 'eq 'i32 (u/v-i32 "out_layout") (u/i32-lit 0))
-                                 (u/i64-add (cg/c-cast 'i64 'u64 (cg/c-mul-wide 'u64 'u32 (u/v-u32 "tok") (u/i32->u32 (u/v-i32 "out_ld"))))
-                                            (u/v-i64 "hi_off"))
-                                 (u/v-i64 "bhsd")))
+          (cg/c-let "ii" 'i64 (u/i64-lit 0))
+          (cg/c-let "oi" 'i64 (u/i64-lit 0))
+          (cg/c-if (cg/c-binop 'bool 'bit-and
+                               (cg/c-cmp 'eq 'i32 (u/v-i32 "in_layout") (u/i32-lit 0))
+                               (cg/c-cmp 'eq 'i32 (u/v-i32 "out_layout") (u/i32-lit 0)))
+            (list
+              (cg/c-set "ii" 'i64 (u/i64-add (cg/c-cast 'i64 'u64 (cg/c-mul-wide 'u64 'u32 (u/v-u32 "tok") (u/i32->u32 (u/v-i32 "in_ld"))))
+                                             (u/v-i64 "hi_off")))
+              (cg/c-set "oi" 'i64 (u/i64-add (cg/c-cast 'i64 'u64 (cg/c-mul-wide 'u64 'u32 (u/v-u32 "tok") (u/i32->u32 (u/v-i32 "out_ld"))))
+                                             (u/v-i64 "hi_off"))))
+            (list
+              (cg/c-let "bhsd" 'i64
+                        (u/i64-add (u/i64-mul (u/i64-add (cg/c-cast 'i64 'u64
+                                                                    (cg/c-mul-wide 'u64 'u32
+                                                                                   (u/u32-add (u/u32-mul (u/v-u32 "b") (u/i32->u32 (u/v-i32 "H")))
+                                                                                              (u/v-u32 "h"))
+                                                                                   (u/i32->u32 (u/v-i32 "S"))))
+                                                         (u/u32->i64 (u/v-u32 "s")))
+                                              (u/i32->i64 (u/v-i32 "Dh")))
+                                   (u/u32->i64 (u/v-u32 "i"))))
+              (cg/c-set "ii" 'i64
+                        (cg/c-select 'i64 (cg/c-cmp 'eq 'i32 (u/v-i32 "in_layout") (u/i32-lit 0))
+                                     (u/i64-add (cg/c-cast 'i64 'u64 (cg/c-mul-wide 'u64 'u32 (u/v-u32 "tok") (u/i32->u32 (u/v-i32 "in_ld"))))
+                                                (u/v-i64 "hi_off"))
+                                     (u/v-i64 "bhsd")))
+              (cg/c-set "oi" 'i64
+                        (cg/c-select 'i64 (cg/c-cmp 'eq 'i32 (u/v-i32 "out_layout") (u/i32-lit 0))
+                                     (u/i64-add (cg/c-cast 'i64 'u64 (cg/c-mul-wide 'u64 'u32 (u/v-u32 "tok") (u/i32->u32 (u/v-i32 "out_ld"))))
+                                                (u/v-i64 "hi_off"))
+                                     (u/v-i64 "bhsd")))))
           (cg/c-let "h64" 'i64 (u/u32->i64 (u/v-u32 "half")))
           (u/h-ld4-ra (u/v-u64 "in_p") (u/v-i64 "ii") (u/dtb (u/v-u32 "dt") 0) "x1" 0)
           (u/h-ld4-ra (u/v-u64 "in_p") (u/i64-add (u/v-i64 "ii") (u/v-i64 "h64")) (u/dtb (u/v-u32 "dt") 0) "x2" 0)

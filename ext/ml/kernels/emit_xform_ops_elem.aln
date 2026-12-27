@@ -395,6 +395,32 @@
                        (u/f32-mul (u/v-f32 "d") (u/v-f32 "sl"))))))))
 
   ;; Builds alien_xf_swiglu_fwd_v4 (vectorized 4-column-per-thread SwiGLU forward).
+  ;; Branchless IEEE (< 0.5 ULP) reciprocal of den = 1 + exp(-x) >= 1.0 (handles den=+Inf -> 0.0).
+  (def- swiglu-rcp-stmts ((dst str) (den-e any)) -> (list any)
+    (list
+      (cg/c-let "__rc0" 'f32 (cg/c-math 'rcp-approx den-e))
+      (cg/c-let "__nr" 'f32
+        (u/f32-fma (u/v-f32 "__rc0")
+                   (u/f32-fma (cg/c-unop 'f32 'neg den-e) (u/v-f32 "__rc0") (u/f32-lit 1.0))
+                   (u/v-f32 "__rc0")))
+      (cg/c-let dst 'f32
+        (cg/c-select 'f32 (cg/c-cmp 'eq 'f32 (u/v-f32 "__rc0") (u/f32-lit 0.0)) (u/f32-lit 0.0) (u/v-f32 "__nr")))))
+
+  ;; Fast u32 div/rem of e by d: single shr/and when d is power-of-2, else single div + sub-mul.
+  (def- fast-u32-divrem ((q-var str) (r-var str) (e-e any) (d-e any)) -> (list any)
+    (list
+      (cg/c-let q-var 'u32 (u/u32-lit 0))
+      (cg/c-let r-var 'u32 (u/u32-lit 0))
+      (cg/c-let "__dm1" 'u32 (u/u32-sub d-e (u/u32-lit 1)))
+      (cg/c-if (cg/c-cmp 'eq 'u32 (u/u32-and d-e (u/v-u32 "__dm1")) (u/u32-lit 0))
+        (list
+          (cg/c-let "__sh" 'u32 (u/u32-sub (u/u32-lit 31) (cg/c-clz d-e)))
+          (cg/c-set q-var 'u32 (u/u32-shr e-e (u/v-u32 "__sh")))
+          (cg/c-set r-var 'u32 (u/u32-and e-e (u/v-u32 "__dm1"))))
+        (list
+          (cg/c-set q-var 'u32 (u/u32-div e-e d-e))
+          (cg/c-set r-var 'u32 (u/u32-sub e-e (u/u32-mul (u/v-u32 q-var) d-e)))))))
+
   (def- k-swiglu-fwd-v4 () -> cg/CabiKernel
     (cg/make-cabikernel
       "alien_xf_swiglu_fwd_v4"
@@ -410,9 +436,10 @@
           (cg/c-let "qf" 'u32 (u/u32-shr (u/i32->u32 (u/v-i32 "F")) (u/u32-lit 2)))
           (cg/c-let "e" 'u32 (u/u32-add (u/u32-mul (cg/c-coord 'bid-x) (cg/c-coord 'bdim-x)) (cg/c-coord 'tid-x)))
           (cg/c-if (cg/c-cmp 'ge 'u32 (u/v-u32 "e") (u/u32-mul (u/i32->u32 (u/v-i32 "M")) (u/v-u32 "qf")))
-            (list (cg/c-return)) nil)
-          (cg/c-let "row" 'u32 (u/u32-div (u/v-u32 "e") (u/v-u32 "qf")))
-          (cg/c-let "col" 'u32 (u/u32-shl (u/u32-rem (u/v-u32 "e") (u/v-u32 "qf")) (u/u32-lit 2)))
+            (list (cg/c-return)) nil))
+        (fast-u32-divrem "row" "cq" (u/v-u32 "e") (u/v-u32 "qf"))
+        (list
+          (cg/c-let "col" 'u32 (u/u32-shl (u/v-u32 "cq") (u/u32-lit 2)))
           (cg/c-let "ii" 'i64 (u/i64-add (cg/c-mul-wide 'i64 'i32 (u/u32->i32 (u/v-u32 "row")) (u/v-i32 "ld_in"))
                                          (u/u32->i64 (u/v-u32 "col"))))
           (u/h-ld4-ra (u/v-u64 "gate") (u/v-i64 "ii") (u/dtb (u/v-u32 "dt") 0) "g" 0)
@@ -420,10 +447,13 @@
         (u/unroll-stmts 0 4
           (lambda (k)
             (let ((gk (cg/c-ra-get 'f32 "g" k)))
-              (cg/c-ra-set "o" 'f32 k
-                           (u/f32-mul (u/f32-div gk (u/f32-add (u/f32-lit 1.0)
-                                                               (cg/c-expf-ieee (cg/c-unop 'f32 'neg gk))))
-                                      (cg/c-ra-get 'f32 "uv" k))))))
+              (cg/c-seq
+                (append
+                  (list (cg/c-let "den" 'f32 (u/f32-add (u/f32-lit 1.0) (cg/c-expf-ieee (cg/c-unop 'f32 'neg gk)))))
+                  (swiglu-rcp-stmts "sg" (u/v-f32 "den"))
+                  (list (cg/c-ra-set "o" 'f32 k
+                                     (u/f32-mul (u/f32-mul gk (u/v-f32 "sg"))
+                                                (cg/c-ra-get 'f32 "uv" k)))))))))
         (list
           (u/h-st4-ra (u/v-u64 "y")
                       (u/i64-add (cg/c-mul-wide 'i64 'i32 (u/u32->i32 (u/v-u32 "row")) (u/v-i32 "F"))
@@ -450,9 +480,10 @@
           (cg/c-let "qf" 'u32 (u/u32-shr (u/i32->u32 (u/v-i32 "F")) (u/u32-lit 2)))
           (cg/c-let "e" 'u32 (u/u32-add (u/u32-mul (cg/c-coord 'bid-x) (cg/c-coord 'bdim-x)) (cg/c-coord 'tid-x)))
           (cg/c-if (cg/c-cmp 'ge 'u32 (u/v-u32 "e") (u/u32-mul (u/i32->u32 (u/v-i32 "M")) (u/v-u32 "qf")))
-            (list (cg/c-return)) nil)
-          (cg/c-let "row" 'u32 (u/u32-div (u/v-u32 "e") (u/v-u32 "qf")))
-          (cg/c-let "col" 'u32 (u/u32-shl (u/u32-rem (u/v-u32 "e") (u/v-u32 "qf")) (u/u32-lit 2)))
+            (list (cg/c-return)) nil))
+        (fast-u32-divrem "row" "cq" (u/v-u32 "e") (u/v-u32 "qf"))
+        (list
+          (cg/c-let "col" 'u32 (u/u32-shl (u/v-u32 "cq") (u/u32-lit 2)))
           (cg/c-let "c64" 'i64 (u/u32->i64 (u/v-u32 "col")))
           (cg/c-let "ii" 'i64 (u/i64-add (cg/c-mul-wide 'i64 'i32 (u/u32->i32 (u/v-u32 "row")) (u/v-i32 "ld_in")) (u/v-i64 "c64")))
           (cg/c-let "io" 'i64 (u/i64-add (cg/c-mul-wide 'i64 'i32 (u/u32->i32 (u/v-u32 "row")) (u/v-i32 "ld_out")) (u/v-i64 "c64")))
@@ -467,15 +498,16 @@
                   (uk (cg/c-ra-get 'f32 "uv" k))
                   (dk (cg/c-ra-get 'f32 "d" k)))
               (cg/c-seq
-                (list
-                  (cg/c-let "den" 'f32 (u/f32-add (u/f32-lit 1.0) (cg/c-expf-ieee (cg/c-unop 'f32 'neg gk))))
-                  (cg/c-let "sg" 'f32 (u/f32-div (u/f32-lit 1.0) (u/v-f32 "den")))
-                  (cg/c-let "sl" 'f32 (u/f32-div gk (u/v-f32 "den")))
-                  (cg/c-let "dsl" 'f32 (u/f32-mul dk uk))
-                  (cg/c-ra-set "dg" 'f32 k
-                               (u/f32-mul (u/f32-mul (u/v-f32 "dsl") (u/v-f32 "sg"))
-                                          (u/f32-fma gk (u/f32-sub (u/f32-lit 1.0) (u/v-f32 "sg")) (u/f32-lit 1.0))))
-                  (cg/c-ra-set "du" 'f32 k (u/f32-mul dk (u/v-f32 "sl"))))))))
+                (append
+                  (list (cg/c-let "den" 'f32 (u/f32-add (u/f32-lit 1.0) (cg/c-expf-ieee (cg/c-unop 'f32 'neg gk)))))
+                  (swiglu-rcp-stmts "sg" (u/v-f32 "den"))
+                  (list
+                    (cg/c-let "sl" 'f32 (u/f32-mul gk (u/v-f32 "sg")))
+                    (cg/c-let "dsl" 'f32 (u/f32-mul dk uk))
+                    (cg/c-ra-set "dg" 'f32 k
+                                 (u/f32-mul (u/f32-mul (u/v-f32 "dsl") (u/v-f32 "sg"))
+                                            (u/f32-fma gk (u/f32-sub (u/f32-lit 1.0) (u/v-f32 "sg")) (u/f32-lit 1.0))))
+                    (cg/c-ra-set "du" 'f32 k (u/f32-mul dk (u/v-f32 "sl")))))))))
         (list
           (u/h-st4-ra (u/v-u64 "dgate") (u/v-i64 "io") (u/dtb (u/v-u32 "dt") 3) "dg" 0)
           (u/h-st4-ra (u/v-u64 "dup") (u/v-i64 "io") (u/dtb (u/v-u32 "dt") 4) "du" 0)))))

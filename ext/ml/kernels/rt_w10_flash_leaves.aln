@@ -765,7 +765,7 @@
                 (field-put! W10FaTrainFwdPlan gy out 0 qt)
                 (field-put! W10FaTrainFwdPlan smem out 0 68608)
                 (return 0)))
-            (let* ((try90 i64 (if (and (!= bshd 0) (= d 128) (>= sq 128)
+            (let* ((try90 i64 (if (and (!= bshd 0) (or (= d 128) (= d 64)) (>= sq 128)
                                        (or (= cau 0) (= sq sk)) (!= has_sm90a 0)) 1 0))
                    (try128 i64 (if (and (= d 128) (>= sq 128)) 2 0))
                    (fid i64 (if (!= bshd 0) (if (= d 128) 10 9) (if (= d 128) 8 7)))

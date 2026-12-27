@@ -1054,17 +1054,27 @@
   (if (null xs) (reverse acc)
     (pair-col (cdr xs) first (cons (if first (car (car xs)) (cdr (car xs))) acc))))
 
-;; Normalizes full (non-MIG) A100 devices by capacity without recording vendor-specific names; an sm_80
-;; device without the marketing name (a board alias) is recognized by its A100 HBM capacity band.
+;; Normalizes full (non-MIG) A100 and H100 devices by capacity; unnamed or known board aliases
+;; (PG5*/GH100) are recognized by their sm_arch + HBM capacity band without relabeling other SKUs.
 (def gpu-label ((info (map str any))) -> str
-  (let ((name (or (get info "device_name") ""))
-        (sm80 (equal (or (get info "sm_arch") "") "sm_80"))
-        (total (or (s/parse-int-strict (or (get info "vram_total") "0")) 0)))
+  (let* ((name (or (get info "device_name") ""))
+         (sm (or (get info "sm_arch") ""))
+         (sm80 (equal sm "sm_80"))
+         (sm90 (or (equal sm "sm_90") (equal sm "sm_90a")))
+         (h100-alias (or (equal name "") (s/contains name "H100") (s/contains name "GH100") (s/contains name "PG5")))
+         (a100-alias (or (equal name "") (s/contains name "A100") (s/contains name "PG5")))
+         (total (or (s/parse-int-strict (or (get info "vram_total") "0")) 0)))
     (cond
-      ((or (not (or sm80 (s/contains name "A100"))) (s/contains name "MIG")) "unrecognized")
-      ((and (fx>= total 37580963840) (fx< total 48318382080)) "NVIDIA A100-40GB")
-      ((and (fx>= total 75161927680) (fx< total 91268055040)) "NVIDIA A100-80GB")
-      (t "unrecognized"))))
+      ((s/contains name "MIG") "unrecognized")
+      ((or (s/contains name "H100") (and sm90 h100-alias))
+       (cond ((and (fx>= total 75161927680) (fx< total 91268055040)) "NVIDIA H100-80GB")
+             ((and (fx>= total 91268055040) (fx< total 107374182400)) "NVIDIA H100-96GB")
+             (t "unrecognized")))
+      ((or (s/contains name "A100") (and sm80 a100-alias))
+       (cond ((and (fx>= total 37580963840) (fx< total 48318382080)) "NVIDIA A100-40GB")
+             ((and (fx>= total 75161927680) (fx< total 91268055040)) "NVIDIA A100-80GB")
+             (t "unrecognized")))
+      (t (if (equal name "") "unrecognized" name)))))
 
 ;; Backward kernel family of the attention label: none (bmm modes), ieee (strict FP32 flash), fused (BF16
 ;; FLASH_ATTN_TRAIN_BWD) or legacy (FLASH_ATTN_BWD, including the TF32x3 ablation).

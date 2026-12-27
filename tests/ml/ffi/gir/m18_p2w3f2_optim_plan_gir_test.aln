@@ -318,26 +318,45 @@
           (match-adamw-fma-go r1 p2 p1 cur decay-reg step-reg (cons rp acc)))
         (match-adamw-fma-go r1 p2 p1 cur decay-reg step-reg acc)))))
 
-;; Verifies alien_train_span_adamw chains div.rn.f32(q, num, den) [num != den] -> mul.rn.f32(step_sz, q) [-> mov.f32] -> neg.f32(up) -> fma.rn.f32(rp_N, decay, -up) -> rp_N for N=0..3.
+;; Verifies that lanes is a non-empty repetition of ("%ra_rp_0" "%ra_rp_1" "%ra_rp_2" "%ra_rp_3").
+(def- lanes-rp4-repeat? ((xs (list str))) -> bool
+  (if (null xs)
+    t
+    (and (not (null (cdr xs))) (not (null (cdr (cdr xs)))) (not (null (cdr (cdr (cdr xs)))))
+         (equal (nth 0 xs) "%ra_rp_0") (equal (nth 1 xs) "%ra_rp_1")
+         (equal (nth 2 xs) "%ra_rp_2") (equal (nth 3 xs) "%ra_rp_3")
+         (lanes-rp4-repeat? (cdr (cdr (cdr (cdr xs))))))))
+
+;; Verifies alien_train_span_adamw chains div.rn.f32(q, num, den) [num != den] -> mul.rn.f32(step_sz, q) [-> mov.f32] -> neg.f32(up) -> fma.rn.f32(rp_N, decay, -up) -> rp_N across all 8 specialized 4-lane loops (32 lanes total, 3 FMAs/lane = 96 FMAs).
 (def- verify-adamw-fma-chain ((blk str)) -> bool
   (let* ((insns (parse-ptx-insns-go (s/split-lines blk) nil))
          (regs (find-adamw-regs-go insns "" "" ""))
          (decay-reg (car regs))
          (step-reg (cdr regs))
-         (lanes (match-adamw-fma-go insns nil nil nil decay-reg step-reg nil)))
+         (lanes (match-adamw-fma-go insns nil nil nil decay-reg step-reg nil))
+         (n-neg (count-sub blk "neg.f32 ")))
     (and (fx> (len decay-reg) 0)
          (fx> (len step-reg) 0)
-         (fx= (count-sub blk "neg.f32 ") 4)
-         (fx= (count-sub blk "fma.rn.f32 ") 12)
-         (equal lanes '("%ra_rp_0" "%ra_rp_1" "%ra_rp_2" "%ra_rp_3")))))
+         (fx= n-neg 32)
+         (fx= (length lanes) 32)
+         (fx= (count-sub blk "fma.rn.f32 ") 96)
+         (lanes-rp4-repeat? lanes))))
+
+;; Mutates up to n occurrences of statements matching prefix up to ';' with repl.
+(def- mutate-n-stmts ((blk str) (prefix str) (repl str) (n i64)) -> str
+  (if (fx<= n 0)
+    blk
+    (let ((k (string-find blk prefix 0)))
+      (if (fx< k 0)
+        ""
+        (let ((e (string-find blk ";" k)))
+          (if (fx< e 0)
+            ""
+            (mutate-n-stmts (cat (sub blk 0 k) repl (sub blk e (len blk))) prefix repl (fx- n 1))))))))
 
 ;; Mutates the first instruction matching prefix up to ';' with repl for non-vacuous negative mutant testing.
 (def- mutate-first-stmt ((blk str) (prefix str) (repl str)) -> str
-  (let ((k (string-find blk prefix 0)))
-    (if (fx< k 0)
-      ""
-      (let ((e (string-find blk ";" k)))
-        (if (fx< e 0) "" (cat (sub blk 0 k) repl (sub blk e (len blk))))))))
+  (mutate-n-stmts blk prefix repl 1))
 
 ;; Bitwise FMA regression witness for alien_train_span_adamw:
 ;;   (1) Verifies all 4 lanes in emitted alien_train_span_adamw PTX chain div.rn.f32(q, num, den)
@@ -377,22 +396,26 @@
          (bu (if (eq (car r-u) 'ok) (funcall run1 (str (cdr r-u))) -1))
          (mut-gs (mutate-first-stmt adamw-blk "neg.f32 " "neg.f32 %tf0, %vf_mut_gs"))
          (mut-fma (mutate-first-stmt adamw-blk "fma.rn.f32 %tf1, %ra_rp_0," "fma.rn.f32 %tf1, %ra_rp_0, %vf0, %vf_mut_gs"))
+         (mut-drop4 (mutate-n-stmts adamw-blk "neg.f32 " "mov.f32 %tf_drop, %vf0" 4))
          (f0 (check (fx= bf 864026622)
                     (cat "fused fma.rn.f32(0x3f800001, 0x3f7fffff, -1.0f) expected 0x337ffffe (864026622), got " (str bf))))
          (f1 (check (fx= bu 0)
                     (cat "unfused mul.rn+sub.rn witness expected 0x00000000, got " (str bu))))
          (f2 (check (verify-adamw-fma-chain adamw-blk)
-                    "alien_train_span_adamw must chain div.rn->mul.rn(step,q)[->mov]->neg(up)->fma(%ra_rp_N,decay,-up)->%ra_rp_N for N=0..3"))
+                    "alien_train_span_adamw must chain div.rn->mul.rn(step,q)[->mov]->neg(up)->fma(%ra_rp_N,decay,-up)->%ra_rp_N for all 32 lanes"))
          (f3 (check (and (fx> (len mut-gs) 0) (not (equal mut-gs adamw-blk))
                          (not (verify-adamw-fma-chain mut-gs)))
                     "FMA structural pin must reject -gs mutant where neg.f32 reads a non-up register"))
          (f4 (check (and (fx> (len mut-fma) 0) (not (equal mut-fma adamw-blk))
                          (not (verify-adamw-fma-chain mut-fma)))
                     "FMA structural pin must reject mutant where fma.rn.f32 addend is not neg.f32 dest"))
-         (f5 (check (and (not (div-rn-ok? '("div.rn.f32" "%tf0" "%vf13" "%vf13")))
+         (f5 (check (and (fx> (len mut-drop4) 0) (not (equal mut-drop4 adamw-blk))
+                         (not (verify-adamw-fma-chain mut-drop4)))
+                    "FMA structural pin must reject mutant dropping a 4-lane FMA group (32 -> 28)"))
+         (f6 (check (and (not (div-rn-ok? '("div.rn.f32" "%tf0" "%vf13" "%vf13")))
                          (not (div-rn-ok? '("div.rn.f32" "%tf0" "" "%vf16"))))
                     "div.rn.f32 operand pin must reject equal or empty numerator/denominator")))
-    (fx+ f0 (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 f5)))))))
+    (fx+ f0 (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 (fx+ f5 f6))))))))
 
 ;; Gate 2a: Exact C-ABI & ISA parity on all 6 RT_TRAIN_OPT_MODULE kernels.
 (def- verify-train-opt-abi ((emap any)) -> i64 !io
