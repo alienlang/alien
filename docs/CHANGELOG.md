@@ -70,6 +70,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 - Raft skips full chunks of a known term in conflict searches, resolves each chunk once in replication slices,
   and builds the ordered Ready list directly when a follower catches up on commits.
 
+- Shell timeouts accept Homebrew's `gtimeout` from a checked PATH after the usual `timeout` lookup and still refuse to run without a timer.
 - **Linux and Windows program comparison:** [`win64_diff_driver.aln`](../tests/multi_target/win64_diff/win64_diff_driver.aln)
   builds seeded random programs for Linux and for Windows x64 at every optimization tier both support, runs the Windows
   ones under Wine and compares exit status, standard output and standard error. It groups differences by signature and

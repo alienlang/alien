@@ -39,17 +39,14 @@
     ((has-substr-p haystack (car needles)) nil)
     (t (m4t-none-p haystack (cdr needles)))))
 
-;; Run argv under a 300 s timeout when GNU timeout (or Homebrew gtimeout) is installed; on stock macOS without
-;; timeout, resolve bare argv[0] via sh/which and run directly via sh/exec-cmd. Returns (rc stdout stderr).
-(def m4t-run ((argv (list str))) -> (list any) (!fs-ro !exec)
-  (let* ((tb (sh/sys-which "timeout"))
-         (gt (if (null tb) (or (sh/which "timeout") (sh/which "gtimeout")) nil))
-         (r (cond
-              ((not (null tb)) (sh/exec-timeout 300 nil argv ""))
-              ((not (null gt)) (sh/exec-cmd (cons gt (cons "-k" (cons "2" (cons "--" (cons "300" argv))))) ""))
-              (t (let ((w (if (and (pairp argv) (fx< (string-find (car argv) "/" 0) 0)) (sh/which (car argv)) nil)))
-                   (sh/exec-cmd (if (null w) argv (cons w (cdr argv))) ""))))))
+;; Run argv with a required time limit and return (rc stdout stderr).
+(def- m4t-run-for ((secs i64) (argv (list str))) -> (list any) (!fs-ro !exec)
+  (let ((r (sh/exec-timeout secs nil argv "")))
     (list (at r 0) (at r 1) (at r 2))))
+
+;; Give typical suite commands up to 300 seconds.
+(def m4t-run ((argv (list str))) -> (list any) (!fs-ro !exec)
+  (m4t-run-for 300 argv))
 
 ;; Run argv, returning t on exit status 0 (printing the command and its stderr otherwise).
 (def m4t-ok ((argv (list str))) -> bool (!io !fs-ro !exec)
@@ -316,8 +313,8 @@
                                (m4t-fx "rbuf_lib.aln") "--out-obj" obj))
                  (m4t-host "x86-64-linux" "rbuf_host" dir "rbuf_host")
                  (m4t-ok (lib-host-link (list cc) "x86-64-linux" (cat dir "/rbuf_host.o") (list obj "-pthread") bin))))
-         (r (if b (m4t-run (list "timeout" "300" bin "8" "300")) (list 1 "" "")))
-         (r0 (if b (m4t-run (lib-host-fill0 (list "timeout" "300" bin "8" "300"))) (list 1 "" ""))))
+         (r (if b (m4t-run (list bin "8" "300")) (list 1 "" "")))
+         (r0 (if b (m4t-run (lib-host-fill0 (list bin "8" "300"))) (list 1 "" ""))))
     (print (cat "  [INFO] " (s/replace-all (s/trim-right (nth 1 r)) "\n" " | ")))
     (tally3-check st "x86-64-linux: 8 host threads reading TCP at once each get only their own connection's bytes (both probe fills)"
       (and b (fx= (nth 0 r) 0) (has-substr-p (nth 1 r) "RB:PASS") (fx= (nth 0 r0) 0) (has-substr-p (nth 1 r0) "RB:PASS")))))
@@ -329,8 +326,8 @@
          (b (and (m4t-ok (list "build/alien" "--acr" "--lib" "--target" "x86-64-linux" "--file"
                                (m4t-fx (cat "fail_" mode "_lib.aln")) "--out-obj" obj))
                  (m4t-ok (list cc "-shared" "-o" so obj "-pthread"))))
-         (r (if b (m4t-run (list "timeout" "120" (cat dir "/fail_host") so mode)) (list 1 "" "")))
-         (r0 (if b (m4t-run (lib-host-fill0 (list "timeout" "120" (cat dir "/fail_host") so mode))) (list 1 "" ""))))
+         (r (if b (m4t-run-for 120 (list (cat dir "/fail_host") so mode)) (list 1 "" "")))
+         (r0 (if b (m4t-run-for 120 (lib-host-fill0 (list (cat dir "/fail_host") so mode))) (list 1 "" ""))))
     (print (cat "  [INFO] " (s/replace-all (s/trim-right (nth 1 r)) "\n" " | ")))
     (if (and (fx= (nth 0 r0) 0) (has-substr-p (nth 1 r0) "FAIL:PASS")) r r0)))
 
@@ -523,6 +520,8 @@
 
 ;; Entry point: run the suite in a fresh temporary directory (kept when ALIEN_KEEP_TMP is set).
 (def xa-cli-main () (!io !fs !exec)
+  (if (null (sh/find-timeout))
+    (error "acr_lib_mobile_test requires GNU timeout or gtimeout") nil)
   (let ((tmp (sh/mktemp-dir "m4_acr_lib.")))
     (if (null tmp)
       (progn (print "  [FAIL] cannot create a temporary directory") 1)

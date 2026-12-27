@@ -254,6 +254,7 @@
                ((equal mode "sys-which") (sh/sys-which name))
                ((equal mode "which") (sh/which name))
                ((equal mode "find-lean") (sh/find-lean))
+               ((equal mode "find-timeout") (sh/find-timeout))
                (t nil))))
     (if (null hit) "NIL" hit)))
 
@@ -913,12 +914,20 @@
     (list (sh/getenv "SHLVL") (sh/getenv "PWD") (sh/getenv "PATH") (sh/getenv "RANDOM") (sh/getenv "IFS")
           (sh/getenv "k") (get m "k") (get m "SHLVL") (has m "RANDOM") (has m "PATH") (map-len m))))
 
-;; Subprocess helper (run with every trusted timeout binary masked) timing exec-timeout, which must fail closed (M6).
-(def helper-timeout-missing () (!io !fs-ro !exec)
+;; Report both timeout wrappers' results for a child that outlives its limit.
+(def helper-timeout-probe () (!io !fs-ro !exec !actors !try)
   (let* ((t0 (sys-time-ns))
-         (r (sh/exec-timeout 1 nil (list "sleep" "3") ""))
-         (ms (/ (- (sys-time-ns) t0) 1000000)))
-    (list (at r 0) (fx>= (string-find (at r 2) "timeout not found" 0) 0) (< ms 2500))))
+         (argv (list "/bin/sh" "-c" "printf started; /bin/sleep 3; printf finished"))
+         (r (sh/exec-timeout 1 nil argv ""))
+         (ms (/ (- (sys-time-ns) t0) 1000000))
+         (jobs (sh/run-parallel 2 (list (vec "a" argv nil nil 1)
+                                       (vec "b" argv nil nil 1)
+                                       (vec "untimed" (list "/bin/true") nil nil nil))))
+         (p (car jobs))
+         (q (cadr jobs)))
+    (list (at r 0) (at r 1) (at r 2) (at p 1) (at p 2) (at p 3)
+          (equal (list (at p 1) (at p 2) (at p 3)) (list (at q 1) (at q 2) (at q 3)))
+          (at (nth 2 jobs) 1) (< ms 2500))))
 
 ;; Subprocess helper (run under `ulimit -f 8` with SIGXFSZ ignored) attempting an oversized atomic write (LOW 29).
 (def helper-write-atomic-big (dir) (!io !fs !exec !try)
@@ -940,6 +949,95 @@
 (def call-out (v)
   (cat (format-sexp v) "\n"))
 
+;; Run the probe in a private namespace with both names masked in every system tool directory.
+(def- probe-masked-timeout (ush mount mask td home path gid uname-fixture getent-fixture) (!io !exec)
+  (let ((script (cat "m=$1 mask=$2 uname=$3 getent=$4; shift 4; "
+                    "if [ -n \"$getent\" ]; then \"$m\" --bind \"$getent\" /usr/bin/getent || exit 1; fi; "
+                    "if [ -n \"$uname\" ]; then \"$m\" --bind \"$uname\" /usr/bin/uname || exit 1; "
+                    "export UNAME_s=Linux UNAME_SYSNAME=Linux; fi; "
+                    "for d in /usr/bin /bin /usr/local/bin; do for n in timeout gtimeout; do "
+                    "p=$d/$n; [ ! -x \"$p\" ] || \"$m\" --bind \"$mask\" \"$p\" || exit 1; "
+                    "done; done; exec \"$@\""))
+        (flags (if (null gid) (list "-rm") (list "-rm" (cat "--map-group=" gid)))))
+    (rc-out (sh/exec-in-dir td (env-hp home path)
+              (cons ush (append flags (list "/bin/sh" "-c" script "_" mount mask uname-fixture getent-fixture
+                                            (car (sys-argv)) "--call" "helper-timeout-probe"))) ""))))
+
+;; Exercise the macOS policy with real group IDs and a Homebrew-style bin -> opt -> Cellar symlink chain.
+(def- test-darwin-timeout (td home ush mount mask gnu refusal expires acc) (!io !fs !exec !try)
+  (with-subpaths td
+    ((prefix "brew" mkdir "0775") (bin "brew/bin" mkdir "0775")
+     (opt "brew/opt" mkdir "0775") (_cellar "brew/Cellar" mkdir "0775")
+     (_coreutils "brew/Cellar/coreutils" mkdir "0775") (_ver "brew/Cellar/coreutils/1" mkdir "0775")
+     (_cb "brew/Cellar/coreutils/1/bin" mkdir "0775") (real "brew/Cellar/coreutils/1/bin/gtimeout")
+     (_opt "brew/opt/coreutils" link "../Cellar/coreutils/1")
+     (_bin "brew/bin/gtimeout" link "../opt/coreutils/bin/gtimeout")
+     (uname-fixture "uname" script "#!/bin/sh\nprintf x >> uname-calls\nprintf '%s\\n' \"${UNAME_SYSNAME-${UNAME_s-Darwin}}\"\n")
+     (uname-calls "uname-calls" file ""))
+    (let ((gid-ok (rc-out-eq-p (sh/exec-cmd (list ush "-rm" "--map-group=80" "/usr/bin/id" "-g") "") "80\n")))
+      (run-checks acc
+        (skip-unless gid-ok "[SKIP] Darwin timeout discovery: unshare --map-group unavailable"
+          (ok "copied Homebrew GNU timeout fixture" (and (sh/cp-file gnu real) (sh/chmod "0775" real)))
+          (eq "Darwin admits admin-owned Homebrew paths and enforces both limits"
+              (probe-masked-timeout ush mount mask td home bin "80" uname-fixture "") expires)
+          (eq "Darwin probes the timer once for exec-timeout and once for the entire pool"
+              (read-file uname-calls) "xx")
+          (eq "Darwin refuses staff on the same Homebrew paths"
+              (probe-masked-timeout ush mount mask td home bin "20" uname-fixture "") refusal)
+          (ok "made Homebrew bin world-writable" (sh/chmod "0777" bin))
+          (eq "Darwin refuses world-writable Homebrew paths even for admin"
+              (probe-masked-timeout ush mount mask td home bin "80" uname-fixture "") refusal))))))
+
+;; Check the shared lookup against real GNU timeout and two untrusted PATH entries.
+(def test-sh-timeout-discovery (acc) (!io !fs !exec !try)
+  (sh/with-temp-dir-in "/tmp" "sh-timeout"
+    (lambda (td)
+      (with-subpaths td
+        ((home "home" mkdir) (mask "no-exec" file "") (good "good" mkdir)
+         (unsafe "unsafe" mkdir "0777") (path-only "path-only" mkdir)
+         (gnu "good/gnu-timeout")
+         (_gtimeout "good/gtimeout" link "gnu-timeout")
+         (no-getent "no-getent" script "#!/bin/sh\necho root:x:0:\nexit 2\n") (odd-getent "odd-getent" script "#!/bin/sh\necho root:\n")
+         (_unsafe "unsafe/gtimeout" script "#!/bin/sh\nprintf planted\n")
+         (_timeout "path-only/timeout" script "#!/bin/sh\nprintf path-timeout\n"))
+        (let* ((ush (unshare-ok-p (list "-rm")))
+               (mount (sh/sys-which "mount"))
+               (timeout (sh/sys-which "timeout"))
+               (mount-ok (and ush mount
+                              (fx= (at (sh/exec-cmd (list ush "-rm" mount "--bind" mask mask) "") 0) 0)))
+               (missing "timeout not found (refusing to run without a time limit)")
+               (refusal (list 0 (call-out (list 127 "" (cat "exec-timeout: " missing)
+                                               127 "" (cat "run-parallel: " missing) t 0 t))))
+               (expires (list 0 (call-out (list 124 "started" "" 124 "started" "" t 0 t)))))
+          (run-checks acc
+            (skip-unless mount-ok "[SKIP] timeout discovery: private bind mount unavailable"
+              (eq "M6 timeout wrappers refuse missing tools"
+                  (probe-masked-timeout ush mount mask td home "" nil "" "") refusal)
+              (eq "timeout wrappers reject a world-writable PATH entry"
+                  (probe-masked-timeout ush mount mask td home unsafe nil "" "") refusal)
+              (eq "timeout wrappers reject a PATH-only timeout"
+                  (probe-masked-timeout ush mount mask td home path-only nil "" "") refusal)
+              (skip-unless timeout "[SKIP] gtimeout discovery: GNU timeout fixture unavailable"
+                (ok "copied GNU gtimeout fixture" (and (sh/cp-file timeout gnu) (sh/chmod "0755" gnu)))
+                (eq "timeout wrappers reject a relative PATH entry"
+                    (probe-masked-timeout ush mount mask td home "good" nil "" "") refusal)
+                (eq "PATH gtimeout enforces both limits"
+                    (probe-masked-timeout ush mount mask td home good nil "" "") expires)
+                (eq "which names the PATH entry of a linked tool, not its target"
+                    (rc-out (probe-tool (car (sys-argv)) (env-hp home good) td "which" "gtimeout"))
+                    (list 0 (call-out (cat good "/gtimeout"))))
+                (ok "made the gtimeout directory group-writable" (sh/chmod "0775" good))
+                (eq "a group-writable directory of the user's own private group is trusted"
+                    (probe-masked-timeout ush mount mask td home good nil "" "") expires)
+                (eq "the same directory is refused when getent fails"
+                    (probe-masked-timeout ush mount mask td home good nil "" no-getent) refusal)
+                (eq "the same directory is refused when getent answers without members"
+                    (probe-masked-timeout ush mount mask td home good nil "" odd-getent) refusal)
+                (eq "trusted timeout wins with gtimeout present"
+                    (rc-out (probe-tool (car (sys-argv)) (list (cons "PATH" good)) td "find-timeout" ""))
+                    (list 0 (call-out timeout)))
+                (call test-darwin-timeout td home ush mount mask gnu refusal expires)))))))))
+
 ;; Wave-1 part 1: M1 rm-rf guards, M2/LOW33 argv[0] resolution, M6 enforced/fail-closed timeouts, and M9 real getenv.
 (def- test-wave1-m1-m9 (td box self-bin acc) (!io !fs !exec !actors !try)
   (with-subpaths td
@@ -951,14 +1049,10 @@
     (let* ((all-empty (call-out (list "" "" "" "" "" "")))
            (r-par (sh/run-parallel 1 (list (vec "j" (list "true") (list (cons "PATH" ":/usr/bin:/bin")) untrusted nil))))
            (r-missing (sh/exec-in-dir td nil (list "definitely-no-such-cmd-w1-999") ""))
-           (tbin (sh/sys-which "timeout"))
+           (tbin (sh/find-timeout))
            (t0 (sys-time-ns))
            (r-term (if (null tbin) nil (sh/exec-timeout 1 nil (list "/bin/sh" "-c" "trap '' TERM; sleep 8; echo FINISHED") "")))
-           (term-ms (/ (- (sys-time-ns) t0) 1000000))
-           (ush (unshare-ok-p (list "-rm")))
-           (nt-sh (cat "for f in /usr/bin/timeout /bin/timeout /usr/local/bin/timeout; do "
-                       "[ -e \"$f\" ] && mount --bind /dev/null \"$f\" 2>/dev/null; done; "
-                       "exec \"$0\" --call helper-timeout-missing")))
+           (term-ms (/ (- (sys-time-ns) t0) 1000000)))
       (run-checks acc
         (eq "M1 rm-rf refuses $HOME, its ancestors, a symlinked path to it, $TMPDIR and the cwd; unlinks bare link"
             (at (sh/exec-in-dir box (env-ht fh-home fake-tmp)
@@ -981,10 +1075,6 @@
         (tool tbin "timeout" "M6 exec-timeout kills a TERM-ignoring child (-k)"
               (and (not (null r-term)) (or (fx= (at r-term 0) 124) (fx= (at r-term 0) 137))
                    (not (has-sub-p (at r-term 1) "FINISHED")) (< term-ms 6000)))
-        (skip-unless ush "[SKIP] M6 exec-timeout fails closed without timeout: unshare not found"
-          (eq "M6 exec-timeout fails closed (127) when timeout is missing"
-              (at (sh/exec-env (list (cons "HOME" td)) (list ush "-rm" "/bin/sh" "-c" nt-sh self-bin) "") 1)
-              (call-out (list 127 t t))))
         (eq "M9 getenv/getenv-many read the real environment"
             (at (sh/exec-cmd (list "/usr/bin/env" "-i" "SHLVL=5" "PWD=/fake" "k=REALVALUE"
                                    self-bin "--call" "helper-getenv") "") 1)
@@ -1194,7 +1284,7 @@
           (eq "exec-in-dir cwd+env" (at r-dir 1) (cat td-real "|okdir"))
           (rc "exec-timeout fast rc=0" r-to-ok 0)
           (eq "exec-timeout env passthrough" (at r-to-ok 1) "yes")
-          (tool (sh/sys-which "timeout") "timeout" "exec-timeout expires with rc=124"
+          (tool (sh/find-timeout) "timeout" "exec-timeout expires with rc=124"
                 (fx= (at (sh/exec-timeout 1 nil (list "sleep" "5") "") 0) 124))
           (ok "exec-timed 4-vec ms>=0" (and (fx= (at r-timed 0) 0) (>= (at r-timed 3) 0)))
           (ok "exec-timed-rss no-time -> rss nil" (and (fx= (at r-rss-no 0) 0) (null (at r-rss-no 4))))
@@ -1595,7 +1685,7 @@
            (ifs-ev (list (cons "IFS" "|")))
            (ifs-evp (list (cons "IFS" "|") (cons "PATH" (cat ifs-dir ":/usr/bin:/bin"))))
            (r-ifs-u (if (null pe-bin) nil (sh/exec-env (list (cons "IFS" nil)) (list "printenv" "IFS") "")))
-           (tbin (sh/sys-which "timeout"))
+           (tbin (sh/find-timeout))
            (r-ifs-to (if (or (null tbin) (null pe-bin)) nil (sh/exec-timeout 5 ifs-ev (list "printenv" "IFS") "")))
            (r-ifs-par (if (null pe-bin) nil (sh/run-parallel 1 (list (vec "ifs" (list "printenv" "IFS") ifs-ev td nil))))))
       (run-checks acc
@@ -1716,7 +1806,7 @@
                (fx= (at par 1) 0) (equal (at par 2) (at updated 1)) (equal (at par 3) ""))
           (and (fx= (at (sh/exec-env override (list "") "") 0) 127)
                (fx= (at (sh/exec-in-dir dir nil (list "") "") 0) 127))
-          (if (null (sh/sys-which "timeout"))
+          (if (null (sh/find-timeout))
             "[SKIP] exec-timeout with '=' executable: timeout not found"
             (equal (sh/exec-timeout 5 override abs-argv "") updated))
           (equal (sh/exec-env override (list pe "SHELLOPTS" "BASHOPTS") "") (vec 0 "xtrace\n\n" "")))))
@@ -2260,6 +2350,7 @@
 (def main () (!io !fs !exec !actors !try !dyn)
   (let* ((res (run-suite (cons 0 0)
                 test-sh-env test-sh-paths test-sh-win-paths test-sh-cwd-lost test-sh-cwd-unreachable test-sh-fs test-sh-discovery test-sh-exec
+                test-sh-timeout-discovery
                 test-sh-parallel test-bench test-testkit test-wave1-os test-lib-audit-os
                 test-sh-equals-env test-sh-mktemp-hardening test-sh-env-precedence
                 test-testkit-failclosed test-sh-argv-over-256 test-bench-runners-dangling-out-json

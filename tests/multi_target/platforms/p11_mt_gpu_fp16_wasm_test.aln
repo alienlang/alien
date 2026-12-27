@@ -733,12 +733,11 @@
                  (fx= (nth 0 b) 0) (s/trunc (nth 2 b) 400 "..."))))
       (if (not (fx= (nth 0 b) 0))
         s0
-        (let* ((timer (let ((t1 (which-or-empty "timeout"))) (if (fx> (len t1) 0) t1 (which-or-empty "gtimeout"))))
-               (r (p11-run (append (if (fx> (len timer) 0) (list timer "180") nil) (list exe spv-dir))))
-               (out (nth 1 r))
+        (let* ((r (sh/exec-timeout 180 nil (list exe spv-dir) ""))
+               (out (at r 1))
                (s1 (p11-check s0 "Vulkan 15-kernel SPIR-V emit + built-in rt_spv_verify"
-                     (and (fx= (nth 0 r) 0) (s/contains out "SPV_VERIFIED 15"))
-                     (s/trunc (cat out (nth 2 r)) 400 "...")))
+                     (and (fx= (at r 0) 0) (s/contains out "SPV_VERIFIED 15"))
+                     (s/trunc (cat out (at r 2)) 400 "...")))
                (val (which-or-empty "spirv-val"))
                (s2 (if (fx= (len val) 0)
                      (record-optional-skip s1 "spirv-val --target-env vulkan1.1 on all 15 kernels: spirv-val not found")
@@ -750,7 +749,7 @@
               (p11-check s2 "live Vulkan GPU parity: f32<->f16 (odd n + sentinel), copy_strided_f32, q4_g32_gemm (M=1/7/19 <= 1e-5), active_handles == 0"
                 (and (s/contains out "LIVE_FP16_PARITY") (s/contains out "LIVE_COPY_STRIDED_PARITY")
                      (s/contains out "LIVE_Q4_GEMM_PARITY"))
-                (s/trunc (cat out (nth 2 r)) 400 "...")))
+                (s/trunc (cat out (at r 2)) 400 "...")))
             (record-optional-skip s2 "live Vulkan GPU parity: no Vulkan 1.1 ICD / compute queue (clean RT_VULKAN_ERR_UNAVAILABLE)")))))))
 
 ;; Pick the first available C compiler (clang, gcc, or cc).
@@ -771,6 +770,8 @@
 ;; Entrypoint for the P11-MT1 multi-target GPU FP16 + WASM E2E suite.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (print "=== P11-MT1 Multi-Target E2E Suite: Android + Apple + WebAssembly + Vulkan 15-Kernel Parity ===")
+  (if (null (sh/find-timeout))
+    (error "P11-MT1 suite requires GNU timeout or gtimeout") nil)
   (let ((raw-tmp (sh/mktemp-dir "p11_mt1")))
     (if (or (null raw-tmp) (not (stringp raw-tmp)) (fx= (len raw-tmp) 0))
       (error "P11-MT1 suite: failed to create temporary directory")

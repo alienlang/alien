@@ -10,7 +10,7 @@
           files-equal-p read-file-or write-atomic
           mkdir-p rm-rf rm-rf-allowed-p safe-scratch-dir-p resolve-scratch-dir cp-file copy-tree chmod hardlink
           mktemp-dir mktemp-file with-temp-dir with-temp-dir-in
-          sys-which which nproc find-qemu-aarch64 find-lean safe-exe-p find-gnu-time rand-hex
+          sys-which which nproc find-qemu-aarch64 find-lean safe-exe-p find-gnu-time find-timeout rand-hex
           norm-rc exec-cmd exec-env exec-in-dir exec-timeout
           exec-timed exec-timed-rss exec-ulimit-v run-parallel)
 
@@ -358,9 +358,22 @@
          (if (valid-chmod-str-p s) s nil)))
       (t nil)))
 
+  ;; Darwin permits group-writable admin entries owned by root or the caller.
   ;; Combined POSIX shell trust & tool-discovery validator with pinned PATH: resets IFS/globbing/shadow functions, verifies ownership, non-world/non-UPG group-writability, ancestors, symlink chains (<=40 hops), $HOME dirs, and PATH.
   (def- safe-chk-sh () -> str
-    "IFS=' \t\n';set -f;unset -f '[' test true ls id getent readlink printf 2>/dev/null;P=/usr/bin:/bin;ls_l(){ PATH=$P ls -ldL -- \"$1\" 2>/dev/null;};rl(){ PATH=$P readlink \"$@\" 2>/dev/null;};upg_ok(){ u=$(PATH=$P id -un 2>/dev/null)||return 1;[ \"$1\" = \"$u\" ]||return 1;e=$(PATH=$P getent group \"$1\" 2>/dev/null)||return 1;e=${e##*:};[ -z \"$e\" ]||[ \"$e\" = \"$u\" ];};no_uw(){ m=$(ls_l \"$1\")||return 1;case \"$m\" in ????????w*)return 1;;?????w*)set -- \"$1\" $m;upg_ok \"$5\"||return 1;;esac;};chk(){ [ -O \"$1\" ]&&no_uw \"$1\";};anc_ok(){ d=$1;while :;do m=$(ls_l \"$d\")||return 1;case \"$m\" in ????????w[tT]*);;????????w*)return 1;;?????w*)set -- \"$d\" $m;upg_ok \"$5\"||return 1;d=$1;;esac;[ \"$d\" = / ]&&return 0;d=${d%/*};d=${d:-/};done;};uh(){ case \"${HOME-}\" in /*);;*)return 1;;esac;h=${HOME-};while [ \"${#h}\" -gt 1 ];do case \"$h\" in */)h=${h%/};;*)break;;esac;done;[ \"$h\" != / ]||return 1;case \"$1\" in \"$h\"|\"$h\"/*)return 0;;esac;rh=$(rl -f -- \"$h\"||:);rp=$(rl -f -- \"$1\"||:);[ -n \"$rh\" ]&&[ \"$rh\" != / ]&&[ -n \"$rp\" ]&&case \"$rp\" in \"$rh\"|\"$rh\"/*)return 0;;esac;return 1;};co(){ _p=$1;_h=0;while :;do case \"$_p\" in /*);;*)return 1;;esac;_c=/;_r=${_p#/};while [ -n \"$_r\" ];do _s=${_r%%/*};[ \"$_s\" = \"$_r\" ]&&_r=||_r=${_r#*/};anc_ok \"$_c\"||return 1;case \"$_s\" in ''|.)continue;;..)[ \"$_c\" != / ]&&{ _c=${_c%/*};_c=${_c:-/};};continue;;esac;[ \"$_c\" = / ]&&_x=/$_s||_x=$_c/$_s;if [ -L \"$_x\" ];then no_uw \"$_c\"||return 1;uh \"$_c\"&&{ chk \"$_c\"||return 1;};_h=$((_h+1));[ \"$_h\" -le 40 ]||return 1;_t=$(rl -- \"$_x\")||return 1;[ -n \"$_t\" ]||return 1;case \"$_t\" in /*)_p=$_t;;*)[ \"$_c\" = / ]&&_p=/$_t||_p=$_c/$_t;;esac;[ -n \"$_r\" ]&&_p=$_p/$_r;continue 2;fi;_c=$_x;done;return 0;done;};ok2(){ hd=${1%/*};hd=${hd:-/};no_uw \"$hd\"&&no_uw \"$1\"&&anc_ok \"$hd\"||return 1;uh \"$1\"&&{ chk \"$hd\"&&chk \"$1\"||return 1;};return 0;};chk_hit(){ [ -f \"$1\" ]&&[ -x \"$1\" ]&&co \"$1\"&&ok2 \"$1\"||return 1;rp=$(rl -f -- \"$1\")||return 1;[ -n \"$rp\" ]&&ok2 \"$rp\";};ph()( _n='\n';_i=$IFS;IFS=:;set -f;for _d in ${PATH-};do IFS=$_i;case \"$_d\" in /*);;*)continue;;esac;case \"$_d\" in *\"$_n\"*)continue;;esac;case \"$_d/\" in */./*|*/../*)continue;;esac;while [ \"${#_d}\" -gt 1 ];do case \"$_d\" in */)_d=${_d%/};;*)break;;esac;done;[ \"$_d\" = / ]&&_p=/$1||_p=$_d/$1;[ -f \"$_p\" ]&&[ -x \"$_p\" ]&&chk_hit \"$_p\"&&{ printf %s \"$_p\";exit 0;};done;exit 1 );hh(){ case \"$1\" in ''|.|*/*|*..*)exit 1;;esac;nl='\n';case \"${HOME-}\" in /*)case \"${HOME-}\" in */..|*/../*|*\"$nl\"*);;*)for s in $2;do d=\"${HOME-}/$s\";p=\"$d/$1\";[ -f \"$p\" ]&&[ -x \"$p\" ]&&chk \"$d\"&&chk \"$p\"&&chk_hit \"$p\"&&{ printf %s \"$p\";exit 0;};done;;esac;;esac;[ \"$3\" = 1 ]&&ph \"$1\"&&exit 0;exit 1;}")
+    "IFS=' \t\n';set -f;unset -f '[' test true ls id getent readlink printf uname 2>/dev/null;P=/usr/bin:/bin;ls_l(){ PATH=$P ls -ldL -- \"$1\" 2>/dev/null;};rl(){ PATH=$P readlink \"$@\" 2>/dev/null;};chk_os=;
+    upg_ok(){
+      [ -n \"$chk_os\" ]||chk_os=$(unset UNAME_s UNAME_SYSNAME;PATH=$P uname -s 2>/dev/null)||return 1;
+      if [ \"$chk_os\" = Darwin ];then
+        st=$(PATH=$P ls -ldnL -- \"$1\" 2>/dev/null)||return 1;
+        set -- \"$1\" $st;
+        [ \"$5\" = 80 ]&&{ [ \"$4\" = 0 ]||[ -O \"$1\" ]; };
+      else
+        u=$(PATH=$P id -un 2>/dev/null)||return 1;[ \"$2\" = \"$u\" ]||return 1;
+        e=$(PATH=$P getent group \"$2\" 2>/dev/null)||return 1;case \"$e\" in *:*:*:*)e=${e##*:};;*)return 1;;esac;[ -z \"$e\" ]||[ \"$e\" = \"$u\" ];
+      fi;
+    };
+    no_uw(){ m=$(ls_l \"$1\")||return 1;case \"$m\" in ????????w*)return 1;;?????w*)set -- \"$1\" $m;upg_ok \"$1\" \"$5\"||return 1;;esac;};chk(){ [ -O \"$1\" ]&&no_uw \"$1\";};anc_ok(){ d=$1;while :;do m=$(ls_l \"$d\")||return 1;case \"$m\" in ????????w[tT]*);;????????w*)return 1;;?????w*)set -- \"$d\" $m;upg_ok \"$d\" \"$5\"||return 1;d=$1;;esac;[ \"$d\" = / ]&&return 0;d=${d%/*};d=${d:-/};done;};uh(){ case \"${HOME-}\" in /*);;*)return 1;;esac;h=${HOME-};while [ \"${#h}\" -gt 1 ];do case \"$h\" in */)h=${h%/};;*)break;;esac;done;[ \"$h\" != / ]||return 1;case \"$1\" in \"$h\"|\"$h\"/*)return 0;;esac;rh=$(rl -f -- \"$h\"||:);rp=$(rl -f -- \"$1\"||:);[ -n \"$rh\" ]&&[ \"$rh\" != / ]&&[ -n \"$rp\" ]&&case \"$rp\" in \"$rh\"|\"$rh\"/*)return 0;;esac;return 1;};co(){ _p=$1;_h=0;while :;do case \"$_p\" in /*);;*)return 1;;esac;_c=/;_r=${_p#/};while [ -n \"$_r\" ];do _s=${_r%%/*};[ \"$_s\" = \"$_r\" ]&&_r=||_r=${_r#*/};anc_ok \"$_c\"||return 1;case \"$_s\" in ''|.)continue;;..)[ \"$_c\" != / ]&&{ _c=${_c%/*};_c=${_c:-/};};continue;;esac;[ \"$_c\" = / ]&&_x=/$_s||_x=$_c/$_s;if [ -L \"$_x\" ];then no_uw \"$_c\"||return 1;uh \"$_c\"&&{ chk \"$_c\"||return 1;};_h=$((_h+1));[ \"$_h\" -le 40 ]||return 1;_t=$(rl -- \"$_x\")||return 1;[ -n \"$_t\" ]||return 1;case \"$_t\" in /*)_p=$_t;;*)[ \"$_c\" = / ]&&_p=/$_t||_p=$_c/$_t;;esac;[ -n \"$_r\" ]&&_p=$_p/$_r;continue 2;fi;_c=$_x;done;return 0;done;};ok2(){ hd=${1%/*};hd=${hd:-/};no_uw \"$hd\"&&no_uw \"$1\"&&anc_ok \"$hd\"||return 1;uh \"$1\"&&{ chk \"$hd\"&&chk \"$1\"||return 1;};return 0;};chk_hit(){ [ -f \"$1\" ]&&[ -x \"$1\" ]&&co \"$1\"&&ok2 \"$1\"||return 1;rp=$(rl -f -- \"$1\")||return 1;[ -n \"$rp\" ]&&ok2 \"$rp\";};ph()( _n='\n';_i=$IFS;IFS=:;set -f;for _d in ${PATH-};do IFS=$_i;case \"$_d\" in /*);;*)continue;;esac;case \"$_d\" in *\"$_n\"*)continue;;esac;case \"$_d/\" in */./*|*/../*)continue;;esac;while [ \"${#_d}\" -gt 1 ];do case \"$_d\" in */)_d=${_d%/};;*)break;;esac;done;[ \"$_d\" = / ]&&_q=/$1||_q=$_d/$1;[ -f \"$_q\" ]&&[ -x \"$_q\" ]&&chk_hit \"$_q\"&&{ printf %s \"$_q\";exit 0;};done;exit 1 );hh(){ case \"$1\" in ''|.|*/*|*..*)exit 1;;esac;nl='\n';case \"${HOME-}\" in /*)case \"${HOME-}\" in */..|*/../*|*\"$nl\"*);;*)for s in $2;do d=\"${HOME-}/$s\";p=\"$d/$1\";[ -f \"$p\" ]&&[ -x \"$p\" ]&&chk \"$d\"&&chk \"$p\"&&chk_hit \"$p\"&&{ printf %s \"$p\";exit 0;};done;;esac;;esac;[ \"$3\" = 1 ]&&ph \"$1\"&&exit 0;exit 1;}")
 
   ;; Environment variables
 
@@ -1358,6 +1371,11 @@
           sys-hit
           (probe-safe-tool name ".local/bin .local/lean4/bin .elan/bin .cargo/bin" "1")))))
 
+  ;; Prefer the system or checked ~/.local/bin timeout. Also accept Homebrew's gtimeout on a checked PATH.
+  (def find-timeout () -> (? str) (!fs-ro !exec)
+    (let ((timeout (sys-which "timeout")))
+      (if (null timeout) (which "gtimeout") timeout)))
+
   ;; Detect online CPU count via nproc/getconf, falling back to 4 when unavailable.
   (def nproc () -> i64 (!fs-ro !exec)
     (let* ((ex1 (sys-exec (list "nproc") ""))
@@ -1633,15 +1651,13 @@
       (t nil)))
 
   ;; Shared env + optional dir + timeout execution helper for exec-timeout and run-one-spec.
-  (def- exec-with-timeout-opts ((env-pairs (? EnvPairs)) (dir (? str)) (sec-s (? str))
-                                (argv ArgvList) (stdin (? str)) (to-err str)) -> ExecResult (!fs-ro !exec)
+  (def- exec-with-timeout-opts ((env-pairs (? EnvPairs)) (dir (? str)) (sec-s (? str)) (tbin (? str))
+                                (argv ArgvList) (stdin (? str)) (to-err str)) -> ExecResult !exec
     (let (((built EnvArgsBuilt) (if (null env-pairs) (vec t nil nil "") (env-args env-pairs))))
-      (if (not (at built 0))
-        (vec 127 "" (at built 3))
-        (let ((tbin (if (null sec-s) nil (sys-which "timeout"))))
-          (if (and (not (null sec-s)) (null tbin))
-            (vec 127 "" to-err)
-            (exec-with-built env-pairs built dir tbin sec-s argv stdin))))))
+      (cond
+        ((not (at built 0)) (vec 127 "" (at built 3)))
+        ((and (not (null sec-s)) (null tbin)) (vec 127 "" to-err))
+        (t (exec-with-built env-pairs built dir tbin sec-s argv stdin)))))
 
   ;; Execute argv under `timeout -k 2 -- <secs>` (SIGTERM at secs, SIGKILL 2 s later) with optional env-pairs. Fails
   ;; closed with #(127 "" msg) when no trusted timeout binary exists instead of running without a limit. A
@@ -1653,7 +1669,7 @@
         ((not (valid-argv-p argv)) (vec 127 "" "exec-timeout: invalid argv"))
         ((and (not (null env-pairs)) (not (pairp env-pairs)))
          (vec 127 "" "exec-env: env-pairs must be a proper list"))
-        (t (exec-with-timeout-opts (gradual env-pairs) nil sec-s argv stdin
+        (t (exec-with-timeout-opts (gradual env-pairs) nil sec-s (find-timeout) argv stdin
                                    "exec-timeout: timeout not found (refusing to run without a time limit)")))))
 
   ;; Execute argv and return #(norm-rc stdout stderr elapsed-ms) using monotonic sys-time-ns.
@@ -1756,7 +1772,7 @@
                          stdin))))))))
 
   ;; Execute one indexed parallel job spec #(idx id argv env-pairs cwd timeout-secs) inside a worker thread, resolving bare argv[0] cleanly, preserving IFS/SHELLOPTS, and failing closed when a timeout is requested but unavailable.
-  (def- (run-one-spec k s) ((item (IndexedJob k s))) -> (ParallelResult k) (!io !fs-ro !exec)
+  (def- (run-one-spec k s) ((item (IndexedJob k s)) (tbin (? str))) -> (ParallelResult k) (!io !exec)
     (let* ((id (at item 1))
            (argv (at item 2))
            (env-pairs (at item 3))
@@ -1775,28 +1791,28 @@
                ((and (not (null tsecs)) (null sec-s))
                 (vec 127 "" "run-parallel: timeout-secs must be a positive integer"))
                (t
-                (exec-with-timeout-opts env-pairs dir sec-s argv ""
+                (exec-with-timeout-opts env-pairs dir sec-s tbin argv ""
                                         "run-parallel: timeout not found (refusing to run without a time limit)"))))
            (t1 (sys-time-ns))
            (dt (if (> t1 t0) (/ (- t1 t0) 1000000) 0)))
       (vec id (at res 0) (at res 1) (at res 2) dt)))
 
   ;; Worker OS-thread actor loop executing pure-data job specs until it receives a nil shutdown sentinel.
-  (def- (pool-worker-loop k s) ((parent (ParentPid k s))) -> bool (!io !fs-ro !exec !actors !try)
+  (def- (pool-worker-loop k s) ((parent (ParentPid k s)) (tbin (? str))) -> bool (!io !exec !actors !try)
     (let ((msg (recv)))
       (if (null msg)
         nil
         (let* ((idx (at msg 0))
                (id (at msg 1))
                (t0 (sys-time-ns))
-               (tr (xa-try (lambda () (run-one-spec msg))))
+               (tr (xa-try (lambda () (run-one-spec msg tbin))))
                (out (if (eq (at tr 0) 'ok)
                       (at tr 1)
                       (let* ((t1 (sys-time-ns))
                              (dt (if (> t1 t0) (/ (- t1 t0) 1000000) 0)))
                         (vec id 1 "" (str (at tr 1)) dt)))))
           (send parent (vec 'exp-sh-done (self) idx out))
-          (pool-worker-loop parent)))))
+          (pool-worker-loop parent tbin)))))
 
   ;; Validate that specs is a proper list of 5-element vectors #(id argv env-pairs cwd timeout-secs).
   (def- (valid-specs-p k s) ((specs (list (JobSpec k s)))) -> bool
@@ -1814,24 +1830,26 @@
     (let ((r (xa-try (lambda () -> bool (valid-specs-p (gradual specs))))))
       (and (eq (at r 0) 'ok) (not (null (at r 1))))))
 
-  ;; Tag each submitted spec #(id argv env-pairs cwd timeout-secs) with its 0-based submission index.
-  (def- (index-specs-loop k s) ((specs (list (JobSpec k s))) (idx i64) (acc (list (IndexedJob k s))))
-      -> (pair i64 (list (IndexedJob k s)))
+  ;; Tag each job with its submission index and remember whether the pool needs a timer.
+  (def- (index-specs-loop k s) ((specs (list (JobSpec k s))) (idx i64) (acc (list (IndexedJob k s))) (timed bool))
+      -> (tuple i64 (list (IndexedJob k s)) bool)
     (if (null specs)
-      (cons idx (reverse acc))
-      (let ((sp (car specs)))
+      (vec idx (reverse acc) timed)
+      (let* ((sp (car specs))
+             (secs (at sp 4)))
         (index-specs-loop (cdr specs)
                           (fx+ idx 1)
-                          (cons (vec idx (at sp 0) (at sp 1) (at sp 2) (at sp 3) (at sp 4)) acc)))))
+                          (cons (vec idx (at sp 0) (at sp 1) (at sp 2) (at sp 3) secs) acc)
+                          (or timed (and (not (null secs)) (not (null (norm-pos-str secs)))))))))
 
   ;; Spawn and monitor n bounded OS-thread worker actors pointing back to parent.
-  (def- (spawn-pool-workers k s) ((parent (ParentPid k s)) (n i64) (acc (PidList k s))) -> (PidList k s) (!io !fs-ro !exec !actors !try)
+  (def- (spawn-pool-workers k s) ((parent (ParentPid k s)) (n i64) (tbin (? str)) (acc (PidList k s))) -> (PidList k s) (!io !exec !actors !try)
     (if (fx<= n 0)
       acc
-      (let ((pid (spawn pool-worker-loop (list parent))))
+      (let ((pid (spawn pool-worker-loop (list parent tbin))))
         (progn
           (monitor pid)
-          (spawn-pool-workers parent (fx- n 1) (cons pid acc))))))
+          (spawn-pool-workers parent (fx- n 1) tbin (cons pid acc))))))
 
   ;; Build a HAMT membership set tracking monitored worker PIDs whose DOWN notices have not yet been consumed.
   (def- (init-live-workers k s) ((pids (PidList k s)) (acc (LiveWorkers k s))) -> (LiveWorkers k s)
@@ -1912,11 +1930,12 @@
                     ((< jobs 1) 1)
                     ((> jobs 16) 16)
                     (t jobs)))
-           (indexed (index-specs-loop specs 0 nil))
-           (total (car indexed))
-           (items (cdr indexed))
+           (indexed (index-specs-loop specs 0 nil nil))
+           (total (at indexed 0))
+           (items (at indexed 1))
            (nw (if (fx< max-j total) max-j total))
-           (pids (spawn-pool-workers (self) nw nil))
+           (tbin (if (at indexed 2) (find-timeout) nil))
+           (pids (spawn-pool-workers (self) nw tbin nil))
            (live0 (init-live-workers pids (make-map)))
            (init (dispatch-initial-jobs pids items 0 (make-map)))
            (results (pool-coord-loop (at init 0) (at init 1) (make-map) (at init 2) live0)))
