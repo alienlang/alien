@@ -1496,8 +1496,7 @@
       ((TInt ti) (push-int-sb sb max-out ti))
       ((TFloat x) (lx/push-f64-sb sb max-out x))
       ((TBool b)
-       (let ((bs (if b "true" "false")))
-         (if (fx> (len bs) (fx- max-out (strbuf-len sb))) (lx/fmt-err! sb 1) (strbuf-push-str! sb bs))))
+       (if (fx> (if b 4 5) (fx- max-out (strbuf-len sb))) (lx/fmt-err! sb 1) (strbuf-push-str! sb (if b "true" "false"))))
       ((TDateTime dt)
        (lx/push-valid-datetime-sb! sb max-out (tomldatetime-kind dt) (tomldatetime-year dt) (tomldatetime-month dt)
                                    (tomldatetime-day dt) (tomldatetime-hour dt) (tomldatetime-minute dt)
@@ -1716,13 +1715,9 @@
 
   ;; Serializes a root TTable to canonical, round-trippable TOML v1.0.0 under the 64 MiB safety cap.
   (def toml-format ((val TomlVal)) -> (res/Result str str) (toml-format-opts val (max-format-bytes)))
-  ;; Linearly searches a table entry list for key k.
-  (def- lookup-kv ((kvs (list (pair str TomlVal))) (k str)) -> (res/Option TomlVal)
-    (if (null kvs) (res/None)
-      (let ((kv (car kvs))) (if (equal (car kv) k) (res/Some (cdr kv)) (lookup-kv (cdr kvs) k)))))
   ;; Looks up key k in a TTable value, returning None when absent or when val is not a table.
   (def toml-get ((val TomlVal) (key str)) -> (res/Option TomlVal)
-    (match val ((TTable kvs) (lookup-kv kvs key)) (_ (res/None))))
+    (match val ((TTable kvs) (let ((v (flat-val kvs key))) (if (null v) (res/None) (res/Some v)))) (_ (res/None))))
   ;; Walks a list of nested table keys from val, returning Some final value or None on any missing step.
   (def toml-get-path ((val TomlVal) (keys (list str))) -> (res/Option TomlVal)
     (if (null keys) (res/Some val)
@@ -1760,9 +1755,6 @@
     (if (null kvs) (res/Some acc)
       (let* ((kv (car kvs)) (k (car kv)))
         (if (has acc k) (res/None) (kvs->unique-map (cdr kvs) (put acc k (cdr kv)))))))
-  ;; Linearly finds key k in a small table entry list, returning the TomlVal or nil when absent.
-  (def- kvs-find ((kvs (list (pair str TomlVal))) (k str)) -> (? TomlVal)
-    (if (null kvs) nil (let ((kv (car kvs))) (if (equal (car kv) k) (cdr kv) (kvs-find (cdr kvs) k)))))
   ;; Compares two scalar values inline (zero allocation) or pushes container pairs onto work for constant-stack traversal.
   (def- equal-pair-or-push ((va TomlVal) (vb TomlVal) (work (list (pair TomlVal TomlVal))))
     -> (values bool (list (pair TomlVal TomlVal)))
@@ -1791,7 +1783,7 @@
              (bit (key-bloom-bit k kl kb0))
              (same? (and (pairp kb-cur) (let ((k2 (car (car kb-cur)))) (or (eq k2 k) (equal k2 k))))))
         (if (and (not (fx= (fxand bmask bit) 0)) (kvs-prefix-has? ka-all idx k kl kb0)) (values nil work)
-          (let ((vb (if same? (cdr (car kb-cur)) (kvs-find kb-all k))))
+          (let ((vb (if same? (cdr (car kb-cur)) (flat-val kb-all k))))
             (if (null vb) (values nil work)
               (bind (ok work1) (equal-pair-or-push va vb work)
                 (if ok (equal-small-table (cdr ka) ka-all (fx+ idx 1) (fxor bmask bit) (if same? (cdr kb-cur) nil) kb-all work1)
