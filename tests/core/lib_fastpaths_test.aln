@@ -49,10 +49,56 @@
       (expect "valid-utf8-p false" nil (scan/valid-utf8-p bad))
       (check-utf8-lanes (fx+ offset 1)))))
 
+;; Exercises adjacent escape handoffs on either side of the scanner's word boundary.
+(def- check-json-adjacent-escapes ((width i64)) -> bool
+  (if (fx> width 17)
+    t
+    (let* ((prefix (sub "abcdefghijklmnopq" 0 width))
+           (start (cat "\"" prefix "\\n"))
+           (literal (cat start "\\t\\r\\u00E9x\\b\\\"\""))
+           (value (cat prefix "\n\t\r" (bytes-byte 195) (bytes-byte 169) "x" (bytes-byte 8) "\""))
+           (partial (cat start "\\"))
+           (offset (fx+ (len literal) 1)))
+      (expect "consecutive escapes and Unicode fallback" (cons t value) (json/parse literal))
+      (expect "adjacent controls encode in order" (cat "\"" prefix "\\n\\t\\r" (bytes-byte 195) (bytes-byte 169) "x\\b\\\"\"")
+              (json/stringify value))
+      (expect "unknown escape after adjacent escape" (cons nil "unknown escape in JSON string")
+              (json/parse (cat start "\\q\"")))
+      (expect "truncated next escape at range end" (cons nil "unterminated escape in JSON string")
+              (json/parse-range (cat partial "t\"") 0 (len partial)))
+      (expect "trailing offset after adjacent escapes" (cons nil (cat "trailing characters at offset " (str offset)))
+              (json/parse (cat literal " !")))
+      (check-json-adjacent-escapes (fx+ width 1)))))
+
+;; Forces both full decimal words and mixed tails through the ranged slow number parser.
+(def- check-json-decimal-tail ((width i64)) -> bool
+  (if (fx> width 9)
+    t
+    (let* ((zeroes (sub "000000000" 0 width))
+           (prefix "1.2500000000000000e+")
+           (num (cat prefix zeroes "1"))
+           (end (len num))
+           (padded (cat "xx" num "999"))
+           (res (json/parse-range padded 2 (fx+ end 2))))
+      (expect "bounded slow decimal parses" t (car res))
+      (expect "slow decimal exact binary64 bits" (f64->bits 12.5) (f64->bits (cdr res)))
+      (expect "decimal stops at mixed word" (cons nil (cat "trailing characters at offset " (str end)))
+              (json/parse (cat num "x000")))
+      (expect "truncated exponent retains diagnostic" (cons nil "invalid exponent in JSON number")
+              (json/parse-range padded 2 (fx+ (len prefix) 2)))
+      (check-json-decimal-tail (fx+ width 1)))))
+
 ;; Checks short integer boundaries, exact fallback, JSONL recovery and Unicode escape handling.
 (def check-json ()
   (check-json-word-bytes 0 0)
   (check-utf8-lanes 0)
+  (check-json-adjacent-escapes 0)
+  (expect "one-byte gaps between escapes" (cons t "a\nb\tc\r") (json/parse "\"a\\nb\\tc\\r\""))
+  (expect "one-byte gap cannot hide a control" (cons nil "unescaped control character in JSON string")
+          (json/parse (cat "\"a\\n" (bytes-byte 31) "\\t\"")))
+  (expect "one-byte lookahead stops at range end" (cons nil "unterminated JSON string")
+          (json/parse-range "\"a\\nb\\t\"" 0 5))
+  (check-json-decimal-tail 0)
   (expect "ordinary JSON keeps the last decoded name" 2
           (get (cdr (json/parse "{\"x\":1,\"\\u0078\":2}")) "x"))
   (expect "strict JSON rejects the same decoded name" 'err
