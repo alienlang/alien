@@ -9,7 +9,7 @@
     OpusDecoder opusdecoder-channels opusdecoder-sample-rate opusdecoder-last-mode
     opus-decoder-new opus-decoder-reset
     OpusEncoder opusencoder-channels opusencoder-mode opusencoder-bw opusencoder-bitrate
-    opus-encoder-new opus-encoder-reset
+    opus-encoder-new opus-encoder-reset opus-encoder-delay
     OpusDecodedPacket make-opusdecodedpacket opusdecodedpacket-samples opusdecodedpacket-frames
     opusdecodedpacket-channels opusdecodedpacket-decoder
     OpusEncodedPacket make-opusencodedpacket opusencodedpacket-bytes opusencodedpacket-encoder
@@ -38,7 +38,7 @@
     (last-frame-samples i64)
     (prev-redundancy bool))
 
-  ;; Pure RFC 6716 Opus 48 kHz encoder state.
+  ;; Pure RFC 6716 Opus 48 kHz encoder state. `delay-buf` holds back the SILK band of Hybrid mode and is empty in the other modes.
   (struct OpusEncoder
     (channels i64)
     (mode toc/OpusMode)
@@ -80,6 +80,21 @@
     (let ((ch (opusdecoder-channels dec)))
       (make-opusdecoder ch 48000 (sdec/silk-dec-new ch) (cdec/celt-dec-new ch) 0 960 nil)))
 
+  ;; Extra delay of the SILK band in Hybrid mode, in 48 kHz samples: SILK takes 53 (16 in the encoder's downsampler, 37 in the
+  ;; decoder's resampler) and CELT 120.
+  (def- HYBRID-SILK-DELAY () -> i64 67)
+
+  ;; Fresh silent delay line for `mode`: `67 * channels` samples for Hybrid, else none.
+  (def- delay-buf-new ((mode toc/OpusMode) (channels i64)) -> f64-vec
+    (f64-vec-make (match mode ((toc/ModeHybrid) (fx* (HYBRID-SILK-DELAY) channels)) (_ 0)) 0.0))
+
+  ;; Total delay of `enc` in 48 kHz samples, from its input to the output of any decoder. This is the pre-skip of an Ogg Opus file.
+  ;; A new encoder with another delay moves the audio in time when its packets continue the same stream.
+  (def opus-encoder-delay ((enc OpusEncoder)) -> i64
+    (match (opusencoder-mode enc)
+      ((toc/ModeSilk) (match (opusencoder-bw enc) ((toc/BwNb) 307) (_ 312)))
+      (_ 120)))
+
   ;; Construct a fresh 48 kHz `OpusEncoder` (`bitrate` in bps, e.g. `16000..128000`).
   (def opus-encoder-new ((channels i64) (mode toc/OpusMode) (bw toc/OpusBw) (bitrate i64))
     -> (res/Result OpusEncoder str)
@@ -89,7 +104,7 @@
       (t
        (let ((fs-khz (match bw ((toc/BwNb) 8) ((toc/BwMb) 12) (_ 16))))
          (res/Ok (make-opusencoder channels mode bw bitrate (senc/silk-enc-new channels fs-khz)
-                                   (cenc/celt-enc-new channels) (f64-vec-make (fx* 192 channels) 0.0)))))))
+                                   (cenc/celt-enc-new channels) (delay-buf-new mode channels)))))))
 
   ;; Reset an `OpusEncoder` preserving configuration.
   (def opus-encoder-reset ((enc OpusEncoder)) -> OpusEncoder
@@ -98,7 +113,7 @@
            (fs-khz (match bw ((toc/BwNb) 8) ((toc/BwMb) 12) (_ 16))))
       (make-opusencoder ch (opusencoder-mode enc) bw (opusencoder-bitrate enc)
                         (senc/silk-enc-new ch fs-khz) (cenc/celt-enc-new ch)
-                        (f64-vec-make (fx* 192 ch) 0.0))))
+                        (delay-buf-new (opusencoder-mode enc) ch))))
 
   ;; Frame & Packet Decoding (SILK, CELT, Hybrid, Multi-Frame & PLC)
 
@@ -429,31 +444,32 @@
                         ((fx> raw-bytes 1275) 1275)
                         (t raw-bytes)))
                     (end-b (match bw ((toc/BwNb) 13) ((toc/BwMb) 17) ((toc/BwWb) 17) ((toc/BwSwb) 19) ((toc/BwFb) 21))))
-               (bind (frame silk1 celt1)
+               (bind (frame silk1 celt1 delay1)
                  (match mode
                    ((toc/ModeCelt)
                     (bind (celt1 ec1) (cenc/celt-encode-with-ec (opusencoder-celt enc) pcm (dur-to-lm dur)
                                                                 nb-bytes 0 end-b (rc/ec-enc-init nb-bytes))
-                      (values (finish-range-frame ec1) (opusencoder-silk enc) celt1)))
+                      (values (finish-range-frame ec1) (opusencoder-silk enc) celt1 (opusencoder-delay-buf enc))))
                    ((toc/ModeSilk)
                     (bind (frame silk1) (senc/silk-encode-frame (opusencoder-silk enc) pcm dur nb-bytes)
-                      (values frame silk1 (opusencoder-celt enc))))
+                      (values frame silk1 (opusencoder-celt enc) (opusencoder-delay-buf enc))))
                    ((toc/ModeHybrid)
                     (let* ((ec0 (rc/ec-enc-init nb-bytes))
                            (silk-bits (fx/ (fx* (fxshl nb-bytes 3) 75) 100)))
-                      (bind (silk1 ec1) (senc/silk-encode-with-ec (opusencoder-silk enc) pcm dur silk-bits ec0)
-                        (let ((ec2 (if (fx<= (fx+ (rc/ec-enc-tell ec1) 37) (fxshl nb-bytes 3))
-                                     (rc/ec-enc-bit-logp ec1 0 12) ec1)))
-                          (bind (celt1 ec3) (cenc/celt-encode-with-ec (opusencoder-celt enc) pcm (dur-to-lm dur)
-                                                                      nb-bytes 17 end-b ec2)
-                            (values (finish-range-frame ec3) silk1 celt1)))))))
+                      (bind (late delay1) (senc/apply-lookahead pcm (opusencoder-delay-buf enc) (fx* frame-samples cc)
+                                                                (fx* (HYBRID-SILK-DELAY) cc))
+                        (bind (silk1 ec1) (senc/silk-encode-with-ec (opusencoder-silk enc) late dur silk-bits ec0)
+                          (let ((ec2 (if (fx<= (fx+ (rc/ec-enc-tell ec1) 37) (fxshl nb-bytes 3))
+                                       (rc/ec-enc-bit-logp ec1 0 12) ec1)))
+                            (bind (celt1 ec3) (cenc/celt-encode-with-ec (opusencoder-celt enc) pcm (dur-to-lm dur)
+                                                                        nb-bytes 17 end-b ec2)
+                              (values (finish-range-frame ec3) silk1 celt1 delay1))))))))
                  (if (fx= (len frame) 0)
                    (res/Err (frame-fit-error nb-bytes frame-samples))
                    (match (toc/opus-packet-serialize cfg (fx= cc 2) (list frame))
                      ((res/Err e) (res/Err e))
                      ((res/Ok pkt)
-                      (res/Ok (make-opusencodedpacket pkt (make-opusencoder cc mode bw br silk1 celt1
-                                                                            (opusencoder-delay-buf enc)))))))))))))))
+                      (res/Ok (make-opusencodedpacket pkt (make-opusencoder cc mode bw br silk1 celt1 delay1))))))))))))))
 
   ;; RFC 7845 Ogg Opus End-to-End Decode & Encode
 
@@ -555,7 +571,7 @@
   (def opus-encode-ogg ((enc OpusEncoder) (pcm f64-vec) (tot-fr i64) (serial i64) (vendor str))
     -> (res/Result str str)
     (let* ((cc (opusencoder-channels enc))
-           (pre-skip (match (opusencoder-mode enc) ((toc/ModeCelt) 120) ((toc/ModeHybrid) 53) (_ 312)))
+           (pre-skip (opus-encoder-delay enc))
            (max-fr (fx- (ogg/AUDIO-RT-MAX-FRAMES) pre-skip)))
       (cond
         ((or (fx<= tot-fr 0) (fx> tot-fr max-fr))

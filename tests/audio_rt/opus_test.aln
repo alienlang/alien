@@ -466,7 +466,8 @@
         (err-cap "opus: Ogg encode frame count out of 1..(AUDIO-RT-MAX-FRAMES - pre-skip)")
         (err-buf "opus: PCM buffer shorter than tot_fr * channels"))
     (and (ogg-encode-cap-mode-ok (toc/ModeCelt) (toc/BwFb) 120 cap pcm1 err-cap err-buf)
-         (ogg-encode-cap-mode-ok (toc/ModeHybrid) (toc/BwFb) 53 cap pcm1 err-cap err-buf)
+         (ogg-encode-cap-mode-ok (toc/ModeHybrid) (toc/BwFb) 120 cap pcm1 err-cap err-buf)
+         (ogg-encode-cap-mode-ok (toc/ModeSilk) (toc/BwNb) 307 cap pcm1 err-cap err-buf)
          (ogg-encode-cap-mode-ok (toc/ModeSilk) (toc/BwWb) 312 cap pcm1 err-cap err-buf))))
 
 ;; Verify exact boundary (cap - pre-skip) passes frame-count check and (cap - pre-skip + 1) fails closed.
@@ -961,7 +962,7 @@
      (match (opus/opus-decoder-new ch)
        ((res/Err _) nil)
        ((res/Ok dec)
-        (level-loop enc dec ch nsam kind (match mode ((toc/ModeHybrid) 53) (_ 312)) 0 nf 0.0 0.0 0.0 max-err))))))
+        (level-loop enc dec ch nsam kind (opus/opus-encoder-delay enc) 0 nf 0.0 0.0 0.0 max-err))))))
 
 ;; Accepted SILK and Hybrid frames never decode far louder than their input: frames without a fitting gain in mono and in either stereo
 ;; channel, quiet frames after a loud burst, a side channel that comes back, and high rates where pulses would reach their limit.
@@ -978,6 +979,120 @@
        (check-level (toc/ModeSilk) (toc/BwWb) 1 480 10000 2 80 2.0)
        (check-level (toc/ModeSilk) (toc/BwWb) 1 960 48000 2 6 0.315)
        (check-level (toc/ModeSilk) (toc/BwWb) 1 960 128000 2 6 0.39)))
+
+;; Sample `i` of a 480-sample chirp from `f0` to `f1` Hz under a sin^2 window, or 0 outside.
+(def- chirp-at ((i i64) (f0 f64) (f1 f64)) -> f64
+  (if (or (fx< i 0) (fx>= i 480))
+    0.0
+    (let* ((t (f64 i)) (w (mp/sin (f64* 0.006544984694978736 (f64+ t 0.5)))))
+      (f64* (f64* 0.3 (f64* w w))
+            (mp/cos (f64* (f64* t 0.0001308996938995747) (f64+ f0 (f64* (f64- f1 f0) (f64/ t 960.0)))))))))
+
+;; Start frame of the chirps in channel `c`.
+(def- chirp-start ((c i64)) -> i64 (if (fx= c 0) 1111 1637))
+
+;; Fill `n` frames from frame `off` on with a low and a high chirp that start together in each channel, later in the right one.
+(def- fill-chirps ((v !f64-vec) (n i64) (ch i64) (off i64) (i i64) (lo0 f64) (lo1 f64) (hi0 f64) (hi1 f64)) -> f64-vec
+  (if (fx>= i (fx* n ch))
+    v
+    (let ((k (fx- (fx+ off (fx/ i ch)) (chirp-start (fxmod i ch)))))
+      (fill-chirps (f64-vec-set v i (f64+ (chirp-at k lo0 lo1) (chirp-at k hi0 hi1))) n ch off (fx+ i 1) lo0 lo1 hi0 hi1))))
+
+;; Encode and decode frames `[f..nf)` of the two chirps and append the output to `out`.
+(def- chirp-roundtrip ((enc opus/OpusEncoder) (dec opus/OpusDecoder) (ch i64) (nsam i64) (f i64) (nf i64)
+                       (lo0 f64) (lo1 f64) (hi0 f64) (hi1 f64) (out !f64-vec)) -> f64-vec
+  (if (fx>= f nf)
+    out
+    (let* ((n (fx* nsam ch)) (at (fx* f n)))
+      (match (opus/opus-encode-packet enc (fill-chirps (f64-vec-make n 0.0) nsam ch (fx* f nsam) 0 lo0 lo1 hi0 hi1) nsam)
+        ((res/Err _) (f64-vec-make 0 0.0))
+        ((res/Ok ep)
+         (match (opus/opus-decode-packet dec (opus/opusencodedpacket-bytes ep))
+           ((res/Err _) (f64-vec-make 0 0.0))
+           ((res/Ok dp)
+            (chirp-roundtrip (opus/opusencodedpacket-encoder ep) (opus/opusdecodedpacket-decoder dp) ch nsam (fx+ f 1) nf
+                             lo0 lo1 hi0 hi1 (copy-chunk out at (opus/opusdecodedpacket-samples dp) 0 n)))))))))
+
+;; Copy `src[i..n)` to `dst[at + i..]`.
+(def- copy-chunk ((dst !f64-vec) (at i64) (src f64-vec) (i i64) (n i64)) -> !f64-vec
+  (if (fx>= i n) dst (copy-chunk (f64-vec-set dst (fx+ at i) (f64-vec-ref src i)) at src (fx+ i 1) n)))
+
+;; Correlation of channel `c` of `out` with the chirp `f0..f1` that is `lag` samples late.
+(def- chirp-corr ((out f64-vec) (ch i64) (c i64) (lag i64) (i i64) (f0 f64) (f1 f64) (acc f64)) -> f64
+  (if (fx>= i 480)
+    acc
+    (chirp-corr out ch c lag (fx+ i 1) f0 f1
+                (f64+ acc (f64* (chirp-at i f0 f1) (f64-vec-ref out (fx+ (fx* (fx+ (fx+ (chirp-start c) lag) i) ch) c)))))))
+
+;; Lag in `[lag..350]` with the largest correlation in channel `c`.
+(def- chirp-lag ((out f64-vec) (ch i64) (c i64) (lag i64) (f0 f64) (f1 f64) (best i64) (top f64)) -> i64
+  (if (fx> lag 350)
+    best
+    (let ((r (chirp-corr out ch c lag 0 f0 f1 0.0)))
+      (if (f64> r top)
+        (chirp-lag out ch c (fx+ lag 1) f0 f1 lag r)
+        (chirp-lag out ch c (fx+ lag 1) f0 f1 best top)))))
+
+;; True when both chirps of every channel from `c` on are `want` samples late, give or take 1.
+(def- chirps-late-p ((out f64-vec) (ch i64) (c i64) (want i64) (lo0 f64) (lo1 f64) (hi0 f64) (hi1 f64)) -> bool
+  (or (fx>= c ch)
+      (and (fx<= (iabs-diff (chirp-lag out ch c 0 lo0 lo1 -9 0.0) want) 1)
+           (fx<= (iabs-diff (chirp-lag out ch c 0 hi0 hi1 -9 0.0) want) 1)
+           (chirps-late-p out ch (fx+ c 1) want lo0 lo1 hi0 hi1))))
+
+;; True when the bands `lo0..lo1` and `hi0..hi1` Hz both come out `want` samples late, give or take 1, and `opus-encoder-delay` says so.
+(def- check-delay ((mode toc/OpusMode) (bw toc/OpusBw) (ch i64) (nsam i64) (br i64) (want i64)
+                   (lo0 f64) (lo1 f64) (hi0 f64) (hi1 f64)) -> bool
+  (match (opus/opus-encoder-new ch mode bw br)
+    ((res/Err _) nil)
+    ((res/Ok enc)
+     (match (opus/opus-decoder-new ch)
+       ((res/Err _) nil)
+       ((res/Ok dec)
+        (let ((out (chirp-roundtrip enc dec ch nsam 0 (fx/ 2880 nsam) lo0 lo1 hi0 hi1 (f64-vec-make (fx* 2880 ch) 0.0))))
+          (and (fx= (f64-vec-len out) (fx* 2880 ch))
+               (fx= (opus/opus-encoder-delay enc) want)
+               (fx= (opus/opus-encoder-delay (opus/opus-encoder-reset enc)) want)
+               (chirps-late-p out ch 0 want lo0 lo1 hi0 hi1))))))))
+
+;; A reset Hybrid encoder forgets its input: after a loud frame it codes silence like a new one.
+(def- check-hybrid-reset ((ch i64)) -> bool
+  (match (opus/opus-encoder-new ch (toc/ModeHybrid) (toc/BwFb) 64000)
+    ((res/Err _) nil)
+    ((res/Ok enc)
+     (let ((z (f64-vec-make (fx* 960 ch) 0.0)))
+       (match (opus/opus-encode-packet enc (gen-pcm 960 ch 0 (f64-vec-make (fx* 960 ch) 0.0)) 960)
+         ((res/Err _) nil)
+         ((res/Ok loud)
+          (match (opus/opus-encode-packet (opus/opus-encoder-reset (opus/opusencodedpacket-encoder loud)) z 960)
+            ((res/Err _) nil)
+            ((res/Ok got)
+             (match (opus/opus-encode-packet enc z 960)
+               ((res/Err _) nil)
+               ((res/Ok want)
+                (equal (opus/opusencodedpacket-bytes got) (opus/opusencodedpacket-bytes want))))))))))))
+
+;; `|a - b|`.
+(def- iabs-diff ((a i64) (b i64)) -> i64 (if (fx< a b) (fx- b a) (fx- a b)))
+
+;; `check-delay` for both bands of one Hybrid setting.
+(def- check-hybrid-delay ((bw toc/OpusBw) (ch i64) (nsam i64) (br i64)) -> bool
+  (check-delay (toc/ModeHybrid) bw ch nsam br 120 500.0 5000.0 8800.0 11500.0))
+
+;; Both Hybrid bands have the delay of the CELT mode in every setting, and the offered delay is right for every mode.
+(def- check-encoder-delays () -> bool
+  (and (check-hybrid-reset 1) (check-hybrid-reset 2)
+       (check-hybrid-delay (toc/BwSwb) 1 480 64000) (check-hybrid-delay (toc/BwSwb) 1 960 48000)
+       (check-hybrid-delay (toc/BwSwb) 2 480 96000) (check-hybrid-delay (toc/BwSwb) 2 960 64000)
+       (check-hybrid-delay (toc/BwFb) 1 480 64000) (check-hybrid-delay (toc/BwFb) 1 960 48000)
+       (check-hybrid-delay (toc/BwFb) 2 480 96000) (check-hybrid-delay (toc/BwFb) 2 960 64000)
+       (check-delay (toc/ModeCelt) (toc/BwFb) 1 960 96000 120 500.0 5000.0 8800.0 11500.0)
+       (check-delay (toc/ModeCelt) (toc/BwNb) 2 480 64000 120 500.0 2000.0 2000.0 3500.0)
+       (check-delay (toc/ModeSilk) (toc/BwNb) 1 960 24000 307 300.0 1200.0 500.0 1500.0)
+       (check-delay (toc/ModeSilk) (toc/BwNb) 2 480 64000 307 300.0 1200.0 500.0 1500.0)
+       (check-delay (toc/ModeSilk) (toc/BwMb) 1 960 24000 312 300.0 1500.0 1000.0 2500.0)
+       (check-delay (toc/ModeSilk) (toc/BwWb) 1 480 32000 312 500.0 2000.0 2000.0 4000.0)
+       (check-delay (toc/ModeSilk) (toc/BwWb) 2 960 48000 312 500.0 2000.0 2000.0 4000.0)))
 
 ;; Check 3 consecutive `silk-encode-frame` outputs match pinned SHA-256 `want`.
 (def- check-silk-digest ((fs i64) (pcm f64-vec) (br i64) (want str)) -> bool
@@ -1021,11 +1136,11 @@
          (check-opus-digest 1 (toc/ModeSilk) (toc/BwNb) 16000 psin
                             "55a6819307a9d96ef7a3a6e7f7b23361aebba290996edfcb3619e2437976daeb")
          (check-opus-digest 1 (toc/ModeHybrid) (toc/BwFb) 48000 psin
-                            "bb05b01e035848c4cd98df2db6415192c9efab8910a65df71eaeeed91822cc89")
+                            "6116b826001990c2c1b6dfd63820c4f2c1e151038d13c9b2f3173a92e1d9fa73")
          (check-opus-digest 1 (toc/ModeHybrid) (toc/BwFb) 48000 gp1
-                            "b1869595be0d3c5fb57dd690a0629973f5b7477ef781aa974604d5b41288a238")
+                            "a3e386284c322437ce5bad7981e11b91ac2e2d16094843d6fd390a8671c7c7e9")
          (check-opus-digest 2 (toc/ModeHybrid) (toc/BwFb) 64000 gp2
-                            "e00a75730473288640eb0257e54faf2074b226d09386ae8ab83309a5193399e1"))))
+                            "9699fcd74ef36f5eaf7a83622328eaabfa1605d93aa3c9297cd6da55480eb69c"))))
 
 ;; Verify range-coder ICDF/tell-frac/patch bounds and CELT/SILK decoder entrypoint validation fail closed.
 (def- check-rc-and-decoder-bounds () -> bool
@@ -1151,6 +1266,7 @@
          (check-celt-tight-payload)
          (check-ogg-packet-error)
          (check-silk-levels)
+         (check-encoder-delays)
          (check-silk-packet-hashes)
          multi-ogg-ok
          ;; Regression: opus_ogg mux rejects decreasing EOS granule and 61-bit wrap, head validates ranges, crc bounds-safe.
@@ -1886,14 +2002,13 @@
 (def- ogg-hybrid-align-ok () -> bool
   (lags-near-p (ogg-lags 1 (toc/ModeHybrid) (toc/BwFb) 64000 4800 (list 2400) 240 500.0 5000.0) 1 0))
 
-;; Pin the two timing errors the encoder still has, as measured. Update the ranges when the encoder corrects them.
-;; Narrowband SILK is 5 frames early below 2 kHz. Hybrid sound above 8 kHz is 67 frames late.
-(def- ogg-known-offsets-ok () -> bool
+;; Check narrowband voice below 2 kHz (within 1 frame, like the other voice bands) and Hybrid sound above 8 kHz (on the same frame).
+(def- ogg-band-align-ok () -> bool
   (let ((mids (list 1000 2400 3900)))
-    (and (lags-in-p (ogg-lags 1 (toc/ModeSilk) (toc/BwNb) 24000 4800 mids 480 500.0 2000.0) 3 -6 -4)
-         (lags-in-p (ogg-lags 2 (toc/ModeSilk) (toc/BwNb) 32000 4800 mids 480 500.0 2000.0) 6 -6 -4)
-         (lags-in-p (ogg-lags 1 (toc/ModeHybrid) (toc/BwFb) 96000 4800 mids 480 9000.0 16000.0) 3 66 68)
-         (lags-in-p (ogg-lags 2 (toc/ModeHybrid) (toc/BwFb) 128000 4800 mids 480 9000.0 16000.0) 6 66 68))))
+    (and (lags-near-p (ogg-lags 1 (toc/ModeSilk) (toc/BwNb) 24000 4800 mids 480 500.0 2000.0) 3 1)
+         (lags-near-p (ogg-lags 2 (toc/ModeSilk) (toc/BwNb) 32000 4800 mids 480 500.0 2000.0) 6 1)
+         (lags-near-p (ogg-lags 1 (toc/ModeHybrid) (toc/BwFb) 96000 4800 mids 480 9000.0 16000.0) 3 0)
+         (lags-near-p (ogg-lags 2 (toc/ModeHybrid) (toc/BwFb) 128000 4800 mids 480 9000.0 16000.0) 6 0))))
 
 ;; Fill `dst[i..)` from `src[pos+i..)`.
 (def- vec-window ((src f64-vec) (pos i64) (dst !f64-vec) (i i64)) -> f64-vec
@@ -1933,7 +2048,7 @@
 
 ;; Check ends at and near a packet border, mono and stereo. `n700`, `n900` and `n1900` are the packet counts at those lengths.
 ;; When the pre-skip crosses the border the last packet starts at or after the end of the audio and holds only silence.
-;; `960 - ps` (840 for CELT, 648 for SILK, 907 for Hybrid) ends exactly on the border with the pre-skip added, so no packet may follow.
+;; `960 - ps` (840 for CELT and Hybrid, 648 for SILK, 653 for narrowband SILK) ends exactly on the border with the pre-skip added, so no packet may follow.
 (def- ogg-tails-ok ((mode toc/OpusMode) (bw toc/OpusBw) (br i64) (ps i64) (n700 i64) (n900 i64) (n1900 i64) (cc i64)) -> bool
   (or (fx> cc 2)
       (and (ogg-tail-ok cc mode bw br ps 1 1)
@@ -1946,10 +2061,11 @@
 
 ;; Verify opus-encode-ogg keeps audio in place: 4800 frames is a whole number of 960-frame packets, 4837 is not.
 (def- test-group-7-ogg-align () -> bool
-  (and (ogg-align-ok 4800) (ogg-align-ok 4837) (ogg-hybrid-align-ok) (ogg-known-offsets-ok)
+  (and (ogg-align-ok 4800) (ogg-align-ok 4837) (ogg-hybrid-align-ok) (ogg-band-align-ok)
        (ogg-tails-ok (toc/ModeCelt) (toc/BwFb) 64000 120 1 2 3 1)
        (ogg-tails-ok (toc/ModeSilk) (toc/BwWb) 24000 312 2 2 3 1)
-       (ogg-tails-ok (toc/ModeHybrid) (toc/BwFb) 64000 53 1 1 3 1)))
+       (ogg-tails-ok (toc/ModeSilk) (toc/BwNb) 16000 307 2 2 3 1)
+       (ogg-tails-ok (toc/ModeHybrid) (toc/BwFb) 64000 120 1 2 3 1)))
 
 ;; Run all 7 pure Opus test groups; returns `0` on full pass or 1-based failing group index.
 (def main () -> i64
