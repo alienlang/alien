@@ -1310,9 +1310,10 @@
 (def- xav-a64-csp-tinter ((a list) (b list)) -> list
   (xav-list-fold (lambda ((acc list) nm) -> list (if (member nm b) (cons nm acc) acc)) nil a))
 
-;; True when value token `x` names `nm`.
+;; True when token `x` holds `nm` on every path: a value token naming it, or a `csel` both of whose arms do.
 (def- xav-a64-csp-tok-has-p (x nm) -> bool
-  (not (null (member nm (xav-a64-csp-tnames x)))))
+  (if (and (pairp x) (eq (car x) 'csel)) (and (xav-a64-csp-tok-has-p (nth 1 x) nm) (xav-a64-csp-tok-has-p (nth 2 x) nm))
+    (not (null (member nm (xav-a64-csp-tnames x))))))
 
 ;; Entry state of a function: registers hold their entry values, x28 the TC base, x29 the frame base, frame unwritten.
 (def- xav-a64-csp-st-entry () -> vec
@@ -1422,7 +1423,7 @@
                                      ((and (not (fixnump (car pr))) (pairp fr) (member (car fr) '(e k)))
                                       (let* ((tm (at acc 1))
                                              (t1 (if (and (has tm fr) (pairp to) (stringp (cdr to)))
-                                                   (xav-a64-csp-tok-add (get tm fr) (cdr to))
+                                                   (xav-a64-csp-tok-add (get tm fr) (cdr to) gcs)
                                                    to)))
                                         (vec (at acc 0) (put tm fr t1) (at acc 2))))
                                      ((null fn) (vec (at acc 0) (at acc 1) (if (pairp to) (put (at acc 2) (cdr to) t) (at acc 2))))
@@ -1434,19 +1435,20 @@
            (s1 (put (xav-a64-csp-st-map-regs st 0 rn) 64 (map-fold (lambda ((m map) (k i64) t1) -> map (put m k (funcall rn t1))) (map) (at st 64)))))
       (map-fold (lambda ((s2 vec) (k i64) nm) -> vec
                   (let* ((cur (if (fx>= k 0) (at s2 k) (get-or (at s2 64) k 'unk)))
-                         (t1 (xav-a64-csp-tok-add cur nm))
-                         (t2 (if (and (pairp t1) (xav-a64-csp-tag0-p cur gcs) (not (xav-a64-csp-tag0-p t1 gcs)))
-                               (cons 'f0 (cdr t1))
-                               t1)))
+                         (t2 (xav-a64-csp-tok-add cur nm gcs)))
                     (if (fx>= k 0) (put s2 k t2) (put s2 64 (put (at s2 64) k t2)))))
         s1 hits))))
 
-;; Token `x` renamed (xav-a64-csp-rename): a replaced entry token, or a value token without the redefined names `tos`
-;; and with every name `gm` maps one of its names to (preserving `f0` when an already-proven `tag0` word gains an alias
-;; of wider type, and `tag0`/`fxk`/`gcok` if the last name of a GC-safe word is dropped); any other token unchanged.
+;; Token `x` renamed (xav-a64-csp-rename): a `csel` renamed arm by arm and recombined through xav-a64-csp-csel-tok
+;; (a redefined parameter must not survive in either arm, shared or not), a replaced entry token, or a value token
+;; without the redefined names `tos` and with every name `gm` maps one of its names to (preserving `f0` when an
+;; already-proven `tag0` word gains an alias of wider type, and `tag0`/`fxk`/`gcok` if the last name of a GC-safe
+;; word is dropped); any other token unchanged.
 (def- xav-a64-csp-ren-tok (x (gm map) (tm map) (tos map) (gcs map)) -> any
   (let ((ns (xav-a64-csp-tnames x)))
     (cond
+      ((and (pairp x) (eq (car x) 'csel))
+       (xav-a64-csp-csel-tok (xav-a64-csp-ren-tok (nth 1 x) gm tm tos gcs) (xav-a64-csp-ren-tok (nth 2 x) gm tm tos gcs) gcs))
       ((and (pairp x) (has tm x))
        (let ((r (get tm x)))
          (if (and (pairp r) (member (car r) '(v w)) (xav-a64-csp-tag0-p x gcs) (not (xav-a64-csp-tag0-p r gcs)))
@@ -1464,10 +1466,19 @@
                  ((xav-a64-csp-gc-safe-p x gcs) 'gcok)
                  (t 'unk)))))))
 
-;; Token `x` with the name `nm` added (preserving `f0` for unnamed proven `tag0` / fixnum-constant words, else weak `w`).
-(def- xav-a64-csp-tok-add (x nm) -> any
+;; Token `x` with `nm` added. A `csel` recurses into both arms, because a slot-scoped rename may match a name both arms
+;; share and replacing the whole select with `(w . nm)` would erase a heap `val` in either arm, leaving it unstaled
+;; across a safepoint under a raw `i64` parameter. A named word keeps its names (as `f0` when a proven `tag0` word gains
+;; an alias of wider type), while an unnamed heap or dead word stays itself unless `nm` is a `val` root.
+(def- xav-a64-csp-tok-add (x nm (gcs map)) -> any
   (cond
-    ((pairp (xav-a64-csp-tnames x)) (xav-a64-csp-tmk (car x) (cons nm (xav-a64-csp-tnames x))))
+    ((and (pairp x) (eq (car x) 'csel))
+     (xav-a64-csp-csel-tok (xav-a64-csp-tok-add (nth 1 x) nm gcs) (xav-a64-csp-tok-add (nth 2 x) nm gcs) gcs))
+    ((pairp (xav-a64-csp-tnames x))
+     (let ((r (xav-a64-csp-tmk (car x) (cons nm (xav-a64-csp-tnames x)))))
+       (if (and (xav-a64-csp-tag0-p x gcs) (not (xav-a64-csp-tag0-p r gcs))) (cons 'f0 (cdr r)) r)))
+    ((and (or (member x '(gcok eroot dp stale clob)) (xav-a64-csp-dp-tok-p x) (and (pairp x) (eq (car x) 'e)))
+          (not (eq (get-or gcs nm nil) t))) x)
     ((or (eq x 'tag0) (and (pairp x) (eq (car x) 'k) (fx= (fxand (cdr x) 7) 0))) (cons 'f0 nm))
     (t (cons 'w nm))))
 
@@ -1923,23 +1934,15 @@
                                   ((pairp (xav-a64-csp-tnames src)) s)
                                   ((and (pairp src) (or (eq (car src) 'i) (eq (car src) 'ni)))
                                    (xav-a64-csp-subst-tok (put (xav-a64-csp-kill-if s (cdr (car d)) (cdr (cdr d)) (at cx 6)) sl tk) src tk))
-                                  (t (put (xav-a64-csp-kill-if s (cdr (car d)) (cdr (cdr d)) (at cx 6)) sl tk)))))
+                                  (t (xav-a64-csp-name-reload-src (put (xav-a64-csp-kill-if s (cdr (car d)) (cdr (cdr d)) (at cx 6)) sl tk) st ins sl tk src (cdr (cdr d)))))))
                s1 (get-or (at cx 0) j nil)))
          (km (xav-a64-csp-step-kmap st s0 ins)))
     (if (eq km (at s2 66)) s2 (put s2 66 km))))
 
-;; `st` with the value name `nm` dropped from every word (a def anchor of `nm` redefines it: older copies hold an older
-;; instance's bits, preserving `fxk`/`gcok` GC-safety when the last name of a GC-safe token is dropped).
+;; `st` with the value name `nm` dropped from every word by xav-a64-csp-kill-tok, both arms of a `csel` included (a def
+;; anchor of `nm` redefines it: older copies hold an older instance's bits).
 (def- xav-a64-csp-kill ((st vec) nm (gcs map)) -> vec
-  (let* ((rn (lambda (x) -> any
-               (if (xav-a64-csp-tok-has-p x nm)
-                 (let ((r (xav-a64-csp-tmk (car x) (xav-list-fold (lambda ((a list) n) -> list (if (equal n nm) a (cons n a))) nil (xav-a64-csp-tnames x)))))
-                   (cond ((and (not (eq r 'unk)) (or (not (xav-a64-csp-dp-join-p x gcs)) (xav-a64-csp-dp-join-p r gcs))) r)
-                         ((xav-a64-csp-tag0-p x gcs) 'tag0)
-                         ((xav-a64-csp-fxk-p x gcs) 'fxk)
-                         ((xav-a64-csp-gc-safe-p x gcs) 'gcok)
-                         (t 'unk)))
-                 x)))
+  (let* ((rn (lambda (x) -> any (xav-a64-csp-kill-tok x nm gcs)))
          (s1 (xav-a64-csp-st-map-regs st 0 rn))
          (m0 (at s1 64))
          (m1 (map-fold (lambda ((m map) (k i64) t1) -> map

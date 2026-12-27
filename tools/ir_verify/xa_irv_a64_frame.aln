@@ -2894,3 +2894,96 @@
         (t (xav-t2-a64-raw-mv-raw-bits (cdr rreps) (fx+ gi 1) (fxor rm (fxshl 1 gi))))))))
 
 ;; (`xav-t2-a64-rmv-raw-lf-loop` and `xav-t2-a64-rmv-raw-into-lf` live in `tools/xa_ir_verify.aln`.)
+
+;; Frame offset of the word a reload `ins` copies into slot `sl` in pre-state `st`, mirroring xav-a64-csp-copy-src
+;; (a single 8-byte load through a frame address, or the half of an `ldp-off` that writes `sl`), or nil.
+(def- xav-a64-csp-reload-off ((st vec) (ins list) (sl i64)) -> any
+  (case (car ins)
+    ((ldur-x ldr-x ldur-d ldr-d)
+     (let ((b (xav-a64-csp-gtok st (xav-i2 ins) t)))
+       (if (and (pairp b) (eq (car b) 'f) (fixnump (xav-i3 ins)))
+         (fx+ (cdr b) (car (cdr (xav-a64-csp-load-span ins))))
+         nil)))
+    (ldp-off
+     (let ((b (xav-a64-csp-gtok st (xav-i3 ins) t)))
+       (if (and (pairp b) (eq (car b) 'f) (fixnump (xav-i4 ins)))
+         (let ((lo (fx+ (cdr b) (car (cdr (xav-a64-csp-load-span ins))))))
+           (cond ((equal sl (xav-i1 ins)) lo) ((equal sl (xav-i2 ins)) (fx+ lo 8)) (t nil)))
+         nil)))
+    (else nil)))
+
+;; `s` with the frame word a reload `ins` copies into slot `sl` upgraded from bare `tag0` to its checked def anchor
+;; token `tk` = `(f0 . _)`, and with no other source or anchor admitted. The scheduler may spill a value before the
+;; anchor's reload names it -- an `l.and` masking to a fixnum spills as bare `tag0`, then an adjacent `ldp-off`
+;; reload takes the anchor -- and that word is already proven to hold no heap pointer, so naming it can neither
+;; erase staleness nor make an unsafe word GC-safe. Every wider source keeps its own token here: overwriting `gcok`
+;; or `(e . 19)` with a raw anchor would hide a dangling pointer from the next safepoint, while overwriting `(k . 5)`
+;; or a nil-scrubbed `(k . 7)` with a `val` anchor would forge a root (even a tag-0 constant is a known other word).
+;; The word must also still be bare `tag0` in `s`, because an earlier anchor of the same instruction may have
+;; rewritten the slot after the copy took its pre-state source. Only the identity-class root's own anchor
+;; (`root-p`) may do this, since the scheduler spilled that root before its anchor. A copy anchor such as
+;; `l.val.bits` of a heap `val` names the same class without defining it, so letting a copy name an unrelated
+;; bare `tag0` slot would forge a counted `(f0 . _)` GC-slot root for a value that the slot never held.
+(def xav-a64-csp-name-reload-src ((s vec) (st vec) (ins list) (sl i64) tk src root-p) -> vec
+  (let ((off (if (and root-p (eq src 'tag0) (pairp tk) (eq (car tk) 'f0)) (xav-a64-csp-reload-off st ins sl) nil)))
+    (if (and (fixnump off) (eq (get-or (at s 64) off nil) 'tag0)) (put s 64 (put (at s 64) off tk)) s)))
+
+;; Token `x` with the value name `nm` dropped. A `csel` recurses into both arms and recombines through
+;; xav-a64-csp-csel-tok, since `nm` may sit in one arm alone (where a shared-name test never sees it) or in both
+;; (where dropping it from the `csel` as a whole has no meaning). A value token keeps its other names, unless that
+;; would lose the pointer staleness `x` carried or no name is left, in which case the bare `tag0`/`fxk`/`gcok` fact
+;; the token proved stands in for it.
+(def xav-a64-csp-kill-tok (x nm (gcs map)) -> any
+  (cond
+    ((and (pairp x) (eq (car x) 'csel))
+     (let ((a (xav-a64-csp-kill-tok (nth 1 x) nm gcs)) (b (xav-a64-csp-kill-tok (nth 2 x) nm gcs)))
+       (if (and (eq a (nth 1 x)) (eq b (nth 2 x))) x (xav-a64-csp-csel-tok a b gcs))))
+    ((xav-a64-csp-tok-has-p x nm)
+     (let ((r (xav-a64-csp-tmk (car x) (xav-list-fold (lambda ((a list) n) -> list (if (equal n nm) a (cons n a))) nil (xav-a64-csp-tnames x)))))
+       (cond ((and (not (eq r 'unk)) (or (not (xav-a64-csp-dp-join-p x gcs)) (xav-a64-csp-dp-join-p r gcs))) r)
+             ((xav-a64-csp-tag0-p x gcs) 'tag0)
+             ((xav-a64-csp-fxk-p x gcs) 'fxk)
+             ((xav-a64-csp-gc-safe-p x gcs) 'gcok)
+             (t 'unk))))
+    (t x)))
+
+;; Def map `dm` without constant anchors that fused onto a neighbour's conditional-select instruction. Scheduling
+;; interleaves the owners of independent select chains, so an empty-range `h.const t` can claim the next unclaimed
+;; write of its register in a following instruction's range (`ov[j]` is not the constant's own definition site);
+;; naming that select after the constant makes the checked `l.select` that consumes it look like it reads a
+;; definite wrong operand, while the machine select token is stricter and the constants map knows the word. A
+;; select inside the constant's own checked range is different: it is the lowering of a branchless conditional
+;; constant, where the pass hoisted both arms and merged them at the constant's block, so that anchor stays.
+;; Dropping it would expose whichever shifted anchor claimed an arm register, such as the raw tag test that
+;; claimed a string-constant arm in lib/num/rational.aln, and reject a counted GC store of the merged value.
+(def xav-a64-csp-drop-const-sel (af (v vec) (ov vec) (consts map) (dm map)) -> map
+  (let ((dsites (if (vecp af) (xav-a64-csp-def-sites af) (map))))
+    (map-fold
+      (lambda ((m map) (j i64) ws) -> map
+        (if (and (fx>= j 0) (fx< j (vec-len v))
+                 (member (car (at v j)) '(csel csinc csinv csneg fcsel-d fcsel-s)))
+          (let* ((ow (if (fx< j (vec-len ov)) (at ov j) nil))
+                 (own-p (lambda (w) -> bool
+                          (let ((ds (get-or dsites (nth 0 w) nil)))
+                            (and (vecp ow) (pairp ds) (fx= (at ow 0) (nth 0 ds)) (fx= (at ow 1) (nth 1 ds))))))
+                 (kept (xav-list-fold
+                         (lambda ((a list) w) -> list (if (and (has consts (nth 0 w)) (not (funcall own-p w))) a (cons w a)))
+                         nil ws)))
+            (if (null kept) m (put m j (reverse kept))))
+          (put m j ws)))
+      (map) dm)))
+
+;; `tm` after `(and-bm rd rn 61 60)` (an exact `and -8`, from pre-state `tm0`): every tag-test mask (`100..130`,
+;; `150..180`, active NZCV `200`) that guarded `rn` also guards `rd`, since `rd == rn` whenever the test proves `rn`
+;; a fixnum. The generic write kill drops the fact when the mask runs in place between the tag test and its compare
+;; (`and-bm 2 3 0 2; and-bm 3 3 61 60; cmp-i 2 0; csel 2 3 31 "eq"`), which left the guarded fixnum a plain `val`
+;; that went stale in a callee-saved register. A test whose own register `rd` overwrote stays dropped.
+(def xav-a64-csp-tmap-and8 ((tm map) (tm0 map) (rd i64) (rn i64)) -> map
+  (map-fold
+    (lambda ((m map) (k i64) (v i64)) -> map
+      (if (and (or (and (fx>= k 100) (fx< k 131)) (and (fx>= k 150) (fx< k 181)) (fx= k 200))
+               (not (fx= k (fx+ 100 rd))) (not (fx= k (fx+ 150 rd)))
+               (not (fx= (fxand v (xav-bit rn)) 0)))
+        (put m k (fxor (get-or m k 0) (xav-bit rd)))
+        m))
+    tm tm0))

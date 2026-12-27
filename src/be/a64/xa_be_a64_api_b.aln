@@ -2638,11 +2638,24 @@
        (not (xa-be-a64-ev-stub-after-p iv (fx+ p 1) n))
        (xa-be-a64-ev-sw-join-scan iv (fx+ p 1) (if (fx< (fx+ p 100) n) (fx+ p 100) n) n)))
 
+;; True when every register name of `xs` is a reserved heap or thread-context register.
+(def- xa-be-a64-ev-reserved-regs-p (xs)
+  (or (null xs) (and (member (car xs) '("x26" "x27" "x28")) (xa-be-a64-ev-reserved-regs-p (cdr xs)))))
+
+;; True when `ins` writes only the reserved heap and thread-context registers (`x26` limit, `x27` bump pointer,
+;; `x28` context), which no AIR value ever occupies.
+(def- xa-be-a64-ev-reserved-write-p (ins)
+  (let ((ds (xa-be-a64-ev-dst-regs ins))) (and (pairp ds) (xa-be-a64-ev-reserved-regs-p ds))))
+
 ;; Tail-recursive scan for the last non-move register write in duplicate run `v[s, hi)`, falling back to `fb`.
+;; Reserved-register writes never anchor a value: a scheduler may sink the heap bump (`add-i 27 27 24`) after the
+;; `l.tag` that ends a batched allocation, and anchoring the tagged cons to the bump would leave the cons itself an
+;; unnamed derived pointer wherever it flows.
 (def xa-be-a64-ev-last-dup-loop (v s hi fb)
   (let ((j (xa-be-a64-ev-last-nonaddr v s hi)))
     (cond
       ((fx< j 0) fb)
+      ((xa-be-a64-ev-reserved-write-p (at v j)) (xa-be-a64-ev-last-dup-loop v s j fb))
       ((member (car (at v j)) '(mov-rr fmov-dd)) (xa-be-a64-ev-last-dup-loop v s j (if (fx< fb 0) j fb)))
       (t j))))
 

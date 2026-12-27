@@ -2567,7 +2567,9 @@
 
 ;; Step `(csel rd r1 r2 cc)` in A-CSP: returns `'tag0` when both arms are `tag0` (or guarded by active NZCV `tmap[200]`)
 ;; or for a MIR-GFP-proven canonical MV-receive cascade (`tmap[201]` bit `d` proves `tc[224] == caller_fp && tc[216] > d`,
-;; so the `"gt"` arm `r1` is always taken and the `7`/`15` fallback is unreachable), else records both operand tokens (depth 1).
+;; so the `"gt"` arm `r1` is always taken and the `7`/`15` fallback is unreachable), keeping as an `f0` token the names
+;; both arms share (a block parameter a two-way branch picks this way is that value whichever arm runs, so a bare
+;; `tag0` would lose it across the next safepoint), else records both operand tokens (depth 1).
 (def xav-a64-csp-step-csel ((st vec) (ins list) (d i64) (cx vec)) -> vec
   (let* ((r1 (xav-i2 ins)) (r2 (xav-i3 ins)) (cc (xav-i4 ins))
          (a (xav-a64-csp-gtok st r1 nil)) (b (xav-a64-csp-gtok st r2 nil))
@@ -2585,7 +2587,8 @@
          (b-t0 (or (xav-a64-csp-tag0-p b (at cx 6))
                    (and (equal cc "ne") (fixnump r2) (fx>= r2 0) (fx< r2 31)
                         (not (fx= (fxand fxm (xav-bit r2)) 0)))))
-         (tok (cond ((or mv-ok (and a-t0 b-t0)) 'tag0)
+         (inter (xav-a64-csp-tinter (xav-a64-csp-tnames a) (xav-a64-csp-tnames b)))
+         (tok (cond ((or mv-ok (and a-t0 b-t0)) (if (pairp inter) (xav-a64-csp-tmk 'f0 inter) 'tag0))
                     (t (xav-a64-csp-csel-tok a b (at cx 6))))))
     (xav-a64-csp-gset st d tok)))
 
@@ -2881,6 +2884,9 @@
                     (let ((fv (fx+ 100 (fx+ (fx* j 64) (fx+ 32 d2)))))
                       (put (put (xav-a64-csp-tmap-kill-vid tm2 fv) o2 fv) (fx+ 300 d2) fv)))
                    (t (xav-a64-csp-tmap-set-fresh tm2 j d2)))))
+          ((and (eq op 'and-bm) (fixnump d) (fx>= d 0) (fx< d 31) (fixnump (xav-i2 ins)) (fx>= (xav-i2 ins) 0) (fx< (xav-i2 ins) 31)
+                (equal (xav-i3 ins) 61) (equal (xav-i4 ins) 60))
+           (xav-a64-csp-tmap-and8 (xav-a64-csp-tmap-fresh-wm tm1a wm j 0) tm0 d (xav-i2 ins)))
           ((and (eq op 'csel) (fixnump d) (fx>= d 0) (fx< d 31) (fixnump (xav-i2 ins)) (fixnump (xav-i3 ins)))
            (let* ((r1 (xav-i2 ins)) (r2 (xav-i3 ins))
                   (tm2 (if (and (fx>= r1 0) (fx< r1 31) (fx>= r2 0) (fx< r2 31)

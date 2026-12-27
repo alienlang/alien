@@ -1230,11 +1230,18 @@
         m (at b 3)))
     (map) (at af 1)))
 
-;; Set of the value names state `st` holds (a register or frame word with its strong or weak token), nil: none.
+;; Names token `x` holds on every path: its value names, or for a `csel` the names both arms share (never either
+;; arm alone, since the condition may pick the other one).
+(def- xav-a64-csp-held-tok-names (x) -> list
+  (if (and (pairp x) (eq (car x) 'csel))
+    (xav-a64-csp-tinter (xav-a64-csp-held-tok-names (nth 1 x)) (xav-a64-csp-held-tok-names (nth 2 x)))
+    (xav-a64-csp-tnames x)))
+
+;; Set of the value names state `st` holds (a register or frame word with its token, xav-a64-csp-held-tok-names).
 (def- xav-a64-csp-held-names (st) -> map
   (if (not (vecp st))
     (map)
-    (let ((add (lambda ((m map) x) -> map (xav-list-fold (lambda ((m2 map) nm) -> map (put m2 nm t)) m (xav-a64-csp-tnames x)))))
+    (let ((add (lambda ((m map) x) -> map (xav-list-fold (lambda ((m2 map) nm) -> map (put m2 nm t)) m (xav-a64-csp-held-tok-names x)))))
       (map-fold (lambda ((m map) (k i64) x) -> map (funcall add m x))
         (xav-list-fold (lambda ((m map) r) -> map (funcall add m (at st r))) (map) (xav-a64-csp-all-slots 63 nil))
         (at st 64)))))
@@ -1480,7 +1487,7 @@
          (epe1 (if (and (vecp af) (xav-t2-conv-has-p (at af 5) "fs-stack")) 0 epe))
          (gcs (xav-a64-csp-gc-names eqv af fvs v cfg ov cm rpfix epg epe1 dm))
          (consts (if (vecp af) (xav-a64-csp-consts af) (map)))
-         (cdm0 (xav-a64-csp-canon-defs (if (has dm -2) (del dm -2) dm) eqv))
+         (cdm0 (xav-a64-csp-canon-defs (xav-a64-csp-drop-const-sel af v ov consts (if (has dm -2) (del dm -2) dm)) eqv))
          (cdm (if (vecp af) (xav-a64-csp-dup-val-defs af v ov eqv cdm0 0 n) cdm0))
          (smap (if (vecp af) (xav-a64-csp-lsel-map af eqv gcs consts) (map)))
          (s-mode-p (and (fx>= (vec-len prep) 12) (not (null (at prep 11)))))
