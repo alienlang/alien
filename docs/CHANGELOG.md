@@ -27,6 +27,14 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   published is the higher; `recsys_e2e` `0/5` `1` tie `0.9248x` published / `0.8510x` best-round with `serve_b256`
   shifting `TIE -> ACTIVE_WIP` at best rounds, `recsys_fullstack` `4/5` `1.1745x`, `recsys_fullstack_v2` `5/5`
   `1.2479x` published / `1.2402x` best-round).
+- **Win64 unwind gate:** the truncated-object check no longer cuts the fixture at a fixed 300 bytes. That
+  count used to land exactly at the end of the section table, and the new `.drectve` section moved the end, so
+  the reader correctly refused the file with a different message than the test expected. The test now reads the
+  boundaries from the object's own header, cutting inside the header and on both sides of the table ends. This
+  keeps the header, section table, symbol table and string table refusals covered as the layout changes. The
+  same run had been hiding a plan-count mismatch behind that failure: compiler commit `1a0d6948` gave
+  `u64_hash_16` a frame (99 instructions vs 70 unframed before), so the kernels check now expects four
+  framed bodies instead of three.
 - The ML runtime no longer carries C that production never runs. This removes callerless helpers, macros, enum
   names, leaf prototypes and build-flag guards, including two retired FP8 headers, while tests now call the
   production functions directly where a test-only wrapper used to hide them. Apart from one Alien-S leaf that

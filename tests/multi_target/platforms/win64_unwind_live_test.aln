@@ -73,7 +73,7 @@
   (want! "link objdump under another name" 0 "" (list "ln" "-s" od (cat d "/a/cases/review-objdump")))
   (write-file (cat d "/wrap dir/objdump") "#!/bin/sh\nexit 42\n")
   (sh/chmod 493 (cat d "/wrap dir/objdump"))
-  (want! "plan through a relative PATH entry" 0 "plan: 7 leaf exports (3 framed)"
+  (want! "plan through a relative PATH entry" 0 "plan: 7 leaf exports"
     (list "sh" "-c" "cd \"$1\"; PATH=../cases:/usr/bin:/bin; export PATH; shift; \"$@\"" "sh" (cat d "/a/sub")
           elf "plan" (cat d "/kernels.obj") (cat d "/kernels.h") "--objdump" "review-objdump" "--out" (cat d "/rel.json")))
   (want! "plan through a wrapper earlier in PATH" 1 "failed (42)"
@@ -126,7 +126,7 @@
     (if (null od)
       (progn (tk/skip! "win64 unwind plan" "no objdump that reads x86-64 COFF") 1)
       (let ((out (cat d "/out dir/plan 1.json")))
-        (want! "plan kernels" 0 "plan: 7 leaf exports (3 framed)"
+        (want! "plan kernels" 0 "plan: 7 leaf exports (4 framed)"
           (list elf "plan" (cat d "/kernels.obj") (cat d "/kernels.h") "--objdump" od "--out" out))
         (require (s/starts-with (read-file out) "{\"object_sha256\": \"") "plan wrote the spec to a name with spaces")
         (want! "plan pc_w4f3" 0 "plan: 5 leaf exports (5 framed)"
@@ -142,6 +142,46 @@
 
 (def- mutate-argv ((elf str) (d str) (out str) (mode str)) -> StrList
   (list elf "mutate" (cat d "/kernels.obj") out "add1_int_pure" mode))
+
+;; Little-endian header field of a COFF object, read only to place the cuts below.
+(def- u16-le ((b str) (off i64)) -> i64
+  (fxor (byte b off) (fxshl (byte b (fx+ off 1)) 8)))
+
+;; Little-endian header field of a COFF object, read only to place the cuts below.
+(def- u32-le ((b str) (off i64)) -> i64
+  (fxor (u16-le b off) (fxshl (u16-le b (fx+ off 2)) 16)))
+
+;; Cut the object to n bytes and require `mutate` to refuse it with this text.
+(def- cut-refused! ((elf str) (d str) (orig str) (label str) (n i64) (text str)) -> bool (!fs !exec)
+  (write-file (cat d "/trunc.obj") (sub orig 0 n))
+  (want! label 1 text (list elf "mutate" (cat d "/trunc.obj") (cat d "/mut dir/no") "add1_int_pure" "end+1"))
+  t)
+
+;; These cuts show the reader refuses a real object cut at each boundary the header names. A fixed byte
+;; count goes stale when the emitter adds a section, because the same cut then lands in another table
+;; and earns its message, so each cut here comes from the header of the object under test.
+(def- check-truncated-objects ((elf str) (d str) (orig str)) -> bool (!fs !exec)
+  (let* ((nsec (u16-le orig 2))
+         (symptr (u32-le orig 8))
+         (nsym (u32-le orig 12))
+         (secs-end (fx+ (fx+ 20 (u16-le orig 16)) (fx* 40 nsec)))
+         (syms-end (fx+ symptr (fx* 18 nsym))))
+    (require (and (fx> nsec 0) (fx> nsym 0) (fx<= secs-end symptr) (fx<= (fx+ syms-end 4) (len orig)))
+             "the fixture object has a section table, symbols and a string table in that order")
+    (let ((strs-end (fx+ syms-end (u32-le orig syms-end))))
+      (require (and (fx< syms-end strs-end) (fx<= strs-end (len orig))) "the string table lies inside the object")
+      (cut-refused! elf d orig "object cut inside the COFF header" 19 "truncated COFF header")
+      (cut-refused! elf d orig "object one byte short of the section table" (fx- secs-end 1)
+        "truncated COFF section table")
+      (cut-refused! elf d orig "object cut at the end of the section table" secs-end
+        "COFF symbol table out of bounds")
+      (cut-refused! elf d orig "object one byte short of the symbol table" (fx- syms-end 1)
+        "COFF symbol table out of bounds")
+      (cut-refused! elf d orig "object cut at the end of the symbol table" syms-end
+        "COFF string table out of bounds")
+      (cut-refused! elf d orig "object one byte short of the string table" (fx- strs-end 1)
+        "COFF string table out of bounds")
+      t)))
 
 (def- check-mutate ((elf str) (d str)) -> bool (!io !fs !exec)
   (let ((orig (read-file (cat d "/kernels.obj")))
@@ -173,9 +213,7 @@
     (want! "missing output directory" 1 "cannot write" (mutate-argv elf d (cat d "/none/x") "end+1"))
     (want! "missing input" 1 "cannot read" (list elf "mutate" (cat d "/none") (cat d "/mut dir/no") "f" "end+1"))
     (want! "unknown mutation" 1 "unknown mutation bad" (mutate-argv elf d (cat d "/mut dir/no") "bad"))
-    (write-file (cat d "/trunc.obj") (sub orig 0 300))
-    (want! "truncated object" 1 "out of bounds"
-      (list elf "mutate" (cat d "/trunc.obj") (cat d "/mut dir/no") "add1_int_pure" "end+1"))
+    (check-truncated-objects elf d orig)
     (require (holds-p (cat d "/mut dir") (list "hard" "large" "link" "out 1.obj")) "a failed command writes no output")
     (print "  [PASS] mutate and output files")
     t))
