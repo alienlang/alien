@@ -288,7 +288,7 @@
     (let* ((j (scan-horiz-ws s idx n))
            (jcol (fx+ col (fx- j idx))))
       (if (fx>= j n)
-        (values 'ok nil (if (null acc) idx j) jcol (if (null acc) nil (reverse acc)))
+        (values 'ok nil (if (null acc) idx j) (if (null acc) col jcol) (if (null acc) nil (reverse acc)))
         (let ((cc (byte s j))
               (nxt (fx+ j 1)))
           (cond
