@@ -224,7 +224,7 @@
                "w16x short case 0 got 1 want 0")
           (vec "lose destruction verdict" "(put-u32! ed 0 1)" "(put-u32! ed 0 2)" "w16x bytes case 0 got 0 want 1")
           (vec "swap creation flags" "21 283 568 857 888" "21 568 283 857 888" "w16x bytes case 1 got 0 want 1")
-          (vec "fast slot selects peer" "(if (> k 4) (- k 2) k)" "(if (> k 4) 4 k)" "w16x bytes case 5 got 0 want 1")
+          (vec "fast slot selects peer" "(table-ref sp_flags (if (> k 4) (- k 2) k))" "(table-ref sp_flags (if (> k 4) 4 k))" "w16x bytes case 5 got 0 want 1")
           (vec "miss unreadable" "(put! ed (+ p 1) 1)" "(put! ed (+ p 1) 0)" "w16x bytes case 7 got 0 want 1")
           (vec "latch speculative fault" "(= rs 2) (<= k 4)" "(= rs 2) (<= k 6)" "w16x bytes case 12 got 0 want 1")
           (vec "validate short slot" "(or (< k 3) (= n 65536))" "(or (< k 3) (<= n 65536))"
@@ -255,10 +255,11 @@
 
   ;; The real adapter must forward the site, file kind, size and optional output on each path.
   (def reg-c-mutants () -> (list (vec any))
-    (list (vec "skip stable flag" "p ? k + 2 : k, rs," "p ? k + 2 : k == 2 ? 1 : k, rs," "621")
-          (vec "drop unreadable slot" "p ? k + 2 : k, rs," "p ? k + 2 : k, k == 3 ? 0 : rs," "592")
+    (list (vec "skip stable flag" "sizeof(*ed), k, rs, n, rc == ADM_OK" "sizeof(*ed), k == 2 ? 1 : k, rs, n, rc == ADM_OK" "621")
+          (vec "drop unreadable slot" "sizeof(*ed), k, rs, n, rc == ADM_OK" "sizeof(*ed), k, k == 3 ? 0 : rs, n, rc == ADM_OK" "592")
           (vec "discard readable short slot" "if (slot && h && plan)" "if (slot && h && plan == 1)" "628")
-          (vec "speculative winner always zero" "k = 3 + fast_slot(p, b);" "k = fast_slot(p, b) < 0 ? 2 : 3;" "621")
+          (vec "speculative winner always zero" "if (p) k = slot ? fast_slot(p, b) : -1;"
+               "if (p) k = slot && fast_slot(p, b) >= 0 ? 5 : -1;" "621")
           (vec "publish wrong slot length" "&h->cached_m1_len) = n;" "&h->cached_m1_len) = n + 1;" "885")
           (vec "lose creation on stat failure" "    return rc ? close_result(fd, rc) : fd;"
                "    if (rc && missed) *dirty = false;\n    return rc ? close_result(fd, rc) : fd;" "871")

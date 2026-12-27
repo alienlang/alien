@@ -245,6 +245,9 @@
 
 ;; S7 scan after fixed-name recognition: skip invalid names and edition dirs (-1), otherwise list (0)
 ;; and nominate only a lazy row segment for prefetch (positive sequence). Fixed entries have no row id.
+;; The C classifier holds one scan's listing, premmap, pinned manifest fds and cached slot buffers.
+;; Its seen mask follows the order .destroying, .created, .stable, .write-failed, vec_staging,
+;; manifest.0, manifest.1, log-1.adml. With no scan, all eight bits request on-disk probes.
 (def adm_sp_s_scan ((nm (slice u8)) (kind i64) (lazy i64)) -> i64
   (if (!= kind 0) (return 0))
   (let ((k i64 (call-leaf adm_sp_s_entry nm lazy)))
@@ -689,3 +692,40 @@
         (if (= k 0) (put-u32! ed 0 1)) ; DESTROYING takes precedence over every subsequent probe.
         (return 1)))
     (return (if (or (= k 3) (= k 4)) 2 0))))
+
+;; Publish a nonempty short probe (reg = -1), or plan the read from stat (reg = 0/1).
+;; Return 1 for an exact-size engine read, 2 for a marker and its overflow probe, or the final status.
+;; Corruption leaves both outputs untouched; a capacity failure publishes the valid size.
+(def adm_sp_s_read_bound ((reg i64) (sz i64) (max i64) (cap i64) (size (ptr u64 mut)) (got (slice u8 mut))) -> i64
+  (if (= reg -1)
+    (progn
+      (if (not (ptr-null? size)) (ptr-put-u64! size 0 sz))
+      (if (and (not (slice-null? got)) (>= (len got) 8)) (put-u64! got 0 sz))
+      (return 0)))
+  (let* ((marker i64 (if (ptr-null? size) 1 0))
+         (rc i64 (call-leaf adm_sp_s_read_stat marker reg sz max cap)))
+    (if (= rc -6) (return rc))
+    (if (= marker 0)
+      (progn
+        (ptr-put-u64! size 0 sz)
+        (return (if (and (= rc 0) (!= sz 0)) 1 rc))))
+    (if (= rc 0) (return 2))
+    (if (and (not (slice-null? got)) (>= (len got) 8)) (put-u64! got 0 (+ cap 1)))
+    (return 0)))
+
+;; Fill the existing five-word manifest plan row after a successful fstat. Preserve the open mode bits.
+(def adm_sp_s_man_stat ((row (slice u8 mut)) (reg i64) (sz i64) (links i64) (secs i64) (nsecs i64)) -> i64
+  (if (or (slice-null? row) (< (len row) 40)) (return 0))
+  (put-u64! row 0 (bit-or (load-u64 row 0) (if (= reg 0) 8 24)))
+  (put-u64! row 8 sz)
+  (put-u64! row 16 links)
+  (put-u64! row 24 secs)
+  (put-u64! row 32 nsecs)
+  (return 1))
+
+;; Choose the codec only after a complete admissible read. A failed speculative probe has kind -1;
+;; speculative kinds 5/6 use the same codecs as slow kinds 3/4 and never publish a failed read.
+(def adm_sp_s_record_decoder ((k i64) (rs i64) (n i64) (slot i64)) -> i64
+  (if (or (u> k 6) (!= rs 1)) (return -1))
+  (if (< k 3) (return (if (and (= slot 0) (u<= n 512)) k -1)))
+  (return (if (and (!= slot 0) (= n 65536)) (if (> k 4) (- k 2) k) -1)))

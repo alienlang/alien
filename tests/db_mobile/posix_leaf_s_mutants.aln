@@ -131,8 +131,12 @@
           (vec "short walk input" "sizeof(ids), stage, d" "sizeof(ids) - 1, stage, d" "334")
           (vec "leak ancestor" "if (cur != pfd) close(cur);" "" "337")
           (vec "unknown edition allowed" "if (!known) return ADM_ERR_BAD_ARG;" "if (!known) return ADM_OK;" "336")
-          (vec "engine has no space" "st.st_size, max, cap);" "st.st_size, max, size ? 0 : cap);" "724")
-          (vec "marker as engine" "adm_sp_s_read_stat(!size," "adm_sp_s_read_stat(false," "592")
+          (vec "engine has no space" "st.st_size, max, cap, size," "st.st_size, max, size ? 0 : cap, size," "724")
+          (vec "marker as engine" "int plan = adm_sp_s_read_bound(S_ISREG(st.st_mode),"
+               (cat "if (!size) {\n"
+                    "        int status = adm_sp_s_read_stat(0, S_ISREG(st.st_mode), st.st_size, max, cap);\n"
+                    "        if (status < 0) return status;\n    }\n"
+                    "    int plan = adm_sp_s_read_bound(S_ISREG(st.st_mode),") "592")
           (vec "lost extra probe" "rc = pread_all(fd, &extra, 1, cap, &more, NULL);" "rc = (int)sizeof(extra);" "814")
           (vec "lost fallback" "fstatvfs(fd, &v) == 0 && v.f_frsize" "fstatvfs(fd, &v) == 0 && !v.f_frsize" "817")))
   ;; Exact first divergent row for bounds, garbage, duplicates and each descriptor action.
@@ -227,11 +231,16 @@
     (list (vec "a writable open is not recorded" "p->m[k][0] = (fd >= 0) ? 5 : 1;" "p->m[k][0] = 1;" "451")
           (vec "every failed open reads as absent" "p->m[k][0] = (errno == ENOENT) ? 2 : 0;" "p->m[k][0] = 2;" "602")
           (vec "an absent manifest reads as an error" "p->m[k][0] = (errno == ENOENT) ? 2 : 0;" "p->m[k][0] = 0;" "602")
-          (vec "a dir reads as a regular manifest" "S_ISREG(p->st.st_mode) ? 24 : 8;" "24;" "602")
-          (vec "the manifest size is assumed" "= (int64_t)p->st.st_size;" "= 65536;" "451")
-          (vec "the link count is assumed" "= (int64_t)p->st.st_nlink;" "= 1;" "602")
-          (vec "mtime seconds ignored" "= (int64_t)p->st.st_mtim.tv_sec;" "= 0;" "603")
-          (vec "mtime nanoseconds ignored" "= (int64_t)p->st.st_mtim.tv_nsec;" "= 0;" "603")
+          (vec "a dir reads as a regular manifest" "sizeof(p->m[k]), S_ISREG(st.st_mode),"
+               "sizeof(p->m[k]), 1," "602")
+          (vec "the manifest size is assumed" "st.st_size, st.st_nlink, st.st_mtim.tv_sec, st.st_mtim.tv_nsec"
+               "65536, st.st_nlink, st.st_mtim.tv_sec, st.st_mtim.tv_nsec" "451")
+          (vec "the link count is assumed" "st.st_nlink, st.st_mtim.tv_sec, st.st_mtim.tv_nsec"
+               "1, st.st_mtim.tv_sec, st.st_mtim.tv_nsec" "602")
+          (vec "mtime seconds ignored" "st.st_nlink, st.st_mtim.tv_sec, st.st_mtim.tv_nsec"
+               "st.st_nlink, 0, st.st_mtim.tv_nsec" "603")
+          (vec "mtime nanoseconds ignored" "st.st_nlink, st.st_mtim.tv_sec, st.st_mtim.tv_nsec"
+               "st.st_nlink, st.st_mtim.tv_sec, 0" "603")
           (vec "the fast pair waits for manifest.1" "(mp.plan & 1) != 0" "(mp.plan & 3) == 3" "622")
           (vec "both pins follow manifest.0" "(mp.plan & (4 << k))" "(mp.plan & 4)" "624")
           (vec "manifest.0 is always read first" "int win = (p->plan & 2) != 0, oth" "int win = 0, oth" "624")
@@ -306,8 +315,11 @@
                "case 15: record_data_quarantine" "734")
           (vec "marker file flush failure ignored" "return st ? (int)st : ffail;" "return st;" "735")
           (vec "short reads report full" "return done != len;" "return 0;" "684")
-          (vec "over-cap markers truncated" "n = cap + 1;" "n = cap;" "722")
-          (vec "short probe skips size" "if (rc && n && size) *size = n;" "" "725")
+          (vec "over-cap markers truncated"
+               "if (plan <= 0) return (AdmStatus)plan;\n    if (plan == READ_EXACT)"
+               (cat "if (!plan && !size && got && *got > cap) *got = cap;\n"
+                    "    if (plan <= 0) return (AdmStatus)plan;\n    if (plan == READ_EXACT)") "722")
+          (vec "short probe skips size" "READ_SHORT_PROBE, n, 0, 0, size," "READ_SHORT_PROBE, n, 0, 0, NULL," "725")
           (vec "fresh intent swaps mode and class" "r->mode : mc[2 * i]," "r->mode : mc[2 * i + 1]," "749")))
   ;; Each mutant must return raw exit 3 and identify the precise first divergent handle and name or log tuple.
   (def io-leaf-mutants () -> (list (vec any))
