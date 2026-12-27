@@ -3,42 +3,19 @@
 ;;; Implements generation-tagged handle codecs, SplitMix64 open-addressing hash table lookup/insert/
 ;;; Knuth backward-shift delete, O(1) LRU doubly-linked list ops, O(log N) LFU indexed min-heap ops,
 ;;; bit-exact Philox-4x32-10 F32/BF16 row initialization, DYN_EMB_CREATE overflow-safe sizing planner,
-;;; bag-offset monotonicity validator, DYN_EMB_BWD_ADAGRAD validator & active-row deduplicator, and
-;;; verb/policy dispatch classifiers.
+;;; bag-offset monotonicity validator, DYN_EMB_BWD_ADAGRAD validator & active-row deduplicator,
+;;; verb/policy dispatch classifiers, and the table engine: a table check once per operation, then one call each to
+;;; find an id, count its use, or insert it (evicting and initializing a row). A full table can evict a row that the
+;;; same operation just used, so C reads each row before it asks for the next id.
+;; @fs-prelude: format
 ;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--strict-unpriv --visibility hidden --prelude rt_w3_common_leaves.aln).
 
 ;; Shared flat C-ABI struct layouts pinned with _Static_assert in ext/ml/rt_dyn_emb.h.
 (def xa-de-layout-src ()
   '(
-    ;; DYN_EMB_CREATE validation and sizing request (64 bytes).
-    (struct-layout DeCreateReq
-      (is_cuda i64) (max_rows i64) (dim i64) (dtype i64)
-      (evict_policy i64) (init_scale_bits u64) (seed u64) (pad u64))
-
-    ;; DYN_EMB_CREATE validated sizing plan (56 bytes).
-    (struct-layout DeCreatePlan
-      (err_code i64) (w_bytes u64) (w_alloc u64) (ht_cap u64)
-      (meta_bytes u64) (total_bytes u64) (scale_f32_bits u64))
-
     ;; Interleaved per-row eviction metadata (24 bytes): p0=lru_prev/heap_pos, p1=lru_next.
     (struct-layout DeRowMeta
       (freq u64) (tick u64) (p0 u32) (p1 u32))
-
-    ;; Open-addressing insert request (24 bytes).
-    (struct-layout DeHtInsReq
-      (ht_mask i64) (key i64) (slot i64))
-
-    ;; LRU doubly-linked list endpoints (16 bytes).
-    (struct-layout DeLruState
-      (head i64) (tail i64))
-
-    ;; LFU indexed min-heap sift request (32 bytes): heap_size, pos, down, max_rows.
-    (struct-layout DeLfuReq
-      (heap_size i64) (pos i64) (down i64) (max_rows i64))
-
-    ;; Philox-4x32-10 row initialization request (48 bytes).
-    (struct-layout DeInitReq
-      (slot i64) (dim i64) (dtype i64) (seed u64) (key i64) (scale_f32_bits u64))
 
     ;; Bag-offset validation request (24 bytes) and output (24 bytes).
     (struct-layout DeBagReq
@@ -46,20 +23,19 @@
     (struct-layout DeBagOut
       (b_cnt i64) (off0 i64) (nnz i64))
 
-    ;; DYN_EMB_BWD_ADAGRAD validation and scratch sizing request (88 bytes).
-    (struct-layout DeBwdReq
-      (is_cuda i64) (dout_dtype i64) (dout_numel i64) (mode i64)
-      (lr_bits u64) (eps_bits u64) (wd_bits u64)
-      (b_cnt i64) (nnz i64) (dim i64) (table_size i64))
-
-    ;; DYN_EMB_BWD_ADAGRAD validated plan (56 bytes).
+    ;; DYN_EMB_BWD_ADAGRAD validated plan (48 bytes).
     (struct-layout DeBwdPlan
-      (err_code i64) (lrf_bits u64) (epsf_bits u64) (wdf_bits u64)
+      (lrf_bits u64) (epsf_bits u64) (wdf_bits u64)
       (cap_act i64) (ht_cap u64) (grad_elems u64))
 
-    ;; Active-row dedup request (32 bytes) over 12 B/bucket split scratch buffer.
-    (struct-layout DeDedupReq
-      (ht_mask i64) (sl i64) (n_act i64) (is_new i64))))
+    ;; One registry entry (224 bytes). The six words before the last are pointers that only C follows.
+    ;; Only C reads in_use, and only its first byte.
+    (struct-layout DeTab
+      (in_use i64) (gen u64) (epoch i64) (owner u64) (total_bytes u64)
+      (max_rows i64) (dim i64) (dtype i64) (policy i64) (scale_bits u64) (seed u64) (w_bytes u64) (ht_cap i64)
+      (size i64) (tick u64) (head i64) (tail i64)
+      (hits u64) (misses u64) (inserts u64) (evictions u64)
+      (weights u64) (row_acc u64) (slot_keys u64) (row_meta u64) (ht_keys u64) (ht_slots u64) (exact_bytes u64))))
 
 ;; Private IEEE-754 exact binary64->binary32 RNE, binary32 multiply, and binary32->BF16 RNE helpers.
 (def xa-de-fp-src ()
@@ -154,17 +130,6 @@
               (if (> e 254) (return (bit-or sign 2139095040)))
               (return (bit-or sign (bit-or (shl e 23) mant))))))))
 
-    ;; Exact binary32 encoding of (m - 8388608) * 2^-23 for integer m in [0, 16777215] (always exact).
-    (def- de_u24_to_unit_f32 ((m i64)) -> i64
-      (let ((d i64 (- m 8388608)))
-        (if (= d 0) (return 0))
-        (let* ((sign i64 (if (< d 0) 2147483648 0))
-               (mag i64 (if (< d 0) (- 0 d) d))
-               (lz i64 (- (clz mag) 40))
-               (norm i64 (shl mag lz))
-               (exp i64 (- 127 lz)))
-          (return (bit-or sign (bit-or (shl exp 23) (bit-and norm 8388607)))))))
-
     ;; Exact RNE binary32 bits -> bfloat16 bits (preserves NaN as quiet NaN).
     (def- de_f32_to_bf16_bits ((u i64)) -> i64
       (let ((u32 i64 (bit-and u 4294967295)))
@@ -173,7 +138,9 @@
         (let ((bias i64 (+ 32767 (bit-and (shr u32 16) 1))))
           (return (bit-and (shr (+ u32 bias) 16) 65535)))))))
 
-;; Generation handles and SplitMix64 open-addressing hash table (find/insert/Knuth backward-shift delete).
+;; Generation handles and SplitMix64 open-addressing hash table (hash and Knuth backward-shift delete).
+;; Slots and links are i32, but every live one is below 2^29, so all leaves load them zero-extended: a value of 2^31
+;; or more is an empty bucket, and 4294967295 (-1) is an absent link.
 (def xa-de-ht-src ()
   '(
     ;; Advances 38-bit dynamic embedding generation counter, wrapping 0 -> 1.
@@ -196,304 +163,278 @@
         (return (- idx1 1))))
 
     ;; 64-bit SplitMix64 / MurmurHash3 fmix64 key hash.
-    (def de_as_hash64 ((key i64)) -> i64
+    (def- de_hash64 ((key i64)) -> i64
       (let ((x i64 (bit-xor key (shr key 33))))
         (set! x (* x -49064778989728563))
         (set! x (bit-xor x (shr x 33)))
         (set! x (* x -4265267296055464877))
         (return (bit-xor x (shr x 33)))))
 
-    ;; Open-addressing hash lookup: returns live slot >= 0 or -1 if absent (bounded by ht_mask + 1 probes).
-    (def de_as_ht_find ((ht_keys (slice u8)) (ht_slots (slice u8)) (ht_mask i64) (key i64)) -> i64
-      (if (or (< ht_mask 0) (> ht_mask 1073741823) (!= (bit-and ht_mask (+ ht_mask 1)) 0)
-              (< (len ht_keys) (shl (+ ht_mask 1) 3)) (< (len ht_slots) (shl (+ ht_mask 1) 2)))
-        (return -1))
-      (let ((pos i64 (bit-and (call-leaf de_as_hash64 key) ht_mask))
-            (probes i64 0))
-        (while (<= probes ht_mask)
-          (let ((sl i64 (call-leaf ml_sext32 (load-u32 ht_slots (shl pos 2)))))
-            (if (< sl 0) (return -1))
-            (if (= (load-u64 ht_keys (shl pos 3)) key) (return sl)))
-          (set! pos (bit-and (+ pos 1) ht_mask))
-          (set! probes (+ probes 1)))
-        (return -1)))
-
-    ;; Open-addressing hash insert into first empty slot (< 0); returns 1 ok or 0 if full/bad bounds.
-    (def de_as_ht_insert ((ht_keys (slice u8 mut)) (ht_slots (slice u8 mut)) (req (slice u8))) -> i64
-      (if (< (len req) (sizeof DeHtInsReq)) (return 0))
-      (let* ((ht_mask i64 (field-get DeHtInsReq ht_mask req 0))
-             (key i64 (field-get DeHtInsReq key req 0))
-             (slot i64 (field-get DeHtInsReq slot req 0)))
-        (if (or (< ht_mask 0) (> ht_mask 1073741823) (!= (bit-and ht_mask (+ ht_mask 1)) 0)
-                (< slot 0) (>= slot 536870912)
-                (< (len ht_keys) (shl (+ ht_mask 1) 3)) (< (len ht_slots) (shl (+ ht_mask 1) 2)))
-          (return 0))
-        (let ((pos i64 (bit-and (call-leaf de_as_hash64 key) ht_mask))
-              (probes i64 0))
-          (while (<= probes ht_mask)
-            (let ((cur i64 (call-leaf ml_sext32 (load-u32 ht_slots (shl pos 2)))))
-              (if (< cur 0)
-                (progn
-                  (put-u64! ht_keys (shl pos 3) key)
-                  (put-u32! ht_slots (shl pos 2) (bit-and slot 4294967295))
-                  (return 1))))
+    ;; Returns the slot of key, or -1 - p for the empty bucket p that ends its probe. A slot may be out of range in a
+    ;; corrupt table, and is 2^31 - 1, which no table reaches, if no bucket is empty. ht_mask comes from create. The
+    ;; first probe stands apart from the loop, so that it needs no stack frame.
+    (def de_as_find ((ht_keys (slice u8)) (ht_slots (slice u8)) (ht_mask i64) (key i64)) -> i64
+      (let ((pos i64 (* (bit-xor key (shr key 33)) -49064778989728563)))
+        (set! pos (* (bit-xor pos (shr pos 33)) -4265267296055464877))
+        (set! pos (bit-and (bit-xor pos (shr pos 33)) ht_mask))
+        (let ((slot i64 (load-u32 ht_slots (shl pos 2))))
+          (if (>= slot 2147483648) (return (- -1 pos)))
+          (if (= (load-u64 ht_keys (shl pos 3)) key) (return slot)))
+        (let ((left i64 ht_mask))
+          (while (> left 0)
             (set! pos (bit-and (+ pos 1) ht_mask))
-            (set! probes (+ probes 1)))
-          (return 0))))
+            (let ((slot i64 (load-u32 ht_slots (shl pos 2))))
+              (if (>= slot 2147483648) (return (- -1 pos)))
+              (if (= (load-u64 ht_keys (shl pos 3)) key) (return slot)))
+            (set! left (- left 1)))
+          (return 2147483647))))
 
-    ;; Open-addressing Knuth backward-shift delete (zero tombstones); returns 1 if deleted, 0 if absent.
-    (def de_as_ht_delete ((ht_keys (slice u8 mut)) (ht_slots (slice u8 mut)) (ht_mask i64) (key i64)) -> i64
-      (if (or (< ht_mask 0) (> ht_mask 1073741823) (!= (bit-and ht_mask (+ ht_mask 1)) 0)
-              (< (len ht_keys) (shl (+ ht_mask 1) 3)) (< (len ht_slots) (shl (+ ht_mask 1) 2)))
-        (return 0))
-      (let ((i i64 (bit-and (call-leaf de_as_hash64 key) ht_mask))
-            (probes i64 0)
-            (found i64 0))
-        (while (<= probes ht_mask)
-          (let ((sl i64 (call-leaf ml_sext32 (load-u32 ht_slots (shl i 2)))))
-            (if (< sl 0) (return 0))
-            (if (= (load-u64 ht_keys (shl i 3)) key)
-              (progn (set! found 1) (break))))
+    ;; Open-addressing Knuth backward-shift delete (zero tombstones) of the bucket that maps key to slot. Returns 1, or
+    ;; 0 with nothing written if there is no such bucket. The caller validated the table bounds.
+    (def- de_ht_delete ((ht_keys (slice u8 mut)) (ht_slots (slice u8 mut)) (ht_mask i64) (key i64) (slot i64)) -> i64
+      (let ((i i64 (bit-and (call-leaf de_hash64 key) ht_mask)) (steps i64 0))
+        (while (!= (load-u64 ht_keys (shl i 3)) key)
+          (if (or (>= (load-u32 ht_slots (shl i 2)) 2147483648) (>= steps ht_mask)) (return 0))
           (set! i (bit-and (+ i 1) ht_mask))
-          (set! probes (+ probes 1)))
-        (if (= found 0) (return 0))
-        (let ((j i64 i) (steps i64 0))
-          (while (<= steps ht_mask)
+          (set! steps (+ steps 1)))
+        (if (!= (load-u32 ht_slots (shl i 2)) slot) (return 0))
+        (let ((j i64 i) (left i64 ht_mask))
+          (while (> left 0)
             (set! j (bit-and (+ j 1) ht_mask))
-            (let ((jsl i64 (call-leaf ml_sext32 (load-u32 ht_slots (shl j 2)))))
-              (if (< jsl 0) (break))
+            (let ((jsl i64 (load-u32 ht_slots (shl j 2))))
+              (if (>= jsl 2147483648) (break))
               (let* ((jk i64 (load-u64 ht_keys (shl j 3)))
-                     (home i64 (bit-and (call-leaf de_as_hash64 jk) ht_mask)))
+                     (home i64 (bit-and (call-leaf de_hash64 jk) ht_mask)))
                 (if (u< (bit-and (- i home) ht_mask) (bit-and (- j home) ht_mask))
                   (progn
                     (put-u64! ht_keys (shl i 3) jk)
-                    (put-u32! ht_slots (shl i 2) (bit-and jsl 4294967295))
+                    (put-u32! ht_slots (shl i 2) jsl)
                     (set! i j)))))
-            (set! steps (+ steps 1)))
+            (set! left (- left 1)))
           (put-u32! ht_slots (shl i 2) 4294967295)
           (return 1))))))
 
-;; O(1) LRU doubly-linked list and O(log N) indexed LFU min-heap eviction primitives.
+;; Eviction order. rows is DeRowMeta[max_rows], and the first size of them are live. Every index read from the table
+;; is checked against size before anything is written through it.
 (def xa-de-evict-src ()
   '(
-    ;; O(1) LRU doubly-linked list push_front (push_only != 0) or touch-to-front (push_only == 0).
-    ;; Operates on interleaved DeRowMeta[max_rows] where p0=lru_prev and p1=lru_next.
-    (def de_as_lru_touch ((st (slice u8 mut)) (rm (slice u8 mut)) (slot i64) (push_only i64)) -> i64
-      (let ((stride i64 (sizeof DeRowMeta)))
-        (if (or (< (len st) (sizeof DeLruState)) (< slot 0) (>= slot 536870912)
-                (< (len rm) (* (+ slot 1) stride)))
-          (return 0))
-        (let ((head i64 (field-get DeLruState head st 0))
-              (tail i64 (field-get DeLruState tail st 0))
-              (sbase i64 (* slot stride)))
-          (if (or (and (>= head 0) (or (>= head 536870912) (< (len rm) (* (+ head 1) stride))))
-                  (and (>= tail 0) (or (>= tail 536870912) (< (len rm) (* (+ tail 1) stride)))))
-            (return 0))
-          (if (= push_only 0)
-            (progn
-              (if (= head slot) (return 1))
-              (let ((p i64 (call-leaf ml_sext32 (field-get DeRowMeta p0 rm sbase)))
-                    (n i64 (call-leaf ml_sext32 (field-get DeRowMeta p1 rm sbase))))
-                (if (or (and (>= p 0) (or (>= p 536870912) (< (len rm) (* (+ p 1) stride))))
-                        (and (>= n 0) (or (>= n 536870912) (< (len rm) (* (+ n 1) stride)))))
-                  (return 0))
-                (if (>= p 0)
-                  (field-put! DeRowMeta p1 rm (* p stride) (bit-and n 4294967295))
-                  (set! head n))
-                (if (>= n 0)
-                  (field-put! DeRowMeta p0 rm (* n stride) (bit-and p 4294967295))
-                  (set! tail p))
-                (field-put! DeRowMeta p0 rm sbase 4294967295)
-                (field-put! DeRowMeta p1 rm sbase 4294967295))))
-          (field-put! DeRowMeta p0 rm sbase 4294967295)
-          (field-put! DeRowMeta p1 rm sbase (bit-and head 4294967295))
-          (if (>= head 0)
-            (field-put! DeRowMeta p0 rm (* head stride) (bit-and slot 4294967295))
-            (set! tail slot))
-          (set! head slot)
-          (field-put! DeLruState head st 0 head)
-          (field-put! DeLruState tail st 0 tail)
-          (return 1))))
-
-    ;; Returns 1 iff LFU slot s1 strictly precedes s2 (lower freq, or equal freq and older tick).
-    (def- de_lfu_less ((rm (slice u8 mut)) (s1 i64) (s2 i64)) -> i64
-      (let* ((stride i64 (sizeof DeRowMeta))
-             (b1 i64 (* s1 stride))
-             (b2 i64 (* s2 stride))
-             (f1 i64 (field-get DeRowMeta freq rm b1))
-             (f2 i64 (field-get DeRowMeta freq rm b2)))
-        (if (!= f1 f2) (return (if (u< f1 f2) 1 0)))
-        (return (if (u< (field-get DeRowMeta tick rm b1) (field-get DeRowMeta tick rm b2)) 1 0))))
-
-    ;; Swaps two positions p1, p2 in the indexed LFU min-heap stored in DeRowMeta.p1 and updates DeRowMeta.p0 (heap_pos).
-    (def- de_heap_swap ((rm (slice u8 mut)) (p1 i64) (p2 i64)) -> i64
-      (let* ((stride i64 (sizeof DeRowMeta))
-             (s1 i64 (call-leaf ml_sext32 (field-get DeRowMeta p1 rm (* p1 stride))))
-             (s2 i64 (call-leaf ml_sext32 (field-get DeRowMeta p1 rm (* p2 stride)))))
-        (field-put! DeRowMeta p1 rm (* p1 stride) (bit-and s2 4294967295))
-        (field-put! DeRowMeta p1 rm (* p2 stride) (bit-and s1 4294967295))
-        (field-put! DeRowMeta p0 rm (* s2 stride) (bit-and p1 4294967295))
-        (field-put! DeRowMeta p0 rm (* s1 stride) (bit-and p2 4294967295))
+    ;; Counts a use of an LRU slot: moves it to the list front and bumps freq and the use clock. Returns 1, or 0 with
+    ;; nothing written if the slot is not live or a link of it is out of range. head passed de_as_tab_ok. Its neighbors
+    ;; are only stored to: in a large table each is a cache miss, which a load would wait for.
+    (def de_as_use_lru ((tab (slice u8 mut)) (rows (slice u8 mut)) (slot i64)) -> i64
+      (let ((b i64 (* slot (sizeof DeRowMeta))) (head i64 (field-get DeTab head tab 0))
+            (size i64 (field-get DeTab size tab 0)))
+        (if (u>= slot size) (return 0))
+        (let ((prev i64 (field-get DeRowMeta p0 rows b)) (next i64 (field-get DeRowMeta p1 rows b)))
+          (if (= slot head)
+            (if (!= prev 4294967295) (return 0))
+            (let ((pb i64 (* prev (sizeof DeRowMeta))))
+              (if (>= prev size) (return 0))
+              (if (= next 4294967295)
+                (progn
+                  (if (!= (field-get DeTab tail tab 0) slot) (return 0))
+                  (field-put! DeTab tail tab 0 prev))
+                (let ((nb i64 (* next (sizeof DeRowMeta))))
+                  (if (>= next size) (return 0))
+                  (field-put! DeRowMeta p0 rows nb prev)))
+              (field-put! DeRowMeta p1 rows pb next)
+              (field-put! DeRowMeta p0 rows b 4294967295)
+              (field-put! DeRowMeta p1 rows b head)
+              (field-put! DeRowMeta p0 rows (* head (sizeof DeRowMeta)) slot)
+              (field-put! DeTab head tab 0 slot))))
+        (let ((tick i64 (+ (field-get DeTab tick tab 0) 1)))
+          (field-put! DeTab tick tab 0 tick)
+          (field-put! DeRowMeta freq rows b (+ (field-get DeRowMeta freq rows b) 1))
+          (field-put! DeRowMeta tick rows b tick))
         (return 1)))
 
-    ;; O(log N) indexed LFU min-heap sift-up (down == 0) or sift-down (down != 0) using DeRowMeta.p1 for heap_slots
-    ;; (exact 36 B/row allocation parity with DeRowMeta.p0 = heap_pos and O(1) max_rows check).
-    (def de_as_lfu_sift ((rm (slice u8 mut)) (req (slice u8))) -> i64
-      (if (< (len req) (sizeof DeLfuReq)) (return 0))
-      (let* ((stride i64 (sizeof DeRowMeta))
-             (max_rows i64 (field-get DeLfuReq max_rows req 0))
-             (heap_size i64 (field-get DeLfuReq heap_size req 0))
-             (pos i64 (field-get DeLfuReq pos req 0))
-             (down i64 (field-get DeLfuReq down req 0)))
-        (if (or (<= max_rows 0) (> max_rows 536870912) (< (len rm) (* max_rows stride))
-                (< heap_size 0) (> heap_size max_rows) (< pos 0) (>= pos heap_size))
-          (return 0))
-        (if (= down 0)
-          (while (> pos 0)
-            (let* ((par i64 (shr (- pos 1) 1))
-                   (sp i64 (call-leaf ml_sext32 (field-get DeRowMeta p1 rm (* pos stride))))
-                   (sr i64 (call-leaf ml_sext32 (field-get DeRowMeta p1 rm (* par stride)))))
-              (if (or (< sp 0) (>= sp max_rows) (< sr 0) (>= sr max_rows)) (return 0))
-              (if (= (call-leaf de_lfu_less rm sp sr) 0) (break))
-              (call-leaf de_heap_swap rm pos par)
-              (set! pos par)))
-          (while (< (+ (shl pos 1) 1) heap_size)
-            (let* ((l i64 (+ (shl pos 1) 1))
-                   (r i64 (+ l 1))
-                   (best i64 l)
-                   (sl i64 (call-leaf ml_sext32 (field-get DeRowMeta p1 rm (* l stride))))
-                   (sb i64 sl))
-              (if (or (< sl 0) (>= sl max_rows)) (return 0))
-              (if (< r heap_size)
-                (let ((sr i64 (call-leaf ml_sext32 (field-get DeRowMeta p1 rm (* r stride)))))
-                  (if (or (< sr 0) (>= sr max_rows)) (return 0))
-                  (if (!= (call-leaf de_lfu_less rm sr sl) 0)
-                    (progn (set! best r) (set! sb sr)))))
-              (let ((sp i64 (call-leaf ml_sext32 (field-get DeRowMeta p1 rm (* pos stride)))))
-                (if (or (< sp 0) (>= sp max_rows)) (return 0))
-                (if (= (call-leaf de_lfu_less rm sb sp) 0) (break))
-                (call-leaf de_heap_swap rm pos best)
-                (set! pos best)))))
-        (return 1)))))
+    ;; Moves slot, just used at (freq, tick), down the LFU min-heap from position start, which has a child.
+    ;; rows[pos].p1 is the slot at heap position pos and rows[slot].p0 the position of slot. Entries move up into the
+    ;; hole that the slot leaves, so the heap is a permutation again at every return. Returns 1, or 0 on a heap entry
+    ;; that is not live.
+    (def- de_sift_down ((rows (slice u8 mut)) (slot i64) (start i64) (freq i64) (tick i64) (size i64)) -> i64
+      (let ((pos i64 start) (child i64 (+ (shl start 1) 1)) (ok i64 1))
+        (while (< child size)
+          (let* ((s i64 (field-get DeRowMeta p1 rows (* child (sizeof DeRowMeta)))) (sb i64 (* s (sizeof DeRowMeta))))
+            (if (>= s size) (progn (set! ok 0) (break)))
+            (let ((f i64 (field-get DeRowMeta freq rows sb)) (age i64 (field-get DeRowMeta tick rows sb)))
+              (if (< (+ child 1) size)
+                (let* ((s2 i64 (field-get DeRowMeta p1 rows (* (+ child 1) (sizeof DeRowMeta))))
+                       (sb2 i64 (* s2 (sizeof DeRowMeta))))
+                  (if (>= s2 size) (progn (set! ok 0) (break)))
+                  (let ((f2 i64 (field-get DeRowMeta freq rows sb2)))
+                    (if (u<= f2 f)
+                      (let ((t2 i64 (field-get DeRowMeta tick rows sb2)))
+                        (if (or (u< f2 f) (u< t2 age))
+                          (progn (set! s s2) (set! sb sb2) (set! f f2) (set! age t2) (set! child (+ child 1)))))))))
+              (if (or (u> f freq) (and (= f freq) (u>= age tick))) (break)))
+            (field-put! DeRowMeta p1 rows (* pos (sizeof DeRowMeta)) s)
+            (field-put! DeRowMeta p0 rows sb pos)
+            (set! pos child)
+            (set! child (+ (shl pos 1) 1))))
+        (if (!= pos start)
+          (progn
+            (field-put! DeRowMeta p1 rows (* pos (sizeof DeRowMeta)) slot)
+            (field-put! DeRowMeta p0 rows (* slot (sizeof DeRowMeta)) pos)))
+        (return ok)))
 
-;; Deterministic Philox-4x32-10 row init, DYN_EMB_CREATE planner, and bag-offset validator.
+    ;; Counts a use of an LFU slot and restores the heap order. Returns 1, or 0 if the slot is not live or an entry is
+    ;; bad. A position with no child is not looked up: the slot stays there, and in a large table that row is a cache
+    ;; miss, which about half of all uses would wait for.
+    (def de_as_use_lfu ((tab (slice u8 mut)) (rows (slice u8 mut)) (slot i64)) -> i64
+      (let ((b i64 (* slot (sizeof DeRowMeta))) (tick i64 (+ (field-get DeTab tick tab 0) 1))
+            (size i64 (field-get DeTab size tab 0)))
+        (if (u>= slot size) (return 0))
+        (let ((pos i64 (field-get DeRowMeta p0 rows b)) (freq i64 (+ (field-get DeRowMeta freq rows b) 1)))
+          (if (>= pos size) (return 0))
+          (if (< (+ (shl pos 1) 1) size)
+            (progn
+              (if (!= (field-get DeRowMeta p1 rows (* pos (sizeof DeRowMeta))) slot) (return 0))
+              (field-put! DeTab tick tab 0 tick)
+              (field-put! DeRowMeta freq rows b freq)
+              (field-put! DeRowMeta tick rows b tick)
+              (return (call-leaf de_sift_down rows slot pos freq tick size))))
+          (field-put! DeTab tick tab 0 tick)
+          (field-put! DeRowMeta freq rows b freq)
+          (field-put! DeRowMeta tick rows b tick)
+          (return 1))))
+
+    ;; Adds the new last slot as one use: at the LRU front, or sifted up from the end of the LFU
+    ;; heap. size already counts it. Returns 1, or 0 if a heap entry is bad.
+    (def- de_push ((tab (slice u8 mut)) (rows (slice u8 mut)) (slot i64)) -> i64
+      (let ((b i64 (* slot (sizeof DeRowMeta))) (tick i64 (+ (field-get DeTab tick tab 0) 1)))
+        (field-put! DeTab tick tab 0 tick)
+        (field-put! DeRowMeta freq rows b 1)
+        (field-put! DeRowMeta tick rows b tick)
+        (if (= (field-get DeTab policy tab 0) 0)
+          (let ((head i64 (field-get DeTab head tab 0)))
+            (field-put! DeRowMeta p0 rows b 4294967295)
+            (field-put! DeRowMeta p1 rows b (bit-and head 4294967295))
+            (if (< head 0) (field-put! DeTab tail tab 0 slot)
+              (field-put! DeRowMeta p0 rows (* head (sizeof DeRowMeta)) slot))
+            (field-put! DeTab head tab 0 slot)
+            (return 1)))
+        (let ((pos i64 slot) (ok i64 1))
+          (while (> pos 0)
+            (let* ((up i64 (shr (- pos 1) 1)) (s i64 (field-get DeRowMeta p1 rows (* up (sizeof DeRowMeta))))
+                   (sb i64 (* s (sizeof DeRowMeta))))
+              (if (>= s slot) (progn (set! ok 0) (break)))
+              (let ((f i64 (field-get DeRowMeta freq rows sb)))
+                (if (or (u< f 1) (and (= f 1) (u<= (field-get DeRowMeta tick rows sb) tick))) (break)))
+              (field-put! DeRowMeta p1 rows (* pos (sizeof DeRowMeta)) s)
+              (field-put! DeRowMeta p0 rows sb pos)
+              (set! pos up)))
+          (field-put! DeRowMeta p1 rows (* pos (sizeof DeRowMeta)) slot)
+          (field-put! DeRowMeta p0 rows b pos)
+          (return ok))))))
+
+;; Row init plus the create and bag planners.
 (def xa-de-ops-a-src ()
+  (append (xa-de-philox-src) (xa-de-plan-src)))
+
+;; Deterministic Philox-4x32-10 row init.
+(def xa-de-philox-src ()
   '(
     ;; Stores one Philox output word r (u32) into weights at byte offset off as f32 (dtype=0) or bf16 (dtype=8).
+    ;; unit is the exact binary32 encoding of ((r >> 8) - 2^23) * 2^-23.
     (def- de_store_philox_elem ((weights (slice u8 mut)) (off i64) (dtype i64) (r i64) (scale_f32 i64)) -> i64
-      (let* ((u24 i64 (shr (bit-and r 4294967295) 8))
-             (unit i64 (call-leaf de_u24_to_unit_f32 u24))
+      (let* ((d i64 (- (shr (bit-and r 4294967295) 8) 8388608))
+             (mag i64 (if (< d 0) (- 0 d) d))
+             (lz i64 (- (clz mag) 40))
+             (unit i64 (if (= d 0) 0
+                         (bit-or (if (< d 0) 2147483648 0)
+                                 (bit-or (shl (- 127 lz) 23) (bit-and (shl mag lz) 8388607)))))
              (v32 i64 (call-leaf de_f32_mul_finite unit scale_f32)))
         (if (= dtype 0)
           (put-u32! weights off v32)
           (put-u16! weights off (call-leaf de_f32_to_bf16_bits v32)))
         (return 1)))
 
-    ;; Initializes row `slot` [0..dim) using Philox-4x32-10 matching lib/ml/dyn_emb.aln bit-for-bit.
-    (def de_as_philox_init_row ((weights (slice u8 mut)) (req (slice u8))) -> i64
-      (if (or (< (len weights) 0) (< (len req) (sizeof DeInitReq))) (return 0))
-      (let* ((slot i64 (field-get DeInitReq slot req 0))
-             (dim i64 (field-get DeInitReq dim req 0))
-             (dtype i64 (field-get DeInitReq dtype req 0))
-             (seed i64 (field-get DeInitReq seed req 0))
-             (key i64 (field-get DeInitReq key req 0))
-             (scale_f32 i64 (field-get DeInitReq scale_f32_bits req 0))
-             (esz i64 (if (= dtype 0) 4 (if (= dtype 8) 2 0))))
-        (if (or (= esz 0) (< slot 0) (>= slot 536870912) (<= dim 0)) (return 0))
-        (if (or (!= (umulh slot dim) 0) (!= (umulh (* slot dim) esz) 0) (!= (umulh dim esz) 0))
-          (return 0))
-        (let ((row_off i64 (* (* slot dim) esz))
-              (row_bytes i64 (* dim esz)))
-          (if (or (< row_off 0) (u< (+ row_off row_bytes) row_off) (u< (len weights) (+ row_off row_bytes)))
-            (return 0))
-          (let ((k0_init i64 (bit-and seed 4294967295))
-                (k1_init i64 (bit-and (shr seed 32) 4294967295))
-                (id_lo i64 (bit-and key 4294967295))
-                (id_hi i64 (bit-and (shr key 32) 4294967295))
-                (col i64 0))
-            (while (< col dim)
-              (let ((c0 i64 (bit-and (shr col 2) 4294967295))
-                    (c1 i64 id_lo)
-                    (c2 i64 id_hi)
-                    (c3 i64 1146703429)
-                    (k0 i64 k0_init)
-                    (k1 i64 k1_init)
-                    (rd i64 0))
-                (while (< rd 10)
-                  (let* ((p0 i64 (* 3528531795 c0))
-                         (p1 i64 (* 3449720151 c2))
-                         (lo0 i64 (bit-and p0 4294967295))
-                         (hi0 i64 (bit-and (shr p0 32) 4294967295))
-                         (lo1 i64 (bit-and p1 4294967295))
-                         (hi1 i64 (bit-and (shr p1 32) 4294967295)))
-                    (set! c0 (bit-xor (bit-xor hi1 c1) k0))
-                    (set! c1 lo1)
-                    (set! c2 (bit-xor (bit-xor hi0 c3) k1))
-                    (set! c3 lo0)
-                    (set! k0 (bit-and (+ k0 2654435769) 4294967295))
-                    (set! k1 (bit-and (+ k1 3144134277) 4294967295)))
-                  (set! rd (+ rd 1)))
-                (let ((base i64 (+ row_off (* col esz))))
-                  (call-leaf de_store_philox_elem weights base dtype c0 scale_f32)
-                  (if (< (+ col 1) dim)
-                    (call-leaf de_store_philox_elem weights (+ base esz) dtype c1 scale_f32))
+    ;; Initializes dim elements at byte row_off using Philox-4x32-10 matching lib/ml/dyn_emb.aln bit-for-bit. The
+    ;; caller checked that weights holds the row. Only the low 32 bits of c1, c3, k0 and k1 count, so they are masked
+    ;; where they are used. Returns 1.
+    (def- de_philox_row ((weights (slice u8 mut)) (tab (slice u8)) (slot i64) (key i64)) -> i64
+      (let* ((dim i64 (field-get DeTab dim tab 0))
+            (dtype i64 (field-get DeTab dtype tab 0))
+            (seed i64 (field-get DeTab seed tab 0))
+            (scale_f32 i64 (field-get DeTab scale_bits tab 0))
+            (esz i64 (if (= dtype 0) 4 2))
+            (row_off i64 (* (* slot dim) esz))
+            (k0_init i64 (bit-and seed 4294967295))
+            (k1_init i64 (shr seed 32))
+            (id_lo i64 (bit-and key 4294967295))
+            (id_hi i64 (shr key 32))
+            (col i64 0))
+        (while (< col dim)
+          (let ((c0 i64 (bit-and (shr col 2) 4294967295))
+                (c1 i64 id_lo)
+                (c2 i64 id_hi)
+                (c3 i64 1146703429)
+                (k0 i64 k0_init)
+                (k1 i64 k1_init)
+                (rd i64 0))
+            (while (< rd 10)
+              (let ((p0 i64 (* 3528531795 c0)) (p1 i64 (* 3449720151 c2)))
+                (set! c0 (bit-xor (shr p1 32) (bit-and (bit-xor c1 k0) 4294967295)))
+                (set! c2 (bit-xor (shr p0 32) (bit-and (bit-xor c3 k1) 4294967295)))
+                (set! c1 p1)
+                (set! c3 p0))
+              (set! k0 (+ k0 2654435769))
+              (set! k1 (+ k1 3144134277))
+              (set! rd (+ rd 1)))
+            (let ((base i64 (+ row_off (* col esz))))
+              (call-leaf de_store_philox_elem weights base dtype c0 scale_f32)
+              (if (< (+ col 1) dim)
+                (progn
+                  (call-leaf de_store_philox_elem weights (+ base esz) dtype c1 scale_f32)
                   (if (< (+ col 2) dim)
-                    (call-leaf de_store_philox_elem weights (+ base (* 2 esz)) dtype c2 scale_f32))
-                  (if (< (+ col 3) dim)
-                    (call-leaf de_store_philox_elem weights (+ base (* 3 esz)) dtype c3 scale_f32))))
-              (set! col (+ col 4)))
-            (return 1)))))
+                    (progn
+                      (call-leaf de_store_philox_elem weights (+ base (* 2 esz)) dtype c2 scale_f32)
+                      (if (< (+ col 3) dim)
+                        (call-leaf de_store_philox_elem weights (+ base (* 3 esz)) dtype c3 scale_f32))))))))
+          (set! col (+ col 4)))
+        (return 1)))))
 
-    ;; Validates DYN_EMB_CREATE args & computes overflow-safe allocation sizes into DeCreatePlan.
+;; DYN_EMB_CREATE planner and bag-offset validator.
+(def xa-de-plan-src ()
+  '(
+    ;; Plans a new table from the max_rows, dim, dtype, policy and scale_bits (binary64) fields of tab. Fills in
+    ;; w_bytes, ht_cap, total_bytes, exact_bytes, empty LRU links and the binary32 scale_bits, or leaves tab alone on error.
     ;; Returns 0 ok, 1 ERR_INVALID_ARG(cuda), 2 ERR_INVALID_ARG(args), 3 ERR_RANGE(w_bytes),
     ;; 4 ERR_RANGE(ht_cap), 5 ERR_RANGE(total_bytes).
-    (def de_as_plan_create ((req (slice u8)) (out (slice u8 mut))) -> i64
-      (if (or (< (len req) (sizeof DeCreateReq)) (< (len out) (sizeof DeCreatePlan))) (return 2))
-      (let* ((is_cuda i64 (field-get DeCreateReq is_cuda req 0))
-             (max_rows i64 (field-get DeCreateReq max_rows req 0))
-             (dim i64 (field-get DeCreateReq dim req 0))
-             (dtype i64 (field-get DeCreateReq dtype req 0))
-             (policy i64 (field-get DeCreateReq evict_policy req 0))
-             (s_bits i64 (field-get DeCreateReq init_scale_bits req 0)))
-        (if (!= is_cuda 0) (progn (field-put! DeCreatePlan err_code out 0 1) (return 1)))
+    (def de_as_tab_init ((tab (slice u8 mut)) (is_cuda i64)) -> i64
+      (if (!= is_cuda 0) (return 1))
+      (if (< (len tab) (sizeof DeTab)) (return 2))
+      (let* ((max_rows i64 (field-get DeTab max_rows tab 0))
+             (dim i64 (field-get DeTab dim tab 0))
+             (dtype i64 (field-get DeTab dtype tab 0))
+             (policy i64 (field-get DeTab policy tab 0))
+             (s_bits i64 (field-get DeTab scale_bits tab 0)))
         (if (or (<= max_rows 0) (> max_rows 536870912)
                 (<= dim 0) (> dim 65536)
                 (and (!= dtype 0) (!= dtype 8))
                 (and (!= policy 0) (!= policy 1))
                 (= (call-leaf de_f64_in_0_fltmax s_bits) 0))
-          (progn (field-put! DeCreatePlan err_code out 0 2) (return 2)))
-        (let ((esz i64 (if (= dtype 0) 4 2)))
-          (if (!= (umulh max_rows dim) 0) (progn (field-put! DeCreatePlan err_code out 0 3) (return 3)))
-          (let ((tot_elems i64 (* max_rows dim)))
-            (if (!= (umulh tot_elems esz) 0) (progn (field-put! DeCreatePlan err_code out 0 3) (return 3)))
-            (let ((w_bytes i64 (* tot_elems esz)))
-              (if (u> w_bytes 68719476736) (progn (field-put! DeCreatePlan err_code out 0 3) (return 3)))
-              (if (u> max_rows 536870912) (progn (field-put! DeCreatePlan err_code out 0 4) (return 4)))
-              (let ((min_ht i64 (shl max_rows 1))
-                    (ht_cap i64 16))
-                (if (u> min_ht 1073741824) (progn (field-put! DeCreatePlan err_code out 0 4) (return 4)))
-                (while (u< ht_cap min_ht) (set! ht_cap (shl ht_cap 1)))
-                (let* ((w_alloc0 i64 (bit-and (+ w_bytes 63) -64))
-                       (w_alloc i64 (if (= w_alloc0 0) 64 w_alloc0))
-                       ;; per_row_meta: float(4) + int64(8) + 2*uint64(16) + 2*int32(8) = 36 B for both LRU & LFU.
-                       (per_row i64 36))
-                  (if (or (!= (umulh max_rows per_row) 0) (!= (umulh ht_cap 12) 0))
-                    (progn (field-put! DeCreatePlan err_code out 0 5) (return 5)))
-                  (let* ((row_m i64 (* max_rows per_row))
-                         (ht_m i64 (* ht_cap 12))
-                         (meta_b i64 (+ row_m ht_m))
-                         (tot_b i64 (+ w_alloc meta_b)))
-                    (if (or (u< meta_b row_m) (u< tot_b w_alloc)
-                            (u> meta_b 17179869184) (u> tot_b 68719476736))
-                      (progn (field-put! DeCreatePlan err_code out 0 5) (return 5)))
-                    (field-put! DeCreatePlan err_code out 0 0)
-                    (field-put! DeCreatePlan w_bytes out 0 w_bytes)
-                    (field-put! DeCreatePlan w_alloc out 0 w_alloc)
-                    (field-put! DeCreatePlan ht_cap out 0 ht_cap)
-                    (field-put! DeCreatePlan meta_bytes out 0 meta_b)
-                    (field-put! DeCreatePlan total_bytes out 0 tot_b)
-                    (field-put! DeCreatePlan scale_f32_bits out 0 (call-leaf de_f64_to_f32_rne s_bits))
-                    (return 0)))))))))
+          (return 2))
+        ;; max_rows <= 2^29 and dim <= 2^16 bound every product below by 2^47.
+        (let ((w_bytes i64 (* (* max_rows dim) (if (= dtype 0) 4 2)))
+              (min_ht i64 (shl max_rows 1))
+              (ht_cap i64 16))
+          (if (> w_bytes 68719476736) (return 3))
+          (if (> min_ht 1073741824) (return 4))
+          (while (< ht_cap min_ht) (set! ht_cap (shl ht_cap 1)))
+          ;; Per row: float(4) + int64(8) + 2*uint64(16) + 2*int32(8) = 36 B for both LRU and LFU.
+          (let* ((meta_b i64 (+ (* max_rows 36) (* ht_cap 12)))
+                 (tot_b i64 (+ (bit-and (+ w_bytes 63) -64) meta_b)))
+            (if (or (> meta_b 17179869184) (> tot_b 68719476736)) (return 5))
+            (field-put! DeTab w_bytes tab 0 w_bytes)
+            (field-put! DeTab ht_cap tab 0 ht_cap)
+            (field-put! DeTab total_bytes tab 0 tot_b)
+            (field-put! DeTab exact_bytes tab 0 (+ w_bytes meta_b))
+            (field-put! DeTab scale_bits tab 0 (call-leaf de_f64_to_f32_rne s_bits))
+            (field-put! DeTab head tab 0 -1)
+            (field-put! DeTab tail tab 0 -1)
+            (return 0)))))
 
     ;; Validates monotonic bag offsets in [0, ids_numel]; writes (B, off0, nnz) into DeBagOut.
     ;; Returns 0 ok, 1 offs_numel < 1, 2 offsets[0] out of range, 3 non-monotonic/out of range.
@@ -522,31 +463,31 @@
               (field-put! DeBagOut nnz out 0 (- prev off0))
               (return 0))))))))
 
-;; DYN_EMB_BWD_ADAGRAD planner, 12-byte/bucket active-row dedup, and policy/verb matchers.
+;; Backward planning, dispatch matchers, and table check and insert.
 (def xa-de-ops-b-src ()
+  (append (xa-de-bwd-src) (xa-de-verb-src) (xa-de-table-src)))
+
+;; DYN_EMB_BWD_ADAGRAD planner and 12-byte/bucket active-row dedup.
+(def xa-de-bwd-src ()
   '(
-    ;; Validates DYN_EMB_BWD_ADAGRAD scalars, dout size, and active-row hash scratch sizing.
-    ;; When req.b_cnt < 0, validates only pre-bag scalar/dout args (0/1/2) to preserve exact error precedence.
+    ;; Validates DYN_EMB_BWD_ADAGRAD against table tab and sizes its scratch. hyper holds the binary64 lr, eps and wd.
+    ;; dout_f32 is 1 iff dout is a CPU f32 tensor. b_cnt < 0 checks only the arguments that precede bag validation
+    ;; (0/1/2), to preserve exact error precedence.
     ;; Returns 0 ok, 1 bad args, 2 bad narrowed args, 3 dout size mismatch, 4 scratch overflow, 5 empty no-op.
-    (def de_as_plan_bwd ((req (slice u8)) (out (slice u8 mut))) -> i64
-      (if (or (< (len req) (sizeof DeBwdReq)) (< (len out) (sizeof DeBwdPlan))) (return 1))
-      (let* ((is_cuda i64 (field-get DeBwdReq is_cuda req 0))
-             (ddt i64 (field-get DeBwdReq dout_dtype req 0))
-             (dnum i64 (field-get DeBwdReq dout_numel req 0))
-             (mode i64 (field-get DeBwdReq mode req 0))
-             (lr_b i64 (field-get DeBwdReq lr_bits req 0))
-             (eps_b i64 (field-get DeBwdReq eps_bits req 0))
-             (wd_b i64 (field-get DeBwdReq wd_bits req 0))
-             (b_cnt i64 (field-get DeBwdReq b_cnt req 0))
-             (nnz i64 (field-get DeBwdReq nnz req 0))
-             (dim i64 (field-get DeBwdReq dim req 0))
-             (tsize i64 (field-get DeBwdReq table_size req 0)))
-        (if (or (!= is_cuda 0) (!= ddt 0) (and (!= mode 0) (!= mode 1))
+    (def de_as_tab_plan_bwd ((tab (slice u8)) (hyper (slice u8)) (dout_f32 i64) (dout_numel i64) (mode i64)
+                             (b_cnt i64) (nnz i64) (out (slice u8 mut))) -> i64
+      (if (or (< (len tab) (sizeof DeTab)) (< (len hyper) 24) (< (len out) (sizeof DeBwdPlan))) (return 1))
+      (let* ((lr_b i64 (load-u64 hyper 0))
+             (eps_b i64 (load-u64 hyper 8))
+             (wd_b i64 (load-u64 hyper 16))
+             (dim i64 (field-get DeTab dim tab 0))
+             (tsize i64 (field-get DeTab size tab 0)))
+        (if (or (!= dout_f32 1) (and (!= mode 0) (!= mode 1))
                 (= (call-leaf de_f64_in_0_fltmax lr_b) 0)
                 (= (call-leaf de_f64_in_0_fltmax eps_b) 0)
                 (= (bit-and eps_b 9223372036854775807) 0)
                 (= (call-leaf de_f64_in_0_fltmax wd_b) 0))
-          (progn (field-put! DeBwdPlan err_code out 0 1) (return 1)))
+          (return 1))
         (let* ((lrf i64 (call-leaf de_f64_to_f32_rne lr_b))
                (epsf i64 (call-leaf de_f64_to_f32_rne eps_b))
                (wdf i64 (call-leaf de_f64_to_f32_rne wd_b))
@@ -556,63 +497,84 @@
           (if (or (>= lrm 2139095040) (and (!= (bit-and lrf 2147483648) 0) (!= lrm 0))
                   (>= epsm 2139095040) (= epsm 0) (!= (bit-and epsf 2147483648) 0)
                   (>= wdm 2139095040) (and (!= (bit-and wdf 2147483648) 0) (!= wdm 0)))
-            (progn (field-put! DeBwdPlan err_code out 0 2) (return 2)))
+            (return 2))
           (field-put! DeBwdPlan lrf_bits out 0 lrf)
           (field-put! DeBwdPlan epsf_bits out 0 epsf)
           (field-put! DeBwdPlan wdf_bits out 0 wdf)
-          (if (< b_cnt 0)
-            (progn (field-put! DeBwdPlan err_code out 0 0) (return 0)))
-          (if (or (< dim 0) (!= (umulh b_cnt dim) 0))
-            (progn (field-put! DeBwdPlan err_code out 0 3) (return 3)))
+          (if (< b_cnt 0) (return 0))
+          (if (or (< dim 0) (!= (umulh b_cnt dim) 0)) (return 3))
           (let ((need i64 (* b_cnt dim)))
-            (if (or (< need 0) (< dnum need))
-              (progn (field-put! DeBwdPlan err_code out 0 3) (return 3)))
-            (if (or (= nnz 0) (= b_cnt 0) (= tsize 0))
-              (progn (field-put! DeBwdPlan err_code out 0 5) (return 5)))
+            (if (or (< need 0) (< dout_numel need)) (return 3))
+            (if (or (= nnz 0) (= b_cnt 0) (= tsize 0)) (return 5))
             (let ((cap_act i64 (if (< nnz tsize) nnz tsize)))
-              (if (or (< cap_act 0) (u> cap_act 536870912) (!= (umulh cap_act dim) 0))
-                (progn (field-put! DeBwdPlan err_code out 0 4) (return 4)))
-              (let ((min_ht i64 (shl cap_act 1))
-                    (ht_cap i64 16))
-                (if (u> min_ht 1073741824)
-                  (progn (field-put! DeBwdPlan err_code out 0 4) (return 4)))
-                (while (u< ht_cap min_ht) (set! ht_cap (shl ht_cap 1)))
-                (field-put! DeBwdPlan err_code out 0 0)
+              (if (or (< cap_act 0) (> cap_act 536870912) (!= (umulh cap_act dim) 0)) (return 4))
+              (let ((ht_cap i64 16))
+                (while (< ht_cap (shl cap_act 1)) (set! ht_cap (shl ht_cap 1)))
                 (field-put! DeBwdPlan cap_act out 0 cap_act)
                 (field-put! DeBwdPlan ht_cap out 0 ht_cap)
                 (field-put! DeBwdPlan grad_elems out 0 (* cap_act dim))
                 (return 0)))))))
 
-    ;; Deduplicates active row slot sl in split-layout 12 B/bucket scratch ht:
-    ;; ht[0..ht_cap*4) = int32_t ht_sl (memset 0xFF), ht[ht_cap*4..ht_cap*12) = int64_t ht_act.
-    ;; Sets req.is_new to 1 if newly inserted and returns act_idx >= 0, or -1 on error.
-    (def de_as_bwd_dedup_slot ((ht (slice u8 mut)) (active_slots (slice u8 mut)) (req (slice u8 mut))) -> i64
-      (if (or (< (len ht) 0) (< (len active_slots) 0) (< (len req) (sizeof DeDedupReq))) (return -1))
-      (let* ((ht_mask i64 (field-get DeDedupReq ht_mask req 0))
-             (sl i64 (field-get DeDedupReq sl req 0))
-             (n_act i64 (field-get DeDedupReq n_act req 0))
-             (ht_cap i64 (+ ht_mask 1))
-             (act_base i64 (shl ht_cap 2)))
-        (field-put! DeDedupReq is_new req 0 0)
-        (if (or (< ht_mask 0) (> ht_mask 1073741823) (!= (bit-and ht_mask ht_cap) 0)
-                (< sl 0) (>= sl 536870912) (< n_act 0) (u> n_act 1073741823) (< (len ht) (* ht_cap 12)))
+    ;; Finds or adds live slot sl in the active-row set of a backward pass. ht is ht_cap (a power of two) i32 slots
+    ;; (memset 0xFF), then ht_cap i64 active indices. Returns 2 * index, plus 1 if sl is new at index n_act, or -1 on
+    ;; bad bounds, a corrupt entry, or when active_slots is full.
+    (def de_as_dedup ((ht (slice u8 mut)) (active_slots (slice u8 mut)) (ht_mask i64) (sl i64) (n_act i64)) -> i64
+      (let ((h i64 (bit-and (call-leaf de_hash64 sl) ht_mask)) (idx_base i64 (shl (+ ht_mask 1) 2)) (left i64 ht_mask))
+        (if (or (u> ht_mask 1073741823) (!= (bit-and ht_mask (+ ht_mask 1)) 0) (u>= sl 536870912)
+                (u>= n_act 536870912) (< (len ht) (* (+ ht_mask 1) 12)))
           (return -1))
-        (let ((h i64 (bit-and (call-leaf de_as_hash64 sl) ht_mask))
-              (probes i64 0))
-          (while (<= probes ht_mask)
-            (let ((cur i64 (call-leaf ml_sext32 (load-u32 ht (shl h 2)))))
-              (if (= cur sl) (return (load-u64 ht (+ act_base (shl h 3)))))
-              (if (< cur 0)
-                (progn
-                  (if (< (len active_slots) (shl (+ n_act 1) 2)) (return -1))
-                  (put-u32! ht (shl h 2) (bit-and sl 4294967295))
-                  (put-u64! ht (+ act_base (shl h 3)) n_act)
-                  (put-u32! active_slots (shl n_act 2) (bit-and sl 4294967295))
-                  (field-put! DeDedupReq is_new req 0 1)
-                  (return n_act))))
-            (set! h (bit-and (+ h 1) ht_mask))
-            (set! probes (+ probes 1)))
-          (return -1))))
+        (while (>= left 0)
+          (let ((cur i64 (load-u32 ht (shl h 2))))
+            (if (= cur sl)
+              (let ((idx i64 (load-u64 ht (+ idx_base (shl h 3)))))
+                (return (if (u< idx n_act) (shl idx 1) -1))))
+            (if (>= cur 2147483648)
+              (progn
+                (if (< (len active_slots) (shl (+ n_act 1) 2)) (return -1))
+                (put-u32! ht (shl h 2) sl)
+                (put-u64! ht (+ idx_base (shl h 3)) n_act)
+                (put-u32! active_slots (shl n_act 2) sl)
+                (return (+ (shl n_act 1) 1)))))
+          (set! h (bit-and (+ h 1) ht_mask))
+          (set! left (- left 1)))
+        (return -1)))))
+
+;; DYN_EMB_STATS reply, eviction policy and DYN_EMB_* verb matchers.
+(def xa-de-verb-src ()
+  '(
+    ;; Writes the NUL-terminated reply "size=N cap=N hits=N misses=N inserts=N evictions=N" of table tab. The labels
+    ;; are little-endian ASCII words. Returns its length, at most 164, or -1 if out has less than 192 bytes.
+    (def de_as_fmt_stats ((tab (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len tab) (sizeof DeTab)) (< (len out) 192)) (return -1))
+      (let ((p i64 0))
+        ;; size=
+        (put-u64! out p 263695526259)
+        (set! p (+ p 5))
+        (set! p (+ p (call-leaf ml_fmt_u64_at out p (field-get DeTab size tab 0))))
+        ;; cap=
+        (put-u64! out p 263878435616)
+        (set! p (+ p 5))
+        (set! p (+ p (call-leaf ml_fmt_u64_at out p (field-get DeTab max_rows tab 0))))
+        ;; hits=
+        (put-u64! out p 67566083598368)
+        (set! p (+ p 6))
+        (set! p (+ p (call-leaf ml_fmt_u64_at out p (field-get DeTab hits tab 0))))
+        ;; misses=
+        (put-u64! out p 4427994405167263008)
+        (set! p (+ p 8))
+        (set! p (+ p (call-leaf ml_fmt_u64_at out p (field-get DeTab misses tab 0))))
+        ;; inserts=
+        (put-u64! out p 8319400191714027808)
+        (put-u32! out (+ p 8) 61)
+        (set! p (+ p 9))
+        (set! p (+ p (call-leaf ml_fmt_u64_at out p (field-get DeTab inserts tab 0))))
+        ;; evictions=
+        (put-u64! out p 8028075781084570912)
+        (put-u32! out (+ p 8) 4027246)
+        (set! p (+ p 11))
+        (set! p (+ p (call-leaf ml_fmt_u64_at out p (field-get DeTab evictions tab 0))))
+        (put! out p 0)
+        (return p)))
 
     ;; Parses eviction policy token: "lru" -> 0, "lfu" -> 1, else -1.
     (def de_as_parse_policy ((s (slice u8))) -> i64
@@ -643,3 +605,71 @@
                              (= (load-u16 verb 16) 16722) (= (at verb 18) 68))
                       3 -1)))
           (return -1))))))
+
+;; Table check and insert. C loops over the ids, since it reads each row before the next insert may evict it.
+(def xa-de-table-src ()
+  '(
+    ;; Returns 1 iff tab is a table that create can make and the leaves below can use: shape, hash and weight sizes as
+    ;; de_as_tab_init sets them, at most max_rows live rows, and an LRU list with no ends when empty and two live ones
+    ;; otherwise. Call it once per operation, before the leaves below, which then keep it true.
+    (def de_as_tab_ok ((tab (slice u8))) -> i64
+      (if (< (len tab) (sizeof DeTab)) (return 0))
+      (let ((max_rows i64 (field-get DeTab max_rows tab 0)) (dim i64 (field-get DeTab dim tab 0))
+            (dtype i64 (field-get DeTab dtype tab 0)) (ht_cap i64 (field-get DeTab ht_cap tab 0))
+            (size i64 (field-get DeTab size tab 0)) (policy i64 (field-get DeTab policy tab 0)))
+        (if (or (u>= (- max_rows 1) 536870912) (u>= (- dim 1) 65536) (u> size max_rows) (u> policy 1)) (return 0))
+        ;; The least power of two that is at least 16 and 2 * max_rows. The rows and ids below are bounded by it.
+        (if (or (< ht_cap (shl max_rows 1)) (< ht_cap 16) (!= (bit-and ht_cap (- ht_cap 1)) 0)
+                (and (> ht_cap 16) (>= ht_cap (shl max_rows 2))))
+          (return 0))
+        (if (!= (field-get DeTab w_bytes tab 0) (* (* max_rows dim) (if (= dtype 0) 4 2))) (return 0))
+        (if (and (!= dtype 0) (!= dtype 8)) (return 0))
+        ;; Fields that were damaged together, such as rows and dim swapped, still have to add up to the sizes that
+        ;; create recorded, rounded and not. Its limits on them are not checked again.
+        (let ((w_bytes i64 (field-get DeTab w_bytes tab 0)) (meta_b i64 (+ (* max_rows 36) (* ht_cap 12))))
+          (if (or (!= (field-get DeTab exact_bytes tab 0) (+ w_bytes meta_b))
+                  (!= (field-get DeTab total_bytes tab 0) (+ (bit-and (+ w_bytes 63) -64) meta_b)))
+            (return 0)))
+        (if (= policy 1) (return 1))
+        (let ((head i64 (field-get DeTab head tab 0)) (tail i64 (field-get DeTab tail tab 0)))
+          (if (= size 0) (return (if (= (bit-and head tail) -1) 1 0)))
+          (return (if (and (u< head size) (u< tail size)) 1 0)))))
+
+    ;; Gives an absent key a row: the next unused one, or in a full table the LRU tail or the LFU heap root. at is the
+    ;; empty bucket that ended the probe for key. Initializes the row when init != 0. Returns the slot, or -2 on a
+    ;; corrupt table. A full table reuses a row at once, so the caller reads each row before the next insert.
+    (def de_as_insert ((tab (slice u8 mut)) (rows (slice u8 mut)) (slot_keys (slice u8 mut))
+                       (ht_keys (slice u8 mut)) (ht_slots (slice u8 mut))
+                       (weights (slice u8 mut)) (key i64) (at i64) (init i64)) -> i64
+      ;; Before anything is written: weights holds max_rows rows, since de_as_tab_ok checked w_bytes. C passes w_bytes
+      ;; as the length, so there the second test cannot fail. It protects direct callers.
+      (if (or (u>= at (field-get DeTab ht_cap tab 0)) (!= (len weights) (field-get DeTab w_bytes tab 0))) (return -2))
+      (let ((max_rows i64 (field-get DeTab max_rows tab 0)) (size i64 (field-get DeTab size tab 0))
+            (lfu i64 (field-get DeTab policy tab 0)) (pos i64 at) (slot i64 0))
+        (set! slot size)
+        (if (= size max_rows)
+          (let ((ht_mask i64 (- (field-get DeTab ht_cap tab 0) 1)))
+            (set! slot (if (= lfu 0) (field-get DeTab tail tab 0) (field-get DeRowMeta p1 rows 0)))
+            (if (u>= slot size) (return -2))
+            (if (= (call-leaf de_ht_delete ht_keys ht_slots ht_mask (load-u64 slot_keys (shl slot 3)) slot) 0)
+              (return -2))
+            ;; The delete left an empty bucket, maybe not at pos, so this probe ends. It is de_hash64 in line, to save a
+            ;; call per eviction.
+            (set! pos (* (bit-xor key (shr key 33)) -49064778989728563))
+            (set! pos (* (bit-xor pos (shr pos 33)) -4265267296055464877))
+            (set! pos (bit-and (bit-xor pos (shr pos 33)) ht_mask))
+            (while (< (load-u32 ht_slots (shl pos 2)) 2147483648) (set! pos (bit-and (+ pos 1) ht_mask)))
+            (field-put! DeTab evictions tab 0 (+ (field-get DeTab evictions tab 0) 1))
+            (field-put! DeRowMeta freq rows (* slot (sizeof DeRowMeta)) 0)))
+        (put-u64! ht_keys (shl pos 3) key)
+        (put-u32! ht_slots (shl pos 2) slot)
+        (put-u64! slot_keys (shl slot 3) key)
+        (field-put! DeTab inserts tab 0 (+ (field-get DeTab inserts tab 0) 1))
+        (if (= size max_rows)
+          (if (= (if (= lfu 0) (call-leaf de_as_use_lru tab rows slot) (call-leaf de_as_use_lfu tab rows slot)) 0)
+            (return -2))
+          (progn
+            (field-put! DeTab size tab 0 (+ size 1))
+            (if (= (call-leaf de_push tab rows slot) 0) (return -2))))
+        (if (!= init 0) (call-leaf de_philox_row weights tab slot key))
+        (return slot)))))

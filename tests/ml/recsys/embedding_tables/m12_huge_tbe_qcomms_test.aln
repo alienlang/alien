@@ -675,13 +675,109 @@
     (reverse acc)
     (scale-list-loop (cdr xs) k (cons (fx* (car xs) k) acc))))
 
-;; Runs Gate 2 covering all (dtype, policy, mode) combos, churn stress, and EPOCH lifecycle.
+;; Builds n keys that fit i32, starting with both i32 end points: about 700 distinct ones, in an order that repeats
+;; and evicts, and negative ones among them.
+(def- many-keys-loop ((i i64) (n i64) (step i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i n)
+    (reverse acc)
+    (let ((k (case (fxmod i 97)
+               (0 -2147483648)
+               (1 2147483647)
+               (2 0)
+               (else (fx- (fxmod (fx* i step) 700) 350)))))
+      (many-keys-loop (fx+ i 1) n step (cons k acc)))))
+
+;; Returns the first index where a and b, of equal length, differ, or -1.
+(def- first-diff-i64 ((a i64-vec) (b i64-vec) (i i64)) -> i64
+  (cond
+    ((fx>= i (i64-vec-len a)) -1)
+    ((fx= (i64-vec-ref a i) (i64-vec-ref b i)) (first-diff-i64 a b (fx+ i 1)))
+    (t i)))
+
+;; Runs calls of 2,600 ids each against the pure reference: a lookup that evicts, a backward pass and an import with
+;; repeated keys that evicts, with i32 and i64 ids that name the same rows, then compares the whole table. A second
+;; backward pass after it sees any Adagrad accumulator that an evicted or imported row wrongly kept. The first bag
+;; offset is not 0. The lookups that evict take one thread, the others resolve all ids first.
+(def- verify-dyn-emb-many! ((sess rt/RtSession) (policy sym)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((n 2600)
+         (dim 5)
+         (cfg (de/dyn-emb-config 300 dim 'f32 policy 0.0137 77))
+         (h (assert-ok "many-create" (dert/dyn-emb-create! sess cfg)))
+         (keys (many-keys-loop 0 n 7919 '()))
+         (keys2 (many-keys-loop 0 n 1237 '()))
+         (ids (i64-vec-from-list keys))
+         (offs (i64-vec-from-list (scale-list-loop (iota-list-loop 1 14 '()) 185 '())))
+         (h32 (assert-ok "up-many-32" (rt/rt-upload-i32 sess (i32-vec-from-list keys))))
+         (h64 (assert-ok "up-many-64" (rt/rt-upload-i64 sess ids)))
+         (hk2 (assert-ok "up-many-k2" (rt/rt-upload-i32 sess (i32-vec-from-list keys2))))
+         (ho (assert-ok "up-many-o" (rt/rt-upload-i64 sess offs)))
+         (dout (make-f32-pattern (fx* 13 dim) 0.15))
+         (hd (assert-ok "up-many-d" (rt/rt-upload-f32 sess dout)))
+         (flat (make-f32-pattern (fx* n dim) 0.3))
+         (hw (assert-ok "up-many-w" (rt/rt-upload-f32 sess flat)))
+         (r1 (de/dyn-emb-ref-lookup (de/dyn-emb-ref-create cfg) ids offs 'mean t))
+         (hl (assert-ok "many-lk" (dert/dyn-emb-lookup! sess h h32 ho 'mean t)))
+         (out (assert-ok "dl-many" (rt/rt-download-f32 sess hl)))
+         (st (assert-ok "many-st" (dert/dyn-emb-stats! sess h))))
+    (assert-f32-vec-exact "many-lookup" (cdr r1) out)
+    (assert-eq "many-lookup stats" (de/dyn-emb-ref-stats (car r1)) st)
+    (assert-true "many-lookup evicts" (fx> (de/dynembstats-evictions st) 1000))
+    (let* ((r2 (de/dyn-emb-ref-bwd-adagrad (car r1) dout ids offs 0.1 1.0e-5 0.01 'sum))
+           (n-act (assert-ok "many-bwd" (dert/dyn-emb-bwd-adagrad! sess h hd h64 ho 0.1 1.0e-5 0.01 'sum)))
+           (r3 (de/dyn-emb-ref-lookup (car r2) ids offs 'sum nil))
+           (hl3 (assert-ok "many-lk3" (dert/dyn-emb-lookup! sess h h64 ho 'sum nil)))
+           (out3 (assert-ok "dl-many3" (rt/rt-download-f32 sess hl3)))
+           (diff (max-abs-diff-f32 (cdr r3) out3))
+           (r4 (de/dyn-emb-ref-import (car r3) (i64-vec-from-list keys2) flat))
+           (n-imp (assert-ok "many-imp" (dert/dyn-emb-import! sess h hk2 hw)))
+           (st4 (assert-ok "many-st4" (dert/dyn-emb-stats! sess h)))
+           (r5 (many-second-backward! sess h r4 dout hd h64 ids offs ho))
+           (rx (de/dyn-emb-ref-export r5))
+           (hx (assert-ok "many-exp" (dert/dyn-emb-export! sess h)))
+           (xk (assert-ok "dl-many-xk" (rt/rt-download-i64 sess (car hx))))
+           (xw (assert-ok "dl-many-xw" (rt/rt-download-f32 sess (cdr hx))))
+           (xdiff (max-abs-diff-f32 (cdr rx) xw)))
+      (assert-eq "many-bwd active rows" (cdr r2) n-act)
+      (assert-true (cat "many-bwd weight parity diff=" (str diff)) (f64< diff 1.0e-4))
+      (assert-eq "many-import count" n n-imp)
+      (assert-eq "many-import stats" (de/dyn-emb-ref-stats r4) st4)
+      (assert-eq "many-export count" (i64-vec-len (car rx)) (i64-vec-len xk))
+      (assert-eq "many-export keys" -1 (first-diff-i64 (car rx) xk 0))
+      (assert-true (cat "many-export weight parity diff=" (str xdiff)) (f64< xdiff 1.0e-5))
+      (map-frees! sess (list h32 h64 hk2 ho hd hw hl hl3 (car hx) (cdr hx) h)))))
+
+;; A backward pass over the imported rows, a lookup that evicts some of them, and a backward pass over the new rows.
+;; Returns the reference after all three.
+(def- many-second-backward! ((sess rt/RtSession) (h i64) (ref any) (dout f32-vec) (hd i64) (h64 i64) (ids i64-vec)
+                             (offs i64-vec) (ho i64)) -> any (!io !net !try)
+  (let* ((r1 (de/dyn-emb-ref-bwd-adagrad ref dout ids offs 0.1 1.0e-5 0.01 'sum))
+         (n1 (assert-ok "many-bwd1" (dert/dyn-emb-bwd-adagrad! sess h hd h64 ho 0.1 1.0e-5 0.01 'sum)))
+         (r2 (de/dyn-emb-ref-lookup (car r1) ids offs 'sum t))
+         (hl (assert-ok "many-lk5" (dert/dyn-emb-lookup! sess h h64 ho 'sum t)))
+         (r3 (de/dyn-emb-ref-bwd-adagrad (car r2) dout ids offs 0.1 1.0e-5 0.01 'sum))
+         (n3 (assert-ok "many-bwd3" (dert/dyn-emb-bwd-adagrad! sess h hd h64 ho 0.1 1.0e-5 0.01 'sum))))
+    (assert-eq "many-bwd1 active rows" (cdr r1) n1)
+    (assert-eq "many-bwd3 active rows" (cdr r3) n3)
+    (assert-ok "many-free-lk5" (rt/rt-free sess hl))
+    (car r3)))
+
+;; Frees every handle in hs.
+(def- map-frees! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
+  (if (null hs)
+    t
+    (progn
+      (assert-ok "many-free" (rt/rt-free sess (car hs)))
+      (map-frees! sess (cdr hs)))))
+
+;; Runs Gate 2 covering all (dtype, policy, mode) combos, calls of many ids, churn stress, and EPOCH lifecycle.
 (def test-gate2-dyn-emb! (sess) (!io !fs !net !try)
   (print "[Gate 2] Collisionless dynamic hash-table embeddings (f32/bf16, LRU/LFU, bwd, export/import, epochs)...")
   (verify-dyn-emb-case! sess 'f32 'lru 'sum)
   (verify-dyn-emb-case! sess 'f32 'lfu 'mean)
   (verify-dyn-emb-case! sess 'bf16 'lru 'mean)
   (verify-dyn-emb-case! sess 'bf16 'lfu 'sum)
+  (verify-dyn-emb-many! sess 'lru)
+  (verify-dyn-emb-many! sess 'lfu)
 
   ;; Heavy churn stress (600 distinct keys through max_rows=16) verifying zero hash-chain corruption.
   (let* ((cfg (de/dyn-emb-config 16 32 'f32 'lru 0.1 99))
