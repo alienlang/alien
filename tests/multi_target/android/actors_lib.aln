@@ -1,4 +1,4 @@
-;;; tests/multi_target/android/actors_lib.aln -- stock-runtime Android --lib fixture behind actors_lib_host.c: OS-thread
+;;; tests/multi_target/android/actors_lib.aln -- stock-runtime Android --lib fixture behind actors_lib_host.aln: OS-thread
 ;;; actors spawned from the host thread (joinable, counted Bionic pthreads while the library is initialized) plus actors
 ;;; left parked in recv, which alien_lib_shutdown wakes, waits for and pthread_joins.
 

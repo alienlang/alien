@@ -1,7 +1,7 @@
 ;;; tests/multi_target/acr_lib_mobile/m4_cycle.aln -- one init -> green-actor workload (fanout, ping-pong, timers, TCP +
 ;;; AF_UNIX echo, dirty-I/O files) -> detach -> shutdown pass over the m4_lib.aln library, shared by m4_host.aln (dlopen)
-;;; and m4_linked.aln (linked by m4_caller.c). The library is given as a table of entry points in the order of
-;;; struct m4_api in m4_caller.c: init, detach, shutdown, fan, ping, tcp, timers, ux, file.
+;;; and m4_linked.aln. The library is given as a table of entry points in this order:
+;;; init, detach, shutdown, fan, ping, tcp, timers, ux, file.
 
 (module m4_cycle
   (import lib_host_util :as u)

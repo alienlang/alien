@@ -1,0 +1,26 @@
+;;; Linked host for the stock Android actor library. QEMU user-mode can take up to a second to retire joined threads.
+
+(import lib_host_util :as u)
+
+(extern-c lib-init "lh_addr_alien_lib_init" () -> c-ptr)
+(extern-c lib-detach "lh_addr_alien_lib_thread_detach" () -> c-ptr)
+(extern-c lib-shutdown "lh_addr_alien_lib_shutdown" () -> c-ptr)
+(extern-c fan "lh_addr_gl_fan" () -> c-ptr)
+(extern-c parked "lh_addr_gl_parked" () -> c-ptr)
+
+;; Fan out, leave actors parked, and check that shutdown joins them all.
+(def- check () -> bool (!io !ffi !fs-ro)
+  (let* ((base (u/threads 0))
+         (_i (if (= (u/life (lib-init)) 0) t (error "init failed")))
+         (f (u/call1 (fan) 32))
+         (p (u/call1 (parked) 4))
+         (d (u/life (lib-detach)))
+         (s (u/life (lib-shutdown)))
+         (after (u/settle 0 base 200 5000)))
+    (print (cat "ACTLIB:fan=" (str f) " parked=" (str p) " detach=" (str d) " shutdown=" (str s)
+                " threads_base=" (str base) " threads_after=" (str after)))
+    (and (= f 10416) (= p 0) (= d 0) (= s 0) (> base 0) (= after base))))
+
+;; Linked as main.
+(def host-main () -> i64 (!io !ffi !fs-ro !try) (u/run "ACTLIB" (check)))
+(export-c "h_main" host-main () -> i32 :on-error 1)

@@ -1,0 +1,25 @@
+;;; Alien logic behind com.example.AlienBridge. The C interop probe supplies JNI entry points, pthread_once storage
+;;; and the liblog call. These exports also exercise the 12- and 16-word C calling conventions and a callback.
+
+(extern-c lib-init-once "and_jni_init_once" () -> i32)
+(extern-c log-init-error "and_jni_log_init_error" ((rc i32)) -> i32)
+(extern-c bridge "alien_android_bridge"
+  ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64) (i i64) (j i64) (k i64) (l i64)) -> i64)
+(extern-c sum16 "alien_android_sum16"
+  ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64) (i i64) (j i64) (k i64) (l i64)
+   (m i64) (n i64) (o i64) (p i64)) -> i64)
+
+;; Invoke the thunk that the library marshals into a C function pointer.
+(def apply2 ((f int) (x int) (y int)) -> int !ffi (call-c-fn (c-fn (i64 i64) -> i64) f x y))
+(export-c "and_c_apply2" apply2 ((f c-ptr) (x i64) (y i64)) -> i64 :on-error -1)
+
+;; Preserve the JNI compute error result and report an init failure to the platform logger.
+(def compute ((n i64)) -> i64 !ffi
+  (let ((rc (lib-init-once)))
+    (if (= rc 0) (bridge n 2 3 4 5 6 7 8 9 10 11 12) (progn (log-init-error rc) -1))))
+(export-c "and_jni_compute" compute ((n i64)) -> i64 :on-error -1)
+
+;; The second JNI entry shares the same one-time initialization.
+(def sum-words () -> i64 !ffi
+  (if (= (lib-init-once) 0) (sum16 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16) -1))
+(export-c "and_jni_sum16" sum-words () -> i64 :on-error -1)

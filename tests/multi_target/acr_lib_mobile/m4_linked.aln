@@ -1,11 +1,23 @@
-;;; tests/multi_target/acr_lib_mobile/m4_linked.aln -- the Alien half of m4_caller.c: one m4_cycle.aln pass over a library
-;;; linked into the executable, given the C caller's table of entry points.
+;;; Linked host for m4_lib.aln. The generated C99 interop probe supplies the table from the generated header.
 
 (import lib_host_util :as u)
 (import m4_cycle :as m)
 
-;; One cycle, plus the check u/run makes for whole hosts: no probe call may have returned past its checks.
-(def linked ((api int) (dir int)) -> bool (!io !ffi !fs-ro)
-  (u/prepare 4)
-  (let ((ok (m/cycle api 0 dir (m/baseline 0)))) (and ok (= (u/open-calls) 0))))
-(export-c "h_m4_linked" linked ((api c-ptr) (dir c-ptr)) -> bool :on-error nil)
+(extern-c header-api "m4_header_api" () -> c-ptr)
+(extern-c abi-version "m4_alien_abi_version" () -> u32)
+(extern-c lib-init "m4_alien_lib_init" () -> i32)
+(extern-c last-error "m4_alien_last_error" () -> c-ptr)
+
+;; Run one workload and confirm that re-init fails with an error after shutdown.
+(def- check ((dir str)) -> bool (!io !ffi !fs-ro)
+  (let* ((ok (and (not (= (abi-version) 0)) (m/cycle (header-api) 0 (u/cstr dir) (m/baseline 0))))
+         (again (lib-init))
+         (p (last-error))
+         (msg (u/text p)))
+    (print (cat "M4:reinit=" (str again) " " msg))
+    (and ok (= again -1) (not (= p 0)) (not (equal msg "")))))
+
+;; Linked as main.
+(def host-main ((argc i64) (argv int)) -> i64 (!io !ffi !fs-ro !try)
+  (u/run "M4" (check (u/arg argc argv 1 "/tmp"))))
+(export-c "h_main" host-main ((argc i32) (argv c-ptr)) -> i32 :on-error 1)
