@@ -1,6 +1,8 @@
 ;;; Pure codec regression suite: Bzip2 H1/EOB/limits, O(1) Wasm32 stack (64 ring wraps & 31-block XZ), golden wire digests, CRC64 references, and mutant killers.
 (import compress.bzip2 :as bz)
+(import compress.bzip2_bwt :as bwt)
 (import compress.bzip2_rle :as bzr)
+(import compress.bzip2_sort :as sort)
 (import compress.xz :as xz)
 (import compress.xz_wire :as xw)
 (import compress.lzma :as lz)
@@ -776,6 +778,113 @@
          (check-crc64-spans s 0 170 (xw/check-table 4) (xw/check-table32 4))
          (check-member-joins s))))
 
+;; Three-way comparison of the rotations of s starting at a and b, by at most left more bytes.
+(def- rotation-cmp ((s str) (a i64) (b i64) (left i64)) -> i64
+  (if (fx= left 0) 0
+    (let* ((n (len s)) (d (fx- (byte s (fxmod a n)) (byte s (fxmod b n)))))
+      (if (fx= d 0) (rotation-cmp s (fx+ a 1) (fx+ b 1) (fx- left 1)) d))))
+
+;; Finds the next marked position after p, moving by step and wrapping at the block end.
+(def- next-mark ((marks str) (p i64) (step i64)) -> i64
+  (let ((q (fxmod (fx+ p step) (len marks)))) (if (fx= (byte marks q) 1) q (next-mark marks q step))))
+
+;; Marks the marked positions whose rotation sorts below both marked neighbors, as one SA-IS level picks its LMS suffixes.
+(def- valleys ((s str) (marks str) (i i64) (out !strbuf)) -> str
+  (let ((n (len s)))
+    (if (fx= i n) (strbuf-to-str out)
+      (valleys s marks (fx+ i 1)
+               (strbuf-push-byte! out (if (and (fx= (byte marks i) 1) (fx< (rotation-cmp s i (next-mark marks i 1) n) 0)
+                                               (fx< (rotation-cmp s i (next-mark marks i (fx- n 1)) n) 0)) 1 0))))))
+
+;; Lists the marks of each level until all marked rotations are equal.
+(def- mark-levels ((s str) (marks str)) -> (list str)
+  (let* ((n (len s)) (p (next-mark marks (fx- n 1) 1)))
+    (if (fx= (rotation-cmp s p (next-mark marks p 1) n) 0) nil
+      (let ((next (valleys s marks 0 (strbuf-new n)))) (cons next (mark-levels s next))))))
+
+;; Ranks position p among equal rotations: each level sorts it by the next LMS suffix, and the last one by position.
+(def- tie-rank ((levels (list str)) (p i64)) -> i64
+  (if (null levels) p (tie-rank (cdr levels) (next-mark (car levels) p 1))))
+
+;; Checks that order[0..n) holds every index in 0..n-1 exactly once.
+(def- permutation? ((order i32-vec) (i i64) (n i64) (seen !u8-vec)) -> bool
+  (if (fx= i n) t
+    (let ((p (i32-vec-ref order i)))
+      (if (and (fx>= p 0) (fx< p n) (fx= (u8-vec-ref seen p) 0))
+        (permutation? order (fx+ i 1) n (u8-vec-set seen p 1))
+        nil))))
+
+;; Checks each row against the one before it by plain rotation comparison, then by tie rank for equal rotations, and each
+;; packed entry against its byte and row.
+(def- rows-ok? ((s str) (plain i32-vec) (packed i32-vec) (i i64) (levels (list str))) -> bool
+  (let ((n (len s)))
+    (or (fx= i n)
+        (let* ((p (i32-vec-ref plain i)) (q (if (fx= i 0) p (i32-vec-ref plain (fx- i 1)))) (d (rotation-cmp s q p n)))
+          (and (fx= (i32-vec-ref packed i) (fxor (fxshl (byte s (fxmod (fx+ p (fx- n 1)) n)) 20) p))
+               (or (not (fx= p 0)) (fx= (i32-vec-ref packed n) i))
+               (or (fx= i 0) (fx< d 0) (and (fx= d 0) (fx< (tie-rank levels q) (tie-rank levels p))))
+               (rows-ok? s plain packed (fx+ i 1) levels))))))
+
+;; Sorts s into fresh and used buffers, then inverts its last column.
+(def- order-ok? ((s str)) -> bool
+  (let* ((n (len s)) (out (bwt/forward s)) (levels (mark-levels s (b/repeat-byte 1 n)))
+         (plain (sort/suffix-order-into s (i32-vec-make (fx+ n 18) 1610612735)))
+         (packed (sort/bwt-order-into s (i32-vec-make (fx+ n 25) 7)))
+         (fresh (sort/suffix-order s)))
+    (and (permutation? plain 0 n (u8-vec-make n 0))
+         (rows-ok? s plain packed 0 levels)
+         (permutation? fresh 0 n (u8-vec-make n 0))
+         (rows-ok? s fresh (sort/bwt-order s) 0 levels)
+         (equal (bwt/inverse (bwt/bwt-data out) (bwt/bwt-orig out)) s))))
+
+;; Writes code as n base-3 digits.
+(def- ternary ((code i64) (n i64) (out !strbuf)) -> str
+  (if (fx= n 0) (strbuf-to-str out)
+    (ternary (fx/ code 3) (fx- n 1) (strbuf-push-byte! out (fx+ 97 (fxmod code 3))))))
+
+;; Sorts every ternary string of n bytes.
+(def- all-ternary-ok? ((code i64) (lim i64) (n i64)) -> bool
+  (or (fx= code lim) (and (order-ok? (ternary code n (strbuf-new 8))) (all-ternary-ok? (fx+ code 1) lim n))))
+
+;; Joins two long words that differ in one late byte, in the order of the bits of code.
+(def- word-mix ((code i64) (n i64) (out !strbuf)) -> str
+  (if (fx= n 0) (strbuf-to-str out)
+    (word-mix (fxshr code 1) (fx- n 1) (strbuf-push-str! out (if (fx= (fxand code 1) 0) "abcdefghijkl" "abcdefghijmm")))))
+
+;; Sorts s rotated left by each amount in i..k, so equal LMS substrings also cross the block end.
+(def- rotations-ok? ((s str) (i i64) (k i64)) -> bool
+  (or (fx= i k) (and (order-ok? (cat (sub s i (len s)) (sub s 0 i))) (rotations-ok? s (fx+ i 1) k))))
+
+;; Pins cyclic order for all short ternary strings and for LMS substrings that are long, differ only past their first
+;; word, sit at the block end or repeat periodically, with every index present once and equal rotations in tie order.
+(def- check-cyclic-order () -> bool
+  (let ((run (b/repeat-byte 98 37)))
+    (and (all-ternary-ok? 0 3 1) (all-ternary-ok? 0 9 2) (all-ternary-ok? 0 81 4) (all-ternary-ok? 0 729 6) (all-ternary-ok? 0 2187 7)
+         (order-ok? (cat "a" run "a" run "a" run "c"))
+         (order-ok? (cat run "a" run "ca" run "ba" run))
+         (order-ok? (b/repeat-pattern "abcdefghijklmnoqabcdefghijklmnop" 330))
+         (order-ok? (b/repeat-pattern (cat "a" run "c") 390))
+         (order-ok? (b/repeat-pattern "ba" 301))
+         (rotations-ok? (b/repeat-pattern "abacabadab" 60) 0 10)
+         (rotations-ok? (word-mix 2899437 24 (strbuf-new 300)) 0 24)
+         (order-ok? (stress-payload 0 500 24680 (strbuf-new 2048))))))
+
+;; Compares the low bits kept by mask in two orders of n rows.
+(def- same-order? ((a i32-vec) (b i32-vec) (i i64) (n i64) (mask i64)) -> bool
+  (or (fx= i n)
+      (and (fx= (fxand (i32-vec-ref a i) mask) (i32-vec-ref b i)) (same-order? a b (fx+ i 1) n mask))))
+
+;; Checks bwt-order and forward around 2^20 bytes: the largest packed block, then plain rows once positions need 21 bits.
+(def- check-order-limit () -> bool
+  (let* ((over (prng-bytes 1048577 13579 (strbuf-new 1048577))) (full (sub over 0 1048576)) (run (b/repeat-byte 98 1048577))
+         (order (sort/suffix-order over)) (a (bwt/forward full)) (b (bwt/forward over)))
+    (and (permutation? order 0 1048577 (u8-vec-make 1048577 0))
+         (same-order? (sort/bwt-order over) order 0 1048577 -1)
+         (same-order? (sort/bwt-order run) (sort/suffix-order run) 0 1048577 -1)
+         (same-order? (sort/bwt-order full) (sort/suffix-order full) 0 1048576 1048575)
+         (equal (bwt/inverse (bwt/bwt-data a) (bwt/bwt-orig a)) full)
+         (equal (bwt/inverse (bwt/bwt-data b) (bwt/bwt-orig b)) over))))
+
 ;; Returns a stable marker when every regression and mutant-killer check passes.
 (def main () -> str
   (if (and (check-bzip2-eob-and-limits)
@@ -789,5 +898,7 @@
            (check-xz-par-mutants)
            (check-xz-par-r3)
            (check-flat-decoding)
-           (check-crc64-lanes))
+           (check-crc64-lanes)
+           (check-cyclic-order)
+           (check-order-limit))
     "BZIP2_XZ_REGRESS_OK" "BZIP2_XZ_REGRESS_FAILURE"))
