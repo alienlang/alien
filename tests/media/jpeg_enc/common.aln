@@ -1,0 +1,68 @@
+;;; JPEG encoder test common.
+
+(module jpeg_enc.common
+  (import result :as res)
+  (import image :as img)
+  (import jpeg :as jd)
+  (import jpeg_thumb :as jth)
+  (import jpeg_color :as jc)
+  (import jpeg_enc_geom :as eg)
+  (import jpeg_fdct :as fdct)
+  (import jpeg_enc :as je)
+  (import media_simd_helpers :as simd)
+
+  (export chk chk-err rng-next fill-rand-u8 make-rand-img make-grad-img)
+
+  ;; Fails with a clear message when condition ok is false.
+  (def chk ((ok bool) (msg str)) -> i64
+    (if ok 0 (error (cat "jpeg_enc_test FAIL: " msg))))
+
+  ;; Asserts that r is (res/Err want-msg).
+  (def chk-err ((r (res/Result str str)) (want str) (tag str)) -> i64
+    (match r
+      ((res/Ok _) (error (cat "jpeg_enc_test FAIL (" tag "): expected Err, got Ok")))
+      ((res/Err e) (chk (equal e want) (cat tag ": got '" e "', want '" want "'")))))
+
+  ;; Deterministic xorshift64* PRNG matching the Wave 10 holdout suite.
+  (def rng-next ((s i64)) -> i64
+    (let* ((a (fxxor s (fxshr s 12)))
+           (b (fxxor a (fxshl (fxand a 562949953421311) 11)))
+           (c (fxxor b (fxshr b 27))))
+      (fxand (fx+ (fx* c 2685821) 1) 1152921504606846975)))
+
+  ;; Fills a u8-vec of length n with deterministic PRNG bytes from seed.
+  (def fill-rand-u8 ((v !u8-vec) (i i64) (n i64) (s i64)) -> u8-vec
+    (if (fx>= i n) v (let ((ns (rng-next s))) (fill-rand-u8 (u8-vec-set v i (fxand ns 255)) (fx+ i 1) n ns))))
+
+  ;; Creates a deterministic RGB8 or Gray8 Image of size w x h using seed.
+  (def make-rand-img ((w i64) (h i64) (ch i64) (seed i64)) -> img/Image
+    (let ((u (fill-rand-u8 (u8-vec-make (fx* (fx* w h) ch) 0) 0 (fx* (fx* w h) ch) seed)))
+      (match (img/image-make w h ch 8 u)
+        ((res/Ok im) im)
+        ((res/Err e) (error (cat "make-rand-img: " e))))))
+
+  ;; Creates a deterministic smooth gradient + checkerboard Image for round-trip quality tests.
+  (def- fill-grad-loop ((v !u8-vec) (w i64) (h i64) (ch i64) (y i64) (x i64)) -> u8-vec
+    (cond
+      ((fx>= y h) v)
+      ((fx>= x w) (fill-grad-loop v w h ch (fx+ y 1) 0))
+      (t (let* ((idx (fx* (fx+ (fx* y w) x) ch))
+                (chk-b (if (fx= (fxand (fx+ (fxshr x 4) (fxshr y 4)) 1) 0) 16 -16))
+                (rv (fx+ 64 (fx+ (fx/ (fx* x 120) (if (fx> w 1) w 1)) chk-b)))
+                (gv (fx+ 64 (fx+ (fx/ (fx* y 120) (if (fx> h 1) h 1)) chk-b)))
+                (bv (fx+ 64 (fx+ (fx/ (fx* (fx+ x y) 60) (if (fx> (fx+ w h) 1) (fx+ w h) 1)) chk-b))))
+           (if (fx= ch 1)
+             (fill-grad-loop (u8-vec-set v idx rv) w h ch y (fx+ x 1))
+             (let* (((v1 !u8-vec) (u8-vec-set v idx rv))
+                    ((v2 !u8-vec) (u8-vec-set v1 (fx+ idx 1) gv)))
+               (fill-grad-loop (u8-vec-set v2 (fx+ idx 2) bv) w h ch y (fx+ x 1))))))))
+
+  ;; Builds a synthetic gradient+checkerboard Image of dimensions w x h x ch.
+  (def make-grad-img ((w i64) (h i64) (ch i64)) -> img/Image
+    (let ((u (fill-grad-loop (u8-vec-make (fx* (fx* w h) ch) 0) w h ch 0 0)))
+      (match (img/image-make w h ch 8 u)
+        ((res/Ok im) im)
+        ((res/Err e) (error (cat "make-grad-img: " e))))))
+
+  ;; ---------------------------------------------------------------------------
+)
