@@ -727,16 +727,31 @@
              (f (if (equal ln "") "" (car (s/split-char ln ",")))))
         (if (s/digits-p f) (int f) -1)))))
 
-;; Minimum wall-clock ms over `k` `-O2 --check-only` compiles of `p` (-1 on a failed compile).
-(def- chain-ms ((alien str) (p str) (k i64) (best i64)) -> i64 (!io !exec)
+;; Milliseconds of a GNU time `U S` line (user and system seconds with two decimals), or -1.
+(def- cpu-ms ((ln str)) -> i64
+  (let ((f (s/split-ws (s/replace-all ln "." ""))))
+    (if (and (fx= (len f) 2) (s/digits-p (at f 0)) (s/digits-p (at f 1))) (fx* 10 (fx+ (int (at f 0)) (int (at f 1)))) -1)))
+
+;; One `-O2 --check-only` compile of `p` in ms: CPU time under GNU time `tm`, which waiting for a core on a busy host does
+;; not inflate, else wall-clock time; -1 on a failed compile.
+(def- chain-ms1 ((tm (? str)) (alien str) (p str)) -> i64 (!io !exec)
+  (let* ((cmd (list "timeout" "300" alien "-O2" "--check-only" "--file" p))
+         (t0 (sys-time-ns))
+         (r (sh/exec-cmd (if (null tm) cmd (append (list tm "-q" "-f" "%U %S" "--") cmd)) ""))
+         (ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+    (cond
+      ((not (fx= (at r 0) 0)) -1)
+      ((null tm) ms)
+      (t (cpu-ms (car (reverse (s/split-lines (s/rstrip-nl (at r 2))))))))))
+
+;; Minimum ms `(m1 . m4)` over `k` alternating compiles of `p1` and `p4` (-1 for a program that failed to compile).
+(def- chain-ms ((tm (? str)) (alien str) (p1 str) (p4 str) (k i64) (m1 i64) (m4 i64)) -> (pair i64 i64) (!io !exec)
   (if (fx<= k 0)
-    best
-    (let* ((t0 (sys-time-ns))
-           (r (sh/exec-cmd (list "timeout" "300" alien "-O2" "--check-only" "--file" p) ""))
-           (ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
-      (if (not (fx= (at r 0) 0))
-        -1
-        (chain-ms alien p (fx- k 1) (if (or (fx< best 0) (fx< ms best)) ms best))))))
+    (cons m1 m4)
+    (let ((a (chain-ms1 tm alien p1)) (b (chain-ms1 tm alien p4)))
+      (if (or (fx< a 0) (fx< b 0))
+        (cons a b)
+        (chain-ms tm alien p1 p4 (fx- k 1) (if (or (fx< m1 0) (fx< a m1)) a m1) (if (or (fx< m4 0) (fx< b m4)) b m4))))))
 
 ;; Return-spec worklist Big-O: an -O2 compile of a 2000-hop tail-call forwarder chain costs at
 ;; most 6x the 500-hop one (the round-based spec fixpoint was O(N^2), ~7.7x); it prints 301.
@@ -754,7 +769,7 @@
                        (cat "bigo: -O2 forwarder chain N=500 -> " (str i1) "i, N=2000 -> "
                             (str i4) "i (<= 6x)")
                        (cat "i500=" (str i1) " i2000=" (str i4)))
-               (let ((m1 (chain-ms alien p1 3 -1)) (m4 (chain-ms alien p4 3 -1)))
+               (let* ((mm (chain-ms (sh/find-gnu-time) alien p1 p4 7 -1 -1)) (m1 (car mm)) (m4 (cdr mm)))
                  (report (and (fx>= m1 0) (fx>= m4 0) (fx<= m4 (fx* (if (fx> m1 50) m1 50) 6)))
                          (cat "bigo: -O2 forwarder chain N=500 -> " (str m1) "ms, N=2000 -> "
                               (str m4) "ms (<= 6x)")

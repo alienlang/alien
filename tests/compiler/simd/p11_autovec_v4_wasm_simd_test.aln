@@ -3,12 +3,12 @@
 ;;; lowering of every AIR v.* op and Auto-Vectorizer v4 (min/max tree maps: f32/f64/i32 clamps, i32 scalar-broadcast
 ;;; and elementwise min/max; the exact 4-wide i32 dot product), checked -O1 == -O2 bit-exact on x86-64, AArch64
 ;;; (qemu-aarch64), wasm32-wasi and wasm32-unknown-unknown (Node and Bun), with SIMD128 opcode inspection of the
-;;; emitted Wasm, conditional-store map parity (stays scalar) and -O1 vs -O2 wall-time speedups on every target.
+;;; emitted Wasm, conditional-store map parity (masked select or scalar) and -O1 vs -O2 wall-time speedups on every target.
 ;;; Usage: [ALIEN=...] [COMPILER=...] [EVAL=...] [IRV=...] ./tests/compiler/simd/p11_autovec_v4_wasm_simd_test.aln [work-dir]
 
 (import sh :as sh)
 (import testkit :as tk)
-(import compiler_test_util :only (extract-fn join-path))
+(import compiler_test_util :only (count-str extract-fn join-path))
 (import compiler_test_io :only (env-or))
 
 ;; Corpus part 1: fillers (signed, mixed-magnitude patterns) and the f32/f64 clamp kernels in both nestings.
@@ -223,8 +223,9 @@
          (air-f (join-path work "cond_o2.air"))
          (ea (sh/exec-cmd (list alien "--file" src "-O2" "--emit-air-l" "--out" air-f) ""))
          (fs (if (fx= (vec-ref ea 0) 0)
-               (check-scalar (read-file air-f)
-                 (list "cond-clamp-f64-join" "cond-clamp-f32-join" "cond-add-f64" "i32-minc-early" "i32-maxm-early") 0)
+               (let ((air (read-file air-f)))
+                 (check-scalar air (list "cond-clamp-f64-join" "cond-clamp-f32-join" "i32-minc-early" "i32-maxm-early")
+                   (fx+ (check-masked air "cond-add-f64") (check-masked air "cond-add-f64__pwf"))))
                (report nil (cat "cond-store --emit-air-l: " (vec-ref ea 2)))))
          (f1 (cmp-run "cond-store x86-64 -O2 == -O1"
                (build-and-run alien src (join-path work "cond_o2") (list "-O2" "--out-elf") nil) base))
@@ -243,6 +244,14 @@
                     (cmp-run "cond-store wasm32-wasi -O2 == x86-64 -O1"
                       (build-and-run alien src (join-path work "cond_o2.wasm") (out-flags "wasm32-wasi" "-O2") (list node js "wasi")) base)))))
     (fx+ f0 (fx+ fs (fx+ f1 (fx+ fa fw))))))
+
+;; Checks that `name` stores conditionally through one 4-lane mask: compare, select against the reloaded destination lanes
+;; (three loads: both sources and the old values), then store.
+(def- check-masked ((air str) (name str)) -> i64 !io
+  (let ((body (extract-fn air name)))
+    (report (and (fx= (count-str body "(v.cmpgt " 0 0) 1) (fx= (count-str body "(v.select " 0 0) 1)
+                 (fx= (count-str body "(v.load " 0 0) 3) (fx= (count-str body "(v.store " 0 0) 1))
+            (cat "ir: " (cat name " conditional store is one masked select + store")))))
 
 ;; Checks that each named function exists in the -O2 AIR-L dump with no `v.*` op (its conditional store stays scalar).
 (def- check-scalar ((air str) (names (list str)) (fails i64)) -> i64 !io

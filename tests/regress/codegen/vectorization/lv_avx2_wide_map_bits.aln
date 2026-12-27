@@ -1,10 +1,9 @@
 ;; regress: modes=o1,o2,gc64k,eval,a64,notc
 ;; Lane-for-lane parity of the family 3 maps that -O2 gives a 256-bit arm on x86-64 beside the 128-bit one (selected on
-;; the AVX2 startup flag, exit through vzeroupper): `f32` add / mul maps with vector and scalar-broadcast operands
-;; (vaddps / vmulps / vbroadcastss ymm), `i32` xor / or maps (vpxor / vpor ymm, vpbroadcast via vbroadcastss), `u8`
-;; xor / or maps (32 lanes per vector) and `i64` fills of one and two vectors (the single-latch SLP plan, vpxor /
-;; vbroadcastsd ymm). 128-bit-only shapes ride along as controls: an `f32` sub, an in-place `f32` map (the dispatch
-;; rejects dst == src) and an overflow-tracked `i32` add. Every kernel runs trip counts 0..35 at start offsets 0, 1 and
+;; the AVX2 startup flag, exit through vzeroupper): `f32` add / sub / mul maps with vector and scalar-broadcast
+;; operands (vaddps / vsubps / vmulps / vbroadcastss ymm), `i32` xor / or / overflow-tracked add maps (vpxor / vpor /
+;; vpaddd ymm, vpbroadcast via vbroadcastss), `u8` xor / or maps (32 lanes per vector) and `i64` fills of one and two
+;; vectors (the single-latch SLP plan, vpxor / vbroadcastsd ymm). An in-place `f32` map rides along. Every kernel runs trip counts 0..35 at start offsets 0, 1 and
 ;; 3 over IEEE-754 `f32` corner bit patterns (signed zeros, infinities, FLT_MAX, subnormals, quiet and signaling NaN
 ;; payloads of both signs, values that round) and integer corners, and is compared bit for bit with a list-based
 ;; scalar reference (no vectorizer touches lists). An `f32` scalar operand that is not exactly representable in `f32`
@@ -59,7 +58,7 @@
 (def- k-fadds ((out !f32-vec) (a f32-vec) (s f64) (i i64) (n i64)) -> !f32-vec
   (if (fx>= i n) out (k-fadds (f32-vec-set out i (f64+ s (f32-vec-ref a i))) a s (fx+ i 1) n)))
 
-;; Kernel 5 (f32 map, 128-bit only): out[i] = a[i] - b[i].
+;; Kernel 5 (f32 map, 256-bit arm): out[i] = a[i] - b[i].
 (def- k-fsub ((out !f32-vec) (a f32-vec) (b f32-vec) (i i64) (n i64)) -> !f32-vec
   (if (fx>= i n) out (k-fsub (f32-vec-set out i (f64- (f32-vec-ref a i) (f32-vec-ref b i))) a b (fx+ i 1) n)))
 
@@ -75,7 +74,7 @@
 (def- k-iors ((out !i32-vec) (a i32-vec) (s i64) (i i64) (n i64)) -> !i32-vec
   (if (fx>= i n) out (k-iors (i32-vec-set out i (fxor (i32-vec-ref a i) s)) a s (fx+ i 1) n)))
 
-;; Kernel 9 (overflow-tracked i32 map, 128-bit only): out[i] = a[i] + b[i] (inputs below 2^30 in magnitude).
+;; Kernel 9 (overflow-tracked i32 map, 256-bit arm): out[i] = a[i] + b[i] (inputs below 2^30 in magnitude).
 (def- k-iadd ((out !i32-vec) (a i32-vec) (b i32-vec) (i i64) (n i64)) -> !i32-vec
   (if (fx>= i n) out (k-iadd (i32-vec-set out i (fx+ (i32-vec-ref a i) (i32-vec-ref b i))) a b (fx+ i 1) n)))
 

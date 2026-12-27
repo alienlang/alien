@@ -16,13 +16,41 @@
 (import compiler_test_util :only (count-str))
 (import compiler_test_check :only (chk))
 
-;; Locate an objdump capable of disassembling AArch64 objects (prefers llvm-objdump / /usr/local/bin/objdump).
+;; Locate an objdump capable of disassembling AArch64 objects (llvm-objdump, a multi-target or an AArch64 cross GNU objdump),
+;; or nil.
 ;; The plain objdump fallback is vetted too, so a path sh/safe-exe-p rejects is never returned through it.
 (def- find-a64-objdump () -> any (!fs-ro !exec)
-  (or (sh/which "llvm-objdump")
-      (if (sh/safe-exe-p "/usr/local/bin/objdump") "/usr/local/bin/objdump" nil)
-      (let ((od (sh/which "objdump")))
-        (if (sh/safe-exe-p od) od nil))))
+  (or (sh/which "llvm-objdump") (gnu-a64-objdump "/usr/local/bin/objdump") (gnu-a64-objdump (sh/which "objdump"))
+      (gnu-a64-objdump (sh/which "aarch64-linux-gnu-objdump"))))
+
+;; User functions (`xfn_*` symbols, jump tables included) of the objdump lines `ls` with a line holding `pat`, or 'none
+;; without any user function.
+(def- user-fns-with ((ls (list str)) (pat str) (cur str) (seen bool) (acc (list str))) -> any
+  (if (null ls)
+    (if seen acc 'none)
+    (let ((ln (car ls)))
+      (if (and (s/ends-with ln ">:") (not (s/contains ln "<xjtb_")))
+        (let ((u (s/contains ln "<xfn_")))
+          (user-fns-with (cdr ls) pat (if u ln "") (or seen u) acc))
+        (user-fns-with (cdr ls) pat cur seen
+          (if (and (fx> (len cur) 0) (s/contains ln pat)) (cons cur acc) acc))))))
+
+;; An objdump for x86-64 objects, or nil.
+(def- find-x64-objdump () -> any (!fs-ro !exec)
+  (let ((od (sh/which "objdump")))
+    (if (sh/safe-exe-p od) od (sh/which "llvm-objdump"))))
+
+;; `chk` of a disassembly property of the object compile `cc` (`#(rc stdout stderr)`) wrote. A failed compile fails the check
+;; first, so a missing objdump `od` prints `[SKIP]` only for an object that did compile.
+(def- chk-dis ((od any) (cc any) (ok bool) (lbl str) (detail str) (fail i64)) -> i64 !io
+  (cond
+    ((not (fx= (at cc 0) 0)) (chk nil (cat lbl ": compile failed") (cat (at cc 1) (at cc 2)) fail))
+    ((stringp od) (chk ok lbl detail fail))
+    (t (progn (print (cat "  [SKIP] " lbl ": objdump for the target not found")) fail))))
+
+;; `od` when it is a safe GNU objdump whose BFD target list (`-i`) names aarch64, else nil.
+(def- gnu-a64-objdump (od) -> any (!fs-ro !exec)
+  (if (and (sh/safe-exe-p od) (s/contains (at (sh/exec-cmd (list od "-i") "") 1) "aarch64")) od nil))
 
 ;; Build the Pillar 1 parity fixture exercising match_arity, match_fail, type, 1-arg rt_err_val, and sb==2 scrubbing.
 (def- pillar1-src () -> str
@@ -116,7 +144,8 @@
          (rvt (if (fx= (at cxs 0) 0) (sh/exec-cmd (list x64-os "stderr-val-t") "") (vec 0 "" "")))
          (rlr (if (fx= (at cxs 0) 0) (sh/exec-cmd (list x64-os "stderr-lit-rte") "") (vec 0 "" "")))
          (rdr (if (fx= (at cxs 0) 0) (sh/exec-cmd (list x64-os "stderr-dyn-rte") "") (vec 0 "" "")))
-         (dxo (if (and (stringp od) (fx= (at cxo 0) 0)) (sh/exec-cmd (list od "-dr" x64-obj) "") (vec 1 "" "skip")))
+         (xod (find-x64-objdump))
+         (dxo (if (and (stringp xod) (fx= (at cxo 0) 0)) (sh/exec-cmd (list xod "-dr" x64-obj) "") (vec 1 "" "skip")))
          (dao (if (and (stringp od) (fx= (at cao 0) 0)) (sh/exec-cmd (list od "-dr" a64-obj) "") (vec 1 "" "skip")))
          (f1 (->> fail
                (chk (and (fx= (at rx2 0) 0) (s/contains (at rx2 1) "P1_OK")) "P1 x64 -O2 xa-try trap parity" (cat (at rx2 1) (at rx2 2)))
@@ -137,20 +166,21 @@
                          (equal (strip-bt (at rlr 2)) "LispError: Runtime type error\n\n"))
                  "P1 user literal (error \"Runtime type error\\n\") matches dynamic error exact bytes + exit"
                  (cat "rc=" (str (at rlr 0)) "/" (str (at rdr 0)) " " (strip-bt (at rlr 2)) " vs " (strip-bt (at rdr 2))))
-               (chk (and (fx= (at dxo 0) 0)
+               (chk-dis xod cxo (and (fx= (at dxo 0) 0)
                          (s/contains (at dxo 1) "<rt_err_match_arity>")
                          (s/contains (at dxo 1) "<rt_err_match_fail>")
                          (s/contains (at dxo 1) "<rt_err_val>")
                          (not (s/contains (at dxo 1) "<rt_b_error>:")))
                  "P1 x64 .o emits rt_err_match_arity/match_fail/val and shakes rt_b_error" (at dxo 2))
-               (chk (and (fx= (at dao 0) 0)
+               (chk-dis od cao (and (fx= (at dao 0) 0)
                          (s/contains (at dao 1) "<rt_err_match_arity>")
                          (s/contains (at dao 1) "<rt_err_match_fail>")
                          (s/contains (at dao 1) "<rt_err_val>")
                          (not (s/contains (at dao 1) "<rt_b_error>:")))
                  "P1 AArch64 .o emits rt_err_match_arity/match_fail/val and shakes rt_b_error" (at dao 2)))))
     (if (not (stringp qemu))
-      (progn (print "  [SKIP] P1 live qemu-aarch64 trap parity: qemu-aarch64 not found") f1)
+      (progn (print "  [SKIP] P1 live qemu-aarch64 trap parity: qemu-aarch64 not found")
+             (chk (fx= (at cas 0) 0) "P1 AArch64 -Os --verify-ir compiles" (at cas 2) f1))
       (let ((ra (if (fx= (at cas 0) 0) (sh/exec-cmd (list qemu a64-os "--gc-size" "65536") "") (vec 1 "" (at cas 2)))))
         (chk (and (fx= (at ra 0) 0) (s/contains (at ra 1) "P1_OK"))
           "P1 live qemu-aarch64 -Os GC64K xa-try trap parity" (cat (at ra 1) (at ra 2)) f1)))))
@@ -228,8 +258,9 @@
          (cag (sh/exec-cmd (list alien "-Os" "-g" "--target" "aarch64-linux" "--lib" "--out-obj" a64-go "--file" src-lib) ""))
          (rx2 (if (fx= (at cx2 0) 0) (sh/exec-cmd (list x64-o2) "") (vec 1 "" (at cx2 2))))
          (rxs (if (fx= (at cxs 0) 0) (sh/exec-cmd (list x64-os "--gc-size" "65536") "") (vec 1 "" (at cxs 2))))
-         (dxl (if (and (stringp od) (fx= (at cxl 0) 0)) (sh/exec-cmd (list od "-dr" x64-lib) "") (vec 1 "" "skip")))
-         (dxr (if (and (stringp od) (fx= (at cxr 0) 0)) (sh/exec-cmd (list od "-dr" x64-r15) "") (vec 1 "" "skip")))
+         (xod (find-x64-objdump))
+         (dxl (if (and (stringp xod) (fx= (at cxl 0) 0)) (sh/exec-cmd (list xod "-dr" x64-lib) "") (vec 1 "" "skip")))
+         (dxr (if (and (stringp xod) (fx= (at cxr 0) 0)) (sh/exec-cmd (list xod "-dr" x64-r15) "") (vec 1 "" "skip")))
          (dao (if (and (stringp od) (fx= (at cao 0) 0)) (sh/exec-cmd (list od "-dr" a64-obj) "") (vec 1 "" "skip")))
          (da2 (if (and (stringp od) (fx= (at ca2 0) 0)) (sh/exec-cmd (list od "-dr" a64-o2o) "") (vec 1 "" "skip")))
          (dag (if (and (stringp od) (fx= (at cag 0) 0)) (sh/exec-cmd (list od "-dr" a64-go) "") (vec 1 "" "skip")))
@@ -241,23 +272,24 @@
          (f1 (->> fail
                (chk (and (fx= (at rx2 0) 0) (s/starts-with exp-out "P234=")) "P234 x64 -O2 runs" (cat (at rx2 1) (at rx2 2)))
                (chk (and (fx= (at rxs 0) 0) (equal (s/trim (at rxs 1)) exp-out)) "P234 x64 -Os GC64K matches -O2" (cat (at rxs 1) " vs " exp-out))
-               (chk (and (fx= (at dxl 0) 0) (s/contains (at dxl 1) "<__xa_x64_mvclr_ret>:") (s/contains (at dxl 1) "<rt_alloc>"))
+               (chk-dis xod cxl (and (fx= (at dxl 0) 0) (s/contains (at dxl 1) "<__xa_x64_mvclr_ret>:") (s/contains (at dxl 1) "<rt_alloc>"))
                  "P3/P4b x64 -Os --lib (%gs) emits __xa_x64_mvclr_ret and direct rt_alloc" (at dxl 2))
-               (chk (and (fx= (at dxr 0) 0) (s/contains (at dxr 1) "<__xa_x64_mvclr_ret>:"))
+               (chk-dis xod cxr (and (fx= (at dxr 0) 0) (s/contains (at dxr 1) "<__xa_x64_mvclr_ret>:"))
                  "P3 x64 -Os --lib --lib-tc=r15 emits __xa_x64_mvclr_ret" (at dxr 2))
-               (chk (and (fx= (at dao 0) 0)
+               (chk-dis od cao (and (fx= (at dao 0) 0)
                          (s/contains (at dao 1) "<__xa_a64_epi_0>:")
                          (s/contains (at dao 1) "[sp, #")
                          (s/contains (at dao 1) "<rt_alloc>"))
                  "P2/P4a/P4b AArch64 -Os .o emits __xa_a64_epi_N, [sp, #] deep-frame ops, and direct rt_alloc" (at dao 2))
-               (chk (fx= mtt-traps 1)
+               (chk-dis od cao (fx= mtt-traps 1)
                  (cat "P4c AArch64 MIR trap-stub dedup merges multiple rt_err_not_num stubs into 1 (got " (str mtt-traps) ")") u-blk)
-               (chk (and (fx= (at da2 0) 0) (not (s/contains (at da2 1) "__xa_a64_epi_")))
-                 "P2 AArch64 -O2 emits 0 outlined epilogues" (at da2 2))
-               (chk (and (fx= (at dag 0) 0) (not (s/contains (at dag 1) "__xa_a64_epi_")))
+               (chk-dis od ca2 (and (fx= (at da2 0) 0) (null (user-fns-with (s/split-lines (at da2 1)) "__xa_a64_epi_" "" nil nil)))
+                 "P2 AArch64 -O2 user functions keep their own epilogues (only cold runtime routines share one)" (at da2 2))
+               (chk-dis od cag (and (fx= (at dag 0) 0) (not (s/contains (at dag 1) "__xa_a64_epi_")))
                  "P2 AArch64 -Os -g emits 0 outlined epilogues (CFI untouched)" (at dag 2)))))
     (if (not (stringp qemu))
-      (progn (print "  [SKIP] P234 live qemu-aarch64 parity: qemu-aarch64 not found") f1)
+      (progn (print "  [SKIP] P234 live qemu-aarch64 parity: qemu-aarch64 not found")
+             (chk (fx= (at cas 0) 0) "P234 AArch64 -Os compiles" (at cas 2) f1))
       (let ((ra (if (fx= (at cas 0) 0) (sh/exec-cmd (list qemu a64-os "--gc-size" "65536") "") (vec 1 "" (at cas 2)))))
         (chk (and (fx= (at ra 0) 0) (equal (s/trim (at ra 1)) exp-out))
           (cat "P234 live qemu-aarch64 -Os GC64K parity: " exp-out) (cat (at ra 1) (at ra 2)) f1)))))
@@ -445,7 +477,7 @@
                  "AArch64 -Os qemu-aarch64 n4_adt_shadow_accessors prints (t t 11 22 t 9)"
                  (cat (at rn4 1) (at rn4 2)) f1)))
       (if (not (stringp od))
-        (progn (print "  [SKIP] AArch64 -Os disassembly check (pro_0/csel/xzr): objdump not found") f2)
+        (progn (print "  [SKIP] AArch64 -Os disassembly check (pro_0/csel/xzr): AArch64-capable objdump not found") f2)
         (let* ((dis (sh/exec-cmd (list od "-d" os-obj) ""))
                (txt (at dis 1))
                (has-pro (and (s/contains txt "<__xa_a64_pro_") (s/contains txt "bl") (s/contains txt ">:")))

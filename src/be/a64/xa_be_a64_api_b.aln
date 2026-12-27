@@ -2954,3 +2954,19 @@
     (or (xa-cmod-o2-p cmod1)
         (xa-air-v-has-attr-p at "loop-opt")
         (xa-air-v-has-attr-p at "opt-size"))))
+
+;; True when loop-entry operands `as4` / `as2` are pairwise equal, or name integer words the arm preheaders `b1` / `b2` each
+;; compute alike: untagged-IV splitting gives every entry edge its own copy of `(l.sar (l.val.bits i) 3)`.
+(def xa-be-a64-w256-ents-eq-p (as4 as2 b1 b2 (fuel i64))
+  (cond
+    ((or (null as4) (null as2)) (and (null as4) (null as2)))
+    ((equal (car as4) (car as2)) (xa-be-a64-w256-ents-eq-p (cdr as4) (cdr as2) b1 b2 fuel))
+    ((or (fx<= fuel 0) (not (xa-air-opt-licm-var-p (car as4))) (not (xa-air-opt-licm-var-p (car as2)))) nil)
+    (t
+     (let* ((v1 (xa-air-blk-insts b1)) (v2 (xa-air-blk-insts b2))
+            (d1 (xa-word-l-find-def v1 0 (vec-len v1) (nth 1 (car as4))))
+            (d2 (xa-word-l-find-def v2 0 (vec-len v2) (nth 1 (car as2)))))
+       (if (and (not (null d1)) (not (null d2)) (xa-set-has (str (xa-air-inst-op d1)) " l.val.bits l.sar ")
+                (equal (str (xa-air-inst-op d1)) (str (xa-air-inst-op d2))))
+         (xa-be-a64-w256-ents-eq-p (append (xa-air-inst-args d1) (cdr as4)) (append (xa-air-inst-args d2) (cdr as2)) b1 b2 (fx- fuel 1))
+         nil)))))

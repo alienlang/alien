@@ -432,38 +432,38 @@
                  (replace-from
                    (replace-from d0 p2 blk
                      "(and-bm 9 19 61 60)\n(stur-x 9 29 -80)\n(mul 2 3 1)\n(mov-rr 1 1)")
-                   p2 "(tst-bm 2 0 2)" "(ldur-x 9 29 -80)")
-                 p2 "(cmp-r 22 0)" "(ldur-x 9 9 8)"))
+                   p2 "(tst-bm 22 0 2)" "(ldur-x 9 29 -80)")
+                 p2 "(cmp-i 16 1)" "(ldur-x 9 9 8)"))
          (d-t5 (replace-from
                  (replace-from
                    (replace-from d0 p2 blk
                      "(and-bm 9 19 61 60)\n(stur-x 9 29 -80)\n(mul 2 3 1)\n(mov-rr 1 1)")
-                   p2 "(tst-bm 2 0 2)" "(ldur-x 9 29 -80)")
-                 p2 "(cmp-r 22 0)" "(str-x 21 9 8)"))
+                   p2 "(tst-bm 22 0 2)" "(ldur-x 9 29 -80)")
+                 p2 "(cmp-i 16 1)" "(str-x 21 9 8)"))
          (d-u2 (replace-from
                  (replace-from
                    (replace-from d0 p2 blk
                      "(stur-x 19 29 -80)\n(mov-rr 1 1)\n(mul 2 3 1)\n(mov-rr 1 1)")
-                   p2 "(tst-bm 2 0 2)" "(ldur-q 16 29 -80)")
-                 p2 "(cmp-r 22 0)" "(fmov-xd 9 16)"))
+                   p2 "(tst-bm 22 0 2)" "(ldur-q 16 29 -80)")
+                 p2 "(cmp-i 16 1)" "(fmov-xd 9 16)"))
          (d-u3 (replace-from
                  (replace-from
                    (replace-from d0 p2 (cat blk "\n(bcond \"ne\" 27)")
                      "(fmov-dx 16 19)\n(fcsel-d 16 16 16 \"eq\")\n(mul 2 3 1)\n(fmov-xd 9 16)\n(stur-x 9 29 -80)")
-                   p2 "(tst-bm 2 0 2)" "(ldur-x 9 29 -80)")
-                 p2 "(cmp-r 22 0)" "(ldur-x 9 9 7)"))
+                   p2 "(tst-bm 22 0 2)" "(ldur-x 9 29 -80)")
+                 p2 "(cmp-i 16 1)" "(ldur-x 9 9 7)"))
          (d-f8 (replace-from
                  (replace-from
                    (replace-from (with-raw96 d p2) p2 blk
                      "(stur-x 19 29 -80)\n(mov-rr 1 1)\n(mul 2 3 1)\n(mov-rr 1 1)")
-                   p2 "(tst-bm 2 0 2)" "(sub-r 10 29 22)")
-                 p2 "(cmp-r 22 0)" "(ldur-x 9 10 0)"))
+                   p2 "(tst-bm 22 0 2)" "(sub-r 10 29 22)")
+                 p2 "(cmp-i 16 1)" "(ldur-x 9 10 0)"))
          (d-tc2 (replace-from
                   (replace-from
                     (replace-from d p2 blk
                       "(str-x 19 28 512)\n(mov-rr 1 1)\n(mul 2 3 1)\n(mov-rr 1 1)")
-                    p2 "(tst-bm 2 0 2)" "(ldr-x 9 28 512)")
-                  p2 "(cmp-r 22 0)" "(ldur-x 9 9 7)"))
+                    p2 "(tst-bm 22 0 2)" "(ldr-x 9 28 512)")
+                  p2 "(cmp-i 16 1)" "(ldur-x 9 9 7)"))
          (cases
            (list
              (list "R5-T1: and-bm untag of val x19 in raw slot deref after safepoint rejected (default mode)"
@@ -488,19 +488,19 @@
          (blk "(movz 17 3 0)\n(smulh 16 3 17)\n(mul 2 3 17)\n(cmp-r-asr63 16 2)")
          (pre-f "(stur-x 19 29 -80)\n(mov-rr 1 1)\n(mul 2 3 1)\n(mov-rr 1 1)")
          (pre-t "(str-x 19 28 512)\n(mov-rr 1 1)\n(mul 2 3 1)\n(mov-rr 1 1)")
-         (d-b4 (replace-from (replace-from (replace-from d96 p2 blk pre-f) p2 "(tst-bm 2 0 2)" "(movn 10 79 0)")
-                 p2 "(cmp-r 22 0)" "(ldr-rx 9 29 10 0)"))
-         (d-b5 (replace-from (replace-from (replace-from d96 p2 blk pre-f) p2 "(tst-bm 2 0 2)" "(movz 10 48 0)")
-                 p2 "(cmp-r 22 0)" "(ldr-rx 9 31 10 0)"))
-         (d-a14 (replace-from (replace-from (replace-from d p2 blk pre-t) p2 "(tst-bm 2 0 2)" "(movz 11 512 0)")
-                  p2 "(cmp-r 22 0)" "(ldr-rx 9 28 11 0)"))
+         (d-b4 (replace-from (replace-from (replace-from d96 p2 blk pre-f) p2 "(tst-bm 22 0 2)" "(movn 10 79 0)")
+                 p2 "(cmp-i 16 1)" "(ldr-rx 9 29 10 0)"))
+         (d-b5 (replace-from (replace-from (replace-from d96 p2 blk pre-f) p2 "(tst-bm 22 0 2)" "(movz 10 48 0)")
+                 p2 "(cmp-i 16 1)" "(ldr-rx 9 31 10 0)"))
+         (d-a14 (replace-from (replace-from (replace-from d p2 blk pre-t) p2 "(tst-bm 22 0 2)" "(movz 11 512 0)")
+                  p2 "(cmp-i 16 1)" "(ldr-rx 9 28 11 0)"))
          (d-a3 (replace-from
-                 (replace-from (replace-from (replace-from d p2 blk pre-t) p2 "(tst-bm 2 0 2)" "(add-i 10 28 512)")
-                   p2 "(cmp-r 22 0)" "(ldr-x 9 10 0)")
+                 (replace-from (replace-from (replace-from d p2 blk pre-t) p2 "(tst-bm 22 0 2)" "(add-i 10 28 512)")
+                   p2 "(cmp-i 16 1)" "(ldr-x 9 10 0)")
                  p2 "(movz 1 56 0)" "(ldur-x 9 9 7)"))
          (d-a15 (replace-from
-                  (replace-from (replace-from (replace-from d p2 blk pre-t) p2 "(tst-bm 2 0 2)" "(add-i 10 28 512)")
-                    p2 "(cmp-r 22 0)" "(ldar-x 9 10)")
+                  (replace-from (replace-from (replace-from d p2 blk pre-t) p2 "(tst-bm 22 0 2)" "(add-i 10 28 512)")
+                    p2 "(cmp-i 16 1)" "(ldar-x 9 10)")
                   p2 "(movz 1 56 0)" "(ldur-x 9 9 7)"))
          (d-pp (bump-call-site
                  (bump-imap-end
@@ -563,26 +563,26 @@
                  (replace-from
                    (replace-from d0 p2 blk
                      "(mov-rr 9 19)\n(stur-x 9 29 -80)\n(mul 2 3 1)\n(mov-rr 1 1)")
-                   p2 "(tst-bm 2 0 2)" "(ldur-x 9 29 -80)")
-                 p2 "(cmp-r 22 0)" "(stur-x 9 29 -56)"))
+                   p2 "(tst-bm 22 0 2)" "(ldur-x 9 29 -80)")
+                 p2 "(cmp-i 16 1)" "(stur-x 9 29 -56)"))
          (d-cv5 (replace-from
                   (replace-from
                     (replace-from d0 p2 blk
                       "(add-i 9 19 0)\n(stur-x 9 29 -80)\n(mul 2 3 1)\n(mov-rr 1 1)")
-                    p2 "(tst-bm 2 0 2)" "(ldur-x 9 29 -80)")
-                  p2 "(cmp-r 22 0)" "(ldur-x 9 9 7)"))
+                    p2 "(tst-bm 22 0 2)" "(ldur-x 9 29 -80)")
+                  p2 "(cmp-i 16 1)" "(ldur-x 9 9 7)"))
          (d-cv6 (replace-from
                   (replace-from
                     (replace-from d0 p2 blk
                       "(orr-r 9 19 31)\n(stur-x 9 29 -80)\n(mul 2 3 1)\n(mov-rr 1 1)")
-                    p2 "(tst-bm 2 0 2)" "(ldur-x 9 29 -80)")
-                  p2 "(cmp-r 22 0)" "(ldur-x 9 9 7)"))
+                    p2 "(tst-bm 22 0 2)" "(ldur-x 9 29 -80)")
+                  p2 "(cmp-i 16 1)" "(ldur-x 9 9 7)"))
          (d-p2 (replace-from
                  (replace-from
                    (replace-from d0 p2 blk
                      "(add-i 9 19 7)\n(stur-x 9 29 -80)\n(mul 2 3 1)\n(mov-rr 1 1)")
-                   p2 "(tst-bm 2 0 2)" "(ldur-x 9 29 -80)")
-                 p2 "(cmp-r 22 0)" "(ldur-x 9 9 0)"))
+                   p2 "(tst-bm 22 0 2)" "(ldur-x 9 29 -80)")
+                 p2 "(cmp-i 16 1)" "(ldur-x 9 9 0)"))
          (d-d1 (replace-from
                  (replace-from d p1 "(mov-rr 0 21)\n(str-x 31 28 224)"
                    "(bl \"rt_b_i64_bit_raw\")\n(stur-x 0 29 -56)")

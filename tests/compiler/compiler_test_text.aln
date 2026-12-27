@@ -1,6 +1,6 @@
 ;;; Shared pure text helpers for tests/compiler suites that already import lib/str (typed signatures, no capabilities).
 (module compiler_test_text
-  (export air-fn parse-alloc-bytes parse-pkg-sizes perf-num trim-nl)
+  (export air-fn air-fn-hot dis-fn dis-fn-hot parse-alloc-bytes parse-pkg-sizes perf-num trim-nl)
   (import str :as s)
 
   ;; AIR-L text of function `name` (from `(func name ` to the next `(func `), or "".
@@ -9,6 +9,33 @@
       (if (fx< p 0) ""
         (let ((q (s/index-of (sub airl (fx+ p 6) (len airl)) "(func ")))
           (if (fx< q 0) (sub airl p (len airl)) (sub airl p (fx+ p (fx+ 6 q))))))))
+
+  ;; AIR-L text of the hot body of `name`: its in-place-write twin `<name>__pwf` when -O2 made one, else `name` itself.
+  (def air-fn-hot ((airl str) (name str)) -> str
+    (let ((tw (air-fn airl (cat name "__pwf"))))
+      (if (equal tw "") (air-fn airl name) tw)))
+
+  ;; Lines of the objdump body of symbol `name` (after its `<name>:` header up to the next blank line).
+  (def dis-fn ((lines (list str)) (name str)) -> (list str)
+    (dis-fn-scan lines (cat "<" name ">:") nil nil))
+
+  ;; Tail-recursive scan behind `dis-fn`: `in-p` is true once the header line has been passed.
+  (def- dis-fn-scan ((lines (list str)) (hdr str) (in-p bool) (acc (list str))) -> (list str)
+    (cond
+      ((null lines) (reverse acc))
+      (in-p (if (equal (s/trim (car lines)) "") (reverse acc) (dis-fn-scan (cdr lines) hdr t (cons (car lines) acc))))
+      (t (dis-fn-scan (cdr lines) hdr (s/contains (car lines) hdr) acc))))
+
+  ;; `dis-fn` body of `name`, followed by the body of the symbol its last instruction tail-jumps to: -O2 leaves the
+  ;; in-place-write entry of a loop as a stack check plus `jmp` to its `__pwf` twin (`<owner>.lambdaN` in .symtab).
+  (def dis-fn-hot ((lines (list str)) (name str)) -> (list str)
+    (let* ((body (dis-fn lines name))
+           (lst (if (null body) "" (car (reverse body))))
+           (lt (s/index-of lst "<"))
+           (tgt (if (or (fx< lt 0) (not (s/contains lst "jmp"))) "" (s/trim (sub lst (fx+ lt 1) (len lst))))))
+      (if (or (equal tgt "") (s/contains tgt "+") (equal tgt (cat name ">")))
+        body
+        (append body (dis-fn lines (sub tgt 0 (fx- (len tgt) 1)))))))
 
   ;; Parse `ALLOC_BYTES=<int>` from `--gc-stats` stderr, returning -1 if missing.
   (def parse-alloc-bytes ((err str)) -> i64

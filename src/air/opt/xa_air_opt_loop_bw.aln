@@ -140,6 +140,9 @@
     (and (xa-air-dual-str-mem-p (str k) (list "56" "88" "104" "136" "184" "248")) (fx= (xa-list-len la) 3)
          (pairp (nth 0 la)) (equal (str (nth 1 (nth 0 la))) "i64") (xa-air-opt-licm-var-p (nth 1 la))
          (xa-air-opt-bw-imm-is-p (nth 2 la) -5) (equal (xa-air-opt-bw-unref (nth 1 (nth 1 la)) cx 0) vr))))
+;; True when every predecessor in `ps` of `b` is `p` or a back edge (dominated by `b`), so `b` is first entered from `p`.
+(def- xa-air-opt-bw-sole-entry-p (ps p (b i64) idom)
+  (cond ((null ps) t) ((or (equal (car ps) p) (xa-air-opt-jt-dom-p b (car ps) idom 64)) (xa-air-opt-bw-sole-entry-p (cdr ps) p b idom))))
 ;; True when a dominator of `b` (up to `n` steps) proves vector subtag (`k <= 0`) or `k <=u len(vr)` (`k > 0`).
 (def- xa-air-opt-bw-kind-dom-p (vr (k i64) (b i64) (cx vec) (n i64))
   (let* ((p (xa-air-opt-dp-idom-at (vec-ref cx 5) b))
@@ -149,7 +152,7 @@
       ((or (null tm) (fx<= n 0)) nil)
       ((and (equal (xa-air-opt-licm-opstr (xa-air-term-op tm)) "br") (fx= (xa-list-len as) 3)
             (equal (xa-air-opt-bw-rid (cadr as) cx) b) (not (equal (xa-air-opt-bw-rid (car (cddr as)) cx) b))
-            (equal (xa-air-opt-dp-preds-at (vec-ref cx 3) b) (list p))
+            (xa-air-opt-bw-sole-entry-p (xa-air-opt-dp-preds-at (vec-ref cx 3) b) p b (vec-ref cx 5))
             (if (fx<= k 0) (xa-air-opt-bw-subtag-test-p (car as) vr cx)
               (and (equal (xa-air-opt-loop-def-op (car as) cx) "l.ule")
                    (let* ((ca (xa-air-opt-loop-def-args (car as) cx))

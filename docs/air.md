@@ -879,7 +879,7 @@ Instruction selection runs **before** register allocation and produces target MI
   whole life ([`xa-air-ra-lx-reloc-pick`](../src/air/xa_air_ra_live.aln#L2711), for example a `val` into a
   free root register). Failing that, it evicts the occupant with the lowest spill cost per register time it
   frees from the current position, provided that density is no higher than the interval's and its cost is at
-  most twice the interval's ([`xa-air-ra-evict-one-w`](../src/air/xa_air_ra.aln#L2488)); a fixed-register
+  most twice the interval's ([`xa-air-ra-evict-one-w`](../src/air/xa_air_ra.aln#L2495)); a fixed-register
   hint is only a preference and shields no occupant. Inside loops where the raws and the `val`s live across
   no call or safepoint outnumber the registers raws may use, a `val` takes the root registers first
   ([`xa-air-ra-raw-pressure-maxp`](../src/air/xa_air_ra_alloc.aln#L1251)), leaving the caller-saved

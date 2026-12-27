@@ -1891,7 +1891,7 @@
                  (run-modes-call repo-dir alien (cat name " deterministic mutations") "tests/stdlib/codec/compression/compression_mutations_test.aln"
                    (list "--strict-types" "--caps" "none") (cat kind "-mutations") nil "COMPRESSION_MUTATIONS_OK" (all-modes))
                  (run-modes-call repo-dir alien (cat name " scale and bomb") "tests/stdlib/codec/compression/compression_scale_test.aln"
-                   (list "--strict-types" "--caps" "io") (cat kind "-scale") nil "COMPRESSION_SCALE_OK" (list 'o1 'o2))
+                   (list "--strict-types" "--caps" "io,fs") (cat kind "-scale") nil "COMPRESSION_SCALE_OK" (list 'o1 'o2))
                  (run-peak-live-cases-rt repo-dir alien tmp-dir (cat name " r54 frame loops")
                    "tests/stdlib/codec/compression/compression_r54_regress_test.aln" (list "--strict-types" "--caps" "none")
                    (if (equal kind "zstd")
@@ -1927,7 +1927,9 @@
          (run-a64-cases repo-dir alien tmp-dir "zstd_malformed" "tests/stdlib/codec/compression/zstd_malformed_matrix_test.aln"
            (list "main") "ZSTD_MALFORMED_MATRIX_OK")
          (run-pure-wasm32-compact repo-dir alien tmp-dir "zstd_malformed"
-           "tests/stdlib/codec/compression/zstd_malformed_matrix_test.aln")))
+           "tests/stdlib/codec/compression/zstd_malformed_matrix_test.aln")
+         (run-modes-call repo-dir alien "zstd frame past 2^28 bytes" "tests/stdlib/codec/compression/compression_scale_test.aln"
+           (list "--strict-types" "--caps" "io,fs") "zstd-sparse-cursor" nil "COMPRESSION_SCALE_OK" (all-modes))))
       ((equal kind "lz4") (run-named-checked-codec repo-dir alien tmp-dir "lz4_checked" done))
       (t done))))
 

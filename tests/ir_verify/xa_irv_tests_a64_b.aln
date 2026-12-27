@@ -272,6 +272,7 @@
     (om138 (xav-a64-gc-om138-dump fn arg))
     (mvx29 (xav-a64-gc-mv-x29-dump fn))
     (u60   (xav-a64-gc-u60-dump fn (car arg) (cadr arg)))
+    (mvk   (xav-a64-gc-movk-dump fn arg))
     (else  (error (cat "xav-a64b-gfp-mk: unknown kind " (str kind))))))
 
 ;; Expand compact GFP/MIR/CSP positive rows `(sfx kind fn [arg])`.
@@ -2085,6 +2086,12 @@
                  '(movz 0 7 0) '(movz 1 7 0) '(bl "rt_b_cons")))))
     (list 'xa-air-a64-mir-dump-v2 "a64-test" nil nil (list (list fname 2 80 t ins nil (xav-a64-csp-t-ev ins))))))
 
+;; Build a framed AArch64 GC dump storing `x0`, set by the instructions `mk`, into GC slot `[x29-24]` across `rt_b_cons`.
+(def- xav-a64-gc-movk-dump ((fname str) (mk list)) -> list
+  (let ((ins (xav-a64b-gc2-fn fname 32
+               (append mk '((stur-x 0 29 -24) (movz 0 7 0) (movz 1 7 0) (bl "rt_b_cons"))))))
+    (list 'xa-air-a64-mir-dump-v2 "a64-test" nil nil (list (list fname 2 80 t ins nil (xav-a64-csp-t-ev ins))))))
+
 ;; Positive AArch64 fixtures for `l.select` + entry-guard GFP fixnum returns, PWF wrapper, in-place `and-bm` A-CSP,
 ;; and pure-MIR verified return-mask / formal-param / `csel` / `nil|fix` / `pred0-fix` / `u60` controls.
 (def xav-a64-pos-gfp-guard-cases () -> list
@@ -2099,7 +2106,8 @@
     ("mir-pred0-guarded" mrm "xfn_mrm_p3" pred0-pos)
     ("mir-apfix-verified" ap "xfn_map_p1" pos)
     ("mir-clofix-verified" ap "xfn_map_p2" clofix-pos)
-    ("gc-u60-rt-u64-to-val" u60 "xfn_u60_p1" (4095 3))))
+    ("gc-u60-rt-u64-to-val" u60 "xfn_u60_p1" (4095 3))
+    ("gc-movk-low-lane-on-wide-fixnum" mvk "xfn_mvk_p1" ((movz 0 32768 3) (movk 0 16 0)))))
 
 ;; Negative AArch64 fixtures for non-fixnum `l.select` arms, non-trap/handler/wrong-polarity/mask/const guards,
 ;; GC/safepoint-attr in PWF wrapper, safepoint before PTW guard, clobbered/inverted/ldur-lie/wrong-mask in-place `tmap`,
@@ -2182,7 +2190,9 @@
       ("csp-neg-subsr-clobs-flags" r1574 "xfn_subsr_n1" ((mov-rr 23 0) (tst-bm 23 0 2) (subs-r 10 1 2) (movz 11 8 0) (csel 23 23 11 "eq")) csp-23)
       ("csp-neg-csel-ne-polarity" r1574 "xfn_csne_n1" ((mov-rr 23 0) (tst-bm 23 0 2) (movz 11 8 0) (csel 23 11 23 "eq")) csp-23)
       ("csp-neg-csel-copyid-r2-mismatch" r1574 "xfn_cscid_n1" ((mov-rr 23 0) (mov-rr 24 0) (mov-rr 25 1) (cmp-i 2 0) (csel 23 24 25 "eq") (and-bm 11 24 0 2) (cbnz 11 ".Ldone")) csp-23)
-      ("neg-gc-u60-boundary-2p60" u60 "xfn_u60_n1" (4096 3) r1-s24))))
+      ("neg-gc-u60-boundary-2p60" u60 "xfn_u60_n1" (4096 3) r1-s24)
+      ("neg-gc-movk-low-lane-tag1" mvk "xfn_mvk_n1" ((movz 0 32768 3) (movk 0 17 0)) r1-s24)
+      ("neg-gc-movk-low-lane-on-pointer" mvk "xfn_mvk_n2" ((mov-rr 0 19) (movk 0 16 0)) r1-s24))))
 
 ;; Real-compile AArch64 `-v2` backend regression kernels: 7-value MV tail-merge `x16` discipline (`src/be/a64/xa_be_a64_asm_a.aln`),
 ;; `mat-mul-t-loop` same-imm `own-source`, and `os-ui-derive-shape-ok-p` `csel` cascade monotonicity (`src/be/a64/xa_be_a64_peep.aln`).

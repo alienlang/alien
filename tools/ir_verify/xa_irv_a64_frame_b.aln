@@ -2427,7 +2427,8 @@
                     om2a)))
         (if (eq om2 (at s1 15)) s1 (put s1 15 om2))))))
 
-;; Step constant/move/select/immediate GPR updates for AArch64 R1-R4 value-kind verification.
+;; Step constant/move/select/immediate GPR updates for AArch64 R1-R4 value-kind verification. A `movk` on a proven fixnum
+;; whose exact word is beyond 48 bits stays one when it leaves bits 0..2 alone (`hw` > 0) or writes them as 0.
 (def- xav-a64-gc-step-gpr ((ins list) (st0 vec)) -> vec
   (let ((op (car ins)) (rr (at st0 4)) (nfx (at st0 5)) (am (at st0 6)) (cs (at st0 9)) (pfix (at st0 14)) (om (at st0 15)))
     (cond
@@ -2450,7 +2451,7 @@
        (let ((rd (xav-i1 ins)) (imm (xav-i2 ins)) (sh0 (xav-i3 ins)))
          (if (not (and (fixnump rd) (fixnump imm) (fixnump sh0) (fx>= sh0 0) (fx<= sh0 3))) st0
            (let* ((v (if (has cs rd) (xav-a64-movk-k48 (get cs rd) imm sh0) nil))
-                  (fx0 (cond ((fixnump v) (fx= (fxand v 7) 0)) ((fx> sh0 0) (xav-a64-gc-reg-pfix-p rd pfix)) (t nil)))
+                  (fx0 (cond ((fixnump v) (fx= (fxand v 7) 0)) ((or (fx> sh0 0) (fx= (fxand imm 7) 0)) (xav-a64-gc-reg-pfix-p rd pfix)) (t nil)))
                   (tag-p (or fx0 (and (fixnump v) (xav-a64-gc-const-tag-p v))))
                   (keep-ci (and (not (fx= rd (at st0 13))) (fx= (fxand (at st0 12) (xav-bit rd)) 0))))
              (xav-a64-gc-upd-gpr st0 rd tag-p (and tag-p (not fx0)) fx0 nil v

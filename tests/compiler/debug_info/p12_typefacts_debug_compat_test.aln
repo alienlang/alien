@@ -205,11 +205,24 @@
       (zero-funcs (cdr syms)
         (if (and (equal (nth 2 sy) "FUNC") (equal (nth 1 sy) "0") (not (s/starts-with (nth 3 sy) "."))) (fx+ acc 1) acc)))))
 
-;; True when every name of `need` is a FUNC symbol with a positive size.
+;; Size of the user function `nm` or, when -O2 kept only a specialized clone of it, of its `<nm>.lambda*` symbol, or -1.
+(def- user-size ((syms (list any)) (nm str)) -> i64
+  (let ((z (func-size syms nm)))
+    (if (fx>= z 0) z (clone-size syms (cat nm ".lambda")))))
+
+;; Smallest size of the FUNC symbols starting with `pfx` among `syms`, or -1 when there is none.
+(def- clone-size ((syms (list any)) (pfx str)) -> i64
+  (if (null syms)
+    -1
+    (let ((rest (clone-size (cdr syms) pfx))
+          (z (if (and (equal (nth 2 (car syms)) "FUNC") (s/starts-with (nth 3 (car syms)) pfx)) (num-field (nth 1 (car syms))) -1)))
+      (cond ((fx< z 0) rest) ((fx< rest 0) z) ((fx< z rest) z) (t rest)))))
+
+;; True when every name of `need` is a user function whose symbol (its own or its clone's) has a positive size.
 (def- all-sized-p ((syms (list any)) (need (list str))) -> bool
   (cond
     ((null need) t)
-    ((fx> (func-size syms (car need)) 0) (all-sized-p syms (cdr need)))
+    ((fx> (user-size syms (car need)) 0) (all-sized-p syms (cdr need)))
     (t nil)))
 
 ;; A readelf decimal or `0x` hex number field, or -1.

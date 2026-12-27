@@ -370,13 +370,14 @@
         (u8-x1-one s end fl64 cur orig (fx- 64 depth) depth mask pos lim out))))
 
   ;; Finishes all four stream tails directly into out !u8-vec with zero QuadEnd heap struct allocation (`has-x2` selects X2 vs X1).
+  ;; `ac` packs the 40-bit start `a` and `c - a`; `de` and `ed` hold `d`, `e`, `end` relative to `a`, so inputs may exceed 2^28 B.
   (def- quad4-tails-u8 ((s str) (has-x2 bool) (tab2 (&i32-vec 2048)) (orig (&i32-vec 2048))
                         (ac i64) (de i64) (ed i64) (ll i64) (lb i64)
                         (ap i64) (cp i64) (dp i64) (ep i64)
                         (oac i64) (ode i64) (out !u8-vec)) -> !u8-vec
-    (let* ((a (fxand ac 268435455)) (c (fxshr ac 28))
-           (d (fxand de 268435455)) (e (fxshr de 28))
-           (end (fxand ed 268435455)) (depth (fxshr ed 28))
+    (let* ((a (fxand ac 1099511627775)) (c (fx+ a (fxshr ac 40)))
+           (d (fx+ a (fxand de 268435455))) (e (fx+ a (fxshr de 28)))
+           (end (fx+ a (fxand ed 268435455))) (depth (fxshr ed 28))
            (left (fxand ll 33554431)) (last (fxshr ll 25)) (total (fx+ (fx* left 3) last))
            (oa (fxand oac 134217727)) (oc (fxshr oac 27))
            (od (fxand ode 134217727)) (oe (fxshr ode 27))
@@ -587,8 +588,8 @@
                         (depth i64) (orig (&i32-vec 2048)) (left i64) (last i64) (lbase i64) (buf0 !u8-vec)) -> !u8-vec
     (let* ((total (fx+ (fx* left 3) last))
            (end-off (fx+ lbase total))
-           (ac (fxor a (fxshl c 28))) (de (fxor d (fxshl e 28)))
-           (ed (fxor end (fxshl depth 28))) (ll (fxor left (fxshl last 25)))
+           (ac (fxor a (fxshl (fx- c a) 40))) (de (fxor (fx- d a) (fxshl (fx- e a) 28)))
+           (ed (fxor (fx- end a) (fxshl depth 28))) (ll (fxor left (fxshl last 25)))
            (fl-off (if (or has-x2 (fx< a 15)) 7 (fx- (fx* depth 5) 57)))
            (ac64 (fxor (fx+ (fxshl a 3) fl-off) (fxshl (fx+ (fxshl c 3) fl-off) 30)))
            (de64 (fxor (fx+ (fxshl d 3) fl-off) (fxshl (fx+ (fxshl e 3) fl-off) 30)))

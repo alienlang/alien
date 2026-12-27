@@ -119,6 +119,10 @@
                      "  (if (fx<= n 0) v\n"
                      "    (let (((v1 !i64-vec) (i64-vec-set v 0 n)))\n"
                      "      (evil-loop3 w u v1 (fx- n 1)))))\n"
+                     "(def- evil-loop4 ((v !i64-vec) (w !i64-vec) (n i64)) -> !i64-vec\n"
+                     "  (if (fx<= n 0) v\n"
+                     "    (let (((v1 !i64-vec) (i64-vec-set v 0 n)))\n"
+                     "      (evil-loop4 (if (fx= n 2) (i64-vec-make 4 n) w) v1 (fx- n 1)))))\n"
                      "(def- good-loop ((v !i64-vec) (n i64)) -> !i64-vec\n"
                      "  (if (fx<= n 0) v\n"
                      "    (let (((v1 !i64-vec) (i64-vec-set v 0 n)))\n"
@@ -129,13 +133,14 @@
                      "         ((o3 !i64-vec) (i64-vec-make 4 888))\n"
                      "         ((g !i64-vec) (i64-vec-make 4 5))\n"
                      "         ((g1 !i64-vec) (good-loop g 3))\n"
+                     "         ((h !i64-vec) (evil-loop4 (i64-vec-make 4 9) (i64-vec-make 4 8) 3))\n"
                      "         (r (with-arena\n"
                      "              (let* (((in !i64-vec) (i64-vec-make 4 10))\n"
                      "                     ((in2 !i64-vec) (i64-vec-make 4 20))\n"
                      "                     ((rv !i64-vec) (evil-loop in o 2))\n"
                      "                     ((rv3 !i64-vec) (evil-loop3 in2 o2 o3 3)))\n"
                      "                (fx+ (i64-vec-ref rv 0) (i64-vec-ref rv3 0))))))\n"
-                     "    (fx+ r (i64-vec-ref g1 0))))\n")))
+                     "    (fx+ r (fx+ (i64-vec-ref g1 0) (i64-vec-ref h 0)))))\n")))
          (a2 (emit-airl alien "-O2" swap-src swap-air))
          (ev2 (if (null a2) "" (func-text a2 "evil-loop")))
          (ev2-ok (and (not (null a2))
@@ -143,14 +148,26 @@
                       (s/contains ev2 "(block ptw_tg_1 ")
                       (s/contains ev2 "(l.xor ptw_vb_1 ptw_vb)")
                       (s/contains ev2 "(block ptw_ow_1 ")))
+         (ev3 (if (null a2) "" (func-text a2 "evil-loop3")))
+         (ev3-ok (and (not (null a2))
+                      (fx> (len (func-text a2 "evil-loop3__pwf")) 0)
+                      (s/contains ev3 "(l.xor ptw_vb_1 ptw_vb)")
+                      (s/contains ev3 "(l.xor ptw_vb_2 ptw_vb)")
+                      (s/contains ev3 "(l.xor ptw_vb_2 ptw_vb_1)")
+                      (s/contains ev3 "(br ptw_oc ptw_tg_1 ")
+                      (s/contains ev3 "(br ptw_oc_1 ptw_tg_2 ")
+                      (s/contains ev3 "(call.rt (sym rt_w1d_vec_writable) ptw_ob_2)")))
          (f0 (report (and (not (null a2))
                           ev2-ok
-                          (fx= (len (func-text a2 "evil-loop3__pwf")) 0)
+                          ev3-ok
+                          (fx> (len (func-text a2 "evil-loop4")) 0)
+                          (fx= (len (func-text a2 "evil-loop4__pwf")) 0)
                           (fx> (len (func-text a2 "good-loop__pwf")) 0))
-               "PTW 2-param swap guards both writable+distinct; 3-param unproven back-edge rejected; valid loop keeps twin"
+               "PTW 2- and 3-param rotations guard every param writable + pairwise distinct; unproven back-edge rejected; valid loop keeps twin"
                (if (null a2) "emit-air-l failed"
                  (cat "evil2_ok=" (cat (str ev2-ok)
-                                   (cat " evil3__pwf=" (cat (str (len (func-text a2 "evil-loop3__pwf")))
+                                   (cat (cat " evil3_ok=" (str ev3-ok) " evil4__pwf=")
+                                                    (cat (str (len (func-text a2 "evil-loop4__pwf")))
                                                          (cat " good__pwf=" (str (len (func-text a2 "good-loop__pwf")))))))))))
          (i32-src (join-path work "ptw_i32_sw.aln"))
          (win-obj (join-path work "ptw_i32_sw.obj"))

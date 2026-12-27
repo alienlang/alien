@@ -2308,7 +2308,7 @@
                  (h2m (xa-be-a64-w256-hdr-proj h2is 0 (vec-len h2is) h2vs (map)))
                  (ex-ok (and (not (null ex2)) (equal (car jvz) (nth 1 ex2))
                              (xa-be-a64-w256-exits-match-p (cdr jvz) (nth 2 ex2) h4vs h2vs h4m h2m)))
-                 (chain-ok (and ex-ok (equal e4 e2) (xa-be-a64-w256-ptys-eq-p h4ps h2ps)
+                 (chain-ok (and ex-ok (xa-be-a64-w256-ents-eq-p e4 e2 b1 b2 16) (xa-be-a64-w256-ptys-eq-p h4ps h2ps)
                                 (xa-be-a64-w256-pfacts-ok-p h4ps h2ps (xa-be-a64-w256-param-vren h2ps h4ps (map)))))
                  (ex2i (if (and (not (null ex2)) (null (nth 2 ex2))) (get blkidx (nth 1 ex2)) nil))
                  (ex2b (if (numberp ex2i) (vec-ref blocks ex2i) nil))

@@ -1136,7 +1136,11 @@
       ("unguarded-sse41" "xfn_fpx_n9" ((262 0 1 9) (4 0 7) (21)) 1 262 "rt_has_sse41")
       ("wrong-flag-f16c-for-sse41" "xfn_fpx_n10" ((guard "rt_has_f16c" 9208) (262 0 1 9) (0 9208) (4 0 7) (21)) 4 262 "rt_has_sse41")
       ("wrong-flag-sse41-for-f16c" "xfn_fpx_n11" ((guard "rt_has_sse41" 9209) (225 0 0) (0 9209) (4 0 7) (21)) 4 225 "rt_has_f16c")
-      ("unguarded-pshufb" "xfn_fpx_n12" ((156 0 1) (4 0 7) (21)) 1 156 "rt_has_sse41"))
+      ("unguarded-pshufb" "xfn_fpx_n12" ((156 0 1) (4 0 7) (21)) 1 156 "rt_has_sse41")
+      ;; An immediate store over the slot holding the spilled flag drops the reload's proof.
+      ("imm-store-over-flag-slot" "xfn_fpx_n29"
+       (pro0 (12 4 24) (16 1 "rt_has_sse41") (3 5 -24 1) (142 5 -24 1) (2 1 5 -24) (28 1 1) (5 "e" 9303) (156 0 1)
+        (0 9303) (4 0 7) epi) 11 156 "rt_has_sse41"))
     ;; rt_x64_wr_slow non-CT MIR soundness regressions: raw r10 result, clobbered dead r11, TC/frame arg in r10, lea-rip.
     (xav-nhr-rows "wrslow-neg-" neg-s
       ("raw-r10-gc-slot" "xfn_wrs_n1" 1 (pro1 (12 4 8) (4 10 4096) (9 "rt_x64_wr_slow") (3 5 -16 10) cons7 epi) (10 r1-cons))
@@ -1207,7 +1211,10 @@
       ("fma3-guarded-cmp0-jne" "xfn_fpx_p3"
        ((16 1 "rt_has_avx2_fma") (10 1 0) (5 "ne" 9103) (7 9104) (0 9103) (215 0 1 2) (0 9104) (4 0 7) (21)))
       ("sse41-roundsd-guarded-je" "xfn_fpx_p4"
-       ((guard "rt_has_sse41" 9105) (262 0 1 9) (156 0 1) (0 9105) (4 0 7) (21))))
+       ((guard "rt_has_sse41" 9105) (262 0 1 9) (156 0 1) (0 9105) (4 0 7) (21)))
+      ("sse41-spilled-flag-imm-store-other-slot" "xfn_fpx_p7"
+       (pro0 (12 4 24) (16 1 "rt_has_sse41") (3 5 -24 1) (142 5 -16 4) (2 1 5 -24) (28 1 1) (5 "e" 9109) (156 0 1)
+        (0 9109) (4 0 7) epi)))
     ;; rt_x64_wr_slow positive controls: frameless pure call + framed preservation of tagged rax/rdi across rt_x64_wr_slow.
     (xav-nhr-rows "wrslow-pos-" pos-s
       ("frameless-preserves-rax" "xfn_wrs_p1" ((1 0 7) (4 10 4096) (9 "rt_x64_wr_slow") (28 10 10) (5 "e" 9210) (0 9210) (21)))

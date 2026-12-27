@@ -309,9 +309,11 @@
   (if (null forms)
     nil
     (let ((f (car forms)))
-      (if (and (pairp f) (eq (car f) 'routine) (pairp (cdr f)) (equal (car (cdr f)) name))
-        f
-        (find-routine-form (cdr forms) name)))))
+      (cond
+        ((not (and (pairp f) (pairp (cdr f)) (equal (car (cdr f)) name))) (find-routine-form (cdr forms) name))
+        ((eq (car f) 'routine) f)
+        ((eq (car f) 'parse-s) (find-routine-form (parse-lisp (car (reverse f))) name))
+        (t (find-routine-form (cdr forms) name))))))
 
 ;; Alien-S driver stub + mode 0 (self-cycled sentinel at old_head proves strictly 0 old-node visits during minor GC).
 (def- air-sweep-drv-m0 () -> str

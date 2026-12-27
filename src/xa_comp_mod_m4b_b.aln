@@ -1293,6 +1293,12 @@
                     (p2 (xa-air-m4b-thin-pick-on (nth 0 p1) 0 emap nil (nth 1 p1) (nth 2 p1) nil cand-prov snap on-p (nth 3 p1))))
                (xa-on-ret (if (nth 2 p2) (nth 0 p2) nil) (if (nth 2 p2) (nth 3 p2) ev0) on-p)))))
         (t (xa-on-ret (xa-air-m4b-inline-thin-phase-pgo fns tc thin room pgo) ev0 on-p))))))
+;; Closed-world closure unpacking after local closure SROA and HOF specialization, the order of the M4b pre-inline stages:
+;; unpacking the call of a closure that never escapes would leave its allocation alive behind the capture loads.
+(def xa-air-ipa-cwclo-fns (funcs dk mod-data)
+  (let* ((pre (xa-air-ipa-spec-hof (xa-air-sroa-clo-fns (xa-air-opt-h-known-clo-local funcs) dk) dk))
+         (out (xa-air-cwclo-fns pre dk mod-data)))
+    (if (eq out pre) funcs out)))
 ;; Pre-win stages of `xa-air-opt-h-inline-m4b-fns` with optional opt-notes (`on-p`) and PGO sidecar (`pgo`).
 (def- xa-air-m4b-opt-h-pre-plist-on (funcs data-kinds mod-data cw-ok on-p pgo)
   (let* ((f0 (xa-air-opt-h-known-clo-local funcs))
@@ -1593,7 +1599,7 @@
          (on-p (xa-on-cmod-on-p cmod0))
          (r-inl (if inline-p
                   (let* ((dk0 (xa-air-opt-h-inline-build-data-kinds mod-data (map)))
-                         (hf0 (if (xa-air-cwclo-cmod-ok-p cmod0) (xa-air-cwclo-fns hfuncs0 dk0 mod-data) hfuncs0)))
+                         (hf0 (if (xa-air-cwclo-cmod-ok-p cmod0) (xa-air-ipa-cwclo-fns hfuncs0 dk0 mod-data) hfuncs0)))
                     (xa-air-opt-h-inline-m4b-fns-on-prof hf0 dk0 on-p (xa-cmod-rmv-opt-prof cmod0)))
                   (xa-on-ret hfuncs0 nil on-p)))
          (hfuncs1 (xa-on-v r-inl on-p))

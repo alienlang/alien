@@ -87,6 +87,44 @@
                                 (b/limit-message 67108864) 5 5000000000)))
       (report "zstd" scale bomb declared))))
 
+;; Plaintext of `zstd-four-streams`: `n` letters `a`..`d` drawn from a fixed linear congruential sequence.
+(def- skewed-text ((i i64) (n i64) (x i64) (out !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str out)
+    (let ((y (fxand (fx+ (fx* x 1103515245) 12345) 2147483647)))
+      (skewed-text (fx+ i 1) n y (strbuf-push-byte! out (fx+ 97 (fxand (fxand (fxshr y 16) (fxshr y 21)) 3)))))))
+
+;; Reference-encoder frame (`zstd -1 --no-check`) of `(skewed-text 0 512 7 ...)`: one block whose literals are four Huffman
+;; streams. Alien's own encoder stores such literals raw, which would not reach the four-stream decoder.
+(def- zstd-four-streams () -> str
+  (hex (cat "28b52ffd00480d050006941606e0e9320154151100140013001b88c87b44846bec566f1d5eb8101e186f3808987ca961b4d7"
+            "950066a11e660b00f544830381e802f6a219a179d130d9ab00614b3b1f1439c003d83771b88195c91021a300e26061166848"
+            "80041b0020cbc8d6903a93b3f43918436e33c45c2803f433d8678aeba91c60a3d94a76a3f03d8a9f9b1a100a97e57a328442"
+            "6e34b24d988262450d08a1a80c8351803b340032")))
+
+;; Writes the skippable frame header of a `gap`-byte payload and `wire` right after that payload to the open file `fd`, then
+;; closes it. The payload stays a hole, so the file costs a few disk blocks. Returns true when both writes are complete.
+(def- write-sparse ((fd i64) (gap i64) (wire str)) -> bool !fs
+  (let* ((w0 (fd-pwrite fd (cat (bytes-u32 407710288) (bytes-u32 gap)) 0))
+         (w1 (fd-pwrite fd wire (fx+ gap 8)))
+         (_c (fd-close fd)))
+    (and (fx= w0 8) (fx= w1 (len wire)))))
+
+;; Decodes a frame of four-stream Huffman literals that starts right after a 2^28-byte skippable frame of a sparse mapped
+;; file, so every stream offset needs more than 28 bits. The unlink is armed only once the O_CREAT|O_EXCL open has
+;; succeeded, because a failed open may mean the path belongs to someone else.
+(def zstd-sparse-cursor () -> str (!fs !io)
+  (let* ((text (skewed-text 0 512 7 (strbuf-new 512)))
+         (path (cat "/tmp/alien-zstd-sparse-" (str (sys-time-ns)) "-" (str (bytes-u32-at (sys-random-bytes 4) 0)) ".zst"))
+         (fd (fd-open path 14 384))
+         (res (if (fx< fd 0) (r/Err "cannot create the sparse file")
+                (unwind-protect
+                  (if (write-sparse fd 268435456 (zstd-four-streams)) (z/decompress (mmap-file path))
+                    (r/Err "cannot write the sparse file"))
+                  (sys-unlink path)))))
+    (match res
+      ((r/Err msg) (cat "FAIL zstd sparse: " msg))
+      ((r/Ok got) (if (equal got text) "COMPRESSION_SCALE_OK zstd sparse 2^28 cursor" "FAIL zstd sparse: wrong bytes")))))
+
 ;; Exercises the packed cursor above 2^27 without shipping a large fixture. The second frame
 ;; uses both literal and match extensions; the final literal-only sequences take the unpacking path.
 (def lz4-large-cursor () -> bool

@@ -6,6 +6,13 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- AArch64 `-O2` programs no longer allocate a closure per iteration for a local lambda that never escapes, matching
+  x86-64. Bounds checks on a plain vector's window inside a loop now merge again, and 8-lane `f32` copy loops keep their
+  paired 128-bit code on Wasm32.
+- On AArch64 the register allocator now keeps values in place on the way from an unrolled loop into its remainder loop
+  when some loop variables restart from a constant there. A 14-variable test loop needs 1 register move instead of 5.
+- Fixed zstd decoding of Huffman literals that start 256 MiB or more into the input. They were rejected as corrupt.
+- `alien-ir-verify` no longer rejects valid AArch64 code that builds large constants with `movk`.
 - **ML CPU decode burst and W7 daemon hardening:** Eliminate per-step daemon decode RPC overhead in
   `lib/ml/serve_mods/{infer_engine,spec_fast}.aln`, `lib/ml/plan_mods/static_plan.aln`, and
   `lib/ml/models_mods/hf_gpt2.aln` via donated BATCH_INLINE verify descriptors, `!strbuf`-formatted
