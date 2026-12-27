@@ -360,6 +360,15 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   defines and instrumentation.
 - The [AlienOS web glue audit](reports/alien-os-web-glue-audit-2026-12-26.md) inventories all 28 `.mjs` files and records
   why none of the candidates it prototyped or screened through the current bridges avoids a bigger or slower page.
+- **Dual-arch Pure-Alien 60-cell Llama-3 inference suite (A100 `sm_80` + H100 `sm_90a`):** Added 38 dual-arch
+  `--caps none` Pure-Alien PTX kernels under `bench/ml/infer/` (core, overlapped `cp.async.cg` FP32 FlashAttention
+  and Split-K GEMM, and `prmt.b32` + `ldmatrix` W8A16 TC engines; 118 `sm_80` / 151 `sm_90a` combined with Wave A/B),
+  plus a 60-cell driver, evidence-backed fail-closed `-O1`/`-O2` collector, and 4-part certifier
+  (`tests/ml/gpu/hopper/test_h100_infer_pure_aln_cert.aln`). Paired 3-pair ABBA sweeps vs PyTorch 2.11.0 fastest mode
+  score **58W/2T/0L** (`60/60` strictly faster, `1.0122x..7.3945x`) on A100 and **45W/13T/2L** (`53/60` strictly
+  faster, `0.9276x..9.8138x`; zero losses on BF16, FP32, and W4A16) on H100, with Gate S `0` spills (`ptxas` 12.8
+  and 13.0), 4-tool unmasked `compute-sanitizer` `0/0/0/0` across all `38/38` verified kernels, `4/4` CUDA `719`
+  device traps, and `7/7` shared-weight parity on both GPUs ([certification report](reports/alien-h100-infer-60-pure-aln.md)).
 - **Media permit gate in Typed Alien-S:** The fenced seqlock, permit validation, and ring state now export
   the same C ABI from Typed Alien-S, while the remaining C covers only callbacks and kernels. Produce plus
   consume runs about 4.2x faster at 960 frames because block moves and scrubs use portable v128.

@@ -1,0 +1,509 @@
+;;; tests/ml/gpu/hopper/test_h100_infer_pure_aln_cert.aln -- 4-Part Fail-Closed Dual-Arch (A100 + H100) 60-Cell Pure-Alien Certifier.
+;;;
+;;; Runs directly under build/alien-run --lib-dir lib (zero extra --lib-dir needed):
+;;;   Part 1: --caps none compile checks on all 4 PTX emitters, zero raw PTX strings in source,
+;;;           live dual-arch PTX emission (sm_80 PTX 7.8 + sm_90a PTX 8.5, 38 entries, exact reqntid,
+;;;           sm_86 rejection), and live source_tree_sha256 + PTX SHA-256 tie-back.
+;;;   Part 2: Exact independent recomputation of all 120 cells (60 A100 + 60 H100) from stored 3-pair
+;;;           ABBA runs including exact pt_best_mode argmin across {eager, cudagraph, compile_cg},
+;;;           all_win_summary and all 4 by_dtype_summary tallies/min/max speedups, 7/7 parity case
+;;;           details, distinct raw_run_sha256, active_handles==[0,0,0], and 7 hashed gate proofs.
+;;;   Part 3: 13 adversarial negative tamper tests (incl. rival-swap, empty by_dtype_summary,
+;;;           max_speedup=999, missing gate evidence, duplicate run hash, missing parity case) -- all MUST fail closed.
+;;;   Part 4: Optional live GPU verification (--run-live-gpu 1): 38/38 op-check + all 4 CUDA 719 traps.
+
+(import str :as s)
+(import sh :as sh)
+(import sjson :as sj)
+(import crypto :as cr)
+
+;; Raises fail-closed certification error when ok is false.
+(def- req! ((ok bool) (msg str)) -> bool (!try)
+  (if ok t (error (cat "INF60_CERT_FAIL: " msg))))
+
+;; Unwraps (ok v) or errors.
+(def- ok! ((ctx str) (r (pair sym any))) -> any (!try)
+  (if (eq (car r) 'ok) (cdr r) (error (cat "INF60_CERT_FAIL [" ctx "]: " (str (cdr r))))))
+
+;; Basic f64 comparisons, absolute value, and 4-decimal rounding.
+(def- f64<= ((a f64) (b f64)) -> bool (or (f64< a b) (f64= a b)))
+(def- f64>= ((a f64) (b f64)) -> bool (or (f64> a b) (f64= a b)))
+(def- f64abs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+(def- round4 ((x f64)) -> f64
+  (let* ((sc (f64* x 10000.0))
+         (q (if (f64>= sc 0.0) (f64->int (f64+ sc 0.5)) (f64->int (f64- sc 0.5)))))
+    (f64/ (f64 q) 10000.0)))
+
+;; Converts int or float JSON number to f64, returning -1.0 on invalid type.
+(def- num0 ((v any)) -> f64 (cond ((f64p v) v) ((numberp v) (f64 v)) (t -1.0)))
+
+;; Sorts 3 f64 values ascending.
+(def- sort3 ((a f64) (b f64) (c f64)) -> (list f64)
+  (let* ((p0 (if (f64<= a b) (list a b) (list b a))) (x0 (nth 0 p0)) (x1 (nth 1 p0)))
+    (cond ((f64<= c x0) (list c x0 x1)) ((f64<= c x1) (list x0 c x1)) (t (list x0 x1 c)))))
+
+;; Classifies speedup into win / tie / loss.
+(def- cls-sp ((sp f64)) -> str (cond ((f64>= sp 1.02) "win") ((f64< sp 0.98) "loss") (t "tie")))
+
+;; Lowercase hex validator of exact length n.
+(def- hex-ch? ((c i64)) -> bool (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 97) (fx<= c 102))))
+(def- hex-go ((t0 str) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((hex-ch? (byte t0 i)) (hex-go t0 (fx+ i 1) n))
+    (t nil)))
+(def- valid-hex? ((t0 str) (n i64)) -> bool (and (fx= (len t0) n) (hex-go t0 0 n)))
+
+;; Canonical source files hashed into source_tree_sha256 (must match collector).
+(def- source-files () -> (list str)
+  (list "bench/ml/infer/cuda_h100_infer_core_ptx.aln"
+        "bench/ml/infer/cuda_h100_infer_f32_ptx.aln"
+        "bench/ml/infer/cuda_h100_infer_w8_ptx.aln"
+        "bench/ml/infer/cuda_h100_infer_ptx.aln"
+        "bench/ml/infer/bench_h100_infer_pure_aln.aln"
+        "bench/ml/infer/bench_h100_infer_collect_pure_aln.aln"
+        "bench/ml/bench_a100_pt_infer.py"))
+
+;; Computes live source_tree_sha256 in memory.
+(def- live-src-sha-go! ((fs (list str)) (acc str)) -> str (!fs-ro !try)
+  (if (null fs) (cr/sha256-hex acc)
+    (live-src-sha-go! (cdr fs) (cat acc (car fs) ":" (cr/sha256-hex (read-file (car fs))) "\n"))))
+
+;; Checks --caps none on all 4 PTX modules and verifies zero raw PTX string literals in source.
+(def- check-ptx-sources! ((fs (list str))) -> bool (!io !fs-ro !exec !try)
+  (if (null fs) t
+    (let* ((f (car fs))
+           (txt (read-file f))
+           (_n1 (req! (fx< (string-find txt ".visible .entry " 0) 0) (cat "raw PTX literal in " f)))
+           (_n2 (req! (fx< (string-find txt ".version 8." 0) 0) (cat "raw PTX version literal in " f)))
+           (_n3 (req! (fx< (string-find txt ".version 7." 0) 0) (cat "raw PTX v7 literal in " f)))
+           (_n4 (req! (fx< (string-find txt ".target sm_" 0) 0) (cat "raw PTX target literal in " f)))
+           (r (sh/exec-cmd (list "build/alien" "--check-only" "--caps" "none" "--lib-dir" "lib" "--lib-dir" "bench/ml" "--file" f) nil)))
+      (req! (fx= (at r 0) 0) (cat "--caps none check failed for " f ": " (at r 2)))
+      (check-ptx-sources! (cdr fs)))))
+
+;; Emits live dual-arch PTX via subprocess with --lib-dir bench/ml, checks headers/38-entries/reqntid/sm_86-reject, returns 6 SHA-256 hashes.
+(def- part1-live-ptx! () -> (map str str) (!io !fs !fs-ro !exec !try)
+  (check-ptx-sources! (list "bench/ml/infer/cuda_h100_infer_core_ptx.aln"
+                            "bench/ml/infer/cuda_h100_infer_f32_ptx.aln"
+                            "bench/ml/infer/cuda_h100_infer_w8_ptx.aln"
+                            "bench/ml/infer/cuda_h100_infer_ptx.aln"))
+  (let* ((td (sh/mktemp-dir "inf60_cert_p1"))
+         (tmp (cat td "/p1.aln"))
+         (code (cat "(import str :as s)\n(import crypto :as cr)\n(import sjson :as sj)\n"
+                    "(import cuda_h100_w4a16_ptx :as wa)\n(import cuda_h100_oss_fw_ptx :as wb)\n(import infer.cuda_h100_infer_ptx :as inf)\n"
+                    "(def- cnt ((h str) (n str) (p i64) (a i64)) -> i64 (let ((i (string-find h n p))) (if (fx< i 0) a (cnt h n (fx+ i (len n)) (fx+ a 1)))))\n"
+                    "(def- chk-sc ((p str) (sc (list any))) -> bool !try (if (null sc) t (let* ((nm (nth 0 (car sc))) (nt (nth 1 (car sc))) (i (string-find p (cat \".visible .entry \" nm \"(\") 0))) (if (fx< i 0) (error (cat \"missing \" nm)) (let* ((nx (string-find p \".visible .entry \" (fx+ i 16))) (end (if (fx< nx 0) (len p) nx)) (blk (sub p i end))) (if (fx< (string-find blk (cat \".reqntid \" (str nt)) 0) 0) (error (cat \"bad reqntid \" nm)) (chk-sc p (cdr sc))))))))\n"
+                    "(def main () -> i64 (!io !try)\n"
+                    "  (let* ((wa8 (cdr (wa/w4a16-wave-a-ptx 'sm_80))) (wb8 (cdr (wb/oss-fw-wave-b-ptx 'sm_80))) (in8 (cdr (inf/infer-ptx-sm80)))\n"
+                    "         (wa9 (cdr (wa/w4a16-wave-a-ptx 'sm_90a))) (wb9 (cdr (wb/oss-fw-wave-b-ptx 'sm_90a))) (in9 (cdr (inf/infer-ptx-sm90a)))\n"
+                    "         (bad (inf/infer-ptx-for-arch 'sm_86)) (sc8 (inf/infer-schemas-for-arch 'sm_80)) (sc9 (inf/infer-schemas-for-arch 'sm_90a)))\n"
+                    "    (if (not (eq (car bad) 'err)) (error \"sm_86 not rejected\") nil)\n"
+                    "    (if (not (and (fx= (len sc8) 38) (fx= (len sc9) 38))) (error \"schema len != 38\") nil)\n"
+                    "    (if (not (and (fx= (cnt in8 \".visible .entry \" 0 0) 38) (fx= (cnt in9 \".visible .entry \" 0 0) 38))) (error \"entry count != 38\") nil)\n"
+                    "    (if (or (fx< (string-find in8 \".version 7.8\" 0) 0) (fx< (string-find in8 \".target sm_80\" 0) 0)) (error \"bad sm_80 header\") nil)\n"
+                    "    (if (or (fx< (string-find in9 \".version 8.5\" 0) 0) (fx< (string-find in9 \".target sm_90a\" 0) 0)) (error \"bad sm_90a header\") nil)\n"
+                    "    (chk-sc in8 sc8) (chk-sc in9 sc9)\n"
+                    "    (print (cat (sj/encode (put (put (put (put (put (put (map) \"wa80\" (cr/sha256-hex wa8)) \"wb80\" (cr/sha256-hex wb8)) \"in80\" (cr/sha256-hex in8)) \"wa90\" (cr/sha256-hex wa9)) \"wb90\" (cr/sha256-hex wb9)) \"in90\" (cr/sha256-hex in9))) \"\\n\")) 0))\n(main)\n"))
+         (_w (write-file tmp code))
+         (r (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "--lib-dir" "bench/ml" tmp) nil))
+         (_u (sys-unlink tmp))
+         (_rm (sh/rm-rf td)))
+    (req! (fx= (at r 0) 0) (cat "Part 1 PTX emission failed: " (at r 1) (at r 2)))
+    (ok! "p1-json" (sj/decode (s/trim (at r 1))))))
+
+;; Extracts sorted 3-element run vec (min med max) or nil on invalid shape.
+(def- stats3-vec ((v any)) -> (list f64)
+  (if (not (and (vecp v) (fx= (len v) 3))) nil
+    (let* ((a (num0 (at v 0))) (b (num0 (at v 1))) (c (num0 (at v 2))))
+      (if (and (f64> a 0.0) (f64> b 0.0) (f64> c 0.0)) (sort3 a b c) nil))))
+
+;; Returns true iff two 3-element numeric vectors match elementwise with exact f64 equality.
+(def- vec3-eq? ((a any) (b any)) -> bool
+  (and (vecp a) (vecp b) (fx= (len a) 3) (fx= (len b) 3)
+       (f64= (num0 (at a 0)) (num0 (at b 0)))
+       (f64= (num0 (at a 1)) (num0 (at b 1)))
+       (f64= (num0 (at a 2)) (num0 (at b 2)))))
+
+;; Rounds f64 to 2 decimal places (matching collector spread_pct rounding).
+(def- round2 ((x f64)) -> f64
+  (let* ((sc (f64* x 100.0)) (q (if (f64>= sc 0.0) (f64->int (f64+ sc 0.5)) (f64->int (f64- sc 0.5)))))
+    (f64/ (f64 q) 100.0)))
+
+;; Checks one cell including exact pt_best_mode argmin, exact pt_best_runs_ms array, and min/max/spread consistency.
+(def- verify-cell ((c any) (ctx str)) -> (pair sym any)
+  (if (not (mapp c)) (cons 'err (cat "missing cell " ctx))
+    (let* ((as3 (stats3-vec (get c "aln_runs_ms")))
+           (es3 (stats3-vec (get c "pt_eager_runs_ms")))
+           (gs3 (stats3-vec (get c "pt_cg_runs_ms")))
+           (cs3 (stats3-vec (get c "pt_compile_cg_runs_ms")))
+           (ps3 (stats3-vec (get c "pt_best_runs_ms"))))
+      (if (or (null as3) (null es3) (null gs3) (null cs3) (null ps3))
+        (cons 'err (cat "invalid/missing run arrays at " ctx))
+        (let* ((amin (nth 0 as3)) (amed (nth 1 as3)) (amax (nth 2 as3))
+               (asp (round2 (f64* 100.0 (f64/ (f64- amax amin) amed))))
+               (emed (nth 1 es3)) (gmed (nth 1 gs3)) (cmed (nth 1 cs3))
+               (exp-bm (cond ((and (f64<= cmed gmed) (f64<= cmed emed)) "compile_cg")
+                             ((f64<= gmed emed) "cudagraph") (t "eager")))
+               (exp-bvec (cond ((equal exp-bm "compile_cg") (get c "pt_compile_cg_runs_ms"))
+                               ((equal exp-bm "cudagraph") (get c "pt_cg_runs_ms"))
+                               (t (get c "pt_eager_runs_ms"))))
+               (pmin (nth 0 ps3)) (pmed (nth 1 ps3)) (pmax (nth 2 ps3))
+               (psp (round2 (f64* 100.0 (f64/ (f64- pmax pmin) pmed))))
+               (exp-bmed (cond ((equal exp-bm "compile_cg") cmed) ((equal exp-bm "cudagraph") gmed) (t emed)))
+               (exp-sp (round4 (f64/ exp-bmed amed)))
+               (exp-v (cls-sp exp-sp))
+               (exp-sf (f64< amed exp-bmed)))
+          (cond
+            ((not (f64< (f64abs (f64- (num0 (get c "aln_median_ms")) amed)) 1e-5)) (cons 'err (cat "aln_median_ms tamper at " ctx)))
+            ((not (f64< (f64abs (f64- (num0 (get c "aln_min_ms")) amin)) 1e-5)) (cons 'err (cat "aln_min_ms tamper at " ctx)))
+            ((not (f64< (f64abs (f64- (num0 (get c "aln_max_ms")) amax)) 1e-5)) (cons 'err (cat "aln_max_ms tamper at " ctx)))
+            ((not (f64< (f64abs (f64- (num0 (get c "aln_spread_pct")) asp)) 0.02)) (cons 'err (cat "aln_spread_pct tamper at " ctx)))
+            ((not (f64< (f64abs (f64- (num0 (get c "pt_eager_ms")) emed)) 1e-5)) (cons 'err (cat "pt_eager_ms tamper at " ctx)))
+            ((not (f64< (f64abs (f64- (num0 (get c "pt_cg_ms")) gmed)) 1e-5)) (cons 'err (cat "pt_cg_ms tamper at " ctx)))
+            ((not (f64< (f64abs (f64- (num0 (get c "pt_compile_cg_ms")) cmed)) 1e-5)) (cons 'err (cat "pt_compile_cg_ms tamper at " ctx)))
+            ((not (equal (sj/jget-str c "pt_best_mode" "") exp-bm)) (cons 'err (cat "pt_best_mode tamper at " ctx)))
+            ((not (vec3-eq? (get c "pt_best_runs_ms") exp-bvec)) (cons 'err (cat "pt_best_runs_ms array mismatch at " ctx)))
+            ((not (f64< (f64abs (f64- (num0 (get c "pt_best_median_ms")) exp-bmed)) 1e-5)) (cons 'err (cat "pt_best_median_ms tamper at " ctx)))
+            ((not (f64< (f64abs (f64- (num0 (get c "pt_best_min_ms")) pmin)) 1e-5)) (cons 'err (cat "pt_best_min_ms tamper at " ctx)))
+            ((not (f64< (f64abs (f64- (num0 (get c "pt_best_max_ms")) pmax)) 1e-5)) (cons 'err (cat "pt_best_max_ms tamper at " ctx)))
+            ((not (f64< (f64abs (f64- (num0 (get c "pt_best_spread_pct")) psp)) 0.02)) (cons 'err (cat "pt_best_spread_pct tamper at " ctx)))
+            ((not (f64< (f64abs (f64- (num0 (get c "speedup")) exp-sp)) 1e-5)) (cons 'err (cat "speedup tamper at " ctx)))
+            ((not (equal (sj/jget-str c "verdict" "") exp-v)) (cons 'err (cat "verdict tamper at " ctx)))
+            ((not (eq (sj/json-true-p (get c "strict_faster")) exp-sf)) (cons 'err (cat "strict_faster tamper at " ctx)))
+            (t (cons 'ok (list (if (equal exp-v "win") 1 0) (if (equal exp-v "tie") 1 0)
+                               (if (equal exp-v "loss") 1 0) (if exp-sf 1 0) exp-sp exp-sp)))))))))
+
+;; Merges two 6-element tally lists (w t l sf min-sp max-sp).
+(def- merge6 ((a (list any)) (b (list any))) -> (list any)
+  (list (fx+ (nth 0 a) (nth 0 b)) (fx+ (nth 1 a) (nth 1 b)) (fx+ (nth 2 a) (nth 2 b)) (fx+ (nth 3 a) (nth 3 b))
+        (if (f64< (nth 4 a) (nth 4 b)) (nth 4 a) (nth 4 b))
+        (if (f64> (nth 5 a) (nth 5 b)) (nth 5 a) (nth 5 b))))
+
+;; Checks a summary map against computed 6-tuple (w t l sf mn mx) and expected cell count n.
+(def- check-summary ((sm any) (t6 (list any)) (want-n i64) (lbl str)) -> (pair sym any)
+  (cond
+    ((not (mapp sm)) (cons 'err (cat lbl ": missing summary map")))
+    ((not (and (fx= (fx+ (nth 0 t6) (fx+ (nth 1 t6) (nth 2 t6))) want-n) (fx= (sj/jget-int sm "total_cells" -1) want-n)))
+     (cons 'err (cat lbl ": total_cells mismatch")))
+    ((not (fx= (sj/jget-int sm "wins" -1) (nth 0 t6))) (cons 'err (cat lbl ": wins mismatch")))
+    ((not (fx= (sj/jget-int sm "ties" -1) (nth 1 t6))) (cons 'err (cat lbl ": ties mismatch")))
+    ((not (fx= (sj/jget-int sm "losses" -1) (nth 2 t6))) (cons 'err (cat lbl ": losses mismatch")))
+    ((not (fx= (sj/jget-int sm "strict_faster" -1) (nth 3 t6))) (cons 'err (cat lbl ": strict_faster mismatch")))
+    ((not (f64< (f64abs (f64- (num0 (get sm "min_speedup")) (nth 4 t6))) 1e-4)) (cons 'err (cat lbl ": min_speedup mismatch")))
+    ((not (f64< (f64abs (f64- (num0 (get sm "max_speedup")) (nth 5 t6))) 1e-4)) (cons 'err (cat lbl ": max_speedup mismatch")))
+    (t (cons 'ok t))))
+
+;; Verifies a list of cells for one (model, dtype, phase).
+(def- verify-cs ((pm any) (ks (list str)) (pfx str) (acc (list any))) -> (pair sym any)
+  (if (null ks) (cons 'ok acc)
+    (let ((r (verify-cell (get pm (car ks)) (cat pfx "/" (car ks)))))
+      (if (eq (car r) 'err) r (verify-cs pm (cdr ks) pfx (merge6 acc (cdr r)))))))
+
+;; Verifies all 5 cells for one (model, dtype).
+(def- verify-md ((h2h any) (m str) (dt str)) -> (pair sym any)
+  (let ((md (if (mapp h2h) (get h2h m) nil)))
+    (if (not (mapp md)) (cons 'err (cat "missing model " m))
+      (let ((dd (get md dt)))
+        (if (not (mapp dd)) (cons 'err (cat "missing dtype " m "/" dt))
+          (let ((pre (get dd "prefill")) (dec (get dd "decode")))
+            (if (not (and (mapp pre) (mapp dec))) (cons 'err (cat "missing prefill/decode " m "/" dt))
+              (let ((rp (verify-cs pre (list "s128" "s512") (cat m "/" dt) (list 0 0 0 0 1.0e9 0.0))))
+                (if (eq (car rp) 'err) rp
+                  (verify-cs dec (list "b1" "b8" "b32") (cat m "/" dt) (cdr rp)))))))))))
+
+;; Verifies one dtype across all 3 models.
+(def- verify-dt-models ((h2h any) (ms (list str)) (dt str) (acc (list any))) -> (pair sym any)
+  (if (null ms) (cons 'ok acc)
+    (let ((r (verify-md h2h (car ms) dt)))
+      (if (eq (car r) 'err) r (verify-dt-models h2h (cdr ms) dt (merge6 acc (cdr r)))))))
+
+;; Verifies all 4 dtypes and their by_dtype_summary entries, returning combined 60-cell tally.
+(def- verify-all-dts ((h2h any) (by-dt any) (dts (list str)) (lbl str) (acc (list any))) -> (pair sym any)
+  (if (null dts) (cons 'ok acc)
+    (let* ((dt (car dts)) (rd (verify-dt-models h2h (list "llama3_1b" "llama3_3b" "llama3_8b") dt (list 0 0 0 0 1.0e9 0.0))))
+      (if (eq (car rd) 'err) rd
+        (let ((rs (check-summary (if (mapp by-dt) (get by-dt dt) nil) (cdr rd) 15 (cat lbl "/by_dtype/" dt))))
+          (if (eq (car rs) 'err) rs (verify-all-dts h2h by-dt (cdr dts) lbl (merge6 acc (cdr rd)))))))))
+
+;; Verifies all elements of vec v are distinct 64-char hex strings.
+(def- distinct-hex64-vec? ((v any) (i i64) (n i64) (seen (map str i64))) -> bool
+  (if (fx>= i n) t
+    (let ((s0 (at v i)))
+      (if (and (stringp s0) (valid-hex? s0 64) (fx= (map-get-or seen s0 0) 0))
+        (distinct-hex64-vec? v (fx+ i 1) n (put seen s0 1))
+        nil))))
+
+;; Verifies all 7 required parity cases inside parity.cases enforce strict numeric bounds (including [0.9995, 1.0001] cosine & top-1 counts).
+(def- check-parity-cases ((cases any) (pairs (list (pair str str)))) -> bool
+  (if (null pairs) t
+    (let* ((cn (car (car pairs))) (md (cdr (car pairs)))
+           (cm (if (mapp cases) (get cases cn) nil))
+           (en (if (mapp cm) (get cm md) nil))
+           (lim (if (equal md "f32") 1.0e-4 0.25))
+           (is1b (equal cn "parity_1b_dh64"))
+           (top1 (if (mapp en) (get en "top1_matches") nil))
+           (t1-ok (and (stringp top1) (or (equal top1 "9/9") (and (not (equal md "f32")) (equal top1 "8/9")))))
+           (b8t (if (mapp en) (get en "b8_top1_matches") nil))
+           (ext-ok
+             (if (not is1b) t
+               (and (mapp en)
+                    (sj/json-true-p (get en "s128_top1_exact"))
+                    (f64>= (num0 (get en "s128_prefill_cosine")) 0.9995)
+                    (f64<= (num0 (get en "s128_prefill_cosine")) 1.0001)
+                    (f64>= (num0 (get en "s128_prefill_max_abs")) 0.0)
+                    (f64<= (num0 (get en "s128_prefill_max_abs")) lim)
+                    (f64>= (num0 (get en "b8_paged_decode_min_cosine")) 0.9995)
+                    (f64<= (num0 (get en "b8_paged_decode_min_cosine")) 1.0001)
+                    (f64>= (num0 (get en "b8_paged_decode_max_abs")) 0.0)
+                    (f64<= (num0 (get en "b8_paged_decode_max_abs")) lim)
+                    (stringp b8t)
+                    (or (equal b8t "8/8") (and (equal md "w4a16") (equal b8t "7/8")))))))
+      (if (and (mapp en)
+               (sj/json-true-p (get en "ok"))
+               (sj/json-true-p (get en "non_tie_top1_exact"))
+               t1-ok
+               (f64>= (num0 (get en "prefill_cosine")) 0.9995)
+               (f64<= (num0 (get en "prefill_cosine")) 1.0001)
+               (f64>= (num0 (get en "decode_min_cosine")) 0.9995)
+               (f64<= (num0 (get en "decode_min_cosine")) 1.0001)
+               (f64>= (num0 (get en "prefill_max_abs")) 0.0)
+               (f64<= (num0 (get en "prefill_max_abs")) lim)
+               (f64>= (num0 (get en "decode_max_abs")) 0.0)
+               (f64<= (num0 (get en "decode_max_abs")) lim)
+               ext-ok)
+        (check-parity-cases cases (cdr pairs))
+        nil))))
+
+;; Verifies all 9 hashed gate log & cubin digests (distinct ptxas 12.8 != 13.0 logs & cubins, pairwise distinct 4-tool sanitizer digests) and 4 traps.
+(def- check-gates ((gates any)) -> bool
+  (if (not (mapp gates)) nil
+    (let* ((cs (get gates "compute_sanitizer_4tool"))
+           (tr (get gates "device_traps_cuda_719"))
+           (ev (get gates "evidence_sha256"))
+           (p12 (if (mapp ev) (sj/jget-str ev "ptxas_12_8_sha256" "") ""))
+           (p13 (if (mapp ev) (sj/jget-str ev "ptxas_13_0_sha256" "") ""))
+           (c12 (if (mapp ev) (sj/jget-str ev "ptxas_12_8_cubin_sha256" "") ""))
+           (c13 (if (mapp ev) (sj/jget-str ev "ptxas_13_0_cubin_sha256" "") ""))
+           (sm (if (mapp ev) (sj/jget-str ev "cs_memcheck_sha256" "") ""))
+           (sr (if (mapp ev) (sj/jget-str ev "cs_racecheck_sha256" "") ""))
+           (si (if (mapp ev) (sj/jget-str ev "cs_initcheck_sha256" "") ""))
+           (ss (if (mapp ev) (sj/jget-str ev "cs_synccheck_sha256" "") "")))
+      (and (fx= (sj/jget-int gates "gate_s_ptxas_12_8_13_0_spills" -1) 0)
+           (mapp cs) (fx= (sj/jget-int cs "memcheck" -1) 0) (fx= (sj/jget-int cs "racecheck" -1) 0)
+           (fx= (sj/jget-int cs "initcheck" -1) 0) (fx= (sj/jget-int cs "synccheck" -1) 0)
+           (vecp tr) (fx= (len tr) 4)
+           (equal (at tr 0) "bad_tok_emb") (equal (at tr 1) "bad_pos_kv")
+           (equal (at tr 2) "bad_smem_f32") (equal (at tr 3) "bad_smem_w8")
+           (mapp ev)
+           (valid-hex? p12 64) (valid-hex? p13 64) (not (equal p12 p13))
+           (valid-hex? c12 64) (valid-hex? c13 64) (not (equal c12 c13))
+           (distinct-hex64-vec? (vec sm sr si ss) 0 4 (map))
+           (valid-hex? (sj/jget-str ev "traps_log_sha256" "") 64)))))
+
+;; Returns true iff sha is a non-zero 40-hex commit existing in the local git repository.
+(def- valid-base-commit? ((sha str)) -> bool (!exec)
+  (and (valid-hex? sha 40)
+       (not (equal sha "0000000000000000000000000000000000000000"))
+       (fx= (at (sh/exec-cmd (list "git" "cat-file" "-e" (cat sha "^{commit}")) nil) 0) 0)))
+
+;; Full fail-closed validator returning (ok t) or (err msg).
+(def- validate-result-doc ((doc any) (is-h100 bool) (wa-sha str) (wb-sha str) (inf-sha str) (src-sha str) (lbl str)) -> (pair sym any) (!exec)
+  (cond
+    ((not (mapp doc)) (cons 'err (cat lbl ": doc not map")))
+    ((not (fx= (sj/jget-int doc "schema_version" -1) 4)) (cons 'err (cat lbl ": schema_version != 4")))
+    ((not (equal (sj/jget-str doc "suite" "") "dual_arch_infer60_pure_aln")) (cons 'err (cat lbl ": suite mismatch")))
+    (t
+      (let* ((hw (get doc "hardware")) (prov (get doc "provenance")) (gates (get doc "gates"))
+             (par (get doc "parity")) (sum (get doc "all_win_summary"))
+             (by-dt (get doc "by_dtype_summary")) (h2h (get doc "head_to_head"))
+             (ah (if (mapp prov) (get prov "active_handles_per_run") nil))
+             (ao (if (mapp prov) (get prov "abba_order") nil))
+             (rs (if (mapp prov) (get prov "raw_run_sha256") nil))
+             (arch (if (mapp hw) (sj/jget-str hw "sm_arch" "") "")))
+        (cond
+          ((not (and (mapp hw) (if is-h100 (or (equal arch "sm_90") (equal arch "sm_90a")) (equal arch "sm_80"))))
+           (cons 'err (cat lbl ": sm_arch mismatch")))
+          ((not (valid-hex? (sj/jget-str hw "gpu_uuid_sha256" "") 64)) (cons 'err (cat lbl ": invalid gpu_uuid_sha256")))
+          ((not (and (mapp prov) (valid-base-commit? (sj/jget-str prov "base_git_commit" "")))) (cons 'err (cat lbl ": invalid/missing base_git_commit")))
+          ((not (equal (sj/jget-str prov "source_tree_sha256" "") src-sha)) (cons 'err (cat lbl ": source_tree_sha256 mismatch")))
+          ((not (equal (sj/jget-str prov "wa_ptx_sha256" "") wa-sha)) (cons 'err (cat lbl ": wa_ptx_sha256 mismatch")))
+          ((not (equal (sj/jget-str prov "wb_ptx_sha256" "") wb-sha)) (cons 'err (cat lbl ": wb_ptx_sha256 mismatch")))
+          ((not (equal (sj/jget-str prov "inf_ptx_sha256" "") inf-sha)) (cons 'err (cat lbl ": inf_ptx_sha256 mismatch")))
+          ((not (and (fx= (sj/jget-int prov "part2_kernel_count" -1) 38)
+                     (fx>= (sj/jget-int prov "iters" -1) 10)
+                     (fx= (sj/jget-int prov "ctx_len" -1) 128))) (cons 'err (cat lbl ": invalid provenance params")))
+          ((not (and (vecp ao) (fx= (len ao) 6) (equal (at ao 0) "aln0") (equal (at ao 1) "pt0") (equal (at ao 2) "pt1")
+                     (equal (at ao 3) "aln1") (equal (at ao 4) "aln2") (equal (at ao 5) "pt2")))
+           (cons 'err (cat lbl ": abba_order mismatch")))
+          ((not (and (vecp rs) (fx= (len rs) 6) (distinct-hex64-vec? rs 0 6 (map))))
+           (cons 'err (cat lbl ": raw_run_sha256 missing or duplicate")))
+          ((not (and (vecp ah) (fx= (len ah) 3) (fx= (at ah 0) 0) (fx= (at ah 1) 0) (fx= (at ah 2) 0)))
+           (cons 'err (cat lbl ": active_handles != [0,0,0]")))
+          ((not (check-gates gates)) (cons 'err (cat lbl ": gate evidence invalid")))
+          ((not (and (mapp par) (sj/json-true-p (get par "all_ok")) (fx= (sj/jget-int par "checked_cases" -1) 7)
+                     (equal (sj/jget-str par "sm_arch" "") arch)
+                     (equal (sj/jget-str par "inf_ptx_sha256" "") inf-sha)
+                     (valid-hex? (sj/jget-str par "parity_result_sha256" "") 64)
+                     (not (equal (sj/jget-str par "parity_result_sha256" "") "0000000000000000000000000000000000000000000000000000000000000000"))
+                     (check-parity-cases (get par "cases")
+                       (list (cons "parity_1b_dh64" "f32") (cons "parity_1b_dh64" "bf16")
+                             (cons "parity_1b_dh64" "w8a16") (cons "parity_1b_dh64" "w4a16")
+                             (cons "parity_3b_dh128" "f32") (cons "parity_3b_dh128" "bf16")
+                             (cons "parity_8b_dh128" "bf16")))))
+           (cons 'err (cat lbl ": parity 7/7 case check failed")))
+          (t
+            (let ((rd (verify-all-dts h2h by-dt (list "bf16" "f32" "w8a16" "w4a16") lbl (list 0 0 0 0 1.0e9 0.0))))
+              (if (eq (car rd) 'err) rd (check-summary sum (cdr rd) 60 (cat lbl "/all_win_summary"))))))))))
+
+;; Runs one tamper test expecting validate-result-doc to return (err ...).
+(def- expect-fail! ((name str) (doc any) (is-h100 bool) (wa str) (wb str) (inf str) (src str)) -> bool (!exec !try)
+  (let ((r (validate-result-doc doc is-h100 wa wb inf src name)))
+    (req! (eq (car r) 'err) (cat "TAMPER_NOT_REJECTED: " name))))
+
+;; Runs all 25 adversarial negative tamper tests against certified H100 doc.
+(def- part3-tampers! ((dh (map str any)) (wa str) (wb str) (inf str) (src str)) -> bool (!exec !try)
+  (let* ((h2h0 (get dh "head_to_head")) (m1b (get h2h0 "llama3_1b"))
+         (bf1 (get m1b "bf16")) (pre1 (get bf1 "prefill")) (c0 (get pre1 "s128"))
+         (put-c0 (lambda ((nc any)) (put dh "head_to_head" (put h2h0 "llama3_1b" (put m1b "bf16" (put bf1 "prefill" (put pre1 "s128" nc)))))))
+         (z64 "0000000000000000000000000000000000000000000000000000000000000000"))
+    ;; T1: PTX sha256 tamper
+    (expect-fail! "t1_ptx_sha" (put dh "provenance" (put (get dh "provenance") "inf_ptx_sha256" z64)) t wa wb inf src)
+    ;; T2: source_tree_sha256 tamper
+    (expect-fail! "t2_src_sha" (put dh "provenance" (put (get dh "provenance") "source_tree_sha256" z64)) t wa wb inf src)
+    ;; T3: parity all_ok=false
+    (expect-fail! "t3_par_flag" (put dh "parity" (put (get dh "parity") "all_ok" (sj/json-bool nil))) t wa wb inf src)
+    ;; T4: missing parity case detail
+    (expect-fail! "t4_par_case" (put dh "parity" (put (get dh "parity") "cases" (map))) t wa wb inf src)
+    ;; T5: active_handles leak
+    (expect-fail! "t5_handles" (put dh "provenance" (put (get dh "provenance") "active_handles_per_run" (vec 0 1 0))) t wa wb inf src)
+    ;; T6: +5ms aln_median_ms tamper
+    (expect-fail! "t6_med" (put-c0 (put c0 "aln_median_ms" (f64+ (num0 (get c0 "aln_median_ms")) 5.0))) t wa wb inf src)
+    ;; T7: rival-swap tamper (pick slower eager instead of compile_cg)
+    (expect-fail! "t7_rival_swap" (put-c0 (put (put (put c0 "pt_best_mode" "eager") "pt_best_median_ms" (get c0 "pt_eager_ms")) "pt_best_runs_ms" (get c0 "pt_eager_runs_ms"))) t wa wb inf src)
+    ;; T8: empty by_dtype_summary
+    (expect-fail! "t8_by_dtype" (put dh "by_dtype_summary" (map)) t wa wb inf src)
+    ;; T9: max_speedup=999.0 tamper
+    (expect-fail! "t9_max_sp" (put dh "all_win_summary" (put (get dh "all_win_summary") "max_speedup" 999.0)) t wa wb inf src)
+    ;; T10: fabricated win count
+    (expect-fail! "t10_wins" (put dh "all_win_summary" (put (get dh "all_win_summary") "wins" 60)) t wa wb inf src)
+    ;; T11: dropped cell
+    (expect-fail! "t11_drop_cell" (put-c0 nil) t wa wb inf src)
+    ;; T12: missing gate evidence sha256
+    (expect-fail! "t12_gate_ev" (put dh "gates" (put (get dh "gates") "evidence_sha256" (map))) t wa wb inf src)
+    ;; T13: duplicate raw_run_sha256
+    (expect-fail! "t13_dup_run" (put dh "provenance" (put (get dh "provenance") "raw_run_sha256" (vec z64 z64 z64 z64 z64 z64))) t wa wb inf src)
+    ;; T14: pt_best_runs_ms array mutated while preserving median
+    (let* ((pb (get c0 "pt_best_runs_ms"))
+           (pmed (num0 (get c0 "pt_best_median_ms"))))
+      (expect-fail! "t14_best_arr" (put-c0 (put c0 "pt_best_runs_ms" (vec (f64* pmed 0.5) pmed (f64* pmed 2.0)))) t wa wb inf src))
+    ;; T15: aln_spread_pct tampered
+    (expect-fail! "t15_spread" (put-c0 (put c0 "aln_spread_pct" 99.99)) t wa wb inf src)
+    ;; T16: parity non_tie_top1_exact tampered to false
+    (let* ((pc (get (get dh "parity") "cases"))
+           (p1 (get pc "parity_1b_dh64"))
+           (pf (get p1 "f32")))
+      (expect-fail! "t16_par_nontie" (put dh "parity" (put (get dh "parity") "cases" (put pc "parity_1b_dh64" (put p1 "f32" (put pf "non_tie_top1_exact" (sj/json-bool nil)))))) t wa wb inf src))
+    ;; T17: duplicate sanitizer evidence sha256 across tools
+    (let* ((ge (get (get dh "gates") "evidence_sha256"))
+           (sm (sj/jget-str ge "cs_memcheck_sha256" "")))
+      (expect-fail! "t17_dup_cs" (put dh "gates" (put (get dh "gates") "evidence_sha256" (put ge "cs_initcheck_sha256" sm))) t wa wb inf src))
+    ;; T18: duplicate ptxas 12.8 == 13.0 digest
+    (let* ((ge (get (get dh "gates") "evidence_sha256"))
+           (p12 (sj/jget-str ge "ptxas_12_8_sha256" "")))
+      (expect-fail! "t18_dup_ptxas" (put dh "gates" (put (get dh "gates") "evidence_sha256" (put ge "ptxas_13_0_sha256" p12))) t wa wb inf src))
+    ;; T19: extended 1B s128_prefill_max_abs out of bounds (42.0)
+    (let* ((pc (get (get dh "parity") "cases"))
+           (p1 (get pc "parity_1b_dh64"))
+           (pf (get p1 "f32")))
+      (expect-fail! "t19_par_s128" (put dh "parity" (put (get dh "parity") "cases" (put pc "parity_1b_dh64" (put p1 "f32" (put pf "s128_prefill_max_abs" 42.0))))) t wa wb inf src))
+    ;; T20: extended 1B b8_top1_matches tampered to 0/8
+    (let* ((pc (get (get dh "parity") "cases"))
+           (p1 (get pc "parity_1b_dh64"))
+           (pf (get p1 "f32")))
+      (expect-fail! "t20_par_b8" (put dh "parity" (put (get dh "parity") "cases" (put pc "parity_1b_dh64" (put p1 "f32" (put pf "b8_top1_matches" "0/8"))))) t wa wb inf src))
+    ;; T21: all-zero base_git_commit rejected
+    (expect-fail! "t21_zero_base" (put dh "provenance" (put (get dh "provenance") "base_git_commit" "0000000000000000000000000000000000000000")) t wa wb inf src)
+    ;; T22: 1e-6 ms mutation on pt_best_runs_ms rejected (exact array equality)
+    (let* ((pb (get c0 "pt_best_runs_ms")))
+      (expect-fail! "t22_exact_rival" (put-c0 (put c0 "pt_best_runs_ms" (vec (f64+ (num0 (at pb 0)) 0.000001) (num0 (at pb 1)) (num0 (at pb 2))))) t wa wb inf src))
+    ;; T23: extended parity cosine = 42.0 rejected
+    (let* ((pc (get (get dh "parity") "cases"))
+           (p1 (get pc "parity_1b_dh64"))
+           (pf (get p1 "f32")))
+      (expect-fail! "t23_par_cos42" (put dh "parity" (put (get dh "parity") "cases" (put pc "parity_1b_dh64" (put p1 "f32" (put pf "s128_prefill_cosine" 42.0))))) t wa wb inf src))
+    ;; T24: core parity top1_matches = 0/9 rejected
+    (let* ((pc (get (get dh "parity") "cases"))
+           (p1 (get pc "parity_1b_dh64"))
+           (pf (get p1 "f32")))
+      (expect-fail! "t24_par_top1_0_9" (put dh "parity" (put (get dh "parity") "cases" (put pc "parity_1b_dh64" (put p1 "f32" (put pf "top1_matches" "0/9"))))) t wa wb inf src))
+    ;; T25: cross-GPU parity swap (wrong inf_ptx_sha256 in parity block) rejected
+    (expect-fail! "t25_par_cross_gpu" (put dh "parity" (put (get dh "parity") "inf_ptx_sha256" z64)) t wa wb inf src)
+    t))
+
+;; Runs live GPU check (38/38 op-check + all 4 strict CUDA 719 traps) when --run-live-gpu 1.
+(def- run-live-traps-go! ((drv str) (rt str) (tcs (list str))) -> bool (!io !exec !try)
+  (if (null tcs) t
+    (let* ((tc (car tcs))
+           (r (sh/exec-cmd (list drv "--call" "main" "--" "--mode" "trap" "--rt" rt "--trap-case" tc) nil))
+           (want (cat "[" tc "] cuda=719")))
+      (req! (and (fx= (at r 0) 0) (fx>= (string-find (at r 1) "INF60_DEV_TRAP_OK " 0) 0) (fx>= (string-find (at r 1) want 0) 0)) (cat "live trap failed: " tc))
+      (run-live-traps-go! drv rt (cdr tcs)))))
+
+;; Tail-recursively parses CLI flag pairs.
+(def- parse-cli-go ((args (list str)) (o (map str str))) -> (map str str) !io
+  (cond
+    ((null args) o)
+    ((null (cdr args)) (error (cat "missing value for " (car args))))
+    (t (parse-cli-go (cdr (cdr args)) (put o (car args) (car (cdr args)))))))
+
+;; Main 4-part certifier entry point.
+(def main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((o (parse-cli-go (cli-args) (map)))
+         (a100-p (map-get-or o "--a100-json" "bench/ml/results/infer/results_a100_infer_pure_aln.json"))
+         (h100-p (map-get-or o "--h100-json" "bench/ml/results/infer/results_h100_infer_pure_aln.json"))
+         (run-live (equal (map-get-or o "--run-live-gpu" "0") "1"))
+         (drv-bin (map-get-or o "--driver-bin" "build/bench_h100_infer"))
+         (rt-bin (map-get-or o "--rt" "ext/ml/build/alien-ml-rt"))
+         (shas (part1-live-ptx!))
+         (src-sha (live-src-sha-go! (source-files) ""))
+         (_m1 (print "CERT_PART1_DUAL_ARCH_PTX_PASS kernels=38 (sm_80 + sm_90a, --caps none, sm_86 rejected)\n"))
+         (da (ok! a100-p (sj/decode (read-file a100-p))))
+         (dh (ok! h100-p (sj/decode (read-file h100-p))))
+         (_p2a (ok! "A100" (validate-result-doc da nil (get shas "wa80") (get shas "wb80") (get shas "in80") src-sha "A100")))
+         (_p2h (ok! "H100" (validate-result-doc dh t (get shas "wa90") (get shas "wb90") (get shas "in90") src-sha "H100")))
+         (eva (get (get da "gates") "evidence_sha256"))
+         (evh (get (get dh "gates") "evidence_sha256"))
+         (_cross-cs (req! (distinct-hex64-vec?
+                            (vec (sj/jget-str eva "cs_memcheck_sha256" "") (sj/jget-str eva "cs_racecheck_sha256" "")
+                                 (sj/jget-str eva "cs_initcheck_sha256" "") (sj/jget-str eva "cs_synccheck_sha256" "")
+                                 (sj/jget-str evh "cs_memcheck_sha256" "") (sj/jget-str evh "cs_racecheck_sha256" "")
+                                 (sj/jget-str evh "cs_initcheck_sha256" "") (sj/jget-str evh "cs_synccheck_sha256" ""))
+                            0 8 (map))
+                          "all 8 A100 and H100 sanitizer logs must be pairwise distinct"))
+         (_cross-ptxas (req! (distinct-hex64-vec?
+                               (vec (sj/jget-str eva "ptxas_12_8_sha256" "") (sj/jget-str eva "ptxas_13_0_sha256" "")
+                                    (sj/jget-str evh "ptxas_12_8_sha256" "") (sj/jget-str evh "ptxas_13_0_sha256" ""))
+                               0 4 (map))
+                             "all 4 A100 and H100 ptxas logs must be pairwise distinct"))
+         (_cross-cubin (req! (distinct-hex64-vec?
+                               (vec (sj/jget-str eva "ptxas_12_8_cubin_sha256" "") (sj/jget-str eva "ptxas_13_0_cubin_sha256" "")
+                                    (sj/jget-str evh "ptxas_12_8_cubin_sha256" "") (sj/jget-str evh "ptxas_13_0_cubin_sha256" ""))
+                               0 4 (map))
+                             "all 4 A100 and H100 ptxas cubin digests must be pairwise distinct"))
+         (_cross-par (req! (not (equal (sj/jget-str (get da "parity") "parity_result_sha256" "")
+                                       (sj/jget-str (get dh "parity") "parity_result_sha256" "")))
+                           "A100 and H100 parity_result_sha256 digests must be distinct"))
+         (_m2 (print "CERT_PART2_A100_AND_H100_60CELL_PASS (120/120 cells, exact rival arrays, 4 dtypes, 7/7 GPU-bound parity, 8 sanitizer + 4 ptxas/cubin proofs)\n"))
+         (_p3 (part3-tampers! dh (get shas "wa90") (get shas "wb90") (get shas "in90") src-sha))
+         (_m3 (print "CERT_PART3_ADVERSARIAL_TAMPERS_PASS (25/25 rejected fail-closed)\n")))
+    (if run-live
+      (let* ((ro (sh/exec-cmd (list drv-bin "--call" "main" "--" "--mode" "op-check" "--rt" rt-bin) nil))
+             (_co (req! (and (fx= (at ro 0) 0) (fx>= (string-find (at ro 1) "verified_kernels=38/38" 0) 0)) "live GPU 38/38 op-check failed"))
+             (_ct (run-live-traps-go! drv-bin rt-bin (list "bad_tok_emb" "bad_pos_kv" "bad_smem_f32" "bad_smem_w8"))))
+        (print "CERT_PART4_LIVE_GPU_38_KERNELS_AND_4_TRAPS_PASS\n"))
+      (print "[SKIP] Part 4 live GPU op-check & traps (pass --run-live-gpu 1 on CUDA host)\n"))
+    (print "DUAL_ARCH_INFER60_PURE_ALN_CERT_PASS\n")
+    0))
+
+(main)
