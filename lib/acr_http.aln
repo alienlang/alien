@@ -884,7 +884,8 @@
                (if (write-http-wire fd wire wr-tmo)
                  (vec (if (fx= status 200) 200 404) body0 ct wire (string-length wire) head-p
                    (if (mapp hdrs0) (coerce-resp-hdrs hdrs0) nil)
-                   (if (normalized-resp-p resp) (as-http-resp (if (fx= 0 1) 'resp resp)) nil)) nil)))
+                   (if (and (fx= (len resp) 3) (fixnump s0) (fx>= s0 100) (fx<= s0 999) (mapp hdrs0) (stringp b0))
+                     (as-http-resp (if (fx= 0 1) 'resp resp)) nil)) nil)))
             ((serve-response fd resp t head-p wr-tmo) cache)
             (t nil))))))
 
@@ -896,22 +897,22 @@
 
   ;; Connection-invariant state for the 6-reg exact and delta-memo keep-alive loops (0 stack-arg spills, 0 rebuilds on miss):
   ;; ExactSpec: #(cfg wire wlen req hdrs head-p want rd-tmo wr-tmo);
-  ;; MemoSpec:  #(cfg wire wtail7 req req-base hdrs-base pre suf vlo0 suflen key head-p want rd-tmo wr-tmo).
+  ;; MemoSpec:  #(cfg wire wtail7 req req-base hdrs-base pre suf vlo0 suflen key head-p want rd-tmo wr-tmo suf-u32).
   (type (ExactSpec u) (tuple HttpCfg str i64 (map sym u) HttpHeaders bool i64 i64 i64))
-  (type (MemoSpec u) (tuple HttpCfg str i64 (map sym u) (map sym u) HttpHeaders str str i64 i64 str bool i64 i64 i64))
+  (type (MemoSpec u) (tuple HttpCfg str i64 (map sym u) (map sym u) HttpHeaders str str i64 i64 str bool i64 i64 i64 i64))
 
   ;; Serve the first single-header-delta request after try-delta-step succeeds, then enter the 6-reg memo loop.
-  ;; Pre-deleting key from nhdrs and ':headers from nreq avoids key-byte/HAMT-update work on every subsequent request.
+  ;; Pre-deleting key from nhdrs and ':headers from nreq avoids key-byte/HAMT-lvl2 work on every subsequent request.
   (def- (conn-serve-delta-enter v !e u) ((fd i64) (handler (fn (HttpReq) (map sym v) !e)) (cfg HttpCfg)
                                          (rem-reqs i64) (nwire str) (nreq (map sym u)) (nhdrs HttpHeaders)
                                          (memo DeltaMemo) (head-p bool) (want i64) (rd-tmo i64) (wr-tmo i64)
                                          (cache WireCache))
                                         -> sym (!io !actors !e)
     (if-some (nc (serve-keep-alive fd handler (if (fx= 0 1) 'req nreq) head-p wr-tmo cache))
-      (let* ((suflen (at memo 3)) (wel (fx- (string-length nwire) suflen)) (key (at memo 4)) (av (get nhdrs key))
+      (let* ((suf (at memo 1)) (suflen (at memo 3)) (wel (fx- (string-length nwire) suflen)) (key (at memo 4)) (av (get nhdrs key))
              (hdrs-base (if (and (stringp av) (fx> (string-length av) 1)) (del nhdrs key) nhdrs))
              (spec (vec cfg nwire (bytes-u56-at nwire (fx- wel 7)) nreq (del nreq ':headers) hdrs-base
-                     (at memo 0) (at memo 1) (at memo 2) suflen key head-p want rd-tmo wr-tmo)))
+                     (at memo 0) suf (at memo 2) suflen key head-p want rd-tmo wr-tmo (if (fx= suflen 4) (bytes-u32-at suf 0) -1))))
         (conn-serve-memo fd handler (fx- rem-reqs 1) spec nc (if (eq head-p (at nc 5)) (at nc 7) nil)))
       'done))
 
@@ -940,10 +941,11 @@
             ((fx<= rem-reqs 1)
              (conn-serve-loop fd chunk 0 handler (at spec 0) rem-reqs cache (make-prev-req (if (fx= 0 1) 'req (at spec 3)) (at spec 1))))
             (t
-             (let* ((vlo0 (at spec 8))
+             (let* ((vlo0 (at spec 8)) (su32 (at spec 15))
                     (req-out
                       (if (or (fx> cn 256) (fx< nel vlo0)
-                              (not (string-eq-at chunk nel (at spec 7))) (not (string-eq-at chunk 0 (at spec 6))))
+                              (not (if (fx>= su32 0) (fx= (bytes-u32-at chunk nel) su32) (string-eq-at chunk nel (at spec 7))))
+                              (not (string-eq-at chunk 0 (at spec 6))))
                         nil
                         (let ((tail7 (bytes-u56-at chunk (fx- nel 7))))
                           (if (and (fx= tail7 (at spec 2)) (fx= cn (string-length (at spec 1)))
@@ -1177,7 +1179,7 @@
                                  (active (map (pid HttpConnMsg) i64)) (drained bool)) -> sym (!io !actors !e)
     (let ((msg (recv)))
       (cond
-        ((or (and (numberp msg) (not (f64p msg))) (and (pairp msg) (eq (car msg) 'accept)))
+        ((or (fixnump msg) (and (pairp msg) (eq (car msg) 'accept)))
          (let ((cfd (if (pairp msg) (nth 1 msg) msg)))
            (if drained
              (progn (net/acr-tcp-close cfd) (conn-reaper-loop handler cfg reaper-self active t))

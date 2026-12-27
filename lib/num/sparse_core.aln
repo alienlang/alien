@@ -981,7 +981,7 @@
        (spop-i32-step? v (fx+ k 1) s step end))
       (t nil)))
 
-  ;; Bit-exact periodic f64 slice verifier for one-time build-spop-fresh (0 allocations).
+  ;; Bit-exact periodic f64 slice verifier for build-spop (0 allocations).
   (def- spop-f64-eq? ((v &f64-vec) (k i64) (s i64) (end i64)) -> bool
     (cond
       ((fx>= k end) t)
@@ -1189,32 +1189,6 @@
                   (and (grid2d-hdr-ok? ap ai ad w nr nnz k0 0) (grid2d-hdr-ok? ap ai ad w nr nnz k0 1)
                        (grid2d-hdr-ok? ap ai ad w nr nnz k0 2)))))))
 
-  ;; Raw SpOp builder without checking a's cached seal (full-Dirichlet 2D grid, stencil DIA runs, SELL-12 order, or CSR;
-  ;; bit-exact with HEAD across every matrix class including SELL-12 slice/tail split and irregular-edge grids).
-  (def- build-spop-fresh ((a CsrMatrix)) -> SpOp
-    (let* ((n (csrmatrix-nrows a)) (nc (csrmatrix-ncols a))
-           (ap (csrmatrix-indptr a)) (ai (csrmatrix-indices a)) (ad (csrmatrix-data a))
-           (nnz (f64-vec-len ad)) (e32 (i32-vec-make 0 0)) (e64 (f64-vec-make 0 0.0))
-           (gw (grid2d-cand-w ap ai n nc nnz "")))
-      (cond
-        ((fx<= n 0) (make-spop a e32 e32 e64 0))
-        ((and (fx> gw 0) (spop-grid2d-full? ap ai ad gw n nnz ""))
-         (make-spop a (i32-vec-set (i32-vec-set (i32-vec-make 2 0) 0 gw) 1 2) e32 e64 -200000000))
-        ((fx> n 4194304) (make-csr-spop a n))
-        ((has-stencil-run8? ap 0 n 0 0)
-         (mv-let (op _p)
-           (plan-scan a n 0 0 0 0 0 (i32-vec-make (fx* 5 (fx+ (fx/ n 4) 2)) 0) (i32-vec-make n 0)
-                      (f64-vec-make (i32-vec-ref ap n) 0.0))
-           op))
-        ((and (fx>= n 64) (fx> nc 0) (fx>= nnz (fxshl n 3)))
-         (let* (((cnt !i32-vec) (prefix-sum (sell-deg-cnt ap (i32-vec-make 259 0) 0 n) 1 258))
-                (n-nz (i32-vec-ref cnt 257)))
-           (mv-let (ord _o) (sell-deg-ord ap cnt (i32-vec-make n 0) 0 n)
-             (let* ((b0 (fx+ nnz (fx+ (fxshr nnz 2) 96)))
-                    (ns (sell-ns ap ord 0 (fx/ n-nz 12) 0 (if (fx> b0 (sparse-max-nnz)) (sparse-max-nnz) b0))))
-               (if (fx<= ns 0) (make-csr-spop a n) (make-spop a ord e32 e64 (fx- -1 ns)))))))
-        (t (make-csr-spop a n)))))
-
   ;; Attaches a direct proof record to a validated canonical CsrMatrix when nrows >= 64 (avoids overhead on tiny matrices).
   (def- maybe-plan ((a CsrMatrix)) -> CsrMatrix
     (if (fx>= (csrmatrix-nrows a) 64) (attach-plan a) a))
@@ -1241,11 +1215,36 @@
            (or (fx= nnz 0) (and (fx> nc 0) (minor-in-range-loop ai 0 nnz (fx- nc 1)))))))
 
   ;; Builds the one-time SpMV plan of a structurally valid CSR matrix for iterative solvers (empty plan on malformed CSR).
+  ;; Checks full-Dirichlet 2D grid directly before monotone/bounds scan (spop-grid2d-full? proves monotone ap + in-range ai).
   (def build-spop ((a CsrMatrix)) -> SpOp
-    (if (csr-struct-ok? a)
-      (build-spop-fresh a)
-      (let ((e32 (i32-vec-make 0 0)) (e64 (f64-vec-make 0 0.0)))
-        (make-spop (make-csrmatrix 0 0 (i32-vec-make 1 0) e32 e64) e32 e32 e64 0))))
+    (let* ((ap (csrmatrix-indptr a)) (ai (csrmatrix-indices a)) (ad (csrmatrix-data a))
+           (nr (csrmatrix-nrows a)) (nc (csrmatrix-ncols a)) (nnz (i32-vec-len ai))
+           (e32 (i32-vec-make 0 0)) (e64 (f64-vec-make 0 0.0))
+           (hdr (and (fx>= nr 0) (fx<= nr (sparse-max-dim)) (fx>= nc 0) (fx<= nc (sparse-max-dim))
+                     (fx= (i32-vec-len ap) (fx+ nr 1)) (fx= (f64-vec-len ad) nnz)
+                     (fx= (i32-vec-ref ap 0) 0) (fx= (i32-vec-ref ap nr) nnz)))
+           (gw (if hdr (grid2d-cand-w ap ai nr nc nnz "") 0)))
+      (cond
+        ((and (fx> gw 0) (spop-grid2d-full? ap ai ad gw nr nnz ""))
+         (make-spop a (i32-vec-set (i32-vec-set (i32-vec-make 2 0) 0 gw) 1 2) e32 e64 -200000000))
+        ((not (and hdr (indptr-monotone ap 1 nr 0)
+                   (or (fx= nnz 0) (and (fx> nc 0) (minor-in-range-loop ai 0 nnz (fx- nc 1))))))
+         (make-spop (make-csrmatrix 0 0 (i32-vec-make 1 0) e32 e64) e32 e32 e64 0))
+        ((fx<= nr 0) (make-spop a e32 e32 e64 0))
+        ((fx> nr 4194304) (make-csr-spop a nr))
+        ((has-stencil-run8? ap 0 nr 0 0)
+         (mv-let (op _p)
+           (plan-scan a nr 0 0 0 0 0 (i32-vec-make (fx* 5 (fx+ (fx/ nr 4) 2)) 0) (i32-vec-make nr 0)
+                      (f64-vec-make (i32-vec-ref ap nr) 0.0))
+           op))
+        ((and (fx>= nr 64) (fx> nc 0) (fx>= nnz (fxshl nr 3)))
+         (let* (((cnt !i32-vec) (prefix-sum (sell-deg-cnt ap (i32-vec-make 259 0) 0 nr) 1 258))
+                (n-nz (i32-vec-ref cnt 257)))
+           (mv-let (ord _o) (sell-deg-ord ap cnt (i32-vec-make nr 0) 0 nr)
+             (let* ((b0 (fx+ nnz (fx+ (fxshr nnz 2) 96)))
+                    (ns (sell-ns ap ord 0 (fx/ n-nz 12) 0 (if (fx> b0 (sparse-max-nnz)) (sparse-max-nnz) b0))))
+               (if (fx<= ns 0) (make-csr-spop a nr) (make-spop a ord e32 e64 (fx- -1 ns)))))))
+        (t (make-csr-spop a nr)))))
 
   ;; Zeroes y[lo..i] descending before dia-next j=0 so dia-next covers j=0 bit-exact (+0.0 + (-0.0) == +0.0).
   (def- f64-zero-range! ((y !f64-vec) (lo i64) (i i64)) -> !f64-vec
