@@ -4,24 +4,32 @@
 ;;; option-key matching, aliasing verification, shape/RAB/LayerNorm validation, deterministic partial-reduction
 ;;; workspace sizing, tile-map planning, BF16 RNE pad-value bit packing, and launch geometry for all
 ;;; FLASH_ATTN_VARLEN_*, HSTU_ATTN_*, JAGGED_LAYERNORM_*, JAGGED_TO_PADDED, and PADDED_TO_JAGGED verbs.
+;;;
+;;; A verb runs from one call frame: JagReqHdr, JagSlot[25], JagPlanOut at byte 1160. C narrows six f32 into byte 136 once the
+;;; tile map is launched, where only the padding verbs have operands: scale, scale_log2, alpha, inv_n, ts_scale, eps. In the
+;;; same way JagMapOut lies over the padding results, at byte 280 of the plan output. jag_as_plan validates the frame and
+;;; jag_as_build_steps fills the kernel parameter blocks and queues the driver calls in order. The parameter buffer holds
+;;; RtJagAttnParams at 0, the LayerNorm block at 2280 and four reduction blocks at 2424.
 ;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--strict-unpriv --verify-ir --visibility hidden).
 ;; @fs-prelude: dtype udiv urem
 
 ;; Shared flat struct layouts (pinned with _Static_assert in ext/ml/rt_cuda_jagged_attn.h).
 (def xa-jag-layout-src ()
   '(
-    ;; One resolved CUDA tensor slot descriptor (40 bytes; 26 slots live at offset 160..1200 of JagPlanReq).
+    ;; One resolved CUDA tensor slot descriptor (40 bytes; 25 slots live at offset 160..1160 of JagPlanReq).
     (struct-layout JagSlot
       (slot_id u64) (dev_ptr u64) (nbytes u64) (numel i64) (dtype i64))
 
-    ;; Request header at offset 0 of JagPlanReq (160 bytes; total JagPlanReq = 1200 bytes).
+    ;; Request header at offset 0 of JagPlanReq (160 bytes; total JagPlanReq = 1160 bytes). Integers fill d0 up in argument
+    ;; order. d5..d8 hold P and NB with their presence flags, d11 and d12 the presence of eps and ts_div, d13 the
+    ;; deterministic mode. The other words are range checks that C did on the float arguments.
     (struct-layout JagReqHdr
       (verb i64)
       (d0 i64) (d1 i64) (d2 i64) (d3 i64) (d4 i64) (d5 i64) (d6 i64)
       (d7 i64) (d8 i64) (d9 i64) (d10 i64) (d11 i64) (d12 i64) (d13 i64)
       (num_sms i64) (norm_bwd_smem i64) (pad_f32_bits i64) (pad_i32 i64) (pad_flags i64))
 
-    ;; Launch plan output (320 bytes = 40 x i64).
+    ;; Launch plan output (40 x i64). With the tile map it takes 352 bytes.
     (struct-layout JagPlanOut
       (status i64) (bf i64) (dim i64) (hq i64) (hkv i64) (nb i64) (total_q i64) (total_k i64)
       (group i64) (nmaps i64) (mode1 i64) (l0 i64) (l1 i64)
@@ -30,12 +38,16 @@
       (h_rab i64) (rab_grad i64) (pos_elems i64) (pos_bytes i64) (ts_elems i64) (ts_bytes i64)
       (norm_det_bytes i64) (norm_rows i64) (norm_blocks i64) (norm_chunks i64) (norm_det_one i64)
       (norm_gx i64) (smem0 i64) (smem1 i64)
-      (pad_vi i64) (pad_vpr i64) (pad_n i64) (pad_blocks i64) (pad_bits i64))))
+      (pad_vi i64) (pad_vpr i64) (pad_n i64) (pad_blocks i64) (pad_bits i64))
 
-;; Shared-memory calculators, workspace sizing, arithmetic, option-key matching, and slot helpers.
-(def xa-jag-util-a-src ()
+    ;; Tile map of an attention verb: grid (0 if there is nothing to map), then the 64-byte parameter block.
+    (struct-layout JagMapOut
+      (gx i64) (cq i64) (ck i64) (map0 i64) (map1 i64) (nb_tq i64) (tk_flags i64) (mode i64) (len i64))))
+
+;; Shared-memory calculators, workspace sizing and the architecture check.
+(def xa-jag-smem ()
   '(
-    ;; 256-byte alignment matching rt_jag_align; returns -1 (SIZE_MAX) on overflow.
+    ;; 256-byte alignment; returns -1 (SIZE_MAX) on overflow.
     (def jag_as_align256 ((x i64)) -> i64
       (if (u> x -256) (return -1))
       (return (bit-and (+ x 255) -256)))
@@ -114,8 +126,11 @@
                 (set! nd (+ nd 1))
                 (set! i (+ i 1)))
               (break))))
-        (return (if (and (> nd 0) (>= v 80)) 1 0))))
+        (return (if (and (> nd 0) (>= v 80)) 1 0))))))
 
+;; Names, table slots and shared memory of the kernels.
+(def xa-jag-kernel-names ()
+  '(
     ;; Writes "f32" or "bf16" at out[p..), returns new p.
     (def- jag_put_tn ((out (slice u8 mut)) (p i64) (bf i64)) -> i64
       (if (!= bf 0)
@@ -232,94 +247,119 @@
         (put-u8! out p 0)
         (put-u64! out_io 0 slot)
         (put-u64! out_io 8 smem)
-        (return 1)))
+        (return 1)))))
 
-    ;; Workspace slot selection, dead-stream reclaim planning, retire/free decision, and sizing.
-    ;; io[8 x i64] in:  [need, cur_stream, is_cap, n_ws, n_ret, ws_stream_live_mask, ws_graph_live_mask, 0]
-    ;; io[8 x i64] out: [slot_e, alloc_bytes, retire_slot, sync_free_slot, n_ws_new, rec_free_mask, rec_ret_mask, 0]
-    ;; Returns 1=reuse ws[e], 2=alloc ws[e], -1=capture_unsized, -2=too_many_streams, -3=retire_full, -4=size_ovf.
-    (def jag_as_ws_step ((ws_streams (slice u8)) (ws_ptrs (slice u8)) (ws_bytes (slice u8))
-                         (io (slice u8 mut))) -> i64
-      (if (or (slice-null? ws_streams) (slice-null? ws_ptrs) (slice-null? ws_bytes) (slice-null? io)
-              (< (len ws_streams) 256) (< (len ws_ptrs) 256) (< (len ws_bytes) 256) (< (len io) 64))
-        (progn
-          (if (and (not (slice-null? io)) (>= (len io) 64))
-            (progn (put-u64! io 40 0) (put-u64! io 48 0)))
-          (return -4)))
+;; Workspaces of the streams.
+(def xa-jag-workspaces ()
+  '(
+    ;; Moves workspace i to the retired list, where it stays until no captured graph can use it. Returns nr + 1.
+    (def- jag_ws_retire ((ws (slice u8)) (ret (slice u8 mut)) (uses (slice u8 mut)) (i i64) (nr i64)) -> i64
+      (let ((o i64 (* i 40)))
+        (put-u64! ret (shl nr 3) (load-u64 ws (+ o 8)))
+        (put-u64! uses (shl nr 4) (load-u64 ws (+ o 24)))
+        (put-u64! uses (+ (shl nr 4) 8) (load-u64 ws (+ o 32)))
+        (return (+ nr 1))))
+
+    ;; Picks the workspace of the current stream, reclaims those of dead streams and sizes a new one.
+    ;; ws is RtJagWs[32] (stream, ptr, bytes, uses), ret and uses are the retired pointers and their graph uses.
+    ;; io in:  [need, cur_stream, is_cap, n_ws, n_ret, ws_stream_live_mask, ws_graph_live_mask, 0]
+    ;; io out: [slot, alloc_bytes, n_free, n_ws, n_ret, sync_free, 0, 0, pointers to free now ...]
+    ;; Returns 1=reuse ws[slot], 2=allocate ws[slot] (after a stream sync and a free of its old buffer if sync_free),
+    ;; -1=capture_unsized, -2=too_many_streams, -3=retire_full, -4=size_ovf. Only 2 changes ws, ret and uses.
+    (def jag_as_ws_step ((ws (slice u8 mut)) (ret (slice u8 mut)) (uses (slice u8 mut)) (io (slice u8 mut))) -> i64
+      (if (or (slice-null? ws) (slice-null? ret) (slice-null? uses) (slice-null? io)
+              (< (len ws) 1280) (< (len ret) 256) (< (len uses) 512) (< (len io) 320))
+        (return -4))
       (let* ((need i64 (load-u64 io 0)) (cur i64 (load-u64 io 8)) (cap i64 (load-u64 io 16))
              (nws i64 (load-u64 io 24)) (nret i64 (load-u64 io 32))
-             (slm i64 (load-u64 io 40)) (glm i64 (load-u64 io 48)))
-        ;; Zero output reclaim masks immediately so no error return can leak input slm/glm masks.
-        (put-u64! io 40 0)
-        (put-u64! io 48 0)
+             (slm i64 (load-u64 io 40)) (glm i64 (load-u64 io 48)) (e i64 0) (i i64 0) (nf i64 0))
         (if (or (< nws 0) (> nws 32) (< nret 0) (> nret 32)) (return -4))
-        (let ((e i64 0))
-          (while (< e nws)
-            (if (= (load-u64 ws_streams (shl e 3)) cur) (break))
-            (set! e (+ e 1)))
-          (if (and (< e nws) (u<= need (load-u64 ws_bytes (shl e 3))))
-            (progn (put-u64! io 0 e) (return 1)))
-          (if (!= cap 0) (return -1))
-          (let ((rfm i64 0) (rrm i64 0) (nr i64 nret) (nws2 i64 nws) (rslot i64 -1) (sfslot i64 -1) (cb i64 0))
-            (if (= e nws)
-              (let ((i i64 0) (cleared i64 0))
-                (while (< i nws)
-                  (if (and (!= (load-u64 ws_ptrs (shl i 3)) 0) (= (bit-and (shr slm i) 1) 0))
-                    (if (!= (bit-and (shr glm i) 1) 0)
-                      (if (< nr 32)
-                        (progn
-                          (set! rrm (bit-or rrm (shl 1 i)))
-                          (set! cleared (bit-or cleared (shl 1 i)))
-                          (set! nr (+ nr 1))))
-                      (progn (set! rfm (bit-or rfm (shl 1 i))) (set! cleared (bit-or cleared (shl 1 i))))))
-                  (set! i (+ i 1)))
-                (let ((f i64 0))
-                  (while (< f nws)
-                    (if (or (= (load-u64 ws_ptrs (shl f 3)) 0) (!= (bit-and (shr cleared f) 1) 0)) (break))
-                    (set! f (+ f 1)))
-                  (if (= f nws)
-                    (progn
-                      (if (>= nws 32) (return -2))
-                      (set! nws2 (+ nws 1))))
-                  (set! e f)))
-              (progn
-                (set! cb (load-u64 ws_bytes (shl e 3)))
-                (if (!= (load-u64 ws_ptrs (shl e 3)) 0)
-                  (if (!= (bit-and (shr glm e) 1) 0)
-                    (progn (if (>= nr 32) (return -3)) (set! rslot e))
-                    (set! sfslot e)))))
-            (let ((al i64 (call-leaf jag_as_ws_alloc_size need cb)))
-              (if (= al -1) (return -4))
-              (put-u64! io 0 e)
-              (put-u64! io 8 al)
-              (put-u64! io 16 rslot)
-              (put-u64! io 24 sfslot)
-              (put-u64! io 32 nws2)
-              (put-u64! io 40 rfm)
-              (put-u64! io 48 rrm)
-              (return 2))))))))
+        (while (< e nws)
+          (if (= (load-u64 ws (* e 40)) cur) (break))
+          (set! e (+ e 1)))
+        (if (and (< e nws) (u<= need (load-u64 ws (+ (* e 40) 16))))
+          (progn (put-u64! io 0 e) (return 1)))
+        (if (!= cap 0) (return -1))
+        (if (< e nws)
+          ;; Grow in place. A graph that uses the old buffer keeps it alive.
+          (let* ((o i64 (* e 40)) (al i64 (call-leaf jag_as_ws_alloc_size need (load-u64 ws (+ o 16))))
+                 (held i64 (if (= (load-u64 ws (+ o 8)) 0) 0 (+ 1 (bit-and (shr glm e) 1)))))
+            (if (and (= held 2) (>= nret 32)) (return -3))
+            (if (= al -1) (return -4))
+            (if (= held 2) (set! nret (call-leaf jag_ws_retire ws ret uses e nret)))
+            (if (= held 0) (put-u64! ws (+ o 16) 0))
+            (if (!= held 1) (slice-memset! ws (+ o 24) 0 16))
+            (if (= held 2) (put-u64! ws (+ o 8) 0))
+            (put-u64! io 8 al)
+            (put-u64! io 40 (if (= held 1) 1 0)))
+          ;; First use of this stream. Take the first entry that is empty or belongs to a dead stream.
+          (let ((f i64 -1) (nr i64 nret) (al i64 (call-leaf jag_as_ws_alloc_size need 0)))
+            (while (< i nws)
+              (let ((live i64 (bit-and (shr slm i) 1)) (g i64 (bit-and (shr glm i) 1)))
+                (if (and (= g 1) (= live 0) (!= (load-u64 ws (+ (* i 40) 8)) 0))
+                  (if (< nr 32) (set! nr (+ nr 1)) (set! live 1)))
+                (if (and (< f 0) (or (= live 0) (= (load-u64 ws (+ (* i 40) 8)) 0))) (set! f i)))
+              (set! i (+ i 1)))
+            (if (< f 0) (progn (if (>= nws 32) (return -2)) (set! f nws)))
+            (if (= al -1) (return -4))
+            (set! i 0)
+            (while (< i nws)
+              (let ((o i64 (* i 40)) (g i64 (bit-and (shr glm i) 1)))
+                (if (and (!= (load-u64 ws (+ o 8)) 0) (= (bit-and (shr slm i) 1) 0) (or (= g 0) (< nret 32)))
+                  (progn
+                    (if (= g 0)
+                      (progn (put-u64! io (+ 64 (shl nf 3)) (load-u64 ws (+ o 8))) (set! nf (+ nf 1)))
+                      (set! nret (call-leaf jag_ws_retire ws ret uses i nret)))
+                    (slice-memset! ws (+ o 8) 0 32))))
+              (set! i (+ i 1)))
+            (set! e f)
+            (if (= e nws) (set! nws (+ nws 1)))
+            (put-u64! ws (* e 40) cur)
+            (slice-memset! ws (+ (* e 40) 16) 0 24)
+            (put-u64! io 8 al)
+            (put-u64! io 40 0)))
+        (put-u64! io 0 e)
+        (put-u64! io 16 nf)
+        (put-u64! io 24 nws)
+        (put-u64! io 32 nret)
+        (return 2)))))
+
+;; Shared-memory calculators, module checks, kernel names and workspaces.
+(def xa-jag-util-a-src ()
+  (append (xa-jag-smem) (xa-jag-kernel-names) (xa-jag-workspaces)))
 
 ;; Jagged option key matching and slot alias checking.
 (def xa-jag-util-b-src ()
   '(
-    ;; Matches a jagged key=value option key name against allowed ref bitmask.
-    ;; Returns 0..16 for RJ_* ref keys, 17=P, 18=NB, 19=ts_div, 20=eps, or -1 if unknown/disallowed.
-    (def jag_as_match_opt_key ((key (slice u8)) (allowed i64)) -> i64
-      (if (slice-null? key) (return -1))
+    ;; Slot index of tensor option k in the frame of verb vid (3..6), or -1 if the verb does not take it.
+    (def- jag_opt_slot ((k i64) (vid i64)) -> i64
+      (if (= vid 3) (return (if (!= (bit-and (shr 4047 k) 1) 0) (+ 5 k) -1)))
+      (if (= vid 4) (return (if (!= (bit-and (shr 130943 k) 1) 0) (+ 8 k) -1)))
+      (if (= k 6) (return (if (= vid 5) 2 5)))
+      (if (= k 10) (return (if (= vid 5) 3 7)))
+      (if (= k 11) (return (if (= vid 5) 4 8)))
+      (if (= vid 5) (return (if (= k 8) 5 (if (= k 9) 6 -1))))
+      (return (if (= k 14) 6 (if (= k 15) 9 (if (= k 16) 10 -1)))))
+
+    ;; Matches the key of a jagged key=value option of verb vid (3..6). Tensor options are numbered pos_w, ts_w, ts, ts_q,
+    ;; dpos_w, dts_w, u, y, mean, rstd, gamma, beta, attn, dy, du, dgamma, dbeta.
+    ;; Returns the frame slot of a tensor option, 32=P, 33=NB, 34=ts_div, 35=eps, or -1 if the verb does not take the key.
+    (def jag_as_match_opt_key ((key (slice u8)) (vid i64)) -> i64
+      (if (or (slice-null? key) (< vid 3) (> vid 6)) (return -1))
       (let ((n i64 (len key)) (k i64 -1))
         (if (= n 1)
           (let ((b0 i64 (at key 0)))
             (if (= b0 117) (set! k 6)
               (if (= b0 121) (set! k 7)
-                (if (= b0 80) (return (if (!= (bit-and allowed 1) 0) 17 -1)))))))
+                (if (= b0 80) (return (if (<= vid 4) 32 -1)))))))
         (if (= n 2)
           (let ((w i64 (load-u16 key 0)))
             (if (= w 29556) (set! k 2)
               (if (= w 31076) (set! k 13)
                 (if (= w 30052) (set! k 14)
-                  (if (= w 16974) (return (if (!= (bit-and allowed 2) 0) 18 -1))))))))
+                  (if (= w 16974) (return (if (<= vid 4) 33 -1))))))))
         (if (= n 3)
-          (if (and (= (load-u16 key 0) 28773) (= (at key 2) 115)) (return 20)))
+          (if (and (= (load-u16 key 0) 28773) (= (at key 2) 115)) (return 35)))
         (if (= n 4)
           (let ((w i64 (load-u32 key 0)))
             (if (= w 2002744180) (set! k 1)
@@ -339,9 +379,8 @@
             (if (and (= w 1936683108) (= h 30559)) (set! k 4)
               (if (and (= w 1835100004) (= h 24941)) (set! k 15)
                 (if (and (= w 1683977076) (= h 30313))
-                  (return (if (!= (bit-and allowed 2) 0) 19 -1)))))))
-        (if (and (>= k 0) (!= (bit-and (shr allowed k) 1) 0)) (return k))
-        (return -1)))
+                  (return (if (<= vid 4) 34 -1)))))))
+        (return (if (< k 0) -1 (call-leaf jag_opt_slot k vid)))))
 
     ;; Classifies jagged attention verb and validates argument count na (ntoks - 3).
     ;; Returns 0 non-matching, 1..10 valid verb id, or -vid (-1..-8) on recognized verb with bad arg count.
@@ -416,18 +455,18 @@
                (b1 i64 (if (u> b0 (- -1 bn)) -1 (+ b0 bn))))
           (return (if (and (u< a0 b1) (u< b0 a1)) 1 0)))))
 
-    ;; Checks aliasing across 26-bit out_mask and in_mask: 0 ok, -20 out-in alias, -21 out-out alias.
+    ;; Checks aliasing across 25-bit out_mask and in_mask: 0 ok, -20 out-in alias, -21 out-out alias.
     (def- jag_no_alias ((req (slice u8)) (out_mask i64) (in_mask i64)) -> i64
       (let ((i i64 0))
-        (while (< i 26)
+        (while (< i 25)
           (if (and (!= (bit-and (shr out_mask i) 1) 0) (!= (call-leaf jag_has req i) 0))
             (let ((j i64 0))
-              (while (< j 26)
+              (while (< j 25)
                 (if (and (!= (bit-and (shr in_mask j) 1) 0) (!= (call-leaf jag_overlap req i j) 0))
                   (return -20))
                 (set! j (+ j 1)))
               (set! j (+ i 1))
-              (while (< j 26)
+              (while (< j 25)
                 (if (and (!= (bit-and (shr out_mask j) 1) 0) (!= (call-leaf jag_overlap req i j) 0))
                   (return -21))
                 (set! j (+ j 1)))))
@@ -482,8 +521,9 @@
               (field-put! JagPlanOut total_k out 0 tk)
               (return 0))))))
 
-    ;; Plans tile-map workspace offsets and total need; returns 0 or -22 on overflow.
-    (def- jag_plan_maps ((out (slice u8 mut)) (nmaps i64) (extra i64)) -> i64
+    ;; Plans tile-map workspace offsets and total need, and fills the parameter block of the tile map from the offset slots
+    ;; cq and ck. C adds the workspace address to its two map pointers. Returns 0 or -22 on overflow.
+    (def- jag_plan_maps ((req (slice u8)) (out (slice u8 mut)) (cq i64) (ck i64) (causal i64) (nmaps i64) (extra i64)) -> i64
       (let* ((tq i64 (field-get JagPlanOut total_q out 0))
              (tk i64 (field-get JagPlanOut total_k out 0))
              (nb i64 (field-get JagPlanOut nb out 0))
@@ -506,6 +546,17 @@
             (field-put! JagPlanOut map1_off out 0 b0)
             (field-put! JagPlanOut extra_off out 0 s1)
             (field-put! JagPlanOut ws_need out 0 need)
+            (let ((n1 i64 (if (> nm 1) l1 l0)))
+              (field-put! JagMapOut gx out 280 (if (= (bit-or l0 n1) 0) 0 nm))
+              (field-put! JagMapOut cq out 280 (field-get JagSlot dev_ptr req (+ 160 (* cq 40))))
+              (field-put! JagMapOut ck out 280 (field-get JagSlot dev_ptr req (+ 160 (* ck 40))))
+              (field-put! JagMapOut map0 out 280 0)
+              (field-put! JagMapOut map1 out 280 (if (> nm 1) b0 0))
+              (field-put! JagMapOut nb_tq out 280 (bit-or nb (shl tq 32)))
+              (field-put! JagMapOut tk_flags out 280
+                          (bit-or tk (shl (bit-or causal (if (!= (field-get JagReqHdr d13 req 0) 0) 2 0)) 32)))
+              (field-put! JagMapOut mode out 280 (shl mode1 32))
+              (field-put! JagMapOut len out 280 (bit-or l0 (shl n1 32))))
             (return 0)))))
 
     ;; Validates HSTU RAB options starting at slot base `rb` (rb+0=pos_w, +1=ts_w, +2=ts, +3=ts_q, +4=dpos_w, +5=dts_w).
@@ -667,7 +718,7 @@
               (return -10))
             (let ((ar i64 (call-leaf jag_no_alias req 96 31)))
               (if (< ar 0) (return ar))
-              (let ((mr i64 (call-leaf jag_plan_maps out 1 0)))
+              (let ((mr i64 (call-leaf jag_plan_maps req out 3 4 causal 1 0)))
                 (if (< mr 0) (return mr))
                 (let ((bf i64 (field-get JagPlanOut bf out 0)))
                   (field-put! JagPlanOut group out 0 (call-leaf jag_as_group bf dim 0))
@@ -678,7 +729,7 @@
     (def- jag_plan_fa_bwd ((req (slice u8)) (out (slice u8 mut))) -> i64
       (let* ((hq i64 (field-get JagReqHdr d0 req 0)) (hkv i64 (field-get JagReqHdr d1 req 0))
              (dim i64 (field-get JagReqHdr d2 req 0)) (causal i64 (field-get JagReqHdr d3 req 0))
-             (sok i64 (field-get JagReqHdr d4 req 0)) (det i64 (field-get JagReqHdr d5 req 0)))
+             (sok i64 (field-get JagReqHdr d4 req 0)) (det i64 (field-get JagReqHdr d13 req 0)))
         (if (and (!= causal 0) (!= causal 1)) (return -1))
         ;; s_pack: q=0, k=1, v=2, cu_q=6, cu_k=7
         (let ((sr i64 (call-leaf jag_shape req out 30165565696 0)))
@@ -708,7 +759,7 @@
                       (if (= dqb -1) (return -22))))
                   (let ((bws i64 (+ db dqb)))
                     (if (u< bws db) (return -22))
-                    (let ((mr i64 (call-leaf jag_plan_maps out (if (!= ub5 0) 3 2) bws)))
+                    (let ((mr i64 (call-leaf jag_plan_maps req out 6 7 causal (if (!= ub5 0) 3 2) bws)))
                       (if (< mr 0) (return mr))
                       (field-put! JagPlanOut group out 0 (call-leaf jag_as_group bf dim 1))
                       (field-put! JagPlanOut dbytes out 0 db)
@@ -748,7 +799,7 @@
                     (if (< nr 0) (return nr))))
                 (let ((rr i64 (call-leaf jag_check_rab req out 5 0)))
                   (if (< rr 0) (return rr))
-                  (let ((mr i64 (call-leaf jag_plan_maps out 1 0)))
+                  (let ((mr i64 (call-leaf jag_plan_maps req out 3 3 causal 1 0)))
                     (if (< mr 0) (return mr))
                     (let ((bf i64 (field-get JagPlanOut bf out 0)))
                       (field-put! JagPlanOut group out 0 (call-leaf jag_as_group bf dim 0))
@@ -763,7 +814,7 @@
       (let* ((nh i64 (field-get JagReqHdr d0 req 0)) (dim i64 (field-get JagReqHdr d1 req 0))
              (causal i64 (field-get JagReqHdr d2 req 0))
              (aok i64 (field-get JagReqHdr d3 req 0)) (iok i64 (field-get JagReqHdr d4 req 0))
-             (det i64 (field-get JagReqHdr d10 req 0)))
+             (det i64 (field-get JagReqHdr d13 req 0)))
         (if (and (!= causal 0) (!= causal 1)) (return -1))
         ;; s_pack: q=0, k=1, v=2, cu_q=3, cu_k=3
         (let ((sr i64 (call-leaf jag_shape req out 12935364864 1)))
@@ -824,7 +875,7 @@
                       (if (u< eb1 pb) (return -22))
                       (let ((eb i64 (+ eb1 ndb)))
                         (if (u< eb eb1) (return -22))
-                        (let ((mr i64 (call-leaf jag_plan_maps out 2 eb)))
+                        (let ((mr i64 (call-leaf jag_plan_maps req out 3 3 causal 2 eb)))
                           (if (< mr 0) (return mr))
                           (let ((bf i64 (field-get JagPlanOut bf out 0)))
                             (field-put! JagPlanOut group out 0 (call-leaf jag_as_group bf dim 1))
@@ -838,13 +889,13 @@
                             (return 0)))))))))))))))
 
 ;; LayerNorm + Pad/Unpad verb planners and unified jag_as_plan entry.
-(def xa-jag-verbs-c-src ()
+(def xa-jag-row-plans ()
   '(
     ;; Verb 5: JAGGED_LAYERNORM_FWD (slots 0..6: x y u gamma beta mean rstd).
     (def- jag_plan_ln_fwd ((req (slice u8)) (out (slice u8 mut))) -> i64
       (let ((ncol i64 (field-get JagReqHdr d0 req 0))
             (eok i64 (field-get JagReqHdr d1 req 0))
-            (heps i64 (field-get JagReqHdr d2 req 0)))
+            (heps i64 (field-get JagReqHdr d11 req 0)))
         (if (!= heps 0) (return -47))
         ;; sp1: x=0, y=1, u=2, gamma=3, beta=4, mean=5, rstd=6, bit56=eok
         (let ((nr i64 (call-leaf jag_check_norm_fwd req out (bit-or 1694364648734976 (shl (if (!= eok 0) 1 0) 56)) ncol)))
@@ -855,7 +906,7 @@
 
     ;; Verb 6: JAGGED_LAYERNORM_BWD (slots 0..10: x dy dx mean rstd u du gamma beta dgamma dbeta).
     (def- jag_plan_ln_bwd ((req (slice u8)) (out (slice u8 mut))) -> i64
-      (let ((det i64 (field-get JagReqHdr d1 req 0)))
+      (let ((det i64 (field-get JagReqHdr d13 req 0)))
         ;; sp1: x=0, dy=1, dx=2, mean=3, rstd=4, u=5, du=6; sp2: g=7, b=8, dg=9, db=10, bit32=det, bit33=0
         (let* ((sp2 i64 (bit-or 168364039 (shl (if (!= det 0) 1 0) 32)))
                (nr i64 (call-leaf jag_check_norm_bwd req out 1694364648734976 sp2)))
@@ -874,7 +925,7 @@
         (if (and (!= es 2) (!= es 4) (!= es 8)) (return -50))
         (if (!= (call-leaf jag_dt req ip) vdt) (return -51))
         (if (or (!= (call-leaf jag_dt req 1) 2) (< cun 1)) (return -52))
-        (if (or (< mlen 0) (<= fdim 0) (< vn 0) (!= (call-leaf ml_urem vn fdim) 0)) (return -53))
+        (if (or (< mlen 0) (> mlen 2147483647) (<= fdim 0) (< vn 0) (!= (call-leaf ml_urem vn fdim) 0)) (return -53))
         (let ((nb i64 (- cun 1)) (tot i64 (call-leaf ml_udiv64 vn fdim)))
           (if (or (!= (umulh nb mlen) 0) (!= (umulh (* nb mlen) fdim) 0)) (return -54))
           (let ((bmf i64 (* (* nb mlen) fdim)))
@@ -919,11 +970,19 @@
                       (field-put! JagPlanOut pad_n out 0 nvec)
                       (field-put! JagPlanOut pad_blocks out 0 blks)
                       (field-put! JagPlanOut pad_bits out 0 bits)
+                      ;; The kernel's 48-byte parameter block: values, offsets, padded, elements per row, batch with total
+                      ;; rows, max_len with the pad value.
+                      (put-u64! out 136 (field-get JagSlot dev_ptr req (if (!= tp 0) 160 240)))
+                      (put-u64! out 144 (field-get JagSlot dev_ptr req 200))
+                      (put-u64! out 152 (field-get JagSlot dev_ptr req (if (!= tp 0) 240 160)))
+                      (put-u64! out 160 vpr)
+                      (put-u64! out 168 (bit-or nb (shl tot 32)))
+                      (put-u64! out 176 (bit-or (bit-and mlen 4294967295) (shl bits 32)))
                       (return 0))))))))))
 
     ;; Unified planner entrypoint for all 8 jagged verbs (returns 0 ok, negative code on error).
     (def jag_as_plan ((req (slice u8)) (out (slice u8 mut))) -> i64
-      (if (or (slice-null? req) (slice-null? out) (< (len req) 1200) (< (len out) (sizeof JagPlanOut))) (return -1))
+      (if (or (slice-null? req) (slice-null? out) (< (len req) 1160) (< (len out) 352)) (return -1))
       (let ((v i64 (field-get JagReqHdr verb req 0)) (res i64 -1))
         (if (= v 1) (set! res (call-leaf jag_plan_fa_fwd req out))
           (if (= v 2) (set! res (call-leaf jag_plan_fa_bwd req out))
@@ -945,38 +1004,69 @@
       (if (= rc -46) (return 4))
       (if (= rc -55) (return 5))
       (if (= rc -56) (return 6))
-      (return 0))
+      (return 0))))
 
+;; Queue of driver calls and the parameter blocks they read.
+(def xa-jag-step-queue ()
+  '(
     ;; Returns device pointer of slot idx if present (dtype >= 0), else 0.
     (def- jag_ptr ((req (slice u8)) (idx i64)) -> i64
       (let ((o i64 (+ 160 (* idx 40))))
         (if (< (field-get JagSlot dtype req o) 0) (return 0))
         (return (field-get JagSlot dev_ptr req o))))
 
-    ;; Appends one 80-byte RtJagStep at steps[cnt * 80], returning cnt + 1.
-    (def- jag_push_step ((steps (slice u8 mut)) (cnt i64) (kind i64) (fn i64) (gx i64) (gy i64)
-                         (bx i64) (smem i64) (a0 i64) (a1 i64) (a2 i64) (a3 i64)) -> i64
+    ;; Appends one 72-byte RtJagStep and returns cnt + 1. meta packs four 16-bit fields from the low end: kind (1 launch,
+    ;; 2 clear v1 words at v0, 3 lease a v0-byte workspace), kernel, label from 1 and whether a
+    ;; failure poisons the session. off packs up to four 16-bit parameter offsets, ended by a zero: a launch stores v0..v3
+    ;; there first, a lease adds the workspace address to what they hold.
+    (def- jag_step ((q (slice u8 mut)) (cnt i64) (meta i64) (gx i64) (gy i64) (bx i64) (smem i64) (prm i64)
+                    (off i64) (v0 i64) (v1 i64) (v2 i64) (v3 i64)) -> i64
       (if (or (< cnt 0) (>= cnt 16)) (return cnt))
-      (let ((o i64 (* cnt 80)))
-        (put-u64! steps o kind) (put-u64! steps (+ o 8) fn)
-        (put-u64! steps (+ o 16) gx) (put-u64! steps (+ o 24) gy)
-        (put-u64! steps (+ o 32) bx) (put-u64! steps (+ o 40) smem)
-        (put-u64! steps (+ o 48) a0) (put-u64! steps (+ o 56) a1)
-        (put-u64! steps (+ o 64) a2) (put-u64! steps (+ o 72) a3)
-        (return (+ cnt 1))))
+      (slice-sub s q (* cnt 72) 72)
+      (put-u64! s 0 meta)
+      (put-u64! s 8 (bit-or (bit-and gx 4294967295) (shl gy 32)))
+      (put-u64! s 16 (bit-or (bit-and bx 4294967295) (shl smem 32)))
+      (put-u64! s 24 prm)
+      (put-u64! s 32 off)
+      (put-u64! s 40 v0) (put-u64! s 48 v1) (put-u64! s 56 v2) (put-u64! s 64 v3)
+      (return (+ cnt 1)))
+
+    ;; Queues an attention kernel on n tile-map entries at map times heads. A nonzero dq or out replaces that parameter
+    ;; from this launch on. det is the word after the entry count.
+    (def- jag_step_attn ((q (slice u8 mut)) (cnt i64) (meta i64) (heads i64) (bx i64) (smem i64) (map i64) (n i64)
+                         (det i64) (dq i64) (out i64)) -> i64
+      ;; Parameter offsets: map 96, n_map with det 192, dq 56, o 24.
+      (let ((o2 i64 (if (!= dq 0) 56 (if (!= out 0) 24 0))) (o3 i64 (if (and (!= dq 0) (!= out 0)) 24 0)))
+        (return (call-leaf jag_step q cnt meta (* n heads) 1 bx smem 0 (bit-or 0x00c00060 (bit-or (shl o2 32) (shl o3 48)))
+                           map (bit-or n (shl det 32)) (if (!= dq 0) dq out) out))))
+
+    ;; Queues a clear of tensor idx if it holds anything.
+    (def- jag_step_clear ((req (slice u8)) (q (slice u8 mut)) (cnt i64) (idx i64) (poison i64)) -> i64
+      (let ((p i64 (call-leaf jag_ptr req idx)) (n i64 (call-leaf jag_num req idx)))
+        (if (or (= p 0) (<= n 0)) (return cnt))
+        (return (call-leaf jag_step q cnt (bit-or 0x1200000002 poison) 0 0 0 0 0 0 p n 0 0))))
+
+    ;; Fills reduction block i and queues it: rows of stride sums over n_cta partials, for h_rab of n_heads tables.
+    (def- jag_step_reduce ((prm (slice u8 mut)) (q (slice u8 mut)) (cnt i64) (i i64) (poison i64) (src i64) (dst i64)
+                           (heads i64) (h_rab i64) (n_cta i64) (stride i64)) -> i64
+      (let ((o i64 (+ 2424 (shl i 5))))
+        (put-u64! prm o src)
+        (put-u64! prm (+ o 8) dst)
+        (put-u64! prm (+ o 16) (bit-or heads (shl h_rab 32)))
+        (put-u64! prm (+ o 24) (bit-or n_cta (shl stride 32)))
+        (return (call-leaf jag_step q cnt (bit-or (+ 0xe000f0001 (shl i 32)) poison) (shr (+ stride 255) 8) h_rab 256 0 o
+                           0 0 0 0 0))))
 
     ;; Populates RtJagAttnParams RAB pointers/dims starting at slot base rb (grad=0 fwd, 1 bwd).
-    (def- jag_fill_rab_p ((req (slice u8)) (po (slice u8)) (extra (slice u8)) (rb i64) (grad i64)
-                          (ap (slice u8 mut))) -> i64
+    (def- jag_fill_rab_p ((req (slice u8)) (po (slice u8)) (rb i64) (grad i64) (ap (slice u8 mut))) -> i64
       (let* ((pw i64 (call-leaf jag_ptr req rb)) (tw i64 (call-leaf jag_ptr req (+ rb 1)))
              (ts i64 (call-leaf jag_ptr req (+ rb 2))) (tq0 i64 (call-leaf jag_ptr req (+ rb 3)))
              (tq i64 (if (!= tq0 0) tq0 ts)))
-        (if (!= pw 0) (progn (put-u64! ap 104 pw) (put-u32! ap 176 (bit-and (load-u64 extra 48) 4294967295))))
+        (if (!= pw 0) (progn (put-u64! ap 104 pw) (put-u32! ap 176 (bit-and (field-get JagReqHdr d5 req 0) 4294967295))))
         (if (!= tw 0)
           (progn
             (put-u64! ap 112 tw) (put-u64! ap 120 tq) (put-u64! ap 128 ts)
-            (put-u32! ap 180 (bit-and (load-u64 extra 56) 4294967295))
-            (put-u32! ap 216 (bit-and (load-u64 extra 32) 4294967295))))
+            (put-u32! ap 180 (bit-and (field-get JagReqHdr d7 req 0) 4294967295))))
         (put-u32! ap 184 (bit-and (field-get JagPlanOut h_rab po 0) 4294967295))
         (if (!= grad 0)
           (progn
@@ -985,207 +1075,222 @@
             (put-u32! ap 188 (bit-and (field-get JagPlanOut rab_grad po 0) 4294967295))))
         (return 0)))
 
-    ;; Populates RtJagNormPartParams and appends LayerNorm fwd/bwd/det-reduce steps.
+    ;; Stores the pointers of the present slots listed in list (one byte each from the low end) at the 8-byte words of prm listed
+    ;; in words. n is the entry count, at most 8.
+    (def- jag_fill_ptrs ((req (slice u8)) (prm (slice u8 mut)) (base i64) (list i64) (words i64) (n i64)) -> i64
+      (while (> n 0)
+        (let ((o i64 (+ 160 (* (bit-and list 255) 40))))
+          (if (>= (field-get JagSlot dtype req o) 0)
+            (put-u64! prm (+ base (shl (bit-and words 255) 3)) (field-get JagSlot dev_ptr req o))))
+        (set! list (shr list 8))
+        (set! words (shr words 8))
+        (set! n (- n 1)))
+      (return 0))))
+
+;; LayerNorm passes and the pointers that every attention kernel takes.
+(def xa-jag-step-norm ()
+  '(
+    ;; Fills the LayerNorm block and queues the forward, or the backward with its optional deterministic reduction.
     ;; sp1 packs 7 slot indices (bytes 0..6): fwd=(x,y,u,g,b,m,r), bwd=(x,dy,dx,m,r,u,du).
-    ;; sp2 packs 4 bwd slot indices (bytes 0..3: g,b,dg,db), bit32=bwd, bit33=det_flag, bit34=need_ws_step.
-    (def- jag_emit_norm ((req (slice u8)) (po (slice u8)) (np (slice u8 mut)) (steps (slice u8 mut))
-                         (cnt i64) (sp1 i64) (sp2 i64) (ncol i64) (eps_bits i64) (det_ws i64)) -> i64
-      (let* ((bwd i64 (bit-and (shr sp2 32) 1)) (det_fl i64 (bit-and (shr sp2 33) 1))
-             (nws_st i64 (bit-and (shr sp2 34) 1)) (bf i64 (if (!= (field-get JagPlanOut bf po 0) 0) 1 0))
+    ;; sp2 packs 4 bwd slot indices (bytes 0..3: g,b,dg,db), bit32=bwd. det_ws is the address of the partial sums in the
+    ;; attention workspace, or 0 to lease one. The caller stores epsilon.
+    (def- jag_emit_norm ((req (slice u8)) (po (slice u8)) (prm (slice u8 mut)) (q (slice u8 mut)) (cnt i64)
+                         (sp1 i64) (sp2 i64) (ncol i64) (det_ws i64) (poison i64)) -> i64
+      (let* ((bf i64 (if (!= (field-get JagPlanOut bf po 0) 0) 1 0))
              (rows i64 (field-get JagPlanOut norm_rows po 0))
              (blks i64 (field-get JagPlanOut norm_blocks po 0))
-             (ix i64 (bit-and sp1 255))
-             (idg i64 (bit-and (shr sp2 16) 255)) (idb i64 (bit-and (shr sp2 24) 255))
-             (dg i64 (if (!= bwd 0) (call-leaf jag_ptr req idg) 0))
-             (db i64 (if (!= bwd 0) (call-leaf jag_ptr req idb) 0)))
-        (if (!= bwd 0)
+             (idg i64 (bit-and (shr sp2 16) 255)) (idb i64 (bit-and (shr sp2 24) 255)))
+        (if (!= rows 0)
           (progn
-            (if (and (!= dg 0) (> (call-leaf jag_num req idg) 0))
-              (set! cnt (call-leaf jag_push_step steps cnt 5 0 0 0 0 0 dg (call-leaf jag_num req idg) 0 0)))
-            (if (and (!= db 0) (> (call-leaf jag_num req idb) 0))
-              (set! cnt (call-leaf jag_push_step steps cnt 5 0 0 0 0 0 db (call-leaf jag_num req idb) 0 0)))))
-        (if (= rows 0) (return cnt))
-        (put-u64! np 0 (call-leaf jag_ptr req ix))
-        (put-u64! np 96 rows)
-        (put-u32! np 104 (bit-and ncol 4294967295))
-        (if (= bwd 0)
+            (put-u64! prm 2376 rows)
+            (put-u32! prm 2384 (bit-and ncol 4294967295))))
+        (if (= (shr sp2 32) 0)
           (progn
-            (put-u64! np 32 (call-leaf jag_ptr req (bit-and (shr sp1 8) 255)))
-            (put-u64! np 8 (call-leaf jag_ptr req (bit-and (shr sp1 16) 255)))
-            (put-u64! np 16 (call-leaf jag_ptr req (bit-and (shr sp1 24) 255)))
-            (put-u64! np 24 (call-leaf jag_ptr req (bit-and (shr sp1 32) 255)))
-            (put-u64! np 40 (call-leaf jag_ptr req (bit-and (shr sp1 40) 255)))
-            (put-u64! np 48 (call-leaf jag_ptr req (bit-and (shr sp1 48) 255)))
-            (put-u32! np 112 (bit-and eps_bits 4294967295))
-            (return (call-leaf jag_push_step steps cnt 2 (+ 9 bf) blks 1 256 0 0 0 0 0))))
-        (let* ((red i64 (if (or (!= dg 0) (!= db 0)) 1 0))
-               (det_red i64 (if (and (!= red 0) (!= det_fl 0)) 1 0)))
-          (put-u64! np 56 (call-leaf jag_ptr req (bit-and (shr sp1 8) 255)))
-          (put-u64! np 64 (call-leaf jag_ptr req (bit-and (shr sp1 16) 255)))
-          (put-u64! np 40 (call-leaf jag_ptr req (bit-and (shr sp1 24) 255)))
-          (put-u64! np 48 (call-leaf jag_ptr req (bit-and (shr sp1 32) 255)))
-          (put-u64! np 8 (call-leaf jag_ptr req (bit-and (shr sp1 40) 255)))
-          (put-u64! np 72 (call-leaf jag_ptr req (bit-and (shr sp1 48) 255)))
-          (put-u64! np 16 (call-leaf jag_ptr req (bit-and sp2 255)))
-          (put-u64! np 24 (call-leaf jag_ptr req (bit-and (shr sp2 8) 255)))
-          (put-u64! np 80 dg) (put-u64! np 88 db)
-          (put-u32! np 108 (bit-and det_red 4294967295))
-          (set! cnt (call-leaf jag_push_step steps cnt 2 (+ 11 bf) blks 1 256
-                               (if (and (!= red 0) (= det_red 0)) (shl ncol 3) 0) 0 0 0 0))
+            (if (= rows 0) (return cnt))
+            (call-leaf jag_fill_ptrs req prm 2280 sp1 0x06050302010400 7)
+            (return (call-leaf jag_step q cnt (bit-or 0x400000001 (bit-or (shl (+ 9 bf) 16) poison)) blks 1 256 0 2280 0 0 0 0 0))))
+        (let* ((dg i64 (call-leaf jag_ptr req idg)) (db i64 (call-leaf jag_ptr req idb))
+               (red i64 (if (or (!= dg 0) (!= db 0)) 1 0))
+               (det_red i64 (if (and (!= red 0) (!= (field-get JagReqHdr d13 req 0) 0)) 1 0)))
+          (set! cnt (call-leaf jag_step_clear req q cnt idg poison))
+          (set! cnt (call-leaf jag_step_clear req q cnt idb poison))
+          (if (= rows 0) (return cnt))
+          (call-leaf jag_fill_ptrs req prm 2280 sp1 0x09010605080700 7)
+          (call-leaf jag_fill_ptrs req prm 2280 (bit-and sp2 4294967295) 0x0b0a0302 4)
+          (put-u32! prm 2388 det_red)
+          (set! cnt (call-leaf jag_step q cnt (bit-or 0x500000001 (bit-or (shl (+ 11 bf) 16) poison)) blks 1 256
+                               (if (and (!= red 0) (= det_red 0)) (shl ncol 3) 0) 2280 0 0 0 0 0))
           (if (= det_red 0) (return cnt))
           (let* ((nch i64 (field-get JagPlanOut norm_chunks po 0))
-                 (one i64 (field-get JagPlanOut norm_det_one po 0))
-                 (gx i64 (field-get JagPlanOut norm_gx po 0))
-                 (ndb i64 (field-get JagPlanOut norm_det_bytes po 0))
-                 (pgo i64 (if (!= dg 0) 0 -1))
-                 (pbo i64 (if (!= db 0) (if (!= dg 0) one 0) -1)))
+                 (part_g i64 det_ws)
+                 (part_b i64 (+ det_ws (if (!= dg 0) (field-get JagPlanOut norm_det_one po 0) 0))))
+            (put-u32! prm 2416 (bit-and nch 4294967295))
             (if (> nch 1)
-              (if (!= nws_st 0)
-                (set! cnt (call-leaf jag_push_step steps cnt 6 0 0 0 0 0 ndb pgo pbo 0))
-                (progn
-                  (if (>= pgo 0) (put-u64! np 120 (+ det_ws pgo)))
-                  (if (>= pbo 0) (put-u64! np 128 (+ det_ws pbo))))))
-            (put-u32! np 136 (bit-and nch 4294967295))
-            (set! cnt (call-leaf jag_push_step steps cnt 3 (+ 13 bf) gx nch 256 0 0 0 0 0))
+              (progn
+                (if (!= dg 0) (put-u64! prm 2400 part_g))
+                (if (!= db 0) (put-u64! prm 2408 part_b))
+                ;; The lease adds its address to the present ones of part_g, part_b and the two reduction sources.
+                (if (= det_ws 0)
+                  (set! cnt (call-leaf jag_step q cnt (bit-or 3 poison) 0 0 0 0 0
+                                       (if (= db 0) 0x09780960 (if (= dg 0) 0x09980968 0x0998096809780960))
+                                       (field-get JagPlanOut norm_det_bytes po 0) 0 0 0)))))
+            (set! cnt (call-leaf jag_step q cnt (bit-or 0x600000001 (bit-or (shl (+ 13 bf) 16) poison))
+                                 (field-get JagPlanOut norm_gx po 0) nch 256 0 2280 0 0 0 0 0))
             (if (> nch 1)
-              (let ((rk i64 (if (!= nws_st 0) 7 4)) (a2 i64 (bit-or 1 (shl 1 32)))
-                    (a3 i64 (bit-or nch (shl ncol 32))))
-                (if (!= dg 0)
-                  (set! cnt (call-leaf jag_push_step steps cnt rk 15 gx 1 256 0
-                                       (if (!= nws_st 0) pgo (+ det_ws pgo)) dg a2 a3)))
-                (if (!= db 0)
-                  (set! cnt (call-leaf jag_push_step steps cnt rk 15 gx 1 256 1
-                                       (if (!= nws_st 0) pbo (+ det_ws pbo)) db a2 a3)))))
+              (progn
+                (if (!= dg 0) (set! cnt (call-leaf jag_step_reduce prm q cnt 0 poison part_g dg 1 1 nch ncol)))
+                (if (!= db 0) (set! cnt (call-leaf jag_step_reduce prm q cnt 1 poison part_b db 1 1 nch ncol)))))
             (return cnt)))))
 
-    ;; Populates RtJagAttnParams (first 224B) + RtJagNormPartParams (144B) and emits ordered RtJagStep[] (80B each)
-    ;; for verbs 1..6. extra[9 x i64]: [scale, scale_log2, alpha, inv_n, ts_scale, eps, P, NB, det_flag].
-    ;; Returns step count (0..16) or -1 on invalid buffers.
-    (def jag_as_build_steps ((req (slice u8)) (po (slice u8)) (extra (slice u8)) (ws i64)
-                             (ap (slice u8 mut)) (np (slice u8 mut)) (steps (slice u8 mut))) -> i64
-      (if (or (slice-null? req) (slice-null? po) (slice-null? extra)
-              (slice-null? ap) (slice-null? np) (slice-null? steps)
-              (< (len req) 1200) (< (len po) 320) (< (len extra) 72)
-              (< (len ap) 224) (< (len np) 144) (< (len steps) 1280))
-        (return -1))
-      (let ((z i64 0))
-        (while (< z 224) (put-u64! ap z 0) (set! z (+ z 8)))
-        (set! z 0)
-        (while (< z 144) (put-u64! np z 0) (set! z (+ z 8))))
-      (let* ((v i64 (field-get JagReqHdr verb req 0))
-             (bf i64 (if (!= (field-get JagPlanOut bf po 0) 0) 1 0))
-             (dim i64 (field-get JagPlanOut dim po 0))
-             (d128 i64 (if (= dim 128) 1 0)) (bd i64 (bit-or (shl bf 1) d128))
+    ;; Stores the pointers that every attention kernel takes: q k v from slots 0..2 and the offsets from the slots at byte
+    ;; cq and ck of req.
+    (def- jag_fill_qkv ((req (slice u8)) (prm (slice u8 mut)) (cq i64) (ck i64)) -> i64
+      (let ((q i64 (field-get JagSlot dev_ptr req cq)) (k i64 (field-get JagSlot dev_ptr req ck)))
+        (put-u64! prm 0 (field-get JagSlot dev_ptr req 160))
+        (put-u64! prm 8 (field-get JagSlot dev_ptr req 200))
+        (put-u64! prm 16 (field-get JagSlot dev_ptr req 240))
+        (put-u64! prm 80 q) (put-u64! prm 88 k)
+        (return 0)))))
+
+;; Attention passes and the unified jag_as_build_steps entry.
+(def xa-jag-step-attn ()
+  '(
+    ;; Queues the passes of FLASH_ATTN_VARLEN_BWD: delta, then either the 5-GEMM pass with its dQ conversion (BF16), or
+    ;; separate dQ and dK/dV passes. m0, m1 and ex are the tile maps and the delta in the workspace.
+    (def- jag_emit_fa_bwd ((req (slice u8)) (po (slice u8)) (prm (slice u8 mut)) (q (slice u8 mut)) (cnt i64)
+                           (m0 i64) (m1 i64) (ex i64)) -> i64
+      (let* ((d128 i64 (if (= (field-get JagPlanOut dim po 0) 128) 1 0))
+             (bd i64 (bit-or (if (= (field-get JagPlanOut bf po 0) 0) 0 2) d128))
              (hq i64 (field-get JagPlanOut hq po 0)) (hkv i64 (field-get JagPlanOut hkv po 0))
-             (tq i64 (field-get JagPlanOut total_q po 0)) (tk i64 (field-get JagPlanOut total_k po 0))
              (l0 i64 (field-get JagPlanOut l0 po 0)) (l1 i64 (field-get JagPlanOut l1 po 0))
-             (m0 i64 (+ ws (field-get JagPlanOut map0_off po 0)))
-             (m1 i64 (+ ws (field-get JagPlanOut map1_off po 0)))
-             (ex i64 (+ ws (field-get JagPlanOut extra_off po 0)))
-             (sm0 i64 (field-get JagPlanOut smem0 po 0)) (sm1 i64 (field-get JagPlanOut smem1 po 0))
-             (det_fl i64 (load-u64 extra 64)) (cnt i64 0))
-        (if (= v 5)
-          (return (call-leaf jag_emit_norm req po np steps 0 1694364648734976 0
-                             (field-get JagReqHdr d0 req 0) (load-u64 extra 40) 0)))
-        (if (= v 6)
-          (let ((sp2 i64 (bit-or 168364039 (bit-or (shl 1 32) (bit-or (shl (if (!= det_fl 0) 1 0) 33) (shl 1 34))))))
-            (return (call-leaf jag_emit_norm req po np steps 0 1694364648734976 sp2
-                               (field-get JagReqHdr d0 req 0) 0 0))))
-        (if (or (< v 1) (> v 4)) (return -1))
-        (put-u64! ap 0 (call-leaf jag_ptr req 0))
-        (put-u64! ap 8 (call-leaf jag_ptr req 1))
-        (put-u64! ap 16 (call-leaf jag_ptr req 2))
-        (put-u32! ap 152 (bit-and tq 4294967295)) (put-u32! ap 156 (bit-and tk 4294967295))
-        (put-u32! ap 160 (bit-and hq 4294967295)) (put-u32! ap 164 (bit-and hkv 4294967295))
-        (put-u32! ap 168 (bit-and (if (> hkv 0) (call-leaf ml_udiv64 hq hkv) 1) 4294967295))
-        (if (= v 1)
+             (rows i64 (* (field-get JagPlanOut total_q po 0) hq)) (gx i64 (shr (+ rows 7) 3))
+             (dqa i64 (+ ex (field-get JagPlanOut dbytes po 0))) (sm0 i64 (field-get JagPlanOut smem0 po 0)))
+        ;; o dout lse are slots 3..5, dq dk dv 8..10
+        (put-u64! prm 24 (field-get JagSlot dev_ptr req 280))
+        (put-u64! prm 40 (field-get JagSlot dev_ptr req 320))
+        (put-u64! prm 32 (field-get JagSlot dev_ptr req 360))
+        (put-u64! prm 56 (field-get JagSlot dev_ptr req 480))
+        (put-u64! prm 64 (field-get JagSlot dev_ptr req 520))
+        (put-u64! prm 72 (field-get JagSlot dev_ptr req 560))
+        (put-u64! prm 48 ex)
+        (if (= (field-get JagPlanOut use_bwd5 po 0) 0)
           (progn
-            (if (<= l0 0) (return 0))
-            (put-u64! ap 24 (call-leaf jag_ptr req 5)) (put-u64! ap 32 (call-leaf jag_ptr req 6))
-            (put-u64! ap 80 (call-leaf jag_ptr req 3)) (put-u64! ap 88 (call-leaf jag_ptr req 4))
-            (put-u64! ap 96 m0) (put-u32! ap 192 (bit-and l0 4294967295))
-            (put-u32! ap 172 (bit-and (field-get JagReqHdr d3 req 0) 4294967295)) (put-u32! ap 184 1)
-            (put-u32! ap 200 (bit-and (load-u64 extra 0) 4294967295))
-            (put-u32! ap 204 (bit-and (load-u64 extra 8) 4294967295))
-            (return (call-leaf jag_push_step steps 0 1 (+ 22 bd) (* l0 hq) 1 128 sm0 m0 l0 0 0))))
-        (if (= v 2)
-          (let ((rows i64 (* tq hq)) (real_dq i64 (call-leaf jag_ptr req 8)))
-            (put-u64! ap 24 (call-leaf jag_ptr req 3)) (put-u64! ap 40 (call-leaf jag_ptr req 4))
-            (put-u64! ap 32 (call-leaf jag_ptr req 5)) (put-u64! ap 80 (call-leaf jag_ptr req 6))
-            (put-u64! ap 88 (call-leaf jag_ptr req 7)) (put-u64! ap 56 real_dq)
-            (put-u64! ap 64 (call-leaf jag_ptr req 9)) (put-u64! ap 72 (call-leaf jag_ptr req 10))
-            (put-u64! ap 48 ex)
-            (put-u32! ap 172 (bit-and (field-get JagReqHdr d3 req 0) 4294967295))
-            (put-u32! ap 184 1)
-            (put-u32! ap 200 (bit-and (load-u64 extra 0) 4294967295))
-            (put-u32! ap 204 (bit-and (load-u64 extra 8) 4294967295))
-            (if (!= (field-get JagPlanOut use_bwd5 po 0) 0)
-              (let ((dqa i64 (+ ex (field-get JagPlanOut dbytes po 0))))
-                (if (and (> rows 0) (> l0 0))
-                  (set! cnt (call-leaf jag_push_step steps cnt 1 (+ 5 d128) (shr (+ rows 7) 3) 1 256 0 0 0 dqa 0)))
-                (if (> l1 0)
-                  (set! cnt (call-leaf jag_push_step steps cnt 1 (+ 46 d128) (* l1 hkv) 1 256 sm0 m1 l1 dqa 0)))
-                (if (> l0 0)
-                  (set! cnt (call-leaf jag_push_step steps cnt 1 (+ 7 d128) (* l0 hq) 1 128 0 m0 l0 real_dq dqa))))
-              (progn
-                (if (and (> rows 0) (> l0 0))
-                  (set! cnt (call-leaf jag_push_step steps cnt 1 (+ 1 bd) (shr (+ rows 7) 3) 1 256 0 0 0 0 0)))
-                (if (> l0 0)
-                  (set! cnt (call-leaf jag_push_step steps cnt 1 (+ 30 bd) (* l0 hq) 1 128 sm0 m0 l0 0 0)))
-                (if (> l1 0)
-                  (set! cnt (call-leaf jag_push_step steps cnt 1 (+ 34 bd) (* l1 hkv) 1 128 sm1 m1 l1 0 0)))))
-            (return cnt)))
-        ;; Verbs 3 (HSTU_FWD) and 4 (HSTU_BWD)
-        (let ((cu i64 (call-leaf jag_ptr req 3)))
-          (put-u64! ap 80 cu) (put-u64! ap 88 cu)
-          (put-u32! ap 172 (bit-and (field-get JagReqHdr d2 req 0) 4294967295))
-          (put-u32! ap 208 (bit-and (load-u64 extra 16) 4294967295))
-          (put-u32! ap 212 (bit-and (load-u64 extra 24) 4294967295)))
-        (if (= v 3)
-          (progn
-            (call-leaf jag_fill_rab_p req po extra 5 0 ap)
-            (put-u64! ap 24 (call-leaf jag_ptr req 4)) (put-u64! ap 96 m0)
-            (put-u32! ap 192 (bit-and l0 4294967295))
+            (if (and (> rows 0) (> l0 0))
+              (set! cnt (call-leaf jag_step q cnt (bit-or 0x1000100000001 (shl (+ 1 bd) 16)) gx 1 256 0 0 0 0 0 0 0)))
             (if (> l0 0)
-              (set! cnt (call-leaf jag_push_step steps cnt 1 (+ 26 bd) (* l0 hq) 1 128 sm0 m0 l0 0 0)))
-            (if (!= (call-leaf jag_has req 12) 0)
-              (set! cnt (call-leaf jag_emit_norm req po np steps cnt 3955012296969220 0
-                                   (* hq dim) (load-u64 extra 40) 0)))
+              (set! cnt (call-leaf jag_step_attn q cnt (bit-or 0x1000900000001 (shl (+ 30 bd) 16)) hq 128 sm0 m0 l0 0 0 0)))
+            (if (> l1 0)
+              (set! cnt (call-leaf jag_step_attn q cnt (bit-or 0x1000a00000001 (shl (+ 34 bd) 16)) hkv 128
+                                   (field-get JagPlanOut smem1 po 0) m1 l1 0 0 0)))
             (return cnt)))
-        ;; Verb 4 (HSTU_BWD)
-        (call-leaf jag_fill_rab_p req po extra 8 1 ap)
-        (let* ((drab i64 (field-get JagPlanOut det_rab po 0))
-               (pb i64 (field-get JagPlanOut pos_bytes po 0)) (tb i64 (field-get JagPlanOut ts_bytes po 0))
-               (pe i64 (field-get JagPlanOut pos_elems po 0)) (te i64 (field-get JagPlanOut ts_elems po 0))
-               (ndb i64 (field-get JagPlanOut norm_det_bytes po 0))
-               (dpos i64 (if (!= pb 0) ex 0)) (dts i64 (if (!= tb 0) (+ ex pb) 0))
-               (ndet i64 (if (!= ndb 0) (+ (+ ex pb) tb) 0))
-               (rdpos i64 (call-leaf jag_ptr req 12)) (rdts i64 (call-leaf jag_ptr req 13))
-               (hrab i64 (field-get JagPlanOut h_rab po 0)))
-          (put-u64! ap 40 (call-leaf jag_ptr req 4)) (put-u64! ap 56 (call-leaf jag_ptr req 5))
-          (put-u64! ap 64 (call-leaf jag_ptr req 6)) (put-u64! ap 72 (call-leaf jag_ptr req 7))
-          (put-u32! ap 196 (bit-and drab 4294967295))
-          (if (!= drab 0)
-            (progn (if (!= dpos 0) (put-u64! ap 136 dpos)) (if (!= dts 0) (put-u64! ap 144 dts))))
-          (if (and (!= rdpos 0) (> (call-leaf jag_num req 12) 0))
-            (set! cnt (call-leaf jag_push_step steps cnt 5 0 0 0 0 0 rdpos (call-leaf jag_num req 12) 0 0)))
-          (if (and (!= rdts 0) (> (call-leaf jag_num req 13) 0))
-            (set! cnt (call-leaf jag_push_step steps cnt 5 0 0 0 0 0 rdts (call-leaf jag_num req 13) 0 0)))
-          (if (> pe 0) (set! cnt (call-leaf jag_push_step steps cnt 5 0 0 0 0 0 dpos pe 1 0)))
-          (if (> te 0) (set! cnt (call-leaf jag_push_step steps cnt 5 0 0 0 0 0 dts te 2 0)))
-          (if (!= (call-leaf jag_has req 21) 0)
-            (let ((sp2 i64 (bit-or 404165394 (bit-or (shl 1 32) (shl (if (!= det_fl 0) 1 0) 33)))))
-              (set! cnt (call-leaf jag_emit_norm req po np steps cnt 6207915933570324 sp2 (* hq dim) 0 ndet))))
+        (if (and (> rows 0) (> l0 0))
+          (set! cnt (call-leaf jag_step q cnt (bit-or 0x1000200000001 (shl (+ 5 d128) 16)) gx 1 256 0 0 56 dqa 0 0 0)))
+        (if (> l1 0)
+          (set! cnt (call-leaf jag_step_attn q cnt (bit-or 0x1000d00000001 (shl (+ 46 d128) 16)) hkv 256 sm0 m1 l1 0 dqa 0)))
+        (if (> l0 0) ;; the conversion reads the accumulator as o and writes the caller's dq
+          (set! cnt (call-leaf jag_step_attn q cnt (bit-or 0x1000300000001 (shl (+ 7 d128) 16)) hq 128 0 m0 l0 0
+                               (call-leaf jag_ptr req 8) dqa)))
+        (return cnt)))
+
+    ;; Queues HSTU_ATTN_BWD: clears, the gated LayerNorm backward, dQ, the deterministic table reductions, dK/dV.
+    (def- jag_emit_hstu_bwd ((req (slice u8)) (po (slice u8)) (prm (slice u8 mut)) (q (slice u8 mut)) (cnt i64)
+                             (m0 i64) (m1 i64) (ex i64)) -> i64
+      (let* ((poison i64 0x1000000000000)
+             (bd i64 (bit-or (if (= (field-get JagPlanOut bf po 0) 0) 0 2) (if (= (field-get JagPlanOut dim po 0) 128) 1 0)))
+             (hq i64 (field-get JagPlanOut hq po 0)) (hrab i64 (field-get JagPlanOut h_rab po 0))
+             (l0 i64 (field-get JagPlanOut l0 po 0)) (l1 i64 (field-get JagPlanOut l1 po 0))
+             (drab i64 (if (= (field-get JagPlanOut det_rab po 0) 0) 0 1))
+             (pb i64 (field-get JagPlanOut pos_bytes po 0)) (tb i64 (field-get JagPlanOut ts_bytes po 0))
+             (pe i64 (field-get JagPlanOut pos_elems po 0)) (te i64 (field-get JagPlanOut ts_elems po 0))
+             (dts i64 (+ ex pb)))
+        (call-leaf jag_fill_rab_p req po 8 1 prm)
+        ;; dout dq dk dv
+        (put-u64! prm 40 (field-get JagSlot dev_ptr req 320))
+        (put-u64! prm 56 (field-get JagSlot dev_ptr req 360))
+        (put-u64! prm 64 (field-get JagSlot dev_ptr req 400))
+        (put-u64! prm 72 (field-get JagSlot dev_ptr req 440))
+        (put-u32! prm 196 drab)
+        (if (and (!= drab 0) (!= pb 0)) (put-u64! prm 136 ex))
+        (if (and (!= drab 0) (!= tb 0)) (put-u64! prm 144 dts))
+        (set! cnt (call-leaf jag_step_clear req q cnt 12 poison))
+        (set! cnt (call-leaf jag_step_clear req q cnt 13 poison))
+        (if (> pe 0) (set! cnt (call-leaf jag_step q cnt 0x1001300000002 0 0 0 0 0 0 ex pe 0 0)))
+        (if (> te 0) (set! cnt (call-leaf jag_step q cnt 0x1001400000002 0 0 0 0 0 0 dts te 0 0)))
+        (if (!= (call-leaf jag_has req 21) 0)
+          ;; sp1: x=20, dy=21, dx=4, mean=16, rstd=17, u=14, du=22; sp2: g=18, b=19, dg=23, db=24
+          (set! cnt (call-leaf jag_emit_norm req po prm q cnt 6207915933570324 (bit-or 404165394 (shl 1 32))
+                               (* hq (field-get JagPlanOut dim po 0)) (+ dts tb) poison)))
+        (if (> l0 0)
+          (set! cnt (call-leaf jag_step_attn q cnt (bit-or 0x1000b00000001 (shl (+ 38 bd) 16)) hq 128
+                               (field-get JagPlanOut smem0 po 0) m0 l0 drab 0 0)))
+        (if (and (!= drab 0) (!= pb 0))
+          (set! cnt (call-leaf jag_step_reduce prm q cnt 2 poison ex (call-leaf jag_ptr req 12) hq hrab l0
+                               (- (shl (field-get JagReqHdr d5 req 0) 1) 1))))
+        (if (and (!= drab 0) (!= tb 0))
+          (set! cnt (call-leaf jag_step_reduce prm q cnt 3 poison dts (call-leaf jag_ptr req 13) hq hrab l0
+                               (+ (field-get JagReqHdr d7 req 0) 1))))
+        (if (> l1 0)
+          (set! cnt (call-leaf jag_step_attn q cnt (bit-or 0x1000c00000001 (shl (+ 42 bd) 16)) hq 128
+                               (field-get JagPlanOut smem1 po 0) m1 l1 drab 0 0)))
+        (return cnt)))
+
+    ;; Fills the zeroed parameter buffer (2552 bytes) of the planned frame f of verbs 1..6 and queues its driver calls. ws
+    ;; is the workspace of an attention verb. Returns the number of steps, or -1.
+    (def jag_as_build_steps ((f (slice u8)) (ws i64) (prm (slice u8 mut)) (q (slice u8 mut))) -> i64
+      (if (or (slice-null? f) (slice-null? prm) (slice-null? q) (< (len f) 1512) (< (len prm) 2552)
+              (< (len q) 1152))
+        (return -1))
+      (slice-sub req f 0 1160)
+      (slice-sub po f 1160 352)
+      (let* ((v i64 (field-get JagReqHdr verb req 0)) (fa i64 (if (<= v 2) 1 0)) (cnt i64 0))
+        (if (or (< v 1) (> v 6)) (return -1))
+        (if (or (= v 3) (= v 5)) (put-u32! prm 2392 (load-u32 f 156)))
+        (if (= v 5)
+          (return (call-leaf jag_emit_norm req po prm q 0 1694364648734976 0
+                             (field-get JagReqHdr d0 req 0) 0 0)))
+        (if (= v 6) ;; only a request that clears dgamma or dbeta leaves partial results behind
+          (return (call-leaf jag_emit_norm req po prm q 0 1694364648734976 (bit-or 168364039 (shl 1 32))
+                             (field-get JagReqHdr d0 req 0) 0
+                             (if (or (!= (call-leaf jag_has req 9) 0) (!= (call-leaf jag_has req 10) 0)) 0x1000000000000 0))))
+        (let* ((causal i64 (if (= (if (!= fa 0) (field-get JagReqHdr d3 req 0) (field-get JagReqHdr d2 req 0)) 0) 0 1))
+               (hq i64 (field-get JagPlanOut hq po 0)) (hkv i64 (field-get JagPlanOut hkv po 0))
+               (l0 i64 (field-get JagPlanOut l0 po 0)) (sm0 i64 (field-get JagPlanOut smem0 po 0))
+               (bd i64 (bit-or (if (= (field-get JagPlanOut bf po 0) 0) 0 2) (if (= (field-get JagPlanOut dim po 0) 128) 1 0)))
+               (m0 i64 (+ ws (field-get JagPlanOut map0_off po 0)))
+               (m1 i64 (+ ws (field-get JagPlanOut map1_off po 0)))
+               (ex i64 (+ ws (field-get JagPlanOut extra_off po 0))))
+          (call-leaf jag_fill_qkv req prm (if (= v 2) 400 280) (if (= v 1) 320 (if (= v 2) 440 280)))
+          (if (= fa 0)
+            (progn
+              (put-u64! prm 208 (load-u64 f 144))
+              (if (!= (call-leaf jag_ptr req (if (= v 3) 6 9)) 0) (put-u32! prm 216 (load-u32 f 152))))
+            (put-u64! prm 200 (load-u64 f 136)))
+          (put-u32! prm 152 (bit-and (field-get JagPlanOut total_q po 0) 4294967295))
+          (put-u32! prm 156 (bit-and (field-get JagPlanOut total_k po 0) 4294967295))
+          (put-u32! prm 160 (bit-and hq 4294967295))
+          (put-u32! prm 164 (bit-and hkv 4294967295))
+          (put-u32! prm 168 (bit-and (if (> hkv 0) (call-leaf ml_udiv64 hq hkv) 1) 4294967295))
+          (put-u32! prm 172 causal)
+          (if (= v 2)
+            (progn (put-u32! prm 184 1) (return (call-leaf jag_emit_fa_bwd req po prm q cnt m0 m1 ex))))
+          (if (= v 1)
+            (progn
+              (put-u32! prm 184 1)
+              (put-u64! prm 24 (field-get JagSlot dev_ptr req 360))
+              (put-u64! prm 32 (call-leaf jag_ptr req 6))
+              (if (> l0 0)
+                (set! cnt (call-leaf jag_step_attn q cnt (bit-or 0x1000700000001 (shl (+ 22 bd) 16)) hq 128 sm0 m0 l0 0 0 0)))
+              (return cnt)))
+          (if (= v 4) (return (call-leaf jag_emit_hstu_bwd req po prm q cnt m0 m1 ex)))
+          (call-leaf jag_fill_rab_p req po 5 0 prm)
+          (put-u64! prm 24 (field-get JagSlot dev_ptr req 320))
           (if (> l0 0)
-            (set! cnt (call-leaf jag_push_step steps cnt 1 (+ 38 bd) (* l0 hq) 1 128 sm0 m0 l0 0 0)))
-          (if (and (!= drab 0) (!= dpos 0))
-            (let ((st_p i64 (- (shl (load-u64 extra 48) 1) 1)))
-              (set! cnt (call-leaf jag_push_step steps cnt 4 15 (shr (+ st_p 255) 8) hrab 256 2 dpos rdpos
-                                   (bit-or hq (shl hrab 32)) (bit-or l0 (shl st_p 32))))))
-          (if (and (!= drab 0) (!= dts 0))
-            (let ((st_t i64 (+ (load-u64 extra 56) 1)))
-              (set! cnt (call-leaf jag_push_step steps cnt 4 15 (shr (+ st_t 255) 8) hrab 256 3 dts rdts
-                                   (bit-or hq (shl hrab 32)) (bit-or l0 (shl st_t 32))))))
-          (if (> l1 0)
-            (set! cnt (call-leaf jag_push_step steps cnt 1 (+ 42 bd) (* l1 hq) 1 128 sm1 m1 l1 0 0)))
+            (set! cnt (call-leaf jag_step_attn q cnt (bit-or 0x1000800000001 (shl (+ 26 bd) 16)) hq 128 sm0 m0 l0 0 0 0)))
+          (if (!= (call-leaf jag_has req 12) 0)
+            (set! cnt (call-leaf jag_emit_norm req po prm q cnt 3955012296969220 0
+                                 (* hq (field-get JagPlanOut dim po 0)) 0 0x1000000000000)))
           (return cnt))))))
+
+;; LayerNorm and padding planners, jag_as_plan, and the driver calls of an accepted request.
+(def xa-jag-verbs-c-src ()
+  (append (xa-jag-row-plans) (xa-jag-step-queue) (xa-jag-step-norm) (xa-jag-step-attn)))

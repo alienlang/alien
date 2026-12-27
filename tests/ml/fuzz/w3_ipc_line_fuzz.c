@@ -14,7 +14,7 @@ static void *w3_dlopen(const char *file, int flags);
 #undef dlopen
 
 _Static_assert(DT_I32 == 2 && DT_U32 == 3 && DT_I64 == 4 && DT_U64 == 5 && DT_BOOL == 6 && DT_U8 == 9, "RtDtype");
-_Static_assert(sizeof(AlienArg) == 32 && offsetof(AlienArg, val) == 24, "AlienArg");
+_Static_assert(sizeof(AlienArg) == 32 && offsetof(AlienArg, val) == 24 && sizeof(RtJagFrame) == 1544 && offsetof(RtJagFrame, f) == 1512, "frames");
 _Static_assert(sizeof(RtStWriterRec) == 88 && offsetof(RtStWriterRec, rank) == 12 && offsetof(RtStWriterRec, shape) == 16 && RT_ST_MAX_NAME == 4096, "spec");
 _Static_assert(offsetof(RtPathRef, dirfd) == 0 && offsetof(RtPathRef, leaf) == 4 && offsetof(RtPathRef, unsafe) == 260 &&
                offsetof(RtPathRef, in_session) == 261 && sizeof(RtPathRef) == 272, "RtPathRef");
@@ -51,11 +51,9 @@ int w3np_hex(const char *s, uint64_t *o) { return rt_parse_hex_u64(s, o); }
 int w3np_scalar(int dt, const char *s, AlienArg *o) { return rt_parse_scalar_val((RtDtype)dt, s, o); }
 int w3np_jag_f(const char *s, double *o) { return rt_jag_parse_f(s, o); }
 int w3np_optim_f64(const char *s, double *o) { return rt_optim_parse_f64(s, o); }
-int w3np_jag_opts(char **toks, int n, int *has2, int *p2, double *f2, char *code, char *msg, size_t msg_cap) {
-    RtJagOpts o;
-    bool ok = rt_jag_opts(g_st, toks, 0, n, 0xffffffffu, &o, code, msg, msg_cap);
-    has2[0] = o.has_P; has2[1] = o.has_NB; p2[0] = o.P; p2[1] = o.NB; f2[0] = o.eps; f2[1] = o.ts_div;
-    return ok;
+int w3np_jag_opts(int vid, char **toks, int n, RtJagFrame *f, char *code, char *msg, size_t msg_cap) {
+    rt_jag_frame_init(f, vid);
+    return rt_jag_opts(g_st, vid, toks, 0, n, f, code, msg, msg_cap);
 }
 
 size_t w3pg_nsess(void) { return g_rt_pg_nsess; }

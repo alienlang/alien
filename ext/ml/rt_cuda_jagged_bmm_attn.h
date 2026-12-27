@@ -7,14 +7,13 @@
  *     sm_80 bit-exact OFP8->BF16 Tensor Core fallback) Jagged Multi-Head
  *     Attention Forward & Deterministic Zero-Atomic Backward (FlashAttention-2
  *     Softmax Full/Causal + HSTU SiLU Full/Causal + GQA + Cross-Attn, D=32/64/128).
- *   - Fused jagged_dense_bmm (X_jag @ Y_dense -> O_jag, optional trans_y & silu)
- *     and jagged_jagged_bmm (X_jag^T @ Y_jag -> O_dense, exact dY backward).
- *   - Vectorized 128-bit FP8 (e4m3fn / e5m2) <-> BF16 quantize / dequantize.
+ *   - Fused jagged_dense_bmm (X_jag @ Y_dense -> O_jag, optional trans_y & silu).
  *
  * Build-time PTX overlay (rt_cuda_jagged_bmm_attn_ptx.h) is emitted by
  * ext/ml/kernels/emit_ml_ptx.aln from ext/ml/kernels/emit_jagged_bmm_attn.aln.
  * All kernels verified 0-spill / 0-stack on sm_80, sm_89, and sm_90.
  * Static 2D grids (gx, gy, 1) are 100% CUDA-Graph-capturable (zero host sync).
+ * The modules also hold jagged_jagged_bmm and FP8 quantize / dequantize kernels, which no verb launches.
  * ------------------------------------------------------------------------- */
 
 #ifndef ALIEN_ML_RT_COMMON_H
@@ -41,6 +40,9 @@ typedef enum {
     RT_JAG_ATTN_HSTU_CAUSAL    = 3
 } RtJagAttnMode;
 
+/* Kernels in the order of k_fn below: 15 that take no head dimension, then 9 attention kernels for each. */
+#define RT_JAG_BMM_NFN (15 + 3 * 9)
+
 typedef struct {
     CUmodule mod_sm80;
     CUmodule mod_sm89;
@@ -48,32 +50,7 @@ typedef struct {
     int cc_minor;
     bool has_sm89;
     bool initialized;
-    /* Quant / Dequant [0=e4m3, 1=e5m2] */
-    CUfunction fn_quant[2];
-    CUfunction fn_dequant[2];
-    /* jagged_dense_bmm */
-    CUfunction fn_jdbmm_bf16_ty0;
-    CUfunction fn_jdbmm_bf16_ty1;
-    CUfunction fn_jdbmm_bf16_silu;
-    CUfunction fn_jdbmm_e4m3_bf16_ty0;
-    CUfunction fn_jdbmm_e4m3_bf16_ty1;
-    CUfunction fn_jdbmm_e4m3_e4m3_ty0;
-    CUfunction fn_jdbmm_e5m2_bf16_ty0;
-    /* jagged_jagged_bmm */
-    CUfunction fn_jjbmm_bf16_bf16;
-    CUfunction fn_jjbmm_bf16_f32;
-    CUfunction fn_jjbmm_e4m3_e4m3_bf16;
-    CUfunction fn_jjbmm_e4m3_e5m2_f32;
-    /* Jagged Attention [di: 0=D32, 1=D64, 2=D128] */
-    CUfunction fn_attn_fwd_bf16[3];
-    CUfunction fn_attn_fwd_e4m3_bf16[3];
-    CUfunction fn_attn_fwd_e4m3_e4m3[3];
-    CUfunction fn_attn_bwd_delta_bf16[3];
-    CUfunction fn_attn_bwd_delta_e5m2[3];
-    CUfunction fn_attn_bwd_dq_bf16[3];
-    CUfunction fn_attn_bwd_dq_fp8[3];
-    CUfunction fn_attn_bwd_dkv_bf16[3];
-    CUfunction fn_attn_bwd_dkv_fp8[3];
+    CUfunction fn[RT_JAG_BMM_NFN];
 } RtJagBmmAttnState;
 
 /* Pure-Alien PTX emitted into build-time overlay rt_cuda_jagged_bmm_attn_ptx.h
@@ -81,13 +58,6 @@ typedef struct {
 #ifdef ALIEN_ML_HAVE_GENERATED_PTX
 #include "rt_cuda_jagged_bmm_attn_ptx.h"
 #endif
-
-static inline int rt_cuda_jag_dim_idx(int head_dim) {
-    if (head_dim == 32) return 0;
-    if (head_dim == 64) return 1;
-    if (head_dim == 128) return 2;
-    return -1;
-}
 
 static inline void rt_cuda_jag_bmm_attn_free(RtState *st, RtJagBmmAttnState *js) {
     if (!js) return;
@@ -145,66 +115,30 @@ static inline bool rt_cuda_jag_bmm_attn_init(RtState *st, RtJagBmmAttnState *js,
         }
     }
 
-    CUmodule m80 = js->mod_sm80;
-    CUmodule mfp = js->has_sm89 ? js->mod_sm89 : js->mod_sm80;
-    const char *fp_s = js->has_sm89 ? "sm_89" : "sm_80";
-    bool ok = true;
-    char kname[128];
-
-    snprintf(kname, sizeof(kname), "alien_fp8_quant_e4m3_bf16_%s", fp_s);
-    ok = ok && (st->cu.cuModuleGetFunction(&js->fn_quant[0], mfp, kname) == CUDA_SUCCESS);
-    snprintf(kname, sizeof(kname), "alien_fp8_quant_e5m2_bf16_%s", fp_s);
-    ok = ok && (st->cu.cuModuleGetFunction(&js->fn_quant[1], mfp, kname) == CUDA_SUCCESS);
-    snprintf(kname, sizeof(kname), "alien_fp8_dequant_e4m3_bf16_%s", fp_s);
-    ok = ok && (st->cu.cuModuleGetFunction(&js->fn_dequant[0], mfp, kname) == CUDA_SUCCESS);
-    snprintf(kname, sizeof(kname), "alien_fp8_dequant_e5m2_bf16_%s", fp_s);
-    ok = ok && (st->cu.cuModuleGetFunction(&js->fn_dequant[1], mfp, kname) == CUDA_SUCCESS);
-
-    ok = ok && (st->cu.cuModuleGetFunction(&js->fn_jdbmm_bf16_ty0, m80, "alien_jag_dense_bmm_bf16_bf16_ty0_b0_none_sm_80") == CUDA_SUCCESS);
-    ok = ok && (st->cu.cuModuleGetFunction(&js->fn_jdbmm_bf16_ty1, m80, "alien_jag_dense_bmm_bf16_bf16_ty1_b0_none_sm_80") == CUDA_SUCCESS);
-    ok = ok && (st->cu.cuModuleGetFunction(&js->fn_jdbmm_bf16_silu, m80, "alien_jag_dense_bmm_bf16_bf16_ty0_b0_silu_sm_80") == CUDA_SUCCESS);
-    snprintf(kname, sizeof(kname), "alien_jag_dense_bmm_e4m3_bf16_ty0_b0_none_%s", fp_s);
-    ok = ok && (st->cu.cuModuleGetFunction(&js->fn_jdbmm_e4m3_bf16_ty0, mfp, kname) == CUDA_SUCCESS);
-    snprintf(kname, sizeof(kname), "alien_jag_dense_bmm_e4m3_bf16_ty1_b0_none_%s", fp_s);
-    ok = ok && (st->cu.cuModuleGetFunction(&js->fn_jdbmm_e4m3_bf16_ty1, mfp, kname) == CUDA_SUCCESS);
-    if (js->has_sm89) {
-        ok = ok && (st->cu.cuModuleGetFunction(&js->fn_jdbmm_e4m3_e4m3_ty0, mfp, "alien_jag_dense_bmm_e4m3_e4m3_ty0_b0_none_sm_89") == CUDA_SUCCESS);
-    }
-    snprintf(kname, sizeof(kname), "alien_jag_dense_bmm_e5m2_bf16_ty0_b0_none_%s", fp_s);
-    ok = ok && (st->cu.cuModuleGetFunction(&js->fn_jdbmm_e5m2_bf16_ty0, mfp, kname) == CUDA_SUCCESS);
-
-    ok = ok && (st->cu.cuModuleGetFunction(&js->fn_jjbmm_bf16_bf16, m80, "alien_jag_jagged_bmm_bf16_bf16_bf16_sm_80") == CUDA_SUCCESS);
-    ok = ok && (st->cu.cuModuleGetFunction(&js->fn_jjbmm_bf16_f32, m80, "alien_jag_jagged_bmm_bf16_bf16_f32_sm_80") == CUDA_SUCCESS);
-    snprintf(kname, sizeof(kname), "alien_jag_jagged_bmm_e4m3_e4m3_bf16_%s", fp_s);
-    ok = ok && (st->cu.cuModuleGetFunction(&js->fn_jjbmm_e4m3_e4m3_bf16, mfp, kname) == CUDA_SUCCESS);
-    snprintf(kname, sizeof(kname), "alien_jag_jagged_bmm_e4m3_e5m2_f32_%s", fp_s);
-    ok = ok && (st->cu.cuModuleGetFunction(&js->fn_jjbmm_e4m3_e5m2_f32, mfp, kname) == CUDA_SUCCESS);
-
-    static const int dims[3] = {32, 64, 128};
-    for (int di = 0; di < 3; ++di) {
-        int d = dims[di];
-        snprintf(kname, sizeof(kname), "alien_jag_attn_fwd_bf16_bf16_d%d_sm_80", d);
-        ok = ok && (st->cu.cuModuleGetFunction(&js->fn_attn_fwd_bf16[di], m80, kname) == CUDA_SUCCESS);
-        snprintf(kname, sizeof(kname), "alien_jag_attn_fwd_e4m3_bf16_d%d_%s", d, fp_s);
-        ok = ok && (st->cu.cuModuleGetFunction(&js->fn_attn_fwd_e4m3_bf16[di], mfp, kname) == CUDA_SUCCESS);
-        if (js->has_sm89) {
-            snprintf(kname, sizeof(kname), "alien_jag_attn_fwd_e4m3_e4m3_d%d_sm_89", d);
-            ok = ok && (st->cu.cuModuleGetFunction(&js->fn_attn_fwd_e4m3_e4m3[di], mfp, kname) == CUDA_SUCCESS);
-        }
-        snprintf(kname, sizeof(kname), "alien_jag_attn_bwd_delta_bf16_bf16_d%d_sm_80", d);
-        ok = ok && (st->cu.cuModuleGetFunction(&js->fn_attn_bwd_delta_bf16[di], m80, kname) == CUDA_SUCCESS);
-        snprintf(kname, sizeof(kname), "alien_jag_attn_bwd_delta_bf16_e5m2_d%d_%s", d, fp_s);
-        ok = ok && (st->cu.cuModuleGetFunction(&js->fn_attn_bwd_delta_e5m2[di], mfp, kname) == CUDA_SUCCESS);
-        snprintf(kname, sizeof(kname), "alien_jag_attn_bwd_dq_bf16_bf16_bf16_d%d_sm_80", d);
-        ok = ok && (st->cu.cuModuleGetFunction(&js->fn_attn_bwd_dq_bf16[di], m80, kname) == CUDA_SUCCESS);
-        snprintf(kname, sizeof(kname), "alien_jag_attn_bwd_dq_e4m3_e5m2_bf16_d%d_%s", d, fp_s);
-        ok = ok && (st->cu.cuModuleGetFunction(&js->fn_attn_bwd_dq_fp8[di], mfp, kname) == CUDA_SUCCESS);
-        snprintf(kname, sizeof(kname), "alien_jag_attn_bwd_dkv_bf16_bf16_bf16_d%d_sm_80", d);
-        ok = ok && (st->cu.cuModuleGetFunction(&js->fn_attn_bwd_dkv_bf16[di], m80, kname) == CUDA_SUCCESS);
-        snprintf(kname, sizeof(kname), "alien_jag_attn_bwd_dkv_e4m3_e5m2_bf16_d%d_%s", d, fp_s);
-        ok = ok && (st->cu.cuModuleGetFunction(&js->fn_attn_bwd_dkv_fp8[di], mfp, kname) == CUDA_SUCCESS);
-    }
-    if (!ok) {
+    /* Kernel names without "alien_" and the architecture. 8 comes from the sm_80 module,
+     * 9 only from the sm_89 one, F from the best one loaded. */
+    static const char *const k_fn[15 + 9] = {
+        "Ffp8_quant_e4m3_bf16", "Ffp8_quant_e5m2_bf16", "Ffp8_dequant_e4m3_bf16", "Ffp8_dequant_e5m2_bf16",
+        "8jag_dense_bmm_bf16_bf16_ty0_b0_none", "8jag_dense_bmm_bf16_bf16_ty1_b0_none",
+        "8jag_dense_bmm_bf16_bf16_ty0_b0_silu", "Fjag_dense_bmm_e4m3_bf16_ty0_b0_none",
+        "Fjag_dense_bmm_e4m3_bf16_ty1_b0_none", "9jag_dense_bmm_e4m3_e4m3_ty0_b0_none",
+        "Fjag_dense_bmm_e5m2_bf16_ty0_b0_none", "8jag_jagged_bmm_bf16_bf16_bf16", "8jag_jagged_bmm_bf16_bf16_f32",
+        "Fjag_jagged_bmm_e4m3_e4m3_bf16", "Fjag_jagged_bmm_e4m3_e5m2_f32",
+        "8jag_attn_fwd_bf16_bf16_d", "Fjag_attn_fwd_e4m3_bf16_d", "9jag_attn_fwd_e4m3_e4m3_d",
+        "8jag_attn_bwd_delta_bf16_bf16_d", "Fjag_attn_bwd_delta_bf16_e5m2_d", "8jag_attn_bwd_dq_bf16_bf16_bf16_d",
+        "Fjag_attn_bwd_dq_e4m3_e5m2_bf16_d", "8jag_attn_bwd_dkv_bf16_bf16_bf16_d",
+        "Fjag_attn_bwd_dkv_e4m3_e5m2_bf16_d"};
+    static const char *const k_dim[3] = {"32", "64", "128"};
+    for (int i = 0; i < RT_JAG_BMM_NFN; ++i) {
+        const int d = i < 15 ? 0 : (i - 15) / 9;
+        const char *k = k_fn[i - 9 * d];
+        const bool sm89 = *k != '8' && js->has_sm89;
+        if (*k == '9' && !sm89) continue;
+        char name[80] = "alien_", *e = name + 6;
+        for (const char *p = k + 1; *p; ++p) *e++ = *p;
+        for (const char *p = i < 15 ? "" : k_dim[d]; *p; ++p) *e++ = *p;
+        memcpy(e, sm89 ? "_sm_89" : "_sm_80", 7);
+        if (st->cu.cuModuleGetFunction(&js->fn[i], sm89 ? js->mod_sm89 : js->mod_sm80, name) == CUDA_SUCCESS) continue;
         if (errbuf && errsz > 0) snprintf(errbuf, errsz, "jag_bmm_attn: cuModuleGetFunction failed");
         rt_cuda_jag_bmm_attn_free(st, js);
         return false;
@@ -214,36 +148,22 @@ static inline bool rt_cuda_jag_bmm_attn_init(RtState *st, RtJagBmmAttnState *js,
 #endif
 }
 
-static inline CUresult rt_cuda_jag_fp8_quant_bf16(
-    RtState *st, const RtJagBmmAttnState *js, RtJagDtype fp8_dt,
-    CUdeviceptr x_bf16, CUdeviceptr y_fp8, int64_t n, float inv_scale
-) {
-    if (!st || !js || !js->initialized || (fp8_dt != RT_JAG_DT_E4M3 && fp8_dt != RT_JAG_DT_E5M2))
-        return RT_JAG_CUDA_EINVAL;
-    if (n <= 0) return CUDA_SUCCESS;
-    CUfunction fn = js->fn_quant[fp8_dt == RT_JAG_DT_E5M2 ? 1 : 0];
-    int64_t g64 = (n / 2048) + ((n % 2048) != 0);
-    if (g64 < 1) g64 = 1;
-    if (g64 > 16384) g64 = 16384;
-    unsigned int gx = (unsigned int)g64;
-    void *args[] = { &x_bf16, &y_fp8, &n, &inv_scale };
-    return st->cu.cuLaunchKernel(fn, gx, 1u, 1u, 256u, 1u, 1u, 0u, st->cu.stream, args, NULL);
+/* Tiles that cover n > 0 rows. */
+static inline int64_t rt_cuda_jag_tiles(int64_t n, int64_t tile) { return n / tile + (n % tile != 0); }
+
+/* Does the driver take a grid of batch * cols by rows? Callers branch on it, so that no launch waits for the division. */
+static inline bool rt_cuda_jag_grid_ok(int64_t batch, int64_t cols, int64_t rows) {
+    return cols <= 0x7FFFFFFFLL / batch && rows <= 65535;
 }
 
-static inline CUresult rt_cuda_jag_fp8_dequant_bf16(
-    RtState *st, const RtJagBmmAttnState *js, RtJagDtype fp8_dt,
-    CUdeviceptr x_fp8, CUdeviceptr y_bf16, int64_t n, float scale
-) {
-    if (!st || !js || !js->initialized || (fp8_dt != RT_JAG_DT_E4M3 && fp8_dt != RT_JAG_DT_E5M2))
-        return RT_JAG_CUDA_EINVAL;
-    if (n <= 0) return CUDA_SUCCESS;
-    CUfunction fn = js->fn_dequant[fp8_dt == RT_JAG_DT_E5M2 ? 1 : 0];
-    int64_t g64 = (n / 2048) + ((n % 2048) != 0);
-    if (g64 < 1) g64 = 1;
-    if (g64 > 16384) g64 = 16384;
-    unsigned int gx = (unsigned int)g64;
-    void *args[] = { &x_fp8, &y_bf16, &n, &scale };
-    return st->cu.cuLaunchKernel(fn, gx, 1u, 1u, 256u, 1u, 1u, 0u, st->cu.stream, args, NULL);
+static inline CUresult rt_cuda_jag_launch(RtState *st, CUfunction fn, int64_t gx, int64_t gy, unsigned bx,
+                                          void **args) {
+    return st->cu.cuLaunchKernel(fn, (unsigned)gx, (unsigned)gy, 1u, bx, 1u, 1u, 0u, st->cu.stream, args, NULL);
+}
+
+/* Index of the first attention kernel of a head dimension, or -1. */
+static inline int rt_cuda_jag_dim_base(int head_dim) {
+    return head_dim == 32 ? 15 : head_dim == 64 ? 24 : head_dim == 128 ? 33 : -1;
 }
 
 static inline CUresult rt_cuda_jag_dense_bmm(
@@ -256,42 +176,17 @@ static inline CUresult rt_cuda_jag_dense_bmm(
     if (!st || !js || !js->initialized || K < 0) return RT_JAG_CUDA_EINVAL;
     /* K == 0 still launches: an empty reduction must write zero rows, not leave out_jag stale. */
     if (B <= 0 || total_L <= 0 || max_L <= 0 || N <= 0) return CUDA_SUCCESS;
-    CUfunction fn = NULL;
-    if (in_dt == RT_JAG_DT_BF16 && out_dt == RT_JAG_DT_BF16) {
-        if (silu_epilogue && !trans_y) fn = js->fn_jdbmm_bf16_silu;
-        else if (!silu_epilogue) fn = trans_y ? js->fn_jdbmm_bf16_ty1 : js->fn_jdbmm_bf16_ty0;
-    } else if (in_dt == RT_JAG_DT_E4M3 && !silu_epilogue) {
-        if (out_dt == RT_JAG_DT_BF16) fn = trans_y ? js->fn_jdbmm_e4m3_bf16_ty1 : js->fn_jdbmm_e4m3_bf16_ty0;
-        else if (out_dt == RT_JAG_DT_E4M3 && !trans_y) fn = js->fn_jdbmm_e4m3_e4m3_ty0;
-    } else if (in_dt == RT_JAG_DT_E5M2 && out_dt == RT_JAG_DT_BF16 && !trans_y && !silu_epilogue) {
-        fn = js->fn_jdbmm_e5m2_bf16_ty0;
-    }
-    if (!fn) return RT_JAG_CUDA_EINVAL;
-    int64_t nt = (N / 64) + ((N % 64) != 0);
-    int64_t mt = (max_L / 64) + ((max_L % 64) != 0);
-    if (nt > 0x7FFFFFFFLL / B || mt > 65535LL) return RT_JAG_CUDA_EINVAL;
+    int k = -1;
+    if (in_dt == RT_JAG_DT_BF16 && out_dt == RT_JAG_DT_BF16)
+        k = trans_y && silu_epilogue ? -1 : silu_epilogue ? 6 : 4 + trans_y;
+    else if (in_dt == RT_JAG_DT_E4M3 && out_dt == RT_JAG_DT_BF16 && !silu_epilogue) k = 7 + trans_y;
+    else if (in_dt == RT_JAG_DT_E4M3 && out_dt == RT_JAG_DT_E4M3 && !trans_y && !silu_epilogue) k = 9;
+    else if (in_dt == RT_JAG_DT_E5M2 && out_dt == RT_JAG_DT_BF16 && !trans_y && !silu_epilogue) k = 10;
+    if (k < 0 || !js->fn[k]) return RT_JAG_CUDA_EINVAL;
+    const int64_t nt = rt_cuda_jag_tiles(N, 64), mt = rt_cuda_jag_tiles(max_L, 64);
+    if (!rt_cuda_jag_grid_ok(B, nt, mt)) return RT_JAG_CUDA_EINVAL;
     void *args[] = { &x_jag, &y_dense, &offsets_i32, &out_jag, &B, &total_L, &K, &N, &ab_scale, &out_inv_scale };
-    return st->cu.cuLaunchKernel(fn, (unsigned int)(B * nt), (unsigned int)mt, 1u, 128u, 1u, 1u, 0u, st->cu.stream, args, NULL);
-}
-
-static inline CUresult rt_cuda_jag_jagged_bmm(
-    RtState *st, const RtJagBmmAttnState *js, RtJagDtype dt_a, RtJagDtype dt_b, RtJagDtype out_dt,
-    CUdeviceptr x_jag, CUdeviceptr y_jag, CUdeviceptr offsets_i32, CUdeviceptr out_dense,
-    int64_t B, int64_t total_L, int64_t K, int64_t N, float ab_scale, float out_inv_scale
-) {
-    if (!st || !js || !js->initialized || total_L < 0) return RT_JAG_CUDA_EINVAL;
-    if (B <= 0 || K <= 0 || N <= 0) return CUDA_SUCCESS;
-    CUfunction fn = NULL;
-    if (dt_a == RT_JAG_DT_BF16 && dt_b == RT_JAG_DT_BF16 && out_dt == RT_JAG_DT_BF16) fn = js->fn_jjbmm_bf16_bf16;
-    else if (dt_a == RT_JAG_DT_BF16 && dt_b == RT_JAG_DT_BF16 && out_dt == RT_JAG_DT_F32) fn = js->fn_jjbmm_bf16_f32;
-    else if (dt_a == RT_JAG_DT_E4M3 && dt_b == RT_JAG_DT_E4M3 && out_dt == RT_JAG_DT_BF16) fn = js->fn_jjbmm_e4m3_e4m3_bf16;
-    else if (dt_a == RT_JAG_DT_E4M3 && dt_b == RT_JAG_DT_E5M2 && out_dt == RT_JAG_DT_F32) fn = js->fn_jjbmm_e4m3_e5m2_f32;
-    if (!fn) return RT_JAG_CUDA_EINVAL;
-    int64_t nt = (N / 64) + ((N % 64) != 0);
-    int64_t kt = (K / 64) + ((K % 64) != 0);
-    if (nt > 0x7FFFFFFFLL / B || kt > 65535LL) return RT_JAG_CUDA_EINVAL;
-    void *args[] = { &x_jag, &y_jag, &offsets_i32, &out_dense, &B, &total_L, &K, &N, &ab_scale, &out_inv_scale };
-    return st->cu.cuLaunchKernel(fn, (unsigned int)(B * nt), (unsigned int)kt, 1u, 128u, 1u, 1u, 0u, st->cu.stream, args, NULL);
+    return rt_cuda_jag_launch(st, js->fn[k], B * nt, mt, 128u, args);
 }
 
 /* Note: rows outside all [cu_q[b], cu_q[b+1]) / [cu_k[b], cu_k[b+1]) ranges are untouched;
@@ -303,24 +198,22 @@ static inline CUresult rt_cuda_jag_attn_fwd(
     int64_t B, int64_t total_q, int64_t total_k, int64_t max_q, int64_t H, int64_t H_kv,
     float eff_scale, float out_scale, RtJagAttnMode mode
 ) {
-    int di = rt_cuda_jag_dim_idx(head_dim);
-    if (!st || !js || !js->initialized || di < 0 || H <= 0 || H_kv <= 0 || (H % H_kv) != 0 ||
+    const int base = rt_cuda_jag_dim_base(head_dim);
+    if (!st || !js || !js->initialized || base < 0 || H <= 0 || H_kv <= 0 || (H % H_kv) != 0 ||
         total_k < 0 || (unsigned)mode > 3u)
         return RT_JAG_CUDA_EINVAL;
     if (B <= 0 || total_q <= 0 || max_q <= 0) return CUDA_SUCCESS;
-    CUfunction fn = NULL;
-    if (in_dt == RT_JAG_DT_BF16 && out_dt == RT_JAG_DT_BF16) fn = js->fn_attn_fwd_bf16[di];
-    else if (in_dt == RT_JAG_DT_E4M3 && out_dt == RT_JAG_DT_BF16) fn = js->fn_attn_fwd_e4m3_bf16[di];
-    else if (in_dt == RT_JAG_DT_E4M3 && out_dt == RT_JAG_DT_E4M3) fn = js->fn_attn_fwd_e4m3_e4m3[di];
-    if (!fn) return RT_JAG_CUDA_EINVAL;
-    int64_t qt = (max_q / 64) + ((max_q % 64) != 0);
-    if (H > 0x7FFFFFFFLL / B || qt > 65535LL) return RT_JAG_CUDA_EINVAL;
+    const bool in_ok = in_dt == RT_JAG_DT_E4M3 || (in_dt == RT_JAG_DT_BF16 && out_dt == RT_JAG_DT_BF16);
+    if (!in_ok || (out_dt != RT_JAG_DT_BF16 && out_dt != RT_JAG_DT_E4M3)) return RT_JAG_CUDA_EINVAL;
+    const CUfunction fn = js->fn[base + (in_dt == RT_JAG_DT_E4M3) + (out_dt == RT_JAG_DT_E4M3)];
+    const int64_t qt = rt_cuda_jag_tiles(max_q, 64);
+    if (!fn || !rt_cuda_jag_grid_ok(B, H, qt)) return RT_JAG_CUDA_EINVAL;
     int32_t m_i32 = (int32_t)mode;
     void *args[] = {
         &q, &k, &v, &cu_q, &cu_k, &out, &lse_f32_or_zero,
         &B, &total_q, &total_k, &H, &H_kv, &eff_scale, &out_scale, &m_i32
     };
-    return st->cu.cuLaunchKernel(fn, (unsigned int)(B * H), (unsigned int)qt, 1u, 128u, 1u, 1u, 0u, st->cu.stream, args, NULL);
+    return rt_cuda_jag_launch(st, fn, B * H, qt, 128u, args);
 }
 
 static inline CUresult rt_cuda_jag_attn_bwd(
@@ -332,55 +225,47 @@ static inline CUresult rt_cuda_jag_attn_bwd(
     float qk_scale, float dp_scale, float dq_scale, float dk_scale, float dv_scale, float o_do_scale,
     RtJagAttnMode mode
 ) {
-    int di = rt_cuda_jag_dim_idx(head_dim);
-    if (!st || !js || !js->initialized || di < 0 || H <= 0 || H_kv <= 0 || (H % H_kv) != 0 || (unsigned)mode > 3u)
+    const int base = rt_cuda_jag_dim_base(head_dim);
+    if (!st || !js || !js->initialized || base < 0 || H <= 0 || H_kv <= 0 || (H % H_kv) != 0 || (unsigned)mode > 3u)
         return RT_JAG_CUDA_EINVAL;
     if (B <= 0) return CUDA_SUCCESS;
-    int32_t m_i32 = (int32_t)mode;
     /* Validate all kernel grid bounds up front so an EINVAL never leaves partial work queued on the stream. */
-    unsigned int gx_d = 0u;
-    int64_t qt = 0, kvt = 0;
+    int32_t m_i32 = (int32_t)mode;
+    int64_t gx_d = 0, qt = 0, kvt = 0;
     if ((m_i32 & 2) == 0 && total_q > 0) {
         if (total_q > (INT64_MAX - 7) / H) return RT_JAG_CUDA_EINVAL;
-        int64_t rows = total_q * H;
-        int64_t g64 = (rows / 8) + ((rows % 8) != 0);
-        gx_d = (g64 > 65535LL) ? 65535u : (g64 < 1LL ? 1u : (unsigned int)g64);
+        gx_d = (total_q * H + 7) / 8;
+        if (gx_d > 65535) gx_d = 65535;
     }
     if (total_q > 0 && max_q > 0) {
-        qt = (max_q / 64) + ((max_q % 64) != 0);
-        if (H > 0x7FFFFFFFLL / B || qt > 65535LL) return RT_JAG_CUDA_EINVAL;
+        qt = rt_cuda_jag_tiles(max_q, 64);
+        if (!rt_cuda_jag_grid_ok(B, H, qt)) return RT_JAG_CUDA_EINVAL;
     }
     if (total_k > 0 && max_k > 0) {
-        int64_t bc = (head_dim == 128) ? 32 : 64;
-        kvt = (max_k / bc) + ((max_k % bc) != 0);
-        if (H_kv > 0x7FFFFFFFLL / B || kvt > 65535LL) return RT_JAG_CUDA_EINVAL;
+        kvt = rt_cuda_jag_tiles(max_k, head_dim == 128 ? 32 : 64);
+        if (!rt_cuda_jag_grid_ok(B, H_kv, kvt)) return RT_JAG_CUDA_EINVAL;
     }
+    const CUfunction *fn = &js->fn[base + 3 + fp8_e4m3_e5m2];
     CUresult r = CUDA_SUCCESS;
-    if ((m_i32 & 2) == 0 && total_q > 0) {
-        CUfunction fdel = fp8_e4m3_e5m2 ? js->fn_attn_bwd_delta_e5m2[di] : js->fn_attn_bwd_delta_bf16[di];
+    if (gx_d) {
         void *a_del[] = { &out_bf16, &dout, &delta_f32, &total_q, &H, &o_do_scale };
-        r = st->cu.cuLaunchKernel(fdel, gx_d, 1u, 1u, 256u, 1u, 1u, 0u, st->cu.stream, a_del, NULL);
-        if (r != CUDA_SUCCESS) return r;
+        r = rt_cuda_jag_launch(st, fn[0], gx_d, 1, 256u, a_del);
     }
-    if (total_q > 0 && max_q > 0) {
-        CUfunction fdq = fp8_e4m3_e5m2 ? js->fn_attn_bwd_dq_fp8[di] : js->fn_attn_bwd_dq_bf16[di];
+    if (r == CUDA_SUCCESS && qt) {
         void *a_dq[] = {
             &q, &k, &v, &dout, &lse_f32, &delta_f32, &cu_q, &cu_k, &dq_bf16,
             &B, &total_q, &total_k, &H, &H_kv, &qk_scale, &dp_scale, &dq_scale, &m_i32
         };
-        r = st->cu.cuLaunchKernel(fdq, (unsigned int)(B * H), (unsigned int)qt, 1u, 128u, 1u, 1u, 0u, st->cu.stream, a_dq, NULL);
-        if (r != CUDA_SUCCESS) return r;
+        r = rt_cuda_jag_launch(st, fn[2], B * H, qt, 128u, a_dq);
     }
-    if (total_k > 0 && max_k > 0) {
-        CUfunction fdkv = fp8_e4m3_e5m2 ? js->fn_attn_bwd_dkv_fp8[di] : js->fn_attn_bwd_dkv_bf16[di];
+    if (r == CUDA_SUCCESS && kvt) {
         void *a_dkv[] = {
             &q, &k, &v, &dout, &lse_f32, &delta_f32, &cu_q, &cu_k, &dk_bf16, &dv_bf16,
             &B, &total_q, &total_k, &H, &H_kv, &qk_scale, &dp_scale, &dk_scale, &dv_scale, &m_i32
         };
-        r = st->cu.cuLaunchKernel(fdkv, (unsigned int)(B * H_kv), (unsigned int)kvt, 1u, 128u, 1u, 1u, 0u, st->cu.stream, a_dkv, NULL);
-        if (r != CUDA_SUCCESS) return r;
+        r = rt_cuda_jag_launch(st, fn[4], B * H_kv, kvt, 128u, a_dkv);
     }
-    return CUDA_SUCCESS;
+    return r;
 }
 
 #endif /* ALIEN_ML_RT_CUDA_JAGGED_BMM_ATTN_H */

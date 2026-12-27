@@ -17,7 +17,7 @@
 (extern-c np-jag-f "w3np_jag_f" ((s c-ptr) (o c-ptr)) -> i32)
 (extern-c np-opt-f "w3np_optim_f64" ((s c-ptr) (o c-ptr)) -> i32)
 (extern-c np-jag-opts "w3np_jag_opts"
-  ((toks c-ptr) (n i32) (has c-ptr) (p c-ptr) (f c-ptr) (code c-ptr) (msg c-ptr) (cap u64)) -> i32)
+  ((vid i32) (toks c-ptr) (n i32) (frame c-ptr) (code c-ptr) (msg c-ptr) (cap u64)) -> i32)
 
 (def- k-u64-max () -> int 18446744073709551615)
 (def- k-i64-max () -> int 9223372036854775807)
@@ -178,35 +178,87 @@
 (def- free-toks ((toks int) (n i64)) -> bool !ffi
   (if (fx= n 0) t (progn (k/free (ffi-read-ptr toks (fx* 8 (fx- n 1)))) (free-toks toks (fx- n 1)))))
 
-;; An option value that was given must be -1 or in 0..1e9.
-(def- check-clamp ((has int) (vals int) (i i64) (what str) (tok str)) -> i64 (!io !ffi)
-  (let ((v (ffi-read-i32 vals (fx* 4 i))))
-    (if (and (not (fx= (ffi-read-i32 has (fx* 4 i)) 0)) (or (fx< v -1) (fx> v 1000000000))) (die! what tok) 0)))
+;; Keys that take a tensor handle, per option list: HSTU forward (verb 3) and backward (4), LayerNorm forward (5) and backward (6).
+(def- jag-tensor-keys ((vid i64)) -> (list str)
+  (cond
+    ((fx= vid 3) (list "pos_w" "ts_w" "ts" "ts_q" "u" "y" "mean" "rstd" "gamma" "beta"))
+    ((fx= vid 4) (list "pos_w" "ts_w" "ts" "ts_q" "dpos_w" "dts_w" "u" "mean" "rstd" "gamma" "beta" "attn" "dy" "du" "dgamma" "dbeta"))
+    ((fx= vid 5) (list "gamma" "beta" "mean" "rstd" "u"))
+    (t (list "gamma" "beta" "dgamma" "dbeta" "u" "du"))))
 
-(def- check-jag-opts ((tok str)) -> i64 (!io !ffi)
-  (let* ((toks (k/zbuf 256))
-         (n (split-toks tok 0 toks 0 32))
-         (has (k/zbuf 8))
-         (p (k/zbuf 8))
-         (f (k/zbuf 16))
-         (code (k/zbuf 64))
-         (msg (k/zbuf 256)))
+;; Keys that take a number: every list has eps, only the HSTU ones the others.
+(def- jag-number-keys ((vid i64)) -> (list str)
+  (if (fx< vid 5) (list "P" "NB" "ts_div" "eps") (list "eps")))
+
+;; Does tokens i..n of toks hold only options of verb vid with values it takes? Without a session no handle but 0 exists.
+;; seen are the number keys so far.
+(def- jag-opts-valid? ((vid i64) (toks int) (i i64) (n i64) (seen (list str)) (ob int)) -> bool (!io !ffi)
+  (if (fx= i n)
+    t
+    (let* ((p (ffi-read-ptr toks (fx* 8 i))) (tok (ffi-read-str p (c-strlen p))) (eq-at (string-find tok "=" 0))
+           (key (if (fx> eq-at 0) (sub tok 0 eq-at) "")) (vp (+ p (fx+ eq-at 1))))
+      (cond
+        ((fx<= eq-at 0) nil)
+        ((member key (jag-tensor-keys vid))
+         (and (not (fx= (np-u64 vp ob) 0)) (= (ffi-read-u64 ob 0) 0) (jag-opts-valid? vid toks (fx+ i 1) n seen ob)))
+        ((or (not (member key (jag-number-keys vid))) (member key seen) (fx= (np-jag-f vp ob) 0)) nil)
+        ((and (or (equal key "P") (equal key "NB")) (not (f64= (ffi-read-f64 ob 0) (f64-floor (ffi-read-f64 ob 0))))) nil)
+        (t (jag-opts-valid? vid toks (fx+ i 1) n (cons key seen) ob))))))
+
+;; The value of option key in tokens i..n of toks, or 0 if it is not given.
+(def- jag-value ((toks int) (i i64) (n i64) (key str)) -> int !ffi
+  (if (fx= i n)
+    0
+    (let* ((p (ffi-read-ptr toks (fx* 8 i))) (k (cat key "=")) (l (len k)))
+      (if (and (fx>= (c-strlen p) l) (equal (ffi-read-str p l) k)) (+ p l) (jag-value toks (fx+ i 1) n key)))))
+
+;; The count at byte o of the frame of an accepted list has its flag, the next word, set if given. It is then -1 or in 0..1e9.
+(def- check-jag-count ((toks int) (n i64) (frame int) (o i64) (key str) (tok str)) -> i64 (!io !ffi)
+  (let ((given (not (= (jag-value toks 0 n key) 0))) (v (ffi-read-i64-fx frame o)))
     (cond
-      ((not (fx= (np-jag-opts toks n has p f code msg 256) 0))
+      ((not (eq given (not (fx= (ffi-read-i64-fx frame (fx+ o 8)) 0)))) (die! (cat "jagged " key " flag") tok))
+      ((and given (or (fx< v -1) (fx> v 1000000000))) (die! (cat "jagged " key " clamp") tok))
+      (t 0))))
+
+;; The number at byte o of the frame of an accepted list is the given value, or the default dflt.
+(def- check-jag-float ((toks int) (n i64) (frame int) (o i64) (key str) (dflt f64) (tok str)) -> i64 (!io !ffi)
+  (let ((vp (jag-value toks 0 n key)))
+    (if (f64= (ffi-read-f64 frame o) (if (= vp 0) dflt (c-strtod vp 0))) 0 (die! (cat "jagged " key " value") tok))))
+
+;; Parses the option list of verb vid, which must be accepted exactly if every token is valid.
+(def- check-jag-verb ((vid i64) (toks int) (n i64) (tok str)) -> i64 (!io !ffi)
+  (let* ((frame (k/zbuf 1544))
+         (ob (k/zbuf 8))
+         (code (k/zbuf 64))
+         (msg (k/zbuf 256))
+         (ok (not (fx= (np-jag-opts vid toks n frame code msg 256) 0))))
+    (cond
+      ((not (eq ok (jag-opts-valid? vid toks 0 n nil ob)))
+       (die! (cat "jagged options of verb " (str vid) (if ok " wrongly accepted" " wrongly rejected")) tok))
+      (ok
        (progn
-         (check-clamp has p 0 "jagged P clamp" tok)
-         (check-clamp has p 1 "jagged NB clamp" tok)
-         (if (and (f64-finite? (ffi-read-f64 f 0)) (f64-finite? (ffi-read-f64 f 8))) 0 (die! "jagged eps/ts_div not finite" tok))))
-      ((fx= (ffi-read-u8 code 0) 0)
-       (die! "rt_jag_opts failed without error code" tok))
+         (check-jag-count toks n frame 48 "P" tok)
+         (check-jag-count toks n frame 64 "NB" tok)
+         (check-jag-float toks n frame 1528 "ts_div" 0.301 tok)
+         (check-jag-float toks n frame 1536 "eps" 1e-5 tok)))
+      ((fx= (ffi-read-u8 code 0) 0) (die! "rt_jag_opts failed without error code" tok))
       (t 0))
-    (free-toks toks n)
-    (k/free toks)
-    (k/free has)
-    (k/free p)
-    (k/free f)
+    (k/free frame)
+    (k/free ob)
     (k/free code)
     (k/free msg)
+    0))
+
+;; Parses tok as the option list of each jagged verb that takes one.
+(def- check-jag-opts ((tok str)) -> i64 (!io !ffi)
+  (let* ((toks (k/zbuf 256))
+         (n (split-toks tok 0 toks 0 32)))
+    (check-jag-verb 3 toks n tok)
+    (check-jag-verb 4 toks n tok)
+    (check-jag-verb 5 toks n tok)
+    (check-jag-verb 6 toks n tok)
+    (free-toks toks n)
+    (k/free toks)
     0))
 
 ;; Scans data[i..n) for the first NUL byte, returning its offset (or n if none).

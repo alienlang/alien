@@ -190,7 +190,7 @@ int64_t bh6_call(RtState *st, int32_t op, const int64_t *a) {
         ix.hnsw.M0 = (int)a[2]; return 0;
     case 29: return rt_ann_hnsw_reserve(&ix, a[0]); case 30: ix.type = (int)a[1]; return rt_ann_list_reserve(&ix, &lst, a[0]);
     case 31: { RtAnnMinQ q; memset(&q, 0, sizeof(q)); q.n = q.cap = a[0]; return rt_ann_minq_push(&q, fb(a[1]), (int32_t)a[2]); }
-    case 32: return rt_ann_visited_prepare(&ix, (int)a[0], a[1]); case 33: return (int64_t)rt_jag_align((size_t)a[0]);
+    case 32: return rt_ann_visited_prepare(&ix, (int)a[0], a[1]);
     case 34: { RtJagState j; memset(&j, 0, sizeof(j)); CUdeviceptr ws = 0; code[0] = '\0';
         bool r = rt_jag_ws(st, &j, (size_t)a[0], &ws, code, message, M); g[21] = (int64_t)ws; return r; }
     case 35: memset(&g_kvx, 0, sizeof(g_kvx)); g_kvx.mod = (CUmodule)(void *)&g_kvx; rt_kvx_cleanup(st); return 0;

@@ -1718,8 +1718,6 @@
 ;; r709_c11_safety_cases.
 (def- r709! ((st int)) -> bool (!io !ffi)
   (r709-slots-ann! st)
-  (ck! (and (fx= (call! st 33 (list 18446744073709551615)) -1) (fx= (call! st 33 (list 18446744073709551515)) -1))
-       "rt_jag_align saturates at SIZE_MAX")
   (ck! (and (fx= (call! st 34 (list 18446744073709551515)) 0) (equal (code) "ERR_OOM") (fx= (b-get st 21) 0)) "rt_jag_ws wrap")
   (b-hook st 4 1)
   (b-set st 16 0)
