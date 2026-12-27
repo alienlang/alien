@@ -1,0 +1,99 @@
+;;; Grammar, lexer, pattern and tokenizer cases for win64_search_peg_time_parity_test.aln.
+
+(import bpe :as bpe)
+(import bpe_pretok :as pretok)
+(import regex :as re)
+(import result :as res)
+(import str :as s)
+(import surface.lex :as lex)
+(import surface.parse :as surface)
+(import surface.print :as print)
+(import text.glob :as glob)
+(import text.peg :as peg)
+(import text.template :as tpl)
+(import text.wordpiece :as wp)
+(import wp_show :as w)
+
+;; Formatted tree, node count and digest of a parse, or its formatted error.
+(def- tree ((g peg/PegGrammar) (text str)) -> str
+  (match (peg/peg-parse g text)
+    ((res/Ok n) (cat (peg/peg-format-ast n) " nodes=" (str (peg/peg-node-count n)) " digest=" (str (peg/peg-ast-digest n))))
+    ((res/Err e) (cat (peg/peg-format-error e) " " (w/show e)))))
+
+;; Rules that must back out of long matches: a shared prefix, a failing suffix, and nested optional parts.
+(def- backtrack-grammar () -> str
+  (cat "S <- (A / B / C) !.\r\nA <- 'a'* 'b' 'c'\nB <- ('a' / 'aa')* 'b' D? 'd'\nC <- <c: ('a'* 'b')> &'e' [e-g]+\n"
+    "D <- '(' S0 ')'\nS0 <- D / 'x'\n"))
+
+;; PEG programs: JSON, left recursion, backtracking, cuts, captures, searches and line positions across CRLF.
+(def- peg-cases () -> str
+  (let* ((json (w/must (peg/peg-compile-json))) (arith (w/must (peg/peg-compile-arith)))
+         (back (w/must (peg/peg-compile (backtrack-grammar))))
+         (as (s/repeat "a" 500)) (word (w/must (peg/peg-compile "W <- [a-z]+ '\\r\\n'?"))))
+    (cat (w/line "peg json" (tree json "{\"a\":[1,-2.5e3,true],\r\n \"b\":{\"c\":null}}"))
+      (w/line "peg json error" (tree json "{\"a\":[1,\r\n2,\r\n}"))
+      (w/line "peg left recursion" (tree arith "1 - 2 * (3 - 4) - 5"))
+      (w/line "peg left rules" (peg/peg-grammar-lr-rules arith))
+      (w/check "peg last choice" (peg/peg-match? back (cat as "befg")) t)
+      (w/check "peg no choice" (peg/peg-match? back (cat as "b(x)c")) nil)
+      (w/check "peg cut" (peg/peg-match? (w/must (peg/peg-compile "S <- ('a' ^ 'b' / 'a' 'c') !.")) "ac") nil)
+      (w/check "peg without the cut" (peg/peg-match? (w/must (peg/peg-compile "S <- ('a' 'b' / 'a' 'c') !.")) "ac") t)
+      (w/line "peg backtracking" (tree back (cat as "b((x))d")))
+      (w/line "peg furthest failure" (tree back (cat as "b((x)d")))
+      (w/line "peg find" (peg/peg-find-all word "one\r\ntwo 3 four\r\n"))
+      (w/line "peg self" (match (peg/peg-compile-self) ((res/Ok g) (tree g (backtrack-grammar))) ((res/Err e) e)))
+      (w/line "peg rejects" (peg/peg-compile "S <- S2 'a'\nS2 <- ('')*"))
+      (w/line "peg steps" (peg/peg-parse-opts back (cat as "bd")
+                            (peg/pegparseopts-with-limits (peg/default-parse-opts)
+                              (peg/peglimits-with-max-steps (peg/default-peg-limits) 100)))))))
+
+;; The Alien surface syntax: tokens with positions, parsed forms and printed source.
+(def- surface-cases () -> str
+  (let ((src "// note\r\nfn area(w: i64, h: i64) -> i64 {\r\n  let k = w * h + 0x1f;\r\n  if k > 10 { k } else { -k }\r\n}\r\n"))
+    (cat (w/line "surface tokens" (lex/tokenize src))
+      (w/line "surface parse" (surface/parse-al src))
+      (w/line "surface error" (surface/parse-al "fn f( {\r\n"))
+      (w/line "surface print" (print/from-aln "(def (f a) ((x a) (n i64)) -> i64\r\n  (if (> n 0) (+ n 1) 0))\r\n")))))
+
+;; Regular expressions, globs and ignore files, with both path separators.
+(def- pattern-cases () -> str
+  (let ((r (w/must (re/regex-compile "(\\w+)@(\\w+)\\.(com|org)\r?$")))
+        (gi (w/must (glob/gitignore-parse "*.log\r\n!keep.log\r\n/build/\r\ndocs/**/*.tmp\r\n"))))
+    (cat (w/line "regex groups" (let ((m (re/regex-find r "to: ann@example.org\r"))) (if (null m) nil (re/regex-groups m))))
+      (w/line "regex replace" (re/regex-replace-all (w/must (re/regex-compile "\r\n|\r")) "a\r\nb\rc\n" "\n"))
+      (w/line "regex lazy" (re/regex-find-all (w/must (re/regex-compile "(a|aa)+?b")) (cat (s/repeat "a" 300) "b ab")))
+      (w/line "glob" (list (glob/glob-match-str? "src/**/*.{aln,als}" "src/a/b/c.aln") (glob/glob-match-str? "src/*.aln" "src\\a.aln")
+                       (glob/glob-match-str? "[!a-c]?.txt" "dx.txt") (glob/glob-match-str? "[a" "a")))
+      (w/line "gitignore" (glob/gitignore-filter gi (list "a.log" "keep.log" "build/x" "docs/a/b.tmp" "docs\\a.tmp" "src/a"))))))
+
+;; Template sections, partial data types and escapes.
+(def- template-cases () -> str
+  (let ((v (tpl/tpl-map (map "rows" (tpl/tpl-list (list (tpl/tpl-int 1) (tpl/tpl-str "<b>\r\n") (tpl/tpl-float -0.5))) "ok" (tpl/tpl-bool t)))))
+    (cat (w/line "template" (tpl/tpl-render-str "{{#rows}}{{@index}}={{.}}{{^@last}},{{/@last}}{{/rows}}\r\n{{#ok}}{{rows|json}}{{/ok}}" v))
+      (w/line "template error" (tpl/tpl-render-str "{{#rows}}" v)))))
+
+;; Byte-pair, GPT-4 and WordPiece tokenizers.
+(def- token-cases () -> str
+  (let* ((text (cat "Hello, world!\r\n\r\n  It's 12345 na" (w/utf8 (list 239)) "ve " (w/utf8 (list 128512 26085 26412)) " tests tests testing\r\n"))
+         (model (w/must (bpe/bpe-train (s/repeat text 20) 320 (pretok/Cl100k) (bpe/bpe-default-limits)))) (ids (w/must (bpe/bpe-encode model text)))
+         (words (w/must (wp/wordpiece-new (map "[UNK]" 0 "test" 1 "##s" 2 "##ing" 3 "it" 4 "'" 5 "s" 6 "na" 7 "##ive" 8 "," 9 "world" 10) "[UNK]" 100 t))))
+    (cat (w/line "pretokens gpt-2" (pretok/pretokenize (pretok/Gpt2) text)) (w/line "pretokens cl100k" (pretok/pretokenize (pretok/Cl100k) text))
+      (w/line "pretokens o200k" (pretok/pretokenize (pretok/O200k) text)) (w/line "bpe ids" ids)
+      (w/check "bpe round trip" (w/must (bpe/bpe-decode-bytes model ids)) text) (w/line "bpe model" (bpe/bpe-encode-binary model))
+      (w/line "wordpiece" (wp/wordpiece-encode words text)))))
+
+;; Token numbers of each text, one text at a time.
+(def- encode-each ((words wp/WordPiece) (texts (list str))) -> (list i32-vec)
+  (if (null texts) nil (cons (w/must (wp/wordpiece-encode words (car texts))) (encode-each words (cdr texts)))))
+
+;; WordPiece over a batch, which agrees with one text at a time. Below four texts or 256 bytes in all, the library does not
+;; start the pool; here every text but the empty one has 256 bytes or more.
+(def- parallel-cases () -> str
+  (let ((words (w/must (wp/wordpiece-new (map "[UNK]" 0 "test" 1 "##s" 2 "##ing" 3 "na" 4 "##ive" 5) "[UNK]" 100 t)))
+        (texts (list (s/repeat "tests testing " 20) (s/repeat "test x\r\n" 40) "" (s/repeat (cat "na" (w/utf8 (list 239)) "ve tests ") 25)
+                 (s/repeat "unknown" 40) (s/repeat "testing, test " 30))))
+    (w/check "parallel wordpiece" (w/must (wp/wordpiece-encode-batch-par words (apply vec texts) 4)) (apply vec (encode-each words texts)))))
+
+;; Print every case.
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (peg-cases) (surface-cases) (pattern-cases) (template-cases) (token-cases) (parallel-cases))))

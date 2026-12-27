@@ -1,0 +1,73 @@
+;;; Query language and document parser cases for win64_search_peg_time_parity_test.aln.
+
+(import data.yaml :as yaml)
+(import doc.markdown :as md)
+(import doc.xlsx_formula :as formula)
+(import doc.xlsx_types :as xlsx)
+(import jtools.jsonpatch :as patch)
+(import jtools.jsonpath :as jp)
+(import query.datalog :as dl)
+(import query.graphql :as gql)
+(import query.jmespath :as jmes)
+(import query.unify :as un)
+(import result :as res)
+(import toml :as toml)
+(import wp_show :as w)
+
+;; The clauses app(nil, Y, Y) and app(cons(H, T), Y, cons(H, Z)) :- app(T, Y, Z). Head and body share their variables, which
+;; two calls of term-parse would not, because each numbers its own from zero.
+(def- append-rules () -> un/SldProgram
+  (let ((h (un/t-var 0)) (tl (un/t-var 1)) (y (un/t-var 2)) (z (un/t-var 3)))
+    (un/sld-build-program
+      (list (un/make-clause (un/t-app "app" (list (un/t-nil) y y)) nil)
+        (un/make-clause (un/t-app "app" (list (un/t-cons h tl) y (un/t-cons h z))) (list (un/t-app "app" (list tl y z))))))))
+
+;; The pair of lists that each solution of app(X, Y, [a, b]) gives for X and Y.
+(def- splits ((sols (list un/Subst))) -> (list str)
+  (if (null sols) nil
+    (cons (un/term-format (w/must (un/apply-subst (car sols) (un/t-app "split" (list (un/t-var 0) (un/t-var 1)))))) (splits (cdr sols)))))
+
+;; Query languages: Datalog, first-order terms, GraphQL, JMESPath, JSONPath and JSON Patch.
+(def- query-cases () -> str
+  (let* ((db (w/must (dl/dl-eval-src (cat "edge(a,b). edge(b,c).\r\nedge(c,a). edge(c,d).\r\npath(X,Y) :- edge(X,Y).\n"
+                                     "path(X,Z) :- path(X,Y), edge(Y,Z).\nsink(X) :- path(_,X), !out(X).\nout(X) :- edge(X,_).\n"))))
+         (goal (un/t-app "app" (list (un/t-var 0) (un/t-var 1) (un/t-list (list (un/t-atom "a") (un/t-atom "b"))))))
+         (answers (w/must (un/sld-query-all (append-rules) goal)))
+         (doc (w/must (jp/jval-parse "{\"items\":[{\"n\":\"a\",\"q\":3},{\"n\":\"b\",\"q\":12.5},{\"n\":\"c\\r\\n\"}]}")))
+         (doc2 (w/must (jp/jval-parse "{\"items\":[{\"n\":\"b\",\"q\":12.5},{\"n\":\"c\\r\\n\",\"q\":1}],\"new\":null}")))
+         (delta (w/must (patch/json-diff-lcs doc doc2))))
+    (cat (w/line "datalog" (dl/dl-format-db db)) (w/check "datalog paths" (dl/dl-rel-count db "path") 12)
+      (w/line "datalog error" (dl/dl-eval-src "p(X) :- !p(X).\r\n"))
+      (w/line "unify" (un/unify (w/must (un/term-parse "f(X, g(Y), a)")) (w/must (un/term-parse "f(g(a), X, Y)")) (un/subst-empty)))
+      (w/line "unify clash" (un/unify (w/must (un/term-parse "f(X, X)")) (w/must (un/term-parse "f(a, b)")) (un/subst-empty)))
+      (w/line "resolution" answers)
+      (w/check "append splits" (splits answers) (list "split(nil, cons(a, cons(b, nil)))" "split(cons(a, nil), cons(b, nil))" "split(cons(a, cons(b, nil)), nil)"))
+      (w/line "graphql" (match (gql/gql-parse "query Q($n: Int = 3) {\r\n  user(id: $n) { ...F @skip(if: true) }\r\n}\r\nfragment F on User { name }")
+                          ((res/Ok g) (cat (w/show (gql/gql-print g)) (w/show (gql/gql-validate g)) (w/show (gql/gql-analyze g))))
+                          ((res/Err e) e)))
+      (w/line "graphql error" (gql/gql-parse "query {\r\n  a(\r\n}"))
+      (w/line "jmespath" (jp/jval-stringify (w/must (jmes/jmes-search "items[?q > `2`].{name: n, q: q} | reverse(@)" doc))))
+      (w/line "jsonpath" (jp/jpath-query-paths "$..[?@.q > 2].n" doc))
+      (w/line "json diff" (jp/jval-stringify delta))
+      (w/check "json patch" (patch/json-equal? (w/must (patch/json-patch-apply doc delta)) doc2) t))))
+
+;; Document languages with CRLF line ends.
+(def- document-cases () -> str
+  (let ((sheet (xlsx/make-xlsxsheet "Data" 1 3 2 (vec (xlsx/make-xlsxcell 1 1 (xlsx/XNum 2.5) nil 0) (xlsx/make-xlsxcell 2 1 (xlsx/XNum -4.0) nil 0)
+                                                   (xlsx/make-xlsxcell 3 1 (xlsx/XStr "x") nil 0)) nil))
+        (page (w/must (md/md-parse (cat "# Title *a*\r\n\r\n1. one\r\n2. two\r\n   - [x] sub\r\n\r\n| a | b |\r\n|:--|--:|\r\n| 1 | `2` |\r\n\r\n"
+                                   "```c\r\nint x;\r\n```\r\n<b>&amp;</b> [l](javascript:x) ![i](a.png \"t\")\r\n")))))
+    (cat (w/line "markdown" (md/md-render-html page)) (w/line "markdown headings" (md/md-extract-headings page))
+      (w/line "toml" (match (toml/toml-parse "a = 0x1F\r\nt = 1979-05-27T07:32:00.5-08:00\r\n[b.c]\r\nx = [1.5, inf, \"\\u00e9\"]\r\ns = '''\r\nraw\\n\r\n'''\r\n")
+                       ((res/Ok v) (w/show (toml/toml-format v))) ((res/Err e) e)))
+      (w/line "toml error" (toml/toml-parse "a = 1\r\na = 2\r\n"))
+      (w/line "yaml" (match (yaml/yaml-parse "a: &x [1, 2.5, ~]\r\nb: *x\r\nc: |\r\n  l1\r\n  l2\r\nd: >-\r\n  f1\r\n  f2\r\n")
+                       ((res/Ok v) (cat (w/show v) (w/show (yaml/yaml-emit v)))) ((res/Err e) e)))
+      (w/line "yaml error" (yaml/yaml-parse "a: [1,\r\nb: 2"))
+      (w/line "formula tree" (formula/xlsx-parse-formula "=IF(SUM(A1:B2)>=-2^2%,\"a\"\"b\",Data!$C$3)&1.50"))
+      (w/line "formula value" (formula/xlsx-eval-formula (xlsx/make-xlsxworkbook (vec sheet) nil (vec)) "Data" "=ROUND(SUM(A1:A3)/3,4)&LEN(A3)"))
+      (w/line "formula error" (formula/xlsx-parse-formula "=SUM(1,,")))))
+
+;; Print every case.
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (query-cases) (document-cases))))

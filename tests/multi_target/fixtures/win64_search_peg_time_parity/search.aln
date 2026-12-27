@@ -1,0 +1,192 @@
+;;; Text, vector and hybrid search cases for win64_search_peg_time_parity_test.aln.
+
+(import ann.ann :as ann)
+(import ann.hnsw :as hnsw)
+(import browser.omnibox_search :as omni)
+(import db.fts :as fts)
+(import db.vector :as dbv)
+(import db.vector_quant :as quant)
+(import db_mobile.search_norm :as norm)
+(import result :as res)
+(import str :as s)
+(import text.bm25 :as bm)
+(import text.posting_query :as pq)
+(import text.posting_set :as ps)
+(import text.search :as hy)
+(import wp_show :as w)
+
+;; Join generated words so that document lengths and term frequencies vary.
+(def- words ((ids (list i64)) (vocab (vec str)) (acc str)) -> str
+  (if (null ids) acc
+    (words (cdr ids) vocab (cat acc (at vocab (car ids)) (if (fx= (fxmod (car ids) 7) 0) "\r\n" " ")))))
+
+;; Vocabulary with stems, stop words, digits, accents, a decomposed accent, CJK and an emoji.
+(def- vocab () -> (vec str)
+  (vec "search" "searching" "searched" "index" "indexes" "the" "and" "vector" "Vectors" "2024" "x64"
+    (cat "caf" (w/utf8 (list 233))) (cat "cafe" (w/utf8 (list 769))) (cat "STRA" (w/utf8 (list 223)) "E")
+    (w/utf8 (list 26908 32034)) (w/utf8 (list 128269)) "graph" "graphs" "query" "queries" "ranking"
+    "windows" "linux" "parity"))
+
+;; n generated documents of 3 to 40 words.
+(def- docs ((i i64) (n i64)) -> (list str)
+  (if (fx<= n 0) nil
+    (cons (words (w/ints (fx+ 77 i) (fx+ 3 (fxmod (fx* i 13) 38)) 24) (vocab) "") (docs (fx+ i 1) (fx- n 1)))))
+
+;; Scale integers in [0, 1024) to [-1, 1), in order after the floats in acc.
+(def- unit-floats ((xs (list i64)) (acc (list f64))) -> (list f64)
+  (if (null xs) (reverse acc) (unit-floats (cdr xs) (cons (f64/ (f64- (f64 (car xs)) 512.0) 512.0) acc))))
+
+;; n generated vectors of dimension d with components in [-1, 1).
+(def- vecs ((i i64) (n i64) (d i64)) -> (list f32-vec)
+  (if (fx<= n 0) nil
+    (cons (f32-vec-from-list (unit-floats (w/ints (fx+ 1000 (fx* i 31)) d 1024) nil)) (vecs (fx+ i 1) (fx- n 1) d))))
+
+;; Every query form of the BM25 engine over one index.
+(def- bm25-queries ((i bm/Bm25Index)) -> str
+  (cat (w/line "bm25 search" (bm/bm25-search i "search vector graph" 10))
+    (w/line "bm25 exhaustive" (bm/bm25-search-exhaustive i "search vector graph" 10))
+    (w/line "bm25 utf-8" (bm/bm25-search i (cat (at (vocab) 11) " " (at (vocab) 13) " " (at (vocab) 14)) 7))
+    (w/line "bm25 filter" (bm/bm25-search-filter i "windows linux" 5 (lambda ((d i64)) -> bool (fx= (fxand d 1) 1))))
+    (w/line "bm25 and" (bm/bm25-search-and i "windows linux parity" 5))
+    (w/line "bm25 not" (bm/bm25-search-not i "query" "queries" 5))
+    (w/line "bm25 phrase" (bm/bm25-search-phrase i "search index" 5))
+    (w/line "bm25 prefix" (bm/bm25-search-prefix i "que" 5 16))
+    (w/line "bm25 fuzzy" (bm/bm25-search-fuzzy i "serch" 2 5))
+    (w/line "bm25 boolean" (bm/bm25-query i "(windows OR linux) AND NOT \"search index\" AND ran*" 9))
+    (w/line "bm25 bad query" (bm/bm25-query i "(windows AND" 9))
+    (w/line "bm25 batch" (bm/bm25-search-batch i (vec "parity" "" "2024 x64" "absent") 3))
+    (w/line "bm25 score" (bm/bm25-score-doc i "ranking" 5))))
+
+;; Build, encode, decode and query a multi-document index; the decoded index must answer alike.
+(def- bm25-cases () -> str
+  (let ((idx (bm/bm25-build-cfg (apply vec (docs 0 400)) (bm/bm25-config 1.5 0.6 (bm/english-tok-opts)))))
+    (match idx
+      ((res/Err e) (error e))
+      ((res/Ok i)
+       (let* ((wire (res/result-unwrap-or (bm/bm25-encode i) "")) (back (bm/bm25-decode wire))
+              (out (bm25-queries i)))
+         (cat (w/line "bm25 wire" wire) out
+           (match back
+             ((res/Ok j) (w/check "bm25 decoded index" (equal (bm25-queries j) out) t))
+             ((res/Err e) (error e)))
+           (w/line "bm25 truncated" (bm/bm25-decode (sub wire 0 (fx- (len wire) 1))))
+           (w/check "edit distance" (bm/edit-distance-bounded "kitten" "sitting" 5) 3)
+           (w/line "tokens" (bm/tokenize-opts (cat "The caf" (w/utf8 (list 201)) "\r\nrunning-FAST 3.14 " (bytes-byte 255))
+                              (bm/english-tok-opts)))))))))
+
+;; Exact, graph and quantized vector search over the same vectors.
+(def- vector-cases () -> str
+  (let* ((xs (apply vec (vecs 0 300 24))) (qs (apply vec (vecs 900 5 24))) (q (at qs 0)))
+    (match (hnsw/hnsw-build xs)
+      ((res/Err e) (error e))
+      ((res/Ok i)
+       (let* ((wire (res/result-unwrap-or (hnsw/hnsw-encode i) ""))
+              (near (hnsw/hnsw-search-batch i qs 10 80)) (exact (hnsw/flat-search-batch i qs 10)))
+         (cat (w/line "hnsw wire" wire) (w/line "hnsw search" near) (w/line "hnsw exact" exact)
+           (w/line "hnsw recall" (hnsw/hnsw-recall-at-k (res/result-unwrap-or near (vec))
+                                   (res/result-unwrap-or exact (vec)) 10))
+           (w/line "hnsw filter" (hnsw/hnsw-search-filter i q 5 64 (lambda ((d i64)) -> bool (fx= (fxmod d 3) 0))))
+           (match (hnsw/hnsw-decode wire)
+             ((res/Ok j) (w/check "hnsw decoded index" (equal (hnsw/hnsw-search-batch j qs 10 80) near) t))
+             ((res/Err e) (error e)))
+           (w/line "hnsw damaged" (hnsw/hnsw-decode (cat (sub wire 0 40) "\r\n" (sub wire 42 (len wire)))))
+           (w/line "hnsw wrong dimension" (hnsw/hnsw-search i (at (apply vec (vecs 0 1 8)) 0) 3))))))))
+
+;; Database vector indexes: flat, HNSW with deletions, IVF-SQ8, one-bit and product codes.
+(def- db-vector-cases () -> str
+  (let* ((xs (apply vec (vecs 0 200 16))) (q (at (apply vec (vecs 700 1 16)) 0))
+         (ids (i64-vec-from-list (progression 0 1 200 nil))) (flat (f32-vec-from-list (unit-floats (w/ints 3 3200 1024) nil)))
+         (h (dbv/hnsw-delete (dbv/hnsw-build-batch (dbv/VecDistCosine) 16 8 40 xs) 3))
+         (ivf (dbv/ivfsq8-build (dbv/VecDistL2) 16 8 ids xs 4)))
+    (cat (w/line "db hnsw" (dbv/hnsw-search h q 8 50))
+      (w/line "db hnsw graph" (dbv/hnsw-graph h))
+      (w/line "db ivf-sq8" (dbv/ivfsq8-search ivf q 8 3))
+      (w/line "db bq1" (quant/bq1-search (quant/bq1-build (dbv/VecDistL2) 16 ids xs 4 2 4) q 8))
+      (w/line "db pq8" (quant/pq8-search (quant/pq8-build (dbv/VecDistIP) 16 4 ids xs 3 20) q 8))
+      (w/line "ann exact" (ann/ann-exact-topk flat 16 q 6 'l2 (ann/default-ann-limits)))
+      (match (ann/pq-build flat 16 (ann/default-pq-config))
+        ((res/Ok p) (w/line "ann pq" (ann/pq-search p q 6 20)))
+        ((res/Err e) (w/line "ann pq" e))))))
+
+;; Full-text index of the database with edits, plus the shared normalizer.
+(def- fts-cases () -> str
+  (let* ((i0 (fts/fts-build (fts/fts-config-english) (apply vec (docs 40 120))))
+         (i1 (fts/fts-delete-doc (car (fts/fts-add-doc i0 "Windows \"index\" parity\r\nsearch")) 7))
+         (i2 (fts/fts-compact i1)))
+    (cat (w/line "fts search" (fts/fts-search-bm25 i1 "+windows parity -linux" 10))
+      (w/line "fts phrase" (fts/fts-search-bm25 i1 "\"parity search\"" 10))
+      (w/line "fts prefix" (fts/fts-search-prefix i1 "ind" 10))
+      (w/line "fts compact" (vec (fts/fts-live-count i2) (fts/fts-term-count i2) (fts/fts-avgdl i2)))
+      (w/line "fts wire" (fts/fts-encode i2))
+      (w/line "norm tokens" (norm/tokenize-text (words (w/ints 5 30 24) (vocab) "")))
+      (w/line "norm bad utf-8" (norm/tokenize-text (cat "a" (bytes-byte 195)))))))
+
+;; Document numbers of address hits, best first; stops the program when a score is not positive or rises.
+(def- hit-ids ((hits (list omni/OmniboxHit)) (above f64)) -> (list i64)
+  (if (null hits) nil
+    (let ((score (omni/omniboxhit-score (car hits))))
+      (if (and (f64> score 0.0) (not (f64> score above))) (cons (omni/omniboxdoc-id (omni/omniboxhit-doc (car hits))) (hit-ids (cdr hits) score))
+        (error (cat "address hits out of order at score " (str score)))))))
+
+;; Browser address search over the mobile search engine.
+(def- omnibox-cases () -> str
+  (let ((doc omni/make-omniboxdoc))
+    (match (omni/omnibox-index-build
+             (list (doc 1 "history" "https://example.org/windows?q=1" "Windows parity report" 9)
+               (doc 2 "bookmark" "file:///C:/work/report.txt" (cat "Caf" (w/utf8 (list 233)) " report\r\n") 2)
+               (doc 3 "tab" "https://example.org/linux" "Linux \"parity\" report" 40)))
+      ;; Every word must match, the last as a prefix, so the second document is out; the third has more visits than the first.
+      ((res/Ok i) (let ((json (car (w/must (omni/omnibox-search-json i "report par" 5)))))
+                    (cat (w/check "omnibox ranking" (hit-ids (car (w/must (omni/omnibox-search i "report par" 5))) 1000000.0) (list 3 1))
+                      (w/line "omnibox search" json) (w/check "omnibox quotes" (s/contains json "\"title\":\"Linux \\\"parity\\\" report\"") t)
+                      (w/check "omnibox accent" (hit-ids (car (w/must (omni/omnibox-search i "cafe" 5))) 1000000.0) (list 2))
+                      (w/line "omnibox state" (omni/omnibox-search-json i "cafe" 5)))))
+      ((res/Err e) (error e)))))
+
+;; Lexical and vector rankings fused three ways.
+(def- hybrid-cases () -> str
+  (match (hy/hybrid-build (apply vec (docs 0 120)) (apply vec (vecs 0 120 12)))
+    ((res/Err e) (error e))
+    ((res/Ok i)
+     (let ((run (lambda ((name str) (o hy/HybridOpts)) -> str
+                  (w/line name (hy/hybrid-query-opts i "vector search ranking" (at (apply vec (vecs 500 1 12)) 0) 8 o nil)))))
+       (cat (run "hybrid rrf" (hy/hybrid-opts-rrf 60 1.0 0.7 64))
+         (run "hybrid min-max" (hy/hybrid-opts-minmax 0.4 0.6 64))
+         (run "hybrid z-score" (hy/hybrid-opts-zscore 0.5 0.5 64)))))))
+
+;; Sorted document set {start, start+step, ...} below stop.
+(def- multiples ((start i64) (step i64) (stop i64)) -> ps/PostingSet
+  (ps/posting-set-from-sorted-i32 (i32-vec-from-list (progression start step stop nil))))
+
+;; Integers from start below stop, in order after those in acc.
+(def- progression ((start i64) (step i64) (stop i64) (acc (list i64))) -> (list i64)
+  (if (fx>= start stop) (reverse acc) (progression (fx+ start step) step stop (cons start acc))))
+
+;; Posting sets in all three tiers under Boolean queries.
+(def- posting-cases () -> str
+  (let* ((a (multiples 0 3 6000)) (b (multiples 5 7 6000)) (c (multiples 11 1997 200000)) (d (ps/posting-set-range 100 4000)) (e (multiples 30 90 1000))
+         (q (pq/q-and2 (pq/q-or2 (pq/q-leaf a) (pq/q-leaf c)) (pq/q-andnot (pq/q-leaf d) (pq/q-leaf b)))))
+    (cat (w/check "posting count" (ps/posting-set-count (ps/posting-set-and a (multiples 0 7 6000))) 286)
+      (w/check "posting tiers" (list (ps/posting-set-tier a) (ps/posting-set-tier b) (ps/posting-set-tier c) (ps/posting-set-tier d) (ps/posting-set-tier e))
+        (list 'dense 'dense 'wp60 'dense 'tiny))
+      (w/check "posting tiny and dense" (ps/posting-set-to-i32-vec (ps/posting-set-and e d)) (i32-vec-from-list (progression 120 90 1000 nil)))
+      (w/line "posting tiny or sparse" (ps/posting-set-to-i32-vec (ps/posting-set-or e c)))
+      (w/line "posting query" (ps/posting-set-to-i32-vec (pq/eval-query q 6000)))
+      (w/line "posting xor" (ps/posting-set-to-i32-vec (ps/posting-set-xor a d))))))
+
+;; The same searches through the parallel entry points, which agree with one thread. Below four queries the text index does
+;; not start the pool.
+(def- parallel-cases () -> str
+  (let ((ds (apply vec (docs 0 400))) (xs (apply vec (vecs 0 300 24))) (qs (apply vec (vecs 900 5 24))))
+    (match (bm/bm25-build-par ds 4)
+      ((res/Err e) (error e))
+      ((res/Ok i)
+       (cat (let ((queries (vec "parity" "search graph" "windows" "linux index" "ranking")))
+              (w/check "parallel bm25" (w/must (bm/bm25-search-batch-par i queries 5 4)) (w/must (bm/bm25-search-batch i queries 5))))
+         (match (hnsw/hnsw-build xs)
+           ((res/Ok h) (w/check "parallel hnsw" (w/must (hnsw/hnsw-search-batch-par h qs 10 80 4)) (w/must (hnsw/hnsw-search-batch h qs 10 80))))
+           ((res/Err e) (error e))))))))
+
+;; Print every case.
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (bm25-cases) (vector-cases) (db-vector-cases) (fts-cases) (omnibox-cases) (hybrid-cases) (posting-cases) (parallel-cases))))

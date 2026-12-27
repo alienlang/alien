@@ -1,0 +1,101 @@
+;;; Calendar, schedule, identifier and version cases for win64_search_peg_time_parity_test.aln.
+
+(import binfmt_wire :as wire)
+(import cron :as cron)
+(import datetime :as dt)
+(import devtools.semver :as sv)
+(import doc.xlsx_types :as xlsx)
+(import jsonschema_format :as fmt)
+(import mvc.job :as job)
+(import mvc.mail_core :as mail)
+(import result :as res)
+(import wp_show :as w)
+
+;; Results of f over a list, one after another.
+(def- (each a) ((f (fn (a) any)) (xs (list a))) -> str
+  (if (null xs) "" (cat (w/show (car xs)) " -> " (w/show (f (car xs))) "; " (each f (cdr xs)))))
+
+;; Seconds around the epoch, leap days, the 32-bit limits, the FILETIME origin and the ends of the calendar.
+(def- instants () -> (list i64)
+  (list 0 -1 1 -86400 -86401 951782399 951782400 951868800 1709164800 1709251199 4107542400 2147483647 2147483648
+    -2147483648 -2147483649 4294967296 -11644473600 -11644473601 -62135596800 -62135596801 253402300799 253402300800))
+
+;; Text, weekday, ISO week and shifted dates of one instant.
+(def- describe ((secs i64)) -> any
+  (match (dt/epoch-secs-to-datetime secs 0)
+    ((res/Err e) e)
+    ((res/Ok v)
+     (let ((d (dt/datetime-date v)))
+       (list (dt/datetime-format v) (dt/datetime-to-epoch-secs v) (dt/day-of-week d) (dt/day-of-year d) (dt/date-to-iso-week d)
+         (dt/date-add-months d 1) (dt/date-add-months d -12) (dt/date-add-days d -60))))))
+
+;; Civil calendar, RFC 3339 parsing and ISO 8601 durations.
+(def- calendar-cases () -> str
+  (cat (w/line "instants" (each describe (instants)))
+    (w/check "leap years" (list (dt/leap-year? 1900) (dt/leap-year? 2000) (dt/leap-year? 2023) (dt/leap-year? 2024))
+      (list (res/Ok nil) (res/Ok t) (res/Ok nil) (res/Ok t)))
+    (w/check "leap day" (dt/date-format (w/must (dt/date-add-months (w/must (dt/date-parse "2024-01-31")) 1))) (res/Ok "2024-02-29"))
+    (w/check "week 53" (dt/date-to-iso-week (w/must (dt/date-parse "2021-01-01"))) (res/Ok (dt/make-isoweek 2020 53 5)))
+    (w/line "offsets" (each (lambda ((off i64)) -> any (dt/datetime-format (w/must (dt/epoch-secs-to-datetime -1 off)))) (list -43200 -19800 3600 50400)))
+    (w/line "parsed times" (each (lambda ((s str)) -> any (dt/datetime-parse s))
+                             (list "2024-02-29T23:59:59.999999999+05:30" "1969-12-31T23:59:59Z" "0001-01-01T00:00:00Z" "2023-02-29T00:00:00Z"
+                               "2024-02-29T24:00:00Z" "2024-02-29T00:00:00Z\r\n" "2024-02-29 00:00:00Z")))
+    (w/line "durations" (each (lambda ((s str)) -> any (match (dt/duration-parse s) ((res/Ok d) (vec d (dt/duration-format d))) ((res/Err e) e)))
+                          (list "P1DT2H3M4.5S" "-PT0.000000001S" "PT36H" "P" "P1Y" "P1W\r")))
+    (w/line "sheet dates" (each (lambda ((n i64)) -> any (vec (xlsx/xlsx-serial-to-date (f64 n) nil) (xlsx/xlsx-serial-to-date (f64+ (f64 n) 0.75) t)))
+                            (list 0 1 59 60 61 45351)))
+    (w/line "mail dates" (each mail/mail-date-utc (list 0 951782400 1709251199 -1)))))
+
+;; Next, previous and listed runs of cron expressions, and iCalendar rules, across leap days and negative times.
+(def- schedule-cases () -> str
+  (let* ((run (lambda ((e str)) -> any
+                (match (cron/cron-parse e)
+                  ((res/Err m) m)
+                  ((res/Ok c) (vec (cron/cron-next c 0) (cron/cron-prev c 4107542400) (cron/cron-take c 1709164799 4) (cron/cron-matches? c 1709164800))))))
+         (rule (lambda ((e str)) -> any
+                 (match (cron/rrule-parse e 1709164800)
+                   ((res/Err m) m)
+                   ((res/Ok r) (vec (cron/rrule-take r 8) (cron/rrule-next r 1800000000))))))
+         (at0 (w/must (dt/datetime-parse "2023-03-01T00:00:00-05:00")))
+         (epoch (w/must (dt/epoch-secs-to-datetime 0 0))))
+    (cat (w/line "cron" (each run (list "*/15 * * * *" "0 0 29 2 *" "30 4 1,15 * 5" "0 0 L * *" "0 12 * * MON#2" "0 0 LW * *" "0 0 31 2 *" "60 * * * *" "@weekly" "0 0\r* * *")))
+      (w/check "cron leap day" (cron/cron-next (w/must (cron/cron-parse "0 0 29 2 *")) 1709251199) (res/Ok 1835395200))
+      (w/line "cron seconds" (cron/cron-take (w/must (cron/cron-parse-6 "*/20 59 23 * * *")) 86398 5))
+      (w/line "cron before the epoch" (cron/cron-next (w/must (cron/cron-parse "* * * * *")) -1))
+      (w/line "rrule" (each rule (list "FREQ=MONTHLY;BYDAY=-1FR;COUNT=5" "FREQ=YEARLY;BYMONTH=2;BYMONTHDAY=29" "FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,WE;WKST=SU"
+                                   "FREQ=DAILY;UNTIL=20240303T000000Z" "FREQ=HOURLY;BYSETPOS=0" "FREQ=MONTHLY;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=-1")))
+      (w/line "datetime cron" (each (lambda ((e str)) -> any (match (dt/cron-parse e) ((res/Ok c) (vec (dt/cron-next-n c at0 3) (dt/cron-prev c epoch))) ((res/Err m) m)))
+                                (list "0 0 29 2 *" "*/7 1-3 * JAN,jun Mon-Fri" "0 0 0 * *")))
+      (w/line "job cron" (match (job/cron-parse "0 0 29 2 *") ((res/Ok c) (vec (job/cron-next c 1709251199) (job/cron-prev c 0))) ((res/Err m) m))))))
+
+;; UUID text from bytes, and the UUID, date and address formats of JSON Schema.
+(def- format-cases () -> str
+  (let ((checks (lambda ((name str)) -> any
+                  (each (lambda ((s str)) -> any (fmt/format-check name s))
+                    (list "123e4567-e89b-12d3-a456-426614174000" "123E4567-E89B-12D3-A456-42661417400" "2024-02-29" "2023-02-29" "23:59:60Z"
+                      "2024-02-29T23:59:59+14:00" "P3DT1H" "C:\\work" "https://example.org/a%20b" "a@example.org" "::1" "10.0.0.256" "caf\r\n")))))
+    (cat (w/check "uuid text" (wire/format-uuid (cat "id" (bytes-u64 1311768467463790320) (bytes-u64 81985529216486895)) 2)
+           "f0debc9a-7856-3412-efcd-ab8967452301")
+      (w/line "formats" (each checks (list "uuid" "date" "time" "date-time" "duration" "uri" "email" "ipv6" "ipv4" "regex"))))))
+
+;; Version precedence, ranges and dependency resolution with backtracking.
+(def- version-cases () -> str
+  (let* ((vs (list "1.0.0-alpha" "1.0.0-alpha.1" "1.0.0-alpha.beta" "1.0.0-beta.11" "1.0.0-beta.2" "1.0.0-rc.1" "1.0.0" "1.0.0+win64" "2.1.0" "1.10.0" "0.2.3"))
+         (ver (lambda ((s str)) -> sv/SemVer (w/must (sv/semver-parse s))))
+         (range (lambda ((r str)) -> any
+                  (match (sv/semver-req-parse r)
+                    ((res/Err e) e)
+                    ((res/Ok q) (vec (sv/semver-req-format q) (sv/semver-req-satisfiable? q) (each (lambda ((v str)) -> any (sv/semver-matches? q (ver v))) vs))))))
+         (pkg (lambda ((name str) (versions (list sv/DepVersion))) -> sv/DepPackage (sv/make-deppackage name versions)))
+         (registry (list (pkg "app" (list (sv/make-depversion "2.0.0" (list (cons "lib" "^2") (cons "ui" "*"))) (sv/make-depversion "1.0.0" (list (cons "lib" ">=1 <2")))))
+                     (pkg "lib" (list (sv/make-depversion "2.3.0" nil) (sv/make-depversion "1.9.1" nil)))
+                     (pkg "ui" (list (sv/make-depversion "1.0.0" (list (cons "lib" "~1.9"))))))))
+    (cat (w/line "version order" (each (lambda ((a str)) -> any (each (lambda ((b str)) -> any (sv/semver-cmp (ver a) (ver b))) vs)) vs))
+      (w/line "version errors" (each sv/semver-parse (list "1.2" "01.2.3" "1.2.3-" "1.2.3\r\n" "1.2.3-01" "99999999999999999999.0.0")))
+      (w/line "version ranges" (each range (list "^1.0.0" "~1.0.0-beta" ">=1.0.0-rc.1 <2 || 0.2.x" "1.0 - 2.0" "" ">1 <1" "^0.2.3" "=>1")))
+      (w/check "resolution" (sv/dep-resolve registry (list (cons "app" "*") (cons "ui" "1"))) (res/Ok (map "app" "1.0.0" "lib" "1.9.1" "ui" "1.0.0")))
+      (w/line "resolution error" (sv/dep-resolve registry (list (cons "app" "2")))))))
+
+;; Print every case.
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (calendar-cases) (schedule-cases) (format-cases) (version-cases))))

@@ -1,0 +1,103 @@
+;;; View, motion, style and page layout cases for win64_search_peg_time_parity_test.aln.
+
+(import browser.a11y :as a11y)
+(import browser.aml_parse :as aml)
+(import browser.css_core :as css)
+(import browser.layout :as page)
+(import browser.limits :as lim)
+(import browser.web_grid_table :as grid)
+(import result :as res)
+(import touch.anim :as anim)
+(import touch.layout :as lay)
+(import touch.layout_v2 :as v2)
+(import touch.reconcile :as rec)
+(import touch.ui :as ui)
+(import wp_show :as w)
+
+;; A screen with a header, a flexible row and a list; count changes both text and structure.
+(def- screen ((count i64)) -> ui/VNode
+  (let* ((st (ui/default-style)) (label (ui/v-text 2 (ui/style-with-pad st 16 32 16 32) (cat "Count " (str count) "\r\ncaf" (w/utf8 (list 233)))))
+         (grow (lambda ((k i64) (g i64)) -> ui/VNode (ui/v-button k (ui/style-with-flex (ui/style-with-min st 320 160) g 1 0) (cat "B" (str k)) (fx+ 100 k)))))
+    (ui/v-vstack 1 (ui/style-with-gap (ui/style-with-size st 5120 9600) 48)
+      (list label (ui/v-hstack 3 (ui/style-with-justify st 1) (if (fx= count 0) (list (grow 10 1) (grow 11 2) (grow 12 3)) (list (grow 12 3) (grow 10 1))))
+        (ui/v-scroll-view 4 (ui/style-with-size st -1 1600) (list (ui/v-toggle 20 st t 7) (ui/v-image 21 (ui/style-with-size st 640 480) "logo")))))))
+
+;; Frames of one screen.
+(def- frames ((count i64)) -> (res/Result lay/LayoutNode i64)
+  (lay/layout-tree (screen count) 5120 9600 (lay/make-default-layout-ctx 32 nil (res/None))))
+
+;; Native view layout, wrapped rows, right-to-left mirroring, long lists, and patches between two screens.
+(def- view-cases () -> str
+  (let* ((item (lambda ((base i64) (g i64)) -> v2/FlexWrapItem (v2/make-flexwrapitem base 100 2000 (fx+ 200 base) g 1)))
+         (items (list (item 700 1) (item 900 0) (item 1100 2) (item 400 1) (item 1500 0))) (heights (w/ints 71 5000 900)) (rows (v2/varlist-build heights)))
+    (match (frames 0)
+      ((res/Err code) (error (str code)))
+      ((res/Ok a)
+       (match (rec/reconcile-trees (rec/empty-tree-snapshot) (res/Some a) nil t 1 1 nil)
+         ((res/Err code) (error (str code)))
+         ((res/Ok first)
+          (cat (w/line "view frames" (layout-frames a)) (w/check "flexible row" (row-widths a) (list 854 1706 2560)) (w/line "view mount" (rec/reconcileoutput-bytes first))
+            (match (frames 5)
+              ((res/Ok b) (w/line "view patch" (match (rec/reconcile-trees (rec/reconcileoutput-snapshot first) (res/Some b) nil nil 2 1 nil)
+                                                 ((res/Ok o) (rec/reconcileoutput-bytes o)) ((res/Err code) (error (str code))))))
+              ((res/Err code) (error (str code))))
+            (w/check "child moves" (rec/compute-lis-indices (list 5 1 4 2 3 9 6)) (list 1 2 3 6))
+            (w/line "wrapped rows" (v2/flex-wrap-layout (v2/make-flexwrapcfg 2600 4000 40 60 nil 1 3 5) items))
+            (w/check "mirrored" (v2/layout-mirror-rtl 5120 (list (v2/make-layoutrect 0 0 1000 200) (v2/make-layoutrect 1000 0 120 200)))
+              (list (v2/make-layoutrect 4120 0 1000 200) (v2/make-layoutrect 4000 0 120 200)))
+            (w/line "list window" (v2/varlist-window rows 1000000 9600 3)) (w/check "list offset" (v2/varlist-find-offset rows 123456) (row-at heights 123456 0)))))))))
+
+;; Widths of the three buttons, which share 5120 units in the ratio 1 : 2 : 3.
+(def- row-widths ((n lay/LayoutNode)) -> (list i64)
+  (let* ((buttons (lay/layoutnode-children (nth 1 (lay/layoutnode-children n))))
+         (width (lambda ((k i64)) -> i64 (lay/frame-w-q4 (lay/layoutnode-frame (nth k buttons))))))
+    (list (width 0) (width 1) (width 2))))
+
+;; Number of the row that covers offset y, found by adding the heights one by one.
+(def- row-at ((heights (list i64)) (y i64) (i i64)) -> i64
+  (if (or (null heights) (fx< y (car heights))) i (row-at (cdr heights) (fx- y (car heights)) (fx+ i 1))))
+
+;; Visible fields of laid-out nodes in preorder.
+(def- layout-frames ((n lay/LayoutNode)) -> any
+  (cons (ui/vnode-key (lay/layoutnode-vnode n)) (cons (lay/layoutnode-frame n) (all-frames (lay/layoutnode-children n)))))
+
+;; Frames of each sibling.
+(def- all-frames ((ns (list lay/LayoutNode))) -> (list any)
+  (if (null ns) nil (cons (layout-frames (car ns)) (all-frames (cdr ns)))))
+
+;; Spring, decay, rubber-band and keyframe positions; dt in microseconds.
+(def- motion-cases () -> str
+  (cat (w/line "spring" (springs (anim/spring-start 0.0 250.0 100.0) 12)) (w/line "decay" (anim/decay-step (anim/decay-start 10.0 -900.0) (anim/decay-default 0.998) 16667))
+    (w/line "rubber band" (anim/rubber-band 130.0 600.0 0.55)) (w/line "detent" (anim/snap-detent 210.0 -700.0 0.998 (vec 0.0 120.0 300.0)))
+    (w/line "keyframes" (anim/interp-piecewise-table 0.37 (anim/keyframe-table-new (vec 0.0 0.25 1.0) (vec 0.0 90.0 -12.5)) 'clamp 'linear))))
+
+;; Successive spring states.
+(def- springs ((st anim/SpringState) (n i64)) -> (list anim/SpringState)
+  (if (fx= n 0) nil (let ((next (anim/spring-step st (anim/spring-bouncy) 16667))) (cons next (springs next (fx- n 1))))))
+
+;; Style sheets with media queries and variables, colors, lengths, grid tracks, page boxes and accessible names.
+(def- style-cases () -> str
+  (let* ((lims (lim/browser-default-limits)) (vars (map "--gap" "12px" "--c" "var(--d, teal)"))
+         (sheet (css/css-parse-stylesheet-forgiving "/* c */\r\n:root{--a:1}\r\n.x,#y>p{color:rgb(1 2 3/50%);margin:1em 2px!important}\r\n@media (max-width:600px){.x{display:none}}\r\nbad{" 500 nil lims))
+         (doc (w/must (aml/aml-parse "(aml 1 (head (title \"T\") (caps none)) (view (page (h1 \"Title\") (hstack (box (p \"some words that wrap around the line end\")) (box (p \"b\"))) (btn \"Go\"))))")))
+         (box (page/layout-aml-doc doc (page/default-layout-env 320 240))))
+    ;; The colors are 1e90ff80, 337799ff and 663399ff in hexadecimal.
+    (cat (w/line "style sheet" (css/csssheet-rules sheet)) (w/line "cascade" (css/css-cascade-decls-for-elem (w/must (css/css-parse-stylesheet "p{color:red;margin:0}\r\n#i{color:blue}\r\n.x{margin:2px!important}" 500 nil lims))
+                                                                           "p" "i" (list "x") (css/css-parse-decls-fast "margin:9px;top:1px") lims))
+      (w/check "colors" (list (css/css-color-rgba "#1e90ff80") (css/css-color-rgba "hsl(200 50% 40%)") (css/css-color-rgba "RebeccaPurple") (css/css-color-rgba "nope"))
+        (list 512819072 863476223 1714657791 -1))
+      (w/line "lengths" (list (css/css-len-px "1.5em" 16 10) (css/css-len-px "2rem" 16 10) (css/css-len-px "-3.7px" 16 10) (css/css-specificity-of "#a .b c")))
+      (w/line "calc" (list (grid/css-var-resolve "calc(var(--gap) + 1px)" vars) (grid/css-calc-eval "calc((100% - 24px) / 3 + 1em)" 16 640 16)))
+      (w/check "tracks" (grid/grid-resolve-tracks (grid/grid-parse-template "100px minmax(50px, 1fr) repeat(2, 2fr) 25%" vars 16 800) 800 10) (vec 100 92 184 184 200))
+      (w/line "page boxes" (boxes box)) (w/line "accessible tree" (a11y/a11y-tree-to-json (a11y/a11y-build-tree doc box lims))))))
+
+;; Rectangle, text and lines of each page box in preorder.
+(def- boxes ((b page/LayoutBox)) -> any
+  (cons (page/layoutbox-rect b) (cons (page/layoutbox-text b) (cons (page/layoutbox-lines b) (all-boxes (page/layoutbox-children b))))))
+
+;; Page boxes of each sibling.
+(def- all-boxes ((bs (list page/LayoutBox))) -> (list any) (if (null bs) nil (cons (boxes (car bs)) (all-boxes (cdr bs)))))
+
+;; Print every case.
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (view-cases) (motion-cases) (style-cases))))
