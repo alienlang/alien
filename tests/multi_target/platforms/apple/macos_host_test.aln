@@ -187,7 +187,8 @@
         ((and (pairp f) (eq (car f) 'def-) (pairp (cdr f)) (eq (cadr f) 'xacm-entries))
          (let ((body (car (reverse f))))
            (mh-xacm-sets (cdr forms) (if (and (pairp body) (eq (car body) 'list)) (mh-xacm-reg-set (cdr body) reg) reg) inv)))
-        ((and (pairp f) (eq (car f) 'def-) (pairp (cdr f)) (eq (cadr f) 'xacm-invoke))
+        ((and (pairp f) (eq (car f) 'def-) (pairp (cdr f))
+              (or (eq (cadr f) 'xacm-invoke) (eq (cadr f) 'xacm-invoke-wasm)))
          (let ((body (car (reverse f))))
            (mh-xacm-sets (cdr forms) reg (if (and (pairp body) (eq (car body) 'cond)) (mh-xacm-inv-set (cdr body) inv) inv))))
         (t (mh-xacm-sets (cdr forms) reg inv))))))
@@ -316,12 +317,39 @@
              (keep (and (fx> (len nm) 0) (mh-ident-p nm 0) (not (has seen nm)))))
         (mh-compiler-call-names src (fx+ k 21) (if keep (cons nm acc) acc) (if keep (put seen nm t) seen))))))
 
-;; Collect `build/alien-compiler --call xa-*` targets across Darwin `test-mt:` suites in O(N).
+;; Every distinct `"xa-*"` literal directly following `needle` across whitespace in `src` (O(1) map dedup).
+(def- mh-needle-xa-names ((src str) (needle str) (pos i64) (acc (list str)) (seen (map str bool)))
+    -> (pair (list str) (map str bool))
+  (let ((k (string-find src needle pos)) (nlen (len needle)))
+    (if (fx< k 0)
+      (cons acc seen)
+      (let* ((b1 (mh-skip-ws src (fx+ k nlen)))
+             (q (and (fx< (fx+ b1 4) (len src)) (equal (sub src b1 (fx+ b1 4)) "\"xa-")))
+             (e (if q (string-find src "\"" (fx+ b1 1)) -1))
+             (nm (if (fx< e 0) "" (sub src (fx+ b1 1) e)))
+             (keep (and (fx> (len nm) 0) (mh-ident-p nm 0) (not (has seen nm)))))
+        (mh-needle-xa-names src needle (fx+ k nlen) (if keep (cons nm acc) acc) (if keep (put seen nm t) seen))))))
+
+;; Add each unseen name from `xs` into `(cons acc seen)`.
+(def- mh-add-seen ((xs (list str)) (acc (list str)) (seen (map str bool))) -> (pair (list str) (map str bool))
+  (cond
+    ((null xs) (cons acc seen))
+    ((has seen (car xs)) (mh-add-seen (cdr xs) acc seen))
+    (t (mh-add-seen (cdr xs) (cons (car xs) acc) (put seen (car xs) t)))))
+
+;; Collect `build/alien-compiler` `--call xa-*` targets across Darwin `test-mt:` suites in O(N), including
+;; `(list comp "--call" "xa-*")` / `(assert-call[-err] comp "xa-*")` when the suite uses `build/alien-compiler`
+;; (excluding selftest-only suites where `comp` is `build/alien-compiler-selftest`).
 (def- mh-scan-darwin-mt ((files (list str)) (acc (list str)) (seen (map str bool))) -> (list str) !fs-ro
   (if (null files)
     (reverse acc)
-    (let ((st (mh-compiler-call-names (read-file (car files)) 0 acc seen)))
-      (mh-scan-darwin-mt (cdr files) (car st) (cdr st)))))
+    (let* ((src (read-file (car files)))
+           (st0 (mh-compiler-call-names src 0 acc seen))
+           (uses-comp (has-substr-p src "\"build/alien-compiler\""))
+           (st1 (if uses-comp (mh-add-seen (mh-call-names src 0 nil) (car st0) (cdr st0)) st0))
+           (st2 (if uses-comp (mh-needle-xa-names src "(assert-call comp" 0 (car st1) (cdr st1)) st1))
+           (st3 (if uses-comp (mh-needle-xa-names src "(assert-call-err comp" 0 (car st2) (cdr st2)) st2)))
+      (mh-scan-darwin-mt (cdr files) (car st3) (cdr st3)))))
 
 ;; A Darwin-capable fake C driver for link argv checks: logs its argv to <dir>/argv.log and creates the -o output.
 (def mh-fake-cc-src () -> str
@@ -405,7 +433,8 @@
          (st1a (tally3-check st0 (cat "dispatcher covers all " (str (len names)) " compiler entries tools/**/*.aln pass to --call")
                  (null miss)))
          (dmt-fs (mh-darwin-mt-files))
-         (dmt-names (mh-scan-darwin-mt dmt-fs nil (make-map)))
+         (dmt-names (mh-compiler-defs (mh-scan-darwin-mt dmt-fs nil (make-map))
+                                      (read-file "build/xa_compiler_all.aln") nil))
          (dmt-miss (mh-missing dmt-names disp nil))
          (mk-imm "ifdef DARWIN_HOST\ntest-mt:\n\t@run tests/multi_target/a_test.aln\n\t@printf '[N/A] tests/multi_target/skip_test.aln'\n\t@run tests/multi_target/not-a-suite\tother_test.aln\n  ifdef\tNEVER_SET\n\t@run tests/multi_target/hidden_test.aln\n  endif# inner\n\t@run tests/multi_target/sub/b_test.aln\nelse# non-Darwin\ntest-mt:\n\t@run tests/multi_target/linux_only_test.aln\nendif\n")
          (mk-out "ifdef DARWIN_HOST\nendif\ntest-mt:\n\t@run tests/multi_target/uncond_test.aln\n")
@@ -519,10 +548,14 @@
                          (not (fx= (nth 0 r-bad1) 0)) (has-substr-p (nth 2 r-bad1) msg)
                          (not (fx= (nth 0 r-bad2) 0)) (has-substr-p (nth 2 r-bad2) msg))))
              (r-ob1 (exec-argv (list disp "--call" "xa-be-wasm-rt-uses-outbuf-p" "--args" "(\"rt_b_fd_write_append\")")))
-             (r-ob2 (exec-argv (list disp "--call" "xa-be-wasm-rt-uses-outbuf-p" "--args" "(\"rt_add2\")"))))
-        (tally3-check st5 "dispatcher invokes xa-be-wasm-rt-uses-outbuf-p (t for outbuf rt, nil for rt_add2)"
-          (and (fx= (nth 0 r-ob1) 0) (equal (nth 1 r-ob1) "t\n")
-               (fx= (nth 0 r-ob2) 0) (equal (nth 1 r-ob2) "nil\n")))))))
+             (r-ob2 (exec-argv (list disp "--call" "xa-be-wasm-rt-uses-outbuf-p" "--args" "(\"rt_add2\")")))
+             (st6 (tally3-check st5 "dispatcher invokes xa-be-wasm-rt-uses-outbuf-p (t for outbuf rt, nil for rt_add2)"
+                    (and (fx= (nth 0 r-ob1) 0) (equal (nth 1 r-ob1) "t\n")
+                         (fx= (nth 0 r-ob2) 0) (equal (nth 1 r-ob2) "nil\n"))))
+             (r-w4u (exec-argv (list disp "--call" "xa-be-wasm-p3-precolor-opt" "--args"
+                                 "((161 (loc 32 4) (loc 32 0) (loc 33 4) 11 3 43 (loc 32 1)) 2)"))))
+        (tally3-check st6 "dispatcher invokes xa-be-wasm-p3-precolor-opt (Wave-4U-B sink-f64-load-sub)"
+          (and (fx= (nth 0 r-w4u) 0) (equal (nth 1 r-w4u) "(161 11 3 43 (loc 32 1) (loc 32 0))\n")))))))
 
 ;; `build/alien --compiler <dispatcher> <flag> --file src` succeeds with an AIR module (identical to the default
 ;; compiler's output off macOS).

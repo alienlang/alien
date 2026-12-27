@@ -127,7 +127,21 @@
         (cons "xa-be-x64-emit-switch-jtbl-tmp" 16)
         (cons "xa-prep-shadow-names" 2)
         (cons "xa-prep-delim-p" 2)
-        (cons "xa-prep-rename-sub-loop" 5)))
+        (cons "xa-prep-rename-sub-loop" 5)
+        (cons "xa-be-wasm-p3-dead-lset" 2)
+        (cons "xa-be-wasm-p3-drop-tail-ret-sig" 5)
+        (cons "xa-be-wasm-p3-epi-tail-call" 4)
+        (cons "xa-be-wasm-p3-hoist-consts" 5)
+        (cons "xa-be-wasm-p3-hoist-loop-inv" 6)
+        (cons "xa-be-wasm-p3-loc-budget" 4)
+        (cons "xa-be-wasm-p3-patch-nat" 4)
+        (cons "xa-be-wasm-p3-pcp-pre" 3)
+        (cons "xa-be-wasm-p3-peep-const-ext" 4)
+        (cons "xa-be-wasm-p3-post-peep" 1)
+        (cons "xa-be-wasm-p3-precolor-opt" 2)
+        (cons "xa-be-wasm-p3-promote-tail-calls" 5)
+        (cons "xa-be-wasm-post-color-peep" 1)
+        (cons "xa-be-wasm-post-color-peep-o" 2)))
 
 ;; Find the entry named `name`, or nil when `--call` names a function outside the table.
 (def- xacm-find ((es (list any)) (name str)) -> any
@@ -273,6 +287,35 @@
        (print (funcall text))
        0))))
 
+;; Dispatch Wasm32 backend `--call` entries (split out of `xacm-invoke` to stay below the 150-LOC function cap).
+(def- xacm-invoke-wasm ((name str) (xs (list any))) -> any (!io !fs !fs-ro !exec !net !try !jit)
+  (cond
+    ((equal name "xa-be-wasm-rt-uses-outbuf-p") (xa-be-wasm-rt-uses-outbuf-p (nth 0 xs)))
+    ((equal name "xa-be-wasm-p3-dead-lset") (xa-be-wasm-p3-dead-lset (nth 0 xs) (nth 1 xs)))
+    ((equal name "xa-be-wasm-p3-drop-tail-ret-sig")
+     (xa-be-wasm-p3-drop-tail-ret-sig (nth 0 xs) (nth 1 xs) (nth 2 xs) (nth 3 xs) (nth 4 xs)))
+    ((equal name "xa-be-wasm-p3-epi-tail-call")
+     (xa-be-wasm-p3-epi-tail-call (nth 0 xs) (nth 1 xs) (nth 2 xs) (nth 3 xs)))
+    ((equal name "xa-be-wasm-p3-hoist-consts")
+     (xa-be-wasm-p3-hoist-consts (nth 0 xs) (nth 1 xs) (nth 2 xs) (nth 3 xs) (nth 4 xs)))
+    ((equal name "xa-be-wasm-p3-hoist-loop-inv")
+     (xa-be-wasm-p3-hoist-loop-inv (nth 0 xs) (nth 1 xs) (nth 2 xs) (nth 3 xs) (nth 4 xs) (nth 5 xs)))
+    ((equal name "xa-be-wasm-p3-loc-budget")
+     (xa-be-wasm-p3-loc-budget (nth 0 xs) (nth 1 xs) (nth 2 xs) (nth 3 xs)))
+    ((equal name "xa-be-wasm-p3-patch-nat")
+     (xa-be-wasm-p3-patch-nat (nth 0 xs) (nth 1 xs) (nth 2 xs) (nth 3 xs)))
+    ((equal name "xa-be-wasm-p3-pcp-pre")
+     (xa-be-wasm-p3-pcp-pre (nth 0 xs) (nth 1 xs) (nth 2 xs)))
+    ((equal name "xa-be-wasm-p3-peep-const-ext")
+     (xa-be-wasm-p3-peep-const-ext (nth 0 xs) (nth 1 xs) (nth 2 xs) (nth 3 xs)))
+    ((equal name "xa-be-wasm-p3-post-peep") (xa-be-wasm-p3-post-peep (nth 0 xs)))
+    ((equal name "xa-be-wasm-p3-precolor-opt") (xa-be-wasm-p3-precolor-opt (nth 0 xs) (nth 1 xs)))
+    ((equal name "xa-be-wasm-p3-promote-tail-calls")
+     (xa-be-wasm-p3-promote-tail-calls (nth 0 xs) (nth 1 xs) (nth 2 xs) (nth 3 xs) (nth 4 xs)))
+    ((equal name "xa-be-wasm-post-color-peep") (xa-be-wasm-post-color-peep (nth 0 xs)))
+    ((equal name "xa-be-wasm-post-color-peep-o") (xa-be-wasm-post-color-peep-o (nth 0 xs) (nth 1 xs)))
+    (t (error (cat "alien-compiler: no dispatch for " name)))))
+
 ;; Call the named entry with the already arity-checked argument list `xs` (direct calls keep the module free of
 ;; escaping effectful closures, so no `!dyn` taint reaches the compiler's own funcalls).
 (def- xacm-invoke ((name str) (xs (list any))) -> any (!io !fs !fs-ro !exec !net !try !jit)
@@ -281,7 +324,6 @@
     ((equal name "xa-acr-compile-a64-obj-cli") (xa-acr-compile-a64-obj-cli))
     ((equal name "xa-acr-compile-x64-obj-cli") (xa-acr-compile-x64-obj-cli))
     ((equal name "xa-obj-wasm-selftest-cli") (xa-obj-wasm-selftest-cli))
-    ((equal name "xa-be-wasm-rt-uses-outbuf-p") (xa-be-wasm-rt-uses-outbuf-p (nth 0 xs)))
     ((equal name "xa-qs-min-cells") (xa-qs-min-cells))
     ((equal name "xa-cli-verify-ir-p") (xa-cli-verify-ir-p))
     ((equal name "xa-pgo-cli-probe") (xa-pgo-cli-probe))
@@ -418,7 +460,7 @@
     ((equal name "xa-prep-delim-p") (xa-prep-delim-p (nth 0 xs) (nth 1 xs)))
     ((equal name "xa-prep-rename-sub-loop")
      (xa-prep-rename-sub-loop (nth 0 xs) (nth 1 xs) (nth 2 xs) (nth 3 xs) (nth 4 xs)))
-    (t (error (cat "alien-compiler: no dispatch for " name)))))
+    (t (xacm-invoke-wasm name xs))))
 
 ;; C `main` of object-built compilers: dispatch `--call <fn>` with the packed ELF runtime's argument conventions.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !net !try !jit)
