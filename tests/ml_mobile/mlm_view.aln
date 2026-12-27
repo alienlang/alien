@@ -22,11 +22,16 @@
                      "--file" src "--quoted-def" "xa-mlm-ops-src" "--emit-header" h "--out-obj" obj))
       (let* ((header (string-join (s/split-ws (read-file h)) " "))
              (c (string-join (s/split-ws (read-file "ext/ml_mobile/ampk_plan_ops.c")) " "))
+             (tx (string-join (s/split-ws (read-file "ext/ml_mobile/ampk_ops_text.c")) " "))
+             (fuse (cat "int64_t ampk_plan_fuse_matmul(const uint8_t *plan_base, int64_t plan_len, "
+                        "const uint8_t *m_base, int64_t m_len, int64_t first_op, int64_t idx, "
+                        "int64_t op_count, int64_t n);"))
              (need "int64_t ampk_plan_need(int64_t nb, int64_t nv);")
              (ops (cat "int64_t ampk_plan_ops(const uint8_t *plan_base, int64_t plan_len, const uint8_t *m_base, "
                        "int64_t m_len, const uint8_t *ts_base, int64_t ts_len, const uint8_t *a_base, int64_t a_len, "
                        "uint8_t *w_base, int64_t w_len, uint8_t *df_base, int64_t df_len, int64_t scratch);")))
         (if (and (s/contains header need) (s/contains c need) (s/contains header ops) (s/contains c ops)
+                 (s/contains header fuse) (s/contains tx fuse)
                  (s/contains header "int64_t ampk_view_end(int64_t off, int64_t st, int64_t w, int64_t n);")
                  (s/contains header
                    "int64_t ampk_view_hit(int64_t d, int64_t st, int64_t w, int64_t n, int64_t other);"))
@@ -98,6 +103,7 @@
       (and (s/contains dis "ampk_view_piece") (s/contains dis "ampk_view_plan") (s/contains dis "ampk_view_scratch")
            (s/contains dis "ampk_view_check") (s/contains dis "ampk_view_hit")
            (s/contains dis "ampk_plan_ops") (s/contains dis "ampk_plan_need")
+           (s/contains dis "ampk_plan_fuse_matmul")
            (s/contains dis "ampk_view_prefix") (s/contains dis "ampk_view_tail") (s/contains dis "ampk_view_tensors")
            (s/contains dis "ampk_view_end") (s/contains dis "ampk_view_memory") (s/contains dis "ret")
            (not (or (s/contains dis "x18") (s/contains dis "w18") (s/contains dis "x28") (s/contains dis "w28")
@@ -132,9 +138,9 @@
                                 (cat p "ampk_view_scratch") (cat p "ampk_view_tail") (cat p "ampk_view_tensors")))
                    (equal (s/trim (checked (list nm "-u" ops))) "")
                    (equal (s/split-ws (checked (list nm "-g" "--defined-only" "--just-symbol-name" ops)))
-                          (list (cat p "ampk_plan_need") (cat p "ampk_plan_ops")
+                          (list (cat p "ampk_plan_fuse_matmul") (cat p "ampk_plan_need") (cat p "ampk_plan_ops")
                                 (cat p "ampk_view_end") (cat p "ampk_view_hit")))
-                   (or (not apple) (and (private-exports nm obj 8) (private-exports nm ops 4)))
+                   (or (not apple) (and (private-exports nm obj 8) (private-exports nm ops 5)))
                    (or x64 (regs-ok od obj ops))) 0)
              (t (error (cat "view exports or reserved registers: " target)))))))
 
@@ -148,7 +154,8 @@
                          "--export=ampk_view_hit" "--export=ampk_view_memory"
                          "--export=ampk_view_prefix" "--export=ampk_view_tail" "--export=ampk_view_tensors"
                          "--export=ampk_view_piece" "--export=ampk_view_plan" "--export=ampk_view_scratch"
-                         "--export=ampk_plan_need" "--export=ampk_plan_ops" obj ops "-o" out))
+                         "--export=ampk_plan_fuse_matmul" "--export=ampk_plan_need" "--export=ampk_plan_ops"
+                         obj ops "-o" out))
           (let ((imports (wa/wasm-imports-of (read-file out))))
             (if (and (car imports) (null (cdr imports))) 0 (error "plan view: invalid wasm or imports")))))))
 
@@ -160,7 +167,7 @@
                 (audit cc dir "aarch64-linux-android" "aarch64-linux-android29")
                 (audit cc dir "aarch64-apple-darwin" "") (audit cc dir "aarch64-apple-ios" "")
                 (audit cc dir "aarch64-apple-ios-sim" "") (wasm dir))))
-      (if (= n 0) (print "[PASS] PLAN: 8 targets, 12 hidden leaves, no UND, x18/x28, ELF leaks or wasm imports") nil)
+      (if (= n 0) (print "[PASS] PLAN: 8 targets, 13 hidden leaves, no UND, x18/x28, ELF leaks or wasm imports") nil)
       n))
 
   ;; Move the former header and container mutants with their checks, including both product limits.

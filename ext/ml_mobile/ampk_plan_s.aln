@@ -746,7 +746,89 @@
           (let ((bad i64 (call-leaf plan_program a plan v ts m w df i scratch)))
             (if (!= bad 0) (return bad)))
           (set! i (+ i 16)))
-        (return (call-leaf plan_tight w m nb))))))
+        (return (call-leaf plan_tight w m nb))))
+
+    ;; Effective row count for buffer view mode (0=const, 1=ROWS_N, 2=ROWS_ONE), or 0 if invalid for n.
+    (def- fuse_rows ((mode i64) (vrows i64) (n i64)) -> i64
+      (return (cond ((= mode 1) n) ((and (= mode 2) (= n 1)) 1)
+                    ((and (= mode 0) (u>= vrows n)) vrows) (t 0))))
+
+    ;; Return 1 when buffer view vid fits its MEMPLAN buffer within 2^48 bytes and has row_bytes >= min_rb.
+    (def- fuse_view_ok ((plan (slice u8)) (v0 i64) (nv i64) (m (slice u8)) (nb i64)
+                        (vid i64) (n i64) (min_rb i64)) -> i64
+      (if (or (u>= vid nv) (= n 0)) (return 0))
+      (let* ((vp i64 (+ v0 (shl vid 5))) (target i64 (load-u32 plan vp))
+             (rows i64 (call-leaf fuse_rows (load-u32 plan (+ vp 4)) (load-u32 plan (+ vp 24)) n))
+             (voff i64 (load-u64 plan (+ vp 8))) (stride i64 (load-u32 plan (+ vp 16)))
+             (rb i64 (load-u32 plan (+ vp 20))) (lim i64 281474976710656))
+        (if (or (!= (bit-and target 0x80000000) 0) (u>= target nb)
+                (= rows 0) (= rb 0) (u< rb min_rb) (and (> rows 1) (= stride 0)))
+          (return 0))
+        (if (and (> rows 1) (u> (- rows 1) (udiv (- lim 1) stride))) (return 0))
+        (let* ((vend i64 (call-leaf ampk_view_end voff stride rb rows))
+               (bp i64 (+ 16 (shl target 5))) (boff i64 (load-u64 m (+ bp 8)))
+               (bsz i64 (load-u64 m (+ bp 16))))
+          (if (or (< vend 0) (u> vend bsz) (u>= boff lim) (u>= voff (- lim boff))) (return 0))
+          (return (if (< (call-leaf ampk_view_end (+ boff voff) 0 (- vend voff) 1) 0) 0 1)))))
+
+    ;; Return 1 when two validated buffer views va and vb are byte- or row-slice-disjoint.
+    (def- fuse_disjoint ((plan (slice u8)) (v0 i64) (m (slice u8)) (va i64) (vb i64) (n i64)) -> i64
+      (let* ((pa i64 (+ v0 (shl va 5))) (pb i64 (+ v0 (shl vb 5)))
+             (ta i64 (load-u32 plan pa)) (tb i64 (load-u32 plan pb))
+             (ra i64 (call-leaf fuse_rows (load-u32 plan (+ pa 4)) (load-u32 plan (+ pa 24)) n))
+             (rb i64 (call-leaf fuse_rows (load-u32 plan (+ pb 4)) (load-u32 plan (+ pb 24)) n))
+             (av i64 (load-u64 plan (+ pa 8))) (bv i64 (load-u64 plan (+ pb 8)))
+             (ast i64 (load-u32 plan (+ pa 16))) (bst i64 (load-u32 plan (+ pb 16)))
+             (aw i64 (load-u32 plan (+ pa 20))) (bw i64 (load-u32 plan (+ pb 20)))
+             (ab i64 (+ (load-u64 m (+ 24 (shl ta 5))) av))
+             (bb i64 (+ (load-u64 m (+ 24 (shl tb 5))) bv))
+             (ae i64 (+ ab (+ (* (- ra 1) ast) aw)))
+             (be i64 (+ bb (+ (* (- rb 1) bst) bw))))
+        (if (or (u<= ae bb) (u<= be ab)) (return 1))
+        (if (and (= ta tb) (= ast bst) (!= ast 0))
+          (let ((ar i64 (+ av aw)) (br i64 (+ bv bw)))
+            (if (and (u<= ar ast) (u<= br ast) (or (u<= ar bv) (u<= br av))) (return 1))))
+        (return 0)))
+
+    ;; Validate MATMUL output view ovid against tensor weight view wvid (rb >= rows*4) and input view in_vid.
+    (def- fuse_out_ok ((plan (slice u8)) (v0 i64) (nv i64) (m (slice u8)) (nb i64)
+                       (wvid i64) (ovid i64) (in_vid i64) (n i64)) -> i64
+      (if (or (u>= wvid nv) (= (shr (load-u32 plan (+ v0 (shl wvid 5))) 31) 0)) (return 0))
+      (let ((rows i64 (load-u32 plan (+ (+ v0 (shl wvid 5)) 24))))
+        (if (= (call-leaf fuse_view_ok plan v0 nv m nb ovid n (shl rows 2)) 0) (return 0))
+        (return (call-leaf fuse_disjoint plan v0 m in_vid ovid n))))
+
+    ;; Return how many consecutive MATMUL ops (1..3) starting at idx share v[1] with disjoint output spans.
+    (def ampk_plan_fuse_matmul ((plan (slice u8)) (m (slice u8)) (first_op i64) (idx i64)
+                                (op_count i64) (n i64)) -> i64
+      (if (or (< (len plan) 16) (< (len m) 16)) (return 1))
+      (let* ((np i64 (load-u32 plan 0)) (no i64 (load-u32 plan 4)) (nv i64 (load-u32 plan 8))
+             (nb i64 (load-u16 m 8)) (v0 i64 (+ 16 (shl np 4))) (o0 i64 (+ v0 (shl nv 5))))
+        (if (or (> v0 (len plan)) (> (shl nv 5) (- (len plan) v0))
+                (> (shl no 6) (- (len plan) o0)) (> (+ 16 (shl nb 5)) (len m)))
+          (return 1))
+        (if (or (u>= (- n 1) 0xffffffff) (< first_op 0) (< idx 0) (>= idx op_count)
+                (u>= first_op no) (u>= idx (- no first_op)))
+          (return 1))
+        (let* ((op0 i64 (+ o0 (shl (+ first_op idx) 6))) (in_vid i64 (load-u32 plan (+ op0 12)))
+               (out0 i64 (load-u32 plan (+ op0 16))) (out1 i64 0) (cnt i64 1) (k i64 1))
+          (if (< (at plan (+ op0 4)) 3) (return 1))
+          (if (= (call-leaf fuse_view_ok plan v0 nv m nb in_vid n 0) 0) (return 1))
+          (if (= (call-leaf fuse_out_ok plan v0 nv m nb (load-u32 plan (+ op0 8)) out0 in_vid n) 0)
+            (return 1))
+          (while (and (< k 3) (< (+ idx k) op_count) (< (+ (+ first_op idx) k) no))
+            (let* ((ok i64 (+ o0 (shl (+ (+ first_op idx) k) 6))) (ov i64 (load-u32 plan (+ ok 16))))
+              (if (or (!= (load-u16 plan ok) 6) (< (at plan (+ ok 4)) 3)
+                      (!= (load-u32 plan (+ ok 12)) in_vid))
+                (break))
+              (if (= (call-leaf fuse_out_ok plan v0 nv m nb (load-u32 plan (+ ok 8)) ov in_vid n) 0)
+                (break))
+              (if (= (call-leaf fuse_disjoint plan v0 m out0 ov n) 0) (break))
+              (if (and (= k 2) (= (call-leaf fuse_disjoint plan v0 m out1 ov n) 0)) (break))
+              (if (= k 1) (set! out1 ov)))
+            (set! cnt (+ cnt 1))
+            (set! k (+ k 1)))
+          (return cnt))))))
 
 ;; The production leaf includes the same row geometry exercised directly by the differential oracle.
 (def xa-mlm-ops-src ()

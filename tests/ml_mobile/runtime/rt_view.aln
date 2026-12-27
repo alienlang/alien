@@ -324,12 +324,101 @@
       (release a)
       ok)))
 
+;; Return how many consecutive MATMUL ops (1..3) starting at idx share v[1] with disjoint output spans.
+(extern-c fuse-matmul "ampk_plan_fuse_matmul"
+  ((plan c-ptr) (plen i64) (m c-ptr) (mlen i64) (first-op i64) (idx i64) (op-count i64) (n i64)) -> i64)
+
+;; Build one 32-byte MEMPLAN buffer entry.
+(def- fuse-buf ((id i64) (off i64) (sz i64)) -> str
+  (cat (ad/le32 id) (ad/le32 0) (ad/le64 off) (ad/le64 sz) (ad/le64 6)))
+
+;; Build one 32-byte PLAN view entry.
+(def- fuse-view ((tgt i64) (mode i64) (off i64) (st i64) (rb i64) (rows i64)) -> str
+  (cat (ad/le32 tgt) (ad/le32 mode) (ad/le64 off) (ad/le32 st) (ad/le32 rb) (ad/le32 rows) (ad/le32 0)))
+
+;; Build one 64-byte PLAN op entry with 3 view operands.
+(def- fuse-op ((op i64) (nops i64) (v0 i64) (v1 i64) (v2 i64)) -> str
+  (cat (ad/le16 op) (ad/le16 0) (ad/le32 nops) (ad/le32 v0) (ad/le32 v1) (ad/le32 v2) (ad/zeros 44)))
+
+;; Run one ampk_plan_fuse_matmul probe over byte strings plan and mp.
+(def- fuse-run ((p int) (plan str) (m int) (mp str) (fop i64) (idx i64) (cnt i64) (n i64)) -> i64 !ffi
+  (let ((pl (len plan)) (ml (len mp)))
+    (ffi-write-bytes p pl plan)
+    (ffi-write-bytes m ml mp)
+    (fuse-matmul p pl m ml fop idx cnt n)))
+
+;; Build a minimal PLAN section wrapping a list of 64-byte ops over the shared view table vs.
+(def- fuse-plan ((vs str) (nv i64) (ops (list str))) -> str
+  (let ((no (len ops)))
+    (cat (ad/le32 1) (ad/le32 no) (ad/le32 nv) (ad/le32 0)
+         (ad/le32 1) (ad/le32 0) (ad/le32 no) (ad/le32 0)
+         vs (bytes-concat ops))))
+
+;; Exercise MATMUL fusion count, disjointness, stride-slice, row-mode, arity and 48-bit overflow bounds.
+(def- fuse-limits () -> bool !ffi
+  (let* ((mp (cat (ad/le64 6144) (ad/le16 5) (ad/le16 0) (ad/le32 0)
+                  (fuse-buf 0 0 1024) (fuse-buf 1 1024 1024) (fuse-buf 2 2048 1024)
+                  (fuse-buf 3 3072 1024) (fuse-buf 4 4096 1024)))
+         (vs (cat (fuse-view 2147483648 0 0 0 0 8)
+                  (fuse-view 0 1 0 64 64 0) (fuse-view 0 1 0 32 32 0)
+                  (fuse-view 1 1 0 64 32 0) (fuse-view 2 1 0 64 32 0)
+                  (fuse-view 3 1 0 64 32 0) (fuse-view 4 1 0 64 32 0)
+                  (fuse-view 1 1 0 64 31 0) (fuse-view 0 1 0 64 32 0)
+                  (fuse-view 0 1 32 64 32 0) (fuse-view 0 1 31 64 32 0)
+                  (fuse-view 1 2 0 64 32 0) (fuse-view 2 0 0 64 32 2)))
+         (p4 (fuse-plan vs 13 (list (fuse-op 6 3 0 1 3) (fuse-op 6 3 0 1 4)
+                                    (fuse-op 6 3 0 1 5) (fuse-op 6 3 0 1 6))))
+         (p-mix (fuse-plan vs 13 (list (fuse-op 6 3 0 1 3) (fuse-op 6 3 0 1 4) (fuse-op 6 3 0 2 5))))
+         (p-op (fuse-plan vs 13 (list (fuse-op 6 3 0 1 3) (fuse-op 7 3 0 1 4))))
+         (p-n2 (fuse-plan vs 13 (list (fuse-op 6 3 0 1 3) (fuse-op 6 2 0 1 4))))
+         (p-dup (fuse-plan vs 13 (list (fuse-op 6 3 0 1 3) (fuse-op 6 3 0 1 3))))
+         (p-sm (fuse-plan vs 13 (list (fuse-op 6 3 0 1 7) (fuse-op 6 3 0 1 4))))
+         (p-in (fuse-plan vs 13 (list (fuse-op 6 3 0 1 8) (fuse-op 6 3 0 1 4))))
+         (p-nt (fuse-plan vs 13 (list (fuse-op 6 3 1 1 3) (fuse-op 6 3 0 1 4))))
+         (p-str (fuse-plan vs 13 (list (fuse-op 6 3 0 8 9) (fuse-op 6 3 0 8 4))))
+         (p-stro (fuse-plan vs 13 (list (fuse-op 6 3 0 8 10) (fuse-op 6 3 0 8 4))))
+         (p-mode (fuse-plan vs 13 (list (fuse-op 6 3 0 1 11) (fuse-op 6 3 0 1 12))))
+         (p-ovf (fuse-plan (cat (fuse-view 2147483648 0 0 0 0 8) (fuse-view 0 1 0 64 32 0)
+                                (fuse-view 1 1 0 64 32 0))
+                           3 (list (fuse-op 6 3 0 1 2) (fuse-op 6 3 0 1 2))))
+         (m-ovf (cat (ad/le64 256) (ad/le16 2) (ad/le16 0) (ad/le32 0)
+                     (fuse-buf 0 0 128) (fuse-buf 1 281474976710624 64)))
+         (p (alloc 1024)) (m (alloc 256)))
+    (if (or (= p 0) (= m 0)) (error "fuse oracle allocation failed") nil)
+    (let ((ok (and (fx= (fuse-run p p4 m mp 0 0 4 2) 3)
+                   (fx= (fuse-run p p4 m mp 0 1 4 2) 3)
+                   (fx= (fuse-run p p4 m mp 0 2 4 2) 2)
+                   (fx= (fuse-run p p4 m mp 0 3 4 2) 1)
+                   (fx= (fuse-run p p4 m mp 0 0 2 2) 2)
+                   (fx= (fuse-run p p-mix m mp 0 0 3 2) 2)
+                   (fx= (fuse-run p p-op m mp 0 0 2 2) 1)
+                   (fx= (fuse-run p p-n2 m mp 0 0 2 2) 1)
+                   (fx= (fuse-run p p-dup m mp 0 0 2 2) 1)
+                   (fx= (fuse-run p p-sm m mp 0 0 2 2) 1)
+                   (fx= (fuse-run p p-in m mp 0 0 2 2) 1)
+                   (fx= (fuse-run p p-nt m mp 0 0 2 2) 1)
+                   (fx= (fuse-run p p-str m mp 0 0 2 2) 2)
+                   (fx= (fuse-run p p-stro m mp 0 0 2 2) 1)
+                   (fx= (fuse-run p p-mode m mp 0 0 2 1) 2)
+                   (fx= (fuse-run p p-mode m mp 0 0 2 2) 1)
+                   (fx= (fuse-run p p-ovf m m-ovf 0 0 2 1) 1)
+                   (fx= (fuse-run p p4 m mp 0 0 4 0) 1)
+                   (fx= (fuse-run p p4 m mp 0 0 4 4294967296) 1)
+                   (fx= (fuse-run p p4 m mp 0 4 4 1) 1)
+                   (fx= (fuse-run p p4 m mp 1 3 4 1) 1)
+                   (fx= (fuse-run p (sub p4 0 15) m mp 0 0 4 1) 1)
+                   (fx= (fuse-run p p4 m (sub mp 0 15) 0 0 4 1) 1))))
+      (release m)
+      (release p)
+      ok)))
+
 ;; A mutant counts only when the linked executable explicitly reports a mismatch, not on a trap.
 (def xa-cli-main () -> i64 (!ffi !io)
   (let ((args (cdr (sys-argv))))
     (cond
       ((not (piece-limits args)) (print "view oracle mismatch") 1)
       (args 0)
-      ((and (tail-limits) (scratch-limits) (work-limits) (memory-limits) (limits) (records) (fuzz 100000 13849))
+      ((and (tail-limits) (scratch-limits) (work-limits) (memory-limits) (limits) (records)
+            (fuse-limits) (fuzz 100000 13849))
        (print "view oracle passed") 0)
       (t (print "view oracle mismatch") 1))))

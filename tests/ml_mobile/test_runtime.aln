@@ -1173,11 +1173,15 @@
                             (rl2 (run-expect-marker "l2-pad"
                                   "[PASS] l2-pad: Layout-2 padding rows (1..17, poisoned pad lanes) exact vs Layout-0"
                                                     (list ubin "--l2-pad")))
+                            (rdq (run-expect-marker "dequant parity"
+                                  "[PASS] dequant parity: F32/F16/Q4_K/Q6_K/Q8_0/Q4_0 layouts 0..3 and negatives exact"
+                                                    (list ubin "--dequant")))
                             (fneg (check-unit-negatives ubin dir)))
                        (if (car rs) (print (cdr rs)) nil)
                        (if (car rl1) (print (cdr rl1)) nil)
                        (if (car rl2) (print (cdr rl2)) nil)
-                       (fx+ (count-failed-runs (list rs rl1 rl2) 0) fneg)))))
+                       (if (car rdq) (print (cdr rdq)) nil)
+                       (fx+ (count-failed-runs (list rs rl1 rl2 rdq) 0) fneg)))))
             (fx+ f1 f2)))))))
 
 ;; Count nil `car` entries in a list of `(ok . out)` check results.

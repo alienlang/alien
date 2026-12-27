@@ -1,5 +1,5 @@
 ;;; tests/ml_mobile/runtime/rt_kernel_unit.aln -- Native Alien FFI unit-test harness for scalar Layout-1/Layout-2
-;;; quantization parity (--layout1, --l2-pad) and ampk_sample_core oracle/greedy-fast-path checks (--sample).
+;;; quantization parity (--layout1, --l2-pad), ampk_scalar_dequant parity (--dequant), and ampk_sample_core checks.
 ;;; Compiled natively and linked against ext/ml_mobile/*.o by tests/ml_mobile/test_runtime.aln and
 ;;; tests/tooling/run_sanitizers_test.aln (ASan/UBSan-trap/Valgrind). All C-facing buffers use exact-size libc
 ;;; calloc/free so ASan, LeakSanitizer, and Valgrind catch every 1-byte out-of-bounds read or write.
@@ -21,6 +21,9 @@
 (extern-c c-sample-core "ampk_sample_core"
   ((logits c-ptr) (vocab u32) (mask c-ptr) (hist c-ptr) (hlen u32) (pos u64)
    (scratch c-ptr) (scratch-sz u64) (s c-ptr) (out-tok c-ptr) (err c-ptr)) -> i32)
+(extern-c c-scalar-dequant "ampk_scalar_dequant"
+  ((q c-ptr) (qlen i64) (s c-ptr) (slen i64) (dst c-ptr) (dlen i64)
+   (r i64) (k i64) (dt i64) (lay i64)) -> i64)
 
 ;; Allocate an exact-size zeroed libc heap buffer for ASan/Valgrind boundary checking.
 (def- xalloc ((n i64)) -> int (!ffi)
@@ -700,11 +703,259 @@
               0)
             1))))))
 
+;; Exact IEEE-754 binary16->binary32 bits preserving sign of zero, subnormals, infinities and NaN payloads.
+(def- f16-bits-exact ((h i64)) -> i64
+  (let* ((u (fxand h 65535)) (sign (fxshl (fxand u 32768) 16)) (ax (fxand u 32767)))
+    (cond
+      ((fx= ax 0) sign)
+      ((fx>= ax 31744) (fxor sign (fxor 2139095040 (fxshl (fxand ax 1023) 13))))
+      ((fx>= ax 1024) (fxor sign (fxshl (fx+ ax 114688) 13)))
+      (t (let ((e 113) (m ax)) (f16-sub-bits sign e m))))))
+
+;; Normalize a nonzero 10-bit binary16 subnormal mantissa into binary32 bit layout.
+(def- f16-sub-bits ((sign i64) (e i64) (m i64)) -> i64
+  (if (not (fx= (fxand m 1024) 0))
+    (fxor sign (fxor (fxshl e 23) (fxshl (fxand m 1023) 13)))
+    (f16-sub-bits sign (fx- e 1) (fxshl m 1))))
+
+;; Write a 32-bit little-endian word into ptr at byte offset off.
+(def- write-u32 ((p int) (off i64) (v i64)) -> i64 !ffi
+  (ffi-write-u16 p off (fxand v 65535))
+  (ffi-write-u16 p (fx+ off 2) (fxand (fxshr v 16) 65535))
+  0)
+
+;; Fill buffer p[0..n) with deterministic byte values (LCG) and return updated rng.
+(def- fill-det-bytes ((p int) (i i64) (n i64) (rng i64)) -> i64 !ffi
+  (if (fx>= i n) rng
+    (let ((r1 (lcg32 rng)))
+      (ffi-write-u8 p i (fxand (fxshr r1 24) 255))
+      (fill-det-bytes p (fx+ i 1) n r1))))
+
+;; Compare two 32-bit float buffers element-by-element; returns 0 on bit-exact match, -1 on mismatch.
+(def- check-u32-eq ((label str) (got int) (want int) (i i64) (n i64)) -> i64 (!io !ffi)
+  (if (fx>= i n) 0
+    (let ((gb (ffi-read-u32 got (fx* i 4))) (wb (ffi-read-u32 want (fx* i 4))))
+      (if (fx= gb wb)
+        (check-u32-eq label got want (fx+ i 1) n)
+        (progn
+          (print-err (cat "[FAIL] dequant " label " idx=" (str i) " got=" (hex32 gb) " want=" (hex32 wb)))
+          -1)))))
+
+;; Test F32 raw passthrough (incl. sNaN bits) and F16 bit-exact conversion across all special classes.
+(def- dq-check-floats ((buf int) (dst int) (want int)) -> i64 (!io !ffi)
+  (let* ((f32s (list 0 2147483648 1 2139095040 4286578688 2143289345 2139095041 3212836864))
+         (f16s (list 0 32768 1 1023 1024 15360 49152 31744 64512 32257 65029 12345 45112 20000 50000 31743))
+         (nullp (ffi-null-ptr)))
+    (dq-fill-u32s buf 0 f32s)
+    (dq-fill-u16s (ffi-ptr-add buf 64) 0 f16s)
+    (dq-fill-f16-want want 0 0 f16s)
+    (let* ((rc0 (c-scalar-dequant buf 32 nullp 0 dst 16 1 4 0 0))
+           (ok0 (if (fx= rc0 0) (check-u32-eq "f32" dst (ffi-ptr-add buf 16) 0 4) -1))
+           (rc1 (c-scalar-dequant (ffi-ptr-add buf 64) 32 nullp 0 dst 32 0 8 1 0))
+           (ok1 (if (fx= rc1 0) (check-u32-eq "f16-r0" dst want 0 8) -1))
+           (_ (dq-fill-f16-want want 0 8 f16s))
+           (rc2 (c-scalar-dequant (ffi-ptr-add buf 64) 32 nullp 0 dst 32 1 8 1 0))
+           (ok2 (if (fx= rc2 0) (check-u32-eq "f16-r1" dst want 0 8) -1)))
+      (if (and (fx= ok0 0) (fx= ok1 0) (fx= ok2 0)) 0 -1))))
+
+;; Write a list of 32-bit integers sequentially into p starting at element index i.
+(def- dq-fill-u32s ((p int) (i i64) (xs (list i64))) -> i64 !ffi
+  (if (null xs) 0 (progn (write-u32 p (fx* i 4) (car xs)) (dq-fill-u32s p (fx+ i 1) (cdr xs)))))
+
+;; Write a list of 16-bit integers sequentially into p starting at element index i.
+(def- dq-fill-u16s ((p int) (i i64) (xs (list i64))) -> i64 !ffi
+  (if (null xs) 0 (progn (ffi-write-u16 p (fx* i 2) (car xs)) (dq-fill-u16s p (fx+ i 1) (cdr xs)))))
+
+;; Fill want[0..8) with exact binary32 bits of f16s[skip..skip+8).
+(def- dq-fill-f16-want ((want int) (i i64) (skip i64) (xs (list i64))) -> i64 !ffi
+  (cond
+    ((or (null xs) (fx>= i (fx+ skip 8))) 0)
+    ((fx< i skip) (dq-fill-f16-want want (fx+ i 1) skip (cdr xs)))
+    (t (write-u32 want (fx* (fx- i skip) 4) (f16-bits-exact (car xs)))
+       (dq-fill-f16-want want (fx+ i 1) skip (cdr xs)))))
+
+;; Independent Q4_K oracle for one 256-element superblock at h[hb..hb+16) and q[qb..qb+128).
+(def- dq-oracle-q4k-sb ((h int) (hb i64) (q int) (qb i64) (want int) (ob i64) (sub i64)) -> i64 !ffi
+  (if (fx>= sub 8) 0
+    (let* ((d (rn/f16-bits-to-f32 (ffi-read-u16 h hb)))
+           (dmin (rn/f16-bits-to-f32 (ffi-read-u16 h (fx+ hb 2))))
+           (p (fx+ hb sub)) (u (ffi-read-u8 h (fx+ p 4))) (v (ffi-read-u8 h (fx+ p 8)))
+           (sc (if (fx< sub 4) (fxand u 63) (fxor (fxand v 15) (fxshl (fxshr (ffi-read-u8 h p) 6) 4))))
+           (mn (if (fx< sub 4) (fxand v 63) (fxor (fxshr v 4) (fxshl (fxshr u 6) 4))))
+           (ds (rn/r32 (f64* d (f64 sc)))) (dm (rn/r32 (f64* dmin (f64 mn))))
+           (qp (fx+ qb (fxshl (fxshr sub 1) 5))) (sh (fxshl (fxand sub 1) 2)))
+      (dq-oracle-q4k-j q qp sh ds dm want (fx+ ob (fxshl sub 5)) 0)
+      (dq-oracle-q4k-sb h hb q qb want ob (fx+ sub 1)))))
+
+;; Write one 32-element Q4_K sub-block oracle output.
+(def- dq-oracle-q4k-j ((q int) (qp i64) (sh i64) (ds f64) (dm f64) (want int) (base i64) (j i64)) -> i64 !ffi
+  (if (fx>= j 32) 0
+    (let* ((qv (fxand (fxshr (ffi-read-u8 q (fx+ qp j)) sh) 15))
+           (val (rn/r32 (f64- (rn/r32 (f64* ds (f64 qv))) dm))))
+      (write-u32 want (fx* (fx+ base j) 4) (rn/f32-bits val))
+      (dq-oracle-q4k-j q qp sh ds dm want base (fx+ j 1)))))
+
+;; Independent Q6_K oracle for one 256-element superblock at h[hb..hb+18) and q[qb..qb+192).
+(def- dq-oracle-q6k-sb ((h int) (hb i64) (q int) (qb i64) (want int) (ob i64) (half i64) (l i64) (g i64)) -> i64 !ffi
+  (cond
+    ((fx>= half 2) 0)
+    ((fx>= l 32) (dq-oracle-q6k-sb h hb q qb want ob (fx+ half 1) 0 0))
+    ((fx>= g 4) (dq-oracle-q6k-sb h hb q qb want ob half (fx+ l 1) 0))
+    (t (let* ((d (rn/f16-bits-to-f32 (ffi-read-u16 h (fx+ hb 16))))
+              (ql (fx+ qb (fxshl half 6))) (qh (fx+ qb (fx+ 128 (fxshl half 5))))
+              (scb (fx+ hb (fxshl half 3)))
+              (lb (ffi-read-u8 q (fx+ ql (fx+ l (fxshl (fxand g 1) 5)))))
+              (lo4 (if (fx>= g 2) (fxshr lb 4) (fxand lb 15)))
+              (hi2 (fxand (fxshr (ffi-read-u8 q (fx+ qh l)) (fxshl g 1)) 3))
+              (qv (fx- (fxor lo4 (fxshl hi2 4)) 32))
+              (sb0 (ffi-read-u8 h (fx+ scb (fx+ (fxshr l 4) (fxshl g 1)))))
+              (sb (if (fx>= sb0 128) (fx- sb0 256) sb0))
+              (val (rn/r32 (f64* (rn/r32 (f64* d (f64 sb))) (f64 qv)))))
+         (write-u32 want (fx* (fx+ ob (fx+ (fxshl half 7) (fx+ l (fxshl g 5)))) 4) (rn/f32-bits val))
+         (dq-oracle-q6k-sb h hb q qb want ob half l (fx+ g 1))))))
+
+;; Test Q4_K (dt=12) and Q6_K (dt=14) across layouts 0 and 3 for k=512 (2 superblocks), row r=1.
+(def- dq-check-kquant ((raw int) (ql3 int) (hl3 int) (dst int) (want int)) -> i64 (!io !ffi)
+  (let* ((r1 (fill-det-bytes raw 0 840 1337))
+         (_ (fill-det-bytes raw 840 840 r1)))
+    ;; Set finite positive/negative scales at row-1 Q4_K (288, 432) and Q6_K (1468, 1678) headers.
+    (ffi-write-u16 raw 288 14336) (ffi-write-u16 raw 290 13312)
+    (ffi-write-u16 raw 432 47104) (ffi-write-u16 raw 434 14080)
+    (ffi-write-u16 raw 1468 13824) (ffi-write-u16 raw 1678 46592)
+    ;; Split L0 into L3 (Q4_K: 4 sbs x (16+128), Q6_K: 4 sbs x (192+18)).
+    (dq-split-k raw 0 144 16 128 hl3 ql3 0 4 0)
+    (dq-split-k raw 840 210 18 192 (ffi-ptr-add hl3 64) (ffi-ptr-add ql3 512) 192 4 0)
+    (dq-oracle-q4k-sb raw 288 raw 304 want 0 0)
+    (dq-oracle-q4k-sb raw 432 raw 448 want 256 0)
+    (let* ((nullp (ffi-null-ptr))
+           (c0 (c-scalar-dequant raw 576 nullp 0 dst 2048 1 512 12 0))
+           (o0 (if (fx= c0 0) (check-u32-eq "q4k-l0" dst want 0 512) -1))
+           (c1 (c-scalar-dequant ql3 512 hl3 64 dst 2048 1 512 12 3))
+           (o1 (if (fx= c1 0) (check-u32-eq "q4k-l3" dst want 0 512) -1))
+           (_ (dq-oracle-q6k-sb raw 1452 raw 1260 want 0 0 0 0))
+           (_ (dq-oracle-q6k-sb raw 1662 raw 1470 want 256 0 0 0))
+           (c2 (c-scalar-dequant (ffi-ptr-add raw 840) 840 nullp 0 dst 2048 1 512 14 0))
+           (o2 (if (fx= c2 0) (check-u32-eq "q6k-l0" dst want 0 512) -1))
+           (c3 (c-scalar-dequant (ffi-ptr-add ql3 512) 768 (ffi-ptr-add hl3 64) 72 dst 2048 1 512 14 3))
+           (o3 (if (fx= c3 0) (check-u32-eq "q6k-l3" dst want 0 512) -1)))
+      (if (and (fx= o0 0) (fx= o1 0) (fx= o2 0) (fx= o3 0)) 0 -1))))
+
+;; Split n L0 K-quant superblocks into L3 header and quant arrays (hoff=0 for Q4_K, 192 for Q6_K).
+(def- dq-split-k ((src int) (base i64) (bsz i64) (hb i64) (qb i64) (ho int) (qo int) (hoff i64) (n i64) (i i64))
+  -> i64 !ffi
+  (if (fx>= i n) 0
+    (let ((sb (fx+ base (fx* i bsz))) (qoff (if (fx= hoff 0) hb 0)))
+      (dq-copy-b src (fx+ sb hoff) ho (fx* i hb) 0 hb)
+      (dq-copy-b src (fx+ sb qoff) qo (fx* i qb) 0 qb)
+      (dq-split-k src base bsz hb qb ho qo hoff n (fx+ i 1)))))
+
+;; Copy n bytes from src[so..so+n) to dst[do..do+n).
+(def- dq-copy-b ((src int) (so i64) (dst int) (do i64) (j i64) (n i64)) -> i64 !ffi
+  (if (fx>= j n) 0
+    (progn (ffi-write-u8 dst (fx+ do j) (ffi-read-u8 src (fx+ so j))) (dq-copy-b src so dst do (fx+ j 1) n))))
+
+;; Pack L0 Q4_0/Q8_0 (rows=10, nb=2) into L1 (R=4, C=qb) and L2 (R=8, C=8) with XOR mask xmask.
+(def- dq-pack-q ((w0 int) (wq int) (ws int) (rf i64) (cw i64) (qb i64) (bb i64) (xm i64)
+                 (rg i64) (b i64) (ch i64) (lane i64)) -> i64 !ffi
+  (let ((nrg (fx/ (fx+ 9 rf) rf)) (nch (fx/ qb cw)))
+    (cond
+      ((fx>= rg nrg) 0)
+      ((fx>= b 2) (dq-pack-q w0 wq ws rf cw qb bb xm (fx+ rg 1) 0 0 0))
+      ((fx>= ch nch) (dq-pack-q w0 wq ws rf cw qb bb xm rg (fx+ b 1) 0 0))
+      ((fx>= lane rf) (dq-pack-q w0 wq ws rf cw qb bb xm rg b (fx+ ch 1) 0))
+      (t (let* ((r (fx+ (fx* rg rf) lane)) (gblk (fx+ (fx* rg 2) b))
+                (qdst (fx* (fx+ (fx* gblk (fx* nch rf)) (fx+ (fx* ch rf) lane)) cw))
+                (sdst (fx* (fx+ (fx* gblk rf) lane) 2)))
+           (if (fx< r 10)
+             (let ((src (fx* (fx+ (fx* r 2) b) bb)))
+               (if (fx= ch 0) (ffi-write-u16 ws sdst (ffi-read-u16 w0 src)) 0)
+               (dq-copy-xor w0 (fx+ src (fx+ 2 (fx* ch cw))) wq qdst xm 0 cw))
+             0)
+           (dq-pack-q w0 wq ws rf cw qb bb xm rg b ch (fx+ lane 1)))))))
+
+;; Copy n bytes from src[so..so+n) to dst[do..do+n) XORing each byte with xm.
+(def- dq-copy-xor ((src int) (so i64) (dst int) (do i64) (xm i64) (j i64) (n i64)) -> i64 !ffi
+  (if (fx>= j n) 0
+    (progn
+      (ffi-write-u8 dst (fx+ do j) (fxxor (ffi-read-u8 src (fx+ so j)) xm))
+      (dq-copy-xor src so dst do xm (fx+ j 1) n))))
+
+;; Verify rows [0,3,4,7,8,9] across L0, L1, L2 for Q4_0 (dt=2) or Q8_0 (dt=8) (rows=10, nb=2, k=64).
+(def- dq-check-q-rows ((lbl str) (w0 int) (wq1 int) (ws1 int) (wq2 int) (ws2 int)
+                       (dst int) (want int) (dt i64) (qb i64) (bb i64) (rs (list i64))) -> i64 (!io !ffi)
+  (if (null rs) 0
+    (let* ((r (car rs)) (w0-sz (fx* 20 bb)) (q1-sz (fx* 24 qb)) (q2-sz (fx* 32 qb))
+           (c0 (c-scalar-dequant w0 w0-sz (ffi-null-ptr) 0 want 256 r 64 dt 0))
+           (c1 (c-scalar-dequant wq1 q1-sz ws1 48 dst 256 r 64 dt 1))
+           (o1 (if (and (fx= c0 0) (fx= c1 0)) (check-u32-eq (cat lbl "-l1-r" (str r)) dst want 0 64) -1))
+           (c2 (c-scalar-dequant wq2 q2-sz ws2 64 dst 256 r 64 dt 2))
+           (o2 (if (fx= c2 0) (check-u32-eq (cat lbl "-l2-r" (str r)) dst want 0 64) -1)))
+      (if (and (fx= o1 0) (fx= o2 0))
+        (dq-check-q-rows lbl w0 wq1 ws1 wq2 ws2 dst want dt qb bb (cdr rs))
+        -1))))
+
+;; Verify Q4_0 and Q8_0 L0==L1==L2 across partial tail row-groups plus negative error codes.
+(def- dq-check-q-and-neg ((w0 int) (wq1 int) (ws1 int) (wq2 int) (ws2 int) (dst int) (want int)) -> i64 (!io !ffi)
+  (let* ((rs (list 0 3 4 7 8 9)) (np (ffi-null-ptr))
+         (_ (fill-l1-grid w0 wq1 ws1 0 0 10 2 16 18 136 999))
+         (_ (dq-pack-q w0 wq2 ws2 8 8 16 18 136 0 0 0 0))
+         (o4 (dq-check-q-rows "q4_0" w0 wq1 ws1 wq2 ws2 dst want 2 16 18 rs))
+         (_ (fill-l1-grid w0 wq1 ws1 0 0 10 2 32 34 0 1999))
+         (_ (dq-pack-q w0 wq2 ws2 8 8 32 34 0 0 0 0 0))
+         (o8 (if (fx= o4 0) (dq-check-q-rows "q8_0" w0 wq1 ws1 wq2 ws2 dst want 8 32 34 rs) -1))
+         (neg-ok (and (fx= (c-scalar-dequant np 0 np 0 dst 16 0 4 3 0) 4)
+                      (fx= (c-scalar-dequant np 0 np 0 dst 16 0 4 0 1) 4)
+                      (fx= (c-scalar-dequant np 0 np 0 dst 16 0 4 1 2) 4)
+                      (fx= (c-scalar-dequant np 0 np 0 dst 128 0 32 12 1) 4)
+                      (fx= (c-scalar-dequant np 0 np 0 dst 128 0 32 12 0) 4)
+                      (fx= (c-scalar-dequant np 0 np 0 dst 128 0 32 14 2) 4)
+                      (fx= (c-scalar-dequant np 0 np 0 dst 64 0 16 8 0) 4)
+                      (fx= (c-scalar-dequant np 0 np 0 dst 64 0 16 2 3) 4)
+                      (fx= (c-scalar-dequant np 0 np 0 dst 16 -1 4 0 0) 1)
+                      (fx= (c-scalar-dequant np 0 np 0 dst 16 0 -1 0 0) 1)
+                      (fx= (c-scalar-dequant np 0 np 0 dst 16 0 536870912 0 0) 1)
+                      (fx= (c-scalar-dequant np 0 np 0 dst 15 0 4 0 0) 1))))
+    (if (and (fx= o8 0) neg-ok) 0 (progn (print-err "[FAIL] dequant q4/q8 or negative check") -1))))
+
+;; --dequant mode: verify ampk_scalar_dequant across all 6 dtypes, layouts 0..3, specials and negatives.
+(def- run-dequant () -> i64 (!io !ffi)
+  (let* ((buf (xalloc 1680))
+         (ql3 (xalloc 1280))
+         (hl3 (xalloc 136))
+         (dst (xalloc 2048))
+         (want (xalloc 2048))
+         (wq1 (xalloc 768))
+         (ws1 (xalloc 48))
+         (wq2 (xalloc 1024))
+         (ws2 (xalloc 64))
+         (ok
+           (cond
+             ((or (= buf 0) (= ql3 0) (= hl3 0) (= dst 0) (= want 0)
+                  (= wq1 0) (= ws1 0) (= wq2 0) (= ws2 0))
+              -1)
+             ((and (fx= (dq-check-floats buf dst want) 0)
+                   (fx= (dq-check-kquant buf ql3 hl3 dst want) 0)
+                   (fx= (dq-check-q-and-neg buf wq1 ws1 wq2 ws2 dst want) 0))
+              0)
+             (t -1))))
+    (xfree ws2)
+    (xfree wq2)
+    (xfree ws1)
+    (xfree wq1)
+    (xfree want)
+    (xfree dst)
+    (xfree hl3)
+    (xfree ql3)
+    (xfree buf)
+    (if (fx= ok 0)
+      (progn (print "[PASS] dequant parity: F32/F16/Q4_K/Q6_K/Q8_0/Q4_0 layouts 0..3 and negatives exact") 0)
+      1)))
+
 ;; Print CLI usage and return exit status 2.
 (def- print-usage () -> i64 (!io)
-  (progn (print-err "usage: rt_kernel_unit --layout1 | --l2-pad | --sample <sampler_vectors.txt>") 2))
+  (progn (print-err "usage: rt_kernel_unit --layout1 | --l2-pad | --dequant | --sample <sampler_vectors.txt>") 2))
 
-;; Entry point dispatching strictly on --layout1, --l2-pad, or --sample <path>.
+;; Entry point dispatching strictly on --layout1, --l2-pad, --dequant, or --sample <path>.
 (def xa-cli-main () -> i64 (!io !fs-ro !ffi)
   (let* ((args (sys-argv))
          (n (len args)))
@@ -714,5 +965,6 @@
         (cond
           ((equal a1 "--layout1") (if (fx= n 2) (run-layout1) (print-usage)))
           ((equal a1 "--l2-pad") (if (fx= n 2) (run-l2-pad) (print-usage)))
+          ((equal a1 "--dequant") (if (fx= n 2) (run-dequant) (print-usage)))
           ((equal a1 "--sample") (if (fx= n 3) (run-sample (at args 2)) (print-usage)))
           (t (print-usage)))))))
