@@ -596,15 +596,6 @@
   (def v15-usp-get ((ps (list (pair str str))) (k str)) -> (? str)
     (cond ((null ps) nil) ((equal (car (car ps)) k) (cdr (car ps))) (t (v15-usp-get (cdr ps) k))))
   (def v15-usp-has ((ps (list (pair str str))) (k str)) -> bool (not (null (v15-usp-get ps k))))
-  (def- usp-del-go ((ps (list (pair str str))) (k str) (acc (list (pair str str)))) -> (list (pair str str))
-    (if (null ps) (reverse acc)
-      (usp-del-go (cdr ps) k (if (equal (car (car ps)) k) acc (cons (car ps) acc)))))
-  (def- v15-usp-delete ((ps (list (pair str str))) (k str)) -> (list (pair str str))
-    (usp-del-go ps k nil))
-  (def- v15-usp-append ((ps (list (pair str str))) (k str) (v str)) -> (list (pair str str))
-    (if (or (fx>= (len ps) (V15-MAX-USP-PARAMS)) (fx> (fx+ (len k) (len v)) 512))
-      ps
-      (reverse (cons (cons k v) (reverse ps)))))
   (def- usp-set-go ((ps (list (pair str str))) (k str) (v str) (done bool) (acc (list (pair str str)))) -> (list (pair str str))
     (if (null ps)
       (reverse

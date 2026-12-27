@@ -14,12 +14,7 @@
   (import browser.js_dom_v11 :as d11)
   (import browser.verify_sec :as vs)
   ;; --- V14 Verified Hard Security & Resource Caps ---
-  (def- V14-MAX-CREATED-NODES () -> i64 256)
   (def- V14-MAX-TREE-DEPTH () -> i64 32)
-  (def- V14-MAX-STYLE-PROPS () -> i64 64)
-  (def- V14-MAX-TEXT-BYTES () -> i64 8192)
-  (def- V14-MAX-PROMISES () -> i64 64)
-  (def- V14-MAX-COLL-ENTRIES () -> i64 256)
   ;; Out-of-line monomorphic `(map str d11/JsDomNode)` membership check.
   (def- dm-h ((m (map str d11/JsDomNode)) (k str)) -> bool (if (fx< (len k) 0) (dm-h m k) (has m k)))
   ;; Out-of-line monomorphic `(map str d11/JsDomNode)` read helper.
