@@ -877,6 +877,7 @@ ifdef DARWIN_HOST
 # On a macOS Apple Silicon host: the native host checks, then the Apple Phase 2B suite with --no-skip against the real
 # SDK (SDKROOT defaults to `xcrun --show-sdk-path`).
 test-mt: build/alien-compiler build/alien build/alien-run build/alien-link build/alien-test build/alien-ir-verify build/alien-air-eval build/xa_eval_all.aln
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" $(subst 120,300,$(TIMEOUT_120)) build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/toolchain/win64_test_lsp_doc_parity_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" $(TIMEOUT_120) build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/platforms/macos_host_test.aln --no-skip
 	@set -eu; $(SCRIPT_CACHE_SH); if [ -z "$${SDKROOT:-}" ]; then SDKROOT=$$(xcrun --show-sdk-path 2>/dev/null || true); export SDKROOT; fi; \
 	PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/platforms/phase2b_apple_test.aln --no-skip
@@ -909,7 +910,8 @@ test-darwin-full:
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" $(TIMEOUT_120) build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/platforms/p11_mt_gpu_fp16_wasm_test.aln
 else
 test-mt: build/alien-compiler $(SELFTEST_COMPILER_DEP) build/alien build/alien-run build/alien-fmt build/alien-pkg build/alien-eval build/alien-ir-verify build/alien-lean build/xa_compiler_all.aln build/xa_fmt_all.aln \
-		build/alien-verify build/alien-render build/alien-link build/alien-air-eval
+		build/alien-verify build/alien-render build/alien-link build/alien-air-eval build/alien-test
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" $(subst 120,300,$(TIMEOUT_120)) build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/toolchain/win64_test_lsp_doc_parity_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 300 build/alien-run --lib-dir lib tests/multi_target/toolchain/win64_cache_pkg_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 120 build/alien-run --lib-dir lib tools/scripts/mt-swarm.aln selftest
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 120 build/alien-run --lib-dir lib tests/multi_target/mt_fuzz_oracle.aln --seed 42 --iters 2

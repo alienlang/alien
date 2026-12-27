@@ -1,0 +1,828 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; tests/multi_target/toolchain/win64_test_lsp_doc_parity_test.aln -- alien-lsp and alien-test on Windows paths
+;;; Check portable LSP URI, positions, edits and hover documentation, then exercise native CLI binaries under Wine.
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target \
+;;;          tests/multi_target/toolchain/win64_test_lsp_doc_parity_test.aln [--no-skip]
+;;; Env: WIN64_RUN and WIN64_LINK can name Wine and a linker wrapper (arguments: OBJ EXE). Otherwise wine and lld-link
+;;; (LLD_LINK) on PATH are used with the import libraries in WIN64_IMPORT_LIBS, as in win64_stock_live_test.aln.
+;;; WINEPREFIX, when set and not empty, is used as it is and its server keeps running; it gains a drive and a share for the
+;;; run, and is refused before Wine starts when its `dosdevices` or `unc` is a link. An entry that cannot be taken back
+;;; afterwards fails the suite by name. Otherwise a private prefix is made and its server must stop. A missing tool is a
+;;; visible skip, and a failure with --no-skip, ALIEN_REQUIRE_WINE=1 or ALIEN_NO_SKIP=1. Hosted CI has no Wine: with
+;;; CI=true and neither WIN64_RUN nor wine on PATH, ALIEN_NO_SKIP=1 leaves the skips visible.
+
+(import devtools.lsp :as lsp)
+(import devtools.lsp_util :as lu)
+(import result :as r)
+(import sh :as sh)
+(import str :as s)
+(import mt_test_helpers :only (all-substrs-p count-substr env-nonempty tally3-check tally3-skip which-or-empty))
+
+;; UTF-8 bytes for one supplementary-plane character (two UTF-16 code units).
+(def- emoji () -> str
+  (cat (bytes-byte 240) (bytes-byte 159) (bytes-byte 152) (bytes-byte 128)))
+
+;; Buffer URI with a drive letter and percent escapes emitted by editor clients.
+(def- doc-uri () -> str "file:///C%3A/Work%20Tree/demo%23%25.aln")
+
+;; Checks that a Windows session decodes uri to path.
+(def- decodes-p ((uri str) (path str)) -> bool
+  (equal (lu/decode-file-uri uri t) (r/Ok path)))
+
+;; The URI codec should accept either drive-letter spelling with the same result.
+(def- drive-uri-p () -> bool
+  (and (decodes-p "file:///C%3A/Work%20Tree/demo.aln" "C:/Work Tree/demo.aln")
+       (decodes-p "file:///C:/Work%20Tree/demo.aln" "C:/Work Tree/demo.aln")
+       (decodes-p "file:///c:/" "c:/")
+       (equal (lsp/uri-to-path "file:///C:/x") (r/Ok "/C:/x"))))
+
+;; Drive paths use one canonical URI with either kind of input separator.
+(def- drive-path-uri-p () -> bool
+  (let ((uri "file:///C:/Work%20Tree/demo.aln"))
+    (and (equal (lu/path-to-uri-u "C:\\Work Tree\\demo.aln" t) uri)
+         (equal (lu/path-to-uri-u "C:/Work Tree/demo.aln" t) uri)
+         (equal (lu/path-to-uri-u "Z:\\" t) "file:///Z:/"))))
+
+;; Assert the local POSIX representation and percent-decoding of non-ASCII bytes.
+(def- posix-uri-p () -> bool
+  (let* ((p (cat "/tmp/space dir/" (emoji) "#%.aln"))
+         (uri (lsp/path-to-uri p)))
+    (and (equal uri "file:///tmp/space%20dir/%F0%9F%98%80%23%25.aln")
+         (equal (lsp/uri-to-path uri) (r/Ok p)))))
+
+;; Invalid escapes, streams and non-local paths must stay rejected for drive URIs too.
+(def- refused-p ((uris (list str))) -> bool
+  (or (null uris) (and (r/err-p (lu/decode-file-uri (car uris) t)) (refused-p (cdr uris)))))
+
+(def- bad-uris-p () -> bool
+  (and (refused-p (list "file:///C:/a%2Fb" "file:///C:/a%00b" "file:///C:/a/%2e%2e/b" "file:///C:/a%5C..%5Cb" "file:///C:/a%3Ab" "file://remote/C:/a"))
+       (r/err-p (lsp/uri-to-path "file://remote/C:/a"))))
+
+;; Positions use bytes in UTF-8 and code units in UTF-16 and clamp at end-of-line.
+(def- positions-p () -> bool
+  (let* ((text (cat "a" (emoji) "b\r\nc\r\nd"))
+         (ls (lsp/line-starts text)))
+    (and (equal (lsp/offset-to-pos text ls 5 16) (cons 0 3))
+         (equal (lsp/offset-to-pos text ls 5 8) (cons 0 5))
+         (equal (lsp/offset-to-pos text ls 8 16) (cons 1 0))
+         (fx= (lsp/pos-to-offset text ls 0 3 16) 5)
+         (fx= (lsp/pos-to-offset text ls 0 5 8) 5)
+         (fx= (lsp/pos-to-offset text ls 0 99 16) 6)
+         (fx= (lsp/pos-to-offset text ls 2 0 8) 11))))
+
+;; Both bytes of CRLF represent the same end position, including during incremental span conversion.
+(def- crlf-boundary-p ((enc i64)) -> bool
+  (let* ((text "a\r\nb")
+         (ls (lsp/line-starts text))
+         (end (cons 0 1))
+         (start (lu/span-pos-step text ls 1 enc (cons 0 (cons 0 0))))
+         (lf (lu/span-pos-step text ls 2 enc start)))
+    (and (equal (lsp/offset-to-pos text ls 1 enc) end)
+         (equal (lsp/offset-to-pos text ls 2 enc) end)
+         (equal (lsp/offset-to-pos text ls 3 enc) (cons 1 0))
+         (equal (cdr lf) end)
+         (equal (cdr (lu/span-pos-step text ls 3 enc lf)) (cons 1 0))
+         (fx= (lsp/pos-to-offset text ls 0 1 enc) 1)
+         (fx= (lsp/pos-to-offset text ls 0 2 enc) 1)
+         (fx= (lsp/pos-to-offset text ls 1 0 enc) 3))))
+
+;; Frame a request or a notification for the production JSON-RPC dispatcher.
+(def- msg ((id str) (method str) (params str)) -> str
+  (lsp/frame-encode
+    (cat "{\"jsonrpc\":\"2.0\"," (if (equal id "") "" (cat "\"id\":" id ","))
+         "\"method\":\"" method "\",\"params\":" params "}")))
+
+;; A Windows workspace can use a network share. POSIX keeps its local-authority rules.
+(def- unc-uri-p () -> bool
+  (let* ((uri "file://server/share/demo.aln")
+         (init (msg "1" "initialize" (cat "{\"rootUri\":" (lsp/json-quote uri) "}")))
+         (srv (lsp/server-new))
+         (win (lsp/out-srv (lsp/session-run (lsp/server-with-windows srv t) init)))
+         (posix (lsp/out-srv (lsp/session-run srv init))))
+    (and (equal (lsp/server-root win) "//server/share/demo.aln")
+         (equal (lsp/server-root posix) "")
+         (decodes-p "file://localhost/share/demo.aln" "//localhost/share/demo.aln")
+         (decodes-p "file://wsl$/Ubuntu/demo.aln" "//wsl$/Ubuntu/demo.aln")
+         (equal (lu/path-to-uri-u "\\\\server\\share\\demo.aln" t) uri)
+         (r/err-p (lu/decode-file-uri "file://user@server/share/demo.aln" t))
+         (r/err-p (lu/decode-file-uri "file://server/share/%2e%2e/demo.aln" t)))))
+
+;; A two-line CRLF docblock, with a character whose width differs by encoding.
+(def- source-text () -> str
+  (cat ";; A" (emoji) "B.\r\n;; Second line.\r\n(def demo () 42)\r\n"))
+
+;; The first edit replaces B, and the second edits a later line in the changed buffer.
+(def- session-input ((enc str) (first i64)) -> str
+  (let ((u (lsp/json-quote (doc-uri))))
+    (cat (msg "1" "initialize" (cat "{\"rootUri\":\"file:///C%3A/Work%20Tree\","
+                                   "\"capabilities\":{\"general\":{\"positionEncodings\":[\"" enc "\"]}},"
+                                   "\"initializationOptions\":{\"checkOnChange\":false}}"))
+         (msg "" "textDocument/didOpen"
+           (cat "{\"textDocument\":{\"uri\":" u ",\"version\":1,\"text\":" (lsp/json-quote (source-text)) "}}"))
+         (msg "" "textDocument/didChange"
+           (cat "{\"textDocument\":{\"uri\":" u ",\"version\":2},\"contentChanges\":["
+                "{\"range\":{\"start\":{\"line\":0,\"character\":" (str first)
+                "},\"end\":{\"line\":0,\"character\":" (str (fx+ first 1)) "}},\"text\":\"BC\"},"
+                "{\"range\":{\"start\":{\"line\":1,\"character\":3},\"end\":{\"line\":1,\"character\":9}},\"text\":\"Changed\"}]}"))
+         (msg "2" "textDocument/hover"
+           (cat "{\"textDocument\":{\"uri\":" u "},\"position\":{\"line\":2,\"character\":6}}"))
+         (msg "3" "shutdown" "null")
+         (msg "" "exit" "null"))))
+
+;; Markdown should preserve both edited comments and omit CR bytes.
+(def- hover-p ((out str) (enc str)) -> bool
+  (and (s/contains out (cat "\"positionEncoding\":\"" enc "\""))
+       (s/contains out "\"kind\":\"markdown\"")
+       (s/contains out (cat "A" (emoji) "BC.\\nChanged line."))
+       (not (s/contains out "\\r"))
+       (s/contains out "\"id\":3,\"result\":null")))
+
+;; Exact CRLF buffer and resulting hover output under one negotiated encoding.
+(def- edits-p ((enc str) (first i64)) -> bool
+  (let* ((out (lsp/session-run (lsp/server-with-windows (lsp/server-new) t) (session-input enc first)))
+         (text (lsp/server-doc-text (lsp/out-srv out) (doc-uri))))
+    (and (equal text (cat ";; A" (emoji) "BC.\r\n;; Changed line.\r\n(def demo () 42)\r\n"))
+         (hover-p (string-join (lsp/out-msgs out) "\n") enc))))
+
+;; Walks to a parent directory end at the drive or share, and a file name never keeps a stream.
+(def- windows-dirs-p () -> bool
+  (and (equal (lu/windows-parent "C:/bin/alien-lsp.exe") "C:/bin")
+       (equal (lu/windows-parent "C:/bin") "C:/")
+       (equal (lu/windows-parent "C:/") "")
+       (equal (lu/windows-parent "\\\\server\\share\\bin") "//server/share")
+       (equal (lu/windows-parent "//server/share") "")
+       (equal (lu/windows-absolute "a.aln" "C:\\w") "C:/w/a.aln")
+       (equal (lu/windows-absolute "C:\\w\\a.aln:stream" "C:\\w") "")
+       (equal (lu/windows-absolute "ab:stream" "C:\\w") "")))
+
+;; True for the value of a switched-on environment variable.
+(def- on-p ((v str)) -> bool (not (or (equal v "") (equal v "0") (equal v "false"))))
+
+;; True when a skip must fail the suite. Hosted CI sets CI=true, and run-mt-ci sets ALIEN_NO_SKIP for all suites, but there
+;; is no Wine (`wine` is the one that the checks would run, or ""); only --no-skip (`flag`) and ALIEN_REQUIRE_WINE demand it.
+(def- strict-p ((flag bool) (require str) (no-skip str) (ci str) (wine str)) -> bool
+  (or flag (on-p require) (and (on-p no-skip) (not (and (equal ci "true") (equal wine ""))))))
+
+;; The skip policy, one line for each way to run the suite.
+(def- skip-policy-p () -> bool
+  (and (not (strict-p nil "" "" "" ""))
+       (not (strict-p nil "" "" "1" ""))
+       (not (strict-p nil "" "" "true" ""))
+       (strict-p nil "" "1" "1" "")
+       (not (strict-p nil "" "1" "true" ""))
+       (not (strict-p nil "0" "0" "" ""))
+       (strict-p nil "" "1" "" "")
+       (strict-p nil "" "1" "true" "/opt/wine")
+       (strict-p nil "1" "0" "1" "")
+       (strict-p t "" "0" "true" "")))
+
+;; The same pure assertions run on the host and in the linked Win64 child.
+(def- logic () -> (list i64) !io
+  (let* ((u (tally3-check (list 0 0 0) "drive URI with literal and escaped colon" (drive-uri-p)))
+         (d (tally3-check u "canonical URI from both Windows separators" (drive-path-uri-p)))
+         (p (tally3-check d "POSIX URI with UTF-8 and punctuation" (posix-uri-p)))
+         (b (tally3-check p "malformed and non-local file URIs rejected" (bad-uris-p)))
+         (n (tally3-check b "Windows UNC URI and POSIX authority policy" (unc-uri-p)))
+         (l (tally3-check n "CRLF byte and code-unit positions" (positions-p)))
+         (c8 (tally3-check l "UTF-8 CRLF boundary clamps both ways" (crlf-boundary-p 8)))
+         (c16 (tally3-check c8 "UTF-16 CRLF boundary clamps both ways" (crlf-boundary-p 16)))
+         (w (tally3-check c16 "Windows parent directories and streams" (windows-dirs-p)))
+         (k (tally3-check w "skip policy of hosts without Wine" (skip-policy-p)))
+         (e (tally3-check k "UTF-16 incremental edits and CRLF hover markdown" (edits-p "utf-16" 6))))
+    (tally3-check e "UTF-8 incremental edits and CRLF hover markdown" (edits-p "utf-8" 8))))
+
+;; Resolve an override or executable on PATH. An invalid explicit override fails at execution.
+(def- tool ((var str) (name str)) -> str (!fs-ro !exec !try)
+  (let ((v (sh/getenv-or var "")))
+    (if (not (equal v "")) v
+      (let ((p (sh/which name))) (if (stringp p) p "")))))
+
+;; The timeout program, or Homebrew's gtimeout; "" when neither is installed, as on stock macOS.
+(def- timeout-tool () -> str (!fs-ro !exec)
+  (let ((t0 (which-or-empty "timeout"))) (if (equal t0 "") (which-or-empty "gtimeout") t0)))
+
+;; argv under a limit of `secs` seconds where timeout-tool finds a program for it. It ends every process that argv started.
+(def- limited-to ((secs str) (argv (list str))) -> (list str) (!fs-ro !exec)
+  (let ((limit (timeout-tool))) (if (equal limit "") argv (append (list limit "-k" "2" secs) argv))))
+
+;; argv under the time limit of one check.
+(def- limited ((argv (list str))) -> (list str) (!fs-ro !exec) (limited-to "90" argv))
+
+;; Require both the expected process status and a substring of its output.
+(def- command-check ((st (list i64)) (label str) (argv (list str)) (rc i64) (marker str)) -> (list i64) (!io !fs-ro !exec)
+  (let* ((o (sh/exec-cmd (limited argv) ""))
+         (text (cat (at o 1) (at o 2)))
+         (ok (and (fx= (at o 0) rc) (s/contains text marker))))
+    (if ok nil (print (cat "    exit " (str (at o 0)) ", expected " (str rc) "\n" text)))
+    (tally3-check st label ok)))
+
+;; Check the same validation paths through the actual alien-test executable.
+(def- runner-args ((st (list i64)) (host str) (argv (list str))) -> (list i64) (!io !fs-ro !exec)
+  (let* ((p (command-check st (cat host " rejects a nonnumeric phase filter")
+              (append argv (list "--only" "0x")) 2 "--only expects a phase number"))
+         (d (command-check p (cat host " rejects a duplicate phase")
+              (append argv (list "--phases" "0,0")) 2 "contains duplicate phase 0"))
+         (c (command-check d (cat host " rejects conflicting phase selectors")
+              (append argv (list "--only" "0" "--phases" "1")) 2 "--only and --phases cannot be combined")))
+    (command-check c (cat host " rejects zero workers") (append argv (list "--jobs" "0")) 2 "--jobs expects an integer")))
+
+;; Replays two live sessions through the host CLI with a spaced filename.
+(def- host-replay ((st (list i64)) (dir str) (argv (list str))) -> (list i64) (!io !fs !exec)
+  (let ((p (cat dir "/request file.lsp")))
+    (write-file p (session-input "utf-16" 6))
+    (let ((u (command-check st "host LSP replays UTF-16 CRLF edits"
+               (append argv (list "--replay" p)) 0 (cat "A" (emoji) "BC.\\nChanged line."))))
+      (write-file p (session-input "utf-8" 8))
+      (command-check u "host LSP replays UTF-8 CRLF edits"
+        (append argv (list "--replay" p)) 0 (cat "A" (emoji) "BC.\\nChanged line.")))))
+
+;; A file as work directory must fail without altering the existing file.
+(def- host-work-dir ((st (list i64)) (dir str) (argv (list str))) -> (list i64) (!io !fs !exec)
+  (let ((p (cat dir "/work dir")))
+    (write-file p "existing contents\n")
+    (let ((a (command-check st "host alien-test reports scratch creation failure"
+               (append argv (list "--only" "0" "--work-dir" p)) 1 "Could not create private temp dir")))
+      (tally3-check a "host alien-test preserves an existing work path" (equal (read-file p) "existing contents\n")))))
+
+;; Run the suites in d through run-mt-ci --no-skip with `env`; `skips` says whether a skip may stay visible.
+(def- mt-ci-check ((st (list i64)) (d str) (label str) (env (list str)) (skips bool)) -> (list i64) (!io !fs-ro !exec)
+  (command-check st (cat "run-mt-ci --no-skip " (if skips "keeps a skip visible " "fails for a skip ") label)
+    (append (cons "env" (cons "ALIEN_REQUIRE_WINE=" env)) (list "./build/alien-run" "--lib-dir" "lib" "tools/scripts/run-mt-ci.aln" "--" "--no-skip" "--dir" d))
+    (if skips 0 1) (if skips "[PASS-WITH-SKIPS]" "skips are not allowed")))
+
+;; Whether a skip of this suite fails run-mt-ci --no-skip, for a small suite that runs this one with --one-skip. Only hosted CI
+;; without Wine may skip; Wine on PATH counts as much as WIN64_RUN. A host with its own Wine cannot show the cases without.
+(def- host-mt-ci ((st (list i64)) (dir str)) -> (list i64) (!io !fs !exec)
+  (let* ((d (cat dir "/mt ci")) (_mk (sh/mkdir-p d))
+         (bin (cat dir "/wine bin")) (_mb (sh/mkdir-p bin)) (_x (write-file (cat bin "/wine") "#!/bin/sh\nexit 9\n")) (_c (sh/exec-cmd (list "chmod" "755" (cat bin "/wine")) ""))
+         (_w (write-file (cat d "/one_skip_test.aln")
+               (cat "#!/usr/bin/env alien-run\n(import sh :as sh)\n(def xa-cli-main () -> i64 (!io !exec)\n  (let ((o (sh/exec-cmd (list \"./build/alien-run\" \"--lib-dir\" \"lib\" \"--lib-dir\" \"tests/multi_target\" \""
+                    (suite) "\" \"--one-skip\") \"\")))\n    (print (cat (at o 1) (at o 2)))\n    (at o 0)))\n")))
+         (a (mt-ci-check st d "with WIN64_RUN on hosted CI" (list "CI=true" "WIN64_RUN=/opt/wine") nil))
+         (b (mt-ci-check a d "with Wine on PATH on hosted CI" (list "CI=true" "WIN64_RUN=" (cat "PATH=" bin ":" (sh/getenv-or "PATH" "/usr/bin:/bin"))) nil)))
+    (if (not (equal (which-or-empty "wine") "")) b
+      (let ((c (mt-ci-check b d "without Wine on hosted CI" (list "CI=true" "WIN64_RUN=") t)))
+        (mt-ci-check c d "without Wine on another host" (list "CI=" "WIN64_RUN=") nil)))))
+
+;; True once the file at path holds text, looked at every 0.1 s for `tries` times.
+(def- appears-p ((path str) (text str) (tries i64)) -> bool (!fs-ro !exec !try)
+  (cond
+    ((s/contains (sh/read-file-or path "") text) t)
+    ((fx<= tries 0) nil)
+    (t (sh/exec-cmd (list "sleep" "0.1") "") (appears-p path text (fx- tries 1)))))
+
+;; Write text to the child h. False when the child is gone, so that its exit status can still be read.
+(def- sent-p ((h i64) (text str)) -> bool (!exec !try)
+  (eq (at (xa-try (lambda () (proc-write h text))) 0) 'ok))
+
+;; Talk to the language server argv over a pipe that stays open. No frame ends in a newline, so each reply shows that the
+;; server does not wait for more input: one whole frame, then a document over several reads and a frame in two parts.
+;; The limit of `secs` seconds covers the whole exchange. A server that stops reading blocks a write that is larger than
+;; the pipe; when the limit ends the server, that write fails and the exit status is 124, or 137 if it had to be killed.
+;; The shell execs the server, so that the limit watches the server itself and also kills one that ignores SIGTERM.
+(def- live-pipe ((st (list i64)) (dir str) (label str) (secs str) (argv (list str))) -> (list i64) (!io !fs !exec !try)
+  (let* ((log (cat dir "/live")) (_l (write-file log "")) (last (msg "2" "shutdown" "null"))
+         (h (proc-spawn (limited-to secs (append (list "sh" "-c" "exec \"$@\" >\"$0\" 2>\"$0.err\"" log) argv))))
+         (one (and (sent-p h (msg "1" "initialize" "{\"rootUri\":null}")) (appears-p log "\"id\":1,\"result\":" 300)))
+         (two (and one
+                (sent-p h (msg "" "textDocument/didOpen" (cat "{\"textDocument\":{\"uri\":\"file:///C:/big.aln\",\"version\":1,\"text\":\"" (s/repeat ";; text\\n" 25000) "\"}}")))
+                (sent-p h (sub last 0 30))
+                (progn (sh/exec-cmd (list "sleep" "0.3") "") (sent-p h (sub last 30 (len last))))
+                (appears-p log "\"id\":2,\"result\":null" 300)))
+         (bye (and two (sent-p h (msg "" "exit" "null"))))
+         (rc (proc-wait h))
+         (a (tally3-check st (cat label " answers a frame without a newline while its input stays open") one))
+         (b (tally3-check a (cat label " answers after a large and a divided frame") two))
+         (c (tally3-check b (cat label " exits 0 after the exit frame") (and bye (fx= rc 0)))))
+    (if (fx> (nth 1 c) (nth 1 st)) (print (cat "    exit " (str rc) "\n" (sh/read-file-or log "") (sh/read-file-or (cat log ".err") ""))) nil)
+    c))
+
+;; In Windows mode a file on stdin is read in chunks too, so its size does not matter. This one holds a whole session and
+;; then a hole that takes it past 64 MiB; the session ends before the hole.
+(def- host-big-file ((st (list i64)) (dir str) (bin str)) -> (list i64) (!io !fs !exec)
+  (let ((p (cat dir "/big stdin")))
+    (write-file p (session-input "utf-16" 6))
+    (command-check st "host LSP in Windows mode reads a file of more than 64 MiB on stdin"
+      (list "sh" "-c" "dd if=/dev/zero of=\"$0\" bs=1048576 seek=65 count=1 conv=notrunc 2>/dev/null && exec \"$1\" --windows-stdio <\"$0\"" p bin)
+      0 (cat "A" (emoji) "BC.\\nChanged line."))))
+
+;; The compiled server on this host, with its own way to read a pipe and with that of Windows.
+(def- host-live ((st (list i64)) (dir str)) -> (list i64) (!io !fs !exec !try)
+  (let* ((o (sh/exec-cmd (limited (list "./build/alien-run" "--lib-dir" "lib" "--build-only" "tools/scripts/alien-lsp.aln")) "")) (bin (s/trim (at o 1))))
+    (if (not (fx= (at o 0) 0)) (tally3-check st (cat "host LSP builds: " (at o 2)) nil)
+      (host-big-file (live-pipe (live-pipe st dir "host LSP" "90" (list bin "--stdio")) dir "host LSP in Windows mode" "90" (list bin "--windows-stdio")) dir bin))))
+
+;; Compile a real COFF binary even when the machine cannot run it.
+(def- compile-win ((st (list i64)) (label str) (src str) (obj str)) -> (list i64) (!io !fs-ro !exec)
+  (command-check st (cat "Win64 compiles " label)
+    (list "./build/alien" "--target" "win64" "--lib-dir" "lib" "--lib-dir" "tests/multi_target"
+          "--file" src "--out-obj" obj)
+    0 "target=x86-64-pc-windows-msvc"))
+
+;; Use a supplied linker wrapper or a standard Windows SDK linker invocation.
+(def- link-win ((st (list i64)) (link str) (wrapper str) (obj str) (exe str)) -> (list i64) (!io !fs-ro !exec)
+  (command-check st (cat "Win64 links " (sh/basename exe))
+    (if (equal wrapper "")
+      (append (list link "/nologo" "/subsystem:console" "/entry:main" "/nodefaultlib" (cat "/out:" exe) obj)
+        (s/split-ws (sh/getenv-or "WIN64_IMPORT_LIBS" "")))
+      (list wrapper obj exe))
+    0 ""))
+
+;; Everything a Wine check needs: Wine with its environment, the host directory `dir`, which Windows sees as `drive`
+;; (`T:`) and as `share` (`\\server\share`), and the programs. `bare` is Wine without the files between it and our pipes.
+(struct Rig (win (list str)) (bare (list str)) (dir str) (drive str) (share str) (stock str) (full str) (lsp str))
+
+;; Checks whether alien-test (argv) takes path as a work directory.
+(def- work-dir-arg ((st (list i64)) (argv (list str)) (label str) (path str) (rc i64)) -> (list i64) (!io !fs-ro !exec)
+  (command-check st (cat "Wine alien-test " label) (append argv (list "--work-dir" path "--help")) rc
+    (if (fx= rc 0) "usage: alien-test" "--work-dir expects an absolute path")))
+
+;; Help exercises the real argument parser without starting process-dependent test phases.
+(def- win-runner-startup ((st (list i64)) (rig Rig)) -> (list i64) (!io !fs-ro !exec)
+  (let* ((argv (append (rig-win rig) (list (rig-stock rig))))
+         (a (command-check st "Wine alien-test help" (append argv (list "--help")) 0 "usage: alien-test"))
+         (b (work-dir-arg a argv "accepts a spaced C: path with backslashes" "C:\\space dir" 0))
+         (c (work-dir-arg b argv "accepts a spaced C: path with forward slashes" "C:/space dir" 0))
+         (d (work-dir-arg c argv "accepts a network share with backslashes" "\\\\server\\share\\dir" 0))
+         (e (work-dir-arg d argv "rejects a drive-relative work directory" "C:space dir" 2))
+         (f (work-dir-arg e argv "rejects a work directory without a drive" "/space dir" 2)))
+    (work-dir-arg f argv "rejects a server without a share" "\\\\server" 2)))
+
+;; Phase 0 must run to the end in a work directory that it creates, and leave that directory empty.
+(def- win-work-run ((st (list i64)) (rig Rig) (label str) (path str) (host str)) -> (list i64) (!io !fs-ro !exec)
+  (let ((a (command-check st (cat "Wine alien-test runs Phase 0 in " label)
+             (append (rig-win rig) (list (rig-stock rig) "--only" "0" "--work-dir" path)) 0 "PASSED WITH 1 SKIPPED CHECKS")))
+    (tally3-check a (cat "Wine alien-test cleans up in " label) (and (sh/dir-p host) (null (sys-readdir-result host))))))
+
+;; Runs with a real work directory: a drive, a share, a file in the way, and a phase that needs child processes.
+(def- win-work-dirs ((st (list i64)) (rig Rig)) -> (list i64) (!io !fs !exec)
+  (let* ((dir (rig-dir rig)) (argv (append (rig-win rig) (list (rig-stock rig)))) (file (cat dir "/taken")) (_w (write-file file "existing contents\n"))
+         (a (win-work-run st rig "a new drive directory" (cat (rig-drive rig) "\\drive dir\\new") (cat dir "/drive dir/new")))
+         (b (win-work-run a rig "a new share directory" (cat (rig-share rig) "\\share dir\\new") (cat dir "/share dir/new")))
+         (c (command-check b "Wine alien-test reports a file in place of the work directory"
+              (append argv (list "--only" "0" "--work-dir" (cat (rig-drive rig) "\\taken\\new"))) 1 "Could not create private temp dir"))
+         (d (tally3-check c "Wine alien-test preserves an existing work path" (equal (read-file file) "existing contents\n"))))
+    (command-check d "Wine alien-test reports that a phase needs child processes"
+      (append argv (list "--only" "1" "--work-dir" (cat (rig-drive rig) "\\drive dir"))) 1 "every selected phase was skipped")))
+
+;; Run cmds as the batch file `name`, which stops with exit status 1 at the first one that fails; #(rc out err) without CR.
+(def- win-batch ((rig Rig) (name str) (cmds (list str))) -> (tuple i64 str str) (!io !fs !exec)
+  (write-file (cat (rig-dir rig) "/" name) (cat "@echo off\r\n" (string-join cmds " || exit 1\r\n") " || exit 1\r\n"))
+  (let ((o (sh/exec-cmd (limited (append (rig-win rig) (list "cmd" "/c" (cat (rig-drive rig) "\\" name)))) "")))
+    (vec (at o 0) (s/replace-all (at o 1) "\r" "") (at o 2))))
+
+;; Record whether a batch file ended well and printed what it should.
+(def- batch-check ((st (list i64)) (label str) (o (tuple i64 str str)) (ok bool)) -> (list i64) !io
+  (let ((good (and (fx= (at o 0) 0) ok)))
+    (if good nil (print (cat "    exit " (str (at o 0)) "\n" (at o 1) (at o 2))))
+    (tally3-check st label good)))
+
+;; A program that prints the right text but exits 17 must end its batch file at once, and that with a failure.
+(def- win-batch-stops ((st (list i64)) (rig Rig)) -> (list i64) (!io !fs !exec)
+  (let* ((bad (cat (rig-drive rig) "\\exit17.exe")) (o (win-batch rig "stops.bat" (list bad bad))))
+    (tally3-check st "Wine batch file stops at a program that exits 17" (and (fx= (at o 0) 1) (equal (at o 1) "alien-test v1.2.3\n")))))
+
+;; Launch exe from its package in each way that leaves another argv[0], and compare the versions printed.
+(def- win-launch ((st (list i64)) (rig Rig) (label str) (exe str) (on-path str)) -> (list i64) (!io !fs !exec)
+  (let* ((drive (rig-drive rig)) (pkg "\\package with spaces") (v "alien-test v1.2.3\n")
+         (o (win-batch rig "launch.bat"
+                 (list drive (cat "cd \"" pkg "\\BIN\"") (cat ".\\" exe ".exe --version") (cat exe " --version")
+                       (cat "cd \"" pkg "\"") (cat drive "BIN\\" exe " --version") (cat "\"" pkg "\\bin\\..\\BIN\\" exe "\" --version")
+                       "cd \\" (cat "set \"PATH=" drive pkg "\\BIN;%PATH%\"") (cat exe " --version")))))
+    (batch-check st (cat "Wine alien-test finds VERSION by dot, bare, drive-relative and rooted names, " label) o (equal (at o 1) (cat v v v v on-path)))))
+
+;; A client of a Windows workspace at `uri`, spelled `path` in rootPath and libDir: hover a local and a library module, a
+;; builtin that only the workspace documents, and the definition of an imported function.
+(def- import-session ((uri str) (path str)) -> str
+  (let* ((q (lambda ((x str)) -> str (lsp/json-quote x))) (doc (cat "{\"textDocument\":{\"uri\":" (funcall q (cat uri "/a.aln")) "}"))
+         (pos (lambda ((line i64) (ch i64)) -> str (cat doc ",\"position\":{\"line\":" (str line) ",\"character\":" (str ch) "}}"))))
+    (cat (msg "1" "initialize" (cat "{\"rootPath\":" (funcall q path) ",\"initializationOptions\":{\"libDir\":" (funcall q (cat path "\\more lib")) "}}"))
+         (msg "" "textDocument/didOpen"
+           (cat "{\"textDocument\":{\"uri\":" (funcall q (cat uri "/a.aln")) ",\"version\":1,\"text\":"
+                (funcall q "(import near :as n)\n(import far :as f)\n(def g () (n/go (f/get (only-here 1))))\n") "}}"))
+         (msg "2" "textDocument/hover" (funcall pos 2 13))
+         (msg "3" "textDocument/hover" (funcall pos 2 20))
+         (msg "4" "textDocument/hover" (funcall pos 2 28))
+         (msg "5" "textDocument/definition" (funcall pos 2 13))
+         (msg "6" "shutdown" "null")
+         (msg "" "exit" "null"))))
+
+;; Replay that client against alien-lsp.exe. `uri` is the canonical spelling of the workspace.
+(def- win-imports ((st (list i64)) (rig Rig) (label str) (uri str) (path str)) -> (list i64) (!io !fs !exec)
+  (let* ((_w (write-file (cat (rig-dir rig) "/imports.lsp") (import-session uri path)))
+         (o (sh/exec-cmd (limited (append (rig-win rig) (list (rig-lsp rig) "--replay" (cat (rig-drive rig) "\\imports.lsp")))) "")) (out (at o 1))
+         (a (tally3-check st (cat "Wine alien-lsp loads a module beside the document " label) (s/contains out "Near module.")))
+         (b (tally3-check a (cat "Wine alien-lsp loads a module from libDir " label) (s/contains out "Far module.")))
+         (c (tally3-check b (cat "Wine alien-lsp reads the workspace API docs " label) (s/contains out "Documented only here.")))
+         (d (tally3-check c (cat "Wine alien-lsp names an imported file as the client does " label) (s/contains out (cat "\"uri\":\"" uri "/near.aln\"")))))
+    (if (fx> (nth 1 d) (nth 1 st)) (print (cat "    exit " (str (at o 0)) "\n" out (at o 2))) nil)
+    (tally3-check d (cat "Wine alien-lsp ends the session " label) (fx= (at o 0) 0))))
+
+;; Find the repository of alien-lsp.exe from the working directory when the program itself is on another path. The walk up from
+;; the program must end at its drive or share: `.` or `//server` would name some other directory. cmd.exe in Wine starts no
+;; program from a share, so a shell sets the working directory.
+(def- win-repo ((st (list i64)) (rig Rig) (label str) (exe str) (cwd str) (replay str)) -> (list i64) (!io !fs !exec)
+  (let* ((drive (rig-drive rig)) (none (cat drive "\\no such dir")))
+    (write-file (cat (rig-dir rig) "/repo.lsp") (import-session (cat "file:///" drive "/no%20such%20dir") none))
+    (command-check st (cat "Wine alien-lsp, started " label ", reads the API docs of the repository")
+      (append (list "sh" "-c" "cd \"$0\" && exec \"$@\"" (cat (rig-dir rig) cwd))
+              (append (rig-win rig) (list exe "--replay" replay))) 0 "Documented only here.")))
+
+;; Index one file by names that depend on the working directory, and refuse one that depends on another drive's.
+(def- win-oneshot ((st (list i64)) (rig Rig)) -> (list i64) (!io !fs !exec)
+  (let* ((drive (rig-drive rig)) (lsp (cat drive "\\" (sh/basename (rig-lsp rig)) " --oneshot-index "))
+         (o (win-batch rig "oneshot.bat"
+              (list drive "cd \"\\ws dir\"" (cat lsp drive "near.aln") (cat lsp "\"\\ws dir\\near.aln\"") (cat lsp "\"..\\ws dir\\.\\near.aln\"")))))
+    (batch-check st "Wine alien-lsp indexes drive-relative, rooted and relative files" o
+      (fx= (count-substr (at o 1) (cat "{\"index\":{\"uri\":\"file:///" drive "/ws%20dir/near.aln\"")) 3))))
+
+;; `alien-lsp OPTION PATH` must refuse each (label . path) by its spelling, before any file is opened.
+(def- win-refuses ((st (list i64)) (rig Rig) (option str) (cases (list (pair str str)))) -> (list i64) (!io !fs-ro !exec)
+  (if (null cases) st
+    (win-refuses
+      (command-check st (cat "Wine alien-lsp " option " refuses " (car (car cases))) (append (rig-win rig) (list (rig-lsp rig) option (cdr (car cases)))) 1
+        (cat "cannot read " (cdr (car cases)) ": expected an absolute path"))
+      rig option (cdr cases))))
+
+;; Files that no option may open: streams, and names that depend on the working directory of another drive.
+(def- win-bad-files ((st (list i64)) (rig Rig)) -> (list i64) (!io !fs-ro !exec)
+  (let* ((drive (rig-drive rig))
+         (cases (lambda ((file str)) -> (list (pair str str))
+                  (list (cons "a file relative to another drive" (cat "C:" file)) (cons "a stream of a file" (cat drive "\\" file ":frames"))
+                        (cons "a stream with forward slashes" (cat drive "/" file ":frames")) (cons "a stream on a share" (cat (rig-share rig) "\\" file ":frames"))
+                        (cons "a stream of a relative file" "ab:frames") (cons "a name with a trailing dot" (cat drive "\\" file "."))
+                        (cons "a directory with a trailing space" (cat drive "\\.. \\" file))))))
+    (win-refuses (win-refuses st rig "--oneshot-index" (funcall cases "ws dir\\near.aln")) rig "--replay" (funcall cases "repo.lsp"))))
+
+;; A workspace with a module beside the document, one in another library directory, and its own API reference.
+(def- write-workspace ((ws str)) -> bool (!fs !exec)
+  (sh/mkdir-p (cat ws "/more lib"))
+  (sh/mkdir-p (cat ws "/docs"))
+  (write-file (cat ws "/near.aln") "(module near (export go)\n  ;; Near module.\n  (def go ((x i64)) -> i64 x))\n")
+  (write-file (cat ws "/more lib/far.aln") "(module far (export get)\n  ;; Far module.\n  (def get ((x i64)) -> i64 x))\n")
+  (write-file (cat ws "/docs/api-reference.md")
+    "- **`only-here`:**\n  - **Signature:** `(only-here x)`\n  - **Cap:** `pure`\n  - **Description:** Documented only here.\n")
+  t)
+
+;; Run all supported Win64 CLI checks on the linked programs.
+(def- wine-checks ((st (list i64)) (rig Rig)) -> (list i64) (!io !fs !exec !try)
+  (let* ((win (rig-win rig)) (dir (rig-dir rig)) (drive (rig-drive rig)) (lsp (append win (list (rig-lsp rig)))) (_ws (write-workspace (cat dir "/ws dir")))
+         (_rp (write-workspace (cat dir "/repo dir"))) (_rd (sh/mkdir-p (cat dir "/repo dir/deep dir"))) (_rl (sh/mkdir-p (cat dir "/repo dir/lib/devtools")))
+         (_rf (write-file (cat dir "/repo dir/lib/devtools/lsp.aln") ";; Marks a repository.\n"))
+         (a (command-check st "Wine URI, CRLF edit and markdown logic" (append win (list (cat dir "/logic.exe") "--logic")) 0 "logic: PASS=12 FAIL=0"))
+         (b (runner-args a "Wine alien-test" (append win (list (rig-stock rig)))))
+         (c (win-work-dirs (win-runner-startup b rig) rig))
+         (d (win-launch (win-batch-stops c rig) rig "but not through PATH in a stock build" "alien-test-stock" "alien-test dev\n"))
+         (e (win-launch d rig "and through PATH" "alien-test" "alien-test v1.2.3\n"))
+         (f (command-check e "Wine alien-lsp help" (append lsp (list "--help")) 0 "Usage: alien-lsp.aln"))
+         (g (command-check f "Wine alien-lsp reports a missing replay file"
+              (append lsp (list "--replay" "NUL\\missing file.lsp")) 1 "cannot read NUL\\missing file.lsp"))
+         (h (win-imports g rig "on a drive" (cat "file:///" drive "/ws%20dir") (cat drive "\\ws dir")))
+         (i (win-imports h rig "on a share" (cat "file:" (s/replace-all (rig-share rig) "\\" "/") "/ws%20dir") (cat (rig-share rig) "\\ws dir")))
+         (j (win-repo i rig "from a drive root in a repository" (cat drive "\\alien-lsp.exe") "/repo dir" (cat drive "\\repo.lsp")))
+         (k (win-repo j rig "from a share below a repository" (cat (rig-share rig) "\\alien-lsp.exe") "/repo dir/deep dir" "..\\..\\repo.lsp")))
+    (live-pipe (win-bad-files (win-oneshot k rig) rig) dir "Wine alien-lsp" "90" (append (rig-bare rig) (list (rig-lsp rig) "--stdio")))))
+
+;; First drive letter from `letters` that the prefix leaves free, with its colon, or "".
+(def- free-drive ((devices str) (letters (list str))) -> str !fs-ro
+  (cond
+    ((null letters) "")
+    ((null (sys-lstat (cat devices "/" (string-downcase (car letters)) ":"))) (cat (car letters) ":"))
+    (t (free-drive devices (cdr letters)))))
+
+;; The wineserver that belongs to wine, else the one on PATH, or "".
+(def- find-server ((wine str)) -> str (!fs-ro !exec)
+  (let ((beside (cat (sh/dirname (or (sh/realpath wine) wine)) "/wineserver")))
+    (if (sh/exec-p beside) beside (which-or-empty "wineserver"))))
+
+;; Command prefix that runs Wine in `prefix` on our own standard streams.
+(def- wine-bare ((prefix str) (wine str)) -> (list str) (list "env" (cat "WINEPREFIX=" prefix) "WINEDEBUG=-all" wine))
+
+;; Command prefix that runs Wine in `prefix`. A run starts services that outlive it, and they must hold files in the scratch
+;; directory instead of our output pipe, or every command would wait for them to exit.
+(def- wine-argv ((dir str) (prefix str) (wine str)) -> (list str)
+  (append (list "sh" "-c" "\"$@\" >\"$0.out\" 2>\"$0.err\"; r=$?; cat \"$0.out\"; cat \"$0.err\" >&2; exit $r" (cat dir "/wine")) (wine-bare prefix wine)))
+
+;; Run wineserver with one flag for `prefix` and nothing else; #(rc out err).
+(def- server-cmd ((server str) (prefix str) (flag str)) -> (tuple i64 str str) (!fs-ro !exec)
+  (sh/exec-cmd (limited (list "env" (cat "WINEPREFIX=" prefix) server flag)) ""))
+
+;; Stop the server of a private prefix and wait for it, so that nothing holds or writes the scratch directory any more.
+;; Returns "" or what failed. `-k` exits 1 without a word when no server runs; then `-w` must agree that none is left.
+(def- stop-server ((server str) (prefix str)) -> str (!fs-ro !exec)
+  (let* ((why (lambda ((flag str) (o any)) -> str (cat "wineserver " flag " exited " (str (at o 0)) ": " (at o 1) (at o 2))))
+         (k (server-cmd server prefix "-k")))
+    (if (not (or (fx= (at k 0) 0) (and (fx= (at k 0) 1) (equal (cat (at k 1) (at k 2)) "")))) (funcall why "-k" k)
+      (let ((w (server-cmd server prefix "-w"))) (if (fx= (at w 0) 0) "" (funcall why "-w" w))))))
+
+;; Checks stop-server on a stand-in for wineserver that runs the shell code `kill` for -k and `wait` for -w.
+(def- stop-case ((st (list i64)) (dir str) (label str) (kill str) (wait str) (why str)) -> (list i64) (!io !fs !exec)
+  (let* ((server (cat dir "/fake server")) (_w (write-file server (cat "#!/bin/sh\ncase $1 in -k) " kill ";; -w) " wait ";; *) exit 9;; esac\n")))
+         (_x (sh/exec-cmd (list "chmod" "755" "--" server) "")) (got (stop-server server (cat dir "/a prefix"))))
+    (if (equal got why) nil (print (cat "    got: " got)))
+    (tally3-check st (cat "stop of a private Wine server: " label) (equal got why))))
+
+;; Every outcome of stopping a private server. Neither command may see another prefix than its own.
+(def- host-stop-cases ((st (list i64)) (dir str)) -> (list i64) (!io !fs !exec)
+  (let* ((own "[ \"$WINEPREFIX\" = \"${0%/*}/a prefix\" ] || exit 7; exit 0")
+         (a (stop-case st dir "a running server stops, in its own prefix" own own ""))
+         (b (stop-case a dir "no server was left" "exit 1" "exit 0" ""))
+         (c (stop-case b dir "no server was left, but the wait fails" "exit 1" "exit 1" "wineserver -w exited 1: "))
+         (d (stop-case c dir "the kill fails with a message" "echo denied >&2; exit 1" "exit 0" "wineserver -k exited 1: denied\n"))
+         (e (stop-case d dir "the kill fails with another status" "exit 2" "exit 0" "wineserver -k exited 2: "))
+         (f (stop-case e dir "the wait fails" "exit 0" "exit 3" "wineserver -w exited 3: ")))
+    (tally3-check f "stop of a private Wine server: the program is missing" (s/starts-with (stop-server (cat dir "/no server") dir) "wineserver -k exited 127: "))))
+
+;; Why the mapping directory at path cannot be used, or "". It may be missing, but a link would lead to some other directory.
+(def- not-own-dir ((path str)) -> str !fs-ro
+  (let ((st (sys-lstat path)))
+    (if (or (null st) (fx= (fxand (nth 2 st) 61440) 16384)) "" (cat path " is not a directory"))))
+
+;; Why `devices` and its `unc` cannot be used, or "". Neither may be a link, which would put entries into some other
+;; directory of the caller.
+(def- bad-devices ((devices str)) -> str !fs-ro
+  (let ((why (not-own-dir devices))) (if (equal why "") (not-own-dir (cat devices "/unc")) why)))
+
+;; Remove a link, or an empty directory, that with-entries made. Returns "" once it is gone, else its path and what failed.
+;; It never raises, so that the entries made earlier get their turn.
+(def- take-back ((path str) (link bool)) -> str (!fs-ro !exec !try)
+  (let ((r (xa-try (lambda ()
+             (let ((o (sh/exec-cmd (list (if link "rm" "rmdir") "--" path) "")))
+               (if (null (sys-lstat path)) "" (cat path " stays: " (at o 2))))))))
+    (if (eq (at r 0) 'ok) (at r 1) (cat path " stays: " (str (at r 1))))))
+
+;; Make the entries (path . dir) of a prefix in order, call `run`, and take the entries back, last one first. An entry is a link
+;; to dir, or a directory when dir is "". `run` gets "" or why an entry could not be made. Each entry is guarded as soon as it
+;; exists, so it goes away also when a later one fails or raises. An entry that cannot be taken back stops no other removal:
+;; `left` puts it into the result, or the error that is on its way names it. What exists already is refused, never followed
+;; or replaced: `mkdir` and `ln -n` do not follow a link in its place.
+(def- (with-entries a !e) ((todo (list (pair str str))) (left (fn (a str) a !e)) (run (fn (str) a !e))) -> a (!fs-ro !exec !try !e)
+  (if (null todo) (funcall run "")
+    (let* ((path (car (car todo))) (dir (cdr (car todo))) (link (not (equal dir ""))))
+      (if (not (null (sys-lstat path))) (funcall run (cat path " exists"))
+        (let ((o (sh/exec-cmd (if link (list "ln" "-s" "-n" "--" dir path) (list "mkdir" "--" path)) "")))
+          (if (not (fx= (at o 0) 0)) (funcall run (cat path ": " (at o 2)))
+            (let* ((r (xa-try (lambda ()
+                        (if (and link (not (equal (sys-readlink path) dir))) (funcall run (cat path " is not the new link"))
+                          (with-entries (cdr todo) left run)))))
+                   (stays (take-back path link)))
+              (cond
+                ((not (eq (at r 0) 'ok)) (error (if (equal stays "") (str (at r 1)) (cat (str (at r 1)) "; " stays))))
+                ((equal stays "") (at r 1))
+                (t (funcall left (at r 1) stays))))))))))
+
+;; Call `run` while Windows sees the directory dir as the drive at `link` and as `\\<name of dir>\share`; `run` gets "" or why
+;; it does not. `left` is as in with-entries. A caller can keep its own shares in `unc`.
+(def- (with-map a !e) ((dir str) (devices str) (link str) (left (fn (a str) a !e)) (run (fn (str) a !e))) -> a (!fs-ro !exec !try !e)
+  (let* ((unc (cat devices "/unc")) (share (cat unc "/" (sh/basename dir))) (why (bad-devices devices)))
+    (if (not (equal why "")) (funcall run why)
+      (with-entries (cons (cons link dir) (append (if (null (sys-lstat unc)) (list (cons unc "")) nil) (list (cons share "") (cons (cat share "/share") dir)))) left run))))
+
+;; Every name below d and the target of every link.
+(def- tree ((d str)) -> str !exec
+  (at (sh/exec-cmd (list "sh" "-c" "cd \"$0\" && find . | LC_ALL=C sort | while IFS= read -r f; do if [ -L \"$f\" ]; then echo \"$f -> $(readlink \"$f\")\"; else echo \"$f\"; fi; done" d) "") 1))
+
+;; Map a scratch directory into a stand-in for a caller's prefix that the shell code `setup` fills, then take it back. `why` is
+;; "" when the prefix takes the mapping, else a part of the refusal or of the error raised on the way. While mapped, the
+;; caller's other directory `out` and the scratch directory gain nothing. Afterwards the prefix must be as it was.
+(def- map-case ((st (list i64)) (dir str) (n i64) (label str) (setup str) (why str)) -> (list i64) (!io !fs !exec !try)
+  (let* ((d (cat dir "/map" (str n))) (scratch (cat d "/scratch")) (_m (sh/mkdir-p scratch)) (_o (sh/mkdir-p (cat d "/caller/out"))) (_d (sh/mkdir-p (cat d "/caller/dos")))
+         (set (sh/exec-cmd (list "sh" "-c" (cat "cd \"$0/caller/dos\" && " setup) d) ""))
+         (before (tree (cat d "/caller"))) (out (tree (cat d "/caller/out")))
+         (r (xa-try (lambda ()
+              (with-map scratch (cat d "/caller/dos") (cat d "/caller/dos/t:")
+                (lambda ((got str) (left str)) -> str (cat got left))
+                (lambda ((got str)) -> str
+                  (cond
+                    ((not (equal got "")) got)
+                    ((and (equal (sh/realpath (cat d "/caller/dos/t:")) (sh/realpath scratch)) (equal (sh/realpath (cat d "/caller/dos/unc/scratch/share")) (sh/realpath scratch))
+                          (equal out (tree (cat d "/caller/out"))) (null (sys-readdir-result scratch)))
+                     "")
+                    (t "the mapping is wrong")))))))
+         (got (str (at r 1))) (after (tree (cat d "/caller")))
+         (good (and (fx= (at set 0) 0) (if (equal why "") (equal got "") (s/contains got why)) (equal before after))))
+    (if good nil (print (cat "    " got "\nbefore:\n" before "after:\n" after)))
+    (tally3-check st (cat "caller's Wine prefix " label) good)))
+
+;; A caller's prefix keeps every drive and share that it had, and nothing is written through its links.
+(def- host-map-cases ((st (list i64)) (dir str)) -> (list i64) (!io !fs !exec !try)
+  (let* ((a (map-case st dir 1 "without shares gets a drive and a share, and loses both" "ln -s ../out c:" ""))
+         (b (map-case a dir 2 "with other shares keeps them" "mkdir -p unc/nas && ln -s ../../../out unc/nas/share" ""))
+         (c (map-case b dir 3 "whose unc is a link is refused" "ln -s ../out unc" "/dos/unc is not a directory"))
+         (d (map-case c dir 4 "whose unc is a broken link is refused" "ln -s ../none unc" "/dos/unc is not a directory"))
+         (e (map-case d dir 5 "with a link in place of the server is refused" "mkdir unc && ln -s ../../out unc/scratch" "/unc/scratch exists"))
+         (f (map-case e dir 6 "with a link in place of the share is refused" "mkdir -p unc/scratch && ln -s ../../../out unc/scratch/share" "/unc/scratch exists"))
+         (g (map-case f dir 7 "with a link in place of the drive is refused" "ln -s ../out t:" "/dos/t: exists"))
+         (h (map-case g dir 8 "with a broken link in place of the drive is refused" "ln -s ../none t:" "/dos/t: exists"))
+         (i (map-case h dir 9 "whose dosdevices is a link is refused" "cd .. && rmdir dos && ln -s out dos" "/caller/dos is not a directory"))
+         (j (map-case i dir 10 "whose dosdevices is a broken link is refused" "cd .. && rmdir dos && ln -s none dos" "/caller/dos is not a directory"))
+         ;; The drive exists by the time that the share fails. Root may enter and write any directory, so there the mapping works.
+         (root (equal (s/trim (at (sh/exec-cmd (list "id" "-u") "") 1)) "0"))
+         (k (map-case j dir 11 "whose unc is inaccessible loses the new drive again" "mkdir unc && chmod 000 unc" (if root "" "File I/O error"))))
+    (map-case k dir 12 "whose unc is read-only loses the new drive again" "mkdir unc && chmod 555 unc" (if root "" "/unc/scratch: "))))
+
+;; Run the checks in the caller's WINEPREFIX, whose server is left alone, or in a private prefix whose server must stop on
+;; every exit. Without a wineserver to stop it, no private server is started. `checks` is wine-checks except in a stand-in.
+(def- with-prefix ((st (list i64)) (dir str) (wine str) (checks (fn ((list i64) Rig) (list i64) (!io !fs !exec !try)))) -> (list i64) (!io !fs !exec !try)
+  (let* ((given (env-nonempty "WINEPREFIX" "")) (server (if (equal given "") (find-server wine) "")) (prefix (cat dir "/prefix")))
+    (cond
+      ((not (equal given "")) (try-prefix st dir wine given checks))
+      ((equal server "") (tally3-check st "wineserver to stop a private Wine prefix is beside wine or on PATH" nil))
+      (t
+       (let* ((a (try-prefix st dir wine prefix checks)) (why (stop-server server prefix)))
+         (if (equal why "") nil (print (cat "    " why)))
+         (tally3-check a "wineserver of the private Wine prefix stops" (equal why "")))))))
+
+;; prefix-checks, with an error on the way as a failed check.
+(def- try-prefix ((st (list i64)) (dir str) (wine str) (prefix str) (checks (fn ((list i64) Rig) (list i64) (!io !fs !exec !try)))) -> (list i64) (!io !fs !exec !try)
+  (let ((r (xa-try (lambda () (prefix-checks st dir wine prefix checks)))))
+    (if (eq (at r 0) 'ok) (at r 1) (tally3-check st (cat "Wine checks run to the end: " (str (at r 1))) nil))))
+
+;; Run the checks in `prefix`. Wine takes a mount point on the way for a link, so dir becomes a drive of its own, and a
+;; share. Both are taken back afterwards, because the prefix may not be ours. Wine itself writes into the prefix as it
+;; starts, so a prefix with a link in the way is refused before that, and with-map looks again before it writes.
+(def- prefix-checks ((st (list i64)) (dir str) (wine str) (prefix str) (checks (fn ((list i64) Rig) (list i64) (!io !fs !exec !try)))) -> (list i64) (!io !fs !exec !try)
+  (let* ((devices (cat prefix "/dosdevices")) (why (bad-devices devices)))
+    (if (not (equal why "")) (map-refused st why)
+      (let* ((_p (sh/mkdir-p prefix)) (win (wine-argv dir prefix wine))
+             (a (command-check st "Wine prefix starts" (append win (list "cmd" "/c" "exit 0")) 0 ""))
+             (drive (free-drive devices (list "T" "U" "V" "W" "X" "Y"))))
+        (cond
+          ((fx> (nth 1 a) (nth 1 st)) a)
+          ((equal drive "") (tally3-check a "Wine prefix has a free drive letter" nil))
+          (t (with-map dir devices (cat devices "/" (string-downcase drive))
+            (lambda ((b (list i64)) (left str)) -> (list i64) (tally3-check b (cat "Wine prefix loses the drive and the share again: " left) nil))
+            (lambda ((why str)) -> (list i64)
+              (if (not (equal why "")) (map-refused a why)
+                (funcall checks a
+                  (make-rig win (wine-bare prefix wine) dir drive (cat "\\\\" (sh/basename dir) "\\share") (cat dir "/package with spaces/BIN/alien-test-stock.exe")
+                            (cat dir "/package with spaces/BIN/alien-test.exe") (cat dir "/alien-lsp.exe"))))))))))))
+
+;; Records why a prefix cannot take the drive and the share.
+(def- map-refused ((st (list i64)) (why str)) -> (list i64) !io
+  (tally3-check st (cat "Wine prefix takes a drive and a share: " why) nil))
+
+;; Path of this suite in the checkout.
+(def- suite () -> str "tests/multi_target/toolchain/win64_test_lsp_doc_parity_test.aln")
+
+;; The checks of a stand-in for Wine: it must be able to run while the directory is mapped, else they raise.
+(def- stand-in-checks ((st (list i64)) (rig Rig)) -> (list i64) (!io !fs !exec)
+  (let ((o (sh/exec-cmd (append (rig-win rig) (list "mapped")) "")))
+    (if (fx= (at o 0) 0) (tally3-check st "stand-in for Wine runs while mapped" t) (error (cat "the stand-in exited " (str (at o 0)))))))
+
+;; The live exchange with a stand-in for the language server under a short limit, while the directory is mapped.
+(def- stand-in-live ((st (list i64)) (rig Rig)) -> (list i64) (!io !fs !exec !try)
+  (live-pipe st (rig-dir rig) "stand-in for the LSP" "10" (append (rig-bare rig) (list "mapped"))))
+
+;; How the stand-in for Wine meets a caller's prefix. `setup` fills the prefix, `start` runs as Wine starts and `mapped` runs
+;; in the checks, all as shell code in the prefix. `ran` is what Wine was started for, `wrote` says whether an entry was ever
+;; made in `dosdevices`, `rc` and `says` (@ is `dosdevices`) are the outcome of the suite, and `after` lists the prefix then.
+(struct Meet (setup str) (start str) (mapped str) (ran str) (wrote bool) (rc i64) (says (list str)) (after str))
+
+;; Run this suite's own path through a prefix in a child, from WINEPREFIX to the summary, with a stand-in for Wine. `mode`
+;; chooses the checks. A `dosdevices` dated 2001 shows whether anything was ever made in it, also when that is gone again.
+(def- meet-run ((st (list i64)) (dir str) (n i64) (label str) (mode str) (m Meet)) -> (list i64) (!io !fs !exec !try)
+  (let* ((d (cat dir "/meet" (str n))) (wine (cat d "/wine")) (prefix (cat d "/caller/prefix")) (devices (cat prefix "/dosdevices"))
+         (_s (sh/mkdir-p (cat d "/scratch"))) (_o (sh/mkdir-p (cat d "/caller/out"))) (_p (sh/mkdir-p devices)) (_l (write-file (cat d "/log") ""))
+         (_w (write-file wine (cat "#!/bin/sh\ncd \"$WINEPREFIX\" || exit 9\necho \"$1\" >>\"${0%/*}/log\"\ncase $1 in cmd) " (meet-start m) ";; mapped) " (meet-mapped m) ";; esac\n")))
+         (set (sh/exec-cmd (list "sh" "-c" (cat "chmod 755 \"$0/wine\" && cd \"$0/caller/prefix\" && " (meet-setup m)) d) ""))
+         (o (sh/exec-cmd (limited (list "env" (cat "WINEPREFIX=" prefix) (cat "WIN64_RUN=" wine) "./build/alien-run" "--lib-dir" "lib" "--lib-dir" "tests/multi_target" (suite) mode (cat d "/scratch"))) ""))
+         (date (xa-try (lambda () (nth 1 (sys-lstat (cat devices "/."))))))
+         (wrote (and (eq (at date 0) 'ok) (fx> (at date 1) 1000000000)))
+         (text (s/replace-all (cat (at o 1) (at o 2)) devices "@")) (ran (read-file (cat d "/log"))) (after (tree prefix))
+         (good (and (fx= (at set 0) 0) (fx= (at o 0) (meet-rc m)) (equal ran (meet-ran m)) (equal wrote (meet-wrote m)) (equal after (meet-after m))
+                    (null (sys-readdir-result (cat d "/caller/out")))
+                    (all-substrs-p text (cons (if (fx= (meet-rc m) 0) "\nPASSED win64" "\nFAILED win64") (meet-says m))))))
+    (if good nil (print (cat "    exit " (str (at o 0)) (if wrote ", wrote" ", did not write") ", ran:\n" ran text "after:\n" after)))
+    (tally3-check st (cat "stand-in for Wine: a caller's prefix " label) good)))
+
+;; A caller's prefix with the checks of stand-in-checks.
+(def- meet-case ((st (list i64)) (dir str) (n i64) (label str) (m Meet)) -> (list i64) (!io !fs !exec !try)
+  (meet-run st dir n label "--stand-in" m))
+
+;; A language server that answers `initialize` and then reads no more. The limit must end it, which fails the write that
+;; waits for it, and the failed checks must still take back the drive and the share. It ignores SIGTERM, so the limit has to
+;; kill it. Without a limit it would hang.
+(def- meet-hung ((st (list i64)) (dir str)) -> (list i64) (!io !fs !exec !try)
+  (if (equal (timeout-tool) "") (tally3-skip st "stand-in for Wine: an LSP that stops reading" "timeout")
+    (meet-run st dir 12 "loses both entries when the LSP stops reading after initialize" "--stand-in-live"
+      (make-meet "touch -t 200101010000 dosdevices" ":"
+        "[ -L dosdevices/t: ] && [ -L dosdevices/unc/scratch/share ] && trap '' TERM && read -r line && echo '\"id\":1,\"result\":{}' && exec sleep 600" "cmd\nmapped\n" t 1
+        (list "[PASS] stand-in for the LSP answers a frame without a newline while its input stays open"
+              "[FAIL] stand-in for the LSP answers after a large and a divided frame" "[FAIL] stand-in for the LSP exits 0 after the exit frame"
+              "    exit 137\n" ": PASS=2 FAIL=2 SKIP=0") ".\n./dosdevices\n"))))
+
+;; A link in the way is refused before Wine starts, or before the first entry when it appears as Wine starts. An error on the
+;; way, and each entry that cannot be taken back, is a failed check in the summary.
+(def- host-meet-cases ((st (list i64)) (dir str)) -> (list i64) (!io !fs !exec !try)
+  (let* ((old "touch -t 200101010000 dosdevices") (both "cmd\nmapped\n") (bare ".\n./dosdevices\n") (linked (cat bare "./dosdevices/unc -> ../../out\n"))
+         (no-unc "[FAIL] Wine prefix takes a drive and a share: @/unc is not a directory") (stays "[FAIL] Wine prefix loses the drive and the share again: @/unc")
+         (a (meet-case st dir 1 "is mapped and restored"
+              (make-meet old ":" "[ -L dosdevices/t: ] && [ -L dosdevices/unc/scratch/share ] || exit 3" both t 0 nil bare)))
+         (b (meet-case a dir 2 "whose unc is a link is refused before Wine starts"
+              (make-meet (cat "ln -s ../../out dosdevices/unc && " old) ":" ":" "" nil 1 (list no-unc) linked)))
+         (c (meet-case b dir 3 "whose dosdevices is a link is refused before Wine starts"
+              (make-meet "rmdir dosdevices && ln -s ../out dosdevices && touch -t 200101010000 ../out" ":" ":" "" nil 1
+                (list "[FAIL] Wine prefix takes a drive and a share: @ is not a directory") ".\n./dosdevices -> ../out\n")))
+         (e (meet-case c dir 4 "whose unc becomes a link as Wine starts is refused before the drive is made"
+              (make-meet ":" (cat "ln -s ../../out dosdevices/unc && " old) ":" "cmd\n" nil 1 (list no-unc) linked)))
+         (f (meet-case e dir 5 "behind a loop of links is an error in the summary"
+              (make-meet "rm -r dosdevices && cd .. && rmdir prefix && ln -s prefix prefix" ":" ":" "" nil 1 (list "[FAIL] Wine checks run to the end: " "I/O error") "")))
+         (g (meet-case f dir 6 "whose server directory gains a file loses every other entry"
+              (make-meet old ":" "echo >dosdevices/unc/scratch/file" both t 1 (list (cat stays "/scratch stays: ") (cat stays " stays: "))
+                (cat bare "./dosdevices/unc\n./dosdevices/unc/scratch\n./dosdevices/unc/scratch/file\n"))))
+         (h (meet-case g dir 7 "that keeps an entry after an error has both in the summary"
+              (make-meet (cat "mkdir dosdevices/unc && " old) ":" "echo >dosdevices/unc/scratch/file; exit 3" both t 1
+                (list "[FAIL] Wine checks run to the end: the stand-in exited 3; @/unc/scratch stays: ")
+                (cat bare "./dosdevices/unc\n./dosdevices/unc/scratch\n./dosdevices/unc/scratch/file\n"))))
+         (h2 (meet-case h dir 11 "in which Wine does not start is one failure and nothing else"
+               (make-meet old "exit 5" ":" "cmd\n" nil 1 (list "[FAIL] Wine prefix starts" ": PASS=0 FAIL=1 SKIP=0") bare))))
+    ;; Root may enter and write any directory.
+    (if (equal (s/trim (at (sh/exec-cmd (list "id" "-u") "") 1)) "0") h2
+      (let* ((i (meet-case h2 dir 8 "whose unc is inaccessible is an error in the summary"
+                  (make-meet (cat "mkdir dosdevices/unc && chmod 000 dosdevices/unc && " old) ":" ":" "cmd\n" t 1
+                    (list "[FAIL] Wine checks run to the end: " "I/O error") (cat bare "./dosdevices/unc\n"))))
+             (j (meet-case i dir 9 "whose unc becomes read-only while mapped names what stays"
+                  (make-meet (cat "mkdir dosdevices/unc && " old) ":" "chmod 555 dosdevices/unc" both t 1 (list (cat stays "/scratch stays: "))
+                    (cat bare "./dosdevices/unc\n./dosdevices/unc/scratch\n")))))
+        (meet-case j dir 10 "whose unc becomes inaccessible while mapped names what stays"
+          (make-meet old ":" "chmod 000 dosdevices/unc" both t 1
+            (list (cat stays "/scratch/share stays: ") (cat stays "/scratch stays: ") (cat stays " stays: ")) (cat bare "./dosdevices/unc\n")))))))
+
+;; Link the programs, two of them into a package with a VERSION file, and run them.
+(def- link-and-run ((st (list i64)) (dir str) (wine str) (link str) (wrapper str)) -> (list i64) (!io !fs !exec !try)
+  (let* ((bin (cat dir "/package with spaces/BIN"))
+         (_mk (sh/mkdir-p bin))
+         (_ver (write-file (cat dir "/package with spaces/VERSION") "v1.2.3\n"))
+         (a (link-win st link wrapper (cat dir "/logic.obj") (cat dir "/logic.exe")))
+         (b (link-win a link wrapper (cat dir "/alien-test-stock.obj") (cat bin "/alien-test-stock.exe")))
+         (c (link-win b link wrapper (cat dir "/alien-test.obj") (cat bin "/alien-test.exe")))
+         (d (link-win c link wrapper (cat dir "/alien-lsp.obj") (cat dir "/alien-lsp.exe")))
+         (e (link-win d link wrapper (cat dir "/exit17.obj") (cat dir "/exit17.exe"))))
+    (if (fx> (nth 1 e) (nth 1 st)) e (with-prefix e dir wine wine-checks))))
+
+;; Complete Windows source of alien-test, as tools/cli/xa_windows_test.aln describes it.
+(def- full-source () -> str !fs-ro
+  (string-join (list (read-file "build/xa_self_test_all.aln") (read-file "tools/cli/xa_windows_host.aln") (read-file "tools/cli/xa_windows_test.aln")) "\n"))
+
+;; Compile the Win64 test program plus the real alien-test and alien-lsp entry points, then run them where Wine, a linker
+;; and the import libraries are present.
+(def- win-checks ((st (list i64)) (dir str)) -> (list i64) (!io !fs !exec !try)
+  (let* ((_f (write-file (cat dir "/alien-test.aln") (full-source)))
+         (_b (write-file (cat dir "/exit17.aln") "(def xa-cli-main () -> i64 !io (progn (print \"alien-test v1.2.3\") 17))\n"))
+         (a (compile-win st "parity logic" (suite) (cat dir "/logic.obj")))
+         (b (compile-win a "alien-test" "build/xa_self_test_all.aln" (cat dir "/alien-test-stock.obj")))
+         (c (compile-win b "alien-test with its Windows entry point" (cat dir "/alien-test.aln") (cat dir "/alien-test.obj")))
+         (d0 (compile-win c "alien-lsp" "tools/scripts/alien-lsp.aln" (cat dir "/alien-lsp.obj")))
+         (d (compile-win d0 "a program that exits 17" (cat dir "/exit17.aln") (cat dir "/exit17.obj")))
+         (wine (tool "WIN64_RUN" "wine"))
+         (wrapper (env-nonempty "WIN64_LINK" ""))
+         (link (if (equal wrapper "") (tool "LLD_LINK" "lld-link") wrapper)))
+    (cond
+      ((fx> (nth 1 d) (nth 1 st)) d)
+      ((equal wine "") (tally3-skip d "Win64 execution" "wine"))
+      ((equal link "") (tally3-skip d "Win64 execution" "lld-link"))
+      ((and (equal wrapper "") (null (s/split-ws (sh/getenv-or "WIN64_IMPORT_LIBS" "")))) (tally3-skip d "Win64 execution" "WIN64_IMPORT_LIBS"))
+      (t (link-and-run d dir wine link wrapper)))))
+
+;; Print the totals; a skip fails the suite only when strict-p says so.
+(def- finish ((st (list i64))) -> i64 (!io !fs-ro !exec !try)
+  (let* ((fails (nth 1 st)) (skips (nth 2 st))
+         (strict (and (fx> skips 0)
+                      (strict-p (not (null (member "--no-skip" (sys-argv)))) (sh/getenv-or "ALIEN_REQUIRE_WINE" "")
+                                (sh/getenv-or "ALIEN_NO_SKIP" "") (sh/getenv-or "CI" "") (tool "WIN64_RUN" "wine")))))
+    (if strict (print "  [FAIL] skips are not allowed with --no-skip, ALIEN_REQUIRE_WINE or ALIEN_NO_SKIP") nil)
+    (print (cat (cond ((or strict (fx> fails 0)) "FAILED") ((fx> skips 0) "PASSED-WITH-SKIPS") (t "PASSED"))
+                " win64_test_lsp_doc_parity_test: PASS=" (str (nth 0 st)) " FAIL=" (str fails) " SKIP=" (str skips)))
+    (if (or strict (fx> fails 0)) 1 0)))
+
+;; Run the pure tests alone, as the linked Win64 child does.
+(def- run-logic () -> i64 !io
+  (let ((st (logic)))
+    (print (cat "logic: PASS=" (str (nth 0 st)) " FAIL=" (str (nth 1 st))))
+    (if (fx= (nth 1 st) 0) 0 1)))
+
+;; Run pure tests everywhere, and the host and Win64 entry points from the checkout.
+(def- run-suite () -> i64 (!io !fs !exec !try)
+  (let ((st (logic)))
+    (sh/with-temp-dir "alien-win64-devtools"
+      (lambda ((dir str)) -> i64
+        (let* ((host (list "./build/alien-test"))
+               (a (runner-args st "host alien-test" host))
+               (b (command-check a "host alien-test help" (append host (list "--help")) 0 "usage: alien-test"))
+               (c (host-work-dir b dir host))
+               (lsp (list "./build/alien-run" "--lib-dir" "lib" "tools/scripts/alien-lsp.aln"))
+               (d (host-live (host-replay c dir lsp) dir)))
+          (finish (win-checks (meet-hung (host-meet-cases (host-map-cases (host-stop-cases (host-mt-ci d dir) dir) dir) dir) dir) dir)))))))
+
+;; `--logic`, `--one-skip`, `--stand-in DIR` and `--stand-in-live DIR` are for the children of this suite.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let* ((args (cdr (sys-argv))) (mode (if (null args) "" (car args))))
+    (cond
+      ((and (or (equal mode "--stand-in") (equal mode "--stand-in-live")) (fx= (len args) 2))
+       (finish (with-prefix (list 0 0 0) (nth 1 args) (sh/getenv-or "WIN64_RUN" "")
+                 (lambda ((st (list i64)) (rig Rig)) -> (list i64)
+                   (if (equal mode "--stand-in") (stand-in-checks st rig) (stand-in-live st rig))))))
+      ((equal args (list "--logic")) (run-logic))
+      ((equal args (list "--one-skip")) (finish (tally3-skip (list 0 0 0) "Win64 execution" "lld-link")))
+      (t (run-suite)))))

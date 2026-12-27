@@ -1656,7 +1656,7 @@ build/alien-test --phases 0,1,8,19 --jobs 8 --regress-dir tests/regress
 - **`--only <N>`:** Run only phase `N` (`0..23`); any other value exits `2`.
 - **`--phases <LIST>`:** Run a specific list of phases.
 - **`--jobs <N>`:** Parallel worker count (`1..16`).
-- **`--work-dir <ABS>`:** Parent for a private per-run scratch directory. The runner removes its own scratch, not this directory or existing files in it.
+- **`--work-dir <ABS>`:** Parent for a private per-run scratch directory. The runner removes its own scratch, not this directory or existing files in it. On Windows it needs a drive (`C:\work`) or a share (`\\server\share\work`) and defaults to the current directory. There the runner starts no child processes: it runs the pure self-checks of `--only 0` and lists all other checks as skipped.
 
 > **Actors/TCP suite (`alien-test --only 6`):** Requires `ALIEN_NODE_COOKIE` (16..256 bytes) in the environment. `make test` and `build/alien-runner` generate one automatically; invoke standalone runs with `ALIEN_NODE_COOKIE=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n') build/alien-test`.
 >

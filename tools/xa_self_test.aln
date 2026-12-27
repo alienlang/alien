@@ -51,6 +51,131 @@
       (put cfg "bad-arg" (car res))
       (put cfg "phases" (cdr res)))))
 
+;; True when p starts with an ASCII drive letter and a root separator.
+(def xat-drive-path-p (p)
+  (and (fx>= (len p) 3) (fx= (at p 1) 58)
+       (let ((letter (fxand (at p 0) 223)) (sep (at p 2)))
+         (and (fx>= letter 65) (fx<= letter 90) (or (fx= sep 47) (fx= sep 92))))))
+
+;; A Windows cwd starts with a drive or a UNC share.
+(def xat-windows-cwd () (!fs-ro !try)
+  (let* ((res (xa-try (lambda () (sys-getcwd))))
+         (p (at res 1)))
+    (if (and (eq (at res 0) 'ok) (stringp p) (or (xat-drive-path-p p) (xat-startswith p "\\\\")))
+      p
+      "")))
+
+;; Copy a Windows path, translating each backslash to '/' for the directory helpers.
+(def xat-win-slashes-loop (p i buf)
+  (if (fx>= i (len p))
+    (strbuf-to-str buf)
+    (let ((b (at p i)))
+      (xat-win-slashes-loop p (fx+ i 1) (strbuf-push-byte! buf (if (fx= b 92) 47 b))))))
+
+;; Windows path with `/` separators and without a `\\?\` or `\\?\UNC\` prefix.
+(def xat-win-slashes (p)
+  (let* ((n (len p)) (q (xat-win-slashes-loop p 0 (strbuf-new n))))
+    (cond
+      ((not (xat-startswith q "//?/")) q)
+      ((and (fx> n 8) (equal (string-downcase (sub q 4 8)) "unc/")) (cat "//" (sub q 8 n)))
+      ((xat-drive-path-p (sub q 4 n)) (sub q 4 n))
+      (t q))))
+
+;; Bytes of the root of an absolute Windows path with `/` separators, `C:` or `//server/share`. 0 for any other path: one
+;; that needs the current drive or directory, a server without a share, a share name that ends in '.' or ' ' (such as
+;; `..`), or a `//./` or `//?/` device.
+(def xat-win-root (p)
+  (cond
+    ((xat-drive-path-p p) 2)
+    ((not (and (fx> (len p) 2) (xat-startswith p "//"))) 0)
+    (t
+     (let* ((a (string-find p "/" 2)) (b (if (fx< a 0) -1 (string-find p "/" (fx+ a 1)))) (e (if (fx< b 0) (len p) b)))
+       (if (or (fx<= a 2) (fx= (at p 2) 46) (fx= (at p 2) 63) (fx<= e (fx+ a 1)) (xat-int-in-list (at p (fx- e 1)) (list 32 46))) 0 e)))))
+
+;; Push the segments of rest from byte i onto out (last first), dropping "" and "." and letting ".." pop one but never the root.
+(def xat-win-fold (rest i out)
+  (let* ((k (string-find rest "/" i)) (s (sub rest i (if (fx< k 0) (len rest) k)))
+         (out2 (cond
+                 ((or (equal s "") (equal s ".")) out)
+                 ((equal s "..") (if (null out) nil (cdr out)))
+                 (t (cons s out)))))
+    (if (fx< k 0) out2 (xat-win-fold rest (fx+ k 1) out2))))
+
+;; Windows root and the normalized rest of a path.
+(def xat-win-join (root rest)
+  (cat root "/" (string-join (reverse (xat-win-fold rest 0 nil)) "/")))
+
+;; Absolute form of Windows path p in directory cwd, or "" when it cannot be told, as for `D:file` while cwd is on C:.
+(def xat-win-abs (p cwd)
+  (let* ((q (xat-win-slashes p)) (n (len q)) (e (xat-win-root q)) (c (xat-win-slashes cwd)) (ce (xat-win-root c))
+         (root (sub c 0 ce)) (in-cwd (sub c ce (len c))))
+    (cond
+      ((fx> e 0) (xat-win-join (sub q 0 e) (sub q e n)))
+      ((or (fx= ce 0) (fx= n 0) (xat-startswith q "//")) "")
+      ((fx= (at q 0) 47) (xat-win-join root q))
+      ((and (fx> n 1) (fx= (at q 1) 58))
+       (if (and (fx= ce 2) (equal (string-downcase (sub q 0 2)) (string-downcase root)))
+         (xat-win-join root (cat in-cwd "/" (sub q 2 n)))
+         ""))
+      (t (xat-win-join root (cat in-cwd "/" q))))))
+
+;; Test scratch paths must be absolute on the host. `/dir` is not on Windows, where it depends on the current drive, and a
+;; ':' behind the drive would name a stream of a file.
+(def xat-work-dir-p (p windows)
+  (if windows
+    (let ((q (xat-win-slashes p)))
+      (and (fx> (xat-win-root q) 0) (fx< (string-find q ":" (if (xat-drive-path-p q) 2 0)) 0)))
+    (and (fx> (len p) 1) (fx= (at p 0) 47))))
+
+;; True when argv[0] is a bare command name, which the shell looked up.
+(def xat-win-bare-p (argv0)
+  (and (fx< (string-find argv0 "/" 0) 0) (fx< (string-find argv0 "\\" 0) 0) (fx< (string-find argv0 ":" 0) 0)))
+
+;; True for the bin directory of a package. Windows ignores letter case.
+(def xat-bin-dir-p (dir windows)
+  (xat-endswith (if windows (string-downcase dir) dir) "/bin"))
+
+;; Return the first failed (label got want) case, or nil.
+(def xat-first-bad-case (cases)
+  (cond
+    ((null cases) nil)
+    ((equal (cadr (car cases)) (nth 2 (car cases))) (xat-first-bad-case (cdr cases)))
+    (t (cat (car (car cases)) ": got " (format-sexp (cadr (car cases)))))))
+
+;; Pure self-check of the Windows path rules for `--work-dir` and for finding the running program.
+(def xat-win-path-selfcheck ()
+  (let ((exe (lambda (argv0 cwd) (xat-dirname (xat-win-abs argv0 cwd)))))
+    (xat-first-bad-case
+      (list
+        (list "work dir C:\\" (xat-work-dir-p "C:\\space dir" t) t)
+        (list "work dir z:/" (xat-work-dir-p "z:/space dir" t) t)
+        (list "work dir UNC with backslashes" (xat-work-dir-p "\\\\server\\share\\dir" t) t)
+        (list "work dir UNC with slashes" (xat-work-dir-p "//server/share/dir" t) t)
+        (list "work dir verbatim" (xat-work-dir-p "\\\\?\\C:\\dir" t) t)
+        (list "work dir on the current drive" (or (xat-work-dir-p "/space dir" t) (xat-work-dir-p "\\space dir" t)) nil)
+        (list "work dir drive-relative" (or (xat-work-dir-p "C:space dir" t) (xat-work-dir-p "C:" t)) nil)
+        (list "work dir without a share" (or (xat-work-dir-p "\\\\server" t) (xat-work-dir-p "\\\\server\\" t)) nil)
+        (list "work dir device" (or (xat-work-dir-p "\\\\.\\pipe\\x" t) (xat-work-dir-p "\\\\?\\Volume\\x" t)) nil)
+        (list "work dir with a stream" (or (xat-work-dir-p "C:/a:b" t) (xat-work-dir-p "C:\\a\\b:c:$DATA" t) (xat-work-dir-p "\\\\?\\C:\\a:b" t)
+                                           (xat-work-dir-p "//server/a:b" t) (xat-work-dir-p "//server/share/a:b" t)) nil)
+        (list "work dir with a dot share" (or (xat-work-dir-p "//server/." t) (xat-work-dir-p "//server/../a" t) (xat-work-dir-p "\\\\server\\.. \\a" t)) nil)
+        (list "POSIX work dir with a colon" (xat-work-dir-p "/a:b" nil) t)
+        (list "POSIX work dir" (xat-work-dir-p "/space dir" nil) t)
+        (list "POSIX work dir with a drive" (or (xat-work-dir-p "C:/dir" nil) (xat-work-dir-p "\\\\server\\share" nil)) nil)
+        (list "launch by ." (exe ".\\alien-test.exe" "C:\\pkg\\bin") "C:/pkg/bin")
+        (list "launch by .." (exe "..\\bin\\.\\alien-test.exe" "C:\\pkg\\lib") "C:/pkg/bin")
+        (list "launch above the root" (exe "..\\..\\bin\\alien-test" "C:\\pkg") "C:/bin")
+        (list "launch by drive" (exe "D:/pkg/./bin//alien-test" "C:\\") "D:/pkg/bin")
+        (list "launch from the current drive" (exe "\\pkg\\bin\\alien-test" "C:\\work") "C:/pkg/bin")
+        (list "launch drive-relative" (exe "c:bin\\alien-test.exe" "C:\\pkg") "C:/pkg/bin")
+        (list "launch relative to another drive" (xat-win-abs "D:bin\\alien-test.exe" "C:\\pkg") "")
+        (list "launch by UNC" (exe "\\\\server\\share\\bin\\..\\bin\\alien-test.exe" "C:\\") "//server/share/bin")
+        (list "launch in a UNC directory" (exe "\\bin\\alien-test.exe" "\\\\server\\share\\work") "//server/share/bin")
+        (list "launch by a bare name" (and (xat-win-bare-p "alien-test") (xat-win-bare-p "alien-test.exe")) t)
+        (list "launch by a path" (or (xat-win-bare-p ".\\a") (xat-win-bare-p "b/a") (xat-win-bare-p "C:a")) nil)
+        (list "package directory" (and (xat-bin-dir-p "C:/pkg/BIN" t) (xat-bin-dir-p "/pkg/bin" nil)) t)
+        (list "other directory" (or (xat-bin-dir-p "/pkg/BIN" nil) (xat-bin-dir-p "C:/pkg/robin" t)) nil)))))
+
 ;; Parse all CLI flags (`--dir`, `--compiler`, `--eval`, `--linker`, `--cli`, `--only`, `--phases`, `--jobs`, `--worker`, etc.).
 (def xat-parse-args-loop (args cfg)
   (if (or (null args) (get cfg "bad-arg"))
@@ -90,7 +215,7 @@
          (xat-parse-args-loop (cdr rem) (put cfg "summary-out" (car rem))))
         ((and (equal a "--work-dir") (pairp rem))
          (xat-parse-args-loop (cdr rem)
-           (if (and (fx> (len (car rem)) 1) (fx= (at (car rem) 0) 47))
+           (if (xat-work-dir-p (car rem) (get cfg "windows"))
              (put cfg "work-dir" (car rem))
              (put cfg "bad-arg" (cat "--work-dir expects an absolute path, got '" (xat-trunc (car rem) 60) "'")))))
         ((and (equal a "--regress-dir") (pairp rem))
@@ -101,8 +226,8 @@
          (xat-parse-args-loop rem (put cfg "bad-arg" (cat "unknown or incomplete argument '" (xat-trunc a 60) "'"))))))))
 
 ;; Parse CLI arguments into a config map and reject mutually exclusive `--only` + `--phases`.
-(def xat-parse-args (args)
-  (let ((cfg (xat-parse-args-loop args (xat-default-cfg))))
+(def xat-parse-args (args windows)
+  (let ((cfg (xat-parse-args-loop args (put (xat-default-cfg) "windows" windows))))
     (cond
       ((not (null (get cfg "bad-arg"))) cfg)
       ((and (fx>= (get cfg "only") 0) (not (null (get cfg "phases"))))
@@ -126,6 +251,53 @@
       (cons t td)
       (cons nil (cat "Could not create private temp dir: " (xat-trim (nth 2 ex)))))))
 
+;; True when path d names a directory; a path that cannot be inspected does not.
+(def xat-win-dir-p (d) (!fs-ro !try)
+  (let ((r (xa-try (lambda () (sys-stat d)))))
+    (and (eq (at r 0) 'ok) (pairp (at r 1)) (nth 3 (at r 1)))))
+
+;; Create directory d unless it exists; true when it is there afterwards.
+(def xat-win-mkdir (d) (!fs !try)
+  (or (xat-win-dir-p d)
+      (progn (xa-try (lambda () (sys-mkdir d))) (xat-win-dir-p d))))
+
+;; Create the missing directories of absolute path p that end after byte i. Returns "" or the path that failed.
+(def xat-win-mkdirs (p i) (!fs !try)
+  (if (fx>= i (len p))
+    ""
+    (let* ((k (string-find p "/" i)) (e (if (fx< k 0) (len p) k)) (d (sub p 0 e)))
+      (if (xat-win-mkdir d) (xat-win-mkdirs p (fx+ e 1)) d))))
+
+;; Create a run directory with a random name below --work-dir, or below the current directory, without a POSIX shell. It
+;; inherits the permissions of its parent.
+(def xat-win-mktemp-dir (parent cwd) (!fs !try)
+  (let* ((base (xat-win-abs (if (equal parent "") "." parent) cwd)) (rnd (sys-random-bytes 8))
+         (td (xat-path-join base (cat "xa_self_test." (str (bytes-u32-at rnd 0)) "-" (str (bytes-u32-at rnd 4)))))
+         (bad (cond
+                ((equal base "") parent)
+                (t (let ((b (xat-win-mkdirs base (fx+ (xat-win-root base) 1))))
+                     (cond
+                       ((not (equal b "")) b)
+                       ((or (xat-win-dir-p td) (not (xat-win-mkdir td))) td)
+                       (t "")))))))
+    (if (equal bad "") (cons t td) (cons nil (cat "Could not create private temp dir: cannot create directory " bad)))))
+
+;; Remove a run directory. Windows phases start no children, so their only file is the skip log.
+(def xat-win-remove-dir (td) (!io !fs !try)
+  (xa-try (lambda () (sys-unlink (xat-path-join td "skips.log"))))
+  (xa-try (lambda () (fd-unlinkat -100 td 512)))
+  (if (xat-win-dir-p td) (print (cat "  [WARN] cannot remove " td)) nil))
+
+;; Run what needs neither a POSIX shell nor child processes, which stock Windows programs cannot start: the pure
+;; self-checks of Phase 0. Everything else is recorded as a skip.
+(def xat-windows-phase (n td) (!io !fs)
+  (append-file (xat-path-join td "skips.log")
+    (cat "Windows|Phase " (str n) (if (fx= n 0) ": source tree audits" ": compiler child processes") "\n"))
+  (if (not (fx= n 0)) 'xat-skipped
+    (let ((err (xat-phase0-auditor-selfchecks)))
+      (if (null err) (print "  [PASS] Phase 0: auditor and path self-checks") nil)
+      err)))
+
 ;; Run the native phase subset and mark Linux-only or otherwise unported coverage separately.
 (def xat-darwin-phase (n cfg td) (!io !fs !exec)
   (let* ((phase (str n)) (label (cat "Phase " phase ": Linux ELF/kernel or unported fixtures")))
@@ -144,6 +316,7 @@
 ;; Dispatch phase index 0..23, using the native Mach-O subset instead of executing Linux ELF fixtures on Darwin.
 (def xat-run-phase-n (n cfg td pexp) (!io !fs !net !exec !actors !try)
   (cond
+    ((get cfg "windows") (values (xat-windows-phase n td) pexp))
     ((fx= n 0) (values (xat-run-phase0 cfg) pexp))
     ((get cfg "darwin") (values (xat-darwin-phase n cfg td) pexp))
     ((fx= n 1) (xat-run-phase1 cfg td))
@@ -207,7 +380,7 @@
       (if (fx< bar 0)
         nil
         (let ((tool (sub line 0 bar)) (label (sub line (fx+ bar 1) (len line))))
-          (print (cat "  [SKIP] " label (cond ((equal tool "Darwin") " on Darwin") ((equal tool "=") "")
+          (print (cat "  [SKIP] " label (cond ((or (equal tool "Darwin") (equal tool "Windows")) (cat " on " tool)) ((equal tool "=") "")
                                               (t (cat ": " tool " not found")))))))
       (xat-print-skips-loop s (fx+ end 1) n))))
 
@@ -295,7 +468,7 @@
       nil)))
 
 ;; Write worker outputs or print the top-level summary banner, clean up the temp dir, and return exit code 0 or 1.
-(def xat-cleanup-and-finish-cfg (cfg td t0 res) (!io !fs !exec)
+(def xat-cleanup-and-finish-cfg (cfg td t0 res) (!io !fs !exec !try)
   (let* ((skips (xat-read-skips td))
          (nskip (xat-count-lines-loop skips 0 (len skips) 0))
          (npass (car res))
@@ -319,8 +492,9 @@
           (progn (print "Failed phases:") (xat-print-fails fails))
           nil))
       nil)
-    (xat-dm-kill-leftovers td)
-    (sys-exec (list "/bin/rm" "-rf" "--" td) "")
+    (if (get cfg "windows")
+      (xat-win-remove-dir td)
+      (progn (xat-dm-kill-leftovers td) (sys-exec (list "/bin/rm" "-rf" "--" td) "")))
     (cond
       ((fx= (fx+ npass nfail) 0)
        (progn
@@ -349,7 +523,7 @@
          1)))))
 
 ;; Convenience wrapper around `xat-cleanup-and-finish-cfg` using default configuration.
-(def xat-cleanup-and-finish (td t0 res) (!io !fs !exec)
+(def xat-cleanup-and-finish (td t0 res) (!io !fs !exec !try)
   (xat-cleanup-and-finish-cfg (xat-default-cfg) td t0 res))
 
 ;; Assemble the shared path flags forwarded to every parallel `--worker` child process.
@@ -644,7 +818,7 @@
 
 ;; Return the CLI usage and environment help text for `alien-test`.
 (def xat-usage-line ()
-  "usage: alien-test [--dir D] [--compiler P] [--eval P] [--linker P] [--cli P] [--regress-dir D] [--only N(0..23)] [--phases LIST] [--jobs N(1..64)] [--skip-bootstrap] [--work-dir ABS] [--help|-h]\n  --work-dir is a parent for per-run scratch; existing contents are preserved.\n  defaults: --dir/--regress-dir/tool paths resolve next to this executable (build/ -> repo root) when they exist, else relative to CWD.\n  phase 6 (actors/TCP) needs ALIEN_NODE_COOKIE (16..256 bytes) in the environment; make/alien-runner set it, e.g. ALIEN_NODE_COOKIE=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \\n') alien-test")
+  "usage: alien-test [--dir D] [--compiler P] [--eval P] [--linker P] [--cli P] [--regress-dir D] [--only N(0..23)] [--phases LIST] [--jobs N(1..64)] [--skip-bootstrap] [--work-dir ABS] [--help|-h] | alien-test --version\n  --work-dir is a parent for per-run scratch; existing contents are preserved. On Windows it needs a drive or a share and defaults to the current directory.\n  defaults: --dir/--regress-dir/tool paths resolve next to this executable (build/ -> repo root) when they exist, else relative to CWD.\n  phase 6 (actors/TCP) needs ALIEN_NODE_COOKIE (16..256 bytes) in the environment; make/alien-runner set it, e.g. ALIEN_NODE_COOKIE=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \\n') alien-test")
 
 ;; Print the banner/preflight, create the scratch workspace, run phases (parallel or sequential), and finish.
 (def xat-main-run (t0 cfg) (!io !fs !net !exec !actors !try)
@@ -653,19 +827,19 @@
       (progn
         (print (cat "=== Alien Pure-Lisp Zero-Python Self-Test Suite (compiler="
                     (get cfg "compiler") ") ==="))
-        (xat-preflight))
+        (if (get cfg "windows") (print "  [SKIP] dependency preflight: POSIX tools are not used on Windows") (xat-preflight)))
       nil)
     (if (not (null (get cfg "bad-arg")))
       (progn (print (cat "usage error: " (get cfg "bad-arg")))
              (print (xat-usage-line))
              2)
-      (let ((td-res (xat-mktemp-dir (get cfg "work-dir"))))
+      (let ((td-res (if (get cfg "windows") (xat-win-mktemp-dir (get cfg "work-dir") (sys-getcwd)) (xat-mktemp-dir (get cfg "work-dir")))))
         (if (null (car td-res))
           (progn (print (cat "[FAIL] " (cdr td-res))) 1)
           (let ((td (cdr td-res)))
             (if (and (fx< (get cfg "only") 0)
                      (null (get cfg "phases"))
-                     (not worker-p) (not (get cfg "darwin"))
+                     (not worker-p) (not (get cfg "darwin")) (not (get cfg "windows"))
                      (fx> (get cfg "jobs") 1))
               (xat-cleanup-and-finish-cfg cfg td t0 (xat-run-parallel-phases cfg td))
               (xat-cleanup-and-finish-cfg cfg td t0
@@ -691,8 +865,8 @@
   `(let ((td# ,td) (t0# ,t0))
      (xat-run-phases-step td# t0# ,@steps)))
 
-;; Find the executable directory via Linux procfs, else argv/PATH and bounded BSD readlink resolution.
-(def xat-self-dir () (!io !exec)
+;; Resolve the POSIX executable through Linux procfs or argv/PATH with bounded symlink resolution.
+(def xat-posix-self-dir () (!io !exec)
   (let* ((ex (sys-exec (list "/bin/sh" "-c"
                             (cat "xat_path=$PATH; PATH=/usr/bin:/bin; p=$(readlink \"/proc/$PPID/exe\" 2>/dev/null); xat_proc=$p; "
                                  "if [ -z \"$p\" ]; then p=$1; case $p in */*) ;; *) p=$(PATH=$xat_path command -v \"$p\") || exit 1 ;; esac; fi; case $p in /*) ;; *) p=$PWD/$p ;; esac; "
@@ -702,6 +876,41 @@
     (if (and (fx= (nth 0 ex) 0) (fx> (len out) 0) (fx= (at out 0) 47))
       out
       "")))
+
+;; True for an existing path that is not a directory.
+(def xat-file-p (p) !fs-ro
+  (let ((st (sys-stat p))) (and (pairp st) (not (nth 3 st)))))
+
+;; Path of this program on Windows, or "". `image` is the path that the system reports, or "" in a build that cannot ask
+;; for it (see tools/cli/xa_windows_test.aln). Without it, argv[0] decides. The shell looks up a bare name in the current
+;; directory and then on PATH, which a stock Windows program cannot read, so a name missing here stays unknown.
+(def xat-win-exe (image argv0 cwd) !fs-ro
+  (let ((p (xat-win-abs (if (equal image "") argv0 image) cwd)))
+    (if (or (equal p "") (not (equal image "")) (not (xat-win-bare-p argv0)) (xat-file-p p) (xat-file-p (cat p ".exe")))
+      p
+      "")))
+
+;; Directory of the running program, or "".
+(def xat-self-dir (win-cwd image) (!io !fs-ro !exec)
+  (if (equal win-cwd "")
+    (xat-posix-self-dir)
+    (let ((exe (xat-win-exe image (car (sys-argv)) win-cwd)))
+      (if (equal exe "") "" (xat-dirname exe)))))
+
+;; Use the package tag when launched from its bin directory.
+(def xat-print-version (win-cwd image) (!io !fs-ro !exec !try)
+  (let* ((dir (xat-self-dir win-cwd image))
+         (p (xat-path-join (xat-dirname dir) "VERSION"))
+         (tag (if (xat-bin-dir-p dir (not (equal win-cwd "")))
+                (let ((res (xa-try (lambda ()
+                             (let ((st (sys-stat p)))
+                               (if (and (pairp st) (fx= (fxand (nth 2 st) 61440) 32768) (fx<= (car st) 128))
+                                 (xat-trim (read-file p))
+                                 ""))))))
+                  (if (eq (at res 0) 'ok) (at res 1) ""))
+                "")))
+    (print (cat "alien-test " (if (or (equal tag "") (xat-contains tag "\n") (xat-contains tag "\r")) "dev" tag)))
+    0))
 
 ;; <base>/<n>, or "" when base is unknown.
 (def xat-join-or-empty (base n)
@@ -716,9 +925,10 @@
 
 ;; Resolve default tool and repo paths relative to the running executable when located inside an Alien checkout.
 ;; Binds `dir` and `regress-dir` directly to the checkout root without falling back to cwd if `tests/` is invalid or symlinked.
-(def xat-resolve-defaults (cfg) (!io !fs-ro !exec)
-  (let* ((sd (xat-self-dir))
-         (root0 (if (equal sd "") "" (xat-dirname sd)))
+(def xat-resolve-defaults (cfg win-cwd image) (!io !fs-ro !exec)
+  (let* ((sd (xat-self-dir win-cwd image))
+         (ext (if (equal win-cwd "") "" ".exe"))
+         (root0 (if (fx< (string-find sd "/" 0) 0) "" (xat-dirname sd)))
          ;; only an actual Alien checkout counts (a binary in /usr/bin must not pick up /usr/src)
          (root (if (and (not (equal root0 ""))
                         (xat-stat-exists (xat-path-join root0 "Makefile"))
@@ -726,10 +936,10 @@
                         (xat-stat-exists (xat-path-join root0 "tools/xa_self_test.aln")))
                  root0
                  ""))
-         (c (xat-resolve-default cfg "compiler" "build/alien-compiler" (xat-join-or-empty sd "alien-compiler")))
-         (c (xat-resolve-default c "eval" "build/alien-eval" (xat-join-or-empty sd "alien-eval")))
-         (c (xat-resolve-default c "linker" "build/alien-link" (xat-join-or-empty sd "alien-link")))
-         (c (xat-resolve-default c "cli" "build/alien" (xat-join-or-empty sd "alien")))
+         (c (xat-resolve-default cfg "compiler" "build/alien-compiler" (xat-join-or-empty sd (cat "alien-compiler" ext))))
+         (c (xat-resolve-default c "eval" "build/alien-eval" (xat-join-or-empty sd (cat "alien-eval" ext))))
+         (c (xat-resolve-default c "linker" "build/alien-link" (xat-join-or-empty sd (cat "alien-link" ext))))
+         (c (xat-resolve-default c "cli" "build/alien" (xat-join-or-empty sd (cat "alien" ext))))
          (c (if (and (not (equal root "")) (null (get c "dir-set"))) (put c "dir" (xat-path-join root "src")) c))
          (c (if (and (not (equal root "")) (null (get c "regress-dir-set")))
               (put c "regress-dir" (xat-path-join root "tests/regress"))
@@ -744,22 +954,34 @@
 (def xat-selected-has-6 (cfg)
   (xat-int-in-list 6 (xat-selected-phases cfg)))
 
-;; Exported standalone `alien-test` CLI entrypoint parsing args, checking `ALIEN_NODE_COOKIE`, and launching the suite.
-(def xa-cli-main () (!io !fs !net !exec !actors !try)
-  (let* ((t0 (sys-time-ns))
-         (cfg0 (xat-parse-args (cdr (sys-argv))))
-         (cfg (if (null (get cfg0 "bad-arg"))
-                (put (xat-resolve-defaults cfg0) "darwin" (equal (cadr (sys-exec (list "uname" "-sm") "")) "Darwin arm64\n"))
-                cfg0)))
+;; Resolve test dependencies after handling shell-free informational options.
+(def xat-start-run (t0 cfg0 win-cwd image) (!io !fs !net !exec !actors !try)
+  (let* ((cfg (xat-resolve-defaults cfg0 win-cwd image))
+         (darwin (and (equal win-cwd "") (equal (cadr (sys-exec (list "uname" "-sm") "")) "Darwin arm64\n")))
+         (cfg (put cfg "darwin" darwin)))
     (cond
-      ((not (null (get cfg "bad-arg")))
-       (progn (print (cat "usage error: " (get cfg "bad-arg")))
-              (print (xat-usage-line))
-              2))
-      ((not (null (get cfg "help")))
-       (progn (print (xat-usage-line)) 0))
-      ((and (not (get cfg "darwin")) (null (get cfg "worker")) (xat-selected-has-6 cfg) (not (xat-cookie-ok)))
+      ((and (not darwin) (equal win-cwd "") (null (get cfg "worker")) (xat-selected-has-6 cfg) (not (xat-cookie-ok)))
        (progn (print "[FAIL] Phase 6 (actors/TCP) requires ALIEN_NODE_COOKIE (16..256 bytes) in the environment; it is unset or the wrong length.")
               (print "  Example: ALIEN_NODE_COOKIE=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \\n') build/alien-test ...   (make and build/alien-runner set this automatically; or skip with --phases excluding 6)")
               2))
       (t (xat-main-run t0 cfg)))))
+
+;; Validate the options, then resolve dependencies and run. `image` is the path of this program on Windows, or "".
+(def xat-cli-main (image) (!io !fs !net !exec !actors !try)
+  (let* ((t0 (sys-time-ns))
+         (args (cdr (sys-argv)))
+         (win-cwd (xat-windows-cwd)))
+    (if (equal args (list "--version"))
+      (xat-print-version win-cwd image)
+      (let ((cfg (xat-parse-args args (not (equal win-cwd "")))))
+        (cond
+          ((not (null (get cfg "bad-arg")))
+           (progn (print (cat "usage error: " (get cfg "bad-arg")))
+                  (print (xat-usage-line))
+                  2))
+          ((not (null (get cfg "help"))) (progn (print (xat-usage-line)) 0))
+          (t (xat-start-run t0 cfg win-cwd image)))))))
+
+;; Standalone CLI entrypoint. tools/cli/xa_windows_test.aln replaces it in a full Windows build.
+(def xa-cli-main () (!io !fs !net !exec !actors !try)
+  (xat-cli-main ""))

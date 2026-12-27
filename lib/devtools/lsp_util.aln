@@ -16,7 +16,8 @@
           safe-caps safe-abs-dir-p splice-bounded completion-kind prefix-start Cand make-cand cand-label cand-kind cand-detail cand-doc cand-group
           cand-add cands-locals enc-name json-max-depth rev-onto span-pos-step span-poss qual-name-p fn-kind-p
           EditRope er-from-str er-to-str er-pos-to-offset er-splice
-          offset-to-pos-u pos-to-offset-u check-argv-u module-rel-path-u uri-to-path-u)
+          offset-to-pos-u pos-to-offset-u check-argv-u module-rel-path-u uri-to-path-u decode-file-uri path-to-uri-u
+          drive-path-p windows-slashes windows-root windows-parent windows-absolute abs-path-u path-key uri-key)
 
   ;; True for an ASCII decimal digit byte.
   (def digit-p ((b i64)) -> bool
@@ -454,6 +455,12 @@
   (def line-of ((ls (vec i64)) (off i64)) -> i64
     (if (fx<= (len ls) 0) 0 (line-bs ls off 0 (fx- (len ls) 1))))
 
+  ;; The byte between CR and LF has the same LSP position as the end of line content.
+  (def- crlf-content-offset ((s str) (lo i64) (off i64)) -> i64
+    (if (and (fx> off lo) (fx< off (len s)) (fx= (byte s off) 10) (fx= (byte s (fx- off 1)) 13))
+      (fx- off 1)
+      off))
+
   ;; End of line ln's content, before its terminator (clamped to [0, len s] for malformed line-start tables).
   (def line-content-end ((s str) (ls (vec i64)) (ln i64)) -> i64
     (let ((sn (len s)) (n (len ls)))
@@ -494,7 +501,8 @@
              (ln (car st1)))
         (cons off
           (if (and (fx>= off p) (or (fx>= (fx+ ln 1) (len ls)) (fx< off (clamp (at ls (fx+ ln 1)) 0 sn))))
-            (cons ln (units s p off enc (cdr st1)))
+            (let ((lo (clamp (at ls ln) 0 p)))
+              (cons ln (units s (crlf-content-offset s lo p) (crlf-content-offset s lo off) enc (cdr st1))))
             (offset-to-pos-u s ls off enc))))))
 
   ;; span-poss over the remaining items from cursor st.
@@ -724,7 +732,7 @@
   ;; Directory part of a path ("" without a slash).
   (def dir-of ((p str)) -> str
     (let ((k (_cu/last-slash p (fx- (len p) 1))))
-      (if (fx< k 0) "" (sub p 0 (max-i k 1)))))
+      (if (fx< k 0) "" (sub p 0 (if (and (fx= k 2) (drive-path-p p 0)) 3 (max-i k 1))))))
 
   ;; True when p[i..n) contains no "." or ".." path segment between '/' separators (512B windows for mode-2 O(n)).
   (def- no-dot-segs-loop ((p str) (i i64) (n i64)) -> bool
@@ -738,7 +746,7 @@
           nil
           (no-dot-segs-loop p (fx+ e 1) n)))))
 
-  ;; True for an absolute directory path free of control bytes and "." / ".." traversal segments.
+  ;; True for an absolute POSIX directory path free of control bytes and "." / ".." segments (see abs-path-u for Windows).
   (def safe-abs-dir-p ((p str)) -> bool
     (let ((n (len p)))
       (and (fx> n 0) (fx= (byte p 0) 47) (not (ctl-in-p p 0 n)) (no-dot-segs-loop p 1 n))))
@@ -1060,7 +1068,7 @@
              (off (clamp off0 0 sn))
              (ln (line-of ls off))
              (lo (clamp (at ls ln) 0 off)))
-        (cons ln (units s lo off enc 0)))))
+        (cons ln (units s lo (crlf-content-offset s lo off) enc 0)))))
 
   ;; Byte offset of LSP position (ln, ch); out-of-range lines and malformed line-starts clamp to document bounds.
   (def pos-to-offset-u ((s str) (ls (vec i64)) (ln i64) (ch i64) (enc i64)) -> i64
@@ -1085,16 +1093,181 @@
            (a4 (if (fx> (len lib) 0) (cons "--lib-dir" (cons lib a3)) a3)))
       (cons alien (cons "--json" a4))))
 
-  ;; Decodes a file:// URI (empty or localhost authority) to an absolute path, refusing remote hosts, queries,
-  ;; fragments, NUL, encoded slashes and "." or ".." segments.
-  (def uri-to-path-u ((uri str)) -> (r/Result str str)
+  ;; True when the suffix at i starts with an absolute Windows drive root.
+  (def drive-path-p ((p str) (i i64)) -> bool
+    (and (fx< (fx+ i 2) (len p)) (_cu/ascii-alpha? (byte p i)) (fx= (byte p (fx+ i 1)) 58)
+         (let ((sep (byte p (fx+ i 2)))) (or (fx= sep 47) (fx= sep 92)))))
+
+  ;; Windows path with `/` separators and without a `\\?\` or `\\?\UNC\` prefix.
+  (def windows-slashes ((p str)) -> str
+    (let ((q (if (fx< (bytes-find-byte p 0 92) 0) p (string-join (split-on p "\\" 0 nil) "/"))))
+      (cond
+        ((not (starts-with q "//?/")) q)
+        ((hdr-at? q 4 "unc/") (cat "//" (sub q 8 (len q))))
+        ((drive-path-p q 4) (sub q 4 (len q)))
+        (t q))))
+
+  ;; True when s[i..n) holds only DNS, NetBIOS and WSL host bytes: letters, digits, '-', '.', '_' and '$'.
+  (def- host-chars-p ((s str) (i i64) (n i64)) -> bool
+    (or (fx>= i n)
+        (let ((b (byte s i)))
+          (and (or (_cu/ascii-alpha? b) (digit-p b) (fx= b 45) (fx= b 46) (fx= b 95) (fx= b 36))
+               (host-chars-p s (fx+ i 1) n)))))
+
+  ;; End of the hexadecimal digits of s[i..n).
+  (def- hex-end ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (fx>= (_cu/hex-val (byte s i)) 0)) (hex-end s (fx+ i 1) n) i))
+
+  ;; True when s[i..n) ends an IPv6 address: 8 groups of 1 to 4 hexadecimal digits split by `sep`, or fewer around one
+  ;; double `sep`. `g` groups came before i, and `gap` is true behind the double one.
+  (def- ipv6-p ((s str) (i i64) (n i64) (sep i64) (g i64) (gap bool)) -> bool
+    (let* ((e (hex-end s i n)) (digits (fx> e i)) (g1 (if digits (fx+ g 1) g)) (more (and (fx< e n) (fx= (byte s e) sep))))
+      (cond
+        ((or (fx> (fx- e i) 4) (fx> g1 8)) nil)
+        ((and more (fx< (fx+ e 1) n) (fx= (byte s (fx+ e 1)) sep))
+         (and (not gap) (or digits (fx= i 0)) (ipv6-p s (fx+ e 2) n sep g1 t)))
+        (more (and digits (ipv6-p s (fx+ e 1) n sep g1 gap)))
+        ((fx< e n) nil)
+        (gap (and (fx< g1 8) (or digits (fx= (byte s (fx- i 2)) sep))))
+        (t (and digits (fx= g1 8))))))
+
+  ;; Swaps the separator bytes of an IPv6 address and puts its zone (after `from` in any case, if any) behind `to`, or
+  ;; returns "".
+  (def- ipv6-swap ((s str) (sep str) (from str) (alt str) (to str)) -> str
+    (let* ((n (len s)) (z (string-find (string-downcase s) from 0)) (e (if (fx< z 0) n z)) (zone (if (fx< z 0) "" (sub s (fx+ z (len from)) n))))
+      (if (and (ipv6-p s 0 e (byte sep 0) 0 nil) (or (fx< z 0) (and (fx> (len zone) 0) (word-chars-p zone 0))))
+        (cat (string-join (split-on (sub s 0 e) sep 0 nil) alt) (if (fx< z 0) "" (cat to zone)))
+        "")))
+
+  ;; True when s[i..) holds only ASCII letters and digits.
+  (def- word-chars-p ((s str) (i i64)) -> bool
+    (or (fx>= i (len s)) (and (or (_cu/ascii-alpha? (byte s i)) (digit-p (byte s i))) (word-chars-p s (fx+ i 1)))))
+
+  ;; False when a component of q[i..n) ends in '.' or ' '. Windows drops those bytes, so `a.` is `a` and `.. ` is `..`.
+  ;; `dots` lets whole "." and ".." components pass.
+  (def- no-tail-dots-p ((q str) (i i64) (n i64) (dots bool)) -> bool
+    (or (fx>= i n)
+        (let* ((k (find-byte-win q i n 47)) (e (if (fx< k 0) n k)) (b (if (fx> e i) (byte q (fx- e 1)) 0)))
+          (and (or (not (or (fx= b 46) (fx= b 32))) (and dots (not (no-dot-segs-loop q i e)))) (no-tail-dots-p q (fx+ e 1) n dots)))))
+
+  ;; UNC server name for URI authority h, or "". A path component cannot hold ':', so Windows writes the IPv6 server
+  ;; `[fe80::1%254]` as `fe80--1s4.ipv6-literal.net`.
+  (def- unc-server ((h str)) -> str
+    (let ((n (len h)))
+      (cond
+        ((or (fx= n 0) (fx= (byte h 0) 46) (fx= (byte h (fx- n 1)) 46)) "")
+        ((and (fx> n 2) (fx= (byte h 0) 91) (fx= (byte h (fx- n 1)) 93))
+         (let ((v6 (ipv6-swap (sub h 1 (fx- n 1)) ":" "%25" "-" "s")))
+           (if (equal v6 "") "" (cat v6 ".ipv6-literal.net"))))
+        ((host-chars-p h 0 n) h)
+        (t ""))))
+
+  ;; URI authority of UNC server h, the inverse of unc-server.
+  (def- unc-authority ((h str)) -> str
+    (let* ((e (fx- (len h) 17)) (v6 (if (and (fx> e 0) (hdr-at? h e ".ipv6-literal.net")) (ipv6-swap (sub h 0 e) "-" "s" ":" "%25") "")))
+      (if (equal v6 "") h (cat "[" v6 "]"))))
+
+  ;; URI authority h without percent-escapes, which some editors use for `wsl$`. The one in an IPv6 zone stays.
+  (def- uri-host ((h str)) -> str
+    (if (or (starts-with h "[") (fx< (bytes-find-byte h 0 37) 0)) h
+      (match (pct-chunks h 0 (len h) 0 (strbuf-new 64) nil) ((r/Ok x) x) (_ h))))
+
+  ;; UNC server name of a path with `/` separators and the byte after it, or ("" . 0).
+  (def- path-server ((q str)) -> (pair str i64)
+    (if (not (starts-with q "//")) (cons "" 0)
+      (let* ((k (bytes-find-byte q 2 47)) (e (if (fx< k 0) (len q) k)) (server (unc-server (sub q 2 e))))
+        (cons server (if (equal server "") 0 e)))))
+
+  ;; Root of an absolute Windows path with `/` separators (`C:` or `//server/share`) and the byte after it, or ("" . 0).
+  (def windows-root ((q str)) -> (pair str i64)
+    (if (drive-path-p q 0) (cons (sub q 0 2) 2)
+      (let* ((sv (path-server q)) (lo (fx+ (cdr sv) 1)) (k (if (fx> lo 1) (bytes-find-byte q lo 47) -1)) (e (if (fx< k 0) (len q) k)))
+        (if (or (equal (car sv) "") (fx>= lo e) (fx>= (bytes-find-byte (sub q lo e) 0 58) 0) (not (no-tail-dots-p q lo e nil))) (cons "" 0)
+          (cons (cat "//" (car sv) (sub q (fx- lo 1) e)) e)))))
+
+  ;; Joins a Windows root and the rest of a path, dropping empty, "." and ".." segments inside that root.
+  (def- windows-join ((root str) (rest str)) -> str
+    (let ((q (path/normalize-lexical (cat "/" rest))))
+      (if (and (equal q "/") (starts-with root "//")) root (cat root q))))
+
+  ;; Parent directory of an absolute Windows path, or "" for a drive root, a share or a path without either.
+  (def windows-parent ((p str)) -> str
+    (let* ((q (windows-slashes p)) (r (windows-root q)) (d (if (fx= (cdr r) 0) "/" (path/normalize-lexical (cat "/" (sub q (cdr r) (len q)))))))
+      (if (equal d "/") "" (windows-join (car r) (sub d 0 (_cu/last-slash d (fx- (len d) 1)))))))
+
+  ;; Absolute form of Windows path p in directory cwd, or "" for a device, a server without a share, a stream of a file
+  ;; (`a.aln:x`), a name that ends in '.' or ' ', or a path that depends on the working directory of another drive
+  ;; (`D:file` while cwd is on C:).
+  (def windows-absolute ((p str) (cwd str)) -> str
+    (let* ((q (windows-slashes p)) (n (len q)) (r (windows-root q)) (c (windows-slashes cwd)) (cr (windows-root c)) (in-cwd (sub c (cdr cr) (len c)))
+           (lo (cond ((fx> (cdr r) 0) (cdr r)) ((and (fx>= n 2) (_cu/ascii-alpha? (byte q 0)) (fx= (byte q 1) 58)) 2) (t 0))))
+      (cond
+        ((or (fx>= (bytes-find-byte q lo 58) 0) (not (no-tail-dots-p q lo n t))) "")
+        ((fx> (cdr r) 0) (windows-join (car r) (sub q (cdr r) n)))
+        ((or (fx= (cdr cr) 0) (starts-with q "//")) "")
+        ((starts-with q "/") (windows-join (car cr) q))
+        ((fx= lo 2)
+         (if (and (fx= (cdr cr) 2) (hdr-at? c 0 (string-downcase (sub q 0 2))))
+           (windows-join (car cr) (cat in-cwd "/" (sub q 2 n)))
+           ""))
+        (t (windows-join (car cr) (cat in-cwd "/" q))))))
+
+  ;; Canonical form of an absolute path without control bytes and "." or ".." segments, else "". A Windows path needs a
+  ;; drive or a share, a later ':' would name a stream of a file, and no component may end in '.' or ' '.
+  (def abs-path-u ((p str) (windows bool)) -> str
+    (if (not windows) (if (safe-abs-dir-p p) (path/normalize-lexical p) "")
+      (let* ((q (windows-slashes p)) (n (len q)) (r (windows-root q)) (lo (cdr r)))
+        (if (or (fx= lo 0) (ctl-in-p q 0 n) (not (no-tail-dots-p q lo n nil)) (fx>= (bytes-find-byte q lo 58) 0)) ""
+          (windows-join (car r) (sub q lo n))))))
+
+  ;; Percent-encodes p from byte i.
+  (def- pct-enc-from ((p str) (i i64)) -> str (cat-rev (pct-enc-loop p i (len p) i nil)))
+
+  ;; File URI of a path (a relative one is treated as rooted). Windows also has drives and `//server/share`.
+  (def path-to-uri-u ((p str) (windows bool)) -> str
+    (let* ((q (if windows (windows-slashes p) p)) (sv (if windows (path-server q) (cons "" 0))))
+      (cond
+        ((and windows (drive-path-p q 0)) (cat "file:///" (sub q 0 2) (pct-enc-from q 2)))
+        ((not (equal (car sv) "")) (cat "file://" (unc-authority (car sv)) (if (fx= (cdr sv) (len q)) "/" (pct-enc-from q (cdr sv)))))
+        (t (cat "file://" (pct-enc-from (if (starts-with q "/") q (cat "/" q)) 0))))))
+
+  ;; URI that identifies the file at path p. Windows ignores the letter case of a drive, a server and a share. The names
+  ;; behind them keep their case, because a directory can be case-sensitive (every one in `//wsl$/...` is).
+  (def path-key ((p str) (windows bool)) -> str
+    (if (not windows) (path-to-uri-u p nil)
+      (let* ((q (windows-slashes p)) (r (windows-root q)) (r2 (if (fx= (cdr r) 0) (path-server q) r)) (root (if (fx= (cdr r) 0) (sub q 0 (cdr r2)) (car r))))
+        (path-to-uri-u (cat (string-downcase root) (sub q (cdr r2) (len q))) t))))
+
+  ;; path-key of the file that a URI names; any other URI is its own key.
+  (def uri-key ((uri str) (windows bool)) -> str
+    (if (not windows) uri
+      (match (decode-file-uri uri t) ((r/Ok p) (path-key p t)) (_ uri))))
+
+  ;; Windows path of decoded URI path p on `host`. `localhost` is this machine for a drive and a server for a share, and
+  ;; an empty host may come before `//server/share`. Without a drive or a server, the current drive would decide.
+  (def- windows-uri-path ((p str) (host str)) -> (r/Result str str)
+    (let* ((n (len p)) (local (or (equal host "") (equal host "localhost"))) (drive (and local (drive-path-p p 1)))
+           (sv (if (equal host "") (path-server p) (cons (unc-server host) 0))))
+      (cond
+        ((fx>= (bytes-find-byte p 0 92) 0) (r/Err "backslash in Windows file URI path"))
+        ((fx>= (bytes-find-byte p (if drive 3 0) 58) 0) (r/Err "':' in Windows file URI path"))
+        ((not (no-tail-dots-p p 0 n nil)) (r/Err "name ending in '.' or ' ' in Windows file URI path"))
+        (drive (r/Ok (windows-join (sub p 1 3) (sub p 3 n))))
+        ((equal (car sv) "") (r/Err "file URI without a drive or server"))
+        (t (r/Ok (windows-join (cat "//" (car sv)) (sub p (cdr sv) n)))))))
+
+  ;; Decodes a file:// URI to an absolute path, refusing queries, fragments, NUL, encoded slashes and "." or ".."
+  ;; segments. Only Windows maps a remote host to a UNC share, and only it decodes the host.
+  (def decode-file-uri ((uri str) (windows bool)) -> (r/Result str str)
     (let ((n (len uri)))
       (if (not (hdr-at? uri 0 "file://"))
         (r/Err "not a file:// URI")
-        (let ((slash (bytes-find-byte uri 7 47)))
+        (let* ((slash (bytes-find-byte uri 7 47))
+               (raw (sub uri 7 (if (fx< slash 0) 7 slash))) (dec (if windows (uri-host raw) raw))
+               (host (if (ci-eq-span? dec 0 (len dec) "localhost" t) "localhost" dec)))
           (cond
             ((fx< slash 0) (r/Err "file URI has no path"))
-            ((not (or (fx= slash 7) (ci-eq-span? uri 7 slash "localhost" t)))
+            ((not (or (equal host "") (equal host "localhost") (and windows (not (equal (unc-server host) "")))))
              (r/Err "file URI with a remote host is not supported"))
             ((or (fx>= (bytes-find-byte uri slash 63) 0) (fx>= (bytes-find-byte uri slash 35) 0))
              (r/Err "file URI with a query or fragment is not supported"))
@@ -1111,6 +1284,11 @@
                (match res
                  ((r/Err _) res)
                  ((r/Ok p)
-                  (if (not (no-dot-segs-loop p 1 (len p)))
-                    (r/Err "'.' or '..' segment in file URI path")
-                    (r/Ok (path/normalize-lexical p)))))))))))))
+                  (cond
+                    ((not (no-dot-segs-loop p 1 (len p))) (r/Err "'.' or '..' segment in file URI path"))
+                    (windows (windows-uri-path p host))
+                    (t (r/Ok (path/normalize-lexical p)))))))))))))
+
+  ;; The portable default only accepts local file URI authorities.
+  (def uri-to-path-u ((uri str)) -> (r/Result str str)
+    (decode-file-uri uri nil)))

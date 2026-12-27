@@ -6,6 +6,13 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- **Windows paths in `alien-lsp` and `alien-test`:** on Windows, the language server finds imports, `rootPath`, `libDir`
+  and the workspace API reference on drives and `//server/share` directories, and names those files by the URIs that the
+  client uses, whatever the case of a drive or server name. `wsl$` and IPv6 servers work too. It starts without child
+  processes, which stock Windows programs cannot run, so there it reports only what it finds itself. On Windows and on
+  sockets it answers a request as soon as its last byte arrives, without waiting for a newline. LSP positions clamp
+  at the end of CRLF lines. `alien-test` runs the self-checks of Phase 0 on Windows, takes a drive or share path for
+  `--work-dir`, and lists the other phases as skipped. `--version` finds its package however the program was started.
 - **Typed Lean extraction with shared preludes:** `alien-lean --import-prelude` emits native Lean definitions by default. Use `--untyped` for legacy boxed output. The extraction and mutation gates pin the output mode and check the generated bridges.
 - Added a 38-request default-limit thumbnail test at 12 MP and 48 MP. Fourteen baseline JPEG requests work, including EXIF orientation and grouped 4:4:4 and 4:2:2 sampling. Progressive JPEG, PNG, and lossy and lossless WebP hit the 16 MiB working-memory limit. The PNG fixtures also exceed the 536,870,912-unit work budget. The media guide shows how to set full-decode limits and Web SDK buffers. Reduced-size and row-wise decoding improvements are in progress.
 - **AlienOS FPU state in Typed Alien-S:** The unified x86-64 kernel no longer hand-emits its per-domain
