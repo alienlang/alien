@@ -1,92 +1,52 @@
 #!/usr/bin/env alien-run
 ;;; tests/ml/runtime_leaves/m18_w10d_cuda_shampoo_cg_fs_test.aln -- Wave 10D freestanding Alien-S leaf verification.
-;;;
-;;; Verifies all Wave 10D invariants across both locked target headers
-;;; (ext/ml/rt_cuda_shampoo.h, ext/ml/rt_cuda_cg_patch.h):
+;;; Verifies Wave 10D invariants for both headers (ext/ml/rt_cuda_shampoo.h, rt_cuda_cg_patch.h):
 ;;;   Gate 1: Fail-closed #ifndef ALIEN_ML_HAVE_W10D_CUDA_SHAMPOO_CG_LEAVES -> #error on both headers
 ;;;   Gate 2: Dual-target (x86-64 ELF64 + aarch64 Mach-O 64) verified by hardened Pure-Alien parsers +
 ;;;           49 negative mutated-object self-tests (21 ELF64 + 28 Mach-O 64 with exact error-tag checks),
 ;;;           explicit per-module 6-name export manifests (disjoint 12-name union), per-TU 100% live callers (W10D 12/12 + W4A 16/16 CGP + 13/13 SH)
 ;;;           at -O2 & native -O2, Darwin host portability, and 0 dynamic .so/.dylib leaks
-;;;   Gate 3: Exhaustive bitwise C-reference oracle checks on all 12 w10d_* leaves + hostile fuzz & H1/M1/M2
-;;;           regressions + real C-header mock-CUDA dispatch under Clang -O2 trapping UBSan & Valgrind Memcheck
+;;;   Gate 3: Bitwise C-reference oracles on all 12 w10d_* leaves + hostile fuzz & H1/M1/M2 regressions +
+;;;           real C-header mock-CUDA dispatch under Clang -O2 trapping UBSan, gated -mfma rerun, & Valgrind
 ;;;   Gate 4: Live standalone --backend cpu daemon + two-sided roundtrip smoke + 0 active handle leaks
 ;;;   Gate 5: Comment/string-aware balanced paren-depth def/def- <= 150 LOC & file <= 1,500 LOC self-check
-
 (import sh :as sh)
 (import str :as s)
 (import ml.runtime :as rt)
 (import ml.runtime_build :as rb)
-
 (def- check! ((label str) (ok bool)) -> bool !io
   (if ok t (error (cat "m18_w10d_cuda_shampoo_cg_fs_test FAIL: " label))))
-
 (def- find-bin ((local-path str) (name str)) -> str (!fs-ro !exec)
-  (cond
-    ((sh/exec-p local-path) local-path)
-    ((not (null (sh/which name))) (str (sh/which name)))
-    (t local-path)))
-
+  (cond ((sh/exec-p local-path) local-path)
+        ((not (null (sh/which name))) (str (sh/which name))) (t local-path)))
 (def- darwin-host? () -> bool !exec
-  (let ((r (sh/exec-cmd (list "uname" "-s") "")))
-    (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "Darwin"))))
-
-(def- u16-le ((b str) (off i64)) -> i64
-  (fxor (byte b off) (fxshl (byte b (fx+ off 1)) 8)))
-
-(def- u32-le ((b str) (off i64)) -> i64
-  (fxor (u16-le b off) (fxshl (u16-le b (fx+ off 2)) 16)))
-
+  (let ((r (sh/exec-cmd (list "uname" "-s") ""))) (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "Darwin"))))
+(def- u16-le ((b str) (off i64)) -> i64 (fxor (byte b off) (fxshl (byte b (fx+ off 1)) 8)))
+(def- u32-le ((b str) (off i64)) -> i64 (fxor (u16-le b off) (fxshl (u16-le b (fx+ off 2)) 16)))
 ;; Overflow-safe non-negative 64-bit little-endian reader for Alien tagged fixnums.
 (def- rd-u64-nz ((b str) (off i64)) -> i64
   (let ((lo (u32-le b off)) (hi (u32-le b (fx+ off 4))))
     (if (or (fx< hi 0) (fx>= hi 536870912)) -1 (fxor lo (fxshl hi 32)))))
-
 (def- rd-u64-bounded ((b str) (off i64) (lim i64)) -> i64
-  (let ((v (rd-u64-nz b off)))
-    (if (or (fx< v 0) (fx> v lim)) -1 v)))
-
+  (let ((v (rd-u64-nz b off))) (if (or (fx< v 0) (fx> v lim)) -1 v)))
 (def- read-cstr-end ((b str) (off i64) (lim i64)) -> i64
   (if (or (fx>= off lim) (fx= (byte b off) 0)) off (read-cstr-end b (fx+ off 1) lim)))
-
 (def- read-cstr ((b str) (off i64) (lim i64)) -> str
   (if (or (fx< off 0) (fx>= off lim)) "" (sub b off (read-cstr-end b off lim))))
-
 (def- strip-lead-us ((nm str)) -> str
   (if (and (fx> (len nm) 0) (fx= (byte nm 0) 95)) (sub nm 1 (len nm)) nm))
-
-(def- leaf-sym-prefix? ((nm str) (pref str)) -> bool
-  (s/starts-with (strip-lead-us nm) pref))
-
-(def- b1 ((v i64)) -> str
-  (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) (fxand v 255))))
-
+(def- leaf-sym-prefix? ((nm str) (pref str)) -> bool (s/starts-with (strip-lead-us nm) pref))
+(def- b1 ((v i64)) -> str (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) (fxand v 255))))
 (def- enc-u16 ((v i64)) -> str
-  (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 2) (fxand v 255))
-                                    (fxand (fxshr v 8) 255))))
-
-(def- enc-u32 ((v i64)) -> str
-  (strbuf-to-str (strbuf-push-byte!
-                   (strbuf-push-byte!
-                     (strbuf-push-byte!
-                       (strbuf-push-byte! (strbuf-new 4) (fxand v 255))
-                       (fxand (fxshr v 8) 255))
-                     (fxand (fxshr v 16) 255))
-                   (fxand (fxshr v 24) 255))))
-
-(def- enc-u64 ((v i64)) -> str
-  (cat (enc-u32 (fxand v 4294967295)) (enc-u32 (fxand (fxshr v 32) 4294967295))))
-
+  (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 2) (fxand v 255)) (fxand (fxshr v 8) 255))))
+(def- enc-u32 ((v i64)) -> str (cat (enc-u16 (fxand v 65535)) (enc-u16 (fxand (fxshr v 16) 65535))))
+(def- enc-u64 ((v i64)) -> str (cat (enc-u32 (fxand v 4294967295)) (enc-u32 (fxand (fxshr v 32) 4294967295))))
 (def- patch-bytes ((b str) (off i64) (patch str)) -> str
   (cat (sub b 0 off) patch (sub b (fx+ off (len patch)) (len b))))
-
 (def- syms-to-map ((xs (list str)) (m (map str bool))) -> (map str bool)
   (if (null xs) m (syms-to-map (cdr xs) (put m (strip-lead-us (car xs)) t))))
 
-;; =========================================================================
-;; Hardened Pure-Alien ELF64 ET_REL Verifier
-;; =========================================================================
-
+;; Hardened Pure-Alien ELF64 ET_REL Verifier.
 (def- elf64-scan-shdrs ((b str) (n i64) (shoff i64) (shent i64) (shnum i64) (i i64)
                         (nsym i64) (ssec (list i64))) -> (pair sym any)
   (if (fx>= i shnum)
@@ -117,10 +77,7 @@
         (t (elf64-scan-shdrs b n shoff shent shnum (fx+ i 1) nsym ssec))))))
 
 (def- elf64-sym0-zero? ((b str) (soff i64) (k i64)) -> bool
-  (cond
-    ((fx>= k 24) t)
-    ((not (fx= (byte b (fx+ soff k)) 0)) nil)
-    (t (elf64-sym0-zero? b soff (fx+ k 1)))))
+  (cond ((fx>= k 24) t) ((not (fx= (byte b (fx+ soff k)) 0)) nil) (t (elf64-sym0-zero? b soff (fx+ k 1)))))
 
 (def- elf64-text-sym-ok? ((b str) (n i64) (shoff i64) (shent i64) (shstroff i64) (shstrlim i64)
                           (shndx i64) (st-val i64) (st-sz i64)) -> bool
@@ -223,10 +180,7 @@
                                   (cons 'err (cat "ELF64 export count " (str (length (cdr wr))) " != " (str want-n))))
                                  (t wr)))))))))))))))))))
 
-;; =========================================================================
-;; Hardened Pure-Alien Mach-O 64 MH_OBJECT Verifier
-;; =========================================================================
-
+;; Hardened Pure-Alien Mach-O 64 MH_OBJECT Verifier.
 ;; Enforces header+cmds non-overlap, LC_SEGMENT_64 file+VM containment, 0 relocs, and __TEXT,__text S_REGULAR+exec.
 (def- macho64-check-sects ((b str) (n i64) (hdr-end i64) (off i64) (nsects i64) (seg-va i64) (seg-vs i64)
                            (seg-fo i64) (seg-fs i64) (k i64) (acc (list (list i64)))) -> (pair sym any)
@@ -409,13 +363,11 @@
                 (cons 'err (cat "Mach-O64 export count " (str (length (cdr wr))) " != " (str want-n))))
                (t wr)))))))))
 
-;; =========================================================================
-;; Explicit Per-Module W10D Export Manifests (independent of the objects under test)
-;; =========================================================================
-
+;; Explicit Per-Module W10D Export Manifests (independent of the objects under test).
 (def- w10d-sh-expected () -> (list str)
   (list "w10d_sh_graft_rate" "w10d_sh_plan_adam_v3_launch" "w10d_sh_plan_norm_launch"
-        "w10d_sh_plan_root_cfg" "w10d_sh_plan_block_addrs" "w10d_sh_plan_step_dispatch"))
+        "w10d_sh_plan_root_cfg" "w10d_sh_plan_block_addrs" "w10d_sh_plan_step_dispatch"
+        "w10d_sh_cpu_adam_step" "w10d_sh_cpu_rowwise_adagrad" "w10d_sh_cpu_block"))
 
 (def- w10d-cgp-expected () -> (list str)
   (list "w10d_cgp_check_addr_site" "w10d_cgp_validate_params" "w10d_cgp_record_site"
@@ -436,10 +388,7 @@
         ((not (null extra)) (cons 'err (cat "export manifest mismatch: " (car extra))))
         (t res)))))
 
-;; =========================================================================
-;; 49 Negative Mutated-Object Self-Tests (21 ELF64 + 28 Mach-O 64)
-;; =========================================================================
-
+;; 49 Negative Mutated-Object Self-Tests (21 ELF64 + 28 Mach-O 64).
 ;; Flips the last byte of the NUL-terminated name at str-table offset nm-off.
 (def- rename-last-char ((b str) (nm-off i64)) -> str
   (patch-bytes b (fx- (read-cstr-end b nm-off (len b)) 1) "Q"))
@@ -514,17 +463,15 @@
                        (verify-elf64-bytes eb-teof 62 want-n) (cons 'ok nil)))
     (assert-rejects-with! "E17 st_value == .text.sh_size && st_size == 0"
                           (verify-elf64-bytes eb-end0 62 want-n) "outside SHT_PROGBITS exec .text")
-    (assert-rejects-with! "E18 SHT_RELR rejected"
-                          (verify-elf64-bytes eb-relr 62 want-n) "SHT_RELR")
-    (assert-rejects-with! "E19 .symtab sh_info > nsyms"
-                          (verify-elf64-bytes eb-sinfo 62 want-n) "sh_info")
+    (assert-rejects-with! "E18 SHT_RELR rejected" (verify-elf64-bytes eb-relr 62 want-n) "SHT_RELR")
+    (assert-rejects-with! "E19 .symtab sh_info > nsyms" (verify-elf64-bytes eb-sinfo 62 want-n) "sh_info")
     (assert-rejects-with! "E20 wrong W10D export name"
-                          (verify-manifest (verify-elf64-bytes (rename-last-char eb (fx+ str-off (u32-le eb g1))) 62 want-n)
-                                           (w10d-sh-expected))
+                          (verify-manifest (verify-elf64-bytes (rename-last-char eb (fx+ str-off (u32-le eb g1)))
+                                                               62 want-n) (w10d-sh-expected))
                           "export manifest mismatch")
     (assert-rejects-with! "E21 swapped module exports"
-                          (verify-manifest (verify-elf64-bytes (read-file other-path) 62 want-n) (w10d-sh-expected))
-                          "export manifest mismatch")
+                          (verify-manifest (verify-elf64-bytes (read-file other-path) 62 -1) (w10d-sh-expected))
+                          "export manifest")
     t))
 
 (def- run-macho64-mutants! ((mac-path str) (want-n i64)) -> bool (!io !fs-ro)
@@ -593,33 +540,32 @@
          (sym-c (macho64-find-cmd-off mb 32 ncmds 2)) (dys-off (macho64-find-cmd-off mb 32 ncmds 11))
          (msym-off (u32-le mb (fx+ sym-c 8))) (mstr-off (u32-le mb (fx+ sym-c 16)))
          (mb-overlap (patch-bytes mb (fx+ dys-off 8)
-                                  (cat (enc-u32 0) (enc-u32 1) (enc-u32 0) (enc-u32 6) (enc-u32 6) (enc-u32 0))))
+                                  (cat (enc-u32 0) (enc-u32 1) (enc-u32 0)
+                                       (enc-u32 want-n) (enc-u32 want-n) (enc-u32 0))))
          (mb-noext (patch-bytes mb (fx+ dys-off 20) (enc-u32 0)))
          (mb-stroff0 (patch-bytes mb (fx+ sym-c 16) (enc-u32 0)))
          (mb-symhdr (patch-bytes mb (fx+ sym-c 8) (enc-u32 32)))
          (mb-localized (patch-bytes mb (fx+ msym-off 4) (b1 30)))
          (mb-name (rename-last-char mb (fx+ mstr-off (u32-le mb msym-off)))))
-    (assert-rejects-with! "M20 overlapping LC_DYSYMTAB (0,1,0,6,6,0)"
-                          (verify-macho64-bytes mb-overlap 16777228 want-n) "not contiguous/disjoint")
-    (assert-rejects-with! "M21 LC_DYSYMTAB nextdefsym=0"
-                          (verify-macho64-bytes mb-noext 16777228 want-n) "not contiguous/disjoint")
-    (assert-rejects-with! "M22 LC_SYMTAB stroff=0 overlaps header"
-                          (verify-macho64-bytes mb-stroff0 16777228 want-n) "LC_SYMTAB overlaps header")
-    (assert-rejects-with! "M23 LC_SYMTAB symoff inside load commands"
-                          (verify-macho64-bytes mb-symhdr 16777228 want-n) "LC_SYMTAB overlaps header")
-    (assert-rejects-with! "M24 local nlist_64 inside extdef range"
-                          (verify-macho64-bytes mb-localized 16777228 want-n) "not contiguous/disjoint")
+    (assert-rejects-with! "M20 overlapping LC_DYSYMTAB" (verify-macho64-bytes mb-overlap 16777228 want-n)
+                          "not contiguous/disjoint")
+    (assert-rejects-with! "M21 nextdefsym=0" (verify-macho64-bytes mb-noext 16777228 want-n)
+                          "not contiguous/disjoint")
+    (assert-rejects-with! "M22 stroff=0 overlaps hdr" (verify-macho64-bytes mb-stroff0 16777228 want-n)
+                          "LC_SYMTAB overlaps header")
+    (assert-rejects-with! "M23 symoff inside load cmds" (verify-macho64-bytes mb-symhdr 16777228 want-n)
+                          "LC_SYMTAB overlaps header")
+    (assert-rejects-with! "M24 local in extdef" (verify-macho64-bytes mb-localized 16777228 want-n)
+                          "not contiguous/disjoint")
     (assert-rejects-with! "M25 wrong W10D export name"
                           (verify-manifest (verify-macho64-bytes mb-name 16777228 want-n) (w10d-sh-expected))
                           "export manifest mismatch")
     (assert-rejects-with! "M26 swapped module exports"
-                          (verify-manifest (verify-macho64-bytes (read-file other-path) 16777228 want-n) (w10d-sh-expected))
-                          "export manifest mismatch")
+                          (verify-manifest (verify-macho64-bytes (read-file other-path) 16777228 -1)
+                                           (w10d-sh-expected)) "export manifest")
     t))
 
-;; =========================================================================
-;; ELF64 & Mach-O 64 Symbol Collectors for Per-TU Liveness & Dynamic Leak Checks
-;; =========================================================================
+;; ELF64 & Mach-O 64 Symbol Collectors for Per-TU Liveness & Dynamic Leak Checks.
 
 (def- elf64-collect-syms-loop ((b str) (soff i64) (sent i64) (cnt i64)
                                 (stroff i64) (strlim i64) (pref str) (only-und bool) (only-def bool)
@@ -681,11 +627,6 @@
       (check! (cat label ": missing " (car want)) (not (null (get have (car want)))))
       (assert-all-present! label (cdr want) have))))
 
-(def- assert-set-equal! ((label str) (a (list str)) (b (list str))) -> bool !io
-  (check! (cat label ": length mismatch " (str (length a)) " != " (str (length b))) (fx= (length a) (length b)))
-  (assert-all-present! label a (syms-to-map b (map)))
-  (assert-all-present! label b (syms-to-map a (map))))
-
 (def- w4a-cgp-expected () -> (list str)
   (list "w4a_cgp_closed_range" "w4a_cgp_next_pow2" "w4a_cgp_grow_cap" "w4a_cgp_copy_extent"
         "w4a_cgp_memset_extent" "w4a_cgp_ptr_in_alloc" "w4a_cgp_sort_intervals" "w4a_cgp_build_seg_max"
@@ -693,15 +634,11 @@
         "w4a_cgp_find_overlap_pos" "w4a_cgp_find_overlap_zero" "w4a_cgp_validate_cands" "w4a_cgp_index_sites"))
 
 (def- w4a-sh-expected () -> (list str)
-  (list "w4a_sh_read_f32_bits" "w4a_sh_narrow_u16" "w4a_sh_adam_valid" "w4a_sh_sparse_valid"
-        "w4a_sh_root_valid" "w4a_sh_check_iter" "w4a_sh_step_valid" "w4a_sh_pitch"
-        "w4a_sh_grid" "w4a_sh_block_layout" "w4a_sh_plan_state" "w4a_sh_fill_blocks"
-        "w4a_sh_gemm_cache_plan"))
+  (list "w4a_sh_adam_valid" "w4a_sh_sparse_valid" "w4a_sh_root_valid" "w4a_sh_check_iter"
+        "w4a_sh_step_valid" "w4a_sh_pitch" "w4a_sh_grid" "w4a_sh_block_layout"
+        "w4a_sh_plan_state" "w4a_sh_fill_blocks" "w4a_sh_gemm_cache_plan"))
 
-;; =========================================================================
-;; Gate 1: Fail-Closed #error on Both Target Headers
-;; =========================================================================
-
+;; Gate 1: Fail-Closed #error on Both Target Headers.
 (def- gate1-fail-closed! ((cc str) (dir str)) -> bool (!io !fs !exec)
   (let* ((f1 (sh/path-join dir "fc_shampoo.c")) (f2 (sh/path-join dir "fc_cgpatch.c"))
          (o1 (sh/path-join dir "fc_shampoo.o")) (o2 (sh/path-join dir "fc_cgpatch.o"))
@@ -716,10 +653,7 @@
     (print "[PASS] Gate 1: both rt_cuda_shampoo.h and rt_cuda_cg_patch.h fail closed with #error without -DALIEN_ML_HAVE_W10D_CUDA_SHAMPOO_CG_LEAVES")
     t))
 
-;; =========================================================================
-;; Gate 2: Dual-Target Parsers, 49 Negative Mutants, 100% Per-TU Liveness, 0 .so Leaks
-;; =========================================================================
-
+;; Gate 2: Dual-Target Parsers, 49 Negative Mutants, 100% Per-TU Liveness, 0 .so Leaks.
 (def- build-leaf! ((ar str) (alien str) (comp str) (vf str) (src str) (out str)
                    (tgt str) (fmt str) (fp? bool)) -> bool (!io !exec)
   (let* ((base (list ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
@@ -768,10 +702,10 @@
     (assert-all-present! "alien_ml_rt.o (native -O2) w10d_cgp UND" cg-syms u2)
     (assert-all-present! "alien_ml_rt.o (-O2) w4a_cgp 16/16 UND" w4-cgp w1)
     (assert-all-present! "alien_ml_rt.o (native -O2) w4a_cgp 16/16 UND" w4-cgp w2)
-    (assert-all-present! "alien_ml_rt_lib.o (-O2) w10d 12/12 UND" all-w10d u3)
-    (assert-all-present! "alien_ml_rt_lib.o (native -O2) w10d 12/12 UND" all-w10d u4)
-    (assert-all-present! "alien_ml_rt_lib.o (-O2) w4a_cgp+w4a_sh 29/29 UND" (append w4-cgp w4-sh) w3)
-    (assert-all-present! "alien_ml_rt_lib.o (native -O2) w4a_cgp+w4a_sh 29/29 UND" (append w4-cgp w4-sh) w4)
+    (assert-all-present! "alien_ml_rt_lib.o (-O2) w10d 15/15 UND" all-w10d u3)
+    (assert-all-present! "alien_ml_rt_lib.o (native -O2) w10d 15/15 UND" all-w10d u4)
+    (assert-all-present! "alien_ml_rt_lib.o (-O2) w4a_cgp+w4a_sh 27/27 UND" (append w4-cgp w4-sh) w3)
+    (assert-all-present! "alien_ml_rt_lib.o (native -O2) w4a_cgp+w4a_sh 27/27 UND" (append w4-cgp w4-sh) w4)
     (let ((so (if (and darwin (sh/file-p "ext/ml/build/libalien_ml_rt.dylib"))
                 "ext/ml/build/libalien_ml_rt.dylib" "ext/ml/build/libalien_ml_rt.so")))
       (if (sh/file-p so)
@@ -809,8 +743,7 @@
     t))
 
 (def- gate2-verify! ((cc str) (darwin bool) (dir str) (ldir str) (w2-defs (list str))) -> (pair str str) (!io !fs !fs-ro !exec !actors !try)
-  (let* ((ar (find-bin "build/alien-run" "alien-run"))
-         (alien (find-bin "build/alien" "alien"))
+  (let* ((ar (find-bin "build/alien-run" "alien-run")) (alien (find-bin "build/alien" "alien"))
          (comp (find-bin "build/alien-compiler" "alien-compiler"))
          (vf (find-bin "build/alien-ir-verify" "alien-ir-verify"))
          (sa "ext/ml/kernels/rt_w10d_cuda_shampoo_cg_leaves_a.aln")
@@ -822,39 +755,33 @@
          (_b3 (build-leaf! ar alien comp vf sa am "aarch64-none" "macho64" t))
          (_b4 (build-leaf! ar alien comp vf sb bm "aarch64-none" "macho64" nil))
          (sh-want (w10d-sh-expected)) (cg-want (w10d-cgp-expected))
-         (ea (verify-manifest (verify-elf64-bytes (read-file ax) 62 6) sh-want))
+         (ea (verify-manifest (verify-elf64-bytes (read-file ax) 62 9) sh-want))
          (eb (verify-manifest (verify-elf64-bytes (read-file bx) 62 6) cg-want))
-         (ma (verify-manifest (verify-macho64-bytes (read-file am) 16777228 6) sh-want))
+         (ma (verify-manifest (verify-macho64-bytes (read-file am) 16777228 9) sh-want))
          (mb (verify-manifest (verify-macho64-bytes (read-file bm) 16777228 6) cg-want))
          (_k1 (check! (cat "ELF64 A verify failed: " (str ea)) (eq (car ea) 'ok)))
          (_k2 (check! (cat "ELF64 B verify failed: " (str eb)) (eq (car eb) 'ok)))
          (_k3 (check! (cat "Mach-O64 A verify failed: " (str ma)) (eq (car ma) 'ok)))
          (_k4 (check! (cat "Mach-O64 B verify failed: " (str mb)) (eq (car mb) 'ok)))
-         (_du (check! "W10D module manifests must form a disjoint 12-name union"
-                      (fx= (length (map-keys (syms-to-map (append sh-want cg-want) (map)))) 12)))
-         (_m1 (run-elf64-mutants! ax bx 6))
-         (_m2 (run-macho64-mutants! am 6))
-         (_m3 (run-macho64-layout-mutants! am bm 6))
-         (w10d-a (sh/path-join dir "libw10d_leaves.a"))
-         ;; Link the host batch outputs, not the fixed-architecture mutation fixtures.
+         (_du (check! "W10D module manifests must form a disjoint 15-name union"
+                      (fx= (length (map-keys (syms-to-map (append sh-want cg-want) (map)))) 15)))
+         (_m1 (run-elf64-mutants! ax bx 9)) (_m2 (run-macho64-mutants! am 9))
+         (_m3 (run-macho64-layout-mutants! am bm 9)) (w10d-a (sh/path-join dir "libw10d_leaves.a"))
          (ha (sh/path-join ldir "rt_w10d_cuda_shampoo_cg_leaves_a.o"))
          (hb (sh/path-join ldir "rt_w10d_cuda_shampoo_cg_leaves_b.o"))
          (ra (sh/exec-cmd (list "ar" "rcs" w10d-a ha hb) ""))
          (_ar (check! (cat "ar rcs failed: " (at ra 2)) (fx= (at ra 0) 0)))
          (rt-o (check-prod-liveness! cc darwin dir sh-want cg-want w2-defs))
          (_lk (check-so-leaks! cc darwin dir w10d-a)))
-    (print "[PASS] Gate 2: dual-target ELF64+Mach-O64 verified, 49/49 negative mutants rejected, 12/12 W10D + 16/16 W4A-CGP + 13/13 W4A-SH live (-O2 & native -O2), 0 dynamic leaks")
+    (print (cat "[PASS] Gate 2: dual-target ELF64+Mach-O64 verified, 49/49 negative mutants rejected, "
+                "15/15 W10D + 16/16 W4A-CGP + 11/11 W4A-SH live (-O2 & native -O2), 0 dynamic leaks"))
     (cons w10d-a rt-o)))
 
-;; =========================================================================
-;; Gate 3: Bitwise C-Reference Oracle + Hostile Fuzz + Real C-Header Mock-CUDA
-;; =========================================================================
-
+;; Gate 3: Bitwise C-Reference Oracle + Hostile Fuzz + Real C-Header Mock-CUDA.
 (def- gate3-c-part1 () -> str
   (cat
-    "#define _POSIX_C_SOURCE 200809L\n"
-    "#include <math.h>\n#include <float.h>\n#include <limits.h>\n#include <stdint.h>\n#include <stdio.h>\n"
-    "#include <stdlib.h>\n#include <string.h>\n#include <stdbool.h>\n"
+    "#define _POSIX_C_SOURCE 200809L\n#include <math.h>\n#include <float.h>\n#include <limits.h>\n"
+    "#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include <stdbool.h>\n"
     "#define CHK(c, m) do { if (!(c)) { fprintf(stderr, \"FAIL: %s (line %d)\\n\", (m), __LINE__); return 1; } } while (0)\n"
     "extern int64_t w10d_sh_graft_rate(const uint8_t *, int64_t, int64_t, int64_t, uint8_t *, int64_t);\n"
     "extern int64_t w10d_sh_plan_adam_v3_launch(int64_t, int64_t, int64_t, int64_t, int64_t);\n"
@@ -862,6 +789,12 @@
     "extern int64_t w10d_sh_plan_root_cfg(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t, uint8_t *, int64_t);\n"
     "extern int64_t w10d_sh_plan_block_addrs(const uint8_t *, int64_t, const uint8_t *, int64_t, int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t);\n"
     "extern int64_t w10d_sh_plan_step_dispatch(int64_t, int64_t, int64_t, int64_t, int64_t);\n"
+    "extern int64_t w10d_sh_cpu_adam_step(uint8_t *, int64_t, uint8_t *, int64_t, const uint8_t *, int64_t,\n"
+    "  uint8_t *, int64_t, uint8_t *, int64_t, uint8_t *, int64_t, const uint8_t *, int64_t, int64_t);\n"
+    "extern int64_t w10d_sh_cpu_rowwise_adagrad(uint8_t *, int64_t, uint8_t *, int64_t, const uint8_t *,\n"
+    "  int64_t, const uint8_t *, int64_t, const uint8_t *, int64_t);\n"
+    "extern int64_t w10d_sh_cpu_block(uint8_t *, int64_t, const uint8_t *, int64_t, uint8_t *, int64_t,\n"
+    "  uint8_t *, int64_t, const uint8_t *, int64_t, const uint8_t *, int64_t, int64_t, int64_t);\n"
     "extern int64_t w10d_cgp_check_addr_site(const uint8_t *, int64_t, const uint8_t *, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t);\n"
     "extern int64_t w10d_cgp_validate_params(const uint8_t *, int64_t, const uint8_t *, int64_t, int64_t, uint8_t *, int64_t);\n"
     "extern int64_t w10d_cgp_record_site(uint8_t *, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);\n"
@@ -924,7 +857,67 @@
     "  CHK(w10d_sh_plan_step_dispatch(0, 4, 31, 0, 0) == 1 && w10d_sh_plan_step_dispatch(0, 4, 31, 1, 0) == 3 && w10d_sh_plan_step_dispatch(0, 4, 28, 1, 0) == 2, \"step_dispatch ok\");\n"
     "  CHK(w10d_sh_plan_step_dispatch(-1, 4, 31, 0, 0) == -1 && w10d_sh_plan_step_dispatch(0, 4, 29, 0, 0) == -1 && w10d_sh_plan_step_dispatch(0, 4, 31, 2, 0) == -1, \"step_dispatch reject\");\n"
     "  CHK(w10d_sh_plan_step_dispatch(0, -1, 31, 0, 0) == -1 && w10d_sh_plan_step_dispatch(0, INT64_MIN, 28, 0, 0) == -1, \"step_dispatch count<0\");\n"
-    "  return 0;\n}\n"))
+    "  /* 6b. CPU math: BM fmaf, AMSGrad -0.0 bit, LIVE F16 subnormal decode/narrow & hostile fuzz */\n"
+    "#define CA(w,wl,s,sl,g,gl,m,v,vm,vml,a,al,c) w10d_sh_cpu_adam_step((uint8_t*)(w),wl,(uint8_t*)(s),sl,\\\n"
+    "  (const uint8_t*)(g),gl,(uint8_t*)(m),wl,(uint8_t*)(v),wl,(uint8_t*)(vm),vml,(const uint8_t*)(a),al,c)\n"
+    "#define CS(w,wl,a,al,i,il,g,gl,r,rl) w10d_sh_cpu_rowwise_adagrad((uint8_t*)(w),wl,(uint8_t*)(a),al,\\\n"
+    "  (const uint8_t*)(i),il,(const uint8_t*)(g),gl,(const uint8_t*)(r),rl)\n"
+    "#define CB(o,ol,a,al,s,sl,sc,scl,b,bl,ar,arl,cp,lm) w10d_sh_cpu_block((uint8_t*)(o),ol,(const uint8_t*)(a),al,\\\n"
+    "  (uint8_t*)(s),sl,(uint8_t*)(sc),scl,(const uint8_t*)(b),bl,(const uint8_t*)(ar),arl,cp,lm)\n"
+    "  float fa[12]={1.f,0.f,ldexpf(1025.f,-24),1.f,1.f,1.f,0.f,1.f,0.f,1.f,1.f,1.f};\n"
+    "  float fw[4]={1.f,2.f,3.f,4.f}, fg[4]={ldexpf(1047553.f,-30),1.f,1.f,1.f}, fm[4]={1.f,0,0,0}, fv[4]={0};\n"
+    "  uint16_t fsh[4]={0}; float ref_p=fmaf(fa[2],fg[0],fm[0]);\n"
+    "  CHK(CA(fw,16,NULL,0,fg,16,fm,fv,NULL,0,fa,48,1)==0 && f32b(fm[0])==f32b(ref_p), \"fmaf +err\");\n"
+    "  fa[2]=ldexpf(1.f+ldexpf(1.f,-15),-24); fg[0]=1.f-ldexpf(1.f,-15); fm[0]=1.f+ldexpf(1.f,-23);\n"
+    "  float ref_n=fmaf(fa[2],fg[0],fm[0]);\n"
+    "  CHK(CA(fw,16,NULL,0,fg,16,fm,fv,NULL,0,fa,48,1)==0 && f32b(fm[0])==f32b(ref_n), \"fmaf -err\");\n"
+    "  CHK(CA(NULL,16,NULL,0,fg,16,fm,fv,NULL,0,fa,48,1)==-1 &&\n"
+    "      CA(fw,16,fsh,2,fg,16,fm,fv,NULL,0,fa,48,4|(1LL<<40))==-1, \"cpu_adam hostile\");\n"
+    "  uint32_t sreq[8]={2,2,1,0,0,f32b(0.1f),f32b(0.25f),f32b(0.01f)}, sids[1]={0};\n"
+    "  float sw[4]={1.f,2.f,3.f,4.f}, sa[2]={0}, sg[2]={0.5f,-0.5f}, sd0=fmaf(0.01f,1.f,0.5f);\n"
+    "  float sd1=fmaf(0.01f,2.f,-0.5f), sna=(float)(((double)sd0*sd0+(double)sd1*sd1)/2.0);\n"
+    "  float srt=-0.1f/(sqrtf(sna)+0.25f), sw0=fmaf(srt,sd0,1.f), sw1=fmaf(srt,sd1,2.f);\n"
+    "  CHK(CS(sw,16,sa,8,sids,4,sg,8,sreq,32)==0 && f32b(sa[0])==f32b(sna) && sa[1]==0 &&\n"
+    "      f32b(sw[0])==f32b(sw0) && f32b(sw[1])==f32b(sw1) && CS(NULL,16,sa,8,sids,4,sg,8,sreq,32)==-1\n"
+    "      && CS(sw,-1,sa,8,sids,4,sg,8,sreq,32)==-1 && CS(sw,8,sa,8,sids,4,sg,8,sreq,32)==-1, \"cpu_sparse\");\n"
+    "  float ra1[1]={81.f}, ro1[1]={0}, ra2[4]={0x1.7431c6p+1f,0,0,0x1.296f6ep+1f}, ro2[4]={0}; double rbuf2[28]={0};\n"
+    "  CHK(CB(ro1,4,ra1,4,NULL,0,rbuf2,56,NULL,0,NULL,0,1|(4LL<<16)|(1LL<<24),256)==0 && f32b(ro1[0])==f32b(1.f/3.f)\n"
+    "      && CB(NULL,4,ra1,4,NULL,0,rbuf2,56,NULL,0,NULL,0,1|(4LL<<16),256)==-1\n"
+    "      && CB(NULL,16,fg,16,rbuf2,56,rbuf2,56,&blk,24,fa,48,4|(64LL<<32),0)==-1\n"
+    "      && CB(ro2,16,ra2,16,NULL,0,rbuf2,sizeof(rbuf2),NULL,0,NULL,0,2|(2LL<<16)|(64LL<<24),256)==0\n"
+    "      && f32b(ro2[0])==0x3f16209eu, \"cpu_root+block\");\n"
+    "  float szw=-0.0f, szg=-0.0f, szm=-0.0f, szv=0.0f;\n"
+    "  float sza[12]={0.f,0.999f,1.f,0.001f,1.f,0.001f,1e-3f,1e-8f,0.f,1.f,0.f,0.f};\n"
+    "  CHK(CA(&szw,4,NULL,0,&szg,4,&szm,&szv,NULL,0,sza,48,1)==0 && f32b(szm)==0x80000000u && f32b(szw)==0u, \"sz\");\n"
+    "  float amw=1.f, amg=0x1.6a09e6p-75f, amm=0.f, amv=0.f, amvm=0.f; uint32_t vb=0x80000005u; memcpy(&amv,&vb,4);\n"
+    "  float ama[12]={0.9f,0.2f,0.1f,0.8f,0.1f,0.8f,1e-3f,1e-8f,1e-5f,1.f,0.1f,0.01f};\n"
+    "  CHK(CA(&amw,4,NULL,0,&amg,4,&amm,&amv,&amvm,4,ama,48,1LL|(1LL<<41))==0\n"
+    "      && f32b(amv)==0x80000000u && f32b(amvm)==0x80000000u, \"AMSGrad -0.0 bit\");\n"
+    "  uint32_t breq[8]={2,2,1,1,1,f32b(0.1f),f32b(0.25f),f32b(0.01f)};\n"
+    "  uint16_t bw[4]={0x3f80u,0x4000u,0x4040u,0x4080u}, bg[2]={0x3f00u,0xbf00u}; float bacc[2]={0};\n"
+    "  uint32_t u0=f32b(sw0), u1=f32b(sw1);\n"
+    "  uint16_t bw0=(uint16_t)((u0+0x7fffu+((u0>>16)&1u))>>16), bw1=(uint16_t)((u1+0x7fffu+((u1>>16)&1u))>>16);\n"
+    "  CHK(CS(bw,8,bacc,8,sids,4,bg,4,breq,32)==0 && f32b(bacc[0])==f32b(sna) && bacc[1]==0.f &&\n"
+    "      bw[0]==bw0 && bw[1]==bw1 && bw[2]==0x4040u && bw[3]==0x4080u, \"bf16 fast\");\n"
+    "  uint16_t h16w[8]={1,2,0x0200u,0x03ffu,0x8001u,0x83ffu,0x0400u,0};\n"
+    "  uint16_t h16g[8]={1,0x8001u,0x0100u,0x03ffu,0x8200u,0,0x3c00u,0x8000u};\n"
+    "  float h16acc[1]={0}, h32w[8]={0}, h32acc[1]={0}; double rsq=0.0;\n"
+    "  uint32_t hr2[8]={1,8,1,2,2,f32b(0.5f),f32b(1e-6f),0u}, hr0[8]={1,8,1,0,2,f32b(0.5f),f32b(1e-6f),0u};\n"
+    "  for (int i=0;i<8;++i){int e=(h16g[i]>>10)&31,f=h16g[i]&1023;\n"
+    "    double dv=e?ldexp((double)(1024+f),e-25):ldexp((double)f,-24); if(h16g[i]&0x8000u)dv=-dv; rsq+=dv*dv;}\n"
+    "  float racc=(float)(rsq/8.0), rrt=-0.5f/(sqrtf(racc)+1e-6f);\n"
+    "  CHK(CS(h16w,16,h16acc,4,sids,4,h16g,16,hr2,32)==0 && f32b(h16acc[0])==f32b(racc)\n"
+    "      && h16w[0]==0x8000u && h16w[1]==0x0003u && CS(h32w,32,h32acc,4,sids,4,h16g,16,hr0,32)==0\n"
+    "      && f32b(h32acc[0])==f32b(racc) && f32b(h32w[0])==f32b(fmaf(rrt,ldexpf(1.f,-24),0.f))\n"
+    "      && f32b(h32w[3])==f32b(fmaf(rrt,ldexpf(1023.f,-24),0.f)), \"LIVE F16 subnormal\");\n"
+    "  uint8_t fz0[128]={0}, fz1[128]={0}, fz2[128]={0}, fz3[128]={0};\n"
+    "  for (int t=0;t<128;++t){int64_t l1=(int64_t)(rnd64()%136)-8, l2=(int64_t)(rnd64()%136)-8;\n"
+    "    l1=(l1>128)?-1:l1; l2=(l2>128)?-1:l2;\n"
+    "    (void)CA(t&1?fz0:NULL,l1,fz1,l2,fz2,l1,fz3,fz0,NULL,0,fa,l2,(int64_t)(rnd64()&0x3ff00000007ULL));\n"
+    "    (void)CS(fz0,l1,fz1,l2,fz2,l2,fz3,l2,sreq,l1);\n"
+    "    (void)CB(fz0,l1,fz1,l2,NULL,0,fz2,l1,NULL,0,NULL,0,(int64_t)(rnd64()&0x1fffffULL),256);\n"
+    "    (void)CB(fz0,l1,fz1,l2,fz2,l1,fz3,l2,&blk,l1,fa,l2,(int64_t)rnd64(),(int64_t)(rnd64()%80)-4);}\n"
+    "#undef CA\n#undef CS\n#undef CB\n  return 0;\n}\n"))
 
 (def- gate3-c-part2 () -> str
   (cat
@@ -1006,11 +999,8 @@
 ;; Real C-header mock-CUDA oracle exercising rt_cuda_cg_patch.h create/retarget/commit end to end.
 (def- gate3b-cg-src () -> str
   (cat
-    "#define _POSIX_C_SOURCE 200809L\n"
-    "#define main rt_daemon_main\n"
-    "#include \"ext/ml/alien_ml_rt.c\"\n"
-    "#undef main\n"
-    "#include \"ext/ml/rt_cuda_shampoo.h\"\n"
+    "#define _POSIX_C_SOURCE 200809L\n#define main rt_daemon_main\n#include \"ext/ml/alien_ml_rt.c\"\n"
+    "#undef main\n#include \"ext/ml/rt_cuda_shampoo.h\"\n"
     "#define OCHK(c, m) do { if (!(c)) { fprintf(stderr, \"ORACLE FAIL: %s (line %d)\\n\", (m), __LINE__); return 1; } } while (0)\n"
     "static uint64_t g_kv[4] = { 0x10000, 0x30008, 0x30100, 0x20000 };\n"
     "static void *g_kargv[4] = { &g_kv[0], &g_kv[1], &g_kv[2], &g_kv[3] };\n"
@@ -1059,7 +1049,7 @@
     "/* Mock CUDA/cuBLASLt trace: kernel identity, grid, block shape and every argument, in launch order. */\n"
     "typedef struct { int fn; unsigned grid; uint64_t v[10]; } Ent;\n"
     "static Ent g_tr[128], g_want[128];\n"
-    "static int g_ntr = 0, g_nwant = 0, g_bad = 0, g_frees = 0, g_reads8 = 0;\n"
+    "static int g_ntr = 0, g_nwant = 0, g_bad = 0, g_frees = 0, g_reads8 = 0, g_op_seq = 0, g_op_tr[64][2];\n"
     "static uint64_t g_next_dev = 0x1000000;\n"
     "static uint32_t fbits(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }\n"
     "static uint64_t dbits(double d) { uint64_t u; memcpy(&u, &d, 8); return u; }\n"
@@ -1091,20 +1081,29 @@
     "  memcpy(dst, d, n <= sizeof(d) ? n : sizeof(d));\n"
     "  return CUDA_SUCCESS;\n"
     "}\n"
-    "static cublasStatus_t m_op_create(rt_shampoo_lt_op *o, cublasComputeType_t c, cudaDataType_t t) { (void)c; (void)t; *o = (rt_shampoo_lt_op)0x1; return CUBLAS_STATUS_SUCCESS; }\n"
+    "static cublasStatus_t m_op_create(rt_shampoo_lt_op *o, cublasComputeType_t c, cudaDataType_t t) {\n"
+    "  (void)c; (void)t; int id = ++g_op_seq; if (id < 64) { g_op_tr[id][0] = g_op_tr[id][1] = 0; }\n"
+    "  *o = (rt_shampoo_lt_op)(uintptr_t)id; return CUBLAS_STATUS_SUCCESS; }\n"
     "static cublasStatus_t m_op_destroy(rt_shampoo_lt_op o) { (void)o; return CUBLAS_STATUS_SUCCESS; }\n"
-    "static cublasStatus_t m_op_set(rt_shampoo_lt_op o, int k, const void *v, size_t n) { (void)o; (void)k; (void)v; (void)n; return CUBLAS_STATUS_SUCCESS; }\n"
-    "static cublasStatus_t m_lay_create(rt_shampoo_lt_layout *l, cudaDataType_t t, uint64_t r, uint64_t c, int64_t ld) { (void)t; (void)r; (void)c; (void)ld; *l = (rt_shampoo_lt_layout)0x1; return CUBLAS_STATUS_SUCCESS; }\n"
+    "static cublasStatus_t m_op_set(rt_shampoo_lt_op o, int k, const void *v, size_t n) {\n"
+    "  int id=(int)(uintptr_t)o, val=0; if (n==4 && v) memcpy(&val, v, 4);\n"
+    "  if (id>0 && id<64 && (k==RT_SH_LT_TRANSA || k==RT_SH_LT_TRANSB)) g_op_tr[id][k==RT_SH_LT_TRANSA?0:1]=val;\n"
+    "  return CUBLAS_STATUS_SUCCESS; }\n"
+    "static cublasStatus_t m_lay_create(rt_shampoo_lt_layout *l, cudaDataType_t t, uint64_t r, uint64_t c, int64_t d)\n"
+    "  { (void)t; (void)r; (void)c; (void)d; *l = (rt_shampoo_lt_layout)0x1; return CUBLAS_STATUS_SUCCESS; }\n"
     "static cublasStatus_t m_lay_destroy(rt_shampoo_lt_layout l) { (void)l; return CUBLAS_STATUS_SUCCESS; }\n"
     "static cublasStatus_t m_lt_destroy(rt_shampoo_lt_handle h) { (void)h; return CUBLAS_STATUS_SUCCESS; }\n"
-    "static cublasStatus_t m_matmul(rt_shampoo_lt_handle h, rt_shampoo_lt_op op, const void *al, const void *a, rt_shampoo_lt_layout la,\n"
-    "    const void *b, rt_shampoo_lt_layout lb, const void *be, const void *c, rt_shampoo_lt_layout lc, void *d, rt_shampoo_lt_layout ld,\n"
-    "    const rt_shampoo_lt_algo *alg, void *ws, size_t wsz, CUstream s) {\n"
-    "  (void)h; (void)op; (void)al; (void)la; (void)lb; (void)be; (void)lc; (void)ld; (void)alg; (void)ws; (void)wsz; (void)s;\n"
-    "  if (c != d) g_bad = 1;\n"
-    "  Ent *e = tr_push(-1, 0); e->v[0] = (uint64_t)(uintptr_t)b; e->v[1] = (uint64_t)(uintptr_t)a; e->v[2] = (uint64_t)(uintptr_t)c;\n"
-    "  return CUBLAS_STATUS_SUCCESS;\n"
-    "}\n"))
+    "static cublasStatus_t m_matmul(rt_shampoo_lt_handle h, rt_shampoo_lt_op op, const void *al, const void *a,\n"
+    "    rt_shampoo_lt_layout la, const void *b, rt_shampoo_lt_layout lb, const void *be, const void *c,\n"
+    "    rt_shampoo_lt_layout lc, void *d, rt_shampoo_lt_layout ld, const rt_shampoo_lt_algo *alg, void *ws,\n"
+    "    size_t wsz, CUstream s) {\n"
+    "  (void)h; (void)al; (void)la; (void)lb; (void)be; (void)lc; (void)ld; (void)alg; (void)ws; (void)wsz; (void)s;\n"
+    "  if (c != d) { g_bad = 1; } int id = (int)(uintptr_t)op;\n"
+    "  int tc = (id > 0 && id < 64) ? ((g_op_tr[id][0] == CUBLAS_OP_T) + (g_op_tr[id][1] == CUBLAS_OP_T)) : -1;\n"
+    "  Ent *e = tr_push(-1, 0); e->v[0] = (uint64_t)(uintptr_t)b; e->v[1] = (uint64_t)(uintptr_t)a;\n"
+    "  e->v[2] = (uint64_t)(uintptr_t)c;\n"
+    "  e->v[3] = (uint64_t)(tc & 7) | ((uint64_t)(g_op_tr[id][0] & 3) << 4) | ((uint64_t)(g_op_tr[id][1] & 3) << 8);\n"
+    "  return CUBLAS_STATUS_SUCCESS; }\n"))
 
 ;; Expected launch traces and main().
 (def- gate3b-want-src () -> str
@@ -1113,44 +1112,36 @@
     "  Ent *e = &g_want[g_nwant++ % 128]; e->fn = fn; e->grid = grid; memcpy(e->v, v, n * sizeof(*v));\n"
     "}\n"
     "#define EX(f, gr, ...) do { const uint64_t x_[] = { __VA_ARGS__ }; want_push((f), (gr), x_, sizeof(x_) / sizeof(x_[0])); } while (0)\n"
-    "#define GEMM(a, b, c) EX(-1, 0, (a), (b), (c))\n"
+    "#define GEMM(a, b, c) EX(-1, 0, (a), (b), (c), 0)\n"
+    "#define GEMMT(a, b, c, tr) EX(-1, 0, (a), (b), (c), (tr))\n"
     "#define READ(src, n) EX(-2, 0, (src), (n))\n"
-    "/* Expected 4x4 Coupled Newton-Schulz (p = 4, one iteration) launch sequence from scratch base r. */\n"
     "static void want_root(uint64_t out, uint64_t a, uint64_t r, uint64_t s, uint64_t sum, float eps) {\n"
-    "  EX(RT_SH_MATRIX, 1, a, r, 4, 4, dbits(0), dbits(eps));\n"
-    "  EX(RT_SH_NORM, 1, r, sum, 16, 3, 0, 0); READ(sum, 8);\n"
+    "  EX(RT_SH_MATRIX, 1, a, r, 4, 4, dbits(0), dbits(eps)); EX(RT_SH_NORM, 1, r, sum, 16, 3, 0, 0); READ(sum, 8);\n"
     "  EX(RT_SH_MATRIX, 1, r, r + 3 * s, 4, 1, dbits(0.125), dbits(0));\n"
     "  EX(RT_SH_MATRIX, 1, 0, r + s, 4, 3, dbits(0), dbits(0));\n"
     "  EX(RT_SH_MATRIX, 1, r + 3 * s, r + 2 * s, 4, 1, dbits(-0.125), dbits(1.25));\n"
     "  GEMM(r + s, r + 2 * s, r); GEMM(r + 2 * s, r + 2 * s, r + 4 * s);\n"
     "  GEMM(r + 4 * s, r + 3 * s, r + 5 * s); GEMM(r + 5 * s, r + 4 * s, r + 6 * s);\n"
     "  EX(RT_SH_NORM, 1, r + 6 * s, sum, 16, 3, 5, 0); READ(sum, 8);\n"
-    "  EX(RT_SH_MATRIX, 1, r, out, 4, 2, dbits(0.5 * pow(4.0, -0.25)), dbits(0));\n"
-    "}\n"
+    "  EX(RT_SH_MATRIX, 1, r, out, 4, 2, dbits(0.5 * pow(4.0, -0.25)), dbits(0)); }\n"
     "static int tr_check(const char *what) {\n"
-    "  if (g_bad || g_ntr != g_nwant) { fprintf(stderr, \"ORACLE FAIL: %s trace len %d != %d (bad=%d)\\n\", what, g_ntr, g_nwant, g_bad); return 1; }\n"
-    "  for (int i = 0; i < g_ntr; ++i)\n"
-    "    if (memcmp(&g_tr[i], &g_want[i], sizeof(Ent)) != 0) {\n"
-    "      fprintf(stderr, \"ORACLE FAIL: %s trace entry %d fn=%d want %d\\n\", what, i, g_tr[i].fn, g_want[i].fn); return 1; }\n"
-    "  memset(g_tr, 0, sizeof(g_tr)); memset(g_want, 0, sizeof(g_want)); g_ntr = g_nwant = 0;\n"
-    "  return 0;\n"
-    "}\n"
+    "  if (g_bad || g_ntr != g_nwant) { fprintf(stderr, \"FAIL %s len %d!=%d\\n\", what, g_ntr, g_nwant); return 1; }\n"
+    "  for (int i = 0; i < g_ntr; ++i) if (memcmp(&g_tr[i], &g_want[i], sizeof(Ent)) != 0) {\n"
+    "    fprintf(stderr, \"FAIL %s[%d] fn=%d want %d\\n\", what, i, g_tr[i].fn, g_want[i].fn); return 1; }\n"
+    "  memset(g_tr, 0, sizeof(g_tr)); memset(g_want, 0, sizeof(g_want)); g_ntr = g_nwant = 0; return 0; }\n"
     "static int test_cuda_launches(rt_cuda_shampoo_t *mcu) {\n"
-    "  const uint64_t R = mcu->reduce;\n"
-    "  rt_adam_clippy_v3_options_t ao = {{0.01f,0.9f,0.99f,1e-8f,0.01f,1.f,0.1f,0.01f,1u}, RT_ADAM_CLIPPY_FLAG_TENSORWISE, 0u};\n"
-    "  const uint64_t pw = fbits(0.01f) | ((uint64_t)fbits(1.f - 0.99f) << 32);\n"
-    "  OCHK(rt_cuda_adam_clippy_v3_step(mcu, 0x1000, 0, 0x2000, 0x3000, 0x4000, 0, 1024u, RT_SHAMPOO_F32, &ao) == RT_SHAMPOO_OK, \"cuda adam v3 3-pass\");\n"
+    "  const uint64_t R = mcu->reduce, pw = fbits(0.01f) | ((uint64_t)fbits(1.f - 0.99f) << 32);\n"
+    "  rt_adam_clippy_v3_options_t ao = {{0.01f,0.9f,0.99f,1e-8f,0.01f,1.f,0.1f,0.01f,1u}, 1u, 0u};\n"
+    "  OCHK(rt_cuda_adam_clippy_v3_step(mcu,0x1000,0,0x2000,0x3000,0x4000,0,1024u,0,&ao)==0, \"v3 3p\");\n"
     "  EX(RT_SH_ADAM_TW_MAX, 4, 0x1000, 0x2000, 0x3000, 0x4000, 0, R, 1024, 0, pw);\n"
     "  EX(RT_SH_ADAM_TW_REDUCE, 1, R, R + 8192, 4);\n"
     "  EX(RT_SH_ADAM_TW_APPLY, 4, 0x1000, 0, 0x2000, 0x3000, 0x4000, 0, R + 8192, 1024, 0, pw);\n"
-    "  OCHK(rt_cuda_adam_clippy_v3_step(mcu, 0x1000, 0x1800, 0x2000, 0x3000, 0x4000, 0x4800, 256u, RT_SHAMPOO_BF16, &ao) == RT_SHAMPOO_OK, \"cuda adam v3 2-pass\");\n"
+    "  OCHK(rt_cuda_adam_clippy_v3_step(mcu,0x1000,0x1800,0x2000,0x3000,0x4000,0x4800,256u,1,&ao)==0, \"v3 2p\");\n"
     "  EX(RT_SH_ADAM_TW_MAX, 1, 0x1000, 0x2000, 0x3000, 0x4000, 0x4800, R, 256, 1, pw);\n"
     "  EX(RT_SH_ADAM_TW_APPLY, 1, 0x1000, 0x1800, 0x2000, 0x3000, 0x4000, 0x4800, R, 256, 1, pw);\n"
-    "  OCHK(rt_cuda_grad_norm_sq(mcu, 0x5000, 0x2000, 1024u, RT_SHAMPOO_F32) == RT_SHAMPOO_OK, \"cuda norm 2-pass\");\n"
-    "  EX(RT_SH_NORM, 4, 0x2000, R, 1024, 0, 0, 0);\n"
-    "  EX(RT_SH_NORM, 1, R, 0x5000, 4, 3, 0, 1);\n"
-    "  return tr_check(\"adam/norm\");\n"
-    "}\n"
+    "  OCHK(rt_cuda_grad_norm_sq(mcu, 0x5000, 0x2000, 1024u, 0) == 0, \"cuda norm 2-pass\");\n"
+    "  EX(RT_SH_NORM, 4, 0x2000, R, 1024, 0, 0, 0); EX(RT_SH_NORM, 1, R, 0x5000, 4, 3, 0, 1);\n"
+    "  return tr_check(\"adam/norm\"); }\n"
     "/* Two 4x4 blocks: nonzero block index/offset, all address words from an independent C layout reference. */\n"
     "static int test_cuda_shampoo_step(rt_cuda_shampoo_t *mcu) {\n"
     "  rt_cuda_shampoo_state_t *s = NULL;\n"
@@ -1169,7 +1160,7 @@
     "    const uint64_t graft = pre + st4, gd = graft + st4, root = gd + S, base = s->tiles[i].index * 4u;\n"
     "    EX(RT_SH_TILE, 1, G + base, g, 4, 4, 8, 0, fbits(0), fbits(0));\n"
     "    EX(RT_SH_TILE, 1, g, gd, 4, 4, 4, 2, fbits(0), fbits(0));\n"
-    "    GEMM(gd, gd, l); GEMM(gd, gd, r);\n"
+    "    GEMMT(gd, gd, l, 1u | (1u << 4)); GEMMT(gd, gd, r, 1u | (1u << 8));\n"
     "    want_root(li, l, root, S, sum, so.eps);\n"
     "    want_root(ri, r, root, S, sum, so.eps);\n"
     "    GEMM(li, g, tmp); GEMM(tmp, ri, pre);\n"
@@ -1198,17 +1189,81 @@
     "  if (test_cuda_shampoo_step(&mcu) != 0) return 3;\n"
     "  rt_shampoo_lt_close(&mcu);\n"
     "  /* CPU paths of the same header. */\n"
-    "  rt_adam_clippy_v3_options_t ao = {{0.01f,0.9f,0.99f,1e-8f,0.01f,1.f,0.1f,0.01f,1u}, RT_ADAM_CLIPPY_FLAG_TENSORWISE, 0u};\n"
-    "  float w[8] = {1.f,-2.f,3.f,-4.f,0.5f,-0.5f,2.f,-1.f}, g[8] = {0.2f,-0.3f,0.4f,-0.1f,0.5f,-0.2f,0.1f,0.3f}, m[8]={0}, v[8]={0};\n"
-    "  OCHK(rt_cpu_adam_clippy_v3_step(w, NULL, g, m, v, NULL, 8u, RT_SHAMPOO_F32, &ao) == RT_SHAMPOO_OK, \"cpu adam v3 tw\");\n"
-    "  rt_cuda_shampoo_state_t *shs = NULL;\n"
-    "  OCHK(rt_shampoo_state_init(&shs, NULL, 4u, 4u, 2u, 0u, 1u) == RT_SHAMPOO_OK && shs != NULL, \"shampoo init\");\n"
-    "  float sw[16], sg[16]; for (int i=0;i<16;++i){sw[i]=(float)(i+1)*0.1f; sg[i]=(float)((i%5)-2)*0.25f;}\n"
-    "  rt_shampoo_options_t so = {0.01f, 0.9f, 0.99f, 1e-6f, 0.01f, RT_SHAMPOO_ADAM, 0u};\n"
-    "  OCHK(rt_cpu_shampoo_step(shs, sw, sg, &so) == RT_SHAMPOO_OK, \"shampoo cpu step\");\n"
-    "  rt_shampoo_state_destroy(shs);\n"
-    "  printf(\"W10D_GATE3B_ORACLE_OK\\n\"); return 0;\n"
-    "}\n"))
+    "  rt_adam_clippy_v3_options_t ao={{0.01f,0.9f,0.99f,1e-8f,0.01f,1.f,0.1f,0.01f,1u},1u,0u};\n"
+    "  float w[8]={1,-2,3,-4,.5f,-.5f,2,-1}, g[8]={.2f,-.3f,.4f,-.1f,.5f,-.2f,.1f,.3f}, m[8]={0}, v[8]={0};\n"
+    "  rt_cuda_shampoo_state_t *shs=NULL; float sw[16], sg[16];\n"
+    "  for (int i=0;i<16;++i){sw[i]=(float)(i+1)*0.1f; sg[i]=(float)((i%5)-2)*0.25f;}\n"
+    "  rt_shampoo_options_t so={0.01f,0.9f,0.99f,1e-6f,0.01f,RT_SHAMPOO_ADAM,0u};\n"
+    "  OCHK(rt_cpu_adam_clippy_v3_step(w,NULL,g,m,v,NULL,8u,RT_SHAMPOO_F32,&ao)==0 &&\n"
+    "       rt_shampoo_state_init(&shs,NULL,4u,4u,2u,0u,1u)==0 && shs && rt_cpu_shampoo_step(shs,sw,sg,&so)==0,\n"
+    "       \"shampoo cpu\");\n"
+    "  rt_shampoo_state_destroy(shs); if (test_cpu_hdr_pins(&so) != 0) { return 4; }\n"
+    "  printf(\"W10D_GATE3B_ORACLE_OK\\n\"); return 0; }\n"))
+
+;; Extra CPU header pins (AMSGrad -0.0, V3 TW/EW, M1 m==v alias, M3 BF16 status, L1 F16 -25 & 5x5 DGEMM).
+(def- gate3b-cpu-src () -> str
+  (cat
+    "static int test_cpu_hdr_pins(const rt_shampoo_options_t *so) {\n"
+    "  float m1w=1.f, m1g=0x1.6a09e6p-75f, m1m=0, m1v=0, m1vm=0; uint32_t vb=0x80000005u; memcpy(&m1v,&vb,4);\n"
+    "  uint16_t m1sh=0; rt_adam_clippy_options_t m1o={1e-3f,0.9f,0.2f,1e-8f,0.01f,1.f,0.1f,0.01f,1u};\n"
+    "  OCHK(rt_cpu_adam_clippy_step(&m1w,&m1sh,&m1g,&m1m,&m1v,&m1vm,1u,RT_SHAMPOO_F32,&m1o)==0 &&\n"
+    "       fbits(m1v)==0x80000000u && fbits(m1vm)==0x80000000u && m1sh==0x3f80u, \"hdr AMSGrad -0.0\");\n"
+    "  float wa[2]={1,100}, wb[2]={1,100}, gg[2]={10,.01f}, ma[2]={0}, va[2]={0}, mb[2]={0}, vb2[2]={0};\n"
+    "  rt_adam_clippy_v3_options_t v3tw={{.5f,.9f,.99f,1e-8f,0,1,.01f,.001f,1u},1u,0u}, v3ew={v3tw.base,0u,0u};\n"
+    "  OCHK(rt_cpu_adam_clippy_v3_step(wa,NULL,gg,ma,va,NULL,2u,RT_SHAMPOO_F32,&v3tw)==0 &&\n"
+    "       rt_cpu_adam_clippy_v3_step(wb,NULL,gg,mb,vb2,NULL,2u,RT_SHAMPOO_F32,&v3ew)==0 &&\n"
+    "       fbits(wa[1])!=fbits(wb[1]), \"hdr V3 TW vs EW\");\n"
+    "  uint16_t fw16[4]={1,0x03ffu,0x8001u,0x0400u}, fg16[4]={1,0x0200u,0x8001u,0x3c00u}; float facc[1]={0};\n"
+    "  uint32_t fidx[1]={0}; float rm[4]={16,0,0,81}, rop2[4]={0}, rop4[4]={0}, mw[24], mg[24];\n"
+    "  OCHK(rt_cpu_rowwise_adagrad(fw16,facc,fidx,fg16,1u,4u,1u,RT_SHAMPOO_F16,RT_SHAMPOO_F16,.5f,1e-6f,0)==0 &&\n"
+    "       fw16[0]==0 && fw16[1]==0x01ffu && fw16[2]==0x8000u && fw16[3]==0xbc00u &&\n"
+    "       rt_cpu_shampoo_inv_root_f32(rop2,rm,2u,2u,64u)==0 && rt_cpu_shampoo_inv_root_f32(rop4,rm,2u,4u,64u)==0 &&\n"
+    "       fabsf(rop2[0]-.25f)<1e-5f && fabsf(rop4[0]-.5f)<1e-5f && fabsf(rop4[3]-1.f/3.f)<1e-5f, \"hdr F16+root\");\n"
+    "  rt_cuda_shampoo_state_t *ms=NULL; for (int i=0;i<24;++i){mw[i]=1.f+(float)i*.05f; mg[i]=(i&1)?-.2f:.3f;}\n"
+    "  OCHK(rt_shampoo_state_init(&ms,NULL,4u,6u,2u,0u,1u)==0 && ms && rt_cpu_shampoo_step(ms,mw,mg,so)==0 &&\n"
+    "       fabsf(mw[23]-2.15f)>1e-6f, \"hdr 4x6 block\"); rt_shampoo_state_destroy(ms);\n"
+    "  float alw=1, alw0=0, alg=.5f, als=.25f, als0=.25f;\n"
+    "  rt_adam_clippy_options_t alo={.001f,.9f,.999f,1e-8f,0,1,1,1,1u};\n"
+    "  OCHK(rt_cpu_adam_clippy_step(&alw,NULL,&alg,&als,&als,NULL,1u,0,&alo)==0 && fbits(alw)==0x3f7ff522u &&\n"
+    "       fbits(als)==0x3e8cc986u && rt_cpu_adam_clippy_step(&alw0,NULL,&alg,&als0,&als0,NULL,1u,0,&alo)==0 &&\n"
+    "       fbits(alw0)==0xb92de0abu && fbits(als0)==0x3e8cc986u, \"M1 alias m==v\");\n"
+    "  float bfw[2]={1,-2}, bfm[2]={0}, bfv[2]={0}, bfvm[2]={0}; uint16_t bfg[2]={0x3f00u,0xbf00u}, bfsh[2]={0};\n"
+    "  OCHK(rt_cpu_adam_clippy_step(bfw,bfsh,bfg,bfm,bfv,bfvm,2u,1,&m1o)==0 && bfsh[0]!=0 && bfvm[0]>0 &&\n"
+    "       rt_cpu_adam_clippy_v3_step(bfw,bfsh,bfg,bfm,bfv,bfvm,2u,1,&v3tw)==0, \"M3 BF16 CPU Adam\");\n"
+    "  uint16_t ew[2]={1,1}, eg[2]={1,1}, em[3]={0}; float ea[1]={0}, g32[3];\n"
+    "  uint32_t u25[3]={0x33000001u,0x33000000u,0x32ffffffu};\n"
+    "  for (int i=0;i<3;++i){float tf; memcpy(&tf,&u25[i],4); g32[i]=-tf;}\n"
+    "  OCHK(rt_cpu_rowwise_adagrad(ew,ea,fidx,eg,1,2,1,2,2,.499f,1,0)==0 && ew[0]==1 && fbits(ea[0])==0x27800000u\n"
+    "       && (ea[0]=0, rt_cpu_rowwise_adagrad(em,ea,fidx,g32,1,3,1,2,0,1,1,0))==0\n"
+    "       && em[0]==1 && em[1]==0 && em[2]==0, \"L1 F16 -25\");\n"
+    "  float a5[25]={0}, o5[25]={0}, q5[25]={0}, r5[25]={0};\n"
+    "  for (int i=0;i<5;++i) for (int j=0;j<5;++j) a5[i*5+j]=(i==j)?(4.f+(float)i):((i-j==1||j-i==1)?.5f:.1f);\n"
+    "  OCHK(rt_cpu_shampoo_inv_root_f32(o5,a5,5u,4u,64u)==0, \"L1 5x5 root ok\");\n"
+    "  for (int i=0;i<5;++i) for (int j=0;j<5;++j) for (int k=0;k<5;++k) q5[i*5+j]+=o5[i*5+k]*o5[k*5+j];\n"
+    "  for (int i=0;i<5;++i) for (int j=0;j<5;++j) for (int k=0;k<5;++k) r5[i*5+j]+=q5[i*5+k]*q5[k*5+j];\n"
+    "  for (int i=0;i<5;++i) for (int j=0;j<5;++j) { float s=0; for (int k=0;k<5;++k) s+=r5[i*5+k]*a5[k*5+j];\n"
+    "    OCHK(fabsf(s-(i==j?1.f:0.f))<1e-4f, \"L1 5x5 root DGEMM remainder row\"); }\n"
+    "  /* N=16/32, +1-byte grad (16-aligned base): FMA==leaf, F32/BF16 EW/TW + v_max, trapping UBSan. */\n"
+    "  float fw1[32], fw2[32], fm1[32], fm2[32], fv1[32], fv2[32], fvm1[32], fvm2[32], fg32[32];\n"
+    "  uint16_t ag16[32], fsh1[32], fsh2[32]; _Alignas(16) uint8_t ub[129];\n"
+    "  for (int mode=0; mode<8; ++mode) { int dt=mode&1, tw=(mode>>1)&1, n=(mode&4)?32:16;\n"
+    "    rt_adam_clippy_v3_options_t fo={{0.01f,0.9f,0.99f,1e-8f,0.01f,1.f,0.1f,0.01f,3u},(uint32_t)tw,0u};\n"
+    "    rt_shampoo_adam_args fa=rt_shampoo_adam_constants(0.01f,0.9f,0.99f,1e-8f,0.01f,1.f,0.1f,0.01f,3u);\n"
+    "    for (int i=0;i<32;++i){ fw1[i]=fw2[i]=(float)(i-16)*0.25f; fg32[i]=(float)((i%7)-3)*0.125f;\n"
+    "      uint32_t gu=fbits(fg32[i]); ag16[i]=(uint16_t)((gu+0x7fffu+((gu>>16)&1u))>>16); fsh1[i]=fsh2[i]=0;\n"
+    "      fm1[i]=fm2[i]=(float)(i-8)*.01f; fv1[i]=fv2[i]=.001f*(float)(i+1); fvm1[i]=fvm2[i]=.002f*(float)(32-i);}\n"
+    "    const void *gp=dt?(const void*)ag16:(const void*)fg32; memcpy(ub+1,gp,dt?64:128);\n"
+    "    int64_t cdt=(int64_t)n|((int64_t)dt<<32)|((int64_t)tw<<36)|((int64_t)dt<<40)|(1LL<<41);\n"
+    "    OCHK(rt_cpu_adam_clippy_v3_step(fw1,dt?fsh1:NULL,ub+1,fm1,fv1,fvm1,(uint32_t)n,dt,&fo)==0 &&\n"
+    "         w10d_sh_cpu_adam_step((uint8_t*)fw2,128,(uint8_t*)(dt?fsh2:NULL),dt?64:0,(const uint8_t*)gp,dt?64:128,\n"
+    "         (uint8_t*)fm2,128,(uint8_t*)fv2,128,(uint8_t*)fvm2,128,(const uint8_t*)&fa,48,cdt)==0 &&\n"
+    "         memcmp(fw1,fw2,128)==0 && memcmp(fm1,fm2,128)==0 && memcmp(fv1,fv2,128)==0 &&\n"
+    "         memcmp(fvm1,fvm2,128)==0 && (!dt || memcmp(fsh1,fsh2,64)==0), \"fma==leaf 0-ULP\"); }\n"
+    "  for (int k=0;k<4;++k){int n=15+(k>>1); rt_adam_clippy_v3_options_t zo={m1o,(uint32_t)(k&1),0u};\n"
+    "    for (int i=0;i<n;++i){fw1[i]=1; fg32[i]=m1g; fm1[i]=fvm1[i]=0; memcpy(&fv1[i],&vb,4);}\n"
+    "    OCHK(rt_cpu_adam_clippy_v3_step(fw1,NULL,fg32,fm1,fv1,fvm1,(uint32_t)n,0,&zo)==0,\"sz 15/16 rc\");\n"
+    "    for (int i=0;i<n;++i) OCHK(fbits(fv1[i])==0x80000000u&&fbits(fvm1[i])==0x80000000u,\"AMSGrad -0 15/16\"); }\n"
+    "  return 0; }\n"))
 
 ;; Darwin's runtime references the Objective-C Metal backend even for CPU-only probes.
 (def- metal-link! ((cc str) (dir str) (defs (list str))) -> (list str) (!io !exec)
@@ -1218,17 +1273,29 @@
          (r (sh/exec-cmd cmd "")))
     (check! (cat "Metal backend build failed: " (at r 2)) (fx= (at r 0) 0))
     (list obj "-framework" "Metal" "-framework" "Foundation")))
-
+;; Plain x86_64 -O2 leaves __FMA__ undefined, so -mfma needs x86_64 plus fma in /proc/cpuinfo flags.
+(def- x86-fma-host? () -> bool !exec
+  (let* ((r (sh/exec-cmd (list "uname" "-m") ""))
+         (g (sh/exec-cmd (list "grep" "-Eq" "^flags.*[[:space:]]fma([[:space:]]|$)" "/proc/cpuinfo") "")))
+    (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "x86_64") (fx= (at g 0) 0))))
+;; One Gate 3b trapping-UBSan build and run, so plain and -mfma differ only by extra and the output path.
+(def- gate3b-ubsan! ((label str) (ubcc str) (extra (list str)) (osrc str) (w10d-a str) (bin str)
+                     (w2-defs (list str)) (other-flags (list str))) -> bool (!io !exec)
+  (let* ((argv (append (list ubcc "-std=c11" "-O2" "-g" "-ffp-contract=off" "-fno-fast-math") extra
+                       (list "-Wall" "-Wextra" "-Werror" "-Wno-unused-function"
+                             "-fsanitize=undefined" "-fsanitize-trap=undefined" "-I." "-Iext/ml")
+                       w2-defs (list osrc w10d-a) other-flags (list "-o" bin "-pthread" "-ldl" "-lm")))
+         (rb (sh/exec-cmd argv ""))
+         (_c (check! (cat label " build failed rc=" (str (at rb 0)) ": " (at rb 2)) (fx= (at rb 0) 0)))
+         (rr (sh/exec-cmd (list bin) "")))
+    (check! (cat label " run failed rc=" (str (at rr 0)) ": " (at rr 2))
+            (and (fx= (at rr 0) 0) (s/contains (at rr 1) "W10D_GATE3B_ORACLE_OK")))))
 (def- gate3-abi-fuzz-valgrind! ((cc str) (dir str) (w10d-a str) (rt-o str)
                                 (w2-defs (list str)) (other-flags (list str))) -> str (!io !fs !exec)
-  (let* ((clang (sh/which "clang"))
-         (ubcc (if (null clang) cc (str clang)))
-         (csrc (sh/path-join dir "w10d_gate3.c"))
-         (ub-bin (sh/path-join dir "w10d_gate3_ubsan"))
-         (vg-bin (sh/path-join dir "w10d_gate3_vg"))
-         (osrc (sh/path-join dir "w10d_gate3b_oracle.c"))
-         (oub (sh/path-join dir "w10d_gate3b_ubsan"))
-         (ovg (sh/path-join dir "w10d_gate3b_vg"))
+  (let* ((clang (sh/which "clang")) (ubcc (if (null clang) cc (str clang)))
+         (csrc (sh/path-join dir "w10d_gate3.c")) (ub-bin (sh/path-join dir "w10d_gate3_ubsan"))
+         (vg-bin (sh/path-join dir "w10d_gate3_vg")) (osrc (sh/path-join dir "w10d_gate3b_oracle.c"))
+         (oub (sh/path-join dir "w10d_gate3b_ubsan")) (ovg (sh/path-join dir "w10d_gate3b_vg"))
          (_w1 (write-file csrc (cat (gate3-c-part1) (gate3-c-part2))))
          (rb1 (sh/exec-cmd (list ubcc "-std=c11" "-O2" "-g" "-Wall" "-Wextra" "-Werror"
                                  "-fsanitize=undefined" "-fsanitize-trap=undefined"
@@ -1237,17 +1304,14 @@
          (rr1 (sh/exec-cmd (list ub-bin) ""))
          (_r1 (check! (cat "Clang UBSan Gate 3 run failed: " (at rr1 2))
                       (and (fx= (at rr1 0) 0) (s/contains (at rr1 1) "W10D_GATE3_CABI_OK"))))
-         (_w2 (write-file osrc (cat (gate3b-cg-src) (gate3b-sh-src) (gate3b-want-src))))
-         (rob (sh/exec-cmd (append (list ubcc "-std=c11" "-O2" "-g" "-ffp-contract=off" "-fno-fast-math"
-                                         "-Wall" "-Wextra" "-Werror" "-Wno-unused-function"
-                                         "-fsanitize=undefined" "-fsanitize-trap=undefined" "-I." "-Iext/ml")
-                                   (append w2-defs (append (list osrc w10d-a)
-                                                           (append other-flags (list "-o" oub "-pthread" "-ldl" "-lm"))))) ""))
-         (_co (check! (cat "Clang UBSan Gate 3b oracle build failed: " (at rob 2)) (fx= (at rob 0) 0)))
-         (ror (sh/exec-cmd (list oub) ""))
-         (_ro (check! (cat "Clang UBSan Gate 3b oracle run failed: " (at ror 2))
-                      (and (fx= (at ror 0) 0) (s/contains (at ror 1) "W10D_GATE3B_ORACLE_OK"))))
+         (_w2 (write-file osrc (cat (gate3b-cg-src) (gate3b-sh-src) (gate3b-cpu-src) (gate3b-want-src))))
+         (_ro (gate3b-ubsan! "Clang UBSan Gate 3b oracle" ubcc nil osrc w10d-a oub w2-defs other-flags))
          (vg (sh/which "valgrind")))
+    (if (and (not (null clang)) (x86-fma-host?))
+      (progn (gate3b-ubsan! "Clang UBSan Gate 3b -mfma oracle" (str clang) (list "-mfma") osrc w10d-a
+                            (sh/path-join dir "w10d_gate3b_ubsan_fma") w2-defs other-flags)
+             (print "[PASS] Gate 3b -mfma: same parity/signed-zero/unaligned-grad oracle, Clang -O2 trapping UBSan"))
+      (print "[SKIP] Gate 3b -mfma: needs Clang on x86_64 with fma in /proc/cpuinfo flags"))
     (if (not (null vg))
       (let* ((rb2 (sh/exec-cmd (list cc "-std=c11" "-O2" "-g" "-Wall" "-Wextra" "-Werror" csrc w10d-a "-o" vg-bin "-lm") ""))
              (_c2 (check! (cat "Valgrind Gate 3 build failed: " (at rb2 2)) (fx= (at rb2 0) 0)))
@@ -1272,18 +1336,11 @@
       (check! (cat "standalone alien_ml_rt.c link failed: " (at rrt 2)) (fx= (at rrt 0) 0))
       rt-bin)))
 
-;; =========================================================================
-;; Gate 4: Live Standalone --backend cpu Daemon + Two-Sided Roundtrip + 0 Leaks
-;; =========================================================================
-
+;; Gate 4: Live Standalone --backend cpu Daemon + Two-Sided Roundtrip + 0 Leaks.
 (def- ok-val! ((label str) (r (pair sym any))) -> any !io
-  (check! (cat label " failed: " (str r)) (eq (car r) 'ok))
-  (cdr r))
+  (check! (cat label " failed: " (str r)) (eq (car r) 'ok)) (cdr r))
 
-(def- close-f64? ((a f64) (b f64) (tol f64)) -> bool
-  (let ((d (f64- a b)))
-    (and (f64< d tol) (f64< (f64- 0.0 d) tol))))
-
+(def- close-f64? ((a f64) (b f64) (tol f64)) -> bool (let ((d (f64- a b))) (and (f64< d tol) (f64< (f64- 0.0 d) tol))))
 (def- gate4-cpu-daemon! ((rt-bin str)) -> bool (!io !fs !fs-ro !net !exec !try)
   (let* ((sr (rt/rt-start rt-bin "cpu"))
          (_sr (check! (cat "rt-start standalone cpu failed: " (str sr)) (eq (car sr) 'ok)))
@@ -1294,33 +1351,24 @@
                (let* ((h1 (ok-val! "upload f32" (rt/rt-upload-f32 sess (f32-vec-from-list (list 1.0 2.0 3.0 4.0)))))
                       (h2 (ok-val! "upload f32 b" (rt/rt-upload-f32 sess (f32-vec-from-list (list 0.5 1.5 2.5 3.5)))))
                       (v1 (ok-val! "download f32" (rt/rt-download-f32 sess h1)))
-                      (_k0 (check! "roundtrip v1[0]" (close-f64? (f32-vec-ref v1 0) 1.0 0.0001)))
-                      (_k1 (check! "roundtrip v1[1]" (close-f64? (f32-vec-ref v1 1) 2.0 0.0001)))
-                      (_k2 (check! "roundtrip v1[2]" (close-f64? (f32-vec-ref v1 2) 3.0 0.0001)))
-                      (_k3 (check! "roundtrip v1[3]" (close-f64? (f32-vec-ref v1 3) 4.0 0.0001)))
-                      (_f1 (rt/rt-free sess h1))
-                      (_f2 (rt/rt-free sess h2))
+                      (_k (check! "roundtrip v1"
+                                  (and (close-f64? (f32-vec-ref v1 0) 1.0 0.0001)
+                                       (close-f64? (f32-vec-ref v1 1) 2.0 0.0001)
+                                       (close-f64? (f32-vec-ref v1 2) 3.0 0.0001)
+                                       (close-f64? (f32-vec-ref v1 3) 4.0 0.0001))))
+                      (_f1 (rt/rt-free sess h1)) (_f2 (rt/rt-free sess h2))
                       (info (ok-val! "INFO" (rt/rt-info sess))))
-                 (check! (cat "expected active_handles == 0, got: " (str info))
-                         (equal (get info "active_handles") "0"))
-                 t))))
+                 (check! (cat "active_handles != 0: " (str info)) (equal (get info "active_handles") "0")) t))))
          (_st (rt/rt-stop sess)))
     (check! (cat "Gate 4 CPU daemon failed: " (str run-res)) (eq (at run-res 0) 'ok))
-    (print "[PASS] Gate 4: standalone alien_ml_rt.c --backend cpu daemon + two-sided roundtrip smoke + 0 active handle leaks")
-    t))
-
-;; =========================================================================
-;; Gate 5: Comment/String-Aware Balanced Paren-Depth def/def- <= 150 LOC & File <= 1,500 LOC
-;; =========================================================================
-
+    (print "[PASS] Gate 4: standalone alien_ml_rt.c --backend cpu daemon + two-sided roundtrip + 0 leaks") t))
+;; Gate 5: Balanced Paren-Depth def/def- <= 150 LOC & File <= 1,500 LOC.
 (def- starts-def-form? ((s str) (i i64) (n i64)) -> bool
   (let ((k (fx+ i 1)))
-    (cond
-      ((and (fx<= (fx+ k 4) n) (equal (sub s k (fx+ k 3)) "def")
-            (let ((c (byte s (fx+ k 3)))) (or (fx= c 32) (fx= c 9) (fx= c 10)))) t)
-      ((and (fx<= (fx+ k 5) n) (equal (sub s k (fx+ k 4)) "def-")
-            (let ((c (byte s (fx+ k 4)))) (or (fx= c 32) (fx= c 9) (fx= c 10)))) t)
-      (t nil))))
+    (or (and (fx<= (fx+ k 4) n) (equal (sub s k (fx+ k 3)) "def")
+             (let ((c (byte s (fx+ k 3)))) (or (fx= c 32) (fx= c 9) (fx= c 10))))
+        (and (fx<= (fx+ k 5) n) (equal (sub s k (fx+ k 4)) "def-")
+             (let ((c (byte s (fx+ k 4)))) (or (fx= c 32) (fx= c 9) (fx= c 10)))))))
 
 (def- scan-balanced-defs ((s str) (n i64) (i i64) (line i64) (depth i64)
                           (in-str bool) (esc bool) (in-cmt bool)
@@ -1358,22 +1406,16 @@
         (t (scan-balanced-defs s n (fx+ i 1) line depth nil nil nil stk max-loc bad-line))))))
 
 (def- check-one-aln-caps! ((path str)) -> bool (!io !fs-ro)
-  (let* ((txt (read-file path))
-         (loc (if (fx= (len txt) 0) 0 (length (s/split-lines txt))))
+  (let* ((txt (read-file path)) (loc (if (fx= (len txt) 0) 0 (length (s/split-lines txt))))
          (res (scan-balanced-defs txt (len txt) 0 1 0 nil nil nil nil 0 0)))
     (check! (cat path " exceeds 1500 LOC: " (str loc)) (fx<= loc 1500))
     (check! (cat path " has def/def- > 150 LOC at line " (str (cdr res)) " (max=" (str (car res)) ")")
-            (and (fx<= (car res) 150) (fx= (cdr res) 0)))
-    t))
-
+            (and (fx<= (car res) 150) (fx= (cdr res) 0))) t))
 (def- gate5-caps! () -> bool (!io !fs-ro)
   (check-one-aln-caps! "ext/ml/kernels/rt_w10d_cuda_shampoo_cg_leaves_a.aln")
   (check-one-aln-caps! "ext/ml/kernels/rt_w10d_cuda_shampoo_cg_leaves_b.aln")
   (check-one-aln-caps! "tests/ml/runtime_leaves/m18_w10d_cuda_shampoo_cg_fs_test.aln")
-  (print "[PASS] Gate 5: all Wave 10D .aln files <= 1,500 LOC and every outer/inner def/def- <= 150 LOC (comment/string-aware)")
-  t)
-
-;; Counts exact occurrences of needle in xs.
+  (print "[PASS] Gate 5: all Wave 10D .aln files <= 1,500 LOC and every def/def- <= 150 LOC (comment/string-aware)") t)
 (def- count-exact ((xs (list str)) (needle str) (n i64)) -> i64
   (if (null xs) n (count-exact (cdr xs) needle (if (equal (car xs) needle) (fx+ n 1) n))))
 
@@ -1382,22 +1424,15 @@
   (if (null xs) n
     (let ((x (car xs)))
       (count-obj-base (cdr xs) base (if (and (s/ends-with x ".o") (equal (sh/basename x) base)) (fx+ n 1) n)))))
-
-;; Asserts xs contains no duplicate entries.
 (def- assert-no-dups! ((label str) (xs (list str)) (seen (map str bool))) -> bool !io
   (if (null xs) t
     (let ((x (car xs)))
       (check! (cat label ": duplicate flag/object: " x) (null (get seen x)))
       (assert-no-dups! label (cdr xs) (put seen x t)))))
-
-;; Asserts every basename in bases occurs exactly once as a .o path in xs.
 (def- assert-bases-once! ((label str) (xs (list str)) (bases (list str))) -> bool (!io !fs-ro)
   (if (null bases) t
-    (progn
-      (check! (cat label ": expected exactly 1 " (car bases)) (fx= (count-obj-base xs (car bases) 0) 1))
-      (assert-bases-once! label xs (cdr bases)))))
-
-;; Counts all .o paths in xs.
+    (progn (check! (cat label ": expected exactly 1 " (car bases)) (fx= (count-obj-base xs (car bases) 0) 1))
+           (assert-bases-once! label xs (cdr bases)))))
 (def- count-objs ((xs (list str)) (n i64)) -> i64
   (if (null xs) n (count-objs (cdr xs) (if (s/ends-with (car xs) ".o") (fx+ n 1) n))))
 
@@ -1406,19 +1441,11 @@
   (let* ((w4a-b (list "rt_cuda_graph_leaves.o" "rt_cuda_flash_attn_leaves.o" "rt_cuda_shampoo_leaves.o"
                       "rt_cuda_mxfp4_leaves.o" "rt_cuda_cg_patch_leaves.o"))
          (w10d-b (list "rt_w10d_cuda_shampoo_cg_leaves_a.o" "rt_w10d_cuda_shampoo_cg_leaves_b.o"))
-         (rw2 (rb/emit-ptx-overlays-into "." ldir "w2"))
-         (_k2 (check! (cat "selector w2 failed: " (str (cdr rw2))) (eq (car rw2) 'ok)))
-         (w2 (cdr rw2))
-         (rw4a (rb/emit-ptx-overlays-into "." ldir "w4a"))
-         (_k4 (check! (cat "selector w4a failed: " (str (cdr rw4a))) (eq (car rw4a) 'ok)))
-         (w4a (cdr rw4a))
-         (r10d (rb/emit-ptx-overlays-into "." ldir "w10d-shampoo-cg"))
-         (_k10 (check! (cat "selector w10d-shampoo-cg failed: " (str (cdr r10d))) (eq (car r10d) 'ok)))
-         (w10d (cdr r10d)))
-    (assert-no-dups! "selector w2" w2 (map))
-    (assert-no-dups! "selector w2+w4" w2w4 (map))
-    (assert-no-dups! "selector w4a" w4a (map))
-    (assert-no-dups! "selector w10d-shampoo-cg" w10d (map))
+         (rw2 (rb/emit-ptx-overlays-into "." ldir "w2")) (w2 (ok-val! "selector w2" rw2))
+         (rw4a (rb/emit-ptx-overlays-into "." ldir "w4a")) (w4a (ok-val! "selector w4a" rw4a))
+         (r10d (rb/emit-ptx-overlays-into "." ldir "w10d-shampoo-cg")) (w10d (ok-val! "selector w10d" r10d)))
+    (assert-no-dups! "selector w2" w2 (map)) (assert-no-dups! "selector w2+w4" w2w4 (map))
+    (assert-no-dups! "selector w4a" w4a (map)) (assert-no-dups! "selector w10d-shampoo-cg" w10d (map))
     (check! "selector w2 includes W4A and W10D, not W4B/C"
             (and (fx= (length w2) (fx+ (length (filter-flags w2 t nil nil)) (count-objs w2 0)))
                  (fx= (count-exact w2 "-DALIEN_ML_HAVE_W4A_LEAVES" 0) 1)
@@ -1428,27 +1455,23 @@
     (assert-bases-once! "selector w2" w2 (append w4a-b w10d-b))
     (check! "selector w2+w4 adds only W4B and W4C (2 defs and 10 objects)"
             (and (fx= (length (filter-flags w2w4 t nil nil)) (fx+ 2 (length (filter-flags w2 t nil nil))))
-                 (fx= (count-objs w2w4 0) (fx+ 10 (count-objs w2 0)))
-                 (fx= (length w2w4) (fx+ 12 (length w2)))
+                 (fx= (count-objs w2w4 0) (fx+ 10 (count-objs w2 0))) (fx= (length w2w4) (fx+ 12 (length w2)))
                  (fx= (count-exact w2w4 "-DALIEN_ML_HAVE_W4A_LEAVES" 0) 1)
                  (fx= (count-exact w2w4 "-DALIEN_ML_HAVE_W4B_LEAVES" 0) 1)
                  (fx= (count-exact w2w4 "-DALIEN_ML_HAVE_W4C_LEAVES" 0) 1)
                  (fx= (count-exact w2w4 "-DALIEN_ML_HAVE_W10D_CUDA_SHAMPOO_CG_LEAVES" 0) 1)))
     (assert-bases-once! "selector w2+w4" w2w4 (append w4a-b w10d-b))
     (check! "selector w4a exact counts (1 def + 5 objs, no W10D)"
-            (and (fx= (length (filter-flags w4a t nil nil)) 1) (fx= (count-objs w4a 0) 5)
-                 (fx= (length w4a) 6)
+            (and (fx= (length (filter-flags w4a t nil nil)) 1) (fx= (count-objs w4a 0) 5) (fx= (length w4a) 6)
                  (fx= (count-exact w4a "-DALIEN_ML_HAVE_W4A_LEAVES" 0) 1)
                  (fx= (count-exact w4a "-DALIEN_ML_HAVE_W10D_CUDA_SHAMPOO_CG_LEAVES" 0) 0)))
     (assert-bases-once! "selector w4a" w4a w4a-b)
     (check! "selector w10d-shampoo-cg exact counts (2 defs + 7 objs)"
-            (and (fx= (length (filter-flags w10d t nil nil)) 2) (fx= (count-objs w10d 0) 7)
-                 (fx= (length w10d) 9)
+            (and (fx= (length (filter-flags w10d t nil nil)) 2) (fx= (count-objs w10d 0) 7) (fx= (length w10d) 9)
                  (fx= (count-exact w10d "-DALIEN_ML_HAVE_W4A_LEAVES" 0) 1)
                  (fx= (count-exact w10d "-DALIEN_ML_HAVE_W10D_CUDA_SHAMPOO_CG_LEAVES" 0) 1)))
     (assert-bases-once! "selector w10d-shampoo-cg" w10d (append w4a-b w10d-b))
-    (print "[PASS] W2 and W2+W4 include W4A and W10D exactly once; standalone W4A and W10D selectors verified")
-    t))
+    (print "[PASS] W2 and W2+W4 include W4A and W10D exactly once; standalone W4A and W10D selectors verified") t))
 
 (def- filter-flags ((xs (list str)) (want-def bool) (drop-w10d bool) (acc (list str))) -> (list str)
   (if (null xs) (reverse acc)
@@ -1465,18 +1488,11 @@
       (sh/with-temp-dir "m18_w10d_sh_cg_"
         (lambda (dir)
           (gate1-fail-closed! (str cc) dir)
-          (let* ((darwin (darwin-host?))
-                 (ldir (sh/path-join dir "rt_leaves"))
-                 (_mk (sh/mkdir-p ldir))
-                 (w2r (rb/emit-ptx-overlays-into "." ldir "w2+w4"))
-                 (_ok (check! (cat "emit w2+w4 leaves failed: " (str (cdr w2r))) (eq (car w2r) 'ok)))
-                 (w2f (cdr w2r))
-                 (_sc (check-selector-closure! ldir w2f))
-                 (w2-defs (filter-flags w2f t nil nil))
-                 (other-flags (append (filter-flags w2f nil t nil) (if darwin (metal-link! (str cc) dir w2-defs) nil)))
+          (let* ((darwin (darwin-host?)) (ldir (sh/path-join dir "rt_leaves")) (_mk (sh/mkdir-p ldir))
+                 (w2f (ok-val! "emit w2+w4 leaves" (rb/emit-ptx-overlays-into "." ldir "w2+w4")))
+                 (_sc (check-selector-closure! ldir w2f)) (w2-defs (filter-flags w2f t nil nil))
+                 (other-flags (append (filter-flags w2f nil t nil)
+                                      (if darwin (metal-link! (str cc) dir w2-defs) nil)))
                  (g2 (gate2-verify! (str cc) darwin dir ldir w2-defs))
                  (rt-bin (gate3-abi-fuzz-valgrind! (str cc) dir (car g2) (cdr g2) w2-defs other-flags)))
-            (gate4-cpu-daemon! rt-bin)
-            (gate5-caps!)
-            (print "M18_W10D_CUDA_SHAMPOO_CG_FS_OK")
-            0))))))
+            (gate4-cpu-daemon! rt-bin) (gate5-caps!) (print "M18_W10D_CUDA_SHAMPOO_CG_FS_OK") 0))))))

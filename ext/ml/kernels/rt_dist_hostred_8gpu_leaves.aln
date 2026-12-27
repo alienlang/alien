@@ -63,7 +63,11 @@
     ;; Arguments for MoE EP-N reorder / pack span planners (64 bytes, 8 x i64).
     (struct-layout S8MoeSpanArgs
       (w i64) (peer_buf i64) (exp_buf i64) (first i64)
-      (experts i64) (capacity i64) (row_bytes i64) (reverse i64))))
+      (experts i64) (capacity i64) (row_bytes i64) (reverse i64))
+
+    ;; Planned MoE EP-N micro-op descriptor (64 bytes, 8 x i64).
+    (struct-layout S8MoeOp
+      (op i64) (c i64) (a i64) (b i64) (d i64) (e i64) (f i64) (g i64))))
 
 ;; Host-reduce pure-CPU leaves (hr_as_*).
 (def xa-hr-core-src ()
@@ -519,8 +523,11 @@
         (if (or (= op 4) (= op 5)) (set! rc (call-leaf s8_plan_ptx_b args slots plan)))
         (return rc)))))
 
-;; N-rank MoE EP validation, count planning, and copy-span generation (s8_as_moe_*).
+;; N-rank MoE EP validation, count planning, copy-span generation, and micro-op planners (s8_as_moe_*).
 (def xa-s8-moe-src ()
+  (append (xa-s8-moe-core) (xa-s8-moe-plan-a) (xa-s8-moe-plan-b)))
+
+(def xa-s8-moe-core ()
   '(
     ;; Validates MoE EP-N shape and input slots (matching rt_moe_route_shape & rt_moe_slot bit-for-bit);
     ;; writes weights, nchunks, t0 into spec. Returns 0 ok, -1 invalid shape/overflow, -3 slot mismatch, -4 stale handle.
@@ -748,3 +755,173 @@
                           (set! nr (+ nr 1)))))))))
             (set! peer (+ peer 1)))
           (return nr))))))
+
+;; Micro-op emitter helpers and pre-plan generator (W==1 fwd_bwd & 2-chunk input slicing).
+(def xa-s8-moe-plan-a ()
+  '(
+    ;; Writes one S8MoeOp at slot idx of ops if idx < cap; returns idx + 1 or -1 on overflow.
+    (def- s8_emit_op ((ops (slice u8 mut)) (idx i64) (cap i64) (op i64) (c i64)
+                      (a i64) (b i64) (d i64) (e i64) (f i64) (g i64)) -> i64
+      (if (or (< idx 0) (>= idx cap)) (return -1))
+      (let ((o i64 (shl idx 6)))
+        (field-put! S8MoeOp op ops o op) (field-put! S8MoeOp c ops o c)
+        (field-put! S8MoeOp a ops o a) (field-put! S8MoeOp b ops o b)
+        (field-put! S8MoeOp d ops o d) (field-put! S8MoeOp e ops o e)
+        (field-put! S8MoeOp f ops o f) (field-put! S8MoeOp g ops o g)
+        (return (+ idx 1))))
+
+    ;; Plans static pre-allgather MoE EP-N ops (mode 0 = W==1 full fwd_bwd, mode 2 + nchunks==2 = chunk slicing).
+    ;; cfg (96 B): {mode, nchunks, tokens, t0, experts, topk, dim, dtype, ldtype, rb, lrb, 0}.
+    (def s8_as_moe_plan_prep ((cfg (slice u8)) (ops (slice u8 mut))) -> i64
+      (if (or (slice-null? cfg) (slice-null? ops) (< (len cfg) 96) (< (len ops) 1024)) (return -1))
+      (let ((mode i64 (load-u64 cfg 0)) (nch i64 (load-u64 cfg 8))
+            (tok i64 (load-u64 cfg 16)) (t0 i64 (load-u64 cfg 24))
+            (exps i64 (load-u64 cfg 32)) (topk i64 (load-u64 cfg 40))
+            (dim i64 (load-u64 cfg 48)) (dt i64 (load-u64 cfg 56))
+            (ldt i64 (load-u64 cfg 64)) (rb i64 (load-u64 cfg 72)) (lrb i64 (load-u64 cfg 80)) (n i64 0))
+        (if (or (< mode 0) (> mode 2) (< tok 0) (< exps 1) (< topk 1) (< dim 1) (< rb 0) (< lrb 0)) (return -1))
+        (if (= mode 0)
+          (progn
+            (if (!= (umulh tok topk) 0) (return -1))
+            (set! n (call-leaf s8_emit_op ops n 16 2 0 16 tok 0 0 0 0))
+            (set! n (call-leaf s8_emit_op ops n 16 3 0 0 tok 0 0 0 0))
+            (set! n (call-leaf s8_emit_op ops n 16 4 0 0 (* tok topk) 0 0 0 0))
+            (set! n (call-leaf s8_emit_op ops n 16 9 0 96 1 0 0 0 0))
+            (set! n (call-leaf s8_emit_op ops n 16 10 0 0 0 0 0 0 0))
+            (set! n (call-leaf s8_emit_op ops n 16 11 0 2 0 0 0 0 0))
+            (set! n (call-leaf s8_emit_op ops n 16 12 0 1 0 0 0 0 0))
+            (return (call-leaf s8_emit_op ops n 16 9 0 192 0 1 0 0 0))))
+        (if (and (= mode 2) (= nch 2))
+          (progn
+            (if (or (<= t0 0) (>= t0 tok)) (return -1))
+            (set! n (call-leaf s8_emit_op ops n 16 2 2 0 tok 0 0 0 0))
+            (let ((c i64 0))
+              (while (< c 2)
+                (let ((ct i64 (if (= c 0) t0 (- tok t0))) (to i64 (if (= c 0) 0 t0)))
+                  (if (or (!= (umulh ct dim) 0) (!= (umulh ct exps) 0)
+                          (!= (umulh to rb) 0) (!= (umulh ct rb) 0)
+                          (!= (umulh to lrb) 0) (!= (umulh ct lrb) 0))
+                    (return -1))
+                  (set! n (call-leaf s8_emit_op ops n 16 1 c 8 dt (* ct dim) 0 (* to rb) (* ct rb)))
+                  (set! n (call-leaf s8_emit_op ops n 16 1 c 16 ldt (* ct exps) 1 (* to lrb) (* ct lrb)))
+                  (set! n (call-leaf s8_emit_op ops n 16 1 c 24 dt (* ct dim) 4 (* to rb) (* ct rb))))
+                (set! c (+ c 1))))
+            (return n)))
+        (return 0)))))
+
+;; Post-allgather MoE EP-N execution micro-op planner (fwd_only + 1/2-chunk fwd_bwd pipeline expansion).
+(def xa-s8-moe-plan-b ()
+  '(
+    ;; Expands one W8D pipeline stage (1..7) into S8MoeOp micro-ops; returns next idx or -1 on error.
+    (def- s8_expand_stage ((ops (slice u8 mut)) (idx i64) (st_op i64) (ck i64)
+                           (ew i64) (er i64) (ed i64) (sseq i64) (cap i64) (rows i64)
+                           (nch i64) (cfg (slice u8))) -> i64
+      (let ((n i64 idx) (rb i64 (load-u64 cfg 64)) (dwr i64 (load-u64 cfg 72))
+            (tok i64 (load-u64 cfg 16)) (t0 i64 (load-u64 cfg 24)))
+        (if (= st_op 1)
+          (if (> cap 0)
+            (progn
+              (set! n (call-leaf s8_emit_op ops n 48 5 ck 128 88 0 0 0 0))
+              (return (call-leaf s8_emit_op ops n 48 6 ck 128 136 er ed sseq 0)))
+            (return n)))
+        (if (= st_op 2)
+          (if (> cap 0)
+            (progn
+              (if (>= ew 0) (set! n (call-leaf s8_emit_op ops n 48 15 ck ew 0 0 0 0 0)))
+              (if (> rows 0)
+                (progn
+                  (set! n (call-leaf s8_emit_op ops n 48 7 ck 136 144 0 0 0 0))
+                  (set! n (call-leaf s8_emit_op ops n 48 8 ck 0 0 0 0 0 0))))
+              (set! n (call-leaf s8_emit_op ops n 48 7 ck 128 (if (> rows 0) 152 0) 1 0 0 0))
+              (return (call-leaf s8_emit_op ops n 48 6 ck 128 160 er ed sseq 0)))
+            (return n)))
+        (if (= st_op 3)
+          (progn
+            (if (> cap 0)
+              (progn
+                (if (>= ew 0) (set! n (call-leaf s8_emit_op ops n 48 15 ck ew 0 0 0 0 0)))
+                (set! n (call-leaf s8_emit_op ops n 48 5 ck 160 96 1 0 0 0))))
+            (set! n (call-leaf s8_emit_op ops n 48 9 ck 96 1 -1 0 0 0))
+            (set! n (call-leaf s8_emit_op ops n 48 10 ck 0 0 0 0 0 0))
+            (if (> cap 0)
+              (progn
+                (set! n (call-leaf s8_emit_op ops n 48 5 ck 168 104 0 0 0 0))
+                (set! n (call-leaf s8_emit_op ops n 48 6 ck 168 176 er ed sseq 0))))
+            (return n)))
+        (if (= st_op 4)
+          (let ((t1 i64 (- tok t0)))
+            (if (and (= nch 2) (or (!= (umulh t0 rb) 0) (!= (umulh t1 rb) 0)
+                                   (!= (umulh t0 dwr) 0) (!= (umulh t1 dwr) 0)))
+              (return -1))
+            (return (call-leaf s8_emit_op ops n 48 11 0 (if (= nch 2) 1 0) 0
+                               (* t0 rb) (* t1 rb) (* t0 dwr) (* t1 dwr)))))
+        (if (= st_op 5)
+          (let ((acc i64 (if (and (= nch 2) (!= sseq 0)) 1 0))
+                (sq i64 (if (= nch 1) sseq 0)))
+            (if (and (> cap 0) (>= ew 0)) (set! n (call-leaf s8_emit_op ops n 48 15 ck ew 0 0 0 0 0)))
+            (if (> rows 0)
+              (progn
+                (set! n (call-leaf s8_emit_op ops n 48 7 ck 176 184 0 0 0 0))
+                (set! n (call-leaf s8_emit_op ops n 48 12 ck 0 acc 0 0 0 0)))
+              (if (= acc 0) (set! n (call-leaf s8_emit_op ops n 48 12 ck 0 0 1 0 0 0))))
+            (if (> cap 0)
+              (progn
+                (set! n (call-leaf s8_emit_op ops n 48 7 ck 168 (if (> rows 0) 192 0) 1 0 0 0))
+                (set! n (call-leaf s8_emit_op ops n 48 6 ck 168 200 er ed sq 0))))
+            (return n)))
+        (if (= st_op 6)
+          (progn
+            (if (> cap 0)
+              (progn
+                (if (>= ew 0) (set! n (call-leaf s8_emit_op ops n 48 15 ck ew 0 0 0 0 0)))
+                (set! n (call-leaf s8_emit_op ops n 48 5 ck 200 120 1 0 0 0))))
+            (return (call-leaf s8_emit_op ops n 48 9 ck 120 0 -2 0 0 0))))
+        (if (= st_op 7)
+          (let ((t1 i64 (- tok t0)))
+            (if (or (!= (umulh t0 rb) 0) (!= (umulh t1 rb) 0)) (return -1))
+            (return (call-leaf s8_emit_op ops n 48 13 0 (* t0 rb) (* t1 rb) 0 0 0 0))))
+        (return -1)))
+
+    ;; Plans complete post-allgather MoE EP-N execution micro-ops (mode 1 = fwd_only, mode 2 = fwd_bwd).
+    ;; cfg (96 B): {mode, nchunks, tokens, t0, cap0, rows0, cap1, rows1, rb, dw_rb, nst, 0}.
+    ;; pst (576 B): 12 x 6 i64 schedule from w8d_s8_epn_pipe_schedule (optional for mode 1).
+    (def s8_as_moe_plan_exec ((cfg (slice u8)) (pst (slice u8)) (ops (slice u8 mut))) -> i64
+      (if (or (slice-null? cfg) (slice-null? ops) (< (len cfg) 96) (< (len ops) 3072)) (return -1))
+      (let ((mode i64 (load-u64 cfg 0)) (nch i64 (load-u64 cfg 8)) (tok i64 (load-u64 cfg 16))
+            (c0 i64 (load-u64 cfg 32)) (r0 i64 (load-u64 cfg 40))
+            (c1 i64 (load-u64 cfg 48)) (r1 i64 (load-u64 cfg 56))
+            (nst i64 (load-u64 cfg 80)) (n i64 0))
+        (if (= mode 1)
+          (progn
+            (if (> c0 0)
+              (progn
+                (set! n (call-leaf s8_emit_op ops n 48 5 0 128 88 0 0 0 0))
+                (set! n (call-leaf s8_emit_op ops n 48 6 0 128 136 -1 -1 1 0))
+                (if (> r0 0)
+                  (progn
+                    (set! n (call-leaf s8_emit_op ops n 48 7 0 136 144 0 0 0 0))
+                    (set! n (call-leaf s8_emit_op ops n 48 8 0 0 0 0 0 0 0))))
+                (set! n (call-leaf s8_emit_op ops n 48 7 0 128 (if (> r0 0) 152 0) 1 0 0 0))
+                (set! n (call-leaf s8_emit_op ops n 48 6 0 128 160 -1 -1 2 0))
+                (set! n (call-leaf s8_emit_op ops n 48 5 0 160 88 1 0 0 0))))
+            (if (> tok 0)
+              (return (call-leaf s8_emit_op ops n 48 9 0 88 1 0 0 0 0))
+              (return (call-leaf s8_emit_op ops n 48 14 0 0 0 0 0 0 0)))))
+        (if (or (!= mode 2) (and (!= nch 1) (!= nch 2)) (< tok 0) (< (load-u64 cfg 24) 0)
+                (> (load-u64 cfg 24) tok) (< (load-u64 cfg 64) 0) (< (load-u64 cfg 72) 0)
+                (< nst 1) (> nst 12) (slice-null? pst) (< (len pst) (* nst 48)))
+          (return -1))
+        (let ((si i64 0))
+          (while (< si nst)
+            (let* ((po i64 (* si 48))
+                   (st_op i64 (load-u64 pst po)) (ck i64 (load-u64 pst (+ po 8)))
+                   (ew i64 (load-u64 pst (+ po 16))) (er i64 (load-u64 pst (+ po 24)))
+                   (ed i64 (load-u64 pst (+ po 32))) (p5 i64 (load-u64 pst (+ po 40))))
+              (if (or (< ck 0) (>= ck nch) (< ew -1) (>= ew 6) (< er -1) (>= er 6) (< ed -1) (>= ed 6))
+                (return -1))
+              (set! n (call-leaf s8_expand_stage ops n st_op ck ew er ed
+                                 (if (and (= nch 2) (!= st_op 5)) 0 p5)
+                                 (if (= ck 0) c0 c1) (if (= ck 0) r0 r1) nch cfg))
+              (if (< n 0) (return -1)))
+            (set! si (+ si 1)))
+          (return n))))))
