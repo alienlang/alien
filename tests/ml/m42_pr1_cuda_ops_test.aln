@@ -580,6 +580,13 @@
                  "sdpa causal f32 structural pins: 52224 B dyn SMEM, 32+96 diag setp.gt.u32, 4x wait_group+bar.sync (7 total), sP stride 72")
     0))
 
+;; True iff ptx opens with exactly this .version/.target pair and names each directive once.
+;; The leading pair rules out a version that lives only in a comment, and the counts rule out duplicates.
+(def- ptx-header-ok-p ((ptx str) (ver str) (arch str)) -> bool
+  (and (s/starts-with ptx (cat ".version " ver "\n.target " arch "\n"))
+       (fx= (count-substr ptx ".version") 1)
+       (fx= (count-substr ptx ".target") 1)))
+
 ;; Verifies Hopper sm_90a WGMMA PTX structural invariants (cross-proxy fences, traps) and SparseEmb sm_90/sm_90a v4 scatter.
 (def check-sm90a-and-rse-ptx () -> i64 !io
   (let* ((sdpa (p90/pr1-sdpa-full-bf16-d128-sm90a-ptx))
@@ -603,15 +610,14 @@
                       (s/contains gemm "mov.u32 %r20, %nctaid.z; setp.ne.u32 %p0, %r20, 1; @%p0 trap;")
                       (s/contains gemm "@%p0 trap;"))
                  "sm_90a GEMM WGMMA structural pins: PTX 8.4, proxy fence + bar.sync, nctaid.z + fail-closed traps")
-    (assert-true (and (s/contains r90 ".version 8.1")
+    (assert-true (and (ptx-header-ok-p r90 "8.1" "sm_90")
                       (s/contains r90 "red.global.add.v4.f32")
-                      (s/contains r90a ".version 8.1")
-                      (s/contains r90a ".target sm_90a")
+                      (ptx-header-ok-p r90a "8.5" "sm_90a")
                       (s/contains r90a "red.global.add.v4.f32")
-                      (s/contains r80 ".version 7.8")
+                      (ptx-header-ok-p r80 "7.8" "sm_80")
                       (s/contains r80 "red.global.add.f32")
                       (not (s/contains r80 "red.global.add.v4.f32")))
-                 "SparseEmb scatter PTX pins: sm_90/sm_90a PTX 8.1 red.v4.f32 vs sm_80 scalar red.f32")
+                 "SparseEmb scatter PTX: leading sm_90 8.1 / sm_90a 8.5 headers, red.v4.f32; sm_80 scalar")
     (assert-true (eq (car (pr1/pr1-validate-sdpa-full-bf16-d128 1 1 2147483648 64 0.1)) 'err)
                  "sdpa-full-bf16-d128 rejects Sq > INT32_MAX")
     (assert-true (eq (car (pr1/pr1-validate-sdpa-full-bf16-d128 1 1 64 2147483648 0.1)) 'err)

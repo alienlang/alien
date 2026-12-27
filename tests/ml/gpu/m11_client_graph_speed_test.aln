@@ -41,11 +41,15 @@
 ;; Reference 120-bit hashing (the generic ml.num mixer chain tensor IDs are defined by)
 ;; ---------------------------------------------------------------------------
 
-;; Mixes an attribute value exactly as the original generic hash-any did.
+;; Mixes an attribute value exactly as h120-any-mv in lib/ml/tensor.aln does. Fixnums take tag 1,
+;; while BigInts outside the 61-bit fixnum range take tag 9 plus (str v), so they never overflow i64.
 (def- ref-hash-any (h v)
   (cond
     ((null v) (num/hash120-mix-int h 0))
-    ((numberp v) (num/hash120-mix-int (num/hash120-mix-int h 1) v))
+    ((numberp v)
+     (if (fixnump v)
+       (num/hash120-mix-int (num/hash120-mix-int h 1) v)
+       (num/hash120-mix-str (num/hash120-mix-int h 9) (str v))))
     ((f64p v)
      (let ((bits (bc/f64-to-bits v)))
        (num/hash120-mix-int (num/hash120-mix-int (num/hash120-mix-int h 2) (car bits)) (cdr bits))))
@@ -165,6 +169,27 @@
                           (ref-hash-op-id 'mul tensors (list v (cons v v) (list v)))))
       (check-edge-atoms (cdr atoms) tensors))))
 
+;; True iff id is structurally equal to one of ids.
+(def- id-seen-p (id ids)
+  (cond ((null ids) nil) ((equal id (car ids)) t) (t (id-seen-p id (cdr ids)))))
+
+;; Checks each BigInt attr in xs hashes without an i64 overflow, matches the reference exactly
+;; alone and nested, repeats deterministically, and yields an ID absent from seen.
+(def- check-bigint-attrs (xs seen) !try
+  (if (null xs)
+    t
+    (let* ((x (car xs))
+           (got (capture (lambda () (ten/hash-op-id 'foo nil (list 1 x))))))
+      (assert-equal (cat "BigInt attr does not overflow " (str x)) (car got) 'ok)
+      (assert-equal (cat "BigInt attr exact reference parity " (str x))
+                    got (capture (lambda () (ref-hash-op-id 'foo nil (list 1 x)))))
+      (assert-true (cat "BigInt attr alone matches reference " (str x))
+                   (equal (ten/hash-op-id 'foo nil x) (ref-hash-op-id 'foo nil x)))
+      (assert-true (cat "BigInt attr hash is deterministic " (str x))
+                   (equal (cdr got) (ten/hash-op-id 'foo nil (list 1 x))))
+      (assert-true (cat "BigInt attr hashes distinctly " (str x)) (not (id-seen-p (cdr got) seen)))
+      (check-bigint-attrs (cdr xs) (cons (cdr got) seen)))))
+
 ;; T1 driver.
 (def- test-t1-hash-op-id () (!io !try)
   (let ((tensors (list (ten/tensor-from-rt-handle 5 'f32 (list 2 3))
@@ -172,11 +197,26 @@
                        (ten/tensor-symbolic "x" 'i64 (list 3)))))
     (check-edge-atoms (edge-atoms) tensors)
     (check-hash-op-loop 0 3000 12345 tensors)
-    (assert-equal "BigInt attr error parity"
-                  (capture (lambda () (ten/hash-op-id 'foo nil (list 1 9223372036854775807))))
-                  (capture (lambda () (ref-hash-op-id 'foo nil (list 1 9223372036854775807)))))
-    (assert-equal "BigInt fill error parity"
-                  (car (capture (lambda () (ten/tensor-full (list 2) 'i64 1e30)))) 'err)
+    ;; BigInts hash by tag 9 plus (str v) rather than overflowing i64. Probes sit one past both
+    ;; fixnum bounds, at and below the i64 extremes, and at 2^70; 2^60+5 and 2^61+5 share their
+    ;; low 60 bits with the seeded fixnum 5, so a truncating hash would collide them.
+    (check-bigint-attrs (list 1152921504606846976 -1152921504606846977
+                              9223372036854775807 9223372036854775806 -9223372036854775808
+                              1180591620717411303424 1152921504606846981 2305843009213693957)
+                        (list (ten/hash-op-id 'foo nil (list 1 5))))
+    ;; A huge f64 fill saturates to the full i64 range in normalize-scalar (boxed integers),
+    ;; and tag-9 hashing lets the node carry INT64_MAX/INT64_MIN rather than erroring.
+    (let* ((hi (capture (lambda () (ten/tensor-full (list 2) 'i64 1e30))))
+           (lo (ten/tensor-full (list 2) 'i64 -1e30)))
+      (assert-equal "BigInt fill saturates, no overflow" (car hi) 'ok)
+      (assert-equal "BigInt fill 1e30 evaluates to INT64_MAX"
+                    (ops/tensor-to-list (cdr hi)) (list 9223372036854775807 9223372036854775807))
+      (assert-equal "BigInt fill -1e30 evaluates to INT64_MIN"
+                    (ops/tensor-to-list lo) (list -9223372036854775808 -9223372036854775808))
+      (assert-equal "BigInt fill ID exact reference parity" (ten/tensor-id (cdr hi))
+                    (ref-hash-op-id 'fill nil (list 'i64 (list 2) (list 9223372036854775807))))
+      (assert-true "BigInt fill extremes hash distinctly"
+                   (not (equal (ten/tensor-id (cdr hi)) (ten/tensor-id lo)))))
     (print "  [OK] T1 hash-op-id matches the generic reference (edge atoms + 3000 random attr trees)")
     t))
 
