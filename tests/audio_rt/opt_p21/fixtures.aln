@@ -1,0 +1,51 @@
+;;; Shared optimizer assertions and emitter fixtures for the P2-1 audio tests.
+
+(module opt_p21.fixtures
+  (import result :as res)
+  (import audio_rt.ir :as ir)
+  (import audio_rt.eval :as ev)
+  (import audio_rt.sched :as sc)
+  (import audio_rt.x64_dec :as xdec)
+  (import audio_rt.x64_obj_dec :as xod)
+  (export need count-vaddss-elf mk-f32-vals mk-tbl-out-prog)
+
+  ;; Raise the suite's standard diagnostic on an assertion failure.
+  (def need ((ok bool) (msg str)) -> i64
+    (if ok 0 (error (cat "opt_p21_test FAIL: " msg))))
+
+  ;; Count `vaddss` (`OP-VFP`, `subop = 88`, `width = 4`) instructions in `[off, lim)` of `.text`.
+  (def- count-vaddss-span ((text str) (off i64) (lim i64) (acc i64)) -> i64
+    (if (fx>= off lim) acc
+      (match (xdec/decode-one text off lim (xdec/MODE-DIRECT))
+        ((res/Err _) -1)
+        ((res/Ok ins)
+         (let ((hit (and (fx= (xdec/decinsn-op ins) (xdec/OP-VFP))
+                         (fx= (xdec/decinsn-subop ins) 88)
+                         (fx= (xdec/decinsn-width ins) 4))))
+           (count-vaddss-span text (fx+ off (xdec/decinsn-len ins)) lim (if hit (fx+ acc 1) acc)))))))
+
+  ;; Sum `vaddss` counts across all `.text` function symbols in `syms` (returns `-1` on decode error).
+  (def- count-vaddss-syms ((text str) (tidx i64) (syms (list xod/DecSym)) (acc i64)) -> i64
+    (if (null syms) acc
+      (let* ((sy (car syms))
+             (in-t (and (fx= (xod/decsym-shndx sy) tidx) (fx= (xod/decsym-stype sy) 2) (fx> (xod/decsym-size sy) 0)))
+             (n (if in-t (count-vaddss-span text (xod/decsym-val sy) (fx+ (xod/decsym-val sy) (xod/decsym-size sy)) 0) 0)))
+        (if (fx< n 0) -1 (count-vaddss-syms text tidx (cdr syms) (fx+ acc n))))))
+
+  ;; Decode ELF64 `bs` and count `vaddss` instructions across all `.text` functions (`-1` on error).
+  (def count-vaddss-elf ((bs str)) -> i64
+    (match (xod/decode-x64-elf64 bs)
+      ((res/Err _) -1)
+      ((res/Ok obj) (count-vaddss-syms (xod/decobj-text obj) (xod/decobj-text-idx obj) (xod/decobj-syms obj) 0))))
+
+  ;; Build `n` constant `ev/Val` f32 items for minimal `ConstInit`.
+  (def mk-f32-vals ((n i64) (acc (list ev/Val))) -> (list ev/Val)
+    (if (fx<= n 0) acc (mk-f32-vals (fx- n 1) (cons (ev/VF 1.0) acc))))
+
+  ;; Build a single-output frame program with `tbl` KConst region and output expression `out-e`.
+  (def mk-tbl-out-prog ((nm str) (fused bool) (ss (list ir/Stmt))) -> sc/Program
+    (let* ((r-tbl (ir/make-region "tbl" (ir/EF32) 16 16 (ir/KConst) ""))
+           (st (ir/make-step "n" (ir/SKFrame) 1 1 ss))
+           (k (ir/make-kernel nm 16 1 1 (list 48000) 4 4 4 fused 500000 (list r-tbl) (list st))))
+      (sc/program-build k 0 nil nil nil nil (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0)) nil
+                        (list (sc/make-constinit "tbl" (mk-f32-vals 16 nil))) nil))))

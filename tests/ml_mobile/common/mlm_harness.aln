@@ -1,0 +1,152 @@
+;;; ML mobile suite inputs, result accounting, verdict comparisons and header checks.
+
+(module common.mlm_harness
+  (import sh :as sh)
+  (import str :as s)
+  (export inputs-from input-from skip-mark fails-of skips-of skip strip-index first-diff at-list
+          compare-verdicts canary-run mutate-source mutant-outcome memory-cap check-header-constants)
+
+  ;; The files of input group g from a suite's suite-inputs table; an unknown group is an error.
+  (def inputs-from ((g str) (t0 (list (pair str (list str))))) -> (list str)
+    (cond
+      ((null t0) (error (cat "unknown input group " g)))
+      ((equal (car (car t0)) g) (cdr (car t0)))
+      (t (inputs-from g (cdr t0)))))
+
+  ;; The single file of a one-file group from a suite's suite-inputs table.
+  (def input-from ((g str) (t0 (list (pair str (list str))))) -> str
+    (let ((fs (inputs-from g t0)))
+      (if (and (pairp fs) (null (cdr fs))) (car fs) (error (cat "input group " (cat g
+          " must list exactly one file"))))))
+
+  ;; Checks return their failure count plus one skip mark per [SKIP] line they print (failure counts stay far
+  ;; below 2^20).
+  (def skip-mark () -> i64 1048576)
+
+  ;; The failures in a returned count.
+  (def fails-of ((r i64)) -> i64 (fxand r 1048575))
+
+  ;; The skipped checks in a returned count.
+  (def skips-of ((r i64)) -> i64 (fxshr r 20))
+
+  ;; Print one [SKIP] line and return one skip mark.
+  (def skip ((msg str)) -> i64 !io
+    (progn (print (cat "[SKIP] " msg)) (skip-mark)))
+
+  ;; The verdict part of each harness line (dropping its leading record index).
+  (def strip-index ((ls (list str)) (acc (list str))) -> (list str)
+    (if (null ls)
+      (reverse acc)
+      (let ((sp (string-find (car ls) " " 0)))
+        (strip-index (cdr ls) (if (fx< sp 0) acc (cons (sub (car ls) (fx+ sp 1) (len (car ls))) acc))))))
+
+  ;; The index of the first differing line, or -1.
+  (def first-diff ((a (list str)) (b (list str)) (i i64)) -> i64
+    (cond ((or (null a) (null b)) -1) ((equal (car a) (car b)) (first-diff (cdr a) (cdr b) (fx+ i 1))) (t i)))
+
+  ;; Element i of a string list.
+  (def at-list ((xs (list str)) (i i64)) -> str (if (fx= i 0) (car xs) (at-list (cdr xs) (fx- i 1))))
+
+  ;; Run a built validator harness over fixtures and compare its verdict lines with Alien's; returns failures.
+  (def compare-verdicts ((suite str) (label str) (c (vec any)) (argv (list str)) (want (list str))) -> i64 (!io !exec)
+    (if (not (fx= (at c 0) 0))
+      (progn (print-err (cat "[FAIL] " (cat suite (cat " " (cat label (cat " build: " (at c 2))))))) 1)
+      (let* ((r (sh/exec-cmd argv ""))
+             (got (strip-index (s/split-lines (at r 1)) nil))
+             (diff (first-diff got want 0)))
+        (cond
+          ((not (fx= (at r 0) 0))
+           (print-err (cat "[FAIL] " (cat suite (cat " " (cat label (cat " harness exit " (cat (str (at r 0)) (cat ": "
+               (at r 2))))))))) 1)
+          ((not (fx= (len got) (len want)))
+           (print-err (cat "[FAIL] " (cat suite (cat " " (cat label (cat ": " (cat (str (len got)) (cat " verdicts for "
+               (cat (str (len want)) " fixtures"))))))))) 1)
+          ((fx>= diff 0)
+           (print-err (cat "[FAIL] " (cat suite (cat " " (cat label (cat ": fixture " (cat (str diff) (cat " C " (cat
+               (at-list got diff) (cat " Alien " (at-list want diff)))))))))))
+           1)
+          (t (print (cat "[PASS] " (cat suite (cat " checkers agree " (cat label (cat ": " (cat (str (len want))
+              " fixtures, same verdict, rule and location"))))))) 0)))))
+
+  ;; One guard-page canary: the harness runs in dir with core dumps disabled and must die with SIGSEGV (139) or
+  ;; SIGBUS (135 or 138); returns failures.
+  (def canary-run ((suite str) (label str) (dir str) (argv (list str))) -> i64 (!io !exec)
+    (let ((rc (at (sh/exec-in-dir dir nil (append (list "sh" "-c" "ulimit -c 0 && exec \"$@\"" "canary") argv) "") 0)))
+      (if (or (fx= rc 139) (fx= rc 135) (fx= rc 138))
+        (progn (print (cat "[PASS] " (cat suite (cat " guard canary " (cat label (cat ": the guard page faults (exit "
+            (cat (str rc) ")"))))))) 0)
+        (progn (print-err (cat "[FAIL] " (cat suite (cat " guard canary " (cat label (cat ": exit " (cat (str rc)
+            ", want a fault on the guard page"))))))) 1))))
+
+  ;; The source with its single occurrence of old replaced by new, or nil when old does not occur exactly once.
+  (def mutate-source ((src str) (old str) (new str)) -> (? str)
+    (let ((i (string-find src old 0)))
+      (if (or (fx< i 0) (fx>= (string-find src old (fx+ i 1)) 0)) nil (cat (sub src 0 i) (cat new (sub src (fx+ i (len
+          old)) (len src)))))))
+
+  ;; The failures of one validator mutant's run: 0 only when the harness completed and reported a record whose
+  ;; verdict differs from the expected one (exit 1 with its record line); a pass, a crash or any other exit fails.
+  (def mutant-outcome ((what str) (r (vec any))) -> i64 !io
+    (let ((rc (at r 0)))
+      (cond
+        ((and (fx= rc 1) (s/contains (at r 2) "[FAIL] format harness: record")) 0)
+        ((fx= rc 0) (print-err (cat "[FAIL] " (cat what " survives: no fixture detects it"))) 1)
+        ((fx>= rc 128) (print-err (cat "[FAIL] " (cat what (cat " crashed the harness (exit " (cat (str rc)
+            "): a mutation must change a verdict"))))) 1)
+        (t (print-err (cat "[FAIL] " (cat what (cat " ended the harness with exit " (cat (str rc) (cat ": " (at r
+            2))))))) 1))))
+
+  ;; The systemd-run prefix that caps a child's memory at 4 GiB, or nil when the host cannot run it.
+  (def memory-cap () -> (list str) (!io !fs-ro !exec)
+    (let ((sr (sh/which "systemd-run")) (argv (list "systemd-run" "--user" "--scope" "-q" "-p" "MemoryMax=4G")))
+      (if (and (not (null sr)) (fx= (at (sh/exec-cmd (append argv (list "true")) "") 0) 0)) argv nil)))
+
+  ;; Check that every (name . value) in consts and every AMPK_CHK_<name> in rules matches hdr-text; returns failures.
+  (def check-header-constants ((suite str) (hdr-text str) (consts (list (pair str i64))) (rules (list (pair str i64))))
+      -> i64 !io
+    (let ((bad (fx+ (constants-loop suite hdr-text consts "") (constants-loop suite hdr-text rules "AMPK_CHK_"))))
+      (if (fx= bad 0) (print (cat "[PASS] " (cat suite
+          " constants: the packer, the checker and the fixtures use the C header's values"))) nil)
+      bad))
+
+  ;; Compare each (name . value) with the C header text.
+  (def- constants-loop ((suite str) (h str) (cs (list (pair str i64))) (prefix str)) -> i64 !io
+    (if (null cs)
+      0
+      (let* ((name (cat prefix (car (car cs)))) (v (header-value h name)))
+        (fx+ (if (fx= v (cdr (car cs)))
+               0
+               (progn (print-err (cat "[FAIL] " (cat suite (cat " constants: " (cat name (cat " is " (cat (str v) (cat
+                   " in the header, " (str (cdr (car cs)))))))))) ) 1))
+             (constants-loop suite h (cdr cs) prefix)))))
+
+  ;; The value a C header gives a name ("#define NAME v" or "NAME = v", decimal or hex), or -1 when absent.
+  (def- header-value ((h str) (name str)) -> i64
+    (let ((d (string-find h (cat "#define " (cat name " ")) 0)) (e (string-find h (cat name " = ") 0)))
+      (cond
+        ((fx>= d 0) (parse-num h (fx+ d (fx+ 9 (len name)))))
+        ((fx>= e 0) (parse-num h (fx+ e (fx+ 3 (len name)))))
+        (t -1))))
+
+  ;; A decimal or 0x hex number at i, or -1.
+  (def- parse-num ((h str) (i i64)) -> i64
+    (if (and (fx< (fx+ i 1) (len h)) (fx= (byte h i) 48) (fx= (byte h (fx+ i 1)) 120))
+      (parse-hex h (fx+ i 2) 0 0)
+      (parse-dec h i 0 0)))
+
+  ;; Decimal digits from i.
+  (def- parse-dec ((h str) (i i64) (acc i64) (n i64)) -> i64
+    (cond
+      ((and (fx< i (len h)) (fx>= (byte h i) 48) (fx<= (byte h i) 57))
+       (parse-dec h (fx+ i 1) (fx+ (fx* acc 10) (fx- (byte h i) 48)) (fx+ n 1)))
+      ((fx= n 0) -1)
+      (t acc)))
+
+  ;; Hex digits from i.
+  (def- parse-hex ((h str) (i i64) (acc i64) (n i64)) -> i64
+    (let ((c (if (fx< i (len h)) (byte h i) 0)))
+      (cond
+        ((and (fx>= c 48) (fx<= c 57)) (parse-hex h (fx+ i 1) (fx+ (fx* acc 16) (fx- c 48)) (fx+ n 1)))
+        ((and (fx>= c 65) (fx<= c 70)) (parse-hex h (fx+ i 1) (fx+ (fx* acc 16) (fx- c 55)) (fx+ n 1)))
+        ((and (fx>= c 97) (fx<= c 102)) (parse-hex h (fx+ i 1) (fx+ (fx* acc 16) (fx- c 87)) (fx+ n 1)))
+        (t (if (fx= n 0) -1 acc))))))

@@ -1,0 +1,180 @@
+;;; ML mobile host and toolchain probes and Makefile compiler flags.
+
+(module common.mlm_toolchain
+  (import sh :as sh)
+  (import str :as s)
+  (export mk-assigns mk-flags prod-flags base-flags host-os-arch host-alien-target host-link-libs
+          host-isa-feat host-isa host-dotprod host-i8mm native-tiers opt-list find-lld find-wasm-clang
+          find-wasm-ld wasm-ld-has-flag-p wasm-ld-no-stack-first-flags find-llvm-bin)
+
+  ;; The ml_mobile assignments of the Makefile as (condition name value): condition is the HOST_ARCH an
+  ;; enclosing ifeq tests, or "" at top level.
+  (def mk-assigns ((lines (list str)) (cnd str)) -> (list (list str))
+    (if (null lines)
+      nil
+      (let ((ln (s/trim (car lines))))
+        (cond
+          ((s/starts-with ln "ifeq ($(HOST_ARCH),")
+           (mk-assigns (cdr lines) (sub ln (len "ifeq ($(HOST_ARCH),") (fx- (len ln) 1))))
+          ((equal ln "endif") (mk-assigns (cdr lines) ""))
+          ((and (s/starts-with ln "MLM_") (s/contains ln " := "))
+           (let ((at (string-find ln " := " 0)))
+             (cons (list cnd (sub ln 0 at) (sub ln (fx+ at 4) (len ln))) (mk-assigns (cdr lines) cnd))))
+          (t (mk-assigns (cdr lines) cnd))))))
+
+  ;; The value assigned to name under condition cnd in Makefile, split into words; nil when absent.
+  (def mk-flags ((cnd str) (name str)) -> (list str) !fs-ro
+    (mk-find (mk-assigns (s/split-lines (read-file "Makefile")) "") cnd name))
+
+  ;; The words of the first matching assignment.
+  (def- mk-find ((as (list (list str))) (cnd str) (name str)) -> (list str)
+    (cond
+      ((null as) nil)
+      ((and (equal (car (car as)) cnd) (equal (car (cdr (car as))) name)) (s/split-ws (car (cdr (cdr (car as))))))
+      (t (mk-find (cdr as) cnd name))))
+
+  ;; The production flags from Makefile's MLM_CFLAGS (including -O2) plus the ext/ml_mobile include paths.
+  (def prod-flags () -> (list str) !fs-ro
+    (append (mk-flags "" "MLM_CFLAGS") (list "-Iext/ml_mobile" "-Iext/ml_mobile/include")))
+
+  ;; The warning and floating-point flags from Makefile's MLM_CFLAGS without any -O* level, plus the same include
+  ;; paths, for suites that pass an explicit optimization level per build.
+  (def base-flags () -> (list str) !fs-ro
+    (append (drop-opt-flags (mk-flags "" "MLM_CFLAGS")) (list "-Iext/ml_mobile" "-Iext/ml_mobile/include")))
+
+  ;; Drop -O* flags from a compiler flag list.
+  (def- drop-opt-flags ((fs (list str))) -> (list str)
+    (cond
+      ((null fs) nil)
+      ((s/starts-with (car fs) "-O") (drop-opt-flags (cdr fs)))
+      (t (cons (car fs) (drop-opt-flags (cdr fs))))))
+
+  ;; The host's (uname -s . uname -m).
+  (def host-os-arch () -> (pair str str) (!io !exec)
+    (cons (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)) (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1))))
+
+  ;; Canonical Alien --target triple for the host OS/architecture, or "" when unsupported.
+  (def host-alien-target () -> str (!io !exec)
+    (let ((h (host-os-arch)))
+      (cond
+        ((and (equal (car h) "Linux") (equal (cdr h) "x86_64")) "x86-64-linux")
+        ((and (equal (car h) "Linux") (or (equal (cdr h) "aarch64") (equal (cdr h) "arm64"))) "aarch64-linux")
+        ((and (equal (car h) "Darwin") (equal (cdr h) "arm64")) "aarch64-apple-darwin")
+        (t ""))))
+
+  ;; Host C linker system-library flags matching Alien --link-exe for an object compiled for `host-alien-target`.
+  (def host-link-libs () -> (list str) (!io !exec)
+    (if (equal (car (host-os-arch)) "Darwin") (list "-lpthread" "-lm") (list "-pthread")))
+
+  ;; The native architecture flags of a unit on this host for feature set feat ("" / "dotprod" / "i8mm").
+  (def host-isa-feat ((feat str)) -> (list str) (!io !exec)
+    (let* ((h (host-os-arch))
+           (march (cond ((equal feat "i8mm") "-march=armv8.2-a+dotprod+i8mm")
+                        ((equal feat "dotprod") "-march=armv8.2-a+dotprod")
+                        (t "-march=armv8-a"))))
+      (cond
+        ((and (equal (car h) "Darwin") (or (equal (cdr h) "aarch64") (equal (cdr h) "arm64")))
+         (list "-mcpu=generic" march))
+        ((or (equal (cdr h) "aarch64") (equal (cdr h) "arm64")) (list march))
+        (t nil))))
+
+  ;; Compatibility wrapper for host-isa-feat (nil -> baseline, t -> dotprod).
+  (def host-isa ((dotprod bool)) -> (list str) (!io !exec)
+    (host-isa-feat (if dotprod "dotprod" "")))
+
+  ;; DotProd on this host from a source independent of ampk_cpu.c: 1 present, 0 absent, -1 when the probe is
+  ;; unavailable (Apple: /usr/sbin/sysctl hw.optional.arm.FEAT_DotProd; Linux: asimddp in /proc/cpuinfo).
+  (def host-dotprod () -> i64 (!io !fs-ro !exec)
+    (let* ((h (host-os-arch))
+           (arm (or (equal (cdr h) "aarch64") (equal (cdr h) "arm64"))))
+      (cond
+        ((and arm (equal (car h) "Darwin"))
+         (if (not (sh/exec-p "/usr/sbin/sysctl"))
+           -1
+           (let ((r (sh/exec-cmd (list "/usr/sbin/sysctl" "-n" "hw.optional.arm.FEAT_DotProd") "")))
+             (cond ((not (fx= (at r 0) 0)) -1) ((equal (s/trim (at r 1)) "1") 1) (t 0)))))
+        (arm (if (sh/file-p "/proc/cpuinfo") (if (s/contains (read-file "/proc/cpuinfo") " asimddp") 1 0) -1))
+        (t 0))))
+
+  ;; I8MM on this host from a source independent of ampk_cpu.c: 1 present, 0 absent, -1 when unavailable.
+  (def host-i8mm () -> i64 (!io !fs-ro !exec)
+    (let* ((h (host-os-arch))
+           (arm (or (equal (cdr h) "aarch64") (equal (cdr h) "arm64"))))
+      (cond
+        ((and arm (equal (car h) "Darwin"))
+         (if (not (sh/exec-p "/usr/sbin/sysctl"))
+           -1
+           (let ((r (sh/exec-cmd (list "/usr/sbin/sysctl" "-n" "hw.optional.arm.FEAT_I8MM") "")))
+             (cond ((not (fx= (at r 0) 0)) -1) ((equal (s/trim (at r 1)) "1") 1) (t 0)))))
+        (arm (if (sh/file-p "/proc/cpuinfo") (if (s/contains (read-file "/proc/cpuinfo") " i8mm") 1 0) -1))
+        (t 0))))
+
+  ;; The tiers a native harness runs on this host: scalar everywhere; on AArch64 also neon, dotprod and i8mm.
+  (def native-tiers () -> (list str) (!io !fs-ro !exec)
+    (let ((h (host-os-arch)))
+      (cond
+        ((not (or (equal (cdr h) "aarch64") (equal (cdr h) "arm64"))) (list "scalar"))
+        ((and (fx= (host-dotprod) 1) (fx= (host-i8mm) 1)) (list "scalar" "neon" "dotprod" "i8mm"))
+        ((fx= (host-dotprod) 1) (list "scalar" "neon" "dotprod"))
+        (t (list "scalar" "neon")))))
+
+  ;; A one-element list of a present path, else nil.
+  (def opt-list ((p (? str))) -> (list str)
+    (if (null p) nil (list p)))
+
+  ;; LLD selects its driver by argv[0]. Recover a canonicalized symlink only for the same trusted executable.
+  (def- linker ((key str) (name str)) -> (? str) (!fs-ro !exec)
+    (let* ((env (sh/getenv key)) (path (if (and (stringp env) (sh/exec-p env)) env (sh/which name))))
+      (if (or (null path) (not (equal (sh/basename path) "lld"))) path
+        (let ((driver (sh/path-join (sh/dirname path) name)))
+          (if (and (sh/safe-exe-p driver) (equal (sh/realpath driver) path)) driver path)))))
+
+  ;; The linker for freestanding AArch64 builds: $LLD, else ld.lld on PATH.
+  (def find-lld () -> (? str) (!fs-ro !exec) (linker "LLD" "ld.lld"))
+
+  ;; A clang that targets wasm32: $WASM_CC, else clang on PATH, else the system clang, each proven by compiling an
+  ;; empty unit for wasm32-unknown-unknown; nil when none does.
+  (def find-wasm-clang ((dir str)) -> (? str) (!io !fs !fs-ro !exec)
+    (let* ((env (sh/getenv "WASM_CC"))
+           (cands (append (if (and (stringp env) (sh/exec-p env)) (list env) nil)
+                          (append (opt-list (sh/which "clang")) (opt-list (sh/sys-which "clang")))))
+           (probe (cat dir "/wasm-probe.c")))
+      (write-file probe "int ampk_wasm_probe;\n")
+      (first-wasm-clang cands probe (cat probe ".o"))))
+
+  ;; The first candidate that compiles the probe for wasm32.
+  (def- first-wasm-clang ((cands (list str)) (probe str) (obj str)) -> (? str) (!io !exec)
+    (cond
+      ((null cands) nil)
+      ((fx= (at (sh/exec-cmd (list (car cands) "--target=wasm32-unknown-unknown" "-ffreestanding" "-c" probe "-o" obj)
+          "") 0) 0) (car cands))
+      (t (first-wasm-clang (cdr cands) probe obj))))
+
+  ;; The wasm-ld linker: $WASM_LD, else wasm-ld on PATH, else nil.
+  (def find-wasm-ld () -> (? str) (!fs-ro !exec) (linker "WASM_LD" "wasm-ld"))
+
+  ;; Probe the selected linker, not an assumed LLVM version or a different driver on PATH.
+  (def wasm-ld-has-flag-p ((wld str) (flag str)) -> bool !exec
+    (let ((r (sh/exec-cmd (list wld "--help") "")))
+      (s/contains (cat (at r 1) (at r 2)) flag)))
+
+  ;; Keep the stack after data above the shared heap. Older wasm-ld defaults to this and rejects the flag.
+  (def wasm-ld-no-stack-first-flags ((wld str)) -> (list str) !exec
+    (if (wasm-ld-has-flag-p wld "--no-stack-first") (list "--no-stack-first") nil))
+
+  ;; Locate an LLVM binutil via env-var override, PATH, system PATH, $LLVM_BIN, or /opt/llvm/bin; returns path or nil.
+  (def find-llvm-bin ((env-name str) (name str)) -> (? str) (!fs-ro !exec)
+    (let* ((ev (if (fx> (len env-name) 0) (sh/getenv-or env-name "") ""))
+           (pw (sh/which name))
+           (sw (sh/sys-which name))
+           (lb (sh/getenv-or "LLVM_BIN" ""))
+           (lbp (if (fx> (len lb) 0) (cat lb (cat "/" name)) ""))
+           (opt (cat "/opt/llvm/bin/" name)))
+      (cond
+        ((and (fx> (len ev) 0) (sh/exec-p ev)) ev)
+        ((and (fx> (len ev) 0) (not (null (sh/which ev)))) (sh/which ev))
+        ((not (null pw)) pw)
+        ((not (null sw)) sw)
+        ((and (fx> (len lbp) 0) (sh/exec-p lbp)) lbp)
+        ((sh/exec-p opt) opt)
+        (t nil)))))

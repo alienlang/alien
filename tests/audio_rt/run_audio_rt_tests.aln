@@ -630,7 +630,8 @@
 (def- run-all ((root str) (jobs i64) (filt str) (fast-only bool) (lean-only bool) (require-lean bool)) -> i64
     (!io !fs !fs-ro !exec !actors !try)
   (let* ((listing (tt/suites (sh/path-join root "tests/audio_rt") (lambda ((p str)) -> bool (s/ends-with p "_test.aln"))
-                            (list "bridges") nil))
+                            ;; The root opt_p21_test.aln suite imports the opt_p21 helpers.
+                            (list "bridges" "opt_p21") nil))
          (orphans (unlisted (car listing) nil))
          (gone (missing root (suites) nil)))
     (cond
