@@ -43,24 +43,29 @@
         (ir/XFBin (ir/FPmax) v4 (ir/XSelect v4 (ir/XFCmp (ir/FEq) v4 x x) x (fc/kf32x4 fb)) (fc/kf32x4 lo))
         (fc/kf32x4 hi))))
 
-  ;; Emit stereo `TF32x4` pre-clamped `tanh_rat(clamp(safe32(u), -3, 3))` into `out-var`.
-  (def- emit-tanh-rat-v4 ((fused bool) (u-e ir/Expr) (pfx str) (out-var str)) -> (list ir/Stmt)
+  ;; Emit the rational waveshaper with an input expression already bounded to [-3, 3].
+  (def- emit-tanh-rat-core-v4 ((fused bool) (z-e ir/Expr) (pfx str) (out-var str)) -> (list ir/Stmt)
     (let ((v4 (ir/TF32x4)) (vz (cat pfx "_z")) (vz2 (cat pfx "_z2")))
       (list
-        (ir/SLet vz v4 (clamp-v4 (fc/safe-v4 u-e) -3.0 3.0 0.0))
+        (ir/SLet vz v4 z-e)
         (ir/SLet vz2 v4 (ir/XFBin (ir/FMul) v4 (ir/XVar vz) (ir/XVar vz)))
         (ir/SLet out-var v4
           (ir/XFBin (ir/FDiv) v4
             (ir/XFBin (ir/FMul) v4 (ir/XVar vz) (ir/XFBin (ir/FAdd) v4 (fc/kf32x4 27.0) (ir/XVar vz2)))
             (fc/fmac-v4 fused (fc/kf32x4 9.0) (ir/XVar vz2) (fc/kf32x4 27.0)))))))
 
-  ;; Emit stereo `TF32x4` pre-clamped `tanh_rat` AND its exact derivative into `t-var` and `dt-var`.
+  ;; Sanitize and clamp the tape waveshaper input, which can exceed [-3, 3].
+  (def- emit-tanh-rat-v4 ((fused bool) (u-e ir/Expr) (pfx str) (out-var str)) -> (list ir/Stmt)
+    (emit-tanh-rat-core-v4 fused (clamp-v4 (fc/safe-v4 u-e) -3.0 3.0 0.0) pfx out-var))
+
+  ;; Emit the waveshaper and its derivative for a finite ZDF iterate in [-3, 3].
+  ;; Keep the original near-zero flush before computing either result.
   (def- emit-tanh-rat-deriv-v4 ((fused bool) (u-e ir/Expr) (pfx str) (t-var str) (dt-var str)) -> (list ir/Stmt)
     (let ((v4 (ir/TF32x4))
           (vz (cat pfx "_z")) (vz2 (cat pfx "_z2"))
           (vd (cat pfx "_den")) (vn (cat pfx "_num")))
       (list
-        (ir/SLet vz v4 (clamp-v4 (fc/safe-v4 u-e) -3.0 3.0 0.0))
+        (ir/SLet vz v4 (ir/XFUn (ir/FFlush) v4 u-e))
         (ir/SLet vz2 v4 (ir/XFBin (ir/FMul) v4 (ir/XVar vz) (ir/XVar vz)))
         (ir/SLet vd v4 (fc/fmac-v4 fused (fc/kf32x4 9.0) (ir/XVar vz2) (fc/kf32x4 27.0)))
         (ir/SLet t-var v4
@@ -126,7 +131,7 @@
                (ir/SLet "u0" v4 (clamp-v4 (ir/XFBin (ir/FSub) v4 (ir/XVar "xin") (ir/XFBin (ir/FMul) v4 (ir/XVar "vk") (ir/XVar "vS"))) -3.0 3.0 0.0))))
            (n1 (emit-zdf-newton-v4 fused "u0" "vS" "xin" "n1" "u1"))
            (n2 (emit-zdf-newton-v4 fused "u1" "vS" "xin" "n2" "u2"))
-           (th (emit-tanh-rat-v4 fused (ir/XVar "u2") "th" "in0"))
+           (th (emit-tanh-rat-core-v4 fused (ir/XFUn (ir/FFlush) v4 (ir/XVar "u2")) "th" "in0"))
            (st0 (emit-zdf-stage-v4 0 "in0" "s0" "y0"))
            (st1 (emit-zdf-stage-v4 1 "y0" "s1" "y1"))
            (st2 (emit-zdf-stage-v4 2 "y1" "s2" "y2"))
