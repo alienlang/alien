@@ -2698,7 +2698,9 @@
              ("Wave 5 DLPack validation and overlap planner leaves (m18_wave5)" "ffi/host_leaves" "m18_wave5_dlpack_fs_test" ok)
              ("Wave 8D NCCL/TP4/EP8/8GPU freestanding Typed Alien-S leaves (m18_w8d_nccl_tp_ep_fs_test)" "runtime_leaves" "m18_w8d_nccl_tp_ep_fs_test" ok)
              ("Wave 8D bounded teardown & no-ncclCommDestroy probes (m18_w8d_teardown_probes_test)" "runtime_leaves" "m18_w8d_teardown_probes_test" ok)
-             ("Wave C8B Conv1D/TTS/Whisper/Omni/Omni-Talker freestanding leaves (m18_c8b)" "ffi/host_leaves" "m18_c8b_audio_omni_tts_fs_test" ok)))
+             ("Wave C8B Conv1D/TTS/Whisper/Omni/Omni-Talker freestanding leaves (m18_c8b)" "ffi/host_leaves" "m18_c8b_audio_omni_tts_fs_test" ok)
+             ("MXFP4 quantizer PTX against the reference (m18_mxfp4_quant_ptx_exec_test)" raw
+              ("--lib-dir" "ext/ml/kernels" "tests/ml/gpu/m18_mxfp4_quant_ptx_exec_test.aln") "M18_MXFP4_QUANT_PTX_EXEC_ALL_PASSED")))
          (fsm-job (vec (vec "Pure-Alien AlienFSM smoke, adversarial ABI & fuzz suite (ext/ml/fsm)" "DIFFERENTIAL FUZZING COMPLETE")
                        (list "/bin/sh" "-c"
                              "set -eu; if ! command -v make >/dev/null 2>&1; then echo '[SKIP] ext/ml/fsm: make not found'; echo '[SKIP-SUITE] ext/ml/fsm: make not found'; exit 0; fi; d=$(mktemp -d); trap 'rm -rf -- \"$d\"' EXIT; make -C ext/ml/fsm BUILD_DIR=\"$d\" test test-adversarial fuzz")

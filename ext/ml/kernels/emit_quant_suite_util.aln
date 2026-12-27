@@ -197,23 +197,25 @@
         (cg/c-select 'u32 (cg/c-cmp 'eq 'u32 e-u32 (u32-lit 255)) (u32-lit 2143289344)
                      (u32-shl e-u32 (u32-lit 23))))))
 
-  ;; Computes exact UE8M0 exponent into dst-var: smallest 2^(e-127) >= amax / 6.0 (clamped <= 254).
+  ;; Computes the UE8M0 exponent e into dst-var: 0 when amax / 6.0 is below 2^-126, else the smallest e >= 1 with
+  ;; 2^(e-127) >= amax / 6.0, at most 254. So between 2^-127 and 2^-126 the scale 2^-127 is too small, and the largest
+  ;; values saturate. Names with a2u_ are reserved for this helper: a let here would hide a dst-var of the same name.
   (def amax-to-ue8m0-stmts ((amax-e any) (dst-var str)) -> (list any)
     (list
       (cg/c-set dst-var 'u32 (u32-lit 0))
       (cg/c-if (cg/c-cmp 'gt 'f32 amax-e (f32-lit 0.0))
                (list
-                 (cg/c-let "ub" 'u32 (cg/c-bitcast 'u32 'f32 (f32-div amax-e (f32-lit 6.0))))
-                 (cg/c-let "ue" 'u32 (u32-and (u32-shr (v-u32 "ub") (u32-lit 23)) (u32-lit 255)))
-                 (cg/c-let "um" 'u32 (u32-and (v-u32 "ub") (u32-lit 8388607)))
-                 (cg/c-if (cg/c-cmp 'ne 'u32 (v-u32 "ue") (u32-lit 0))
+                 (cg/c-let "a2u_ub" 'u32 (cg/c-bitcast 'u32 'f32 (f32-div amax-e (f32-lit 6.0))))
+                 (cg/c-let "a2u_ue" 'u32 (u32-and (u32-shr (v-u32 "a2u_ub") (u32-lit 23)) (u32-lit 255)))
+                 (cg/c-let "a2u_um" 'u32 (u32-and (v-u32 "a2u_ub") (u32-lit 8388607)))
+                 (cg/c-if (cg/c-cmp 'ne 'u32 (v-u32 "a2u_ue") (u32-lit 0))
                           (list
-                            (cg/c-set "ue" 'u32
-                                      (cg/c-select 'u32 (cg/c-cmp 'ne 'u32 (v-u32 "um") (u32-lit 0))
-                                                   (u32-add (v-u32 "ue") (u32-lit 1)) (v-u32 "ue")))
+                            (cg/c-set "a2u_ue" 'u32
+                                      (cg/c-select 'u32 (cg/c-cmp 'ne 'u32 (v-u32 "a2u_um") (u32-lit 0))
+                                                   (u32-add (v-u32 "a2u_ue") (u32-lit 1)) (v-u32 "a2u_ue")))
                             (cg/c-set dst-var 'u32
-                                      (cg/c-select 'u32 (cg/c-cmp 'ge 'u32 (v-u32 "ue") (u32-lit 254))
-                                                   (u32-lit 254) (v-u32 "ue"))))
+                                      (cg/c-select 'u32 (cg/c-cmp 'ge 'u32 (v-u32 "a2u_ue") (u32-lit 254))
+                                                   (u32-lit 254) (v-u32 "a2u_ue"))))
                           nil))
                nil)))
 

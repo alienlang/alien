@@ -1,0 +1,121 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir ext/ml/kernels
+;;; tests/ml/gpu/m18_mxfp4_quant_ptx_exec_test.aln -- The emitted MXFP4 quantizer against a plain one, without a GPU.
+;;;
+;;; Runs qs_quant_mxfp4_bf16 with ml.ptx_interp on blocks of 32 bf16 values and compares every code and every block scale:
+;;; zero blocks, one large value, subnormals, all ties, the largest value at and just above 6 times a power of two, negative
+;;; zero, infinity and NaN, and maxima around the smallest scales. The number of blocks is not a multiple of the 8 that one launch block handles.
+;;; Not checked: a GPU, the shape checks of the runtime.
+;;;
+;;; Regression: from 2026-12-21 on, every block got the scale 0, and dequantized to about 0.
+;;;
+;;; Run from the repository root:
+;;;   build/alien-run --lib-dir lib --lib-dir ext/ml/kernels tests/ml/gpu/m18_mxfp4_quant_ptx_exec_test.aln
+
+(import emit_quant_suite :as qs)
+(import ml.ptx_interp :as pi)
+(import ml.simt_sim :as sim)
+(import str :as s)
+
+;; ---- inputs, as bf16 bits ----
+
+(def- bf-val ((h i64)) -> f64 (f32-bits->f64 (fxshl h 16)))
+(def- same ((x any) (n i64)) -> (list any) (if (fx= n 0) nil (cons x (same x (fx- n 1)))))
+;; xs, then zeros up to 32 values.
+(def- block ((xs (list i64))) -> (list i64) (append xs (same 0 (fx- 32 (length xs)))))
+(def- count-up ((x i64) (step i64) (n i64)) -> (list i64) (if (fx= n 0) nil (cons x (count-up (fx+ x step) step (fx- n 1)))))
+;; Mixed values of both signs with exponents from e on.
+(def- mixed ((e i64) (i i64) (n i64)) -> (list i64)
+  (if (fx= i n) nil
+    (let ((r (fxand (fxshr (fx* (fx+ (fx* e 97) i) 2654435761) 7) 65535)))
+      (cons (fxor (fxshl (fxand r 1) 15) (fxor (fxshl (fx+ e (fxand (fxshr r 1) 3)) 7) (fxand (fxshr r 3) 127))) (mixed e (fx+ i 1) n)))))
+;; The largest value is 6, so the scale is 1. Row 1: 6, the tie -0.75, then every other code value except +0.
+;; Row 2: all 7 ties between codes with both signs (-0.75 again), then the smallest subnormal with both signs.
+(def- ties () -> (list i64) '(16576 48960 16128 16256 16320 16384 16448 16512 48896 49024 49088 49152 49216 49280 49344 32768
+                              16000 16192 16288 16352 16416 16480 16544 48768 48960 49056 49120 49184 49248 49312 1 32769))
+(def- blocks () -> (list any)
+  (list (block nil) (same 32768 32) (block '(0 0 32639)) (block '(32768 65407 16256))
+        (count-up 1 1 32) (count-up 32769 129 32) (ties) (cons 16577 (cdr (ties))) (cons 256 (cdr (ties))) (block '(1216 1217 385 386 33154))
+        (mixed 120 0 32) (mixed 3 0 32) (mixed 230 0 32) (cons 32640 (mixed 120 0 31)) (block '(65408 32639 65407 16256))
+        (append '(32704 65472) (mixed 120 0 30)) (same 32704 32) (mixed 60 0 32) (mixed 251 0 32)
+        ;; Just below, at and above 6 * 2^-127, then the same around 6 * 2^-126.
+        (block '(319)) (block '(320)) (block '(321)) (block '(447)) (block '(448)) (block '(449))))
+(def- flat ((bs (list any))) -> (list i64) (if (null bs) nil (append (car bs) (flat (cdr bs)))))
+(def- firsts ((xs (list any)) (n i64)) -> (list any) (if (fx= n 0) nil (cons (car xs) (firsts (cdr xs) (fx- n 1)))))
+
+;; ---- plain quantizer ----
+
+(def- num? ((x f64)) -> bool (f64= x x))
+(def- mag ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+;; Largest magnitude; a NaN does not count.
+(def- largest ((xs (list i64)) (m f64)) -> f64
+  (if (null xs) m (let ((a (mag (bf-val (car xs))))) (largest (cdr xs) (if (and (num? a) (f64> a m)) a m)))))
+;; Smallest exponent from e to 254 with 6 * 2^(e - 127) >= m, where p is 2^(e - 127).
+(def- exponent ((m f64) (e i64) (p f64)) -> i64 (if (or (fx= e 254) (f64>= (f64* 6.0 p) m)) e (exponent m (fx+ e 1) (f64* p 2.0))))
+(def- f64>= ((a f64) (b f64)) -> bool (or (f64> a b) (f64= a b)))
+(def- pow2 ((e i64)) -> f64 (cond ((fx< e 0) (f64/ 1.0 (pow2 (fx- 0 e)))) ((fx= e 0) 1.0) (t (f64* 2.0 (pow2 (fx- e 1))))))
+;; Scale exponent of a block: the smallest that covers the largest value, with one exception that the kernel has always had.
+;; For a largest value between 6 * 2^-127 and 6 * 2^-126 it takes 0 instead of 1, so that this value saturates.
+(def- scale-of ((xs (list i64))) -> i64
+  (let* ((m (largest xs 0.0)) (e (exponent m 0 (pow2 -127)))) (if (and (fx= e 1) (f64< m (f64* 6.0 (pow2 -126)))) 0 e)))
+;; Magnitudes of codes 0 to 7, and the code nearest to a; between two codes the even one.
+(def- mags () -> (list f64) '(0.0 0.5 1.0 1.5 2.0 3.0 4.0 6.0))
+(def- nearest ((a f64) (c i64)) -> i64
+  (if (fx= c 7) 7
+    (let ((mid (f64/ (f64+ (nth c (mags)) (nth (fx+ c 1) (mags))) 2.0)))
+      (if (or (f64< a mid) (and (f64= a mid) (fx= (fxand c 1) 0))) c (nearest a (fx+ c 1))))))
+;; Code of value bits h with scale p: sign in bit 3. A NaN becomes 7.
+(def- code ((h i64) (p f64)) -> i64
+  (let ((x (bf-val h))) (if (num? x) (fxor (fxshl (fxshr h 15) 3) (nearest (f64/ (mag x) p) 0)) 7)))
+;; Bytes of a block, two codes in each, the first one low. Without any value above 0 all codes are 0.
+(def- pack ((xs (list i64)) (p f64) (zero bool)) -> (list i64)
+  (if (null xs) nil (cons (if zero 0 (fxor (code (car xs) p) (fxshl (code (cadr xs) p) 4))) (pack (cddr xs) p zero))))
+(def- plain-codes ((bs (list any))) -> (list i64)
+  (if (null bs) nil (append (pack (car bs) (pow2 (fx- (scale-of (car bs)) 127)) (f64= (largest (car bs) 0.0) 0.0)) (plain-codes (cdr bs)))))
+(def- plain-scales ((bs (list any))) -> (list i64) (if (null bs) nil (cons (scale-of (car bs)) (plain-scales (cdr bs)))))
+
+;; ---- launches ----
+
+;; One entry of a PTX module as a module of its own, for up to 256 threads: without a limit the interpreter allows one.
+(def- entry ((ptx str) (name str)) -> str
+  (let* ((i (s/index-of ptx (cat ".visible .entry " name "("))) (rest (sub ptx i (len ptx))) (k (s/index-of rest "{")) (head (sub rest 0 k)))
+    (cat ".version 7.8\n.target sm_80\n.address_size 64\n" head (if (s/contains head "ntid") "" ".maxntid 256, 1, 1\n")
+         (sub rest k (fx+ 3 (s/index-of rest "\n}\n"))))))
+(def- pvec-of ((xs (list any)) (v any)) -> any (if (null xs) v (pvec-of (cdr xs) (pvec-push v (car xs)))))
+(def- buf ((ty sym) (xs (list any))) -> (list any) (pi/ptx-arg-ptr (sim/make-simbuf -1 ty (pvec-of xs (pvec-empty)))))
+;; A buffer of n bytes 165 and one unused word, because ptx-launch takes no byte buffers, and the bytes of such words.
+(def- byte-buf ((n i64)) -> (list any) (buf 'u32 (same 2779096485 (fx+ 1 (fx/ (fx+ n 3) 4)))))
+(def- bytes-of ((ws (list i64)) (n i64)) -> (list i64)
+  (if (fx< n 4) nil
+    (let ((w (car ws))) (cons (fxand w 255) (cons (fxand (fxshr w 8) 255) (cons (fxand (fxshr w 16) 255) (cons (fxshr w 24) (bytes-of (cdr ws) (fx- n 4)))))))))
+(def- val ((ty sym) (x any)) -> (list any) (list 'sim-scalar ty x))
+(def- list-of ((v any) (i i64)) -> (list any) (if (fx= i (pvec-len v)) nil (cons (pvec-ref v i) (list-of v (fx+ i 1)))))
+;; Runs nx blocks of 256 threads and returns the elements of the named buffers.
+(def- launch ((ptx str) (nx i64) (args (list any)) (outs (list str))) -> (list any)
+  (let ((r (pi/ptx-launch ptx (list nx 1 1) '(256 1 1) args 100000000)))
+    (if (eq (car r) 'ok) (pick (cadr (cdr r)) outs) (error (str (cdr r))))))
+(def- pick ((m any) (outs (list str))) -> (list any) (if (null outs) nil (cons (list-of (sim/simbuf-data (get m (car outs))) 0) (pick m (cdr outs)))))
+
+;; ---- checks ----
+
+;; Fails at the first element that differs. Element i belongs to block i / per.
+(def- equal! ((what str) (got (list i64)) (want (list i64)) (per i64) (i i64)) -> bool
+  (cond ((and (null got) (null want)) t)
+        ((or (null got) (null want)) (error (cat what ": wrong number of results")))
+        ((fx= (car got) (car want)) (equal! what (cdr got) (cdr want) per (fx+ i 1)))
+        (t (error (cat what " of block " (str (fx/ i per)) ", element " (str (fxmod i per)) ": " (str (car got)) ", expected " (str (car want)))))))
+;; Fails unless the bytes in ws are want, and those after it are untouched.
+(def- bytes! ((what str) (ws (list i64)) (want (list i64)) (per i64)) -> bool
+  (let ((n (fx* 4 (length ws)))) (equal! what (bytes-of ws n) (append want (same 165 (fx- n (length want)))) per 0)))
+;; Quantizes n rows of k values, which are the blocks bs.
+(def- check-quant! ((bs (list any)) (n i64) (k i64)) -> bool
+  (let* ((nb (length bs))
+         (out (launch (entry (qs/emit-quant-suite-ptx) "qs_quant_mxfp4_bf16") (fx/ (fx+ nb 7) 8)
+                (list (buf 'u16 (flat bs)) (byte-buf (fx* 16 nb)) (byte-buf nb) (val 'u32 n) (val 'u32 k)) '("blocks" "scales"))))
+    (bytes! "scale" (nth 1 out) (plain-scales bs) 1)
+    (bytes! "codes" (nth 0 out) (plain-codes bs) 16)))
+
+(def xa-cli-main () -> i64 !io
+  (let ((bs (blocks)))
+    (check-quant! bs 25 32) (check-quant! (firsts bs 9) 3 96)
+    (print (cat "MXFP4 quantizer PTX: codes and scales of " (str (length bs)) " blocks agree with a plain quantizer"))
+    (print "M18_MXFP4_QUANT_PTX_EXEC_ALL_PASSED") 0))

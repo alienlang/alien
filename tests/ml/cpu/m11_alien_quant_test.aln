@@ -289,6 +289,8 @@
          (_ck1 (assert-true "MXFP4 round-trip bit-exact" (f64= emx-rt 0.0)))
          (_ck2 (assert-true "NVFP4 round-trip bit-exact" (f64= env-rt 0.0)))
          (_ck3 (assert-true "NVFP4 tighter than MXFP4" (f64< e-nv e-mx)))
+         ;; For normally distributed weights MXFP4 loses about 0.12. All-zero output, which the checks above accept, gives 1.
+         (_ck4 (assert-true (cat "MXFP4 relative error " (str e-mx) " below 0.25") (f64< e-mx 0.25)))
          ;; Verify native QS_MXFP4_GEMV_BF16 across M in {1, 4, 16, 32, 64} + CUDA Graph replay
          (_ckm (check-mxfp4-gemv-shapes! sess mb1 ms1 mdq1 n k (list 1 4 16 32 64)))
          ;; Verify QS_EVAL_LOGITS self-eval (KL==0, Top-1==100%, Top-5==100%) & QS_KL_DISTILL_BWD

@@ -920,6 +920,15 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
       shared a row may now need different ones.
   - A new CPU test runs the emitted PTX, compares it with the CPU path of the runtime, and compares its constants with
     27 pinned 64-bit operands of the old text.
+- **Fixed: MXFP4 quantization on CUDA stored the scale 0 for every block.** All weights quantized with
+  `QS_QUANT_MXFP4` (`qs-quant-mxfp4!`, and `aq-compress-mxfp4!` for whole models) read back as about 0.
+  - Wrong since `1591ee2ebb` (2026-12-21). Not affected: reading MXFP4 checkpoints made elsewhere, and NVFP4.
+  - `aq-compress-mxfp4!` quantizes the projections of the layers; embeddings, norms and the LM head stay BF16.
+  - Affected files cannot be repaired; quantize the original BF16 weights again. A strong sign is that all bytes of the
+    `.mxfp4_scales` tensors are 0 in a file made by an affected version on CUDA from weights that are not tiny. The
+    packed file alone proves neither case, since zero or tiny weights give such scales too. Compare it with the original
+    BF16 weights, or simply quantize again.
+  - A new CPU test compares the emitted PTX with a plain quantizer, and the GPU test now bounds the error.
 - Compiler helpers used by only one module are now private, which removes unused ones from the compiler binary.
 - Fixed an [ACR](acr.md) wake-up race: a worker leaving the napper count now checks its own queues as well as its
   peers' queues before dispatching other work. This lets it pass on a wake when remote inbox work remains queued.
