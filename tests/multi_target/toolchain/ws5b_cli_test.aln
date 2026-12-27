@@ -5,6 +5,8 @@
 
 (import str :as s)
 (import sh :as sh)
+(import pe :as pe)
+(import result :as res)
 (import mt_test_helpers :only (combined-out env-nonempty sh-single-quote))
 
 ;; Print [PASS] or [FAIL] for one named check and accumulate the running failure count.
@@ -576,21 +578,55 @@
          (cat label " reports --warn output with and without --json")
          fail)))
 
-;; Group 10: --json keeps --warn output on every --acr build that does not run the program.
-(def run-acr-json-warn-group (alien stub tdir env-base fail) (!io !fs !exec)
-  (let* ((src (sh/path-join tdir "warn_src.aln"))
-         (_w (write-file src "(def main () (let ((unused 42)) 0))\n"))
-         (lbin (sh/path-join tdir "stub_lld"))
-         (_d (sh/mkdir-p lbin))
-         (lld (sh/path-join lbin "lld-link"))
-         (_l (write-file lld "#!/bin/sh\nfor a in \"$@\"; do case \"$a\" in /out:*) printf MZ > \"${a#/out:}\";; esac; done\n"))
-         (_c (sh/chmod "755" lld))
-         (env (list (cons "PATH" (cat lbin ":/usr/bin:/bin"))))
-         (acr (list "--compiler" stub "--acr" "--file" src))
+;; Names of the external symbols that COFF object bytes b leave undefined, or nil when b does not parse.
+(def coff-undefined (b)
+  (let ((r (pe/pe-parse-coff-obj b)))
+    (if (res/ok-p r) (coff-undefined-loop (pe/pefile-coff-syms (res/ok-val r)) 0 nil) nil)))
+
+;; Collect the names of undefined external symbols (section 0, class 2) of vector syms from index i on.
+(def coff-undefined-loop (syms i acc)
+  (if (fx>= i (len syms))
+    acc
+    (let ((y (at syms i)))
+      (coff-undefined-loop syms (fx+ i 1)
+        (if (and (fx= (pe/pecoffsym-section-number y) 0) (fx= (pe/pecoffsym-storage-class y) 2))
+          (cons (pe/pecoffsym-name y) acc)
+          acc)))))
+
+;; Write import libraries into dir that let any lld-link version link src, stock and --acr, without a Windows SDK or CRT.
+;; Every library the CLI names is the same stub, exporting the CRT entry and each symbol the two objects need. The .def
+;; needs its LIBRARY line: lld 17 crashes on the archive it writes without one. sh/which may resolve lld-link to the
+;; generic lld, hence the explicit flavor. Returns true on success.
+(def write-win64-import-libs (alien src dir lld) (!io !fs !exec)
+  (let* ((_d (sh/mkdir-p dir))
+         (undef (lambda (name extra)
+                  (let* ((o (sh/path-join dir name))
+                         (r (sh/exec-cmd (append (list alien "--target" "win64" "--file" src "--out-obj" o) extra) "")))
+                    (if (and (fx= (at r 0) 0) (sh/file-p o)) (coff-undefined (read-file o)) nil))))
+         (stock (undef "stock.obj" nil))
+         (acr (undef "acr.obj" (list "--acr")))
+         (_w (write-file (sh/path-join dir "syms.txt") (cat (string-join (append stock acr) "\n") "\n")))
+         (r (sh/exec-cmd
+              (list "/bin/sh" "-c"
+                    (cat "set -eu; cd \"$1\"; { printf 'LIBRARY stub.dll\\nEXPORTS\\nmainCRTStartup\\n'; sort -u syms.txt; } > stub.def; "
+                         "for l in kernel32 ws2_32 bcrypt synchronization libcmt; do "
+                         "\"$2\" -flavor link /lib /nologo /machine:x64 /def:stub.def /out:$l.lib; done")
+                    "sh" dir lld) "")))
+    (if (and (pairp stock) (pairp acr) (fx= (at r 0) 0))
+      t
+      (progn (print (combined-out r)) nil))))
+
+;; Group 10: --json keeps --warn output on every --acr build that does not run the program. The --link-exe case is a real
+;; link against the stub libraries in libs, because the CLI prefers an lld-link in a system directory to one on PATH.
+(def run-acr-json-warn-group (alien stub src libs tdir env-base fail) (!io !fs !exec)
+  (let* ((acr (list "--compiler" stub "--acr" "--file" src))
          (f1 (chk-warn-both alien (append acr (list "--target" "win64" "--out-obj" (sh/path-join tdir "warn.obj"))) env-base
                "Windows --acr --out-obj" fail))
-         (f2 (chk-warn-both alien (append acr (list "--target" "win64" "--link-exe" (sh/path-join tdir "warn.exe"))) env
-               "Windows --acr --link-exe" f1))
+         (f2 (if (null libs)
+               f1
+               (chk-warn-both alien
+                 (list "--acr" "--file" src "--target" "win64" "--link-exe" (sh/path-join tdir "warn.exe") "--link-dir" libs)
+                 env-base "Windows --acr --link-exe" f1)))
          (f3 (chk-warn-both alien (append acr (list "--target" "x86-64-linux" "--out-obj" (sh/path-join tdir "warn.o"))) env-base
                "Linux --acr --out-obj" f2))
          (r (sh/exec-env env-base (list alien "--acr" "--file" src "--warn=unused" "--json") "")))
@@ -637,30 +673,32 @@
       (le-at s (fx+ pe 96) 8)
       -1)))
 
-;; Group 11: link real Windows executables with the CLI's own lld-link argv and read the stack reserve from the PE header.
-;; Empty import libraries stand in for the SDK, so a wrapper only adds /force:unresolved. The programs are never run.
-;; sh/which may resolve an lld-link symlink to the generic lld, hence the explicit flavor.
-(def run-win64-pe-stack-group (alien src tdir fail) (!io !fs !exec)
-  (let ((lld (sh/which "lld-link")))
-    (if (null lld)
-      (progn (print "[SKIP] Windows PE stack reserve: lld-link not found") fail)
-      (let* ((dir (sh/path-join tdir "pe_link"))
-             (setup (cat "set -eu; mkdir -p \"$1\"; cd \"$1\"; printf 'EXPORTS\\nxa_unused\\n' > e.def; "
-                         "for l in kernel32 ws2_32 bcrypt synchronization libcmt; do "
-                         "\"$2\" -flavor link /lib /nologo /machine:x64 /def:e.def /out:$l.lib; done; "
-                         "printf '#!/bin/sh\\nexec \"%s\" -flavor link \"$@\" /force:unresolved\\n' \"$2\" > lld-link; chmod 755 lld-link"))
-             (sr (sh/exec-cmd (list "/bin/sh" "-c" setup "sh" dir lld) ""))
-             (env (list (cons "PATH" (cat dir ":/usr/bin:/bin"))))
-             (link (lambda (out extra)
-                     (let ((r (sh/exec-env env (append (list alien "--target" "win64" "--link-exe" out "--link-dir" dir "--file" src) extra) "")))
-                       (if (and (fx= (at r 0) 0) (sh/file-p out))
-                         (pe-stack-reserve (read-file out))
-                         (progn (print (combined-out r)) -1)))))
-             (f1 (chk (fx= (at sr 0) 0) "Windows PE stack reserve: stub import libraries built" fail))
-             (f2 (chk (= (link (sh/path-join tdir "pe_stock.exe") nil) 8388608)
-                      "linked stock Windows executable reserves an 8 MiB stack" f1)))
-        (chk (= (link (sh/path-join tdir "pe_acr.exe") (list "--acr")) 8388608)
-             "linked --acr Windows executable reserves an 8 MiB stack" f2)))))
+;; Group 11: link real Windows executables with the CLI's own argv against the stub libraries in libs and read the stack
+;; reserve from the PE header. The programs are never run.
+(def run-win64-pe-stack-group (alien src libs tdir env-base fail) (!io !fs !exec)
+  (let* ((reserve (lambda (name extra)
+                    (let* ((out (sh/path-join tdir name))
+                           (r (sh/exec-env env-base
+                                (append (list alien "--target" "win64" "--link-exe" out "--link-dir" libs "--file" src) extra) "")))
+                      (if (and (fx= (at r 0) 0) (sh/file-p out))
+                        (pe-stack-reserve (read-file out))
+                        (progn (print (combined-out r)) -1)))))
+         (f1 (chk (= (reserve "pe_stock.exe" nil) 8388608) "linked stock Windows executable reserves an 8 MiB stack" fail)))
+    (chk (= (reserve "pe_acr.exe" (list "--acr")) 8388608) "linked --acr Windows executable reserves an 8 MiB stack" f1)))
+
+;; Run the groups that link Windows executables, sharing one set of stub libraries. Only a missing lld-link skips a link.
+(def run-win64-link-groups (alien stub tdir env-base fail) (!io !fs !exec)
+  (let* ((src (sh/path-join tdir "warn_src.aln"))
+         (_w (write-file src "(def main () (let ((unused 42)) 0))\n"))
+         (lld (sh/which "lld-link"))
+         (dir (sh/path-join tdir "win_libs"))
+         (ok (if (null lld) nil (write-win64-import-libs alien src dir lld)))
+         (f0 (if (null lld)
+               (progn (print "[SKIP] Windows --link-exe checks: lld-link not found") fail)
+               (chk ok "stub Windows import libraries built" fail)))
+         (libs (if ok dir nil))
+         (f1 (run-acr-json-warn-group alien stub src libs tdir env-base f0)))
+    (if (null libs) f1 (run-win64-pe-stack-group alien src libs tdir env-base f1))))
 
 ;; Entry point running all WS-5B CLI flag, target, forwarding, guard, and link helper checks.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
@@ -686,8 +724,7 @@
              (f6 (run-link-helpers-group alien src tdir env-base f5))
              (f6a (run-win64-ignored-group alien stub src tdir env-base (run-win64-link-argv-group alien stub src tdir env-base f6)))
              (f6b (run-win64-duplicate-group alien stub src tdir env-base f6a))
-             (f6c (run-acr-json-warn-group alien stub tdir env-base f6b))
-             (f7 (run-win64-builtin-group alien tdir env-base (run-win64-pe-stack-group alien src tdir f6c)))
+             (f7 (run-win64-builtin-group alien tdir env-base (run-win64-link-groups alien stub tdir env-base f6b)))
              (_rm (sh/rm-rf tdir)))
         (if (fx= f7 0)
           (progn
