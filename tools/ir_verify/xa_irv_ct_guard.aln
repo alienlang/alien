@@ -1,0 +1,181 @@
+;;; tools/ir_verify/xa_irv_ct_guard.aln -- Guards that keep a passing `--ct-check` meaningful
+;;;
+;;; 1. An `i64-vec-ecc` call on secret lanes runs a small program. The call summary covers its memory addresses only, so
+;;;    the opcodes are checked here: variable-time ones are for public scalars.
+;;; 2. A spec must name a function that uses each of its secret parameters. Otherwise it checks no code that depends on it,
+;;;    and would pass whatever the source does.
+;;; Level B does not see the program in MIR; it takes the result of guard 1 from Level A (`xct-ecc-audit`).
+;;; Hooks: `xct-eval-hconst` and the runtime-call step (xa_irv_ct_air.aln), `xcb-prep-dump`'s data map (xa_irv_ct_a64.aln) and
+;;; `xcb-check-pre` (xa_irv_ct.aln). Planted leaks for each guard are in tests/crypto/constant_time/ct_taint_test.aln.
+
+;; Remember the literal of an `h.const` integer or data reference, keyed by function and SSA name, for `xct-ecc-prog-chk`.
+(def xct-ecc-note ((c xai-cfg-map) (dst str) (args list)) -> xai-cfg-map
+  (let ((a (car args)))
+    (if (and (pairp a) (pairp (cdr a)) (or (equal (xav-air-id (car a)) "i") (equal (xav-air-id (car a)) "data")))
+      (put c "lits" (put (get-or c "lits" (map)) (cat (get c "fn") "|" dst) a))
+      c)))
+
+;; Literal form `(i n)` / `(data name)` of a call operand with n as a plain integer, or nil. An `h.const` holds the plain
+;; integer; an integer written directly as an operand is the tagged word 8n.
+(def- xct-ecc-lit ((c xai-cfg-map) x)
+  (cond ((and (pairp x) (equal (xav-air-id (car x)) "data")) x)
+        ((and (pairp x) (equal (xav-air-id (car x)) "i") (xct-fix-p (nth 1 x)) (fx= (fxand (nth 1 x) 7) 0)) (list 'i (fxshr (nth 1 x) 3)))
+        ((and (symbolp x) (not (null x)) (not (eq x t))) (get (get-or c "lits" (map)) (cat (get c "fn") "|" (str x))))
+        (t nil)))
+
+;; True for the (opcode, f) pairs of the field VM whose runtime routines were read and are constant-time: ops 0..13 with
+;; either f, invn (14), comb (16), p256-vmul5 (26) and p256-inv (27) with f = 1, the P-384 ops 17..25 and x25519-ladder
+;; (28) with f = 0. The dispatchers are rt_w1d_ecc_op and rt_w1d_ecc_p384_op; a pair added there is rejected until it is
+;; read and listed here.
+(def- xct-ecc-op-ok ((op i64) (f i64)) -> bool
+  (cond ((fx<= op 13) t)
+        ((or (fx= op 14) (fx= op 16) (fx= op 26) (fx= op 27)) (fx= f 1))
+        ((or (and (fx>= op 17) (fx<= op 25)) (fx= op 28)) (fx= f 0))
+        (t nil)))
+
+;; Constant-time defect of field VM words lo..hi-1 of program p, or nil. `invn` with f = 0 (binary EGCD) and `straus` (wNAF
+;; tables) take time that depends on the lanes and are for public scalars only.
+(def- xct-ecc-words ((p str) (lo i64) (hi i64)) -> (? str)
+  (if (fx>= lo hi) nil
+    (let* ((w (bytes-u32-at p (fx* 8 lo))) (op (fxand w 31)) (f (fxand (fxshr w 5) 1)))
+      (cond ((xct-ecc-op-ok op f) (xct-ecc-words p (fx+ lo 1) hi))
+            ((fx= op 14) (cat "variable-time opcode invn f=0 at word " (str lo)))
+            ((fx= op 15) (cat "variable-time opcode straus at word " (str lo)))
+            (t (cat "opcode " (str op) " f=" (str f) " at word " (str lo) " is not on the audited list (fail closed)"))))))
+
+;; An `i64-vec-ecc` call on secret lanes must run a literal program over a literal range whose opcodes are constant-time,
+;; with the dead-stack scrub on (hi bit 8192 clear): its summary only covers addresses, not the opcodes it runs.
+(def xct-ecc-prog-chk ((c xai-cfg-map) (name str) (args list) (avs list) (where str)) -> xai-cfg-map
+  (if (or (not (equal (xct-rt-kind name) "vecc")) (not (xct-reach-secret-p c (car avs)))) c
+    (let* ((dl (xct-ecc-lit c (nth 1 args))) (l (xct-ecc-lit c (nth 2 args))) (h (xct-ecc-lit c (nth 3 args)))
+           (p (if (and (pairp dl) (equal (xav-air-id (car dl)) "data")) (get (get-or (get c "dk") "" (map)) (xav-air-id (nth 1 dl))) nil))
+           (ok (and (stringp p) (pairp l) (pairp h) (xct-fix-p (nth 1 l)) (xct-fix-p (nth 1 h))))
+           (hi (if ok (fxand (nth 1 h) 4095) 0))
+           (bad (cond ((not ok) "field VM program or range is not a literal in the calling function, so its opcodes cannot be audited (fail closed); build the call with a macro")
+                      ((not (fx= (fxand (nth 1 h) 8192) 0)) "dead-stack scrub disabled")
+                      ((or (fx< (nth 1 l) 0) (fx> (nth 1 l) hi) (fx< (nth 1 h) 0) (fx> (nth 1 h) 16383) (fx> (fx* 8 hi) (len p))) "field VM range outside the program")
+                      (t (xct-ecc-words p (nth 1 l) hi)))))
+      (if (null bad) c (xct-viol c (cat where ": secret lanes passed to " name ": " bad))))))
+
+;; Violations in viols that come from `xct-ecc-prog-chk`.
+(def xct-ecc-viols ((viols list) (acc list)) -> list
+  (cond ((not (pairp viols)) (reverse acc))
+        ((fx>= (string-find (car viols) ": secret lanes passed to " 0) 0) (xct-ecc-viols (cdr viols) (cons (car viols) acc)))
+        (t (xct-ecc-viols (cdr viols) acc))))
+
+;; Map of the string data items of AIR module forms by name (kept under the key "" of the data map). A name with two items,
+;; or with an item that is not a string, maps to t, so that no program is read from it.
+(def xct-data-strs ((forms any) (m xai-cfg-map)) -> xai-cfg-map
+  (if (not (pairp forms)) m
+    (let ((d (car forms)))
+      (xct-data-strs (cdr forms)
+        (if (and (pairp d) (equal (xav-air-id (car d)) "data"))
+          (let ((nm (xav-air-id (nth 1 d))) (k (xav-air-id (nth 2 d))) (v (nth 3 d)))
+            (put m nm (if (and (not (has m nm)) (stringp v) (or (equal k "string") (equal k "bytes"))) v t)))
+          m)))))
+
+;; True when x is the SSA name nm.
+(def- xct-name-p (x (nm str)) -> bool (and (symbolp x) (not (null x)) (not (eq x t)) (equal (str x) nm)))
+
+;; True when SSA name nm is an operand in xs, the operand list of an instruction or terminator. A symbol at the head of a
+;; nested form is a keyword or a block label, and literals, symbols, types and facts hold no operands. So a parameter called `val`,
+;; `tag`, `ret` or `h.const` is not confused with the text of an instruction.
+(def- xct-operand-p ((xs any) (nm str)) -> bool
+  (and (pairp xs)
+       (or (xct-name-p (car xs) nm)
+           (and (pairp (car xs))
+                (not (member (xav-air-id (car (car xs))) (list "i" "f" "sym" "data" "type" "fact" "facts" "attr" "attrs")))
+                (xct-operand-p (if (symbolp (car (car xs))) (cdr (car xs)) (car xs)) nm))
+           (xct-operand-p (cdr xs) nm))))
+
+;; Block named nm in blocks bs, or nil.
+(def- xct-block-of ((bs any) (nm str)) -> any
+  (cond ((not (pairp bs)) nil)
+        ((and (pairp (car bs)) (equal (xav-air-id (car (car bs))) "block") (equal (xav-air-id (nth 1 (car bs))) nm)) (car bs))
+        (t (xct-block-of (cdr bs) nm))))
+
+;; True when some block uses nm for more than its type test: extracting its tag or object header, passing it to a trap,
+;; and handing it to a block parameter that is itself unused do not count. seen holds the names already followed. A name
+;; passed to another function counts as used, whatever that function does with it.
+(def- xct-real-use-p ((bs any) (rest any) (nm str) (seen list)) -> bool
+  (and (pairp rest)
+       (or (let ((b (car rest)))
+             (and (pairp b) (equal (xav-air-id (car b)) "block") (fx>= (xav-list-len b) 3)
+                  (xct-stmts-use-p bs (cdr (cdr (cdr b))) nm (cons nm seen))))
+           (xct-real-use-p bs (cdr rest) nm seen))))
+
+;; xct-real-use-p for a list of statements.
+(def- xct-stmts-use-p ((bs any) (sts any) (nm str) (seen list)) -> bool
+  (and (pairp sts) (or (and (pairp (car sts)) (xct-stmt-use-p bs (car sts) nm seen)) (xct-stmts-use-p bs (cdr sts) nm seen))))
+
+;; xct-real-use-p for one statement.
+(def- xct-stmt-use-p ((bs any) (s any) (nm str) (seen list)) -> bool
+  (let ((op (xav-air-id (car s))))
+    (cond
+      ((or (equal op "trap") (equal op "attrs")) nil)
+      ((equal op "jump") (xct-edge-use-p bs (cdr s) nm seen))
+      ((equal op "br") (or (xct-name-p (nth 1 s) nm) (xct-edge-use-p bs (nth 2 s) nm seen) (xct-edge-use-p bs (nth 3 s) nm seen)))
+      ;; (switch x ((n edge) ...) (default edge))
+      ((equal op "switch") (or (xct-name-p (nth 1 s) nm) (xct-arms-use-p bs (cons (nth 3 s) (nth 2 s)) nm seen)))
+      ((and (equal op "=") (pairp (nth 1 s)) (pairp (nth 2 s)))
+       (let* ((e (nth 2 s)) (o (xav-air-id (car e))) (d (xav-air-id (car (nth 1 s)))))
+         (cond
+           ((not (xct-operand-p (cdr e) nm)) nil)
+           ((and (or (equal o "l.val.bits") (equal o "h.refine")) (not (null d)))
+            (and (not (member d seen)) (xct-real-use-p bs bs d seen)))
+           ((and (equal o "l.and") (xct-name-p (nth 1 e) nm) (equal (nth 2 e) '(i 7))) nil)
+           ((and (equal o "l.load") (xct-name-p (nth 2 e) nm) (equal (nth 3 e) '(i -5))) nil)
+           (t t))))
+      (t (xct-operand-p (cdr s) nm)))))
+
+;; xct-edge-use-p for the arms (key edge) of a switch.
+(def- xct-arms-use-p ((bs any) (arms any) (nm str) (seen list)) -> bool
+  (and (pairp arms) (or (and (pairp (car arms)) (xct-edge-use-p bs (nth 1 (car arms)) nm seen)) (xct-arms-use-p bs (cdr arms) nm seen))))
+
+;; True when the edge (block arg ...) hands nm to a block parameter that is used.
+(def- xct-edge-use-p ((bs any) (edge any) (nm str) (seen list)) -> bool
+  (if (not (pairp edge)) nil
+    (let ((b (xct-block-of bs (xav-air-id (car edge)))))
+      (if (null b) t (xct-args-use-p bs (cdr edge) (nth 2 b) nm seen)))))
+
+;; xct-edge-use-p for edge arguments and the block parameters they bind.
+(def- xct-args-use-p ((bs any) (args any) (ps any) (nm str) (seen list)) -> bool
+  (cond ((not (pairp args)) nil)
+        ((not (xct-name-p (car args) nm)) (xct-args-use-p bs (cdr args) (if (pairp ps) (cdr ps) nil) nm seen))
+        ((or (not (pairp ps)) (not (pairp (car ps)))) t)
+        (t (let ((d (xav-air-id (car (car ps)))))
+             (or (and (not (member d seen)) (xct-real-use-p bs bs d seen)) (xct-args-use-p bs (cdr args) (cdr ps) nm seen))))))
+
+;; Error when function f never uses one of its secret parameters idxs: such a check covers no code. This is what the
+;; compiler leaves of a multi-value function once every caller uses its unboxed worker.
+(def- xct-unused-err ((name str) f (idxs list)) -> (? str)
+  (if (or (null idxs) (not (pairp f))) nil
+    (let* ((bs (cdr (cdr (cdr f)))) (p (if (fx< (car idxs) 0) nil (nth (car idxs) (nth 2 f)))))
+      (if (and (pairp p) (not (xct-real-use-p bs bs (xav-air-id (car p)) nil)))
+        (cat name ": secret parameter #" (str (car idxs)) " (" (xav-air-id (car p))
+             ") is never used beyond its type test, so this spec checks no code that depends on it. If the function returns"
+             " several values, check a wrapper that combines all of them into one result (fail closed)")
+        (xct-unused-err name f (cdr idxs))))))
+
+;; The parameters in idxs that the spec does not mark as public buffers (`P`).
+(def- xct-secret-idxs ((idxs list) (ovr xct-amap)) -> list
+  (if (null idxs) nil
+    (let* ((k (get ovr (car idxs))) (kn (if (pairp k) (nth 1 k) k)) (r (xct-secret-idxs (cdr idxs) ovr)))
+      (if (and (stringp kn) (equal kn "rawbuf-p")) r (cons (car idxs) r)))))
+
+;; Error when a spec names a function that ignores a secret parameter (see `xct-unused-err`), or nil. hand marks
+;; hand-written dumps (`--ct-hand-dump`), which pair MIR with a placeholder AIR-L body.
+(def xct-hollow-err ((hand bool) (okf bool) (fns xai-cfg-map) (names list) aidx want0 (idxs list) (ovr xct-amap)) -> (? str)
+  (let ((want (if (pairp want0) (cdr want0) want0)))
+    (cond (hand nil)
+          ((or (not okf) (null names)) nil)
+          (t (bind (name _err) (xct-resolve-name-idx fns names aidx want (pairp want0))
+               (if (null name) nil (xct-unused-err name (get fns name) (xct-secret-idxs idxs ovr))))))))
+
+;; Field VM audit for Level B, whose MIR does not show the program: the violations that Level A finds in the same function.
+;; Returns (values audited violations); audited is nil when there is no real AIR-L to look at, and then `xct-rt-ecc` rejects
+;; every field VM call on secret lanes.
+(def xct-ecc-audit ((pre vec) (hand bool) want0 (idxs list) (ovr xct-amap) (declass list) (rt-mode bool))
+  (if (or hand (null (at pre 1)) (not (at pre 7))) (values nil nil)
+    (bind (ok _msg viols _name) (xct-check-air-pre (at pre 8) (at pre 9) (at pre 20) (at pre 11) (at pre 25) want0 idxs ovr declass rt-mode)
+      (values (or ok (pairp viols)) (xct-ecc-viols viols nil)))))

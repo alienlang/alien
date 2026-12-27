@@ -1522,7 +1522,7 @@
 
 ;; Build the dedicated data-kind map `lbl -> kind` for AIR module `lmod` (stored in `c["dk"]`, disjoint from `fns`).
 (def xcb-index-data-map (lmod) -> xai-cfg-map
-  (if (pairp lmod) (xcb-index-data-loop (cdr lmod) (map)) (map)))
+  (if (pairp lmod) (put (xcb-index-data-loop (cdr lmod) (map)) "" (xct-data-strs (cdr lmod) (map))) (map)))
 
 ;; Evaluate a direct Level A float literal (`(f ...)` or bare `f64`): x86-64 loads float constants from writable `.data`
 ;; pools (`xbx_dfk_*` / `xq_*`), so after a prior raw/unattributed/global write (`raw-p`) the result drops public
@@ -2366,13 +2366,13 @@
   (xct-check-air-opts lmod want0 idxs ovr declass nil))
 
 ;; Run every spec against one dump file (`rt-mode` permits privileged runtime AIR/MIR); returns `(pair passed failed)`.
-(def xcb-run-dump-opts ((path str) (specs list) (tag str) (level str) (declass list) (rt-tbls list) (rt-mode bool)) (!io !fs-ro !try)
+(def xcb-run-dump-opts ((path str) (specs list) (tag str) (level str) (declass list) (rt-tbls list) (rt-mode bool) (hand bool)) (!io !fs-ro !try)
   (bind (ok form err) (xcb-read-dump path)
     (if (null ok)
       (progn (print (cat "CT-CHECK FAIL [" tag "] " err)) (cons 0 1))
       (let ((pre (xcb-prep-dump form level rt-mode)))
         (xav-list-fold (lambda (acc spec)
-                         (bind (okc lines) (xcb-check-pre pre spec tag level declass rt-tbls rt-mode)
+                         (bind (okc lines) (xcb-check-pre pre spec tag level declass rt-tbls rt-mode hand)
                            (progn (xav-list-fold (lambda (a l) (progn (print l) a)) nil lines)
                                   (if okc (cons (fx+ (car acc) 1) (cdr acc)) (cons (car acc) (fx+ (cdr acc) 1))))))
                        (cons 0 0) specs)))))
@@ -2403,7 +2403,7 @@
 
 ;; Run every spec against one unprivileged dump file; returns (pair passed failed) report counts.
 (def xcb-run-dump ((path str) (specs list) (tag str) (level str) (declass list) (rt-tbls list)) (!io !fs-ro !try)
-  (xcb-run-dump-opts path specs tag level declass rt-tbls nil))
+  (xcb-run-dump-opts path specs tag level declass rt-tbls nil nil))
 
 ;; Bind block-local value number `vn` to unmodified register `r` without rewriting `regs[r]` (preserves `diz`/`lr-reg`).
 (def xcb-bind-vn (st (r i64) vn)

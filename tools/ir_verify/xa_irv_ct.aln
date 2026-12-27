@@ -2738,7 +2738,7 @@
 ;; Level B entry point using pre-indexed module tables from `xcb-prep-dump` (O(1) per spec name/label binding).
 (def xcb-check-mir-pre ((okf bool) (fns xai-cfg-map) (lnames list) (mlbls xai-str-set) (mfns xai-cfg-map) (mnames xai-cfg-map)
                         (labels list) (exact-ok bool) (rec-fns xct-amap) aidx midx (n-ln i64) (n-lbl i64) (albyfn xct-amap)
-                        want0 (idxs list) (ovr xct-amap) (declass list) (rt-tbls list) (arch str) (rt-mode bool))
+                        want0 (idxs list) (ovr xct-amap) (declass list) (rt-tbls list) (arch str) (rt-mode bool) (ecc-ok bool))
   (let ((exact-p (pairp want0))
         (want (if (pairp want0) (cdr want0) want0)))
     (bind (by-air rerr) (if (and okf (not (null lnames))) (xct-resolve-name-idx fns lnames aidx want exact-p) (values nil nil))
@@ -2769,7 +2769,7 @@
         ((not (null serr)) (values nil serr nil))
         ((not (null kerr)) (values nil kerr nil))
         (t
-         (let ((c0 (xct-hp-init (xcb-arch-ctx (put (put (put (put (put (put (put (put (put (xct-new-ctx declass) "rt-mode" rt-mode) "afns" (if okf fns (map)))
+         (let ((c0 (xct-hp-init (xcb-arch-ctx (put (put (put (put (put (put (put (put (put (if ecc-ok (xct-new-ctx declass) (put (xct-new-ctx declass) "ecc-unseen" t)) "rt-mode" rt-mode) "afns" (if okf fns (map)))
                                                                                      "mfns" mfns) "mnames" mnames) "mlbls" mlbls) "rt" rt-tbls) "gs" (map))
                                                         "rec-fns" rec-fns) "albyfn" albyfn) arch)))
                (ps (if (null f) nil (nth 2 f))))
@@ -2793,7 +2793,7 @@
           (bind (mfns mnames labels) (xcb-index-mir mir (if okf fns (map)) pos-ln exact-ok (map) (map) nil)
             (xcb-check-mir-pre okf fns lnames mlbls mfns mnames labels exact-ok (xcb-precompute-rec-fns mfns (equal arch "a64"))
               (if okf (xct-build-air-idx lnames) nil) (xcb-build-mir-idx mfns mnames labels exact-ok) (if okf (xav-list-len lnames) 0)
-              (xav-list-len labels) (xcb-build-albyfn mfns mnames (if okf fns (map)) arch rt-mode) want0 idxs ovr declass rt-tbls arch rt-mode)))))))
+              (xav-list-len labels) (xcb-build-albyfn mfns mnames (if okf fns (map)) arch rt-mode) want0 idxs ovr declass rt-tbls arch rt-mode nil)))))))
 
 ;; Level B entry point over a dump's MIR list: (values ok-p message violations).
 (def xcb-check-mir (lmod (mir list) want0 (idxs list) (ovr xct-amap) (declass list) (rt-tbls list) (arch str))
@@ -2878,36 +2878,41 @@
 
 ;; Check one spec against one parsed dump at the requested levels: (values ok-p report-lines).
 (def xcb-check-form (form spec (tag str) (level str) (declass list) (rt-tbls list))
-  (xcb-check-pre (xcb-prep-dump form level nil) spec tag level declass rt-tbls nil))
+  (xcb-check-pre (xcb-prep-dump form level nil) spec tag level declass rt-tbls nil nil))
 
 ;; Check one spec against a pre-indexed dump vector `pre` from `xcb-prep-dump`.
-(def xcb-check-pre ((pre vec) spec0 (tag str) (level str) (declass list) (rt-tbls list) (rt-mode bool))
+(def xcb-check-pre ((pre vec) spec0 (tag str) (level str) (declass list) (rt-tbls list) (rt-mode bool) (hand bool))
   (let ((exact-p (pairp spec0))
         (spec (if (pairp spec0) (cdr spec0) spec0)))
     (bind (oks fname idxs ovr serr) (xct-parse-spec spec)
       (let ((want (if exact-p (cons 'exact fname) fname))
             (okd (at pre 0)) (lmod (at pre 1)) (mir (at pre 2)) (derr (at pre 3)) (arch (at pre 4))
-            (okv (at pre 5)) (verr (at pre 6)))
+            (okv (at pre 5)) (verr (at pre 6))
+            (herr (if (and oks (at pre 0) (at pre 5))
+                    (xct-hollow-err hand (at pre 7) (at pre 8) (at pre 9) (at pre 20) (if exact-p (cons 'exact fname) fname) idxs ovr) nil)))
         (cond
           ((null oks) (values nil (list (cat "CT-CHECK FAIL [" tag "] " spec " error: " serr))))
           ((null okd) (values nil (list (cat "CT-CHECK FAIL [" tag "] " spec " error: " derr))))
           ((null okv) (values nil (list (cat "CT-CHECK FAIL [" tag "] " spec " error: IR-VERIFY failed: " verr))))
           ((xcb-level-missing level lmod mir)
            (values nil (list (cat "CT-CHECK FAIL [" tag "] " spec " " (xcb-level-missing level lmod mir)))))
+          ((not (null herr)) (values nil (list (cat "CT-CHECK FAIL [" tag "] " spec " error: " herr))))
           (t
            (bind (oka msga va namea)
              (cond
                ((or (equal level "b") (null lmod)) (values t "skipped" nil fname))
                ((not (at pre 7)) (values nil (at pre 10) nil nil))
                (t (xct-check-air-pre (at pre 8) (at pre 9) (at pre 20) (at pre 11) (at pre 25) want idxs ovr declass rt-mode)))
-             (bind (okb msgb vb)
+             (bind (ead evs) (cond ((equal level "a") (values t nil)) ((and (equal level "both") lmod (not hand)) (values t (xct-ecc-viols va nil)))
+                                   (t (xct-ecc-audit pre hand want idxs ovr declass rt-mode)))
+             (bind (okb0 msgb vb0)
                (cond
                  ((or (equal level "a") (null mir)) (values t "skipped" nil))
                  ((not (at pre 12)) (values nil (at pre 13) nil))
                  (t (xcb-check-mir-pre (at pre 7) (at pre 8) (at pre 9) (at pre 14) (at pre 15) (at pre 16)
                                        (at pre 17) (at pre 18) (at pre 19) (at pre 20) (at pre 21) (at pre 22) (at pre 23) (at pre 24)
-                                       want idxs ovr declass rt-tbls arch rt-mode)))
-               (let* ((ok (and oka okb))
+                                       want idxs ovr declass rt-tbls arch rt-mode ead)))
+               (let* ((okb (and okb0 (null evs))) (vb (xav-append-fast vb0 evs)) (ok (and oka okb))
                       (head
                         (cat "CT-CHECK " (if ok "PASS" "FAIL") " [" tag "] " spec
                              " levelA=" (cond ((not (equal msga "skipped")) (if oka "pass" "fail")) (t "skipped"))
@@ -2920,7 +2925,7 @@
                                         (xav-append-fast
                                           (if (and (null oka) (null va)) (list (cat "  error: " msga)) (xcb-viol-lines va))
                                           (if (and (null okb) (null vb)) (list (cat "  error: " msgb)) (xcb-viol-lines vb)))
-                                        (if ok nil (xcb-kind-note idxs ovr))))))))))))))
+                                        (if ok nil (xcb-kind-note idxs ovr)))))))))))))))
 
 ;; Optimization level named by a report tag: "O1" / "a64-O2" -> "-O1" / "-O2", anything else verbatim.
 (def xcb-opt-of ((tag str)) -> str

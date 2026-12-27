@@ -1354,6 +1354,8 @@
          (san (and (xct-known-p a3) (not (fx= (fxand (xct-ko a3) 32768) 0))))
          (c1 (xct-need-pub (xct-need-pub c a0 (cat "object pointer passed to " name) where) a1
                            (cat "program pointer passed to " name) where))
+         (c1 (if (and (has c "ecc-unseen") (xct-reach-secret-p c a0))
+               (xct-viol c1 (cat where ": secret lanes passed to " name ": no AIR-L to audit the field VM program (fail closed)")) c1))
          (c2 (xct-need-pub (xct-need-pub c1 (xct-arg args 2) (cat "range passed to " name) where) a3
                            (cat "range passed to " name) where)))
     (bind (ms mfx) (xct-rg-read-loop c2 (xct-add-base-ids a0 (xct-base-ids a1)) 8 nil t)
@@ -2531,7 +2533,7 @@
       (equal op "l.add.c") (equal op "l.sub.c")))
 
 ;; Evaluate h.const (delegated to `xcb-eval-hconst` in `xa_irv_ct_a64.aln`).
-(def xct-eval-hconst ((c xai-cfg-map) (dst str) (args list) cls) (xcb-eval-hconst c dst args cls))
+(def xct-eval-hconst ((c xai-cfg-map) (dst str) (args list) cls) (xcb-eval-hconst (xct-ecc-note c dst args) dst args cls))
 
 ;; Abstract value of the h.const integer literal n (the tagged word 8n of a fixnum, else a BigInt pointer).
 (def xct-hconst-int (n)
@@ -2652,7 +2654,7 @@
       ((not (null aerr))
        (values (xct-viol c (cat where ": " aerr)) (xct-top)))
       (t
-       (bind (c2 r handled) (xct-rt-apply c name avs (cat (get c "fn") "@" dst) where)
+       (bind (c2 r handled) (xct-rt-apply (xct-ecc-prog-chk c name (cdr args) avs where) name avs (cat (get c "fn") "@" dst) where)
          (cond
            (handled (values c2 r))
            ((xav-list-any-p (lambda (v) -> bool (xct-reach-secret-p c2 v)) avs)
