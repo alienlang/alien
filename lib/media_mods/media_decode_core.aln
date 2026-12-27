@@ -11,8 +11,8 @@
           PngBudget pngbudget-p
           pngbudget-width pngbudget-height pngbudget-out-ch pngbudget-out-depth pngbudget-norm-ch
           pngbudget-expected-bytes pngbudget-tot-idat pngbudget-working-bytes pngbudget-work
-          pngbudget-preflight-work pngbudget-rem-work pngbudget-exif-pos
-          sniff-format png-admit-budget png-admit-budget-with decode-png-to-frame
+          pngbudget-preflight-work pngbudget-rem-work pngbudget-exif-pos pngbudget-base-work
+          sniff-format png-admit-budget png-admit-budget-with png-block-work decode-png-to-frame decode-png-to-frame-work
           decode-image decode-image-raster-limits-only-opts decode-image-raster-limits-only)
 
   (import result :as res)
@@ -61,7 +61,9 @@
                       (ic/codeclimits-max-frames (ic/codec-default-limits))))
 
   ;; Conservative PNG admission accounting summary returned by png-admit-budget; exif-pos is the offset of the first eXIf
-  ;; chunk within the 65,536 chunks exif-png-orientation reads, or 0.
+  ;; chunk within the 65,536 chunks exif-png-orientation reads, or 0. work covers any ordinary stream from the headers alone
+  ;; (2,560 per IDAT byte); base-work leaves out the DEFLATE blocks, which decode-png-to-frame-work charges as it meets them,
+  ;; and is never above work.
   (struct PngBudget
     (width i64)
     (height i64)
@@ -74,7 +76,8 @@
     (work i64)
     (preflight-work i64)
     (rem-work i64)
-    (exif-pos i64))
+    (exif-pos i64)
+    (base-work i64))
 
   ;; Non-inlined Result Err builder for PngBudget admission (prevents -Os inlining & ret-sroa bloat).
   (def- err-pbud ((msg str)) -> (res/Result PngBudget str)
@@ -243,11 +246,14 @@
                 (b-norm-pk (bsum4 b-out b-norm (mf/media-frame-meta-bytes) 512))
                 (b-phase1 (mf/sat-bytes-add b-meta (if (fx> b-inf b-rec) b-inf b-rec)))
                 (b-png (if (fx> b-phase1 b-norm-pk) b-phase1 b-norm-pk))
-                (w-png (wsum4 (wsum4 w-pf 49152 (mf/sat-work-mul 8 dlen) (mf/sat-work-mul 2560 tot-idat))
-                              (mf/sat-work-mul 24 exp-s)
-                              (mf/sat-work-mul 16 (mf/sat-work-mul (mf/sat-work-mul w h) out-ch)) 0)))
+                (w-com (wsum4 w-pf (mf/sat-work-mul 8 dlen) (mf/sat-work-mul 24 exp-s)
+                              (mf/sat-work-mul 16 (mf/sat-work-mul (mf/sat-work-mul w h) out-ch))))
+                ;; Slow lookups and copies of up to three inflate passes: 40 per IDAT byte and 2 more per scanline byte.
+                (w-png (wsum4 w-com 49152 (mf/sat-work-mul 2560 tot-idat) 0))
+                (w-base0 (wsum4 w-com (mf/sat-work-mul 40 tot-idat) (mf/sat-work-mul 2 exp-s) 0))
+                (w-base (if (fx< w-png w-base0) w-png w-base0)))
            (res/Ok (make-PngBudget w h out-ch out-depth norm-ch exp-s tot-idat
-                                   b-png w-png w-pf rem-work exif-pos)))))))
+                                   b-png w-png w-pf rem-work exif-pos w-base)))))))
 
   ;; Debits 32 work units per PNG chunk and reads its four-byte type once after the header bounds check.
   ;; exif packs the offset of the first eXIf (low 35 bits) and the number of chunks seen, which stops at 65,536.
@@ -346,9 +352,23 @@
   (def png-admit-budget ((data str) (mlim MediaLimits)) -> (res/Result PngBudget str)
     (png-admit-budget-with data mlim 0 nil))
 
+  ;; Work the decoder may spend on DEFLATE blocks under max-work when post units are kept for later steps. A file whose bound
+  ;; from the headers alone fits is not metered, so it always keeps its result or its own error; any other gets what is left,
+  ;; or -1 when not even the work without blocks fits.
+  (def png-block-work ((bud PngBudget) (post i64) (max-work i64)) -> i64
+    (let ((rem (if (or (fx< post 0) (fx< max-work post)) -1 (fx- max-work post))))
+      (cond
+        ((fx< rem (pngbudget-base-work bud)) -1)
+        ((fx<= (pngbudget-work bud) rem) 1152921504606846975)
+        (t (fx- rem (pngbudget-base-work bud))))))
+
   ;; Decodes an admitted PNG and normalizes it to a Frame.
   (def decode-png-to-frame ((data str) (flim mf/FrameLimits)) -> (res/Result mf/Frame str)
-    (match (png/png-decode-opts data (mi/frame-limits->image-limits flim))
+    (decode-png-to-frame-work data flim 1152921504606846975))
+
+  ;; decode-png-to-frame that charges every DEFLATE block to work before it builds anything ("png: work limit exceeded").
+  (def decode-png-to-frame-work ((data str) (flim mf/FrameLimits) (work i64)) -> (res/Result mf/Frame str)
+    (match (png/png-decode-work data (mi/frame-limits->image-limits flim) work)
       ((res/Err e) (err-dframe e))
       ((res/Ok dec) (mi/image-to-frame (png/pngdecoded-image dec) flim))))
 
@@ -373,12 +393,12 @@
                   (cond
                     ((fx> (pngbudget-working-bytes bud) (mf/pipelinelimits-max-working-bytes plim))
                      "media: PNG working bytes exceed limit")
-                    ((fx> (pngbudget-work bud) (mf/pipelinelimits-max-work plim))
+                    ((fx> (pngbudget-base-work bud) (mf/pipelinelimits-max-work plim))
                      "media: PNG work exceeds limit")
                     (t ""))))
              (if (fx> (len berr) 0)
                (err-dframe berr)
-               (decode-png-to-frame data flim))))))))
+               (decode-png-to-frame-work data flim (png-block-work bud 0 (mf/pipelinelimits-max-work plim))))))))))
 
   ;; Builds WebP or generic CodecLimits (32 Mi pixels / 128 MiB for checked WebP APIs; 8 Mi pixels / 32 MiB otherwise).
   (def- media-webp-limits ((mlim MediaLimits) (mw i64) (mh i64) (webp-16mp? bool)) -> ic/CodecLimits
@@ -492,7 +512,7 @@
            (apply? (and (eq orient-mode 'all) (fx>= ori 2) (fx<= ori 8)))
            (swap? (and (eq orient-mode 'all) (fx>= ori 5) (fx<= ori 8)))
            (pre-flim (pre-orient-flim flim swap?)))
-      (finish-decoded-frame (decode-png-to-frame data pre-flim) ori apply? flim plim)))
+      (finish-decoded-frame (decode-png-to-frame-work data pre-flim 1152921504606846975) ori apply? flim plim)))
 
   ;; Shared raster-limits-only dispatcher decoupling WebP codec profile from orient-mode.
   (def- decode-raster-core ((data str) (mlim MediaLimits) (orient-mode sym)

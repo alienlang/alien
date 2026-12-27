@@ -582,34 +582,27 @@
             (expand-pal-roi buf base plte trns t rx (fx+ i 1) rw (u8-vec-set d3 (fx+ doff 3) a) (fx+ doff 4)))
           (expand-pal-roi buf base plte trns nil rx (fx+ i 1) rw d3 (fx+ doff 3))))))
 
-  ;; Computes upfront PNG dynamic-block work reservation (max_blocks + 64 + 2) * 2048, or (cons -1 0) if rw insufficient.
-  (def- png-zlib-reserve ((hdr PngTileHdr)) -> (pair i64 i64)
-    (let* ((rb (fx* (pngtilehdr-w hdr) (pngtilehdr-store-bpp hdr)))
-           (exp-bytes (fx* (pngtilehdr-h hdr) (fx+ 1 rb)))
-           (rw (pngtilehdr-rem-work hdr)))
-      (if (fx< rw (fx* 67 2048))
-        (cons -1 0)
-        (let* ((raw-mb (fx/ (fx- rw (fx* 66 2048)) 4096))
-               (cap-mb (fx+ 1 (fx/ exp-bytes 1024)))
-               (max-blks (imin (imax 1 raw-mb) cap-mb))
-               (reserve (fx* (fx+ (fx+ max-blks 64) 2) 2048)))
-          (if (fx< rw reserve) (cons -1 0) (cons max-blks (fx- rw reserve)))))))
+  ;; One inflate step that sets sc input and wo output units of rw aside and lets its blocks use the rest. A block that does not
+  ;; fit is tried again with next to nothing set aside, so more work never refuses what less work reads. The last value is the
+  ;; work left, below 0 when the step read more than rw pays for.
+  (def- png-step ((zst pz/ZStr) (sc i64) (wo i64) (rw i64)) -> (values i64 u8-vec pz/ZStr i64)
+    (let ((keep (fx+ sc wo)))
+      (bind ((code i64) (out u8-vec) (zst1 pz/ZStr)) (pz/zlib-stream-step! (pz/zstr-with-work zst (fx- rw keep)) sc wo)
+        (if (and (fx= code -3) (fx> keep 2)) (png-step zst 1 1 rw)
+          (values code out zst1 (fx- (fx+ (pz/zstr-work zst1) keep) (fx+ (pz/zstr-cons zst1) (u8-vec-len out))))))))
 
   ;; Drains remaining zlib stream after the last scanline (verifying exact length, Adler-32, and zero trailing bytes).
   (def- png-drain-zlib-tail ((zst pz/ZStr) (rw i64)) -> (res/Result i64 str)
     (if (fx< rw 2)
       (err-r "tile: work budget exceeded")
-      (let ((sc (imin 16384 (fxshr rw 1))))
-        (bind ((code i64) (out u8-vec) (zst1 pz/ZStr)) (pz/zlib-stream-step! zst sc 1)
-          (let* ((prod (u8-vec-len out))
-                 (rw1 (fx- rw (fx+ (pz/zstr-cons zst1) prod))))
-            (cond
-              ((fx= code -3) (err-r "tile: work budget exceeded"))
-              ((fx< code 0) (err-r (pz/zstr-err zst1)))
-              ((fx< rw1 0) (err-r "tile: work budget exceeded"))
-              ((fx> prod 0) (err-r "tile: excess PNG scanline data"))
-              ((fx= code 1) (res/Ok rw1))
-              (t (png-drain-zlib-tail zst1 rw1))))))))
+      (bind ((code i64) (out u8-vec) (zst1 pz/ZStr) (rw1 i64)) (png-step zst (imin 16384 (fxshr rw 1)) 1 rw)
+        (cond
+          ((fx= code -3) (err-r "tile: work budget exceeded"))
+          ((fx< code 0) (err-r (pz/zstr-err zst1)))
+          ((fx< rw1 0) (err-r "tile: work budget exceeded"))
+          ((fx> (u8-vec-len out) 0) (err-r "tile: excess PNG scanline data"))
+          ((fx= code 1) (res/Ok rw1))
+          (t (png-drain-zlib-tail zst1 rw1))))))
 
   ;; Copies n bytes from borrowed &u8-vec src[soff..soff+n) into affine dst[doff..doff+n).
   (def- copy-borrowed-u8 ((src &u8-vec) (soff i64) (dst !u8-vec) (doff i64) (i i64) (n i64)) -> !u8-vec
@@ -652,16 +645,15 @@
   ;; Immutable geometry for unified PNG ROI and strip streaming (zero per-row allocation).
   (struct PngStreamCfg (rx i64) (ry i64) (rw-px i64) (rh i64) (strip-h i64) (stop-y i64) (val-tail bool))
 
-  ;; Validates PNG working memory, reserves block budget, and opens a budgeted multi-slice zlib stream.
-  (def- png-open-stream ((data str) (hdr PngTileHdr) (lim TileLimits)) -> (res/Result (pair pz/ZStr i64) str)
+  ;; Validates PNG working memory and opens a multi-slice zlib stream, whose steps charge every block before building it. A
+  ;; decoded byte costs about 100 instructions per unit here, and building the tables of a block 60,000 to 120,000: 2,048 units.
+  (def- png-open-stream ((data str) (hdr PngTileHdr) (lim TileLimits)) -> (res/Result pz/ZStr str)
     (let ((iw (pngtilehdr-w hdr)) (ih (pngtilehdr-h hdr)) (sbpp (pngtilehdr-store-bpp hdr)))
       (if (not (mtg/tile-png-work-mem-ok? iw sbpp (pngtilehdr-idat-cnt hdr) (tilelimits-max-working-bytes lim)))
         (err-r "tile: working memory budget exceeded")
-        (let ((zr (png-zlib-reserve hdr)))
-          (if (fx< (car zr) 0) (err-r "tile: work budget exceeded")
-            (let* ((rb (fx* iw sbpp))
-                   (z0 (pz/zlib-stream-open data (pngtilehdr-idats hdr) (fx* ih (fx+ 1 rb)) (car zr) 64 16384)))
-              (if (res/err-p z0) (re-err z0) (res/Ok (cons (ok-get z0) (cdr zr))))))))))
+        (match (pz/zlib-stream-open data (pngtilehdr-idats hdr) (fx* ih (fx+ 1 (fx* iw sbpp))) -1 -1 16384)
+          ((res/Err e) (err-r e))
+          ((res/Ok z) (res/Ok (pz/zstr-with-dyn z 2048)))))))
 
   ;; Unified PNG scanline streamer into a 2*(rb+1) in-place ring for both ROI region and horizontal strip decode.
   (def- (png-stream-loop a) ((zst pz/ZStr) (buf u8-vec) (boff i64) (hdr PngTileHdr) (cfg PngStreamCfg)
@@ -687,16 +679,16 @@
                 (png-stream-loop zst buf (fx+ boff take) hdr cfg y (fx+ fill take) sy cur-sh rw pp1 sbuf acc fold)))
              ((fx< rw 2) (err-r "tile: work budget exceeded"))
              (t
-              (let* ((sc (imin 32768 (fxshr rw 1)))
-                     (wo (imin sc (fx- (fx* (fx- stop-y y) need) fill))))
-                (bind ((code i64) (out u8-vec) (zst1 pz/ZStr)) (pz/zlib-stream-step! zst sc wo)
-                  (let* ((prod (u8-vec-len out)) (rw1 (fx- rw (fx+ (pz/zstr-cons zst1) prod))))
-                    (cond
-                      ((fx= code -3) (err-r "tile: work budget exceeded"))
-                      ((fx< code 0) (err-r (pz/zstr-err zst1)))
-                      ((fx< rw1 0) (err-r "tile: work budget exceeded"))
-                      ((and (fx= code 1) (fx< (fx+ fill prod) need)) (err-r "tile: truncated PNG scanline data"))
-                      (t (png-stream-loop zst1 out 0 hdr cfg y fill sy cur-sh rw1 pp sbuf acc fold))))))))))
+              ;; The input and output of the step are set aside first; its blocks may use the rest. A step can still read more than
+              ;; its share, by the header of its last block and two bytes per output byte, which rw1 pays before the next step.
+              (let* ((sc (imin 32768 (fx/ (fx+ rw 3) 4))) (wo (imin sc (fx- (fx* (fx- stop-y y) need) fill))))
+                (bind ((code i64) (out u8-vec) (zst1 pz/ZStr) (rw1 i64)) (png-step zst sc wo rw)
+                  (cond
+                    ((fx= code -3) (err-r "tile: work budget exceeded"))
+                    ((fx< code 0) (err-r (pz/zstr-err zst1)))
+                    ((fx< rw1 0) (err-r "tile: work budget exceeded"))
+                    ((and (fx= code 1) (fx< (fx+ fill (u8-vec-len out)) need)) (err-r "tile: truncated PNG scanline data"))
+                    (t (png-stream-loop zst1 out 0 hdr cfg y fill sy cur-sh rw1 pp sbuf acc fold)))))))))
         ((fx< rw rb) (err-r "tile: work budget exceeded"))
         (t (let ((ft (u8-vec-ref pp cur-slot)))
              (if (or (fx< ft 0) (fx> ft 4)) (err-r "tile: invalid PNG filter byte")
@@ -743,9 +735,9 @@
              (err-r "tile: ROI exceeds pixel or byte limit"))
             (t (let ((sr (png-open-stream data hdr lim)))
                  (if (res/err-p sr) (re-err sr)
-                   (let* ((zp (ok-get sr)) (vt (tilelimits-validate-tail lim))
+                   (let* ((zst (ok-get sr)) (vt (tilelimits-validate-tail lim))
                           (cfg (make-pngstreamcfg rx ry rw-px rh 0 (if vt ih (fx+ ry rh)) vt))
-                          (r (png-stream-loop (car zp) (u8-vec-make 0 0) 0 hdr cfg 0 0 ry rh (cdr zp)
+                          (r (png-stream-loop zst (u8-vec-make 0 0) 0 hdr cfg 0 0 ry rh (pngtilehdr-rem-work hdr)
                                               (u8-vec-make (fx* 2 (fx+ 1 rb)) 0) (u8-vec-make 0 0) nil png-keep-roi)))
                      (if (res/err-p r) (re-err r)
                        (let ((fr (ok-get r)))
@@ -762,9 +754,8 @@
             (err-r "tile: strip exceeds pixel or byte limit")
             (let ((sr (png-open-stream data hdr lim)))
               (if (res/err-p sr) (re-err sr)
-                (let* ((zp (ok-get sr))
-                       (cfg (make-pngstreamcfg 0 0 iw ih strip-h ih (tilelimits-validate-tail lim))))
-                  (png-stream-loop (car zp) (u8-vec-make 0 0) 0 hdr cfg 0 0 0 sh0 (cdr zp)
+                (let ((cfg (make-pngstreamcfg 0 0 iw ih strip-h ih (tilelimits-validate-tail lim))))
+                  (png-stream-loop (ok-get sr) (u8-vec-make 0 0) 0 hdr cfg 0 0 0 sh0 (pngtilehdr-rem-work hdr)
                                    (u8-vec-make (fx* 2 (fx+ 1 rb)) 0) (u8-vec-make 0 0) init fold)))))))))
 
   ;; JPEG streaming decoder (single-scan SOF0/SOF1 with all-component vertical halo)
@@ -1499,7 +1490,7 @@
                         (fr2r (mr/resize-frame fr1 tw th (mr/ResizeBilinear) flim-out (mf/pipeline-limits mwb rw1))))
                    (if (res/err-p fr2r) (re-err fr2r) (res/Ok (make-thumbresult (ok-get fr2r) ori do-ori)))))))))))
 
-  ;; Admits composed working-memory and work budgets across decode, orientation, and ResizeBilinear.
+  ;; Admits composed working-memory and work budgets across decode, orientation, and ResizeBilinear; Ok is the resize work.
   (def- thumb-admit-composed ((sw i64) (sh i64) (tw i64) (th i64) (ch i64)
                               (base-wb i64) (base-wrk i64) (rem-wrk i64) (lim TileLimits)) -> (res/Result i64 str)
     (let ((mwb (tilelimits-max-working-bytes lim)))
@@ -1515,7 +1506,7 @@
                  (cond
                    ((fx> (fx+ base-wb (mr/resizebudget-working-bytes rb)) mwb) (err-r "tile: working memory budget exceeded"))
                    ((fx> (fx+ base-wrk (mr/resizebudget-work rb)) rem-wrk) (err-r "tile: work budget exceeded"))
-                   (t (res/Ok 0))))))))))
+                   (t (res/Ok (mr/resizebudget-work rb)))))))))))
 
   ;; Finishes JPEG thumbnail after decode: handles normal scaled output and re-admits rare 2nd-SOS full-res fallback.
   (def- thumb-jpeg-finish ((lay jpg/JpegSofLayout) (im img/Image) (ew i64) (eh i64) (out-ch i64)
@@ -1601,15 +1592,17 @@
                    (dw (if swap h w)) (dh (if swap w h))
                    (tw (jtg/jpeg-thumb-fit-w dw dh max-w max-h)) (th (jtg/jpeg-thumb-fit-h dw dh max-w max-h))
                    (ori-c (if (and auto-orient (fx> ori 1)) (fx* (fx* w h) ch) 0))
-                   (dec-wrk (mdc/pngbudget-work bud)))
+                   (dec-wrk (mdc/pngbudget-base-work bud)))
               (if (not (mtg/roi-admit? tw th ch (tilelimits-max-roi-pixels lim) (tilelimits-max-roi-bytes lim)))
                 (err-r "tile: thumbnail exceeds pixel or byte limit")
                 (let ((ad (thumb-admit-composed dw dh tw th ch (fx+ (mdc/pngbudget-working-bytes bud) ori-c)
                                                 (fx+ dec-wrk ori-c) mwrk lim)))
                   (if (res/err-p ad) (re-err ad)
-                    (let ((fr (mdc/decode-png-to-frame data flim-full)))
+                    ;; The decoder's blocks may use what orienting and resizing leave.
+                    (let* ((post (fx+ ori-c (ok-get ad)))
+                           (fr (mdc/decode-png-to-frame-work data flim-full (mdc/png-block-work bud post mwrk))))
                       (if (res/err-p fr) (re-err fr)
-                        (thumb-finish-frame (ok-get fr) ori auto-orient tw th lim (fx- mwrk dec-wrk)))))))))))))
+                        (thumb-finish-frame (ok-get fr) ori auto-orient tw th lim post))))))))))))
 
   ;; WebP (VP8 / VP8L) thumbnail route: composed working-memory + work admission + orient + ResizeBilinear.
   (def- thumb-webp ((data str) (n i64) (max-w i64) (max-h i64) (auto-orient bool)

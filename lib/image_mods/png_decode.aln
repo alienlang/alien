@@ -4,7 +4,7 @@
 (module png_decode
   (export PngDecoded pngdecoded-p pngdecoded-image pngdecoded-gamma pngdecoded-gamma-f64
           pngdecoded-srgb-intent pngdecoded-interlaced pngdecoded-color-type pngdecoded-bit-depth
-          png-decode png-decode-opts png-decode-image png-decode-image-opts
+          png-decode png-decode-opts png-decode-work png-decode-image png-decode-image-opts
           png-decode-batch-opts-par png-decode-batch-par
           png-decode-image-batch-opts-par png-decode-image-batch-par png-batch-waves)
 
@@ -248,7 +248,7 @@
 
   ;; Zero-overhead fast path for compact 3-chunk tiny icons/thumbnails (IHDR + single IDAT + IEND, direct 8-bit, <= 128x128 RGBA8).
   ;; Returns (Err "") when layout or headers require the general chunk scanner so all error messages remain exact.
-  (def- try-decode-3chunk ((data str) (n i64) (lim img/ImageLimits)) -> (res/Result PngDecoded str)
+  (def- try-decode-3chunk ((data str) (n i64) (lim img/ImageLimits) (work i64)) -> (res/Result PngDecoded str)
     (if (or (fx< n 57) (fx> n 65536))
       (err-r "")
       (let ((clen (be32 data 33)) (idat-end (fx- n 16)))
@@ -271,7 +271,7 @@
                   (let ((expected (pf/png-expected-bytes w h ct 8 0)))
                     (if (or (fx<= expected 0) (fx> expected 65792))
                       (err-r "")
-                      (let ((ir (pz/zlib-inflate-png data 41 idat-end expected)))
+                      (let ((ir (pz/zlib-inflate-png-work data 41 idat-end expected work)))
                         (if (res/err-p ir) (re-png-err ir)
                           (let ((pr (match (ok-get ir)
                                       ((pz/PngInfU8 raw raw-len) (pf/png-decode-direct-u8 raw raw-len w h och))
@@ -281,7 +281,7 @@
                               (wrap-decoded (img/image-make-cs w h och 8 (ch-colorspace och) (ok-get pr)) -1 -1 nil ct 8)))))))))))))))
 
   ;; Decodes non-3-chunk PNGs after scan-chunks succeeds, routing streaming and general pixel reconstruction paths.
-  (def- decode-scanned ((data str) (st PngSt)) -> (res/Result PngDecoded str)
+  (def- decode-scanned ((data str) (st PngSt) (work i64)) -> (res/Result PngDecoded str)
     (let* ((s (pngst-s st))
            (w (i64-vec-ref s 1)) (h (i64-vec-ref s 2)) (bd (i64-vec-ref s 3))
            (ct (i64-vec-ref s 4)) (im (i64-vec-ref s 5)) (pn (i64-vec-ref s 6))
@@ -296,40 +296,45 @@
                                 (fx> expected 65536) (fx<= tot 67108864)))
            (idats (reverse (pngst-idats st)))
            (sr (cond
-                 (direct-stream-ok (pz/zlib-inflate-direct-stream data idats itot w h obpp))
+                 (direct-stream-ok
+                  (pz/zlib-inflate-stream-work data idats itot w h obpp (u8-vec-make 0 0) 0 0 work))
                  (pal8-stream-ok
-                  (let ((ptab (pf/build-pal8-tab (pngst-plte st) (pngst-trns st) has-t pn)))
-                    (if has-t
-                      (pz/zlib-inflate-direct-pal8-rgba data idats itot w h ptab pn)
-                      (pz/zlib-inflate-direct-pal8 data idats itot w h ptab))))
-                 (t (err-r "")))))
-      (if (res/ok-p sr)
-        (wrap-decoded (img/image-make-cs w h och od (ch-colorspace och) (ok-get sr)) gam srgb nil ct bd)
-        (let ((ir (pz/zlib-inflate-png-slices data idats itot expected)))
-          (if (res/err-p ir) (re-png-err ir)
-            (let* ((sp (build-spec st och od))
-                   (pix-r (match (ok-get ir)
-                            ((pz/PngInfStr raw) (pf/png-decode-pixels-str sp raw))
-                            ((pz/PngInfU8 raw raw-len) (pf/png-decode-pixels-u8 sp raw raw-len))
-                            ((pz/PngInfChunks _ chunks) (pf/png-decode-pixels sp chunks)))))
-              (if (res/err-p pix-r) (re-err pix-r)
-                (let ((sto (ok-get pix-r)))
-                  (wrap-decoded (if (fx= (vec-ref sto 2) 0)
-                                  (img/image-make-cs w h och od (ch-colorspace och) (vec-ref sto 0))
-                                  (img/image-make-chunked w h och od (ch-colorspace och) (vec-ref sto 1) (vec-ref sto 2)))
-                                gam srgb (fx= im 1) ct bd)))))))))
+                  (pz/zlib-inflate-stream-work data idats itot w h 1 (pf/build-pal8-tab (pngst-plte st) (pngst-trns st) has-t pn)
+                                               och (if has-t pn 256) work))
+                 (t (res/Err work)))))
+      (match sr
+        ((res/Ok pix) (wrap-decoded (img/image-make-cs w h och od (ch-colorspace och) pix) gam srgb nil ct bd))
+        ((res/Err left)
+         (let ((ir (if (fx< left 0) (err-r (pz/zlib-work-err)) (pz/zlib-inflate-png-slices-work data idats itot expected left))))
+           (if (res/err-p ir) (re-png-err ir)
+             (let* ((sp (build-spec st och od))
+                    (pix-r (match (ok-get ir)
+                             ((pz/PngInfStr raw) (pf/png-decode-pixels-str sp raw))
+                             ((pz/PngInfU8 raw raw-len) (pf/png-decode-pixels-u8 sp raw raw-len))
+                             ((pz/PngInfChunks _ chunks) (pf/png-decode-pixels sp chunks)))))
+               (if (res/err-p pix-r) (re-err pix-r)
+                 (let ((sto (ok-get pix-r)))
+                   (wrap-decoded (if (fx= (vec-ref sto 2) 0)
+                                   (img/image-make-cs w h och od (ch-colorspace och) (vec-ref sto 0))
+                                   (img/image-make-chunked w h och od (ch-colorspace och) (vec-ref sto 1) (vec-ref sto 2)))
+                                 gam srgb (fx= im 1) ct bd))))))))))
 
   ;; Decodes PNG bytes under explicit resource limits, returning PngDecoded (Image + gAMA/sRGB metadata).
   (def png-decode-opts ((data str) (lim img/ImageLimits)) -> (res/Result PngDecoded str)
-    (if (not (valid-png-sig? data))
-      (err-r "png: invalid PNG signature")
-      (let ((n (len data)))
-        (match (try-decode-3chunk data n lim)
+    (png-decode-work data lim 1152921504606846975))
+
+  ;; png-decode-opts whose inflate charges every DEFLATE block to work before it builds anything, across all its fallbacks.
+  (def png-decode-work ((data str) (lim img/ImageLimits) (work i64)) -> (res/Result PngDecoded str)
+    (cond
+      ((fx< work 0) (err-r (pz/zlib-work-err)))
+      ((not (valid-png-sig? data)) (err-r "png: invalid PNG signature"))
+      (t (let ((n (len data)))
+        (match (try-decode-3chunk data n lim work)
           ((res/Ok d) (res/Ok d))
           ((res/Err e)
            (if (fx> (len e) 0) (err-r e)
              (let ((sr (scan-chunks data n 8 (init-st) lim)))
-               (if (res/err-p sr) (re-err sr) (decode-scanned data (ok-get sr))))))))))
+               (if (res/err-p sr) (re-err sr) (decode-scanned data (ok-get sr) work))))))))))
 
   ;; Decodes PNG bytes under default limits (16384x16384, 256 MP, 1 GiB).
   (def png-decode ((data str)) -> (res/Result PngDecoded str)

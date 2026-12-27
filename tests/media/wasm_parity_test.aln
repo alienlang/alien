@@ -247,7 +247,7 @@
         "d11a26ea3714a509783caa66c56ffb3bcdeee59461e810c940914dc22b146e4e")
       (probe "png_zlib" ((result res) (png_zlib m))
         "(match (m/png-zlib-check-selftest) ((res/Ok n) (cat \"ok:\" (str n))) ((res/Err e) e))"
-        "5b8e75261ed38c4528d3252170f54dbe66b9d03d9b199069414708ca9127cb0e")
+        "b4729779a637d6c46b0e5e2a88ac0addd65bc3a31edf5ff568b81840431d1855")
       (probe "png_filter" ((result res) (png_filter m))
         "(match (m/png-filter-check-selftest) ((res/Ok n) (cat \"ok:\" (str n))) ((res/Err e) e))"
         "e7bbf93c3492bf2f7a6c48d937132b807b68ed06cb1731e45c51d33840cacdc4")
