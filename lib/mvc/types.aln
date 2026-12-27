@@ -27,6 +27,7 @@
   (import web.html :as html)
   (import web.mw :as mw)
   (import crypto :as crypto)
+  (import base64 :as b64)
 
   ;; == 1. Entropy, flash, session & user ==
   ;; Raw SID bytes whose base64url encoding is needed only when starting or rotating a session.
@@ -39,7 +40,7 @@
   ;; Encode freshly drawn SID bytes only on access; keep caller-supplied SID text unchanged.
   (def mvcentropy-sid-rand ((e MvcEntropy)) -> str
     (let ((sid (mvcentropy-sid-entropy e)))
-      (if (stringp sid) sid (crypto/base64url-nopad-encode (sidentropy-bytes sid)))))
+      (if (stringp sid) sid (b64/base64url-nopad-encode-ct (sidentropy-bytes sid)))))
 
   ;; Inject deterministic entropy with a CSP-safe nonce, pre-encoded SID and exactly 32 mask bytes.
   (def mvc-entropy-make ((csp-nonce str) (sid-rand str) (csrf-mask32 str)) -> (res/Result MvcEntropy str)
