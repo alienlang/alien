@@ -8,13 +8,15 @@
 ;;;      embedded_io_enc (T1-Enc) contain no Whole-OS modules; a scratch entry importing os.whole_access is reported as
 ;;;      a forbidden import (negative probe).
 ;;;   2. reverse closure: every file mentioning os_whole_ is parsed; only the audit modules and Whole-OS test drivers
-;;;      import composed modules, none inside a protected closure. No T0/T1/T1-Enc closure file may change against
-;;;      --base-ref; the required gate fails if the base cannot be resolved, and git listing failures always fail.
+;;;      import composed modules, none inside a protected closure. Whole-Access commits and merge resolutions, and
+;;;      the dirty tree, may not change a T0/T1/T1-Enc closure file. Git listing failures always fail.
 ;;;   3. linked bytes: each entry is built with lib/ and with a copy of lib/ without the composed modules (stripped native,
 ;;;      embedded Wasm, named Wasm and, on Linux ELF hosts, the -g ELF); the two builds are byte-identical, the stripped
 ;;;      and -g ELFs pass verify-elf-load-match (non-empty PT_LOAD set, identical program headers and segment bytes),
 ;;;      nm (required) shows equal symbol tables and no os_whole_/os-wc- symbol (nm -gU on both stripped Mach-O
 ;;;      binaries on macOS), and the named Wasm carries neither name. Every build and measurement is mandatory.
+;;;   4. Crypto ownership: audit commits, merge resolutions and the dirty tree for mixed OS and crypto edits.
+;;;      Separate crypto commits rely on Tier-3 review in check_pre_push.aln. AlienFS also provides strict branch auditing.
 ;;; Usage: run_os_whole_access_test.aln [--require-lean | --no-lean] [--base-ref REF]
 ;;;   --no-lean runs the Lean-free subset (the proof driver checks structure only, never invoking Lean);
 ;;;   --require-lean fails closed without Lean and on an unresolvable base ref.
@@ -22,6 +24,7 @@
 (import devtools.mod_path :as mp)
 (import result :as res)
 (import str :as s)
+(import os_git_audit :as ga)
 (import sh :as sh)
 (import os_test_util :only (drop-n take-n))
 (import os_test_io :only (slurp))
@@ -102,7 +105,8 @@
          (r (sh/exec-cmd (list (sh/path-join root "build/alien") "--expand-macros" "--no-macro-cache" "--lib-dir" lib "--file" path
                                "--out" out) ""))
          (tr (if (fx= (at r 0) 0) (xa-try (lambda () (parse-lisp (read-file out)))) (list 'err (at r 2))))
-         (lr (sh/exec-cmd (list (sh/path-join root "build/alien-run") "--lib-dir" lib resolver root path) ""))
+         (lr (sh/exec-cmd (list (sh/path-join root "build/alien-run") "--lib-dir" lib
+                               "--lib-dir" (sh/path-join root "tests/os") resolver root path) ""))
          (pf (if (fx= (at lr 0) 0) (parse-resolver-out (s/split-lines (at lr 1)) nil nil) (cons nil nil))))
     (cond
       ((not (eq (at tr 0) 'ok)) (list (cat "bundling " path " failed: " (str (at tr 1))) (map) nil))
@@ -193,51 +197,91 @@
       (equal p "tests/os/vault/run_os_vault_integrations_test.aln")
       (and (or (s/starts-with p "tests/run_os_whole_") (s/starts-with p "tests/os/run_os_whole_")) (s/ends-with p "_test.aln"))))
 
-;; Run git -C root with args; returns (exit stdout stderr).
-(def- git-run ((root str) (args (list str))) -> any !exec
-  (sh/exec-cmd (append (list "git" "-C" root) args) ""))
+;; Audit crypto and closure ownership from the same Git snapshot.
+(def- audit-branch ((git str) (root str) (base str) (closure (map str bool))
+                    (quiet bool)) -> (vec any) (!io !fs-ro !exec !try)
+  (let ((r (ga/scan-branch git root base)))
+    (if (not (equal (at r 0) "")) (vec (at r 0) (map) (map) (if (fx> (len r) 3) (at r 3) ""))
+      (vec ""
+           (ga/audit-units (at r 1) (at r 2) ga/whole-crypto-domain-p ga/crypto-owned-path-p
+                           "CRYPTO_HITS" quiet (lambda (p) nil))
+           (ga/audit-units (at r 1) (at r 2) ga/whole-owned-path-p (lambda (p) (has closure p))
+                           "CLOSURE_HITS" quiet (lambda (p) t))))))
 
-;; NUL-separated tokens of x (empty tokens dropped).
-(def- nul-split ((x str)) -> (list str)
-  (filter-blank (s/split-char x 0) nil))
+;; Check both ownership policies from the same history and dirty-tree snapshot.
+(def- test-git-audit ((root str) (base str) (strict bool) (files (list str))) -> bool (!io !fs-ro !exec !try)
+  (let* ((git (sh/which "git"))
+         (closure (ga/audit-path-set (rel-all root files nil) (map)))
+         (r (if (null git) (vec "missing git") (audit-branch git root base closure nil)))
+         (err (at r 0)))
+    (cond
+      ((null git) (if strict (chk nil "git not found" t)
+                    (progn (print "[SKIP] Whole-Access git audit: git not found") t)))
+      ((equal err "skip")
+       (let ((reason (if (equal (at r 3) "") (cat "base unresolvable: " base) (at r 3))))
+         (if strict (chk nil reason t)
+           (progn (print (cat "[SKIP] Whole-Access git audit: " reason)) t))))
+      ((not (equal err "")) (chk nil err t))
+      (t (let ((n (len (at r 1))) (blocked (map-keys (at r 2))))
+           (print (cat "CRYPTO_HITS=" (str n)))
+           (chk (null blocked) (cat "protected T0/T1/T1-Enc closure files changed: " (string-join blocked ", "))
+                (chk (fx= n 0) "CRYPTO_HITS = 0" t)))))))
 
-;; Paths named by `git status --porcelain=v1 -z` entries; a rename or copy source token is taken verbatim.
-(def- status-paths ((toks (list str)) (acc (list str))) -> (list str)
-  (if (null toks)
-    (reverse acc)
-    (let ((t0 (car toks)))
-      (if (fx<= (len t0) 3)
-        (status-paths (cdr toks) acc)
-        (let* ((x (byte t0 0)) (y (byte t0 1)) (rc (or (fx= x 82) (fx= y 82) (fx= x 67) (fx= y 67))))
-          (if (and rc (not (null (cdr toks))))
-            (status-paths (cdr (cdr toks)) (cons (car (cdr toks)) (cons (sub t0 3 (len t0)) acc)))
-            (status-paths (cdr toks) (cons (sub t0 3 (len t0)) acc))))))))
+;; Query the actual protected-closure result in a scratch history.
+(def- fixture-closure-hit-p ((git str) (dir str) (closure (map str bool)) (path str)) -> bool (!io !fs-ro !exec !try)
+  (let ((r (audit-branch git dir "base" closure t)))
+    (and (equal (at r 0) "") (has (at r 2) path))))
 
-;; Changed paths against base as (error . paths): committed (merge base..HEAD), staged, unstaged and untracked, each
-;; NUL-delimited with renames disabled, plus the porcelain status. error is "" (an empty list then means zero changed
-;; files, e.g. HEAD = base after a merge) or names the failure: an unresolvable base or any failing git command.
-(def- git-changed ((root str) (base str)) -> (pair str (list str)) !exec
-  (let* ((rb (git-run root (list "rev-parse" "--verify" "--quiet" (cat base "^{commit}"))))
-         (mb (if (fx= (at rb 0) 0) (git-run root (list "merge-base" base "HEAD")) rb)))
-    (if (not (fx= (at mb 0) 0))
-      (cons (cat "base ref unresolvable: " base) nil)
-      (let ((rs (list (git-run root (list "diff" "--no-renames" "-z" "--name-only" (s/trim (at mb 1)) "HEAD"))
-                      (git-run root (list "diff" "--cached" "--no-renames" "-z" "--name-only"))
-                      (git-run root (list "diff" "--no-renames" "-z" "--name-only"))
-                      (git-run root (list "ls-files" "-z" "--others" "--exclude-standard"))
-                      (git-run root (list "status" "--porcelain=v1" "-z" "--untracked-files=all")))))
-        (if (not (all-zero rs))
-          (cons "a git path listing command failed" nil)
-          (cons "" (append (nul-split (at (at rs 0) 1)) (nul-split (at (at rs 1) 1)) (nul-split (at (at rs 2) 1))
-                           (nul-split (at (at rs 3) 1)) (status-paths (nul-split (at (at rs 4) 1)) nil))))))))
+;; Check historical, dirty, composition and merge edits of the same protected file.
+(def- fixture-closure ((git str) (dir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((path "lib/os/net_mods/net_core_state.aln")
+         (composition "tests/os/capstone/run_os_capstone_aosw4_test.aln")
+         (closure (put (map) path t)))
+    (and (ga/fixture-git git dir (list "init" "-qb" "os"))
+         (ga/fixture-write git dir path "base\n")
+         (ga/fixture-steps git dir '(("commit" "-qm" "base") ("tag" "base") ("checkout" "-qb" "upstream")))
+         (ga/fixture-write git dir path "upstream\n")
+         (ga/fixture-git git dir (list "commit" "-qm" "unrelated work"))
+         (not (fixture-closure-hit-p git dir closure path))
+         (sh/write-atomic (sh/path-join dir path) "dirty\n" 420)
+         (fixture-closure-hit-p git dir closure path)
+         (ga/fixture-write git dir composition "composition\n")
+         (ga/fixture-steps git dir (list (list "add" path) (list "commit" "-qm" "composition and closure")))
+         (fixture-closure-hit-p git dir closure path)
+         (ga/fixture-steps git dir '(("reset" "--hard" "HEAD^") ("checkout" "os")))
+         (ga/fixture-write git dir composition "composition\n")
+         (ga/fixture-steps git dir '(("commit" "-qm" "composition") ("merge" "-q" "--no-edit" "upstream")))
+         (not (fixture-closure-hit-p git dir closure path))
+         (ga/fixture-write git dir path "merge edit\n")
+         (ga/fixture-git git dir (list "commit" "--amend" "-q" "--no-edit"))
+         (fixture-closure-hit-p git dir closure path))))
 
-;; Every command result exited 0.
-(def- all-zero ((rs (list any))) -> bool
-  (or (null rs) (and (fx= (at (car rs) 0) 0) (all-zero (cdr rs)))))
+;; Probe the same Whole-Access domain and crypto audit as the main driver.
+(def- whole-fixture-verdict ((git str) (dir str) (base str)) -> str (!io !fs-ro !exec !try)
+  (ga/verdict (audit-branch git dir base (map) t)))
+
+;; Use a representative protected closure path for the shared history matrix.
+(def- closure-fixture-verdict ((git str) (dir str) (base str)) -> str (!io !fs-ro !exec !try)
+  (let ((r (audit-branch git dir base (put (map) "lib/os/net_mods/net_core_state.aln" t) t)))
+    (ga/verdict (vec (at r 0) (at r 2)))))
+
+;; Exercise the same Git audit against real commits, merges and dirty-tree changes.
+(def- test-crypto-units () -> bool (!io !fs !fs-ro !exec !try)
+  (let ((git (sh/which "git")))
+    (if (null git) (progn (print "[SKIP] Whole-Access Git fixtures: git not found") t)
+      (let* ((domain "tools/os_whole_audit.aln")
+             (history (sh/with-temp-dir "r4-osmod-whole" (lambda (dir) (ga/fixture-history git dir domain whole-fixture-verdict))))
+             (merges (ga/merge-fixtures git domain whole-fixture-verdict)))
+        (chk (sh/with-temp-dir "r4-osmod-closure" (lambda (dir) (fixture-closure git dir)))
+             "protected closure auditing"
+             (chk (and history merges
+                       (ga/path-pair-fixtures git 2 whole-fixture-verdict)
+                       (ga/path-pair-fixtures git 3 closure-fixture-verdict))
+                  "real Git commit, merge and dirty-tree audit" t))))))
 
 ;; Section 8 item 2: only allowed importers across the complete repository source tree (root + all non-build dirs),
-;; none inside a protected closure, ext/ and root-level probes detected, and no protected closure file changed.
-(def- test-reverse ((root str) (tdir str) (files (list str)) (base str) (strict bool)) -> bool (!io !fs !exec !try)
+;; none inside a protected closure, with ext/ and root-level probes detected.
+(def- test-reverse ((root str) (tdir str) (files (list str))) -> bool (!io !fs !exec !try)
   (let* ((ir (importers root)) (imps (cdr ir)) (rel (rel-all root files nil))
          (bad (append (reject-allowed imps nil) (keep-members imps rel nil)))
          (ef (sh/exec-cmd (list "find" (sh/path-join root "ext") "-name" "*.aln") ""))
@@ -252,17 +296,10 @@
          (ok (chk (and (fx= (at ef 0) 0) (fx> ec 0) (equal (car pi) "") (fx= (len (cdr pi)) 2)
                        (not (null (member "ext/mock_ext.aln" (cdr pi))))
                        (not (null (member "mock_root.aln" (cdr pi)))))
-                  (cat "reverse scan covers full repo including root and ext/ (" (str ec) " .aln files; both synthetic importers detected)") ok))
-         (gc (git-changed root base)))
-    (cond
-      ((s/starts-with (car gc) "base ref unresolvable")
-       (if strict (chk nil (car gc) ok) (progn (print (cat "[SKIP] closure zero-edit: " (car gc))) ok)))
-      ((not (equal (car gc) "")) (chk nil (car gc) ok))
-      (t (let ((hit (keep-members rel (cdr gc) nil)))
-           (if (chk (null hit) (cat "no T0/T1/T1-Enc closure file changed (" (string-join hit ",") ")") ok)
-             (progn (print (cat "[OK] os_whole_access: full-repo reverse closure audited (including root and " (str ec) " ext/ .aln files); landed resolver verified"))
-                    t)
-             nil))))))
+                  (cat "reverse scan covers full repo including root and ext/ (" (str ec) " .aln files; both synthetic importers detected)") ok)))
+    (if ok
+      (progn (print (cat "[OK] os_whole_access: full-repo reverse closure audited (including root and " (str ec) " ext/ .aln files); landed resolver verified")) t)
+      nil)))
 
 ;; Importers that are not allowed.
 (def- reject-allowed ((ps (list str)) (acc (list str))) -> (list str)
@@ -430,9 +467,10 @@
 
 ;; Run a track driver by repo-relative path; t when it exits 0 (its output is shown).
 (def- run-driver ((root str) (rel str) (args (list str))) -> bool (!io !exec)
-  (let ((r (sh/exec-cmd (append (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
-                                      (sh/path-join root rel))
-                                args)
+  (let ((r (sh/exec-cmd (append (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib"))
+                                (if (equal rel "tests/run_os_whole_kernel_test.aln")
+                                  (list "--lib-dir" (sh/path-join root "tests/os")) nil)
+                                (list (sh/path-join root rel)) args)
                         "")))
     (progn (print (s/trim (at r 1))) (if (fx= (at r 0) 0) t (progn (print-err (at r 2)) nil)))))
 
@@ -442,7 +480,7 @@
         (t (base-ref (cdr args)))))
 
 ;; CLI entry point.
-(def xa-cli-main () -> i64 (!io !fs !exec !try)
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((args (cdr (sys-argv)))
          (req (not (null (member "--require-lean" args))))
          (no-lean (not (null (member "--no-lean" args))))
@@ -458,11 +496,13 @@
       ((null tdir) 1)
       (t
       (let* ((cl (test-closures root tdir))
-             (rv (test-reverse root tdir (cdr cl) base req))
+             (rv (test-reverse root tdir (cdr cl)))
+             (cu (test-crypto-units))
+             (cr (test-git-audit root base req (cdr cl)))
              (by (test-bytes root tdir))
              (_ (sh/rm-rf tdir))
              (p (run-driver root "tests/os/run_os_whole_proof_test.aln"
                             (cond (req (list "--require-lean")) (no-lean (list "--no-lean")) (t nil)))))
-        (if (and k a (car cl) rv by p)
+        (if (and k a (car cl) rv cu cr by p)
           (progn (print "[PASS] run_os_whole_access_test: kernel, auditor, proofs and the T0/T1/T1-Enc 0 B modularity gate OK") 0)
           1))))))

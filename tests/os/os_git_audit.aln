@@ -1,0 +1,975 @@
+;;; Shared Git history and working-tree audit for OS modularity test drivers.
+(module os_git_audit
+  (export crypto-owned-path-p whole-owned-path-p whole-crypto-domain-p audit-git git-input audit-base audit-diff
+          audit-history audit-dirty audit-paths audit-any audit-filter audit-path-set unique-paths
+          status-paths audit-row-paths with-prepared-units prepared-git gated-paths ancestor-domains
+          audit-units scan-branch fixture-git fixture-git-result fixture-steps fixture-write fixture-history path-pair-fixtures
+          merge-fixtures isolation-fixture verdict)
+
+  (import sh :as sh)
+  (import str :as s)
+
+  ;; Crypto ownership used by the OS modularity gates. AlienFS checks parity with its AST-readable copy.
+  (def crypto-owned-path-p ((p str)) -> bool
+    (or (s/starts-with p "lib/crypto")
+        (s/starts-with p "lib/acr_tls")
+        (s/starts-with p "lib/acr_quic")
+        (s/starts-with p "lib/x509")
+        (s/starts-with p "lib/pki_mods/")
+        (and (s/starts-with p "lib/")
+             (or (s/contains p "crypto") (s/contains p "tls"))
+             (not (s/starts-with p "lib/os/")))
+        (s/starts-with p "lib/age")
+        (s/starts-with p "lib/argon2")
+        (s/starts-with p "lib/asn1")
+        (equal p "lib/bcrypt.aln")
+        (equal p "lib/bech32.aln")
+        (s/starts-with p "lib/ct")
+        (s/starts-with p "lib/tls")
+        (s/starts-with p "lib/quic")
+        (s/starts-with p "lib/net/tls")
+        (s/starts-with p "lib/net/quic")
+        (s/starts-with p "lib/net/noise")
+        (s/starts-with p "lib/browser/webauthn")
+        (s/starts-with p "tools/crypto/")
+        (s/starts-with p "tools/ir_verify/xa_irv_ct")
+        (equal p "src/air/rt/xa_air_rt_w1_data_aead.aln")
+        (equal p "src/air/rt/xa_air_rt_w1_data_blake2b.aln")
+        (equal p "src/air/rt/xa_air_rt_w1_data_hmac.aln")
+        (equal p "src/air/rt/xa_air_rt_w1_data_modexp.aln")
+        (equal p "src/air/rt/xa_air_rt_w1_data_sha1.aln")
+        (equal p "src/air/rt/xa_air_rt_w1_data_siv.aln")
+        (equal p "src/air/rt/xa_air_rt_w1_data_zc_crypto.aln")
+        (equal p "src/comp/xa_comp_aead_a64.aln")
+        (equal p "src/comp/xa_comp_aead_simd_x64.aln")
+        (equal p "src/comp/xa_comp_modexp_x64.aln")
+        (equal p "src/xa_comp_aead_x64.aln")
+        (s/starts-with p "tools/alienkey")
+        (s/starts-with p "lib/aes_")
+        (s/starts-with p "lib/blake2")
+        (s/starts-with p "lib/blake3")
+        (s/starts-with p "lib/chacha20")
+        (s/starts-with p "lib/cose")
+        (s/starts-with p "lib/ed25519")
+        (s/starts-with p "lib/ghash")
+        (s/starts-with p "lib/hkdf")
+        (s/starts-with p "lib/hmac")
+        (s/starts-with p "lib/jwt")
+        (s/starts-with p "lib/mlkem")
+        (s/starts-with p "lib/mldsa")
+        (s/starts-with p "lib/p256")
+        (s/starts-with p "lib/poly1305")
+        (s/starts-with p "lib/sha1")
+        (s/starts-with p "lib/sha256")
+        (s/starts-with p "lib/sha3")
+        (s/starts-with p "lib/sha512")
+        (s/starts-with p "lib/slhdsa")
+        (s/starts-with p "lib/x25519")
+        (s/starts-with p "bench/verify/tls13_checked/")
+        (s/starts-with p "bench/verify/quic_checked/")
+        (s/starts-with p "bench/verify/ssh_checked/")
+        (s/starts-with p "bench/verify/x509_checked/")
+        (s/starts-with p "bench/verify/cose_checked/")
+        (s/starts-with p "bench/verify/asn1_checked/")
+        (s/starts-with p "bench/verify/pem_checked/")
+        (s/starts-with p "bench/verify/jwt_checked/")
+        (s/starts-with p "lib/noise")
+        (s/starts-with p "lib/pem")
+        (s/starts-with p "lib/ssh")
+        (s/starts-with p "lib/webauth")
+        (equal p "lib/db/acr_mtls.aln")
+        (equal p "lib/web/tls_split.aln")
+        (equal p "lib/web/tls_trust.aln")
+        (equal p "lib/acr_grpc_tls.aln")
+        (equal p "lib/acr_http_tls_buf.aln")
+        (s/starts-with p "bench/verify/crypto/")
+        (equal p "bench/verify/acr/QuicH2Safety.lean")
+        (s/starts-with p "bench/verify/acr/AcrQuic")
+        (s/starts-with p "bench/crypto/")
+        (s/starts-with p "bench/crypto_proto/")
+        (s/starts-with p "bench/x509/")
+        (s/starts-with p "bench/hmac_")
+        (s/starts-with p "bench/web/bench_w2_tls")
+        (equal p "bench/acr/proto_bench/bench_quic_h3.aln")
+        (equal p "bench/db/results_mtls_pool_w12.json")
+        (equal p "tests/node_auth_mac.aln")
+        (equal p "tests/node_auth_check.sh")
+        (equal p "tests/act_auth_check.aln")
+        (equal p "tests/act_harness_common.aln")
+        (equal p "tests/rt3_tls_check.aln")
+        (equal p "tests/web/tls_perf_test.aln")
+        (equal p "tests/db/w12_dist_rejoin_mtls_test.aln")
+        (s/starts-with p "tests/crypto")
+        (s/starts-with p "tests/x509")
+        (s/starts-with p "tests/regress/hmac_rfc4231")
+        (equal p "tests/acr/t33_acr_otp_ets_wss.aln")
+        (s/starts-with p "tests/webauth")
+        (s/starts-with p "tests/age")
+        (s/starts-with p "tests/argon2")
+        (s/starts-with p "tests/asn1")
+        (s/starts-with p "tests/bech32")
+        (s/starts-with p "tests/noise")
+        (s/starts-with p "tests/pem")
+        (s/starts-with p "tests/pqc_")
+        (and (s/starts-with p "tests/acr/")
+             (or (s/contains p "aead") (s/contains p "quic") (s/contains p "tls")
+                 (s/contains p "x509") (s/contains p "crypto")))
+        (and (s/starts-with p "tests/")
+             (or (s/contains p "crypto") (s/contains p "x509") (s/contains p "tls")
+                 (s/contains p "curve") (s/contains p "ed25519") (s/contains p "p256")
+                 (s/contains p "mlkem") (s/contains p "mldsa") (s/contains p "webauth"))
+             (not (s/contains p "alienfs"))
+             (not (s/contains p "os.fs"))
+             (not (s/starts-with p "tests/run_os_"))
+             (not (s/starts-with p "tests/fixtures/os_"))
+             (not (s/starts-with p "tests/os/")))
+        (s/starts-with p "docs/assets/bench/crypto/")
+        (s/starts-with p "docs/designs/crypto/")
+        (s/starts-with p "docs/crypto")
+        (equal p "examples/crypto_ct_verified.aln")))
+
+  ;; Keep matching paths in their original order.
+  (def audit-filter ((pred (fn (str) bool)) (paths (list str)) (acc (list str))) -> (list str)
+    (if (null paths) (reverse acc)
+      (audit-filter pred (cdr paths) (if (funcall pred (car paths)) (cons (car paths) acc) acc))))
+
+  ;; True when any path belongs to the selected domain.
+  (def audit-any ((pred (fn (str) bool)) (paths (list str))) -> bool
+    (and (not (null paths)) (or (funcall pred (car paths)) (audit-any pred (cdr paths)))))
+
+  ;; Extract paths from raw log rows.
+  (def audit-row-paths ((rows (list any)) (acc (list str))) -> (list str)
+    (if (null rows) (reverse acc) (audit-row-paths (cdr rows) (cons (at (car rows) 0) acc))))
+
+  ;; A diff names both endpoints of a move, with no path quoting.
+  (def- diff-paths ((ctx (list str)) (from str) (to str)) -> (vec any) !exec
+    (let ((r (prepared-git ctx (list "diff-tree" "--no-commit-id" "-r" "--no-renames" "--no-ext-diff" "--no-textconv"
+                               "--name-only" "-z" from to "--"))))
+      (vec (at r 0) (audit-paths (at r 1)) (at r 2))))
+
+  ;; Query a diff using objects already present in the audited repository.
+  (def audit-diff ((git str) (root str) (from str) (to str)) -> (vec any) !exec
+    (diff-paths (list git root) from to))
+
+  ;; Collect a map for repeated path lookups.
+  (def audit-path-set ((paths (list str)) (seen (map str bool))) -> (map str bool)
+    (if (null paths) seen (audit-path-set (cdr paths) (put seen (car paths) t))))
+
+  ;; Lowercase index tags and S can hide dirty files. Keep NUL framing for unusual filenames.
+  (def- audit-hidden-p ((entry str)) -> bool
+    (let ((tag (byte entry 0))) (or (fx= tag 83) (and (fx>= tag 97) (fx<= tag 122)))))
+
+  ;; The octopus reconstruction needs merge-tree strategy options.
+  (def- supported-git-p ((git str) (root str)) -> bool !exec
+    (let* ((r (audit-git git root (list "--version")))
+           (v (s/split-char (at (s/split-char (at r 1) 32) 2) 46))
+           (major (s/parse-int-strict (car v)))
+           (minor (s/parse-int-strict (cadr v))))
+      (and (fx= (at r 0) 0) (not (null major)) (not (null minor))
+           (or (fx> major 2) (and (fx= major 2) (fx>= minor 43))))))
+
+  ;; Read the repository's shallow graft IDs and their absolute file path.
+  (def- shallow-grafts ((git str) (root str)) -> (vec any) !exec
+    (let ((r (audit-git git root (list "rev-parse" "--is-shallow-repository"))))
+      (cond
+        ((not (fx= (at r 0) 0)) (vec "git could not determine shallow repository status" "" (map)))
+        ((equal (s/trim (at r 1)) "false") (vec "" "" (map)))
+        ((not (equal (s/trim (at r 1)) "true")) (vec "git returned invalid shallow repository status" "" (map)))
+        (t (let* ((grafts (audit-git git root (list "rev-parse" "--path-format=absolute" "--git-path" "shallow")))
+                  (path (git-line (at grafts 1)))
+                  (ids (if (fx= (at grafts 0) 0) (sh/exec-cmd (list "cat" path) "") grafts)))
+             (if (not (fx= (at ids 0) 0))
+               (vec "git could not read shallow history boundaries" "" (map))
+               (vec "" path (audit-path-set (s/split-lines (s/trim (at ids 1))) (map)))))))))
+
+  ;; A grafted base or in-range root can hide edits. Older shallow history
+  ;; can still support an audit with a complete selected range.
+  (def- audit-range ((git str) (root str) (tip str) (mb str) (grafts (map str bool))) -> (vec any) !exec
+    (if (fx= (len grafts) 0) (vec "" tip mb)
+      (let ((roots (audit-git git root (list "rev-list" "--max-parents=0" (cat mb "..HEAD") "--"))))
+        (cond
+          ((not (fx= (at roots 0) 0)) (vec "git could not check the audit range for shallow boundaries" "" ""))
+          ((or (has grafts mb) (audit-any (lambda (p) (has grafts p)) (s/split-lines (s/trim (at roots 1)))))
+           (vec "skip" "" "" "shallow boundary intersects the audit range; fetch full history"))
+          (t (vec "" tip mb))))))
+
+  ;; Resolve the requested ref separately so a fatal merge-base failure cannot be mistaken for an absent ref.
+  ;; Returns (status selected-tip common-base optional-skip-reason).
+  (def audit-base ((git str) (root str) (base str)) -> (vec any) !exec
+    (let ((head (audit-git git root (list "rev-parse" "--verify" "HEAD^{commit}")))
+          (ref (audit-git git root (list "rev-parse" "--verify" "--quiet" "--end-of-options" (cat base "^{commit}")))))
+      (cond
+        ((not (supported-git-p git root)) (vec "OS Git audit requires Git 2.43 or newer (merge-tree strategy options)" "" ""))
+        ((not (fx= (at head 0) 0)) (vec "git HEAD is not a commit" "" ""))
+        ((fx= (at ref 0) 1) (vec "skip" "" ""))
+        ((not (fx= (at ref 0) 0)) (vec "git rev-parse failed" "" ""))
+        (t (let* ((tip (s/trim (at ref 1))) (shallow (shallow-grafts git root))
+                  (mb (audit-git git root (list "merge-base" tip "HEAD")))
+                  (common (s/trim (at mb 1))))
+             (cond
+               ((not (equal (at shallow 0) "")) (vec (at shallow 0) "" ""))
+               ((and (fx= (at mb 0) 1) (not (equal (at shallow 1) "")))
+                (vec "skip" "" "" "no visible merge base in shallow repository; fetch full history"))
+               ((fx= (at mb 0) 1) (vec "skip" "" ""))
+               ((and (fx= (at mb 0) 0) (oid-p common)) (audit-range git root tip common (at shallow 2)))
+               (t (vec "git merge-base failed" "" ""))))))))
+
+  ;; Dirty paths include staged changes, unstaged changes, untracked files and both endpoints of any rename.
+  (def audit-dirty ((git str) (root str)) -> (vec any) !exec
+    (let* ((stat (audit-git git root (list "-c" "core.filemode=true" "-c" "core.fsmonitor=false"
+                                          "status" "--porcelain=v1" "-z" "-uall")))
+           (index (audit-git git root (list "ls-files" "-v" "-z")))
+           (hidden (audit-filter audit-hidden-p (audit-paths (at index 1)) nil)))
+      (cond
+        ((not (and (fx= (at stat 0) 0) (fx= (at index 0) 0))) (vec "git status/ls-files failed" nil))
+        ((not (null hidden))
+         (vec (cat "git index assume-unchanged/skip-worktree flags rejected: " (string-join hidden ", ")) nil))
+        (t (vec "" (unique-paths (status-paths (audit-paths (at stat 1)) nil)))))))
+
+  ;; Use a fixed fixture identity and disable inherited hooks and signing.
+  (def fixture-git-result ((git str) (dir str) (args (list str))) -> (vec any) !exec
+    (audit-git git dir (append (list "-c" "user.name=modularity-test" "-c" "user.email=modularity@example.com"
+                                     "-c" "core.hooksPath=/dev/null" "-c" "commit.gpgsign=false"
+                                     "-c" "tag.gpgSign=false" "-c" "merge.ff=true") args)))
+
+  ;; Fixture setup requires a clean exit unless the caller checks the result.
+  (def fixture-git ((git str) (dir str) (args (list str))) -> bool (!io !exec)
+    (let ((r (fixture-git-result git dir args)))
+      (if (fx= (at r 0) 0) t
+        (progn (print-err (cat "[FAIL] OS Git fixture " (car args) ": " (at r 2))) nil))))
+
+  ;; Execute each fixture setup step and stop on a Git failure.
+  (def fixture-steps ((git str) (dir str) (steps (list (list str)))) -> bool (!io !exec)
+    (or (null steps) (and (fixture-git git dir (car steps)) (fixture-steps git dir (cdr steps)))))
+
+  ;; Write fixture content and stage it as a regular 0644 file.
+  (def fixture-write ((git str) (dir str) (path str) (src str)) -> bool (!io !fs !exec !try)
+    (let ((p (sh/path-join dir path)))
+      (and (fixture-check (and (sh/mkdir-p (sh/dirname p)) (sh/write-atomic p src 420)) (cat "write " path))
+           (fixture-git git dir (list "add" "--" path)))))
+
+  ;; Build and exercise real histories with the production audit. The callback expects commit, merge and dirty failures.
+  (def fixture-history ((git str) (dir str) (domain str) (audit (fn (str str str) str (!io !fs !fs-ro !exec !try)))) -> bool
+    (!io !fs !fs-ro !exec !try)
+    (let ((crypto "lib/crypto fixture\nname.aln") (untracked "lib/crypto_untracked.aln"))
+      (and (fixture-git git dir (list "init" "-qb" "fixture-main"))
+           (fixture-write git dir domain "os\n")
+           (fixture-write git dir crypto "crypto\n")
+           (fixture-steps git dir '(("commit" "-qm" "base") ("tag" "base") ("checkout" "-qb" "os")))
+           (fixture-write git dir domain "mixed os\n") (fixture-write git dir crypto "mixed crypto\n")
+           (fixture-git git dir (list "commit" "-qm" "mixed"))
+           (expect (funcall audit git dir "base") "hit" "mixed ordinary unit")
+           (fixture-git git dir (list "reset" "--hard" "base"))
+           (fixture-write git dir crypto "upstream crypto\n")
+           (fixture-steps git dir '(("commit" "-qm" "crypto") ("branch" "upstream") ("update-ref" "refs/remotes/origin/main" "HEAD")))
+           (fixture-write git dir domain "separate os\n") (fixture-git git dir (list "commit" "-qm" "os"))
+           (expect (funcall audit git dir "base") "pass" "separate OS and crypto commits")
+           (fixture-git git dir (list "reset" "--hard" "base"))
+           (fixture-write git dir domain "branch os\n")
+           (fixture-steps git dir '(("commit" "-qm" "os") ("tag" "os-parent") ("merge" "-q" "--no-edit" "upstream")))
+           (expect (funcall audit git dir "upstream") "pass" "inherited upstream commit")
+           (fixture-steps git dir '(("reset" "--hard" "os-parent") ("merge" "-q" "-s" "ours" "--no-edit" "upstream")))
+           (expect (funcall audit git dir "upstream") "hit" "ours merge")
+           (fixture-steps git dir '(("reset" "--hard" "base")))
+           (fixture-git git dir (list "mv" "--" crypto "moved.aln"))
+           (fixture-write git dir domain "committed rename and OS\n")
+           (fixture-git git dir (list "commit" "-qm" "mixed committed rename"))
+           (expect (funcall audit git dir "base") "hit" "rename out of crypto")
+           (fixture-git git dir (list "reset" "--hard" "base"))
+           (sh/write-atomic (sh/path-join dir domain) "dirty os\n" 420)
+           (sh/write-atomic (sh/path-join dir untracked) "untracked crypto\n" 420)
+           (expect (funcall audit git dir "base") "hit" "untracked crypto and dirty OS")
+           (fixture-check (sh/rm-rf (sh/path-join dir untracked)) "remove untracked fixture")
+           (fixture-git git dir (list "reset" "--hard" "base"))
+           (fixture-git git dir (list "update-index" "--skip-worktree" "--" crypto))
+           (expect (funcall audit git dir "base") "error" "hidden path with space and newline")
+           (fixture-git git dir (list "update-index" "--no-skip-worktree" "--" crypto))
+           (fixture-git git dir (list "config" "core.filemode" "false"))
+           (sh/write-atomic (sh/path-join dir crypto) "crypto\n" 493)
+           (sh/write-atomic (sh/path-join dir domain) "dirty os\n" 420)
+           (expect (funcall audit git dir "base") "hit" "dirty file mode")
+           (fixture-git git dir (list "symbolic-ref" "HEAD" "refs/heads/unborn"))
+           (expect (funcall audit git dir "base") "error" "unborn HEAD"))))
+
+  ;; Repository-local overrides can be inherited from hooks and rebase --exec.
+  ;; Always select the repository through -C, including for read-only queries.
+  (def- git-command ((git str) (root str) (args (list str)) (env (list str)) (input str)) -> (vec any) !exec
+    (sh/exec-cmd
+      (append (list "/usr/bin/env"
+                   "-u" "GIT_DIR" "-u" "GIT_WORK_TREE" "-u" "GIT_INDEX_FILE" "-u" "GIT_COMMON_DIR"
+                   "-u" "GIT_OBJECT_DIRECTORY" "-u" "GIT_ALTERNATE_OBJECT_DIRECTORIES" "-u" "GIT_PREFIX"
+                   "-u" "GIT_CONFIG" "-u" "GIT_CONFIG_PARAMETERS" "-u" "GIT_CONFIG_COUNT" "-u" "GIT_IMPLICIT_WORK_TREE"
+                   "-u" "GIT_GRAFT_FILE" "-u" "GIT_NO_REPLACE_OBJECTS" "-u" "GIT_REPLACE_REF_BASE" "-u" "GIT_SHALLOW_FILE"
+                   "-u" "GIT_NAMESPACE" "-u" "GIT_QUARANTINE_PATH" "-u" "GIT_CONFIG_GLOBAL" "-u" "GIT_CONFIG_SYSTEM"
+                   "-u" "GIT_ATTR_SOURCE" "-u" "GIT_TEMPLATE_DIR"
+                   "GIT_CONFIG_GLOBAL=/dev/null" "GIT_CONFIG_SYSTEM=/dev/null" "GIT_CONFIG_NOSYSTEM=1" "GIT_ATTR_NOSYSTEM=1")
+              env (list git "--no-optional-locks" "--no-replace-objects" "-C" root
+                        "-c" "core.attributesFile=/dev/null") args)
+      input))
+
+  ;; Run a repository query with binary-safe stdin.
+  (def git-input ((git str) (root str) (args (list str)) (input str)) -> (vec any) !exec
+    (git-command git root args nil input))
+
+  ;; Run a query with the object store selected for this prepared history.
+  (def prepared-git ((ctx (list str)) (args (list str))) -> (vec any) !exec
+    (git-command (car ctx) (cadr ctx) args (cddr ctx) ""))
+
+  ;; Git paths are literal, so remove just the command's terminating LF.
+  (def- git-line ((output str)) -> str
+    (if (s/ends-with output "\n") (sub output 0 (fx- (len output) 1)) output))
+
+  ;; Run one command with the same repository selection as stdin-based queries.
+  (def audit-git ((git str) (root str) (args (list str))) -> (vec any) !exec
+    (git-input git root args ""))
+
+  ;; Decode a NUL-delimited filename list without trimming whitespace.
+  (def audit-paths ((raw str)) -> (list str)
+    (audit-filter (lambda (p) (not (equal p ""))) (s/split-char raw 0) nil))
+
+  ;; Deduplicate complete filenames, including both endpoints of a rename.
+  (def unique-paths ((paths (list str))) -> (list str)
+    (map-keys (audit-path-set paths (map))))
+
+  ;; Decode porcelain v1 entries and preserve the second name of renames and copies.
+  (def status-paths ((fields (list str)) (acc (list str))) -> (list str)
+    (if (null fields) (reverse acc)
+      (let ((e (car fields)))
+        (if (fx< (len e) 4) (status-paths (cdr fields) acc)
+          (let* ((x (byte e 0)) (y (byte e 1)) (path (sub e 3 (len e)))
+                 (move (or (fx= x 82) (fx= y 82) (fx= x 67) (fx= y 67))))
+            (if (and move (pairp (cdr fields)))
+              (status-paths (cddr fields) (cons (cadr fields) (cons path acc)))
+              (status-paths (cdr fields) (cons path acc))))))))
+
+  ;; Validate object IDs before interpreting log and merge-tree metadata as revisions.
+  (def- hex-p ((oid str) (i i64)) -> bool
+    (or (fx= i (len oid))
+        (let ((b (byte oid i)))
+          (and (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 97) (fx<= b 102)))
+               (hex-p oid (fx+ i 1))))))
+
+  ;; Git repositories can use either SHA-1 or SHA-256.
+  (def- oid-p ((oid str)) -> bool
+    (and (or (fx= (len oid) 40) (fx= (len oid) 64)) (hex-p oid 0)))
+
+  ;; Accept only the full object IDs and fixed-width modes printed by raw diff.
+  (def- raw-row-p ((parts (list str))) -> bool
+    (and (fx= (len parts) 5)
+         (s/starts-with (at parts 0) ":") (fx= (len (at parts 0)) 7)
+         (fx= (len (at parts 1)) 6) (oid-p (at parts 2)) (oid-p (at parts 3))
+         (not (null (member (at parts 4) (list "A" "D" "M" "T"))))))
+
+  ;; A log unit is (sha parents raw rows). Each raw row stores the path, modes and blob IDs.
+  ;; Strip the pretty-format separator from metadata alone. Paths may contain spaces and newlines.
+  (def- log-units ((fields (list str)) (sha str) (parents (list str)) (rows (list any))
+                   (units (list any))) -> (vec any)
+    (cond
+      ((equal (car fields) "")
+       (let ((prev (if (equal sha "") units (cons (vec sha parents (reverse rows)) units))))
+         (if (null (cdr fields)) (vec "" (reverse prev))
+           (let* ((header (s/split-char (cadr fields) 32))
+                  (ids (if (equal (cadr header) "") nil (cdr header))))
+             (if (or (not (oid-p (car header))) (audit-any (lambda (p) (not (oid-p p))) ids)
+                     (and (null ids) (not (equal (cdr header) (list "")))))
+               (vec "malformed git log header" nil)
+               (log-units (cddr fields) (car header) ids nil prev))))))
+      (t
+       (let* ((field (car fields))
+              (raw (if (fx= (byte field 0) 10) (sub field 1 (len field)) field))
+              (parts (s/split-char raw 32)))
+         (if (or (equal sha "") (null (cdr fields)) (equal (cadr fields) "") (not (raw-row-p parts))
+                 (pairp (cdr parents)))
+           (vec "malformed git log path record" nil)
+           (log-units (cddr fields) sha parents
+             (cons (vec (cadr fields) (sub (at parts 0) 1 7) (at parts 1) (at parts 2) (at parts 3)) rows) units))))))
+
+  ;; Require a complete NUL frame, including its trailing separator.
+  (def- parse-log ((raw str)) -> (vec any)
+    (cond ((equal raw "") (vec "" nil))
+          ((not (fx= (byte raw (fx- (len raw) 1)) 0)) (vec "malformed git log framing" nil))
+          ((not (fx= (byte raw 0) 0)) (vec "malformed git log header" nil))
+          (t (log-units (s/split-char raw 0) "" nil nil nil))))
+
+  ;; Batch ordinary paths and all commit parent lists in one Git process.
+  (def audit-history ((git str) (root str) (base str)) -> (vec any) !exec
+    (let ((r (audit-git git root (list "log" "--topo-order" "--format=%x00%H %P" "--raw" "--no-abbrev" "--no-renames"
+                                     "--no-diff-merges" "--no-color" "--no-ext-diff" "--no-textconv"
+                                     "--root" "-r" "-z" (cat base "..HEAD") "--"))))
+      (if (fx= (at r 0) 0) (parse-log (at r 1))
+        (vec (cat "git log failed: " (at r 2)) nil))))
+
+  ;; For unrelated parents the entire side is new.
+  (def- side-paths ((ctx (list str)) (base str) (tip str)) -> (vec any) !exec
+    (if (not (equal base "")) (diff-paths ctx base tip)
+      (let ((r (prepared-git ctx (list "ls-tree" "-r" "--name-only" "-z" tip))))
+        (vec (at r 0) (audit-paths (at r 1)) (at r 2)))))
+
+  ;; A path inherited from any best base is outside a side's own work.
+  (def- side-context ((ctx (list str)) (tip str) (bases (list str)) (first bool)
+                      (paths (list str))) -> (vec any) !exec
+    (if (null bases) (vec "" paths)
+      (let ((r (side-paths ctx (car bases) tip)))
+        (if (not (fx= (at r 0) 0)) (vec (cat "git merge side diff failed: " (at r 2)) nil)
+          (let* ((present (audit-path-set (at r 1) (map)))
+                 (next (if first (at r 1) (audit-filter (lambda (p) (has present p)) paths nil))))
+            (side-context ctx tip (cdr bases) nil next))))))
+
+  ;; Find the paths each side contributed before this merge step.
+  (def- parent-context ((ctx (list str)) (left str) (right str)) -> (vec any) !exec
+    (let* ((r (prepared-git ctx (list "merge-base" "--all" left right)))
+           (bases (if (fx= (at r 0) 1) (list "") (s/split-lines (s/trim (at r 1))))))
+      (if (or (fx> (at r 0) 1) (null bases))
+        (vec (cat "git merge-base --all failed: " (at r 2)) nil nil)
+        (let ((a (side-context ctx left bases t nil)) (b (side-context ctx right bases t nil)))
+          (vec (cat (at a 0) (at b 0)) (append (at a 1) (at b 1)) (list (vec left bases (at a 1)) (vec right bases (at b 1))))))))
+
+  ;; A shallow parent pair needs visible best bases before reconstruction.
+  (def- shallow-merge-error ((ctx (list str)) (left str) (right str) (grafts (map str bool))) -> str !exec
+    (if (fx= (len grafts) 0) ""
+      (let* ((r (prepared-git ctx (list "merge-base" "--all" left right)))
+             (bases (s/split-lines (s/trim (at r 1)))))
+        (if (or (not (fx= (at r 0) 0)) (audit-any (lambda (p) (has grafts p)) bases))
+          "merge parents lack a complete merge base in shallow repository; fetch full history"
+          ""))))
+
+  ;; Reconstruct each automatic tree. For an octopus, a temporary commit object
+  ;; records both parents of the intermediate tree so the next step sees their ancestry.
+  ;; The octopus strategy merges entries by path and does not detect renames.
+  ;; No command changes the index, worktree or refs.
+  (def- automatic-tree ((ctx (list str)) (left str) (rest (list str)) (conflicts (list str))
+                        (pairs (list any)) (octopus bool) (grafts (map str bool))) -> (vec any) !exec
+    (let* ((right (car rest))
+           (shallow-error (shallow-merge-error ctx left right grafts))
+           (opts (list "-c" "merge.renames=true" "-c" "diff.renames=true" "-c" "merge.conflictStyle=merge"
+                       "merge-tree" "--write-tree" "--allow-unrelated-histories" "--no-messages" "--name-only" "-z"))
+           (r (if (equal shallow-error "")
+                (prepared-git ctx (append opts (if octopus (list "-Xno-renames") nil) (list left right)))
+                (vec 2 "" shallow-error)))
+           (rc (at r 0))
+           (fields (audit-paths (at r 1)))
+           (tree (car fields))
+           (failed (or (fx> rc 1) (null fields) (not (oid-p tree))
+                       (not (equal (fx= rc 1) (pairp (cdr fields))))))
+           (all-conflicts (append (cdr fields) conflicts))
+           (steps (cons (cons left right) pairs)))
+      (cond
+        (failed (vec (cat "git merge-tree failed: " (at r 2)) "" nil nil))
+        ((null (cdr rest)) (vec "" tree all-conflicts steps))
+        (t
+         (let* ((v (prepared-git ctx (list "-c" "user.name=modularity-audit" "-c" "user.email=modularity@example.com"
+                                     "commit-tree" "--no-gpg-sign" tree "-p" left "-p" right "-m" "Automatic merge step")))
+                (sha (s/trim (at v 1))))
+           (if (and (fx= (at v 0) 0) (oid-p sha))
+             (automatic-tree ctx sha (cdr rest) all-conflicts steps octopus grafts)
+             (vec (cat "git commit-tree failed: " (at v 2)) "" nil nil)))))))
+
+  ;; Gather merge-local domain evidence only for merges with authored or conflicted paths.
+  (def- merge-context ((ctx (list str)) (pairs (list any)) (paths (list str))
+                       (comparisons (list any))) -> (vec any) !exec
+    (if (null pairs) (vec "" (unique-paths paths) comparisons)
+      (let ((r (parent-context ctx (car (car pairs)) (cdr (car pairs)))))
+        (if (not (equal (at r 0) "")) r
+          (merge-context ctx (cdr pairs) (append (at r 1) paths) (append (at r 2) comparisons))))))
+
+  ;; Unit fields: label, raw rows, automatic tree (empty for ordinary units),
+  ;; clean authored paths, conflict paths, parent work paths, parent comparisons, parents.
+  (def- prepare-merge ((ctx (list str)) (sha str) (parents (list str)) (grafts (map str bool))) -> (vec any) !exec
+    (let ((auto (automatic-tree ctx (car parents) (cdr parents) nil nil (pairp (cddr parents)) grafts)))
+      (if (not (equal (at auto 0) "")) (vec (at auto 0) nil)
+        (let* ((tree (at auto 1))
+               (delta (diff-paths ctx tree sha))
+               (conflicts (unique-paths (at auto 2)))
+               (conflict-set (audit-path-set conflicts (map)))
+               (clean (audit-filter (lambda (p) (not (has conflict-set p))) (at delta 1) nil))
+               (context (if (and (null clean) (null conflicts)) (vec "" nil nil)
+                          (merge-context ctx (at auto 3) nil nil))))
+          (cond
+            ((not (fx= (at delta 0) 0)) (vec (cat "git merge tree diff failed: " (at delta 2)) nil))
+            ((not (equal (at context 0) "")) (vec (at context 0) nil))
+            (t (vec "" (vec sha nil tree clean conflicts (at context 1) (at context 2) parents))))))))
+
+  ;; Translate raw history into comparable units, failing closed on a merge reconstruction error.
+  (def- prepare-units ((ctx (list str)) (history (list any)) (grafts (map str bool)) (acc (list any))) -> (vec any) !exec
+    (if (null history) (vec "" (reverse acc))
+      (let* ((u (car history)) (sha (at u 0)) (parents (at u 1)) (rows (at u 2))
+             (r (if (pairp (cdr parents)) (prepare-merge ctx sha parents grafts)
+                  (vec "" (vec sha rows "" (audit-row-paths rows nil) nil nil nil parents)))))
+        (if (equal (at r 0) "") (prepare-units ctx (cdr history) grafts (cons (at r 1) acc))
+          (vec (cat (at r 0) " (" sha ")") nil)))))
+
+  ;; Quote one alternate so colons in a repository path do not split the list.
+  (def- alternate-env ((path str)) -> str
+    (cat "GIT_ALTERNATE_OBJECT_DIRECTORIES=\""
+         (s/replace-all (s/replace-all path "\\" "\\\\") "\"" "\\\"") "\""))
+
+  ;; A bare repository with an empty template keeps source-repo merge drivers and
+  ;; attributes out of reconstruction. Source objects are available read-only.
+  (def- (prepare-in-scratch !e) ((git str) (root str) (dir str) (history (list any))
+                                 (consume (fn ((vec any) (list str)) (vec any) !e)))
+    -> (vec any) (!exec !e)
+    (let* ((objects (audit-git git root (list "rev-parse" "--path-format=absolute" "--git-path" "objects")))
+           (format (audit-git git root (list "rev-parse" "--show-object-format")))
+           (shallow (shallow-grafts git root))
+           (env (list (cat "GIT_OBJECT_DIRECTORY=" (sh/path-join dir "objects"))
+                      (alternate-env (git-line (at objects 1)))))
+           (ctx (append (list git dir) env
+                  (if (equal (at shallow 1) "") nil (list (cat "GIT_SHALLOW_FILE=" (at shallow 1)))))))
+      (cond
+        ((not (equal (at shallow 0) "")) (vec (at shallow 0) nil))
+        ((not (and (fx= (at objects 0) 0) (fx= (at format 0) 0)))
+         (vec "git could not resolve the original object store" nil))
+        (t (let ((init (audit-git git dir (list "init" "--bare" "--template=" "-q"
+                                               (cat "--object-format=" (s/trim (at format 1)))))))
+             (if (not (fx= (at init 0) 0))
+               (vec (cat "git could not initialize the merge object store: " (at init 2)) nil)
+               (funcall consume (prepare-units ctx history (at shallow 2) nil) ctx)))))))
+
+  ;; Keep synthetic trees available until the caller finishes reading projections.
+  (def (with-prepared-units !e) ((git str) (root str) (history (list any))
+                                 (consume (fn ((vec any) (list str)) (vec any) !e)))
+    -> (vec any) (!fs-ro !exec !try !e)
+    (if (audit-any-merge-p history)
+      (sh/with-temp-dir "r4-osmod-objects" (lambda (dir) (prepare-in-scratch git root dir history consume)))
+      (let ((ctx (list git root)))
+        (funcall consume (prepare-units ctx history (map) nil) ctx))))
+
+  ;; Histories containing only ordinary commits need no synthetic objects.
+  (def- audit-any-merge-p ((history (list any))) -> bool
+    (and (pairp history) (or (pairp (cdr (at (car history) 1))) (audit-any-merge-p (cdr history)))))
+
+  ;; Resolve the base, read dirty paths and batch all commit metadata before applying ownership.
+  (def scan-branch ((git str) (root str) (ref str)) -> (vec any) (!io !fs-ro !exec !try)
+    (let* ((base (audit-base git root ref))
+           (history (if (equal (at base 0) "") (audit-history git root (at base 2)) base))
+           (dirty (if (equal (at history 0) "") (audit-dirty git root) history)))
+      (if (not (equal (at dirty 0) ""))
+        (vec (at dirty 0) nil nil (if (fx> (len base) 3) (at base 3) ""))
+        (with-prepared-units git root (at history 1)
+          (lambda (r ctx) (vec (at r 0) (at r 1) (at dirty 1)))))))
+
+  ;; Own edits and work since a merge's parent bases both activate its local policy.
+  (def unit-domain-p ((u (vec any)) (owned (fn (str) bool))) -> bool
+    (or (audit-any owned (at u 3)) (audit-any owned (at u 4)) (audit-any owned (at u 5))))
+
+  ;; Parents outside base..HEAD contribute no range evidence. Parent-side diffs
+  ;; can still activate a merge locally when a side is already in the selected base.
+  (def- parent-domain-p ((parents (list str)) (domains (map str bool))) -> bool
+    (audit-any (lambda (p) (get-or domains p nil)) parents))
+
+  ;; Walk oldest first so every merge sees precisely its own in-range ancestors.
+  (def ancestor-domains ((oldest-first (list any)) (unit (fn (any) (vec any))) (own (fn (any) bool))
+                         (domains (map str bool))) -> (map str bool)
+    (if (null oldest-first) domains
+      (let* ((entry (car oldest-first)) (u (funcall unit entry))
+             (active (or (funcall own entry) (parent-domain-p (at u 7) domains))))
+        (ancestor-domains (cdr oldest-first) unit own (put domains (at u 0) active)))))
+
+  ;; Local work gates conflicts and authored paths. Ancestral work gates only
+  ;; paths that deviate from a clean automatic merge.
+  (def gated-paths ((u (vec any)) (local bool) (ancestor bool)) -> (list str)
+    (cond (local (append (at u 3) (at u 4)))
+          ((and ancestor (not (equal (at u 2) ""))) (at u 3))
+          (t nil)))
+
+  ;; Report at most one line per label and one occurrence of each path in that line.
+  (def- report-hits ((label str) (paths (list str)) (kind str) (quiet bool)
+                     (hits (map str bool))) -> (map str bool) !io
+    (let ((unique (unique-paths paths)))
+      (if (and (not quiet) (pairp unique))
+        (print-err (cat "[" kind "] " label ": " (string-join unique ", "))) nil)
+      (audit-path-set unique hits)))
+
+  ;; Apply ownership once per history unit, using ancestry only for merge deltas.
+  (def- audit-units-loop ((units (list any)) (owned (fn (str) bool)) (protected (fn (str) bool))
+                          (domains (map str bool)) (kind str) (quiet bool) (hits (map str bool))) -> (map str bool) !io
+    (if (null units) hits
+      (let* ((u (car units))
+             (paths (gated-paths u (unit-domain-p u owned) (get-or domains (at u 0) nil))))
+        (audit-units-loop (cdr units) owned protected domains kind quiet
+          (report-hits (at u 0) (audit-filter protected paths nil) kind quiet hits)))))
+
+  ;; Audit protected paths in domain units and apply the gate's unconditional
+  ;; dirty-path policy when the working tree has no domain edit.
+  (def audit-units ((units (list any)) (dirty (list str)) (owned (fn (str) bool)) (protected (fn (str) bool))
+                    (kind str) (quiet bool) (always-dirty-pred (fn (str) bool))) -> (map str bool) !io
+    (let* ((dirty-domain (audit-any owned dirty))
+           (domains (ancestor-domains (reverse units) (lambda (u) u)
+                      (lambda (u) (or (audit-any owned (at u 3)) (audit-any owned (at u 4)))) (map)))
+           (d (audit-filter (lambda (p) (and (or dirty-domain (funcall always-dirty-pred p)) (funcall protected p))) dirty nil)))
+      (audit-units-loop units owned protected domains kind quiet (report-hits "working tree" d kind quiet (map)))))
+
+  ;; Implementation, proof statements and composition tests activate Whole-Access.
+  ;; Driver changes participate in the same composition policy as implementation changes.
+  (def whole-owned-path-p ((p str)) -> bool
+    (or (s/starts-with p "lib/os/whole_") (equal p "tools/os_whole_audit.aln")
+        (s/starts-with p "tests/os/capstone/run_os_capstone_")
+        (and (s/starts-with p "tests/os/run_os_whole_") (s/ends-with p "_test.aln"))
+        (equal p "tests/run_os_whole_kernel_test.aln")
+        (s/starts-with p "bench/verify/os/OsWholeSystem") (equal p "bench/verify/os/AlienOsWholeSystemCert.lean")
+        (s/starts-with p "bench/verify/whole_v4/")
+        (not (null (member p (list "examples/alien_os/embedded/embedded_min.aln"
+                                  "examples/alien_os/embedded/embedded_io.aln"
+                                  "examples/alien_os/embedded/embedded_io_enc.aln"
+                                  "examples/alien_os/embedded/embedded_net_udp.aln"))))))
+
+  ;; Every OS subsystem activates the crypto policy, along with composition drivers.
+  (def whole-crypto-domain-p ((p str)) -> bool
+    (or (whole-owned-path-p p)
+        (and (s/starts-with p "lib/os/") (not (crypto-owned-path-p p)))))
+
+  ;; Name the actual audit outcome for fixture assertions.
+  (def verdict ((r (vec any))) -> str
+    (cond ((equal (at r 0) "skip") "skip")
+          ((not (equal (at r 0) "")) "error")
+          ((fx= (len (at r 1)) 0) "pass")
+          (t "hit")))
+
+  ;; Check a full production verdict and name the failing case.
+  (def- expect ((actual str) (want str) (label str)) -> bool !io
+    (if (equal actual want) t
+      (progn (print-err (cat "[FAIL] OS Git fixture " label ": expected " want ", got " actual)) nil)))
+
+  ;; Each row lists two paths and the verdicts for HAL, AlienFS, Whole-Access
+  ;; crypto, Whole-Access closure and kernel zero-edit. A blank path means
+  ;; the single path is dirty, with no commit in the audited range.
+  (def- path-pair-cases () -> (list (list str))
+    '(("lib/os/vault_mods/vault_sync.aln" "lib/crypto.aln"                                 "pass" "pass" "hit"  "pass" "pass")
+      ("lib/os/net_mods/net_core.aln" "lib/crypto.aln"                                     "pass" "pass" "hit"  "pass" "pass")
+      ("lib/os/ui_mods/ui_service.aln" "lib/crypto.aln"                                    "pass" "pass" "hit"  "pass" "pass")
+      ("lib/os/shell.aln" "lib/crypto.aln"                                               "pass" "pass" "hit"  "pass" "pass")
+      ("lib/os/hal_mods/hal_leaf.aln" "tools/ir_verify/xa_irv_ct_leaf.aln"                  "hit"  "pass" "hit"  "pass" "pass")
+      ("lib/os/hal_mods/hal_leaf.aln" "src/comp/xa_comp_aead_a64.aln"                     "hit"  "pass" "hit"  "pass" "pass")
+      ("lib/os/hal_mods/hal_leaf.aln" "lib/asn1_checked.aln"                              "hit"  "pass" "hit"  "pass" "pass")
+      ("lib/os/hal_mods/hal_leaf.aln" "lib/ssh_checked.aln"                               "hit"  "pass" "hit"  "pass" "pass")
+      ("lib/os/hal_mods/hal_leaf.aln" "lib/pki_mods/x509_name.aln"                         "hit"  "pass" "hit"  "pass" "pass")
+      ("lib/os/hal_mods/hal_leaf.aln" "bench/verify/acr/AcrQuicState.lean"                 "hit"  "pass" "hit"  "pass" "pass")
+      ("lib/os/hal_mods/hal_leaf.aln" "src/be/x64/xa_be_x64.aln"                          "pass" "pass" "pass" "pass" "pass")
+      ("lib/str.aln" "src/xa_comp.aln"                                                    "pass" "pass" "pass" "pass" "pass")
+      ("lib/os/net_proto_mods/net_tls_access.aln" "lib/os/net_mods/net_core.aln"           "pass" "pass" "pass" "pass" "pass")
+      ("lib/os/net_proto_mods/net_tls_native.aln" "tests/run_os_net_tls_native_test.aln"    "pass" "pass" "pass" "pass" "pass")
+      ("lib/os/net_proto_mods/net_tls_native.aln" "tests/fixtures/os_net_closures/tls_ok.aln" "pass" "pass" "pass" "pass" "pass")
+      ("lib/os/net_proto_mods/net_tls_native.aln" "tests/crypto/acr_tls_sansio_test.aln"    "pass" "pass" "hit"  "pass" "pass")
+      ("lib/os/vault_mods/vault_tls13.aln" "lib/os/vault_mods/vault_broker.aln"            "pass" "pass" "pass" "pass" "pass")
+      ("lib/os/hal_mods/hal_leaf.aln" "tests/run_pkg_test.aln"                            "pass" "pass" "pass" "pass" "pass")
+      ("tests/os/run_os_whole_proof_test.aln" "lib/crypto.aln"                            "pass" "pass" "hit"  "pass" "hit")
+      ("tests/os/run_os_whole_proof_test.aln" "tests/os/fs/run_os_fs_modularity_test.aln"  "pass" "pass" "pass" "pass" "pass")
+      ("tests/os/run_os_whole_proof_test.aln" "lib/os/fs_mods/fs_core.aln"                  "pass" "pass" "pass" "pass" "hit")
+      ("tests/run_os_whole_kernel_test.aln" "lib/crypto.aln"                             "pass" "pass" "hit"  "pass" "hit")
+      ("tests/os/run_os_whole_proof_test.aln" "lib/os/net_mods/net_core_state.aln"        "pass" "pass" "pass" "hit"  "pass")
+      ("lib/os/fs_mods/fs_core.aln" "lib/crypto.aln"                                     "pass" "hit"  "hit"  "pass" "pass")
+      ("src/xa_comp.aln" ""                                                            "pass" "pass" "pass" "pass" "hit")
+      ("lib/os/access.aln" ""                                                          "pass" "pass" "pass" "pass" "hit")
+      ("lib/os/net_mods/net_core_state.aln" ""                                          "pass" "pass" "pass" "hit"  "pass")))
+
+  ;; Run each row against a real Git unit using the caller's production audit.
+  (def- path-pair-loop ((git str) (dir str) (cases (list (list str))) (column i64)
+                        (audit (fn (str str str) str (!io !fs !fs-ro !exec !try)))) -> bool (!io !fs !fs-ro !exec !try)
+    (if (null cases) t
+      (let* ((row (car cases)) (a (car row)) (b (cadr row)))
+        (and (fixture-write git dir a "first fixture path\n")
+             (or (equal b "") (and (fixture-write git dir b "second fixture path\n")
+                                  (fixture-git git dir (list "commit" "-qm" "path pair"))))
+             (expect (funcall audit git dir "base") (at row (fx+ 2 column))
+                     (cat (if (equal b "") "dirty " "path pair ") a (if (equal b "") "" (cat " + " b))))
+             (fixture-git git dir (list "reset" "--hard" "base"))
+             (path-pair-loop git dir (cdr cases) column audit)))))
+
+  ;; Start all path-pair cases from the same empty tree.
+  (def path-pair-fixtures ((git str) (column i64) (audit (fn (str str str) str (!io !fs !fs-ro !exec !try)))) -> bool
+    (!io !fs !fs-ro !exec !try)
+    (sh/with-temp-dir "r4-osmod-path-pairs"
+      (lambda (dir)
+        (and (fixture-steps git dir '(("init" "-qb" "os") ("commit" "--allow-empty" "-qm" "empty base") ("tag" "base")))
+             (path-pair-loop git dir (path-pair-cases) column audit)))))
+
+  ;; Shared fixtures ctx against each suite's actual path and projection policy.
+  (def- same-file-fixture ((git str) (dir str) (domain str) (audit (fn (str str str) str (!io !fs !fs-ro !exec !try)))) -> bool
+    (!io !fs !fs-ro !exec !try)
+    (let* ((crypto "lib/crypto_fixture.aln") (src "src/fixture.aln") (mk "Makefile")
+           (rv "bench/verify/run_verify.aln")
+           (left "left:") (right "right:")
+           (middle "\nmiddle-a:\n\t@echo a\n\nmiddle-b:\n\t@echo b\n\n")
+           (base (cat left "\n\t@echo left" middle right "\n\t@echo right\n"))
+           (first (s/replace-all base "echo left" "echo ours"))
+           (last (s/replace-all base "echo right" "echo theirs"))
+           (base-rv "(def left () -> i64 0)\n\n;; one\n;; two\n;; three\n;; four\n\n(def right () -> i64 0)\n"))
+      (and (fixture-git git dir (list "init" "-qb" "os"))
+           (fixture-write git dir crypto base) (fixture-write git dir src base)
+           (fixture-write git dir mk base) (fixture-write git dir rv base-rv)
+           (fixture-steps git dir '(("commit" "-qm" "base") ("tag" "base") ("checkout" "-qb" "incoming")))
+           (fixture-write git dir crypto last) (fixture-write git dir src last) (fixture-write git dir mk last)
+           (fixture-write git dir rv (s/replace-all base-rv "right () -> i64 0" "right () -> i64 1"))
+           (fixture-steps git dir '(("commit" "-qm" "incoming") ("checkout" "os")))
+           (fixture-write git dir domain "domain\n")
+           (fixture-write git dir crypto first) (fixture-write git dir src first) (fixture-write git dir mk first)
+           (fixture-write git dir rv (s/replace-all base-rv "left () -> i64 0" "left () -> i64 1"))
+           ;; Keep these independent same-file changes out of the domain commit.
+           (fixture-git git dir (list "commit" "-qm" "domain" "--" domain))
+           (fixture-steps git dir '(("commit" "-qm" "left") ("tag" "left-tip") ("merge" "-q" "--no-edit" "incoming")))
+           (expect (funcall audit git dir "base") "pass" "clean same-file PR merge")
+           ;; Reverse the order as a hosting service does when merging a PR onto its base.
+           (fixture-steps git dir '(("checkout" "-qb" "pr-merge" "incoming") ("merge" "-q" "--no-ff" "--no-edit" "left-tip")))
+           (expect (funcall audit git dir "incoming") "pass" "synthetic PR merge")
+           (fixture-steps git dir '(("checkout" "os") ("checkout" "left-tip" "--" "lib/crypto_fixture.aln")
+                                    ("commit" "--amend" "-q" "--no-edit")))
+           (expect (funcall audit git dir "base") "hit" "take-ours discards one clean file")
+           (fixture-steps git dir '(("checkout" "os") ("reset" "--hard" "left-tip") ("merge" "-q" "-s" "ours" "--no-edit" "incoming")))
+           (expect (funcall audit git dir "base") "hit" "ours discards an auto-merged line"))))
+
+  ;; Pure upstream conflict resolutions use local ancestry even if later commits introduce OS work.
+  (def- conflict-fixture ((git str) (dir str) (domain str) (audit (fn (str str str) str (!io !fs !fs-ro !exec !try)))) -> bool
+    (!io !fs !fs-ro !exec !try)
+    (let ((crypto "lib/crypto_fixture.aln") (mk "Makefile") (ancestor-crypto "lib/crypto.aln"))
+      (and (fixture-git git dir (list "init" "-qb" "left"))
+           (fixture-write git dir crypto "base\n") (fixture-write git dir mk "all:\n\t@echo base\n")
+           (fixture-steps git dir '(("commit" "-qm" "base") ("tag" "base") ("checkout" "-qb" "right")))
+           (fixture-write git dir crypto "right\n") (fixture-write git dir mk "all:\n\t@echo right\n")
+           (fixture-steps git dir '(("commit" "-qm" "right") ("checkout" "left")))
+           (fixture-write git dir crypto "left\n") (fixture-write git dir mk "all:\n\t@echo left\n")
+           (fixture-steps git dir '(("commit" "-qm" "left") ("tag" "left-tip")))
+           (fx= (at (audit-git git dir (list "merge-tree" "--write-tree" "--no-messages" "left" "right")) 0) 1)
+           (fixture-git git dir (list "merge" "-q" "-Xours" "--no-edit" "right"))
+           (expect (funcall audit git dir "base") "pass" "upstream conflict")
+           (fixture-write git dir domain "later domain work\n")
+           (fixture-git git dir (list "commit" "-qm" "OS after upstream merge"))
+           (expect (funcall audit git dir "base") "pass" "upstream conflict before OS")
+           (fixture-steps git dir '(("reset" "--hard" "left-tip") ("checkout" "-qb" "os")))
+           (fixture-write git dir domain "domain in merge side\n")
+           (fixture-steps git dir '(("commit" "-qm" "domain") ("merge" "-q" "-Xours" "--no-edit" "right")))
+           (expect (funcall audit git dir "base") "hit" "conflict with OS parent")
+           (fixture-git git dir (list "reset" "--hard" "base"))
+           (fixture-write git dir ancestor-crypto "common crypto\n")
+           (fixture-git git dir (list "commit" "-qm" "common crypto"))
+           (fixture-write git dir domain "C_os\n")
+           (fixture-steps git dir '(("commit" "-qm" "C_os") ("checkout" "-qb" "crypto-right")))
+           (fixture-write git dir ancestor-crypto "right crypto\n")
+           (fixture-steps git dir '(("commit" "-qm" "right crypto") ("checkout" "os")))
+           (fixture-write git dir ancestor-crypto "left crypto\n")
+           (fixture-git git dir (list "commit" "-qm" "left crypto"))
+           (fx= (at (audit-git git dir (list "merge-tree" "--write-tree" "--no-messages" "os" "crypto-right")) 0) 1)
+           (fixture-git git dir (list "merge" "-q" "-Xours" "--no-edit" "crypto-right"))
+           (expect (funcall audit git dir "base") "pass" "T-ANCESTOR-CONFLICT"))))
+
+  ;; An amended tree stands in for manual changes made while creating a merge.
+  (def- evil-merge-fixture ((git str) (dir str) (domain str) (audit (fn (str str str) str (!io !fs !fs-ro !exec !try)))) -> bool
+    (!io !fs !fs-ro !exec !try)
+    (let ((crypto "lib/crypto_fixture.aln") (novel "lib/noise_fixture.aln"))
+      (and (fixture-git git dir (list "init" "-qb" "os"))
+           (fixture-write git dir crypto "base\n")
+           (fixture-steps git dir '(("commit" "-qm" "base") ("tag" "base")))
+           (fixture-write git dir domain "domain older than the fork\n")
+           (fixture-steps git dir '(("commit" "-qm" "domain") ("tag" "fork") ("checkout" "-qb" "left" "base")))
+           (fixture-write git dir "left" "left\n")
+           (fixture-steps git dir '(("commit" "-qm" "left") ("checkout" "-qb" "right" "base")))
+           (fixture-write git dir "right" "right\n")
+           (fixture-steps git dir '(("commit" "-qm" "right") ("checkout" "os") ("merge" "-q" "--no-edit" "left")))
+           (fixture-write git dir novel "novel in merge\n")
+           (fixture-git git dir (list "commit" "--amend" "-q" "--no-edit"))
+           (expect (funcall audit git dir "base") "hit" "new path with OS parent")
+           (fixture-steps git dir '(("reset" "--hard" "fork") ("cherry-pick" "left") ("merge" "-q" "--no-edit" "right")))
+           (expect (funcall audit git dir "base") "pass" "clean cherry-pick and merge")
+           (fixture-steps git dir '(("reset" "--hard" "fork") ("checkout" "-qb" "later-fork") ("cherry-pick" "right")
+                                    ("checkout" "os") ("cherry-pick" "left") ("merge" "-q" "--no-edit" "later-fork")))
+           (fixture-git git dir (list "tag" "merged-fork"))
+           (fixture-write git dir novel "novel path after the fork\n")
+           (fixture-git git dir (list "commit" "--amend" "-q" "--no-edit"))
+           (expect (funcall audit git dir "base") "hit" "new path with OS older than fork")
+           (fixture-git git dir (list "reset" "--hard" "merged-fork"))
+           (fixture-git git dir (list "rm" "-q" "--" crypto))
+           (fixture-git git dir (list "commit" "--amend" "-q" "--no-edit"))
+           (expect (funcall audit git dir "base") "hit" "merge deletion with OS older than fork")
+           (fixture-steps git dir '(("checkout" "left") ("merge" "-q" "--no-edit" "right")))
+           (fixture-write git dir crypto "novel edit\n")
+           (fixture-git git dir (list "commit" "--amend" "-q" "--no-edit"))
+           (expect (funcall audit git dir "base") "pass" "non-automatic edit without OS work")
+           (sh/mkdir-p (sh/dirname (sh/path-join dir domain)))
+           (sh/write-atomic (sh/path-join dir domain) "dirty domain later\n" 420)
+           (expect (funcall audit git dir "base") "pass" "upstream manual crypto merge before dirty OS")
+           (fixture-steps git dir (list (list "add" "--" domain) (list "commit" "-qm" "domain later")))
+           (expect (funcall audit git dir "base") "pass" "upstream manual crypto merge before later OS commit"))))
+
+  ;; Both best bases of a criss-cross and the accumulated bases of an octopus are real commits.
+  (def- multibase-fixture ((git str) (dir str) (domain str) (audit (fn (str str str) str (!io !fs !fs-ro !exec !try)))) -> bool
+    (!io !fs !fs-ro !exec !try)
+    (let ((crypto "lib/crypto_fixture.aln"))
+      (and (fixture-git git dir (list "init" "-qb" "left"))
+           (fixture-write git dir crypto "base\n")
+           (fixture-steps git dir '(("commit" "-qm" "base") ("tag" "base") ("checkout" "-qb" "right")))
+           (fixture-write git dir crypto "right\n")
+           (fixture-steps git dir '(("commit" "-qm" "right") ("tag" "right-tip") ("checkout" "left")))
+           (fixture-write git dir domain "left\n")
+           (fixture-steps git dir '(("commit" "-qm" "left") ("tag" "left-tip") ("merge" "-q" "--no-edit" "right-tip")
+                                    ("checkout" "right") ("merge" "-q" "--no-ff" "--no-edit" "left-tip")))
+           (fixture-write git dir crypto "criss-cross second right edit\n")
+           (fixture-steps git dir '(("commit" "-qm" "second right") ("checkout" "left")))
+           (fixture-write git dir domain "criss-cross second left edit\n")
+           (fixture-steps git dir '(("commit" "-qm" "second left") ("merge" "-q" "--no-edit" "right")))
+           (expect (funcall audit git dir "base") "pass" "clean criss-cross")
+           (fixture-steps git dir '(("checkout" "-qb" "oct-a" "base")))
+           (fixture-write git dir "oct-a" "oct-a\n")
+           (fixture-steps git dir '(("commit" "-qm" "oct-a") ("checkout" "-qb" "oct-b" "right-tip")))
+           (fixture-write git dir crypto "oct-b\n")
+           (fixture-steps git dir '(("commit" "-qm" "oct-b") ("checkout" "-qb" "oct-c" "right-tip")))
+           (fixture-write git dir "oct-c" "oct-c\n")
+           (fixture-steps git dir '(("commit" "-qm" "oct-c") ("checkout" "-qb" "oct-d" "right-tip")))
+           (fixture-write git dir "oct-d" "oct-d\n")
+           (fixture-steps git dir '(("commit" "-qm" "oct-d") ("checkout" "-qb" "os" "right-tip")))
+           (fixture-write git dir domain "octopus domain\n")
+           (fixture-steps git dir '(("commit" "-qm" "domain") ("tag" "os-tip")
+                                    ("merge" "-q" "--no-edit" "oct-a" "oct-b")))
+           (expect (funcall audit git dir "base") "pass" "staggered three-parent octopus")
+           (fixture-steps git dir '(("reset" "--hard" "os-tip") ("merge" "-q" "--no-edit" "oct-a" "oct-b" "oct-c")))
+           (expect (funcall audit git dir "base") "pass" "staggered four-parent octopus")
+           (fixture-steps git dir '(("reset" "--hard" "os-tip") ("merge" "-q" "--no-edit" "oct-a" "oct-b" "oct-c" "oct-d")))
+           (expect (funcall audit git dir "base") "pass" "staggered five-parent octopus")
+           (packed-fixture git dir audit)
+           (fixture-steps git dir '(("reset" "--hard" "os-tip") ("merge" "-q" "-s" "ours" "--no-edit" "oct-a" "oct-b")))
+           (expect (funcall audit git dir "base") "hit" "evil three-parent octopus")
+           (fixture-steps git dir '(("reset" "--hard" "os-tip") ("merge" "-q" "-s" "ours" "--no-edit" "oct-a" "oct-b" "oct-c" "oct-d")))
+           (expect (funcall audit git dir "base") "hit" "evil five-parent octopus"))))
+
+  ;; Count packed and loose objects and compare fsck before and after a
+  ;; five-parent reconstruction with a read-only source object directory.
+  (def- packed-fixture ((git str) (dir str) (audit (fn (str str str) str (!io !fs !fs-ro !exec !try)))) -> bool
+    (!io !fs !fs-ro !exec !try)
+    (let ((objects (sh/path-join dir ".git/objects")) (fsck (list "fsck" "--dangling")) (count (list "count-objects" "-v")))
+      (and (fixture-git git dir (list "repack" "-ad"))
+           (let ((before (audit-git git dir fsck)) (counts (audit-git git dir count)))
+             (and (fx= (at before 0) 0) (fx= (at counts 0) 0)
+                  (fx= (at (sh/exec-cmd (list "chmod" "-R" "a-w" objects) "") 0) 0)
+                  (expect (funcall audit git dir "base") "pass" "packed five-parent merge with read-only objects")
+                  (equal before (audit-git git dir fsck))
+                  (equal counts (audit-git git dir count))
+                  (fx= (at (sh/exec-cmd (list "chmod" "-R" "u+w" objects) "") 0) 0))))))
+
+  ;; Reconstruction must recognize a rename even when local config disables it.
+  (def- rename-fixture ((git str) (dir str) (domain str) (audit (fn (str str str) str (!io !fs !fs-ro !exec !try)))) -> bool
+    (!io !fs !fs-ro !exec !try)
+    (let* ((old "lib/crypto_fixture.aln") (new "lib/crypto_renamed.aln")
+           (base "one\ntwo\nthree\nfour\nfive\nsix\n"))
+      (and (fixture-git git dir (list "init" "-qb" "os"))
+           (fixture-write git dir old base)
+           (fixture-steps git dir '(("commit" "-qm" "base") ("tag" "base") ("checkout" "-qb" "upstream")))
+           (fixture-write git dir old (cat base "upstream edit\n"))
+           (fixture-steps git dir '(("commit" "-qm" "edit") ("checkout" "os")))
+           (fixture-write git dir domain "domain\n")
+           (fixture-git git dir (list "commit" "-qm" "domain"))
+           (fixture-git git dir (list "mv" old new))
+           (fixture-steps git dir '(("commit" "-qm" "rename") ("merge" "-q" "--no-edit" "upstream")
+                                    ("config" "merge.renames" "false")))
+           (expect (funcall audit git dir "base") "pass" "clean rename and edit with local merge.renames=false"))))
+
+  ;; A local ours driver can discard an incoming edit in the real merge.
+  ;; The isolated reconstruction must still detect the discarded crypto edit.
+  (def- driver-fixture ((git str) (dir str) (domain str) (audit (fn (str str str) str (!io !fs !fs-ro !exec !try)))) -> bool
+    (!io !fs !fs-ro !exec !try)
+    (let* ((crypto "lib/crypto.aln") (base "first\n\none\ntwo\nthree\n\nlast\n")
+           (left (s/replace-all base "first" "ours")) (right (s/replace-all base "last" "upstream")))
+      (and (fixture-steps git dir '(("init" "-qb" "os") ("config" "merge.ours.driver" "true")))
+           (fixture-write git dir ".gitattributes" "lib/crypto.aln merge=ours\n")
+           (fixture-write git dir crypto base)
+           (fixture-steps git dir '(("commit" "-qm" "base") ("tag" "base") ("checkout" "-qb" "upstream")))
+           (fixture-write git dir crypto right)
+           (fixture-steps git dir '(("commit" "-qm" "upstream crypto") ("checkout" "os")))
+           (fixture-write git dir crypto left)
+           (fixture-git git dir (list "commit" "-qm" "local crypto"))
+           (fixture-write git dir domain "domain\n")
+           (fixture-steps git dir '(("commit" "-qm" "local domain") ("merge" "-q" "--no-edit" "upstream")))
+           (equal (read-file (sh/path-join dir crypto)) left)
+           (expect (funcall audit git dir "base") "hit" "custom ours driver discarded incoming crypto"))))
+
+  ;; Unrelated parent roots still supply domain evidence even when the
+  ;; selected base already includes the domain parent's entire history.
+  (def- unrelated-fixture ((git str) (dir str) (domain str) (audit (fn (str str str) str (!io !fs !fs-ro !exec !try)))) -> bool
+    (!io !fs !fs-ro !exec !try)
+    (and (fixture-git git dir (list "init" "-qb" "os"))
+         (fixture-write git dir domain "domain\n")
+         (fixture-steps git dir '(("commit" "-qm" "domain root") ("tag" "base")
+                                  ("checkout" "--orphan" "upstream") ("rm" "-rf" ".")))
+         (fixture-write git dir "lib/crypto.aln" "upstream crypto\n")
+         (fixture-steps git dir '(("commit" "-qm" "unrelated upstream") ("checkout" "os")
+                                  ("merge" "-q" "--no-edit" "--allow-unrelated-histories" "upstream")))
+         (expect (funcall audit git dir "base") "pass" "clean merge of unrelated roots")
+         (fixture-steps git dir '(("reset" "--hard" "base")
+                                  ("merge" "-q" "-s" "ours" "--allow-unrelated-histories" "--no-edit" "upstream")))
+         (expect (funcall audit git dir "base") "hit" "ours merge of unrelated roots")))
+
+  ;; A broken parent must yield a reconstruction error instead of a clean unit.
+  (def- merge-error-fixture ((git str) (dir str)) -> bool (!io !exec)
+    (and (fixture-git git dir (list "init" "-qb" "os"))
+         (fixture-git git dir (list "commit" "--allow-empty" "-qm" "base"))
+         (let* ((head (s/trim (at (audit-git git dir (list "rev-parse" "HEAD")) 1)))
+                (parents (list head "0000000000000000000000000000000000000000"))
+                (r (prepare-merge (list git dir) head parents (map))))
+           (s/starts-with (at r 0) "git merge-tree failed:"))))
+
+  ;; Test the fail-closed parser with malformed frames, fake IDs and incomplete records.
+  (def- malformed-log-fixture () -> bool
+    (let* ((z (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) 0))) (oid "0123456789abcdef0123456789abcdef01234567")
+           (header (cat z oid " " oid z))
+           (row (cat "\n:100644 100644 " oid " " oid " M" z)))
+      (and (not (equal (at (parse-log (cat "stray" z)) 0) ""))
+           (not (equal (at (parse-log (cat z "bogus " z)) 0) ""))
+           (not (equal (at (parse-log (cat header row)) 0) ""))
+           (not (equal (at (parse-log (cat header "\n:100644 100644 bad-blob " oid " M" z "lib/crypto" z)) 0) ""))
+           (not (equal (at (parse-log (cat header "\n:100644 100644 " oid " bad-blob M" z "lib/crypto" z)) 0) ""))
+           (not (equal (at (parse-log (cat header row "lib/crypto")) 0) ""))
+           (equal (at (parse-log (cat header row "lib/crypto name\n" z)) 0) ""))))
+
+  ;; Name a fixture whose setup or assertions failed.
+  (def- fixture-check ((ok bool) (label str)) -> bool !io
+    (expect (if ok "pass" "error") "pass" label))
+
+  ;; Run each merge shape against the actual suite classifier.
+  (def merge-fixtures ((git str) (domain str) (audit (fn (str str str) str (!io !fs !fs-ro !exec !try)))) -> bool
+    (!io !fs !fs-ro !exec !try)
+    (and (fixture-check (malformed-log-fixture) "malformed raw log framing")
+         (fixture-check (sh/with-temp-dir "r4-osmod-same-file" (lambda (d) (same-file-fixture git d domain audit))) "same-file setup")
+         (fixture-check (sh/with-temp-dir "r4-osmod-conflict" (lambda (d) (conflict-fixture git d domain audit))) "conflict setup")
+         (fixture-check (sh/with-temp-dir "r4-osmod-evil" (lambda (d) (evil-merge-fixture git d domain audit))) "merge amendment setup")
+         (fixture-check (sh/with-temp-dir "r4-osmod-multibase" (lambda (d) (multibase-fixture git d domain audit))) "multibase setup")
+         (fixture-check (sh/with-temp-dir "r4-osmod-rename" (lambda (d) (rename-fixture git d domain audit))) "rename setup")
+         (fixture-check (sh/with-temp-dir "r4-osmod-driver" (lambda (d) (driver-fixture git d domain audit))) "merge driver setup")
+         (fixture-check (sh/with-temp-dir "r4-osmod-unrelated" (lambda (d) (unrelated-fixture git d domain audit))) "unrelated roots setup")
+         (fixture-check (sh/with-temp-dir "r4-osmod-merge-error" (lambda (d) (merge-error-fixture git d))) "merge error handling")))
+  ;; Snapshot the canary's live repository metadata before running the child.
+  (def- canary-state ((dir str)) -> (list str) (!fs-ro !try)
+    (list (read-file (sh/path-join dir "HEAD"))
+          (read-file (sh/path-join dir "config"))
+          (read-file (sh/path-join dir "index"))
+          (read-file (sh/path-join dir "refs/heads/canary"))))
+
+  ;; Run the fixture wrapper in a fresh process with Git directing it at a
+  ;; separate canary. The child must initialize, stage and commit in its target.
+  (def isolation-fixture ((git str) (root str) (dir str)) -> bool (!io !fs !fs-ro !exec !try)
+    (let* ((canary (sh/path-join dir "canary"))
+           (repo (sh/path-join dir "repo"))
+           (script (sh/path-join dir "probe.aln"))
+           (dot (sh/path-join canary ".git"))
+           (driver (cat "(import os_git_audit :as ga)\n"
+                        "(def xa-cli-main () -> i64 (!io !fs !exec !try)\n"
+                        "  (let ((git (at (sys-argv) 1)) (dir (at (sys-argv) 2)))\n"
+                        "    (if (and (ga/fixture-git git dir (list \"init\" \"-qb\" \"target\"))\n"
+                        "             (ga/fixture-write git dir \"target.txt\" \"target\")\n"
+                        "             (ga/fixture-git git dir (list \"commit\" \"-qm\" \"target\"))) 0 1)))\n")))
+      (and (sh/mkdir-p canary) (sh/mkdir-p repo)
+           (fixture-git git canary (list "init" "-qb" "canary"))
+           (fixture-write git canary "sentinel" "sentinel")
+           (fixture-git git canary (list "commit" "-qm" "canary"))
+           (sh/write-atomic script driver 420)
+           (let* ((before (canary-state dot))
+                  (r (sh/exec-cmd
+                       (list "/usr/bin/env" (cat "GIT_DIR=" dot) (cat "GIT_WORK_TREE=" canary)
+                             (cat "GIT_INDEX_FILE=" (sh/path-join dot "index")) (cat "GIT_COMMON_DIR=" dot)
+                             (cat "GIT_OBJECT_DIRECTORY=" (sh/path-join dot "objects"))
+                             (cat "GIT_ALTERNATE_OBJECT_DIRECTORIES=" (sh/path-join dot "objects")) "GIT_PREFIX=canary/"
+                             "GIT_CONFIG_PARAMETERS='core.logAllRefUpdates'='false'"
+                             (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
+                             "--lib-dir" (sh/path-join root "tests/os")
+                             script git repo) "")))
+             (and (fixture-check (fx= (at r 0) 0) (cat "canary child: " (at r 2)))
+                  (fixture-check (equal before (canary-state dot)) "canary repository metadata")
+                  (fixture-git git repo (list "reflog" "exists" "refs/heads/target"))
+                  (fixture-git git repo (list "cat-file" "-e" "HEAD:target.txt")))))))
+)
