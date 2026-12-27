@@ -12,8 +12,9 @@
 ;; watch: xa-air-opt-par-any-loop-opt-p f68c59b552953094
 ;; watch: xa-air-wproof-certify-fns-opt d69662f0c5ff50f7
 ;; watch: xa-air-wproof-certify-core e9263338a296b747
-;; watch: xa-air-u64-rcc-attach-dk aa4bb291aa71881a
-;; watch: xa-air-u64r-mod-scan 20967cff5e224ec6
+;; watch: xa-air-u64-rcc-attach-dk 0dab5b0453222a7e
+;; watch: xa-air-u64r-mod-scan e6fde26815ca7f6c
+;; watch: xa-air-u64pre-collect-b0 ad8ea4660108b969
 ;; watch: xa-air-opt-hl-fns-loop-sb ba927e14d85884ca
 ;; watch: xa-air-opt-hl-par-chunk 38896d78fdc7129f
 ;; watch: xa-air-wproof-l-check-pre-ipa aaba00984bc0ed9b
@@ -56,10 +57,13 @@
       (xawb-parts-loop (cdr p) data-kinds mod-data no-sb2-p no-l-inl-p o2-opt
         (xa-rev-prepend (xa-air-opt-hl-fns-opts-on-sb-ipa (reverse (car p)) data-kinds mod-data 24 2000 nil no-sb2-p no-l-inl-p t o2-opt) acc)))))
 
-;; Stand-in for the whole-module call, with the same parameters. At -Os only three steps look beyond one function, and each
-;; is sound without seeing every caller: read-only summaries reject unknown callees, a witness twin serves only the calls that
-;; were rewritten to it, and straight-line inlining copies a visible body. The -O1 and -O2 module passes are not reviewed for
-;; this, so they are refused.
+;; Stand-in for the whole-module call, with the same parameters. At -Os only three steps use facts from beyond one function,
+;; and each is sound without seeing every caller: read-only summaries reject unknown callees, a witness twin serves only
+;; the calls that were rewritten to it, and straight-line inlining copies a visible body. The unboxed-u64 analyzer also
+;; scans a part and now reaches its block-0 loop candidates in more modules. Both that collector and the closed-world
+;; calling convention require "mod-local", which xawb-open-fn has removed, so a part attaches no caller facts and the
+;; block-0 preheader keeps only what one function proves. The -O1 and -O2 module passes are not reviewed for this, so
+;; they are refused.
 (def- xawb-hl-parts (fns data-kinds mod-data (min-n i64) (min-w i64) on-p no-sb2-p no-l-inl-p no-ipa-p o2-opt)
   (cond
     ((or on-p (fx< (xa-list-len fns) (fx* 16 (xawb-part-size))))

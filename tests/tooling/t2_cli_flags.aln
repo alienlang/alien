@@ -2954,6 +2954,7 @@
 (def- hyg-seed-tree ((root str) (repo str)) -> bool (!fs !try)
   (let ((files (list "Makefile" "tools/xa_run_tests.aln" "bench/verify/run_verify.aln" "tests/crypto/run_verify_crypto.aln"
                      ".github/workflows/multi-target.yml" "tools/ci/multi-target.yml" ".github/workflows/windows-acr.yml"
+                     ".github/workflows/windows-host.yml" "tests/multi_target/platforms/win64_host_live.aln"
                      "tests/web/run_web_tests.aln" "tests/browser/run_browser_tests.aln" "tests/mvc/run_mvc_tests.aln"
                      "tests/audio_rt/run_audio_rt_tests.aln" "tests/media/run_media_tests.aln"
                      "tests/multi_target/toolchain/compiler_concat_test.aln" "tests/multi_target/platforms/phase2b_apple_test.aln"
@@ -3208,6 +3209,50 @@
            (cat "cp " a64 " tests/r_away; sed 's|(bin-step \"t01_basic_ping_pong\" \"O1\"|(bin-step \"win64_fiber_abi\" \"O1\" nil w2 60) &|' tests/r_away > " a64)
            (cat "mv tests/r_away " a64) "names unregistered or Windows-only fixture(s): win64_fiber_abi" ""))))
 
+;; A fault made by the sed script edit in the Windows host workflow, which only the hygiene gate checks.
+(def- hyg-host-fault ((name str) (edit str) (want str)) -> (vec str)
+  (let ((yml ".github/workflows/windows-host.yml"))
+    (vec name (cat "cp " yml " tests/host_away; sed '" edit "' tests/host_away > " yml) (cat "mv tests/host_away " yml) want "")))
+
+;; Faults in the native Windows host workflow. Its runner is not a _test.aln, so every way of losing the
+;; build, a trigger or the run and its result gate needs its own fault here.
+(def- hyg-host-yml-faults () -> (list (vec str))
+  (let ((yml ".github/workflows/windows-host.yml: must "))
+    (list
+      (hyg-host-fault "host workflow on another branch" "s|win-host-live-\\*|main|"
+        (cat yml "run on win-host-live-* branches exactly once"))
+      (hyg-host-fault "host workflow without a manual run" "/workflow_dispatch:/d"
+        (cat yml "allow a manual run exactly once"))
+      (hyg-host-fault "host cross-build commented out" "s|make NO_CACHE=1 windows-host|# &|"
+        (cat yml "run make NO_CACHE=1 windows-host exactly once"))
+      (hyg-host-fault "hidden host manifest left out of the bundle" "/include-hidden-files/d"
+        (cat yml "keep the hidden host manifest in the bundle exactly once"))
+      (hyg-host-fault "host tools linked by one linker" "s|linker: \\[msvc, lld\\]|linker: [msvc]|"
+        (cat yml "link the tools with both linkers exactly once"))
+      (hyg-host-fault "host runner built from another file"
+        "s|tests/multi_target/platforms/win64_host_live.aln|tests/multi_target/platforms/win64_native_host_test.aln|"
+        (cat yml "build win64_host_live exactly once as the live runner"))
+      (hyg-host-fault "host run selects a different executable" "s|stage/win64_host_live.exe|stage/other.exe|"
+        (cat yml "select the live runner executable exactly once"))
+      (hyg-host-fault "host runner built but never run" "/\\$process.Start()/d"
+        (cat yml "run the live runner exactly once"))
+      (hyg-host-fault "host run ignores a bad exit or stderr" "/\\$stderrBytes -ne 0/d"
+        (cat yml "reject nonzero exit status and stderr exactly once"))
+      (hyg-host-fault "host run accepts a missing or non-final summary" "/\\$last -lt 0/d"
+        (cat yml "require the exact summary on the last line exactly once"))
+      (hyg-host-fault "host run accepts a summary without matching records" "/\\$passes -eq \\$expected/d"
+        (cat yml "reconcile the exact pass and self-check counts exactly once"))
+      (hyg-host-fault "host run no longer checks the real log" "/Test-LiveLog \\$lines \\$stderrBytes \\$code 43/d"
+        (cat yml "require the real log to account for all 43 cases exactly once"))
+      (hyg-host-fault "host run reports success after a bad log" "/throw .*Native host suite failed/d"
+        (cat yml "throw when the real log fails the gate exactly once"))
+      (vec "missing Windows host workflow" "mv .github/workflows/windows-host.yml tests/host_away"
+           "mv tests/host_away .github/workflows/windows-host.yml"
+           ".github/workflows/windows-host.yml: missing, unreadable or not a regular file" "")
+      (vec "missing Windows host runner" "mv tests/multi_target/platforms/win64_host_live.aln tests/host_away"
+           "mv tests/host_away tests/multi_target/platforms/win64_host_live.aln"
+           "tests/multi_target/platforms/win64_host_live.aln: missing or not a regular file" ""))))
+
 ;; Links above the fixture folders. Only checkers from another tree can get this far, because alien-run refuses to load
 ;; a script through a link.
 (def- hyg-acr-top-faults () -> (list (vec str))
@@ -3280,12 +3325,13 @@
 ;; Verify that the hygiene gate and the runner preflight reject every fault in the ACR fixture folders, and accept the
 ;; tree again once the faults are gone.
 (def- run-hygiene-acr-folder-checks (repo cmd plan env-base fail) -> i64 (!io !fs-ro !fs !exec !try)
-  (let* ((faults (append (hyg-acr-faults) (append (hyg-acr-list-faults) (hyg-acr-yml-faults))))
+  (let* ((faults (append (hyg-acr-faults)
+                            (append (hyg-acr-list-faults) (append (hyg-acr-yml-faults) (hyg-host-yml-faults)))))
          (trusted (list (car cmd) "--lib-dir" (nth 2 cmd) (sh/path-join (nth 4 cmd) "run-acr-darwin-tests.aln") "--list"))
          (bad (hyg-acr-fault-loop repo cmd trusted env-base (hyg-acr-top-faults)
                 (reverse (hyg-acr-fault-loop repo cmd plan env-base faults nil))))
          (f1 (chk (null bad)
-                  (cat "ACR hygiene and runner preflight reject " (str (fx+ (length faults) (length (hyg-acr-top-faults)))) " fixture folder faults"
+                  (cat "ACR and Windows host hygiene and runner preflight reject " (str (fx+ (length faults) (length (hyg-acr-top-faults)))) " fixture folder and workflow faults"
                        (if (null bad) "" (cat "; missed: " (string-join bad ", ")))) fail))
          (list-ok (hyg-acr-locked-p repo cmd plan env-base "000" "tests/acr/ets: cannot list directory (errno 13)"
                     "tests/acr/ets: cannot list directory (errno 13)"))
