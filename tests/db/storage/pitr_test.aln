@@ -652,6 +652,16 @@
                      (err-has-p (pitr/pitr-replay-wal-tail base-snap tail3-bs
                                   (pitr/PitrTargetTs 9999))
                                 "recovery target not reached")))
+         ;; pitr-replay-wal-tail fails closed when target-lsn precedes base-snap's LSN (both non-empty and empty tail).
+         (base-lsn (st/dbsnap-lsn base-snap))
+         (ok-before-lsn (chk "wal-tail-target-lsn-before-base-fails"
+                          (err-has-p (pitr/pitr-replay-wal-tail base-snap tail3-bs
+                                       (pitr/PitrTargetLsn (fx- base-lsn 1)))
+                                     "target-lsn precedes base-lsn")))
+         (ok-empty-before-lsn (chk "empty-wal-tail-target-lsn-before-base-fails"
+                                (err-has-p (pitr/pitr-replay-wal-tail base-snap (sub tail3-bs 0 40)
+                                             (pitr/PitrTargetLsn (fx- base-lsn 1)))
+                                           "target-lsn precedes base-lsn")))
          ;; L-3a: Crash between seg_2.apws write and archive.apia update -> idempotent retry succeeds cleanly.
          (_s1 (archive-seg-ok arch-dir uuid 1 1 (list (cdr p1))))
          (seg2-pr (match (pitr/pitr-encode-wal-seg uuid 1 2 (list (cdr p2)))
@@ -671,7 +681,7 @@
          (ok-l3-diff (chk "L3-different-bytes-seg-fails-closed"
                        (err-has-p (pitr/pitr-archive-wal-seg arch-dir uuid (car seg3-pr) (cdr seg3-pr))
                                   "already exists"))))
-    (and ok-m1a ok-m1b ok-l1-lsn ok-l1-ts ok-l3-idem ok-l3-diff)))
+    (and ok-m1a ok-m1b ok-l1-lsn ok-l1-ts ok-before-lsn ok-empty-before-lsn ok-l3-idem ok-l3-diff)))
 
 ;; Verify H4 (file-byte-size crash on stray ckpt.1.adbc + wal.1.adbw), P3 (prune low-water mark),
 ;; M1 (archive-checked WAL vacuum), and M2 (PitrTargetTs inside coarse archive segment fails closed).
