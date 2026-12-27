@@ -76,12 +76,12 @@
        (if (and (f64> rb# (f64/ 2.2250738585072014e-308 (f64* 50.0 2.220446049250313e-16))) (f64> fl# e1#)) fl# e1#)))
 
   ;; Weighted |f - mean| of one node pair (inlined, branchless, zero boxing).
-  (defmacro dev2-m (w f1 f2 mean)
-    `(let ((m# ,mean)) (f64* ,w (f64+ (absf-m (f64- ,f1 m#)) (absf-m (f64- ,f2 m#))))))
+  (defmacro dev2-m (mag w f1 f2 mean)
+    `(let ((m# ,mean)) (f64* ,w (f64+ (,mag (f64- ,f1 m#)) (,mag (f64- ,f2 m#))))))
 
-  ;; Accumulates the 15-point GK15 value and QUADPACK error from 15 unboxed sample values into heap record dst,
-  ;; writing directly into h so loops hoist writability via pwf and using balanced trees to hide FP add latency.
-  (defmacro gk15-finish! (h dst a b hw dh fc a0 b0 a1 b1 a2 b2 a3 b3 a4 b4 a5 b5 a6 b6)
+  ;; Reduces unboxed samples into a heap record using balanced sums. The packed path skips the deviation
+  ;; reduction when the scaled Gauss-Kronrod difference is zero and reuses its input on the safe fallback.
+  (defmacro gk15-finish! (mag packed fallback h dst a b hw dh fc a0 b0 a1 b1 a2 b2 a3 b3 a4 b4 a5 b5 a6 b6)
     `(let* ((resk# (f64+ (f64+ (f64+ (f64* ,fc 0.209482141084727828012999174891714)
                                      (f64* 0.022935322010529224963732008058970 (f64+ ,a0 ,b0)))
                                (f64+ (f64* 0.063092092629978553290700663189204 (f64+ ,a1 ,b1))
@@ -94,36 +94,37 @@
                                (f64* 0.129484966168869693270611432679082 (f64+ ,a1 ,b1)))
                          (f64+ (f64* 0.279705391489276667901467771423780 (f64+ ,a3 ,b3))
                                (f64* 0.381830050505118944950369775488975 (f64+ ,a5 ,b5)))))
-            (resabs# (f64+ (f64+ (f64+ (absf-m (f64* ,fc 0.209482141084727828012999174891714))
-                                       (f64* 0.022935322010529224963732008058970 (f64+ (absf-m ,a0) (absf-m ,b0))))
-                                 (f64+ (f64* 0.063092092629978553290700663189204 (f64+ (absf-m ,a1) (absf-m ,b1)))
-                                       (f64* 0.104790010322250183839876322541518 (f64+ (absf-m ,a2) (absf-m ,b2)))))
-                           (f64+ (f64+ (f64* 0.140653259715525918745189590510238 (f64+ (absf-m ,a3) (absf-m ,b3)))
-                                       (f64* 0.169004726639267902826583426598550 (f64+ (absf-m ,a4) (absf-m ,b4))))
-                                 (f64+ (f64* 0.190350578064785409913256402421014 (f64+ (absf-m ,a5) (absf-m ,b5)))
-                                       (f64* 0.204432940075298892414161999234649 (f64+ (absf-m ,a6) (absf-m ,b6)))))))
+            (resabs# (f64+ (f64+ (f64+ (,mag (f64* ,fc 0.209482141084727828012999174891714))
+                                       (f64* 0.022935322010529224963732008058970 (f64+ (,mag ,a0) (,mag ,b0))))
+                                 (f64+ (f64* 0.063092092629978553290700663189204 (f64+ (,mag ,a1) (,mag ,b1)))
+                                       (f64* 0.104790010322250183839876322541518 (f64+ (,mag ,a2) (,mag ,b2)))))
+                           (f64+ (f64+ (f64* 0.140653259715525918745189590510238 (f64+ (,mag ,a3) (,mag ,b3)))
+                                       (f64* 0.169004726639267902826583426598550 (f64+ (,mag ,a4) (,mag ,b4))))
+                                 (f64+ (f64* 0.190350578064785409913256402421014 (f64+ (,mag ,a5) (,mag ,b5)))
+                                       (f64* 0.204432940075298892414161999234649 (f64+ (,mag ,a6) (,mag ,b6)))))))
             (mean# (f64* resk# 0.5))
-            (asc# (f64+ (f64+ (f64+ (f64* 0.209482141084727828012999174891714 (absf-m (f64- ,fc mean#)))
-                                    (dev2-m 0.022935322010529224963732008058970 ,a0 ,b0 mean#))
-                              (f64+ (dev2-m 0.063092092629978553290700663189204 ,a1 ,b1 mean#)
-                                    (dev2-m 0.104790010322250183839876322541518 ,a2 ,b2 mean#)))
-                        (f64+ (f64+ (dev2-m 0.140653259715525918745189590510238 ,a3 ,b3 mean#)
-                                    (dev2-m 0.169004726639267902826583426598550 ,a4 ,b4 mean#))
-                              (f64+ (dev2-m 0.190350578064785409913256402421014 ,a5 ,b5 mean#)
-                                    (dev2-m 0.204432940075298892414161999234649 ,a6 ,b6 mean#)))))
+            (err0# (,mag (f64* (f64- resk# resg#) ,hw)))
+            (asc# (if (and ,packed (f64= err0# 0.0)) 0.0
+                    (f64+ (f64+ (f64+ (f64* 0.209482141084727828012999174891714 (,mag (f64- ,fc mean#)))
+                                    (dev2-m ,mag 0.022935322010529224963732008058970 ,a0 ,b0 mean#))
+                              (f64+ (dev2-m ,mag 0.063092092629978553290700663189204 ,a1 ,b1 mean#)
+                                    (dev2-m ,mag 0.104790010322250183839876322541518 ,a2 ,b2 mean#)))
+                        (f64+ (f64+ (dev2-m ,mag 0.140653259715525918745189590510238 ,a3 ,b3 mean#)
+                                    (dev2-m ,mag 0.169004726639267902826583426598550 ,a4 ,b4 mean#))
+                              (f64+ (dev2-m ,mag 0.190350578064785409913256402421014 ,a5 ,b5 mean#)
+                                    (dev2-m ,mag 0.204432940075298892414161999234649 ,a6 ,b6 mean#))))))
             (k# (fxshl ,dst 2))
             (v# (f64* resk# ,hw))
-            (e# (qk-err-m (absf-m (f64* (f64- resk# resg#) ,hw)) (f64* ,dh asc#) (f64* ,dh resabs#))))
+            (e# (qk-err-m err0# (f64* ,dh asc#) (f64* ,dh resabs#))))
        (if (and (not (f64< ,dh 1.0e-300))
-                (or (and (not (f64< resabs# 1.0e-288)) (not (f64< (absf-m resk#) 1.0e-288)))
+                (or (and (not (f64< resabs# 1.0e-288)) (not (f64< (,mag resk#) 1.0e-288)))
                     (and (f64= ,fc 0.0) (f64= ,a0 0.0) (f64= ,b0 0.0) (f64= ,a1 0.0) (f64= ,b1 0.0)
                          (f64= ,a2 0.0) (f64= ,b2 0.0) (f64= ,a3 0.0) (f64= ,b3 0.0) (f64= ,a4 0.0)
                          (f64= ,b4 0.0) (f64= ,a5 0.0) (f64= ,b5 0.0) (f64= ,a6 0.0) (f64= ,b6 0.0)))
                 (fin? v#) (fin? e#))
          (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set ,h k# ,a) (fx+ k# 1) ,b) (fx+ k# 2) v#) (fx+ k# 3) e#)
-         (let* ((ys# (f64-vec-from-list (list ,fc ,a0 ,b0 ,a1 ,b1 ,a2 ,b2 ,a3 ,b3 ,a4 ,b4 ,a5 ,b5 ,a6 ,b6)))
-                (ve# (gk15-panel-safe ys# 0 ,a ,b)))
-           (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set ,h k# ,a) (fx+ k# 1) ,b) (fx+ k# 2) (car ve#)) (fx+ k# 3) (cdr ve#))))))
+         (mv-let (v# e#) ,fallback
+           (hset ,h ,dst ,a ,b v# e#)))))
 
   ;; Inline 15-point GK15 reduction from ys[off..off+14] directly into h[dst] (hoists pwf in enclosing loop).
   (defmacro gk15-from-ys-inline! (ys off a b h dst)
@@ -136,7 +137,7 @@
             (a4# (f64-vec-ref ,ys (fx+ ,off 9))) (b4# (f64-vec-ref ,ys (fx+ ,off 10)))
             (a5# (f64-vec-ref ,ys (fx+ ,off 11))) (b5# (f64-vec-ref ,ys (fx+ ,off 12)))
             (a6# (f64-vec-ref ,ys (fx+ ,off 13))) (b6# (f64-vec-ref ,ys (fx+ ,off 14))))
-       (gk15-finish! ,h ,dst ,a ,b hw# dh# fc# a0# b0# a1# b1# a2# b2# a3# b3# a4# b4# a5# b5# a6# b6#)))
+       (gk15-finish! absf-u t (gk15-panel-safe-impl ,ys ,off ,a ,b "") ,h ,dst ,a ,b hw# dh# fc# a0# b0# a1# b1# a2# b2# a3# b3# a4# b4# a5# b5# a6# b6#)))
 
   ;; Cold subnormal-safe 15-point scalar panel evaluator clamping every node strictly into [lo, hi].
   (def- gk15-into-sub! ((f QuadFn) (a f64) (b f64) (lo f64) (hi f64) (c f64) (hw f64) (h !f64-vec) (dst i64)) -> !f64-vec
@@ -152,10 +153,9 @@
                        (f (clamp-ab lo hi (f64- c u3))) (f (clamp-ab lo hi (f64+ c u3)))
                        (f (clamp-ab lo hi (f64- c u4))) (f (clamp-ab lo hi (f64+ c u4)))
                        (f (clamp-ab lo hi (f64- c u5))) (f (clamp-ab lo hi (f64+ c u5)))
-                       (f (clamp-ab lo hi (f64- c u6))) (f (clamp-ab lo hi (f64+ c u6))))))
-           (ve (gk15-panel-safe ys 0 a b))
-           (k (fxshl dst 2)))
-      (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set h k a) (fx+ k 1) b) (fx+ k 2) (car ve)) (fx+ k 3) (cdr ve))))
+                       (f (clamp-ab lo hi (f64- c u6))) (f (clamp-ab lo hi (f64+ c u6)))))))
+      (mv-let (v e) (gk15-panel-safe-impl ys 0 a b "")
+        (hset h dst a b v e))))
 
   ;; One 15-point Gauss-Kronrod panel on [a, b], writing (a, b, value, error) directly into heap record `dst`
   ;; (zero Seg allocation, zero (values f64 f64) boxing, all arithmetic unboxed; clamps subnormal samples into [a, b]).
@@ -172,7 +172,9 @@
                (a2 (f (f64- c u2))) (b2 (f (f64+ c u2))) (a3 (f (f64- c u3))) (b3 (f (f64+ c u3)))
                (a4 (f (f64- c u4))) (b4 (f (f64+ c u4))) (a5 (f (f64- c u5))) (b5 (f (f64+ c u5)))
                (a6 (f (f64- c u6))) (b6 (f (f64+ c u6))))
-          (gk15-finish! h dst a b hw dh fc a0 b0 a1 b1 a2 b2 a3 b3 a4 b4 a5 b5 a6 b6)))))
+          (gk15-finish! absf-m nil
+            (gk15-panel-safe-impl (f64-vec-from-list (list fc a0 b0 a1 b1 a2 b2 a3 b3 a4 b4 a5 b5 a6 b6)) 0 a b "")
+            h dst a b hw dh fc a0 b0 a1 b1 a2 b2 a3 b3 a4 b4 a5 b5 a6 b6)))))
 
   ;; @opt-hot Pure single-store affine loop writing 15 abscissas c + hw * sgn_xgk[k] into xs[off + k] (auto-vectorizes to AVX2!).
   (def- fill-xs-avx! ((qtol &f64-vec) (c f64) (hw f64) (xs !f64-vec) (off i64) (k i64)) -> !f64-vec

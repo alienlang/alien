@@ -1376,33 +1376,32 @@
   (def- akima-copy ((sl f64-vec) (m !f64-vec) (i i64) (k i64)) -> f64-vec
     (if (fx>= i k) m (akima-copy sl (f64-vec-set m (fx+ i 2) (f64-vec-ref sl i)) (fx+ i 1) k)))
 
-  ;; Akima weights (values f1 f2) for knot i (zero pair allocation).
-  (def- akima-w ((m &f64-vec) (i i64) (mod-p bool)) -> (values f64 f64)
-    (let ((f1 (absf (f64- (f64-vec-ref m (fx+ i 3)) (f64-vec-ref m (fx+ i 2)))))
-          (f2 (absf (f64- (f64-vec-ref m (fx+ i 1)) (f64-vec-ref m i)))))
-      (if mod-p
-        (values (f64+ f1 (f64* 0.5 (absf (f64+ (f64-vec-ref m (fx+ i 3)) (f64-vec-ref m (fx+ i 2))))))
-                (f64+ f2 (f64* 0.5 (absf (f64+ (f64-vec-ref m (fx+ i 1)) (f64-vec-ref m i))))))
-        (values f1 f2))))
+  ;; Weight for one adjacent pair of extended secants, reused two knots later.
+  (def- akima-weight ((lo f64) (hi f64) (mod-p bool)) -> f64
+    (let ((w (absf (f64- hi lo))))
+      (if mod-p (f64+ w (f64* 0.5 (absf (f64+ hi lo)))) w)))
 
-  ;; Largest f1 + f2 over knots [i, n) (scipy's relative 1e-9 threshold base).
-  (def- akima-max ((m &f64-vec) (i i64) (n i64) (mod-p bool) (best f64)) -> f64
+  ;; Largest weight sum over the knots (SciPy's relative 1e-9 threshold base).
+  (def- akima-max ((m &f64-vec) (i i64) (n i64) (mod-p bool) (prev f64) (w0 f64) (w1 f64) (best f64)) -> f64
     (if (fx>= i n)
       best
-      (mv-let (f1 f2) (akima-w m i mod-p)
-        (let ((s (f64+ f1 f2))) (akima-max m (fx+ i 1) n mod-p (if (f64> s best) s best))))))
+      (let* ((next (f64-vec-ref m (fx+ i 3)))
+             (w2 (akima-weight prev next mod-p))
+             (s (f64+ w2 w0)))
+        (akima-max m (fx+ i 1) n mod-p next w1 w2 (if (f64> s best) s best)))))
 
-  ;; Normalize the weights before multiplying by a slope so the products do not square its magnitude.
-  (def- akima-d ((m &f64-vec) (d !f64-vec) (i i64) (n i64) (mod-p bool) (thr f64)) -> f64-vec
+  ;; Normalize the rolling weights before multiplying by a slope to avoid squaring its magnitude.
+  (def- akima-d ((m &f64-vec) (d !f64-vec) (i i64) (n i64) (mod-p bool) (thr f64)
+                 (m0 f64) (m1 f64) (m2 f64) (w0 f64) (w1 f64)) -> f64-vec
     (if (fx>= i n)
       d
-      (mv-let (f1 f2) (akima-w m i mod-p)
-        (let* ((f12 (f64+ f1 f2))
-               (v (if (f64> f12 thr)
-                    (f64+ (f64* (f64/ f1 f12) (f64-vec-ref m (fx+ i 1)))
-                          (f64* (f64/ f2 f12) (f64-vec-ref m (fx+ i 2))))
-                    (f64* 0.5 (f64+ (f64-vec-ref m (fx+ i 3)) (f64-vec-ref m i))))))
-          (akima-d m (f64-vec-set d i v) (fx+ i 1) n mod-p thr)))))
+      (let* ((m3 (f64-vec-ref m (fx+ i 3)))
+             (w2 (akima-weight m2 m3 mod-p))
+             (f12 (f64+ w2 w0))
+             (v (if (f64> f12 thr)
+                  (f64+ (f64* (f64/ w2 f12) m1) (f64* (f64/ w0 f12) m2))
+                  (f64* 0.5 (f64+ m3 m0)))))
+        (akima-d m (f64-vec-set d i v) (fx+ i 1) n mod-p thr m1 m2 m3 w1 w2))))
 
   ;; Shared Akima / makima builder (extrapolation disabled like scipy; two knots give the line).
   (def- akima-impl ((x f64-vec) (y f64-vec) (mod-p bool)) -> (res/Result Spline1D str)
@@ -1415,8 +1414,10 @@
          (if (fx= n 2)
            (from-derivs-with fr (f64-vec-make 2 (f64-vec-ref sl 0)) dx sl 'error)
            (let* ((me (akima-ext sl n))
-                  (thr (f64* 1.0e-9 (akima-max me 0 n mod-p 0.0)))
-                  (d (akima-d me (f64-vec-make n 0.0) 0 n mod-p thr)))
+                  (m0 (f64-vec-ref me 0)) (m1 (f64-vec-ref me 1)) (m2 (f64-vec-ref me 2))
+                  (w0 (akima-weight m0 m1 mod-p)) (w1 (akima-weight m1 m2 mod-p))
+                  (thr (f64* 1.0e-9 (akima-max me 0 n mod-p m2 w0 w1 0.0)))
+                  (d (akima-d me (f64-vec-make n 0.0) 0 n mod-p thr m0 m1 m2 w0 w1)))
              (if (vec-finite? d)
                (from-derivs-with fr d dx sl 'error)
                (is-err "interp: akima derivative overflow"))))))))
