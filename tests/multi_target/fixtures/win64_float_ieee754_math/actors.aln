@@ -1,0 +1,37 @@
+;;; Win64 float parity program for the actor runtime: the shared part, then twelve actors that do float work and are
+;;; switched while their state is live. Run with `-- 0`.
+(import float_check :as c)
+(import float_program :as p)
+(import float_simd :as simd)
+
+;; Work of one actor. The state lives in float variables while the actor waits, so another actor runs on its thread.
+(def- rounds ((parent pid) (key int) (id i64) (x f64) (tiny f64) (left i64) (h int)) -> any !actors
+  (if (fx= left 0) (send parent (list id h))
+    (let ((y (f64* x 1.0000000000000002)))
+      (send parent (list id 'wait))
+      (recv)
+      (rounds parent key id (f64+ y (f64* tiny (f64 left))) tiny (fx- left 1)
+        (c/mix (c/mix (p/chain y tiny 40 h) (f64->bits (f64/ y 3.0))) (simd/dot-digest (u64-xor (fx* 100 left) key) 131))))))
+(def- worker ((parent pid) (key int) (id i64)) -> any !actors
+  (rounds parent key id (bits->f64 (u64-xor 4611686018427387904 key)) (bits->f64 (u64-xor 4503599627370495 key)) 25 0))
+
+;; Answer each waiting actor, newest first within a batch of messages, until `left` actors are done. Returns the digests.
+(def- serve ((pids (list pid)) (left i64) (acc (list int))) -> (list int) !actors
+  (if (fx= left 0) acc
+    (let* ((msg (recv)) (id (car msg)) (x (nth 1 msg)))
+      (if (eq x 'wait) (progn (send (nth id pids) 'go) (serve pids left acc)) (serve pids (fx- left 1) (cons x acc))))))
+(def- start ((parent pid) (key int) (i i64) (n i64)) -> (list pid) !actors
+  (if (fx= i n) nil (cons (spawn worker (list parent key i)) (start parent key (fx+ i 1) n))))
+
+;; Digests that differ from the first one.
+(def- others ((xs (list int)) (h int) (n i64)) -> i64 (if (null xs) n (others (cdr xs) h (if (= (car xs) h) n (fx+ n 1)))))
+
+;; Twelve actors do the same float work at once and must agree bit for bit.
+(def- run-actors ((st c/Tally) (key int)) -> c/Tally (!io !actors)
+  (let* ((hs (serve (start (self) key 0 12) 12 nil)) (bad (others hs (car hs) 0)))
+    (c/digest-row "float work of an actor" (car hs))
+    (c/expect st "actors that disagree" (str bad) (fx= bad 0) "0")))
+
+;; Run every part.
+(def xa-cli-main () -> i64 (!io !try !actors)
+  (let ((r (p/run-shared))) (p/finish (run-actors (car r) (cdr r)))))
