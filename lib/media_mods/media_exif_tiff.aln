@@ -5,7 +5,7 @@
   (export exif-parse-tiff-orientation-opt
           exif-parse-tiff-orientation
           exif-parse-tiff-orientation-u8
-          exif-jpeg-orientation
+          exif-jpeg-orientation exif-jpeg-preview-span
           exif-png-orientation)
 
   (import result :as res)
@@ -17,19 +17,11 @@
 
   ;; Reads unsigned 16-bit integer at s[p..p+2) in little-endian (is-le=t) or big-endian order.
   (def- rd16-str ((s str) (p i64) (is-le bool)) -> i64
-    (if is-le
-      (fxor (byte s p) (fxshl (byte s (fx+ p 1)) 8))
-      (fxor (fxshl (byte s p) 8) (byte s (fx+ p 1)))))
+    (if is-le (bytes-u16-at s p) (bytes-u16be-at s p)))
 
   ;; Reads unsigned 32-bit integer at s[p..p+4) in little-endian (is-le=t) or big-endian order.
   (def- rd32-str ((s str) (p i64) (is-le bool)) -> i64
-    (let ((v (bytes-u32-at s p)))
-      (if is-le
-        v
-        (fxor (fxshl (fxand v 255) 24)
-              (fxor (fxshl (fxand v 65280) 8)
-                    (fxor (fxand (fxshr v 8) 65280)
-                          (fxand (fxshr v 24) 255)))))))
+    (if is-le (bytes-u32-at s p) (bytes-u32be-at s p)))
 
   ;; Reads unsigned 16-bit integer at v[p..p+2) in little-endian (is-le=t) or big-endian order.
   (def- rd16-u8 ((v u8-vec) (p i64) (is-le bool)) -> i64
@@ -141,50 +133,164 @@
       ((fx= (byte data pos) 255) pos)
       (t (skip-to-ff data n (fx+ pos 1)))))
 
-  ;; Walks pre-SOS JPEG markers looking for the first "Exif\0\0" APP1 segment within 256 segments and 1 MiB.
-  (def- scan-jpeg-app1 ((data str) (n i64) (pos i64) (segs i64)) -> (res/Result i64 str)
+  ;; Gives the APP1 walker one compact error exit on Wasm.
+  (def- err-span ((msg str)) -> (res/Result (pair i64 i64) str)
+    (if (fx< (len msg) 0) (err-span msg) (res/Err msg)))
+
+  ;; Walks pre-SOS JPEG markers for the first EXIF APP1 payload. A zero-length span means no EXIF.
+  (def- scan-jpeg-app1 ((data str) (n i64) (pos i64) (segs i64)) -> (res/Result (pair i64 i64) str)
     (cond
-      ((fx>= pos 1048576) (err-exif "exif: JPEG header byte limit exceeded"))
-      ((fx>= pos n) (err-exif "exif: truncated JPEG header"))
-      ((not (fx= (byte data pos) 255)) (err-exif "exif: expected JPEG marker prefix"))
+      ((fx>= pos 1048576) (err-span "exif: JPEG header byte limit exceeded"))
+      ((fx>= pos n) (err-span "exif: truncated JPEG header"))
+      ((not (fx= (byte data pos) 255)) (err-span "exif: expected JPEG marker prefix"))
       (t (let ((mp (skip-ff data n (fx+ pos 1))))
            (cond
-             ((fx= mp -2) (err-exif "exif: JPEG header byte limit exceeded"))
-             ((fx< mp 0) (err-exif "exif: truncated JPEG marker"))
+             ((fx= mp -2) (err-span "exif: JPEG header byte limit exceeded"))
+             ((fx< mp 0) (err-span "exif: truncated JPEG marker"))
              (t (let ((mk (byte data mp))
                       (p1 (fx+ mp 1)))
                   (cond
                     ((fx= mk 0)
                      (let ((np (skip-to-ff data n p1)))
                        (cond
-                         ((fx= np -2) (err-exif "exif: JPEG header byte limit exceeded"))
-                         ((fx< np 0) (err-exif "exif: truncated JPEG header"))
+                         ((fx= np -2) (err-span "exif: JPEG header byte limit exceeded"))
+                         ((fx< np 0) (err-span "exif: truncated JPEG header"))
                          (t (scan-jpeg-app1 data n np segs)))))
-                    ((or (fx= mk 217) (fx= mk 218)) (res/Ok 1))
+                    ((or (fx= mk 217) (fx= mk 218)) (res/Ok (cons 0 0)))
                     ((or (fx= mk 1) (fx= mk 216) (and (fx>= mk 208) (fx<= mk 215)))
                      (scan-jpeg-app1 data n p1 segs))
-                    ((fx>= segs 256) (err-exif "exif: JPEG header segment limit exceeded"))
-                    ((fx> (fx+ p1 2) 1048576) (err-exif "exif: JPEG header byte limit exceeded"))
-                    ((fx> (fx+ p1 2) n) (err-exif "exif: truncated JPEG segment length"))
-                    (t (let* ((seg-len (fxor (fxshl (byte data p1) 8) (byte data (fx+ p1 1))))
+                    ((fx>= segs 256) (err-span "exif: JPEG header segment limit exceeded"))
+                    ((fx> (fx+ p1 2) 1048576) (err-span "exif: JPEG header byte limit exceeded"))
+                    ((fx> (fx+ p1 2) n) (err-span "exif: truncated JPEG segment length"))
+                    (t (let* ((seg-len (bytes-u16be-at data p1))
                               (seg-end (fx+ p1 seg-len)))
                          (cond
-                           ((fx< seg-len 2) (err-exif "exif: invalid JPEG segment length"))
-                           ((fx> seg-end n) (err-exif "exif: truncated JPEG segment"))
-                           ((fx> seg-end 1048576) (err-exif "exif: JPEG header byte limit exceeded"))
+                           ((fx< seg-len 2) (err-span "exif: invalid JPEG segment length"))
+                           ((fx> seg-end n) (err-span "exif: truncated JPEG segment"))
+                           ((fx> seg-end 1048576) (err-span "exif: JPEG header byte limit exceeded"))
                            (t (let ((off (fx+ p1 2))
                                     (plen (fx- seg-len 2)))
                                 (if (and (fx= mk 225) (fx>= plen 6) (string-eq-at data off "Exif")
                                          (fx= (byte data (fx+ off 4)) 0) (fx= (byte data (fx+ off 5)) 0))
-                                  (exif-parse-tiff-orientation data (fx+ off 6) (fx- plen 6))
+                                  (res/Ok (cons (fx+ off 6) (fx- plen 6)))
                                   (scan-jpeg-app1 data n seg-end (fx+ segs 1))))))))))))))))
+
+  ;; Finds the TIFF payload after checking the JPEG signature.
+  (def- jpeg-exif-span ((data str)) -> (res/Result (pair i64 i64) str)
+    (let ((n (len data)))
+      (if (or (fx< n 2) (not (fx= (byte data 0) 255)) (not (fx= (byte data 1) 216)))
+        (err-span "exif: invalid JPEG SOI")
+        (scan-jpeg-app1 data n 2 0))))
 
   ;; Strictly parses EXIF orientation (1..8) from a JPEG stream before SOS; returns Ok 1 when absent.
   (def exif-jpeg-orientation ((data str)) -> (res/Result i64 str)
-    (let ((n (len data)))
-      (if (or (fx< n 2) (not (fx= (byte data 0) 255)) (not (fx= (byte data 1) 216)))
-        (err-exif "exif: invalid JPEG SOI")
-        (scan-jpeg-app1 data n 2 0))))
+    (match (jpeg-exif-span data)
+      ((res/Err e) (err-exif e))
+      ((res/Ok span)
+       (if (fx= (car span) 0) (res/Ok 1)
+         (exif-parse-tiff-orientation data (car span) (cdr span))))))
+
+  ;; Finds the end of an IFD including its next-directory pointer, or zero on invalid geometry.
+  (def- ifd-end ((s str) (base i64) (size i64) (off i64) (le bool)) -> i64
+    (if (and (fx>= off 8) (fx<= off (fx- size 6)))
+      (let ((end (fx+ (fx+ off 6) (fx* 12 (rd16-str s (fx+ base off) le)))))
+        (if (fx<= end size) end 0))
+      0))
+
+  ;; Width of an EXIF TIFF field. Unknown field types make the directory ambiguous.
+  (def- field-width ((ty i64)) -> i64
+    (if (fx< ty 14)
+      ;; Four bits per type, starting with type 0 at the low end.
+      (fxand (fxshr 20345646922080528 (fxshl ty 2)) 15) 0))
+
+  ;; Reads a unique scalar tag from an already bounded TIFF directory. -1 is absent, -2 is ambiguous or malformed.
+  (def- ifd-scalar ((s str) (p i64) (end i64) (le bool) (tag i64) (ty i64) (value i64)) -> i64
+    (decreases (fx- end p))
+    (cond
+      ((fx>= p end) value)
+      ((not (fx= (rd16-str s p le) tag)) (ifd-scalar s (fx+ p 12) end le tag ty value))
+      ((or (fx>= value 0) (not (fx= (rd16-str s (fx+ p 2) le) ty))
+           (not (fx= (rd32-str s (fx+ p 4) le) 1))) -2)
+      (t (ifd-scalar s (fx+ p 12) end le tag ty
+                    (if (fx= ty 3) (rd16-str s (fx+ p 8) le) (rd32-str s (fx+ p 8) le))))))
+
+  ;; Checks that ordinary out-of-line fields stay entirely before the JPEG. Rejects pointer formats
+  ;; whose target ranges this EXIF reader cannot establish, including strip, tile and SubIFD layouts.
+  (def- ifd-fields-before? ((s str) (p i64) (end i64) (jpeg i64)
+                            (le bool) (dir-kind i64)) -> bool
+    (decreases (fx- end p))
+    (if (fx>= p end) t
+      (let* ((tag (rd16-str s p le)) (ty (rd16-str s (fx+ p 2) le))
+             (width (field-width ty)) (count (rd32-str s (fx+ p 4) le))
+             (n (fx* width count)) (value (rd32-str s (fx+ p 8) le)))
+        (and (fx> n 0) (not (fx= ty 13))
+             (case tag
+               ((273 324 330) nil)
+               ((513 514) (fx= dir-kind 1))
+               ((34665 34853) (fx= dir-kind 0))
+               ((40965) (fx= dir-kind 2))
+               (else t))
+             (or (fx<= n 4) (and (fx>= value 8) (fx<= n (fx- jpeg value))))
+             (ifd-fields-before? s (fx+ p 12) end jpeg le dir-kind)))))
+
+  ;; Validates one optional child IFD (EXIF, GPS or Interoperability) and its non-inline values.
+  (def- child-ifd-end ((s str) (base i64) (stop i64) (jpeg i64) (off i64) (after i64)
+                       (le bool) (dir-kind i64)) -> i64
+    (cond
+      ((fx= off -1) -1)
+      ((fx< off after) 0)
+      (t (let* ((end (ifd-end s base stop off le)) (next (fx+ base (fx- end 4))))
+           (if (and (fx> end 0) (fx= (rd32-str s next le) 0)
+                    (ifd-fields-before? s (fx+ (fx+ base off) 2) next jpeg le dir-kind))
+             end 0)))))
+
+  ;; Checks conventional linked EXIF directories before reading any preview bytes.
+  (def- child-ifds-before? ((s str) (base i64) (start i64) (stop i64) (after i64) (ifd1 i64) (jpeg i64) (le bool)) -> bool
+    (let* ((exif (ifd-scalar s start stop le 34665 4 -1))
+           (gps (ifd-scalar s start stop le 34853 4 -1))
+           (xe (child-ifd-end s base ifd1 jpeg exif after le 2))
+           (ge (child-ifd-end s base ifd1 jpeg gps after le 3))
+           (io (if (fx> xe 0) (ifd-scalar s (fx+ (fx+ base exif) 2) (fx+ base (fx- xe 4)) le 40965 4 -1) -1))
+           (ie (child-ifd-end s base ifd1 jpeg io after le 3)))
+      (and (not (or (fx= xe 0) (fx= ge 0) (fx= ie 0)))
+           (or (fx<= xe gps) (fx<= ge exif))
+           (or (fx<= xe io) (fx<= ie exif))
+           (or (fx<= ge io) (fx<= ie gps)))))
+
+  ;; Reads the JPEG interchange span only from a bounded IFD1 with no conflicting orientation.
+  (def- tiff-preview-span ((s str) (base i64) (size i64) (ori i64)) -> (pair i64 i64)
+    (let* ((order (if (fx>= size 8) (bytes-u16-at s base) 0))
+           (le (fx= order 18761)))
+      (if (not (and (or le (fx= order 19789)) (fx= (rd16-str s (fx+ base 2) le) 42)))
+        (cons 0 0)
+        (let* ((ifd0 (rd32-str s (fx+ base 4) le)) (end0 (ifd-end s base size ifd0 le))
+               (stop0 (fx+ base (fx- end0 4)))
+               (ifd1 (if (fx> end0 0) (rd32-str s stop0 le) 0))
+               (end1 (if (fx>= ifd1 end0) (ifd-end s base size ifd1 le) 0)))
+          (if (fx= end1 0) (cons 0 0)
+            (let* ((start0 (fx+ (fx+ base ifd0) 2)) (start1 (fx+ (fx+ base ifd1) 2))
+                   (stop1 (fx+ base (fx- end1 4)))
+                   (jpeg (ifd-scalar s start1 stop1 le 513 4 -1))
+                   (n (ifd-scalar s start1 stop1 le 514 4 -1))
+                   (compression (ifd-scalar s start1 stop1 le 259 3 -1))
+                   (o0 (ifd-scalar s start0 stop0 le 274 3 -1))
+                   (o1 (ifd-scalar s start1 stop1 le 274 3 -1)))
+              (if (and (fx>= jpeg end1) (fx>= n 4) (fx<= n (fx- size jpeg))
+                       (or (fx= compression -1) (fx= compression 6))
+                       (or (fx= o0 ori) (and (fx= o0 -1) (fx= ori 1)))
+                       (or (fx= o1 -1) (fx= o1 ori))
+                       (fx= (rd32-str s stop1 le) 0)
+                       (ifd-fields-before? s start0 stop0 jpeg le 0)
+                       (ifd-fields-before? s start1 stop1 jpeg le 1)
+                       (child-ifds-before? s base start0 stop0 end0 ifd1 jpeg le))
+                (cons (fx+ base jpeg) n)
+                (cons 0 0))))))))
+
+  ;; Returns the checked IFD1 JPEG span, or a zero-length span if no usable preview exists.
+  (def exif-jpeg-preview-span ((data str) (ori i64)) -> (pair i64 i64)
+    (match (jpeg-exif-span data)
+      ((res/Err _) (cons 0 0))
+      ((res/Ok span) (tiff-preview-span data (car span) (cdr span) ori))))
 
   ;; Walks PNG chunks up to IEND looking for the first eXIf chunk; returns Ok 1 when absent.
   (def- scan-png-exif ((data str) (n i64) (pos i64) (chunks i64)) -> (res/Result i64 str)

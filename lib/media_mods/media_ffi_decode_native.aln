@@ -47,6 +47,18 @@
                      (mc/write-meta! meta-ptr (mf/frame-width fr) (mf/frame-height fr) ch pfmt w4 blen)
                      1)))))))))))
 
+;; Dispatches the checked worker arguments within the initialized native runtime.
+(def- execute ((op int) (args int) (extent int) (limits int) (own int) (wire int)
+               (err int) (cap int)) -> i64 !ffi
+  (let ((tag (mc/to-fx op)) (in (ffi-read-ptr args 0)) (n (ffi-read-i64 args 8)))
+    (cond
+      ((fx= tag 1) (amm-native-exif-orient in n err cap))
+      ((fx= tag 2) (amm-native-decode in n limits own wire err cap))
+      (t -1))))
+
+(export-c "amm_native_execute" execute
+          ((op i64) (args u64) (extent i64) (limits c-ptr) (own c-ptr) (wire c-ptr)
+           (err c-ptr) (cap i64)) -> i64 :on-error 0)
 (export-c "amm_profile_level" amm-profile-level () -> i64)
 (export-c "amm_native_exif_orient" amm-native-exif-orient
           ((in-ptr c-ptr) (in-len i64) (err-ptr c-ptr) (err-cap i64)) -> i64 :on-error 0)

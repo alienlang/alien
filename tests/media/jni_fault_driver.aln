@@ -14,6 +14,7 @@
 ;;; Usage: jni_fault <profile 0|1> [--dump]. The last line is `JNI_FAULT_OK profile=<p> paths=<n> sha256=<trace digest>`.
 
 (import jni_paths)
+(import media_ffi_common :as mc)
 (import mock_jni :as mj)
 
 (extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
@@ -30,6 +31,8 @@
           ((e c-ptr) (c c-ptr) (d c-ptr) (x i32) (y i32) (w i32) (h i32) (m c-ptr)) -> c-ptr)
 (extern-c j-thumb "Java_dev_alien_media_AlienMedia_nativeDecodeThumbnail"
           ((e c-ptr) (c c-ptr) (d c-ptr) (w i32) (h i32) (ao u32) (m c-ptr)) -> c-ptr)
+(extern-c j-thumb-ex "Java_dev_alien_media_AlienMedia_nativeDecodeThumbnailEx"
+          ((e c-ptr) (c c-ptr) (d c-ptr) (w i32) (h i32) (ao u32) (prefer u32) (m c-ptr)) -> c-ptr)
 (extern-c j-encode "Java_dev_alien_media_AlienMedia_nativeEncode"
           ((e c-ptr) (c c-ptr) (d c-ptr) (w i32) (h i32) (pf i32) (df i32) (q i32)) -> c-ptr)
 (extern-c j-probe "Java_dev_alien_media_AlienMedia_nativeProbe" ((e c-ptr) (c c-ptr) (d c-ptr) (m c-ptr)) -> void)
@@ -47,6 +50,8 @@
 (def- o-exact () -> i64 96)
 (def- o-data-len () -> i64 104)
 (def- o-ints-len () -> i64 112)
+;; Requested preview bit for the extended thumbnail entry, or -1 for other entries.
+(def- o-preview () -> i64 120)
 (def- two31 () -> i64 2147483648)
 ;; Java references handed out by the model start here. The three arguments below are caller-owned references.
 (def- ref-base () -> i64 4096)
@@ -186,6 +191,9 @@
   (progn
     (enter c "SetIntArrayRegion") (need-ref c a) (need-range c a off n)
     (tr c (cat " SetIntArrayRegion " (str a) "," (str off) "," (str n) ",[" (ints-text buf 0 n "") "]"))
+    (if (and (fx>= (g c (o-preview)) 0)
+             (or (not (fx= n 7)) (not (fx= (ffi-read-u32 buf 24) (g c (o-preview))))))
+      (bad c "extended thumbnail source word") nil)
     (void-result c)))
 
 ;; Writes bytes v, v+1, v+2... at p.
@@ -315,10 +323,14 @@
   (let ((c (ctx-get)))
     (need-record c out 48 1)
     (image-out c (sdk-call c "region" in n (cat "," (str x) "," (str y) "," (str w) "," (str h) (lim-text lim)) 7 t) out)))
-(def jm-thumb ((in int) (n int) (w i64) (h i64) (lim int) (out int)) -> i64 !ffi
-  (let ((c (ctx-get)))
+(def jm-thumb ((in int) (n int) (w i64) (h i64) (lim int) (out int) (prefer i64)) -> i64 !ffi
+  (let* ((c (ctx-get)) (expected (g c (o-preview)))
+         (extended (and (fx>= expected 0) (fx= (g c (o-profile)) 1))))
     (need-record c out 48 1)
-    (image-out c (sdk-call c "thumb" in n (cat "," (str w) "," (str h) (lim-text lim)) 7 t) out)))
+    (if (and extended (not (fx= prefer expected))) (bad c "extended thumbnail command flag") nil)
+    (let ((rc (image-out c (sdk-call c "thumb" in n (cat "," (str w) "," (str h) (lim-text lim)) 7 t) out)))
+      (if (and extended (fx= rc 0)) (ffi-write-u8 out 42 expected) nil)
+      rc)))
 (def jm-encode ((in int) (n int) (w i64) (h i64) (pf i64) (df i64) (q i64) (lim int) (ob int) (ol int)) -> i64 !ffi
   (let* ((c (ctx-get))
          (r (sdk-call c "encode" in n (cat "," (str w) "," (str h) "," (str pf) "," (str df) "," (str (fxand q 255)) (lim-text lim)) 4 t)))
@@ -366,14 +378,22 @@
 (def jm-exif ((in int) (n int) (out int)) -> i64 !ffi
   (let* ((c (ctx-get)) (r (sdk-call c "exif" in n "" 1 nil)))
     (if (fx< r 0) (fx- 0 r) (progn (ffi-write-u8 out 0 6) 0))))
-(export-c "amm_decode" jm-decode ((in c-ptr) (n u64) (lim c-ptr) (out c-ptr)) -> i32)
-(export-c "amm_decode_region" jm-region
-          ((in c-ptr) (n u64) (x u32) (y u32) (w u32) (h u32) (lim c-ptr) (out c-ptr)) -> i32)
-(export-c "amm_decode_thumbnail" jm-thumb ((in c-ptr) (n u64) (w u32) (h u32) (lim c-ptr) (out c-ptr)) -> i32)
-(export-c "amm_encode" jm-encode
-          ((in c-ptr) (n u64) (w u32) (h u32) (pf u32) (df u32) (q u32) (lim c-ptr) (ob c-ptr) (ol c-ptr)) -> i32)
-(export-c "amm_probe" jm-probe ((in c-ptr) (n u64) (out c-ptr)) -> i32)
-(export-c "amm_extract_meta" jm-extract-meta ((in c-ptr) (n u64) (out c-ptr)) -> i32)
+;; Simulates the same public operations, unpacking the arguments the production JNI leaf sends.
+(def jm-run ((op int) (cmd int) (lim int) (out int) (_size int) (olen int)) -> i64 !ffi
+  (let ((tag (mc/to-fx op)) (in (ffi-read-ptr cmd 0)) (n (ffi-read-i64 cmd 8)))
+    (cond
+      ((fx= tag 2) (jm-decode in n lim out))
+      ((fx= tag 3) (jm-encode in n (mc/to-fx (ffi-read-i64 cmd 16)) (mc/to-fx (ffi-read-i64 cmd 24))
+                             (mc/to-fx (ffi-read-i64 cmd 32)) (mc/to-fx (ffi-read-i64 cmd 40))
+                             (mc/to-fx (ffi-read-i64 cmd 48)) lim out olen))
+      ((fx= tag 6) (jm-probe in n out))
+      ((fx= tag 7) (jm-region in n (mc/to-fx (ffi-read-i64 cmd 56)) (mc/to-fx (ffi-read-i64 cmd 64))
+                             (mc/to-fx (ffi-read-i64 cmd 32)) (mc/to-fx (ffi-read-i64 cmd 40)) lim out))
+      ((fx= tag 8) (jm-extract-meta in n out))
+      ((fx= tag 9) (jm-thumb in n (mc/to-fx (ffi-read-i64 cmd 32)) (mc/to-fx (ffi-read-i64 cmd 40)) lim out
+                           (mc/to-fx (ffi-read-i64 cmd 48))))
+      (t 1))))
+(export-c "amm_run" jm-run ((op i64) (cmd c-ptr) (lim c-ptr) (out c-ptr) (size i64) (olen c-ptr)) -> i32)
 (export-c "amm_exif_orientation" jm-exif ((in c-ptr) (n u64) (out c-ptr)) -> i32)
 
 ;; Record initializers, releases, the diagnostic, and the two argument-free entry points.
@@ -430,6 +450,7 @@
     ((equal op "decode") (j-decode c 0 d (at a 0) m))
     ((equal op "region") (j-region c 0 d (at a 0) (at a 1) (at a 2) (at a 3) m))
     ((equal op "thumb") (j-thumb c 0 d (at a 0) (at a 1) (at a 2) m))
+    ((equal op "thumb-ex") (j-thumb-ex c 0 d (at a 0) (at a 1) (at a 2) (at a 3) m))
     ((equal op "encode") (j-encode c 0 d (at a 0) (at a 1) (at a 2) (at a 3) (at a 4)))
     ((equal op "probe") (progn (j-probe c 0 d m) 0))
     (t (j-meta c 0 d))))
@@ -439,7 +460,9 @@
   (progn
     (ffi-memset (ffi-ptr-add c 8) 0 16) (ffi-memset (ffi-ptr-add c (o-refs)) 0 48)
     (s! c (o-idx) 0) (s! c (o-pending) pend)
-    (s! c (o-exact) (if (equal op "probe") 8 6)) (s! c (o-data-len) 0) (s! c (o-ints-len) 0)
+    (let ((ex (equal op "thumb-ex")))
+      (s! c (o-preview) (if ex (at a 3) -1))
+      (s! c (o-exact) (cond ((equal op "probe") 8) (ex 7) (t 6)))) (s! c (o-data-len) 0) (s! c (o-ints-len) 0)
     (let* ((r (call-entry c op a d m))
            (scalar (or (equal op "abi") (equal op "shutdown") (equal op "exif")))
            (held (if (and (not scalar) (not (= r 0))) 1 0)))
@@ -487,7 +510,10 @@
           (make-Scenario "encode" (vec 4 2 3 5 75)) (make-Scenario "encode" (vec 0 2 3 1 75)) (make-Scenario "encode" (vec 4 -1 3 1 75))
           (make-Scenario "encode" (vec 4 2 4 1 75)) (make-Scenario "encode" (vec 4 2 0 1 75))
           (make-Scenario "encode" (vec 4 2 3 1 101)) (make-Scenario "encode" (vec 4 2 3 1 -1))
-          (make-Scenario "probe" (vec 0)) (make-Scenario "meta" (vec 0)))))
+          (make-Scenario "probe" (vec 0)) (make-Scenario "meta" (vec 0))
+          (make-Scenario "thumb-ex" (vec 8 9 0 0)) (make-Scenario "thumb-ex" (vec 8 9 1 1))
+          (make-Scenario "thumb-ex" (vec 8 9 0 1)) (make-Scenario "thumb-ex" (vec 8 9 1 0))
+          (make-Scenario "thumb-ex" (vec 0 9 1 1)))))
 
 ;; Entry point: exits 1 when any path breaks a rule.
 (def main () -> i64 (!io !ffi)

@@ -3,14 +3,7 @@ import AlienMediaCore
 @testable import AlienMedia
 
 final class AlienMediaTests: XCTestCase {
-    private static let tinyPng = Data([
-        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
-        0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
-        0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4, 0x89, 0x00, 0x00, 0x00,
-        0x0d, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8, 0xcf, 0xc0, 0xf0,
-        0x1f, 0x00, 0x05, 0x00, 0x01, 0xff, 0x89, 0x99, 0x3d, 0x1d, 0x00, 0x00,
-        0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82
-    ])
+    private static let tinyPng = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==")!
     private static let minimalGif = Data([0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 4, 0, 3, 0, 0, 0, 0, 0x3b])
     private static let minimalBmp: Data = {
         var b = [UInt8](repeating: 0, count: 54)
@@ -45,14 +38,8 @@ final class AlienMediaTests: XCTestCase {
     }
 
     private static func expectProfileOrInvalid(_ ctx: String, _ body: () throws -> Any) {
-        expectErr(ctx, { e in
-            if Self.isDecodeOnlyProfile {
-                if case .profileDisabled = e { return true }
-                return false
-            }
-            if case .invalidArg = e { return true }
-            return false
-        }, body)
+        if isDecodeOnlyProfile { expectProfileDisabled(ctx, body) }
+        else { expectInvalidArg(ctx, body) }
     }
 
     private static func expectProfileDisabled(_ ctx: String, _ body: () throws -> Any) {
@@ -69,8 +56,14 @@ final class AlienMediaTests: XCTestCase {
         }, body)
     }
 
-    private static func injectJpegMeta(_ jpg: Data, orientation: UInt8) -> Data {
-        let tiff: [UInt8] = [0x49, 0x49, 42, 0, 8, 0, 0, 0, 1, 0, 0x12, 1, 3, 0, 1, 0, 0, 0, orientation, 0, 0, 0, 0, 0, 0, 0]
+    private static func injectJpegMeta(_ jpg: Data, orientation: UInt8, preview: Data? = nil) -> Data {
+        var tiff: [UInt8] = [0x49, 0x49, 42, 0, 8, 0, 0, 0, 1, 0, 0x12, 1, 3, 0, 1, 0, 0, 0, orientation, 0, 0, 0, 0, 0, 0, 0]
+        if let preview {
+            tiff[22] = 26
+            tiff += [2, 0, 1, 2, 4, 0, 1, 0, 0, 0, 56, 0, 0, 0, 2, 2, 4, 0, 1, 0, 0, 0]
+            tiff += [UInt8(truncatingIfNeeded: preview.count), UInt8(preview.count >> 8), 0, 0, 0, 0, 0, 0]
+            tiff += preview
+        }
         let segs: [(UInt8, [UInt8], [UInt8])] = [
             (0xe2, Array("ICC_PROFILE".utf8) + [0, 1, 1], [UInt8](repeating: 0x41, count: 16)),
             (0xe1, Array("http://ns.adobe.com/xap/1.0/".utf8) + [0], Array("<x:xmpmeta/>".utf8)),
@@ -297,7 +290,7 @@ final class AlienMediaTests: XCTestCase {
             }
         }
         let jpg = try AlienMedia.encode(pixels: rgb, width: w, height: h, pixelFormat: .rgb8, format: .jpeg, quality: 90)
-        let ori6 = Self.injectJpegMeta(jpg, orientation: 6)
+        let ori6 = Self.injectJpegMeta(jpg, orientation: 6, preview: jpg)
 
         var limA = AlienMedia.defaultLimits()
         limA.auto_orient = 1
@@ -306,6 +299,10 @@ final class AlienMediaTests: XCTestCase {
         XCTAssertEqual(thA.height, 8)
         XCTAssertEqual(thA.orientation, 6)
         XCTAssertTrue(thA.orientationApplied)
+
+        let preview = try AlienMedia.decodeThumbnail(ori6, maxWidth: 8, maxHeight: 8, preferEmbeddedPreview: true, limits: limA)
+        XCTAssertEqual(preview.source, .embeddedPreview)
+        XCTAssertEqual(preview.image.pixels, thA.pixels)
 
         var limR = AlienMedia.defaultLimits()
         limR.auto_orient = 0

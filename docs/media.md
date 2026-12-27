@@ -324,8 +324,8 @@ Target packaging under [`ext/media_mobile/`](../ext/media_mobile/README.md):
 
 At 256 and 512 pixels on the long edge, scaled decoding works for the 12 MP and 48 MP
 baseline JPEG fixtures with 4:2:0, grouped 4:4:4 (`1x2, 1x2, 1x2`), and grouped
-4:2:2 (`2x2, 1x2, 1x2`) sampling. The scaled path uses the primary JPEG and applies
-EXIF orientation even when an embedded thumbnail is present. Ordinary baseline
+4:2:2 (`2x2, 1x2, 1x2`) sampling. By default, the scaled path uses the primary JPEG
+and applies EXIF orientation. Ordinary baseline
 4:4:4 (`1x1, 1x1, 1x1`) also works in the 12 MP control. Baseline 4:2:2 with
 `2x1, 1x1, 1x1` factors can use scaled decoding.
 
@@ -393,6 +393,35 @@ instance with `AMM_ERR_TRAPPED` (8). Use a fresh SDK instance for subsequent
 calls and a native or platform decoder for PNGs that hit this limit. Use a
 native or platform decoder for 48 MP full rasters too. Each Wasm exchange
 buffer is capped at 64 MiB.
+
+### Embedded EXIF previews
+
+Thumbnail calls decode the main image by default. The full profile can use a JPEG camera preview
+when the caller explicitly asks for one. An edited photo can retain an old preview that shows
+different content from the main image.
+
+- C uses `amm_decode_thumbnail_ex` with `prefer_preview = 1`. `AmmImage.thumbnail_source` is
+  `0` for the main image and `1` for the embedded preview. The field occupies padding in the
+  existing ABI. `amm_decode_thumbnail` still selects the main image.
+- Swift and Kotlin provide `decodeThumbnail` overloads with a `preferEmbeddedPreview` argument
+  and return the image and its source.
+- Web accepts `{ preferEmbeddedPreview: true }` in `decodeThumbnail` and returns
+  `source: 'main-image'` or `source: 'embedded-preview'`. The option requires a current full
+  Wasm bundle. Direct Wasm callers set flag bit 8 and read the source at byte 28 of the
+  existing 32-byte thumbnail metadata.
+
+The preview must fit in its EXIF segment and be a baseline JPEG with every component decoded.
+The main image and preview must both be grayscale or both have three components. Their aspect
+ratios must match within one pixel of rounding. The main image's orientation
+also applies to the preview. A preview must cover the requested output on both axes. The decoder
+skips previews that would require upscaling or an ambiguous crop. It reserves work for the main
+image before attempting the preview so a failed attempt can fall back with the same result or error
+under the original work limit. For a reduced baseline decode, the reserve charges the byte walk
+after the first scan header and the Huffman tables found there. For a full baseline decode, the
+reserve assumes up to 257 scans, so some medium-size photos can skip a valid preview even if their
+main image has one scan. The reserve can also rule out a preview for progressive JPEGs or files
+with many trailing tables. If the main image would fail working-memory admission before decoding,
+the decoder reserves no work for its pixels.
 
 ## 6. Security and Formal Verification
 

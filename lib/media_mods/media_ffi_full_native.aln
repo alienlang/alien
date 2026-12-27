@@ -293,24 +293,54 @@
                 1)))))))))
 
 ;; Decodes a thumbnail fitting within (max-w, max-h) allocating output via amm_host_alloc; returns +1 ok, <0 -AmmError, 0 trap.
-(def amm-native-decode-thumbnail ((in-ptr int) (in-len int) (max-w int) (max-h int)
+(def amm-native-decode-thumbnail ((in-ptr int) (in-len int) (packed-w int) (max-h int)
                                   (limits-ptr int) (alloc-ctx int) (meta-ptr int)
                                   (err-ptr int) (err-cap int)) -> i64 !ffi
-  (let ((ecap (mc/err-cap-fx err-cap)) (n (mc/range-fx in-len 1 268435456))
-        (mw (mc/range-fx max-w 1 65535)) (mh (mc/range-fx max-h 1 65535)))
+  (let* ((ecap (mc/err-cap-fx err-cap)) (n (mc/range-fx in-len 1 268435456))
+        (pw (mc/range-fx packed-w 1 131071)) (mh (mc/range-fx max-h 1 65535))
+        (mw (fxand pw 65535)))
     (if (or (ffi-ptr-null? in-ptr) (ffi-ptr-null? limits-ptr)
             (ffi-ptr-null? alloc-ctx) (ffi-ptr-null? meta-ptr)
-            (fx< (fxor n (fxor mw mh)) 0))
+            (fx< (fxor n (fxor pw mh)) 0) (fx= mw 0))
       (mc/set-err-native err-ptr ecap -1 "amm: invalid native decode_thumbnail argument")
       (bind (rc eff-in wl data) (mc/read-lim-in-native in-ptr n limits-ptr err-ptr ecap)
         (if (fx< rc 0)
           rc
-          (match (mt/media-decode-thumbnail-meta data mw mh (mc/wirelimits-auto-orient wl) (build-tile-limits eff-in wl))
+          (match (mt/media-decode-thumbnail-source data mw mh (mc/wirelimits-auto-orient wl)
+                                                 (fx>= pw 65536) (build-tile-limits eff-in wl))
             ((res/Err e) (mc/set-err-native err-ptr ecap (mc/classify-decode-err e t) e))
             ((res/Ok tr)
-             (let ((w4 (fxor (mt/thumbresult-orientation tr) (fxshl (if (mt/thumbresult-orient-applied tr) 1 0) 8))))
+             (let ((w4 (fxor (mt/thumbresult-metadata tr)
+                             (if (mt/thumbresult-orient-applied tr) 256 0))))
                (write-frame-out! (mt/thumbresult-frame tr) w4 alloc-ctx meta-ptr err-ptr ecap)))))))))
 
+;; Dispatches the checked worker arguments within the initialized native runtime.
+(def- execute ((op int) (args int) (extent int) (limits int) (own int) (wire int)
+               (err int) (cap int)) -> i64 !ffi
+  (let ((tag (mc/to-fx op)) (in (ffi-read-ptr args 0)) (n (ffi-read-i64 args 8)))
+    (cond
+      ((fx= tag 1) (amm-native-exif-orient in n err cap))
+      ((fx= tag 2) (amm-native-decode in n limits own wire err cap))
+      ((fx= tag 3) (amm-native-encode in n (ffi-read-i64 args 16) (ffi-read-i64 args 24)
+                                     (ffi-read-i64 args 32) (ffi-read-i64 args 40) (ffi-read-i64 args 48)
+                                     limits own wire err cap))
+      ((fx= tag 4) (amm-native-camera-grade in n (ffi-read-i64 args 16) (ffi-read-i64 args 24)
+                                           (ffi-read-i64 args 32) (ffi-read-i64 args 40)
+                                           (ffi-read-i64 args 48) (ffi-read-i64 args 56)
+                                           (ffi-read-i64 args 64) (ffi-read-i64 args 72)
+                                           (ffi-read-ptr args 80) extent err cap))
+      ((fx= tag 6) (amm-native-probe in n wire err cap))
+      ((fx= tag 7) (amm-native-decode-region in n (ffi-read-i64 args 56) (ffi-read-i64 args 64)
+                                            (ffi-read-i64 args 32) (ffi-read-i64 args 40) limits own wire err cap))
+      ((fx= tag 8) (amm-native-extract-meta in n own wire err cap))
+      ((fx= tag 9) (amm-native-decode-thumbnail in n
+                      (fxor (mc/to-fx (ffi-read-i64 args 32)) (fxshl (mc/to-fx (ffi-read-i64 args 48)) 16))
+                      (ffi-read-i64 args 40) limits own wire err cap))
+      (t -1))))
+
+(export-c "amm_native_execute" execute
+          ((op i64) (args u64) (extent i64) (limits c-ptr) (own c-ptr) (wire c-ptr)
+           (err c-ptr) (cap i64)) -> i64 :on-error 0)
 (export-c "amm_profile_level" amm-profile-level () -> i64)
 (export-c "amm_native_exif_orient" amm-native-exif-orient
           ((in-ptr c-ptr) (in-len i64) (err-ptr c-ptr) (err-cap i64)) -> i64 :on-error 0)
@@ -335,6 +365,6 @@
           ((in-ptr c-ptr) (in-len i64) (meta-alloc-ctx c-ptr) (lens-ptr c-ptr)
            (err-ptr c-ptr) (err-cap i64)) -> i64 :on-error 0)
 (export-c "amm_native_decode_thumbnail" amm-native-decode-thumbnail
-          ((in-ptr c-ptr) (in-len i64) (max-w i64) (max-h i64)
+          ((in-ptr c-ptr) (in-len i64) (packed-w i64) (max-h i64)
            (limits-ptr c-ptr) (alloc-ctx c-ptr) (meta-ptr c-ptr)
            (err-ptr c-ptr) (err-cap i64)) -> i64 :on-error 0)

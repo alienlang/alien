@@ -78,6 +78,7 @@ typedef struct AmmImage {
     uint32_t pixel_format;
     uint8_t  orientation;
     uint8_t  orientation_applied;
+    uint8_t  thumbnail_source; /* 0: main image, 1: embedded EXIF preview. */
 } AmmImage;
 
 /* Header-only container probe descriptor (initialize with amm_probe_init; AMM_PROFILE=1). */
@@ -156,6 +157,10 @@ AmmError amm_extract_meta(const uint8_t *data, size_t len, AmmMeta *out);
 /* Decodes an aspect-preserving, no-upscale thumbnail fitting within (max_w, max_h) (AMM_PROFILE=1; disabled stub in AMM_PROFILE=0). */
 AmmError amm_decode_thumbnail(const uint8_t *data, size_t len, uint32_t max_w, uint32_t max_h,
                               const AmmLimits *limits, AmmImage *out);
+
+/* Opt-in thumbnail variant (0 or 1). The embedded preview can show different content. */
+AmmError amm_decode_thumbnail_ex(const uint8_t *in, size_t n, uint32_t w, uint32_t h,
+                                 uint32_t prefer_preview, const AmmLimits *limits, AmmImage *out);
 
 /* Returns thread-local UTF-8 diagnostic string for the most recent error on the calling thread. */
 const char *amm_last_error(void);

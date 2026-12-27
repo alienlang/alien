@@ -159,6 +159,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   - Shards took 39 to 113 seconds on the busy shared host, where the two suites took 334 and 288 seconds.
   - Every command of the old suites still runs. The runner checks each shard's completion record and the totals.
   - The sealed adapter mutants no longer recompile the three C files that no mutant changes.
+- Photo galleries can ask to use the small picture stored in a JPEG. Thumbnail calls still use the main photo by default.
 - **Prefix maps for Windows debug paths:** `-g` prefix maps now apply to drive paths (`T:\sub\a.aln`, `T:/sub/a.aln`),
   UNC paths and their `\\?\` forms, on every target. They were taken for relative paths, so `T:\=/src/` matched nothing
   and the object kept the Windows path. It now has the same bytes as the object of a POSIX build, and runtime sources

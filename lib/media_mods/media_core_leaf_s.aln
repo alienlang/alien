@@ -8,7 +8,7 @@
 (struct-layout AmmLimits (struct_size u32) (max_width u32) (max_height u32) (max_pixels u64) (max_bytes u64)
   (max_frames u32) (max_input_bytes u32) (max_output_bytes u32) (auto_orient u8))
 (struct-layout AmmImage (struct_size u32) (data u64) (len u64) (width u32) (height u32) (channels u8)
-  (pixel_format u32) (orientation u8) (orientation_applied u8))
+  (pixel_format u32) (orientation u8) (orientation_applied u8) (thumbnail_source u8))
 (struct-layout AmmProbe (struct_size u32) (format u32) (width u32) (height u32) (channels u8) (bit_depth u8)
   (interlaced u8) (progressive u8) (orientation u8))
 (struct-layout AmmMeta (struct_size u32) (icc_data u64) (icc_len u64) (exif_data u64) (exif_len u64) (xmp_data u64) (xmp_len u64))
@@ -161,7 +161,7 @@
       (set! i (+ i 1)))
     (return 1)))
 
-;; Unpack meta_wire[24] into AmmImage fields (width..orientation_applied); preserves struct_size/data/len.
+;; Unpack meta_wire[24] into AmmImage fields (width..thumbnail_source); preserves struct_size/data/len.
 (def amm_s_unpack_image_meta ((meta_wire (slice u8)) (out (slice u8 mut)) (has_orient i64)) -> i64
   (if (or (< (len meta_wire) 24) (< (len out) (sizeof AmmImage))) (return 0))
   (let ((ori_word i64 (load-u32 meta_wire 16)))
@@ -171,6 +171,7 @@
     (field-put! AmmImage pixel_format out 0 (load-u32 meta_wire 12))
     (field-put! AmmImage orientation out 0 (if (!= has_orient 0) (bit-and ori_word 255) 1))
     (field-put! AmmImage orientation_applied out 0 (if (!= has_orient 0) (bit-and (shr ori_word 8) 255) 0))
+    (field-put! AmmImage thumbnail_source out 0 (if (!= has_orient 0) (bit-and (shr ori_word 16) 1) 0))
     (return 1)))
 
 ;; Unpack probe_wire[32] into AmmProbe fields (format..orientation); preserves struct_size.
@@ -380,7 +381,8 @@
 1amm: out must be non-NULL and initialized via amm_probe_init
 7amm: probe disabled in AMM_PROFILE=0 (decode-only)
 1amm: out must be non-NULL, initialized, with all owned pointers NULL
-7amm: extract_meta disabled in AMM_PROFILE=0 (decode-only)")
+7amm: extract_meta disabled in AMM_PROFILE=0 (decode-only)
+1amm: invalid decode_thumbnail preview option")
 (const-bytes AMM_ENCODE_ERRORS
   "1amm: overlapping encode arguments
 1amm: out_buf and out_len must be non-NULL
@@ -453,7 +455,8 @@
       (if (= kind 9)
         (progn
           (if (< profile 1) (return 3))
-          (if (= (call-leaf amm_s_check_thumb_dims (ptr-load-i64 args 4) (ptr-load-i64 args 5)) 0) (return 4))))
+          (if (= (call-leaf amm_s_check_thumb_dims (ptr-load-i64 args 4) (ptr-load-i64 args 5)) 0) (return 4))
+          (if (u> (ptr-load-i64 args 6) 1) (return 12))))
       (return (if (!= (call-leaf amm_s_spans_overlap (ptr-load-i64 args 0) (ptr-load-i64 args 1) (ptr-load-i64 args 3) 48) 0) 5 0))))
   (if (and (= kind 1) (slice-null? out)) (return 6))
   (if (and (= kind 4) (< profile 1)) (return 7))
@@ -693,12 +696,39 @@
   (let ((a i64 (call-leaf amm_s_jint args 0)) (b i64 (call-leaf amm_s_jint args 1)) (c i64 (call-leaf amm_s_jint args 2))
         (d i64 (call-leaf amm_s_jint args 3)) (e i64 (call-leaf amm_s_jint args 4)))
     (if (and (= kind 7) (or (< a 0) (< b 0) (<= c 0) (<= d 0))) (return (call-leaf amm_s_jni_error err 1)))
-    (if (and (= kind 9) (or (<= a 0) (<= b 0) (> a 65535) (> b 65535))) (return (call-leaf amm_s_jni_error err 2)))
+    (if (and (or (= kind 9) (= kind 10)) (or (<= a 0) (<= b 0) (> a 65535) (> b 65535))) (return (call-leaf amm_s_jni_error err 2)))
     (if (= kind 3)
       (progn
         (if (or (< d 1) (> d 4)) (return (call-leaf amm_s_jni_error err 3)))
         (if (or (< c 1) (> c 3) (<= a 0) (<= b 0) (< e 0) (> e 100)) (return (call-leaf amm_s_jni_error err 4)))))
     (return 0)))
+
+;; JNI result kind in bits 0..1 and the required jint count above it.
+(def amm_s_jni_shape ((tag i64)) -> i64
+  (return (cond ((= tag 6) 33) ((= tag 3) 2) ((= tag 8) 3) ((= tag 10) 28) (else 24))))
+
+;; Forms the same command vectors as C callers after JNI validation.
+(def amm_s_jni_command ((tag i64) (args (slice u8)) (in i64) (n i64) (lim i64)
+                        (out i64) (olen i64) (profile i64) (cmd (slice u8 mut))) -> i64
+  (if (or (< (len args) 20) (< (len cmd) 88)) (return -1))
+  (let ((a i64 (call-leaf amm_s_jint args 0)) (b i64 (call-leaf amm_s_jint args 1))
+        (c i64 (call-leaf amm_s_jint args 2)) (d i64 (call-leaf amm_s_jint args 3))
+        (e i64 (call-leaf amm_s_jint args 4)))
+    (put-u64! cmd 0 in)
+    (put-u64! cmd 8 n)
+    (if (= tag 3)
+      (progn
+        (put-u64! cmd 16 a) (put-u64! cmd 24 b) (put-u64! cmd 32 c)
+        (put-u64! cmd 40 d) (put-u64! cmd 48 (bit-and e 255))
+        (put-u64! cmd 56 lim) (put-u64! cmd 64 out) (put-u64! cmd 72 olen) (put-u64! cmd 80 profile))
+      (progn
+        (put-u64! cmd 16 (if (or (= tag 6) (= tag 8)) out lim))
+        (put-u64! cmd 24 out)
+        (put-u64! cmd 32 (if (= tag 7) c a))
+        (put-u64! cmd 40 (if (= tag 7) d b))
+        (put-u64! cmd 48 (cond ((= tag 7) 4) ((= tag 10) c) (else 0)))
+        (put-u64! cmd 56 a) (put-u64! cmd 64 b))))
+  (return (if (= tag 10) 9 tag)))
 
 ;; Check a Java input array length, with 0 for a null array: 1..64 MiB, else a negative AmmError with its text in err.
 (def amm_s_jni_check_in_len ((n i64) (err (slice u8 mut))) -> i64
@@ -744,5 +774,7 @@
     (progn
       (if (or (!= (len rec) (sizeof AmmProbe)) (< (len fields) 32)) (return -1))
       (return (if (!= (call-leaf amm_s_jni_pack_probe rec fields) 0) 0 (call-leaf amm_s_jni_error err 10)))))
-  (if (or (!= (len rec) (sizeof AmmImage)) (< (len fields) 24)) (return -1))
-  (return (if (!= (call-leaf amm_s_jni_pack_image rec fields) 0) 0 (call-leaf amm_s_jni_error err 9))))
+  (if (or (!= (len rec) (sizeof AmmImage)) (< (len fields) (if (= kind 10) 28 24))) (return -1))
+  (if (= (call-leaf amm_s_jni_pack_image rec fields) 0) (return (call-leaf amm_s_jni_error err 9)))
+  (if (= kind 10) (put-u32! fields 24 (field-get AmmImage thumbnail_source rec 0)))
+  (return 0))
