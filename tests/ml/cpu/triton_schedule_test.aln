@@ -1,0 +1,78 @@
+;;; CPU-only scheduler and generic tile validation checks.
+
+(import ml.triton :as tr)
+(import ml.gpu_ir :as ir)
+
+;; Computes the reference conflict degree by Euclid's algorithm.
+(def- gcd ((a i64) (b i64)) -> i64
+  (if (fx= b 0) a (gcd b (fxmod a b))))
+
+;; Reduces the stride before multiplication so the oracle can also check fixnum limits.
+(def- degree ((stride i64) (words i64)) -> i64
+  (gcd (fx* (fxmod (if (fx< stride 1) 1 stride) 32) words) 32))
+
+;; Checks the requested padding against the degree of one storage element.
+(def- check-pads ((stride i64) (ty sym) (needs-pad bool) (pads (list i64))) -> bool
+  (if (null pads) t
+    (let* ((pad (car pads))
+           (expected (cond ((or (not needs-pad) (fx<= pad 0)) 0)
+                           ((fx= (fxmod pad 2) 0) (fx+ pad 1))
+                           (t pad))))
+      (and (fx= (tr/smem-optimal-pad stride ty pad) expected)
+           (check-pads stride ty needs-pad (cdr pads))))))
+
+;; Checks the exact degree and minimum requested odd padding for one stride and storage type.
+(def- check-stride ((stride i64) (ty sym) (pads (list i64))) -> bool
+  (let* ((size (ir/ty-bytes ty))
+         (words (if (fx< size 4) 1 (fx/ size 4)))
+         (d (degree stride words)))
+    (and (fx= (tr/smem-bank-conflict-degree stride ty) d)
+         (check-pads stride ty (not (fx= d (degree 1 words))) pads))))
+
+;; Covers every bank residue, nonpositive strides, and high stride and padding boundaries.
+(def- check-schedule ((stride i64)) -> bool
+  (if (fx> stride 65) t
+    (let ((pads '(-1 0 1 2 7 1152921504606846974 1152921504606846975)))
+      (and (check-stride stride 'f32 pads)
+           (check-stride stride 'f64 pads)
+           (check-stride stride 'f16 pads)
+           (check-stride stride 'unknown pads)
+           (check-schedule (fx+ stride 1))))))
+
+;; Requires the reserved-symbol error to win over later generic AST validation.
+(def- check-reserved-lanes () -> bool
+  (let* ((cfg (tr/default-tile-config))
+         (msg "tile-generic: _tile-off and _tile-gid are reserved lane variables")
+         (params (tr/make-tilespec "bad_param" '((x (slice f32 global _tile-off))) nil 'generic nil))
+         (tail (tr/make-tilespec "bad_tail" '((n i32)) nil 'generic '((tl-store . _tile-gid)))))
+    (and (equal (tr/compile-tile-kernel params cfg) (cons 'err msg))
+         (equal (tr/compile-tile-kernel tail cfg) (cons 'err msg))
+         (equal (tr/compile-tile-kernel tail (tr/tileoptconfig-with-block-n cfg 0))
+           (cons 'err (cat "triton: invalid TileOptConfig for bad_tail: "
+                           "block-m, block-n, and block-k must be positive, got (16, 0, 16)"))))))
+
+;; A similarly named binding still lowers and reports the load and masks.
+(def- check-valid-tile () -> bool
+  (let* ((spec (tr/make-tile-spec-from-ast 'copy-masked
+                 '((x (slice f32 global)) (out (slice f32 global mut)) (n i32))
+                 '(BLOCK_N)
+                 '((tl-let ((_tile-offset (tl-arange 0 BLOCK_N))
+                            (v (tl-load x (_tile-offset) :mask (< _tile-offset n) :other 0.0)))
+                     (tl-store out (_tile-offset) v :mask (< _tile-offset n))))))
+         (r (tr/compile-tile-kernel spec (tr/default-tile-config))))
+    (and (eq (car r) 'ok)
+         (let ((report (cadr (cdr r))))
+           (and (fx= (tr/tileoptreport-pass1-coalesced-loads report) 1)
+                (fx= (tr/tileoptreport-pass1-masked-ops report) 2))))))
+
+;; Checks schedule arithmetic and the accepted and rejected generic lowering paths.
+(def main () -> str
+  (cond
+    ((not (and (check-schedule -2)
+               (check-stride -1152921504606846976 'f64 '(0 1 2))
+               (check-stride 1152921504606846974 'f64 '(0 1 2))
+               (check-stride 1152921504606846975 'f64 '(0 1 2))))
+     (error "Triton bank conflict or padding differs from the reference"))
+    ((not (check-reserved-lanes)) (error "Triton reserved lane diagnostic changed"))
+    ((not (check-valid-tile)) (error "Triton generic lowering or report changed"))
+    (t "TRITON_SCHEDULE_OK")))

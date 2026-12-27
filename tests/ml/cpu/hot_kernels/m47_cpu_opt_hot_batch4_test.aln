@@ -1,5 +1,5 @@
 ;;; tests/ml/cpu/hot_kernels/m47_cpu_opt_hot_batch4_test.aln -- Fail-closed --fail-on-opt-fallback gates & bit-exact parity
-;;; for Wave 10A Batch 4 pure-Alien lib/ml/ modules (69 ;; @opt-hot kernels across 9 modules).
+;;; for Wave 10A Batch 4 pure-Alien lib/ml/ modules (72 ;; @opt-hot kernels across 9 modules).
 ;;;
 ;;; Run:
 ;;;   ./build/alien -O2 --lib-dir lib --file tests/ml/cpu/hot_kernels/m47_cpu_opt_hot_batch4_test.aln --run main
@@ -30,14 +30,16 @@
 (def- try-err-p ((r any) (needle str)) -> bool
   (and (vecp r) (eq (at r 0) 'err) (has-sub (str (at r 1)) needle)))
 
-;; Expected (file expected-targets require-zero-total-bailouts) specs covering all 69 ;; @opt-hot Batch 4 kernels.
+;; Expected (file expected-targets require-zero-total-bailouts) specs covering all 72 ;; @opt-hot Batch 4 kernels.
 (def- opt-hot-specs () -> (list any)
   (list (vec "lib/ml/plan_mods/cpu_emit.aln"
              (list "ml.cpu_emit/all-ident-chars-p" "ml.cpu_emit/hex8" "ml.cpu_emit/sanitize-loop") t)
         (vec "lib/ml/plan_mods/cpu_lower.aln"
              (list "ml.cpu_lower/cpu-collect-refs" "ml.cpu_lower/cpu-memo-put-pairs"
                    "ml.cpu_lower/fused-fast-ok-p" "ml.cpu_lower/leading-rows" "ml.cpu_lower/ref-reg-digits") t)
-        (vec "lib/ml/triton.aln" (list "ml.triton/compare-tile-f32-loop") t)
+        (vec "lib/ml/triton.aln"
+             (list "ml.triton/bank-degree" "ml.triton/compare-tile-f32-loop"
+                   "ml.triton/reserved-lane-symbol-p" "ml.triton/smem-optimal-pad") t)
         (vec "lib/ml/recsys_core_mods/recsys_quant_overarch.aln"
              (list "ml.recsys_quant_overarch/all-finite-f64-p" "ml.recsys_quant_overarch/auc-f64-tie"
                    "ml.recsys_quant_overarch/auc-msd-part!" "ml.recsys_quant_overarch/auc-msd-scan!"
@@ -785,7 +787,7 @@
   (let* ((specs (opt-hot-specs))
          (res (sh/run-parallel 4 (make-opt-jobs specs nil)))
          (tot (check-opt-results specs res 0)))
-    (chk "exact 69 active @opt-hot targets across 9 modules" (fx= tot 69))
+    (chk "exact 72 active @opt-hot targets across 9 modules" (fx= tot 72))
     (test-recsys-quant-serve!)
     (test-recsys-quant-overarch!)
     (test-cpu-emit!)
