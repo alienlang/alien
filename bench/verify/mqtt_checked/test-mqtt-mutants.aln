@@ -420,7 +420,7 @@
   (let* ((path "bench/verify/mqtt_checked/")
          (proof (s/split-lines (sh/read-file-or (cat path "MqttCheckedProof.lean") "")))
          (roots (vm/find-manifest-roots (s/split-lines (sh/read-file-or (cat path "mqtt_roots.txt") "")) "MqttCheckedExtracted"))
-         (ctx (make-Context dir lean jobs roots (sh/read-file-or "lib/mqtt_checked.aln" "") proof (vm/index-thm-spans proof)))
+         (ctx (make-Context dir lean jobs roots (sh/read-file-or "lib/checked_net_mods/mqtt_checked.aln" "") proof (vm/index-thm-spans proof)))
          (ms (catalog)))
     (cond ((not (and (= (length ms) 153) (> (len roots) 0)
                      (prepare ctx ms (make-map) (make-map) (make-map) (make-map))))

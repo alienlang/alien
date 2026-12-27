@@ -1,6 +1,6 @@
 (suite
   (name "proto_checked")
-  (source "lib/proto_checked.aln")
+  (source "lib/checked_net_mods/proto_checked.aln")
   (roots-file "bench/verify/proto_checked/proto_roots.txt")
   (roots-module "ProtoCheckedExtracted")
   (extracted-mod "ProtoCheckedExtracted")

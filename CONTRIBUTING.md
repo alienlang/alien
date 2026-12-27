@@ -50,7 +50,7 @@ their original permissive licenses and attribution notices, including:
 Modules written from scratch in Alien with zero verbatim third-party code,
 inspired by published open-source designs:
 
-- [`lib/codec_emit.aln`](lib/codec_emit.aln), [`lib/f32_math.aln`](lib/f32_math.aln), [`lib/swiss_map.aln`](lib/swiss_map.aln), `lib/*_checked.aln`, [`src/xa_air_opt_vec_alias.aln`](src/xa_air_opt_vec_alias.aln), [`src/comp/xa_opt_notes.aln`](src/comp/xa_opt_notes.aln), [`tools/alien_cli/xa_cli_opt_notes.aln`](tools/alien_cli/xa_cli_opt_notes.aln), [`tools/ir_verify/xa_irv_validators.aln`](tools/ir_verify/xa_irv_validators.aln), [`tools/scripts/verify_hw_leaves.aln`](tools/scripts/verify_hw_leaves.aln), and their companion proofs/tests under `bench/verify/` and `tests/` (clean-room designs inspired by `anthropics/rattle`)
+- [`lib/codec_emit.aln`](lib/codec_emit.aln), [`lib/f32_math.aln`](lib/f32_math.aln), [`lib/swiss_map.aln`](lib/swiss_map.aln), `lib/**/*_checked.aln`, [`src/xa_air_opt_vec_alias.aln`](src/xa_air_opt_vec_alias.aln), [`src/comp/xa_opt_notes.aln`](src/comp/xa_opt_notes.aln), [`tools/alien_cli/xa_cli_opt_notes.aln`](tools/alien_cli/xa_cli_opt_notes.aln), [`tools/ir_verify/xa_irv_validators.aln`](tools/ir_verify/xa_irv_validators.aln), [`tools/scripts/verify_hw_leaves.aln`](tools/scripts/verify_hw_leaves.aln), and their companion proofs/tests under `bench/verify/` and `tests/` (clean-room designs inspired by `anthropics/rattle`)
 
 ## Open-Source Scope
 

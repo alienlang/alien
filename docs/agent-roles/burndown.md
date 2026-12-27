@@ -12,7 +12,7 @@ Apply the [root rules](../../AGENTS.md) everywhere. The goal is **only bootstrap
 
 ## Reuse Before Rewriting
 
-- Use [verified codecs](../agents/verification.md) across all `lib/*_checked.aln`, including new ones. Prefer reusable `-into` buffers at untrusted boundaries and [shared emitters](../../lib/codec_emit.aln). For new critical codecs, require extracted proofs of exact errors and round trips plus production mutation tests.
+- Use [verified codecs](../agents/verification.md) across all `lib/**/*_checked.aln`, including new ones. Prefer reusable `-into` buffers at untrusted boundaries and [shared emitters](../../lib/codec_emit.aln). For new critical codecs, require extracted proofs of exact errors and round trips plus production mutation tests.
 - Use [SwissTable](../../lib/swiss_map.aln) SIMD16 control masks (`u8-vec-eq16-mask`, `u8-vec-msb16-mask`), [correctly rounded f32 math](../../lib/f32_math.aln) and inline `f64->f32-bits` and `f32-bits->f64`. Gate hot paths against optimizer fallback.
 - Use `map-get-or`, `get-or`, `vec-get-or`, `pvec-get-or`, `list-head-or` or `try-parse-lisp`. Use `with-arena`, `slice`, `bytes-*`, `string-eq-at`, `string-find`, `par-let`, `pmap-vec` and `pfold`. Avoid composite struct, ADT, `pvec` and multiple-value return guards on tail `funcall` or `apply`. Scalar and built-in collection guards keep constant stack via `rt_tail_guard`.
 

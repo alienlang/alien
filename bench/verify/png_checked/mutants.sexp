@@ -1,6 +1,6 @@
 (suite
   (name "png_checked")
-  (source "lib/png_checked.aln")
+  (source "lib/checked_media_mods/png_checked.aln")
   (copy-libs ("result.aln"))
   (roots-file "bench/verify/png_checked/png_roots.txt")
   (roots-module "PngCheckedExtracted")

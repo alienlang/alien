@@ -128,15 +128,15 @@
          (r-dd (gate-run root no-lean-env runner lib-dir script (list "--files" "../etc/passwd")))
          (r-ab (gate-run root no-lean-env runner lib-dir script (list "--files" "/etc/passwd")))
          (t0 (sys-time-ns))
-         (r-tg (gate-run root no-lean-env runner lib-dir script (list "--files" "lib/wasm_checked.aln")))
+         (r-tg (gate-run root no-lean-env runner lib-dir script (list "--files" "lib/checked_mods/wasm_checked.aln")))
          (dt-ms (fx/ (fx- (sys-time-ns) t0) 1000000))
          (r-rp (gate-run root no-lean-env runner lib-dir script
-                 (list "--files" "lib/wasm_checked.aln" "--files" "lib/dns_checked.aln")))
+                 (list "--files" "lib/checked_mods/wasm_checked.aln" "--files" "lib/checked_net_mods/dns_checked.aln")))
          (r-tr (gate-run root no-lean-env runner lib-dir script (list "--files" "lib/audio_rt/layout.aln")))
          (r-no (gate-run root no-lean-env runner lib-dir script (list "--files" "docs/cli-and-tooling.md")))
          (r-pg (gate-run root no-lean-env runner lib-dir script (list "--files" "lib/pgwire_checked.aln" "--jobs" "1")))
          (r-pg-suite (gate-run root no-lean-env runner lib-dir script (list "--suite" "pgwire-checked")))
-         (r-mqtt (gate-run root no-lean-env runner lib-dir script (list "--files" "lib/mqtt_checked.aln")))
+         (r-mqtt (gate-run root no-lean-env runner lib-dir script (list "--files" "lib/checked_net_mods/mqtt_checked.aln")))
          (r-su (gate-run root no-lean-env runner lib-dir script (list "--suite" "wire-checked")))
          (r-ml (gate-run root no-lean-env runner lib-dir script (list "--suite" "ml-mobile-typed")))
          (r-un (gate-run root no-lean-env runner lib-dir script (list "--suite" "no-such-suite")))
@@ -154,7 +154,7 @@
                        (fx= (at r-dd 0) 2) (fx= (at r-ab 0) 2))
                "invalid --jobs 0, conflicting flags, --changed-from=--output=..., and ../ or abs --files all exit 2" f3))
          (f5 (chk (and (fx= (at r-tg 0) 0) (s/contains (at r-tg 1) "1/1 checks passed"))
-               (cat "targeted --files lib/wasm_checked.aln passes 1/1 (zero lean, " (str dt-ms) " ms)") f4))
+               (cat "targeted --files lib/checked_mods/wasm_checked.aln passes 1/1 (zero lean, " (str dt-ms) " ms)") f4))
          (f6 (chk (and (fx= (at r-rp 0) 0) (s/contains (at r-rp 1) "2/2 checks passed"))
                "repeatable --files a --files b runs 2/2 checks" f5))
          (f7 (chk (and (fx= (at r-tr 0) 0) (s/contains (at r-tr 1) "1/1 checks passed"))
@@ -216,17 +216,17 @@
   (let* ((lib-dir (sh/path-join wt "lib"))
          (ext-sc (sh/path-join wt "bench/verify/check-lean-extraction.aln"))
          (pp-sc (sh/path-join wt "tools/scripts/check_pre_push.aln"))
-         (wpath (sh/path-join wt "lib/wasm_checked.aln"))
+         (wpath (sh/path-join wt "lib/checked_mods/wasm_checked.aln"))
          (worig (sh/read-file-or wpath ""))
          (wmut (replace-once worig "((< v 128) 1)" "((< v 128) 2)"))
          (f0 (chk (and (fx> (len wmut) 1000) (not (equal wmut worig)))
-               "semantic mutation of lib/wasm_checked.aln is non-empty and changes a real expression" fails))
+               "semantic mutation of lib/checked_mods/wasm_checked.aln is non-empty and changes a real expression" fails))
          (_wm (write-file wpath wmut))
-         (r-a1 (gate-run wt no-lean-env runner lib-dir ext-sc (list "--root" wt "--files" "lib/wasm_checked.aln")))
+         (r-a1 (gate-run wt no-lean-env runner lib-dir ext-sc (list "--root" wt "--files" "lib/checked_mods/wasm_checked.aln")))
          (f1 (chk (rejected-with-p r-a1 "--suite wire-checked --update")
-               "mutated lib/wasm_checked.aln fails closed with regen hint" f0))
+               "mutated lib/checked_mods/wasm_checked.aln fails closed with regen hint" f0))
          ;; Stage mutation, then restore CLEAN working tree to prove standalone --staged validates index snapshot!
-         (_sa (git-in wt (list "add" "lib/wasm_checked.aln")))
+         (_sa (git-in wt (list "add" "lib/checked_mods/wasm_checked.aln")))
          (_clean1 (write-file wpath worig))
          (r-sn1 (gate-run wt no-lean-env runner lib-dir ext-sc (list "--root" wt "--staged")))
          (f2 (chk (rejected-with-p r-sn1 "wire-checked")
@@ -261,14 +261,14 @@
          (ext-sc (sh/path-join wt "bench/verify/check-lean-extraction.aln"))
          (pp-sc (sh/path-join wt "tools/scripts/check_pre_push.aln"))
          ;; Trust-boundary C1 test: tamper the candidate runner to exit 0 + print PWNED
-         ;; alongside drifted lib/wasm_checked.aln -> check_pre_push --staged MUST ignore candidate script & fail!
+         ;; alongside drifted lib/checked_mods/wasm_checked.aln -> check_pre_push --staged MUST ignore candidate script & fail!
          (_r1 (git-in wt (list "reset" "--hard" "-q" base-sha)))
-         (wpath (sh/path-join wt "lib/wasm_checked.aln"))
+         (wpath (sh/path-join wt "lib/checked_mods/wasm_checked.aln"))
          (wmut (replace-once (sh/read-file-or wpath "") "((< v 128) 1)" "((< v 128) 2)"))
          (cpath (sh/path-join wt "bench/verify/check-lean-extraction.aln"))
          (_wt1 (write-file wpath wmut))
          (_wt2 (write-file cpath "#!/usr/bin/env alien-run\n;; PWNED candidate bypass attempt\n(def xa-cli-main () -> i64 !io (progn (print \"PWNED\") 0))\n"))
-         (_st1 (git-in wt (list "add" "lib/wasm_checked.aln" "bench/verify/check-lean-extraction.aln")))
+         (_st1 (git-in wt (list "add" "lib/checked_mods/wasm_checked.aln" "bench/verify/check-lean-extraction.aln")))
          (r-tr (gate-run wt no-lean-env runner lib-dir pp-sc (list "--staged" "--trusted-ref" base-sha)))
          (tr-out (combined-out r-tr))
          (f1 (chk (and (not (fx= (at r-tr 0) 0)) (not (s/contains tr-out "PWNED")))
@@ -385,7 +385,7 @@
   (let* ((rv (sh/path-join wt "bench/verify/run_verify.aln"))
          (anchor "    (vec \"WireCheckedExtracted\" 'extracted-typed ")
          (_rv (write-file rv (replace-once (read-file rv) anchor
-                (cat "    (vec \"" nm "\" 'extracted \"" p "\" \"lib/hpack_checked.aln\" nil)\n" anchor)))))
+                (cat "    (vec \"" nm "\" 'extracted \"" p "\" \"lib/checked_net_mods/hpack_checked.aln\" nil)\n" anchor)))))
     (relock wt p t)))
 
 ;; Round-4 hardening tests (part 1): candidate run_verify + removed domain [TRUST-DEFER], local Lean dep scan,
@@ -504,7 +504,7 @@
          (_r7 (git-in wt (list "reset" "--hard" "-q" base-sha)))
          (res-p (sh/path-join wt "lib/result.aln"))
          (_wres (write-file res-p (cat (sh/read-file-or res-p "") "\n(  DEFMACRO sneaky-test-mac () 1)\n")))
-         (r-dm (trusted-gate-run wt no-lean-env runner lib-dir ext-sc root (list "--files" "lib/wasm_checked.aln")))
+         (r-dm (trusted-gate-run wt no-lean-env runner lib-dir ext-sc root (list "--files" "lib/checked_mods/wasm_checked.aln")))
          (dm-out (combined-out r-dm))
          (f3 (chk (and (fx= (at r-dm 0) 0) (s/contains dm-out "[TRUST-DEFER]"))
                "--trusted-mode defers check when modified transitive .aln import defines (  DEFMACRO ...)" f2))
@@ -559,7 +559,7 @@
          (_r (git-in wt (list "reset" "--hard" "-q" base-sha)))
          (p (sh/path-join wt rel))
          (_w (write-file p (cat (sh/read-file-or p "") "\n" snippet "\n")))
-         (res (trusted-gate-run wt no-lean-env runner lib-dir ext-sc root (list "--files" "lib/wasm_checked.aln")))
+         (res (trusted-gate-run wt no-lean-env runner lib-dir ext-sc root (list "--files" "lib/checked_mods/wasm_checked.aln")))
          (out (combined-out res)))
     (chk (and (fx= (at res 0) 0) (s/contains out "[TRUST-DEFER]")) label fails)))
 
@@ -803,22 +803,22 @@
          (ext-sc (sh/path-join wt "bench/verify/check-lean-extraction.aln"))
          (pp-sc (sh/path-join wt "tools/scripts/check_pre_push.aln"))
          (f0 (run-summary-unit-checks fails))
-         (f1 (assert-defmacro-defer root wt base-sha runner no-lean-env "lib/wasm_checked.aln"
+         (f1 (assert-defmacro-defer root wt base-sha runner no-lean-env "lib/checked_mods/wasm_checked.aln"
                "(|defmacro| pipe-mac () 1)"
                "One-Reader AST defers pipe-escaped (|defmacro| ...) in --trusted-mode" f0))
-         (f2 (assert-defmacro-defer root wt base-sha runner no-lean-env "lib/wasm_checked.aln"
+         (f2 (assert-defmacro-defer root wt base-sha runner no-lean-env "lib/checked_mods/wasm_checked.aln"
                "(def- _semi-s () -> str \";\") (defmacro after-semi-mac () 1)"
                "One-Reader AST defers (defmacro ...) after string literal containing ';'" f1))
-         (f3 (assert-defmacro-defer root wt base-sha runner no-lean-env "lib/wasm_checked.aln"
+         (f3 (assert-defmacro-defer root wt base-sha runner no-lean-env "lib/checked_mods/wasm_checked.aln"
                "( ; inline comment before head\n defmacro cmt-mac () 1)"
                "One-Reader AST defers ( ; comment\\n defmacro ...) in --trusted-mode" f2))
          ;; Multiline (import\n result ...) + transitive defmacro in modified lib/result.aln
          (_r4 (git-in wt (list "reset" "--hard" "-q" base-sha)))
-         (wc-p (sh/path-join wt "lib/wasm_checked.aln"))
+         (wc-p (sh/path-join wt "lib/checked_mods/wasm_checked.aln"))
          (rs-p (sh/path-join wt "lib/result.aln"))
          (_wwc (write-file wc-p (cat "(import\n  result\n  :as _r5_res)\n" (sh/read-file-or wc-p ""))))
          (_wrs (write-file rs-p (cat (sh/read-file-or rs-p "") "\n(defmacro multi-imp-mac () 1)\n")))
-         (r-mi (trusted-gate-run wt no-lean-env runner lib-dir ext-sc root (list "--files" "lib/wasm_checked.aln")))
+         (r-mi (trusted-gate-run wt no-lean-env runner lib-dir ext-sc root (list "--files" "lib/checked_mods/wasm_checked.aln")))
          (f4 (chk (and (fx= (at r-mi 0) 0) (s/contains (combined-out r-mi) "[TRUST-DEFER]"))
                "One-Reader AST follows multiline (import\\n result ...) to modified transitive defmacro" f3))
          ;; Mixed-case unguarded tools/Check-Fake-Extraction.aln rejected by check_pre_push --staged
@@ -2257,7 +2257,7 @@
          (r (candidate-run root wt env (list "--trusted-mode" "--trusted-scripts-dir" root "--files"
                                             "bench/verify/check-lean-extraction.aln" "--files" "bench/verify/wire_checked/wire_roots.txt")))
          (f3a (chk (audit-rejects-p r "malformed roots row") "comment-only watched import rejected" f3))
-         (_watch (write-file sc (replace-once src "\"lib/hpack_checked.aln\"" "\"lib/hpack_checked.aln\" \"lib/str.aln\"")))
+         (_watch (write-file sc (replace-once src "\"lib/checked_net_mods/hpack_checked.aln\"" "\"lib/checked_net_mods/hpack_checked.aln\" \"lib/str.aln\"")))
          (f4 (suite-commit-check wt base env "extend watched imports" "" f3a))
          (_reset3 (git-in wt (list "reset" "--hard" "-q" base))))
     f4))
@@ -2455,13 +2455,13 @@
          (sentinel "-- r5 m4 do not overwrite\n")
          (dup-gif (cat "(suite-entry \"gif-checked\" \"roots\" \"-\""
                        " (list \"bench/verify/gif_checked/GifCheckedExtracted.lean\")"
-                       " (list \"lib/gif_checked.aln\" \"bench/verify/gif_checked/gif_roots.txt\") nil)"))
+                       " (list \"lib/checked_media_mods/gif_checked.aln\" \"bench/verify/gif_checked/gif_roots.txt\") nil)"))
          (_wdup (write-file sc (add-registration src dup-gif)))
          (_wgif (write-file gif-out sentinel))
          (r-m4a (gate-run wt env runner lib-dir sc (list "--root" wt "--suite" "gif-checked" "--update")))
          (r-m4b (gate-run wt env runner lib-dir sc (list "--root" wt "--all" "--update")))
          (r-m4c (gate-run wt env runner lib-dir sc (list "--root" wt "--suite" "gif-checked")))
-         (r-m4d (gate-run wt env runner lib-dir sc (list "--root" wt "--files" "lib/gif_checked.aln")))
+         (r-m4d (gate-run wt env runner lib-dir sc (list "--root" wt "--files" "lib/checked_media_mods/gif_checked.aln")))
          (kept (equal (read-file gif-out) sentinel))
          (_rs-m4 (git-in wt (list "reset" "--hard" "-q" base)))
          ;; L2: changing ogg-checked from typed to - in extraction_manifest.txt without runner update fails closed.
@@ -2550,8 +2550,8 @@
   -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((gif (module-text wt "gif_checked")) (cbor (module-text wt "cbor_checked")) (wasm (module-text wt "wasm_checked")) (mark "lib/TOPIC-FOLDERS")
          (weak (replace-once cbor "(u8-vec-ref buf i) 0)" "(u8-vec-ref buf i) 1)"))
-         (gf (mp/flat-path "lib/gif_checked.aln")) (gt "lib/trial_mods/gif_checked.aln") (cf (mp/flat-path "lib/cbor_checked.aln")) (ct "lib/trial_mods/cbor_checked.aln")
-         (wf (mp/flat-path "lib/wasm_checked.aln")) (wt1 "lib/trial_mods/wasm_checked.aln") (ef (mp/flat-path "lib/ptx_dw_mods/dw_gpu_engine_ptx_agg_a.aln")) (emit (module-text wt "dw_gpu_engine_ptx_agg_a"))
+         (gf (mp/flat-path "lib/checked_media_mods/gif_checked.aln")) (gt "lib/trial_mods/gif_checked.aln") (cf (mp/flat-path "lib/checked_mods/cbor_checked.aln")) (ct "lib/trial_mods/cbor_checked.aln")
+         (wf (mp/flat-path "lib/checked_mods/wasm_checked.aln")) (wt1 "lib/trial_mods/wasm_checked.aln") (ef (mp/flat-path "lib/ptx_dw_mods/dw_gpu_engine_ptx_agg_a.aln")) (emit (module-text wt "dw_gpu_engine_ptx_agg_a"))
          ;; Start flat whatever the checkout does, so that the cases do not depend on a later wave. The move tool rewrites the
          ;; paths above, hence flat-path.
          (flat (layout-commit wt base (list (cons (mp/locate wt gf) nil) (cons (mp/locate wt cf) nil) (cons (mp/locate wt wf) nil) (cons (mp/locate wt ef) nil) (cons ef emit) (cons gf gif) (cons cf cbor) (cons wf wasm))))

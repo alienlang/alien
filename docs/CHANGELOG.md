@@ -2740,17 +2740,17 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 - Added [PostgreSQL v3.0 checked framing](../lib/pgwire_checked.aln) and 16 canonical encoders.
   The clean-room extraction and mutation methodology was inspired by [Rattle](https://github.com/anthropics/rattle).
-- Added [checked MQTT 3.1.1 and 5.0 framing](../lib/mqtt_checked.aln) and canonical packet encoders.
+- Added [checked MQTT 3.1.1 and 5.0 framing](../lib/checked_net_mods/mqtt_checked.aln) and canonical packet encoders.
   The [mechanically extracted proof suite](../bench/verify/mqtt_checked/) uses a clean-room
   checked-codec methodology inspired by [anthropics/rattle](https://github.com/anthropics/rattle).
-- Added [Redis and Valkey RESP2/RESP3 checked framing](../lib/resp_checked.aln) with resumable pipelines and
+- Added [Redis and Valkey RESP2/RESP3 checked framing](../lib/checked_net_mods/resp_checked.aln) with resumable pipelines and
   canonical request encoders, using the same methodology.
 - Added [MySQL and MariaDB checked packets](../lib/checked_mods/mysql_checked.aln): multi-packet runs, sequence rules, strict
   length-encoded integers, command and response validation, and canonical encoders proved to round-trip.
-- Added [checked PDF 1.0-2.0 classic framing](../lib/pdf_checked.aln) and a minimal PDF 1.4 encoder.
+- Added [checked PDF 1.0-2.0 classic framing](../lib/checked_mods/pdf_checked.aln) and a minimal PDF 1.4 encoder.
   The [mechanically extracted proof suite](../bench/verify/pdf_checked/) uses a clean-room
   checked-codec methodology inspired by [anthropics/rattle](https://github.com/anthropics/rattle).
-- Added [checked Apache Arrow IPC validation](../lib/arrow_ipc_checked.aln) for streams, files and
+- Added [checked Apache Arrow IPC validation](../lib/checked_mods/arrow_ipc_checked.aln) for streams, files and
   tensors, with a minimal UInt8 stream encoder. The [mechanically extracted proof suite](../bench/verify/arrow_ipc_checked/)
   uses a clean-room checked-codec methodology inspired by [anthropics/rattle](https://github.com/anthropics/rattle).
 

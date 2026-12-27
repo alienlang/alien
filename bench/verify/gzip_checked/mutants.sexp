@@ -1,6 +1,6 @@
 (suite
   (name "gzip_checked")
-  (source "lib/gzip_checked.aln")
+  (source "lib/checked_mods/gzip_checked.aln")
   (roots-file "bench/verify/gzip_checked/gzip_roots.txt")
   (roots-module "GzipCheckedExtracted")
   (extracted-mod "GzipCheckedExtracted")

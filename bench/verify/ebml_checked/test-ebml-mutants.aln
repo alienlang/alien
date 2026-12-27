@@ -1549,7 +1549,7 @@
       ((fx> (len miss) 0)
        (progn (print-err (cat "[FAIL] ebml mutants: target theorem not public in proof file: " miss)) nil))
       ((fx> (len bad-n) 0)
-       (progn (print-err (cat "[FAIL] ebml mutants: needle not unique in lib/ebml_checked.aln: " bad-n)) nil))
+       (progn (print-err (cat "[FAIL] ebml mutants: needle not unique in lib/checked_media_mods/ebml_checked.aln: " bad-n)) nil))
       (t t))))
 
 ;; ============================================================================
@@ -1785,7 +1785,7 @@
   (let* ((ms (ebml-mutants))
          (n-ms (length ms))
          (thm-idx (index-thm-spans (s/split-lines (sh/read-file-or proof-file ""))))
-         (lib-src (sh/read-file-or "lib/ebml_checked.aln" ""))
+         (lib-src (sh/read-file-or "lib/checked_media_mods/ebml_checked.aln" ""))
          (batch-sz jobs)
          (n-batches (fx/ (fx+ n-ms (fx- batch-sz 1)) batch-sz)))
     (if (not (validate-mutant-catalog ms thm-idx lib-src))

@@ -1,6 +1,6 @@
 (suite
   (name "sqlite_checked")
-  (source "lib/sqlite_checked.aln")
+  (source "lib/checked_mods/sqlite_checked.aln")
   (roots-file "bench/verify/sqlite_checked/sqlite_roots.txt")
   (roots-module "SqliteCheckedExtracted")
   (extracted-mod "SqliteCheckedExtracted")

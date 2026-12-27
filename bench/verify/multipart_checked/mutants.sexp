@@ -1,6 +1,6 @@
 (suite
   (name "multipart_checked")
-  (source "lib/multipart_checked.aln")
+  (source "lib/checked_net_mods/multipart_checked.aln")
   (roots-file "bench/verify/multipart_checked/multipart_roots.txt")
   (roots-module "MultipartCheckedExtracted")
   (extracted-mod "MultipartCheckedExtracted")

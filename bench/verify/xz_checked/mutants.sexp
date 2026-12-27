@@ -1,6 +1,6 @@
 (suite
   (name "xz_checked")
-  (source "lib/xz_checked.aln")
+  (source "lib/checked_mods/xz_checked.aln")
   (roots-file "bench/verify/xz_checked/xz_roots.txt")
   (roots-module "XzCheckedExtracted")
   (extracted-mod "XzCheckedExtracted")

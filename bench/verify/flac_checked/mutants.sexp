@@ -1,6 +1,6 @@
 (suite
   (name "flac_checked")
-  (source "lib/flac_checked.aln")
+  (source "lib/checked_media_mods/flac_checked.aln")
   (roots-file "bench/verify/flac_checked/flac_roots.txt")
   (roots-module "FlacCheckedExtracted")
   (extracted-mod "FlacCheckedExtracted")

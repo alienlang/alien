@@ -1,6 +1,6 @@
 (suite
   (name "snappy_checked")
-  (source "lib/snappy_checked.aln")
+  (source "lib/checked_mods/snappy_checked.aln")
   (roots-file "bench/verify/snappy_checked/snappy_roots.txt")
   (roots-module "SnappyCheckedExtracted")
   (extracted-mod "SnappyCheckedExtracted")

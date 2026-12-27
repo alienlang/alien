@@ -1,6 +1,6 @@
 (suite
   (name "gif_checked")
-  (source "lib/gif_checked.aln")
+  (source "lib/checked_media_mods/gif_checked.aln")
   (roots-file "bench/verify/gif_checked/gif_roots.txt")
   (roots-module "GifCheckedExtracted")
   (extracted-mod "GifCheckedExtracted")

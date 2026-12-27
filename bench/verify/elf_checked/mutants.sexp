@@ -1,6 +1,6 @@
 (suite
   (name "elf_checked")
-  (source "lib/elf_checked.aln")
+  (source "lib/checked_mods/elf_checked.aln")
   (copy-libs ("result.aln"))
   (roots-file "bench/verify/elf_checked/elf_roots.txt")
   (roots-module "ElfCheckedExtracted")

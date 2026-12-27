@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; Real-production mutant testing + 500,000-iteration decorrelated property fuzzer
-;;; + 10,000-iteration raw random-byte robustness sweep for lib/parquet_checked.aln
+;;; + 10,000-iteration raw random-byte robustness sweep for lib/checked_mods/parquet_checked.aln
 ;;; (Apache Parquet PAR1 file footer, Thrift TCompactProtocol FileMetaData,
 ;;; SchemaElement, RowGroup, ColumnChunk, ColumnMetaData, PageHeader v1/v2
 ;;; checked validator, and canonical minimal Parquet 1.0 encoder).
@@ -17,7 +17,7 @@
 ;;;    scan stopping at `#print axioms `, validates the 100-mutant catalog in O(M) via
 ;;;    `(map str bool)` (exact count 100, zero duplicate IDs, zero duplicate edits,
 ;;;    unique needles, 94 distinct public targets), injects 100 real-production faults into
-;;;    temp copies of lib/parquet_checked.aln, re-extracts ParquetCheckedExtracted with
+;;;    temp copies of lib/checked_mods/parquet_checked.aln, re-extracts ParquetCheckedExtracted with
 ;;;    `--typed --import-prelude`, enforces result-count == mutant-count across all 4
 ;;;    parallel phases, and asserts Lean rejects each mutant inside its pinned PUBLIC
 ;;;    theorem span.
@@ -1227,7 +1227,7 @@
            (key (cat (nth 3 m) "\n=>\n" (nth 4 m))))
       (if (not (null (get seen key))) (car m) (find-dup-edit (cdr ms) (put seen key t))))))
 
-;; Verify every mutant needle occurs uniquely in lib/parquet_checked.aln and differs from repl.
+;; Verify every mutant needle occurs uniquely in lib/checked_mods/parquet_checked.aln and differs from repl.
 (def- find-bad-needle ((ms (list (list str))) (src str)) -> str
   (if (null ms)
     ""
@@ -1347,7 +1347,7 @@
       (progn (print "[PASS] positive control: unmutated ParquetCheckedProof.lean compiles cleanly") t)
       (progn (print-err (cat "[FAIL] positive control failed: " (at r3 1) (at r3 2))) nil))))
 
-;; Prepare one mutant scratch workspace (copy lib/parquet_checked.aln, inject unique fault).
+;; Prepare one mutant scratch workspace (copy lib/checked_mods/parquet_checked.aln, inject unique fault).
 (def- prep-mutant-dir ((dir str) (m (list str))) -> bool (!io !fs !try)
   (let* ((label (car m))
          (lib-file (nth 1 m))
@@ -1365,7 +1365,7 @@
             t
             (progn (print-err (cat "[FAIL] mutant " label ": unique pattern not found in " lib-file)) nil)))))))
 
-;; Materialize mutated copies of lib/parquet_checked.aln for every catalog entry.
+;; Materialize mutated copies of lib/checked_mods/parquet_checked.aln for every catalog entry.
 (def- prep-all-mutants ((dir str) (ms (list (list str)))) -> i64 (!io !fs !try)
   (if (null ms)
     0
@@ -1588,7 +1588,7 @@
                         (proof-file str) (jobs i64)) -> i64 (!io !fs !exec !actors !try)
   (let* ((ms (parquet-mutants))
          (n-ms (length ms))
-         (src (sh/read-file-or "lib/parquet_checked.aln" ""))
+         (src (sh/read-file-or "lib/checked_mods/parquet_checked.aln" ""))
          (proof (sh/read-file-or proof-file "")) (lines (s/split-lines proof))
          (thm-idx (index-thm-spans lines))
          (all-idx (index-thm-spans (s/split-lines (s/replace-all proof "private theorem " "theorem ")))))

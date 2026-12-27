@@ -163,7 +163,7 @@ every wave adding Wasm32 capabilities extends `xa_irv_wasm_fs.aln` before enabli
    - Wasm32 `--out-obj` and linked `.wasm`: audited by `tools/ir_verify/xa_irv_wasm_fs.aln` (proposed,
      delivered in `S3-2`, lifting the live Wasm32 `--verify-ir` rejection at
      [`docs/alien-s.md`](../../alien-s.md) (line 439)), built on
-     [`lib/wasm_checked.aln`](../../../lib/wasm_checked.aln#L2-L5) (lines 2-5, framing validation) plus an inner instruction, import,
+     [`lib/checked_mods/wasm_checked.aln`](../../../lib/checked_mods/wasm_checked.aln#L2-L5) (lines 2-5, framing validation) plus an inner instruction, import,
      table, element-segment, start-function, memory, and `linking` v2 decoder. Its trusted authority is
      strictly CLI policy (`--strict-unpriv`, `--allow-extern-c <sym:sig,...>`, `--allow-static-mut`,
      `--allow-wasm-grow`, `--wasm-feature relaxed-simd`, `--allow-bounded-recursion --max-stack-bytes`),
@@ -802,10 +802,10 @@ and AArch64 nested EL0 exception veneers
   signed displacement checks (`[-2^31, 2^31 - 1]` for x86-64 `PC32`, `[-4 GiB, +4 GiB)` page delta for
   AArch64 `ADRP`).
 - **Lean-verified checked-codec proof plan (32-bit `(hi, lo)` limbs):** Because
-  [`lib/elf_checked.aln`](../../../lib/elf_checked.aln#L4-L15) (lines 4-15),
-  [`lib/elf_checked.aln`](../../../lib/elf_checked.aln#L64) (line 64),
-  [`lib/elf_checked.aln`](../../../lib/elf_checked.aln#L156-L160) (lines 156-160), and
-  [`lib/elf_checked.aln`](../../../lib/elf_checked.aln#L425-L436) (lines 425-436) operate in 61-bit fixnums
+  [`lib/checked_mods/elf_checked.aln`](../../../lib/checked_mods/elf_checked.aln#L4-L15) (lines 4-15),
+  [`lib/checked_mods/elf_checked.aln`](../../../lib/checked_mods/elf_checked.aln#L64) (line 64),
+  [`lib/checked_mods/elf_checked.aln`](../../../lib/checked_mods/elf_checked.aln#L156-L160) (lines 156-160), and
+  [`lib/checked_mods/elf_checked.aln`](../../../lib/checked_mods/elf_checked.aln#L425-L436) (lines 425-436) operate in 61-bit fixnums
   (`max-fixnum = 2^60 - 1`, rejecting `p_vaddr >= 2^60` with error `-6`), `S3-6` leaves all existing roots
   and error codes unchanged and adds a separate root `elf64-validate-kernel-image` representing full
   unsigned 64-bit addresses as **32-bit `(hi, lo)` fixnum limb pairs** (mirrored identically in the Lean

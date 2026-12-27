@@ -1,6 +1,6 @@
 (suite
   (name "tar_checked")
-  (source "lib/tar_checked.aln")
+  (source "lib/checked_mods/tar_checked.aln")
   (roots-file "bench/verify/tar_checked/tar_roots.txt")
   (roots-module "TarCheckedExtracted")
   (extracted-mod "TarCheckedExtracted")

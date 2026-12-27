@@ -1,6 +1,6 @@
 (suite
   (name "msgpack_checked")
-  (source "lib/msgpack_checked.aln")
+  (source "lib/checked_mods/msgpack_checked.aln")
   (roots-file "bench/verify/msgpack_checked/msgpack_roots.txt")
   (roots-module "MsgpackCheckedExtracted")
   (extracted-mod "MsgpackCheckedExtracted")

@@ -1,6 +1,6 @@
 (suite
   (name "webp_checked")
-  (source "lib/webp_checked.aln")
+  (source "lib/checked_media_mods/webp_checked.aln")
   (roots-file "bench/verify/webp_checked/webp_roots.txt")
   (roots-module "WebpCheckedExtracted")
   (extracted-mod "WebpCheckedExtracted")

@@ -356,10 +356,11 @@
 ;; Exercise both kinds of undeclared dependencies with an otherwise valid suite.
 (def- test-imports ((root str)) -> bool (!io !fs !exec !try)
   (let ((simp "bench/verify/AlienSimp.lean") (emit "lib/codec_emit.aln"))
-    (and (sh/mkdir-p (cat root "/bench/verify/dns_checked")) (sh/mkdir-p (cat root "/lib"))
+    (and (sh/mkdir-p (cat root "/bench/verify/dns_checked")) (sh/mkdir-p (cat root "/lib/checked_net_mods"))
          (copy-fixture root (list "bench/verify/dns_checked/mutants.sexp" "bench/verify/dns_checked/dns_roots.txt"
                                   "bench/verify/dns_checked/DnsCheckedProof.lean" "bench/verify/AlienPrelude.lean"
-                                  "bench/verify/AlienTypedPrelude.lean" "lib/dns_checked.aln" "lib/result.aln"))
+                                  "bench/verify/AlienTypedPrelude.lean" "lib/TOPIC-FOLDERS"
+                                  "lib/checked_net_mods/dns_checked.aln" "lib/result.aln"))
          (link-fixture root simp) (link-fixture root emit)
          (rejects-path? root "dns" "missing or linked AlienSimp.lean")
          (sys-unlink (sh/path-join root simp)) (copy-fixture root (list simp))
@@ -372,6 +373,8 @@
     (and (suite-file? manifest) (suite-file? fuzz)
          (sh/mkdir-p (sh/path-join root dir)) (rejects-path? root "bmp" "missing or unreadable manifest")
          (link-fixture root manifest) (rejects-path? root "bmp" linked) (sys-unlink dst) (sh/cp-file manifest dst)
+         (sh/mkdir-p (sh/path-join root "lib/checked_media_mods"))
+         (copy-fixture root (list "lib/TOPIC-FOLDERS" "lib/checked_media_mods/bmp_checked.aln"))
          (link-fixture root fuzz) (rejects-path? root "bmp" "missing or linked fuzz.aln")
          (sh/mkdir-p (cat root "/other")) (link-fixture (cat root "/other") "bench")
          (rejects-path? (cat root "/other") "bmp" linked) (test-imports root))))
