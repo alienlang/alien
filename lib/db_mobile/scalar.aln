@@ -66,34 +66,45 @@
   (def dbm-f64-finite-p ((r f64)) -> bool
     (and (f64= r r) (f64= (f64- r r) 0.0)))
 
-  ;; Check interior fields seven bytes at a time using the high-bit mask 0x80808080808080.
-  (def- ascii-interior-p ((s str) (i i64) (end i64)) -> bool
+  ;; Find the first high bit in a short tail or a word already known to contain one.
+  (def- ascii-stop-byte ((s str) (i i64) (end i64)) -> i64
+    (if (or (fx>= i end) (fx>= (at s i) 128)) i (ascii-stop-byte s (fx+ i 1) end)))
+
+  ;; Scan two words per iteration. The last two loads can overlap inside the validated span.
+  (def- ascii-stop-words ((s str) (i i64) (end i64)) -> i64
     (cond
-      ((fx<= (fx+ i 7) end)
-       (and (fx= (fxand (bytes-u56-at s i) 36170086419038336) 0) (ascii-interior-p s (fx+ i 7) end)))
-      ((fx>= i end) t)
-      (t (and (fx< (at s i) 128) (ascii-interior-p s (fx+ i 1) end)))))
+      ((fx>= (fx- end i) 16)
+       (if (u64= (u64-and (u64-or (bytes-u64-at s i) (bytes-u64-at s (fx+ i 8))) 9259542123273814144) 0)
+         (ascii-stop-words s (fx+ i 16) end)
+         (ascii-stop-byte s i end)))
+      ((fx>= (fx- end i) 8)
+       (if (u64= (u64-and (u64-or (bytes-u64-at s i) (bytes-u64-at s (fx- end 8))) 9259542123273814144) 0)
+         end
+         (ascii-stop-byte s i end)))
+      ((fx>= (fx- end i) 4)
+       (if (fx= (fxand (fxor (bytes-u32-at s i) (bytes-u32-at s (fx- end 4))) 2155905152) 0)
+         end
+         (ascii-stop-byte s i end)))
+      (t (ascii-stop-byte s i end))))
+
+  ;; Find the first non-ASCII byte within a validated span, or return an index at or past end.
+  (def- ascii-stop ((s str) (i i64) (end i64)) -> i64
+    (if (and (fx> (fx- end i) 16) (fx<= (fx- (len s) end) (fx- end i)))
+      (bytes-find-non-ascii s i)
+      (ascii-stop-words s i end)))
 
   ;; Check a validated [i,end) field without copying. Bound the native finder's extra scan to one field length.
   (def dbm-ascii-span-p ((s str) (i i64) (end i64)) -> bool
-    (if (fx<= (fx- (len s) end) (fx- end i))
-      (fx>= (bytes-find-non-ascii s i) end)
-      (ascii-interior-p s i end)))
+    (fx>= (ascii-stop s i end) end))
 
   ;; Strict RFC 3629 UTF-8 validation directly over validated slice raw[i..end) in strict O(end - i).
-  ;; Fast-paths multibyte bytes directly, uses 4-byte SWAR on short ASCII runs and long-tail slices,
-  ;; and upgrades to SIMD bytes-find-non-ascii when >= 4 ASCII bytes remain and trailing bytes <= remaining slice.
   (def- utf8-range-loop ((raw str) (i i64) (end i64)) -> bool
     (if (fx>= i end)
       t
       (let ((b0 (at raw i)))
         (cond
           ((fx< b0 128)
-           (if (and (fx<= (fx+ i 4) end) (fx= (fxand (bytes-u32-at raw i) 2155905152) 0))
-             (if (fx<= (fx- (len raw) end) (fx- end i))
-               (utf8-range-loop raw (bytes-find-non-ascii raw (fx+ i 4)) end)
-               (utf8-range-loop raw (fx+ i 4) end))
-             (utf8-range-loop raw (fx+ i 1) end)))
+           (utf8-range-loop raw (ascii-stop raw i end) end))
           ((and (fx>= b0 194) (fx<= b0 223))
            (if (and (fx< (fx+ i 1) end) (fx= (fxand (at raw (fx+ i 1)) 192) 128))
              (utf8-range-loop raw (fx+ i 2) end)
@@ -127,6 +138,10 @@
       ((or (fx< i 0) (fx< end i) (fx> end (len raw))) nil)
       (t (utf8-range-loop raw i end))))
 
-  ;; True when byte string s is strictly valid RFC 3629 UTF-8.
+  ;; True when byte string s is strictly valid RFC 3629 UTF-8 (fast-paths whole ASCII strings inline).
   (def dbm-utf8-valid-p ((s str)) -> bool
-    (dbm-utf8-range-p s 0 (len s))))
+    (let ((n (len s)))
+      (if (fx= n 0)
+        t
+        (let ((p (if (fx> n 16) (bytes-find-non-ascii s 0) (ascii-stop-words s 0 n))))
+          (if (fx>= p n) t (utf8-range-loop s p n)))))))

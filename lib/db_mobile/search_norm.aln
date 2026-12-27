@@ -237,11 +237,19 @@
   (def- f64-fin-nonneg-p ((x f64)) -> bool
     (and (sl/dbm-f64-finite-p x) (not (f64< x 0.0))))
 
-  ;; Evaluate odd-power Horner polynomial sum_{j=1..10} u2^(j-1)/(2j+1) in exact reverse order k=19,17..3.
-  (def- ln-horner ((u2 f64) (k i64) (acc f64)) -> f64
-    (if (fx< k 3)
-      acc
-      (ln-horner u2 (fx- k 2) (f64+ (f64/ 1.0 (f64 (fx+ k 0))) (f64* u2 acc)))))
+  ;; Evaluate the fixed odd-power Horner polynomial with correctly rounded binary64 reciprocals.
+  ;; Each multiply and add retains the order of evaluation from denominator 21 down to 3.
+  (def- ln-horner ((u2 f64)) -> f64
+    (let* ((p21 0.047619047619047616)
+           (p19 (f64+ 0.05263157894736842 (f64* u2 p21)))
+           (p17 (f64+ 0.058823529411764705 (f64* u2 p19)))
+           (p15 (f64+ 0.06666666666666667 (f64* u2 p17)))
+           (p13 (f64+ 0.07692307692307693 (f64* u2 p15)))
+           (p11 (f64+ 0.09090909090909091 (f64* u2 p13)))
+           (p9 (f64+ 0.1111111111111111 (f64* u2 p11)))
+           (p7 (f64+ 0.14285714285714285 (f64* u2 p9)))
+           (p5 (f64+ 0.2 (f64* u2 p7))))
+      (f64+ 0.3333333333333333 (f64* u2 p5))))
 
   ;; Exact power-of-2 argument reduction into [sqrt(0.5), sqrt(2)] followed by odd-power Horner ln(m) + e*ln(2)
   ;; (zero strbuf/byte-cast allocations; drops f64-bytes runtime helpers from alienpic_db_wasm32; <= 3 ULPs).
@@ -254,7 +262,7 @@
       (t (let* ((u (f64/ (f64- m 1.0) (f64+ m 1.0)))
                 (u2 (f64* u u))
                 (u2x (f64* 2.0 u))
-                (ln-m (f64+ u2x (f64* u2x (f64* u2 (ln-horner u2 19 (f64/ 1.0 21.0))))))
+                (ln-m (f64+ u2x (f64* u2x (f64* u2 (ln-horner u2)))))
                 (ef (f64 (fx+ e 0))))
            (f64+ (f64* ef (LN2-HI)) (f64+ ln-m (f64* ef (LN2-LO))))))))
 

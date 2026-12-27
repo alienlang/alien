@@ -548,9 +548,14 @@
       ((fx<= (cmp-rows-by-sorts (car a) (car b) sks) 0) (merge-rows (cdr a) b sks (cons (car a) acc)))
       (t (merge-rows a (cdr b) sks (cons (car b) acc)))))
 
-  ;; Wrap each row into a singleton run (100% tail-recursive).
-  (def- to-runs ((rs (list dbt/DbRow)) (acc (list (list dbt/DbRow)))) -> (list (list dbt/DbRow))
-    (if (null rs) (reverse acc) (to-runs (cdr rs) (cons (list (car rs)) acc))))
+  ;; Seed the merge with stable two-row runs, avoiding a singleton list and first merge for every row.
+  (def- to-runs ((rs (list dbt/DbRow)) (sks (list SortKey)) (acc (list (list dbt/DbRow)))) -> (list (list dbt/DbRow))
+    (cond
+      ((null rs) (reverse acc))
+      ((null (cdr rs)) (reverse (cons rs acc)))
+      (t (let ((a (car rs)) (b (car (cdr rs))))
+           (to-runs (cdr (cdr rs)) sks
+                    (cons (if (fx<= (cmp-rows-by-sorts a b sks) 0) (list a b) (list b a)) acc))))))
 
   ;; Merge adjacent runs pairwise (100% tail-recursive).
   (def- merge-pairs ((runs (list (list dbt/DbRow))) (sks (list SortKey)) (acc (list (list dbt/DbRow))))
@@ -569,7 +574,7 @@
 
   ;; Sort rows by sks in O(n log n) time (no-op when sks is empty since rows are already in PK order).
   (def- sort-rows ((rs (list dbt/DbRow)) (sks (list SortKey))) -> (list dbt/DbRow)
-    (if (null sks) rs (sort-runs (to-runs rs nil) sks)))
+    (if (null sks) rs (sort-runs (to-runs rs sks nil) sks)))
 
   ;; Project one row's values vector according to column index list cs (100% tail-recursive).
   (def- proj-vals-loop ((src (vec dbt/DbVal)) (cs (list i64)) (i i64) (out (!vec dbt/DbVal))) -> (vec dbt/DbVal)
