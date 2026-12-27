@@ -70,12 +70,14 @@
   ;; Converts a positive row absmax and clip ratio alpha into a strictly positive INT8 scale.
   (def- alpha-to-scale ((amax f64) (alpha f64)) -> f64
     (let* ((clipped (f64* alpha amax)) (s (f64/ clipped 127.0))) (cond ((f64> s 0.0) s) ((f64> clipped 0.0) clipped) (t (amax-to-scale amax)))))
-  ;; Canonical Family-5 SIMD max/min reductions for exact branchless max(|x|) == max(max(x), -min(x)).
-  (def- row-max-simd ((v &f64-vec) (i i64) (end i64) (mx f64)) -> f64 (if (fx>= i end) mx (let ((x (f64-vec-ref v i))) (row-max-simd v (fx+ i 1) end (if (f64> x mx) x mx)))))
-  (def- row-min-simd ((v f64-vec) (i i64) (end i64) (mn f64)) -> f64 (if (fx>= i end) mn (let ((x (f64-vec-ref v i))) (row-min-simd v (fx+ i 1) end (if (f64< x mn) x mn)))))
-  ;; Computes max|v[base+j..base+k)| using SIMD max & min reductions (0-ULP exact on finite values).
+  ;; Canonical Family-5 8-wide AVX-512 single-pass max+min reduction for exact branchless max(|x|) == max(max(x), -min(x)).
+  (def- row-minmax-simd ((v &f64-vec) (i i64) (end i64) (mx f64) (mn f64)) -> (values f64 f64)
+    (if (fx>= i end) (values mx mn)
+      (let ((x (f64-vec-ref v i))) (row-minmax-simd v (fx+ i 1) end (if (f64> x mx) x mx) (if (f64< x mn) x mn)))))
+  ;; Computes max|v[base+j..base+k)| in ONE 8-wide AVX-512 pass (0-ULP exact on finite values).
   (def- row-amax ((v f64-vec) (base i64) (j i64) (k i64) (acc f64)) -> f64
-    (let* ((s (fx+ base j)) (e (fx+ base k)) (mx (row-max-simd v s e acc)) (mn (f64- 0.0 (row-min-simd v s e (f64- 0.0 acc))))) (if (f64> mx mn) mx mn)))
+    (bind (mx mn0) (row-minmax-simd v (fx+ base j) (fx+ base k) acc (f64- 0.0 acc))
+      (let ((mn (f64- 0.0 mn0))) (if (f64> mx mn) mx mn))))
   ;; 8-wide AVX-512 / 4-wide AVX2 branchless IEEE-754 RNE quantization storing shifted (qi + 1.5*2^52 + 128) in tmp[0..k) (0-ULP exact).
   (def- quant-row-rne-f64 ((v f64-vec) (base i64) (j i64) (k i64) (scale f64) (tmp !f64-vec)) -> !f64-vec
     (if (fx>= j k) tmp
@@ -164,14 +166,9 @@
              ((q5 !f64-vec) (sum4-sq-264 q4 0 tc s0 s1 s2 s3)))
         (channel-sse4-ch w base (fx+ off tc) k sc0 sc1 sc2 sc3 amax
           (f64-vec-ref q5 1056) (f64-vec-ref q5 1057) (f64-vec-ref q5 1058) (f64-vec-ref q5 1059) q5))))
-  ;; L1d-chunked (256-elem) 1-candidate exact left-to-right SSE evaluator storing sum in sq[1056] (0 ULP exact).
+  ;; 4-wide AVX2 lv3 exact left-to-right 1-candidate SSE sum over sq[0..tc) (0 ULP exact).
   (def- sum1-sq-seq ((sq &f64-vec) (j i64) (tc i64) (acc f64)) -> f64
-    (cond
-      ((fx<= (fx+ j 4) tc)
-       (let ((d0 (f64-vec-ref sq j)) (d1 (f64-vec-ref sq (fx+ j 1))) (d2 (f64-vec-ref sq (fx+ j 2))) (d3 (f64-vec-ref sq (fx+ j 3))))
-         (sum1-sq-seq sq (fx+ j 4) tc (f64+ (f64+ (f64+ (f64+ acc (f64* d0 d0)) (f64* d1 d1)) (f64* d2 d2)) (f64* d3 d3)))))
-      ((fx< j tc) (let ((d0 (f64-vec-ref sq j))) (sum1-sq-seq sq (fx+ j 1) tc (f64+ acc (f64* d0 d0)))))
-      (t acc)))
+    (if (fx>= j tc) acc (let ((d0 (f64-vec-ref sq j))) (sum1-sq-seq sq (fx+ j 1) tc (f64+ acc (f64* d0 d0))))))
   (def- channel-sse1-ch ((w f64-vec) (base i64) (off i64) (k i64) (sc0 f64) (amax f64) (acc f64) (sq !f64-vec)) -> !f64-vec
     (if (fx>= off k) (f64-vec-set sq 1056 acc)
       (let* ((rem (fx- k off)) (tc (if (fx> rem 256) 256 rem))
@@ -1034,13 +1031,11 @@
                          (emax f64) (eidx i64) (eidx2 i64) (ob i64) (n i64) (ld i64) (k i64) (out !f64-vec)) -> !f64-vec
     (let* ((s-ok (and ws-safe (f64> emax 1.0e-145) (f64< emax 1.0e145)))
            ((out1 !f64-vec)
-            (cond
-              ((not s-ok) (w8a16-post1-unsafe out ob (fx- n 1) emax ws bias))
-              ((null bias) (w8a16-post1-safe-nb out ob 0 n emax ws))
-              (t (w8a16-post1-safe-b out ob 0 n emax ws bias))))
+            (cond ((not s-ok) (w8a16-post1-unsafe out ob (fx- n 1) emax ws bias))
+                  ((null bias) (w8a16-post1-safe-nb out ob 0 n emax ws))
+                  (t (w8a16-post1-safe-b out ob 0 n emax ws bias))))
            (eoff2 (if (fx< eidx2 0) -1 (fx* eidx2 ld)))
-           (emax2 (if (fx< eidx2 0) 0.0
-                    (let* ((v2 (f64-vec-ref a (fx+ ab eidx2))) (n2 (f64- 0.0 v2))) (if (f64> v2 n2) v2 n2)))))
+           (emax2 (if (fx< eidx2 0) 0.0 (let* ((v2 (f64-vec-ref a (fx+ ab eidx2))) (n2 (f64- 0.0 v2))) (if (f64> v2 n2) v2 n2)))))
       (w8a16-fixup-zero1 a ab qd wt ws bias emax (fx* eidx ld) eoff2 emax2 ob 0 n k out1)))
   ;; Scans rows [r..r1) into meta[6*bm+1]: hmax, lmax, hidx, lidx, hidx2, lidx2, flags (zero values boxing).
   (def- w8a16-scan-meta ((a f64-vec) (r0 i64) (r i64) (r1 i64) (bm i64) (k i64) (flags i64)
@@ -1122,29 +1117,22 @@
                           (r0 i64) (r i64) (r1 i64) (n i64) (ld i64) (k i64) (out !f64-vec)) -> !f64-vec
     (if (fx>= r r1) out
       (let* ((ri (fx- r r0)) (ab (fx* r k)) (ob (fx* r n)) (rb (fx* ri n)) (lb (fx+ lboff rb))
-             (hmax (f64-vec-ref meta ri))
-             (lmax (f64-vec-ref meta (fx+ bm ri)))
-             (hidx (f64->int (f64-vec-ref meta (fx+ (fxshl bm 1) ri))))
-             (lidx (f64->int (f64-vec-ref meta (fx+ (fx* 3 bm) ri))))
-             (hidx2 (f64->int (f64-vec-ref meta (fx+ (fxshl bm 2) ri))))
-             (lidx2 (f64->int (f64-vec-ref meta (fx+ (fx* 5 bm) ri))))
-             (hoff2 (if (fx< hidx2 0) -1 (fx* hidx2 ld)))
-             (loff2 (if (fx< lidx2 0) -1 (fx* lidx2 ld)))
-             (hmax2 (if (fx< hidx2 0) 0.0
-                      (let* ((v2 (f64-vec-ref a (fx+ ab hidx2))) (n2 (f64- 0.0 v2))) (if (f64> v2 n2) v2 n2))))
-             (lmax2 (if (fx< lidx2 0) 0.0
-                      (let* ((v2 (f64-vec-ref a (fx+ ab lidx2))) (n2 (f64- 0.0 v2))) (if (f64> v2 n2) v2 n2))))
+             (hmax (f64-vec-ref meta ri)) (lmax (f64-vec-ref meta (fx+ bm ri)))
+             (hoff (fx* (f64->int (f64-vec-ref meta (fx+ (fxshl bm 1) ri))) ld))
+             (loff (fx* (f64->int (f64-vec-ref meta (fx+ (fx* 3 bm) ri))) ld))
+             (hidx2 (f64->int (f64-vec-ref meta (fx+ (fxshl bm 2) ri)))) (lidx2 (f64->int (f64-vec-ref meta (fx+ (fx* 5 bm) ri))))
+             (hmax2 (if (fx< hidx2 0) 0.0 (let* ((v2 (f64-vec-ref a (fx+ ab hidx2))) (n2 (f64- 0.0 v2))) (if (f64> v2 n2) v2 n2))))
+             (lmax2 (if (fx< lidx2 0) 0.0 (let* ((v2 (f64-vec-ref a (fx+ ab lidx2))) (n2 (f64- 0.0 v2))) (if (f64> v2 n2) v2 n2))))
              (s-ok (and ws-safe
                         (or (f64= hmax 0.0) (and (f64> hmax 1.0e-145) (f64< hmax 1.0e145)))
                         (or (f64= lmax 0.0) (and (f64> lmax 1.0e-145) (f64< lmax 1.0e145)))))
              ((out1 !f64-vec)
-              (cond
-                ((not s-ok) (w8a16-post2-unsafe hraw lraw rb lb ob 0 n hmax lmax ws bias out))
-                ((null bias) (w8a16-post2-safe-nb hraw lraw rb lb ob 0 n hmax lmax ws out))
-                (t (w8a16-post2-safe-b hraw lraw rb lb ob 0 n hmax lmax ws bias out))))
+              (cond ((not s-ok) (w8a16-post2-unsafe hraw lraw rb lb ob 0 n hmax lmax ws bias out))
+                    ((null bias) (w8a16-post2-safe-nb hraw lraw rb lb ob 0 n hmax lmax ws out))
+                    (t (w8a16-post2-safe-b hraw lraw rb lb ob 0 n hmax lmax ws bias out))))
              ((out2 !f64-vec)
-              (w8a16-fixup-zero2 a ab qd wt ws bias hraw lraw rb lb hmax (fx* hidx ld) hoff2 hmax2
-                                 lmax (fx* lidx ld) loff2 lmax2 ob 0 n k out1)))
+              (w8a16-fixup-zero2 a ab qd wt ws bias hraw lraw rb lb hmax hoff (if (fx< hidx2 0) -1 (fx* hidx2 ld)) hmax2
+                                 lmax loff (if (fx< lidx2 0) -1 (fx* lidx2 ld)) lmax2 ob 0 n k out1)))
         (w8a16-fin-block2 a qd wt ws bias ws-safe meta bm hraw lraw lboff r0 (fx+ r 1) r1 n ld k out2))))
   ;; Computes all rows of W8A16 via KC=12 512-bit 2x4 GEMM lazily allocating band-2 scratch (fused dual-band wt pack!).
   (def- matmul-w8a16-tr-rows ((a f64-vec) (qd i64-vec) (wt f64-vec) (ws f64-vec) (bias any) (ws-safe bool)
@@ -1260,20 +1248,15 @@
          (cons 'ok (matmul-w8a8-u8-rows (cdr va) as dyn (cdr vw) ws
                                         bias 0 m n ka (f64-vec-make (fx* m n) 0.0)))))))
   ;; Calibration quality metrics (SQNR, cosine similarity, MAE, max abs, RMSE)
-  ;; 8-wide AVX-512 / 4-wide AVX2 abs-diff into L1D chunk buffer buf[0..tc) (0-ULP exact).
+  ;; 8-wide AVX-512 / 4-wide AVX2 abs-diff into L1D chunk buffer buf[0..tc) + single-pass max (0-ULP exact).
   (def- diff-abs-simd ((r f64-vec) (a f64-vec) (off i64) (j i64) (tc i64) (buf !f64-vec)) -> !f64-vec
     (if (fx>= j tc) buf (let* ((k (fx+ off j)) (d (f64- (f64-vec-ref r k) (f64-vec-ref a k))) (nd (f64- 0.0 d))) (diff-abs-simd r a off (fx+ j 1) tc (f64-vec-set buf j (if (f64> d nd) d nd))))))
-  ;; Single-pass L1d-chunked finiteness + 8-wide AVX-512 max|ref|, max|approx|, max|ref-approx| reusing 792-elem buf (streams r & a ONCE!).
-  (def- metrics-prescan ((r f64-vec) (a f64-vec) (i i64) (n i64) (rmx f64) (rmn f64) (amx f64) (amn f64) (me f64) (buf !f64-vec)) -> !f64-vec
-    (if (fx>= i n)
-      (let* ((nrmn (f64- 0.0 rmn)) (mr (if (f64> rmx nrmn) rmx nrmn)) (namn (f64- 0.0 amn)) (ma (if (f64> amx namn) amx namn)))
-        (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set buf 764 1.0) 765 mr) 766 ma) 767 me))
-      (let* ((rem (fx- n i)) (tc (if (fx> rem 760) 760 rem)) (e (fx+ i tc)))
-        (if (or (not (all-finite-f64-scan r i e)) (not (all-finite-f64-scan a i e)))
-          (f64-vec-set buf 764 0.0)
-          (let* ((rmx1 (row-max-simd r i e rmx)) (rmn1 (row-min-simd r i e rmn)) (amx1 (row-max-simd a i e amx)) (amn1 (row-min-simd a i e amn))
-                 ((b1 !f64-vec) (diff-abs-simd r a i 0 tc buf)))
-            (metrics-prescan r a e n rmx1 rmn1 amx1 amn1 (row-max-simd b1 0 tc me) b1))))))
+  (def- buf-max-simd ((b &f64-vec) (i i64) (e i64) (mx f64)) -> f64 (if (fx>= i e) mx (let ((x (f64-vec-ref b i))) (buf-max-simd b (fx+ i 1) e (if (f64> x mx) x mx)))))
+  ;; L1d-chunked 8-wide AVX-512 max|ref-approx| over verified-finite r & a reusing 792-elem buf (0 bind, 100% PWF-clean!).
+  (def- metrics-max-diff ((r f64-vec) (a f64-vec) (i i64) (n i64) (me f64) (buf !f64-vec)) -> !f64-vec
+    (if (fx>= i n) (f64-vec-set buf 767 me)
+      (let* ((rem (fx- n i)) (tc (if (fx> rem 760) 760 rem)) ((b1 !f64-vec) (diff-abs-simd r a i 0 tc buf)))
+        (metrics-max-diff r a (fx+ i tc) n (buf-max-simd b1 0 tc me) b1))))
   ;; Clamps a cosine similarity scalar into [-1.0, 1.0].
   (def- clamp-cos ((c f64)) -> f64 (cond ((f64> c 1.0) 1.0) ((f64< c -1.0) -1.0) (t c)))
   ;; Finalizes QuantMetrics from accumulated normalized sums.
@@ -1323,14 +1306,15 @@
   ;; Computes SQNR (dB), cosine similarity, max abs error, MAE, and RMSE between ref and approx.
   (def eval-quant-metrics ((ref f64-vec) (approx f64-vec)) -> (pair sym any)
     (let ((nr (f64-vec-len ref)) (na (f64-vec-len approx)))
-      (if (or (fx<= nr 0) (not (fx= nr na))) (cons 'err "eval-quant-metrics: vectors must be non-empty with equal length")
-        (let* (((mbuf !f64-vec) (metrics-prescan ref approx 0 nr 0.0 0.0 0.0 0.0 0.0 (f64-vec-make 792 0.0)))
-               (ok (f64= (f64-vec-ref mbuf 764) 1.0)) (mr (f64-vec-ref mbuf 765)) (ma (f64-vec-ref mbuf 766)) (me (f64-vec-ref mbuf 767)))
-          (cond ((not ok) (cons 'err "eval-quant-metrics: inputs must contain only finite values"))
-                ((not (num/f64-finite-p me)) (cons 'err "eval-quant-metrics: difference overflows finite f64"))
-                ((and (f64= mr 0.0) (f64= ma 0.0)) (cons 'ok (make-quantmetrics 120.0 1.0 0.0 0.0 0.0)))
-                ((and (f64> mr 0.0) (f64> ma 0.0) (f64> me 0.0)) (cons 'ok (eval-metrics-chunks ref approx 0 nr mr ma me mbuf (f64-vec-make 5 0.0))))
-                (t (cons 'ok (eval-metrics-loop ref approx 0 nr mr ma me 0.0 0.0 0.0 0.0 0.0))))))))
+      (cond ((or (fx<= nr 0) (not (fx= nr na))) (cons 'err "eval-quant-metrics: vectors must be non-empty with equal length"))
+            ((or (not (all-finite-f64-p ref 0 nr)) (not (all-finite-f64-p approx 0 nr)))
+             (cons 'err "eval-quant-metrics: inputs must contain only finite values"))
+            (t (let* ((mr (row-amax ref 0 0 nr 0.0)) (ma (row-amax approx 0 0 nr 0.0))
+                      ((mbuf !f64-vec) (metrics-max-diff ref approx 0 nr 0.0 (f64-vec-make 792 0.0))) (me (f64-vec-ref mbuf 767)))
+                 (cond ((not (num/f64-finite-p me)) (cons 'err "eval-quant-metrics: difference overflows finite f64"))
+                       ((and (f64= mr 0.0) (f64= ma 0.0)) (cons 'ok (make-quantmetrics 120.0 1.0 0.0 0.0 0.0)))
+                       ((and (f64> mr 0.0) (f64> ma 0.0) (f64> me 0.0)) (cons 'ok (eval-metrics-chunks ref approx 0 nr mr ma me mbuf (f64-vec-make 5 0.0))))
+                       (t (cons 'ok (eval-metrics-loop ref approx 0 nr mr ma me 0.0 0.0 0.0 0.0 0.0)))))))))
   ;; Signed int8 <-> two's-complement u8-vec packing for FFI interop
   ;; Packs signed int8 elements qv[i..n) into two's-complement bytes in out.
   (def- pack-i8-loop ((qv i64-vec) (i i64) (n i64) (out !u8-vec)) -> !u8-vec
