@@ -194,18 +194,15 @@
 
   ;; Decode canonical unsigned LEB128 varint <= u32 max from ext-bytes raw[off..end) (100% tail-recursive).
   (def- read-uvarint-loop ((raw ext-bytes) (off i64) (end i64) (shift i64) (acc i64)) -> (values i64 i64 bool)
-    (if (or (fx>= off end) (fx> shift 28))
+    (if (fx>= off end)
       (values 0 off nil)
-      (let* ((b (ext-bytes-u8-at raw off))
-             (lo (fxand b 127))
-             (cont (not (fx= (fxand b 128) 0))))
+      (let* ((b (ext-bytes-u8-at raw off)) (next (fx+ off 1))
+             (v (fxor acc (fxshl (fxand b 127) shift))))
         (cond
-          ((and (fx= shift 28) (or cont (fx> lo 15))) (values 0 off nil))
-          ((and (not cont) (fx> shift 0) (fx= lo 0)) (values 0 off nil))
-          (t (let ((nxt (fxor acc (fxshl lo shift))))
-               (if cont
-                 (read-uvarint-loop raw (fx+ off 1) end (fx+ shift 7) nxt)
-                 (values nxt (fx+ off 1) t))))))))
+          ((and (fx> b 15) (fx= shift 28)) (values 0 off nil))
+          ((fx>= b 128) (read-uvarint-loop raw next end (fx+ shift 7) v))
+          ((and (fx= b 0) (fx> shift 0)) (values 0 off nil))
+          (t (values v next t))))))
 
   ;; Decode canonical unsigned u32 LEB128 varint from ext-bytes raw[off..end).
   (def- read-uvarint ((raw ext-bytes) (off i64) (end i64)) -> (values i64 i64 bool)
@@ -971,40 +968,38 @@
 
   ;; Decode (df, poff, plen) varint triple at p inside [p, end) (shared by decode-blk-entry).
   (def- decode-blk-tail ((raw ext-bytes) (vcrc i64) (p i64) (end i64) (ord i64) (tm str))
-      -> (values bool str TermInfo i64)
-    (let ((bad (make-terminfo 0 0 0 0 0 raw)))
-      (bind (df p1 ok1) (read-uvarint raw p end)
-        (if (not ok1)
-          (values nil "" bad end)
-          (bind (poff p2 ok2) (read-uvarint raw p1 end)
-            (if (not ok2)
-              (values nil "" bad end)
-              (bind (plen p3 ok3) (read-uvarint raw p2 end)
-                (if (not ok3)
-                  (values nil "" bad end)
-                  (values t tm (make-terminfo ord df poff plen vcrc raw) p3)))))))))
+      -> (values (? TermInfo) str i64)
+    (bind (df p1 ok1) (read-uvarint raw p end)
+      (if (not ok1)
+        (values nil "" end)
+        (bind (poff p2 ok2) (read-uvarint raw p1 end)
+          (if (not ok2)
+            (values nil "" end)
+            (bind (plen p3 ok3) (read-uvarint raw p2 end)
+              (if (not ok3)
+                (values nil "" end)
+                (values (make-terminfo ord df poff plen vcrc raw) tm p3))))))))
 
-  ;; Bounds-safe decode of front-coded term entry at pos inside [pos, end); returns (values ok? tm info next-pos).
+  ;; Bounds-safe decode of a front-coded term entry; nil info marks failure without a sentinel allocation.
   (def- decode-blk-entry ((raw ext-bytes) (vcrc i64) (pos i64) (end i64) (j i64) (ord i64) (prev str))
-      -> (values bool str TermInfo i64)
-    (let ((bad (make-terminfo 0 0 0 0 0 raw)))
-      (cond
-        ((or (fx< pos 0) (fx>= pos end)) (values nil "" bad end))
-        ((fx= j 0)
-         (bind (tlen p1 ok1) (read-uvarint raw pos end)
-           (if (or (not ok1) (fx< tlen 1) (fx> tlen (ADMF-MAX-TERM-BYTES)) (fx> tlen (fx- end p1)))
-             (values nil "" bad end)
-             (decode-blk-tail raw vcrc (fx+ p1 tlen) end ord (ext-bytes-to-str raw p1 tlen)))))
-        (t
-         (bind (sh p1 ok1) (read-uvarint raw pos end)
-           (if (or (not ok1) (fx> sh (len prev)))
-             (values nil "" bad end)
-             (bind (slen p2 ok2) (read-uvarint raw p1 end)
-               (if (or (not ok2) (fx> slen (fx- end p2))
-                       (fx< (fx+ sh slen) 1) (fx> (fx+ sh slen) (ADMF-MAX-TERM-BYTES)))
-                 (values nil "" bad end)
-                 (decode-blk-tail raw vcrc (fx+ p2 slen) end ord
-                                  (cat (sub prev 0 sh) (ext-bytes-to-str raw p2 slen)))))))))))
+      -> (values (? TermInfo) str i64)
+    (cond
+      ((or (fx< pos 0) (fx>= pos end)) (values nil "" end))
+      ((fx= j 0)
+       (bind (tlen p1 ok1) (read-uvarint raw pos end)
+         (if (or (not ok1) (fx< tlen 1) (fx> tlen (ADMF-MAX-TERM-BYTES)) (fx> tlen (fx- end p1)))
+           (values nil "" end)
+           (decode-blk-tail raw vcrc (fx+ p1 tlen) end ord (ext-bytes-to-str raw p1 tlen)))))
+      (t
+       (bind (sh p1 ok1) (read-uvarint raw pos end)
+         (if (or (not ok1) (fx> sh (len prev)))
+           (values nil "" end)
+           (bind (slen p2 ok2) (read-uvarint raw p1 end)
+             (if (or (not ok2) (fx> slen (fx- end p2))
+                     (fx< (fx+ sh slen) 1) (fx> (fx+ sh slen) (ADMF-MAX-TERM-BYTES)))
+               (values nil "" end)
+               (decode-blk-tail raw vcrc (fx+ p2 slen) end ord
+                                (cat (sub prev 0 sh) (ext-bytes-to-str raw p2 slen))))))))))
 
   ;; Zero-alloc common prefix length between raw[off..off+slen) and key[koff..klen) (100% tail-recursive).
   (def- ext-key-cpl ((raw ext-bytes) (off i64) (slen i64) (key str) (koff i64) (klen i64) (i i64)) -> i64
@@ -1073,9 +1068,9 @@
   ;; Decode target entry index tgt (0..ecnt-1) inside block b, failing closed on corruption (tail-rec).
   (def- scan-blk-at ((raw ext-bytes) (vcrc i64) (pos i64) (end i64) (j i64) (tgt i64) (base-ord i64) (prev str))
       -> (? (pair str TermInfo))
-    (bind (ok tm ti nxt) (decode-blk-entry raw vcrc pos end j (fx+ base-ord j) prev)
+    (bind (ti tm nxt) (decode-blk-entry raw vcrc pos end j (fx+ base-ord j) prev)
       (cond
-        ((not ok) nil)
+        ((null ti) nil)
         ((fx= j tgt) (cons tm ti))
         (t (scan-blk-at raw vcrc nxt end (fx+ j 1) tgt base-ord tm)))))
 
@@ -1095,9 +1090,9 @@
                         (prev str) (key str)) -> i64
     (if (fx>= j ecnt)
       (fx+ base-ord ecnt)
-      (bind (ok tm _ nxt) (decode-blk-entry raw vcrc pos end j (fx+ base-ord j) prev)
+      (bind (ti tm nxt) (decode-blk-entry raw vcrc pos end j (fx+ base-ord j) prev)
         (cond
-          ((not ok) -1)
+          ((null ti) -1)
           ((fx>= (su/str-cmp tm key) 0) (fx+ base-ord j))
           (t (scan-blk-lower raw vcrc nxt end (fx+ j 1) ecnt base-ord tm key))))))
 
@@ -1106,8 +1101,8 @@
                            (min-ord i64) (prev str) (pref str)) -> i64
     (if (fx>= j ecnt)
       (fx+ base-ord ecnt)
-      (bind (ok tm _ nxt) (decode-blk-entry raw vcrc pos end j (fx+ base-ord j) prev)
-        (if (not ok)
+      (bind (ti tm nxt) (decode-blk-entry raw vcrc pos end j (fx+ base-ord j) prev)
+        (if (null ti)
           -1
           (let ((ord (fx+ base-ord j)))
             (if (and (fx>= ord min-ord) (not (su/str-has-prefix-p tm pref)))
@@ -1154,51 +1149,44 @@
            (fx>= poff 0) (fx>= plen 1) (fx<= poff (fx- po-end po-base))
            (fx<= plen (fx- (fx- po-end po-base) poff)))))
 
-  ;; Decode per-set-field TFs of one posting into an affine vector, returning (ok? vec next-pos) (tail-rec).
-  (def- read-posting-tfs-vec ((raw ext-bytes) (pos i64) (end i64) (fm i64) (f i64) (nf i64)
-                              (out (!vec i64))) -> (values bool (vec i64) i64)
-    (cond
-      ((fx>= f nf) (values t out pos))
-      ((fx= (fxand fm (fxshl 1 f)) 0)
-       (read-posting-tfs-vec raw pos end fm (fx+ f 1) nf out))
-      (t
-       (bind (tf1 nxt ok) (read-uvarint raw pos end)
-         (if (not ok)
-           (values nil out pos)
-           (read-posting-tfs-vec raw nxt end fm (fx+ f 1) nf (vec-set out f (fx+ tf1 1))))))))
+  ;; A validated field mask specifies exactly which slots get a TF; visit its set bits in field order.
+  (def- read-posting-tfs-vec ((raw ext-bytes) (pos i64) (end i64) (fm i64) (out (!vec i64)))
+      -> (values bool (vec i64) i64)
+    (if (fx= fm 0)
+      (values t out pos)
+      (bind (tf1 nxt ok) (read-uvarint raw pos end)
+        (if (not ok) (values nil out pos)
+          (read-posting-tfs-vec raw nxt end (fxand fm (fx- fm 1)) (vec-set out (i64-ctz fm) (fx+ tf1 1)))))))
 
-  ;; Skip per-set-field TFs of one non-matching posting, returning (ok? next-pos) (zero alloc; tail-rec).
-  (def- skip-posting-tfs ((raw ext-bytes) (pos i64) (end i64) (fm i64) (f i64) (nf i64)) -> (values bool i64)
-    (cond
-      ((fx>= f nf) (values t pos))
-      ((fx= (fxand fm (fxshl 1 f)) 0)
-       (skip-posting-tfs raw pos end fm (fx+ f 1) nf))
-      (t
-       (bind (_v nxt ok) (read-uvarint raw pos end)
-         (if (not ok) (values nil pos) (skip-posting-tfs raw nxt end fm (fx+ f 1) nf))))))
+  ;; Each set bit in the validated field mask contributes one TF; clear it after skipping its varint.
+  (def- skip-posting-tfs ((raw ext-bytes) (pos i64) (end i64) (fm i64)) -> (values bool i64)
+    (if (fx= fm 0)
+      (values t pos)
+      (bind (_v nxt ok) (read-uvarint raw pos end)
+        (if (not ok) (values nil pos) (skip-posting-tfs raw nxt end (fxand fm (fx- fm 1)))))))
 
   ;; Stream delta-varint postings looking for target ordinal tgt-ord (enforcing ord < nd & valid fmask; tail-rec).
-  (def- scan-posting-for-ord ((raw ext-bytes) (pos i64) (end i64) (i i64) (df i64) (nd i64) (nf i64) (max-mask i64)
-                              (has-prev bool) (prev i64) (tgt-ord i64)) -> (? (vec i64))
-    (if (fx>= i df)
+  (def- scan-posting-for-ord ((raw ext-bytes) (pos i64) (end i64) (left i64) (nd i64) (nf i64) (max-mask i64)
+                              (prev i64) (tgt-ord i64)) -> (? (vec i64))
+    (if (fx<= left 0)
       nil
       (bind (d p1 ok1) (read-uvarint raw pos end)
         (if (not ok1)
           nil
-          (let ((ord (if has-prev (fx+ (fx+ prev 1) d) d)))
+          (let ((ord (fx+ (fx+ prev 1) d)))
             (if (or (fx< ord 0) (fx>= ord nd) (fx> ord tgt-ord))
               nil
               (bind (fm p2 ok2) (read-uvarint raw p1 end)
                 (cond
                   ((or (not ok2) (fx< fm 1) (fx> fm max-mask)) nil)
                   ((fx= ord tgt-ord)
-                   (bind (ok3 tfs _p3) (read-posting-tfs-vec raw p2 end fm 0 nf (vec-make nf 0))
+                   (bind (ok3 tfs _p3) (read-posting-tfs-vec raw p2 end fm (vec-make nf 0))
                      (if ok3 tfs nil)))
                   (t
-                   (bind (ok3 p3) (skip-posting-tfs raw p2 end fm 0 nf)
+                   (bind (ok3 p3) (skip-posting-tfs raw p2 end fm)
                      (if (not ok3)
                        nil
-                       (scan-posting-for-ord raw p3 end (fx+ i 1) df nd nf max-mask t ord tgt-ord))))))))))))
+                       (scan-posting-for-ord raw p3 end (fx- left 1) nd nf max-mask ord tgt-ord))))))))))))
 
   ;; Zero-alloc streaming TF lookup for ordinal ord in term ti directly on ADMF ext-bytes (nil if absent/invalid).
   (def search-seg-view-posting-tfs ((v SearchSegView) (ti TermInfo) (ord i64)) -> (? (vec i64))
@@ -1207,27 +1195,27 @@
         nil
         (let* ((start (fx+ (searchsegview-postings-off v) (terminfo-post-off ti)))
                (end (fx+ start (terminfo-post-len ti))))
-          (scan-posting-for-ord (searchsegview-raw v) start end 0 (terminfo-df ti) nd nf
-                                (fx- (fxshl 1 nf) 1) nil 0 ord)))))
+          (scan-posting-for-ord (searchsegview-raw v) start end (terminfo-df ti) nd nf
+                                (fx- (fxshl 1 nf) 1) -1 ord)))))
 
   ;; Stream all ascending document ordinals from term ti's postings (enforcing ord < nd & valid fmask; tail-rec).
-  (def- scan-posting-ords ((raw ext-bytes) (pos i64) (end i64) (i i64) (df i64) (nd i64) (nf i64) (max-mask i64)
-                           (has-prev bool) (prev i64) (acc (list i64))) -> (list i64)
-    (if (fx>= i df)
+  (def- scan-posting-ords ((raw ext-bytes) (pos i64) (end i64) (left i64) (nd i64) (max-mask i64)
+                           (prev i64) (acc (list i64))) -> (list i64)
+    (if (fx<= left 0)
       (if (fx= pos end) (reverse acc) nil)
       (bind (d p1 ok1) (read-uvarint raw pos end)
         (if (not ok1)
           nil
-          (let ((ord (if has-prev (fx+ (fx+ prev 1) d) d)))
+          (let ((ord (fx+ (fx+ prev 1) d)))
             (if (or (fx< ord 0) (fx>= ord nd))
               nil
               (bind (fm p2 ok2) (read-uvarint raw p1 end)
                 (if (or (not ok2) (fx< fm 1) (fx> fm max-mask))
                   nil
-                  (bind (ok3 p3) (skip-posting-tfs raw p2 end fm 0 nf)
+                  (bind (ok3 p3) (skip-posting-tfs raw p2 end fm)
                     (if (not ok3)
                       nil
-                      (scan-posting-ords raw p3 end (fx+ i 1) df nd nf max-mask t ord (cons ord acc))))))))))))
+                      (scan-posting-ords raw p3 end (fx- left 1) nd max-mask ord (cons ord acc))))))))))))
 
   ;; Return ascending document ordinals from term ti directly from ADMF ext-bytes (nil if ti invalid/foreign).
   (def search-seg-view-posting-ords ((v SearchSegView) (ti TermInfo)) -> (list i64)
@@ -1236,8 +1224,8 @@
       (let* ((nf (searchsegview-nfields v))
              (start (fx+ (searchsegview-postings-off v) (terminfo-post-off ti)))
              (end (fx+ start (terminfo-post-len ti))))
-        (scan-posting-ords (searchsegview-raw v) start end 0 (terminfo-df ti) (searchsegview-doc-count v)
-                           nf (fx- (fxshl 1 nf) 1) nil 0 nil))))
+        (scan-posting-ords (searchsegview-raw v) start end (terminfo-df ti) (searchsegview-doc-count v)
+                           (fx- (fxshl 1 nf) 1) -1 nil))))
 
   ;; Decode cnt ascending delta-varint ordinals starting at ext-bytes raw[pos..end) enforcing 0 <= o < nd.
   (def- read-delta-ords ((raw ext-bytes) (pos i64) (end i64) (i i64) (cnt i64) (nd i64)
@@ -1371,21 +1359,21 @@
           (not (fx= (fxand b bit) 0))))))
 
   ;; Stream-count exact deleted ordinals in raw[pos..end) against map del-m (zero alloc; 100% tail-recursive).
-  (def- count-del-map-in-postings ((raw ext-bytes) (pos i64) (end i64) (i i64) (df i64) (nf i64)
-                                   (del-m (map i64 bool)) (has-prev bool) (prev i64) (acc i64)) -> i64
-    (if (fx>= i df)
+  (def- count-del-map-in-postings ((raw ext-bytes) (pos i64) (end i64) (left i64) (max-mask i64)
+                                   (del-m (map i64 bool)) (prev i64) (acc i64)) -> i64
+    (if (fx<= left 0)
       acc
       (bind (d p1 ok1) (read-uvarint raw pos end)
         (if (not ok1)
           -1
-          (let ((ord (if has-prev (fx+ (fx+ prev 1) d) d)))
-            (bind (fm p2 ok2) (read-uvarint raw p1 end)
-              (if (not ok2)
-                -1
-                (bind (ok3 p3) (skip-posting-tfs raw p2 end fm 0 nf)
-                  (if (not ok3)
-                    -1
-                    (count-del-map-in-postings raw p3 end (fx+ i 1) df nf del-m t ord
+          (bind (fm p2 ok2) (read-uvarint raw p1 end)
+            (if (not ok2)
+              -1
+              (bind (ok3 p3) (skip-posting-tfs raw p2 end (fxand fm max-mask))
+                (if (not ok3)
+                  -1
+                  (let ((ord (fx+ (fx+ prev 1) d)))
+                    (count-del-map-in-postings raw p3 end (fx- left 1) max-mask del-m ord
                                                (if (has del-m ord) (fx+ acc 1) acc)))))))))))
 
   ;; Count deleted postings for term ti in v against del-m with zero allocation (-1 on invalid ti).
@@ -1394,8 +1382,8 @@
       -1
       (let* ((start (fx+ (searchsegview-postings-off v) (terminfo-post-off ti)))
              (end (fx+ start (terminfo-post-len ti))))
-        (count-del-map-in-postings (searchsegview-raw v) start end 0 (terminfo-df ti)
-                                   (searchsegview-nfields v) del-m nil 0 0))))
+        (count-del-map-in-postings (searchsegview-raw v) start end (terminfo-df ti)
+                                   (fx- (fxshl 1 (searchsegview-nfields v)) 1) del-m -1 0))))
 
   ;; R15-1 zero-alloc: verify every term in adj-m matches its exact deleted count in v via in-place lookup,
   ;; accumulating sum(adj-m values) (returns (values ok? adj-sum); 100% tail-recursive).
@@ -1436,7 +1424,7 @@
                       (values nil 0)
                       (let* ((start (fx+ po-base poff))
                              (pend (fx+ start plen))
-                             (dc (count-del-map-in-postings raw start pend 0 df nf del-m nil 0 0)))
+                             (dc (count-del-map-in-postings raw start pend df (fx- (fxshl 1 nf) 1) del-m -1 0)))
                         (if (fx< dc 0)
                           (values nil 0)
                           (sum-del-blk-entries-zeroalloc v p3 end (fx+ j 1) ecnt del-m (fx+ acc dc))))))))))))))
@@ -1583,20 +1571,27 @@
                (ov-a (map-get-or ov-adj tm 0)))
           (fx- (terminfo-df ti) (fx+ base-a ov-a))))))
 
-  ;; Scan terms in [ti..nt) collecting those whose postings contain ord (100% tail-recursive).
-  (def- mseg-doc-terms-loop ((v SearchSegView) (ord i64) (ti i64) (nt i64) (acc (list str))) -> (list str)
+  ;; Decode each front-coded entry once while finding the terms of a document.
+  (def- mseg-doc-terms-loop ((v SearchSegView) (ord i64) (ti i64) (nt i64) (pos i64) (ecnt i64)
+                            (prev str) (acc (list str))) -> (list str)
     (if (fx>= ti nt)
       (reverse acc)
-      (let ((pr (search-seg-view-term-at v ti)))
-        (cond
-          ((null pr) (reverse acc))
-          ((not (null (search-seg-view-posting-tfs v (cdr pr) ord)))
-           (mseg-doc-terms-loop v ord (fx+ ti 1) nt (cons (car pr) acc)))
-          (t (mseg-doc-terms-loop v ord (fx+ ti 1) nt acc))))))
+      (let ((j (fxmod ti (ADMF-BLOCK-SIZE))))
+        (bind (ok start cnt)
+              (if (fx= j 0) (blk-scan-span v (fx/ ti (ADMF-BLOCK-SIZE))) (values t pos ecnt))
+          (if (or (not ok) (fx>= j cnt))
+            (reverse acc)
+            (bind (info tm nxt)
+                  (decode-blk-entry (searchsegview-raw v) (searchsegview-crc v) start
+                                    (searchsegview-block-index-off v) j ti prev)
+              (if (null info)
+                (reverse acc)
+                (mseg-doc-terms-loop v ord (fx+ ti 1) nt nxt cnt tm
+                                     (if (null (search-seg-view-posting-tfs v info ord)) acc (cons tm acc))))))))))
 
   ;; Return distinct terms belonging to ordinal ord in SearchSegView v.
   (def mseg-doc-terms ((v SearchSegView) (ord i64)) -> (list str)
-    (mseg-doc-terms-loop v ord 0 (searchsegview-term-count v) nil))
+    (mseg-doc-terms-loop v ord 0 (searchsegview-term-count v) 0 0 "" nil))
 
   ;; Record post-open delete of live ordinal ord in overlay maps (returns (ov-del1 . ov-adj1)).
   (def mseg-with-delete ((att SearchSegAttached) (ov-del (map i64 bool)) (ov-adj (map str i64)) (ord i64))
@@ -1682,7 +1677,7 @@
 
   ;; Stream at most k live ascending PKs directly from a posting list without materializing all df ordinals (tail-rec).
   (def- scan-posting-take-k ((att SearchSegAttached) (ov-del (map i64 bool)) (raw ext-bytes) (pos i64) (end i64)
-                             (i i64) (df i64) (nd i64) (nf i64) (max-mask i64) (has-prev bool) (prev i64)
+                             (i i64) (df i64) (nd i64) (max-mask i64) (has-prev bool) (prev i64)
                              (k i64) (acc (list i64))) -> (list i64)
     (if (or (fx>= i df) (fx<= k 0))
       (reverse acc)
@@ -1695,13 +1690,13 @@
               (bind (fm p2 ok2) (read-uvarint raw p1 end)
                 (if (or (not ok2) (fx< fm 1) (fx> fm max-mask))
                   (reverse acc)
-                  (bind (ok3 p3) (skip-posting-tfs raw p2 end fm 0 nf)
+                  (bind (ok3 p3) (skip-posting-tfs raw p2 end fm)
                     (cond
                       ((not ok3) (reverse acc))
                       ((mseg-is-deleted-p att ov-del ord)
-                       (scan-posting-take-k att ov-del raw p3 end (fx+ i 1) df nd nf max-mask t ord k acc))
+                       (scan-posting-take-k att ov-del raw p3 end (fx+ i 1) df nd max-mask t ord k acc))
                       (t
-                       (scan-posting-take-k att ov-del raw p3 end (fx+ i 1) df nd nf max-mask t ord (fx- k 1)
+                       (scan-posting-take-k att ov-del raw p3 end (fx+ i 1) df nd max-mask t ord (fx- k 1)
                                             (cons (search-seg-view-doc-pk (searchsegattached-view att) ord)
                                                   acc)))))))))))))
 
@@ -1715,12 +1710,12 @@
                (start (fx+ (searchsegview-postings-off v) (terminfo-post-off ti)))
                (end (fx+ start (terminfo-post-len ti))))
           (scan-posting-take-k att ov-del (searchsegview-raw v) start end 0 (terminfo-df ti)
-                               (searchsegview-doc-count v) nf (fx- (fxshl 1 nf) 1) nil 0 k nil)))))
+                               (searchsegview-doc-count v) (fx- (fxshl 1 nf) 1) nil 0 k nil)))))
 
   ;; Collect at most k live ascending PKs per term across [ti..hi) into acc (since each term's postings are
   ;; sorted by ascending ord -> ascending pk, the >k-th live match of any term can never enter global top-k!).
   (def- mseg-add-range-take-k ((att SearchSegAttached) (ov-del (map i64 bool)) (v SearchSegView) (raw ext-bytes)
-                               (po-base i64) (nd i64) (nf i64) (max-mask i64) (ti i64) (hi i64) (k i64)
+                               (po-base i64) (nd i64) (max-mask i64) (ti i64) (hi i64) (k i64)
                                (acc (map i64 bool))) -> (map i64 bool)
     (if (fx>= ti hi)
       acc
@@ -1729,12 +1724,12 @@
           acc
           (let ((info (cdr pr)))
             (if (not (terminfo-bounds-ok-p v info))
-              (mseg-add-range-take-k att ov-del v raw po-base nd nf max-mask (fx+ ti 1) hi k acc)
+              (mseg-add-range-take-k att ov-del v raw po-base nd max-mask (fx+ ti 1) hi k acc)
               (let* ((start (fx+ po-base (terminfo-post-off info)))
                      (end (fx+ start (terminfo-post-len info)))
                      (pks (scan-posting-take-k att ov-del raw start end 0 (terminfo-df info)
-                                               nd nf max-mask nil 0 k nil)))
-                (mseg-add-range-take-k att ov-del v raw po-base nd nf max-mask (fx+ ti 1) hi k
+                                               nd max-mask nil 0 k nil)))
+                (mseg-add-range-take-k att ov-del v raw po-base nd max-mask (fx+ ti 1) hi k
                                        (add-pk-list-to-map pks acc)))))))))
 
   ;; Insert a short list of PKs into acc map (100% tail-recursive).
@@ -1749,7 +1744,7 @@
              (rng (search-seg-view-prefix-range v pref))
              (nf (searchsegview-nfields v))
              (pkm (mseg-add-range-take-k att ov-del v (searchsegview-raw v) (searchsegview-postings-off v)
-                                         (searchsegview-doc-count v) nf (fx- (fxshl 1 nf) 1)
+                                         (searchsegview-doc-count v) (fx- (fxshl 1 nf) 1)
                                          (car rng) (cdr rng) k (map)))
              (ks (map-keys pkm)))
         (su/take-i64 ks k nil))))
@@ -1797,12 +1792,12 @@
                 (cond
                   ((or (not ok2) (fx< fm 1) (fx> fm max-mask)) ord-tfs)
                   ((mseg-is-deleted-p att ov-del ord)
-                   (bind (ok3 p3) (skip-posting-tfs raw p2 end fm 0 nf)
+                   (bind (ok3 p3) (skip-posting-tfs raw p2 end fm)
                      (if (not ok3)
                        ord-tfs
                        (scan-posting-tfs-into att ov-del raw p3 end (fx+ i 1) df nd nf max-mask t ord tm ord-tfs))))
                   (t
-                   (bind (ok3 tfs p3) (read-posting-tfs-vec raw p2 end fm 0 nf (vec-make nf 0))
+                   (bind (ok3 tfs p3) (read-posting-tfs-vec raw p2 end fm (vec-make nf 0))
                      (if (not ok3)
                        ord-tfs
                        (let ((cur (if (has ord-tfs ord) (get ord-tfs ord) (map))))

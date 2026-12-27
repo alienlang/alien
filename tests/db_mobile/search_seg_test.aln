@@ -1192,8 +1192,64 @@
       ((res/ok-p (sseg/search-seg-materialize fsv 1 nil)) 1410)
       (t 0))))
 
-;; Run all 14 verification groups; return 0 on pass or non-zero group failure code.
-(def main () -> i64
+;; Recomputed-CRC corrupt blocks must end the sequential scan at the same entry as indexed lookup.
+(def- g15-partial-dictionary-p ((raw str)) -> bool
+  (let* ((index (bytes-u32-at raw 40))
+         (short (re-crc (patch-byte raw (fx+ index 9) 3)))
+         (bad (re-crc (patch-byte raw (fx+ index 21) 0))))
+    (and (expect-open-err short 8) (expect-open-err bad 8)
+         (match (sa/search-seg-open-view short)
+           ((res/Ok v) (equal (sa/mseg-doc-terms v 0) (list "aa" "ab" "ac")))
+           (_ nil))
+         (match (sa/search-seg-open-view bad)
+           ((res/Ok v) (equal (sa/mseg-doc-terms v 0)
+                              (list "aa" "ab" "ac" "ad" "ae" "af" "ag" "ah"
+                                    "ai" "aj" "ak" "al" "am" "an" "ao" "ap")))
+           (_ nil)))))
+
+;; Read and skip a sparse two-field posting; reject a redundant last byte in its field-mask varint.
+(def- g15-posting-p ((raw str) (v sa/SearchSegView)) -> bool
+  (let* ((ti (sa/search-seg-view-find-term v "aa"))
+         (bad (re-crc (patch-byte raw (fx+ (bytes-u32-at raw 44) 3) 0))))
+    (and (not (null ti))
+         (equal (sa/search-seg-view-posting-tfs v ti 0) (vec 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 2))
+         (equal (sa/search-seg-view-posting-ords v ti) (list 0))
+         (expect-open-err bad 9)
+         (match (sa/search-seg-open-view bad)
+           ((res/Ok bv)
+            (let ((bi (sa/search-seg-view-find-term bv "aa")))
+              (and (not (null bi)) (null (sa/search-seg-view-posting-tfs bv bi 0))
+                   (null (sa/search-seg-view-posting-ords bv bi)))))
+           (_ nil)))))
+
+;; Pin the term order and overlay adjustments across a front-coded block boundary.
+(def- g15-delete-term-walk () -> i64
+  (let* ((sd (srch/make-searchdef 15 1 (mk-16field-def-loop 0 (vec-make 16 (srch/make-fieldspec 0 1.0)))
+                                  (srch/make-staticrankspec nil 0 nil)))
+         (idx (match (srch/search-index-new sd) ((res/Ok x) x) (_ (error 1500))))
+         (row (vec-set (vec-set (vec-make 16 (dbt/DbNull)) 0
+                                (dbt/DbText "aa ab ac ad ae af ag ah ai aj ak al am an ao ap aq ar"))
+                       15 (dbt/DbText "aa aa")))
+         (sg (car (srch/search-index-segs (srch/search-flush-delta (put-ok idx 42 row)))))
+         (terms (list "aa" "ab" "ac" "ad" "ae" "af" "ag" "ah" "ai" "aj" "ak" "al" "am" "an" "ao" "ap" "aq" "ar")))
+    (match (sseg/search-seg-encode sd sg)
+      ((res/Err _) 1501)
+      ((res/Ok raw)
+       (match (sa/search-seg-open raw)
+         ((res/Err _) 1502)
+         ((res/Ok v)
+          (let* ((dr (sa/make-searchdelrec 15 1 (sa/searchsegview-seg-id v) 1 0 "" (map)))
+                 (overlay (sa/mseg-with-delete (sa/make-searchsegattached v dr) (map) (map "aa" 3) 0)))
+            (cond
+              ((not (equal (sa/mseg-doc-terms v 0) terms)) 1503)
+              ((not (and (equal (car overlay) (map 0 t)) (equal (map-keys (cdr overlay)) terms)
+                         (fx= (get (cdr overlay) "aa") 4) (fx= (get (cdr overlay) "ar") 1))) 1504)
+              ((not (g15-partial-dictionary-p raw)) 1505)
+              ((not (g15-posting-p raw v)) 1506)
+              (t 0)))))))))
+
+;; Return the first failure code from the original segment groups.
+(def- original-groups () -> i64
   (let ((r1 (g1-admf-roundtrip-and-adms)))
     (if (not (fx= r1 0))
       r1
@@ -1235,3 +1291,8 @@
                                                       r12
                                                       (let ((r13 (g13-wasm-stack-safety)))
                                                         (if (not (fx= r13 0)) r13 (g14-forged-struct-bounds))))))))))))))))))))))))))))))
+
+;; Run the segment regression suite and return 0 only if every group passes.
+(def main () -> i64
+  (let ((r (original-groups)))
+    (if (fx= r 0) (g15-delete-term-walk) r)))
