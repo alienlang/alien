@@ -1,0 +1,328 @@
+;;; Pure WordPiece regressions: every fast path against a plain greedy reference, with crafted hash inputs.
+;;; Run at -O1/-O2, GC64K and on compact Wasm32 with --wasm-no-tail-call.
+(import text.wordpiece :as wp)
+(import result :as res)
+(import unicode_utf8 :as utf)
+
+;; Makes a failed assertion visible in every backend.
+(def- check ((ok bool) (what str)) -> bool
+  (if ok t (error (cat "wordpiece test: " what))))
+
+;; Unwraps a successful test operation or prints its actual error.
+(def- (ok a) ((r (res/Result a str))) -> a
+  (match r ((res/Ok x) x) ((res/Err e) (error e))))
+
+;; UTF-8 text of the listed scalars, which keeps this source ASCII.
+(def- cps ((xs (list i64)) (sb !strbuf)) -> str
+  (if (null xs) (strbuf-to-str sb) (cps (cdr xs) (utf/push-cp sb (car xs)))))
+
+;; Single scalar as text.
+(def- cp ((c i64)) -> str
+  (cps (list c) (strbuf-new 8)))
+
+;; Appends k copies of s.
+(def- rep-into ((s str) (k i64) (sb !strbuf)) -> str
+  (if (fx<= k 0) (strbuf-to-str sb) (rep-into s (fx- k 1) (strbuf-push-str! sb s))))
+
+;; k copies of s.
+(def- rep ((s str) (k i64)) -> str
+  (rep-into s k (strbuf-new 64)))
+
+;; Vocabulary that holds only the unknown token, with ID 0.
+(def- unk () -> (map str i64)
+  (put (map) "[UNK]" 0))
+
+;; Tokenizer that must build.
+(def- tok ((v (map str i64)) (mx i64) (uncased bool)) -> wp/WordPiece
+  (ok (wp/wordpiece-new v "[UNK]" mx uncased)))
+
+;; Deterministic 60-bit xorshift step.
+(def- next ((s i64)) -> i64
+  (let* ((a (fxxor s (fxand (fxshl s 13) 1152921504606846975))) (b (fxxor a (fxshr a 7))))
+    (fxand (fxxor b (fxshl b 17)) 1152921504606846975)))
+
+;; Bounded choice in [0, n).
+(def- pick ((s i64) (n i64)) -> i64
+  (let ((x (fxshr s 9))) (fx- x (fx* (fx/ x n) n))))
+
+;; Vocabulary from a key list, numbered from id.
+(def- vocab ((xs (list str)) (id i64) (m (map str i64))) -> (map str i64)
+  (if (null xs) m (vocab (cdr xs) (fx+ id 1) (put m (car xs) id))))
+
+;; End of the longest key at s[i..j), or i. This is the rule itself: concatenate, look up, shrink.
+(def- ref-end ((v (map str i64)) (s str) (i i64) (j i64)) -> i64
+  (cond ((fx<= j i) i)
+        ((has v (cat (if (fx= i 0) "" "##") (sub s i j))) j)
+        (t (ref-end v s i (fx- j 1)))))
+
+;; Reference IDs of one word.
+(def- ref-ids ((v (map str i64)) (u i64) (s str) (i i64) (out (list i64))) -> (list i64)
+  (if (fx= i (len s)) (reverse out)
+    (let ((j (ref-end v s i (len s))))
+      (if (fx= j i) (list u)
+        (ref-ids v u s j (cons (get-or v (cat (if (fx= i 0) "" "##") (sub s i j)) -1) out))))))
+
+;; Reference for one valid word, including the scalar cap.
+(def- ref-word ((v (map str i64)) (mx i64) (s str)) -> i32-vec
+  (let ((u (get-or v "[UNK]" -1)))
+    (i32-vec-from-list (if (fx> (utf/count-cps s 0 (len s) 0) mx) (list u) (ref-ids v u s 0 nil)))))
+
+;; Compares one word through both entry points. The second applies only to words that basic tokenization leaves whole.
+(def- word-ok ((v (map str i64)) (w wp/WordPiece) (mx i64) (s str) (whole bool)) -> bool
+  (let ((want (ref-word v mx s)))
+    (and (check (equal (ok (wp/wordpiece-encode-word w s)) want) (cat "encode-word " s))
+         (or (not whole)
+             (and (check (equal (ok (wp/wordpiece-encode w s)) want) (cat "encode " s))
+                  (check (equal (ok (wp/wordpiece-encode w (cat "  " s "\t\n "))) want) (cat "spaced encode " s)))))))
+
+;; Compares every word of a list.
+(def- words-ok ((v (map str i64)) (w wp/WordPiece) (mx i64) (xs (list str)) (whole bool)) -> bool
+  (or (null xs) (and (word-ok v w mx (car xs) whole) (words-ok v w mx (cdr xs) whole))))
+
+;; Random word over an alphabet of units.
+(def- word ((s i64) (units (vec str)) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb)
+    (word (next s) units (fx- n 1) (strbuf-push-str! sb (vec-ref units (pick s (vec-len units)))))))
+
+;; Random keys of 1..mx units, about 2 in 5 of them continuations.
+(def- keys ((s i64) (units (vec str)) (n i64) (mx i64) (out (list str))) -> (list str)
+  (if (fx= n 0) out
+    (let ((k (word (next s) units (fx+ 1 (pick (next (next s)) mx)) (strbuf-new 32))))
+      (keys (next (next (next s))) units (fx- n 1) mx (cons (if (fx< (pick s 5) 2) (cat "##" k) k) out)))))
+
+;; Random words whose lengths cycle through 1..24 units.
+(def- samples ((s i64) (units (vec str)) (n i64) (out (list str))) -> (list str)
+  (if (fx= n 0) out
+    (samples (next (next s)) units (fx- n 1) (cons (word s units (fx- n (fx* (fx/ (fx- n 1) 24) 24)) (strbuf-new 32)) out))))
+
+;; Random vocabularies of many sizes and key lengths against the reference.
+(def- random-tests ((s i64) (units (vec str)) (k i64)) -> bool
+  (or (fx= k 0)
+      (let* ((mx (vec-ref (vec 100 100 3 7 8 12) (pick s 6)))
+             (v (vocab (keys (next s) units (fx+ 1 (pick (next s) 90)) (fx+ 1 (pick s 12)) nil) 1 (unk)))
+             (w (tok v mx nil)))
+        (and (words-ok v w mx (samples (next (next s)) units 24 nil) t)
+             (random-tests (next (next (next s))) units (fx- k 1))))))
+
+;; Compares encode with an explicit list of IDs.
+(def- ids? ((w wp/WordPiece) (s str) (want (list i64)) (what str)) -> bool
+  (check (equal (ok (wp/wordpiece-encode w s)) (i32-vec-from-list want)) what))
+
+;; Every ASCII byte between two letters at every offset 0..36 of the 7- and 28-byte scans.
+(def- byte-class ((w wp/WordPiece) (b i64) (p i64)) -> bool
+  (cond
+    ((fx= b 128) t)
+    ((fx= p 37) (byte-class w (fx+ b 1) 0))
+    (t (let* ((pre (rep "a " (fx/ p 2))) (odd (fx- p (fx* (fx/ p 2) 2)))
+              (s (cat (if (fx= odd 1) " " "") pre "a" (bytes-byte b) "a"))
+              (alnum (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122))))
+              (space (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)))
+              (tail (cond (space (list 1 1))
+                          ((or (fx< b 32) (fx= b 127)) (list 1 2))
+                          (alnum (if (or (fx= b 97) (fx= b 65)) (list 1 2 2) (list 0)))
+                          (t (list 1 (if (fx= b 33) 3 0) 1)))))
+         (and (ids? w s (append (ones (fx/ p 2) nil) tail) (cat "byte " (str b) " at " (str p)))
+              (byte-class w b (fx+ p 1)))))))
+
+;; List of n ones.
+(def- ones ((n i64) (out (list i64))) -> (list i64)
+  (if (fx= n 0) out (ones (fx- n 1) (cons 1 out))))
+
+;; Inverse of the 60-bit key mix, for crafting keys. If the mix changes these stay valid but ordinary words.
+(def- unmix ((m i64)) -> i64
+  (let ((x (fxand (fx* m 201872644167657537) 1152921504606846975))) (fxxor x (fxshr x 32))))
+
+;; The 7-byte ASCII word whose key is k, or "" when k is no such key.
+(def- key-word ((k i64) (i i64) (sb !strbuf)) -> str
+  (let ((b (fxand (fxshr k (fxshl i 3)) 255)))
+    (cond ((fx= i 7) (if (fx= (fxand (fxshr k 56) 7) 7) (strbuf-to-str sb) ""))
+          ((or (fx< b 33) (fx> b 126)) "")
+          (t (key-word k (fx+ i 1) (strbuf-push-byte! sb b))))))
+
+;; n words, "##" ones included, whose mixed keys are the first usable ones from m on, so all want the same slot.
+(def- crowd ((m i64) (n i64) (out (list str))) -> (list str)
+  (if (fx= n 0) out
+    (let* ((k (unmix m)) (s (key-word k 0 (strbuf-new 8))))
+      (if (fx= (len s) 0) (crowd (fx+ m 1) n out)
+        (crowd (fx+ m 1) (fx- n 1) (cons (if (fx> (fxshr k 59) 0) (cat "##" s) s) out))))))
+
+;; Drops the "##" of continuation keys and puts a before them, giving words that reach those keys.
+(def- probes ((xs (list str)) (out (list str))) -> (list str)
+  (if (null xs) out
+    (let ((x (car xs))) (probes (cdr xs) (cons (if (string-eq-at x 0 "##") (cat "a" (sub x 2 (len x))) x) out)))))
+
+;; Vocabularies whose keys crowd one slot: within the limit, past the spare slots, and past the displacement limit.
+(def- crowd-tests ((m i64) (sizes (list i64))) -> bool
+  (or (null sizes)
+      (let* ((xs (crowd m (car sizes) nil)) (v (vocab xs 3 (put (unk) "a" 1)))
+             (w (tok v 100 nil)))
+        (and (words-ok v w 100 xs nil)
+             (words-ok v w 100 (probes xs nil) nil)
+             (words-ok v w 100 (crowd (fx+ m 200000) 12 nil) nil)
+             (crowd-tests m (cdr sizes))))))
+
+;; Length, as decimal text, of the vector that holds the tokenizer's table. The field is private, so this reads the
+;; printed form.
+(def- table-words ((w wp/WordPiece)) -> str
+  (let* ((s (str w)) (i (string-find s "#<i32-vec:" 0)) (j (if (fx< i 0) -1 (string-find s ">" i))))
+    (if (fx< j 0) (error "wordpiece test: no table in the printed tokenizer") (sub s (fx+ i 10) j))))
+
+;; Every one-byte word of printable ASCII from b on.
+(def- byte-words ((b i64) (out (list str))) -> (list str)
+  (if (fx= b 127) out (byte-words (fx+ b 1) (cons (bytes-byte b) out))))
+
+;; Distinct keys x<i> for i in [0, n), which fill slots without crowding any.
+(def- filler ((n i64) (out (list str))) -> (list str)
+  (if (fx= n 0) out (filler (fx- n 1) (cons (cat "x" (str n)) out))))
+
+;; 2,000 short keys with and without the 90 that overflow the slots. The table keeps its slots only in the second case,
+;; and then drops to the one-byte IDs, the flag and one filter word for each two of the 12 long keys plus one. IDs match
+;; the reference for one-byte words of both kinds, non-ASCII, "##" and long keys, alone, in one text and in a batch.
+(def- overflow-tests ((m i64)) -> bool
+  (let* ((e (cp 233)) (zhong (cp 20013)) (units (vec "a" "b" "7" "x1" e zhong "Q")) (letters (vec "a" "b" "7" "x1" e "Q"))
+         (long (list "abcdefgh" "##abcdefgh" "abababababab" "##babababa" (cat "a" e e e e) (cat "##" zhong zhong zhong)
+                 "77777777" "##77777777" "x1x1x1x1x1" "##x1x1x1x1" "bbbbbbbbb" "##bbbbbbbbbb"))
+         (some (append long (list "a" "##a" "b" "7" "##7" "!" "#" "~" e (cat "##" e) zhong "ab" "##ab" "x1" "##x1" "a7" "##b7a"
+                              (cat e e) (cat "##b" e))))
+         (v0 (vocab (append some (filler 2000 nil)) 1 (unk))) (xs (crowd m 90 nil)) (v (vocab xs 5000 v0))
+         (w0 (tok v0 100 nil)) (w (tok v 100 nil)) (bytes (byte-words 33 nil))
+         (words (append bytes (samples 31 units 300 long))))
+    (and (check (fx> (len (table-words w0)) 3) "slots in a normal table")
+         (check (equal (table-words w) "264") (cat "overflow table of " (table-words w) " words"))
+         (words-ok v0 w0 100 words nil) (words-ok v w 100 words nil)
+         (words-ok v w 100 (samples 32 letters 300 bytes) t) (words-ok v (tok v 1 nil) 1 (cons e (cons zhong bytes)) nil)
+         (words-ok v w 100 xs nil) (words-ok v w 100 (probes xs nil) nil)
+         (check (equal (ok (wp/wordpiece-encode w (string-join bytes " "))) (i32-vec-from-list (byte-ids v bytes nil)))
+           "one-byte words in one text")
+         (batch-ok w (samples 5 units 60 bytes) (list 1 2 8)))))
+
+;; Reference IDs of a list of one-byte words.
+(def- byte-ids ((v (map str i64)) (xs (list str)) (out (list i64))) -> (list i64)
+  (if (null xs) (reverse out) (byte-ids v (cdr xs) (cons (get-or v (car xs) 0) out))))
+
+;; Absent words whose keys have a zero high half, like an empty slot, and pairs of keys that share a high half.
+(def- half-tests () -> bool
+  (let* ((zero (list "mo9yle5" "l5ci5pa" "68aty2m" "auz4sjkr" "a704g33b" "a9oeth9x" "ex7c9pi" "ac0sp5gq"))
+         (pairs (list "qgzvvyj" "uwpgppt" "qzkxtkt" "ksomnbm" "aykxrabs" "ahccybgg" "avxqdawk" "abpqsjga"))
+         (all (append zero pairs)) (v0 (put (put (unk) "a" 1) "zz" 2))
+         (v1 (vocab (list "qgzvvyj" "ksomnbm" "##ykxrabs" "##bpqsjga") 3 v0))
+         (v2 (vocab (list "uwpgppt" "qzkxtkt" "##hccybgg" "##vxqdawk") 3 v0))
+         (v3 (vocab (list "uwpgppt" "qzkxtkt" "##hccybgg" "##vxqdawk" "mo9yle5" "##uz4sjkr") 7 v1)))
+    (and (words-ok v0 (tok v0 100 nil) 100 all t)
+         (words-ok v1 (tok v1 100 nil) 100 all t)
+         (words-ok v2 (tok v2 100 nil) 100 all t)
+         (words-ok v3 (tok v3 100 nil) 100 all t))))
+
+;; Keys of n, n + step, ... bytes of both kinds.
+(def- ladder ((n i64) (step i64) (top i64) (out (list str))) -> (list str)
+  (if (fx> n top) out
+    (let ((k (rep "a" n))) (ladder (fx+ n step) step top (cons k (cons (cat "##" (sub k 1 n) "b") out))))))
+
+;; Key lengths around 7, 38, 58 and 59 bytes, the 4,100-byte cap, and the scalar limit in one- and two-byte scalars.
+(def- length-tests () -> bool
+  (let* ((v (vocab (ladder 6 1 9 (ladder 57 1 61 (ladder 37 1 39 nil))) 2 (put (unk) "##a" 1)))
+         (w (tok v 200 nil)) (e (cp 233))
+         (v2 (put (put (unk) (rep "a" 4096) 7) (cat "##" (rep "b" 4098)) 8))
+         (w2 (tok v2 1024 nil))
+         (v3 (vocab (list "a" "##a" e (cat "##" e)) 1 (unk))) (w3 (tok v3 10 nil)))
+    (and (words-ok v w 200 (ladder-words 1 130 nil) t)
+         (words-ok v2 w2 1024 (list (rep "a" 1024) (rep "a" 1025)) t)
+         (words-ok v3 w3 10 (list (rep "a" 10) (rep "a" 11) (rep e 10)
+                              (rep e 11) (rep "a" 40) (rep "a" 41)) t))))
+
+;; Words a^n and a^n b for n = i..top.
+(def- ladder-words ((i i64) (top i64) (out (list str))) -> (list str)
+  (if (fx> i top) out
+    (let ((k (rep "a" i))) (ladder-words (fx+ i 1) top (cons k (cons (cat k "b") (cons (cat k "bab") out)))))))
+
+;; Raw words that start with "#" characters: "##x" is a key of its own there, not a continuation.
+(def- raw-hash-tests () -> bool
+  (let* ((v (vocab (list "##ab" "##abcdefghi" "##" "#" "##b" "##c" "#a" "##a" "b" "###" "##longerthan7") 1 (unk)))
+         (w (tok v 100 nil)) (w4 (tok v 4 nil))
+         (v2 (vocab (list "##ab" "a") 1 (unk))) (w2 (tok v2 100 nil))
+         (xs (list "#" "##" "###" "####" "##a" "##ab" "##abc" "##abb" "##abcdefghi" "##abcdefghib" "##abcdefgh" "#a"
+                   "#ab" "##x" "##longerthan7" "##longerthan7a" "b#" "b##ab" "##b" (cat "##" (cp 233)) (cat "##a" (cp 233)))))
+    (and (words-ok v w 100 xs nil) (words-ok v w4 4 xs nil) (words-ok v2 w2 100 xs nil))))
+
+;; Keys that differ only in trailing NUL bytes, scalars whose lead byte minus the high bit is an ASCII key (C3 and "C"),
+;; and vocabularies whose longest key has 8 or 9 bytes.
+(def- alias-tests () -> bool
+  (let* ((nul (bytes-byte 0)) (nuls (rep nul 3)) (e (cp 233)) (v0 (unk))
+         (v1 (vocab (list "b" (cat "bc" nul) (cat "bcd" nuls) (cat "##c" nul) "##d" nul) 1 v0))
+         (v2 (vocab (list "C" "##C" "##)" "a" "##a" (cat "a" e)) 1 v0))
+         (v3 (vocab (list "abcdefgh" "a" "##bcdefghi" "##b" "##i") 1 v0))
+         (v4 (vocab (list "abcdefgh" "a" "##bcdefghi") 1 v0)))
+    (and (words-ok v1 (tok v1 100 nil) 100
+           (list "b" "bc" "bcd" (cat "b" nul) (cat "bc" nul) (cat "bc" nul nul) (cat "bcd" nuls) "bcdd" nul nuls
+             (cat "bc" nul "d"))
+           nil)
+         (words-ok v2 (tok v2 100 nil) 100 (list e (cat e "a") (cat "a" e e) (cat "C" e) (cat "aa" e "a") "CCa") t)
+         (words-ok v3 (tok v3 100 nil) 100 (list "abcdefgh" "abcdefghi" "abcdefghib" "abcdefghbi" "abb") t)
+         (words-ok v4 (tok v4 100 nil) 100 (list "abcdefgh" "abcdefghi" "abcdefghib" "aa" "ab") t))))
+
+;; Rejected vocabularies and texts keep their exact messages, and the largest ID survives.
+(def- error-tests () -> bool
+  (let* ((v (put (unk) "a" 2147483647)) (w (tok v 5 t))
+         (bad (res/Err "wordpiece: invalid vocabulary"))
+         (cap (res/Err "wordpiece: invalid vocabulary, unknown token or character cap"))
+         (utf8 (res/Err "wordpiece: invalid UTF-8")) (ff (bytes-byte 255)))
+    (and (check (equal (wp/wordpiece-new (put v "" 1) "[UNK]" 5 t) bad) "empty key")
+         (check (equal (wp/wordpiece-new (put v (cat "a" ff) 1) "[UNK]" 5 t) bad) "malformed key")
+         (check (equal (wp/wordpiece-new (put v "##b" -1) "[UNK]" 5 t) bad) "negative ID")
+         (check (equal (wp/wordpiece-new (put v "##b" 2147483648) "[UNK]" 5 t) bad) "ID past 31 bits")
+         (check (equal (wp/wordpiece-new (put v (rep "a" 4101) 1) "[UNK]" 5 t) bad) "key past 4,100 bytes")
+         (check (equal (wp/wordpiece-new v "nope" 5 t) cap) "missing unknown token")
+         (check (equal (wp/wordpiece-new v "[UNK]" 0 t) cap) "zero cap")
+         (check (equal (wp/wordpiece-new v "[UNK]" 1025 t) cap) "cap past 1,024")
+         (check (equal (wp/wordpiece-encode w (cat "a a " ff)) utf8) "encode malformed")
+         (check (equal (wp/wordpiece-encode w (sub (cp 20013) 0 2)) utf8) "encode truncated")
+         (check (equal (wp/wordpiece-encode-word w (cat ff "a")) utf8) "encode-word malformed")
+         (check (equal (wp/wordpiece-encode w (rep "a " 2097153)) (res/Err "wordpiece: input exceeds limit")) "limit")
+         (check (equal (wp/wordpiece-encode-word w "") (res/Ok (i32-vec-make 0 0))) "empty word")
+         (ids? w "" nil "empty text")
+         (ids? w "A a" (list 2147483647 2147483647) "largest ID"))))
+
+;; Case, accents, CJK, format characters, Unicode spaces and punctuation, one-byte control keys, and buffer growth.
+(def- basic-tests () -> bool
+  (let* ((e (cp 233)) (zhong (cp 20013)) (comb (cp 769))
+         (v (vocab (list "cafe" "e" "##e" zhong "," "." (cp 12290) (cat "caf" e) "caf" (cat "##" zhong) "a" "##s"
+                      (cp 1103) (cat "##" (cp 1103)))
+                   1 (unk)))
+         (u (tok v 20 t)) (c (tok v 20 nil)))
+    (and (ids? u (cat "CAF" (cp 201) ",Cafe" comb "." e comb) (list 1 5 1 6 2) "uncased accents")
+         (ids? c (cat "caf" e " CAF" e " cafe" comb) (list 8 0 0) "cased accents")
+         (ids? u (cat "a" zhong zhong "s" (cp 12290) "a") (list 11 4 4 0 7 11) "CJK split")
+         (ids? u (cat "a" (cp 8203) "s" (cp 160) "a" (cp 8195) "a" (cp 65533) "s" (cp 133) "s")
+           (list 11 12 11 11 12 12) "format and spaces")
+         (ids? u (cat (cp 1071) (cp 1103) (cp 1103) "," (cp 1071)) (list 13 14 14 5 13) "Cyrillic pieces")
+         (ids? u (rep "a," 5000) (alternate 5000 nil) "buffer growth")
+         (check (equal (ok (wp/wordpiece-encode-word u zhong)) (i32-vec-from-list (list 4))) "one scalar word")
+         (check (equal (ok (wp/wordpiece-encode-word u (cp 20014))) (i32-vec-from-list (list 0)))
+           "one unknown scalar"))))
+
+;; n repetitions of the IDs 11 and 5.
+(def- alternate ((n i64) (out (list i64))) -> (list i64)
+  (if (fx= n 0) out (alternate (fx- n 1) (cons 11 (cons 5 out)))))
+
+;; Encodes each row on its own.
+(def- rows ((w wp/WordPiece) (xs (list str)) (out (list i32-vec))) -> (vec i32-vec)
+  (if (null xs) (apply vec (reverse out)) (rows w (cdr xs) (cons (ok (wp/wordpiece-encode w (car xs))) out))))
+
+;; The parallel batch equals row by row encoding for every thread count.
+(def- batch-ok ((w wp/WordPiece) (xs (list str)) (threads (list i64))) -> bool
+  (or (null threads)
+      (and (check (equal (ok (wp/wordpiece-encode-batch-par w (apply vec xs) (car threads))) (rows w xs nil))
+             (cat "batch on " (str (car threads)) " threads"))
+           (batch-ok w xs (cdr threads)))))
+
+;; Runs every group. The unit lists mix one- to four-byte scalars so that prefixes end inside scalars.
+(def main () -> str
+  (let* ((ascii (vec "a" "b" "c" "ab" "7")) (mixed (vec "a" "b" (cp 228) (cp 1103) (cp 8481) (cp 66376)))
+         (v (vocab (list "a" "##a" "!") 1 (unk))) (w (tok v 100 t))
+         (bv (vocab (keys 77 ascii 60 6 nil) 1 (unk))) (bw (tok bv 100 t)))
+    (if (and (random-tests 12345 ascii 120) (random-tests 98765 mixed 120) (byte-class w 0 0) (half-tests)
+             (crowd-tests 576460752303423488 (list 5 40 64 65 90)) (crowd-tests 1000 (list 5 12 13 30 80))
+             (overflow-tests 576460752303423488) (overflow-tests 1000)
+             (length-tests) (alias-tests) (raw-hash-tests) (error-tests) (basic-tests)
+             (batch-ok bw (samples 5 mixed 60 (samples 6 ascii 60 nil)) (list 1 2 3 4 8 16 256)))
+      "ALL_TESTS_PASSED" (error "failed WordPiece tests"))))
