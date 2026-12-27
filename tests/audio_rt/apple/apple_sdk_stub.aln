@@ -1,5 +1,5 @@
 ;;; tests/audio_rt/apple/apple_sdk_stub.aln -- Minimal Apple SDK stand-in for hosts without Xcode
-;;; (not a suite itself). platform_cert_test.aln uses it to run a64_mac_smoke.c and the shipped
+;;; (not a suite itself). platform_cert_test.aln uses it to run the hosted Alien smoke driver and the shipped
 ;;; CoreAudio adapter live on emulated AArch64 Linux, and to compile the harness to Mach-O so its
 ;;; undefined symbols can be audited. The real SDK build stays the authority where xcrun exists.
 
