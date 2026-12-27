@@ -92,12 +92,12 @@ Like the OpenSSL `EVP_PKEY` and Go key objects, which decode and expand a key on
 - **Bit-exact digest parity before any timing.** Each arm's `verify` action runs every workload at its timed iteration count and prints `<workload>/<iters>=<SHA-256 of final output>`. The runner takes Alien as the reference and fails closed on any digest, workload-name or iteration-count mismatch. Only an explicit `SKIP` is tolerated, and it is reported. On the reference host all 16 workloads match OpenSSL and 15/16 match Go (ChaCha20-Poly1305 skipped).
 - **Known-answer anchor.** The `x25519` loop is the RFC 7748 1,000-iteration test, so its final output is the published `684cf59b...532c51` value in every arm.
 - **Fail-closed loops.** AEAD opens, decapsulations and every signature verification are checked inside the timed loop. A rejection aborts the arm, so a broken verifier cannot be timed as fast.
-- **Same work in every arm.** Arms use identical inputs, iteration counts and chaining. The timed region is one call of the workload function, after a 10% warmup call. It includes the same small one-time setup (input generation, key derivation, one reference signature or encapsulation) in every arm, which is under about 2% of the timed region.
+- **Same work in every arm, except `x25519`** (its comparison is withdrawn, see below; the other workloads are being checked again). Arms use identical inputs, iteration counts and chaining. The timed region is one call of the workload function, after a 10% warmup call. It includes the same small one-time setup (input generation, key derivation, one reference signature or encapsulation) in every arm, which is under about 2% of the timed region.
 - **Pinned and interleaved.** Every process runs under `taskset -c <cpu-pin>`. Each round measures every workload on every arm, and arm order rotates per workload and per round so ordering and cache warmth do not favor any arm. Cells report the median over rounds, with the interquartile range as a percentage of the median time. Ratios are Alien throughput divided by baseline throughput. Values under `0.97x` (outside a 3% noise band) are bolded as gaps.
 
 ## Baseline Measurements
 
-AMD EPYC Genoa x86-64, Linux, one pinned core (`taskset -c 91`, 1 thread/core), 11 interleaved rounds, OpenSSL 3.5.9, Go 1.27.3 (`GOFIPS140=off`) and Alien `-O2` with cached Karatsuba VAES-512 AES-GCM, stitched AVX-512 IFMA ChaCha20-Poly1305, 25-XMM-lane AVX-512VL Keccak, 16-round rolled 4.0-cycle/round dependency-schedule staggered AVX-512VL SHA-512, fused X25519 Montgomery ladder VM op 28, AVX2 4-lane Keccak/NTT, and BMI2+ADX ECC leaves. Before timing, all 16 Alien SHA-256 output digests matched OpenSSL and all 15 workloads exported by Go matched Go. Alien is **faster than OpenSSL 3.5.9 on 15/16 workloads (`1.04x` to `3.50x`) and faster than Go 1.27.3 on 14/15 Go-supported workloads (`1.18x` to `5.01x`), with SHA-NI hardware-floor parity on `sha256_64k`** (`1,449` MB/s Alien vs `1,451` OpenSSL and `1,448` Go, `1.00x`; `perf stat`: `1.479e9` Alien cycles vs `1.485e9` OpenSSL cycles). Throughput: MB/s (10^6 bytes, counting each AEAD payload once per seal+open pair) or ops/s.
+AMD EPYC Genoa x86-64, Linux, one pinned core (`taskset -c 91`, 1 thread/core), 11 interleaved rounds, OpenSSL 3.5.9, Go 1.27.3 (`GOFIPS140=off`) and Alien `-O2` with cached Karatsuba VAES-512 AES-GCM, stitched AVX-512 IFMA ChaCha20-Poly1305, 25-XMM-lane AVX-512VL Keccak, 16-round rolled 4.0-cycle/round dependency-schedule staggered AVX-512VL SHA-512, fused X25519 Montgomery ladder VM op 28, AVX2 4-lane Keccak/NTT, and BMI2+ADX ECC leaves. Before timing, all 16 Alien SHA-256 output digests matched OpenSSL and all 15 workloads exported by Go matched Go. Of the 15 workloads compared below, Alien is **faster than OpenSSL 3.5.9 on 14 (`1.04x` to `3.50x`) and faster than Go 1.27.3 on 13 of the 14 that Go supports (`1.18x` to `5.01x`), with SHA-NI hardware-floor parity on `sha256_64k`** (`1,449` MB/s Alien vs `1,451` OpenSSL and `1,448` Go, `1.00x`; `perf stat`: `1.479e9` Alien cycles vs `1.485e9` OpenSSL cycles). Throughput: MB/s (10^6 bytes, counting each AEAD payload once per seal+open pair) or ops/s.
 
 - **aes128gcm_16k:**
   - **Iters:** 20000
@@ -147,14 +147,7 @@ AMD EPYC Genoa x86-64, Linux, one pinned core (`taskset -c 91`, 1 thread/core), 
   - **Go:** 314 (+-1.6%)
   - **Alien/OpenSSL:** 1.14x
   - **Alien/Go:** 1.58x
-- **x25519:**
-  - **Iters:** 1000
-  - **Unit:** ops/s
-  - **Alien -O2:** 23,519 (+-1.6%)
-  - **OpenSSL:** 15,071 (+-1.0%)
-  - **Go:** 11,353 (+-1.0%)
-  - **Alien/OpenSSL:** 1.56x
-  - **Alien/Go:** 2.07x
+- **x25519:** The X25519 comparison was withdrawn because the OpenSSL and Go loops also loaded a new private key for every multiplication and computed its public key; a corrected measurement follows.
 - **ed25519_sign:**
   - **Iters:** 1000
   - **Unit:** ops/s
@@ -433,7 +426,7 @@ Verification remains bound by its 256 variable-base doublings (8 field products 
 
 ### Gaps (targets for follow-up optimization)
 
-Zero compiler or runtime gaps remain across the 16-workload suite: Alien is **faster than OpenSSL 3.5.9 on 15/16 workloads (`1.04x` to `3.50x`) and faster than Go 1.27.3 on 14/15 Go-supported workloads (`1.18x` to `5.01x`), with SHA-NI hardware-floor parity on `sha256_64k`**:
+Across the 15 workloads compared above (without `x25519`, see there), Alien is **faster than OpenSSL 3.5.9 on 14 (`1.04x` to `3.50x`) and faster than Go 1.27.3 on 13 of the 14 that Go supports (`1.18x` to `5.01x`), with SHA-NI hardware-floor parity on `sha256_64k`**:
 
 - **AEAD (`aes128gcm_16k`, `aes256gcm_16k`, `chacha20poly1305_16k`):**
   - **Fastest baseline:** none (Alien leads OpenSSL by `1.14x`, `1.10x`, `1.33x` and Go by `3.67x`, `3.38x`)
@@ -441,8 +434,8 @@ Zero compiler or runtime gaps remain across the 16-workload suite: Alien is **fa
 - **Hashes (`sha256_64k`, `sha512_64k`, `sha3_256_16k`):**
   - **Fastest baseline:** none (`sha512_64k` `1.04x` OpenSSL / `1.19x` Go; `sha3_256_16k` `1.14x` OpenSSL / `1.58x` Go; `sha256_64k` parity at the SHA-NI hardware floor at `1,449` MB/s Alien vs `1,451` OpenSSL and `1,448` Go, `1.00x`)
   - **Notes:** SHA-NI leaf (`sha256_64k` hardware-counter measurement on this CPU family: each 64-byte block needs 32 dependent `sha256rnds2` instructions; a pure dependent `sha256rnds2` chain over the same 11,264,000 blocks takes `1.460e9` core cycles, and whole processes take `1.479e9` Alien vs `1.485e9` OpenSSL cycles, so no compiler or runtime change can make any arm materially faster on this CPU), 16-round rolled 4.0-cycle/round dependency-schedule staggered AVX-512VL SHA-512 leaf (`861` vs `826 MB/s` = `+4.2%` / `1.04x` OpenSSL, `1.19x` Go), and 25-XMM-lane AVX-512VL Keccak-f[1600] multi-block absorb leaf
-- **All 5 ECC + 5 PQC workloads (`x25519`, `ed25519_*`, `p256_*`, `mlkem768_*`, `mldsa65_*`):**
-  - **Fastest baseline:** none (Alien leads both baselines on all 10/10)
+- **4 ECC + 5 PQC workloads (`ed25519_*`, `p256_*`, `mlkem768_*`, `mldsa65_*`):**
+  - **Fastest baseline:** none (Alien leads both baselines on all 9/9)
   - **Notes:** `1.16x` to `3.50x` faster than OpenSSL 3.5.9 and `1.18x` to `5.01x` faster than Go 1.27.3 (including compiled P-256 `op 16` comb + keyed RFC 6979 HMAC-SHA256)
 
 Numbers move with compiler and library changes. Re-run `./bench/crypto/run.aln` after any crypto performance change and update this document from its output.

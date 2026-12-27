@@ -106,10 +106,10 @@ build/alien-run --lib-dir lib tests/crypto/crypto_footgun_audit.aln --caps
 
 - **Complete NIST post-quantum triad:** FIPS 203 ML-KEM (`lib/crypto_mlkem*.aln`), FIPS 204 ML-DSA (`lib/crypto_mldsa*.aln`), and FIPS 205 SLH-DSA (`lib/crypto_slhdsa*.aln`, all 12 SHA2/SHAKE parameter sets, Pure + Pre-Hash `HashSLH-DSA`, 344/344 bit-exact OpenSSL 3.5.9 differential checks). TLS 1.3 and QUIC negotiate `X25519MLKEM768` (`0x11EC`) by default with ML-DSA-44/65/87 certificate support.
 - **Native throughput vs OpenSSL 3.5.9 & Go 1.27.3** (single-source [`bench/crypto/results.json`](../bench/crypto/results.json) & [`bench/crypto/tls_results.json`](../bench/crypto/tls_results.json), plus separate pinned measurements noted below):
-  - **Core 16-workload suite (pinned core 91, 11 interleaved rounds): faster than OpenSSL 3.5.9 on 15/16
-    (`1.04x-3.50x`) and faster than Go 1.27.3 on 14/15 (`1.18x-5.01x`), with SHA-NI hardware-floor parity on
+  - **Core suite of 15 compared workloads (pinned core 91, 11 interleaved rounds): faster than OpenSSL 3.5.9 on 14/15
+    (`1.04x-3.50x`) and faster than Go 1.27.3 on 13/14 (`1.18x-5.01x`), with SHA-NI hardware-floor parity on
     SHA-256 (`1,449` vs `1,451` OpenSSL / `1,448 MB/s` Go, `1.00x`):** 5/5 PQC (`1.90x-3.50x` OpenSSL,
-    `1.38x-5.01x` Go), 5/5 ECC (`1.16x-2.07x` OpenSSL, `1.18x-2.07x` Go), and AEAD & hashes (`1.04x-1.33x`
+    `1.38x-5.01x` Go), 4/4 ECC (`1.16x-2.07x` OpenSSL, `1.18x-1.48x` Go; X25519 [withdrawn](../bench/crypto/README.md#baseline-measurements)), and AEAD & hashes (`1.04x-1.33x`
     OpenSSL on 5/6 and `1.19x-3.67x` Go on 4/5, plus SHA-256 parity at the `sha256rnds2` dependency-chain
     floor).
   - **11/11 = 100% TLS 1.3 SansIO, QUIC 1-RTT & Noise AESGCM workloads faster than OpenSSL 3.5.9

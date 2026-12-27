@@ -2564,7 +2564,7 @@ the 112 scientific and engineering suites live in
     - Equal-weight geometric mean across workloads: `15.572x`.
     - In [FFT and linear algebra](../bench/linalg_fft/README.md), Alien leads NumPy cleanly on `7/11` workloads. All four dense GEMMs remain Active WIP against OpenBLAS, including `gemm_256_8c`, a narrow lead treated as parity.
 - **Production library baselines:**
-  - OpenSSL `3.5.9`: **1.56x** across 27 workloads.
+  - OpenSSL `3.5.9`: **1.56x** across 26 workloads (without X25519, whose comparison was [withdrawn](../bench/crypto/README.md#baseline-measurements)).
   - Image codecs: **1.43x** in the [stdlib summary](../bench/stdlib_summary.json) across 23 [exploratory rows](../bench/media/results.json). The [media guide](../bench/media/README.md) reports its matched-arm comparison separately.
   - `libyuv`: **1.24x** across five 1080p camera stages.
   - `JUCE 8.0.6`: **1.73x** across four M4 Pro audio graphs.
@@ -2609,8 +2609,8 @@ the 112 scientific and engineering suites live in
 
 Measured on a single pinned AMD EPYC Genoa x86-64 core (`taskset -c 91`, 1 thread/core, 11 interleaved
 rounds, SHA-256 digest-matched across all 16 OpenSSL and 15 Go workloads, Go built with `GOFIPS140=off`).
-Alien is **faster than OpenSSL 3.5.9 on 15/16 workloads (`1.04x-3.50x`) and faster than Go 1.27.3 on 14/15
-Go-supported workloads (`1.18x-5.01x`), with SHA-NI hardware-floor parity on `sha256_64k`** (`1,449` MB/s
+Of the 15 workloads compared here, Alien is **faster than OpenSSL 3.5.9 on 14 (`1.04x-3.50x`) and faster than
+Go 1.27.3 on 13 of the 14 that Go supports (`1.18x-5.01x`), with SHA-NI hardware-floor parity on `sha256_64k`** (`1,449` MB/s
 Alien vs `1,451` OpenSSL and `1,448` Go, `1.00x`). See
 [`bench/crypto/results.json`](../bench/crypto/results.json),
 [`bench/crypto/tls_results.json`](../bench/crypto/tls_results.json),
@@ -2631,7 +2631,7 @@ Alien vs `1,451` OpenSSL and `1,448` Go, `1.00x`). See
   - AES-128-GCM / AES-256-GCM: **8,503 / 7,187 MB/s** (**1.14x / 1.10x** OpenSSL; **3.67x / 3.38x** Go)
   - ChaCha20-Poly1305 (AVX-512 IFMA): **2,180 MB/s** (**1.33x** OpenSSL)
   - SHA-256 / SHA-512 / SHA3-256: **1,449 / 861 / 495 MB/s** (SHA-256 `1.00x` OpenSSL `1,451` / `1.00x` Go `1,448`, parity at the SHA-NI `sha256rnds2` dependency-chain floor; SHA-512 **1.04x** OpenSSL / **1.19x** Go via 4.0-cycle/round dependency-schedule staggered AVX-512VL; SHA3-256 **1.14x** OpenSSL / **1.58x** Go)
-  - X25519: **23,519 ops/s** (**1.56x** OpenSSL, **2.07x** Go)
+  - X25519: The X25519 comparison was withdrawn because the OpenSSL and Go loops also loaded a new private key for every multiplication and computed its public key; a corrected measurement follows.
   - Ed25519: **63,670 ops/s** sign (**2.07x** OpenSSL, **1.37x** Go) and **23,168 ops/s** verify (**2.02x** OpenSSL, **1.18x** Go)
   - P-256: **54,920 ops/s** sign (**1.31x** OpenSSL, **1.48x** Go) and **19,779 ops/s** verify (**1.16x** OpenSSL, **1.35x** Go)
 - **TLS 1.3 SansIO, QUIC 1-RTT, Noise & protocol suites:**
