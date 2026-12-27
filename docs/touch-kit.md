@@ -153,7 +153,7 @@ cat kit_app.aln lib/touch_kit/mob/tk_theme.aln lib/touch_kit/mob/tk_forms.aln \
 ```
 
 For a build script that tracks fragments separately, use
-[`kit-compose-mob-modules`](../lib/touch_kit/bundle.aln#L177).
+[`kit-compose-mob-modules`](../lib/touch_kit/bundle.aln#L163).
 
 Compile and run the full 4-tab showcase (Feed, Controls Gallery, Sheets/Toasts/Nav, and Device/Offline Data):
 
@@ -205,14 +205,14 @@ Every standard module under [`lib/touch_kit/`](../lib/touch_kit/) compiles under
     [`tk-theme-hc-light`](../lib/touch_kit/mob/tk_theme.aln#L32),
     [`tk-theme-hc-dark`](../lib/touch_kit/mob/tk_theme.aln#L38)).
   - Style & layout builders over all 11 validated [`chrome-role-valid?`](../lib/touch_kit/theme.aln#L55)
-    roles (`chrome:root` through `chrome:heart_burst`): [`kit-root-box`](../lib/touch_kit/theme.aln#L113),
-    [`kit-card`](../lib/touch_kit/theme.aln#L119), [`kit-fab`](../lib/touch_kit/theme.aln#L129),
-    [`kit-glass-pill`](../lib/touch_kit/theme.aln#L138), [`kit-divider`](../lib/touch_kit/theme.aln#L145),
-    [`kit-badge`](../lib/touch_kit/theme.aln#L150), [`kit-text-title`](../lib/touch_kit/theme.aln#L159),
-    [`kit-text-body`](../lib/touch_kit/theme.aln#L163),
-    [`kit-text-caption`](../lib/touch_kit/theme.aln#L167).
+    roles (`chrome:root` through `chrome:heart_burst`): [`kit-root-box`](../lib/touch_kit/theme.aln#L115),
+    [`kit-card`](../lib/touch_kit/theme.aln#L121), [`kit-fab`](../lib/touch_kit/theme.aln#L131),
+    [`kit-glass-pill`](../lib/touch_kit/theme.aln#L140), [`kit-divider`](../lib/touch_kit/theme.aln#L147),
+    [`kit-badge`](../lib/touch_kit/theme.aln#L152), [`kit-text-title`](../lib/touch_kit/theme.aln#L161),
+    [`kit-text-body`](../lib/touch_kit/theme.aln#L165),
+    [`kit-text-caption`](../lib/touch_kit/theme.aln#L169).
 - **[`touch_kit.icons`](../lib/touch_kit/icons.aln) (MIR-Mob: [`tk_icons.aln`](../lib/touch_kit/mob/tk_icons.aln)):**
-  - Typed icon lookup & rendering via [`kit-icon`](../lib/touch_kit/icons.aln#L134), [`kit-icon-by-name`](../lib/touch_kit/icons.aln#L124), [`icon-name`](../lib/touch_kit/icons.aln#L47), [`icon-asset-id`](../lib/touch_kit/icons.aln#L78), [`icon-tier`](../lib/touch_kit/icons.aln#L82), and [`icon-name-valid?`](../lib/touch_kit/icons.aln#L119) (MIR-Mob: [`tk-icon`](../lib/touch_kit/mob/tk_icons.aln#L32), [`tk-icon-asset`](../lib/touch_kit/mob/tk_icons.aln#L29)).
+  - Typed icon lookup & rendering via [`kit-icon`](../lib/touch_kit/icons.aln#L148), [`kit-icon-by-name`](../lib/touch_kit/icons.aln#L144), [`icon-name`](../lib/touch_kit/icons.aln#L47), [`icon-asset-id`](../lib/touch_kit/icons.aln#L78), [`icon-tier`](../lib/touch_kit/icons.aln#L82), and [`icon-name-valid?`](../lib/touch_kit/icons.aln#L118) (MIR-Mob: [`tk-icon`](../lib/touch_kit/mob/tk_icons.aln#L32), [`tk-icon-asset`](../lib/touch_kit/mob/tk_icons.aln#L29)).
   - Covers all 27 built-in dotted icons: 16 Tier-A icons
     ([`icon-tier-a-names`](../lib/touch_kit/icons.aln#L98)) built into both iOS SF Symbols and Android SDK
     drawables (`albums`, `bookmark`, `camera`, `expand`, `feed`, `heart`, `heart.fill`, `moon`, `pin`,
@@ -221,15 +221,15 @@ Every standard module under [`lib/touch_kit/`](../lib/touch_kit/) compiles under
     `comment`, `home`, `home.fill`, `more`, `search`, `send`, `worlds.fill`).
 - **[`touch_kit.forms`](../lib/touch_kit/forms.aln) (MIR-Mob: [`tk_forms.aln`](../lib/touch_kit/mob/tk_forms.aln)):**
   - Controlled [`FormField`](../lib/touch_kit/forms.aln#L26) state ([`form-field-init`](../lib/touch_kit/forms.aln#L31), [`form-field-on-change`](../lib/touch_kit/forms.aln#L38), [`form-field-set-error`](../lib/touch_kit/forms.aln#L43)) and [`kit-text-field`](../lib/touch_kit/forms.aln#L49) / [`kit-field-group`](../lib/touch_kit/forms.aln#L65) (never emits core-managed `AM_PROP_TEXT_REV`).
-  - Linear validators: [`validate-required`](../lib/touch_kit/forms.aln#L82), [`validate-min-len`](../lib/touch_kit/forms.aln#L86), [`validate-max-len`](../lib/touch_kit/forms.aln#L90), [`validate-int-range`](../lib/touch_kit/forms.aln#L103), [`validate-email-basic`](../lib/touch_kit/forms.aln#L127), [`validate-first`](../lib/touch_kit/forms.aln#L131).
-  - Interactive controls & host capability negotiation: [`kit-button`](../lib/touch_kit/forms.aln#L135),
-    [`kit-icon-button`](../lib/touch_kit/forms.aln#L145), [`kit-toggle`](../lib/touch_kit/forms.aln#L154),
-    [`kit-chip`](../lib/touch_kit/forms.aln#L161), [`kit-caps-probe`](../lib/touch_kit/forms.aln#L174), and
-    `host_native_views_mask`-negotiated [`kit-slider`](../lib/touch_kit/forms.aln#L188) (pure-Alien fallback
-    [`kit-slider-stepper`](../lib/touch_kit/forms.aln#L179); MIR-Mob
+  - Linear validators: [`validate-required`](../lib/touch_kit/forms.aln#L82), [`validate-min-len`](../lib/touch_kit/forms.aln#L86), [`validate-max-len`](../lib/touch_kit/forms.aln#L90), [`validate-int-range`](../lib/touch_kit/forms.aln#L102), [`validate-email-basic`](../lib/touch_kit/forms.aln#L129), [`validate-first`](../lib/touch_kit/forms.aln#L133).
+  - Interactive controls & host capability negotiation: [`kit-button`](../lib/touch_kit/forms.aln#L137),
+    [`kit-icon-button`](../lib/touch_kit/forms.aln#L147), [`kit-toggle`](../lib/touch_kit/forms.aln#L156),
+    [`kit-chip`](../lib/touch_kit/forms.aln#L163), [`kit-caps-probe`](../lib/touch_kit/forms.aln#L176), and
+    `host_native_views_mask`-negotiated [`kit-slider`](../lib/touch_kit/forms.aln#L190) (pure-Alien fallback
+    [`kit-slider-stepper`](../lib/touch_kit/forms.aln#L181); MIR-Mob
     [`tk-slider`](../lib/touch_kit/mob/tk_forms.aln#L74)) and
-    [`kit-picker`](../lib/touch_kit/forms.aln#L236) (pure-Alien fallback
-    [`kit-picker-sheet`](../lib/touch_kit/forms.aln#L231); MIR-Mob
+    [`kit-picker`](../lib/touch_kit/forms.aln#L238) (pure-Alien fallback
+    [`kit-picker-sheet`](../lib/touch_kit/forms.aln#L233); MIR-Mob
     [`tk-picker`](../lib/touch_kit/mob/tk_forms.aln#L138)).
 
 ### 2. Navigation, Single-Consumer Collapsing Header, Sheets & FIFO Toasts
@@ -260,28 +260,28 @@ Every standard module under [`lib/touch_kit/`](../lib/touch_kit/) compiles under
     [`present-pop-to-root`](../lib/touch_kit/nav.aln#L103),
     [`present-handle-pop-event`](../lib/touch_kit/nav.aln#L114).
   - Deep-link router & app chrome: [`DeepLinkRouter`](../lib/touch_kit/nav.aln#L134),
-    [`deep-link-router-build`](../lib/touch_kit/nav.aln#L212),
-    [`deep-link-router-match`](../lib/touch_kit/nav.aln#L241),
-    [`match-deep-link`](../lib/touch_kit/nav.aln#L249) (MIR-Mob:
+    [`deep-link-router-build`](../lib/touch_kit/nav.aln#L216),
+    [`deep-link-router-match`](../lib/touch_kit/nav.aln#L245),
+    [`match-deep-link`](../lib/touch_kit/nav.aln#L253) (MIR-Mob:
     [`tk-compile-routes`](../lib/touch_kit/mob/tk_nav.aln#L134),
     [`tk-route-table-match`](../lib/touch_kit/mob/tk_nav.aln#L145)),
-    [`kit-app-bar`](../lib/touch_kit/nav.aln#L258), [`kit-tab-bar`](../lib/touch_kit/nav.aln#L300),
-    [`kit-screen`](../lib/touch_kit/nav.aln#L308).
-  - Single-consumer collapsing header controller: [`collapse-header-init`](../lib/touch_kit/nav.aln#L312), [`collapse-header-step`](../lib/touch_kit/nav.aln#L316) (MIR-Mob: [`tk-collapse-step`](../lib/touch_kit/mob/tk_nav.aln#L29)), [`collapse-header-rebound`](../lib/touch_kit/nav.aln#L319), [`collapse-header-sync-jump`](../lib/touch_kit/nav.aln#L323), [`collapse-header-expand`](../lib/touch_kit/nav.aln#L327), [`collapse-header-from-scroll-y`](../lib/touch_kit/nav.aln#L330).
+    [`kit-app-bar`](../lib/touch_kit/nav.aln#L262), [`kit-tab-bar`](../lib/touch_kit/nav.aln#L304),
+    [`kit-screen`](../lib/touch_kit/nav.aln#L312).
+  - Single-consumer collapsing header controller: [`collapse-header-init`](../lib/touch_kit/nav.aln#L316), [`collapse-header-step`](../lib/touch_kit/nav.aln#L320) (MIR-Mob: [`tk-collapse-step`](../lib/touch_kit/mob/tk_nav.aln#L29)), [`collapse-header-rebound`](../lib/touch_kit/nav.aln#L323), [`collapse-header-sync-jump`](../lib/touch_kit/nav.aln#L327), [`collapse-header-expand`](../lib/touch_kit/nav.aln#L331), [`collapse-header-from-scroll-y`](../lib/touch_kit/nav.aln#L334).
 - **[`touch_kit.sheet`](../lib/touch_kit/sheet.aln) (MIR-Mob: [`tk_sheet.aln`](../lib/touch_kit/mob/tk_sheet.aln)):**
-  - Modal sheet & alert dialog builders: [`kit-sheet-entry`](../lib/touch_kit/sheet.aln#L32) (detents `{0: LARGE, 1: MEDIUM, 2: MEDIUM_AND_LARGE}`), [`kit-sheet-from-entry`](../lib/touch_kit/sheet.aln#L50), [`kit-dialog-entry`](../lib/touch_kit/sheet.aln#L71), [`DialogAction`](../lib/touch_kit/sheet.aln#L29) (MIR-Mob: [`tk-sheet-entry`](../lib/touch_kit/mob/tk_sheet.aln#L103), [`tk-dialog-entry`](../lib/touch_kit/mob/tk_sheet.aln#L107)).
-  - Clock-free FIFO [`ToastQueue`](../lib/touch_kit/sheet.aln#L97)
-    ([`toast-queue-init`](../lib/touch_kit/sheet.aln#L120),
-    [`toast-enqueue`](../lib/touch_kit/sheet.aln#L125),
-    [`toast-dismiss-head`](../lib/touch_kit/sheet.aln#L141),
-    [`toast-handle-timer`](../lib/touch_kit/sheet.aln#L155),
-    [`toast-handle-tick`](../lib/touch_kit/sheet.aln#L170),
-    [`toast-recover-after-reload`](../lib/touch_kit/sheet.aln#L180),
-    [`kit-toast-banner`](../lib/touch_kit/sheet.aln#L220)) plus shared `500 ms`
-    [`TkTicker`](../lib/touch_kit/sheet.aln#L105) ([`tk-ticker-init`](../lib/touch_kit/sheet.aln#L197),
-    [`tk-ticker-sync`](../lib/touch_kit/sheet.aln#L200),
-    [`tk-ticker-on-timer`](../lib/touch_kit/sheet.aln#L208),
-    [`tk-ticker-recover-after-reload`](../lib/touch_kit/sheet.aln#L214)).
+  - Modal sheet & alert dialog builders: [`kit-sheet-entry`](../lib/touch_kit/sheet.aln#L32) (detents `{0: LARGE, 1: MEDIUM, 2: MEDIUM_AND_LARGE}`), [`kit-sheet-from-entry`](../lib/touch_kit/sheet.aln#L51), [`kit-dialog-entry`](../lib/touch_kit/sheet.aln#L72), [`DialogAction`](../lib/touch_kit/sheet.aln#L29) (MIR-Mob: [`tk-sheet-entry`](../lib/touch_kit/mob/tk_sheet.aln#L103), [`tk-dialog-entry`](../lib/touch_kit/mob/tk_sheet.aln#L107)).
+  - Clock-free FIFO [`ToastQueue`](../lib/touch_kit/sheet.aln#L98)
+    ([`toast-queue-init`](../lib/touch_kit/sheet.aln#L121),
+    [`toast-enqueue`](../lib/touch_kit/sheet.aln#L126),
+    [`toast-dismiss-head`](../lib/touch_kit/sheet.aln#L142),
+    [`toast-handle-timer`](../lib/touch_kit/sheet.aln#L156),
+    [`toast-handle-tick`](../lib/touch_kit/sheet.aln#L171),
+    [`toast-recover-after-reload`](../lib/touch_kit/sheet.aln#L181),
+    [`kit-toast-banner`](../lib/touch_kit/sheet.aln#L221)) plus shared `500 ms`
+    [`TkTicker`](../lib/touch_kit/sheet.aln#L106) ([`tk-ticker-init`](../lib/touch_kit/sheet.aln#L198),
+    [`tk-ticker-sync`](../lib/touch_kit/sheet.aln#L201),
+    [`tk-ticker-on-timer`](../lib/touch_kit/sheet.aln#L209),
+    [`tk-ticker-recover-after-reload`](../lib/touch_kit/sheet.aln#L215)).
 
 ### 3. Virtualized Feeds, Media, Device Capabilities & Offline-First Data
 
@@ -296,19 +296,19 @@ Every standard module under [`lib/touch_kit/`](../lib/touch_kit/) compiles under
 - **[`touch_kit.list`](../lib/touch_kit/list.aln) (MIR-Mob: [`tk_list.aln`](../lib/touch_kit/mob/tk_list.aln)):**
   - Virtualized multi-column grid (`1..6` cols up to `AM_MAX_LAZY_TOTAL`): [`kit-virtual-grid`](../lib/touch_kit/list.aln#L60), [`kit-grid-row-bounds`](../lib/touch_kit/list.aln#L75), [`kit-grid-row`](../lib/touch_kit/list.aln#L85) (MIR-Mob: [`tk-virtual-grid`](../lib/touch_kit/mob/tk_list.aln#L37)).
   - One-shot atomic [`FeedState`](../lib/touch_kit/list.aln#L42) pagination:
-    [`feed-init`](../lib/touch_kit/list.aln#L93), [`feed-item-count`](../lib/touch_kit/list.aln#L98),
-    [`feed-item-at`](../lib/touch_kit/list.aln#L101),
-    [`list-begin-refresh`](../lib/touch_kit/list.aln#L106),
-    [`list-begin-load-more`](../lib/touch_kit/list.aln#L113),
-    [`list-apply-page`](../lib/touch_kit/list.aln#L139) (MIR-Mob ID-validated
+    [`feed-init`](../lib/touch_kit/list.aln#L90), [`feed-item-count`](../lib/touch_kit/list.aln#L95),
+    [`feed-item-at`](../lib/touch_kit/list.aln#L98),
+    [`list-begin-refresh`](../lib/touch_kit/list.aln#L103),
+    [`list-begin-load-more`](../lib/touch_kit/list.aln#L110),
+    [`list-apply-page`](../lib/touch_kit/list.aln#L134) (MIR-Mob ID-validated
     [`tk-feed-apply-page-ids`](../lib/touch_kit/mob/tk_list.aln#L87)),
-    [`list-apply-error`](../lib/touch_kit/list.aln#L168),
-    [`list-recover-after-reload`](../lib/touch_kit/list.aln#L181).
-  - Feed chrome helpers: [`kit-empty-state`](../lib/touch_kit/list.aln#L201), [`kit-error-banner`](../lib/touch_kit/list.aln#L221), [`kit-skeleton-row`](../lib/touch_kit/list.aln#L236), [`kit-section-header`](../lib/touch_kit/list.aln#L244).
+    [`list-apply-error`](../lib/touch_kit/list.aln#L162),
+    [`list-recover-after-reload`](../lib/touch_kit/list.aln#L175).
+  - Feed chrome helpers: [`kit-empty-state`](../lib/touch_kit/list.aln#L195), [`kit-error-banner`](../lib/touch_kit/list.aln#L215), [`kit-skeleton-row`](../lib/touch_kit/list.aln#L230), [`kit-section-header`](../lib/touch_kit/list.aln#L238).
 - **[`touch_kit.media`](../lib/touch_kit/media.aln) (MIR-Mob: [`tk_media.aln`](../lib/touch_kit/mob/tk_media.aln)):**
-  - [`kit-async-image`](../lib/touch_kit/media.aln#L52), [`kit-avatar`](../lib/touch_kit/media.aln#L69),
-    [`kit-media-card`](../lib/touch_kit/media.aln#L94), and
-    [`kit-zoomable-image`](../lib/touch_kit/media.aln#L104) driven by
+  - [`kit-async-image`](../lib/touch_kit/media.aln#L68), [`kit-avatar`](../lib/touch_kit/media.aln#L73),
+    [`kit-media-card`](../lib/touch_kit/media.aln#L98), and
+    [`kit-zoomable-image`](../lib/touch_kit/media.aln#L108) driven by
     [`ZoomState`](../lib/touch_kit/media.aln#L18) ([`zoom-state-init`](../lib/touch_kit/media.aln#L27),
     [`zoom-state-reset`](../lib/touch_kit/media.aln#L34),
     [`zoom-state-apply-pinch`](../lib/touch_kit/media.aln#L40); MIR-Mob
@@ -320,15 +320,15 @@ Every standard module under [`lib/touch_kit/`](../lib/touch_kit/) compiles under
     ([`kit-cap-set`](../lib/touch_kit/device.aln#L48),
     [`kit-cap-attenuate`](../lib/touch_kit/device.aln#L51),
     [`device-cap-allowed?`](../lib/touch_kit/device.aln#L56)) and wire-safe post-escape `<= 8,192 B`
-    flat-JSON effect builders: [`device-haptic`](../lib/touch_kit/device.aln#L143),
-    [`device-share`](../lib/touch_kit/device.aln#L151),
-    [`device-clipboard-write`](../lib/touch_kit/device.aln#L171),
-    [`device-open-url`](../lib/touch_kit/device.aln#L184),
-    [`device-notify`](../lib/touch_kit/device.aln#L191), write-only opaque-handle
-    [`device-secure-set`](../lib/touch_kit/device.aln#L205) /
-    [`device-secure-exists`](../lib/touch_kit/device.aln#L225) /
-    [`device-secure-delete`](../lib/touch_kit/device.aln#L228), and
-    [`device-parse-effect-result`](../lib/touch_kit/device.aln#L231).
+    flat-JSON effect builders: [`device-haptic`](../lib/touch_kit/device.aln#L148),
+    [`device-share`](../lib/touch_kit/device.aln#L156),
+    [`device-clipboard-write`](../lib/touch_kit/device.aln#L176),
+    [`device-open-url`](../lib/touch_kit/device.aln#L189),
+    [`device-notify`](../lib/touch_kit/device.aln#L196), write-only opaque-handle
+    [`device-secure-set`](../lib/touch_kit/device.aln#L210) /
+    [`device-secure-exists`](../lib/touch_kit/device.aln#L230) /
+    [`device-secure-delete`](../lib/touch_kit/device.aln#L233), and
+    [`device-parse-effect-result`](../lib/touch_kit/device.aln#L236).
 - **[`touch_kit.data`](../lib/touch_kit/data.aln):**
   - Pure scoped [`QueryState`](../lib/touch_kit/data.aln#L39) ([`query-init`](../lib/touch_kit/data.aln#L56), [`query-begin`](../lib/touch_kit/data.aln#L58), [`query-bridge-spec`](../lib/touch_kit/data.aln#L61), [`query-apply-result`](../lib/touch_kit/data.aln#L65), [`query-apply-error`](../lib/touch_kit/data.aln#L76), [`query-recover-after-reload`](../lib/touch_kit/data.aln#L81)).
   - `O(1)` amortized indexed [`OutboxState`](../lib/touch_kit/data.aln#L46) (intrusive HAMT doubly-linked
@@ -377,7 +377,7 @@ Every standard module under [`lib/touch_kit/`](../lib/touch_kit/) compiles under
     [`kit-https-url-valid?`](../lib/touch_kit/kernel.aln#L304), and
     [`kit-image-uri-valid?`](../lib/touch_kit/kernel.aln#L312).
 - **[`touch_kit.bundle`](../lib/touch_kit/bundle.aln):**
-  - One-Reader `MIR-Mob` fragment admission gate ([`kit-compose-mob-modules`](../lib/touch_kit/bundle.aln#L177), [`kit-compose-mob-sources`](../lib/touch_kit/bundle.aln#L200), [`kit-compile-mob-bundle`](../lib/touch_kit/bundle.aln#L205)) returning [`BundleErr`](../lib/touch_kit/bundle.aln#L14) on `(caps ...)` (`AM_ERR_CAP_DENIED = -23`), `#!`, non-`Tk`/`tk-` symbols, or Pass-1 generated helper collisions while placing `app.aln` at module index `0`.
+  - One-Reader `MIR-Mob` fragment admission gate ([`kit-compose-mob-modules`](../lib/touch_kit/bundle.aln#L163), [`kit-compose-mob-sources`](../lib/touch_kit/bundle.aln#L186), [`kit-compile-mob-bundle`](../lib/touch_kit/bundle.aln#L191)) returning [`BundleErr`](../lib/touch_kit/bundle.aln#L14) on `(caps ...)` (`AM_ERR_CAP_DENIED = -23`), `#!`, non-`Tk`/`tk-` symbols, or Pass-1 generated helper collisions while placing `app.aln` at module index `0`.
   - Compose only the `MIR-Mob` fragments your mobile/Wasm app uses: [`tk_theme.aln`](../lib/touch_kit/mob/tk_theme.aln), [`tk_icons.aln`](../lib/touch_kit/mob/tk_icons.aln), [`tk_nav.aln`](../lib/touch_kit/mob/tk_nav.aln), [`tk_sheet.aln`](../lib/touch_kit/mob/tk_sheet.aln), [`tk_forms.aln`](../lib/touch_kit/mob/tk_forms.aln), [`tk_list.aln`](../lib/touch_kit/mob/tk_list.aln), [`tk_media.aln`](../lib/touch_kit/mob/tk_media.aln), and [`tk_device.aln`](../lib/touch_kit/mob/tk_device.aln).
 
 ---
