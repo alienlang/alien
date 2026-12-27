@@ -166,25 +166,22 @@
            (vec-to-peer-map pids vals self-slot (fx+ i 1) k
                             (put acc (if (fixnump pid) pid 0) (if (fixnump v) v 0)))))))
 
-  ;; Return the leader's per-peer next-index map (empty when not leader).
-  (def raftnode-next-index ((n RaftNode)) -> (map i64 i64)
+  ;; Materialize inline 3-node or flat per-peer tracking as an exported map.
+  (def- peer-index-map ((n RaftNode) (next? bool)) -> (map i64 i64)
     (let ((m (raftnode-meta n)))
       (if (and (fx> (raftmeta-peer-a m) 0) (fx> (raftnode-na n) 0))
-        (put (put (map) (raftmeta-peer-a m) (raftnode-na n)) (raftmeta-peer-b m) (raftnode-nb n))
-        (let ((v (raftnode-next-vec n)))
+        (put (put (map) (raftmeta-peer-a m) (if next? (raftnode-na n) (raftnode-ma n)))
+             (raftmeta-peer-b m) (if next? (raftnode-nb n) (raftnode-mb n)))
+        (let ((v (if next? (raftnode-next-vec n) (raftnode-match-vec n))))
           (if (fx= (i64-vec-len v) 0) (map)
             (let (((acc (!map i64 i64)) (map)))
               (vec-to-peer-map (raftmeta-peer-ids m) v (raftmeta-self-slot m) 0 (raftmeta-peers-len m) acc)))))))
 
+  ;; Return the leader's per-peer next-index map (empty when not leader).
+  (def raftnode-next-index ((n RaftNode)) -> (map i64 i64) (peer-index-map n t))
+
   ;; Return the leader's per-peer match-index map (empty when not leader).
-  (def raftnode-match-index ((n RaftNode)) -> (map i64 i64)
-    (let ((m (raftnode-meta n)))
-      (if (and (fx> (raftmeta-peer-a m) 0) (fx> (raftnode-na n) 0))
-        (put (put (map) (raftmeta-peer-a m) (raftnode-ma n)) (raftmeta-peer-b m) (raftnode-mb n))
-        (let ((v (raftnode-match-vec n)))
-          (if (fx= (i64-vec-len v) 0) (map)
-            (let (((acc (!map i64 i64)) (map)))
-              (vec-to-peer-map (raftmeta-peer-ids m) v (raftmeta-self-slot m) 0 (raftmeta-peers-len m) acc)))))))
+  (def raftnode-match-index ((n RaftNode)) -> (map i64 i64) (peer-index-map n nil))
 
   ;; Return the node's deterministic PRNG state.
   (def raftnode-rng ((n RaftNode)) -> i64 (rafttimers-rng (raftnode-timers n)))
@@ -379,13 +376,9 @@
 
   ;; Return a copy of RaftMeta with updated peers and refreshed membership cache.
   (def- meta-set-peers ((m RaftMeta) (peers (list i64))) -> RaftMeta
-    (let ((plen (len peers)))
-      (bind ((pmask i64) (sslot i64) (pids i64-vec)) (fill-peer-cache peers (raftmeta-id m) 0 0 t -1 (i64-vec-make plen 0))
-        (bind ((pa i64) (pb i64)) (fast3-peers plen sslot pids)
-          (make-raftmeta (raftmeta-id m) (raftmeta-cfg m) (raftmeta-role m) (raftmeta-current-term m)
-                         (raftmeta-voted-for m) peers plen pmask sslot pids pa pb (raftmeta-leader-id m)
-                         (raftmeta-votes m) (raftmeta-noop-index m) (raftmeta-transfer-target m)
-                         (raftmeta-transfer-elapsed m))))))
+    (build-meta (raftmeta-id m) (raftmeta-cfg m) (raftmeta-role m) (raftmeta-current-term m)
+                (raftmeta-voted-for m) peers (raftmeta-leader-id m) (raftmeta-votes m)
+                (raftmeta-noop-index m) (raftmeta-transfer-target m) (raftmeta-transfer-elapsed m)))
 
   ;; Binary search for target id in sorted peer-ids[lo..hi], returning 0-based slot or -1.
   (def- bsearch-peer ((pids i64-vec) (id i64) (lo i64) (hi i64)) -> i64
@@ -562,18 +555,35 @@
             (b (rafttimers-reads-back tm)))
         (reject-pending-reads (if (null b) f (append f (reverse b))) reason nil))))
 
-  ;; Walk the clipped 1-based range backwards and cons directly into ascending commit order.
-  (def- collect-commits-loop ((lg rl/RaftLog) (lo i64) (hi i64) (acc (list ReadyItem))) -> (list ReadyItem)
-    (if (fx< hi lo) acc
-      (collect-commits-loop lg lo (fx- hi 1) (cons (ReadyCommit (rl/raft-log-entry-at lg hi)) acc))))
+  ;; Prepend resolved chunk entries in descending slot order, yielding ascending Ready items.
+  (def- collect-commit-chunk ((ch rl/LogChunk) (base i64) (lo i64) (i i64) (acc (list ReadyItem))) -> (list ReadyItem)
+    (if (fx< i lo) acc
+      (let ((e (rl/raft-log-chunk-entry ch (fxand i 31) (fx+ base i))))
+        (collect-commit-chunk ch base lo (fx- i 1) (cons (ReadyCommit e) acc)))))
 
-  ;; Collect only uncompacted log entries within the inclusive requested span.
+  ;; Collect raw-vector or partial-tail entries using the indexed lookup.
+  (def- collect-commit-slots ((lg rl/RaftLog) (base i64) (lo i64) (i i64) (acc (list ReadyItem))) -> (list ReadyItem)
+    (if (fx< i lo) acc
+      (let ((e (rl/raft-log-entry-at lg (fx+ base i))))
+        (collect-commit-slots lg base lo (fx- i 1) (cons (ReadyCommit e) acc)))))
+
+  ;; Resolve one chunk per segment and carry the Ready list without allocating a slice.
+  (def- collect-commits-loop ((lg rl/RaftLog) (base i64) (lo i64) (hi i64) (acc (list ReadyItem))) -> (list ReadyItem)
+    (if (fx< hi lo) acc
+      (let* ((start (fxand hi -32))
+             (floor (if (fx< start lo) lo start))
+             (ch (rl/raft-log-chunk-at lg hi))
+             (next (if (null ch) (collect-commit-slots lg base floor hi acc)
+                     (collect-commit-chunk ch base floor hi acc))))
+        (collect-commits-loop lg base lo (fx- start 1) next))))
+
+  ;; Collect only uncompacted entries in the inclusive requested span.
   (def- collect-commits ((lg rl/RaftLog) (idx i64) (end i64)) -> (list ReadyItem)
     (let* ((base (fx+ (rl/raftlog-snap-index lg) 1))
            (last-i (rl/raft-log-last-index lg))
            (lo (if (fx< idx base) base idx))
            (hi (if (fx> end last-i) last-i end)))
-      (if (fx< hi lo) nil (collect-commits-loop lg lo hi nil))))
+      (if (fx< hi lo) nil (collect-commits-loop lg base (fx- lo base) (fx- hi base) nil))))
 
   ;; A single-entry advance uses one log lookup for both the Figure 8 term gate and ReadyCommit.
   (def- ack-commits ((lg rl/RaftLog) (old i64) (cand i64) (term i64)) -> (values i64 (list ReadyItem))
@@ -584,7 +594,7 @@
         (cond
           ((and (fx= cand (fx+ old 1)) (fx> cand si) (fx<= cand last-i))
            (let ((e (rl/raft-log-entry-at lg cand)))
-             (if (fx= (rl/logentry-term e) term) (values cand (list (ReadyCommit e))) (values old nil))))
+             (if (fx= (rl/logentryimpl-term e) term) (values cand (list (ReadyCommit e))) (values old nil))))
           ((fx= (rl/raft-log-term lg cand) term)
            (values cand (collect-commits lg (fx+ old 1) cand)))
           (t (values old nil))))))
@@ -627,6 +637,13 @@
                                  (rafttimers-rng tm)))
            (n1 (build-node m2 tm2 (raftnode-log-store n) (raftnode-commit-index n) empty-v empty-v (raftnode-next-rpc-seq n) 0 0 0 0)))
       (values n1 rejs pers)))
+
+  ;; Step down to Follower at term with no outbound RPCs, preserving read rejections and persistence.
+  (def- step-down ((n RaftNode) (term i64) (reason str))
+    -> (values RaftNode (list rl/RaftRpc) (list ReadyItem) (list PersistAction))
+    (bind ((nf RaftNode) (rejs (list ReadyItem)) (pers (list PersistAction)))
+      (become-follower n term 0 reason)
+      (values nf nil rejs pers)))
 
   ;; Build one AppendEntries (capped by entry count and max-rpc-bytes) or InstallSnapshot RPC for peer target at next-idx ni.
   (def- build-repl-rpc-ni ((self i64) (term i64) (lg rl/RaftLog) (si i64) (ci i64) (max-n i64) (max-payload i64)
@@ -762,49 +779,38 @@
             (bind ((n3 RaftNode) (ready (list ReadyItem)) (extra-rpcs (list rl/RaftRpc))) (leader-advance-commit n2)
               (values n3 (if (null extra-rpcs) rpcs (append rpcs extra-rpcs)) ready pers)))))))
 
-  ;; Start a real election: increment current-term (refusing past raft-max-term), vote for self, broadcast RequestVote.
-  (def- start-election ((n RaftNode)) -> (values RaftNode (list rl/RaftRpc) (list ReadyItem) (list PersistAction))
-    (let* ((m (raftnode-meta n))
-           (tm (raftnode-timers n))
-           (self (raftmeta-id m))
-           (cur-term (raftmeta-current-term m)))
+  ;; Start a Pre-Vote or real election; only the real form advances term, records a self-vote, and persists it.
+  (def- start-campaign ((n RaftNode) (pre? bool)) -> (values RaftNode (list rl/RaftRpc) (list ReadyItem) (list PersistAction))
+    (let* ((m (raftnode-meta n)) (tm (raftnode-timers n)) (self (raftmeta-id m)) (cur-term (raftmeta-current-term m)))
       (if (fx>= cur-term (fx- (rl/raft-max-term) 1))
         (values n nil nil nil)
-        (let* ((term (fx+ cur-term 1))
-               (rejs (reject-timers-reads tm "election started"))
-               (pers (list (PersistHardState term self)))
+        (let* ((next-term (fx+ cur-term 1)) (term (if pre? cur-term next-term))
+               (rejs (if pre? nil (reject-timers-reads tm "election started")))
+               (pers (if pre? nil (list (PersistHardState term self))))
                (empty-v (i64-vec-make 0 0)))
           (bind ((to i64) (r2 i64)) (draw-timeout (raftmeta-cfg m) (rafttimers-rng tm))
-            (let* ((m2 (make-raftmeta self (raftmeta-cfg m) (RoleCandidate) term self (raftmeta-peers m)
+            (let* ((m2 (make-raftmeta self (raftmeta-cfg m) (if pre? (RolePreCandidate) (RoleCandidate)) term
+                                      (if pre? (raftmeta-voted-for m) self) (raftmeta-peers m)
                                       (raftmeta-peers-len m) (raftmeta-peers-mask m) (raftmeta-self-slot m)
                                       (raftmeta-peer-ids m) (raftmeta-peer-a m) (raftmeta-peer-b m) 0 (list self) 0 0 0))
                    (tm2 (make-rafttimers 0 to 0 0 nil 0 nil nil 0 empty-v r2))
-                   (n1 (build-node m2 tm2 (raftnode-log-store n) (raftnode-commit-index n) empty-v empty-v (raftnode-next-rpc-seq n) 0 0 0 0)))
+                   (n1 (build-node m2 tm2 (raftnode-log-store n) (raftnode-commit-index n) empty-v empty-v
+                                   (raftnode-next-rpc-seq n) 0 0 0 0)))
               (if (and (fx>= (raftmeta-self-slot m2) 0) (fx<= (fx+ (fxshr (raftmeta-peers-len m2) 1) 1) 1))
-                (bind ((nl RaftNode) (lrpcs (list rl/RaftRpc)) (lready (list ReadyItem)) (lpers (list PersistAction)))
-                  (become-leader n1 pers)
-                  (values nl lrpcs (append rejs lready) lpers))
-                (values n1 (broadcast-vote n1 term nil) rejs pers))))))))
+                (if pre?
+                  (start-election n1)
+                  (bind ((nl RaftNode) (lrpcs (list rl/RaftRpc)) (lready (list ReadyItem)) (lpers (list PersistAction)))
+                    (become-leader n1 pers)
+                    (values nl lrpcs (append rejs lready) lpers)))
+                (values n1 (broadcast-vote n1 next-term pre?) rejs pers))))))))
+
+  ;; Start a real election: increment current-term (refusing past raft-max-term), vote for self, broadcast RequestVote.
+  (def- start-election ((n RaftNode)) -> (values RaftNode (list rl/RaftRpc) (list ReadyItem) (list PersistAction))
+    (start-campaign n nil))
 
   ;; Start Pre-Vote phase without incrementing current-term or changing voted-for (dissertation 9.6).
   (def- start-pre-vote ((n RaftNode)) -> (values RaftNode (list rl/RaftRpc) (list ReadyItem) (list PersistAction))
-    (let* ((m (raftnode-meta n))
-           (tm (raftnode-timers n))
-           (self (raftmeta-id m))
-           (cur-term (raftmeta-current-term m)))
-      (if (fx>= cur-term (fx- (rl/raft-max-term) 1))
-        (values n nil nil nil)
-        (let ((next-term (fx+ cur-term 1)) (empty-v (i64-vec-make 0 0)))
-          (bind ((to i64) (r2 i64)) (draw-timeout (raftmeta-cfg m) (rafttimers-rng tm))
-            (let* ((m2 (make-raftmeta self (raftmeta-cfg m) (RolePreCandidate) cur-term
-                                      (raftmeta-voted-for m) (raftmeta-peers m)
-                                      (raftmeta-peers-len m) (raftmeta-peers-mask m) (raftmeta-self-slot m)
-                                      (raftmeta-peer-ids m) (raftmeta-peer-a m) (raftmeta-peer-b m) 0 (list self) 0 0 0))
-                   (tm2 (make-rafttimers 0 to 0 0 nil 0 nil nil 0 empty-v r2))
-                   (n1 (build-node m2 tm2 (raftnode-log-store n) (raftnode-commit-index n) empty-v empty-v (raftnode-next-rpc-seq n) 0 0 0 0)))
-              (if (and (fx>= (raftmeta-self-slot m2) 0) (fx<= (fx+ (fxshr (raftmeta-peers-len m2) 1) 1) 1))
-                (start-election n1)
-                (values n1 (broadcast-vote n1 next-term t) nil nil))))))))
+    (start-campaign n t))
 
   ;; ---------------------------------------------------------------------------
   ;; Leader Commit Rule (section 5.4.2) & Linearizable ReadIndex (section 6.4)
@@ -981,6 +987,12 @@
   ;; RPC Handlers
   ;; ---------------------------------------------------------------------------
 
+  ;; True when a vote request has a bounded term, candidate, and consistent last-log position.
+  (def- vote-req-valid-p ((rterm i64) (cid i64) (lli i64) (llt i64)) -> bool
+    (and (fx> rterm 0) (fx< rterm (rl/raft-max-term)) (fx> cid 0)
+         (fx>= lli 0) (fx< lli (rl/raft-max-index)) (fx>= llt 0) (fx< llt (rl/raft-max-term))
+         (if (fx= lli 0) (fx= llt 0) (fx> llt 0)) (fx<= llt rterm)))
+
   ;; Handle inbound PreVote request without mutating current-term, voted-for, or election timer.
   (def- handle-pre-vote-req ((n RaftNode) (from i64) (req rl/VoteReq))
     -> (values RaftNode (list rl/RaftRpc) (list ReadyItem) (list PersistAction))
@@ -988,10 +1000,7 @@
            (cid (rl/votereq-candidate-id req))
            (lli (rl/votereq-last-log-index req))
            (llt (rl/votereq-last-log-term req)))
-      (if (or (fx<= rterm 0) (fx>= rterm (rl/raft-max-term)) (fx<= cid 0)
-              (fx< lli 0) (fx>= lli (rl/raft-max-index))
-              (fx< llt 0) (fx>= llt (rl/raft-max-term))
-              (and (fx= lli 0) (not (fx= llt 0))) (and (fx> lli 0) (fx<= llt 0)) (fx> llt rterm))
+      (if (not (vote-req-valid-p rterm cid lli llt))
         (values n nil nil nil)
         (let* ((my-term (raftnode-current-term n))
                (grant? (and (fx>= rterm my-term)
@@ -1011,9 +1020,7 @@
         ((or (fx< rterm 0) (fx>= rterm (rl/raft-max-term)))
          (values n nil nil nil))
         ((and (not granted?) (fx> rterm (raftmeta-current-term m)))
-         (bind ((nf RaftNode) (rejs (list ReadyItem)) (pers (list PersistAction)))
-           (become-follower n rterm 0 "higher term in pre-vote")
-           (values nf nil rejs pers)))
+         (step-down n rterm "higher term in pre-vote"))
         ((not (match (raftmeta-role m) ((RolePreCandidate) t) (_ nil)))
          (values n nil nil nil))
         ((and granted? (fx= rterm (fx+ (raftmeta-current-term m) 1)) (peers-has? m from))
@@ -1032,10 +1039,7 @@
           (lli (rl/votereq-last-log-index req))
           (llt (rl/votereq-last-log-term req)))
       (cond
-        ((or (fx<= rterm 0) (fx>= rterm (rl/raft-max-term)) (fx<= cid 0)
-             (fx< lli 0) (fx>= lli (rl/raft-max-index))
-             (fx< llt 0) (fx>= llt (rl/raft-max-term))
-             (and (fx= lli 0) (not (fx= llt 0))) (and (fx> lli 0) (fx<= llt 0)) (fx> llt rterm))
+        ((not (vote-req-valid-p rterm cid lli llt))
          (values n nil nil nil))
         ((fx< rterm (raftnode-current-term n))
          (values n (list (rl/make-raftrpc (raftnode-id n) from
@@ -1070,9 +1074,7 @@
         ((or (fx<= rterm 0) (fx>= rterm (rl/raft-max-term)))
          (values n nil nil nil))
         ((fx> rterm (raftmeta-current-term m))
-         (bind ((nf RaftNode) (rejs (list ReadyItem)) (pers (list PersistAction)))
-           (become-follower n rterm 0 "higher term in vote-resp")
-           (values nf nil rejs pers)))
+         (step-down n rterm "higher term in vote-resp"))
         ((not (match (raftmeta-role m) ((RoleCandidate) t) (_ nil)))
          (values n nil nil nil))
         ((and (rl/voteresp-vote-granted resp) (fx= rterm (raftmeta-current-term m))
@@ -1107,10 +1109,10 @@
   (def- trim-below-snap ((es (list rl/LogEntry)) (si i64) (stm i64)) -> (r/Option (list rl/LogEntry))
     (if (null es)
       (r/None)
-      (let ((idx (rl/logentry-index (car es))))
+      (let ((idx (rl/logentryimpl-index (car es))))
         (cond
           ((fx< idx si) (trim-below-snap (cdr es) si stm))
-          ((fx= idx si) (if (fx= (rl/logentry-term (car es)) stm) (r/Some (cdr es)) (r/None)))
+          ((fx= idx si) (if (fx= (rl/logentryimpl-term (car es)) stm) (r/Some (cdr es)) (r/None)))
           (t (r/None))))))
 
   ;; True when es contains at least one EntryConfChange record.
@@ -1136,7 +1138,7 @@
                 ((r/Ok peers2) (apply-conf-list (cdr es) peers2 max-p))))))
           (_ (apply-conf-list (cdr es) peers max-p))))))
 
-  ;; Fast follower commit collection: avoids collect-commits-loop on the common single-entry advance.
+  ;; Fast follower commit collection: avoids the range walk on the common single-entry advance.
   (def- follower-commits ((lg rl/RaftLog) (old-ci i64) (new-ci i64)) -> (list ReadyItem)
     (cond
       ((fx<= new-ci old-ci) nil)
@@ -1349,9 +1351,7 @@
                (fx< rseq 0) (fx>= rseq (rl/raft-max-index)))
            (values n nil nil nil))
           ((fx> rterm (raftmeta-current-term m))
-           (bind ((nf RaftNode) (rejs (list ReadyItem)) (pers (list PersistAction)))
-             (become-follower n rterm 0 "higher term in append-resp")
-             (values nf nil rejs pers)))
+           (step-down n rterm "higher term in append-resp"))
           ((or (not (match (raftmeta-role m) ((RoleLeader) t) (_ nil)))
                (fx< rterm (raftmeta-current-term m)))
            (values n nil nil nil))
@@ -1558,9 +1558,7 @@
         ((or (fx<= rterm 0) (fx>= rterm (rl/raft-max-term)) (fx< mi 0) (fx>= mi (rl/raft-max-index)))
          (values n nil nil nil))
         ((fx> rterm (raftmeta-current-term m))
-         (bind ((nf RaftNode) (rejs (list ReadyItem)) (pers (list PersistAction)))
-           (become-follower n rterm 0 "higher term in install-snap-resp")
-           (values nf nil rejs pers)))
+         (step-down n rterm "higher term in install-snap-resp"))
         ((or (not (match (raftmeta-role m) ((RoleLeader) t) (_ nil)))
              (fx< rterm (raftmeta-current-term m)))
          (values n nil nil nil))
@@ -1629,43 +1627,26 @@
 
   ;; Advance logical clock on a Leader: CheckQuorum (O(1) popcnt fast path), transfer expiry, and periodic heartbeats.
   (def- step-leader-tick ((n RaftNode)) -> (values RaftNode (list rl/RaftRpc) (list ReadyItem) (list PersistAction))
-    (let* ((m (raftnode-meta n))
-           (tm (raftnode-timers n))
-           (cfg (raftmeta-cfg m))
-           (hb (fx+ (rafttimers-heartbeat-elapsed tm) 1))
-           (qe (fx+ (rafttimers-quorum-elapsed tm) 1))
-           (tt (raftmeta-transfer-target m))
-           (te (if (fx> tt 0) (fx+ (raftmeta-transfer-elapsed m) 1) 0))
+    (let* ((m (raftnode-meta n)) (tm (raftnode-timers n)) (cfg (raftmeta-cfg m))
+           (hb (fx+ (rafttimers-heartbeat-elapsed tm) 1)) (qe (fx+ (rafttimers-quorum-elapsed tm) 1))
+           (tt (raftmeta-transfer-target m)) (te (if (fx> tt 0) (fx+ (raftmeta-transfer-elapsed m) 1) 0))
            (tt2 (if (and (fx> tt 0) (fx>= te (raftconfig-election-max cfg))) 0 tt))
            (te2 (if (fx= tt2 0) 0 te))
            (m1 (if (and (fx= tt2 tt) (fx= te2 (raftmeta-transfer-elapsed m)))
-                 m
-                 (raftmeta-with-transfer-elapsed (raftmeta-with-transfer-target m tt2) te2))))
-      (if (and (raftconfig-check-quorum cfg) (fx>= qe (raftconfig-election-max cfg)))
-        (let* ((plen (raftmeta-peers-len m1))
-               (pmask (raftmeta-peers-mask m1))
-               (amask (rafttimers-active-mask tm))
-               (self-vote (if (fx>= (raftmeta-self-slot m1) 0) 1 0))
-               (peer-act (if (and (not (fx= pmask 0)) (fx>= amask 0))
-                           (let ((pc (i64-popcnt (fxand amask pmask)))) (if (fixnump pc) pc 0))
-                           (count-in-peers (rafttimers-recent-active tm) (raftmeta-peers m1) 0)))
-               (active (fx+ self-vote peer-act)))
-          (if (fx< active (fx+ (fxshr plen 1) 1))
-            (bind ((nf RaftNode) (rejs (list ReadyItem)) (pers (list PersistAction)))
-              (become-follower (node-set-meta n m1) (raftmeta-current-term m1) 0 "lost quorum")
-              (values nf nil rejs pers))
-            (let* ((hb-fire? (fx>= hb (raftconfig-heartbeat-interval cfg)))
-                   (tm2 (make-rafttimers 0 (rafttimers-election-timeout tm) (if hb-fire? 0 hb) 0 nil 0
-                                         (rafttimers-reads-front tm) (rafttimers-reads-back tm)
-                                         (rafttimers-reads-count tm) (rafttimers-read-ack-seq tm) (rafttimers-rng tm)))
-                   (n2 (node-update n m1 tm2 (raftnode-log n) (raftnode-commit-index n) (raftnode-next-rpc-seq n))))
-              (if hb-fire?
-                (bind ((n3 RaftNode) (rpcs (list rl/RaftRpc)) (_seq i64)) (broadcast-append n2)
-                  (values n3 rpcs nil nil))
-                (values n2 nil nil nil)))))
+                 m (raftmeta-with-transfer-elapsed (raftmeta-with-transfer-target m tt2) te2)))
+           (due? (and (raftconfig-check-quorum cfg) (fx>= qe (raftconfig-election-max cfg))))
+           (active (if (not due?) 0
+                     (fx+ (if (fx>= (raftmeta-self-slot m1) 0) 1 0)
+                          (if (and (not (fx= (raftmeta-peers-mask m1) 0)) (fx>= (rafttimers-active-mask tm) 0))
+                            (let ((pc (i64-popcnt (fxand (rafttimers-active-mask tm) (raftmeta-peers-mask m1)))))
+                              (if (fixnump pc) pc 0))
+                            (count-in-peers (rafttimers-recent-active tm) (raftmeta-peers m1) 0))))))
+      (if (and due? (fx< active (fx+ (fxshr (raftmeta-peers-len m1) 1) 1)))
+        (step-down (node-set-meta n m1) (raftmeta-current-term m1) "lost quorum")
         (let* ((hb-fire? (fx>= hb (raftconfig-heartbeat-interval cfg)))
-               (tm1 (make-rafttimers 0 (rafttimers-election-timeout tm) (if hb-fire? 0 hb) qe
-                                     (rafttimers-recent-active tm) (rafttimers-active-mask tm)
+               (tm1 (make-rafttimers 0 (rafttimers-election-timeout tm) (if hb-fire? 0 hb) (if due? 0 qe)
+                                     (if due? nil (rafttimers-recent-active tm))
+                                     (if due? 0 (rafttimers-active-mask tm))
                                      (rafttimers-reads-front tm) (rafttimers-reads-back tm)
                                      (rafttimers-reads-count tm) (rafttimers-read-ack-seq tm) (rafttimers-rng tm)))
                (n1 (node-update n m1 tm1 (raftnode-log n) (raftnode-commit-index n) (raftnode-next-rpc-seq n))))
