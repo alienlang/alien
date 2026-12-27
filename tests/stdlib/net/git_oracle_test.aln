@@ -722,30 +722,42 @@
         (got (fmt-refs (gfs/git-fs-list-refs (open-or-die dir)) names "")))
     (check (equal got want) (cat dir " list-refs: got " got " want " want))))
 
+;; Point ref name at rev for every name.
+(def- update-refs ((git-bin str) (dir str) (names (list str)) (rev-s str)) -> bool (!io !exec)
+  (if (null names)
+    t
+    (let ((_u (git-cmd git-bin dir (list "update-ref" (car names) rev-s) "1700005001" "")))
+      (update-refs git-bin dir (cdr names) rev-s))))
+
 ;; refs/bisect, refs/worktree, refs/rewritten and pseudo refs belong to one worktree: a linked worktree must not see
-;; those of the main one, and must see its own.
+;; those of the main one, and must see its own. All other refs are shared, so files for them in its own directory do not count.
 (def- test-per-worktree-refs ((git-bin str) (td str)) -> bool (!io !fs !exec !try)
   (let* ((r (sh/path-join td "repo_own"))
          (wt (sh/path-join td "wt_own"))
          (own (list "refs/bisect/bad" "refs/rewritten/r" "refs/worktree/w"))
-         (names (list "refs/bisect/bad" "refs/heads/main" "refs/rewritten/r" "refs/worktree/w"))
-         (revs (append own (list "HEAD" "main" "bisect/bad" "CHERRY_PICK_HEAD" "worktrees/wt_own/HEAD")))
+         (pseudo (list "ORIG_HEAD" "CHERRY_PICK_HEAD" "REVERT_HEAD" "REBASE_HEAD" "BISECT_HEAD" "AUTO_MERGE" "NOTES_MERGE_REF"))
+         (names (list "refs/bisect/bad" "refs/heads/main" "refs/heads/stray" "refs/rewritten/r" "refs/worktree/w"))
+         (revs (append own (append pseudo (list "HEAD" "main" "stray" "bisect/bad" "worktrees/wt_own/HEAD"))))
          (_mk (sh/mkdir-p r))
          (_i (git-cmd git-bin r (list "init" "-q" "-b" "main") "1700005000" ""))
          (_c0 (commit-file git-bin r "0" "1700005000"))
          (_c1 (commit-file git-bin r "1" "1700005001"))
-         (_u1 (git-cmd git-bin r (list "update-ref" "refs/bisect/bad" "HEAD~1") "1700005001" ""))
-         (_u2 (git-cmd git-bin r (list "update-ref" "refs/worktree/w" "HEAD~1") "1700005001" ""))
-         (_u3 (git-cmd git-bin r (list "update-ref" "refs/rewritten/r" "HEAD~1") "1700005001" ""))
-         (_u4 (git-cmd git-bin r (list "update-ref" "CHERRY_PICK_HEAD" "HEAD~1") "1700005001" ""))
+         (_u1 (update-refs git-bin r (append own pseudo) "HEAD~1"))
          (_wt (git-cmd git-bin r (list "worktree" "add" "-q" "--detach" wt "main") "1700005002" ""))
          (_k1 (check-refs-match git-bin r names))
          (_k2 (check-revs-match git-bin r (open-or-die r) revs))
          (_k3 (check-refs-match git-bin wt names))
          (_k4 (check-revs-match git-bin wt (open-or-die wt) revs))
          (_u5 (git-cmd git-bin wt (list "update-ref" "refs/bisect/bad" "HEAD") "1700005003" ""))
-         (_k5 (check-refs-match git-bin wt names)))
-    (and _k1 _k2 _k3 _k4 _k5 (check-revs-match git-bin wt (open-or-die wt) revs))))
+         (_k5 (check-refs-match git-bin wt names))
+         (_k6 (check-revs-match git-bin wt (open-or-die wt) revs))
+         (heads (sh/path-join r ".git/worktrees/wt_own/refs/heads"))
+         (old (git-cmd git-bin r (list "rev-parse" "HEAD~1") "1700005003" ""))
+         (_mh (sh/mkdir-p heads))
+         (_s1 (write-file (sh/path-join heads "main") old))
+         (_s2 (write-file (sh/path-join heads "stray") old)))
+    (and _k1 _k2 _k3 _k4 _k5 _k6 (check-refs-match git-bin wt names)
+         (check-revs-match git-bin wt (open-or-die wt) revs))))
 
 ;; Point branch name at HEAD for every name.
 (def- branch-each ((git-bin str) (dir str) (names (list str))) -> bool (!io !exec)
