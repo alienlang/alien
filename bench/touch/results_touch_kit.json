@@ -37,12 +37,12 @@
     "demo_assets_excluded": true,
     "web_adapter_core_raw_bytes": 29320,
     "web_adapter_core_gz9_bytes": 10211,
-    "web_adapter_scroll_raw_bytes": 12209,
-    "web_adapter_scroll_gz9_bytes": 3402,
+    "web_adapter_scroll_raw_bytes": 12030,
+    "web_adapter_scroll_gz9_bytes": 3353,
     "alien_touch_core_wasm": {"raw_bytes":66999,"gz9_bytes":31035},
     "core_web_js_split_7": {"raw_bytes":54408,"gz9_bytes":23449},
     "companion_core": {"files":["ext/touch_kit/web/touch_kit_web.mjs","ext/touch_kit/web/touch_kit.css"],"touch_kit_web_mjs_raw_bytes":28064,"touch_kit_web_mjs_gz9_bytes":9688,"touch_kit_css_raw_bytes":1256,"touch_kit_css_gz9_bytes":523,"raw_bytes":29320,"gz9_bytes":10211,"budget_raw_bytes":30720,"budget_gz9_bytes":10240,"static_scroll_import":false,"within_budget":true},
-    "companion_scroll_opt_in": {"files":["ext/touch_kit/web/touch_kit_scroll.mjs"],"raw_bytes":12209,"gz9_bytes":3402,"budget_raw_bytes":12288,"budget_gz9_bytes":3584,"within_budget":true}
+    "companion_scroll_opt_in": {"files":["ext/touch_kit/web/touch_kit_scroll.mjs"],"raw_bytes":12030,"gz9_bytes":3353,"budget_raw_bytes":12288,"budget_gz9_bytes":3584,"within_budget":true}
   },
   "showcase_gif": {"path":"docs/assets/touch-kit-showcase.gif","width":640,"height":480,"frames":12,"bytes":247036,"max_bytes":512000,"live_executed":true},
   "lean_proofs": {"extracted_roots":18,"public_theorems":22,"total_theorems":101,"wcag_contrast_error_lt_4_proved":true,"sorry_count":0,"axiom_count":0},

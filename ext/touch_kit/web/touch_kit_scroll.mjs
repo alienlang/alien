@@ -61,16 +61,12 @@ export function tkGestureStep(g, ev, scrollState) {
     phase = "ScrollFeed";
   }
   if (phase === "ScrollHoriz") return { ...out, gesture: { ...g, lastX: x, lastY: y } };
-  const step = scrollState ? tkCollapseStepJs(scrollState, M.round(stepDyPx * 16)) : null;
+  const { state: scroll, headerDeltaQ4, feedDeltaQ4, consumer } = scrollState
+    ? tkCollapseStepJs(scrollState, M.round(stepDyPx * 16))
+    : { state: scrollState, headerDeltaQ4: 0, feedDeltaQ4: 0, consumer: 0 };
   return {
-    gesture: { ...g, phase: step?.consumer === 1 ? "ScrollChrome" : "ScrollFeed", lastX: x, lastY: y },
-    scroll: step ? step.state : scrollState,
-    preventDefault: true,
-    fireTap: false,
-    deltaPx: stepDyPx,
-    headerDeltaQ4: step ? step.headerDeltaQ4 : 0,
-    feedDeltaQ4: step ? step.feedDeltaQ4 : 0,
-    consumer: step ? step.consumer : 0
+    gesture: { ...g, phase: consumer === 1 ? "ScrollChrome" : "ScrollFeed", lastX: x, lastY: y },
+    scroll, preventDefault: true, fireTap: false, deltaPx: stepDyPx, headerDeltaQ4, feedDeltaQ4, consumer
   };
 }
 
@@ -137,21 +133,15 @@ export function createMode2ScrollController(opts = {}) {
         return;
       }
       const eps = M.max(1, 1 / (win.devicePixelRatio || 1));
-      if (
-        (convergedPair && convergedPair[0] === committedPx && convergedPair[1] === liveTop) ||
-        M.abs(liveTop - committedPx) < eps
-      ) {
-        needsVerify = false;
-        state.feedScrollQ4 = M.round(liveTop * 16);
-        syncHeader();
-        return;
+      let top = liveTop;
+      if (!(convergedPair?.[0] === committedPx && convergedPair[1] === liveTop) && !(M.abs(liveTop - committedPx) < eps)) {
+        el.scrollTop = committedPx;
+        top = el.scrollTop;
+        convergedPair = [committedPx, top];
+        scrollWriteGen++;
       }
-      el.scrollTop = committedPx;
-      const quantizedTop = el.scrollTop;
-      convergedPair = [committedPx, quantizedTop];
-      scrollWriteGen++;
       needsVerify = false;
-      state.feedScrollQ4 = M.round(quantizedTop * 16);
+      state.feedScrollQ4 = M.round(top * 16);
       syncHeader();
     });
   }
