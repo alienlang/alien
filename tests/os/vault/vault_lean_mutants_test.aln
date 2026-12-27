@@ -383,9 +383,9 @@
     (append (g/cases (v1) "lib/os/vault_access.aln" (append (v1-scalar-rows) (append (v1-owner-rows) (v1-use-rows))))
     (append (g/cases (v2) "lib/os/vault_v2_access.aln" (append (v2-custody-rows) (v2-sync-rows)))
     (append (g/cases (pq) "lib/os/vault_pq_access.aln" (append (pq-root-rows) (pq-constant-rows)))
-    (append (g/cases (ext) "lib/os/vault_ext_access.aln" (append (ext-root-rows) (ext-constant-rows)))
+    (append (g/cases (ext) "lib/os/vault_mods/vault_ext_access.aln" (append (ext-root-rows) (ext-constant-rows)))
     (append (g/cases (sm) "lib/os/vault_sm.aln" (sm-rows))
-            (g/cases (v2sm) "lib/os/vault_v2_sm.aln" (append (v2sm-auth-rows) (v2sm-pool-rows))))))))
+            (g/cases (v2sm) "lib/os/vault_mods/vault_v2_sm.aln" (append (v2sm-auth-rows) (v2sm-pool-rows))))))))
     (controls)))
 
 ;; CLI entry point.

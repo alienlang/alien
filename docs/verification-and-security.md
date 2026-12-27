@@ -1512,7 +1512,7 @@ the approved recovery process.
     [`lib/os/vault_access.aln`](../lib/os/vault_access.aln), stateful
     [`lib/os/vault_sm.aln`](../lib/os/vault_sm.aln), 11 v2 roots of
     [`lib/os/vault_v2_access.aln`](../lib/os/vault_v2_access.aln), stateful
-    [`lib/os/vault_v2_sm.aln`](../lib/os/vault_v2_sm.aln), and 7 PQ hybrid roots `PQ-0..PQ-6` of
+    [`lib/os/vault_mods/vault_v2_sm.aln`](../lib/os/vault_mods/vault_v2_sm.aln), and 7 PQ hybrid roots `PQ-0..PQ-6` of
     [`lib/os/vault_pq_access.aln`](../lib/os/vault_pq_access.aln), universal `V1..V20`, multi-step inductive
     `S1..S6`, v2 `V2_1..V2_17`, multi-step inductive `VS1..VS8`, PQ hybrid `PQ1..PQ11` incl. constructive
     finite-set quorum intersection & chain-wide vote-linearization unique finality, strict lock DAG

@@ -98,7 +98,7 @@
     ("tk-list" (exact "lib/touch_kit/mob/tk_list.aln"))
     ("touch-app" (exact "lib/touch/app.aln"))
     ("ui-hw-sm" (exact "lib/os/ui_hw_sm.aln"))
-    ("vault-store-v2" (exact "lib/os/vault_store_v2.aln"))
+    ("vault-store-v2" (exact "lib/os/vault_mods/vault_store_v2.aln"))
     ("webauth" (exact "lib/webauth.aln"))
     ("webhook-core" (exact "lib/web/webhook_core.aln"))
     ("websocket" (exact "lib/net_mods/websocket.aln"))
@@ -2149,10 +2149,10 @@
   (let ((auth "lib/web/auth.aln"))
     (list
       ;; Nonce pins, aead-seal idx 3, const-nonce-val-p expansions, fresh-key check.
-      (sc "r1-vault2-unpinned-nonce" "lib/os/vault_store_v2.aln"
+      (sc "r1-vault2-unpinned-nonce" "lib/os/vault_mods/vault_store_v2.aln"
           "(def vlt-v2-compute-header-tag (tk dig) (cs/gcm-siv256-slot-seal tk \"000000000000\" \"AOSVLT2-HDR-TAG\" dig))"
           "vlt-v2-compute-header-tag: hardcoded-nonce (gcm-siv256-slot-seal)")
-      (sc "r1-vault2-pinned-ok" "lib/os/vault_store_v2.aln"
+      (sc "r1-vault2-pinned-ok" "lib/os/vault_mods/vault_store_v2.aln"
           "(def vlt-v2-compute-header-tag (tk dig) (cs/gcm-siv256-slot-seal tk \"AOSVLT2HDRTG\" \"AOSVLT2-HDR-TAG\" dig))"
           nil)
       (sc "r1-hpke-aead-seal-idx3" "lib/crypto_hpke.aln"
