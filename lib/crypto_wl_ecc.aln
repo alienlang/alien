@@ -379,7 +379,7 @@
 
   ;; Constant-time VM core for complete RCB Algorithm 4 P-256 point addition + SEC1 encoding + infinity mask.
   ;; Returns (values sec1-65b nonzero-z-or), auditing VM addition, limb-to-SEC1 encoding, and infinity detection end to end.
-  ;; ct-check: 0s,1s
+  ;; Checked through a probe in tests/crypto/constant_time (a multi-value name is only a stub, see ct_live_specs.aln).
   (def- p256-point-add-vm ((p65 str) (q65 str)) -> (values str i64)
     (bind ((px0 i64) (px1 i64) (px2 i64) (px3 i64) (px4 i64)) (p256-be32-limbs p65 1)
       (bind ((py0 i64) (py1 i64) (py2 i64) (py3 i64) (py4 i64)) (p256-be32-limbs p65 33)
@@ -852,7 +852,7 @@
 
   ;; Constant-time VM core for complete RCB Algorithm 4 P-384 point addition + SEC1 encoding + infinity flag.
   ;; Returns (values sec1-97b inf-flag), auditing VM addition, limb-to-SEC1 encoding, and infinity detection end to end.
-  ;; ct-check: 0s,1s
+  ;; Checked through a probe in tests/crypto/constant_time (a multi-value name is only a stub, see ct_live_specs.aln).
   (def- p384-point-add-vm ((p97 str) (q97 str)) -> (values str i64)
     (let* (((st !i64-vec) (p384-be48->st! (i64-vec-make 192 0) 152 p97 1))
            ((st !i64-vec) (p384-be48->st! st 160 p97 49))

@@ -985,7 +985,7 @@
       (if (or (not okd) (not okv))
         (vec okd lmod mir derr arch okv verr nil (map) nil nil (map) nil nil (map) (map) (map) nil nil (map) nil nil 0 0 (map) (map))
         (bind (okf fns lnames errf) (if (null lmod) (values nil (map) nil nil) (xct-index-funcs (if (pairp lmod) (cdr lmod) nil) (map) nil))
-          (let ((rec-a (if (and okf (not (equal level "b"))) (xct-precompute-rec-fns fns rt-mode) (map)))
+          (let ((rec-a (if okf (xct-precompute-rec-fns fns rt-mode) (map)))
                 (aidx (if okf (xct-build-air-idx lnames) nil))
                 (n-ln (if okf (xav-list-len lnames) 0))
                 (dk (if okf (xcb-index-data-map lmod) (map))))
