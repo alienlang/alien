@@ -319,7 +319,7 @@
              (loop (cat td "/loop"))
              (_mk (sh/mkdir-p dir))
              (_wr (bytes-write-file "#!/bin/sh\nexit 0\n" bin 493))
-             (ln (sh/exec-cmd (list "ln" "-s" loop loop) ""))
+             (ln (sh/exec-cmd (list "ln" "-s" "--" "loop" loop) ""))
              (ok (and (equal (resolve-cc-value bin) (cons t bin))
                       (fx= (at ln 0) 0)
                       (not (car (resolve-cc-value loop))))))
