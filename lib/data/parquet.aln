@@ -153,10 +153,6 @@
       (let-result ((pr (v/validate-page (car ps) ty wd defs mx dn)))
         (prep-all (cdr ps) ty wd defs mx dn (cons pr out)))))
 
-  ;; Extracts lane j of a packed bit-group word at width wd with mask.
-  (defmacro dict-lane (w j wd mask)
-    `(fxand (fxshr ,w (fx* ,j ,wd)) ,mask))
-
   ;; Fills out[i..stop) with dictionary entry dv[x]: hoists fixnum values once, preserving full 64-bit BigInts on fallback.
   (def- fill-i64-run ((out !i64-vec) (i i64) (stop i64) (dv i64-vec) (x i64)) -> !i64-vec
     (if (fx>= i stop) out
@@ -186,26 +182,28 @@
         (if (fx> x mx) (i64-vec-make 0 0)
           (fused-unpack-i64 s q wd mask mx (fx+ b wd) dv (fx+ i 1) stop (i64-vec-set out i (i64-vec-ref dv x)))))))
 
-  ;; Unified 8-lane (2x4) bit-packed dictionary gather for ALL integer widths 1..14 into !i64-vec (param-0 PTW).
-  (def- fused-g8-i64 ((out !i64-vec) (s str) (q i64) (wd i64) (half i64) (odd i64) (mask i64) (mx i64)
+  ;; 8-lane dictionary gather for integer widths 1..14 into !i64-vec: sequential shifts and 4+4 validation keep one shift amount live, with no half/odd parameters (the second window offset is wd/2 bytes plus 4 bits for odd widths) and no multiply per lane.
+  (def- fused-g8-i64 ((out !i64-vec) (s str) (q i64) (wd i64) (mask i64) (mx i64)
                       (slim i64) (dv i64-vec) (i i64) (stop8 i64) (stop i64)) -> !i64-vec
     (if (or (fx>= i stop8) (fx> q slim)) (fused-unpack-i64 s q wd mask mx 0 dv i stop out)
-      (let* ((w0 (bytes-u56-at s q))
-             (w4 (if (fx<= wd 7) (fxshr w0 (fxshl wd 2)) (fxshr (bytes-u56-at s (fx+ q half)) odd)))
-             (a (fxand w0 mask)) (b (fxand (fxshr w0 wd) mask)) (c (dict-lane w0 2 wd mask)) (d (dict-lane w0 3 wd mask))
-             (e (fxand w4 mask)) (f (fxand (fxshr w4 wd) mask)) (g (dict-lane w4 2 wd mask)) (h (dict-lane w4 3 wd mask)))
-        (if (and (fx< mx mask)
-                 (or (fx> a mx) (fx> b mx) (fx> c mx) (fx> d mx) (fx> e mx) (fx> f mx) (fx> g mx) (fx> h mx)))
+      (let* ((w0 (bytes-u56-at s q)) (a (fxand w0 mask)) (x1 (fxshr w0 wd)) (b (fxand x1 mask))
+             (x2 (fxshr x1 wd)) (c (fxand x2 mask)) (d (fxand (fxshr x2 wd) mask)))
+        (if (or (fx> a mx) (fx> b mx) (fx> c mx) (fx> d mx))
           (i64-vec-make 0 0)
-          (let* (((v7 !i64-vec) (i64-vec-set out (fx+ i 7) (i64-vec-ref dv h)))
-                 ((v0 !i64-vec) (i64-vec-set v7 i (i64-vec-ref dv a)))
+          (let* (((v0 !i64-vec) (i64-vec-set out i (i64-vec-ref dv a)))
                  ((v1 !i64-vec) (i64-vec-set v0 (fx+ i 1) (i64-vec-ref dv b)))
                  ((v2 !i64-vec) (i64-vec-set v1 (fx+ i 2) (i64-vec-ref dv c)))
                  ((v3 !i64-vec) (i64-vec-set v2 (fx+ i 3) (i64-vec-ref dv d)))
-                 ((v4 !i64-vec) (i64-vec-set v3 (fx+ i 4) (i64-vec-ref dv e)))
-                 ((v5 !i64-vec) (i64-vec-set v4 (fx+ i 5) (i64-vec-ref dv f))))
-            (fused-g8-i64 (i64-vec-set v5 (fx+ i 6) (i64-vec-ref dv g))
-                          s (fx+ q wd) wd half odd mask mx slim dv (fx+ i 8) stop8 stop))))))
+                 (y0 (fxshr (bytes-u56-at s (fx+ q (fxshr wd 1))) (fxshl (fxand wd 1) 2)))
+                 (e (fxand y0 mask)) (y1 (fxshr y0 wd)) (f (fxand y1 mask))
+                 (y2 (fxshr y1 wd)) (g (fxand y2 mask)) (h (fxand (fxshr y2 wd) mask)))
+            (if (or (fx> e mx) (fx> f mx) (fx> g mx) (fx> h mx))
+              (i64-vec-make 0 0)
+              (let* (((v4 !i64-vec) (i64-vec-set v3 (fx+ i 4) (i64-vec-ref dv e)))
+                     ((v5 !i64-vec) (i64-vec-set v4 (fx+ i 5) (i64-vec-ref dv f)))
+                     ((v6 !i64-vec) (i64-vec-set v5 (fx+ i 6) (i64-vec-ref dv g))))
+                (fused-g8-i64 (i64-vec-set v6 (fx+ i 7) (i64-vec-ref dv h))
+                          s (fx+ q wd) wd mask mx slim dv (fx+ i 8) stop8 stop))))))))
 
   ;; Copies dv[0..dn) (dn <= 4096) raw 64-bit lanes into fixed-length (!i64-vec 4096) for zero-BCE 12-bit gather.
   (def- pad-dict-i64-4k ((dv i64-vec) (i i64) (dn i64) (out (!i64-vec 4096))) -> (i64-vec 4096)
@@ -246,20 +244,25 @@
                 (fused-w12-i64 (i64-vec-set v6 (fx+ o 7) (u64->i64 (u64-or (i64-vec-ref dv h) 0)))
                                s dv (fx+ q 12) (fx+ o 8) oend8 mx))))))))
 
+  ;; Number of 8-lane groups a 12-bit run may decode through a zero-BCE kernel, or 0 when the padded dictionary is
+  ;; absent or any bound fails. All four 12-bit dispatchers share this plan, and the bounds are exactly the guards
+  ;; they used to spell out individually, so the scalar tail still covers every group the plan declines.
+  (def- w12-groups ((s str) (q i64) (mx i64) (i i64) (hi i64) (olen i64) (have bool)) -> i64
+    (let* ((totg (fxshr (fx- hi i) 3))
+           (ng (cond ((or (not have) (fx<= totg 0)) 0)
+                     ((fx<= (fx+ q (fx+ (fx* totg 12) 1)) (len s)) totg)
+                     (t (fx- totg 1))))
+           (oend8 (fx- (fx+ i (fxshl ng 3)) 8)))
+      (if (and (fx> ng 0) (fx>= q 0) (fx>= i 0) (fx>= mx 0)
+               (fx>= oend8 0) (fx<= oend8 (fx- olen 8))
+               (fx<= (fx+ q (fx+ (fx* ng 12) 1)) (len s)))
+        ng 0)))
+
   ;; Dispatches a 12-bit integer dictionary run through zero-BCE 8-lane bytes-u56-at fused-w12-i64 using chunk-hoisted dv4k.
   (def- fused-w12-i64-run ((s str) (q i64) (mx i64) (dv i64-vec) (dv4k (? (i64-vec 4096))) (i i64) (hi i64) (out !i64-vec)) -> !i64-vec
-    (let* ((totg (fxshr (fx- hi i) 3))
-           (ng
-             (cond
-               ((or (null dv4k) (fx<= totg 0)) 0)
-               ((fx<= (fx+ q (fx+ (fx* totg 12) 1)) (len s)) totg)
-               (t (fx- totg 1))))
-           (oend8 (fx- (fx+ i (fxshl ng 3)) 8))
-           (ok (and (fx> ng 0) (not (null dv4k)) (fx>= q 0) (fx>= i 0) (fx>= mx 0)
-                    (fx>= oend8 0) (fx<= oend8 (fx- (len out) 8))
-                    (fx<= (fx+ q (fx+ (fx* ng 12) 1)) (len s))))
-           (ng1 (if ok ng 0))
-           ((v !i64-vec) (if (or (not ok) (null dv4k)) out (fused-w12-i64 out s dv4k q i oend8 mx))))
+    (let* ((ng1 (w12-groups s q mx i hi (len out) (not (null dv4k))))
+           ((v !i64-vec) (if (or (fx= ng1 0) (null dv4k)) out
+                         (fused-w12-i64 out s dv4k q i (fx- (fx+ i (fxshl ng1 3)) 8) mx))))
       (if (fx= (len v) 0) v
         (fused-unpack-i64 s (fx+ q (fx* ng1 12)) 12 4095 mx 0 dv (fx+ i (fxshl ng1 3)) hi v))))
 
@@ -279,8 +282,8 @@
                          (cond ((fx= wd 0) (fill-i64-run out i hi dv 0))
                                ((fx= wd 12) (fused-w12-i64-run s q mx dv dv4k i hi out))
                                ((and (fx>= wd 1) (fx<= wd 14))
-                                (let ((half (fxshr wd 1)) (odd (fxshl (fxand wd 1) 2)))
-                                  (fused-g8-i64 out s q wd half odd mask mx (fx- (len s) (fx+ half 7)) dv i hi8 hi)))
+                                (let ((half (fxshr wd 1)))
+                                  (fused-g8-i64 out s q wd mask mx (fx- (len s) (fx+ half 7)) dv i hi8 hi)))
                                (t (fused-unpack-i64 s q wd mask mx 0 dv i hi out)))))
                    (if (fx= (len v) 0) v (fused-runs-i64 s (fx+ q bytes) end wd mask mx dv dv4k v hi stop))))))
             (t (let ((z (fxshr (fx+ wd 7) 3)) (take (if (fx> k left) left k)))
@@ -315,26 +318,28 @@
         (if (fx> x mx) (i32-vec-make 0 0)
           (fused-unpack-i32 s q wd mask mx (fx+ b wd) dv (fx+ i 1) stop (i32-vec-set out i (i32-vec-ref dv x)))))))
 
-  ;; Unified 8-lane (2x4) bit-packed dictionary gather for ALL INT32 widths 1..14 into native !i32-vec (param-0 PTW).
-  (def- fused-g8-i32 ((out !i32-vec) (s str) (q i64) (wd i64) (half i64) (odd i64) (mask i64) (mx i64)
+  ;; 8-lane dictionary gather for INT32 widths 1..14 into native !i32-vec, using the same sequential-shift, 4+4 validated shape as fused-g8-i64.
+  (def- fused-g8-i32 ((out !i32-vec) (s str) (q i64) (wd i64) (mask i64) (mx i64)
                       (slim i64) (dv i32-vec) (i i64) (stop8 i64) (stop i64)) -> !i32-vec
     (if (or (fx>= i stop8) (fx> q slim)) (fused-unpack-i32 s q wd mask mx 0 dv i stop out)
-      (let* ((w0 (bytes-u56-at s q))
-             (w4 (if (fx<= wd 7) (fxshr w0 (fxshl wd 2)) (fxshr (bytes-u56-at s (fx+ q half)) odd)))
-             (a (fxand w0 mask)) (b (fxand (fxshr w0 wd) mask)) (c (dict-lane w0 2 wd mask)) (d (dict-lane w0 3 wd mask))
-             (e (fxand w4 mask)) (f (fxand (fxshr w4 wd) mask)) (g (dict-lane w4 2 wd mask)) (h (dict-lane w4 3 wd mask)))
-        (if (and (fx< mx mask)
-                 (or (fx> a mx) (fx> b mx) (fx> c mx) (fx> d mx) (fx> e mx) (fx> f mx) (fx> g mx) (fx> h mx)))
+      (let* ((w0 (bytes-u56-at s q)) (a (fxand w0 mask)) (x1 (fxshr w0 wd)) (b (fxand x1 mask))
+             (x2 (fxshr x1 wd)) (c (fxand x2 mask)) (d (fxand (fxshr x2 wd) mask)))
+        (if (or (fx> a mx) (fx> b mx) (fx> c mx) (fx> d mx))
           (i32-vec-make 0 0)
-          (let* (((v7 !i32-vec) (i32-vec-set out (fx+ i 7) (i32-vec-ref dv h)))
-                 ((v0 !i32-vec) (i32-vec-set v7 i (i32-vec-ref dv a)))
+          (let* (((v0 !i32-vec) (i32-vec-set out i (i32-vec-ref dv a)))
                  ((v1 !i32-vec) (i32-vec-set v0 (fx+ i 1) (i32-vec-ref dv b)))
                  ((v2 !i32-vec) (i32-vec-set v1 (fx+ i 2) (i32-vec-ref dv c)))
                  ((v3 !i32-vec) (i32-vec-set v2 (fx+ i 3) (i32-vec-ref dv d)))
-                 ((v4 !i32-vec) (i32-vec-set v3 (fx+ i 4) (i32-vec-ref dv e)))
-                 ((v5 !i32-vec) (i32-vec-set v4 (fx+ i 5) (i32-vec-ref dv f))))
-            (fused-g8-i32 (i32-vec-set v5 (fx+ i 6) (i32-vec-ref dv g))
-                          s (fx+ q wd) wd half odd mask mx slim dv (fx+ i 8) stop8 stop))))))
+                 (y0 (fxshr (bytes-u56-at s (fx+ q (fxshr wd 1))) (fxshl (fxand wd 1) 2)))
+                 (e (fxand y0 mask)) (y1 (fxshr y0 wd)) (f (fxand y1 mask))
+                 (y2 (fxshr y1 wd)) (g (fxand y2 mask)) (h (fxand (fxshr y2 wd) mask)))
+            (if (or (fx> e mx) (fx> f mx) (fx> g mx) (fx> h mx))
+              (i32-vec-make 0 0)
+              (let* (((v4 !i32-vec) (i32-vec-set v3 (fx+ i 4) (i32-vec-ref dv e)))
+                     ((v5 !i32-vec) (i32-vec-set v4 (fx+ i 5) (i32-vec-ref dv f)))
+                     ((v6 !i32-vec) (i32-vec-set v5 (fx+ i 6) (i32-vec-ref dv g))))
+                (fused-g8-i32 (i32-vec-set v6 (fx+ i 7) (i32-vec-ref dv h))
+                          s (fx+ q wd) wd mask mx slim dv (fx+ i 8) stop8 stop))))))))
 
   ;; 8-lane sequential-4 12-bit fused dictionary gather for INT32 into native !i32-vec (param-0 PTW, zero-BCE on s/out/dv4k, 7 params).
   (def- fused-w12-i32 ((out !i32-vec) (s str) (dv (i32-vec 4096)) (q i64) (o i64) (oend8 i64) (mx i64)) -> !i32-vec
@@ -361,18 +366,9 @@
 
   ;; Dispatches a 12-bit INT32 dictionary run through zero-BCE 8-lane bytes-u56-at fused-w12-i32 using chunk-hoisted dv4k.
   (def- fused-w12-i32-run ((s str) (q i64) (mx i64) (dv i32-vec) (dv4k (? (i32-vec 4096))) (i i64) (hi i64) (out !i32-vec)) -> !i32-vec
-    (let* ((totg (fxshr (fx- hi i) 3))
-           (ng
-             (cond
-               ((or (null dv4k) (fx<= totg 0)) 0)
-               ((fx<= (fx+ q (fx+ (fx* totg 12) 1)) (len s)) totg)
-               (t (fx- totg 1))))
-           (oend8 (fx- (fx+ i (fxshl ng 3)) 8))
-           (ok (and (fx> ng 0) (not (null dv4k)) (fx>= q 0) (fx>= i 0) (fx>= mx 0)
-                    (fx>= oend8 0) (fx<= oend8 (fx- (len out) 8))
-                    (fx<= (fx+ q (fx+ (fx* ng 12) 1)) (len s))))
-           (ng1 (if ok ng 0))
-           ((v !i32-vec) (if (or (not ok) (null dv4k)) out (fused-w12-i32 out s dv4k q i oend8 mx))))
+    (let* ((ng1 (w12-groups s q mx i hi (len out) (not (null dv4k))))
+           ((v !i32-vec) (if (or (fx= ng1 0) (null dv4k)) out
+                         (fused-w12-i32 out s dv4k q i (fx- (fx+ i (fxshl ng1 3)) 8) mx))))
       (if (fx= (len v) 0) v
         (fused-unpack-i32 s (fx+ q (fx* ng1 12)) 12 4095 mx 0 dv (fx+ i (fxshl ng1 3)) hi v))))
 
@@ -393,8 +389,8 @@
                            ((fx= wd 0) (fill-i32-run out i hi (i32-vec-ref dv 0)))
                            ((fx= wd 12) (fused-w12-i32-run s q mx dv dv4k i hi out))
                            ((and (fx>= wd 1) (fx<= wd 14))
-                            (let ((half (fxshr wd 1)) (odd (fxshl (fxand wd 1) 2)))
-                              (fused-g8-i32 out s q wd half odd mask mx (fx- (len s) (fx+ half 7)) dv i hi8 hi)))
+                            (let ((half (fxshr wd 1)))
+                              (fused-g8-i32 out s q wd mask mx (fx- (len s) (fx+ half 7)) dv i hi8 hi)))
                            (t (fused-unpack-i32 s q wd mask mx 0 dv i hi out)))))
                    (if (fx= (len v) 0) v (fused-runs-i32 s (fx+ q bytes) end wd mask mx dv dv4k v hi stop))))))
             (t (let ((z (fxshr (fx+ wd 7) 3)) (take (if (fx> k left) left k)))
@@ -428,26 +424,28 @@
         (if (fx> x mx) (f64-vec-make 0 0.0)
           (fused-unpack-f64 s q wd mask mx (fx+ b wd) dv (fx+ i 1) stop (put out i (f64-vec-ref dv x)))))))
 
-  ;; Unified 8-lane (2x4) bit-packed dictionary gather for ALL float widths 1..14 into !f64-vec (param-0 PTW).
-  (def- fused-g8-f64 ((out !f64-vec) (s str) (q i64) (wd i64) (half i64) (odd i64) (mask i64) (mx i64)
+  ;; 8-lane dictionary gather for float widths 1..14 into !f64-vec, using the same sequential-shift, 4+4 validated shape as fused-g8-i64.
+  (def- fused-g8-f64 ((out !f64-vec) (s str) (q i64) (wd i64) (mask i64) (mx i64)
                       (slim i64) (dv f64-vec) (i i64) (stop8 i64) (stop i64)) -> !f64-vec
     (if (or (fx>= i stop8) (fx> q slim)) (fused-unpack-f64 s q wd mask mx 0 dv i stop out)
-      (let* ((w0 (bytes-u56-at s q))
-             (w4 (if (fx<= wd 7) (fxshr w0 (fxshl wd 2)) (fxshr (bytes-u56-at s (fx+ q half)) odd)))
-             (a (fxand w0 mask)) (b (fxand (fxshr w0 wd) mask)) (c (dict-lane w0 2 wd mask)) (d (dict-lane w0 3 wd mask))
-             (e (fxand w4 mask)) (f (fxand (fxshr w4 wd) mask)) (g (dict-lane w4 2 wd mask)) (h (dict-lane w4 3 wd mask)))
-        (if (and (fx< mx mask)
-                 (or (fx> a mx) (fx> b mx) (fx> c mx) (fx> d mx) (fx> e mx) (fx> f mx) (fx> g mx) (fx> h mx)))
+      (let* ((w0 (bytes-u56-at s q)) (a (fxand w0 mask)) (x1 (fxshr w0 wd)) (b (fxand x1 mask))
+             (x2 (fxshr x1 wd)) (c (fxand x2 mask)) (d (fxand (fxshr x2 wd) mask)))
+        (if (or (fx> a mx) (fx> b mx) (fx> c mx) (fx> d mx))
           (f64-vec-make 0 0.0)
-          (let* (((v7 !f64-vec) (put out (fx+ i 7) (f64-vec-ref dv h)))
-                 ((v0 !f64-vec) (put v7 i (f64-vec-ref dv a)))
+          (let* (((v0 !f64-vec) (put out i (f64-vec-ref dv a)))
                  ((v1 !f64-vec) (put v0 (fx+ i 1) (f64-vec-ref dv b)))
                  ((v2 !f64-vec) (put v1 (fx+ i 2) (f64-vec-ref dv c)))
                  ((v3 !f64-vec) (put v2 (fx+ i 3) (f64-vec-ref dv d)))
-                 ((v4 !f64-vec) (put v3 (fx+ i 4) (f64-vec-ref dv e)))
-                 ((v5 !f64-vec) (put v4 (fx+ i 5) (f64-vec-ref dv f))))
-            (fused-g8-f64 (put v5 (fx+ i 6) (f64-vec-ref dv g))
-                          s (fx+ q wd) wd half odd mask mx slim dv (fx+ i 8) stop8 stop))))))
+                 (y0 (fxshr (bytes-u56-at s (fx+ q (fxshr wd 1))) (fxshl (fxand wd 1) 2)))
+                 (e (fxand y0 mask)) (y1 (fxshr y0 wd)) (f (fxand y1 mask))
+                 (y2 (fxshr y1 wd)) (g (fxand y2 mask)) (h (fxand (fxshr y2 wd) mask)))
+            (if (or (fx> e mx) (fx> f mx) (fx> g mx) (fx> h mx))
+              (f64-vec-make 0 0.0)
+              (let* (((v4 !f64-vec) (put v3 (fx+ i 4) (f64-vec-ref dv e)))
+                     ((v5 !f64-vec) (put v4 (fx+ i 5) (f64-vec-ref dv f)))
+                     ((v6 !f64-vec) (put v5 (fx+ i 6) (f64-vec-ref dv g))))
+                (fused-g8-f64 (put v6 (fx+ i 7) (f64-vec-ref dv h))
+                          s (fx+ q wd) wd mask mx slim dv (fx+ i 8) stop8 stop))))))))
 
   ;; Specialized 8-lane sequential-4 12-bit fused dictionary gather for floats: param-0 PTW, zero-BCE on s/out/dv4k, 7 params.
   (def- fused-w12-f64 ((out !f64-vec) (s str) (dv (f64-vec 4096)) (q i64) (o i64) (oend8 i64) (mx i64)) -> !f64-vec
@@ -474,18 +472,9 @@
 
   ;; Dispatches a 12-bit float dictionary run through zero-BCE 8-lane bytes-u56-at fused-w12-f64 using chunk-hoisted dv4k.
   (def- fused-w12-f64-run ((s str) (q i64) (mx i64) (dv f64-vec) (dv4k (? (f64-vec 4096))) (i i64) (hi i64) (out !f64-vec)) -> !f64-vec
-    (let* ((totg (fxshr (fx- hi i) 3))
-           (ng
-             (cond
-               ((or (null dv4k) (fx<= totg 0)) 0)
-               ((fx<= (fx+ q (fx+ (fx* totg 12) 1)) (len s)) totg)
-               (t (fx- totg 1))))
-           (oend8 (fx- (fx+ i (fxshl ng 3)) 8))
-           (ok (and (fx> ng 0) (not (null dv4k)) (fx>= q 0) (fx>= i 0) (fx>= mx 0)
-                    (fx>= oend8 0) (fx<= oend8 (fx- (len out) 8))
-                    (fx<= (fx+ q (fx+ (fx* ng 12) 1)) (len s))))
-           (ng1 (if ok ng 0))
-           ((v !f64-vec) (if (or (not ok) (null dv4k)) out (fused-w12-f64 out s dv4k q i oend8 mx))))
+    (let* ((ng1 (w12-groups s q mx i hi (len out) (not (null dv4k))))
+           ((v !f64-vec) (if (or (fx= ng1 0) (null dv4k)) out
+                         (fused-w12-f64 out s dv4k q i (fx- (fx+ i (fxshl ng1 3)) 8) mx))))
       (if (fx= (len v) 0) v
         (fused-unpack-f64 s (fx+ q (fx* ng1 12)) 12 4095 mx 0 dv (fx+ i (fxshl ng1 3)) hi v))))
 
@@ -505,8 +494,8 @@
                          (cond ((fx= wd 0) (fill-f64-run out i hi (f64-vec-ref dv 0)))
                                ((fx= wd 12) (fused-w12-f64-run s q mx dv dv4k i hi out))
                                ((and (fx>= wd 1) (fx<= wd 14))
-                                (let ((half (fxshr wd 1)) (odd (fxshl (fxand wd 1) 2)))
-                                  (fused-g8-f64 out s q wd half odd mask mx (fx- (len s) (fx+ half 7)) dv i hi8 hi)))
+                                (let ((half (fxshr wd 1)))
+                                  (fused-g8-f64 out s q wd mask mx (fx- (len s) (fx+ half 7)) dv i hi8 hi)))
                                (t (fused-unpack-f64 s q wd mask mx 0 dv i hi out)))))
                    (if (fx= (len v) 0) v (fused-runs-f64 s (fx+ q bytes) end wd mask mx dv dv4k v hi stop))))))
             (t (let ((z (fxshr (fx+ wd 7) 3)) (take (if (fx> k left) left k)))
@@ -558,20 +547,10 @@
         (if (fx> x mx) (i64-vec-make 0 0)
           (direct-w12-tail s q mx (fx+ b 12) (fx+ i 1) stop (i64-vec-set out i x))))))
 
-  ;; Fills out[i..stop) with constant dictionary index val for a 12-bit RLE run.
-  (def- fill-idx-run ((out !i64-vec) (i i64) (stop i64) (val i64)) -> !i64-vec
-    (if (fx>= i stop) out (fill-idx-run (i64-vec-set out i val) (fx+ i 1) stop val)))
-
   ;; Dispatches a 12-bit BYTE_ARRAY dictionary index run through zero-BCE 8-lane bytes-u56-at direct-w12-idx (non-recursive IPA preheader).
   (def- direct-w12-idx-run ((s str) (q i64) (mx i64) (i i64) (hi i64) (out !i64-vec)) -> !i64-vec
-    (let* ((totg (fxshr (fx- hi i) 3))
-           (ng (cond ((fx<= totg 0) 0) ((fx<= (fx+ q (fx+ (fx* totg 12) 1)) (len s)) totg) (t (fx- totg 1))))
-           (oend8 (fx- (fx+ i (fxshl ng 3)) 8))
-           (ok (and (fx> ng 0) (fx>= q 0) (fx>= i 0) (fx>= mx 0)
-                    (fx>= oend8 0) (fx<= oend8 (fx- (len out) 8))
-                    (fx<= (fx+ q (fx+ (fx* ng 12) 1)) (len s))))
-           (ng1 (if ok ng 0))
-           ((v1 !i64-vec) (if (not ok) out (direct-w12-idx out s q i oend8 mx))))
+    (let* ((ng1 (w12-groups s q mx i hi (len out) t))
+           ((v1 !i64-vec) (if (fx= ng1 0) out (direct-w12-idx out s q i (fx- (fx+ i (fxshl ng1 3)) 8) mx))))
       (if (fx= (len v1) 0) v1
         (direct-w12-tail s (fx+ q (fx* ng1 12)) mx 0 (fx+ i (fxshl ng1 3)) hi v1))))
 
@@ -592,7 +571,7 @@
                  (if (fx> 2 (fx- end q)) (i64-vec-make 0 0)
                    (let ((v (b/little-n-in s q 2)))
                      (if (or (fx> v 4095) (fx> v mx)) (i64-vec-make 0 0)
-                       (direct-w12-runs s (fx+ q 2) end mx (fill-idx-run out i (fx+ i take) v) (fx+ i take) stop)))))))))))
+                       (direct-w12-runs s (fx+ q 2) end mx (fill-i64-fx out i (fx+ i take) v) (fx+ i take) stop)))))))))))
 
   ;; Direct decode of dense dictionary-encoded byte-array indices straight into chunk-wide out (zero index-loop copy).
   (def- direct-dict-indices ((ps (list p/Page)) (dn i64) (out !i64-vec)) -> (r/Result i64-vec str)
