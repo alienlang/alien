@@ -410,22 +410,13 @@
                         (fxand (fxshr v1 16) 65535)
                         (fxand (fxshr v1 32) 65535))))
 
-  ;; Push one 32-bit little-endian ARM64 word straight into !strbuf (zero temp strings).
-  (def- sb-push-u32! ((sb !strbuf) (w i64)) -> !strbuf
-    (strbuf-push-byte!
-      (strbuf-push-byte!
-        (strbuf-push-byte!
-          (strbuf-push-byte! sb (fxand w 255))
-          (fxand (fxshr w 8) 255))
-        (fxand (fxshr w 16) 255))
-      (fxand (fxshr w 24) 255)))
-
+  ;; Append each ARM64 word with one little-endian buffer write.
   (def- emit-word-list-sb ((ws (list i64)) (wi i64) (fcm (map i64 i64)) (sb !strbuf)) -> !strbuf
     (if (null ws)
       sb
       (let* ((hit (get fcm wi))
              (w (if (null hit) (car ws) hit)))
-        (emit-word-list-sb (cdr ws) (+ wi 1) fcm (sb-push-u32! sb w)))))
+        (emit-word-list-sb (cdr ws) (+ wi 1) fcm (strbuf-push-u32! sb (fxand w 4294967295))))))
 
   (def- pad-zeros-sb ((n i64) (sb !strbuf)) -> str
     (if (<= n 0)
