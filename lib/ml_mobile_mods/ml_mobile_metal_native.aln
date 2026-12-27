@@ -63,27 +63,23 @@
   '(;; Footprint over-allowance check (48-bit sum overflow OR fp_after - fp_before > allow + map_w).
     ;; Returns 1 if over limit or overflowed, 0 if within allowance.
     (def ampk_mtl_e3_fp_over_limit ((allow i64) (map-w i64) (fp-before i64) (fp-after i64)) -> i64
-      (let ((max48 i64 281474976710655))
-        (if (or (u> allow max48) (u> map-w max48)) (return 1))
-        (let ((lim i64 (+ allow map-w)))
-          (if (u> lim max48) (return 1))
-          (if (and (u> fp-after fp-before) (u> (- fp-after fp-before) lim)) (return 1))
-          (return 0))))
+      (let ((lim i64 (+ allow map-w)))
+        (if (u> (bit-or (bit-or allow map-w) lim) 281474976710655) (return 1))
+        (return (if (and (u> fp-after fp-before) (u> (- fp-after fp-before) lim)) 1 0))))
 
     ;; Zero ampk_metal_open_stats (104 B) and populate its scalar fields from register arguments.
     (def ampk_mtl_e3_fill_stats_hdr ((st (slice u8 mut)) (qe (slice u8)) (active0 i64) (reason0 i64)
                                      (objc0 i64) (res i64)) -> i64
       (if (< (len st) 104) (return 0))
       (let ((i i64 0))
-        (while (< i 104)
-          (if (or (< i 0) (>= i (len st))) (break))
-          (put! st i 0)
-          (set! i (+ i 1))))
+        (while (u<= i 96)
+          (put-u64! st i 0)
+          (set! i (+ i 8))))
       (let ((active i64 (bit-and active0 4294967295)) (reason i64 (bit-and reason0 4294967295))
             (objc i64 (bit-and objc0 4294967295)))
         (field-put! M3OpenStats active st 0 active)
-        (field-put! M3OpenStats profile st 0
-          (if (and (!= active 0) (>= (len qe) 120)) (field-get M3QualEnt profile qe 0) 0))
+        (if (and (!= active 0) (>= (len qe) 120))
+          (field-put! M3OpenStats profile st 0 (field-get M3QualEnt profile qe 0)))
         (field-put! M3OpenStats reason st 0 reason)
         (field-put! M3OpenStats obj_c st 0 objc)
         (field-put! M3OpenStats residual st 0 res)
@@ -551,7 +547,9 @@
   '((def ampk_mtl_e4_probe_op_a ((out160 (slice u8 mut)) (kind i64) (sub i64)) -> i64
       (if (< (len out160) 160) (return 0))
       (let ((z i64 0))
-        (while (< z 160) (if (or (< z 0) (>= z (len out160))) (break)) (put! out160 z 0) (set! z (+ z 1))))
+        (while (u<= z 152)
+          (put-u64! out160 z 0)
+          (set! z (+ z 8))))
       (field-put! M3OpArgs n_rows out160 0 1) (put-u32! out160 148 1) (put-u32! out160 152 32)
       (if (= kind 0)
         (progn
@@ -618,7 +616,9 @@
   '((def ampk_mtl_e4_probe_op_b ((out160 (slice u8 mut)) (kind i64) (sub i64)) -> i64
       (if (< (len out160) 160) (return 0))
       (let ((z i64 0))
-        (while (< z 160) (if (or (< z 0) (>= z (len out160))) (break)) (put! out160 z 0) (set! z (+ z 1))))
+        (while (u<= z 152)
+          (put-u64! out160 z 0)
+          (set! z (+ z 8))))
       (field-put! M3OpArgs n_rows out160 0 1) (put-u32! out160 148 1) (put-u32! out160 152 32)
       (if (= kind 5)
         (progn
@@ -692,7 +692,7 @@
       (field-put! M3U64 v out144 112 0) (field-put! M3U64 v out144 120 0)
       (field-put! M3U64 v out144 128 0) (field-put! M3U64 v out144 136 0)
       (field-put! M3OpArgs dim0 out144 0 (bit-and vocab 4294967295))
-      (return (if (or (< max-t 0) (>= max-t 256)) 256 32)))
+      (return (if (u>= max-t 256) 256 32)))
 
     ;; Validate post-step ctrl->status, fuse_argmax, argmax_idx < vocab, and update step_metal_bytes HWM.
     ;; ctrl: ampk_mtl_gpu_ctrl (>= 8 B); io: 40-byte M5PostIo; flags: b0=cmd_ok, b1=has_fp, b2=is_sample, b3=fuse.

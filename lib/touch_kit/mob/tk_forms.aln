@@ -73,14 +73,14 @@
 ;; Host-negotiated slider emitting AM_VIEW_NATIVE "touch_kit.slider" with bind_id/seq or pure stepper fallback.
 (def tk-slider ((key i64) (host-mask i64) (val-q4 i64) (lo i64) (hi i64) (step i64)
                 (seq i64) (bg i64) (fg i64) (native-hid i64) (dec-hid i64) (inc-hid i64)) -> VNode
-  (let* ((sn (tk-slider-snap-q4 val-q4 lo hi step))
-         (cfg (if (and (not (= (bit-and host-mask 1) 0)) (not (= native-hid 0)))
-                (tk-fm-hdr native-hid seq (str-cat ",\"val\":" (int->str sn) ",\"min\":" (int->str lo)
-                                                   ",\"max\":" (int->str hi) ",\"step\":" (int->str step) "}"))
-                "")))
-    (if (and (> (str-byte-len cfg) 0) (<= (str-byte-len cfg) 256))
-      (tk-fm-nat key "touch_kit.slider" cfg native-hid)
-      (tk-slider-stepper key sn lo hi step bg fg dec-hid inc-hid))))
+  ;; The stepper rounds the original value when the native path is unavailable.
+  (if (and (not (= (bit-and host-mask 1) 0)) (not (= native-hid 0)))
+    ;; Six signed decimal fields and fixed punctuation always fit within 256 bytes.
+    (tk-fm-nat key "touch_kit.slider"
+      (tk-fm-hdr native-hid seq (str-cat ",\"val\":" (int->str (tk-slider-snap-q4 val-q4 lo hi step))
+                                         ",\"min\":" (int->str lo) ",\"max\":" (int->str hi)
+                                         ",\"step\":" (int->str step) "}")) native-hid)
+    (tk-slider-stepper key val-q4 lo hi step bg fg dec-hid inc-hid)))
 
 ;; Zero-allocation 15-way constant-literal str-eq matcher for printable ASCII predicates.
 (def- tk-fm-eq15? ((c str) (a str) (b str) (d str) (e str) (f str) (g str) (h str) (i str)
