@@ -99,9 +99,34 @@
   (def mail-http-authorization-p ((s str)) -> bool
     (and (fx<= (len s) 4096) (fx> (len (wt/trim-ows s)) 0) (text-p s 0 nil)))
 
+  ;; SASL user names and passwords are checked here. Written so that branches and memory addresses do not depend on the
+  ;; secret text. The static check in secret_text_ct_test.aln reads compiler dumps at -O1 and -O2 for x86-64 and AArch64
+  ;; of a copy with some parts replaced. That is close to but not the same as the shipped code, and -Os is not covered.
+  ;; This is no guarantee about timing. Treated as public: the length and the verdict. Only `sasl-public` makes it so,
+  ;; and the check replaces it.
+  (def- sasl-public ((x i64)) -> i64 x)
+
+  ;; -1 when lo <= c <= hi, else 0.
+  (def- sasl-in ((c i64) (lo i64) (hi i64)) -> i64 (fxxor (fxshr (fxor (fx- c lo) (fx- hi c)) 60) -1))
+
+  ;; Zero when s[i..] is strict UTF-8 without control characters. need continuation bytes are due, the next one within
+  ;; lo..hi; bad is not zero after a wrong byte.
+  (def- sasl-scan ((s str) (i i64) (need i64) (lo i64) (hi i64) (bad i64)) -> i64
+    (if (fx>= i (len s)) (fxor bad need)
+      (let* ((c (byte s i)) (inner (fxshr (fx- 0 need) 60)) (first (fxxor inner -1))
+             (two (sasl-in c 194 223)) (three (sasl-in c 224 239)) (four (sasl-in c 240 244))
+             (ok (fxor (fxand inner (sasl-in c lo hi))
+                       (fxand first (fxor (fxor (sasl-in c 32 126) two) (fxor three four)))))
+             (due (fxor (fxor (fxand two 1) (fxand three 2)) (fxand four 3))))
+        (sasl-scan s (fx+ i 1)
+          (fxor (fxand inner (fx- need 1)) (fxand first due))
+          (fxor 128 (fxand first (fxor (fxand (sasl-in c 224 224) 32) (fxand (sasl-in c 240 240) 16))))
+          (fx- 191 (fxand first (fxor (fxand (sasl-in c 237 237) 32) (fxand (sasl-in c 244 244) 48))))
+          (fxor bad (fxxor ok -1))))))
+
   ;; Bound encoded SMTP commands and reject control bytes before the SASL framing adds NULs.
   (def mail-sasl-credential-p ((s str)) -> bool
-    (and (fx> (len s) 0) (fx<= (len s) 180) (scan/valid-utf8-p s) (text-p s 0 t)))
+    (and (fx> (len s) 0) (fx<= (len s) 180) (fx= (sasl-public (sasl-scan s 0 0 128 191 0)) 0)))
 
   ;; Validate caller-supplied Message-ID without letting angle brackets or whitespace escape the field.
   (def mail-msg-id-p ((s str)) -> bool

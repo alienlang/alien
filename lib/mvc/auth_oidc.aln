@@ -149,7 +149,7 @@
              (res/Ok (oidc/oidccallback-code cb))))))))
 
   ;; Percent-encoding of the client secret without the general URI encoder. Written so that branches and memory
-  ;; addresses do not depend on the secret text. The static check in oidc_secret_ct_test.aln reads compiler dumps at -O1
+  ;; addresses do not depend on the secret text. The static check in secret_text_ct_test.aln reads compiler dumps at -O1
   ;; and -O2 for x86-64 and AArch64 of a copy with some parts replaced. That is close to but not the same as the shipped
   ;; code, and -Os is not covered. This is no guarantee about timing. Treated as public: the length of the secret, the
   ;; number of escaped characters in each block of 128 (the length of the request shows their sum) and the verdict. Only
