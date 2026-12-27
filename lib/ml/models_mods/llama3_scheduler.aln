@@ -47,22 +47,20 @@
   (def- cmd! ((sess rt/RtSession) (words (list any))) -> str (!io !net !try) (l3/l3-call! sess (j words)))
   ;; Formats every element with str (strings unchanged).
   (def- map-str ((xs (list any)) (acc (list str))) -> (list str)
-    (if (null xs) (reverse acc) (map-str (cdr xs) (cons (if (stringp (car xs)) (car xs) (str (car xs))) acc))))
+    (if (null xs) (reverse acc) (let ((x (car xs))) (map-str (cdr xs) (cons (if (stringp x) x (str x)) acc)))))
   ;; Space-joined tokens.
   (def- j ((xs (list any))) -> str (string-join (map-str xs nil) " "))
-  ;; Comma-joined tokens.
-  (def- csv ((xs (list any))) -> str (string-join (map-str xs nil) ","))
   ;; Allocates an uninitialized device slot.
   (def- alloc! ((sess rt/RtSession) (dt str) (n i64)) -> i64 (!io !net !try) (l3/l3-alloc! sess dt (if (fx< n 1) 1 n)))
   ;; Allocates and zero-fills a slot.
   (def- zalloc! ((sess rt/RtSession) (dt str) (n i64)) -> i64 (!io !net !try)
-    (let ((h (alloc! sess dt n))) (cmd! sess (list "SV_ZERO" h (if (fx< n 1) 1 n))) h))
+    (let* ((m (if (fx< n 1) 1 n)) (h (alloc! sess dt m))) (cmd! sess (list "SV_ZERO" h m)) h))
   ;; Uploads integers into an i32/u32 slot at an element offset (synchronous, outside capture).
   (def sv-set-i32! ((sess rt/RtSession) (h i64) (off i64) (xs (list i64))) -> bool (!io !net !try)
-    (if (null xs) t (progn (cmd! sess (list "SV_SET_I32" (lr/lr-hoff h off) (csv xs))) t)))
+    (if (null xs) t (progn (cmd! sess (list "SV_SET_I32" (lr/lr-hoff h off) (string-join (map-str xs nil) ","))) t)))
   ;; Uploads floats into an f32 slot at an element offset.
   (def- set-f32! ((sess rt/RtSession) (h i64) (off i64) (xs (list f64))) -> bool (!io !net !try)
-    (if (null xs) t (progn (cmd! sess (list "SV_SET_F32" (lr/lr-hoff h off) (csv xs))) t)))
+    (if (null xs) t (progn (cmd! sess (list "SV_SET_F32" (lr/lr-hoff h off) (string-join (map-str xs nil) ","))) t)))
 
   ;; Signed decimal parse (no validation; daemon replies are well formed).
   (def- parse-i ((tk str)) -> i64
@@ -78,11 +76,11 @@
   (def- call-sock! ((sess rt/RtSession) (cmd str)) -> str (!io !net !try)
     (let* ((rid (str (fx+ 1 (fxmod (fxand (sys-time-ns) 1073741823) 999999999))))
            (rr (rt/rt-raw-rpc sess (cat "V1 " rid " " cmd)))
-           (okp (cat "OK " rid)))
+           (okp (cat "OK " rid)) (rr1 (cdr rr)))
       (cond ((eq (car rr) 'err) (error (cat "llama3_scheduler: " cmd ": " (str (cdr rr)))))
-            ((equal (cdr rr) okp) "")
-            ((s/starts-with (cdr rr) (cat okp " ")) (sub (cdr rr) (fx+ (len okp) 1) (len (cdr rr))))
-            (t (error (cat "llama3_scheduler: " cmd " -> " (cdr rr)))))))
+            ((equal rr1 okp) "")
+            ((s/starts-with rr1 (cat okp " ")) (sub rr1 (fx+ (len okp) 1) (len rr1)))
+            (t (error (cat "llama3_scheduler: " cmd " -> " rr1))))))
 
   ;; Downloads n i32 values starting at element off of h (4096 per request; small reads use the shared ring).
   (def sv-get-i32! ((sess rt/RtSession) (h i64) (off i64) (n i64)) -> (list i64) (!io !net !try)
@@ -93,10 +91,8 @@
         (if (fx> n m) (append vals (sv-get-i32! sess h (fx+ off m) (fx- n m))) vals))))
 
   ;; First n elements of xs.
-  (def- take ((xs (list any)) (n i64)) -> (list any) (take-go xs n nil))
-  ;; Accumulator of take.
-  (def- take-go ((xs (list any)) (n i64) (acc (list any))) -> (list any)
-    (if (or (fx<= n 0) (null xs)) (reverse acc) (take-go (cdr xs) (fx- n 1) (cons (car xs) acc))))
+  (def- take ((xs (list any)) (n i64) (acc (list any))) -> (list any)
+    (if (or (fx<= n 0) (null xs)) (reverse acc) (take (cdr xs) (fx- n 1) (cons (car xs) acc))))
   ;; xs without its first n elements.
   (def- drop ((xs (list any)) (n i64)) -> (list any) (if (or (fx<= n 0) (null xs)) xs (drop (cdr xs) (fx- n 1))))
   ;; Elements [a, b) of a persistent vector as a list.
@@ -104,8 +100,6 @@
   ;; Accumulator of pv-slice (walks down from i).
   (def- pv-slice-go ((pv any) (a i64) (i i64) (acc (list any))) -> (list any)
     (if (fx< i a) acc (pv-slice-go pv a (fx- i 1) (cons (pvec-ref pv i) acc))))
-  ;; Persistent vector from a list.
-  (def- pv-of ((xs (list any))) -> any (pv-append (pvec-empty) xs))
   ;; Appends every element of xs to pv.
   (def- pv-append ((pv any) (xs (list any))) -> any
     (if (null xs) pv (pv-append (pvec-push pv (car xs)) (cdr xs))))
@@ -115,18 +109,19 @@
   (def- isum ((xs (list i64)) (acc i64)) -> i64 (if (null xs) acc (isum (cdr xs) (fx+ acc (car xs)))))
   ;; Index of the first element equal to x, or -1.
   (def- index-of ((xs (list any)) (x any) (i i64)) -> i64
-    (cond ((null xs) -1) ((equal (car xs) x) i) (t (index-of (cdr xs) x (fx+ i 1)))))
+    (cond
+      ((null xs) -1)
+      ((equal (car xs) x) i)
+      (t (index-of (cdr xs) x (fx+ i 1)))))
   ;; xs without the elements equal to x.
-  (def- remove ((xs (list any)) (x any)) -> (list any) (remove-go xs x nil))
-  ;; Accumulator of remove.
-  (def- remove-go ((xs (list any)) (x any) (acc (list any))) -> (list any)
-    (cond ((null xs) (reverse acc)) ((equal (car xs) x) (remove-go (cdr xs) x acc)) (t (remove-go (cdr xs) x (cons (car xs) acc)))))
+  (def- remove ((xs (list any)) (x any) (acc (list any))) -> (list any)
+    (if (null xs) (reverse acc) (let ((y (car xs))) (remove (cdr xs) x (if (equal y x) acc (cons y acc))))))
   ;; Removes the first element equal to x from xs (O(1) zero-alloc when x is at head).
   (def- remove-first ((xs (list any)) (x any)) -> (list any)
-    (if (and (pairp xs) (equal (car xs) x)) (cdr xs) (remove-first-go xs x nil)))
+    (if (and (pairp xs) (equal (car xs) x)) (cdr xs) (remove-first1 xs x nil)))
   ;; Accumulator of remove-first (preserves remaining suffix sharing via rev-onto).
-  (def- remove-first-go ((xs (list any)) (x any) (acc (list any))) -> (list any)
-    (cond ((null xs) (reverse acc)) ((equal (car xs) x) (rev-onto acc (cdr xs))) (t (remove-first-go (cdr xs) x (cons (car xs) acc)))))
+  (def- remove-first1 ((xs (list any)) (x any) (acc (list any))) -> (list any)
+    (cond ((null xs) (reverse acc)) ((equal (car xs) x) (rev-onto acc (cdr xs))) (t (remove-first1 (cdr xs) x (cons (car xs) acc)))))
 
   ;; Configuration
 
@@ -693,7 +688,7 @@
 
   ;; Block-table row of n entries (padded with -1).
   (def sv-bt-row ((blocks (list i64)) (n i64)) -> (list i64)
-    (append (take blocks n) (_cu/rep-go -1 (fx- n (_cu/imin n (length blocks))) nil)))
+    (append (take blocks n nil) (_cu/rep-go -1 (fx- n (_cu/imin n (length blocks))) nil)))
 
   ;; Publishes the block list of block-table row r.
   (def sv-set-row! ((sess rt/RtSession) (e any) (r i64) (blocks (list i64))) -> bool (!io !net !try)
@@ -816,17 +811,19 @@
       (map 'nodes (map) 'child (map) 'free (_cu/range-go 0 nblocks nil) 'nfree nblocks 'clock 0 'next 1
            'nblocks nblocks 'evictions 0 'lru (RxLruTip) 'lru-n 0 'lru-live 0)))
 
-  ;; Content key of a child block.
-  (def- rx-key ((parent i64) (toks (list any))) -> str
-    (cat (str parent) ":" (csv toks)))
+  ;; Content key of a child block from its formatted tokens, shared by lookup and insert.
+  (def- rx-key ((parent i64) (strs (list any))) -> str
+    (cat (str parent) ":" (string-join strs ",")))
+
+  ;; Formats prompt tokens directly in key order without copying the vector slice.
+  (def- rx-toks ((toks any) (i i64) (n i64) (acc (list str))) -> (list str)
+    (if (fx<= n 0) acc
+      (let ((tok (pvec-ref toks i)))
+        (rx-toks toks (fx- i 1) (fx- n 1) (cons (if (stringp tok) tok (str tok)) acc)))))
 
   ;; Node record of id.
   (def- rx-node ((c any) (id i64)) -> any
-    (get (get c 'nodes) id))
-
-  ;; Physical block of node id.
-  (def- rx-block ((c any) (id i64)) -> i64
-    (get (rx-node c id) 'block))
+    (map-get (map-get c 'nodes) id))
 
   ;; Number of free blocks.
   (def rx-nfree ((c any)) -> i64 (get c 'nfree))
@@ -834,9 +831,9 @@
   ;; Number of tree nodes (cached blocks).
   (def rx-node-count ((c any)) -> i64 (map-len (get c 'nodes)))
 
-  ;; True iff radix node nd is an unreferenced, ready leaf eligible for LRU eviction.
-  (def- rx-evictable-p ((nd any)) -> bool
-    (and (fx= (get nd 'ref) 0) (fx= (get nd 'nchild) 0) (get nd 'ready)))
+  ;; Non-acyclic: true iff radix node nd is an unreferenced, ready leaf eligible for LRU eviction.
+  (def- rx-leaf-p ((nd any)) -> bool
+    (if (and (null nd) (not (null nd))) (rx-leaf-p nd) (and (fx= (get nd 'ref) 0) (fx= (get nd 'nchild) 0) (get nd 'ready))))
 
   ;; Strict lexicographic order on (last-clock, node-id) without 61-bit shift wraparound.
   (def- rx-key-lt-p ((t1 i64) (id1 i64) (t2 i64) (id2 i64)) -> bool
@@ -867,60 +864,62 @@
             (rx-lru-mk at aid ag al (rx-lru-merge ar b))))))))
 
   ;; Pushes one leaf entry into a heap in O(log L).
-  (def- rx-lru-push-h ((h RxLru) (last i64) (id i64) (gen i64)) -> RxLru
+  (def- rx-push-h ((h RxLru) (last i64) (id i64) (gen i64)) -> RxLru
     (rx-lru-merge h (RxLruNode last id gen 1 (RxLruTip) (RxLruTip))))
 
-  ;; Pushes a leaf entry into the cache heap and adds dlive to the live leaf count.
+  ;; Non-acyclic cold entry: pushes a leaf entry into the cache heap and adds dlive to the live leaf count.
   (def- rx-lru-push ((c any) (last i64) (id i64) (gen i64) (dlive i64)) -> any
-    (put (put (put c 'lru (rx-lru-push-h (get c 'lru) last id gen))
+    (if (and (fx< id 0) (fx> id 0)) (rx-lru-push c last id gen dlive) (put (put (put c 'lru (rx-push-h (get c 'lru) last id gen))
               'lru-n (fx+ (get c 'lru-n) 1))
-         'lru-live (fx+ (get c 'lru-live) dlive)))
+         'lru-live (fx+ (get c 'lru-live) dlive))))
 
   ;; True iff a heap entry still names a live leaf: present, evictable, and under the same clock and generation.
-  (def- rx-lru-valid-p ((nodes any) (last i64) (id i64) (gen i64)) -> bool
+  (def- rx-valid-p ((nodes any) (last i64) (id i64) (gen i64)) -> bool
     (let ((nd (get nodes id)))
-      (and (not (null nd)) (rx-evictable-p nd)
+      (and (not (null nd)) (rx-leaf-p nd)
            (fx= (get nd 'last) last) (fx= (get nd 'lru-gen) gen))))
 
-  ;; Adds a subtree to the rebuild worklist unless it is empty.
-  (def- rx-lru-work-cons ((h RxLru) (work (list RxLru))) -> (list RxLru)
-    (match h ((RxLruTip) work) (_ (cons h work))))
+  ;; Non-acyclic cold helper: adds a subtree to the rebuild worklist unless it is empty.
+  (def- rx-work ((h RxLru) (work (list RxLru))) -> (list RxLru)
+    (if (and (null work) (not (null work))) (rx-work h work) (match h ((RxLruTip) work) (_ (cons h work)))))
 
   ;; Rebuild body: collects the still-valid entries as singletons, visiting the right subtree first and
   ;; skipping empty subtrees, so the worklist tracks the shallow right spines rather than a long left one.
-  (def- rx-lru-rebuild-go ((nodes any) (work (list RxLru)) (acc (list RxLru)) (n i64)) -> (list any)
+  (def- rx-rebuild ((nodes any) (work (list RxLru)) (acc (list RxLru)) (n i64)) -> (list any)
     (if (null work)
       (list acc n)
       (match (car work)
-        ((RxLruTip) (rx-lru-rebuild-go nodes (cdr work) acc n))
+        ((RxLruTip) (rx-rebuild nodes (cdr work) acc n))
         ((RxLruNode last id gen _ l r)
-         (let ((live (rx-lru-valid-p nodes last id gen)))
-           (rx-lru-rebuild-go nodes
-                              (rx-lru-work-cons r (rx-lru-work-cons l (cdr work)))
+         (let ((live (rx-valid-p nodes last id gen)))
+           (rx-rebuild nodes
+                              (rx-work r (rx-work l (cdr work)))
                               (if live
                                 (cons (RxLruNode last id gen 1 (RxLruTip) (RxLruTip)) acc)
                                 acc)
                               (if live (fx+ n 1) n)))))))
 
   ;; One meld round: merges neighboring heaps pairwise, carrying an odd tail heap into the next round.
-  (def- rx-lru-meld-pairs ((xs (list RxLru)) (acc (list RxLru))) -> (list RxLru)
+  (def- rx-meld-pairs ((xs (list RxLru)) (acc (list RxLru))) -> (list RxLru)
     (cond ((null xs) (reverse acc))
           ((null (cdr xs)) (reverse (cons (car xs) acc)))
-          (t (rx-lru-meld-pairs (cdr (cdr xs))
+          (t (rx-meld-pairs (cdr (cdr xs))
                                 (cons (rx-lru-merge (car xs) (car (cdr xs))) acc)))))
 
   ;; Melds singletons bottom-up in O(L): each round halves the heaps while merge cost per heap grows by one.
-  (def- rx-lru-meld-all ((xs (list RxLru))) -> RxLru
+  (def- rx-meld ((xs (list RxLru))) -> RxLru
     (cond ((null xs) (RxLruTip))
           ((null (cdr xs)) (car xs))
-          (t (rx-lru-meld-all (rx-lru-meld-pairs xs nil)))))
+          (t (rx-meld (rx-meld-pairs xs nil)))))
 
-  ;; Drops stale entries by rebuilding from the heap alone once they outgrow 2 * live + 32, never scanning nodes.
-  (def- rx-lru-maybe-compact ((c any)) -> any
-    (if (fx<= (get c 'lru-n) (fx+ (fx* 2 (get c 'lru-live)) 32))
-      c
-      (let ((r (rx-lru-rebuild-go (get c 'nodes) (rx-lru-work-cons (get c 'lru) nil) nil 0)))
-        (put (put (put c 'lru (rx-lru-meld-all (nth 0 r))) 'lru-n (nth 1 r)) 'lru-live (nth 1 r)))))
+  ;; Non-acyclic cold entry: drops stale entries by rebuilding from the heap alone once they outgrow 2 * live + 32, never scanning nodes.
+  (def- rx-compact ((c any)) -> any
+    (cond
+      ((and (null c) (not (null c))) (rx-compact c))
+      ((fx<= (get c 'lru-n) (fx+ (fx* 2 (get c 'lru-live)) 32)) c)
+      (t
+       (let* ((r (rx-rebuild (get c 'nodes) (rx-work (get c 'lru) nil) nil 0)) (n (nth 1 r)))
+         (put (put (put c 'lru (rx-meld (nth 0 r))) 'lru-n n) 'lru-live n)))))
 
   ;; Walks the full 16-token blocks of toks (pvec) from the root, up to max-blocks: (ids status); status 'wait when the next block is still being computed by another owner.
   (def rx-match ((c any) (toks any) (max-blocks i64) (owner i64)) -> (list any)
@@ -930,42 +929,45 @@
   (def- rx-match-at ((c any) (toks any) (max-blocks i64) (root i64) (owner i64)) -> (list any)
     (let ((lim (_cu/imin max-blocks (fx/ (pvec-len toks) 16))))
       (if (fx<= lim 0) (list nil 'ok) (rx-match-go c toks 0 lim root owner nil))))
-  ;; Walk body.
+  ;; Walks full blocks, loading each matching node once.
   (def- rx-match-go ((c any) (toks any) (i i64) (maxb i64) (parent i64) (owner i64) (acc (list i64))) -> (list any)
     (if (fx>= i maxb)
       (list (reverse acc) 'ok)
-      (let ((id (get (get c 'child) (rx-key parent (pv-slice toks (fx* i 16) (fx* (fx+ i 1) 16))))))
-        (cond ((null id) (list (reverse acc) 'ok))
-              ((not (get (rx-node c id) 'ready))
-               (list (reverse acc) (if (fx= (get (rx-node c id) 'owner) owner) 'ok 'wait)))
-              (t (rx-match-go c toks (fx+ i 1) maxb id owner (cons id acc)))))))
+      (let* ((off (fx* i 16))
+             (key (rx-key parent (rx-toks toks (fx+ off 15) 16 nil)))
+             (id (map-get (map-get c 'child) key)))
+        (if (null id) (list (reverse acc) 'ok)
+          (let ((nd (rx-node c id)))
+            (if (map-get nd 'ready)
+              (rx-match-go c toks (fx+ i 1) maxb id owner (cons id acc))
+              (list (reverse acc) (if (fx= (map-get nd 'owner) owner) 'ok 'wait))))))))
 
-  ;; Adds delta to the refcount of every node, stamps it with a fresh LRU clock, and pushes leaves a release frees.
+  ;; Non-acyclic cold entry: adds delta to the refcount of every node, stamps it with a fresh LRU clock, and pushes leaves a release frees.
   (def- rx-ref ((c any) (ids (list i64)) (delta i64)) -> any
-    (let* ((clk (fx+ (get c 'clock) 1))
+    (if (and (fx< delta 0) (fx> delta 0)) (rx-ref c ids delta) (let* ((clk (fx+ (get c 'clock) 1))
            (r (rx-ref-go (get c 'nodes) ids delta clk (get c 'lru) (get c 'lru-n) (get c 'lru-live))))
-      (rx-lru-maybe-compact
+      (rx-compact
         (put (put (put (put (put c 'nodes (nth 0 r)) 'clock clk) 'lru (nth 1 r))
                   'lru-n (nth 2 r))
-             'lru-live (nth 3 r)))))
+             'lru-live (nth 3 r))))))
   ;; Refcount update body: a node that ends evictable gets a bumped generation and a heap entry under the new clock.
   ;; A pinned node's old entry fails the refcount check while it is held, then the clock and generation checks.
   (def- rx-ref-go ((nodes any) (ids (list i64)) (delta i64) (clk i64)
                    (h RxLru) (hn i64) (live i64)) -> (list any)
     (if (null ids)
       (list nodes h hn live)
-      (let ((nd (get nodes (car ids))))
+      (let* ((id (car ids)) (nd (get nodes id)))
         (if (null nd)
-          (error (cat "llama3_scheduler: refcount on missing node " (str (car ids))))
+          (error (cat "llama3_scheduler: refcount on missing node " (str id)))
           (let* ((r (fx+ (get nd 'ref) delta))
-                 (was (rx-evictable-p nd))
+                 (was (rx-leaf-p nd))
                  (base (put (put nd 'ref r) 'last clk))
-                 (now (rx-evictable-p base))
+                 (now (rx-leaf-p base))
                  (gen (fx+ (get nd 'lru-gen) 1)))
-            (if (fx< r 0) (error (cat "llama3_scheduler: negative refcount on node " (str (car ids)))) nil)
-            (rx-ref-go (put nodes (car ids) (if now (put base 'lru-gen gen) base))
+            (if (fx< r 0) (error (cat "llama3_scheduler: negative refcount on node " (str id))) nil)
+            (rx-ref-go (put nodes id (if now (put base 'lru-gen gen) base))
                        (cdr ids) delta clk
-                       (if now (rx-lru-push-h h clk (car ids) gen) h)
+                       (if now (rx-push-h h clk id gen) h)
                        (if now (fx+ hn 1) hn)
                        (fx+ live (fx- (if now 1 0) (if was 1 0)))))))))
 
@@ -974,22 +976,22 @@
   ;; Drops one reference from every node (blocks stay cached until evicted).
   (def rx-release ((c any) (ids (list i64))) -> any (rx-ref c ids -1))
 
-  ;; Returns blocks to the free list.
+  ;; Non-acyclic cold entry: returns blocks to the free list.
   (def rx-free-blocks ((c any) (bs (list i64))) -> any
-    (put (put c 'free (append bs (get c 'free))) 'nfree (fx+ (get c 'nfree) (length bs))))
+    (if (and (null c) (not (null c))) (rx-free-blocks c bs) (put (put c 'free (append bs (get c 'free))) 'nfree (fx+ (get c 'nfree) (length bs)))))
 
   ;; Allocates n blocks, evicting LRU unreferenced leaves when needed: ('ok blocks cache) or ('oom nil cache).
   (def rx-alloc ((c any) (n i64)) -> (list any)
-    (if (fx<= n 0)
-      (list 'ok nil c)
-      (let ((c2 (if (fx< (get c 'nfree) n) (rx-evict c (fx- n (get c 'nfree))) c)))
-        (if (fx< (get c2 'nfree) n)
-          (list 'oom nil c2)
-          (list 'ok (take (get c2 'free) n) (put (put c2 'free (drop (get c2 'free) n)) 'nfree (fx- (get c2 'nfree) n)))))))
+    (if (fx<= n 0) (list 'ok nil c)
+       (let ((c2 (if (fx< (get c 'nfree) n) (rx-evict c (fx- n (get c 'nfree))) c)))
+         (if (fx< (get c2 'nfree) n)
+           (list 'oom nil c2)
+           (let ((free (get c2 'free)))
+             (list 'ok (take free n nil) (put (put c2 'free (drop free n)) 'nfree (fx- (get c2 'nfree) n))))))))
 
   ;; Ends an eviction by folding the deferred parents back into whatever frontier remains.
   (def- rx-evict-done ((c any) (h RxLru) (hn i64) (dh RxLru) (dn i64)) -> any
-    (rx-lru-maybe-compact (put (put c 'lru (rx-lru-merge h dh)) 'lru-n (fx+ hn dn))))
+    (rx-compact (put (put c 'lru (rx-lru-merge h dh)) 'lru-n (fx+ hn dn))))
 
   ;; Eviction body over one frontier wave h, with parents uncovered along the way held apart in dh. Keeping the
   ;; waves apart is what preserves the frontier order: a parent older than the leaves still waiting in this wave
@@ -1004,12 +1006,12 @@
          (if (fx<= dn 0) (rx-evict-done c h hn dh dn) (rx-evict-go c need dh dn (RxLruTip) 0)))
         ((RxLruNode last id gen _ l r)
          (let ((h1 (rx-lru-merge l r)) (hn1 (fx- hn 1)))
-           (if (not (rx-lru-valid-p (get c 'nodes) last id gen))
+           (if (not (rx-valid-p (get c 'nodes) last id gen))
              (rx-evict-go c need h1 hn1 dh dn)
              (let* ((rm (rx-remove-go c id)) (nw (nth 1 rm)))
                (rx-evict-go (put (nth 0 rm) 'evictions (fx+ (get c 'evictions) 1))
                             (fx- need 1) h1 hn1
-                            (if (null nw) dh (rx-lru-push-h dh (nth 0 nw) (nth 1 nw) (nth 2 nw)))
+                            (if (null nw) dh (rx-push-h dh (nth 0 nw) (nth 1 nw) (nth 2 nw)))
                             (if (null nw) dn (fx+ dn 1))))))))))
 
   ;; Evicts up to need blocks wave by wave off the state heap, so need = 1 takes the exact (last-clock, node-id)
@@ -1036,43 +1038,42 @@
              (error (cat "llama3_scheduler: rx-remove missing parent node " (str p)))
              nil)
            (let* ((pn1 (if (null pn) nil (put pn 'nchild (fx- (get pn 'nchild) 1))))
-                  (now (and (not (null pn1)) (rx-evictable-p pn1)))
+                  (now (and (not (null pn1)) (rx-leaf-p pn1)))
                   (gen (if now (fx+ (get pn 'lru-gen) 1) 0))
                   (nodes2 (if (null pn) nodes (put nodes p (if now (put pn1 'lru-gen gen) pn1))))
                   (c1 (rx-free-blocks
                         (put (put (put c 'nodes nodes2) 'child (map-del (get c 'child) (get nd 'key)))
                              'lru-live (fx+ (get c 'lru-live)
-                                            (fx- (if now 1 0) (if (rx-evictable-p nd) 1 0))))
+                                            (fx- (if now 1 0) (if (rx-leaf-p nd) 1 0))))
                         (list (get nd 'block)))))
              (list c1 (if now (list (get pn 'last) p gen) nil))))))))
 
   ;; Unlinks a leaf outside eviction, pushing a parent it uncovers onto the state heap right away.
   (def- rx-remove ((c any) (id i64)) -> any
     (let* ((rm (rx-remove-go c id)) (nw (nth 1 rm)))
-      (rx-lru-maybe-compact
+      (rx-compact
         (if (null nw) (nth 0 rm) (rx-lru-push (nth 0 rm) (nth 0 nw) (nth 1 nw) (nth 2 nw) 0)))))
 
   ;; Inserts a block under parent holding one reference for the inserter: (id dup cache); dup t means an equal block already exists (id is that node, nothing changed: the caller keeps or frees its own block).
   (def rx-insert ((c any) (parent i64) (toks (list any)) (block i64) (owner i64) (ready bool)) -> (list any)
-    (let* ((key (rx-key parent toks)) (ex (get (get c 'child) key)))
-      (cond
-        ((not (null ex)) (list ex t c))
-        ((and (fx> parent 0) (null (get (get c 'nodes) parent)))
-         (error (cat "llama3_scheduler: rx-insert missing parent node " (str parent))))
-        (t
-         (let* ((id (get c 'next)) (clk (fx+ (get c 'clock) 1))
-                (nd (map 'id id 'parent parent 'key key 'block block 'ref 1 'last clk 'nchild 0
-                         'ready ready 'owner owner 'lru-gen 0))
-                (nodes (put (get c 'nodes) id nd))
-                (pn (if (fx<= parent 0) nil (get nodes parent)))
-                (nodes2 (if (null pn) nodes (put nodes parent (put pn 'nchild (fx+ (get pn 'nchild) 1))))))
-           (list id nil
-                 (rx-lru-maybe-compact
-                   (put (put (put (put (put c 'nodes nodes2) 'child (put (get c 'child) key id))
-                                  'next (fx+ id 1))
-                             'clock clk)
-                        'lru-live (fx- (get c 'lru-live)
-                                       (if (and (not (null pn)) (rx-evictable-p pn)) 1 0))))))))))
+    (let* ((key (rx-key parent (map-str toks nil))) (child (map-get c 'child)) (ex (map-get child key)))
+      (if (not (null ex))
+        (list ex t c)
+        (let* ((nodes0 (map-get c 'nodes)) (pn (if (fx<= parent 0) nil (map-get nodes0 parent))))
+          (if (and (fx> parent 0) (null pn))
+            (error (cat "llama3_scheduler: rx-insert missing parent node " (str parent)))
+            (let* ((id (get c 'next)) (clk (fx+ (get c 'clock) 1))
+                   (nd (map 'id id 'parent parent 'key key 'block block 'ref 1 'last clk 'nchild 0
+                            'ready ready 'owner owner 'lru-gen 0))
+                   (nodes (put nodes0 id nd))
+                   (nodes2 (if (null pn) nodes (put nodes parent (put pn 'nchild (fx+ (get pn 'nchild) 1))))))
+              (list id nil
+                    (rx-compact
+                      (put (put (put (put (put c 'nodes nodes2) 'child (put child key id))
+                                     'next (fx+ id 1))
+                                'clock clk)
+                           'lru-live (fx- (get c 'lru-live)
+                                          (if (and (not (null pn)) (rx-leaf-p pn)) 1 0)))))))))))
 
   ;; Marks a pending node computed, failing closed if the node is absent, and pushes it if that frees it to evict.
   (def rx-mark-ready ((c any) (id i64)) -> any
@@ -1080,28 +1081,28 @@
       (if (null nd)
         (error (cat "llama3_scheduler: rx-mark-ready missing node " (str id)))
         (let* ((base (put nd 'ready t))
-               (now (and (not (get nd 'ready)) (rx-evictable-p base)))
+               (now (and (not (get nd 'ready)) (rx-leaf-p base)))
                (gen (fx+ (get nd 'lru-gen) 1))
                (c1 (put c 'nodes (put (get c 'nodes) id (if now (put base 'lru-gen gen) base)))))
-          (rx-lru-maybe-compact (if now (rx-lru-push c1 (get nd 'last) id gen 1) c1))))))
+          (rx-compact (if now (rx-lru-push c1 (get nd 'last) id gen 1) c1))))))
 
-  ;; Drops a pending node whose block was never computed (owner abort / preemption) and frees the block.
+  ;; Non-acyclic cold entry: drops a pending node whose block was never computed (owner abort / preemption) and frees the block.
   (def rx-drop ((c any) (id i64)) -> any
-    (rx-remove c id))
+    (if (and (fx< id 0) (fx> id 0)) (rx-drop c id) (rx-remove c id)))
 
   ;; Evicts every unreferenced block off the state heap in O((K + stale) log L) (leak checks and cache flushes).
   (def rx-evict-all ((c any)) -> any
     (rx-evict c (rx-node-count c)))
 
-  ;; (free nodes referenced-nodes pending-nodes evictions) computed in one O(N) map-fold pass (zero map-keys sort).
+  ;; Non-acyclic cold entry: (free nodes referenced-nodes pending-nodes evictions) computed in one O(N) map-fold pass (zero map-keys sort).
   (def rx-stats ((c any)) -> (list i64)
-    (let* ((nodes (get c 'nodes))
+    (if (and (null c) (not (null c))) (rx-stats c) (let* ((nodes (get c 'nodes))
            (cnts (map-fold
                    (lambda ((acc (pair i64 i64)) (_id i64) (nd any)) -> (pair i64 i64)
-                     (cons (if (fx> (get nd 'ref) 0) (fx+ (car acc) 1) (car acc))
-                           (if (get nd 'ready) (cdr acc) (fx+ (cdr acc) 1))))
+                     (cons (if (fx> (map-get nd 'ref) 0) (fx+ (car acc) 1) (car acc))
+                           (if (map-get nd 'ready) (cdr acc) (fx+ (cdr acc) 1))))
                    (cons 0 0) nodes)))
-      (list (get c 'nfree) (map-len nodes) (car cnts) (cdr cnts) (get c 'evictions))))
+      (list (get c 'nfree) (map-len nodes) (car cnts) (cdr cnts) (get c 'evictions)))))
 
   ;; Continuous batching scheduler with chunked prefill, prefix sharing, abort and preemption
   ;; A request is (id prompt max-new arrival-step temperature top-p seed [adapter]). Every step schedules, in order: one
@@ -1146,7 +1147,7 @@
     (let* ((id (nth 0 rq)) (prompt (nth 1 rq))
            (plen (length prompt))
            (pmax (map-get-or (get s 'e) 'max-ctx 0))
-           (sq (map 'id id 'toks (pv-of prompt) 'len plen 'plen plen 'gen 0 'out nil
+           (sq (map 'id id 'toks (pv-append (pvec-empty) prompt) 'len plen 'plen plen 'gen 0 'out nil
                     'max-new (nth 2 rq) 'arrival (nth 3 rq) 'temp (nth 4 rq) 'topp (nth 5 rq) 'seed (nth 6 rq) 'row -1
                     'blocks (pvec-empty) 'nb 0 'nodes nil 'ncomp 0 'state 'arriving 'hit 0 't-arrive 0 't-first 0
                     't-done 0 'adapter (if (fx> (length rq) 7) (nth 7 rq) -1)
@@ -1176,14 +1177,14 @@
 
   ;; Blocks of node ids.
   (def- node-blocks ((c any) (ids (list i64)) (acc (list i64))) -> (list i64)
-    (if (null ids) (reverse acc) (node-blocks c (cdr ids) (cons (rx-block c (car ids)) acc))))
+    (if (null ids) (reverse acc) (node-blocks c (cdr ids) (cons (map-get (rx-node c (car ids)) 'block) acc))))
 
   ;; Inserts the full prompt blocks i = from..to-1 as pending nodes owned by id (stops at the first duplicate): (inserted-ids cache).
   (def- insert-blocks ((c any) (toks any) (blocks any) (parent i64) (i i64) (to i64) (owner i64) (ready bool)
                        (acc (list i64))) -> (list any)
     (if (fx>= i to)
       (list (reverse acc) c)
-      (let ((r (rx-insert c parent (pv-slice toks (fx* i 16) (fx* (fx+ i 1) 16)) (pvec-ref blocks i) owner ready)))
+      (let* ((off (fx* i 16)) (r (rx-insert c parent (pv-slice toks off (fx+ off 16)) (pvec-ref blocks i) owner ready)))
         (if (nth 1 r)
           (list (reverse acc) c)
           (insert-blocks (nth 2 r) toks blocks (nth 0 r) (fx+ i 1) to owner ready (cons (nth 0 r) acc))))))
@@ -1201,43 +1202,43 @@
       (if (null rows)
         (list 'norow s)
         (let* ((sq (seq s id)) (toks (get sq 'toks)) (ll (get sq 'len)) (c (get s 'cache))
-               (root (lr/lr-root (get sq 'adapter)))
-               (mt (rx-match-at c toks (if (get s 'cache-on) (fx/ (fx- ll 1) 16) 0) root id)) (ids (nth 0 mt)))
+               (root (lr/lr-root (get sq 'adapter))) (cache-on (get s 'cache-on))
+               (mt (rx-match-at c toks (if cache-on (fx/ (fx- ll 1) 16) 0) root id)) (ids (nth 0 mt)))
           (if (eq (nth 1 mt) 'wait)
             (list 'wait s)
             (let* ((c1 (rx-acquire c ids)) (have (length ids)) (nb (cdiv ll 16)) (al (rx-alloc c1 (fx- nb have))))
               (if (eq (nth 0 al) 'oom)
                 (list 'oom (put s 'cache (rx-release (nth 2 al) ids)))
-                (let* ((blocks (pv-of (append (node-blocks (nth 2 al) ids nil) (nth 1 al))))
-                       (ins (if (get s 'cache-on)
-                              (insert-blocks (nth 2 al) toks blocks (last-or ids root) have (fx/ ll 16) id nil nil)
-                              (list nil (nth 2 al))))
-                       (row (car rows))
+                (let* ((c2 (nth 2 al)) (hit (fx* 16 have)) (e (get s 'e)) (blocks (pv-append (pvec-empty) (append (node-blocks c2 ids nil) (nth 1 al))))
+                       (ins (if cache-on
+                              (insert-blocks c2 toks blocks (last-or ids root) have (fx/ ll 16) id nil nil)
+                              (list nil c2)))
+                       (pend (nth 0 ins)) (row (car rows))
                        (sq2 (put (put (put (put (put (put (put (put (put (put sq 'row row) 'blocks blocks) 'nb nb)
-                                                                    'nodes (append ids (nth 0 ins)))
-                                                               'ncomp (fx* 16 have)) 'hit (fx* 16 have)) 'state 'running)
-                                                'pend-nodes (nth 0 ins)) 'pend-idx have)
-                                 'nodes-ready (null (nth 0 ins)))))
-                  (sv-set-row! sess (get s 'e) row (pv-slice blocks 0 nb))
-                  (sv-set-sampling! sess (get s 'e) row (get sq 'temp) (get sq 'topp) (get sq 'seed))
-                  (let ((gr (get (get s 'e) 'grammar)))
+                                                                    'nodes (append ids pend))
+                                                               'ncomp hit) 'hit hit) 'state 'running)
+                                                'pend-nodes pend) 'pend-idx have)
+                                 'nodes-ready (null pend))))
+                  (sv-set-row! sess e row (pv-slice blocks 0 nb))
+                  (sv-set-sampling! sess e row (get sq 'temp) (get sq 'topp) (get sq 'seed))
+                  (let ((gr (get e 'grammar)))
                     (if (and (not (null gr)) (get sq 'constrained) (fx>= (get sq 'gstate) 0))
                       (sv-set-i32! sess (get gr 'states) row (list (get sq 'gstate)))
                       nil))
                   (list 'ok (put (put (put (put (put (seq-put s sq2) 'cache (nth 1 ins)) 'rows (cdr rows))
                                            'running (append (get s 'running) (list id)))
                                       'waiting (remove-first (get s 'waiting) id))
-                                 'hit-tokens (fx+ (get s 'hit-tokens) (fx* 16 have))))))))))))
+                                 'hit-tokens (fx+ (get s 'hit-tokens) hit)))))))))))
 
   ;; Splits a sequence's nodes into computed ones (pending computed nodes become ready) and uncomputed pending nodes: (kept cache dropped).
   (def- split-nodes ((c any) (ids (list i64)) (i i64) (ncomp i64) (kept (list i64)) (dropped (list i64))) -> (list any)
     (if (null ids)
       (list (reverse kept) c dropped)
-      (let ((nd (rx-node c (car ids))))
-        (cond ((get nd 'ready) (split-nodes c (cdr ids) (fx+ i 1) ncomp (cons (car ids) kept) dropped))
+      (let* ((id (car ids)) (nd (rx-node c id)))
+        (cond ((get nd 'ready) (split-nodes c (cdr ids) (fx+ i 1) ncomp (cons id kept) dropped))
               ((fx<= (fx* (fx+ i 1) 16) ncomp)
-               (split-nodes (rx-mark-ready c (car ids)) (cdr ids) (fx+ i 1) ncomp (cons (car ids) kept) dropped))
-              (t (split-nodes c (cdr ids) (fx+ i 1) ncomp kept (cons (car ids) dropped)))))))
+               (split-nodes (rx-mark-ready c id) (cdr ids) (fx+ i 1) ncomp (cons id kept) dropped))
+              (t (split-nodes c (cdr ids) (fx+ i 1) ncomp kept (cons id dropped)))))))
 
   ;; Drops nodes (deepest first: dropped is already reversed).
   (def- drop-all ((c any) (ids (list i64))) -> any
@@ -1272,9 +1273,9 @@
       (cond ((null sq) s)
             ((eq (get sq 'state) 'running) (retire s id 'abort 0))
             ((or (eq (get sq 'state) 'waiting) (eq (get sq 'state) 'arriving))
-             (put (put (put (put (seq-put s (put sq 'state 'aborted)) 'waiting (remove (get s 'waiting) id))
-                            'waiting-back (remove (map-get-or s 'waiting-back nil) id))
-                       'arrivals (remove (get s 'arrivals) id))
+             (put (put (put (put (seq-put s (put sq 'state 'aborted)) 'waiting (remove (get s 'waiting) id nil))
+                            'waiting-back (remove (map-get-or s 'waiting-back nil) id nil))
+                       'arrivals (remove (get s 'arrivals) id nil))
                   'aborted (cons id (get s 'aborted))))
             (t s))))
 
@@ -1349,11 +1350,11 @@
   (def- plan-segs ((s any) (plan (list any)) (acc (list any))) -> (list any)
     (if (null plan)
       (reverse acc)
-      (let* ((sq (seq s (car (car plan)))) (ch (nth 1 (car plan))) (p0 (get sq 'ncomp)))
+      (let* ((sq (seq s (car (car plan)))) (p0 (get sq 'ncomp)) (p1 (fx+ p0 (nth 1 (car plan)))))
         (plan-segs s (cdr plan)
                    (cons (cons (get sq 'row)
-                               (cons p0 (cons (pv-slice (get sq 'toks) p0 (fx+ p0 ch))
-                                              (cons (fx= (fx+ p0 ch) (get sq 'len))
+                               (cons p0 (cons (pv-slice (get sq 'toks) p0 p1)
+                                              (cons (fx= p1 (get sq 'len))
                                                     (cons (get sq 'adapter)
                                                           (if (null (get (get s 'e) 'grammar)) nil (list (get sq 'constrained))))))))
                          acc)))))
@@ -1362,16 +1363,16 @@
   (def- ready-nodes ((c any) (ids (list i64)) (i i64) (ncomp i64)) -> (list any)
     (if (or (null ids) (fx> (fx* (fx+ i 1) 16) ncomp))
       (list c ids i)
-      (ready-nodes (if (get (rx-node c (car ids)) 'ready) c (rx-mark-ready c (car ids))) (cdr ids) (fx+ i 1) ncomp)))
+      (let ((id (car ids))) (ready-nodes (if (get (rx-node c id) 'ready) c (rx-mark-ready c id)) (cdr ids) (fx+ i 1) ncomp))))
 
   ;; Applies a finished step: advances computed counts, pending-node cursor in O(P) total, and appends sampled tokens.
   (def- absorb ((s any) (plan (list any)) (toks (list i64)) (lgs (list any)) (now i64)) -> any
     (if (null plan)
       s
       (let* ((id (car (car plan))) (ch (nth 1 (car plan))) (sq (seq s id))
-             (rem0 (fx- (get sq 'len) (get sq 'ncomp)))
-             (ncomp (fx+ (get sq 'ncomp) ch))
-             (want (fx= ncomp (get sq 'len)))
+             (ll (get sq 'len)) (nc0 (get sq 'ncomp)) (rem0 (fx- ll nc0))
+             (ncomp (fx+ nc0 ch))
+             (want (fx= ncomp ll))
              ;; Advance pending-node cursor only across newly completed 16-token blocks (O(P) total over all chunks).
              (done-nd (map-get-or sq 'nodes-ready nil))
              (rn (if done-nd
@@ -1379,7 +1380,7 @@
                    (ready-nodes (get s 'cache)
                                 (if (has sq 'pend-nodes) (get sq 'pend-nodes) (get sq 'nodes))
                                 (map-get-or sq 'pend-idx 0) ncomp)))
-             (s1 (put (if (and (fx= ch 1) (fx= rem0 1) (fx>= (get sq 'ncomp) (get sq 'plen)))
+             (s1 (put (if (and (fx= ch 1) (fx= rem0 1) (fx>= nc0 (get sq 'plen)))
                         (put s 'decode-tokens (fx+ (get s 'decode-tokens) 1))
                         (put s 'prefill-tokens (fx+ (get s 'prefill-tokens) ch)))
                       'cache (nth 0 rn)))
@@ -1388,7 +1389,7 @@
         (if (not want)
           (absorb (seq-put s1 sq1) (cdr plan) toks lgs now)
           (let* ((tk (car toks)) (gen (fx+ (get sq 'gen) 1))
-                 (sq2 (put (put (put (put (put sq1 'toks (pvec-push (get sq 'toks) tk)) 'len (fx+ (get sq 'len) 1)) 'gen gen)
+                 (sq2 (put (put (put (put (put sq1 'toks (pvec-push (get sq 'toks) tk)) 'len (fx+ ll 1)) 'gen gen)
                                 'out (cons tk (get sq 'out)))
                            't-first (if (fx= gen 1) now (get sq 't-first))))
                  (s2 (seq-put s1 (if (null lgs) sq2 (put sq2 'lgs (cons (car lgs) (get sq 'lgs)))))))
@@ -1399,8 +1400,8 @@
                     (cdr plan) (cdr toks) (if (null lgs) nil (cdr lgs)) now))))))
 
   ;; Logits rows 0..n-1 (w bytes each) of a downloaded logits image.
-  (def- lg-rows ((img str) (n i64) (w i64) (i i64) (acc (list any))) -> (list any)
-    (if (fx>= i n) (reverse acc) (lg-rows img n w (fx+ i 1) (cons (sub img (fx* i w) (fx* (fx+ i 1) w)) acc))))
+  (def- lg-rows ((img str) (n i64) (w i64) (off i64) (acc (list any))) -> (list any)
+    (if (fx<= n 0) (reverse acc) (lg-rows img (fx- n 1) w (fx+ off w) (cons (sub img off (fx+ off w)) acc))))
 
   ;; One scheduler iteration (activates arrivals, plans, runs the unified step, absorbs results). With 'trace the raw f32 logits row of every sampled token is kept in the sequence record ('lgs, newest first).
   (def sched-step! ((sess rt/RtSession) (s0 any)) -> any (!io !fs-ro !net !try)
@@ -1411,18 +1412,18 @@
            (s3 (nth 0 a)) (plan (reverse (nth 1 a))))
       (if (null plan)
         (put s3 'step (fx+ (get s3 'step) 1))
-        (let* ((toks (sv-step! sess (get s3 'e) (plan-segs s3 plan nil)))
-               (_chk (if (get s3 'check) (sv-check-err! sess (get s3 'e)) t))
+        (let* ((e (get s3 'e)) (toks (sv-step! sess e (plan-segs s3 plan nil)))
+               (_chk (if (get s3 'check) (sv-check-err! sess e) t))
                (t1 (sys-time-ns))
                (c (get s3 'cache))
                (used (fx- (get c 'nblocks) (get c 'nfree)))
                (lgs (if (get s3 'trace)
-                      (lg-rows (sv-logits-bytes! sess (get s3 'e)) (length toks) (fx* 4 (get (get (get s3 'e) 'cfg) 'vocab)) 0 nil)
+                      (lg-rows (sv-logits-bytes! sess e) (length toks) (fx* 4 (get (get e 'cfg) 'vocab)) 0 nil)
                       nil))
                (s4 (absorb s3 plan toks lgs t1)))
           (put (put (put (put s4 'step (fx+ (get s4 'step) 1)) 'steps (fx+ (get s4 'steps) 1))
                     'peak-used (_cu/imax used (get s4 'peak-used)))
-               'step-ns (cons (list (fx- t1 t0) (length plan) (isum (plan-chunks plan nil) 0)) (get s4 'step-ns)))))))
+               'step-ns (cons (list (fx- t1 t0) (length plan) (plan-chunks plan 0)) (get s4 'step-ns)))))))
   ;; Decode-first plan: one token per decoding sequence, then prefill chunks, then admissions: (s plan budget).
   (def- plan-decode-first! ((sess rt/RtSession) (s any)) -> (list any) (!io !net !try)
     (let* ((d (plan-decode! sess s (get s 'running) nil (map) (get s 'budget)))
@@ -1435,9 +1436,9 @@
       (let* ((p (plan-prefill s (get s 'running) nil (map) (get s 'budget)))
              (a (plan-admit! sess (nth 0 p) (get (nth 0 p) 'waiting) (nth 1 p) (nth 2 p))))
         (if (null (nth 1 a)) nil (list (put (nth 0 a) 'pf-run (fx+ (get (nth 0 a) 'pf-run) 1)) (nth 1 a) (nth 2 a))))))
-  ;; Chunk sizes of a plan.
-  (def- plan-chunks ((plan (list any)) (acc (list i64))) -> (list i64)
-    (if (null plan) acc (plan-chunks (cdr plan) (cons (nth 1 (car plan)) acc))))
+  ;; Total tokens in a plan.
+  (def- plan-chunks ((plan (list any)) (acc i64)) -> i64
+    (if (null plan) acc (plan-chunks (cdr plan) (fx+ acc (nth 1 (car plan))))))
 
   ;; Runs steps until idle (or max-steps): returns the final state; 'done holds ((id . tokens) ...).
   (def sched-run! ((sess rt/RtSession) (s any) (max-steps i64)) -> any (!io !fs-ro !net !try)
@@ -1490,9 +1491,9 @@
 
   ;; Block accounting: (free cached-nodes private-live total consistent).
   (def sched-stats ((s any)) -> (list any)
-    (let* ((c (get s 'cache)) (priv (private-blocks s (get s 'running) 0)))
-      (list (get c 'nfree) (rx-node-count c) priv (get c 'nblocks)
-            (fx= (fx+ (get c 'nfree) (fx+ (rx-node-count c) priv)) (get c 'nblocks)))))
+    (let* ((c (get s 'cache)) (priv (private-blocks s (get s 'running) 0)) (nn (rx-node-count c)))
+      (list (get c 'nfree) nn priv (get c 'nblocks)
+            (fx= (fx+ (get c 'nfree) (fx+ nn priv)) (get c 'nblocks)))))
   ;; Private (non-tree) blocks of the running sequences.
   (def- private-blocks ((s any) (ids (list any)) (acc i64)) -> i64
     (if (null ids) acc (let ((sq (seq s (car ids)))) (private-blocks s (cdr ids) (fx+ acc (fx- (get sq 'nb) (length (get sq 'nodes))))))))
@@ -1584,7 +1585,7 @@
   ;; Chunked prefill of one prompt from position p0 with rem remaining tokens.
   (def- prefill-one! ((sess rt/RtSession) (e any) (row i64) (prompt (list i64)) (rem i64) (p0 i64) (want bool)) -> i64 (!io !net !try)
     (let* ((ch (_cu/imin rem (get e 'tmax))) (last (fx= ch rem))
-           (r (sv-step! sess e (list (list row p0 (take prompt ch) (and last want))))))
+           (r (sv-step! sess e (list (list row p0 (take prompt ch nil) (and last want))))))
       (if last (if want (car r) -1) (prefill-one! sess e row (drop prompt ch) (fx- rem ch) (fx+ p0 ch) want))))
 
   ;; Static per-row block lists: row b owns blocks b*nb .. b*nb+nb-1.
@@ -1632,7 +1633,7 @@
         (split-out vals (drop vals (fx* bb (fx+ kk 2))) (fx+ kk 2) nil))))
   ;; Per-sequence emitted tokens from the packed out buffer and counts.
   (def- split-out ((vals (list i64)) (ns (list i64)) (w i64) (acc (list any))) -> (list any)
-    (if (null ns) (reverse acc) (split-out (drop vals w) (cdr ns) w (cons (take vals (car ns)) acc))))
+    (if (null ns) (reverse acc) (split-out (drop vals w) (cdr ns) w (cons (take vals (car ns) nil) acc))))
 
   ;; Builds an O(1) lookup set map when stop has > 4 fixnums, else keeps stop for exact index-of scan.
   (def- stop-index ((stop any)) -> any
@@ -1691,7 +1692,7 @@
     (if (null ids) t (progn (sv-set-i32! sess (get sp 'active) (car ids) (list 0)) (deactivate! sess sp (cdr ids)))))
   ;; Reverses each sequence state's accumulated tokens once and truncates at max-new / first stop token.
   (def- st-trunc-all ((sts (list any)) (max-new i64) (si any) (acc (list any))) -> (list any)
-    (if (null sts) (reverse acc) (st-trunc-all (cdr sts) max-new si (cons (trunc-stop (take (reverse (car (car sts))) max-new) si nil) acc))))
+    (if (null sts) (reverse acc) (st-trunc-all (cdr sts) max-new si (cons (trunc-stop (take (reverse (car (car sts))) max-new nil) si nil) acc))))
   ;; Keeps tokens up to and including the first stop token in si.
   (def- trunc-stop ((o (list i64)) (si any) (acc (list i64))) -> (list i64)
     (cond ((null o) (reverse acc))
