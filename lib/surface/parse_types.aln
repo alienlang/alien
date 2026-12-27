@@ -784,7 +784,7 @@
                (p-fail ps1 "refinement types are not allowed inside a liftable loop body in v1")
                (p-let* ((vi (parse-ident-text (ps-next ps1)))
                         (ps2 (ps-expect-kw (at vi 8) "where"))
-                        (rp (funcall expr-fn ps2))
+                        (rp (funcall expr-fn ps2 (at vi 0)))
                         (ps3 (ps-expect (at rp 1) 'rparen "expected ')' after refinement predicate")))
                  (let* ((ven (mk-sym (at vi 0) (at vi 2) (at vi 3) (at vi 4) (at vi 5) "" "" nil nil))
                         (en (mk-list (list en0 ven (at rp 0)) l0 c0 (ps-line ps3) (ps-col ps3) "" "" lead nil)))
@@ -796,7 +796,7 @@
                ((not allow-ret-refine)
                 (p-fail ps1 "return refinement (T where pred) is only valid after '->' in function headers; use (T as v where pred)"))
                (t
-                (p-let* ((rp (funcall expr-fn (ps-next ps1)))
+                (p-let* ((rp (funcall expr-fn (ps-next ps1) "result"))
                          (ps2 (ps-expect (at rp 1) 'rparen "expected ')' after return refinement predicate")))
                   (let ((en (mk-list (list en0 (at rp 0)) l0 c0 (ps-line ps2) (ps-col ps2) "" "" lead nil)))
                     (vec en (vec 'refine ty0) ps2))))))

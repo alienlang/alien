@@ -693,7 +693,7 @@
         (t (prescan-skip-pred (pt/ps-next ps) depth)))))
 
   ;; Prescan callback satisfying parse_types expr-fn signature.
-  (def- prescan-expr-cb ((ps any)) -> any
+  (def- prescan-expr-cb ((ps any) (_binder str)) -> any
     (prescan-skip-pred ps 0))
 
   ;; Skips sexp(...) and an optional trailing ';' without consuming the following declaration.

@@ -54,11 +54,12 @@
       (pt/p-fail-at l0 c0 "loop recursive call must be in tail position")
       nil))
 
-  ;; Builds an expr-fn callback (ps -> #(emit-node ps1)) with scope 'other so loops inside type predicates fail cleanly.
+  ;; Builds an expr-fn callback ((ps binder) -> #(emit-node ps1)) with scope 'other so loops inside type
+  ;; predicates fail cleanly; the refinement binder shadows constants and outer declarations in its predicate.
   (def make-expr-cb ((env any)) -> any
     (let ((pred-env (pl/env-with-scope env 'other)))
-      (lambda ((ps0 any))
-        (p-let* ((:try r (parse-expr ps0 pred-env (pl/acc-empty (map) (map)) nil))
+      (lambda ((ps0 any) (binder str))
+        (p-let* ((:try r (parse-expr ps0 (pl/env-bind pred-env binder nil nil nil) (pl/acc-empty (map) (map)) nil))
                  (:try en (pl/pnode->emit (at r 0))))
           (vec en (at r 1))))))
 
