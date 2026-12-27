@@ -1,0 +1,643 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; Compare native Alien calls on Linux and Win64, then exercise the Microsoft x64 C ABI in both directions.
+;;; WINE, WIN64_AS, LLD_LINK and WIN64_LINK override wine, x86_64-w64-mingw32-as, and the two link commands.
+;;; WIN64_IMPORT_LIBS lists the kernel32, ws2_32, bcrypt, synchronization and msvcrt import libraries. When it is unset,
+;;; WIN64_CC, or else x86_64-w64-mingw32-gcc, locates them.
+;;; The optional WIN64_LINK wrapper takes OBJ EXE [other linker arguments]. LLD_LINK also links the DLL.
+;;; Every host compiles and checks the Win64 objects. Only assembling, linking and running them needs Windows tools.
+;;; A missing tool is a visible skip. It is fatal with --no-skip, WIN64_REQUIRE_LIVE=1, WIN64_REQUIRE_WINE=1,
+;;; ALIEN_REQUIRE_WINE=1, or ALIEN_NO_SKIP=1 unless CI is exactly "true". Hosted Linux CI sets both but has no Wine.
+;;; An override that names no executable always fails, and so does a WIN64_CC that is needed but finds no libraries.
+;;; All programs share one Wine prefix: the caller's WINEPREFIX, else a private one whose server is stopped at the end.
+;;; A full live run takes about 5 seconds with a new prefix.
+
+(import sh :as sh)
+(import str :as s)
+(import fixtures.win64_abi_register_guard :only (register-guard-source))
+(import mt_test_helpers :only (env-or first-exe list-has-str-p mingw-import-libs rd-u16 rd-u32 tally3-check tally3-skip tmp-base))
+
+;; Arity is a prefix of this signature. Floating values use exact but different fractions and signs.
+(def- arguments ()
+  (list (list "i64" -1001) (list "f64" 2.125) (list "i64" 3003) (list "f32" -4.25)
+        (list "i64" -5005) (list "f64" 6.625) (list "i64" 7007) (list "f32" -8.75)
+        (list "i64" -9009) (list "f64" 10.125) (list "i64" 11011) (list "f32" -12.5)
+        (list "i64" -13013) (list "f64" 14.875) (list "i64" 15015) (list "f32" -16.25)))
+
+;; Narrow integers and floats in every register position and on the stack, at the edges of their ranges.
+(def- narrow-arguments ()
+  (list (list "i32" -1001) (list "u32" 4294967295) (list "i32" 2147483647) (list "u32" 2147483648)
+        (list "i32" -2147483648) (list "u32" 4000000001) (list "f32" -8.75) (list "i32" -7) (list "u32" 9)))
+
+;; Cover every prefix, a second 16-argument case with the register banks reversed, and the narrow arguments.
+(def- cases () (list 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18))
+
+;; Use the same prefix for each caller and its independently lowered callee.
+(def- prefix (n xs)
+  (if (= n 0) nil (cons (car xs) (prefix (- n 1) (cdr xs)))))
+
+;; Apply a pure source generator to each of the signature or return rows.
+(def- map-list (f xs)
+  (if (null xs) nil (cons (funcall f (car xs)) (map-list f (cdr xs)))))
+
+;; Give the reversed and narrow signatures independent symbols and test labels.
+(def- case-id (n) (cond ((= n 17) "16_rev") ((= n 18) "narrow") (t (str n))))
+
+;; Rotate the mixed signature to also exercise XMM0/XMM2 and RDX/R9.
+(def- case-args (n)
+  (let ((args (arguments)))
+    (cond ((= n 17) (append (cdr args) (list (car args)))) ((= n 18) (narrow-arguments)) (t (prefix n args)))))
+
+;; True for the types passed in an XMM register.
+(def- float-type-p (ty) (or (equal ty "f32") (equal ty "f64")))
+
+;; True for the types that define only the low 32 bits of their register or stack slot.
+(def- narrow-type-p (ty) (list-has-str-p (list "i32" "u32" "f32") ty))
+
+;; A distinct result per signature catches a call to the wrong symbol.
+(def- answer (n) (str (+ 100 n)))
+
+;; Use i64 and f64 in Alien bodies. The FFI signature supplies the narrow conversions at the C boundary.
+(def- parameters (args slot foreign)
+  (if (null args) ""
+    (let* ((ty (nth 0 (car args))) (body-ty (cond (foreign ty) ((float-type-p ty) "f64") (t "i64"))))
+      (cat "(p" (str slot) " " body-ty ")" (parameters (cdr args) (+ slot 1) foreign)))))
+
+;; Test each argument individually, since a sum cannot distinguish permutations.
+(def- comparisons (args slot)
+  (if (null args) ""
+    (let ((op (if (float-type-p (nth 0 (car args))) "f64=" "fx=")))
+      (cat " (" op " p" (str slot) " " (str (nth 1 (car args))) ")" (comparisons (cdr args) (+ slot 1))))))
+
+;; Emit native definitions, and place the same signature on exports in DLL mode.
+(def- native-definition (n args dll)
+  (let ((id (case-id n)))
+    (cat "(def probe-" id " (" (parameters args 0 nil) ") -> i64 "
+         (if (= n 0) (answer n) (cat "(if (and" (comparisons args 0) ") " (answer n) " -1)")) ")\n"
+         (if dll (cat "(export-c \"alien_probe_" id "\" probe-" id " (" (parameters args 0 t) ") -> i64)\n") ""))))
+
+;; A common result format makes exit status and every assertion observable by the runner.
+(def- reporter ()
+  (cat "(def report ((label str) (ok bool)) !io\n"
+       "  (print (cat (if ok \"PASS \" \"FAIL \") label)))\n"))
+
+;; Exercise multi-value returns through the Alien convention and verify signed zero and a quiet NaN bitwise.
+(def- native-returns ()
+  (cat "(def returns ((n i64) (f f64)) -> (values i64 f64 i64) (values (fx- 0 n) f (fx+ n 1)))\n"
+       "(def return-tests () !io\n"
+       "  (bind ((a i64) (b f64) (c i64)) (returns 149 -0.0)\n"
+       "    (report \"native-values\" (and (= a -149) (= c 150) (= (f64->bits b) 9223372036854775808))))\n"
+       "  (bind ((a i64) (b f64) (c i64)) (returns 271 (bits->f64 9221120237041095220))\n"
+       "    (report \"native-nan\" (and (= a -271) (= c 272) (= (f64->bits b) 9221120237041095220)))))\n"))
+
+;; Source text of a case's arguments, each after a space.
+(def- call-values (n) (apply cat (map-list (lambda (a) (cat " " (str (nth 1 a)))) (case-args n))))
+
+;; Emit a call with the exact number of arguments and check the returned arity marker.
+(def- alien-call (prefix n)
+  (cat "  (report \"" prefix (case-id n) "\" (= (" prefix (case-id n) (call-values n) ") " (answer n) "))\n"))
+
+;; The alternate closure has the same signature and checks the same arguments.
+(def- alternate-definition (n)
+  (let* ((id (case-id n)) (args (case-args n)) (want (cat "-" (answer n))))
+    (cat "(def alt-" id " (" (parameters args 0 nil) ") -> i64 "
+         (if (= n 0) want (cat "(if (and" (comparisons args 0) ") " want " -1)")) ")\n")))
+
+;; Load the callee from the given slot to force a real indirect Alien call.
+(def- native-closure-call (n)
+  (let ((id (case-id n)))
+    (cat "  (report (cat \"closure-" id "-\" (str slot)) (= (funcall (at (vec probe-" id " alt-" id ") slot)" (call-values n)
+         ") (if (fx= slot 0) " (answer n) " -" (answer n) ")))\n")))
+
+;; Generate the native parity program once for both targets.
+(def- native-source ()
+  (cat (reporter) (native-returns)
+       (apply cat (map-list (lambda (n) (native-definition n (case-args n) nil)) (cases)))
+       (apply cat (map-list alternate-definition (cases)))
+       ";; Call every closure in this slot, then in the next. The recursion hides the slot from constant folding.\n"
+       "(def closure-tests ((slot i64)) (!io !dyn)\n"
+       (apply cat (map-list native-closure-call (cases)))
+       "  (if (fx= slot 1) nil (closure-tests (fx+ slot 1))))\n"
+       "(def main () (!io !dyn)\n"
+       (apply cat (map-list (lambda (n) (alien-call "probe-" n)) (cases)))
+       "  (closure-tests 0)\n  (return-tests)\n  0)\n"))
+
+;; Include poison in the upper integer return bits where the ABI leaves them unspecified.
+;; Each row gives FFI type, raw RAX/XMM0 bits, and the resulting Alien value (or floating-point bit pattern).
+(def- scalar-returns ()
+  (list (list "i8" "0x123456789abcde80" "-128")
+        (list "u8" "0x123456789abcdeff" "255")
+        (list "i16" "0x123456789abc8000" "-32768")
+        (list "u16" "0x123456789abcffff" "65535")
+        (list "i32" "0x1234567880000000" "-2147483648")
+        (list "u32" "0x12345678ffffffff" "4294967295")
+        (list "i64" "0x8000000000000000" "-9223372036854775808")
+        (list "f32" "0x80000000" "2147483648")
+        (list "f64" "0x8000000000000000" "9223372036854775808")
+        (list "finite32" "0x3fd00000" "1070596096")
+        (list "finite64" "0xc033400000000000" "13849483647838584832")
+        (list "nan32" "0x7fc12345" "2143363909")
+        (list "nan64" "0x7ff8000000001234" "9221120237041095220")))
+
+;; The narrow rows belong to call-c-fn; direct C export starts at i32.
+(def- exported-returns () (cdr (cdr (cdr (cdr (scalar-returns))))))
+
+;; Finite and NaN cases share the usual floating ABI types.
+(def- scalar-type (name)
+  (cond ((or (equal name "nan32") (equal name "finite32")) "f32")
+    ((or (equal name "nan64") (equal name "finite64")) "f64") (t name)))
+
+;; Test narrow returns through call-c-fn, whose type grammar supports 8- and 16-bit widths.
+(def- indirect-return (name)
+  (list-has-str-p (list "i8" "u8" "i16" "u16") name))
+
+;; Declare a directly imported C function or an address factory for the narrow cases.
+(def- return-declaration (row)
+  (let ((name (nth 0 row)))
+    (cat "(extern-c ret-" name " \"abi_" name (if (indirect-return name) "_addr" "")
+         "\" () -> " (if (indirect-return name) "c-ptr" (scalar-type name)) ")\n")))
+
+;; Verify the narrow extension or floating payload with the full observable Alien value.
+(def- return-call (row)
+  (let* ((name (nth 0 row)) (ty (scalar-type name))
+         (call (if (indirect-return name) (cat "(call-c-fn (c-fn () -> " ty ") (ret-" name "))") (cat "(ret-" name ")")))
+         (value (cond ((equal ty "f32") (cat "(f64->f32-bits " call ")"))
+                      ((equal ty "f64") (cat "(f64->bits " call ")")) (t call))))
+    (cat "  (report \"return-" name "\" (= " value " " (nth 2 row) "))\n")))
+
+;; Every foreign callee overwrites its home and stack-argument slots and all volatile registers. Two identical
+;; 16-argument calls must agree, and heap, integer and eight float locals must survive both.
+(def- foreign-source ()
+  (cat (reporter)
+       (apply cat (map-list (lambda (n)
+                         (cat "(extern-c foreign-" (case-id n) " \"abi_probe_" (case-id n) "\" ("
+                              (parameters (case-args n) 0 t) ") -> i64)\n"))
+                       (cases)))
+       (apply cat (map-list return-declaration (scalar-returns)))
+       "(extern-c ptr-echo \"abi_ptr\" ((p c-ptr)) -> c-ptr)\n"
+       "(def main () (!io !ffi)\n"
+       (apply cat (map-list (lambda (n) (alien-call "foreign-" n)) (cases)))
+       (apply cat (map-list return-call (scalar-returns)))
+       "  (let* ((p (ffi-alloc-buf 16)) (q (ptr-echo p)))\n"
+       "    (ffi-write-i64 p 0 -1234567)\n"
+       "    (report \"return-pointer\" (and (= p q) (= (ffi-read-i64 q 0) -1234567)))\n"
+       "    (ffi-free-buf p 16))\n"
+       "  (let* ((seed (foreign-0)) (text (cat \"live:\" (str seed))) (v (vec seed -12 77))\n"
+       "         (z (ret-f64)) (f0 (f64+ z 0.5)) (f1 (f64+ z 1.5)) (f2 (f64+ z 2.5)) (f3 (f64+ z 3.5))\n"
+       "         (f4 (f64+ z 4.5)) (f5 (f64+ z 5.5)) (f6 (f64+ z 6.5)) (f7 (f64+ z 7.5))\n"
+       "         (r (foreign-16" (call-values 16) "))\n"
+       "         (again (foreign-16" (call-values 16) ")))\n"
+       "    (report \"home-space\" (and (= r 116) (= again 116) (= seed 100) (equal text \"live:100\")\n"
+       "                                (equal v (vec 100 -12 77))))\n"
+       "    (report \"live-floats\" (and (f64= f0 0.5) (f64= f1 1.5) (f64= f2 2.5) (f64= f3 3.5)\n"
+       "                                 (f64= f4 4.5) (f64= f5 5.5) (f64= f6 6.5) (f64= f7 7.5))))\n"
+       "  0)\n"))
+
+;; Return a DLL export result for each simple edge and leave narrow cases to the indirect caller.
+(def- dll-return (row)
+  (let* ((name (nth 0 row)) (ty (scalar-type name))
+         (fp (float-type-p ty))
+         (value (cond ((equal ty "f32") (cat "(f32-bits->f64 " (nth 2 row) ")"))
+                      ((equal ty "f64") (cat "(bits->f64 " (nth 2 row) ")")) (t (nth 2 row)))))
+    (cat "(def ret-" name " () -> " (if fp "f64" "int") " " value ")\n"
+         "(export-c \"alien_" name "\" ret-" name " () -> " ty ")\n")))
+
+;; A non-tail recursion with a captured closure exercises nested activation records and a nonlocal throw.
+;; The xmm exports run a host routine that overwrites XMM6 to XMM15 below the trampoline, so only the trampoline's own
+;; save and restore can bring back the caller's values, on return and on the :on-error path.
+(def- dll-source ()
+  (cat (apply cat (map-list (lambda (n) (native-definition n (case-args n) t)) (cases)))
+       (apply cat (map-list dll-return (exported-returns)))
+       "(def ptr-id ((p int)) -> int p)\n"
+       "(export-c \"alien_ptr\" ptr-id ((p c-ptr)) -> c-ptr)\n"
+       "(def descend ((n i64) (throws bool)) -> i64 !try\n"
+       "  (if (= n 0) (if throws (error \"abi throw\") 91) (fx+ 1 (descend (fx- n 1) throws))))\n"
+       "(def nested () -> i64 !try (descend 32 nil))\n"
+       "(def closure ((seed i64)) -> i64 !dyn\n"
+       "  (let ((fs (vec (lambda ((n i64)) -> i64 (fx- n seed)) (lambda ((n i64)) -> i64 (fx+ 91 (fx+ n seed)))))) (funcall (at fs (fxand seed 1)) 31)))\n"
+       "(def caught () -> i64 !try\n"
+       "  (let ((r (xa-try (lambda () (descend 32 t)))))\n"
+       "    (if (and (eq (at r 0) 'err) (equal (at r 1) \"abi throw\")) 123 -1)))\n"
+       "(def uncaught () -> i64 !try (descend 32 t))\n"
+       "(def dirty ((writer int)) -> i64 !ffi (call-c-fn (c-fn () -> i64) writer))\n"
+       "(def dirty-throw ((writer int)) -> i64 (!ffi !try) (if (= (dirty writer) 123) (error \"abi throw\") 0))\n"
+       "(def compare-i32 ((a int) (b int)) -> i64 !ffi\n"
+       "  (let ((x (ffi-read-i32 a 0)) (y (ffi-read-i32 b 0))) (cond ((< x y) -1) ((> x y) 1) (t 0))))\n"
+       "(export-c \"alien_nested\" nested () -> i64)\n"
+       "(export-c \"alien_closure\" closure ((seed i64)) -> i64)\n"
+       "(export-c \"alien_caught\" caught () -> i64)\n"
+       "(export-c \"alien_uncaught\" uncaught () -> i64 :on-error -99)\n"
+       "(export-c \"alien_xmm_return\" dirty ((writer c-ptr)) -> i64)\n"
+       "(export-c \"alien_xmm_error\" dirty-throw ((writer c-ptr)) -> i64 :on-error -98)\n"
+       "(export-c \"alien_compare\" compare-i32 ((a c-ptr) (b c-ptr)) -> i32)\n"))
+
+;; Use Win64 positional registers and one eight-byte slot per stack argument.
+(def- win-slot (slot fp entry)
+  (if (< slot 4)
+    (if fp (cat "xmm" (str slot)) (nth slot (list "rcx" "rdx" "r8" "r9")))
+    (cat "[rsp+" (str (+ (* slot 8) (if entry 8 0))) "]")))
+
+;; Encode the reference bits before writing assembly, independently of the Alien binaries being tested.
+(def- argument-bits (ty value)
+  (str (cond ((equal ty "f32") (f64->f32-bits value)) ((equal ty "f64") (f64->bits value)) (t value))))
+
+;; Copy a whole register or stack slot into RAX and compare only the bits that the type defines.
+(def- asm-compare-args (args slot fail)
+  (if (null args) ""
+    (let* ((ty (nth 0 (car args))) (fp (float-type-p ty)))
+      (cat "  mov r10d, " (str (+ 1 slot)) "\n"
+           (if (and fp (< slot 4)) "  movq rax, " "  mov rax, ") (win-slot slot fp t) "\n"
+           "  movabs r11, " (argument-bits ty (nth 1 (car args))) "\n"
+           (if (narrow-type-p ty) "  cmp eax, r11d\n" "  cmp rax, r11\n")
+           "  jne " fail "\n" (asm-compare-args (cdr args) (+ slot 1) fail)))))
+
+;; The callee owns the four home slots and every incoming stack-argument slot. Overwrite slots [slot, end).
+(def- asm-clobber-slots (slot end)
+  (if (>= slot end) ""
+    (cat "  mov qword ptr [rsp+" (str (+ 8 (* 8 slot))) "], " (str (- -11 slot)) "\n"
+         (asm-clobber-slots (+ slot 1) end))))
+
+;; At ABI entry, assert RSP%16=8 and DF=0, then overwrite the caller's argument area and all volatile registers.
+(def- asm-foreign (n)
+  (let* ((name (cat "abi_probe_" (case-id n))) (fail (cat ".Lbad_" (str n))) (nargs (len (case-args n))))
+    (cat ".globl " name "\n" name ":\n"
+         "  mov r10d, 30\n  mov rax, rsp\n  and eax, 15\n  cmp eax, 8\n  jne " fail "\n"
+         "  mov r10d, 31\n  pushfq\n  pop rax\n  test eax, 1024\n  jnz " fail "\n"
+         (asm-compare-args (case-args n) 0 fail)
+         (asm-clobber-slots 0 (if (< nargs 4) 4 nargs))
+         "  .irp r,rcx,rdx,r8,r9,r10,r11\n    mov \\r, -77\n  .endr\n"
+         "  .irp x,0,1,2,3,4,5\n    pcmpeqd xmm\\x, xmm\\x\n  .endr\n"
+         "  mov eax, " (answer n) "\n  ret\n" fail ":\n  cld\n  mov eax, r10d\n  neg eax\n  cdqe\n  ret\n")))
+
+;; Inject raw return bits, bypassing the assembler's floating literal conversion.
+(def- asm-return (row)
+  (let* ((name (cat "abi_" (nth 0 row))) (ty (scalar-type (nth 0 row))))
+    (cat ".globl " name "\n" name ":\n  movabs rax, " (nth 1 row) "\n"
+         (cond ((equal ty "f32") "  movd xmm0, eax\n") ((equal ty "f64") "  movq xmm0, rax\n") (t ""))
+         "  ret\n"
+         (if (indirect-return (nth 0 row))
+           (cat ".globl " name "_addr\n" name "_addr:\n  lea rax, [rip+" name "]\n  ret\n") ""))))
+
+;; Build the external probes independently of the Alien compiler.
+(def- foreign-assembly ()
+  (cat ".intel_syntax noprefix\n.text\n" (apply cat (map-list asm-foreign (cases)))
+       (apply cat (map-list asm-return (scalar-returns)))
+       ".globl abi_ptr\nabi_ptr:\n  mov rax, rcx\n  ret\n"))
+
+;; Populate only the selected argument register for each slot, or write the stack slot. The upper half of a narrow
+;; argument is undefined, so fill it with a pattern that the callee must ignore.
+(def- asm-set-args (args slot)
+  (if (null args) ""
+    (let* ((ty (nth 0 (car args))) (fp (float-type-p ty)) (bits (argument-bits ty (nth 1 (car args)))))
+      (cat (if (narrow-type-p ty)
+             (cat "  mov eax, " bits "\n  movabs r11, 0xdeadbeef00000000\n  or rax, r11\n")
+             (cat "  movabs rax, " bits "\n"))
+           (if (and fp (< slot 4)) "  movq " "  mov ") (win-slot slot fp nil) ", rax\n"
+           (asm-set-args (cdr args) (+ slot 1))))))
+
+;; Record the expected C-host result and emit a name only after the comparison succeeds.
+(def- asm-report (name want)
+  (cat "  movabs r10, " want "\n  cmp rax, r10\n  jne 1f\n"
+       "  lea rcx, [rip+2f]\n  call puts\n  jmp 1f\n2: .asciz \"PASS " name "\"\n1:\n"))
+
+;; Poison unused argument registers so misplaced arguments cannot succeed by retaining old values.
+(def- asm-host-call (n)
+  (cat "  mov ecx, -17\n  mov edx, -18\n  mov r8d, -19\n  mov r9d, -20\n"
+       "  pxor xmm0, xmm0\n  pxor xmm1, xmm1\n  pxor xmm2, xmm2\n  pxor xmm3, xmm3\n"
+       (asm-set-args (case-args n) 0) "  call alien_probe_" (case-id n) "\n"
+       (asm-report (cat "export-" (case-id n)) (answer n))))
+
+;; Compare only the ABI-defined return width for i32/u32/f32. The full width matters for i64/f64.
+(def- asm-host-return (row)
+  (let* ((name (nth 0 row))
+         (ty (scalar-type name)))
+    (cat "  call alien_"
+      name
+      "\n"
+      (cond ((equal ty "f32") "  movd eax, xmm0\n") ((equal ty "f64") "  movq rax, xmm0\n")
+            ((or (equal ty "i32") (equal ty "u32")) "  mov eax, eax\n") (t ""))
+      (asm-report (cat "export-" name)
+        (cond
+          ((equal ty "i32") "0x80000000")
+          ((equal ty "u32") "0xffffffff")
+          (t (nth 1 row)))))))
+
+;; Call the DLL from a freestanding host, including a CRT qsort that calls back into its Alien comparator.
+(def- host-assembly ()
+  (cat ".intel_syntax noprefix\n.text\n.globl main\nmain:\n"
+       "  sub rsp, 136\n  call alien_lib_init\n  test eax, eax\n  jnz 3f\n"
+       (apply cat (map-list asm-host-call (cases)))
+       (apply cat (map-list asm-host-return (exported-returns)))
+       "  lea rcx, [rip+sort_values]\n  call alien_ptr\n  lea r10, [rip+sort_values]\n  sub rax, r10\n"
+       (asm-report "export-pointer" "0")
+       "  lea rcx, [rip+alien_nested]\n  xor edx, edx\n  mov r8d, 123\n  call abi_guard\n" (asm-report "saved-nested" "0")
+       "  lea rcx, [rip+alien_closure]\n  mov edx, 1\n  mov r8d, 123\n  call abi_guard\n" (asm-report "saved-closure" "0")
+       "  lea rcx, [rip+alien_caught]\n  xor edx, edx\n  mov r8d, 123\n  call abi_guard\n" (asm-report "saved-caught" "0")
+       "  lea rcx, [rip+alien_uncaught]\n  xor edx, edx\n  mov r8, -99\n  call abi_guard\n" (asm-report "saved-uncaught" "0")
+       "  lea rcx, [rip+alien_xmm_return]\n  lea rdx, [rip+dirty_xmm]\n  mov r8d, 123\n  call abi_guard\n"
+       (asm-report "saved-xmm-return" "0")
+       "  lea rcx, [rip+alien_xmm_error]\n  lea rdx, [rip+dirty_xmm]\n  mov r8, -98\n  call abi_guard\n"
+       (asm-report "saved-xmm-error" "0")
+       "  lea rcx, [rip+abi_clobber]\n  xor edx, edx\n  mov r8d, 123\n  call abi_guard\n" (asm-report "saved-negative" "7")
+       "  lea rcx, [rip+sort_values]\n  mov edx, 8\n  mov r8d, 4\n  lea r9, [rip+alien_compare]\n  call qsort\n"
+       "  lea r10, [rip+sort_values]\n  lea r11, [rip+sort_expected]\n  xor eax, eax\n"
+       "4: mov edx, [r10+rax*4]\n  cmp edx, [r11+rax*4]\n  jne 5f\n  inc eax\n  cmp eax, 8\n  jne 4b\n"
+       (asm-report "qsort-callback" "8") "5:\n"
+       "  call alien_lib_shutdown\n  xor ecx, ecx\n  call exit\n3: mov ecx, 1\n  call exit\n"
+       "# Write every nonvolatile XMM register, as Alien code may do inside an export.\n"
+       "dirty_xmm:\n  .irp x,6,7,8,9,10,11,12,13,14,15\n    pcmpeqd xmm\\x, xmm\\x\n  .endr\n  mov eax, 123\n  ret\n"
+       ".data\n.p2align 2\nsort_values: .long 7, -3, 0, 2147483647, -2147483648, 7, -1, 42\n"
+       "sort_expected: .long -2147483648, -3, -1, 0, 7, 7, 42, 2147483647\n"))
+
+;; Windows artifacts at one level share a private directory, so Windows finds exactly its matching DLL.
+(def- write-inputs (dir) !fs
+  (write-file (cat dir "/native.aln") (native-source))
+  (write-file (cat dir "/foreign.aln") (foreign-source))
+  (write-file (cat dir "/dll.aln") (dll-source))
+  (write-file (cat dir "/leaf.s") (foreign-assembly))
+  (write-file (cat dir "/guard.s") (register-guard-source))
+  (write-file (cat dir "/host.s") (host-assembly)))
+
+;; Missing optional tools cause a named skip. A tool that runs and fails is a failed check.
+(def- tool (env-name name) (!exec !fs-ro)
+  (let ((override (env-or env-name "")))
+    (if (equal override "")
+      (first-exe (list (sh/which name)))
+      (first-exe (list override (sh/which override))))))
+
+;; Names of the tool overrides that are set but name no executable. They must not fall back to another tool or skip.
+(def- bad-overrides (names) (!exec !fs-ro)
+  (cond ((null names) nil)
+    ((or (equal (env-or (car names) "") "") (not (equal (tool (car names) "") ""))) (bad-overrides (cdr names)))
+    (t (cons (car names) (bad-overrides (cdr names))))))
+
+;; True when WIN64_CC is set and has to locate the import libraries.
+(def- compiler-override-p () !exec
+  (and (not (equal (env-or "WIN64_CC" "") "")) (equal (env-or "WIN64_IMPORT_LIBS" "") "")))
+
+;; Split an explicit library list, or discover standard MinGW libraries with its compiler driver.
+(def- windows-libraries () (!exec !fs-ro)
+  (let ((override (env-or "WIN64_IMPORT_LIBS" "")))
+    (if (equal override "")
+      (mingw-import-libs (tool "WIN64_CC" "x86_64-w64-mingw32-gcc")
+        (list "kernel32" "ws2_32" "bcrypt" "synchronization" "msvcrt") nil)
+      (s/split-ws override))))
+
+;; Print bounded command diagnostics on failure. Windows builds and execution use a private tool deadline.
+(def- checked-command (label cmd) (!io !exec)
+  (let ((r (sh/exec-cmd (append (list "timeout" "90") cmd) "")))
+    (if (= (at r 0) 0) t
+      (progn (print (cat label " rc=" (str (at r 0)) "\n" (at r 1) (at r 2))) nil))))
+
+;; Report each expected record so one broken slot does not hide later results.
+(def- report-records (st label records names) !io
+  (if (null names) st
+    (let* ((name (car names)) (ok (list-has-str-p records (cat "PASS " name))))
+      (report-records (tally3-check st (cat label " " name) ok) label records (cdr names)))))
+
+;; Only exact PASS records count, and the process must also exit normally.
+(def- report-run (st label r names linux) (!io !exec !fs !fs-ro)
+  (let* ((lines (s/split-lines (s/replace-all (at r 1) "\r" "")))
+         (records (if (and linux (equal (car (reverse lines)) "0")) (reverse (cdr (reverse lines))) lines))
+         (want (map-list (lambda (name) (cat "PASS " name)) names))
+         (ok (and (= (at r 0) 0) (equal records want)))
+         (st (tally3-check st (cat label " exit and complete output") ok)))
+    (if ok nil (print (cat "    rc=" (str (at r 0)) "\n" (at r 1) (at r 2))))
+    (report-records st label records names)))
+
+;; Native records appear in the same order on both platforms.
+(def- native-names ()
+  (append (map-list (lambda (n) (cat "probe-" (case-id n))) (cases))
+    (append (map-list (lambda (n) (cat "closure-" (case-id n) "-0")) (cases))
+      (append (map-list (lambda (n) (cat "closure-" (case-id n) "-1")) (cases)) (list "native-values" "native-nan")))))
+
+;; List the Alien-to-C and DLL-to-host records for exact output verification.
+(def- foreign-names ()
+  (append (map-list (lambda (n) (cat "foreign-" (case-id n))) (cases))
+    (append (map-list (lambda (row) (cat "return-" (nth 0 row))) (scalar-returns)) (list "return-pointer" "home-space" "live-floats"))))
+
+;; The host runs its independent register checks even if an earlier arity reports an unexpected result.
+(def- host-names ()
+  (append (map-list (lambda (n) (cat "export-" (case-id n))) (cases))
+    (append (map-list (lambda (row) (cat "export-" (nth 0 row)))
+              (exported-returns))
+      (list "export-pointer" "saved-nested" "saved-closure" "saved-caught" "saved-uncaught" "saved-xmm-return"
+        "saved-xmm-error" "saved-negative" "qsort-callback"))))
+
+;; Link an EXE via the configured wrapper or lld's Win64 entry point.
+(def- link-exe (tools obj exe extra) (!io !exec)
+  (let ((wrapper (get tools "wrapper")) (rest (append extra (get tools "libs"))))
+    (checked-command (cat "link " exe)
+      (if (equal wrapper "")
+        (append (list (get tools "lld") "/nologo" "/subsystem:console" "/entry:main" "/nodefaultlib" (cat "/out:" exe) obj)
+          rest)
+        (append (list wrapper obj exe) rest)))))
+
+;; Assemble dir/name.s into dir/name.obj without the Alien compiler.
+(def- assemble (tools label dir name) (!io !exec)
+  (checked-command label (list (get tools "assembler") "-o" (cat dir "/" name ".obj") (cat dir "/" name ".s"))))
+
+;; Contents of path, or "" when the command that should have written it did not.
+(def- read-output (path) !fs-ro (if (sh/file-p path) (read-file path) ""))
+
+;; True when size bytes at offset lie in b after the first start bytes. An empty range needs no offset.
+(def- range-p (b start offset size) (or (= size 0) (and (>= offset start) (<= (+ offset size) (len b)))))
+
+;; True when the payload and relocations of the section header at h, and of the n - 1 headers after it, lie in b behind
+;; the section table that ends at start. Uninitialized data (flag 0x80) has a size but no payload. With flag 0x01000000
+;; the 16-bit relocation count is saturated and the first relocation holds the real one. A section of size 0 has nothing
+;; to relocate, so its count must be 0, which also rules out the flag.
+(def- coff-sections-p (b h n start)
+  (or (= n 0)
+      (let* ((flags (rd-u32 b (+ h 36))) (size (rd-u32 b (+ h 16))) (relocs (rd-u32 b (+ h 24)))
+             (count (rd-u16 b (+ h 32))))
+        (and (or (> size 0) (= count 0))
+             (or (not (= (fxand flags 128) 0)) (range-p b start (rd-u32 b (+ h 20)) size))
+             (range-p b start relocs (* 10 count))
+             (or (= (fxand flags 16777216) 0) (and (= count 65535) (range-p b start relocs (* 10 (rd-u32 b relocs)))))
+             (coff-sections-p b (+ h 40) (- n 1) start)))))
+
+;; True when the 18-byte symbol records at offset symbols, and the string table that must follow them, lie in b. The
+;; string table starts with its own size, which includes these four bytes.
+(def- coff-symbols-p (b symbols count start)
+  (let ((strings (+ symbols (* 18 count))))
+    (and (> count 0) (range-p b start symbols (+ 4 (* 18 count))) (>= (rd-u32 b strings) 4)
+         (range-p b start strings (rd-u32 b strings)))))
+
+;; True when b is a complete x64 COFF object (machine 0x8664) with sections and symbols. The section table of 40-byte
+;; entries follows the 20-byte file header and the optional header, whose size is at offset 16.
+(def- amd64-coff-p (b)
+  (and (> (len b) 20) (= (rd-u16 b 0) 34404) (> (rd-u16 b 2) 0)
+       (let* ((table (+ 20 (rd-u16 b 16))) (end (+ table (* 40 (rd-u16 b 2)))))
+         (and (>= (len b) end) (coff-sections-p b table (rd-u16 b 2) end)
+              (coff-symbols-p b (rd-u32 b 8) (rd-u32 b 12) end)))))
+
+;; The low size bytes of n, least significant first.
+(def- little-endian (n size)
+  (if (= size 0) "" (cat (bytes-byte (fxand n 255)) (little-endian (fxshr n 8) (- size 1)))))
+
+;; An object whose only section, .text, has size zero bytes and room for relocs relocations. Its header holds count and
+;; flags. The first relocation starts with relocs, as the overflow flag requires.
+(def- text-object (size relocs count flags)
+  (let ((at-relocs (+ 60 size)) (table (* 10 relocs)))
+    (cat (little-endian 34404 2) (little-endian 1 2) (little-endian 0 4) (little-endian (+ at-relocs table) 4)
+         (little-endian 1 4) (little-endian 0 4) ".text" (little-endian 0 11) (little-endian size 4)
+         (little-endian 60 4) (little-endian at-relocs 4) (little-endian 0 4) (little-endian count 2)
+         (little-endian 0 2) (little-endian flags 4) (s/repeat (bytes-byte 0) size)
+         (if (= relocs 0) "" (cat (little-endian relocs 4) (s/repeat (bytes-byte 0) (- table 4))))
+         (little-endian 0 18) (little-endian 4 4))))
+
+;; Relocations in a section of size 0 must be rejected, also when their count overflows. The accepted objects differ
+;; only in their payload or relocations, so no other check can be the reason. Code has flags 0x60000020.
+(def- check-empty-section (st) !io
+  (let* ((code 1610612768) (overflow (+ code 16777216))
+         (st (tally3-check st "COFF check accepts .text with relocations" (amd64-coff-p (text-object 4 1 1 code))))
+         (st (tally3-check st "COFF check accepts .text with overflowed relocations"
+               (amd64-coff-p (text-object 4 65536 65535 overflow))))
+         (st (tally3-check st "COFF check accepts empty .text without relocations" (amd64-coff-p (text-object 0 0 0 code))))
+         (st (tally3-check st "COFF check rejects empty .text with relocations" (not (amd64-coff-p (text-object 0 1 1 code))))))
+    (tally3-check st "COFF check rejects empty .text with overflowed relocations"
+      (not (amd64-coff-p (text-object 0 65536 65535 overflow))))))
+
+;; Compile the Win64 objects on every host. This needs no Windows tool.
+(def- check-objects (st alien dir opt names) (!io !exec !fs-ro)
+  (if (null names) st
+    (let* ((name (car names)) (obj (cat dir "/" name ".obj")) (label (cat "Win64 " opt " " name ".obj is AMD64 COFF"))
+           (cmd (append (list alien "--target" "win64" opt "--file" (cat dir "/" name ".aln") "--out-obj" obj)
+                  (if (equal name "dll") (list "--lib") nil)))
+           (ok (and (checked-command label cmd) (amd64-coff-p (read-output obj)))))
+      (check-objects (tally3-check st label ok) alien dir opt (cdr names)))))
+
+;; Run the native program on Linux as the reference. The CLI prints main's result after its records.
+(def- check-linux (st alien dir opt) (!io !exec !fs !fs-ro)
+  (let* ((bin (cat dir "/native")) (label (cat "Linux " opt " native"))
+         (ok (checked-command label (list alien opt "--file" (cat dir "/native.aln") "--bin" bin)))
+         (st (tally3-check st (cat label " build") ok)))
+    (if ok (report-run st label (sh/exec-cmd (list "timeout" "90" bin "--call" "main") "") (native-names) t) st)))
+
+;; Run exe under Wine with its output in files. Without a caller's WINEPREFIX all runs share root/wineprefix. The first
+;; run starts Wine services that inherit its output and live as long as the server, so a pipe might never reach its end.
+(def- run-wine (tools exe) (!exec !fs-ro)
+  (let* ((prefix (env-or "WINEPREFIX" (cat (get tools "root") "/wineprefix")))
+         (r (sh/exec-cmd (list "timeout" "120" "env" (cat "WINEPREFIX=" prefix) "WINEDEBUG=-all" "sh" "-c"
+                           "exec \"$1\" \"$2\" >\"$2.out\" 2>\"$2.err\"" "sh" (get tools "wine") exe) "")))
+    (vec (at r 0) (read-output (cat exe ".out")) (cat (at r 2) (read-output (cat exe ".err"))))))
+
+;; Report a Windows link, then run the program.
+(def- check-windows (st tools label exe names ok) (!io !exec !fs !fs-ro)
+  (let ((st (tally3-check st (cat label " build") ok)))
+    (if ok (report-run st label (run-wine tools exe) names nil) st)))
+
+;; Link the DLL and export its runtime lifecycle hooks, arity probes, scalar results and callbacks.
+(def- link-dll (tools dir) (!io !exec)
+  (let* ((arity (map-list (lambda (n) (cat "/export:alien_probe_" (case-id n))) (cases)))
+         (scalars (map-list (lambda (row) (cat "/export:alien_" (nth 0 row)))
+                    (exported-returns))))
+    (checked-command "link DLL"
+      (append (list (get tools "lld") "/nologo" "/dll" "/nodefaultlib" "/entry:alien_abi_version"
+                (cat "/out:" dir "/alien_abi.dll") (cat "/implib:" dir "/alien_abi.lib") (cat dir "/dll.obj")
+                "/export:alien_lib_init" "/export:alien_lib_shutdown" "/export:alien_ptr" "/export:alien_nested"
+                "/export:alien_closure" "/export:alien_caught" "/export:alien_uncaught" "/export:alien_xmm_return"
+                "/export:alien_xmm_error" "/export:alien_compare")
+        (append arity (append scalars (get tools "libs")))))))
+
+;; Link and run the three programs: native Alien, Alien calling assembly, and an assembly host calling an Alien DLL.
+;; The host's only Alien dependencies are the DLL imports.
+(def- check-live (st tools dir opt) (!io !exec !fs !fs-ro)
+  (let* ((native (cat "Win64 " opt " native")) (foreign (cat "Win64 " opt " Alien-to-C"))
+         (host (cat "Win64 " opt " C-to-Alien DLL"))
+         (st (check-windows st tools native (cat dir "/native.exe") (native-names)
+               (link-exe tools (cat dir "/native.obj") (cat dir "/native.exe") nil)))
+         (st (check-windows st tools foreign (cat dir "/foreign.exe") (foreign-names)
+               (and (assemble tools foreign dir "leaf")
+                    (link-exe tools (cat dir "/foreign.obj") (cat dir "/foreign.exe") (list (cat dir "/leaf.obj")))))))
+    (check-windows st tools host (cat dir "/host.exe") (host-names)
+      (and (link-dll tools dir) (assemble tools host dir "host") (assemble tools host dir "guard")
+           (link-exe tools (cat dir "/host.obj") (cat dir "/host.exe")
+             (list (cat dir "/guard.obj") (cat dir "/alien_abi.lib")))))))
+
+;; Check one optimizer profile: Linux reference, Win64 objects, then the live programs or the missing prerequisite.
+(def- check-profile (st tools opt) (!io !exec !fs !fs-ro)
+  (let ((dir (cat (get tools "root") "/" opt)) (alien (get tools "alien")) (missing (get tools "missing")))
+    (if (not (checked-command "create profile directory" (list "mkdir" dir)))
+      (tally3-check st (cat opt " create profile directory") nil)
+      (progn
+        (write-inputs dir)
+        (let* ((st (if (equal (at (sh/exec-cmd (list "timeout" "5" "uname" "-s") "") 1) "Linux\n")
+                     (check-linux st alien dir opt)
+                     (tally3-skip st (cat opt " native Linux comparison") "Linux host")))
+               (st (check-objects st alien dir opt (list "native" "foreign" "dll"))))
+          (if (equal missing "") (check-live st tools dir opt)
+            (tally3-skip st (cat opt " Win64 ABI executables") missing)))))))
+
+;; Visit each optimizer profile and keep counting after a build or runtime failure.
+(def- check-profiles (st tools opts) (!io !exec !fs !fs-ro)
+  (if (null opts) st (check-profiles (check-profile st tools (car opts)) tools (cdr opts))))
+
+;; Send one control flag to the Wine server of prefix.
+(def- wineserver (server prefix flag) !exec
+  (sh/exec-cmd (list "timeout" "60" "env" (cat "WINEPREFIX=" prefix) server flag) ""))
+
+;; Stop the server of the private prefix and wait for it, so that nothing writes there once the directory is removed.
+;; Create the file done only when the server is known to be gone.
+(def- stop-wine (wine prefix done) (!io !exec !fs !fs-ro)
+  (let ((server (first-exe (list (cat (sh/dirname (or (sh/realpath wine) wine)) "/wineserver") (sh/which "wineserver")))))
+    (if (equal server "") (print "wineserver not found next to wine or on PATH")
+      (progn (wineserver server prefix "-k")
+             (let ((r (wineserver server prefix "-w")))
+               (if (= (at r 0) 0) (write-file done "")
+                 (print (cat "wineserver -w rc=" (str (at r 0)) "\n" (at r 1) (at r 2)))))))))
+
+;; Run every profile in the private prefix, then stop its server even after an error. A server that may still run fails.
+(def- check-private (st tools opts) (!io !exec !fs !fs-ro !try)
+  (let* ((root (get tools "root")) (done (cat root "/wine-stopped"))
+         (st (unwind-protect (check-profiles st tools opts) (stop-wine (get tools "wine") (cat root "/wineprefix") done))))
+    (if (sh/file-p done) st (tally3-check st "private Wine server stopped" nil))))
+
+;; Report every bad override as a failure.
+(def- report-overrides (st names) !io
+  (if (null names) st
+    (report-overrides (tally3-check st (cat (car names) " override names an executable") nil) (cdr names))))
+
+;; Locate the tools once and run every profile. A caller's WINEPREFIX and its server are left alone.
+(def- run-matrix (root) (!io !exec !fs !fs-ro !try)
+  (let* ((alien "./build/alien") (opts (list "-O0" "-O1" "-O2" "-Os"))
+         (bad (bad-overrides (list "WINE" "WIN64_AS" "LLD_LINK" "WIN64_LINK" "WIN64_CC")))
+         (wine (tool "WINE" "wine"))
+         (assembler (tool "WIN64_AS" "x86_64-w64-mingw32-as"))
+         (lld (tool "LLD_LINK" "lld-link"))
+         (libs (if (and (or (equal wine "") (equal lld "")) (not (compiler-override-p))) nil (windows-libraries)))
+         (bad-cc (and (null bad) (null libs) (compiler-override-p)))
+         (missing (cond ((pairp bad) (cat "executable " (car bad) " override"))
+                    (bad-cc "WIN64_CC import libraries")
+                    ((equal wine "") "Wine")
+                    ((equal lld "") "lld-link")
+                    ((equal assembler "") "x86_64-w64-mingw32-as")
+                    ((null libs) "Win64 import libraries")
+                    (t "")))
+         (tools (map "root" root "alien" alien "wine" wine "assembler" assembler "lld" lld
+                  "wrapper" (tool "WIN64_LINK" "") "libs" libs "missing" missing))
+         (st (report-overrides (check-empty-section (list 0 0 0)) bad))
+         (st (if bad-cc (tally3-check st "WIN64_CC override locates the import libraries" nil) st)))
+    (cond ((not (sh/exec-p alien)) (tally3-check st "build/alien executable" nil))
+      ((or (not (equal missing "")) (not (equal (env-or "WINEPREFIX" "") ""))) (check-profiles st tools opts))
+      (t (check-private st tools opts)))))
+
+;; True when environment variable name is set to something other than 0 or false.
+(def- enabled-p (name) !exec (not (list-has-str-p (list "0" "false") (string-downcase (env-or name "0")))))
+
+;; ALIEN_NO_SKIP does not count with exactly CI=true, as hosted runners set it. The hosted Linux job exports ALIEN_NO_SKIP
+;; without installing Wine or MinGW. Any other CI value keeps the skip fatal.
+(def- live-required-p () (!io !exec)
+  (or (not (null (member "--no-skip" (sys-argv)))) (enabled-p "WIN64_REQUIRE_LIVE")
+      (enabled-p "WIN64_REQUIRE_WINE") (enabled-p "ALIEN_REQUIRE_WINE")
+      (and (enabled-p "ALIEN_NO_SKIP") (not (equal (env-or "CI" "") "true")))))
+
+;; A skipped live matrix remains visible and is fatal only when the live programs were asked for.
+(def xa-cli-main () (!io !exec !fs !fs-ro !try)
+  (let* ((start (sys-time-ns))
+         (st (sh/with-temp-dir-in (tmp-base) "alien-win64-abi" run-matrix))
+         (failed (or (> (nth 1 st) 0) (and (> (nth 2 st) 0) (live-required-p))))
+         (status (cond (failed "FAILED") ((> (nth 2 st) 0) "PASSED-WITH-SKIPS") (t "PASSED"))))
+    (print (cat "Win64 ABI calling convention " status " (PASS=" (str (nth 0 st)) " FAIL=" (str (nth 1 st))
+               " SKIP=" (str (nth 2 st)) ") in " (str (/ (- (sys-time-ns) start) 1000000)) " ms"))
+    (if failed 1 0)))
