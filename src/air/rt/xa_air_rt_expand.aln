@@ -974,7 +974,7 @@
        (error (cat prefix " expects a number and " (if (eq op 'x64-syscall0) "one to six arguments" "up to six arguments"))))
       (t (cons 'xa-s-raw-syscall (cons abi (cons (xa-air-rt-s-expr (nth 1 x) 'i64 env fs)
            (xa-air-rt-s-syscall-args (cddr x) env fs (if a64 4 6) nil))))))))
-;; Infers type ('i64, 'f32, 'f64, 'v128-f32, 'v128-u8, or 'bool) and expands a whitelisted typed Alien-S expression.
+;; Infers type ('i64, 'f32, 'f64, 'v128-{f32,f64,u8,i16,i32,i64}, or 'bool) and expands a whitelisted typed Alien-S expression.
 (def- xa-air-rt-s-expr-type-want (x exp-ty env fs)
   (cond
     ((and (numberp x) (not (f64p x)))

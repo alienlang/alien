@@ -15,7 +15,7 @@
 
 ;; Parses and validates an Alien-S v2 type designator against the AIR type system: a scalar type name, or a
 ;; `(vec ELEM LANES)` SIMD vector type (canonicalized by the AIR type parser).
-(def- xa-air-rt-parse-ty (x)
+(def xa-air-rt-parse-ty (x)
   (cond
     ((symbolp x)
      (let ((s (symbol-to-string x)))
@@ -218,7 +218,7 @@
               (vec (cdr r) insts (vec-ref st 2) (vec-ref st 3) (vec-ref st 4) used (vec-ref st 6)))))))
 
 ;; Emits a single-result AIR instruction without extra attributes, returning ((var . ty) . next-state).
-(def- xa-air-rt-emit1 (pfx ty op args st) (xa-air-rt-emit1-attrs pfx ty op args nil st))
+(def xa-air-rt-emit1 (pfx ty op args st) (xa-air-rt-emit1-attrs pfx ty op args nil st))
 
 ;; Emits a zero-result side-effecting AIR instruction carrying explicit attributes (e.g. memory ordering).
 (def- xa-air-rt-emit0-attrs (op args attrs st) (xa-air-rt-push-inst (xa-air-mk-inst nil op args nil nil attrs) st))
@@ -1034,7 +1034,7 @@
 ;; Forms the `(base . offset)` address of a checked access once the base index is validated. A literal base index
 ;; stays a single displacement; a variable one with a field offset becomes `ptr + idx` plus an immediate offset, so
 ;; the backend folds the field offset into the memory operand instead of materializing `idx + off` and `ptr + that`.
-(def- xa-air-rt-s-addr (ptr idx off st)
+(def xa-air-rt-s-addr (ptr idx off st)
   (cond
     ((= off 0) (cons (cons ptr idx) st))
     ((eq (xa-air-v-op-tag idx) 'imm-i)
@@ -1373,7 +1373,7 @@
     ((eq kind 'vget)
      (xa-air-rt-emit1 "vg_" (car extra) "v.extract"
        (list (xa-air-top (car extra)) (car (nth 0 vals)) (xa-air-iop (cdr extra))) st))
-    (t (or (xa-air-rt-finish-s-expr kind extra vals st) (error "xa-air-rt: unknown expr call kind")))))
+    (t (or (xa-s3-v128-rt-finish kind extra vals st) (xa-air-rt-finish-s-expr kind extra vals st) (error "xa-air-rt: unknown expr call kind")))))
 
 ;; Emits the AIR instruction for a Typed Alien-S `s-*` statement form once argument expressions are lowered.
 (def- xa-air-rt-finish-s-stmt (kind extra vals st)
@@ -1882,7 +1882,7 @@
           (cons (list 'k-let-step t (cdr bs) nil body saved-env saved-asids nm ty) kstk) st)))))
 
 ;; Evaluates an argument expression list left-to-right in CPS (fast-pathing trivial atoms) before finalizing a call.
-(def- xa-air-rt-eval-args (kind extra exprs is-stmt kstk st)
+(def xa-air-rt-eval-args (kind extra exprs is-stmt kstk st)
   (xa-air-rt-eval-args-fast kind extra exprs nil is-stmt kstk st))
 
 ;; Direct binary-op helper: avoids `(list a b)` and `k-args` completely when both operands are trivial atoms.
@@ -2190,6 +2190,7 @@
        (if (not (and (numberp k) (>= k 0) (< k 64)))
          (error "xa-air-rt: vget lane/half index must be a literal 0..63")
          (xa-air-rt-eval-args 'vget (cons (xa-air-rt-parse-ty (nth 1 form)) k) (list (nth 2 form)) nil kstk st))))
+    ((xa-s3-v128-rt-hd-p hd) (xa-s3-v128-rt-step hd form kstk st))
     (t (error (cat "xa-air-rt: unsupported expr op " (if (stringp hd) hd (format-sexp form)))))))
 
 ;; Lowers one Alien-S v2 statement using O(1) first-byte dispatch via CPS.

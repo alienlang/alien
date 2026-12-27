@@ -2515,16 +2515,18 @@
     (xa-fs-hoist-imm64-fns (cdr fns) is-x64 (cons (xa-fs-hoist-imm64-fn (car fns) is-x64) acc))))
 
 ;; Run freestanding AIR-L optimization (`-O2` attaches `loop-opt` + `no-loop-vec` and deduplicates/hoists imm64 constants;
-;; `-Os` also stamps `opt-size` on module and function attrs so size-expanding passes and loop pads stay off).
+;; `-Os` also stamps `opt-size` on module and function attrs so size-expanding passes and loop pads stay off). Loop versioning
+;; runs last and cleans up after itself: `xa-air-opt-l-mod` must not see its slow loops again.
 (def- xa-fs-opt-lmod (m0 o2-p opt-size is-x64 is-wasm)
   (let* ((ma0 (xa-air-mod-attrs m0))
          (ma1 (if (and opt-size (not (xa-air-v-has-attr-p ma0 "opt-size"))) (cons "opt-size" ma0) ma0))
          (m1 (if o2-p (xa-air-mk-mod (xa-air-mod-name m0) (xa-air-mod-data m0) (xa-fs-tag-o2-fns (xa-air-mod-funcs m0) opt-size nil) ma1) m0))
          (opt (xa-air-opt-l-mod m1))
-         (lmod0 (if (xa-air-err-p opt) (error (cat "freestanding AIR-L opt failed: " (str (cdr opt)))) (cdr opt))))
+         (lmod0 (if (xa-air-err-p opt) (error (cat "freestanding AIR-L opt failed: " (str (cdr opt)))) (cdr opt)))
+         (lmod1 (if (and o2-p (not opt-size)) (car (xa-fs-s3-licm-mod lmod0)) lmod0)))
     (if (and o2-p (not is-wasm))
-      (xa-air-mk-mod (xa-air-mod-name lmod0) (xa-air-mod-data lmod0) (xa-fs-hoist-imm64-fns (xa-air-mod-funcs lmod0) is-x64 nil) (xa-air-mod-attrs lmod0))
-      lmod0)))
+      (xa-air-mk-mod (xa-air-mod-name lmod1) (xa-air-mod-data lmod1) (xa-fs-hoist-imm64-fns (xa-air-mod-funcs lmod1) is-x64 nil) (xa-air-mod-attrs lmod1))
+      lmod1)))
 
 ;; Assemble requested `wasm32-none` outputs (`--out-obj`, optional `--emit-header`, optional `--emit-symmap`).
 (def- xa-fs-build-wasm-outputs (cfg structs leaves wr)

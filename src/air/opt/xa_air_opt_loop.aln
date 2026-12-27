@@ -95,7 +95,7 @@
       (xa-air-opt-loop-fresh-blk base sfx (fx+ n 1) blkidx taken)
       cand)))
 ;; Number of code-emitting instructions (free re-tags and constants excluded) of the blocks `bids`.
-(def- xa-air-opt-loop-ninsts (bids blocks (acc i64))
+(def xa-air-opt-loop-ninsts (bids blocks (acc i64))
   (if (null bids)
     acc
     (let ((insts (xa-air-blk-insts (vec-ref blocks (car bids)))))
@@ -1323,15 +1323,15 @@
     acc
     (xa-air-opt-loop-uses-params (cdr ps) defs
       (if (pairp (cdr (cdr (car ps)))) (xa-air-opt-loop-uses-ops (nth 2 (car ps)) defs acc) acc))))
-;; Exit parameters for the loop values `us` used after the loop: returns (params subst taken) with fresh names, the
-;; values' types and their facts minus `len-of`.
-(def xa-air-opt-loop-exit-params (us (fx vec) taken ps subst)
+;; Exit parameters for the loop values `us` used after the loop: returns (params subst taken) with fresh names (suffix
+;; `sfx`, distinct per exit when a loop has many), the values' types and their facts minus `len-of`.
+(def xa-air-opt-loop-exit-params (us sfx (fx vec) taken ps subst)
   (if (null us)
     (list (reverse ps) subst taken)
     (let* ((u (car us))
-           (nn (xa-air-opt-licm-fresh u "_lx" 0 (vec-ref fx 2) taken))
+           (nn (xa-air-opt-licm-fresh u sfx 0 (vec-ref fx 2) taken))
            (fs (xa-air-opt-loop-local-facts (xa-air-opt-licm-facts-of u (vec-ref fx 2)) nil)))
-      (xa-air-opt-loop-exit-params (cdr us) fx (put taken nn t)
+      (xa-air-opt-loop-exit-params (cdr us) sfx fx (put taken nn t)
         (cons (list nn (xa-air-opt-licm-type-of u (vec-ref fx 2)) fs) ps) (put subst u (xa-air-vop nn))))))
 ;; Rewrites every block outside the loop body through `subst`, into the replacement map.
 (def xa-air-opt-loop-subst-out (blocks (b i64) (nb i64) body subst rm)
@@ -1357,7 +1357,7 @@
       ((and (pairp eps) (null (cdr eps)) (fx= (car eps) h)
             (xa-air-opt-loop-shut-p (cdr rg) h (car rg) blocks (vec-ref fx 1) defs)
             (xa-air-opt-loop-all-in-p us h lp fx))
-       (let* ((ep (xa-air-opt-loop-exit-params us fx taken nil (map)))
+       (let* ((ep (xa-air-opt-loop-exit-params us "_lx" fx taken nil (map)))
               (eblk (vec-ref blocks ei))
               (rm0 (xa-air-opt-loop-subst-out blocks 0 (vec-len blocks) (car rg) (nth 1 ep) (map)))
               (e2 (get rm0 ei))
@@ -1369,7 +1369,7 @@
       (multi-ok (xa-air-opt-loop-lcssa-multi lp fx rg defs taken))
       (t 'no))))
 ;; True when block `s` outside `rg-set` is a pure zero-use trap sink (no successors and uses no def of `defs`).
-(def- xa-air-opt-loop-ztrap-p ((s i64) rg-set blocks defs)
+(def xa-air-opt-loop-ztrap-p ((s i64) rg-set blocks defs)
   (and (null (xa-air-opt-loop-blk-refs (vec-ref blocks s)))
        (fx= (map-len (xa-air-opt-loop-out-uses blocks s (fx+ s 1) rg-set defs (map))) 0)))
 ;; Collect non-ztrap exit targets `(exit-id . pred-id)` from refs `refs` of region block `b`.
@@ -1388,7 +1388,7 @@
            (r (xa-air-opt-loop-exits-refs (xa-air-opt-loop-blk-refs (vec-ref blocks b)) b rg-set blocks blkidx defs seen acc)))
       (xa-air-opt-loop-exits-blks (cdr bids) rg-set blocks blkidx defs (car r) (cdr r)))))
 ;; BFS outside `rg-set` starting from `wl` (skipping ztraps), returning reachable block set or `'fail` if any block is in `used`.
-(def- xa-air-opt-loop-exit-reach (wl rg-set blocks blkidx defs used acc)
+(def xa-air-opt-loop-exit-reach (wl rg-set blocks blkidx defs used acc)
   (if (null wl)
     acc
     (let ((b (car wl)))
@@ -1400,14 +1400,14 @@
          (let ((nw (xa-air-opt-loop-ref-ids (xa-air-opt-loop-blk-refs (vec-ref blocks b)) blkidx (cdr wl))))
            (xa-air-opt-loop-exit-reach nw rg-set blocks blkidx defs used (put acc b t))))))))
 ;; Collect region `defs` used in blocks listed in `bids`.
-(def- xa-air-opt-loop-uses-in-bids (bids blocks rg-set defs acc)
+(def xa-air-opt-loop-uses-in-bids (bids blocks rg-set defs acc)
   (if (null bids)
     acc
     (let ((b (car bids)))
       (xa-air-opt-loop-uses-in-bids (cdr bids) blocks rg-set defs
         (xa-air-opt-loop-out-uses blocks b (fx+ b 1) rg-set defs acc)))))
 ;; Substitute `subst` into every block in `bids` (starting from current replacement in `rm` or `blocks`).
-(def- xa-air-opt-loop-subst-bids (bids blocks subst rm)
+(def xa-air-opt-loop-subst-bids (bids blocks subst rm)
   (if (null bids)
     rm
     (let* ((b (car bids))
@@ -1442,7 +1442,7 @@
                 ((null us) (xa-air-opt-loop-lcssa-multi-step (cdr exits) lp fx rg-set defs cov2 rm taken mp-ok))
                 ((not (xa-air-opt-loop-all-in-preds-p us eps lp fx)) 'no)
                 (t
-                 (let* ((ep (xa-air-opt-loop-exit-params us fx taken nil (map)))
+                 (let* ((ep (xa-air-opt-loop-exit-params us "_lx" fx taken nil (map)))
                         (rm1 (xa-air-opt-loop-subst-bids rbids blocks (nth 1 ep) rm))
                         (e2 (get rm1 ei))
                         (en (xa-air-blk-name e2))
