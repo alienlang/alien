@@ -179,11 +179,17 @@
        "#include \"adsp_aaudio.h\"\n"
        "#include <aaudio/AAudio.h>\n"
        "\n"
-       "struct AAudioStreamBuilder { int32_t sharing; };\n"
+       "struct AAudioStreamBuilder {\n"
+       "  int32_t sharing;\n"
+       "  AAudioStream_dataCallback data_cb;\n"
+       "  AAudioStream_errorCallback error_cb;\n"
+       "  void *data_user, *error_user;\n"
+       "};\n"
        "struct AAudioStream { int32_t sharing; };\n"
        "static AAudioStreamBuilder builder;\n"
        "static AAudioStream streams[] = {{AAUDIO_SHARING_MODE_EXCLUSIVE}, {AAUDIO_SHARING_MODE_SHARED}};\n"
        "static struct adsp_aa_ctx ctx;\n"
+       "static float samples[3 * 2];\n"
        "static const char *scenario;\n"
        "\n"
        "static int is(const char *name) { return strcmp(scenario, name) == 0; }\n"
@@ -214,15 +220,18 @@
        "}\n"
        "void AAudioStreamBuilder_setDataCallback(AAudioStreamBuilder *b, AAudioStream_dataCallback cb, void *user) {\n"
        "  assert(b == &builder); value(\"data\", cb != NULL && user == &ctx);\n"
+       "  b->data_cb = cb; b->data_user = user;\n"
        "}\n"
        "void AAudioStreamBuilder_setErrorCallback(AAudioStreamBuilder *b, AAudioStream_errorCallback cb, void *user) {\n"
        "  assert(b == &builder); value(\"error\", cb != NULL && user == &ctx);\n"
+       "  b->error_cb = cb; b->error_user = user;\n"
        "}\n"
        "aaudio_result_t AAudioStreamBuilder_openStream(AAudioStreamBuilder *b, AAudioStream **out) {\n"
        "  assert(b == &builder);\n"
        "  trace(\"open\");\n"
        "  if (is(\"open-retry\") && b->sharing == AAUDIO_SHARING_MODE_EXCLUSIVE) return AAUDIO_ERROR_UNAVAILABLE;\n"
        "  if (!is(\"null-stream\")) *out = &streams[b->sharing];\n"
+       "  if (is(\"error-with-stream\")) return AAUDIO_ERROR_UNAVAILABLE;\n"
        "  return AAUDIO_OK;\n"
        "}\n"
        "aaudio_result_t AAudioStreamBuilder_delete(AAudioStreamBuilder *b) {\n"
@@ -254,7 +263,11 @@
        "  return is(\"close-failure\") ? AAUDIO_ERROR_TIMEOUT : AAUDIO_OK;\n"
        "}\n"
        "aaudio_result_t AAudioStream_requestStart(AAudioStream *s) {\n"
-       "  assert(s == &streams[0] || s == &streams[1]); trace(\"start\"); return AAUDIO_OK;\n"
+       "  assert(s == &streams[0] || s == &streams[1]); trace(\"start\");\n"
+       "  assert(builder.data_cb && builder.error_cb);\n"
+       "  value(\"data-result\", builder.data_cb(s, builder.data_user, samples, 3));\n"
+       "  builder.error_cb(s, builder.error_user, AAUDIO_ERROR_DISCONNECTED);\n"
+       "  return AAUDIO_OK;\n"
        "}\n"
        "aaudio_result_t AAudioStream_requestStop(AAudioStream *s) {\n"
        "  assert(s == &streams[0] || s == &streams[1]); trace(\"stop\"); return AAUDIO_OK;\n"
@@ -270,9 +283,12 @@
 (def- sdk-driver () -> str
   (cat "/* The host adapter owns callback forwarding. The audio engine is outside this fixture. */\n"
        "int32_t adsp_aa_data_callback(struct adsp_aa_ctx *c, void *audio, int32_t frames) {\n"
-       "  (void)c; (void)audio; (void)frames; return ADSP_AA_CONTINUE;\n"
+       "  assert(c == &ctx && audio == samples);\n"
+       "  value(\"data-frames\", frames); return ADSP_AA_STOP;\n"
        "}\n"
-       "void adsp_aa_error_callback(struct adsp_aa_ctx *c, int32_t code) { (void)c; (void)code; }\n"
+       "void adsp_aa_error_callback(struct adsp_aa_ctx *c, int32_t code) {\n"
+       "  assert(c == &ctx); value(\"error-code\", code);\n"
+       "}\n"
        "\n"
        "static void lifecycle(const struct adsp_aa_platform_ops *ops, void *stream) {\n"
        "  int32_t next = -1;\n"
@@ -324,7 +340,8 @@
         (failed "=> -1 U:0,0,0,0,0,0,0,0,0\n"))
     (list
       (vec "exclusive" (cat exclusive configured queries "=> 0 E:2,48000,2,12,0,48,192,80,7\n"
-                         "start state stop wait=10 timeout=123 xruns close=0 => 0 10 0 -885 10 7 0\n"))
+                         "start data-frames=3 data-result=1 error-code=-899 "
+                         "state stop wait=10 timeout=123 xruns close=0 => 0 10 0 -885 10 7 0\n"))
       (vec "open-retry" (cat exclusive shared configured "get-buffer " queries "=> 0 S:2,48000,2,12,1,48,192,72,7\n"))
       (vec "rate-retry" (cat exclusive configured queries "close=0 " shared configured queries
                           "=> 0 S:2,48000,2,12,1,48,192,80,7\n"))
@@ -332,6 +349,7 @@
       (vec "bad-capacity" (cat exclusive "burst capacity close=0 " shared "burst capacity close=1 " failed))
       (vec "null-builder" (cat "create create " failed))
       (vec "null-stream" (cat exclusive shared failed))
+      (vec "error-with-stream" (cat exclusive "close=0 " shared "close=1 " failed))
       (vec "bad-request" failed)
       (vec "no-info" (cat exclusive configured "=> 0 E:0,0,0,0,0,0,0,0,0\n"))
       (vec "null-lifecycle" "=> -892 12 0 0 -1 -1 0\n"))))
@@ -344,7 +362,9 @@
         #("retry in exclusive mode" "h_max, AAUDIO_SHARING_MODE_SHARED, out_info, &s)"
           "h_max, AAUDIO_SHARING_MODE_EXCLUSIVE, out_info, &s)" 2)
         #("ignore exclusive close failure" "if (s && !adsp_s_aa_host_handle_ok(AAudioStream_close(s), 1)) return AA_RETRY_CLOSE_FAILED;"
-          "if (s) AAudioStream_close(s);" 3)))
+          "if (s) AAudioStream_close(s);" 3)
+        #("drop data callback forwarding" "return adsp_aa_data_callback(userData, audioData, numFrames);"
+          "(void)userData; (void)audioData; (void)numFrames; return AAUDIO_CALLBACK_RESULT_CONTINUE;" 0)))
 
 ;; Compile the actual Android branch and link it against the fake SDK and the verified leaf.
 (def- link-sdk-host ((cc str) (inc str) (tmp str) (src str) (obj str)) -> str (!io !exec)

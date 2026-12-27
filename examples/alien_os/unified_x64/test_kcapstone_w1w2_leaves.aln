@@ -115,8 +115,8 @@
     (mutants-loop work cc src (cdr ms) (fx+ n 1)
       (if (mutant-dies work cc src (car ms) n) (fx+ k 1) k))))
 
-;; Minimal C-ABI caller: the reference decisions and the buffers a hosted check can observe.
-(def- harness-c () -> str
+;; Declare the C ABI and render the reference decisions for both planners.
+(def- harness-reference () -> str
   (cat
        "#include <stdint.h>\n"
        "#include <stdio.h>\n"
@@ -212,8 +212,11 @@
        "    d[1]=4;d[2]=a0-4;d[3]=a1;d[4]=a2; return 26; }\n"
        "  if (act==11) { d[0]=a0==0?0:a0==1?1:2; d[1]=a1;d[2]=a2; return 27; }\n"
        "  return 0;\n"
-       "}\n"
-       "static const u64 A0[]={0,1,2,3,4,5,6,7,8,9,10,4096,(u64)-1};\n"
+       "}\n"))
+
+;; Run the hosted differential cases over the planners and stateful leaves.
+(def- harness-driver () -> str
+  (cat "static const u64 A0[]={0,1,2,3,4,5,6,7,8,9,10,4096,(u64)-1};\n"
        "static const u64 V[6][5]={\n"
        " {0,0,0,0,0},{1,4096,3,4,5},{2,17,0x40110000,1,0},{3,0,99,2,7},\n"
        " {14,0x40164000,16,0xdeadbeefULL,1},{(u64)-3,(u64)-1,1ULL<<40,15,0x8000000000000000ULL}};\n"
@@ -304,6 +307,10 @@
        "  printf(\"KCAPSTONE-W1W2-DIFF: cases=%llu failed=%llu\\n\",(unsigned long long)cases,(unsigned long long)bad);\n"
        "  return bad!=0;\n"
        "}\n"))
+
+;; Assemble the minimal C-ABI caller.
+(def- harness-c () -> str
+  (cat (harness-reference) (harness-driver)))
 
 ;; Builds both targets, runs the differential harness, then plants every fault.
 (def xa-cli-main () -> i64 (!fs-ro !fs !io !exec !try)

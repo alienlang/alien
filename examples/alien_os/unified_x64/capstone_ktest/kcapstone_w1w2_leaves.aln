@@ -259,7 +259,8 @@
 ;; Performs a planned atomic: 0/4 read svc_ready into out2/out1, 1 publish svc_ready and its version,
 ;; 5 store svc_ready alone, 2 read the health state into rc, and 3 pin a domain with one more active syscall.
 (def kt_w1w2_atomic ((ctx (slice u8 mut)) (doms (slice u8 mut)) (kcs (slice u8 mut)) (d (slice u8))) -> i64
-  (if (or (< (len ctx) 96) (< (len kcs) 336) (< (len d) 96)) (return -1))
+  (if (or (slice-null? ctx) (< (len ctx) 96) (slice-null? kcs) (< (len kcs) 336)
+          (slice-null? d) (< (len d) 96)) (return -1))
   (let* ((sub i64 (load-u64 d 0))
          (o i64 (call-leaf kt_dom doms (load-u64 d 8))))
     (if (= sub 2)
@@ -279,14 +280,14 @@
 ;; Stamps ring entry `i` of the sixteen that fill a domain ring before a ticket expires into it, and
 ;; returns nothing once the ring is full or the context cannot hold an entry.
 (def kt_w1w2_ring_entry ((ctx (slice u8 mut)) (i i64)) -> i64
-  (if (or (< (len ctx) 1168) (< i 0) (> i 15)) (return 0))
+  (if (or (slice-null? ctx) (< (len ctx) 1168) (< i 0) (> i 15)) (return 0))
   (put-u64! ctx 976 (+ 8192 i))
   (return 1))
 
 ;; Finds the next Cap32 slot from `from` that is not live and prepares its one-shot consent mint in the
 ;; two words of `m`, so the caller mints slot after slot under the permit lock until this returns -1.
 (def kt_w1w2_consent_next ((tbl (slice u8)) (from i64) (m (slice u8 mut))) -> i64
-  (if (or (< (len tbl) 1024) (< (len m) 16)) (return -1))
+  (if (or (slice-null? tbl) (< (len tbl) 1024) (slice-null? m) (< (len m) 16)) (return -1))
   (let ((s i64 (if (< from 0) 0 from)))
     (while (< s 32)
       (if (= (bit-and (load-u16 tbl (+ (* s 32) 26)) 1) 0)

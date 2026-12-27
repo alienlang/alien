@@ -19,15 +19,16 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   it kills ten planted faults in the leaves. Both x86-64 and AArch64 leaves verify, and the AArch64 objects
   link with no undefined symbols. The measured cost is 18-26% more code and 3-9% more time per block.
 - Moved Android AAudio host request, buffer and fallback policy into verified Typed Alien-S leaves.
-  The NDK adapter keeps the SDK calls and callback wiring.
+  The fake SDK checks data and error callback forwarding and verifies that the adapter closes any stream
+  returned with an open error.
 - **SMP network C rival:** The SMP network suite now checks that the `gcc -O3` twin imports no leaf logic, on top
-  of checking that it exports all 21 leaves. Exporting the names was never enough, since a twin that called a
-  Typed Alien-S leaf for its checksum or frame walk would pass that check while the benchmark compared Alien-S
-  against itself. The compiler's own memory intrinsics may still stay undefined, because the shared guest glue
-  defines them for both images.
+  of checking that it exports all 21 leaves. The import check backs up the linker's undefined-reference
+  errors and reports parser, `nm -u`, and leaf-symbol failures distinctly. The shared guest glue supplies
+  the compiler's memory intrinsics for both images.
 - The Capstone Wave-1 and Wave-2 kernel tests now plan every action in MIR-verified Typed Alien-S
   (`capstone_ktest/kcapstone_w1w2_leaves.aln`), so C keeps only the locks, privileged instructions and
-  kernel calls (355 to 305 lines across both waves). The scripts and their assertions haven't changed.
+  kernel calls (355 to 305 lines across both waves). The shared context fields have compile-time offset
+  assertions, and the atomic, ring and consent helpers reject null slices.
   A differential test covers 3,622 cases against the old C decisions, with ABI numbers rendered from
   `kabi_*.aln`, and it kills all ten planted faults.
 - The Linux periodic audio runner uses Typed Alien-S for deadline arithmetic, clock conversion, timing

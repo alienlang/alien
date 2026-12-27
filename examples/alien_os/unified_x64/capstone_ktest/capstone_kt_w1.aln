@@ -26,7 +26,7 @@
       (mac outc () (band (shr rc 33) 15))
       (mac reply (op) (bor (shl 1 62) op))))
 
-  ;; One name per action of the C executor in kcapstone_w1_tests.inc.
+  ;; Names for the Wave-1 actions decoded by kt_w1w2_plan.
   (def- actions () -> any
     '((mac print (msg) (fits 160 msg) (pack text msg u8 0) (act 2))
       (mac now (how) (act 3 0 how))
