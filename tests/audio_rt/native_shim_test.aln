@@ -570,14 +570,13 @@
                  (progn (print "[SKIP] native_shim_test (ADSP_HAS_OBOE): OBOE_INCLUDE_DIR not set") 0))))
     (fx+ r-ndk (fx+ r-apl r-ob))))
 
-;; Expected 48 hidden Typed Alien-S leaves in `ext/audio_rt/native/adsp_shim_leaf_s.aln`.
+;; Expected 44 hidden Typed Alien-S leaves in `ext/audio_rt/native/adsp_shim_leaf_s.aln`.
 (def- shim-leaf-expected-syms () -> (list str)
   (list "adsp_s_sh_core_cfg_ok" "adsp_s_sh_duplex_cfg_ok" "adsp_s_sh_fifo_ok" "adsp_s_sh_slab_reusable"
         "adsp_s_sh_aa_validate_cb" "adsp_s_sh_aa_stream_info_ok" "adsp_s_sh_aa_stop_step" "adsp_s_sh_aa_wait_rem"
         "adsp_s_sh_ca_bufs_check" "adsp_s_sh_val_fill" "adsp_s_sh_val_count" "adsp_s_sh_zero_u32" "adsp_s_sh_copy_u32"
         "adsp_s_sh_deinterleave" "adsp_s_sh_interleave" "adsp_s_sh_fill_ptrs" "adsp_s_sh_aa_dup_xrun_step"
         "adsp_s_sh_aa_dup_plan" "adsp_s_sh_aa_dup_val_finish" "adsp_s_sh_fnv1a_f32"
-        "adsp_s_sh_period_off" "adsp_s_sh_periodic_base_ns" "adsp_s_sh_periodic_step" "adsp_s_sh_periodic_stats"
         "adsp_s_sh_swap_slot_reusable" "adsp_s_sh_swap_abort_finish" "adsp_s_sh_swap_push_fanout"
         "adsp_s_sh_ca_ts_step"
         "adsp_s_sh_aa_ctx_init" "adsp_s_sh_ca_ctx_init" "adsp_s_sh_aa_mgr_init" "adsp_s_sh_ca_mgr_init"
@@ -634,7 +633,7 @@
      (car lines))
     (t (first-defined-dynsym (cdr lines)))))
 
-;; Audit `adsp_shim_leaf_s.o`: 0 UND, all 48 GLOBAL HIDDEN, leaf-DSO 0 JUMP_SLOT & 0 defined .dynsym exports.
+;; Audit `adsp_shim_leaf_s.o`: 0 UND, all listed leaves GLOBAL HIDDEN, leaf-DSO 0 JUMP_SLOT & 0 defined .dynsym exports.
 (def- audit-shim-leaf ((clang str) (tmp str) (obj str)) -> i64 (!io !fs-ro !exec)
   (let* ((nm (find-tool "nm"))
          (re (or (find-tool "readelf") (find-tool "llvm-readelf")))
@@ -685,7 +684,7 @@
                (if-some (n nm) (progn n (list "0 UND" "nm -D 0 defined")) nil))
              (p-re
                (if-some (r re)
-                 (progn r (list "48 GLOBAL HIDDEN" "leaf-DSO 0 JUMP_SLOT & 0 defined .dynsym"))
+                 (progn r (list "44 GLOBAL HIDDEN" "leaf-DSO 0 JUMP_SLOT & 0 defined .dynsym"))
                  nil))
              (ran (append p-nm p-re)))
         (if (pairp ran)

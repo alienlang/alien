@@ -1,0 +1,207 @@
+;;; Independent integer and full-sort oracles for the linked Linux periodic leaves.
+(import str :as s)
+
+(extern-c c-alloc "calloc" ((n u64) (size u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-cfg "adsp_s_periodic_validate_cfg" ((rate u64) (frames u64) (periods u64)) -> i64)
+(extern-c c-frames "adsp_s_periodic_validate_frames" ((frames u64) (limit u64)) -> i64)
+(extern-c c-align "adsp_s_periodic_slab_align" ((size u64) (alignment u64)) -> i64)
+(extern-c c-to-ns "adsp_s_periodic_to_ns" ((sec u64) (ns u64)) -> u64)
+(extern-c c-fault-delta "adsp_s_periodic_fault_delta" ((before i64) (after i64)) -> i64)
+(extern-c c-status "adsp_s_periodic_status" ((thread-err i64) (pos-ok i64) (producer-errs i64) (callback-errs i64)) -> i64)
+(extern-c c-timespec "adsp_s_periodic_to_timespec" ((ns u64) (out c-ptr) (bytes i64)) -> i64)
+(extern-c c-offset "adsp_s_sh_period_off" ((rate u64) (frames u64) (override u64) (index u64) (out c-ptr)) -> i64)
+(extern-c c-base "adsp_s_sh_periodic_base_ns" ((rate u64) (frames u64) (periods u64) (override u64) (now u64) (out c-ptr)) -> i64)
+(extern-c c-step "adsp_s_sh_periodic_step" ((sched c-ptr)) -> u64)
+(extern-c c-record "adsp_s_periodic_record" ((sample c-ptr) (size i64) (clocks c-ptr) (len i64) (release u64) (deadline u64) (rc i64)) -> i64)
+(extern-c c-stats "adsp_s_sh_periodic_stats" ((samples c-ptr) (size i64) (n i64) (execs c-ptr) (sum c-ptr) (scratch c-ptr)) -> i64)
+
+(defmacro ns-per-second () 1000000000)
+(defmacro u32-max () 4294967295)
+(defmacro u64-modulus () 18446744073709551616)
+(defmacro u64-max () 18446744073709551615)
+(defmacro fuzz-cases () 2048)
+(defmacro sample-bytes () 48)
+(defmacro max-samples () 129)
+
+;; Read a rank from a nonempty sorted list.
+(def- list-at ((xs (list int)) (i i64)) -> int
+  (if (= i 0) (car xs) (list-at (cdr xs) (- i 1))))
+
+;; A recognizable assertion failure distinguishes a semantic mutant kill from a crash.
+(def- expect ((ok bool) (label str)) -> i64
+  (if ok 0 (error (cat "[MISMATCH] " label))))
+
+;; Floor division for nonnegative arbitrary-precision integers.
+(def- floor-div ((a int) (b int)) -> int
+  (/ (- a (mod a b)) b))
+
+;; Preserve arbitrary precision when clamping or comparing reference magnitudes.
+(def- greater ((a int) (b int)) -> int
+  (if (> a b) a b))
+
+;; Fixed full-width generator shared by independent schedule and timing inputs.
+(def- next-seed ((seed int)) -> int
+  (mod (+ (* seed 6364136223846793005) 1442695040888963407) (u64-modulus)))
+
+;; Compare the split words to a division/modulo oracle and then rejoin them.
+(def- check-time ((ns int) (buf int)) -> i64 !ffi
+  (expect (= (c-timespec ns buf 16) 0) "timespec status")
+  (let ((sec (ffi-read-u64 buf 0)) (nsec (ffi-read-u64 buf 8)))
+    (expect (and (= sec (floor-div ns (ns-per-second))) (= nsec (mod ns (ns-per-second)))) "timespec words")
+    (expect (= (c-to-ns sec nsec) ns) "nanoseconds"))
+  0)
+
+;; The numerator can exceed 64 bits by many orders of magnitude.
+(def- exact-offset ((rate int) (frames int) (override int) (index int)) -> int
+  (if (> override 0) (* override index) (floor-div (* frames (ns-per-second) index) rate)))
+
+;; Reject overflowing offsets without changing the caller's output word.
+(def- check-offset ((rate int) (frames int) (override int) (index int) (buf int)) -> i64 !ffi
+  (let ((want (if (or (> override 0) (> rate 0)) (exact-offset rate frames override index) (u64-modulus))))
+    (ffi-write-u64 buf 0 57)
+    (let ((rc (c-offset rate frames override index buf)))
+      (if (> want (u64-max))
+        (expect (and (= rc -1) (= (ffi-read-u64 buf 0) 57)) "offset rejection")
+        (expect (and (= rc 0) (= want (ffi-read-u64 buf 0))) "cumulative offset")))))
+
+;; Compare each release and deadline to a fresh division of cumulative frames.
+(def- check-step ((sched int) (rate int) (frames int) (override int) (base int) (n i64) (i i64)) -> i64 !ffi
+  (if (= i n)
+    0
+    (let ((release (ffi-read-u64 sched 0)) (deadline (c-step sched)) (next (+ i 1)))
+      (expect (and (= release (+ base (exact-offset rate frames override i)))
+                   (= deadline (+ base (exact-offset rate frames override next))))
+              "schedule step")
+      (check-step sched rate frames override base n next))))
+
+;; Check the historical extra-period overflow margin before stepping any accepted schedule.
+(def- check-schedule ((rate int) (frames int) (override int) (n i64) (now int) (sched int)) -> i64 !ffi
+  (let* ((first (greater 1 (exact-offset rate frames override 1)))
+         (base (+ now first))
+         (end (+ base (exact-offset rate frames override (+ n 1))))
+         (rc (c-base rate frames n override now sched)))
+    (if (> end (u64-max))
+      (expect (= rc -21) "schedule overflow")
+      (progn (expect (= rc 0) "schedule initial status")
+             (check-step sched rate frames override base n 0)))))
+
+;; Write the words of one simulated clock_gettime result.
+(def- put-clock ((clocks int) (word i64) (ns int)) -> i64 !ffi
+  (ffi-write-u64 clocks word (floor-div ns (ns-per-second)))
+  (ffi-write-u64 clocks (+ word 8) (mod ns (ns-per-second)))
+  0)
+
+;; Check the exact sample image before the reducer can obscure a recording error.
+(def- check-record ((sample int) (clocks int) (release int) (start int) (finish int) (deadline int)
+                    (cpu-start int) (cpu-finish int) (rc i64)) -> i64 !ffi
+  (put-clock clocks 0 start)
+  (put-clock clocks 16 finish)
+  (put-clock clocks 32 cpu-start)
+  (put-clock clocks 48 cpu-finish)
+  (expect (= (c-record sample (sample-bytes) clocks 64 release deadline rc) 0) "record status")
+  (expect (and (= (ffi-read-u64 sample 0) release) (= (ffi-read-u64 sample 8) start)
+               (= (ffi-read-u64 sample 16) finish) (= (ffi-read-u64 sample 24) deadline)
+               (= (ffi-read-u64 sample 32) (greater 0 (- cpu-finish cpu-start)))
+               (= (ffi-read-u32 sample 40) (mod rc (+ (u32-max) 1))))
+          "sample fields"))
+
+;; Mix backward clocks, deadline equality, duplicate durations and unsigned extremes.
+(def- fill-samples ((samples int) (clocks int) (n i64) (i i64) (seed int) (execs (list int))
+                    (jitter int) (cpu int) (missed i64) (errors i64)) -> (vec int) !ffi
+  (if (= i n)
+    (if (= n 0)
+      (vec 0 0 0 0 0 0 0 0)
+      (let ((sorted (s/sort-ints execs)))
+        (vec (car sorted) (list-at sorted (fx/ n 2)) (list-at sorted (fx/ (fx* 99 n) 100))
+             (list-at sorted (fx- n 1)) jitter (mod cpu (u64-modulus)) missed errors)))
+    (let* ((x (next-seed seed))
+           (release (if (= (mod i 5) 0) x (mod x 101)))
+           (start (if (= (mod i 3) 0) 0 (mod x 99)))
+           (finish (cond ((= (mod i 4) 0) x) ((= (mod i 4) 1) 0) (t (+ start 17))))
+           (deadline (if (= (mod i 3) 0) finish (greater 0 (- finish 1))))
+           (cpu-start (if (= (mod i 2) 0) 0 x))
+           (cpu-finish (if (= (mod i 2) 0) x 0))
+           (rc (if (= (mod i 7) 0) -3 0)))
+      (check-record (ffi-ptr-add samples (* i (sample-bytes))) clocks release start finish deadline cpu-start cpu-finish rc)
+      (fill-samples samples clocks n (+ i 1) x (cons (greater 0 (- finish start)) execs)
+                    (greater jitter (- start release)) (+ cpu (greater 0 (- cpu-finish cpu-start)))
+                    (+ missed (if (> finish deadline) 1 0)) (+ errors (if (= rc 0) 0 1))))))
+
+;; Compare each summary word independently of the leaf's scratch permutation.
+(def- check-summary ((sum int) (want (vec int)) (i i64)) -> i64 !ffi
+  (if (= i 8)
+    0
+    (let ((labels (vec "execution minimum" "p50 rank" "p99 rank" "execution maximum"
+                       "wake jitter" "total CPU" "missed deadlines" "callback errors")))
+      (expect (= (ffi-read-u64 sum (* i 8)) (at want i)) (at labels i))
+      (check-summary sum want (+ i 1)))))
+
+;; Check bounds before reduction, as well as all metrics on the exact-length sample prefix.
+(def- check-stats ((n i64) (seed int) (samples int) (clocks int) (execs int) (sum int) (scratch int)) -> i64 !ffi
+  (let ((want (fill-samples samples clocks n 0 seed nil 0 0 0 0))
+        (bytes (* n (sample-bytes))))
+    (expect (= (c-stats samples bytes n execs sum scratch) 0) "stats status")
+    (check-summary sum want 0)
+    (expect (= (c-stats samples (- bytes 1) n execs sum scratch) -1) "short stats slice")))
+
+;; Fixed boundaries put equality, unsigned wrap and invalid sizes on known inputs.
+(def- boundaries ((samples int) (clocks int) (execs int) (sum int) (scratch int)) -> i64 !ffi
+  (expect (and (= (c-cfg 0 1 1) -2) (= (c-cfg 1 0 1) -2) (= (c-cfg 1 1 0) -2)
+               (= (c-cfg 48000 128 1) 0)) "config dimensions")
+  (expect (and (= (c-frames 128 128) 0) (= (c-frames (u32-max) 128) -3)) "frame limit")
+  (expect (and (= (c-align 1 1) 8) (= (c-align 1 8) 8) (= (c-align 1 16) 16)
+               (= (c-align 1 0) 0) (= (c-align 0 8) 0) (= (c-align 1 12) 0)) "slab alignment")
+  (expect (= (c-align 1 9223372036854775808) -9223372036854775808) "slab alignment high bit")
+  (expect (and (= (c-status -25 0 1 1) -25) (= (c-status 0 0 1 1) -15)
+               (= (c-status 0 1 1 1) -16) (= (c-status 0 1 0 1) -17)
+               (= (c-status 0 1 0 0) 0)) "status precedence")
+  (expect (and (= (c-fault-delta 17 29) 12) (= (c-fault-delta 29 17) -12)) "fault delta")
+  (check-time 0 clocks)
+  (check-time 999999999 clocks)
+  (check-time 1000000000 clocks)
+  (check-time (u64-max) clocks)
+  (expect (= (c-timespec 1 clocks 15) -1) "short timespec slice")
+  (check-offset 0 1 0 0 clocks)
+  (check-offset 0 1 1 (u64-max) clocks)
+  (check-offset 1 1 2 (u64-max) clocks)
+  (check-schedule 3 1 0 5 0 clocks)
+  (check-schedule (u32-max) 1 0 9 0 clocks)
+  (check-schedule 1 1 1 4 (- (u64-max) 6) clocks)
+  (check-schedule 1 1 1 4 (- (u64-max) 5) clocks)
+  (check-schedule 1 (u32-max) 0 (u32-max) 0 clocks)
+  (expect (= (c-record samples 47 clocks 64 0 0 0) -1) "short sample slice")
+  (expect (= (c-record samples 48 clocks 63 0 0 0) -1) "short clock slice")
+  (expect (= (c-stats samples 48 -1 execs sum scratch) -1) "negative count")
+  (expect (= (c-stats samples 48 (+ (u32-max) 1) execs sum scratch) -1) "oversized count")
+  (expect (= (c-stats (ffi-null-ptr) 48 1 execs sum scratch) -1) "null sample slice")
+  (check-stats 0 1 samples clocks execs sum scratch)
+  (check-stats 2 1 samples clocks execs sum scratch)
+  (check-stats 100 1 samples clocks execs sum scratch))
+
+;; Each distinct seed drives timespec, offset, schedule, and recorded/reduced sample parity.
+(def- fuzz ((i i64) (seed int) (samples int) (clocks int) (execs int) (sum int) (scratch int)) -> i64 !ffi
+  (if (= i (fuzz-cases))
+    i
+    (let* ((x (next-seed seed))
+           (rate (+ 1 (mod x (u32-max))))
+           (frames (+ 1 (mod (floor-div x 4294967296) (u32-max))))
+           (override (if (= (mod i 3) 0) (mod x (u32-max)) 0))
+           (n (+ 1 (mod i 23)))
+           (index (if (= (mod i 2) 0) x (mod x 4294967296))))
+      (check-time x clocks)
+      (check-offset rate frames override index clocks)
+      (check-schedule rate frames override n (if (= (mod i 2) 0) x (mod x 1000000)) clocks)
+      (check-stats (mod i (max-samples)) x samples clocks execs sum scratch)
+      (fuzz (+ i 1) x samples clocks execs sum scratch))))
+
+;; All workspaces are caller-owned and reused across inputs.
+(def main () -> i64 (!io !ffi)
+  (let ((samples (c-alloc (max-samples) (sample-bytes))) (clocks (c-alloc 8 8))
+        (execs (c-alloc (max-samples) 8)) (sum (c-alloc 8 8)) (scratch (c-alloc 48 8)))
+    (expect (and (not (= samples 0)) (not (= clocks 0)) (not (= execs 0)) (not (= sum 0)) (not (= scratch 0))) "test allocation")
+    (boundaries samples clocks execs sum scratch)
+    (let ((n (fuzz 0 1 samples clocks execs sum scratch)))
+      (c-free scratch) (c-free sum) (c-free execs) (c-free clocks) (c-free samples)
+      (print (cat "[OK] periodic leaf parity: " (str n) " fuzz cases plus boundaries"))
+      0)))

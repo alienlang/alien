@@ -1,0 +1,138 @@
+#!/usr/bin/env alien-run
+;;; Verify production objects on both Linux targets, then run parity and isolated semantic mutations.
+(import sh :as sh)
+(import str :as s)
+
+;; Locate the checkout when running from the suite runner's isolated temporary directory.
+(def- find-root ((dir (? str))) -> str !fs-ro
+  (cond
+    ((null dir) (error "periodic leaf test: Alien checkout not found"))
+    ((sh/file-p (sh/path-join dir "ext/audio_rt/linux/adsp_linux_periodic_leaf_s.aln")) dir)
+    ((equal dir (sh/dirname dir)) (error "periodic leaf test: Alien checkout not found"))
+    (t (find-root (sh/dirname dir)))))
+
+;; Surface a compiler, verifier or linker failure before trying to run its output.
+(def- checked ((label str) (cmd (list str))) -> (vec any) !exec
+  (let ((r (sh/exec-cmd cmd "")))
+    (if (= (at r 0) 0) r (error (cat "[FAIL] " label "\n" (at r 1) (at r 2))))))
+
+;; Run both the integrated verifier and the independent strict MIR/object verifier.
+(def- compile-leaf ((root str) (target str) (src str) (obj str)) -> i64 !exec
+  (let ((mir (cat obj ".mir")))
+    (checked "compile periodic leaf"
+             (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "-O2" "--verify-ir"
+                   "--target" target "--file" src "--out-obj" obj "--emit-mir" mir))
+    (checked "strict periodic MIR/object verification"
+             (list (sh/path-join root "build/alien-ir-verify") "--target" target "--strict-unpriv"
+                   "--air-file" mir "--obj-file" obj))
+    0))
+
+;; Build the differential oracle with verified IR and link it to the exact leaf object.
+(def- compile-driver ((root str) (target str) (obj str)) -> i64 !exec
+  (checked "compile periodic test driver"
+           (list (sh/path-join root "build/alien") "-O2" "--verify-ir" "--caps" "ffi,io" "--target" target
+                 "--lib-dir" (sh/path-join root "lib") "--file"
+                 (sh/path-join root "tests/audio_rt/bridges/linux_periodic_leaf_driver.aln") "--out-obj" obj))
+  0)
+
+;; Require a clean exit and the full case count from the linked oracle.
+(def- run-parity ((cmd (list str)) (target str)) -> i64 (!io !exec)
+  (let ((r (checked (cat "periodic parity " target) cmd)))
+    (if (equal (s/trim (at r 1)) "[OK] periodic leaf parity: 2048 fuzz cases plus boundaries")
+      (progn (print (cat (s/trim (at r 1)) " (" target ")")) 0)
+      (error (cat "[FAIL] periodic parity output: " (at r 1) (at r 2))))))
+
+;; Name each single-site production mutation and the expected independent mismatch.
+(def- mutations () -> (list (vec str))
+  (list
+   (vec "(u>= rem d)" "(u> rem d)" "schedule step")
+   (vec "(u> now_ns (- -1 (+ first total)))" "(u>= now_ns (- -1 (+ first total)))" "schedule initial status")
+   (vec "(udiv ns 1000000000)" "(udiv ns 999999999)" "timespec words")
+   (vec "(if (u>= cpu_finish cpu_start) (- cpu_finish cpu_start) 0)" "(- cpu_finish cpu_start)" "sample fields")
+   (vec "(if (u>= st rel) (- st rel) 0)" "(if (u>= fin rel) (- fin rel) 0)" "wake jitter")
+   (vec "(u> fin deadline)" "(u>= fin deadline)" "missed deadlines")
+   (vec "(shr done 1)" "(shr (- done 1) 1)" "p50 rank")
+   (vec "(u> frames max_frames)" "(u>= frames max_frames)" "frame limit")
+   (vec "(if (u< align 8) 8 align)" "(if (u< align 8) 16 align)" "slab alignment")
+   (vec "(if (u< align 8) 8 align)" "(if (< align 8) 8 align)" "slab alignment high bit")
+   (vec "(< (len samples) (* done (sizeof adsp_periodic_sample_t)))"
+        "(<= (len samples) (* done (sizeof adsp_periodic_sample_t)))" "stats status")
+   (vec "(bit-and rc 4294967295)" "0" "sample fields")))
+
+;; Build one mutant at a time. Only a matching oracle failure after a successful build counts.
+(def- run-mutants ((root str) (tmp str) (target str) (cc str) (driver str) (src str)
+                   (pending (list (vec str))) (count i64)) -> i64 (!io !fs !exec)
+  (if (null pending)
+    (progn (print (cat "[OK] periodic leaf mutation kills: " (str count))) 0)
+    (let* ((mutation (car pending))
+           (before (at mutation 0)) (after (at mutation 1)) (label (at mutation 2))
+           (parts (s/split-str src before))
+           (file (sh/path-join tmp "mutant.aln"))
+           (obj (sh/path-join tmp "mutant.o"))
+           (bin (sh/path-join tmp "mutant")))
+      (if (not (= (len parts) 2)) (error (cat "[FAIL] expected one mutation site for " label)))
+      (write-file file (s/replace-all src before after))
+      (compile-leaf root target file obj)
+      (checked "link periodic mutant" (list cc driver obj "-o" bin))
+      (let ((r (sh/exec-cmd (list bin) "")))
+        (if (not (and (= (at r 0) 1) (s/contains (at r 2) (cat "[MISMATCH] " label))))
+          (error (cat "[FAIL] mutation did not produce " label ": " (str (at r 0)) "\n" (at r 1) (at r 2)))))
+      (run-mutants root tmp target cc driver src (cdr pending) (+ count 1)))))
+
+;; Prefer the toolchain's static libc, or use the configured AArch64 sysroot when supplied.
+(def- cross-link-flags ((cc (? str))) -> (? (list str)) (!fs-ro !exec)
+  (if (null cc)
+    nil
+    (let* ((r (checked "locate AArch64 libc" (list cc "-print-file-name=libc.a")))
+           (libc (s/trim (at r 1)))
+           (root (sh/getenv "ALIEN_A64_SYSROOT")))
+      (cond
+        ((and (not (equal libc "libc.a")) (sh/file-p libc)) (list "-static"))
+        ((and root (sh/file-p (sh/path-join root "usr/lib64/libc.a")))
+         (list "-static" (cat "--sysroot=" root) (cat "-B" (sh/path-join root "usr/lib64/"))))
+        (t nil)))))
+
+;; Build both targets unconditionally on Linux and run AArch64 parity under QEMU when available.
+(def- run-suite ((root str) (tmp str) (cc str) (arch str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((src (sh/path-join root "ext/audio_rt/linux/adsp_linux_periodic_leaf_s.aln"))
+         (host (if (equal arch "aarch64") "aarch64-linux" "x86-64-linux"))
+         (other (if (equal arch "aarch64") "x86-64-linux" "aarch64-linux"))
+         (obj (sh/path-join tmp "periodic.o"))
+         (cross (sh/path-join tmp "periodic-cross.o"))
+         (driver (sh/path-join tmp "driver.o"))
+         (bin (sh/path-join tmp "parity"))
+         (qemu (sh/which "qemu-aarch64"))
+         (cross-cc (sh/which "aarch64-linux-gnu-gcc"))
+         (flags (cross-link-flags cross-cc)))
+    (compile-leaf root host src obj)
+    (compile-leaf root other src cross)
+    (print "[OK] periodic leaf strict MIR/object verification: x86-64 and AArch64")
+    (compile-driver root host driver)
+    (checked "link periodic parity" (list cc driver obj "-o" bin))
+    (run-parity (list bin) host)
+    (if (equal other "aarch64-linux")
+      (if (and qemu cross-cc flags)
+        (let ((cross-driver (sh/path-join tmp "driver-cross.o"))
+              (cross-bin (sh/path-join tmp "parity-cross")))
+          (compile-driver root other cross-driver)
+          (checked "link AArch64 periodic parity" (append (list cross-cc) flags (list cross-driver cross "-o" cross-bin)))
+          (run-parity (list qemu cross-bin) other))
+        (print "[SKIP] periodic leaf AArch64 execution: QEMU or static AArch64 toolchain not found"))
+      (print "[SKIP] periodic leaf x86-64 execution: AArch64 host"))
+    (run-mutants root tmp host cc driver (read-file src) (mutations) 0)))
+
+;; Standalone entry point and audio_rt suite manifest target.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((os (s/trim (at (checked "uname" (list "uname" "-s")) 1)))
+         (arch (s/trim (at (checked "uname" (list "uname" "-m")) 1)))
+         (cc (sh/which "cc"))
+         (env-root (sh/getenv "ALIEN_AUDIO_RT_ROOT"))
+         (script (sh/getenv "ALIEN_SCRIPT_PATH")))
+    (cond
+      ((not (and (equal os "Linux") (or (equal arch "x86_64") (equal arch "aarch64"))))
+       (progn (print "[SKIP] periodic leaf parity: supported Linux host not found") 0))
+      ((null cc) (progn (print "[SKIP] periodic leaf parity: cc not found") 0))
+      (t
+       (let ((root (find-root (if (null env-root) (if (null script) (sh/cwd) (sh/dirname script)) env-root))))
+         (sh/with-temp-dir "audio_rt_periodic_leaf"
+           (lambda ((tmp str)) -> i64 (run-suite root tmp cc arch))))))))

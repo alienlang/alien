@@ -6,6 +6,9 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- The Linux periodic audio runner uses Typed Alien-S for deadline arithmetic, clock conversion, timing
+  samples, percentile and overrun accounting, and buffer validation. The Linux thread adapter still
+  handles absolute sleeps, clock reads, and kernel callbacks.
 - The Oboe comparator now uses verified Typed Alien-S for channel and frame limits, callback actions, and stream
   shutdown decisions. Its C++ adapter applies those decisions through the Oboe SDK, render callback and gate.
 

@@ -1,0 +1,230 @@
+;;; Allocation-free scheduling and telemetry for the Linux periodic runner.
+;;; Build with --alien-s -O2 --verify-ir and verify the object under --strict-unpriv.
+
+(struct-layout adsp_periodic_sample_t
+  (release_ns u64) (start_ns u64) (finish_ns u64) (deadline_ns u64) (cpu_ns u64) (rc u32))
+
+;; Reject empty dimensions before the caller queries the kernel's frame limit.
+(def adsp_s_periodic_validate_cfg ((rate i64) (frames i64) (periods i64)) -> i64
+  (return (if (or (= rate 0) (= frames 0) (= periods 0)) -2 0)))
+
+;; Check the kernel's advertised frame limit.
+(def adsp_s_periodic_validate_frames ((frames i64) (max_frames i64)) -> i64
+  (return (if (u> frames max_frames) -3 0)))
+
+;; Normalize a kernel's power-of-two slab alignment for LP64 posix_memalign.
+(def adsp_s_periodic_slab_align ((size i64) (align i64)) -> i64
+  (if (or (= size 0) (= align 0) (!= (bit-and align (- align 1)) 0)) (return 0))
+  (return (if (u< align 8) 8 align)))
+
+;; Convert an LP64 timespec's fields to the same unsigned nanosecond word as the Linux adapter.
+(def adsp_s_periodic_to_ns ((seconds i64) (nanoseconds i64)) -> i64
+  (return (+ (* seconds 1000000000) nanoseconds)))
+
+;; Split an unsigned absolute release into seconds and nanoseconds for clock_nanosleep.
+(def adsp_s_periodic_to_timespec ((ns i64) (ts (slice u8 mut))) -> i64
+  (if (or (slice-null? ts) (< (len ts) 16)) (return -1))
+  (let ((seconds i64 (udiv ns 1000000000)))
+    (put-u64! ts 0 seconds)
+    (put-u64! ts 8 (- ns (* seconds 1000000000)))
+    (return 0)))
+
+;; Count faults between the two Linux RUSAGE_THREAD snapshots.
+(def adsp_s_periodic_fault_delta ((before i64) (after i64)) -> i64
+  (return (- after before)))
+
+;; Preserve the public result's precedence when multiple operations failed.
+(def adsp_s_periodic_status ((thread_err i64) (position_ok i64) (producer_errs i64) (callback_errs i64)) -> i64
+  (return (cond
+            ((!= thread_err 0) thread_err)
+            ((= position_ok 0) -15)
+            ((!= producer_errs 0) -16)
+            ((!= callback_errs 0) -17)
+            (t 0))))
+
+;; Record monotonic start/finish and elapsed thread CPU time after the callback.
+(def adsp_s_periodic_record ((sample (slice u8 mut)) (clocks (slice u8)) (release i64) (deadline i64) (rc i64)) -> i64
+  (if (or (slice-null? sample) (< (len sample) (sizeof adsp_periodic_sample_t))
+          (slice-null? clocks) (< (len clocks) 64))
+    (return -1))
+  ;; Fixed-offset loads share the clock block's length guard.
+  (let* ((start i64 (+ (* (load-u64 clocks 0) 1000000000) (load-u64 clocks 8)))
+         (finish i64 (+ (* (load-u64 clocks 16) 1000000000) (load-u64 clocks 24)))
+         (cpu_start i64 (+ (* (load-u64 clocks 32) 1000000000) (load-u64 clocks 40)))
+         (cpu_finish i64 (+ (* (load-u64 clocks 48) 1000000000) (load-u64 clocks 56))))
+    (field-put! adsp_periodic_sample_t release_ns sample 0 release)
+    (field-put! adsp_periodic_sample_t start_ns sample 0 start)
+    (field-put! adsp_periodic_sample_t finish_ns sample 0 finish)
+    (field-put! adsp_periodic_sample_t deadline_ns sample 0 deadline)
+    (field-put! adsp_periodic_sample_t cpu_ns sample 0 (if (u>= cpu_finish cpu_start) (- cpu_finish cpu_start) 0))
+    (field-put! adsp_periodic_sample_t rc sample 0 (bit-and rc 4294967295))
+    (return 0)))
+
+;; Exact 128-bit cumulative period offset in ns with unsigned u64 overflow rejection; returns 0 or -1.
+(def adsp_s_sh_period_off ((sr i64) (frames i64) (p_ns_ov i64) (idx i64) (out_ns (ptr u64 mut))) -> i64
+  (if (ptr-null? out_ns) (return -1))
+  (if (> p_ns_ov 0)
+    (progn
+      (if (!= (umulh idx p_ns_ov) 0) (return -1))
+      (ptr-put-u64! out_ns 0 (* idx p_ns_ov))
+      (return 0)))
+  (if (<= sr 0) (return -1))
+  (let* ((scale i64 (* frames 1000000000))
+         (hi i64 (umulh idx scale))
+         (lo i64 (* idx scale)))
+    (if (u>= hi sr) (return -1))
+    (let ((rem i64 hi) (q i64 0) (b i64 0))
+      (while (< b 64)
+        (set! rem (bit-or (shl rem 1) (shr lo 63)))
+        (set! lo (shl lo 1))
+        (set! q (shl q 1))
+        (if (u>= rem sr) (progn (set! rem (- rem sr)) (set! q (bit-or q 1))))
+        (set! b (+ b 1)))
+      (ptr-put-u64! out_ns 0 q)
+      (return 0))))
+
+;; Validate cumulative span for `periods`, compute `base_ns` and O(1) incremental step
+;; `out_sched[0..4] = [cur_ns, step_q, step_r, denom, rem=0]`; returns 0 or -21.
+(def adsp_s_sh_periodic_base_ns ((sr i64) (frames i64) (periods i64) (p_ns_ov i64) (now_ns i64) (out_sched (ptr u64 mut))) -> i64
+  (if (ptr-null? out_sched) (return -21))
+  (if (!= (call-leaf adsp_s_sh_period_off sr frames p_ns_ov 1 out_sched) 0) (return -21))
+  (let ((q1 i64 (ptr-load-u64 out_sched 0)))
+    (if (!= (call-leaf adsp_s_sh_period_off sr frames p_ns_ov (+ periods 1) out_sched) 0) (return -21))
+    (let* ((first i64 (if (= q1 0) 1 q1))
+           (total i64 (ptr-load-u64 out_sched 0))
+           (denom i64 (if (> p_ns_ov 0) 1 sr))
+           (rem1 i64 (if (> p_ns_ov 0) 0 (- (* frames 1000000000) (* q1 sr)))))
+      (if (or (u> first (- -1 total)) (u> now_ns (- -1 (+ first total)))) (return -21))
+      (ptr-put-u64! out_sched 0 (+ now_ns first))
+      (ptr-put-u64! out_sched 1 q1)
+      (ptr-put-u64! out_sched 2 rem1)
+      (ptr-put-u64! out_sched 3 denom)
+      (ptr-put-u64! out_sched 4 0)
+      (return 0))))
+
+;; Advance O(1) incremental schedule `sched[0..4] = [cur_ns, step_q, step_r, denom, rem]` by one period;
+;; updates `sched[0]` and `sched[4]` in place and returns the new `deadline_ns` (prior `sched[0]` is `release_ns`).
+(def adsp_s_sh_periodic_step ((sched (ptr u64 mut))) -> i64
+  (if (ptr-null? sched) (return 0))
+  (let* ((cur i64 (ptr-load-u64 sched 0))
+         (q i64 (ptr-load-u64 sched 1))
+         (r i64 (ptr-load-u64 sched 2))
+         (d i64 (ptr-load-u64 sched 3))
+         (rem i64 (+ (ptr-load-u64 sched 4) r))
+         (dl i64 (+ cur q)))
+    (if (u>= rem d) (progn (set! rem (- rem d)) (set! dl (+ dl 1))))
+    (ptr-put-u64! sched 0 dl)
+    (ptr-put-u64! sched 4 rem)
+    (return dl)))
+
+;; Insertion sort unsigned u64 subarray `a[lo..hi)` in place (used for small BFPRT base cases and groups of 5).
+(def- insert-sort-u64 ((a (ptr u64 mut)) (lo i64) (hi i64)) -> i64
+  (let ((i i64 (+ lo 1)))
+    (while (< i hi)
+      (let ((key i64 (ptr-load-u64 a i)) (j i64 (- i 1)))
+        (while (and (>= j lo) (u> (ptr-load-u64 a j) key))
+          (ptr-put-u64! a (+ j 1) (ptr-load-u64 a j))
+          (set! j (- j 1)))
+        (ptr-put-u64! a (+ j 1) key))
+      (set! i (+ i 1)))
+    (return 0)))
+
+;; Worst-case O(n) iterative BFPRT median-of-medians selection of unsigned rank `k0` in `a[lo0..hi0)`.
+;; Uses 3-way partition and caller stack `stk[0..47]` (16 frames, supports n <= 5^15 > 3e10) with zero recursion.
+(def- select-kth-u64 ((a (ptr u64 mut)) (lo0 i64) (hi0 i64) (k0 i64) (stk (ptr u64 mut))) -> i64
+  (let ((lo i64 lo0) (hi i64 hi0) (k i64 k0) (sp i64 0) (piv i64 0) (have_piv i64 0))
+    (while (= 1 1)
+      (if (= have_piv 0)
+        (if (<= (- hi lo) 16)
+          (let ((_s i64 (call-leaf insert-sort-u64 a lo hi)))
+            (set! piv (ptr-load-u64 a k))
+            (if (= sp 0) (return piv))
+            (set! have_piv 1))
+          (let ((g i64 0) (pos i64 lo))
+            (while (< pos hi)
+              (let* ((end0 i64 (+ pos 5))
+                     (end i64 (if (< end0 hi) end0 hi))
+                     (_s i64 (call-leaf insert-sort-u64 a pos end))
+                     (med_i i64 (+ pos (shr (- end pos) 1)))
+                     (dst_i i64 (+ lo g))
+                     (tmp i64 (ptr-load-u64 a dst_i)))
+                (ptr-put-u64! a dst_i (ptr-load-u64 a med_i))
+                (ptr-put-u64! a med_i tmp))
+              (set! g (+ g 1))
+              (set! pos (+ pos 5)))
+            (ptr-put-u64! stk sp lo)
+            (ptr-put-u64! stk (+ sp 1) hi)
+            (ptr-put-u64! stk (+ sp 2) k)
+            (set! sp (+ sp 3))
+            (set! hi (+ lo g))
+            (set! k (+ lo (shr g 1)))))
+        (progn
+          (set! sp (- sp 3))
+          (set! lo (ptr-load-u64 stk sp))
+          (set! hi (ptr-load-u64 stk (+ sp 1)))
+          (set! k (ptr-load-u64 stk (+ sp 2)))
+          (let ((lt i64 lo) (i i64 lo) (gt i64 (- hi 1)))
+            (while (<= i gt)
+              (let ((v i64 (ptr-load-u64 a i)))
+                (if (u< v piv)
+                  (progn
+                    (ptr-put-u64! a i (ptr-load-u64 a lt))
+                    (ptr-put-u64! a lt v)
+                    (set! lt (+ lt 1))
+                    (set! i (+ i 1)))
+                  (progn
+                    (if (u> v piv)
+                      (progn
+                        (ptr-put-u64! a i (ptr-load-u64 a gt))
+                        (ptr-put-u64! a gt v)
+                        (set! gt (- gt 1)))
+                      (set! i (+ i 1)))))))
+            (if (< k lt)
+              (progn (set! hi lt) (set! have_piv 0))
+              (progn
+                (if (> k gt)
+                  (progn (set! lo (+ gt 1)) (set! have_piv 0))
+                  (if (= sp 0) (return piv)))))))))
+    (return piv)))
+
+;; Reduce completed samples with unsigned BFPRT ranks floor(n/2) and floor(99*n/100).
+;; The caller provides done execution slots, 48 scratch words and eight result words:
+;; min, p50, p99, max, max wake jitter, total CPU, missed deadlines and callback errors.
+(def adsp_s_sh_periodic_stats ((samples (slice u8)) (done i64) (execs (ptr u64 mut)) (out_sum (ptr u64 mut)) (stk (ptr u64 mut))) -> i64
+  (if (or (ptr-null? out_sum) (< done 0) (> done 4294967295) (< (len samples) (* done (sizeof adsp_periodic_sample_t)))) (return -1))
+  (let ((k i64 0)) (while (< k 8) (ptr-put-u64! out_sum k 0) (set! k (+ k 1))))
+  (if (= done 0) (return 0))
+  (if (or (slice-null? samples) (ptr-null? execs) (ptr-null? stk)) (return -1))
+  (let ((p i64 0) (tot_cpu i64 0) (max_jit i64 0) (min_ex i64 -1) (max_ex i64 0)
+        (missed i64 0) (errors i64 0))
+    (while (< p done)
+      (slice-sub sample samples (* p (sizeof adsp_periodic_sample_t)) (sizeof adsp_periodic_sample_t))
+      (let* ((rel i64 (field-get adsp_periodic_sample_t release_ns sample 0))
+             (st i64 (field-get adsp_periodic_sample_t start_ns sample 0))
+             (fin i64 (field-get adsp_periodic_sample_t finish_ns sample 0))
+             (deadline i64 (field-get adsp_periodic_sample_t deadline_ns sample 0))
+             (cpu i64 (field-get adsp_periodic_sample_t cpu_ns sample 0))
+             (rc i64 (field-get adsp_periodic_sample_t rc sample 0))
+             (ex i64 (if (u>= fin st) (- fin st) 0))
+             (jt i64 (if (u>= st rel) (- st rel) 0)))
+        (ptr-put-u64! execs p ex)
+        (if (u< ex min_ex) (set! min_ex ex))
+        (if (u> ex max_ex) (set! max_ex ex))
+        (set! tot_cpu (+ tot_cpu cpu))
+        (if (u> jt max_jit) (set! max_jit jt))
+        (if (u> fin deadline) (set! missed (+ missed 1)))
+        (if (!= rc 0) (set! errors (+ errors 1))))
+      (set! p (+ p 1)))
+    (let* ((p50_i i64 (shr done 1))
+           (p99_i i64 (umulh (shr (* done 99) 2) 737869762948382065))
+           (p50_v i64 (call-leaf select-kth-u64 execs 0 done p50_i stk))
+           (p99_v i64 (if (= p99_i p50_i) p50_v (call-leaf select-kth-u64 execs p50_i done p99_i stk))))
+      (ptr-put-u64! out_sum 0 min_ex)
+      (ptr-put-u64! out_sum 1 p50_v)
+      (ptr-put-u64! out_sum 2 p99_v)
+      (ptr-put-u64! out_sum 3 max_ex)
+      (ptr-put-u64! out_sum 4 max_jit)
+      (ptr-put-u64! out_sum 5 tot_cpu)
+      (ptr-put-u64! out_sum 6 missed)
+      (ptr-put-u64! out_sum 7 errors)
+      (return 0))))
