@@ -863,16 +863,19 @@
 
 ;; The size caps of design Section 10.3 on every media source file: at most 2,000 lines per file, and at most 150
 ;; lines per top-level definition of an .aln file (from its "(def" line to the next top-level form or docblock).
-;; Phase 0 lints lib/, src/, and tools/ only, so this check covers bench/media/, bench/verify/media/, and tests/media/.
-(def- size-caps () -> i64 (!io !fs-ro !exec)
-  (let* ((files (append (dir-files "bench/media" ".aln")
+;; Phase 0 lints lib/, src/, and tools/ only, so this check covers bench/media/, bench/verify/media/, and tests/media/
+;; at any depth, which keeps a suite split into a subject folder under the same caps.
+(def- size-caps () -> i64 (!io !fs-ro !exec !try)
+  (let* ((w (tt/walk "tests/media"))
+         (files (append (dir-files "bench/media" ".aln")
                   (append (dir-files "bench/media/c" ".c")
                     (append (dir-files "bench/media/c" ".h")
-                      (append (dir-files "bench/verify/media" ".aln") (dir-files "tests/media" ".aln"))))))
+                      (append (dir-files "bench/verify/media" ".aln") (with-ext "tests/media" ".aln" (car w) nil))))))
          (bad (cat (size-caps-scanner-selftest) (cap-loop files ""))))
-    (if (fx= (len bad) 0)
-      (progn (print (cat "[PASS] media size caps: " (str (length files)) " files within 2,000 lines, every definition within 150")) 0)
-      (progn (print (cat "[FAIL] media size caps: " bad)) 1))))
+    (cond ((not (null (cdr w))) (progn (tt/report "media size caps" (cdr w)) 1))
+          ((fx= (len bad) 0)
+           (progn (print (cat "[PASS] media size caps: " (str (length files)) " files within 2,000 lines, every definition within 150")) 0))
+          (t (progn (print (cat "[FAIL] media size caps: " bad)) 1)))))
 
 ;; The files of dir ending with ext, as dir/name.
 (def- dir-files ((dir str) (ext str)) -> (list str) (!fs-ro !exec)
