@@ -2,6 +2,10 @@
 ;;; From the repository root: PATH="$PWD/build:$PATH" tests/crypto/crypto_footgun_audit.aln
 ;;; The default is the fast source gate. Add --caps to also compile the pure crypto
 ;;; import closure with --caps none --strict-types and check the Web Live import-size budget.
+;;; Rules name the files they are about by a key of path-table and never test a path themselves (see in?). The audit fails when
+;;; a row of the table has no file, a key is not used, or a used key is missing. That protects against paths that have become
+;;; wrong by accident, by a move or a typo, so that a rule cannot be switched off and an exemption cannot be left behind
+;;; unnoticed. It does not stop an author who writes around it.
 ;;; Add --self-test to run only the built-in negative and positive rule self-tests.
 ;;; The builtin reader gate reports the first issue per file. It recognizes names, byte transforms,
 ;;; and local let aliases, but does not prove provenance across calls, timing, or TLS correctness.
@@ -15,6 +19,169 @@
 (import ct :as ct)
 (import str :as s)
 (import sh :as sh)
+
+;; --- The files that rules are about ---
+
+;; Every path that a rule uses: a key and the files it stands for. A file belongs to a key when one of its rows matches:
+;; exact is one file, prefix a directory or the start of a name, part a piece anywhere in the path. later-prefix and
+;; later-part are for files that do not exist yet but must be covered from their first day; such a row must match nothing,
+;; and becomes prefix or part when it does.
+(def- path-table () -> any
+  '(("security" (prefix "lib/acr_") (prefix "lib/web/") (prefix "lib/mvc/") (prefix "lib/db/")
+     (prefix "lib/db_mobile/") (prefix "lib/dw/") (prefix "lib/browser/") (prefix "lib/privacy/") (prefix "lib/os")
+     (prefix "lib/crypto") (exact "lib/ml/serve_mods/serve_gpu.aln") (exact "lib/net_mods/websocket.aln")
+     (exact "lib/touch/dev_server.aln"))
+    ("secret-crypto" (exact "lib/ct.aln") (exact "lib/crypto.aln") (exact "lib/argon2.aln") (exact "lib/noise.aln")
+     (exact "lib/age.aln") (exact "lib/bech32.aln") (exact "lib/acr_tls_crypto.aln") (prefix "lib/crypto_")
+     (prefix "lib/noise_") (later-prefix "lib/age_") (later-prefix "lib/age/"))
+    ("crypto-family" (exact "lib/ct.aln") (exact "lib/crypto.aln") (exact "lib/asn1.aln") (exact "lib/argon2.aln")
+     (exact "lib/noise.aln") (exact "lib/age.aln") (exact "lib/webauth.aln") (exact "lib/x509.aln")
+     (exact "lib/pem.aln") (exact "lib/bech32.aln") (prefix "lib/crypto_") (prefix "lib/x509_")
+     (prefix "lib/webauth_") (prefix "lib/asn1_") (prefix "lib/noise_") (later-prefix "lib/age_")
+     (later-prefix "lib/age/"))
+    ("crypto-with-effects" (exact "lib/crypto_secret.aln") (exact "lib/crypto_slhdsa_secret.aln")
+     (exact "lib/crypto_cabi.aln"))
+    ("jose" (prefix "lib/webauth") (part "/jwt") (part "/oidc") (part "/auth.") (later-part "/jose")
+     (later-part "/oauth"))
+    ("tls-or-quic" (part "tls") (part "quic"))
+    ("git-hashes" (exact "lib/git/git_obj.aln") (exact "lib/git/git_index.aln") (exact "lib/git/git_pack.aln"))
+    ("flac-md5" (exact "lib/flac.aln") (exact "lib/flac_crc.aln") (exact "lib/flac_meta.aln")
+     (exact "lib/flac_enc.aln") (exact "lib/audio_pcm.aln") (exact "lib/audio.aln"))
+    ("x509-sha1" (exact "lib/x509.aln") (exact "lib/x509_crypto.aln") (exact "lib/x509_verify.aln"))
+    ;; One file each.
+    ("acr-grpc" (exact "lib/acr_grpc.aln"))
+    ("acr-http" (exact "lib/acr_http.aln"))
+    ("acr-http-client" (exact "lib/acr_http_client.aln"))
+    ("acr-http-pool" (exact "lib/acr_http_pool.aln"))
+    ("acr-pg" (exact "lib/acr_pg.aln"))
+    ("acr-quic" (exact "lib/acr_quic.aln"))
+    ("acr-tls" (exact "lib/acr_tls.aln"))
+    ("acr-tls-crypto" (exact "lib/acr_tls_crypto.aln"))
+    ("acr-tls-pqc" (exact "lib/acr_tls_pqc.aln"))
+    ("acr-tls-sansio-core" (exact "lib/acr_tls_sansio_core.aln"))
+    ("acr-ws" (exact "lib/acr_ws.aln"))
+    ("acr-ws-wire" (exact "lib/acr_ws_wire.aln"))
+    ("agmp-remote" (exact "lib/game/agmp_remote.aln"))
+    ("am-jni-leaf-s" (exact "lib/touch/am_jni_leaf_s.aln"))
+    ("cron" (exact "lib/time_mods/cron.aln"))
+    ("crypto" (exact "lib/crypto.aln"))
+    ("crypto-hash" (exact "lib/crypto_hash.aln"))
+    ("crypto-mldsa" (exact "lib/crypto_mldsa.aln"))
+    ("crypto-mlkem" (exact "lib/crypto_mlkem.aln"))
+    ("crypto-p256" (exact "lib/crypto_p256.aln"))
+    ("crypto-safe" (exact "lib/crypto_safe.aln"))
+    ("crypto-slhdsa" (exact "lib/crypto_slhdsa.aln"))
+    ("crypto-wl" (exact "lib/crypto_wl.aln"))
+    ("embed-wasm" (exact "lib/db/embed_wasm.aln"))
+    ("flac-frame" (exact "lib/flac_frame.aln"))
+    ("hal-core" (exact "lib/os/hal_mods/hal_core.aln"))
+    ("hal-flash-ej" (exact "lib/os/hal_mods/hal_flash_ej.aln"))
+    ("http-cond" (exact "lib/web/http_cond.aln"))
+    ("kernel" (exact "lib/touch_kit/kernel.aln"))
+    ("keystore-tpm" (exact "lib/os/keystore_mods/keystore_tpm.aln"))
+    ("keystore-tpm-s1" (exact "lib/os/keystore_mods/keystore_tpm_s1.aln"))
+    ("mvc-app" (exact "lib/mvc/app.aln"))
+    ("mw" (exact "lib/web/mw.aln"))
+    ("net-core-state-v3" (exact "lib/os/net_mods/net_core_state_v3.aln"))
+    ("net-l2l3" (exact "lib/os/net_mods/net_l2l3.aln"))
+    ("net-live" (exact "lib/browser/net_live.aln"))
+    ("net-tls-host" (exact "lib/os/net_proto_mods/net_tls_host.aln"))
+    ("net-ws" (exact "lib/os/net_proto_mods/net_ws.aln"))
+    ("net-wwan" (exact "lib/os/net_radio_mods/net_wwan.aln"))
+    ("oidc" (exact "lib/web/oidc.aln"))
+    ("pem" (exact "lib/pem.aln"))
+    ("remote-agmp-guard" (exact "lib/game/remote_agmp_guard.aln"))
+    ("serve-gpu" (exact "lib/ml/serve_mods/serve_gpu.aln"))
+    ("stack-depth" (exact "lib/audit_mods/stack_depth.aln"))
+    ("telemetry-core" (exact "lib/mvc/telemetry_core.aln"))
+    ("tk-list" (exact "lib/touch_kit/mob/tk_list.aln"))
+    ("touch-app" (exact "lib/touch/app.aln"))
+    ("trainer" (exact "lib/ml/train_mods/trainer.aln"))
+    ("ui-hw-sm" (exact "lib/os/ui_hw_sm.aln"))
+    ("vault-store-v2" (exact "lib/os/vault_store_v2.aln"))
+    ("webauth" (exact "lib/webauth.aln"))
+    ("webhook-core" (exact "lib/web/webhook_core.aln"))
+    ("websocket" (exact "lib/net_mods/websocket.aln"))
+    ("wm" (exact "lib/os/wm.aln"))
+    ("ws" (exact "lib/web/ws.aln"))
+    ("x509-checked" (exact "lib/x509_checked.aln"))
+    ("x509-crl" (exact "lib/x509_crl.aln"))
+    ("x509-verify" (exact "lib/x509_verify.aln"))))
+
+;; A scanned file: its path and the keys of path-table that it belongs to.
+(struct Src (path str) (keys (map str bool)))
+
+;; The only way for a rule to ask which file it is in: true when p belongs to key.
+(def- in? ((p Src) (key str)) -> bool (has (src-keys p) key))
+
+;; True when a row (kind text) of the table matches path.
+(def- row-matches-p ((row any) (path str)) -> bool
+  (let ((text (str (arg row 1))))
+    (case (arg row 0)
+      (exact (equal path text))
+      ((prefix later-prefix) (s/starts-with path text))
+      ((part later-part) (s/contains path text))
+      (else nil))))
+
+;; Files that a row matches.
+(def- row-files ((row any) (files (list str)) (acc (list str))) -> (list str)
+  (if (null files) (reverse acc) (row-files row (cdr files) (if (row-matches-p row (car files)) (cons (car files) acc) acc))))
+
+;; True when one of rows matches path.
+(def- some-row-p ((rows any) (path str)) -> bool (and (pairp rows) (or (row-matches-p (car rows) path) (some-row-p (cdr rows) path))))
+
+;; Keys of table that path belongs to.
+(def- keys-of ((table any) (path str) (acc (map str bool))) -> (map str bool)
+  (if (not (pairp table)) acc
+    (keys-of (cdr table) path (if (some-row-p (cdr (car table)) path) (put acc (str (car (car table))) t) acc))))
+
+;; The scanned file at path.
+(def- src-of ((path str)) -> Src (make-src path (keys-of (path-table) path (map))))
+
+;; What is wrong with one row of key, or nil.
+(def- row-problem ((key str) (row any) (files (list str))) -> (? str)
+  (let ((kind (arg row 0)) (none (null (row-files row files nil))) (what (cat key ": " (format-sexp row))))
+    (cond
+      ((or (not (member kind '(exact prefix part later-prefix later-part))) (not (stringp (arg row 1))) (equal (arg row 1) "")) (cat what " is not a row"))
+      ((member kind '(later-prefix later-part)) (if none nil (cat what " has files now: drop `later-`")))
+      (none (cat what " matches no file (moved, deleted or misspelled?)"))
+      (t nil))))
+
+;; Problems of the rows of one key in front of acc.
+(def- rows-problems ((key str) (rows any) (files (list str)) (acc (list str))) -> (list str)
+  (if (not (pairp rows)) acc
+    (let ((bad (row-problem key (car rows) files))) (rows-problems key (cdr rows) files (if (null bad) acc (cons bad acc))))))
+
+;; Problems of table: rows without files, keys that stand twice or that no rule uses. seen has the keys before this one.
+(def- table-problems ((table any) (files (list str)) (used (list str)) (seen (list str)) (acc (list str))) -> (list str)
+  (if (not (pairp table)) (reverse acc)
+    (let* ((key (str (car (car table))))
+           (acc1 (cond ((member key seen) (cons (cat key ": this key stands twice") acc))
+                       ((not (member key used)) (cons (cat key ": no rule uses this key") acc))
+                       (t acc))))
+      (table-problems (cdr table) files used (cons key seen) (rows-problems key (cdr (car table)) files acc1)))))
+
+;; True when table has key.
+(def- has-key-p ((table any) (key str)) -> bool (and (pairp table) (or (equal (str (car (car table))) key) (has-key-p (cdr table) key))))
+
+;; Keys of used that table does not have, with a message.
+(def- missing-keys ((used (list str)) (table any)) -> (list str)
+  (cond ((null used) nil)
+        ((not (has-key-p table (car used))) (cons (cat (car used) ": a rule uses this key, but the table does not have it") (missing-keys (cdr used) table)))
+        (t (missing-keys (cdr used) table))))
+
+;; Strings that stand after mark in text. Between the end of mark and the string there are skip quotes; -1 means that mark
+;; ends inside the string, whose rest is wanted.
+(def- strings-after ((text str) (mark str) (skip i64) (from i64) (acc (list str))) -> (list str)
+  (let ((i (string-find text mark from)))
+    (if (fx< i 0) acc
+      (let* ((a (if (fx< skip 0) (fx- (fx+ i (len mark)) 1) (nth-quote text (fx+ i (len mark)) skip))) (b (string-find text "\"" (fx+ a 1))))
+        (strings-after text mark skip (fx+ i 1) (cons (sub text (fx+ a 1) b) acc))))))
+
+;; Place of the quote number n of text at or after i.
+(def- nth-quote ((text str) (i i64) (n i64)) -> i64
+  (let ((q (string-find text "\"" i))) (if (or (fx<= n 0) (fx< q 0)) q (nth-quote text (fx+ q 1) (fx- n 1)))))
+
 ;; Compare names independent of import alias spelling; leave non-symbol forms alone.
 (def- name ((x any)) -> str
   (if (symbolp x)
@@ -27,13 +194,8 @@
 (def- arg ((x any) (i i64)) -> any
   (cond ((not (pairp x)) nil) ((fx= i 0) (car x)) (t (arg (cdr x) (fx- i 1)))))
 ;; Scope clock and PRNG checks to authentication and network/security entrypoints.
-(def- security-path-p ((p str)) -> bool
-  (or (pure-module-p p) (jose-p p) (s/starts-with p "lib/acr_") (s/starts-with p "lib/web/")
-      (s/starts-with p "lib/mvc/") (s/starts-with p "lib/db/") (s/starts-with p "lib/db_mobile/")
-      (s/starts-with p "lib/dw/") (s/starts-with p "lib/browser/") (s/starts-with p "lib/privacy/")
-      (s/starts-with p "lib/os") (s/starts-with p "lib/crypto")
-      (member p '("lib/ml/serve_mods/serve_gpu.aln" "lib/net_mods/websocket.aln"
-                  "lib/touch/dev_server.aln"))))
+(def- security-path-p ((p Src)) -> bool
+  (or (pure-module-p p) (jose-p p) (in? p "security")))
 ;; Recognize known auth operands and MAC producers without matching public ETags, JWT algs or key IDs.
 (def- auth-name-p ((n str)) -> bool
   (and (fx>= (len n) 3)
@@ -100,68 +262,68 @@
 (def- auth-args-p ((xs any) (env (map str EnvEntry))) -> bool
   (and (pairp xs) (or (auth-operand-p (car xs) env) (auth-args-p (cdr xs) env))))
 ;; These comparison helpers use generic local names, so guard the function itself.
-(def- compare-helper-p ((p str) (fnm str)) -> bool
+(def- compare-helper-p ((p Src) (fnm str)) -> bool
   (or (member fnm '("ct-eq" "ct-eq-loop" "bytes-ct-eq" "bytes-ct-eq-loop" "secret-ct-eq" "secret-ct-eq-bytes"
                     "auth-ct-eq" "tls-finished-ok" "has-path-resp" "hs-cli-fin" "hs-srv-fin"
                     "bearer-hdr-matches-p"))
-      (and (equal p "lib/acr_quic.aln") (s/contains fnm "path-response"))
-      (and (equal p "lib/ml/serve_mods/serve_gpu.aln") (s/contains fnm "shutdown"))))
+      (and (in? p "acr-quic") (s/contains fnm "path-response"))
+      (and (in? p "serve-gpu") (s/contains fnm "shutdown"))))
 
 ;; Restrict public comparisons in otherwise sensitive helpers to their specific structural check.
-(def- public-comparison-p ((p str) (fnm str) (x any)) -> bool
-  (or (and (equal p "lib/acr_tls_pqc.aln") (equal fnm "tls-pqc-self-check")
+(def- public-comparison-p ((p Src) (fnm str) (x any)) -> bool
+  (or (and (in? p "acr-tls-pqc") (equal fnm "tls-pqc-self-check")
            (equal (name (arg (arg x 1) 0)) "hmac-sha384-impl")
            (equal (name (arg (arg x 2) 0)) "unhex"))
-      (and (equal p "lib/ml/serve_mods/serve_gpu.aln") (equal fnm "shutdown-route") (equal x '(equal method "POST")))
+      (and (in? p "serve-gpu") (equal fnm "shutdown-route") (equal x '(equal method "POST")))
       ;; Public wire prefixes, encoding labels, and local transaction/cancellation counters.
-      (and (equal p "lib/mvc/telemetry_core.aln") (equal fnm "bearer-hdr-matches-p") (equal x '(string-eq-at trimmed 0 "Bearer ")))
-      (and (equal p "lib/acr_grpc.aln")
+      (and (in? p "telemetry-core") (equal fnm "bearer-hdr-matches-p") (equal x '(string-eq-at trimmed 0 "Bearer ")))
+      (and (in? p "acr-grpc")
            (or (and (member fnm '("gs-cancel-pull" "gs-cancel-emit")) (equal x '(fx= (cdr w) token)))
                (and (member fnm '("gs-await-emit" "gs-await-pull")) (equal x '(fx= tok token)))))
-      (and (equal p "lib/touch/app.aln") (member fnm '("app-commit" "app-abort")) (equal x '(= token (appruntime-pending-token rt))))
-      (and (equal p "lib/net_mods/websocket.aln") (equal fnm "token-in") (equal x '(equal (trim-ows (sub s i e)) token)))
-      (and (equal p "lib/web/http_cond.aln")
+      (and (in? p "touch-app") (member fnm '("app-commit" "app-abort")) (equal x '(= token (appruntime-pending-token rt))))
+      (and (in? p "websocket") (equal fnm "token-in") (equal x '(equal (trim-ows (sub s i e)) token)))
+      (and (in? p "http-cond")
            (or (and (equal fnm "coding-parse") (eq (arg x 0) 'equal) (eq (arg x 1) 's)
                     (member (arg x 2) '("identity" "gzip" "x-gzip" "deflate" "zstd" "br")))
                (and (equal fnm "commas") (equal x '(equal token "")))))
       ;; Public JWT header base64url prefix ("{\"alg\":\"...\"}") check before signature verification.
-      (and (equal p "lib/webauth.aln") (equal fnm "jwt-header-slice-p") (equal x '(string-eq-at token 0 expected)))
+      (and (in? p "webauth") (equal fnm "jwt-header-slice-p") (equal x '(string-eq-at token 0 expected)))
       ;; cron's mac is macro-expanded schedule text, not a message authentication code.
-      (and (equal p "lib/time_mods/cron.aln") (equal fnm "cron-parse-opts") (equal x '(equal mac s)))
+      (and (in? p "cron") (equal fnm "cron-parse-opts") (equal x '(equal mac s)))
       ;; Ethernet 6-byte IPv6 multicast MAC prefix (33:33::), not a message authentication code.
-      (and (equal p "lib/os/net_mods/net_l2l3.aln") (equal fnm "mac-ipv6-mcast-p")
+      (and (in? p "net-l2l3") (equal fnm "mac-ipv6-mcast-p")
            (member x '((fx= (byte mac 0) 51) (fx= (byte mac 1) 51))))
       ;; Public integer frame/state/replay/recovery counters and signature byte-length checks (i64).
-      (and (equal p "lib/game/agmp_remote.aln") (equal fnm "agmp1-verify-frame")
+      (and (in? p "agmp-remote") (equal fnm "agmp1-verify-frame")
            (equal x '(fx= session-id (agmp1state-session-id st))))
-      (and (equal p "lib/game/remote_agmp_guard.aln") (equal fnm "g14-remote-sig-len")
+      (and (in? p "remote-agmp-guard") (equal fnm "g14-remote-sig-len")
            (equal x '(fx= sig-bytes 64)))
-      (and (equal p "lib/os/hal_mods/hal_core.aln") (equal fnm "hal-handoff-enabling-to-draining")
+      (and (in? p "hal-core") (equal fnm "hal-handoff-enabling-to-draining")
            (member x '((fx= expected-state (GS-FENCED)) (fx= expected-state (GS-RUNNING)) (fx= s expected-state))))
-      (and (equal p "lib/os/hal_mods/hal_flash_ej.aln") (equal fnm "pinned-p")
+      (and (in? p "hal-flash-ej") (equal fnm "pinned-p")
            (equal x '(fx= token (ejreplay-token r))))
-      (and (equal p "lib/os/ui_hw_sm.aln") (equal fnm "os-ui-sm-p3-recovery-allowed")
+      (and (in? p "ui-hw-sm") (equal fnm "os-ui-sm-p3-recovery-allowed")
            (equal x '(fx= recovery-token expected-token)))
       ;; UI pagination/tape-turn i64 sequence counters, not cryptographic auth tokens.
-      (and (equal p "lib/touch_kit/kernel.aln") (equal fnm "page-can-consume?")
+      (and (in? p "kernel") (equal fnm "page-can-consume?")
            (equal x '(fx= req-tok cur-tok)))
-      (and (equal p "lib/touch_kit/mob/tk_list.aln") (equal fnm "tk-page-can-consume?")
+      (and (in? p "tk-list") (equal fnm "tk-page-can-consume?")
            (equal x '(= req-tok (TkFeedState-req-tok st))))
-      (and (equal p "lib/touch/am_jni_leaf_s.aln") (equal fnm "am_jni_s_tape_turn")
+      (and (in? p "am-jni-leaf-s") (equal fnm "am_jni_s_tape_turn")
            (equal x '(= pseq token)))
       ;; Public wire/framing tags (1-byte SlotBag/ASN.1 DER/TPM response tags, shard epoch label, webhook header keys).
-      (and (equal p "lib/acr_tls_sansio_core.aln") (equal fnm "decode-slot-bag")
+      (and (in? p "acr-tls-sansio-core") (equal fnm "decode-slot-bag")
            (member x '((fx= want-tag 0) (fx= tb want-tag))))
-      (and (equal p "lib/os/keystore_mods/keystore_tpm.aln") (equal fnm "rt-send-cmd-ex")
+      (and (in? p "keystore-tpm") (equal fnm "rt-send-cmd-ex")
            (equal x '(fx= (tw/tpmrsp-tag (res/ok-val pr)) want-tag)))
-      (and (equal p "lib/os/keystore_mods/keystore_tpm_s1.aln") (equal fnm "tx-call")
+      (and (in? p "keystore-tpm-s1") (equal fnm "tx-call")
            (equal x '(fx= rtag want-tag)))
-      (and (equal p "lib/x509_checked.aln") (equal fnm "x509-der-read-tlv")
+      (and (in? p "x509-checked") (equal fnm "x509-der-read-tlv")
            (equal x '(= (get-u8 buf pos) expected-tag)))
-      (and (equal p "lib/mvc/app.aln") (equal fnm "nonce-shard-loop")
+      (and (in? p "mvc-app") (equal fnm "nonce-shard-loop")
            (member x '((equal req-tag expected-tag) (equal (unifiednonceblock-epoch-tag blk) expected-tag)
                        (equal (unifiednoncegrant-epoch-tag g) expected-tag))))
-      (and (equal p "lib/web/webhook_core.aln") (equal fnm "signature-fields")
+      (and (in? p "webhook-core") (equal fnm "signature-fields")
            (member x '((equal value "") (equal name "t") (equal name "v1"))))))
 
 ;; Clock reads are suspicious inside generators or bindings that name secret material, not deadlines.
@@ -175,8 +337,8 @@
                (s/ends-with n "-salt") (s/ends-with n "-challenge") (s/ends-with n "-session-id")))))
 
 ;; ACR HTTP uses monotonic integers as local reply correlations, not on-wire credentials.
-(def- clock-exception-p ((p str) (x any)) -> bool
-  (and (equal p "lib/acr_http.aln") (equal x '(nonce (sys-time-ns)))))
+(def- clock-exception-p ((p Src) (x any)) -> bool
+  (and (in? p "acr-http") (equal x '(nonce (sys-time-ns)))))
 
 ;; Find clock reads or values propagated from clock-tainted local bindings.
 (def- clock-p ((x any) (env (map str EnvEntry))) -> bool
@@ -359,10 +521,8 @@
         (t (cons op0 (cdr x)))))))
 
 ;; Secret-handling crypto modules audited for runtime 1-byte intern-table side channels.
-(def- secret-crypto-module-p ((p str)) -> bool
-  (or (member p '("lib/ct.aln" "lib/crypto.aln" "lib/argon2.aln" "lib/noise.aln" "lib/age.aln"
-                  "lib/bech32.aln" "lib/acr_tls_crypto.aln"))
-      (s/starts-with p "lib/crypto_") (s/starts-with p "lib/noise_") (s/starts-with p "lib/age_")))
+(def- secret-crypto-module-p ((p Src)) -> bool
+  (in? p "secret-crypto"))
 
 ;; Names of secret, key, scalar, or plaintext buffers checked for 1-byte interning outside pure crypto.
 (def- secret-buf-name-p ((n str)) -> bool
@@ -554,7 +714,7 @@
       (and (ct-fold-fn-p fnm) (non-not-fxxor-p value env))))
 
 ;; Detect fxxor folding diff/zero masks where fxor is required so equal nonzero diffs never cancel.
-(def- ct-mask-xor-fold-p ((p str) (fnm str) (cargs any) (security bool) (env (map str EnvEntry))) -> bool
+(def- ct-mask-xor-fold-p ((p Src) (fnm str) (cargs any) (security bool) (env (map str EnvEntry))) -> bool
   (and (pairp cargs) (pairp (cdr cargs))
        (not (and (null (cdr (cdr cargs))) (or (equal (arg cargs 0) -1) (equal (arg cargs 1) -1))))
        (cond
@@ -595,96 +755,96 @@
     (if (fx> jid 0) (cons (cons qd jid) outer) outer)))
 
 ;; True only for exact non-quasiquoted compile-time LUT forms inside the 3 pinned defmacro builders.
-(def- lut-macro-form-ok-p ((p str) (fnm str) (x any) (ctx i64)) -> bool
+(def- lut-macro-form-ok-p ((p Src) (fnm str) (x any) (ctx i64)) -> bool
   (and (ctx-defmacro-p ctx) (not (ctx-quoted-p ctx))
        (cond
-         ((and (equal p "lib/crypto.aln") (equal fnm "b64-make-enc12-lut"))
+         ((and (in? p "crypto") (equal fnm "b64-make-enc12-lut"))
           (member x '((sub a j (fx+ j 1)) (sub a (fx+ j 1) (fx+ j 2))
                       (sub a (fx+ j 2) (fx+ j 3)) (sub a (fx+ j 3) (fx+ j 4))
                       (sub a i (fx+ i 1)))))
-         ((and (equal p "lib/crypto.aln") (equal fnm "b64-make-dec4-lut"))
+         ((and (in? p "crypto") (equal fnm "b64-make-dec4-lut"))
           (member x '((bytes-byte (fxand v 255)) (bytes-byte (fxand (fxshr v 8) 255))
                       (bytes-byte (fxand (fxshr v 16) 255)) (bytes-byte (fxand (fxshr v 24) 255)))))
-         ((and (equal p "lib/crypto_wl.aln") (equal fnm "wl-rep-lit"))
+         ((and (in? p "crypto-wl") (equal fnm "wl-rep-lit"))
           (equal x '(bytes-byte b)))
          (t nil))))
 
-;; Exact-count drift-ratchet entry pinning one approved bytes-byte or nonce exemption form.
-(struct PinSpec (id str) (kind str) (path str) (fnm str) (form any) (expected i64))
+;; Exact-count drift-ratchet entry pinning one approved bytes-byte or nonce exemption form. file is a key of path-table.
+(struct PinSpec (id str) (kind str) (file str) (fnm str) (form any) (expected i64))
 
 ;; Construct one PinSpec entry concisely.
-(def- ps ((id str) (kind str) (path str) (fnm str) (form any) (expected i64)) -> PinSpec
-  (make-pinspec id kind path fnm form expected))
+(def- ps ((id str) (kind str) (file str) (fnm str) (form any) (expected i64)) -> PinSpec
+  (make-pinspec id kind file fnm form expected))
 
 ;; Pinned exact-form public bytes-byte exemptions (0 Lane 4 secret debt; every count ratcheted).
 (def- bytes-byte-pin-specs () -> (list PinSpec)
   (list
     ;; Public HKDF block counter (1..255).
-    (ps "bb:crypto_wl:hkdf-i" "bytes-byte" "lib/crypto_wl.aln" "hkdf-sha384-loop" '(bytes-byte i) 1)
+    (ps "bb:crypto_wl:hkdf-i" "bytes-byte" "crypto-wl" "hkdf-sha384-loop" '(bytes-byte i) 1)
     ;; Public ML-DSA matrix coordinates, parameter indices, and context length.
-    (ps "bb:mldsa:le16-lo" "bytes-byte" "lib/crypto_mldsa.aln" "le16" '(bytes-byte (fxand x 255)) 1)
-    (ps "bb:mldsa:le16-hi" "bytes-byte" "lib/crypto_mldsa.aln" "le16" '(bytes-byte (fxshr x 8)) 1)
-    (ps "bb:mldsa:mseed-mod" "bytes-byte" "lib/crypto_mldsa.aln" "m-seed" '(bytes-byte (fxmod e l)) 1)
-    (ps "bb:mldsa:mseed-div" "bytes-byte" "lib/crypto_mldsa.aln" "m-seed" '(bytes-byte (fx/ e l)) 1)
-    (ps "bb:mldsa:exp-k" "bytes-byte" "lib/crypto_mldsa.aln" "expand-key" '(bytes-byte k) 1)
-    (ps "bb:mldsa:exp-l" "bytes-byte" "lib/crypto_mldsa.aln" "expand-key" '(bytes-byte l) 1)
-    (ps "bb:mldsa:ctx-len" "bytes-byte" "lib/crypto_mldsa.aln" "message-rep-tr" '(bytes-byte (len ctx)) 1)
+    (ps "bb:mldsa:le16-lo" "bytes-byte" "crypto-mldsa" "le16" '(bytes-byte (fxand x 255)) 1)
+    (ps "bb:mldsa:le16-hi" "bytes-byte" "crypto-mldsa" "le16" '(bytes-byte (fxshr x 8)) 1)
+    (ps "bb:mldsa:mseed-mod" "bytes-byte" "crypto-mldsa" "m-seed" '(bytes-byte (fxmod e l)) 1)
+    (ps "bb:mldsa:mseed-div" "bytes-byte" "crypto-mldsa" "m-seed" '(bytes-byte (fx/ e l)) 1)
+    (ps "bb:mldsa:exp-k" "bytes-byte" "crypto-mldsa" "expand-key" '(bytes-byte k) 1)
+    (ps "bb:mldsa:exp-l" "bytes-byte" "crypto-mldsa" "expand-key" '(bytes-byte l) 1)
+    (ps "bb:mldsa:ctx-len" "bytes-byte" "crypto-mldsa" "message-rep-tr" '(bytes-byte (len ctx)) 1)
     ;; Public ML-KEM PRF domain counters (0..7) and matrix coordinates.
-    (ps "bb:mlkem:cbd-n" "bytes-byte" "lib/crypto_mlkem.aln" "cbd-vec" '(bytes-byte nonce) 2)
-    (ps "bb:mlkem:cbd-n1" "bytes-byte" "lib/crypto_mlkem.aln" "cbd-vec" '(bytes-byte (fx+ nonce 1)) 1)
-    (ps "bb:mlkem:cbd-n2" "bytes-byte" "lib/crypto_mlkem.aln" "cbd-vec" '(bytes-byte (fx+ nonce 2)) 1)
-    (ps "bb:mlkem:cbd-n3" "bytes-byte" "lib/crypto_mlkem.aln" "cbd-vec" '(bytes-byte (fx+ nonce 3)) 1)
-    (ps "bb:mlkem:mat-mod" "bytes-byte" "lib/crypto_mlkem.aln" "mat-seed" '(bytes-byte (fxmod e k)) 1)
-    (ps "bb:mlkem:mat-div" "bytes-byte" "lib/crypto_mlkem.aln" "mat-seed" '(bytes-byte (fx/ e k)) 1)
-    (ps "bb:mlkem:pke-k" "bytes-byte" "lib/crypto_mlkem.aln" "pke-keygen" '(bytes-byte k) 1)
+    (ps "bb:mlkem:cbd-n" "bytes-byte" "crypto-mlkem" "cbd-vec" '(bytes-byte nonce) 2)
+    (ps "bb:mlkem:cbd-n1" "bytes-byte" "crypto-mlkem" "cbd-vec" '(bytes-byte (fx+ nonce 1)) 1)
+    (ps "bb:mlkem:cbd-n2" "bytes-byte" "crypto-mlkem" "cbd-vec" '(bytes-byte (fx+ nonce 2)) 1)
+    (ps "bb:mlkem:cbd-n3" "bytes-byte" "crypto-mlkem" "cbd-vec" '(bytes-byte (fx+ nonce 3)) 1)
+    (ps "bb:mlkem:mat-mod" "bytes-byte" "crypto-mlkem" "mat-seed" '(bytes-byte (fxmod e k)) 1)
+    (ps "bb:mlkem:mat-div" "bytes-byte" "crypto-mlkem" "mat-seed" '(bytes-byte (fx/ e k)) 1)
+    (ps "bb:mlkem:pke-k" "bytes-byte" "crypto-mlkem" "pke-keygen" '(bytes-byte k) 1)
     ;; Public DER signature lengths.
-    (ps "bb:p256:der-clen" "bytes-byte" "lib/crypto_p256.aln" "der-encode-u256" '(bytes-byte clen) 1)
-    (ps "bb:p256:der-blen" "bytes-byte" "lib/crypto_p256.aln" "der-encode-rs" '(bytes-byte (len body)) 1)
+    (ps "bb:p256:der-clen" "bytes-byte" "crypto-p256" "der-encode-u256" '(bytes-byte clen) 1)
+    (ps "bb:p256:der-blen" "bytes-byte" "crypto-p256" "der-encode-rs" '(bytes-byte (len body)) 1)
     ;; Public stream finalization flag (0 or 1).
-    (ps "bb:safe:msg-final" "bytes-byte" "lib/crypto_safe.aln" "msg-nonce" '(bytes-byte (if final 1 0)) 1)
+    (ps "bb:safe:msg-final" "bytes-byte" "crypto-safe" "msg-nonce" '(bytes-byte (if final 1 0)) 1)
     ;; Public TLS/DER wire length/tag encoders and RSA-PSS public signature verification mask.
-    (ps "bb:tlsc:u16-hi" "bytes-byte" "lib/acr_tls_crypto.aln" "bytes-u16-be" '(bytes-byte (fxand (fxshr v 8) 255)) 1)
-    (ps "bb:tlsc:u16-lo" "bytes-byte" "lib/acr_tls_crypto.aln" "bytes-u16-be" '(bytes-byte (fxand v 255)) 1)
-    (ps "bb:tlsc:u24-b2" "bytes-byte" "lib/acr_tls_crypto.aln" "bytes-u24-be" '(bytes-byte (fxand (fxshr v 16) 255)) 1)
-    (ps "bb:tlsc:u24-b1" "bytes-byte" "lib/acr_tls_crypto.aln" "bytes-u24-be" '(bytes-byte (fxand (fxshr v 8) 255)) 1)
-    (ps "bb:tlsc:u24-b0" "bytes-byte" "lib/acr_tls_crypto.aln" "bytes-u24-be" '(bytes-byte (fxand v 255)) 1)
-    (ps "bb:tlsc:u32-b3" "bytes-byte" "lib/acr_tls_crypto.aln" "bytes-u32-be" '(bytes-byte (fxshr v 24)) 1)
-    (ps "bb:tlsc:u32-b2" "bytes-byte" "lib/acr_tls_crypto.aln" "bytes-u32-be" '(bytes-byte (fxshr v 16)) 1)
-    (ps "bb:tlsc:u32-b1" "bytes-byte" "lib/acr_tls_crypto.aln" "bytes-u32-be" '(bytes-byte (fxshr v 8)) 1)
-    (ps "bb:tlsc:u32-b0" "bytes-byte" "lib/acr_tls_crypto.aln" "bytes-u32-be" '(bytes-byte v) 1)
-    (ps "bb:tlsc:rsa-pss" "bytes-byte" "lib/acr_tls_crypto.aln" "rsa-pss-sha256-verify-impl" '(bytes-byte (fxand (byte db0 0) top-mask)) 1)
-    (ps "bb:tlsc:der-len" "bytes-byte" "lib/acr_tls_crypto.aln" "der-length" '(bytes-byte n) 2)
-    (ps "bb:tlsc:der-tag" "bytes-byte" "lib/acr_tls_crypto.aln" "der-wrap" '(bytes-byte tag) 1)
+    (ps "bb:tlsc:u16-hi" "bytes-byte" "acr-tls-crypto" "bytes-u16-be" '(bytes-byte (fxand (fxshr v 8) 255)) 1)
+    (ps "bb:tlsc:u16-lo" "bytes-byte" "acr-tls-crypto" "bytes-u16-be" '(bytes-byte (fxand v 255)) 1)
+    (ps "bb:tlsc:u24-b2" "bytes-byte" "acr-tls-crypto" "bytes-u24-be" '(bytes-byte (fxand (fxshr v 16) 255)) 1)
+    (ps "bb:tlsc:u24-b1" "bytes-byte" "acr-tls-crypto" "bytes-u24-be" '(bytes-byte (fxand (fxshr v 8) 255)) 1)
+    (ps "bb:tlsc:u24-b0" "bytes-byte" "acr-tls-crypto" "bytes-u24-be" '(bytes-byte (fxand v 255)) 1)
+    (ps "bb:tlsc:u32-b3" "bytes-byte" "acr-tls-crypto" "bytes-u32-be" '(bytes-byte (fxshr v 24)) 1)
+    (ps "bb:tlsc:u32-b2" "bytes-byte" "acr-tls-crypto" "bytes-u32-be" '(bytes-byte (fxshr v 16)) 1)
+    (ps "bb:tlsc:u32-b1" "bytes-byte" "acr-tls-crypto" "bytes-u32-be" '(bytes-byte (fxshr v 8)) 1)
+    (ps "bb:tlsc:u32-b0" "bytes-byte" "acr-tls-crypto" "bytes-u32-be" '(bytes-byte v) 1)
+    (ps "bb:tlsc:rsa-pss" "bytes-byte" "acr-tls-crypto" "rsa-pss-sha256-verify-impl" '(bytes-byte (fxand (byte db0 0) top-mask)) 1)
+    (ps "bb:tlsc:der-len" "bytes-byte" "acr-tls-crypto" "der-length" '(bytes-byte n) 2)
+    (ps "bb:tlsc:der-tag" "bytes-byte" "acr-tls-crypto" "der-wrap" '(bytes-byte tag) 1)
     ;; Public USB NCM 1-byte session index.
-    (ps "bb:wwan:ntb-sid" "bytes-byte" "lib/os/net_radio_mods/net_wwan.aln" "ntb-ndp-sig" '(bytes-byte session-id) 1)))
+    (ps "bb:wwan:ntb-sid" "bytes-byte" "net-wwan" "ntb-ndp-sig" '(bytes-byte session-id) 1)))
 
 ;; Find a matching PinSpec for (kind, path, fnm, form), or nil.
-(def- match-pin-spec ((specs (list PinSpec)) (kind str) (p str) (fnm str) (x any)) -> (? PinSpec)
+(def- match-pin-spec ((specs (list PinSpec)) (kind str) (p Src) (fnm str) (x any)) -> (? PinSpec)
   (if (null specs) nil
     (let ((sp (car specs)))
-      (if (and (equal (pinspec-kind sp) kind) (equal (pinspec-path sp) p)
+      (if (and (equal (pinspec-kind sp) kind) (in? p (pinspec-file sp))
                (equal (pinspec-fnm sp) fnm) (equal (pinspec-form sp) x))
         sp
         (match-pin-spec (cdr specs) kind p fnm x)))))
 
 ;; True when a bytes-byte call matches a pinned public-metadata form and its arg is not locally secret-tainted.
-(def- bytes-byte-public-ok-p ((p str) (fnm str) (x any) (arg0 any) (env (map str EnvEntry))) -> bool
+(def- bytes-byte-public-ok-p ((p Src) (fnm str) (x any) (arg0 any) (env (map str EnvEntry))) -> bool
   (and (not (null (match-pin-spec (bytes-byte-pin-specs) "bytes-byte" p fnm x)))
        (not (if (symbolp arg0)
               (let ((an (name arg0))) (or (env-secret-p env an) (env-auth-p env an)))
               (secret-buf-operand-p arg0 env)))))
 
 ;; Increment drift-ratchet count for any matching PinSpec on one form.
-(def- count-pin-hit ((specs (list PinSpec)) (p str) (fnm str) (x any) (counts (map str i64))) -> (map str i64)
+(def- count-pin-hit ((specs (list PinSpec)) (p Src) (fnm str) (x any) (counts (map str i64))) -> (map str i64)
   (if (null specs) counts
     (let* ((sp (car specs))
-           (next (if (and (equal (pinspec-path sp) p) (equal (pinspec-fnm sp) fnm) (equal (pinspec-form sp) x))
+           (next (if (and (in? p (pinspec-file sp)) (equal (pinspec-fnm sp) fnm) (equal (pinspec-form sp) x))
                    (put counts (pinspec-id sp) (fx+ (get-or counts (pinspec-id sp) 0) 1))
                    counts)))
       (count-pin-hit (cdr specs) p fnm x next))))
 
 ;; Walk parsed AST forms of one file to count exact matches for all PinSpecs on that file.
-(def- count-pins-form ((p str) (fnm str) (x any) (specs (list PinSpec)) (counts (map str i64))) -> (map str i64)
+(def- count-pins-form ((p Src) (fnm str) (x any) (specs (list PinSpec)) (counts (map str i64))) -> (map str i64)
   (cond
     ((not (pairp x)) counts)
     ((eq (car x) 'quote) counts)
@@ -695,17 +855,17 @@
          (count-pins-form p fnm (car x) specs (count-pin-hit specs p fnm x counts))))))
 
 ;; Walk a list of AST forms accumulating PinSpec match counts.
-(def- count-pins-list ((p str) (fnm str) (xs any) (specs (list PinSpec)) (counts (map str i64))) -> (map str i64)
+(def- count-pins-list ((p Src) (fnm str) (xs any) (specs (list PinSpec)) (counts (map str i64))) -> (map str i64)
   (if (not (pairp xs)) counts
     (count-pins-list p fnm (cdr xs) specs (count-pins-form p fnm (car xs) specs counts))))
 
 ;; True when any PinSpec targets path p.
-(def- path-has-pins-p ((specs (list PinSpec)) (p str)) -> bool
+(def- path-has-pins-p ((specs (list PinSpec)) (p Src)) -> bool
   (and (not (null specs))
-       (or (equal (pinspec-path (car specs)) p) (path-has-pins-p (cdr specs) p))))
+       (or (in? p (pinspec-file (car specs))) (path-has-pins-p (cdr specs) p))))
 
 ;; Count PinSpec matches in one source string (fast-skipped when path has no pins).
-(def- count-pins-in-src ((p str) (src str) (specs (list PinSpec)) (counts (map str i64))) -> (map str i64)
+(def- count-pins-in-src ((p Src) (src str) (specs (list PinSpec)) (counts (map str i64))) -> (map str i64)
   (if (not (path-has-pins-p specs p)) counts
     (let ((parsed (try-parse-lisp src)))
       (if (eq (at parsed 0) 'ok)
@@ -736,22 +896,22 @@
 (def- nonce-pin-specs () -> (list PinSpec)
   (list
     ;; NIST/RFC 8446 / SP 800-38D self-check vectors with all-zero test IV.
-    (ps "nn:tls:flight-iv" "nonce-bind" "lib/acr_tls.aln" "tls-server-flight-self-check" '(iv (zero-bytes 12)) 1)
-    (ps "nn:tls:alpn-iv" "nonce-bind" "lib/acr_tls.aln" "tls-aes-alpn-self-check" '(iv (zero-bytes 12)) 1)
-    (ps "nn:tls:alpn-tc1" "nonce" "lib/acr_tls.aln" "tls-aes-alpn-self-check" '(aes128-gcm-encrypt k iv "" "") 1)
-    (ps "nn:tls:alpn-tc2" "nonce" "lib/acr_tls.aln" "tls-aes-alpn-self-check" '(aes128-gcm-encrypt k iv "" (zero-bytes 16)) 1)
-    (ps "nn:tls:limit-iv" "nonce-bind" "lib/acr_tls.aln" "tls-limit-self-check" '(iv (zero-bytes 12)) 1)
-    (ps "nn:tls:posths-iv" "nonce-bind" "lib/acr_tls.aln" "tls-post-hs-self-check" '(iv (zero-bytes 12)) 1)
-    (ps "nn:tlspqc:iv" "nonce-bind" "lib/acr_tls_pqc.aln" "tls-pqc-self-check" '(iv (zero-bytes 12)) 1)
-    (ps "nn:tlspqc:tc13" "nonce" "lib/acr_tls_pqc.aln" "tls-pqc-self-check" '(tls-record-seal k iv "" "") 1)
-    (ps "nn:tlspqc:tc14" "nonce" "lib/acr_tls_pqc.aln" "tls-pqc-self-check" '(tls-record-seal k iv "" (zero-bytes 16)) 1)
+    (ps "nn:tls:flight-iv" "nonce-bind" "acr-tls" "tls-server-flight-self-check" '(iv (zero-bytes 12)) 1)
+    (ps "nn:tls:alpn-iv" "nonce-bind" "acr-tls" "tls-aes-alpn-self-check" '(iv (zero-bytes 12)) 1)
+    (ps "nn:tls:alpn-tc1" "nonce" "acr-tls" "tls-aes-alpn-self-check" '(aes128-gcm-encrypt k iv "" "") 1)
+    (ps "nn:tls:alpn-tc2" "nonce" "acr-tls" "tls-aes-alpn-self-check" '(aes128-gcm-encrypt k iv "" (zero-bytes 16)) 1)
+    (ps "nn:tls:limit-iv" "nonce-bind" "acr-tls" "tls-limit-self-check" '(iv (zero-bytes 12)) 1)
+    (ps "nn:tls:posths-iv" "nonce-bind" "acr-tls" "tls-post-hs-self-check" '(iv (zero-bytes 12)) 1)
+    (ps "nn:tlspqc:iv" "nonce-bind" "acr-tls-pqc" "tls-pqc-self-check" '(iv (zero-bytes 12)) 1)
+    (ps "nn:tlspqc:tc13" "nonce" "acr-tls-pqc" "tls-pqc-self-check" '(tls-record-seal k iv "" "") 1)
+    (ps "nn:tlspqc:tc14" "nonce" "acr-tls-pqc" "tls-pqc-self-check" '(tls-record-seal k iv "" (zero-bytes 16)) 1)
     ;; Dedicated derived deterministic GCM-SIV header MAC key (tk is derived per-header and wiped after seal).
-    (ps "nn:vault2:hdr-tag" "nonce" "lib/os/vault_store_v2.aln" "vlt-v2-compute-header-tag"
+    (ps "nn:vault2:hdr-tag" "nonce" "vault-store-v2" "vlt-v2-compute-header-tag"
         '(cs/gcm-siv256-slot-seal tk "AOSVLT2HDRTG" "AOSVLT2-HDR-TAG" dig) 1)
     ;; ChaCha20 keystream expanders (pin rejects recognized constant keys; does not prove key freshness statically).
-    (ps "nn:mw:expand" "nonce" "lib/web/mw.aln" "entropy-expand-chacha20"
+    (ps "nn:mw:expand" "nonce" "mw" "entropy-expand-chacha20"
         '(crypto/chacha20-poly1305-seal seed32 "000000000000" "" zeroes) 1)
-    (ps "nn:mvc:expand" "nonce" "lib/mvc/app.aln" "draw-entropy-pool"
+    (ps "nn:mvc:expand" "nonce" "mvc-app" "draw-entropy-pool"
         '(crypto/chacha20-poly1305-seal key "000000000000" "" zeroes) 1)))
 
 ;; Combined exact-count drift-ratchet pin inventory (all bytes-byte + all nonce exemptions).
@@ -759,11 +919,11 @@
   (append (bytes-byte-pin-specs) (nonce-pin-specs)))
 
 ;; True only for pinned NIST/RFC self-check (iv (zero-bytes 12)) bindings.
-(def- nonce-bind-safe-p ((p str) (fnm str) (b any)) -> bool
+(def- nonce-bind-safe-p ((p Src) (fnm str) (b any)) -> bool
   (not (null (match-pin-spec (nonce-pin-specs) "nonce-bind" p fnm b))))
 
 ;; True only for pinned exact nonce seal forms (rejecting recognized constant keys on CSPRNG expanders).
-(def- nonce-safe-form-p ((p str) (fnm str) (x any) (cargs any) (env (map str EnvEntry))) -> bool
+(def- nonce-safe-form-p ((p Src) (fnm str) (x any) (cargs any) (env (map str EnvEntry))) -> bool
   (let ((sp (match-pin-spec (nonce-pin-specs) "nonce" p fnm x)))
     (and (not (null sp))
          (if (member (pinspec-id sp) '("nn:mw:expand" "nn:mvc:expand"))
@@ -874,7 +1034,7 @@
                 "allow-weak-rsa" "allow-empty-sig" "disable-tls-verify" "fail-open"))))
 
 ;; Flag fail-open constructor and setter calls on X.509, CRL, JWT, OIDC, and PEM parser options.
-(def- fail-open-form-p ((p str) (fnm str) (op str) (cargs any) (x any) (security bool) (env (map str EnvEntry))) -> bool
+(def- fail-open-form-p ((p Src) (fnm str) (op str) (cargs any) (x any) (security bool) (env (map str EnvEntry))) -> bool
   (cond
     ((equal op "make-crlverifyopts")
      (let ((now (eval-const-int (arg cargs 0) env))
@@ -909,12 +1069,12 @@
      (and (fx= (eval-const-bool (arg cargs 4) env) 1)
           (or (fx= (eval-const-bool (arg cargs 5) env) 0)
               (equal (eval-const-int (arg cargs 6) env) 0))))
-    ((and security (not (equal p "lib/pem.aln")) (equal op "make-pemlimits"))
+    ((and security (not (in? p "pem")) (equal op "make-pemlimits"))
      (or (fx= (eval-const-bool (arg cargs 4) env) 1)
          (fx= (eval-const-bool (arg cargs 5) env) 0)))
-    ((and security (not (equal p "lib/pem.aln")) (equal op "pemlimits-with-allow-prose"))
+    ((and security (not (in? p "pem")) (equal op "pemlimits-with-allow-prose"))
      (fx= (eval-const-bool (arg cargs 1) env) 1))
-    ((and security (not (equal p "lib/pem.aln")) (equal op "pemlimits-with-strict-line-len"))
+    ((and security (not (in? p "pem")) (equal op "pemlimits-with-strict-line-len"))
      (fx= (eval-const-bool (arg cargs 1) env) 0))
     (t nil)))
 
@@ -929,58 +1089,57 @@
         (and (fx<= (len lc) 7) (member lc '("md4" "sha-1" "arcfour" "ssh-rsa" "ssh-dss")))))))
 
 ;; Compatibility entries do not exempt comparison, randomness, or TLS-default checks.
-(def- legacy-p ((p str) (fnm str) (n str)) -> bool
+(def- legacy-p ((p Src) (fnm str) (n str)) -> bool
   (cond
     ;; RFC 6455 Sec-WebSocket-Accept, not a MAC. Keep generic hash calls out of other web code.
-    ((equal p "lib/acr_ws_wire.aln")
+    ((in? p "acr-ws-wire")
      (or (and (equal fnm "acr-ws-sha1") (equal n "bytes-sha1"))
          (and (equal fnm "acr-ws-accept-key") (equal n "acr-ws-sha1"))))
-    ((equal p "lib/acr_ws.aln") (and (equal fnm "acr-ws-sha1") (equal n "acr-ws-sha1")))
-    ((equal p "lib/web/ws.aln")
+    ((in? p "acr-ws") (and (equal fnm "acr-ws-sha1") (equal n "acr-ws-sha1")))
+    ((in? p "ws")
      (or (and (equal fnm "ws-sha1") (equal n "bytes-sha1"))
          (and (equal fnm "ws-accept-key") (equal n "ws-sha1"))))
-    ((equal p "lib/net_mods/websocket.aln") (and (equal fnm "ws-accept-key") (equal n "sha1-pair")))
-    ((equal p "lib/os/net_proto_mods/net_ws.aln") (and (equal fnm "os-net-ws-compute-accept") (equal n "sha1")))
+    ((in? p "websocket") (and (equal fnm "ws-accept-key") (equal n "sha1-pair")))
+    ((in? p "net-ws") (and (equal fnm "os-net-ws-compute-accept") (equal n "sha1")))
     ;; RFC 4226 / RFC 6238 HMAC-SHA1 OTP (PRF security, >= 128-bit key enforced in lib/webauth.aln).
     ((member n '("hotp-sha1" "totp-sha1" "totp-verify-sha1")) t)
-    ((equal p "lib/webauth.aln")
+    ((in? p "webauth")
      (and (member fnm '("hotp-sha1" "totp-sha1" "totp-verify-sha1")) (equal n "bytes-hmac-sha1")))
     ;; Compatibility primitives only; call sites elsewhere are checked independently.
-    ((equal p "lib/crypto_hash.aln")
+    ((in? p "crypto-hash")
      (or (and (equal fnm "sha1-hex") (equal n "sha1"))
          (and (member fnm '("sha1" "sha1-span" "sha1-pair")) (equal n "bytes-sha1"))))
     ;; Git object identifiers/checksums and FLAC STREAMINFO sample checksums are public.
-    ((member p '("lib/git/git_obj.aln" "lib/git/git_index.aln" "lib/git/git_pack.aln"))
+    ((in? p "git-hashes")
      (member n '("sha1" "sha1-pair" "sha1-span")))
-    ((member p '("lib/flac.aln" "lib/flac_crc.aln" "lib/flac_meta.aln" "lib/flac_enc.aln" "lib/audio_pcm.aln" "lib/audio.aln"))
+    ((in? p "flac-md5")
      (or (s/starts-with n "md5") (s/ends-with n "-md5") (equal n "def-md5-run")))
     ;; Explicit X.509 legacy support, disabled by default; SHA-1 also parses historical OIDs and computes SKI.
-    ((member p '("lib/x509.aln" "lib/x509_crypto.aln" "lib/x509_verify.aln"))
+    ((in? p "x509-sha1")
      (member n '("sha1" "rsa-sha1" "allow-sha1" "verifyopts-allow-sha1-leaf")))
     ;; Explicit CRL legacy OID/struct/policy plumbing only (disabled by default; never exempts direct hash calls).
-    ((equal p "lib/x509_crl.aln")
+    ((in? p "x509-crl")
      (or (and (equal fnm "") (member n '("allow-sha1" "crlverifyopts-allow-sha1")))
          (and (equal fnm "hash-oid->sym") (equal n "sha1"))
          (and (equal fnm "parse-sig-alg") (member n '("sha1" "rsa-sha1")))
          (and (equal fnm "x509-crl-verify") (equal n "crlverifyopts-allow-sha1"))))
     ;; Existing PostgreSQL compatibility debt. Do not allow other weak algorithms here.
-    ((equal p "lib/acr_pg.aln")
+    ((in? p "acr-pg")
      (or (and (equal fnm "pg-startup-loop") (equal n "pg-md5-password"))
          (and (member fnm '("pg-md5-password" "pg-md5-hex" "md5-rounds" "md5-blocks"))
               (or (s/starts-with n "md5") (equal n "pg-md5-hex")))))
     (t nil)))
 
 ;; A quoted or literal "none" must not become a selected JWT/JOSE algorithm. Allow only existing reject arms.
-(def- none-guard-p ((p str) (fnm str) (x any)) -> bool
-  (and (equal p "lib/web/oidc.aln")
+(def- none-guard-p ((p Src) (fnm str) (x any)) -> bool
+  (and (in? p "oidc")
        (or (and (equal fnm "header-check") (equal x '((equal (wt/ascii-lower alg) "none") (res/Err "oidc: alg=none refused"))))
            (and (equal fnm "algs-hmac-count") (equal x '((or (fx= (len (car xs)) 0) (equal (wt/ascii-lower (car xs)) "none")) -1)))
            (and (equal fnm "jwks-algs-error") (equal x '((equal (wt/ascii-lower (car algs)) "none") "oidc: allowed-algs must not contain none"))))))
 
 ;; Limit the unsigned-algorithm rule to JOSE/OIDC/auth code (SSH 'none' also describes on-disk key wrapping).
-(def- jose-p ((p str)) -> bool
-  (or (s/starts-with p "lib/webauth") (s/contains p "/jwt") (s/contains p "/jose")
-      (s/contains p "/oidc") (s/contains p "/oauth") (s/contains p "/auth.")))
+(def- jose-p ((p Src)) -> bool
+  (in? p "jose"))
 
 ;; Reject insecure TLS configuration uses other than the known explicit opt-in plumbing.
 (def- tls-option-p ((x any)) -> bool
@@ -1017,18 +1176,18 @@
         (t (count-fc-imports-direct (cdr xs) good bad))))))
 
 ;; True only when this exact scope in lib/browser/net_live.aln defines `se?` exactly once as string equality.
-(def- scope-se-eq-ok-p ((p str) (xs any)) -> bool
-  (if (not (equal p "lib/browser/net_live.aln")) nil
+(def- scope-se-eq-ok-p ((p Src) (xs any)) -> bool
+  (if (not (in? p "net-live")) nil
     (let ((c (count-se-defs-direct xs 0 0))) (and (fx= (car c) 1) (fx= (cdr c) 0)))))
 
 ;; Allow only explicit opt-in plumbing, security-scope keying, and the pinned dial rejection checks.
-(def- tls-safe-form-p ((p str) (fnm str) (x any) (se-eq-ok bool)) -> bool
+(def- tls-safe-form-p ((p Src) (fnm str) (x any) (se-eq-ok bool)) -> bool
   (cond
-    ((equal p "lib/acr_tls.aln")
+    ((in? p "acr-tls")
      (and (equal fnm "acr-tls-connect-opts") (equal x '(get-or opts 'insecure-skip-verify "false"))))
-    ((equal p "lib/acr_http_client.aln")
+    ((in? p "acr-http-client")
      (and (equal fnm "https-fetch-dial-impl") (equal x '(equal (get-or tls-opts 'insecure-skip-verify "false") "false"))))
-    ((equal p "lib/browser/net_live.aln")
+    ((in? p "net-live")
      (or (and (equal fnm "tls-opts-trust-ok?")
               (equal x '(equal (get-or opts 'insecure-skip-verify "false") "false")))
          (and se-eq-ok (equal fnm "<top>")
@@ -1038,7 +1197,7 @@
                             (and (se? (get-or opts 'insecure-skip-verify "false") "false")
                                  (or (fx= (len pin) 32)
                                      (and (fx= (len pin) 0) (fx> (len ca) 0))))))))))
-    ((equal p "lib/acr_http_pool.aln")
+    ((in? p "acr-http-pool")
      (cond ((equal fnm "http-pool-dial-error")
             (equal x '((not (equal (get-or to 'insecure-skip-verify "false") "false")) "ERR_POOL_TLS_INSECURE")))
            ((equal fnm "<top>")
@@ -1051,7 +1210,7 @@
                             (bytes-concat (hash-tls-opts-loop m1 sorted nil)))))))
            (t nil)))
     ;; AlienNet mode-3 PIN-only TLS opt-in: strictly gated to NET-TLS-MODE-PIN inside os-net-tls-build-opts.
-    ((equal p "lib/os/net_proto_mods/net_tls_host.aln")
+    ((in? p "net-tls-host")
      (and (equal fnm "os-net-tls-build-opts")
           (equal x '(if (fx= tls-mode (NET-TLS-MODE-PIN))
                       (put m0 'insecure-skip-verify "true")
@@ -1059,14 +1218,14 @@
     (t nil)))
 
 ;; Emit stable rule IDs so self-tests cannot pass because of an unrelated failure.
-(def- atom-rule ((p str) (fnm str) (x any) (security bool) (jose bool) (scope-ok bool)) -> (? str)
+(def- atom-rule ((p Src) (fnm str) (x any) (security bool) (jose bool) (scope-ok bool)) -> (? str)
   (cond
     ((stringp x)
      (let ((lc (bytes-ascii-downcase x)))
        (cond ((s/contains x "/proc/sys/kernel/random/uuid") "uuid-rng")
              ((or (equal lc "alg=none") (and jose (equal lc "none"))) "unsigned-alg")
              ((and security (or (weak-p lc) (equal lc "rc2")) (not (legacy-p p fnm lc))) "legacy-alg")
-             ((and (or (s/contains p "tls") (s/contains p "quic"))
+             ((and (in? p "tls-or-quic")
                    (member lc '("ssl2" "ssl3" "tls1.0" "tls1.1" "tlsv1" "tlsv1.0" "tlsv1.1"))) "tls-version")
              ((tls-option-p x) "tls-default")
              ((and security (fail-open-flag-p x)) "fail-open-parser")
@@ -1078,28 +1237,28 @@
              ((and security (fail-open-flag-p x)) "fail-open-parser")
              ((equal n "acr-tls-connect-insecure") "tls-insecure-call")
              ((and (equal n "tlsclientcfg-with-insecure")
-                   (not (and (equal p "lib/acr_tls.aln") (equal fnm "acr-tls-connect-insecure")))) "tls-insecure-call")
+                   (not (and (in? p "acr-tls") (equal fnm "acr-tls-connect-insecure")))) "tls-insecure-call")
              ((equal n "verifyopts-with-allow-sha1-leaf") "legacy-alg")
              ((and (member n '("read-file" "write-file" "print" "sys-exec" "sys-time-ns" "sys-wall-seconds"
                                "sys-random-bytes" "sys-stat" "sys-lstat" "ffi-open")) (pure-module-p p)) "pure-module-effect")
              ((and (s/starts-with n "!") (member n '("!io" "!net" "!fs" "!fs-ro" "!fs-rw" "!ffi" "!exec" "!actors" "!dyn" "!jit" "!try"))
                    (pure-module-p p)) "pure-module-effect")
              ((and security (or (s/starts-with n "xorshift") (equal n "lcg") (s/starts-with n "lcg-"))
-                   (not (and (equal p "lib/db/embed_wasm.aln") (equal n "lcg-next")))) "weak-prng")
+                   (not (and (in? p "embed-wasm") (equal n "lcg-next")))) "weak-prng")
              ;; Algorithm data can be quoted; qualified references can also be used via funcall.
              ;; In lib/flac_frame.aln also check unqualified weak symbols (e.g. funcall after :only import),
              ;; allowing only the bool parameter `do-md5` inside the pinned top-level `run-frames-stereo`.
              ((and (or (and security (or (weak-p n)
                                          (and (equal n "rc2")
                                               (not (and (not (s/contains (str x) "/"))
-                                                        (or (and (equal p "lib/os/net_mods/net_core_state_v3.aln")
+                                                        (or (and (in? p "net-core-state-v3")
                                                                  (equal fnm "v3-close-live-listener"))
-                                                            (and (equal p "lib/os/wm.aln")
+                                                            (and (in? p "wm")
                                                                  (equal fnm "os-wm-dispatch-event"))))))))
-                       (and (equal p "lib/flac_frame.aln") (weak-p n)
+                       (and (in? p "flac-frame") (weak-p n)
                             (not (and scope-ok (equal fnm "run-frames-stereo") (equal (str x) "do-md5"))))
                        (and (s/contains (str x) "/") (weak-p n)))
-                   (not (and (not (and (equal p "lib/x509_crl.aln") (s/contains (str x) "/")))
+                   (not (and (not (and (in? p "x509-crl") (s/contains (str x) "/")))
                              (legacy-p p fnm n)))) "legacy-alg")
              (t nil))))
     (t nil)))
@@ -1118,8 +1277,8 @@
 
 ;; True only for the exact 9-arg ELF64 stack-depth VerifyOpts forms in lib/audit_mods/stack_depth.aln
 ;; (unrelated to lib/x509_verify.aln's 7-arg X.509 VerifyOpts whose 7th slot is allow-sha1-leaf).
-(def- stack-depth-verifyopts-p ((p str) (fnm str) (x any)) -> bool
-  (and (equal p "lib/audit_mods/stack_depth.aln")
+(def- stack-depth-verifyopts-p ((p Src) (fnm str) (x any)) -> bool
+  (and (in? p "stack-depth")
        (or (and (equal fnm "default-verify-opts")
                 (equal x '(make-verifyopts -1 nil nil nil nil nil nil "" nil)))
            (and (equal fnm "verifyopts-with-trust-alien-rt")
@@ -1129,7 +1288,7 @@
                             (verifyopts-allow-runtime-unwind o) (verifyopts-entry o) v))))))
 
 ;; Detect known comparisons, CT mask folds, intern side channels, hardcoded nonces, fail-open flags, and legacy calls.
-(def- form-rule ((p str) (fnm str) (x any) (security bool) (ctx i64) (env (map str EnvEntry))) -> (? str)
+(def- form-rule ((p Src) (fnm str) (x any) (security bool) (ctx i64) (env (map str EnvEntry))) -> (? str)
   (let* ((op0 (name (car x)))
          (nc (normalize-call x env))
          (op (car nc))
@@ -1138,13 +1297,13 @@
     (cond
       ((and (equal op "make-verifyopts") (not (null (arg cargs 6)))
             (not (stack-depth-verifyopts-p p fnm x))
-            (not (and (equal p "lib/x509_verify.aln")
+            (not (and (in? p "x509-verify")
                       (or (equal (arg cargs 6) '(verifyopts-allow-sha1-leaf o))
                           (and (equal fnm "verifyopts-with-allow-sha1-leaf") (equal (arg cargs 6) 'allow)))))) "sha1-default")
       ((and (equal op "make-crlverifyopts") (not (null (arg cargs 3)))) "sha1-default")
       ((and (equal op "make-tlsclientcfg") (not (null (arg cargs 10)))
-            (not (and (equal p "lib/acr_tls.aln") (equal fnm "acr-tls-connect-opts") (equal (arg cargs 10) 'insecure)))) "tls-default")
-      ((and (equal p "lib/acr_tls.aln") (equal fnm "acr-tls-connect-opts") (equal op "insecure")
+            (not (and (in? p "acr-tls") (equal fnm "acr-tls-connect-opts") (equal (arg cargs 10) 'insecure)))) "tls-default")
+      ((and (in? p "acr-tls") (equal fnm "acr-tls-connect-opts") (equal op "insecure")
             (not (equal x '(insecure (equal verify-opt "true"))))) "tls-default")
       ((fail-open-form-p p fnm op cargs x security env) "fail-open-parser")
       ((or (xor-fold-zero-cmp-p fnm op cargs security env)
@@ -1169,28 +1328,28 @@
             (or (and (not (equal op "fx=")) (not (equal op "fx!=")) (compare-helper-p p fnm))
                 (auth-args-p cargs env))
             (not (public-comparison-p p fnm x))) "non-ct-compare")
-      ((and (equal p "lib/flac_frame.aln") (or (equal op0 "funcall") (equal op0 "apply"))
+      ((and (in? p "flac-frame") (or (equal op0 "funcall") (equal op0 "apply"))
             (pairp (cdr x)) (weak-p (name (arg x 1)))) "legacy-alg")
       ((and (or (weak-p op) (and security (equal op "rc2"))) (not (legacy-p p fnm op))
             ;; Local activation hash variable in an ML checkpoint tuple binding, not a SHA-1 call.
-            (not (and (equal p "lib/ml/train_mods/trainer.aln") (equal x '(sha1 (at w-res 2)))))
+            (not (and (in? p "trainer") (equal x '(sha1 (at w-res 2)))))
             ;; Non-crypto local let*-binding variables named `rc2` (row count / retired contacts, 1-expr binding only).
             (not (and (equal op "rc2") (not (s/contains (str (car x)) "/"))
                       (pairp (cdr x)) (null (cdr (cdr x)))
-                      (or (and (equal p "lib/os/net_mods/net_core_state_v3.aln") (equal fnm "v3-close-live-listener"))
-                          (and (equal p "lib/os/wm.aln") (equal fnm "os-wm-dispatch-event")))))) "legacy-alg")
+                      (or (and (in? p "net-core-state-v3") (equal fnm "v3-close-live-listener"))
+                          (and (in? p "wm") (equal fnm "os-wm-dispatch-event")))))) "legacy-alg")
       ((and security (entropy-name-p op) (pairp cargs)
             (clock-p cargs env) (not (clock-exception-p p x))) "clock-rng")
       (t nil))))
 
 ;; True only for the RFC 9639 FLAC STREAMINFO PCM MD5 parameters on run-frames-stereo in parameter-list position.
-(def- flac-frame-param-p ((p str) (fnm str) (param any) (scope-ok bool)) -> bool
-  (and scope-ok (equal p "lib/flac_frame.aln") (equal fnm "run-frames-stereo")
+(def- flac-frame-param-p ((p Src) (fnm str) (param any) (scope-ok bool)) -> bool
+  (and scope-ok (in? p "flac-frame") (equal fnm "run-frames-stereo")
        (or (equal param '(do-md5 bool)) (equal param '(m fc/md5)))))
 
 ;; Skip the exact FLAC STREAMINFO MD5 return-type annotation only in the def/def- return-type header slot.
-(def- flac-frame-body ((p str) (fnm str) (tail any) (scope-ok bool)) -> any
-  (if (and scope-ok (equal p "lib/flac_frame.aln")
+(def- flac-frame-body ((p Src) (fnm str) (tail any) (scope-ok bool)) -> any
+  (if (and scope-ok (in? p "flac-frame")
            (member fnm '("run-frames-stereo" "decode-run-md5"))
            (pairp tail) (eq (car tail) '->) (pairp (cdr tail))
            (equal (arg tail 1) '(pair dres (pair fc/md5 i64))))
@@ -1198,8 +1357,8 @@
     tail))
 
 ;; True only for the exact qualified RFC 9639 FLAC STREAMINFO PCM MD5 helper calls in lib/flac_frame.aln.
-(def- flac-frame-call-p ((p str) (fnm str) (x any) (scope-ok bool)) -> bool
-  (and scope-ok (equal p "lib/flac_frame.aln")
+(def- flac-frame-call-p ((p Src) (fnm str) (x any) (scope-ok bool)) -> bool
+  (and scope-ok (in? p "flac-frame")
        (or (and (equal fnm "run-frames-stereo")
                 (equal x '(fc/md5-update-samples-b m o1 l0 (fx+ l0 (fx* bs 2)) nb)))
            (and (member fnm '("run-frames" "decode-run-md5")) (equal x '(fc/md5-new))))))
@@ -1221,7 +1380,7 @@
         (if (and (pairp f) (eq (car f) 'module) (pairp (cdr f)) (eq (arg f 1) 'flac_frame)) (fx+ cnt 1) cnt)))))
 
 ;; Scan only immediate members of the unique top-level `(module flac_frame ...)`; impl/nested modules/defs never inherit fc-ok.
-(def- scan-flac-mod-body ((p str) (xs any) (fc-ok bool)) -> (? str)
+(def- scan-flac-mod-body ((p Src) (xs any) (fc-ok bool)) -> (? str)
   (if (not (pairp xs)) (atom-rule p "<top>" xs nil nil nil)
     (let* ((f (car xs))
            (r (if (and fc-ok (flac-frame-direct-def-p f))
@@ -1232,7 +1391,7 @@
       (if (null r) (scan-flac-mod-body p (cdr xs) fc-ok) r))))
 
 ;; Scan top-level forms of lib/flac_frame.aln; grant fc-ok strictly to the unique top-level `(module flac_frame ...)`.
-(def- scan-flac-file ((p str) (xs any) (sole-mod bool)) -> (? str)
+(def- scan-flac-file ((p Src) (xs any) (sole-mod bool)) -> (? str)
   (if (not (pairp xs)) (atom-rule p "<top>" xs nil nil nil)
     (let* ((f (car xs))
            (r (if (and sole-mod (pairp f) (eq (car f) 'module) (pairp (cdr f)) (eq (arg f 1) 'flac_frame))
@@ -1254,7 +1413,7 @@
       (shadow-params-env (cdr ps) (ctx-next-bid ctx) env1))))
 
 ;; Scan a function parameter list, allowing pinned typed parameters only in parameter position.
-(def- scan-params ((p str) (fnm str) (ps any) (security bool) (jose bool) (se-eq-ok bool)
+(def- scan-params ((p Src) (fnm str) (ps any) (security bool) (jose bool) (se-eq-ok bool)
                    (ctx i64) (env (map str EnvEntry)) (used (map i64 bool))) -> (pair (? str) (map i64 bool))
   (cond
     ((not (pairp ps)) (cons (atom-rule p fnm ps security jose se-eq-ok) used))
@@ -1276,14 +1435,14 @@
            (cond-discards-jwt-val-p (cdr clauses) env))))
 
 ;; Scan an implicit or explicit sequential body, rejecting discarded non-final jwt-validate-json-object calls.
-(def- scan-body ((p str) (fnm str) (xs any) (security bool) (jose bool) (se-eq-ok bool)
+(def- scan-body ((p Src) (fnm str) (xs any) (security bool) (jose bool) (se-eq-ok bool)
                  (ctx i64) (env (map str EnvEntry)) (used (map i64 bool))) -> (pair (? str) (map i64 bool))
   (if (seq-discards-jwt-val-p xs env)
     (cons (cat fnm ": fail-open-parser (jwt-validate-json-object)") used)
     (scan-forms p fnm xs security jose se-eq-ok ctx env used)))
 
 ;; Scan match clauses propagating auth/secret provenance from the scrutinee into pattern variables.
-(def- scan-match-clauses ((p str) (fnm str) (clauses any) (a bool) (sec bool) (security bool) (jose bool)
+(def- scan-match-clauses ((p Src) (fnm str) (clauses any) (a bool) (sec bool) (security bool) (jose bool)
                           (se-eq-ok bool) (ctx i64) (env (map str EnvEntry)) (used (map i64 bool)))
     -> (pair (? str) (map i64 bool))
   (if (not (pairp clauses)) (cons nil used)
@@ -1299,7 +1458,7 @@
       (if (null (car r)) (scan-match-clauses p fnm (cdr clauses) a sec security jose se-eq-ok ctx env (cdr r)) r))))
 
 ;; Scan case clauses: treat key-datum (car cl) as unevaluated literal (still running atom rules) and audit body.
-(def- scan-case-clauses ((p str) (fnm str) (clauses any) (security bool) (jose bool) (se-eq-ok bool)
+(def- scan-case-clauses ((p Src) (fnm str) (clauses any) (security bool) (jose bool) (se-eq-ok bool)
                          (ctx i64) (env (map str EnvEntry)) (used (map i64 bool))) -> (pair (? str) (map i64 bool))
   (if (not (pairp clauses)) (cons nil used)
     (let* ((cl (car clauses))
@@ -1312,7 +1471,7 @@
 
 ;; Find the first failure in the reader tree, keeping its enclosing definition as diagnostic context.
 ;; Threads a single-pass scope-aware used-jwt-id set so JWT binding use checks are strictly O(n).
-(def- scan-form ((p str) (fnm str) (x any) (security bool) (jose bool) (se-eq-ok bool)
+(def- scan-form ((p Src) (fnm str) (x any) (security bool) (jose bool) (se-eq-ok bool)
                  (ctx i64) (env (map str EnvEntry)) (used (map i64 bool))) -> (pair (? str) (map i64 bool))
   (cond
     ((vecp x) (scan-vec p fnm x 0 security jose se-eq-ok ctx env used))
@@ -1331,10 +1490,10 @@
          (let ((pr (scan-params p fnm (car rest) security jose nil ctx (if (ctx-qq-p ctx) env (empty-env)) used)))
            (if (null (car pr))
              (let ((sh (shadow-params-env (car rest) ctx env)))
-               (scan-body p fnm (cdr rest) security jose (if (equal p "lib/flac_frame.aln") nil se-eq-ok)
+               (scan-body p fnm (cdr rest) security jose (if (in? p "flac-frame") nil se-eq-ok)
                           (cdr sh) (car sh) (cdr pr)))
              pr))
-         (scan-forms p fnm rest security jose (if (equal p "lib/flac_frame.aln") nil se-eq-ok) ctx env used))))
+         (scan-forms p fnm rest security jose (if (in? p "flac-frame") nil se-eq-ok) ctx env used))))
     ((and (member (car x) '(mv-let bind)) (not (ctx-quote-p ctx)))
      (let ((rest (cdr x)))
        (if (pairp rest)
@@ -1387,7 +1546,7 @@
                                  security jose se-eq-ok ctx env (cdr sr)))))))
     ((member (car x) '(def def- defun defun-local defmacro))
      (let* ((raw (arg x 1)) (n (name (if (pairp raw) (car raw) raw))) (rest (cdr (cdr x)))
-            (def-ok (if (equal p "lib/flac_frame.aln") nil se-eq-ok))
+            (def-ok (if (in? p "flac-frame") nil se-eq-ok))
             (def-ctx (if (eq (car x) 'defmacro) (fxor ctx 1) (fxand ctx -2))))
        (cond
          ((and security (entropy-name-p n) (clock-p rest (empty-env))) (cons (cat n ": clock-rng") used))
@@ -1400,7 +1559,7 @@
        ((eq (car x) 'module)
         (let ((body (cdr (cdr x))))
           (scan-forms p fnm body security jose (if (equal fnm "<top>") (scope-se-eq-ok-p p body) nil) ctx env used)))
-       ((and (eq (car x) 'import) (s/starts-with p "lib/") (not (equal p "lib/crypto_slhdsa.aln"))
+       ((and (eq (car x) 'import) (not (in? p "crypto-slhdsa"))
              (equal (name (arg x 1)) "crypto_slhdsa_internal"))
         (cons "slhdsa-internal-import" used))
        (t (cons nil used))))
@@ -1451,7 +1610,7 @@
 
 ;; Check initializers in their own scope (without treating binder names as call forms), then bind summaries.
 ;; Verifies JWT status binding uses in O(1) from the single-pass scope-aware used-jwt-id set.
-(def- scan-let ((p str) (fnm str) (bindings any) (body any) (security bool) (jose bool) (se-eq-ok bool)
+(def- scan-let ((p Src) (fnm str) (bindings any) (body any) (security bool) (jose bool) (se-eq-ok bool)
                 (ctx i64) (outer (map str EnvEntry)) (known (map str EnvEntry)) (seq bool)
                 (used (map i64 bool))) -> (pair (? str) (map i64 bool))
   (if (not (pairp bindings)) (scan-body p fnm body security jose se-eq-ok ctx known used)
@@ -1465,7 +1624,7 @@
       (cond
         ((and (enventry-clock entry) (entropy-name-p n) (not (clock-exception-p p b)))
          (cons (cat fnm ": clock-rng (" n ")") used))
-        ((and (equal p "lib/acr_tls.aln") (equal fnm "acr-tls-connect-opts") (equal n "insecure")
+        ((and (in? p "acr-tls") (equal fnm "acr-tls-connect-opts") (equal n "insecure")
               (not (equal b '(insecure (equal verify-opt "true")))))
          (cons (cat fnm ": tls-default (insecure)") used))
         ((and is-jwt (or (equal n "_") (s/starts-with n "_")))
@@ -1489,28 +1648,73 @@
                        (t rr))))))))))))
 
 ;; Visit elements, not cdrs as independent calls; dotted tails still receive the atom checks.
-(def- scan-forms ((p str) (fnm str) (xs any) (security bool) (jose bool) (se-eq-ok bool)
+(def- scan-forms ((p Src) (fnm str) (xs any) (security bool) (jose bool) (se-eq-ok bool)
                   (ctx i64) (env (map str EnvEntry)) (used (map i64 bool))) -> (pair (? str) (map i64 bool))
   (if (not (pairp xs)) (cons (atom-rule p fnm xs security jose se-eq-ok) used)
     (let ((r (scan-form p fnm (car xs) security jose se-eq-ok ctx env used)))
       (if (null (car r)) (scan-forms p fnm (cdr xs) security jose se-eq-ok ctx env (cdr r)) r))))
 
 ;; Apply the same policy to forms carried in vector literals.
-(def- scan-vec ((p str) (fnm str) (xs (vec any)) (i i64) (security bool) (jose bool) (se-eq-ok bool)
+(def- scan-vec ((p Src) (fnm str) (xs (vec any)) (i i64) (security bool) (jose bool) (se-eq-ok bool)
                 (ctx i64) (env (map str EnvEntry)) (used (map i64 bool))) -> (pair (? str) (map i64 bool))
   (if (fx>= i (len xs)) (cons nil used)
     (let ((r (scan-form p fnm (at xs i) security jose se-eq-ok ctx env used)))
       (if (null (car r)) (scan-vec p fnm xs (fx+ i 1) security jose se-eq-ok ctx env (cdr r)) r))))
 
 ;; A malformed shipped source fails the audit instead of silently losing coverage.
-(def- scan ((p str) (src str)) -> (? str)
-  (let ((parsed (try-parse-lisp src)))
+(def- scan ((path str) (src str)) -> (? str)
+  (let ((p (src-of path)) (parsed (try-parse-lisp src)))
     (if (eq (at parsed 0) 'ok)
       (let ((forms (at parsed 1)))
-        (if (equal p "lib/flac_frame.aln")
+        (if (in? p "flac-frame")
           (scan-flac-file p forms (fx= (count-flac-mods forms 0) 1))
           (car (scan-forms p "<top>" forms (security-path-p p) (jose-p p) (scope-se-eq-ok-p p forms) 0 (empty-env) (map)))))
       "reader-error")))
+
+;; --- Self-tests: the paths from here on are names for sample sources and need not exist ---
+
+;; This audit's own source.
+(def- audit-src-path () -> str "tests/crypto/crypto_footgun_audit.aln")
+
+;; Keys that rules use, found by a plain search for the two ways to write them: in? with a string, and the pin table (ps).
+(def- used-keys ((src str)) -> (list str) (strings-after src "(in? p \"" -1 0 (strings-after src "(ps \"" 3 0 nil)))
+
+;; Paths under lib/ in the rules, outside path-table. Only a hint for authors: it looks for one spelling.
+(def- stray-paths ((src str)) -> (list str)
+  (let* ((a (string-find src "(def- path-table ()" 0)) (b (string-find src "\n\n" a)) (c (string-find src "\n;; --- Self-tests" 0)))
+    (strings-after (cat (sub src 0 a) (sub src b c)) (cat "\"" "lib/") -1 0 nil)))
+
+;; The table check on made-up tables: each problem is found, and a good table has none.
+(def- table-tests-p () -> bool
+  (let* ((files (list "lib/a.aln" "lib/jwt_x.aln" "lib/d/b.aln"))
+         (try (lambda ((table any) (used (list str))) -> str (s/join-nonempty (append (table-problems table files used nil nil) (missing-keys used table)) "; ")))
+         (one (lambda ((row any)) -> str (try (list (list "k" row)) (list "k"))))
+         (names (lambda ((bad str) (what str)) -> bool (and (s/starts-with bad "k: ") (s/contains bad what) (not (s/contains bad "; "))))))
+    (and (equal (try '(("k" (exact "lib/a.aln") (prefix "lib/d/") (part "/jwt") (later-prefix "lib/age/")) ("m" (later-part "/jose"))) (list "m" "k")) "")
+         (names (one '(exact "lib/gone.aln")) "no file") (names (one '(exact "lib/a")) "no file") (names (one '(exact "lib/d/")) "no file")
+         (names (one '(prefix "lib/e/")) "no file") (names (one '(part "/oidc")) "no file") (names (one '(part "/A")) "no file")
+         (names (one '(later-prefix "lib/d/")) "has files now") (names (one '(later-part "/jwt")) "has files now")
+         (names (one '(exakt "lib/a.aln")) "not a row") (names (one '(exact "")) "not a row") (names (one '(exact)) "not a row")
+         (names (try '(("k" (exact "lib/a.aln"))) nil) "no rule uses")
+         (names (try '(("k" (exact "lib/a.aln")) ("k" (exact "lib/a.aln"))) (list "k")) "stands twice")
+         (names (try '() (list "k")) "does not have it")
+         ;; A renamed file: with the old name the row is named, with the new one all is well.
+         (names (try '(("k" (part "/token"))) (list "k")) "no file")
+         (equal (used-keys "(if (in? p \"b\") (ps \"i\" \"k\" \"a\" \"f\" 'x 1))") (list "b" "a"))
+         (has (src-keys (src-of "lib/jwt_new.aln")) "jose") (has (src-keys (src-of "lib/jose_new.aln")) "jose")
+         (has (src-keys (src-of "lib/age/box.aln")) "crypto-family") (null (map-keys (src-keys (src-of "lib/other/x.aln")))))))
+
+;; Print every problem of path-table and of its use; returns how many there are.
+(def- check-paths ((files (list str))) -> i64 (!io !fs-ro)
+  (if (not (sh/file-p (audit-src-path))) (progn (print (cat "[FAIL] path table: cannot read " (audit-src-path))) 1)
+    (let* ((src (read-file (audit-src-path))) (used (used-keys src)))
+      (fx+ (print-all "[FAIL] path table: " (append (table-problems (path-table) files used nil nil) (missing-keys used (path-table))) 0)
+           (print-all "[FAIL] a rule has a path outside path-table: lib/" (stray-paths src) 0)))))
+
+;; Print every line of xs after head; returns their number.
+(def- print-all ((head str) (xs (list str)) (n i64)) -> i64 !io
+  (if (null xs) n (progn (print (cat head (car xs))) (print-all head (cdr xs) (fx+ n 1)))))
+
 ;; Public identifiers must not hide regressions in the known credential-name inventory.
 (def- compare-names-tested-p ((path str) (names (list str))) -> bool
   (or (null names) (and (equal (scan path (cat "(equal " (car names) " given)")) "<top>: non-ct-compare (equal)")
@@ -1690,27 +1894,20 @@
     ((null files) (cons failures counts))
     ((equal (car files) "") (scan-files (cdr files) failures specs counts))
     (t (let* ((p (car files)) (src (read-file p)) (bad (scan p src))
-              (counts1 (count-pins-in-src p src specs counts)))
+              (counts1 (count-pins-in-src (src-of p) src specs counts)))
          (if (null bad) (scan-files (cdr files) failures specs counts1)
            (progn (print (cat "[FAIL] " p ": " bad)) (scan-files (cdr files) (fx+ failures 1) specs counts1)))))))
 
 ;; Discover the pure crypto family automatically; SecretBuf and C-ABI FFI adapters intentionally need capabilities.
-(def- pure-module-p ((p str)) -> bool
-  (and (not (equal p "lib/crypto_secret.aln"))
-       (not (equal p "lib/crypto_slhdsa_secret.aln"))
-       (not (equal p "lib/crypto_cabi.aln"))
-       (or (member p '("lib/ct.aln" "lib/crypto.aln" "lib/asn1.aln" "lib/argon2.aln" "lib/noise.aln" "lib/age.aln"
-                       "lib/webauth.aln" "lib/x509.aln" "lib/pem.aln" "lib/bech32.aln"))
-           (s/starts-with p "lib/crypto_") (s/starts-with p "lib/x509_")
-           (s/starts-with p "lib/webauth_") (s/starts-with p "lib/asn1_") (s/starts-with p "lib/noise_")
-           (s/starts-with p "lib/age_"))))
+(def- pure-module-p ((p Src)) -> bool
+  (and (in? p "crypto-family") (not (in? p "crypto-with-effects"))))
 
 ;; Import each module so one compiler invocation checks every definition and transitive dependency.
 (def- imports ((files (list str)) (i i64) (acc (list str))) -> (pair i64 str)
   (cond
     ((null files) (cons i (bytes-concat acc)))
-    ((not (pure-module-p (car files))) (imports (cdr files) i acc))
-    (t (let* ((p (car files)) (m (sub p 4 (fx- (len p) 4))))
+    ((not (pure-module-p (src-of (car files)))) (imports (cdr files) i acc))
+    (t (let* ((p (car files)) (m (s/replace-all (sub p 4 (fx- (len p) 4)) "/" ".")))
          (imports (cdr files) (fx+ i 1)
            (cons (cat "(import " (format-sexp (sym m)) " :as m" (str i) ")\n") acc))))))
 
@@ -2013,10 +2210,10 @@
 
 ;; Verify exact-count drift ratchet fails closed on 0 (stale) and 2 (growth) and passes on exact (1).
 (def- drift-ratchet-tests-p () -> bool
-  (let* ((spec (list (ps "test:pin" "bytes-byte" "lib/crypto_wl.aln" "hkdf-sha384-loop" '(bytes-byte i) 1)))
-         (c0 (count-pins-in-src "lib/crypto_wl.aln" "(def- hkdf-sha384-loop (i) 0)" spec (map)))
-         (c1 (count-pins-in-src "lib/crypto_wl.aln" "(def- hkdf-sha384-loop (i) (bytes-byte i))" spec (map)))
-         (c2 (count-pins-in-src "lib/crypto_wl.aln" "(def- hkdf-sha384-loop (i) (cat (bytes-byte i) (bytes-byte i)))" spec (map)))
+  (let* ((spec (list (ps "test:pin" "bytes-byte" "crypto-wl" "hkdf-sha384-loop" '(bytes-byte i) 1)))
+         (c0 (count-pins-in-src (src-of "lib/crypto_wl.aln") "(def- hkdf-sha384-loop (i) 0)" spec (map)))
+         (c1 (count-pins-in-src (src-of "lib/crypto_wl.aln") "(def- hkdf-sha384-loop (i) (bytes-byte i))" spec (map)))
+         (c2 (count-pins-in-src (src-of "lib/crypto_wl.aln") "(def- hkdf-sha384-loop (i) (cat (bytes-byte i) (bytes-byte i)))" spec (map)))
          (r0 (check-pin-ratchet spec c0))
          (r1 (check-pin-ratchet spec c1))
          (r2 (check-pin-ratchet spec c2)))
@@ -2381,7 +2578,7 @@
          (om-ok (omitted-rule-gate-test-p))
          (ov-ok (ctx-qq-overflow-test-p))
          (sc-ok (and (linear-scaling-test-p) (jwt-linear-scaling-test-p) (jwt-nested-linear-scaling-test-p)))
-         (leg-ok (and (ct-tests-p) (self-tests-p) (pinned-tls-tests-p) (flac-frame-tests-p))))
+         (leg-ok (and (ct-tests-p) (table-tests-p) (self-tests-p) (pinned-tls-tests-p) (flac-frame-tests-p))))
     (cond
       ((not ok) (cons nil got-cnt))
       ((not (null cov-err)) (print (cat "[FAIL] rule-coverage: " cov-err)) (cons nil got-cnt))
@@ -2572,11 +2769,11 @@
           (let ((files (s/split-char (at r 1) 0)))
             (if (not (member "lib/crypto.aln" files))
               (progn (print "[FAIL] run from the repository root") 1)
-              (let* ((specs (all-pin-specs))
+              (let* ((specs (all-pin-specs)) (bad-paths (check-paths files))
                      (sr (scan-files files 0 specs (map)))
                      (drift (check-pin-ratchet specs (cdr sr))))
                 (cond
-                  ((fx> (car sr) 0) 1)
+                  ((or (fx> bad-paths 0) (fx> (car sr) 0)) 1)
                   ((not (null drift)) (print (cat "[FAIL] drift-ratchet: " drift)) 1)
                   (t (print (cat "[PASS] crypto footgun source audit and rule self-tests ("
                                  (str st-count) "/" (str st-count) " v2 cases + legacy suite, 18 rules)"))
