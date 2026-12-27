@@ -80,10 +80,10 @@ Native C11, decode-only, with your code in `app.c`:
 
 ```sh
 mkdir -p build/media_sdk/decode
-build/alien --alien-s --hidden --target x86-64-linux -O2 --verify-ir --caps none --file lib/media_core_leaf_s.aln \
+build/alien --alien-s --hidden --target x86-64-linux -O2 --verify-ir --caps none --file lib/media_mods/media_core_leaf_s.aln \
   --emit-header build/media_sdk/decode/amm_leaf_s.h --out-obj build/media_sdk/decode/amm_core_leaf_s.o
 build/alien --lib-dir lib --lib --target x86-64-linux --strict-types --strict-c-abi --lib-prefix amm_ \
-  --file lib/media_ffi_decode_native.aln --emit-header build/media_sdk/decode/amm_native.h --out-obj build/media_sdk/decode/amm_native.o
+  --file lib/media_mods/media_ffi_decode_native.aln --emit-header build/media_sdk/decode/amm_native.h --out-obj build/media_sdk/decode/amm_native.o
 gcc -std=c11 -O2 -Wall -Wextra -Werror -Wpedantic -DAMM_PROFILE=0 -Iext/media_mobile/core -Ibuild/media_sdk/decode \
   -c ext/media_mobile/core/amm_core.c -o build/media_sdk/decode/amm_core.o
 ar rcs build/media_sdk/decode/libalien_media.a build/media_sdk/decode/amm_core.o build/media_sdk/decode/amm_core_leaf_s.o build/media_sdk/decode/amm_native.o
@@ -94,10 +94,10 @@ Native C11, full profile, with your code in `app.c`:
 
 ```sh
 mkdir -p build/media_sdk/full
-build/alien --alien-s --hidden --target x86-64-linux -O2 --verify-ir --caps none --file lib/media_core_leaf_s.aln \
+build/alien --alien-s --hidden --target x86-64-linux -O2 --verify-ir --caps none --file lib/media_mods/media_core_leaf_s.aln \
   --emit-header build/media_sdk/full/amm_leaf_s.h --out-obj build/media_sdk/full/amm_core_leaf_s.o
 build/alien --lib-dir lib --lib --target x86-64-linux --strict-types --strict-c-abi --lib-prefix amm_ \
-  --file lib/media_ffi_full_native.aln --emit-header build/media_sdk/full/amm_native.h --out-obj build/media_sdk/full/amm_native.o
+  --file lib/media_mods/media_ffi_full_native.aln --emit-header build/media_sdk/full/amm_native.h --out-obj build/media_sdk/full/amm_native.o
 gcc -std=c11 -O2 -Wall -Wextra -Werror -Wpedantic -DAMM_PROFILE=1 -Iext/media_mobile/core -Ibuild/media_sdk/full \
   -c ext/media_mobile/core/amm_core.c -o build/media_sdk/full/amm_core.o
 ar rcs build/media_sdk/full/libalien_media.a build/media_sdk/full/amm_core.o build/media_sdk/full/amm_core_leaf_s.o build/media_sdk/full/amm_native.o

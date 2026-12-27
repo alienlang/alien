@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; tests/media/core_leaf_s_test.aln -- 7-target binary audit, AArch64 x18/x28 disassembly check,
 ;;; C99/C11 checks of the generated amm_leaf_s.h, shared-library 0 JUMP_SLOT + hidden-visibility check, and
-;;; exhaustive ASan/UBSan + Valgrind unit suite for `lib/media_core_leaf_s.aln` (Wave 3D). Also checks every public field of
+;;; exhaustive ASan/UBSan + Valgrind unit suite for `lib/media_mods/media_core_leaf_s.aln` (Wave 3D). Also checks every public field of
 ;;; amm_core.h against the record layouts the compiler states for the leaf, and explores every lifecycle schedule with
 ;;; sdk_lifecycle_driver.aln.
 
@@ -9,11 +9,11 @@
 (import str :as s)
 (import mock_jni :as mj)
 
-;; Walk upward from `dir` looking for `lib/media_core_leaf_s.aln`.
+;; Walk upward from `dir` looking for `lib/media_mods/media_core_leaf_s.aln`.
 (def- find-root-up ((dir (? str))) -> str (!fs-ro)
   (cond
     ((or (null dir) (equal dir "")) ".")
-    ((sh/file-p (sh/path-join dir "lib/media_core_leaf_s.aln")) dir)
+    ((sh/file-p (sh/path-join dir "lib/media_mods/media_core_leaf_s.aln")) dir)
     (t (let ((p (sh/dirname dir))) (if (or (equal p dir) (equal p "")) "." (find-root-up p))))))
 
 ;; Probe a host binary on PATH.
@@ -732,7 +732,7 @@
 (def- emit-native-hdr ((alien str) (root str) (wd str)) -> bool (!io !exec)
   (let ((r (sh/exec-cmd (list alien "--lib-dir" (sh/path-join root "lib") "--lib" "--strict-types" "--strict-c-abi"
                               "--lib-prefix" "amm_" "--emit-header" (sh/path-join wd "amm_native.h")
-                              "--file" (sh/path-join root "lib/media_ffi_full_native.aln")
+                              "--file" (sh/path-join root "lib/media_mods/media_ffi_full_native.aln")
                               "--out-obj" (sh/path-join wd "amm_native.o")) "")))
     (or (fx= (at r 0) 0) (progn (print-err (cat "[FAIL] amm_native.h:\n" (at r 1) (at r 2))) nil))))
 
@@ -749,7 +749,7 @@
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((root (find-root-up (sh/cwd)))
          (alien (sh/path-join root "build/alien"))
-         (src (sh/path-join root "lib/media_core_leaf_s.aln"))
+         (src (sh/path-join root "lib/media_mods/media_core_leaf_s.aln"))
          (nm (find-tool "nm"))
          (lnm (find-tool "llvm-nm"))
          (specs (list (vec "x86-64-linux" nil 62 0)

@@ -82,7 +82,7 @@
   ;; v2 size-matrix compiles: AArch64 -O1/-O2/-Os, mobile media decode, and lean web browser Wasm32.
   (def- compile-catalog-v2 () -> (list any)
     (let ((pc "tests/multi_target/fixtures/leaf_cabi/pc.aln")
-          (media "lib/media_ffi_decode_native.aln"))
+          (media "lib/media_mods/media_ffi_decode_native.aln"))
       (list (vec "pc_lib_o1_a64" "full1" pc "-O1" "aarch64-linux" "obj" (lib-flags))
             (vec "pc_lib_o2_a64" "full1" pc "-O2" "aarch64-linux" "obj" (lib-flags))
             (vec "pc_lib_os_a64" "full1" pc "-Os" "aarch64-linux" "obj" (lib-flags))
@@ -99,7 +99,7 @@
           (web "examples/web/starter_api.aln")
           (dbb "bench/db/bench_aliendb.aln")
           (cry "examples/crypto_ct_verified.aln")
-          (mf "lib/media_ffi_full_native.aln")
+          (mf "lib/media_mods/media_ffi_full_native.aln")
           (ta "examples/alienpic/mvc/touch_app.aln")
           (osn "bench/os_net/baselines/alien_os_net_bench_bin.aln")
           (st (list "--strict-types" "--lib-dir" "lib"))
@@ -166,8 +166,8 @@
   (def- compile-catalog-pillars () -> (list any)
     (let ((ld (list "--lib-dir" "lib"))
           (mw (media-wasm-flags)))
-      (list (vec "media_decode_wasm32" "full1" "lib/media_ffi_decode_wasm.aln" "-O1" "wasm32-web" "obj" mw)
-            (vec "media_full_wasm32" "full1" "lib/media_ffi_full_wasm.aln" "-O1" "wasm32-web" "obj" mw)
+      (list (vec "media_decode_wasm32" "full1" "lib/media_mods/media_ffi_decode_wasm.aln" "-O1" "wasm32-web" "obj" mw)
+            (vec "media_full_wasm32" "full1" "lib/media_mods/media_ffi_full_wasm.aln" "-O1" "wasm32-web" "obj" mw)
             (vec "app_dw_x64" "full1" "bench/dw/bench_dw.aln" "-O2" "x86-64-linux" "elf" ld)
             (vec "app_audio_opus_wasm32" "full1" "examples/audio_rt/studio/opus_audition_wasm.aln" "-O1" "wasm32-web" "obj"
                  (list "--lib" "--wasm-compact" "--wasm-strip" "--wasm-no-eh" "--lib-dir" "lib"))

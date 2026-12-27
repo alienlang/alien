@@ -5,8 +5,10 @@
 ;;; must equal the pinned value. The pins were recorded from the bridge at commit 3855e2e475, before its entry points were
 ;;; merged, never from the bridge under test.
 ;;; Usage: jni_fault_test.aln [--root <checkout>] [--dump <dir>] [amm_jni.c]. Run from the repository root.
-;;; - --root takes the bridge, its headers and lib/media_core_leaf_s.aln from another checkout, so a bridge always runs with
-;;;   the leaf it was written for. The model always comes from this checkout.
+;;; - --root takes the bridge, its headers and the media_core_leaf_s leaf from another checkout, so a bridge always runs with
+;;;   the leaf it was written for. The shared module lookup finds the leaf in either layout, so checkouts from before
+;;;   the topic-folder move (lib/media_core_leaf_s.aln) and after it (lib/media_mods/media_core_leaf_s.aln) both work.
+;;;   The model always comes from this checkout.
 ;;; - --dump also writes every trace to <dir>/profile0.txt and <dir>/profile1.txt, even when a pin differs.
 ;;; - amm_jni.c replaces only the bridge source.
 ;;; To update the pins after changing the model or the bridge on purpose:
@@ -16,6 +18,7 @@
 ;;; 4. Pin the values from the --root <old> run, or from the new bridge once its differences are accepted.
 ;;; The last line is JNI_FAULT_TEST_OK.
 
+(import devtools.mod_path :as mp)
 (import mock_jni :as mj)
 (import sh :as sh)
 (import str :as s)
@@ -51,13 +54,13 @@
 (defstruct Opts (root str) (bridge str) (dump str))
 
 ;; Builds the leaf from root, the shared context slot and the driver, and writes the C glue into wd.
-(def- build-parts ((wd str) (tgt str) (root str)) -> bool (!io !fs !exec)
+(def- build-parts ((wd str) (tgt str) (root str)) -> bool (!io !fs !fs-ro !exec)
   (progn
     (write-file (cat wd "/jni.h") (mj/mock-jni-header))
     (write-file (cat wd "/prelude.h") (prelude-h))
     (write-file (cat wd "/limits.c") (limits-c))
     (and (step "leaf" (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir" "--caps" "none"
-                            "--emit-header" (cat wd "/amm_leaf_s.h") "--file" (cat root "/lib/media_core_leaf_s.aln") "--out-obj" (cat wd "/leaf.o")))
+                            "--emit-header" (cat wd "/amm_leaf_s.h") "--file" (sh/path-join root (mp/locate root "lib/media_core_leaf_s.aln")) "--out-obj" (cat wd "/leaf.o")))
          (step "context slot" (list "build/alien" "--hidden" "--target" tgt "-O2" "--allow-static-mut" "--verify-ir"
                                     "--file" "tests/media/sdk_c_state.als" "--out-obj" (cat wd "/state.o")))
          (step "driver" (list "build/alien" "-O2" "--strict-types" "--verify-ir" "--caps" "ffi,io" "--target" tgt "--lib-dir" "lib"
@@ -91,7 +94,7 @@
   (write-file (cat dir "/profile" prof ".txt") (at (sh/exec-timeout 120 nil (list (cat wd "/jni_fault_plain" prof) prof "--dump") "") 1)))
 
 ;; Plain and ASan+UBSan runs of both profiles.
-(def- run-all ((cc str) (wd str) (o Opts) (tgt str)) -> i64 (!io !fs !exec)
+(def- run-all ((cc str) (wd str) (o Opts) (tgt str)) -> i64 (!io !fs !fs-ro !exec)
   (let ((san (list "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=all")) (dir (Opts-dump o)))
     (if (not (build-parts wd tgt (Opts-root o))) 1
       (fx+ (let ((fails (fx+ (check-one cc wd o "0" "plain" nil) (check-one cc wd o "1" "plain" nil))))

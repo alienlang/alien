@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; examples/media/studio/build_studio.aln -- Builds the zero-import Wasm32 Mobile Media Studio bundle.
-;;; Compiles lib/media_ffi_full_wasm.aln into <OUT_DIR>/alien_media_full.wasm, compiles
+;;; Compiles lib/media_mods/media_ffi_full_wasm.aln into <OUT_DIR>/alien_media_full.wasm, compiles
 ;;; examples/media/studio/studio_core_wasm.aln into <OUT_DIR>/studio_core.wasm, generates
 ;;; <OUT_DIR>/index.html from the pure sibling studio_html.aln, and copies studio.mjs, studio.css, and
 ;;; ext/media_mobile/web/index.mjs so <OUT_DIR> is a self-contained static site.
@@ -54,7 +54,7 @@
          (rest (if (pairp args) (cdr args) nil))
          (alien-bin (if (pairp rest) (car rest) "build/alien")))
     (sh/mkdir-p out-dir)
-    (let ((rc (compile-wasm-mod alien-bin "lib/media_ffi_full_wasm.aln"
+    (let ((rc (compile-wasm-mod alien-bin "lib/media_mods/media_ffi_full_wasm.aln"
                 (sh/path-join out-dir "alien_media_full.wasm") nil)))
       (if (not (fx= rc 0))
         rc
