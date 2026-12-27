@@ -482,16 +482,12 @@
               (add-res (chk-known (cat label " raw stdin keeps CRLF, a NUL and invalid UTF-8")
                          (and (fx= (at raw 0) 0) (equal (at raw 1) (raw-want)))
                          (and (equal runtime "acr") (fx= (at raw 0) 1)
-                              (equal (at raw 1) "") (equal (at raw 2) "LispError: File I/O error\n"))
+                              (equal (at raw 1) "") (equal (at raw 2) "LispError: File I/O error\nBacktrace:\n  at dump-raw\n"))
                          "runtime: sys-fd-read-bytes on descriptor 0 raises a file I/O error under ACR on Windows, for a file and for a pipe alike, while read-line on the same handle works"
                          (saw raw))
-                (add-res (chk-known (cat label " an uncaught error and a division by zero exit 1 with a backtrace")
+                (add-res (chk (cat label " an uncaught error and a division by zero exit 1 with a backtrace")
                            (and (fx= (at e 0) 1) (equal (at e 2) "LispError: boom-42\nBacktrace:\n  at xa-cli-main\n")
                                 (fx= (at d 0) 1) (equal (at d 2) "LispError: Division by zero\nBacktrace:\n  at xa-cli-main\n"))
-                           (and (equal runtime "acr") (fx= (at e 0) 1)
-                                (equal (at e 2) "LispError: boom-42\n")
-                                (fx= (at d 0) 1) (equal (at d 2) "LispError: Division by zero\n"))
-                           "runtime: ACR on Windows prints the error and no backtrace, where stock Windows and ACR on Linux both name xa-cli-main"
                            (cat (saw e) " | " (saw d)))
                   (add-res (chk (cat label " cli-args returns what followed --")
                              (and (fx= (at c 0) 0) (equal (at c 1) (dump-of (list "a" "" "b c") nil))) (saw c))
@@ -504,7 +500,7 @@
                         (chk-known (cat label " printing with no output handle is quiet")
                           (and (fx= (at noout 0) 0) (equal (at noout 2) ""))
                           (and (equal runtime "acr") (fx= (at noout 0) 1)
-                               (equal (at noout 2) "LispError: File I/O error\n"))
+                               (equal (at noout 2) "LispError: File I/O error\nBacktrace:\n  at xa-cli-main\n"))
                           "runtime: ACR on Windows raises a file I/O error when the process has no stdout handle, as a service or a detached child does not, where stock Windows and both Linux runtimes print into the void and exit 0"
                           (saw noout))))))))))))))
 

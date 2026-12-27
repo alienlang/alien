@@ -152,12 +152,43 @@
       (let ((p ptr (i64->ptr (+ (tc-load base) 123008))))
         (store i64 p 8 0) (store i64 p 16 1) (store val p 24 msg)
         (store i64 p 88 (hp-get)) (store i64 p 96 (hl-get)) (store i64 p 0 tag) (ret)))
-    ;; Same cleanup as the stock saved-context path. TC+73984 marks a transient runtime message.
+    ;; A new error. Its frames are gone by the time native main reports it, so note them now when nothing catches it.
     (routine "rt_fatal_str" ((msg val)) -> () (attrs noguard)
+      (call-void "rt_restore_heap_regs") (call-void "rt_win_bt_save") (tailcall "rt_win_rethrow" msg))
+    ;; Raise an error again after a cleanup, which keeps the frames noted for it, or for the first time.
+    ;; Same cleanup as the stock saved-context path. TC+73984 marks a transient runtime message.
+    (routine "rt_win_rethrow" ((msg val)) -> () (attrs noguard)
       (call-void "rt_restore_heap_regs")
       (let ((tp ptr (i64->ptr (+ (tc-load base) 73984)))) (if (!= (load i64 tp 0) (val->i64 msg)) (store i64 tp 0 0)))
       (call-void "rt_w2s_jev_memo_end") (call-void "rt_sb_unlock_locks" msg)
       (tailcall "rt_win_raise" 1 msg))
+    ;; Keep the function names that rt_print_backtrace would print here, by the same walk, for rt_acr_win_diag_trace.
+    ;; They are static strings, so the record at rt_pal_futex_table+2560 needs neither the heap nor this stack.
+    ;; Only the program's main thread keeps one, and only for an error that nothing on it catches. Every other thread,
+    ;; whether it runs an actor, a scheduler, the reactor or dirty I/O, has a TC from rt_acr_win_alloc_tc, which holds its
+    ;; own address at +130816. Of the handler frames, linked from TC+344 while the sandbox mode is set, those of
+    ;; rt_b_unwind_protect have 12 roots at -8, the older mode at -112 and the older frame at -120. Any other one catches.
+    ;; No link is followed outside this thread's stack, and a chain with such a link leaves no record.
+    (routine "rt_win_bt_save" () -> () (attrs noguard)
+      (let* ((fp i64 (fp-get)) (n i64 0) (steps i64 0) (best ptr (alloca 16)) (tbl i64 (sym-addr "xa_exports_table"))
+             (end i64 (sym-addr "xa_init_program")) (rec i64 (+ (sym-addr "rt_pal_futex_table") 2560)) (tc i64 (tc-load base))
+             (mode i64 (tc-load sandbox)) (h i64 (load i64 (i64->ptr tc) 344)))
+        (if (== (load i64 (i64->ptr tc) 130816) tc) (ret))
+        (store i64 best 0 0) (store i64 best 8 0)
+        (call-ext-raw-void "GetCurrentThreadStackLimits" 0 (ptr->i64 best) (+ (ptr->i64 best) 8))
+        (let ((lo i64 (load i64 best 0)) (top i64 (- (load i64 best 8) 16)) (at i64 fp))
+          (while (!= mode 0)
+            (if (or (u<= h at) (u> h top) (u< (- h 120) lo) (!= (and h 7) 0)) (progn (store i64 (i64->ptr rec) 0 0) (ret)))
+            (if (!= (load i64 (i64->ptr (- h 8)) 0) 12) (ret))
+            (set! at h) (set! mode (load i64 (i64->ptr (- h 112)) 0)) (set! h (load i64 (i64->ptr (- h 120)) 0)))
+          (while (and (u>= fp lo) (u<= fp top) (== (and fp 7) 0) (< n 24) (< steps 4096))
+            (store i64 best 0 0) (store i64 best 8 0)
+            (call-void "rt_bt_scan_any" (load i64 (i64->ptr fp) 8) tbl end best)
+            (if (!= (load i64 best 8) 0) (progn (set! n (+ n 1)) (store i64 (i64->ptr (+ rec (shl n 3))) 0 (load i64 best 8))))
+            (let ((up i64 (load i64 (i64->ptr fp) 0)))
+              (if (or (u<= up fp) (u> (- up fp) 16777216) (!= (and up 7) 0)) (break))
+              (set! fp up) (set! steps (+ steps 1)))))
+        (store i64 (i64->ptr rec) 0 n) (ret)))
     (routine "rt_fatal_str_ex" ((msg val) (force_nl i64)) -> () (attrs noguard) (tailcall "rt_fatal_str" msg))
     (routine "rt_err_val" ((msg val)) -> () (attrs noguard)
       (call-void "rt_restore_heap_regs") (store i64 (i64->ptr (+ (tc-load base) 73984)) 0 0)
@@ -268,9 +299,11 @@
          (dr (xa-air-rt-split-mod-items forms nil nil))
          (ix (xa-air-rt-raw-build-maps-and-lbls (cdr dr) (map) (map) (xa-air-rt-default-sigs) nil (map)))
          (ret-sigs (xa-acr-win-alias-rets (cdr dr) (nth 2 ix)))
-         ;; Include the stock compressor, so that the SHA-1 bridge is checked with the effects of its real callee.
+         ;; Include the stock compressor and table scanners, so that the SHA-1 bridge and rt_win_bt_save are checked with
+         ;; the effects of their real callees.
          (_checked (xa-acr-win-check-overlay-data
-                     (xa-append-fast (xa-acr-win-sched-shared base (put (map) "rt_w1d_sha1_compress" t) nil) overlay) ret-sigs (car dr)))
+                     (xa-append-fast (xa-acr-win-sched-shared base (xa-obj-x64-str-set '("rt_w1d_sha1_compress" "rt_bt_scan_any"
+                         "rt_bt_scan_tbl" "rt_bt_scan_tbl2" "rt_bt_scan_tbl3") (map)) nil) overlay) ret-sigs (car dr)))
          (stock (list (car dr) (cdr dr) ret-sigs (xa-air-rt-add-tramp-lbls (nth 4 ix)) ix
                       (xa-acr-win-overlay-abis (cdr dr) (map)))))
     (cons (xa-acr-validate-manifest-with-stock man stock) stock)))

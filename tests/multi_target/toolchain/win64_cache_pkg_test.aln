@@ -233,12 +233,11 @@
        "    (publish dst payload)\n"
        "    (publish dst want)\n"
        "    (print \"win64-cache-worker OK\")\n"
-       "    (let ((fd (fd-open src 384 0)))\n"
-       "      (print (cat \"fd-open: \" (str (if (fx< fd 0) fd (fd-close fd))))))\n"
        "    0))\n"))
 
-;; Exercise Windows writers and package handling, plus the archive consumer when its input is available.
-(def- wine-check ((tmp str) (dir str) (lib str) (bundle str) (link str) (launch (list str))) -> bool (!io !fs !fs-ro !exec !actors !try)
+;; Exercise Windows writers and package handling, plus the archive consumer when its input is available. prefix is the
+;; private Wine prefix, or "" with one of the caller.
+(def- wine-check ((tmp str) (dir str) (lib str) (bundle str) (link str) (launch (list str)) (prefix str)) -> bool (!io !fs !fs-ro !exec !actors !try)
   (let* ((driver (cat dir "/cache_worker.aln")) (obj (cat dir "/worker.obj")) (exe (cat dir "/worker.exe"))
          (input (cat dir "/crlf source.aln"))
          (cache (cat dir "/cache " (s/hex-to-bytes "c3a9"))) (dst (cat cache "/entry.mc3"))
@@ -259,7 +258,7 @@
         (and (null (sys-readdir temp-root)) (null (sys-readdir tmp2)) (equal (sys-readdir cache) (list "entry.mc3"))))
       (if (equal lib "") nil (wine-archive-check tmp dir lib link launch))
       (win-pkg-parser tmp dir link launch)
-      (win-pkg tmp dir bundle link launch (s/contains probe "fd-open: -38")))))
+      (win-pkg tmp dir bundle link launch prefix))))
 
 ;; Link and run a consumer of the updated COFF archive.
 (def- wine-archive-check ((tmp str) (dir str) (lib str) (link str) (launch (list str))) -> bool (!io !fs !fs-ro !exec)
@@ -295,18 +294,18 @@
           (let ((server (wine-server wine)))
             (if (null server)
               (skip "Wine checks require wineserver for the private prefix" t)
-              (unwind-protect (wine-check tmp dir lib bundle link launch)
+              (unwind-protect (wine-check tmp dir lib bundle link launch (if private prefix ""))
                 (if (sh/dir-p prefix)
                   (progn
                     (run tmp (list "env" setting server "-k"))
                     (ran "wait for private wineserver to exit" (run tmp (list "env" setting server "-w"))))
                   nil))))
-          (wine-check tmp dir lib bundle link launch)))
+          (wine-check tmp dir lib bundle link launch (if private prefix ""))))
       ;; Skip cleanly when either Wine or the Win64 linker wrapper is absent unless Wine checks are required.
       (skip "Wine checks require a Wine executable and a Win64 linker wrapper (ALIEN_WINE and ALIEN_WIN64_LINK)"
         required))))
 
-;; Run the actual spec parser with native file reads even on runtimes where the package CLI cannot open the manifest.
+;; Run the actual spec parser with native file reads.
 (def- win-pkg-parser ((tmp str) (dir str) (link str) (launch (list str))) (!io !fs !fs-ro !exec)
   (let* ((src (cat dir "/pkg_parser.aln")) (obj (cat dir "/pkg_parser.obj")) (exe (cat dir "/pkg_parser.exe"))
          (driver (read-file "tools/scripts/alien-pkg.aln"))
@@ -328,17 +327,19 @@
                       (run tmp (append launch (list exe (wine-path (cat dir "/lf.spec")) (wine-path (cat dir "/crlf.spec")))))))
              "win64-package-parser OK"))))
 
-;; Compile the actual package driver for Windows and compare the emitted bundle to the POSIX fixture.
-(def- win-pkg ((tmp str) (dir str) (bundle str) (link str) (launch (list str)) (no-fd bool)) -> bool (!io !fs-ro !exec)
+;; Compile the actual package driver for Windows and compare the emitted bundle to the POSIX fixture. It takes no drive
+;; letters and refuses links, which /tmp can look like on drive Z, so dir becomes drive T and its working directory.
+(def- win-pkg ((tmp str) (dir str) (bundle str) (link str) (launch (list str)) (prefix str)) -> bool (!io !fs-ro !exec)
   (let ((obj (cat dir "/pkg.obj")) (exe (cat dir "/pkg.exe")) (out (cat dir "/win.bundle")))
     (ran "cross-compile alien-pkg" (run tmp (append (obj-args "tools/scripts/alien-pkg.aln" obj nil) (list "--shake" "--lib-dir" "lib"))))
     (ran "link Win64 alien-pkg" (run tmp (list link obj exe)))
-    (let ((r (run tmp (append launch (list exe "build" "--spec" (wine-path (cat dir "/crlf.spec")) "--out" (wine-path out))))))
-      (if (and no-fd (fx= (at r 0) 1) (s/contains (at r 2) "no such spec, or it exceeds 1 MiB") (null (sys-lstat out)))
-        (skip "Win64 alien-pkg manifest parity: known Wine/Windows runtime limitation, fd-open returns ENOSYS" nil)
-        (progn
-          (ran "Win64 alien-pkg builds a CRLF manifest" r)
-          (check "Win64 and POSIX package bytes agree" (equal (read-file bundle) (read-file out))))))))
+    (if (equal prefix "")
+      (skip "Win64 alien-pkg manifest parity: WINEPREFIX is set, and only a private prefix gets a drive" nil)
+      (progn
+        (ran "map drive T" (run tmp (list "ln" "-sfn" dir (cat prefix "/dosdevices/t:"))))
+        (ran "Win64 alien-pkg builds a CRLF manifest"
+          (run tmp (append (list "env" "-C" dir) (append (cdr launch) (list exe "build" "--spec" "/crlf.spec" "--out" "/win.bundle")))))
+        (check "Win64 and POSIX package bytes agree" (equal (read-file bundle) (read-file out)))))))
 
 ;; Compile from a private scratch tree, with both cache and output directories containing spaces and UTF-8.
 (def- suite ((tmp str)) -> bool (!io !fs !fs-ro !exec !actors !try)

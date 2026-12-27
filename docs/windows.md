@@ -152,7 +152,7 @@ wine actors.exe
   - `-g`, `--check-contracts` and a `--caps` list other than `all` give one shared error naming all three.
   - `--lib`, `--hidden`, `--freestanding`, `--otel` and the other object shapes give `--acr on x86-64-pc-windows-msvc supports --file, --out-obj, --link-exe, --gc-size, --strict-types, --fp-contract and -O2`.
 - **Debug information is DWARF, not PDB.** A stock `-g` object carries eight `.debug_*` sections, so LLVM tools can read it and the Visual Studio debugger cannot use it as native symbols. `-g` with `--link-exe` is an error that points at `lld-link /debug:dwarf`. See [Debug Info](debug-info.md).
-- **Typed Alien-S.** `--alien-s --target win64 --out-obj` compiles freestanding Typed Alien-S leaves to AMD64 COFF. The compiler refuses hosted programs with `--alien-s`.
+- **Typed Alien-S.** `--alien-s --target win64 --out-obj` compiles freestanding Typed Alien-S leaves to AMD64 COFF. The compiler refuses hosted programs with `--alien-s`. See [Windows x64 Objects](alien-s.md#windows-x64-objects).
 - **Unsupported object flags.** The Windows target rejects `--hidden` and `--function-sections`.
 
 ## What Works
@@ -189,7 +189,8 @@ The lists below come from probe programs. The test compiles them for stock and A
 
 - **C libraries and foreign calls.** `--lib`, `export-c` and `extern-c` belong to stock, as [Libraries and C](#libraries-and-c) explains.
 - **Memory-mapped files.** `mmap-file` reads the file. ACR rejects it while compiling.
-- **The wider descriptor surface.** Positional reads and writes, `fd-fstat`, `fd-fstatat`, `fd-size`, `fd-ftruncate`, `fd-write-append`, `fd-renameat2`, `fd-unlinkat` including directory removal, `fd-openat` from the current directory and `sys-eaccess-x` work in stock. ACR rejects them while compiling.
+- **The wider descriptor surface.** Positional reads and writes, `fd-fstat`, `fd-fstatat`, `fd-size`, `fd-ftruncate`, `fd-write-append`, `fd-renameat2`, `fd-unlinkat` including directory removal, `fd-openat` from the current directory, `fd-fsync-dir`, `fd-flock`, read-only maps through `fd-mmap-ro` and `sys-eaccess-x` work in stock. ACR rejects them while compiling.
+- **Every `fd-open` flag.** Stock accepts `NONBLOCK`, `NOFOLLOW`, `REGONLY` and `DIRECTORY`, so you can open a directory for reading. ACR compiles such a call and returns `-38`. Even stock refuses `NONBLOCK` for a named pipe with `-38`, because its reads and writes would still wait.
 
 ## What Doesn't Work, and What You See
 
@@ -246,9 +247,9 @@ Stock is quieter, which makes it more dangerous. A stock program usually compile
   - A stock program can call `GetEnvironmentVariableW` through `extern-c`. Pass an ACR program what it needs as arguments, which `sys-argv` reads.
   - The runtime reads its own variables, such as `ALIEN_ACR_WORKERS`, directly from Windows, so those work.
 - **Stock actor threads don't run.** `spawn` raises `Thread spawn/pool error`, so actors, links, supervisors, sockets and distributed nodes all stop there. Parallel forms don't raise, because an empty pool makes them compute on the calling thread. That keeps the answer right, but it also means a stock benchmark measures one thread whatever the program asked for. Use `--acr` when the work itself matters.
-- **Some descriptor calls aren't there in either runtime.** Reading a directory through a descriptor, `fd-mkdirat`, `fd-fsync-dir`, `fd-fallocate`, `fd-flock`, descriptor memory mapping and `sys-rename-exchange` don't work. Stock returns `-38`, and ACR rejects them while compiling.
-  - `fd-open` also refuses the `NONBLOCK`, `NOFOLLOW`, `REGONLY` and `DIRECTORY` flags with `-38`, so you can't open a directory. Exclusive creation does work.
-  - Positional I/O, metadata through a descriptor and truncation belong to stock alone, as the list above says.
+- **Some descriptor calls aren't there in either runtime.** Reading a directory through a descriptor, `fd-mkdirat`, `fd-fallocate` and `sys-rename-exchange` don't work. Stock returns `-38`, and ACR rejects them while compiling.
+  - Positional I/O, metadata through a descriptor, truncation, locks, maps and the newer `fd-open` flags belong to stock alone, as the list above says.
+- **You can't delete a file mapped by the same process.** On Linux you can unlink a file while `fd-mmap-ro` maps it, and the map keeps the contents. On Windows stock, while the same process maps the file, `sys-unlink` returns `nil` and `fd-unlinkat` returns `-13`. The file keeps its name and contents, so call `fd-munmap` first. That holds when two threads in the same process map and unlink at the same time. When another process maps the file and closes its descriptor, this process's counter does not see that map: under Wine an unlink returns success, the path stays reserved until the other process's map ends, and then the file disappears (real Windows behavior may differ and is untested). While the program has any file open for reading, each unlink takes an extra system call or two. We test this under Wine.
 - **Stock can't tell where a link leads.** `sys-lstat` reports a symbolic link or junction as a link in both runtimes, but `sys-readlink` returns `nil` for it in stock. ACR reads the target.
 - **Don't rely on `fs_safe` to confine paths on Windows, in either runtime.** The library builds in both, but it only understands paths that start with `/` and separate their parts with `/`.
   - `realpath-m` canonicalizes a path such as `/data/../a.txt`. A relative path or one with a drive letter fails with `current directory is not reachable`.

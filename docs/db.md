@@ -294,7 +294,7 @@ AlienDB distinguishes three explicit durability tiers so applications never mist
   - **Recovery**: volatile.
 - **`DurableWalBuffered` (Tier 1)**
   - **Mechanism**: persistent open `O_APPEND` WAL fd (`fd-write-append`; one `pwrite` per commit, falling back to `append-file` when it is `ENOSYS`, as on the Apple PAL).
-  - **Writer Lock**: `<dir>/LOCK` (`LOCK_EX | LOCK_NB`; kept unlocked where `flock` is `ENOSYS`, as on the Apple and Windows PAL).
+  - **Writer Lock**: `<dir>/LOCK` (`LOCK_EX | LOCK_NB`; kept unlocked where `flock` is `ENOSYS`, as on the Apple PAL).
   - **Recovery**: survives process crash; no per-txn `fdatasync`.
 - **`DurableTier2Sync` (Tier 2)**
   - **Mechanism**: persistent open WAL fd + one real `fd-fdatasync` per commit + `fd-fsync-dir` on epoch roll; the WAL extent grows in 256 KiB `fd-fallocate-keep-size` chunks so EOF always equals the logical WAL end.

@@ -1,13 +1,14 @@
 ;;; tests/multi_target/fixtures/leaf_cabi/pc_win64_fs_parity.aln
 ;;; File, directory, and clock builtins that must behave alike on Linux and Win64. Built for both by
 ;;; win64_fs_parity_test.aln. Every check names the value that Linux gives, so one passing output serves both.
-;;; Usage: <program> -- files <empty directory> <link directory> | std | heap | win <empty volume root> <read-only file>
+;;; Usage: <program> -- files <empty directory> <link directory> | fd <empty directory> | std | heap
+;;;        | win <empty volume root> <read-only file>
 ;;; The link directory holds a directory `real` with a file `keep` and a directory `in`, two read-only files `ro1`
 ;;; and `ro2`, and the links `dang` (to the missing `nowhere`), `flink` (to real/keep), `dlink` and `jlink` (to real;
 ;;; `jlink` is a junction on Windows), `deep` (to real/in), `dot` (to `foo./bar`, which the program creates), and the
 ;;; hard link `hard` of real/keep.
 ;;; A `[NOTE]` line confirms a group of checks that Wine cannot settle. The live Windows runner repeats those lines.
-;;; `std` closes its standard input. `win` checks what only Windows does.
+;;; `fd` repeats the descriptor groups of `files`. `std` closes its standard input. `win` checks what only Windows does.
 
 (import str :as s)
 
@@ -187,14 +188,15 @@
     (same bad "many dots" (list (sys-readdir-result (cat x (s/repeat "/sub/.." 400))) (sys-readdir-result (cat x (s/repeat "/." 5) (s/repeat "/sub/./.." 100) "/"))) (list (list "sub") (list "sub")))
     (same bad "dot cleanup" (list (fd-unlinkat -100 (cat x "/sub") 512) (fd-unlinkat -100 (cat x "/") 512) (sys-unlink f)) (list 0 0 t))))
 
-;; A file that lost its name still takes positional and sequential I/O. Wine keeps the name until the close.
+;; A file that lost its name still takes positional and sequential I/O, none of which reaches a new file of that name. For
+;; a file that is only open for writing, Wine keeps the name until the close.
 (def- check-unlinked ((bad int) (d str)) -> bool (!io !fs !ffi)
   (let* ((was (ffi-read-i64 bad 0)) (p (cat d "/temp")) (fd (fd-open p 6 420)))
     (fd-write-append fd "abcd")
-    (same bad "unlink of an open file" (sys-unlink p) t)
+    (same bad "unlink of an open file" (list (sys-unlink p) (sys-stat p) (fd-close (fd-open p 14 420))) (list t nil 0))
     (same bad "positional I/O without a name" (list (fd-pwrite fd "XY" 1) (fd-pread fd 9 0) (fd-write-append fd "e") (fd-pread fd 9 2) (fd-size fd)) (list 2 "aXYd" 1 "Yde" 5))
     (same bad "other calls without a name" (list (at (fd-fstat fd) 4) (fd-ftruncate fd 3) (fd-pread fd 9 0) (fd-fsync fd) (fd-pwrite fd "Z" 3)) (list 5 0 "aXY" 0 1))
-    (same bad "close without a name" (list (fd-close fd) (sys-stat p) (sys-readdir-result d)) (list 0 nil nil))
+    (same bad "close without a name" (list (fd-close fd) (read-file p) (sys-unlink p) (sys-stat p) (sys-readdir-result d)) (list 0 "" t nil nil))
     (write-file p "ab")
     (let ((ap (fd-open p 33 0)) (ro (fd-open p 0 0)))
       (same bad "unlink under two descriptors" (list (sys-unlink p) (fd-pwrite ap "c" 0) (fd-pread ro 9 0) (fd-pwrite ro "x" 0) (fd-close ap) (fd-pread ro 1 2) (fd-close ro) (sys-stat p)) (list t 1 "abc" -9 0 "c" 0 nil)))
@@ -230,6 +232,80 @@
       (same bad "flush of a read-only descriptor" (list (fd-fsync ro) (fd-fdatasync ro) (fd-close ro)) (list 0 0 0)))
     (same bad "directory flush errors" (list (fd-fsync-dir (cat d "/none")) (fd-fsync-dir p)) (list -2 -20))
     (same bad "fd cleanup" (sys-unlink p) t)))
+
+;; Results of `opens` on p for each of `fls`.
+(def- open-all ((p str) (fls (list i64)) (acc (list i64))) -> (list i64) !fs
+  (if (null fls) (reverse acc) (open-all p (cdr fls) (cons (opens p (car fls)) acc))))
+
+;; Every open flag on a missing name, a file and a directory: 4 creates, 8 is exclusive, 16 truncates, 32 appends, 64
+;; refuses a link, 128 never waits, 256 wants a regular file and 512 a directory.
+(def- check-open ((bad int) (d str)) -> bool (!io !fs !ffi !try !dyn)
+  (let ((p (cat d "/" (wide-name) ".dat")))
+    (same bad "open of an absent name" (open-all p (list 0 1 2 33 64 128 256 384 448 512 576) nil) (list -2 -2 -2 -2 -2 -2 -2 -2 -2 -2 -2))
+    (same bad "create under a UTF-8 name" (list (opens p 454) (sys-readdir-result d)) (list 0 (list (cat (wide-name) ".dat"))))
+    (write-file p "abc")
+    (same bad "open of a file" (open-all p (list 0 1 2 6 33 64 65 66 70 97 128 256 384 448 454) nil) (list 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0))
+    (same bad "exclusive open of a file" (open-all p (list 13 77 461) nil) (list -17 -17 -17))
+    (same bad "a file is no directory" (list (open-all p (list 512 513 576) nil) (opens (cat p "/x") 384) (read-file p)) (list (list -20 -20 -20) -20 "abc"))
+    (let ((fd (fd-open p 82 0)))
+      (same bad "truncation without following a link" (list (fd-size fd) (fd-write-append fd "xy") (fd-pread fd 9 0) (fd-close fd)) (list 0 2 "xy" 0)))
+    ;; Truncation for reading only: the file is cut, and its descriptor does not write.
+    (let ((fd (fd-open p 16 0)))
+      (same bad "truncation for reading only" (list (fd-size fd) (fd-pwrite fd "x" 0) (fd-pread fd 9 0) (fd-close fd) (write-file p "abc") (open-all p (list 80 20 84 144 272) nil) (read-file p))
+        (list 0 -9 "" 0 t (list 0 0 0 0 0) "")))
+    (same bad "open of a directory" (open-all d (list 0 64 128 512 576 256 384 448) nil) (list 0 0 0 0 0 -22 -22 -22))
+    (same bad "a directory is only read" (open-all d (list 1 2 5 6 16 17 65 80 82 454 513 13) nil) (list -21 -21 -21 -21 -21 -21 -21 -21 -21 -21 -21 -17))
+    (let ((dd (fd-open d 512 0)))
+      (same bad "descriptor of a directory" (list (at (fd-fstat dd) 3) (equal (at (fd-fstat dd) 1) (at (fd-fstatat -100 d 0) 1)) (fd-pwrite dd "x" 0) (fd-write-append dd "x") (fd-ftruncate dd 0))
+        (list 16877 t -9 -9 -22))
+      (raises bad "read of a directory descriptor" (lambda () (fd-pread dd 1 0)))
+      (same bad "close of a directory" (list (fd-close dd) (fd-close dd)) (list 0 -9)))
+    (same bad "flush of a directory" (fd-fsync-dir d) 0)
+    (raises bad "open of an embedded NUL" (lambda () (fd-open (bytes-concat (list p (bytes-byte 0))) 0 0)))
+    (same bad "closed descriptor" (list (fd-size -1) (fd-size 4000) (fd-close 4000)) (list -9 -9 -9))
+    (same bad "open cleanup" (list (sys-unlink p) (sys-readdir-result d)) (list t nil))))
+
+;; flock between two opens of one file: 1 shares, 2 excludes, 8 unlocks and 4 never waits. It does not restrict I/O.
+(def- check-flock ((bad int) (d str)) -> bool (!io !fs !ffi)
+  (let* ((p (cat d "/lock")) (a (fd-open p 6 420)) (b (fd-open p 0 0)) (w (fd-open p 33 0)))
+    (same bad "lock of an append-only descriptor" (list (fd-flock w 2) (fd-flock w 6) (fd-flock a 5) (fd-write-append w "log") (fd-flock w 1) (fd-flock a 5) (fd-flock a 6) (fd-flock w 8) (fd-flock a 6) (fd-flock w 5) (fd-flock a 8) (fd-flock w 6) (fd-close w) (fd-flock a 6) (fd-flock a 8) (fd-ftruncate a 0))
+      (list 0 0 -11 3 0 0 -11 0 0 -11 0 0 0 0 0 0))
+    (same bad "shared locks" (list (fd-flock a 5) (fd-flock b 5) (fd-flock a 6)) (list 0 0 -11))
+    (same bad "exclusive lock" (list (fd-flock b 8) (fd-flock a 6) (fd-flock a 6) (fd-flock b 5) (fd-flock b 6)) (list 0 0 0 -11 -11))
+    (same bad "a lock does not restrict I/O" (list (fd-write-append a "abcdef") (fd-pwrite a "Z" 2) (fd-pread b 9 0) (fd-ftruncate a 3) (fd-size b)) (list 6 1 "abZdef" 0 3))
+    (same bad "downgrade" (list (fd-flock a 1) (fd-flock b 5) (fd-flock b 8) (fd-flock a 2) (fd-flock b 5)) (list 0 0 0 0 -11))
+    (same bad "unlock twice" (list (fd-flock a 8) (fd-flock a 12) (fd-flock b 6)) (list 0 0 0))
+    (same bad "close releases the lock" (list (fd-flock a 5) (fd-close b) (fd-flock a 6) (fd-close a)) (list -11 0 0 0))
+    (same bad "invalid locks" (list (fd-flock a 2) (fd-flock a 3) (fd-flock 0 0) (fd-flock 0 16) (fd-flock 4000 5)) (list -9 -22 -22 -22 -9))
+    (same bad "lock cleanup" (sys-unlink p) t)))
+
+;; Byte `off` of map h.
+(def- mapped ((h i64) (off i64)) -> i64 !fs (u8-vec-ref (fd-mmap-read-u8 h off 1) 0))
+
+;; Read-only maps of any page-aligned part of a file, which outlive its descriptor and its name.
+(def- check-map ((bad int) (d str)) -> bool (!io !fs !ffi)
+  (let* ((p (cat d "/map")) (fd (fd-open p 6 420)) (_w (fd-write-append fd (s/repeat (all-bytes 255 nil) 600)))
+         (a (fd-mmap-ro fd 153600 0)) (b (fd-mmap-ro fd 5000 77824)) (c (fd-mmap-ro fd 1 65536)))
+    (same bad "map of a file" (list (fx> a 0) (fx> b 0) (fx> c 0) (fd-mmap-len a) (fd-mmap-len b) (mapped a 153599) (mapped b 7) (mapped b 4999) (mapped c 0)) (list t t t 153600 5000 255 7 135 0))
+    (same bad "a map shows later writes" (list (fd-pwrite fd "!" 77831) (mapped b 7) (mapped a 77831)) (list 1 33 33))
+    (same bad "refused maps" (list (fd-mmap-ro fd 153601 0) (fd-mmap-ro fd 1 100) (fd-mmap-ro fd 0 0) (fd-mmap-ro 4000 1 0)) (list -22 -22 -22 -22))
+    (let ((wo (fd-open p 1 0)))
+      (same bad "map without read access" (list (fd-mmap-ro wo 1 0) (fd-close wo)) (list -13 0)))
+    (same bad "a map outlives its descriptor" (list (fd-close fd) (mapped a 153598) (fd-munmap b) (fd-munmap c) (fd-munmap b) (mapped a 1) (fd-munmap a)) (list 0 254 0 0 -22 1 0))
+    (same bad "map cleanup" (sys-unlink p) t)))
+
+;; Unlink a mapped file. Linux frees the name at once and the map keeps the old contents. Windows refuses, which changes
+;; nothing, and the unlink works after the unmap. Either way nothing else shows up in the directory.
+(def- check-mapped-unlink ((bad int) (d str)) -> bool (!io !fs !ffi !try !dyn)
+  (let* ((p (cat d "/busy")) (_w (write-file p "old!")) (fd (fd-open p 0 0)) (h (fd-mmap-ro fd 4 0)) (_c (fd-close fd)) (rc (fd-unlinkat -100 p 0)))
+    (if (fx= (at (sys-getcwd) 1) 58)
+      (progn
+        (same bad "unlink of a mapped file" (list rc (sys-unlink p) (opens p 13) (read-file p) (sys-readdir-result d) (mapped h 0) (mapped h 3)) (list -13 nil -17 "old!" (list "busy") 111 33))
+        (same bad "the name of a mapped file" (list (fd-munmap h) (fd-unlinkat -100 p 0) (sys-stat p)) (list 0 0 nil)))
+      (let ((new (fd-open p 13 420)))
+        (same bad "unlink of a mapped file" (list rc (fx>= new 0) (fd-write-append new "new") (fd-close new) (read-file p) (mapped h 0) (mapped h 3)) (list 0 t 3 0 "new" 111 33))
+        (same bad "the name of a mapped file" (list (sys-unlink p) (sys-stat p) (mapped h 1) (fd-munmap h)) (list t nil 108 0))))
+    (same bad "nothing left of a mapped file" (sys-readdir-result d) nil)))
 
 ;; True when p itself is a link.
 (def- link-p ((p str)) -> bool !fs
@@ -286,11 +362,17 @@
     (if (not (link-p (cat l "/deep"))) (print "[SKIP] no link to a nested directory") (check-foreign bad l))
     (if (link-p (cat l "/dot")) (check-dotted bad l) (print "[SKIP] no link to a dotted name"))
     (same bad "read-only files" (list (sys-rename-noreplace (cat l "/ro1") (cat l "/ro2")) (sys-rename (cat l "/ro1") (cat l "/ro2")) (sys-stat (cat l "/ro1")) (sys-unlink (cat l "/ro2")) (sys-stat (cat l "/ro2"))) (list -17 t nil t nil))
+    ;; 85 and 454 would truncate or create the target.
+    (if (not (link-p (cat l "/dlink"))) nil
+      (same bad "open refuses a linked directory" (list (open-all (cat l "/dlink") (list 64 65 85 576 448 454) nil) (open-all (cat l "/dlink") (list 0 512 384 1) nil) (opens (cat l "/dlink/keep") 448))
+        (list (list -40 -40 -40 -20 -40 -40) (list 0 0 -22 -21) 0)))
     (check-dir-link bad (cat l "/dlink"))
     (check-dir-link bad (cat l "/jlink"))
     (if (not (link-p dang))
       (print "[SKIP] no file links")
       (progn
+        (same bad "open refuses a link" (list (open-all (cat l "/flink") (list 64 65 66 85 97 448 454 576) nil) (open-all dang (list 64 69 85 454) nil) (open-all (cat l "/flink") (list 0 384 77) nil) (read-file keep) (sys-stat (cat l "/nowhere")))
+          (list (list -40 -40 -40 -40 -40 -40 -40 -20) (list -40 -40 -40 -40) (list 0 0 -17) "keep" nil))
         (same bad "exclusive create on a dangling link" (list (fd-open dang 13 420) (fd-open dang 29 420) (link-p dang) (sys-stat (cat l "/nowhere"))) (list -17 -17 t nil))
         (same bad "listing of a dangling link" (sys-readdir-result dang) -2)
         (same bad "listing below a file link" (sys-readdir-result (cat l "/flink/x")) -20)
@@ -319,6 +401,18 @@
     (same bad "long path below a file" (list (sys-readdir-result (cat root "f\\" (s/repeat "a" 250))) (opens (cat root "f\\a\\" (s/repeat "a" 250)) 0)) (list -20 -20))
     (same bad "cleared volume root" (list (sys-unlink (cat root "f")) (sys-readdir-result root)) (list t nil))
     (same bad "exclusive create of a device" (list (fd-open "NUL" 13 420) (fd-open "nul" 29 420)) (list -22 -22))
+    (same bad "device flags" (open-all "NUL" (list 64 128 80 81 256 512) nil) (list 0 0 0 0 -22 -20))
+    (same bad "write to a read-only file" (open-all ro (list 0 1 2 16 20 33 65 80 81) nil) (list 0 -13 -13 -13 -13 -13 -13 -13 -13))
+    ;; An unknown flag must not reach the file system: 1046 would also create or truncate.
+    (write-file (cat root "f") "keep")
+    (same bad "unknown open flags" (list (open-all (cat root "f") (list 1046 1024 2048 1073741846 -1002) nil) (read-file (cat root "f")) (open-all (cat root "new") (list 1046 1028 -1020) nil) (sys-stat (cat root "new")) (sys-unlink (cat root "f")))
+      (list (list -38 -38 -38 -38 -38) "keep" (list -38 -38 -38) nil t))
+    ;; Access mode 3 is no way to open a file here, and fails before anything is created or truncated.
+    (write-file (cat root "f") "keep")
+    (same bad "access mode 3" (list (open-all (cat root "f") (list 3 19 23 83 131 259) nil) (read-file (cat root "f")) (open-all (cat root "new") (list 3 7 15 23) nil) (opens root 515) (sys-stat (cat root "new")) (sys-unlink (cat root "f")))
+      (list (list -22 -22 -22 -22 -22 -22) "keep" (list -22 -22 -22 -22) -22 nil t))
+    (let ((dd (fd-open root 512 0)))
+      (same bad "a directory descriptor has no lock or flush" (list (fd-flock dd 5) (fd-flock dd 8) (fd-fsync dd) (fd-fdatasync dd) (fd-close dd)) (list -38 -38 -38 -38 0)))
     (same bad "device write" (let ((fd (fd-open "NUL" 1 0))) (list (fd-write-append fd "xy") (fd-close fd))) (list 2 0))
     (let ((fd (fd-open ro 0 0)))
       (same bad "flush of a read-only file" (list (fd-fsync fd) (fd-fdatasync fd) (fd-pread fd 4 0) (fd-close fd)) (list -13 -13 "keep" 0)))
@@ -334,7 +428,7 @@
       (same bad "closed standard input stays closed" (list (fd-pwrite 0 "X" 0) (fd-write-append 0 "X") (fd-fstat 0) (fd-fsync 0) (fd-close 0) (at (xa-try (lambda () (fd-pread 0 1 0))) 0) (fd-pread fd 9 0) (fd-close fd) (sys-unlink (cat root "s")))
         (list -9 -9 -9 -9 -9 'err "START" 0 t)))
     (same bad "no-replace onto a bare prefix" (fx< (sys-rename-noreplace ro "\\\\?\\") 0) t)
-    (same bad "directory flush" (fd-fsync-dir root) -38)))
+    (same bad "directory flush" (fd-fsync-dir root) 0)))
 
 ;; Full paths of `n` to `last` characters, given that `d` has `base`: a directory, and a file beside it.
 (def- sweep ((bad int) (d str) (base i64) (n i64) (last i64) (good i64)) -> i64 (!io !fs !ffi !try)
@@ -389,13 +483,26 @@
          (group bad "dots" (lambda () (check-dots bad d)))
          (group bad "unlinked" (lambda () (check-unlinked bad d)))
          (group bad "descriptors" (lambda () (check-fd bad (nth 2 av))))
+         (group bad "open flags" (lambda () (check-open bad d)))
+         (group bad "locks" (lambda () (check-flock bad d)))
+         (group bad "maps" (lambda () (check-map bad d)))
+         (group bad "mapped files" (lambda () (check-mapped-unlink bad d)))
          (group bad "long paths" (lambda () (check-long bad d)))
          (group bad "clock" (lambda () (check-clock bad d)))
          (group bad "links" (lambda () (check-links bad (nth 2 av))))
          (finish bad "files")))
+      ((and (fx= (len av) 2) (equal (car av) "fd"))
+       (let ((d (nth 1 av)))
+         (group bad "open flags" (lambda () (check-open bad d)))
+         (group bad "unlinked" (lambda () (check-unlinked bad d)))
+         (group bad "descriptors" (lambda () (check-fd bad d)))
+         (group bad "locks" (lambda () (check-flock bad d)))
+         (group bad "maps" (lambda () (check-map bad d)))
+         (group bad "mapped files" (lambda () (check-mapped-unlink bad d)))
+         (finish bad "fd")))
       ((equal av (list "heap")) (print (cat "PASS win64_fs_parity: heap " (str (hold 320 nil)))) 0)
       ((equal av (list "std")) (group bad "std" (lambda () (check-std bad))) (finish bad "std"))
       ((and (fx= (len av) 3) (equal (car av) "win"))
        (group bad "win" (lambda () (check-win bad (nth 1 av) (nth 2 av))))
        (finish bad "win"))
-      (t (error "win64_fs_parity: expected -- files <directory> <links>, std, heap, or win <root> <file>")))))
+      (t (error "win64_fs_parity: expected -- files <directory> <links>, fd <directory>, std, heap, or win <root> <file>")))))

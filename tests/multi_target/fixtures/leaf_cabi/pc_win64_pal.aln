@@ -63,7 +63,7 @@
 (def link-more ((p str)) -> any (!io !fs !fs-ro !net)
   (let ((fd (fd-open p 6 420)))
     (list (fd-pwrite fd p 0) (fd-pread fd 1 0) (fd-fsync fd) (fd-fdatasync fd) (fd-ftruncate fd 0) (sys-rename-noreplace p p)
-          (fd-unlinkat -100 p 512) (unix-read-line-bounded fd 1 1))))
+          (fd-unlinkat -100 p 512) (fd-fsync-dir p) (fd-flock fd 2) (fd-munmap (fd-mmap-ro fd 1 0)) (unix-read-line-bounded fd 1 1))))
 
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !net !try !dyn)
   (let ((av (sys-argv)))

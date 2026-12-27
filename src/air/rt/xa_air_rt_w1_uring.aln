@@ -63,7 +63,8 @@
                 (let ((gen i64 (load i64 (i64->ptr sa) 16))) (if (< gen 1) (store i64 (i64->ptr sa) 16 1))
                   (let ((gen2 i64 (if (< gen 1) 1 gen))) (store i64 (i64->ptr sa) 24 0)
                     (call-void "rt_w1u_unlock")
-                    (let ((addr i64 (sys mmap 0 mlen 1 2 fd moff)))
+                    (let ((addr i64 0))
+                      (impl (windows (set! addr (call "rt_win_map_view" fd moff mlen))) (portable (set! addr (sys mmap 0 mlen 1 2 fd moff))))
                       (if (< addr 0)
                         (progn (call-void "rt_w1u_lock")
                           (let ((sa2 i64 (call "rt_w1u_slot_addr" slot_idx)))
@@ -106,7 +107,9 @@
               (store i64 (i64->ptr sa) 0 0) (store i64 (i64->ptr sa) 8 0)
               (store i64 (i64->ptr sa) 16 (+ old_gen 1)) (store i64 (i64->ptr sa) 24 0)
               (call-void "rt_w1u_unlock")
-              (let ((rc i64 (sys munmap base mlen))) (ret (fix-word (shl rc 3)))))))))))
+              (let ((rc i64 0))
+                (impl (windows (set! rc (call "rt_win_unmap_view" base))) (portable (set! rc (sys munmap base mlen))))
+                (ret (fix-word (shl rc 3)))))))))))
 
 ;; fd-mmap-len: returns mapped byte length of handle or -EINVAL.
 (def- xa-air-rt-w1u-fd-mmap-len-routine ()

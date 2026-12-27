@@ -1947,7 +1947,7 @@ $x12(call\"rt_acr_lib_precheck\")(progn(call-void\"rt_lib_lock_acquire\")($x48(s
          (more (xa-air-rt-shake-scan-mod-fns ofns (xa-rev-prepend (nth 4 opt) refs)))
          (roots (xa-obj-rt-roots-for-opts (car ur) nil nil nil nil more flbls))
          (rp (xa-acr-win-lower-stock td (nth 5 opt)
-               (xa-append-fast '("rt_acr_win_clock_init" "rt_acr_win_wait_fatal" "rt_win_raise" "rt_win_diag" "rt_fatal_str" "rt_arena_unwind_to") roots)))
+               (xa-append-fast '("rt_acr_win_clock_init" "rt_acr_win_wait_fatal" "rt_win_raise" "rt_win_rethrow" "rt_win_diag" "rt_fatal_str" "rt_arena_unwind_to") roots)))
          (rm (car rp))
          (rd (xa-air-mod-data rm)) (rmod (xa-air-preintern-data-loop rd (car ur)))
          (rr (xa-obj-x64-compile-rt-td (xa-air-mod-funcs rm) (put (nth 1 rp) 'xa-win-esc t) (xa-air-build-data-map-loop rd (map)) rmod ra td))

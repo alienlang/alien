@@ -1986,9 +1986,9 @@ rec 0) 0 1)))))"))
 (def- xa-acr-win-life-start ()
   (xa-std-parse-lisp
 "(routine \"rt_acr_win_diag_reserve\" () -> (i64) (attrs noguard) (let ((buf i64 (@gla \"acr_win_diag_buf\"
-))) (if (!= buf 0) (ret buf)) (set! buf (call \"rt_pal_mmap_anon_raw\" 65536)) (if (<= buf 0) (ret 0)) (
+))) (if (!= buf 0) (ret buf)) (set! buf (call \"rt_pal_mmap_anon_raw\" 69632)) (if (<= buf 0) (ret 0)) (
 let-mv ((old i64) (won b1)) (cas i64 (i64->ptr (sym-addr \"acr_win_diag_buf\")) 0 0 buf) (if won (ret buf)
-) (if (!= (call \"rt_pal_munmap_raw\" buf 65536) 0) (call \"rt_acr_win_wait_fatal\")) (ret old)))) (
+) (if (!= (call \"rt_pal_munmap_raw\" buf 69632) 0) (call \"rt_acr_win_wait_fatal\")) (ret old)))) (
 routine \"rt_acr_win_ensure_coordinator\" () -> (i64) (attrs noguard) (if (u> (@gla \"acr_win_coord\") 1)
 (ret 1)) (if (!= (call \"rt_acr_win_clock_init\") 0) (ret 0)) (if (== (call \"rt_acr_win_diag_reserve\") 0
 ) (ret 0)) (tailcall \"rt_acr_win_launch_once\" (sym-addr \"acr_win_coord\") 1)) (routine
@@ -2026,7 +2026,9 @@ while (!= rec 0) (let ((next i64 (@l rec 48))) (call-void \"rt_acr_win_thread_jo
 0 (if (== ok 0) 3 2)) (call \"rt_pal_futex_wake\" e 2)))"))
 
 ;; One process-owned buffer and writer. Formatting copies bytes only, cannot fail or allocate from
-;; a heap, and cuts an oversized message before a UTF-8 lead byte. Losing it never changes status.
+;; a heap, and cuts an oversized message before a UTF-8 lead byte. The last 4 KiB are for the backtrace,
+;; whose heading goes with its first frame, and which ends before the first frame that does not fit. Losing the
+;; diagnostic never changes status.
 (def- xa-acr-win-life-diag ()
   (xa-std-parse-lisp
 "(routine \"rt_acr_win_diag_format\" ((buf i64) (src i64) (n i64)) -> (i64) (attrs noguard) (let ((keep i64
@@ -2035,7 +2037,14 @@ n) (b ptr (i64->ptr buf)) (tail i64 0)) (if (< n 0) (set! keep 0)) (if (> n 6552
 keep (- keep 1))))) (memcpy b (i64->ptr (val->i64 (data \"acr_win_d_err\"))) 11) (if (> keep 0) (memcpy (
 i64->ptr (+ buf 11)) (i64->ptr src) keep)) (if (!= tail 0) (memcpy (i64->ptr (+ (+ buf 11) keep)) (
 i64->ptr (val->i64 (data \"acr_win_d_cut\"))) 12)) (let ((end i64 (+ (+ keep tail) 11))) (store i8 b end (
-trunc i8 10)) (ret (+ end 1))))) (routine \"rt_acr_win_diag_write\" ((n i64)) -> () (attrs noguard) (let (
+trunc i8 10)) (ret (+ end 1))))) (routine \"rt_acr_win_diag_trace\" ((buf i64) (end i64)) -> (i64) (attrs noguard)
+(let ((rec i64 (+ (sym-addr \"rt_pal_futex_table\") 2560)) (i i64 1) (hd i64 11))
+(while (<= i (@l rec 0)) (let ((nm i64 (@l (+ rec (shl i 3)) 0)) (n i64 0)) (while (!= (zext i64 (load i8 (
+i64->ptr nm) n)) 0) (set! n (+ n 1))) (if (> (+ (+ (+ end hd) n) 6) 69632) (ret end)) (if (!= hd 0) (progn
+(memcpy (i64->ptr (+ buf end)) (i64->ptr (val->i64 (data \"acr_win_d_bt\"))) 11) (set! end (+ end 11)) (
+set! hd 0))) (memcpy (i64->ptr (+ buf end)) (i64->ptr (val->i64 (data \"acr_win_d_at\"))) 5) (memcpy (
+i64->ptr (+ (+ buf end) 5)) (i64->ptr nm) n) (set! end (+ (+ end n) 6)) (store i8 (i64->ptr buf) (- end 1) (trunc i8 10))) (set! i (+ i 1))) (ret end)))
+(routine \"rt_acr_win_diag_write\" ((n i64)) -> () (attrs noguard) (let (
 (h i64 (call-ext-raw \"GetStdHandle\" 0 -12)) (buf i64 (@gla \"acr_win_diag_buf\")) (off i64 0) (nw ptr (
 alloca 8))) (if (or (== h 0) (== h -1)) (ret)) (while (< off n) (store i64 nw 0 0) (if (== (zext i64 (
 trunc i32 (call-ext-raw \"WriteFile\" 0 h (+ buf off) (- n off) (ptr->i64 nw) 0))) 0) (ret)) (let ((sent
@@ -2043,10 +2052,11 @@ i64 (zext i64 (load i32 nw 0)))) (if (or (== sent 0) (> sent (- n off))) (ret)) 
 ) (routine \"rt_acr_win_diag_start\" ((src i64) (n i64)) -> () (attrs noguard) (let-mv ((_old i64) (won b1
 )) (cas i64 (i64->ptr (sym-addr \"acr_win_diag_once\")) 0 0 1) (if (not won) (ret)) (let ((buf i64 (call
 \"rt_acr_win_diag_reserve\"))) (if (== buf 0) (ret)) (let ((rec i64 (call \"rt_acr_win_thread_start\" 4 (
-call \"rt_acr_win_diag_format\" buf src n) 0))) (@gsr \"acr_win_diag_thr\" rec)))))"))
+call \"rt_acr_win_diag_trace\" buf (call \"rt_acr_win_diag_format\" buf src n)) 0))) (@gsr \"acr_win_diag_thr\" rec)))))"))
 
 ;; Native main only, never a scheduler. The first caller fixes status and deadline for the process.
-;; Every later wait shares that deadline, including the diagnostic. No TerminateThread, no return.
+;; Every later wait shares that deadline, including the diagnostic. No TerminateThread, no return. Only an error (tag 1)
+;; has a backtrace: frames noted for one that a return from its cleanup dropped do not belong to a forced exit.
 (def- xa-acr-win-life-exit ()
   (xa-std-parse-lisp
 "(routine \"rt_acr_win_terminate\" ((status i64)) -> () (attrs noguard) (call-ext-raw-void
@@ -2068,7 +2078,8 @@ if (u> (@la slot 0) 1) (progn (let-mv ((_old i64) (_won b1)) (cas i64 (i64->ptr 
 \"rt_acr_win_wait_while\" (+ rec 24) 1 dl) 0) (set! quiet 0)))) (if (!= quiet 0) (call-void
 \"rt_pal_exit\" code)) (call-void \"rt_acr_win_terminate\" code))) (routine \"rt_acr_win_fail_exit\" ((
 status i64) (tag i64) (msg val)) -> () (attrs noguard) (let ((w i64 (val->i64 msg)) (src i64 (val->i64 (
-data \"acr_win_d_fb\"))) (n i64 5)) (if (== (and w 7) 2) (progn (set! src (+ (- w 2) 16)) (set! n (@l (- w
+data \"acr_win_d_fb\"))) (n i64 5)) (if (!= tag 1) (@s (sym-addr \"rt_pal_futex_table\") 2560
+0)) (if (== (and w 7) 2) (progn (set! src (+ (- w 2) 16)) (set! n (@l (- w
 2) 8)) (if (and (> n 0) (== (zext i64 (load i8 (i64->ptr src) (- n 1))) 10)) (set! n (- n 1))))) (
 call-void \"rt_acr_win_shutdown_begin\" status) (call-void \"rt_acr_win_diag_start\" src n) (call-void
 \"rt_acr_win_shutdown_exit\" status)))"))
@@ -2077,7 +2088,7 @@ call-void \"rt_acr_win_shutdown_begin\" status) (call-void \"rt_acr_win_diag_sta
 (def- xa-acr-win-life-data-forms ()
   (xa-std-parse-lisp
 "(data \"acr_win_d_err\" \"raw\" \"LispError: \") (data \"acr_win_d_cut\" \"raw\" \" [truncated]\") (data
-\"acr_win_d_fb\" \"raw\" \"error\")"))
+\"acr_win_d_fb\" \"raw\" \"error\") (data \"acr_win_d_bt\" \"raw\" \"Backtrace:\\n\") (data \"acr_win_d_at\" \"raw\" \"  at \")"))
 
 ;; Lifecycle glue is part of the scheduler bundle: neither side is usable without the other.
 (def- xa-acr-win-life-routines ()
@@ -2097,7 +2108,7 @@ call-void \"rt_acr_win_shutdown_begin\" status) (call-void \"rt_acr_win_diag_sta
       "rt_acr_win_thread_main:i: rt_acr_win_wait_while:iii:i rt_acr_win_launch_once:ii:i rt_acr_win_diag_reserve::i "
       "rt_acr_win_ensure_coordinator::i rt_acr_win_start_reactor::i rt_acr_win_reactor_loop:: rt_acr_win_force_bucket:iii: "
       "rt_acr_win_force_all:: rt_acr_win_coordinate:: rt_acr_win_diag_format:iii:i rt_acr_win_diag_write:i: "
-      "rt_acr_win_diag_start:ii: rt_acr_win_terminate:i: rt_acr_win_shutdown_begin:i: rt_acr_win_shutdown_exit:i: "
+      "rt_acr_win_diag_trace:ii:i rt_acr_win_diag_start:ii: rt_acr_win_terminate:i: rt_acr_win_shutdown_begin:i: rt_acr_win_shutdown_exit:i: "
       "rt_acr_win_fail_exit:iiv: rt_acr_win_dns_own_new::i rt_acr_win_dns_own_free:i: "
       "rt_acr_win_dns_own_attach:iii:i rt_acr_win_dns_own_claim:ii:i rt_acr_win_dns_own_drain:i:")))
 

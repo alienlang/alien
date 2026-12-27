@@ -10,7 +10,7 @@
     find-qemu-usr-local find-qemu-a64 find-qemu-a64-or-nil find-qemu-local-bin find-path-or-home-tool
     find-tool-or-fallback find-env-path-or-fallback find-env-file-path-or-fallback find-env-or-scan probe-dirs
     command-v-or-nil resolve-cmd which-or-empty find-host-cc find-a64-objdump find-ndk-bin-in-roots first-exec
-    first-exe mingw-import-libs wine-run host-arch no-skip-mode-p no-skip-strict-mode-p no-skip-env-p file-exists-p file-nonempty-p sh-quote
+    first-exe mingw-import-libs exec-files wine-exec wine-run wine-server with-private-wine wine-skips-fail-p wine-verdict host-arch no-skip-mode-p no-skip-strict-mode-p no-skip-env-p file-exists-p file-nonempty-p sh-quote
     sh-single-quote exec-argv exec-sh sh-out run-log-out-err run-log-cmd-rc run-log-stdout-stderr run-cmd run-bin
     run-bin-out-err run-rc-combined run-tgt run-expect build-and-run build-run lane-check ir-verify-file
     ir-verify-or-skip ok-marker-p fail-with-p combined-out out-nl-err compiler-supports-ffi-v2-p ck ck400 ck-detail
@@ -266,18 +266,22 @@
        (let* ((r (sh/exec-cmd (list gcc (cat "-print-file-name=lib" (car names) ".a")) "")) (p (s/trim (at r 1))))
          (if (and (fx= (at r 0) 0) (s/contains p "/") (sh/file-p p)) (mingw-import-libs gcc (cdr names) (cons p acc)) nil)))))
 
-  ;; Run argv for at most secs seconds in Wine prefix pfx; (rc out err) without carriage returns. The output goes to new
-  ;; files in scratch, because a process that Wine leaves in the background would hold a pipe open.
-  (def- wine-exec ((scratch str) (pfx str) (secs str) (argv (list str))) -> (list any) (!fs-ro !exec)
-    (let ((o (sh/mktemp-file scratch "wine-out")) (e (sh/mktemp-file scratch "wine-err")))
+  ;; Run argv with empty input; (rc out err). The output goes to new files in scratch and never to a pipe, because a process
+  ;; that argv leaves in the background, as Wine does, would hold the pipe open and block its reader.
+  (def exec-files ((scratch str) (argv (list str))) -> (list any) (!fs-ro !exec)
+    (let ((o (sh/mktemp-file scratch "out")) (e (sh/mktemp-file scratch "err")))
       (if (or (null o) (null e))
         (list 127 "" (cat "cannot create an output file in " scratch))
-        (let ((r (sh/exec-cmd (append (list "/bin/sh" "-c" "o=$1; e=$2; shift 2; exec \"$@\" >\"$o\" 2>\"$e\" </dev/null" "sh" o e
-                                            "timeout" "-k" "10" secs "env" (cat "WINEPREFIX=" pfx) "WINEDEBUG=-all") argv) "")))
-          (list (at r 0) (s/replace-all (read-file o) "\r" "") (cat (at r 2) (read-file e)))))))
+        (let ((r (sh/exec-cmd (append (list "/bin/sh" "-c" "o=$1; e=$2; shift 2; exec \"$@\" >\"$o\" 2>\"$e\" </dev/null" "sh" o e) argv) "")))
+          (list (at r 0) (read-file o) (cat (at r 2) (read-file e)))))))
+
+  ;; Run argv for at most secs seconds in Wine prefix pfx; (rc out err) without carriage returns, by way of files in scratch.
+  (def wine-exec ((scratch str) (pfx str) (secs str) (argv (list str))) -> (list any) (!fs-ro !exec)
+    (let ((r (exec-files scratch (append (list "timeout" "-k" "10" secs "env" (cat "WINEPREFIX=" pfx) "WINEDEBUG=-all") argv))))
+      (list (nth 0 r) (s/replace-all (nth 1 r) "\r" "") (nth 2 r))))
 
   ;; The wineserver of wine: $WINESERVER (a path or a bare name on PATH), else the one beside it, else the one on PATH; "" without one.
-  (def- wine-server ((wine str)) -> str (!fs-ro !exec)
+  (def wine-server ((wine str)) -> str (!fs-ro !exec)
     (let ((v (env-or "WINESERVER" "")))
       (if (not (equal v "")) (if (s/contains v "/") (first-exe (list v)) (which-or-empty v))
         (first-exe (list (cat (sh/dirname (or (sh/realpath wine) wine)) "/wineserver") (cat (sh/dirname wine) "/wineserver")
@@ -288,6 +292,15 @@
     (let* ((k (wine-exec scratch pfx "60" (list server "-k"))) (w (wine-exec scratch pfx "60" (list server "-w"))))
       (if (and (or (fx= (at k 0) 0) (fx= (at k 0) 1)) (fx= (at w 0) 0)) t
         (error (cat "wineserver did not stop: -k rc=" (str (at k 0)) ", -w rc=" (str (at w 0)) "\n" (at k 2) (at w 2))))))
+
+  ;; Call f with a private Wine prefix in directory scratch and stop its server afterwards, also after an error. The prefix
+  ;; gets the physical path of scratch: when that leads through `link/..`, its lexical form names some other directory,
+  ;; which nobody would remove.
+  (def (with-private-wine a !e) ((server str) (scratch str) (f (fn (str) a !e))) -> a (!fs-ro !exec !e)
+    (let* ((dir (sh/realpath-existing scratch)) (pfx (cat (or dir "") "/wineprefix")))
+      (if (or (equal server "") (null dir) (not (fx= (at (sh/exec-cmd (list "mkdir" "-p" "--" pfx) "") 0) 0)))
+        (error (cat "no private Wine prefix: no wineserver, or cannot create one in " scratch))
+        (unwind-protect (funcall f pfx) (wine-stop server dir pfx)))))
 
   ;; Run exe under Wine for at most 120 s; (rc out err) without carriage returns. Always uses a private prefix
   ;; below scratch, never the caller's $WINEPREFIX, and stops the server of that prefix, also after an error.
@@ -304,6 +317,28 @@
                (if (fx= (at r 0) 0) nil (print (cat "wine exited with rc=" (str (at r 0)) ": " exe)))
                r)
              (wine-stop server scratch pfx))))))
+
+  ;; True unless the value of a switch in the environment is empty, 0 or false.
+  (def- switch-on-p ((v str)) -> bool (not (or (equal v "") (equal v "0") (equal v "false"))))
+
+  ;; Whether a skip fails a Windows suite, given --no-skip and the values of ALIEN_REQUIRE_WINE, ALIEN_NO_SKIP and CI. Hosted
+  ;; CI sets exactly CI=true and ALIEN_NO_SKIP=1 for every suite and has no Wine, so that pair may still skip. Either one alone,
+  ;; also CI=true, makes a skip a failure.
+  (def wine-skips-fail-p ((flag bool) (require str) (no-skip str) (ci str)) -> bool
+    (cond
+      ((or flag (switch-on-p require)) t)
+      ((and (equal ci "true") (equal no-skip "1")) nil)
+      (t (or (switch-on-p no-skip) (switch-on-p ci)))))
+
+  ;; Print the verdict of Windows suite name with (pass fail skip) counts st and return its exit status.
+  (def wine-verdict ((name str) (st (list i64))) -> i64 (!io !exec)
+    (let* ((skips (fx> (nth 2 st) 0))
+           (strict (wine-skips-fail-p (not (null (member "--no-skip" (sys-argv)))) (env-or "ALIEN_REQUIRE_WINE" "")
+                     (env-or "ALIEN_NO_SKIP" "") (env-or "CI" "")))
+           (bad (or (fx> (nth 1 st) 0) (and skips strict))))
+      (if (and skips strict) (print "[FAIL] skips are not allowed here (--no-skip, ALIEN_REQUIRE_WINE, ALIEN_NO_SKIP or CI)") nil)
+      (print (cat (cond (bad "FAILED ") (skips "PASSED-WITH-SKIPS ") (t "PASSED ")) name))
+      (if bad 1 0)))
 
   ;; Host CPU architecture from `uname -m`, or "unknown".
   (def host-arch () -> str (!fs-ro !exec)

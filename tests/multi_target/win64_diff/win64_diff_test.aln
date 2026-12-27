@@ -5,14 +5,12 @@
 ;;;   build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/win64_diff/win64_diff_test.aln [--no-skip]
 ;;; The driver next to this file does the work and explains itself. This wrapper only fixes the seeds,
 ;;; which keeps the test under a minute, and forwards what the driver says.
-;;; Two known differences stay out of the fixed set, because nothing in the repository records a known
+;;; One known difference stays out of the fixed set, because nothing in the repository records a known
 ;;; failure and a red test would teach nobody anything new:
 ;;;   - Stock spawn does not work on Windows yet, because rt_pal_spawn_thread in src/xa_air_rt_pal_win.aln is a
 ;;;     stub that returns -38. The parallel pool has no worker threads there for the same reason, so par-let,
 ;;;     futures and pmap run on the calling thread. Their results still have to match, and the par block stays in.
-;;;   - An uncaught error in a Windows actor program prints no backtrace, because rt_acr_win_fail_exit in
-;;;     src/acr/xa_acr_runtime_sched.aln reports only the message. Stock programs keep their uncaught endings.
-;;; Remove an entry of known-differences when its fix lands. A sweep with the driver includes both today.
+;;; Remove an entry of known-differences when its fix lands. A sweep with the driver includes it today.
 ;;; Without Wine or a mingw linker the driver prints a skip, and so does this test, also under ALIEN_NO_SKIP=1.
 ;;; With --no-skip that is a failure. A compiler, linker or Wine that is present but broken always is one.
 ;;; When Wine does not stop, the scratch directory stays and the test says how to stop Wine later.
@@ -26,7 +24,7 @@
 ;; The fixed actor seeds. Together they hold every actor block.
 (def- actor-seeds () -> (list i64) (list 1 2 3 6 7 8 10 13 16 17 19 21 25))
 ;; What the fixed set leaves out, as the driver's --drop takes it.
-(def- known-differences () -> str "stock:threads,actor:uncaught")
+(def- known-differences () -> str "stock:threads")
 
 ;; The blocks of names that no seed puts into its program.
 (def- missing-blocks ((names (list str)) (seen (list str)) (acc (list str))) -> (list str)

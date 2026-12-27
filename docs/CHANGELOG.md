@@ -366,12 +366,24 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   and builds the ordered Ready list directly when a follower catches up on commits.
 
 - Shell timeouts accept Homebrew's `gtimeout` from a checked PATH after the usual `timeout` lookup and still refuse to run without a timer.
+- **Windows descriptors and actor backtraces match Linux:** Stock Windows programs can now use every `fd-open` flag.
+  Opening with `O_NOFOLLOW`, `O_NONBLOCK`, the regular-file check or `O_DIRECTORY` used to fail with `ENOSYS`, which
+  stopped `alien-pkg` manifests and the write-ahead log. Links report `ELOOP`, and directories open for reading and
+  report `EISDIR` for writing. `fd-flock`, `fd-mmap-ro` and `fd-fsync-dir` work too. Two cases stay `ENOSYS`:
+  `O_NONBLOCK` on a named pipe, whatever the other flags, and a lock on a standard descriptor. An open that fails to
+  truncate keeps the contents. Unlike on Linux, an unlink of a file mapped by the same process fails with `EACCES`, also when another
+  thread in that process maps it at that moment (maps held only by another process still use `DeleteFileW`, which under
+  Wine returns success and keeps the name until that map ends). An unlink of a file open for reading via a stock
+  program's own descriptor frees its name at once under Wine too, and positional I/O never reaches a new file of that
+  name. An uncaught error in a
+  Windows actor program now prints a `Backtrace:` as on Linux; its frames are recorded when the error is raised, since
+  Windows actor code has returned from them by the time it is reported. They also survive an `unwind-protect` cleanup,
+  after which Linux only shows the frames outside it.
 - **Linux and Windows program comparison:** [`win64_diff_driver.aln`](../tests/multi_target/win64_diff/win64_diff_driver.aln)
   builds seeded random programs for Linux and for Windows x64 at every optimization tier both support, runs the Windows
   ones under Wine and compares exit status, standard output and standard error. It groups differences by signature and
-  shrinks the first case of each group. A fixed seed set runs in `make test-mt` when Wine is installed. Two known
-  differences stay out of that set: stock `spawn` does not work on Windows yet, and an uncaught error in a Windows actor
-  program prints no backtrace.
+  shrinks the first case of each group. A fixed seed set runs in `make test-mt` when Wine is installed. One known
+  difference stays out of that set: stock `spawn` does not work on Windows yet.
 - **The mobile database SDKs build and shut down again.** `AlienDB.kt` called a function that does not exist, so no
   Android app could compile it. On iOS, shutting down one of two open databases and releasing it freed its native
   shell twice and crashed. Two new suites compile the SDK files with `kotlinc` and `swiftc`; they skip without them.
