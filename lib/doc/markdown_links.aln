@@ -229,11 +229,9 @@
     (if (fx>= pos n)
       nil
       (let ((c (byte s pos)))
-        (cond
-          ((fx= c 34) (parse-link-title-fast s (fx+ pos 1) n 34 nil))
-          ((fx= c 39) (parse-link-title-fast s (fx+ pos 1) n 39 nil))
-          ((fx= c 40) (parse-link-title-fast s (fx+ pos 1) n 41 t))
-          (t nil)))))
+        (if (or (fx= c 34) (fx= c 39) (fx= c 40))
+          (parse-link-title-fast s (fx+ pos 1) n (if (fx= c 40) 41 c) (fx= c 40))
+          nil))))
 
   ;; Internal URL safety check matching md-safe-url? for autolink validation.
   (def- link-url-safe? ((url str)) -> bool
@@ -243,10 +241,10 @@
   (def- try-parse-autolink ((s str) (pos i64) (n i64) (last-gt i64)) -> (? (tuple str str i64))
     (if (or (fx>= (fx+ pos 3) n) (fx>= pos last-gt))
       nil
-      (let ((c1 (byte s (fx+ pos 1))))
-        (if (and (alpha-p c1) (fx>= (scan-autolink-scheme s (fx+ pos 2) n (fx+ pos 33)) (fx+ pos 3)))
-          (let* ((colon (scan-autolink-scheme s (fx+ pos 2) n (fx+ pos 33)))
-                 (gt (scan-autolink-uri-end s (fx+ colon 1) n (fx+ pos 2048))))
+      (let* ((c1 (byte s (fx+ pos 1)))
+             (colon (if (alpha-p c1) (scan-autolink-scheme s (fx+ pos 2) n (fx+ pos 33)) -1)))
+        (if (fx>= colon (fx+ pos 3))
+          (let* ((gt (scan-autolink-uri-end s (fx+ colon 1) n (fx+ pos 2048))))
             (if (fx> gt colon)
               (let ((url (sub s (fx+ pos 1) gt)))
                 (if (link-url-safe? url) (vec url url (fx+ gt 1)) nil))
