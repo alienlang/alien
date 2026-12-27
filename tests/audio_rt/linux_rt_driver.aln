@@ -1,20 +1,22 @@
 ;;; tests/audio_rt/linux_rt_driver.aln -- Pure-Alien driver exercising all four Wave 1 certified
 ;;; kernels through ext/audio_rt/linux/adsp_linux_periodic.c under the LD_PRELOAD RT-safety
 ;;; interposer (or RTSan), plus `--bad-callback` negative bracketing control. The kernel
-;;; vtables and replay-setup callbacks live here. The emitted kernels use hidden visibility, so
-;;; `dlsym` cannot see them even with `-rdynamic`, so the C file hands over their addresses and
-;;; keeps only the layout assertions plus the allocating bad callback, which the harness calls on its audio thread and
-;;; which only means anything if that thread reaches the real `malloc`, where the interposer and
-;;; RealtimeSanitizer can see it. A standalone Alien callback returns 0 on a foreign thread without
-;;; entering its body, a library callback would allocate the thread context before the body and so
-;;; would trip the check even without the deliberate allocation, and Typed Alien-S cannot call a C
-;;; function or take a leaf's address yet.
+;;; vtables and replay-setup callbacks live here. Struct offsets come from
+;;; tests/audio_rt/bridges/periodic_abi.aln, and the C unit the test renders from that module checks them
+;;; and hands over the kernels' addresses, which hidden visibility keeps out of `dlsym`'s reach.
+;;; The bad callback has to reach the real `malloc` on the harness's audio thread, where the
+;;; interposer and RealtimeSanitizer can see it, and no Alien callback can: a standalone one returns
+;;; 0 on a foreign thread without entering its body, and a library one would allocate its thread
+;;; context first and so trip the check by itself. So the same C unit holds it, with the exact type of
+;;; a `process` function. Without a checker `--bad-callback` has to run to the end without errors, which
+;;; shows that a failure under a checker comes from the `malloc` and nothing else.
 ;;; Compiled with `build/alien --out-obj --strict-types --verify-ir -O2 --caps ffi,io`.
+
+(import bridges.periodic_abi :as abi)
 
 (extern-c c-calloc "calloc" ((nmemb u64) (sz u64)) -> c-ptr)
 (extern-c c-free "free" ((p c-ptr)) -> void)
 (extern-c c-kernel "adsp_lrt_kernel" ((kind i32)) -> c-ptr)
-(extern-c c-bad-cb "adsp_lrt_bad_cb" () -> c-ptr)
 (extern-c c-periodic-run "adsp_linux_periodic_run" ((ops c-ptr) (cfg c-ptr) (res c-ptr)) -> i32)
 (extern-c c-gm-param "adsp_w1_gain_mix_param_set" ((s c-ptr) (id u32) (v f64)) -> i32)
 (extern-c c-bq-bank "adsp_w1_biquad8_bank_set" ((s c-ptr) (id u32) (c c-ptr) (n u32)) -> i32)
@@ -103,48 +105,59 @@
     0
     -2))
 
-;; Copy the 12 hidden kernel addresses into their contiguous C-pinned vtable slots; 1 if any is null.
-(def- put-kernel ((ops int) (tbl int) (i i64)) -> i64 !ffi
-  (if (fx>= i 12)
-    0
-    (let ((fn (ffi-read-ptr tbl (fx* i 8))))
-      (if (= fn 0) 1 (progn (ffi-write-ptr ops (fx+ 8 (fx* i 8)) fn) (put-kernel ops tbl (fx+ i 1)))))))
+;; Byte offset of `name` in the kernel vtable.
+(def- ops-off ((name str)) -> i64 (abi/offset-of "adsp_kernel_ops_t" name))
 
-;; Build one kernel vtable (120 B plus its name), or null when a symbol or the allocation is missing.
-;; Kinds are gain_mix, biquad8, svf16, delay, and the allocating bad callback over gain_mix, with any
-;; other kind reading as gain_mix. Only `process` differs for the bad kind, because the harness must
-;; bracket a real kernel setup around the callback that allocates.
-(def- build-ops ((kind0 i64)) -> int !ffi
-  (let* ((kind (if (and (fx>= kind0 0) (fx< kind0 5)) kind0 0))
-         (ops (c-calloc 1 160))
+;; Byte offset of `name` in the harness config.
+(def- cfg-off ((name str)) -> i64 (abi/offset-of "adsp_periodic_cfg_t" name))
+
+;; Byte offset of `name` in the harness result.
+(def- res-off ((name str)) -> i64 (abi/offset-of "adsp_periodic_result_t" name))
+
+;; Byte offset of `name` in a producer event.
+(def- ev-off ((name str)) -> i64 (abi/offset-of "struct adsp_event" name))
+
+;; Copy a kernel's hidden functions into their vtable slots. Returns 1 if any is null.
+(def- put-kernel ((ops int) (tbl int) (slots (list str))) -> i64 !ffi
+  (if (null slots)
+    0
+    (let* ((off (ops-off (car slots))) (fn (ffi-read-ptr tbl off)))
+      (if (= fn 0) 1 (progn (ffi-write-ptr ops off fn) (put-kernel ops tbl (cdr slots)))))))
+
+;; Build one kernel vtable with 32 B for its name after it, or null when a symbol or the allocation is
+;; missing. Kinds are gain_mix, biquad8, svf16, delay, and the bad callback over gain_mix. An unknown
+;; kind has no C table and so returns null. The bad kind's table differs only in `process`, because the
+;; harness must bracket a real kernel setup around the callback that allocates.
+(def- build-ops ((kind i64)) -> int !ffi
+  (let* ((name-off (abi/size-of "adsp_kernel_ops_t"))
+         (name-cap 32)
+         (ops (c-calloc 1 (fx+ name-off name-cap)))
+         (tbl (c-kernel kind))
          (prefix (cond ((fx= kind 1) "adsp_w1_biquad8") ((fx= kind 2) "adsp_w2_svf16")
-                       ((fx= kind 3) "adsp_w1_delay") (t "adsp_w1_gain_mix"))))
-    (if (= ops 0)
-      0
+                       ((fx= kind 3) "adsp_w1_delay") ((fx= kind 4) "adsp_bad_malloc_cb") (t "adsp_w1_gain_mix"))))
+    (if (or (= ops 0) (= tbl 0) (fx> (put-kernel ops tbl (abi/kernel-slots)) 0))
+      (progn (c-free ops) 0)
       (progn
-        (ffi-write-bytes (ffi-ptr-add ops 120) 32 (if (fx= kind 4) "adsp_bad_malloc_cb" prefix))
-        (ffi-write-ptr ops 0 (ffi-ptr-add ops 120))
-        (ffi-write-ptr ops 104
+        (ffi-write-bytes (ffi-ptr-add ops name-off) name-cap prefix)
+        (ffi-write-ptr ops (ops-off "name") (ffi-ptr-add ops name-off))
+        (ffi-write-ptr ops (ops-off "replay_setup")
                        (cond ((fx= kind 1) (ffi-callback rep-bq ((s c-ptr) (sr u32) (u c-ptr)) -> i32))
                              ((fx= kind 2) (ffi-callback rep-svf ((s c-ptr) (sr u32) (u c-ptr)) -> i32))
                              ((fx= kind 3) (ffi-callback rep-dly ((s c-ptr) (sr u32) (u c-ptr)) -> i32))
                              (t (ffi-callback rep-gm ((s c-ptr) (sr u32) (u c-ptr)) -> i32))))
-        (let ((miss (put-kernel ops (c-kernel (if (fx= kind 4) 0 kind)) 0)))
-          (cond ((fx> miss 0) (progn (c-free ops) 0))
-                ((fx= kind 4) (progn (ffi-write-ptr ops 88 (c-bad-cb)) ops))
-                (t ops)))))))
+        ops))))
 
-;; Pack `adsp_periodic_cfg_t` (40 B) and invoke `adsp_linux_periodic_run` directly from Pure Alien.
+;; Pack `adsp_periodic_cfg_t` and invoke `adsp_linux_periodic_run` directly from Pure Alien.
 (def- run-periodic ((kind i64) (periods i64) (evs int) (ev-cnt i64) (cfg int) (res int)) -> i64 !ffi
-  (ffi-memset cfg 0 40)
-  (ffi-memset res 0 128)
-  (ffi-write-i32 cfg 0 48000)
-  (ffi-write-i32 cfg 4 128)
-  (ffi-write-i32 cfg 8 periods)
-  (ffi-write-i32 cfg 12 1000000)
-  (ffi-write-i32 cfg 16 50)
-  (ffi-write-ptr cfg 24 (if (fx> ev-cnt 0) evs (ffi-null-ptr)))
-  (ffi-write-i32 cfg 32 ev-cnt)
+  (ffi-memset cfg 0 (abi/size-of "adsp_periodic_cfg_t"))
+  (ffi-memset res 0 (abi/size-of "adsp_periodic_result_t"))
+  (ffi-write-i32 cfg (cfg-off "sample_rate") 48000)
+  (ffi-write-i32 cfg (cfg-off "frames") 128)
+  (ffi-write-i32 cfg (cfg-off "periods") periods)
+  (ffi-write-i32 cfg (cfg-off "period_ns_override") 1000000)
+  (ffi-write-i32 cfg (cfg-off "fifo_priority") 50)
+  (ffi-write-ptr cfg (cfg-off "producer_events") (if (fx> ev-cnt 0) evs (ffi-null-ptr)))
+  (ffi-write-i32 cfg (cfg-off "producer_event_count") ev-cnt)
   (let ((ops (build-ops kind)))
     (if (= ops 0) -1 (let ((rc (c-periodic-run ops cfg res))) (c-free ops) rc))))
 
@@ -152,22 +165,22 @@
 (def- run-one ((kind i64) (name str) (evs int) (ev-cnt i64) (periods i64) (req-int i64)
                (cfg int) (res int)) -> (pair i64 int) (!io !ffi)
   (let* ((rc (run-periodic kind periods evs ev-cnt cfg res))
-         (used-fifo (ffi-read-i32 res 4))
-         (interpose (ffi-read-i32 res 12))
-         (done (ffi-read-u32 res 16))
-         (cb-err (ffi-read-u32 res 20))
-         (pushed (ffi-read-u32 res 28))
-         (prod-err (ffi-read-u32 res 36))
-         (pos (ffi-read-u32 res 40))
-         (p50 (ffi-read-u64 res 56))
-         (p99 (ffi-read-u64 res 64))
-         (mx (ffi-read-u64 res 72))
-         (cpu (ffi-read-u64 res 88))
-         (minflt (ffi-read-i64 res 96))
-         (majflt (ffi-read-i64 res 104))
-         (pk-bits (ffi-read-u32 res 112))
-         (pk (ffi-read-f32 res 112))
-         (fnv (ffi-read-u64 res 120))
+         (used-fifo (ffi-read-i32 res (res-off "used_sched_fifo")))
+         (interpose (ffi-read-i32 res (res-off "interposer_active")))
+         (done (ffi-read-u32 res (res-off "periods_completed")))
+         (cb-err (ffi-read-u32 res (res-off "callback_errors")))
+         (pushed (ffi-read-u32 res (res-off "producer_pushed")))
+         (prod-err (ffi-read-u32 res (res-off "producer_errors")))
+         (pos (ffi-read-u32 res (res-off "final_position")))
+         (p50 (ffi-read-u64 res (res-off "p50_exec_ns")))
+         (p99 (ffi-read-u64 res (res-off "p99_exec_ns")))
+         (mx (ffi-read-u64 res (res-off "max_exec_ns")))
+         (cpu (ffi-read-u64 res (res-off "total_cpu_ns")))
+         (minflt (ffi-read-i64 res (res-off "rt_minflt")))
+         (majflt (ffi-read-i64 res (res-off "rt_majflt")))
+         (pk-bits (ffi-read-u32 res (res-off "max_abs_output")))
+         (pk (ffi-read-f32 res (res-off "max_abs_output")))
+         (fnv (ffi-read-u64 res (res-off "output_fnv1a")))
          (want-pos (fx* periods 128)))
     (cond
       ((not (fx= rc 0))
@@ -195,14 +208,26 @@
                      " peak=" (str pk) " fnv=" (u64-hex fnv)))
          (cons 0 fnv))))))
 
-;; Write one `struct adsp_event` (24 B: kind=1, flags=0, target, when=0, value).
+;; Run the bad callback for 4 periods. Returns 0 only when the harness returned 0, completed all 4, and
+;; saw no callback error. Under a checker the first period aborts instead.
+(def- run-bad ((cfg int) (res int)) -> i64 (!io !ffi)
+  (let* ((rc (run-periodic 4 4 (ffi-null-ptr) 0 cfg res))
+         (done (ffi-read-u32 res (res-off "periods_completed")))
+         (errs (ffi-read-u32 res (res-off "callback_errors")))
+         (line (cat "bad callback rc=" (str rc) " periods=" (str done) "/4 errors=" (str errs))))
+    (if (and (fx= rc 0) (fx= done 4) (fx= errs 0))
+      (progn (print (cat "[OK] " line)) 0)
+      (progn (print-err (cat "[FAIL] linux_rt_driver: " line)) 1))))
+
+;; Write one `struct adsp_event` (target and value as given, kind=1, the rest 0). `kind` and `flags`
+;; are two u16 halves of one word, so a single 32-bit store of 1 sets both.
 (def- write-param-ev ((evs int) (i i64) (tgt i64) (val f64)) -> i64 !ffi
-  (let ((o (fx* i 24)))
-    (ffi-write-i32 evs o 1)
-    (ffi-write-i32 evs (fx+ o 4) tgt)
-    (ffi-write-i32 evs (fx+ o 8) 0)
-    (ffi-write-i32 evs (fx+ o 12) 0)
-    (ffi-write-f64 evs (fx+ o 16) val)
+  (let ((o (fx* i (abi/size-of "struct adsp_event"))))
+    (ffi-write-i32 evs (fx+ o (ev-off "kind")) 1)
+    (ffi-write-i32 evs (fx+ o (ev-off "target")) tgt)
+    (ffi-write-i32 evs (fx+ o (ev-off "when")) 0)
+    (ffi-write-i32 evs (fx+ o (ev-off "group")) 0)
+    (ffi-write-f64 evs (fx+ o (ev-off "value")) val)
     0))
 
 ;; Fill 4 producer event structs for gain_mix, svf16, or delay.
@@ -223,14 +248,14 @@
          (req-int (at cfg-v 0))
          (bad-cb (at cfg-v 1))
          (periods (at cfg-v 2))
-         (cfg (c-calloc 1 40))
-         (res (c-calloc 1 128))
-         (evs (c-calloc 4 24)))
+         (cfg (c-calloc 1 (abi/size-of "adsp_periodic_cfg_t")))
+         (res (c-calloc 1 (abi/size-of "adsp_periodic_result_t")))
+         (evs (c-calloc 4 (abi/size-of "struct adsp_event"))))
     (cond
       ((or (= cfg 0) (= res 0) (= evs 0))
        (progn (c-free cfg) (c-free res) (c-free evs) 1))
       ((fx= bad-cb 1)
-       (progn (run-periodic 4 4 (ffi-null-ptr) 0 cfg res) (c-free cfg) (c-free res) (c-free evs) 0))
+       (let ((rc (run-bad cfg res))) (c-free cfg) (c-free res) (c-free evs) rc))
       (t
        (let* ((r0 (run-one 0 "adsp_w1_gain_mix" (ffi-null-ptr) 0 periods req-int cfg res))
               (_ (fill-evs evs 0 0))

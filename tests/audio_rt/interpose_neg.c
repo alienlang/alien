@@ -1,80 +1,44 @@
 /* tests/audio_rt/interpose_neg.c -- the fortified (-O2 -D_FORTIFY_SOURCE=2) C libc probes for
- * tests/audio_rt/interpose_neg_driver.aln, which resolves the hooks and owns the sink. Each
- * compiler rewrites these calls differently, and that rewriting is what the suite checks. */
+ * tests/audio_rt/interpose_neg_driver.aln, which makes every other probe call itself. Only calls whose
+ * symbol the headers or the compiler pick belong here, because that rewriting is what they check.
+ * Sizes and counts are volatile so that no call folds into its unchecked form. The read buffer has to
+ * live here, because the headers only check a buffer whose size they can see. */
 #define _GNU_SOURCE
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
-#include <sched.h>
-#include <signal.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
+#include <sys/uio.h>
 #include <time.h>
 #include <unistd.h>
+_Static_assert(sizeof(pthread_mutex_t) <= 64 && sizeof(struct timespec) == 16 && offsetof(struct timespec, tv_nsec) == 8 &&
+               sizeof(struct pollfd) == 8 && offsetof(struct pollfd, events) == 4 && offsetof(struct pollfd, revents) == 6 &&
+               sizeof(struct iovec) == 16 && offsetof(struct iovec, iov_len) == 8 &&
+               POLLIN == 1 && CLOCK_REALTIME == 0 && AT_FDCWD == -100 && O_RDONLY == 0 && O_WRONLY == 1, "interpose_neg_driver ABI mismatch");
 
-extern int __openat_2(int, const char *, int), __openat64_2(int, const char *, int);
-extern ssize_t __pread_chk(int, void *, size_t, off_t, size_t), __pread64_chk(int, void *, size_t, off64_t, size_t);
-extern size_t __fread_chk(void *, size_t, size_t, size_t, FILE *), __fread_unlocked_chk(void *, size_t, size_t, size_t, FILE *);
-extern int __poll_chk(struct pollfd *, nfds_t, int, size_t), __ppoll_chk(struct pollfd *, nfds_t, const struct timespec *, const sigset_t *, size_t);
-
-static void *volatile g_sink = NULL;
-int32_t ip_neg_forward(int32_t argc) {
-  unsigned char *p = malloc(32); if (!p) return 10; for (int i = 0; i < 32; i++) p[i] = (unsigned char)(0x5A ^ i);
-  p = realloc(p, 64); if (!p) return 11;
-  for (int i = 0; i < 32; i++) { if (p[i] != (unsigned char)(0x5A ^ i)) { free(p); return 21; } } free(p);
-  int fd = openat(AT_FDCWD, "/dev/null", O_RDONLY); if (fd < 0) return 12;
-  char tmp[8]; volatile size_t n4 = (argc > 10) ? 8u : 4u;
-  if (pread(fd, tmp, n4, 0) < 0 || pread64(fd, tmp, n4, 0) < 0) return 13;
-  struct pollfd pf[2] = {{fd, POLLIN, 0}, {-1, 0, 0}}; volatile nfds_t n1 = (argc > 10) ? 2u : 1u;
-  struct timespec zts = {0, 0};
-  if (poll(pf, n1, 0) < 0 || ppoll(pf, n1, &zts, NULL) < 0) return 15;
-  close(fd);
-  int fd64 = openat64(AT_FDCWD, "/dev/null", O_WRONLY); if (fd64 < 0) return 17;
-  if (pwrite64(fd64, "a", 1, 0) != 1) return 18;
-  close(fd64); FILE *fw = fopen("/proc/self/maps", "r"); if (!fw) return 19;
-  if (fread(tmp, 1, n4, fw) == 0u || fread_unlocked(tmp, 1, n4, fw) == 0u) return 20;
-  fclose(fw); return 0;
-}
-
-void ip_neg_call(int32_t op, int32_t argc, void *pre, int fd_null, int fd_w, FILE *fw, volatile int32_t *sink) {
-  pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER; char buf[16];
+static char buf[16];
+char *ip_neg_buf(void) { return buf; }
+int32_t ip_neg_call(int32_t op, int32_t argc, int fd, FILE *fw) {
   volatile size_t n4 = (argc > 10) ? 16u : 4u; volatile nfds_t n1 = (argc > 10) ? 2u : 1u;
-  struct pollfd fds[2] = {{fd_null, POLLIN, 0}, {-1, 0, 0}}; struct timespec zts = {0, 0};
+  volatile int fl = O_RDONLY, acc = 0; struct pollfd fds[2] = {{fd, POLLIN, 0}, {-1, 0, 0}}; struct timespec zts = {0, 0};
   switch (op) {
-    case 0: { volatile int acc = 0; for (int i = 0; i < 64; i++) acc += i; *sink = acc; break; }
-    case 2: { void *p = malloc(64); g_sink = p; if (p) ((volatile unsigned char *)p)[0] = 1; break; }
-    case 3: { void *p = calloc(4, 16); g_sink = p; if (p) ((volatile unsigned char *)p)[0] = 2; break; }
-    case 4: { void *p = realloc(pre, 128); g_sink = p; if (p) ((volatile unsigned char *)p)[0] = 3; break; }
-    case 5: pthread_mutex_lock(&mu); pthread_mutex_unlock(&mu); break;
-    case 6: { struct timespec ts = {0, 0}; clock_gettime(CLOCK_REALTIME, &ts); *sink = pthread_mutex_timedlock(&mu, &ts); pthread_mutex_unlock(&mu); break; }
-    case 7: { struct timespec ts = {0, 1000}; *sink = nanosleep(&ts, NULL); break; }
-    case 8: *sink = sched_yield(); break;
-    case 9: { int fd = openat(AT_FDCWD, "/dev/null", O_RDONLY); *sink = fd; if (fd >= 0) close(fd); break; }
-    case 10: { volatile int fl = O_RDONLY; int fd = openat(AT_FDCWD, "/dev/null", fl); *sink = fd; if (fd >= 0) close(fd); break; }
-    case 11: { int fd = openat64(AT_FDCWD, "/dev/null", O_RDONLY); *sink = fd; if (fd >= 0) close(fd); break; }
-    case 12: *sink = dprintf(2, "bad=%d\n", argc); break;
-    case 13: *sink = (int)read(fd_null, buf, n4); break;
-    case 14: *sink = (int)pread(fd_null, buf, n4, 0); break;
-    case 15: *sink = (int)pread64(fd_null, buf, n4, 0); break;
-    case 16: *sink = (int)pwrite64(fd_w, "x", 1, 0); break;
-    case 17: *sink = (int)fread(buf, 1, n4, fw); break;
-    case 18: *sink = (int)fread_unlocked(buf, 1, n4, fw); break;
-    case 19: *sink = poll(fds, n1, 0); break;
-    case 20: *sink = ppoll(fds, n1, &zts, NULL); break;
-    case 21: { int fd = __openat_2(AT_FDCWD, "/dev/null", O_RDONLY); *sink = fd; if (fd >= 0) close(fd); break; }
-    case 22: { int fd = __openat64_2(AT_FDCWD, "/dev/null", O_RDONLY); *sink = fd; if (fd >= 0) close(fd); break; }
-    case 23: *sink = (int)__pread_chk(fd_null, buf, 4u, 0, sizeof(buf)); break;
-    case 24: *sink = (int)__pread64_chk(fd_null, buf, 4u, 0, sizeof(buf)); break;
-    case 25: *sink = (int)__fread_chk(buf, sizeof(buf), 1u, 4u, fw); break;
-    case 26: *sink = (int)__fread_unlocked_chk(buf, sizeof(buf), 1u, 4u, fw); break;
-    case 27: *sink = __poll_chk(fds, 1u, 0, sizeof(fds)); break;
-    case 28: *sink = __ppoll_chk(fds, 1u, &zts, NULL, sizeof(fds)); break;
-    case 29: { const char msg[] = "x"; *sink = (int)write(1, msg, 1); break; }
-    case 30: *sink = puts("bad"); break;
-    case 31: *sink = printf("bad=%d\n", argc); break;
-    case 32: *sink = fprintf(stderr, "bad=%d\n", argc); break;
-    case 33: *sink = putchar('x'); break;
+    case 0: for (int i = 0; i < 64; i++) acc += i; return acc;
+    case 9: return openat(AT_FDCWD, "/dev/zero", O_RDONLY);
+    case 10: return openat(AT_FDCWD, "/dev/zero", fl);
+    case 11: return openat64(AT_FDCWD, "/dev/null", O_WRONLY);
+    case 12: return dprintf(2, "bad=%d\n", argc);
+    case 13: return (int32_t)read(fd, buf, n4);
+    case 14: return (int32_t)pread(fd, buf, n4, 0);
+    case 15: return (int32_t)pread64(fd, buf, n4, 0);
+    case 17: return (int32_t)fread(buf, 1, n4, fw);
+    case 18: return (int32_t)fread_unlocked(buf, 1, n4, fw);
+    case 19: return poll(fds, n1, 0);
+    case 20: return ppoll(fds, n1, &zts, NULL);
+    case 31: return printf("bad=%d\n", argc);
+    case 32: return fprintf(stderr, "bad=%d\n", argc);
+    case 33: return putchar('x');
+    default: return -99;
   }
 }

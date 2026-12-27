@@ -1,40 +1,64 @@
-;;; tests/audio_rt/interpose_neg_driver.aln -- Pure-Alien CLI dispatcher and lifecycle driver
-;;; for libadsp_rt_interpose.so positive, non-callback forwarding, and 32 fortified negative probes.
-;;; Hook resolution and the result sink live here. The probes stay in C on purpose: the suite
-;;; compiles that one file with both Clang and GCC at `-O2 -D_FORTIFY_SOURCE=2` and expects each
-;;; compiler's own rewriting, which differs (GCC turns the sized read, pread, poll, ppoll, and
-;;; fread_unlocked calls into their `__*_chk` forms and drops the plain symbols, while Clang keeps
-;;; several plain ones, and both rewrite printf and dprintf). Naming the checked symbols directly
-;;; from Alien would still exercise the interposer, but it would stop proving that ordinary
-;;; fortified C gets caught, which is the claim under test. Variadic printf family calls have no
-;;; Alien FFI form either.
+;;; tests/audio_rt/interpose_neg_driver.aln -- Pure-Alien CLI dispatcher, lifecycle driver, and
+;;; direct probes for libadsp_rt_interpose.so: positive, non-callback forwarding, and 32 negative modes.
+;;; Eighteen probes name the exact symbol they call, either an ordinary function that glibc's headers
+;;; never rewrite or a `__*_chk`/`__open*_2` entry point, so this file calls them. The other 14 stay
+;;; in tests/audio_rt/interpose_neg.c on purpose: the suite compiles that file with both Clang and
+;;; GCC at `-O2 -D_FORTIFY_SOURCE=2` and expects each compiler's own rewriting, which differs (GCC
+;;; turns the sized read, pread, poll, ppoll, and fread_unlocked calls into their `__*_chk` forms and
+;;; drops the plain symbols, while Clang keeps several plain ones, and both rewrite printf and
+;;; dprintf). Calling those from Alien would stop proving that ordinary fortified C gets caught.
+;;; Variadic printf family calls have no Alien FFI form either.
+;;; Every read takes 4 bytes of /dev/zero into a buffer full of 0x5a, so a call that returns without
+;;; reading can't look like one that worked.
 ;;; Compiled with `build/alien --out-obj --strict-types --verify-ir -O2 --caps ffi,io`.
 
 (extern-c c-malloc "malloc" ((sz u64)) -> c-ptr)
+(extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c c-realloc "realloc" ((p c-ptr) (sz u64)) -> c-ptr)
 (extern-c c-free "free" ((p c-ptr)) -> void)
 (extern-c c-open "open" ((path c-str) (flags i32)) -> i32)
 (extern-c c-close "close" ((fd i32)) -> i32)
 (extern-c c-fopen "fopen" ((path c-str) (mode c-str)) -> c-ptr)
 (extern-c c-fread "fread" ((buf c-ptr) (sz u64) (n u64) (f c-ptr)) -> u64)
 (extern-c c-fclose "fclose" ((f c-ptr)) -> i32)
-(extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
 (extern-c c-dlsym "dlsym" ((h c-ptr) (sym c-str)) -> c-ptr)
-(extern-c c-ip-forward "ip_neg_forward" ((argc i32)) -> i32)
-(extern-c c-ip-call "ip_neg_call" ((op i32) (argc i32) (pre c-ptr) (fd-n i32) (fd-w i32) (fw c-ptr) (sink c-ptr)) -> void)
+(extern-c c-mutex-init "pthread_mutex_init" ((m c-ptr) (attr c-ptr)) -> i32)
+(extern-c c-mutex-lock "pthread_mutex_lock" ((m c-ptr)) -> i32)
+(extern-c c-mutex-timed "pthread_mutex_timedlock" ((m c-ptr) (ts c-ptr)) -> i32)
+(extern-c c-mutex-unlock "pthread_mutex_unlock" ((m c-ptr)) -> i32)
+(extern-c c-clock "clock_gettime" ((id i32) (ts c-ptr)) -> i32)
+(extern-c c-nanosleep "nanosleep" ((req c-ptr) (rem c-ptr)) -> i32)
+(extern-c c-yield "sched_yield" () -> i32)
+(extern-c c-write "write" ((fd i32) (buf c-ptr) (n u64)) -> i64)
+(extern-c c-readv "readv" ((fd i32) (iov c-ptr) (n i32)) -> i64)
+(extern-c c-pwrite64 "pwrite64" ((fd i32) (buf c-ptr) (n u64) (off i64)) -> i64)
+(extern-c c-puts "puts" ((s c-ptr)) -> i32)
+(extern-c c-openat-2 "__openat_2" ((dir i32) (path c-ptr) (flags i32)) -> i32)
+(extern-c c-openat64-2 "__openat64_2" ((dir i32) (path c-ptr) (flags i32)) -> i32)
+(extern-c c-pread-chk "__pread_chk" ((fd i32) (buf c-ptr) (n u64) (off i64) (cap u64)) -> i64)
+(extern-c c-pread64-chk "__pread64_chk" ((fd i32) (buf c-ptr) (n u64) (off i64) (cap u64)) -> i64)
+(extern-c c-fread-chk "__fread_chk" ((buf c-ptr) (cap u64) (sz u64) (n u64) (f c-ptr)) -> u64)
+(extern-c c-fread-un-chk "__fread_unlocked_chk" ((buf c-ptr) (cap u64) (sz u64) (n u64) (f c-ptr)) -> u64)
+(extern-c c-poll-chk "__poll_chk" ((fds c-ptr) (n u64) (ms i32) (cap u64)) -> i32)
+(extern-c c-ppoll-chk "__ppoll_chk" ((fds c-ptr) (n u64) (ts c-ptr) (sig c-ptr) (cap u64)) -> i32)
+(extern-c c-ip-buf "ip_neg_buf" () -> c-ptr)
+(extern-c c-ip-call "ip_neg_call" ((op i32) (argc i32) (fd i32) (fw c-ptr)) -> i32)
 
-;; Map CLI probe mode name to opcode (0=ok, 1=ok_forward, 2..33=32 negative modes, -1=unknown).
-(def- mode-to-op ((m str)) -> i64
-  (cond
-    ((equal m "ok") 0) ((equal m "ok_forward") 1) ((equal m "malloc") 2) ((equal m "calloc") 3)
-    ((equal m "realloc") 4) ((equal m "mutex") 5) ((equal m "mutex_timed") 6) ((equal m "sleep") 7)
-    ((equal m "yield") 8) ((equal m "openat") 9) ((equal m "openat_dyn") 10) ((equal m "openat64") 11)
-    ((equal m "dprintf") 12) ((equal m "read") 13) ((equal m "pread") 14) ((equal m "pread64") 15)
-    ((equal m "pwrite64") 16) ((equal m "fread_warm") 17) ((equal m "fread_unlocked_warm") 18)
-    ((equal m "poll_sized") 19) ((equal m "ppoll_sized") 20) ((equal m "chk_openat_2") 21)
-    ((equal m "chk_openat64_2") 22) ((equal m "chk_pread") 23) ((equal m "chk_pread64") 24)
-    ((equal m "chk_fread") 25) ((equal m "chk_fread_unlocked") 26) ((equal m "chk_poll") 27)
-    ((equal m "chk_ppoll") 28) ((equal m "write") 29) ((equal m "puts") 30) ((equal m "printf") 31)
-    ((equal m "fprintf") 32) ((equal m "putchar") 33) (t -1)))
+;; Everything the probes touch, set up before any callback scope so that a probe only makes its own
+;; call. `b` is the scratch block that `init-block` lays out, `buf` is the C file's 16 B read buffer,
+;; `pre` is the 32 B that realloc grows, `fd-r` and `fr` read /dev/zero, and `fd-w` writes /dev/null.
+(struct Env (argc i64) (b int) (buf int) (pre int) (fd-r i64) (fd-w i64) (fr int))
+
+;; Probe mode names in opcode order: 0=ok, 1=ok_forward, 2..33=the 32 negative modes.
+(def- modes () -> (list str)
+  (list "ok" "ok_forward" "malloc" "calloc" "realloc" "mutex" "mutex_timed" "sleep" "yield" "openat" "openat_dyn"
+        "openat64" "dprintf" "read" "pread" "pread64" "pwrite64" "fread_warm" "fread_unlocked_warm" "poll_sized"
+        "ppoll_sized" "chk_openat_2" "chk_openat64_2" "chk_pread" "chk_pread64" "chk_fread" "chk_fread_unlocked"
+        "chk_poll" "chk_ppoll" "write" "puts" "printf" "fprintf" "putchar"))
+
+;; Map CLI probe mode name to opcode, or -1 when unknown.
+(def- mode-to-op ((m str) (xs (list str)) (i i64)) -> i64
+  (cond ((null xs) -1) ((equal m (car xs)) i) (t (mode-to-op m (cdr xs) (fx+ i 1)))))
 
 ;; Pure arithmetic loop executed inside RT callback for the positive `ok` mode.
 (def- ok-sum ((i i64) (acc i64)) -> i64
@@ -57,41 +81,158 @@
         ((fx= act 1) (call-c-fn (c-fn () -> i32) (ffi-read-ptr h 8)))
         (t (progn (call-c-fn (c-fn () -> void) (ffi-read-ptr h 16)) 0))))
 
-;; Entry point: resolve interposer hooks, pre-warm handles, enter callback, dispatch probe, and clean up.
+;; Lay out the zeroed scratch block: mutex at 0, zero timespec at 64, 1 us timespec at 80, a
+;; timespec for the clock at 96, `struct pollfd[2]` at 112, "/dev/zero" at 128, "bad" at 144, and room
+;; for a `struct iovec` at 160. The C file asserts the struct layouts. Returns 0 on success.
+(def- init-block ((b int) (fd-r i64)) -> i64 !ffi
+  (ffi-write-i64 b 88 1000)
+  (ffi-write-i32 b 112 fd-r)
+  (ffi-write-i32 b 116 1)
+  (ffi-write-i32 b 120 -1)
+  (ffi-write-bytes (ffi-ptr-add b 128) 16 "/dev/zero")
+  (ffi-write-bytes (ffi-ptr-add b 144) 16 "bad")
+  (c-mutex-init b (ffi-null-ptr)))
+
+;; Store a byte through a fresh heap pointer, as real callback code would, and pass the pointer on.
+(def- touch ((p int) (v i64)) -> int !ffi
+  (if (= p 0) 0 (progn (ffi-write-u8 p 0 v) p)))
+
+;; Run one probe and return what the libc call returned. Lock probes unlock again and add the
+;; unlock's result. Ops this file doesn't handle go to the fortified C file.
+(def- probe ((op i64) (e Env)) -> int !ffi
+  (let* ((b (Env-b e)) (fr (Env-fr e)) (fd (Env-fd-r e)) (buf (Env-buf e)) (path (ffi-ptr-add b 128)) (bad (ffi-ptr-add b 144)))
+    (cond
+      ((fx= op 2) (touch (c-malloc 64) 1))
+      ((fx= op 3) (touch (c-calloc 4 16) 2))
+      ((fx= op 4) (touch (c-realloc (Env-pre e) 128) 3))
+      ((fx= op 5) (let ((rc (c-mutex-lock b))) (fx+ rc (c-mutex-unlock b))))
+      ((fx= op 6) (let* ((ts (ffi-ptr-add b 96)) (_ (c-clock 0 ts)) (rc (c-mutex-timed b ts))) (fx+ rc (c-mutex-unlock b))))
+      ((fx= op 7) (c-nanosleep (ffi-ptr-add b 80) (ffi-null-ptr)))
+      ((fx= op 8) (c-yield))
+      ((fx= op 16) (c-pwrite64 (Env-fd-w e) bad 1 0))
+      ((fx= op 21) (c-openat-2 -100 path 0))
+      ((fx= op 22) (c-openat64-2 -100 path 0))
+      ((fx= op 23) (c-pread-chk fd buf 4 0 16))
+      ((fx= op 24) (c-pread64-chk fd buf 4 0 16))
+      ((fx= op 25) (c-fread-chk buf 16 1 4 fr))
+      ((fx= op 26) (c-fread-un-chk buf 16 1 4 fr))
+      ((fx= op 27) (c-poll-chk (ffi-ptr-add b 112) 1 0 16))
+      ((fx= op 28) (c-ppoll-chk (ffi-ptr-add b 112) 1 (ffi-ptr-add b 64) (ffi-null-ptr) 16))
+      ((fx= op 29) (c-write 1 bad 1))
+      ((fx= op 30) (c-puts bad))
+      (t (c-ip-call op (Env-argc e) fd fr)))))
+
+;; Fill 32 B at `p` with the pattern that realloc has to carry over.
+(def- fill-pattern ((p int) (i i64)) -> i64 !ffi
+  (if (fx>= i 32) 0 (progn (ffi-write-u8 p i (fxxor 90 i)) (fill-pattern p (fx+ i 1)))))
+
+;; True when bytes [i, n) at `p` are the pattern, or all zero when `zero` is set.
+(def- bytes-ok ((p int) (i i64) (n i64) (zero bool)) -> bool !ffi
+  (or (fx>= i n) (and (fx= (ffi-read-u8 p i) (if zero 0 (fxxor 90 i))) (bytes-ok p (fx+ i 1) n zero))))
+
+;; Check one heap probe's result outside a callback, then free it. calloc has to return zeros and
+;; realloc has to keep the old bytes, apart from byte 0, which the probe itself stored.
+(def- heap-ok ((op i64) (p int)) -> bool !ffi
+  (if (= p 0)
+    nil
+    (let ((ok (and (fx= (ffi-read-u8 p 0) (fx- op 1))
+                   (cond ((fx= op 3) (bytes-ok p 1 64 t)) ((fx= op 4) (bytes-ok p 1 32 nil)) (t t)))))
+      (c-free p)
+      ok)))
+
+;; Fill the read buffer with 0x5a, which no read of /dev/zero can leave behind.
+(def- poison ((buf int)) -> i64 !ffi (progn (ffi-memset buf 90 16) 0))
+
+;; True when a 4-byte read of /dev/zero filled the poisoned buffer: bytes [i, 4) are 0 and the rest,
+;; which no read may touch, are still 0x5a.
+(def- zeros-read-p ((buf int) (i i64)) -> bool !ffi
+  (or (fx>= i 16) (and (fx= (ffi-read-u8 buf i) (if (fx< i 4) 0 90)) (zeros-read-p buf (fx+ i 1)))))
+
+;; True for the nine probes that read: read, pread, pread64, both freads, and their direct `__*_chk` forms.
+(def- read-op-p ((op i64)) -> bool
+  (or (and (fx>= op 13) (fx<= op 15)) (fx= op 17) (fx= op 18) (and (fx>= op 23) (fx<= op 26))))
+
+;; Check one open probe's descriptor by using it the way its flags allow, then close it. Mode
+;; `openat64` opens /dev/null for writing and the others open /dev/zero for reading. The read goes
+;; through `readv`, which no probe calls, so a broken read can only fail its own probe. Descriptors 0 to
+;; 2 were already open, so getting one of those back is wrong too.
+(def- fd-ok ((op i64) (fd i64) (e Env)) -> bool !ffi
+  (if (fx< fd 3)
+    nil
+    (let* ((buf (Env-buf e))
+           (iov (ffi-ptr-add (Env-b e) 160))
+           (_ (progn (poison buf) (ffi-write-ptr iov 0 buf) (ffi-write-i64 iov 8 4)))
+           (ok (if (fx= op 11) (= (c-pwrite64 fd buf 1 0) 1) (and (= (c-readv fd iov 1) 4) (zeros-read-p buf 0)))))
+      (and (fx= (c-close fd) 0) ok))))
+
+;; True when probe `op` returned exactly what the real libc returns outside a callback, and a read also
+;; filled the buffer. `bad=N` and its newline are six bytes for the two-argument command line that runs
+;; this mode.
+(def- forward-ok ((op i64) (r int) (e Env)) -> bool !ffi
+  (cond
+    ((fx<= op 4) (heap-ok op r))
+    ((or (and (fx>= op 9) (fx<= op 11)) (fx= op 21) (fx= op 22)) (if (fixnump r) (fd-ok op r e) nil))
+    ((read-op-p op) (and (= r 4) (zeros-read-p (Env-buf e) 0)))
+    ((or (fx= op 12) (fx= op 31) (fx= op 32)) (= r 6))
+    ((or (fx= op 16) (fx= op 19) (fx= op 20) (fx= op 27) (fx= op 28) (fx= op 29)) (= r 1))
+    ((fx= op 30) (>= r 0))
+    ((fx= op 33) (= r 120))
+    (t (= r 0))))
+
+;; Run every probe from `op` on outside any callback scope. The interposer has to stay silent and
+;; forward each call, so this also shows that the callback scope is what makes a negative mode trap.
+;; Returns 0, or 7 after naming the first probe with a wrong result.
+(def- run-forward ((op i64) (xs (list str)) (e Env)) -> i64 (!io !ffi)
+  (if (null xs)
+    0
+    (let* ((_ (poison (Env-buf e))) (r (probe op e)))
+      (if (forward-ok op r e)
+        (run-forward (fx+ op 1) (cdr xs) e)
+        (progn (print-err (cat "interposer forwarded " (car xs) " wrongly: " (str r))) 7)))))
+
+;; Run one probe inside the callback scope. A negative mode aborts inside `probe`. Returns 0 when
+;; nothing trapped, which the suite treats as a failure for every mode but `ok`.
+(def- run-in-callback ((op i64) (h int) (e Env)) -> i64 (!io !ffi)
+  (c-ip-hook h 0)
+  (if (fx= (c-ip-hook h 1) 0)
+    4
+    ;; Positive `ok`: Alien-pure and C volatile accumulators run inside the RT callback scope.
+    (let* ((acc (if (fx= op 0) (ok-sum 0 (Env-argc e)) 0))
+           (got (probe op e)))
+      (c-ip-hook h 2)
+      ;; Verify the exact computed results only after leaving the RT callback scope.
+      (if (and (fx= op 0) (not (and (fx= acc (fx+ 2016 (Env-argc e))) (= got 2016))))
+        (progn (print-err (cat "interpose ok workload mismatch: " (str acc) " " (str got))) 6)
+        0))))
+
+;; Open and warm every handle, then run `op` in the callback scope, or all probes outside it.
+(def- run-op ((op i64) (argc i64) (h int)) -> i64 (!io !ffi)
+  (let* ((b (c-calloc 1 176))
+         (buf (c-ip-buf))
+         (pre (c-malloc 32))
+         (fd-r (c-open "/dev/zero" 0))
+         (fd-w (c-open "/dev/null" 1))
+         (fr (c-fopen "/dev/zero" "r"))
+         (_ (poison buf))
+         (wgot (if (= fr 0) 0 (c-fread buf 1 4 fr))))
+    (if (or (= b 0) (= pre 0) (fx< fd-r 0) (fx< fd-w 0) (not (= wgot 4)) (not (zeros-read-p buf 0)) (not (fx= (init-block b fd-r) 0)))
+      8
+      (let* ((_ (fill-pattern pre 0))
+             (e (make-Env argc b buf pre fd-r fd-w fr))
+             (rc (if (fx= op 1) (run-forward 2 (cdr (cdr (modes))) e) (run-in-callback op h e))))
+        ;; The realloc probe takes `pre` over, so only the other modes still own it.
+        (if (or (fx= op 1) (fx= op 4)) nil (c-free pre))
+        (c-fclose fr) (c-close fd-w) (c-close fd-r) (c-free b)
+        rc))))
+
+;; Entry point: resolve the interposer hooks, then hand the mode to `run-op`.
 (def main () -> i64 (!io !ffi)
   (let ((av (sys-argv)))
     (if (or (null av) (null (cdr av)))
       2
-      (let* ((argc (len av))
-             (op (mode-to-op (car (cdr av))))
+      (let* ((op (mode-to-op (car (cdr av)) (modes) 0))
              (h (if (fx< op 0) 0 (resolve-hooks))))
         (cond
           ((fx< op 0) 5)
           ((= h 0) (progn (print-err "interposer symbols not preloaded") 3))
-          ((fx= op 1) (let ((rc (c-ip-forward argc))) (c-free h) rc))
-          (t
-           (let* ((pre (c-malloc 32))
-                  (warm (c-malloc 8))
-                  (sink (c-calloc 1 8))
-                  (fd-n (c-open "/dev/null" 0))
-                  (fd-w (c-open "/dev/null" 1))
-                  (fw (c-fopen "/proc/self/maps" "r"))
-                  (wgot (if (or (= warm 0) (= fw 0)) 0 (c-fread warm 1 1 fw))))
-             (if (or (= pre 0) (= warm 0) (= sink 0) (fx< fd-n 0) (fx< fd-w 0) (= fw 0) (not (= wgot 1)))
-               8
-               (progn
-                 (c-ip-hook h 0)
-                 (if (fx= (c-ip-hook h 1) 0)
-                   4
-                   (progn
-                     ;; Positive `ok`: Alien-pure and C volatile accumulators run inside the RT callback scope.
-                     (let ((acc (if (fx= op 0) (ok-sum 0 argc) 0)))
-                       (c-ip-call op argc pre fd-n fd-w fw sink)
-                       (c-ip-hook h 2)
-                       (c-fclose fw) (c-close fd-w) (c-close fd-n) (c-free warm) (c-free pre) (c-free h)
-                       ;; Verify the exact computed results only after leaving the RT callback scope.
-                       (let ((got (ffi-read-i32 sink 0)))
-                         (c-free sink)
-                         (if (and (fx= op 0) (not (and (fx= acc (fx+ 2016 argc)) (fx= got 2016))))
-                           (progn (print-err (cat "interpose ok workload mismatch: " (str acc) " " (str got))) 6)
-                           0))))))))))))))
+          (t (let ((rc (run-op op (len av) h))) (c-free h) rc)))))))
