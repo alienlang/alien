@@ -6,6 +6,7 @@
 (import result :as res)
 (import sh :as sh)
 (import dw.format :as fmt)
+(import dw.schema :as s)
 (import dw.exec_spill :as sp)
 (import dw_test_helpers :as th)
 
@@ -43,28 +44,51 @@
            ((res/Err _) nil))
          (th/err-too-large-p (sp/dw-spill-encode-kv tbl (i64-vec-make 4194303 1) (f64-vec-make 4194303 0.0))))))
 
-;; Write `n-chunks` identical skewed ALNSP1 frames (all key=42, val=1.0) into `fpath`.
-(def- write-skewed-stream ((tbl i64-vec) (fpath str) (n-chunks i64)) -> bool (!fs !try)
-  (match (sp/dw-spill-encode-kv tbl (i64-vec-make 100 42) (f64-vec-make 100 1.0))
-    ((res/Err _) nil)
-    ((res/Ok raw)
-     (let* ((frame (cat (bytes-u32 (len raw)) raw))
-            (all (bytes-concat (list frame frame frame frame))))
-       (and (fx= n-chunks 4)
-            (res/ok-p (res/from-try (xa-try (lambda () -> bool (bytes-write-file all fpath 420))))))))))
+;; Frame a partition whose rows all land in the same bucket.
+(def- skewed-frame ((tbl i64-vec) (n i64)) -> str
+  (let ((raw (th/ok-or-err (sp/dw-spill-encode-kv tbl (i64-vec-make n 42) (f64-vec-make n 1.0)))))
+    (cat (bytes-u32 (len raw)) raw)))
 
-;; Verify streaming spill enforces per-partition byte cap on skewed keys (returning DwErrValueTooLarge)
-;; and succeeds cleanly when the cap accommodates the partition.
+;; Require the aggregate and all spill-file cleanup, leaving the input fixture.
+(def- skew-agg-ok ((in-path str) (dir str) (cap i64) (groups i64) (sum f64)) -> bool (!io !fs !fs-ro !try)
+  (and (match (sp/dw-spill-stream-hash-agg-file-capped in-path dir 4 cap)
+         ((res/Ok pr) (and (fx= (car pr) groups) (f64= (cdr pr) sum)))
+         (_ nil))
+       (equal (sys-readdir dir) (list "skew_in.alnsp1"))))
+
+;; Corrupt input after a complete frame must report the exact error and clean up earlier writes.
+(def- skew-agg-corrupt ((in-path str) (dir str) (all str) (want str)) -> bool (!io !fs !fs-ro !try)
+  (and (bytes-write-file all in-path 420)
+       (match (sp/dw-spill-stream-hash-agg-file-capped in-path dir 4 16384)
+         ((res/Err (s/DwErrCorrupt msg)) (equal msg want))
+         (_ nil))
+       (equal (sys-readdir dir) (list "skew_in.alnsp1"))))
+
+;; Check EOF, the exact byte cap, truncated and corrupt input, and a partition spanning multiple reads.
 (def- stream-spill-skew-cap () -> bool (!io !fs !fs-ro !exec !try)
   (let ((tbl (fmt/dw-crc32c-make-table)))
     (sh/with-temp-dir "dw-spill-skew"
       (lambda ((dir str)) -> bool
-        (let ((in-path (cat dir "/skew_in.alnsp1")))
-          (and (write-skewed-stream tbl in-path 4)
-               (th/err-too-large-p (sp/dw-spill-stream-hash-agg-file-capped in-path dir 4 2048))
-               (match (sp/dw-spill-stream-hash-agg-file-capped in-path dir 4 16384)
-                 ((res/Ok pr) (and (fx= (car pr) 1) (f64= (cdr pr) 400.0)))
-                 (_ nil))))))))
+        (let* ((in-path (cat dir "/skew_in.alnsp1"))
+               (frame (skewed-frame tbl 100))
+               (all (bytes-concat (list frame frame frame frame)))
+               (end (fx- (len frame) 4))
+               (bad (bytes-patch-u32 frame end (fxxor (bytes-u32-at frame end) 1))))
+          (and (bytes-write-file "" in-path 420)
+               (skew-agg-ok in-path dir 1 0 0.0)
+               (bytes-write-file all in-path 420)
+               (th/err-too-large-p (sp/dw-spill-stream-hash-agg-file-capped in-path dir 4 1))
+               (match (sp/dw-spill-stream-hash-agg-file-capped in-path dir 4 (fx- (len all) 1))
+                 ((res/Err (s/DwErrValueTooLarge msg)) (equal msg "stream spill partition exceeds byte cap"))
+                 (_ nil))
+               (equal (sys-readdir dir) (list "skew_in.alnsp1"))
+               (skew-agg-ok in-path dir (len all) 1 400.0)
+               (skew-agg-corrupt in-path dir (cat all "x") "truncated 4B stream spill frame header")
+               (skew-agg-corrupt in-path dir (cat all (sub frame 0 19)) "truncated stream spill chunk")
+               (skew-agg-corrupt in-path dir (cat all bad) "spill-decode-kv: CRC32C mismatch")
+               (let ((large (skewed-frame tbl 1048576)))
+                 (and (bytes-write-file large in-path 420)
+                      (skew-agg-ok in-path dir (len large) 1 1048576.0)))))))))
 
 ;; Runs the group.
 (def main () -> str (!io !fs !fs-ro !exec !try)

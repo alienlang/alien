@@ -428,9 +428,11 @@
   ;; 3. External Disk-Spilling K-Way Merge-Sort (`dw-spill-merge-sort-i64`)
   ;; ---------------------------------------------------------------------------
 
-  ;; Copy slice src[off..off+m) into a fresh mutable i64-vec.
-  (def- copy-run-lp ((src i64-vec) (off i64) (i i64) (m i64) (dst !i64-vec)) -> !i64-vec
-    (if (fx>= i m) dst (copy-run-lp src off (fx+ i 1) m (i64-vec-set dst i (i64-vec-ref src (fx+ off i))))))
+  ;; Copy the rest of a run into the destination starting at the next output row.
+  (def- copy-run-lp ((src i64-vec) (si i64) (end i64) (di i64) (dst !i64-vec)) -> !i64-vec
+    (if (fx>= si end)
+      dst
+      (copy-run-lp src (fx+ si 1) end (fx+ di 1) (i64-vec-set dst di (i64-vec-ref src si)))))
 
   ;; Sort keys[pos..pos+m) via linear-time O(M) radix sort in a scoped arena and exclusively write to fpath.
   (def- spill-one-run ((crc-tbl i64-vec) (fpath str) (keys i64-vec) (pos i64) (m i64)) -> (res/Result bool s/DwErr) (!fs !try)
@@ -438,7 +440,7 @@
                        (with-arena
                          (dw-spill-write-excl fpath
                            (dw-spill-encode-i64-run crc-tbl
-                             (rs/radix-sort-i64! (copy-run-lp keys pos 0 m (i64-vec-make m 0))))))))))
+                             (rs/radix-sort-i64! (copy-run-lp keys pos (fx+ pos m) 0 (i64-vec-make m 0))))))))))
       (if (eq (at r 0) 'ok) (at r 1) (res/Err (s/DwErrIo (cat "merge-sort run fault: " (str (at r 1))))))))
 
   ;; Sort and spill all runs covering keys[pos..n) to disk with CRC32C, unlinking every earlier run on failure.
@@ -454,9 +456,9 @@
           ((res/Err e) (progn (unlink-all-lp paths) (res/Err e)))
           ((res/Ok _) (spill-runs-lp crc-tbl dir nonce keys (fx+ pos m) n run-rows (fx+ rid 1) (cons fpath paths)))))))
 
-  ;; Read and CRC32C-verify all spilled sorted runs into a pvec of run i64-vecs.
-  (def- load-runs-lp ((crc-tbl i64-vec) (paths (list str)) (acc (pvec i64-vec)))
-                     -> (res/Result (pvec i64-vec) s/DwErr) (!io !fs !fs-ro !try)
+  ;; Read and CRC32C-verify runs in file order for constant-time indexed access during the merge.
+  (def- load-runs-lp ((crc-tbl i64-vec) (paths (list str)) (i i64) (acc (!vec i64-vec)))
+                     -> (res/Result (vec i64-vec) s/DwErr) (!io !fs !fs-ro !try)
     (if (null paths)
       (res/Ok acc)
       (match (read-spill-part-capped (car paths) (SPILL-MAX-BYTES))
@@ -464,29 +466,23 @@
         ((res/Ok raw)
          (match (dw-spill-decode-i64-run crc-tbl raw)
            ((res/Err e) (res/Err e))
-           ((res/Ok rv) (load-runs-lp crc-tbl (cdr paths) (pvec-push acc rv))))))))
+           ((res/Ok rv) (load-runs-lp crc-tbl (cdr paths) (fx+ i 1) (vec-set acc i rv))))))))
 
-  ;; Sift-down min-heap on interleaved `heap` (!i64-vec of length 2*nr: [2*i]=val, [2*i+1]=run-id).
-  (def- minheap-sift ((h !i64-vec) (root i64) (hsz i64)) -> !i64-vec
-    (let ((left (fx+ (fx* root 2) 1)))
-      (if (fx>= left hsz)
-        h
-        (let* ((right (fx+ left 1))
-               (rv (i64-vec-ref h (fx* root 2)))
-               (lv (i64-vec-ref h (fx* left 2)))
-               (sm1 (if (fx< lv rv) left root))
-               (sv1 (if (fx< lv rv) lv rv))
-               (sm (if (and (fx< right hsz) (fx< (i64-vec-ref h (fx* right 2)) sv1)) right sm1)))
-          (if (fx= sm root)
-            h
-            (let* ((sv (i64-vec-ref h (fx* sm 2)))
-                   (rr (i64-vec-ref h (fx+ (fx* root 2) 1)))
-                   (sr (i64-vec-ref h (fx+ (fx* sm 2) 1))))
-              (minheap-sift
-                (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set h (fx* root 2) sv) (fx+ (fx* root 2) 1) sr)
-                                          (fx* sm 2) rv)
-                             (fx+ (fx* sm 2) 1) rr)
-                sm hsz)))))))
+  ;; Move smaller children up, then write the new value and run id once into the vacated slot.
+  ;; Retain the parent on ties and prefer the left of two equal smaller children.
+  (def- minheap-sift ((h !i64-vec) (root i64) (hsz i64) (v i64) (rid i64)) -> !i64-vec
+    (let* ((slot (fx* root 2))
+           (left (fx+ slot 1))
+           (right (fx+ left 1))
+           (child (cond
+                    ((fx>= left hsz) root)
+                    ((and (fx< right hsz) (fx< (i64-vec-ref h (fx* right 2)) (i64-vec-ref h (fx* left 2)))) right)
+                    (t left)))
+           (cv (if (fx= child root) v (i64-vec-ref h (fx* child 2)))))
+      (if (fx< cv v)
+        (let ((cr (i64-vec-ref h (fx+ (fx* child 2) 1))))
+          (minheap-sift (i64-vec-set (i64-vec-set h slot cv) (fx+ slot 1) cr) child hsz v rid))
+        (i64-vec-set (i64-vec-set h slot v) (fx+ slot 1) rid))))
 
   ;; Sift-up newly inserted entry at `idx` in interleaved min-heap `h`.
   (def- minheap-up ((h !i64-vec) (idx i64)) -> !i64-vec
@@ -506,11 +502,11 @@
           h))))
 
   ;; Seed interleaved min-heap and run-pos array, then execute K-way merge directly into `out`.
-  (def- init-and-merge-lp ((runs (pvec i64-vec)) (r i64) (nr i64) (hsz i64)
+  (def- init-and-merge-lp ((runs (vec i64-vec)) (r i64) (nr i64) (hsz i64)
                            (h !i64-vec) (rpos !i64-vec) (out !i64-vec)) -> i64-vec
     (if (fx>= r nr)
       (kway-merge-lp runs hsz h rpos 0 out)
-      (let ((rv (pvec-ref runs r)))
+      (let ((rv (vec-ref runs r)))
         (if (fx= (i64-vec-len rv) 0)
           (init-and-merge-lp runs (fx+ r 1) nr hsz h rpos out)
           (init-and-merge-lp runs (fx+ r 1) nr (fx+ hsz 1)
@@ -518,24 +514,29 @@
             (i64-vec-set rpos r 1) out)))))
 
   ;; Pop min element from interleaved K-way min-heap repeatedly into `out[oi..n)`.
-  (def- kway-merge-lp ((runs (pvec i64-vec)) (hsz i64) (h !i64-vec) (rpos !i64-vec)
+  (def- kway-merge-lp ((runs (vec i64-vec)) (hsz i64) (h !i64-vec) (rpos !i64-vec)
                        (oi i64) (out !i64-vec)) -> i64-vec
     (if (fx<= hsz 0)
       out
       (let* ((minv (i64-vec-ref h 0))
              (rid (i64-vec-ref h 1))
-             (rv (pvec-ref runs rid))
-             (rp (i64-vec-ref rpos rid)))
-        (if (fx< rp (i64-vec-len rv))
-          (kway-merge-lp runs hsz (minheap-sift (i64-vec-set h 0 (i64-vec-ref rv rp)) 0 hsz)
-                         (i64-vec-set rpos rid (fx+ rp 1)) (fx+ oi 1) (i64-vec-set out oi minv))
-          (let ((nhsz (fx- hsz 1)))
-            (if (fx<= nhsz 0)
-              (i64-vec-set out oi minv)
-              (let* ((lv (i64-vec-ref h (fx* nhsz 2)))
-                     (lr (i64-vec-ref h (fx+ (fx* nhsz 2) 1))))
-                (kway-merge-lp runs nhsz (minheap-sift (i64-vec-set (i64-vec-set h 0 lv) 1 lr) 0 nhsz)
-                               rpos (fx+ oi 1) (i64-vec-set out oi minv)))))))))
+             (rv (vec-ref runs rid))
+             (rp (i64-vec-ref rpos rid))
+             (n (i64-vec-len rv))
+             (next-oi (fx+ oi 1)))
+        (cond
+          ((fx= hsz 1)
+           (copy-run-lp rv rp n next-oi (i64-vec-set out oi minv)))
+          ((fx< rp n)
+           (let ((next-key (i64-vec-ref rv rp)))
+             (kway-merge-lp runs hsz (if (fx= next-key minv) h (minheap-sift h 0 hsz next-key rid))
+                            (i64-vec-set rpos rid (fx+ rp 1)) next-oi (i64-vec-set out oi minv))))
+          (t
+           (let* ((nhsz (fx- hsz 1))
+                  (lv (i64-vec-ref h (fx* nhsz 2)))
+                  (lr (i64-vec-ref h (fx+ (fx* nhsz 2) 1))))
+             (kway-merge-lp runs nhsz (minheap-sift h 0 nhsz lv lr)
+                            rpos next-oi (i64-vec-set out oi minv))))))))
 
   ;; Execute an external disk-spilling K-way merge-sort of `keys` using `run-rows` sorted chunks on disk.
   ;; Guarantees Castagnoli CRC32C verification on read-back and cleanup of all temp run files on all paths.
@@ -560,16 +561,16 @@
               (match (spill-runs-lp crc-tbl spill-dir nonce keys 0 n run-rows 0 nil)
                 ((res/Err e) (res/Err e))
                 ((res/Ok paths)
-                 (let* ((lr (xa-try (lambda () (load-runs-lp crc-tbl paths (pvec-empty)))))
+                 (let* ((nr (len paths))
+                        (lr (xa-try (lambda () (load-runs-lp crc-tbl paths 0 (vec-make nr (i64-vec-make 0 0))))))
                         (_cl (unlink-all-lp paths)))
                    (if (not (eq (at lr 0) 'ok))
                      (res/Err (s/DwErrIo (cat "spill-merge-sort read fault: " (str (at lr 1)))))
                      (match (at lr 1)
                        ((res/Err e) (res/Err e))
                        ((res/Ok runs)
-                        (let ((nr (pvec-len runs)))
-                          (res/Ok (init-and-merge-lp runs 0 nr 0 (i64-vec-make (fx* nr 2) 0)
-                                                     (i64-vec-make nr 0) (i64-vec-make n 0)))))))))))))))))
+                        (res/Ok (init-and-merge-lp runs 0 nr 0 (i64-vec-make (fx* nr 2) 0)
+                                                   (i64-vec-make nr 0) (i64-vec-make n 0))))))))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 4. External Disk-Spilling Hash Aggregation (`dw-spill-hash-agg-i64-f64`)
