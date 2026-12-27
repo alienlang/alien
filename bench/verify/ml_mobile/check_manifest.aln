@@ -600,7 +600,7 @@
              (support (read-file typed))
              (_t (write-file (cat dir "/AlienTypedPrelude.lean") support))
              (fresh (if (equal (hex-bytes (sha256 support))
-                               "ac1d9ccba58545d5c8e84f688c195cec074f79c137ea848a8d02f0bb99de5d33")
+                               "2bc93196171c4e7108f312c2f2717480f073d79979b229c347b0fc7895e4536c")
                       (check-prelude dir) (cons nil "AlienTypedPrelude.lean digest mismatch"))))
         (if (and (car fresh) need-olean) (compile-preludes lean dir) fresh)))))
 
@@ -908,17 +908,23 @@
            (here (if ok 0 (progn (print-err (cat "[FAIL] self-test lexer diff " nm)) 1))))
       (fx+ here (run-lex-cases (cdr cs) dir)))))
 
-;; Test freshness and closure independently. Only this negative fixture compiles a noncanonical model,
+;; Test both prelude checks and closure independently. Only this fixture compiles a noncanonical model,
 ;; in a separate directory that the real audits never search. The unchanged contract must still elaborate.
 (def- test-imported-model ((lean str) (dir str) (snaps (map str str)) (reqs (list ReqEntry)))
   -> i64 (!io !fs !fs-ro !exec)
   (let* ((mut (cat dir "/mutant"))
          (_m (sh/mkdir-p mut))
          (src (read-file (cat dir "/AlienPrelude.lean")))
+         (typed-path (cat mut "/AlienTypedPrelude.lean"))
+         (typed (read-file (cat dir "/AlienTypedPrelude.lean")))
+         (_src (write-file (cat mut "/AlienPrelude.lean") src))
+         (_mt (write-file typed-path (cat typed "\n-- Typed prelude drift fixture.\n")))
+         (typed-drift (expect-reject "mutant typed prelude" (prepare-prelude lean mut mut nil)
+                        "AlienTypedPrelude.lean digest mismatch"))
          (bad (s/replace-all src "class AValModel where\n" "class AValModel where\n  extra : Bool\n"))
          (_w (write-file (cat mut "/AlienPrelude.lean") bad))
          (drift (expect-reject "mutant prelude" (check-prelude mut) "differs from alien-lean --emit-prelude"))
-         (_t (write-file (cat mut "/AlienTypedPrelude.lean") (read-file (cat dir "/AlienTypedPrelude.lean"))))
+         (_t (write-file typed-path typed))
          (built (compile-preludes lean mut))
          (q (cadr (car (contract-pairs))))
          (rs (reqs-for-file q reqs))
@@ -930,7 +936,7 @@
              (changed (obligation-hashes-kernel lean sp (mod-name-of q) names dir mut "model_mut")))
         (if (and (car base) (car changed) (car (compare-req-hashes rs (cdr (cdr base))))
                  (not (car (compare-req-hashes rs (cdr (cdr changed))))))
-          (progn (print "[PASS] AValModel mutation rejected by freshness and obligation pins") drift)
+          (progn (print "[PASS] AValModel mutation rejected by freshness and obligation pins") (fx+ typed-drift drift))
           (progn (print-err "[FAIL] expected only the mutated AValModel to fail the obligation pin") 1))))))
 
 ;; Reject changes to the Mini theorem list and obligation closure.
@@ -1087,7 +1093,7 @@
          (_wi (write-file imp-path (cat "import AlienPrelude\n" mini)))
          (imp (obligation-hashes-kernel lean imp-path "MlMobileQuantProofs" (list "Mini.goal") dir dir "st_import"))
          (f17 (expect-reject "handwritten direct import" (cons (car imp) (car (cdr imp))) "forbidden import for MlMobileQuantProofs: AlienPrelude"))
-         ;; 18. A changed imported class must change the digest of an otherwise identical real obligation.
+         ;; 18. Reject typed support drift and require an imported class change to alter an obligation digest.
          (f18 (test-imported-model lean dir snaps reqs))
          (prior (fx+ (fx+ (fx+ f1 f2) (fx+ f3 mini-failures))
                      (fx+ (fx+ f10 (fx+ f11 f12)) (fx+ (fx+ f13 f14) (fx+ f15 f16)))))

@@ -59,6 +59,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   speech suite's poison check builds on hosts that have GCC but no Clang.
 - The WebP VP8 test suite is split into three files, because it was 9 lines below the 2,000-line limit. Its 333 checks are the same.
 - Split the POSIX leaf and UIKit parity fixtures while preserving their import paths.
+- Restored ML Mobile Lean verification by refreshing the typed prelude and two quantization proof digests, with a negative test that a changed typed prelude is rejected.
 - The OS media gate's decisions moved from C to Typed Alien-S (`ext/audio_rt/native/adsp_os_media_gate.c`:
   118 to 96 lines, and the public header didn't change). Gate steps chase the ring's stored permit pointer and
   own every argument check, authorization, frame cap, and mute around the caller callbacks, because Alien-S
