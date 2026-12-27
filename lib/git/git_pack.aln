@@ -245,19 +245,16 @@
             pos)
            (t (idx-bsearch-exact raw 1032 oid20 lo hi)))))))
 
-  ;; Bounded-probe tag-filtered lookup in packed i64-vec ht: returns packed entry (>= 0), -1 on empty slot, -2 on exhaustion.
+  ;; Probe at most left slots (callers pass left >= 1). Empty slots return -1, exhaustion returns -2.
   (def- idx-ht-probe-packed ((raw str) (ht &i64-vec) (oid20 str) (tag11 i64) (h i64) (mask i64) (left i64)) -> i64
-    (if (fx<= left 0)
-      -2
-      (let ((e (i64-vec-ref ht h)))
-        (cond
-          ((fx< e 0) -1)
-          ((fx= (fxshr e 48) tag11)
-           (let ((pos (fxand (fxshr e 32) 65535)))
-             (if (oid20-eq-at-w0 raw (fx+ 1032 (fx* pos 20)) (bytes-u64-at oid20 0) oid20)
-               e
-               (idx-ht-probe-packed raw ht oid20 tag11 (fxand (fx+ h 1) mask) mask (fx- left 1)))))
-          (t (idx-ht-probe-packed raw ht oid20 tag11 (fxand (fx+ h 1) mask) mask (fx- left 1)))))))
+    (let ((e (i64-vec-ref ht h)))
+      (cond
+        ((fx< e 0) -1)
+        ((and (fx= (fxshr e 48) tag11)
+              (let ((pos (fxand (fxshr e 32) 65535)))
+                (oid20-eq-at-w0 raw (fx+ 1032 (fx* pos 20)) (bytes-u64-at oid20 0) oid20))) e)
+        ((fx= left 1) -2)
+        (t (idx-ht-probe-packed raw ht oid20 tag11 (fxand (fx+ h 1) mask) mask (fx- left 1))))))
 
   ;; Full O(log N) fanout binary search returning raw index (-1 if absent) or Err on bad fanout.
   (def- idx-find-index-bsearch ((idx GitIdx) (oid20 str)) -> (res/Result i64 str)
@@ -313,13 +310,12 @@
       ((or (fx< i 0) (fx>= i (gitidxraw-count idx))) (res/Err "git: idx entry index out of range"))
       (t (idx-offset-unchecked idx i))))
 
-  ;; Fallback offset resolver for probes 3..63, tag collisions, 64-bit large offsets, or large (>65536) / non-canonical indexes.
-  (def- idx-find-offset-slow ((idx GitIdx) (oid20 str) (tag11 i64) (h-start i64) (steps i64))
+  ;; Resume probing a valid hash table, or (with zero steps) use a verified packed hit or -2 for fanout search.
+  (def- idx-find-offset-slow ((idx GitIdx) (oid20 str) (tag11 i64) (start-or-hit i64) (steps i64))
     -> (res/Result (res/Option i64) str)
-    (let* ((mask (gitidxraw-ht-mask idx))
-           (e (if (and (fx>= mask 0) (fx> steps 0))
-                (idx-ht-probe-packed (gitidxraw-raw idx) (gitidxraw-ht idx) oid20 tag11 h-start mask steps)
-                -2)))
+    (let ((e (if (fx> steps 0)
+               (idx-ht-probe-packed (gitidxraw-raw idx) (gitidxraw-ht idx) oid20 tag11 start-or-hit (gitidxraw-ht-mask idx) steps)
+               start-or-hit)))
       (cond
         ((fx>= e 0)
          (let ((v (fxand e 4294967295)))
@@ -327,7 +323,7 @@
              (match (idx-offset-unchecked idx (fxand (fxshr e 32) 65535))
                ((res/Err m) (res/Err m))
                ((res/Ok off) (res/Ok (res/Some off)))))))
-        ((and (fx>= mask 0) (fx> steps 0) (gitidxraw-ht-complete idx)) (res/Ok (res/None)))
+        ((and (fx> steps 0) (gitidxraw-ht-complete idx)) (res/Ok (res/None)))
         (t (match (idx-find-index-bsearch idx oid20)
              ((res/Err m) (res/Err m))
              ((res/Ok found)
@@ -343,7 +339,7 @@
       (res/Err "git: oid must be 20 raw bytes")
       (let ((mask (gitidxraw-ht-mask idx)))
         (if (fx< mask 0)
-          (if (not (gitidxraw-valid idx)) (res/Err "git: invalid idx structure") (idx-find-offset-slow idx oid20 0 0 0))
+          (if (not (gitidxraw-valid idx)) (res/Err "git: invalid idx structure") (idx-find-offset-slow idx oid20 0 -2 0))
           (let* ((raw (gitidxraw-raw idx)) (ht (gitidxraw-ht idx))
                  (w0 (bytes-u64-at oid20 0)) (mx (idx-oid-mix-w0 w0))
                  (h0 (idx-mix-bucket mx mask)) (tag11 (idx-mix-tag11 mx)) (e0 (i64-vec-ref ht h0))
@@ -362,10 +358,10 @@
                  (if (oid20-eq-at-w0 raw (fx+ 1032 (fx* pos 20)) w0 oid20)
                    (let ((v (fxand hit 4294967295)))
                      (if (fx< v 2147483648) (res/Ok (res/Some v))
-                       (idx-find-offset-slow idx oid20 tag11 h0 3)))
+                       (idx-find-offset-slow idx oid20 tag11 hit 0)))
                    (idx-find-offset-slow idx oid20 tag11 (fxand (fx+ h0 1) mask) 63))))
-              ((and (fx= hit -1) (gitidxraw-ht-complete idx)) (res/Ok (res/None)))
-              ((fx= hit -1) (idx-find-offset-slow idx oid20 tag11 0 0))
+              ((fx= hit -1)
+               (if (gitidxraw-ht-complete idx) (res/Ok (res/None)) (idx-find-offset-slow idx oid20 tag11 -2 0)))
               (t (idx-find-offset-slow idx oid20 tag11 (fxand (fx+ h0 3) mask) 61))))))))
 
   ;; Return the raw 20-byte OID at 0-based entry i of idx.
