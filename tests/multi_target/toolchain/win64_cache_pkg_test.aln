@@ -22,9 +22,9 @@
   (path-tool-in name (s/split-char (sh/getenv-or "PATH" "/usr/bin:/bin") ":")))
 
 ;; Run one bounded subprocess and retain both output streams for diagnostics.
-(def- run ((argv (list str))) -> any (!fs-ro !exec)
+(def- run ((tmp str) (argv (list str))) -> any (!fs-ro !exec)
   (let ((timeout (or (path-tool "timeout") (error "[FAIL] win64_cache_pkg: timeout not found"))))
-    (sh/exec-cmd (cons timeout (cons "90" argv)) "")))
+    (sh/exec-cmd (cons timeout (cons "90" (cons "env" (cons (cat "TMPDIR=" tmp) argv)))) "")))
 
 ;; Accept an executable path or resolve a bare tool name.
 (def- tool-path ((name str)) -> (? str) (!fs-ro !exec)
@@ -49,7 +49,7 @@
   (let ((ci (sh/getenv "CI")))
     (or (no-skip-flag-p) (equal (sh/getenv "ALIEN_REQUIRE_WINE") "1")
         (and (equal (sh/getenv "ALIEN_NO_SKIP") "1")
-             (not (or (equal ci "true") (equal ci "1")))))))
+             (not (equal ci "true"))))))
 
 ;; Fail for a required check, or report incomplete coverage in the suite summary.
 (def- skip ((reason str) (required bool)) -> bool !io
@@ -67,20 +67,20 @@
                 "build/alien" "--target" "win64" "--no-macro-cache" "--file" src "--out-obj" obj "--json") flags))
 
 ;; Derive an uncached byte oracle using the same source spelling and target as cached builds.
-(def- reference ((src str) (obj str)) -> str (!io !fs-ro !exec)
-  (ran "uncached Win64 COFF build" (run (obj-args src obj nil)))
+(def- reference ((tmp str) (src str) (obj str)) -> str (!io !fs-ro !exec)
+  (ran "uncached Win64 COFF build" (run tmp (obj-args src obj nil)))
   (let ((b (read-file obj)))
     (check "uncached result is AMD64 COFF" (and (fx> (len b) 20) (fx= (bytes-u16-at b 0) 34404)))
     b))
 
 ;; Simulate a crashed writer and leave a fresh temporary file for another process.
-(def- stale-check ((cache str) (src str) (out str) (stdlib str)) (!io !fs !fs-ro !exec)
+(def- stale-check ((tmp str) (cache str) (src str) (out str) (stdlib str)) (!io !fs !fs-ro !exec)
   (let ((old (cat cache "/.tmp.12345678-0000-0000-0000-000000123456.mc1"))
         (live (cat cache "/.tmp.87654321-0000-0000-0000-000000123456.mc3")))
     (bytes-write-file "abandoned stage" old 384)
     (bytes-write-file "active stage" live 384)
-    (ran "age the abandoned cache stage" (run (list "touch" "-t" "200001010000" old)))
-    (ran "publish a fresh cache key" (run (obj-args src out (cons "-O2" (cache-flags cache stdlib)))))
+    (ran "age the abandoned cache stage" (run tmp (list "touch" "-t" "200001010000" old)))
+    (ran "publish a fresh cache key" (run tmp (obj-args src out (cons "-O2" (cache-flags cache stdlib)))))
     (check "publication reaps abandoned stage and preserves the fresh one"
       (and (null (sys-lstat old)) (equal (read-file live) "active stage")))
     (sys-unlink live)))
@@ -118,30 +118,30 @@
     (let ((p (cat cache "/" (car arts)))) (write-file p "corrupt cache entry") p)))
 
 ;; Check a cold build, hit, corruption recovery, transitive source edit and the next hit.
-(def- cache-checks ((dir str) (src str) (dep str) (out str) (cache str) (stdlib str)) (!io !fs !fs-ro !exec)
+(def- cache-checks ((tmp str) (dir str) (src str) (dep str) (out str) (cache str) (stdlib str)) (!io !fs !fs-ro !exec)
   (let* ((args (obj-args src out (cache-flags cache stdlib)))
-         (ref (cat dir "/uncached.obj")) (a (reference src ref)))
+         (ref (cat dir "/uncached.obj")) (a (reference tmp src ref)))
     (write-file out "previous object")
-    (check-obj "cold build replaces existing output" (ran "cold command" (run args)) "obj" out a)
+    (check-obj "cold build replaces existing output" (ran "cold command" (run tmp args)) "obj" out a)
     (let ((id (car (matching (sys-readdir cache) "art_" ".mc3"))))
       (write-file out "previous object")
-      (check-obj "warm hit replaces output with the uncached bytes" (ran "warm command" (run args)) "mod-cache" out a)
+      (check-obj "warm hit replaces output with the uncached bytes" (ran "warm command" (run tmp args)) "mod-cache" out a)
       (check "warm hit keeps its cache key" (equal (matching (sys-readdir cache) "art_" ".mc3") (list id))))
     (let ((broken (damage-art cache)))
-      (check-obj "corrupt entry is rebuilt and overwritten" (ran "repair command" (run args)) "obj" out a)
+      (check-obj "corrupt entry is rebuilt and overwritten" (ran "repair command" (run tmp args)) "obj" out a)
       (check "repair replaced the corrupt cache file" (s/starts-with (read-file broken) "ALNMC3\n")))
     (write-module dep 29)
-    (let ((b (reference src ref)))
+    (let ((b (reference tmp src ref)))
       (check "editing only the imported module changes COFF bytes" (not (equal a b)))
-      (check-obj "dependency edit misses the old object key" (ran "edited command" (run args)) "obj" out b)
-      (check-obj "edited build warms under its new key" (ran "edited warm command" (run args)) "mod-cache" out b)
+      (check-obj "dependency edit misses the old object key" (ran "edited command" (run tmp args)) "obj" out b)
+      (check-obj "edited build warms under its new key" (ran "edited warm command" (run tmp args)) "mod-cache" out b)
       (check "unsupported stdlib store was never created" (null (sys-lstat stdlib)))
       (check "ordinary cache and output staging files were removed"
         (and (null (matching (sys-readdir cache) ".tmp." "")) (null (matching (sys-readdir dir) ".alien-" "")))))))
 
 ;; Run two children concurrently and propagate failure from either.
-(def- concurrent ((a (list str)) (b (list str))) (!io !fs-ro !exec !actors !try)
-  (let ((results (sh/run-parallel 2 (list (vec "first writer" a nil nil 90) (vec "second writer" b nil nil 90)))))
+(def- concurrent ((tmp str) (a (list str)) (b (list str))) (!io !fs-ro !exec !actors !try)
+  (let ((results (sh/run-parallel 2 (list (vec "first writer" a (list (cons "TMPDIR" tmp)) nil 90) (vec "second writer" b (list (cons "TMPDIR" tmp)) nil 90)))))
     (ran (at (car results) 0) (cdr-result (car results)))
     (ran (at (cadr results) 0) (cdr-result (cadr results)))))
 
@@ -149,40 +149,40 @@
 (def- cdr-result ((r any)) -> any (vec (at r 1) (at r 2) (at r 3)))
 
 ;; Two writers may win in either order. Each warmed key must still serve the bytes of its own source.
-(def- race-check ((dir str) (a-src str) (b-src str) (out str) (flags (list str))) (!io !fs !fs-ro !exec !actors !try)
-  (let* ((ref (cat dir "/uncached.obj")) (a (reference a-src ref)) (b (reference b-src ref))
+(def- race-check ((tmp str) (dir str) (a-src str) (b-src str) (out str) (flags (list str))) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((ref (cat dir "/uncached.obj")) (a (reference tmp a-src ref)) (b (reference tmp b-src ref))
          (a-args (obj-args a-src out flags)) (b-args (obj-args b-src out flags)))
     (check "concurrent inputs produce distinct COFF" (not (equal a b)))
     (write-file out "previous object")
-    (concurrent a-args b-args)
+    (concurrent tmp a-args b-args)
     (let ((won (read-file out))) (check "shared output contains one complete COFF object" (or (equal won a) (equal won b))))
-    (check-obj "concurrent key A kept A's object" (ran "warm key A" (run a-args)) "mod-cache" out a)
-    (check-obj "concurrent key B kept B's object" (ran "warm key B" (run b-args)) "mod-cache" out b)))
+    (check-obj "concurrent key A kept A's object" (ran "warm key A" (run tmp a-args)) "mod-cache" out a)
+    (check-obj "concurrent key B kept B's object" (ran "warm key B" (run tmp b-args)) "mod-cache" out b)))
 
 ;; Extract through a file so the comparison sees raw binary bytes.
-(def- archive-member ((ar str) (lib str) (path str)) -> str (!io !fs-ro !exec)
-  (ran "extract archive member" (run (list "/bin/sh" "-c" "\"$1\" p \"$2\" out.obj > \"$3\"" "_" ar lib path)))
+(def- archive-member ((tmp str) (ar str) (lib str) (path str)) -> str (!io !fs-ro !exec)
+  (ran "extract archive member" (run tmp (list "/bin/sh" "-c" "\"$1\" p \"$2\" out.obj > \"$3\"" "_" ar lib path)))
   (read-file path))
 
 ;; Library mode is implicit for archives. Compile the reference in the same mode.
-(def- lib-reference ((src str) (obj str)) -> str (!io !fs-ro !exec)
-  (ran "uncached Win64 library object" (run (obj-args src obj (list "--lib" "--lib-prefix" "cache_test_"))))
+(def- lib-reference ((tmp str) (src str) (obj str)) -> str (!io !fs-ro !exec)
+  (ran "uncached Win64 library object" (run tmp (obj-args src obj (list "--lib" "--lib-prefix" "cache_test_"))))
   (read-file obj))
 
 ;; Read back the only archive member and compare it to a direct compile, including after replacing the archive.
-(def- archive-check ((ar str) (src str) (dep str) (obj str) (lib str)) (!io !fs !fs-ro !exec)
+(def- archive-check ((tmp str) (ar str) (src str) (dep str) (obj str) (lib str)) (!io !fs !fs-ro !exec)
   (write-file lib "previous archive")
   (ran "build Win64 static archive over an existing file"
-    (run (list "build/alien" "--target" "win64" "--no-macro-cache" "--lib-prefix" "cache_test_" "--file" src "--link-staticlib" lib)))
+    (run tmp (list "build/alien" "--target" "win64" "--no-macro-cache" "--lib-prefix" "cache_test_" "--file" src "--link-staticlib" lib)))
   (check "archive has one COFF member with the direct object's bytes"
-    (and (equal (ran "list archive" (run (list ar "t" lib))) "out.obj\n")
-         (equal (archive-member ar lib (cat obj ".member")) (lib-reference src obj))))
+    (and (equal (ran "list archive" (run tmp (list ar "t" lib))) "out.obj\n")
+         (equal (archive-member tmp ar lib (cat obj ".member")) (lib-reference tmp src obj))))
   (write-module dep 57)
   (ran "replace the static archive after a module edit"
-    (run (list "build/alien" "--target" "win64" "--no-macro-cache" "--lib-prefix" "cache_test_" "--file" src "--link-staticlib" lib)))
+    (run tmp (list "build/alien" "--target" "win64" "--no-macro-cache" "--lib-prefix" "cache_test_" "--file" src "--link-staticlib" lib)))
   (check "replaced archive contains only the new object"
-    (and (equal (ran "list replaced archive" (run (list ar "t" lib))) "out.obj\n")
-         (equal (archive-member ar lib (cat obj ".member")) (lib-reference src obj)))))
+    (and (equal (ran "list replaced archive" (run tmp (list ar "t" lib))) "out.obj\n")
+         (equal (archive-member tmp ar lib (cat obj ".member")) (lib-reference tmp src obj)))))
 
 ;; A minimal real alien-pkg bundle spec with a relative payload and optional CRLF.
 (def- spec ((eol str)) -> str
@@ -192,15 +192,15 @@
                eol))
 
 ;; Ensure the POSIX package tool builds the same bytes from LF and CRLF manifests.
-(def- package-check ((dir str)) -> str (!io !fs !fs-ro !exec)
+(def- package-check ((tmp str) (dir str)) -> str (!io !fs !fs-ro !exec)
   (let ((lf (cat dir "/lf.spec")) (crlf (cat dir "/crlf.spec"))
         (a (cat dir "/lf.bundle")) (b (cat dir "/crlf.bundle")))
     (check "create payload directory" (sh/mkdir-p (cat dir "/payload")))
     (write-file (cat dir "/payload/main.bin") "payload bytes\n")
     (write-file lf (spec "\n"))
     (write-file crlf (spec "\r\n"))
-    (ran "alien-pkg builds LF manifest" (run (list "build/alien-pkg" "build" "--spec" lf "--out" a)))
-    (ran "alien-pkg builds CRLF manifest" (run (list "build/alien-pkg" "build" "--spec" crlf "--out" b)))
+    (ran "alien-pkg builds LF manifest" (run tmp (list "build/alien-pkg" "build" "--spec" lf "--out" a)))
+    (ran "alien-pkg builds CRLF manifest" (run tmp (list "build/alien-pkg" "build" "--spec" crlf "--out" b)))
     (check "LF and CRLF specs yield byte-identical packages" (equal (read-file a) (read-file b)))
     b))
 
@@ -238,38 +238,38 @@
        "    0))\n"))
 
 ;; Exercise Windows writers and package handling, plus the archive consumer when its input is available.
-(def- wine-check ((dir str) (lib str) (bundle str) (link str) (launch (list str))) -> bool (!io !fs !fs-ro !exec !actors !try)
+(def- wine-check ((tmp str) (dir str) (lib str) (bundle str) (link str) (launch (list str))) -> bool (!io !fs !fs-ro !exec !actors !try)
   (let* ((driver (cat dir "/cache_worker.aln")) (obj (cat dir "/worker.obj")) (exe (cat dir "/worker.exe"))
          (input (cat dir "/crlf source.aln"))
          (cache (cat dir "/cache " (s/hex-to-bytes "c3a9"))) (dst (cat cache "/entry.mc3"))
-         (tmp (cat dir "/TEMP root")) (tmp2 (cat dir "/TMP root"))
-         (worker (append launch (list exe (wine-path dst) (wine-path tmp) (wine-path tmp2) (wine-path input)))))
-    (check "create Windows cache and temp roots" (and (sh/mkdir-p cache) (sh/mkdir-p tmp) (sh/mkdir-p tmp2)))
+         (temp-root (cat dir "/TEMP root")) (tmp2 (cat dir "/TMP root"))
+         (worker (append launch (list exe (wine-path dst) (wine-path temp-root) (wine-path tmp2) (wine-path input)))))
+    (check "create Windows cache and temp roots" (and (sh/mkdir-p cache) (sh/mkdir-p temp-root) (sh/mkdir-p tmp2)))
     (write-file input ";; CRLF input\r\n83\r\n")
     (write-file driver (cat (read-file "tools/cli/xa_windows_host.aln") (worker-source)))
-    (ran "cross-compile the Windows publication worker" (run (obj-args driver obj nil)))
-    (ran "link the Windows publication worker" (run (list link obj exe)))
+    (ran "cross-compile the Windows publication worker" (run tmp (obj-args driver obj nil)))
+    (ran "link the Windows publication worker" (run tmp (list link obj exe)))
     (write-file dst "preexisting cache entry")
-    (let ((probe (ran "Win64 cache and temp worker" (run (append worker (list "first"))))))
+    (let ((probe (ran "Win64 cache and temp worker" (run tmp (append worker (list "first"))))))
       (check "native worker checks TMP, TEMP and fallback and replaces the cache entry twice"
         (and (s/contains probe "win64-cache-worker OK") (equal (read-file dst) "first")))
-      (concurrent (append worker (list "left")) (append worker (list "right")))
+      (concurrent tmp (append worker (list "left")) (append worker (list "right")))
       (let ((last (read-file dst))) (check "Windows cache entry contains one complete write" (or (equal last "left") (equal last "right"))))
       (check "Windows writers left no staging directories"
-        (and (null (sys-readdir tmp)) (null (sys-readdir tmp2)) (equal (sys-readdir cache) (list "entry.mc3"))))
-      (if (equal lib "") nil (wine-archive-check dir lib link launch))
-      (win-pkg-parser dir link launch)
-      (win-pkg dir bundle link launch (s/contains probe "fd-open: -38")))))
+        (and (null (sys-readdir temp-root)) (null (sys-readdir tmp2)) (equal (sys-readdir cache) (list "entry.mc3"))))
+      (if (equal lib "") nil (wine-archive-check tmp dir lib link launch))
+      (win-pkg-parser tmp dir link launch)
+      (win-pkg tmp dir bundle link launch (s/contains probe "fd-open: -38")))))
 
 ;; Link and run a consumer of the updated COFF archive.
-(def- wine-archive-check ((dir str) (lib str) (link str) (launch (list str))) -> bool (!io !fs !fs-ro !exec)
+(def- wine-archive-check ((tmp str) (dir str) (lib str) (link str) (launch (list str))) -> bool (!io !fs !fs-ro !exec)
   (let ((linked (cat dir "/archive.exe")) (caller (cat dir "/caller.aln")) (caller-obj (cat dir "/caller.obj")))
     (write-file caller
       "(extern-c answer \"cache_answer\" () -> i64)\n(def xa-cli-main () -> i64 (!io !ffi) (print (str (answer))) 0)\n")
-    (ran "compile a consumer of the replacement archive" (run (obj-args caller caller-obj nil)))
-    (ran "link a program against the replaced COFF archive" (run (list link caller-obj linked lib)))
+    (ran "compile a consumer of the replacement archive" (run tmp (obj-args caller caller-obj nil)))
+    (ran "link a program against the replaced COFF archive" (run tmp (list link caller-obj linked lib)))
     (check "Win64 program linked from archive runs the updated module"
-      (equal (s/trim (ran "run linked archive under Wine" (run (append launch (list linked))))) "57"))))
+      (equal (s/trim (ran "run linked archive under Wine" (run tmp (append launch (list linked))))) "57"))))
 
 ;; Locate the server used by Wine, preferring the matching installation over PATH.
 (def- wine-server ((wine str)) -> (? str) (!fs-ro !exec)
@@ -281,7 +281,7 @@
       (t (sh/which "wineserver")))))
 
 ;; Stop only a server started in the suite's private prefix, before the scratch tree is removed.
-(def- wine-suite ((dir str) (lib str) (bundle str)) -> bool (!io !fs !fs-ro !exec !actors !try)
+(def- wine-suite ((tmp str) (dir str) (lib str) (bundle str)) -> bool (!io !fs !fs-ro !exec !actors !try)
   (let* ((wine-setting (sh/getenv "ALIEN_WINE")) (link-setting (sh/getenv "ALIEN_WIN64_LINK"))
          (wine (if (null wine-setting) (or (path-tool "wine") (path-tool "wine64")) (tool-path wine-setting)))
          (link (if (null link-setting) (or (path-tool "win64-link") (path-tool "win64-link.sh")) (tool-path link-setting)))
@@ -295,19 +295,19 @@
           (let ((server (wine-server wine)))
             (if (null server)
               (skip "Wine checks require wineserver for the private prefix" t)
-              (unwind-protect (wine-check dir lib bundle link launch)
+              (unwind-protect (wine-check tmp dir lib bundle link launch)
                 (if (sh/dir-p prefix)
                   (progn
-                    (run (list "env" setting server "-k"))
-                    (ran "wait for private wineserver to exit" (run (list "env" setting server "-w"))))
+                    (run tmp (list "env" setting server "-k"))
+                    (ran "wait for private wineserver to exit" (run tmp (list "env" setting server "-w"))))
                   nil))))
-          (wine-check dir lib bundle link launch)))
+          (wine-check tmp dir lib bundle link launch)))
+      ;; Skip cleanly when either Wine or the Win64 linker wrapper is absent unless Wine checks are required.
       (skip "Wine checks require a Wine executable and a Win64 linker wrapper (ALIEN_WINE and ALIEN_WIN64_LINK)"
-        (or required (not (null wine)) (not (null link))
-            (not (null (path-tool "x86_64-w64-mingw32-ld"))))))))
+        required))))
 
 ;; Run the actual spec parser with native file reads even on runtimes where the package CLI cannot open the manifest.
-(def- win-pkg-parser ((dir str) (link str) (launch (list str))) (!io !fs !fs-ro !exec)
+(def- win-pkg-parser ((tmp str) (dir str) (link str) (launch (list str))) (!io !fs !fs-ro !exec)
   (let* ((src (cat dir "/pkg_parser.aln")) (obj (cat dir "/pkg_parser.obj")) (exe (cat dir "/pkg_parser.exe"))
          (driver (read-file "tools/scripts/alien-pkg.aln"))
          (entry "(def xa-cli-main "))
@@ -321,19 +321,19 @@
            "             (equal (sget crlf \"version\") (list \"1\" \"0\" \"0\")))\n"
            "      (progn (print \"win64-package-parser OK\") 0) 1)))\n"))
     (ran "cross-compile the native manifest parser"
-      (run (obj-args src obj (list "--shake" "--lib-dir" "lib" "--lib-dir" "tools/scripts"))))
-    (ran "link the native manifest parser" (run (list link obj exe)))
+      (run tmp (obj-args src obj (list "--shake" "--lib-dir" "lib" "--lib-dir" "tools/scripts"))))
+    (ran "link the native manifest parser" (run tmp (list link obj exe)))
     (check "native alien-pkg parser agrees on LF and CRLF manifests"
       (equal (s/trim (ran "run native alien-pkg parser"
-                      (run (append launch (list exe (wine-path (cat dir "/lf.spec")) (wine-path (cat dir "/crlf.spec")))))))
+                      (run tmp (append launch (list exe (wine-path (cat dir "/lf.spec")) (wine-path (cat dir "/crlf.spec")))))))
              "win64-package-parser OK"))))
 
 ;; Compile the actual package driver for Windows and compare the emitted bundle to the POSIX fixture.
-(def- win-pkg ((dir str) (bundle str) (link str) (launch (list str)) (no-fd bool)) -> bool (!io !fs-ro !exec)
+(def- win-pkg ((tmp str) (dir str) (bundle str) (link str) (launch (list str)) (no-fd bool)) -> bool (!io !fs-ro !exec)
   (let ((obj (cat dir "/pkg.obj")) (exe (cat dir "/pkg.exe")) (out (cat dir "/win.bundle")))
-    (ran "cross-compile alien-pkg" (run (append (obj-args "tools/scripts/alien-pkg.aln" obj nil) (list "--shake" "--lib-dir" "lib"))))
-    (ran "link Win64 alien-pkg" (run (list link obj exe)))
-    (let ((r (run (append launch (list exe "build" "--spec" (wine-path (cat dir "/crlf.spec")) "--out" (wine-path out))))))
+    (ran "cross-compile alien-pkg" (run tmp (append (obj-args "tools/scripts/alien-pkg.aln" obj nil) (list "--shake" "--lib-dir" "lib"))))
+    (ran "link Win64 alien-pkg" (run tmp (list link obj exe)))
+    (let ((r (run tmp (append launch (list exe "build" "--spec" (wine-path (cat dir "/crlf.spec")) "--out" (wine-path out))))))
       (if (and no-fd (fx= (at r 0) 1) (s/contains (at r 2) "no such spec, or it exceeds 1 MiB") (null (sys-lstat out)))
         (skip "Win64 alien-pkg manifest parity: known Wine/Windows runtime limitation, fd-open returns ENOSYS" nil)
         (progn
@@ -346,30 +346,30 @@
          (rival (cat dir "/rival.aln")) (lib-src (cat dir "/library.aln")) (out (cat dir "/shared object.obj")) (archive (cat dir "/win64 archive.lib"))
          (cache (cat dir "/module cache")) (stdlib (cat dir "/absent stdlib cache")))
     (check "create private spaced UTF-8 roots" (and (sh/mkdir-p dir) (sh/mkdir-p cache)))
-    (ran "make module cache private" (run (list "chmod" "0700" cache)))
+    (ran "make module cache private" (run tmp (list "chmod" "0700" dir cache)))
     (write-file src "(import val :as v)\r\n(def main () !io (print (str (v/answer))))\r\n")
     (write-file rival "(def main () !io (print (str 91)))\r\n")
     (write-module dep 11)
-    (cache-checks dir src dep out cache stdlib)
-    (stale-check cache src out stdlib)
+    (cache-checks tmp dir src dep out cache stdlib)
+    (stale-check tmp cache src out stdlib)
     (write-module dep 41)
-    (race-check dir src rival out (cache-flags cache stdlib))
+    (race-check tmp dir src rival out (cache-flags cache stdlib))
     (let* ((ar (path-tool "ar"))
            (archive-ok
               (if (not (null ar))
                 (progn
                   (write-file lib-src "(import val :as v)\r\n(def answer () -> i64 (v/answer))\r\n(export-c \"cache_answer\" answer () -> i64)\r\n")
-                  (archive-check ar lib-src dep out archive)
+                  (archive-check tmp ar lib-src dep out archive)
                   t)
                 (skip "Win64 archive checks: ar not found" (require-host-tools-p))))
-           (bundle (package-check dir))
-           (wine-ok (wine-suite dir (if archive-ok archive "") bundle)))
+           (bundle (package-check tmp dir))
+           (wine-ok (wine-suite tmp dir (if archive-ok archive "") bundle)))
       (and archive-ok wine-ok))))
 
 ;; Keep all generated files private, then report whether any checks were skipped.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let ((ok (if (path-tool "timeout")
-              (sh/with-temp-dir "alien-win64-cache-pkg" suite)
+              (sh/with-temp-dir-in "/tmp" "alien-win64-cache-pkg" suite)
               (skip "win64_cache_pkg: timeout not found" (require-host-tools-p)))))
     (print (if ok "win64_cache_pkg: ALL PASSED" "win64_cache_pkg: PASSED-WITH-SKIPS"))
     0))
