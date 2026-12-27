@@ -6,6 +6,11 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- **AlienOS FPU state in Typed Alien-S:** The unified x86-64 kernel no longer hand-emits its per-domain
+  XSAVE and FXSAVE helpers. The boot CPU caches the CPU profile once, after it sets `XCR0`, so a context
+  switch still runs no `CPUID` and no `XGETBV`, while the transfer leaves now check the area, the mask and
+  the restore header. The FXSAVE fallback keeps its own module, because the probe traps on a CPU without
+  XSAVE. A live differential covers 4,015 cases against the raw instructions, scrubbed areas included.
 - Unicode scans use in-bounds word checks before continuing long ASCII runs, with a separate entry scan for whole
   strings. Word segmentation batches ASCII letters and digits and consumes the following space when it is already
   in the loaded word.

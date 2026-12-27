@@ -2,7 +2,7 @@
 ;; Tests the kabi_*.aln ABI tables, their C views, the hardware entry-stub emitter and the two policy lookups that
 ;; left C: every lock must hold and must fail when its table drifts.
 ;;   1. x64_entry_emit.aln objects are pinned by SHA-256. Their sections and resolved relocations were compared with
-;;      the GNU as output of the assembler sources they replaced, so any change to a trap, SYSCALL, boot or FPU stub shows up here.
+;;      the GNU as output of the assembler sources they replaced, so any change to a trap, SYSCALL, boot or Ring-3 FPU stub shows up here.
 ;;   2. x64_asm_lib.aln branch relaxation at the rel8/rel32 boundary and over a long widening chain.
 ;;   3. The rendered headers compile (with the generated policy tables); a single changed offset, size, constant or UAPI
 ;;      value does not, and every constant in the ABI tables has a rendered pin.
@@ -10,7 +10,10 @@
 ;;   5. The spawn driver x64_kcap3.o passes the C5 table, the caller's mask, the domain and both mode words to
 ;;      kafs_s_policy_capmask in argument order.
 ;;   6. kafs_s_policy_capmask and nb_grant_cap_zones against C reference code over synthetic signed tables.
+;;   7. The Typed Alien-S FPU state leaves against the instructions the entry emitter used to hand-emit,
+;;      including scrubbed areas and every guard, plus the kernel dispatch that calls them.
 ;; Usage: build/alien-run --lib-dir lib examples/alien_os/unified_x64/test_kabi.aln
+;; Set ALIEN_TEST_FPU_NO_AVX=1 to exercise the XSAVE skip with the FXSAVE cases still enabled.
 
 (import sh :as sh)
 (import str :as s)
@@ -22,6 +25,7 @@
 (import x64_entry_emit :as entry)
 (import x64_kcap3_emit :as kcap3)
 (import x64_kcap_emit :as kcap)
+(import x64_kern_emit :as kern)
 
 ;; Prints one check result.
 (def- check ((name str) (ok bool) (why str)) -> bool !io
@@ -51,7 +55,7 @@
     (write-file (cat work "/img.bin") "unified bench image")
     (entry/emit-user-images-obj (cat work "/img.bin") (cat work "/user_images.o"))
     (pins-ok work
-      '(("entry.o" . "8c38292b96cd99f5fd18b263b48429fe95ef9cb383c5dafbf4535c2a7b01cb78")
+      '(("entry.o" . "07a7aeae2864fb69392f4b38d93dfc45facda2b4f969ef7f87c90980c823bd6e")
         ("user_start.o" . "7c33b19811d18fc78bba6d84d7287fd19103fb79e9a2fb52c7a22e5b80d988bb")
         ("user_fpu.o" . "82abff8b82f08a3ec0ee0a5956ce6cb38f41021c8ad39451dbc5b143936b3a5d")
         ("user_images.o" . "e01d70a1cfca0c1f912a18d2f7d0d45d3799aeae7ed057238974dccddae87a92")
@@ -318,10 +322,299 @@
           (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "POLICY-LOOKUP-DIFF: cases=6539 failed=0"))
           (cat (at r 1) (at r 2)))))))
 
-;; Runs every check in a private directory; exit 77 without a C compiler or objdump.
+;; Select and print the real cpu_init leaf generator and its error-path dependencies.
+(def- cpu-init-defs ((forms list)) -> str
+  (cond ((null forms) "")
+        ((member (cadr (car forms)) '(xa-kc6-put-str-loop xa-kc6-str-arm xa-kc6-str-arms xa-kc6-err-src xa-kc6-sub-a))
+         (cat (str (car forms)) "\n" (cpu-init-defs (cdr forms))))
+        (t (cpu-init-defs (cdr forms)))))
+
+;; Drive cpu_init from CR4 setup through the first MSR read, with synthetic CPUID results.
+(def- cpu-init-probe () -> str
+  (str '(def test_cpu_init_fpu ((pc (slice u8 mut)) (ctx (slice u8 mut)) (aux (slice u8 mut))) -> i64
+          (put-u64! ctx 16 1) (put-u64! ctx 24 2)
+          (put-u64! ctx 424 1) (put-u64! ctx 432 7)
+          ;; Request XSETBV with the installed mask, then query the XSAVE area size.
+          (if (or (!= (call-leaf kc6_sub_a pc ctx aux) 2)
+                  (!= (load-u64 ctx 40) 7) (!= (load-u64 ctx 48) 7)) (return 1))
+          (if (or (!= (call-leaf kc6_sub_a pc ctx aux) 1)
+                  (!= (load-u64 ctx 40) 7) (!= (load-u64 ctx 48) 13)
+                  (!= (load-u64 ctx 56) 0)) (return 2))
+          ;; A valid size on the boot CPU must request dispatcher action 3, op 6 (fpu_probe).
+          (put-u64! ctx 264 832)
+          (if (or (!= (call-leaf kc6_sub_a pc ctx aux) 3)
+                  (!= (load-u64 ctx 40) 6) (!= (load-u64 ctx 472) 832)) (return 3))
+          (if (or (!= (call-leaf kc6_sub_a pc ctx aux) 1) (!= (load-u64 ctx 40) 5)) (return 4))
+          ;; Oversize state must fail before probing. APs and FXSAVE skip the probe.
+          (put-u64! ctx 24 4) (put-u64! ctx 264 4097)
+          (if (or (!= (call-leaf kc6_sub_a pc ctx aux) 5) (!= (load-u64 ctx 40) 8)) (return 5))
+          (put-u64! ctx 264 832)
+          (put-u64! ctx 24 4) (put-u64! ctx 160 1)
+          (if (or (!= (call-leaf kc6_sub_a pc ctx aux) 1) (!= (load-u64 ctx 40) 5)) (return 6))
+          (put-u64! ctx 24 2) (put-u64! ctx 160 0) (put-u64! ctx 424 0)
+          (if (or (!= (call-leaf kc6_sub_a pc ctx aux) 1) (!= (load-u64 ctx 40) 5)) (return 7))
+          (return 0))))
+
+;; Render the unmodified production leaf alongside the offline driver in a private directory.
+(def- render-cpu-init ((path str)) -> (vec any) (!fs-ro !fs !exec)
+  (let* ((gen (cat path ".aln"))
+         (prod "examples/alien_os/unified_x64/capstone_kernel/capstone_kcore6_leaves.aln")
+         (defs (cpu-init-defs (parse-lisp (read-file prod))))
+         (printer '(def- print-forms ((forms list)) !io
+                     (if (null forms) nil (progn (print (str (car forms))) (print-forms (cdr forms))))))
+         (main '(def xa-cli-main () -> i64 !io
+                  (print-forms (append (xa-kc6-err-src) (xa-kc6-sub-a)))
+                  0)))
+    (write-file gen (cat defs (str printer) "\n" (str main) "\n"))
+    (let ((r (run (list "build/alien-run" "--lib-dir" "lib" gen))))
+      (if (fx= (at r 0) 0) (write-file path (cat (at r 1) "\n" (cpu-init-probe) "\n")))
+      r)))
+
+;; The C ABI caller drives the raw reference instructions so the register state is observable.
+(def- fpu-harness-c () -> str
+  (cat "#include <stdint.h>\n"
+       "#include <stdio.h>\n"
+       "#include <string.h>\n"
+       "#include <signal.h>\n"
+       "#include <setjmp.h>\n"
+       "#include <unistd.h>\n"
+       "typedef int64_t i64;\n"
+       "i64 test_cpu_init_fpu(uint8_t *, uint64_t, uint8_t *, uint64_t, uint8_t *, uint64_t);\n"
+       "i64 fpu_probe(void);\n"
+       "i64 fpu_xsave_area(uint8_t *, uint64_t, uint64_t);\n"
+       "i64 fpu_xrstor_area(const uint8_t *, uint64_t, uint64_t);\n"
+       "i64 fpu_fxsave_area(uint8_t *, uint64_t);\n"
+       "i64 fpu_fxrstor_area(const uint8_t *, uint64_t);\n"
+       "/* What the kernel used to hand-emit. The XSAVE mask is a parameter here only\n"
+       "   because this host enables more components than the guest does: in the guest\n"
+       "   XCR0 is 3 or 7, and the CPU intersects an all-ones mask with XCR0. */\n"
+       "static void raw_xsave(uint8_t *p, uint64_t m) {\n"
+       "  __asm__ volatile(\"xsave64 (%0)\" ::\"r\"(p), \"a\"((uint32_t)m), \"d\"((uint32_t)(m >> 32)) : \"memory\");\n"
+       "}\n"
+       "static void raw_xrstor(const uint8_t *p, uint64_t m) {\n"
+       "  __asm__ volatile(\"xrstor64 (%0)\" ::\"r\"(p), \"a\"((uint32_t)m), \"d\"((uint32_t)(m >> 32)) : \"memory\");\n"
+       "}\n"
+       "static void raw_fxsave(uint8_t *p) { __asm__ volatile(\"fxsave64 (%0)\" ::\"r\"(p) : \"memory\"); }\n"
+       "static void raw_fxrstor(const uint8_t *p) { __asm__ volatile(\"fxrstor64 (%0)\" ::\"r\"(p) : \"memory\"); }\n"
+       "static sigjmp_buf jb;\n"
+       "static volatile int armed;\n"
+       "static void on_trap(int s) { (void)s; if (armed) { armed = 0; siglongjmp(jb, 1); } _exit(99); }\n"
+       "#define TRAPS(e) (sigsetjmp(jb, 1) == 0 ? (armed = 1, (e), armed = 0, 0) : 1)\n"
+       "static _Alignas(64) uint8_t A[4096], B1[4096], B2[4096], C1[4096], C2[4096], S[4096];\n"
+       "static uint64_t rng;\n"
+       "static uint8_t rb(void) { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; return rng >> 32; }\n"
+       "static void fill(uint8_t *p) { for (int i = 0; i < 4096; i++) p[i] = 0; }\n"
+       "static void put32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }\n"
+       "static void put64(uint8_t *p, uint64_t v) { memcpy(p, &v, 8); }\n"
+       "/* The exact bytes the kernel's fpu_scrub writes for a spawned domain. */\n"
+       "static void scrub(uint8_t *p) { fill(p); p[0] = 127; p[1] = 3; put32(p + 24, 8064); }\n"
+       "/* Random XMM lanes and MXCSR flags, with or without a live x87 stack. */\n"
+       "static void craft_fx(uint64_t seed, int x87) {\n"
+       "  rng = seed;\n"
+       "  if (x87) {\n"
+       "    double d = (seed % 997) + 0.5;\n"
+       "    __asm__ volatile(\"fninit; fldl %0; fld1; fadd %%st(1),%%st\" ::\"m\"(d));\n"
+       "  } else __asm__ volatile(\"fninit\");\n"
+       "  raw_fxsave(A);\n"
+       "  for (int i = 160; i < 416; i++) A[i] = rb();\n"
+       "  put32(A + 24, 0x1f80 | (rb() & 0x3f));\n"
+       "}\n"
+       "static void craft_xs(uint64_t seed, int x87) {\n"
+       "  craft_fx(seed, x87);\n"
+       "  for (int i = 512; i < 4096; i++) A[i] = 0;\n"
+       "  put64(A + 512, 7);\n"
+       "  for (int i = 576; i < 832; i++) A[i] = rb();\n"
+       "}\n"
+       "/* Run both leaves before the probe, using only x87 and SSE state. */\n"
+       "static int test_fxsave(void) {\n"
+       "  long bad = 0, cases = 0;\n"
+       "  scrub(S); fill(C1); fill(C2);\n"
+       "  craft_fx(0xabc, 1); raw_fxrstor(A); fpu_fxrstor_area(S, 4096); raw_fxsave(C1);\n"
+       "  craft_fx(0xabc, 1); raw_fxrstor(A); raw_fxrstor(S); raw_fxsave(C2);\n"
+       "  bad += memcmp(C1, C2, 512) != 0; cases++;\n"
+       "  for (long k = 0; k < 1000; k++) {\n"
+       "    uint64_t seed = 0x9e3779b97f4a7c15ULL * (k + 1) + k;\n"
+       "    craft_fx(seed, k % 3 != 0); fill(C1); fill(C2); raw_fxrstor(A);\n"
+       "    fpu_fxsave_area(C1, 4096); raw_fxsave(C2);\n"
+       "    bad += memcmp(C1, C2, 512) != 0;\n"
+       "    fill(B1); fill(B2);\n"
+       "    craft_fx(seed ^ 0x3333, 1); raw_fxrstor(A); fpu_fxrstor_area(C1, 4096); raw_fxsave(B1);\n"
+       "    craft_fx(seed ^ 0x3333, 1); raw_fxrstor(A); raw_fxrstor(C2); raw_fxsave(B2);\n"
+       "    bad += memcmp(B1, B2, 512) != 0; cases += 2;\n"
+       "  }\n"
+       "  int g[3];\n"
+       "  g[0] = TRAPS(fpu_fxsave_area(B1, 511));\n"
+       "  g[1] = TRAPS(fpu_fxsave_area(B1 + 8, 4096));\n"
+       "  scrub(S); put32(S + 24, 0x80001f80u);\n"
+       "  g[2] = TRAPS(fpu_fxrstor_area(S, 4096));\n"
+       "  for (int i = 0; i < 3; i++) { bad += !g[i]; cases++; }\n"
+       "  printf(\"FPU-FXSAVE-DIFF: cases=%ld failed=%ld\\n\", cases, bad);\n"
+       "  return bad != 0;\n"
+       "}\n"
+       "static int test_xsave(int simulate_no_avx) {\n"
+       "  uint32_t a, b, c, d;\n"
+       "  __asm__ volatile(\"cpuid\" : \"=a\"(a), \"=b\"(b), \"=c\"(c), \"=d\"(d) : \"a\"(1u), \"c\"(0u));\n"
+       "  if (simulate_no_avx) c &= ~(1u << 28);\n"
+       "  if ((c & 0x1c000000u) != 0x1c000000u) { printf(\"FPU-STATE-SKIP: no XSAVE+AVX\\n\"); return 77; }\n"
+       "  uint32_t lo, hi;\n"
+       "  __asm__ volatile(\"xgetbv\" : \"=a\"(lo), \"=d\"(hi) : \"c\"(0u));\n"
+       "  if ((lo & 7) != 7) { printf(\"FPU-STATE-SKIP: XCR0 lacks x87/SSE/AVX\\n\"); return 77; }\n"
+       "  long bad = 0, cases = 0;\n"
+       "  bad += !TRAPS(fpu_xsave_area(B1, 4096, 7)); cases++;\n"
+       "  scrub(S);\n"
+       "  bad += !TRAPS(fpu_xrstor_area(S, 4096, 7)); cases++;\n"
+       "  fpu_probe();\n"
+       "  /* Nothing a spawned domain inherits may differ from the raw restore. */\n"
+       "  for (int mode = 0; mode < 2; mode++) {\n"
+       "    fill(C1); fill(C2);\n"
+       "    craft_xs(0xabc + mode, 1); raw_xrstor(A, 7);\n"
+       "    if (mode) fpu_xrstor_area(S, 4096, 7); else fpu_fxrstor_area(S, 4096);\n"
+       "    raw_xsave(C1, 7);\n"
+       "    craft_xs(0xabc + mode, 1); raw_xrstor(A, 7);\n"
+       "    if (mode) raw_xrstor(S, 7); else raw_fxrstor(S);\n"
+       "    raw_xsave(C2, 7);\n"
+       "    bad += memcmp(C1, C2, 832) != 0; cases++;\n"
+       "  }\n"
+       "  for (long k = 0; k < 1000; k++) {\n"
+       "    uint64_t seed = 0x9e3779b97f4a7c15ULL * (k + 1) + k;\n"
+       "    craft_xs(seed, k % 3 != 0);\n"
+       "    fill(B1); fill(B2); fill(C1); fill(C2); raw_xrstor(A, 7);\n"
+       "    fpu_xsave_area(B1, 4096, 7); raw_xsave(B2, 7);\n"
+       "    bad += memcmp(B1, B2, 832) != 0;\n"
+       "    craft_xs(seed ^ 0x5555, 1); raw_xrstor(A, 7); fpu_xrstor_area(B1, 4096, 7); raw_xsave(C1, 7);\n"
+       "    craft_xs(seed ^ 0x5555, 1); raw_xrstor(A, 7); raw_xrstor(B2, 7); raw_xsave(C2, 7);\n"
+       "    bad += memcmp(C1, C2, 832) != 0;\n"
+       "    cases += 2;\n"
+       "  }\n"
+       "  /* Mask 3 is what the guest installs when the CPU has XSAVE but no AVX. */\n"
+       "  craft_xs(42, 1); put64(A + 512, 3); fill(B1); fill(B2); raw_xrstor(A, 3);\n"
+       "  fpu_xsave_area(B1, 4096, 3); raw_xsave(B2, 3);\n"
+       "  bad += memcmp(B1, B2, 576) != 0; cases++;\n"
+       "  bad += fpu_xrstor_area(B1, 4096, 3) != 0; cases++;\n"
+       "  /* Every guard has to trap, including an area the kernel did not write. */\n"
+       "  scrub(S);\n"
+       "  int g[7], n = 0;\n"
+       "  g[n++] = TRAPS(fpu_xsave_area(B1, 575, 7));\n"
+       "  g[n++] = TRAPS(fpu_xsave_area(B1 + 16, 4096, 7));\n"
+       "  g[n++] = TRAPS(fpu_xsave_area(B1, 4096, 15));\n"
+       "  scrub(S); put32(S + 24, 0x80001f80u); g[n++] = TRAPS(fpu_xrstor_area(S, 4096, 7));\n"
+       "  scrub(S); S[528] = 1; g[n++] = TRAPS(fpu_xrstor_area(S, 4096, 7));\n"
+       "  scrub(S); put64(S + 520, 1); g[n++] = TRAPS(fpu_xrstor_area(S, 4096, 7));\n"
+       "  scrub(S); put64(S + 512, 1ULL << 40); g[n++] = TRAPS(fpu_xrstor_area(S, 4096, 7));\n"
+       "  for (int i = 0; i < n; i++) { bad += !g[i]; cases++; }\n"
+       "  printf(\"FPU-XSAVE-DIFF: cases=%ld failed=%ld\\n\", cases, bad);\n"
+       "  return bad != 0;\n"
+       "}\n"
+       "int main(int argc, char **argv) {\n"
+       "  if (argc == 2 && strcmp(argv[1], \"--cpu-init\") == 0) return (int)test_cpu_init_fpu(B1, 1024, B2, 512, C1, 512);\n"
+       "  signal(SIGILL, on_trap);\n"
+       "  if (test_fxsave()) return 1;\n"
+       "  return test_xsave(argc == 2 && strcmp(argv[1], \"--simulate-no-avx\") == 0);\n"
+       "}\n"))
+
+;; Compile and independently verify the MIR and object under the unified kernel's policy.
+(def- fpu-build ((src str) (out str)) -> (vec any) (!fs-ro !exec)
+  (let* ((obj (cat out ".o")) (mir (cat out ".mir"))
+         (r (run (list "build/alien" "--alien-s" "-O2" "--verify-ir" "--trap-mode" "inline" "--target" "x86-64-none"
+                       "--allow-priv-isa" "--file" src "--out-obj" obj "--emit-mir" mir))))
+    (if (fx= (at r 0) 0)
+      (run (list "build/alien-ir-verify" "--strict-unpriv" "--allow-priv-isa" "--target" "x86-64-none"
+                 "--air-file" mir "--obj-file" obj))
+      r)))
+
+;; Text of one function in an objdump listing, or "" when the symbol is absent.
+(def- fpu-fn ((txt str) (nm str)) -> str
+  (let ((i (string-find txt (cat "<" nm ">:") 0)))
+    (if (fx< i 0) ""
+      (let* ((rest (sub txt i (len txt))) (j (string-find (sub rest 1 (len rest)) "\n\n" 0)))
+        (if (fx< j 0) rest (sub rest 0 (fx+ j 1)))))))
+
+;; True when every name in `names` appears in `txt`.
+(def- fpu-has-all ((txt str) (names (list str))) -> bool
+  (or (null names) (and (s/contains txt (car names)) (fpu-has-all txt (cdr names)))))
+
+;; One transfer site, taken from the `fpu_area` relocation at or after `from`: the dispatcher has to
+;; pass 4 KiB, read xsave_mode and XCR0 from kglob, and reach both leaves from that one site.
+(def- fpu-site ((txt str) (from i64) (xs str) (fx str)) -> bool
+  (let ((i (string-find txt "fpu_area-0x4" from)))
+    (and (fx>= i 0)
+         (fpu-has-all (sub txt i (if (fx< (len txt) (fx+ i 900)) (len txt) (fx+ i 900)))
+                      (list "$0x1000,%esi" "kglob+0x14" "kglob+0x1c" xs fx)))))
+
+;; Check the disassembly for both transfer pairs and their kernel dispatcher arguments.
+(def- check-fpu-binding ((od str) (ko str) (xs str) (fx str)) -> bool (!fs-ro !exec !io)
+  (let* ((dx (run (list od "-d" xs)))
+         (df (run (list od "-d" fx)))
+         (dk (run (list od "-dr" ko)))
+         (xsave (fpu-fn (at dx 1) "fpu_xsave_area"))
+         (xrstor (fpu-fn (at dx 1) "fpu_xrstor_area"))
+         (fxsave (fpu-fn (at df 1) "fpu_fxsave_area"))
+         (fxrstor (fpu-fn (at df 1) "fpu_fxrstor_area"))
+         (hot (cat xsave xrstor (at df 1)))
+         (probe (fpu-fn (at dx 1) "fpu_probe"))
+         (kern-text (at dk 1)))
+    (check "FPU state leaves: 0 cpuid/xgetbv on the switch path, kernel binding"
+      (and (fx= (at dx 0) 0) (fx= (at df 0) 0) (fx= (at dk 0) 0)
+           (s/contains xsave "xsave64") (s/contains xrstor "xrstor64")
+           (s/contains fxsave "fxsave64") (s/contains fxrstor "fxrstor64")
+           (not (s/contains hot "cpuid")) (not (s/contains hot "xgetbv")) (s/contains probe "cpuid")
+           (fpu-site kern-text 0 "fpu_xsave_area-0x4" "fpu_fxsave_area-0x4")
+           (fpu-site kern-text (fx+ 1 (string-find kern-text "fpu_area-0x4" 0)) "fpu_xrstor_area-0x4" "fpu_fxrstor_area-0x4")
+           (s/contains kern-text "fpu_probe-0x4"))
+      (cat "objdump exits: XSAVE=" (str (at dx 0)) " FXSAVE=" (str (at df 0)) " kernel=" (str (at dk 0))
+           " " (at dx 2) (at df 2) (at dk 2)))))
+
+;; Exit 77 only when the FXSAVE differential succeeds and the AVX/XSAVE probe skips.
+(def- check-fpu-live ((exe str)) -> i64 (!fs-ro !exec !io)
+  (let* ((args (if (equal (sh/getenv "ALIEN_TEST_FPU_NO_AVX") "1") (list exe "--simulate-no-avx") (list exe)))
+         (r (run args))
+         (lines (s/split-lines (s/trim (at r 1))))
+         (fx-ok (check "FXSAVE before probe: 2004 live cases"
+                  (equal (car lines) "FPU-FXSAVE-DIFF: cases=2004 failed=0") (cat (at r 1) (at r 2))))
+         (xs (str (cadr lines))))
+    (cond
+      ((not fx-ok) 1)
+      ((and (fx= (at r 0) 77) (s/starts-with xs "FPU-STATE-SKIP: "))
+       (print (cat "[SKIP] AVX/XSAVE live cases: " (sub xs (len "FPU-STATE-SKIP: ") (len xs))))
+       77)
+      (t (if (check "AVX/XSAVE: 2013 live cases"
+                (and (fx= (at r 0) 0) (equal xs "FPU-XSAVE-DIFF: cases=2013 failed=0"))
+                (cat (at r 1) (at r 2))) 0 1)))))
+
+;; Run offline binding and cpu_init checks before exercising live state transfers.
+(def- check-fpu-state ((work str) (cc str) (od str)) -> i64 (!fs-ro !fs !exec !io)
+  (let* ((src (cat work "/fpu_h.c")) (exe (cat work "/fpu_h")) (ko (cat work "/kern.o"))
+         (xs (cat work "/fpu_xs")) (fx (cat work "/fpu_fx")) (init (cat work "/cpu_init"))
+         (dir "examples/alien_os/unified_x64/") (init-src (cat init ".als")))
+    (write-file src (fpu-harness-c))
+    (kern/emit-kern-obj ko)
+    (let* ((render (render-cpu-init init-src))
+           (b0 (if (fx= (at render 0) 0) (fpu-build init-src init) render))
+           (b1 (fpu-build (cat dir "fpu_state_xsave.als") xs))
+           (b2 (fpu-build (cat dir "fpu_state_fxsave.als") fx))
+           (built (check "FPU state and cpu_init: --verify-ir and standalone object verification"
+                    (and (fx= (at b0 0) 0) (fx= (at b1 0) 0) (fx= (at b2 0) 0))
+                    (cat (at b0 1) (at b0 2) (at b1 1) (at b1 2) (at b2 1) (at b2 2)))))
+      (if (not built) 1
+        (let* ((binding (check-fpu-binding od ko (cat xs ".o") (cat fx ".o")))
+               (l (run (list cc "-std=gnu11" "-O2" "-no-pie" "-mno-sse" "-mno-mmx" "-mno-sse2"
+                             "-fno-tree-vectorize" "-Wall" "-Wextra" "-Werror" src (cat xs ".o")
+                             (cat fx ".o") (cat init ".o") "-o" exe)))
+               (r (if (fx= (at l 0) 0) (run (list exe "--cpu-init")) l))
+               (cpu-ok (check "cpu_init: boot CPU probes after XSETBV and the XSAVE size check"
+                         (fx= (at r 0) 0) (cat "exit=" (str (at r 0)) " " (at r 2)))))
+          (if (and binding cpu-ok) (check-fpu-live exe) 1))))))
+
+;; Report a skip without claiming that all checks ran.
+(def- kabi-skip () -> i64 (!io !exec)
+  (if (equal (sh/getenv "ALIEN_NO_SKIP") "1")
+    (progn (print-err "[FAIL] test_kabi: ALIEN_NO_SKIP=1") (print "UNIFIED-KABI: FAIL") 1)
+    (progn (print "UNIFIED-KABI: PASSED-WITH-SKIPS") 77)))
+
+;; Run every check in a private directory and propagate the live differential status.
 (def xa-cli-main () -> i64 (!fs-ro !fs !io !exec !try)
   (let ((cc (sh/which "cc")) (od (sh/which "objdump")))
-    (if (or (null cc) (null od)) (progn (print "[SKIP] test_kabi: cc or objdump not found") 77)
+    (if (or (null cc) (null od)) (progn (print "[SKIP] test_kabi: cc or objdump not found") (kabi-skip))
       (sh/with-temp-dir "os-kabi"
         (lambda ((work str)) -> i64
           (let* ((c (cat cc ""))
@@ -332,6 +625,8 @@
                  (r5 (check-policy-lookups work c))
                  (r6 (check-capmask-binding work (cat od "")))
                  (r7 (check-tlb-shoot-sync-guard work (cat od "")))
-                 (ok (and r1 r2 r3 r4 r5 r6 r7)))
-            (print (if ok "UNIFIED-KABI: PASS" "UNIFIED-KABI: FAIL"))
-            (if ok 0 1)))))))
+                 (r8 (check-fpu-state work c (cat od ""))))
+            (cond
+              ((or (not (and r1 r2 r3 r4 r5 r6 r7)) (fx= r8 1)) (print "UNIFIED-KABI: FAIL") 1)
+              ((fx= r8 77) (kabi-skip))
+              (t (print "UNIFIED-KABI: PASS") 0))))))))
