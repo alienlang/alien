@@ -935,7 +935,7 @@
                       (not (fx= (byte der (tlv-val-start bits)) 0)))
                 (r/Err "x509: invalid SEC1 publicKey BIT STRING")
                 (let ((raw-pub (sub der (fx+ (tlv-val-start bits) 1) (tlv-val-end bits))))
-                  (if (equal raw-pub pub)
+                  (if (crypto/ct-eq raw-pub pub)
                     (r/Ok t)
                     (r/Err "x509: SEC1 publicKey does not match privateKey")))))))))))
 
@@ -975,6 +975,15 @@
   (def- pad-scalar32 ((s str) (vs i64) (ve i64)) -> str
     (strbuf-to-str (push-bytes (push-zeros (strbuf-new 32) (fx- 32 (fx- ve vs))) s vs ve)))
 
+  ;; Everything done with the secret scalar octets s[vs..ve): pad them, check the range and derive the public key. Returns
+  ;; (scalar32 . public key). Only whether the scalar is in range shows. parse-sec1-p256 must reach the scalar through this
+  ;; function alone, which x509_p256_key_ct_test checks.
+  (def- p256-key-at ((s str) (vs i64) (ve i64)) -> (r/Result (pair str str) str)
+    (let ((priv32 (pad-scalar32 s vs ve)))
+      (match (xcrypto/p256-public-key priv32)
+        ((r/Err e) (r/Err e))
+        ((r/Ok pub) (r/Ok (cons priv32 pub))))))
+
   ;; Parse an RFC 5915 SEC1 ECPrivateKey SEQUENCE for P-256 (returns PrivEcdsaP256).
   (def- parse-sec1-p256 ((der str) (curve-known bool)) -> (r/Result X509PrivateKey str)
     (match (read-exact-tlv der 0 (len der))
@@ -997,13 +1006,12 @@
                      (let ((kl (fx- (tlv-val-end ktlv) (tlv-val-start ktlv))))
                        (if (or (fx= kl 0) (fx> kl 32))
                          (r/Err "x509: SEC1 P-256 private scalar length invalid")
-                         (let ((priv32 (pad-scalar32 der (tlv-val-start ktlv) (tlv-val-end ktlv))))
-                           (match (xcrypto/p256-public-key priv32)
-                             ((r/Err e) (r/Err e))
-                             ((r/Ok pub)
-                              (match (check-sec1-tail der (tlv-next ktlv) end curve-known pub)
-                                ((r/Err e) (r/Err e))
-                                ((r/Ok _) (r/Ok (PrivEcdsaP256 priv32 pub))))))))))))))))))))
+                         (match (p256-key-at der (tlv-val-start ktlv) (tlv-val-end ktlv))
+                           ((r/Err e) (r/Err e))
+                           ((r/Ok key)
+                            (match (check-sec1-tail der (tlv-next ktlv) end curve-known (cdr key))
+                              ((r/Err e) (r/Err e))
+                              ((r/Ok _) (r/Ok (PrivEcdsaP256 (car key) (cdr key))))))))))))))))))))
 
   ;; Contents of one strictly positive, minimal DER INTEGER TLV without its sign octet.
   (def- pos-int-bytes ((s str) (tlv Tlv)) -> (r/Result str str)
