@@ -204,13 +204,9 @@
   ;; Real FFT (rfft / irfft) via Half-Length Complex Packing
   ;; ---------------------------------------------------------------------------
 
-  ;; Packs even-indexed samples x[2k] into a single nursery-resident !f64-vec (canonical, versionable loop).
-  (def- rfft-pack-re ((x f64-vec) (zre !f64-vec) (k i64) (m i64)) -> f64-vec
-    (if (fx>= k m) zre (rfft-pack-re x (f64-vec-set zre k (f64-vec-ref x (fxshl k 1))) (fx+ k 1) m)))
-
-  ;; Packs odd-indexed samples x[2k+1] into a single nursery-resident !f64-vec (canonical, versionable loop).
-  (def- rfft-pack-im ((x f64-vec) (zim !f64-vec) (k i64) (m i64)) -> f64-vec
-    (if (fx>= k m) zim (rfft-pack-im x (f64-vec-set zim k (f64-vec-ref x (fx+ (fxshl k 1) 1))) (fx+ k 1) m)))
+  ;; Packs samples x[2k + off] into a nursery-resident !f64-vec (off 0 even lanes, 1 odd lanes).
+  (def- rfft-pack ((x f64-vec) (z !f64-vec) (k i64) (m i64) (off i64)) -> f64-vec
+    (if (fx>= k m) z (rfft-pack x (f64-vec-set z k (f64-vec-ref x (fx+ (fxshl k 1) off))) (fx+ k 1) m off)))
 
   ;; Half-sum (a + b)/2 preserving subnormal precision while avoiding +Inf overflow near DBL_MAX.
   (defmacro fft-half-sum (a b)
@@ -244,9 +240,9 @@
           (f64-vec-set (f64-vec-set oim k (f64+ ei ti)) mk (f64- ti ei))
           (fx+ k 1) m half-m cosines sines))))
 
-  ;; Fused single-pass zero-alloc rfft unpack over k in [1..m/2] preserving subnormal precision (adds before 0.5* scale).
+  ;; Fused rfft unpack over k in [1..m/2]; safe-p selects the overflow-safe half-sums for the cold retry.
   (def- rfft-unpack-fused ((zre f64-vec) (zim f64-vec) (ore !f64-vec) (oim !f64-vec)
-                           (k i64) (m i64) (half-m i64) (rw-re f64-vec) (rw-im f64-vec)) -> fp/ComplexVec
+                           (k i64) (m i64) (half-m i64) (rw-re f64-vec) (rw-im f64-vec) (safe-p bool)) -> fp/ComplexVec
     (if (fx> k half-m)
       (fp/make-complexvec ore oim)
       (let* ((mk (fx- m k))
@@ -254,10 +250,10 @@
              (wr2 (f64-vec-ref rw-re mk)) (wi2 (f64-vec-ref rw-im mk))
              (z1r (f64-vec-ref zre k)) (z1i (f64-vec-ref zim k))
              (z2r (f64-vec-ref zre mk)) (z2i (f64-vec-ref zim mk))
-             (er (f64* 0.5 (f64+ z1r z2r)))
-             (or0 (f64* 0.5 (f64+ z1i z2i)))
-             (ei1 (f64* 0.5 (f64- z1i z2i)))
-             (oi1 (f64* 0.5 (f64- z2r z1r)))
+             (er (if safe-p (fft-half-sum z1r z2r) (f64* 0.5 (f64+ z1r z2r))))
+             (or0 (if safe-p (fft-half-sum z1i z2i) (f64* 0.5 (f64+ z1i z2i))))
+             (ei1 (if safe-p (fft-half-diff z1i z2i) (f64* 0.5 (f64- z1i z2i))))
+             (oi1 (if safe-p (fft-half-diff z2r z1r) (f64* 0.5 (f64- z2r z1r))))
              (tr1 (f64- (f64* wr1 or0) (f64* wi1 oi1)))
              (ti1 (f64-fma wr1 oi1 (f64* wi1 or0)))
              (ei2 (f64- 0.0 ei1))
@@ -267,45 +263,20 @@
         (rfft-unpack-fused zre zim
           (f64-vec-set (f64-vec-set ore k (f64+ tr1 er)) mk (f64+ tr2 er))
           (f64-vec-set (f64-vec-set oim k (f64+ ti1 ei1)) mk (f64+ ti2 ei2))
-          (fx+ k 1) m half-m rw-re rw-im))))
-
-  ;; Cold overflow-safe fallback for fused rfft unpack when intermediate sums exceed DBL_MAX.
-  (def- rfft-unpack-fused-safe ((zre f64-vec) (zim f64-vec) (ore !f64-vec) (oim !f64-vec)
-                                (k i64) (m i64) (half-m i64) (rw-re f64-vec) (rw-im f64-vec)) -> fp/ComplexVec
-    (if (fx> k half-m)
-      (fp/make-complexvec ore oim)
-      (let* ((mk (fx- m k))
-             (wr1 (f64-vec-ref rw-re k)) (wi1 (f64-vec-ref rw-im k))
-             (wr2 (f64-vec-ref rw-re mk)) (wi2 (f64-vec-ref rw-im mk))
-             (z1r (f64-vec-ref zre k)) (z1i (f64-vec-ref zim k))
-             (z2r (f64-vec-ref zre mk)) (z2i (f64-vec-ref zim mk))
-             (er (fft-half-sum z1r z2r))
-             (or0 (fft-half-sum z1i z2i))
-             (ei1 (fft-half-diff z1i z2i))
-             (oi1 (fft-half-diff z2r z1r))
-             (tr1 (f64- (f64* wr1 or0) (f64* wi1 oi1)))
-             (ti1 (f64-fma wr1 oi1 (f64* wi1 or0)))
-             (ei2 (f64- 0.0 ei1))
-             (oi2 (f64- 0.0 oi1))
-             (tr2 (f64- (f64* wr2 or0) (f64* wi2 oi2)))
-             (ti2 (f64-fma wr2 oi2 (f64* wi2 or0))))
-        (rfft-unpack-fused-safe zre zim
-          (f64-vec-set (f64-vec-set ore k (f64+ tr1 er)) mk (f64+ tr2 er))
-          (f64-vec-set (f64-vec-set oim k (f64+ ti1 ei1)) mk (f64+ ti2 ei2))
-          (fx+ k 1) m half-m rw-re rw-im))))
+          (fx+ k 1) m half-m rw-re rw-im safe-p))))
 
   ;; Unpacks length-m half-complex spectrum into length-(m+1) Hermitian spectrum, certifying finiteness once (zero double scan).
   (def- rfft-unpack-avx ((fre f64-vec) (fim f64-vec) (rw-re f64-vec) (rw-im f64-vec) (m i64)) -> (res/Result fp/ComplexVec str)
     (let* ((z0r (f64-vec-ref fre 0)) (z0i (f64-vec-ref fim 0)) (m1 (fx+ m 1))
            ((ore0 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-make m1 0.0) 0 (f64+ z0r z0i)) m (f64- z0r z0i)))
            ((oim0 !f64-vec) (f64-vec-make m1 0.0))
-           (out (rfft-unpack-fused fre fim ore0 oim0 1 m (fxshr m 1) rw-re rw-im)))
+           (out (rfft-unpack-fused fre fim ore0 oim0 1 m (fxshr m 1) rw-re rw-im nil)))
       (if (and (fp/f64-vec-all-finite-p (fp/complexvec-re out))
                (fp/f64-vec-all-finite-p (fp/complexvec-im out)))
         (res/Ok out)
         (let* (((ore1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-make m1 0.0) 0 (f64+ z0r z0i)) m (f64- z0r z0i)))
                ((oim1 !f64-vec) (f64-vec-make m1 0.0)))
-          (check-cvec-finite (rfft-unpack-fused-safe fre fim ore1 oim1 1 m (fxshr m 1) rw-re rw-im))))))
+          (check-cvec-finite (rfft-unpack-fused fre fim ore1 oim1 1 m (fxshr m 1) rw-re rw-im t))))))
 
   ;; Computes rfft of even-length n >= 4 real input using a precomputed length-(n/2) FftPlan (single plan validation).
   (def- rfft-even-exec-checked ((x f64-vec) (n i64) (plan fp/FftPlan)) -> (res/Result fp/ComplexVec str)
@@ -330,8 +301,8 @@
           ((res/Ok pn)
            (if (not (fx= pn m))
              (res/Err "fft: rfft even-length plan must have length n/2")
-             (let* ((zok (fc/fft-exec-fwd (rfft-pack-re x (f64-vec-make m 0.0) 0 m)
-                           (rfft-pack-im x (f64-vec-make m 0.0) 0 m) plan))
+             (let* ((zok (fc/fft-exec-fwd (rfft-pack x (f64-vec-make m 0.0) 0 m 0)
+                           (rfft-pack x (f64-vec-make m 0.0) 0 m 1) plan))
                     (fre (fp/complexvec-re zok)) (fim (fp/complexvec-im zok)) (m1 (fx+ m 1))
                     (z0r (f64-vec-ref fre 0)) (z0i (f64-vec-ref fim 0))
                     ((ore0 !f64-vec) (f64-vec-make m1 0.0)) ((oim0 !f64-vec) (f64-vec-make m1 0.0)))
@@ -561,21 +532,6 @@
                 (p2 (fc/fft2-flat-two-pass re im (car twr) (cdr twr) (car twc) (cdr twc) rows cols tile1 tile2)))
            (fp/make-complexmatrix rows cols (car p2) (cdr p2)))))))
 
-  ;; Transforms contiguous rows [r, r1) of flat (rows x cols) buffers using plan-row into ore/oim starting at r0.
-  (def- fft2-arb-rows-range ((in-re f64-vec) (in-im f64-vec) (plan-row fp/FftPlan)
-                             (r i64) (r1 i64) (r0 i64) (cols i64) (zc f64-vec)
-                             (ore !f64-vec) (oim !f64-vec)) -> (pair f64-vec f64-vec)
-    (if (fx>= r r1)
-      (cons ore oim)
-      (let* ((soff (fx* r cols))
-             (doff (fx* (fx- r r0) cols))
-             (rr (fp/copy-f64-into in-re soff (f64-vec-scale zc 0.0) 0 0 cols))
-             (ri (fp/copy-f64-into in-im soff (f64-vec-scale zc 0.0) 0 0 cols))
-             (fr (fc/fft-exec-fwd rr ri plan-row)))
-        (fft2-arb-rows-range in-re in-im plan-row (fx+ r 1) r1 r0 cols zc
-          (fp/copy-f64-into (fp/complexvec-re fr) 0 ore doff 0 cols)
-          (fp/copy-f64-into (fp/complexvec-im fr) 0 oim doff 0 cols)))))
-
   ;; Transforms contiguous rows [r, r1) into a single flat [re(sz) | im(sz)] f64-vec for zero-box pmap-vec transfer.
   (def- fft2-arb-rows-packed ((in-re f64-vec) (in-im f64-vec) (plan-row fp/FftPlan)
                               (r i64) (r1 i64) (r0 i64) (cols i64) (sz i64) (zc f64-vec) (out !f64-vec)) -> f64-vec
@@ -589,19 +545,6 @@
              ((o1 !f64-vec) (fp/copy-f64-into (fp/complexvec-re fr) 0 out doff 0 cols)))
         (fft2-arb-rows-packed in-re in-im plan-row (fx+ r 1) r1 r0 cols sz zc
           (fp/copy-f64-into (fp/complexvec-im fr) 0 o1 (fx+ sz doff) 0 cols)))))
-
-  ;; Transforms each column c of flat (rows x cols) buffers using plan-col.
-  (def- fft2-arb-cols-loop ((in-re f64-vec) (in-im f64-vec) (plan-col fp/FftPlan)
-                            (c i64) (rows i64) (cols i64) (zr f64-vec)
-                            (ore !f64-vec) (oim !f64-vec)) -> fp/ComplexMatrix
-    (if (fx>= c cols)
-      (fp/make-complexmatrix rows cols ore oim)
-      (let* ((cr (fp/fft-gather-col in-re c cols (f64-vec-scale zr 0.0) 0 rows))
-             (ci (fp/fft-gather-col in-im c cols (f64-vec-scale zr 0.0) 0 rows))
-             (fc1 (fc/fft-exec-fwd cr ci plan-col)))
-        (fft2-arb-cols-loop in-re in-im plan-col (fx+ c 1) rows cols zr
-          (fp/fft-scatter-col (fp/complexvec-re fc1) c ore 0 rows cols)
-          (fp/fft-scatter-col (fp/complexvec-im fc1) c oim 0 rows cols)))))
 
   ;; Transforms columns [c, c1) into a single flat [re(sz) | im(sz)] f64-vec for zero-box pmap-vec transfer.
   (def- fft2-arb-cols-packed ((in-re f64-vec) (in-im f64-vec) (plan-col fp/FftPlan)
@@ -629,31 +572,32 @@
            ((res/Ok pcols)
             (let* ((tot (fx* rows cols))
                    (kr (if par-p (fp/fft-choose-par-strips rows tot 16384 4 16) 1))
-                   (mid (if (fx<= kr 1)
-                          (fft2-arb-rows-range re im prows 0 rows 0 cols (f64-vec-make cols 0.0)
-                            (f64-vec-scale re 0.0) (f64-vec-scale im 0.0))
-                          (let* ((rgs (fp/fft-make-strip-ranges 0 kr rows nil))
-                                 (sts (pmap-vec
-                                        (lambda ((rg (pair i64 i64))) -> f64-vec
-                                          (let ((sz (fx* (cdr rg) cols)))
-                                            (fft2-arb-rows-packed re im prows (car rg) (fx+ (car rg) (cdr rg)) (car rg) cols
-                                              sz (f64-vec-make cols 0.0) (f64-vec-make (fxshl sz 1) 0.0))))
-                                        rgs)))
-                            (fp/fft-merge-packed-rows sts rgs 0 kr cols (f64-vec-make tot 0.0) (f64-vec-make tot 0.0)))))
-                   (kc (if par-p (fp/fft-choose-par-strips cols tot 16384 4 16) 1)))
-              (check-cmat-finite
-                (if (fx<= kc 1)
-                  (fft2-arb-cols-loop (car mid) (cdr mid) pcols 0 rows cols (f64-vec-make rows 0.0)
-                    (f64-vec-scale re 0.0) (f64-vec-scale im 0.0))
-                  (let* ((rgs (fp/fft-make-strip-ranges 0 kc cols nil))
-                         (sts (pmap-vec
-                                (lambda ((rg (pair i64 i64))) -> f64-vec
-                                  (let ((sz (fx* (cdr rg) rows)))
-                                    (fft2-arb-cols-packed (car mid) (cdr mid) pcols (car rg) (fx+ (car rg) (cdr rg)) (car rg)
-                                      rows cols sz (f64-vec-make rows 0.0) (f64-vec-make (fxshl sz 1) 0.0))))
-                                rgs))
-                         (fin (fp/fft-merge-packed-cols sts rgs 0 kc rows cols (f64-vec-make tot 0.0) (f64-vec-make tot 0.0))))
-                    (fp/make-complexmatrix rows cols (car fin) (cdr fin))))))))))))
+                   (rgr (fp/fft-make-strip-ranges 0 kr rows nil))
+                   (mid (fp/fft-merge-packed-rows
+                          (if (fx<= kr 1)
+                            (vec (fft2-arb-rows-packed re im prows 0 rows 0 cols tot
+                                   (f64-vec-make cols 0.0) (f64-vec-make (fxshl tot 1) 0.0)))
+                            (pmap-vec
+                              (lambda ((rg (pair i64 i64))) -> f64-vec
+                                (let ((sz (fx* (cdr rg) cols)))
+                                  (fft2-arb-rows-packed re im prows (car rg) (fx+ (car rg) (cdr rg)) (car rg) cols
+                                    sz (f64-vec-make cols 0.0) (f64-vec-make (fxshl sz 1) 0.0))))
+                              rgr))
+                          rgr 0 kr cols (f64-vec-make tot 0.0) (f64-vec-make tot 0.0)))
+                   (kc (if par-p (fp/fft-choose-par-strips cols tot 16384 4 16) 1))
+                   (rgc (fp/fft-make-strip-ranges 0 kc cols nil))
+                   (fin (fp/fft-merge-packed-cols
+                          (if (fx<= kc 1)
+                            (vec (fft2-arb-cols-packed (car mid) (cdr mid) pcols 0 cols 0 rows cols tot
+                                   (f64-vec-make rows 0.0) (f64-vec-make (fxshl tot 1) 0.0)))
+                            (pmap-vec
+                              (lambda ((rg (pair i64 i64))) -> f64-vec
+                                (let ((sz (fx* (cdr rg) rows)))
+                                  (fft2-arb-cols-packed (car mid) (cdr mid) pcols (car rg) (fx+ (car rg) (cdr rg)) (car rg)
+                                    rows cols sz (f64-vec-make rows 0.0) (f64-vec-make (fxshl sz 1) 0.0))))
+                              rgc))
+                          rgc 0 kc rows cols (f64-vec-make tot 0.0) (f64-vec-make tot 0.0))))
+              (check-cmat-finite (fp/make-complexmatrix rows cols (car fin) (cdr fin))))))))))
 
   ;; Validates and runs 2D forward DFT; for pow2 matrices, skips redundant input finiteness scan (caught by DC bin).
   (def- fft2-entry ((cm fp/ComplexMatrix) (par-p bool)) -> (res/Result fp/ComplexMatrix str)
@@ -729,6 +673,18 @@
         (f64-vec-axpy -1.0 (f64-vec-mul ai bi) (f64-vec-mul ar br))
         (f64-vec-add (f64-vec-mul ar bi) (f64-vec-mul ai br)))))
 
+  ;; Runs RFFT, pointwise spectrum product, and IRFFT for two length-m inputs under one plan.
+  (def- convolve-planned ((a f64-vec) (b f64-vec) (m i64) (pn i64)) -> (res/Result f64-vec str)
+    (match (fc/fft-plan-create pn)
+      ((res/Err msg) (res/Err msg))
+      ((res/Ok plan)
+       (match (rfft-with-plan a plan)
+         ((res/Err msg) (res/Err msg))
+         ((res/Ok fa)
+          (match (rfft-with-plan b plan)
+            ((res/Err msg) (res/Err msg))
+            ((res/Ok fb) (irfft-with-plan (spec-mul fa fb) m plan))))))))
+
   ;; Computes exact full 1D linear convolution (length len(a)+len(b)-1) via O(M log M) RFFT/IRFFT.
   (def convolve ((a f64-vec) (b f64-vec)) -> (res/Result f64-vec str)
     (match (validate-real-vec a)
@@ -741,19 +697,9 @@
                  (m (fp/next-pow2 out-n)))
             (if (or (fx> out-n (fp/fft-max-len)) (fx> m (fp/fft-max-len)))
               (res/Err "fft: convolution output exceeds maximum length")
-              (let ((pn (if (fx>= m 4) (fxshr m 1) m)))
-                (match (fc/fft-plan-create pn)
-                  ((res/Err msg) (res/Err msg))
-                  ((res/Ok plan)
-                   (match (rfft-with-plan (zero-pad a na m) plan)
-                     ((res/Err msg) (res/Err msg))
-                     ((res/Ok fa)
-                      (match (rfft-with-plan (zero-pad b nb m) plan)
-                        ((res/Err msg) (res/Err msg))
-                        ((res/Ok fb)
-                         (match (irfft-with-plan (spec-mul fa fb) m plan)
-                           ((res/Err msg) (res/Err msg))
-                           ((res/Ok full) (res/Ok (fp/copy-f64-range full 0 out-n))))))))))))))))))
+              (match (convolve-planned (zero-pad a na m) (zero-pad b nb m) m (if (fx>= m 4) (fxshr m 1) m))
+                ((res/Err msg) (res/Err msg))
+                ((res/Ok full) (res/Ok (fp/copy-f64-range full 0 out-n)))))))))))
 
   ;; Computes exact 1D circular convolution of two equal-length real vectors via RFFT/IRFFT.
   (def convolve-circular ((a f64-vec) (b f64-vec)) -> (res/Result f64-vec str)
@@ -765,16 +711,7 @@
          ((res/Ok nb)
           (if (not (fx= na nb))
             (res/Err "fft: circular convolution requires equal lengths")
-            (let ((pn (if (and (fx>= na 4) (fx= (fxand na 1) 0)) (fxshr na 1) na)))
-              (match (fc/fft-plan-create pn)
-                ((res/Err msg) (res/Err msg))
-                ((res/Ok plan)
-                 (match (rfft-with-plan a plan)
-                   ((res/Err msg) (res/Err msg))
-                   ((res/Ok fa)
-                    (match (rfft-with-plan b plan)
-                      ((res/Err msg) (res/Err msg))
-                      ((res/Ok fb) (irfft-with-plan (spec-mul fa fb) na plan))))))))))))))
+            (convolve-planned a b na (if (and (fx>= na 4) (fx= (fxand na 1) 0)) (fxshr na 1) na))))))))
 
   ;; Computes full 1D cross-correlation matching numpy.correlate(a, b, mode='full') via convolve(a, reverse(b)).
   (def correlate ((a f64-vec) (b f64-vec)) -> (res/Result f64-vec str)
@@ -832,10 +769,11 @@
          (f64/ (bessel-i0-asymp (f64/ 1.0 (f64* 8.0 ax)) 1 1.0 1.0)
                (f64sqrt (f64* (fp/fft-two-pi) ax)))))))
 
-  ;; Fills symmetric Kaiser window samples for k in [0, n) using overflow-free scaled Bessel I_0.
+  ;; Fills Kaiser samples for k in [0, ceil(n/2)) and mirrors each one, since r changes only its sign.
+  ;; That halves the scaled Bessel I_0 work while keeping every lane bit-identical to a direct evaluation.
   ;; For extreme beta > 1e100, exact limit is 1.0 at the center (r = 0) and 0.0 elsewhere (avoids 0/0 NaN).
-  (def- kaiser-loop ((dst !f64-vec) (k i64) (n i64) (half f64) (abeta f64) (denom f64)) -> f64-vec
-    (if (fx>= k n)
+  (def- kaiser-loop ((dst !f64-vec) (k i64) (j i64) (half f64) (abeta f64) (denom f64)) -> !f64-vec
+    (if (fx> k j)
       dst
       (let* ((r (f64/ (f64- (f64 k) half) half))
              (val (if (f64> abeta 1.0e100)
@@ -844,7 +782,12 @@
                            (rad (if (f64> sq 0.0) (f64sqrt sq) 0.0))
                            (arg (f64* abeta rad)))
                       (f64* (mp/exp (f64- arg abeta)) (f64/ (bessel-i0-scaled arg) denom))))))
-        (kaiser-loop (f64-vec-set dst k val) (fx+ k 1) n half abeta denom))))
+        (kaiser-loop (f64-vec-set dst k val) (fx+ k 1) (fx- j 1) half abeta denom))))
+
+  ;; Copies the evaluated left half of a symmetric window onto its right half.
+  (def- kaiser-mirror ((dst !f64-vec) (k i64) (j i64)) -> f64-vec
+    (if (fx>= k j) dst
+      (kaiser-mirror (f64-vec-set dst j (f64-vec-ref dst k)) (fx+ k 1) (fx- j 1))))
 
   ;; Returns symmetric Kaiser window of length n with shape parameter beta matching numpy.kaiser(n, beta).
   (def window-kaiser ((n i64) (beta f64)) -> (res/Result f64-vec str)
@@ -856,7 +799,7 @@
       (t
        (let* ((abeta (if (f64< beta 0.0) (f64- 0.0 beta) beta))
               (denom (if (f64> abeta 1.0e100) 1.0 (bessel-i0-scaled abeta))))
-         (res/Ok (kaiser-loop (f64-vec-make n 0.0) 0 n (f64* 0.5 (f64 (fx- n 1))) abeta denom))))))
+         (res/Ok (kaiser-mirror (kaiser-loop (f64-vec-make n 0.0) 0 (fx- n 1) (f64* 0.5 (f64 (fx- n 1))) abeta denom) 0 (fx- n 1)))))))
 
   ;; Computes sequential STFT frames [f, nframes) using one shared FftPlan into ore/oim.
   (def- stft-frames-loop ((sig f64-vec) (win f64-vec) (plan fp/FftPlan)
@@ -1014,9 +957,6 @@
   (def- istft-rev-terms ((xs (list (pair f64 i64))) (acc (list (pair f64 i64)))) -> (list (pair f64 i64))
     (if (null xs) acc (istft-rev-terms (cdr xs) (cons (car xs) acc))))
 
-  (def- istft-append-rev ((rev-xs (list (pair f64 i64))) (ys (list (pair f64 i64)))) -> (list (pair f64 i64))
-    (if (null rev-xs) ys (istft-append-rev (cdr rev-xs) (cons (car rev-xs) ys))))
-
   (def- istft-exp-grow-loop ((xs (list (pair f64 i64))) (q (pair f64 i64))
                              (rev-out (list (pair f64 i64)))) -> (list (pair f64 i64))
     (if (null xs)
@@ -1024,7 +964,7 @@
       (let* ((p (istft-scaled-twosum q (car xs)))
              (rev1 (if (null (car p)) rev-out (cons (car (car p)) rev-out))))
         (if (null (cdr p))
-          (istft-append-rev rev1 (cdr xs))
+          (istft-rev-terms rev1 (cdr xs))
           (istft-exp-grow-loop (cdr xs) (car (cdr p)) rev1)))))
 
   (def- istft-exp-grow ((xs (list (pair f64 i64))) (term (pair f64 i64))) -> (list (pair f64 i64))
@@ -1044,8 +984,8 @@
   (def- istft-exp-merge ((a (list (pair f64 i64))) (b (list (pair f64 i64)))
                          (rev (list (pair f64 i64)))) -> (list (pair f64 i64))
     (cond
-      ((null a) (istft-append-rev rev b))
-      ((null b) (istft-append-rev rev a))
+      ((null a) (istft-rev-terms rev b))
+      ((null b) (istft-rev-terms rev a))
       ((fx<= (cdr (car a)) (cdr (car b))) (istft-exp-merge (cdr a) b (cons (car a) rev)))
       (t (istft-exp-merge a (cdr b) (cons (car b) rev)))))
 
@@ -1054,9 +994,6 @@
       xs
       (let ((sp (istft-exp-split xs nil nil)))
         (istft-exp-merge (istft-exp-msort (car sp)) (istft-exp-msort (cdr sp)) nil))))
-
-  (def- istft-exp-sort-asc ((xs (list (pair f64 i64))) (_acc (list (pair f64 i64)))) -> (list (pair f64 i64))
-    (if (istft-exp-sorted-asc-p xs) xs (istft-exp-msort xs)))
 
   (def- istft-exp-comp-down ((desc (list (pair f64 i64))) (q (pair f64 i64))
                              (asc-out (list (pair f64 i64)))) -> (list (pair f64 i64))
@@ -1083,7 +1020,7 @@
   (def- istft-exp-compress ((xs (list (pair f64 i64))) (fuel i64)) -> (list (pair f64 i64))
     (if (or (null xs) (null (cdr xs)))
       xs
-      (let* ((sorted (istft-exp-sort-asc xs nil))
+      (let* ((sorted (if (istft-exp-sorted-asc-p xs) xs (istft-exp-msort xs)))
              (desc (istft-rev-terms sorted nil))
              (c1 (istft-exp-comp-down (cdr desc) (car desc) nil))
              (c2 (if (or (null c1) (null (cdr c1))) c1 (istft-exp-comp-up (cdr c1) (car c1) nil)))
@@ -1101,13 +1038,11 @@
     (let ((top (istft-exp-top xs)))
       (cond ((null top) 0) ((f64> (car (car top)) 0.0) 1) (t -1))))
 
-  (def- istft-exp-neg ((xs (list (pair f64 i64))) (acc (list (pair f64 i64)))) -> (list (pair f64 i64))
+  ;; Negates (neg-p) and shifts every expansion term by sh, preserving order.
+  (def- istft-exp-map ((xs (list (pair f64 i64))) (sh i64) (neg-p bool) (acc (list (pair f64 i64)))) -> (list (pair f64 i64))
     (if (null xs) (istft-rev-terms acc nil)
-      (istft-exp-neg (cdr xs) (cons (cons (f64- 0.0 (car (car xs))) (cdr (car xs))) acc))))
-
-  (def- istft-exp-shift ((xs (list (pair f64 i64))) (sh i64) (acc (list (pair f64 i64)))) -> (list (pair f64 i64))
-    (if (null xs) (istft-rev-terms acc nil)
-      (istft-exp-shift (cdr xs) sh (cons (cons (car (car xs)) (fx+ (cdr (car xs)) sh)) acc))))
+      (istft-exp-map (cdr xs) sh neg-p
+        (cons (cons (if neg-p (f64- 0.0 (car (car xs))) (car (car xs))) (fx+ (cdr (car xs)) sh)) acc))))
 
   (def- istft-exp-add ((xs (list (pair f64 i64))) (ys (list (pair f64 i64)))) -> (list (pair f64 i64))
     (if (null ys) xs (istft-exp-add (istft-exp-grow xs (car ys)) (cdr ys))))
@@ -1137,8 +1072,8 @@
 
   (def- istft-refine-k ((n-pos (list (pair f64 i64))) (d-exp (list (pair f64 i64)))
                         (g i64) (k0 i64)) -> i64
-    (let* ((step (istft-exp-shift d-exp g nil))
-           (neg-step (istft-exp-neg step nil))
+    (let* ((step (istft-exp-map d-exp g nil nil))
+           (neg-step (istft-exp-map step 0 t nil))
            (r0 (if (fx= k0 0) n-pos
                  (let ((kn (istft-frexp (f64 k0) g)))
                    (istft-exp-compress (istft-exp-add-mul n-pos d-exp (f64- 0.0 (car kn)) (cdr kn)) 8))))
@@ -1146,7 +1081,7 @@
            (p2 (istft-refine-up (cdr p1) step neg-step (car p1)))
            (kf (car p2))
            (rf (cdr p2))
-           (cmp (istft-exp-sign (istft-exp-add (istft-exp-shift rf 1 nil) neg-step))))
+           (cmp (istft-exp-sign (istft-exp-add (istft-exp-map rf 1 nil nil) neg-step))))
       (cond
         ((fx> cmp 0) (fx+ kf 1))
         ((fx< cmp 0) kf)
@@ -1172,7 +1107,7 @@
             ((f64= nh 0.0) 0.0)
             (t
              (let* ((neg-p (f64< nh 0.0)) (sgn (if neg-p -1.0 1.0))
-                    (n-pos (if neg-p (istft-exp-neg nc nil) nc))
+                    (n-pos (if neg-p (istft-exp-map nc 0 t nil) nc))
                     (q0 (istft-frexp (f64/ (f64-abs nh) dh) (fx- en ed)))
                     (qm (car q0)) (qe (cdr q0)))
                (cond
@@ -1180,9 +1115,9 @@
                  ((fx< qe -1076) (f64* sgn 0.0))
                  ((fx<= qe -1022) (istft-exact-div-sub n-pos dc qm qe sgn))
                  (t
-                  (let* ((s-lo (istft-exp-sign (istft-exp-add n-pos (istft-exp-neg (istft-exp-shift dc (fx- qe 1) nil) nil))))
+                  (let* ((s-lo (istft-exp-sign (istft-exp-add n-pos (istft-exp-map dc (fx- qe 1) t nil))))
                          (s-hi (if (fx< s-lo 0) -1
-                                 (istft-exp-sign (istft-exp-add n-pos (istft-exp-neg (istft-exp-shift dc qe nil) nil)))))
+                                 (istft-exp-sign (istft-exp-add n-pos (istft-exp-map dc qe t nil)))))
                          (e (cond ((fx< s-lo 0) (fx- qe 1)) ((fx>= s-hi 0) (fx+ qe 1)) (t qe))))
                     (cond
                       ((fx<= e -1022) (istft-exact-div-sub n-pos dc qm qe sgn))
@@ -1292,11 +1227,7 @@
       (let ((w (f64-vec-ref win (fx- idx (fx* f hop)))))
         (if (f64= w 0.0)
           (istft-exact-wsum-loop win idx hop (fx+ f 1) f-hi acc)
-          (let* ((wn (istft-frexp w 0)) (pe (fx+ (cdr wn) (cdr wn)))
-                 (tp (istft-twoprod (car wn) (car wn)))
-                 (a1 (istft-exp-grow acc (istft-frexp (car tp) pe)))
-                 (a2 (if (f64= (cdr tp) 0.0) a1 (istft-exp-grow a1 (istft-frexp (cdr tp) pe)))))
-            (istft-exact-wsum-loop win idx hop (fx+ f 1) f-hi a2))))))
+          (istft-exact-wsum-loop win idx hop (fx+ f 1) f-hi (istft-exp-add-prod acc w 0 w))))))
 
   (def- istft-exact-wsum-exp ((win f64-vec) (idx i64) (hop i64) (win-sz i64) (nframes i64)) -> (list (pair f64 i64))
     (let* ((f-lo (if (fx< idx win-sz) 0 (fx/ (fx+ (fx- idx win-sz) hop) hop)))
@@ -1320,9 +1251,6 @@
 
   (def- istft-copy-i64 ((src i64-vec) (dst !i64-vec) (i i64) (n i64)) -> !i64-vec
     (if (fx>= i n) dst (istft-copy-i64 src (i64-vec-set dst i (i64-vec-ref src i)) (fx+ i 1) n)))
-
-  (def- istft-copy-f64 ((src f64-vec) (dst !f64-vec) (i i64) (n i64)) -> !f64-vec
-    (if (fx>= i n) dst (istft-copy-f64 src (f64-vec-set dst i (f64-vec-ref src i)) (fx+ i 1) n)))
 
   (def- istft-migrate-2 ((hi f64) (lo f64)) -> (list (pair f64 i64))
     (let ((e0 (if (f64= hi 0.0) nil (list (istft-frexp hi 0)))))
@@ -1360,7 +1288,7 @@
                                    (i64-vec-set pn plen next-node)))
           (t
            (let* ((ncap (if (fx<= pcap 0) 256 (fxshl pcap 1)))
-                  ((nm !f64-vec) (istft-copy-f64 pm (f64-vec-make ncap 0.0) 0 plen))
+                  ((nm !f64-vec) (fp/copy-f64-into pm 0 (f64-vec-make ncap 0.0) 0 0 plen))
                   ((ne !i64-vec) (istft-copy-i64 pe (i64-vec-make ncap 0) 0 plen))
                   ((nn !i64-vec) (istft-copy-i64 pn (i64-vec-make ncap -1) 0 plen)))
              (istft-arena-write-cont ctx (cdr rev-terms) plen ret-fast exact-only frame fe next-frames f off i idx
@@ -1744,7 +1672,7 @@
                  (istft-exact-wsum-exp (istftctx-win ctx) idx (istftctx-hop ctx) (istftctx-win-sz ctx) (istftctx-nframes ctx)) 8))
            (ss (istftctx-sig-shift ctx))
            (nc0 (istft-exp-compress n-exp 8))
-           (nc (if (fx= ss 0) nc0 (istft-exp-shift nc0 ss nil)))
+           (nc (if (fx= ss 0) nc0 (istft-exp-map nc0 ss nil nil)))
            (qf (istft-exp-fast-cert nc dc eb ss)))
       (cond
         ((f64-fin-m qf) (res/Ok (cons qf nil)))
