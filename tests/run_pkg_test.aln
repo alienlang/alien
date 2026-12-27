@@ -1986,6 +1986,14 @@
       (run-marker-check repo-dir "bzip2/lzma/xz live compatibility and 100 MiB expansion caps"
         (list (sh/path-join repo-dir "build/alien-run") "--lib-dir" "lib" "tests/stdlib/codec/compression/run_bzip2_xz_oracle.aln" alien tmp-dir)
         nil "BZIP2_XZ_LIVE_ORACLE_OK")
+      (run-line-check repo-dir "xz/lzma2 malformed-input matrix and reference oracle"
+        (list (sh/path-join repo-dir "build/alien-run") "--lib-dir" "lib"
+              "tests/stdlib/codec/compression/run_xz_malformed_matrix.aln" alien tmp-dir)
+        nil "XZ_MALFORMED_RUNNER_OK")
+      (run-a64-cases repo-dir alien tmp-dir "xz_malformed" "tests/stdlib/codec/compression/xz_malformed_matrix_test.aln"
+        (list "main") "XZ_MALFORMED_MATRIX_OK")
+      (run-pure-wasm32-compact repo-dir alien tmp-dir "xz_malformed"
+        "tests/stdlib/codec/compression/xz_malformed_matrix_test.aln")
       (run-opt-fallback-dual repo-dir alien "compress.bzip2" "lib/compress/bzip2.aln")
       (run-opt-fallback-dual repo-dir alien "compress.bzip2_decode" "lib/compress/bzip2_decode.aln")
       (run-opt-fallback-dual repo-dir alien "compress.xz_wire" "lib/compress/xz_wire.aln")

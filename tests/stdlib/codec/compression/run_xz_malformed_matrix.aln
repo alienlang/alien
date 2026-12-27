@@ -1,0 +1,111 @@
+#!/usr/bin/env alien-run
+;;; Builds the XZ and LZMA2 malformed matrix at -O1, -O2 and -Os, runs
+;;; each build with a normal nursery and a 64 KiB one, and feeds every
+;;; wire in the matrix to the reference xz -dc. Raw LZMA2 cases go through
+;;; --format=raw with the same 4 KiB dictionary the suite decodes them
+;;; under, and the batch carries a per-case verdict because the reference
+;;; accepts some streams Alien rejects, from filter chains it doesn't
+;;; implement to legal streams over a caller's budget. Those cases are
+;;; checked for acceptance rather than skipped, so the divergence stays
+;;; measured. AArch64 and compact Wasm32 run the same suite from the
+;;; bzip2xz package arm, which already owns the emulator and Node helpers.
+;;;
+;;; Usage: run_xz_malformed_matrix.aln ALIEN SCRATCH
+(import sh :as sh)
+(import str :as s)
+(import testkit :as tk)
+
+;; Runs one bounded command and requires exit zero, plus the exact stdout
+;; line marker when one is given.
+(def- check ((argv (list str)) (marker (? str))) -> str (!fs-ro !exec)
+  (let ((r (sh/exec-timeout 300 nil argv "")))
+    (if (and (fx= (at r 0) 0) (or (null marker) (tk/has-output-line (at r 1) marker)))
+      (at r 1)
+      (error (cat "xz malformed matrix failed: " (format-sexp argv) "\n" (at r 1) (at r 2))))))
+
+;; Feeds one batch record to the reference decoder and holds it to the
+;; verdict the suite recorded. Records are a flags byte, a label and the
+;; wire bytes, and any short read fails rather than ending the walk early.
+(def- oracle ((xz str) (data str) (pos i64) (n i64)) -> i64 (!fs-ro !exec)
+  (cond
+    ((fx= pos (len data)) n)
+    ((fx> (fx+ pos 2) (len data)) (error "xz malformed oracle batch is truncated"))
+    (t (let* ((flags (byte data pos)) (llen (byte data (fx+ pos 1)))
+              (lpos (fx+ pos 2)) (wpos (fx+ lpos llen)))
+         (if (fx> (fx+ wpos 4) (len data))
+           (error (cat "xz malformed oracle record " (str n) " is truncated"))
+           (let* ((label (sub data lpos wpos)) (wlen (bytes-u32-at data wpos))
+                  (wend (fx+ (fx+ wpos 4) wlen)))
+             (if (fx> wend (len data))
+               (error (cat "xz malformed oracle wire " label " overruns the batch"))
+               (let* ((argv (if (fx> (fxand flags 1) 0)
+                              (list xz "-dc" "-q" "--format=raw" "--lzma2=dict=4096")
+                              (list xz "-dc" "-q")))
+                      (has-sha (fx> (fxand flags 8) 0))
+                      (nxt (if has-sha (fx+ wend 32) wend))
+                      (r (sh/exec-timeout 60 nil argv (sub data (fx+ wpos 4) wend)))
+                      (rc (at r 0))
+                      (out (at r 1))
+                      (want-rc2 (fx> (fxand flags 4) 0))
+                      (want-acc (fx> (fxand flags 2) 0))
+                      (verdict-ok
+                        (cond
+                          (want-rc2 (and (fx= rc 2) (fx> (len out) 0)))
+                          (want-acc (and (fx= rc 0)
+                                         (or (not has-sha) (equal (sha256 out) (sub data wend nxt)))))
+                          (t (and (fx= rc 1) (not (fx= rc 124)) (fx< rc 128))))))
+                 (if (and (fx<= nxt (len data)) verdict-ok)
+                   (oracle xz data nxt (fx+ n 1))
+                   (error (cat "xz malformed oracle " label ": xz -dc rc=" (str rc)
+                               " out=" (str (len out))
+                               ", want " (cond (want-rc2 "rc=2+plaintext divergence")
+                                               (want-acc "rc=0+exact-sha256")
+                                               (t "rc=1 rejection"))
+                               " " (at r 2))))))))))))
+
+;; Exports the batch from bin and requires the reference decoder to settle
+;; exactly the exported count.
+(def- reference ((bin str) (xz str)) -> bool (!fs-ro !exec)
+  (let* ((text (s/trim (check (list bin "--call" "oracle-cases-hex") nil)))
+         (hex (if (and (fx>= (len text) 2) (fx= (byte text 0) 34)) (sub text 1 (fx- (len text) 1)) ""))
+         (data (s/hex-to-bytes hex)))
+    (if (or (null data) (fx< (len data) 4))
+      (error "xz malformed oracle batch is missing")
+      (let ((count (bytes-u32-at data 0)))
+        (and (fx> count 0) (fx= (oracle xz data 4 0) count))))))
+
+;; Runs one build's main with both nursery sizes.
+(def- profile ((bin str)) -> bool (!fs-ro !exec)
+  (let ((marker "\"XZ_MALFORMED_MATRIX_OK 211 cases ALL_TESTS_PASSED\""))
+    (and (fx> (len (check (list bin "--call" "main") marker)) 0)
+         (fx> (len (check (list bin "--gc-size" "65536" "--call" "main") marker)) 0))))
+
+;; Compiles one optimizer profile into dir and returns its path.
+(def- build ((alien str) (dir str) (opt str) (name str)) -> str (!fs-ro !exec)
+  (let* ((bin (sh/path-join dir name))
+         (_b (check (list alien opt "--strict-types" "--caps" "none" "--lib-dir" "lib"
+                          "--file" "tests/stdlib/codec/compression/xz_malformed_matrix_test.aln"
+                          "--bin" bin)
+                    nil)))
+    bin))
+
+;; Compiles and runs the three native profiles, using the -O2 build for
+;; the reference batch when the tool is present.
+(def- suite ((alien str) (dir str) (xz (? str))) -> bool (!fs !fs-ro !exec !try)
+  (let* ((b1 (build alien dir "-O1" "o1"))
+         (b2 (build alien dir "-O2" "o2"))
+         (bs (build alien dir "-Os" "os")))
+    (and (profile b1) (profile b2) (profile bs)
+         (if (null xz) t (reference b2 xz)))))
+
+;; CLI entry point. A missing reference tool prints [SKIP] and downgrades
+;; the verdict, rather than letting the native checks speak for it.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((args (cdr (sys-argv))) (xz (sh/which "xz")))
+    (cond ((not (fx= (len args) 2)) (progn (print "usage: run_xz_malformed_matrix.aln ALIEN SCRATCH") 2))
+          ((null (sh/which "timeout")) (progn (tk/skip-suite! "xz malformed matrix" "timeout not found") 0))
+          (t (let* ((_x (if (null xz) (print "[SKIP] xz -dc malformed oracle: xz not found") nil))
+                    (ok (sh/with-temp-dir-in (car (cdr args)) "xz-malformed"
+                          (lambda ((dir str)) (suite (car args) dir xz)))))
+               (if ok (progn (print (if xz "PASSED" "PASSED-WITH-SKIPS"))
+                             (print "XZ_MALFORMED_RUNNER_OK") 0) 1))))))
