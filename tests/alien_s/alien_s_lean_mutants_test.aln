@@ -55,7 +55,7 @@
     (cons "xa-air-rt-w1n-scan-dec-exp-routine" "returns the reviewed leaf rt_w1n_scan_dec_exp")
     (cons (cat "xa-air-rt-w1n-ryu-bsp-list xa-air-rt-w1n-ryu-binv-list xa-air-rt-w1n-ryu-csp-list xa-air-rt-w1n-ryu-cinv-list"
                " xa-air-rt-w1n-p5-list-loop xa-air-rt-w1n-ryu-hot xa-air-rt-w1n-p5div-list xa-air-rt-w1n-f64-pow10-list"
-               " xa-air-rt-w1n-pow10-u64-list xa-air-rt-w1n-i100-strs-rev xa-air-rt-w1n-data")
+               " xa-air-rt-w1n-pow10-u64-list xa-air-rt-w1n-i100-strs-rev xa-air-rt-w1n-data xa-air-rt-w1n-data-for")
           "builds constant tables at compile time")
     (cons (cat "xa-air-rt-w1n-parse-fixnum-fast-routine xa-air-rt-w1n-swar8-binds xa-air-rt-w1n-dlen8 xa-air-rt-w1n-put-d8"
                " xa-air-rt-w1n-stmpl xa-air-rt-w1n-routines xa-air-rt-w1n-routines-lazy xa-air-rt-w1n-wasm-fma-fast-routines")

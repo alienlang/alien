@@ -22,6 +22,7 @@
     ((equal a "--tsan-atomics") "tsan-atomics")
     ((equal a "--emit-leaf-sigs") "emit-leaf-sigs")
     ((equal a "--standalone-leaves") "standalone-leaves")
+    ((equal a "--slice-roots") "slice-roots")
     ((equal a "--emit-prelude") "emit-prelude")
     ((equal a "--import-prelude") "import-prelude")
     ((equal a "--model-unchecked-as-checked") "model-unchecked-as-checked")
@@ -91,6 +92,7 @@
     (print "  --source <file[:d1,...]>  Repeatable multi-source input for --lean --alien-s (excludes --file)")
     (print "  --standalone-leaves       Allow standalone runtime-leaf quoted defs in --lean --alien-s")
     (print "  --roots <a,b,...>         Extract only listed roots and transitive callees in --lean --alien-s")
+    (print "  --slice-roots             Prune to the --roots closure before validating in --lean --alien-s")
     (print "  --emit-prelude            Emit versioned Init-only AlienSModel.lean prelude in --lean --alien-s")
     (print "  --import-prelude          Import shared prelude module in --lean --alien-s")
     (print "  --prelude-module <Mod>    Override imported prelude module name (requires --import-prelude)")
@@ -191,7 +193,7 @@
                       "allow-static-mut" "allow-tls" "allow-wasm-grow" "allow-wasm-atomics" "tsan-atomics" "tls-model"
                       "allow-extern-leaf-rev" "emit-leaf-sigs" "ir-verify-bin")))
         (ln-f (xac-first-active-key opts
-                (list "sources-rev" "standalone-leaves" "roots" "emit-prelude" "import-prelude"
+                (list "sources-rev" "standalone-leaves" "slice-roots" "roots" "emit-prelude" "import-prelude"
                       "prelude-module" "mmio-model" "isa-oracle" "model-unchecked-as-checked"
                       "check" "verify-lean" "lean-exe"))))
     (cond
@@ -1004,7 +1006,7 @@
   (or (equal k "lean") (equal k "alien-s")
       (equal k "file") (equal k "orig-file")
       (equal k "sources-rev") (equal k "quoted-defs-rev")
-      (equal k "standalone-leaves") (equal k "roots")
+      (equal k "standalone-leaves") (equal k "slice-roots") (equal k "roots")
       (equal k "lean-out") (equal k "lean-out-flag") (equal k "lean-module")
       (equal k "emit-prelude") (equal k "import-prelude") (equal k "prelude-module")
       (equal k "mmio-model") (equal k "isa-oracle") (equal k "model-unchecked-as-checked")
@@ -1111,6 +1113,7 @@
               (cons "lean-exe" "--lean")))
       (xac-fs-push-flags opts
         (list (cons "standalone-leaves" "--standalone-leaves")
+              (cons "slice-roots" "--slice-roots")
               (cons "emit-prelude" "--emit-prelude")
               (cons "import-prelude" "--import-prelude")
               (cons "model-unchecked-as-checked" "--model-unchecked-as-checked")

@@ -6,6 +6,8 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- **`alien-lean --alien-s --slice-roots`** extracts the `--roots` closure from a leaf file that also holds raw pointers and
+  constant tables, which used to block every proof about their neighbours. Without the flag, every leaf is still validated.
 - **Prefix maps for Windows debug paths:** `-g` prefix maps now apply to drive paths (`T:\sub\a.aln`, `T:/sub/a.aln`),
   UNC paths and their `\\?\` forms, on every target. They were taken for relative paths, so `T:\=/src/` matched nothing
   and the object kept the Windows path. It now has the same bytes as the object of a POSIX build, and runtime sources

@@ -4,7 +4,8 @@
 ;;; and `build/alien-lean --alien-s`:
 ;;;   1. `--emit-prelude` -> `AlienSModel.lean`, `--check` exact match + 1-byte drift rejection.
 ;;;   2. `--target aarch64-none` auto-forwarding `--isa-oracle aarch64` on AArch64 HAL quoted defs.
-;;;   3. `--standalone-leaves` multi-source extraction of the 4 portable runtime leaves.
+;;;   3. `--standalone-leaves` multi-source extraction of the 4 portable runtime leaves, plus
+;;;      `--slice-roots` extraction of the shipped mobile planners.
 ;;;   4. `--lean-exe` + `--import-prelude --verify-lean` (prints `[SKIP]` only if Lean 4.36.0 is absent).
 ;;;   5. Negative CLI rejections (`--opt`, `--no-typecheck`, `--strict-types`, hosted `--target`,
 ;;;      conflicting `--target`/`--isa-oracle`, sticky `--lean-out a --out b` alias, mutual exclusions).
@@ -137,6 +138,34 @@
              (s/contains txt "def rt_w1n_scan_dec_exp")))
       (aslt-verify-check-and-tamper "ExtractedRuntimeLeaves.lean" base out-p)
       (list (cons "standalone-leaves --verify-lean" base)))))
+
+;; Test 3b: `--slice-roots` forwards through build/alien and extracts the shipped mobile planners, while
+;; the default still rejects their raw-pointer neighbours.
+(def- test-slice-roots ((alien str) (dir str)) -> LeanChecks (!io !fs !exec)
+  (let* ((d (cat dir "/t3b_slice_roots"))
+         (out-p (cat d "/ExtractedMobileLeaves.lean"))
+         (srcs (list "--source" "lib/db_mobile/adm_store_leaf_s.aln"
+                     "--source" "lib/touch/am_ios_leaf_s.aln"
+                     "--roots" "adm_s_slot_plan,am_ios_s_grow_cap"))
+         (base (append (list alien "--lean" "--alien-s" "--slice-roots")
+                 (append srcs (list "--module" "AlienMobile.ExtractedLeaves" "--import-prelude"
+                                    "--out" out-p "--stats")))))
+    (sh/mkdir-p d)
+    (let* ((stdout (aslt-ok "slice-roots extracts the two shipped mobile planners" base))
+           (txt (read-file out-p)))
+      (aslt-check "sliced Lean holds both planners, the provenance line, and no raw-pointer neighbour"
+        (and (s/contains stdout "leaves=2")
+             (s/contains txt "PROVENANCE: --slice-roots")
+             (s/contains txt "def adm_s_slot_plan")
+             (s/contains txt "def am_ios_s_grow_cap")
+             (not (s/contains txt "am_ios_s_index_op"))))
+      (aslt-verify-check-and-tamper "ExtractedMobileLeaves.lean" base out-p)
+      (aslt-fail "default --roots still rejects raw-pointer neighbours" "(ptr ...) parameters are unsupported"
+        (append (list alien "--lean" "--alien-s") (append srcs (list "--import-prelude" "--out" (cat d "/no.lean")))))
+      (aslt-fail "reject --slice-roots without --roots" "requires --roots"
+        (list alien "--lean" "--alien-s" "--slice-roots" "--file" "lib/db_mobile/adm_store_leaf_s.aln"
+              "--out" (cat d "/no.lean")))
+      (list (cons "slice-roots --verify-lean" base)))))
 
 ;; Test 4: Negative CLI rejections on `build/alien --lean --alien-s` (flags, hosted targets, conflicts, sticky aliases).
 (def- test-negative-cli-rejections ((alien str) (dir str)) -> bool (!io !fs !exec)
@@ -515,11 +544,12 @@
          (c1 (test-prelude-passthrough alien dir))
          (c2 (test-a64-hal-passthrough alien dir))
          (c3 (test-standalone-runtime-leaves alien dir))
+         (c3b (test-slice-roots alien dir))
          (_n (test-negative-cli-rejections alien dir))
          (c5 (test-conformance-positive alien dir))
          (_c (test-conformance-negative alien dir))
          (c7 (test-div-linear-scaling alien dir))
-         (checks (append c1 (append c2 (append c3 (append c5 c7)))))
+         (checks (append c1 (append c2 (append c3 (append c3b (append c5 c7))))))
          (label "live Lean mutants of all four extracted modules")
          (suite (vec label (mutant-suite-argv o lean-bin) nil nil 900)))
     (if (null lean-bin)

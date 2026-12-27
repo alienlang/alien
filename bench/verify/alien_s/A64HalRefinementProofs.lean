@@ -532,18 +532,39 @@ private theorem and_or_absorb (x m : Word) : (x &&& m) ||| m = m := by
   apply BitVec.eq_of_getLsbD_eq; intro i hi; simp only [BitVec.getLsbD_and, BitVec.getLsbD_or]
   cases m.getLsbD i <;> simp
 
--- The three GICD_CTLR RWP poll loops have identical bodies.
-private theorem dist_loop1_eq {s : Type} : forall (f : Nat) (o : s -> IoOp -> Prod IoReply s) (g : Slice) (a b : Word)
-    (io : IoEnv s), hal_a64_gic_dist_enable_loop_1 f o g a b io = hal_a64_gic_dist_enable_loop_0 f o g a b io
-  | 0, _, _, _, _, _ => rfl
-  | f + 1, o, g, a, b, io => by
-    unfold hal_a64_gic_dist_enable_loop_1 hal_a64_gic_dist_enable_loop_0; simp only [dist_loop1_eq f]
+-- The two later GICD_CTLR RWP poll loops have the body of the first one. Each gets its own proof, because the loops
+-- agree on every answer but not on exhausted fuel once the mutation gate seals that answer behind an unknown.
+private theorem gic_dist_enable_loop1_clear_immediate {σ : Type} (f : Nat)
+    (oracle : σ → IoOp → IoReply × σ) (gicd : Slice) (io : IoEnv σ)
+    (hlen : 4 ≤ gicd.len.toInt) (halign : gicd.base.toNat % 4 = 0)
+    (hclr : (((oracle io.state (.mmioLoad gicd.base 4 0#64)).1.wordVal &&& 0xffffffff#64) &&& sWord 2147483648) = 0#64) :
+    let (raw, st') := oracle io.state (.mmioLoad gicd.base 4 0#64)
+    let val := raw.wordVal &&& 0xffffffff#64
+    hal_a64_gic_dist_enable_loop_1 (f + 2) oracle gicd 0#64 0#64 io =
+      SRes.ok (Flow.next (1#64, 0#64)) { state := st', events := io.events ++ [.mmioLoad gicd.base 4 0#64 val] } := by
+  unfold hal_a64_gic_dist_enable_loop_1
+  simp only [show BitVec.slt 0#64 (sWord 1000000) = true by decide, show (0#64 == sWord 0) = true from rfl,
+    Bool.and_self, Bool.not_true, Bool.false_eq_true, ite_false]
+  rw [show sWord 0 = 0#64 from rfl, mmioLoad4_aligned_step oracle gicd 0#64 io (inb4 0 (by decide) (by omega))
+    (.intro halign rfl)]
+  dsimp only []; rw [iteT (by rw [hclr]; rfl)]; unfold hal_a64_gic_dist_enable_loop_1
+  simp only [show (sWord 1 == sWord 0) = false from rfl, Bool.and_false, Bool.not_false, ite_true]; rfl
 
-private theorem dist_loop2_eq {s : Type} : forall (f : Nat) (o : s -> IoOp -> Prod IoReply s) (g : Slice) (a b : Word)
-    (io : IoEnv s), hal_a64_gic_dist_enable_loop_2 f o g a b io = hal_a64_gic_dist_enable_loop_0 f o g a b io
-  | 0, _, _, _, _, _ => rfl
-  | f + 1, o, g, a, b, io => by
-    unfold hal_a64_gic_dist_enable_loop_2 hal_a64_gic_dist_enable_loop_0; simp only [dist_loop2_eq f]
+private theorem gic_dist_enable_loop2_clear_immediate {σ : Type} (f : Nat)
+    (oracle : σ → IoOp → IoReply × σ) (gicd : Slice) (io : IoEnv σ)
+    (hlen : 4 ≤ gicd.len.toInt) (halign : gicd.base.toNat % 4 = 0)
+    (hclr : (((oracle io.state (.mmioLoad gicd.base 4 0#64)).1.wordVal &&& 0xffffffff#64) &&& sWord 2147483648) = 0#64) :
+    let (raw, st') := oracle io.state (.mmioLoad gicd.base 4 0#64)
+    let val := raw.wordVal &&& 0xffffffff#64
+    hal_a64_gic_dist_enable_loop_2 (f + 2) oracle gicd 0#64 0#64 io =
+      SRes.ok (Flow.next (1#64, 0#64)) { state := st', events := io.events ++ [.mmioLoad gicd.base 4 0#64 val] } := by
+  unfold hal_a64_gic_dist_enable_loop_2
+  simp only [show BitVec.slt 0#64 (sWord 1000000) = true by decide, show (0#64 == sWord 0) = true from rfl,
+    Bool.and_self, Bool.not_true, Bool.false_eq_true, ite_false]
+  rw [show sWord 0 = 0#64 from rfl, mmioLoad4_aligned_step oracle gicd 0#64 io (inb4 0 (by decide) (by omega))
+    (.intro halign rfl)]
+  dsimp only []; rw [iteT (by rw [hclr]; rfl)]; unfold hal_a64_gic_dist_enable_loop_2
+  simp only [show (sWord 1 == sWord 0) = false from rfl, Bool.and_false, Bool.not_false, ite_true]; rfl
 
 theorem gic_dist_enable_latch_exact_trace (gicd : Slice) (init_ctlr : Word) (events : List IoEvent)
     (hlen : 4 ≤ gicd.len.toInt) (halign : gicd.base.toNat % 4 = 0)
@@ -608,13 +629,13 @@ theorem gic_dist_enable_latch_exact_trace (gicd : Slice) (init_ctlr : Word) (eve
   rw [mask32_id v1 (by omega), ite_neg (by decide), mmioLoad4_aligned_step gicdLatchOracle gicd 0#64 _ hb ha]
   dsimp only [gicdLatchOracle, IoReply.wordVal]; rw [mask32_id v1 (by omega), hv1_7, ite_neg (by decide)]
   rw [mmioStore4_aligned_step gicdLatchOracle gicd 0#64 v2 _ hb ha (by omega)]; dsimp only [gicdLatchOracle]
-  rw [mask32_id v2 (by omega), hf, dist_loop1_eq, gic_dist_enable_loop0_clear_immediate (defaultFuel - 2)
+  rw [mask32_id v2 (by omega), hf, gic_dist_enable_loop1_clear_immediate (defaultFuel - 2)
     gicdLatchOracle gicd _ hlen halign (by exact hclr v2 hv2_lt)]
   dsimp only [gicdLatchOracle, IoReply.wordVal]
   rw [mask32_id v2 (by omega), ite_neg (by decide), mmioLoad4_aligned_step gicdLatchOracle gicd 0#64 _ hb ha]
   dsimp only [gicdLatchOracle, IoReply.wordVal]; rw [mask32_id v2 (by omega), hv2_16, hv2_7, ite_neg (by decide)]
   rw [mmioStore4_aligned_step gicdLatchOracle gicd 0#64 v3 _ hb ha (by omega)]; dsimp only [gicdLatchOracle]
-  rw [mask32_id v3 (by omega), hf, dist_loop2_eq, gic_dist_enable_loop0_clear_immediate (defaultFuel - 2)
+  rw [mask32_id v3 (by omega), hf, gic_dist_enable_loop2_clear_immediate (defaultFuel - 2)
     gicdLatchOracle gicd _ hlen halign (by exact hclr v3 hv3_lt)]
   dsimp only [gicdLatchOracle, IoReply.wordVal]
   rw [mask32_id v3 (by omega), ite_neg (by decide), mmioLoad4_aligned_step gicdLatchOracle gicd 0#64 _ hb ha]
@@ -742,7 +763,7 @@ theorem gic_dist_enable_readback2_mismatch {σ : Type} (gicd : Slice)
   rw [iteF (by change ((mkGicdTrace oracle gicd.base io.state).v1 &&& sWord 7 != 0#64) = false; rw [hok1]; rfl)]
   rw [mmioStore4_aligned_step oracle gicd 0#64 _ _ hb ha (or_lt_2pow32 _ _ (and_mask32_lt _) (by decide))]
   dsimp only []
-  rw [sFence_eq, dist_loop1_eq, gic_dist_enable_loop0_clear_immediate (defaultFuel - 2) oracle gicd _ hlen
+  rw [sFence_eq, gic_dist_enable_loop1_clear_immediate (defaultFuel - 2) oracle gicd _ hlen
     halign (by exact hrwp2)]
   dsimp only []; rw [ite_neg (by decide), mmioLoad4_aligned_step oracle gicd 0#64 _ hb ha]; dsimp only []
   rw [iteT (by
@@ -784,14 +805,14 @@ theorem gic_dist_enable_readback3_mismatch {σ : Type} (gicd : Slice)
   rw [iteF (by change ((mkGicdTrace oracle gicd.base io.state).v1 &&& sWord 7 != 0#64) = false; rw [hok1]; rfl)]
   rw [mmioStore4_aligned_step oracle gicd 0#64 _ _ hb ha (or_lt_2pow32 _ _ (and_mask32_lt _) (by decide))]
   dsimp only []
-  rw [sFence_eq, dist_loop1_eq, gic_dist_enable_loop0_clear_immediate (defaultFuel - 2) oracle gicd _ hlen
+  rw [sFence_eq, gic_dist_enable_loop1_clear_immediate (defaultFuel - 2) oracle gicd _ hlen
     halign (by exact hrwp2)]
   dsimp only []; rw [ite_neg (by decide), mmioLoad4_aligned_step oracle gicd 0#64 _ hb ha]; dsimp only []
   rw [iteF (by change (((mkGicdTrace oracle gicd.base io.state).v2 &&& sWord 16 != sWord 16) ||
       ((mkGicdTrace oracle gicd.base io.state).v2 &&& sWord 7 != 0#64)) = false; rw [hok2.1, hok2.2]; rfl)]
   rw [mmioStore4_aligned_step oracle gicd 0#64 _ _ hb ha (or_lt_2pow32 _ _ (and_mask32_lt _) (by decide))]
   dsimp only []
-  rw [sFence_eq, dist_loop2_eq, gic_dist_enable_loop0_clear_immediate (defaultFuel - 2) oracle gicd _ hlen
+  rw [sFence_eq, gic_dist_enable_loop2_clear_immediate (defaultFuel - 2) oracle gicd _ hlen
     halign (by exact hrwp3)]
   dsimp only []; rw [ite_neg (by decide), mmioLoad4_aligned_step oracle gicd 0#64 _ hb ha]; dsimp only []
   rw [iteT (by exact bne_iff_ne.mpr hbad3)]; simp only [List.append_assoc]; exact rfl
@@ -830,14 +851,14 @@ theorem gic_dist_enable_any_oracle_exact_trace {σ : Type} (gicd : Slice)
   rw [iteF (by change ((mkGicdTrace oracle gicd.base io.state).v1 &&& sWord 7 != 0#64) = false; rw [hok1]; rfl)]
   rw [mmioStore4_aligned_step oracle gicd 0#64 _ _ hb ha (or_lt_2pow32 _ _ (and_mask32_lt _) (by decide))]
   dsimp only []
-  rw [sFence_eq, dist_loop1_eq, gic_dist_enable_loop0_clear_immediate (defaultFuel - 2) oracle gicd _ hlen
+  rw [sFence_eq, gic_dist_enable_loop1_clear_immediate (defaultFuel - 2) oracle gicd _ hlen
     halign (by exact hrwp2)]
   dsimp only []; rw [ite_neg (by decide), mmioLoad4_aligned_step oracle gicd 0#64 _ hb ha]; dsimp only []
   rw [iteF (by change (((mkGicdTrace oracle gicd.base io.state).v2 &&& sWord 16 != sWord 16) ||
       ((mkGicdTrace oracle gicd.base io.state).v2 &&& sWord 7 != 0#64)) = false; rw [hok2.1, hok2.2]; rfl)]
   rw [mmioStore4_aligned_step oracle gicd 0#64 _ _ hb ha (or_lt_2pow32 _ _ (and_mask32_lt _) (by decide))]
   dsimp only []
-  rw [sFence_eq, dist_loop2_eq, gic_dist_enable_loop0_clear_immediate (defaultFuel - 2) oracle gicd _ hlen
+  rw [sFence_eq, gic_dist_enable_loop2_clear_immediate (defaultFuel - 2) oracle gicd _ hlen
     halign (by exact hrwp3)]
   dsimp only []; rw [ite_neg (by decide), mmioLoad4_aligned_step oracle gicd 0#64 _ hb ha]; dsimp only []
   rw [iteF (by change ((mkGicdTrace oracle gicd.base io.state).v3 &&& sWord 18 != sWord 18) = false; rw [hok3]; rfl)]

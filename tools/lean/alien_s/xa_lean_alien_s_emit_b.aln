@@ -784,6 +784,9 @@
                    (if uses-unchk
                      "-- PROVENANCE: --model-unchecked-as-checked enabled; at-unchecked modeled as checked Slice.load 1.\n"
                      "")
+                   (if (get-or cfg "slice-roots" nil)
+                     "-- PROVENANCE: --slice-roots enabled; every declaration was checked, and only the --roots closure was validated and extracted.\n"
+                     "")
                    "\n"
                    (if import-pre
                      (cat "import " pre-mod "\n\nnamespace " mod-name "\n\nopen " pre-mod "\n\n")
