@@ -1202,6 +1202,7 @@
          (q-flt (jm-comp "items[?k >= `0`].p")) (q-sum (jm-comp "sum(items[*].k)"))
          (q-ext (jm-comp "max(items[*].k)")) (q-ext-ast (jm-comp "max(items[*].k | @)"))
          (q-min (jm-comp "sort_by(items, &k)[0].k")) (q-cap (jm-comp-nodes "items[?k >= `0`].p" 3))
+         (q-min-general (jm-comp "(sort_by(items, &k)[0].k) || !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!`true`"))
          (mk-doc (lambda ((n i64) (sm i64)) -> jp/JVal (jobj! "items" (mk-filter-arr 0 n sm nil))))
          (mix-doc (pj "{'items':[{'k':10},{'k':2.5},{'k':2},{'k':10.5}]}"))
          (nan-doc (jobj! "items" (jarr! (jobj! "k" nan-v) (jobj! "k" (ji 1)))))
@@ -1249,10 +1250,15 @@
       (:all c-jeval
         (q-sum (pj "{'items':[{'k':144115188075855873},{'k':-144115188075855870}]}") (ji 3) "plan-sum-fx handles alternating +-(2^57+c) within fixnum range")
         (q-ext mix-doc (jf 10.5) "plan-ext int->float transition finds 10.5")
-        (q-min mix-doc (ji 2) "plan-minby int->float transition finds 2")
-        (q-min nan-doc2 (ji 1) "plan-minby NaN at index 1 bails cleanly to AST"))
+        (q-min mix-doc (ji 2) "plan-minby int->float transition finds 2"))
       (:ck (equal (jm/jmes-eval q-ext nan-doc) (jm/jmes-eval q-ext-ast nan-doc)) "plan-ext NaN matches AST fallback")
-      (:ck (match (jm/jmes-eval q-min nan-doc) ((res/Ok (jp/JFloat x)) (not (f64= x x))) (_ nil)) "plan-minby NaN at index 0 bails cleanly to AST"))))
+      (:ck (equal (jm/jmes-eval q-min nan-doc) (jm/jmes-eval q-min-general nan-doc))
+           "plan-minby falls back to the full sort for an unordered first key")
+      (:ck (match (jm/jmes-eval q-min-general nan-doc2)
+             ((res/Ok (jp/JFloat ref))
+              (match (jm/jmes-eval q-min nan-doc2) ((res/Ok (jp/JFloat got)) (and (not (f64= got got)) (not (f64= ref ref)))) (_ nil)))
+             (_ nil))
+           "plan-minby falls back to the full sort for an unordered second key"))))
 
 ;; Regression: maxSteps parity on additionalProperties:false and jsonschema fast-path edge cases.
 (def case-schema-fast-path-parity () -> str
@@ -1771,6 +1777,52 @@
       (:ck (string-eq-at (jq "length(a[*].x)" doc) 0 "!jmespath: invalid-type: length()")
            "the shared error is still invalid-type"))))
 
+;; Compares the direct and deep evaluations with the same budget for expr; the OR costs one step.
+(def- c-jmes-deep ((expr str) (doc jp/JVal) (steps i64) (want (res/Result jp/JVal str)) (fails Fails)) -> Fails
+  (let* ((untaken (cat (th/rep-strbuf "!" 40 (strbuf-new 40)) "`true`"))
+         (deep (jm/jmes-search-opts (cat "(" expr ") || " untaken) doc (jm-opts-steps (fx+ steps 1))))
+         (direct (jm/jmes-search-opts expr doc (jm-opts-steps steps))))
+    (ck (and (equal deep want) (equal direct deep))
+        (cat expr " at " (str steps) " steps: direct " (str direct) ", deep " (str deep) ", want " (str want)) fails)))
+
+;; Pipe length must visit the call and current nodes after finishing its projection or filter.
+(def case-jmes-length-pipe-budget () -> str
+  (let ((bad (pj "{'a':true}")) (empty (pj "{'a':[]}"))
+        (steps (res/Err "jmespath: evaluation exceeds max-steps"))
+        (type (res/Err "jmespath: invalid-type: length() argument 1 must be a string, an array or an object")))
+    (verdict! "jmes-length-pipe-budget"
+      (:all c-jmes-deep
+        ("a[*].x | length(@)" bad 3 steps)
+        ("a[*].x | length(@)" empty 3 steps)
+        ("a[?x].y | length(@)" bad 3 steps)
+        ("a[?x].y | length(@)" empty 3 steps)
+        ("a[*].x | length(@)" bad 5 type)
+        ("a[?x].y | length(@)" empty 5 (res/Ok (ji 0)))
+        ("a[*].[length(x)] | length(@)" bad 4 steps)
+        ("a[*].[length(x)] | length(@)" (pj "{'a':[{'x':true}]}") 6 type)
+        ("a[?x].[length(x)] | length(@)" (pj "{'a':[{'x':true}]}") 7 type)))))
+
+;; Aggregates see type errors and charge their own steps only after projection evaluation finishes.
+(def case-jmes-aggregate-projection-order () -> str
+  (let* ((late (pj "{'a':[{'x':'s'},{'x':true}]}"))
+         (type (res/Err "jmespath: invalid-type: length() argument 1 must be a string, an array or an object"))
+         (steps (res/Err "jmespath: evaluation exceeds max-steps"))
+         (str-a (th/rep-strbuf "a" 200 (strbuf-new 200)))
+         (str-b (th/rep-strbuf "b" 200 (strbuf-new 200)))
+         (long (jobj! "a" (jarr! (jobj! "x" (jt str-a)) (jobj! "x" (jt str-b))))))
+    (verdict! "jmes-aggregate-projection-order"
+      (:all c-jmes-deep
+        ("sum(a[*].[length(x)])" late 100 type)
+        ("max(a[*].[length(x)])" late 100 type)
+        ("min(a[*].[length(x)])" late 100 type)
+        ("sum(a[*].x)" (pj "{'a':[{'x':'a'},{'x':'b'}]}") 5 steps)
+        ("max(a[*].x)" (pj "{'a':[{'x':1},{'x':true}]}") 5
+         (res/Err "jmespath: invalid-type: max() argument 1 must be an array of numbers or an array of strings"))
+        ("max(a[*].x)" long 7 (res/Ok (jt str-b)))
+        ("min(a[*].x)" long 7 (res/Ok (jt str-a)))
+        ("sort_by(a, &x)[0]" (pj "{'a':true}") 3
+         (res/Err "jmespath: invalid-type: sort_by() argument 1 must be an array"))))))
+
 ;; Regression: abs() clears the sign of -0.0 instead of returning it unchanged.
 (def case-jmes-abs-negative-zero () -> str
   (verdict! "jmes-abs-negative-zero"
@@ -1790,4 +1842,5 @@
     case-const-enum-unique-step-budget case-dfa-forged-bounds case-utf8-error-clipping case-jmes-raw-escapes
     case-idn-alabel-validation case-type-array-and-jbig-nonneg case-diff-jbig-identity case-fast-path-parity
     case-schema-fast-path-parity case-patch-jmes-fast-path-parity case-bv-fast-parity case-r2-bounds-and-parity
-    case-r2-mutant-killers case-r3-seal case-r4-step-parity case-r5-seal case-wasi-h12 case-r3-collect-and-uri case-jmes-fusion-error-parity case-jmes-abs-negative-zero))
+    case-r2-mutant-killers case-r3-seal case-r4-step-parity case-r5-seal case-wasi-h12 case-r3-collect-and-uri case-jmes-fusion-error-parity
+    case-jmes-length-pipe-budget case-jmes-aggregate-projection-order case-jmes-abs-negative-zero))
