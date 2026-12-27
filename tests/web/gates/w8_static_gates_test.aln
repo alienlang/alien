@@ -55,7 +55,7 @@
 
 ;; Pre-Wave-8 modules that own their bounded monitors (the broker's per-subscriber and the SSE expiry monitors among them).
 (def- monitor-allowlist () -> (list str)
-  (list "lib/web/cache.aln" "lib/web/cache_attach.aln" "lib/web/data.aln" "lib/web/dev_host.aln" "lib/web/dev_reload.aln"
+  (list "lib/web/cache_mods/cache.aln" "lib/web/cache_mods/cache_attach.aln" "lib/web/data.aln" "lib/web/dev_host.aln" "lib/web/dev_reload.aln"
         "lib/web/h3_server.aln" "lib/web/live_acr.aln" "lib/web/proxy.aln" "lib/web/ratelimit.aln" "lib/web/rpc_net.aln"
         "lib/web/server.aln" "lib/web/tls_split.aln" "lib/web/webhook.aln" "lib/mvc/app.aln" "lib/mvc/job.aln" "lib/mvc/model.aln"
         "lib/mvc/ratelimit.aln" "lib/mvc/storage_active.aln" "lib/mvc/stream.aln" "lib/mvc/telemetry.aln"))
@@ -109,10 +109,10 @@
 
 ;; web.compress (response compression) never names brotli, zstd or web.compress_req (§3.2).
 (def- check-compress () -> bool !fs-ro
-  (let ((src (bytes-ascii-downcase (read-file "lib/web/compress.aln"))))
-    (and (chk "lib/web/compress.aln never names brotli" (not (has-p src "brotli")))
-         (chk "lib/web/compress.aln never names zstd" (not (has-p src "zstd")))
-         (chk "lib/web/compress.aln never names compress_req" (not (has-p src "compress_req"))))))
+  (let ((src (bytes-ascii-downcase (read-file "lib/web/compress_mods/compress.aln"))))
+    (and (chk "lib/web/compress_mods/compress.aln never names brotli" (not (has-p src "brotli")))
+         (chk "lib/web/compress_mods/compress.aln never names zstd" (not (has-p src "zstd")))
+         (chk "lib/web/compress_mods/compress.aln never names compress_req" (not (has-p src "compress_req"))))))
 
 ;; Zero U+2014 in every path of ps.
 (def- check-dashes ((ps (list str))) -> bool !fs-ro
