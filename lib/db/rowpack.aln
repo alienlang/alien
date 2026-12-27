@@ -43,12 +43,12 @@
   ;; Encoded byte size of one column value (tag included).
   (def- val-size ((v dbt/DbVal)) -> i64
     (match v
-      ((dbt/DbNull) 1)
       ((dbt/DbInt _) 9)
-      ((dbt/DbReal _) 9)
-      ((dbt/DbText s) (fx+ 5 (len s)))
+      ((dbt/DbText s) (fx+ 5 (string-length s)))
       ((dbt/DbBool _) 2)
-      ((dbt/DbBytes s) (fx+ 5 (len s)))))
+      ((dbt/DbNull) 1)
+      ((dbt/DbReal _) 9)
+      ((dbt/DbBytes s) (fx+ 5 (string-length s)))))
 
   ;; Total encoded size of vs[i..n) added to acc.
   (def- vals-size ((vs (vec dbt/DbVal)) (i i64) (n i64) (acc i64)) -> i64
@@ -58,34 +58,45 @@
   (def- push-offsets! ((sb !strbuf) (vs (vec dbt/DbVal)) (i i64) (n i64) (off i64)) -> !strbuf
     (if (fx>= i n) sb (push-offsets! (strbuf-push-u32! sb off) vs (fx+ i 1) n (fx+ off (val-size (vec-ref vs i))))))
 
+  ;; Append a text or bytes value: tag, u32 length, and payload.
+  (def- push-blob! ((sb !strbuf) (tag i64) (s str)) -> !strbuf
+    (strbuf-push-str! (strbuf-push-u32! (strbuf-push-byte! sb tag) (string-length s)) s))
+
   ;; Append one tagged column value.
   (def- push-val! ((sb !strbuf) (v dbt/DbVal)) -> !strbuf
     (match v
-      ((dbt/DbNull) (strbuf-push-byte! sb 0))
-      ((dbt/DbInt n) (strbuf-push-u64! (strbuf-push-byte! sb 1) n))
-      ((dbt/DbReal r) (strbuf-push-f64! (strbuf-push-byte! sb 2) r))
-      ((dbt/DbText s)
-       (let ((n (len s)))
-         (strbuf-push-str! (strbuf-push-u32! (strbuf-push-byte! sb 3) n) s)))
+      ((dbt/DbInt x) (strbuf-push-u64! (strbuf-push-byte! sb 1) x))
+      ((dbt/DbText s) (push-blob! sb 3 s))
       ((dbt/DbBool b) (strbuf-push-u16! sb (if b 260 4)))
-      ((dbt/DbBytes s)
-       (let ((n (len s)))
-         (strbuf-push-str! (strbuf-push-u32! (strbuf-push-byte! sb 5) n) s)))))
+      ((dbt/DbNull) (strbuf-push-byte! sb 0))
+      ((dbt/DbReal r) (strbuf-push-f64! (strbuf-push-byte! sb 2) r))
+      ((dbt/DbBytes s) (push-blob! sb 5 s))))
 
   ;; Append the values vs[i..n) in column order.
   (def- push-vals! ((sb !strbuf) (vs (vec dbt/DbVal)) (i i64) (n i64)) -> !strbuf
     (if (fx>= i n) sb (push-vals! (push-val! sb (vec-ref vs i)) vs (fx+ i 1) n)))
 
-  ;; Append one row (header, offset table, and values) at the builder's current length.
-  (def rowpack-push-row! ((sb !strbuf) (r dbt/DbRow)) -> !strbuf
+  ;; Append row r, using its precomputed size when sz is positive.
+  (def- push-sized-row! ((sb !strbuf) (r dbt/DbRow) (sz i64)) -> !strbuf
     (let* ((vs (dbt/dbrow-vals r)) (n (len vs)) (base (strbuf-len sb)) (hdr (fx+ 16 (fx* 4 n)))
-           (end (fx+ base (fx+ hdr (vals-size vs 0 n 0))))
+           (end (fx+ base (if (fx> sz 0) sz (vals-size vs 0 n hdr))))
            ((sb1 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u64! sb (dbt/dbrow-pk r)) n) end)))
       (push-vals! (push-offsets! sb1 vs 0 n (fx+ base hdr)) vs 0 n)))
+
+  ;; Encoded byte size of row r.
+  (def- row-size ((r dbt/DbRow)) -> i64
+    (let* ((vs (dbt/dbrow-vals r)) (n (len vs))) (vals-size vs 0 n (fx+ 16 (fx* 4 n)))))
+
+  ;; Append one row (header, offset table, and values) at the builder's current length.
+  (def rowpack-push-row! ((sb !strbuf) (r dbt/DbRow)) -> !strbuf (push-sized-row! sb r 0))
 
   ;; Append rows in list order.
   (def- push-rows-loop! ((sb !strbuf) (rs (list dbt/DbRow))) -> !strbuf
     (if (null rs) sb (push-rows-loop! (rowpack-push-row! sb (car rs)) (cdr rs))))
+
+  ;; Append the leading rows of rs whose sizes are listed in szs.
+  (def- push-sized-rows! ((sb !strbuf) (rs (list dbt/DbRow)) (szs (list i64))) -> !strbuf
+    (if (null szs) sb (push-sized-rows! (push-sized-row! sb (car rs) (car szs)) (cdr rs) (cdr szs))))
 
   ;; Append a u32 row count followed by every row of rs in order.
   (def rowpack-push-rows! ((sb !strbuf) (rs (list dbt/DbRow))) -> !strbuf
@@ -211,13 +222,15 @@
                        (read-vals-checked s p (fx+ i 1) n e end (vec-set v i dv)))))))
               (t nil)))))))
 
-  ;; Validate and decode the row at p into a fresh DbRow in one pass, returning Err on truncated or malformed bytes.
+  ;; Validate and decode the row at p into a fresh DbRow in one pass, returning Err on truncated or malformed bytes. A
+  ;; row claiming more than 32 columns must have a sound first offset before its value vector is allocated.
   (def rowpack-read-row ((s str) (p i64)) -> (res/Result dbt/DbRow str)
-    (let* ((end (rowpack-row-next s p)) (n (if (fx< end 0) 0 (rowpack-row-ncols s p))))
-      (if (fx< end 0)
-        (res/Err "rowpack: malformed row")
-        (let ((vs (read-vals-checked s p 0 n (fx+ (fx+ p 16) (fxshl n 2)) end (vec-make n (dbt/DbNull)))))
-          (if (null vs) (res/Err "rowpack: malformed row") (res/Ok (dbt/make-dbrow (rowpack-row-pk s p) vs)))))))
+    (let ((end (rowpack-row-next s p)))
+      (if (fx< end 0) (res/Err "rowpack: malformed row")
+        (let* ((n (bytes-u32-at s (fx+ p 8))) (lo (fx+ (fx+ p 16) (fxshl n 2)))
+               (vs (if (and (fx> n 32) (not (fx= (bytes-u32-at s (fx+ p 16)) lo))) nil
+                     (read-vals-checked s p 0 n lo end (vec-make n (dbt/DbNull))))))
+          (if (null vs) (res/Err "rowpack: malformed row") (res/Ok (dbt/make-dbrow (bytes-i64-at s p) vs)))))))
 
   ;; Decode k consecutive rows starting at p, prepending to acc and advancing p strictly on every row.
   (def- read-rows-loop ((s str) (p i64) (k i64) (acc (list dbt/DbRow))) -> (res/Result (pair (list dbt/DbRow) i64) str)
@@ -233,11 +246,15 @@
 
   ;; == 2. Chunked Transport Framing (Whole-Row Kind-2 & Whole-Group Kind-4) ==
 
+  ;; Append (i64 key, u32-counted rows) groups for the first n keys of ks into sb.
+  (def- push-k-groups! ((sb !strbuf) (g (map i64 (list dbt/DbRow))) (ks (list i64)) (n i64)) -> !strbuf
+    (if (fx<= n 0) sb
+      (let ((k (car ks)))
+        (push-k-groups! (rowpack-push-rows! (strbuf-push-u64! sb k) (get g k)) g (cdr ks) (fx- n 1)))))
+
   ;; Append (i64 key, u32-counted rows) groups for keys ks into sb.
   (def rowpack-pack-groups! ((sb !strbuf) (g (map i64 (list dbt/DbRow))) (ks (list i64))) -> !strbuf
-    (if (null ks) sb
-      (let ((k (car ks)))
-        (rowpack-pack-groups! (rowpack-push-rows! (strbuf-push-u64! sb k) (get-or g k nil)) g (cdr ks)))))
+    (push-k-groups! sb g ks (len ks)))
 
   ;; Decode k packed (i64 key, u32-counted rows) groups at p into acc, returning (acc . next-off).
   (def rowpack-unpack-groups ((s str) (p i64) (k i64) (acc (map i64 (list dbt/DbRow))))
@@ -245,155 +262,125 @@
     (cond
       ((fx<= k 0) (res/Ok (cons acc p)))
       ((not (rowpack-i64-ok s p)) (res/Err "rowpack: truncated packed group key"))
-      (t (match (rowpack-read-rows s (fx+ p 8))
-           ((res/Err m) (res/Err m))
-           ((res/Ok pr) (rowpack-unpack-groups s (cdr pr) (fx- k 1) (put acc (bytes-i64-at s p) (car pr))))))))
-
-  ;; Estimated encoded byte size of row r for chunk boundary packing.
-  (def- est-row-sz ((r dbt/DbRow)) -> i64
-    (let* ((vs (dbt/dbrow-vals r)) (n (len vs))) (fx+ (fx+ 16 (fx* 4 n)) (vals-size vs 0 n 0))))
+      (t (let ((key (bytes-i64-at s p)))
+           (match (rowpack-read-rows s (fx+ p 8))
+             ((res/Err m) (res/Err m))
+             ((res/Ok pr) (rowpack-unpack-groups s (cdr pr) (fx- k 1) (put acc key (car pr)))))))))
 
   ;; Sum byte lengths of chunk strings.
   (def- sum-chunk-lens ((cs (list str)) (acc i64)) -> i64
     (if (null cs) acc (sum-chunk-lens (cdr cs) (fx+ acc (len (car cs))))))
 
-  ;; Finalize one whole-row kind-2 chunk [u32=1, u8=2, u32=cnt, rows...].
-  (def- finish-row-chunk ((cnt i64) (rows-rev (list dbt/DbRow))) -> str
-    (let (((sb0 !strbuf) (strbuf-push-u32! (strbuf-push-byte! (strbuf-push-u32! (strbuf-new 4096) 1) 2) cnt)))
-      (strbuf-to-str (push-rows-loop! sb0 (reverse rows-rev)))))
+  ;; Builder holding one chunk header [u32=1, u8=kind, u32=cnt], sized for the chunk's exact sz bytes up to 64 MiB.
+  (def- chunk-head ((kind i64) (cnt i64) (sz i64)) -> !strbuf
+    (strbuf-push-u32! (strbuf-push-byte! (strbuf-push-u32! (strbuf-new (if (fx> sz 65536) 4096 sz)) 1) kind) cnt))
+
+  ;; Singleton 9-byte empty chunk result for kind-2 or kind-4 framing.
+  (def- empty-chunk ((kind i64)) -> (pair (list str) i64) (cons (list (strbuf-to-str (chunk-head kind 0 9))) 9))
+
+  ;; Finalize one whole-row kind-2 chunk [u32=1, u8=2, u32=cnt, rows...] of sz bytes from the first cnt rows of rs.
+  (def- finish-row-chunk ((cnt i64) (rs (list dbt/DbRow)) (szs-rev (list i64)) (sz i64)) -> str
+    (strbuf-to-str (push-sized-rows! (chunk-head 2 cnt sz) rs (reverse szs-rev))))
 
   ;; Pack rows into self-contained kind-2 whole-row chunks (<= max-b bytes each whenever a single row fits).
-  (def- pack-rows-chunks-loop ((rs (list dbt/DbRow)) (max-b i64) (cur-sz i64) (cur-cnt i64)
-                               (cur (list dbt/DbRow)) (acc (list str))) -> (list str)
+  (def- pack-rows-chunks-loop ((rs (list dbt/DbRow)) (max-b i64) (tot-b i64) (cur-sz i64) (cur-cnt i64)
+                               (cur (list dbt/DbRow)) (szs (list i64)) (acc (list str))) -> (pair (list str) i64)
     (if (null rs)
-      (if (fx= cur-cnt 0)
-        (if (null acc) (list (finish-row-chunk 0 nil)) (reverse acc))
-        (reverse (cons (finish-row-chunk cur-cnt cur) acc)))
-      (let* ((r (car rs)) (rsz (est-row-sz r)))
+      (cons (reverse (cons (finish-row-chunk cur-cnt cur szs cur-sz) acc)) (fx+ tot-b cur-sz))
+      (let ((rsz (row-size (car rs))))
         (if (and (fx> cur-cnt 0) (fx> (fx+ cur-sz rsz) max-b))
-          (pack-rows-chunks-loop (cdr rs) max-b (fx+ 9 rsz) 1 (list r) (cons (finish-row-chunk cur-cnt cur) acc))
-          (pack-rows-chunks-loop (cdr rs) max-b (fx+ cur-sz rsz) (fx+ cur-cnt 1) (cons r cur) acc)))))
+          (pack-rows-chunks-loop (cdr rs) max-b (fx+ tot-b cur-sz) (fx+ 9 rsz) 1 rs (list rsz)
+            (cons (finish-row-chunk cur-cnt cur szs cur-sz) acc))
+          (pack-rows-chunks-loop (cdr rs) max-b tot-b (fx+ cur-sz rsz) (fx+ cur-cnt 1) cur (cons rsz szs) acc)))))
 
   ;; Pack a row list into whole-row kind-2 chunks (<= max-b bytes each whenever individual rows fit), returning (chunks . bytes).
   (def rowpack-pack-rows-chunks ((rs (list dbt/DbRow)) (max-b i64)) -> (pair (list str) i64)
-    (let* ((mb (if (fx< max-b 64) 64 max-b)) (cs (pack-rows-chunks-loop rs mb 9 0 nil nil)))
-      (cons cs (sum-chunk-lens cs 0))))
+    (if (null rs) (empty-chunk 2)
+      (pack-rows-chunks-loop rs (if (fx< max-b 64) 64 max-b) 0 9 0 rs nil nil)))
 
   ;; Total encoded byte size of one (key, rows) group.
   (def- est-group-sz ((rs (list dbt/DbRow)) (acc i64)) -> i64
-    (if (null rs) acc (est-group-sz (cdr rs) (fx+ acc (est-row-sz (car rs))))))
+    (if (null rs) acc (est-group-sz (cdr rs) (fx+ acc (row-size (car rs))))))
 
-  ;; Finalize one whole-group kind-4 chunk [u32=1, u8=4, u32=ngroups, (i64 k, u32 nrows, rows...)...].
-  (def- finish-group-chunk ((g (map i64 (list dbt/DbRow))) (ks-rev (list i64)) (cnt i64)) -> str
-    (let (((sb0 !strbuf) (strbuf-push-u32! (strbuf-push-byte! (strbuf-push-u32! (strbuf-new 4096) 1) 4) cnt)))
-      (strbuf-to-str (rowpack-pack-groups! sb0 g (reverse ks-rev)))))
+  ;; Finalize one whole-group kind-4 chunk [u32=1, u8=4, u32=cnt, ...] of sz bytes from the first cnt keys of ks.
+  (def- finish-group-chunk ((g (map i64 (list dbt/DbRow))) (ks (list i64)) (cnt i64) (sz i64)) -> str
+    (strbuf-to-str (push-k-groups! (chunk-head 4 cnt sz) g ks cnt)))
 
   ;; Partition grouped rows g over keys ks into self-contained kind-4 whole-group chunks (<= max-b bytes each).
-  (def- pack-groups-chunks-loop ((g (map i64 (list dbt/DbRow))) (ks (list i64)) (max-b i64)
-                                 (cur-sz i64) (cur-cnt i64) (cur-ks (list i64)) (acc (list str))) -> (list str)
+  (def- pack-groups-chunks-loop ((g (map i64 (list dbt/DbRow))) (ks (list i64)) (max-b i64) (tot-b i64)
+                                 (cur-sz i64) (cur-cnt i64) (cur-ks (list i64)) (acc (list str))) -> (pair (list str) i64)
     (if (null ks)
-      (if (fx= cur-cnt 0)
-        (if (null acc) (list (finish-group-chunk g nil 0)) (reverse acc))
-        (reverse (cons (finish-group-chunk g cur-ks cur-cnt) acc)))
-      (let* ((k (car ks)) (gsz (est-group-sz (get-or g k nil) 12)))
+      (cons (reverse (cons (finish-group-chunk g cur-ks cur-cnt cur-sz) acc)) (fx+ tot-b cur-sz))
+      (let ((gsz (est-group-sz (get g (car ks)) 12)))
         (if (and (fx> cur-cnt 0) (fx> (fx+ cur-sz gsz) max-b))
-          (pack-groups-chunks-loop g (cdr ks) max-b (fx+ 9 gsz) 1 (list k) (cons (finish-group-chunk g cur-ks cur-cnt) acc))
-          (pack-groups-chunks-loop g (cdr ks) max-b (fx+ cur-sz gsz) (fx+ cur-cnt 1) (cons k cur-ks) acc)))))
+          (pack-groups-chunks-loop g (cdr ks) max-b (fx+ tot-b cur-sz) (fx+ 9 gsz) 1 ks
+            (cons (finish-group-chunk g cur-ks cur-cnt cur-sz) acc))
+          (pack-groups-chunks-loop g (cdr ks) max-b tot-b (fx+ cur-sz gsz) (fx+ cur-cnt 1) cur-ks acc)))))
 
   ;; Pack grouped rows g into whole-group kind-4 chunks (<= max-b bytes each whenever individual groups fit), returning (chunks . bytes).
   (def rowpack-pack-groups-chunks ((g (map i64 (list dbt/DbRow))) (max-b i64)) -> (pair (list str) i64)
-    (let* ((mb (if (fx< max-b 64) 64 max-b)) (cs (pack-groups-chunks-loop g (map-keys g) mb 9 0 nil nil)))
-      (cons cs (sum-chunk-lens cs 0))))
+    (let ((ks (map-keys g)))
+      (if (null ks) (empty-chunk 4)
+        (pack-groups-chunks-loop g ks (if (fx< max-b 64) 64 max-b) 0 9 0 ks nil))))
 
   ;; Pack rows into kind-2 chunks enforcing max-chunks and max-bytes BEFORE finalizing each chunk (zero oversized allocation).
   (def- pack-rows-bounded-loop ((rs (list dbt/DbRow)) (max-b i64) (max-c i64) (max-tot i64)
                                 (nchunks i64) (tot-b i64) (cur-sz i64) (cur-cnt i64)
-                                (cur (list dbt/DbRow)) (acc (list str))) -> (res/Result (pair (list str) i64) str)
+                                (cur (list dbt/DbRow)) (szs (list i64)) (acc (list str))) -> (res/Result (pair (list str) i64) str)
     (cond
-      ((fx> cur-sz (fx- max-tot tot-b)) (res/Err "rowpack: reply exceeds byte limit"))
       ((null rs)
-       (cond
-         ((fx= cur-cnt 0)
-          (if (null acc)
-            (if (or (fx< max-c 1) (fx< max-tot 9))
-              (res/Err "rowpack: reply exceeds chunk or byte limit")
-              (res/Ok (cons (list (finish-row-chunk 0 nil)) 9)))
-            (res/Ok (cons (reverse acc) tot-b))))
-         ((or (fx>= nchunks max-c) (fx> cur-sz (fx- max-tot tot-b)))
-          (res/Err "rowpack: reply exceeds chunk or byte limit"))
-         (t
-          (let ((c (finish-row-chunk cur-cnt cur)))
-            (if (fx> (len c) (fx- max-tot tot-b))
-              (res/Err "rowpack: reply exceeds byte limit")
-              (res/Ok (cons (reverse (cons c acc)) (fx+ tot-b (len c)))))))))
+       (if (fx>= nchunks max-c) (res/Err "rowpack: reply exceeds chunk or byte limit")
+         (res/Ok (cons (reverse (cons (finish-row-chunk cur-cnt cur szs cur-sz) acc)) (fx+ tot-b cur-sz)))))
       (t
-       (let* ((r (car rs)) (rsz (est-row-sz r)))
+       (let ((rsz (row-size (car rs))))
          (cond
            ((and (fx> cur-cnt 0) (fx> (fx+ cur-sz rsz) max-b))
-            (if (or (fx>= nchunks max-c) (fx> cur-sz (fx- max-tot tot-b)))
-              (res/Err "rowpack: reply exceeds chunk or byte limit")
-              (let* ((c (finish-row-chunk cur-cnt cur)) (clen (len c)))
-                (if (or (fx> clen (fx- max-tot tot-b)) (fx> (fx+ 9 rsz) (fx- max-tot (fx+ tot-b clen))))
-                  (res/Err "rowpack: reply exceeds byte limit")
-                  (pack-rows-bounded-loop (cdr rs) max-b max-c max-tot (fx+ nchunks 1) (fx+ tot-b clen)
-                    (fx+ 9 rsz) 1 (list r) (cons c acc))))))
-           ((fx> rsz (fx- (fx- max-tot tot-b) cur-sz))
-            (res/Err "rowpack: reply exceeds byte limit"))
-           (t
-            (pack-rows-bounded-loop (cdr rs) max-b max-c max-tot nchunks tot-b
-              (fx+ cur-sz rsz) (fx+ cur-cnt 1) (cons r cur) acc)))))))
+            (cond
+              ((fx>= nchunks max-c) (res/Err "rowpack: reply exceeds chunk or byte limit"))
+              ((fx> (fx+ 9 rsz) (fx- max-tot (fx+ tot-b cur-sz))) (res/Err "rowpack: reply exceeds byte limit"))
+              (t (pack-rows-bounded-loop (cdr rs) max-b max-c max-tot (fx+ nchunks 1) (fx+ tot-b cur-sz)
+                   (fx+ 9 rsz) 1 rs (list rsz) (cons (finish-row-chunk cur-cnt cur szs cur-sz) acc)))))
+           ((fx> rsz (fx- (fx- max-tot tot-b) cur-sz)) (res/Err "rowpack: reply exceeds byte limit"))
+           (t (pack-rows-bounded-loop (cdr rs) max-b max-c max-tot nchunks tot-b
+                (fx+ cur-sz rsz) (fx+ cur-cnt 1) cur (cons rsz szs) acc)))))))
 
   ;; Pack rows into kind-2 chunks enforcing max-chunks and max-total-bytes during packing, aborting early on overflow.
   (def rowpack-pack-rows-chunks-bounded ((rs (list dbt/DbRow)) (max-b i64) (max-chunks i64) (max-total-bytes i64))
       -> (res/Result (pair (list str) i64) str)
-    (if (or (fx<= max-chunks 0) (fx< max-total-bytes 9))
-      (res/Err "rowpack: reply exceeds chunk or byte limit")
-      (pack-rows-bounded-loop rs (if (fx< max-b 64) 64 max-b) max-chunks max-total-bytes 0 0 9 0 nil nil)))
+    (cond
+      ((or (fx<= max-chunks 0) (fx< max-total-bytes 9)) (res/Err "rowpack: reply exceeds chunk or byte limit"))
+      ((null rs) (res/Ok (empty-chunk 2)))
+      (t (pack-rows-bounded-loop rs (if (fx< max-b 64) 64 max-b) max-chunks max-total-bytes 0 0 9 0 rs nil nil))))
 
   ;; Pack grouped rows into kind-4 chunks enforcing max-chunks and max-bytes BEFORE finalizing each chunk.
   (def- pack-groups-bounded-loop ((g (map i64 (list dbt/DbRow))) (ks (list i64)) (max-b i64) (max-c i64)
                                   (max-tot i64) (nchunks i64) (tot-b i64) (cur-sz i64) (cur-cnt i64)
                                   (cur-ks (list i64)) (acc (list str))) -> (res/Result (pair (list str) i64) str)
     (cond
-      ((fx> cur-sz (fx- max-tot tot-b)) (res/Err "rowpack: reply exceeds byte limit"))
       ((null ks)
-       (cond
-         ((fx= cur-cnt 0)
-          (if (null acc)
-            (if (or (fx< max-c 1) (fx< max-tot 9))
-              (res/Err "rowpack: reply exceeds chunk or byte limit")
-              (res/Ok (cons (list (finish-group-chunk g nil 0)) 9)))
-            (res/Ok (cons (reverse acc) tot-b))))
-         ((or (fx>= nchunks max-c) (fx> cur-sz (fx- max-tot tot-b)))
-          (res/Err "rowpack: reply exceeds chunk or byte limit"))
-         (t
-          (let ((c (finish-group-chunk g cur-ks cur-cnt)))
-            (if (fx> (len c) (fx- max-tot tot-b))
-              (res/Err "rowpack: reply exceeds byte limit")
-              (res/Ok (cons (reverse (cons c acc)) (fx+ tot-b (len c)))))))))
+       (if (fx>= nchunks max-c) (res/Err "rowpack: reply exceeds chunk or byte limit")
+         (res/Ok (cons (reverse (cons (finish-group-chunk g cur-ks cur-cnt cur-sz) acc)) (fx+ tot-b cur-sz)))))
       (t
-       (let* ((k (car ks)) (gsz (est-group-sz (get-or g k nil) 12)))
+       (let ((gsz (est-group-sz (get g (car ks)) 12)))
          (cond
            ((and (fx> cur-cnt 0) (fx> (fx+ cur-sz gsz) max-b))
-            (if (or (fx>= nchunks max-c) (fx> cur-sz (fx- max-tot tot-b)))
-              (res/Err "rowpack: reply exceeds chunk or byte limit")
-              (let* ((c (finish-group-chunk g cur-ks cur-cnt)) (clen (len c)))
-                (if (or (fx> clen (fx- max-tot tot-b)) (fx> (fx+ 9 gsz) (fx- max-tot (fx+ tot-b clen))))
-                  (res/Err "rowpack: reply exceeds byte limit")
-                  (pack-groups-bounded-loop g (cdr ks) max-b max-c max-tot (fx+ nchunks 1) (fx+ tot-b clen)
-                    (fx+ 9 gsz) 1 (list k) (cons c acc))))))
-           ((fx> gsz (fx- (fx- max-tot tot-b) cur-sz))
-            (res/Err "rowpack: reply exceeds byte limit"))
-           (t
-            (pack-groups-bounded-loop g (cdr ks) max-b max-c max-tot nchunks tot-b
-              (fx+ cur-sz gsz) (fx+ cur-cnt 1) (cons k cur-ks) acc)))))))
+            (cond
+              ((fx>= nchunks max-c) (res/Err "rowpack: reply exceeds chunk or byte limit"))
+              ((fx> (fx+ 9 gsz) (fx- max-tot (fx+ tot-b cur-sz))) (res/Err "rowpack: reply exceeds byte limit"))
+              (t (pack-groups-bounded-loop g (cdr ks) max-b max-c max-tot (fx+ nchunks 1) (fx+ tot-b cur-sz)
+                   (fx+ 9 gsz) 1 ks (cons (finish-group-chunk g cur-ks cur-cnt cur-sz) acc)))))
+           ((fx> gsz (fx- (fx- max-tot tot-b) cur-sz)) (res/Err "rowpack: reply exceeds byte limit"))
+           (t (pack-groups-bounded-loop g (cdr ks) max-b max-c max-tot nchunks tot-b
+                (fx+ cur-sz gsz) (fx+ cur-cnt 1) cur-ks acc)))))))
 
   ;; Pack grouped rows g into kind-4 chunks enforcing max-chunks and max-total-bytes during packing, aborting early on overflow.
   (def rowpack-pack-groups-chunks-bounded ((g (map i64 (list dbt/DbRow))) (max-b i64) (max-chunks i64) (max-total-bytes i64))
       -> (res/Result (pair (list str) i64) str)
     (if (or (fx<= max-chunks 0) (fx< max-total-bytes 9))
       (res/Err "rowpack: reply exceeds chunk or byte limit")
-      (pack-groups-bounded-loop g (map-keys g) (if (fx< max-b 64) 64 max-b) max-chunks max-total-bytes 0 0 9 0 nil nil)))
+      (let ((ks (map-keys g)))
+        (if (null ks) (res/Ok (empty-chunk 4))
+          (pack-groups-bounded-loop g ks (if (fx< max-b 64) 64 max-b) max-chunks max-total-bytes 0 0 9 0 ks nil)))))
 
   ;; True iff chunk s starts with a valid kind-2 whole-row header [u32=1, u8=2, u32=count].
   (def rowpack-chunk-kind2-p ((s str)) -> bool (and (fx>= (len s) 9) (fx= (bytes-u32-at s 0) 1) (fx= (byte s 4) 2)))

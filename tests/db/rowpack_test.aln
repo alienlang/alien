@@ -1,0 +1,265 @@
+;;; tests/db/rowpack_test.aln -- db.rowpack row, chunk and group codec against an independent reference codec
+;;; Run with: build/alien --strict-types --caps none --lib-dir lib [-O1|-O2|--gc-size 65536] --file tests/db/rowpack_test.aln --run main
+;;; 1. A row holding every value type encodes to fixed golden bytes, also at a nonzero builder offset.
+;;; 2. Seeded rows and groups (0 to 40 columns, fixnum limits, -0.0, inf, NaN, empty and NUL-bearing payloads) encode and
+;;;    chunk exactly like a reference that concatenates fields and closes a chunk only when the next item overflows it.
+;;; 3. The bounded packers return the same chunks, or an error exactly when the chunk or byte limit is exceeded.
+;;; 4. rowpack-read-row accepts exactly what a forward reference decoder accepts, with equal values, over every
+;;;    single-byte change of the golden row, a zero-column row, a repeated-offset row and a row of 33 nulls, every
+;;;    truncation of the first three, and each value type with stray bytes before or after it. Offsets outside the
+;;;    string, and a column that starts at the row end, are malformed too.
+;;; 5. Packed rows and groups decode back to their inputs; truncated inputs are rejected.
+
+(import result :as res)
+(import db.types :as dt)
+(import db.rowpack :as rp)
+
+;; Stop with the case name unless ok holds.
+(def- need ((name str) (ok bool)) -> i64 (if ok 1 (error (cat "rowpack mismatch: " name))))
+
+;; == Reference codec ==
+
+;; Eight little-endian bytes of fixnum n.
+(def- ref-i64 ((n i64)) -> str (cat (bytes-u32 (fxand n 4294967295)) (bytes-u32 (fxand (fxshr n 32) 4294967295))))
+
+;; Reference bytes of one column value.
+(def- ref-val ((v dt/DbVal)) -> str
+  (match v
+    ((dt/DbNull) (bytes-byte 0))
+    ((dt/DbInt n) (cat (bytes-byte 1) (ref-i64 n)))
+    ((dt/DbReal r) (cat (bytes-byte 2) (strbuf-to-str (strbuf-push-f64! (strbuf-new 8) r))))
+    ((dt/DbText s) (cat (bytes-byte 3) (bytes-u32 (len s)) s))
+    ((dt/DbBool b) (cat (bytes-byte 4) (bytes-byte (if b 1 0))))
+    ((dt/DbBytes s) (cat (bytes-byte 5) (bytes-u32 (len s)) s))))
+
+;; Reference (offset table . value bytes) of vs[i..n), the next value starting at off.
+(def- ref-vals ((vs (vec dt/DbVal)) (i i64) (off i64) (tbl str) (body str)) -> (pair str str)
+  (if (fx>= i (len vs)) (cons tbl body)
+    (let ((b (ref-val (at vs i)))) (ref-vals vs (fx+ i 1) (fx+ off (len b)) (cat tbl (bytes-u32 off)) (cat body b)))))
+
+;; Reference bytes of row r starting at absolute offset base.
+(def- ref-row ((r dt/DbRow) (base i64)) -> str
+  (let* ((vs (dt/dbrow-vals r)) (n (len vs)) (vb (fx+ base (fx+ 16 (fx* 4 n)))) (pr (ref-vals vs 0 vb "" "")))
+    (cat (ref-i64 (dt/dbrow-pk r)) (bytes-u32 n) (bytes-u32 (fx+ vb (len (cdr pr)))) (car pr) (cdr pr))))
+
+;; Reference bytes of rows rs appended to acc.
+(def- ref-rows ((rs (list dt/DbRow)) (acc str)) -> str
+  (if (null rs) acc (ref-rows (cdr rs) (cat acc (ref-row (car rs) (len acc))))))
+
+;; Forward reference decode of columns i..n of s, whose next value must start at cur; nil on any malformed column.
+(def- ref-dec ((s str) (i i64) (n i64) (cur i64) (end i64) (acc (list dt/DbVal))) -> (? (vec dt/DbVal))
+  (cond
+    ((fx>= i n) (if (fx= cur end) (apply vec (reverse acc)) nil))
+    ((or (not (fx= (bytes-u32-at s (fx+ 16 (fx* 4 i))) cur)) (fx>= cur end))
+     nil)
+    (t
+     (let* ((tag (byte s cur)) (room (fx- end cur))
+            (sz (cond
+                  ((fx= tag 0) 1)
+                  ((or (fx= tag 1) (fx= tag 2)) 9)
+                  ((fx= tag 4) 2)
+                  ((and (or (fx= tag 3) (fx= tag 5)) (fx>= room 5)) (fx+ 5 (bytes-u32-at s (fx+ cur 1))))
+                  (t 999999999)))
+            (nxt (fx+ cur sz)))
+       (cond
+         ((fx> sz room) nil)
+         ((fx= tag 0) (ref-dec s (fx+ i 1) n nxt end (cons (dt/DbNull) acc)))
+         ((fx= tag 1)
+          (if (rp/rowpack-i64-ok s (fx+ cur 1)) (ref-dec s (fx+ i 1) n nxt end (cons (dt/DbInt (bytes-i64-at s (fx+ cur 1))) acc)) nil))
+         ((fx= tag 2) (ref-dec s (fx+ i 1) n nxt end (cons (dt/DbReal (bytes-f64-at s (fx+ cur 1))) acc)))
+         ((fx= tag 3) (ref-dec s (fx+ i 1) n nxt end (cons (dt/DbText (sub s (fx+ cur 5) nxt)) acc)))
+         ((fx= tag 5) (ref-dec s (fx+ i 1) n nxt end (cons (dt/DbBytes (sub s (fx+ cur 5) nxt)) acc)))
+         ((fx> (byte s (fx+ cur 1)) 1) nil)
+         (t (ref-dec s (fx+ i 1) n nxt end (cons (dt/DbBool (fx= (byte s (fx+ cur 1)) 1)) acc))))))))
+
+;; Reference decode of the row at offset 0 of s, re-encoded as bytes, or "" when malformed.
+(def- ref-read ((s str)) -> str
+  (if (or (fx< (len s) 16) (not (rp/rowpack-i64-ok s 0))) ""
+    (let* ((n (bytes-u32-at s 8)) (end (bytes-u32-at s 12)) (vb (fx+ 16 (fx* 4 n))))
+      (if (or (fx> end (len s)) (fx> vb end)) ""
+        (let ((vs (ref-dec s 0 n vb end nil))) (if (null vs) "" (ref-row (dt/make-dbrow (bytes-i64-at s 0) vs) 0)))))))
+
+;; Compare rowpack-read-row with the reference on the row at offset 0 of s.
+(def- check-read ((s str)) -> i64
+  (need "read-row"
+    (equal (ref-read s)
+           (match (rp/rowpack-read-row s 0) ((res/Ok r) (ref-row r 0)) ((res/Err m) (if (equal m "rowpack: malformed row") "" m))))))
+
+;; Try all 256 values of every byte of s.
+(def- every-byte ((s str) (o i64) (b i64) (cnt i64)) -> i64
+  (cond
+    ((fx>= o (len s)) cnt)
+    ((fx> b 255) (every-byte s (fx+ o 1) 0 cnt))
+    (t (every-byte s o (fx+ b 1) (fx+ cnt (check-read (cat (sub s 0 o) (bytes-byte b) (sub s (fx+ o 1) (len s)))))))))
+
+;; Try every prefix of s, and s with trailing bytes.
+(def- every-cut ((s str) (n i64) (cnt i64)) -> i64
+  (if (fx< n 0) (fx+ cnt (check-read (cat s "xy"))) (every-cut s (fx- n 1) (fx+ cnt (check-read (sub s 0 n))))))
+
+;; == Seeded inputs ==
+
+;; Next state of the seeded generator.
+(def- nxt-seed ((s i64)) -> i64 (fxand (fx+ (fx* s 1103515245) 12345) 1073741823))
+
+;; Seeded value in [0, n).
+(def- pick ((s i64) (n i64)) -> i64 (fxmod (fxshr s 7) n))
+
+;; Seeded column value covering every type and its edge payloads.
+(def- gen-val ((s i64)) -> dt/DbVal
+  (case (pick s 14)
+    (0 (dt/DbNull)) (1 (dt/DbInt (dt/DB-I61-MAX))) (2 (dt/DbInt (dt/DB-I61-MIN))) (3 (dt/DbInt (fx- s 500000000)))
+    (4 (dt/DbReal -0.0)) (5 (dt/DbReal (f64/ 1.0 0.0))) (6 (dt/DbReal (f64- (f64/ 1.0 0.0) (f64/ 1.0 0.0))))
+    (7 (dt/DbText "")) (8 (dt/DbText (sub "abcdefghijklmnopqrstuvwxyz012345" 0 (pick (nxt-seed s) 33)))) (9 (dt/DbText "a\nb"))
+    (10 (dt/DbBool t)) (11 (dt/DbBool nil)) (12 (dt/DbBytes (bytes-u32 0))) (else (dt/DbBytes ""))))
+
+;; Seeded list of n column values.
+(def- gen-vals ((n i64) (s i64) (acc (list dt/DbVal))) -> (list dt/DbVal)
+  (if (fx<= n 0) acc (gen-vals (fx- n 1) (nxt-seed (fx+ s 7)) (cons (gen-val s) acc))))
+
+;; Seeded list of n rows, one in eight of them wide.
+(def- gen-rows ((n i64) (s i64) (acc (list dt/DbRow))) -> (list dt/DbRow)
+  (if (fx<= n 0) acc
+    (let ((cols (pick s (if (fx= (fxand s 7) 0) 41 7))))
+      (gen-rows (fx- n 1) (nxt-seed (fx+ s 3)) (cons (dt/make-dbrow (fx- s 9999) (apply vec (gen-vals cols (nxt-seed s) nil))) acc)))))
+
+;; Seeded map of n groups, some without rows.
+(def- gen-groups ((n i64) (s i64) (m (map i64 (list dt/DbRow)))) -> (map i64 (list dt/DbRow))
+  (if (fx<= n 0) m (gen-groups (fx- n 1) (nxt-seed (fx+ s 5)) (put m (fx- (pick s 900) 450) (gen-rows (pick s 4) s nil)))))
+
+;; == Chunk references ==
+
+;; One chunk item: a single row, or a group key with its rows.
+(type item (pair i64 (list dt/DbRow)))
+
+;; Append item it of chunk kind to the chunk bytes b.
+(def- ref-item ((kind i64) (b str) (it item)) -> str
+  (if (fx= kind 2) (ref-rows (cdr it) b) (ref-rows (cdr it) (cat b (ref-i64 (car it)) (bytes-u32 (len (cdr it)))))))
+
+;; Chunk bytes holding cnt items whose encoding, after a 9-byte header, is the tail of b.
+(def- ref-close ((kind i64) (cnt i64) (b str)) -> str
+  (cat (bytes-u32 1) (bytes-byte kind) (bytes-u32 cnt) (sub b 9 (len b))))
+
+;; Greedy reference chunking of items its at mb bytes per chunk; b is the open chunk of cnt items.
+(def- ref-chunks ((kind i64) (its (list item)) (mb i64) (b str) (cnt i64) (acc (list str))) -> (list str)
+  (if (null its)
+    (if (and (fx= cnt 0) (not (null acc))) (reverse acc) (reverse (cons (ref-close kind cnt b) acc)))
+    (let ((b2 (ref-item kind b (car its))))
+      (if (and (fx> cnt 0) (fx> (len b2) mb))
+        (ref-chunks kind (cdr its) mb (ref-item kind "123456789" (car its)) 1 (cons (ref-close kind cnt b) acc))
+        (ref-chunks kind (cdr its) mb b2 (fx+ cnt 1) acc)))))
+
+;; Rows as single-row items.
+(def- row-items ((rs (list dt/DbRow)) (acc (list item))) -> (list item)
+  (if (null rs) (reverse acc) (row-items (cdr rs) (cons (cons 0 (list (car rs))) acc))))
+
+;; Groups of g as items in key order ks.
+(def- group-items ((g (map i64 (list dt/DbRow))) (ks (list i64)) (acc (list item))) -> (list item)
+  (if (null ks) (reverse acc) (group-items g (cdr ks) (cons (cons (car ks) (get g (car ks))) acc))))
+
+;; Sum of chunk lengths.
+(def- total ((cs (list str)) (n i64)) -> i64 (if (null cs) n (total (cdr cs) (fx+ n (len (car cs))))))
+
+;; Check one bounded packer result against the expected chunks cs under limits mc and mt.
+(def- check-bounded ((name str) (got (res/Result (pair (list str) i64) str)) (cs (list str)) (mc i64) (mt i64)) -> i64
+  (let ((fits (and (fx<= (len cs) mc) (fx<= (total cs 0) mt))))
+    (match got
+      ((res/Ok pr) (need name (and fits (equal (car pr) cs) (fx= (cdr pr) (total cs 0)))))
+      ((res/Err m)
+       (need name
+         (and (not fits)
+              (if (or (fx<= mc 0) (fx< mt 9))
+                (equal m "rowpack: reply exceeds chunk or byte limit")
+                (or (equal m "rowpack: reply exceeds chunk or byte limit")
+                    (equal m "rowpack: reply exceeds byte limit")))))))))
+
+;; Decoded rows re-encoded by the reference, or the error text.
+(def- reread ((r (res/Result (pair (list dt/DbRow) i64) str))) -> str
+  (match r ((res/Ok pr) (ref-rows (car pr) (bytes-u32 (len (car pr))))) ((res/Err m) m)))
+
+;; One seeded round over rows, groups, chunk sizes and limits.
+(def- run-round ((s i64)) -> i64
+  (let* ((s1 (nxt-seed s)) (s2 (nxt-seed s1)) (rs (gen-rows (pick s 12) s1 nil)) (g (gen-groups (pick s1 6) s2 (map)))
+         (ks (map-keys g)) (mb (at (vec 64 100 300 3840) (pick s2 4))) (rcs (ref-chunks 2 (row-items rs nil) mb "123456789" 0 nil))
+         (gcs (ref-chunks 4 (group-items g ks nil) mb "123456789" 0 nil))
+         (mc (at (vec 1 2 5 1000) (pick (nxt-seed s2) 4))) (mt (at (vec 9 400 2000 1000000) (pick (nxt-seed (fx+ s2 1)) 4)))
+         (enc (ref-rows rs (bytes-u32 (len rs)))) (pre "prefix!")
+         (genc (strbuf-to-str (rp/rowpack-pack-groups! (strbuf-new 8) g (cons 5000 ks)))))
+    (+ (need "push-rows" (equal (strbuf-to-str (rp/rowpack-push-rows! (strbuf-new 1) rs)) enc))
+       (need "push-rows at an offset"
+         (equal (strbuf-to-str (rp/rowpack-push-rows! (strbuf-push-str! (strbuf-new 1) pre) rs)) (ref-rows rs (cat pre (bytes-u32 (len rs))))))
+       (need "row chunks" (equal (rp/rowpack-pack-rows-chunks rs mb) (cons rcs (total rcs 0))))
+       (need "group chunks" (equal (rp/rowpack-pack-groups-chunks g mb) (cons gcs (total gcs 0))))
+       (check-bounded "bounded row chunks" (rp/rowpack-pack-rows-chunks-bounded rs mb mc mt) rcs mc mt)
+       (check-bounded "bounded group chunks" (rp/rowpack-pack-groups-chunks-bounded g mb mc mt) gcs mc mt)
+       (need "read-rows" (equal (reread (rp/rowpack-read-rows enc 0)) enc))
+       (need "read-rows cut" (match (rp/rowpack-read-rows (sub enc 0 (fx- (len enc) 1)) 0) ((res/Ok _) nil) ((res/Err _) t)))
+       (match (rp/rowpack-unpack-groups genc 0 (fx+ (len ks) 1) (map))
+         ((res/Err m) (error m))
+         ((res/Ok pr)
+          (need "unpack-groups"
+            (and (fx= (cdr pr) (len genc)) (has (car pr) 5000)
+                 (equal genc (strbuf-to-str (rp/rowpack-pack-groups! (strbuf-new 8) (car pr) (cons 5000 ks)))))))))))
+
+;; Run k seeded rounds.
+(def- rounds ((k i64) (s i64) (cnt i64)) -> i64 (if (fx<= k 0) cnt (rounds (fx- k 1) (nxt-seed (fx+ s 11)) (fx+ cnt (run-round s)))))
+
+;; Row with one value of every type.
+(def- all-types () -> dt/DbRow
+  (dt/make-dbrow -2 (vec (dt/DbInt -2) (dt/DbNull) (dt/DbReal 1.5) (dt/DbText "ab") (dt/DbBool t) (dt/DbBytes "c") (dt/DbBool nil))))
+
+;; Row of value v and a DbNull with lead stray zero bytes before v and gap of them after it (at most four each).
+(def- gap-row ((v dt/DbVal) (lead i64) (gap i64)) -> str
+  (let* ((b (ref-val v)) (z (bytes-u32 0)) (o0 (fx+ 24 lead)) (o1 (fx+ o0 (fx+ (len b) gap))))
+    (cat (ref-i64 1) (bytes-u32 2) (bytes-u32 (fx+ o1 1)) (bytes-u32 o0) (bytes-u32 o1) (sub z 0 lead) b (sub z 0 gap) (bytes-byte 0))))
+
+;; Check vs[i..] placed next to no stray byte, one before, one after, and both.
+(def- every-gap ((vs (vec dt/DbVal)) (i i64) (cnt i64)) -> i64
+  (if (fx>= i (len vs)) cnt
+    (let ((v (at vs i)))
+      (every-gap vs (fx+ i 1)
+        (+ cnt (check-read (gap-row v 0 0)) (check-read (gap-row v 1 0)) (check-read (gap-row v 0 1)) (check-read (gap-row v 1 1)))))))
+
+;; Count offsets p..hi, all outside a sound row header of s, where rowpack-read-row reports a malformed row.
+(def- every-bad-offset ((s str) (p i64) (hi i64) (cnt i64)) -> i64
+  (if (fx> p hi) cnt
+    (every-bad-offset s (fx+ p 1) hi
+      (fx+ cnt (match (rp/rowpack-read-row s p) ((res/Ok _) 0) ((res/Err m) (need "offset" (equal m "rowpack: malformed row"))))))))
+
+;; Value of the hex digit at offset i of s.
+(def- nib ((s str) (i i64)) -> i64 (let ((b (byte s i))) (if (fx< b 58) (fx- b 48) (fx- b 87))))
+
+;; Bytes named by the hex digit pairs s[i..], ignoring spaces.
+(def- unhex ((s str) (i i64) (acc str)) -> str
+  (cond
+    ((fx>= i (len s)) acc)
+    ((fx= (byte s i) 32) (unhex s (fx+ i 1) acc))
+    (t (unhex s (fx+ i 2) (cat acc (bytes-byte (fx+ (fx* 16 (nib s i)) (nib s (fx+ i 1)))))))))
+
+;; Golden bytes of all-types at offset 0: pk, column count, end, seven offsets, then the tagged values.
+(def- golden () -> str
+  (unhex (cat "feffffffffffffff 07000000 50000000 2c000000 35000000 36000000 3f000000 46000000 48000000 4e000000 "
+              "01feffffffffffffff 00 02000000000000f83f 03020000006162 0401 050100000063 0400") 0 ""))
+
+;; Check empty-input fast paths and limit-before-empty precedence on all four public chunk packers.
+(def- check-empty-packers () -> i64
+  (let ((e2 (list (ref-close 2 0 "123456789"))) (e4 (list (ref-close 4 0 "123456789"))) (eg (map)))
+    (+ (need "empty row chunks" (equal (rp/rowpack-pack-rows-chunks nil 64) (cons e2 9)))
+       (need "empty group chunks" (equal (rp/rowpack-pack-groups-chunks eg 64) (cons e4 9)))
+       (check-bounded "empty bounded row ok" (rp/rowpack-pack-rows-chunks-bounded nil 64 1 9) e2 1 9)
+       (check-bounded "empty bounded row mc=0" (rp/rowpack-pack-rows-chunks-bounded nil 64 0 9) e2 0 9)
+       (check-bounded "empty bounded row mt=8" (rp/rowpack-pack-rows-chunks-bounded nil 64 1 8) e2 1 8)
+       (check-bounded "empty bounded grp ok" (rp/rowpack-pack-groups-chunks-bounded eg 64 1 9) e4 1 9)
+       (check-bounded "empty bounded grp mc=0" (rp/rowpack-pack-groups-chunks-bounded eg 64 0 9) e4 0 9)
+       (check-bounded "empty bounded grp mt=8" (rp/rowpack-pack-groups-chunks-bounded eg 64 1 8) e4 1 8))))
+
+;; Run every check and return 0, or 1 when the number of checks differs; the first mismatch stops with its name.
+(def main () -> i64
+  (let* ((gold (golden)) (none (ref-row (dt/make-dbrow 1 (vec)) 0)) (nulls (ref-row (dt/make-dbrow 2 (vec-make 33 (dt/DbNull))) 0))
+         (twice (cat (sub gold 0 20) (sub gold 16 20) (sub gold 24 (len gold))))
+         (n (+ (need "golden" (equal (strbuf-to-str (rp/rowpack-push-row! (strbuf-new 0) (all-types))) gold))
+               (check-empty-packers)
+               (every-byte gold 0 0 0) (every-byte none 0 0 0) (every-byte twice 0 0 0) (every-byte nulls 0 0 0)
+               (every-cut gold (len gold) 0) (every-cut none (len none) 0) (every-cut twice (len twice) 0)
+               (every-gap (dt/dbrow-vals (all-types)) 0 0)
+               (check-read (cat (ref-i64 1) (bytes-u32 1) (bytes-u32 20) (bytes-u32 20))) (every-bad-offset gold -200 -1 0) (every-bad-offset gold 65 300 0) (rounds 250 4242 0))))
+    (if (fx= n 94298) 0 1)))
