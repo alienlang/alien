@@ -540,6 +540,9 @@
          (late (pure-mint s3 33 7 "other" 131)) (late2 (pure-mint s3 34 7 "other" 141))
          (rev-u (ms/stream__revoke-ledger s3 7 2 nil 0)) (rev-s (ms/stream__revoke-ledger s3 0 0 "same" 500)))
     (and (chk "quotas fill by uid and by sid" (and (fx= (funcall n s3) 23) (not (ms/brkres-ok full-u)) (not (ms/brkres-ok full-a)) (ms/brkres-ok room)))
+         (chk "anonymous quotas compare whole sids"
+           (and (ms/brkres-ok (pure-mint s3 35 0 "samf" 130)) (ms/brkres-ok (pure-mint s3 36 0 "tame" 130))
+                (ms/brkres-ok (pure-mint s3 37 0 "sam" 130)) (ms/brkres-ok (pure-mint s3 38 0 "same1" 130))))
          (chk "a refused mint keeps unexpired grants" (fx= (funcall n (ms/brkres-st full-u)) 23))
          (chk "grants expire after their last second" (and (ms/brkres-ok late) (fx= (funcall n (ms/brkres-st late)) 16)))
          (chk "expiry is per grant" (fx= (funcall n (ms/brkres-st late2)) 8))
