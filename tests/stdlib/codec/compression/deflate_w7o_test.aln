@@ -1,6 +1,7 @@
 ;;; tests/stdlib/codec/compression/deflate_w7o_test.aln -- Wave-7O compress hot-path regression & adversarial suite
 ;;; Covers raw-lit 25B/6B serializers (ml==11 vs ml==12/15), direct olim handoff, scan-2way 4x miss, L6 DP repeat-hit
-;;; selection + build-links-3! 2x, L1 dist_emit packing, baseline-pinned bitstreams, tiny 0..64B, RLE, and 32 KiB window.
+;;; selection + build-links-3! 2x, L1 dist_emit packing, output buffering and caller buffers, baseline-pinned bitstreams,
+;;; tiny 0..64B, RLE, and 32 KiB window.
 
 (import deflate :as z)
 (import deflate_enc_ext :as ext)
@@ -154,6 +155,85 @@
          (ok-is (z/gzip-decompress (z/gzip-compress-level s 6)) s)
          (ok-is (z/gzip-decompress (z/gzip-compress-level s 9)) s))))
 
+;; Appends records k..n of a small table, about five bytes per L1 token.
+(def- w7o-recs ((k i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= k n) (strbuf-to-str sb)
+    (w7o-recs (fx+ k 1) n (strbuf-push-str! sb (cat "{\"id\":" (str k) ",\"v\":" (str (fxmod (fx* k k) 911)) "},\n")))))
+
+;; Follows every 48th record with two long copies out of far, whose rare codes and extra bits together pass 64 bits.
+(def- w7o-far-pairs ((far str) (k i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= k n) (strbuf-to-str sb)
+    (let* ((a (fxmod (fx* k 37) 2600)) (b (fxmod (fx* k 53) 2600)) ((s1 !strbuf) (strbuf-push-str! sb (w7o-recs k (fx+ k 48) (strbuf-new 1300)))))
+      (w7o-far-pairs far (fx+ k 48) n
+                     (strbuf-push-str! (strbuf-push-str! s1 (sub far a (fx+ a 150))) (sub far b (fx+ b 161)))))))
+
+;; Compresses s at level 1 as a non-final chunk of k bytes plus a final chunk that continues mid-byte.
+(def- w7o-l1-chunks ((s str) (k i64)) -> str
+  (let* ((a (z/deflate-compress-chunk (sub s 0 k) 1 nil 0 0))
+         (b (z/deflate-compress-chunk (sub s k (len s)) 1 t (z/deflatechunk-pending-bits a) (z/deflatechunk-pending-cnt a))))
+    (cat (z/deflatechunk-bytes a) (z/deflatechunk-bytes b))))
+
+;; Pins level 1 output buffering: a direct scan that outgrows its reservation and rewinds to stored blocks (one buffer and
+;; 256 KiB split inputs), training tokens that pass the split span, raw blocks that outgrow 256 KiB, token pairs
+;; too long for one store, and chunked input.
+(def- w7o-l1-buffers-ok? () -> bool
+  (let* ((rec (w7o-recs 0 2600 (strbuf-new 65536))) (rnd (w7o-prng 270000 0 31337 (strbuf-new 270016)))
+         (one (cat rec (sub rnd 0 60000))) (split (cat rec (sub rnd 0 230000) rec)) (zeros (rep (bytes-byte 0) 400000))
+         (far (cat (sub rnd 0 2800) (w7o-far-pairs rnd 0 4000 (strbuf-new 131072)))) (c6 (z/deflate-compress-level far 1))
+         (c1 (z/deflate-compress-level one 1)) (c2 (z/deflate-compress-level split 1))
+         (c3 (z/deflate-compress-level zeros 1)) (c4 (z/deflate-compress-level rnd 1)) (c5 (w7o-l1-chunks split 100001)))
+    (and (ok-is (z/deflate-decompress c1) one) (ok-is (z/deflate-decompress c2) split)
+         (ok-is (z/deflate-decompress c3) zeros) (ok-is (z/deflate-decompress c4) rnd)
+         (ok-is (z/deflate-decompress c5) split) (ok-is (z/deflate-decompress c6) far)
+         (fx= (len c1) 113098) (pin-ok? c2 280080 3247322879) (pin-ok? c3 1783 1736647692) (pin-ok? c4 270025 2950538943) (pin-ok? c5 313097 1180680535) (pin-ok? c6 29826 2192264990))))
+
+;; Appends chunks k..n of m+1 distinct ones in back and forth order: one rare byte, then run. The first tokens hold rare codes
+;; and far distances, so they cost far more than the level 1 plan, which skips the first 512, estimates.
+(def- w7o-chunks ((k i64) (n i64) (m i64) (a i64) (run str) (sb !strbuf)) -> str
+  (if (fx>= k n) (strbuf-to-str sb)
+    (let* ((r (fxmod k (fx* m 2))) (j (if (fx<= r m) r (fx- (fx* m 2) r))))
+      (w7o-chunks (fx+ k 1) n m a run (strbuf-push-str! (strbuf-push-byte! sb (fxand (fx+ (fx* j a) 128) 255)) run)))))
+
+;; A caller buffer of kind k: 0, 16 or 64 fresh bytes, or what compressing a tiny or a 3 KB payload left over.
+(def- w7o-dst ((k i64)) -> !u8-vec
+  (cond ((fx= k 0) (u8-vec-make 0 0)) ((fx= k 1) (u8-vec-make 16 0)) ((fx= k 2) (u8-vec-make 64 0))
+        ((fx= k 3) (z/deflate-compress-into! "small first payload" 1 (u8-vec-make 0 0)))
+        (t (z/zlib-compress-into! (w7o-prng 3000 0 k (strbuf-new 3008)) 1 (u8-vec-make 16 0)))))
+
+;; Compresses s at level 1 into every buffer kind k..4. Raw streams must equal ref, and raw and zlib streams must restore s.
+(def- w7o-into-ok? ((s str) (ref str) (k i64)) -> bool
+  (if (fx> k 4) (ok-is (z/deflate-decompress ref) s)
+    (let* (((o !u8-vec) (z/deflate-compress-into! s 1 (w7o-dst k))) (n (z/deflate-into-len o))
+           ((q !u8-vec) (z/zlib-compress-into! s 1 (w7o-dst k))) (m (z/deflate-into-len q)))
+      (if (and (equal (dh/tvec->str o n) ref) (ok-is (z/zlib-decompress (dh/tvec->str q m)) s)) (w7o-into-ok? s ref (fx+ k 1)) nil))))
+
+;; Level 1 stream of s from an empty caller buffer.
+(def- w7o-into ((s str)) -> str
+  (let* (((o !u8-vec) (z/deflate-compress-into! s 1 (u8-vec-make 0 0))) (n (z/deflate-into-len o))) (dh/tvec->str o n)))
+
+;; Sweeps pseudo-random mixes k..n of costly first tokens, long runs, random bytes and records through small buffers.
+(def- w7o-into-sweep-ok? ((k i64) (n i64) (rnd str)) -> bool
+  (if (fx>= k n) t
+    (let* ((h (fxand (fxshr (fx* (fx+ k 1) 2654435761) 8) 65535)) (m (fx+ 56 (fxmod h 24))) (r (fxmod h 60000))
+           (run (rep "-" (if (fx= (fxand k 1) 0) (fx+ 230 (fxmod h 28)) (fx+ 60 (fxmod h 199)))))
+           (a (w7o-chunks 0 (fx+ 320 (fxmod h 100)) m 59 run (strbuf-new 65536)))
+           (s (cond ((fx= (fxmod k 3) 0) (cat a (rep "A" (fx+ 300000 (fx* h 4)))))
+                    ((fx= (fxmod k 3) 1) (cat a (sub rnd r (fx+ r (fxshr h 1))) (rep "-" 70000)))
+                    (t (cat (w7o-recs h (fx+ h 900) (strbuf-new 32768)) (sub rnd r 65536) a)))))
+      (if (w7o-into-ok? s (w7o-into s) 0) (w7o-into-sweep-ok? (fx+ k 1) n rnd) nil))))
+
+;; Pins level 1 with buffers a caller keeps. A small reused one once dropped 57,792 of these 541,758 bytes without an error.
+;; A 1 MiB block that outgrows its input, stored instead, must end where it always did so that the compressible tail behind
+;; it does not grow.
+(def- w7o-l1-into-ok? () -> bool
+  (let* ((lost (cat (w7o-chunks 0 373 67 59 (rep "-" 245) (strbuf-new 91776)) (rep "A" 450000)))
+         (rnd (w7o-prng 995333 0 31337 (strbuf-new 995344)))
+         (rewind (cat (w7o-recs 0 2600 (strbuf-new 65536)) rnd (w7o-recs 2600 12000 (strbuf-new 262144))))
+         (c1 (w7o-into lost)) (c2 (w7o-into rewind)))
+    (and (fx= (len lost) 541758) (pin-ok? c1 2276 4166684649) (w7o-into-ok? lost c1 0)
+         (pin-ok? c2 1097113 858005957) (w7o-into-ok? rewind c2 0)
+         (w7o-into-sweep-ok? 0 24 rnd))))
+
 ;; Pure Wave-7O test suite entry point.
 (def main () -> str
   (let* ((prng68k (w7o-prng 69635 0 77777 (strbuf-new 70000)))
@@ -200,6 +280,8 @@
                            (pin-ok? raw-11 141 2869820774)
                            (pin-ok? raw-12 217 1418380038)
                            (pin-ok? raw-15 1388 2108235024)))
+               (check "deflate w7o L1 output buffering and stored rewinds pinned" (w7o-l1-buffers-ok?))
+               (check "deflate w7o L1 small reused caller buffers lose nothing and never grow" (w7o-l1-into-ok?))
                (check "deflate w7o incompressible 68 KiB (scan-2way 4x miss + multi-block) L0/L1/L6/L9"
                       (w7o-levels-ok? prng68k))
                (check "deflate w7o all-zeros 64 KiB RLE L0/L1/L6/L9 raw/zlib/gzip + into!"
