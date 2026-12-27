@@ -2596,19 +2596,23 @@
                                      "  (func boxed ((k val)) -> (i64) (block entry ((k val)) (= (w i64) (l.val.bits k)) (= (g i64) (l.and w (i 7))) (ret (i 1))))\n"
                                      "  (func joined ((k val)) -> (i64) (block entry ((k val)) (= (w i64) (l.val.bits k)) (jump b w))\n"
                                      "    (block b ((p i64)) (= (g i64) (l.and p (i 7))) (ret g)))\n"
+                                     "  (func refined ((k val)) -> (i64) (block entry ((k val)) (= (w i64) (l.val.bits k)) (= (r i64) (h.refine w (i 3)))\n"
+                                     "    (= (g i64) (l.and r (i 7))) (ret g)))\n"
                                      "  (func mixed ((k i64) (v val) (n b1)) -> (i64) (block entry ((k i64) (v val) (n b1)) (= (w i64) (l.val.bits v)) (br n (b k) (b w)))\n"
                                      "    (block b ((p i64)) (= (g i64) (l.and p (i 7))) (ret g))))\n")))
              (r8 (run-verify ivf (list "--air-file" lp "--ct-level" "a" "--ct-check" "raw:0")))
              (r9 (run-verify ivf (list "--air-file" lp "--ct-level" "a" "--ct-check" "boxed:0")))
              (r10 (run-verify ivf (list "--air-file" lp "--ct-level" "a" "--ct-check" "joined:0")))
+             (r13 (run-verify ivf (list "--air-file" lp "--ct-level" "a" "--ct-check" "refined:0")))
              (r11 (run-verify ivf (list "--air-file" lp "--ct-level" "a" "--ct-check" "mixed:0")))
              (r12 (run-verify ivf (list "--air-file" lp "--ct-level" "a" "--ct-check" "mixed:1")))
              (f (cli-chk (fx= (cdr r8) 0) "the low bits of a raw secret integer count as used" f))
              (f (cli-chk (and (fx= (cdr r9) 1) (str-has (car r9) "is never used beyond its type test")) "the tag of a boxed secret does not count as used" f))
              (f (cli-chk (and (fx= (cdr r10) 1) (str-has (car r10) "is never used beyond its type test")) "nor does it through a block parameter" f))
+             (f (cli-chk (and (fx= (cdr r13) 1) (str-has (car r13) "is never used beyond its type test")) "nor through a refinement" f))
              (f (cli-chk (fx= (cdr r11) 0) "a raw secret counts as used where it joins a boxed word" f))
              (f (cli-chk (and (fx= (cdr r12) 1) (str-has (car r12) "is never used beyond its type test")) "the boxed word at the same join does not" f)))
-        (cons (append (car s) f) (fx+ 13 (cdr s)))))))
+        (cons (append (car s) f) (fx+ 14 (cdr s)))))))
 
 ;; All live crypto audits on one target: (pair fails count).
 (def- check-audits ((ivf str) (comp str) (dir str) (repo str) (a64-p bool)) -> (pair (list str) i64) (!fs-ro !fs !exec)
