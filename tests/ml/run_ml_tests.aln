@@ -1847,6 +1847,10 @@
       (list "build/alien-run" "--cli" alien "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels"
             "tests/ml/gpu/wgmma_live_test.aln" "--cpu-only")
       (list (cons "ALIEN_ML_REQUIRE_GPU" "0") (cons "ALIEN_ML_SKIP_GPU" "1")) "WGMMA_LIVE_TEST_OK")
+    (run-marker-check repo-dir "log1p, hash and step limit PTX against the CPU path"
+      (list alien "-O2" "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels"
+            "--file" "tests/ml/gpu/m18_dw_hash_ptx_exec_test.aln" "--run" "xa-cli-main")
+      (list (cons "ALIEN" alien)) "M18_DW_HASH_PTX_EXEC_ALL_PASSED")
     (run-alien-checks repo-dir
       (ml-alien-specs ("optimizer FFI (CPU and CUDA mock)" "ffi" "m14_shampoo_ffi_test" "M14_SHAMPOO_FFI_ALL_TESTS_PASSED")))
     (run-caps-checks repo-dir alien "none"

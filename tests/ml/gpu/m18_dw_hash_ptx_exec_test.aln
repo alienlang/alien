@@ -1,0 +1,234 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir ext/ml/kernels
+;;; tests/ml/gpu/m18_dw_hash_ptx_exec_test.aln -- 64-bit constants in four emitted CUDA kernels, without a GPU.
+;;;
+;;; Runs the emitted PTX with ml.ptx_interp:
+;;;   dw_stream_dense_preproc_bf16   log1p of dense features, against f32_math and the CPU path of the runtime
+;;;   dw_stream_jagged_hash_mod      row numbers of sparse ids, against the CPU path
+;;;   rs_hash                        the same hash in the recsys end-to-end pipeline
+;;;   sh_adam_tw_max                 largest step / limit: infinity for a limit of 0 unless the step is 0, and NaN must show
+;;; Also compares the text of the four kernels with 27 pinned 64-bit operands of the old text, since two of the faults change
+;;; no f32 result, and checks that the helpers for 64-bit constants refuse anything but 16 upper-case hex digits.
+;;; The CPU path is ext/ml/kernels/rt_dw_stream_leaves.aln, compiled here as an ordinary program.
+;;; Not checked: races, real GPU rounding, the kernels around these four.
+;;;
+;;; Regression: from 2026-12-22 on, all 64-bit constants of these kernels had their halves swapped, and two more were mistyped.
+;;;
+;;; Run from the repository root:
+;;;   build/alien-run --lib-dir lib --lib-dir ext/ml/kernels tests/ml/gpu/m18_dw_hash_ptx_exec_test.aln
+
+(import emit_dw_stream :as dw)
+(import emit_p1b_util :as pu)
+(import emit_recsys_e2e :as rs)
+(import emit_shampoo :as shm)
+(import f32_math :as fm)
+(import ml.ptx_interp :as pi)
+(import ml.simt_sim :as sim)
+(import sh :as sh)
+(import str :as s)
+
+;; ---- launches ----
+
+;; One entry of a PTX module as a module of its own, for up to 256 threads: without a limit the interpreter allows one.
+(def- entry ((ptx str) (name str)) -> str
+  (let* ((i (s/index-of ptx (cat ".visible .entry " name "("))) (rest (sub ptx i (len ptx))) (k (s/index-of rest "{")) (head (sub rest 0 k)))
+    (cat ".version 7.8\n.target sm_80\n.address_size 64\n" head (if (s/contains head ".maxntid") "" ".maxntid 256, 1, 1\n")
+         (sub rest k (fx+ 3 (s/index-of rest "\n}\n"))))))
+;; Pointer to a buffer with elements xs, and scalar arguments. An i64 element is a pair (low . high).
+(def- pvec-of ((xs (list any)) (v any)) -> any (if (null xs) v (pvec-of (cdr xs) (pvec-push v (car xs)))))
+(def- buf ((ty sym) (xs (list any))) -> (list any) (pi/ptx-arg-ptr (sim/make-simbuf -1 ty (pvec-of xs (pvec-empty)))))
+(def- val ((ty sym) (x any)) -> (list any) (list 'sim-scalar ty x))
+(def- n-of ((xs (list any))) -> (list any) (val 'i64 (length xs)))
+(def- same ((x any) (n i64)) -> (list any) (if (fx= n 0) nil (cons x (same x (fx- n 1)))))
+;; Runs nx blocks of nt threads and returns the elements of buffer out.
+(def- launch ((ptx str) (nx i64) (nt i64) (args (list any)) (out str)) -> (list any)
+  (let ((r (pi/ptx-launch ptx (list nx 1 1) (list nt 1 1) args 100000000)))
+    (if (eq (car r) 'ok) (list-of (sim/simbuf-data (get (cadr (cdr r)) out)) 0) (error (str (cdr r))))))
+(def- list-of ((v any) (i i64)) -> (list any) (if (fx= i (pvec-len v)) nil (cons (pvec-ref v i) (list-of v (fx+ i 1)))))
+
+;; ---- inputs ----
+
+;; Integer of a (low . high) pair, and 64 mixed bits of i.
+(def- wide ((p (pair i64 i64))) -> int (u64-or (u64-shl (cdr p) 32) (car p)))
+(def- mixed ((i i64)) -> (pair i64 i64)
+  (cons (fxand (fx* (fx+ i 1) 2654435761) 4294967295) (fxand (fx* (fx+ i 7) 3266489917) 4294967295)))
+(def- mixed-list ((i i64) (n i64)) -> (list any) (if (fx= i n) nil (cons (mixed i) (mixed-list (fx+ i 1) n))))
+;; Ids: 0, 1, all ones, single high bits, one half set, then mixed ones. 300 in all, more than one block.
+(def- ids () -> (list any)
+  (append (list (cons 0 0) (cons 1 0) (cons 4294967295 4294967295) (cons 0 2147483648) (cons 0 1) (cons 4294967295 0) (cons 0 4294967295) (cons 4294967294 4294967295))
+          (mixed-list 0 292)))
+;; Rows per table, seed, and the first id of each (table, batch row): 3 tables of 2 batch rows, one of them empty.
+(def- rows () -> (list any) (list (cons 1000003 0) (cons 7 0) (cons 5 3)))
+(def- seed () -> (pair i64 i64) (cons 305419896 2596069104))
+(def- offsets () -> (list i64) '(0 5 100 100 180 257 300))
+;; Rows of the table that id i belongs to.
+(def- rows-at ((i i64)) -> (pair i64 i64) (nth (cond ((fx< i 100) 0) ((fx< i 180) 1) (t 2)) (rows)))
+
+;; Dense values: small, both sides of 0.5 and of every kind of exponent, then what must be replaced: above 1e6, negative,
+;; infinite and NaN. There are 4 n + 1 of them, so that the kernel reads the last one alone and not as one of four.
+(def- dense-in () -> (list i64)
+  (append (f32s '(0.0 1.0e-30 1.0e-6 0.001 0.1 0.25 0.4999 0.5 0.75 0.9 1.0 1.5 1.9 2.0 3.0 5.0 10.0 100.0 1234.5 99999.0 1.0e6))
+          (append (f32s '(2.0e6 -0.5 -3.0)) (append '(2139095040 4286578688 2143289344 2147483648) (f32s '(100.0))))))
+(def- f32s ((xs (list f64))) -> (list i64) (if (null xs) nil (cons (f64->f32-bits (car xs)) (f32s (cdr xs)))))
+;; What the kernel makes of value x before log1p.
+(def- cleaned ((b i64)) -> f64
+  (let ((x (f32-bits->f64 b))) (cond ((not (f64= (f64- x x) 0.0)) 0.0) ((f64< x 0.0) 0.0) ((f64> x 1.0e6) 1.0e6) (t x))))
+;; Mean and inverse deviation of column i % 5. Column 3 reaches the limit of -10, column 2 that of 10.
+(def- means () -> (list f64) '(0.0 0.5 -1.0 5.0 2.0))
+(def- invs () -> (list f64) '(0.5 0.25 4.0 4.0 1.0))
+(def- column ((i i64)) -> i64 (fxmod i 5))
+
+;; ---- CPU path of the runtime ----
+
+;; Lines of a program that prints the CPU results: row numbers for seed sd, or dense values.
+(def- hash-lines ((xs (list any)) (sd int) (i i64)) -> str
+  (if (null xs) "" (cat "(print (str (dw-fs-hash-ref " (str (wide (car xs))) " " (str sd) " " (str (wide (rows-at i))) ")))\n" (hash-lines (cdr xs) sd (fx+ i 1)))))
+(def- dense-lines ((xs (list i64)) (i i64)) -> str
+  (if (null xs) ""
+    (cat "(print (str (dw-fs-dense-bits " (str (car xs)) " " (str (f64->f32-bits (nth (column i) (means)))) " " (str (f64->f32-bits (nth (column i) (invs)))) ")))\n"
+         (dense-lines (cdr xs) (fx+ i 1)))))
+;; Runs the lines together with the runtime leaves, whose C exports are left out, and returns the printed numbers.
+(def- cpu-path ((alien str) (lines str)) -> (list str) (!io !fs !fs-ro !exec !try)
+  (sh/with-temp-dir "m18_dw_hash_"
+    (lambda ((dir str)) -> (list str)
+      (let ((file (sh/path-join dir "cpu.aln")))
+        (write-file file (cat "(defmacro no-export (a b c d e) nil)\n" (s/replace-all (read-file "ext/ml/kernels/rt_dw_stream_leaves.aln") "\n(export-c " "\n(no-export ")
+                              "\n(def main () -> str !io (progn\n" lines "\"end\"))\n"))
+        (let ((r (sh/exec-cmd (list alien "-O1" "--lib-dir" "lib" "--file" file "--run" "main") "")))
+          (if (fx= (at r 0) 0) (numbers (s/split-lines (at r 1))) (error (cat "CPU path: " (at r 2)))))))))
+;; The lines that are numbers.
+(def- numbers ((ls (list str))) -> (list str)
+  (cond ((null ls) nil) ((null (s/parse-int-strict (car ls))) (numbers (cdr ls))) (t (cons (car ls) (numbers (cdr ls))))))
+
+;; ---- checks ----
+
+;; Fails with the first position where two lists differ, or where one ends early.
+(def- equal! ((what str) (got (list str)) (want (list str)) (i i64)) -> bool
+  (cond ((and (null got) (null want)) t)
+        ((or (null got) (null want)) (error (cat what ": different number of results at " (str i))))
+        ((equal (car got) (car want)) (equal! what (cdr got) (cdr want) (fx+ i 1)))
+        (t (error (cat what ": result " (str i) " is " (car got) ", expected " (car want))))))
+(def- strs ((xs (list any))) -> (list str) (if (null xs) nil (cons (str (if (pairp (car xs)) (wide (car xs)) (car xs))) (strs (cdr xs)))))
+
+;; Dense values against log1p of f32_math: within one bf16 step, which is 1/128 of the value at most.
+(def- log1p! ((got (list i64)) (xs (list i64)) (i i64)) -> bool
+  (if (null xs) t
+    (let* ((y (f64* (f64- (fm/log1pf (cleaned (car xs))) (nth (column i) (means))) (nth (column i) (invs)))) (z (cond ((f64> y 10.0) 10.0) ((f64< y -10.0) -10.0) (t y)))
+           (d (f64- (f32-bits->f64 (fxshl (car got) 16)) z)) (e (if (f64< d 0.0) (f64- 0.0 d) d)) (a (if (f64< z 0.0) (f64- 0.0 z) z)))
+      (if (f64< e (f64+ 1.0e-6 (f64/ a 128.0))) (log1p! (cdr got) (cdr xs) (fx+ i 1))
+        (error (cat "dense: log1p of " (str (cleaned (car xs))) " gives " (str (f32-bits->f64 (fxshl (car got) 16))) ", expected " (str z)))))))
+;; First n bf16 values of packed words.
+(def- halves ((ws (list i64)) (n i64)) -> (list i64)
+  (cond ((fx= n 0) nil) ((fx= n 1) (list (fxand (car ws) 65535))) (t (cons (fxand (car ws) 65535) (cons (fxshr (car ws) 16) (halves (cdr ws) (fx- n 2)))))))
+;; Output of the dense kernel for values xs with column means ms and inverse deviations ds.
+(def- dense ((xs (list i64)) (ms (list f64)) (ds (list f64))) -> (list i64)
+  (let ((n (length xs)))
+    (halves (launch (entry (dw/emit-dw-stream-ptx) "dw_stream_dense_preproc_bf16") 1 256
+              (list (buf 'u32 xs) (n-of xs) (buf 'f32 ms) (n-of ms) (buf 'f32 ds) (n-of ds) (buf 'u32 (same 0 n)) (n-of xs) (val 'i64 0)) "out") n)))
+;; bf16 hides small errors. So here every value is a column of its own whose mean is the correctly rounded log1p, and the
+;; rest is magnified by 2^25: one f32 step off gives a result that is not 0. The last four values are such that a wrong
+;; range reduction limit, or a wrong 1/17, 1/15 or 1/13 in the series, changes the f32 result.
+(def- exact-in () -> (list i64) (append (firsts (cdr (dense-in)) 20) '(1061391609 1055489883 1050259500 1048604548)))
+(def- expected ((xs (list i64))) -> (list f64) (if (null xs) nil (cons (fm/log1pf (f32-bits->f64 (car xs))) (expected (cdr xs)))))
+(def- check-dense! ((alien str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((xs (dense-in)) (got (dense xs (means) (invs))) (ys (exact-in)) (n (length ys)))
+    (log1p! got xs 0)
+    (equal! "dense, exact log1p" (strs (dense ys (expected ys) (same 33554432.0 n))) (strs (same 0 n)) 0)
+    (equal! "dense against the CPU path" (strs got) (cpu-path alien (dense-lines xs 0)) 0)))
+
+;; Row numbers with 32-bit and with 64-bit offsets.
+(def- check-hash! ((alien str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((xs (ids)) (ptx (entry (dw/emit-dw-stream-ptx) "dw_stream_jagged_hash_mod")) (want (cpu-path alien (hash-lines xs (wide (seed)) 0)))
+         (run (lambda ((offs (list any)) (w i64)) -> (list str)
+                (strs (launch ptx 2 256 (list (buf 'i64 xs) (n-of xs) offs (n-of (offsets)) (buf 'i64 (rows)) (n-of (rows)) (buf 'i64 (same (cons 0 0) (length xs))) (n-of xs)
+                                          (val 'i64 2) (val 'i64 (seed)) (val 'u32 w) (val 'i64 0)) "out")))))
+    (equal! "jagged hash, 32-bit offsets" (run (buf 'u32 (offsets)) 0) want 0)
+    (equal! "jagged hash, 64-bit offsets" (run (buf 'i64 (pairs (offsets))) 1) want 0)))
+(def- pairs ((xs (list i64))) -> (list any) (if (null xs) nil (cons (cons (car xs) 0) (pairs (cdr xs)))))
+
+;; rs_hash uses seed 0 and marks an id of all ones as missing. Its row count has 32 bits, so the first table serves.
+(def- check-rs-hash! ((alien str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((xs (firsts (ids) 100))
+         (out (launch (entry (rs/emit-recsys-e2e-ptx) "rs_hash") 1 128 (list (buf 'i64 xs) (buf 'u32 (same 0 100)) (val 'u32 100) (val 'u32 (car (car (rows))))) "y")))
+    (equal! "rs_hash" (strs out) (missing (cpu-path alien (hash-lines xs 0 0)) xs) 0)))
+(def- firsts ((xs (list any)) (n i64)) -> (list any) (if (fx= n 0) nil (cons (car xs) (firsts (cdr xs) (fx- n 1)))))
+(def- missing ((rs (list str)) (xs (list any))) -> (list str)
+  (if (null rs) nil (cons (if (equal (car xs) (cons 4294967295 4294967295)) "4294967295" (car rs)) (missing (cdr rs) (cdr xs)))))
+
+;; The kernel text with its struct of 12 floats split into 12 parameters, because ptx-launch binds scalars only.
+(def- split-struct ((ptx str) (i i64)) -> str
+  (if (fx= i 12) ptx (split-struct (s/replace-all ptx (cat "[p_o+" (str (fx* 4 i)) "]") (cat "[p_o" (str i) "]")) (fx+ i 1))))
+(def- float-params ((i i64)) -> str (if (fx= i 12) "" (cat (if (fx= i 0) "" ",\n") ".param .f32 p_o" (str i) (float-params (fx+ i 1)))))
+;; The interpreter lacks max.f64, so each "max.f64 d, a, b;" is replaced by other instructions: a if a >= b or b is NaN,
+;; else b. Like max.f64 this drops a NaN when the other operand is a number. It can differ for zeros of unlike sign, which
+;; do not occur here.
+(def- plain-max ((ls (list str))) -> str
+  (if (null ls) ""
+    (let ((l (car ls)))
+      (cat (if (s/starts-with l "max.f64 ")
+             (let* ((o (s/split-str (sub l 8 (fx- (len l) 1)) ", ")) (d (nth 0 o)) (a (nth 1 o)) (b (nth 2 o)))
+               (cat "setp.ge.f64 %mx0, " a ", " b ";\nsetp.nan.f64 %mx1, " b ", " b ";\nor.pred %mx0, %mx0, %mx1;\nselp.f64 " d ", " a ", " b ", %mx0;"))
+             l)
+           "\n" (plain-max (cdr ls))))))
+(def- tw-max-ptx () -> str
+  (let* ((ptx (s/replace-all (entry (shm/emit-shampoo-ptx) "sh_adam_tw_max") ".param .align 4 .b8 p_o[48]" (float-params 0))) (k (fx+ (s/index-of ptx "{") 1)))
+    (split-struct (cat (sub ptx 0 k) "\n.reg .pred %mx<2>;" (plain-max (s/split-lines (sub ptx k (len ptx))))) 0)))
+;; Largest step / limit over weights w with gradient g and limit gamma1 |w| + gamma2. Moments start at 0, so a gradient of
+;; 1 gives the step lr / (1 + eps) = 0.5, and a gradient of 0 the step 0.
+(def- step-ratio ((w (list f64)) (g f64) (gamma1 f64) (gamma2 f64)) -> f64
+  (let* ((n (length w)) (zero (same 0.0 n)))
+    (car (launch (tw-max-ptx) 1 256
+           (append (list (buf 'f32 w) (buf 'f32 (same g n)) (buf 'f32 zero) (buf 'f32 zero) (val 'i64 0) (buf 'f64 '(-1.0)) (val 'u32 n) (val 'u32 0))
+                   (floats (list 0.5 0.5 0.5 0.5 0.5 0.5 1.0 1.0 0.0 1.0 gamma1 gamma2)))
+           "output"))))
+(def- floats ((xs (list f64))) -> (list any) (if (null xs) nil (cons (val 'f32 (car xs)) (floats (cdr xs)))))
+;; Fails unless the ratio is want, or NaN where want is NaN.
+(def- ratio! ((what str) (got f64) (want f64)) -> bool (if (or (f64= got want) (and (not (f64= got got)) (not (f64= want want)))) t (error (cat "sh_adam_tw_max, " what ": " (str got) ", expected " (str want)))))
+(def- check-max! () -> bool
+  (let ((inf (f64/ 1.0 0.0)) (nan (f64/ 0.0 0.0)))
+    (ratio! "no limit of 0" (step-ratio '(1.0 -0.5 2.0) 1.0 0.25 0.0) 4.0)
+    (ratio! "a weight of 0" (step-ratio '(1.0 0.0 2.0) 1.0 0.25 0.0) inf)
+    (ratio! "gamma1 and gamma2 of 0" (step-ratio '(1.0 0.5 2.0) 1.0 0.0 0.0) inf)
+    (ratio! "a weight of 0 with gamma2" (step-ratio '(1.0 0.0 2.0) 1.0 0.25 0.5) 1.0)
+    (ratio! "a step of 0 with a limit of 0" (step-ratio '(1.0 0.0 2.0) 0.0 0.25 0.0) 0.0)
+    ;; With 257 weights the first thread meets the NaN first and a number after it.
+    (ratio! "a weight of NaN" (step-ratio (cons nan (same 1.0 256)) 1.0 0.25 0.0) nan)
+    (ratio! "a gradient of NaN" (step-ratio '(1.0 0.5 2.0) nan 0.25 0.0) nan)
+    (ratio! "a gradient of NaN with a limit of 0" (step-ratio '(0.0 0.0) nan 0.25 0.0) nan)))
+
+;; Number of 16 hex digits in either case, read here without the helper that is under test.
+(def- hex-int ((digits str) (i i64) (v int)) -> int
+  (if (fx= i 16) v
+    (let ((d (s/index-of "0123456789ABCDEFabcdef" (sub digits i (fx+ i 1)))))
+      (hex-int digits (fx+ i 1) (u64-or (u64-shl v 4) (if (fx> d 15) (fx- d 6) d))))))
+;; The 64-bit constants other than 0 in PTX words, as decimal numbers: 0d and 16 digits, or a decimal number above 32 bits.
+(def- wide-words ((ws (list str))) -> (list str)
+  (if (null ws) nil
+    (let* ((w (car ws)) (n (len w)) (x (cond ((and (fx= n 18) (s/starts-with w "0d")) (str (hex-int (sub w 2 18) 0 0))) ((and (fx> n 10) (not (null (s/parse-int-strict (sub w 0 9))))) w) (t "0"))))
+      (if (equal x "0") (wide-words (cdr ws)) (cons x (wide-words (cdr ws)))))))
+(def- hex-ints ((xs (list str))) -> (list str) (if (null xs) nil (cons (str (hex-int (car xs) 0 0)) (hex-ints (cdr xs)))))
+(def- constants! ((ptx str) (name str) (want (list str))) -> bool
+  (equal! (cat "constants of " name) (wide-words (s/split-ws (s/replace-all (entry ptx name) ";" " "))) (hex-ints want) 0))
+;; All of them in the order of the text, equal to those of the PTX before 2026-12-22.
+(def- check-constants! () -> bool
+  (let ((ptx (dw/emit-dw-stream-ptx)))
+    (constants! ptx "dw_stream_dense_preproc_bf16"
+                '("3FE0000000000000" "4000000000000000" "3FF0000000000000" "000FFFFFFFFFFFFF" "3FF0000000000000" "3FF6A09E667F3BCD" "3FE0000000000000"
+                  "3FF0000000000000" "3FF0000000000000" "3FAAF286BCA1AF28" "3FAE1E1E1E1E1E1E" "3FB1111111111111" "3FB3B13B13B13B14" "3FB745D1745D1746"
+                  "3FBC71C71C71C71C" "3FC2492492492492" "3FC999999999999A" "3FD5555555555555" "3FF0000000000000" "4000000000000000" "3FE62E42FEFA39EF"))
+    (constants! ptx "dw_stream_jagged_hash_mod" '("FF51AFD7ED558CCD" "C4CEB9FE1A85EC53"))
+    (constants! (rs/emit-recsys-e2e-ptx) "rs_hash" '("FFFFFFFFFFFFFFFF" "FF51AFD7ED558CCD" "C4CEB9FE1A85EC53"))
+    (constants! (shm/emit-shampoo-ptx) "sh_adam_tw_max" '("7FF0000000000000"))))
+
+;; The helpers take exactly 16 digits from 0 to 9 and A to F.
+(def- refused! ((xs (list str))) -> bool !try
+  (cond ((null xs) t)
+        ((or (eq (at (xa-try (lambda () (pu/u64-hex (car xs)))) 0) 'ok) (eq (at (xa-try (lambda () (pu/f64-hex (car xs)))) 0) 'ok))
+         (error (cat "u64-hex or f64-hex takes '" (car xs) "'")))
+        (t (refused! (cdr xs)))))
+(def- check-hex! () -> bool !try
+  (refused! '("" "3FF000000000000" "3FF00000000000000" "3ff0000000000000" "0x3FF00000000000" "3FF000000000000G" "G FF000000000000" "3FF0000-00000000")))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((alien (sh/getenv-or "ALIEN" "build/alien")))
+    (check-dense! alien) (check-hash! alien) (check-rs-hash! alien) (check-max!) (check-constants!) (check-hex!)
+    (print "M18_DW_HASH_PTX_EXEC_ALL_PASSED") 0))
