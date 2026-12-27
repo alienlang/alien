@@ -939,7 +939,7 @@
        (let ((prev (at v (fx- pe 2))) (cc (xav-i1 li)))
          (cond
            ((and fall (or (equal cc "lo") (equal cc "cc") (equal cc "b"))
-                 (or (eq (car prev) 'cmp-i) (eq (car prev) 'cmp-i12)))
+                 (or (eq (car prev) 'cmp-i) (eq (car prev) 'cmp-i12) (eq (car prev) 'cmp-r)))
             (xav-a64-csp-zinit-edge st v cfg p b ax))
            ((and (eq (car prev) 'cmp-i) (fixnump (xav-i1 prev)) (fixnump (xav-i2 prev))
                  (or (and taken (equal cc "eq")) (and fall (equal cc "ne"))))

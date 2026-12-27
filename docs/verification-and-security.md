@@ -733,7 +733,21 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
     ([details](cli-and-tooling.md#freestanding-wasm32-verification)).
 - **Live Opt-Cert gate**: Verifies live Lean 4 [`AlienOptCert`](../tools/opt/xa_opt_lean.aln#L934) optimization certificates emitted by `alien-opt --emit-lean-proof`.
 - **Live `seccomp-bpf` Bytecode Parity gate**: Verifies that the 35-instruction filter built by the portable runtime routine [`rt_build_seccomp_bpf`](../src/xa_air_rt_w2_sb.aln#L262) (its x86-64 arm in [`src/xa_air_rt_w2_sb.aln`](../src/xa_air_rt_w2_sb.aln)) matches Lean 4 **[Invariant 9](../bench/verify/alien_security_invariants.lean#L2428)** instruction for instruction. This source comparison runs on every host. The [comparison below](#bounded-core-model-comparisons) also covers the installed filter.
-- **Live CFG/Encoder gates**: Cross-checks the x86-64 encoder's per-opcode sizing and, when GNU `as`/`objdump` are installed, its encodings against them across opcodes `0..454` (excluding reserved and COFF-only pseudo-opcodes), and binds 1/2/3-`PT_LOAD` freestanding x86-64 and AArch64 `--out-elf` images byte-for-byte against verified MIR via `alien-ir-verify --verify-elf-mir`.
+- **FP state and control**: For a cached x86-64 FPU profile, the verifier checks the private storage records,
+  single probe writer, and absence of CPU probes in every transfer leaf of the module. For AArch64 FPSIMD transfers,
+  it checks buffer guards, exact offsets and widths, all 16 `q` pairs once each with FPSR and FPCR on every path, FPCR
+  validation, and `d8..d15` clobbers at `bl` call sites into leaves that restore them. The checks follow values through
+  copies, spills, joins, loops, and calls, and forget every stack fact when an instruction writes the stack pointer in a
+  way they do not model. An indirect jump counts as a branch to every target of the function's jump tables. The
+  verifier rejects an indirect jump without a table, a branch to an unknown label, and FP-control code that no path
+  reaches. A transfer leaf may branch only to its own labels or to the trap, so no conditional tail branch can leave a
+  transfer half done. Every `XGETBV` in a `--strict-unpriv` x86-64 module needs a dominating CPUID `OSXSAVE` check.
+  Under `--allow-fp-simd`, the FP-control checks cover `STMXCSR`, `LDMXCSR`, and `MRS`/`MSR` FPCR/FPSR against guarded buffers; the AArch64 exception to
+  strict system-register checking is limited to FPCR and FPSR. Constant-time verification (`--ct-check`, Level B)
+  fails closed on FPU state transfer and FP-control instructions (`stmxcsr`, `ldmxcsr`, `fxsave64`, `xsave64`, and
+  AArch64 FPCR/FPSR `mrs`/`msr`). Boot code must still enable the relevant CPU state before using the transfer
+  primitives.
+- **Live CFG/Encoder gates**: Cross-checks the x86-64 encoder's per-opcode sizing and, when GNU `as`/`objdump` are installed, its encodings against them across opcodes `0..477` (with `455..475` reserved, excluding COFF-only pseudo-opcodes), and binds 1/2/3-`PT_LOAD` freestanding x86-64 and AArch64 `--out-elf` images byte-for-byte against verified MIR via `alien-ir-verify --verify-elf-mir`.
 
 ### Bounded Core Model Comparisons
 

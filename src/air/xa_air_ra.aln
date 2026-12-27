@@ -1018,7 +1018,7 @@
              ((and x64-p isa-p) (list "rax" "rbx" "rcx" "rdx" "flags"))
              ((and isa-p (or (equal isa-kind "a64-hvc0") (equal isa-kind "a64-smc0")))
               (cons "flags" (xa-air-ra-tgt-all-caller target)))
-             ((and isa-p (or (equal isa-kind "a64-rndr") (equal isa-kind "a64-rndrrs")))
+             ((and isa-p (or (equal isa-kind "a64-rndr") (equal isa-kind "a64-rndrrs") (equal isa-kind "a64-fp-env-enter")))
               (cons "flags" (xa-air-ra-tgt-scratch target)))
              (isa-p (xa-air-ra-tgt-scratch target))
              (raw-x64-sys '("rax" "rdi" "rsi" "rdx" "r10" "r8" "r9" "rcx" "r11" "flags"))

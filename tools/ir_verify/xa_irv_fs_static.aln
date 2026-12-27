@@ -63,7 +63,7 @@
     ((let ((x (car fl))) (and (pairp x) (equal (str (car x)) "sym") (pairp (cdr x)) (stringp (nth 1 x)) (null (cdr (cdr x)))))
      (if (not (null sym)) nil (xav-sd-flags (cdr fl) m off (nth 1 (car fl)))))
     ((let ((x (car fl))) (and (symbolp x) (not (null x))
-                              (xav-sd-any-eq (str x) '("rw" "zero" "tls" "atomic" "export" "buf" "data" "i64" "u32" "u16" "u8" "f32" "f64"))))
+                              (xav-sd-any-eq (str x) '("rw" "zero" "tls" "atomic" "export" "buf" "data" "i64" "u32" "u16" "u8" "f32" "f64" "fpu-profile"))))
      (if (has m (str (car fl))) nil (xav-sd-flags (cdr fl) (put m (str (car fl)) t) off sym)))
     (t nil)))
 
@@ -121,7 +121,14 @@
              ((and (has fs "data") (fx> sz 4194304)) (cat "sdata-table row " lbl " static-data exceeds 4194304 bytes"))
              ((not (fx= (fxmod sz ew) 0)) (cat "sdata-table row " lbl " size is not a multiple of its element width"))
              ((not (xav-sd-sec-ok-p sec fs)) (cat "sdata-table row " lbl " section " sec " is not allowlisted for its kind"))
-             ((not (at cap 0)) (cat "static " lbl " requires --strict-unpriv --allow-static-mut"))
+             ((and (has fs "fpu-profile")
+                   (not (and (or (equal lbl "xsd_xa_fpu_mask") (equal lbl "xsd_xa_fpu_size") (equal lbl "xsd_xa_fpu_mxcsr"))
+                             (equal sec ".bss") (fx= sz 8) (fx= al 8) (has fs "i64") zero
+                             (not tls) (not (has fs "atomic")) (not (has fs "export")))))
+              (cat "sdata-table row " lbl " violates compiler-owned private fpu-profile static contract"))
+             ((and (has fs "fpu-profile") (not (and (fx>= (vec-len cap) 5) (at cap 4))))
+              (cat "fpu-profile static " lbl " requires --strict-unpriv --allow-priv-isa"))
+             ((and (not (has fs "fpu-profile")) (not (at cap 0))) (cat "static " lbl " requires --strict-unpriv --allow-static-mut"))
              ((and tls (not (and (at cap 1) (at cap 2))))
               (cat "TLS static " lbl " requires --allow-tls --allow-static-mut on a hosted ELF64 Linux/Android target"))
              ((and tls (not (at cap 3))) (cat "TLS static " lbl " on Android requires --android-api 29 or newer"))
@@ -752,7 +759,7 @@
 
 ;; Refine the taken (`taken-p`) or fall-through edge of a conditional branch on condition `cc0` using the compare record
 ;; of state `st`: `#(r k)` (cmp r, imm), `#(r reg r2)`, `#(r test)` (test r, r), `#(r tst k)` (test r, imm),
-;; `#(r sign)` (`sub r, imm`: SF-only sign test), or `#(r subk k)` (`subs r, r, k`: flags compare the pre-subtraction
+;; `#(r sign)` (`sub r, imm` or `shl r, imm`: SF and ZF describe the result), or `#(r subk k)` (`subs r, r, k`: flags compare the pre-subtraction
 ;; value with `k`); nil when the edge is infeasible.
 (def- xav-sd-edge ((st vec) (cc0 any) (taken-p bool)) -> any
   (let* ((rec (at st 2)) (c1 (xav-sd-canon-cc cc0)) (cc (if taken-p c1 (xav-sd-neg-cc c1))))
@@ -762,6 +769,7 @@
       ((equal (at rec 1) 'sign)
        (cond ((equal cc "s") (xav-sd-refine st (at rec 0) "l" 0))
              ((equal cc "ns") (xav-sd-refine st (at rec 0) "ge" 0))
+             ((or (equal cc "e") (equal cc "ne")) (xav-sd-refine st (at rec 0) cc 0))
              (t st)))
       ((equal (at rec 1) 'reg) (xav-sd-rel st (at rec 0) (at rec 2) cc))
       ((equal (at rec 1) 'tst)
@@ -937,6 +945,10 @@
          (cond
            ((or (< olo 0) (> (+ ohi w) size))
             (cat where "static " (at row 0) " access [" (str olo) ", " (str (+ ohi w)) ") is not provably inside [0, " (str size) ")"))
+           ((and (has fs "fpu-profile")
+                 (not (and (= olo 0) (= ohi 0) (= w 8)
+                           (or (fx= kind 0) (and (fx= kind 1) (fx> (vec-len ctx) 3) (equal (at ctx 3) (at row 0)))))))
+            (cat where "fpu-profile word requires an exact word load or a direct probe store"))
            ((and (has fs "atomic") (not aok)) (cat where "plain access to :atomic static " (at row 0) " (use static-atomic-*)"))
            ((and (has fs "atomic") (not (and (= olo 0) (= ohi 0) (= w size))))
             (cat where "access to :atomic static " (at row 0) " is not a full-width offset-0 word access"))
@@ -1198,7 +1210,8 @@
               (286 (if (fixnump i2) (xav-sd-shr (xav-sd-zext a 32) i2) (xav-sd-zext (xav-sd-taint-if a) 32)))
               ((279 280 283) (xav-sd-zext (xav-sd-opaque2 a b) 32))
               (else (xav-sd-opaque2 a b)))))
-    (cons (xav-sd-cc (xav-sd-set st i1 v) (if (equal op 12) (vec i1 'sign) nil)) "")))
+    ;; `sub` and a nonzero immediate `shl` set SF and ZF from the result.
+    (cons (xav-sd-cc (xav-sd-set st i1 v) (if (or (equal op 12) (and (equal op 34) (fixnump i2) (fx> (fxand i2 63) 0))) (vec i1 'sign) nil)) "")))
 
 ;; x86-64 string instructions: static `rsi`/`rdi` fail; a frame `rdi` invalidates every slot and a frame `rsi` may not
 ;; copy spilled pointers out.
@@ -1222,7 +1235,8 @@
 (def- xav-sd-x64-gen ((st vec) (ins list) (ctx vec)) -> (pair any str)
   (let ((op (car ins)) (sib (xav-sd-x64-sib ins)))
     (bind (rm wm _xr xw) (xav-amir-rw-masks ins)
-      (bind (k b d w) (xav-amir-mem-info ins)
+      ;; `fxrstor64`/`xrstor64` read their image from memory (at least its legacy and header bytes), not from a register.
+      (bind (k b d w) (if (or (fx= op 436) (fx= op 438)) (values 2 (nth 1 ins) 0 (if (fx= op 436) 512 576)) (xav-amir-mem-info ins))
         (let ((r (cond
                    ((not (null sib))
                     (let* ((vr (nth 5 sib)) (load-p (fx= vr -1)) (xmm-p (or (fx= op 196) (fx= op 197) (fx= op 210) (fx= op 211)))
@@ -1634,6 +1648,13 @@
   (and x64 (equal (car ins) 141) (fx> j 0)
        (let ((p (get im (fx- j 1)))) (and (equal (car p) 140) (fx= (xav-list-len p) 3) (equal (nth 2 p) (nth 1 ins))))))
 
+;; Identify a direct RIP-relative profile store that the single-writer scan must count.
+(def- xav-sd-profile-store-label ((im map) (j i64) (ins list) (x64 bool)) -> any
+  (if (and x64 (fx> j 0) (equal (car ins) 3) (equal (nth 2 ins) 0))
+    (let ((prev (get im (fx- j 1))))
+      (if (and (equal (car prev) 15) (equal (nth 1 prev) (nth 1 ins))) (nth 2 prev) nil))
+    nil))
+
 ;; Interpret instruction `j` (of the block starting at `b`) in state `st` and continue along the fall-through path.
 (def- xav-sd-walk ((b i64) (j i64) (st vec) (first bool) (g vec) (w vec)) -> vec
   (let* ((im (at g 0)) (n (at g 2)) (x64 (at g 3)))
@@ -1647,7 +1668,8 @@
           ((xav-sd-call-p ins x64) (xav-sd-walk-call b j ins st g w nil))
           ((xav-sd-tail-p ins x64 g) (xav-sd-walk-call b j ins st g w t))
           ((if x64 (equal (car ins) 21) (eq (car ins) 'ret)) (xav-sd-exit st (vec (at g 5) j x64) g w))
-          (t (let* ((ctx (vec (at g 5) j x64))
+          (t (let* ((profile-store (xav-sd-profile-store-label im j ins x64))
+                    (ctx (if (null profile-store) (vec (at g 5) j x64) (vec (at g 5) j x64 profile-store)))
                     (r (cond ((xav-sd-setcc-zx-p im j ins x64) (cons (xav-sd-cc (xav-sd-set st (nth 1 ins) (xav-sd-iv 0 1 nil)) nil) ""))
                              (x64 (xav-sd-x64-step st ins (at g 4) ctx))
                              (t (xav-sd-a64-step st ins (at g 4) ctx)))))
@@ -2406,9 +2428,10 @@
 ;;; ---- Label binding, ISR/TLS exclusivity, and Tier-B rewrite ----
 
 ;; "" when `ins` references no static label outside a lea-rip / adr-lbl of a declared row, else the reason.
-(def- xav-sd-bad-ref ((ins list) (x64 bool) (rows map)) -> str
-  (let ((ok-op (if x64 (equal (car ins) 15) (eq (car ins) 'adr-lbl))))
-    (xav-sd-bad-ref-loop (cdr ins) 1 ok-op rows)))
+(def- xav-sd-bad-ref (ins (x64 bool) (rows map)) -> str
+  (if (not (pairp ins)) (cat "malformed instruction (expected a list): " (str ins))
+    (let ((ok-op (if x64 (equal (car ins) 15) (eq (car ins) 'adr-lbl))))
+      (xav-sd-bad-ref-loop (cdr ins) 1 ok-op rows))))
 ;; Scan operands of an instruction for misplaced or undeclared static labels.
 (def- xav-sd-bad-ref-loop ((xs any) (i i64) (ok-op bool) (rows map)) -> str
   (cond
@@ -2485,52 +2508,60 @@
 (def- xav-sd-set4 ((fe list) v) -> list
   (cons (nth 0 fe) (cons (nth 1 fe) (cons (nth 2 fe) (cons (nth 3 fe) (cons v (cdr (cdr (cdr (cdr (cdr fe)))))))))))
 
-;; Capability vector `#(allow-mut allow-tls tls-ok android-api-ok)` from `sdf`.
-(def- xav-sd-cap ((sdf vec)) -> vec
+;; Capability vector `#(allow-mut allow-tls tls-ok android-api-ok allow-priv)` from `sdf` and `allow-priv`.
+(def- xav-sd-cap ((sdf vec) (allow-priv bool)) -> vec
   (let* ((tv (at sdf 3))
          (tls-ok (and (stringp tv) (not (at sdf 4)) (xav-sd-any-pfx-p tv '("x86_64-linux" "x86-64-linux" "aarch64-linux"))))
          (android (and (stringp tv) (xav-str-contains-p tv "android")))
          (api (at sdf 5)))
-    (vec (at sdf 1) (at sdf 2) tls-ok (or (not android) (and (fixnump api) (fx>= api 29))))))
+    (vec (at sdf 1) (at sdf 2) tls-ok (or (not android) (and (fixnump api) (fx>= api 29))) allow-priv)))
 
-;; Audit a parsed dump root: validate any sdata-table, bind/rewrite static references, run the interprocedural
-;; provenance dataflow, enforce ISR/TLS exclusivity, and (with `--obj-file`) check the staged object; returns
-;; `(cons core-form "")` ready for the Tier-B pass or `(cons nil err)`. Non-MIR roots pass through unchanged.
-;; `sdf` = `#(strict-p allow-static-mut allow-tls target-val fs-target-p android-api tls-model obj-bytes)`.
-(def xav-sd-audit ((form any) (sdf vec)) -> (pair any str)
+;; Audit a parsed dump root (with optional `allow-priv` for compiler-owned `fpu-profile` words): validate any
+;; sdata-table, enforce Obligation D1 (`xav-s38d-verify-fpu-profile`), bind/rewrite static references, run the
+;; interprocedural provenance dataflow, enforce ISR/TLS exclusivity, and (with `--obj-file`) check the staged object.
+;; Returns `#(core-form err prof-info unrewritten-source)`; the source, `(name->entry . rows)`, keeps the static labels.
+(def- xav-sd-audit-ext ((form any) (sdf vec) (allow-priv bool)) -> vec
   (let* ((sp (xav-sd-split form)) (core (car sp)) (rows0 (cdr sp))
          (rk (xav-dump-root-isa-kind core))
          (mir-p (and (not (null rk)) (equal (cdr rk) "mir")))
          (x64 (and mir-p (equal (car rk) "x86-64")))
          (obj (if (fx>= (vec-len sdf) 8) (at sdf 7) nil)))
     (cond
-      ((and (not (null rows0)) (not mir-p)) (cons nil "sdata-table is only valid on x86-64/AArch64 MIR dumps"))
-      ((and (not (null rows0)) (not (at sdf 0))) (cons nil "sdata-table requires --strict-unpriv"))
-      ((and (stringp obj) (not (at sdf 0))) (cons nil "--obj-file requires --strict-unpriv"))
-      ((and (stringp obj) (not mir-p)) (cons nil "--obj-file requires an x86-64 or AArch64 MIR dump"))
+      ((and (not (null rows0)) (not mir-p)) (vec nil "sdata-table is only valid on x86-64/AArch64 MIR dumps" nil))
+      ((and (not (null rows0)) (not (at sdf 0))) (vec nil "sdata-table requires --strict-unpriv" nil))
+      ((and (stringp obj) (not (at sdf 0))) (vec nil "--obj-file requires --strict-unpriv" nil))
+      ((and (stringp obj) (not mir-p)) (vec nil "--obj-file requires an x86-64 or AArch64 MIR dump" nil))
       ((and (stringp obj) (not (and (fx>= (xav-list-len core) 5) (xav-sd-plist-p (nth 4 core)))))
-       (cons nil "--obj-file requires a valid MIR dump with a function list"))
+       (vec nil "--obj-file requires a valid MIR dump with a function list" nil))
       ((and (fx>= (vec-len sdf) 7) (not (null (at sdf 6))) (not (equal (at sdf 6) "local-exec")))
-       (cons nil "--tls-model supports only local-exec"))
-      ((not mir-p) (cons form ""))
-      ((not (and (fx>= (xav-list-len core) 5) (xav-sd-plist-p (nth 4 core)))) (cons core ""))
+       (vec nil "--tls-model supports only local-exec" nil))
+      ((not mir-p) (vec form "" nil nil))
+      ((not (and (fx>= (xav-list-len core) 5) (xav-sd-plist-p (nth 4 core)))) (vec core "" nil nil))
       (t
-       (let ((rr (xav-sd-rows rows0 (xav-sd-cap sdf) (map) nil 0 nil (map) (map))))
+       (let ((rr (xav-sd-rows rows0 (xav-sd-cap sdf allow-priv) (map) nil 0 nil (map) (map))))
          (if (null (car rr))
-           (cons nil (cdr rr))
+           (vec nil (cdr rr) nil)
            (let* ((rows (car rr))
-                  (fr (xav-sd-fents (nth 4 core) x64 rows)))
-             (cond
-               ((not (equal (at fr 1) "")) (cons nil (at fr 1)))
-               ((not (equal (xav-sd-isr-err (map-keys (at fr 3)) rows (at fr 3) (at fr 4)) ""))
-                (cons nil (xav-sd-isr-err (map-keys (at fr 3)) rows (at fr 3) (at fr 4))))
-               ((and (stringp obj) (not (equal (xav-sdo-check obj rows (at fr 2) (at fr 5) x64 sdf) "")))
-                (cons nil (cat "staged object: " (xav-sdo-check obj rows (at fr 2) (at fr 5) x64 sdf))))
-               (t (cons (xav-sd-set4 core (at fr 0)) ""))))))))))
+                  (pr (xav-s38d-verify-fpu-profile (nth 4 core) rows x64 (at sdf 0) allow-priv)))
+             (if (not (equal (car pr) ""))
+               (vec nil (car pr) nil)
+               (let ((fr (xav-sd-fents (nth 4 core) x64 rows)))
+                 (cond
+                   ((not (equal (at fr 1) "")) (vec nil (at fr 1) nil))
+                   ((not (equal (xav-sd-isr-err (map-keys (at fr 3)) rows (at fr 3) (at fr 4)) ""))
+                    (vec nil (xav-sd-isr-err (map-keys (at fr 3)) rows (at fr 3) (at fr 4)) nil))
+                   ((and (stringp obj) (not (equal (xav-sdo-check obj rows (at fr 2) (at fr 5) x64 sdf) "")))
+                    (vec nil (cat "staged object: " (xav-sdo-check obj rows (at fr 2) (at fr 5) x64 sdf)) nil))
+                   (t (vec (xav-sd-set4 core (at fr 0)) "" (cdr pr) (if (fx= (map-len rows) 0) nil (cons (xav-sd-fe-map (nth 4 core) (map)) rows))))))))))))))
 
-;; Run the static audit and then the Tier-B dump verifier on the rewritten core form.
+;; Legacy 2-arg static audit wrapper returning `(cons core-form err)`.
+(def xav-sd-audit ((form any) (sdf vec)) -> (pair any str)
+  (let ((r (xav-sd-audit-ext form sdf nil))) (cons (at r 0) (at r 1))))
+
+;; Run the static + S3-8d profile audit and then the Tier-B dump verifier on the rewritten core form.
 (def xav-sd-verify-form (form (rt-tbls list) req-arch (fs-target-p bool) (sdf vec)) -> (values bool str i64 i64 i64)
-  (let ((a (xav-sd-audit form sdf)))
-    (if (null (car a))
-      (values nil (cdr a) 0 0 0)
-      (xav-verify-dump-form-bound-rt (car a) rt-tbls req-arch fs-target-p))))
+  (let ((a (xav-sd-audit-ext form sdf (xav-rt-allow-priv-isa-p rt-tbls))))
+    (if (null (at a 0))
+      (values nil (at a 1) 0 0 0)
+      (let ((rt1 (append rt-tbls (append (if (null (at a 2)) nil (list (cons 's38d-prof (at a 2)))) (if (null (at a 3)) nil (list (cons 's38d-src (at a 3))))))))
+        (xav-verify-dump-form-bound-rt (at a 0) rt1 req-arch fs-target-p)))))

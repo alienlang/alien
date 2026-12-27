@@ -1712,7 +1712,7 @@
         n))))
 
 ;; Emit C prototypes (and C-ABI `typedef struct` for native exported `(values T0 T1)` leaves) for `--emit-header`.
-(def- xa-fs-p3-hdr-protos (leaves macro-m all-fn-m glob-m size-t-p lines-acc)
+(def- xa-fs-p3-hdr-protos (leaves macro-m all-fn-m glob-m size-t-p a64-p lines-acc)
   (if (null leaves)
     (reverse lines-acc)
     (let* ((lf (car leaves)) (emit (nth 1 lf)) (ps (nth 2 lf)) (rty (nth 6 lf))
@@ -1724,21 +1724,23 @@
            (_dup (if (or (has macro-m uk) (has glob-m uk))
                    (error (cat "freestanding --emit-header: identifier collision with " emit)) t))
            (ak (nth 4 lf))
-           (hw-p (or (eq ak 'hw-isr) (eq ak 'hw-isr-err)))
+           (xf-p (and a64-p (eq ak 'fpu-xfer)))
+           (hw-p (or xf-p (eq ak 'hw-isr) (eq ak 'hw-isr-err)))
            (pstr (if hw-p "" (xa-fs-hdr-params-pub ps emit all-fn-m size-t-p)))
            (mv-p (and (not hw-p) (xa-fs-p3-values-ty-p rty)))
            (mr (if mv-p (xa-fs-p3-hdr-mv-ret rty emit macro-m (put glob-m uk t)) nil))
            (rtype (if mv-p (nth 0 mr) (xa-fs-hdr-ret-ctype rty)))
            (tdef (if mv-p (nth 1 mr) ""))
            (gm1 (if mv-p (nth 2 mr) (put glob-m uk t))))
-      (xa-fs-p3-hdr-protos (cdr leaves) macro-m all-fn-m gm1 size-t-p
+      (xa-fs-p3-hdr-protos (cdr leaves) macro-m all-fn-m gm1 size-t-p a64-p
         (cons (if hw-p
-                (bytes-concat (list "extern const uint8_t " emit "[]; /* hardware ISR entry (iretq; do not call from C) */\n"))
+                (bytes-concat (list "extern const uint8_t " emit (if xf-p "[]; /* FPU state transfer (overwrites d8..d15; do not call from C) */\n"
+                                                               "[]; /* hardware ISR entry (iretq; do not call from C) */\n")))
                 (bytes-concat (list tdef rtype emit "(" pstr ");\n")))
           lines-acc)))))
 
 ;; Build `--emit-header` text supporting optional `--emit-struct-defs` language-guarded C99/C11/C++20 struct definitions.
-(def xa-fs-p3-build-header (hdr-path structs leaves hidden-p size-t-p emit-sdefs-p)
+(def xa-fs-p3-build-header (hdr-path structs leaves hidden-p size-t-p emit-sdefs-p a64-p)
   (let* ((pub (xa-fs-pub-leaves-pub leaves))
          (guard (xa-fs-check-c-ident-pub (xa-fs-header-guard-pub hdr-path) "header guard"))
          (sr0 (xa-fs-hdr-structs-pub structs (put (map) (xa-fs-upcase-pub guard) t)))
@@ -1759,7 +1761,7 @@
          (vis-pop (if hidden-p
                     "\n#if defined(__GNUC__) || defined(__clang__)\n#pragma GCC visibility pop\n#endif\n\n"
                     "\n"))
-         (proto-lines (xa-fs-p3-hdr-protos pub macro-m all-fn-m macro-m size-t-p nil)))
+         (proto-lines (xa-fs-p3-hdr-protos pub macro-m all-fn-m macro-m size-t-p a64-p nil)))
     (bytes-concat
       (xa-append-fast
         (list "#ifndef " guard "\n#define " guard "\n\n#include <stdint.h>\n#include <stddef.h>\n\n"

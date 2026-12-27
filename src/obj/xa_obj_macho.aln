@@ -2876,7 +2876,7 @@
            (xa-fs-check-body-fp-stk (xa-fs-push-elems args rest) leaf-nm isr-p allow-fp)))
         ((or (eq (car x) 'sizeof) (eq (car x) 'offsetof))
          (xa-fs-check-body-fp-stk rest leaf-nm isr-p allow-fp))
-        ((or (eq (car x) 'popcnt) (xa-air-rt-s-fp-expr-op-p (car x)) (xa-air-rt-s-fp-stmt-op-p (car x)))
+        ((or (eq (car x) 'popcnt) (eq (car x) 'fp-env-enter!) (eq (car x) 'fp-env-leave!) (xa-air-rt-s-fp-expr-op-p (car x)) (xa-air-rt-s-fp-stmt-op-p (car x)))
          (cond
            (isr-p (error (cat "freestanding: (" (cat (symbol-to-string (car x)) (cat " ...) forbidden in (attrs isr) leaf " leaf-nm)))))
            ((not allow-fp)
@@ -2928,10 +2928,8 @@
 (def- xa-fs-x64-op-fp-ok-p (ins)
   (let ((op (car ins)))
     (case op
-      ((69 79 80 81 82 83 84 85 86 87 88 89 90 91 92 93 94 95 96 97 98 99 100 101 102
-        114 115 116 117 118 119 151 152 153 154 155 156 168 169 170 179 181 184 185
-        192 193 194 195 196 197 198 199 200 201 202 203 204 205 206 208 209
-        218 219 220 221 222 223 224 319 320 362 363 364 411 412 413 414 415 416 417 418 447 448 449 450 451 452 453 454) t)
+      ((69 79 80 81 82 83 84 85 86 87 88 89 90 91 92 93 94 95 96 97 98 99 100 101 102 114 115 116 117 118 119 151 152 153 154 155 156 168 169 170 179 181 184 185
+        192 193 194 195 196 197 198 199 200 201 202 203 204 205 206 208 209 218 219 220 221 222 223 224 319 320 362 363 364 411 412 413 414 415 416 417 418 447 448 449 450 451 452 453 454 476 477) t)
       ((210 211) (let ((k (nth 6 ins))) (and (numberp k) (or (fx= k 0) (fx= k 1) (and (fx= op 211) (or (fx= k 9) (fx= k 10)))))))
       (else nil))))
 

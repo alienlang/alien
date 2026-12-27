@@ -730,7 +730,7 @@
          (isr-p (or (xa-air-v-has-attr-p fn-attrs "isr")
                     (xa-air-v-has-attr-p fn-attrs "hw-isr")
                     (xa-air-v-has-attr-p fn-attrs "hw-isr-err")))
-         (fpu-xfer-p (xa-air-v-has-attr-p fn-attrs "fpu-state-transfer"))
+         (fpu-xfer-p (or (xa-air-v-has-attr-p fn-attrs "fpu-state-transfer") (xa-air-v-has-attr-p fn-attrs "fp-ctrl-barrier")))
          (t2-out (xa-be-x64-tier2-out-bytes air-fn))
          (can-frameless-base (and (not eff-counted) (fx= t2-out 0) (not (xa-be-x64-tier2-in-p air-fn)) (not isr-p) (not fpu-xfer-p)
                                   (not has-call) (null saved-roots) (not has-raw) (null prof-fid) (not has-alloca)

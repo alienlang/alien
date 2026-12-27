@@ -2292,8 +2292,8 @@
     (let ((op (car ins)))
       (cond
         ((not (numberp op)) (cons (cat "non-integer opcode at #" (str idx)) errs))
-        ((or (< op 0) (> op 454) (fx= op 149) (fx= op 182))
-         (cons (cat "opcode out of range 0..454 at #" (str idx)) errs))
+        ((or (< op 0) (> op 477) (and (> op 454) (< op 476)) (fx= op 149) (fx= op 182))
+         (cons (cat "opcode out of range 0..454, 476..477 at #" (str idx)) errs))
         ((or (fx= op 191) (fx= op 267))
          (if (or (null (cdr ins))
                  (and (null (cdr (cdr ins))) (numberp (nth 1 ins)) (not (f64p (nth 1 ins))) (>= (nth 1 ins) 0)
@@ -2369,6 +2369,11 @@
       164 165 166 167 168 169 170 173 179 181 184 185 192 193 194 195 198 199 200 201 202 203 204 205 206 208 209 214 293 295 300 308 314 319 320 323 328 341 343 361 362 363 364 365 371 372 379 380 411 412 413 414 415 416 417 418 447 448 449 450 451 452 453 454)
      (if (and (xa-be-x64-chk-reg-p (nth 1 ins)) (xa-be-x64-chk-reg-p (nth 2 ins))) errs
        (cons (cat "invalid reg operand at #" (str idx)) errs)))
+    ((476 477)
+     (if (and (xa-asm-proper-list-p ins) (fx= (xa-list-len ins) 3) (xa-be-x64-chk-reg-p (nth 1 ins))
+              (numberp (nth 2 ins)) (not (f64p (nth 2 ins)))
+              (<= -2147483648 (nth 2 ins)) (<= (nth 2 ins) 2147483647)) errs
+       (cons (cat "invalid MXCSR memory operand at #" (str idx)) errs)))
     ((235 236 381 382 383 428 429 430 431 432 435 436 437 438)
      (if (and (xa-asm-proper-list-p ins) (fx= (xa-list-len ins) 2) (xa-be-x64-chk-reg-p (nth 1 ins))) errs
        (cons (cat "invalid 1-reg ISA/k1 operand at #" (str idx)) errs)))
@@ -2540,7 +2545,7 @@
   (if (null xs)
     (list has-guard has-push-rbp has-mov-rbp push-i-val defined-lbls ref-lbls errs uses-neg-rbp)
     (let* ((ins (car xs))
-           (op (if (and (pairp ins) (numberp (car ins)) (>= (car ins) 0) (<= (car ins) 454)) (car ins) -1))
+           (op (if (and (pairp ins) (numberp (car ins)) (>= (car ins) 0) (<= (car ins) 477)) (car ins) -1))
            (e1 (xa-be-x64-chk-one-inst ins idx errs))
            (hg1 (or has-guard (xa-be-x64-chk-guard-at-p xs min-frame)))
            (hpr (or has-push-rbp (equal ins (list 18 5))))

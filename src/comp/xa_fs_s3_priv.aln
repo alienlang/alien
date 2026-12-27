@@ -17,6 +17,12 @@
          (equal kind "x64-fxsave64") (equal kind "x64-fxrstor64")
          (equal kind "x64-xsave64") (equal kind "x64-xrstor64"))
      '("x64" 2 0 nil))
+    ((or (equal kind "x64-fp-env-enter") (equal kind "x64-fp-env-leave"))
+     '("x64" 1 0 nil))
+    ((or (equal kind "a64-fpsimd-save") (equal kind "a64-fp-env-enter"))
+     '("a64" 1 0 nil))
+    ((equal kind "a64-fpsimd-restore") '("a64" 2 0 nil))
+    ((equal kind "a64-fp-env-leave") '("a64" 3 0 nil))
     ((equal kind "x64-cpuid") '("x64" 2 4 nil))
     ((or (equal kind "x64-rdtsc") (equal kind "x64-rdflags") (equal kind "x64-rdsp") (equal kind "x64-str")
          (equal kind "x64-rdcr0") (equal kind "x64-rdcr2") (equal kind "x64-rdcr3") (equal kind "x64-rdcr4")
@@ -155,11 +161,13 @@
 (def xa-fs-s3-isa-stmt-p (op)
   (xa-air-rt-in-list-p op '(x64-sti x64-cli x64-clac x64-pause x64-swapgs x64-ltr! x64-lidt! x64-lgdt!
                             x64-wrcr0! x64-wrcr3! x64-wrcr4! x64-invlpg!
-                            x64-fxsave64! x64-fxrstor64! x64-xsave64! x64-xrstor64!
+                            x64-fpu-probe! x64-fxsave64! x64-fxrstor64! x64-xsave64! x64-xrstor64!
                             x64-iretq-enter! x64-sysretq-enter!
                             hw-isr-set-gpr!
                             a64-tlbi-vmalle1 a64-tlbi-vmalle1is a64-tlbi-vae1! a64-tlbi-vae1is!
-                            a64-daifset! a64-daifclr! a64-wfe)))
+                            a64-daifset! a64-daifclr! a64-wfe
+                            a64-fpsimd-save! a64-fpsimd-restore!
+                            fp-env-enter! fp-env-leave!)))
 
 ;; True when `op` is a noreturn Ring-0 -> Ring-3 transition trampoline statement.
 (def xa-fs-s3-noreturn-stmt-p (op) (or (eq op 'x64-iretq-enter!) (eq op 'x64-sysretq-enter!)))
@@ -261,84 +269,161 @@
     v
     (error (cat "Alien-S: " (symbol-to-string op) " requires compile-time integer constant in 0..15"))))
 
+;; Return target ISA string (`"x86-64"`, `"aarch64"`, `"wasm32"`, or `""`) from `env`'s `sctx`.
+(def- xa-fs-s3-env-isa (env)
+  (let ((sctx (xa-sb-get-val "xa-s-sctx" env)))
+    (if (and (vecp sctx) (fx> (vec-len sctx) 7) (stringp (vec-ref sctx 7))) (vec-ref sctx 7) "")))
+
+;; Instantiate quoted form `x`: each symbol bound in `m` (by name) is replaced, and a bound dotted tail is spliced in.
+(def xa-fs-s3-tpl (x m)
+  (cond ((pairp x) (xa-fs-s3-tpl-l x m nil))
+        ((and (symbolp x) (has m (symbol-to-string x))) (get m (symbol-to-string x)))
+        (t x)))
+(def- xa-fs-s3-tpl-l (xs m acc)
+  (cond ((pairp xs) (xa-fs-s3-tpl-l (cdr xs) m (cons (xa-fs-s3-tpl (car xs) m) acc)))
+        ((null xs) (reverse acc))
+        (t (xa-append-fast (reverse acc) (xa-fs-s3-tpl xs m)))))
+
+;; Check the leaf kind, target and constant length of state-transfer form `x`, whose operand 1 is a slice (mutable unless
+;; `ro-p`), and bind its typed pointer, base address and length as `$p`, `$b` and `$n`. `isa` nil admits both natives.
+(def- xa-fs-s3-xfer-args (x env xfer-p isa ro-p min)
+  (let* ((fail (lambda (why) (error (cat "Alien-S: " (symbol-to-string (car x)) why))))
+         (fk (xa-sb-get-val "xa-s-fn-kind" env))
+         (_fk (cond
+                ((and xfer-p (not (eq fk 'fpu-xfer))) (funcall fail " is only permitted inside an (attrs fpu-state-transfer) leaf"))
+                ((not (or xfer-p (null fk))) (funcall fail " is forbidden inside (attrs isr/hw-isr/fpu-state-transfer) leaves")) (t t)))
+         (tg (xa-fs-s3-env-isa env))
+         (_arch (cond
+                  ((null isa) (if (or (equal tg "x86-64") (equal tg "aarch64")) t (funcall fail " is only supported on x86-64 and AArch64 targets (not wasm32-none)")))
+                  ((or (equal tg isa) (and (equal tg "") (equal isa "x86-64"))) t)
+                  (t (funcall fail (if (equal isa "aarch64") " is only supported on AArch64 targets" " is only supported on x86-64 targets")))))
+         (sl (if ro-p (xa-air-rt-s-slice (nth 1 x) env) (xa-air-rt-s-mut-slice (nth 1 x) env)))
+         (n (nth 1 sl))
+         (_sc (if (and (numberp n) (not (f64p n)) (< n min)) (funcall fail (cat " requires slice length >= " (cat (str min) " bytes"))) t)))
+    (put (put (put (map) "$p" (nth 0 sl)) "$b" (nth 3 sl)) "$n" n)))
+
+;; Expand `(x64-fpu-probe!)`: once-per-boot probe writing the 3 compiler-owned private local `.bss` profile words
+;; (`xsd_xa_fpu_mask`, `xsd_xa_fpu_size`, `xsd_xa_fpu_mxcsr`) with exact hardware provenance (`CPUID`/`XGETBV` +
+;; probe-owned stack `FXSAVE64` bytes `28..31` with `0 -> 0x0000FFBF` fallback).
+(def- xa-fs-s3-expand-fpu-probe (env)
+  (cond
+    ((not (null (xa-sb-get-val "xa-s-fn-kind" env)))
+     (error "Alien-S: (x64-fpu-probe!) is forbidden inside (attrs isr/hw-isr/fpu-state-transfer) leaves"))
+    ((not (xa-fs-s3-has-fpu-prof-p env)) (error "Alien-S: (x64-fpu-probe!) requires x86-64 --allow-priv-isa --out-obj"))
+    (t '(let-mv ((xa-s-p1a i64) (xa-s-p1b i64) (xa-s-p1c i64) (xa-s-p1d i64)) (isa "x64-cpuid" 1 0)
+          (if (!= (and xa-s-p1c 201326592) 201326592) (trap bounds))
+          (let* ((xa-s-pxcr i64 (isa "x64-xgetbv0")))
+            (if (== xa-s-pxcr 0) (trap bounds))
+            (let-mv ((xa-s-pda i64) (xa-s-pdb i64) (xa-s-pdc i64) (xa-s-pdd i64)) (isa "x64-cpuid" 13 0)
+              (if (< xa-s-pdb 576) (trap bounds))
+              (store i64 (i64->ptr (sym-addr "xsd_xa_fpu_mask")) 0 xa-s-pxcr)
+              (store i64 (i64->ptr (sym-addr "xsd_xa_fpu_size")) 0 xa-s-pdb)
+              (let* ((xa-s-pmxm i64 (isa "x64-mxcsr-mask")))
+                (store i64 (i64->ptr (sym-addr "xsd_xa_fpu_mxcsr")) 0 xa-s-pmxm))))))))
+
+;; Bind the source of the valid `MXCSR` bits as `$x`: the cached profile word, or a live stack `FXSAVE64`.
+(def- xa-fs-s3-mxm-src (m cached)
+  (put m "$x" (if cached '(load i64 (i64->ptr (sym-addr "xsd_xa_fpu_mxcsr")) 0) '(isa "x64-mxcsr-mask"))))
+
 ;; Expand `(x64-fxsave64! buf-mut)` / `(x64-fxrstor64! buf)`:
-;; strictly requires `(attrs fpu-state-transfer)`, checks 16B alignment + `>= 512` B, and validates `MXCSR`
-;; on `fxrstor64` against hardware-authenticated `(isa "x64-mxcsr-mask")` (never candidate bytes `28..31`).
+;; strictly requires `(attrs fpu-state-transfer)` on x86-64, checks 16B alignment + `>= 512` B, and validates `MXCSR`
+;; on `fxrstor64` against cached `xsd_xa_fpu_mxcsr` (0-CPUID/0-FXSAVE hot path when `(x64-fpu-probe!)` is present)
+;; or hardware-authenticated `(isa "x64-mxcsr-mask")` on S3-6 / flat `--out-bin` modules.
 (def- xa-fs-s3-expand-fxsave (x env rst-p)
-  (let* ((_fk (if (eq (xa-sb-get-val "xa-s-fn-kind" env) 'fpu-xfer) t
-                (error (cat "Alien-S: " (symbol-to-string (car x)) " is only permitted inside an (attrs fpu-state-transfer) leaf"))))
-         (sl (if rst-p (xa-air-rt-s-slice (nth 1 x) env) (xa-air-rt-s-mut-slice (nth 1 x) env)))
-         (ptr (nth 0 sl)) (slen (nth 1 sl)) (base (nth 3 sl))
-         (_sc (if (and (numberp slen) (not (f64p slen)) (< slen 512))
-                (error (cat "Alien-S: " (symbol-to-string (car x)) " requires slice length >= 512 bytes")) t))
-         (kind (if rst-p "x64-fxrstor64" "x64-fxsave64"))
-         (mx-chk
-           (if (not rst-p) nil
-             (list (list 'let*
-                     (list (list 'xa-s-fmx 'i64 (list 'zext 'i64 (list 'load 'i32 ptr 24)))
-                           '(xa-s-fmm i64 (isa "x64-mxcsr-mask")))
-                     '(if (!= (and xa-s-fmx (xor xa-s-fmm -1)) 0) (trap bounds)))))))
-    (cons 'let*
-      (cons (list (list 'xa-s-fxb 'i64 base) (list 'xa-s-fxl 'i64 slen))
-        (cons '(if (or (== xa-s-fxb 0) (!= (and xa-s-fxb 15) 0) (< xa-s-fxl 512)) (trap bounds))
-          (xa-append-fast mx-chk (list (list 'isa-void kind 'xa-s-fxb 'xa-s-fxl))))))))
+  (let* ((cached (xa-fs-s3-has-fpu-prof-p env))
+         (m0 (xa-fs-s3-mxm-src (xa-fs-s3-xfer-args x env t "x86-64" rst-p 512) cached))
+         (tail (if (not rst-p) '((isa-void "x64-fxsave64" xa-s-fxb xa-s-fxl))
+                 (xa-fs-s3-tpl '((let* ((xa-s-fmx i64 (zext i64 (load i32 $p 24))) . $s)
+                                   (if (!= (and xa-s-fmx (xor xa-s-fmm -1)) 0) (trap bounds)))
+                                 (isa-void "x64-fxrstor64" xa-s-fxb xa-s-fxl))
+                   (put m0 "$s" (if cached nil (xa-fs-s3-tpl '((xa-s-fmm i64 $x)) m0)))))))
+    (xa-fs-s3-tpl
+      (if cached
+        '(let* ((xa-s-fxb i64 $b) (xa-s-fxl i64 $n) (xa-s-fmm i64 $x))
+           (if (or (== xa-s-fmm 0) (== xa-s-fxb 0) (!= (and xa-s-fxb 15) 0) (< xa-s-fxl 512)) (trap bounds)) . $t)
+        '(let* ((xa-s-fxb i64 $b) (xa-s-fxl i64 $n))
+           (if (or (== xa-s-fxb 0) (!= (and xa-s-fxb 15) 0) (< xa-s-fxl 512)) (trap bounds)) . $t))
+      (put m0 "$t" tail))))
 
 ;; Expand `(x64-xsave64! buf-mut mask)` / `(x64-xrstor64! buf mask)`:
-;; - Strictly requires `(attrs fpu-state-transfer)`.
-;; - Queries live `CPUID.(1):ECX` (`XSAVE|OSXSAVE`), `XGETBV(0)` (`XCR0`), and `CPUID.(0Dh,0):EBX` (no fixed 2688 floor).
+;; - Strictly requires `(attrs fpu-state-transfer)` on x86-64.
+;; - Uses cached profile words (`xsd_xa_fpu_mask/size/mxcsr`, ZERO CPUID/XGETBV/FXSAVE on hot path, trapping on 0)
+;;   when `(x64-fpu-probe!)` is present; keeps live S3-6 CPUID/XGETBV/FXSAVE otherwise (including flat `--out-bin`).
 ;; - `x64-xsave64!`: zeroes ALL 64 header bytes `512..575` AND writes default `0x00001f80` to `MXCSR` (`24..27`) before `xsave64`.
 ;; - `x64-xrstor64!`: validates standard-format header (`XCOMP_BV==0`, `528..575==0`, `(XSTATE_BV & ~xcr0)==0`) AND
-;;   validates `MXCSR` against hardware-authenticated `(isa "x64-mxcsr-mask")` iff `(mask & 6) != 0`.
+;;   validates `MXCSR` against the hardware `MXCSR_MASK` iff `(mask & 6) != 0`.
 (def- xa-fs-s3-expand-xsave (x env fs rst-p)
-  (let* ((_fk (if (eq (xa-sb-get-val "xa-s-fn-kind" env) 'fpu-xfer) t
-                (error (cat "Alien-S: " (symbol-to-string (car x)) " is only permitted inside an (attrs fpu-state-transfer) leaf"))))
-         (sl (if rst-p (xa-air-rt-s-slice (nth 1 x) env) (xa-air-rt-s-mut-slice (nth 1 x) env)))
-         (ptr (nth 0 sl)) (slen (nth 1 sl)) (base (nth 3 sl))
-         (me (xa-air-rt-s-expr (nth 2 x) 'i64 env fs))
-         (kind (if rst-p "x64-xrstor64" "x64-xsave64"))
-         (pre-body
-           (if (not rst-p)
-             (list
-               (list 'store 'i64 ptr 512 0) (list 'store 'i64 ptr 520 0)
-               (list 'store 'i64 ptr 528 0) (list 'store 'i64 ptr 536 0)
-               (list 'store 'i64 ptr 544 0) (list 'store 'i64 ptr 552 0)
-               (list 'store 'i64 ptr 560 0) (list 'store 'i64 ptr 568 0)
-               (list 'store 'i32 ptr 24 '(trunc i32 8064))
-               (list 'isa-void kind 'xa-s-xsb 'xa-s-xsm))
-             (list
-               (list 'let*
-                 (list (list 'xa-s-xsv 'i64 (list 'load 'i64 ptr 512))
-                       (list 'xa-s-xcp 'i64 (list 'load 'i64 ptr 520))
-                       (list 'xa-s-xr0 'i64 (list 'or (list 'load 'i64 ptr 528) (list 'load 'i64 ptr 536)))
-                       (list 'xa-s-xr1 'i64 (list 'or (list 'load 'i64 ptr 544) (list 'load 'i64 ptr 552)))
-                       (list 'xa-s-xr2 'i64 (list 'or (list 'load 'i64 ptr 560) (list 'load 'i64 ptr 568))))
-                 '(if (or (!= (and xa-s-xsv (xor xa-s-xcr0 -1)) 0)
-                          (!= xa-s-xcp 0)
-                          (!= (or xa-s-xr0 (or xa-s-xr1 xa-s-xr2)) 0))
-                    (trap bounds))
-                 (list 'if '(!= (and xa-s-xsm 6) 0)
-                   (list 'let*
-                     (list (list 'xa-s-xmx 'i64 (list 'zext 'i64 (list 'load 'i32 ptr 24)))
-                           '(xa-s-xmm i64 (isa "x64-mxcsr-mask")))
-                     '(if (!= (and xa-s-xmx (xor xa-s-xmm -1)) 0) (trap bounds)))))
-               (list 'isa-void kind 'xa-s-xsb 'xa-s-xsm)))))
-    (list 'let*
-      (list (list 'xa-s-xsb 'i64 base)
-            (list 'xa-s-xsl 'i64 slen)
-            (list 'xa-s-xsm 'i64 me))
-      '(if (or (== xa-s-xsb 0) (!= (and xa-s-xsb 63) 0) (!= (and xa-s-xsm -232) 0) (< xa-s-xsl 576))
-         (trap bounds))
-      (list 'let-mv '((xa-s-c1a i64) (xa-s-c1b i64) (xa-s-c1c i64) (xa-s-c1d i64)) '(isa "x64-cpuid" 1 0)
-        '(if (!= (and xa-s-c1c 201326592) 201326592) (trap bounds))
-        (list 'let* '((xa-s-xcr0 i64 (isa "x64-xgetbv0")))
-          (cons 'let-mv
-            (cons '((xa-s-cda i64) (xa-s-cdb i64) (xa-s-cdc i64) (xa-s-cdd i64))
-              (cons '(isa "x64-cpuid" 13 0)
-                (cons '(if (or (!= (and xa-s-xsm (xor xa-s-xcr0 -1)) 0)
-                               (< xa-s-cdb 576)
-                               (< xa-s-xsl xa-s-cdb))
-                         (trap bounds))
-                  pre-body)))))))))
+  (let* ((cached (xa-fs-s3-has-fpu-prof-p env))
+         (m0 (put (xa-fs-s3-mxm-src (xa-fs-s3-xfer-args x env t "x86-64" rst-p 0) cached) "$m" (xa-air-rt-s-expr (nth 2 x) 'i64 env fs)))
+         (m1 (put m0 "$c" (if cached '(or (== xa-s-xmm 0) (!= (and xa-s-xmx (xor xa-s-xmm -1)) 0)) '(!= (and xa-s-xmx (xor xa-s-xmm -1)) 0))))
+         (tail (if rst-p
+                 '((let* ((xa-s-xsv i64 (load i64 $p 512)) (xa-s-xcp i64 (load i64 $p 520))
+                          (xa-s-xr0 i64 (or (load i64 $p 528) (load i64 $p 536)))
+                          (xa-s-xr1 i64 (or (load i64 $p 544) (load i64 $p 552)))
+                          (xa-s-xr2 i64 (or (load i64 $p 560) (load i64 $p 568))))
+                     (if (or (!= (and xa-s-xsv (xor xa-s-xcr0 -1)) 0) (!= xa-s-xcp 0) (!= (or xa-s-xr0 (or xa-s-xr1 xa-s-xr2)) 0)) (trap bounds))
+                     (if (!= (and xa-s-xsm 6) 0)
+                       (let* ((xa-s-xmx i64 (zext i64 (load i32 $p 24))) (xa-s-xmm i64 $x)) (if $c (trap bounds)))))
+                   (isa-void "x64-xrstor64" xa-s-xsb xa-s-xsm))
+                 '((store i64 $p 512 0) (store i64 $p 520 0) (store i64 $p 528 0) (store i64 $p 536 0)
+                   (store i64 $p 544 0) (store i64 $p 552 0) (store i64 $p 560 0) (store i64 $p 568 0)
+                   (store i32 $p 24 (trunc i32 8064)) (isa-void "x64-xsave64" xa-s-xsb xa-s-xsm)))))
+    (xa-fs-s3-tpl
+      (if cached
+        '(let* ((xa-s-xsb i64 $b) (xa-s-xsl i64 $n) (xa-s-xsm i64 $m)
+                (xa-s-xcr0 i64 (load i64 (i64->ptr (sym-addr "xsd_xa_fpu_mask")) 0))
+                (xa-s-cdb i64 (load i64 (i64->ptr (sym-addr "xsd_xa_fpu_size")) 0)))
+           (if (or (== xa-s-xsb 0) (!= (and xa-s-xsb 63) 0) (!= (and xa-s-xsm -232) 0) (< xa-s-xsl 576) (== xa-s-xcr0 0)
+                   (!= (and xa-s-xsm (xor xa-s-xcr0 -1)) 0) (< xa-s-cdb 576) (< xa-s-xsl xa-s-cdb))
+             (trap bounds)) . $t)
+        '(let* ((xa-s-xsb i64 $b) (xa-s-xsl i64 $n) (xa-s-xsm i64 $m))
+           (if (or (== xa-s-xsb 0) (!= (and xa-s-xsb 63) 0) (!= (and xa-s-xsm -232) 0) (< xa-s-xsl 576)) (trap bounds))
+           (let-mv ((xa-s-c1a i64) (xa-s-c1b i64) (xa-s-c1c i64) (xa-s-c1d i64)) (isa "x64-cpuid" 1 0)
+             (if (!= (and xa-s-c1c 201326592) 201326592) (trap bounds))
+             (let* ((xa-s-xcr0 i64 (isa "x64-xgetbv0")))
+               (let-mv ((xa-s-cda i64) (xa-s-cdb i64) (xa-s-cdc i64) (xa-s-cdd i64)) (isa "x64-cpuid" 13 0)
+                 (if (or (!= (and xa-s-xsm (xor xa-s-xcr0 -1)) 0) (< xa-s-cdb 576) (< xa-s-xsl xa-s-cdb)) (trap bounds)) . $t)))))
+      (put m1 "$t" (xa-fs-s3-tpl tail m1)))))
+
+;; Expand `(a64-fpsimd-save! buf-mut)` / `(a64-fpsimd-restore! buf)`:
+;; strictly requires `(attrs fpu-state-transfer)` on AArch64 (`--allow-priv-isa`), checks 16B alignment + `>= 528` B,
+;; and on restore traps on reserved `FPCR` bits (`~0x07FFBF07 == -134201096`) BEFORE restoring `q0..q31`/`FPSR`/`FPCR`.
+(def- xa-fs-s3-expand-a64-fpsimd (x env rst-p)
+  (let ((m (xa-fs-s3-xfer-args x env t "aarch64" rst-p 528)))
+    (xa-fs-s3-tpl
+      '(let* ((xa-s-asb i64 $b) (xa-s-asl i64 $n))
+         (if (or (== xa-s-asb 0) (!= (and xa-s-asb 15) 0) (< xa-s-asl 528)) (trap bounds)) $t)
+      (put m "$t" (if rst-p
+                    (xa-fs-s3-tpl '(let* ((xa-s-afp i64 (load i64 $p 520)))
+                                     (if (!= (and xa-s-afp -134201096) 0) (trap bounds))
+                                     (isa-void "a64-fpsimd-restore" xa-s-asb xa-s-afp)) m)
+                    '(isa-void "a64-fpsimd-save" xa-s-asb))))))
+
+;; Expand `(fp-env-enter! save-mut)` / `(fp-env-leave! save)`:
+;; gated under `--allow-fp-simd` on hosted & freestanding x86-64/AArch64 (rejected on Wasm32 & inside ISR/fpu-xfer).
+;; Checks 8B alignment + `>= 24` B. x86-64 `fp-env-leave!` uses conservative static `0x0000FFBF` fast path + unprivileged
+;; stack `FXSAVE64` `MXCSR_MASK` (0 -> 0x0000FFBF) whenever DAZ/other bits outside `0x0000FFBF` are set.
+;; AArch64 clears only `ADSP_A64_FPCR_CLEAR_MASK` (`0x07C8BF07`) and traps on reserved `FPCR` bits (`~0x07FFBF07`).
+(def- xa-fs-s3-expand-fp-env (x env leave-p)
+  (let ((m (xa-fs-s3-xfer-args x env nil nil leave-p 24)) (x64 (equal (xa-fs-s3-env-isa env) "x86-64")))
+    (xa-fs-s3-tpl
+      '(let* ((xa-s-feb i64 $b) (xa-s-fel i64 $n))
+         (if (or (== xa-s-feb 0) (!= (and xa-s-feb 7) 0) (< xa-s-fel 24)) (trap bounds)) . $t)
+      (put m "$t"
+        (xa-fs-s3-tpl
+          (cond
+            ((and x64 leave-p)
+             '((let* ((xa-s-fmx i64 (zext i64 (load i32 $p 0))))
+                 (if (!= (and xa-s-fmx -65472) 0)
+                   (let* ((xa-s-fmm i64 (isa "x64-mxcsr-mask"))) (if (!= (and xa-s-fmx (xor xa-s-fmm -1)) 0) (trap bounds))))
+                 (isa-void "x64-fp-env-leave" xa-s-fmx))))
+            (x64 '((store i32 $p 4 (trunc i32 0)) (store i64 $p 8 0) (store i64 $p 16 0) (isa-void "x64-fp-env-enter" xa-s-feb)))
+            (leave-p
+             '((let* ((xa-s-fcr i64 (load i64 $p 0)) (xa-s-fsr i64 (load i64 $p 8)) (xa-s-fch i64 (load i64 $p 16)))
+                 (if (!= (and xa-s-fcr -134201096) 0) (trap bounds))
+                 (isa-void "a64-fp-env-leave" xa-s-fcr xa-s-fsr xa-s-fch))))
+            (t '((isa-void "a64-fp-env-enter" xa-s-feb))))
+          m)))))
 
 ;; Expand a void/noreturn privileged ISA or bounded hardware-ISR GPR setter statement into an Alien-S v2 form.
 (def- xa-fs-s3-expand-isa-stmt (x env fs)
@@ -380,10 +465,16 @@
          (list 'progn
            (list 'if (list 'or (list '== base 0) (list '< slen 10)) '(trap bounds))
            (list 'isa-void kind base))))
+      ((and (eq op 'x64-fpu-probe!) (fx= n 1))
+       (xa-fs-s3-expand-fpu-probe env))
       ((and (or (eq op 'x64-fxsave64!) (eq op 'x64-fxrstor64!)) (fx= n 2))
        (xa-fs-s3-expand-fxsave x env (eq op 'x64-fxrstor64!)))
       ((and (or (eq op 'x64-xsave64!) (eq op 'x64-xrstor64!)) (fx= n 3))
        (xa-fs-s3-expand-xsave x env fs (eq op 'x64-xrstor64!)))
+      ((and (or (eq op 'a64-fpsimd-save!) (eq op 'a64-fpsimd-restore!)) (fx= n 2))
+       (xa-fs-s3-expand-a64-fpsimd x env (eq op 'a64-fpsimd-restore!)))
+      ((and (or (eq op 'fp-env-enter!) (eq op 'fp-env-leave!)) (fx= n 2))
+       (xa-fs-s3-expand-fp-env x env (eq op 'fp-env-leave!)))
       ((and (or (eq op 'a64-daifset!) (eq op 'a64-daifclr!)) (fx= n 2))
        (let ((imm (xa-fs-s3-chk-imm4 (nth 1 x) op))
              (kind (if (eq op 'a64-daifset!) "a64-daifset" "a64-daifclr")))
@@ -601,7 +692,45 @@
 (def xa-fs-s3-licm-fpu-cals-map (xs m)
   (if (null xs) m (xa-fs-s3-licm-fpu-cals-map (cdr xs) (put m (car xs) t))))
 
-;; True when any instruction in `insts[i..n)` performs an `l.isa` FPU state op or calls an FPU-state-transfer callee.
+;; True when `kind` is an unprivileged FP-control `l.isa` gated by `--allow-fp-simd` (hosted or freestanding).
+(def xa-fs-s3-fp-env-isa-p (kind)
+  (or (equal kind "x64-fp-env-enter") (equal kind "x64-fp-env-leave")
+      (equal kind "a64-fp-env-enter") (equal kind "a64-fp-env-leave")))
+
+;; True when AArch64 instruction `ins` reads or writes EL0 `FPCR` (`23072`) or `FPSR` (`23073`).
+(def xa-fs-s3-a64-fpcr-sysreg-p (ins)
+  (and (pairp ins) (or (eq (car ins) 'mrs-sysreg) (eq (car ins) 'msr-sysreg))
+       (fx= (xa-list-len ins) 3) (numberp (nth 2 ins))
+       (or (fx= (nth 2 ins) 23072) (fx= (nth 2 ins) 23073))))
+
+;; True when `ins` is an AArch64 branch, conditional or not, to anything but the trap or a label in `loc-m`.
+(def- xa-fs-s3-a64-ext-br-p (ins loc-m)
+  (let ((k (case (car ins)
+             ((b b-far) 1) ((bcond bcond-far cbz cbz-far cbnz cbnz-far) 2) ((tbz tbz-far tbnz tbnz-far) 3) (else 0))))
+    (and (fx> k 0) (not (has loc-m (nth k ins))) (not (equal (nth k ins) "rt_prim_oob")))))
+
+;; Audit AArch64 MIR of an `(attrs fpu-state-transfer)` leaf: strictly call-free (ZERO `bl`, zero external jumps).
+(def xa-fs-s3-audit-a64-fpu-xfer-ir (ir fn-nm loc-m is-fpu-xfer)
+  (if (or (not is-fpu-xfer) (null ir)) t
+    (let* ((ins (car ir)) (op (car ins)))
+      (cond
+        ((or (eq op 'bl) (eq op 'blr) (eq op 'br))
+         (error (cat "freestanding MIR audit: call/indirect branch forbidden in call-free (attrs fpu-state-transfer) leaf " fn-nm)))
+        ((xa-fs-s3-a64-ext-br-p ins loc-m)
+         (error (cat "freestanding MIR audit: external branch forbidden in call-free (attrs fpu-state-transfer) leaf " fn-nm)))
+        (t (xa-fs-s3-audit-a64-fpu-xfer-ir (cdr ir) fn-nm loc-m is-fpu-xfer))))))
+
+;; Rewrite `(bl "rt_prim_oob") (brk 0)` trap stubs into direct inline `(b "rt_prim_oob")` for call-free AArch64 `fpu-xfer` leaves.
+(def xa-fs-s3-a64-inline-trap-jumps (xs acc)
+  (cond
+    ((null xs) (reverse acc))
+    ((and (pairp (car xs)) (equal (car xs) '(bl "rt_prim_oob")))
+     (let* ((r1 (cdr xs))
+            (r2 (if (and (pairp r1) (equal (car r1) '(brk 0))) (cdr r1) r1)))
+       (xa-fs-s3-a64-inline-trap-jumps r2 (cons '(b "rt_prim_oob") acc))))
+    (t (xa-fs-s3-a64-inline-trap-jumps (cdr xs) (cons (car xs) acc)))))
+
+;; True when any instruction in `insts[i..n)` performs an `l.isa` FPU/FP-control op or calls an FPU/FP-ctrl callee.
 (def- xa-fs-s3-licm-insts-fpu-bar-p (insts (i i64) (n i64) fpu-cals fpu-trans) -> bool
   (if (fx>= i n) nil
     (let* ((ins (vec-ref insts i))
@@ -611,7 +740,9 @@
          (let* ((ka (xa-air-v-get-attr (xa-air-inst-attrs ins) "isa"))
                 (kind (if (and (pairp ka) (stringp (cdr ka))) (cdr ka) "")))
            (if (or (equal kind "x64-fxsave64") (equal kind "x64-fxrstor64")
-                   (equal kind "x64-xsave64") (equal kind "x64-xrstor64") (equal kind "x64-mxcsr-mask"))
+                   (equal kind "x64-xsave64") (equal kind "x64-xrstor64") (equal kind "x64-mxcsr-mask")
+                   (equal kind "a64-fpsimd-save") (equal kind "a64-fpsimd-restore")
+                   (xa-fs-s3-fp-env-isa-p kind))
              t
              (xa-fs-s3-licm-insts-fpu-bar-p insts (fx+ i 1) n fpu-cals fpu-trans))))
         ((or (equal op "call") (equal op "call.rt"))
@@ -714,38 +845,64 @@
 (def- xa-fs-s3-fpu-xfer-closure (funcs seed)
   (xa-fs-s3-bfs-rev (map-keys seed) (xa-fs-s3-rev-cg-fns funcs (map)) seed))
 
-;; Attach `("noinline" t)`, `("fpu-state-transfer-trans" t)`, and `("fpu-xfer-callees" <map>)` to every
-;; transitive caller of `(attrs fpu-state-transfer)` so RA, IPRA, and LICM all respect FPU/MXCSR kills.
-(def- xa-fs-s3-tag-fpu-fns (funcs fset acc)
+;; `l.isa` kind of AIR-L instruction `ins`, or "".
+(def- xa-fs-s3-isa-kind (ins)
+  (let ((ka (xa-air-v-get-attr (xa-air-inst-attrs ins) "isa")))
+    (if (and (pairp ka) (stringp (cdr ka)) (equal (str (xa-air-inst-op ins)) "l.isa")) (cdr ka) "")))
+;; True when an AIR-L instruction in block `b` from index `i` on has an `l.isa` kind in `kinds`.
+(def- xa-fs-s3-blks-isa-p (blks b nb i kinds)
+  (if (fx>= b nb) nil
+    (let ((insts (xa-air-blk-insts (xa-air-v-blk-at blks b))))
+      (cond ((fx>= i (xa-air-v-ninsts insts)) (xa-fs-s3-blks-isa-p blks (fx+ b 1) nb 0 kinds))
+            ((xa-air-rt-in-list-p (xa-fs-s3-isa-kind (xa-air-v-inst-at insts i)) kinds) t)
+            (t (xa-fs-s3-blks-isa-p blks b nb (fx+ i 1) kinds))))))
+
+;; Names in `fns` whose own body changes FP state. With `ctrl-p`: FP-control barriers (`fp-env-*`, `x64-mxcsr-mask` and
+;; every transfer leaf). Without: transfer leaves that overwrite registers their callers must preserve, which leaves out
+;; an AArch64 leaf that only saves.
+(def- xa-fs-s3-seed-fpu-fns (fns ctrl-p m)
+  (if (null fns) m
+    (let* ((fn (car fns)) (blks (xa-air-fn-blocks fn)) (nb (xa-air-v-nblks blks))
+           (xf (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "fpu-state-transfer")))
+      (xa-fs-s3-seed-fpu-fns (cdr fns) ctrl-p
+        (if (cond (ctrl-p (or xf (xa-fs-s3-blks-isa-p blks 0 nb 0 '("x64-fp-env-enter" "x64-fp-env-leave" "a64-fp-env-enter" "a64-fp-env-leave" "x64-mxcsr-mask"))))
+                  (xf (or (not (xa-fs-s3-blks-isa-p blks 0 nb 0 '("a64-fpsimd-save"))) (xa-fs-s3-blks-isa-p blks 0 nb 0 '("a64-fpsimd-restore"))))
+                  (t nil))
+          (put m (xa-air-fn-name fn) t) m)))))
+
+;; Attach `("noinline" t)`, `("fpu-state-transfer-trans" t)`, `("fp-ctrl-barrier" t)`, and `("fpu-xfer-callees" <map>)`
+;; to every transitive caller of `(attrs fpu-state-transfer)` or `fp-env-enter!`/`fp-env-leave!` so RA, IPRA, LICM,
+;; and `-O2` FP constant folding all respect FPU/MXCSR/FPCR kills and barriers.
+(def- xa-fs-s3-tag-fpu-fns (funcs fset cset all-bar acc)
   (if (null funcs)
     (reverse acc)
-    (let* ((fn (car funcs)) (nm (xa-air-fn-name fn)) (ats (xa-air-fn-attrs fn)))
-      (if (not (has fset nm))
-        (xa-fs-s3-tag-fpu-fns (cdr funcs) fset (cons fn acc))
-        (let* ((a1 (if (xa-air-v-has-attr-p ats "noinline") ats (cons '("noinline" t) ats)))
-               (a2 (if (or (xa-air-v-has-attr-p a1 "fpu-state-transfer") (xa-air-v-has-attr-p a1 "fpu-state-transfer-trans"))
-                     a1 (cons '("fpu-state-transfer-trans" t) a1)))
-               (a3 (cons (list "fpu-xfer-callees" fset) a2)))
-          (xa-fs-s3-tag-fpu-fns (cdr funcs) fset
+    (let* ((fn (car funcs)) (nm (xa-air-fn-name fn)) (ats (xa-air-fn-attrs fn))
+           (in-f (has fset nm)) (in-c (has cset nm)))
+      (if (not (or in-f in-c))
+        (xa-fs-s3-tag-fpu-fns (cdr funcs) fset cset all-bar (cons fn acc))
+        (let* ((a1 (if (and in-f (not (xa-air-v-has-attr-p ats "noinline"))) (cons '("noinline" t) ats) ats))
+               (a2 (if (and in-f (not (xa-air-v-has-attr-p a1 "fpu-state-transfer"))
+                            (not (xa-air-v-has-attr-p a1 "fpu-state-transfer-trans")))
+                     (cons '("fpu-state-transfer-trans" t) a1) a1))
+               (a2b (if (and in-c (not (xa-air-v-has-attr-p a2 "fp-ctrl-barrier")))
+                      (cons '("fp-ctrl-barrier" t) a2) a2))
+               (a3 (cons (list "fpu-xfer-callees" all-bar) a2b)))
+          (xa-fs-s3-tag-fpu-fns (cdr funcs) fset cset all-bar
             (cons (xa-air-mk-fn nm (xa-air-fn-params fn) (xa-air-fn-rets fn)
                     (xa-air-fn-effects fn) (xa-air-fn-caps fn) (xa-air-fn-blocks fn)
                     (xa-air-fn-valtbl fn) (xa-air-fn-valord fn) (xa-air-fn-blkidx fn) a3) acc)))))))
 
-;; Propagate `(attrs fpu-state-transfer)` physical FP/vector/MXCSR kill summaries transitively across wrapper leaves.
+;; Propagate `(attrs fpu-state-transfer)` kills and `fp-env-enter!`/`fp-env-leave!` barriers transitively.
 (def xa-fs-s3-mark-fpu-xfer-mod (air-mod)
   (let* ((fns (xa-air-mod-funcs air-mod))
-         (seed (xa-fs-s3-seed-fpu-fns fns (map))))
-    (if (fx= (map-len seed) 0)
+         (fseed (xa-fs-s3-seed-fpu-fns fns nil (map)))
+         (cseed (xa-fs-s3-seed-fpu-fns fns t (map))))
+    (if (and (fx= (map-len fseed) 0) (fx= (map-len cseed) 0))
       air-mod
-      (let ((cl (xa-fs-s3-fpu-xfer-closure fns seed)))
+      (let* ((fcl (if (fx= (map-len fseed) 0) (map) (xa-fs-s3-fpu-xfer-closure fns fseed)))
+             (ccl (if (fx= (map-len cseed) 0) (map) (xa-fs-s3-fpu-xfer-closure fns cseed))))
         (xa-air-mk-mod (xa-air-mod-name air-mod) (xa-air-mod-data air-mod)
-          (xa-fs-s3-tag-fpu-fns fns cl nil) (xa-air-mod-attrs air-mod))))))
-
-(def- xa-fs-s3-seed-fpu-fns (fns m)
-  (if (null fns) m
-    (xa-fs-s3-seed-fpu-fns (cdr fns)
-      (if (xa-air-v-has-attr-p (xa-air-fn-attrs (car fns)) "fpu-state-transfer")
-        (put m (xa-air-fn-name (car fns)) t) m))))
+          (xa-fs-s3-tag-fpu-fns fns fcl ccl (map-merge fcl ccl) nil) (xa-air-mod-attrs air-mod))))))
 
 ;; Any module defining `(attrs hw-isr)`, `(attrs hw-isr-err)`, or `(attrs fpu-state-transfer)` MUST use `--trap-mode inline`.
 (def xa-fs-s3-check-hw-isr-trap-mode (leaves trap-mode-kind)
@@ -797,21 +954,25 @@
 (def xa-fs-s3-prune-dead-tramps (ir)
   (xa-fs-s3-prune-dead-tramps-go ir (xa-fs-s3-ref-lbls ir (map)) nil nil))
 
+;; True when x86-64 branch target `lbl` is neither a local label nor the trap.
+(def- xa-fs-s3-x64-ext-lbl-p (lbl)
+  (and (stringp lbl) (not (equal lbl "rt_prim_oob")) (not (xa-fs-s3-pfx-p lbl ".L"))))
+
 ;; Audit x86-64 MIR of an `(attrs fpu-state-transfer)` leaf: strictly call-free (ZERO machine `call` op 9, including NO
-;; `call rt_prim_oob`, zero indirect calls, zero tail jumps to other leaves) and zero FP/SIMD; reject 435..438 outside.
+;; `call rt_prim_oob`, zero indirect calls, zero tail jumps to other leaves) and zero FP/SIMD; reject 435..438 outside
+;; (except `(435 4)` stack-scratch `fxsave64 [rsp]` used by `x64-fpu-probe!` and user-mode `fp-env-leave!`).
 (def xa-fs-s3-audit-fpu-xfer-ir (ir fn-nm is-fpu-xfer)
   (if (null ir) t
     (let* ((ins (car ir)) (op (if (pairp ins) (car ins) -1)))
       (cond
-        ((and (not is-fpu-xfer) (fx>= op 435) (fx<= op 438))
+        ((and (not is-fpu-xfer) (fx>= op 435) (fx<= op 438) (not (equal ins '(435 4))))
          (error (cat "freestanding MIR audit: fxsave/fxrstor/xsave/xrstor (op " (str op) ") requires (attrs fpu-state-transfer) in " fn-nm)))
         ((and is-fpu-xfer (fx= op 59))
          (error (cat "freestanding MIR audit: indirect call forbidden in (attrs fpu-state-transfer) leaf " fn-nm)))
         ((and is-fpu-xfer (fx= op 9))
          (error (cat "freestanding MIR audit: machine call to " (str (nth 1 ins)) " forbidden in call-free (attrs fpu-state-transfer) leaf " fn-nm)))
-        ((and is-fpu-xfer (or (fx= op 7) (fx= op 8)) (stringp (nth 1 ins)) (not (equal (nth 1 ins) "rt_prim_oob"))
-              (not (xa-fs-s3-pfx-p (nth 1 ins) ".L")))
-         (error (cat "freestanding MIR audit: tail jump to " (nth 1 ins) " forbidden in call-free (attrs fpu-state-transfer) leaf " fn-nm)))
+        ((and is-fpu-xfer (fx>= op 5) (fx<= op 8) (xa-fs-s3-x64-ext-lbl-p (nth (if (fx<= op 6) 2 1) ins)))
+         (error (cat "freestanding MIR audit: tail jump to " (nth (if (fx<= op 6) 2 1) ins) " forbidden in call-free (attrs fpu-state-transfer) leaf " fn-nm)))
         (t (xa-fs-s3-audit-fpu-xfer-ir (cdr ir) fn-nm is-fpu-xfer))))))
 
 ;; Check exact prefix match `xs` starts with `pfx`; returns remaining tail on match or `'mismatch`.

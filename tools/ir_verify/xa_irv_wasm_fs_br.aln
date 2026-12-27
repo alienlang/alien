@@ -1056,8 +1056,9 @@
            (e (if ok-f
                 (cond
                   ((not (or (stringp (car f)) (symbolp (car f)))) (cat (str (car f)) ": malformed AArch64 MIR function name"))
-                  ((not (or (null (nth 3 f)) (eq (nth 3 f) t) (eq (nth 3 f) 'isr)))
-                   (cat (str (car f)) ": invalid AArch64 MIR function mode tag (expected t, nil, or isr): " (str (nth 3 f))))
+                  ((not (or (null (nth 3 f)) (eq (nth 3 f) t) (eq (nth 3 f) 'isr) (eq (nth 3 f) 'fpu-xfer)))
+                   (cat (str (car f)) ": invalid AArch64 MIR function mode tag (expected t, nil, isr, or fpu-xfer): " (str (nth 3 f))))
+                  ((eq (nth 3 f) 'fpu-xfer) nil)
                   (t (xav-a64-check-fs-fp-insts (nth 4 f) (str (car f)) 0 allow-fp (eq (nth 3 f) 'isr))))
                 nil)))
       (if (not (null e)) (values e isr-set)

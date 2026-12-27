@@ -394,6 +394,25 @@
        (error "freestanding: wasm32-none static-buf storage exceeds 4194304 bytes (Wasm32 objects materialize .bss zero bytes; use (wasm-heap-base)/(wasm-memory-grow) for large heaps)"))
       (t t))))
 
+;; Count occurrences of operator symbol `sym` in call position `(sym ...)` across `stk`.
+(def- xa-fs-s3-count-op (stk sym n)
+  (if (null stk) n
+    (let ((x (car stk)) (rest (cdr stk)))
+      (if (pairp x)
+        (xa-fs-s3-count-op (cons (car x) (cons (cdr x) rest)) sym (if (eq (car x) sym) (fx+ n 1) n))
+        (xa-fs-s3-count-op rest sym n)))))
+
+;; Build the 3 compiler-owned private local `.bss` FPU profile word records (`xa_fpu_mask`, `xa_fpu_size`, `xa_fpu_mxcsr`).
+(def- xa-fs-s3-fpu-prof-recs (idx0)
+  (list (xa-fs-s3-mk 'i64 "xa_fpu_mask" ".bss" 8 8 'i64 nil 'local nil nil 1 'fpu-prof idx0)
+        (xa-fs-s3-mk 'i64 "xa_fpu_size" ".bss" 8 8 'i64 nil 'local nil nil 1 'fpu-prof (fx+ idx0 1))
+        (xa-fs-s3-mk 'i64 "xa_fpu_mxcsr" ".bss" 8 8 'i64 nil 'local nil nil 1 'fpu-prof (fx+ idx0 2))))
+
+;; True when lexical `env` carries `sctx` with cached x86-64 FPU CPU profile enabled.
+(def xa-fs-s3-has-fpu-prof-p (env)
+  (let ((sctx (xa-sb-get-val "xa-s-sctx" env)))
+    (and (vecp sctx) (fx> (vec-len sctx) 13) (not (null (vec-ref sctx 13))))))
+
 ;; Parse, gate, and package module statics into a static context (always returned so `wasm-*` intrinsics see the target).
 ;; `cfg` is the validated freestanding configuration vector; `leaves` the source leaf metadata.
 (def xa-fs-s3-prepare (forms cfg leaves)
@@ -404,22 +423,33 @@
          (wasm-at-p (and (fx> (vec-len cfg) 43) (not (null (vec-ref cfg 43)))))
          (flags (list (vec-ref cfg 29) (vec-ref cfg 30) (vec-ref cfg 17) (if (numberp aapi) aapi 0) wasm-at-p))
          (col (xa-fs-s3-collect forms 0 nil (map)))
-         (has-st (pairp (car col)))
-         (_out (if (and has-st (or (stringp (vec-ref cfg 5)) (stringp (vec-ref cfg 6))))
+         (has-user-st (pairp (car col)))
+         (np (xa-fs-s3-count-op forms 'x64-fpu-probe! 0))
+         (_pc (cond
+                ((fx> np 1) (error "Alien-S: at most one (x64-fpu-probe!) site is allowed per module (single-writer profile contract)"))
+                ((and (fx= np 1) (not (equal isa "x86-64"))) (error "Alien-S: (x64-fpu-probe!) is only supported on x86-64 targets"))
+                ((and (fx= np 1) (not (vec-ref cfg 16))) (error "freestanding: (x64-fpu-probe!) requires --allow-priv-isa"))
+                ((and (fx= np 1) (or (stringp (vec-ref cfg 5)) (stringp (vec-ref cfg 6))))
+                 (error "freestanding: (x64-fpu-probe!) requires --out-obj (writable .bss profile words; flat --out-bin/--out-elf images keep S3-6 inline CPUID)"))
+                (t t)))
+         (has-prof (fx= np 1))
+         (has-st (or has-user-st has-prof))
+         (_out (if (and has-user-st (or (stringp (vec-ref cfg 5)) (stringp (vec-ref cfg 6))))
                  (error "freestanding: static storage requires --out-obj (flat --out-elf/--out-bin images have no loader for .bss/.data/.tbss)")
                  t))
          (_tls (if (and (vec-ref cfg 30) (not (vec-ref cfg 29))) (error "freestanding: --allow-tls requires --allow-static-mut") t))
          (_grow (if (and (vec-ref cfg 31) (not is-wasm)) (error "freestanding: --allow-wasm-grow requires --target wasm32-none") t))
-         (rs (if has-st
-               (xa-fs-s3-gate-all (car col) flags okind (xa-tgt-name td) (xa-tgt-android-p td) (xa-fs-s3-taken-names forms (map))
-                 (xa-fs-s3-leaf-emits leaves (map)) (vec-ref cfg 14) (vec-ref cfg 11) nil)
-               nil))
-         (rm (xa-fs-s3-rec-map rs (map)))
+         (urs (if has-user-st
+                (xa-fs-s3-gate-all (car col) flags okind (xa-tgt-name td) (xa-tgt-android-p td) (xa-fs-s3-taken-names forms (map))
+                  (xa-fs-s3-leaf-emits leaves (map)) (vec-ref cfg 14) (vec-ref cfg 11) nil)
+                nil))
+         (rs (if has-prof (xa-append-fast urs (xa-fs-s3-fpu-prof-recs (xa-list-len urs))) urs))
+         (rm (xa-fs-s3-rec-map urs (map)))
          (_mg (xa-fs-s3-mod-gates rs cfg okind))
-         (iso (if has-st (xa-fs-s3-isr-scan forms rm (map) (map)) nil))
-         (_isr (if has-st (xa-fs-s3-isr-check rs (car iso) (cdr iso)) t)))
+         (iso (if has-user-st (xa-fs-s3-isr-scan forms rm (map) (map)) nil))
+         (_isr (if has-user-st (xa-fs-s3-isr-check urs (car iso) (cdr iso)) t)))
     (vec rs rm is-wasm (not (null (vec-ref cfg 31))) has-st okind (vec-ref cfg 24) isa (vec-ref cfg 30)
-         (and is-wasm (xa-fs-s3-mentions-p forms 'wasm-heap-base)) nil tsan-p wasm-at-p)))
+         (and is-wasm (xa-fs-s3-mentions-p forms 'wasm-heap-base)) nil tsan-p wasm-at-p has-prof)))
 
 ;; True when symbol `sym` occurs anywhere in `stk` (worklist over the source forms).
 (def- xa-fs-s3-mentions-p (stk sym)
@@ -869,7 +899,7 @@
            (psums (xa-fs-s3-pd-kahn (at sc 3) (at sc 0) (at sc 1) (at sc 2) (map))))
       (vec (vec-ref sctx 0) (vec-ref sctx 1) (vec-ref sctx 2) (vec-ref sctx 3) (vec-ref sctx 4)
            (vec-ref sctx 5) (vec-ref sctx 6) (vec-ref sctx 7) (vec-ref sctx 8) (vec-ref sctx 9) psums
-           (vec-ref sctx 11) (vec-ref sctx 12)))))
+           (vec-ref sctx 11) (vec-ref sctx 12) (if (fx> (vec-len sctx) 13) (vec-ref sctx 13) nil)))))
 
 ;;; ============================================================================
 ;;; 4. Section planning, MIR `(sdata-table ...)`, TLS encode-time expansion, and object dispatch
@@ -959,9 +989,10 @@
          (fl2 (if (at r 11) (cons "tls" fl1) fl1))
          (fl3 (if (at r 10) (cons "atomic" fl2) fl2))
          (fl4 (if (eq (at r 9) 'export) (cons "export" fl3) fl3))
-         (fl5 (if (or (eq (at r 6) 'f32) (eq (at r 6) 'f64)) (cons (symbol-to-string (at r 6)) fl4) fl4)))
+         (fl5 (if (or (eq (at r 6) 'f32) (eq (at r 6) 'f64)) (cons (symbol-to-string (at r 6)) fl4) fl4))
+         (fl6 (if (eq (at r 14) 'fpu-prof) (cons "fpu-profile" fl5) fl5)))
     (bytes-concat (list "(" (xa-ir-sexp-esc (at r 2)) " " (xa-ir-sexp-esc sec) " " (str (at r 4)) " " (str (at r 5)) " ("
-                        (xa-fs-s3-join-sp (reverse fl5) "") " (off " (str off) ") (sym " (xa-ir-sexp-esc (at r 13)) ")))"))))
+                        (xa-fs-s3-join-sp (reverse fl6) "") " (off " (str off) ") (sym " (xa-ir-sexp-esc (at r 13)) ")))"))))
 
 ;; Join strings with single spaces.
 (def- xa-fs-s3-join-sp (xs acc) (if (null xs) acc (xa-fs-s3-join-sp (cdr xs) (if (equal acc "") (car xs) (cat acc " " (car xs))))))
@@ -1246,6 +1277,16 @@
   (and (or (equal (car ins) 7) (equal (car ins) 8)) (pairp (cdr ins)) (stringp (nth 1 ins)) (has call-m (nth 1 ins))
        (not (equal (nth 1 ins) "rt_prim_oob"))))
 
+;; True when reversed instructions `acc` end by setting the return register to a constant on every path to this `ret`.
+(def- xa-fs-s3-sc-r0-const-p (acc is-x64)
+  (if (null acc) nil
+    (let* ((ins (car acc)) (op (car ins)))
+      (cond ((and (equal op (if is-x64 4 'movz)) (equal (nth 1 ins) 0)) t)
+            ((if is-x64 (or (equal op 0) (xa-air-rt-in-list-p op '(5 6 7 8 9 21)) (xa-fs-s3-in-p (xa-fs-s3-x64-wr ins) 0))
+               (or (xa-air-rt-in-list-p op '(lbl b bl ret bcond cbz cbnz tbz tbnz)) (null (cdr ins)) (equal (nth 1 ins) 0)
+                     (and (xa-air-rt-in-list-p op '(ldp-off ldp-post)) (equal (nth 2 ins) 0)))) nil)
+            (t (xa-fs-s3-sc-r0-const-p (cdr acc) is-x64))))))
+
 ;; Rewrite `ir` inserting the scrub of `mask` before every `ret` (and expanding x86-64 tail jumps); short x86-64 branch
 ;; forms are widened so the caller can re-relax the chunk. Returns the new instruction list.
 (def- xa-fs-s3-sc-rewrite (ir is-x64 mask call-m acc)
@@ -1254,7 +1295,8 @@
     (let* ((ins (car ir)) (op (car ins)))
       (cond
         ((if is-x64 (equal op 21) (eq op 'ret))
-         (xa-fs-s3-sc-rewrite (cdr ir) is-x64 mask call-m (cons ins (xa-fs-s3-sc-emit mask is-x64 0 acc))))
+         (xa-fs-s3-sc-rewrite (cdr ir) is-x64 mask call-m
+           (cons ins (xa-fs-s3-sc-emit (if (and (xa-fs-s3-in-p mask 0) (xa-fs-s3-sc-r0-const-p acc is-x64)) (fx- mask 1) mask) is-x64 0 acc))))
         ((and is-x64 (xa-fs-s3-sc-tail-p ins call-m))
          (xa-fs-s3-sc-rewrite (cdr ir) is-x64 mask call-m
            (cons '(21) (cons '(11 4 8) (xa-fs-s3-sc-emit mask is-x64 0 (cons (list 9 (nth 1 ins)) (cons '(12 4 8) acc)))))))
@@ -1290,13 +1332,26 @@
 (def- xa-fs-s3-sc-ret-mask (tys is-x64)
   (xa-fs-s3-sc-regs-mask (if is-x64 '(0 2 1 8) '(0 1 2 3 4 5 6 7)) (xa-fs-s3-sc-gpr-cnt tys 0) 0))
 
+;; True when an AArch64 instruction of `ir` may write `x0`. Operand 0 of an FP instruction is `d0`, unless it moves or converts
+;; an FP value to a general register.
+(def- xa-fs-s3-sc-w0-p (ir)
+  (if (null ir) nil
+    (let* ((ins (car ir)) (op (car ins)))
+      (if (and (xa-fs-s3-in-p (xa-fs-s3-sc-written (list ins) nil 0) 0)
+               (or (xa-fs-s3-any-pfx-p (symbol-to-string op) '("fmov-x" "fcvtzs-x" "v-umov-" "v-smov-"))
+                   (not (xa-fs-s3-any-pfx-p (symbol-to-string op) '("f" "v" "scvtf" "ucvtf" "ldp-d" "ldp-q"))))
+               (not (xa-air-rt-in-list-p op '(ldr-d ldur-d ldr-s ldur-s ldr-q ldur-q ldr-rd ldr-rs ldr-rq))))
+        t (xa-fs-s3-sc-w0-p (cdr ir))))))
+
 ;; Scrub mask of one leaf: may-set registers it writes, minus the GPR return lanes of `tys`, restricted to caller-saved GPRs.
+;; The written set reads an FP destination as its number, so `d0` alone must not make the leaf clear an `x0` it never wrote.
 (def- xa-fs-s3-sc-mask (ir lf tys is-x64)
   (let* ((sd (xa-fs-s3-sc-seeds (nth 2 lf) (xa-fs-s3-sc-argregs is-x64) 0 nil))
          (fx (xa-fs-s3-sc-fix ir is-x64 (car sd) (map) (cdr sd) 0))
          (cs (if is-x64 4039 262143))
-         (rm (xa-fs-s3-sc-ret-mask tys is-x64)))
-    (fxand (fxand (car fx) (xa-fs-s3-sc-written ir is-x64 0)) (fxand cs (fx- -1 rm)))))
+         (rm (xa-fs-s3-sc-ret-mask tys is-x64))
+         (m (fxand (fxand (car fx) (xa-fs-s3-sc-written ir is-x64 0)) (fxand cs (fx- -1 rm)))))
+    (if (and (not is-x64) (xa-fs-s3-in-p m 0) (not (xa-fs-s3-sc-w0-p ir))) (fx- m 1) m)))
 
 ;; Scrub every leaf of a static-bearing module before `ret` (returns `prepped` unchanged when the module has no statics).
 (def xa-fs-s3-scrub-rets (prepped leaves call-m is-x64 ro-pack)
@@ -1305,14 +1360,15 @@
     (xa-fs-s3-scrub-loop prepped leaves call-m is-x64 nil)))
 
 ;; Rewrite each `(size . ir)` leaf whose scrub mask is non-empty, recomputing its exact size. `(attrs isr)` leaves
-;; already restore every GPR they touch before `ret`, so they are never scrubbed. `ps` and `lfs` must pair up exactly.
+;; already restore every GPR they touch before `ret`, so they are never scrubbed; `fpu-xfer` leaves are scrubbed like
+;; ordinary ones. `ps` and `lfs` must pair up exactly.
 (def- xa-fs-s3-scrub-loop (ps lfs call-m is-x64 acc)
   (cond
     ((and (null ps) (null lfs)) (reverse acc))
     ((or (null ps) (null lfs)) (xa-fs-p3-leaf-count-err "static return scrub"))
     (t
-     (let* ((p (car ps)) (lf (car lfs)) (tys (xa-fs-s3-sc-ret-tys lf))
-            (mask (if (nth 4 lf) 0 (xa-fs-s3-sc-mask (cdr p) lf tys is-x64)))
+     (let* ((p (car ps)) (lf (car lfs)) (tys (xa-fs-s3-sc-ret-tys lf)) (k (nth 4 lf))
+            (mask (if (or (null k) (eq k 'fpu-xfer)) (xa-fs-s3-sc-mask (cdr p) lf tys is-x64) 0))
             (p1 (if (fx= mask 0)
                   p
                   (let ((ir (xa-fs-s3-sc-rewrite (cdr p) is-x64 mask call-m nil)))
