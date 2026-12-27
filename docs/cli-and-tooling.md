@@ -1039,13 +1039,13 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
   Auth v1 decision kernel ([`lib/os/vault_access.aln`](../lib/os/vault_access.aln), 18 extracted roots),
   stateful v1 kernel ([`lib/os/vault_sm.aln`](../lib/os/vault_sm.aln)), v2 decision kernel
   ([`lib/os/vault_v2_access.aln`](../lib/os/vault_v2_access.aln), 11 extracted roots), stateful v2 kernel
-  ([`lib/os/vault_v2_sm.aln`](../lib/os/vault_v2_sm.aln)), v2.1 PQ hybrid decision kernel
+  ([`lib/os/vault_mods/vault_v2_sm.aln`](../lib/os/vault_mods/vault_v2_sm.aln)), v2.1 PQ hybrid decision kernel
   ([`lib/os/vault_pq_access.aln`](../lib/os/vault_pq_access.aln), 7 extracted roots `PQ-0..PQ-6`), and
-  extended surfaces decision kernel ([`lib/os/vault_ext_access.aln`](../lib/os/vault_ext_access.aln), 3
+  extended surfaces decision kernel ([`lib/os/vault_mods/vault_ext_access.aln`](../lib/os/vault_mods/vault_ext_access.aln), 3
   extracted roots `EXT-1..EXT-3`), canonical `AOSVLT1`/`AOSVLT2`/`AOSVP1` codecs and `VV1..VV10` validator
   (`lib/os/vault_{ui_abi,abi,profiles,store_v2}.aln`), companion-subsystem live adapters
   (`lib/os/vault_{whole,browser_v17,browser_v18,ks,wl,kvm_tpm}_bridge.aln`,
-  [`lib/os/vault_tls13.aln`](../lib/os/vault_tls13.aln), [`lib/os/vault_ssh.aln`](../lib/os/vault_ssh.aln),
+  [`lib/os/vault_mods/vault_tls13.aln`](../lib/os/vault_mods/vault_tls13.aln), [`lib/os/vault_mods/vault_ssh.aln`](../lib/os/vault_mods/vault_ssh.aln),
   standalone CLI [`tools/alienkey.aln`](../tools/alienkey.aln)), v2 import/export, COSE hardware
   unlock/`UV=1` Passkeys (`create()` + `get()`), `AOSVLTSYNC1`/`AOSRLY1` & `AOSVLTSYNC2` hybrid
   `ML-KEM-768 + ML-DSA-65` multi-device sync (`lib/os/vault_{import,hw_uv,sync,sync_relay,pq_sync}.aln`),

@@ -454,7 +454,7 @@
                                                   "--module" "OsVaultPqExtracted" "--import-prelude" "--untyped"
                                                   "--out" out) ""))
                             (out2 (sh/path-join ptd "OsVaultExtExtracted.lean"))
-                            (r2 (sh/exec-cmd (list "./build/alien-lean" "--file" "lib/os/vault_ext_access.aln"
+                            (r2 (sh/exec-cmd (list "./build/alien-lean" "--file" "lib/os/vault_mods/vault_ext_access.aln"
                                                    "--module" "OsVaultExtExtracted" "--import-prelude" "--untyped"
                                                    "--out" out2) "")))
                        (and (fx= (at r 0) 0)

@@ -948,12 +948,12 @@
     (direct-entry "os-vault-sm" "lib/os/vault_sm.aln" "OsVaultSmExtracted"
       "bench/verify/vault/OsVaultSmExtracted.lean" t nil (list "bench/verify/vault/OsVaultStateSafety.lean")
       "./build/alien-lean --file lib/os/vault_sm.aln --module OsVaultSmExtracted --import-prelude --untyped --out bench/verify/vault/OsVaultSmExtracted.lean")
-    (direct-entry "os-vault-ext" "lib/os/vault_ext_access.aln" "OsVaultExtExtracted"
+    (direct-entry "os-vault-ext" "lib/os/vault_mods/vault_ext_access.aln" "OsVaultExtExtracted"
       "bench/verify/vault/OsVaultExtExtracted.lean" t nil (list "bench/verify/vault/OsVaultExtSafety.lean")
-      "./build/alien-lean --file lib/os/vault_ext_access.aln --module OsVaultExtExtracted --import-prelude --untyped --out bench/verify/vault/OsVaultExtExtracted.lean")
-    (direct-entry "os-vault-v2-sm" "lib/os/vault_v2_sm.aln" "OsVaultV2SmExtracted"
+      "./build/alien-lean --file lib/os/vault_mods/vault_ext_access.aln --module OsVaultExtExtracted --import-prelude --untyped --out bench/verify/vault/OsVaultExtExtracted.lean")
+    (direct-entry "os-vault-v2-sm" "lib/os/vault_mods/vault_v2_sm.aln" "OsVaultV2SmExtracted"
       "bench/verify/vault/OsVaultV2SmExtracted.lean" t nil (list "bench/verify/vault/OsVaultV2StateSafety.lean")
-      "./build/alien-lean --file lib/os/vault_v2_sm.aln --module OsVaultV2SmExtracted --import-prelude --untyped --out bench/verify/vault/OsVaultV2SmExtracted.lean")))
+      "./build/alien-lean --file lib/os/vault_mods/vault_v2_sm.aln --module OsVaultV2SmExtracted --import-prelude --untyped --out bench/verify/vault/OsVaultV2SmExtracted.lean")))
 
 ;; Return the complete deterministic manifest of all Lean extraction-drift checks.
 (def- full-manifest () -> (list CheckEntry)
