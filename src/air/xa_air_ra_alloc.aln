@@ -1550,7 +1550,7 @@
 ;; known vreg count when IDs are dense, else 0.
 (def- xa-air-ra-ls-run (sorted-ivs cx target wst (nv i64))
   (let* ((n (vec-len (xa-air-ra-tgt-reg-names target)))
-         (ord-ivs (xa-air-ra-prio-same-start sorted-ivs nil))
+         (ord-ivs (xa-air-ra-prio-same-start sorted-ivs nil (not (equal (xa-air-ra-tgt-name target) "x86-64"))))
          (loc-n (if (fx> nv 0) nv (fx+ (xa-air-ra-max-vid ord-ivs -1) 1))))
     (xa-air-ra-ls-loop-u ord-ivs ord-ivs cx (i64-vec-make (fx+ loc-n 1) -1) loc-n
       (vec-make (fx+ n 1) nil) nil wst 0 (i64-vec-make (fx+ n 1) -1) n)))

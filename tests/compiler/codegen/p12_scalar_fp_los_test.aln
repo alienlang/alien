@@ -290,9 +290,9 @@
              (sp (string-find r " " 0)))
         (if (fx< sp 0) r (sub r 0 sp))))))
 
-;; Extracts the `.data+0x...` relocation target from an objdump reloc line, or "".
-(def- reloc-data-tgt ((ln str)) -> str
-  (let ((p (string-find ln ".data+" 0)))
+;; Extracts the `.rodata+0x...` relocation target from an objdump reloc line, or "".
+(def- reloc-rodata-tgt ((ln str)) -> str
+  (let ((p (string-find ln ".rodata+" 0)))
     (if (fx< p 0) "" (s/trim (sub ln p (len ln))))))
 
 ;; True when string `x` is already in list `xs`.
@@ -324,7 +324,7 @@
         ((not (fx= addr next)) nil)
         (t (dump-hex (cdr lines) (fx+ next 16) (cons (s/replace-all (sub ln (fx+ sp 1) e) " " "") acc)))))))
 
-;; The 16 bytes (32 hex digits) a RIP-relative `movdqu` with PC32 reloc target `.data+0xOFF` loads (OFF + 4), or "".
+;; The 16 bytes (32 hex digits) a RIP-relative `movdqu` with PC32 reloc target `.rodata+0xOFF` loads (OFF + 4), or "".
 (def- pool-val ((hx str) (tgt str)) -> str
   (let* ((p (string-find tgt "+0x" 0))
          (off (if (fx< p 0) -1 (hex-val (sub tgt (fx+ p 3) (len tgt)) 0 0)))
@@ -346,7 +346,7 @@
     (let* ((ln (car lines))
            (ins (parse-ins-line ln)))
       (if (null ins)
-        (let* ((tgt (if want-rel (reloc-data-tgt ln) ""))
+        (let* ((tgt (if want-rel (reloc-rodata-tgt ln) ""))
                (ut1 (if (and (fx> (len tgt) 0) (not (str-mem-p tgt ut))) (cons tgt ut) ut)))
           (scan-xfn-disasm (cdr lines) p2 p1m p1o (if (fx> (len tgt) 0) nil want-rel) pc ps uj ub pl ut1))
         (let* ((m (car ins))
@@ -410,7 +410,7 @@
     (if (or (null objdump) (null nm-bin))
       (progn (print "[SKIP] disasm/pool checks: objdump or nm not found") f0)
       (let* ((dis (at (sh/exec-cmd (list objdump "-d" "-r" "-M" "intel" obj-x64) "") 1))
-             (hx (dump-hex (s/split-lines (at (sh/exec-cmd (list objdump "-s" "-j" ".data" obj-x64) "") 1)) 0 nil))
+             (hx (dump-hex (s/split-lines (at (sh/exec-cmd (list objdump "-s" "-j" ".rodata" obj-x64) "") 1)) 0 nil))
              (nma (at (sh/exec-cmd (list nm-bin obj-a64) "") 1))
              (xlines (extract-xfn-lines (s/split-lines dis) nil nil))
              (st (scan-xfn-disasm xlines "" "" "" nil 0 0 0 0 0 nil))

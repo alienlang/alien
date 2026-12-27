@@ -2443,31 +2443,38 @@
         (if (or (fx= e-elig 0) (null q-eo)) (i64-vec-set lv1 loc-n -1)
           (xa-air-ra-chain-walk q-eo nil (list vid) 12 ch eo (vec-ref cx 14) e-elig lv1 loc-n))))))
 
-;; Stably partitions one contiguous same-start run (`s >= 0`) so intervals with outgoing edge-copy partners come first.
-(def- xa-air-ra-prio-run (xs (s i64) hi lo)
-  (if (and (pairp xs) (fx= (vec-ref (car xs) 2) s))
-    (let ((iv (car xs)))
-      (if (not (null (xa-air-ra-iv-eout iv)))
-        (xa-air-ra-prio-run (cdr xs) s (cons iv hi) lo)
-        (xa-air-ra-prio-run (cdr xs) s hi (cons iv lo))))
-    (cons (xa-rev-prepend hi (reverse lo)) xs)))
+;; Placement rank (0..3) of `iv` among same-start siblings: 2 for an outgoing edge copy plus, with `in-p` (targets that try
+;; edge-copy partners before ties), 1 for at least two copy sources: a loop parameter's entry source is already placed, while
+;; an entry constant leaves only the unplaced backedge source.
+(def- xa-air-ra-prio-rank (iv in-p) -> i64
+  (let ((ein (xa-air-ra-iv-ein iv)))
+    (fx+ (if (null (xa-air-ra-iv-eout iv)) 0 2) (if (and in-p (pairp ein) (pairp (cdr ein))) 1 0))))
 
-;; Zero-alloc check: true iff any equal-start run (`s >= 0`) has an un-partnered interval before a partnered one.
-(def- xa-air-ra-prio-needed-p (xs) -> bool
+;; Pushes the same-start run `xs` (start `s >= 0`) onto `acc` by descending rank from `k`, stably, scanning it once per rank
+;; via `p`, so no sibling takes the register of another's placed copy source. Returns `(acc . rest)`.
+(def- xa-air-ra-prio-run (xs p (s i64) (k i64) in-p acc)
+  (cond
+    ((and (pairp p) (fx= (vec-ref (car p) 2) s))
+     (xa-air-ra-prio-run xs (cdr p) s k in-p (if (fx= (xa-air-ra-prio-rank (car p) in-p) k) (cons (car p) acc) acc)))
+    ((fx= k 0) (cons acc p))
+    (t (xa-air-ra-prio-run xs xs s (fx- k 1) in-p acc))))
+
+;; Zero-alloc check: true iff any equal-start run (`s >= 0`) has a lower-ranked interval right before a higher-ranked one.
+(def- xa-air-ra-prio-needed-p (xs in-p) -> bool
   (if (or (null xs) (null (cdr xs))) nil
     (let* ((a (car xs)) (b (car (cdr xs))) (sa (vec-ref a 2)))
-      (if (and (fx>= sa 0) (fx= sa (vec-ref b 2)) (null (xa-air-ra-iv-eout a)) (not (null (xa-air-ra-iv-eout b)))) t
-        (xa-air-ra-prio-needed-p (cdr xs))))))
+      (if (and (fx>= sa 0) (fx= sa (vec-ref b 2)) (fx< (xa-air-ra-prio-rank a in-p) (xa-air-ra-prio-rank b in-p))) t
+        (xa-air-ra-prio-needed-p (cdr xs) in-p)))))
 
-;; Reorders ties at equal start positions (`s >= 0`) so partnered block params allocate before un-partnered siblings.
-(def xa-air-ra-prio-same-start (xs acc)
+;; Reorders ties at equal start positions (`s >= 0`) by descending xa-air-ra-prio-rank (partnered block params first).
+(def xa-air-ra-prio-same-start (xs acc in-p)
   (cond
-    ((and (null acc) (not (xa-air-ra-prio-needed-p xs))) xs)
+    ((and (null acc) (not (xa-air-ra-prio-needed-p xs in-p))) xs)
     ((null xs) (reverse acc))
     ((or (null (cdr xs)) (fx< (vec-ref (car xs) 2) 0) (not (fx= (vec-ref (car xs) 2) (vec-ref (car (cdr xs)) 2))))
-     (xa-air-ra-prio-same-start (cdr xs) (cons (car xs) acc)))
-    (t (let ((pr (xa-air-ra-prio-run xs (vec-ref (car xs) 2) nil nil)))
-         (xa-air-ra-prio-same-start (cdr pr) (xa-rev-prepend (car pr) acc))))))
+     (xa-air-ra-prio-same-start (cdr xs) (cons (car xs) acc) in-p))
+    (t (let ((pr (xa-air-ra-prio-run xs xs (vec-ref (car xs) 2) 3 in-p acc)))
+         (xa-air-ra-prio-same-start (cdr pr) (car pr) in-p)))))
 
 ;; Total active positions in ascending closed ranges `rs` at or after `from-s`.
 (def xa-air-ra-ranges-len-from (rs (from-s i64) (acc i64)) -> i64

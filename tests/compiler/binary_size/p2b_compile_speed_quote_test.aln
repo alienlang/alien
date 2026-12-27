@@ -5,7 +5,8 @@
 ;;;    concurrent first-use via `pmap`, and GC survival under `-O1`, `-O2`, and `--gc-size 65536`.
 ;;; 2. Hybrid preassembled-template `x86-64-linux --out-obj` (`-O1`, `-O2`, `--verify-ir`, `--lib`) link + run parity.
 ;;; 3. Fused parallel round-robin `aarch64-linux` (`--bin` & `--out-obj`, `-O1`, `-O2`, `--verify-ir`, `--lib`) parity.
-;;; 4. `build/alien-compiler` binary size ratchet (`<= 40.7 MB`, 247 modules, aligned with `bench/perf_guard/budgets.json` `size.compiler.bytes`).
+;;; 4. `build/alien-compiler` binary size ratchet: the `size.compiler.bytes` budget of `bench/perf_guard/budgets.json` plus its
+;;;    `size` tolerance, the same limit Perf-Guard enforces.
 ;;; Usage: [COMPILER=...] [ALIEN=...] ./tests/compiler/binary_size/p2b_compile_speed_quote_test.aln [work-dir]
 
 (import str :as s)
@@ -307,18 +308,50 @@
                (ck (and (fx= (at rag 0) 0) (equal (s/trim (at rag 1)) "42"))
                    "xqp-v2 boundaries a64 GC64K qemu run == 42" (cat (at rag 1) (at rag 2))))))))))
 
+;; Index of the first `,`, `}` or newline of `txt` at or after `i`, or the length of `txt`.
+(def- json-num-end ((txt str) (i i64)) -> i64
+  (if (or (fx>= i (len txt)) (fx= (byte txt i) 44) (fx= (byte txt i) 125) (fx= (byte txt i) 10)) i
+    (json-num-end txt (fx+ i 1))))
+
+;; Integer value of the first `"key": N` at or after the first `"section"` of the JSON text `txt`, or -1.
+(def- json-int ((txt str) (section str) (key str)) -> i64
+  (let* ((s (string-find txt (cat "\"" section "\"") 0))
+         (kq (cat "\"" key "\": "))
+         (k (if (fx< s 0) -1 (string-find txt kq s)))
+         (b (fx+ k (len kq)))
+         (v (if (fx< k 0) nil (s/parse-uint (s/trim (sub txt b (json-num-end txt b)))))))
+    (if (null v) -1 v)))
+
+;; `json-int` reads a number ended by `,`, by `}`, by a newline and by the end of the text, and rejects an absent key.
+(def- check-json-int () -> i64 !io
+  (ck (and (fx= (json-int "{\"s\": {\"a\": 12, \"b\": 34}}" "s" "a") 12)
+           (fx= (json-int "{\"s\": {\"a\": 12, \"b\": 34}, \"c\": 5}" "s" "b") 34)
+           (fx= (json-int "{\"s\": {\n  \"a\": 56\n}, \"c\": 5}" "s" "a") 56)
+           (fx= (json-int "\"s\" \"a\": 78" "s" "a") 78)
+           (fx= (json-int "{\"s\": {\"a\": 1}}" "s" "z") -1))
+      "json-int stops at the earliest of , } newline" ""))
+
+;; Perf-Guard byte limit of `build/alien-compiler`: its budget raised by the `size` tolerance in basis points, or -1.
+(def- compiler-size-limit () -> i64 !fs-ro
+  (let* ((txt (read-file "bench/perf_guard/budgets.json"))
+         (budget (json-int txt "sizes" "size.compiler.bytes"))
+         (tol (json-int txt "tolerance_bp" "size")))
+    (if (or (fx< budget 1) (fx< tol 0)) -1 (fx/ (fx* budget (fx+ 10000 tol)) 10000))))
+
 ;; Run all P2b compile-speed, static-quote DAG, and compiler binary-size checks.
 (def- run-all ((alien str) (comp str) (wd str)) -> i64 (!io !exec !fs)
   (let* ((csz (len (read-file comp)))
-         (f0 (ck (and (fx> csz 0) (fx<= csz 40700000))
-                 (cat "build/alien-compiler size ratchet (" (str csz) " B <= 40700000 B)")
+         (lim (compiler-size-limit))
+         (f0 (ck (and (fx> csz 0) (fx<= csz lim))
+                 (cat "build/alien-compiler size ratchet (" (str csz) " B <= " (str lim) " B)")
                  ""))
+         (fj (check-json-int))
          (fp (check-init-prefix comp))
          (f1 (check-quote-dag alien wd))
          (fv (check-v2-boundaries alien wd))
          (f2 (check-x64-obj alien wd))
          (f3 (check-a64 alien wd)))
-    (+ f0 fp f1 fv f2 f3)))
+    (+ f0 fj fp f1 fv f2 f3)))
 
 ;; Entry point: create isolated scratch dir (or use CLI work-dir) and run P2b checks.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)

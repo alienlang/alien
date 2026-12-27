@@ -960,7 +960,7 @@
       (s/starts-with mn "and") (s/starts-with mn "or") (s/starts-with mn "xor") (s/starts-with mn "eor")
       (s/starts-with mn "shl") (s/starts-with mn "shr") (s/starts-with mn "sar")
       (equal mn "lsl") (equal mn "lsr") (equal mn "asr")
-      (s/starts-with mn "cmov") (equal mn "cset") (equal mn "csel")
+      (s/starts-with mn "cmov") (s/starts-with mn "set") (equal mn "cset") (equal mn "csel")
       (s/starts-with mn "ldur") (s/starts-with mn "stur")))
 
 ;; True when direct branch `ops` targets exact hex address `veneer-addr` (handles both GNU and `0x`-prefixed llvm-objdump).

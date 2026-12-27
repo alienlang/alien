@@ -434,34 +434,155 @@
            (nm (if (fx= rel 0) m (put m (fx+ i rel) t))))
       (a64-branch-tgts bs (fx+ i 4) e nm))))
 
+;; Mask of the destination register in bits 4..0 of `w`. Register 31 counts as a write only where this field encodes
+;; `sp`: non-flag-setting `add`/`sub` immediate (including the tagged forms) or extended register, and logical
+;; immediate other than `ands`. Everywhere else 31 is `xzr`, so `cmp`, `tst` and `ldr xzr` write nothing here.
+(def- a64-dest-mask ((w i64)) -> i64
+  (let* ((r (fxand w 31)) (cls (fxand (fxshr w 23) 63)) (s (fxand (fxshr w 29) 1))
+         (sp-p (or (and (fx= s 0) (or (fx= cls 34) (fx= cls 35) (fx= (fxand (fxshr w 21) 255) 89)))
+                   (and (fx= cls 36) (not (fx= (fxand (fxshr w 29) 3) 3))))))
+    (if (or (fx< r 31) sp-p) (fxshl 1 r) 0)))
+
+;; Mask of the registers x0..x30 (bit 31: sp) that the AArch64 load or store `w` may write: the general transfer
+;; registers of a load (or, conservatively, a store), where 31 is `xzr` and never `sp`, and the base `rn` of a
+;; writeback form, where 31 is `sp`; every register for the exclusive, atomic, LS64 (`ld64b`/`st64bv`), tag and
+;; memory-copy classes, which write a status or several registers.
+(def- a64-mem-gpr-writes ((w i64) (rt i64) (rn i64)) -> i64
+  (let* ((cls (fxand (fxshr w 27) 7)) (simd (fx= (fxand (fxshr w 26) 1) 1))
+         (r2 (fxand (fxshr w 10) 31)) (rt2 (if (fx< r2 31) (fxshl 1 r2) 0))
+         (wb (cond ((fx= cls 7) (and (fx= (fxand w 16777216) 0) (fx= (fxand w 1024) 1024))) ;; single register: pre or post index
+                   ((or (fx= cls 5) (fx= cls 1)) (fx= (fxand w 8388608) 8388608))           ;; pair, or SIMD structure post index
+                   (t nil)))
+         (base (if wb rn 0)))
+    (cond
+      ((and (not simd)
+            (or (fx= cls 1) (fx= (fxand (fxshr w 24) 63) 25)
+                (and (fx= cls 7) (fx= (fxand w 18877440) 2097152))))
+       4294967295)
+      (simd base)
+      ((fx= cls 5) (fxor base (fxor rt rt2)))
+      (t (fxor base rt)))))
+
+;; Mask of the registers x0..x30 (bit 31: sp) that the AArch64 instruction `w` may write, by its `op0` class: the
+;; destination of an integer instruction, of an FP-to-integer transfer or of `umov`/`smov` (a64-dest-mask, so an
+;; `xzr` destination writes nothing); a load or store per a64-mem-gpr-writes; every register for a branch, a
+;; system instruction or an unknown class.
+(def- a64-gpr-writes ((w i64)) -> i64
+  (let ((op0 (fxand (fxshr w 25) 15)) (rd (a64-dest-mask w)))
+    (cond
+      ((or (fx= (fxand op0 14) 8) (fx= (fxand op0 7) 5)) rd)
+      ((fx= (fxand op0 5) 4) (a64-mem-gpr-writes w rd (fxshl 1 (fxand (fxshr w 5) 31))))
+      ((fx= (fxand op0 7) 7)
+       (if (or (fx= (fxand w 1595997184) 505413632) (fx= (fxand w 1595932672) 503316480) (fx= (fxand w 3219188736) 234892288)) rd 0))
+      (t 4294967295))))
+
+;; Mask of the registers a store or `add` fact `k` depends on: the base of an immediate store (key below 2^40), else both.
+(def- a64-fact-regs ((k i64)) -> i64
+  (if (fx< k 1099511627776) (fxshl 1 (fxshr k 20))
+    (fxor (fxshl 1 (fxand (fxshr k 5) 31)) (fxshl 1 (fxand k 31)))))
+
+;; The facts of `ks` that depend on no register of `wm`.
+(def- a64-kill-facts ((ks (list i64)) (wm i64)) -> (list i64)
+  (cond ((or (null ks) (fx= wm 0)) ks)
+        ((fx= (fxand (a64-fact-regs (car ks)) wm) 0) (cons (car ks) (a64-kill-facts (cdr ks) wm)))
+        (t (a64-kill-facts (cdr ks) wm))))
+
+;; True when same-block history `ks` holds `add Xm, Xs, #16` (key 2^40 + 32 m + s) and a `str Q, [Xn, Xs]` (key
+;; 2^41 + 32 n + s) for some `s`, so a `str Q, [Xn, Xm]` writes the 16 bytes right after that store. Only unscaled 64-bit
+;; indexes are recorded or looked up: with `lsl #4`, `Xm = Xs + 16` lies 256 bytes further.
+(def- reg-pair-p ((ks (list i64)) (all (list i64)) (rn i64) (rm i64)) -> bool
+  (cond
+    ((null ks) nil)
+    ((and (fx= (fxshr (car ks) 5) (fx+ 34359738368 rm))
+          (i64-mem-p all (fx+ 2199023255552 (fx+ (fxshl rn 5) (fxand (car ks) 31))))) t)
+    (t (reg-pair-p (cdr ks) all rn rm))))
+
 ;; Count AArch64 128-bit NEON ops and SAME-BLOCK paired `(off, off+16)` Q-stores in `[i, e)`:
 ;; returns `(vec qld qst dup eor fadd4s pair16)`. Resets active store history `stks` at BOTH branch targets (`tgts`)
-;; and branch fallthroughs so stores in distinct basic blocks can never pair.
+;; and branch fallthroughs so stores in distinct basic blocks can never pair, and drops every fact about a register the
+;; moment an instruction writes that register (a64-gpr-writes).
 (def- scan-a64-span ((bs str) (i i64) (e i64) (tgts (map i64 bool))
                      (qld i64) (qst i64) (dup i64) (eor i64) (fa4 i64)
                      (stks (list i64)) (pairs i64)) -> (vec i64)
   (if (fx> (fx+ i 4) e) (vec qld qst dup eor fa4 pairs)
     (let* ((w (le-u32 bs i))
            (cur-stks (if (has tgts i) nil stks))
-           (is-br (fx= (fxand w 469762048) 335544320))
            (m1 (fxand w 4290772992)) (m2 (fxand w 4292873216)) (m3 (fxand w 4292934656))
            (is-ld (or (fx= m1 1035993088) (fx= m2 1019215872) (fx= m2 1021315072)))
            (is-str (fx= m1 1031798784)) (is-stur (fx= m2 1015021568))
            (is-st (or is-str is-stur (fx= m2 1017120768)))
+           (is-ldp (fx= m1 2906652672)) (is-stp (fx= m1 2902458368)) ;; ldp / stp Qa, Qb, [Xn, #imm]: (off, off+16) by encoding
            (is-dup (fx= (fxand w 4294966272) 1308691456))
            (is-eor (fx= m3 1847598080)) (is-fa4 (fx= m3 1310774272))
-           (rn (fxand (fxshr w 5) 31))
+           (rd (fxand w 31)) (rn (fxand (fxshr w 5) 31)) (rm (fxand (fxshr w 16) 31))
            (imm (cond (is-str (fx* (fxand (fxshr w 10) 4095) 16))
                       (is-stur (let ((r (fxand (fxshr w 12) 511))) (if (fx>= r 256) (fx- r 512) r)))
                       (t -99999)))
-           (skey (fx+ (fxshl rn 16) (fx+ imm 512)))
-           (hit-p (and (or is-str is-stur)
-                       (or (i64-mem-p cur-stks (fx- skey 16)) (i64-mem-p cur-stks (fx+ skey 16)))))
-           (nstks (cond (is-br nil) ((or is-str is-stur) (cons skey cur-stks)) (t cur-stks))))
+           (skey (fx+ (fxshl rn 20) (fx+ imm 512)))
+           (is-strx (fx= (fxand w 4292934656) 1017145344)) ;; str Q, [Xn, Xm] with a 64-bit index and no shift
+           ;; Reg 31 is `sp` in `add` (never an index reg) and `xzr` in `str Q, [Xn, Xm]` (never `sp`); require `< 31`.
+           (is-add16 (and (fx= (fxand w 4294966272) 2432712704) (not (fx= rd rn)) (fx< rd 31) (fx< rn 31)))
+           (hit-p (or (and (or is-str is-stur)
+                           (or (i64-mem-p cur-stks (fx- skey 16)) (i64-mem-p cur-stks (fx+ skey 16))))
+                      (and is-strx (fx< rm 31) (reg-pair-p cur-stks cur-stks rn rm))))
+           (live (a64-kill-facts cur-stks (a64-gpr-writes w)))
+           (nstks (cond
+                    ((or is-str is-stur) (cons skey live))
+                    ((and is-strx (fx< rm 31)) (cons (fx+ 2199023255552 (fx+ (fxshl rn 5) rm)) live))
+                    (is-add16 (cons (fx+ 1099511627776 (fx+ (fxshl rd 5) rn)) live))
+                    (t live))))
       (scan-a64-span bs (fx+ i 4) e tgts
-        (if is-ld (fx+ qld 1) qld) (if is-st (fx+ qst 1) qst)
+        (cond (is-ld (fx+ qld 1)) (is-ldp (fx+ qld 2)) (t qld)) (cond (is-st (fx+ qst 1)) (is-stp (fx+ qst 2)) (t qst))
         (if is-dup (fx+ dup 1) dup) (if is-eor (fx+ eor 1) eor) (if is-fa4 (fx+ fa4 1) fa4)
-        nstks (if hit-p (fx+ pairs 1) pairs)))))
+        nstks (if (or hit-p is-stp) (fx+ pairs 1) pairs)))))
+
+;; Little-endian bytes of the instruction words `ws`.
+(def- a64-words ((ws (list i64)) (acc str)) -> str
+  (if (null ws) acc (a64-words (cdr ws) (cat acc (bytes-u32 (car ws))))))
+
+;; Fails unless the scanner finds `want` adjacent pairs in the branch-free instruction words `ws` of case `lbl`.
+(def- chk-a64-oracle ((lbl str) (ws (list i64)) (want i64)) -> i64 !try
+  (let* ((bs (a64-words ws "")) (got (at (scan-a64-span bs 0 (len bs) (map) 0 0 0 0 0 nil 0) 5)))
+    (if (fx= got want) 0
+      (error (cat "[FAIL] Gate 7 AArch64 store-pair oracle: " lbl ": pair16=" (str got) ", want " (str want))))))
+
+;; Positive and negative controls of the store-pair oracle. `st1`/`st2` store q0 at [x0, x1] and q1 at [x0, x2], `sl1`/`sl2`
+;; are their `lsl #4` forms, `add` is `add x2, x1, #16`, `im0`/`im16` store at [x0] and [x0, #16].
+(def- verify-a64-pair-oracle () -> i64 (!io !try)
+  (let ((st1 1017210880) (st2 1017276417) (sl1 1017214976) (sl2 1017280513) (add 2432712738) (im0 1031798784) (im16 1031799809))
+    (chk-a64-oracle "unscaled index + 16" (list st1 add st2) 1)
+    (chk-a64-oracle "add x2, x1, #16 with lsl #4 is 256 bytes apart" (list sl1 add sl2) 0)
+    (chk-a64-oracle "unscaled then lsl #4" (list st1 add sl2) 0)
+    (chk-a64-oracle "lsl #4 then unscaled" (list sl1 add st2) 0)
+    (chk-a64-oracle "sxtw indexes" (list 1017235456 add 1017300993) 0)
+    (chk-a64-oracle "SIMD write to v2 keeps x2" (list st1 add 1310774306 st2) 1)
+    (chk-a64-oracle "mov x2, x3 after the add" (list st1 add 2852324322 st2) 0)
+    (chk-a64-oracle "ldp x4, x2 after the add" (list st1 add 2839545956 st2) 0)
+    (chk-a64-oracle "fmov x2, d0 after the add" (list st1 add 2657484802 st2) 0)
+    (chk-a64-oracle "fcvtzs x2, d1 after the add" (list st1 add 2658664482 st2) 0)
+    (chk-a64-oracle "umov x2, v0.d[0] after the add" (list st1 add 1309162498 st2) 0)
+    (chk-a64-oracle "subs w2, w3, w4 after the add" (list st1 add 1795424354 st2) 0)
+    (chk-a64-oracle "ldr x1 before the add" (list st1 4181721185 add st2) 0)
+    (chk-a64-oracle "ldr x0 between the stores" (list st1 add 4181721184 st2) 0)
+    (chk-a64-oracle "bl between the stores" (list st1 add 2483027968 st2) 0)
+    (chk-a64-oracle "immediate + 16" (list im0 im16) 1)
+    (chk-a64-oracle "ldr q2, [x3] between immediate stores" (list im0 1035993186 im16) 1)
+    (chk-a64-oracle "add x0, x0, #32 between immediate stores" (list im0 2432729088 im16) 0)
+    (chk-a64-oracle "ldr x5, [x0], #8 between immediate stores" (list im0 4164977669 im16) 0)
+    (chk-a64-oracle "st1 [x0], #16 between immediate stores" (list im0 1285517315 im16) 0)
+    (chk-a64-oracle "add sp, x1, #16 does not pair with str q1, [x0, xzr]" (list st1 2432712767 1019176961) 0)
+    (chk-a64-oracle "add x2, sp, #16 does not pair with str q0, [x0, xzr]" (list 1019176960 2432713698 st2) 0)
+    (chk-a64-oracle "sp base with x1/x2 indexes" (list 1017211872 add 1017277409) 1)
+    (chk-a64-oracle "ld64b x0, [x8] invalidates x2" (list 1017800992 2432713026 4164931840 1017276705) 0)
+    (chk-a64-oracle "st64bv x2, x4, [x8] invalidates status reg x2" (list st1 add 4163023108 st2) 0)
+    (chk-a64-oracle "cmp preserves sp" (list 1017211872 2432712738 4043309183 1017277409) 1)
+    (chk-a64-oracle "ldr xzr preserves sp" (list 1017211872 add 4181721215 1017277409) 1)
+    (chk-a64-oracle "tst preserves sp" (list 1017211872 add 4064280639 1017277409) 1)
+    (chk-a64-oracle "ldp x4, xzr preserves sp" (list 1017211872 add 2839575652 1017277409) 1)
+    (chk-a64-oracle "orr sp, x1, #1 invalidates sp" (list 1017211872 add 2990538815 1017277409) 0)
+    (chk-a64-oracle "add sp, x1, w3, uxtw invalidates sp" (list 1017211872 add 2334343231 1017277409) 0)
+    (print "[PASS] Gate 7 AArch64 store-pair oracle: 9 positive and 22 negative controls")
+    0))
 
 ;; Scan ELF64 section headers in `bs` to locate `(vec text-off text-sz sym-off sym-sz str-off str-sz)`.
 (def- elf-find-secs ((bs str) (shoff i64) (shent i64) (k i64) (shnum i64) (shstr-o i64) (shstr-e i64)
@@ -698,6 +819,7 @@
          (qb (sh/which "qemu-aarch64")))
     (assert-has ona "\"a64_w256_" nil "Gate 7 exact-W256 SLP/map AArch64 has zero a64_w256_* bailouts")
     (assert-has onw "\"wasm_w256_" nil "Gate 7 exact-W256 SLP/map Wasm32 has zero wasm_w256_* bailouts")
+    (verify-a64-pair-oracle)
     (verify-a64-exact-w256 bo)
     (verify-wasm-exact-w256 bw)
     (if (equal ox "1.5:7:2.5:42:255")

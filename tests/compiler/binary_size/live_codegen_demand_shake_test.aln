@@ -528,14 +528,15 @@
 (def- check-ra-target-x64-parity ((comp str) (cpfx (list str)) (dir str)) -> (? str) (!exec !fs)
   (let* ((e-low (extract-defs-from-file "src/air/xa_air_lower.aln" (list "xa-tbl-find")))
          (e-mac (extract-defs-from-file "src/comp/macro/xa_comp_mac.aln"
-                  (list "xa-kv-pos" "xa-kv-uint-loop" "xa-kv-uint" "xa-set-find" "xa-set-has")))
+                  (list "xa-str-has-sp-col-p" "xa-str-has-byte-p" "xa-kv-pos" "xa-kv-uint-loop" "xa-kv-uint"
+                        "xa-set-find" "xa-set-has")))
          (e-ra (extract-defs-from-file "src/air/xa_air_ra.aln"
                  (list "xa-air-ra-reg-list" "xa-air-ra-map-from-list-loop" "xa-air-ra-map-from-list"
                        "xa-air-ra-mk-target" "xa-air-ra-tgt-idx-pools" "xa-air-ra-tgt-idx-mask"
                        "xa-air-ra-tgt-pool-masks" "xa-air-ra-idx-list-mask" "xa-air-ra-set-has" "xa-air-ra-idx-get"
                        "xa-air-ra-tgt-is-root-p" "xa-air-ra-tgt-is-rawsave-p" "xa-air-ra-tgt-is-scratch-p"
                        "xa-air-ra-tgt-is-fp-p" "xa-air-ra-tgt-is-fpsave-p" "xa-air-ra-tgt-is-pinned-p"
-                       "xa-air-ra-tgt-is-reserved-p" "xa-air-ra-tgt-reg-class" "xa-air-ra-mk-target-x64"
+                       "xa-air-ra-tgt-is-reserved-p" "xa-air-ra-tgt-reg-class"
                        "xa-air-ra-target-x64" "xa-air-ra-target-win64" "xa-air-ra-target-x64-nhr"))))
     (cond
       ((null (car e-low)) (cdr e-low))
@@ -546,6 +547,9 @@
               (bridges (cat "(def xa-append-fast (xs ys) (append xs ys))\n"
                             "(def xa-list-len (xs) (length xs))\n"
                             "(def xa-air-list-to-vec (xs) (apply vec xs))\n"
+                            "(def xa-air-ra-mk-target-x64 (root fp pinned resv)\n"
+                            "  (xa-air-ra-mk-target \"x86-64\" root nil '(\"rax\" \"rcx\" \"rdx\" \"rsi\" \"rdi\" \"r8\" \"r9\" \"r10\")\n"
+                            "    fp nil pinned resv 8 '(\"rdi\" \"rsi\" \"rdx\" \"rcx\" \"r8\" \"r9\") '(\"rax\" \"rdx\" \"rcx\" \"r8\")))\n"
                             "(def xa-air-wproof-lookup-fns (ks m acc)\n"
                             "  (if (null ks) (reverse acc)\n"
                             "    (let ((v (get m (car ks))))\n"

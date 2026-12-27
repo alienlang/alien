@@ -2705,7 +2705,7 @@
   (and (not (null cmod)) (xa-cmod-o2-p cmod) (xa-air-w13b-mode-on-p cmod) (not (xa-cmod-out-obj-p cmod))
        (not (xa-cmod-lib-mode-p cmod)) (not (xa-cmod-opt-size-p cmod))))
 
-;; Closed-world AIR-H module wrapper running `xa-air-cwclo-fns` on standalone `-O2` executable modules (`"module"`).
+;; Closed-world AIR-H module wrapper running `xa-air-ipa-cwclo-fns` on standalone `-O2` executable modules (`"module"`).
 (def xa-air-cwclo-mod (hmod)
   (if (not (and (pairp hmod) (eq (car hmod) 'air-mod) (equal (str (xa-air-mod-name hmod)) "module")
                 (not (xa-air-v-has-attr-p (xa-air-mod-attrs hmod) "opt-o0"))
@@ -2714,7 +2714,7 @@
     (let* ((funcs (xa-air-mod-funcs hmod))
            (mdata (xa-air-mod-data hmod))
            (dk (xa-air-opt-h-inline-build-data-kinds mdata (map)))
-           (nfuns (xa-air-cwclo-fns funcs dk mdata)))
+           (nfuns (xa-air-ipa-cwclo-fns funcs dk mdata)))
       (if (eq nfuns funcs) hmod (xa-air-mk-mod (xa-air-mod-name hmod) mdata nfuns (xa-air-mod-attrs hmod))))))
 
 ;;; ============================================================================

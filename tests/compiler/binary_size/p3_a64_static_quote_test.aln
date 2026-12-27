@@ -345,7 +345,22 @@
       (cat lbl " eager-only ELF64 .o has 0 xa_qs/xqp symbols")
       (cat "mag=" (str mag-ok) " qs_syms=" (str (at sy 2))))))
 
-;; Scan Mach-O 64 load commands returning `#(trel-off t-nrel drel-off d-nrel bss-sz bss-off bss-flg symoff nsyms stroff)`.
+;; Record the `__text` / `__data` / `__bss` fields of the `n` 80-byte `section_64` headers at `s` (0-based `i`) into `out`
+;; by section name, since an optional `__const` shifts the ordinals.
+(def- macho-scan-sects ((b str) (s i64) (i i64) (n i64) (out (vec i64))) -> (vec i64)
+  (if (fx>= i n)
+    out
+    (let ((nm (cstr-at b s)))
+      (macho-scan-sects b (fx+ s 80) (fx+ i 1) n
+        (cond
+          ((equal nm "__text") (put (put out 0 (u32-at b (fx+ s 56))) 1 (u32-at b (fx+ s 60))))
+          ((equal nm "__data") (put (put out 2 (u32-at b (fx+ s 56))) 3 (u32-at b (fx+ s 60))))
+          ((equal nm "__bss")
+           (put (put (put (put out 4 (u64-at b (fx+ s 40))) 5 (u32-at b (fx+ s 48))) 6 (u32-at b (fx+ s 64))) 10 (fx+ i 1)))
+          (t out))))))
+
+;; Scan Mach-O 64 load commands returning
+;; `#(trel-off t-nrel drel-off d-nrel bss-sz bss-off bss-flg symoff nsyms stroff bss-ordinal)`.
 (def- macho-scan-cmds ((b str) (off i64) (rem i64) (out (vec i64))) -> (vec i64)
   (if (fx<= rem 0)
     out
@@ -353,22 +368,15 @@
           (csz (u32-at b (fx+ off 4))))
       (cond
         ((fx= cmd 25)
-         (let* ((s1 (fx+ off 72))
-                (s2 (fx+ s1 80))
-                (s3 (fx+ s2 80))
-                (o1 (put (put (put (put out 0 (u32-at b (fx+ s1 56))) 1 (u32-at b (fx+ s1 60)))
-                           2 (u32-at b (fx+ s2 56))) 3 (u32-at b (fx+ s2 60))))
-                (o2 (put (put (put o1 4 (u64-at b (fx+ s3 40))) 5 (u32-at b (fx+ s3 48)))
-                      6 (u32-at b (fx+ s3 64)))))
-           (macho-scan-cmds b (fx+ off csz) (fx- rem 1) o2)))
+         (macho-scan-cmds b (fx+ off csz) (fx- rem 1) (macho-scan-sects b (fx+ off 72) 0 (u32-at b (fx+ off 64)) out)))
         ((fx= cmd 2)
          (let ((o1 (put (put (put out 7 (u32-at b (fx+ off 8))) 8 (u32-at b (fx+ off 12)))
                      9 (u32-at b (fx+ off 16)))))
            (macho-scan-cmds b (fx+ off csz) (fx- rem 1) o1)))
         (t (macho-scan-cmds b (fx+ off csz) (fx- rem 1) out))))))
 
-;; Scan Mach-O 64 nlist_64 table returning `#(bss-m qs-cnt leaks)`.
-(def- macho-scan-syms ((b str) (symoff i64) (nsyms i64) (stroff i64) (i i64) (bss-m (map i64 bool))
+;; Scan Mach-O 64 nlist_64 table returning `#(bss-m qs-cnt leaks)`; `bss-ord` is the `__bss` section ordinal.
+(def- macho-scan-syms ((b str) (symoff i64) (nsyms i64) (stroff i64) (bss-ord i64) (i i64) (bss-m (map i64 bool))
                        (qs-cnt i64) (leaks i64)) -> (vec any)
   (if (fx>= i nsyms)
     (vec bss-m qs-cnt leaks)
@@ -376,11 +384,11 @@
            (nm (cstr-at b (fx+ stroff (u32-at b o))))
            (nty (at b (fx+ o 4)))
            (nsect (at b (fx+ o 5)))
-           (bm1 (if (fx= nsect 3) (put bss-m i t) bss-m))
+           (bm1 (if (fx= nsect bss-ord) (put bss-m i t) bss-m))
            (qs-p (or (s/contains nm "xa_qs") (s/contains nm "xqp_")))
            (cnt1 (if qs-p (fx+ qs-cnt 1) qs-cnt))
            (leaks1 (if (and qs-p (fx= (fxand nty 1) 1)) (fx+ leaks 1) leaks)))
-      (macho-scan-syms b symoff nsyms stroff (fx+ i 1) bm1 cnt1 leaks1))))
+      (macho-scan-syms b symoff nsyms stroff bss-ord (fx+ i 1) bm1 cnt1 leaks1))))
 
 ;; Scan Mach-O 64 `__text` relocs for `PAGE21` (3) and `PAGEOFF12` (4) targeting `__bss` symbols.
 (def- macho-scan-trels ((b str) (roff i64) (n i64) (i i64) (bss-m (map i64 bool)) (pg21 i64) (pg12 i64)) -> (vec i64)
@@ -414,8 +422,8 @@
          (hdr-ok (and (fx>= (len b) 480) (fx= (u32-at b 0) 4277009103) (fx= (u32-at b 4) 16777228)
                       (fx= (u32-at b 12) 1) (fx= (u32-at b 24) 8192)))
          (ncmds (if hdr-ok (u32-at b 16) 0))
-         (cm (if hdr-ok (macho-scan-cmds b 32 ncmds (vec 0 0 0 0 0 0 0 0 0 0)) (vec 0 0 0 0 0 0 0 0 0 0)))
-         (sr (if hdr-ok (macho-scan-syms b (at cm 7) (at cm 8) (at cm 9) 0 (map) 0 0) (vec (map) 0 1)))
+         (cm (if hdr-ok (macho-scan-cmds b 32 ncmds (vec 0 0 0 0 0 0 0 0 0 0 0)) (vec 0 0 0 0 0 0 0 0 0 0 0)))
+         (sr (if hdr-ok (macho-scan-syms b (at cm 7) (at cm 8) (at cm 9) (at cm 10) 0 (map) 0 0) (vec (map) 0 1)))
          (bss-m (at sr 0))
          (leaks (at sr 2))
          (tr (if hdr-ok (macho-scan-trels b (at cm 0) (at cm 1) 0 bss-m 0 0) (vec 0 0)))
@@ -433,8 +441,8 @@
          (hdr-ok (and (fx>= (len b) 480) (fx= (u32-at b 0) 4277009103) (fx= (u32-at b 4) 16777228)
                       (fx= (u32-at b 12) 1)))
          (ncmds (if hdr-ok (u32-at b 16) 0))
-         (cm (if hdr-ok (macho-scan-cmds b 32 ncmds (vec 0 0 0 0 0 0 0 0 0 0)) (vec 0 0 0 0 0 0 0 0 0 0)))
-         (sr (if hdr-ok (macho-scan-syms b (at cm 7) (at cm 8) (at cm 9) 0 (map) 0 0) (vec (map) 1 1))))
+         (cm (if hdr-ok (macho-scan-cmds b 32 ncmds (vec 0 0 0 0 0 0 0 0 0 0 0)) (vec 0 0 0 0 0 0 0 0 0 0 0)))
+         (sr (if hdr-ok (macho-scan-syms b (at cm 7) (at cm 8) (at cm 9) (at cm 10) 0 (map) 0 0) (vec (map) 1 1))))
     (ck (and hdr-ok (fx= (at sr 1) 0))
       (cat lbl " eager-only Mach-O 64 .o has 0 xa_qs/xqp symbols")
       (cat "hdr=" (str hdr-ok) " qs_syms=" (str (at sr 1))))))

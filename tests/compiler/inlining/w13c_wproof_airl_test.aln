@@ -16,8 +16,8 @@
 ;;;      (inert and stripped), an `h.refine`-only caller, a kill between guard and call, one witnessing and one
 ;;;      non-witnessing caller, W1 constructors, stale length reads and W3 twin entries with and without a kill on the
 ;;;      way, and reserved `(wproof-body ...)` / `(wproof-calls ...)` attributes and clauses in input (parse errors).
-;;;   3b. C3 `shape` fixtures: the exported 2-struct loop reaches its guard-free twin and its direct path drops at least
-;;;      25 x86-64 MIR instructions; a slot-0 replacement keeps the checked guard for that argument; a caller whose
+;;;   3b. C3 `shape` fixtures: the exported 2-struct loop is a guard entry in front of a guard-free raw-f64 worker the
+;;;      direct caller reaches, dropping at least 25 x86-64 MIR instructions; a slot-0 replacement keeps the checked guard for that argument; a caller whose
 ;;;      `vecp` / `vec-len` / slot-0 guards also admit raw structs is no `shape` witness; and
 ;;;      `alien-air-eval --check-facts` checks parsed `len-lin` / `shape` claims end to end (`[SKIP]` without it).
 ;;;   4. The changed-after-certification stop (`wproof: <fn> changed after certification`), and stored vector counts
@@ -332,7 +332,7 @@
     ((equal (car xs) name) i)
     (t (mir-index (cdr xs) name (fx+ i 1)))))
 
-;; Section 3b: the C3 `shape` fixtures (twin, wproof site, MIR drop >= 25, slot-0 replacement keeps its guard, and a
+;; Section 3b: the C3 `shape` fixtures (guard-free worker, MIR drop >= 25, slot-0 replacement keeps its guard, and a
 ;; caller whose `vecp` guard also admits raw structs is not retargeted on AIR-H).
 (def- check-shape ((alien str) (comp str) (rdir str) (work str)) -> i64 (!io !fs !exec)
   (let* ((src (join-path rdir "w13c_shape_ok.aln"))
@@ -342,15 +342,20 @@
          (pr (try-parse-lisp (read-file mout)))
          (d (if (eq (at pr 0) 'ok) (car (at pr 1)) nil))
          (c0 (if (pairp d) (mir-count d "norm2") -1))
-         (c1 (if (pairp d) (mir-count d "__air_u_norm2") -1))
+         (c1 (if (pairp d) (mir-count d "__air_lam_norm2_f64") -1))
          (kair (emit-airl alien (list "-O2") (join-path rdir "w13c_shape_kill_ok.aln") (join-path work "w13c_shape_kill.l")))
          (fg (func-text kair "forged"))
          (km (func-text kair "main"))
-         (f1 (report (and (fx> (len (func-text air "__air_u_norm2")) 0) (has-p (func-text air "main") "(attr wproof ")
-                          (has-p (func-text air "main") "(shape __struct_pt)"))
-               "shape: 2-struct exported loop reaches its guard-free twin" (s/trunc air 200 "...")))
-         (f2 (report (and (fx> c0 0) (fx> c1 0) (fx>= (fx- c0 c1) 25)) "shape: direct path drops >= 25 MIR instructions"
-               (cat "checked=" (cat (str c0) (cat " twin=" (str c1))))))
+         (wk (func-text air "__air_lam_norm2_f64"))
+         (f1 (report (and (fx> (len wk) 0) (not (has-p wk "(trap ")) (not (has-p wk "(i 248)")) (not (has-p wk "__struct_pt"))
+                          (has-p (func-text air "norm2") "(i 248)")
+                          (has-p (func-text air "norm2") "(tailcall (sym __air_lam_norm2_f64) p q n acc)")
+                          (has-p (func-text air "main") "(call (sym __air_lam_norm2_f64) ")
+                          (not (has-p (func-text air "main") "(call (sym norm2) ")))
+               "shape: 2-struct exported loop reaches its guard-free raw-f64 worker" (s/trunc air 200 "...")))
+         ;; The exported entry is all guards plus a tail call to the worker, so a direct call saves the whole entry.
+         (f2 (report (and (fx> c1 0) (fx>= c0 25)) "shape: direct path drops >= 25 MIR instructions"
+               (cat "guard entry=" (cat (str c0) (cat " worker=" (str c1))))))
          (f3 (report (and (fx> (len fg) 0) (not (has-p fg "(0 w12 (shape"))) "shape: slot-0 replacement keeps its struct guard"
                (s/trunc fg 300 "...")))
          (f4 (report (and (has-p km "(1 w12 (len-lin 3))") (has-p km "(1 w12 (shape __struct_sc))"))
@@ -359,7 +364,7 @@
          (f5 (report (and (fx> (len lc) 0) (not (has-p lc "wproof"))) "shape: vecp / vec-len / slot-0 guards are no W2 witness"
                (s/trunc lc 300 "...")))
          (f6 (check-w3-shape-non-sfs alien comp rdir work)))
-    (print (cat "[INFO] shape MIR: checked norm2=" (cat (str c0) (cat " twin=" (str c1)))))
+    (print (cat "[INFO] shape MIR: guard entry norm2=" (cat (str c0) (cat " worker=" (str c1)))))
     (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 (fx+ f5 f6)))))))
 
 ;; Raw AIR-H fixture: `h` has no `__struct_pt` (not in `sfs-m`) and gets a W3 `shape` twin via `g`, while non-`wcs`

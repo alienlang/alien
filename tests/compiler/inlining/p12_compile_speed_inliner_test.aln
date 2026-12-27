@@ -7,8 +7,8 @@
 ;;;      qemu-aarch64 and wasm32-wasi -O1/-O2 under node all print the expected line.
 ;;;   2. Inlining verification: the x86-64 -O2 image (BTBL symbol table, lib/devtools/prof) no longer contains the shadowing
 ;;;      helpers (inlined and dropped like their fresh-named control) but keeps the recursive ones and the true-shadow
-;;;      caller, the -O1 image keeps every helper, the AArch64 -O2 image treats the shadowing helpers exactly like the
-;;;      control, and the -O2 AIR-L of the sibling-scope caller calls no helper.
+;;;      caller, the -O1 image keeps every helper, the AArch64 -O2 image keeps exactly the
+;;;      helpers the same corpus with fresh local names keeps, and the -O2 AIR-L of the sibling-scope caller calls no helper.
 ;;;   3. Cold compile time (fresh `alien-compiler` process, best of 5) of examples/hello_pure.aln and
 ;;;      examples/traits_demo.aln at -O1 and -O2: printed, and -O2 gated at P12_O2_CEIL_MS
 ;;;      (default 250 ms, load tolerant under a parallel `make test`; benchmarks set a tighter value).
@@ -48,6 +48,22 @@
     "    (print (list (g1 5) (g2 5) (ok-fresh 5) (ok-fresh -3) (clamp -4) (clamp 7) (down 5) (self-ref 10)))\n"
     "    0))\n"
     "(main)\n"))
+
+;; The corpus with every local that shares a helper's bare name renamed (same helpers in the same order): the control for
+;; targets whose images keep some already inlined helpers, where which ones stay depends on definition order.
+(def- fresh-corpus () -> str
+  (->> (corpus)
+    (rename "(let ((ok (fx> x 0))) (if ok " "(let ((ok1 (fx> x 0))) (if ok1 ")
+    (rename "(clamp (if (fx< x lo) lo x)) (r (fx* clamp 2))" "(clamp1 (if (fx< x lo) lo x)) (r (fx* clamp1 2))")
+    (rename "(let ((ok (fx* n 3))) ok)" "(let ((ok1 (fx* n 3))) ok1)")
+    (rename "(let ((ok (lambda (q) (* q 100)))) (ok n))" "(let ((ok1 (lambda (q) (* q 100)))) (ok1 n))")
+    (rename "(down (fx+ r 1))) down)" "(down1 (fx+ r 1))) down1)")
+    (rename "(let ((self-ref (if (fx> x 100) x (self-ref (fx+ x 50))))) self-ref)"
+            "(let ((self-ref1 (if (fx> x 100) x (self-ref (fx+ x 50))))) self-ref1)")))
+
+;; `txt` with its one occurrence of `old` replaced by `new`; an error when it does not occur.
+(def- rename ((old str) (new str) (txt str)) -> str
+  (if (s/contains txt old) (s/replace-all txt old new) (error (cat "fresh-corpus: missing " old))))
 
 ;; The corpus output line on every target and tier.
 (def- expected () -> str
@@ -129,14 +145,21 @@
         (report (and (null m1) (null m2)) label
           (cat "still present: " (cat (format-sexp m1) (cat "; missing: " (format-sexp m2)))))))))
 
-;; Checks that each of `names` is present in the image `bin` exactly when the control helper `ctl` is (the AArch64
-;; pipeline keeps frames, so a local sharing a helper's bare name must not change its inlining decision).
-(def- check-same ((label str) (bin str) (names (list str)) (ctl str)) -> i64 (!io !fs-ro !try)
-  (let ((syms (image-syms bin)))
-    (if (null syms)
-      (report nil label (cat "no BTBL symbol table in " bin))
-      (let ((m (presence-misses names syms (member-p ctl syms) nil)))
-        (report (null m) label (cat "differ from " (cat ctl (cat ": " (format-sexp m)))))))))
+;; Names of `names` present in exactly one of the symbol lists `a` and `b`.
+(def- presence-diff ((names (list str)) (a (list str)) (b (list str)) (acc (list str))) -> (list str)
+  (if (null names)
+    (reverse acc)
+    (presence-diff (cdr names) a b
+      (if (eq (member-p (car names) a) (member-p (car names) b)) acc (cons (car names) acc)))))
+
+;; Checks that the image `bin` keeps exactly those of `names` the control image `ctl` (fresh-corpus) keeps: a local sharing
+;; a helper's bare name must not change its inlining decision.
+(def- check-same ((label str) (bin str) (ctl str) (names (list str))) -> i64 (!io !fs-ro !try)
+  (let ((a (image-syms bin)) (b (image-syms ctl)))
+    (if (or (null a) (null b))
+      (report nil label (cat "no BTBL symbol table in " bin " or " ctl))
+      (let ((m (presence-diff names a b nil)))
+        (report (null m) label (cat "differ from the fresh-named corpus: " (format-sexp m)))))))
 
 ;; The -O2 AIR-L text of function `name` in `air` (from its `(func name ` header to the next one).
 (def- air-fn ((air str) (name str)) -> str
@@ -156,8 +179,13 @@
          (f2 (check-syms "x86-64 -O1 image keeps every helper" (join-path work "x1") nil (append gone kept)))
          (f3 (if (null qemu)
                (progn (print "[SKIP] aarch64 -O2 image symbols: qemu-aarch64 not found (image not built)") 0)
-               (check-same "aarch64 -O2 image: shadowing helpers (ok, clamp) inlined exactly like ok-fresh"
-                 (join-path work "a2") (list "ok" "clamp") "ok-fresh")))
+               (let* ((fsrc (join-path work "shadow_fresh.aln"))
+                      (fbin (join-path work "a2_fresh"))
+                      (_w (write-file fsrc (fresh-corpus)))
+                      (got (run-mode alien (list "--target" "aarch64-linux" "-O2" "--bin") fsrc fbin (list qemu) nil)))
+                 (fx+ (check-line "aarch64 -O2 fresh-named corpus" got (expected))
+                      (check-same "aarch64 -O2 image: shadowing helpers inlined and kept exactly like their fresh-named forms"
+                        (join-path work "a2") fbin (append gone kept))))))
          (e (sh/exec-cmd (list alien "-O2" "--emit-air-l" "--file" src "--out" dump) ""))
          (g1 (if (fx= (at e 0) 0) (air-fn (read-file dump) "g1") ""))
          (f4 (report (and (fx> (len g1) 0) (fx< (string-find g1 "(sym ok)" 0) 0))

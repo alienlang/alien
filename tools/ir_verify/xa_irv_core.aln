@@ -1570,6 +1570,11 @@
     ("call.rt" rt-in-nursery-1x1 (add) (remove (call "rt_w1d_in_nursery")))
     ("call.rt" rt-vec-writable-1x1 (add (call "rt_x64_wr_slow")) (remove (call "rt_w1d_vec_writable")))
     ("call.rt" rt-hash-seed-0x1 (add) (remove (call "rt_w1d_hash_seed")))
+    ("call.rt" rt-vec-make-inline (add (call "rt_b_vec_make")) (remove))
+    ("call.rt" rt-u8-copy-fast-3x0 (add (call "rt_x64_u8_copy_fast")) (remove (call "rt_w1f_u8_copy_fast")))
+    ("call.rt" rt-sys-time-ns (add (call "rt_x64_sys_time_ns")) (remove (call "rt_b_sys_time_ns")))
+    ("call.rt" rt-otel-span-enter-inline (add (call "rt_otel_span_enter")) (remove))
+    ("call.rt" rt-otel-span-end-inline (add (call "rt_otel_span_end")) (remove))
     ("br" fused-writable-probe (add (call "rt_x64_wr_slow")) (remove (call "rt_w1d_in_nursery") (call "rt_w1d_vec_writable")))
     ("tailcall.clo" unguarded (add (call "rt_call_clo")) (remove))
     ("tailcall.clo" guarded (add (call "rt_call_clo") (tail "rt_tail_guard") (call "rt_tail_guard_chk")) (remove))
@@ -1596,25 +1601,13 @@
     ("trap" user (add (call "rt_b_error") (call "rt_err_val")) (remove))
     ("unreachable" always (add (call "rt_err_type")) (remove))
     ("h.catch-ret" values-0-1 (add (tail "rt_unwind_return")) (remove))
+    ("h.catch-ret" windows-escape (add (call "rt_win_raise_ret")) (remove))
     ("h.catch-ret" values-n (add (cjmp "rt_unwind_return") (call "rt_arena_unwind_to")) (remove))
     ((fn prologue) stack-guard (add (cjmp "rt_sb_stack_err")) (remove))
     ((fn prologue) frame-above-i32 (add (tail "rt_sb_stack_err")) (remove))
     ((fn prologue) sandbox-fuel (add (cjmp "rt_sandbox_fuel_err")) (remove))
     ((fn loop-header) sandbox-fuel-frameless (add (cjmp "rt_sandbox_fuel_err")) (remove))
     ((fn loop-header) sandbox-fuel-framed (add (call "rt_sandbox_fuel_err")) (remove))))
-
-;; Runtime names the x86-64 selectors only compare and never emit as an edge: the syscall name table, the `nogc` /
-;; `nhr` / `tco-rt-ok` whitelists, the noreturn-label predicate, the stack-guard matcher, name-prefix tests and the JIT-only init.
-(def xav-x64-lower-edge-non-edges () -> list
-  '("rt_sigaction" "rt_" "rt_err_" "rt_arena_" "rt_fatal_str" "rt_prim_oob_val" "rt_map_get_str_range" "rt_ffi_memset"
-    "rt_equal_bool" "rt_b_recv_stash_put" "rt_b_map_has_sym_raw" "rt_b_map_has_raw" "rt_b_map_has"
-    "rt_b_map_get_sym_raw" "rt_b_map_get_raw" "rt_b_map_get_id_sub" "rt_b_map_get_str_sub" "rt_b_map_get" "rt_b_fx_sub" "rt_b_fx_mul" "rt_b_fx_mod" "rt_b_fx_div"
-    "rt_b_fx_add" "rt_b_equal" "rt_b_str_eq" "rt_w1d_strbuf_writable" "rt_w2s_jit_init_freeze" "rt_sha1_blocks_shani"
-    "rt_alloc_slow" "rt_b_cons" "rt_b_vec2"))
-
-;; RW data words the lowering reads RIP-relative (CPU feature flags): data references, never code-item edges.
-(def xav-x64-lower-edge-data-syms () -> list
-  '("rt_has_fsgsbase" "rt_has_avx2_fma" "rt_has_f16c" "rt_has_sse41" "rt_has_sse42" "rt_has_avx512vl_dq" "rt_hash_seed" "rt_otel_bss"))
 
 ;; True for a well-formed edge `(KIND CALLEE)` of the lowering edge table.
 (def- xav-x64-edge-ok-p (e) -> bool

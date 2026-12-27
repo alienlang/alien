@@ -106,7 +106,12 @@
          (i64-a64-no (sh/exec-cmd (list comp "--call" "xa-air-ra-remat-i64-p" "--args"
                        "(\"l.add\" ((d i64)) ((imm-i 287100060951116792) (imm-i 0)) \"aarch64\")") ""))
          (pr-ord (sh/exec-cmd (list comp "--call" "xa-air-ra-prio-same-start" "--args"
-                   "((#(0 \"val\" 10 50 nil nil nil nil nil nil nil nil nil nil) #(1 \"val\" 10 50 nil nil nil nil nil nil nil nil nil (9))) nil)") ""))
+                   "((#(0 \"val\" 10 50 nil nil nil nil nil nil nil nil nil nil) #(1 \"val\" 10 50 nil nil nil nil nil nil nil nil nil (9))) nil t)") ""))
+         ;; Loop parameters 0 (backedge source only: its entry value is a constant) and 1 (entry source 7 and backedge source).
+         (pr-ein (sh/exec-cmd (list comp "--call" "xa-air-ra-prio-same-start" "--args"
+                   "((#(0 \"i64\" 10 50 nil nil nil nil nil nil nil nil (8) nil) #(1 \"val\" 10 50 nil nil nil nil nil nil nil nil (9 7) nil)) nil t)") ""))
+         (pr-x64 (sh/exec-cmd (list comp "--call" "xa-air-ra-prio-same-start" "--args"
+                   "((#(0 \"i64\" 10 50 nil nil nil nil nil nil nil nil (8) nil) #(1 \"val\" 10 50 nil nil nil nil nil nil nil nil (9 7) nil)) nil nil)") ""))
          (ev1-ok (sh/exec-cmd (list comp "--call" "xa-air-ra-evict-one-w" "--args"
                    "((50 ((10 . 50)) . #(0 \"i64\" 10 50)) 10 100 41 5000 200 nil)") ""))
          (ev1-no (sh/exec-cmd (list comp "--call" "xa-air-ra-evict-one-w" "--args"
@@ -134,8 +139,11 @@
                                       "RA-unit: remat-i64-p accepts 16-bit imm on aarch64" (at i64-a64-ok 1))
                                   (ck (and (fx= (at i64-a64-no 0) 0) (equal (s/trim (at i64-a64-no 1)) "nil"))
                                       "RA-unit: remat-i64-p rejects wide 64-bit imm on aarch64" (at i64-a64-no 1)))))))
-         (fx+ (ck (and (fx= (at pr-ord 0) 0) (s/starts-with (s/trim (at pr-ord 1)) "(#(1 "))
-                  "RA-unit: prio-same-start orders partnered param ahead of un-partnered sibling" (at pr-ord 1))
+         (fx+ (fx+ (ck (and (fx= (at pr-ord 0) 0) (s/starts-with (s/trim (at pr-ord 1)) "(#(1 "))
+                       "RA-unit: prio-same-start orders partnered param ahead of un-partnered sibling" (at pr-ord 1))
+                   (ck (and (fx= (at pr-ein 0) 0) (s/starts-with (s/trim (at pr-ein 1)) "(#(1 ")
+                            (fx= (at pr-x64 0) 0) (s/starts-with (s/trim (at pr-x64 1)) "(#(0 "))
+                       "RA-unit: prio-same-start orders a param with a placed entry source ahead of a constant-fed one, not on x86-64" (cat (at pr-ein 1) (at pr-x64 1))))
               (fx+ (ck (and (fx= (at ev1-ok 0) 0) (equal (s/trim (at ev1-ok 1)) "0")
                             (fx= (at ev1-no 0) 0) (equal (s/trim (at ev1-no 1)) "-1"))
                        "RA-unit: evict-one-w accepts cheaper victim and rejects equal/heavier" (cat (at ev1-ok 1) (at ev1-no 1)))

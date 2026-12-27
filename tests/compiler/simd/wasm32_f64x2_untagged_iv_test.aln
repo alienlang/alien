@@ -3,12 +3,13 @@
 ;;; Exercises:
 ;;;   1. End-to-end Alien -> Wasm32 SIMD128 vs --wasm-no-simd parity (Node V8 + Bun JSC), with bytecode cap verification:
 ;;;      - Genuine untagged-IV kernels (cap=268435454, scale=8, step=1):
-;;;        * variable-start masked kernels (`uiv-kp-dir9`, `uiv-kp-dir8`, `uiv-kp-flag9`, `uiv-kp-retparam`, `uiv-kp-64`):
+;;;        * variable-start masked kernels (`uiv-kp-dir9`, `uiv-kp-dir8`, `uiv-kp-flag9`, `uiv-kp-64`):
 ;;;          lane 0/1, middle even/odd, both lanes, odd-length tail, even/odd miss, non-zero even/odd start j,
-;;;          non-dir-ret loop-invariant parameter return (`ret tag`), and full-range 64-element coverage;
+;;;          and full-range 64-element coverage;
 ;;;        * fixed-start kernels (`uiv-thr-9`, `uiv-cold-9`, `uiv-framed-9`, `uiv-rec-9`): NaN/-0.0/+0.0 threshold edges,
 ;;;          dir-ret cold-alloc (100k loop), framed K=1 non-dir-ret (100k loop), and shrink-wrapped ssp-only rec.
-;;;      - Tagged-IV parity kernels (cap=2147483632, unconstrained j0): `uiv-dir-9`, `uiv-dir-8`, `uiv-flag-9`.
+;;;      - Tagged-IV parity kernels (cap=2147483632, unconstrained j0): `uiv-dir-9`, `uiv-dir-8`, `uiv-flag-9`, and
+;;;        `uiv-kp-retparam` (loop-invariant parameter return `ret tag`: a 4-lane head before the 2-lane loop).
 ;;;      - Negative-start no-SIMD parity kernel (0 SIMD ops): `uiv-neg-9` (`j = -2`).
 ;;;      - Dynamic f64x2.lt -> eq/gt mutation witnesses including half-range coverage pin on `uiv-kp-64`.
 ;;;   2. Raw AIR-L fixtures via alien-compiler-selftest verifying every matcher/emitter soundness guard across both
@@ -511,8 +512,8 @@
     "const sBytes = new Uint8Array(fs.readFileSync(simdPath));\n"
     "const nBytes = new Uint8Array(fs.readFileSync(nosimdPath));\n"
     "const sMod = parseMod(sBytes), nMod = parseMod(nBytes);\n"
-    "const untagFns = ['uiv-kp-dir9', 'uiv-kp-dir8', 'uiv-kp-flag9', 'uiv-kp-retparam', 'uiv-kp-64',\n"
-    "                  'uiv-thr-9', 'uiv-cold-9', 'uiv-framed-9', 'uiv-rec-9'];\n"
+    "const untagFns = ['uiv-kp-dir9', 'uiv-kp-dir8', 'uiv-kp-flag9', 'uiv-kp-64',\n"
+    "                  'uiv-cold-9', 'uiv-framed-9', 'uiv-rec-9'];\n"
     "const tagFns = ['uiv-dir-9', 'uiv-dir-8', 'uiv-flag-9'];\n"
     "for (const nm of untagFns) {\n"
     "  const info = bodyOf(sBytes, sMod, nm);\n"
@@ -526,6 +527,16 @@
     "  assert.equal((info.simd.get(0xc4) || []).length, 1, `${nm} must emit exactly 1 i64x2.bitmask`);\n"
     "  assert.ok(info.i64Consts.has(2147483632n), `${nm} must use tagged lim-cap 2147483632`);\n"
     "}\n"
+    "// `run-edge-cases` holds the inlined loops of its five `uiv-thr-9` calls, its only caller.\n"
+    "const ec = bodyOf(sBytes, sMod, 'run-edge-cases');\n"
+    "for (const op of [0x49, 0xc4])\n"
+    "  assert.equal((ec.simd.get(op) || []).length, 5, `run-edge-cases must emit exactly 5 of SIMD op ${op}`);\n"
+    "assert.ok(ec.i64Consts.has(268435454n), 'run-edge-cases must use untagged lim-cap 268435454');\n"
+    "// A loop-invariant hit result needs no lane index: 4 lanes per step (two f64x2.ge) in front of the 2-lane loop.\n"
+    "const rp = bodyOf(sBytes, sMod, 'uiv-kp-retparam');\n"
+    "for (const [op, n] of [[0x49, 1], [0x4a, 2], [0xc4, 3]])\n"
+    "  assert.equal((rp.simd.get(op) || []).length, n, `uiv-kp-retparam must emit exactly ${n} of SIMD op ${op}`);\n"
+    "assert.ok(rp.i64Consts.has(2147483632n), 'uiv-kp-retparam must use tagged lim-cap 2147483632');\n"
     "assert.equal(bodyOf(sBytes, sMod, 'uiv-neg-9').simd.size, 0, 'uiv-neg-9 must emit 0 SIMD ops');\n"
     "for (const b of nMod.bodies) assert.equal(scanBody(b).simd.size, 0, '--wasm-no-simd must emit 0 SIMD ops');\n"
     "const sInst = new WebAssembly.Instance(new WebAssembly.Module(sBytes), {}); sInst.exports.alien_lib_init();\n"

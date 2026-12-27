@@ -222,13 +222,18 @@
         (sub dis i (if (fx< j 0) (len dis) j))))))
 
 ;; Check 5 (machine code): the entry and both kernels are frameless, SSE2 uses pcmpeqb/pmovmskb, AVX2 uses ymm
-;; vpcmpeqb/vpmovmskb and clears the upper halves on every return.
+;; vpcmpeqb/vpmovmskb and clears the upper halves on every return. The library exports a caller, since a `--lib` object
+;; without exports holds no user code.
 (def- check-disasm ((alien str) (work str)) -> i64 (!io !fs !exec)
   (let ((od (sh/which "objdump")))
     (if (null od)
       (skip "disasm x86-64 kernels" "objdump")
       (let* ((obj (join-path work "caller.o"))
-             (c (sh/exec-cmd (list alien "--lib" "--out-obj" obj "-O2" "--file" (join-path work "caller.aln")) ""))
+             (lib (join-path work "caller_lib.aln"))
+             (_w (write-file lib (cat (read-file (join-path work "caller.aln"))
+                                      "(def entry ((n i64)) -> i64 (count-specials (str n) 0 0))\n"
+                                      "(export-c \"count_specials\" entry ((n i64)) -> i64)\n")))
+             (c (sh/exec-cmd (list alien "--lib" "--out-obj" obj "-O2" "--file" lib) ""))
              (d (if (fx= (at c 0) 0) (sh/exec-cmd (list od "-d" "--no-show-raw-insn" obj) "") (vec 1 "" (at c 2))))
              (dis (at d 1))
              (ent (sym-asm dis "rt_b_bytes_find_html_special"))

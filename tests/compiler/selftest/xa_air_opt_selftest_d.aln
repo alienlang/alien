@@ -3035,7 +3035,8 @@
   (if (null fns) (reverse acc) (xa-air-opt-r4-m4b-post-loop (cdr fns) ro-fns (cons (xa-air-m4b-opt-l-fn-post-ro (car fns) ro-fns) acc))))
 
 ;; Debugging entry (`alien-compiler --call xa-air-opt-ptw-order-dump --file-arg f.air`): dumps `(std-pre m4b-pre std-post m4b-post)`
-;; printed AIR-L strings to verify shift-factoring pass order and parity across both the standard and M4b pipelines.
+;; printed AIR-L strings to verify shift-factoring pass order and parity across both the standard and M4b pipelines (whose
+;; `sv-clean-x64` tagging, the one step the standard pipeline lacks, is left out).
 (def xa-air-opt-ptw-order-dump (src)
   (let ((pr (xa-air-parse-str src)))
     (if (xa-air-err-p pr) (cdr pr)
@@ -3044,8 +3045,10 @@
              (sp (xa-air-opt-l-fns-pre-loop fns0 nil))
              (mp (xa-air-map-list-loop xa-air-m4b-opt-l-fn-pre fns0 nil))
              (so (xa-air-ptw-post-fns-data (xa-air-ptw-mod-pass-safe sp md) md))
-             (m0 (xa-air-ipa-svnm-promote-x64 (xa-air-opt-l-inline-ro-loop-fns (xa-air-ipa-len-range-l-mod (xa-air-ptw-mod-pass-safe mp md) md))))
-             (mo (xa-air-opt-r2-post-mod-data (xa-air-opt-l-inline-straight-mod (xa-air-opt-r4-m4b-post-loop m0 (xa-air-pwf-ro-fns m0 (map)) nil)) md)))
+             (m0 (xa-air-ipa-svnm-promote-x64 (xa-air-opt-l-inline-vsdot-fast-fns
+                   (xa-air-opt-l-inline-ro-loop-fns (xa-air-ipa-len-range-l-mod (xa-air-ptw-mod-pass-safe mp md) md)))))
+             (m1 (xa-lvf-inline-sl-mod-on (xa-air-opt-l-inline-straight-mod (xa-air-opt-r4-m4b-post-loop m0 (xa-air-pwf-ro-fns m0 (map)) nil)) nil nil))
+             (mo (xa-air-opt-affrec-mod (xa-air-opt-lv-tile-rep-fns (xa-air-opt-outer-avx2-hoist-mod (xa-air-opt-r2-post-mod-data m1 md))) nil)))
         (list (xa-air-print-mod (xa-air-mk-mod nm md sp at))
               (xa-air-print-mod (xa-air-mk-mod nm md mp at))
               (xa-air-print-mod (xa-air-mk-mod nm md so at))
@@ -3754,14 +3757,15 @@
                 (xa-air-fn-valtbl fn) (xa-air-fn-valord fn) (xa-air-fn-blkidx fn) at1)
               acc)))))
 
-;; Direct AIR-H text wrapper running `xa-air-cwclo-mod` and failing closed if `xa-air-verify-mod` rejects the output.
+;; Direct AIR-H text wrapper running the closure-unpacking pass `xa-air-cwclo-fns` alone (`xa-air-cwclo-mod` runs it after
+;; local closure SROA and HOF specialization, which would rewrite these fixtures first) and failing closed if `xa-air-verify-mod` rejects the output.
 (def xa-air-cwclo-mod-text ((txt str)) -> str
   (let ((pr (xa-air-parse-str txt)))
     (if (null (car pr)) (error (cdr pr))
       (let* ((m0 (cdr pr))
-             (m0l (xa-air-mk-mod (xa-air-mod-name m0) (xa-air-mod-data m0)
-                    (xa-air-cwclo-tag-nonmain (xa-air-mod-funcs m0) nil) (xa-air-mod-attrs m0)))
-             (m1 (xa-air-cwclo-mod m0l))
+             (md (xa-air-mod-data m0))
+             (fns (xa-air-cwclo-fns (xa-air-cwclo-tag-nonmain (xa-air-mod-funcs m0) nil) (xa-air-opt-h-inline-build-data-kinds md (map)) md))
+             (m1 (xa-air-mk-mod (xa-air-mod-name m0) md fns (xa-air-mod-attrs m0)))
              (vr (xa-air-verify-mod m1)))
         (if (null (car vr)) (error (cat "cwclo verify failed: " (str (cdr vr))))
           (xa-air-print-mod m1))))))

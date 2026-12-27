@@ -344,12 +344,21 @@
                 (cat "x86-64 live PROT_READ execution (init/GC/trim/detach+reattach/shutdown): " (s/trim (at rr 1)))
                 (cat "rc=" (str (at rr 0)) " err=" (at rr 2)) f2))))))))
 
+;; The AArch64 cross gcc when it can also build a static libc program (a bare cross gcc has no target headers), else nil.
+(def- a64-libc-cc ((work str)) -> (? str) (!fs !exec)
+  (let ((acc (sh/sys-which "aarch64-linux-gnu-gcc")) (src (sh/path-join work "cc_probe.c")))
+    (if (null acc)
+      nil
+      (progn
+        (write-file src "#include <stdio.h>\nint main(void) { return puts(\"ok\") < 0; }\n")
+        (if (fx= (at (sh/exec-cmd (list acc "-static" "-o" (sh/path-join work "cc_probe") src) "") 0) 0) acc nil)))))
+
 ;; Optional AArch64 cross-link + qemu-aarch64 live PROT_READ execution (`[SKIP]` when cross-CC/qemu absent).
 (def- check-live-a64-prot-read ((work str) (fail i64)) -> i64 (!io !fs !exec !try)
-  (let ((acc (sh/sys-which "aarch64-linux-gnu-gcc"))
+  (let ((acc (a64-libc-cc work))
         (qemu (or (sh/sys-which "qemu-aarch64") (sh/sys-which "qemu-aarch64-static"))))
     (if (or (null acc) (null qemu))
-      (skip-chk "aarch64 live PROT_READ .rodata link+run" "aarch64-linux-gnu-gcc/qemu-aarch64" fail)
+      (skip-chk "aarch64 live PROT_READ .rodata link+run" "aarch64-linux-gnu-gcc with a target libc/qemu-aarch64" fail)
       (let* ((obj (sh/path-join work "a64_elf.o"))
              (cpath (sh/path-join work "host.c"))
              (bin (sh/path-join work "host_a64_bin"))
