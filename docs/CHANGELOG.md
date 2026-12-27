@@ -465,6 +465,14 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   anchors that fused onto a neighbour's select, and carries a tag-test fact across an exact `and -8`. No verifier
   invariant changed. A wrong-polarity select, a stale entry root or a copy anchor offered as a root, and a heap select
   arm renamed as a raw parameter all still fail.
+- **Fixed stale lists and strings after a C callback that collects:** on x86-64 and AArch64, when Alien called C and C
+  called back an exported function that ran the garbage collector, a function further up the stack could be left holding
+  moved objects. It then failed with a type error, crashed or read wrong values, at every optimization level. Functions
+  that call C (`extern-c` or `call-c-fn`) now save all root registers where the collector scans them, at most four extra
+  stack slots each, even when they keep nothing else, and reload them from there when the call returns, so code after
+  the call no longer hands the collector the stale values C put back (that crashed once the same function allocated or
+  called C again). `alien-ir-verify` now rejects a function that calls C without those saves. Wasm32 was not affected.
+- **Zstandard compression, levels 1 to 19:** `z/compress`, `z/compress-level` and the reusable `z/CCtx` now encode complete
 - **Zstandard compression, levels 1 to 19:** `compress`, `compress-level` and the reusable `CCtx` now encode complete
   RFC 8878 frames in pure Alien, with Huffman literals, FSE sequence tables, repeated tables and raw or RLE fallback at
   every level. Levels 1 to 3 use hash tables, 4 to 12 hash buckets with lookahead, and 13 to 19 rows and binary trees

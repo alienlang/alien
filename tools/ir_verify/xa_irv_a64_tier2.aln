@@ -2855,8 +2855,8 @@
                   (xav-tier2-verify-loop arch (cdr fents) (if (pairp pos-afns) (cdr pos-afns) nil) fmap
                     (if (stringp anm) (put seen-afns anm fn-name) seen-afns) v2-p has-lmod lbl-to-air))))))))))
 
-;; Collect set of bound AIR-L `raw-mv` function names across MIR entries `fents` (empty map when `lmod` is absent).
-(def- xav-t2-raw-mv-set-loop (fents pos-afns fmap (acc xai-str-set)) -> xai-str-set
+;; Tail loop of xav-t2-bound-set: add each MIR entry of `fents` whose bound AIR-L function's parts satisfy `keep`.
+(def- xav-t2-bound-set-loop (fents pos-afns fmap (keep (fn (any) bool)) (acc xai-str-set)) -> xai-str-set
   (if (not (pairp fents))
     acc
     (let* ((fe (car fents))
@@ -2864,20 +2864,51 @@
            (next-p (if (pairp pos-afns) (cdr pos-afns) nil))
            (fn-name (if (and (pairp fe) (stringp (nth 0 fe))) (nth 0 fe) nil)))
       (if (not (stringp fn-name))
-        (xav-t2-raw-mv-set-loop (cdr fents) next-p fmap acc)
+        (xav-t2-bound-set-loop (cdr fents) next-p fmap keep acc)
         (bind (ok _msg afn) (xav-t2-bind-one-air-fn fe fn-name fmap pafn t)
-          (let* ((parts (if (and ok (not (null afn))) (xav-t2-air-fn-parts afn) nil))
-                 (conv (if (null parts) "legacy" (xav-t2-air-conv (nth 2 parts)))))
-            (xav-t2-raw-mv-set-loop (cdr fents) next-p fmap
-              (if (xav-t2-conv-has-p conv "raw-mv") (put acc fn-name t) acc))))))))
+          (let ((parts (if (and ok (not (null afn))) (xav-t2-air-fn-parts afn) nil)))
+            (xav-t2-bound-set-loop (cdr fents) next-p fmap keep
+              (if (and (pairp parts) (keep parts)) (put acc fn-name t) acc))))))))
 
-;; Map each bound AIR-L `raw-mv` MIR function name in `fents` to `t` (empty map when `lmod` is absent).
-(def xav-t2-raw-mv-set (fents lmod) -> xai-str-set
+;; Map each MIR entry of `fents` whose bound AIR-L function's `(params rets attrs blocks)` satisfy `keep` to `t` (empty
+;; map when `lmod` is absent).
+(def- xav-t2-bound-set (fents lmod (keep (fn (any) bool))) -> xai-str-set
   (let ((afns (if (null lmod) nil (xav-t2-lmod-funcs lmod))))
     (if (or (null afns) (not (pairp fents)))
       (map)
-      (xav-t2-raw-mv-set-loop fents (if (fx= (xav-list-len fents) (xav-list-len afns)) afns nil)
-        (xav-t2-air-fn-map afns (map)) (map)))))
+      (xav-t2-bound-set-loop fents (if (fx= (xav-list-len fents) (xav-list-len afns)) afns nil)
+        (xav-t2-air-fn-map afns (map)) keep (map)))))
+
+;; Map each bound AIR-L `raw-mv` MIR function name in `fents` to `t` (empty map when `lmod` is absent).
+(def xav-t2-raw-mv-set (fents lmod) -> xai-str-set
+  (xav-t2-bound-set fents lmod (lambda (parts) -> bool (xav-t2-conv-has-p (xav-t2-air-conv (nth 2 parts)) "raw-mv"))))
+
+;; True when AIR-L instruction or terminator `ins` is a C call that can re-enter Alien through `export-c` or
+;; `ffi-callback` and collect: `call.ext` or `call.ext.ind` (the compiler's xa-air-v-reentrant-c-call-op-p), its opcode
+;; normalized as xav-air-parse-inst does (a symbol or a string in any case).
+(def- xav-t2-reentrant-c-ins-p (ins) -> bool
+  (let ((rhs (if (and (pairp ins) (equal (xav-air-id (car ins)) "=") (fx>= (xav-list-len ins) 3)) (nth 2 ins) ins)))
+    (and (pairp rhs) (not (null (member (xav-air-id (car rhs)) '("call.ext" "call.ext.ind")))))))
+
+;; True when the body of some AIR-L block of `blks` holds a re-entrant C call (xav-t2-reentrant-c-ins-p). A block's name
+;; and parameters are no instructions: a parameter list `(call.ext)` only names a value.
+(def- xav-t2-blks-reentrant-c-p (blks) -> bool
+  (cond
+    ((not (pairp blks)) nil)
+    ((and (pairp (car blks))
+          (xav-list-any-p (lambda (x) -> bool (xav-t2-reentrant-c-ins-p x)) (xav-t2-air-blk-body (car blks)))) t)
+    (t (xav-t2-blks-reentrant-c-p (cdr blks)))))
+
+;; Map each MIR entry of `fents` whose bound AIR-L function makes a C call that can re-enter Alien to `t`: both verifiers
+;; then require every callee-saved GC root register in a counted GC slot at each GC-capable call (empty without `lmod`).
+(def xav-t2-reentrant-c-set (fents lmod) -> xai-str-set
+  (xav-t2-bound-set fents lmod (lambda (parts) -> bool (xav-t2-blks-reentrant-c-p (nth 3 parts)))))
+
+;; Set bit 56 of the AArch64 GC-verifier `lf` entry of each function making a C call that can re-enter Alien
+;; (xav-t2-reentrant-c-set): its GC calls then need all of `x19..x22` saved in counted GC slots.
+(def xav-t2-a64-reentrant-c-into-lf (fents lmod (lf xai-str-int-map)) -> xai-str-int-map
+  (map-fold (lambda ((m xai-str-int-map) (k str) _v) -> xai-str-int-map (put m k (fxor (get-or m k 0) 72057594037927936)))
+    lf (xav-t2-reentrant-c-set fents lmod)))
 
 ;; Collect `fn-name -> val-lane-mask` for bound AIR-L `raw-mv` entries with >= 1 raw or unreturned GPR return lane.
 (def- xav-t2-raw-mv-vm-loop (fents pos-afns fmap (acc xai-str-int-map)) -> xai-str-int-map

@@ -1187,16 +1187,19 @@
              (counted-p (xa-air-ra-chk-saved-root-slots-order saved-roots 0 errs0))
              ((not (fx= n-gc-slots 0)) (cons "uncounted frame must have n-gc-slots = 0" errs0))
              (t errs0)))
-         (errs2 (if (and has-sp (not counted-p))
-                  (cons "safepointing/catch function must have counted frame" errs1)
-                  errs1))
+         (reentry-p (xa-air-ra-has-call-ext-p (vec-ref mfn 3) 0 0))
+         (errs2 (xa-air-ra-chk-reentry-calls (vec-ref mfn 3) 0 0 (xa-air-ra-tgt-root target)
+                  (cond (counted-p errs1) (reentry-p (cons "C re-entry function must have counted frame" errs1))
+                        (has-sp (cons "safepointing/catch function must have counted frame" errs1)) (t errs1))))
          (errs3
-           (if has-catch
-             (->> errs2
-               (xa-air-ra-chk-all-present (xa-air-ra-tgt-root target) saved-root-m "has-catch root")
-               (xa-air-ra-chk-all-present (xa-air-ra-tgt-rawsave target) saved-raw-m "has-catch rawsave")
-               (xa-air-ra-chk-all-present (xa-air-ra-tgt-fpsave target) saved-fp-m "has-catch fpsave"))
-             errs2))
+           (cond
+             (has-catch
+              (->> errs2
+                (xa-air-ra-chk-all-present (xa-air-ra-tgt-root target) saved-root-m "has-catch root")
+                (xa-air-ra-chk-all-present (xa-air-ra-tgt-rawsave target) saved-raw-m "has-catch rawsave")
+                (xa-air-ra-chk-all-present (xa-air-ra-tgt-fpsave target) saved-fp-m "has-catch fpsave")))
+             (reentry-p (xa-air-ra-chk-all-present (xa-air-ra-tgt-root target) saved-root-m "C re-entry root" errs2))
+             (t errs2)))
          (errs4 (if (or (not (vecp loc-vec)) (not (fx= (vec-len loc-vec) nv)))
                   (cons "loc-vec length mismatch" errs3)
                   (xa-air-ra-chk-loc-vec vregs 0 nv loc-vec loc-map errs3)))

@@ -18,7 +18,7 @@
 (import str :as s)
 (import sh :as sh)
 (import runner_fixtures :only (safe-home-glob))
-(import mt_test_helpers :only (a64-start-s combined-out env-nonempty first-exec vec3-chk vec3-new vec3-skip))
+(import mt_test_helpers :only (a64-mini-libc-c a64-start-s combined-out env-nonempty first-exec vec3-chk vec3-new vec3-skip))
 
 ;; ld.lld from $LLD, PATH, then any vetted toolchain bundled under $HOME/.local/{opt/,}*/bin (e.g. Lean 4's).
 (def- es-find-lld () (!fs-ro !exec)
@@ -149,35 +149,6 @@
               "  alien_lib_shutdown();\n  return 0;\n}\n")
          "")))
 
-;; Freestanding AArch64 libc subset the probe imports: single-threaded pthread/TLS stubs, clock_gettime (syscall 113),
-;; getpid (syscall 172), a bump malloc, strlen, getenv over the startup envp, and the callback peer.
-(def- es-a64-libc () -> str
-  (cat "typedef unsigned long u64; typedef long i64;\n"
-       "static long sc(long n){register long x8 __asm__(\"x8\")=n;register long x0 __asm__(\"x0\");"
-       "__asm__ volatile(\"svc 0\":\"=r\"(x0):\"r\"(x8):\"memory\");return x0;}\n"
-       "static long sc2(long n,long a0,long a1){register long x8 __asm__(\"x8\")=n;register long x0 __asm__(\"x0\")=a0;"
-       "register long x1 __asm__(\"x1\")=a1;__asm__ volatile(\"svc 0\":\"+r\"(x0):\"r\"(x1),\"r\"(x8):\"memory\");return x0;}\n"
-       "int clock_gettime(int clk,void*ts){return sc2(113,clk,(long)ts)==0?0:-1;}\n"
-       "u64 g_sp0;\nu64 pthread_self(void){return 1;}\nint pthread_getattr_np(u64 t,void*a){return 0;}\n"
-       "int pthread_attr_init(void*a){return 0;}\nint pthread_attr_setstack(void*a,void*s,u64 n){return 0;}\n"
-       "int pthread_attr_getstack(void*a,void**addr,u64*sz){*sz=4ul<<20;*addr=(void*)((g_sp0&~4095ul)-(4ul<<20));return 0;}\n"
-       "int pthread_attr_destroy(void*a){return 0;}\n"
-       "int pthread_create(void*t,void*a,void*(*f)(void*),void*arg){return 11;}\n"
-       "int pthread_tryjoin_np(u64 t,void**r){return 16;}\nint pthread_join(u64 t,void**r){if(r)*r=0;return 0;}\n"
-       "static void* g_tls[16];static unsigned g_nk=0;\n"
-       "int pthread_key_create(unsigned*k,void(*d)(void*)){*k=g_nk++;return 0;}\nint pthread_key_delete(unsigned k){return 0;}\n"
-       "void* pthread_getspecific(unsigned k){return g_tls[k];}\n"
-       "int pthread_setspecific(unsigned k,const void*v){g_tls[k]=(void*)v;return 0;}\n"
-       "int getpid(void){return (int)sc(172);}\n"
-       "static char g_heap[1<<20];static u64 g_top=0;\n"
-       "void* malloc(u64 n){u64 a=(n+15)&~15ul;if(g_top+a>sizeof g_heap)return 0;void*p=g_heap+g_top;g_top+=a;return p;}\n"
-       "void free(void*p){(void)p;}\nu64 strlen(const char*s){u64 n=0;while(s[n])n++;return n;}\n"
-       "char* getenv(const char*name){i64 argc=*(i64*)g_sp0;char**envp=(char**)(g_sp0+8*(argc+2));\n"
-       "  for(;*envp;envp++){const char*e=*envp;u64 i=0;while(name[i]&&e[i]==name[i])i++;"
-       "if(!name[i]&&e[i]=='=')return (char*)e+i+1;}\n  return 0;}\n"
-       "u64 getauxval(u64 t){(void)t;return 0;}\n"
-       "i64 c_apply_cb(i64(*cb)(i64),i64 x){return cb(x)+1;}\n"))
-
 ;; The two probe lines every lane must print.
 (def- es-want () -> str
   "direct 10/10 jit 10/10 none 10/10 all 10/10 pure ok\nsymtab clean\n")
@@ -230,7 +201,8 @@
               (cfl (list "--target=aarch64-linux-gnu" "-ffreestanding" "-fno-stack-protector" "-nostdlib" "-O2" "-c"))
               (_w (progn (write-file src (es-main-src))
                          (write-file (sh/path-join dir "start.S") (a64-start-s))
-                         (write-file (sh/path-join dir "libc.c") (es-a64-libc))))
+                         (write-file (sh/path-join dir "libc.c")
+                           (cat (a64-mini-libc-c) "i64 c_apply_cb(i64(*cb)(i64),i64 x){return cb(x)+1;}\n"))))
               (b (es-run (list alien "--target" "aarch64-linux" "--file" src "--out-obj" obj)))
               (c1 (if (fx= (at b 0) 0) (es-run (append (cons clang cfl) (list (sh/path-join dir "start.S") "-o" so))) b))
               (c2 (if (fx= (at c1 0) 0) (es-run (append (cons clang cfl) (list (sh/path-join dir "libc.c") "-o" lo))) c1))

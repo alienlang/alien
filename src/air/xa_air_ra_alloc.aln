@@ -2171,6 +2171,15 @@
   (xa-air-ra-finalize-frame-and-res-live mode mfn target order ivinfo ivs loc-map gc-next raw-next raw-sizes
     skip-parcopy-p need-moves-p used-mask nil))
 
+;; True when a MIR instruction of blocks `blks`, from block `b` and instruction `i` on, is a C call that can re-enter
+;; Alien (`xa-air-v-reentrant-c-call-op-p`), so the function must save every GC root register in counted slots.
+(def xa-air-ra-has-call-ext-p (blks (b i64) (i i64)) -> bool
+  (if (fx>= b (vec-len blks)) nil
+    (let ((mis (vec-ref (vec-ref blks b) 4)))
+      (cond ((fx>= i (vec-len mis)) (xa-air-ra-has-call-ext-p blks (fx+ b 1) 0))
+            ((xa-air-v-reentrant-c-call-op-p (vec-ref (vec-ref mis i) 0)) t)
+            (t (xa-air-ra-has-call-ext-p blks b (fx+ i 1)))))))
+
 ;; Frame finalizer with optional `live-in` table for exact post-`h.arena.exit` scrubbing in catch-bearing blocks.
 (def- xa-air-ra-finalize-frame-and-res-live (mode mfn target order ivinfo ivs loc-map gc-next raw-next raw-sizes skip-parcopy-p need-moves-p used-mask live-in)
   (let* ((vregs (vec-ref mfn 2))
@@ -2183,9 +2192,14 @@
                      (fx> gc-next 0)))
          (used-m (if (or has-catch (numberp used-mask)) nil (xa-air-ra-collect-used-regs-map vregs 0 nv loc-map (map))))
          (idx-m (xa-air-ra-tgt-reg-idx-map target))
+         (roots (xa-air-ra-tgt-root target))
+         ;; A callback from C may collect while older frames still keep values in root registers, which C and the
+         ;; `export-c` trampoline preserve where the GC never looks: save the whole class into this frame's counted GC
+         ;; slots, even when the function keeps nothing in a register or a slot itself.
+         (reentry-p (and (pairp roots) (xa-air-ra-has-call-ext-p blks 0 0)))
          (saved-root-names
            (cond
-             (has-catch (xa-air-ra-tgt-root target))
+             ((or has-catch reentry-p) roots)
              ((numberp used-mask) (xa-air-ra-filter-mask-used (xa-air-ra-tgt-root target) idx-m used-mask nil))
              (t (xa-air-ra-filter-ordered-used (xa-air-ra-tgt-root target) used-m nil))))
          (saved-rawsave
@@ -2199,7 +2213,7 @@
              ((numberp used-mask) (xa-air-ra-filter-mask-used (xa-air-ra-tgt-fpsave target) idx-m used-mask nil))
              (t (xa-air-ra-filter-ordered-used (xa-air-ra-tgt-fpsave target) used-m nil))))
          (k-roots (xa-list-len saved-root-names))
-         (counted-p (not (null has-sp)))
+         (counted-p (or reentry-p (not (null has-sp))))
          (k-shift (if counted-p k-roots 0))
          (csps (xa-air-ra-ivinfo-csps ivinfo))
          (pa-m (if (null csps) nil (xa-air-ra-csp-pa-map mfn order (xa-air-ra-ivinfo-blk-spans ivinfo))))

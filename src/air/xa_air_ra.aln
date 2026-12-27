@@ -979,7 +979,7 @@
                          (let ((cn (xa-air-v-callee-name raw-args))) (or (equal cn "rt_w1d_in_nursery") (equal cn "rt_w1d_vec_writable")))
                          (fx= (xa-list-len raw-args) 2) (fx= (xa-list-len def-vids) 1)))
          (call-p (and (not in-nurs-p) (xa-air-v-any-call-op-p opstr)))
-         (ext-call-p (or (equal opstr "call.ext") (equal opstr "call.ext.ind")))
+         (ext-call-p (xa-air-v-reentrant-c-call-op-p opstr))
          (ext-raw-p (equal opstr "call.ext.raw"))
          (clo-call-p (or (equal opstr "call.clo") (equal opstr "h.mv.call")))
          (ng-attr (xa-air-v-get-attr attrs "nogc"))

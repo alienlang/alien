@@ -1864,6 +1864,11 @@
     (xa-be-x64-emit-if (not zero-skip-p) (list 70 10 73888))
     (xa-be-x64-emit-if (not zero-skip-p) (list 71 73880 10))))
 
+;; After a C call that can re-enter Alien, reload the root registers from this frame's counted GC slots before the result
+;; moves: C put back their values from before any collection in a callback, which a later callee would save as roots.
+(def- xa-be-x64-emit-ext-root-reload (fr st)
+  (if (xa-be-x64-fr-counted-p fr) (xa-be-x64-restore-roots-counted (xa-be-x64-fr-saved-roots fr) 0 st) st))
+
 ;; Lower call.ext (ind-p=nil) or call.ext.ind (ind-p=t) for target descriptor td with combined 16B frame.
 (def xa-be-x64-emit-call-ext-td (dsts args loc-map vmap fr valtbl data-map td ind-p st)
   (let* ((c-name (if ind-p "call.ext.ind" (xa-air-v-callee-name args)))
@@ -1910,7 +1915,7 @@
                          (xa-be-x64-emit (list 70 12 70016)) (xa-be-x64-emit (list 70 13 70024))
                          (xa-be-x64-emit (list 2 11 4 fp-off)) (xa-be-x64-emit (list 71 70056 11))
                          (xa-be-x64-emit (list 11 4 tot)))))
-             (xa-be-x64-emit-recv-c-ret dsts loc-map vmap fr st6))
+             (xa-be-x64-emit-recv-c-ret dsts loc-map vmap fr (xa-be-x64-emit-ext-root-reload fr st6)))
            ;; tc-r15 (Win64 / Android x86-64) or non-lib SysV: chain FP-segment node, flush/reload hp/hl, zero gs: swap
            (let* ((st4 (->> st3
                          (xa-be-x64-emit (list 70 11 70056)) (xa-be-x64-emit (list 3 4 fp-off 11))
@@ -1923,7 +1928,7 @@
                          (xa-be-x64-emit (list 70 12 70016)) (xa-be-x64-emit (list 70 13 70024))
                          (xa-be-x64-emit (list 2 11 4 fp-off)) (xa-be-x64-emit (list 71 70056 11))
                          (xa-be-x64-emit (list 11 4 tot)))))
-             (xa-be-x64-emit-recv-c-ret dsts loc-map vmap fr st6))))))))
+             (xa-be-x64-emit-recv-c-ret dsts loc-map vmap fr (xa-be-x64-emit-ext-root-reload fr st6)))))))))
 
 ;; Lower call.ext: flush hp/hl, chain FP-segment node on stack into TC[70056], swap host gs: in --out-obj/--lib mode,
 ;; call external C symbol with SysV 16B alignment, then restore gs:, hp/hl, and TC[70056]. A standalone --out-obj
@@ -1971,7 +1976,7 @@
                         (xa-be-x64-emit (list 2 11 4 0))
                         (xa-be-x64-emit (list 71 70056 11))
                         (xa-be-x64-emit (list 11 4 32)))))
-            (xa-be-x64-emit-recv-c-ret dsts loc-map vmap fr st4))
+            (xa-be-x64-emit-recv-c-ret dsts loc-map vmap fr (xa-be-x64-emit-ext-root-reload fr st4)))
           ;; Non-lib mode: still chain FP-segment node & flush/reload hp/hl for reentrant callbacks
           (let* ((st2 (->> st1
                         (xa-be-x64-emit (list 12 4 16))
@@ -1989,7 +1994,7 @@
                         (xa-be-x64-emit (list 2 11 4 0))
                         (xa-be-x64-emit (list 71 70056 11))
                         (xa-be-x64-emit (list 11 4 16)))))
-            (xa-be-x64-emit-recv-c-ret dsts loc-map vmap fr st4)))))))
+            (xa-be-x64-emit-recv-c-ret dsts loc-map vmap fr (xa-be-x64-emit-ext-root-reload fr st4))))))))
 
 ;; ============================================================================
 ;; Strided Byte-Store Loop Pointer-IV Strength Reduction (`xa-be-x64-lsr-strided-store`)

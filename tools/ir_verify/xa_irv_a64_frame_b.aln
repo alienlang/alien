@@ -1996,6 +1996,8 @@
          (bad-sl (if (and is-gc (fx> hn 0)) (xav-a64-gc-bad-slot -16 gc-lo sl) 0))
          (bad-rr (if is-gc (xav-a64-gc-bad-rootreg 19 rr) -1))
          (bad-cs (if is-gc (xav-a64-gc-bad-csroot 19 cd csl gc-lo) -1))
+         (xc-p (and is-gc (not (fx= (fxand (get-or lf fn-name 0) 72057594037927936) 0))))
+         (bad-xc (if xc-p (xav-a64-gc-bad-csroot 19 15 csl gc-lo) -1))
          (tname (if (stringp tgt) tgt "<indirect>")))
     (cond
       ((fx>= (xav-a64-gc-val-arg-bad-reg tgt st) 0)
@@ -2013,6 +2015,9 @@
        (values nil st (cat fn-name "@" (str idx) ": R1 violation: raw unboxed value in callee-saved GC root reg x" (str bad-rr) " at call " tname)))
       ((fx>= bad-cs 0)
        (values nil st (cat fn-name "@" (str idx) ": R4 violation: modified callee-saved GC root reg x" (str bad-cs) " not saved in counted GC slot at call " tname)))
+      ((fx>= bad-xc 0)
+       (values nil st (cat fn-name "@" (str idx) ": R4 violation: C re-entry function leaves callee-saved GC root reg x" (str bad-xc)
+                           " unsaved in a counted GC slot at call " tname)))
       (t
        (let* ((is-alloc (and (stringp tgt) (or (equal tgt "rt_alloc") (equal tgt "rt_alloc_slow"))))
               (is-f64 (and (stringp tgt) (xav-str-ends-with-p tgt "$f64")))

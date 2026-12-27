@@ -2641,7 +2641,8 @@
                    (xav-a64-neg-r191i-cases) (xav-a64-neg-m8-interproc-cases) (xav-a64-neg-r1074-cases)
                    (xav-a64-neg-gfp-guard-cases) (xav-a64-neg-h5-sh-cases) (xav-a64-csp-neg-lsel-ovf-cases)
                    (xav-a64-neg-tc-off-cases) (xav-a64-neg-tc-off-wide-cases) (xav-a64-neg-tc-off-mut-cases)
-                   (xav-a64-neg-tag0-pro-cases) (xav-a64-neg-vfmov-cases) (xav-a64-neg-csp-cases))))
+                   (xav-a64-neg-tag0-pro-cases) (xav-a64-neg-vfmov-cases) (xav-a64-neg-csp-cases)
+                   (xav-a64-neg-xc-root-cases))))
          (poss (xav-a64-acr-pos (xav-pol-acr-public)
                  (xav-a64b-cat
                    (xav-a64-pos-cases) (xav-a64-b4-pos-cases) (xav-a64-w6-pos-cases)
@@ -2654,7 +2655,7 @@
                    (xav-a64-r191f-pos-cases) (xav-a64-r191g-pos-cases) (xav-a64-r191h-pos-cases)
                    (xav-a64-pos-r1074-cases) (xav-a64-pos-gfp-guard-cases) (xav-a64-pos-h5-sh-cases)
                    (xav-a64-csp-pos-lsel-ovf-cases) (xav-a64-pos-tc-off-cases) (xav-a64-pos-tag0-pro-cases)
-                   (xav-a64-pos-vfmov-cases) (xav-a64-csp-pos-cases)))))
+                   (xav-a64-pos-vfmov-cases) (xav-a64-csp-pos-cases) (xav-a64-pos-xc-root-cases)))))
     (bind (okp np errp) (xav-a64-run-pos-loop poss (xav-a64-csp-legacy-tbls rt-a) (xav-a64-csp-legacy-tbls rt-b) 0)
       (if (null okp)
         (vec nil 0 np nil errp)

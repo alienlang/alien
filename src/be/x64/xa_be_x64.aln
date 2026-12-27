@@ -1894,7 +1894,7 @@
               (attrs (xa-air-inst-attrs ins))
               (rt-call-p (and (fx= c0 99) (equal opstr "call.rt")))
               (ext-ind-p (and (fx= c0 99) (equal opstr "call.ext.ind")))
-              (ext-call-p (and (fx= c0 99) (or (equal opstr "call.ext") ext-ind-p)))
+              (ext-call-p (and (fx= c0 99) (xa-air-v-reentrant-c-call-op-p opstr)))
               (ext-raw-p (and (fx= c0 99) (equal opstr "call.ext.raw")))
               (rt-callee (if (and rt-call-p (pairp raw-args)) (xa-air-v-callee-name raw-args) nil))
               (seed-p (and rt-call-p (equal rt-callee "rt_w1d_hash_seed") (fx= (xa-list-len raw-args) 1) (fx= (xa-list-len def-vids) 1)))

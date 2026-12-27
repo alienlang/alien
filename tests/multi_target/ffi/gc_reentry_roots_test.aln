@@ -1,0 +1,371 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; tests/multi_target/ffi/gc_reentry_roots_test.aln -- GC roots of older frames across extern-c -> C -> export-c
+;;; An Alien frame may keep a list or string in a callee-saved root register while it calls another Alien function. When
+;;; that function calls C and uses no such register itself, C and the export-c trampoline save the register where the GC
+;;; does not look, so a collection in the callback used to leave the older frame holding a moved object. Every function
+;;; that makes a C call (`call.ext`, `call.ext.ind`) now saves all root registers in its counted GC slots, and reloads
+;;; them from there when the call returns: C puts back their values from before the collection, which a later callee of
+;;; the same frame would otherwise save as roots for the next collection.
+;;; The probe holds a list, a string and a vector in an outer frame, goes through frames that keep nothing in a register,
+;;; and calls C, which calls back an allocating function: directly, with stack arguments, through an ffi-callback thunk,
+;;; through call-c-fn (pointer fetched outside the calling frames), with a major collection in the callback, and three
+;;; callbacks deep. Wrapper routes call C from a function with no locals of its own (direct, void, f64 boxed and raw,
+;;; i32, bool, call-c-fn, a cold branch, an ffi-callback, ten stack arguments, a tail call into the wrapper, a private
+;;; def- and a first-class call), and post-call routes keep working in the calling frame after C returns: they allocate
+;;; (also after a major collection in the callback), call C again, box an f64 result, follow call-c-fn, call another
+;;; C-calling function after a major collection, or turn a u64 result too large for a fixnum into a heap integer.
+;;; Two routes add a second OS thread that calls the exports itself while the first waits in C, alone and while the first
+;;; collects in its own callback. In a --lib object each thread owns its heap and collector, so both keep their values. A
+;;; standalone object refuses a thread it did not start: its calls return 0 without running Alien code. In the x86-64
+;;; standalone lanes an actor (its own OS thread, TC and heap, started by the runtime) runs a post-call route while the
+;;; main thread runs another. AArch64 lanes link a freestanding libc without pthread_create, which the hosted runtime
+;;; needs to start an actor thread on its own stack (rt_pal_spawn_thread in src/air/rt/xa_air_rt_pal.aln), so they have
+;;; no actor route; the per-function saves and reloads are the same code on every thread.
+;;; Lanes: x86-64 standalone and --lib (TC in gs: and in r15) objects linked by cc, and AArch64 standalone and --lib objects
+;;; linked freestanding and run under qemu-aarch64, at -O1, -O2 and -Os, each also with --gc-size 65536.
+;;; Win64 objects are compiled with --verify-ir at each level, and extern-c and call-c-fn must reject struct returns,
+;;; struct arguments, variadic parameters and c-str returns on both Linux targets, so no other C call form reaches the
+;;; allocator.
+;;; Usage: [BUILD=build] [ALIEN_NO_SKIP=1] ./tests/multi_target/ffi/gc_reentry_roots_test.aln [--no-skip]
+;;; Optional tools (each missing tool prints [SKIP], a failure under --no-skip, ALIEN_NO_SKIP or CI=1): cc, clang or
+;;; aarch64-linux-gnu-gcc, ld.lld or aarch64-linux-gnu-ld, qemu-aarch64.
+
+(import str :as s)
+(import sh :as sh)
+(import mt_test_helpers :only (a64-mini-libc-c a64-start-s combined-out env-nonempty find-host-cc find-qemu-a64-or-nil
+                               fixture-source no-skip-mode-p vec3-chk vec3-new vec3-skip))
+
+;; Function `nm`: `k` frames that hold nothing in a register across the innermost `call`, whose argument is `n`.
+(def- gr-hop (nm call)
+  `(def ,nm (k n) !ffi (if (fx= k 0) ,call (fx+ 1 (,nm (fx- k 1) n)))))
+
+;; Function `nm`: `i` rounds that read a list, a string and a vector back after `call` returned from C.
+(def- gr-outer (nm call)
+  `(def ,nm (i tot) !ffi
+     (if (fx= i 0) tot
+       (let* ((l (build 50 nil)) (s (cat "hello-" (str (fx+ 10 i)))) (v (vec s l)) (r ,call))
+         (,nm (fx- i 1) (fx+ tot (fx+ r (fx+ (lens l 0) (fx+ (len s) (lens (at v 1) (len (at v 0))))))))))))
+
+;; Probe declarations and callbacks: `churn` allocates a 100-element list of strings per round and returns 292; `nest` keeps its own
+;; values while C calls it again `d` levels deep.
+(def- gr-callbacks () -> (list any)
+  '((extern-c c-call "c_call" ((n i64)) -> i64)
+    (extern-c c-wide "c_wide" ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64) (i i64) (j i64)) -> i64)
+    (extern-c c-cb "c_cb" ((cb (c-fn ((x i64)) -> i64)) (x i64)) -> i64)
+    (extern-c c-addr "c_addr" () -> i64)
+    (extern-c c-major "c_major" ((n i64)) -> i64)
+    (extern-c c-nest "c_nest" ((d i64)) -> i64)
+    (extern-c c-wait "c_wait" ((n i64)) -> i64)
+    (extern-c c-both "c_both" ((n i64)) -> i64)
+    (extern-c c-void "c_void" ((n i64)) -> void)
+    (extern-c c-f64 "c_f64" ((x f64)) -> f64)
+    (extern-c c-i32 "c_i32" ((n i64)) -> i32)
+    (extern-c c-bool "c_bool" ((n i64)) -> bool)
+    (extern-c c-u64big "c_u64big" ((n i64)) -> u64)
+    (export-c "alien_cb_alloc" cb-alloc ((n i64)) -> i64)
+    (export-c "alien_cb_major" cb-major ((n i64)) -> i64)
+    (export-c "alien_nest" nest ((d i64)) -> i64)
+    (def build (n acc) (if (fx= n 0) acc (build (fx- n 1) (cons (cat "s" (str n)) acc))))
+    (def lens (l acc) (if (null l) acc (lens (cdr l) (fx+ acc (len (car l))))))
+    (def churn (n acc) (if (fx= n 0) acc (churn (fx- n 1) (lens (build 100 nil) 0))))
+    (def cb-alloc (n) (churn n 0))
+    (def cb-major (n) (let ((r (churn n 0))) (progn (gc-trim!) (fx+ r (churn n 0)))))
+    (def addr () !ffi (c-addr))
+    (def nest (d) !ffi
+      (if (fx= d 0) (cb-major 60)
+        (let* ((l (build 20 nil)) (s (cat "nest-" (str d))) (v (vec l s)) (r (hop-nest 3 (fx- d 1))))
+          (fx+ r (fx+ (lens l 0) (fx+ (len s) (lens (at v 0) (len (at v 1)))))))))))
+
+;; Wrappers that call C from a frame with no locals of its own; a never-taken self tail call keeps each out of line.
+(def- gr-wrappers () -> (list any)
+  '((def w-call (n) !ffi (if (fx< n 0) (w-call (fx- 0 n)) (c-call n)))
+    (def w-void (n) !ffi (if (fx< n 0) (w-void (fx- 0 n)) (progn (c-void n) 292)))
+    (def w-f64 (n) !ffi (if (fx< n 0) (w-f64 (fx- 0 n)) (f64->int (c-f64 (f64 n)))))
+    (def w-f64r ((x f64)) -> f64 !ffi (if (f64< x 0.0) (w-f64r (f64- 0.0 x)) (c-f64 x)))
+    (def w-i32 (n) !ffi (if (fx< n 0) (w-i32 (fx- 0 n)) (c-i32 n)))
+    (def w-bool (n) !ffi (if (fx< n 0) (w-bool (fx- 0 n)) (if (c-bool n) 292 0)))
+    (def w-ind (p n) !ffi (if (fx< n 0) (w-ind p (fx- 0 n)) (call-c-fn (c-fn ((x i64)) -> i64) p n)))
+    (def w-cold (n) !ffi (cond ((fx> n 100000) (w-cold (fx- n 1))) ((fx< n 0) (c-call (fx- 0 n))) (t n)))
+    (def w-cb (n) !ffi (if (fx< n 0) (w-cb (fx- 0 n)) (c-cb (ffi-callback cb-alloc ((x i64)) -> i64) n)))
+    (def w-wide (a b c d e f g h i j) !ffi (if (fx< j 0) (w-wide a b c d e f g h i (fx- 0 j)) (c-wide a b c d e f g h i j)))
+    (def w-tail (n) !ffi (if (fx< n 0) (w-tail (fx- 0 n)) (w-call n)))
+    (def- w-priv (n) !ffi (if (fx< n 0) (w-priv (fx- 0 n)) (c-call n)))
+    (def w-after (n) !ffi (if (fx< n 0) (w-after (fx- 0 n)) (progn (c-call n) (fx+ 1 (churn 30 0)))))
+    (def w-major (n) !ffi (if (fx< n 0) (w-major (fx- 0 n)) (progn (c-major n) (fx+ 1 (churn 30 0)))))
+    (def w-twice (n) !ffi (if (fx< n 0) (w-twice (fx- 0 n)) (progn (c-call n) (fx+ 1 (c-call n)))))
+    (def w-box (n) !ffi (if (fx< n 0) (w-box (fx- 0 n)) (let ((d (c-f64 (f64 n)))) (fx+ (len (list d d d)) (churn 20 0)))))
+    (def w-major-hop (n) !ffi (if (fx< n 0) (w-major-hop (fx- 0 n)) (let ((r (c-major n))) (fx+ r (hop-call 1 n)))))
+    (def w-u64big (n) !ffi
+      (if (fx< n 0) (w-u64big (fx- 0 n)) (let* ((x (c-u64big n)) (k (churn 20 0))) (fx+ k (len (str x))))))
+    (def w-ind2 (p n) !ffi
+      (if (fx< n 0) (w-ind2 p (fx- 0 n)) (progn (call-c-fn (c-fn ((x i64)) -> i64) p n) (fx+ 1 (churn 30 0)))))
+    (def o-fc (i tot f) (!ffi !dyn)
+      (if (fx= i 0) tot
+        (let* ((l (build 50 nil)) (s (cat "hello-" (str (fx+ 10 i)))) (v (vec s l)) (r (f 60)))
+          (o-fc (fx- i 1) (fx+ tot (fx+ r (fx+ (lens l 0) (fx+ (len s) (lens (at v 1) (len (at v 0))))))) f))))))
+
+;; Outer functions as `(name call)`: through three hop frames, then through a wrapper alone (`want0`, no hop frames).
+(def- gr-routes () -> (list any)
+  '((out-call (hop-call 3 60)) (out-wide (hop-wide 3 60)) (out-cb (hop-cb 3 60)) (out-ind (hop-ind 3 (addr)))
+    (out-major (hop-major 3 60)) (out-nest (hop-nest 3 3)) (out-wait (hop-wait 3 0)) (out-both (hop-both 3 60))
+    (o-call (w-call 60)) (o-void (w-void 60)) (o-f64 (w-f64 60)) (o-f64r (f64->int (w-f64r 60.0))) (o-i32 (w-i32 60))
+    (o-bool (w-bool 60)) (o-ind (w-ind (addr) 60)) (o-cold (w-cold -60)) (o-wcb (w-cb 60))
+    (o-wide (w-wide 1 2 3 4 5 6 7 8 9 60)) (o-tail (w-tail 60)) (o-priv (w-priv 60)) (o-after (w-after 60))
+    (o-major (w-major 60)) (o-twice (w-twice 60)) (o-box (w-box 60)) (o-ind2 (w-ind2 (addr) 60))
+    (o-major-hop (w-major-hop 60)) (o-u64big (w-u64big 60))))
+
+;; Route names, outer calls and wanted totals, in output order; `actor-p` adds the actor route.
+(def- gr-checks ((actor-p bool)) -> (list any)
+  (append
+    '(("call" (out-call 20 0) (want 292)) ("wide" (out-wide 20 0) (want 337)) ("callback" (out-cb 20 0) (want 292))
+      ("indirect" (out-ind 20 0) (want 292)) ("major" (out-major 20 0) (want 584))
+      ("nest" (out-nest 20 0) (want (fx+ 584 (fx* 3 (fx+ 3 (fx+ 102 12)))))) ("thread" (out-wait 20 0) (want 1))
+      ("threads" (out-both 20 0) (want 585)) ("w-call" (o-call 20 0) (want0 292)) ("w-void" (o-void 20 0) (want0 292))
+      ("w-f64" (o-f64 20 0) (want0 292)) ("w-f64r" (o-f64r 20 0) (want0 292)) ("w-i32" (o-i32 20 0) (want0 292))
+      ("w-bool" (o-bool 20 0) (want0 292)) ("w-ind" (o-ind 20 0) (want0 292)) ("w-cold" (o-cold 20 0) (want0 292))
+      ("w-callback" (o-wcb 20 0) (want0 292)) ("w-wide" (o-wide 20 0) (want0 337)) ("w-tail" (o-tail 20 0) (want0 292))
+      ("w-private" (o-priv 20 0) (want0 292)) ("w-first-class" (o-fc 20 0 w-call) (want0 292))
+      ("after" (o-after 20 0) (want0 293)) ("major-after" (o-major 20 0) (want0 293)) ("twice" (o-twice 20 0) (want0 293))
+      ("box" (o-box 20 0) (want0 295)) ("indirect-after" (o-ind2 20 0) (want0 293))
+      ("major-hop" (o-major-hop 20 0) (want0 877)) ("u64-unmarshal" (o-u64big 20 0) (want0 312)))
+    (if actor-p '(("actor" (actor-run) (list (want0 293) (want0 293)))) nil)))
+
+;; A `(show name thunk want)` form for each check of `checks`, in order.
+(def- gr-shows (checks acc) -> (list any)
+  (if (null checks) (reverse acc)
+    (let ((c (car checks))) (gr-shows (cdr checks) (cons `(show ,(nth 0 c) (lambda () ,(nth 1 c)) ,(nth 2 c)) acc)))))
+
+;; An outer function (`gr-outer`) for each `(name call)` route of `routes`, in order.
+(def- gr-outers (routes acc) -> (list any)
+  (if (null routes) (reverse acc) (gr-outers (cdr routes) (cons (gr-outer (nth 0 (car routes)) (nth 1 (car routes))) acc))))
+
+;; Probe entry points: `run` prints one line per route, so one stale root does not hide the routes after it, after a major
+;; collection that crashes on a heap a route corrupted. With `actor-p` an actor runs a post-call route on its own thread
+;; while the main thread runs it too.
+(def- gr-entry ((actor-p bool)) -> (list any)
+  (let ((caps (if actor-p '(!io !ffi !try !dyn !actors) '(!io !ffi !try !dyn))))
+    (append
+      (list
+        `(def show (name f want) ,caps
+           (let ((r (xa-try f)))
+             (progn (gc-trim!)
+                    (print (cat name (if (equal r (vec 'ok want)) " ok" (cat " BAD " (str (at r 0)) " want " (str want))))))))
+        '(def want (cb) (fx* 20 (fx+ cb (fx+ 3 (fx+ (fx* 2 141) 16)))))
+        '(def want0 (cb) (fx* 20 (fx+ cb (fx+ (fx* 2 141) 16))))
+        `(def run () -> i64 ,caps (progn ,@(gr-shows (gr-checks actor-p) nil) 0))
+        `(def xa-cli-main () ,caps (run)))
+      (if actor-p
+        '((def actor-body (parent) (!ffi !actors) (send parent (o-after 20 0)))
+          (def actor-run () (!ffi !actors)
+            (progn (spawn actor-body (list (self))) (let ((mine (o-after 20 0))) (list mine (recv))))))
+        nil))))
+
+;; The whole Alien probe; `actor-p` adds the actor route, `lib-p` exports `run` for a C host.
+(def- gr-src ((actor-p bool) (lib-p bool)) -> str
+  (fixture-source
+    (append (list (if lib-p '(export-c "alien_run" run () -> i64) '(export xa-cli-main)))
+      (append (gr-callbacks)
+        (append (gr-wrappers)
+          (append
+            (list (gr-hop 'hop-call '(c-call n)) (gr-hop 'hop-wide '(c-wide 1 2 3 4 5 6 7 8 9 n))
+                  (gr-hop 'hop-cb '(c-cb (ffi-callback cb-alloc ((x i64)) -> i64) n))
+                  (gr-hop 'hop-ind '(call-c-fn (c-fn ((x i64)) -> i64) n 60))
+                  (gr-hop 'hop-major '(c-major n)) (gr-hop 'hop-nest '(c-nest n))
+                  (gr-hop 'hop-wait '(c-wait n)) (gr-hop 'hop-both '(c-both n)))
+            (append (gr-outers (gr-routes) nil) (gr-entry actor-p))))))))
+
+;; What a lane must print: one ` ok` line per route.
+(def- gr-want ((actor-p bool)) -> str (gr-want-lines (gr-checks actor-p) ""))
+
+;; `acc` followed by a `<name> ok` line for each check of `checks`.
+(def- gr-want-lines (checks (acc str)) -> str
+  (if (null checks) acc (gr-want-lines (cdr checks) (cat acc (cat (nth 0 (car checks)) " ok\n")))))
+
+;; C side: each function calls straight back into Alien. `peer` is the second OS thread: whenever the first one raises
+;; `turn` to an odd value it allocates past its nursery, nests three callbacks with a major collection and checks both
+;; results. With GR_LIB defined the file also gets a host main.
+(def- gr-c () -> str
+  (cat "typedef long long i64;\n"
+       "i64 alien_cb_alloc(i64); i64 alien_cb_major(i64); i64 alien_nest(i64); i64 alien_run(void);\n"
+       "i64 c_call(i64 n) { return alien_cb_alloc(n); }\n"
+       "i64 c_wide(i64 a, i64 b, i64 c, i64 d, i64 e, i64 f, i64 g, i64 h, i64 i, i64 j) {\n"
+       "  return alien_cb_alloc(j) + a + b + c + d + e + f + g + h + i;\n}\n"
+       "i64 c_cb(i64 (*cb)(i64), i64 x) { return cb(x); }\n"
+       "i64 c_addr(void) { return (i64)c_call; }\n"
+       "i64 c_major(i64 n) { return alien_cb_major(n); }\n"
+       "i64 c_nest(i64 d) { return alien_nest(d); }\n"
+       "static i64 last;\nvoid c_void(i64 n) { last = alien_cb_alloc(n); }\n"
+       "double c_f64(double x) { return (double)alien_cb_alloc((i64)x); }\n"
+       "int c_i32(i64 n) { return (int)alien_cb_alloc(n); }\n"
+       "_Bool c_bool(i64 n) { return alien_cb_alloc(n) == 292; }\n"
+       "unsigned long long c_u64big(i64 n) { return 0xF000000000000000ull + (unsigned long long)alien_cb_alloc(n); }\n"
+       "#ifdef GR_LIB\n#define PEER_ALLOC 292\n#define PEER_NEST 935\n#else\n#define PEER_ALLOC 0\n#define PEER_NEST 0\n#endif\n"
+       "#ifdef __aarch64__\nlong a64_thread(void *(*f)(void *), void *a);\n"
+       "static int start(void *(*f)(void *)) { return a64_thread(f, 0) > 0; }\n"
+       "static void idle(void) { __asm__ volatile(\"yield\"); }\n"
+       "#else\n#include <pthread.h>\n#include <sched.h>\n"
+       "static int start(void *(*f)(void *)) { pthread_t t; return pthread_create(&t, 0, f, 0) == 0; }\n"
+       "static void idle(void) { sched_yield(); }\n#endif\n"
+       "static int turn, started, peer_ok;\n"
+       "static void *peer(void *a) {\n"
+       "  for (int k = 1;; k += 2) {\n"
+       "    while (__atomic_load_n(&turn, __ATOMIC_ACQUIRE) != k) idle();\n"
+       "    i64 x = alien_cb_alloc(2000), y = alien_nest(3);\n"
+       "    peer_ok = x == PEER_ALLOC && y == PEER_NEST;\n"
+       "    __atomic_store_n(&turn, k + 1, __ATOMIC_RELEASE);\n  }\n  return a;\n}\n"
+       "i64 c_both(i64 n) {\n"
+       "  if (!started) { if (!start(peer)) return -1; started = 1; }\n"
+       "  int k = turn + 1;\n  __atomic_store_n(&turn, k, __ATOMIC_RELEASE);\n"
+       "  i64 r = n ? alien_cb_major(n) : 0;\n"
+       "  while (__atomic_load_n(&turn, __ATOMIC_ACQUIRE) != k + 1) idle();\n"
+       "  return r + peer_ok;\n}\n"
+       "i64 c_wait(i64 n) { return c_both(n); }\n"
+       "#ifdef GR_LIB\nint alien_lib_init(void);\n"
+       "int main(void) { return alien_lib_init() != 0 ? 3 : (int)alien_run(); }\n#endif\n"))
+
+;; Run argv under a time limit, returning the sh (rc stdout stderr) result.
+(def- gr-run (argv) !exec
+  (sh/exec-timeout 120 nil argv ""))
+
+;; Build probe source `src` of `dir` with `flags`, link it with `link` (argv around the object and output) and check that
+;; it prints `want`.
+(def- gr-lane (st label alien dir src want flags link runner) (!io !exec)
+  (let* ((obj (sh/path-join dir "probe.o"))
+         (exe (sh/path-join dir "probe.exe"))
+         (b (gr-run (append (list alien "--file" (sh/path-join dir src) "--out-obj" obj "--verify-ir") flags)))
+         (l (if (fx= (at b 0) 0) (gr-run (append link (list obj "-o" exe))) b))
+         (r (if (fx= (at l 0) 0) (gr-run (append runner (list exe))) l)))
+    (vec3-chk st (and (fx= (at r 0) 0) (equal (at r 1) want))
+      (cat label " " (string-join flags " ")
+        (if (and (fx= (at r 0) 0) (equal (at r 1) want)) ""
+          (cat " rc=" (str (at r 0)) " out=" (s/trim (combined-out r))))))))
+
+;; Optimization levels under test, with the default nursery and, with `gc64k`, with 64 KiB.
+(def- gr-flag-sets ((gc64k bool)) -> (list any)
+  (append '(("-O1") ("-O2") ("-Os"))
+    (if gc64k '(("-O1" "--gc-size" "65536") ("-O2" "--gc-size" "65536") ("-Os" "--gc-size" "65536")) nil)))
+
+;; `gr-lane` for each flag set in `sets`, with `extra` appended to it.
+(def- gr-lanes (sets st label alien dir src want extra link runner) (!io !exec)
+  (if (null sets) st
+    (gr-lanes (cdr sets) (gr-lane st label alien dir src want (append (car sets) extra) link runner)
+      label alien dir src want extra link runner)))
+
+;; x86-64 lanes: a standalone object with the actor route, then --lib objects with a C host main.
+(def- gr-x64 (st alien dir cc) (!io !exec)
+  (if (equal cc "")
+    (vec3-skip st "x86-64 re-entrant GC roots" "cc not found")
+    (let ((link (list cc "-O2" "-pthread" (sh/path-join dir "peer.c")))
+          (lib (list cc "-O2" "-pthread" (sh/path-join dir "lib.c"))))
+      (gr-lanes (gr-flag-sets t)
+        (gr-lanes (gr-flag-sets t)
+          (gr-lanes (gr-flag-sets t) st "standalone" alien dir "probe_actor.aln" (gr-want t) nil link nil)
+          "library" alien dir "probe_lib.aln" (gr-want nil) (list "--lib") lib nil)
+        "library" alien dir "probe_lib.aln" (gr-want nil) (list "--lib" "--lib-tc=r15") lib nil))))
+
+;; Compile the freestanding AArch64 files `names` of `dir` to `<name>.o` with the compiler argv `cc`: "" or the first error.
+(def- gr-a64-objs (cc dir names) !exec
+  (if (null names) ""
+    (let* ((src (sh/path-join dir (car names)))
+           (r (gr-run (append cc (list "-ffreestanding" "-fno-stack-protector" "-nostdlib" "-O2" "-c" src "-o" (cat src ".o"))))))
+      (if (fx= (at r 0) 0) (gr-a64-objs cc dir (cdr names)) (cat (car names) ": " (combined-out r))))))
+
+;; AArch64 lanes: standalone and --lib objects linked freestanding and run under qemu-aarch64.
+(def- gr-a64 (st alien dir) (!io !fs-ro !exec)
+  (let* ((label "aarch64 re-entrant GC roots (qemu)")
+         (clang (sh/which "clang")) (gcc (sh/which "aarch64-linux-gnu-gcc"))
+         (ld (or (sh/which "ld.lld") (sh/which "aarch64-linux-gnu-ld")))
+         (qemu (find-qemu-a64-or-nil))
+         (cc (cond ((not (null gcc)) (list gcc)) ((not (null clang)) (list clang "--target=aarch64-linux-gnu")) (t nil)))
+         (o (lambda (f) (sh/path-join dir f))))
+    (cond
+      ((null cc) (vec3-skip st label "neither aarch64-linux-gnu-gcc nor clang found"))
+      ((null ld) (vec3-skip st label "neither ld.lld nor aarch64-linux-gnu-ld found"))
+      ((null qemu) (vec3-skip st label "qemu-aarch64 not found"))
+      (t
+       (let ((err (gr-a64-objs cc dir (list "start.S" "libc.c" "peer.c" "lib.c")))
+             (link (lambda (peer) (list ld "-static" (o "start.S.o") (o "libc.c.o") (o peer))))
+             (tgt (list "--target" "aarch64-linux"))
+             ;; A guest crash must not leave a qemu core file in the checkout.
+             (qrun (list "/bin/sh" "-c" "ulimit -c 0; exec \"$0\" \"$@\"" qemu)))
+         (if (equal err "")
+           (gr-lanes (gr-flag-sets t)
+             (gr-lanes (gr-flag-sets t) st "standalone" alien dir "probe.aln" (gr-want nil) tgt (link "peer.c.o") qrun)
+             "library" alien dir "probe_lib.aln" (gr-want nil) (append tgt (list "--lib")) (link "lib.c.o") qrun)
+           (vec3-chk st nil (cat "aarch64 C peers compile: " err))))))))
+
+;; Win64 lanes: standalone and --lib objects of the probe compile with --verify-ir at each level (no Windows host runs them).
+(def- gr-win64 (st alien dir sets) (!io !exec)
+  (if (null sets) st
+    (gr-win64
+      (->> st
+        (gr-win64-one alien dir "probe.aln" (car sets) nil)
+        (gr-win64-one alien dir "probe_lib.aln" (car sets) t))
+      alien dir (cdr sets))))
+
+;; One Win64 compile of probe `src` with `flags` (and --lib when `lib-p`).
+(def- gr-win64-one (alien dir src flags lib-p st) (!io !exec)
+  (let* ((obj (sh/path-join dir "probe.obj"))
+         (r (gr-run (append (list alien "--target" "x86-64-windows" "--file" (sh/path-join dir src) "--out-obj" obj "--verify-ir")
+                      (append flags (if lib-p '("--lib") nil))))))
+    (vec3-chk st (fx= (at r 0) 0)
+      (cat "win64 compile " (string-join flags " ") (if lib-p " --lib" "") (if (fx= (at r 0) 0) "" (cat " " (s/trim (combined-out r))))))))
+
+;; Rejected C call shapes as `(label source needle)`: no sret, struct-argument, variadic or c-str-returning extern-c or
+;; call-c-fn exists.
+(def- gr-reject-cases () -> (list any)
+  (list
+    (list "extern-c struct return" "(extern-c c-s \"c_s\" ((n i64)) -> (c-struct \"P\" (a i64) (b i64) (c i64)))\n(def f () 0)\n"
+      "invalid FFI return type (c-struct")
+    (list "extern-c struct argument" "(extern-c c-s \"c_s\" ((p (c-struct \"P\" (a i64) (b i64) (c i64)))) -> i64)\n(def f () 0)\n"
+      "c-struct by-value is only supported in export-c")
+    (list "extern-c variadic" "(extern-c c-v \"c_v\" ((n i64) &rest) -> i64)\n(def f () 0)\n" "parameter must be (name type)")
+    (list "call-c-fn struct return"
+      "(def f () !ffi (call-c-fn (c-fn ((x i64)) -> (c-struct \"P\" (a i64) (b i64) (c i64))) 0 1))\n"
+      "invalid FFI return type (c-struct")
+    (list "call-c-fn variadic" "(def f () !ffi (call-c-fn (c-fn ((x i64) &rest) -> i64) 0 1 2))\n"
+      "invalid FFI parameter type &rest")
+    (list "extern-c c-str return" "(extern-c c-s \"c_s\" ((n i64)) -> c-str)\n(def f () 0)\n"
+      "FFI error in extern-c c-s: c-str is param-only")
+    (list "call-c-fn c-str return" "(def f () !ffi (call-c-fn (c-fn ((x i64)) -> c-str) 0 1))\n"
+      "FFI error in call-c-fn: c-str is param-only and disallowed as return type")))
+
+;; Linux targets the rejected shapes are compiled for.
+(def- gr-reject-tgts () -> (list str) (list "x86-64-linux" "aarch64-linux"))
+
+;; Each case of `cases` fails to compile with its message on each target of `tgts`, then on every target of
+;; `gr-reject-tgts`.
+(def- gr-rejects (st alien dir cases tgts) (!io !fs !exec)
+  (cond
+    ((null cases) st)
+    ((null tgts) (gr-rejects st alien dir (cdr cases) (gr-reject-tgts)))
+    (t
+     (let* ((c (car cases)) (src (sh/path-join dir "reject.aln"))
+            (_w (write-file src (nth 1 c)))
+            (r (gr-run (list alien "--target" (car tgts) "--file" src "--out-obj" (sh/path-join dir "reject.o"))))
+            (ok (and (not (fx= (at r 0) 0)) (s/contains (combined-out r) (nth 2 c)))))
+       (gr-rejects (vec3-chk st ok (cat "rejects " (nth 0 c) " on " (car tgts) (if ok "" (cat ": " (s/trim (combined-out r))))))
+         alien dir cases (cdr tgts))))))
+
+;; Run every lane in a private temporary directory; the exit status counts the failures, and the skips under --no-skip,
+;; ALIEN_NO_SKIP or CI=1.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((alien (sh/path-join (env-nonempty "BUILD" "build") "alien")))
+    (if (not (sh/exec-p alien))
+      (progn (print (cat "[FAIL] " alien " not found (run make compiler tools)")) 1)
+      (sh/with-temp-dir "alien-gc-reentry"
+        (lambda ((dir str))
+          (progn
+            (write-file (sh/path-join dir "probe.aln") (gr-src nil nil))
+            (write-file (sh/path-join dir "probe_actor.aln") (gr-src t nil))
+            (write-file (sh/path-join dir "probe_lib.aln") (gr-src nil t))
+            (write-file (sh/path-join dir "peer.c") (gr-c))
+            (write-file (sh/path-join dir "lib.c") (cat "#define GR_LIB 1\n" (gr-c)))
+            (write-file (sh/path-join dir "start.S") (a64-start-s))
+            (write-file (sh/path-join dir "libc.c") (a64-mini-libc-c))
+            (let* ((st0 (gr-rejects (vec3-new) alien dir (gr-reject-cases) (gr-reject-tgts)))
+                   (st (gr-win64 (gr-a64 (gr-x64 st0 alien dir (find-host-cc)) alien dir) alien dir (gr-flag-sets nil)))
+                   (strict (no-skip-mode-p)))
+              (print (cat "gc_reentry_roots: PASS=" (str (at st 0)) " FAIL=" (str (at st 1)) " SKIP=" (str (at st 2))
+                       (if (and strict (fx> (at st 2) 0)) " (skips fail under --no-skip, ALIEN_NO_SKIP or CI)" "")))
+              (fx+ (at st 1) (if strict (at st 2) 0)))))))))
