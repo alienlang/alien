@@ -91,12 +91,6 @@
                 (shm (make-desktopshmv18 1 (V18-DOM-BROWSER) 1 vw vh bytes nil)))
            (res/Ok (make-desktopwinv18 t vw vh shm 0 (sanitize-title title) 0 0 1 1 nil)))))))
 
-  ;; Bind live tab isolation flags (`tab-nr`, `tab-im`), `nav-token`, and `doc-gen` onto a Desktop V2 window.
-  (def- v18-desktop-bind-tab ((win DesktopWinV18) (tab-nr i64) (tab-im i64) (nav-token i64) (doc-gen i64)) -> DesktopWinV18
-    (make-desktopwinv18 (desktopwinv18-enabled win) (desktopwinv18-vw win) (desktopwinv18-vh win)
-      (desktopwinv18-shm win) (desktopwinv18-last-gesture-id win) (desktopwinv18-title win)
-      tab-nr tab-im nav-token doc-gen (desktopwinv18-drained win)))
-
   ;; Mark the bound tab permanently drained (`DRAIN_SLOT`), blocking subsequent SHM present, input, and clipboard ops.
   (def v18-desktop-drain-tab ((win DesktopWinV18)) -> DesktopWinV18
     (make-desktopwinv18 (desktopwinv18-enabled win) (desktopwinv18-vw win) (desktopwinv18-vh win)

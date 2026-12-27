@@ -67,12 +67,14 @@
       (reverse acc)
       (let* ((e0 (fx+ pos max-cols))
              (lim-end (if (fx< e0 n) e0 n))
-             (nl (_cu/find-sse-eol s pos lim-end)))
-        (if (fx>= nl 0)
-          (let ((nxt (if (and (fx= (lim/lim-b-at s nl) 13) (fx< (fx+ nl 1) n) (fx= (lim/lim-b-at s (fx+ nl 1)) 10))
-                       (fx+ nl 2) (fx+ nl 1))))
-            (wrap-pdf-lines s nxt n max-cols max-lines (cons (sub s pos nl) acc)))
-          (wrap-pdf-lines s lim-end n max-cols max-lines (cons (sub s pos lim-end) acc))))))
+             (nl (_cu/find-sse-eol s pos lim-end))
+             (end (if (fx< nl 0) lim-end nl))
+             (next (cond
+                     ((fx< nl 0) end)
+                     ((and (fx= (lim/lim-b-at s nl) 13) (fx< (fx+ nl 1) n) (fx= (lim/lim-b-at s (fx+ nl 1)) 10))
+                      (fx+ nl 2))
+                     (t (fx+ nl 1)))))
+        (wrap-pdf-lines s next n max-cols max-lines (cons (sub s pos end) acc)))))
 
   ;; Strict audio decoding bounds: <= 2 channels, <= 4,800,000 frames, <= 9,600,000 samples.
   (def- audio-strict-limits () -> pcm/AudioLimits
@@ -80,7 +82,7 @@
 
   ;; True when raw-bytes begins with the 4-byte RFC 9639 FLAC magic `"fLaC"`.
   (def flac-magic? ((raw-bytes str)) -> bool
-    (and (fx>= (len raw-bytes) 4) (lim/lim-se? (sub raw-bytes 0 4) "fLaC")))
+    (string-eq-at raw-bytes 0 "fLaC"))
 
   ;; Inspect and decode untrusted WAV or RFC 9639 FLAC bytes under strict limits
   ;; (<= 8 MiB, rate 8000..96000 Hz, <= 2 ch, <= 4.8M frames, gated by Lean `sec-audio-pcm-ok`).

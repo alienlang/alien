@@ -1,9 +1,8 @@
 ;;; lib/browser/os_browser.aln -- AlienOS Multi-Domain Browser Orchestrator over unmodified os.ref*
 ;;; 100% pure (--caps none --strict-types), zero !dyn. Implements the exact 20-domain, 47-object manifest
-;;; (docs/ALIEN-BROWSER-DESIGN.md §2.1), trusted adapter per-principal 8-frame quota before os-alloc-frame,
+;;; (docs/ALIEN-BROWSER-DESIGN.md section 2.1), trusted adapter per-principal 8-frame quota before os-alloc-frame,
 ;;; NavigationPolicy vs TabPolicy authenticated admission, synchronous DRAIN_SLOT(u) (including chrome!) +
-;;; unpredictable nav_token pool recycling, chrome-brokered clipboard one-shot grants, kernel CAP_FLAG_ONESHOT
-;;; for CAP_FILE_OPEN, and frozen staged-transfer verification.
+;;; unpredictable nav_token pool recycling, chrome-brokered clipboard one-shot grants, and frozen staged-transfer verification.
 
 (module browser.os_browser
   (export NavResult make-navresult navresult-nav-id navresult-final-url navresult-final-origin navresult-raw-sha256 CapRequest make-caprequest caprequest-raw-sha256 caprequest-canonical-sha256 TabPolicy make-tabpolicy tabpolicy-gen tabpolicy-nav-token tabpolicy-origin tabpolicy-cap-mask tabpolicy-net-origins tabpolicy-img-origins tabpolicy-embed-origins tabpolicy-doc-sha256 ClipGrant BrowserOsState make-browserosstate browserosstate-kst browserosstate-policies browserosstate-inflight browserosstate-retired browserosstate-next-nav-id browserosstate-next-gesture-id browserosstate-token-seed browserosstate-clip-grants browserosstate-storage-used browser-os-boot browser-os-manifest-v2 browser-os-boot-v2 RecycleOutcome RecycleOk RecycleRetired os-browser-alloc-frame os-browser-send-frame os-browser-drain-slot os-browser-recycle-slot os-browser-recycle-slot-ext os-browser-admit-nav os-browser-check-net-req os-browser-check-storage-put os-browser-grant-clipboard os-browser-consume-clipboard os-browser-staged-check os-browser-storage-save-vfs os-browser-storage-load-vfs os-browser-aosd1-tab-surface-ok os-browser-aosd1-media-cap-ok os-browser-aosn1-zone-ok os-browser-afs2-space-ok os-browser-anet5-strip-headers os-browser-anet5-nav-req-ok? os-browser-anet5-csp-connect-src)
@@ -23,7 +22,6 @@
   (import browser.verify_sec :as vs)
   (import browser.limits :as lim)
   (import browser.sec_url :as u)
-  (import browser.aml_bin_enc :as enc)
   (import browser.sec_validate :as sv)
   (import browser.storage :as bstor)
   ;; Authenticated top-level navigation metadata reported directly by `net` to `chrome`.
@@ -177,7 +175,7 @@
   ;; Convert vector `v` into a list preserving exact order.
   (def- v2l ((v any) (i i64) (n i64) (acc (list any))) -> (list any)
     (if (fx>= i n) (reverse acc) (v2l v (fx+ i 1) n (cons (at v i) acc))))
-  ;; Additive AlienOS Networking v2 (`anet-v2-3`, docs/ALIEN-OS-NETWORKING-V2-DESIGN.md §1.2) manifest:
+  ;; Additive AlienOS Networking v2 (`anet-v2-3`, docs/ALIEN-OS-NETWORKING-V2-DESIGN.md section 1.2) manifest:
   ;; 20 domains, 60 <= 64 objects (47 + 12 ch-<slot>-net-in + 1 ch-net-dec), 218 <= 256 caps.
   (def browser-os-manifest-v2 () -> (map str any)
     (let* ((base (browser-os-manifest))
@@ -218,9 +216,6 @@
                   cid
                   best))
               "" (get kst "caps")))
-  ;; Smallest matching live current-generation capability ID in canonical map-keys order; "" when none matches.
-  (def- find-cap-slot ((kst (map str any)) (dom str) (obj-id str) (req-r i64)) -> str
-    (find-cap-slot-gen kst dom (y/principal-gen (r/ref-principal-of kst dom)) obj-id req-r))
   ;; Update BrowserOsState kernel state helper.
   (def- with-kst ((bs BrowserOsState) (kst (map str any))) -> BrowserOsState
     (make-browserosstate kst (browserosstate-policies bs) (browserosstate-inflight bs) (browserosstate-retired bs)
@@ -433,20 +428,6 @@
                            (browserosstate-next-nav-id bs) (browserosstate-next-gesture-id bs)
                            (browserosstate-token-seed bs) (browserosstate-clip-grants bs) (browserosstate-storage-used bs))))
                (res/Ok (cons bs1 h)))))))))
-  ;; Trusted adapter frame release: calls mem_unmap and reconciles per-principal quota atomically.
-  (def- os-browser-release-frame ((bs BrowserOsState) (owner-dom str) (credit-dom str) (handle str))
-      -> (res/Result BrowserOsState str)
-    (let* ((kst (browserosstate-kst bs))
-           (p (r/ref-principal-of kst owner-dom))
-           (tr (life/ref-trap kst p "mem_unmap" (vec handle))))
-      (if (not (at tr 1))
-        (res/Err (str (at tr 2)))
-        (let* ((cur (get-or (browserosstate-inflight bs) credit-dom 0))
-               (nxt (if (fx> cur 0) (fx- cur 1) 0))
-               (inf1 (put (browserosstate-inflight bs) credit-dom nxt)))
-          (res/Ok (make-browserosstate (at tr 0) (browserosstate-policies bs) inf1 (browserosstate-retired bs)
-                    (browserosstate-next-nav-id bs) (browserosstate-next-gesture-id bs)
-                    (browserosstate-token-seed bs) (browserosstate-clip-grants bs) (browserosstate-storage-used bs)))))))
   ;; Zero-alloc boot-manifest send cap ID for pool slot index si (0..11) on svc (r=0) or comp (r=1) channel.
   (def- slot-send-cap ((si i64) (is-comp? bool)) -> str
     (case si
@@ -644,10 +625,6 @@
           (if (fx= (len cid) 0)
             (values k nil)
             (drain-chan-slot-p k p svc-dom chan-obj 65 cid qlen use-fast?))))))
-  ;; True when channel object `oid` currently has at least one queued IPC frame in `queues`.
-  (def- chan-has-queued? ((qs (map str any)) (oid str)) -> bool
-    (let ((q (get qs oid)))
-      (and (vecp q) (fx> (len q) 0))))
   ;; Map service domain name to role index 0..3, or -1 if not one of the 4 service domains.
   (def- svc-role-idx ((dom any)) -> i64
     (if (not (stringp dom)) -1
@@ -968,19 +945,6 @@
                        (browserosstate-token-seed bs) (put (browserosstate-clip-grants bs) gkey cg2)
                        (browserosstate-storage-used bs))))
            (res/Ok bs1))))))
-  ;; Derive a real AlienOS kernel CAP_FLAG_ONESHOT (flags=1, strips BOTH G=32 and K=64) VFS read slot for CAP_FILE_OPEN.
-  (def- os-browser-derive-file-oneshot ((bs BrowserOsState) (target-slot str) (canon-path str))
-      -> (res/Result (pair BrowserOsState str) str)
-    (let* ((kst (browserosstate-kst bs))
-           (pslot (find-cap-slot kst "chrome" "vfs-root" 32)))
-      (if (fx= (len pslot) 0)
-        (res/Err "ERR_RIGHTS: chrome lacks G capability on vfs-root")
-        (let* ((pc (r/ref-principal-of kst "chrome"))
-               ;; Request R (1) with flags=1 (CAP_FLAG_ONESHOT) and exact path argument.
-               (tr (life/ref-trap kst pc "cap_derive" (vec pslot target-slot 1 1 canon-path canon-path))))
-          (if (not (at tr 1))
-            (res/Err (str (at tr 2)))
-            (res/Ok (cons (with-kst bs (at tr 0)) (str (at tr 2)))))))))
   ;; Staged Worker transfer policy wrapper over verify_sec/sec-frame-step with full precondition guards (M5 fix):
   ;; enforces pre-detach-only abort, confirmed-detach-only commit, and verified OP-STAGE-QUARANTINE (5 -> 6) on detach failure.
   (def os-browser-staged-check ((frame-state i64) (owner-gen i64) (caller-gen i64)
