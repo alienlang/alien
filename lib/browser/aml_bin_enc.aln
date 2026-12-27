@@ -3,7 +3,7 @@
 ;;; BFS-ordered 32-byte NODE + 12-byte PROPS, optional ACTN, and IEEE CRC-32 header over [0..16)||[20..end).
 ;;; Compact v3 keeps CAPS, META, STYL, and ACTN and shrinks the rest: varint STRS in first-use order and pre-order varint NODE,
 ;;; whose text references count up implicitly. Version 2 used sorted STRS with absolute references. The decoder still reads it.
-;;; Specification: docs/ALIEN-BROWSER-DESIGN.md §3.4.
+;;; Specification: docs/ALIEN-BROWSER-DESIGN.md section 3.4.
 (module browser.aml_bin_enc
   (export aml-encode-bin aml-encode-bin-v2 aml-push-uvarint!
            aml-u16-le-str aml-u32-le-str aml-i32-le-str aml-i16-le-str
@@ -143,13 +143,38 @@
     (if (fx< i 0) tail (vec-str-onto v (fx- i 1) (cons (at v i) tail))))
   ;; Whether the strings of `v` are pairwise distinct, by sorting.
   (def aml-distinct? ((v (&vec str))) -> bool (fx= (len (aml-sort-uniq-strs (vec-str-onto v (fx- (len v) 1) nil))) (len v)))
-  ;; Collect raw 64-byte style keys referenced by nodes (so STRS/STYL have zero dead entries).
-  (def- collect-node-style-bytes ((nds (list ast/AmlNode)) (st-vec (vec ast/ComputedStyle)) (acc (list str))) -> (list str)
-    (if (null nds)
-      acc
+  ;; Cache each referenced wire key. The last slot collects the default key for invalid IDs,
+  ;; matching the STYL collection pass of the original encoder.
+  (def- collect-style-keys ((nds (list ast/AmlNode)) (styles (vec ast/ComputedStyle))
+                            (n i64) (keys (!vec str)) (rev (list str))) -> (values (vec str) (list str))
+    (if (null nds) (values keys rev)
       (let* ((sid (ast/amlnode-style-id (car nds)))
-             (cs (if (and (fx>= sid 0) (fx< sid (len st-vec))) (at st-vec sid) (ast/default-computed-style))))
-        (collect-node-style-bytes (cdr nds) st-vec (cons (aml-style-to-bytes64 cs) acc)))))
+             (slot (if (and (fx>= sid 0) (fx< sid n)) sid n)))
+        (if (fx> (string-length (at keys slot)) 0)
+          (collect-style-keys (cdr nds) styles n keys rev)
+          (let ((key (aml-style-to-bytes64 (if (fx= slot n) (ast/default-computed-style) (at styles slot)))))
+            (collect-style-keys (cdr nds) styles n (vec-set keys slot key) (cons key rev)))))))
+  ;; Resolve populated source slots to the sorted wire IDs.
+  (def- index-style-keys ((keys (vec str)) (by-key (map str i64)) (i i64) (ids !i64-vec)) -> i64-vec
+    (if (fx< i 0) ids
+      (let ((key (at keys i)) (next (fx- i 1)))
+        (if (fx= (string-length key) 0)
+          (index-style-keys keys by-key next ids)
+          (index-style-keys keys by-key next (i64-vec-set ids i (get by-key key)))))))
+  ;; Keep the source styles and wire-key index for the legacy invalid-ID lookup.
+  (struct StyleIndex (styles (vec ast/ComputedStyle)) (by-key (map str i64)) (by-id i64-vec))
+  ;; Sort wire keys, collapsing styles with different IDs but identical wire representations.
+  (def- canonical-styles ((nds (list ast/AmlNode)) (styles (vec ast/ComputedStyle))) -> (values (list str) StyleIndex)
+    (let ((n (len styles)))
+      (bind (keys rev) (collect-style-keys nds styles n (vec-make (fx+ n 1) "") nil)
+        (let* ((canon (aml-sort-uniq-strs rev))
+               (by-key (index-map-loop canon 0 (map)))
+               (by-id (index-style-keys keys by-key (fx- n 1) (i64-vec-make n 0))))
+          (values canon (make-styleindex styles by-key by-id))))))
+  ;; Resolve the source-vector result for a legacy invalid ID by its wire key.
+  ;; The node encoders perform the source lookup so bounds errors retain their original call site.
+  (def- canonical-style-id ((idx StyleIndex) (st ast/ComputedStyle)) -> i64
+    (get (styleindex-by-key idx) (aml-style-to-bytes64 st)))
   ;; Build map from canonical sorted string -> 0-based index.
   (def- index-map-loop ((xs (list str)) (i i64) (m (map str i64))) -> (map str i64)
     (if (null xs) m (index-map-loop (cdr xs) (fx+ i 1) (put m (car xs) i))))
@@ -229,14 +254,15 @@
   (def- count-all-props ((nds (list ast/AmlNode)) (acc i64)) -> i64
     (if (null nds) acc (count-all-props (cdr nds) (fx+ acc (len (ast/amlnode-props (car nds)))))))
   ;; Encode 32-byte BFS NODE records with monotonic child_cursor and prop_cursor.
-  (def- push-nodes-loop! ((sb !strbuf) (nds (list ast/AmlNode)) (st-vec (vec ast/ComputedStyle))
-                          (stmap (map str i64)) (smap (map str i64)) (child-cur i64) (prop-cur i64)) -> !strbuf
+  (def- push-nodes-loop! ((sb !strbuf) (nds (list ast/AmlNode)) (stidx StyleIndex) (smap (map str i64)) (child-cur i64) (prop-cur i64)) -> !strbuf
     (if (null nds)
       sb
       (let* ((nd (car nds))
              (k (ast/amlnode-kind nd))
-             (cs (at st-vec (ast/amlnode-style-id nd)))
-             (sid-canon (get stmap (aml-style-to-bytes64 cs)))
+             (sid (ast/amlnode-style-id nd))
+             (ids (styleindex-by-id stidx))
+             (sid-canon (if (and (fx>= sid 0) (fx< sid (i64-vec-len ids))) (i64-vec-ref ids sid)
+                          (canonical-style-id stidx (at (styleindex-styles stidx) sid))))
              (cc (len (ast/amlnode-children nd)))
              (fc (if (fx= cc 0) 0 child-cur))
              (pc (len (ast/amlnode-props nd)))
@@ -258,7 +284,7 @@
              ((sb9 !strbuf) (vm/aml-vm-push-u32! sb8 str-id))
              ((sb10 !strbuf) (vm/aml-vm-push-u32! sb9 (ast/amlnode-aux-a nd)))
              ((sb11 !strbuf) (vm/aml-vm-push-u32! sb10 (ast/amlnode-aux-b nd))))
-        (push-nodes-loop! sb11 (cdr nds) st-vec stmap smap (fx+ child-cur cc) (fx+ prop-cur pc)))))
+        (push-nodes-loop! sb11 (cdr nds) stidx smap (fx+ child-cur cc) (fx+ prop-cur pc)))))
   ;; Encode trailing 12-byte PROPS entries in exact BFS node order.
   (def- push-props-one! ((sb !strbuf) (ps (list ast/AmlProp)) (smap (map str i64))) -> !strbuf
     (if (null ps)
@@ -276,14 +302,13 @@
       sb
       (push-all-props! (push-props-one! sb (ast/amlnode-props (car nds)) smap) (cdr nds) smap)))
   ;; Encode NODE section bytes.
-  (def- encode-node-sec ((nds (list ast/AmlNode)) (st-vec (vec ast/ComputedStyle))
-                         (stmap (map str i64)) (smap (map str i64))) -> str
+  (def- encode-node-sec ((nds (list ast/AmlNode)) (stidx StyleIndex) (smap (map str i64))) -> str
     (let* ((nc (len nds))
            (pc (count-all-props nds 0))
            ((sb0 !strbuf) (strbuf-new (fx+ (fx+ 8 (fx* nc 32)) (fx* pc 12))))
            ((sb1 !strbuf) (vm/aml-vm-push-u32! sb0 nc))
            ((sb2 !strbuf) (vm/aml-vm-push-u32! sb1 pc))
-           ((sb3 !strbuf) (push-nodes-loop! sb2 nds st-vec stmap smap 1 0))
+           ((sb3 !strbuf) (push-nodes-loop! sb2 nds stidx smap 1 0))
            ((sb4 !strbuf) (push-all-props! sb3 nds smap)))
       (strbuf-to-str sb4)))
   ;; Remap CONST_STR string IDs inside AMLV1 bytecode from local str-pool to canonical STRS indices.
@@ -403,31 +428,36 @@
              ((sb2 !strbuf) (aml-push-uvarint! sb1 vk))
              ((sb3 !strbuf) (aml-push-uvarint! sb2 va)))
         (push-props-v2! sb3 (cdr ps) smap))))
+  ;; Count a typed node or property list without a polymorphic runtime length call.
+  (def- (wire-list-length a) ((xs (list a)) (n i64)) -> i64
+    (if (null xs) n (wire-list-length (cdr xs) (fx+ n 1))))
   ;; Iterative pre-order DFS compact varint node encoder for .amlb v3 (O(1) stack under --wasm-no-tail-call).
   ;; A mandatory text is 0 for the next string not yet used by such a text (index `nx`), else its index + 1. Consecutive
   ;; fresh texts therefore encode as identical bytes, which general-purpose compressors remove.
   ;; Tag byte: bits 0..5 = kind (0..50), bit 6 (64) = has_kids, bit 7 (128) = has_ext.
   ;; Ext mask byte (when bit 7 set): bit0=flags, bit1=action_id, bit2=aux_a, bit3=aux_b, bit4=props, bit5=input_str.
-  (def- push-nodes-v2-work! ((sb !strbuf) (work (list ast/AmlNode)) (st-vec (vec ast/ComputedStyle))
-                             (stmap (map str i64)) (smap (map str i64)) (nx i64)) -> !strbuf
+  (def- push-nodes-v2-work! ((sb !strbuf) (work (list ast/AmlNode)) (stidx StyleIndex) (smap (map str i64)) (nx i64)) -> !strbuf
     (if (null work)
       sb
       (let* ((nd (car work))
              (rest (cdr work))
              (k (ast/amlnode-kind nd))
              (fl (ast/amlnode-flags nd))
-             (sid (get stmap (aml-style-to-bytes64 (at st-vec (ast/amlnode-style-id nd)))))
+             (src-id (ast/amlnode-style-id nd))
+             (ids (styleindex-by-id stidx))
+             (sid (if (and (fx>= src-id 0) (fx< src-id (i64-vec-len ids))) (i64-vec-ref ids src-id)
+                    (canonical-style-id stidx (at (styleindex-styles stidx) src-id))))
              (kids (ast/amlnode-children nd))
-             (cc (len kids))
+             (cc (wire-list-length kids 0))
              (ps (ast/amlnode-props nd))
-             (pc (len ps))
+             (pc (wire-list-length ps 0))
              (aid (if (ast/node-kind-is-interactive? k) (ast/amlnode-action-id nd) (ast/SENTINEL-ACTION-NONE)))
              (has-aid (not (fx= aid (ast/SENTINEL-ACTION-NONE))))
              (aa (ast/amlnode-aux-a nd))
              (ab (ast/amlnode-aux-b nd))
              (txt (ast/amlnode-text nd))
              (mand-str? (and (ast/node-kind-uses-str? k) (not (fx= k (ast/NK-INPUT)))))
-             (inp-str? (and (fx= k (ast/NK-INPUT)) (fx> (len txt) 0)))
+             (inp-str? (and (fx= k (ast/NK-INPUT)) (fx> (string-length txt) 0)))
              (ext-mask (fxor (if (not (fx= fl 0)) 1 0)
                          (fxor (if has-aid 2 0)
                            (fxor (if (not (fx= aa 0)) 4 0)
@@ -449,13 +479,12 @@
                                     ((e5 !strbuf) (if (fx> pc 0) (push-props-v2! (aml-push-uvarint! e4 pc) ps smap) e4)))
                                (if inp-str? (aml-push-uvarint! e5 (get smap txt)) e5)))))
         (if (fx= cc 0)
-          (push-nodes-v2-work! s4 rest st-vec stmap smap nx1)
-          (push-nodes-v2-work! (aml-push-uvarint! s4 cc) (push-rev-list (reverse kids) rest) st-vec stmap smap nx1)))))
-  (def- encode-node-v2-sec ((root ast/AmlNode) (nc i64) (st-vec (vec ast/ComputedStyle))
-                            (stmap (map str i64)) (smap (map str i64))) -> str
+          (push-nodes-v2-work! s4 rest stidx smap nx1)
+          (push-nodes-v2-work! (aml-push-uvarint! s4 cc) (push-rev-list (reverse kids) rest) stidx smap nx1)))))
+  (def- encode-node-v2-sec ((root ast/AmlNode) (nc i64) (stidx StyleIndex) (smap (map str i64))) -> str
     (let* (((sb0 !strbuf) (strbuf-new (fx+ 16 (fx* nc 4))))
            ((sb1 !strbuf) (aml-push-uvarint! sb0 nc))
-           ((sb2 !strbuf) (push-nodes-v2-work! sb1 (list root) st-vec stmap smap 0)))
+           ((sb2 !strbuf) (push-nodes-v2-work! sb1 (list root) stidx smap 0)))
       (strbuf-to-str sb2)))
   ;; Total length of 4-byte aligned sections.
   (def- secs-len ((ss (list str)) (acc i64)) -> i64
@@ -499,16 +528,15 @@
                    (vec-str-onto (ast/amlactn-str-pool actn) (fx- (len (ast/amlactn-str-pool actn)) 1)
                      (collect-field-strs (ast/amlactn-fields actn) s1))))
              (strs-canon (aml-sort-uniq-strs s2))
-             (smap (index-map-loop strs-canon 0 (map)))
-             (styls-canon (aml-sort-uniq-strs (collect-node-style-bytes nds (ast/amldoc-styles doc) nil)))
-             (stmap (index-map-loop styls-canon 0 (map)))
-             (b-caps (encode-caps-sec (ast/amldoc-caps doc)))
-             (b-meta (encode-meta-sec meta smap))
-             (b-strs (encode-strs-sec strs-canon))
-             (b-styl (encode-styl-sec styls-canon))
-             (b-node (encode-node-sec nds (ast/amldoc-styles doc) stmap smap))
-             (b-actn (if (null actn) nil (list (encode-actn-sec actn smap)))))
-        (res/Ok (package-amlb 1 risk-tier (cons b-caps (cons b-meta (cons b-strs (cons b-styl (cons b-node b-actn))))))))))
+             (smap (index-map-loop strs-canon 0 (map))))
+        (bind (styls-canon stidx) (canonical-styles nds (ast/amldoc-styles doc))
+          (let* ((b-caps (encode-caps-sec (ast/amldoc-caps doc)))
+                 (b-meta (encode-meta-sec meta smap))
+                 (b-strs (encode-strs-sec strs-canon))
+                 (b-styl (encode-styl-sec styls-canon))
+                 (b-node (encode-node-sec nds stidx smap))
+                 (b-actn (if (null actn) nil (list (encode-actn-sec actn smap)))))
+            (res/Ok (package-amlb 1 risk-tier (cons b-caps (cons b-meta (cons b-strs (cons b-styl (cons b-node b-actn))))))))))))
   ;; Validate a single prop value for fail-closed v2 encoding (rejects negative/out-of-range u32 & Q4 values).
   (def- check-props-v2 ((ps (list ast/AmlProp))) -> (res/Result bool str)
     (if (null ps)
@@ -568,14 +596,13 @@
                 (s2 (if (null actn)
                       s1
                       (vec-str-onto (ast/amlactn-str-pool actn) (fx- (len (ast/amlactn-str-pool actn)) 1)
-                     (collect-field-strs (ast/amlactn-fields actn) s1)))))
+                        (collect-field-strs (ast/amlactn-fields actn) s1)))))
            (bind (strs-canon smap) (first-use-index (rev-onto (collect-texts nds nil) s2) 0 (map) nil)
-         (let* ((styls-canon (aml-sort-uniq-strs (collect-node-style-bytes nds (ast/amldoc-styles doc) nil)))
-                (stmap (index-map-loop styls-canon 0 (map)))
-                (b-caps (encode-caps-sec (ast/amldoc-caps doc)))
-                (b-meta (encode-meta-sec meta smap))
-                (b-strs (encode-strs-v2-sec strs-canon))
-                (b-styl (encode-styl-sec styls-canon))
-                (b-node (encode-node-v2-sec (ast/amldoc-root doc) (len nds) (ast/amldoc-styles doc) stmap smap))
-                (b-actn (if (null actn) nil (list (encode-actn-sec actn smap)))))
-           (res/Ok (package-amlb 3 risk-tier (cons b-caps (cons b-meta (cons b-strs (cons b-styl (cons b-node b-actn)))))))))))))))
+             (bind (styls-canon stidx) (canonical-styles nds (ast/amldoc-styles doc))
+               (let* ((b-caps (encode-caps-sec (ast/amldoc-caps doc)))
+                      (b-meta (encode-meta-sec meta smap))
+                      (b-strs (encode-strs-v2-sec strs-canon))
+                      (b-styl (encode-styl-sec styls-canon))
+                      (b-node (encode-node-v2-sec (ast/amldoc-root doc) (len nds) stidx smap))
+                      (b-actn (if (null actn) nil (list (encode-actn-sec actn smap)))))
+                 (res/Ok (package-amlb 3 risk-tier (cons b-caps (cons b-meta (cons b-strs (cons b-styl (cons b-node b-actn))))))))))))))))
