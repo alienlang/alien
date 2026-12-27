@@ -463,6 +463,119 @@
     (check (s/protocol-compatible-p chain40 chain40-dual) "40-node protocol dual compatible")
     (check (equal chain40 (s/protocol-dual chain40-dual)) "40-node dual involution")))
 
+;; A protocol node as one number for the sweep below: kind (0 end, 1 send, 2 receive, 3 offer, 4 select),
+;; then a label and two edges. The list holds every such node over two states and two labels.
+(def- proto-codes () -> (list i64)
+  (let ((c (lambda ((k i64) (l i64) (a i64) (b i64)) -> i64
+             (fx+ k (fx+ (fx* 8 l) (fx+ (fx* 16 a) (fx* 64 b)))))))
+    (list 0
+      (c 1 0 0 0) (c 1 0 1 0) (c 1 1 0 0) (c 1 1 1 0)
+      (c 2 0 0 0) (c 2 0 1 0) (c 2 1 0 0) (c 2 1 1 0)
+      (c 3 0 0 0) (c 3 0 0 1) (c 3 0 1 0) (c 3 0 1 1)
+      (c 4 0 0 0) (c 4 0 0 1) (c 4 0 1 0) (c 4 0 1 1))))
+
+;; The shipped node that a sweep code stands for.
+(def- proto-node ((x i64)) -> s/ProtocolStep
+  (let ((k (fxand x 7)) (l (if (fx= (fxand x 8) 0) 'a 'b))
+        (a (fxand (fxshr x 4) 3)) (b (fxshr x 6)))
+    (cond
+      ((fx= k 1) (s/ProtocolSend l a))
+      ((fx= k 2) (s/ProtocolRecv l a))
+      ((fx= k 3) (s/ProtocolOffer a b))
+      ((fx= k 4) (s/ProtocolSelect a b))
+      (t (s/ProtocolEnd)))))
+
+;; The peer's view of a sweep code: send and receive swap, offer and select swap, the rest stays.
+(def- proto-dual-code ((x i64)) -> i64
+  (let ((k (fxand x 7)))
+    (fx+ (fx- x k) (cond ((fx= k 1) 2) ((fx= k 2) 1) ((fx= k 3) 4) ((fx= k 4) 3) (t 0)))))
+
+;; Code i of a two-state graph.
+(def- proto-at ((g (pair i64 i64)) (i i64)) -> i64
+  (if (fx= i 0) (car g) (cdr g)))
+
+;; Whether states i and j are duals, worked out here from the codes alone. Seen is a bit for each pair of
+;; states, so a cycle that comes back to a pair already being checked adds nothing.
+(def- proto-dual-pair ((g (pair i64 i64)) (h (pair i64 i64)) (i i64) (j i64) (seen i64)) -> bool
+  (let ((bit (fxshl 1 (fx+ (fx* 2 i) j))))
+    (if (fx= (fxand seen bit) bit)
+      t
+      (let* ((seen1 (fxor seen bit)) (x (proto-at g i)) (y (proto-at h j))
+             (k (fxand x 7)) (m (fxand y 7)))
+        (cond
+          ((and (fx= k 0) (fx= m 0)) t)
+          ((or (and (fx= k 1) (fx= m 2)) (and (fx= k 2) (fx= m 1)))
+           (and (fx= (fxand x 8) (fxand y 8))
+                (proto-dual-pair g h (fxand (fxshr x 4) 3) (fxand (fxshr y 4) 3) seen1)))
+          ((or (and (fx= k 3) (fx= m 4)) (and (fx= k 4) (fx= m 3)))
+           (and (proto-dual-pair g h (fxand (fxshr x 4) 3) (fxand (fxshr y 4) 3) seen1)
+                (proto-dual-pair g h (fxshr x 6) (fxshr y 6) seen1)))
+          (t nil))))))
+
+;; Compare the shipped checker with the codes for graph g against every graph whose first state is in ys.
+(def- proto-sweep-h ((g (pair i64 i64)) (ys (list i64)) (all (list i64)) (n i64)) -> i64
+  (if (null ys) n
+    (proto-sweep-h g (cdr ys) all (proto-sweep-h2 g (car ys) all all n))))
+
+;; The same, with the other graph's first state fixed at y and its second running over zs.
+(def- proto-sweep-h2 ((g (pair i64 i64)) (y i64) (zs (list i64)) (all (list i64)) (n i64)) -> i64
+  (if (null zs) n
+    (let ((h (cons y (car zs))))
+      (check (eq (s/protocol-compatible-p (vec (proto-node (car g)) (proto-node (cdr g)))
+                                           (vec (proto-node y) (proto-node (car zs))))
+                 (proto-dual-pair g h 0 0 0))
+        (cat "protocol sweep " (str (car g)) " " (str (cdr g)) " against " (str y) " " (str (car zs))))
+      (proto-sweep-h2 g y (cdr zs) all (fx+ n 1)))))
+
+;; Every graph whose first state is in xs, against every graph, and every dual along the way.
+(def- proto-sweep-g ((xs (list i64)) (all (list i64)) (n i64)) -> i64
+  (if (null xs) n
+    (proto-sweep-g (cdr xs) all (proto-sweep-g2 (car xs) all all n))))
+
+;; The same, with the first state fixed at x.
+(def- proto-sweep-g2 ((x i64) (ys (list i64)) (all (list i64)) (n i64)) -> i64
+  (if (null ys) n
+    (let ((g (cons x (car ys))))
+      (check (equal (s/protocol-dual (vec (proto-node x) (proto-node (car ys))))
+                    (vec (proto-node (proto-dual-code x)) (proto-node (proto-dual-code (car ys)))))
+        "protocol sweep dual")
+      (proto-sweep-g2 x (cdr ys) all (proto-sweep-h g all all n)))))
+
+;; Every pair of two-state protocols over two labels, so a checker that drops an arm, a label, a continuation
+;; or a cycle, or that remembers too little of what it has seen, disagrees somewhere. Edges just outside the
+;; graph are refused in either state and in each place an edge can stand, and no capacity below one is safe.
+(def- test-protocol-sweep () -> bool
+  (let* ((all (proto-codes)) (n (proto-sweep-g all all 0))
+         ((end s/Protocol) (vec (s/ProtocolEnd) (s/ProtocolEnd)))
+         (bad (list (s/ProtocolSend 'a -1) (s/ProtocolSend 'a 2) (s/ProtocolRecv 'a -1) (s/ProtocolRecv 'a 2)
+                    (s/ProtocolOffer -1 0) (s/ProtocolOffer 2 0) (s/ProtocolOffer 0 -1) (s/ProtocolOffer 0 2)
+                    (s/ProtocolSelect -1 0) (s/ProtocolSelect 2 0) (s/ProtocolSelect 0 -1) (s/ProtocolSelect 0 2))))
+    (check (fx= n 83521) (cat "protocol sweep counted " (str n)))
+    (check (proto-bad-edges bad end) "an edge outside the graph")
+    (check (and (not (s/protocol-deadlock-free-p end end -1)) (not (s/protocol-deadlock-free-p end end 0))
+                (s/protocol-deadlock-free-p end end 1))
+      "only a positive capacity is safe")
+    (check (and (not (s/protocol-compatible-p (vec) end)) (not (s/protocol-compatible-p end (vec))))
+      "an empty graph on either side")))
+
+;; Each bad node, in the first state and in a second state that nothing reaches, on either side.
+(def- proto-bad-edges ((bad (list s/ProtocolStep)) (end s/Protocol)) -> bool
+  (or (null bad)
+      (let ((a (vec (car bad) (s/ProtocolEnd))) (b (vec (s/ProtocolEnd) (car bad))))
+        (and (not (s/protocol-compatible-p a end)) (not (s/protocol-compatible-p b end))
+             (not (s/protocol-compatible-p end a)) (not (s/protocol-compatible-p end b))
+             (proto-bad-edges (cdr bad) end)))))
+
+;; No session or channel starts with a capacity below one, on either side of zero.
+(def- test-capacity () -> bool (!actors !try)
+  (let ((w (lambda ((_p (s/SessionPeer i64 i64))) -> bool t))
+        (r (lambda ((_r (s/BoundedReceiver i64))) -> bool t)))
+    (check (and (eq (at (xa-try (lambda () (s/session-spawn-bounded 0 w))) 0) 'err)
+                (eq (at (xa-try (lambda () (s/session-spawn-bounded -1 w))) 0) 'err)
+                (eq (at (xa-try (lambda () (s/bounded-chan-new 0 r))) 0) 'err)
+                (eq (at (xa-try (lambda () (s/bounded-chan-new -1 r))) 0) 'err))
+      "a capacity below one")))
+
 ;; Regression (R30): valid half-duplex 2-send -> 2-reply -> exit conversation under default
 ;; session-spawn (capacity=2) must never drop DOWN or SessionAck under ALIEN_ACR_MAX_MBOX=4.
 (def- test-session-half-duplex-mbox4 () -> bool (!actors !io)
@@ -919,12 +1032,42 @@
       nil)
     (check (null (recv-timeout 0)) "zero stale mail after session-close race stress")))
 
+;; An owner that sees its consumer crash and exits without closing still releases the coordinator.
+(def- test-owner-exit-after-crash () -> bool (!actors !io !try)
+  (let* ((free0 (free-slots))
+         (owner (spawn (lambda ()
+                         (let ((ch (s/bounded-chan-new 1 crash-stream)))
+                           (s/bounded-chan-send ch 1)
+                           (if (s/sessionclosed-p (s/bounded-chan-send ch 2)) t
+                             (s/sessionclosed-p (s/bounded-chan-send ch 3)))))
+                       nil)))
+    (monitor owner)
+    (recv-match ((list 'down from _) :when (equal from owner) t))
+    (wait-until (fx+ (sys-time-ns) 100000000))
+    (if (fx>= free0 0)
+      (check (fx= (free-slots) free0) "owner exit after a consumer crash holds zero actors")
+      nil)
+    (check (null (recv-timeout 0)) "zero stale mail after owner exit")))
+
+;; an owner that exits without closing, while its consumer lives, releases the coordinator once the consumer ends.
+(def- test-owner-exit-live-consumer () -> bool (!actors !io !try)
+  (let* ((free0 (free-slots))
+         (owner (spawn (lambda () (let ((ch (s/bounded-chan-new 2 drain-chan))) (eq (s/bounded-chan-send ch 1) t))) nil)))
+    (monitor owner)
+    (recv-match ((list 'down from _) :when (equal from owner) t))
+    (wait-until (fx+ (sys-time-ns) 100000000))
+    (if (fx>= free0 0) (check (fx= (free-slots) free0) "owner exit with a live consumer holds zero actors") nil)))
+
 ;; Run pure validation and live actor tests from a clean mailbox.
 (def xa-cli-main () -> i64 (!actors !io !try)
   (test-protocols)
+  (test-protocol-sweep)
+  (test-capacity)
   ;; Slot-counting regressions run first, while no other test actor can still be exiting.
   (test-long-lived-owner-close-releases)
   (test-failed-start-no-orphan)
+  (test-owner-exit-after-crash)
+  (test-owner-exit-live-consumer)
   (test-session-close-race-stress)
   (test-calls)
   (test-choices)

@@ -51,6 +51,8 @@
     (assert-ok (cat tag " comm") (equal (merge a b) (merge b a)))
     (assert-ok (cat tag " assoc") (equal abc1 (merge a (merge b c))))
     (assert-ok (cat tag " idem") (equal (merge a a) a))
+    (assert-ok (cat tag " reversed and repeated history")
+      (and (equal (merge (merge c b) a) abc1) (equal (merge (merge abc1 b) a) abc1)))
     (assert-ok (cat tag " wire") (and (not (null d)) (equal d abc1)))
     abc1))
 
@@ -186,6 +188,151 @@
       (count-concurrent-mv (fx- n 1) (cdr g)
         (if (fx>= (len (crdt/mvreg-get (car g))) 2) (fx+ acc 1) acc)))))
 
+;; Independent OR-set oracle in one integer: two clocks, ten dots with their elements, and tombstones.
+;; It follows the definition only: an add mints the next dot, removal tombstones observed dots, merge joins all three.
+(def- sw-max ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+(def- sw-get ((s i64) (sh i64) (m i64)) -> i64 (fxand (fxshr s sh) m))
+(def- sw-put ((s i64) (sh i64) (m i64) (v i64)) -> i64
+  (fxor (fxand s (fx- 0 (fx+ (fxshl m sh) 1))) (fxshl v sh)))
+(def- sw-remove-oracle ((s i64) (e i64) (d i64)) -> i64
+  (if (fx= d 10) s
+    (sw-remove-oracle (if (fx= (sw-get s (fx+ 6 (fx* 2 d)) 3) e) (fxor s (fxshl 1 (fx+ 26 d))) s) e (fx+ d 1))))
+(def- sw-op-oracle ((s i64) (o i64)) -> i64
+  (if (fx< o 4)
+    (let* ((r (fx/ o 2)) (c (fx+ (sw-get s (fx* r 3) 7) 1)) (d (fx+ (fx* r 5) (fx- c 1))))
+      (sw-put (sw-put s (fx* r 3) 7 c) (fx+ 6 (fx* 2 d)) 3 (fx+ (fxmod o 2) 1)))
+    (sw-remove-oracle s (fx- o 3) 0)))
+(def- sw-merge-dots ((s i64) (a i64) (b i64) (d i64)) -> i64
+  (if (fx= d 10) s
+    (let ((e (sw-get a (fx+ 6 (fx* 2 d)) 3)))
+      (sw-merge-dots (sw-put s (fx+ 6 (fx* 2 d)) 3 (if (fx= e 0) (sw-get b (fx+ 6 (fx* 2 d)) 3) e)) a b (fx+ d 1)))))
+(def- sw-merge-oracle ((a i64) (b i64)) -> i64
+  (fxor (sw-merge-dots
+          (sw-put (sw-put 0 0 7 (sw-max (sw-get a 0 7) (sw-get b 0 7))) 3 7
+                  (sw-max (sw-get a 3 7) (sw-get b 3 7))) a b 0)
+        (fxand (fxor a b) (fxshl 1023 26))))
+(def- sw-live-p ((s i64) (e i64) (d i64)) -> bool
+  (and (fx< d 10) (or (and (fx= (sw-get s (fx+ 6 (fx* 2 d)) 3) e) (fx= (sw-get s (fx+ 26 d) 1) 0))
+                     (sw-live-p s e (fx+ d 1)))))
+;; History code: length in the low digit, then operation digits in base 7.
+(def- sw-hist-len ((h i64)) -> i64 (fxmod h 7))
+(def- sw-hist-op ((h i64) (i i64)) -> i64
+  (if (fx= i 0) (fxmod (fx/ h 7) 7) (sw-hist-op (fx/ h 7) (fx- i 1))))
+(def- sw-oracle-hist ((s i64) (h i64) (i i64)) -> i64
+  (if (fx>= i (sw-hist-len h)) s (sw-oracle-hist (sw-op-oracle s (sw-hist-op h i)) h (fx+ i 1))))
+;; All histories of up to two operations from ops, as codes.
+(def- sw-hists ((ops (list i64))) -> (list i64)
+  (append (list 0) (append (sw-hists1 ops ops) (sw-hists2 ops ops ops))))
+(def- sw-hists1 ((ops (list i64)) (all (list i64))) -> (list i64)
+  (if (null ops) nil (cons (fx+ 1 (fx* 7 (car ops))) (sw-hists1 (cdr ops) all))))
+(def- sw-hists2 ((ops (list i64)) (rest (list i64)) (all (list i64))) -> (list i64)
+  (cond ((null ops) nil) ((null rest) (sw-hists2 (cdr ops) all all))
+        (t (cons (fx+ 2 (fx+ (fx* 7 (car ops)) (fx* 49 (car rest)))) (sw-hists2 ops (cdr rest) all)))))
+
+;; The shipped set after operation o.
+(def- sw-op ((s crdt/ORSet) (o i64)) -> crdt/ORSet
+  (cond ((fx= o 0) (crdt/orset-add s "r1" "x")) ((fx= o 1) (crdt/orset-add s "r1" "y"))
+        ((fx= o 2) (crdt/orset-add s "r2" "x")) ((fx= o 3) (crdt/orset-add s "r2" "y"))
+        ((fx= o 4) (crdt/orset-remove s "x")) (t (crdt/orset-remove s "y"))))
+(def- sw-hist ((s crdt/ORSet) (h i64) (i i64)) -> crdt/ORSet
+  (if (fx>= i (sw-hist-len h)) s (sw-hist (sw-op s (sw-hist-op h i)) h (fx+ i 1))))
+;; Observable state equals the oracle, through both readers and the wire decoder.
+(def- sw-check-or ((s crdt/ORSet) (o i64)) -> bool
+  (let ((want (append (if (sw-live-p o 1 0) (list "x") nil) (if (sw-live-p o 2 0) (list "y") nil))))
+    (assert-ok "sweep orset" (and (equal (crdt/orset-elements s) want)
+                                  (eq (crdt/orset-contains s "x") (sw-live-p o 1 0))
+                                  (not (null (crdt/orset-decode (crdt/orset-encode s))))))))
+(def- sw-or-c ((base crdt/ORSet) (bo i64) (a crdt/ORSet) (ao i64) (bs (list i64)) (n i64)) -> i64
+  (if (null bs) n
+    (let* ((b (sw-hist base (car bs) 0)) (o2 (sw-oracle-hist bo (car bs) 0))
+           (m (crdt/orset-merge a b)) (mo (sw-merge-oracle ao o2))
+           (again (crdt/orset-add m "r1" "x")) (again-o (sw-op-oracle mo 0)))
+      (sw-check-or m mo)
+      (assert-ok "sweep orset laws" (and (equal m (crdt/orset-merge b a)) (equal (crdt/orset-merge m base) m)
+                                         (equal (crdt/orset-merge m m) m)
+                                         (equal (crdt/orset-merge (crdt/orset-merge base a) b)
+                                                (crdt/orset-merge base (crdt/orset-merge a b)))))
+      ;; A fresh add after the merge must survive meeting either branch again.
+      (sw-check-or (crdt/orset-merge again a) (sw-merge-oracle again-o ao))
+      (sw-check-or (crdt/orset-merge again b) (sw-merge-oracle again-o o2))
+      (sw-or-c base bo a ao (cdr bs) (fx+ n 1)))))
+(def- sw-or-b ((base crdt/ORSet) (bo i64) (as (list i64)) (bs (list i64)) (n i64)) -> i64
+  (if (null as) n
+    (sw-or-b base bo (cdr as) bs
+      (sw-or-c base bo (sw-hist base (car as) 0) (sw-oracle-hist bo (car as) 0) bs n))))
+(def- sw-or-a ((bases (list i64)) (as (list i64)) (bs (list i64)) (n i64)) -> i64
+  (if (null bases) n
+    (sw-or-a (cdr bases) as bs
+      (sw-or-b (sw-hist (crdt/orset-new) (car bases) 0) (sw-oracle-hist 0 (car bases) 0) as bs n))))
+;; Counter state n: two replicas, counts 0..3, built by repeated steps so overwriting shows.
+(def- sw-g ((n i64)) -> crdt/GCounter
+  (crdt/gcounter-inc
+    (if (fx= (fx/ n 4) 0) (crdt/gcounter-new)
+      (crdt/gcounter-inc (crdt/gcounter-inc (crdt/gcounter-new) "r1" 1) "r1" (fx- (fx/ n 4) 1)))
+    "r2" (fxmod n 4)))
+(def- sw-g-val ((n i64)) -> i64 (fx+ (fx/ n 4) (fxmod n 4)))
+(def- sw-g-merge ((a i64) (b i64)) -> i64
+  (fx+ (fx* 4 (sw-max (fx/ a 4) (fx/ b 4))) (sw-max (fxmod a 4) (fxmod b 4))))
+(def- sw-pn ((n i64)) -> crdt/PNCounter
+  (crdt/pncounter-inc
+    (let ((c (if (fx= (fx/ n 6) 0) (crdt/pncounter-new)
+               (crdt/pncounter-inc (crdt/pncounter-inc (crdt/pncounter-new) "r1" 1) "r1" (fx- (fx/ n 6) 1)))))
+      (if (fx= (fxmod (fx/ n 2) 3) 0) c
+        (crdt/pncounter-dec (crdt/pncounter-dec c "r1" 1) "r1" (fx- (fxmod (fx/ n 2) 3) 1))))
+    "r2" (fxand n 1)))
+(def- sw-pn-val ((n i64)) -> i64 (fx- (fx+ (fx/ n 6) (fxand n 1)) (fxmod (fx/ n 2) 3)))
+(def- sw-pn-merge ((a i64) (b i64)) -> i64
+  (fx+ (fx* 6 (sw-max (fx/ a 6) (fx/ b 6)))
+       (fx+ (fx* 2 (sw-max (fxmod (fx/ a 2) 3) (fxmod (fx/ b 2) 3))) (fxand (fxor a b) 1))))
+;; Register n: timestamps 3..5, two replicas, three values. Its rank is the definition's tuple.
+(def- sw-lww ((n i64)) -> crdt/LWWRegister
+  (crdt/lww-new (if (fx= (fxmod n 3) 0) "a" (if (fx= (fxmod n 3) 1) "m" "z"))
+                (fx+ 3 (fx/ n 6)) (if (fx= (fxmod (fx/ n 3) 2) 0) "a" "b")))
+(def- sw-counters ((n i64)) -> i64
+  (if (fx= n 4096) n
+    (let* ((a (fxmod n 16)) (b (fxmod (fx/ n 16) 16)) (c (fx/ n 256))
+           (ga (sw-g a)) (gb (sw-g b)) (gc (sw-g c)) (gm (crdt/gcounter-merge ga gb)))
+      (assert-ok "sweep counters"
+        (and (fx= (crdt/gcounter-value gm) (sw-g-val (sw-g-merge a b)))
+             (equal gm (crdt/gcounter-merge gb ga))
+             (equal (crdt/gcounter-merge gm gc) (crdt/gcounter-merge ga (crdt/gcounter-merge gb gc)))
+             (equal (crdt/gcounter-merge ga ga) ga)
+             (fx<= (crdt/gcounter-value ga) (crdt/gcounter-value gm))
+             (fx<= (crdt/gcounter-value gb) (crdt/gcounter-value gm))))
+      (sw-counters (fx+ n 1)))))
+(def- sw-lwws ((n i64)) -> i64
+  (if (fx= n 5832) n
+    (let* ((a (fxmod n 18)) (b (fxmod (fx/ n 18) 18)) (c (fx/ n 324))
+           (x (sw-lww a)) (y (sw-lww b)) (z (sw-lww c)) (m (crdt/lww-merge x y)))
+      ;; n itself orders as (timestamp, replica, value), so the winner is the largest code.
+      (assert-ok "sweep registers"
+        (and (equal m (sw-lww (sw-max a b))) (equal m (crdt/lww-merge y x))
+             (equal (crdt/lww-merge m z) (sw-lww (sw-max (sw-max a b) c)))
+             (equal (crdt/lww-merge m z) (crdt/lww-merge x (crdt/lww-merge y z)))
+             (equal (crdt/lww-merge x x) x)))
+      (sw-lwws (fx+ n 1)))))
+
+;; Up/down counter triples: up and down 0..2 on one replica, a bit on another.
+(def- sw-pns ((n i64)) -> i64
+  (if (fx= n 5832) n
+    (let* ((a (fxmod n 18)) (b (fxmod (fx/ n 18) 18)) (c (fx/ n 324))
+           (pa (sw-pn a)) (pb (sw-pn b)) (pc (sw-pn c)) (pm (crdt/pncounter-merge pa pb)))
+      (assert-ok "sweep up/down counters"
+        (and (fx= (crdt/pncounter-value pm) (sw-pn-val (sw-pn-merge a b)))
+             (fx= (crdt/pncounter-value (crdt/pncounter-merge pm pc)) (sw-pn-val (sw-pn-merge (sw-pn-merge a b) c)))
+             (equal pm (crdt/pncounter-merge pb pa))
+             (equal (crdt/pncounter-merge pm pc) (crdt/pncounter-merge pa (crdt/pncounter-merge pb pc)))
+             (equal (crdt/pncounter-merge pm pa) pm)
+             (equal (crdt/pncounter-merge pa pa) pa)))
+      (sw-pns (fx+ n 1)))))
+;; Exhaustive small domains: 4,096 grow-only and 5,832 up/down counter triples, 5,832 register triples, and every shared base of up
+;; to two operations with two branches of up to two each (18,963 OR-set cases).
+(def- test-crdt-sweep () -> bool
+  (assert-ok "counter sweep size" (and (fx= (sw-counters 0) 4096) (fx= (sw-pns 0) 5832)))
+  (assert-ok "register sweep size" (fx= (sw-lwws 0) 5832))
+  (assert-ok "orset sweep size"
+    (fx= (sw-or-a (sw-hists (list 0 1 2 3 4 5)) (sw-hists (list 0 1 4 5)) (sw-hists (list 2 3 4 5)) 0) 18963)))
+
 ;; Run deterministic semantic unit checks for LWW tie-breaker, ORSet add-wins, and MVReg siblings.
 (def- run-crdt-semantics () -> bool
   ;; LWW deterministic (ts, replica) tie-breaker
@@ -211,6 +358,45 @@
     (assert-ok "orset add-wins 1" (crdt/orset-contains m1 "item"))
     (assert-ok "orset add-wins 2" (crdt/orset-contains m2 "item"))
     (assert-ok "orset add-wins equal" (equal m1 m2)))
+  ;; Removal observes every dot, a merge keeps the highest shared clock, and counters never fall on a bad step.
+  ;; The stale merge matters most: a lower clock would let the next add mint a tombstoned dot again.
+  (let* ((item (crdt/orset-add (crdt/orset-add (crdt/orset-add (crdt/orset-new) "r1" "item") "r2" "item") "r1" "other"))
+         (removed (crdt/orset-remove item "item"))
+         (stale (crdt/orset-add (crdt/orset-new) "r1" "x"))
+         (newer (crdt/orset-remove (crdt/orset-add stale "r1" "x") "x"))
+         (merged (crdt/orset-merge newer stale))
+         (merged-back (crdt/orset-merge stale newer))
+         (g (crdt/gcounter-inc (crdt/gcounter-new) "r1" 5))
+         (pn (crdt/pncounter-dec (crdt/pncounter-inc (crdt/pncounter-new) "r1" 5) "r1" 2))
+         (a (crdt/gcounter-inc (crdt/gcounter-new) "r1" 3))
+         (b (crdt/gcounter-inc (crdt/gcounter-new) "r2" 4))
+         (c (crdt/gcounter-inc (crdt/gcounter-new) "r1" 7))
+         (forward (crdt/gcounter-merge (crdt/gcounter-merge (crdt/gcounter-new) a) (crdt/gcounter-merge b c)))
+         (backward (crdt/gcounter-merge (crdt/gcounter-merge (crdt/gcounter-new) c) (crdt/gcounter-merge b a))))
+    (assert-ok "orset removal takes every observed dot"
+      (and (not (crdt/orset-contains removed "item")) (equal (crdt/orset-elements removed) (list "other"))))
+    (assert-ok "a second removal hides its element too and keeps the first hidden"
+      (let ((again (crdt/orset-remove removed "other")))
+        (and (not (crdt/orset-contains again "other")) (not (crdt/orset-contains again "item"))
+             (null (crdt/orset-elements again)))))
+    (assert-ok "an add brings no removed element back"
+      (equal (crdt/orset-elements (crdt/orset-add removed "r3" "new")) (list "new" "other")))
+    (assert-ok "two dots and no tombstone" (equal (crdt/orset-elements item) (list "item" "other")))
+    (assert-ok "increments add up" (fx= (crdt/gcounter-value (crdt/gcounter-inc g "r1" 3)) 8))
+    (assert-ok "orset merge keeps the highest clock, then adds"
+      (and (equal merged merged-back) (not (null (crdt/orset-decode (crdt/orset-encode merged))))
+           (crdt/orset-contains (crdt/orset-add merged "r1" "x") "x")
+           (crdt/orset-contains (crdt/orset-add merged-back "r1" "x") "x")))
+    (assert-ok "counter steps below one change nothing"
+      (and (equal (crdt/gcounter-inc g "r1" -3) g) (equal (crdt/gcounter-inc g "r2" 0) g)
+           (equal (crdt/pncounter-inc pn "r1" -3) pn) (equal (crdt/pncounter-dec pn "r1" -3) pn)
+           (fx= (crdt/gcounter-value g) 5) (fx= (crdt/pncounter-value pn) 3)))
+    (assert-ok "a history reversed, swapped and repeated converges"
+      (and (equal forward backward) (equal (crdt/gcounter-merge forward a) forward)
+           (equal (crdt/gcounter-merge b a) (crdt/gcounter-merge a b))))
+    (assert-ok "lww value breaks an exact tie"
+      (let ((x (crdt/lww-new "a" 5 "r1")) (y (crdt/lww-new "b" 5 "r1")))
+        (and (equal (crdt/lww-merge x y) y) (equal (crdt/lww-merge y x) y) (equal (crdt/lww-merge x x) x)))))
   ;; MVRegister concurrent siblings + causal resolution
   (let* ((init (crdt/mvreg-set (crdt/mvreg-new) "r1" "v0"))
          (b1 (crdt/mvreg-set init "r1" "v1"))
@@ -366,7 +552,7 @@
          (g3 (crdt/gcounter-inc g2 "s" (fx-cap)))
          (p1 (crdt/pncounter-dec (crdt/pncounter-inc (crdt/pncounter-new) "r" (fx-cap)) "r" (fx-cap)))
          (p2 (crdt/pncounter-dec p1 "q" 7)))
-    (assert-ok "#7 gcounter saturates" (fx= (crdt/gcounter-value g2) (fx-cap)))
+    (assert-ok "#7 gcounter saturates" (and (fx= (crdt/gcounter-value g2) (fx-cap)) (fx= (crdt/gcounter-value (crdt/gcounter-inc (crdt/gcounter-inc (crdt/gcounter-new) "r" (fx- (fx-cap) 5)) "r" 100)) (fx-cap))))
     (assert-ok "#7 gcounter monotone merge" (equal (crdt/gcounter-merge g1 g2) g2))
     (assert-ok "#7 gcounter sum saturates" (fx= (crdt/gcounter-value g3) (fx-cap)))
     (assert-ok "#7 pncounter saturates without wrap"
@@ -979,6 +1165,7 @@
   (prop-order 0 0)
   (prop-orset 40 4004)
   (prop-mvreg 30 5005)
+  (test-crdt-sweep)
   (run-crdt-semantics)
   (run-crdt-regressions)
   (run-swim-regressions)

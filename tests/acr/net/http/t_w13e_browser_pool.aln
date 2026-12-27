@@ -401,7 +401,7 @@
       (check "https insecure request nil" (null (hpool/http-pool-request-pinned pool "https"
                                                   (tls-dial (map 'insecure-skip-verify "true")) port "GET" "/" (map) "" 2000)))
       (check "https policy failures made no connection" (fx= (cnt-read cnt 'accepts) 6))
-      (test-client-dial port pin cnt)
+      (test-client-dial port pin (cert-pem (car cs)) cnt)
       (check "https max-response-bytes cap -> nil"
         (equal (get-body pool "https" (hpool/make-httppooldial "127.0.0.1" "tls.example.test" "https://site-a.test" good 4)
                  port "/cap" (map))
@@ -414,7 +414,7 @@
     (finish "https" pool port (car lp) cnt)))
 
 ;; acr_http_client one-shot dial: pinned HTTPS to dial-ip with real SNI/Host, wrong pin and insecure fail closed.
-(def- test-client-dial ((port i64) (pin str) (cnt (pid CntMsg))) -> bool (!io !fs-ro !actors !try)
+(def- test-client-dial ((port i64) (pin str) (ca str) (cnt (pid CntMsg))) -> bool (!io !fs-ro !actors !try)
   (let* ((reqs0 (cnt-read cnt 'reqs))
          (hs0 (cnt-read cnt 'hs-fail))
          (r (hc/https-fetch-dial-impl "127.0.0.1" port "tls.example.test" "GET" "/one" (map) "" (map 'pin pin) 3000))
@@ -433,7 +433,18 @@
            (null (hc/https-fetch-dial-impl "127.0.0.1" 0 "tls.example.test" "GET" "/" (map) "" (map 'pin pin) 3000))
            (null (hc/https-fetch-dial-impl "127.0.0.1" port "[::1]" "GET" "/" (map) "" (map 'pin pin) 3000))
            (null (hc/https-fetch-dial-impl "127.0.0.1" port "a.test:1" "GET" "/" (map) "" (map 'pin pin) 3000))
-           (null (hc/https-fetch-dial-impl "127.0.0.1" port "" "GET" "/" (map) "" (map 'pin pin) 3000))))
+           (null (hc/https-fetch-dial-impl "127.0.0.1" port "" "GET" "/" (map) "" (map 'pin pin) 3000))
+           (null (hc/https-fetch-dial-impl "127.0.0.1" port "tls.example.test" "GET X" "/" (map) "" (map 'pin pin) 3000))
+           (null (hc/https-fetch-dial-impl "127.0.0.1" port "tls.example.test" "GET" "/a b" (map) "" (map 'pin pin) 3000))
+           (null (hc/https-fetch-dial-impl "127.0.0.1" 65536 "tls.example.test" "GET" "/" (map) "" (map 'pin pin) 3000))))
+    (let ((a0 (cnt-read cnt 'accepts)))
+      (check "client dial insecure with a pin, or a short pin beside a CA, never connects"
+        (and (null (hc/https-fetch-dial-impl "127.0.0.1" port "tls.example.test" "GET" "/" (map) ""
+                    (map 'pin pin 'insecure-skip-verify "true") 3000))
+           (null (hc/https-fetch-dial-impl "127.0.0.1" port "tls.example.test" "GET" "/" (map) ""
+                    (map 'pin "short" 'ca-pem ca) 3000))
+             (null (hc/https-fetch-dial-impl "127.0.0.1" port "tls.example.test" "GET" "/" (map) "" (map) 3000))
+             (fx= (cnt-read cnt 'accepts) a0))))
     (check "client dial wrong pin failed its handshake" (wait-cnt cnt 'hs-fail (fx+ hs0 1) 3000))
     (check "client dial served the good request" (wait-cnt cnt 'reqs (fx+ reqs0 1) 3000))
     (check "client dial failures sent zero requests" (fx= (cnt-read cnt 'reqs) (fx+ reqs0 1)))))
@@ -516,6 +527,71 @@
         (if (eq which 'part) v "https://site-a.test") port want)
       (probe-vals pool which port want (cdr vals)))))
 
+;; n copies of c.
+(def- dial-chars ((c str) (n i64)) -> str
+  (if (fx>= (len c) n) (sub c 0 n) (dial-chars (cat c c) n)))
+
+;; Every byte in a partition key: a control byte, a space or DEL is refused, and nothing else is.
+(def- dial-partition-bytes ((pool hpool/HttpPool) (port i64) (b i64)) -> bool (!io !fs-ro !actors !try)
+  (if (fx> b 255) t
+    (progn
+      (probe pool "http" "127.0.0.1" "a.test" (cat "a" (bytes-byte b) "b") port
+        (if (or (fx<= b 32) (fx= b 127)) "ERR_POOL_PARTITION" ""))
+      (dial-partition-bytes pool port (fx+ b 1)))))
+
+;; Both sides of every limit of a pinned dial, and a bad value in each place one can stand. A valid probe only
+;; asks for the error, so none of these touch the network.
+(def- test-dial-boundaries ((pool hpool/HttpPool) (port i64)) -> bool (!io !fs-ro !actors !try)
+  (dial-partition-bytes pool port 0)
+  (probe-vals pool 'part port "" (list "" (dial-chars "a" 2048)))
+  (probe-vals pool 'part port "ERR_POOL_PARTITION" (list (dial-chars "a" 2049)))
+  (probe pool "http" "127.0.0.1" "a.test" "site" 1 "")
+  (probe pool "http" "127.0.0.1" "a.test" "site" 65535 "")
+  (probe pool "http" "127.0.0.1" "a.test" "site" 65536 "ERR_POOL_PORT")
+  (probe pool "http" "127.0.0.1" "a.test" "site" -1 "ERR_POOL_PORT")
+  (probe pool "http" "127.0.0.1" "a.test:65535" "site" 65535 "")
+  (probe-vals pool 'auth port "" (list (dial-chars "a" 262) "[::1]" "0.0.0.0"))
+  (probe-vals pool 'auth port "ERR_POOL_AUTHORITY"
+    (list (dial-chars "a" 263) "[1:2]" "[::1]:0" "[::1]:65536" "a.test:01" "-a.test:x"))
+  (probe-vals pool 'ip port "" (list "0.0.0.0" "255.255.255.255" "1.2.3.4"))
+  (probe-vals pool 'ip port "ERR_POOL_DIAL_IP"
+    (list "256.1.1.1" "1.256.1.1" "1.1.256.1" "1.1.1.256" "01.1.1.1" "1.01.1.1" "1.1.01.1" "1.1.1.01"
+          "-1.1.1.1" "1.1.1.+1" "1234.1.1.1"))
+  (probe pool "HTTP" "127.0.0.1" "a.test" "site" port "ERR_POOL_SCHEME")
+  (probe pool "" "127.0.0.1" "a.test" "site" port "ERR_POOL_SCHEME")
+  (check "a cap of zero is the default, not an error"
+    (equal (hpool/http-pool-dial-error pool "http" (hpool/make-httppooldial "127.0.0.1" "a.test" "site" (map) 0) port) "")))
+
+;; Serve one body whose size the path names: exactly 16 MiB, or one byte more.
+(def- large-accept-loop ((lfd i64) (cnt (pid CntMsg))) -> sym (!io !actors)
+  (accept-each lfd (lambda ((fd i64)) -> bool
+                     (send cnt (CntInc 'accepts))
+                     (spawn (lambda ()
+                              (let ((req (net/acr-tcp-read-opt fd 8192 3000)))
+                                (if (or (null req) (fx= (len req) 0)) (net/acr-tcp-close fd)
+                                  (let ((n (if (fx>= (string-find req "/over" 0) 0) 16777217 16777216)))
+                                    (net/acr-tcp-write-opt fd (http1-ok-wire (dial-chars "x" n)) 10000)
+                                    (net/acr-tcp-close fd)))))
+                       nil)
+                     t)))
+
+;; A cap of zero and a cap above the limit both mean exactly 16 MiB, observed at the byte.
+(def- test-default-cap () -> bool (!io !fs-ro !actors !try)
+  (let* ((lp (listen-or-fail "cap")) (port (cdr lp)) (cnt (spawn cnt-loop (list (map))))
+         (pool (hpool/http-pool-new (hpool/http-pool-default-opts))))
+    (spawn (lambda () (large-accept-loop (car lp) cnt)) nil)
+    (let ((exact (hpool/http-pool-request-pinned pool "http" (hpool/http-pool-dial "127.0.0.1" "a.test" "site" (map))
+                   port "GET" "/exact" (map) "" 10000)))
+      (check "cap zero takes exactly 16 MiB" (and (not (null exact)) (fx= (len (hpool/httppoolresp-body exact)) 16777216))))
+    (check "cap zero refuses one byte more"
+      (null (hpool/http-pool-request-pinned pool "http" (hpool/http-pool-dial "127.0.0.1" "a.test" "site" (map))
+              port "GET" "/over" (map) "" 10000)))
+    (check "a cap above 16 MiB still refuses one byte more"
+      (null (hpool/http-pool-request-pinned pool "http"
+              (hpool/make-httppooldial "127.0.0.1" "a.test" "site" (map) 20000000)
+              port "GET" "/over" (map) "" 10000)))
+    (finish "cap" pool port (car lp) cnt)))
+
 ;; Part 6: CRLF/NUL/whitespace injection and malformed dial targets fail closed without touching the network.
 (def- test-injection () -> bool (!io !fs-ro !actors !try)
   (let* ((lp (listen-or-fail "inj"))
@@ -539,6 +615,7 @@
     (check "probe negative cap"
       (equal (hpool/http-pool-dial-error pool "http" (hpool/make-httppooldial "127.0.0.1" ok-a pk (map) -1) p)
              "ERR_POOL_LIMIT"))
+    (test-dial-boundaries pool p)
     (check "probes made zero connections" (fx= (cnt-read cnt 'accepts) 0))
     (check "bad method rejected"
       (null (hpool/http-pool-request-pinned pool "http" (hpool/http-pool-dial "127.0.0.1" ok-a pk (map)) p
@@ -772,6 +849,7 @@
   (test-https-pinned)
   (test-h2-tls-pinned)
   (test-sni-wire)
+  (test-default-cap)
   (test-injection)
   (test-bad-trust)
   (test-psk-partition)

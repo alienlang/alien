@@ -96,7 +96,7 @@
 ;; Require st to hold exactly ps, in order, and every node to be right.
 (def- agree ((label str) (st Tree) (ps (list Pkt))) -> bool
   (let ((n (len ps)))
-    (if (or (fx< n 9) (fx= (fxmod n 8) 0)) (check "nothing follows the tree" (fx= (at (walk (str st) 0) 3) (len (str st)))) t)
+    (check "nothing follows the tree" (fx= (at (walk (str st) 0) 3) (len (str st))))
     (check "the number of packets" (fx= (w/sn-count st) n))
     (check label (equal (reverse (w/sn-all st nil)) ps))
     (check "the oldest packet" (equal (w/sn-min st) (if (null ps) nil (car ps))))))
