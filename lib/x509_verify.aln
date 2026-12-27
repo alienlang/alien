@@ -266,9 +266,10 @@
       ((xext/PkMldsa lvl _k) (fx= (pqc/mldsa-oid->level oid) lvl))
       ((xext/PkUnknown _oid _raw) nil)))
 
-  ;; Whether a trusted root without BasicConstraints may issue, following OpenSSL: a v1 certificate may when it names itself
-  ;; and its signature algorithm fits its own key. Otherwise KeyUsage must be present, and check-ca-constraints then requires
-  ;; keyCertSign in it.
+  ;; Whether a trusted root without BasicConstraints may issue. As in OpenSSL, a v1 certificate may when it names itself and its
+  ;; signature algorithm fits its own key. Otherwise KeyUsage must be present, and check-ca-constraints then requires
+  ;; keyCertSign in it. OpenSSL also accepts two kinds of old root that are refused here: a v3 root whose only CA marker is the
+  ;; Netscape certificate type extension, and a v1 root signed with RSA-MDC2, ecdsa-with-Recommended or ecdsa-with-Specified.
   (def- root-without-bc-may-issue? ((ca xext/X509Cert)) -> bool
     (or (xext/x509extensions-has-key-usage? (xext/x509cert-extensions ca))
         (and (fx= (xext/x509cert-version ca) 1)

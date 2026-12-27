@@ -14,7 +14,7 @@
   (cat "(import x509_rsa :as rk)\n(import result :as r)\n"
        "(def main () -> i64\n"
        "  (let ((k (rk/make-rsakeybytes \"nn\" 17 \"dd\" \"p\" \"q\" \"a\" \"b\" \"c\")))\n"
-       "    (fx+ (match (rk/rsa-key-check k) ((r/Ok _) 1) ((r/Err e) (len e))) (if (rk/rsa-key-primes? k) 1 0))))\n"))
+       "    (fx+ (match (rk/rsa-key-check k) ((r/Ok _) 1) ((r/Err e) (len e))) (if (r/ok-p (rk/rsa-key-check-primes k)) 1 0))))\n"))
 
 ;; Functions and their secret parameters.
 (def- specs () -> str

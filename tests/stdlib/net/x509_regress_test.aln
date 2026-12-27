@@ -816,12 +816,99 @@
         "v1-names: RDNs in another order do not match")
       (chk (equal (named-verdict 1 (funcall two org cn) (tlv1 48 (cat (tlv1 49 org) (tlv1 49 cn))) ed "" "ok") no-ca)
         "v1-names: one RDN of two attributes does not match two RDNs")
+      (chk (equal (named-verdict 1 (dn-cn 20 (h2b "c96d69")) (dn-cn 12 (h2b "c3896d69")) ed "" "ok") "ok")
+        "v1-names: a Latin-1 T61String matches the same UTF8String")
+      (chk (equal (named-verdict 1 (dn-cn 20 (h2b "e96d69")) (dn-cn 12 (h2b "c3896d69")) ed "" "ok") no-ca)
+        "v1-names: case is folded for ASCII letters only")
       (chk (equal (funcall named (dn-cn 12 "IssuerRoot")) no-ca) "v1-names: an inner space is significant")
       (chk (equal (funcall named (tlv1 48 (tlv1 49 (dn-attr 10 12 "Issuer Root")))) no-ca) "v1-names: another attribute type does not match")
       (chk (equal (funcall named (dn-cn 18 "Issuer Root")) no-ca) "v1-names: NumericString is not folded")
       (chk (equal (funcall named (tlv1 48 (cat (tlv1 49 cn) (tlv1 49 cn)))) no-ca) "v1-names: a longer name does not match")
       (chk (equal (funcall signed-as (h2b "300d06092a864886f70d01010b0500")) no-ca) "v1-names: Ed25519 key declared as RSA-signed cannot issue")
       (chk (equal (funcall signed-as (h2b "300a06082a8648ce3d040302")) no-ca) "v1-names: Ed25519 key declared as ECDSA-signed cannot issue"))))
+
+;; OpenSSL-made v1 roots with an RSA-2048 and a P-256 key, each followed by a leaf that it signed.
+(def- v1-rsa-pems () -> str
+  (cat
+    "-----BEGIN CERTIFICATE-----\n"
+    "MIICoDCCAYgCAQUwDQYJKoZIhvcNAQELBQAwFjEUMBIGA1UEAwwLVjEgUlNBIFJv\n"
+    "b3QwHhcNMjUwMTAxMDAwMDAwWhcNMzUwMTAxMDAwMDAwWjAWMRQwEgYDVQQDDAtW\n"
+    "MSBSU0EgUm9vdDCCASIwDQYJKoZIhvcNAQEBBQADggEPADCCAQoCggEBAM8Td9om\n"
+    "45TnXDdMfKEWNMbXLaIKDzEIUjpJtKdoqzYkxDsTYAAGZ1uRa35alD5RMjrJQ83j\n"
+    "eMGWMe/YhqxDlUwhxJPQb+VWe4n9jmPGio24/Tyxc/LzN8Atyahxn/2hpU+P5MKC\n"
+    "7S0FUwu/veiXv2NOV0lOz1XjzUEKw0TEfLZzxWZy4fCsMXQAHoHdBfT0BorTE4s5\n"
+    "cff7gnJmXGIhNIRLdrdz3W22dh7RKFw2UZ+QDq12DW27xi0XSTGW/wVPwzked2Xc\n"
+    "bV8q8AMMrVfXeQDKG6f36jTI8VzbGNjnWjgK02M2x5rWs5VC7MGNrGenecr2A866\n"
+    "PLzft1bMVmsL9isCAwEAATANBgkqhkiG9w0BAQsFAAOCAQEAo7Jf1EQUxqXaVndQ\n"
+    "Q1EYtAF1DtE0lBD/ujjTgX7J9p3bfJQ9CHedVgEXFpx3H55zoa9RrVDeNdsCCbgQ\n"
+    "91N4Pqg8ZjMoriSFmiCf9ljwiBrT/rvPoXyHPPTm/ie5UWMph4zRCrF6mgyXC7C1\n"
+    "lcIMaZ/vvsa+dk3lVAEJvoILnVLsCzHzSmzSVurYL7VK5riVeTjtVibCArTCGqhk\n"
+    "OgUhUswm4iAwFTZwATLUCMMs+j5fW6T5TnFdkMEo8sk/lz0Uw0JmFrdApKRgQ9hZ\n"
+    "o1srCea3du4515qm8TjKGWklpJIfpfUnmBQT4vLJFTnYy8k1rcAqlWim/eT4tcrI\n"
+    "PeE+WA==\n"
+    "-----END CERTIFICATE-----\n"
+    "-----BEGIN CERTIFICATE-----\n"
+    "MIIB2jCBw6ADAgECAgEFMA0GCSqGSIb3DQEBCwUAMBYxFDASBgNVBAMMC1YxIFJT\n"
+    "QSBSb290MB4XDTI1MDEwMTAwMDAwMFoXDTM1MDEwMTAwMDAwMFowFzEVMBMGA1UE\n"
+    "AwwMbGVhZi5leGFtcGxlMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE0/WChOg9\n"
+    "zYxVMh0rmFfKT+qClPkWP/ftWKWAIiUOYVUVN8DT/PCXDDhsV+DPnV3zG9YpqIsZ\n"
+    "aRgsyK2zBQ4qHjANBgkqhkiG9w0BAQsFAAOCAQEAtHsMML7PH1jnwJMbgsO5jPRI\n"
+    "DhwF5BJ/IyVUOHFNT5dbeRepAqBPl8gqcxyyuqtBYmQhzL2aoTDixSdsLK1pjsAw\n"
+    "eQgeudCTm2tju+wLLQzuWluQr/LLKQfD5e02TLMQSrxs28x6p3iTZcvzd6xpcysG\n"
+    "q1iZCmX2psBr89er8Wh6H5ICiCUo2Ws9jXejA2J1Xfh3gieWa5OiJhwQman0eC1X\n"
+    "kWEypQ0i/4tAXskSo+cJmK3sUmD0GJgK1XEHJgyYIOdIPO3dXp+wi1PO3qvfaRf3\n"
+    "hLQ+P18b7+rr017zNtJS3ON2C2FiEXlLu2BP2C3HKHZIJ5rpU0bp40NHtlwL/w==\n"
+    "-----END CERTIFICATE-----\n"))
+(def- v1-ec-pems () -> str
+  (cat
+    "-----BEGIN CERTIFICATE-----\n"
+    "MIIBEDCBuAIBBTAKBggqhkjOPQQDAjAVMRMwEQYDVQQDDApWMSBFQyBSb290MB4X\n"
+    "DTI1MDEwMTAwMDAwMFoXDTM1MDEwMTAwMDAwMFowFTETMBEGA1UEAwwKVjEgRUMg\n"
+    "Um9vdDBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABMnZSVhtjWIi1Ckam3T4pGsr\n"
+    "dZfGS75DB5Lcw2zhbHWkzY7lVDGgOyOP4J7aooWfO6ejMPwOkHlalF7SM0vbImkw\n"
+    "CgYIKoZIzj0EAwIDRwAwRAIgHf9cORdqQdsGKsoJbPEQc1kq1do8BlrnK87XZrPO\n"
+    "RwwCIG3lP6QW/F0pqFEcGLe1p6DCBh6+fgSLOFkV+Sbh/Dkm\n"
+    "-----END CERTIFICATE-----\n"
+    "-----BEGIN CERTIFICATE-----\n"
+    "MIIBGDCBv6ADAgECAgEFMAoGCCqGSM49BAMCMBUxEzARBgNVBAMMClYxIEVDIFJv\n"
+    "b3QwHhcNMjUwMTAxMDAwMDAwWhcNMzUwMTAxMDAwMDAwWjAXMRUwEwYDVQQDDAxs\n"
+    "ZWFmLmV4YW1wbGUwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAATT9YKE6D3NjFUy\n"
+    "HSuYV8pP6oKU+RY/9+1YpYAiJQ5hVRU3wNP88JcMOGxX4M+dXfMb1imoixlpGCzI\n"
+    "rbMFDioeMAoGCCqGSM49BAMCA0gAMEUCIQD+vQpYAxnkvFLDr1gZWfQtaAy1GSXR\n"
+    "m6hXO5JQntxBWQIgU8ObqDiakZNCbfK/Dw/PLV1E9A9UT40dq2UDS9VKkBs=\n"
+    "-----END CERTIFICATE-----\n"))
+
+;; s with every occurrence of old replaced by new, after acc.
+(def- swap-all ((s str) (old str) (new str) (acc str)) -> str
+  (let ((i (string-find s old 0)))
+    (if (fx< i 0) (cat acc s) (swap-all (sub s (fx+ i (len old)) (len s)) old new (cat acc (sub s 0 i) new)))))
+
+;; Chain verdict for the leaf (second certificate) under the v1 root (first), after replacing the root's declared signature
+;; algorithm old by new, of the same length, when old is not empty. A pinned root's own signature is not checked.
+(def- v1-pem-verdict ((pems str) (old str) (new str)) -> str
+  (match (x509/x509-parse-pem-bundle pems)
+    ((r/Err e) e)
+    ((r/Ok certs)
+     (let ((root (if (equal old "") (list (nth 0 certs)) (parse-list (swap-all (xext/x509cert-raw-der (nth 0 certs)) old new "")))))
+       (cond
+         ((null root) "root parse failed")
+         ((not (fx= (xext/x509cert-version (car root)) 1)) "root is not v1")
+         (t (match (xverify/x509-verify-chain (nth 1 certs) nil root (xverify/x509-verify-opts 1750000000))
+              ((r/Ok _) "ok") ((r/Err e) e))))))))
+
+;; The key types of real v1 roots: RSA and P-256 roots issue, also when they declare MD5 as roots of the 1990s do. A root
+;; whose declared algorithm does not sign with its own key type cannot.
+(def- test-v1-root-keys ((fails (list str))) -> (list str)
+  (let* ((no-ca "x509: root certificate is not a CA; recreate it with basicConstraints=critical,CA:TRUE")
+         (rsa (h2b "2a864886f70d01010b"))
+         (rsa-root (lambda ((new str)) -> str (v1-pem-verdict (v1-rsa-pems) rsa (h2b new)))))
+    (->> fails
+      (chk (equal (v1-pem-verdict (v1-rsa-pems) "" "") "ok") (cat "v1-keys: RSA root issues: " (v1-pem-verdict (v1-rsa-pems) "" "")))
+      (chk (equal (v1-pem-verdict (v1-ec-pems) "" "") "ok") (cat "v1-keys: P-256 root issues: " (v1-pem-verdict (v1-ec-pems) "" "")))
+      (chk (equal (funcall rsa-root "2a864886f70d010104") "ok") "v1-keys: RSA root declaring md5WithRSA issues")
+      (chk (equal (funcall rsa-root "2a864886f70d010101") no-ca) "v1-keys: RSA root declaring only the key algorithm cannot issue")
+      (chk (equal (v1-pem-verdict (v1-ec-pems) (h2b "2a8648ce3d040302") (h2b "2a8648ce3d040309")) no-ca)
+        "v1-keys: P-256 root declaring an unknown algorithm cannot issue"))))
 
 ;; RSA private keys as hex numbers n, e, d, p, q, dP, dQ, qInv. This one is valid, with 256-bit primes.
 (def- rsa-good () -> (list str)
@@ -874,6 +961,12 @@
     (list (nth 0 g) (nth 1 g) (nth 2 g) (nth 4 g) (nth 3 g) (nth 6 g) (nth 5 g)
       "0dfbd524a21dd93fc263b98729981b41bb061c480e856c4bf25ebb014f72ea95")))
 
+;; rsa-crafted with p and q exchanged, so that q is the composite factor.
+(def- rsa-crafted-swapped () -> (list str)
+  (let ((g (rsa-crafted)))
+    (list (nth 0 g) (nth 1 g) (nth 2 g) (nth 4 g) (nth 3 g) (nth 6 g) (nth 5 g)
+      "605875d2433e9a8339296c8323c51704cc53117b82c9e795a57a05a117b80595")))
+
 ;; Encode hex numbers as DER INTEGERs with a sign octet where needed.
 (def- der-ints ((xs (list str)) (acc str)) -> str
   (if (null xs)
@@ -914,6 +1007,8 @@
          (d-only-p "1fb34ba2b0785f2a8d1c31cdb2fff237ce1a00715744da3db033b56cd337f482afec11b80598dad67f994c66b51c208255fd7ccfd7884292b91a88879e5eff81")
          (d-only-q "1fb34ba2b0785f2a8d1c31cdb2fff237ce1a00715744da3db033b56cd337f4830791d12466d79b2fedf0e27eb5b330cd306f60654ddb3712398d4b42285e64af")
          (even-p "8db5d4412837f4186f27c1b9e3c6dedb9b792afa2a3d418da754a29ff143e546")
+         ;; A correct number with one extra limb on top, which fixed-size loading would drop.
+         (long (lambda ((i i64) (hex str)) -> str (rsa-load (with-num g i hex) nil)))
          (even-n "7ef6584034fd37a784c382474e0d9538cd790af2e0a4bacdffc1827deee9a5c1caa10efedc1bfc771c466c156b662df298b50c1a301f6cf7898c4620a5183a72"))
     (->> fails
       (chk (equal (rsa-load (rsa-swapped) nil) "ok") "rsa-each: valid key with p and q exchanged loads")
@@ -922,13 +1017,23 @@
       (chk (equal (rsa-load (with-num g 2 d-only-p) nil) exp) "rsa-each: d right modulo p - 1 only rejected")
       (chk (equal (rsa-load (with-num g 2 d-only-q) nil) exp) "rsa-each: d right modulo q - 1 only rejected")
       (chk (equal (rsa-load (with-num (with-num g 3 even-p) 0 even-n) nil) "x509: PKCS#1 RSA factors must be odd")
-        "rsa-each: even factor rejected"))))
+        "rsa-each: even factor rejected")
+      (chk (equal (funcall long 0 "0100007ef6584034fd37a784c382474e0d9538cd790af2e0a4bacdffc1827deee9a5c0e5457b5152a548053ec7144387083ecc22c9fd8a8f8f36ea61c4e0c629d4efff")
+                  "x509: PKCS#1 RSA primes do not multiply to modulus") "rsa-each: n longer than p and q together rejected")
+      (chk (equal (funcall long 2 "0100001fb34ba2b0785f2a8d1c31cdb2fff237ce1a00715744da3db033b56cd337f48222363d76dd60e6be10718aacd15541a6ba8451d5ad4b010511c5e5e7ad1b1a3d")
+                  "x509: PKCS#1 RSA private exponent must be < modulus") "rsa-each: d longer than n rejected")
+      (chk (equal (funcall long 5 "01002dfa137e7c5d030e366a30b96e0464e3dd6287a618b43d238769b745ab527afd") crt) "rsa-each: dP longer than p rejected")
+      (chk (equal (funcall long 6 "0100b66aab7dee42f72948ddab5f489e5d42ddae621a61bdd0ff8d8fcd50b590c379") crt) "rsa-each: dQ longer than q rejected")
+      (chk (equal (funcall long 7 "01008512012ac69929e83266deab3470be05b9b68bd31ca37b7b33722e043948870d") crt) "rsa-each: qInv longer than p rejected")
+      (chk (equal (rsa-load (rsa-crafted-swapped) nil) "ok") "rsa-each: crafted key with p and q exchanged passes the default checks")
+      (chk (equal (rsa-load (rsa-crafted-swapped) t) "x509: PKCS#1 RSA factors must be prime")
+        "rsa-each: composite q rejected by the primality test"))))
 
 ;; Verdict of the exported module functions on a key given directly: rsa-key-check's error or "ok", then the primality result.
 (def- rsa-direct ((e i64) (xs (list str))) -> str
   (let ((k (xrsa/make-rsakeybytes (h2b (nth 0 xs)) e (h2b (nth 1 xs)) (h2b (nth 2 xs)) (h2b (nth 3 xs)) (h2b (nth 4 xs))
              (h2b (nth 5 xs)) (h2b (nth 6 xs)))))
-    (cat (match (xrsa/rsa-key-check k) ((r/Ok _) "ok") ((r/Err m) m)) (if (xrsa/rsa-key-primes? k) " prime" " not-prime"))))
+    (cat (match (xrsa/rsa-key-check k) ((r/Ok _) "ok") ((r/Err m) m)) (if (r/ok-p (xrsa/rsa-key-check-primes k)) " prime" " not-prime"))))
 
 ;; The exported x509_rsa functions reject what the DER parser would never pass them, and never raise. Numbers are n, d, p, q,
 ;; dP, dQ, qInv of the toy key 61 * 53.
@@ -1027,6 +1132,7 @@
                  (test-aki-issuer-only)
                  (test-pinned-root-may-issue)
                  (test-v1-root-names)
+                 (test-v1-root-keys)
                  (test-rsa-key-each-check)
                  (test-rsa-direct-input)
                  (test-rsa-key-load slack))))
