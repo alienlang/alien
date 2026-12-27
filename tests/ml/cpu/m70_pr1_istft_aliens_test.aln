@@ -2,8 +2,9 @@
 ;;; CPU_ISTFT_F64 window energies, seams and extended range (ext/ml/kernels/rt_cpu_pr1_istft_leaves.aln),
 ;;; called directly and compared exactly with independent definitions. A C caller repeats the table and
 ;;; seam checks at guard pages and runs whole ops from ext/ml/rt_cpu_pr1_ops.h, under GCC SSP, trapping
-;;; Clang UBSan and Valgrind. m43 covers the op through the built runtime.
+;;; UBSan (Clang by default) and Valgrind. m43 covers the op through the built runtime.
 
+(import ml.cabi_harness :as ch)
 (import sh :as sh)
 (import str :as s)
 
@@ -46,7 +47,7 @@
   (check (cat label " canary") (fx= (ffi-read-i32 p at0) 123456)))
 ))
 
-;; iSTFT tables, seams and the extended-range path.
+;; iSTFT tables, inverse transforms and seams.
 (def- istft-forms () -> (list any)
   '(
 ;; Fill n doubles with sample values, scaled.
@@ -151,7 +152,11 @@
     (ffi-write-i32 m 8 -1) (check "frame without a slot" (fx= (seam d 40 b 240 m 20 6 2 5 5) -1))
     (check "null seam" (fx= (seam 0 40 b 240 m 20 6 2 5 0) -1))
     (release d) (release b) (release m) t))
+))
 
+;; Extended-range reconstruction and its peak, scale and band tables.
+(def- extended-forms () -> (list any)
+  '(
 ;; One frame of samples z and -z through the extended path: z * w / (M e), M = 1, at 2^exponent scale.
 (def- extended! ((z f64) (win f64) (fe i64) (want f64) (status i64)) -> bool (!io !ffi)
   (let ((r (buf 8)) (im (buf 8)) (w (buf 16)) (p (buf 384)) (e (buf 16)) (x (buf 8)) (b (buf 1024)) (b2 (buf 1024)) (d (buf 16)) (lbl (cat " " (str (list z win fe)))))
@@ -358,32 +363,63 @@
       (t t))))
 
 ;; Compile the ABI caller and its oracles in each mode against the leaf object.
-(def- driver! ((tmp str) (flags (list str))) -> bool (!io !exec)
+(def- driver! ((tmp str) (cc (list str)) (flags (list str))) -> bool (!io !exec)
   (let ((obj (sh/path-join tmp "m70.o")) (exe (sh/path-join tmp "m70")))
     (run! (append (list "build/alien" "--lib-dir" "lib" "--file" (sh/path-join tmp "m70.aln")
                         "--warn=unused" "--out-obj" obj) flags) "")
-    (run! (list "cc" obj (sh/path-join tmp "rt_cpu_pr1_istft_leaves.o") "-lm" "-o" exe) "")
+    (run! (append cc (list obj (sh/path-join tmp "rt_cpu_pr1_istft_leaves.o") "-lm" "-o" exe)) "")
     (run! (list exe) "ISTFT_DRIVER_OK")
     (print (cat "[PASS] iSTFT kernel numerical and ABI checks " (str flags))) t))
 
-;; Build and run the C caller with one compiler, or report that it is missing.
-(def- c-caller! ((tmp str) (cc str) (flags (list str)) (valgrind bool)) -> bool (!io !fs-ro !exec)
-  (let ((exe (sh/path-join tmp (cat "m70c_" cc))) (vg (sh/which "valgrind")))
-    (if (not (stringp (sh/which cc))) (progn (print (cat "[SKIP] C caller: " cc " not found")) t)
-      (progn
-        (run! (append (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-Wno-unused" "-Wno-unused-parameter" "-ffp-contract=off" "-I" "." "-I" tmp (sh/path-join tmp "m70.c")
-                            (sh/path-join tmp "rt_cpu_pr1_istft_leaves.o") (sh/path-join tmp "rt_cpu_pr1_leaves.o") "-lm" "-o" exe) flags) "")
-        (run! (list exe) "ISTFT_C_OK")
-        (print (cat "[PASS] C caller at guard pages: " cc " " (str flags)))
-        (cond
-          ((not valgrind) t)
-          ((not (stringp vg)) (print "[SKIP] C caller: valgrind not found") t)
-          (t (run! (list (str vg) "-q" "--error-exitcode=99" "--leak-check=full" "--errors-for-leak-kinds=all" exe) "ISTFT_C_OK")
-             (print "[PASS] C caller under Valgrind (0 errors, 0 leaks)") t))))))
+;; Search vetted absolute PATH entries in order for a compiler name.
+(def- compiler-on-path ((name str) (dirs (list str))) -> (? str) (!fs-ro !exec)
+  (if (null dirs) nil
+    (let ((candidate (sh/path-join (car dirs) name)))
+      (if (sh/safe-exe-p candidate) candidate (compiler-on-path name (cdr dirs))))))
+
+;; Parse an explicit CC as argv and resolve its executable without expanding shell syntax.
+(def- explicit-compiler ((raw str) (dirs (list str))) -> (list str) (!io !fs-ro !exec !try)
+  (match (ch/split-shell-words raw)
+    ((ch/WordsErr msg) (error (cat "iSTFT test: invalid CC: " msg)))
+    ((ch/WordsOk words)
+     (if (or (null words) (equal (car words) ""))
+       (error "iSTFT test: empty CC")
+       (let* ((name (car words))
+              (exe (if (s/contains name "/") (ch/resolve-exe-path name) (compiler-on-path name dirs))))
+         (if (null exe)
+           (error (cat "iSTFT test: CC executable not found: " (car words)))
+           (cons exe (cdr words))))))))
+
+;; Build and run the C caller with a resolved compiler.
+(def- c-caller! ((tmp str) (cc (list str)) (flags (list str)) (valgrind bool)) -> bool (!io !fs-ro !exec)
+  (let ((exe (sh/path-join tmp (if valgrind "m70c_ssp" "m70c_ubsan")))
+        (vg (if valgrind (sh/which "valgrind") nil)))
+    (run! (append cc
+            (append (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-Wno-unused" "-Wno-unused-parameter"
+                          "-ffp-contract=off" "-I" "." "-I" tmp (sh/path-join tmp "m70.c")
+                          (sh/path-join tmp "rt_cpu_pr1_istft_leaves.o")
+                          (sh/path-join tmp "rt_cpu_pr1_leaves.o") "-lm" "-o" exe) flags)) "")
+    (run! (list exe) "ISTFT_C_OK")
+    (print (cat "[PASS] C caller at guard pages: " (str cc) " " (str flags)))
+    (cond
+      ((not valgrind) t)
+      ((not (stringp vg)) (print "[SKIP] C caller: valgrind not found") t)
+      (t (run! (list (str vg) "-q" "--error-exitcode=99" "--leak-check=full" "--errors-for-leak-kinds=all" exe)
+            "ISTFT_C_OK")
+         (print "[PASS] C caller under Valgrind (0 errors, 0 leaks)") t))))
 
 ;; Exercise the same private W7C object batch used for runtime host compiles.
 (def main () -> i64 (!io !fs !fs-ro !exec !try)
-  (let* ((tmp (sh/mktemp-dir "m70_istft_"))
+  (let* ((dirs (s/split-str (sh/getenv-or "PATH" "") ":"))
+         (override (sh/getenv "CC"))
+         (explicit (if (stringp override) (explicit-compiler override dirs) nil))
+         (gcc (compiler-on-path "gcc" dirs))
+         (clang (if (null explicit) (compiler-on-path "clang" dirs) nil))
+         (ubsan-cc (or explicit (if (null clang) nil (list clang))))
+         (cc (or explicit
+                 (list (or (compiler-on-path "cc" dirs) gcc clang
+                           (error "iSTFT test: cc, gcc or clang required")))))
+         (tmp (sh/mktemp-dir "m70_istft_"))
          (r (xa-try (lambda ()
                       (run! (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
                                   "--batch-w2" "w7c" "--repo-root" "." "--out-dir" tmp "--alien" "build/alien"
@@ -398,10 +434,17 @@
                                                       "xa-pr1-istft-ext-a-src,xa-pr1-istft-ext-b-src,xa-pr1-istft-nola-src,xa-pr1-istft-bands-src")
                                   "--out-obj" (sh/path-join tmp "header_only.o") "--emit-header" (sh/path-join tmp "kernels.h")) "")
                       (write-file (sh/path-join tmp "m70.aln")
-                        (source (append (base-forms) (append (istft-forms) (main-forms))) nil))
+                        (source (append (base-forms) (append (istft-forms) (append (extended-forms) (main-forms))))
+                                nil))
                       (write-file (sh/path-join tmp "m70.c") (cat (c-harness) "\n" (op-harness) "\n"))
-                      (driver! tmp '("-O2")) (driver! tmp '("-O1")) (driver! tmp '("-O1" "--gc-size" "65536"))
-                      (c-caller! tmp "gcc" '("-O2" "-fstack-protector-all") t)
-                      (c-caller! tmp "clang" '("-O1" "-fsanitize=undefined" "-fsanitize-trap=undefined") nil)))))
+                      (driver! tmp cc '("-O2"))
+                      (driver! tmp cc '("-O1"))
+                      (driver! tmp cc '("-O1" "--gc-size" "65536"))
+                      (if (null gcc)
+                        (print "[SKIP] C caller: gcc not found")
+                        (c-caller! tmp (list gcc) '("-O2" "-fstack-protector-all") t))
+                      (if (null ubsan-cc)
+                        (print "[SKIP] C caller UBSan: clang not found")
+                        (c-caller! tmp ubsan-cc '("-O1" "-fsanitize=undefined" "-fsanitize-trap=undefined") nil))))))
     (sh/rm-rf tmp)
     (if (eq (at r 0) 'ok) (progn (print "M70_PR1_ISTFT_ALIENS_OK") 0) (error (str (at r 1))))))

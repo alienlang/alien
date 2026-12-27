@@ -501,16 +501,31 @@
     (expect c cwd (list "--help") 0 (cat (core/help-text) "\n") "")
     (expect c cwd (list (cat "--flux-dir=" (in-dir c "flux")) "--dit" (in-dir c "dit") "--expected-manifest" pin) 0 (verified pin) "")))
 
-;; Runs with /tmp mounted read-only in a private mount namespace.
+;; Prebuild the runner's cache on a private executable mount before freezing /tmp.
+;; Re-enter the working directory through the new mount so relative paths also see it.
 (def- check-read-only-tmp ((c Ctx) (runner Ctx)) -> bool (!io !exec)
-  (let ((ns (list "unshare" "-rm" "sh" "-c"
-                  (cat "set -eu; mount --rbind /tmp /tmp; o=$(findmnt -nro VFS-OPTIONS -T /tmp | tail -n 1); "
-                       "mount -o \"remount,bind,ro,${o#rw,}\" /tmp; if test -w /tmp; then exit 99; fi; exec \"$@\"")
-                  "sh")))
-    (if (fx= (at (sh/exec-cmd (append ns (list "true")) "") 0) 0)
-      (progn (check-runs (under c ns) (ctx-dir c))
-             (check-runs (under runner ns) (ctx-repo c)))
-      (progn (print "[SKIP] read-only /tmp: unshare not found or not permitted") t))))
+  (let ((ns (lambda ((mode sym)) -> StrList
+              (list "unshare" "-rm" "sh" "-c"
+                    (cat "set -eu; cwd=$(pwd -P); "
+                         (if (eq mode 'compiled) ""
+                           "mount -t tmpfs -o mode=0700,nosuid,nodev,exec tmpfs /dev/shm; ")
+                         (if (eq mode 'warm)
+                           (cat "unset ALIEN_SCRIPT_NO_CACHE; export ALIEN_SCRIPT_CACHE=/dev/shm/scripts; "
+                                "runner=$1; shift; \"$runner\" --build-only \"$@\" >/dev/null; "
+                                "set -- \"$runner\" \"$@\"; ")
+                           "")
+                         "cd /; mount --bind /tmp /tmp; o=$(findmnt -nro VFS-OPTIONS -T /tmp | tail -n 1); "
+                         "mount -o \"remount,bind,ro,${o#rw,}\" /tmp; cd \"$cwd\"; "
+                         "if probe=$(LC_ALL=C mktemp /tmp/verify_manifest.XXXXXXXX 2>&1); then "
+                         "rm -f -- \"$probe\"; echo '/tmp is writable' >&2; exit 99; fi; "
+                         "case \"$probe\" in *'Read-only file system'*) ;; *) echo \"$probe\" >&2; exit 99;; esac; "
+                         "export TMPDIR=/tmp; exec \"$@\"")
+                    "sh"))))
+    (if (fx= (at (sh/exec-cmd (append (ns 'probe) (list "true")) "") 0) 0)
+      (progn (check-runs (under c (ns 'compiled)) (ctx-dir c))
+             (check-runs (under runner (ns 'warm)) (ctx-repo c))
+             (print "[PASS] read-only /tmp: compiled program and alien-run") t)
+      (progn (print "[SKIP] read-only /tmp: mount namespace, read-only bind, or /dev/shm tmpfs unavailable") t))))
 
 ;; All checks of one compiled program, and the successful runs of a second command.
 (def- check-all ((c Ctx) (runner Ctx)) -> bool (!io !fs !exec)
