@@ -1,0 +1,192 @@
+;;; tests/stdlib/codec/base32_test.aln -- Base32 codec for secrets (lib/algorithms_mods/base32.aln) against RFC 4648
+;;; vectors and plain references: every byte value in every position, all lengths 0..80, padding, unused bits,
+;;; separators, and recovery-kit framing. The static check of the compiler dumps is in
+;;; tests/crypto/constant_time/secret_codec_ct_test.aln.
+
+(import base32 :as b32)
+(import result :as res)
+
+;; Return 1 when ok, else raise msg.
+(def- check ((ok bool) (msg str)) -> i64 (if ok 1 (error (cat "FAIL: " msg))))
+
+;; Text form of a decoding: "=" and the bytes, or "!" and the error code.
+(def- show ((r (res/Result str i64))) -> str (match r ((res/Ok s) (cat "=" s)) ((res/Err e) (cat "!" (str e)))))
+
+;; Deterministic pseudo-random bytes.
+(def- bytes-of ((seed str) (n i64)) -> str
+  (if (fx>= (len seed) n) (sub seed 0 n) (bytes-of (cat seed (sha256 seed)) n)))
+
+;; n pseudo-random bytes for one seed.
+(def- rnd ((seed i64) (n i64)) -> str (sub (bytes-of (sha256 (bytes-u64 seed)) (fx+ n 32)) 32 (fx+ n 32)))
+
+;; s with byte p replaced by c.
+(def- with-byte ((s str) (p i64) (c i64)) -> str (cat (sub s 0 p) (bytes-byte c) (sub s (fx+ p 1) (len s))))
+
+;; Reference value of a symbol, -1 when invalid.
+(def- ref-val ((c i64) (upper? bool)) -> i64
+  (cond ((and (fx>= c 65) (fx<= c 90)) (fx- c 65))
+        ((and (not upper?) (fx>= c 97) (fx<= c 122)) (fx- c 97))
+        ((and (fx>= c 50) (fx<= c 55)) (fx- c 24))
+        (t -1)))
+
+;; Reference encoder, one bit group at a time from the alphabet string.
+(def- ref-enc ((s str) (i i64) (buf i64) (bits i64) (out str)) -> str
+  (let ((al "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"))
+    (cond ((fx>= bits 5) (ref-enc s i (fxand buf (fx- (fxshl 1 (fx- bits 5)) 1)) (fx- bits 5)
+                                  (cat out (bytes-byte (byte al (fxshr buf (fx- bits 5)))))))
+          ((fx< i (len s)) (ref-enc s (fx+ i 1) (fxor (fxshl buf 8) (byte s i)) (fx+ bits 8) out))
+          ((fx> bits 0) (cat out (bytes-byte (byte al (fxshl buf (fx- 5 bits))))))
+          (t out))))
+
+;; Pad text to a multiple of eight characters.
+(def- padded ((s str)) -> str (if (fx= (fxand (len s) 7) 0) s (padded (cat s "="))))
+
+;; True iff c occurs in s[i..n).
+(def- has-byte ((s str) (i i64) (n i64) (c i64)) -> bool
+  (and (fx< i n) (or (fx= (byte s i) c) (has-byte s (fx+ i 1) n c))))
+
+;; Reference decoder of n symbols, as text form.
+(def- ref-dec ((s str) (n i64) (upper? bool) (i i64) (buf i64) (bits i64) (out str)) -> str
+  (cond ((and (fx= i 0) (or (has-byte s 0 n 61) (member (fxand n 7) (list 1 3 6)))) "!3")
+        ((fx>= bits 8) (ref-dec s n upper? i (fxand buf (fx- (fxshl 1 (fx- bits 8)) 1)) (fx- bits 8)
+                                (cat out (bytes-byte (fxshr buf (fx- bits 8))))))
+        ((fx< i n)
+         (let ((v (ref-val (byte s i) upper?)))
+           (if (fx< v 0) "!1" (ref-dec s n upper? (fx+ i 1) (fxor (fxshl buf 5) v) (fx+ bits 5) out))))
+        ((fx= buf 0) (cat "=" out))
+        (t "!2")))
+
+;; Text form of base32-decode-ct with the error codes 1 (character), 2 (unused bits) and 3 (length).
+(def- dec ((s str) (n i64) (upper? bool)) -> str
+  (match (b32/base32-decode-ct s n upper? "1" "2" "3") ((res/Ok raw) (cat "=" raw)) ((res/Err e) (cat "!" e))))
+
+;; Text form of base32-strip-ct.
+(def- strip ((s str)) -> str (let ((r (b32/base32-strip-ct s))) (if (null r) "!" (cat "=" r))))
+
+;; Published vectors of RFC 4648 Section 10.
+(def- vectors ((xs (list (pair str str))) (n i64)) -> i64
+  (if (null xs) n
+    (let* ((raw (car (car xs))) (txt (cdr (car xs))) (m (fx- (len txt) (b32/base32-pads-ct txt))))
+      (vectors (cdr xs)
+        (fx+ n (check (and (equal (b32/base32-encode-ct raw t) txt)
+                           (equal (b32/base32-encode-ct raw nil) (sub txt 0 m))
+                           (equal (dec txt m t) (cat "=" raw))
+                           (equal (dec (bytes-ascii-downcase txt) m nil) (cat "=" raw)))
+                      (cat "RFC 4648 " txt)))))))
+
+;; Lengths 0..80 against the reference encoder, and back.
+(def- lengths ((n i64) (acc i64)) -> i64
+  (if (fx> n 80) acc
+    (let* ((s (rnd n n)) (want (ref-enc s 0 0 0 "")) (pad (padded want)))
+      (lengths (fx+ n 1)
+        (fx+ acc (check (and (equal (b32/base32-encode-ct s nil) want) (equal (b32/base32-encode-ct s t) pad)
+                             (fx= (b32/base32-pads-ct pad) (fx- (len pad) (len want)))
+                             (equal (dec pad (len want) t) (cat "=" s)))
+                        (cat "length " (str n))))))))
+
+;; Every byte value of a 5-byte group in every place.
+(def- encode-grid ((p i64) (c i64) (acc i64)) -> i64
+  (cond ((fx>= p 5) acc) ((fx>= c 256) (encode-grid (fx+ p 1) 0 acc))
+        (t (let ((s (with-byte (rnd c 5) p c)))
+             (encode-grid p (fx+ c 1) (fx+ acc (check (equal (b32/base32-encode-ct s nil) (ref-enc s 0 0 0 ""))
+                                                      (cat "encode byte " (str c) " at " (str p)))))))))
+
+;; Every character value in every position of texts of n symbols, both case rules.
+(def- decode-grid ((txt str) (p i64) (c i64) (acc i64)) -> i64
+  (let ((n (len txt)))
+    (cond ((fx>= p n) acc) ((fx>= c 256) (decode-grid txt (fx+ p 1) 0 acc))
+          (t (let ((s (with-byte txt p c)))
+               (decode-grid txt p (fx+ c 1)
+                 (fx+ acc (check (and (equal (dec s n t) (ref-dec s n t 0 0 0 ""))
+                                      (equal (dec s n nil) (ref-dec s n nil 0 0 0 "")))
+                                 (cat "decode char " (str c) " at " (str p) " of " (str n))))))))))
+
+;; decode-grid over symbol counts 0..18, legal or not.
+(def- decode-grids ((n i64) (acc i64)) -> i64
+  (if (fx> n 18) acc (decode-grids (fx+ n 1) (decode-grid (sub (ref-enc (rnd n 12) 0 0 0 "") 0 n) 0 0 acc))))
+
+;; Reference for base32-strip-ct.
+(def- ref-strip ((s str) (i i64) (padded? bool) (out str)) -> str
+  (if (fx>= i (len s)) (cat "=" out)
+    (let* ((c (byte s i)) (v (ref-val c nil)))
+      (cond ((or (fx= c 45) (fx= c 32) (fx= c 9)) (ref-strip s (fx+ i 1) padded? out))
+            ((fx= c 61) (ref-strip s (fx+ i 1) t out))
+            ((or (fx< v 0) padded?) "!")
+            (t (ref-strip s (fx+ i 1) nil (cat out (bytes-byte (if (fx>= c 97) (fx- c 32) c)))))))))
+
+;; Characters that hostile kit and secret texts are drawn from.
+(def- palette () -> str (cat "ABCXYZabcxyz234567" "AZaz27--  \t==\n\r" "0189@[`{" (bytes-byte 0) (bytes-byte 128) (bytes-byte 255)))
+
+;; Text of n characters: from the first `span` palette entries, picked by pseudo-random bytes.
+(def- soup-loop ((r str) (i i64) (span i64) (out !strbuf)) -> str
+  (if (fx>= i (len r)) (strbuf-to-str out)
+    (soup-loop r (fx+ i 1) span (strbuf-push-byte! out (byte (palette) (fxmod (byte r i) span))))))
+
+;; Pseudo-random text; small spans are mostly valid, the full palette is mostly not.
+(def- soup ((seed i64) (n i64) (span i64)) -> str (soup-loop (rnd seed n) 0 span (strbuf-new n)))
+
+;; Strip random texts of up to 60 characters.
+(def- strips ((i i64) (acc i64)) -> i64
+  (if (fx>= i 4000) acc
+    (let* ((span (at (vec 18 28 31 (len (palette))) (fxand i 3)))
+           (s (cat (soup i (fxmod i 61) span) (if (fx= (fxand i 4) 0) "" "=- ="))))
+      (strips (fx+ i 1) (fx+ acc (check (equal (strip s) (ref-strip s 0 nil ""))
+                                        (cat "strip #" (str i))))))))
+
+;; End of s without trailing whitespace.
+(def- ref-end ((s str) (n i64)) -> i64
+  (if (and (fx> n 0) (member (byte s (fx- n 1)) (list 32 9 10 13))) (ref-end s (fx- n 1)) n))
+
+;; Reference for base32-read-kit-ct on s[i..hi): collect symbols, then rank the errors.
+(def- ref-kit ((s str) (i i64) (hi i64) (least i64) (out str)) -> str
+  (cond
+    ((fx< hi least) "!1")
+    ((fx< i hi)
+     (let ((c (byte s i)))
+       (cond ((or (fx= c 45) (fx= c 32) (fx= c 9)) (ref-kit s (fx+ i 1) hi least out))
+             ((fx< (ref-val c nil) 0) (if (fx> (len out) 56) "!3" "!2"))
+             (t (ref-kit s (fx+ i 1) hi least (cat out (bytes-byte c)))))))
+    ((fx> (len out) 56) "!4")
+    ((fx< (len out) 56) "!5")
+    ((not (fx= (fxand (ref-val (byte out 51) nil) 15) 0)) "!6")
+    (t (ref-dec out 56 nil 0 0 0 ""))))
+
+;; Compare one kit text, starting at lo, with the reference.
+(def- kit-same ((s str) (lo i64) (least i64) (what str)) -> i64
+  (check (equal (show (b32/base32-read-kit-ct s lo least)) (ref-kit s lo (ref-end s (len s)) least "")) (cat "kit " what)))
+
+;; A well-formed 56-symbol kit text: 32 bytes, four zero bits, 20 more bits.
+(def- kit-text ((seed i64)) -> str (ref-enc (cat (rnd seed 32) (bytes-byte (fxand seed 15)) (rnd (fx+ seed 7) 2)) 0 0 0 ""))
+
+;; Every byte value at every position of a kit.
+(def- kit-grid ((k str) (p i64) (c i64) (acc i64)) -> i64
+  (cond ((fx>= p (len k)) acc) ((fx>= c 256) (kit-grid k (fx+ p 1) 0 acc))
+        (t (kit-grid k p (fx+ c 1) (fx+ acc (kit-same (with-byte k p c) 0 56 (cat "char " (str c) " at " (str p))))))))
+
+;; Random framing: kits cut, extended and mixed with separators, newlines and junk at a random place.
+(def- kits ((i i64) (acc i64)) -> i64
+  (if (fx>= i 6000) acc
+    (let* ((r (rnd (fx+ i 90000) 8)) (k (kit-text i)) (p (fxmod (byte r 0) 57)) (q (fxmod (byte r 1) 4))
+           (mid (soup (fx+ i 50000) q (if (fx= (fxand i 1) 0) 28 (len (palette)))))
+           (cutoff (if (fx= (fxand i 6) 0) (fx+ p (fxand (byte r 2) 3)) p))
+           (tail (at (vec "" "\n" " \r\n" "--" "\n-" " A" "\t" "AAAA=") (fxand (byte r 3) 7)))
+           (s (cat "xy" (sub k 0 p) mid (sub k (if (fx> cutoff 56) 56 cutoff) 56) tail)))
+      (kits (fx+ i 1) (fx+ acc (kit-same s 2 (fx+ 56 (fxand (byte r 4) 3)) (cat "#" (str i))))))))
+
+;; Bounds and argument checks.
+(def- arguments () -> i64
+  (check (and (equal (dec "MZXW6" 8 t) "!3") (equal (dec "MZXW6" -1 t) "!3")
+              (equal (dec "" 0 t) "=") (equal (b32/base32-encode-ct "" t) "")
+              (fx= (b32/base32-pads-ct "") 0) (fx= (b32/base32-pads-ct "=") 1) (fx= (b32/base32-pads-ct "=A=") 1)
+              (fx= (b32/base32-pads-ct "===========") 8) (equal (strip "") "=")
+              (equal (show (b32/base32-read-kit-ct "" 0 0)) "!5") (equal (show (b32/base32-read-kit-ct "" 0 1)) "!1"))
+         "arguments"))
+
+;; Run all checks.
+(def main () -> str
+  (let* ((n1 (vectors (list (cons "" "") (cons "f" "MY======") (cons "fo" "MZXQ====") (cons "foo" "MZXW6===")
+                            (cons "foob" "MZXW6YQ=") (cons "fooba" "MZXW6YTB") (cons "foobar" "MZXW6YTBOI======")) 0))
+         (n2 (fx+ (lengths 0 0) (encode-grid 0 0 0)))
+         (n3 (fx+ (decode-grids 0 0) (strips 0 0)))
+         (n4 (fx+ (kit-grid (kit-text 3) 0 0 0) (kits 0 0))))
+    (cat "ALL_TESTS_PASSED (base32: " (str (fx+ (fx+ n1 n2) (fx+ (fx+ n3 n4) (arguments)))) " checks)")))
