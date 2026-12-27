@@ -317,9 +317,19 @@
   (def freeze-at ((v !i64-vec) (o i64) (n i64)) -> !i64-vec
     (freeze-loop v o (fx+ o n)))
 
+  ;; End of the range of n slots from o on: o itself for n <= 0. An end that does not fit in a fixnum would turn the loop
+  ;; into a no-op, so it is an error.
+  (def- range-end ((o i64) (n i64)) -> i64
+    (if (fx<= n 0)
+      o
+      (let ((end (fx+ o n)))
+        (if (fx< end o)
+          (error "crypto_mlkem_ntt: range overflow")
+          end))))
+
   ;; dst[o+i] += src[so+i] for i in 0..n (PolyAdd, no reduction).
   (def add-at ((dst !i64-vec) (o i64) (src i64-vec) (so i64) (n i64)) -> !i64-vec
-    (add-loop dst o (fx+ o n) src so))
+    (add-loop dst o (range-end o n) src so))
 
   ;; @opt-hot Inner loop of add-at. The explicit end, here and below, shows the constant-time checker that the index is public.
   (def- add-loop ((dst !i64-vec) (o i64) (end i64) (src i64-vec) (so i64)) -> !i64-vec
@@ -335,12 +345,13 @@
       (let ((dv (fx+ (i64-vec-ref dst o) 0)))
         (sub-at (put dst o (fx- dv (i64-vec-ref src so))) (fx+ o 1) src (fx+ so 1) (fx- n 1)))))
 
-  ;; Fused tomont + add + freeze in one pass over dst[o..o+n) (used by K-PKE.KeyGen).
+  ;; Fused tomont + add + freeze in one pass over dst[o..o+n) (used by K-PKE.KeyGen): 2^16 dst + src mod q. Every
+  ;; coefficient of dst and src must be below 2^15 in size; key generation stays below 2^14.
   (def tomont-add-freeze-at ((dst !i64-vec) (o i64) (src i64-vec) (so i64) (n i64)) -> !i64-vec
-    (taf-loop dst o (fx+ o n) src so))
+    (taf-loop dst o (range-end o n) src so))
 
   ;; @opt-hot Inner loop of tomont-add-freeze-at: 2^16 x + y mod q for |x|, |y| < 2^15. 2^16 = 2285 mod q, and the multiple
-  ;; 22502 q = 74909158 makes the sum positive, at most 149816806 < 2^28.
+  ;; 22502 q = 74909158 makes the sum positive, at most 149814520 < 2^28.
   (def- taf-loop ((dst !i64-vec) (o i64) (end i64) (src i64-vec) (so i64)) -> !i64-vec
     (if (fx>= o end)
       dst
@@ -360,7 +371,7 @@
 
   ;; Fused add + freeze + compress_d in one pass over dst[o..o+n) (used by K-PKE.Encrypt).
   (def add-freeze-compress-at ((dst !i64-vec) (o i64) (src i64-vec) (so i64) (n i64) (d i64)) -> !i64-vec
-    (afc-loop dst o (fx+ o n) src so d (fx- (fxshl 1 d) 1)))
+    (afc-loop dst o (range-end o n) src so d (fx- (fxshl 1 d) 1)))
 
   ;; @opt-hot Inner loop of sub-freeze-compress-at with precomputed mask = (1 << d) - 1, without a reduction as in afc-loop.
   (def- sfc-loop ((dst !i64-vec) (o i64) (end i64) (src i64-vec) (so i64) (d i64) (mask i64)) -> !i64-vec
@@ -372,14 +383,8 @@
         (sfc-loop (put dst o c) (fx+ o 1) end src (fx+ so 1) d mask))))
 
   ;; Fused sub + freeze + compress_1 in one pass over dst[o..o+n) (used by K-PKE.Decrypt).
-  ;; Preserves n <= 0 no-op and rejects fixnum-wrapping o + n endpoints rather than silently skipping work.
   (def sub-freeze-compress-at ((dst !i64-vec) (o i64) (src i64-vec) (so i64) (n i64) (d i64)) -> !i64-vec
-    (if (fx<= n 0)
-      dst
-      (let ((end (fx+ o n)))
-        (if (fx< end o)
-          (error "crypto_mlkem_ntt: sub-freeze-compress-at range overflow")
-          (sfc-loop dst o end src so d (fx- (fxshl 1 d) 1))))))
+    (sfc-loop dst o (range-end o n) src so d (fx- (fxshl 1 d) 1)))
 
   ;; Inner loop of compress-at with precomputed mask = (1 << d) - 1 (5 register args).
   (def- compress-loop ((v !i64-vec) (o i64) (end i64) (d i64) (mask i64)) -> !i64-vec
@@ -617,7 +622,7 @@
   ;; SampleNTT: fill dst[o..o+256) with uniform NTT-domain coefficients from SHAKE128(seed), seed = rho || j || i.
   (def sample-ntt-at ((dst !i64-vec) (o i64) (seed str)) -> !i64-vec
     (let ((x (sha3/shake128-absorb-squeeze seed 3)))
-      (sample-loop dst o (fx+ o 256) x (sha3/xof-out x) 0 504)))
+      (sample-loop dst o (range-end o 256) x (sha3/xof-out x) 0 504)))
 
   ;; Sample entries t..cnt-1 of a 4-way SHAKE128 result r (three blocks per stream) into dst[o + 256 t ..), each
   ;; read in place and continuing from its own sponge state when its 504 bytes run out, exactly like sample-ntt-at.
@@ -625,12 +630,15 @@
     (if (fx>= t cnt)
       dst
       (let ((p (fx+ o (fxshl t 8))) (q (fx* t 504)))
-        (sample-x4-loop (sample-loop dst p (fx+ p 256) nil r q (fx+ q 504)) o r (fx+ t 1) cnt))))
+        (sample-x4-loop (sample-loop dst p (range-end p 256) nil r q (fx+ q 504)) o r (fx+ t 1) cnt))))
 
   ;; SampleNTT of cnt (1..4) consecutive polynomials dst[o + 256 t ..) from seeds s0..s3 (equal lengths) in one 4-way
-  ;; SHAKE128 pass; seeds past cnt are padding whose output is discarded. Bit-identical to cnt sample-ntt-at calls.
+  ;; SHAKE128 pass; seeds past cnt are padding whose output is discarded. Bit-identical to cnt sample-ntt-at calls. A cnt
+  ;; above 4 is an error: the bytes behind the four streams are their sponge states.
   (def sample-ntt-x4-at ((dst !i64-vec) (o i64) (s0 str) (s1 str) (s2 str) (s3 str) (cnt i64)) -> !i64-vec
-    (sample-x4-loop dst o (sha3/shake-x4 s0 s1 s2 s3 168 504) 0 cnt))
+    (if (or (fx< cnt 0) (fx> cnt 4))
+      (error "crypto_mlkem_ntt: sample-ntt-x4-at needs a count of at most 4")
+      (sample-x4-loop dst o (sha3/shake-x4 s0 s1 s2 s3 168 504) 0 cnt)))
 
   ;; SamplePolyCBD_2: decode 8 coefficients per 32-bit word at buf[i], to dst[p..end). The end is explicit, here and in
   ;; cbd3-loop, so that the constant-time checker can follow the public store position.
@@ -663,7 +671,8 @@
 
   ;; SamplePolyCBD_eta: 64 eta bytes of PRF output to coefficients in [-eta, eta] at dst[o..o+256) (eta = 2 or 3).
   (def sample-cbd-at ((dst !i64-vec) (o i64) (buf str) (eta i64)) -> !i64-vec
-    (if (fx= eta 2) (cbd2-loop dst o (fx+ o 256) buf 0) (cbd3-loop dst o (fx+ o 256) buf 0)))
+    (let ((end (range-end o 256)))
+      (if (fx= eta 2) (cbd2-loop dst o end buf 0) (cbd3-loop dst o end buf 0))))
 
   ;; ---------------------------------------------------------------------------
   ;; 5. Single-polynomial wrappers over packed i64-vec

@@ -2,7 +2,7 @@
 ;;;
 ;;; `--call main --args "(op)" -- v` runs one library operation on secrets derived from the one-digit variant v.
 ;;; Everything public (peer keys, nonces, lengths, moduli, the ML-KEM encapsulation key) is the same for every v, so two
-;;; runs of one op may only differ where the operation lets a secret steer control flow, a memory address or a divide. Ops 10..37 return the output length
+;;; runs of one op may only differ where the operation lets a secret steer control flow, a memory address or a divide. Ops 10..38 return the output length
 ;;; (or a negative number on failure); ops 90..93 are leaky controls; op 80 is a functional check of the inputs.
 
 (import result :as r)
@@ -69,6 +69,11 @@
 (def- kem-ct ((v i64)) -> str
   (let ((ct (car (kem-enc (fxshr v 1)))))
     (bytes-patch-u32 ct 8 (fxxor (bytes-u32-at ct 8) (fxand v 1)))))
+
+;; ML-KEM-768 decapsulation from the seed d || z, of a valid or tampered ciphertext. Only z is a variant: the public matrix comes
+;; from d, and its rejection sampling takes another path for another matrix.
+(def- kem-dec-seed ((v i64)) -> (r/Result str str)
+  (kem/mlkem768-decaps-seed (cat (sub (bytes-of "seed" 0 64) 0 32) (bytes-of "zrej" v 32)) (kem-ct v)))
 
 ;; Variant-independent odd 512-bit modulus with its top bit set.
 (def- modulus () -> str (cat (cat (sub (bytes-of "topb" 0 2) 0 2) (bytes-of "modu" 0 60)) "za"))
@@ -151,6 +156,7 @@
       ((fx= op 34) (asn1-pem (bytes-of "derk" v 121)))
       ((fx= op 36) (n-of (c/hex-decode (with-bad "00112233445566778899aabbccddeeffABCDEF0123" v))))
       ((fx= op 37) (if (null (b64/base64-decode-ct (with-bad "TWFuUGx1c01hblBsdXNNYW5QbHVzTWFuUGx1c01hbA==" v))) -1 0))
+      ((fx= op 38) (n-of (kem-dec-seed v)))
       ((fx= op 80) (kem-sanity))
       ((fx= op 90) (fx+ 32 (fxand 0 (early-eq k32 (bytes-of "keyk" 0 32) 0))))
       ((fx= op 91) (fx+ 256 (byte (modulus) (fxand (byte k32 0) 31))))

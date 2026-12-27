@@ -813,7 +813,7 @@
     (ps "bb:mlkem:cbd-n3" "bytes-byte" "crypto-mlkem" "cbd-vec" '(bytes-byte (fx+ nonce 3)) 1)
     (ps "bb:mlkem:mat-mod" "bytes-byte" "crypto-mlkem" "mat-seed" '(bytes-byte (fxmod e k)) 1)
     (ps "bb:mlkem:mat-div" "bytes-byte" "crypto-mlkem" "mat-seed" '(bytes-byte (fx/ e k)) 1)
-    (ps "bb:mlkem:pke-k" "bytes-byte" "crypto-mlkem" "pke-keygen" '(bytes-byte k) 1)
+    (ps "bb:mlkem:pke-k" "bytes-byte" "crypto-mlkem" "keygen-expanded" '(bytes-byte k) 1)
     ;; Public DER signature lengths.
     (ps "bb:p256:der-clen" "bytes-byte" "crypto-p256" "der-encode-u256" '(bytes-byte clen) 1)
     (ps "bb:p256:der-blen" "bytes-byte" "crypto-p256" "der-encode-rs" '(bytes-byte (len body)) 1)

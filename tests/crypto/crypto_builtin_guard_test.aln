@@ -150,6 +150,33 @@
                         (str (ntt/sub-freeze-compress-at (i64-vec-make 4 77) 1 (i64-vec-make 4 3) 0 1152921504606846975 1))))))
       (assert-true "sfc-neg-noop" (fx= (i64-vec-ref v0 0) 77))
       (assert-true "sfc-wrap-fails-closed" (and (vecp ov) (eq (at ov 0) 'err))))
+    ;; The same for the other ML-KEM loops with an explicit end: a range that does not fit in a fixnum is an error, and a
+    ;; count of 0 or less does nothing.
+    (let ((wrap 1152921504606846975) (neg -1152921504606846976) (src (i64-vec-make 4 3)))
+      (assert-fails "add-at-wrap" "range overflow"
+        (lambda () -> str (str (ntt/add-at (i64-vec-make 4 77) 1 src 0 wrap))))
+      (assert-fails "tomont-add-freeze-at-wrap" "range overflow"
+        (lambda () -> str (str (ntt/tomont-add-freeze-at (i64-vec-make 4 77) 1 src 0 wrap))))
+      (assert-fails "add-freeze-compress-at-wrap" "range overflow"
+        (lambda () -> str (str (ntt/add-freeze-compress-at (i64-vec-make 4 77) 1 src 0 wrap 4))))
+      (assert-fails "sample-cbd-at-eta2-wrap" "range overflow"
+        (lambda () -> str (str (ntt/sample-cbd-at (i64-vec-make 256 77) (fx- wrap 100) (as 128 "") 2))))
+      (assert-fails "sample-cbd-at-eta3-wrap" "range overflow"
+        (lambda () -> str (str (ntt/sample-cbd-at (i64-vec-make 256 77) (fx- wrap 100) (as 192 "") 3))))
+      (assert-fails "sample-ntt-at-wrap" "range overflow"
+        (lambda () -> str (str (ntt/sample-ntt-at (i64-vec-make 256 77) (fx- wrap 100) "seed"))))
+      (assert-fails "sample-ntt-x4-at-wrap" "range overflow"
+        (lambda () -> str (str (ntt/sample-ntt-x4-at (i64-vec-make 256 77) (fx- wrap 100) "a" "b" "c" "d" 1))))
+      (assert-true "add-at-neg-noop" (fx= (i64-vec-ref (ntt/add-at (i64-vec-make 4 77) -1 src 0 neg) 0) 77))
+      (assert-true "tomont-add-freeze-at-neg-noop" (fx= (i64-vec-ref (ntt/tomont-add-freeze-at (i64-vec-make 4 77) -1 src 0 neg) 0) 77))
+      (assert-true "add-freeze-compress-at-neg-noop"
+        (fx= (i64-vec-ref (ntt/add-freeze-compress-at (i64-vec-make 4 77) -1 src 0 neg 4) 0) 77)))
+    ;; The 4-way matrix sampler takes 0 to 4 entries. Behind the four streams its buffer holds their sponge states.
+    (assert-fails "sample-ntt-x4-at-count-5" "count of at most 4"
+      (lambda () -> str (str (ntt/sample-ntt-x4-at (i64-vec-make 1280 77) 0 "a" "b" "c" "d" 5))))
+    (assert-fails "sample-ntt-x4-at-count-neg" "count of at most 4"
+      (lambda () -> str (str (ntt/sample-ntt-x4-at (i64-vec-make 1280 77) 0 "a" "b" "c" "d" -1))))
+    (assert-true "sample-ntt-x4-at-count-0" (fx= (i64-vec-ref (ntt/sample-ntt-x4-at (i64-vec-make 4 77) 0 "a" "b" "c" "d" 0) 0) 77))
     ;; Verify dynamic wrong-type traps & first-class closure parity for bytes-sha256-compress and bytes-aes256-cbc-{encrypt,decrypt}.
     (let* ((f-sc bytes-sha256-compress)
            (f-ce bytes-aes256-cbc-encrypt)
