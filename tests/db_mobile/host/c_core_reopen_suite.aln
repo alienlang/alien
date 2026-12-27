@@ -1,0 +1,501 @@
+;;; tests/db_mobile/host/c_core_reopen_suite.aln -- A process opens and shuts the database down any number of times.
+;;; Arguments: the profile level, "seal" or "plain", "san" or "mem", and a shared library of the same core (or "-").
+
+(import adm_test_ffi :as tf)
+(import adm_test_threads :as th)
+(import c_core_int_helpers :as h)
+
+(extern-c c-ro-sh-new "adm_shell_create" ((cfg c-ptr) (out c-ptr)) -> i32)
+(extern-c c-ro-sh-dir "adm_shell_create_direct" ((cfg c-ptr) (out c-ptr)) -> i32)
+(extern-c c-ro-sh-ops "adm_shell_create_with_ops" ((cfg c-ptr) (ops c-ptr) (out c-ptr)) -> i32)
+(extern-c c-ro-sh-del "adm_shell_destroy" ((sh c-ptr)) -> i32)
+(extern-c c-ro-loop-ops "int_serve_loop_ops" () -> c-ptr)
+(extern-c c-ro-prof "adm_db_profile_level" ((sh c-ptr)) -> i32)
+(extern-c c-ro-create "adm_db_create"
+          ((sh c-ptr) (nm c-str) (dm i32) (hb u64) (rq c-ptr) (rql u64) (rp c-ptr) (rpc u64) (rpl c-ptr)) -> i32)
+(extern-c c-ro-create-s "adm_db_create_sealed"
+          ((sh c-ptr) (nm c-str) (dm i32) (hb u64) (sc c-ptr) (rq c-ptr) (rql u64) (rp c-ptr) (rpc u64) (rpl c-ptr)) -> i32)
+(extern-c c-ro-open "adm_db_open" ((sh c-ptr) (nm c-str) (rw i32) (out c-ptr) (ow c-ptr) (od c-ptr)) -> i32)
+(extern-c c-ro-open-s "adm_db_open_sealed"
+          ((sh c-ptr) (nm c-str) (rw i32) (sc c-ptr) (out c-ptr) (ow c-ptr) (od c-ptr)) -> i32)
+(extern-c c-ro-write "adm_db_write_raw"
+          ((db c-ptr) (rq c-ptr) (rql u64) (fl i32) (rp c-ptr) (rpc u64) (rpl c-ptr)) -> i32)
+(extern-c c-ro-close "adm_db_close" ((db c-ptr)) -> i32)
+(extern-c c-ro-getrlimit "getrlimit" ((what i32) (out c-ptr)) -> i32)
+(extern-c c-ro-setrlimit "setrlimit" ((what i32) (lim c-ptr)) -> i32)
+(extern-c c-ro-dlopen "dlopen" ((path c-str) (mode i32)) -> c-ptr)
+(extern-c c-ro-dlsym "dlsym" ((lib c-ptr) (nm c-str)) -> c-ptr)
+(extern-c c-ro-dlclose "dlclose" ((lib c-ptr)) -> i32)
+(extern-c c-ro-open-r1 "adm_open_r1" () -> i64)
+(extern-c c-ro-close-r1 "adm_close_r1" ((h i64)) -> i64)
+(extern-c c-ro-fork "fork" () -> i32)
+(extern-c c-ro-exit "exit" ((code i32)) -> void)
+(extern-c c-ro-alarm "alarm" ((secs u32)) -> u32)
+(extern-c c-ro-key-new "pthread_key_create" ((out c-ptr) (dtor c-ptr)) -> i32)
+(extern-c c-ro-key-del "pthread_key_delete" ((key u32)) -> i32)
+
+;; A context block: 0 AdmConfig, 8 seal keys (0: none), 16 next primary key, 24 a shell, 32 last step that failed, 40 a cell
+;; whose word 0 ends the endless jobs and whose word 1 counts their rounds. A context serves one thread at a time. The jobs that
+;; use a loaded library keep it in 48, a second shell in 56, a database in 64 and an engine handle in 72.
+(def- ctx-new ((dir str) (sealed bool)) -> int !ffi
+  (let ((c (tf/xalloc 80)) (cfg (tf/xalloc 32)))
+    (ffi-write-ptr cfg 0 (tf/xalloc-cstr (cat dir "/AlienDB-Mobile-v1")))
+    (ffi-write-ptr cfg 8 (tf/xalloc-cstr dir))
+    (ffi-write-ptr c 0 cfg)
+    (ffi-write-i64 c 16 1)
+    (ffi-write-ptr c 40 (th/cell-new))
+    (if sealed
+      (let ((k (tf/xalloc 64)))
+        (ffi-write-ptr k 0 (tf/xalloc-bytes "0123456789abcdef0123456789ABCDEF")) (ffi-write-u64 k 8 32)
+        (ffi-write-ptr k 16 (tf/xalloc-bytes "fedcba9876543210FEDCBA9876543210")) (ffi-write-u64 k 24 32)
+        (ffi-write-ptr c 8 k))
+      nil)
+    c))
+
+;; Releases the context block and all it holds.
+(def- ctx-free ((c int)) -> i64 !ffi
+  (let ((cfg (ffi-read-ptr c 0)) (k (ffi-read-ptr c 8)))
+    (th/cell-free (ffi-read-ptr c 40))
+    (tf/xfree (ffi-read-ptr cfg 0)) (tf/xfree (ffi-read-ptr cfg 8)) (tf/xfree cfg)
+    (if (= k 0) 0 (progn (tf/xfree (ffi-read-ptr k 0)) (tf/xfree (ffi-read-ptr k 16)) (tf/xfree k)))
+    (tf/xfree c)))
+
+;; A new shell of the given kind (0 worker thread, 1 direct, 2 serve loop), or 0.
+(def- shell-new ((c int) (kind i64)) -> int !ffi
+  (let* ((out (tf/xalloc 8)) (cfg (ffi-read-ptr c 0))
+         (rc (case kind ((0) (c-ro-sh-new cfg out)) ((1) (c-ro-sh-dir cfg out)) (else (c-ro-sh-ops cfg (c-ro-loop-ops) out))))
+         (sh (if (fx= rc 0) (ffi-read-ptr out 0) 0)))
+    (tf/xfree out)
+    sh))
+
+;; Creates database nm with one table; true iff it succeeded.
+(def- db-create ((c int) (sh int) (nm str)) -> bool !ffi
+  (let* ((req (h/build-create-2col-ext "notes" "body" 0 0 nil 0 1 1 8388608 1 "saltsalt"))
+         (rq (tf/xalloc-bytes req)) (rp (tf/xalloc 4194304)) (rl (tf/xalloc 8)) (k (ffi-read-ptr c 8))
+         (rc (if (= k 0)
+               (c-ro-create sh nm 1 8388608 rq (len req) rp 4194304 rl)
+               (c-ro-create-s sh nm 1 8388608 k rq (len req) rp 4194304 rl))))
+    (tf/xfree rq) (tf/xfree rp) (tf/xfree rl)
+    (fx= rc 0)))
+
+;; Opens database nm for writing; its handle, or 0.
+(def- db-open ((c int) (sh int) (nm str)) -> int !ffi
+  (let* ((out (tf/xalloc 8)) (fl (tf/xalloc 8)) (k (ffi-read-ptr c 8))
+         (rc (if (= k 0)
+               (c-ro-open sh nm 1 out fl (ffi-ptr-add fl 4))
+               (c-ro-open-s sh nm 1 k out fl (ffi-ptr-add fl 4))))
+         (db (if (fx= rc 0) (ffi-read-ptr out 0) 0)))
+    (tf/xfree out) (tf/xfree fl)
+    db))
+
+;; Writes row pk; the status of the call, or 1 when the engine refused the row.
+(def- db-write ((db int) (pk i64) (val str)) -> i64 !ffi
+  (let* ((req (h/build-write-2col-row pk val 1073741824 -1))
+         (rq (tf/xalloc-bytes req))
+         (rp (tf/xalloc 65536))
+         (rl (tf/xalloc 8))
+         (rc (c-ro-write db rq (len req) 0 rp 65536 rl))
+         (ok (and (fx= rc 0) (tf/admr-ok-status rp (tf/read-size-bounded rl 65536)))))
+    (tf/xfree rq)
+    (tf/xfree rp)
+    (tf/xfree rl)
+    (cond
+      (ok 0)
+      ((fx= rc 0) 1)
+      (t rc))))
+
+;; Writes the next row and reads it back.
+(def- db-use ((c int) (db int)) -> bool !ffi
+  (let ((pk (ffi-read-i64 c 16)) (rp (tf/xalloc 65536)) (rl (tf/xalloc 8)))
+    (ffi-write-i64 c 16 (fx+ pk 1))
+    (let* ((wrote (fx= (db-write db pk "row") 0)) (got (h/op-get-pk-found db pk rp 65536 rl)))
+      (tf/xfree rp) (tf/xfree rl)
+      (and wrote (car got) (cdr got)))))
+
+;; Opens database nm in shell sh, uses it and closes it; 0, or the number of the step that failed.
+(def- visit ((c int) (sh int) (nm str)) -> i64 !ffi
+  (let ((db (if (= sh 0) 0 (db-open c sh nm))))
+    (cond ((= sh 0) 1)
+          ((= db 0) 2)
+          ((not (db-use c db)) 3)
+          ((fx= (c-ro-close db) 0) 0)
+          (t 4))))
+
+;; A whole life of a shell: create, visit, destroy; 0, or the number of the step that failed.
+(def- life ((c int) (kind i64)) -> i64 !ffi
+  (let* ((sh (shell-new c kind)) (v (visit c sh "a")))
+    (cond ((not (fx= v 0)) v) ((fx= (c-ro-sh-del sh) 0) 0) (t 5))))
+
+;; Attaches this thread to the engine and detaches it, by the thread_detach entry of the engine table; true iff both succeed.
+(def- attach-detach () -> bool !ffi
+  (and (fx= (c-ro-close-r1 (c-ro-open-r1)) 0) (fx= (call-c-fn (c-fn () -> i32) (ffi-read-ptr (c-ro-loop-ops) 8)) 0)))
+
+;; Uses db, or with db 0 attaches and detaches this thread, until the cell of the context says stop, counting the rounds.
+(def- until-stopped ((c int) (db int)) -> bool !ffi
+  (let ((cell (ffi-read-ptr c 40)))
+    (or (not (= (th/cell-get cell 0) 0))
+        (and (if (= db 0) (attach-detach) (db-use c db))
+             (progn (th/cell-add! cell 1 1) (until-stopped c db))))))
+
+;; A shell that reads and writes until the cell says stop; 0, or the number of the step that failed.
+(def- busy-life ((c int)) -> i64 !ffi
+  (let* ((sh (shell-new c 0)) (db (if (= sh 0) 0 (db-open c sh "a"))))
+    (cond ((= db 0) 2)
+          ((not (until-stopped c db)) 3)
+          ((not (fx= (c-ro-close db) 0)) 4)
+          ((fx= (c-ro-sh-del sh) 0) 0)
+          (t 5))))
+
+;; The jobs of the threads: 1 a whole life, 2 create the shell of the context, 3 visit it, 4 destroy it, 5 a busy life,
+;; 6 attach and detach the thread until stopped, 7 25 whole lives, 8 to 10 the steps of check-pending.
+(def- jobs ((job i64) (c int)) -> i64 (!io !ffi !try)
+  (let ((r (case job
+             ((1) (life c 0))
+             ((2) (let ((sh (shell-new c 0))) (ffi-write-ptr c 24 sh) (if (= sh 0) 1 0)))
+             ((3) (visit c (ffi-read-ptr c 24) "a"))
+             ((5) (busy-life c))
+             ((6) (if (until-stopped c 0) 0 6))
+             ((7) (lives c 0 0 25))
+             ((8) (if (lib-begin c) 0 8))
+             ((9) (if (lib-error c) 0 9))
+             ((10) (if (lib-end c) 0 10))
+             (else (if (fx= (c-ro-sh-del (ffi-read-ptr c 24)) 0) 0 5)))))
+    (ffi-write-i64 c 32 r)
+    r))
+
+;; Body of a thread.
+(def- thread-main ((cell int)) -> i64 (!io !ffi !try) (th/serve cell jobs))
+
+;; Starts a job on thread i of pool b with context c.
+(def- start ((b int) (i i64) (job i64) (c int)) -> i64 !ffi (ffi-write-i64 c 32 -1) (th/job-start b i job c))
+
+;; Waits for the job of thread i with context c; true iff it succeeded.
+(def- finish ((b int) (i i64) (c int)) -> bool !ffi (and (th/job-finish b i) (fx= (ffi-read-i64 c 32) 0)))
+
+;; Runs a job on thread i of pool b; true iff it succeeded.
+(def- on-thread ((b int) (i i64) (job i64) (c int)) -> bool !ffi (start b i job c) (finish b i c))
+
+;; The number after key in /proc/self/status (kB for sizes), or -1.
+(def- status-of ((key str)) -> i64 (!fs-ro !ffi)
+  (let* ((fd (tf/fd-open "/proc/self/status" 0)) (b (tf/xalloc 8192)) (txt (status-text fd b 0)))
+    (tf/fd-close fd) (tf/xfree b)
+    (let ((i (string-find txt key 0))) (if (fx< i 0) -1 (digits txt (fx+ i (len key)) -1)))))
+
+;; Reads the rest of fd into the 8192 bytes at b.
+(def- status-text ((fd i64) (b int) (n i64)) -> str !ffi
+  (let ((r (c-ro-read fd (ffi-ptr-add b n) (fx- 8191 n))))
+    (if (> r 0) (status-text fd b (fx+ n (if (fixnump r) r 0))) (ffi-read-str b n))))
+
+(extern-c c-ro-read "read" ((fd i32) (buf c-ptr) (n u64)) -> i64)
+
+;; The first decimal number of txt from i on; acc is -1 until its first digit.
+(def- digits ((txt str) (i i64) (acc i64)) -> i64
+  (if (fx>= i (len txt))
+    acc
+    (let ((d (fx- (byte txt i) 48)))
+      (cond ((and (fx>= d 0) (fx<= d 9)) (digits txt (fx+ i 1) (fx+ (fx* 10 (if (fx< acc 0) 0 acc)) d)))
+            ((fx< acc 0) (digits txt (fx+ i 1) acc))
+            (t acc)))))
+
+;; Lives i to n - 1 on this thread; the first failing one times 10 plus its step, or 0.
+(def- lives ((c int) (kind i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx= i n) 0 (let ((r (life c kind))) (if (fx= r 0) (lives c kind (fx+ i 1) n) (fx+ (fx* 10 i) r)))))
+
+;; 200 lives in one process, which keep neither memory nor threads. 4 MiB covers what the garbage-collected heaps may keep.
+(def- check-cycles ((chk int) (c int) (mem bool)) -> bool (!io !fs-ro !ffi)
+  (tf/chk-ok chk (fx= (lives c 0 0 20) 0) "20 open and shutdown cycles")
+  (let* ((vm (status-of "VmSize:")) (rss (status-of "VmRSS:")) (thr (status-of "Threads:")) (r (lives c 0 20 200)))
+    (tf/chk-ok chk (fx= r 0) (cat "200 open and shutdown cycles (cycle * 10 + step: " (str r) ")"))
+    (tf/chk-ok chk (and (fx> thr 0) (fx= (status-of "Threads:") thr)) "cycles leave no thread")
+    (if mem
+      (tf/chk-ok chk (and (fx> vm 0) (fx<= (fx- (status-of "VmSize:") vm) 4096) (fx<= (fx- (status-of "VmRSS:") rss) 4096))
+                 "cycles leave no memory")
+      t)))
+
+;; Of two shells of a kind, the end of one leaves the other and its open database alone.
+(def- check-two ((chk int) (c int) (kind i64) (what str)) -> bool (!io !ffi)
+  (let* ((s1 (shell-new c kind)) (s2 (shell-new c kind)) (db (if (= s2 0) 0 (db-open c s2 "b"))))
+    (tf/chk-ok chk (and (not (= db 0)) (fx= (visit c s1 "a") 0)) (cat what ": two shells work"))
+    (tf/chk-ok chk (fx= (c-ro-sh-del s1) 0) (cat what ": one shell of two is destroyed"))
+    (tf/chk-ok chk (db-use c db) (cat what ": the open database of the other shell still works"))
+    (tf/chk-ok chk (and (fx= (visit c (shell-keep c (shell-new c kind)) "a") 0) (fx= (c-ro-sh-del (ffi-read-ptr c 24)) 0))
+               (cat what ": a third shell beside it"))
+    (tf/chk-ok chk (and (fx= (c-ro-close db) 0) (fx= (c-ro-sh-del s2) 0)) (cat what ": the other shell ends"))))
+
+;; Keeps sh as the shell of the context.
+(def- shell-keep ((c int) (sh int)) -> int !ffi (ffi-write-ptr c 24 sh) sh)
+
+;; Rounds i to n - 1 with threads that have used the library in the rounds before and are still alive.
+(def- thread-rounds ((b int) (c int) (i i64) (n i64)) -> bool !ffi
+  (or (fx= i n)
+      (and (on-thread b (fxand i 1) 1 c) (on-thread b 0 2 c) (on-thread b 1 3 c) (on-thread b 1 4 c)
+           (fx= (life c 0) 0) (thread-rounds b c (fx+ i 1) n))))
+
+;; Context i of the list cs.
+(def- ctx-at ((cs (list int)) (i i64)) -> int (let ((c (nth i cs))) c))
+
+;; Shells of three threads, each with a context and a database of its own: thread 0 reads and writes all the time in which
+;; threads 1 and 2 create, use and destroy 25 shells each.
+(def- check-overlap ((chk int) (b int) (cs (list int))) -> bool (!io !ffi)
+  (let* ((c0 (ctx-at cs 0)) (c1 (ctx-at cs 1)) (c2 (ctx-at cs 2)) (cell (ffi-read-ptr c0 40)))
+    (start b 0 5 c0)
+    (let* ((busy (th/cell-wait-5s cell 1 0 nil)) (before (th/cell-get cell 1)))
+      (start b 1 7 c1) (start b 2 7 c2)
+      (let* ((r1 (finish b 1 c1)) (r2 (finish b 2 c2)) (n (th/cell-get cell 1)))
+        (tf/chk-ok chk (and r1 r2 (> n before)) "shells come and go beside a busy one")
+        (tf/chk-ok chk (and busy (th/cell-wait-5s cell 1 n nil)) "the busy shell still works after they are gone")
+        (th/cell-put! cell 0 1)
+        (tf/chk-ok chk (finish b 0 c0) "the busy shell read and wrote without a failure")))))
+
+;; Rounds i to n - 1: the only shell is destroyed on one thread while another one creates the next.
+(def- last-and-next ((b int) (cs (list int)) (i i64) (n i64)) -> bool !ffi
+  (or (fx= i n)
+      (let* ((old (ctx-at cs 0)) (new (ctx-at cs 1)) (sh (shell-keep old (shell-new old 0))) (first (fxand i 1)))
+        (and (not (= sh 0)) (fx= (visit old sh "a") 0)
+             (progn
+               (start b first (if (fx= first 0) 4 1) (if (fx= first 0) old new))
+               (start b (fx- 1 first) (if (fx= first 0) 1 4) (if (fx= first 0) new old))
+               (let* ((r0 (finish b first (if (fx= first 0) old new)))
+                      (r1 (finish b (fx- 1 first) (if (fx= first 0) new old))))
+                 (and r0 r1)))
+             (last-and-next b cs (fx+ i 1) n)))))
+
+;; Forks a child which runs a whole life with context c, or with c 0 nothing, and leaves by exit; true iff it ends with
+;; status 0 within 20 seconds. Then this process skips the row that the child wrote.
+(def- fork-ok ((c int)) -> bool !ffi
+  (let ((pid (c-ro-fork)))
+    (if (fx= pid 0)
+      (progn (c-ro-alarm 20) (c-ro-exit (if (= c 0) 0 (life c 0))) nil)
+      (let* ((st (tf/xalloc 8)) (r (tf/waitpid-eintr pid st)) (v (ffi-read-i32 st 0)))
+        (tf/xfree st)
+        (if (= c 0) 0 (ffi-write-i64 c 16 (fx+ (ffi-read-i64 c 16) 1)))
+        (and (fx> pid 0) (fx= r pid) (tf/exited-ok-p v))))))
+
+;; n children one after another.
+(def- forks-ok ((c int) (n i64)) -> bool !ffi (or (fx= n 0) (and (fork-ok c) (forks-ok c (fx- n 1)))))
+
+;; Children of a process with a shell use shells of their own, and the shell of the parent goes on. This runs before the
+;; program has threads.
+(def- check-fork ((chk int) (c int)) -> bool (!io !ffi)
+  (let* ((sh (shell-new c 0)) (db (if (= sh 0) 0 (db-open c sh "b"))))
+    (tf/chk-ok chk (and (not (= db 0)) (forks-ok c 3)) "a forked child creates a shell of its own")
+    (tf/chk-ok chk (and (db-use c db) (fx= (c-ro-close db) 0) (fx= (c-ro-sh-del sh) 0)) "the shell of the parent goes on")
+    (tf/chk-ok chk (fork-ok c) "a child forked without a shell creates one")))
+
+;; Children forked while two threads attach and detach leave by exit. The copy of the runtime lock in a child may be held.
+(def- check-fork-exit ((chk int) (b int) (cs (list int))) -> bool (!io !ffi)
+  (let ((c0 (ctx-at cs 0)) (c1 (ctx-at cs 1)))
+    (start b 0 6 c0) (start b 1 6 c1)
+    (tf/chk-ok chk (and (th/cell-wait-5s (ffi-read-ptr c0 40) 1 0 nil) (th/cell-wait-5s (ffi-read-ptr c1 40) 1 0 nil) (forks-ok 0 10)) "forked children leave by exit")
+    (th/cell-put! (ffi-read-ptr c0 40) 0 1) (th/cell-put! (ffi-read-ptr c1 40) 0 1)
+    (let* ((r0 (finish b 0 c0)) (r1 (finish b 1 c1))) (tf/chk-ok chk (and r0 r1) "both threads attached and detached"))))
+
+;; Contexts of n threads below dir, each with a database "a". Word 32 tells whether that failed, until its first job.
+(def- thread-ctxs ((dir str) (sealed bool) (n i64)) -> (list int) !ffi
+  (if (fx= n 0)
+    nil
+    (let* ((c (ctx-new (cat dir "/t" (str n)) sealed)) (_dir (tf/mkdir-700 (cat dir "/t" (str n)))) (sh (shell-new c 0)))
+      (ffi-write-i64 c 32 (if (and (not (= sh 0)) (db-create c sh "a") (fx= (c-ro-sh-del sh) 0)) 0 1))
+      (cons c (thread-ctxs dir sealed (fx- n 1))))))
+
+;; Lets the endless jobs of cs run again and forgets their rounds.
+(def- cells-reset ((cs (list int))) -> i64 !ffi
+  (if (null cs)
+    0
+    (let ((cell (ffi-read-ptr (car cs) 40))) (th/cell-put! cell 0 0) (th/cell-put! cell 1 0) (cells-reset (cdr cs)))))
+
+;; True iff all contexts of cs got their database.
+(def- all-ready ((cs (list int))) -> bool !ffi (or (null cs) (and (fx= (ffi-read-i64 (car cs) 32) 0) (all-ready (cdr cs)))))
+
+;; Releases the contexts cs.
+(def- ctxs-free ((cs (list int))) -> i64 !ffi (if (null cs) 0 (progn (ctx-free (car cs)) (ctxs-free (cdr cs)))))
+
+;; A trap of the engine in a serve-loop shell: memory runs out inside a write. The next shells work.
+(def- check-trap ((chk int) (c int)) -> bool (!io !fs-ro !ffi)
+  (let* ((sh (shell-new c 2))
+         (db (if (= sh 0) 0 (db-open c sh "b")))
+         (old (tf/xalloc 16))
+         (lim (tf/xalloc 16))
+         (qs (big-writes c (tf/xalloc 64) 0))
+         (rp (tf/xalloc 65536))
+         (rl (tf/xalloc 8))
+         (got (c-ro-getrlimit 9 old))
+         (_a (ffi-write-u64 lim 0 (* 1024 (+ 4096 (status-of "VmSize:")))))
+         (_b (ffi-write-u64 lim 8 (ffi-read-u64 old 8)))
+         (set (c-ro-setrlimit 9 lim))
+         (rc (if (= db 0) 0 (write-until-trap db qs 0 rp rl)))
+         (back (c-ro-setrlimit 9 old)))
+    (free-writes qs 0)
+    (tf/xfree old)
+    (tf/xfree lim)
+    (tf/xfree rp)
+    (tf/xfree rl)
+    (tf/chk-ok chk (and (fx= got 0) (fx= set 0) (fx= back 0)) "getrlimit and setrlimit")
+    (tf/chk-ok chk (fx= rc -14) (cat "the engine trapped: " (str rc)))
+    (tf/chk-ok chk (and (= (db-open c sh "a") 0) (= (db-open c sh "b") 0)) "the trapped shell opens nothing")
+    (tf/chk-ok chk (and (fx= (c-ro-close db) 0) (fx= (c-ro-sh-del sh) 0)) "the trapped shell ends")
+    (tf/chk-ok chk (fx= (lives c 2 0 3) 0) "serve-loop shells after a trap")
+    (tf/chk-ok chk (fx= (lives c 0 0 3) 0) "shells after a trap")))
+
+;; Fills the table qs from entry i with four requests (address, length) which write 900,000 bytes each. They are built
+;; before memory is limited: this program needs memory for that itself.
+(def- big-writes ((c int) (qs int) (i i64)) -> int !ffi
+  (if (fx= i 4)
+    qs
+    (let* ((pk (ffi-read-i64 c 16)) (req (h/build-write-2col-row pk (tf/repeat-byte 113 900000) 1073741824 -1)))
+      (ffi-write-i64 c 16 (fx+ pk 1))
+      (ffi-write-ptr qs (fx* 16 i) (tf/xalloc-bytes req)) (ffi-write-i64 qs (fx+ 8 (fx* 16 i)) (len req))
+      (big-writes c qs (fx+ i 1)))))
+
+;; Releases the requests from entry i on and their table.
+(def- free-writes ((qs int) (i i64)) -> i64 !ffi
+  (if (fx= i 4) (tf/xfree qs) (progn (tf/xfree (ffi-read-ptr qs (fx* 16 i))) (free-writes qs (fx+ i 1)))))
+
+;; Sends the requests from entry i on until one fails; its status.
+(def- write-until-trap ((db int) (qs int) (i i64) (rp int) (rl int)) -> i64 !ffi
+  (let ((rc (c-ro-write db (ffi-read-ptr qs (fx* 16 i)) (ffi-read-i64 qs (fx+ 8 (fx* 16 i))) 0 rp 65536 rl)))
+    (if (or (not (fx= rc 0)) (fx= i 3)) rc (write-until-trap db qs (fx+ i 1) rp rl))))
+
+;; How many thread keys this process can still create. The number of the next free key alone would hide a key above it.
+(def- free-keys () -> i64 !ffi
+  (let* ((p (tf/xalloc 4))
+         (n (keys-from p 0)))
+    (tf/xfree p)
+    n))
+
+;; Creates keys until none is left, then deletes them; n plus their number.
+(def- keys-from ((p int) (n i64)) -> i64 !ffi
+  (if (or (fx>= n 4096) (not (fx= (c-ro-key-new p 0) 0)))
+    n
+    (let* ((k (ffi-read-u32 p 0)) (m (keys-from p (fx+ n 1)))) (c-ro-key-del k) m)))
+
+;; Calls the function nm of the loaded library lib with one pointer.
+(def- lib-1 ((lib int) (nm str) (a int)) -> i64 !ffi (call-c-fn (c-fn (c-ptr) -> i32) (c-ro-dlsym lib nm) a))
+
+;; A new shell of the loaded library, made by its function nm, or 0.
+(def- lib-shell ((lib int) (c int) (nm str)) -> int !ffi
+  (let* ((out (tf/xalloc 8)) (rc (call-c-fn (c-fn (c-ptr c-ptr) -> i32) (c-ro-dlsym lib nm) (ffi-read-ptr c 0) out))
+         (sh (if (fx= rc 0) (ffi-read-ptr out 0) 0)))
+    (tf/xfree out)
+    sh))
+
+;; Database "a", opened in shell sh of the loaded library, or 0.
+(def- lib-open ((lib int) (c int) (sh int)) -> int !ffi
+  (let* ((out (tf/xalloc 8)) (fl (tf/xalloc 8)) (k (ffi-read-ptr c 8))
+         (rc (cond ((= sh 0) -1)
+                   ((= k 0)
+                    (call-c-fn (c-fn (c-ptr c-str i32 c-ptr c-ptr c-ptr) -> i32) (c-ro-dlsym lib "adm_db_open")
+                               sh "a" 1 out fl (ffi-ptr-add fl 4)))
+                   (t
+                    (call-c-fn (c-fn (c-ptr c-str i32 c-ptr c-ptr c-ptr c-ptr) -> i32) (c-ro-dlsym lib "adm_db_open_sealed")
+                               sh "a" 1 k out fl (ffi-ptr-add fl 4)))))
+         (db (if (fx= rc 0) (ffi-read-ptr out 0) 0)))
+    (tf/xfree out) (tf/xfree fl)
+    db))
+
+;; One use of the loaded library lib: create a shell, open database "a", write the next row, close, destroy. This thread also
+;; opens and closes an engine handle and, if the library has the seal functions, tests them, so it is attached to all runtimes.
+(def- lib-use ((lib int) (c int)) -> bool !ffi
+  (let* ((rp (tf/xalloc 65536)) (rl (tf/xalloc 8)) (pk (ffi-read-i64 c 16)) (req (h/build-write-2col-row pk "row" 1073741824 -1))
+         (rq (tf/xalloc-bytes req)) (sh (lib-shell lib c "adm_shell_create")) (db (lib-open lib c sh))
+         (rc (if (= db 0) -1
+               (call-c-fn (c-fn (c-ptr c-ptr u64 i32 c-ptr u64 c-ptr) -> i32) (c-ro-dlsym lib "adm_db_write_raw")
+                          db rq (len req) 0 rp 65536 rl)))
+         (wrote (and (fx= rc 0) (tf/admr-ok-status rp (tf/read-size-bounded rl 65536))))
+         (closed (and (not (= db 0)) (fx= (lib-1 lib "adm_db_close" db) 0)))
+         (ended (and (not (= sh 0)) (fx= (lib-1 lib "adm_shell_destroy" sh) 0)))
+         (h (call-c-fn (c-fn () -> i64) (c-ro-dlsym lib "adm_open_r1"))) (test (c-ro-dlsym lib "adm_seal_self_test"))
+         (attached (and (fx> h 0) (fx= (call-c-fn (c-fn (i64) -> i64) (c-ro-dlsym lib "adm_close_r1") h) 0)
+                        (or (= test 0) (fx= (call-c-fn (c-fn () -> i64) test) 0)))))
+    (ffi-write-i64 c 16 (fx+ pk 1))
+    (tf/xfree rp) (tf/xfree rl) (tf/xfree rq)
+    (and wrote closed ended attached)))
+
+;; Loads the library so, uses it and unloads it, n times.
+(def- load-rounds ((so str) (c int) (n i64)) -> bool !ffi
+  (or (fx= n 0)
+      (let* ((lib (c-ro-dlopen so 2)) (used (and (not (= lib 0)) (lib-use lib c)))
+             (gone (and (not (= lib 0)) (fx= (c-ro-dlclose lib) 0) (= (c-ro-dlopen so 6) 0))))
+        (and used gone (load-rounds so c (fx- n 1))))))
+
+;; Job 8: a direct shell of the loaded library with an open database, and an engine handle of this thread.
+(def- lib-begin ((c int)) -> bool !ffi
+  (let* ((lib (ffi-read-ptr c 48)) (sh (shell-keep c (lib-shell lib c "adm_shell_create_direct"))) (db (lib-open lib c sh))
+         (h (call-c-fn (c-fn () -> i64) (c-ro-dlsym lib "adm_open_r1"))))
+    (ffi-write-ptr c 64 db) (ffi-write-i64 c 72 h)
+    (and (not (= db 0)) (fx> h 0))))
+
+;; Job 9: a call with this handle that runs out of memory, whose error stays pending.
+(def- lib-error ((c int)) -> bool !ffi
+  (let* ((lib (ffi-read-ptr c 48)) (n 4000000) (req (tf/xalloc n)))
+    (call-c-fn (c-fn (i64 c-ptr i64) -> i64) (c-ro-dlsym lib "adm_step_r1") (ffi-read-i64 c 72) req n)
+    (tf/xfree req)
+    (not (= (call-c-fn (c-fn () -> c-ptr) (c-ro-dlsym lib "alien_last_error")) 0))))
+
+;; Job 10: the end of both shells and of the database, on this thread.
+(def- lib-end ((c int)) -> bool !ffi
+  (let* ((lib (ffi-read-ptr c 48)) (r0 (lib-1 lib "adm_db_close" (ffi-read-ptr c 64)))
+         (r1 (call-c-fn (c-fn (i64) -> i64) (c-ro-dlsym lib "adm_close_r1") (ffi-read-i64 c 72)))
+         (r2 (lib-1 lib "adm_shell_destroy" (ffi-read-ptr c 56))) (r3 (lib-1 lib "adm_shell_destroy" (ffi-read-ptr c 24))))
+    (and (fx= r0 0) (fx= r1 0) (fx= r2 0) (fx= r3 0))))
+
+;; This thread creates a shell of the library while thread 0 has a pending engine error. Thread 0 then ends both shells.
+;; Returns the library, which stays loaded until the threads have ended.
+(def- check-pending ((chk int) (b int) (c int) (so str)) -> int (!io !fs-ro !ffi)
+  (let* ((lib (c-ro-dlopen so 2)) (old (tf/xalloc 16)) (lim (tf/xalloc 16)))
+    (ffi-write-ptr c 48 lib)
+    (let* ((began (and (not (= lib 0)) (on-thread b 0 8 c))) (got (c-ro-getrlimit 9 old))
+           (_a (ffi-write-u64 lim 0 (* 1024 (+ 4096 (status-of "VmSize:"))))) (_b (ffi-write-u64 lim 8 (ffi-read-u64 old 8)))
+           (set (c-ro-setrlimit 9 lim)) (failed (and began (on-thread b 0 9 c))) (back (c-ro-setrlimit 9 old)))
+      (tf/xfree old) (tf/xfree lim)
+      (tf/chk-ok chk (and (fx= got 0) (fx= set 0) (fx= back 0)) "getrlimit and setrlimit")
+      (tf/chk-ok chk failed "a thread has a pending engine error")
+      (ffi-write-ptr c 56 (if began (lib-shell lib c "adm_shell_create") 0))
+      (tf/chk-ok chk (and began (not (= (ffi-read-ptr c 56) 0)) (on-thread b 0 10 c)) "that thread ends a shell of this one")
+      lib)))
+
+;; Unloading the library ends its runtimes, which would leave keys with destructors in unmapped code. Each load of a sealed
+;; one leaves the 512 KiB of address space of its key slab, which is wiped but never unmapped.
+(def- check-unload ((chk int) (c int) (so str) (keys i64)) -> bool (!io !fs-ro !ffi)
+  (progn
+    (tf/chk-ok chk (load-rounds so c 1) "load, use and unload the library")
+    (let ((vm (status-of "VmSize:")) (rss (status-of "VmRSS:")))
+      (tf/chk-ok chk (load-rounds so c 20) "20 loads of the library")
+      (tf/chk-ok chk (fx= (free-keys) keys) (cat "an unloaded library leaves no thread key: " (str (fx- keys (free-keys)))))
+      (tf/chk-ok chk (and (fx<= (fx- (status-of "VmSize:") vm) (if (= (ffi-read-ptr c 8) 0) 2048 12288))
+                          (fx<= (fx- (status-of "VmRSS:") rss) 2048))
+                 "an unloaded library leaves no memory"))))
+
+;; Runs all checks and prints the verdict.
+(def main () -> i64 (!io !fs-ro !ffi !try !actors)
+  (let* ((av (sys-argv)) (level (nth 1 av)) (kind (nth 2 av)) (mem (equal (nth 3 av) "mem")) (so (nth 4 av))
+         (chk (tf/chk-new)) (dir (tf/mktemp-dir "adm_reopen_")) (c (ctx-new dir (equal kind "seal"))) (sh (shell-new c 0)))
+    (tf/chk-ok chk (and (not (= sh 0)) (equal (str (c-ro-prof sh)) level)) "the first shell has the profile of this build")
+    (tf/chk-ok chk (and (db-create c sh "a") (db-create c sh "b") (fx= (c-ro-sh-del sh) 0))
+               "the first shell creates two databases")
+    (if mem (check-fork chk c) t)
+    (check-cycles chk c mem)
+    (check-two chk c 0 "worker shells")
+    (check-two chk c 1 "direct shells")
+    (let* ((keys (free-keys)) (b (th/threads-start 3 thread-main)) (cs (thread-ctxs dir (equal kind "seal") 3)))
+      (tf/chk-ok chk (all-ready cs) "each thread has a context with a database")
+      (tf/chk-ok chk (thread-rounds b c 0 20) "threads that used the library before")
+      (check-overlap chk b cs)
+      (tf/chk-ok chk (last-and-next b cs 0 60) "the last shell ends while the next one starts")
+      (cells-reset cs)
+      (if mem (progn (check-fork-exit chk b cs) (check-trap chk c)) t)
+      (tf/chk-ok chk (thread-rounds b c 0 2) "the same threads at the end")
+      (let* ((lib (if (equal so "-") 0 (check-pending chk b (ctx-at cs 0) so))) (ended (th/threads-stop)))
+        (tf/chk-ok chk ended "the threads end")
+        (if (= lib 0)
+          t
+          (tf/chk-ok chk (and (fx= (c-ro-dlclose lib) 0) (fx= (free-keys) keys)) "the library is unloaded without a thread key left")))
+      (ctxs-free cs)
+      (if (equal so "-") t (check-unload chk c so keys)))
+    (ctx-free c)
+    (tf/chk-ok chk (tf/rm-rf-ok dir) "cleanup")
+    (let ((n (tf/chk-checks chk)) (bad (tf/chk-fails chk)))
+      (tf/chk-free chk)
+      (if (fx= bad 0)
+        (progn (print (cat "[PASS] c_core_reopen_test(" level " " kind (if mem "" " san") ", " (str n) " checks)")) 0)
+        (progn (print-err (cat "[FAIL] c_core_reopen_test(" level " " kind "): " (str bad) " of " (str n) " checks")) 1)))))

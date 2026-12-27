@@ -3,7 +3,6 @@
 
 extern int32_t alien_lib_init(void);
 extern int32_t alien_lib_thread_detach(void);
-extern int32_t alien_lib_shutdown(void);
 extern const char *alien_last_error(void);
 extern int64_t adm_profile_level(void);
 extern int64_t adm_serve_loop(void *ctx);
@@ -18,7 +17,7 @@ int32_t int_ext_revoke(int64_t tok) { return alien_ext_bytes_revoke(tok); }
 int32_t int_ext_set_va_cap(uint64_t cap) { return alien_ext_bytes_set_va_cap(cap); }
 
 const AdmEngineOps *int_serve_loop_ops(void) {
-    static const AdmEngineOps ops = { alien_lib_init, alien_lib_thread_detach, alien_lib_shutdown, alien_last_error, adm_profile_level, adm_serve_loop };
+    static const AdmEngineOps ops = { alien_lib_init, alien_lib_thread_detach, NULL, alien_last_error, adm_profile_level, adm_serve_loop };
     return &ops;
 }
 

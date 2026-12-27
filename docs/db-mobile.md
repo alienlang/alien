@@ -437,6 +437,21 @@ suspend fun readStats(context: Context) {
 
 Storage lives strictly inside `<Context.dataDir>/no_backup/AlienDB-Mobile-v1/` without invoking `getNoBackupFilesDir()` on the main thread.
 
+On both platforms an app may open an `AlienDB` again after `shutdown()`, any number of times, and use several at once. For
+C hosts of [`adm_core.h`](../ext/db_mobile/core/adm_core.h):
+
+- **Shutdown:** `adm_shell_destroy` ends the database thread and frees its heap. For a direct shell it returns `ADM_OK` even
+  if another direct shell of the same thread has open databases. The thread then stays attached until that shell is
+  destroyed.
+- **What stays for the next shell:** the engine runtime and, in sealed builds, the runtime of the seal library. Each keeps
+  a symbol table, which can grow, and one thread-local key. Each living host thread that called them also keeps a small
+  heap, and sealed builds keep the 512 KiB key slab.
+- **Unload:** `dlclose` ends the runtimes. Before it, destroy every shell and let every other thread that called the library
+  end. A sealed library leaves the address space of its key slab.
+- **`exit()`:** with a live shell it closes nothing, so the databases recover as after a crash.
+- **`fork()`:** a child must not use the shells of its parent and must not unload the library. It may create shells of its
+  own if no other thread of the parent was in a call at the fork.
+
 ### 3.4 AlienTouch Bridge (`touch.bridge.db.v1`)
 
 Both [`AlienDBBridge.swift`](../ext/db_mobile/ios/Sources/AlienDBMobile/AlienDBBridge.swift) and
@@ -532,6 +547,9 @@ All subsystem tests, native/Wasm32 conformance suites, POSIX fault-injection tes
     `profile_core_native`, `profile_search_native`, `profile_full_native`, R1 direct-handle shell, R2 POSIX
     `mmap` + VA-cap fallback + `AdmOpenOpts`, full storage-command pump, raw-exec safety guards, concurrent
     pthread callback quiescence fence, and fail-closed `unsupported-profile` rejection).
+  - [`c_core_reopen_suite.aln`](../tests/db_mobile/host/c_core_reopen_suite.aln) (`200` open and shutdown cycles in one
+    process with steady memory and threads, shells that overlap on three threads, new shells after an engine trap, forked
+    children, and library unload; all four profiles, sealed, and sealed under ASan).
   - [`web_sdk_runner_test.aln`](../tests/db_mobile/web_sdk_runner_test.aln): `38/38` live Wasm32 + OPFS SDK test suites
     covering concurrent close fencing, trap drain, durability-lost, checkpoint/reopen, two-replica sync convergence,
     end-to-end sealed DB lifecycle + >4 MiB sealed log reopen + trap-drain seal teardown + bidirectional sealed sync,

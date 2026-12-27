@@ -415,9 +415,7 @@ static void *db_thread_main(void *arg) {
     return NULL;
 }
 
-/* --------------------------------------------------------------------------
- * Section 8 memory and slot admission
- * -------------------------------------------------------------------------- */
+/* Section 8 memory and slot admission. */
 
 static int32_t admit_reserve(AdmShell *sh, uint32_t slots, uint64_t bytes, uint64_t jetsam_bytes, bool check_jetsam) {
     pthread_mutex_lock(&sh->adm_mu);
@@ -971,24 +969,33 @@ static int32_t engine_exec_and_read_impl(AdmShell *sh, AdmDbHandle *db, int64_t 
     return (int32_t)st;
 }
 
-/* --------------------------------------------------------------------------
- * Shell creation, destruction, and host queries
- * -------------------------------------------------------------------------- */
-
-static bool shell_init_sync(AdmShell *sh) {
-    int n = 0;
-    if (pthread_mutex_init(&sh->adm_mu, NULL) == 0 && ++n &&
-        pthread_cond_init(&sh->adm_cv, NULL) == 0 && ++n &&
-        pthread_mutex_init(&sh->call_mu, NULL) == 0 && ++n &&
-        pthread_mutex_init(&sh->q_mu, NULL) == 0 && ++n &&
-        pthread_cond_init(&sh->q_cv_req, NULL) == 0 && ++n &&
-        pthread_cond_init(&sh->q_cv_rep, NULL) == 0) return true;
-    if (n >= 5) pthread_cond_destroy(&sh->q_cv_req);
-    if (n >= 4) pthread_mutex_destroy(&sh->q_mu);
-    if (n >= 3) pthread_mutex_destroy(&sh->call_mu);
-    if (n >= 2) pthread_cond_destroy(&sh->adm_cv);
-    if (n >= 1) pthread_mutex_destroy(&sh->adm_mu);
+/* Initialize the mutexes and conditions, or destroy them. True iff all are initialized. */
+static bool shell_sync(AdmShell *sh, bool start) {
+    pthread_mutex_t *mu[] = { &sh->adm_mu, &sh->call_mu, &sh->q_mu };
+    pthread_cond_t *cv[] = { &sh->adm_cv, &sh->q_cv_req, &sh->q_cv_rep };
+    int m = start ? 0 : 3, c = m;
+    while (start && m < 3 && pthread_mutex_init(mu[m], NULL) == 0) m++;
+    while (start && m == 3 && c < 3 && pthread_cond_init(cv[c], NULL) == 0) c++;
+    if (start && c == 3) return true;
+    while (c > 0) pthread_cond_destroy(cv[--c]);
+    while (m > 0) pthread_mutex_destroy(mu[--m]);
     return false;
+}
+
+/* A runtime never starts again once shut down, so all outlive the last shell. They end on unload, as their TLS keys name
+ * destructors in this code, but not in a forked child (its copy of a runtime lock may stay held) or while a shell lives.
+ * This thread may be attached. */
+static pid_t adm_pid;
+static _Atomic int adm_shells;
+__attribute__((constructor)) static void adm_load(void) { adm_pid = getpid(); }
+__attribute__((destructor)) static void adm_unload(void) {
+    if (adm_pid != getpid() || adm_shells) return;
+#ifndef ADM_NO_NATIVE_ENGINE
+    (void)alien_lib_thread_detach(); (void)alien_lib_shutdown();
+#endif
+#ifdef ADM_HAS_SEAL
+    (void)adm_seal_alien_lib_thread_detach(); (void)adm_seal_alien_lib_shutdown();
+#endif
 }
 
 static int32_t shell_create_internal(const AdmConfig *cfg, const AdmEngineOps *ops,
@@ -1011,7 +1018,7 @@ static int32_t shell_create_internal(const AdmConfig *cfg, const AdmEngineOps *o
     if (ops != NULL) { sh->ops = *ops; atomic_init(&sh->mmap_enabled, false); }
     else {
 #ifndef ADM_NO_NATIVE_ENGINE
-        sh->ops = (AdmEngineOps){ alien_lib_init, alien_lib_thread_detach, alien_lib_shutdown, alien_last_error, adm_profile_level, adm_serve_loop };
+        sh->ops = (AdmEngineOps){ alien_lib_init, alien_lib_thread_detach, NULL, alien_last_error, adm_profile_level, adm_serve_loop };
         sh->r1_open = adm_open_r1; sh->r1_step = adm_step_r1; sh->r1_read = adm_read_r1;
         sh->r1_exec_into = adm_exec_into_r1; sh->r1_get_pk = adm_get_r1; sh->r1_range_pk = adm_range_r1;
         sh->r1_load_ext = adm_load_ext_r1; sh->r1_ckpt_attach_ext = adm_ckpt_attach_ext_r1;
@@ -1024,35 +1031,35 @@ static int32_t shell_create_internal(const AdmConfig *cfg, const AdmEngineOps *o
         (void)direct_caller; adm_store_destroy(&sh->store); free(sh); return ADM_ERR_UNSUPPORTED_PLATFORM;
 #endif
     }
-    if (!shell_init_sync(sh)) { adm_store_destroy(&sh->store); free(sh); return ADM_ERR_IO; }
-    if (sh->ops.lib_init != NULL) { if (sh->ops.lib_init() != 0) { (void)adm_shell_destroy(sh); return ADM_ERR_IO; } sh->lib_inited = true; }
+    if (!shell_sync(sh, true)) { adm_store_destroy(&sh->store); free(sh); return ADM_ERR_IO; }
+    adm_shells++;
+    if (sh->ops.lib_init != NULL && sh->ops.lib_init() != 0) goto fail;
+    sh->lib_inited = sh->ops.lib_init != NULL;
 #ifdef ADM_HAS_SEAL
     sh->seal_ops = (AdmSealOps){
-        adm_seal_alien_lib_init, adm_seal_alien_lib_thread_detach, adm_seal_alien_lib_shutdown, adm_seal_alien_last_error,
+        adm_seal_alien_lib_init, adm_seal_alien_lib_thread_detach, NULL, adm_seal_alien_last_error,
         adm_seal_is_sealed_manifest, adm_seal_is_sealed_magic, adm_seal_keyring_open, adm_seal_keyring_close,
         adm_seal_manifest_seal, adm_seal_manifest_select_open, adm_seal_segment_seal, adm_seal_segment_open,
         adm_seal_log_header_seal, adm_seal_log_header_open, adm_seal_log_frame_seal, adm_seal_log_frame_open,
         adm_seal_log_unseal, adm_seal_sync_seal, adm_seal_sync_open
     };
     sh->has_seal_ops = true;
-    if (sh->seal_ops.lib_init != NULL) { if (sh->seal_ops.lib_init() != 0) { (void)adm_shell_destroy(sh); return ADM_ERR_IO; } sh->seal_lib_inited = true; }
+    if (adm_seal_alien_lib_init() != 0) goto fail;
+    sh->seal_lib_inited = true;
 #endif
+    /* While any thread has a pending engine error, this call attaches the caller, which only a direct shell wants. */
+    sh->cached_profile_level = (sh->ops.profile_level != NULL) ? (int32_t)sh->ops.profile_level() : -1;
+    if (!sh->direct_caller_mode && sh->ops.thread_detach != NULL) (void)sh->ops.thread_detach();
     if (sh->direct_caller_mode || sh->use_r1_direct || sh->ops.serve_loop != NULL) {
-        sh->cached_profile_level = (sh->ops.profile_level != NULL) ? (int32_t)sh->ops.profile_level() : -1;
         atomic_init(&sh->r1_req, 0u); atomic_init(&sh->r1_rep, 0u); atomic_init(&sh->r1_dead, 0u);
-        if (sh->direct_caller_mode) {
-            if (sh->r1_open != NULL && sh->r1_close != NULL) { int64_t wh = sh->r1_open(); if (wh > 0) (void)sh->r1_close(wh); }
-            sh->thread_running = true;
-        } else {
-            pthread_mutex_lock(&sh->q_mu); sh->thread_running = true; pthread_mutex_unlock(&sh->q_mu);
-            if (pthread_create(&sh->db_thread, NULL, db_thread_main, sh) != 0) {
-                pthread_mutex_lock(&sh->q_mu); sh->thread_running = false; atomic_store_explicit(&sh->r1_dead, 1u, memory_order_release);
-                pthread_mutex_unlock(&sh->q_mu); (void)adm_shell_destroy(sh); return ADM_ERR_IO;
-            }
-        }
+        sh->thread_running = true;
+        if (sh->direct_caller_mode) { int64_t wh = sh->r1_open(); if (wh > 0) (void)sh->r1_close(wh); }
+        else if (pthread_create(&sh->db_thread, NULL, db_thread_main, sh) != 0) goto fail;
         sh->thread_started = true;
     }
     *out_shell = sh; return ADM_OK;
+fail:
+    (void)adm_shell_destroy(sh); return ADM_ERR_IO;
 }
 
 int32_t adm_shell_create_with_ops(const AdmConfig *cfg, const AdmEngineOps *ops, AdmShell **out_shell) { return shell_create_internal(cfg, ops, false, out_shell); }
@@ -1068,14 +1075,10 @@ int32_t adm_shell_set_seal_ops(AdmShell *shell, const AdmSealOps *s) {
     if (adm_s_ptr_table_op((uint8_t *)shell->live_dbs, (int64_t)sizeof(shell->live_dbs), 0, 0) != 0) {
         pthread_mutex_unlock(&shell->adm_mu); return ADM_ERR_BUSY;
     }
-    AdmSealOps prev_ops = shell->seal_ops;
-    bool prev_inited = shell->seal_lib_inited, new_inited = false;
-    if (s->lib_init != NULL) {
-        if (s->lib_init() != 0) { pthread_mutex_unlock(&shell->adm_mu); return ADM_ERR_IO; }
-        new_inited = true;
-    }
-    if (prev_inited && prev_ops.lib_shutdown != NULL && prev_ops.lib_shutdown != s->lib_shutdown) (void)prev_ops.lib_shutdown();
-    shell->seal_ops = *s; shell->has_seal_ops = true; shell->seal_lib_inited = new_inited; shell->seal_trapped = false;
+    if (s->lib_init != NULL && s->lib_init() != 0) { pthread_mutex_unlock(&shell->adm_mu); return ADM_ERR_IO; }
+    int32_t (*prev)(void) = shell->seal_lib_inited ? shell->seal_ops.lib_shutdown : NULL;
+    if (prev != NULL && prev != s->lib_shutdown) (void)prev();
+    shell->seal_ops = *s; shell->has_seal_ops = true; shell->seal_lib_inited = s->lib_init != NULL; shell->seal_trapped = false;
     pthread_mutex_unlock(&shell->adm_mu);
     return ADM_OK;
 }
@@ -1094,29 +1097,20 @@ int32_t adm_shell_destroy(AdmShell *shell) {
         pthread_mutex_lock(&shell->q_mu);
         bool can_shut = shell->thread_running && !shell->trapped;
         pthread_mutex_unlock(&shell->q_mu);
-        if (can_shut) {
-            int32_t sht = shell_call_cmd(shell, ADM_CMD_SHUTDOWN, 0, NULL, 0, NULL);
-            if (sht != ADM_OK) err = sht;
-        }
+        if (can_shut) err = shell_call_cmd(shell, ADM_CMD_SHUTDOWN, 0, NULL, 0, NULL);
         pthread_join(shell->db_thread, NULL);
-        shell->thread_started = false;
-    } else if (shell->direct_caller_mode) {
-        shell->thread_running = shell->thread_started = false;
     }
+    /* The thread stays attached while another direct shell has open handles. */
     if (shell->seal_lib_inited) {
-        if (shell->direct_caller_mode && shell->seal_ops.thread_detach != NULL && shell->seal_ops.thread_detach() != 0) err = ADM_ERR_IO;
+        if (shell->direct_caller_mode && shell->seal_ops.thread_detach != NULL) (void)shell->seal_ops.thread_detach();
         if (shell->seal_ops.lib_shutdown != NULL && shell->seal_ops.lib_shutdown() != 0) err = ADM_ERR_IO;
-        shell->seal_lib_inited = false;
     }
     if (shell->lib_inited) {
-        if (shell->ops.thread_detach != NULL && shell->ops.thread_detach() != 0) err = ADM_ERR_IO;
+        if (shell->ops.thread_detach != NULL) (void)shell->ops.thread_detach();
         if (shell->ops.lib_shutdown != NULL && shell->ops.lib_shutdown() != 0) err = ADM_ERR_IO;
-        shell->lib_inited = false;
     }
-    pthread_cond_destroy(&shell->q_cv_rep); pthread_cond_destroy(&shell->q_cv_req);
-    pthread_mutex_destroy(&shell->q_mu); pthread_mutex_destroy(&shell->call_mu);
-    pthread_cond_destroy(&shell->adm_cv); pthread_mutex_destroy(&shell->adm_mu);
-    adm_store_destroy(&shell->store); free(shell);
+    (void)shell_sync(shell, false);
+    adm_store_destroy(&shell->store); free(shell); adm_shells--;
     return err;
 }
 
@@ -1134,20 +1128,15 @@ int32_t adm_shell_boot_id(const AdmShell *shell, char *out_buf, size_t cap, int3
     *out_known = adm_store_boot_id(&shell->store, out_buf, cap) ? 1 : 0; return ADM_OK;
 }
 AdmStore *adm_shell_store(AdmShell *shell) { return (shell != NULL) ? &shell->store : NULL; }
-uint64_t adm_shell_reserved_bytes(const AdmShell *shell) {
+static uint64_t shell_reserved(const AdmShell *shell, bool bytes) {
     if (shell == NULL) return 0u;
     AdmShell *msh = (AdmShell *)(uintptr_t)shell; pthread_mutex_lock(&msh->adm_mu);
-    uint64_t v = msh->reserved_bytes; pthread_mutex_unlock(&msh->adm_mu); return v;
+    uint64_t v = bytes ? msh->reserved_bytes : msh->reserved_slots; pthread_mutex_unlock(&msh->adm_mu); return v;
 }
-uint32_t adm_shell_reserved_slots(const AdmShell *shell) {
-    if (shell == NULL) return 0u;
-    AdmShell *msh = (AdmShell *)(uintptr_t)shell; pthread_mutex_lock(&msh->adm_mu);
-    uint32_t v = msh->reserved_slots; pthread_mutex_unlock(&msh->adm_mu); return v;
-}
+uint64_t adm_shell_reserved_bytes(const AdmShell *shell) { return shell_reserved(shell, true); }
+uint32_t adm_shell_reserved_slots(const AdmShell *shell) { return (uint32_t)shell_reserved(shell, false); }
 
-/* --------------------------------------------------------------------------
- * ADME v1 seal helpers (opt-in via AdmSealOps / -DADM_HAS_SEAL)
- * -------------------------------------------------------------------------- */
+/* ADME v1 seal helpers (opt-in via AdmSealOps / -DADM_HAS_SEAL). */
 
 _Static_assert(sizeof(void *) == 8u && sizeof(long) == 8u &&
                _Generic(((AdmMappedSegEntry *)0)->sid, int64_t: 1, default: 0) == 1 &&
@@ -2165,7 +2154,7 @@ static int32_t adm_db_open_impl(AdmShell *shell, const char *db_name, int32_t re
     if (st != ADM_OK || eh < 1) return open_teardown_db(db, (st != ADM_OK) ? st : map_abi_error(eh), false);
 
     bool direct = shell->use_r1_direct;
-    int32_t profile = shell->cached_profile_level >= 0 ? shell->cached_profile_level : adm_db_profile_level(shell);
+    int32_t profile = shell->cached_profile_level;
     if (profile >= 3 && (!direct || shell->r1_vec_bind_inc)) {
         int64_t brc = 0, tag = (int64_t)db->db_incarnation_tag;
         st = direct ? shell_call_ext(shell, ext_cb_vec_bind_inc, &(ExtVecBindArg){ eh, tag }, &brc)
@@ -3333,9 +3322,7 @@ int32_t adm_db_destroy(AdmShell *shell, const char *db_name) {
     return st;
 }
 
-int32_t adm_db_profile_level(const AdmShell *shell) {
-    return (shell == NULL || shell->ops.profile_level == NULL) ? -1 : (int32_t)shell->ops.profile_level();
-}
+int32_t adm_db_profile_level(const AdmShell *shell) { return shell == NULL ? -1 : shell->cached_profile_level; }
 
 AdmStoreHandle *adm_db_store_handle(AdmDbHandle *h) { return (h != NULL) ? &h->store_h : NULL; }
 
@@ -3347,9 +3334,7 @@ int32_t adm_bridge_emit_hint(const char *store_id, const char *query_tag, uint64
     return ADM_OK;
 }
 
-/* --------------------------------------------------------------------------
- * Standalone ADMH v1 Host Vector Lifecycle APIs (Addendum section 2.5)
- * -------------------------------------------------------------------------- */
+/* Standalone ADMH v1 Host Vector Lifecycle APIs (Addendum section 2.5). */
 
 /* Poison handle on malformed/undecodable post-commit receipt so committed backings are never
  * revoked while still referenced by the engine; adm_db_close tears down engine first (Opus M2; Sol #3). */
@@ -3471,7 +3456,7 @@ static int64_t ext_cb_vec_export(AdmShell *sh, void *varg) {
 static int32_t db_vec_lock_preflight(AdmDbHandle *h, bool materialize, bool reject_sealed) {
     AdmShell *sh = h->shell;
     if (!shell_check_direct_owner(sh)) return ADM_ERR_LOCKED;
-    if (sh->ops.profile_level == NULL || sh->ops.profile_level() < 3) return ADM_ERR_UNSUPPORTED_PROFILE;
+    if (sh->cached_profile_level < 3) return ADM_ERR_UNSUPPORTED_PROFILE;
     pthread_mutex_lock(&h->op_mu);
     int32_t st = (int32_t)adm_s_live(atomic_load_explicit(&h->state, memory_order_acquire), sh->thread_started,
                                      h->engine_handle, h->vec_api_supported, reject_sealed && h->sealed);
