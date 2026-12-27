@@ -12,14 +12,16 @@
 (import os_snapshot :as snap)
 (import os_capstone_demo :as cap)
 
-;; Find a usable `node` executable on PATH or standard directories, or return nil.
-(def- find-node () -> (? str) !exec
-  (let ((r (sh/exec-cmd (list "/bin/sh" "-c" "command -v node 2>/dev/null || true") "")))
-    (if (and (fx= (at r 0) 0) (fx> (len (at r 1)) 0))
-      (let* ((s (at r 1))
-             (n (len s)))
-        (if (and (fx> n 0) (fx= (at s (fx- n 1)) 10)) (sub s 0 (fx- n 1)) s))
-      nil)))
+;; Absolute path of the Node that NODE_BIN names, else of the first one on PATH, or nil. An exported shell function
+;; called node is ignored, and a NODE_BIN that cannot run is an error, not a reason to test another Node.
+(def- find-node () -> (? str) (!fs-ro !exec)
+  (let* ((named (or (sh/getenv "NODE_BIN") ""))
+         (probe "unset -f node command printf; p=$(command -v node) && printf %s \"$p\"")
+         (path (if (equal named "") (at (sh/exec-cmd (list "/bin/sh" "-c" probe) "") 1) named)))
+    (cond
+      ((and (string-eq-at path 0 "/") (sh/file-p path) (sh/exec-p path)) path)
+      ((equal named "") nil)
+      (t (error (cat "NODE_BIN must name an executable at an absolute path: " named))))))
 
 ;; Exercise the live Wasm wire boundary with malformed, truncated, over-limit and valid requests.
 (def- node-wire-cases () -> str
@@ -1079,8 +1081,8 @@
   (print "[PASS] os_json_lite diff + V2.1 vTPM + C-PQ1 NEG-13 state-machines (pos/neg) + Neon M4 + shell contracts")
   (let* ((script (sh/getenv-or "ALIEN_SCRIPT_PATH" ""))
          (root (if (equal script "") "." (sh/dirname (sh/dirname (sh/dirname (sh/abs-path script))))))
-         (work (sh/mktemp-dir "alien-os-wasm-test"))
-         (node-bin (find-node)))
+         (node-bin (find-node))
+         (work (sh/mktemp-dir "alien-os-wasm-test")))
     (if (null work)
       (progn (print-err "FAIL: mktemp-dir failed") 1)
       (let* ((dist (cat work "/dist"))

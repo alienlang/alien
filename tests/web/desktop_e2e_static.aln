@@ -134,6 +134,21 @@
            (to-bin (or to-opt "")))
       (sh/exec-cmd (append (list to-bin "-k" "5" secs) argv) "")))
 
+  ;; Seconds allowed for publish_pages.aln --out-dir, which builds every desktop Wasm module again. That takes about 40 s
+  ;; on an idle host and several times as long on a busy one, so this only catches a hang.
+  (def- PUBLISH_BUILD_SECS () -> str "600")
+
+  ;; Failure text for a bounded command that must exit 0. A command stopped at its deadline may print nothing, so name
+  ;; the deadline. SIGKILL comes from timeout -k when SIGTERM did not end the command, or from outside.
+  (def- bounded-failure ((what str) (r (vec any)) (secs str)) -> str
+    (cat what
+         (cond
+           ((fx= (at r 0) 124) (cat " timed out after " secs " s"))
+           ((fx= (at r 0) 137)
+            (cat " killed by SIGKILL (rc=137; timeout after " secs " s + -k 5, or external kill such as OOM)"))
+           (t (cat " failed (rc=" (str (at r 0)) ")")))
+         ": " (at r 1) "\n" (at r 2)))
+
   ;; True when exit code rc is a clean script rejection (1..123; rejects 0, timeout 124/125/126/127, and >=128 signals).
   (def- rc-rejected-p ((rc i64)) -> bool (and (fx>= rc 1) (fx<= rc 123)))
 
@@ -621,8 +636,9 @@
       (lambda ((tmp-dir str)) -> bool
         (let* ((runner (sh/path-join root "build/alien-run"))
                (script (sh/path-join root "examples/alien_os/desktop/publish_pages.aln"))
-               (r-out (exec-bounded (list runner "--lib-dir" (sh/path-join root "lib") script "--out-dir" tmp-dir) "120"))
-               (_c0 (chk (fx= (at r-out 0) 0) (cat "publish_pages --out-dir failed: " (at r-out 1) "\n" (at r-out 2))))
+               (r-out (exec-bounded (list runner "--lib-dir" (sh/path-join root "lib") script "--out-dir" tmp-dir)
+                                    (PUBLISH_BUILD_SECS)))
+               (_c0 (chk (fx= (at r-out 0) 0) (bounded-failure "publish_pages --out-dir" r-out (PUBLISH_BUILD_SECS))))
                (pages-raw (read-file (sh/path-join tmp-dir "pages_sha256.json")))
                (pages-sha (s/bytes-to-hex (sha256 pages-raw)))
                (orig-dman (read-file (sh/path-join tmp-dir "desktop_manifest.json")))
