@@ -284,6 +284,18 @@
              (fx= (funcall hit-id (wr/router-match-with-head rm "HEAD" "/ping")) 100)
              (fx= (funcall hit-id (wr/router-match-with-head rm "HEAD" "/kv/42")) 102)
              (funcall is-404 (wr/router-match-with-head rm "HEAD" "/kv/42/"))
+             ;; An explicit HEAD trie gets the same canonical-path gate as GET fallback.
+             (let ((rh (match (wr/router-build
+                               (list (wr/make-routespec "HEAD" "/h/:s<str>" 301)
+                                     (wr/make-routespec "HEAD" "/w/*rest" 302)))
+                         ((res/Ok r) r) ((res/Err _) (error "rh")))))
+               (and (fx= (funcall hit-id (wr/router-match-with-head rh "HEAD" "/h/x")) 301)
+                    (fx= (funcall hit-id (wr/router-match-with-head rh "HEAD" "/w/a/b")) 302)
+                    (funcall is-404 (wr/router-match-with-head rh "HEAD" "/h//x"))
+                    (funcall is-404 (wr/router-match-with-head rh "HEAD" "/h/./x"))
+                    (funcall is-404 (wr/router-match-with-head rh "HEAD" "/w/a//b"))
+                    (funcall is-404 (wr/router-match-with-head rh "HEAD" "/w/a/../b"))
+                    (funcall is-404 (wr/router-match-with-head rh "HEAD" "/w/a/b/"))))
              (funcall is-404 (wr/router-match-with-head rg "GET" "/membr/abc/posts/x"))
              (equal (funcall allow-str (wr/router-match-with-head rg "POST" "/kv/42")) "GET")))
       ;; M1 regression: static GET route >= 4096 B must still count in first-byte collision checks.
@@ -498,6 +510,10 @@
                    ((res/Ok tk) tk) ((res/Err _) "")))
          (prof (mw/make-jwtprofile (mw/PinHs256) jwt-key "alien" "web" 3600))
          (prof-wrong-alg (mw/make-jwtprofile (mw/PinHs512) jwt-key "alien" "web" 3600))
+         (sign (lambda ((c str)) -> str (match (webauth/jwt-sign-hs256 jwt-key c) ((res/Ok tk) tk) ((res/Err _) ""))))
+         (tok-early (funcall sign "{\"iss\":\"alien\",\"aud\":\"web\",\"sub\":\"alice\",\"iat\":10,\"exp\":2000}"))
+         (tok-nbf (funcall sign "{\"iss\":\"alien\",\"aud\":\"web\",\"sub\":\"alice\",\"iat\":10,\"nbf\":1600,\"exp\":2000}"))
+         (tok-noexp (funcall sign "{\"iss\":\"alien\",\"aud\":\"web\",\"sub\":\"alice\",\"iat\":10}"))
          (jwt-h (funcall (mw/mw-jwt-auth prof (lambda ((_s str) (_r wt/WebReq)) -> bool t)) base-h))
          (cors-ok-cfg (match (mw/cors-cfg-build (list "https://app.example.com") "GET, POST" "content-type" t 60)
                         ((res/Ok c) c) ((res/Err _) (error "cors-ok-cfg"))))
@@ -555,7 +571,11 @@
          (chk "jwt-pinned-hs256-ok" (match (mw/jwt-profile-verify prof tok-ok 1500) ((res/Ok s) (equal s "alice")) (_ nil)))
          (chk "jwt-zero-clock-fail-closed" (match (mw/jwt-profile-verify prof tok-ok 0) ((res/Err _) t) (_ nil)))
          (chk "jwt-expired-rejected" (match (mw/jwt-profile-verify prof tok-ok 2500) ((res/Err _) t) (_ nil)))
-         (chk "jwt-pinned-wrong-alg-rej" (match (mw/jwt-profile-verify prof-wrong-alg tok-ok 1500) ((res/Err _) t) (_ nil))))))
+         (chk "jwt-pinned-wrong-alg-rej" (match (mw/jwt-profile-verify prof-wrong-alg tok-ok 1500) ((res/Err _) t) (_ nil)))
+         (chk "jwt-profile-nonpositive-clock" (and (match (mw/jwt-profile-verify prof tok-early 0) ((res/Err _) t) (_ nil))
+                                                    (match (mw/jwt-profile-verify prof tok-early -5) ((res/Err _) t) (_ nil))))
+         (chk "jwt-profile-future-nbf" (match (mw/jwt-profile-verify prof tok-nbf 1500) ((res/Err _) t) (_ nil)))
+         (chk "jwt-profile-missing-exp" (match (mw/jwt-profile-verify prof tok-noexp 1500) ((res/Err _) t) (_ nil))))))
 
 ;; Build a string repeating piece n times.
 (def- rep-str ((piece str) (n i64)) -> str

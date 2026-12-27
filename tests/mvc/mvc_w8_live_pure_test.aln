@@ -65,7 +65,8 @@
         (cons 'div "<h2><em><ul><li>x</li></ul></em></h2>") (cons 'div "<a href=\"/a\"><span><a href=\"/b\">x</a></span></a>")
         (cons 'div "<button><span><a href=\"/b\">x</a></span></button>") (cons 'div "<form><div><fieldset><form>x</form></fieldset></div></form>")
         (cons 'p "<div>x</div>") (cons 'a "<span><a href=\"/x\">y</a></span>") (cons 'button "<button>x</button>")
-        (cons 'div "<table><tr><td>x</td></tr></table>") (cons 'div "<table>x<tbody></tbody></table>") (cons 'tr "stray<td>x</td>")
+        (cons 'div "<table><tr><td>x</td></tr></table>") (cons 'div "<table><div>x</div></table>")
+        (cons 'div "<select><div>x</div></select>") (cons 'div "<table>x<tbody></tbody></table>") (cons 'tr "stray<td>x</td>")
         (cons 'div "<select><option>a</option>b</select>") (cons 'div "<div id=\"u-lv-x\">y</div>") (cons 'div "<div id=\"note\">y</div>")
         (cons 'div "<span name=\"u-x\">y</span>") (cons 'div "<input name=\"title\">") (cons 'div "<input name=\"u-lv-x\">")
         (cons 'div "<label for=\"title\">x</label>") (cons 'div "<label for=\"u-lv-k\">x</label>") (cons 'div "<div for=\"u-x\">y</div>")
@@ -153,7 +154,7 @@
        (chk "LFlag autofocus refused as by the client" (and (not (lc/live-attr-ok-p 'input (lc/LFlag 'autofocus t))) (not (lc/live-raw-attr-ok-p 'input "autofocus" "" t))))
        (chk "structural raw attrs enforce u-lv- key grammar and framework data-lv- set"
          (and (lc/live-raw-attr-ok-p 'div "id" "u-lv--top" t) (lc/live-raw-attr-ok-p 'div "id" "u-lv-row_1" t)
-              (not (lc/live-raw-attr-ok-p 'div "id" "u-lv-BAD!" t)) (not (lc/live-raw-attr-ok-p 'div "id" "u-lv-" t))
+              (not (lc/live-raw-attr-ok-p 'div "id" "u-lv-BAD!" t)) (not (lc/live-raw-attr-ok-p 'div "id" "12345row_1" t)) (not (lc/live-raw-attr-ok-p 'div "id" "u-lv-" t))
               (lc/live-raw-attr-ok-p 'div "data-lv-click" "add" t) (lc/live-raw-attr-ok-p 'div "data-lv-f-item-id" "1" t)
               (not (lc/live-raw-attr-ok-p 'div "data-lv-evil" "x" t)) (not (lc/live-raw-attr-ok-p 'div "data-lv-f-1bad" "x" t))))
        (chk "LFlag and LOn and LField" (and (lc/live-attr-ok-p 'input (lc/LFlag 'disabled t)) (not (lc/live-attr-ok-p 'div (lc/LAttr 'disabled "")))
@@ -237,6 +238,12 @@
          (chk "429 retry-after keeps queue locked" (has-p (lc/live-client-ev-js) "s==429)return bz=1,setTimeout(()=>(bz=0,pu()),1e3*(+j||1))"))
          (chk "503 and error backoff keeps queue locked"
            (has-p (lc/live-client-ev-js) "x.u=1;++x.n<3?(bz=1,setTimeout(()=>(bz=0,pu()),W*x.n)):(bz=0,dr(),pu())"))
+         ;; A retry keeps the first body, and a conflict after an unknown outcome drops the action and resyncs
+         ;; instead of sending it again with a new sequence.
+         (chk "a retry keeps its first body" (has-p (lc/live-client-ev-js) "x.b=x.b||bd(x)"))
+         (chk "an unknown outcome is not replayed"
+           (and (has-p (lc/live-client-ev-js) "s==409)x.u||x.r?dr():(L.s(+j.ev),x.r=1,x.b=bd(x))")
+                (has-p (lc/live-client-ev-js) "dr=()=>{q.shift();L.y()}")))
          (chk "client child table" (has-p js "CP=/^(t(body|head|foot)>tr|tr>t[dh]|table>t(body|head|foot)|[uo]l>li|select>option|dl>d[td])$/"))
          (chk "client asset caps" (and (fx<= (len js) 4096) (fx<= (len (lc/live-client-ev-js)) 2048)))
          (chk "one inert template parse site" (and (fx= (count-of js "innerHTML" 0 0) 1)
@@ -734,7 +741,7 @@
            (let ((anon-ch (lc/live-channel key "todolive" inst 0 "sid-1"))
                  (empty-ch (lc/live-channel key "todolive" inst 0 "")))
              (not (or (funcall ok anon-ch -1 "sid-1") (funcall ok empty-ch 0 "")))))
-         (chk "channel binds the incarnation" (not (funcall ok (cat "lv:todolive:0123456789abcdee:" (sub ch 30 (len ch))) 7 "sid-1")))
+         (chk "channel binds the incarnation" (not (funcall ok (cat "lv:todolive:0123456789abcdee:" (sub ch 29 (len ch))) 7 "sid-1")))
          (chk "channel binds the mount" (not (funcall ok (cat "lv:todolivx:" (sub ch 12 (len ch))) 7 "sid-1")))
          (chk "malformed channels refused" (not (or (funcall ok "lv:x" 7 "sid-1") (funcall ok "board" 7 "sid-1") (funcall ok (cat ch "0") 7 "sid-1"))))
          (chk "GCRA burst then 429" (and (fx> t2 t1) (match (lc/live-gcra gp t2 1000000000) ((res/Err (lc/LiveErrRate s)) (fx>= s 1)) (_ nil))))

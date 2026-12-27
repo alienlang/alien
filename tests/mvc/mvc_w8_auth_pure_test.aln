@@ -845,6 +845,13 @@
       (and (ok-p (ao/oidc-callback-check p-pub "code=abc123&state=state-0123456789abcdef" fl-ok))
            (equal (ao/oidc-callback-check p-pub "code=abc123&state=state-0123456789abcdef" fl-bad)
                   (res/Err "oidc: provider mismatch"))))
+    ;; A present iss must name this provider exactly; the matching issuer still passes.
+    (chk "oidc callback iss must match"
+      (and (ok-p (ao/oidc-callback-check p-pub
+                   "code=abc123&state=state-0123456789abcdef&iss=https%3A%2F%2Fidp.example" fl-ok))
+           (match (ao/oidc-callback-check p-pub
+                    "code=abc123&state=state-0123456789abcdef&iss=https%3A%2F%2Fother.example" fl-ok)
+                  ((res/Err _) t) (_ nil))))
     (chk "w16 oidc-token-request accepts valid code+verifier and rejects bad inputs with exact errors"
       (and (ok-p (ao/oidc-token-request p-pub "code1" ver))
            (ok-p (ao/oidc-token-request p-pub (fill 97 4096) ver))

@@ -213,7 +213,7 @@
     (check "paths that no request has" (and (safe (ask "GET" "/a.js?x" nil) 400) (safe (ask "GET" "/a.js#x" nil) 400)
                                             (safe (ask "GET" "/../a.js" nil) 400) (safe (ask "GET" "/a\\b" nil) 400)
                                             (safe (ask "GET" "a.js" nil) 400)
-                                            (safe (ask "GET" (cat "/a" (bytes-byte 0)) nil) 400)))
+                                            (safe (ask "GET" (cat "/a" (bytes-byte 0)) nil) 400) (safe (ask "GET" (cat "/a" (bytes-byte 127) ".js") nil) 400)))
     (check "pages and the script of a service worker are asked for each time"
       (and (equal (header (ask "GET" "/" nil) "cache-control") "no-cache")
            (equal (header (ask "GET" "/index.html" nil) "cache-control") "no-cache")
@@ -223,6 +223,8 @@
       (and (equal (sb/static-bundle-cache-control-for-path "/A.WebManifest") "no-cache")
            (equal (sb/static-bundle-cache-control-for-path "/v/1/A.HTML") "no-cache")
            (equal (sb/static-bundle-cache-control-for-path "/v/1/A.Htm") "no-cache")
+           (equal (sb/static-bundle-cache-control-for-path "/v/1/__SW_STATE.JSON") "no-cache")
+           (equal (sb/static-bundle-cache-control-for-path "/x/__sw_state.json") "no-cache")
            (equal (sb/static-bundle-mime-for-path "/A.HTML") (sb/static-bundle-mime-for-path "/a.html"))
            (equal (sb/static-bundle-mime-for-path "/A.SVG") "image/svg+xml")
            (equal (sb/static-bundle-mime-for-path "/A.Wasm") "application/wasm")))

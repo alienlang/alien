@@ -117,7 +117,9 @@
                (list (cons "Authorization" "Bearer tok") (cons "Cookie" "sid=1") (cons "Accept" "application/json")
                      (cons "User-Agent" "my-ua") (cons "X-Custom" "v") (cons "Content-Type" "application/json")
                      (cons "Content-Encoding" "gzip") (cons "Content-Digest" "sha-256=:x:")
-                     (cons "Expect" "100-continue") (cons "Tracestate" "k=v"))
+                     (cons "Expect" "100-continue") (cons "Content-Language" "en")
+                     (cons "Content-Location" "/x") (cons "Repr-Digest" "sha-256=:x:")
+                     (cons "Digest" "sha-256=x") (cons "Tracestate" "k=v"))
                "{\"a\":1}" nil "s1" "cred1"))))
     ;; Non-redirect status returns RedirectNone.
     (chk "status-200-none" (match (cc/client-redirect-next p h0 200 (list (cons "Location" "/next"))) ((cc/RedirectNone) t) (_ nil)))
@@ -148,6 +150,12 @@
        (chk "same-302-drops-ce" (not (hdr-has (cc/clienthopreq-headers h1) "content-encoding")))
        (chk "same-302-drops-cd" (not (hdr-has (cc/clienthopreq-headers h1) "content-digest")))
        (chk "same-302-drops-expect" (not (hdr-has (cc/clienthopreq-headers h1) "expect")))
+       (chk "same-302-drops-every-body-header"
+         (let ((hs (cc/clienthopreq-headers h1)))
+           (and (not (hdr-has hs "content-type")) (not (hdr-has hs "content-encoding"))
+                (not (hdr-has hs "content-language")) (not (hdr-has hs "content-location"))
+                (not (hdr-has hs "content-digest")) (not (hdr-has hs "repr-digest"))
+                (not (hdr-has hs "digest")) (not (hdr-has hs "expect")))))
        ;; Cross-origin hop 2 from h1 with #fragment strips fragment and sensitive headers, keeps accept.
        (match (cc/client-redirect-next p h1 302 (list (cons "Location" "https://b.example/final#anchor")))
          ((cc/RedirectFollow h2)
@@ -591,7 +599,17 @@
     (chk "a lease that has ended gets no connection" (null (hop (cdr (cc/gate-free st2 l1 1 t)) l1 2)))
     (chk "an old report does not free a later connection" (null (hop (cdr c) (car c) 1)))
     (chk "the report of that connection frees it"
-      (let* ((s6 (cdr (cc/gate-hop-done (cdr c) l1 2 2 1 (cc/BrSuccess) 1003)))) (not (null (hop s6 (car c) 1)))))))
+      (let* ((s6 (cdr (cc/gate-hop-done (cdr c) l1 2 2 1 (cc/BrSuccess) 1003)))) (not (null (hop s6 (car c) 1)))))
+    (let* ((s0 (cdr (cc/gate-free st2 l1 1 t)))
+           (a2 (cc/gate-assign-worker s0 1 11 0 9000)) (cur (car a2))
+           (s1 (or (hop (cdr a2) cur 1) (error "FAIL: current hop")))
+           (b2 (cc/gate-assign-worker s1 2 20 0 9000))
+           (s2 (or (hop (cdr b2) (car b2) 1) (error "FAIL: fill second")))
+           (c2 (cc/gate-assign-worker s2 3 30 0 9000))
+           (s3 (cdr (cc/gate-hop-done (cdr c2) l1 1 9 1 (cc/BrSuccess) 1004))))
+      (chk "old hop-done does not free current connection" (null (hop s3 (car c2) 1)))
+      (chk "current hop-done still frees it after old report"
+        (not (null (hop (cdr (cc/gate-hop-done s3 cur 1 1 1 (cc/BrSuccess) 1005)) (car c2) 1)))))))
 
 ;; Admit and release 70 distinct keys at ts to push idle heap size past idle-cap and trigger rebuild.
 (def- rewind-pump ((st cc/GateState) (l1 cc/ClientLease) (i i64) (ts i64)) -> cc/GateState

@@ -476,6 +476,11 @@
          (chk "sidecar-max-size clamps negative and saturates 61-bit overflow"
               (and (fx= (cs/sidecar-max-size -1000) 82)
                    (fx= (cs/sidecar-max-size 0) 82)
+                   (fx= (cs/sidecar-max-size 1) 89)
+                   (fx= (cs/sidecar-max-size 65535) 65623)
+                   (fx= (cs/sidecar-max-size 65536) 65630)
+                   (fx= (cs/sidecar-max-size 131070) 131164)
+                   (fx= (cs/sidecar-max-size 131071) 131171)
                    (fx= (cs/sidecar-max-size 1152921504606846950) 1152921504606846975)
                    (fx= (cs/sidecar-max-size 1152921504606846975) 1152921504606846975))))))
 

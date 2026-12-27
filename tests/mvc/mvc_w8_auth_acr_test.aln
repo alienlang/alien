@@ -98,6 +98,12 @@
     (match (af/auth-assurance-guard (appdeps-auth d) (appdeps-svc d) ctx)
       ((core/BeforeHalt r) r)
       ((core/BeforeContinue _) (ctrl/render-status 200 "secret"))))
+  (:action fresh ((ctx mvc/MvcCtx)) -> mvc/MvcResp (!io !actors !try !fs-ro)
+    (let* ((sid (match (core/rawparams-get-scalar (mvc/mvcctx-body-params ctx) "sid") ((res/Ok v) (or v "")) (_ "")))
+           (c1 (mvc/mvcctx-with-session ctx (mvc/make-sessiondata sid (int-param ctx "uid") (int-param ctx "epoch") 1900000000 (mvc/FlashNone) nil)))
+           (e0 (mvc/mvcctx-env c1))
+           (c2 (mvc/mvcctx-with-env c1 (wt/make-reqenv (int-param ctx "now") 1000 (wt/reqenv-nonce e0) t "" ""))))
+      (ctrl/render-status (if (af/auth-step-up-fresh-p (appdeps-auth d) (appdeps-svc d) c2 (int-param ctx "need")) 200 403) "fresh")))
   (:action role ((ctx mvc/MvcCtx)) -> mvc/MvcResp (!io !actors !try !fs-ro)
     (match (af/auth-set-role! (appdeps-auth d) (appdeps-svc d) ctx (int-param ctx "target") "admin")
       ((res/Ok c2) (mvc/make-mvcresp (wt/resp-json 200 "{\"ok\":true,\"rotated\":true}") (mvc/mvcctx-session c2) (mvc/FlashNone)))
@@ -127,6 +133,7 @@
   (:post "/signup" (AppCtrl signup) :as signup :format :json)
   (:get "/app/secret" (AppCtrl secret) :as secret :format :json)
   (:get "/auth/session-export" (AppCtrl secret) :as session-export :format :json)
+  (:post "/app/fresh" (AppCtrl fresh) :as fresh :format :json)
   (:post "/app/role" (AppCtrl role) :as role :format :json)
   (:get "/auth/session-ctx" (CtxAuthCtrl session) :as auth-session-ctx :format :json)
   (:get "/admin" (AuthAdmin index) :as admin-home))
@@ -1143,6 +1150,14 @@
         t
         (plan-has-sealed-pin-p (cdr ps) tid pk rv sealed)))))
 
+;; True iff ps has exactly this pin content.
+(def- plan-has-pin-p ((ps (list mf/PPre)) (tid i64) (pk i64) (ver i64) (col i64) (v dbt/DbVal)) -> bool
+  (and (not (null ps)) (or (let ((p (car ps))) (and (fx= (mf/ppre-tid p) tid) (fx= (mf/ppre-pk p) pk) (fx= (mf/ppre-ver p) ver) (fx= (mf/ppre-col p) col) (dbt/dbval-eq (mf/ppre-val p) v))) (plan-has-pin-p (cdr ps) tid pk ver col v))))
+
+;; Status of the freshness action for one session and clock.
+(def- fresh-call ((e Env) (br Br) (fsid str) (uid i64) (ep i64) (now i64) (need i64)) -> i64 (!io !actors !try !fs-ro !fs)
+  (st (post e br "/app/fresh" (cat "{\"sid\":\"" fsid "\",\"uid\":" (str uid) ",\"epoch\":" (str ep) ",\"now\":" (str now) ",\"need\":" (str need) "}"))))
+
 ;; Wave 18 hostile-input hardening for mvc.auth_session: 61-bit wraparound in st-sens-pins-of, binding/pk/sealed
 ;; re-check & pinning, anonymous/negative session & need guards, st-rand 1..256 bounds, st-new-chal empty/non-positive
 ;; expiry, st-fence empty sid, and st-consume-pinned negative clock rejection.
@@ -1196,6 +1211,32 @@
       (match (as/st-sens-pins-of s sd m-bad-bind 2 1800000000) ((res/Err st) (fx= st 403)) (_ nil)))
     (chk "w18 st-sens-pins-of rejects wrong pk (403)"
       (match (as/st-sens-pins-of s sd m-bad-pk 2 1800000000) ((res/Err st) (fx= st 403)) (_ nil)))
+    (chk "step-up level 1 is not enough for need 2"
+      (match (as/st-sens-pins-of s (mvc/make-sessiondata "w18-level1-sid" 42 1 1900000000 (mvc/FlashNone) nil) (must "level1" (as/st-begin s "stepup-ok" "w18-level1-sid" 42 1 ""
+               (lambda ((_p i64) (_r i64)) -> (res/Result str str) (res/Ok (ac/auth-factor-encode (ac/make-factor 'totp "" nil nil) 1))) 1800000100 (mf/plan-empty))) 2 1800000000) ((res/Err st) (fx= st 403)) (_ nil)))
+    (chk "step-up marker for another uid is refused"
+      (match (as/st-sens-pins-of s (mvc/make-sessiondata sid 43 1 1900000000 (mvc/FlashNone) nil) m 2 1800000000) ((res/Err st) (fx= st 403)) (_ nil)))
+    (chk "step-up marker for another epoch is refused"
+      (match (as/st-sens-pins-of s (mvc/make-sessiondata sid 42 2 1900000000 (mvc/FlashNone) nil) m 2 1800000000) ((res/Err st) (fx= st 403)) (_ nil)))
+    (chk "step-up plan carries bind, sealed, epoch and slot pins"
+      (match pins-ok ((res/Ok pf) (let ((ps (mf/plan-pre (car pf))) (b (as/authstore-base s)))
+        (and (plan-has-pin-p ps (fx+ b (mf/T-CHAL)) (mf/chalobs-pk m) (mf/chalobs-rv m) (mf/HC-BIND) (dbt/DbText (mf/chalobs-bind m)))
+             (plan-has-pin-p ps (fx+ b (mf/T-CHAL)) (mf/chalobs-pk m) (mf/chalobs-rv m) (mf/HC-SEALED) (dbt/DbText (mf/chalobs-sealed m)))
+             (plan-has-pin-p ps (mig/MVC-TBL-USER-EPOCHS) 42 -1 1 (dbt/DbInt 1))
+             (plan-has-pin-p ps (fx+ b (mf/T-SESS)) (ac/auth-chal-pk (as/authstore-keys s) "sess" sid) 0 -1 (dbt/DbNull))
+             (and (fx= (len (mf/plan-ops (car pf))) 1) (match (car (mf/plan-ops (car pf))) ((mf/PAssert tid pk col) (and (fx= tid (fx+ b (mf/T-CHAL))) (fx= pk (mf/chalobs-pk m)) (fx= col (mf/HC-EXP)))) (_ nil)))))) (_ nil)))
+    (let ((br (browser e)))
+      (chk "fresh marker at exact expiry" (fx= (fresh-call e br sid 42 1 1800000100 2) 200))
+      (chk "fresh marker one second later" (fx= (fresh-call e br sid 42 1 1800000101 2) 403))
+      (chk "fresh marker another uid" (fx= (fresh-call e br sid 43 1 1800000100 2) 403))
+      (chk "fresh marker another epoch" (fx= (fresh-call e br sid 42 2 1800000100 2) 403))
+      (chk "fresh marker another sid" (fx= (fresh-call e br "w18-other-sid" 42 1 1800000100 2) 403))
+      (chk "fresh level 1 marker" (fx= (fresh-call e br "w18-level1-sid" 42 1 1800000100 2) 403)))
+    (chk "expired challenge consumption is refused"
+      (match (as/st-consume-pinned s "pk-auth" "w18-expired-sid"
+               (must "w18 expired chal" (as/st-begin s "pk-auth" "w18-expired-sid" 42 1 ""
+                 (lambda ((_p i64) (_r i64)) -> (res/Result str str) (res/Ok "ok")) 1800000100 (mf/plan-empty)))
+               42 1 1800000101 (mf/plan-empty)) ((res/Err st) (fx= st 400)) (_ nil)))
     (chk "w18 st-consume-pinned rejects negative now (400)"
       (match (as/st-consume-pinned s "pk-auth" sid c-neg 42 1 -1 (mf/plan-empty)) ((res/Err st) (fx= st 400)) (_ nil)))))
 
