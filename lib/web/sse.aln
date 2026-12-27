@@ -28,10 +28,8 @@
 
   ;; Return the first index >= pos where byte b occurs in s[pos..n), or n if absent.
   (def- next-byte-pos ((s str) (pos i64) (n i64) (b i64)) -> i64
-    (if (fx>= pos n)
-      n
-      (let ((idx (bytes-find-byte-in s pos n b)))
-        (if (fx< idx 0) n idx))))
+    (let ((idx (bytes-find-byte-in s pos n b)))
+      (if (fx< idx 0) n idx)))
 
   ;; Hard 64 MiB ceiling on any single encoded SSE frame so callers never trip the runtime string limit.
   (def- SSE-MAX-BYTES () -> i64 67108864)
@@ -62,8 +60,8 @@
            (ilen (len id))
            (hdr-len (fx+ (if (fx> elen 0) (fx+ elen 8) 0) (if (fx> ilen 0) (fx+ ilen 5) 0))))
       (cond
-        ((not (sse-field-safe-p event)) (res/Err "sse: event must be UTF-8 without CR, LF or NUL"))
-        ((not (sse-field-safe-p id)) (res/Err "sse: id must be UTF-8 without CR, LF or NUL"))
+        ((not (or (fx= elen 0) (sse-field-safe-p event))) (res/Err "sse: event must be UTF-8 without CR, LF or NUL"))
+        ((not (or (fx= ilen 0) (sse-field-safe-p id))) (res/Err "sse: id must be UTF-8 without CR, LF or NUL"))
         ((not (scan/valid-utf8-p data)) (res/Err "sse: data must be UTF-8"))
         ((fx> (fx+ hdr-len (fx+ dlen 8)) (SSE-MAX-BYTES)) (res/Err "sse: encoded event exceeds 64 MiB"))
         (t

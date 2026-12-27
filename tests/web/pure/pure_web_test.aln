@@ -1335,6 +1335,40 @@
       chunk
       (strbuf-to-str (fill-c64 chunk 0 (fx/ n 4096) (fxmod n 4096) (strbuf-new n))))))
 
+;; Check SSE line splitting across the scalar prefix and bulk-search boundary.
+(def- test-sse-line-framing () -> bool
+  (and (chk "sse-mixed-line-breaks"
+         (match (sse/sse-event-bytes "evt" "abcdefg\r\n\r123456789\n" "43")
+           ((res/Ok s) (equal s "event: evt\nid: 43\ndata: abcdefg\ndata: \ndata: 123456789\ndata: \n\n"))
+           (_ nil)))
+       (chk "sse-event-rejects-line-break"
+         (match (sse/sse-event-bytes "evt\ndata: x" "ok" "1")
+           ((res/Err why) (equal why "sse: event must be UTF-8 without CR, LF or NUL")) (_ nil)))
+       (chk "sse-event-rejects-truncated-utf8"
+         (match (sse/sse-event-bytes (cat "evt" (bytes-byte 194)) "ok" "")
+           ((res/Err why) (equal why "sse: event must be UTF-8 without CR, LF or NUL")) (_ nil)))
+       (chk "sse-event-rejects-unsafe-id"
+         (match (sse/sse-event-bytes "" "ok" "1\r2")
+           ((res/Err why) (equal why "sse: id must be UTF-8 without CR, LF or NUL")) (_ nil)))
+       (chk "sse-field-truncated-utf8"
+         (not (sse/sse-field-safe-p (cat "abcdefg" (bytes-byte 194)))))
+       (chk "sse-short-field-truncated-utf8"
+         (not (sse/sse-field-safe-p (cat "a" (bytes-byte 194)))))))
+
+;; Hit the encoded size limit with multiline data and vary the ID by one byte.
+(def- test-sse-event-size-boundary () -> bool
+  (let* ((line "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n")
+         (lines 945195)
+         (data (strbuf-to-str (fill-c64 line 0 lines 5 (strbuf-new (fx+ (fx* lines (len line)) 5))))))
+    (and (chk "sse-event-exact-64mib"
+           (match (sse/sse-event-bytes "" data "a")
+             ((res/Ok s) (fx= (len s) 67108864))
+             (_ nil)))
+         (chk "sse-event-over-64mib"
+           (match (sse/sse-event-bytes "" data "ab")
+             ((res/Err why) (equal why "sse: encoded event exceeds 64 MiB"))
+             (_ nil))))))
+
 ;; Verify Result/Option web encoders reject >64 MiB frames cleanly instead of hitting the runtime string cap.
 (def- test-64mib-codec-bounds () -> bool
   (let* ((s10m-nl (mk-big-bytes 10 10485760))
@@ -1503,6 +1537,8 @@
            (test-rpc-and-alnr)
            (test-alnr-and-cors-hardening)
            (test-h2-hpack-frame-settings-hardening)
+           (test-sse-line-framing)
+           (test-sse-event-size-boundary)
            (test-64mib-codec-bounds)
            (test-ipv6-lit-validation))
     42
