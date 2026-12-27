@@ -504,6 +504,74 @@
                       (fx= (i64-vec-len (car r0)) 0) (fx= (f64-vec-len (cdr r0)) 0))))
     (and ok-bases ok-mix ok-e2e)))
 
+;; Fill users chunk rows [i..n) with uid=base+i, seg=i mod sc, tier=2 (plus one non-qualifying row every 7th).
+(def- q4-trim-fill-u ((base i64) (sc i64) (i i64) (n i64) (kv !i64-vec) (sv !i32-vec) (tv !i32-vec)) -> c/DwChunk
+  (if (fx>= i n)
+    (c/make-dwchunk n (s/dw-pvec-from-list (list (c/ChunkI64 kv nil) (c/ChunkI32 sv nil) (c/ChunkI32 tv nil))))
+    (q4-trim-fill-u base sc (fx+ i 1) n (i64-vec-set kv i (fx+ base i))
+                    (i32-vec-set sv i (fxmod i sc)) (i32-vec-set tv i (if (fx= (fxmod i 7) 0) 1 2)))))
+
+;; Build one n-row events chunk with uid=base+(g mod nu), exact/signed-zero/fractional amounts, ts=t0-val.
+(def- q4-trim-fill-e ((g0 i64) (base i64) (nu i64) (ts-v i64) (i i64) (n i64)
+                      (tv !i64-vec) (kv !i64-vec) (gv !i32-vec) (av !f64-vec)) -> c/DwChunk
+  (if (fx>= i n)
+    (c/make-dwchunk n (s/dw-pvec-from-list
+      (list (c/ChunkI64 tv nil) (c/ChunkI64 kv nil) (c/ChunkI32 gv nil) (c/ChunkF64 av nil))))
+    (let* ((g (fx+ g0 i)) (k (fxmod g 5))
+           (amt (cond ((fx= k 0) (s/dw-f64-neg-zero)) ((fx= k 1) 0.125) ((fx= k 2) -0.25) ((fx= k 3) 1.5) (t 0.0))))
+      (q4-trim-fill-e g0 base nu ts-v (fx+ i 1) n (i64-vec-set tv i ts-v)
+                      (i64-vec-set kv i (fx+ base (fxmod g nu))) (i32-vec-set gv i 0) (f64-vec-set av i amt)))))
+
+;; Build nc events chunks with contiguous g0 offsets so uids span [base, base+nu).
+(def- q4-trim-echunks ((ci i64) (nc i64) (base i64) (nu i64) (ts-v i64) (acc (list c/DwChunk))) -> (list c/DwChunk)
+  (if (fx>= ci nc) (reverse acc)
+    (q4-trim-echunks (fx+ ci 1) nc base nu ts-v
+                     (cons (q4-trim-fill-e (fx* ci 17) base nu ts-v 0 17 (i64-vec-make 17 0) (i64-vec-make 17 0)
+                                           (i32-vec-make 17 0) (s/dw-make-f64-vec-mut 17 0.0)) acc))))
+
+;; Verify dw-par-q4-star-join matches serial and w=1 bit-for-bit across ws for one seg-cap.
+(def- q4-trim-sc-ok ((sb i64-vec) (cfg s/DwExecConfig) (ev c/DwTable) (base i64) (nu i64)
+                     (t0 i64) (sc i64) (ws (list i64))) -> bool (!actors)
+  (let* ((u (stripe-table (users-schema) (list (q4-trim-fill-u base sc 0 nu (i64-vec-make nu 0) (i32-vec-make nu 0) (i32-vec-make nu 0)))))
+         (ref (ep/dw-par-q4-star-join sb cfg ev u 0 1 3 0 1 2 2 t0 sc 1))
+         (ser (ej/dw-exec-q4-star-join sb cfg ev u 0 1 3 0 1 2 2 t0 sc)))
+    (and (fx= (i64-vec-len (car ref)) sc) (fx= (f64-vec-len (cdr ref)) sc)
+         (groups-same ref ser 0) (q4-trim-ws-ok sb cfg ev u t0 sc ref ws))))
+
+;; Check w list parity against reference (cnts . sums) pair with bit-exact f64 equality.
+(def- q4-trim-ws-ok ((sb i64-vec) (cfg s/DwExecConfig) (ev c/DwTable) (u c/DwTable)
+                     (t0 i64) (sc i64) (ref (pair i64-vec f64-vec)) (ws (list i64))) -> bool (!actors)
+  (or (null ws)
+      (let ((got (ep/dw-par-q4-star-join sb cfg ev u 0 1 3 0 1 2 2 t0 sc (car ws))))
+        (and (groups-same ref got 0) (q4-trim-ws-ok sb cfg ev u t0 sc ref (cdr ws))))))
+
+;; Check q4-trim parity across seg-cap=1,16,131,132,255 (both sides of trim cutoff), nc=0, nc=1, base!=0, mixed+short users.
+(def- test-q4-trim-and-cols ((sb i64-vec) (cfg s/DwExecConfig)) -> bool (!actors)
+  (let* ((nu 300) (ws (list 1 2 4 8))
+         (ev36 (stripe-table (events-schema) (q4-trim-echunks 0 36 0 nu 100 nil)))
+         (ev1 (stripe-table (events-schema) (q4-trim-echunks 0 1 0 nu 100 nil)))
+         (ev-nz (stripe-table (events-schema) (q4-trim-echunks 0 36 -50 nu 100 nil)))
+         (ok-sc (and (q4-trim-sc-ok sb cfg ev36 0 nu 100 1 ws)
+                     (q4-trim-sc-ok sb cfg ev36 0 nu 100 16 ws)
+                     (q4-trim-sc-ok sb cfg ev36 0 nu 100 131 ws)
+                     (q4-trim-sc-ok sb cfg ev36 0 nu 100 132 ws)
+                     (q4-trim-sc-ok sb cfg ev36 0 nu 100 255 ws)
+                     (q4-trim-sc-ok sb cfg ev36 0 nu 999 16 ws)
+                     (q4-trim-sc-ok sb cfg ev1 0 nu 100 16 ws)
+                     (q4-trim-sc-ok sb cfg ev-nz -50 nu 100 16 ws)
+                     (q4-trim-sc-ok sb cfg ev-nz -50 nu 100 131 ws)
+                     (q4-trim-sc-ok sb cfg ev-nz -50 nu 100 132 ws)))
+         ;; Mixed null-free + nullable + mismatched-short-seg non-qualifying users chunks in one stripe.
+         (cf (q4-mk-u (list (vec 0 1 2) (vec 1 2 2) (vec 2 0 2)) 0))
+         (cn (q4-with-bm (q4-mk-u (list (vec 1 3 9) (vec 0 3 9) (vec 2 3 9)) 0) 0 1 2))
+         (cs (c/make-dwchunk 2 (s/dw-pvec-from-list
+               (list (c/ChunkI64 (i64-vec-make 2 0) nil) (c/ChunkI32 (i32-vec-make 1 0) nil) (c/ChunkI32 (i32-vec-make 2 1) nil)))))
+         (umix (stripe-table (users-schema) (list cf cn cs)))
+         (r0 (ep/dw-par-q4-star-join sb cfg ev36 umix 0 1 3 0 1 2 2 100 4 4))
+         (ok-mix (and (groups-same r0 (ej/dw-exec-q4-star-join sb cfg ev36 umix 0 1 3 0 1 2 2 100 4) 0)
+                      (q4-trim-ws-ok sb cfg ev36 umix 100 4 r0 ws))))
+    (and ok-sc ok-mix)))
+
 ;; Row value by key class. Keys 0-7 are special and the rest are inexact decimals.
 (def- special ((key i64) (g i64) (early bool)) -> f64
   (cond ((fx= key 0) (if (fx= (fxmod g 7) 0) (s/dw-f64-nan) 1.5))
@@ -1381,7 +1449,7 @@
          (top (test-order sbbf cfg))
          (tiles (test-tiles sbbf cfg))
          (groups (test-groups sbbf cfg cfg-ns))
-         (q4-lut (and (test-q4-lut sbbf cfg) (test-q4-lut-oob sbbf cfg)))
+         (q4-lut (and (test-q4-lut sbbf cfg) (test-q4-lut-oob sbbf cfg) (test-q4-trim-and-cols sbbf cfg)))
          (specials (test-special sbbf cfg))
          (config (test-config sbbf cfg cfg-ns))
          (wrap (test-wrap sbbf cfg))

@@ -18,6 +18,7 @@
     dw-q4-surviving
     dw-q4-surv-stripes
     dw-q4-u8-walk
+    dw-q4-copy-f64
     dw-q4-i32-range
     dw-q4-ht-range
     dw-exec-q4-star-join
@@ -324,18 +325,20 @@
              (q4-build-u8-fast uk us ut mt-sc base (fx+ i 1) (u8-vec-set lut idx sv))))
           (t (q4-build-u8-fast uk us ut mt-sc base (fx+ i 1) lut))))
 
-  ;; Build compact u8-vec LUT across users chunks [ci..nc) when seg-cap <= 255.
+  ;; Build compact u8-vec LUT across users chunks [ci..nc) when seg-cap <= 255 (skips Q4BuildCols alloc on null-free chunks).
   (def- q4-build-u8-chunks ((chs (pvec c/DwChunk)) (ci i64) (nc i64) (u-k i64) (u-s i64) (u-t i64)
                             (min-tier i64) (base i64) (seg-cap i64) (lut !u8-vec)) -> !u8-vec
     (if (fx>= ci nc) lut
-      (let* ((ch (pvec-ref chs ci)) (nr (c/dwchunk-rows ch)) (b (q4-load-bcols ch u-k u-s u-t min-tier base seg-cap))
-             (uk (q4buildcols-uk b)) (us (q4buildcols-us b)) (ut (q4buildcols-ut b))
+      (let* ((ch (pvec-ref chs ci)) (nr (c/dwchunk-rows ch)) (cols (c/dwchunk-cols ch))
+             (kc (pvec-ref cols u-k)) (sc (pvec-ref cols u-s)) (tc (pvec-ref cols u-t))
+             (kbm (c/dw-col-valid kc)) (sbm (c/dw-col-valid sc)) (tbm (c/dw-col-valid tc))
+             (uk (col-i64 kc)) (us (col-i32 sc)) (ut (col-i32 tc))
              ((l1 !u8-vec)
-              (if (and (null (q4buildcols-uk-bm b)) (null (q4buildcols-us-bm b)) (null (q4buildcols-ut-bm b))
+              (if (and (null kbm) (null sbm) (null tbm)
                        (fx>= seg-cap 0) (fx<= seg-cap 255) (fx>= min-tier -2147483648) (fx<= min-tier 2147483647)
                        (fx= (i64-vec-len uk) nr) (fx= (i32-vec-len us) nr) (fx= (i32-vec-len ut) nr))
                 (q4-build-u8-fast uk us ut (fx+ (fxshl (fx+ min-tier 2147483648) 8) seg-cap) base 0 lut)
-                (q4-build-u8-row b 0 nr lut))))
+                (q4-build-u8-row (make-q4buildcols uk kbm us sbm ut tbm min-tier base seg-cap) 0 nr lut))))
         (q4-build-u8-chunks chs (fx+ ci 1) nc u-k u-s u-t min-tier base seg-cap l1))))
   ;; Exported compact u8-vec LUT builder across users chunks (shared by exec_par when seg-cap <= 255).
   (def dw-q4-dense-build-u8-all ((chs (pvec c/DwChunk)) (ci i64) (nc i64) (u-k i64) (u-s i64) (u-t i64)
@@ -464,16 +467,16 @@
     (if (fx< (pvec-len stripes) 0) (dw-q4-surv-stripes stripes qcfg)
       (q4-surv-stripes-lp stripes 0 (pvec-len stripes) qcfg 0 0 nil)))
 
-  ;; Copy f64-vec src[i..n) into dst[i..n) (used once per worker when padding small acc to 528 for 0-BCE).
-  (def- q4-copy-f64 ((src f64-vec) (i i64) (n i64) (dst !f64-vec)) -> !f64-vec
-    (if (fx>= i n) dst (q4-copy-f64 src (fx+ i 1) n (f64-vec-set dst i (f64-vec-ref src i)))))
+  ;; Copy f64-vec src[i..n) into dst[i..n) (shared by dw-q4-u8-walk padding and exec_par Q4 lane trimming).
+  (def dw-q4-copy-f64 ((src f64-vec) (i i64) (n i64) (dst !f64-vec)) -> !f64-vec
+    (if (fx>= i n) dst (dw-q4-copy-f64 src (fx+ i 1) n (f64-vec-set dst i (f64-vec-ref src i)))))
 
   ;; Exported zero-flatten u8-LUT Q4 stripe-slice walker over rem chunks starting at sts[si] chunk off (7 params!).
   (def dw-q4-u8-walk ((sts (vec (tuple c/DwStripe i64 i64))) (si i64) (off i64) (rem i64)
                       (lut u8-vec) (qcfg (tuple i64 i64 i64 i64 i64 i64 i64)) (acc !f64-vec)) -> f64-vec
     (let ((n (f64-vec-len acc)))
       (cond
-        ((fx< n 528) (dw-q4-u8-walk sts si off rem lut qcfg (q4-copy-f64 acc 0 n (s/dw-make-f64-vec-mut 528 0.0))))
+        ((fx< n 528) (dw-q4-u8-walk sts si off rem lut qcfg (dw-q4-copy-f64 acc 0 n (s/dw-make-f64-vec-mut 528 0.0))))
         ((or (fx<= rem 0) (fx>= si (vec-len sts))) acc)
         (t (let* ((e (vec-ref sts si)) (chs (c/dwstripe-chunks (vec-ref e 0))) (avail (fx- (pvec-len chs) off))
                   (take (if (fx< rem avail) rem avail))
