@@ -1409,11 +1409,14 @@
 (def- test-elf-obj-dwarf5 ((fails (list str))) -> (list str)
   (let ((x64 (build-elf-obj-rela t nil 62 10 1))
         ;; Every field is relative to run_fn (16): the directory needs addend -11 and set_address -4.
-        (wraps? (lambda ((is64 bool) (mach i64) (t32 i64) (taddr i64)) -> bool
-                  (let ((e (lambda ((off i64) (typ i64)) -> str (enc-rela is64 nil 9 off typ 3 0))))
+        ;; With SHT_RELA those addends sit in the entries, with SHT_REL in the fields. wide: 8-byte line addresses.
+        (wraps? (lambda ((rela bool) (is64 bool) (wide bool) (mach i64) (t32 i64) (taddr i64)) -> bool
+                  (let* ((sh (if rela 4 9)) (a (if rela 0 1))
+                         (e (lambda ((off i64) (typ i64) (add i64)) -> str (enc-rela is64 nil sh off typ 3 add))))
                     (match (bf/binfmt-inspect
-                             (build-elf-obj is64 nil mach (enc-obj-lines is64 nil -11 0 -4)
-                               (list (make-objsec 51 9 2 4 (if is64 16 8) (cat (e 34 t32) (e 44 t32) (e 56 taddr))))))
+                             (build-elf-obj is64 nil mach (enc-obj-lines wide nil (fx* a -11) 0 (fx* a -4))
+                               (list (make-objsec 51 sh 2 4 (fx+ (if is64 16 8) (cond ((not rela) 0) (is64 8) (t 4)))
+                                       (cat (e 34 t32 -11) (e 44 t32 0) (e 56 taddr -4))))))
                       ((r/Ok doc)
                        (let ((res (bf/binfmt-resolve-addr doc 12)))
                          (and (null (bf/binfmt-warnings doc)) (fx= (bf/binfmtresolution-line res) 42)
@@ -1435,7 +1438,9 @@
       (chk (obj-lines-ok? (build-elf-obj-rel t nil 247 3 2 1 16) nil) "elf64 BPF SHT_REL section symbols")
       (chk (obj-lines-ok? (build-elf-obj-rel nil t 8 2 2 3 0) nil) "elf32 big-endian MIPS SHT_REL function symbol")
       (chk (obj-lines-ok? (build-elf-obj-rel nil nil 40 2 2 3 0) nil) "elf32 ARM SHT_REL function symbol")
-      (chk (and (wraps? nil 3 1 1) (wraps? t 62 10 1)) "elf SHT_REL negative in-place addend wraps")
+      (chk (and (wraps? nil nil nil 3 1 1) (wraps? nil t t 62 10 1)) "elf SHT_REL negative in-place addend wraps")
+      (chk (and (wraps? t t t 62 10 1) (wraps? t nil nil 62 10 10)) "elf SHT_RELA negative addend, native address size")
+      (chk (and (wraps? t nil t 62 10 1) (wraps? t nil t 243 1 2)) "elf32 SHT_RELA negative addend, 8-byte address")
       (chk (obj-no-lines? (build-elf-obj-rela t t 22 4 22) (list "elf: unsupported .debug_line relocation type"))
            "elf s390x relocation types give a warning and no lines"))))
 
