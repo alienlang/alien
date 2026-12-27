@@ -135,10 +135,10 @@
   (struct BatchOut (q MQ) (seen (map str bool)) (blobs (map str str)) (tot i64))
   ;; Append LE u16 to !strbuf.
   (def- sb-u16 ((sb !strbuf) (v i64)) -> !strbuf (strbuf-push-byte! (strbuf-push-byte! sb (fxand v 255)) (fxand (fxshr v 8) 255)))
-  ;; Append LE u32 to !strbuf.
-  (def- sb-u32 ((sb !strbuf) (v i64)) -> !strbuf (sb-u16 (sb-u16 sb (fxand v 65535)) (fxand (fxshr v 16) 65535)))
-  ;; Append LE u64 to !strbuf.
-  (def- sb-u64 ((sb !strbuf) (v i64)) -> !strbuf (sb-u32 (sb-u32 sb (fxand v 4294967295)) (fxand (fxshr v 32) 4294967295)))
+  ;; Append a little-endian u32 to the owned buffer.
+  (def- sb-u32 ((sb !strbuf) (v i64)) -> !strbuf (strbuf-push-u32! sb v))
+  ;; Append a little-endian u64 to the owned buffer.
+  (def- sb-u64 ((sb !strbuf) (v i64)) -> !strbuf (strbuf-push-u64! sb v))
   ;; Read LE u16 at offset off.
   (def- rd-u16 ((b str) (off i64)) -> i64 (fxor (byte b off) (fxshl (byte b (fx+ off 1)) 8)))
   ;; Read LE u32 at offset off.
@@ -303,7 +303,7 @@
   ;; Canonically decode and verify an AOSSYNC1 manifest against expected digest and accepted_max_cls.
   (def os-fs-net-sync-decode-manifest ((raw str) (exp-digest str) (accepted-max-cls i64)) -> (res/Result SyncManifest str) (cond
       ((or (fx< (len raw) 44) (fx> (len raw) (AOSYNC1-MAX-MANIFEST-BYTES))) (res/Err "ERR_CORRUPT: manifest size invalid"))
-      ((not (ct/ct-eq (sha256 raw) exp-digest)) (res/Err "ERR_CORRUPT: manifest SHA-256 digest mismatch")) ((not (equal (sub raw 0 8) "AOSSYNC1")) (res/Err "ERR_CORRUPT: bad AOSSYNC1 magic"))
+      ((not (ct/ct-eq (sha256 raw) exp-digest)) (res/Err "ERR_CORRUPT: manifest SHA-256 digest mismatch")) ((not (string-eq-at raw 0 "AOSSYNC1")) (res/Err "ERR_CORRUPT: bad AOSSYNC1 magic"))
       ((or (fx< accepted-max-cls 0) (fx> accepted-max-cls 1)) (res/Err "ERR_RIGHTS: accepted_max_cls out of [0, 1]")) (t
        (let ((pid (rd-u64 raw 8)) (sid (rd-u64 raw 16)) (sgen (rd-u64 raw 24)) (cs (rd-u64 raw 32)) (ec (rd-u32 raw 40))) (cond
            ((or (not (vid pid)) (not (vid sid)) (not (vid sgen)) (fx< cs 64) (fx> cs 65536) (not (os-fs-pow2-p cs))) (res/Err "ERR_CORRUPT: manifest header field invalid"))

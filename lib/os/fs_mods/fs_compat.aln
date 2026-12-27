@@ -12,7 +12,6 @@
     os-fs-compat-make-state-volatile os-fs-compat-make-state os-fs-compat-driver)
 
   (import result :as res)
-  (import str :as s)
   (import os.sys :as sys)
   (import os.access :as acc)
   (import os.fs_wire)
@@ -78,32 +77,38 @@
 
   ;; Resolve a Principal against CompatState boot-id, dom-id map, and live domain generation; returns (values did err).
   (def- resolve-principal ((cs CompatState) (p sys/Principal)) -> (values i64 str)
-    (let* ((st (compatstate-store cs)) (dname (sys/principal-dom p)))
-      (cond
-        ((not (fx= (sys/principal-boot-id p) (fsstore-boot-id st))) (values 0 "ERR_PRINCIPAL: invalid"))
-        ((not (has (compatstate-dom-ids cs) dname)) (values 0 "ERR_PRINCIPAL: invalid"))
-        (t (let* ((did (get (compatstate-dom-ids cs) dname)) (dom (os-fs-get-domain st did)))
+    (let ((st (compatstate-store cs)))
+      (if (not (fx= (sys/principal-boot-id p) (fsstore-boot-id st))) (values 0 "ERR_PRINCIPAL: invalid")
+        (let* ((did (map-get (compatstate-dom-ids cs) (sys/principal-dom p)))
+               (dom (if (null did) nil (os-fs-get-domain st did))))
              (cond ((null dom) (values 0 "ERR_PRINCIPAL: invalid"))
                    ((not (fx= (sys/principal-gen p) (acc/domainstate-gen dom))) (values 0 "ERR_STALE: stale"))
-                   (t (values did ""))))))))
+                   (t (values did "")))))))
 
-  ;; Parse a canonical positive decimal slot string into an i64 cap-slot ID; returns (values id err).
+  ;; Accumulate the remaining ASCII digits, yielding zero on an invalid byte.
+  (def- slot-digits ((slot str) (i i64) (n i64) (id i64)) -> i64
+    (if (fx= i n) id
+      (let ((digit (fx- (byte slot i) 48)))
+        (if (or (fx< digit 0) (fx> digit 9)) 0
+          (slot-digits slot (fx+ i 1) n (fx+ (fx* id 10) digit))))))
+
+  ;; Reject leading zeroes and bound the scan to 16 digits so the accumulation fits in i64.
   (def- parse-slot-id ((slot str)) -> (values i64 str)
-    (if (or (fx= (len slot) 0) (fx> (len slot) 16) (not (s/digits-p slot)) (fx= (byte slot 0) 48))
-      (values 0 "ERR_ARG: invalid")
-      (let ((n (string-to-number slot)))
-        (if (and (fixnump n) (fx> n 0)) (values n "") (values 0 "ERR_ARG: invalid")))))
+    (let* ((n (len slot))
+           (id (if (or (fx= n 0) (fx> n 16) (fx= (byte slot 0) 48)) 0
+                 (slot-digits slot 0 n 0))))
+      (if (fx> id 0) (values id "") (values 0 "ERR_ARG: invalid"))))
 
-  ;; Validate slot string, check ownership before ONESHOT, and return (values cap-slot space-id err).
-  (def- resolve-durable-slot ((st FsStore) (slot str) (did i64)) -> (values i64 i64 str)
+  ;; Validate slot string, check ownership before ONESHOT, and return the resolved capability.
+  (def- resolve-durable-slot ((st FsStore) (slot str) (did i64)) -> (values i64 (? acc/CapRecord) str)
     (bind (cslot ep) (parse-slot-id slot)
-      (if (fx> (len ep) 0) (values 0 0 ep)
-        (let ((cap (get-or (fsstore-cap-table st) cslot nil)))
+      (if (fx> (len ep) 0) (values 0 nil ep)
+        (let ((cap (map-get (fsstore-cap-table st) cslot)))
           (cond
-            ((or (null cap) (not (fx= (acc/caprecord-owner-dom cap) did))) (values 0 0 "ERR_RIGHTS: access denied"))
+            ((or (null cap) (not (fx= (acc/caprecord-owner-dom cap) did))) (values 0 nil "ERR_RIGHTS: access denied"))
             ((not (fx= (fxand (acc/caprecord-flags cap) 1) 0))
-             (values 0 0 "ERR_ONESHOT: invalid"))
-            (t (values cslot (acc/caprecord-space-id cap) "")))))))
+             (values 0 nil "ERR_ONESHOT: invalid"))
+            (t (values cslot cap "")))))))
 
   ;; Normalize an os.sys VFS path ("/a/b" -> "a/b", "/" -> "") to an AlienFS object label.
   (def- normalize-vfs-path ((path str)) -> str
@@ -111,10 +116,10 @@
       (sub path 1 (len path))
       path))
 
-  ;; True when oid in sp is visible/readable under cap, dom, and ctx.
+  ;; Check visibility using the entry already fetched during label lookup.
   (def- obj-read-authorized-p ((sp SpaceState) (cap acc/CapRecord) (dom acc/DomainState)
-                                (ctx acc/AccCtx) (oid i64)) -> bool
-    (let* ((om (os-fs-overlay-read-meta (get (spacestate-entries sp) oid) sp))
+                                (ctx acc/AccCtx) (oid i64) (meta ObjectMeta)) -> bool
+    (let* ((om (os-fs-overlay-read-meta meta sp))
            (ao (os-fs-meta-to-acc-obj (spacestate-space-id sp) om (os-fs-obj-erased-bit sp oid))))
       (acc/os-acc-check-visible cap (acc/caprecord-slot-epoch cap) dom ctx ao 1)))
 
@@ -122,8 +127,8 @@
   (def- find-auth-obj-by-label-loop ((ids (list i64)) (sp SpaceState) (cap acc/CapRecord)
                                      (dom acc/DomainState) (ctx acc/AccCtx) (lbl str)) -> i64
     (if (null ids) 0
-      (let* ((oid (car ids)) (om (get (spacestate-entries sp) oid)))
-        (if (and (equal (objectmeta-label om) lbl) (obj-read-authorized-p sp cap dom ctx oid))
+      (let* ((oid (car ids)) (om (map-get (spacestate-entries sp) oid)))
+        (if (and (equal (objectmeta-label om) lbl) (obj-read-authorized-p sp cap dom ctx oid om))
           oid
           (find-auth-obj-by-label-loop (cdr ids) sp cap dom ctx lbl)))))
 
@@ -131,10 +136,12 @@
   (def- find-authorized-obj-by-label ((st FsStore) (sp SpaceState) (cap acc/CapRecord)
                                       (dom acc/DomainState) (now-ms i64) (did i64) (lbl str)) -> i64
     (let* ((ctx (os-fs-make-ctx-for st cap now-ms (spacestate-obj-epoch sp)))
-           (own-oid (get-or (spacestate-labels sp) (os-fs-label-key did lbl) 0)))
-      (if (and (fx> own-oid 0) (has (spacestate-entries sp) own-oid) (obj-read-authorized-p sp cap dom ctx own-oid))
+           (own-oid (map-get (spacestate-labels sp) (os-fs-label-key did lbl)))
+           (own-meta (if (and (not (null own-oid)) (fx> own-oid 0))
+                       (map-get (spacestate-entries sp) own-oid) nil)))
+      (if (and (not (null own-meta)) (obj-read-authorized-p sp cap dom ctx own-oid own-meta))
         own-oid
-        (find-auth-obj-by-label-loop (os-fs-sort-i64 (map-keys (spacestate-entries sp))) sp cap dom ctx lbl))))
+        (find-auth-obj-by-label-loop (map-keys (spacestate-entries sp)) sp cap dom ctx lbl))))
 
   ;; Split an error string into its registry code and detail suffix.
   (def- fail-from-err ((cs CompatState) (err str)) -> (vec any)
@@ -146,12 +153,12 @@
   ;; Validate live non-ONESHOT cap lifecycle, lease, Space binding, and required op bit; returns (values cslot sid sp cap dom err).
   (def- validate-compat-cap-live ((st FsStore) (slot str) (did i64) (now-ms i64) (req-op i64))
       -> (values i64 i64 (? SpaceState) (? acc/CapRecord) (? acc/DomainState) str)
-    (bind (cslot sid es) (resolve-durable-slot st slot did)
-      (if (fx> (len es) 0) (values 0 0 nil nil nil es)
-        (let ((sp (get-or (fsstore-spaces st) sid nil)) (dom (get-or (fsstore-domains st) did nil)))
+    (bind (cslot cap es) (resolve-durable-slot st slot did)
+      (if (null cap) (values 0 0 nil nil nil es)
+        (let* ((sid (acc/caprecord-space-id cap))
+               (sp (map-get (fsstore-spaces st) sid)) (dom (map-get (fsstore-domains st) did)))
           (if (or (null sp) (null dom)) (values 0 0 nil nil nil "ERR_RIGHTS: access denied")
-            (let* ((cap (get (fsstore-cap-table st) cslot))
-                   (ctx (os-fs-make-ctx-for st cap now-ms (spacestate-obj-epoch sp)))
+            (let* ((ctx (os-fs-make-ctx-for st cap now-ms (spacestate-obj-epoch sp)))
                    (life-ok (acc/os-acc-lifecycle-ok
                               (if (acc/caprecord-active cap) 1 0) 0 (acc/accctx-anc-alive ctx)
                               (acc/caprecord-boot-id cap) (fsstore-boot-id st)
@@ -205,9 +212,10 @@
     (if (or (not (fx= (len args) 2)) (not (stringp (at args 0))) (not (stringp (at args 1))))
       (sys/os-fail cs "ERR_ARG" "invalid")
       (let ((st (compatstate-store cs)))
-        (bind (cslot sid es) (resolve-durable-slot st (at args 0) did)
-          (if (fx> (len es) 0) (fail-from-err cs es)
-            (let ((rr (os-fs-list st cslot did (compatstate-now-ms cs) sid)))
+        (bind (cslot cap es) (resolve-durable-slot st (at args 0) did)
+          (if (null cap) (fail-from-err cs es)
+            (let* ((sid (acc/caprecord-space-id cap))
+                   (rr (os-fs-list st cslot did (compatstate-now-ms cs) sid)))
               (if (res/err-p rr) (fail-from-err cs (res/err-err rr))
                 (let* ((rv (res/ok-val rr)) (st1 (car rv)))
                   (sys/os-ok (compat-with-store cs st1)

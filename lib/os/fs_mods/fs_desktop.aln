@@ -659,7 +659,7 @@
                          "tags" (strs-to-dv (objectmeta-tags om) nil)) "updated_ms" (objectmeta-updated-ms om))))
         (query-rows-to-dv (cdr rows) (cons (DvMap m) acc)))))
 
-  ;; Execute an authorized inverted-index query via os.fs_query and install updated HWM provenance.
+  ;; Use the index for tag or type filters and install updated HWM provenance.
   (def os-fs-desktop-query ((dfs DesktopFsState) (caller-dom i64) (space-id i64) (spec qry/QuerySpec) (now-ms i64))
       -> DesktopFsOut
     (let ((st (desktopfsstate-store dfs)) (slot (os-fs-desktop-work-slot dfs caller-dom space-id)))
@@ -669,7 +669,9 @@
         (t
          (let ((sp (os-fs-get-space st space-id)))
            (if (null sp) (err-clean dfs "ERR_RIGHTS" "space not found")
-             (let ((rq (qry/os-fs-query-exec st slot caller-dom now-ms space-id (qry/os-fs-query-build-index sp) spec)))
+             (let* ((idx (if (and (equal (qry/queryspec-tag spec) "") (fx<= (qry/queryspec-type-mask spec) 0))
+                           nil (qry/os-fs-query-build-index sp)))
+                    (rq (qry/os-fs-query-exec st slot caller-dom now-ms space-id idx spec)))
                (if (res/err-p rq) (err-clean dfs (res/err-err rq) (res/err-err rq))
                  (let ((st1 (car (res/ok-val rq))) (qr (cdr (res/ok-val rq))))
                    (mk-ok (dfs-refresh dfs st1) (FS-OUTCOME-OK) nil
