@@ -170,10 +170,11 @@
                ((w2 !f64-vec) (pack-tree-soa-8 w1 cols x ids lo mid)))
           (pack-tree-soa-8 w2 cols x ids (fx+ mid 1) hi)))))
 
-  ;; Copies each row into its finalized storage order while keeping original IDs in the permutation.
-  (def- pack-points ((v !f64-vec) (x f64-vec) (ids i32-vec) (dim i64) (rows i64) (i i64)) -> f64-vec
-    (if (fx= i rows) v
-      (pack-points (copy-row-n v x (fx* (i32-vec-ref ids i) dim) (fx* i dim) 0 dim) x ids dim rows (fx+ i 1))))
+  ;; Copies a range of rows in permutation order, advancing the destination one row at a time.
+  (def- pack-points ((v !f64-vec) (x f64-vec) (ids i32-vec) (dim i64) (i i64) (dst i64)) -> f64-vec
+    (if (fx>= dst (f64-vec-len v)) v
+      (pack-points (copy-row-n v x (fx* (i32-vec-ref ids i) dim) dst 0 dim)
+        x ids dim (fx+ i 1) (fx+ dst dim))))
 
   ;; Allocates only enough heap-indexed box slots to reach the deepest bucket (leaf size <= lcap).
   (def- box-slots ((rows i64) (lcap i64) (slots i64)) -> i64
@@ -221,25 +222,30 @@
                ((w2 !f64-vec) (fill-boxes w1 x dim (fx+ mid 1) hi right next sbase soa)))
           (if soa (merge-box w2 x moff 8 0 (fxshl slot 4) (fxshl left 4) (fxshl right 4)) w2)))))
 
-  ;; Builds a balanced cycle-axis KD tree for a finite, row-major point matrix.
+  ;; Builds a balanced cycle-axis KD tree for a finite, row-major point matrix (single-leaf retains immutable input).
   (def kdtree-build ((x f64-vec) (rows i64) (dim i64)) -> (res/Result KDTree str)
     (if (not (and (n/matrix-shape? x rows dim) (fx<= (f64-vec-len x) 16000000) (tnum/valid-coordinates? x)))
       (res/Err "kdtree-build: invalid shape or coordinates")
-      (let* ((soa (and (fx= dim 8) (fx>= rows 256)))
-             (lcap (if soa 64 12))
-             ((v !i32-vec) (i32-vec-make (fx+ rows 1) 0))
-             (cols (if (fx<= rows lcap) (vec-make 0 (f64-vec-make 0 0.0))
-                     (build-cols (vec-make dim (f64-vec-make 0 0.0)) x rows dim 0)))
-             (order (if (fx<= rows lcap) (identity v 0 rows) (lay-out (identity v 0 rows) cols dim lcap 0 0 rows)))
-             ((pbuf !f64-vec) (f64-vec-make (f64-vec-len x) 0.0))
-             (packed (if soa (pack-tree-soa-8 pbuf cols x order 0 rows) (pack-points pbuf x order dim rows 0)))
-             (use-b (and (fx>= rows 256) (fx<= dim 16)))
-             (nslots (if use-b (box-slots rows lcap 2) 0))
-             (boxes (if use-b
-                      (fill-boxes (f64-vec-make (if soa (fx* 17 nslots) (fx* (fxshl dim 1) nslots)) 0.0)
-                        packed dim 0 rows 1 0 (fxshl nslots 4) soa)
-                      (f64-vec-make 0 0.0))))
-        (res/Ok (make-kdtree packed order rows dim boxes soa)))))
+      (res/Ok
+        (let (((ids !i32-vec) (identity (i32-vec-make (fx+ rows 1) 0) 0 rows))
+              (empty (f64-vec-make 0 0.0)))
+          (bind ((pts f64-vec) (ord i32-vec) (boxes f64-vec) (soa bool))
+                (if (fx<= rows 12)
+                  (values x ids empty nil)
+                  (let* ((soa (and (fx= dim 8) (fx>= rows 256)))
+                         (lcap (if soa 64 12))
+                         (cols (build-cols (vec-make dim empty) x rows dim 0))
+                         (order (lay-out ids cols dim lcap 0 0 rows))
+                         ((pbuf !f64-vec) (f64-vec-make (f64-vec-len x) 0.0))
+                         (packed (if soa (pack-tree-soa-8 pbuf cols x order 0 rows) (pack-points pbuf x order dim 0 0)))
+                         (use-b (and (fx>= rows 256) (fx<= dim 16)))
+                         (nslots (if use-b (box-slots rows lcap 2) 0))
+                         (boxes (if use-b
+                                  (fill-boxes (f64-vec-make (if soa (fx* 17 nslots) (fx* (fxshl dim 1) nslots)) 0.0)
+                                    packed dim 0 rows 1 0 (fxshl nslots 4) soa)
+                                  empty)))
+                    (values packed order boxes soa)))
+            (make-kdtree pts ord rows dim boxes soa))))))
 
   ;; Returns true inline when candidate (a, id) sorts after (b, other).
   (defmacro worse-pair (a id b other)
@@ -628,12 +634,6 @@
       (pack-sub-leaf-soa-8 (pack-dim-soa v (at cols j) ids lo (fx+ (fxshl rel 3) (fx* j m)) 0 m)
         cols ids lo rel m (fx+ j 1))))
 
-  ;; Packs general-dimension rows [lo, hi) into a fresh flat f64-vec of (hi-lo)*dim doubles.
-  (def- pack-sub-gen ((v !f64-vec) (x f64-vec) (ids i32-vec) (dim i64) (lo i64) (i i64) (hi i64)) -> f64-vec
-    (if (fx>= i hi) v
-      (pack-sub-gen (copy-row-n v x (fx* (i32-vec-ref ids i) dim) (fx* (fx- i lo) dim) 0 dim)
-        x ids dim lo (fx+ i 1) hi)))
-
   ;; Copies the 15 internal median rows at depths 0..3 into packed[mid*dim..].
   (def- copy-top-medians ((v !f64-vec) (x f64-vec) (ids i32-vec) (dim i64) (lo i64) (hi i64) (d i64)) -> !f64-vec
     (if (fx<= d 0) v
@@ -652,9 +652,9 @@
   ;; Parallel pmap-vec KD-tree builder (100% bit-exact KDTree with kdtree-build across T=1/4/8/16).
   (def kdtree-build-par ((x f64-vec) (rows i64) (dim i64)) -> (res/Result KDTree str)
     (cond
+      ((fx< rows 2048) (kdtree-build x rows dim))
       ((not (and (n/matrix-shape? x rows dim) (fx<= (f64-vec-len x) 16000000) (tnum/valid-coordinates? x)))
        (res/Err "kdtree-build: invalid shape or coordinates"))
-      ((fx< rows 2048) (kdtree-build x rows dim))
       (t
        (let* ((soa (fx= dim 8)) (lcap (if soa 64 12))
               (cols (if (fx>= dim 4)
@@ -667,7 +667,7 @@
                           (let ((lo (car rg)) (hi (cdr rg)))
                             (if soa
                               (pack-sub-soa-8 (f64-vec-make (fxshl (fx- hi lo) 3) 0.0) cols x order lo lo hi)
-                              (pack-sub-gen (f64-vec-make (fx* (fx- hi lo) dim) 0.0) x order dim lo lo hi))))
+                              (pack-points (f64-vec-make (fx* (fx- hi lo) dim) 0.0) x order dim lo 0))))
                         r4))
               ((p0 !f64-vec) (copy-top-medians (f64-vec-make (f64-vec-len x) 0.0) x order dim 0 rows 4))
               (packed (scatter-packed-subtrees p0 pparts r4 dim 0 16))
