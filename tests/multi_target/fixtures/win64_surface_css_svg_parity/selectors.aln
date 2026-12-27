@@ -1,0 +1,126 @@
+;;; CSS selector scanning, specificity and matching cases for win64_surface_css_svg_parity_test.aln.
+
+(import css_selector :as sel)
+(import css_selector_parse :as cp)
+(import html5 :as h)
+(import result :as res)
+(import str :as s)
+(import surface_show :as w)
+
+;; One document with navigation, a form, lists, a table, foreign content and escaped names.
+(def- page ((eol str)) -> str
+  (let ((rows (list "<!doctype html><html lang=en><head><title>Sel &amp; Co</title></head>"
+                "<body id=page class='theme-dark wide'>"
+                "<header id=top class='bar main'><nav class=bar><a href=/alpha class='link active' data-n=1>A</a>"
+                "<a href=/beta.html class=link data-n=2 hreflang=en-US>B</a><a href='HTTPS://Example.ORG/x' class='link ext' data-n=3>C</a>"
+                "<span class=link data-n=4>S</span></nav></header>"
+                "<main id=content><section class='card featured' lang=en-GB><h2>One</h2><p class=lead>p1</p><p>p2</p><div><p class=lead>p3</p></div></section>"
+                "<section class=card lang=fr><h2>Two</h2><p></p><p> </p><ul id=list><li class='item odd'>1<li class=item>2<li class='item odd special'>3<li class=item>4<li class='item odd'>5<li class=item>6</ul></section>"
+                "<section class='card empty'></section>"
+                "<form action=/go method=post><input type=checkbox checked id=cb><input type=text disabled id=tx value='a b'>"
+                "<input type=radio name=r id=r1><input type=radio name=r checked id=r2><button id=go>Go</button><select id=pick><option>u<option selected>v</select></form>"
+                "<table id=grid><thead><tr><th>H1<th>H2<tbody><tr><td data-x='alpha beta'>11<td>12<tr><td>21<td data-x=beta>22</table>"
+                "<div id=esc class='a:b 9lives x-y_z'><custom-widget data-state='Open  Now'><span slot=title>W</span></custom-widget></div>"
+                "<svg viewBox='0 0 9 9'><linearGradient id=grad><stop offset=0></linearGradient><foreignObject><div class=card>in-svg</div></foreignObject><circle class='item odd' r=2></circle></svg>"
+                "<math><mi>x</mi><annotation-xml encoding=text/html><span class=card>in-math</span></annotation-xml></math>"
+                "</main><footer><a href=/foot class=link>F</a><p>end</p></footer></body></html>")))
+    (string-join rows eol)))
+
+;; Handle, tag and text of each matched node, so a wrong node cannot hide behind equal text.
+(def- nodes ((doc h/HtmlDoc) (ns (list i64))) -> (list str)
+  (if (null ns) nil
+    (cons (cat (str (car ns)) ":" (h/html-tag-name doc (car ns)) "=" (h/html-text-content doc (car ns))) (nodes doc (cdr ns)))))
+
+;; Result of one selector over doc.
+(def- query ((doc h/HtmlDoc) (q str)) -> any
+  (match (sel/css-query-all doc q) ((res/Ok ns) (nodes doc ns)) ((res/Err e) e)))
+
+;; Results of every selector, each named by its source.
+(def- queries ((doc h/HtmlDoc) (qs (list str))) -> (list any)
+  (if (null qs) nil (cons (list (car qs) (query doc (car qs))) (queries doc (cdr qs)))))
+
+;; Combinators, attributes, structural and logical pseudo-classes, escapes and foreign elements.
+(def- selector-texts () -> (list str)
+  (list "*" "p" "P.LEAD" ".card" ".card.featured" "#top" "#top.bar.main" "header a" "header > a" "header > nav > a"
+    "nav > *" "h2 + p" "h2 ~ p" "p + p" "section + section" "section ~ form" "main > :last-child" ":root" ":empty"
+    "li:first-child" "li:last-child" "li:only-child" "span:only-of-type" "input:first-of-type" "input:last-of-type"
+    "li:nth-child(odd)" "li:nth-child(even)" "li:nth-child(3n+1)" "li:nth-child(-n+3)" "li:nth-child(n+5)"
+    "li:nth-child(0n+4)" "li:nth-child( 2n - 1 )" "li:nth-last-child(2n)" "p:nth-of-type(2)" "p:nth-last-of-type(1)"
+    "li:nth-child(2 of .odd)" "li:nth-last-child(1 of .special, .odd)" ":nth-child(1 of section.card)"
+    "[data-n]" "[data-n=2]" "[data-n='2']" "[class~=odd]" "[lang|=en]" "[href^='/']" "[href$='.html']" "[href*=example]"
+    "[href*=example i]" "[href*=Example s]" "[data-state='open  now' i]" "[data-x~=beta]" "[type=CHECKBOX]"
+    "[href^='']" "[class~='']" "a[href][class]" ":checked" ":disabled" ":enabled" ":defined" "custom-widget:defined"
+    "section:not(.featured)" ".card:not(section)" ":is(h2, th, #go)" ":where(section, form) > :first-child"
+    "section:has(> ul)" "section:has(p.lead)" "div:has(+ section)" "nav:has(> a.active)" "main:has(> table#grid) > form"
+    "ul > li:not(:nth-child(2n))" ":is(.card, #grid) :is(td, h2)" ".a\\:b" ".\\39 lives" "#\\65 sc" "*.link"
+    "linearGradient" "lineargradient" "foreignObject > div" "svg .card" "math .card" "mi" "annotation-xml span"
+    "body > * > *" "a, h2, a" "h2,,p" "p >" "p.." ":nope" ":nth-child(2x+1)" "[href?=x]" ":has(:has(p))"
+    "::before" "p::first-line" "*|p" "svg|circle" ":nth-child()" "div(" ".5x" "[=x]" ":not()" "p," ",p"))
+
+;; Specificity of every selector, errors included.
+(def- specificities ((qs (list str))) -> (list any)
+  (if (null qs) nil (cons (list (car qs) (sel/css-specificity (car qs))) (specificities (cdr qs)))))
+
+;; Parsed selector structures, which carry combinator, attribute and nth-formula encoding.
+(def- parsed ((qs (list str))) -> (list any)
+  (if (null qs) nil (cons (list (car qs) (cp/css-parse-selector (car qs))) (parsed (cdr qs)))))
+
+;; Scanning and specificity: known triples, forgiving and rejected forms, and the compiled shape.
+(def- scan-cases () -> str
+  (cat (w/check "specificity known"
+         (sel/css-specificity "#a .b:not(c) d, p, :where(#x .y) span, :is(#x, .y) a, *, li:nth-child(2n of .odd), [href='/x' i].c#i")
+         (res/Ok (list (list 1 1 2) (list 0 0 1) (list 0 0 1) (list 1 0 1) (list 0 0 0) (list 0 2 1) (list 1 2 0))))
+    (w/check "specificity unsupported :hover"
+      (sel/css-specificity ":is(#x, .y) a:hover")
+      (res/Err "css: unsupported pseudo-class :hover"))
+    (w/line "specificity" (specificities (list "#a .b:not(c) d, p" ":where(#x .y) span" ":is(#x, .y) a" "*" "* *" "li:nth-child(2n of .odd)"
+                                            "[href='/x' i].c#i" "div:has(> #a, .b)" ":not(#a):not(.b)" "a.b.c.d.e.f.g.h.i.j.k"
+                                            "#a#b#c" "p:empty:first-child" "ul li:nth-last-child(-2n+7 of li.item)")))
+    (w/line "parsed selectors" (parsed (list "div.card > p.lead + p ~ span" "[data-x~='a b' i]" "li:nth-child(-2n+7 of .odd, .special)"
+                                          "section:has(> ul li, + form)" ":is(h1, h2):not(.x)" "#a\\:b.\\31 23" "*"
+                                          "a[href^=https][rel|=en]:empty" "p:nth-of-type(odd)")))
+    (w/line "parse errors" (parsed (list "" " " ">" "p > > q" ":nth-child(n+)" ":nth-child(2.5n)" "[a=b c]" "[a" ":is(p" "'p'" "p)" "#")))
+    (w/line "class bits" (list (cp/css-class-bits "card") (cp/css-class-bits "Card") (cp/css-class-bits "") (cp/css-class-bits "a-very-long-class-name-here")))))
+
+;; A generated wide tree: bloom prefilters and of-type positions over large parents.
+(def- big-doc ((i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n) (cat "<!doctype html><body><div id=big>" (string-join (reverse acc) "") "</div></body>")
+    (big-doc (fx+ i 1) n
+      (cons (cat "<div class='row c" (str (fxmod i 7)) (if (fx= (fxmod i 5) 0) " hot" "") "' data-i=" (str i) "><span class='cell k" (str (fxmod i 3))
+              "'>" (str i) "</span><p class=cell>p" (str i) "</p></div>")
+        acc))))
+
+;; Matching over the page, a quirks document, fragments and the generated tree.
+(def- match-cases () -> str
+  (let* ((doc (w/must (h/html-parse (page "\r\n")))) (lf (w/must (h/html-parse (page "\n")))) (cr (w/must (h/html-parse (page "\r"))))
+         (quirks (w/must (h/html-parse "<DIV CLASS=Card ID=Top><p class=CARD>q</p></DIV><span class=card>r</span>")))
+         (list-node (w/must (sel/css-query-one doc "#list"))) (big (w/must (h/html-parse (big-doc 0 420 nil))))
+         (count (lambda ((d h/HtmlDoc) (q str)) -> i64 (match (sel/css-query-all d q) ((res/Ok ns) (len ns)) ((res/Err _) -1)))))
+    (cat (w/check "crlf and cr parse as lf" (list (h/html-serialize doc) (h/html-serialize cr)) (list (h/html-serialize lf) (h/html-serialize lf)))
+      ;; Namespace prefix *|p is currently unsupported by css-query-all (returns Err, mapped to -1).
+      (w/check "known counts" (list (count doc "li.item") (count doc "li:nth-child(odd)") (count doc ".card") (count doc "section.card")
+                                (count doc ":checked") (count doc "a.link") (count doc "td") (count doc "*|p"))
+        (list 6 3 5 3 3 4 4 -1))
+      (w/check "big counts" (list (count big ".row") (count big ".row.hot") (count big ".c3") (count big "div > span.cell")
+                              (count big ".hot > .k1") (count big ".row:nth-child(10n+1)"))
+        (list 420 84 60 420 28 42))
+      (w/line "queries" (queries doc (selector-texts)))
+      (w/line "quirks" (list (h/htmldoc-quirks quirks) (queries quirks (list ".card" ".CARD" "#top" "#TOP" "DIV" "[class=card]" "[class=card i]"))))
+      (w/line "first and within" (list (sel/css-query-one doc ".card, p") (sel/css-query-one doc "article") (sel/css-query-one doc "p >")
+                                    (match (sel/css-select-within doc list-node (w/must (sel/css-compile ":scope > li:nth-child(2n)")))
+                                      ((res/Ok ns) (nodes doc ns)) ((res/Err e) e))
+                                    (match (sel/css-select-within doc list-node (w/must (sel/css-compile "li.special, :scope")))
+                                      ((res/Ok ns) (nodes doc ns)) ((res/Err e) e))))
+      (w/line "matches" (list (sel/css-matches? doc list-node "ul#list") (sel/css-matches? doc list-node "section > ul")
+                          (sel/css-matches? doc list-node "main ul") (sel/css-matches? doc list-node "header ul")
+                          (sel/css-matches? doc list-node "ul:has(> li.special)") (sel/css-matches? doc list-node ":nope")
+                          (sel/css-matches? doc -1 "*") (sel/css-matches? doc 999999 "*")))
+      (w/line "compiled reuse" (let ((c (w/must (sel/css-compile "li.item:nth-child(2n+1), td[data-x]"))))
+                             (list (match (sel/css-select doc c) ((res/Ok ns) (nodes doc ns)) ((res/Err e) e))
+                               (sel/css-select-first doc c) (sel/css-matches-compiled? doc list-node c))))
+      (w/line "big queries" (queries big (list ".row.c3.hot > span" ".row:nth-child(97n+3)" "p.cell:nth-of-type(1):last-child"
+                                            "div:has(> span.k2) > p" "#big > :nth-last-child(-n+4)" "[data-i='419']" "[data-i^='41']"))))))
+
+;; Print every case.
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (scan-cases) (match-cases))))

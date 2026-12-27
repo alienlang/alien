@@ -1,0 +1,180 @@
+;;; Alien-H surface syntax, s-expression and source map cases for win64_surface_css_svg_parity_test.aln.
+
+(import str :as s)
+(import surface.alien_h :as ah)
+(import surface.lex :as lex)
+(import surface.parse :as sp)
+(import surface.print :as pr)
+(import surface.sexpr :as sx)
+(import surface.smap :as sm)
+(import surface_show :as w)
+
+;; Programs covering types, effects, patterns, loops and expression precedence; eol ends every line.
+(def- programs ((eol str)) -> (list str)
+  (list
+    (string-join (list "// leading note"
+                     "struct Pt { x: i64, y: i64 }"
+                     "enum Boxed<a> { One(v: a), Empty }"
+                     "trait Score<a> { fn score(self: a) -> i64; }"
+                     "impl Score<Pt> { fn score(self: Pt) -> i64 { `pt-x`(self) + `pt-y`(self) } }"
+                     "fn get_score<a, !e>(x: a) -> i64 !e where Score<a> { score(x) }"
+                     "pub fn main() -> i64 { get_score(`make-pt`(19, 23)) }")
+      eol)
+    (string-join (list "fn inc(x: i64, d: i64) -> i64 { x + d }"
+                     "fn mag(x: i64) -> i64 { if x < 0 { 0 - x } else { x } }"
+                     "pub fn main() -> i64 {"
+                     "  let a = if (5 & 1 == 1) { 10 } else { 0 };"
+                     "  let b = 3 |> inc(4) + 2 * 3 - 1;"
+                     "  let c = 1 + 2 << 3 | 4 ^ 5 & 6;"
+                     "  let d = -(5) + (-2 |> mag) + ((-2) |> mag);"
+                     "  let e = (|x:i64||y:i64| x + y)(6)(7);"
+                     "  let f = if 1 < 2 && 3 >= 3 || false { 1 } else { 0 };"
+                     "  a + b + c + d + e + f"
+                     "}")
+      eol)
+    (string-join (list "fn sum_to(n: i64) -> i64 {"
+                     "  loop go(i: i64 = 1, acc: i64 = 0) -> i64 {"
+                     "    if i > n { acc } else { go(i + 1, acc + i) }"
+                     "  }"
+                     "}"
+                     "pub fn main() -> i64 { sum_to(100) }")
+      eol)
+    (string-join (list "enum Maybe { Some(v: i64), None() }"
+                     "fn pick(k: sym) -> i64 {"
+                     "  case k { :get => 10, (:post, :put) => 20, (else) => 30, else => 2 }"
+                     "}"
+                     "fn unwrap(x: (i64 | Maybe)) -> i64 {"
+                     "  match x { i: i64 => i, Some(v) => v + 1, _ => 0 }"
+                     "}"
+                     "pub fn main() -> i64 { pick(:get) + pick(:put) + unwrap(Some(9)) }")
+      eol)
+    (string-join (list "type Pos = (i64 as n where n > 0);"
+                     "newtype Port = (i64 as p where p >= 1 && p <= 65535);"
+                     "struct Range { lo: i64 where lo >= 0, hi: i64 }"
+                     "type V = !vec<i64; 4>;"
+                     "type M = !map<str, i64>;"
+                     "type B = &record { :k1: i64, .. };"
+                     "fn read_k1(r: record { :k1: i64, :k2?: str }) -> i64 { get(r, :k1) }"
+                     "pub fn main() -> i64 { read_k1(#{ :k1: 42 }) }")
+      eol)
+    (string-join (list "module m {"
+                     "  export { BASE, add_base };"
+                     "  pub fn add_base(x: i64) -> i64 { x + BASE }"
+                     "  pub const BASE: i64 = 40;"
+                     "}"
+                     "import m as m;"
+                     "const LOCAL: i64 = 2;"
+                     "pub fn main() -> i64 { m::add_base(LOCAL) }")
+      eol)
+    (string-join (list "fn apply_pure(f: fn(i64) !pure -> i64, x: i64) -> i64 { funcall(f, x) }"
+                     "fn mk_io() -> fn(i64) !io -> i64 { |x: i64| x }"
+                     "pub fn main() -> i64 !io {"
+                     "  let xs = [1, 2, 3];"
+                     "  let (p, q) = values(20, 19);"
+                     "  let big = 0x10000000000000000;"
+                     "  let s = \"text with \\\"quotes\\\" and \\n\";"
+                     "  print(s);"
+                     "  apply_pure(|n: i64| n + 1, 20) + p + q + len(xs)"
+                     "}")
+      eol)
+    "pub fn floats() -> f64 { 1.5 + 2.25e3 - 0.125 + 6.02e23 / 1.0e20 }"
+    "pub fn ints() -> i64 { 0x1f + 0b1010 + 1_000_000 - 077 }"
+    "test add_ok { 0 }"
+    "sexp(\"(def- sx-add ((a i64) (b i64)) -> i64 (+ a b))\")\npub fn main() -> i64 { `sx-add`(19, 23) }"))
+
+;; Transpiled canonical source and source map of every program.
+(def- transpiled ((srcs (list str)) (i i64)) -> (list any)
+  (if (null srcs) nil
+    (cons (ah/to-aln-with-map (car srcs) (cat "p" (str i) ".alh") (cat "p" (str i) ".aln")) (transpiled (cdr srcs) (fx+ i 1)))))
+
+;; Canonical source of a transpilation that must succeed.
+(def- aln-of ((src str)) -> str
+  (let ((r (ah/to-aln src))) (if (eq (at r 0) 'ok) (at r 1) (error (str (at r 1))))))
+
+;; Alien-H round trips: printing the canonical source and transpiling again gives the same canonical source.
+(def- roundtrip ((src str)) -> any
+  (let* ((aln (aln-of src)) (back (ah/from-aln aln)))
+    (list aln back (if (eq (at back 0) 'ok) (ah/to-aln (at back 1)) back))))
+
+;; Round trip of every program.
+(def- roundtrips ((srcs (list str))) -> (list any)
+  (if (null srcs) nil (cons (roundtrip (car srcs)) (roundtrips (cdr srcs)))))
+
+;; True when one program survives canonical to surface to canonical unchanged.
+(def- stable? ((src str)) -> bool
+  (let* ((aln (aln-of src)) (back (ah/from-aln aln)))
+    (and (eq (at back 0) 'ok) (equal (aln-of (at back 1)) aln))))
+
+;; Lexing, parsing, transpiling and printing, with CRLF positions and errors.
+(def- surface-cases () -> str
+  (let ((crlf (programs "\r\n")) (lf (programs "\n"))
+        (toksrc "// note\r\nfn area(w: i64, h: i64) -> i64 {\r\n  let k = w * h + 0x1f; // tail\r\n  if k > 10 { k } else { -k }\r\n}\r\n"))
+    (cat (w/line "tokens" (lex/tokenize toksrc))
+      (w/line "tokens vec" (lex/tokenize-vec-info toksrc))
+      (w/line "lex helpers" (list (lex/is-keyword-p "fn") (lex/is-keyword-p "banana") (lex/is-strict-snake-p "a_b1")
+                              (lex/is-strict-snake-p "a-b") (lex/is-strict-kebab-p "a-b1") (lex/snake->kebab "a_b_c")
+                              (lex/kebab->snake "a-b-c") (lex/parse-hex-bin-int "0x1f") (lex/parse-hex-bin-int "0b1010")
+                              (lex/parse-hex-bin-int "0x") (lex/parse-hex-bin-int "0x10000000000000000")))
+      (w/line "transpiled crlf" (transpiled crlf 0))
+      (w/check "crlf canonical as lf" (aln-of (car crlf)) (aln-of (car lf)))
+      (w/line "parsed" (sp/parse-al (car crlf)))
+      (w/line "round trips" (roundtrips (list (car lf) (nth 1 lf) (nth 3 lf) (nth 6 lf))))
+      (w/check "round trip stable" (list (stable? (car lf)) (stable? (nth 1 lf)) (stable? (nth 3 lf))) (list t t t))
+      (w/line "errors" (errors (list "fn f( {\r\n" "fn bad(x: &&vec) -> i64 { 0 }\n" "fn bad() -> i64 !pure { 0 }\n"
+                                    "pub fn main() -> i64 { 1 |> a.b(2) }\n" "struct {" "fn f() -> i64 { let x = ; }"
+                                    "enum E { A( } " "const C: i64 = 1;\npub fn main() -> i64 { C() }\n"
+                                    (cat "pub fn main() -> int { 0x" (s/repeat "f" 4097) " }\n") "" "   \r\n// only a comment\r\n"
+                                    "fn f() -> str { \"unclosed }" "fn f() -> i64 { match x { } }")))
+      (w/line "printed aln" (pr/from-aln
+                              (cat "(module demo (export f g) (import str :as s)\r\n"
+                                "  ;; Adds one.\r\n  (def (f a) ((x a) (n i64)) -> i64 (if (> n 0) (+ n 1) 0))\r\n"
+                                "  (def- g ((xs (list i64))) -> i64 (match xs (() 0) ((cons h t) (+ h (g t))))))\r\n"))))))
+
+;; Transpilation result of every bad source.
+(def- errors ((srcs (list str))) -> (list any)
+  (if (null srcs) nil (cons (sp/transpile-al (car srcs) "bad.alh" "bad.aln") (errors (cdr srcs)))))
+
+;; S-expression reader, printer helpers and source maps with remapped diagnostics.
+(def- sexpr-cases () -> str
+  (let* ((src (cat ";; comment\r\n(def- f ((x i64)) -> i64 ;; trail\r\n  (+ x 0x10 1.5e3 -7 'sym |bar sym| \"s\\\"t\" #(1 2) (a . b) :kw))\r\n"
+                "(def- g () -> any '(1 2 . 3))\r\n"))
+         (prog (car (programs "\r\n"))) (tr (ah/to-aln-with-map prog "p.alh" "p.aln"))
+         (aln (at (at tr 1) 0)) (map-text (at (at tr 1) 1))
+         (diag "p.aln:3:10: error: unknown name\np.aln:1:1: warning: unused\nplain line with no place\n"))
+    (cat (w/line "sexpr file" (sx/parse-file src))
+      (w/line "sexpr parts" (list (sx/valid-sexpr-p src) (sx/valid-sexpr-p "(def- f (") (sx/parse-fragment "(a b) (c)")
+                              (sx/parse-fragment "") (sx/sym-ascii-fold "AbC-XY") (sx/is-num-lit-p "1.5e3")
+                              (sx/is-num-lit-p "-7") (sx/is-num-lit-p "sym") (sx/encode-sym "plain-sym")
+                              (sx/encode-sym "has space") (sx/encode-sym "123") (sx/encode-sym-folded "mixed")))
+      (w/line "sexpr eq" (let ((a (at (sx/parse-fragment "(f x 1)") 1)) (b (at (sx/parse-fragment "(f x 1)") 1))
+                               (c (at (sx/parse-fragment "(f x 2)") 1)))
+                           (list (sx/ast-exact-eq a b) (sx/ast-exact-eq a c) (sx/collect-snode-syms a (map)))))
+      (w/line "source map" map-text)
+      (w/line "remapped" (list (ah/map-errors map-text aln prog diag nil) (ah/map-errors map-text aln prog diag t)
+                           (ah/map-json-diag map-text aln prog diag)
+                           (ah/map-json-warnings map-text aln prog "[{\"file\":\"p.aln\",\"line\":3,\"col\":10,\"msg\":\"w\"}]")
+                           (ah/map-errors map-text (cat aln " ") prog diag nil)
+                           (ah/map-errors "not a map" aln prog diag nil)))
+      (w/check "sha256 known" (sm/sha256-hex "abc")
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+      (w/line "quoting" (list (sm/escape-qstr "a\"b\\c\r\nd") (sm/unescape-qstr "a\\\"b\\\\c\\r\\nd")
+                          (sm/build-line-index "one\r\ntwo\nthree\rfour") (sm/sha256-hex ""))))))
+
+;; Generated programs, where the parser and printer walk long expression trees.
+(def- generated-cases () -> str
+  (let* ((terms (s/repeat " + x * 3 - 1" 300))
+         (nested (cat "pub fn main() -> i64 { " (s/repeat "(" 60) "1" (s/repeat " + 1)" 60) " }\n"))
+         (fns (many-fns 0 120 nil)))
+    (w/line "generated" (list (ah/to-aln (cat "pub fn f(x: i64) -> i64 { x" terms " }\n"))
+                           (ah/to-aln nested) (ah/to-aln-with-map fns "many.alh" "many.aln")
+                           (ah/from-aln (cat "(def- f ((x i64)) -> i64 (+ x" (s/repeat " 1" 400) "))\n"))))))
+
+;; Many small functions, one per line.
+(def- many-fns ((i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n) (string-join (reverse acc) "\r\n")
+    (many-fns (fx+ i 1) n
+      (cons (cat "fn f" (str i) "(x: i64) -> i64 { if x > " (str i) " { x + " (str (fxmod i 17)) " } else { 0 - x } }") acc))))
+
+;; Print every case.
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (surface-cases) (sexpr-cases) (generated-cases))))

@@ -1,0 +1,215 @@
+;;; SVG parsing and rasterizing and Markdown cases for win64_surface_css_svg_parity_test.aln.
+
+(import doc.markdown :as md)
+(import result :as res)
+(import str :as s)
+(import surface_show :as w)
+(import svg :as svg)
+(import svg_parse :as sp)
+
+;; Apply f to every text and keep the text beside the answer.
+(def- (texts a) ((xs (list str)) (f (fn (str) a))) -> (list any)
+  (if (null xs) nil (cons (list (car xs) (funcall f (car xs))) (texts (cdr xs) f))))
+
+;; Path data with every command, implicit repeats and packed numbers.
+(def- path-cases () -> str
+  (w/line "paths" (texts (list "M10 10 L90 10 L90 90 Z" "m10 10 h80 v80 h-80 z" "M0,0 10,10 20,0"
+                             "M10 80 C40 10, 65 10, 95 80 S150 150, 180 80" "M10 80 Q95 10 180 80 T360 80"
+                             "M6 10 A6 4 10 1 0 14 10 A6 4 10 1 1 6 10" "M0 0a5 5 0 0110 0"
+                             "M10-20L30.5.5e1L-4e-2+6" "M0 0 H10 V10 H0 Z M20 20 h5 v5 h-5 z"
+                             "m0 0 c1 1 2 2 3 3 s1 1 2 2 q1 1 2 2 t2 2" "M0 0 L1e400 0" "M0 0 X9 9"
+                             "L10 10" "" "M" "M0" "M0 0 L" "M0 0 A5 5 0 2 0 10 10" "M0 0 zzz"
+                             "M 0 0\r\nL 10 10\r\nL 20 0\r\nZ")
+                       path-of)))
+
+;; Parsed path, or the error.
+(def- path-of ((x str)) -> any (sp/svg-parse-path-d x 500))
+
+;; Paints, lengths, number lists, points, transforms and style attributes.
+(def- value-cases () -> str
+  (cat (w/line "paints" (texts (list "none" "currentColor" "red" "#abc" "#aabbcc" "#aabbccdd" "rgb(1,2,3)" "rgb(10%,20%,30%)"
+                                   "rgba(1,2,3,.5)" "url(#grad)" "url('#grad')" "url(#grad) red" "transparent" "nope" "" "#ab")
+                             paint-of))
+    (w/line "transforms" (texts (list "translate(10 20)" "translate(10)" "scale(2)" "scale(2 3)" "rotate(45)"
+                                     "rotate(45 10 10)" "skewX(20)" "skewY(-15)" "matrix(1 0 0 1 5 6)"
+                                     "translate(10,20) rotate(30) scale(.5)" "rotate(-720)" "nope(1)" "scale()" "" "translate(1e2 -3.5)")
+                               transform-of))
+    (w/line "numbers" (list (sp/svg-parse-number-list "1, 2 3.5 -4e2 .5 5. +6" 20) (sp/svg-parse-number-list "1 2 3 4 5" 3)
+                        (sp/svg-parse-number-list "x y" 5) (sp/svg-parse-points "0,0 10,10 20 0 30" 10)
+                        (sp/svg-parse-points "1 2 3" 10) (sp/svg-parse-length "50%" 200.0 -1.0)
+                        (sp/svg-parse-length "2em" 200.0 -1.0) (sp/svg-parse-length "1in" 200.0 -1.0)
+                        (sp/svg-parse-length "nope" 200.0 -1.0) (sp/svg-parse-f64-default "3.25" -1.0)
+                        (sp/svg-parse-f64-default "inf" -1.0) (sp/svg-parse-style-attr "fill:red; stroke: #123;stroke-width:2;bad;opacity:.5")
+                        (sp/svg-parse-style-attr "font-family:'A;B';fill:url(#g)")))))
+
+;; Paint of one text.
+(def- paint-of ((x str)) -> any (sp/svg-parse-color x))
+
+;; Transform matrix of one text.
+(def- transform-of ((x str)) -> any (sp/svg-parse-transform x))
+
+;; Small documents that use gradients, patterns, clips, use, text and markers.
+(def- drawings () -> (list str)
+  (list
+    "<svg xmlns='http://www.w3.org/2000/svg' width='64' height='48'><rect x='4' y='4' width='56' height='40' rx='8' fill='#3366cc'/><circle cx='32' cy='24' r='14' fill='#ffcc00' stroke='navy' stroke-width='3'/></svg>"
+    "<svg viewBox='0 0 100 100' width='50' height='50'><defs><linearGradient id='g' x1='0' y1='0' x2='1' y2='1'><stop offset='0' stop-color='red'/><stop offset='.5' stop-color='#0f0' stop-opacity='.5'/><stop offset='1' stop-color='blue'/></linearGradient><radialGradient id='r'><stop offset='0' stop-color='white'/><stop offset='1' stop-color='black'/></radialGradient></defs><rect width='100' height='100' fill='url(#g)'/><circle cx='50' cy='50' r='30' fill='url(#r)'/></svg>"
+    "<svg width='60' height='40'><path d='M5 35 C20 0 40 0 55 35 L30 20 Z' fill='teal' fill-rule='evenodd' stroke='black' stroke-dasharray='4 2' stroke-linejoin='round'/></svg>"
+    "<svg width='60' height='40'><g transform='translate(30 20) rotate(30) scale(1.5 .75)' opacity='.8'><rect x='-15' y='-10' width='30' height='20' fill='crimson'/><ellipse rx='10' ry='6' fill='gold'/></g></svg>"
+    "<svg width='60' height='40'><defs><clipPath id='c'><circle cx='30' cy='20' r='16'/></clipPath><pattern id='p' width='8' height='8' patternUnits='userSpaceOnUse'><rect width='8' height='8' fill='#eee'/><circle cx='4' cy='4' r='3' fill='#336'/></pattern></defs><rect width='60' height='40' fill='url(#p)' clip-path='url(#c)'/></svg>"
+    "<svg width='64' height='32'><defs><g id='s'><rect width='10' height='10' fill='seagreen'/><circle cx='5' cy='5' r='3' fill='white'/></g></defs><use href='#s' x='2' y='2'/><use href='#s' x='20' y='10' transform='rotate(20 25 15)'/><use href='#s' x='44' y='4' opacity='.4'/></svg>"
+    "<svg width='80' height='40'><polyline points='5,35 20,5 35,30 50,10 75,35' fill='none' stroke='purple' stroke-width='2.5' stroke-linecap='round'/><polygon points='60,5 75,5 67,18' fill='orange'/><line x1='0' y1='38' x2='80' y2='38' stroke='black'/></svg>"
+    "<svg width='80' height='40'><style>.a{fill:#246} .b{fill:#c33;stroke:black} rect{opacity:.9}</style><rect class='a' width='38' height='38' x='1' y='1'/><rect class='b' style='fill:#3c3' width='38' height='38' x='41' y='1'/></svg>"
+    "<svg viewBox='-50 -50 100 100' width='40' height='60' preserveAspectRatio='xMidYMid meet'><circle r='48' fill='slateblue'/></svg>"
+    "<svg viewBox='-50 -50 100 100' width='40' height='60' preserveAspectRatio='xMinYMax slice'><circle r='48' fill='slateblue'/></svg>"
+    "<svg viewBox='-50 -50 100 100' width='40' height='60' preserveAspectRatio='none'><circle r='48' fill='slateblue'/></svg>"
+    "<svg width='90' height='30'><text x='4' y='20' font-size='16' fill='#123'>A &amp; B &lt;x&gt;</text></svg>"
+    "<svg width='60' height='40' color='tomato'><rect width='60' height='40' fill='currentColor'/><g fill='none' stroke='white'><path d='M0 0L60 40M60 0L0 40'/></g></svg>"
+    "<svg xmlns='http://www.w3.org/2000/svg' width='48' height='48'>\r\n<!-- c -->\r\n<rect width='48' height='48' fill='white'/>\r\n<path d='M24 4 L44 44 L4 44 Z' fill='#262'/>\r\n</svg>"
+    "<svg width='10' height='10'><script>alert(1)</script><rect width='10' height='10' fill='red' onclick='x()'/><a href='javascript:x'><circle r='4'/></a><foreignObject><div>x</div></foreignObject><image href='http://x.example/y.png'/></svg>"
+    "<svg width='40' height='40'><mask id='m'><rect width='40' height='40' fill='white'/><circle cx='20' cy='20' r='10' fill='black'/></mask><rect width='40' height='40' fill='royalblue' mask='url(#m)'/></svg>"))
+
+;; PNG of every drawing, plus size overrides, limits and bad documents.
+(def- render-cases () -> str
+  (let ((first (car (drawings))))
+    (cat (w/line "drawings" (texts (drawings) png-of))
+      (w/line "sizes" (list (svg/svg-render-to-png-opts first 16 12 (svg/svg-default-limits) nil)
+                        (svg/svg-render-to-png-opts first 128 96 (svg/svg-default-limits) nil)
+                        (svg/svg-render-to-png "<svg><rect width='10' height='10'/></svg>")
+                        (svg/svg-render-to-png "<svg width='100%' height='100%'><rect width='10' height='10'/></svg>")))
+      (w/line "bad svg" (texts (list "" "not xml" "<html></html>" "<svg>" "<svg width='-5' height='10'></svg>"
+                                   "<svg width='0' height='0'></svg>" "<svg viewBox='0 0 0 0'></svg>"
+                                   "<svg width='99999' height='99999'></svg>" "<svg width='10' height='10'><rect</svg>"
+                                   "<svg width='10' height='10'>&unknown;</svg>")
+                             png-of))
+      (w/line "svg limits" (list (svg/svg-render-to-png-opts first 0 0 (svg/svg-limits 20 10 100 100 100 10000 100 100 10) nil)
+                             (svg/svg-render-to-png-opts first 0 0 (svg/svg-limits 100000 1 100 100 100 10000 100 100 10) nil)
+                             (svg/svg-render-to-png-opts first 0 0 (svg/svg-limits 100000 10 2 100 100 10000 100 100 10) nil)
+                             (svg/svg-render-to-png-opts first 0 0 (svg/svg-limits 100000 10 100 10 10 50 100 100 10) nil)
+                             (svg/svg-limits -1 -1 -1 -1 -1 -1 -1 -1 -1) (svg/svg-default-limits)))
+      (w/check "png signature" (sub (w/must (svg/svg-render-to-png first)) 1 4) "PNG"))))
+
+;; PNG bytes of one document, or its error.
+(def- png-of ((x str)) -> any (svg/svg-render-to-png x))
+
+;; A document with headings, tasks, tables, code, quotes and links; eol ends every line.
+(def- md-text ((eol str)) -> str
+  (string-join
+    (list "# Title & <Friends>"
+      ""
+      "Intro with *emphasis*, **strong**, ***both***, ~~gone~~, `code <x>`, and a [link](https://example.org/?a=1&b=2 \"T\")."
+      "A reference [link][ref], an image ![alt *text*](/img.png), an autolink <https://example.org> and <a@example.org>."
+      "Escapes: \\*not emph\\* \\# not a heading &amp; &eacute; &#65; 5 < 6 & 7 > 2."
+      ""
+      "[ref]: /target 'The title'"
+      ""
+      "## Lists"
+      ""
+      "- [x] done task"
+      "- [ ] open task"
+      "- plain"
+      "  - nested"
+      "    1. deep one"
+      "    2. deep two"
+      "  - back"
+      "- last"
+      ""
+      "3. starts at three"
+      "4. next"
+      ""
+      "1) paren"
+      "2) markers"
+      ""
+      "Term"
+      ": not a definition list here"
+      ""
+      "## Table"
+      ""
+      "| Name | Value | Notes |"
+      "|:-----|------:|:-----:|"
+      "| a \\| b | 1 | *x* |"
+      "| `c|d` | 22 | |"
+      "| short |"
+      ""
+      "## Code"
+      ""
+      "```alien"
+      "(def (f x) \"<not> & html\")"
+      "```"
+      ""
+      "    indented code"
+      "    second line"
+      ""
+      "~~~"
+      "tilde fence"
+      "~~~"
+      ""
+      "> A quote"
+      "> > nested quote"
+      ">"
+      "> - list in quote"
+      ""
+      "---"
+      ""
+      "Setext heading"
+      "=============="
+      ""
+      "Another"
+      "-------"
+      ""
+      "Hard break here  "
+      "next line, and a backslash\\"
+      "after it."
+      ""
+      "<div class=\"raw\">raw <b>html</b></div>"
+      ""
+      "Text with <script>alert(1)</script> inline and [bad](javascript:alert(1)) and [data](data:text/html,x)."
+      ""
+      "###### Deep *heading* `code`"
+      ""
+      "####### not a heading"
+      ""
+      "#TitleNoSpace"
+      ""
+      "***"
+      ""
+      "Trailing paragraph.")
+    eol))
+
+;; Markdown parsing, rendering, headings, slugs and URL checks.
+(def- md-cases () -> str
+  (let* ((doc (w/must (md/md-parse (md-text "\r\n")))) (lf (w/must (md/md-parse (md-text "\n"))))
+         (ids (md/make-mdopts (md/md-default-max-bytes) (md/md-default-max-depth) (md/md-default-max-output-bytes) t nil))
+         (hard (md/make-mdopts (md/md-default-max-bytes) (md/md-default-max-depth) (md/md-default-max-output-bytes) t t)))
+    (cat (w/line "markdown blocks" doc)
+      (w/check "crlf markdown as lf" (list doc (md/md-render-html doc)) (list lf (md/md-render-html lf)))
+      (w/line "markdown html" (md/md-render-html doc))
+      (w/line "markdown ids" (md/md-to-html-opts (md-text "\r\n") ids))
+      (w/line "markdown hard breaks" (md/md-to-html-opts "one\r\ntwo\r\n\r\nthree" hard))
+      (w/line "headings" (md/md-extract-headings doc))
+      (w/line "plain" (md/md-plain-text doc))
+      (w/line "slugs" (texts (list "Hello, World!" "  Multiple   Spaces  " "Cafes & Bars" "123" "" "a--b" "Under_score"
+                                 "Dots.And:Colons") slug-of))
+      (w/line "md urls" (texts (list "https://x.example" "javascript:x" " JaVaScRiPt:x" "/local" "#f" "mailto:a@b"
+                                   "data:image/png;base64,AA" "vbscript:x" "//x.example" "") md-url-of))
+      (w/line "md limits" (list (md/md-parse-opts (md-text "\n") (md/make-mdopts 40 64 100000 nil nil))
+                            (md/md-parse-opts (cat (s/repeat "> " 200) "deep") (md/make-mdopts 100000 8 100000 nil nil))
+                            (md/md-to-html-opts (md-text "\n") (md/make-mdopts 100000 64 60 nil nil))
+                            (md/md-default-opts)))
+      (w/line "md small" (texts (list "" "\r\n\r\n" "# x" "*unclosed" "[a](b" "`code" "```\nunclosed fence"
+                                    "a  \r\nb" "- a\r\n- b\r\n" "|a|\r\n|-|\r\n|1|" "1. a\n2. b\n\npara"
+                                    ">q\n>q2\nlazy" "line\n\n\n\nline" "[x][missing]" "![a]()")
+                              md-of))
+      (w/check "md known" (md/md-to-html "# Hi\n\nA *b*.\n") (res/Ok "<h1>Hi</h1>\n<p>A <em>b</em>.</p>\n")))))
+
+;; Slug of one heading.
+(def- slug-of ((x str)) -> str (md/md-slugify x))
+
+;; Safety and sanitized form of one URL.
+(def- md-url-of ((x str)) -> any (list (md/md-safe-url? x) (md/md-sanitize-url x)))
+
+;; Parsed and rendered small documents.
+(def- md-of ((x str)) -> any (list (md/md-parse x) (md/md-to-html x)))
+
+;; Print every case.
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (path-cases) (value-cases) (render-cases) (md-cases))))
