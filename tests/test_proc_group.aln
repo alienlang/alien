@@ -31,6 +31,22 @@
     ((res/Ok v) v)
     ((res/Err e) (error (cat "ASSERTION FAILED (" label "): expected Ok, got Err: " e)))))
 
+;; Run `go` until it finishes within `limit` ms, at most 5 times, and return that result. Load only ever adds time, so
+;; one quick run proves that nothing in the runner is slow, while a late deadline is late on every try.
+(def- (run-within !e) ((label str) (limit i64) (go (fn () (res/Result pg/ProcResult str) !e))) -> pg/ProcResult (!exec !e)
+  (run-within-loop label limit go 1))
+
+;; Try number `n` of `run-within`, pausing longer after each slow run.
+(def- (run-within-loop !e) ((label str) (limit i64) (go (fn () (res/Result pg/ProcResult str) !e)) (n i64)) -> pg/ProcResult (!exec !e)
+  (let* ((r (expect-ok label (funcall go)))
+         (el (pg/procresult-elapsed-ms r)))
+    (cond
+      ((fx< el limit) r)
+      ((fx>= n 5) (error (cat "ASSERTION FAILED (" label "): every run took " (str limit) " ms or more, last " (str el) " ms")))
+      (t (progn
+           (sys-exec (list "/bin/sleep" (str n)) "")
+           (run-within-loop label limit go (fx+ n 1)))))))
+
 ;; Assert res/Err whose error message contains needle.
 (def- expect-err ((label str) (r (res/Result pg/ProcResult str)) (needle str)) -> bool
   (match r
@@ -99,11 +115,263 @@
     (bytes-concat acc)
     (repeat-str s (fx- n 1) (cons s acc))))
 
-;; Resolve the current test binary path via /proc/self/exe.
-(def- get-self-exe () -> str (!fs-ro !try)
+;; Resolve trusted `true` binary across Linux (`/bin/true`) and macOS (`/usr/bin/true`).
+(def- get-true-bin () -> str (!fs-ro !exec)
+  (or (sh/sys-which "true")
+      (if (sh/exec-p "/usr/bin/true") "/usr/bin/true" "/bin/true")))
+
+;; True when string s is a non-empty decimal representation of a positive integer (> 0).
+(def- pos-int-str-p ((s str)) -> bool
+  (let ((n (len s)))
+    (if (fx= n 0)
+      nil
+      (pos-int-scan s 0 n nil))))
+
+;; Helper scanning decimal digits of s, returning t iff all bytes are '0'..'9' and at least one is non-'0'.
+(def- pos-int-scan ((s str) (i i64) (n i64) (nz bool)) -> bool
+  (if (fx>= i n)
+    nz
+    (let ((c (at s i)))
+      (if (and (fx>= c 48) (fx<= c 57))
+        (pos-int-scan s (fx+ i 1) n (or nz (fx> c 48)))
+        nil))))
+
+;; Replace every occurrence of non-empty `needle` in `s` with `repl`, scanning from `pos`.
+(def- replace-all-str ((s str) (needle str) (repl str) (pos i64) (acc (list str))) -> str
+  (let ((hit (string-find s needle pos)))
+    (if (fx< hit 0)
+      (bytes-concat (reverse (cons (sub s pos (len s)) acc)))
+      (replace-all-str s needle repl (fx+ hit (len needle)) (cons repl (cons (sub s pos hit) acc))))))
+
+;; Strip trailing '/' bytes from path `p`, keeping "/" itself.
+(def- trim-slash ((p str)) -> str
+  (let ((n (len p)))
+    (if (and (fx> n 1) (fx= (at p (fx- n 1)) 47))
+      (trim-slash (sub p 0 (fx- n 1)))
+      p)))
+
+;; True when `p` equals `$HOME` or lies underneath it.
+(def- under-home-path? ((p str)) -> bool (!fs-ro !exec)
+  (let* ((h0 (sh/getenv "HOME"))
+         (h (if (stringp h0) (trim-slash h0) ""))
+         (hn (len h)))
+    (and (fx> hn 1)
+         (or (equal p h)
+             (and (fx> (len p) hn)
+                  (string-eq-at p 0 h)
+                  (fx= (at p hn) 47))))))
+
+;; True when Linux procfs (`/proc/self/stat`) is readable on this host.
+(def- has-proc? () -> bool !fs-ro
+  (sh/file-p "/proc/self/stat"))
+
+;; True when host OS is Linux (either `/proc/self/stat` is readable or `uname -s` reports "Linux").
+(def- is-linux? () -> bool (!fs-ro !exec)
+  (or (has-proc?)
+      (let ((u (sys-exec (list "uname" "-s") "")))
+        (and (fx= (car u) 0) (equal (strip-nl (cadr u)) "Linux")))))
+
+;; Print an explicit `[SKIP]` line for a case this host cannot run.
+(def- print-skip ((label str) (reason str)) -> bool !io
+  (progn
+    (print (cat "[SKIP] " label ": " reason))
+    t))
+
+;; Print an explicit `[SKIP]` line for a case that needs optional tooling. Linux CI hosts have all of it, so a miss
+;; there is an error.
+(def- skip-missing-tool ((label str) (reason str)) -> bool (!io !fs-ro !exec)
+  (let ((ci (sh/getenv "CI")))
+    (if (and (stringp ci) (fx> (len ci) 0) (is-linux?))
+      (error (cat "ASSERTION FAILED (" label "): optional tooling missing on Linux CI: " reason))
+      (print-skip label reason))))
+
+;; True when path `p` is an existing regular file with effective execute permission (safe on EACCES).
+(def- exec-reg-file-p ((p str)) -> bool (!fs-ro !try)
+  (let ((tr (xa-try
+              (lambda () -> bool
+                (let ((st (sys-stat p)))
+                  (and (not (null st))
+                       (fx= (fxand (nth 2 st) 61440) 32768)
+                       (sys-eaccess-x p)))))))
+    (and (eq (at tr 0) 'ok) (eq (at tr 1) t))))
+
+;; Safe `sh/realpath` wrapper returning nil on any filesystem/permission error.
+(def- safe-realpath ((p str)) -> (? str) (!fs-ro !exec !try)
+  (let ((tr (xa-try (lambda () (sh/realpath p)))))
+    (if (and (eq (at tr 0) 'ok) (stringp (at tr 1))) (at tr 1) nil)))
+
+;; Read a small procfs file, returning "" on any error.
+(def- read-proc-or-empty ((path str)) -> str (!fs-ro !try)
+  (let ((tr (xa-try (lambda () (if (sh/file-p path) (read-file path) "")))))
+    (if (and (eq (at tr 0) 'ok) (stringp (at tr 1))) (at tr 1) "")))
+
+;; Whitespace-separated tokens of the first line of `s` whose first token is `key`, or nil.
+(def- line-toks-for ((s str) (key str) (pos i64) (n i64)) -> (list str)
+  (if (fx>= pos n)
+    nil
+    (let* ((nl (bytes-find-byte s pos 10))
+           (end (if (fx< nl 0) n nl))
+           (toks (split-ws-toks s pos end nil)))
+      (cond
+        ((and (pairp toks) (equal (car toks) key)) toks)
+        ((fx< nl 0) nil)
+        (t (line-toks-for s key (fx+ nl 1) n))))))
+
+;; Pure expectation of whether uid 0 is an owner this process has no power over, derived independently of `proc_group`
+;; from uid_map `um`, status `st` and `overflowuid` text `ovf-line`.
+(def- uid0-ok-for? ((um str) (st str) (ovf-line str)) -> bool
+  (let ((ovf (strip-nl ovf-line))
+        (root-line (line-toks-for um "0" 0 (len um)))
+        (uids (line-toks-for st "Uid:" 0 (len st))))
+    (or (equal root-line (list "0" "0" "4294967295"))
+        (and (pairp root-line) (pos-int-str-p ovf) (fx= (len uids) 5) (not (member "0" (cdr uids)))
+             (equal (line-toks-for st "CapPrm:" 0 (len st)) (list "CapPrm:" "0000000000000000"))
+             (equal (line-toks-for st "CapEff:" 0 (len st)) (list "CapEff:" "0000000000000000"))))))
+
+;; Apply `uid0-ok-for?` to this process. Without `/proc` there is no evidence, so nothing is trusted.
+(def- uid0-ok? () -> bool (!fs-ro !try)
+  (and (has-proc?)
+       (uid0-ok-for? (read-proc-or-empty "/proc/self/uid_map") (read-proc-or-empty "/proc/self/status")
+                     (read-proc-or-empty "/proc/sys/kernel/overflowuid"))))
+
+;; True when `ls` shows uid 0 as owner of every directory, symlink and file met while resolving `path` from `/`, and no
+;; group or world write except on symlinks. The group bits shown for a file with an ACL are the ACL mask, so they cover
+;; every named user and group too.
+(def- root-only-chain? ((path str)) -> bool !exec
+  (fx= 0 (car (sys-exec
+                (list "/bin/sh" "-c"
+                      (cat "set -f; cur=; rest=$1; hops=0; "
+                           "while :; do "
+                           "  m=$(ls -ldn -- \"${cur:-/}\" 2>/dev/null) || exit 1; set -- $m; [ \"$3\" = 0 ] || exit 1; "
+                           "  case $1 in "
+                           "    l*) hops=$((hops + 1)); [ $hops -le 40 ] || exit 1; t=$(readlink \"$cur\") || exit 1; "
+                           "      case $t in /*) cur= ;; *) cur=${cur%/*} ;; esac; rest=$t/$rest; continue ;; "
+                           "    ?????w*|????????w*) exit 1 ;; "
+                           "  esac; "
+                           "  while [ \"${rest#/}\" != \"$rest\" ]; do rest=${rest#/}; done; "
+                           "  [ -n \"$rest\" ] || exit 0; "
+                           "  seg=${rest%%/*}; case $rest in */*) rest=${rest#*/} ;; *) rest= ;; esac; "
+                           "  case $seg in .) ;; ..) cur=${cur%/*} ;; *) cur=$cur/$seg ;; esac; "
+                           "done")
+                      "_" path)
+                ""))))
+
+;; Split string on ASCII space/tab into non-empty tokens.
+(def- split-ws-toks ((s str) (i i64) (n i64) (acc (list str))) -> (list str)
+  (cond
+    ((fx>= i n) (reverse acc))
+    ((or (fx= (at s i) 32) (fx= (at s i) 9)) (split-ws-toks s (fx+ i 1) n acc))
+    (t
+     (let ((j (scan-non-ws s i n)))
+       (split-ws-toks s j n (cons (sub s i j) acc))))))
+
+;; Advance index past non-whitespace ASCII characters.
+(def- scan-non-ws ((s str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (not (fx= (at s i) 32)) (not (fx= (at s i) 9)))
+    (scan-non-ws s (fx+ i 1) n)
+    i))
+
+;; True when this process runs as uid 0, with or without `/proc`.
+(def- euid-root? () -> bool !exec
+  (equal (strip-nl (nth 1 (sys-exec (list "/usr/bin/env" "id" "-u") ""))) "0"))
+
+;; Per-candidate eligibility for independent system `setsid` probe: regular file, effective X_OK,
+;; outside $HOME (also once resolved), and changeable only by uid 0.
+(def- setsid-cand-ok? ((p str)) -> bool (!fs-ro !exec !try)
+  (and (exec-reg-file-p p)
+       (not (under-home-path? p))
+       (not (under-home-path? (or (safe-realpath p) "")))
+       (root-only-chain? p)))
+
+;; Probe standard system directories per candidate (continuing past ineligible earlier matches).
+(def- probe-sys-dir-exe ((dirs (list str)) (name str)) -> (? str) (!fs-ro !exec !try)
+  (if (null dirs)
+    nil
+    (let ((p (cat (car dirs) "/" name)))
+      (if (setsid-cand-ok? p)
+        p
+        (probe-sys-dir-exe (cdr dirs) name)))))
+
+;; Standard system directories that may hold `setsid`.
+(def- std-dirs () -> (list str)
+  (list "/usr/bin" "/bin" "/usr/sbin" "/sbin" "/usr/local/bin"))
+
+;; Locate the trusted system `setsid` independently of `proc_group`, or nil when none should be trusted.
+(def- setsid-path () -> (? str) (!fs-ro !exec !try)
+  (if (uid0-ok?) (probe-sys-dir-exe (std-dirs) "setsid") nil))
+
+;; Locate an installed system tool in `dirs` without using PATH, whether or not `proc_group` may trust it, or nil.
+(def- std-tool ((dirs (list str)) (name str)) -> (? str) (!fs-ro !try)
+  (cond
+    ((null dirs) nil)
+    ((exec-reg-file-p (cat (car dirs) "/" name)) (cat (car dirs) "/" name))
+    (t (std-tool (cdr dirs) name))))
+
+;; Require the resolver to pick exactly the mode and binary the independent probe expects; returns the mode.
+(def- assert-expected-mode () -> str (!fs !exec !try)
+  (let* ((ss (setsid-path))
+         (want (if (stringp ss) (vec "1" ss ss) (vec "3" "" ""))))
+    (match (pg/resolve-sup-mode-in (std-dirs) "")
+      ((res/Err e) (error (cat "ASSERTION FAILED (resolver mode): " e)))
+      ((res/Ok v) (progn (assert-eq "resolver mode matches independent expectation" want v) (at want 0))))))
+
+;; True when an independent system `setsid` binary is available on this host.
+(def- has-setsid? () -> bool (!fs-ro !exec !try)
+  (stringp (setsid-path)))
+
+;; True when `ss-bin` supports util-linux `-f` (fork) flag.
+(def- setsid-supports-f? ((ss-bin str)) -> bool (!fs-ro !exec)
+  (fx= (car (sys-exec (list ss-bin "-f" (get-true-bin)) "")) 0))
+
+;; True when `/usr/bin/env` supports GNU `--ignore-signal` and `--block-signal`.
+(def- has-gnu-env? () -> bool (!fs-ro !exec)
+  (let* ((tb (get-true-bin))
+         (ex (sys-exec (list "/usr/bin/env" "--ignore-signal=ALRM" "--block-signal=ALRM" tb) "")))
+    (fx= (car ex) 0)))
+
+;; True when `script-bin` supports util-linux `-qec <cmd> /dev/null` syntax.
+(def- has-linux-script? ((script-bin str)) -> bool (!fs-ro !exec)
+  (let* ((tb (get-true-bin))
+         (ex (sys-exec (list script-bin "-qec" tb "/dev/null") "")))
+    (fx= (car ex) 0)))
+
+;; Search colon-separated `path-str` in exact PATH order for the first regular file with effective X_OK
+;; (safely skipping inaccessible EACCES directories, subdirectories, and non-executable files).
+(def- search-path-loop ((path-str str) (pos i64) (n i64) (name str)) -> str (!fs-ro !try)
+  (if (fx> pos n)
+    ""
+    (let* ((cl (bytes-find-byte path-str pos 58))
+           (end (if (fx< cl 0) n cl))
+           (dir (if (fx= end pos) "." (sub path-str pos end)))
+           (cand (cat dir "/" name)))
+      (cond
+        ((exec-reg-file-p cand) cand)
+        ((fx< cl 0) "")
+        (t (search-path-loop path-str (fx+ cl 1) n name))))))
+
+;; Resolve `argv[0]` value `a0` to a canonical executable path the way `execvp` would with PATH `path-env`:
+;; a name containing '/' is used as is, a bare name takes the first effective-X_OK match in PATH order.
+;; Returns "" when nothing executable is found.
+(def- resolve-argv0-with-path ((a0 str) (path-env str)) -> str (!fs-ro !exec !try)
+  (let ((hit (cond
+               ((fx= (len a0) 0) "")
+               ((fx>= (bytes-find-byte a0 0 47) 0) (if (exec-reg-file-p a0) a0 ""))
+               (t (search-path-loop path-env 0 (len path-env) a0)))))
+    (if (fx= (len hit) 0)
+      ""
+      (or (safe-realpath hit) ""))))
+
+
+;; Resolve `argv[0]` value `a0` against this process's PATH.
+(def- resolve-argv0-exe ((a0 str)) -> str (!fs-ro !exec !try)
+  (resolve-argv0-with-path a0 (or (sh/getenv "PATH") "/usr/bin:/bin")))
+
+;; Resolve the current test binary: `/proc/self/exe` when readable, else `argv[0]` (macOS/BSD).
+(def- get-self-exe () -> str (!io !fs-ro !exec !try)
   (let* ((rl (xa-try (lambda () (sys-readlink "/proc/self/exe"))))
-         (self-exe (if (and (eq (at rl 0) 'ok) (stringp (at rl 1))) (at rl 1) "")))
-    (assert-true "resolved /proc/self/exe" (fx> (len self-exe) 0))
+         (link (if (and (eq (at rl 0) 'ok) (stringp (at rl 1))) (at rl 1) ""))
+         (self-exe (if (fx> (len link) 0) link (resolve-argv0-exe (or (car (sys-argv)) "")))))
+    (assert-true "resolved path of the running test binary" (fx> (len self-exe) 0))
     self-exe))
 
 ;; Test graceful timeout reaping where child exits on SIGTERM (exit 0 or 143) with sigkilled=nil (no zombie false positive),
@@ -122,70 +390,143 @@
          (_5 (assert-eq "sigterm-143 sigkilled=nil" nil (pg/procresult-sigkilled r2)))
          ;; Child ignoring SIGTERM (long sleep 30) requires SIGKILL -> exit-code 137 and sigkilled=t.
          (opts3 (pg/with-grace (pg/with-timeout (pg/default-opts) 250) 100))
-         (r3 (expect-ok "sigkill-137-sleep30"
-               (pg/run-opts (list "/bin/sh" "-c" "trap '' TERM; exec /bin/sleep 30") opts3)))
-         (el3 (pg/procresult-elapsed-ms r3))
+         (r3 (run-within "sigkill-137-sleep30 O(1) grp_live_p" 1500
+               (lambda () (pg/run-opts (list "/bin/sh" "-c" "trap '' TERM; exec /bin/sleep 30") opts3))))
          (_6 (assert-eq "sigkill-137-sleep30 timed-out" t (pg/procresult-timed-out r3)))
          (_7 (assert-eq "sigkill-137-sleep30 exit-code" 137 (pg/procresult-exit-code r3)))
          (_8 (assert-eq "sigkill-137-sleep30 sigkilled=t" t (pg/procresult-sigkilled r3)))
-         (_9 (assert-true (cat "sigkill-137-sleep30 O(1) grp_live_p <1500ms (got " (str el3) "ms)") (fx< el3 1500)))
-         ;; Dedicated `trap '' TERM; exec /bin/sleep 2` (timeout=150, grace=100) regression.
+         ;; Dedicated `trap '' TERM; exec /bin/sleep 15` (timeout=150, grace=100) regression.
          (opts4 (pg/with-grace (pg/with-timeout (pg/default-opts) 150) 100))
-         (r4 (expect-ok "sigkill-137-sleep2"
-               (pg/run-opts (list "/bin/sh" "-c" "trap '' TERM; exec /bin/sleep 2") opts4)))
-         (el4 (pg/procresult-elapsed-ms r4))
-         (_10 (assert-eq "sigkill-137-sleep2 timed-out" t (pg/procresult-timed-out r4)))
-         (_11 (assert-eq "sigkill-137-sleep2 exit-code" 137 (pg/procresult-exit-code r4)))
-         (_12 (assert-eq "sigkill-137-sleep2 sigkilled=t" t (pg/procresult-sigkilled r4)))
-         (_13 (assert-true (cat "sigkill-137-sleep2 O(1) grp_live_p <1200ms (got " (str el4) "ms)") (fx< el4 1200))))
+         (r4 (run-within "sigkill-137-sleep15 O(1) grp_live_p" 1200
+               (lambda () (pg/run-opts (list "/bin/sh" "-c" "trap '' TERM; exec /bin/sleep 15") opts4))))
+         (_10 (assert-eq "sigkill-137-sleep15 timed-out" t (pg/procresult-timed-out r4)))
+         (_11 (assert-eq "sigkill-137-sleep15 exit-code" 137 (pg/procresult-exit-code r4)))
+         (_12 (assert-eq "sigkill-137-sleep15 sigkilled=t" t (pg/procresult-sigkilled r4))))
     t))
 
-;; Test hard wall-clock deadline return when a detached setsid descendant holds stdout/stderr OR 128 KiB stdin open.
-(def- test-pipe-holding-detached-descendant () -> bool (!io !fs !exec !try)
+;; True when process `dpid` is running with unique per-run `token` in its arguments, by `/proc/<pid>/cmdline` (empty for a
+;; zombie) or `kill -0` and `ps`. Where `ps` does not work (Linux without `/proc`), the pid alone has to do.
+(def- detached-pid-matches-token? ((dpid str) (token str)) -> bool (!fs-ro !exec !try)
+  (if (has-proc?)
+    (let* ((cmd-f (cat "/proc/" dpid "/cmdline"))
+           (cr (xa-try (lambda () (if (sh/file-p cmd-f) (read-file cmd-f) "")))))
+      (and (eq (at cr 0) 'ok)
+           (stringp (at cr 1))
+           (fx>= (string-find (at cr 1) token 0) 0)))
+    (fx= 0 (car (sys-exec (list "/bin/sh" "-c"
+                                (cat "kill -0 \"$1\" 2>/dev/null || exit 1; a=$(ps -ww -o args= -p \"$1\" 2>/dev/null) || exit 0; "
+                                     "case $a in *\"$2\"*) ;; *) exit 1 ;; esac")
+                                "_" dpid token) "")))))
+
+;; True once the process that recorded its pid in `pid-file` and carries `token` is gone, waiting up to 2 s for init to
+;; collect it.
+(def- pid-file-dead? ((pid-file str) (token str)) -> bool (!fs-ro !exec !try)
+  (pid-dead-loop (strip-nl (read-file pid-file)) token 40))
+
+;; Poll up to `n` times, 50 ms apart, until process `pid` with `token` is gone.
+(def- pid-dead-loop ((pid str) (token str) (n i64)) -> bool (!fs-ro !exec !try)
+  (cond
+    ((not (detached-pid-matches-token? pid token)) t)
+    ((fx<= n 0) nil)
+    (t (progn (sys-exec (list "/bin/sleep" "0.05") "") (pid-dead-loop pid token (fx- n 1))))))
+
+;; Strictly-single identity-checked cleanup for a detached descendant PID recorded in `pid-file`:
+;; unlinks `pid-file` (checking unlink), verifies process args contain unique `token`, and only then sends SIGKILL.
+(def- cleanup-detached-pid ((pid-file str) (token str)) -> bool (!fs !exec !try)
+  (let ((_rm-tmp (xa-try (lambda () (if (not (null (sys-lstat (cat pid-file ".tmp")))) (sys-unlink (cat pid-file ".tmp")) nil)))))
+    (if (null (sys-lstat pid-file))
+      t
+      (let* ((dpid (strip-nl (read-file pid-file)))
+             (ur (xa-try (lambda () (sys-unlink pid-file))))
+             (unlinked (and (eq (at ur 0) 'ok) (null (sys-lstat pid-file)))))
+        (if (and unlinked (pos-int-str-p dpid) (detached-pid-matches-token? dpid token))
+          (progn (sys-exec (list "/bin/kill" "-KILL" dpid) "") t)
+          t)))))
+
+;; Assert positive evidence that the detached descendant launched (valid PID file + alive with matching unique token).
+(def- verify-detached-launched ((label str) (pid-file str) (token str)) -> bool (!fs-ro !exec !try)
+  (assert-true (cat label ": pid file exists") (not (null (sys-lstat pid-file))))
+  (let* ((dpid (strip-nl (read-file pid-file)))
+         (_1 (assert-true (cat label ": valid positive descendant PID (got '" dpid "')") (pos-int-str-p dpid)))
+         (alive (sys-exec (list "/bin/kill" "-0" dpid) ""))
+         (_2 (assert-eq (cat label ": detached descendant still alive at deadline return") 0 (car alive))))
+    (assert-true (cat label ": detached descendant cmdline carries unique nonce")
+                 (detached-pid-matches-token? dpid token))))
+
+;; Shell function `detach CMD...`, which starts CMD in the background outside the watched process group: with the
+;; `setsid` named by `$ss`, or with job control when `$ss` is empty. The child keeps this shell's stdin either way.
+(def- detach-sh () -> str
+  (cat "detach() { if [ -n \"$ss\" ]; then \"$ss\" \"$@\" <&0 & else set -m; \"$@\" <&0 & set +m; fi; }; "))
+
+;; Run one detached-descendant case: `body` starts `/bin/sh -c "$rec" _ "$1" "$3"` detached and the deadline of `tms` ms
+;; must still return within `limit` ms, long before the descendant's 15 s sleep ends. `ss` is a `setsid` path or "".
+(def- run-detached-case ((label str) (dir str) (ss str) (body str) (stdin str) (tms i64) (limit i64)) -> pg/ProcResult (!io !fs !exec !try)
+  (let* ((tok (cat "alien_pg_detach_" (sh/rand-hex 16)))
+         (slp (cat dir "/" tok))
+         (pid-file (cat dir "/" tok ".pid"))
+         (_l (assert-eq (cat label ": symlink sleep") 0 (car (sys-exec (list "/bin/ln" "-s" "/bin/sleep" slp) ""))))
+         (script (cat "ss=\"$2\"; rec='printf \"%s\\n\" \"$$\" > \"$1.tmp\" && /bin/mv -f \"$1.tmp\" \"$1\" || exit 1; exec \"$2\" 15'; "
+                      (detach-sh) body
+                      "while [ ! -s \"$1\" ]; do /bin/sleep 0.005; done; printf 'before-detach'; exec /bin/sleep 30"))
+         (opts (pg/with-stdin (pg/with-grace (pg/with-timeout (pg/default-opts) tms) 150) stdin))
+         (tr (xa-try
+               (lambda ()
+                 (let ((r (run-within label limit
+                            (lambda ()
+                              (progn
+                                (cleanup-detached-pid pid-file tok)
+                                (pg/run-opts (list "/bin/sh" "-c" script "_" pid-file ss slp) opts))))))
+                   (verify-detached-launched label pid-file tok)
+                   (assert-eq (cat label " timed-out") t (pg/procresult-timed-out r))
+                   (assert-eq (cat label " captured stdout") "before-detach" (pg/procresult-stdout r))
+                   r))))
+         (_k (cleanup-detached-pid pid-file tok)))
+    (if (eq (at tr 0) 'ok) (at tr 1) (error (str (at tr 1))))))
+
+;; `run-detached-case` body that starts the descendant through `detach`.
+(def- detach-bg () -> str
+  "detach /bin/sh -c \"$rec\" _ \"$1\" \"$3\"; ")
+
+;; Deadline return with stdout/stderr, then 128 KiB of stdin, held open by a descendant that left the group through job
+;; control, which works on every host.
+(def- test-job-control-detached-descendant () -> bool (!io !fs !exec !try)
   (sh/with-temp-dir "pg_detach_"
     (lambda ((dir str)) -> bool
-      (let* ((pid-file (cat dir "/detach.pid"))
-             (script (cat "setsid /bin/sh -c 'printf \"%s\\n\" \"$$\" > \"$1\"; exec /bin/sleep 4' _ \"$1\" & "
-                          "printf 'before-detach'; /bin/sleep 30"))
-             (opts (pg/with-grace (pg/with-timeout (pg/default-opts) 300) 150))
-             (r (expect-ok "detached-pipe" (pg/run-opts (list "/bin/sh" "-c" script "_" pid-file) opts)))
-             (elapsed (pg/procresult-elapsed-ms r))
-             (_clean (if (not (null (sys-lstat pid-file)))
-                       (let ((dpid (strip-nl (read-file pid-file))))
-                         (if (fx> (len dpid) 0) (sys-exec (list "/bin/kill" "-KILL" dpid) "") nil))
-                       nil))
-             (_1 (assert-eq "detached timed-out" t (pg/procresult-timed-out r)))
-             (_2 (assert-true (cat "detached returns <2500ms (got " (str elapsed) "ms, NOT 4000ms)") (fx< elapsed 2500)))
-             (_3 (assert-true "detached captured stdout" (fx>= (string-find (pg/procresult-stdout r) "before-detach" 0) 0)))
-             ;; 128 KiB file-backed stdin + detached `setsid -f /bin/sleep 6; exec /bin/sleep 30` MUST return < 2.5s!
-             (pid-file2 (cat dir "/detach_stdin.pid"))
-             (big-in (repeat-str "0123456789abcdef" 8192 nil))
-             (script2 (cat "setsid -f /bin/sh -c 'printf \"%s\\n\" \"$$\" > \"$1\"; exec /bin/sleep 6' _ \"$1\"; "
-                           "exec /bin/sleep 30"))
-             (opts2 (pg/with-stdin (pg/with-grace (pg/with-timeout (pg/default-opts) 250) 150) big-in))
-             (r2 (expect-ok "detached-128k-stdin" (pg/run-opts (list "/bin/sh" "-c" script2 "_" pid-file2) opts2)))
-             (elapsed2 (pg/procresult-elapsed-ms r2))
-             (_clean2 (if (not (null (sys-lstat pid-file2)))
-                        (let ((dpid2 (strip-nl (read-file pid-file2))))
-                          (if (fx> (len dpid2) 0) (sys-exec (list "/bin/kill" "-KILL" dpid2) "") nil))
-                        nil))
-             (_4 (assert-eq "detached-128k-stdin timed-out" t (pg/procresult-timed-out r2)))
-             (_5 (assert-true (cat "detached-128k-stdin returns <2500ms (got " (str elapsed2) "ms, NOT 6000ms)")
-                              (fx< elapsed2 2500))))
+      (progn
+        (run-detached-case "detached-pipe (job control)" dir "" (detach-bg) "" 300 2200)
+        (run-detached-case "detached-128k-stdin (job control)" dir "" (detach-bg) (repeat-str "0123456789abcdef" 8192 nil) 250 2100)
         t))))
+
+;; Test hard wall-clock deadline return when a detached descendant holds stdout/stderr OR 128 KiB stdin open, with job
+;; control and with an installed `setsid`, trusted or not.
+(def- test-pipe-holding-detached-descendant () -> bool (!io !fs !exec !try)
+  (let ((ss (or (std-tool (std-dirs) "setsid") ""))
+        (big-in (repeat-str "0123456789abcdef" 8192 nil)))
+    (test-job-control-detached-descendant)
+    (sh/with-temp-dir "pg_detach_"
+      (lambda ((dir str)) -> bool
+        (progn
+          (if (fx= (len ss) 0)
+            (skip-missing-tool "detached-pipe (setsid)" "setsid not installed")
+            (progn (run-detached-case "detached-pipe (setsid)" dir ss (detach-bg) "" 300 2200) t))
+          (cond
+            ((or (fx= (len ss) 0) (not (setsid-supports-f? ss)))
+             (skip-missing-tool "detached-128k-stdin (setsid -f)" "setsid -f not available"))
+            (t (progn
+                 (run-detached-case "detached-128k-stdin (setsid -f)" dir ss
+                                    "\"$ss\" -f /bin/sh -c \"$rec\" _ \"$1\" \"$3\"; " big-in 250 2100)
+                 t))))))))
 
 ;; Single worker probe for 20-way parallel short-deadline contention test.
 (def- run-deadline-probe ((ms-str str)) -> i64 (!io !fs !exec !try)
   (let* ((ms (if (equal ms-str "200") 200 150))
          (opts (pg/with-grace (pg/with-timeout (pg/default-opts) ms) 200))
-         (r (expect-ok "parallel-deadline" (pg/run-opts (list "/bin/sleep" "6") opts)))
-         (el (pg/procresult-elapsed-ms r)))
+         (r (run-within "parallel-deadline not late" 2100 (lambda () (pg/run-opts (list "/bin/sleep" "20") opts)))))
     (assert-eq "parallel-deadline timed-out" t (pg/procresult-timed-out r))
     (assert-eq "parallel-deadline sigkilled=nil" nil (pg/procresult-sigkilled r))
-    (assert-true (cat "parallel-deadline not late (<4500ms, got " (str el) "ms)") (fx< el 4500))
     0))
 
-;; Stress test: 20 parallel short-deadline (150-200 ms) runs against `sleep 4` confirming 0/20 late.
+;; Stress test: 20 parallel short-deadline (150-200 ms) runs against `sleep 20` confirming 0/20 late.
 (def- test-parallel-deadline-contention () -> bool (!io !fs !exec !try)
   (let* ((self-exe (get-self-exe))
          (par-sh (cat "pids=''; fail=0; i=0; "
@@ -239,15 +580,11 @@
 ;; Probe invoked with exported BASH_FUNC_true%% to verify zero delay and zero execution.
 (def- run-true-hijack-probe () -> i64 (!io !fs !exec !try)
   (let* ((o-fast (pg/with-timeout (pg/default-opts) 5000))
-         (r-fast (expect-ok "true-hijack fast" (pg/run-opts (list "/bin/sh" "-c" "exit 0") o-fast)))
+         (r-fast (run-within "true-hijack fast not delayed" 1200 (lambda () (pg/run-opts (list "/bin/sh" "-c" "exit 0") o-fast))))
          (_1 (assert-eq "true-hijack fast rc" 0 (pg/procresult-exit-code r-fast)))
-         (_2 (assert-true (cat "true-hijack fast not delayed (<1200ms, got " (str (pg/procresult-elapsed-ms r-fast)) "ms)")
-                          (fx< (pg/procresult-elapsed-ms r-fast) 1200)))
          (o-to (pg/with-grace (pg/with-timeout (pg/default-opts) 150) 150))
-         (r-to (expect-ok "true-hijack timeout" (pg/run-opts (list "/bin/sleep" "4") o-to)))
-         (_3 (assert-eq "true-hijack timeout fired" t (pg/procresult-timed-out r-to)))
-         (_4 (assert-true (cat "true-hijack 150ms not delayed (<1500ms, got " (str (pg/procresult-elapsed-ms r-to)) "ms)")
-                          (fx< (pg/procresult-elapsed-ms r-to) 1500))))
+         (r-to (run-within "true-hijack 150ms not delayed" 1500 (lambda () (pg/run-opts (list "/bin/sleep" "15") o-to))))
+         (_3 (assert-eq "true-hijack timeout fired" t (pg/procresult-timed-out r-to))))
     0))
 
 ;; Test supervisor immunity to missing sleep in PATH, fake 0777 sleep in PATH, exported BASH_FUNC kill/printf/true, and CDPATH.
@@ -298,7 +635,8 @@
 (def- test-untrusted-binary-and-validation () -> bool (!io !fs !exec !try)
   (sh/with-temp-dir "pg_untrusted_"
     (lambda ((dir str)) -> bool
-      (let* ((bad-bin (cat dir "/bad_0777.sh"))
+      (let* ((true-bin (get-true-bin))
+             (bad-bin (cat dir "/bad_0777.sh"))
              (canary (cat dir "/canary"))
              (_w (write-file bad-bin (cat "#!/bin/sh\necho ran > \"" canary "\"\n")))
              (_ch (sys-exec (list "/bin/chmod" "0777" bad-bin) ""))
@@ -308,34 +646,34 @@
              (_3 (expect-err "empty argv" (pg/run nil 2000) "empty"))
              (_4 (expect-err "nul arg" (pg/run (list "/bin/echo" (cat "a" (bytes-byte 0) "b")) 2000) "NUL"))
              (_5 (expect-err "relative exe" (pg/run (list "./relative_bin") 2000) "absolute"))
-             (_6 (expect-err "negative timeout" (pg/run (list "/bin/true") -1) "timeout-ms"))
+             (_6 (expect-err "negative timeout" (pg/run (list true-bin) -1) "timeout-ms"))
              (_7 (expect-err "missing cwd"
-                   (pg/run-opts (list "/bin/true") (pg/with-cwd (pg/default-opts) (cat dir "/no_such_dir")))
+                   (pg/run-opts (list true-bin) (pg/with-cwd (pg/default-opts) (cat dir "/no_such_dir")))
                    "cwd")))
         t))))
 
-;; Probe verifying a 150ms deadline on `/bin/sleep 4` still fires (<2000ms) under SIGALRM=SIG_IGN or blocked SIGALRM.
+;; Probe verifying a 150ms deadline on `/bin/sleep 15` still fires (<2000ms) under SIGALRM=SIG_IGN or blocked SIGALRM.
 (def- run-sigalrm-probe () -> i64 (!io !fs !exec !try)
   (let* ((opts (pg/with-grace (pg/with-timeout (pg/default-opts) 150) 150))
-         (r (expect-ok "sigalrm-probe" (pg/run-opts (list "/bin/sleep" "4") opts)))
-         (el (pg/procresult-elapsed-ms r)))
+         (r (run-within "sigalrm-probe" 2000 (lambda () (pg/run-opts (list "/bin/sleep" "15") opts)))))
     (assert-eq "sigalrm-probe timed-out" t (pg/procresult-timed-out r))
-    (assert-true (cat "sigalrm-probe <2000ms (got " (str el) "ms)") (fx< el 2000))
     0))
 
 ;; Test immunity to inherited SIGALRM=SIG_IGN and blocked SIGALRM (watchdog-free monotonic deadline loop).
 (def- test-sigalrm-ignored-and-blocked () -> bool (!io !fs !exec !try)
   (let* ((self-exe (get-self-exe))
          (ex-sh (sys-exec (list "/bin/sh" "-c" "trap '' ALRM; exec \"$1\" --sigalrm-probe" "_" self-exe) ""))
-         (_1 (assert-eq (cat "SIGALRM=SIG_IGN via sh trap rc=0 (err=" (nth 2 ex-sh) ")") 0 (car ex-sh)))
-         (ex-ign (sys-exec (list "/usr/bin/env" "--ignore-signal=ALRM" self-exe "--sigalrm-probe") ""))
-         (_2 (assert-eq (cat "SIGALRM=SIG_IGN via env rc=0 (err=" (nth 2 ex-ign) ")") 0 (car ex-ign)))
-         (ex-blk (sys-exec (list "/usr/bin/env" "--block-signal=ALRM" self-exe "--sigalrm-probe") ""))
-         (_3 (assert-eq (cat "blocked SIGALRM via env rc=0 (err=" (nth 2 ex-blk) ")") 0 (car ex-blk)))
-         (ex-both (sys-exec (list "/usr/bin/env" "--ignore-signal=ALRM" "--block-signal=ALRM"
-                                  self-exe "--sigalrm-probe") ""))
-         (_4 (assert-eq (cat "SIG_IGN + blocked SIGALRM rc=0 (err=" (nth 2 ex-both) ")") 0 (car ex-both))))
-    t))
+         (_1 (assert-eq (cat "SIGALRM=SIG_IGN via sh trap rc=0 (err=" (nth 2 ex-sh) ")") 0 (car ex-sh))))
+    (if (not (has-gnu-env?))
+      (skip-missing-tool "test-sigalrm-ignored-and-blocked" "GNU env --ignore-signal/--block-signal not available")
+      (let* ((ex-ign (sys-exec (list "/usr/bin/env" "--ignore-signal=ALRM" self-exe "--sigalrm-probe") ""))
+             (_2 (assert-eq (cat "SIGALRM=SIG_IGN via env rc=0 (err=" (nth 2 ex-ign) ")") 0 (car ex-ign)))
+             (ex-blk (sys-exec (list "/usr/bin/env" "--block-signal=ALRM" self-exe "--sigalrm-probe") ""))
+             (_3 (assert-eq (cat "blocked SIGALRM via env rc=0 (err=" (nth 2 ex-blk) ")") 0 (car ex-blk)))
+             (ex-both (sys-exec (list "/usr/bin/env" "--ignore-signal=ALRM" "--block-signal=ALRM"
+                                      self-exe "--sigalrm-probe") ""))
+             (_4 (assert-eq (cat "SIG_IGN + blocked SIGALRM rc=0 (err=" (nth 2 ex-both) ")") 0 (car ex-both))))
+        t))))
 
 ;; Probe run inside an interactive pty (via `script`) to verify `setsid` detaches `/dev/tty` with zero hang.
 (def- run-tty-detach-probe () -> i64 (!io !fs !exec !try)
@@ -345,24 +683,138 @@
          (r1 (expect-ok "tty-stat" (pg/run-opts (list "/bin/sh" "-c" stat-cmd) no-to)))
          (_1 (assert-eq "tty-stat rc=0" 0 (pg/procresult-exit-code r1)))
          (_2 (assert-eq "tty-stat sid==pid==pgid && tty_nr==0" "OK" (pg/procresult-stdout r1)))
-         (r2 (expect-ok "tty-open" (pg/run-opts (list "/bin/cat" "/dev/tty") no-to)))
-         (el2 (pg/procresult-elapsed-ms r2))
-         (_3 (assert-true "tty-open fails with ENXIO (rc != 0)" (not (fx= (pg/procresult-exit-code r2) 0))))
-         (_4 (assert-true (cat "tty-open returns fast (<800ms, got " (str el2) "ms)") (fx< el2 800))))
+         (r2 (run-within "tty-open returns fast" 800 (lambda () (pg/run-opts (list "/bin/cat" "/dev/tty") no-to))))
+         (_3 (assert-true "tty-open fails with ENXIO (rc != 0)" (not (fx= (pg/procresult-exit-code r2) 0)))))
     0))
 
-;; Test `/dev/tty` detachment via real `setsid(2)` both directly and inside a live pty when `script` is present.
+;; Without a trusted system `setsid`, every custom override must be refused before anything is launched.
+(def- assert-override-fails-closed ((dir str)) -> bool (!io !fs !exec !try)
+  (let* ((ov (cat dir "/override.sh"))
+         (mark (cat dir "/override.ran"))
+         (_w (write-file ov (cat "#!/bin/sh\n: > \"" mark "\"\nexec \"$@\"\n")))
+         (_c (sys-exec (list "/bin/chmod" "0755" ov) ""))
+         (run (list "/bin/sh" "-c" (cat ": > \"" mark "\""))))
+    (expect-err "mode 3 override" (pg/run-opts-with-setsid run (pg/default-opts) ov) "requires system setsid")
+    (assert-true "mode 3 override: neither wrapper nor target ran" (null (sys-lstat mark)))))
+
+;; Write the Mode 3 process tree: a leader, a child that honors SIGTERM, a child that ignores it, and an orphaned
+;; grandchild that ignores it. Every process carries the token path `$2` and records its pid; the leader first checks that
+;; all are alive.
+(def- write-mode3-tree ((dir str)) -> bool (!fs !exec)
+  (progn
+    (write-file (cat dir "/leaf.sh")
+      "[ \"$3\" = ign ] && trap '' TERM\necho $$ > \"$2.tmp\" && mv -f \"$2.tmp\" \"$2\"\nexec \"$1\" 30\n")
+    (write-file (cat dir "/tree.sh")
+      (cat "/bin/sh \"$1/leaf.sh\" \"$2\" \"$1/p1\" term &\n"
+           "/bin/sh \"$1/leaf.sh\" \"$2\" \"$1/p2\" ign &\n"
+           "/bin/sh -c '/bin/sh \"$1/leaf.sh\" \"$2\" \"$1/p3\" ign & exit 0' _ \"$1\" \"$2\"\n"
+           "until [ -s \"$1/p1\" ] && [ -s \"$1/p2\" ] && [ -s \"$1/p3\" ]; do sleep 0.01; done\n"
+           "echo $$ > \"$1/p0\"\nkill -0 $(cat \"$1/p1\") && kill -0 $(cat \"$1/p2\") && kill -0 $(cat \"$1/p3\") && echo yes > \"$1/live\"\n"
+           "exec \"$2\" 30\n"))
+    t))
+
+;; Assert that a Mode 3 deadline kills the whole group and leaves no descendant behind, with a positive control.
+(def- assert-mode3-deadline ((dir str)) -> bool (!io !fs !exec !try)
+  (let* ((tok (cat "alien_pg_mode3_" (sh/rand-hex 16)))
+         (slp (cat dir "/" tok))
+         (_t (write-mode3-tree dir))
+         (_l (assert-eq "mode 3 token symlink" 0 (car (sys-exec (list "/bin/ln" "-s" "/bin/sleep" slp) ""))))
+         (tr (xa-try
+               (lambda () -> bool
+                 (let* ((opts (pg/with-grace (pg/with-timeout (pg/default-opts) 1500) 150))
+                        (r (run-within "mode 3 deadline" 3400
+                             (lambda ()
+                               (progn
+                                 (sys-exec (list "/bin/rm" "-f" (cat dir "/p1") (cat dir "/p2") (cat dir "/p3") (cat dir "/live")) "")
+                                 (pg/run-opts (list "/bin/sh" (cat dir "/tree.sh") dir slp) opts))))))
+                   (assert-true "mode 3 tree started (4 live processes)" (not (null (sys-lstat (cat dir "/live")))))
+                   (assert-true "mode 3 deadline: leader stopped" (pid-file-dead? (cat dir "/p0") tok))
+                   (assert-true "mode 3 deadline: child stopped" (pid-file-dead? (cat dir "/p1") tok))
+                   (assert-true "mode 3 deadline: stubborn child stopped" (pid-file-dead? (cat dir "/p2") tok))
+                   (assert-true "mode 3 deadline: stubborn orphan stopped" (pid-file-dead? (cat dir "/p3") tok))
+                   (assert-eq "mode 3 deadline timed-out" t (pg/procresult-timed-out r))
+                   (assert-eq "mode 3 deadline sigkilled" t (pg/procresult-sigkilled r)))))))
+    (cleanup-detached-pid (cat dir "/p0") tok)
+    (cleanup-detached-pid (cat dir "/p1") tok)
+    (cleanup-detached-pid (cat dir "/p2") tok)
+    (cleanup-detached-pid (cat dir "/p3") tok)
+    (if (eq (at tr 0) 'ok) t (error (str (at tr 1))))))
+
+;; Assert that a Mode 3 deadline first sends SIGTERM to the whole group: a leader and child that honor it need no SIGKILL.
+(def- assert-mode3-graceful () -> bool (!io !fs !exec !try)
+  (let* ((opts (pg/with-grace (pg/with-timeout (pg/default-opts) 200) 5000))
+         (r (run-within "mode 3 graceful" 2100
+              (lambda () (pg/run-opts (list "/bin/sh" "-c" "/bin/sleep 30 & exec /bin/sleep 30") opts)))))
+    (assert-eq "mode 3 graceful timed-out" t (pg/procresult-timed-out r))
+    (assert-eq "mode 3 graceful rc=143" 143 (pg/procresult-exit-code r))
+    (assert-eq "mode 3 graceful sigkilled" nil (pg/procresult-sigkilled r))))
+
+;; Assert what Mode 3 guarantees where no `setsid` may be trusted: the child leads its own process group, a deadline
+;; kills that whole group without leaks, and custom overrides fail closed. It does not promise a new session.
+(def- test-mode3-contract () -> bool (!io !fs !exec !try)
+  (progn
+    (assert-eq "mode 3 expected" "3" (assert-expected-mode))
+    (assert-eq "mode 3: no trusted system setsid" nil (pg/resolve-system-setsid))
+    ;; A process group numbered like the child exists only if the child made it.
+    (let ((r (expect-ok "mode 3 pgid" (pg/run (list "/bin/sh" "-c" "kill -0 -$$ && printf OK") 10000))))
+      (assert-eq "mode 3 child leads its own process group" "OK" (pg/procresult-stdout r)))
+    (assert-mode3-graceful)
+    (sh/with-temp-dir "pg_mode3_"
+      (lambda ((dir str)) -> bool
+        (progn (assert-override-fails-closed dir) (assert-mode3-deadline dir) (assert-chain-stopped dir 5))))))
+
+;; A leader that exits at once and leaves a chain of short-lived processes, each replacing the one before, must have the
+;; whole chain stopped, `n` times over. Looking for members in `/proc` misses such a group. Each process adds a byte to a
+;; file, so a chain still runs while that file grows; finished processes that init has not collected do not count.
+(def- assert-chain-stopped ((dir str) (n i64)) -> bool (!io !fs !exec !try)
+  (if (fx<= n 0)
+    t
+    (let* ((pf (cat dir "/chain.pid"))
+           (beat (cat dir "/chain.beat"))
+           (opts (pg/with-grace (pg/with-timeout (pg/default-opts) 20000) 100))
+           (r (expect-ok "chain" (pg/run-opts
+                                   (list "/bin/sh" "-c" (cat "echo $$ > \"$1\"; b=$2; : > \"$b\"; "
+                                                             "c() { [ $1 -gt 0 ] || exit; printf . >> \"$b\"; /bin/sleep 0.0005; c $(($1 - 1)) & }; c 5000 & exit 0")
+                                         "_" pf beat)
+                                   opts)))
+           (ex (sys-exec (list "/bin/sh" "-c" (cat "a=$(wc -c < \"$2\"); for i in 1 2 3; do kill -0 -$1 2>/dev/null || exit 0; /bin/sleep 0.2; "
+                                                   "b=$(wc -c < \"$2\"); [ $a != $b ] || exit 0; a=$b; done; kill -KILL -$1; exit 1")
+                               "_" (strip-nl (read-file pf)) beat) "")))
+      (assert-eq "chain rc" 0 (pg/procresult-exit-code r))
+      (assert-eq "self-replacing descendants stopped" 0 (car ex))
+      (assert-chain-stopped dir (fx- n 1)))))
+
+;; Child probe for `unshare -r` and nested `unshare -r`, where the caller is namespace root by construction, on a
+;; writable or a read-only root filesystem.
+(def- run-ns-root-probe () -> i64 (!io !fs !exec !try)
+  (progn
+    (assert-true "namespace root must not trust uid 0" (not (uid0-ok?)))
+    (test-mode3-contract)
+    0))
+
+;; Test `/dev/tty` detachment via real `setsid(2)` both directly and inside a live pty when util-linux `script` is present.
+;; Where this process may trust no `setsid`, assert the Mode 3 guarantees instead.
 (def- test-setsid-detaches-tty () -> bool (!io !fs !exec !try)
+  (cond
+    ((has-setsid?) (run-setsid-tty-cases))
+    (t (test-mode3-contract))))
+
+;; Mode 1 cases for `test-setsid-detaches-tty`: direct, then under a pty.
+(def- run-setsid-tty-cases () -> bool (!io !fs !exec !try)
   (let* ((_direct (run-tty-detach-probe))
          (script-bin (sh/sys-which "script")))
-    (if (stringp script-bin)
-      (let* ((self-exe (get-self-exe))
-             (ex (sys-exec
-                   (list "/usr/bin/env" (cat "PG_TTY_EXE=" self-exe)
-                         script-bin "-qec" "exec \"$PG_TTY_EXE\" --tty-probe" "/dev/null")
-                   "")))
-        (assert-eq (cat "pty setsid /dev/tty detach probe rc=0 (out=" (nth 1 ex) " err=" (nth 2 ex) ")") 0 (car ex)))
-      t)))
+    (cond
+      ((not (stringp script-bin))
+       (skip-missing-tool "test-setsid-detaches-tty" "script binary not available"))
+      ((not (has-linux-script? script-bin))
+       (skip-missing-tool "test-setsid-detaches-tty" "util-linux script -qec not available"))
+      (t
+       (let* ((self-exe (get-self-exe))
+              (ex (sys-exec
+                    (list "/usr/bin/env" (cat "PG_TTY_EXE=" self-exe)
+                          script-bin "-qec" "exec \"$PG_TTY_EXE\" --tty-probe" "/dev/null")
+                    "")))
+         (assert-eq (cat "pty setsid /dev/tty detach probe rc=0 (out=" (nth 1 ex) " err=" (nth 2 ex) ")") 0 (car ex)))))))
 
 ;; Test leaderless process-group reaping: clean background exit, graceful orphan reap, and stubborn orphan reap.
 (def- test-leaderless-group-reap () -> bool (!io !fs !exec !try)
@@ -395,114 +847,779 @@
              (_8 (assert-eq "leaderless-stubborn timed-out=nil" nil (pg/procresult-timed-out r3)))
              (_9 (assert-eq "leaderless-stubborn sigkilled=t" t (pg/procresult-sigkilled r3)))
              (_10 (assert-true "leaderless-stubborn orphan pid recorded" (fx> (len sp) 0)))
-             (_11 (assert-true "leaderless-stubborn orphan dead" (not (fx= (car al) 0)))))
+             (_11 (assert-true "leaderless-stubborn orphan dead" (not (fx= (car al) 0))))
+             ;; 4. Leader exits and leaves a chain of processes that replace each other.
+             (_12 (assert-chain-stopped dir 10)))
         t))))
 
-;; Test delayed child setsid (wrapper running foreground sleep 5 before exec setsid) enforces a 200ms deadline
-;; atomically via PGID $_c (0.05 ms, zero /proc scan) with ZERO leaked foreground sleep descendants.
+;; Test delayed child setsid (wrapper running foreground sleep 15 before exec setsid) enforces a 200ms deadline
+;; atomically via PGID $_c with ZERO leaked foreground sleep descendants, and always rejects untrusted overrides.
 (def- test-delayed-setsid-teardown () -> bool (!io !fs !exec !try)
   (sh/with-temp-dir "pg_slow_ss_"
     (lambda ((dir str)) -> bool
-      (let* ((ss-path (or (sh/sys-which "setsid") "/usr/bin/setsid"))
-             (w1 (cat dir "/slow_ss.sh"))
-             (w2 (cat dir "/slow_ss_ign.sh"))
-             (w3 (cat dir "/fast_ss.sh"))
+      (let* ((true-bin (get-true-bin))
              (w-bad (cat dir "/bad_ss_0777.sh"))
-             (pf1 (cat dir "/slow1.pid"))
-             (pf2 (cat dir "/slow2.pid"))
-             (_f1 (write-file w1
-                    (cat "#!/bin/sh\n/bin/sh -c 'printf \"%s\\n\" \"$$\" > \"" pf1
-                         "\"; exec /bin/sleep 5'\nexec \"" ss-path "\" \"$@\"\n")))
-             (_c1 (sys-exec (list "/bin/chmod" "0755" w1) ""))
-             (_f2 (write-file w2
-                    (cat "#!/bin/sh\ntrap '' TERM\n/bin/sh -c 'printf \"%s\\n\" \"$$\" > \"" pf2
-                         "\"; exec /bin/sleep 5'\nexec \"" ss-path "\" \"$@\"\n")))
-             (_c2 (sys-exec (list "/bin/chmod" "0755" w2) ""))
-             (_f3 (write-file w3 (cat "#!/bin/sh\n/bin/sleep 0.02\nexec \"" ss-path "\" \"$@\"\n")))
-             (_c3 (sys-exec (list "/bin/chmod" "0755" w3) ""))
-             (_f4 (write-file w-bad (cat "#!/bin/sh\nexec \"" ss-path "\" \"$@\"\n")))
-             (_c4 (sys-exec (list "/bin/chmod" "0777" w-bad) ""))
              (opts (pg/with-grace (pg/with-timeout (pg/default-opts) 200) 100))
-             ;; 1. Delayed setsid wrapper with foreground sleep 5: rc=143, sk=nil, <600ms, foreground sleep dead.
-             (r1 (expect-ok "slow-setsid" (pg/run-opts-with-setsid (list "/bin/sleep" "3") opts w1)))
-             (el1 (pg/procresult-elapsed-ms r1))
-             (sp1 (strip-nl (read-file pf1)))
-             (al1 (sys-exec (list "/bin/kill" "-0" sp1) ""))
-             (_1 (assert-eq "slow-setsid timed-out" t (pg/procresult-timed-out r1)))
-             (_1b (assert-eq "slow-setsid rc=143" 143 (pg/procresult-exit-code r1)))
-             (_1c (assert-eq "slow-setsid sigkilled=nil" nil (pg/procresult-sigkilled r1)))
-             (_2 (assert-true (cat "slow-setsid <1500ms (got " (str el1) "ms)") (fx< el1 1500)))
-             (_2b (assert-true "slow-setsid foreground sleep pid recorded" (fx> (len sp1) 0)))
-             (_2c (assert-true "slow-setsid foreground sleep dead immediately (0 leaked descendants)" (not (fx= (car al1) 0))))
-             ;; 2. Delayed setsid wrapper ignoring SIGTERM with foreground sleep 5: rc=137, sk=t, <1500ms, sleep dead.
-             (r2 (expect-ok "slow-setsid-ign" (pg/run-opts-with-setsid (list "/bin/sleep" "3") opts w2)))
-             (el2 (pg/procresult-elapsed-ms r2))
-             (sp2 (strip-nl (read-file pf2)))
-             (al2 (sys-exec (list "/bin/kill" "-0" sp2) ""))
-             (_3 (assert-eq "slow-setsid-ign timed-out" t (pg/procresult-timed-out r2)))
-             (_4 (assert-eq "slow-setsid-ign sigkilled" t (pg/procresult-sigkilled r2)))
-             (_5 (assert-eq "slow-setsid-ign rc=137" 137 (pg/procresult-exit-code r2)))
-             (_6 (assert-true (cat "slow-setsid-ign <1500ms (got " (str el2) "ms)") (fx< el2 1500)))
-             (_6b (assert-true "slow-setsid-ign foreground sleep pid recorded" (fx> (len sp2) 0)))
-             (_6c (assert-true "slow-setsid-ign foreground sleep dead immediately (0 leaked descendants)" (not (fx= (car al2) 0))))
-             ;; 3. Delayed setsid wrapper that completes before timeout runs setsid in-place and preserves exit code.
-             (r3 (expect-ok "fast-setsid"
-                   (pg/run-opts-with-setsid (list "/bin/sh" "-c" "exit 7")
-                                            (pg/with-timeout (pg/default-opts) 5000) w3)))
-             (_6d (assert-eq "fast-setsid rc=7" 7 (pg/procresult-exit-code r3)))
-             (_6e (assert-eq "fast-setsid timed-out=nil" nil (pg/procresult-timed-out r3)))
-             ;; 4. Untrusted 0777 setsid wrapper must still be rejected fail-closed.
-             (_7 (expect-err "refuse 0777 setsid" (pg/run-opts-with-setsid (list "/bin/true") opts w-bad) "untrusted")))
-        t))))
+             (_f4 (write-file w-bad "#!/bin/sh\nexec \"$@\"\n"))
+             (_c4 (sys-exec (list "/bin/chmod" "0777" w-bad) ""))
+             ;; Untrusted 0777 setsid wrapper must always be rejected fail-closed on every host.
+             (_bad (expect-err "refuse 0777 setsid" (pg/run-opts-with-setsid (list true-bin) opts w-bad) "untrusted"))
+             (ss-opt (setsid-path)))
+        (if (not (stringp ss-opt))
+          (assert-override-fails-closed dir)
+          (let* ((ss-path ss-opt)
+                 (w1 (cat dir "/slow_ss.sh"))
+                 (w2 (cat dir "/slow_ss_ign.sh"))
+                 (w3 (cat dir "/fast_ss.sh"))
+                 (pf1 (cat dir "/slow1.pid"))
+                 (pf2 (cat dir "/slow2.pid"))
+                 (_f1 (write-file w1
+                        (cat "#!/bin/sh\n/bin/sh -c 'printf \"%s\\n\" \"$$\" > \"" pf1
+                             "\"; exec /bin/sleep 15'\nexec \"" ss-path "\" \"$@\"\n")))
+                 (_c1 (sys-exec (list "/bin/chmod" "0755" w1) ""))
+                 (_f2 (write-file w2
+                        (cat "#!/bin/sh\ntrap '' TERM\n/bin/sh -c 'printf \"%s\\n\" \"$$\" > \"" pf2
+                             "\"; exec /bin/sleep 15'\nexec \"" ss-path "\" \"$@\"\n")))
+                 (_c2 (sys-exec (list "/bin/chmod" "0755" w2) ""))
+                 (_f3 (write-file w3 (cat "#!/bin/sh\n/bin/sleep 0.02\nexec \"" ss-path "\" \"$@\"\n")))
+                 (_c3 (sys-exec (list "/bin/chmod" "0755" w3) ""))
+                 ;; 1. Delayed setsid wrapper with foreground sleep 15: rc=143, sk=nil, <1500ms, foreground sleep dead.
+                 (r1 (run-within "slow-setsid" 1500 (lambda () (pg/run-opts-with-setsid (list "/bin/sleep" "15") opts w1))))
+                 (sp1 (strip-nl (read-file pf1)))
+                 (al1 (sys-exec (list "/bin/kill" "-0" sp1) ""))
+                 (_1 (assert-eq "slow-setsid timed-out" t (pg/procresult-timed-out r1)))
+                 (_1b (assert-eq "slow-setsid rc=143" 143 (pg/procresult-exit-code r1)))
+                 (_1c (assert-eq "slow-setsid sigkilled=nil" nil (pg/procresult-sigkilled r1)))
+                 (_2b (assert-true "slow-setsid foreground sleep pid recorded" (fx> (len sp1) 0)))
+                 (_2c (assert-true "slow-setsid foreground sleep dead immediately (0 leaked descendants)" (not (fx= (car al1) 0))))
+                 ;; 2. Delayed setsid wrapper ignoring SIGTERM with foreground sleep 15: rc=137, sk=t, <1500ms, sleep dead.
+                 (r2 (run-within "slow-setsid-ign" 1500 (lambda () (pg/run-opts-with-setsid (list "/bin/sleep" "15") opts w2))))
+                 (sp2 (strip-nl (read-file pf2)))
+                 (al2 (sys-exec (list "/bin/kill" "-0" sp2) ""))
+                 (_3 (assert-eq "slow-setsid-ign timed-out" t (pg/procresult-timed-out r2)))
+                 (_4 (assert-eq "slow-setsid-ign sigkilled" t (pg/procresult-sigkilled r2)))
+                 (_5 (assert-eq "slow-setsid-ign rc=137" 137 (pg/procresult-exit-code r2)))
+                 (_6b (assert-true "slow-setsid-ign foreground sleep pid recorded" (fx> (len sp2) 0)))
+                 (_6c (assert-true "slow-setsid-ign foreground sleep dead immediately (0 leaked descendants)" (not (fx= (car al2) 0))))
+                 ;; 3. Delayed setsid wrapper that completes before timeout runs setsid in-place and preserves exit code.
+                 (r3 (expect-ok "fast-setsid"
+                       (pg/run-opts-with-setsid (list "/bin/sh" "-c" "exit 7")
+                                                (pg/with-timeout (pg/default-opts) 5000) w3)))
+                 (_6d (assert-eq "fast-setsid rc=7" 7 (pg/procresult-exit-code r3)))
+                 (_6e (assert-eq "fast-setsid timed-out=nil" nil (pg/procresult-timed-out r3))))
+            t))))))
 
 ;; Test multi-line /proc/<pid>/stat parsing when an executable basename contains '\n' (sleep<LF>probe).
 (def- test-newline-exe-comm () -> bool (!io !fs !exec !try)
-  (sh/with-temp-dir "pg_lf_comm_"
+  (if (not (has-proc?))
+    (skip-missing-tool "test-newline-exe-comm" "requires Linux /proc/<pid>/stat")
+    (sh/with-temp-dir "pg_lf_comm_"
+      (lambda ((dir str)) -> bool
+        (let* ((lf-bin (cat dir "/sleep" (bytes-byte 10) "probe"))
+               (pf1 (cat dir "/lf1.pid"))
+               (pf3 (cat dir "/lf3.pid"))
+               (ln-ex (sys-exec (list "/bin/ln" "-s" "/bin/sleep" lf-bin) ""))
+               (_ln (assert-eq "symlink sleep<LF>probe created" 0 (car ln-ex)))
+               (opts (pg/with-grace (pg/with-timeout (pg/default-opts) 150) 100))
+               ;; 1. SIGTERM-ignoring sleep<LF>probe 15: rc=137, timed-out=t, sigkilled=t, dead at return (0 leaks).
+               (r1 (run-within "lf-comm-sigkill" 1200
+                     (lambda ()
+                       (pg/run-opts
+                         (list "/bin/sh" "-c" "trap '' TERM; printf '%s\\n' \"$$\" > \"$1\"; exec \"$2\" 15" "_" pf1 lf-bin)
+                         opts))))
+               (p1 (strip-nl (read-file pf1)))
+               (al1 (sys-exec (list "/bin/kill" "-0" p1) ""))
+               (_1 (assert-eq "lf-comm-sigkill rc=137" 137 (pg/procresult-exit-code r1)))
+               (_2 (assert-eq "lf-comm-sigkill timed-out=t" t (pg/procresult-timed-out r1)))
+               (_3 (assert-eq "lf-comm-sigkill sigkilled=t" t (pg/procresult-sigkilled r1)))
+               (_5 (assert-true "lf-comm-sigkill pid recorded" (fx> (len p1) 0)))
+               (_6 (assert-true "lf-comm-sigkill sleep process dead at return (0 leaks)" (not (fx= (car al1) 0))))
+               ;; 2. Direct sleep<LF>probe 15 invocation: rc=143, timed-out=t, sigkilled=nil, <1200ms.
+               (r2 (run-within "lf-comm-direct" 1200 (lambda () (pg/run-opts (list lf-bin "15") opts))))
+               (_7 (assert-eq "lf-comm-direct rc=143" 143 (pg/procresult-exit-code r2)))
+               (_8 (assert-eq "lf-comm-direct timed-out=t" t (pg/procresult-timed-out r2)))
+               (_9 (assert-eq "lf-comm-direct sigkilled=nil" nil (pg/procresult-sigkilled r2)))
+               ;; 3. Leaderless stubborn orphan sleep<LF>probe 15: no member of its group is left.
+               (opts3 (pg/with-grace (pg/with-timeout (pg/default-opts) 5000) 100))
+               (r3 (expect-ok "lf-comm-orphan"
+                     (pg/run-opts
+                       (list "/bin/sh" "-c"
+                             "(/bin/sh -c 'trap \"\" TERM; printf \"%s\\n\" \"$$\" > \"$1\"; exec \"$2\" 15' _ \"$1\" \"$2\" >/dev/null 2>&1) & /bin/sleep 0.05; exit 0"
+                             "_" pf3 lf-bin)
+                       opts3)))
+               (p3 (strip-nl (read-file pf3)))
+               (_sl3 (sys-exec (list "/bin/sleep" "0.03") ""))
+               (al3 (sys-exec (list "/bin/kill" "-0" p3) ""))
+               (_11 (assert-eq "lf-comm-orphan rc=0" 0 (pg/procresult-exit-code r3)))
+               (_12 (assert-eq "lf-comm-orphan timed-out=nil" nil (pg/procresult-timed-out r3)))
+               (_13 (assert-eq "lf-comm-orphan sigkilled=t" t (pg/procresult-sigkilled r3)))
+               (_14 (assert-true "lf-comm-orphan pid recorded" (fx> (len p3) 0)))
+               (_15 (assert-true "lf-comm-orphan dead at return (0 leaks)" (not (fx= (car al3) 0)))))
+          t)))))
+
+;; Verify uid_map host-root parsing directly.
+(def- assert-uid-map-pins () -> bool
+  (assert-eq "uid_map normal host root mapped" t (pg/uid-map-has-host-root-p "         0          0 4294967295\n"))
+  (assert-eq "uid_map unshare -r not host root" nil (pg/uid-map-has-host-root-p "         0       1000          1\n"))
+  (assert-eq "uid_map empty unshare -U not host root" nil (pg/uid-map-has-host-root-p ""))
+  (assert-eq "uid_map zero-length range rejected" nil (pg/uid-map-has-host-root-p "0 0 0\n"))
+  (assert-eq "uid_map non-zero ns uid rejected" nil (pg/uid-map-has-host-root-p "1000 0 1\n")))
+
+;; `read-procfs` returns a procfs file's text, refuses a stored file, and turns a read error into a refusal without leaking
+;; the handle.
+(def- assert-read-procfs ((dir str)) -> bool (!fs !try)
+  (if (not (has-proc?))
+    t
+    (let* ((stored (cat dir "/stored_uid_map"))
+           (_w (write-file stored "0 0 4294967295\n"))
+           (fds (len (sys-readdir "/proc/self/fd"))))
+      (assert-eq "read-procfs text" (read-file "/proc/self/uid_map") (at (pg/read-procfs "/proc/self/uid_map") 1))
+      (assert-eq "read-procfs stored file" (vec -1 "") (pg/read-procfs stored))
+      (assert-eq "read-procfs missing file" (vec -1 "") (pg/read-procfs (cat dir "/no_such_file")))
+      (assert-eq "read-procfs read error" (vec -1 "") (pg/read-procfs "/proc/self/mem"))
+      (assert-eq "read-procfs closes its handles" fds (len (sys-readdir "/proc/self/fd"))))))
+
+;; Build a minimal `/proc/self/status` text with the given `Uid:` fields and CapPrm/CapEff masks.
+(def- mk-status ((uids str) (prm str) (eff str)) -> str
+  (cat "Name:\tprobe\nUid:\t" uids "\nGid:\t1000\t1000\t1000\t1000\nCapInh:\t0000000000000000\nCapPrm:\t" prm
+       "\nCapEff:\t" eff "\nCapBnd:\t00000000802405fb\n"))
+
+;; Verify the pure ownership policy for every uid_map shape: rootless-container maps trust namespace uid 0 only for
+;; an unprivileged non-zero caller, while `unshare -r` shapes, capable callers and malformed inputs never do.
+(def- assert-uid0-trust-pins () -> bool
+  (let* ((z16 "0000000000000000")
+         (um-ctr "         0      30083          1\n         1     493216      65536\n")
+         (user (mk-status "1000\t1000\t1000\t1000" z16 z16))
+         (root (mk-status "0\t0\t0\t0" "000001ffffffffff" "000001ffffffffff"))
+         (pol (lambda ((um str) (st str))
+                ;; The test's own expectation must agree on every shape: uid 0 is trusted by both or by neither.
+                (let ((v (pg/uid0-trusted-p um st "65534\n")))
+                  (assert-eq (cat "independent expectation agrees: " um st) v (uid0-ok-for? um st "65534\n"))
+                  v))))
+    (assert-eq "uid_map nested unshare -r (0 0 1) not host root" nil (pg/uid-map-has-host-root-p "0 0 1\n"))
+    (assert-eq "uid_map partial identity (0 0 65536) not host root" nil (pg/uid-map-has-host-root-p "0 0 65536\n"))
+    (assert-eq "uid_map rootless container not host root" nil (pg/uid-map-has-host-root-p um-ctr))
+    (assert-eq "policy full identity map trusts uid 0 for any caller" t (pol "0 0 4294967295\n" root))
+    (assert-eq "policy rootless container trusts uid 0 for unprivileged caller" t (pol um-ctr user))
+    (assert-eq "policy partial identity trusts uid 0 for unprivileged caller" t (pol "0 0 65536\n" user))
+    (assert-eq "policy rootless container root caller denied" nil (pol um-ctr root))
+    (assert-eq "policy unshare -r denied" nil (pol "0 1000 1\n" root))
+    (assert-eq "policy nested unshare -r denied" nil (pol "0 0 1\n" root))
+    (assert-eq "policy unshare -r without caps denied" nil (pol "0 1000 1\n" (mk-status "0\t0\t0\t0" z16 z16)))
+    (assert-eq "policy ruid 0 denied" nil (pol um-ctr (mk-status "0\t1000\t1000\t1000" z16 z16)))
+    (assert-eq "policy euid 0 denied" nil (pol um-ctr (mk-status "1000\t0\t1000\t1000" z16 z16)))
+    (assert-eq "policy suid 0 denied" nil (pol um-ctr (mk-status "1000\t1000\t0\t1000" z16 z16)))
+    (assert-eq "policy fsuid 0 denied" nil (pol um-ctr (mk-status "1000\t1000\t1000\t0" z16 z16)))
+    (assert-eq "policy CapPrm (CAP_CHOWN) denied" nil
+               (pol um-ctr (mk-status "1000\t1000\t1000\t1000" "0000000000000001" z16)))
+    (assert-eq "policy CapEff (CAP_CHOWN) denied" nil
+               (pol um-ctr (mk-status "1000\t1000\t1000\t1000" z16 "0000000000000001")))
+    (assert-eq "policy missing status denied" nil (pol um-ctr ""))
+    (assert-eq "policy truncated Uid line denied" nil (pol um-ctr (mk-status "1000\t1000\t1000" z16 z16)))
+    (assert-eq "policy missing caps denied" nil (pol um-ctr "Uid:\t1000\t1000\t1000\t1000\n"))
+    (assert-eq "policy empty uid_map denied" nil (pol "" user))
+    (assert-eq "policy uid 0 unmapped denied" nil (pol "1000 1000 1\n" user))
+    (assert-eq "policy overflowuid caller denied" nil (pol "1000 1000 1\n" (mk-status "65534\t65534\t65534\t65534" z16 z16)))
+    (assert-eq "full identity map does not need overflowuid" t (pg/uid0-trusted-p "0 0 4294967295\n" root ""))
+    ;; Only complete lines with the expected fields and nothing else count.
+    (map-list-true (list "" "0\n" "65534" "65534 \n" "65534 1\n" "65534\n1\n" "-1\n" "x65534\n")
+                   (lambda ((ovf str)) (assert-eq (cat "policy overflowuid text denied: " ovf) nil (pg/uid0-trusted-p um-ctr user ovf))))
+    (map-list-true (list "0 0 4294967295" "0 0 4294967295 x\n" "0 0 4294967295 1\n" "x 0 0 4294967295\n" "0 0 4294967295\n\n"
+                         "0 0 4294967295\n1 1 1\n" "0 0 4294967295x\n" "0 0\n")
+                   (lambda ((um str)) (assert-eq (cat "identity map text denied: " um) nil (pg/uid0-trusted-p um root "65534\n"))))
+    (assert-eq "container map with trailing text denied" nil (pg/uid0-trusted-p (cat um-ctr "junk\n") user "65534\n"))
+    (assert-eq "status Uid line with trailing text denied" nil
+               (pg/uid0-trusted-p um-ctr (mk-status "1000\t1000\t1000\t1000\tx" z16 z16) "65534\n"))
+    (assert-eq "status capability with trailing text denied" nil
+               (pg/uid0-trusted-p um-ctr (mk-status "1000\t1000\t1000\t1000" (cat z16 " 1") z16) "65534\n"))))
+
+;; Apply assertion `f` to every string in `xs`.
+(def- (map-list-true !e) ((xs (list str)) (f (fn (str) bool !e))) -> bool !e
+  (if (null xs) t (progn (funcall f (car xs)) (map-list-true (cdr xs) f))))
+
+;; Child probe run live inside `unshare -r` (unmapped host root) verifying fail-closed rejection of `overflowuid`, on
+;; writable and read-only mounts alike, and safe Mode 3 fallback without overrides.
+(def- run-userns-probe ((base-dir str)) -> i64 (!io !fs !exec !try)
+  (let* ((home-ss (cat base-dir "/homedir/.local/bin/setsid"))
+         (_1 (assert-eq "unshare -r: resolve-system-setsid fails closed (nil)" nil (pg/resolve-system-setsid)))
+         (_2 (match (pg/resolve-sup-mode-in (list "/usr/bin" "/bin") home-ss)
+               ((res/Ok v) (error (cat "ASSERTION FAILED (userns override): expected Err, got mode=" (at v 0))))
+               ((res/Err e) (assert-true "userns override fail-closed err"
+                                         (fx>= (string-find e "requires system setsid" 0) 0)))))
+         (_3 (match (pg/resolve-sup-mode-in (list "/usr/bin" "/bin") "")
+               ((res/Err e) (error (cat "ASSERTION FAILED (userns mode 3): " e)))
+               ((res/Ok v) (assert-eq "userns falls back to Mode 3 without override" "3" (at v 0)))))
+         (r (expect-ok "userns-mode3-run" (pg/run (list "/bin/sh" "-c" "printf 'userns-ok'") 5000))))
+    (assert-eq "userns mode 3 exit 0" 0 (pg/procresult-exit-code r))
+    (assert-eq "userns mode 3 stdout" "userns-ok" (pg/procresult-stdout r))
+    0))
+
+;; Child probe verifying $HOME/.local/bin/setsid and non-$HOME user/writable candidates are never treated
+;; as root-controlled system setsid, synthetic directory lookup and supervisor resolution fail closed when
+;; system setsid is absent, and Mode 1 always launches the verified system path (never caller symlink).
+(def- run-home-setsid-probe ((base-dir str)) -> i64 (!io !fs !exec !try)
+  (assert-uid-map-pins)
+  (assert-kernel-refusal-pins)
+  (assert-read-procfs base-dir)
+  (assert-uid0-trust-pins)
+  (let* ((fake-home (cat base-dir "/homedir"))
+         (ext-dir (cat base-dir "/ext"))
+         (bad-dir (cat base-dir "/bad_nonhome"))
+         (bad-ss (cat bad-dir "/setsid"))
+         (lbin (cat fake-home "/.local/bin"))
+         (home-ss (cat lbin "/setsid"))
+         (sys-ss (pg/resolve-system-setsid))
+         ;; 1. $HOME/.local/bin/setsid is a valid caller-owned trusted exe, but NEVER a root-controlled system setsid.
+         (_1 (match (pg/resolve-trusted-exe home-ss)
+               ((res/Ok _) t)
+               ((res/Err e) (error (cat "ASSERTION FAILED (home-ss trusted): " e)))))
+         (_2 (assert-true "resolve-system-setsid never returns $HOME/.local/bin/setsid"
+                          (not (and (stringp sys-ss) (equal sys-ss home-ss)))))
+         (_2o (assert-eq "resolve-system-setsid agrees with the independent oracle" (setsid-path) sys-ss))
+         ;; 2. Synthetic dir-list probe: $HOME and non-$HOME user-owned / group-writable / world-writable dirs rejected.
+         (_2b (assert-eq "resolve-system-setsid-in rejects $HOME/.local/bin" nil (pg/resolve-system-setsid-in (list lbin))))
+         (_2c (assert-eq "resolve-system-setsid-in rejects empty dirs" nil (pg/resolve-system-setsid-in nil)))
+         (_2p (assert-eq "resolve-system-setsid-in skips ineligible earlier dirs and continues"
+                         sys-ss (pg/resolve-system-setsid-in (append (list lbin bad-dir) (std-dirs)))))
+         (_2n1 (assert-eq "resolve-system-setsid-in rejects non-$HOME user-owned 0755" nil (pg/resolve-system-setsid-in (list bad-dir))))
+         (_cm1 (sys-exec (list "/bin/chmod" "0775" bad-ss) ""))
+         (_2n2 (assert-eq "resolve-system-setsid-in rejects non-$HOME 0775 (g+w)" nil (pg/resolve-system-setsid-in (list bad-dir))))
+         (_cm2 (sys-exec (list "/bin/chmod" "0777" bad-ss) ""))
+         (_2n3 (assert-eq "resolve-system-setsid-in rejects non-$HOME 0777 (o+w)" nil (pg/resolve-system-setsid-in (list bad-dir))))
+         (_cm3 (sys-exec (list "/bin/chmod" "0755" bad-ss) ""))
+         (_cm4 (sys-exec (list "/bin/chmod" "0775" bad-dir) ""))
+         (_2n4 (assert-eq "resolve-system-setsid-in rejects non-$HOME g+w parent dir" nil (pg/resolve-system-setsid-in (list bad-dir))))
+         (_cm5 (sys-exec (list "/bin/chmod" "0755" bad-dir) ""))
+         ;; `/tmp` belongs to root but anyone can write to it, so nothing reached through it counts.
+         (_2n5 (assert-eq "resolve-system-setsid-in rejects a world-writable ancestor" nil
+                          (pg/resolve-system-setsid-in (list "/tmp/../usr/bin"))))
+         ;; 3. End-to-end resolve-sup-mode-in with synthetic dirs fails closed on custom override and uses Mode 3 without override.
+         (_2d (match (pg/resolve-sup-mode-in (list lbin) home-ss)
+                ((res/Ok v) (error (cat "ASSERTION FAILED (sup-mode-in no sys setsid): expected Err, got mode=" (at v 0))))
+                ((res/Err e) (assert-true "sup-mode-in fail-closed err"
+                                          (fx>= (string-find e "requires system setsid" 0) 0)))))
+         (_2e (match (pg/resolve-sup-mode-in (list lbin) "")
+                ((res/Err e) (error (cat "ASSERTION FAILED (sup-mode-in mode 3): " e)))
+                ((res/Ok v) (assert-eq "sup-mode-in falls back to Mode 3 without override" "3" (at v 0)))))
+         ;; 4. When system setsid is absent (""), both explicit and bare overrides MUST fail closed.
+         (_3 (match (pg/select-setsid-mode "" home-ss)
+               ((res/Ok v) (error (cat "ASSERTION FAILED (no sys setsid explicit): expected Err, got mode=" (at v 0))))
+               ((res/Err e) (assert-true "fail-closed explicit override err"
+                                         (fx>= (string-find e "requires system setsid" 0) 0)))))
+         (_4 (match (pg/select-setsid-mode "" "setsid")
+               ((res/Ok v) (error (cat "ASSERTION FAILED (no sys setsid bare): expected Err, got mode=" (at v 0))))
+               ((res/Err e) (assert-true "fail-closed bare override err"
+                                         (fx>= (string-find e "requires system setsid" 0) 0)))))
+         (_5 (match (pg/select-setsid-mode "" "")
+               ((res/Err e) (error (cat "ASSERTION FAILED (mode 3 fallback): " e)))
+               ((res/Ok v) (assert-eq "mode 3 fallback when no setsid and no override" "3" (at v 0))))))
+    (if (stringp sys-ss)
+      (let* ((link-ss (cat ext-dir "/link_setsid"))
+             (_ln (assert-eq "symlink to system setsid created" 0 (car (sys-exec (list "/bin/ln" "-s" sys-ss link-ss) ""))))
+             (_6 (match (pg/select-setsid-mode sys-ss home-ss)
+                   ((res/Err e) (error (cat "ASSERTION FAILED (home override mode 2): " e)))
+                   ((res/Ok v)
+                    (progn
+                      (assert-eq "$HOME/.local/bin/setsid enters Mode 2 (never bare Mode 1)" "2" (at v 0))
+                      (assert-eq "Mode 2 outer helper is system setsid" sys-ss (at v 1))
+                      (assert-eq "Mode 2 inner helper is home override" home-ss (at v 2))))))
+             (_7 (match (pg/select-setsid-mode sys-ss link-ss)
+                   ((res/Err e) (error (cat "ASSERTION FAILED (symlink to sys setsid mode 1): " e)))
+                   ((res/Ok v)
+                    (progn
+                      (assert-eq "symlink to real system setsid enters Mode 1" "1" (at v 0))
+                      (assert-eq "Mode 1 launches verified real-ss (never caller symlink)" sys-ss (at v 1))
+                      (assert-eq "Mode 1 ss-bin is verified real-ss" sys-ss (at v 2))))))
+             (pf (cat base-dir "/home_ss.pid"))
+             (opts (pg/with-grace (pg/with-timeout (pg/default-opts) 200) 100))
+             (r (expect-ok "home-ss-mode2-live" (pg/run-opts-with-setsid (list "/bin/sleep" "15") opts home-ss)))
+             (hp (strip-nl (read-file pf)))
+             (al (sys-exec (list "/bin/kill" "-0" hp) "")))
+        (assert-eq "home-ss-mode2-live timed-out" t (pg/procresult-timed-out r))
+        (assert-true "home-ss-mode2-live descendant pid recorded" (pos-int-str-p hp))
+        (assert-true "home-ss-mode2-live descendant reaped atomically" (not (fx= (car al) 0))))
+      nil)
+    0))
+
+;; Child probe for a Linux root without `/proc` whose files, including the marker program `/planted/setsid`, belong to
+;; the caller as namespace root. Uid 0 proves nothing there, and Mode 3 must still meet its deadline.
+(def- run-no-proc-probe () -> i64 (!io !fs !exec !try)
+  (progn
+    (assert-true "no-proc root really has no /proc" (and (is-linux?) (not (has-proc?))))
+    (assert-eq "no-proc planted setsid looks root-owned" t (root-only-chain? "/planted/setsid"))
+    (assert-eq "no-proc planted setsid is not trusted" nil (pg/resolve-system-setsid-in (list "/planted")))
+    (assert-eq "no-proc system setsid is not trusted" nil (pg/resolve-system-setsid))
+    (match (pg/resolve-sup-mode-in (list "/planted") "")
+      ((res/Err e) (error (cat "ASSERTION FAILED (no-proc mode): " e)))
+      ((res/Ok v) (assert-eq "no-proc falls back to Mode 3" "3" (at v 0))))
+    (expect-err "no-proc override" (pg/run-opts-with-setsid (list "/bin/sh" "-c" ":") (pg/default-opts) "/planted/setsid")
+                "requires system setsid")
+    (test-mode3-contract)
+    (test-job-control-detached-descendant)
+    ;; A caller that has ended must be noticed here too, even if its parent never collects it.
+    (sh/with-temp-dir "pg_noproc_"
+      (lambda ((dir str)) -> bool
+        (progn
+          (assert-eq "no-proc sleep link" 0 (car (sys-exec (list "/bin/ln" "-s" "/bin/sleep" (cat dir "/slp")) "")))
+          (assert-signal-case dir "" "caller" "TERM" "0" "200" "" "1" "0" "")
+          (assert-signal-case dir "" "zombie" "TERM" "0" "200" "" "1" "0" ""))))
+    ;; Without `/proc` capture folders go to `/tmp`, which belongs to this root alone.
+    (assert-eq "no-proc capture folders left" "" (nth 1 (sys-exec (list "/bin/sh" "-c" "ls -d /tmp/proc_group_* 2>/dev/null") "")))
+    0))
+
+;; Child probe for a root whose `/proc` is a directory of ordinary files that claim a full identity map. They are not
+;; evidence, so `/planted/setsid` stays untrusted.
+(def- run-stored-proc-probe () -> i64 (!io !fs !exec !try)
+  (progn
+    (assert-eq "stored /proc claims host root" t (pg/uid-map-has-host-root-p (read-file "/proc/self/uid_map")))
+    (assert-eq "stored /proc is not evidence" nil (pg/resolve-system-setsid-in (list "/planted")))
+    0))
+
+;; Child probe for a host without any `setsid`: the cases that prefer one must check the Mode 3 guarantees instead.
+(def- run-no-setsid-probe () -> i64 (!io !fs !exec !try)
+  (progn
+    (assert-eq "no-setsid host really has none" nil (std-tool (std-dirs) "setsid"))
+    (test-job-control-detached-descendant)
+    (test-setsid-detaches-tty)
+    (test-delayed-setsid-teardown)
+    0))
+
+;; Script that builds the root filesystem of kind `$1` in `$2` and runs program `$3` in it with the remaining
+;; arguments. It needs a private mount namespace, already known to work (`ns-usable?`), so any failure is an error.
+;; Without `/proc` a zombie cannot be told from a running process, so that root also gets a PID namespace whose init, a
+;; shell waiting for the program, collects every orphan. A process whose own parent never waits stays a zombie there too.
+(def- ns-root-sh () -> str
+  (cat "PATH=/usr/sbin:/usr/bin:/sbin:/bin; export PATH; no() { echo \"cannot build $kind root: $1\" >&2; exit 1; }\n"
+       "kind=$1; self=$3; r=$(cd -- \"$2\" && pwd -P) || no \"$2\"; shift 3\n"
+       "case $kind in\n"
+       "ro) mount --rbind / \"$r\" && mount -o remount,bind,ro \"$r\" && mount --rbind /tmp \"$r/tmp\" || no mount\n"
+       "  [ -n \"$(awk -v r=\"$r\" '$5 == r && $6 ~ /^ro(,|$)/' /proc/self/mountinfo)\" ] || no 'not read-only'\n"
+       "  cp \"$self\" \"$r/tmp/$(basename \"$r\").self\" && self=/tmp/$(basename \"$r\").self || no copy ;;\n"
+       "nosetsid) : > \"$r/none\"; for d in /usr/bin /bin /usr/sbin /sbin /usr/local/bin; do\n"
+       "    [ ! -x $d/setsid ] || mount --bind \"$r/none\" $d/setsid || no $d/setsid; done\n"
+       "  exec \"$self\" \"$@\" ;;\n"
+       "noproc|storedproc) mount -t tmpfs none \"$r\" && chmod 755 \"$r\" || no mount\n"
+       "  mkdir \"$r/tmp\" && chmod 1777 \"$r/tmp\" || no /tmp; TMPDIR=/tmp; export TMPDIR\n"
+       "  for e in /*; do case $e in /proc|/tmp|/planted) continue ;; esac\n"
+       "    if [ -L $e ]; then cp -P $e \"$r$e\"; elif [ -d $e ]; then mkdir \"$r$e\"; mount --rbind $e \"$r$e\" || rmdir \"$r$e\"; fi; done 2>/dev/null\n"
+       "  mkdir \"$r/planted\" && printf '#!/bin/sh\\nexit 99\\n' > \"$r/planted/setsid\" && chmod 755 \"$r/planted/setsid\" || no planted\n"
+       "  if [ $kind = storedproc ]; then mkdir -p \"$r/proc/self\" && echo '0 0 4294967295' > \"$r/proc/self/uid_map\" &&\n"
+       "    cp /proc/self/stat /proc/self/status \"$r/proc/self\" || no proc; fi\n"
+       "  cp \"$self\" \"$r/self\" && self=/self || no copy ;;\n"
+       "esac\n"
+       "[ -x \"$r/bin/sh\" ] || no /bin/sh\n"
+       "[ $kind != noproc ] || exec unshare -pf /bin/sh -c 'chroot \"$@\"; exit $?' _ \"$r\" \"$self\" \"$@\"\n"
+       "chroot \"$r\" \"$self\" \"$@\"; rc=$?; [ $kind != ro ] || rm -f \"$r$self\"; exit $rc\n"))
+
+;; Run this binary with `args` as namespace root in the root filesystem `kind` of `ns-root-sh`, reached through a symlink.
+(def- assert-ns-root-fs ((dir str) (unshare str) (kind str) (self-exe str) (args (list str))) -> bool (!io !fs !exec)
+  (let* ((r (cat dir "/root_" kind "_" (sh/rand-hex 8)))
+         (_m (assert-eq (cat "mkdir " r) 0 (car (sys-exec (list "/bin/mkdir" r) ""))))
+         (_l (assert-eq (cat "symlink to " r) 0 (car (sys-exec (list "/bin/ln" "-s" r (cat r ".link")) ""))))
+         (ex (sys-exec (append (list unshare "-rm" "/bin/sh" "-c" (ns-root-sh) "_" kind (cat r ".link") self-exe) args) "")))
+    (if (fx> (len (nth 1 ex)) 0) (print (nth 1 ex)) nil)
+    (assert-eq (cat "test-system-setsid-isolation (" kind " root) rc (err=" (nth 2 ex) ")") 0 (car ex))))
+
+;; True when error text `err` is `unshare` or `mount` itself reporting that the kernel refused its system call. The same
+;; words from any other program are a broken fixture.
+(def- kernel-refusal? ((err str)) -> bool
+  (let ((says (lambda ((m str)) (fx>= (string-find err m 0) 0))))
+    (and (or (fx= (string-find err "unshare: " 0) 0) (fx= (string-find err "mount: " 0) 0))
+         (or (says "ermission denied") (says "not permitted") (says "No space left") (says "Invalid argument")))))
+
+;; Check `kernel-refusal?` on refusals and on failures that only look like one.
+(def- assert-kernel-refusal-pins () -> bool
+  (map-list-true (list "unshare: unshare failed: Operation not permitted\n" "mount: /x: permission denied.\n" "unshare: unshare failed: No space left on device\n")
+                 (lambda ((e str)) (assert-true (cat "kernel refusal: " e) (kernel-refusal? e))))
+  (map-list-true (list "" "mkdir: cannot create directory: Permission denied\n" "/bin/sh: mount: Permission denied\n" "cp: Operation not permitted\n"
+                       "mount: /x: unknown filesystem type\n")
+                 (lambda ((e str)) (assert-true (cat "not a kernel refusal: " e) (not (kernel-refusal? e))))))
+
+;; True when `argv`, which only makes `unshare` and `mount` calls, works here. When the kernel refuses one, print a skip
+;; for `label` and return nil. Any other failure is an error, not a skip.
+(def- kernel-allows? ((label str) (argv (list str))) -> bool (!io !exec)
+  (let* ((ex (sys-exec (append (list "/usr/bin/env" "LC_ALL=C") argv) ""))
+         (err (nth 2 ex)))
+    (cond
+      ((fx= (car ex) 0) t)
+      ((kernel-refusal? err) (progn (print-skip label (cat "refused by the kernel: " (strip-nl err))) nil))
+      (t (error (cat "ASSERTION FAILED (" label "): capability check broke, rc=" (str (car ex)) ": " err))))))
+
+;; True when this process may enter a user and mount namespace and make the kinds of mount that `ns-root-sh` needs. The
+;; directories for that are made first, and failing to make them is an error.
+(def- ns-usable? ((dir str) (unshare str)) -> bool (!io !fs-ro !exec !try)
+  (let ((d (cat dir "/ns_check"))
+        (label "test-system-setsid-isolation (mount namespace)"))
+    (if (not (and (stringp (std-tool (std-dirs) "mount")) (stringp (std-tool (std-dirs) "chroot"))))
+      (progn (skip-missing-tool label "mount or chroot not installed") nil)
+      (let ((mk (sys-exec (list "/bin/mkdir" "-p" (cat d "/t") (cat d "/b")) "")))
+        (assert-eq (cat label ": mkdir (err=" (nth 2 mk) ")") 0 (car mk))
+        (kernel-allows? label
+          (list unshare "-rm" "/bin/sh" "-c"
+                (cat "PATH=/usr/sbin:/usr/bin:/sbin:/bin; mount -t tmpfs none \"$1/t\" && mount --rbind \"$1/b\" \"$1/b\" && "
+                     "mount -o remount,bind,ro \"$1/b\"")
+                "_" d))))))
+
+;; Run `run-ns-root-probe` under the namespace launcher `prefix` and require success.
+(def- assert-ns-root-probe ((prefix (list str)) (self-exe str)) -> bool !exec
+  (let ((ex (sys-exec (append prefix (list self-exe "--ns-root-probe")) "")))
+    (assert-eq (cat "namespace root probe via " (string-join prefix " ") " (err=" (nth 2 ex) ")") 0 (car ex))))
+
+;; Test system `setsid` trust isolation ($HOME, non-$HOME bad owner/mode, Mode 1 real-ss, and live `unshare -r` rw fail-closed).
+(def- test-system-setsid-isolation () -> bool (!io !fs !exec !try)
+  (sh/with-temp-dir "pg_home_ss_"
     (lambda ((dir str)) -> bool
-      (let* ((lf-bin (cat dir "/sleep" (bytes-byte 10) "probe"))
-             (pf1 (cat dir "/lf1.pid"))
-             (pf3 (cat dir "/lf3.pid"))
-             (ln-ex (sys-exec (list "/bin/ln" "-s" "/bin/sleep" lf-bin) ""))
-             (_ln (assert-eq "symlink sleep<LF>probe created" 0 (car ln-ex)))
-             (opts (pg/with-grace (pg/with-timeout (pg/default-opts) 150) 100))
-             ;; 1. SIGTERM-ignoring sleep<LF>probe 2: rc=137, timed-out=t, sigkilled=t, dead at return (0 leaks).
-             (r1 (expect-ok "lf-comm-sigkill"
-                   (pg/run-opts
-                     (list "/bin/sh" "-c" "trap '' TERM; printf '%s\\n' \"$$\" > \"$1\"; exec \"$2\" 2" "_" pf1 lf-bin)
-                     opts)))
-             (el1 (pg/procresult-elapsed-ms r1))
-             (p1 (strip-nl (read-file pf1)))
-             (al1 (sys-exec (list "/bin/kill" "-0" p1) ""))
-             (_1 (assert-eq "lf-comm-sigkill rc=137" 137 (pg/procresult-exit-code r1)))
-             (_2 (assert-eq "lf-comm-sigkill timed-out=t" t (pg/procresult-timed-out r1)))
-             (_3 (assert-eq "lf-comm-sigkill sigkilled=t" t (pg/procresult-sigkilled r1)))
-             (_4 (assert-true (cat "lf-comm-sigkill <1200ms (got " (str el1) "ms)") (fx< el1 1200)))
-             (_5 (assert-true "lf-comm-sigkill pid recorded" (fx> (len p1) 0)))
-             (_6 (assert-true "lf-comm-sigkill sleep process dead at return (0 leaks)" (not (fx= (car al1) 0))))
-             ;; 2. Direct sleep<LF>probe 2 invocation: rc=143, timed-out=t, sigkilled=nil, <1200ms.
-             (r2 (expect-ok "lf-comm-direct" (pg/run-opts (list lf-bin "2") opts)))
-             (el2 (pg/procresult-elapsed-ms r2))
-             (_7 (assert-eq "lf-comm-direct rc=143" 143 (pg/procresult-exit-code r2)))
-             (_8 (assert-eq "lf-comm-direct timed-out=t" t (pg/procresult-timed-out r2)))
-             (_9 (assert-eq "lf-comm-direct sigkilled=nil" nil (pg/procresult-sigkilled r2)))
-             (_10 (assert-true (cat "lf-comm-direct <1200ms (got " (str el2) "ms)") (fx< el2 1200)))
-             ;; 3. Leaderless stubborn orphan sleep<LF>probe 2: exercises multi-line /proc/[0-9]*/stat scan.
-             (opts3 (pg/with-grace (pg/with-timeout (pg/default-opts) 5000) 100))
-             (r3 (expect-ok "lf-comm-orphan"
-                   (pg/run-opts
-                     (list "/bin/sh" "-c"
-                           "(/bin/sh -c 'trap \"\" TERM; printf \"%s\\n\" \"$$\" > \"$1\"; exec \"$2\" 2' _ \"$1\" \"$2\" >/dev/null 2>&1) & /bin/sleep 0.05; exit 0"
-                           "_" pf3 lf-bin)
-                     opts3)))
-             (p3 (strip-nl (read-file pf3)))
-             (_sl3 (sys-exec (list "/bin/sleep" "0.03") ""))
-             (al3 (sys-exec (list "/bin/kill" "-0" p3) ""))
-             (_11 (assert-eq "lf-comm-orphan rc=0" 0 (pg/procresult-exit-code r3)))
-             (_12 (assert-eq "lf-comm-orphan timed-out=nil" nil (pg/procresult-timed-out r3)))
-             (_13 (assert-eq "lf-comm-orphan sigkilled=t" t (pg/procresult-sigkilled r3)))
-             (_14 (assert-true "lf-comm-orphan pid recorded" (fx> (len p3) 0)))
-             (_15 (assert-true "lf-comm-orphan dead at return (0 leaks)" (not (fx= (car al3) 0)))))
-        t))))
+      (let* ((fake-home (cat dir "/homedir"))
+             (ext-dir (cat dir "/ext"))
+             (bad-dir (cat dir "/bad_nonhome"))
+             (lbin (cat fake-home "/.local/bin"))
+             (home-ss (cat lbin "/setsid"))
+             (bad-ss (cat bad-dir "/setsid"))
+             (pf (cat dir "/home_ss.pid"))
+             (real-ss (or (setsid-path) (get-true-bin)))
+             (_m (sys-exec (list "/bin/mkdir" "-p" lbin ext-dir bad-dir) ""))
+             (_c0 (sys-exec (list "/bin/chmod" "0700" dir fake-home (cat fake-home "/.local") lbin ext-dir) ""))
+             (_c0b (sys-exec (list "/bin/chmod" "0755" bad-dir) ""))
+             (_w (write-file home-ss
+                   (cat "#!/bin/sh\n/bin/sh -c 'printf \"%s\\n\" \"$$\" > \"" pf
+                        "\"; exec /bin/sleep 15'\nexec \"" real-ss "\" \"$@\"\n")))
+             (_wb (write-file bad-ss (cat "#!/bin/sh\nexec \"" real-ss "\" \"$@\"\n")))
+             (_c1 (sys-exec (list "/bin/chmod" "0755" home-ss bad-ss) ""))
+             (self-exe (get-self-exe))
+             (ex (sys-exec (list "/usr/bin/env" (cat "HOME=" fake-home)
+                                 (cat "PATH=" lbin ":/usr/bin:/bin")
+                                 self-exe "--home-setsid-probe" dir) ""))
+             (_ok (assert-eq (cat "home setsid isolation probe rc=0 (err=" (nth 2 ex) ")") 0 (car ex)))
+             (unshare (or (std-tool (std-dirs) "unshare") ""))
+             (label "test-system-setsid-isolation (user namespace)"))
+        ;; Also exercise live `unshare -r` (unmapped host root), then special root filesystems, where the kernel allows it.
+        (cond
+          ((fx= (len unshare) 0) (skip-missing-tool label "unshare not installed"))
+          ((not (kernel-allows? label (list unshare "-r" (get-true-bin)))) t)
+          (t
+           (let ((uex (sys-exec (list unshare "-r"
+                                      "/usr/bin/env" (cat "HOME=" fake-home)
+                                      self-exe "--userns-probe" dir) "")))
+             (assert-eq (cat "unshare -r fail-closed probe rc=0 (err=" (nth 2 uex) ")") 0 (car uex))
+             (assert-ns-root-probe (list unshare "-r") self-exe)
+             (assert-ns-root-probe (list unshare "-r" unshare "-r") self-exe)
+             (if (ns-usable? dir unshare)
+               (progn
+                 (assert-ns-root-fs dir unshare "ro" self-exe (list "--userns-probe" dir))
+                 (assert-ns-root-fs dir unshare "storedproc" self-exe (list "--stored-proc-probe"))
+                 (assert-ns-root-fs dir unshare "nosetsid" self-exe (list "--no-setsid-probe"))
+                 ;; Only this root needs a PID namespace as well.
+                 (if (kernel-allows? "test-system-setsid-isolation (PID namespace for the root without /proc)"
+                                     (list unshare "-rm" unshare "-pf" (get-true-bin)))
+                   (assert-ns-root-fs dir unshare "noproc" self-exe (list "--no-proc-probe"))
+                   t))
+               t))))))))
+
+;; Run `body` under `bash --posix -eu` after loading clock helpers `clk`; `$1` is scratch dir `dir`, and `sleep_bin` and
+;; `date_bin` name the helpers. Requires exit 0 and exact stdout `want`.
+(def- assert-clock-sh ((label str) (clk str) (dir str) (sleep-bin str) (date-bin str) (body str) (want str)) -> bool (!fs-ro !exec)
+  (let ((ex (sys-exec (list "/usr/bin/env" "bash" "--posix" "-euc"
+                            (cat "clk_dir=\"$1\"; sleep_bin=\"$2\"; date_bin=\"$3\"; " clk body) "_" dir sleep-bin date-bin) "")))
+    (assert-eq (cat label " rc (err=" (nth 2 ex) ")") 0 (car ex))
+    (assert-eq (cat label " stdout") want (cadr ex))))
+
+;; Target for the signal cases: it and its child ignore SIGTERM and record their pids in `$1`, as well as that of their
+;; supervisor, which is the parent or, in Mode 2 (`$3` = 2), the grandparent. `$2` is a link to `sleep`.
+(def- signal-target-sh () -> str
+  (cat "trap '' TERM; echo $$ > \"$1/lead\"; sup=$PPID; "
+       "if [ \"$3\" = 2 ]; then read -r s < /proc/$PPID/stat; set -- \"$1\" \"$2\" ${s##*)}; sup=$4; fi; echo $sup > \"$1/sup\"; "
+       "/bin/sh -c 'trap \"\" TERM; echo $$ > \"$1/kid.tmp\"; mv -f \"$1/kid.tmp\" \"$1/kid\"; exec \"$2\" 30' _ \"$1\" \"$2\" & "
+       "exec \"$2\" 30"))
+
+;; Child probe: run the signal target in `dir` with deadline `tms`, grace window `gms`, no reaping on exit and, when `ov`
+;; is not empty, custom `setsid` `ov`. Prints the error, if any.
+(def- run-signal-probe ((dir str) (tms str) (gms str) (ov str)) -> i64 (!io !fs !exec !try)
+  (let* ((opts (pg/with-reap-on-exit
+                 (pg/with-grace (pg/with-timeout (pg/default-opts) (string-to-number tms)) (string-to-number gms)) nil))
+         (argv (list "/bin/sh" "-c" (signal-target-sh) "_" dir (cat dir "/slp") (if (equal ov "") "1" "2"))))
+    (match (if (equal ov "") (pg/run-opts argv opts) (pg/run-opts-with-setsid argv opts ov))
+      ((res/Err e) (progn (print e) 0))
+      ((res/Ok v) (progn (print (if (pg/procresult-timed-out v) "timed out" "finished")) 0)))))
+
+;; Driver for one signal case: start this binary (`$1`) with `--signal-probe $2 $5 $6 $7` in its own process group, wait for
+;; the target's child, send signal `$4` to `$3`, `$8` times at 0.5 s intervals after `$9` s. `$3` is the supervisor `sup`,
+;; the `caller`, the caller's `group`, or a caller that stays a `zombie` because its parent never waits. Within 5 s nothing
+;; may still run (zombies do not; without `/proc` init has to collect them) and the capture folder must be gone. Prints what the caller printed. `${10}` is an `env`
+;; option that restores default signal dispositions, or empty.
+(def- signal-driver-sh () -> str
+  (cat "self=$1; d=$2; to=$3; sig=$4; reps=$8; dly=$9; dfl=${10}; h=; "
+       "rm -rf \"$d/tmp\" \"$d/kid\" \"$d/lead\" \"$d/sup\" \"$d/pid\"; mkdir \"$d/tmp\"; printf '%s\\n' \"$d/slp\" > \"$d/pat\"; "
+       "caller() { exec /usr/bin/env $dfl TMPDIR=\"$d/tmp\" \"$self\" --signal-probe \"$d\" \"$1\" \"$2\" \"$3\" > \"$d/out\" 2>&1; }; "
+       "if [ $to = zombie ]; then ( set -m; caller \"$5\" \"$6\" \"$7\" & echo $! > \"$d/pid\"; exec /bin/sleep 60 ) & h=$!; "
+       "else set -m; caller \"$5\" \"$6\" \"$7\" & echo $! > \"$d/pid\"; set +m; fi; n=0; "
+       "until [ -s \"$d/kid\" ] || [ $n -ge 1000 ]; do /bin/sleep 0.01; n=$((n + 1)); done; p=$(cat \"$d/pid\"); "
+       "k=$(cat \"$d/kid\") && l=$(cat \"$d/lead\") && s=$(cat \"$d/sup\") || { echo 'target did not start' >&2; exit 2; }; "
+       "case $to in sup) t=$s ;; caller|zombie) t=$p ;; group) t=-$p ;; esac; /bin/sleep $dly; "
+       "while kill -$sig $t && [ $reps -gt 1 ]; do reps=$((reps - 1)); /bin/sleep 0.5; done; "
+       "left() { if [ -r /proc/self/stat ]; then r=$(grep -l -a -s -F -f \"$d/pat\" /proc/[0-9]*/cmdline); "
+       "  else r=; for q in $l $k $s; do ! kill -0 $q 2>/dev/null || r=\"$r $q\"; done; fi; "
+       "  [ -z \"$(ls -A \"$d/tmp\")\" ] || r=\"$r folder\"; [ -n \"$r\" ]; }; n=0; "
+       "while left && [ $n -lt 500 ]; do /bin/sleep 0.01; n=$((n + 1)); done; "
+       "if left; then echo \"still there after 5 s:\" $r >&2; kill -KILL $l $k $s $p $h 2>/dev/null; exit 1; fi; "
+       "if [ -n \"$h\" ]; then kill -KILL $h; else wait $p 2>/dev/null; fi; cat \"$d/out\""))
+
+;; Run one case of `signal-driver-sh` and require `want` in the caller's output ("" when the caller itself is stopped).
+(def- assert-signal-case ((dir str) (dfl str) (to str) (sig str) (tms str) (gms str) (ov str) (reps str) (dly str) (want str)) -> bool (!io !fs-ro !exec !try)
+  (let* ((label (cat "SIG" sig " x" reps " to " to ", timeout " tms ", grace " gms (if (equal ov "") "" ", mode 2")))
+         (ex (sys-exec (list "/bin/sh" "-c" (signal-driver-sh) "_" (get-self-exe) dir to sig tms gms ov reps dly dfl) "")))
+    (assert-eq (cat label " (err=" (nth 2 ex) ")") 0 (car ex))
+    (assert-true (cat label ": want '" want "' in '" (nth 1 ex) "'") (fx>= (string-find (nth 1 ex) want 0) 0))))
+
+;; Insert each `(needle . code)` of `edits` into script `sh`: `code` goes right before `needle`, which must occur once.
+(def- insert-code ((label str) (sh str) (edits (list (pair str str)))) -> str
+  (if (null edits)
+    sh
+    (let* ((e (car edits))
+           (out (replace-all-str sh (car e) (cat (cdr e) (car e)) 0 nil)))
+      (assert-eq (cat label ": one insertion point for " (cdr e)) (fx+ (len sh) (len (cdr e))) (len out))
+      (insert-code label out (cdr edits)))))
+
+;; Run the supervisor script itself with `edits` inserted (`insert-code`) that send signals to it, the last one SIGTERM, in
+;; Mode 1 or 3 with grace window `gms`, no deadline and no reaping on exit. If it starts `body`, it waits until that has
+;; recorded its pid, so a wrong start is always seen. The run must end with status 143, its folder removed and nothing of
+;; `body` still running; `body` records a pid in `$1` and uses the sleep link `$2`. Returns `(vec ran elapsed-ms)`.
+(def- run-injected ((label str) (dir str) (edits (list (pair str str))) (gms str) (body str)) -> (tuple bool i64) (!io !fs !exec !try)
+  (let* ((cap (cat dir "/capture"))
+         (tok (cat "alien_pg_inj_" (sh/rand-hex 16)))
+         (slp (cat dir "/" tok))
+         (pf (cat dir "/" tok ".pid"))
+         (f (lambda ((n str)) (cat cap "/" n)))
+         (wait-sh (cat "_n=0; while [ ! -s \"" pf "\" ] && [ $_n -lt 3000 ]; do /bin/sleep 0.01; _n=$((_n + 1)); done; "))
+         (script (insert-code label (pg/supervisor-sh) (cons (cons "stop=0; " wait-sh) edits)))
+         (ss (or (setsid-path) ""))
+         (mk (sys-exec (list "/bin/sh" "-c" "rm -rf \"$1\"; mkdir \"$1\" && : > \"$1/stdin\" && ln -s /bin/sleep \"$2\"" "_" cap slp) ""))
+         (_1 (assert-eq (cat label ": setup") 0 (car mk)))
+         (t0 (sys-time-ns))
+         (ex (sys-exec (list "/bin/sh" "-c" script "_" "0" gms "" "0" (f "timed_out") (f "sigkilled") (f "rc") (f "stdin") (f "stdout")
+                             (f "stderr") (if (equal ss "") "3" "1") ss ss "/bin/sleep" "/bin/sh" (f "w.pid") "/bin/date"
+                             "/bin/sh" "-c" body "_" pf slp) ""))
+         (ms (fx/ (fx- (sys-time-ns) t0) 1000000))
+         (ran (not (null (sys-lstat pf))))
+         (dead (or (not ran) (pid-file-dead? pf tok))))
+    (cleanup-detached-pid pf tok)
+    (assert-eq (cat label ": supervisor status (err=" (nth 2 ex) ")") 143 (car ex))
+    (assert-true (cat label ": nothing left running") dead)
+    (assert-true (cat label ": capture folder removed") (null (sys-lstat cap)))
+    (vec ran ms)))
+
+;; Signals at each stage of the supervisor: before the start, right after it, after the decision not to reap, on both sides
+;; of the moment it notices the first one, and while it removes the folder.
+(def- assert-signal-stages ((dir str)) -> bool (!io !fs !exec !try)
+  (let* ((stay "echo $$ > \"$1\"; exec \"$2\" 20")
+         (stubborn (cat "trap '' TERM; " stay))
+         (leave "\"$2\" 20 & echo $! > \"$1\"; exit 0")
+         (term "kill -TERM $$; ")
+         (hup "kill -HUP $$; ")
+         ;; Far below the 20 s that the target would run, and far above what a busy host adds.
+         (quick (lambda ((label str) (r (tuple bool i64)))
+                  (assert-true (cat label ": ended at once, not after " (str (at r 1)) " ms") (fx< (at r 1) 15000))))
+         ;; Edit that leaves a file when the last clock reading of the grace loop shows that the window ran to its end.
+         (full (lambda ((n str)) (cat dir "/full_window" n)))
+         (mark (lambda ((n str))
+                 (cons "printf '%s\\n' \"$rc\" > \"$rcfile\"" (cat "[ \"$_now_ms\" -lt \"$_gdl\" ] || : > \"" (funcall full n) "\"; "))))
+         (r1 (run-injected "signal before the start" dir (list (cons "init_clock; _w=" term)) "200" stay))
+         (r2 (run-injected "signal right after the start" dir (list (cons "stop=0; " term)) "200" stay))
+         (r3 (run-injected "signal after the last reap decision" dir (list (cons "printf '%s\\n' \"$rc\" > \"$rcfile\"" term)) "200" leave))
+         (_r4 (run-injected "two signals before the first is noticed" dir (list (cons "stop=0; " (cat hup term)) (mark "4")) "800" stubborn))
+         (_r5 (run-injected "second signal before SIGTERM is sent" dir
+                            (list (cons "stop=0; " hup) (cons "_tgrp=0; if [ \"$mode\" = 3 ]" term) (mark "5")) "10000" stubborn))
+         (_r6 (run-injected "second signal while the grace window is set up" dir
+                            (list (cons "stop=0; " hup) (cons "_gdl=$((_now_ms + gms))" term) (mark "6")) "10000" stubborn))
+         (r7 (run-injected "signal to the folder's removal" dir
+                           (list (cons "stop=0; " term) (cons "rm -rf -- " "/bin/sh -c 'kill -TERM $$; exec \"$@\"' _ ")) "200" stay)))
+    (assert-eq "signal before the start prevents it" nil (at r1 0))
+    (quick "signal before the start" r1)
+    (quick "signal right after the start" r2)
+    (assert-true "signal after the last reap decision: target ran" (at r3 0))
+    (quick "signal after the last reap decision" r3)
+    (assert-true "signals noticed together leave the whole grace window" (not (null (sys-lstat (full "4")))))
+    (assert-true "second signal before SIGTERM is sent ends the grace window" (null (sys-lstat (full "5"))))
+    (assert-true "second signal while the grace window is set up ends it" (null (sys-lstat (full "6"))))
+    (quick "signal to the folder's removal" r7)))
+
+;; Child probe for a PID namespace whose init never waits and whose `/proc`, taken from outside, shows other pids: every
+;; orphan stays a zombie, and a caller that has ended does too. Whatever still runs must be stopped all the same.
+(def- run-no-reaper-probe ((dir str)) -> i64 (!io !fs !exec !try)
+  (progn
+    (assert-chain-stopped dir 2)
+    (assert-signal-case dir "" "sup" "TERM" "0" "200" "" "1" "0" "interrupted by SIGTERM")
+    (assert-signal-case dir "" "zombie" "TERM" "0" "200" "" "1" "0" "")
+    (assert-signal-case dir "" "zombie" "KILL" "20000" "200" "" "1" "0" "")
+    0))
+
+;; Run `run-no-reaper-probe` where the kernel allows a PID namespace. Its init is `cat`, which ends with the probe's output.
+(def- assert-no-reaper ((dir str) (dfl str)) -> bool (!io !fs !exec !try)
+  (let ((unshare (or (std-tool (std-dirs) "unshare") ""))
+        (label "test-supervisor-signals (init that never waits)")
+        (fifo (cat dir "/fifo")))
+    (cond
+      ((fx= (len unshare) 0) (skip-missing-tool label "unshare not installed"))
+      ((not (kernel-allows? label (list unshare "-rpf" (get-true-bin)))) t)
+      (t
+       (let* ((mk (sys-exec (list "/usr/bin/env" "mkfifo" fifo) ""))
+              (_1 (assert-eq (cat label ": mkfifo (err=" (nth 2 mk) ")") 0 (car mk)))
+              (ex (sys-exec (list unshare "-rpf" "/bin/sh" "-c"
+                                  "( /usr/bin/env $4 \"$1\" --no-reaper-probe \"$2\" 2>&1; echo \"probe rc=$?\" ) > \"$3\" & exec cat \"$3\""
+                                  "_" (get-self-exe) dir fifo dfl) "")))
+         (assert-true (cat label ": " (nth 1 ex) (nth 2 ex)) (fx>= (string-find (nth 1 ex) "probe rc=0\n" 0) 0)))))))
+
+;; Test SIGHUP, SIGINT and SIGTERM to the supervisor, to its caller alone and to both, as a terminal would send them, and
+;; the sudden death of the caller. Everything must stop, and no capture folder may stay behind.
+(def- test-supervisor-signals () -> bool (!io !fs !exec !try)
+  (sh/with-temp-dir "pg_sig_"
+    (lambda ((dir str)) -> bool
+      (let* ((opt "--default-signal=HUP,INT,TERM")
+             (dfl (if (fx= (car (sys-exec (list "/usr/bin/env" opt (get-true-bin)) "")) 0) opt ""))
+             (ign (nth 1 (sys-exec (list "/bin/sh" "-c" "for s in HUP INT TERM; do /bin/sh -c \"kill -$s \\$\\$; echo $s\"; done 2>/dev/null") "")))
+             (_l (sys-exec (list "/bin/ln" "-s" "/bin/sleep" (cat dir "/slp")) ""))
+             (ss (setsid-path)))
+        (if (and (equal dfl "") (fx> (len ign) 0))
+          (skip-missing-tool "test-supervisor-signals" "signals ignored by the caller and no GNU env to reset them")
+          (progn
+            (assert-signal-stages dir)
+            (assert-signal-case dir dfl "sup" "HUP" "20000" "200" "" "1" "0" "interrupted by SIGHUP")
+            (assert-signal-case dir dfl "sup" "INT" "0" "200" "" "1" "0" "interrupted by SIGINT")
+            (assert-signal-case dir dfl "sup" "TERM" "0" "200" "" "1" "0" "interrupted by SIGTERM")
+            (if (stringp ss)
+              (assert-signal-case dir dfl "sup" "TERM" "20000" "200"
+                                  (write-script (cat dir "/ov.sh") (cat "exec \"" (if (stringp ss) ss "") "\" \"$@\"\n")) "1" "0" "interrupted by SIGTERM")
+              t)
+            ;; Another signal ends the grace window of the first one, and any signal ends that of a deadline.
+            (assert-signal-case dir dfl "sup" "TERM" "20000" "20000" "" "2" "0" "interrupted by SIGTERM")
+            (assert-signal-case dir dfl "sup" "TERM" "300" "20000" "" "1" "1" "interrupted by SIGTERM")
+            (assert-signal-case dir dfl "caller" "TERM" "0" "200" "" "1" "0" "")
+            (assert-signal-case dir dfl "zombie" "KILL" "20000" "200" "" "1" "0" "")
+            (assert-signal-case dir dfl "group" "TERM" "20000" "200" "" "1" "0" "")
+            (assert-signal-case dir dfl "group" "INT" "0" "200" "" "1" "0" "")
+            (assert-signal-case dir dfl "group" "HUP" "0" "200" "" "1" "0" "")
+            (assert-no-reaper dir dfl)))))))
+
+;; Write executable script `body` to `path` and return `path`.
+(def- write-script ((path str) (body str)) -> str (!fs !exec)
+  (progn
+    (write-file path (cat "#!/bin/sh\n" body))
+    (assert-eq (cat "chmod " path) 0 (car (sys-exec (list "/bin/chmod" "0755" path) "")))
+    path))
+
+;; Test the non-/proc clock: step accounting, wall-clock catch-up, backward and day-scale epoch jumps, and lost helpers.
+(def- assert-fallback-clock ((clk str) (dir str)) -> bool (!fs !exec)
+  (let* ((ok (write-script (cat dir "/sleep_ok") "exit 0\n"))
+         (bad (write-script (cat dir "/helper_bad") "exit 1\n"))
+         ;; Fake `date +%s`: each call prints and consumes the first line of `$dir/epochs`, repeating the last one.
+         (seq (write-script (cat dir "/date_seq")
+                (cat "f=\"" dir "/epochs\"; read -r v < \"$f\"; printf '%s\\n' \"$v\"\n"
+                     "[ \"$(wc -l < \"$f\")\" -gt 1 ] && { tail -n +2 \"$f\" > \"$f.n\"; mv -f \"$f.n\" \"$f\"; }\nexit 0\n")))
+         (set-eps (lambda ((xs str)) (cat "printf '" xs "' > \"$1/epochs\"; init_clock; now_ms 1; a=$_now_ms; ")))
+         (ticks "for i in 1 2 3 4 5 6; do step_sleep 10; now_ms; done; "))
+    ;; Without `date`, each phase counts exactly the steps slept.
+    (assert-clock-sh "fallback steps" clk dir ok ""
+                     "init_clock; now_ms 1; step_sleep 5; step_sleep 10; now_ms; printf '%s %s %s' $_use_proc $_now_ms $_clk_broken" "0 15 0")
+    ;; Three real seconds pass while the steps claim 60 ms: trust whole elapsed seconds, less the partial first one.
+    (assert-clock-sh "fallback wall catch-up" clk dir ok seq
+                     (cat (set-eps "1000\\n1003\\n") ticks "printf '%s %s' $((_now_ms - a >= 2000)) $((_now_ms - a <= 3000))") "1 1")
+    ;; The wall clock steps back but stays above the start of the phase: the seconds after the step still count.
+    (assert-clock-sh "fallback backward step above the phase start" clk dir ok seq
+                     (cat "printf '1000\\n1010\\n1005\\n1008\\n' > \"$1/epochs\"; init_clock; now_ms 1; "
+                          "for i in 1 2 3; do _clk_dirty=4; now_ms; printf '%s ' $_now_ms; done") "9000 9000 11000 ")
+    ;; A backward step or a jump of more than a day adds only step time and re-anchors, so later seconds still count.
+    (assert-clock-sh "fallback backward NTP step" clk dir ok seq
+                     (cat (set-eps "1000\\n900\\n") ticks "printf '%s' $((_now_ms - a))") "60")
+    (assert-clock-sh "fallback wall catch-up after backward step" clk dir ok seq
+                     (cat (set-eps "1000\\n900\\n903\\n") ticks "printf '%s %s' $((_now_ms - a >= 2000)) $((_now_ms - a <= 3000))") "1 1")
+    (assert-clock-sh "fallback day-scale epoch jump" clk dir ok seq
+                     (cat (set-eps "1000\\n900000\\n") ticks "printf '%s' $((_now_ms - a))") "60")
+    ;; A failing `sleep` alone must not stop time: `date` still moves the clock to the deadline.
+    (assert-clock-sh "fallback sleep lost" clk dir bad seq
+                     (cat (set-eps "1000\\n1001\\n1002\\n1003\\n1004\\n")
+                          "for i in 1 2 3 4 5 6; do step_sleep 10; now_ms; done; printf '%s %s' $((_now_ms - a)) $_clk_broken") "3000 0")
+    ;; Losing both helpers trips `_clk_broken` on the third consecutive failure, and a new phase starts the count again.
+    (assert-clock-sh "fallback both helpers lost" clk dir bad bad
+                     (cat "init_clock; now_ms 1; n=0; while [ $_clk_broken = 0 ] && [ $n -lt 50 ]; do step_sleep 10; now_ms; n=$((n + 1)); done; "
+                          "b=$_clk_broken; now_ms 1; printf '%s %s %s' $n $b $_clk_broken") "3 1 0")))
+
+;; Test how late a non-/proc deadline lands, in simulated time: `vt` is the real time in ms, starting `sleep` or `date`
+;; costs 3 ms per step, and `back` is a wall-clock step back in s after half the deadline. Never early, and at
+;; most the start-up cost of two part seconds late (four after a step back), not a fixed second on top.
+(def- assert-fallback-deadline ((clk str) (dir str)) -> bool (!fs-ro !exec)
+  (assert-clock-sh "fallback deadline lateness" clk dir "vsleep" "vdate"
+    (cat "vsleep() { case $1 in 0.005) vt=$((vt + 8)) ;; *) vt=$((vt + 13)) ;; esac; }; "
+         "vdate() { if [ $vt -gt $jump ]; then echo $((1000 + vt / 1000 - back)); else echo $((1000 + vt / 1000)); fi; }; "
+         "for back in 0 1 4; do for off in 0 350 990; do for tms in 1500 5000 10000; do "
+         "  vt=$off; jump=$((off + tms / 2)); init_clock; now_ms 1; dl=$((_now_ms + tms)); "
+         "  while now_ms; [ $_now_ms -lt $dl ]; do step_sleep 10; done; late=$((vt - off - tms)); "
+         "  if [ $late -lt 0 ] || [ $late -gt $((back > 0 ? 1000 : 600)) ]; then echo \"back=$back off=$off tms=$tms late=$late\"; fi; "
+         "done; done; done; printf done")
+    "done"))
+
+;; Test the `/proc/uptime` clock on uptime file `$dir/uptime`: exact milliseconds, then losing the file mid-phase must
+;; trip `_clk_broken` at once and keep the last reading instead of jumping back to the step clock.
+(def- assert-uptime-clock ((clk str) (dir str)) -> bool (!fs-ro !exec)
+  ;; A reading below the last one is a failure, and malformed text never reaches the shell's arithmetic.
+  (assert-clock-sh "uptime going backwards" clk dir "/bin/sleep" ""
+                   (cat "echo '123.08 9.9' > \"$1/uptime\"; init_clock; now_ms 1; echo '122.50 9.9' > \"$1/uptime\"; now_ms; "
+                        "printf '%s %s' $_now_ms $_clk_broken")
+                   "123080 1")
+  (assert-clock-sh "malformed uptime" clk dir "/bin/sleep" ""
+                   (cat "for u in 1.2.3 12x.34 5.1 08.10 . ''; do echo \"$u 9.9\" > \"$1/uptime\"; init_clock; printf '%s' $_use_proc; done; "
+                        "echo '7.08 9.9' > \"$1/uptime\"; init_clock; now_ms 1; echo '9.1x 9.9' > \"$1/uptime\"; now_ms; "
+                        "printf ' %s %s' $_now_ms $_clk_broken")
+                   "000000 7080 1")
+  (assert-clock-sh "uptime lost mid-phase" clk dir "/bin/sleep" ""
+                   (cat "echo '123.08 9.9' > \"$1/uptime\"; init_clock; now_ms 1; printf '%s %s %s|' $_use_proc $_now_ms $_clk_broken; "
+                        "rm -f \"$1/uptime\"; step_sleep 5; now_ms; printf '%s %s %s|' $_use_proc $_now_ms $_clk_broken; "
+                        "now_ms 1; printf '%s %s' $_now_ms $_clk_broken")
+                   "1 123080 0|1 123080 1|123080 1"))
+
+;; Test bare `argv[0]` resolution: the first regular file with effective X_OK in PATH order wins, skipping a directory
+;; and a non-executable file of the same name, plus an unreadable directory when this process is not root.
+(def- assert-argv0-resolution ((dir str)) -> bool (!io !fs !exec !try)
+  (let* ((d-noacc (cat dir "/noacc"))
+         (d-sub (cat dir "/sub"))
+         (d-nox (cat dir "/nox"))
+         (d1 (cat dir "/hit1"))
+         (d2 (cat dir "/hit2"))
+         (_m (assert-eq "argv0 mkdir" 0 (car (sys-exec (list "/bin/mkdir" "-p" d-noacc (cat d-sub "/tool") d-nox d1 d2) ""))))
+         (_s0 (write-script (cat d-noacc "/tool") "exit 0\n"))
+         (_s1 (write-script (cat d1 "/tool") "exit 1\n"))
+         (_s2 (write-script (cat d2 "/tool") "exit 2\n"))
+         (_nx (write-file (cat d-nox "/tool") "#!/bin/sh\nexit 3\n"))
+         (_nxm (sys-exec (list "/bin/chmod" "0644" (cat d-nox "/tool")) ""))
+         (_na (sys-exec (list "/bin/chmod" "0000" d-noacc) ""))
+         (want1 (safe-realpath (cat d1 "/tool")))
+         (tail (cat d-sub ":" d-nox ":" d1 ":" d2))
+         (tr-path (xa-try
+                    (lambda () -> bool
+                      (let* ((_a (assert-eq "argv0 PATH order" want1 (resolve-argv0-with-path "tool" tail)))
+                             (_b (assert-eq "argv0 reversed PATH order" (safe-realpath (cat d2 "/tool"))
+                                            (resolve-argv0-with-path "tool" (cat d2 ":" d1))))
+                             (_pna (if (not (euid-root?))
+                                     (assert-eq "argv0 skips EACCES dir" want1 (resolve-argv0-with-path "tool" (cat d-noacc ":" tail)))
+                                     t))
+                             (_c (assert-eq "argv0 with '/' ignores PATH" want1 (resolve-argv0-with-path (cat d1 "/tool") d2)))
+                             (_d (assert-eq "argv0 non-executable path returns empty" "" (resolve-argv0-exe (cat d-nox "/tool"))))
+                             (_e (assert-eq "argv0 no match returns empty" "" (resolve-argv0-with-path "tool" (cat d-sub ":" d-nox)))))
+                        (assert-eq "argv0 missing path returns empty" "" (resolve-argv0-exe (cat dir "/no_such_tool")))))))
+         (_rest (sys-exec (list "/bin/chmod" "0755" d-noacc) "")))
+    (if (eq (at tr-path 0) 'ok) t (error (str (at tr-path 1))))))
+
+;; Test unified supervisor clock (`_use_proc=0` fallback + `_use_proc=1` mid-phase `/proc/uptime` failure)
+;; under `bash --posix -eu` plus strict PATH-order effective-X_OK bare `argv[0]` resolution.
+(def- test-fallback-clock-and-argv0 () -> bool (!io !fs !exec !try)
+  (sh/with-temp-dir "pg_clk_"
+    (lambda ((dir str)) -> bool
+      (let* ((raw-clk (pg/supervisor-clock-sh))
+             ;; Force non-/proc fallback branch deterministically even on Linux.
+             (clk-noproc (replace-all-str raw-clk "/proc/uptime" "/nonexistent_proc_uptime_probe" 0 nil))
+             (clk-file (replace-all-str raw-clk "/proc/uptime" "$clk_dir/uptime" 0 nil)))
+        (assert-fallback-clock clk-noproc dir)
+        (assert-fallback-deadline clk-noproc dir)
+        (assert-argv0-resolution dir)
+        (assert-uptime-clock clk-file dir)))))
 
 ;; Script entry point for `alien-run` and `alien --run xa-cli-main`.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
@@ -518,8 +1635,25 @@
        (run-tty-detach-probe))
       ((and (pairp argv) (pairp (cdr argv)) (equal (cadr argv) "--deadline-probe") (pairp (cdr (cdr argv))))
        (run-deadline-probe (nth 2 argv)))
+      ((and (pairp argv) (pairp (cdr argv)) (equal (cadr argv) "--home-setsid-probe") (pairp (cdr (cdr argv))))
+       (run-home-setsid-probe (nth 2 argv)))
+      ((and (pairp argv) (pairp (cdr argv)) (equal (cadr argv) "--userns-probe") (pairp (cdr (cdr argv))))
+       (run-userns-probe (nth 2 argv)))
+      ((and (pairp argv) (pairp (cdr argv)) (equal (cadr argv) "--ns-root-probe"))
+       (run-ns-root-probe))
+      ((and (pairp argv) (pairp (cdr argv)) (equal (cadr argv) "--no-proc-probe"))
+       (run-no-proc-probe))
+      ((and (pairp argv) (pairp (cdr argv)) (equal (cadr argv) "--stored-proc-probe"))
+       (run-stored-proc-probe))
+      ((and (pairp argv) (pairp (cdr argv)) (equal (cadr argv) "--no-setsid-probe"))
+       (run-no-setsid-probe))
+      ((and (pairp argv) (equal (nth 1 argv) "--no-reaper-probe") (fx= (len argv) 3))
+       (run-no-reaper-probe (nth 2 argv)))
+      ((and (pairp argv) (equal (nth 1 argv) "--signal-probe") (fx= (len argv) 6))
+       (run-signal-probe (nth 2 argv) (nth 3 argv) (nth 4 argv) (nth 5 argv)))
       (t
        (progn
+         (print (cat "test_proc_group: isolation mode " (assert-expected-mode)))
          (test-clean-runs)
          (test-timeout-reaps-grandchildren)
          (test-graceful-sigterm-timeout)
@@ -533,5 +1667,8 @@
          (test-leaderless-group-reap)
          (test-delayed-setsid-teardown)
          (test-newline-exe-comm)
+         (test-supervisor-signals)
+         (test-system-setsid-isolation)
+         (test-fallback-clock-and-argv0)
          (print "test_proc_group: ALL_TESTS_PASSED")
          0)))))

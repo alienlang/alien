@@ -1,24 +1,73 @@
 ;;; lib/devtools_mods/proc_group.aln -- Isolated process-group command runner with hard deadline reaping
 ;;;
 ;;; Spawns child executables in an isolated session and process group without touching
-;;; `set -m` whenever `setsid` is available (zero `SIGTTIN` hangs on both `bash` and
-;;; `dash`, with or without a controlling terminal): Mode 1 (default `run-opts`) runs
-;;; `setsid -- "$@" &` directly so `setsid(2)` runs in-place and detaches `/dev/tty`
-;;; (`ENXIO`); Mode 2 (custom `setsid` override via `run-opts-with-setsid`) launches
-;;; the wrapper subshell under the real system `setsid` so delayed wrappers and their
-;;; children live atomically in session/PGID `$_c` until `exec setsid` moves `$_w` into
-;;; PGID `$_w`; Mode 3 falls back to verified POSIX `set -m` only when no `setsid`
-;;; binary exists on the host, failing closed otherwise. Enforces monotonic
-;;; `/proc/uptime` deadlines directly inside the supervisor shell with zero watchdog
-;;; subprocesses and zero `SIGALRM` traps (immune to inherited `SIGALRM=SIG_IGN` and
-;;; blocked `SIGALRM`), parses multi-line `/proc/<pid>/stat` records safely even when
-;;; executable basenames contain `\n`, uses an O(1) live-leader and live-hint fast path
-;;; with at most a single bounded POSIX `awk` (or shell fallback) non-zombie scan per
-;;; dead PGID when a dead/zombie leader leaves un-reaped PGID zombies, yields before
-;;; any `SIGKILL` retry so targets never receive duplicate post-reap `SIGKILL`, captures
-;;; stdin/stdout/stderr in private 0600 files via direct syscalls (`fd-mkdirat` /
-;;; `fd-unlinkat`), and validates executable trust with a zero-fork syscall fast path
-;;; backed by `sh/safe-exe-p`.
+;;; `set -m` whenever a root-owned system `setsid` is available (zero `SIGTTIN` hangs on
+;;; both `bash` and `dash`, with or without a controlling terminal): Mode 1 (default
+;;; `run-opts`) runs verified root-owned system `setsid -- "$@" &` directly so `setsid(2)`
+;;; runs in-place and detaches `/dev/tty` (`ENXIO`); Mode 2 (custom `setsid` override via
+;;; `run-opts-with-setsid`) wraps the override subshell under the root-owned system `setsid`
+;;; so delayed wrappers and their children live atomically in session/PGID `$_c` until
+;;; `exec setsid` moves `$_w` into PGID `$_w`, failing closed if no root-owned system
+;;; `setsid` exists (never falling into bare Mode 1); Mode 3 falls back to verified POSIX
+;;; `set -m` only when no root-owned system `setsid` exists and no override was requested.
+;;; Enforces strictly monotonic `/proc/uptime` deadlines on Linux directly inside the
+;;; supervisor shell with zero watchdog subprocesses and zero `SIGALRM` traps (immune to
+;;; inherited `SIGALRM=SIG_IGN` and blocked `SIGALRM`); hosts without `/proc/uptime` count
+;;; sleep steps and correct them with whole `date +%s` seconds (see "Deadlines" below).
+;;; Parses multi-line `/proc/<pid>/stat` records safely even when executable basenames contain
+;;; `\n`, yields before any `SIGKILL` retry, captures stdin/stdout/stderr in private 0600 files
+;;; via direct syscalls (`fd-mkdirat` / `fd-unlinkat`), and validates executable trust with a
+;;; zero-fork syscall fast path backed by `sh/safe-exe-p`.
+;;;
+;;; Trust in the system `setsid`, by platform. Mode 1 and Mode 2 need proof that nobody
+;;; but the system's own root can change the program: uid 0 must be proven to be that root, and
+;;; the program, every symlink and every ancestor directory must belong to uid 0 with no group
+;;; or world write (on Linux the group bits also cover ACLs). Anything else means Mode 3, and
+;;; overrides are refused:
+;;;   - Linux with `/proc`: uid 0 counts when `uid_map` is the full identity map, or when it is
+;;;     mapped to another user and the caller holds no uid 0 and no capabilities (an ordinary
+;;;     user in a rootless container, which trusts whoever built the container). Namespace
+;;;     root (`unshare -r`), hosts whose system files belong to an unmapped user and kernels
+;;;     without user namespaces (no `uid_map`) get Mode 3. A read-only mount or the overflow
+;;;     uid is never evidence: other mounts of the same files may be writable, and the overflow
+;;;     uid stands for every unmapped user.
+;;;     The evidence is read once, through open handles on one filesystem, and only complete
+;;;     lines with the expected fields and nothing else count. The runtime has no `statfs`, so it cannot ask whether that filesystem is procfs.
+;;;     It requires files that report size 0 and still have content, which stored files never
+;;;     do. Imitating that takes a filesystem mounted over `/proc`, and whoever may mount there
+;;;     can replace `/bin/sh` and every other program as well.
+;;;   - Linux without `/proc`, macOS and any other host: no such evidence, so Mode 3. macOS
+;;;     ships no `setsid` anyway.
+;;; Mode 3 gives the child its own process group, but not a new session or tty detachment.
+;;;
+;;; Signals. SIGHUP, SIGINT or SIGTERM sent to the supervisor stops the watched group like a
+;;; missed deadline (SIGTERM, grace window, SIGKILL), and the run returns an `Err` naming the
+;;; signal. A signal that comes before the start prevents it. The first signal gets the full
+;;; grace window, together with any that arrive before the supervisor acts on it (at most one
+;;; sleep of 10 ms later). Once the group is being stopped, for whatever reason, any further
+;;; signal ends the window. A signal that was already ignored when the run started stays ignored. SIGKILL cannot be handled: a supervisor killed
+;;; that way leaves the watched group running with no deadline.
+;;;
+;;; Caller. The caller holds the read end of the supervisor's stdout, a close-on-exec pipe. The
+;;; supervisor writes one byte there at the start and about twice a second. Once that fails, the
+;;; caller has ended, even if nobody has collected it yet, and with or without `/proc`. The
+;;; supervisor then stops the watched group in the same way, with or without a deadline. After a
+;;; signal or a lost caller it removes the private capture folder itself. Limits:
+;;;   - A caller that ends during a grace window does not shorten it.
+;;;   - A copy of that read end keeps the caller looking alive: a process forked from the caller
+;;;     without exec holds one until it ends.
+;;;   - A caller that is stopped (SIGSTOP) for many hours lets the pipe fill up, and the
+;;;     supervisor then waits for it, past the deadline too.
+;;;   - The folder stays behind if the caller dies just before the supervisor starts or just
+;;;     after it ends, or if the supervisor gets SIGKILL and the caller is gone too.
+;;;
+;;; Deadlines. `/proc/uptime` ticks every 10 ms, so a deadline can come up to one tick early. It
+;;; is checked between sleeps of 5 to 10 ms, so expect it tens of ms late; a child that exits
+;;; before that check counts as finished. Without `/proc/uptime`, starting `sleep` and `date` is
+;;; only accounted for at whole wall seconds, which adds their cost over at most two part
+;;; seconds, and two more for each time the wall clock steps back. A forward wall-clock step can
+;;; shorten the deadline there. Without `/proc`, `/bin/sh` must also collect finished children by
+;;; itself, as bash does (the macOS default), or they look alive.
 
 (module proc_group
   (import result :as res)
@@ -31,7 +80,10 @@
           procresult-stdout procresult-stderr procresult-elapsed-ms
           default-opts
           with-timeout with-grace with-cwd with-stdin with-env with-reap-on-exit
-          resolve-trusted-exe
+          resolve-trusted-exe resolve-system-setsid resolve-system-setsid-in
+          uid-map-has-host-root-p uid0-trusted-p read-procfs
+          select-setsid-mode resolve-sup-mode-in
+          supervisor-clock-sh supervisor-sh
           run-opts-with-setsid run-opts run)
 
   ;; Ordered list of command arguments.
@@ -50,9 +102,9 @@
     (reap-on-exit bool))
 
   ;; Structured result from a process-group run, preserving raw stdout/stderr and reaping metadata.
-  ;; `sigkilled` is `t` iff `SIGKILL` was needed to terminate the direct child (wait status 137) or a
-  ;; surviving non-zombie process-group member after the grace window, and `nil` when all processes
-  ;; exited cleanly or via `SIGTERM` (e.g. wait status 143) with no non-zombie survivors remaining.
+  ;; `sigkilled` is `t` iff the direct child or its process group was still there after the grace window and
+  ;; got `SIGKILL`, and `nil` when all processes exited cleanly or via `SIGTERM` (e.g. wait status 143).
+  ;; Finished orphans count as there until the system's init collects them.
   (struct ProcResult
     (exit-code i64)
     (timed-out bool)
@@ -68,7 +120,7 @@
     (env-bin str)
     (sh-bin str)
     (sleep-bin str)
-    (awk-bin str)
+    (date-bin str)
     (mode str)
     (real-ss-bin str)
     (ss-bin str))
@@ -382,8 +434,247 @@
             (cb (canon-home b)))
         (and (fx> (len ca) 0) (equal ca cb)))))
 
-  ;; Resolve required trusted supervisor helpers (env, /bin/sh, sleep, optional awk and setsid); fail closed if missing.
-  (def- resolve-sup-tools ((setsid-override str)) -> (res/Result SupTools str) (!fs-ro !exec)
+  ;; Return (vec raw-home canon-home) via zero-fork /proc/self/environ on Linux or sh/getenv on macOS/BSD.
+  (def- read-home-pair () -> (tuple str str) (!fs-ro !exec)
+    (let* ((env-r (read-proc-environ))
+           (h0 (if (at env-r 0)
+                 (let ((buf (at env-r 1)))
+                   (find-env-val buf 0 (len buf) "HOME=" 5))
+                 (sh/getenv "HOME")))
+           (h-raw (if (and (stringp h0) (fx> (len h0) 1) (fx= (at h0 0) 47))
+                    (let ((s (strip-trail-slashes h0))) (if (equal s "/") "" s))
+                    ""))
+           (h-canon (if (fx> (len h-raw) 0) (canon-home h-raw) "")))
+      (vec h-raw h-canon)))
+
+  ;; Standard system directories searched for a root-owned system `setsid` (never $HOME or $PATH).
+  (def- sys-setsid-dirs () -> ArgvList
+    (list "/usr/bin" "/bin" "/usr/sbin" "/sbin" "/usr/local/bin"))
+
+  ;; Advance index past ASCII space (32) and tab (9) bytes up to end.
+  (def- skip-ws-line ((s str) (i i64) (end i64)) -> i64
+    (if (and (fx< i end) (or (fx= (at s i) 32) (fx= (at s i) 9)))
+      (skip-ws-line s (fx+ i 1) end)
+      i))
+
+  ;; Parse a non-negative decimal integer starting at i up to end, returning (vec ok val next-idx).
+  (def- parse-uint-at ((s str) (i i64) (end i64) (acc i64) (seen bool)) -> (tuple bool i64 i64)
+    (if (and (fx< i end) (fx>= (at s i) 48) (fx<= (at s i) 57))
+      (let* ((d (fx- (at s i) 48))
+             (nxt (if (fx<= acc 100000000000000000) (fx+ (fx* acc 10) d) acc)))
+        (parse-uint-at s (fx+ i 1) end nxt t))
+      (vec seen acc i)))
+
+  ;; Unsigned integers separated by blanks in `s` from `i` up to `end`, or nil when anything else is there, such
+  ;; as blanks at the end.
+  (def- line-uints ((s str) (i i64) (end i64) (acc (list i64))) -> (list i64)
+    (let* ((j (skip-ws-line s i end))
+           (r (parse-uint-at s j end 0 nil))
+           (k (at r 2)))
+      (cond
+        ((fx= i end) (reverse acc))
+        ((and (at r 0) (or (fx= k end) (fx> (skip-ws-line s k end) k))) (line-uints s k end (cons (at r 1) acc)))
+        (t nil))))
+
+  ;; All `(inside outside count)` extents of uid_map text `buf`, or nil unless every line is exactly three integers
+  ;; and a newline.
+  (def- uid-map-extents ((buf str) (pos i64) (n i64) (acc (list (list i64)))) -> (list (list i64))
+    (if (fx>= pos n)
+      (reverse acc)
+      (let* ((nl (bytes-find-byte buf pos 10))
+             (ext (if (fx< nl 0) nil (line-uints buf pos nl nil))))
+        (if (fx= (len ext) 3)
+          (uid-map-extents buf (fx+ nl 1) n (cons ext acc))
+          nil))))
+
+  ;; True iff `/proc/self/uid_map` is the full identity map `0 0 4294967295`, which proves uid 0 is host root.
+  ;; The outer uid is relative to the PARENT namespace, so a shorter `0 0 <n>` proves nothing: nested
+  ;; `unshare -r unshare -r` shows `0 0 1` while uid 0 is still the unprivileged caller.
+  (def uid-map-has-host-root-p ((buf str)) -> bool
+    (equal (uid-map-extents buf 0 (len buf) nil) (list (list 0 0 4294967295))))
+
+  ;; True when one of the extents `exts` maps uid 0.
+  (def- extents-map-root-p ((exts (list (list i64)))) -> bool
+    (cond
+      ((null exts) nil)
+      ((and (fx= (nth 0 (car exts)) 0) (fx> (nth 2 (car exts)) 0)) t)
+      (t (extents-map-root-p (cdr exts)))))
+
+  ;; Return the text after `key` on its `/proc/self/status` line, or "" when the line is absent.
+  (def- status-field ((buf str) (key str) (pos i64) (n i64)) -> str
+    (if (fx>= pos n)
+      ""
+      (let* ((nl (bytes-find-byte buf pos 10))
+             (end (if (fx< nl 0) n nl))
+             (kn (len key)))
+        (cond
+          ((and (fx>= (fx- end pos) kn) (string-eq-at buf pos key)) (sub buf (fx+ pos kn) end))
+          ((fx< nl 0) "")
+          (t (status-field buf key (fx+ nl 1) n))))))
+
+  ;; True iff the caller holds none of namespace root's power: real, effective, saved and filesystem uids are
+  ;; all non-zero and no capability is permitted or effective. Missing or malformed fields fail closed.
+  (def- status-unprivileged-p ((st str)) -> bool
+    (let* ((n (len st))
+           (us (status-field st "Uid:" 0 n))
+           (uids (line-uints us 0 (len us) nil))
+           (none "\t0000000000000000"))
+      (and (fx= (len uids) 4)
+           (not (member 0 uids))
+           (equal (status-field st "CapPrm:" 0 n) none)
+           (equal (status-field st "CapEff:" 0 n) none))))
+
+  ;; True when a file owned by uid 0 is proven to belong to a user this process cannot act as, given the exact text
+  ;; of its uid_map `um`, its status `st` and the kernel's `overflowuid` `ovf`. Anything unexpected fails closed.
+  ;;   1. Full identity map: uid 0 is host root.
+  ;;   2. Uid 0 mapped by any other map (rootless container, `0 <host-uid> 1` + `1 <subuid> <n>`): uid 0 is
+  ;;      only this namespace's root. Maps are injective, so a caller whose uids are all non-zero is a different
+  ;;      kernel user, and without capabilities it cannot chown to uid 0 or write its 0755 files. `unshare -r`
+  ;;      (`0 1000 1`, or `0 0 1` when nested) makes the caller itself uid 0, so it is never trusted. Unmapped
+  ;;      owners must not show up as uid 0 either, so `overflowuid` has to be known and non-zero.
+  (def uid0-trusted-p ((um str) (st str) (ovf str)) -> bool
+    (let ((nl (fx- (len ovf) 1)))
+      (or (uid-map-has-host-root-p um)
+          (and (extents-map-root-p (uid-map-extents um 0 (len um) nil))
+               (status-unprivileged-p st)
+               (fx> nl 0) (fx= (at ovf nl) 10)
+               (match (line-uints ovf 0 nl nil)
+                 ((cons v nil) (fx> v 0))
+                 (_ nil))))))
+
+  ;; Append everything readable from `fd` at `off` to `acc`, or return "" beyond 1 MiB. Raises on a read error.
+  (def- read-fd-all ((fd i64) (off i64) (acc str)) -> str !fs-ro
+    (let ((b (fd-pread fd 65536 off)))
+      (cond
+        ((fx> off 1048576) "")
+        ((fx= (len b) 0) acc)
+        (t (read-fd-all fd (fx+ off (len b)) (cat acc b))))))
+
+  ;; Read procfs file `path` through one handle and return `(vec dev text)`, or `(vec -1 "")` unless it is a regular
+  ;; file that reports size 0, as procfs files do whatever they contain, and can be read to the end.
+  (def read-procfs ((path str)) -> (tuple i64 str) (!fs !try)
+    (let ((fd (fd-openat -100 path 448 0)))
+      (if (fx< fd 0)
+        (vec -1 "")
+        (let* ((st (fd-fstat fd))
+               (ok (and (vecp st) (fx= (len st) 6) (fx= (at st 4) 0)))
+               (tr (xa-try (lambda () -> str (if ok (read-fd-all fd 0 "") ""))))
+               (_c (fd-close fd)))
+          (if (and ok (eq (at tr 0) 'ok)) (vec (at st 0) (at tr 1)) (vec -1 ""))))))
+
+  ;; Apply `uid0-trusted-p` to this process, with all evidence from one filesystem. An `overflowuid` that is hidden or
+  ;; comes from elsewhere counts as unknown, which matters only without the full identity map.
+  (def- sys-uid0-trusted-p () -> bool (!fs !try)
+    (let ((um (read-procfs "/proc/self/uid_map"))
+          (st (read-procfs "/proc/self/status"))
+          (ovf (read-procfs "/proc/sys/kernel/overflowuid")))
+      (and (fx= (at um 0) (at st 0))
+           (uid0-trusted-p (at um 1) (at st 1) (if (fx= (at ovf 0) (at um 0)) (at ovf 1) "")))))
+
+  ;; True when path matches file type `want-fmt`, is owned by uid 0 and (for non-symlinks) has `(mode & 022) == 0`.
+  (def- sys-node-ok-p ((path str) (nofollow bool) (want-fmt i64)) -> bool !fs-ro
+    (let ((st (fd-fstatat -100 path (if nofollow 1 0))))
+      (if (and (vecp st) (fx= (len st) 6))
+        (let ((m (at st 3)))
+          (and (fx= (at st 2) 0)
+               (fx= (fxand m 61440) want-fmt)
+               (or (fx= want-fmt 40960) (fx= (fxand m 18) 0))))
+        nil)))
+
+  ;; Walk every component from `/` down (including symlink chains up to 40 hops), requiring every
+  ;; directory, symlink, and final regular executable to satisfy `sys-node-ok-p` (owner uid 0,
+  ;; `(mode & 022) == 0`) and lie outside $HOME.
+  (def- walk-root-sys-exe ((cur str) (segs ArgvList) (hops i64) (h-raw str) (h-canon str)) -> bool (!fs-ro !exec)
+    (cond
+      ((not (sys-node-ok-p cur nil 16384)) nil)
+      ((under-home-p cur h-raw h-canon) nil)
+      ((null segs) nil)
+      (t
+       (let ((seg (car segs))
+             (rest (cdr segs)))
+         (cond
+           ((or (equal seg "") (equal seg "."))
+            (walk-root-sys-exe cur rest hops h-raw h-canon))
+           ((equal seg "..")
+            (walk-root-sys-exe (parent-dir cur) rest hops h-raw h-canon))
+           (t
+            (let* ((nxt (join-seg cur seg))
+                   (lst (sys-lstat nxt)))
+              (if (null lst)
+                nil
+                (let ((fmt (fxand (nth 2 lst) 61440)))
+                  (cond
+                    ((fx= fmt 40960)
+                     (if (or (fx>= hops 40) (not (sys-node-ok-p nxt t 40960)))
+                       nil
+                       (let ((tgt (sys-readlink nxt)))
+                         (if (or (null tgt) (fx= (len tgt) 0) (has-nul-p tgt))
+                           nil
+                           (let* ((base (if (fx= (at tgt 0) 47) tgt (join-seg cur tgt)))
+                                  (full (if (null rest) base (cat base "/" (string-join rest "/")))))
+                             (walk-root-sys-exe "/" (split-path-segs full 0 (len full) nil)
+                                                (fx+ hops 1) h-raw h-canon))))))
+                    ((not (null rest))
+                     (if (and (fx= fmt 16384) (sys-node-ok-p nxt t 16384))
+                       (walk-root-sys-exe nxt rest hops h-raw h-canon)
+                       nil))
+                    (t
+                     (and (fx= fmt 32768)
+                          (sys-node-ok-p nxt t 32768)
+                          (sys-eaccess-x nxt)
+                          (not (under-home-p nxt h-raw h-canon))
+                          (safe-exe-verified-p nxt)))))))))))))
+
+  ;; Probe `dirs` for a root-controlled system executable (early `sys-lstat` check before full `/` walk).
+  (def- probe-root-sys-exe ((dirs ArgvList) (name str) (h-raw str) (h-canon str)) -> (? str) (!fs-ro !exec)
+    (if (null dirs)
+      nil
+      (let ((d (car dirs)))
+        (if (and (fx> (len d) 0) (fx= (at d 0) 47) (not (has-nul-p d)))
+          (let ((cand (join-seg (strip-trail-slashes d) name)))
+            (if (and (not (null (sys-lstat cand)))
+                     (walk-root-sys-exe "/" (split-path-segs cand 0 (len cand) nil) 0
+                                        h-raw h-canon))
+              cand
+              (probe-root-sys-exe (cdr dirs) name h-raw h-canon)))
+          (probe-root-sys-exe (cdr dirs) name h-raw h-canon)))))
+
+  ;; Locate a root-controlled system `setsid` strictly inside `dirs` (never searching $HOME or $PATH).
+  (def resolve-system-setsid-in ((dirs ArgvList)) -> (? str) (!fs !exec !try)
+    (if (not (sys-uid0-trusted-p))
+      nil
+      (let ((hp (read-home-pair)))
+        (probe-root-sys-exe dirs "setsid" (at hp 0) (at hp 1)))))
+
+  ;; Locate the host's root-owned system `setsid` strictly inside standard system directories
+  ;; (/usr/bin, /bin, /usr/sbin, /sbin, /usr/local/bin), never searching $HOME/.local/bin or $PATH.
+  (def resolve-system-setsid () -> (? str) (!fs !exec !try)
+    (resolve-system-setsid-in (sys-setsid-dirs)))
+
+  ;; Select launch mode ("1" direct root-owned system setsid, "2" root-owned system setsid wrapping a
+  ;; custom override, "3" POSIX set -m fallback when no system setsid exists and no override was given).
+  ;; Always launches the verified system path `real-ss` in Mode 1 (never caller-supplied symlink `ov-ss`),
+  ;; and fails closed whenever a custom override is requested without a root-owned system setsid.
+  (def select-setsid-mode ((real-ss str) (setsid-override str)) -> (res/Result (vec str) str) (!fs-ro !exec)
+    (cond
+      ((fx> (len setsid-override) 0)
+       (match (resolve-trusted-exe setsid-override)
+         ((res/Err e) (res/Err e))
+         ((res/Ok ov-ss)
+          (cond
+            ((fx= (len real-ss) 0)
+             (res/Err "proc_group: custom setsid override requires system setsid for process-group isolation"))
+            ((same-exe-p ov-ss real-ss)
+             (res/Ok (vec "1" real-ss real-ss)))
+            (t
+             (res/Ok (vec "2" real-ss ov-ss)))))))
+      ((fx> (len real-ss) 0)
+       (res/Ok (vec "1" real-ss real-ss)))
+      (t
+       (res/Ok (vec "3" "" "")))))
+
+  ;; Resolve required trusted supervisor helpers using `ss-dirs` for system `setsid` discovery.
+  (def- resolve-sup-tools-in ((ss-dirs ArgvList) (setsid-override str)) -> (res/Result SupTools str) (!fs !exec !try)
     (match (resolve-trusted-exe "/usr/bin/env")
       ((res/Err e) (res/Err e))
       ((res/Ok env-bin)
@@ -393,20 +684,25 @@
             (match (resolve-trusted-exe "sleep")
               ((res/Err e) (res/Err e))
               ((res/Ok sleep-bin)
-                (let ((awk-bin (match (resolve-trusted-exe "awk") ((res/Ok p) p) ((res/Err _) "")))
-                      (real-ss (match (resolve-trusted-exe "setsid") ((res/Ok p) p) ((res/Err _) ""))))
-                  (cond
-                    ((fx> (len setsid-override) 0)
-                     (match (resolve-trusted-exe setsid-override)
-                       ((res/Err e) (res/Err e))
-                       ((res/Ok ov-ss)
-                        (if (and (fx> (len real-ss) 0) (not (same-exe-p ov-ss real-ss)))
-                          (res/Ok (make-suptools env-bin sh-bin sleep-bin awk-bin "2" real-ss ov-ss))
-                          (res/Ok (make-suptools env-bin sh-bin sleep-bin awk-bin "1" ov-ss ov-ss))))))
-                    ((fx> (len real-ss) 0)
-                     (res/Ok (make-suptools env-bin sh-bin sleep-bin awk-bin "1" real-ss real-ss)))
-                    (t
-                     (res/Ok (make-suptools env-bin sh-bin sleep-bin awk-bin "3" "" ""))))))))))))
+                (let* ((date-bin (match (resolve-trusted-exe "date") ((res/Ok p) p) ((res/Err _) "")))
+                       (sys-ss (resolve-system-setsid-in ss-dirs))
+                       (real-ss (if (stringp sys-ss) sys-ss "")))
+                  (match (select-setsid-mode real-ss setsid-override)
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok sel)
+                     (res/Ok (make-suptools env-bin sh-bin sleep-bin date-bin
+                                            (at sel 0) (at sel 1) (at sel 2)))))))))))))
+
+  ;; Resolve supervisor tools against `ss-dirs` and return `(vec mode real-ss-bin ss-bin)` for testing.
+  (def resolve-sup-mode-in ((ss-dirs ArgvList) (setsid-override str)) -> (res/Result (vec str) str) (!fs !exec !try)
+    (match (resolve-sup-tools-in ss-dirs setsid-override)
+      ((res/Err e) (res/Err e))
+      ((res/Ok tools)
+       (res/Ok (vec (suptools-mode tools) (suptools-real-ss-bin tools) (suptools-ss-bin tools))))))
+
+  ;; Resolve required trusted supervisor helpers (env, /bin/sh, sleep, optional date, and root-owned system setsid).
+  (def- resolve-sup-tools ((setsid-override str)) -> (res/Result SupTools str) (!fs !exec !try)
+    (resolve-sup-tools-in (sys-setsid-dirs) setsid-override))
 
   ;; Validate ProcOpts fields (timeout, grace, cwd existence, env entries) before spawning.
   (def- validate-opts ((opts ProcOpts)) -> (res/Result bool str) (!fs-ro !try)
@@ -487,30 +783,100 @@
   ;; Watchdog-free, SIGALRM-free monotonic supervisor shell
   ;; ---------------------------------------------------------------------------
 
-  ;; POSIX supervisor shell helpers: zero-fork /proc/uptime monotonic clock, multi-line-safe
-  ;; /proc/<pid>/stat reader (handling executable basenames with '\n'), PPID-verified probes,
-  ;; and O(1) live-leader/live-hint grp_live_p with at most one bounded awk (or shell) scan per dead PGID.
-  (def- supervisor-liveness-sh () -> str
+  ;; POSIX supervisor clock helpers with a unified per-run timebase:
+  ;; `init_clock` probes `/proc/uptime` ONCE at supervisor startup and locks `_use_proc=1` or `0`.
+  ;;   - When `_use_proc=1` (Linux): `now_ms` reads `/proc/uptime` exclusively; if `/proc/uptime`
+  ;;     ever fails mid-phase, it NEVER switches timebases back to `_mono_ms` (which would jump
+  ;;     backwards from uptime to 0ms) -- it immediately sets `_clk_broken=1` so the active loop
+  ;;     breaks straight into bounded teardown.
+  ;;     A malformed or lower reading counts as a failure too.
+  ;;   - When `_use_proc=0` (macOS/BSD): `now_ms` counts slept steps and catches up with `date +%s`.
+  ;;     Each sample is compared with the one before it (second `_clk_p`, taken at count `_clk_pm`), and
+  ;;     `_clk_m0` is the least time that can have passed when the current wall second began: under a
+  ;;     second before the first sample of a phase (`now_ms 1`), then whole seconds later, and never
+  ;;     before the previous sample. The count is raised to it but never above real time. A step
+  ;;     backwards or of more than a day keeps the count and starts over from there. Checks both
+  ;;     `$sleep_bin` and `$date_bin` exit status safely under `set -eu` and sets `_clk_broken=1`
+  ;;     after 3 consecutive dual helper failures.
+  (def supervisor-clock-sh () -> str
     (cat
-      "now_ms() { "
-      "  if [ -r /proc/uptime ] && read -r _u _ < /proc/uptime 2>/dev/null; then "
-      "    _f=\"${_u#*.}\"; _f=\"${_f#0}\"; "
-      "    _now_ms=$(( ${_u%.*} * 1000 + ${_f:-0} * 10 )); "
+      "read_up() { "
+      "  _up=\"\"; [ -r /proc/uptime ] && read -r _up _ < /proc/uptime 2>/dev/null || return 1; "
+      "  case \"$_up\" in *[!0-9.]*|*.*.*|0[0-9]*) return 1 ;; [0-9]*.[0-9][0-9]) ;; *) return 1 ;; esac; "
+      "  _f=\"${_up#*.}\"; _up=$(( ${_up%.*} * 1000 + ${_f#0} * 10 )); "
+      "}; "
+      "init_clock() { "
+      "  _use_proc=0; _now_ms=0; _mono_ms=0; _clk_s=\"\"; _clk_synced=0; _clk_p=0; _clk_pm=0; "
+      "  _clk_m0=0; _clk_dirty=0; _clk_fail=0; _clk_broken=0; _slp_ok=1; "
+      "  if read_up; then _use_proc=1; fi; "
+      "}; "
+      "step_sleep() { "
+      "  if [ \"$1\" = 5 ]; then "
+      "    if \"$sleep_bin\" 0.005 2>/dev/null; then "
+      "      _slp_ok=1; _clk_fail=0; _clk_dirty=$((_clk_dirty + 1)); _mono_ms=$((_mono_ms + 5)); "
+      "    else "
+      "      _slp_ok=0; _clk_dirty=$((_clk_dirty + 4)); "
+      "    fi; "
       "  else "
-      "    _now_ms=$((_now_ms + 10)); "
+      "    if \"$sleep_bin\" 0.01 2>/dev/null; then "
+      "      _slp_ok=1; _clk_fail=0; _clk_dirty=$((_clk_dirty + 2)); _mono_ms=$((_mono_ms + 10)); "
+      "    else "
+      "      _slp_ok=0; _clk_dirty=$((_clk_dirty + 4)); "
+      "    fi; "
       "  fi; "
       "}; "
+      "now_ms() { "
+      "  if [ \"${_use_proc:-0}\" = 1 ]; then "
+      "    if [ \"${1:-0}\" = 1 ]; then _clk_broken=0; fi; "
+      "    if read_up && [ \"$_up\" -ge \"$_now_ms\" ]; then _now_ms=\"$_up\"; else _clk_broken=1; fi; "
+      "    return 0; "
+      "  fi; "
+      "  if [ \"${1:-0}\" = 1 ]; then _clk_synced=0; _clk_fail=0; _clk_broken=0; fi; "
+      "  if [ \"$_clk_synced\" = 0 ] || [ \"$_clk_dirty\" -ge 4 ]; then "
+      "    _clk_dirty=0; _clk_s=\"\"; "
+      "    if [ -n \"$date_bin\" ]; then _clk_s=$(\"$date_bin\" +%s 2>/dev/null) || _clk_s=\"\"; fi; "
+      "    case \"$_clk_s\" in "
+      "      \"\"|*[!0-9]*) "
+      "        if [ \"$_slp_ok\" = 0 ]; then "
+      "          _clk_fail=$((_clk_fail + 1)); "
+      "          if [ \"$_clk_fail\" -ge 3 ]; then _clk_broken=1; fi; "
+      "        fi ;; "
+      "      *) "
+      "        _clk_fail=0; _clk_d=$((_clk_s - _clk_p)); "
+      "        if [ \"$_clk_synced\" = 0 ] || [ \"$_clk_d\" -lt 0 ] || [ \"$_clk_d\" -gt 86400 ]; then "
+      "          _clk_synced=1; _clk_m0=$((_mono_ms - 1000)); "
+      "        elif [ \"$_clk_d\" -gt 0 ]; then "
+      "          _clk_m0=$((_clk_m0 + _clk_d * 1000)); _clk_w=$((_clk_pm + (_clk_d - 1) * 1000)); "
+      "          if [ \"$_clk_m0\" -lt \"$_clk_w\" ]; then _clk_m0=\"$_clk_w\"; fi; "
+      "          if [ \"$_clk_m0\" -gt \"$_mono_ms\" ]; then _mono_ms=\"$_clk_m0\"; fi; "
+      "        fi; "
+      "        _clk_p=\"$_clk_s\"; _clk_pm=\"$_mono_ms\" ;; "
+      "    esac; "
+      "  fi; "
+      "  _now_ms=\"$_mono_ms\"; "
+      "}; "))
+
+  ;; POSIX supervisor shell helpers: multi-line-safe /proc/<pid>/stat reader (handling executable basenames with
+  ;; '\n' and clearing `_sf_l` before every `read`, so bash 5.1/5.2 cannot spin when the file vanishes mid-read),
+  ;; PPID-verified probes, and `grp_live_p`. A group is live while the kernel still knows its PGID: looking for its
+  ;; members in `/proc` can miss one that is replaced meanwhile. A PGID that is gone is never signalled again, since
+  ;; its number can be reused. `_proc=1` only when `/proc` describes this very process. `caller_gone` writes to stdout,
+  ;; a pipe that breaks when the caller ends. Either the failed write or SIGPIPE says so, as not every shell reports both.
+  (def- supervisor-liveness-sh () -> str
+    (cat
       "read_stat_file() { "
       "  [ -r \"$1\" ] || return 1; "
       "  _sf_buf=\"\"; "
-      "  while IFS= read -r _sf_l || [ -n \"$_sf_l\" ]; do "
+      "  while _sf_l=\"\"; IFS= read -r _sf_l || [ -n \"$_sf_l\" ]; do "
       "    _sf_buf=\"${_sf_buf}${_sf_l}\"; "
       "  done < \"$1\" 2>/dev/null || return 1; "
       "  case \"$_sf_buf\" in *')'*) ;; *) return 1 ;; esac; "
       "  _sf_tail=\"${_sf_buf##*')'}\"; "
       "}; "
+      "_proc=0; _gone=\"\"; "
+      "if [ -r /proc/self/stat ] && read -r _x _ < /proc/self/stat 2>/dev/null && [ \"$_x\" = \"$$\" ]; then _proc=1; fi; "
       "pid_live_p() { "
-      "  if [ -r /proc/self/stat ]; then "
+      "  if [ \"$_proc\" = 1 ]; then "
       "    read_stat_file \"/proc/$1/stat\" || return 1; "
       "    set -- $_sf_tail; "
       "    [ \"$2\" = \"$$\" ] && [ \"$1\" != \"Z\" ] && [ \"$1\" != \"X\" ]; "
@@ -525,70 +891,17 @@
       "    if [ \"$2\" = \"$_p_pp\" ]; then _pg_out=\"$3\"; fi; "
       "  fi; "
       "}; "
+      "_lost=0; caller_gone() { printf . 2>/dev/null || _lost=1; [ \"$_lost\" = 1 ]; }; "
       "grp_live_p() { "
-      "  _pg=\"$1\"; _gslot=\"$2\"; "
-      "  if [ \"$_gslot\" = c ] && [ \"$_c_dead\" = 1 ]; then return 1; fi; "
-      "  if [ \"$_gslot\" = w ] && [ \"$_w_dead\" = 1 ]; then return 1; fi; "
-      "  if ! kill -0 -\"$_pg\" 2>/dev/null; then "
-      "    if [ \"$_gslot\" = c ]; then _c_dead=1; _c_hint=\"\"; "
-      "    elif [ \"$_gslot\" = w ]; then _w_dead=1; _w_hint=\"\"; fi; "
-      "    return 1; "
-      "  fi; "
-      "  if [ ! -r /proc/self/stat ]; then return 0; fi; "
-      "  if read_stat_file \"/proc/$_pg/stat\"; then "
-      "    set -- $_sf_tail; "
-      "    if [ \"$3\" = \"$_pg\" ] && [ \"$1\" != \"Z\" ] && [ \"$1\" != \"X\" ]; then return 0; fi; "
-      "  fi; "
-      "  _ghint=\"\"; "
-      "  if [ \"$_gslot\" = c ]; then _ghint=\"$_c_hint\"; elif [ \"$_gslot\" = w ]; then _ghint=\"$_w_hint\"; fi; "
-      "  if [ -n \"$_ghint\" ] && read_stat_file \"/proc/$_ghint/stat\"; then "
-      "    set -- $_sf_tail; "
-      "    if [ \"$3\" = \"$_pg\" ] && [ \"$1\" != \"Z\" ] && [ \"$1\" != \"X\" ]; then return 0; fi; "
-      "  fi; "
-      "  if [ -n \"$awk_bin\" ]; then "
-      "    _gpid=\"\"; _gr=2; set +f; "
-      "    _gpid=$(LC_ALL=C \"$awk_bin\" -v pg=\"$_pg\" 'BEGIN { "
-      "      for (i = 1; i < ARGC; i++) { "
-      "        f = ARGV[i]; buf = \"\"; "
-      "        while ((getline l < f) > 0) buf = buf l; "
-      "        close(f); "
-      "        if (!index(buf, pg)) continue; "
-      "        if (!sub(/^.*\\)/, \"\", buf)) continue; "
-      "        n = split(buf, a); "
-      "        if (n >= 3 && a[3] == pg && a[1] != \"Z\" && a[1] != \"X\") { "
-      "          split(f, p, \"/\"); print p[3]; exit 0 "
-      "        } "
-      "      } exit 1 "
-      "    }' /proc/[0-9]*/stat 2>/dev/null); _gr=$?; set -f; "
-      "    if [ \"$_gr\" = 0 ]; then "
-      "      if [ \"$_gslot\" = c ]; then _c_hint=\"$_gpid\"; elif [ \"$_gslot\" = w ]; then _w_hint=\"$_gpid\"; fi; "
-      "      return 0; "
-      "    elif [ \"$_gr\" = 1 ]; then "
-      "      if [ \"$_gslot\" = c ]; then _c_dead=1; _c_hint=\"\"; "
-      "      elif [ \"$_gslot\" = w ]; then _w_dead=1; _w_hint=\"\"; fi; "
-      "      return 1; "
-      "    fi; "
-      "  fi; "
-      "  _gr=1; set +f; "
-      "  for _gf in /proc/[0-9]*/stat; do "
-      "    read_stat_file \"$_gf\" || continue; "
-      "    set -- $_sf_tail; "
-      "    if [ \"$3\" = \"$_pg\" ] && [ \"$1\" != \"Z\" ] && [ \"$1\" != \"X\" ]; then "
-      "      _gpid=\"${_gf#/proc/}\"; _gpid=\"${_gpid%/stat}\"; "
-      "      if [ \"$_gslot\" = c ]; then _c_hint=\"$_gpid\"; elif [ \"$_gslot\" = w ]; then _w_hint=\"$_gpid\"; fi; "
-      "      _gr=0; break; "
-      "    fi; "
-      "  done; "
-      "  set -f; "
-      "  if [ \"$_gr\" = 1 ]; then "
-      "    if [ \"$_gslot\" = c ]; then _c_dead=1; _c_hint=\"\"; "
-      "    elif [ \"$_gslot\" = w ]; then _w_dead=1; _w_hint=\"\"; fi; "
-      "  fi; "
-      "  return \"$_gr\"; "
+      "  case \"$_gone\" in *\" $1 \"*) return 1 ;; esac; "
+      "  if kill -0 -\"$1\" 2>/dev/null; then return 0; fi; "
+      "  _gone=\"$_gone $1 \"; return 1; "
       "}; "))
 
   ;; POSIX supervisor helpers for reading the custom setsid child PID, checking whether setsid(2)
-  ;; has moved $_w into PGID $_w, yield-before-retry SIGKILL cleanup, and post-exit reaping.
+  ;; has moved $_c or $_w into its own PGID, yield-before-retry SIGKILL cleanup, and post-exit reaping. A grace
+  ;; window ends early once another signal has arrived since teardown was decided (`_gs`). `bail` ends a run whose results
+  ;; nobody will read and removes its capture folder.
   (def- supervisor-reap-helpers-sh () -> str
     (cat
       "read_wpid() { "
@@ -597,22 +910,29 @@
       "    case \"$_wt\" in \"\"|*[!0-9]*) ;; *) _w=\"$_wt\" ;; esac; "
       "  fi; "
       "}; "
-      "w_in_own_grp_p() { "
-      "  [ -n \"$_w\" ] || return 1; "
-      "  if [ -r /proc/self/stat ]; then "
-      "    pid_pgid_of \"$_w\" \"$_c\"; "
-      "    [ \"$_pg_out\" = \"$_w\" ] && return 0; "
-      "    grp_live_p \"$_w\" \"\" && return 0; "
-      "    return 1; "
+      "c_in_own_grp_p() { "
+      "  if [ \"$_proc\" = 1 ]; then "
+      "    pid_pgid_of \"$_c\" \"$$\"; "
+      "    [ \"$_pg_out\" = \"$_c\" ]; "
       "  else "
-      "    kill -0 -\"$_w\" 2>/dev/null; "
+      "    kill -0 -\"$_c\" 2>/dev/null; "
       "  fi; "
       "}; "
+      "w_in_own_grp_p() { "
+      "  [ -n \"$_w\" ] || return 1; "
+      "  if [ \"$_proc\" = 1 ]; then "
+      "    pid_pgid_of \"$_w\" \"$_c\"; "
+      "    [ \"$_pg_out\" = \"$_w\" ] && return 0; "
+      "  fi; "
+      "  kill -0 -\"$_w\" 2>/dev/null; "
+      "}; "
+      "grace_start() { now_ms 1; _gdl=$((_now_ms + gms)); }; "
+      "grace_over() { now_ms; [ \"$_now_ms\" -ge \"$_gdl\" ] || [ \"$_clk_broken\" = 1 ] || [ \"$_sn\" != \"$_gs\" ]; }; "
       "kill_pg_until_dead() { "
-      "  _kpg=\"$1\"; _kslot=\"$2\"; _ki=0; "
+      "  _ki=0; "
       "  while [ \"$_ki\" -lt 30 ]; do "
-      "    \"$sleep_bin\" 0.01; "
-      "    if grp_live_p \"$_kpg\" \"$_kslot\"; then kill -KILL -\"$_kpg\" 2>/dev/null || :; else break; fi; "
+      "    step_sleep 10; "
+      "    if grp_live_p \"$1\"; then kill -KILL -\"$1\" 2>/dev/null || :; else break; fi; "
       "    _ki=$((_ki + 1)); "
       "  done; "
       "}; "
@@ -622,22 +942,22 @@
       "  fi; "
       "}; "
       "reap_pg() { "
-      "  _rpg=\"$1\"; _rslot=\"$2\"; "
-      "  if ! grp_live_p \"$_rpg\" \"$_rslot\"; then return 0; fi; "
-      "  kill -TERM -\"$_rpg\" 2>/dev/null || :; "
+      "  if ! grp_live_p \"$1\"; then return 0; fi; "
+      "  kill -TERM -\"$1\" 2>/dev/null || :; "
       "  if [ \"$gms\" -gt 0 ]; then "
-      "    now_ms; _gdl=$((_now_ms + gms)); "
-      "    while grp_live_p \"$_rpg\" \"$_rslot\"; do "
-      "      now_ms; if [ \"$_now_ms\" -ge \"$_gdl\" ]; then break; fi; "
-      "      \"$sleep_bin\" 0.01; "
-      "    done; "
+      "    grace_start; while grp_live_p \"$1\" && ! grace_over; do step_sleep 10; done; "
       "  fi; "
-      "  if grp_live_p \"$_rpg\" \"$_rslot\"; then "
+      "  if grp_live_p \"$1\"; then "
       "    printf '1\\n' > \"$kflag\"; "
-      "    kill -KILL -\"$_rpg\" 2>/dev/null || :; "
-      "    kill_pg_until_dead \"$_rpg\" \"$_rslot\"; "
+      "    kill -KILL -\"$1\" 2>/dev/null || :; "
+      "    kill_pg_until_dead \"$1\"; "
       "  fi; "
-      "}; "))
+      "}; "
+      "reap_all() { "
+      "  if [ \"$mode\" = 2 ]; then read_wpid; if [ -n \"$_w\" ]; then reap_pg \"$_w\"; fi; fi; "
+      "  reap_pg \"$_c\"; "
+      "}; "
+      "bail() { trap '' HUP INT TERM; PATH=/usr/bin:/bin; rm -rf -- \"${rcfile%/*}\"; exit $((128 + _sig)); }; "))
 
   ;; Supervisor timeout teardown for Mode 1 (direct setsid) and Mode 3 (set -m fallback).
   (def- supervisor-teardown-direct-sh () -> str
@@ -646,36 +966,34 @@
       "if [ \"$mode\" = 3 ]; then "
       "  kill -TERM -\"$_c\" 2>/dev/null || :; _tgrp=1; "
       "else "
-      "  pid_pgid_of \"$_c\" \"$$\"; "
-      "  if [ \"$_pg_out\" = \"$_c\" ]; then kill -TERM -\"$_c\" 2>/dev/null || :; _tgrp=1; "
+      "  if c_in_own_grp_p; then kill -TERM -\"$_c\" 2>/dev/null || :; _tgrp=1; "
       "  elif pid_live_p \"$_c\"; then kill -TERM \"$_c\" 2>/dev/null || :; "
       "  else reap_c_dead; if kill -0 -\"$_c\" 2>/dev/null; then kill -TERM -\"$_c\" 2>/dev/null || :; _tgrp=1; fi; fi; "
       "fi; "
       "if [ \"$gms\" -gt 0 ]; then "
-      "  now_ms; _gdl=$((_now_ms + gms)); "
+      "  grace_start; "
       "  while :; do "
-      "    if [ \"$_tgrp\" = 0 ]; then "
-      "      pid_pgid_of \"$_c\" \"$$\"; "
-      "      if [ \"$_pg_out\" = \"$_c\" ]; then kill -TERM -\"$_c\" 2>/dev/null || :; _tgrp=1; fi; "
+      "    if [ \"$_tgrp\" = 0 ] && c_in_own_grp_p; then "
+      "      kill -TERM -\"$_c\" 2>/dev/null || :; _tgrp=1; "
       "    fi; "
       "    if ! pid_live_p \"$_c\"; then "
       "      reap_c_dead; "
-      "      if ! grp_live_p \"$_c\" c; then break; fi; "
+      "      if ! grp_live_p \"$_c\"; then break; fi; "
       "    fi; "
-      "    now_ms; if [ \"$_now_ms\" -ge \"$_gdl\" ]; then break; fi; "
-      "    \"$sleep_bin\" 0.01; "
+      "    if grace_over; then break; fi; "
+      "    step_sleep 10; "
       "  done; "
       "fi; "
       "reap_c_dead; "
       "if [ \"$_waited\" = 0 ]; then "
       "  printf '1\\n' > \"$kflag\"; "
-      "  if [ \"$_tgrp\" = 0 ]; then pid_pgid_of \"$_c\" \"$$\"; if [ \"$_pg_out\" = \"$_c\" ]; then _tgrp=1; fi; fi; "
+      "  if [ \"$_tgrp\" = 0 ] && c_in_own_grp_p; then _tgrp=1; fi; "
       "  if [ \"$_tgrp\" = 1 ]; then kill -KILL -\"$_c\" 2>/dev/null || :; "
       "  else kill -KILL \"$_c\" 2>/dev/null || :; fi; "
       "  wait \"$_c\" 2>/dev/null; rc=$?; _waited=1; "
-      "  if kill -0 -\"$_c\" 2>/dev/null; then kill_pg_until_dead \"$_c\" c; fi; "
-      "elif [ \"$_c_dead\" = 0 ] && grp_live_p \"$_c\" c; then "
-      "  printf '1\\n' > \"$kflag\"; kill -KILL -\"$_c\" 2>/dev/null || :; kill_pg_until_dead \"$_c\" c; "
+      "  if kill -0 -\"$_c\" 2>/dev/null; then kill_pg_until_dead \"$_c\"; fi; "
+      "elif grp_live_p \"$_c\"; then "
+      "  printf '1\\n' > \"$kflag\"; kill -KILL -\"$_c\" 2>/dev/null || :; kill_pg_until_dead \"$_c\"; "
       "fi; "))
 
   ;; Supervisor timeout teardown for Mode 2 (real setsid wrapping custom setsid override).
@@ -684,60 +1002,59 @@
       "read_wpid; _in_w=0; _tgrp=0; "
       "if w_in_own_grp_p; then _in_w=1; kill -TERM -\"$_w\" 2>/dev/null || :; "
       "else "
-      "  pid_pgid_of \"$_c\" \"$$\"; "
-      "  if [ \"$_pg_out\" = \"$_c\" ]; then kill -TERM -\"$_c\" 2>/dev/null || :; _tgrp=1; "
+      "  if c_in_own_grp_p; then kill -TERM -\"$_c\" 2>/dev/null || :; _tgrp=1; "
       "  elif pid_live_p \"$_c\"; then kill -TERM \"$_c\" 2>/dev/null || :; "
       "  else reap_c_dead; if kill -0 -\"$_c\" 2>/dev/null; then kill -TERM -\"$_c\" 2>/dev/null || :; _tgrp=1; fi; fi; "
       "fi; "
       "if [ \"$gms\" -gt 0 ]; then "
-      "  now_ms; _gdl=$((_now_ms + gms)); "
+      "  grace_start; "
       "  while :; do "
       "    if [ \"$_in_w\" = 1 ]; then "
-      "      if ! pid_live_p \"$_c\"; then reap_c_dead; if ! grp_live_p \"$_w\" w; then break; fi; fi; "
+      "      if ! pid_live_p \"$_c\"; then reap_c_dead; if ! grp_live_p \"$_w\"; then break; fi; fi; "
       "    else "
       "      read_wpid; "
       "      if w_in_own_grp_p; then _in_w=1; kill -TERM -\"$_w\" 2>/dev/null || :; "
       "      else "
-      "        if [ \"$_tgrp\" = 0 ]; then "
-      "          pid_pgid_of \"$_c\" \"$$\"; "
-      "          if [ \"$_pg_out\" = \"$_c\" ]; then kill -TERM -\"$_c\" 2>/dev/null || :; _tgrp=1; fi; "
+      "        if [ \"$_tgrp\" = 0 ] && c_in_own_grp_p; then "
+      "          kill -TERM -\"$_c\" 2>/dev/null || :; _tgrp=1; "
       "        fi; "
-      "        if ! pid_live_p \"$_c\"; then reap_c_dead; if ! grp_live_p \"$_c\" c; then break; fi; fi; "
+      "        if ! pid_live_p \"$_c\"; then reap_c_dead; if ! grp_live_p \"$_c\"; then break; fi; fi; "
       "      fi; "
       "    fi; "
-      "    now_ms; if [ \"$_now_ms\" -ge \"$_gdl\" ]; then break; fi; \"$sleep_bin\" 0.01; "
+      "    if grace_over; then break; fi; step_sleep 10; "
       "  done; "
       "fi; "
       "if [ \"$_in_w\" = 0 ]; then read_wpid; if w_in_own_grp_p; then _in_w=1; fi; fi; "
       "if [ \"$_in_w\" = 1 ]; then "
       "  reap_c_dead; "
-      "  if [ \"$_waited\" = 0 ] || { [ \"$_w_dead\" = 0 ] && grp_live_p \"$_w\" w; }; then "
+      "  if [ \"$_waited\" = 0 ] || grp_live_p \"$_w\"; then "
       "    printf '1\\n' > \"$kflag\"; kill -KILL -\"$_w\" 2>/dev/null || :; "
       "    if [ \"$_waited\" = 0 ]; then wait \"$_c\" 2>/dev/null; rc=$?; _waited=1; fi; "
-      "    if kill -0 -\"$_w\" 2>/dev/null; then kill_pg_until_dead \"$_w\" w; fi; "
+      "    if kill -0 -\"$_w\" 2>/dev/null; then kill_pg_until_dead \"$_w\"; fi; "
       "  fi; "
       "else "
       "  reap_c_dead; "
       "  if [ \"$_waited\" = 0 ]; then "
       "    printf '1\\n' > \"$kflag\"; "
-      "    if [ \"$_tgrp\" = 0 ]; then pid_pgid_of \"$_c\" \"$$\"; if [ \"$_pg_out\" = \"$_c\" ]; then _tgrp=1; fi; fi; "
+      "    if [ \"$_tgrp\" = 0 ] && c_in_own_grp_p; then _tgrp=1; fi; "
       "    if [ \"$_tgrp\" = 1 ]; then kill -KILL -\"$_c\" 2>/dev/null || :; "
       "    else kill -KILL \"$_c\" 2>/dev/null || :; fi; "
       "    wait \"$_c\" 2>/dev/null; rc=$?; _waited=1; "
-      "    if kill -0 -\"$_c\" 2>/dev/null; then kill_pg_until_dead \"$_c\" c; fi; "
-      "  elif [ \"$_c_dead\" = 0 ] && grp_live_p \"$_c\" c; then "
-      "    printf '1\\n' > \"$kflag\"; kill -KILL -\"$_c\" 2>/dev/null || :; kill_pg_until_dead \"$_c\" c; "
+      "    if kill -0 -\"$_c\" 2>/dev/null; then kill_pg_until_dead \"$_c\"; fi; "
+      "  elif grp_live_p \"$_c\"; then "
+      "    printf '1\\n' > \"$kflag\"; kill -KILL -\"$_c\" 2>/dev/null || :; kill_pg_until_dead \"$_c\"; "
       "  fi; "
       "  read_wpid; "
-      "  if [ -n \"$_w\" ] && [ \"$_w_dead\" = 0 ] && kill -0 -\"$_w\" 2>/dev/null && grp_live_p \"$_w\" w; then "
-      "    printf '1\\n' > \"$kflag\"; kill -KILL -\"$_w\" 2>/dev/null || :; kill_pg_until_dead \"$_w\" w; "
+      "  if [ -n \"$_w\" ] && grp_live_p \"$_w\"; then "
+      "    printf '1\\n' > \"$kflag\"; kill -KILL -\"$_w\" 2>/dev/null || :; kill_pg_until_dead \"$_w\"; "
       "  fi; "
       "fi; "))
 
-  ;; Supervisor timeout teardown dispatch across launch modes 1, 2, and 3.
+  ;; Supervisor teardown dispatch across launch modes 1, 2, and 3 for a missed deadline, a handled signal or a lost
+  ;; caller (`stop=1`).
   (def- supervisor-teardown-sh () -> str
     (cat
-      "if [ \"$timed_out\" = 1 ]; then "
+      "if [ \"$stop\" = 1 ]; then "
       "  printf '1\\n' > \"$tflag\"; "
       "  if [ \"$mode\" = 2 ]; then "
       (supervisor-teardown-wrap-sh)
@@ -749,19 +1066,27 @@
   ;; POSIX supervisor shell body: hardens shell builtins, NEVER touches `set -m` when `setsid` is
   ;; available (Mode 1 direct setsid; Mode 2 real setsid wrapping custom setsid override), probes
   ;; `set -m` only in Mode 3 fallback when no setsid exists, enforces monotonic `/proc/uptime`
-  ;; deadlines, reaps cleanly with at most one bounded non-zombie scan per dead PGID, and records rc.
-  (def- supervisor-sh () -> str
+  ;; deadlines, reaps cleanly, and records rc. SIGHUP, SIGINT and SIGTERM only set `_sig` and count in `_sn`. The
+  ;; main loop polls, with or without a deadline, so no signal can slip in just before a blocking `wait`, and so it
+  ;; notices when the caller is gone. `_s` is the signal count each decision is based on, and `_gs` the one that teardown
+  ;; started from. The last check comes after everything else, just before the exit.
+  (def supervisor-sh () -> str
     (cat
-      "unset -f '[' test cd kill printf sleep wait shift set trap exec read true exit 2>/dev/null || :; CDPATH=; "
+      "unset -f '[' test cd kill printf sleep wait shift set trap exec read rm true exit 2>/dev/null || :; CDPATH=; "
+      "_sig=0; _sn=0; trap '_sig=1; _sn=$((_sn + 1))' HUP; trap '_sig=2; _sn=$((_sn + 1))' INT; "
+      "trap '_sig=15; _sn=$((_sn + 1))' TERM; trap _lost=1 PIPE; "
       "IFS=' \t\n'; set -f; "
       "tms=\"$1\"; gms=\"$2\"; cwd=\"$3\"; reap=\"$4\"; "
       "tflag=\"$5\"; kflag=\"$6\"; rcfile=\"$7\"; infile=\"$8\"; outfile=\"$9\"; shift 9; "
-      "errfile=\"$1\"; mode=\"$2\"; real_ss=\"$3\"; ss_bin=\"$4\"; sleep_bin=\"$5\"; awk_bin=\"$6\"; "
-      "sh_bin=\"$7\"; wpidfile=\"$8\"; shift 8; "
+      "errfile=\"$1\"; mode=\"$2\"; real_ss=\"$3\"; ss_bin=\"$4\"; sleep_bin=\"$5\"; "
+      "sh_bin=\"$6\"; wpidfile=\"$7\"; date_bin=\"$8\"; shift 8; "
       "if [ -n \"$cwd\" ]; then cd -- \"$cwd\" || exit 126; fi; "
+      (supervisor-clock-sh)
       (supervisor-liveness-sh)
       (supervisor-reap-helpers-sh)
-      "_now_ms=0; _w=\"\"; _waited=0; rc=0; _c_dead=0; _c_hint=\"\"; _w_dead=0; _w_hint=\"\"; "
+      "init_clock; "
+      "_w=\"\"; _waited=0; rc=0; _gs=\"\"; "
+      "if [ \"$_sig\" != 0 ]; then bail; fi; "
       "if [ \"$mode\" = 1 ]; then "
       "  \"$ss_bin\" -- \"$@\" <\"$infile\" >\"$outfile\" 2>\"$errfile\" & _c=$!; "
       "elif [ \"$mode\" = 2 ]; then "
@@ -778,25 +1103,28 @@
       "  \"$@\" <\"$infile\" >\"$outfile\" 2>\"$errfile\" & _c=$!; "
       "  set +m 2>/dev/null || :; "
       "fi; "
-      "timed_out=0; "
-      "if [ \"$tms\" -gt 0 ]; then "
-      "  now_ms; _dl=$((_now_ms + tms)); _it=0; "
-      "  while pid_live_p \"$_c\"; do "
-      "    now_ms; if [ \"$_now_ms\" -ge \"$_dl\" ]; then timed_out=1; break; fi; "
-      "    if [ \"$_it\" -lt 4 ]; then \"$sleep_bin\" 0.005; _it=$((_it + 1)); else \"$sleep_bin\" 0.01; fi; "
-      "  done; "
-      "fi; "
+      "stop=0; _it=0; "
+      "if [ \"$tms\" -gt 0 ]; then now_ms 1; _dl=$((_now_ms + tms)); fi; "
+      "while _s=$_sn; pid_live_p \"$_c\"; do "
+      "  if [ \"$_s\" != 0 ]; then stop=1; break; fi; "
+      "  if [ $((_it % 50)) = 0 ] && caller_gone; then stop=1; break; fi; "
+      "  if [ \"$tms\" -gt 0 ]; then "
+      "    now_ms; if [ \"$_now_ms\" -ge \"$_dl\" ] || [ \"$_clk_broken\" = 1 ]; then stop=1; break; fi; "
+      "  fi; "
+      "  if [ \"$_it\" -lt 4 ]; then step_sleep 5; else step_sleep 10; fi; _it=$((_it + 1)); "
+      "done; "
+      "if [ \"$stop\" = 1 ] || [ \"$reap\" = 1 ]; then _gs=$_s; fi; "
       (supervisor-teardown-sh)
       "if [ \"$_waited\" = 0 ]; then wait \"$_c\" 2>/dev/null; rc=$?; _waited=1; fi; "
-      "if [ \"$timed_out\" = 1 ]; then "
-      "  if [ \"$mode\" = 2 ] && [ \"$_c_dead\" = 0 ] && kill -0 -\"$_c\" 2>/dev/null && grp_live_p \"$_c\" c; then "
-      "    printf '1\\n' > \"$kflag\"; kill -KILL -\"$_c\" 2>/dev/null || :; kill_pg_until_dead \"$_c\" c; "
+      "if [ \"$stop\" = 1 ]; then "
+      "  if [ \"$mode\" = 2 ] && grp_live_p \"$_c\"; then "
+      "    printf '1\\n' > \"$kflag\"; kill -KILL -\"$_c\" 2>/dev/null || :; kill_pg_until_dead \"$_c\"; "
       "  fi; "
-      "elif [ \"$reap\" = 1 ]; then "
-      "  if [ \"$mode\" = 2 ]; then read_wpid; if [ -n \"$_w\" ]; then reap_pg \"$_w\" w; fi; fi; "
-      "  reap_pg \"$_c\" c; "
+      "elif [ \"$reap\" = 1 ]; then reap_all; "
       "fi; "
-      "printf '%s\\n' \"$rc\" > \"$rcfile\"; exit 0"))
+      "printf '%s\\n' \"$rc\" > \"$rcfile\"; "
+      "_s=$_sn; if [ \"$_s\" != 0 ] || caller_gone; then _gs=${_gs:-$_s}; reap_all; bail; fi; "
+      "exit 0"))
 
   ;; ---------------------------------------------------------------------------
   ;; Zero-fork private temp directory lifecycle (fd-mkdirat / fd-unlinkat)
@@ -876,6 +1204,15 @@
         (res/Ok (at tr 1))
         (res/Err (cat "proc_group: failed to read " label)))))
 
+  ;; Name of a signal the supervisor handles, from its exit status 128 + signal, or -signal when it came before the
+  ;; traps were set and nothing had started. "" for any other status.
+  (def- sup-signal-name ((rc i64)) -> str
+    (cond
+      ((or (fx= rc 129) (fx= rc -1)) "SIGHUP")
+      ((or (fx= rc 130) (fx= rc -2)) "SIGINT")
+      ((or (fx= rc 143) (fx= rc -15)) "SIGTERM")
+      (t "")))
+
   ;; Run supervisor inside the already-created private 0700 temp directory tdir and read captured outputs.
   (def- exec-in-temp-dir ((tdir str) (target-argv ArgvList) (opts ProcOpts) (tools SupTools)) -> (res/Result ProcResult str) (!io !fs !exec !try)
     (let* ((tms-s (str (procopts-timeout-ms opts)))
@@ -902,7 +1239,8 @@
                             tflag kflag rcfile infile outfile errfile
                             (suptools-mode tools) (suptools-real-ss-bin tools)
                             (suptools-ss-bin tools) (suptools-sleep-bin tools)
-                            (suptools-awk-bin tools) (suptools-sh-bin tools) wpidfile)
+                            (suptools-sh-bin tools) wpidfile
+                            (suptools-date-bin tools))
                       target-argv))
                (t0 (sys-time-ns))
                (ex (sys-exec cmd ""))
@@ -912,6 +1250,8 @@
           (cond
             ((fx= sup-rc 97)
              (res/Err "proc_group: process-group isolation unavailable (neither setsid nor verified set -m)"))
+            ((fx> (len (sup-signal-name sup-rc)) 0)
+             (res/Err (cat "proc_group: interrupted by " (sup-signal-name sup-rc) "; process group stopped")))
             ((not (fx= sup-rc 0))
              (res/Err (cat "proc_group: supervisor exited with status " (str sup-rc) ": " sup-err)))
             (t
@@ -962,13 +1302,16 @@
                   (let ((target-argv (build-target-argv tools (procopts-env opts) exe-abs (cdr argv))))
                     (exec-in-group target-argv opts tools))))))))))))
 
-  ;; Run argv in an isolated process group using a caller-specified trusted setsid executable.
+  ;; Run argv in an isolated process group using a caller-specified trusted setsid executable. The override runs
+  ;; under the verified system `setsid`, so it fails closed when this host has none that can be trusted, and it
+  ;; never replaces the verified path in Mode 1.
   (def run-opts-with-setsid ((argv ArgvList) (opts ProcOpts) (setsid-exe str)) -> (res/Result ProcResult str) (!io !fs !exec !try)
     (if (fx= (len setsid-exe) 0)
       (res/Err "proc_group: setsid executable path must be non-empty")
       (run-opts-core argv opts setsid-exe)))
 
-  ;; Run argv in an isolated process group with full trust verification and deadline reaping.
+  ;; Run argv in an isolated process group with full trust verification and deadline reaping. `Err` also reports a
+  ;; run cut short by SIGHUP, SIGINT or SIGTERM sent to the supervisor, after the group has been stopped.
   (def run-opts ((argv ArgvList) (opts ProcOpts)) -> (res/Result ProcResult str) (!io !fs !exec !try)
     (run-opts-core argv opts ""))
 
