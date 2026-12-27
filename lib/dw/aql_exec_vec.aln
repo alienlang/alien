@@ -502,23 +502,21 @@
               (mx1 (if (or (fx= seen 0) (fx> k mx)) k mx)))
          (scan-kcol-minmax kcol kbm (fx+ r 1) n mn1 mx1 (fx+ seen 1))))))
 
-  ;; Open-addressed hash-table build loop inserting rows [r..n) of kcol into (hks, hhead, hnext).
+  ;; Insert rows [r..n) into the hash table using the bounds and NULL flag from the key prepass.
   ;; @opt-hot
   (def- ht-build-lp ((sc s/DwSchema) (bcols (pvec c/DwColChunk)) (kcol c/DwColChunk) (kbm (? i64-vec))
-                     (r i64) (n i64) (mask i64) (bmin i64) (bmax i64) (seen i64) (hnull bool)
+                     (r i64) (n i64) (mask i64) (bmin i64) (bmax i64) (hnull bool)
                      (hks !i64-vec) (hhead !i32-vec) (hnext !i32-vec)) -> DwVecHashTable
     (cond
       ((fx>= r n)
        (make-dwvechashtable sc n (fx+ mask 1) mask bmin bmax hnull hks hhead hnext bcols nil (i32-vec-make 0 0)))
       ((not (c/dw-valid-get kbm r))
-       (ht-build-lp sc bcols kcol kbm (fx+ r 1) n mask bmin bmax seen t hks hhead hnext))
+       (ht-build-lp sc bcols kcol kbm (fx+ r 1) n mask bmin bmax hnull hks hhead hnext))
       (t
        (let* ((k (c/dw-col-i64-at kcol r))
-              (mn1 (if (or (fx= seen 0) (fx< k bmin)) k bmin))
-              (mx1 (if (or (fx= seen 0) (fx> k bmax)) k bmax))
               (sl (ht-find-slot hks hhead k (au/dw-hash-i64-slot k mask) mask))
               (hd (i32-vec-ref hhead sl)))
-         (ht-build-lp sc bcols kcol kbm (fx+ r 1) n mask mn1 mx1 (fx+ seen 1) hnull
+         (ht-build-lp sc bcols kcol kbm (fx+ r 1) n mask bmin bmax hnull
                       (if (fx= hd 0) (i64-vec-set hks sl k) hks)
                       (i32-vec-set hhead sl (fx+ r 1))
                       (if (fx= hd 0) hnext (i32-vec-set hnext r hd)))))))
@@ -553,7 +551,7 @@
           (if (and dir-range-ok (fx> span 0) (fx<= span 2097152) (fx<= span (fx+ (fx* tot 16) 65536)))
             (dir-build-lp sc bcols kcol kbm 0 tot mn mx nil (i32-vec-make span 0) (i32-vec-make tot 0))
             (let ((cap (_cu/next-pow2-2 (fx* (if (fx< tot 16) 16 tot) 2) 32)))
-              (ht-build-lp sc bcols kcol kbm 0 tot (fx- cap 1) 0 0 0 nil
+              (ht-build-lp sc bcols kcol kbm 0 tot (fx- cap 1) mn mx (fx< seen tot)
                            (i64-vec-make cap 0) (i32-vec-make cap 0) (i32-vec-make tot 0))))))))
 
   ;; Build direct-indexed (span <= 2M) or flat open-addressed DwVecHashTable on single integer key column `rkey`.

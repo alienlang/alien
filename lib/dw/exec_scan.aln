@@ -1606,11 +1606,22 @@
   ;; 5. Late Materialization of Surviving SelVec Rows
   ;; ---------------------------------------------------------------------------
 
-  ;; Gather surviving rows from validity bitmap bm into a fresh compact bitmap.
+  ;; Accumulate selected validity in row order and write each complete or partial 56-bit word once.
+  ;; @opt-hot
+  (def- gather-valid-words ((bm i64-vec) (idx i32-vec) (i i64) (n i64)
+                            (bit i64) (word i64) (out !i64-vec)) -> i64-vec
+    (cond
+      ((fx= bit 56)
+       (gather-valid-words bm idx i n 0 0 (i64-vec-set out (fx/ (fx- i 1) 56) word)))
+      ((fx>= i n)
+       (if (fx= bit 0) out (i64-vec-set out (fx/ i 56) word)))
+      (t
+       (gather-valid-words bm idx (fx+ i 1) n (fx+ bit 1)
+                           (if (c/dw-valid-get bm (i32-vec-ref idx i)) (fxor word (fxshl 1 bit)) word) out))))
+
+  ;; Gather surviving rows into a fresh compact bitmap.
   (def- gather-valid-loop ((bm i64-vec) (idx i32-vec) (i i64) (n i64) (out !i64-vec)) -> i64-vec
-    (if (fx>= i n)
-      out
-      (gather-valid-loop bm idx (fx+ i 1) n (c/dw-valid-set out i (c/dw-valid-get bm (i32-vec-ref idx i))))))
+    (gather-valid-words bm idx i n 0 0 out))
 
   ;; Macro generating typed packed-vector SelVec gather loops.
   (defmacro def-gather-vec (nm ty mty ref-op set-op)
