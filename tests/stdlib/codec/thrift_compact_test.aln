@@ -254,6 +254,16 @@
            ((r/Ok v) (match (c/encode v) ((r/Ok w) (equal w s63)) (_ nil)))
            (_ nil)))))
 
+;; The empty map header is one zero byte, even though nonempty sizes are varints.
+(def- empty-map-wire? () -> bool
+  (let ((value (c/Fields (put (map) 1 (c/Assoc 0 0 nil))))
+        (wire (bs (list 27 0 0))))
+    (and (match (c/encode value) ((r/Ok b) (equal b wire)) (_ nil))
+         (match (c/decode wire) ((r/Ok v) (equal v value)) (_ nil))
+         (match (c/decode (bs (list 27 128 0 0)))
+           ((r/Err e) (equal e "thrift compact: malformed, truncated or over budget"))
+           (_ nil)))))
+
 ;; Runs every check.
 (def main () -> str
   (cond
@@ -263,6 +273,7 @@
     ((not (large-bin?)) "FAIL: large >= 4 KiB binary chunk encoding")
     ((not (ordering-and-wide?)) "FAIL: canonical ordering, wide structs, and BigInt i64")
     ((not (bool-elements?)) "FAIL: bool collection elements")
+    ((not (empty-map-wire?)) "FAIL: empty map header must be one byte")
     ((not (prefix?)) "FAIL: prefix decoding")
     ((not (rejects?)) "FAIL: malformed input rejection")
     ((not (enc-rejects?)) "FAIL: encoder boundary and limit rejection")

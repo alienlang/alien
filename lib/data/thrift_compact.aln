@@ -237,7 +237,10 @@
               (bind ((q i64) (n i64)) (read-u32-fast s p end)
                 (cond
                   ((fx< q 0) (values -1 0 (Missing)))
-                  ((fx= n 0) (dec-loop s q end f d 2 0 cmap (Assoc 0 0 nil) stk))
+                  ;; An empty map must use the single-byte zero header.
+                  ((fx= n 0)
+                   (if (fx= q (fx+ p 1)) (dec-loop s q end f d 2 0 cmap (Assoc 0 0 nil) stk)
+                     (values -1 0 (Missing))))
                   ((or (fx>= q end) (not (room? (fx* 2 n) (fx+ q 1) end f))) (values -1 0 (Missing)))
                   (t (let* ((h (byte s q)) (kt (fxshr h 4)) (vt (fxand h 15)))
                        (cond
