@@ -3,6 +3,7 @@
 ;;; proleptic Gregorian dates across SIMD widths (1, 8, 16, 32, 49) and lane positions.
 
 (import num.simd_batch :as sb)
+(import result :as res)
 
 ;; True when calling `i32-vec-simd-batch` with `op` and a single bad value at `idx` in length `n` raises an error.
 (def- rejects-at? ((op i64) (good i64) (bad i64) (n i64) (idx i64)) -> bool !try
@@ -29,6 +30,41 @@
 (def- raw-pk ((y i64) (m i64) (d i64)) -> i64
   (fxor (fxshl y 9) (fxor (fxshl m 5) d)))
 
+;; True when ymd-to-days-batch-into! raises on a bad (y, m, d) placed at idx in length n.
+(def- rejects-ymd-into? ((y i64) (m i64) (d i64) (n i64) (idx i64)) -> bool !try
+  (let* ((ys (i32-vec-set (i32-vec-make n 2024) idx y))
+         (ms (i32-vec-set (i32-vec-make n 3) idx m))
+         (ds (i32-vec-set (i32-vec-make n 15) idx d))
+         (r (xa-try (lambda () (sb/ymd-to-days-batch-into! ys ms ds (i32-vec-make n 0))))))
+    (eq (vec-ref r 0) 'err)))
+
+;; True when bitset-u8-set-batch! and bitset-u8-probe-batch both raise on bad bit index idx in 16-byte (128-bit) set.
+(def- rejects-bu8-idx? ((bad-idx i64)) -> bool !try
+  (let* ((idxs (i32-vec-from-list (list 0 7 bad-idx 127)))
+         (r1 (xa-try (lambda () (sb/bitset-u8-set-batch! (u8-vec-make 16 0) idxs))))
+         (r2 (xa-try (lambda () (sb/bitset-u8-probe-batch (u8-vec-make 16 0) idxs)))))
+    (and (eq (vec-ref r1 0) 'err) (eq (vec-ref r2 0) 'err))))
+
+;; Result text of ymd-to-days-batch on n rows that are valid except for month 0 at row idx.
+(def- ymd-month0-result ((n i64) (idx i64)) -> str
+  (match (sb/ymd-to-days-batch (i32-vec-make n 2024) (i32-vec-set (i32-vec-make n 3) idx 0) (i32-vec-make n 15))
+    ((res/Ok _) "Ok")
+    ((res/Err e) e)))
+
+;; Under a heap cap that holds the three 4 MB input columns but not a fourth, month 0 in row 0 must still be the
+;; returned Err: allocating the output first raises Out of memory instead. The spare allocation proves the cap is active.
+;; Run with: --gc-size 65536 --gc-max-heap 14000000 --run heap-cap-main (or that cap in ALIEN_MAX_HEAP).
+(def heap-cap-main () -> str !try
+  (let* ((n 1000000) (ys (i32-vec-make n 2024)) (ms (i32-vec-make n 0)) (ds (i32-vec-make n 15))
+         (spare (xa-try (lambda () (i32-vec-len (i32-vec-make n 0)))))
+         (r (xa-try (lambda () (match (sb/ymd-to-days-batch ys ms ds) ((res/Ok _) "Ok") ((res/Err e) e)))))
+         (live (fx+ (i32-vec-ref ys 1) (fx+ (i32-vec-ref ms 1) (i32-vec-ref ds 1)))))
+    (cond
+      ((not (and (fx= live 2039) (eq (vec-ref spare 0) 'err))) "FAIL: no heap cap in effect")
+      ((and (eq (vec-ref r 0) 'ok) (equal (vec-ref r 1) "simd_batch: invalid proleptic Gregorian date in batch"))
+       "SIMD_BATCH_HEAP_CAP_OK")
+      (t (cat "FAIL: " (str (vec-ref r 0)) " " (str (vec-ref r 1)))))))
+
 ;; Verify out-of-range epoch days (including `k * 2^30` wraparound probes) and invalid packed dates are rejected.
 (def main () -> str !try
   (let* ((ws (list 1 8 16 32 49))
@@ -39,7 +75,18 @@
                         (raw-pk 1900 2 29) (raw-pk 2023 2 29) (raw-pk 2100 2 29) (raw-pk -3199 2 29)))
          (ok-d (check-all-bad 0 0 bad-days ws))
          (ok-p (check-all-bad 1 (raw-pk 2024 2 29) bad-pks ws))
-         (ok-lib (eq (vec-ref (xa-try (lambda () (sb/days-to-packed-batch-into! (i32-vec-make 16 1073741824) (i32-vec-make 16 0)))) 0) 'err)))
-    (if (and ok-d ok-p ok-lib)
+         (ok-lib (eq (vec-ref (xa-try (lambda () (sb/days-to-packed-batch-into! (i32-vec-make 16 1073741824) (i32-vec-make 16 0)))) 0) 'err))
+         (ok-ymd (and (rejects-ymd-into? -3200 1 1 5 0) (rejects-ymd-into? 200001 1 1 37 36)
+                      (rejects-ymd-into? 1900 2 29 5 4) (rejects-ymd-into? 1900 2 29 37 18)
+                      (rejects-ymd-into? 2024 4 31 5 2) (rejects-ymd-into? 2024 0 1 37 0)
+                      (rejects-ymd-into? 2024 13 1 37 36) (rejects-ymd-into? 2024 1 0 5 1)
+                      (rejects-ymd-into? 2024 0 1 35 30) (rejects-ymd-into? 2023 2 29 35 34)
+                      (equal (ymd-month0-result 300000 0) "simd_batch: invalid proleptic Gregorian date in batch")
+                      (equal (ymd-month0-result 300000 299999) "simd_batch: invalid proleptic Gregorian date in batch")
+                      (equal (ymd-month0-result 7 6) "simd_batch: invalid proleptic Gregorian date in batch")))
+         (ok-bu8 (and (rejects-bu8-idx? -1) (rejects-bu8-idx? -2147483648)
+                      (rejects-bu8-idx? 128) (rejects-bu8-idx? 2147483647))))
+    (if (and ok-d ok-p ok-lib ok-ymd ok-bu8)
       "SIMD_BATCH_NEG_OK"
-      (cat "FAIL: ok-d=" (str ok-d) " ok-p=" (str ok-p) " ok-lib=" (str ok-lib)))))
+      (cat "FAIL: ok-d=" (str ok-d) " ok-p=" (str ok-p) " ok-lib=" (str ok-lib)
+           " ok-ymd=" (str ok-ymd) " ok-bu8=" (str ok-bu8)))))
