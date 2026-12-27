@@ -18,8 +18,8 @@
   (export abi-table abi-off abi-size abi-const abi-field abi-set abi-get abi-word abi-put call-abi call-member extern-abi
     call-built built-fn arg-u32 arg-i32 no-member prune-unused)
 
-  ;; Rows (struct condition size (member offset type) ...).
-  (def- struct-rows () -> (list any)
+  ;; Engine rows (struct condition size (member offset type) ...).
+  (def- engine-struct-rows () -> (list any)
     '(("AmArena" all 32
        ("base" 0 (* u8)) ("cap" 8 size) ("used" 16 size) ("arena_id" 24 u8))
       ("AmApp" nil 197936
@@ -136,8 +136,11 @@
       ("AmPairObj" nil 24
        ("car" 8 u64))
       ("AmReloadAuth" dev 64
-       ("last_reload_seq" 48 u64))
-      ("AmMockUIKit" nil 1911104
+       ("last_reload_seq" 48 u64))))
+
+  ;; Host and animation rows in the same format as the engine rows.
+  (def- host-and-animation-struct-rows () -> (list any)
+    '(("AmMockUIKit" nil 1911104
        ("views[0]" 0 "AmMockView") ("next_slot" 1902596 u32) ("live_count" 1902600 u32) ("root_id" 1902604 u32)
        ("mutation_calls" 1902608 u32) ("reset_calls" 1902612 u32) ("measure_calls" 1902616 u32)
        ("last_insert_order" 1902620 u32 smoke) ("last_frame_order" 1902624 u32 smoke) ("present_order" 1902628 u32 smoke)
@@ -177,6 +180,10 @@
       ("AmAnimOut" nil 12
        ("settled" 6 u8) ("value" 8 i32))
       ("AmHeroRect" nil 24)))
+
+  ;; Struct rows in the order used to emit the ABI assertions.
+  (def- struct-rows () -> (list any)
+    (append (engine-struct-rows) (host-and-animation-struct-rows)))
 
   ;; Rows (C-expression condition value).
   (def- const-rows () -> (list any)
