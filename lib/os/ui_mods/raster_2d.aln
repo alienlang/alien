@@ -109,14 +109,14 @@
 
   ;; Alpha-blend pixel, span, and rectangle over opaque destination.
   (def- blend-px! ((buf !u8-vec) (off i64) (sr i64) (sg i64) (sb i64) (sa i64)) -> !u8-vec
-    (let* ((inv (fx- 255 sa))
-           (nr (fxshr (fx+ (fx+ (fx* sr sa) (fx* (u8-vec-ref buf off) inv)) 128) 8))
-           (ng (fxshr (fx+ (fx+ (fx* sg sa) (fx* (u8-vec-ref buf (fx+ off 1)) inv)) 128) 8))
-           (nb (fxshr (fx+ (fx+ (fx* sb sa) (fx* (u8-vec-ref buf (fx+ off 2)) inv)) 128) 8))
-           ((b1 !u8-vec) (u8-vec-set buf off nr))
-           ((b2 !u8-vec) (u8-vec-set b1 (fx+ off 1) ng))
-           ((b3 !u8-vec) (u8-vec-set b2 (fx+ off 2) nb)))
-      (u8-vec-set b3 (fx+ off 3) 255)))
+    (let* ((dst (u8-vec-u32-at buf off))
+           (inv (fx- 255 sa))
+           (src-rb (fxor sr (fxshl sb 16)))
+           (dst-rb (fxand dst 16711935))
+           ;; Each channel sum is <= 65153, so the two 16-bit lanes stay independent.
+           (rb (fxand (fxshr (fx+ (fx+ (fx* src-rb sa) (fx* dst-rb inv)) 8388736) 8) 16711935))
+           (g (fxshr (fx+ (fx+ (fx* sg sa) (fx* (fxand (fxshr dst 8) 255) inv)) 128) 8)))
+      (u8-vec-set-u32 buf off (fxor 4278190080 (fxor rb (fxshl g 8))))))
   (def- blend-span! ((buf !u8-vec) (w i64) (y i64) (x i64) (x1 i64)
                      (sr i64) (sg i64) (sb i64) (sa i64)) -> !u8-vec
     (if (fx>= x x1) buf
@@ -343,10 +343,7 @@
     (if (or (fx< px 0) (fx>= px w) (fx< py 0) (fx>= py h)) buf
       (let ((off (fxshl (fx+ (fx* py w) px) 2)))
         (if (fx= ca 255)
-          (let* (((b1 !u8-vec) (u8-vec-set buf off cr))
-                 ((b2 !u8-vec) (u8-vec-set b1 (fx+ off 1) cg))
-                 ((b3 !u8-vec) (u8-vec-set b2 (fx+ off 2) cb)))
-            (u8-vec-set b3 (fx+ off 3) 255))
+          (u8-vec-set-u32 buf off (fxor 4278190080 (fxor (fxshl cb 16) (fxor (fxshl cg 8) cr))))
           (blend-px! buf off cr cg cb ca)))))
   (def- draw-glyph-cols! ((buf !u8-vec) (w i64) (h i64) (x i64) (y i64) (m i64) (gx i64)
                           (scale i64) (cr i64) (cg i64) (cb i64) (ca i64)) -> !u8-vec

@@ -53,8 +53,13 @@
          ((b5 !u8-vec) (r/fill-rect! b4 64 48 -10 -10 20 20 (r/rgba 1 2 3 255)))
          (_ (need (= (get-px b5 64 0 0) (r/rgba 1 2 3 255)) "clipped negative rect draws visible corner"))
          ((b6 !u8-vec) (r/surface-clear-into! b5 64 48 bg))
-         (_ (need (= (get-px b6 64 0 0) bg) "surface-clear-into! resets buffer")))
-    10))
+         (_ (need (= (get-px b6 64 0 0) bg) "surface-clear-into! resets buffer"))
+         ((lanes !u8-vec) (r/surface-alloc 5 1 (r/rgba 255 200 254 103)))
+         ((blended !u8-vec) (r/fill-rect! lanes 5 1 0 0 5 1 (r/rgba 255 37 0 127)))
+         (expected (r/rgba 254 118 127 255))
+         (_ (need (and (= (get-px blended 5 0 0) expected) (= (get-px blended 5 4 0) expected))
+                  "blend keeps packed red and blue independent at the channel limit")))
+    11))
 
 ;; Verify DisplayList dl-exec-u8! matches direct imperative drawing bit-for-bit across all op kinds.
 (def- test-display-list-parity () -> i64

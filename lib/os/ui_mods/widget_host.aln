@@ -275,12 +275,10 @@
   (def wm-protected-overlay? ((w Window)) -> bool (or (wm-lock-overlay? w) (consent-overlay? w)))
   (def- has-lock-overlay? ((xs (list Window))) -> bool
     (cond ((null xs) nil) ((wm-lock-overlay? (car xs)) t) (t (has-lock-overlay? (cdr xs)))))
-  (def- has-consent-overlay? ((xs (list Window))) -> bool
-    (cond ((null xs) nil) ((consent-overlay? (car xs)) t) (t (has-consent-overlay? (cdr xs)))))
-  (def- filter-consent-overlays ((xs (list Window)) (acc (list Window))) -> (list Window)
-    (cond ((null xs) (reverse acc))
-          ((consent-overlay? (car xs)) (filter-consent-overlays (cdr xs) (cons (car xs) acc)))
-          (t (filter-consent-overlays (cdr xs) acc))))
+  ;; Return the existing tail at the topmost consent overlay, preserving z-order.
+  (def- first-consent-overlay ((xs (list Window))) -> (list Window)
+    (cond ((null xs) nil) ((consent-overlay? (car xs)) xs) (t (first-consent-overlay (cdr xs)))))
+  (def- has-consent-overlay? ((xs (list Window))) -> bool (not (null (first-consent-overlay xs))))
   (def- overlay-rank ((w Window)) -> i64
     (cond ((wm-lock-overlay? w) 3) ((consent-overlay? w) 2)
           ((fx= (window-z-layer w) (Z-LAYER-SYSTEM)) 1) (t 0)))
@@ -345,6 +343,10 @@
     (cond ((null xs) n)
           ((fx= (window-z-layer (car xs)) layer) (count-layer (cdr xs) layer (fx+ n 1)))
           (t (count-layer (cdr xs) layer n))))
+  ;; Find the topmost window in a layer without building a filtered list.
+  (def- first-window-in-layer ((xs (list Window)) (layer i64)) -> (list Window)
+    (cond ((null xs) nil) ((fx= (window-z-layer (car xs)) layer) xs)
+          (t (first-window-in-layer (cdr xs) layer))))
   (def- filter-layer ((xs (list Window)) (layer i64) (acc (list Window))) -> (list Window)
     (cond ((null xs) (reverse acc))
           ((fx= (window-z-layer (car xs)) layer) (filter-layer (cdr xs) layer (cons (car xs) acc)))
@@ -362,15 +364,15 @@
 
   ;; Window table queries and overview/widget 4-card pagination.
   (def wm-system-overlay-active? ((st WmState)) -> bool
-    (fx> (count-layer (wmstate-windows st) (Z-LAYER-SYSTEM) 0) 0))
+    (not (null (first-window-in-layer (wmstate-windows st) (Z-LAYER-SYSTEM)))))
   (def wm-app-window-count ((st WmState)) -> i64 (count-layer (wmstate-windows st) (Z-LAYER-APP) 0))
   (def wm-system-window-count ((st WmState)) -> i64 (count-layer (wmstate-windows st) (Z-LAYER-SYSTEM) 0))
   (def wm-find-window ((st WmState) (win-id i64)) -> (list Window) (find-win-in (wmstate-windows st) win-id))
   (def wm-app-windows ((st WmState)) -> (list Window) (filter-layer (wmstate-windows st) (Z-LAYER-APP) nil))
   (def wm-top-system-window ((st WmState)) -> (list Window)
-    (let ((sys (filter-layer (wmstate-windows st) (Z-LAYER-SYSTEM) nil))) (if (null sys) nil (list (car sys)))))
+    (let ((sys (first-window-in-layer (wmstate-windows st) (Z-LAYER-SYSTEM)))) (if (null sys) nil (list (car sys)))))
   (def wm-top-app-window ((st WmState)) -> (list Window)
-    (let ((apps (wm-app-windows st))) (if (null apps) nil (list (car apps)))))
+    (let ((apps (first-window-in-layer (wmstate-windows st) (Z-LAYER-APP)))) (if (null apps) nil (list (car apps)))))
   (def wm-overview-page-count ((st WmState)) -> i64 (page-count-4 (wm-app-window-count st)))
   (def wm-overview-page-apps ((st WmState)) -> (list Window)
     (let* ((apps (wm-app-windows st)) (pg (clamp-page-4 (wmstate-overview-page st) (len apps))))
@@ -761,7 +763,7 @@
   (def- hit-single-apps ((apps (list Window)) (x i64) (y i64)) -> HitResult
     (if (null apps) (mk-hit-none 0)
       (let* ((w (car apps)) (b (window-bounds w)))
-        (if (point-in-rect? x y b)
+        (if (and (fx= (window-z-layer w) (Z-LAYER-APP)) (point-in-rect? x y b))
           (make-HitResult (HIT-APP-WINDOW) (window-win-id w) (Z-LAYER-APP)
                           (fx- x (rect-x b)) (fx- y (rect-y b)) 0)
           (hit-single-apps (cdr apps) x y)))))
@@ -789,16 +791,19 @@
         ((wm-is-locked? st)
          (let ((lks (filter-lock-overlays (wmstate-windows st) nil)))
            (if (null lks) (mk-hit-none (Z-LAYER-SYSTEM)) (hit-system-overlays lks x y))))
-        ((has-consent-overlay? (wmstate-windows st))
-         (hit-system-overlays (filter-consent-overlays (wmstate-windows st) nil) x y))
-        ((wm-system-overlay-active? st)
-         (hit-system-overlays (filter-layer (wmstate-windows st) (Z-LAYER-SYSTEM) nil) x y))
-        ((and (not (fx= lay (LAYOUT-HOME))) (fx> nh 0) (fx>= y (fx- vh nh)))
-         (make-HitResult (HIT-NAV-BAR) 0 0 x (fx- y (fx- vh nh)) 0))
-        ((fx= lay (LAYOUT-HOME)) (make-HitResult (HIT-HOME) 0 0 x (fx- y sh) 0))
-        ((fx= lay (LAYOUT-SPLIT-V)) (hit-split-view st x y))
-        ((fx= lay (LAYOUT-OVERVIEW)) (hit-overview-view st x y))
-        (t (hit-single-apps (wm-app-windows st) x y)))))
+        (t
+         (let* ((wins (wmstate-windows st))
+                (sys (first-window-in-layer wins (Z-LAYER-SYSTEM)))
+                (consent (first-consent-overlay sys)))
+           (cond
+             ((not (null consent)) (hit-system-overlays consent x y))
+             ((not (null sys)) (hit-system-overlays sys x y))
+             ((and (not (fx= lay (LAYOUT-HOME))) (fx> nh 0) (fx>= y (fx- vh nh)))
+              (make-HitResult (HIT-NAV-BAR) 0 0 x (fx- y (fx- vh nh)) 0))
+             ((fx= lay (LAYOUT-HOME)) (make-HitResult (HIT-HOME) 0 0 x (fx- y sh) 0))
+             ((fx= lay (LAYOUT-SPLIT-V)) (hit-split-view st x y))
+             ((fx= lay (LAYOUT-OVERVIEW)) (hit-overview-view st x y))
+             (t (hit-single-apps wins x y))))))))
 
   ;; Tamper-proof bounded widget host (max 8 widgets, 32 app-id budget tombstones).
   (def- find-widget-in ((xs (list WidgetEntry)) (wid i64)) -> (list WidgetEntry)
