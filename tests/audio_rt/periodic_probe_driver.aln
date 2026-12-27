@@ -1,6 +1,11 @@
 ;;; tests/audio_rt/periodic_probe_driver.aln -- Pure-Alien driver for unit & E2E regression tests of the real
 ;;; ext/audio_rt/linux/adsp_linux_periodic.c wrappers (fnv1a_f32_buf, period_offset_checked, run) plus raw
 ;;; Typed Alien-S adsp_s_sh_{fnv1a_f32,period_off} parity (NaN poisoning and 128-bit span overflow protection).
+;;; The fake kernel vtable, configuration, and result handling live here, and the sample loop is the
+;;; Alien-S leaf `atcb_probe_proc`. What remains in C is the include that exposes the two static
+;;; wrappers, which no Alien object can link or resolve, plus a one-line `process` wrapper that
+;;; unpacks the channel arrays on the harness audio thread, because a leaf cannot turn a loaded
+;;; address word back into a pointer and a standalone Alien callback does not run on that thread.
 ;;; Compiled with `build/alien --out-obj --strict-types --verify-ir -O2 --caps ffi,io`.
 
 (extern-c c-calloc "calloc" ((nmemb u64) (sz u64)) -> c-ptr)
@@ -9,8 +14,9 @@
 (extern-c c-period-off "adsp_probe_period_offset" ((sr u32) (frames u32) (p-ns u32) (p-idx u64) (out-ns c-ptr)) -> i32)
 (extern-c c-s-fnv1a "adsp_s_sh_fnv1a_f32" ((seed i64) (buf c-ptr) (n i64) (peak c-ptr)) -> u64)
 (extern-c c-s-period-off "adsp_s_sh_period_off" ((sr i64) (frames i64) (p-ns i64) (idx i64) (out-ns c-ptr)) -> i64)
-(extern-c c-probe-run-fake "adsp_probe_run_fake"
-          ((sr u32) (frames u32) (periods u32) (p-ns u32) (nan-at i32) (out-done c-ptr) (out-peak c-ptr)) -> i32)
+(extern-c c-set-nan "adsp_probe_set_nan_at" ((nan-at i32)) -> void)
+(extern-c c-probe-proc "adsp_probe_proc" () -> c-ptr)
+(extern-c c-periodic-run "adsp_linux_periodic_run" ((ops c-ptr) (cfg c-ptr) (res c-ptr)) -> i32)
 
 ;; Write a 32-bit unsigned bit pattern at p + off via ffi-write-i32.
 (def- wr-u32 ((p int) (off i64) (u i64)) -> i64 !ffi
@@ -31,6 +37,42 @@
 ;; True when IEEE-754 f32 bit pattern u is finite (exponent != 0xff).
 (def- f32-finite-bits-p ((u i64)) -> bool
   (not (fx= (fxand u 2139095040) 2139095040)))
+
+;; Fake kernel shape: a 64-byte slab at 16-byte alignment, one channel each way, 4096 frames at most.
+;; The harness reads these on the calling thread, so ordinary Alien callbacks are enough.
+(def- cb-64 () -> i64 64)
+(def- cb-16 () -> i64 16)
+(def- cb-1 () -> i64 1)
+(def- cb-4096 () -> i64 4096)
+(def- cb-init ((s int) (sr i64)) -> i64 0)
+(def- cb-prefault ((s int)) -> i64 0)
+
+;; Run the real periodic harness over the fake kernel and copy out the period count and output peak.
+;; ABI version, layout hash, ring, position, and replay stay null, exactly as the harness allows;
+;; its overflow case must fail before any thread sleeps, so the count reads 0 there.
+(def- c-probe-run-fake ((sr i64) (frames i64) (periods i64) (p-ns i64) (nan-at i64)
+                        (out-done int) (out-peak int)) -> i64 !ffi
+  (let* ((ops (c-calloc 1 160)) (cfg (c-calloc 1 40)) (res (c-calloc 1 128)))
+    (if (or (= ops 0) (= cfg 0) (= res 0))
+      (progn (c-free ops) (c-free cfg) (c-free res) -1)
+      (progn
+        (ffi-write-bytes (ffi-ptr-add ops 120) 32 "periodic_probe_fake")
+        (ffi-write-ptr ops 0 (ffi-ptr-add ops 120))
+        (ffi-write-ptr ops 24 (ffi-callback cb-64 () -> u32))
+        (ffi-write-ptr ops 32 (ffi-callback cb-16 () -> u32))
+        (ffi-write-ptr ops 40 (ffi-callback cb-1 () -> u32))
+        (ffi-write-ptr ops 48 (ffi-callback cb-1 () -> u32))
+        (ffi-write-ptr ops 56 (ffi-callback cb-4096 () -> u32))
+        (ffi-write-ptr ops 64 (ffi-callback cb-init ((s c-ptr) (sr u32)) -> i32))
+        (ffi-write-ptr ops 72 (ffi-callback cb-prefault ((s c-ptr)) -> i32))
+        (ffi-write-ptr ops 88 (c-probe-proc))
+        (ffi-write-i32 cfg 0 sr) (ffi-write-i32 cfg 4 frames)
+        (ffi-write-i32 cfg 8 periods) (ffi-write-i32 cfg 12 p-ns)
+        (c-set-nan nan-at)
+        (let ((rc (c-periodic-run ops cfg res)))
+          (if (not (= out-done 0)) (ffi-write-i32 out-done 0 (ffi-read-i32 res 16)))
+          (if (not (= out-peak 0)) (ffi-write-i32 out-peak 0 (ffi-read-i32 res 112)))
+          (c-free ops) (c-free cfg) (c-free res) rc)))))
 
 ;; Entry point running all 14 NaN poisoning and 128-bit span-overflow checks via the real C wrappers + raw leaf parity.
 (def main () -> i64 (!io !ffi)
