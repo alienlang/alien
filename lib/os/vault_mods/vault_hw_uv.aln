@@ -328,7 +328,8 @@
   ;; Written so that branches and memory addresses do not depend on the secret text. The static check in
   ;; secret_codec_ct_test.aln reads compiler dumps at -O1 and -O2 for x86-64 and AArch64 of a copy with some parts
   ;; replaced. That is close to but not the same as the shipped code, and -Os is not covered. This is no guarantee about
-  ;; timing. Treated as public, with the prefix: the kit's length and the verdict.
+  ;; timing. Treated as public, with the prefix: the length of the text, its leading white space, whether the prefix
+  ;; follows, and the verdict.
   (def- rk1-decode-32 ((kit str)) -> (res/Result str str)
     (let ((lo (trim-l kit 0 (len kit))))
       (if (not (string-eq-at kit lo "AOSVLT-RK1-"))
