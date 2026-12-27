@@ -1,9 +1,11 @@
 #!/usr/bin/env alien-run
 ;;; tests/db_mobile/host/swift_host_test.aln -- Compiles the AlienDBMobile Swift sources in Swift 6 mode and runs the
-;;; host code of the AlienDB actor: opens, requests in Data slices, observers, and failed and concurrent shutdowns.
-;;; Swift functions with C names stand in for the C core. They refuse stale handles and calls on a wrong thread, so
-;;; the checks need no engine. Needs swiftc 6.3 or newer; prints [SKIP] without it.
+;;; actor lifecycle and the ADMP codec. Swift stand-ins check handles and thread ownership without an engine.
+;;; The SDK links the shipped Typed Alien-S codec and compares wire bytes to the Pure Alien protocol.
+;;; Needs swiftc 6.3 or newer; prints [SKIP] without it.
 
+(import db_mobile.proto :as pr)
+(import result :as res)
 (import sh :as sh)
 (import str :as s)
 
@@ -135,7 +137,6 @@ func hex(_ p: Bytes?, _ n: Int) -> String {
 @c @implementation public func adm_bridge_emit_hint(_ s: Text!, _ t: Text!, _ g: UInt64, _ f: AdmLiveHintFn!, _ c: UnsafeMutableRawPointer!) -> Int32 {
   f(c, s, t, g); return 0
 }
-@c @implementation public func adm_bridge_validate_store_id(_ s: Text!) -> Int32 { 0 }
 @c @implementation public func adm_shell_random_bytes(_ p: UnsafeMutableRawPointer!, _ n: Int) -> Int32 { ADM_ERR_IO.rawValue }
 ")
 
@@ -375,7 +376,8 @@ func races() async throws {
 @main struct Driver {
   static func main() async throws {
     let checks: [(String, () async throws -> Void)] = [(\"opens\", opens), (\"slices\", slices), (\"released observers\", releasedObservers),
-      (\"bursts\", bursts), (\"failed shutdown\", failedShutdown), (\"races\", races)]
+      (\"bursts\", bursts), (\"failed shutdown\", failedShutdown), (\"races\", races),
+      (\"wire parity\", wire), (\"database names\", databaseNames)]
     for (name, check) in checks {
       try await check()
       for _ in 0..<500 where coreLive() != [0, 0] { try await Task.sleep(nanoseconds: 10_000_000) }
@@ -387,10 +389,167 @@ func races() async throws {
 }
 ")
 
+;; Compile hex fixtures directly from the Alien request and response encoders.
+(def- wire-fixture () -> str
+  (let ((body (pr/MvList (vec (pr/MvNull) (pr/MvBool nil) (pr/MvBool t)
+                             (pr/MvInt -1152921504606846976) (pr/MvInt 1152921504606846975)
+                             (pr/MvReal 1.25) (pr/MvReal 0.0)
+                             (pr/MvStr (s/hex-to-bytes "68c3a900f09f8c8d")) (pr/MvBytes (s/hex-to-bytes "00ff"))
+                             (pr/MvList (vec (pr/MvList (vec))))))))
+    (match (pr/admq-encode (pr/OP-QUERY) body)
+      ((res/Ok req) (match (pr/admr-encode 0 body)
+                      ((res/Ok resp) (cat "let requestHex = \"" (s/bytes-to-hex req) "\"\n"
+                                         "let responseHex = \"" (s/bytes-to-hex resp) "\"\n"))
+                      ((res/Err _) (error "Alien response fixture did not encode"))))
+      ((res/Err _) (error "Alien request fixture did not encode")))))
+
+;; Compare the SDK against the Alien fixtures and check the public failure contract on malformed wire.
+(def- wire-checks () -> str
+  "
+// Convert the emitted reference hex into Data without using any SDK codec.
+func unhex(_ hex: String) -> Data {
+  var data = Data()
+  var i = hex.startIndex
+  while i < hex.endIndex {
+    let end = hex.index(i, offsetBy: 2)
+    data.append(UInt8(hex[i..<end], radix: 16)!)
+    i = end
+  }
+  return data
+}
+
+func codecFailure(_ call: () throws -> Void) -> AlienDBError? {
+  do { try call(); return nil } catch { return error as? AlienDBError }
+}
+
+// Seal malformed bodies with a correct envelope to exercise the decoder past its CRC check.
+func response(_ payload: Data) -> Data {
+  var wire = Data([65, 68, 77, 82])
+  for value in [UInt32(1), UInt32(payload.count + 20), UInt32(0)] {
+    var le = value.littleEndian
+    withUnsafeBytes(of: &le) { wire.append(contentsOf: $0) }
+  }
+  wire.append(payload)
+  var crc = AlienDBCodec.crc32c(wire).littleEndian
+  withUnsafeBytes(of: &crc) { wire.append(contentsOf: $0) }
+  return wire
+}
+
+func wire() async throws {
+  var checks = 0
+  func check(_ ok: Bool, _ label: String) { need(ok, label); checks += 1 }
+  let request = unhex(requestHex), reply = unhex(responseHex)
+  let text = String(decoding: unhex(\"68c3a900f09f8c8d\"), as: UTF8.self)
+  let value: AlienDBValue = .list([.null, .bool(false), .bool(true), .int(-(1 << 60)), .int((1 << 60) - 1),
+                                   .real(1.25), .real(-0.0), .string(text), .bytes(Data([0, 255])), .list([.list([])])])
+  let legacy: ADMQValue = .list([.null, .bool(false), .bool(true), .int64(-(1 << 60)), .int64((1 << 60) - 1),
+                                .double(1.25), .double(-0.0), .string(text), .bytes(Data([0, 255])), .list([.list([])])])
+  check(AlienDBCodec.crc32c(Data()) == 0, \"empty CRC\")
+  check(AlienDBCodec.crc32c((Data([0]) + Data(\"123456789\".utf8)).dropFirst()) == 0xe3069283, \"CRC32C slice vector\")
+  check(try AlienDBCodec.encodeRequest(opCode: AlienDBOpcode.query.rawValue, body: value) == request, \"Alien ADMQ parity\")
+  check(try ADMQValue.encodeRequest(opCode: AlienDBOpcode.query.rawValue, body: legacy) == request, \"legacy ADMQ parity\")
+  check(try AlienDBCodec.encodeValue(value) == request.dropFirst(16).dropLast(4), \"raw body parity\")
+  let decoded = try AlienDBCodec.decodeResponse((Data([255, 1, 2]) + reply).dropFirst(3))
+  check(decoded.status == 0 && decoded.body == value, \"Alien ADMR parity on unaligned Data slice\")
+  check(decoded.body.asList?[6].asReal?.bitPattern == 0, \"canonical encoded zero\")
+  let unknown = try AlienDBCodec.encodeRequest(opCode: .max, body: .null)
+  check(Array(unknown[12..<16]) == [255, 255, 255, 255], \"arbitrary public opcode\")
+  let defs = [AlienDBSearchDef(tableId: 1, defVersion: 2, fields: [.init(colIndex: 1, weight: 2.5), .init(colIndex: 3, weight: 1.0)],
+                               hasRank: true, rankCol: 4, rankDesc: true)]
+  let golden = unhex(\"070100000007060000000301000000000000000302000000000000000702000000\"
+                   + \"0702000000030100000000000000040000000000000440\"
+                   + \"070200000003030000000000000004000000000000f03f0203040000000000000002\")
+  check(try AlienDBSearchDef.encodeOpenDefs(defs) == golden, \"open definitions golden payload\")
+  check(try AlienDBSearchDef.encodeOpenDefs([]).isEmpty, \"empty open definitions\")
+
+  for offset in [0, 4, 8, reply.count - 1] {
+    var corrupt = reply
+    corrupt[offset] ^= 1
+    check(codecFailure { _ = try AlienDBCodec.decodeResponse(corrupt) } == .badRecord, \"bad envelope byte \\(offset)\")
+  }
+  let list = Data([7, 1, 0, 0, 0])
+  let minDepth = (1..<8).reduce(Data([0])) { payload, _ in list + payload }
+  check(try AlienDBCodec.decodeResponse(response(minDepth)).status == 0, \"decode depth eight\")
+  let negativeZero = try AlienDBCodec.decodeOkBody(response(Data([4, 0, 0, 0, 0, 0, 0, 0, 128])))
+  check(negativeZero.asReal?.bitPattern == (UInt64(1) << 63), \"decoded negative zero retains its bits\")
+  let tooMany = Data([7, 1, 0, 1, 0]) + Data(repeating: 0, count: 65537)
+  let malformed: [(String, Data, AlienDBError)] = [
+    (\"unknown tag\", Data([8]), .badRecord),
+    (\"trailing value\", Data([0, 0]), .badRecord),
+    (\"truncated scalar\", Data([3, 0]), .badRecord),
+    (\"truncated length\", Data([5, 1, 0]), .badRecord),
+    (\"truncated bytes\", Data([6, 1, 0, 0, 0]), .badRecord),
+    (\"invalid UTF-8\", Data([5, 1, 0, 0, 0, 255]), .invalidUtf8),
+    (\"nonfinite reply\", Data([4, 0, 0, 0, 0, 0, 0, 240, 127]), .nonFiniteDouble),
+    (\"out-of-range reply\", Data([3, 0, 0, 0, 0, 0, 0, 0, 16]), .integerOutOfRange(1 << 60)),
+    (\"truncated list\", list, .badRecord),
+    (\"list limit\", tooMany, .badRecord),
+    (\"decode depth nine\", list + minDepth, .nestingTooDeep),
+  ]
+  for (label, payload, error) in malformed {
+    check(codecFailure { _ = try AlienDBCodec.decodeResponse(response(payload)) } == error, label)
+  }
+
+  let statuses: [(UInt32, AlienDBError)] = [
+    (1, .capacityExceeded), (907, .capacityExceeded), (110, .quotaFull), (115, .unsupportedProfile),
+    (901, .badArg), (902, .notOpen), (903, .alreadyOpen), (904, .unsupportedPlatform),
+    (905, .durabilityUnavailable), (906, .durabilityDegraded), (908, .indexUnavailable), (909, .poisoned),
+    (911, .exists), (912, .notFound), (913, .busy), (914, .corrupt), (.max, .unknownStatus(-1))
+  ]
+  for (code, error) in statuses { check(AlienDBCodec.mapAdmrStatus(code) == error, \"ADMR status \\(code)\") }
+  let status115 = unhex(\"41444d5201000000150000007300000000\")
+  var failed = status115
+  var crc = AlienDBCodec.crc32c(failed).littleEndian
+  withUnsafeBytes(of: &crc) { failed.append(contentsOf: $0) }
+  check(codecFailure { _ = try AlienDBCodec.decodeOkBody(failed) } == .unsupportedProfile, \"decodeOkBody typed error\")
+
+  let max = AlienDB.maxRequestBytes
+  let oversized = Data(repeating: 0, count: max)
+  let atLimit = oversized.prefix(max - 25)
+  check(try AlienDBCodec.encodeRequest(opCode: 19, body: .bytes(atLimit)).count == max, \"exact request limit\")
+  check(codecFailure { _ = try AlienDBCodec.encodeValue(.bytes(oversized)) } == .requestTooLarge(max + 5), \"raw budget error size\")
+  check(codecFailure { _ = try AlienDBCodec.encodeRequest(opCode: 19, body: .bytes(oversized)) } == .requestTooLarge(max + 21),
+        \"bounded request budget error size\")
+  check(codecFailure { _ = try ADMQValue.encodeRequest(opCode: 19, body: .bytes(oversized)) } == .requestTooLarge(max + 25),
+        \"legacy request budget error size\")
+  check(codecFailure { _ = try ADMQValue.encodeRequest(opCode: 19, body: .bytes(oversized + Data([0]))) } == .requestTooLarge(max + 1),
+        \"legacy single oversized blob error size\")
+  check(codecFailure { _ = try AlienDBCodec.encodeRequest(opCode: 19, body: .list([.bytes(oversized), .real(.infinity)])) }
+        == .requestTooLarge(max + 26), \"bounded budget takes precedence\")
+  check(codecFailure { _ = try ADMQValue.encodeRequest(opCode: 19, body: .list([.bytes(oversized), .double(.infinity)])) }
+        == .nonFiniteDouble, \"legacy scalar validation takes precedence\")
+  let deep = (1...8).reduce(AlienDBValue.null) { value, _ in .list([value]) }
+  check(codecFailure { _ = try AlienDBCodec.encodeValue(deep) } == .nestingTooDeep, \"encode depth nine\")
+  let longList = AlienDBValue.list(Array(repeating: .null, count: 65537))
+  check(codecFailure { _ = try AlienDBCodec.encodeValue(longList) } == .badArg, \"encode list limit\")
+  print(\"[PASS] Swift ADMP wire: \\(checks) checks\")
+}
+
+func databaseNames() async throws {
+  let db = try await newDb(nil)
+  let valid = [\"a\", \"AZaz09_-\", String(repeating: \"a\", count: 120)]
+  for name in valid {
+    _ = try await db.open(name: name)
+    try await db.close()
+  }
+  let invalid = [\"\", \"a\\0suffix\", \"\\0a\", \"a\\0\", \"a.b\", \"a/b\", \"a b\", String(UnicodeScalar(233)!),
+                 String(repeating: \"a\", count: 121)]
+  let before = coreCount(\"adm_db_open\")
+  for name in invalid {
+    let error = await failure { _ = try await db.open(name: name) }
+    need(error == .badArg, \"invalid database name \\(String(reflecting: name))\")
+  }
+  need(coreCount(\"adm_db_open\") == before, \"invalid names reached the core\")
+  try await db.shutdown()
+  print(\"[PASS] Swift native name validation: \\(valid.count + invalid.count) cases\")
+}
+")
+
 ;; Run a command with a time limit; on failure print its output and return 1.
 (def- step ((what str) (argv (list str)) (want str)) -> i64 (!io !fs-ro !exec)
   (let ((r (sh/exec-timeout 140 nil argv "")))
-    (if (and (fx= (at r 0) 0) (s/contains (at r 1) want)) 0
+    (if (and (fx= (at r 0) 0) (s/contains (at r 1) want))
+      (progn (if (not (equal want "")) (print (s/trim (at r 1))) 0) 0)
       (progn (print-err (cat "[FAIL] swift_host_test: " what " (rc=" (str (at r 0)) "):\n" (at r 1) (at r 2))) 1))))
 
 ;; The files names in dir.
@@ -398,7 +557,7 @@ func races() async throws {
   (if (null names) nil (cons (sh/path-join dir (car names)) (in-dir dir (cdr names)))))
 
 ;; Build and run the driver in wd.
-(def- run ((root str) (wd str) (swiftc str)) -> i64 (!io !fs !fs-ro !exec)
+(def- run ((root str) (wd str) (swiftc str) (target str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((p (lambda ((n str)) -> str (sh/path-join wd n)))
          (core (sh/path-join root "ext/db_mobile/core"))
          (dir (sh/path-join root "ext/db_mobile/ios/Sources/AlienDBMobile"))
@@ -408,12 +567,15 @@ func races() async throws {
                (cat "module AlienDBMobileCore {\n" (hdr "adm_types.h") (hdr "adm_store.h") (hdr "adm_core.h") "export *\n}\n")))
          (_h (write-file (p "core.h") (cat "#include \"" core "/adm_core.h\"\n")))
          (_c (write-file (p "core.swift") (cat (core-swift) (core-rest-swift))))
-         (_d (write-file (p "driver.swift") (cat (driver-calls) (driver-ends)))))
-    (cond ((fx> (step "swiftc core" (list swiftc "-parse-as-library" "-swift-version" "6" "-module-name" "StandInCore"
+         (_d (write-file (p "driver.swift") (cat (driver-calls) (driver-ends) (wire-fixture) (wire-checks)))))
+    (cond ((fx> (step "compile native codec"
+                  (list (sh/path-join root "build/alien") "--target" target "-O2" "--allow-static-mut" "--allow-crc32"
+                        "--verify-ir" "--file" (sh/path-join core "adm_codec_s.als") "--out-obj" (p "codec.o")) "") 0) 1)
+          ((fx> (step "swiftc core" (list swiftc "-parse-as-library" "-swift-version" "6" "-module-name" "StandInCore"
                                           "-import-objc-header" (p "core.h") "-emit-object" (p "core.swift") "-o" (p "core.o")) "") 0) 1)
           ((fx> (step "swiftc AlienDBMobile"
                   (append (list swiftc "-parse-as-library" "-swift-version" "6" "-module-name" "AlienDBMobile" "-I" wd)
-                          (append srcs (list (p "driver.swift") (p "core.o") "-o" (p "driver")))) "") 0) 1)
+                          (append srcs (list (p "driver.swift") (p "core.o") (p "codec.o") "-o" (p "driver")))) "") 0) 1)
           (t (step "driver" (list (p "driver")) "SWIFT_HOST_OK")))))
 
 ;; True for Swift 6.3 and newer, the first with `@c @implementation`. The version follows "Swift version ".
@@ -428,13 +590,23 @@ func races() async throws {
 (def- checkout () -> str (!fs-ro !exec)
   (let ((script (sh/getenv "ALIEN_SCRIPT_PATH"))) (if (null script) "." (sh/path-join (sh/dirname script) "../../.."))))
 
+;; Match the native leaf object to the host Swift compiler.
+(def- host-target () -> (? str) (!fs-ro !exec)
+  (let ((host (s/trim (at (sh/exec-cmd (list "uname" "-sm") "") 1))))
+    (cond ((equal host "Linux x86_64") "x86-64-linux")
+          ((equal host "Linux aarch64") "aarch64-linux")
+          ((equal host "Darwin arm64") "aarch64-apple-darwin")
+          (t nil))))
+
 ;; Entry point. Prints 0 when every check holds.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
-  (let ((swiftc (sh/which "swiftc")) (root (sh/realpath (checkout))))
+  (let ((swiftc (sh/which "swiftc")) (root (sh/realpath (checkout))) (target (host-target)))
     (cond ((null root) (progn (print-err "[FAIL] swift_host_test: no checkout above this script") (print 1) 1))
           ((or (null swiftc) (not (new-swift-p swiftc)))
            (progn (print "[SKIP] swift_host_test: swiftc 6.3 or newer not found") (print 0) 0))
-          (t (let ((bad (sh/with-temp-dir "dbm-swift-host" (lambda ((wd str)) (run root wd swiftc)))))
+          ((null target)
+           (progn (print "[SKIP] swift_host_test: no native codec target for this host") (print 0) 0))
+          (t (let ((bad (sh/with-temp-dir "dbm-swift-host" (lambda ((wd str)) (run root wd swiftc target)))))
                (if (fx= bad 0) (print "[PASS] swift_host_test: opens, request slices, observers, failed and concurrent shutdowns") 0)
                (print bad)
                bad)))))

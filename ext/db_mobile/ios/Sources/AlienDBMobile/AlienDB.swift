@@ -93,119 +93,19 @@ public indirect enum ADMQValue: Sendable, Equatable {
     case list([ADMQValue])
 
     /// Maximum nesting depth permitted by ADMQ v1 (body is level 1).
-    public static let maxDepth = 8
+    public static let maxDepth = AlienDBCodec.maxDepth
     /// Maximum items permitted in an ADMQ v1 list.
-    public static let maxListItems = 65_536
+    public static let maxListItems = AlienDBCodec.maxListItems
 
     /// Encode an ADMQ v1 request envelope (magic, version, length, opcode, body, CRC32C).
     public static func encodeRequest(opCode: UInt32, body: ADMQValue) throws -> Data {
-        var payload = Data()
-        payload.reserveCapacity(64)
-        // Header placeholder: 16 bytes (magic "ADMQ", version=1, total_len, opcode).
-        payload.append(contentsOf: [0x41, 0x44, 0x4D, 0x51])
-        appendLE32(&payload, 1)
-        appendLE32(&payload, 0)
-        appendLE32(&payload, opCode)
-        try encodeValue(body, depth: 1, into: &payload)
-        let totalLen = payload.count + 4
-        guard totalLen <= AlienDB.maxRequestBytes else {
-            throw AlienDBError.requestTooLarge(totalLen)
-        }
-        writeLE32(&payload, at: 8, value: UInt32(totalLen))
-        let crc = crc32c(payload)
-        appendLE32(&payload, crc)
-        return payload
-    }
-
-    private static func encodeValue(_ val: ADMQValue, depth: Int, into out: inout Data) throws {
-        guard depth <= maxDepth else {
-            throw AlienDBError.nestingTooDeep
-        }
-        switch val {
-        case .null:
-            out.append(0)
-        case let .bool(flag):
-            out.append(flag ? 2 : 1)
-        case let .int64(num):
-            let checked = try AlienDBIntegerLimits.validate(num)
-            out.append(3)
-            appendLE64(&out, UInt64(bitPattern: checked))
-        case let .double(dbl):
-            guard dbl.isFinite else {
-                throw AlienDBError.nonFiniteDouble
-            }
-            let canonical = (dbl == 0.0) ? 0.0 : dbl
-            out.append(4)
-            appendLE64(&out, canonical.bitPattern)
-        case let .string(str):
-            let utf8 = Array(str.utf8)
-            guard utf8.count <= AlienDB.maxRequestBytes else {
-                throw AlienDBError.requestTooLarge(utf8.count)
-            }
-            out.append(5)
-            appendLE32(&out, UInt32(utf8.count))
-            out.append(contentsOf: utf8)
-        case let .bytes(raw):
-            guard raw.count <= AlienDB.maxRequestBytes else {
-                throw AlienDBError.requestTooLarge(raw.count)
-            }
-            out.append(6)
-            appendLE32(&out, UInt32(raw.count))
-            out.append(raw)
-        case let .list(items):
-            guard items.count <= maxListItems else {
-                throw AlienDBError.badArg
-            }
-            out.append(7)
-            appendLE32(&out, UInt32(items.count))
-            for item in items {
-                try encodeValue(item, depth: depth + 1, into: &out)
-            }
-        }
-    }
-
-    private static func appendLE32(_ out: inout Data, _ v: UInt32) {
-        var le = v.littleEndian
-        withUnsafeBytes(of: &le) { out.append(contentsOf: $0) }
-    }
-
-    private static func writeLE32(_ out: inout Data, at offset: Int, value: UInt32) {
-        var le = value.littleEndian
-        withUnsafeBytes(of: &le) { bytes in
-            out.replaceSubrange(offset..<(offset + 4), with: bytes)
-        }
-    }
-
-    private static func appendLE64(_ out: inout Data, _ v: UInt64) {
-        var le = v.littleEndian
-        withUnsafeBytes(of: &le) { out.append(contentsOf: $0) }
-    }
-
-    private static func crc32c(_ data: Data) -> UInt32 {
-        var crc: UInt32 = 0xFFFF_FFFF
-        for byte in data {
-            crc ^= UInt32(byte)
-            for _ in 0..<8 {
-                if (crc & 1) != 0 {
-                    crc = (crc >> 1) ^ 0x82F6_3B78
-                } else {
-                    crc >>= 1
-                }
-            }
-        }
-        return crc ^ 0xFFFF_FFFF
+        try AlienDBCodec.encodeLegacyRequest(opCode: opCode, body: body)
     }
 }
 
 /// Thread-confined Swift actor owning an AlienDB Mobile native shell and database handle.
 /// All native operations execute on a dedicated single-pthread SerialExecutor so OS-thread handles never hop.
 public actor AlienDB {
-    /// Maximum ADMQ request payload size (16 MiB, design section 5.5).
-    public static let maxRequestBytes = 16 * 1024 * 1024
-
-    /// Maximum ADMR response payload size (4 MiB, design section 5.5).
-    public static let maxResponseBytes = 4 * 1024 * 1024
-
     /// Maximum inline vector snapshot export payload returned by `saveVectorIndex` (4,194,274 B;
     /// ADM_ADMR_MAX_BYTES = 4,194,304 minus 30 B ADMR framing + single-bytes list overhead).
     public static let maxInlineVectorExportBytes = maxResponseBytes - 30
@@ -930,37 +830,8 @@ public actor AlienDB {
         guard !request.isEmpty && request.count <= Self.maxRequestBytes else {
             throw AlienDBError.requestTooLarge(request.count)
         }
-        if request.count >= 16 {
-            // A Data slice keeps the indices of its parent, so copy the inspected prefix to index it from 0.
-            let request = [UInt8](request.prefix(30))
-            let op: UInt32 =
-                UInt32(request[12])
-                | (UInt32(request[13]) << 8)
-                | (UInt32(request[14]) << 16)
-                | (UInt32(request[15]) << 24)
-            if op == 16 || (op >= 48 && op <= 51) || (op >= 64 && op <= 69) {
-                throw AlienDBError.badArg
-            }
-            if op == 70 && request.count >= 30
-                && request[0] == 0x41 && request[1] == 0x44 && request[2] == 0x4D && request[3] == 0x51
-                && request[16] == 7
-                && (UInt32(request[17]) | (UInt32(request[18]) << 8)
-                    | (UInt32(request[19]) << 16) | (UInt32(request[20]) << 24)) >= 1
-                && request[21] == 3
-            {
-                let act: UInt64 =
-                    UInt64(request[22])
-                    | (UInt64(request[23]) << 8)
-                    | (UInt64(request[24]) << 16)
-                    | (UInt64(request[25]) << 24)
-                    | (UInt64(request[26]) << 32)
-                    | (UInt64(request[27]) << 40)
-                    | (UInt64(request[28]) << 48)
-                    | (UInt64(request[29]) << 56)
-                if act == 1 || act == 2 {
-                    throw AlienDBError.badArg
-                }
-            }
+        guard !AlienDBCodec.requiresDurableExecution(request) else {
+            throw AlienDBError.badArg
         }
 
         ensureResponseBuffer()
@@ -1746,18 +1617,9 @@ public actor AlienDB {
     }
 
     private func validateDatabaseName(_ name: String) throws {
-        let utf8 = Array(name.utf8)
-        guard !utf8.isEmpty && utf8.count <= Self.maxDatabaseNameBytes else {
+        // C strings end at NUL, so reject a NUL anywhere in the original Swift string.
+        guard !name.utf8.contains(0), name.withCString({ adm_raw_name_valid($0) }) else {
             throw AlienDBError.badArg
-        }
-        for b in utf8 {
-            let ok = (b >= 48 && b <= 57)
-                || (b >= 65 && b <= 90)
-                || (b >= 97 && b <= 122)
-                || b == 45 || b == 95
-            if !ok {
-                throw AlienDBError.badArg
-            }
         }
     }
 }
