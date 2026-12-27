@@ -63,15 +63,29 @@
       (let* ((x (f64-vec-ref d u)) (a (if (f64= x 0.0) 0.0 (f64/ 1.0 (f64sqrt x)))))
         (inv-sqrt d (fx+ u 1) n (put out u a)))))
 
+  ;; Private helper for already-validated AnalyticsGraph (never exported).
+  (def- row-weight-s ((w f64-vec) (p i64) (end i64) (s f64)) -> f64
+    (if (fx>= p end) s (row-weight-s w (fx+ p 1) end (f64+ s (f64-vec-ref w p)))))
+
+  (def- strengths-s ((off i32-vec) (w f64-vec) (n i64) (u i64) (d !f64-vec)) -> f64-vec
+    (if (fx>= u n) d
+      (let* ((lo (i32-vec-ref off u)) (hi (i32-vec-ref off (fx+ u 1)))
+             (s (if (fx= (len w) 0) (f64 (fx- hi lo)) (row-weight-s w lo hi 0.0))))
+        (strengths-s off w n (fx+ u 1) (put d u s)))))
+
+  (def- strengths-checked ((g g/AnalyticsGraph)) -> f64-vec
+    (let ((off (g/graph-offsets g)))
+      (strengths-s off (g/graph-weights g) (fx- (len off) 1) 0 (f64-vec-make (fx- (len off) 1) 0.0))))
+
   ;; Materializes strengths and inverse square-root degrees for pure sequential spectral kernels (zero pool linkage).
   (def- kernel-seq ((g g/AnalyticsGraph) (n i64)) -> Kernel
-    (let ((d (g/graph-strengths g)))
+    (let ((d (strengths-checked g)))
       (make-kernel (g/graph-offsets g) (g/graph-neighbors g) (g/graph-weights g) d (inv-sqrt d 0 n (f64-vec-make n 0.0)) n (vec))))
 
   ;; Materializes strengths and nnz-balanced parallel strips (when m >= 65,536, n >= 2,048) for -par spectral kernels.
   (def- kernel-par ((g g/AnalyticsGraph) (n i64)) -> Kernel
     (let* ((off (g/graph-offsets g)) (adj (g/graph-neighbors g)) (m (len adj))
-           (d (g/graph-strengths g))
+           (d (strengths-checked g))
            (nb (if (fx>= m 524288) 16 8))
            (rgs0 (if (and (fx>= m 65536) (fx>= n 2048)) (make-nnz-ranges off n nb) (vec)))
            (rgs (if (fx>= (len rgs0) 4) rgs0 (vec))))
@@ -181,6 +195,13 @@
     (if (fx>= u n) sum
       (dot-b (f64+ sum (f64* (f64-vec-ref a u) (f64-vec-ref b u))) a b (fx+ u 1) n)))
 
+  ;; Rayleigh quotient (a.v) / (v.v) in one pass. Each sum keeps the exact left-to-right order
+  ;; of the two dot products it replaces, so the quotient is bit-identical.
+  (def- rayleigh ((av f64) (vv f64) (a &f64-vec) (v &f64-vec) (u i64) (n i64)) -> f64
+    (if (fx>= u n) (f64/ av vv)
+      (let ((x (f64-vec-ref v u)))
+        (rayleigh (f64+ av (f64* (f64-vec-ref a u) x)) (f64+ vv (f64* x x)) a v (fx+ u 1) n))))
+
   ;; @opt-hot Normalizes src into dst in place without allocating a fresh vector each power iteration (4-GP BCE + PWF).
   (def- scale-into ((dst !f64-vec) (c f64) (src &f64-vec) (u i64) (n i64)) -> !f64-vec
     (if (fx>= u n) dst (scale-into (f64-vec-set dst u (f64* c (f64-vec-ref src u))) c src (fx+ u 1) n)))
@@ -252,7 +273,7 @@
         (let* (((v1 !f64-vec) (scale-into v (f64/ 1.0 norm) x 0 n))
                ((t1 !f64-vec) (scale-inv-a tmp (kernel-inv k) v1 0 n))
                ((nxt !f64-vec) (shifted-into k v1 n t1 x))
-               (rho (f64/ (dot-b 0.0 nxt v1 0 n) (dot-b 0.0 v1 v1 0 n)))
+               (rho (rayleigh 0.0 0.0 nxt v1 0 n))
                ((proj !f64-vec) (if (fx= count 0) nxt
                                   (orthogonalize-u basis 0 count n (orthogonalize-u basis 0 count n nxt))))
                (err (residual 0.0 rho v1 proj 0 n)) (lam (f64* 2.0 (f64- 1.0 rho))))
@@ -268,7 +289,7 @@
         (let* ((v1 (scale-into (f64-vec-make n 0.0) (f64/ 1.0 norm) x 0 n))
                (t1 (scale-inv-a (f64-vec-make n 0.0) (kernel-inv k) v1 0 n))
                ((nxt !f64-vec) (shifted-par! k t1 v1 x))
-               (rho (f64/ (dot-b 0.0 nxt v1 0 n) (dot-b 0.0 v1 v1 0 n)))
+               (rho (rayleigh 0.0 0.0 nxt v1 0 n))
                ((proj !f64-vec) (if (fx= count 0) nxt
                                   (orthogonalize-u basis 0 count n (orthogonalize-u basis 0 count n nxt))))
                (err (residual 0.0 rho v1 proj 0 n)) (lam (f64* 2.0 (f64- 1.0 rho))))
@@ -541,11 +562,12 @@
           ((fx= n 1) (* base out))
           (t (power-two (fxshr n 1) (* base base) (if (fx= (fxand n 1) 0) out (* base out))))))
 
-  ;; Checked positive weights above 1e-100 are integral in units of 2^-400.
+  ;; Checked positive weights above 1e-100 are integral in units of 2^-400. Raw u64 ops split
+  ;; the IEEE-754 fields, so no arc in a sweep pays for a BigInt division.
   (def- exact-weight ((w f64-vec) (p i64)) -> int
     (if (fx= (len w) 0) 1
-      (let* ((bits (f64->bits (f64-vec-ref w p))) (e (/ bits 4503599627370496))
-             (fraction (mod bits 4503599627370496))
+      (let* ((bits (f64->bits (f64-vec-ref w p))) (e (u64->i64 (u64-shr bits 52)))
+             (fraction (u64-and bits 4503599627370495))
              (shift (if (fixnump e) (fx- e 675) 0)))
         (* (+ 4503599627370496 fraction) (power-two shift 2 1)))))
 

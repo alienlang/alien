@@ -465,15 +465,14 @@
   (def- init-dist ((m !i64-vec) (i i64) (end i64)) -> !i64-vec
     (if (fx>= i end) m (init-dist (put m i (graph-infinity)) (fx+ i 1) end)))
 
-  ;; Copies interleaved 32-bit BFS distances src[2*i] into public 64-bit vector, mapping -1 sentinel to graph-infinity.
-  (def- copy-bfs-dist ((src &i32-vec) (dst !i64-vec) (i i64) (n i64) (inf i64)) -> !i64-vec
-    (if (fx>= i n) dst
-      (let ((d (i32-vec-ref src (fxshl i 1))))
-        (copy-bfs-dist src (i64-vec-set dst i (if (fx< d 0) inf d)) (fx+ i 1) n inf))))
-
-  ;; Copies interleaved 32-bit BFS parents src[2*i + 1] into public 64-bit vector.
-  (def- copy-bfs-par ((src &i32-vec) (n i64) (dst !i64-vec) (i i64)) -> !i64-vec
-    (if (fx>= i n) dst (copy-bfs-par src n (i64-vec-set dst i (i32-vec-ref src (fx+ (fxshl i 1) 1))) (fx+ i 1))))
+  ;; Splits interleaved 32-bit (distance, parent) pairs into the two public 64-bit vectors in
+  ;; one pass, mapping the caller's unreached sentinel to graph-infinity.
+  (def- copy-aos-paths ((src &i32-vec) (dist !i64-vec) (par !i64-vec) (i i64) (n i64) (sent i64))
+    -> (values i64-vec i64-vec)
+    (if (fx>= i n) (values dist par)
+      (let* ((i2 (fxshl i 1)) (d (i32-vec-ref src i2)))
+        (copy-aos-paths src (i64-vec-set dist i (if (fx= d sent) (graph-infinity) d))
+          (i64-vec-set par i (i32-vec-ref src (fx+ i2 1))) (fx+ i 1) n sent))))
 
   ;; 6-GP-param #505-BCE BFS edge scan over 32-bit CSR with 2-int AoS (dist, parent) at m[2*v..2*v+1] (1 cache line/vertex).
   (def- bfs-edges ((m !i32-vec) (to &i32-vec) (i i64) (end i64) (un i64) (nt i64)) -> !i32-vec
@@ -488,9 +487,10 @@
           (bfs-edges m to (fx+ i 1) end un nt)))))
 
   ;; 5-GP-param BFS queue driver over compact 32-bit CSR (0..2n AoS (dist,par), 2n..3n queue, 3n tail; ht=(head<<18)|tail).
+  ;; It stops once the queue holds every vertex, since discovery has fixed each distance and parent.
   (def- bfs-q ((m !i32-vec) (off &i32-vec) (to &i32-vec) (n i64) (ht i64)) -> !i32-vec
     (let ((head (fxshr ht 18)) (tail (fxand ht 262143)))
-      (if (fx= head tail) m
+      (if (or (fx= head tail) (fx= tail n)) m
         (let* ((u (i32-vec-ref m (fx+ (fxshl n 1) head)))
                (s (i32-vec-ref off u)) (e (i32-vec-ref off (fx+ u 1))))
           (if (fx>= s e)
@@ -575,8 +575,9 @@
         (t (let* ((n (graph-n g)) (src (int source))
                   ((m !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-make (fx+ (fx* 3 n) 1) -1) (fxshl src 1) 0) (fxshl n 1) src))
                   (done (bfs-q m off to n 1)))
-             (res/Ok (make-paths src (copy-bfs-dist done (i64-vec-make n 0) 0 n (graph-infinity))
-                       (copy-bfs-par done n (i64-vec-make n 0) 0))))))))
+             (bind ((dist i64-vec) (par i64-vec))
+               (copy-aos-paths done (i64-vec-make n 0) (i64-vec-make n 0) 0 n -1)
+               (res/Ok (make-paths src dist par))))))))
 
   ;; ---- 32-bit Hierarchical-Bitmap Dial Dijkstra (max_w <= 2047) + Indexed Binary-Heap Wide Fallback ----
 
@@ -695,21 +696,19 @@
           ((and (fixnump w) (fx>= w 0) (fx<= w 2047)) (weights-dijk-s ws (fx+ i 1) arcs wide))
           ((and (fixnump w) (fx> w 2047) (fx<= w 1099511627776)) (weights-dijk-s ws (fx+ i 1) arcs 1))
           (t -1)))))
-  ;; Validates Dijkstra weights ws[0..arcs) in [0, 1e12]; returns -1 invalid/neg, 0 all <= 2047 (Dial), 1 wide.
+  ;; Validates Dijkstra weights ws[i..arcs) in [0, 1e12]; returns -1 invalid/neg, 0 all <= 2047
+  ;; (Dial), 1 wide. Finding one wide weight used to drop the whole remaining scan to scalar
+  ;; code, so the scan now resumes the 4x mask check after each chunk that needs a closer look,
+  ;; widening the mask once a wide weight is known.
   (def- weights-dijk-scan ((ws &i64-vec) (i i64) (arcs i64) (wide i64)) -> i64
-    (weights-dijk-s ws (i64-mask-zero-u4 ws i (fxand arcs -4) -2048) arcs 0))
+    (let* ((end4 (fxand arcs -4))
+           (j (i64-mask-zero-u4 ws i end4 (if (fx= wide 0) -2048 -1099511627776))))
+      (if (fx>= j end4) (weights-dijk-s ws j arcs wide)
+        (let ((r (weights-dijk-s ws j (fx+ j 4) wide)))
+          (if (fx< r 0) -1 (weights-dijk-scan ws (fx+ j 4) arcs r))))))
   ;; Initializes 2-int AoS Dial distances st[2*i] = 2147483647 (parent stays -1).
   (def- init-dial-aos ((st !i32-vec) (i i64) (end i64)) -> !i32-vec
     (if (fx>= i end) st (init-dial-aos (i32-vec-set st i 2147483647) (fx+ i 2) end)))
-  ;; Copies 2-int AoS Dial distances src[2*i] into public 64-bit vector, mapping 2147483647 sentinel to graph-infinity.
-  (def- copy-dial-dist ((src &i32-vec) (dst !i64-vec) (i i64) (n i64) (inf i64)) -> !i64-vec
-    (if (fx>= i n) dst
-      (let ((d (i32-vec-ref src (fxshl i 1))))
-        (copy-dial-dist src (i64-vec-set dst i (if (fx= d 2147483647) inf d)) (fx+ i 1) n inf))))
-  ;; Copies 2-int AoS Dial parents src[2*i + 1] into public 64-bit vector.
-  (def- copy-dial-par ((src &i32-vec) (dst !i64-vec) (i i64) (n i64)) -> !i64-vec
-    (if (fx>= i n) dst (copy-dial-par src (i64-vec-set dst i (i32-vec-ref src (fx+ (fxshl i 1) 1))) (fx+ i 1) n)))
-
   ;; Lexicographic (distance, vertex) comparator for general 64-bit-weight Dijkstra heap.
   (def- wide-lt ((m &i64-vec) (a i64) (b i64)) -> bool
     (let ((da (i64-vec-ref m a)) (db (i64-vec-ref m b)))
@@ -785,8 +784,9 @@
                               ((st !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set st (fxshl src 1) 0) b0 src)
                                                sz-idx 1) (fx+ bm 129) pool0) (fx- tot 1) n2))
                               (done (dial-run st off to ws n 0)))
-                         (res/Ok (make-paths src (copy-dial-dist done (i64-vec-make n 0) 0 n (graph-infinity))
-                                   (copy-dial-par done (i64-vec-make n 0) 0 n)))))
+                         (bind ((dist i64-vec) (par i64-vec))
+                           (copy-aos-paths done (i64-vec-make n 0) (i64-vec-make n 0) 0 n 2147483647)
+                           (res/Ok (make-paths src dist par)))))
                       (t (res/Ok (wide-run off to ws n src))))))))))))
 
   ;; Snapshot only the active frontier so each round extends paths by at most one edge.

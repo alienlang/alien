@@ -72,13 +72,11 @@
   ;; Carries the checked policy into downstream solvers.
   (def graph-limits ((g AnalyticsGraph)) -> GraphAnalyticsLimits (analyticsgraph-limits g))
 
-  ;; Verifies endpoints and positive finite weights before allocating CSR.
+  ;; Checks edge columns before construction. Endpoints go through the same SIMD range mask as
+  ;; CSR validation, and weights keep their own positive finite scan.
   (def- edges-ok? ((src i32-vec) (dst i32-vec) (w f64-vec) (n i64) (p i64) (m i64) (weighted bool)) -> bool
-    (if (fx>= p m) t
-      (let ((u (i32-vec-ref src p)) (v (i32-vec-ref dst p)) (x (if weighted (f64-vec-ref w p) 1.0)))
-        (and (fx>= u 0) (fx< u n) (fx>= v 0) (fx< v n)
-             (f64< 1e-100 x) (f64< x 1e100)
-             (edges-ok? src dst w n (fx+ p 1) m weighted)))))
+    (and (arcs-dir-unit-ok? src n p m) (arcs-dir-unit-ok? dst n p m)
+         (or (not weighted) (weights-ok? w p m))))
 
   ;; Counts stored arcs per row.
   (def- degrees ((src i32-vec) (dst i32-vec) (both bool) (p i64) (m i64) (d !i32-vec)) -> !i32-vec
@@ -153,19 +151,35 @@
       (let ((x (i32-vec-ref off u)))
         (and (fx>= x prev) (fx<= x m) (offsets-ok? off n m (fx+ u 1) x)))))
 
-  ;; Checks directed unweighted endpoints in a single BCE-eligible scan.
+  ;; Verifies i32-vec[i..hi) all lie in [0, nc1] via one SIMD bitmask plus u8-vec-sum per chunk
+  ;; (chunked at 262144 lanes, the same check the packed graph builder uses).
+  (def- i32-range-mask? ((a i32-vec) (i i64) (hi i64) (nc1 i64)) -> bool
+    (if (fx>= i hi) t
+      (let* ((e (if (fx< (fx+ i 266240) hi) (fx+ i 262144) hi)) (cnt (fx- e i))
+             (m (i32-vec-mask-range a i e 0 nc1)) (nb (fxshr cnt 3)) (rem (fxand cnt 7))
+             (want (fx+ (fx* nb 255) (if (fx= rem 0) 0 (fx- (fxshl 1 rem) 1)))))
+        (and (fx= (u8-vec-sum m) want) (i32-range-mask? a e hi nc1)))))
+
+  ;; Checks directed unweighted endpoints, using the SIMD range mask once the arc list is long
+  ;; enough to pay for its scratch byte per eight arcs.
   (def- arcs-dir-unit-ok? ((a i32-vec) (n i64) (p i64) (m i64)) -> bool
-    (if (fx>= p m) t
-      (let ((v (i32-vec-ref a p)))
-        (and (fx>= v 0) (fx< v n) (arcs-dir-unit-ok? a n (fx+ p 1) m)))))
+    (cond
+      ((fx>= p m) t)
+      ((and (fx= p 0) (fx>= m 4096) (fx> n 0)) (i32-range-mask? a 0 m (fx- n 1)))
+      (t (let ((v (i32-vec-ref a p)))
+           (and (fx>= v 0) (fx< v n) (arcs-dir-unit-ok? a n (fx+ p 1) m))))))
 
-  ;; Checks directed weighted endpoints and positive finite bounds in one scan.
+  ;; Checks the positive finite weight bounds alone, so endpoints can use the SIMD range mask.
+  (def- weights-ok? ((w f64-vec) (p i64) (m i64)) -> bool
+    (if (fx>= p m) t
+      (let ((x (f64-vec-ref w p)))
+        (and (f64< 1e-100 x) (f64< x 1e100) (weights-ok? w (fx+ p 1) m)))))
+
+  ;; Checks directed weighted endpoints and positive finite bounds.
   (def- arcs-dir-w-ok? ((a i32-vec) (w f64-vec) (n i64) (p i64) (m i64)) -> bool
-    (if (fx>= p m) t
-      (let ((v (i32-vec-ref a p)) (x (f64-vec-ref w p)))
-        (and (fx>= v 0) (fx< v n) (f64< 1e-100 x) (f64< x 1e100) (arcs-dir-w-ok? a w n (fx+ p 1) m)))))
+    (and (arcs-dir-unit-ok? a n p m) (weights-ok? w p m)))
 
-  ;; 6-GP-param Loop-BCE leaf loop-free row validator for deg >= 4 (hoists a[p] & mates[p] bounds checks + lengths out of the row!).
+  ;; 6-GP-param Loop-BCE leaf loop-free row validator (hoists a[p] & mates[p] bounds checks + lengths out of the row!).
   (def- check-row-lf ((off i32-vec) (a i32-vec) (mates i32-vec) (p i64) (end i64) (u i64)) -> bool
     (if (fx>= p end) t
       (let ((q (i32-vec-ref mates p)) (v (i32-vec-ref a p)))
@@ -174,26 +188,14 @@
              (fx= (fxor (fxxor (i32-vec-ref a q) u) (fxxor (i32-vec-ref mates q) p)) 0)
              (check-row-lf off a mates (fx+ p 1) end u)))))
 
-  ;; Row-dispatching 6-GP-param loop-free validator across all rows u=0..n-1 (uses Loop-BCE check-row-lf on deg >= 4 rows!).
-  ;; Returns 1 if all arcs [p..m) are valid and loop-free, else -(u+1) so caller validates row u via check-row-unit and resumes.
+  ;; Row-dispatching loop-free validator across all rows u=0..n-1.
+  ;; Returns 1 if all arcs are valid and loop-free, else -(u+1) so caller validates row u via check-row-unit and resumes.
   (def- arcs-undir-unit-flat ((off i32-vec) (a i32-vec) (mates i32-vec) (p i64) (end i64) (u i64)) -> i64
-    (cond
-      ((fx>= (fx- end p) 4)
-       (if (check-row-lf off a mates p end u)
-         (let ((u1 (fx+ u 1)))
-           (if (fx>= u1 (fx- (len off) 1)) 1
-             (arcs-undir-unit-flat off a mates end (i32-vec-ref off (fx+ u1 1)) u1)))
-         (fx- -1 u)))
-      ((fx< p end)
-       (let ((q (i32-vec-ref mates p)) (v (i32-vec-ref a p)))
-         (if (and (fx>= v 0) (fx< v (fx- (len off) 1)) (not (fx= v u))
-                  (fx>= q (i32-vec-ref off v)) (fx< q (i32-vec-ref off (fx+ v 1)))
-                  (fx= (fxor (fxxor (i32-vec-ref a q) u) (fxxor (i32-vec-ref mates q) p)) 0))
-           (arcs-undir-unit-flat off a mates (fx+ p 1) end u)
-           (fx- -1 u))))
-      (t (let ((u1 (fx+ u 1)))
-           (if (fx>= u1 (fx- (len off) 1)) 1
-             (arcs-undir-unit-flat off a mates end (i32-vec-ref off (fx+ u1 1)) u1))))))
+    (if (check-row-lf off a mates p end u)
+      (let ((u1 (fx+ u 1)))
+        (if (fx>= u1 (fx- (len off) 1)) 1
+          (arcs-undir-unit-flat off a mates end (i32-vec-ref off (fx+ u1 1)) u1)))
+      (fx- -1 u)))
 
   ;; General fallback row validator allowing self-loops (v == u, q != p); returns row self-loop count c >= 0 or -1 on error.
   (def- check-row-unit ((off i32-vec) (a i32-vec) (mates i32-vec) (p i64) (end i64) (uc i64)) -> i64
@@ -358,7 +360,7 @@
            (if (fx>= u1 n) (fx= bal 0)
              (arcs-undir-w-ok? off a w mates n u1 end (i32-vec-ref off (fx+ u1 1)) bal))))))
 
-  ;; Checks lane domains and the reciprocal witness in linear time and no scratch allocation.
+  ;; Checks lane domains and the reciprocal witness in linear time.
   (def- arcs-ok? ((off i32-vec) (a i32-vec) (w f64-vec) (mates i32-vec) (n i64) (both bool)) -> bool
     (let ((m (len a)) (unit (fx= (len w) 0)))
       (cond ((fx= m 0) t)
@@ -878,10 +880,12 @@
         (r/Ok (make-clustering a (if (fx= w 0) 0.0 (f64/ (f64 (* 3 (triangles-total tri))) (f64 w))))))))
 
   ;; Returns the local coefficients and global transitivity, with zero for no wedges (pure sequential).
+  ;; It goes through graph-triangles, whose fused validator and orienter the generic checked path
+  ;; would otherwise repeat, and whose errors are the ones this API already returned.
   (def (graph-clustering a) ((raw a)) -> (r/Result Clustering str)
-    (match (graph-validate raw)
+    (match (graph-triangles raw)
       ((r/Err e) (r/Err e))
-      ((r/Ok g) (match (triangles-checked-seq g) ((r/Err e) (r/Err e)) ((r/Ok tri) (clustering-from-tri g tri))))))
+      ((r/Ok tri) (clustering-from-tri (narrow raw) tri))))
 
   ;; Parallel pmap-vec local clustering and global transitivity (100% bit-exact with graph-clustering).
   (def (graph-clustering-par a) ((raw a)) -> (r/Result Clustering str)

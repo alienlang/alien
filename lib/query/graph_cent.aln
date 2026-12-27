@@ -174,20 +174,24 @@
              (rank-unit-range (rank-unit-row out (div-deg (f64* alpha (f64-vec-ref cur u)) deg) adj lo hi)
                alpha off adj cur (fx+ u 1) end))))))
 
-  ;; Fused weighted push scatter preserving exact CSR addition order (self-tail-recursive, O(1) stack on Wasm32).
-  (def- rank-w-scatter ((out !f64-vec) (scale f64) (alpha f64) (off i32-vec) (adj i32-vec) (w f64-vec) (d f64-vec)
-                        (cur &f64-vec) (u i64) (n i64) (p i64) (end i64)) -> !f64-vec
-    (cond
-      ((fx< p end)
-       (let ((v (i32-vec-ref adj p)))
-         (rank-w-scatter (f64-vec-set out v (f64+ (f64-vec-ref out v) (f64* scale (f64-vec-ref w p))))
-           scale alpha off adj w d cur u n (fx+ p 1) end)))
-      ((fx>= u n) out)
-      (t (let ((hi (i32-vec-ref off (fx+ u 1))))
-           (if (fx= end hi)
-             (rank-w-scatter out scale alpha off adj w d cur (fx+ u 1) n end hi)
-             (rank-w-scatter out (f64/ (f64* alpha (f64-vec-ref cur u)) (f64-vec-ref d u))
-               alpha off adj w d cur (fx+ u 1) n end hi))))))
+  ;; Scatters one weighted row into out in stored arc order. Keeping the row in its own small
+  ;; loop leaves the offsets, strengths and current scores out of the inner register set.
+  (def- rank-w-row ((out !f64-vec) (scale f64) (adj i32-vec) (w f64-vec) (p i64) (end i64)) -> !f64-vec
+    (if (fx>= p end) out
+      (let ((v (i32-vec-ref adj p)))
+        (rank-w-row (f64-vec-set out v (f64+ (f64-vec-ref out v) (f64* scale (f64-vec-ref w p))))
+          scale adj w (fx+ p 1) end))))
+
+  ;; Weighted push scatter preserving exact CSR addition order (self-tail-recursive, O(1) stack).
+  (def- rank-w-scatter ((out !f64-vec) (alpha f64) (off i32-vec) (adj i32-vec) (w f64-vec) (d f64-vec)
+                        (cur &f64-vec) (u i64) (n i64) (lo i64)) -> !f64-vec
+    (if (fx>= u n) out
+      (let ((hi (i32-vec-ref off (fx+ u 1))))
+        (if (fx= lo hi)
+          (rank-w-scatter out alpha off adj w d cur (fx+ u 1) n hi)
+          (rank-w-scatter
+            (rank-w-row out (f64/ (f64* alpha (f64-vec-ref cur u)) (f64-vec-ref d u)) adj w lo hi)
+            alpha off adj w d cur (fx+ u 1) n hi)))))
 
   ;; Sums dangling mass from a borrowed vector in exact Kahan order (self-tail-recursive).
   (def- dangling-b ((sum f64) (err f64) (ids i32-vec) (a &f64-vec) (i i64) (m i64)) -> f64
@@ -518,8 +522,8 @@
                     (rank-deg8-fast o1 (f64* alpha 0.125) adj cur dlo dhi (rankctx-deg8-delta ctx)))
                   o1)))
           (if (fx< dhi n) (rank-unit-range o2 alpha off adj cur dhi n) o2))
-        (rank-w-scatter seed 0.0 alpha (rankctx-off ctx) (rankctx-adj ctx)
-          (rankctx-w ctx) (rankctx-d ctx) cur 0 n 0 0))))
+        (rank-w-scatter seed alpha (rankctx-off ctx) (rankctx-adj ctx)
+          (rankctx-w ctx) (rankctx-d ctx) cur 0 n 0))))
 
   ;; Executes one parallel PageRank step returning raw worker strips directly (zero tb copy, zero serial concat!).
   (def- rank-step-strips-par ((ctx RankCtx) (n i64) (base f64) (scl f64-vec)) -> (vec f64-vec)
@@ -693,6 +697,20 @@
     (match (g/graph-validate raw) ((r/Err e) (r/Err e)) ((r/Ok g) (ppr-checked-par g preferences damping tol steps nil))))
 
   ;; Validates PageRank/PPR inputs and constructs base sequential RankCtx (shared by seq & par, zero pool linkage).
+  ;; Private helper for already-validated AnalyticsGraph (never exported).
+  (def- row-weight-c ((w f64-vec) (p i64) (end i64) (s f64)) -> f64
+    (if (fx>= p end) s (row-weight-c w (fx+ p 1) end (f64+ s (f64-vec-ref w p)))))
+
+  (def- strengths-c ((off i32-vec) (w f64-vec) (n i64) (u i64) (d !f64-vec)) -> f64-vec
+    (if (fx>= u n) d
+      (let* ((lo (i32-vec-ref off u)) (hi (i32-vec-ref off (fx+ u 1)))
+             (s (if (fx= (len w) 0) (f64 (fx- hi lo)) (row-weight-c w lo hi 0.0))))
+        (strengths-c off w n (fx+ u 1) (put d u s)))))
+
+  (def- strengths-checked ((g g/AnalyticsGraph)) -> f64-vec
+    (let ((off (g/graph-offsets g)))
+      (strengths-c off (g/graph-weights g) (fx- (len off) 1) 0 (f64-vec-make (fx- (len off) 1) 0.0))))
+
   (def- ppr-base-ctx ((g g/AnalyticsGraph) (preferences f64-vec) (damping f64) (tol f64) (steps int)
                       (uniform bool)) -> (r/Result RankCtx str)
     (let* ((off (g/graph-offsets g)) (n (fx- (len off) 1)) (budget (iteration-budget tol steps)))
@@ -704,7 +722,7 @@
             (t (let ((s (if uniform (f64 n) (mass 0.0 0.0 preferences 0 n))))
                  (if (not (f64< 0.0 s)) (r/Err "graph: preferences have zero mass")
                    (let* ((w (g/graph-weights g)) (unit (fx= (len w) 0))
-                          (d (if unit (f64-vec-make 0 0.0) (g/graph-strengths g)))
+                          (d (if unit (f64-vec-make 0 0.0) (strengths-checked g)))
                           (nd (count-dangling off d 0 n 0))
                           (dang (collect-dangling (i32-vec-make nd 0) off d unit 0 n 0))
                           (inv-n (f64/ 1.0 (f64 n)))
