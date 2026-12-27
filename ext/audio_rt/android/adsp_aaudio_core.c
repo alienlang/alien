@@ -78,6 +78,9 @@ static inline void aa_hook(struct adsp_aa_ctx *ctx, uint32_t stage) {
   if (ctx->test_hook) ctx->test_hook(ctx, ctx->test_hook_user, stage);
 }
 
+int32_t adsp_aa_validate_cb(int32_t n, uint32_t h, const void *d) { return (int32_t)adsp_s_sh_aa_validate_cb(n, h, (int64_t)(uintptr_t)d); }
+void adsp_aa_zero_u32(uint32_t *d, int64_t s, int64_t n) { (void)adsp_s_sh_zero_u32(d, s, n); }
+
 int32_t adsp_aa_data_callback_ex(struct adsp_aa_ctx *ctx, const float *in_inter_opt,
                                  void *audio_data, int32_t num_frames) {
   if (!ctx) return ADSP_AA_STOP;

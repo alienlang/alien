@@ -6,6 +6,11 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- The Oboe comparator now validates callbacks and zeroes output with the same Typed Alien-S leaves as the AAudio
+  core, so its C++ copy of that logic is gone. Its constructor resolves those shared-library calls on the control
+  thread, because a lazily linked application would otherwise leave that work to the first real-time callback. The
+  host itself stays C++ because Oboe hands it virtual classes to derive from, and an audit of the two floating-point
+  headers confirmed they still need the planned hosted `fp-env-enter!` and `isa-dispatch` forms.
 - **LZ4 decompression is 1.30x faster by geometric mean** across 64 KiB and 1 MiB source, JSON, binary and
   match-heavy blocks at `-O2`, with smaller standalone decompress binaries on x86-64, AArch64 and compact Wasm32.
   The output size estimator now samples a compressed prefix that scales with the input instead of parsing small

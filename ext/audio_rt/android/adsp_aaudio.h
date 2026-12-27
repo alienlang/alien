@@ -157,6 +157,14 @@ int adsp_aa_ctx_teardown_requested(const struct adsp_aa_ctx *ctx);
 /* Signal disconnect/teardown from AAudio error callback thread (sets atomic teardown_req; never closes handle!). */
 void adsp_aa_error_callback(struct adsp_aa_ctx *ctx, int32_t error_code);
 
+/* Validator and zero-fill for C++ hosts, whose inline code cannot name the hidden leaves. The validator
+ * never dereferences audio_data: 1 if the count is negative or oversized, 2 if a positive count has a null
+ * or 4-byte-unaligned buffer, else 0. Capacity stays the caller's job, and null is fine at zero frames.
+ * Zero-fill ignores a null dst, negative start, or non-positive count; else dst[start..start+count) must
+ * be writable, in-bounds uint32_t storage. */
+int32_t adsp_aa_validate_cb(int32_t num_frames, uint32_t h_max, const void *audio_data);
+void adsp_aa_zero_u32(uint32_t *dst, int64_t start, int64_t count);
+
 /* Real-time AAudio data callback with optional interleaved input capture buffer (NULL -> zero-filled,
  * marked invalid on capture-validity bus per section 8.5). */
 int32_t adsp_aa_data_callback_ex(struct adsp_aa_ctx *ctx, const float *in_inter_opt,
