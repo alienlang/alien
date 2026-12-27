@@ -38,7 +38,7 @@
   ;; Join a canonical directory and a relative path, returning "" when either is rejected.
   (def os-vfs-join ((dir str) (rel str)) -> str
     (if (and (os-vfs-canon-p dir) (os-vfs-rel-p rel))
-      (let ((p (if (equal dir "/") (cat "/" rel) (cat dir "/" rel))))
+      (let ((p (if (fx= (len dir) 1) (cat "/" rel) (cat dir "/" rel))))
         (if (os-vfs-canon-p p) p ""))
       ""))
 
@@ -284,11 +284,9 @@
                 (or hit (and (fx> (len k) plen) (fx= (byte k plen) 47) (string-eq-at k 0 path))))
               nil files))
 
-  ;; Convert a 1..4B LE key `lk` into its strictly monotonic 56-bit big-endian sort key (branchless, pure fx).
+  ;; Convert a 1..4B LE key `lk` into its strictly monotonic 56-bit big-endian sort key via 1 `bswap`.
   (def- lk->spk ((lk i64)) -> i64
-    (fxor (fxshl (fxand lk 255) 48)
-          (fxor (fxshl (fxand (fxshr lk 8) 255) 40)
-                (fxor (fxshl (fxand (fxshr lk 16) 255) 32) (fxshl (fxshr lk 24) 24)))))
+    (let ((w (u64->i64 (u64-shr (u64-bswap (u64-or lk 0)) 8)))) (if (fixnump w) w 0)))
 
   ;; Decode 56-bit BE segment key `spk` (1..7 printable ASCII bytes) into `str` (`bytes-byte`/`bytes-u32` 1-alloc fast paths).
   (def- spk->str ((spk i64)) -> str
@@ -301,18 +299,25 @@
              (bytes-u32 (fxor b0 (fxor (fxshl b1 8) (fxor (fxshl (fxand (fxshr spk 32) 255) 16) (fxshl (fxand (fxshr spk 24) 255) 24))))))
             (t (sub (bytes-u64 (u64-bswap (u64-shl spk 8))) 0 (fx- 7 (fxshr (i64-ctz spk) 3)))))))
 
+  ;; Insert 32-bit BE key `x` into ascending `!i32-vec` `spks[0..j)` in place (3-arg `__pwf`).
+  (def- spks32-ins! ((spks !i32-vec) (j i64) (x i64)) -> !i32-vec
+    (if (fx<= j 0) (i32-vec-set spks 0 x)
+      (let ((v (i32-vec-ref spks (fx- j 1))))
+        (if (fx<= v x) (i32-vec-set spks j x) (spks32-ins! (i32-vec-set spks j v) (fx- j 1) x)))))
+
   ;; Insert 56-bit BE key `x` into ascending `spks[0..j)` in place (`spks` arg 0 -> `__pwf`).
   (def- spks-ins! ((spks !i64-vec) (j i64) (x i64)) -> !i64-vec
     (if (fx<= j 0) (i64-vec-set spks 0 x)
       (let ((v (i64-vec-ref spks (fx- j 1))))
         (if (fx<= v x) (i64-vec-set spks j x) (spks-ins! (i64-vec-set spks j v) (fx- j 1) x)))))
 
-  ;; Pack non-zero slots of 32-slot `i32-vec` `res[0..32)` into ascending `spks[0..cnt)` with `cnt` in `spks[32]` (`__pwf`).
-  (def- collect-spks32! ((spks !i64-vec) (res &i32-vec) (i i64) (cnt i64)) -> !i64-vec
-    (if (fx>= i 32) (i64-vec-set spks 32 cnt)
+  ;; Pack non-zero slots of 32-slot `i32-vec` `res[0..32)` into ascending BE `i32` keys in `spks[0..cnt)` (`spks[32]=cnt`).
+  (def- collect-spks32! ((spks !i32-vec) (res &i32-vec) (i i64) (cnt i64)) -> !i32-vec
+    (if (fx>= i 32) (i32-vec-set spks 32 cnt)
       (let ((lk (i32-vec-ref res i)))
         (if (fx= lk 0) (collect-spks32! spks res (fx+ i 1) cnt)
-          (collect-spks32! (spks-ins! spks cnt (lk->spk lk)) res (fx+ i 1) (fx+ cnt 1))))))
+          (let ((be (u64->i64 (u64-shr (u64-bswap (u64-or lk 0)) 32))))
+            (collect-spks32! (spks32-ins! spks cnt (if (fixnump be) be 0)) res (fx+ i 1) (fx+ cnt 1)))))))
 
   ;; Convert non-zero `lk` slots of `v[i..32)` into an affine dedup map (cold overflow bridge).
   (def- lks32->map ((m (!map str bool)) (v &i32-vec) (i i64)) -> (!map str bool)
@@ -334,33 +339,42 @@
       ((and (fx> lk 0) (fx= (i32-vec-ref acc (fxand (fx+ slot 1) 31)) 0)) (i32-vec-set acc (fxand (fx+ slot 1) 31) lk))
       (t (dir-acc-map-add (lks32->map (map) acc 0) p))))
 
-  ;; Decode sorted `spks[i..0]` directly into ascending `(list str)` (zero temporary buffers).
+  ;; Pack `cnt` sorted 32-bit BE root keys as 4-byte LE slots in one `!u8-vec` (`buf` arg 0 -> `__pwf` NOGC; 64B for 16 names).
+  (def- spks32-pack-u8! ((buf !u8-vec) (spks &i32-vec) (i i64) (cnt i64)) -> !u8-vec
+    (if (fx>= i cnt) buf
+      (let ((le (u64->i64 (u64-shr (u64-bswap (u64-or (i32-vec-ref spks i) 0)) 32))))
+        (spks32-pack-u8! (u8-vec-set-u32 buf (fxshl i 2) (if (fixnump le) le 0)) spks (fx+ i 1) cnt))))
+
+  ;; Decode sorted 32-bit BE root keys from 4B-strided `buf` via 1-alloc `bytes-from-tvec` (zero per-name `strbuf` allocs).
+  (def- spks32->list-go ((buf u8-vec) (spks &i32-vec) (i i64) (acc (list str))) -> (list str)
+    (if (fx< i 0) acc
+      (let ((ln (fx- 4 (fxshr (i64-ctz (i32-vec-ref spks i)) 3))))
+        (spks32->list-go buf spks (fx- i 1) (cons (bytes-from-tvec buf (fxshl i 2) ln) acc)))))
+
+  ;; Decode sorted 56-bit `spks[i..0]` into ascending `(list str)` (`bytes-u32` zero-buffer fast path for 4B leaves).
   (def- spks->list-go ((spks &i64-vec) (i i64) (acc (list str))) -> (list str)
     (if (fx< i 0) acc (spks->list-go spks (fx- i 1) (cons (spk->str (i64-vec-ref spks i)) acc))))
 
   ;; Decode sorted `spks[0..cnt)` into ascending `(list str)`.
-  (def- spks->list ((spks &i64-vec) (cnt i64)) -> (list str)
-    (spks->list-go spks (fx- cnt 1) nil))
+  (def- spks->list ((spks &i64-vec) (cnt i64)) -> (list str) (spks->list-go spks (fx- cnt 1) nil))
 
   ;; Convert root `res` (32-slot `i32-vec` or overflow `(map str bool)`) into ascending `(list str)`.
   (def- dir-acc-finish ((res any)) -> (list str)
     (if (i32-vecp res)
-      (let ((spks (collect-spks32! (i64-vec-make 33 0) res 0 0)))
-        (spks->list spks (i64-vec-ref spks 32)))
+      (let* ((spks (collect-spks32! (i32-vec-make 33 0) res 0 0)) (cnt (i32-vec-ref spks 32)))
+        (if (fx<= cnt 0) nil
+          (spks32->list-go (spks32-pack-u8! (u8-vec-make (fxshl cnt 2) 0) spks 0 cnt) spks (fx- cnt 1) nil)))
       (map-keys res)))
 
   ;; Cold `n < 5` (1..3B LE `lk`) or `4B` ASCII LE `lk` handler for `child-names-root` (`>= 5B` overflows to map).
   (def- child-names-root-slow ((acc i32-vec) (p str) (n i64)) -> any
-    (if (fx< n 0)
-      (child-names-root-slow acc p 0)
+    (if (fx< n 0) (child-names-root-slow acc p 0)
       (bind ((lk i64) (slot i64))
         (cond
           ((fx< n 5)
-           (let* ((b0 (byte p 1))
-                  (b1 (if (fx> n 2) (let ((c (byte p 2))) (if (fx= c 47) 0 c)) 0))
+           (let* ((b0 (byte p 1)) (b1 (if (fx> n 2) (let ((c (byte p 2))) (if (fx= c 47) 0 c)) 0))
                   (b2 (if (and (not (fx= b1 0)) (fx> n 3)) (let ((c (byte p 3))) (if (fx= c 47) 0 c)) 0)))
-             (values (fxor b0 (fxor (fxshl b1 8) (fxshl b2 16)))
-                     (fxand (fxxor (fxshl b0 2) (fxxor b1 b2)) 31))))
+             (values (fxor b0 (fxor (fxshl b1 8) (fxshl b2 16))) (fxand (fxxor (fxshl b0 2) (fxxor b1 b2)) 31))))
           ((or (fx= n 5) (fx= (byte p 5) 47))
            (let ((w (bytes-u32-at p 1)))
              (if (fx< w 2147483648)
@@ -486,9 +500,10 @@
 
   ;; Segment-exact containment on already-validated canonical paths: `path` equals `scope` or lies below `scope + "/"`.
   (def- under-canon-p ((path str) (scope str)) -> bool
-    (let ((sn (string-length scope)))
-      (or (equal scope "/") (equal path scope)
-          (and (fx> (string-length path) sn) (fx= (byte path sn) 47) (string-eq-at path 0 scope)))))
+    (let ((sn (string-length scope)) (pn (string-length path)))
+      (or (fx= sn 1)
+          (and (or (fx= pn sn) (and (fx> pn sn) (fx= (byte path sn) 47)))
+               (string-eq-at path 0 scope)))))
 
   ;; Reject non-strings and oversize paths before hashing. Hits are canonical by construction.
   (def- file-at ((files (map str any)) (path any)) -> any

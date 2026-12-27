@@ -652,20 +652,15 @@
          (make-snode 'f64 raw raw idx end line col lead nil))
         (t (make-snode 'sym (sym-ascii-fold raw) raw idx end line col lead nil)))))
 
-  ;; Inline 1..4 element list reversal before falling back to reverse (cuts rt_b_reverse on S-expr forms).
+  ;; Inline 1..3 element list reversal before falling back to reverse (cuts rt_b_reverse on S-expr forms).
   (def- rev-snode-list ((xs list)) -> list
-    (if (null xs)
-      nil
+    (if (null xs) nil
       (let ((r1 (cdr xs)))
-        (if (null r1)
-          xs
+        (if (null r1) xs
           (let ((r2 (cdr r1)))
-            (if (null r2)
-              (cons (car r1) (cons (car xs) nil))
+            (if (null r2) (cons (car r1) (cons (car xs) nil))
               (let ((r3 (cdr r2)))
-                (if (null r3)
-                  (cons (car r2) (cons (car r1) (cons (car xs) nil)))
-                  (reverse xs)))))))))
+                (if (null r3) (cons (car r2) (cons (car r1) (cons (car xs) nil))) (reverse xs)))))))))
 
   ;; Builds the SNode for a closed (...) or #(...) frame (`k4` bits 0..2 = kind, bit 3 = non-blank comment).
   (def- close-frame-node ((k4 i64) (ritems list) (fstart i64) (end i64)
@@ -996,30 +991,23 @@
   (def- ast-eq-cur ((a any) (b any) (stk list)) -> bool
     (cond
       ((eq a b) (if (null stk) t (let ((top (car stk))) (ast-eq-cur (car top) (cdr top) (cdr stk)))))
-      ((null a) nil)
-      ((null b) nil)
+      ((or (null a) (null b)) nil)
       ((pairp a)
        (if (pairp b)
          (let ((ca (car a)) (cb (car b)) (da (cdr a)) (db (cdr b)))
-           (cond
-             ((eq ca cb) (ast-eq-cur da db stk))
-             ((and (null da) (null db)) (ast-eq-cur ca cb stk))
-             (t (ast-eq-cur ca cb (cons (cons da db) stk)))))
+           (cond ((eq ca cb) (ast-eq-cur da db stk))
+                 ((and (null da) (null db)) (ast-eq-cur ca cb stk))
+                 (t (ast-eq-cur ca cb (cons (cons da db) stk)))))
          nil))
-      ((pairp b) nil)
-      ((symbolp a) nil)
-      ((symbolp b) nil)
+      ((or (pairp b) (symbolp a) (symbolp b)) nil)
       ((f64p a) (if (and (f64p b) (= (f64->bits a) (f64->bits b)))
-                  (if (null stk) t (let ((top (car stk))) (ast-eq-cur (car top) (cdr top) (cdr stk))))
-                  nil))
+                  (if (null stk) t (let ((top (car stk))) (ast-eq-cur (car top) (cdr top) (cdr stk)))) nil))
       ((f64p b) nil)
       ((numberp a) (if (and (numberp b) (equal a b))
-                     (if (null stk) t (let ((top (car stk))) (ast-eq-cur (car top) (cdr top) (cdr stk))))
-                     nil))
+                     (if (null stk) t (let ((top (car stk))) (ast-eq-cur (car top) (cdr top) (cdr stk)))) nil))
       ((numberp b) nil)
       ((stringp a) (if (and (stringp b) (equal a b))
-                     (if (null stk) t (let ((top (car stk))) (ast-eq-cur (car top) (cdr top) (cdr stk))))
-                     nil))
+                     (if (null stk) t (let ((top (car stk))) (ast-eq-cur (car top) (cdr top) (cdr stk)))) nil))
       ((stringp b) nil)
       ((vecp a)
        (if (and (vecp b) (fx= (len a) (len b)))
@@ -1027,9 +1015,7 @@
            (if (null nstk) t (let ((top (car nstk))) (ast-eq-cur (car top) (cdr top) (cdr nstk)))))
          nil))
       ((vecp b) nil)
-      (t (if (equal a b)
-           (if (null stk) t (let ((top (car stk))) (ast-eq-cur (car top) (cdr top) (cdr stk))))
-           nil))))
+      (t (if (equal a b) (if (null stk) t (let ((top (car stk))) (ast-eq-cur (car top) (cdr top) (cdr stk)))) nil))))
 
   ;; Compares two parse-lisp values for bit-exact structural equality without recursion-depth limits.
   (def ast-exact-eq ((a any) (b any)) -> bool
@@ -1103,13 +1089,9 @@
 
   ;; Checks whether any comment record in cs contains "@opt-hot" or "lint:".
   (def- comments-have-pragma-p ((cs list)) -> bool
-    (if (null cs)
-      nil
-      (let* ((c (car cs))
-             (txt (at c 3)))
-        (if (or (fx>= (string-find txt "@opt-hot" 0) 0)
-                (fx>= (string-find txt "lint:" 0) 0))
-          t
+    (if (null cs) nil
+      (let ((txt (at (car cs) 3)))
+        (if (or (fx>= (string-find txt "@opt-hot" 0) 0) (fx>= (string-find txt "lint:" 0) 0)) t
           (comments-have-pragma-p (cdr cs))))))
 
   ;; Pushes child SNodes of a list/vec onto the pragma inspection worklist.
@@ -1118,41 +1100,28 @@
 
   ;; Schedules immediate children of node onto the pragma inspection worklist.
   (def- push-node-children ((node any) (stk list)) -> list
-    (let ((tag (snode-tag node))
-          (val (snode-val node)))
-      (cond
-        ((or (eq tag 'list) (eq tag 'vec)) (push-children val stk))
-        ((eq tag 'dotted) (push-children (car val) (cons (cdr val) stk)))
-        ((or (eq tag 'quote) (eq tag 'quasiquote) (eq tag 'unquote) (eq tag 'unquote-splicing))
-         (cons val stk))
-        (t stk))))
+    (let ((tag (snode-tag node)) (val (snode-val node)))
+      (cond ((or (eq tag 'list) (eq tag 'vec)) (push-children val stk))
+            ((eq tag 'dotted) (push-children (car val) (cons (cdr val) stk)))
+            ((or (eq tag 'quote) (eq tag 'quasiquote) (eq tag 'unquote) (eq tag 'unquote-splicing)) (cons val stk))
+            (t stk))))
 
   ;; Checks whether an empty () or #() SNode recorded an interior pre-close comment or pragma.
   (def- empty-has-inner-comment-p ((node any)) -> bool
-    (let ((tag (snode-tag node))
-          (raw (snode-raw node)))
-      (and (or (eq tag 'nil) (eq tag 'list) (eq tag 'vec))
-           (null (snode-val node))
+    (let ((tag (snode-tag node)) (raw (snode-raw node)))
+      (and (or (eq tag 'nil) (eq tag 'list) (eq tag 'vec)) (null (snode-val node))
            (or (equal raw "inner-comment") (equal raw "inner-pragma")))))
 
   ;; Checks whether an empty () or #() SNode recorded an interior pre-close pragma comment.
   (def- empty-has-inner-pragma-p ((node any)) -> bool
-    (let ((tag (snode-tag node))
-          (raw (snode-raw node)))
-      (and (or (eq tag 'nil) (eq tag 'list) (eq tag 'vec))
-           (null (snode-val node))
-           (equal raw "inner-pragma"))))
+    (let ((tag (snode-tag node)))
+      (and (or (eq tag 'nil) (eq tag 'list) (eq tag 'vec)) (null (snode-val node)) (equal (snode-raw node) "inner-pragma"))))
 
   ;; Iteratively checks descendant SNodes for any leading or trailing pragma comments.
   (def- pragma-walk-loop ((stk list)) -> bool
-    (if (null stk)
-      nil
-      (let ((cur (car stk))
-            (rem (cdr stk)))
-        (if (or (empty-has-inner-pragma-p cur)
-                (comments-have-pragma-p (snode-lead cur))
-                (comments-have-pragma-p (snode-trail cur)))
-          t
+    (if (null stk) nil
+      (let ((cur (car stk)) (rem (cdr stk)))
+        (if (or (empty-has-inner-pragma-p cur) (comments-have-pragma-p (snode-lead cur)) (comments-have-pragma-p (snode-trail cur))) t
           (pragma-walk-loop (push-node-children cur rem))))))
 
   ;; Checks whether any interior or trailing comment attached inside node contains "@opt-hot" or "lint:" (O(1) skip when comment-free).

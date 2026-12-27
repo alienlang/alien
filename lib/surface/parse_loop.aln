@@ -67,7 +67,7 @@
   (def- max-pnode-meta ((items (list any)) (md i64) (fl i64) (w i64)) -> i64
     (if (null items)
       (if (fx= w 256) (fxor md fl) (fxor 1073741824 (fxor md (fxor fl (fxshl (p-clamp-fl w) 22)))))
-      (let* ((m (pnode-meta (car items)))
+      (let* (((c (vec any)) (car items)) (m (vec-ref c 10))
              (nw (if (fx= w 256) 256
                    (let ((cw (cond
                                ((fx= (fxand m 1075838976) 1073741824) (fxand (fxshr m 22) 255))
