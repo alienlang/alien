@@ -7,6 +7,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 ## Unreleased
 
 - **Typed Lean extraction with shared preludes:** `alien-lean --import-prelude` emits native Lean definitions by default. Use `--untyped` for legacy boxed output. The extraction and mutation gates pin the output mode and check the generated bridges.
+- Added a 38-request default-limit thumbnail test at 12 MP and 48 MP. Fourteen baseline JPEG requests work, including EXIF orientation and grouped 4:4:4 and 4:2:2 sampling. Progressive JPEG, PNG, and lossy and lossless WebP hit the 16 MiB working-memory limit. The PNG fixtures also exceed the 536,870,912-unit work budget. The media guide shows how to set full-decode limits and Web SDK buffers. Reduced-size and row-wise decoding improvements are in progress.
 - **AlienOS FPU state in Typed Alien-S:** The unified x86-64 kernel no longer hand-emits its per-domain
   XSAVE and FXSAVE helpers. The boot CPU caches the CPU profile once, after it sets `XCR0`, so a context
   switch still runs no `CPUID` and no `XGETBV`, while the transfer leaves now check the area, the mask and
