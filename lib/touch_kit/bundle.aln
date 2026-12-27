@@ -21,10 +21,24 @@
   (def- tk-type-ok? ((nm str)) -> bool
     (and (fx>= (len nm) 3) (sx/str-starts-with? nm "tk") (not (sx/str-starts-with? nm "tk-"))))
 
-  ;; Insert symbol name into inventory map, failing on case-folded collision when check-dup is true.
-  (def- add-sym ((seen (map str bool)) (nm str) (check-dup bool) (ctx str)) -> (res/Result (map str bool) BundleErr)
-    (let ((low (sx/ascii-lower nm)))
-      (if (and check-dup (has seen low)) (inv ctx (cat "symbol collision on " low)) (res/Ok (put seen low t)))))
+  ;; True iff a fragment could define case-folded symbol low: admission only lets tk* and make-tk* names through.
+  (def- kit-sym? ((low str)) -> bool (or (sx/str-starts-with? low "tk") (sx/str-starts-with? low "make-tk")))
+
+  ;; Insert case-folded symbol low, failing on collision when check-dup is true; skip app symbols no fragment can hit.
+  (def- add-sym ((seen (map str bool)) (low str) (check-dup bool) (ctx str)) -> (res/Result (map str bool) BundleErr)
+    (if (and check-dup (map-has seen low)) (inv ctx (cat "symbol collision on " low))
+      (res/Ok (if (or check-dup (kit-sym? low)) (map-put seen low t) seen))))
+
+  ;; Insert type or constructor low, make-<low> when mk?, and <low>-p, reporting the first collision in that order.
+  (def- add-type-syms ((seen (map str bool)) (low str) (mk? bool) (check-dup bool) (ctx str))
+      -> (res/Result (map str bool) BundleErr)
+    (if (not (or check-dup (kit-sym? low))) (res/Ok seen)
+      (let* ((mk (if mk? (cat "make-" low) low)) (pred (cat low "-p"))
+             (hit (cond ((not check-dup) "") ((map-has seen low) low) ((and mk? (map-has seen mk)) mk)
+                        ((map-has seen pred) pred) (t "")))
+             (s1 (map-put seen low t)))
+        (if (fx> (len hit) 0) (inv ctx (cat "symbol collision on " hit))
+          (res/Ok (map-put (if mk? (map-put s1 mk t) s1) pred t))))))
 
   ;; Add all generated struct field accessors (<T>-<field>) to seen.
   (def- add-fields ((tlow str) (specs (list sx/SExpr)) (seen (map str bool))
@@ -36,8 +50,7 @@
            (match (car pair)
              ((sx/SSym fnm)
               (match (add-sym seen (cat tlow "-" (sx/ascii-lower fnm)) check-dup ctx)
-                ((res/Err e) (res/Err e))
-                ((res/Ok s1) (add-fields tlow (cdr specs) s1 check-dup ctx))))
+                ((res/Err e) (res/Err e)) ((res/Ok s1) (add-fields tlow (cdr specs) s1 check-dup ctx))))
              (_ (inv ctx "field name must be symbol")))))
         (_ (inv ctx "struct field must be list")))))
 
@@ -52,49 +65,25 @@
              ((sx/SSym cnm)
               (let ((clow (sx/ascii-lower cnm)))
                 (if (and is-frag (not (tk-type-ok? clow))) (inv ctx (cat "constructor missing Tk prefix: " cnm))
-                  (match (add-sym seen clow is-frag ctx)
-                    ((res/Err e) (res/Err e))
-                    ((res/Ok s1)
-                     (match (add-sym s1 (cat clow "-p") is-frag ctx)
-                       ((res/Err e) (res/Err e))
-                       ((res/Ok s2) (add-ctors (cdr clauses) s2 is-frag ctx))))))))
+                  (match (add-type-syms seen clow nil is-frag ctx)
+                    ((res/Err e) (res/Err e)) ((res/Ok s1) (add-ctors (cdr clauses) s1 is-frag ctx))))))
              (_ (inv ctx "ctor name must be symbol")))))
         (_ (inv ctx "data ctor must be list")))))
 
-  ;; Register one struct declaration's full Pass-1 inventory (T, make-T, T-p, T-field...).
-  (def- scan-struct ((items (list sx/SExpr)) (seen (map str bool)) (is-frag bool) (ctx str))
+  ;; Register one struct (T, make-T, T-p, T-field...) or data (T, T-p, Ctor, Ctor-p) declaration's Pass-1 inventory.
+  (def- scan-type ((items (list sx/SExpr)) (seen (map str bool)) (kind str) (is-frag bool) (ctx str))
       -> (res/Result (map str bool) BundleErr)
-    (if (fx< (len items) 2) (inv ctx "struct missing type name")
-      (match (car (cdr items))
-        ((sx/SSym tnm)
-         (let ((tlow (sx/ascii-lower tnm)))
-           (if (and is-frag (not (tk-type-ok? tlow))) (inv ctx (cat "struct missing Tk prefix: " tnm))
-             (match (add-sym seen tlow is-frag ctx)
-               ((res/Err e) (res/Err e))
-               ((res/Ok s1)
-                (match (add-sym s1 (cat "make-" tlow) is-frag ctx)
-                  ((res/Err e) (res/Err e))
-                  ((res/Ok s2)
-                   (match (add-sym s2 (cat tlow "-p") is-frag ctx)
-                     ((res/Err e) (res/Err e))
-                     ((res/Ok s3) (add-fields tlow (cdr (cdr items)) s3 is-frag ctx))))))))))
-        (_ (inv ctx "struct name must be symbol")))))
-
-  ;; Register one data declaration's full Pass-1 inventory (T, T-p, Ctor, Ctor-p).
-  (def- scan-data ((items (list sx/SExpr)) (seen (map str bool)) (is-frag bool) (ctx str))
-      -> (res/Result (map str bool) BundleErr)
-    (if (fx< (len items) 3) (inv ctx "data requires name and >=1 ctor")
-      (match (car (cdr items))
-        ((sx/SSym tnm)
-         (let ((tlow (sx/ascii-lower tnm)))
-           (if (and is-frag (not (tk-type-ok? tlow))) (inv ctx (cat "data missing Tk prefix: " tnm))
-             (match (add-sym seen tlow is-frag ctx)
-               ((res/Err e) (res/Err e))
-               ((res/Ok s1)
-                (match (add-sym s1 (cat tlow "-p") is-frag ctx)
-                  ((res/Err e) (res/Err e))
-                  ((res/Ok s2) (add-ctors (cdr (cdr items)) s2 is-frag ctx))))))))
-        (_ (inv ctx "data name must be symbol")))))
+    (let ((struct? (equal kind "struct")))
+      (if (fx< (len items) (if struct? 2 3))
+        (inv ctx (if struct? "struct missing type name" "data requires name and >=1 ctor"))
+        (match (car (cdr items))
+          ((sx/SSym tnm)
+           (let ((tlow (sx/ascii-lower tnm)) (body (cdr (cdr items))))
+             (if (and is-frag (not (tk-type-ok? tlow))) (inv ctx (cat kind " missing Tk prefix: " tnm))
+               (match (add-type-syms seen tlow struct? is-frag ctx)
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok s1) (if struct? (add-fields tlow body s1 is-frag ctx) (add-ctors body s1 is-frag ctx)))))))
+          (_ (inv ctx (cat kind " name must be symbol")))))))
 
   ;; Register one def/def- declaration, enforcing tk- prefix on fragments.
   (def- scan-def ((items (list sx/SExpr)) (seen (map str bool)) (is-frag bool) (ctx str))
@@ -122,11 +111,8 @@
                   ((equal hd "caps")
                    (if is-frag (res/Err (make-bundleerr (p/AM-ERR-CAP-DENIED) (cat ctx ": (caps ...) forbidden")))
                      (scan-forms (cdr forms) seen is-frag ctx)))
-                  ((equal hd "struct")
-                   (match (scan-struct items seen is-frag ctx)
-                     ((res/Err e) (res/Err e)) ((res/Ok s1) (scan-forms (cdr forms) s1 is-frag ctx))))
-                  ((equal hd "data")
-                   (match (scan-data items seen is-frag ctx)
+                  ((or (equal hd "struct") (equal hd "data"))
+                   (match (scan-type items seen hd is-frag ctx)
                      ((res/Err e) (res/Err e)) ((res/Ok s1) (scan-forms (cdr forms) s1 is-frag ctx))))
                   ((or (equal hd "def") (equal hd "def-"))
                    (match (scan-def items seen is-frag ctx)
@@ -153,7 +139,7 @@
     (if (null xs) acc (sort-frags (cdr xs) (insert-frag (car xs) acc))))
 
   ;; Validate every fragment name (non-empty, not reserved "app.aln", unique) and Pass-1 symbol inventory.
-  (def- validate-frags ((frags (list (pair str str))) (seen (map str bool)) (seen-names (map str bool)))
+  (def- validate-frags ((frags (list (pair str str))) (seen (map str bool)) (seen-names (list str)))
       -> (res/Result (map str bool) BundleErr)
     (if (null frags) (res/Ok seen)
       (let* ((fname (car (car frags)))
@@ -162,7 +148,7 @@
         (cond
           ((fx= (len fname) 0) (inv "bundle" "empty fragment name"))
           ((equal flow "app.aln") (inv fname "reserved fragment name app.aln"))
-          ((has seen-names flow) (inv fname "duplicate fragment name"))
+          ((sx/str-in-list? flow seen-names) (inv fname "duplicate fragment name"))
           ((fx= (len fsrc) 0) (inv fname "empty fragment"))
           ((and (fx>= (len fsrc) 2) (string-eq-at fsrc 0 "#!")) (inv fname "#! forbidden in fragment"))
           (t (match (sx/parse-source-forms fsrc)
@@ -171,7 +157,7 @@
                 (if (null forms) (inv fname "fragment has no top-level forms")
                   (match (scan-forms forms seen t fname)
                     ((res/Err e) (res/Err e))
-                    ((res/Ok s1) (validate-frags (cdr frags) s1 (put seen-names flow t))))))))))))
+                    ((res/Ok s1) (validate-frags (cdr frags) s1 (cons flow seen-names))))))))))))
 
   ;; Compose app.aln at index 0 with <= 8 sorted, uniquely-named, admission-checked kit fragments at indices 1..k.
   (def kit-compose-mob-modules ((app-src str) (frag-srcs (list (pair str str))))
@@ -188,7 +174,7 @@
               ((res/Err e) (res/Err e))
               ((res/Ok app-seen)
                (let ((sorted (sort-frags frag-srcs nil)))
-                 (match (validate-frags sorted app-seen (map))
+                 (match (validate-frags sorted app-seen nil)
                    ((res/Err e) (res/Err e))
                    ((res/Ok _) (res/Ok (cons (cons "app.aln" app-src) sorted)))))))))))))
 

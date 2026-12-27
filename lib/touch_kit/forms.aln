@@ -90,25 +90,27 @@
   (def validate-max-len ((s str) (max-n i64) (msg str)) -> (res/Option str)
     (if (fx<= (len s) max-n) (res/None) (res/Some msg)))
 
-  ;; Parse ASCII signed integer digits into [AM_I_MOB_MIN, AM_I_MOB_MAX] without overflow; returns (ok . val).
-  (def- parse-i64-loop ((s str) (i i64) (n i64) (neg bool) (lim i64) (acc i64)) -> (pair bool i64)
-    (if (fx>= i n) (cons t (if neg (fx- 0 acc) acc))
-      (let ((b (byte s i)))
-        (if (or (fx< b 48) (fx> b 57)) (cons nil 0)
-          (let ((d (fx- b 48)))
-            (if (fx> acc (fx/ (fx- lim d) 10)) (cons nil 0)
-              (parse-i64-loop s (fx+ i 1) n neg lim (fx+ (fx* acc 10) d))))))))
+  ;; Accumulate at most 18 ASCII digits, whose value always fits a signed 61-bit fixnum.
+  ;; Return -1 on a non-digit so the caller can reject it before applying the sign.
+  (def- parse-int-magnitude ((s str) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n) acc
+      (let ((d (fx- (byte s i) 48)))
+        (if (or (fx< d 0) (fx> d 9)) -1
+          (parse-int-magnitude s (fx+ i 1) n (fx+ (fx* acc 10) d))))))
 
   ;; Validate s as a signed integer inside [lo, hi] (including AM_I_MOB_MIN), returning None on success or Some msg.
   (def validate-int-range ((s str) (lo i64) (hi i64) (msg str)) -> (res/Option str)
     (let ((n (len s)))
       (if (fx= n 0) (res/Some msg)
         (let* ((neg (fx= (byte s 0) 45))
-               (start (if neg 1 0))
-               (lim (if neg (fx- 0 (p/AM-I-MOB-MIN)) (p/AM-I-MOB-MAX))))
+               (start (if neg 1 0)))
           (if (or (fx>= start n) (fx> (fx- n start) 18)) (res/Some msg)
-            (let ((r (parse-i64-loop s start n neg lim 0)))
-              (if (and (car r) (fx>= (cdr r) lo) (fx<= (cdr r) hi)) (res/None) (res/Some msg))))))))
+            (let* ((mag (parse-int-magnitude s start n 0))
+                   (v (if neg (fx- 0 mag) mag)))
+              (if (and (fx>= mag 0)
+                       (fx>= v (p/AM-I-MOB-MIN)) (fx<= v (p/AM-I-MOB-MAX))
+                       (fx>= v lo) (fx<= v hi))
+                (res/None) (res/Some msg))))))))
 
   ;; Scan basic email syntax: printable non-space ASCII, single '@', dot in domain, no '..'.
   (def- email-scan ((s str) (i i64) (n i64) (at-pos i64) (dom-dot bool)) -> bool

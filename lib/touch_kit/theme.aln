@@ -104,10 +104,12 @@
            (fx>= (k/wcag-contrast-q8 (themetokens-accent-fg th) (themetokens-accent th)) fl)
            (fx>= (k/wcag-contrast-q8 (themetokens-danger-fg th) (themetokens-danger th)) fl))))
 
-  ;; Build a themed text node with explicit foreground, font size, and weight.
+  ;; Install foreground, font size, and weight in ascending prop ID order on a fresh text node.
   (def- styled-text ((key i64) (txt str) (fg i64) (sz i64) (wt i64)) -> ui/VNode
-    (ui/vnode-set-i32 (ui/vnode-set-i32 (ui/vnode-set-i32 (ui/v-text key (ui/default-style) txt)
-      (p/AM-PROP-FG-RGBA) fg) (p/AM-PROP-FONT-SIZE-Q4) sz) (p/AM-PROP-FONT-WEIGHT) wt))
+    (ui/vnode-with-props-i32 (ui/v-text key (ui/default-style) txt)
+      (list (ui/make-propi32 (p/AM-PROP-FG-RGBA) fg)
+            (ui/make-propi32 (p/AM-PROP-FONT-SIZE-Q4) sz)
+            (ui/make-propi32 (p/AM-PROP-FONT-WEIGHT) wt))))
 
   ;; Build the root themed container carrying chrome:root and canvas background.
   (def kit-root-box ((key i64) (th ThemeTokens) (children (list ui/VNode))) -> ui/VNode

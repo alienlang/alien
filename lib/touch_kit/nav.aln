@@ -138,23 +138,35 @@
     (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 65) (fx<= b 90))
         (and (fx>= b 48) (fx<= b 57)) (fx= b 45) (fx= b 95)))
 
-  ;; Verify s[i..end) is non-empty and contains only [A-Za-z0-9_-] bytes.
-  (def- route-seg-ok? ((s str) (i i64) (end i64)) -> bool
-    (if (fx>= i end) t (and (route-seg-byte? (byte s i)) (route-seg-ok? s (fx+ i 1) end))))
+  ;; Find the next slash or the end while checking route segment bytes, or return -1 on any other byte.
+  (def- route-seg-tail ((s str) (i i64) (end i64)) -> i64
+    (cond ((fx>= i end) end)
+          ((route-seg-byte? (byte s i)) (route-seg-tail s (fx+ i 1) end))
+          (t (if (fx= (byte s i) 47) i -1))))
 
-  ;; Split a validated slash-prefixed route or pattern into non-empty segments in O(|s|).
+  ;; Skip whole lowercase ASCII words (SWAR: every byte in 0x61..0x7A), then check the rest per byte.
+  (def- route-seg-end ((s str) (i i64) (end i64)) -> i64
+    (let ((w (if (fx> (fx+ i 4) end) 0 (bytes-u32-at s i))))
+      (if (fx= (fxand (fxand (fx+ w 522133279) (fxxor -1 (fx+ w 84215045))) 2155905152) 2155905152)
+        (route-seg-end s (fx+ i 4) end) (route-seg-tail s i end))))
+
+  ;; Recognize a parameter segment at a slash boundary without allocating a slice.
+  (def- route-param-end ((s str) (start i64) (n i64)) -> i64
+    (let ((end (cond
+                 ((string-eq-at s start ":id") (fx+ start 3))
+                 ((string-eq-at s start ":slug") (fx+ start 5))
+                 (t -1))))
+      (if (or (fx< end 0) (fx= end n) (fx= (byte s end) 47)) end -1)))
+
+  ;; Split and validate slash-prefixed route or pattern segments in one walk.
   (def- split-route-loop ((s str) (start i64) (n i64) (pat? bool) (acc (list str))) -> (res/Option (list str))
-    (let* ((sl (bytes-find-byte s start 47))
-           (end (if (fx< sl 0) n sl))
-           (seg-len (fx- end start)))
-      (if (fx= seg-len 0) (res/None)
-        (let* ((seg (sub s start end))
-               (ok (or (route-seg-ok? s start end)
-                       (and pat? (or (equal seg ":id") (equal seg ":slug"))))))
-          (if (not ok) (res/None)
-            (let ((next-acc (cons seg acc)))
-              (if (fx< sl 0) (res/Some (reverse next-acc))
-                (split-route-loop s (fx+ sl 1) n pat? next-acc))))))))
+    (let ((end (if (and pat? (fx= (byte s start) 58))
+                 (route-param-end s start n)
+                 (route-seg-end s start n))))
+      (if (fx<= end start) (res/None)
+        (let ((next-acc (cons (sub s start end) acc)))
+          (if (fx= end n) (res/Some (reverse next-acc))
+            (split-route-loop s (fx+ end 1) n pat? next-acc))))))
 
   ;; Parse a slash-prefixed core-grammar route or pattern (<= 1024 B, no trailing '/', no dots/'%').
   (def- split-route ((s str) (pat? bool)) -> (res/Option (list str))
@@ -171,13 +183,6 @@
       (let ((seg (car segs)))
         (pat-ranks (cdr segs) (cons (cond ((equal seg ":id") 2) ((equal seg ":slug") 1) (t 3)) acc)))))
 
-  ;; Canonicalize pattern segments into an overlap-detection signature key.
-  (def- pat-sig-key ((segs (list str)) (sb !strbuf)) -> str
-    (if (null segs) (strbuf-to-str sb)
-      (let* ((seg (car segs))
-             (tok (cond ((equal seg ":id") "#I") ((equal seg ":slug") "#S") (t (cat "=" seg)))))
-        (pat-sig-key (cdr segs) (strbuf-push-str! (strbuf-push-byte! sb 47) tok)))))
-
   ;; Compare two equal-length precedence rank lists lexicographically (literal=3 > :id=2 > :slug=1).
   (def- ranks-gt? ((a (list i64)) (b (list i64))) -> bool
     (cond
@@ -192,21 +197,20 @@
           ((ranks-gt? (compiledroute-ranks cr) (compiledroute-ranks (car xs))) (cons cr xs))
           (t (cons (car xs) (insert-compiled cr (cdr xs))))))
 
-  ;; Compile <= 32 RoutePatterns once, rejecting invalid patterns and equal-signature overlaps.
+  ;; Validated patterns have a unique spelling for each segment sequence, so index them by the original path.
   (def- build-router-loop ((pats (list RoutePattern)) (seen (map str bool))
                            (buckets (map i64 (list CompiledRoute)))) -> (res/Result DeepLinkRouter DeepLinkErr)
     (if (null pats) (res/Ok (make-deeplinkrouter buckets))
-      (let ((rp (car pats)))
-        (match (split-route (routepattern-pattern rp) t)
+      (let* ((rp (car pats)) (pattern (routepattern-pattern rp)))
+        (match (split-route pattern t)
           ((res/None) (res/Err (DlInvalidPath)))
           ((res/Some psegs)
-           (let ((sig (pat-sig-key psegs (strbuf-new 32))))
-             (if (has seen sig) (res/Err (DlOverlapPattern))
-               (let* ((k (len psegs))
-                      (cr (make-compiledroute psegs (pat-ranks psegs nil) (routepattern-route-tag rp)))
-                      (cur (get buckets k))
-                      (b1 (insert-compiled cr (if (null cur) nil cur))))
-                 (build-router-loop (cdr pats) (put seen sig t) (put buckets k b1))))))))))
+           (if (map-has seen pattern) (res/Err (DlOverlapPattern))
+             (let* ((k (len psegs))
+                    (cr (make-compiledroute psegs (pat-ranks psegs nil) (routepattern-route-tag rp)))
+                    (cur (map-get buckets k))
+                    (b1 (insert-compiled cr (if (null cur) nil cur))))
+               (build-router-loop (cdr pats) (map-put seen pattern t) (map-put buckets k b1)))))))))
 
   ;; Build a pre-compiled DeepLinkRouter from <= 32 RoutePatterns (validates & indexes patterns once).
   (def deep-link-router-build ((patterns (list RoutePattern))) -> (res/Result DeepLinkRouter DeepLinkErr)
@@ -242,7 +246,7 @@
     (match (split-route path nil)
       ((res/None) (res/Err (DlInvalidPath)))
       ((res/Some rsegs)
-       (let ((b (get (deeplinkrouter-buckets router) (len rsegs))))
+       (let ((b (map-get (deeplinkrouter-buckets router) (len rsegs))))
          (if (null b) (res/Err (DlNoMatch)) (match-bucket b rsegs))))))
 
   ;; Match raw deep-link path against <= 32 RoutePatterns (literal > :id > :slug, rejecting overlaps).

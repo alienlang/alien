@@ -93,31 +93,36 @@
              4 0)))
         (t 0))))
 
-  ;; Push bytes s[i..end) onto affine !strbuf without allocating a temporary slice.
-  (def- sb-push-n! ((sb !strbuf) (s str) (i i64) (end i64)) -> !strbuf
-    (if (fx>= i end) sb (sb-push-n! (strbuf-push-byte! sb (byte s i)) s (fx+ i 1) end)))
+  ;; Bulk-copy s[i..end) onto affine !strbuf without allocating a temporary slice.
+  (def- sb-push-run! ((sb !strbuf) (s str) (i i64) (end i64)) -> !strbuf (strbuf-push-slice! sb s i end))
 
   ;; Linear-time !strbuf JSON escaper enforcing NUL, 0x7F, control policies, and strict RFC 3629 UTF-8.
   (def- esc-field-loop ((s str) (i i64) (n i64) (multi bool) (sb !strbuf)) -> (? str)
     (if (fx>= i n) (strbuf-to-str sb)
       (let ((b (byte s i)))
         (cond
-          ((fx= b 0) nil)
-          ((fx= b 34) (esc-field-loop s (fx+ i 1) n multi (strbuf-push-str! sb "\\\"")))
-          ((fx= b 92) (esc-field-loop s (fx+ i 1) n multi (strbuf-push-str! sb "\\\\")))
-          ((fx= b 10) (if multi (esc-field-loop s (fx+ i 1) n multi (strbuf-push-str! sb "\\n")) nil))
-          ((fx= b 13) (if multi (esc-field-loop s (fx+ i 1) n multi (strbuf-push-str! sb "\\r")) nil))
-          ((fx= b 9) (if multi (esc-field-loop s (fx+ i 1) n multi (strbuf-push-str! sb "\\t")) nil))
-          ((or (fx< b 32) (fx= b 127)) nil)
-          ((fx>= b 128)
+          ((fx>= b 127)
            (let ((k (utf8-seq-len s i n)))
-             (if (fx= k 0) nil
-               (esc-field-loop s (fx+ i k) n multi (sb-push-n! sb s i (fx+ i k))))))
-          (t (esc-field-loop s (fx+ i 1) n multi (strbuf-push-byte! sb b)))))))
+             (if (fx= k 0) nil (esc-field-loop s (fx+ i k) n multi (sb-push-run! sb s i (fx+ i k))))))
+          ((and (fx>= b 32) (not (fx= b 34)) (not (fx= b 92)))
+           (esc-field-loop s (fx+ i 1) n multi (strbuf-push-byte! sb b)))
+          ((or (fx>= b 32) (and multi (or (fx= b 9) (fx= b 10) (fx= b 13))))
+           (esc-field-loop s (fx+ i 1) n multi
+             (strbuf-push-byte! (strbuf-push-byte! sb 92) (case b (9 116) (10 110) (13 114) (else b)))))
+          (t nil)))))
 
-  ;; Escape field s into a JSON string body (without outer quotes) or return nil on forbidden bytes.
+  ;; Return the first index at or after i holding a control, DEL, quote, backslash, or non-ASCII byte, else n.
+  (def- plain-end ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n) n
+      (let ((b (byte s i)))
+        (if (or (fx> (fxand (fx- b 32) 255) 94) (fx= b 34) (fx= b 92)) i (plain-end s (fx+ i 1) n)))))
+
+  ;; Escape field s into a JSON string body (without outer quotes), s itself when plain, or nil on forbidden bytes.
   (def- esc-field ((s str) (multi bool)) -> (? str)
-    (esc-field-loop s 0 (len s) multi (strbuf-new (fx+ (len s) 16))))
+    (let* ((n (len s)) (i (plain-end s 0 n)))
+      (if (fx= i n) s
+        (let (((sb !strbuf) (strbuf-new (fx+ n 16))))
+          (if (fx< i 16) (esc-field-loop s 0 n multi sb) (esc-field-loop s i n multi (sb-push-run! sb s 0 i)))))))
 
   ;; Return true iff string s contains a NUL byte (0x00).
   (def- has-nul? ((s str) (i i64) (n i64)) -> bool

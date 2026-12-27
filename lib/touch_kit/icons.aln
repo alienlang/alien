@@ -108,28 +108,42 @@
   (def icon-all-names () -> (list str)
     (append (icon-tier-a-names) (icon-tier-b-names)))
 
-  ;; Return true iff raw name matches one of the 27 cataloged icon tokens.
-  (def- in-str-list? ((s str) (xs (list str))) -> bool
-    (cond
-      ((null xs) nil)
-      ((equal s (car xs)) t)
-      (t (in-str-list? s (cdr xs)))))
+  ;; Check equal-width catalog entries without building or slicing a list of strings.
+  (def- name-in-bucket? ((name str) (bucket str) (i i64) (end i64) (stride i64)) -> bool
+    (and (fx< i end)
+         (or (string-eq-at bucket i name)
+             (name-in-bucket? name bucket (fx+ i stride) end stride))))
 
-  ;; Return true iff name is one of the exact 27 supported AlienTouch Kit icons.
+  ;; Map valid name lengths to their space-separated catalog entries.
   (def icon-name-valid? ((name str)) -> bool
-    (or (in-str-list? name (icon-tier-a-names))
-        (in-str-list? name (icon-tier-b-names))))
+    (let* ((n (len name))
+           (bucket (case n
+                     (3 "pin sun add")
+                     (4 "feed moon bell home more send")
+                     (5 "heart share")
+                     (6 "albums camera expand studio worlds search")
+                     (7 "refresh comment")
+                     (8 "bookmark sparkles verified")
+                     (9 "home.fill")
+                     (10 "heart.fill")
+                     (11 "albums.fill worlds.fill")
+                     (13 "bookmark.fill")
+                     (else ""))))
+      (name-in-bucket? name bucket 0 (len bucket) (fx+ n 1))))
 
-  ;; Build an AM_VIEW_IMAGE icon node carrying "icon:<name>" on AM_PROP_ASSET_ID.
-  (def kit-icon-by-name ((key i64) (name str) (size-q4 i64) (tint-rgba i64) (a11y-label str)) -> ui/VNode
+  ;; Build an icon node from an already validated wire asset ID.
+  (def- icon-node ((key i64) (asset str) (size-q4 i64) (tint-rgba i64) (a11y-label str)) -> ui/VNode
     (let* ((safe-sz (p/am-clamp-i64 size-q4 16 (p/AM-Q4-COORD-MAX)))
            (st (ui/style-with-size (ui/default-style) safe-sz safe-sz))
-           (asset (cat "icon:" (if (icon-name-valid? name) name "sparkles")))
            (n0 (ui/vnode-set-i32 (ui/v-image key st asset) (p/AM-PROP-FG-RGBA) tint-rgba)))
       (if (fx> (len a11y-label) 0)
         (ui/vnode-set-str n0 (p/AM-PROP-A11Y-LABEL) a11y-label)
         n0)))
 
-  ;; Build a typed AM_VIEW_IMAGE icon node from IconId id.
+  ;; Build an AM_VIEW_IMAGE icon node carrying "icon:<name>" on AM_PROP_ASSET_ID.
+  (def kit-icon-by-name ((key i64) (name str) (size-q4 i64) (tint-rgba i64) (a11y-label str)) -> ui/VNode
+    (icon-node key (if (icon-name-valid? name) (cat "icon:" name) "icon:sparkles") size-q4 tint-rgba a11y-label))
+
+  ;; Build a typed icon directly from the closed catalog.
   (def kit-icon ((key i64) (id IconId) (size-q4 i64) (tint-rgba i64) (a11y-label str)) -> ui/VNode
-    (kit-icon-by-name key (icon-name id) size-q4 tint-rgba a11y-label)))
+    (icon-node key (icon-asset-id id) size-q4 tint-rgba a11y-label)))
