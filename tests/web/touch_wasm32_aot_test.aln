@@ -315,6 +315,10 @@
         (h/chk-eq-s (str (j/jget-vec root "regs" (vec)))
                     "#(\"-22,0,0\" \"-1,0,0\" \"-1,0,0\" \"-1,0,0\" \"-1,0,0\" \"-1,0,0\")" "register_aot meta bounds")
         (h/chk (and (fx= (j/jget-int root "cbReg" -9) 0) (fx= (j/jget-int root "cbStatus" -9) 2)) "callback app reaches a patch")
+        (let ((rows (j/jget-int root "cbMountedRows" 0)))
+          (h/chk (and (fx> rows 0) (fx> (j/jget-int root "cbInitialReplies" 0) 0))
+                 "initial viewport replies after rendering lazy rows")
+          (h/chk-eq-i (j/jget-int root "cbInitialRows" -1) rows "one row callback without eviction"))
         ;; State and token are checked before the busy instance: only the pending token reaches the core, which reports
         ;; BUSY (-21) in a cleared record. Every other call keeps the record.
         (h/chk-eq-s (str (j/jget-vec root "cbLog" (vec)))

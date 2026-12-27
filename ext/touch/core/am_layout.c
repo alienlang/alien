@@ -6,9 +6,9 @@
  * am_layout_run() builds the staged view tree directly into the inactive flat
  * tree_snapshot buffer, lays it out, renders LazyList rows through the
  * checked render_row entrypoint, and returns AM_OK, AM_STATUS_MEASURE_PENDING
- * (with a <= 512-entry AMMQ batch staged in app->mmq_buf) or an error. Every
- * run restarts from the post-view() frame-arena / fuel marks, so measurement
- * batching never changes semantics or metering.
+ * (with a <= 512-entry AMMQ batch staged in app->mmq_buf) or an error. A reply
+ * resumes the pass that asked, from its work budget, so batching never changes
+ * semantics or metering. A cache eviction restarts from the post-view() marks.
  *
  * Layout model (q4 integer units, frames relative to the parent):
  *  1. Round 1: intrinsic single-line text sizes (max_w = 2^29 - 1).
@@ -120,17 +120,8 @@ int am_lazy_compute_window(const AmLazyIn *in, AmLazyOut *o) {
 /* Measurement cache                                                         */
 /* ========================================================================= */
 
-/* 64-bit word-at-a-time measurement key hash: folds header words w0/w1 directly
- * and hashes k->text in 8-byte chunks via splitmix64 mixing. Strictly a transient
- * in-RAM cache key (AmMEntry.hash / AmMReq.hash) that never reaches the AMBP wire. */
-static inline uint64_t mk_mix64(uint64_t x) {
-    x ^= x >> 30;
-    x *= UINT64_C(0xBF58476D1CE4E5B9);
-    x ^= x >> 27;
-    x *= UINT64_C(0x94D049BB133111EB);
-    return x ^ (x >> 31);
-}
-
+/* Mix w1 before text to avoid XOR cancellation on short strings.
+ * This transient cache and request hash stays in memory. */
 static uint64_t mk_hash(const AmMKey *k) {
     uint64_t w0 = ((uint64_t)k->font_id) |
                   ((uint64_t)k->font_weight << 16) |
@@ -138,8 +129,8 @@ static uint64_t mk_hash(const AmMKey *k) {
                   ((uint64_t)k->text_len << 48);
     uint64_t w1 = ((uint64_t)(uint32_t)k->font_size_q4) |
                   ((uint64_t)(uint32_t)k->max_w_q4 << 32);
-    uint64_t h = (w0 ^ UINT64_C(0x9E3779B97F4A7C15)) * UINT64_C(0xBF58476D1CE4E5B9);
-    h = (h ^ (h >> 32) ^ w1) * UINT64_C(0x94D049BB133111EB);
+    uint64_t h = (w0 * UINT64_C(0x9E3779B97F4A7C15) ^ w1) * UINT64_C(0x9E3779B97F4A7C15);
+    h ^= h >> 32;
     const uint8_t *p = k->text;
     uint32_t n = k->text_len;
     while (n >= 8U) {
@@ -154,7 +145,8 @@ static uint64_t mk_hash(const AmMKey *k) {
         if (n & 1U) tail |= (uint64_t)p[n - 1U] << (8U * (n - 1U));
         h = (h ^ tail) * UINT64_C(0x9E3779B97F4A7C15);
     }
-    return mk_mix64(h);
+    h = (h ^ (h >> 30)) * UINT64_C(0xBF58476D1CE4E5B9);
+    return h ^ (h >> 31);
 }
 
 static bool mk_entry_eq(const AmApp *app, const AmMEntry *e, const AmMKey *k, uint64_t h) {
@@ -185,8 +177,7 @@ static uint32_t mcache_lookup_h(AmApp *app, const AmMKey *k, uint64_t hs,
 
 void am_mcache_flush(AmApp *app, uint32_t env_gen) {
     if (app->mcache_count != 0U) {
-        uint32_t slots = app->cfg.mcache_slots;
-        for (uint32_t i = 0; i < slots; ++i) app->mcache[i].used = 0;
+        for (uint32_t i = 0; i < app->cfg.mcache_slots; ++i) app->mcache[i].used = 0;
     }
     app->mcache_count = 0;
     app->mcache_pool_used = 0;
@@ -205,7 +196,7 @@ int am_mcache_insert(AmApp *app, const AmMKey *k, int32_t w, int32_t h) {
     if (mcache_lookup_h(app, k, hs, &ow, &oh)) return AM_OK;
     if (app->mcache_count >= app->cfg.mcache_max_entries ||
         (uint32_t)k->text_len > app->cfg.mcache_pool_bytes - app->mcache_pool_used) {
-        /* Every layout round restarts from scratch and needs all of the turn's measurements at
+        /* A layout round after an eviction restarts and needs all of the turn's measurements at
          * once. After one capacity flush the cache holds only this turn's entries, so a second
          * one proves the working set exceeds the slab tier's cache: each further round would
          * evict its own results and re-request them until AM_ERR_MEASURE_LIMIT. Fail closed. */
@@ -219,17 +210,10 @@ int am_mcache_insert(AmApp *app, const AmMKey *k, int32_t w, int32_t h) {
     for (uint32_t probe = 0; probe < slots; ++probe) {
         AmMEntry *e = &app->mcache[(s + probe) & mask];
         if (e->used) continue;
-        e->used = 1;
-        e->hash = hs;
-        e->str_off = app->mcache_pool_used;
-        e->str_len = k->text_len;
-        e->font_id = k->font_id;
-        e->font_weight = k->font_weight;
-        e->max_lines = k->max_lines;
-        e->font_size_q4 = k->font_size_q4;
-        e->max_w_q4 = k->max_w_q4;
-        e->w_q4 = w;
-        e->h_q4 = h;
+        *e = (AmMEntry){ .hash = hs, .str_off = app->mcache_pool_used, .str_len = k->text_len,
+                         .font_id = k->font_id, .font_weight = k->font_weight, .max_lines = k->max_lines,
+                         .font_size_q4 = k->font_size_q4, .max_w_q4 = k->max_w_q4, .w_q4 = w, .h_q4 = h,
+                         .used = 1 };
         if (k->text_len != 0U) am_memcpy(app->mcache_pool + app->mcache_pool_used, k->text, k->text_len);
         app->mcache_pool_used += k->text_len;
         app->mcache_count += 1U;
@@ -299,7 +283,14 @@ typedef struct {
     size_t     s3_used;
     uint16_t   s3_str_hdr16;
 #endif
+    /* Where a measurement suspended this layout, so the reply resumes it. */
+    uint32_t  main_count, rows;
+    uint16_t  pass;
+    bool      rows_ready;
+    int64_t   pass_work;
+    uint64_t  token;
 } Lay;
+_Static_assert(sizeof(Lay) <= AM_MREQ_HT_CAP * sizeof(uint16_t), "suspended layout fits the request table");
 
 #if AM_LAY_NATIVE_LE_FAST
 /* Soundness invariant: spaces[0] (frame) and spaces[3] (slot->str_arena) are
@@ -750,7 +741,8 @@ static int lay_assign(Lay *L, uint32_t root, bool height) {
 /* Fused measurement rounds and layout passes over the nr roots from node lo on: the views (lo = 0) or the list rows,
  * whose parents precede lo. Each root already has its position and size. */
 static int lay_subtrees(Lay *L, uint32_t lo, uint32_t nr) {
-    for (uint16_t pass = 0; pass < 4U; ++pass) {
+    for (uint16_t pass = L->pass; pass < 4U; ++pass) {
+        if ((pass & 1U) == 0U) L->pass_work = L->ctx->work;
         bool height = pass > 1U;
         for (uint32_t i = lo, k = 0; k < nr; ++i) {
             if (L->nodes[i].parent > lo) continue;
@@ -759,10 +751,12 @@ static int lay_subtrees(Lay *L, uint32_t lo, uint32_t nr) {
             ++k;
         }
         if (L->misses != 0U) {
+            L->pass = pass;
             L->round = (uint16_t)(1U + height);
             return AM_STATUS_MEASURE_PENDING;
         }
     }
+    L->pass = 0;
     return AM_OK;
 }
 
@@ -814,41 +808,6 @@ static int lay_build_roots(Lay *L, AmVal view) {
     return AM_OK;
 }
 
-static uint32_t lay_old_list(const Lay *L, uint32_t list_id) {
-    if (L->old_list_cap == 0U) return 0;
-    uint32_t mask = L->old_list_cap - 1U;
-    uint32_t s = (list_id * 2654435761U) & mask;
-    for (uint32_t p = 0; p < L->old_list_cap; ++p) {
-        uint32_t v = L->old_list_ht[(s + p) & mask];
-        if (v == 0U) return 0;
-        const AmTNode *on = &am_tree_nodes(L->ob)[v - 1U];
-        if (on->list_id == list_id) return v;
-    }
-    return 0;
-}
-
-static int lay_index_old_lists(Lay *L) {
-    L->old_list_cap = 0;
-    L->old_list_ht = NULL;
-    if (L->ob == NULL) return AM_OK;
-    AmTreeHdr *oh = am_tree_hdr(L->ob);
-    AmTNode *on = am_tree_nodes(L->ob);
-    uint32_t lists = 0;
-    for (uint32_t i = 0; i < oh->node_count; ++i)
-        if (on[i].kind == AM_VIEW_LAZY_LIST) lists += 1U;
-    if (lists == 0U) return AM_OK;
-    L->old_list_ht = am_alloc_ht32(&L->app->scratch, lists, &L->old_list_cap);
-    if (L->old_list_ht == NULL) return AM_ERR_OOM;
-    uint32_t mask = L->old_list_cap - 1U;
-    for (uint32_t i = 0; i < oh->node_count; ++i) {
-        if (on[i].kind != AM_VIEW_LAZY_LIST) continue;
-        uint32_t s = (on[i].list_id * 2654435761U) & mask;
-        while (L->old_list_ht[s] != 0U) s = (s + 1U) & mask;
-        L->old_list_ht[s] = i + 1U;
-    }
-    return AM_OK;
-}
-
 static int lay_lists(Lay *L, uint32_t main_count, uint32_t *nrows) {
     AmApp *app = L->app;
     AmCodeSlot *slot = &app->code[app->turn.staged_code_slot];
@@ -863,7 +822,7 @@ static int lay_lists(Lay *L, uint32_t main_count, uint32_t *nrows) {
         in.total = n->total_items; in.item_h = n->item_h; in.viewport_h = n->h;
         in.display_scale = app->turn.vp.scale; in.base_ov = n->base_ov; in.max_ov = n->max_ov;
         in.req_jump_seq = n->req_jump_seq; in.req_jump_target = n->req_jump_target;
-        uint32_t ov = lay_old_list(L, n->list_id), sample = 0;
+        uint32_t ov = am_old_list(L->ob, L->old_list_ht, L->old_list_cap, n->list_id), sample = 0;
         if (ov != 0U) {
             const AmTNode *o = &am_tree_nodes(L->ob)[ov - 1U];
             in.committed_eff = o->eff_scroll; in.committed_max_scroll = o->max_scroll;
@@ -920,7 +879,20 @@ int am_layout_run(AmApp *app) {
         !lay_vp_ok(t->vp.safe_bot) || !lay_vp_ok(t->vp.safe_left) ||
         !lay_vp_ok(t->vp.safe_right) || !lay_vp_ok(t->vp.keyboard_bot)) return AM_ERR_INVALID;
     Lay L = {0};
-    L.app = app; L.ctx = &app->ctx;
+    uint32_t tree_cap = app->cfg.tree_snapshot_bytes & ~7U;
+    /* A reply resumes the suspended layout, saved in the now-free request table.
+     * An eviction can drop earlier measurements, so that turn restarts instead. */
+    size_t ht_off = am_align8(sizeof(LAux) * (size_t)((tree_cap - 64U) / (uint32_t)sizeof(AmTNode)));
+    Lay *saved = (Lay *)(void *)(app->scratch.base + ht_off);
+    int rc;
+    if (app->turn_state == AM_TURN_MEASURE && !t->mcache_evicted &&
+        app->scratch.used >= ht_off + sizeof(Lay) && saved->token == t->token) {
+        L = *saved;
+        L.misses = 0; L.mmq_pos = AM_AMMQ_HDR_SIZE; app->mreq_count = 0;
+        app->ctx.work = L.pass_work;
+        goto passes;
+    }
+    L.app = app; L.ctx = &app->ctx; L.token = t->token;
     app->frame.used = t->frame_mark;
     app->ctx.fuel = t->fuel_mark;
     app->ctx.work = t->work_mark;
@@ -932,7 +904,6 @@ int am_layout_run(AmApp *app) {
     L.tb = app->tree_buf[1U - app->tree_active];
     L.th = am_tree_hdr(L.tb);
     am_memset(L.th, 0, sizeof(*L.th));
-    uint32_t tree_cap = app->cfg.tree_snapshot_bytes & ~7U;
     L.th->magic = AM_TREE_MAGIC; L.th->cap = tree_cap;
     L.th->measure_env_gen = t->measure_env_gen;
     L.th->vp_w = t->vp.w; L.th->vp_h = t->vp.h;
@@ -957,23 +928,18 @@ int am_layout_run(AmApp *app) {
     }
     L.ob = (t->has_old_tree) ? app->tree_buf[app->tree_active] : NULL;
     lay_refresh_spaces(&L);
-    int rc = lay_index_old_lists(&L);
+    rc = am_index_old_lists(app, L.ob, &L.old_list_ht, &L.old_list_cap);
     if (rc != AM_OK || (rc = lay_build_roots(&L, t->view_root)) != AM_OK) return rc;
-    uint32_t main_count = L.th->node_count;
+    L.main_count = L.th->node_count;
 
-    int32_t root_x = 0, root_y = t->vp.safe_top, root_w = t->vp.w;
-    int64_t content_h64;
+    int32_t root_x = 0, root_y = t->vp.safe_top, root_w = t->vp.w, bot = t->vp.safe_bot;
     if (store_w3_env) {
-        int64_t x64 = t->vp.w < t->vp.safe_left ? t->vp.w : t->vp.safe_left;
-        int64_t y64 = t->vp.h < t->vp.safe_top ? t->vp.h : t->vp.safe_top;
-        int64_t bot64 = t->vp.safe_bot > t->vp.keyboard_bot ? t->vp.safe_bot : t->vp.keyboard_bot;
-        root_x = (int32_t)x64; root_y = (int32_t)y64;
-        root_w = (int32_t)am_clamp_i64((int64_t)t->vp.w - x64 - (int64_t)t->vp.safe_right, 0, AM_Q4_COORD_MAX);
-        content_h64 = (int64_t)t->vp.h - y64 - bot64;
-    } else {
-        content_h64 = (int64_t)t->vp.h - (int64_t)t->vp.safe_top - (int64_t)t->vp.safe_bot;
+        root_x = t->vp.w < t->vp.safe_left ? t->vp.w : t->vp.safe_left;
+        root_y = t->vp.h < t->vp.safe_top ? t->vp.h : t->vp.safe_top;
+        bot = t->vp.safe_bot > t->vp.keyboard_bot ? t->vp.safe_bot : t->vp.keyboard_bot;
+        root_w = (int32_t)am_clamp_i64((int64_t)t->vp.w - root_x - t->vp.safe_right, 0, AM_Q4_COORD_MAX);
     }
-    int32_t content_h = (int32_t)am_clamp_i64(content_h64, 0, AM_Q4_COORD_MAX);
+    int32_t content_h = (int32_t)am_clamp_i64((int64_t)t->vp.h - root_y - bot, 0, AM_Q4_COORD_MAX);
     AmTPresent *p = (AmTPresent *)(void *)(L.tb + L.th->present_off);
     for (uint32_t i = 0; i <= L.th->present_count; ++i) {
         uint32_t r = i == 0U ? L.th->main_root : p[i - 1U].root;
@@ -983,9 +949,13 @@ int am_layout_run(AmApp *app) {
         if (i != 0U && app->profile == AM_PROFILE_UI_V1 && p[i - 1U].pres_kind == AM_PRES_SHEET)
             n->h = (int32_t)am_clamp_i64((int64_t)t->vp.h - root_y - AM_SHEET_TOP_MARGIN_Q4, 0, AM_Q4_COORD_MAX);
     }
-    uint32_t rows = 0;
-    rc = lay_subtrees(&L, 0, (L.th->main_root != 0U) + L.th->present_count);
-    if (rc == AM_OK && (rc = lay_lists(&L, main_count, &rows)) == AM_OK) rc = lay_subtrees(&L, main_count, rows);
+passes:
+    rc = AM_OK;
+    if (!L.rows_ready) {
+        rc = lay_subtrees(&L, 0, (L.th->main_root != 0U) + L.th->present_count);
+        if (rc == AM_OK && (rc = lay_lists(&L, L.main_count, &L.rows)) == AM_OK) L.rows_ready = true;
+    }
+    if (rc == AM_OK) rc = lay_subtrees(&L, L.main_count, L.rows);
     if (rc == AM_STATUS_MEASURE_PENDING) {
         uint32_t count = app->mreq_count;
         if (count == 0U) return AM_ERR_OOM;
@@ -994,6 +964,7 @@ int am_layout_run(AmApp *app) {
         t->measure_round = L.round;
         am_ammq_write_header(app->mmq_buf, L.round, t->token, t->measure_env_gen, count);
         app->mmq_len = L.mmq_pos;
+        *(Lay *)(void *)L.mreq_ht = L;
         return AM_STATUS_MEASURE_PENDING;
     }
     if (rc != AM_OK) return rc;
