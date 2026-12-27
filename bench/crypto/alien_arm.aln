@@ -1,6 +1,6 @@
 ;;; bench/crypto/alien_arm.aln -- Alien -O2 arm for the classical + PQC crypto benchmark suite
 ;;; Usage: alien_arm --call main --args '("<action>")'
-;;; Actions: verify | <workload>, where <workload> is one of the 16 names in `workloads` below.
+;;; Actions: verify | <workload>, where <workload> is one of the 17 names in `workloads` below.
 ;;; Every workload is a deterministic loop whose final output is hashed by `verify`, so the exact
 ;;; loop that is timed is the loop that is cross-checked bit-for-bit against OpenSSL and Go.
 
@@ -45,6 +45,7 @@
     ((or (equal w "p256_sign") (equal w "p256_verify")) 1000)
     ((equal w "mlkem768_keygen") 1000)
     ((or (equal w "mlkem768_encaps") (equal w "mlkem768_decaps")) 1000)
+    ((equal w "mldsa65_keygen") 300)
     ((equal w "mldsa65_sign") 100)
     ((equal w "mldsa65_verify") 300)
     (t (error (cat "unknown workload: " w)))))
@@ -142,6 +143,11 @@
       (must (equal (ok! (kem/mlkem-decaps-expanded dk ct)) want) "mlkem768 decaps")
       (kem-decaps-loop (fx+ i 1) n dk ct want))))
 
+;; Repeated ML-DSA-65 key generation; the next seed is the first 32 bytes of the public key. Returns the last public key.
+(def- dsa-keygen-loop ((i i64) (n i64) (xi str) (last str)) -> str
+  (if (fx>= i n) last
+    (let ((pk (dsa/keypair-pk (ok! (dsa/mldsa-keygen 65 xi))))) (dsa-keygen-loop (fx+ i 1) n (sub pk 0 32) pk))))
+
 ;; Deterministic (rnd = 0^32) ML-DSA-65 sign chain with empty context and the signing key expanded once (as the
 ;; OpenSSL and Go key objects are): each signature is the next message.
 (def- dsa-sign-loop ((i i64) (n i64) (sk dsa/SigningKey) (msg str)) -> str
@@ -202,6 +208,7 @@
        (let* ((keys (ok! (kem/mlkem768-keygen-internal d z)))
               (e (ok! (kem/mlkem768-encaps-internal (kem/kemkeys-ek keys) m))))
          (kem-decaps-loop 0 n (ok! (kem/mlkem768-expand-dk (kem/kemkeys-dk keys))) (kem/kemenc-ct e) (kem/kemenc-ss e))))
+      ((equal w "mldsa65_keygen") (dsa-keygen-loop 0 n xi ""))
       ((equal w "mldsa65_sign") (dsa-sign-loop 0 n (ok! (dsa/mldsa-expand-sk 65 xi)) (msg0)))
       (t
        (let ((kp (ok! (dsa/mldsa-keygen 65 xi))))
@@ -212,7 +219,7 @@
 (def- workloads () -> (list str)
   (list "aes128gcm_16k" "aes256gcm_16k" "chacha20poly1305_16k" "sha256_64k" "sha512_64k" "sha3_256_16k" "x25519"
         "ed25519_sign" "ed25519_verify" "p256_sign" "p256_verify"
-        "mlkem768_keygen" "mlkem768_encaps" "mlkem768_decaps" "mldsa65_sign" "mldsa65_verify"))
+        "mlkem768_keygen" "mlkem768_encaps" "mlkem768_decaps" "mldsa65_keygen" "mldsa65_sign" "mldsa65_verify"))
 
 ;; Dispatch one workload family for n iterations.
 (def- run-workload ((w str) (n i64)) -> str

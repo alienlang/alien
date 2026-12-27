@@ -38,57 +38,109 @@
     (cat (bytes-byte (fxand x 255)) (bytes-byte (fxshr x 8))))
 
   ;; ---------------------------------------------------------------------------
-  ;; Fixed-work oblivious samplers. Candidates are packed as value | mark << vb | shift << (vb + 1), where shift is
-  ;; the number of unmarked candidates before this one, then moved left by an order-preserving compaction network:
-  ;; pass b shifts every marked candidate whose shift has bit b set by 2^b. Processing bits from low to high keeps
-  ;; the marked candidates distinct and ordered, so after the last pass the k-th accepted value sits in slot k.
+  ;; Fixed-work oblivious samplers. A candidate is value | mark << vb | shift << (vb + 1), where shift is the number of
+  ;; unmarked candidates before this one. An order-preserving compaction network moves the marked ones left: pass b
+  ;; shifts every marked candidate whose shift has bit b set by 2^b slots. Processing bits from low to high keeps the
+  ;; marked candidates distinct and ordered, so after the last pass the k-th accepted value sits in slot k.
   ;; Every pass touches every slot at public indices only, so no secret value selects an address or a branch.
+  ;; We do not rely on the usual argument that the positions of rejected ExpandS candidates may leak, and therefore do more
+  ;; work here than a sampler that rejects with a branch.
+  ;;
+  ;; Several candidates share one word, slot K j + i in bits L i to L (i + 1) - 1 of word j:
+  ;;   ExpandS       K = 4, L = 15: value < 2^4, mark, shift <= 1023 < 2^10.
+  ;;   SampleInBall  K = 3, L = 18: value < 2^8, mark, shift <= 511 < 2^9.
+  ;; So K L <= 60, and every word stays in 0..2^60 - 1, the non-negative fixnums. AND, XOR and shifts have no carry. The
+  ;; only arithmetic on a word is the product in lane-moves: its factor has at most bit L i set for each lane i, and
+  ;; 2^L - 1 times that fills exactly bits L i to L (i + 1) - 1. The K partial products share no bit, so nothing carries
+  ;; into another lane, and the sum is at most 2^60 - 1.
   ;; ---------------------------------------------------------------------------
 
-  ;; 1 when packed candidate e (a variable; value bits vb) is marked and its shift has bit b set, else 0.
-  (defmacro moves (e vb b)
-    `(fxand (fxand 1 (fxshr ,e ,vb)) (fxshr ,e (fx+ (fx+ ,vb 1) ,b))))
+  ;; All ones in every lane of x whose candidate is marked and has bit k - vb - 1 of its shift set, else zero. ones has bit
+  ;; 0 of each lane, which drops the bits that the shifts bring in from the next lane, and full is 2^L - 1.
+  (defmacro lane-moves (x vb k ones full)
+    `(fx* (fxand (fxand (fxshr ,x ,vb) (fxshr ,x ,k)) ,ones) ,full))
 
-  ;; One compaction pass at distance d = 2^b over slots j..n: slot j takes slot j + d when that candidate moves,
-  ;; and is cleared when its own candidate moved out; slot j + d is read before it is written.
-  (def- compact-pass ((w !i64-vec) (j i64) (n i64) (d i64) (vb i64) (b i64)) -> !i64-vec
-    (if (fx>= j n)
+  ;; One step for the word own (a variable) with the word src (a variable) of the slots 2^b further on: each lane takes
+  ;; that of src when the candidate there moves, and is cleared when its own candidate moves away.
+  (defmacro lane-step (own src vb k ones full)
+    `(let ((stay# (fxand ,own (fxxor -1 (lane-moves ,own ,vb ,k ,ones ,full)))))
+       (fxxor stay# (fxand (lane-moves ,src ,vb ,k ,ones ,full) (fxxor ,src stay#)))))
+
+  ;; x cut to 60 bits, which changes no word (see above). It keeps the bound in the code, and likewise the masks on the
+  ;; public indices below, so the constant-time checker can prove that no overflow check depends on a secret.
+  (defmacro word60 (x) `(fxand ,x 1152921504606846975))
+
+  ;; Words of an ExpandS buffer: 1024 candidates in 256, then zeros for the slots past the end that the passes read, at
+  ;; most 32 words on (pass 7), and at small-status the accepted count, which no pass reads.
+  (def- small-status () -> i64 288)
+
+  ;; ExpandS pass at distance 4 q >= 4 over words j..end, k = 5 + b. Word j + q is read before it is written.
+  (def- small-far ((w !i64-vec) (j i64) (end i64) (q i64) (k i64)) -> !i64-vec
+    (if (fx>= j end)
       w
-      (let* ((own (i64-vec-ref w j))
-             (src (if (fx< (fx+ j d) n) (i64-vec-ref w (fx+ j d)) 0))
-             (mv (fx- 0 (moves src vb b)))
-             (stay (fxand own (fx- (moves own vb b) 1))))
-        (compact-pass (put w j (fxxor stay (fxand mv (fxxor src stay)))) (fx+ j 1) n d vb b))))
+      (let* ((i (fxand j 255)) (own (word60 (i64-vec-ref w i))) (src (word60 (i64-vec-ref w (fxand (fx+ i q) 511)))))
+        (small-far (put w i (word60 (lane-step own src 4 k 35185445863425 32767))) (fx+ j 1) end q k))))
 
-  ;; Run the compaction passes for shift bits b..bits-1 over the n packed candidates.
-  (def- compact ((w !i64-vec) (n i64) (vb i64) (b i64) (bits i64)) -> !i64-vec
-    (if (fx>= b bits)
+  ;; ExpandS pass at distance 1 or 2, down = 15 or 30 bits: the source slots straddle words j and j + 1. The mask keeps
+  ;; the low 60 - up bits of word j + 1, so that the shift up by up = 60 - down stays below 2^60.
+  (def- small-near ((w !i64-vec) (j i64) (down i64) (up i64) (mask i64) (k i64)) -> !i64-vec
+    (if (fx>= j 256)
       w
-      (compact (compact-pass w 0 n (fxshl 1 b) vb b) n vb (fx+ b 1) bits)))
+      (let* ((i (fxand j 255)) (own (word60 (i64-vec-ref w i)))
+             (src (word60 (fxor (fxshr own down) (fxshl (fxand (i64-vec-ref w (fx+ i 1)) mask) up)))))
+        (small-near (put w i (word60 (lane-step own src 4 k 35185445863425 32767))) (fx+ j 1) down up mask k))))
 
-  ;; Pack all 1024 nibbles in FIPS order (value 4 bits): the first 256 accepted are marked, slot 1024 keeps the
+  ;; ExpandS passes b = 2..9. Only slots 0..255 are used, so pass b can stop at slot 1280 - 2^(b+1), the last one that a
+  ;; later pass can still bring there.
+  (def- small-compact ((w !i64-vec) (b i64)) -> !i64-vec
+    (if (fx>= b 10)
+      w
+      (let ((end (fx- 320 (fxshl 1 (fx- b 1)))))
+        (small-compact (small-far w 0 (if (fx< end 256) end 256) (fxshl 1 (fx- b 2)) (fx+ 5 b)) (fx+ b 1)))))
+
+  ;; -1 when nibble x is accepted while fewer than 256 were, else 0. limit is 15 or 9.
+  (defmacro small-take (x limit cursor)
+    `(fxand (n/sign-mask (fx- ,x ,limit)) (n/sign-mask (fx- ,cursor 256))))
+
+  ;; Candidate i from nibble x: the value, reduced mod 5 for eta = 2, its mark and the number rejected before it.
+  (defmacro small-candidate (x take eta i cursor)
+    `(fxor (fxor (if (fx= ,eta 2) (fx- ,x (fx* 5 (fxshr (fx* 13 ,x) 6))) ,x) (fxshl (fxand ,take 1) 4))
+       (fxshl (fx- ,i ,cursor) 5)))
+
+  ;; Pack all 1024 nibbles in FIPS order, four a word: the first 256 accepted are marked, slot small-status keeps the
   ;; accepted count. With p >= 9/16, Hoeffding bounds exhaustion by exp(-2*(576-256)^2/1024) = exp(-200) per
   ;; polynomial, or at most 15*exp(-200) for ExpandS.
-  (def- small-pack ((w !i64-vec) (buf str) (eta i64) (i i64) (cursor i64)) -> !i64-vec
-    (if (fx>= i 1024)
-      (put w 1024 cursor)
-      (let* ((x (fxand 15 (fxshr (byte buf (fxshr i 1)) (fxshl (fxand i 1) 2))))
-             (limit (if (fx= eta 2) 15 9))
-             (take (fxand (n/sign-mask (fx- x limit)) (n/sign-mask (fx- cursor 256))))
-             (r (if (fx= eta 2) (fx- x (fx* 5 (fxshr (fx* 13 x) 6))) x))
-             (e (fxor (fxor r (fxshl (fxand take 1) 4)) (fxshl (fx- i cursor) 5))))
-        (small-pack (put w i e) buf eta (fx+ i 1) (fx- cursor take)))))
+  (def- small-pack ((w !i64-vec) (buf str) (eta i64) (j i64) (cursor i64)) -> !i64-vec
+    (if (fx>= j 256)
+      (put w (small-status) cursor)
+      (let* ((g (bytes-u16-at buf (fxshl j 1))) (limit (if (fx= eta 2) 15 9)) (i (fxshl j 2))
+             (x0 (fxand g 15)) (x1 (fxand (fxshr g 4) 15)) (x2 (fxand (fxshr g 8) 15)) (x3 (fxshr g 12))
+             (t0 (small-take x0 limit cursor)) (c1 (fx- cursor t0))
+             (t1 (small-take x1 limit c1)) (c2 (fx- c1 t1))
+             (t2 (small-take x2 limit c2)) (c3 (fx- c2 t2))
+             (t3 (small-take x3 limit c3))
+             (e01 (fxor (small-candidate x0 t0 eta i cursor) (fxshl (small-candidate x1 t1 eta (fx+ i 1) c1) 15)))
+             (e23 (fxor (small-candidate x2 t2 eta (fx+ i 2) c2) (fxshl (small-candidate x3 t3 eta (fx+ i 3) c3) 15))))
+        (small-pack (put w (fxand j 255) (word60 (fxor (fxand e01 1073741823) (fxshl (fxand e23 1073741823) 30)))) buf eta (fx+ j 1) (fx- c3 t3)))))
 
-  ;; Copy the 256 compacted coefficients eta - r into v at o.
-  (def- small-emit ((v !i64-vec) (o i64) (w i64-vec) (eta i64) (k i64)) -> !i64-vec
-    (if (fx>= k 256)
+  ;; Copy the 256 compacted coefficients eta - r into v at o, four from each of the first 64 words.
+  (def- small-emit ((v !i64-vec) (o i64) (w i64-vec) (eta i64) (j i64)) -> !i64-vec
+    (if (fx>= j 64)
       v
-      (small-emit (put v (fx+ o k) (fx- eta (fxand 15 (i64-vec-ref w k)))) o w eta (fx+ k 1))))
+      (let* ((x (word60 (i64-vec-ref w (fxand j 63)))) (p (fx+ o (fxshl (fxand j 63) 2)))
+             ((v !i64-vec) (put v p (fx- eta (fxand 15 x))))
+             ((v !i64-vec) (put v (fx+ p 1) (fx- eta (fxand 15 (fxshr x 15)))))
+             ((v !i64-vec) (put v (fx+ p 2) (fx- eta (fxand 15 (fxshr x 30)))))
+             ((v !i64-vec) (put v (fx+ p 3) (fx- eta (fxand 15 (fxshr x 45))))))
+        (small-emit v o w eta (fx+ j 1)))))
 
   ;; @opt-hot Sample one ExpandS polynomial into v at o from all 1024 nibbles, OR-ing 256 - accepted into the status slot.
   (def- small-loop ((v !i64-vec) (o i64) (buf str) (eta i64)) -> !i64-vec
-    (let* (((w !i64-vec) (compact (small-pack (i64-vec-make 1025 0) buf eta 0 0) 1024 4 0 10))
-           (miss (fx- 256 (i64-vec-ref w 1024)))
+    (let* (((w !i64-vec) (small-pack (i64-vec-make 289 0) buf eta 0 0))
+           ((w !i64-vec) (small-near w 0 15 45 32767 5))
+           ((w !i64-vec) (small-near w 0 30 30 1073741823 6))
+           ((w !i64-vec) (small-compact w 2))
+           (miss (fx- 256 (i64-vec-ref w (small-status))))
            ((v !i64-vec) (small-emit v o w eta 0))
            (status (fxand (fx- (i64-vec-len v) 1) 8191)))
       (put v status (fxor miss (i64-vec-ref v status)))))
@@ -120,15 +172,53 @@
         (expand-s (small-x4 v r eta nonce 0 (if (fx< (fx- count nonce) 4) (fx- count nonce) 4))
                   seed eta (fx+ nonce 4) count))))
 
-  ;; Pack the 512 SampleInBall candidates (value 8 bits, indexed 0..511) in FIPS order: a candidate j is accepted when
-  ;; j <= cursor while the ball is not full; slot 512 keeps 256 minus the final cursor (0 on success).
-  (def- ball-pack ((w !i64-vec) (buf str) (first i64) (i i64) (cursor i64)) -> !i64-vec
-    (if (fx>= i 512)
-      (put w 512 (fx- 256 cursor))
-      (let* ((j (byte buf (fx+ i 8)))
-             (take (fxand (n/sign-mask (fx- j (fx+ cursor 1))) (n/sign-mask (fx- cursor 256))))
-             (e (fxor (fxor j (fxshl (fxand take 1) 8)) (fxshl (fx- i (fx- cursor first)) 9))))
-        (ball-pack (put w i e) buf first (fx+ i 1) (fx- cursor take)))))
+  ;; Words of a SampleInBall buffer: 512 candidates in 171, then zeros for the slots past the end that the passes read, at
+  ;; most up to word 181 (pass 5), and at ball-status 256 minus the final cursor, which no pass reads. With 256 words in
+  ;; front of that, every index cut to 8 bits is inside.
+  (def- ball-status () -> i64 256)
+
+  ;; -1 when candidate x is accepted at this cursor, that is x <= cursor while the ball is not full, else 0.
+  (defmacro ball-take (x cursor)
+    `(fxand (n/sign-mask (fx- ,x (fx+ ,cursor 1))) (n/sign-mask (fx- ,cursor 256))))
+
+  ;; Candidate i with value x: its mark and the number rejected before it, cut to its 18 bits.
+  (defmacro ball-candidate (x take first i cursor)
+    `(fxand (fxor (fxor ,x (fxshl (fxand ,take 1) 8)) (fxshl (fx- ,i (fx- ,cursor ,first)) 9)) 262143))
+
+  ;; Pack the 512 SampleInBall candidates (indexed 0..511) in FIPS order, three a word. The last word has only two, and slot
+  ;; ball-status keeps 256 minus the final cursor (0 on success).
+  (def- ball-pack ((w !i64-vec) (buf str) (first i64) (j i64) (cursor i64)) -> !i64-vec
+    (if (fx>= j 171)
+      (put w (ball-status) (fx- 256 cursor))
+      (let* ((i (fx* 3 j)) (two (fx= j 170))
+             (x0 (byte buf (fx+ i 8))) (t0 (ball-take x0 cursor)) (c1 (fx- cursor t0))
+             (x1 (byte buf (fx+ i 9))) (t1 (ball-take x1 c1)) (c2 (fx- c1 t1))
+             (x2 (byte buf (if two 0 (fx+ i 10)))) (t2 (if two 0 (ball-take x2 c2)))
+             (e0 (ball-candidate x0 t0 first i cursor)) (e1 (ball-candidate x1 t1 first (fx+ i 1) c1))
+             (e2 (if two 0 (ball-candidate x2 t2 first (fx+ i 2) c2))))
+        (ball-pack (put w (fxand j 255) (word60 (fxor e0 (fxor (fxshl e1 18) (fxshl e2 36))))) buf first (fx+ j 1) (fx- c2 t2)))))
+
+  ;; SampleInBall pass over words j..end, k = 9 + b. 2^b = 3 q + 1 or 3 q + 2, so the source slots always straddle words
+  ;; j + q and j + q + 1: down = 18 or 36 bits. up = 54 - down, and the mask keeps the low 54 - up bits, as in small-near.
+  (def- ball-pass ((w !i64-vec) (j i64) (end i64) (q i64) (down i64) (k i64)) -> !i64-vec
+    (if (fx>= j end)
+      w
+      (let* ((i (fxand j 255)) (own (word60 (i64-vec-ref w i))) (up (fx- 54 down)) (mask (fx- (fxshl 1 down) 1))
+             (src (word60 (fxor (fxshr (word60 (i64-vec-ref w (fxand (fx+ i q) 255))) down)
+                            (fxshl (fxand (i64-vec-ref w (fxand (fx+ (fx+ i q) 1) 255)) mask) up)))))
+        (ball-pass (put w i (word60 (lane-step own src 8 k 68719738881 262143))) (fx+ j 1) end q down k))))
+
+  ;; SampleInBall passes b..8. Only the first tau <= 60 slots are used, so pass b can stop at slot 576 - 2^(b+1). The mask
+  ;; on end changes nothing and shows the constant-time checker that it is not negative, which a quotient does not.
+  (def- ball-compact ((w !i64-vec) (b i64)) -> !i64-vec
+    (if (fx>= b 9)
+      w
+      (let* ((d (fxshl 1 b)) (end (fxand 255 (fx/ (fx- 578 (fxshl d 1)) 3))))
+        (ball-compact (ball-pass w 0 (if (fx< end 171) end 171) (fx/ d 3) (if (fx= (fxand b 1) 0) 18 36) (fx+ 9 b)) (fx+ b 1)))))
+
+  ;; Value in compacted slot k of a SampleInBall buffer; k is public.
+  (def- ball-choice ((w i64-vec) (k i64)) -> i64
+    (let ((j (fx/ k 3))) (fxand 255 (fxshr (word60 (i64-vec-ref w (fxand j 31))) (fx* 18 (fx- k (fx* 3 j)))))))
 
   ;; @opt-hot Move every earlier ball entry sitting at position j (oblivious over the public prefix m < k) to position i.
   (def- ball-move ((pos !i64-vec) (m i64) (k i64) (j i64) (i i64)) -> !i64-vec
@@ -144,7 +234,7 @@
   (def- ball-steps ((pos !i64-vec) (w i64-vec) (first i64) (tau i64) (k i64)) -> !i64-vec
     (if (fx>= k tau)
       pos
-      (let* ((j (fxand 255 (i64-vec-ref w k)))
+      (let* ((j (ball-choice w k))
              ((pos !i64-vec) (ball-move pos 0 k j (fx+ first k))))
         (ball-steps (put pos k j) w first tau (fx+ k 1)))))
 
@@ -189,8 +279,8 @@
   ;; with slot 256 = 256 minus the final cursor.
   (def- ball-ct ((buf str) (tau i64)) -> i64-vec
     (let* ((first (fx- 256 tau))
-           ((w !i64-vec) (compact (ball-pack (i64-vec-make 513 0) buf first 0 first) 512 8 0 9))
-           (status (i64-vec-ref w 512))
+           ((w !i64-vec) (ball-compact (ball-pack (i64-vec-make 257 0) buf first 0 first) 0))
+           (status (i64-vec-ref w (ball-status)))
            (pos (ball-steps (i64-vec-make tau 0) w first tau 0))
            ;; tau in 1..60 => (tau+4)/5 in 1..12; mask with 15 so Level A/B --ct-check retains end >= 0 across l.mulh.
            (end (fxand 15 (fx/ (fx+ tau 4) 5)))
