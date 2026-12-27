@@ -1,0 +1,125 @@
+#!/usr/bin/env alien-run
+;;; Runs the LZ4 malformed matrix natively at -O1, -O2 and -Os, in compact
+;;; Wasm32, and against the reference lz4 -dc. Each native build also runs
+;;; with a 64 KiB nursery, because several cases decode more than that by
+;;; design and the caps have to hold while the collector is busy.
+;;;
+;;; The oracle batch carries its own counts, so the runner can't pass by
+;;; checking fewer streams than the test built. Rejections need a clean
+;;; nonzero exit: a timeout (124) or a signal (128 and up) would mean the
+;;; reference tool hung or crashed, which says nothing about the wire.
+;;;
+;;; Usage: run_lz4_malformed_matrix.aln ALIEN SCRATCH
+(import sh :as sh)
+(import str :as s)
+(import testkit :as tk)
+
+;; The marker every build must print, case count included.
+(def- marker () -> str "LZ4_MALFORMED_MATRIX_OK cases=388 ALL_TESTS_PASSED")
+
+;; Runs one bounded command and requires exit zero, plus the exact stdout
+;; line marker when one is given.
+(def- check ((argv (list str)) (line (? str))) -> str (!fs-ro !exec)
+  (let ((r (sh/exec-timeout 300 nil argv "")))
+    (if (and (fx= (at r 0) 0) (or (null line) (tk/has-output-line (at r 1) line)))
+      (at r 1)
+      (error (cat "lz4 malformed matrix failed: " (format-sexp argv) "\n" (at r 1) (at r 2))))))
+
+;; Builds one native profile and runs it with both nursery sizes.
+(def- profile ((alien str) (dir str) (opt str) (name str)) -> str (!fs-ro !exec)
+  (let* ((bin (sh/path-join dir name))
+         (_b (check (list alien opt "--strict-types" "--caps" "none" "--lib-dir" "lib"
+                          "--file" "tests/stdlib/codec/compression/lz4_malformed_matrix_test.aln"
+                          "--bin" bin) nil))
+         (line (cat "\"" (marker) "\""))
+         (_n (check (list bin "--call" "main") line))
+         (_g (check (list bin "--gc-size" "65536" "--call" "main") line)))
+    bin))
+
+;; Decodes the accepted streams with the reference tool and compares the
+;; digest of each one. The batch holds a wire length, a SHA-256 of the
+;; content, then the wire, and this returns the offset it stopped at.
+(def- accepted ((lz4 str) (data str) (pos i64) (left i64) (n i64)) -> i64 (!fs-ro !exec)
+  (if (fx= left 0) pos
+    (let* ((flen (bytes-u32-at data pos)) (fend (fx+ (fx+ pos 36) flen)))
+      (if (fx> fend (len data))
+        (error (cat "lz4 oracle stream " (str n) " overruns the batch"))
+        (let ((r (sh/exec-timeout 60 nil (list lz4 "-dc" "-q") (sub data (fx+ pos 36) fend))))
+          (if (and (fx= (at r 0) 0) (equal (sha256 (at r 1)) (sub data (fx+ pos 4) (fx+ pos 36))))
+            (accepted lz4 data fend (fx- left 1) (fx+ n 1))
+            (error (cat "lz4 oracle stream " (str n) ": lz4 -dc rc=" (str (at r 0)) " " (at r 2)))))))))
+
+;; Feeds the hostile streams to the reference tool and requires a clean
+;; refusal of each. Only cases both decoders reject travel in the batch.
+(def- refused ((lz4 str) (data str) (pos i64) (left i64) (n i64)) -> i64 (!fs-ro !exec)
+  (if (fx= left 0) pos
+    (let* ((flen (bytes-u32-at data pos)) (fend (fx+ (fx+ pos 4) flen)))
+      (if (fx> fend (len data))
+        (error (cat "lz4 oracle rejection " (str n) " overruns the batch"))
+        (let* ((r (sh/exec-timeout 60 nil (list lz4 "-dc" "-q") (sub data (fx+ pos 4) fend)))
+               (rc (at r 0)))
+          (if (and (fx> rc 0) (not (fx= rc 124)) (fx< rc 128))
+            (refused lz4 data fend (fx- left 1) (fx+ n 1))
+            (error (cat "lz4 oracle rejection " (str n) ": lz4 -dc rc=" (str rc) " " (at r 2)))))))))
+
+;; Exports the batch from bin and checks both halves, refusing a batch that
+;; ends early or leaves bytes over.
+(def- oracle ((lz4 str) (bin str)) -> bool (!fs-ro !exec)
+  (let* ((text (s/trim (check (list bin "--call" "oracle-batch-hex") nil)))
+         (hex (if (and (fx>= (len text) 2) (fx= (byte text 0) 34)) (sub text 1 (fx- (len text) 1)) ""))
+         (data (s/hex-to-bytes hex)))
+    (if (or (null data) (fx< (len data) 8))
+      (error "lz4 oracle batch did not export")
+      (let* ((good (bytes-u32-at data 0)) (bad (bytes-u32-at data 4))
+             (mid (accepted lz4 data 8 good 0))
+             (end (refused lz4 data mid bad 0)))
+        (if (and (fx= good 76) (fx= bad 19) (fx= end (len data))) t
+          (error (cat "lz4 oracle checked " (str good) " accepted and " (str bad)
+                      " refused streams, ending at " (str end) " of " (str (len data)))))))))
+
+;; Builds the suite for compact Wasm32 without tail calls and runs it under
+;; Node. The suite itself has no capabilities, so a wrapper gives it the
+;; io it needs to print the marker.
+(def- wasm ((alien str) (dir str) (node str)) -> bool (!fs !fs-ro !exec)
+  (let* ((src (read-file "tests/stdlib/codec/compression/lz4_malformed_matrix_test.aln"))
+         (wsrc (sh/path-join dir "lz4_matrix_wasi.aln"))
+         (js (sh/path-join dir "run_wasi.cjs"))
+         (wout (sh/path-join dir "lz4_matrix.wasm"))
+         (_w (write-file wsrc (cat (s/replace-all src "(def main () -> str" "(def wasm-test-main () -> str")
+                                   "\n(def main () -> i64 !io (progn (print (wasm-test-main)) 0))\n")))
+         (_j (write-file js
+               (cat "const fs=require('node:fs'),{WASI}=require('node:wasi'),p=process.argv[2];"
+                    "const w=new WASI({version:'preview1',args:[p],env:{}});"
+                    "const imps=w.getImportObject(),fw=imps.wasi_snapshot_preview1.fd_write;"
+                    "imps.wasi_snapshot_preview1={...imps.wasi_snapshot_preview1,fd_write:(fd,iv,n,nw)=>fw(fd,iv,n,nw)};"
+                    "WebAssembly.instantiate(fs.readFileSync(p),imps)"
+                    ".then(({instance})=>{const rc=w.start(instance)||0;const e=instance.exports;"
+                    "const lp=e.alien_last_error?e.alien_last_error():0;"
+                    "if(lp){const m=new Uint8Array(e.memory.buffer);"
+                    "console.error(new TextDecoder().decode(m.subarray(lp,m.indexOf(0,lp))));process.exit(2);}"
+                    "process.exitCode=rc;})"
+                    ".catch(e=>{console.error(e&&e.message?e.message:e);process.exit(3);});\n")))
+         (_b (check (list alien "-O2" "--target" "wasm32-wasip1" "--wasm-compact" "--wasm-no-tail-call"
+                          "--strict-types" "--caps" "io" "--lib-dir" "lib" "--file" wsrc "--out-obj" wout) nil)))
+    (fx> (len (check (list node "--single-threaded" "--no-warnings" js wout) (marker))) 0)))
+
+;; Runs every profile, using the -O2 build for the reference batch.
+(def- suite ((alien str) (dir str) (lz4 (? str)) (node (? str))) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((_o1 (profile alien dir "-O1" "o1"))
+         (o2 (profile alien dir "-O2" "o2"))
+         (_os (profile alien dir "-Os" "os")))
+    (and (if (null node) t (wasm alien dir node))
+         (if (null lz4) t (oracle lz4 o2)))))
+
+;; CLI entry point. A missing reference tool or Node prints [SKIP] and
+;; downgrades the verdict, rather than letting the native checks speak for it.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((args (cdr (sys-argv))) (lz4 (sh/which "lz4")) (node (sh/sys-which "node")))
+    (cond ((not (fx= (len args) 2)) (progn (print "usage: run_lz4_malformed_matrix.aln ALIEN SCRATCH") 2))
+          ((null (sh/which "timeout")) (progn (tk/skip-suite! "lz4 malformed matrix" "timeout not found") 0))
+          (t (let* ((_l (if (null lz4) (print "[SKIP] lz4 -dc malformed oracle: lz4 not found") nil))
+                    (_n (if (null node) (print "[SKIP] lz4 malformed matrix wasm32: node not found") nil))
+                    (ok (sh/with-temp-dir-in (car (cdr args)) "lz4-malformed"
+                          (lambda ((dir str)) (suite (car args) dir lz4 node)))))
+               (if ok (progn (print (if (and lz4 node) "PASSED" "PASSED-WITH-SKIPS"))
+                             (print "LZ4_MALFORMED_MATRIX_RUNNER_OK") 0) 1))))))

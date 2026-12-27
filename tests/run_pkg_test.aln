@@ -1930,7 +1930,15 @@
            "tests/stdlib/codec/compression/zstd_malformed_matrix_test.aln")
          (run-modes-call repo-dir alien "zstd frame past 2^28 bytes" "tests/stdlib/codec/compression/compression_scale_test.aln"
            (list "--strict-types" "--caps" "io,fs") "zstd-sparse-cursor" nil "COMPRESSION_SCALE_OK" (all-modes))))
-      ((equal kind "lz4") (run-named-checked-codec repo-dir alien tmp-dir "lz4_checked" done))
+      ((equal kind "lz4")
+       (->> done
+         (run-named-checked-codec repo-dir alien tmp-dir "lz4_checked")
+         (run-line-check repo-dir "lz4 frame and block malformed matrix"
+           (list (sh/path-join repo-dir "build/alien-run") "--lib-dir" "lib"
+                 "tests/stdlib/codec/compression/run_lz4_malformed_matrix.aln" alien tmp-dir)
+           nil "LZ4_MALFORMED_MATRIX_RUNNER_OK")
+         (run-a64-cases repo-dir alien tmp-dir "lz4_malformed" "tests/stdlib/codec/compression/lz4_malformed_matrix_test.aln"
+           (list "main") "LZ4_MALFORMED_MATRIX_OK")))
       (t done))))
 
 ;; Compiles the three public codec roots and exercises the strict library through native, GC, AArch64, WASI, opt-notes, and checked codecs.

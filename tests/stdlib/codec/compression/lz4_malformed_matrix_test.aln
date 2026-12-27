@@ -1,0 +1,707 @@
+;;; LZ4 frame and block boundary values, with the hostile shapes that sit
+;;; one byte or one bit past each of them.
+;;;
+;;; The valid side builds its wire bytes by hand from the format rules, so a
+;;; case cannot drift along with the library encoder. It covers the length
+;;; extensions from 15 through 15+8*255 (4-byte and 8-byte chains), match distances from 1 through
+;;; the 65535 ceiling, every skippable magic, linked and independent blocks,
+;;; and content that lands exactly on a block maximum. The neighbouring
+;;; runner feeds those same streams to the reference lz4 -dc, while the
+;;; checks here compare the library against content derived from the
+;;; construction itself.
+;;;
+;;; Hostile cases require the exact diagnostic rather than any error, because
+;;; a rejection for the wrong reason usually means the parser had already
+;;; lost its place. Truncation gets the full sweep: every prefix of a frame
+;;; carrying a content size and both checksums must fail with the message
+;;; its cut point implies, alone and again behind a valid frame. Coverage
+;;; that lives elsewhere stays there. tests/stdlib/codec/lz4_test.aln owns
+;;; encoder, parallel and allocation behaviour, and lz4_checked_test.aln owns
+;;; the checked codec and its error codes.
+;;;
+;;; Three divergences from the reference CLI are pinned below rather than
+;;; hidden. The library is stricter than lz4 -dc in two places where the
+;;; format backs it up: a match offset of zero (the CLI decodes it as zeros)
+;;; and the end-of-block rules (the CLI accepts four final literals, and a
+;;; last match starting 11 bytes before the end). The CLI also accepts a
+;;; declared content size of zero in front of real content, which the
+;;; library reports as a size mismatch. In the other direction,
+;;; the library implements neither the legacy 0x184C2102 frame nor
+;;; dictionary frames, and it calls an empty input a missing frame where
+;;; the CLI exits quietly. The runner therefore puts only cases both sides
+;;; reject in its rejection batch.
+;;;
+;;; Runs with --strict-types --caps none.
+(import lz4 :as l)
+(import compress_bytes :as b)
+(import result :as res)
+
+;; Sums case counts, so every section reports how much it actually checked.
+(def- total-loop ((xs (list i64)) (n i64)) -> i64
+  (if (null xs) n (total-loop (cdr xs) (fx+ n (car xs)))))
+
+;; Returns the total of a list of case counts.
+(def- total ((xs (list i64))) -> i64 (total-loop xs 0))
+
+;; Requires exact decoded bytes and counts one case.
+(def- expect ((label str) (r (res/Result str str)) (want str)) -> i64
+  (match r
+    ((res/Err e) (error (cat label ": " e)))
+    ((res/Ok got) (if (equal got want) 1
+                    (error (cat label ": " (str (len got)) " bytes, want " (str (len want))))))))
+
+;; Requires one exact diagnostic and counts one case.
+(def- reject ((label str) (r (res/Result str str)) (want str)) -> i64
+  (match r
+    ((res/Ok s) (error (cat label ": unexpected success (" (str (len s)) " bytes)")))
+    ((res/Err e) (if (equal e want) 1 (error (cat label ": got " e ", want " want))))))
+
+;; Builds deterministic bytes whose value mixes the low and high index bits.
+;; That mix matters at distance 65535, where a purely periodic pattern could
+;; not tell the right source from a plausible wrong one.
+(def- pat-loop ((i i64) (end i64) (acc !strbuf)) -> str
+  (if (fx>= i end) (strbuf-to-str acc)
+    (pat-loop (fx+ i 1) end
+      (strbuf-push-byte! acc (fxand (fxxor (fx* i 37) (fxshr i 8)) 255)))))
+
+;; Returns n pattern bytes starting at offset start.
+(def- pat-at ((start i64) (n i64)) -> str (pat-loop start (fx+ start n) (strbuf-new n)))
+
+;; Returns the first n pattern bytes, NUL and high bytes included.
+(def- pat ((n i64)) -> str (pat-at 0 n))
+
+;; Appends a length extension: 255 keeps the chain going, anything less ends it.
+(def- ext-loop ((n i64) (acc !strbuf)) -> str
+  (if (fx< n 255) (strbuf-to-str (strbuf-push-byte! acc n))
+    (ext-loop (fx- n 255) (strbuf-push-byte! acc 255))))
+
+;; Encodes the amount by which a length exceeds its saturated nibble.
+(def- ext ((n i64)) -> str (ext-loop n (strbuf-new 8)))
+
+;; Packs the two nibbles of a sequence token, saturating each at 15.
+(def- token ((lits i64) (mlen i64)) -> str
+  (bytes-byte (fxor (fxshl (if (fx< lits 15) lits 15) 4) (if (fx< mlen 15) mlen 15))))
+
+;; Builds one sequence of literals plus a match. The offset is a two-byte
+;; field, so nothing above 65535 exists on the wire to test against.
+(def- seq ((lits str) (dist i64) (mlen i64)) -> str
+  (let ((ln (len lits)) (mn (fx- mlen 4)))
+    (cat (token ln mn) (if (fx>= ln 15) (ext (fx- ln 15)) "") lits
+         (sub (bytes-u32 dist) 0 2) (if (fx>= mn 15) (ext (fx- mn 15)) ""))))
+
+;; Builds a literals-only final sequence, whose low nibble carries no meaning.
+(def- fin-low ((lits str) (low i64)) -> str
+  (let ((ln (len lits)))
+    (cat (bytes-byte (fxor (fxshl (if (fx< ln 15) ln 15) 4) low))
+         (if (fx>= ln 15) (ext (fx- ln 15)) "") lits)))
+
+;; Builds the usual final sequence, with a zero low nibble.
+(def- fin ((lits str)) -> str (fin-low lits 0))
+
+;; Returns what a match at dist must produce after plain. An overlapping
+;; copy repeats the last dist bytes, which is exactly what this builds.
+(def- copied ((plain str) (dist i64) (mlen i64)) -> str
+  (b/repeat-pattern (sub plain (fx- (len plain) dist) (len plain)) mlen))
+
+;; Pairs a one-match block with the content the format says it holds.
+(def- one ((label str) (lits str) (dist i64) (mlen i64) (tail str)) -> (list str)
+  (list label (cat (seq lits dist mlen) (fin tail)) (cat lits (copied lits dist mlen) tail)))
+
+;; FLG bits used below: version 64, independent blocks 32, block checksums
+;; 16, content size 8, content checksum 4, dictionary ID 1. BD selects the
+;; block maximum in its middle bits, so 64, 80, 96 and 112 mean 64 KiB
+;; through 4 MiB.
+
+;; Builds a frame header with a correct descriptor checksum, whatever the
+;; descriptor claims. Hostile descriptors need that, or the checksum would
+;; be the thing under test instead.
+(def- hdr ((flg i64) (bd i64) (extra str)) -> str
+  (let ((d (cat (bytes-byte flg) (bytes-byte bd) extra)))
+    (cat (bytes-u32 407708164) d (bytes-byte (fxand (fxshr (l/xxh32 d) 8) 255)))))
+
+;; Wraps a compressed block, with its XXH32 when chk asks for one.
+(def- blk ((body str) (chk bool)) -> str
+  (cat (bytes-u32 (len body)) body (if chk (bytes-u32 (l/xxh32 body)) "")))
+
+;; Wraps stored bytes behind the 0x80000000 uncompressed flag.
+(def- stored ((body str) (chk bool)) -> str
+  (cat (bytes-u32 (fxor 2147483648 (len body))) body (if chk (bytes-u32 (l/xxh32 body)) "")))
+
+;; Assembles a whole frame from its header fields, blocks and trailing bytes.
+(def- frame ((flg i64) (bd i64) (extra str) (blocks str) (tail str)) -> str
+  (cat (hdr flg bd extra) blocks (bytes-u32 0) tail))
+
+;; Builds skippable frame i, whose magic is 0x184D2A50 plus i.
+(def- skip ((i i64) (pay str)) -> str
+  (cat (bytes-u32 (fx+ 407710288 i)) (bytes-u32 (len pay)) pay))
+
+;; Flips one bit at offset i, leaving every other byte alone.
+(def- flip ((s str) (i i64)) -> str
+  (cat (sub s 0 i) (bytes-byte (fxxor (byte s i) 1)) (sub s (fx+ i 1) (len s))))
+
+;; Repeats a short sequence until the block is long enough for the decoder's
+;; bulk loop, then ends it with five literals. The bulk loop can't reach a
+;; final sequence that small, so this pins the hand-off between the two paths
+;; rather than either one alone.
+(def- bulk-loop ((i i64) (n i64) (lits i64) (dist i64) (wire str) (plain str)) -> (pair str str)
+  (if (fx>= i n) (cons (cat wire (fin "vwxyz")) (cat plain "vwxyz"))
+    (let* ((l (pat-at (fx* i 13) lits)) (p (cat plain l)))
+      (bulk-loop (fx+ i 1) n lits dist (cat wire (seq l dist 18)) (cat p (copied p dist 18))))))
+
+;; Names a bulk block, keeping its construction next to its label.
+(def- bulk ((label str) (n i64) (lits i64) (dist i64)) -> (list str)
+  (let ((r (bulk-loop 0 n lits dist "" ""))) (list label (car r) (cdr r))))
+
+;; Builds sequences from (literals distance match-length) specs while tracking
+;; the content they must produce, starting from plain already decoded.
+(def- build-seqs ((cs (list (tuple str i64 i64))) (wire str) (plain str)) -> (pair str str)
+  (if (null cs) (cons wire plain)
+    (let* ((c (car cs)) (p (cat plain (at c 0))))
+      (build-seqs (cdr cs) (cat wire (seq (at c 0) (at c 1) (at c 2)))
+                  (cat p (copied p (at c 1) (at c 2)))))))
+
+;; Builds only the wire for specs whose content doesn't exist, as with a zero
+;; offset, where there's no honest expected output to track.
+(def- wire-seqs ((cs (list (tuple str i64 i64))) (wire str)) -> str
+  (if (null cs) wire
+    (wire-seqs (cdr cs) (cat wire (seq (at (car cs) 0) (at (car cs) 1) (at (car cs) 2))))))
+
+;; Repeats a self-contained sequence shape with fresh literals each time.
+;; These are the padding that keeps a target sequence inside the window the
+;; decoder's bulk loop will look at, and being self-contained is what lets a
+;; broken bulk loop run on to a wrong answer instead of an incidental error.
+(def- repeat-specs ((i i64) (n i64) (lits i64) (dist i64) (mlen i64)) -> (list (tuple str i64 i64))
+  (if (fx>= i n) nil
+    (cons (vec (pat-at (fx+ 900 (fx* i 17)) lits) dist mlen) (repeat-specs (fx+ i 1) n lits dist mlen))))
+
+;; Puts one target sequence where the bulk loop has to handle it. A history
+;; sequence with a long literal extension comes first, which the bulk loop
+;; hands to the slow path, and well over 88 compressed bytes follow the
+;; target, since the bulk loop won't start a sequence with less than that
+;; left in the block.
+(def- fast-case ((label str) (lits i64) (dist i64) (mlen i64)) -> (list str)
+  (let* ((specs (cons (vec (pat 96) 96 4) (cons (vec (pat-at 500 lits) dist mlen) (repeat-specs 0 10 8 8 18))))
+         (r (build-seqs specs "" "")))
+    (list label (cat (car r) (fin "vwxyz")) (cat (cdr r) "vwxyz"))))
+
+;; Every shape the bulk loop distinguishes: literal widths on both sides of
+;; its word stores, the extended-literal branch and its three bailouts to
+;; the slow path, the short-distance copies from 1 to 7, the wide copies,
+;; and each extended-match tier with the combinations that bail out of it.
+;; A bailout case still has to decode exactly, because the slow path picks
+;; the block up where the bulk loop left it.
+(def- fast-grid () -> (list (list str))
+  (list (fast-case "bulk 9 literals" 9 9 18)
+        (fast-case "bulk 14 literals" 14 14 18)
+        (fast-case "bulk 15 literals short match" 15 16 8)
+        (fast-case "bulk 32 literals" 32 16 18)
+        (fast-case "bulk extended literals short distance" 20 3 18)
+        (fast-case "bulk extended literals past the inline extension" 33 16 18)
+        (fast-case "bulk extended literals extended match" 20 16 19)
+        (fast-case "bulk distance 16 match 16" 8 16 16)
+        (fast-case "bulk distance 16 match 18" 8 16 18)
+        (fast-case "bulk distance 15 match 16" 8 15 16)
+        (fast-case "bulk tiny distance 1" 8 1 18)
+        (fast-case "bulk tiny distance 2" 8 2 18)
+        (fast-case "bulk tiny distance 3" 8 3 18)
+        (fast-case "bulk tiny distance 4" 8 4 18)
+        (fast-case "bulk tiny distance 5" 8 5 18)
+        (fast-case "bulk tiny distance 6" 8 6 18)
+        (fast-case "bulk tiny distance 7" 8 7 18)
+        (fast-case "bulk extended match 19" 8 64 19)
+        (fast-case "bulk extended match 257" 8 64 257)
+        (fast-case "bulk distance 64 match 64" 8 64 64)
+        (fast-case "bulk distance 64 match 100" 8 64 100)
+        (fast-case "bulk distance 64 match 170" 8 64 170)
+        (fast-case "bulk distance 64 match 256" 8 64 256)
+        (fast-case "bulk distance 32 match 32" 8 32 32)
+        (fast-case "bulk distance 32 match 64" 8 32 64)
+        (fast-case "bulk distance 16 match 32" 8 16 32)
+        (fast-case "bulk extended match distance 16 match 33" 8 16 33)
+        (fast-case "bulk extended match distance 32 match 65" 8 32 65)
+        (fast-case "bulk extended match distance 8" 8 8 19)))
+
+;; The valid blocks. Length cases come in pairs around each threshold,
+;; because 18 and 19, or 273 and 274, are where the extension chain starts
+;; and where it grows a second byte.
+(def- valid-blocks () -> (list (list str))
+  (let* ((a "ABCDEFGH") (p65535 (pat 65535)))
+    (append (list (list "empty block" (bytes-byte 0) "")
+          (list "one literal" (fin "x") "x")
+          (list "literal-only 14" (fin (pat 14)) (pat 14))
+          (list "literal-only 525" (fin (pat 525)) (pat 525))
+          (list "final low nibble ignored" (fin-low "hello" 15) "hello")
+          (one "literals 15" (pat 15) 8 20 "vwxyz")
+          (one "literals 15+255" (pat 270) 8 20 "vwxyz")
+          (one "literals 15+255+255" (pat 525) 8 20 "vwxyz")
+          (one "match 18" a 8 18 "vwxyz")
+          (one "match 15+4" a 8 19 "vwxyz")
+          (one "match 273" a 8 273 "vwxyz")
+          (one "match 15+255+4" a 8 274 "vwxyz")
+          (one "match 529" a 8 529 "vwxyz")
+          (one "distance 1 RLE" "q" 1 500 "vwxyz")
+          (one "distance 2" "ab" 2 37 "vwxyz")
+          (one "distance 3" "abc" 3 37 "vwxyz")
+          (one "distance 4" "abcd" 4 37 "vwxyz")
+          (one "distance 7" "abcdefg" 7 37 "vwxyz")
+          (one "distance 8" a 8 37 "vwxyz")
+          (one "distance 1000" (pat 1000) 1000 37 "vwxyz")
+          (one "distance 65535" p65535 65535 16 "vwxyz!")
+          (one "last match starts 12 before the end" a 8 7 "vwxyz")
+          (list "zero-literal second sequence"
+                (cat (seq a 8 8) (seq "" 16 8) (fin "vwxyz")) (cat a a a "vwxyz"))
+          (bulk "bulk short sequences" 40 8 8)
+          (bulk "bulk extended literals" 12 32 16)
+          (one "literals 15+4*255" (pat 1035) 8 20 "vwxyz")
+          (one "match 19+4*255" a 8 1039 "vwxyz")
+          (one "literals 15+7*255" (pat 1800) 8 20 "vwxyz")
+          (one "literals 15+8*255" (pat 2055) 8 20 "vwxyz"))
+            (fast-grid))))
+
+;; Checks each block raw and again inside a frame, since the two entries
+;; share a decoder but not their caps or their buffer sizing.
+(def- check-blocks ((cs (list (list str))) (n i64)) -> i64
+  (if (null cs) n
+    (let* ((c (car cs)) (label (nth 0 c)) (wire (nth 1 c)) (plain (nth 2 c)))
+      (check-blocks (cdr cs)
+        (fx+ n (fx+ (expect (cat label " raw") (l/block-decompress wire) plain)
+                    (expect (cat label " framed")
+                            (l/frame-decompress (frame 96 80 "" (blk wire nil) "")) plain)))))))
+
+;; The frame carrying every optional field at once. Prefix sweeps and several
+;; checksum cases share it, so their offsets can't disagree.
+(def- rich-plain () -> str (nth 2 (one "rich" (pat 20) 8 20 "vwxyz")))
+
+;; Returns the compressed block body of the rich frame.
+(def- rich-body () -> str (nth 1 (one "rich" (pat 20) 8 20 "vwxyz")))
+
+;; Builds the rich frame: content size, block checksum, content checksum.
+(def- rich () -> str
+  (frame 124 64 (bytes-u64 (len (rich-plain))) (blk (rich-body) t)
+         (bytes-u32 (l/xxh32 (rich-plain)))))
+
+;; Concatenates all sixteen skippable magics, each with a different payload.
+(def- all-skips ((i i64) (acc !strbuf)) -> str
+  (if (fx= i 16) (strbuf-to-str acc)
+    (all-skips (fx+ i 1) (strbuf-push-str! acc (skip i (b/repeat-byte i i))))))
+
+;; The second linked block, which has no literals of its own to copy from.
+(def- linked-tail () -> str (cat (seq "" 13 7) (fin "abcde")))
+
+;; Valid streams the block list can't express: framing, checksums, block
+;; maxima and concatenation.
+(def- valid-streams () -> (list (list str))
+  (let* ((a "ABCDEFGH") (p65535 (pat 65535)) (p65536 (pat 65536))
+         (comp65536 (one "x" "q" 1 65530 "vwxyz"))
+         (chk-plain (cat "abc" a (copied a 8 20) "vwxyz"))
+         (end-fr (frame 96 64 "" (stored "end" nil) "")))
+    (list (list "empty frame" (frame 96 64 "" "" "") "")
+          (list "empty frame with size and checksum"
+                (frame 108 64 (bytes-u64 0) "" (bytes-u32 (l/xxh32 ""))) "")
+          (list "skippable only" (skip 0 "meta") "")
+          (list "all sixteen skippable magics" (cat (all-skips 0 (strbuf-new 256)) end-fr) "end")
+          (list "stored block" (frame 96 64 "" (stored (pat 256) nil) "") (pat 256))
+          (list "empty stored and compressed blocks"
+                (frame 96 64 "" (cat (stored "" nil) (blk (bytes-byte 0) nil) (stored "abc" nil)) "") "abc")
+          (list "empty blocks after the content size"
+                (frame 104 64 (bytes-u64 3)
+                       (cat (stored "abc" nil) (blk (bytes-byte 0) nil) (stored "" nil)) "") "abc")
+          (list "rich frame" (rich) (rich-plain))
+          (list "content size alone"
+                (frame 104 64 (bytes-u64 3) (stored "abc" nil) "") "abc")
+          (list "content checksum alone"
+                (frame 100 64 "" (stored "abc" nil) (bytes-u32 (l/xxh32 "abc"))) "abc")
+          (list "block checksums on both kinds"
+                (frame 112 64 "" (cat (stored "abc" t) (blk (nth 1 (one "x" a 8 20 "vwxyz")) t)) "")
+                chk-plain)
+          (list "independent blocks"
+                (frame 96 64 "" (cat (stored "ABCDEFGHIJKLM" nil)
+                                     (blk (nth 1 (one "x" a 8 20 "vwxyz")) nil)) "")
+                (cat "ABCDEFGHIJKLM" a (copied a 8 20) "vwxyz"))
+          (list "linked blocks"
+                (frame 64 64 "" (cat (stored "ABCDEFGHIJKLM" nil) (blk (linked-tail) nil)) "")
+                "ABCDEFGHIJKLMABCDEFGabcde")
+          (list "linked distance 65535"
+                (frame 64 80 "" (cat (stored p65535 nil)
+                                     (blk (cat (seq "" 65535 16) (fin "vwxyz!")) nil)) "")
+                (cat p65535 (sub p65535 0 16) "vwxyz!"))
+          (list "every block maximum"
+                (cat (frame 96 64 "" (stored "EEE" nil) "") (frame 96 80 "" (stored "FFF" nil) "")
+                     (frame 96 96 "" (stored "GGG" nil) "") (frame 96 112 "" (stored "HHH" nil) ""))
+                "EEEFFFGGGHHH")
+          (list "stored block at the maximum" (frame 96 64 "" (stored p65536 nil) "") p65536)
+          (list "compressed block at the maximum"
+                (frame 96 64 "" (blk (nth 1 comp65536) nil) "") (nth 2 comp65536))
+          (list "concatenated mix"
+                (cat (skip 9 "metadata!") (frame 96 64 "" "" "") (frame 96 64 "" (stored "abc" nil) "")
+                     (rich) (skip 3 (b/repeat-byte 46 137)) (frame 96 64 "" "" ""))
+                (cat "abc" (rich-plain))))))
+
+;; Checks a list of named streams against their exact content.
+(def- check-streams ((cs (list (list str))) (n i64)) -> i64
+  (if (null cs) n
+    (check-streams (cdr cs)
+      (fx+ n (expect (nth 0 (car cs)) (l/frame-decompress (nth 1 (car cs))) (nth 2 (car cs)))))))
+
+;; Hostile raw blocks. Offset zero and the end-of-block rules are the cases
+;; the reference CLI waves through, as the header explains.
+(def- hostile-blocks () -> i64
+  (let* ((a "ABCDEFGH") (m (seq a 8 8)))
+    (total (list (reject "no bytes" (l/block-decompress "") "lz4: missing final literal sequence")
+      (reject "literal extension cut" (l/block-decompress (bytes-byte 240)) "lz4: truncated literals")
+      (reject "literal extension unterminated" (l/block-decompress (cat (bytes-byte 240) (bytes-byte 255)))
+              "lz4: truncated literals")
+      (reject "literal extension unterminated twice"
+              (l/block-decompress (cat (bytes-byte 240) (bytes-byte 255) (bytes-byte 255)))
+              "lz4: truncated literals")
+      (reject "literals past the block" (l/block-decompress (cat (bytes-byte 48) "ab"))
+              "lz4: truncated literals")
+      (reject "extended literals past the block"
+              (l/block-decompress (cat (bytes-byte 240) (bytes-byte 255) (bytes-byte 0) (pat 10)))
+              "lz4: truncated literals")
+      (reject "one offset byte" (l/block-decompress (cat (sub m 0 9) (bytes-byte 8)))
+              "lz4: truncated match offset")
+      (reject "offset zero" (l/block-decompress (cat (seq a 0 8) (fin "vwxyz"))) "lz4: invalid match offset")
+      (reject "offset one past the content" (l/block-decompress (cat (seq "ABC" 4 8) (fin "vwxyz")))
+              "lz4: invalid match offset")
+      (reject "offset 65535 with eight bytes decoded"
+              (l/block-decompress (cat (seq a 65535 8) (fin "vwxyz"))) "lz4: invalid match offset")
+      (reject "match extension cut" (l/block-decompress (cat (token 8 15) a (sub (bytes-u32 8) 0 2)))
+              "lz4: truncated match length")
+      (reject "match extension unterminated"
+              (l/block-decompress (cat (token 8 15) a (sub (bytes-u32 8) 0 2) (bytes-byte 255)))
+              "lz4: truncated match length")
+      (reject "match ends the block" (l/block-decompress m) "lz4: missing final literal sequence")
+      (reject "no final literals" (l/block-decompress (cat m (bytes-byte 0))) "lz4: invalid final literals")
+      (reject "four final literals" (l/block-decompress (cat (seq a 8 20) (fin "vwxy")))
+              "lz4: invalid final literals")
+      (reject "last match starts 11 before the end" (l/block-decompress (cat (seq a 8 6) (fin "vwxyz")))
+              "lz4: invalid final literals")
+      (reject "second sequence runs past the block"
+              (l/block-decompress (cat m (bytes-byte 80) "vw")) "lz4: truncated literals")
+      (reject "second offset zero"
+              (l/block-decompress (cat m (seq "" 0 8) (fin "vwxyz"))) "lz4: invalid match offset")))))
+
+;; Hostile sequences the bulk loop has to be the one to refuse, each with
+;; over 88 compressed bytes behind it. Short blocks never reach that loop,
+;; so without the padding its offset checks could be deleted outright and
+;; the slow path would still catch everything. The independent-block cases
+;; put two stored blocks first, which leaves the output buffer larger than
+;; the history and keeps a copy from the previous block from being turned
+;; away for buffer reasons instead. Their linked twins decode exactly.
+(def- hostile-fast () -> i64
+  (let* ((pad (repeat-specs 0 10 8 8 18))
+         (pre-plain (cat (pat 100) (pat-at 200 10)))
+         (pre (cat (stored (pat 100) nil) (stored (pat-at 200 10) nil)))
+         (short (build-seqs (cons (vec (pat-at 500 8) 16 18) pad) "" pre-plain))
+         (wide (build-seqs (cons (vec (pat-at 500 20) 28 18) pad) "" pre-plain))
+         (short-wire (cat (car short) (fin "vwxyz")))
+         (wide-wire (cat (car wide) (fin "vwxyz"))))
+    (total (list (reject "bulk offset zero"
+                         (l/block-decompress (cat (wire-seqs (cons (vec (pat-at 500 8) 0 18) pad) "") (fin "vwxyz")))
+                         "lz4: invalid match offset")
+                 (reject "bulk extended literals offset zero"
+                         (l/block-decompress (cat (wire-seqs (cons (vec (pat-at 500 20) 0 18) pad) "") (fin "vwxyz")))
+                         "lz4: invalid match offset")
+                 (reject "bulk offset past the content"
+                         (l/block-decompress (cat (wire-seqs (cons (vec (pat-at 500 8) 16 18) pad) "") (fin "vwxyz")))
+                         "lz4: invalid match offset")
+                 (reject "bulk extended literals offset past the content"
+                         (l/block-decompress (cat (wire-seqs (cons (vec (pat-at 500 20) 28 18) pad) "") (fin "vwxyz")))
+                         "lz4: invalid match offset")
+                 (reject "bulk independent block copies across the boundary"
+                         (l/frame-decompress (frame 96 64 "" (cat pre (blk short-wire nil)) ""))
+                         "lz4: invalid match offset")
+                 (reject "bulk extended independent block copies across the boundary"
+                         (l/frame-decompress (frame 96 64 "" (cat pre (blk wide-wire nil)) ""))
+                         "lz4: invalid match offset")
+                 (expect "bulk linked block copies across the boundary"
+                         (l/frame-decompress (frame 64 64 "" (cat pre (blk short-wire nil)) ""))
+                         (cat (cdr short) "vwxyz"))
+                 (expect "bulk extended linked block copies across the boundary"
+                         (l/frame-decompress (frame 64 64 "" (cat pre (blk wide-wire nil)) ""))
+                         (cat (cdr wide) "vwxyz"))))))
+
+;; The diagnostic a rich-frame prefix owes, given its block body length.
+;; A cut inside the block body or its checksum reads as an invalid block
+;; size, because the decoder checks the whole span before it touches it.
+(def- rich-cut ((p i64) (body i64)) -> str
+  (cond ((fx= p 0) "lz4: missing frame")
+        ((fx< p 4) "lz4: truncated frame magic")
+        ((fx< p 7) "lz4: truncated frame header")
+        ((fx<= p 14) "lz4: truncated frame descriptor")
+        ((fx<= p 18) "lz4: truncated block header")
+        ((fx< p (fx+ 23 body)) "lz4: invalid block size")
+        ((fx<= p (fx+ 26 body)) "lz4: truncated block header")
+        (t "lz4: truncated content checksum")))
+
+;; Sweeps every proper prefix of wire, which is the rich frame behind pre.
+;; The offset where pre ends is a real boundary, so the sweep starts one
+;; byte into the rich frame when pre isn't empty.
+(def- rich-prefixes ((label str) (wire str) (pre i64) (p i64) (body i64) (n i64)) -> i64
+  (if (fx>= (fx+ pre p) (len wire)) n
+    (rich-prefixes label wire pre (fx+ p 1) body
+      (fx+ n (reject (cat label " prefix " (str p)) (l/frame-decompress (sub wire 0 (fx+ pre p)))
+                     (rich-cut p body))))))
+
+;; Sweeps a short wire whose cuts the caller classifies by offset alone.
+(def- cuts ((label str) (wire str) (want (fn (i64) str)) (p i64) (end i64) (n i64)) -> i64
+  (if (fx> p end) n
+    (cuts label wire want (fx+ p 1) end
+      (fx+ n (reject (cat label " prefix " (str p)) (l/frame-decompress (sub wire 0 p)) (funcall want p))))))
+
+;; Every truncation of the rich frame, a skippable frame and a dictionary
+;; header, plus the rich frame again behind a valid one. A decoder that
+;; resynchronized, or that treated a partial frame as finished, would return
+;; content at one of these offsets.
+(def- truncation-sweeps () -> i64
+  (let* ((r (rich)) (body (len (rich-body)))
+         (pre (frame 96 64 "" (stored "abc" nil) ""))
+         (sk (skip 5 "abcde"))
+         (sk-cut (lambda ((p i64)) -> str
+                   (cond ((fx= p 0) "lz4: missing frame") ((fx< p 4) "lz4: truncated frame magic")
+                         (t "lz4: truncated skippable frame"))))
+         (dict (hdr 105 64 (cat (bytes-u64 3) (bytes-u32 44))))
+         (dict-cut (lambda ((p i64)) -> str
+                     (cond ((fx= p 0) "lz4: missing frame") ((fx< p 4) "lz4: truncated frame magic")
+                           ((fx< p 7) "lz4: truncated frame header")
+                           ((fx<= p 18) "lz4: truncated frame descriptor")
+                           (t "lz4: dictionary frames are unsupported")))))
+    (total (list (rich-prefixes "rich" r 0 0 body 0)
+                 (rich-prefixes "rich second" (cat pre r) (len pre) 1 body 0)
+                 (cuts "skippable" sk sk-cut 0 (fx- (len sk) 1) 0)
+                 (cuts "dictionary header" dict dict-cut 0 (len dict) 0)
+                 (expect "boundary before the rich frame" (l/frame-decompress pre) "abc")))))
+
+;; Rejects every descriptor that breaks the version, a reserved bit or the
+;; block-maximum range, each with a checksum that matches its own bytes.
+(def- descriptors ((cs (list (pair i64 i64))) (n i64)) -> i64
+  (if (null cs) n
+    (let ((c (car cs)))
+      (descriptors (cdr cs)
+        (fx+ n (reject (cat "descriptor " (str (car c)) "/" (str (cdr c)))
+                       (l/frame-decompress (cat (hdr (car c) (cdr c) "") (bytes-u32 0)))
+                       "lz4: invalid frame descriptor"))))))
+
+;; Flips each magic byte in turn, so no byte gets to be merely assumed.
+(def- magic-flips ((wire str) (i i64) (n i64)) -> i64
+  (if (fx= i 4) n
+    (magic-flips wire (fx+ i 1)
+      (fx+ n (reject (cat "magic byte " (str i)) (l/frame-decompress (flip wire i))
+                     "lz4: invalid frame magic")))))
+
+;; Hostile framing: magic, descriptor, checksums, block sizes, skippable
+;; payloads and the history rules that separate frames and blocks.
+(def- hostile-frames () -> i64
+  (let* ((a "ABCDEFGH") (abc (frame 96 64 "" (stored "abc" nil) ""))
+         (r (rich)) (body (len (rich-body)))
+         (over (one "x" "q" 1 65531 "vwxyz"))
+         (linked (cat (stored "ABCDEFGHIJKLM" nil) (blk (linked-tail) nil))))
+    (total (list (magic-flips abc 0 0)
+      (descriptors (list (cons 32 64) (cons 160 64) (cons 224 64) (cons 98 64)
+                         (cons 96 0) (cons 96 16) (cons 96 32) (cons 96 48) (cons 96 192)
+                         (cons 96 65) (cons 96 66) (cons 96 68) (cons 96 72)) 0)
+      (reject "magic below the skippable range"
+              (l/frame-decompress (cat (bytes-u32 407710287) (bytes-u32 0))) "lz4: invalid frame magic")
+      (reject "magic above the skippable range"
+              (l/frame-decompress (cat (bytes-u32 407710304) (bytes-u32 0))) "lz4: invalid frame magic")
+      (reject "legacy frame is unsupported"
+              (l/frame-decompress (cat (bytes-u32 407642370) (blk (fin "hello world!") nil)))
+              "lz4: invalid frame magic")
+      (reject "descriptor checksum" (l/frame-decompress (flip abc 6)) "lz4: header checksum mismatch")
+      (reject "descriptor checksum with a content size" (l/frame-decompress (flip r 14))
+              "lz4: header checksum mismatch")
+      (reject "dictionary frame" (l/frame-decompress (frame 97 64 (bytes-u32 44) "" ""))
+              "lz4: dictionary frames are unsupported")
+      (reject "block checksum stored"
+              (l/frame-decompress (cat (hdr 112 64 "") (bytes-u32 2147483651) "abc" (bytes-u32 0) (bytes-u32 0)))
+              "lz4: block checksum mismatch")
+      (reject "block checksum compressed" (l/frame-decompress (flip r (fx+ 19 body)))
+              "lz4: block checksum mismatch")
+      (reject "content checksum" (l/frame-decompress (flip r (fx- (len r) 1)))
+              "lz4: content checksum mismatch")
+      (reject "content size one high"
+              (l/frame-decompress (frame 104 64 (bytes-u64 4) (stored "abc" nil) ""))
+              "lz4: content size mismatch")
+      (reject "content size one low"
+              (l/frame-decompress (frame 104 64 (bytes-u64 2) (stored "abc" nil) ""))
+              "lz4: content size mismatch")
+      (reject "content size zero with content"
+              (l/frame-decompress (frame 104 64 (bytes-u64 0) (stored "abc" nil) ""))
+              "lz4: content size mismatch")
+      (expect "stored block at exact 256 KiB maximum"
+              (l/frame-decompress (frame 96 80 "" (stored (b/repeat-byte 65 262144) nil) ""))
+              (b/repeat-byte 65 262144))
+      (expect "stored block at exact 1 MiB maximum"
+              (l/frame-decompress (frame 96 96 "" (stored (b/repeat-byte 66 1048576) nil) ""))
+              (b/repeat-byte 66 1048576))
+      (reject "compressed block size past the maximum"
+              (l/frame-decompress (cat (hdr 96 64 "") (bytes-u32 65537) (b/repeat-byte 0 65537) (bytes-u32 0)))
+              "lz4: invalid block size")
+      (reject "stored block past the maximum" (l/frame-decompress (frame 96 64 "" (stored (pat 65537) nil) ""))
+              "lz4: invalid block size")
+      (reject "block size one past 256 KiB"
+              (l/frame-decompress (frame 96 80 "" (stored (b/repeat-byte 0 262145) nil) ""))
+              "lz4: invalid block size")
+      (reject "stored block size one past 1 MiB"
+              (l/frame-decompress (frame 96 96 "" (stored (b/repeat-byte 0 1048577) nil) ""))
+              "lz4: invalid block size")
+      (reject "block size at the unsigned ceiling"
+              (l/frame-decompress (cat (hdr 96 64 "") (bytes-u32 4294967295))) "lz4: invalid block size")
+      (reject "compressed block decodes past the maximum"
+              (l/frame-decompress (frame 96 64 "" (blk (nth 1 over) nil) "")) "lz4: block exceeds maximum size")
+      (reject "second block decodes past the maximum"
+              (l/frame-decompress (frame 96 64 "" (cat (stored "abc" nil) (blk (nth 1 over) nil)) ""))
+              "lz4: block exceeds maximum size")
+      (reject "skippable payload at the unsigned ceiling"
+              (l/frame-decompress (cat (bytes-u32 407710288) (bytes-u32 4294967295) "abc"))
+              "lz4: truncated skippable frame")
+      (reject "skippable size swallows the next magic"
+              (l/frame-decompress (cat (bytes-u32 407710293) (bytes-u32 4) "abc" abc))
+              "lz4: invalid frame magic")
+      (reject "independent block copies across the boundary"
+              (l/frame-decompress (frame 96 64 "" linked "")) "lz4: invalid match offset")
+      (reject "linked block copies before the frame"
+              (l/frame-decompress (frame 64 64 "" (cat (stored "ABC" nil)
+                                                       (blk (cat (seq "" 4 7) (fin "abcde")) nil)) ""))
+              "lz4: invalid match offset")
+      (reject "second frame copies from the first"
+              (l/frame-decompress (cat (frame 64 64 "" (stored "ABCDEFGHIJKLM" nil) "")
+                                       (frame 64 64 "" (blk (linked-tail) nil) "")))
+              "lz4: invalid match offset")
+      (reject "offset zero inside a frame"
+              (l/frame-decompress (frame 96 64 "" (blk (cat (seq a 0 8) (fin "vwxyz")) nil) ""))
+              "lz4: invalid match offset")
+      (reject "one trailing byte" (l/frame-decompress (cat abc "!")) "lz4: truncated frame magic")
+      (reject "three trailing bytes" (l/frame-decompress (cat abc "!!!")) "lz4: truncated frame magic")
+      (reject "four trailing bytes" (l/frame-decompress (cat abc "!!!!")) "lz4: invalid frame magic")
+      (reject "bad second frame" (l/frame-decompress (cat abc (flip abc 3))) "lz4: invalid frame magic")
+      (reject "bad checksum before a valid frame"
+              (l/frame-decompress (cat (flip r (fx- (len r) 1)) abc)) "lz4: content checksum mismatch")))))
+
+;; Output limits, where a small wire can claim a great deal of content.
+;; Each bomb gets the exact cap as well as one byte less, since an off-by-one
+;; either way is the failure that matters here.
+(def- limits () -> i64
+  (let* ((bomb (one "x" "q" 1 100000 "vwxyz"))
+         (wire (frame 96 80 "" (blk (nth 1 bomb) nil) ""))
+         (plain (nth 2 bomb))
+         (abc (frame 96 64 "" (stored "abc" nil) ""))
+         (edge (build-seqs (cons (vec (pat 96) 96 4) (cons (vec (pat-at 500 8) 64 256) (repeat-specs 0 6 14 14 4))) "" ""))
+         (edge-wire (cat (car edge) (fin "vwxyz0123456")))
+         (edge-plain (cat (cdr edge) "vwxyz0123456")))
+    (total (list (expect "extended literals at the exact cap" (l/block-decompress-limit (fin (pat 1000)) 1000) (pat 1000))
+      (reject "extended literals one byte over the cap" (l/block-decompress-limit (fin (pat 1001)) 1000)
+              "compression: output exceeds limit")
+      ;; At this cap the bulk loop may only write 132 bytes, and the match
+      ;; would end at 364, so it has to hand the sequence to the slow path.
+      (expect "bulk match past the buffer limit" (l/block-decompress-limit edge-wire (len edge-plain)) edge-plain)
+      (expect "bomb at the exact cap" (l/frame-decompress-limit wire (len plain)) plain)
+      (reject "bomb one byte over the cap" (l/frame-decompress-limit wire (fx- (len plain) 1))
+              "compression: output exceeds limit")
+      (reject "bomb at a tight cap" (l/frame-decompress-limit wire 1024) "compression: output exceeds limit")
+      (expect "raw bomb at the exact cap" (l/block-decompress-limit (nth 1 bomb) (len plain)) plain)
+      (reject "raw bomb one byte over" (l/block-decompress-limit (nth 1 bomb) (fx- (len plain) 1))
+              "compression: output exceeds limit")
+      (reject "literal extension bomb"
+              (l/block-decompress-limit (cat (bytes-byte 240) (ext 100000) (pat 10)) 1024)
+              "compression: output exceeds limit")
+      (reject "match extension bomb"
+              (l/block-decompress-limit (cat (token 8 15) "ABCDEFGH" (sub (bytes-u32 8) 0 2) (ext 100000)) 1024)
+              "compression: output exceeds limit")
+      (reject "stored bytes over the cap" (l/frame-decompress-limit abc 2) "compression: output exceeds limit")
+      (expect "concatenated frames at the shared cap" (l/frame-decompress-limit (cat abc abc) 6) "abcabc")
+      (reject "second frame breaks the shared cap" (l/frame-decompress-limit (cat abc abc) 5)
+              "compression: output exceeds limit")
+      (expect "skippable payload costs no output"
+              (l/frame-decompress-limit (cat (skip 1 (pat 4096)) abc) 3) "abc")
+      (reject "declared size over the cap"
+              (l/frame-decompress-limit (frame 104 64 (bytes-u64 1000) (stored "abc" nil) "") 100)
+              "compression: output exceeds limit")
+      (reject "declared size past the string ceiling"
+              (l/frame-decompress (hdr 104 64 (bytes-u64 67108865)))
+              "String length limit exceeded (limit 67108864 bytes)")
+      (reject "declared size in the high word"
+              (l/frame-decompress (hdr 104 64 (cat (bytes-u32 0) (bytes-u32 1))))
+              "String length limit exceeded (limit 67108864 bytes)")
+      (reject "declared size at the unsigned ceiling"
+              (l/frame-decompress (hdr 104 64 (cat (bytes-u32 4294967295) (bytes-u32 4294967295))))
+              "String length limit exceeded (limit 67108864 bytes)")
+      (expect "empty frame at a zero cap" (l/frame-decompress-limit (frame 96 64 "" "" "") 0) "")
+      (reject "content at a zero cap" (l/frame-decompress-limit abc 0) "compression: output exceeds limit")
+      (reject "negative cap clamps to zero" (l/frame-decompress-limit abc -5)
+              "compression: output exceeds limit")
+      (expect "empty block at a zero cap" (l/block-decompress-limit (bytes-byte 0) 0) "")))))
+
+;; Appends one stream to the reference batch as its wire length, the SHA-256
+;; of its content, and the wire itself.
+(def- oracle-one ((wire str) (plain str) (acc !strbuf)) -> !strbuf
+  (strbuf-push-str! (strbuf-push-str! (strbuf-push-u32! acc (len wire)) (sha256 plain)) wire))
+
+;; Adds every named stream to the batch.
+(def- oracle-streams ((cs (list (list str))) (acc !strbuf)) -> !strbuf
+  (if (null cs) acc
+    (oracle-streams (cdr cs) (oracle-one (nth 1 (car cs)) (nth 2 (car cs)) acc))))
+
+;; Adds every valid block in the frame the checks also put it in, so the
+;; reference tool sees exactly the bytes that were tested here.
+(def- oracle-blocks ((cs (list (list str))) (acc !strbuf)) -> !strbuf
+  (if (null cs) acc
+    (oracle-blocks (cdr cs)
+      (oracle-one (frame 96 80 "" (blk (nth 1 (car cs)) nil) "") (nth 2 (car cs)) acc))))
+
+;; Hostile streams both decoders reject. The ones only the library rejects
+;; stay out, and the header says which those are.
+(def- oracle-rejects () -> (list str)
+  (let* ((a "ABCDEFGH") (abc (frame 96 64 "" (stored "abc" nil) "")) (r (rich)))
+    (list (flip abc 0) (flip abc 6)
+          (cat (hdr 32 64 "") (bytes-u32 0))
+          (cat (hdr 98 64 "") (bytes-u32 0))
+          (cat (hdr 96 48 "") (bytes-u32 0))
+          (cat (hdr 96 65 "") (bytes-u32 0))
+          (flip r (fx- (len r) 1))
+          (cat (hdr 112 64 "") (bytes-u32 2147483651) "abc" (bytes-u32 0) (bytes-u32 0))
+          (frame 104 64 (bytes-u64 4) (stored "abc" nil) "")
+          (frame 96 64 "" (stored (pat 65537) nil) "")
+          (frame 96 64 "" (blk (nth 1 (one "x" "q" 1 65531 "vwxyz")) nil) "")
+          (frame 96 64 "" (blk (cat (seq "ABC" 4 8) (fin "vwxyz")) nil) "")
+          (frame 96 64 "" (cat (stored "ABCDEFGHIJKLM" nil) (blk (linked-tail) nil)) "")
+          (frame 96 64 "" (blk (cat (bytes-byte 48) "ab") nil) "")
+          (frame 96 64 "" (blk (seq a 8 8) nil) "")
+          (cat (bytes-u32 407710288) (bytes-u32 4294967295) "abc")
+          (sub r 0 (fx- (len r) 1))
+          (sub r 0 20)
+          (cat abc "x"))))
+
+;; Adds each rejection as its length and wire, with no content to compare.
+(def- oracle-bad ((cs (list str)) (acc !strbuf)) -> !strbuf
+  (if (null cs) acc
+    (oracle-bad (cdr cs) (strbuf-push-str! (strbuf-push-u32! acc (len (car cs))) (car cs)))))
+
+;; Hex-encodes a batch, because the runner reads it from standard output.
+(def- to-hex ((s str) (i i64) (acc !strbuf)) -> str
+  (if (fx= i (len s)) (strbuf-to-str acc)
+    (let ((digits "0123456789abcdef") (c (byte s i)))
+      (to-hex s (fx+ i 1)
+        (strbuf-push-byte! (strbuf-push-byte! acc (byte digits (fxshr c 4)))
+                           (byte digits (fxand c 15)))))))
+
+;; Exports both batches behind their counts, accepted streams first. The
+;; counts travel with the bytes, so a case added here can't quietly go
+;; unchecked there.
+(def oracle-batch-hex () -> str
+  (let* ((blocks (valid-blocks)) (streams (valid-streams)) (bad (oracle-rejects))
+         ((h !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-new 1048576)
+                                                          (fx+ (length blocks) (length streams)))
+                                        (length bad)))
+         ((a !strbuf) (oracle-streams streams (oracle-blocks blocks h)))
+         (batch (strbuf-to-str (oracle-bad bad a))))
+    (to-hex batch 0 (strbuf-new (fxshl (len batch) 1)))))
+
+;; Entry point. The case count is checked, not just printed, so a section
+;; that stops running fails here instead of passing quietly.
+(def main () -> str
+  (let ((n (total (list (check-blocks (valid-blocks) 0) (check-streams (valid-streams) 0)
+                        (hostile-blocks) (hostile-fast) (truncation-sweeps) (hostile-frames) (limits)))))
+    (if (fx= n 388) "LZ4_MALFORMED_MATRIX_OK cases=388 ALL_TESTS_PASSED"
+      (error (cat "lz4 malformed matrix ran " (str n) " cases, want 388")))))
