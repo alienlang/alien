@@ -1479,7 +1479,7 @@
       ("rt_aead_chacha20_xor_hw" 1 0 (0 1 2 6 7 8 9 10 11 80) cc-xor)
       ("rt_aead_aes128_gcm_hw" 1 1) ("rt_aead_aes256_gcm_hw" 1 1)
       ("rt_aead_aes128_gcm_fast_hw" 1 1 (sha256 x64-aes128-gcm-fast)) ("rt_aead_aes256_gcm_fast_hw" 1 1 (sha256 x64-aes256-gcm-fast))
-      ("rt_aead_chacha20_avx2" 1 1) ("rt_aead_chacha20_avx512" 1 1) ("rt_aead_aes256_gcm_siv_hw" 1 1)
+      ("rt_aead_chacha20_avx2" 1 1) ("rt_aead_chacha20_avx512" 1 1) ("rt_aead_aes256_gcm_siv_hw" 1 1 (sha256 x64-aes256-gcm-siv))
       ("rt_argon2_fill_block_avx512" 2 0) ("rt_argon2_fill_block_avx2" 2 0)
       ("rt_sha512_blocks_hw" 2 0) ("rt_sha512_blocks_avx512" 2 0) ("rt_keccak1x_hw" 2 0)
       ("rt_keccak1x_avx512" 2 0) ("rt_keccak1x_absorb_avx512" 2 0) ("rt_keccak4x_hw" 2 0) ("rt_ntt_avx2" 2 4 (range-gate "rt_ntt_avx2"))
