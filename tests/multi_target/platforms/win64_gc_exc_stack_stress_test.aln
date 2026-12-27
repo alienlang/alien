@@ -1,0 +1,1261 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; tests/multi_target/platforms/win64_gc_exc_stack_stress_test.aln -- collections, exceptions, large stack frames and
+;;; calls behave on Windows x64 as on Linux, at -O0, -O1, -O2 and -Os
+;;; 1. fixtures/win64_gc_exc_stack.aln prints the text written down here on both, with the default nursery and with one of
+;;;    64 KiB. The runs on both must report the collections that make this a stress test, and the Windows runs also the size
+;;;    of their nursery. Memory held is given back on both.
+;;; 2. fixtures/win64_frames.aln returns and raises through frames of 1, 2, 8, 32 and 128 pages of floats. The values and
+;;;    errors are worked out here. Windows runs each case on fresh threads whose stacks start small and grow through their
+;;;    guard page, and compares the committed bytes before and after.
+;;; 3. Every Windows object is a sound COFF file whose code touches each page of a frame of 4 KiB or more before it moves
+;;;    the stack pointer (what __chkstk does for C). Each record in its .pdata and .xdata has exactly the unwind codes that
+;;;    the decoded prologue of its function calls for, and so undoes such a frame. A frame of 16 MiB or more is refused.
+;;;    This reads the machine code, so it needs neither a linker nor Wine.
+;;; 4. The checks can fail: without its probes the frame program dies of an access violation, and so does a write past the
+;;;    guard page. A program that never frees memory runs to its end and fails only the memory check. Missing probes, a
+;;;    frame of 16 MiB, missing or wrong unwind records and a run with the other nursery are noticed too.
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target
+;;;          tests/multi_target/platforms/win64_gc_exc_stack_stress_test.aln [--no-skip]
+;;; Without Wine or a linker the Windows runs are skipped, and the suite says PASSED-WITH-SKIPS and exits 0. A skip fails
+;;; it with --no-skip or ALIEN_REQUIRE_WINE=1, and with ALIEN_NO_SKIP=1 or CI set unless CI is exactly "true": hosted Linux
+;;; machines set that and have no Wine. For all three variables, empty and 0 mean not set, so CI=0 is no CI. A Wine without
+;;; its wineserver is a broken installation and always fails, also with a WINEPREFIX from the caller. So does an unknown
+;;; argument (exit 2).
+;;; Looking for tools, and every command after that, gets at most what is left of 480 seconds, so the suite ends well
+;;; within the 600 seconds that make test-mt and run-mt-ci.aln give it.
+;;; Env:
+;;;   WIN64_RUN    Runs a Windows program: `$WIN64_RUN <exe> [<arg>...]`. Else `wine` on PATH.
+;;;   WINESERVER   The server of that Wine. Else the one next to it, next to the file it links to, or on PATH. Wine never
+;;;                runs without one.
+;;;   WIN64_LINK   Links one: `$WIN64_LINK <obj> <exe> /stack:8388608 [<obj> /export:fr_thread
+;;;                /export:k_alien_lib_thread_detach]`. It must pass on what follows <exe>, since the main thread needs the
+;;;                stack of 8 MiB, which is checked in <exe>, and the frame program looks up both exports by name. Else
+;;;                x86_64-w64-mingw32-ld with the import libraries of x86_64-w64-mingw32-gcc, which is told the same.
+;;;   WINEPREFIX   Wine prefix to use as it is; its server is left running. Else a private one outside the scratch
+;;;                directory. It is removed once its server is known to have stopped. If that cannot be confirmed, the suite
+;;;                fails, keeps the prefix and prints its path.
+;;;   STRESS_JOBS  Commands to run at once, 1 to 16, default 4. Compiling a frame program takes up to 3 GB, so with CI set or
+;;;                under run-mt-ci.aln, which sets ALIEN_MT_JOBS, at most two of those run at once.
+;;;   TMPDIR       Parent of the private scratch directory and of the private Wine prefix.
+;;; WIN64_RUN, WINESERVER and WIN64_LINK take a path or the name of a program on PATH; one that does not exist is an error,
+;;; not a skip. Links in any of these paths are followed the way the kernel does it, so `link/..` is the parent of the
+;;; directory that the link leads to.
+
+(import sh :as sh)
+(import str :as s)
+(import result :as r)
+(import pe :as pe)
+(import stack_depth_x64 :as x64)
+(import audio_rt.x64_obj_coff_dec :as cd)
+(import mt_test_helpers :only (count-substr enc-u16 env-or rd-u16 rd-u32 rd-u64 zero-bytes tally3-check tally3-skip))
+
+;; Counts of passed, failed and skipped checks.
+(type Tally (list i64))
+;; What a finished command left: key, exit status, output, error output and milliseconds.
+(type Done (tuple str i64 str str i64))
+;; Finished commands by key.
+(type Results (map str Done))
+;; Tools and directories. link is the start of the linker command, and gnu tells ld from link.exe arguments. server is ""
+;; unless run is Wine. prefix is the Wine prefix, or "" when run is not Wine and before a private one is made. heavy is how
+;; many of the jobs may compile a frame program. No command may run past the uptime end, in seconds.
+(struct Setup (dir str) (run str) (wine bool) (server str) (link (list str)) (gnu bool) (libs (list str)) (prefix str)
+  (jobs i64) (heavy i64) (end i64))
+;; An unwind record: the code from start to end is one function, and info says how to undo its prologue.
+(struct Func (start i64) (end i64) (info cd/CoffUnwindInfo))
+;; The code of an object and its unwind records.
+(struct Obj (code str) (funcs (list Func)))
+;; What the unwind information of a function has to say about its prologue: how many bytes long it is, the unwind codes with
+;; the last one first, the frame register, and the frame offset in units of 16 bytes.
+(struct Prologue (size i64) (ops (list cd/CoffUnwindOp)) (reg i64) (off i64))
+;; A large stack frame: its bytes, whether every page of it is probed, and whether an unwind record undoes it.
+(struct Frame (size i64) (probed bool) (undone bool))
+
+(def- opts () -> (list str) (list "-O0" "-O1" "-O2" "-Os"))
+(def- pages () -> (list i64) (list 1 2 8 32 128))
+(def- fixture ((name str)) -> str (cat "tests/multi_target/fixtures/" name ".aln"))
+
+;; ---- Generated sources ----
+
+;; Append the locals x<i> of a frame, each computed by a call.
+(def- push-floats ((sb !strbuf) (i i64) (n i64)) -> !strbuf
+  (if (fx> i n) sb
+    (push-floats (strbuf-push-str! sb (cat "(x" (str i) " (step (f64+ y " (str i) ".0) k))\n")) (fx+ i 1) n)))
+
+;; Append the locals r<i> of a frame of strings.
+(def- push-strings ((sb !strbuf) (i i64) (n i64)) -> !strbuf
+  (if (fx> i n) sb (push-strings (strbuf-push-str! sb (cat "(r" (str i) " (cat s \"" (str i) "\"))\n")) (fx+ i 1) n)))
+
+;; Append the sum of terms lo to hi as a balanced tree, since a chain this long would be nested too deeply.
+(def- push-sum ((sb !strbuf) (op str) (pre str) (post str) (lo i64) (hi i64)) -> !strbuf
+  (if (fx= lo hi)
+    (strbuf-push-str! sb (cat " " pre (str lo) post))
+    (let* ((mid (fx/ (fx+ lo hi) 2)) ((a !strbuf) (strbuf-push-str! sb (cat "\n(" op)))
+           ((b !strbuf) (push-sum a op pre post lo mid)) ((c !strbuf) (push-sum b op pre post (fx+ mid 1) hi)))
+      (strbuf-push-str! c ")"))))
+
+;; Function fr<p>, whose frame holds more than p pages of floats across its recursive call.
+(def- float-frame ((p i64)) -> str
+  (let* ((n (fx+ (fx* p 512) 16)) (name (cat "fr" (str p)))
+         ((a !strbuf) (strbuf-push-str! (strbuf-new (fx* n 60))
+                        (cat "(def- " name " ((k i64) (y f64) (s str) (boom bool)) -> f64 !try (let* (\n")))
+         ((b !strbuf) (push-floats a 1 n))
+         ((c !strbuf) (strbuf-push-str! b
+                        (cat "(below (if (fx> k 0) (" name " (fx- k 1) (f64+ y 0.5) (cat s \"+\") boom) (leaf s boom))))\n"
+                             "(f64+ (f64+ below (f64 (len s)))")))
+         ((d !strbuf) (push-sum c "f64+" "x" "" 1 n)))
+    (strbuf-to-str (strbuf-push-str! d ")))\n"))))
+
+;; Function roots, whose frame holds 1100 strings across its recursive call.
+(def- string-frame () -> str
+  (let* (((a !strbuf) (strbuf-push-str! (strbuf-new 70000) "(def- roots ((k i64) (s str) (boom bool)) -> f64 !try (let* (\n"))
+         ((b !strbuf) (push-strings a 1 1100))
+         ((c !strbuf) (strbuf-push-str! b "(below (if (fx> k 0) (roots (fx- k 1) (cat s \"+\") boom) (leaf s boom))))\n(f64+ below (f64"))
+         ((d !strbuf) (push-sum c "fx+" "(len r" ")" 1 1100)))
+    (strbuf-to-str (strbuf-push-str! d "))))\n"))))
+
+;; The frame fixture with its generated functions.
+(def- frames-source () -> str (!io !fs-ro)
+  (cat (read-file (fixture "win64_frames")) (string-join (map1 float-frame (pages)) "") (string-frame)))
+
+;; Results of f for each element of xs.
+(def- (map1 a b !e) ((f (fn (a) b !e)) (xs (list a))) -> (list b) !e
+  (if (null xs) nil (let ((y (f (car xs)))) (cons y (map1 f (cdr xs))))))
+
+;; main, mem-kb and gc-report of the Linux programs. The second number of statm is resident memory in pages. ALIEN_GC_STATS
+;; makes the Linux runtime report its collections itself.
+(def- linux-frames-main () -> str
+  (cat "(def- show ((i i64)) -> any (!io !try) (if (fx>= i (cases)) nil (progn (print (cat \"case \" (str i) \": \" (str (run i)))) (show (fx+ i 1)))))\n"
+       "(def xa-cli-main () -> i64 (!io !try)\n"
+       "  (progn (print \"begin\") (show 0) (print (cat \"mixed: \" (f64->str (mixed 1 2.5 3 4.5 5 6.5 7 8.5 9 10.5)))) 0))\n"))
+(def- linux-memory () -> str
+  (cat "(def mem-kb () -> i64 (!fs-ro !ffi)\n"
+       "  (let* ((s (read-file \"/proc/self/statm\")) (i (fx+ (string-find s \" \" 0) 1)))\n"
+       "    (fx* 4 (int (sub s i (string-find s \" \" i))))))\n"
+       "(def gc-report () -> any nil)\n"))
+
+;; mem-kb of the Windows program: every private page that is not free, so address space that stays reserved counts too.
+;; gc-report reads the thread context of the runtime, whose address is in r15 (at 240 in a CONTEXT) and in its first slot.
+;; Its slots are listed in docs/air.md: 32 is the size of the nursery, 144 and 152 count minor and major collections.
+(def- windows-memory () -> str
+  (cat "(extern-c c-query \"VirtualQuery\" ((p i64) (info i64) (n i64)) -> i64)\n"
+       "(def- private-bytes ((info i64) (p i64) (n i64)) -> i64 !ffi\n"
+       "  (if (fx= (c-query p info 48) 0) n\n"
+       "    (let ((size (ffi-read-i64 info 24)))\n"
+       "      (private-bytes info (fx+ (ffi-read-i64 info 0) size)\n"
+       "        (if (and (not (fx= (ffi-read-u32 info 32) 65536)) (fx= (ffi-read-u32 info 40) 131072)) (fx+ n size) n)))))\n"
+       "(def mem-kb () -> i64 (!fs-ro !ffi)\n"
+       "  (let* ((info (ffi-alloc-buf 48)) (n (private-bytes info 0 0)))\n"
+       "    (ffi-free-buf info 48)\n"
+       "    (fx/ n 1024)))\n"
+       "(extern-c c-context \"RtlCaptureContext\" ((ctx i64)) -> void)\n"
+       "(def gc-report () -> any (!io !ffi)\n"
+       "  (let* ((buf (ffi-alloc-buf 1300)) (ctx (fxand (fx+ buf 15) -16)) (_ (c-context ctx)) (tc (ffi-read-i64 ctx 240)))\n"
+       "    (print-err (if (fx= (ffi-read-i64 tc 0) tc)\n"
+       "                 (cat \"MINOR=\" (str (ffi-read-i64 tc 144)) \" MAJOR=\" (str (ffi-read-i64 tc 152))\n"
+       "                      \" NURSERY=\" (str (ffi-read-i64 tc 32)) \" bytes\")\n"
+       "                 \"no thread context\"))\n"
+       "    (ffi-free-buf buf 1300)))\n"))
+
+;; Write the four generated programs into dir.
+(def- write-sources ((dir str)) -> bool (!io !fs !fs-ro)
+  (let ((stress (read-file (fixture "win64_gc_exc_stack"))) (frames (frames-source)))
+    (write-file (cat dir "/main-lin.aln") (cat stress (linux-memory)))
+    (write-file (cat dir "/main-win.aln") (cat stress (windows-memory)))
+    (write-file (cat dir "/frames-lin.aln") (cat frames (linux-frames-main)))
+    (write-file (cat dir "/frames-win.aln") (cat frames (read-file (fixture "win64_frames_lib"))))
+    t))
+
+;; ---- Commands ----
+
+;; Seconds since the system started.
+(def- uptime () -> i64 !fs-ro (let ((text (read-file "/proc/uptime"))) (int (sub text 0 (string-find text "." 0)))))
+
+;; Shell script that runs the command from $3 on for at most $2 seconds, and not past the uptime $1.
+(def- limit-script () -> str
+  (cat "read -r up rest </proc/uptime; left=$(($1 - ${up%%.*})); [ $left -le $2 ] || left=$2; shift 2; "
+       "[ $left -gt 0 ] || { echo 'the suite ran out of time' >&2; exit 124; }; exec timeout -k 2 $left \"$@\""))
+
+;; What Wine needs to know to use this prefix, stay quiet and not offer to install anything.
+(def- wine-env ((prefix str)) -> (list (pair str str))
+  (list (cons "WINEPREFIX" prefix) (cons "WINEDEBUG" "-all") (cons "WINEDLLOVERRIDES" "mscoree,mshtml=")))
+
+;; Run (key . argv) commands in parallel, n at once and each for at most secs seconds, and add their results to m.
+(def- run-some ((c Setup) (n i64) (secs i64) (jobs (list (pair str (list str)))) (m Results)) -> Results (!io !fs-ro !exec !actors !try)
+  (let ((env (cons (cons "ALIEN_GC_STATS" "1") (if (equal (Setup-prefix c) "") nil (wine-env (Setup-prefix c)))))
+        (limit (list "/bin/sh" "-c" (limit-script) "sh" (str (Setup-end c)) (str secs))))
+    (index (sh/run-parallel n
+             (map1 (lambda ((j (pair str (list str)))) -> any (vec (car j) (append limit (cdr j)) env nil (fx+ secs 10))) jobs)) m)))
+
+;; run-some with the usual number of commands at once.
+(def- run-jobs ((c Setup) (secs i64) (jobs (list (pair str (list str)))) (m Results)) -> Results (!io !fs-ro !exec !actors !try)
+  (run-some c (Setup-jobs c) secs jobs m))
+
+;; Add results to m by key.
+(def- index ((rs (list any)) (m Results)) -> Results
+  (if (null rs) m (index (cdr rs) (put m (at (car rs) 0) (car rs)))))
+
+;; Result of command key, or a failure when it never ran.
+(def- done ((m Results) (key str)) -> Done
+  (let ((r (get m key))) (if (null r) (vec key 127 "" "did not run" 0) r)))
+
+;; Output with Linux line endings.
+(def- out ((r Done)) -> str (s/replace-all (at r 2) "\r" ""))
+
+;; Whether command key succeeded. Shows its messages when it did not.
+(def- ok-run ((m Results) (key str)) -> bool !io
+  (let ((r (done m key)))
+    (or (fx= (at r 1) 0)
+        (progn (print (cat "    " key " exited " (str (at r 1)) ": " (clip (cat (out r) (at r 3))))) nil))))
+
+;; The end of a long text.
+(def- clip ((text str)) -> str
+  (if (fx> (len text) 3000) (cat "..." (sub text (fx- (len text) 3000) (len text))) text))
+
+;; The compile commands of one level: both stress programs with each nursery, both frame programs, and the thread host.
+(def- compile-jobs ((dir str) (opt str)) -> (list (pair str (list str)))
+  (let* ((base (list "build/alien" "--lib-dir" "lib" opt)) (small (list "--gc-size" "65536")) (win (list "--target" "win64"))
+         (f (lambda ((name str) (extra (list str)) (src str) (flag str) (ext str)) -> (pair str (list str))
+              (cons (cat name opt)
+                    (append base (append extra (list "--file" src flag (cat dir "/" name opt ext))))))))
+    (list
+      (f "main-lin" nil (cat dir "/main-lin.aln") "--bin" "")
+      (f "small-lin" small (cat dir "/main-lin.aln") "--bin" "")
+      (f "frames-lin" nil (cat dir "/frames-lin.aln") "--bin" "")
+      (f "main-win" win (cat dir "/main-win.aln") "--out-obj" ".obj")
+      (f "small-win" (append small win) (cat dir "/main-win.aln") "--out-obj" ".obj")
+      (f "frames-win" (append win (list "--lib" "--lib-prefix" "k_")) (cat dir "/frames-win.aln") "--out-obj" ".obj")
+      (f "host-win" win (fixture "win64_frames_host") "--out-obj" ".obj"))))
+
+;; The functions that the frame program looks up by name to start its threads with.
+(def- exports () -> (list str) (list "fr_thread" "k_alien_lib_thread_detach"))
+
+;; The command that links obj, and with it the library lib unless that is "", into exe with a main stack of 8 MiB.
+(def- link-job ((c Setup) (key str) (obj str) (lib str) (exe str)) -> (pair str (list str))
+  (let ((more (if (equal lib "") nil (list lib))))
+    (cons key
+      (if (Setup-gnu c)
+        (append (Setup-link c)
+          (append (list "-e" "main" "--subsystem" "console" "--stack" "8388608" "-o" exe obj)
+            (append (if (null more) nil (list lib (cat (Setup-dir c) "/export.def"))) (Setup-libs c))))
+        (append (Setup-link c)
+          (append (list obj exe "/stack:8388608")
+            (if (null more) nil (cons lib (map1 (lambda ((name str)) -> str (cat "/export:" name)) (exports))))))))))
+
+;; Whether the entry point is code that the file holds, in one of the sections from number i on.
+(def- entry-ok ((secs (vec pe/PeSection)) (entry i64) (i i64)) -> bool
+  (and (fx< i (len secs))
+       (let* ((s (at secs i)) (va (pe/pesection-virtual-address s)) (size (pe/pesection-raw-size s))
+              (mem (pe/pesection-virtual-size s)))
+         (or (and (fx= (fxand (pe/pesection-characteristics s) 536870944) 536870944) (fx> (pe/pesection-raw-ptr s) 0)
+                  (fx>= entry va) (fx< entry (fx+ va (if (fx< mem size) mem size))))
+             (entry-ok secs entry (fx+ i 1))))))
+
+;; Whether exe is a PE32+ console program for x86-64 (machine 0x8664) with code at its entry point that reserves a stack of
+;; 8 MiB. The parser checks both signatures and that all headers and sections lie in the file. The stack that is committed
+;; at the start must be less than 64 KiB: new threads take that size from here too, and they have to start small.
+(def- image-ok ((exe str)) -> bool
+  (match (pe/pe-parse exe)
+    ((r/Err _) nil)
+    ((r/Ok pf)
+     (match (pe/pefile-opt pf)
+       ((r/None) nil)
+       ((r/Some h)
+        (let* ((coff (pe/pefile-coff pf)) (o (fx+ (pe/pefile-lfanew pf) 24)) (commit (rd-u64 exe (fx+ o 80))))
+          (and (fx= (pe/pecoffheader-machine coff) 34404) (pe/peoptheader-is-pe32-plus h) (fx= (pe/peoptheader-subsystem h) 3)
+               (fx= (fxand (pe/pecoffheader-characteristics coff) 8194) 2) (fx> (len (pe/pefile-sections pf)) 0)
+               (entry-ok (pe/pefile-sections pf) (pe/peoptheader-entry-rva h) 0)
+               (= (rd-u64 exe (fx+ o 72)) 8388608) (> commit 0) (< commit 65536))))))))
+
+;; text with the bytes from offset p on replaced by b.
+(def- poke ((text str) (p i64) (b str)) -> str (cat (sub text 0 p) b (sub text (fx+ p (len b)) (len text))))
+
+;; Damaged copies of the program exe, and a stub that is no program but has the right stack size in the right place.
+(def- bad-images ((exe str)) -> (list str)
+  (let* ((pe0 (rd-u32 exe 60)) (o (fx+ pe0 24)) (first (fx+ o (rd-u16 exe (fx+ pe0 20)))) (flags (rd-u32 exe (fx+ first 36))))
+    (list
+      (cat (zero-bytes 60) (le32 64) "PE" (zero-bytes 22) (enc-u16 523) (zero-bytes 70) (le32 8388608) (zero-bytes 200))
+      (poke exe 0 "ZM") (poke exe pe0 "NE") (sub exe 0 (fx+ o 100)) (poke exe (fx+ pe0 4) (enc-u16 332))
+      (poke exe (fx+ pe0 6) (enc-u16 0)) (poke exe (fx+ pe0 20) (enc-u16 96)) (poke exe o (enc-u16 267))
+      (poke exe (fx+ o 16) (le32 0)) (poke exe (fx+ o 16) (le32 16)) (poke exe (fx+ first 36) (le32 (fxxor flags 536870912)))
+      (poke exe (fx+ o 72) (le32 1048576)) (poke exe (fx+ o 76) (le32 1))
+      (poke exe (fx+ o 80) (le32 0)) (poke exe (fx+ o 80) (le32 65536)))))
+
+;; How many of xs pass the check ok.
+(def- passing ((ok (fn (str) bool)) (xs (list str)) (n i64)) -> i64
+  (if (null xs) n (passing ok (cdr xs) (if (ok (car xs)) (fx+ n 1) n))))
+
+;; Whether every level's programs are such programs.
+(def- stacks-ok ((dir str) (os (list str))) -> bool !fs-ro
+  (let ((ok (lambda ((name str) (o str)) -> bool (image-ok (read-file (cat dir "/" name "-win" o ".exe"))))))
+    (or (null os) (and (ok "main" (car os)) (ok "small" (car os)) (ok "frames" (car os)) (stacks-ok dir (cdr os))))))
+
+;; The link commands of one level.
+(def- link-jobs ((c Setup) (opt str)) -> (list (pair str (list str)))
+  (let ((p (cat (Setup-dir c) "/")))
+    (list
+      (link-job c (cat "main-link" opt) (cat p "main-win" opt ".obj") "" (cat p "main-win" opt ".exe"))
+      (link-job c (cat "small-link" opt) (cat p "small-win" opt ".obj") "" (cat p "small-win" opt ".exe"))
+      (link-job c (cat "frames-link" opt) (cat p "host-win" opt ".obj") (cat p "frames-win" opt ".obj") (cat p "frames-win" opt ".exe")))))
+
+;; The Linux runs of one level, on the 8 MiB stack the Windows programs get.
+(def- linux-jobs ((dir str) (opt str)) -> (list (pair str (list str)))
+  (map1 (lambda ((name str)) -> (pair str (list str))
+          (cons (cat name "-run" opt) (list "/bin/sh" "-c" "ulimit -s 8192; exec \"$0\"" (cat dir "/" name "-lin" opt))))
+        (list "main" "small" "frames")))
+
+;; Shell script that runs a Windows program: $1 is where its output goes, and the rest is the command. Wine leaves
+;; services running that keep whatever output they were given, so it writes to files; a pipe would stay open until those
+;; services stop. Wine also crashes now and then before a program starts. Every program here prints first of all, so one
+;; that failed without a word never ran and gets a second chance. A control that crashes leaves no core file.
+(def- wine-script () -> str
+  (cat "ulimit -c 0; o=$1; shift; go() { \"$@\" >\"$o.out\" 2>\"$o.err\" </dev/null; r=$?; }; go \"$@\"; "
+       "if [ $r -ne 0 ] && [ ! -s \"$o.out\" ]; then go \"$@\"; fi; "
+       "cat \"$o.out\"; cat \"$o.err\" >&2; exit $r"))
+
+;; Command key that runs exe with args under the runner run and writes what it prints into dir.
+(def- wine-job ((dir str) (run str) (key str) (exe str) (args (list str))) -> (pair str (list str))
+  (cons key (append (list "/bin/sh" "-c" (wine-script) "sh" (cat dir "/" key) run exe) args)))
+
+;; The Windows runs of one level.
+(def- windows-jobs ((c Setup) (opt str)) -> (list (pair str (list str)))
+  (map1 (lambda ((name str)) -> (pair str (list str))
+          (wine-job (Setup-dir c) (Setup-run c) (cat name "-wine" opt) (cat (Setup-dir c) "/" name "-win" opt ".exe") nil))
+        (list "main" "small" "frames")))
+
+;; Lists that f makes for every level, joined.
+(def- (each-opt a !e) ((f (fn (str) (list a) !e)) (os (list str))) -> (list a) !e
+  (if (null os) nil (let ((xs (f (car os)))) (append xs (each-opt f (cdr os))))))
+
+;; ---- Stack probes in Windows objects ----
+
+;; A string of these bytes.
+(def- raw ((xs (list i64))) -> str (if (null xs) "" (cat (bytes-byte (car xs)) (raw (cdr xs)))))
+
+;; The bytes of n as an unsigned little-endian 32-bit number.
+(def- le32 ((n i64)) -> str
+  (raw (list (fxand n 255) (fxand (fxshr n 8) 255) (fxand (fxshr n 16) 255) (fxand (fxshr n 24) 255))))
+
+;; Start of `test [rsp - d], rsp`, which touches one page of a frame about to be made, and of `sub rsp, imm32`.
+(def- probe-op () -> str (raw (list 72 133 164 36)))
+(def- sub-rsp () -> str (raw (list 72 129 236)))
+
+;; Bytes that an AMD64 relocation of this type patches, or 0 for a type that no compiler writes into these objects.
+(def- patched ((type i64)) -> i64
+  (cond ((fx= type 1) 8) ((and (fx>= type 2) (fx<= type 9)) 4) ((fx= type 10) 2) ((fx= type 11) 4) (t 0)))
+
+;; Whether each of n relocations from offset p of obj on patches bytes inside its section of size bytes and names a symbol,
+;; not a record that belongs to one. known has the numbers of the symbols.
+(def- relocs-ok ((obj str) (p i64) (n i64) (size i64) (known (map i64 bool))) -> bool
+  (if (fx<= n 0) t
+    (let ((w (patched (rd-u16 obj (fx+ p 8)))))
+      (if (and (fx> w 0) (fx<= (fx+ (rd-u32 obj p) w) size) (has known (rd-u32 obj (fx+ p 4))))
+        (relocs-ok obj (fx+ p 10) (fx- n 1) size known) nil))))
+
+;; Whether the data and relocations of the sections from number i on lie in the file after the section table, which ends at
+;; end, and are sound. Only a section of zeros (flag 128) has a size without data, and then nothing to patch. The parser
+;; has already read a relocation count above 65534, and refused a section that claims one but has another number in its
+;; header.
+(def- sections-ok ((obj str) (secs (vec pe/PeSection)) (i i64) (end i64) (known (map i64 bool))) -> bool
+  (if (fx>= i (len secs)) t
+    (let* ((s (at secs i)) (size (pe/pesection-raw-size s)) (at0 (pe/pesection-raw-ptr s)) (rel (pe/pesection-reloc-ptr s))
+           (n (pe/pesection-nrelocs s)) (zeros (not (fx= (fxand (pe/pesection-characteristics s) 128) 0))))
+      (if (and (if (or zeros (fx= size 0)) (and (fx= at0 0) (fx= n 0)) (and (fx>= at0 end) (fx<= (fx+ at0 size) (len obj))))
+               (or (fx= n 0) (and (fx>= rel end) (fx<= (fx+ rel (fx* 10 n)) (len obj)) (relocs-ok obj rel n size known))))
+        (sections-ok obj secs (fx+ i 1) end known) nil))))
+
+;; The numbers of the symbols from position i on, or nil when one is outside its section or names one that does not exist.
+(def- symbols-of ((syms (vec pe/PeCoffSym)) (secs (vec pe/PeSection)) (i i64) (known (map i64 bool))) -> (? (map i64 bool))
+  (if (fx>= i (len syms)) known
+    (let* ((y (at syms i)) (k (pe/pecoffsym-section-number y)))
+      (if (and (fx>= k -2) (fx<= k (len secs))
+               (or (fx< k 1) (fx<= (pe/pecoffsym-value y) (pe/pesection-raw-size (at secs (fx- k 1))))))
+        (symbols-of syms secs (fx+ i 1) (put known (pe/pecoffsym-index y) t)) nil))))
+
+;; Start and end of the .text section among those from number i on. nil unless there is exactly one and it is code that may
+;; be read and executed, with contents: flags 0x60000020 without 0x80, which stands for a section of zeros.
+(def- find-text ((secs (vec pe/PeSection)) (i i64) (found (? (pair i64 i64)))) -> (? (pair i64 i64))
+  (if (fx>= i (len secs)) found
+    (let* ((s (at secs i)) (size (pe/pesection-raw-size s)) (at0 (pe/pesection-raw-ptr s)))
+      (cond
+        ((not (equal (pe/pesection-name s) ".text")) (find-text secs (fx+ i 1) found))
+        ((and (null found) (fx> size 0) (fx= (fxand (pe/pesection-characteristics s) 1610612896) 1610612768))
+         (find-text secs (fx+ i 1) (cons at0 (fx+ at0 size))))
+        (t nil)))))
+
+;; Start and end of the code in obj, or nil unless it is a sound x86-64 COFF object (machine 0x8664). The parser checks the
+;; tables, the names and what the symbols need; the string table, which starts with its own size, has to be there and to
+;; end in the file.
+(def- text-of ((obj str)) -> (? (pair i64 i64))
+  (match (pe/pe-parse-coff-obj obj)
+    ((r/Err _) nil)
+    ((r/Ok pf)
+     (let* ((coff (pe/pefile-coff pf)) (secs (pe/pefile-sections pf)) (end (fx+ 20 (fx* 40 (len secs))))
+            (ptr (pe/pecoffheader-symtab-ptr coff))
+            (names (fx+ ptr (fx* 18 (pe/pecoffheader-num-syms coff)))) (total (len obj)))
+       (if (and (fx= (pe/pecoffheader-machine coff) 34404) (fx>= ptr end) (fx<= (fx+ names 4) total)
+                (fx>= (rd-u32 obj names) 4) (fx<= (fx+ names (rd-u32 obj names)) total))
+         (let ((known (symbols-of (pe/pefile-coff-syms pf) secs 0 (make-map))))
+           (if (and (not (null known)) (sections-ok obj secs 0 end known)) (find-text secs 0 nil) nil))
+         nil)))))
+
+;; Damaged copies of the object obj, whose first section is .text with relocations and whose string table ends the file.
+(def- bad-objects ((obj str)) -> (list str)
+  (let* ((syms (rd-u32 obj 8)) (n (rd-u32 obj 12)) (names (fx+ syms (fx* 18 n))) (size (rd-u32 obj 36)) (rel (rd-u32 obj 44))
+         (flags (rd-u32 obj 56)) (over (poke obj 56 (le32 (fxor flags 16777216)))))
+    (list
+      (poke obj 0 (enc-u16 43620)) (sub obj 0 (fx- (len obj) 1))
+      (poke obj names (le32 (fx+ (fx- (len obj) names) 1))) (poke obj names (le32 4294967295)) (poke obj names (le32 0))
+      (poke obj 56 (le32 (fxor flags 128))) (poke obj 56 (le32 (fxxor flags 536870912)))
+      over (poke over 52 (enc-u16 0)) (poke over 52 (enc-u16 65535)) (poke obj 40 (le32 (len obj))) (poke obj 44 (le32 (len obj)))
+      (poke obj rel (le32 (fx- size 3))) (poke obj (fx+ rel 4) (le32 n)) (poke obj (fx+ rel 8) (enc-u16 0))
+      (poke obj (fx+ syms 12) (enc-u16 (fx+ (rd-u16 obj 2) 1)))
+      (poke (poke obj (fx+ syms 12) (enc-u16 1)) (fx+ syms 8) (le32 (fx+ size 1))))))
+
+;; Section names and offsets of the symbols from position i on that lie in a section, by number.
+(def- places ((syms (vec pe/PeCoffSym)) (secs (vec pe/PeSection)) (i i64) (m (map i64 (pair str i64)))) -> (map i64 (pair str i64))
+  (if (fx>= i (len syms)) m
+    (let* ((y (at syms i)) (k (pe/pecoffsym-section-number y)))
+      (places syms secs (fx+ i 1)
+        (if (fx< k 1) m (put m (pe/pecoffsym-index y) (cons (pe/pesection-name (at secs (fx- k 1))) (pe/pecoffsym-value y))))))))
+
+;; The offset in the section name that byte q of the section starting at at0 of obj refers to, or -1 unless the relocation
+;; at rel writes an address relative to the image (type 3) of that section there.
+(def- target ((obj str) (ps (map i64 (pair str i64))) (at0 i64) (q i64) (rel i64) (name str)) -> i64
+  (let ((p (get ps (rd-u32 obj (fx+ rel 4)))))
+    (if (and (fx= (rd-u32 obj rel) q) (fx= (rd-u16 obj (fx+ rel 8)) 3) (not (null p)) (equal (car p) name))
+      (fx+ (cdr p) (rd-u32 obj (fx+ at0 q))) -1)))
+
+;; Whether u has version 1 and no flags, so no handler and no record that it continues.
+(def- plain ((u cd/CoffUnwindInfo)) -> bool (and (fx= (cd/coffunwindinfo-version u) 1) (fx= (cd/coffunwindinfo-flags u) 0)))
+
+;; The unwind records from number i of n on in the section pd of obj, for size bytes of code. nil when one is not sound:
+;; each covers code after that of the one before, and its three addresses have a relocation each, in order. x is .xdata.
+(def- records ((obj str) (ps (map i64 (pair str i64))) (pd pe/PeSection) (x str) (size i64) (i i64) (n i64) (last i64) (acc (list Func)))
+    -> (list Func)
+  (if (fx>= i n) (reverse acc)
+    (let* ((find (lambda ((k i64) (name str)) -> i64
+                   (target obj ps (pe/pesection-raw-ptr pd) (fx* 4 (fx+ (fx* 3 i) k))
+                     (fx+ (pe/pesection-reloc-ptr pd) (fx* 10 (fx+ (fx* 3 i) k))) name)))
+           (from (find 0 ".text")) (to (find 1 ".text")))
+      (match (if (and (fx>= from last) (fx< from to) (fx<= to size)) (cd/decode-unwind-info x (find 2 ".xdata")) (r/Err "range"))
+        ((r/Err _) nil)
+        ((r/Ok u)
+         (if (and (plain u) (fx<= (cd/coffunwindinfo-prolog-sz u) (fx- to from)))
+           (records obj ps pd x size (fx+ i 1) n to (cons (make-Func from to u) acc)) nil))))))
+
+;; The unwind records of obj, whose code has size bytes, or nil when it has none or one is not sound.
+(def- funcs-of ((obj str) (size i64)) -> (list Func)
+  (match (pe/pe-parse-coff-obj obj)
+    ((r/Err _) nil)
+    ((r/Ok pf)
+     (match (pe/pe-section-by-name pf ".pdata")
+       ((r/None) nil)
+       ((r/Some pd)
+        (match (pe/pe-section-bytes obj pf ".xdata")
+          ((r/None) nil)
+          ((r/Some x)
+           (let* ((bytes (pe/pesection-raw-size pd)) (n (fx/ bytes 12)))
+             (if (and (fx= (fx* 12 n) bytes) (fx= (pe/pesection-nrelocs pd) (fx* 3 n)))
+               (records obj (places (pe/pefile-coff-syms pf) (pe/pefile-sections pf) 0 (make-map)) pd x size 0 n 0 nil)
+               nil)))))))))
+
+;; The code of obj and its unwind records. The code is "" when obj is not sound.
+(def- read-obj ((obj str)) -> Obj
+  (let ((text (text-of obj)))
+    (if (null text) (make-Obj "" nil)
+      (make-Obj (sub obj (car text) (cdr text)) (funcs-of obj (fx- (cdr text) (car text)))))))
+
+;; read-obj of the file at path. Says so when it is not sound.
+(def- obj-at ((path str)) -> Obj (!io !fs-ro)
+  (let ((o (read-obj (read-file path))))
+    (if (equal (Obj-code o) "") (print (cat "    not a sound x86-64 COFF object: " path)) nil)
+    o))
+
+;; Whether the probes for pages k and up of a frame of n bytes are at offset p of code, one per page and in order.
+(def- probed ((code str) (p i64) (k i64) (n i64)) -> bool
+  (let ((d (if (fx> (fx* k 4096) n) n (fx* k 4096))))
+    (and (equal (sub code p (fx+ p 8)) (cat (probe-op) (le32 (fx- 4294967296 d))))
+         (or (fx>= d n) (probed code (fx+ p 8) (fx+ k 1) n)))))
+
+;; The record in fs that covers offset p, or nil.
+(def- func-at ((fs (list Func)) (p i64)) -> (? Func)
+  (cond ((null fs) nil) ((and (fx<= (Func-start (car fs)) p) (fx< p (Func-end (car fs)))) (car fs)) (t (func-at (cdr fs) p))))
+
+;; Whether offset p of code lies inside an instruction, going by those from i on. When one of them cannot be decoded, the
+;; answer is no.
+(def- inside ((code str) (i i64) (p i64) (end i64)) -> bool
+  (if (fx>= i p) (fx> i p)
+    (match (x64/decode-x64-one code i end) ((r/Err _) nil) ((r/Ok d) (inside code (fx+ i (x64/x64insn-len d)) p end)))))
+
+;; Whether Windows wants a function to keep the general register r: rbx, rbp, rsi, rdi and r12 to r15.
+(def- kept ((r i64)) -> bool (or (fx= r 3) (fx= r 5) (fx= r 6) (fx= r 7) (fx>= r 12)))
+
+;; The unwind code for n bytes that are taken from the stack by an instruction that ends at offset off: 2 for up to 128
+;; bytes, else 1.
+(def- alloc ((off i64) (n i64)) -> cd/CoffUnwindOp
+  (cond ((fx<= n 128) (cd/make-coffunwindop off 2 (fx- (fx/ n 8) 1) 0)) ((fx<= n 524280) (cd/make-coffunwindop off 1 0 n))
+        (t (cd/make-coffunwindop off 1 1 n))))
+
+;; The number of the vector register that the instruction at offset i of code stores whole, or -1 for any other
+;; instruction: movups and movaps (0F 11 and 0F 29), the same with 66, and movdqa and movdqu (0F 7F with 66 or F3).
+(def- stored-xmm ((code str) (i i64)) -> i64
+  (let* ((pre (byte code i)) (j (if (or (fx= pre 102) (fx= pre 243)) (fx+ i 1) i)) (rex (byte code j))
+         (k (if (fx= (fxand rex 240) 64) (fx+ j 1) j)) (op (byte code (fx+ k 1))))
+    (if (and (fx= (byte code k) 15)
+             (or (and (fx= op 127) (fx> j i)) (and (or (fx= op 17) (fx= op 41)) (not (fx= pre 243)))))
+      (fx+ (fxand (fxshr (byte code (fx+ k 2)) 3) 7) (if (and (fx> k j) (fx= (fxand rex 4) 4)) 8 0)) -1)))
+
+;; The unwind code for the instruction d at offset i of code, ending at offset off of its function, when it saves a
+;; register that Windows wants kept at [rsp + n]: 4 or 5 for `mov`, 8 or 9 for a vector register. nil when it does not.
+(def- saved ((code str) (i i64) (off i64) (d x64/X64Insn)) -> (? cd/CoffUnwindOp)
+  (let* ((n (x64/x64insn-disp d)) (gpr (fx= (x64/x64insn-sk d) (x64/SK-SPILL-REG))) (reg (if gpr (x64/x64insn-reg d) (stored-xmm code i)))
+         (unit (if gpr 8 16)))
+    (if (and (x64/x64insn-writes-mem d) (fx= (x64/x64insn-base d) 4) (fx= (x64/x64insn-mem-ix d) -1) (fx= (x64/x64insn-seg-pfx d) 0)
+             (fx>= n 0) (fx= (fxand n (fx- unit 1)) 0) (if gpr (kept reg) (fx>= reg 6)))
+      (cd/make-coffunwindop off (fx+ (if gpr 4 8) (if (fx> n (fx* 65535 unit)) 1 0)) reg n) nil)))
+
+;; The prologue whose last described instruction ends at offset last, after ops, with sp bytes on the stack. rbp is the
+;; stack pointer from when there were fp bytes, or not set when fp is -1. Setting the frame pointer (code 3) counts from
+;; the end: the frame offset is how far rbp is above the stack pointer there. It has to be a multiple of 16, so 8 bytes
+;; more are said to be taken when it is not. nil when the offset does not fit into 4 bits or the size into 8.
+(def- closed ((sp i64) (fp i64) (last i64) (ops (list cd/CoffUnwindOp))) -> (? Prologue)
+  (let ((up (fx- sp fp)))
+    (cond ((fx> last 255) nil)
+          ((fx= fp -1) (make-Prologue last ops 0 0))
+          ((or (fx< up 0) (fx> up 240) (not (fx= (fxand up 7) 0))) nil)
+          (t (make-Prologue last (cons (cd/make-coffunwindop last 3 0 0) (if (fx= (fxand up 15) 8) (cons (alloc last 8) ops) ops))
+               5 (fx/ (fx+ up 8) 16))))))
+
+;; The prologue of the function at offset from of code, going by its instructions from i up to end; the rest is as in
+;; `closed`. It is as long as each instruction is one of these:
+;; - a push: code 0 for a register that Windows wants kept, else 8 bytes taken
+;; - `sub rsp, n`: n bytes taken. The probes before it are part of the prologue, but need no code. Compiled code here has
+;;   them in place of a call of __chkstk.
+;; - `mov [rsp + n], reg` for a register that Windows wants kept
+;; - `mov rbp, rsp` or `lea rbp, [rsp + n]` for a multiple n of 8. Once rbp is set, it says where the stack pointer was,
+;;   so only pushes right after it belong to the prologue, up to the one that ends 240 bytes below rbp. Those after that
+;;   must not save a register. With frame nil, rbp is taken for no frame pointer, and all the rest is described.
+;; nil when an instruction cannot be decoded or changes rsp or rbp in another way before rbp is set, or when the stack
+;; pointer moves after a register was saved relative to it.
+(def- prologue ((code str) (from i64) (i i64) (end i64) (sp i64) (fp i64) (last i64) (ops (list cd/CoffUnwindOp)) (frame bool)) -> (? Prologue)
+  (if (fx>= i end) (closed sp fp last ops)
+    (match (x64/decode-x64-one code i end)
+      ((r/Err _) nil)
+      ((r/Ok d)
+       (let* ((next (fx+ i (x64/x64insn-len d))) (off (fx- next from)) (sk (x64/x64insn-sk d)) (n (x64/x64insn-imm d)) (reg (x64/x64insn-reg d))
+              (moves (fx= sk (x64/SK-RSP-DELTA))) (push (or (fx= sk (x64/SK-PUSH-REG)) (and moves (x64/x64insn-writes-mem d))))
+              (keeps (and (fx= sk (x64/SK-PUSH-REG)) (kept reg))) (late (and (pairp ops) (fx>= (cd/coffunwindop-op (car ops)) 4)))
+              (save (saved code i off d)))
+         (cond
+           ((and push (not (fx= fp -1)) (fx> (fx- (fx+ sp 8) fp) 240)) (if keeps nil (closed sp fp last ops)))
+           ((and push (not late))
+            (prologue code from next end (fx+ sp 8) fp off (cons (if keeps (cd/make-coffunwindop off 0 reg 0) (alloc off 8)) ops) frame))
+           ((not (fx= fp -1)) (closed sp fp last ops))
+           ((and moves (not late) (fx> n 0) (fx= (fxand n 7) 0))
+            (prologue code from next end (fx+ sp n) fp off (cons (alloc off n) ops) frame))
+           ((or (fx= sk (x64/SK-MOV-RBP-RSP))
+                (and (fx= sk (x64/SK-LEA64)) (fx= reg 5) (fx= (x64/x64insn-base d) 4) (fx= (x64/x64insn-mem-ix d) -1)
+                     (fx= (fxand (x64/x64insn-disp d) 7) 0)))
+            (if frame (prologue code from next end sp (if (fx= sk (x64/SK-LEA64)) (fx- sp (x64/x64insn-disp d)) sp) off ops t)
+              (prologue code from next end sp fp last ops nil)))
+           ((not (null save)) (prologue code from next end sp fp off (cons save ops) frame))
+           ((equal (sub code i (fx+ i 4)) (probe-op)) (prologue code from next end sp fp last ops frame))
+           ((not (fx= (fxand (x64/x64insn-wmask d) 48) 0)) nil)
+           (t (closed sp fp last ops))))))))
+
+;; Whether u says exactly what the prologue w needs: its size, the same codes in the same order with the same offsets,
+;; registers and sizes, and nothing else, the frame register and the frame offset.
+(def- says ((u cd/CoffUnwindInfo) (w (? Prologue))) -> bool
+  (and (not (null w)) (fx= (cd/coffunwindinfo-prolog-sz u) (Prologue-size w)) (equal (cd/coffunwindinfo-ops u) (Prologue-ops w))
+       (fx= (cd/coffunwindinfo-frame-reg u) (Prologue-reg w)) (fx= (cd/coffunwindinfo-frame-off u) (Prologue-off w))))
+
+;; The prologue of the function that f covers. frame is as in `prologue`.
+(def- prologue-of ((code str) (f Func) (frame bool)) -> (? Prologue)
+  (prologue code (Func-start f) (Func-start f) (Func-end f) 0 -1 0 nil frame))
+
+;; What the unwind codes ops do, without their offsets: n bytes and what is taken at once, then each other code.
+(def- effects ((ops (list cd/CoffUnwindOp)) (n i64)) -> (list i64)
+  (if (null ops) (list n)
+    (let* ((c (car ops)) (op (cd/coffunwindop-op c)) (info (cd/coffunwindop-info c)))
+      (cond ((fx= op 1) (effects (cdr ops) (fx+ n (cd/coffunwindop-val c)))) ((fx= op 2) (effects (cdr ops) (fx+ n (fx* 8 (fx+ info 1)))))
+            (t (cons n (cons op (cons info (cons (cd/coffunwindop-val c) (effects (cdr ops) 0))))))))))
+
+;; The last offset from i up to end where code has text, or found.
+(def- last-find ((code str) (text str) (i i64) (end i64) (found i64)) -> i64
+  (let ((p (string-find code text i))) (if (or (fx< p 0) (fx>= p end)) found (last-find code text (fx+ p 1) end p))))
+
+;; Whether f, a record without a prologue of its own, says what the last `push rbp; mov rbp, rsp` in the function before,
+;; which ends where f starts, and the pushes after it have done. The runtime returns and jumps into two such places.
+(def- resumes ((code str) (before (? Func)) (f Func)) -> bool
+  (and (not (null before)) (fx= (Func-end before) (Func-start f))
+       (let* ((from (last-find code (raw (list 85 72 137 229)) (Func-start before) (Func-start f) -1)) (u (Func-info f)) (ops (cd/coffunwindinfo-ops u))
+              (w (if (fx< from 0) nil (prologue code from from (Func-start f) 0 -1 0 nil t))))
+         (and (not (null w)) (equal (effects ops 0) (effects (Prologue-ops w) 0)) (fx= (cd/coffunwindinfo-prolog-sz u) 0)
+              (null (member nil (map1 (lambda ((c cd/CoffUnwindOp)) -> bool (fx= (cd/coffunwindop-code-off c) 0)) ops)))
+              (fx= (cd/coffunwindinfo-frame-reg u) (Prologue-reg w)) (fx= (cd/coffunwindinfo-frame-off u) (Prologue-off w))))))
+
+;; Whether the instructions from offset i of code to end move the stack pointer only up again: a pop, `add rsp, n`, or
+;; back from rbp.
+(def- settled ((code str) (i i64) (end i64)) -> bool
+  (if (fx>= i end) t
+    (match (x64/decode-x64-one code i end)
+      ((r/Err _) nil)
+      ((r/Ok d)
+       (let ((sk (x64/x64insn-sk d)))
+         (and (or (fx= (fxand (x64/x64insn-wmask d) 16) 0) (not (fx= (x64/x64insn-cf d) (x64/CF-FALL))) (fx= sk (x64/SK-POP-REG))
+                  (fx= sk (x64/SK-MOV-RSP-RBP)) (and (fx= sk (x64/SK-RSP-DELTA)) (fx< (x64/x64insn-imm d) 0)))
+              (settled code (fx+ i (x64/x64insn-len d)) end)))))))
+
+;; How many of the records fs, the first of which comes after before, do not say exactly what the prologue does. One
+;; without a frame register may describe all of a prologue that sets rbp, as those of small leaf functions do, but only
+;; when the stack pointer stays where that prologue leaves it.
+(def- inexact ((code str) (before (? Func)) (fs (list Func)) (n i64)) -> i64
+  (if (null fs) n
+    (let* ((f (car fs)) (u (Func-info f)))
+      (inexact code f (cdr fs)
+        (if (or (says u (prologue-of code f t)) (resumes code before f)
+                (and (says u (prologue-of code f nil)) (settled code (fx+ (Func-start f) (cd/coffunwindinfo-prolog-sz u)) (Func-end f))))
+          n (fx+ n 1))))))
+
+;; Whether the record f of a function that takes a frame of n bytes at offset p of code undoes that. It has to say exactly
+;; what the prologue does. That undoes the frame when the prologue has set a frame pointer before, from which Windows gets
+;; the stack pointer back, or takes the frame itself.
+(def- undone ((code str) (f (? Func)) (p i64) (n i64)) -> bool
+  (and (not (null f)) (fx<= (fx+ p 7) (Func-end f))
+       (let ((w (prologue-of code f t)) (o (fx- p (Func-start f))))
+         (and (not (null w)) (says (Func-info f) w)
+              (or (and (fx= (Prologue-reg w) 5) (fx<= (Prologue-size w) o)) (not (null (member (alloc (fx+ o 7) n) (Prologue-ops w)))))))))
+
+;; Frames of 4 KiB or more from offset i of the code of o on. One of 16 MiB or more fits no stack here and never counts as
+;; probed. The same bytes inside another instruction, such as the distance of a call, are no frame, but only when the
+;; instructions from the start of the function on say so.
+(def- big-frames ((o Obj) (i i64) (acc (list Frame))) -> (list Frame)
+  (let* ((code (Obj-code o)) (p (string-find code (sub-rsp) i)))
+    (if (or (fx< p 0) (fx> (fx+ p 7) (len code))) (reverse acc)
+      (let* ((n (rd-u32 code (fx+ p 3))) (from (fx- p (fx* 8 (fx/ (fx+ n 4095) 4096)))) (f (func-at (Obj-funcs o) p)))
+        (big-frames o (fx+ p 3)
+          (if (or (fx< n 4096) (and (not (null f)) (inside code (Func-start f) p (Func-end f)))) acc
+            (cons (make-Frame n (and (fx< n 16777216) (fx>= from 0) (probed code from 1 n)) (undone code f p n)) acc)))))))
+
+;; Frames for which ok is false.
+(def- failing ((ok (fn (Frame) bool)) (fs (list Frame)) (n i64)) -> i64
+  (if (null fs) n (failing ok (cdr fs) (if (ok (car fs)) n (fx+ n 1)))))
+
+;; Frames without all their probes.
+(def- unprobed ((fs (list Frame))) -> i64 (failing (lambda ((f Frame)) -> bool (Frame-probed f)) fs 0))
+
+;; Whether o has sound unwind records that all say exactly what the prologues do, and they undo every large frame in fs.
+(def- unwinds ((o Obj) (fs (list Frame))) -> bool
+  (and (pairp (Obj-funcs o)) (fx= (inexact (Obj-code o) nil (Obj-funcs o) 0) 0) (fx= (failing (lambda ((f Frame)) -> bool (Frame-undone f)) fs 0) 0)))
+
+;; Whether some frame holds p pages and less than one more.
+(def- has-frame ((fs (list Frame)) (p i64)) -> bool
+  (and (pairp fs)
+       (let ((n (Frame-size (car fs)))) (or (and (fx>= n (fx* p 4096)) (fx< n (fx* (fx+ p 1) 4096))) (has-frame (cdr fs) p)))))
+
+;; Whether every number of pages has its frame.
+(def- has-frames ((fs (list Frame)) (ps (list i64))) -> bool
+  (or (null ps) (and (has-frame fs (car ps)) (has-frames fs (cdr ps)))))
+
+;; Whether each object of os has unwind records that undo its large frames, which are at the same place in fs.
+(def- all-unwind ((os (list Obj)) (fs (list (list Frame)))) -> bool
+  (or (null os) (and (unwinds (car os) (car fs)) (all-unwind (cdr os) (cdr fs)))))
+
+;; How many unwind records the objects os have, and n.
+(def- fold-funcs ((os (list Obj)) (n i64)) -> i64 (if (null os) n (fold-funcs (cdr os) (fx+ n (len (Obj-funcs (car os)))))))
+
+;; Check the four objects of one level, the probes in their code and their unwind records.
+(def- check-probes ((st Tally) (dir str) (opt str)) -> Tally (!io !fs-ro)
+  (let* ((objs (map1 (lambda ((name str)) -> Obj (obj-at (cat dir "/" name opt ".obj")))
+                 (list "frames-win" "main-win" "small-win" "host-win")))
+         (sets (map1 (lambda ((o Obj)) -> (list Frame) (big-frames o 0 nil)) objs)) (frames (car sets))
+         (rest (append (nth 1 sets) (append (nth 2 sets) (nth 3 sets)))))
+    (->> st
+      (check-named (cat "win64 " opt ": 4 sound x86-64 COFF objects with executable code")
+        (null (member "" (map1 (lambda ((o Obj)) -> str (Obj-code o)) objs))))
+      (check-named (cat "win64 " opt ": all 4 have unwind records, " (str (fold-funcs objs 0))
+                        " in all, that say exactly what the prologues do and undo every large frame")
+        (all-unwind objs sets))
+      (check-named (cat "win64 " opt ": none of " (str (fx* 10 (len frames))) " frame programs with a wrong unwind record of a large frame passes")
+        (and (pairp frames) (records-ok (read-file (cat dir "/frames-win" opt ".obj")) (car objs) frames)))
+      (check-named (cat "win64 " opt ": frames of 1, 2, 8, 32 and 128 pages probe every page, " (str (len frames)) " large frames")
+        (and (has-frames frames (pages)) (fx= (unprobed frames) 0)))
+      (check-named (cat "win64 " opt ": the other programs have no large frame without its probes, " (str (len rest)) " large frames")
+        (fx= (unprobed rest) 0)))))
+
+;; The record of the function in o, or nil, that has the first frame of n bytes.
+(def- func-of ((o Obj) (n i64)) -> (? Func)
+  (func-at (Obj-funcs o) (string-find (Obj-code o) (cat (sub-rsp) (le32 n)) 0)))
+
+;; Offset in obj of the unwind information of f, or 0 without f.
+(def- info-of ((obj str) (f (? Func))) -> i64
+  (if (null f) 0 (fx+ (rd-u32 obj (fx+ (string-find obj ".xdata" 0) 20)) (cd/coffunwindinfo-off (Func-info f)))))
+
+;; The bytes of the unwind information of f in obj.
+(def- info-bytes ((obj str) (f Func)) -> str
+  (let ((p (info-of obj f))) (sub obj p (fx+ p (cd/coffunwindinfo-byte-len (Func-info f))))))
+
+;; obj with info as the unwind information of f. It goes behind a copy of .xdata at the end of the file, so it may have any
+;; size and every other record stays as it is.
+(def- with-info ((obj str) (f Func) (info str)) -> str
+  (let* ((xd (string-find obj ".xdata" 0)) (size (rd-u32 obj (fx+ xd 16))) (at0 (rd-u32 obj (fx+ xd 20)))
+         (pd (rd-u32 obj (fx+ (string-find obj ".pdata" 0) 20)))
+         (rec (string-find obj (cat (le32 (Func-start f)) (le32 (Func-end f))) pd))
+         (table (poke (poke obj (fx+ xd 16) (le32 (fx+ size (len info)))) (fx+ xd 20) (le32 (len obj)))))
+    (cat (poke table (fx+ rec 8) (le32 size)) (sub obj at0 (fx+ at0 size)) info)))
+
+;; Which of the unwind codes ops, from number i on, is the first for a push of a register that is kept, or -1.
+(def- first-push ((ops (list cd/CoffUnwindOp)) (i i64)) -> i64
+  (cond ((null ops) -1) ((fx= (cd/coffunwindop-op (car ops)) 0) i) (t (first-push (cdr ops) (fx+ i 1)))))
+
+;; Wrong copies of info, the unwind information of f, a function with a large frame. All its codes are of 2 bytes. Four
+;; differ in the byte with the frame register (low 4 bits) and the frame offset (high 4 bits): 0x01 is rcx without an
+;; offset, 0xF5 is rbp with the largest one, 240, and two change only the register and only the offset. The others have
+;; the last push of a kept register end one byte early, which is inside that push of r12 to r15, or save rbx in place of
+;; another register, or r14 in place of rbx; a prologue of 1 byte and one of 255; and one more push of rbx, as the last
+;; code and as the first, where setting the frame pointer would hide what it does to the stack pointer.
+(def- bad-infos ((info str) (f Func)) -> (list str)
+  (let* ((p (fx+ 4 (fx* 2 (first-push (cd/coffunwindinfo-ops (Func-info f)) 0)))) (right (byte info 3)) (n (byte info 2))
+         (codes (sub info 4 (fx+ 4 (fx* 2 n)))) (pad (zero-bytes (if (fx= (fxand n 1) 0) 2 0)))
+         (more (cat (sub info 0 2) (bytes-byte (fx+ n 1)) (sub info 3 4))))
+    (append (map1 (lambda ((b i64)) -> str (poke info 3 (bytes-byte b))) (list 1 245 (fxxor right 4) (fxxor right 16)))
+      (list (poke info p (bytes-byte (fx- (byte info p) 1))) (poke info (fx+ p 1) (bytes-byte (if (fx= (byte info (fx+ p 1)) 48) 224 48)))
+            (poke info 1 (bytes-byte 1)) (poke info 1 (bytes-byte 255))
+            (cat more codes (raw (list 1 48)) pad) (cat more (sub info 1 2) (raw (list 48)) codes pad)))))
+
+;; Copies of obj, a sound object with a large frame of n bytes, in which the unwind information of that function is wrong.
+(def- bad-records ((obj str) (o Obj) (n i64)) -> (list str)
+  (let ((f (func-of o n)))
+    (if (null f) nil (map1 (lambda ((info str)) -> str (with-info obj f info)) (bad-infos (info-bytes obj f) f)))))
+
+;; Copies of obj, a sound object with a large frame of n bytes, whose unwind records do not undo that frame:
+;; without .pdata, without .xdata, with no record, with a wrong relocation, and with the record of the frame gone wrong
+;; (another version, no frame pointer, an end before the frame, or one of those in `bad-infos`).
+(def- bad-unwinds ((obj str) (o Obj) (n i64)) -> (list str)
+  (let* ((pd (string-find obj ".pdata" 0)) (xd (string-find obj ".xdata" 0)) (at0 (rd-u32 obj (fx+ pd 20)))
+         (f (func-of o n)) (from (if (null f) 0 (Func-start f))) (end (if (null f) 0 (Func-end f))) (info (info-of obj f)))
+    (append
+      (list
+        (poke obj pd ".other") (poke obj xd ".other") (poke (poke obj (fx+ pd 16) (le32 0)) (fx+ pd 32) (enc-u16 0))
+        (poke obj (fx+ (rd-u32 obj (fx+ pd 24)) 8) (enc-u16 4)) (poke obj info (bytes-byte 2)) (poke obj (fx+ info 3) (bytes-byte 0))
+        (poke obj (fx+ (string-find obj (cat (le32 from) (le32 end)) at0) 4) (le32 (fx+ from 16))))
+      (bad-records obj o n))))
+
+;; Whether the unwind records of the object obj undo at least one large frame and all others.
+(def- unwinds-ok ((obj str)) -> bool
+  (let* ((o (read-obj obj)) (fs (big-frames o 0 nil))) (and (pairp fs) (unwinds o fs))))
+
+;; Whether none of the copies of obj, whose code is o, with wrong unwind information for one of the frames fs passes for a
+;; sound object, but every copy with the right one in the same new place does.
+(def- records-ok ((obj str) (o Obj) (fs (list Frame))) -> bool
+  (or (null fs)
+      (let* ((n (Frame-size (car fs))) (f (func-of o n)))
+        (and (not (null f)) (unwinds-ok (with-info obj f (info-bytes obj f))) (fx= (passing unwinds-ok (bad-records obj o n) 0) 0)
+             (records-ok obj o (cdr fs))))))
+
+;; Whether info is right for a function with this code, which has a large frame.
+(def- fits ((code str) (info str)) -> bool
+  (match (cd/decode-unwind-info info 0)
+    ((r/Err _) nil)
+    ((r/Ok u)
+     (let* ((o (make-Obj code (list (make-Func 0 (len code) u)))) (fs (big-frames o 0 nil))) (and (plain u) (pairp fs) (unwinds o fs))))))
+
+;; How many of the copies of info with the values from 0 to b in the byte at k fit code.
+(def- fitting ((code str) (info str) (k i64) (b i64) (n i64)) -> i64
+  (if (fx< b 0) n (fitting code info k (fx- b 1) (if (fits code (poke info k (bytes-byte b))) (fx+ n 1) n))))
+
+;; Whether info fits code, but no longer when any one of its bytes from number k on has another value.
+(def- only ((code str) (info str) (k i64)) -> bool
+  (and (fits code info)
+       (or (fx>= k (fx+ 4 (fx* 2 (byte info 2)))) (and (fx= (fitting code info k 255 0) 1) (only code info (fx+ k 1))))))
+
+;; Whether exactly one unwind information fits each of these functions, which take 8192 bytes:
+;; - after `push rbp; mov rbp, rsp`; the same with a push of rbx, and with pushes of rbx and 0 before the frame
+;; - with `lea rbp, [rsp + 32]` after the frame, but not without the code that sets the frame pointer
+;; - without a frame pointer, after a push of rbx; the same with `movaps [rsp + 16], xmm6`, `movdqu [rsp + 48], xmm9` and
+;;   `mov [rsp + 32], rsi` after the frame.
+;; For the last one, leaving out the save of xmm9 is noticed too, and so is a frame pointer at rsp + 9 for the one with `lea`.
+(def- infos-ok () -> bool
+  (let* ((sub8k (cat (sub-rsp) (le32 8192))) (mov (raw (list 85 72 137 229))) (lea (cat (raw (list 85)) sub8k (raw (list 72 141 108 36 32))))
+         (saves (cat (raw (list 83)) sub8k (raw (list 15 41 116 36 16 243 68 15 127 76 36 48 72 137 116 36 32))))
+         (one (lambda ((code str) (info (list i64))) -> bool (only code (raw info) 0))))
+    (and (one (cat mov sub8k) (list 1 4 2 5 4 3 1 80))
+         (one (cat mov (raw (list 83)) sub8k) (list 1 5 4 21 5 3 5 2 5 48 1 80))
+         (one (cat mov (raw (list 83 106 0)) sub8k) (list 1 7 4 21 7 3 7 2 5 48 1 80))
+         (one lea (list 1 13 4 37 13 3 8 1 0 4 1 80))
+         (not (fits lea (raw (list 1 13 3 0 8 1 0 4 1 80 0 0)))) (not (fits lea (raw (list 1 8 3 0 8 1 0 4 1 80 0 0))))
+         (not (fits (poke lea 12 (bytes-byte 9)) (raw (list 1 13 3 0 8 1 0 4 1 80 0 0))))
+         (one (cat (raw (list 83)) sub8k) (list 1 8 3 0 8 1 0 4 1 48 0 0))
+         (one saves (list 1 25 9 0 25 100 4 0 20 152 3 0 13 104 1 0 8 1 0 4 1 48 0 0))
+         (not (fits saves (raw (list 1 25 7 0 25 100 4 0 13 104 1 0 8 1 0 4 1 48 0 0)))))))
+
+;; How many frames of o are not probed when the one of n bytes is made one of 16 MiB instead.
+(def- unprobed-16m ((o Obj) (n i64)) -> i64
+  (let* ((code (Obj-code o)) (p (string-find code (cat (sub-rsp) (le32 n)) 0)))
+    (unprobed (big-frames (make-Obj (poke code (fx+ p 3) (le32 16777216)) (Obj-funcs o)) 0 nil))))
+
+;; Whether 16 MiB without a probe are a frame that fails, and the same bytes in the middle of `mov eax, imm32` are none, but
+;; only when a record says where to start decoding.
+(def- huge-ok () -> bool
+  (let* ((huge (cat (sub-rsp) (le32 16777216))) (code (cat (raw (list 184)) (sub-rsp) (raw (list 0 144 144 144 144)) huge))
+         (count (lambda ((fs (list Func))) -> i64 (unprobed (big-frames (make-Obj code fs) 0 nil)))))
+    (match (cd/decode-unwind-info (raw (list 1 0 0 0)) 0)
+      ((r/Err _) nil)
+      ((r/Ok u) (and (fx= (count nil) 2) (fx= (count (list (make-Func 0 (len code) u))) 1))))))
+
+;; Pieces of code from offset i on, with every probe turned into an 8-byte no-op. What is left of one at the end stays.
+(def- without-probes ((code str) (i i64) (acc (list str))) -> str
+  (let ((p (string-find code (probe-op) i)))
+    (if (or (fx< p 0) (fx> (fx+ p 8) (len code))) (string-join (reverse (cons (sub code i (len code)) acc)) "")
+      (without-probes code (fx+ p 8) (cons (raw (list 15 31 132 0 0 0 0 0)) (cons (sub code i p) acc))))))
+
+;; obj without the probes in its code; everything outside its .text section stays as it is. "" when obj is not sound.
+(def- drop-probes ((obj str)) -> str
+  (let ((text (text-of obj)))
+    (if (null text) ""
+      (cat (sub obj 0 (car text)) (without-probes (sub obj (car text) (cdr text)) 0 nil) (sub obj (cdr text) (len obj))))))
+
+;; ---- What the programs must print ----
+
+;; Lines of the sections about exceptions, which run twice. The cleanups of `dive`, `rethrow` and `escape` compare each
+;; report with the one its position calls for, so 151, 97 and 91 of them ran once each and in order. A cleanup of `bad
+;; cleanup` whose number is a multiple of 3 raises, and 69 is the last of those.
+(def- exception-lines () -> str
+  (cat "dive: #(ok (#(err \"bottom 240597637008332048087335626345604448256000000000000 0frame-frame-frame-frame-frame-fra"
+       "me-frame-frame-frame-frame-frame-frame-frame-frame-frame-frame-\") (151 t)))\n"
+       "rethrow: #(ok (#(err \"level 96 109028070594427944960000\") (97 t)))\n"
+       "bad cleanup: #(ok (#(err \"cleanup 69 51090942171709440000\") (0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 2"
+       "0 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57"
+       " 58 59 60 61 62 63 64 65 66 67 68 69 70)))\n"
+       "defer: #(ok (20 #(err \"early 3\") (\"inner\" (\"middle\" 1240896803466478878720000) (\"outer\" 1101) (\"middle\" 18613452"
+       "05199718318080000) (\"outer\" 1102))))\n"
+       "escape: #(ok ((\"escaped\" 403291461126605635584000000) (91 t)))\n"
+       "traps: #(ok (#(err \"Division by zero\\n\") #(err \"Expected pair\\n\") #(err \"Index out of bounds\\n\") #(err \"Expected"
+       " integer\\n\") #(err \"Index out of bounds\\n\") #(err \"Division by zero\\n\")))\n"
+       "cycles: #(ok 20000)\n"
+       "stack overflow: #(ok (#(err \"Stack overflow\\n\") t t 63900))\n"
+       "mailbox left: #(ok (0 t))\n"))
+
+;; Everything the stress program prints. In `tail calls`, functions of 3, 9 and 6 arguments call each other nine million
+;; times in all. Three calls add 5 to the sum, so a million rounds add 5000000, and the other values are where the last
+;; round stops. The string is the last one that `hop9` made, at a multiple of 1000: 2000, 3000 or 1000, whichever its
+;; count k meets when it goes down in steps of 3.
+(def- stress-text () -> str
+  (cat "begin\n" (exception-lines)
+       "turnover: #(ok 0)\n"
+       "structures: #(ok ((20000 20000 20000 \"20000\" (777) 1) (1000 1000 1000 \"1000\" (777) 1)))\n"
+       "bignums: #(ok -976225020551776915115)\n"
+       "symbols: #(ok (588894 120 2888902 120))\n"
+       "futures: #(ok 2211744)\n"
+       "memory: #(ok (419430400 0 \"held and returned\"))\n"
+       "arguments: #(ok (10 5.75 \"jjjj\" 2429999978129999997812999999778870 28 9.75 (7 8) 30 6.5 \"cccc\"))\n"
+       "alignment: #(ok (2 9 43 274 1224))\n"
+       "results: #(ok (507 169.0 \"507507507507507507507507\" 569868368983247093760000 (508 509 510) -507))\n"
+       "rest: #(ok ((1 2.5 0 0) (1 2.5 10 1059076581) (1 0.5 900 533768002)))\n"
+       "tail calls: #(ok ((5000000 \"t2000\") (5000001 \"t3000\" \"t3000\" 5000000) (4999999 6 1.0 \"t1000\")))\n"
+       "closure tail calls: #(ok 419427254273)\n"
+       (exception-lines) "done\n"))
+
+;; Eight times what k + 1 nested calls of fr<p> return, for frames of n floats. leaf returns 180000, call j adds the length
+;; 1 + j of its string, and its floats are 1.5 times (1 + j) / 2 + i for i from 1 to n.
+(def- float-result ((n i64) (j i64) (sum i64)) -> i64
+  (if (fx< j 0) sum
+    (float-result n (fx- j 1) (fx+ sum (fx+ (fx* 8 (fx+ 1 j)) (fx+ (fx* (fx* 6 n) (fx+ 1 j)) (fx* (fx* 6 n) (fx+ n 1))))))))
+
+;; The same for roots. Call j adds the lengths of 1100 strings, each the string it was given and a number; the numbers
+;; from 1 to 1100 have 3293 digits.
+(def- string-result ((j i64) (sum i64)) -> i64
+  (if (fx< j 0) sum (string-result (fx- j 1) (fx+ sum (fx* 8 (fx+ (fx* 1100 (fx+ 1 j)) 3293))))))
+
+;; What a frame case prints for the error e.
+(def- error-result ((e str)) -> str (str (fx- -1 (bytes-crc32c e 0 (len e)))))
+
+;; The error raised below k + 1 frames that were given the string s.
+(def- raised ((s str) (k i64)) -> str
+  (if (fx> k 0) (raised (cat s "+") (fx- k 1)) (error-result (cat "raised below large frames " s " 180000"))))
+
+;; Lines `case <i>: <x>` for each x of xs.
+(def- case-lines ((xs (list str)) (i i64)) -> str
+  (if (null xs) "" (cat "case " (str i) ": " (car xs) "\n" (case-lines (cdr xs) (fx+ i 1)))))
+
+;; Everything the frame program prints on Linux: six results, six errors raised through the same frames, and two stack
+;; overflows.
+(def- frames-text () -> str
+  (let ((floats (lambda ((p i64) (k i64)) -> str (str (float-result (fx+ (fx* p 512) 16) k 1440000))))
+        (over (error-result "Stack overflow\n")))
+    (cat "begin\n"
+         (case-lines (list (floats 1 40) (floats 2 20) (floats 8 5) (floats 32 3) (floats 128 2) (str (string-result 20 1440000))
+                           (raised "a" 40) (raised "b" 20) (raised "c" 5) (raised "d" 3) (raised "e" 0) (raised "f" 20) over over) 0)
+         "mixed: 400.0\n")))
+
+;; What it prints after that on Windows. held floats is worked out in the fixture.
+(def- threads-text () -> str
+  (cat "stacks grown: 12 of 12, stacks used up: 2 of 2, same together: t, same on the main thread: t, held floats: 4823.0\n"
+       "threads detached: 28 of 28, main thread: t, library shut down: t\n"))
+
+;; ---- Checks ----
+
+;; tally3-check with the counts last.
+(def- check-named ((name str) (ok bool) (st Tally)) -> Tally !io (tally3-check st name ok))
+
+;; Whether every key succeeded.
+(def- all-ok ((m Results) (keys (list str))) -> bool !io
+  (or (null keys) (let ((a (ok-run m (car keys))) (b (all-ok m (cdr keys)))) (and a b))))
+
+;; The value after `name=` in the collector's statistics, or -1.
+(def- stat ((text str) (name str)) -> i64
+  (let ((i (string-find text (cat name "=") 0)))
+    (if (fx< i 0) -1
+      (let ((from (fx+ i (fx+ (len name) 1)))) (int (sub text from (string-find text " " from)))))))
+
+;; Whether the statistics in err are those of a stress program that collects enough: small says that it has a nursery of
+;; 64 KiB. That takes about 9400 minor collections, and the default one 159 on Linux and 902 on Windows, so 3000 is between
+;; them with room on both sides. A Windows program also reports the size of its nursery.
+(def- enough ((err str) (small bool) (win bool)) -> bool
+  (let ((minor (stat err "MINOR")) (major (stat err "MAJOR")) (nursery (stat err "NURSERY")))
+    (and (if small (and (fx>= minor 3000) (fx>= major 40)) (and (fx>= minor 50) (fx< minor 3000) (fx>= major 10)))
+         (or (not win) (if small (fx= nursery 65536) (fx> nursery 65536))))))
+
+;; enough for the run key. Shows the statistics when they are not.
+(def- collected ((m Results) (key str) (small bool) (win bool)) -> bool !io
+  (let* ((err (at (done m key) 3)) (ok (enough err small win)))
+    (if ok nil (print (cat "    " key " has the wrong nursery or number of collections: " (clip err))))
+    ok))
+
+;; Check the Linux runs of one level: they print what they must, and the stress program collects often enough.
+(def- check-linux ((st Tally) (m Results) (opt str)) -> Tally !io
+  (->> st
+    (check-named (cat "linux " opt ": the stress program collects and stays intact")
+      (and (same-out m (cat "main-run" opt) (stress-text)) (collected m (cat "main-run" opt) nil nil)))
+    (check-named (cat "linux " opt ": the same with a 64 KiB nursery")
+      (and (same-out m (cat "small-run" opt) (stress-text)) (collected m (cat "small-run" opt) t nil)))
+    (check-named (cat "linux " opt ": values and errors come back through large frames")
+      (same-out m (cat "frames-run" opt) (frames-text)))))
+
+;; Whether a run succeeded and printed exactly want.
+(def- same-out ((m Results) (key str) (want str)) -> bool !io
+  (let* ((r (done m key)) (ok (and (fx= (at r 1) 0) (equal (out r) want))))
+    (if ok nil (print (cat "    exit " (str (at r 1)) ", wanted:\n" (clip want) "    got:\n" (clip (cat (out r) (at r 3))))))
+    ok))
+
+;; Check the Windows runs of one level, which must print what the Linux ones do and collect as often as those must.
+(def- check-windows ((st Tally) (m Results) (opt str)) -> Tally !io
+  (->> st
+    (check-named (cat "win64 " opt ": the stress program collects and prints what Linux prints")
+      (and (same-out m (cat "main-wine" opt) (stress-text)) (collected m (cat "main-wine" opt) nil t)))
+    (check-named (cat "win64 " opt ": the same with a 64 KiB nursery")
+      (and (same-out m (cat "small-wine" opt) (stress-text)) (collected m (cat "small-wine" opt) t t)))
+    (check-named (cat "win64 " opt ": large frames grow fresh stacks and print what Linux prints")
+      (same-out m (cat "frames-wine" opt) (cat (frames-text) (threads-text))))))
+
+;; Tally of f over every level.
+(def- (fold-opts !e) ((f (fn (Tally str) Tally !e)) (st Tally) (os (list str))) -> Tally !e
+  (if (null os) st (fold-opts f (f st (car os)) (cdr os))))
+
+;; Whether a run died of an access violation after it printed exactly want: the exit status is 0xC0000005, of which Unix
+;; keeps the low byte, or says SIGSEGV (139). Shows the run when it did not.
+(def- faulted ((r Done) (want str)) -> bool !io
+  (let ((ok (and (member (at r 1) (list 5 139 3221225477 -1073741819)) (equal (out r) want))))
+    (if ok t (progn (print (cat "    wanted an access violation, but exit " (str (at r 1)) ": " (clip (cat (out r) (at r 3))))) nil))))
+
+;; Whether text is four positive numbers.
+(def- four-sizes ((text str)) -> bool
+  (let ((xs (map1 (lambda ((w str)) -> bool (let ((n (s/parse-int-strict w))) (and (not (null n)) (fx> n 0)))) (s/split-str text " "))))
+    (and (fx= (len xs) 4) (null (member nil xs)))))
+
+;; Whether a run got to its end and printed what it must, except that the memory check shows its four sizes instead of
+;; saying that memory was returned.
+(def- only-leaked ((r Done)) -> bool !io
+  (let* ((good "\"held and returned\"") (want (stress-text)) (i (string-find want good 0)) (o (out r))
+         (tail (sub want (fx+ i (len good)) (len want))) (j (fx- (len o) (len tail)))
+         (ok (and (fx= (at r 1) 0) (fx> j i) (equal (sub o 0 i) (sub want 0 i)) (equal (sub o j (len o)) tail) (four-sizes (sub o i j)))))
+    (if ok nil (print (cat "    exit " (str (at r 1)) ": " (clip (cat o (at r 3))))))
+    ok))
+
+;; Prove that the Windows checks can fail: remove the probes from one library, write past a guard page, and make a
+;; stress program call GetVersion, which succeeds and frees nothing, in place of VirtualFree.
+;; Without probes the stack pointer lands below the guard page, where Wine has no room to deliver the access violation and
+;; dies of SIGSEGV. It can deliver the one past the guard page, and its trace has to name it.
+(def- check-controls ((st Tally) (c Setup) (m Results)) -> Tally (!io !fs !fs-ro !exec !actors !try)
+  (let* ((dir (Setup-dir c)) (obj (cat dir "/unprobed.obj")) (exe (cat dir "/unprobed.exe")) (wine (Setup-wine c))
+         (leak (cat dir "/leaky.obj")) (leak-exe (cat dir "/leaky.exe")) (main (read-file (cat dir "/main-win-O1.obj")))
+         (nul (bytes-byte 0)) (free (cat nul "VirtualFree" nul))
+         (skip (append (if wine (list "WINEDEBUG=+seh" (Setup-run c)) nil) (list (cat dir "/frames-win-O1.exe") "--" "skip"))))
+    (write-file obj (drop-probes (read-file (cat dir "/frames-win-O1.obj"))))
+    (write-file leak (s/replace-all main free (cat nul "GetVersion" nul nul)))
+    (let* ((m1 (run-jobs c 60 (list (link-job c "unprobed-link" (cat dir "/host-win-O1.obj") obj exe) (link-job c "leaky-link" leak "" leak-exe)) m))
+           (linked (and (fx= (count-substr main free) 1) (all-ok m1 (list "unprobed-link" "leaky-link"))))
+           (m2 (run-jobs c 90 (list (wine-job dir (Setup-run c) "unprobed" exe nil)
+                                    (wine-job dir (if wine "env" (Setup-run c)) "skip" (car skip) (cdr skip))
+                                    (wine-job dir (Setup-run c) "leaky" leak-exe nil)) m1)))
+      (->> st
+        (check-named "win64: without probes the frame program dies of an access violation"
+          (and linked (faulted (done m2 "unprobed") "begin\n")))
+        (check-named "win64: a write past the guard page is an access violation"
+          (and (faulted (done m2 "skip") "begin\nskipping the guard page\n")
+               (or (not wine) (s/contains (at (done m2 "skip") 3) "code=c0000005"))))
+        (check-named "win64: memory that is never freed fails the memory check and nothing else"
+          (and linked (only-leaked (done m2 "leaky"))))
+        (check-named "win64: a program with the other nursery is noticed"
+          (not (or (enough (at (done m "main-wine-O1") 3) t t) (enough (at (done m "small-wine-O1") 3) nil t))))))))
+
+;; ---- Tools ----
+
+;; path with every link in it followed as the kernel does, so `link/..` is the parent of where the link leads. The last
+;; part may be missing. Text rules such as those of sh/abs-path would name another directory.
+(def- physical ((what str) (path (? str))) -> str !exec
+  (or (sh/realpath path) (error (cat what " has no physical path: " (or path "it was not created")))))
+
+;; The same for a program, except that its last part stays as it is, since Wine tells by its own name what to do.
+(def- program ((path str)) -> str !exec
+  (sh/path-join (physical "the directory of a program" (sh/dirname path)) (sh/basename path)))
+
+;; Run a command that says something about a tool, for at most 20 seconds and not past the uptime end. Its output goes
+;; through a file in dir, because whatever it leaves running could keep a pipe open.
+(def- ask ((dir str) (end i64) (argv (list str))) -> Done (!fs-ro !exec)
+  (let* ((left (fx- end (uptime))) (secs (if (fx< left 20) left 20))
+         (r (if (fx< secs 1) (error "the suite ran out of time while it looked for tools")
+              (sh/exec-timeout secs nil
+                (append (list "/bin/sh" "-c" "o=$1; shift; \"$@\" >\"$o\" 2>/dev/null </dev/null; r=$?; cat \"$o\"; exit $r" "sh"
+                          (cat dir "/answer"))
+                  argv) ""))))
+    (vec (car argv) (at r 0) (at r 1) (at r 2) 0)))
+
+;; Absolute path of the program name on PATH, or "" when there is none. For a missing program `command -v` says 1 in bash,
+;; but 127 in dash and ash, which is also what a missing shell gives. So the script turns every failure of it into 1, and
+;; what is left from 124 on means that the search itself failed or took too long.
+(def- on-path ((dir str) (end i64) (shell str) (name str)) -> str (!fs-ro !exec)
+  (let* ((r (ask dir end (list shell "-c" "command -v -- \"$1\" || exit 1" "sh" name))) (p (s/trim (at r 2))))
+    (cond ((fx>= (at r 1) 124) (error (cat "looking for " name " on PATH exited " (str (at r 1)))))
+          ((and (fx= (at r 1) 0) (s/starts-with p "/") (sh/exec-p p)) (program p))
+          (t ""))))
+
+;; Path of the program that the environment variable env names, by path or as a program on PATH, or "" when it is not set.
+;; One that does not exist is an error, never a skip.
+(def- explicit ((dir str) (end i64) (env str)) -> str (!fs-ro !exec)
+  (let* ((v (env-or env "")) (p (cond ((equal v "") "") ((s/contains v "/") v) (t (on-path dir end "/bin/sh" v)))))
+    (cond ((equal v "") "") ((sh/exec-p p) (program p)) (t (error (cat env "=" v " is not an executable"))))))
+
+;; Whether run is Wine: by its name, by that of the file it links to, or because it answers as Wine when asked.
+(def- wine-p ((dir str) (end i64) (run str)) -> bool (!fs-ro !exec)
+  (or (s/starts-with (sh/basename run) "wine") (s/starts-with (sh/basename (physical "WIN64_RUN" run)) "wine")
+      (s/starts-with (at (ask dir end (list run "--version")) 2) "wine-")))
+
+;; The server that belongs to this Wine: own, which is WINESERVER, unless that is "", else the one next to it, next to the
+;; file it links to, or on PATH. Wine without its server cannot be stopped, or does not even start, so that is an error and
+;; not a missing tool, whoever chose the prefix.
+(def- wine-server ((dir str) (end i64) (shell str) (own str) (run str)) -> str (!fs-ro !exec)
+  (let* ((near (cat (sh/dirname run) "/wineserver")) (real (cat (sh/dirname (physical "Wine" run)) "/wineserver"))
+         (server (cond ((not (equal own "")) own) ((sh/exec-p near) near) ((sh/exec-p real) real)
+                       (t (on-path dir end shell "wineserver")))))
+    (if (equal server "") (error (cat run " is Wine, but wineserver is neither next to it nor on PATH; set WINESERVER")) server)))
+
+;; Write an executable shell script with this text to path.
+(def- write-script ((path str) (text str)) -> any (!fs !exec)
+  (write-file path (cat "#!/bin/sh\n" text "\n"))
+  (sh/chmod "0700" path))
+
+;; Whether on-path finds a program and says "" for a missing one, both with /bin/sh and with a shell whose `command -v` says
+;; 127 then, as that of dash does, and whether a missing shell and one that takes too long are errors.
+(def- on-path-ok ((dir str)) -> bool (!fs !fs-ro !exec !try)
+  (let* ((dash (cat dir "/like-dash")) (slow (cat dir "/slow")) (none "no-such-program-w28") (end (fx+ (uptime) 60))
+         (fails (lambda ((shell str) (e i64)) -> bool
+                  (eq (at (xa-try (lambda () -> str (on-path dir e shell "sh"))) 0) 'err))))
+    (write-script dash (cat "c=\"command() { unset -f command; command \\\"\\$@\\\" || return 127; }; $2\"; shift 2; "
+                            "exec /bin/sh -c \"$c\" \"$@\""))
+    (write-script slow "exec sleep 9")
+    (and (fx= (at (ask dir end (list dash "-c" "command -v -- \"$1\"" "sh" none)) 1) 127)
+         (equal (on-path dir end dash none) "") (equal (on-path dir end "/bin/sh" none) "")
+         (s/ends-with (on-path dir end dash "sh") "/sh") (s/ends-with (on-path dir end "/bin/sh" "sh") "/sh")
+         (fails (cat dir "/no-such-shell") end) (fails slow (fx+ (uptime) 2)))))
+
+;; Whether a Wine that has no server anywhere is an error, and one next to it or named by WINESERVER is found.
+(def- wine-server-ok ((dir str)) -> bool (!fs !fs-ro !exec !try)
+  (let* ((bin (cat dir "/lone-wine")) (wine (cat bin "/wine")) (near (cat bin "/wineserver")) (blind (cat dir "/finds-nothing"))
+         (find (lambda ((own str)) -> any
+                 (let ((r (xa-try (lambda () -> str (wine-server dir (fx+ (uptime) 60) blind own wine)))))
+                   (if (eq (at r 0) 'ok) (at r 1) nil)))))
+    (sh/mkdir-p bin)
+    (write-script wine "exit 0")
+    (write-script blind "exit 127")
+    (let ((strange (find "")))
+      (write-script blind "exit 1")
+      (let ((lone (find "")) (named (find "/own/server")))
+        (write-script near "exit 0")
+        (and (null strange) (null lone) (equal named "/own/server") (equal (find "") near))))))
+
+;; Paths of the import libraries of MinGW, or nil when gcc is "" or does not know one of them (it then echoes the bare file
+;; name). A gcc that fails or does not answer in time is an error.
+(def- import-libs ((dir str) (end i64) (gcc str) (names (list str)) (acc (list str))) -> (list str) (!fs-ro !exec)
+  (cond
+    ((equal gcc "") nil)
+    ((null names) (reverse acc))
+    (t
+     (let* ((r (ask dir end (list gcc (cat "-print-file-name=lib" (car names) ".a")))) (p (s/trim (at r 2))))
+       (cond ((not (fx= (at r 1) 0)) (error (cat gcc " did not say where its libraries are, exit " (str (at r 1)))))
+             ((and (s/contains p "/") (sh/file-p p)) (import-libs dir end gcc (cdr names) (cons p acc)))
+             (t nil))))))
+
+;; The number in the environment variable env, from 1 to hi, or other when it is not set. Anything else is an error.
+(def- count-env ((env str) (other i64) (hi i64)) -> i64 !exec
+  (let* ((v (env-or env "")) (n (if (equal v "") other (s/parse-pos-int v))))
+    (if (and (not (null n)) (<= n hi)) n (error (cat env "=" v " is not a number from 1 to " (str hi))))))
+
+;; Find the Windows tools before the uptime end. A missing linker leaves link empty, and a missing runner leaves run empty.
+;; Compilers of frame programs take up to 3 GB each, so only two run at once on a CI machine or beside the other suites of
+;; run-mt-ci.aln, which says how many of those it runs.
+(def- find-tools ((dir str) (end i64)) -> Setup (!io !fs-ro !exec)
+  (let* ((jobs (count-env "STRESS_JOBS" 4 16)) (beside (count-env "ALIEN_MT_JOBS" 0 1000000))
+         (few (and (fx> jobs 2) (or (fx> beside 0) (on-p (env-or "CI" "")))))
+         (own (explicit dir end "WIN64_LINK")) (ld (if (equal own "") (on-path dir end "/bin/sh" "x86_64-w64-mingw32-ld") ""))
+         (libs (if (equal ld "") nil
+                 (import-libs dir end (on-path dir end "/bin/sh" "x86_64-w64-mingw32-gcc") (list "kernel32" "ws2_32" "bcrypt") nil)))
+         (named (explicit dir end "WIN64_RUN")) (run (if (equal named "") (on-path dir end "/bin/sh" "wine") named))
+         (wine (and (not (equal run "")) (wine-p dir end run)))
+         (server (if wine (wine-server dir end "/bin/sh" (explicit dir end "WINESERVER") run) ""))
+         (chosen (env-or "WINEPREFIX" "")) (prefix (if (and wine (not (equal chosen ""))) (physical "WINEPREFIX" chosen) "")))
+    (make-Setup dir run wine server (cond ((not (equal own "")) (list own)) ((null libs) nil) (t (list ld)))
+      (equal own "") libs prefix jobs (if few 2 jobs) end)))
+
+;; c with this Wine prefix.
+(def- with-prefix ((c Setup) (prefix str)) -> Setup
+  (make-Setup (Setup-dir c) (Setup-run c) (Setup-wine c) (Setup-server c) (Setup-link c) (Setup-gnu c) (Setup-libs c) prefix
+    (Setup-jobs c) (Setup-heavy c) (Setup-end c)))
+
+;; Stop the server of a private prefix, wait until it is gone and remove the prefix. Returns "", or why that failed, and
+;; then the prefix stays for a look. -k says 1 both when no server runs and, with a message, when it could not try. For a
+;; prefix that is missing, -w reports success although a server may still run there, so nothing it says counts then.
+(def- stop-wine ((server str) (prefix str)) -> str (!fs-ro !exec)
+  (if (not (sh/dir-p prefix)) (cat "the private Wine prefix " prefix " is missing, so its server cannot be stopped")
+    (let* ((env (wine-env prefix)) (k (sh/exec-timeout 10 env (list server "-k") ""))
+           (w (sh/exec-timeout 20 env (list server "-w") "")))
+      (cond
+        ((not (and (or (fx= (at k 0) 0) (and (fx= (at k 0) 1) (s/blank-p (at k 2)))) (fx= (at w 0) 0)))
+         (cat "the private Wine server did not stop: " server " -k exited " (str (at k 0)) " and -w " (str (at w 0)) ". "
+              (at k 2) (at w 2) "Its prefix is kept: " prefix))
+        ((sh/rm-rf prefix) "")
+        (t (cat "the private Wine prefix could not be removed: " prefix))))))
+
+;; What stop-wine makes of a server that is this shell script: nil when it complains and names the prefix, and whether the
+;; prefix is left. dir is where to put both, and the prefix only exists when there says so.
+(def- stopped ((dir str) (script str) (there bool)) -> (pair bool bool) (!fs !fs-ro !exec)
+  (let ((server (cat dir "/server")) (prefix (cat dir "/server-prefix")))
+    (write-script server script)
+    (if there (sh/mkdir-p prefix) nil)
+    (let* ((why (stop-wine server prefix)) (left (sh/dir-p prefix)))
+      (if left (sh/rm-rf prefix) nil)
+      (cons (or (equal why "") (not (s/contains why prefix))) left))))
+
+;; Whether stop-wine removes a prefix whose server stopped or never ran, and keeps and names it after any other answer.
+(def- stop-wine-ok ((dir str)) -> bool (!fs !fs-ro !exec)
+  (let ((gone (cons t nil)) (kept (cons nil t)))
+    (and (equal (stopped dir "exit 0" t) gone) (equal (stopped dir "[ $1 = -w ]" t) gone)
+         (equal (stopped dir "[ $1 = -k ]" t) kept) (equal (stopped dir "[ $1 = -w ] || exit 3" t) kept)
+         (equal (stopped dir "[ $1 = -w ] || { echo no >&2; exit 1; }" t) kept) (equal (stopped dir "exit 0" nil) (cons nil nil)))))
+
+;; ---- Skips ----
+
+;; Whether a switch in the environment is on: it is set, and not to 0.
+(def- on-p ((value str)) -> bool (not (or (equal value "") (equal value "0"))))
+
+;; Whether a skip fails the suite, given --no-skip and the values of ALIEN_REQUIRE_WINE, ALIEN_NO_SKIP and CI. Hosted Linux
+;; machines set CI=true, and run-mt-ci.aln gives ALIEN_NO_SKIP=1 to every suite there, but they have no Wine. No other
+;; value of CI stands for such a machine.
+(def- skips-fatal ((flag bool) (require str) (no-skip str) (ci str)) -> bool
+  (cond ((or flag (on-p require)) t) ((equal ci "true") nil) (t (or (on-p no-skip) (on-p ci)))))
+
+;; Whether skips-fatal says what the comment at the top does.
+(def- policy-ok () -> bool
+  (and (not (skips-fatal nil "" "" "")) (not (skips-fatal nil "" "" "true")) (not (skips-fatal nil "" "1" "true"))
+       (not (skips-fatal nil "0" "0" "0")) (not (skips-fatal nil "" "" "0")) (skips-fatal nil "" "1" "0") (skips-fatal nil "1" "" "0")
+       (skips-fatal nil "" "" "00") (skips-fatal nil "" "1" "") (skips-fatal nil "" "" "1") (skips-fatal nil "" "" "yes")
+       (skips-fatal nil "" "1" "1") (skips-fatal nil "" "1" "bogus") (skips-fatal nil "" "" "TRUE") (skips-fatal nil "" "" "true ")
+       (skips-fatal nil "1" "" "") (skips-fatal nil "1" "1" "true") (skips-fatal t "" "" "") (skips-fatal t "" "1" "true")))
+
+;; ---- Windows runs ----
+
+;; Run the Windows programs. Wine first starts one that does nothing, so that the parallel runs do not all set up the
+;; prefix; when that fails there is no point in going on.
+(def- run-windows ((st Tally) (c Setup) (m Results)) -> Tally (!io !fs !fs-ro !exec !actors !try)
+  (let* ((wine (Setup-wine c)) (first (wine-job (Setup-dir c) (Setup-run c) "warm-up" "cmd" (list "/c" "exit" "0")))
+         (m1 (if wine (run-jobs c 120 (list first) m) m)))
+    (if (and wine (not (ok-run m1 "warm-up"))) (tally3-check st "win64: Wine starts" nil)
+      (let ((m2 (run-jobs c 120 (each-opt (lambda ((o str)) -> (list (pair str (list str))) (windows-jobs c o)) (opts)) m1)))
+        (check-controls (fold-opts (lambda ((s1 Tally) (o str)) -> Tally (check-windows s1 m2 o)) st (opts)) c m2)))))
+
+;; run-windows, and in a private Wine prefix stop its server however that ends. A prefix the caller chose is the caller's.
+(def- run-in-prefix ((st Tally) (c Setup) (m Results)) -> Tally (!io !fs !fs-ro !exec !actors !try)
+  (if (or (not (Setup-wine c)) (not (equal (Setup-prefix c) ""))) (run-windows st c m)
+    (let* ((prefix (physical "the private Wine prefix" (sh/mktemp-dir "win64-stress-wine")))
+           (c1 (with-prefix c prefix))
+           (r (xa-try (lambda () -> Tally (run-windows st c1 m))))
+           (why (stop-wine (Setup-server c) prefix)))
+      (if (equal why "") nil (print (cat "    " why)))
+      (if (eq (at r 0) 'ok) (tally3-check (at r 1) "win64: the server of the private Wine prefix stops" (equal why ""))
+        (error (at r 1))))))
+
+;; Link and run the Windows programs, or say what is missing.
+(def- check-live ((st Tally) (c Setup) (m Results)) -> Tally (!io !fs !fs-ro !exec !actors !try)
+  (if (null (Setup-link c)) (tally3-skip st "win64: link and run" "WIN64_LINK or x86_64-w64-mingw32-ld with its import libraries")
+    (let* ((jobs (each-opt (lambda ((o str)) -> (list (pair str (list str))) (link-jobs c o)) (opts)))
+           (_ (write-file (cat (Setup-dir c) "/export.def") (cat "EXPORTS\n " (string-join (exports) "\n ") "\n")))
+           (m1 (run-jobs c 60 jobs m)) (linked (all-ok m1 (map1 (lambda ((j (pair str (list str)))) -> str (car j)) jobs)))
+           (st1 (tally3-check st (cat "win64: " (str (len jobs)) " programs link") linked)))
+      (if (not linked) st1
+        (let* ((st2 (tally3-check st1 "win64: each is an x86-64 program with a main stack of 8 MiB" (stacks-ok (Setup-dir c) (opts))))
+               (bad (bad-images (read-file (cat (Setup-dir c) "/main-win-O1.exe"))))
+               (st3 (tally3-check st2 (cat "win64: none of " (str (len bad)) " damaged programs passes for one")
+                      (fx= (passing image-ok bad 0) 0))))
+          (if (equal (Setup-run c) "") (tally3-skip st3 "win64: run" "WIN64_RUN or wine") (run-in-prefix st3 c m1)))))))
+
+;; The jobs whose key starts with prefix, or the others.
+(def- named ((jobs (list (pair str (list str)))) (prefix str) (with bool)) -> (list (pair str (list str)))
+  (if (null jobs) nil
+    (let ((rest (named (cdr jobs) prefix with))) (if (equal (s/starts-with (car (car jobs)) prefix) with) (cons (car jobs) rest) rest))))
+
+;; Build everything, check Linux and the probes, then Windows. The frame programs come last, only a few at once.
+(def- run-all ((dir str) (end i64)) -> Tally (!io !fs !fs-ro !exec !actors !try)
+  (let* ((c (find-tools dir end)) (_ (write-sources dir))
+         (builds (each-opt (lambda ((o str)) -> (list (pair str (list str))) (compile-jobs dir o)) (opts)))
+         (m (run-some c (Setup-heavy c) 300 (named builds "frames" t) (run-jobs c 300 (named builds "frames" nil) (make-map))))
+         (built (all-ok m (map1 (lambda ((j (pair str (list str)))) -> str (car j)) builds)))
+         (st (->> (list 0 0 0)
+               (check-named "skips fail the suite unless the rules at the top allow them" (policy-ok))
+               (check-named "a program that is not on PATH is told from a search that fails, in any shell" (on-path-ok dir))
+               (check-named "Wine without its server is an error" (wine-server-ok dir))
+               (check-named "a Wine prefix is kept unless its server is known to have stopped" (stop-wine-ok dir))
+               (check-named (cat (str (len builds)) " programs compile") built))))
+    (if (not built) st
+      (let* ((m1 (run-jobs c 120 (each-opt (lambda ((o str)) -> (list (pair str (list str))) (linux-jobs dir o)) (opts)) m))
+             (st1 (fold-opts (lambda ((s1 Tally) (o str)) -> Tally (check-linux s1 m1 o)) st (opts)))
+             (st2 (fold-opts (lambda ((s1 Tally) (o str)) -> Tally (check-probes s1 dir o)) st1 (opts)))
+             (frames (read-file (cat dir "/frames-win-O1.obj"))) (o (read-obj frames)) (gone (big-frames (read-obj (drop-probes frames)) 0 nil))
+             (sizes (map1 (lambda ((f Frame)) -> i64 (Frame-size f)) (big-frames o 0 nil))) (last (if (null sizes) 0 (car (reverse sizes))))
+             (wrong (if (null sizes) nil (bad-unwinds frames o last)))
+             (cut (cat (probe-op) "abc")) (host (read-file (cat dir "/host-win-O1.obj"))) (bad (bad-objects host)))
+        (check-live
+          (->> st2
+            (check-named "win64: the probe check notices missing probes"
+              (and (pairp gone) (fx= (unprobed gone) (len gone)) (equal (without-probes cut 0 nil) cut)))
+            (check-named "win64: a frame of 16 MiB fails, and the same bytes inside an instruction are no frame"
+              (and (huge-ok) (fx> last 0) (fx= (unprobed-16m o last) 1)))
+            (check-named "win64: an unwind record fits a prologue only with each of its bytes as it has to be" (infos-ok))
+            (check-named (cat "win64: none of " (str (len wrong)) " objects with missing or wrong unwind records passes")
+              (and (pairp wrong) (fx= (passing unwinds-ok (cons frames wrong) 0) 1)))
+            (check-named (cat "win64: none of " (str (len bad)) " damaged objects passes for a sound one")
+              (fx= (passing (lambda ((obj str)) -> bool (not (null (text-of obj)))) (cons host bad) 0) 1)))
+          c m1)))))
+
+;; Entry point: exit 0 when nothing failed and every skip is allowed, 2 for an unknown argument, else 1.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((end (fx+ (uptime) 480)) (args (cdr (sys-argv))) (flag (equal args (list "--no-skip"))))
+    (if (not (or flag (null args))) (progn (print-err "usage: win64_gc_exc_stack_stress_test.aln [--no-skip]") 2)
+      (let* ((_ (print "=== win64_gc_exc_stack_stress_test ==="))
+             (strict (skips-fatal flag (env-or "ALIEN_REQUIRE_WINE" "") (env-or "ALIEN_NO_SKIP" "") (env-or "CI" "")))
+             (st (sh/with-temp-dir "win64-stress"
+                   (lambda ((dir str)) -> Tally (run-all (physical "the scratch directory" dir) end))))
+             (fail (nth 1 st)) (skip (nth 2 st)) (refused (and strict (fx> skip 0))) (bad (or (fx> fail 0) refused)))
+        (if refused (print "  [FAIL] no skips with --no-skip or ALIEN_REQUIRE_WINE, nor with ALIEN_NO_SKIP or CI unless CI is true") nil)
+        (print (cat (cond (bad "FAILED") ((fx> skip 0) "PASSED-WITH-SKIPS") (t "PASSED")) " win64_gc_exc_stack_stress_test: PASS="
+                    (str (nth 0 st)) " FAIL=" (str fail) " SKIP=" (str skip)))
+        (if bad 1 0)))))

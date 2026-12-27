@@ -1,0 +1,60 @@
+;;; tests/multi_target/fixtures/win64_frames.aln
+;;; Large stack frames for win64_gc_exc_stack_stress_test.aln, which appends the functions fr1, fr2, fr8, fr32 and
+;;; fr128 (k y s boom), each with a frame of at least that many 4 KiB pages of floats, and roots (k s boom), whose frame
+;;; holds more than two pages of strings. They recurse k times, call `leaf`, and then use every local again.
+;;; The Linux build prints what `run` returns; win64_frames_lib.aln exports it to threads on Windows.
+
+;; A float local. The recursion keeps the call, so every local lives in the frame across it.
+(def- step ((x f64) (k i64)) -> f64 (if (fx< k -5) (step x (fx+ k 1)) (f64* x 1.5)))
+
+;; Allocate and drop n lists.
+(def- litter ((n i64) (acc i64)) -> i64
+  (if (fx<= n 0) acc (litter (fx- n 1) (fx+ acc (len (list n (str n) (vec n acc)))))))
+
+;; Below the last frame: collect with all of them on the stack, then return or raise through them.
+(def- leaf ((s str) (boom bool)) -> f64 !try
+  (let ((n (litter 60000 0))) (if boom (error "raised below large frames" s n) (f64 n))))
+
+;; Recursion without end, in small frames.
+(def- runaway ((k i64)) -> f64 (f64+ 1.0 (runaway (fx+ k 1))))
+
+;; Cases 0 to 5 return through each kind of frame, 6 to 11 raise through it, and the last two run out of stack, in
+;; large frames and in small ones. Each of the first twelve needs more than 160 KiB, so that a new stack has to grow.
+;; xa-try leaves its body 1 MiB of stack, which holds one frame of 128 pages.
+(def- frame-case ((i i64)) -> f64 !try
+  (let ((boom (fx>= i 6)))
+    (cond
+      ((fx= i 12) (fr128 2000 0.5 "x" boom))
+      ((fx= i 13) (runaway 0))
+      (t (case (mod i 6)
+           (0 (fr1 40 0.5 "a" boom)) (1 (fr2 20 0.5 "b" boom)) (2 (fr8 5 0.5 "c" boom)) (3 (fr32 3 0.5 "d" boom))
+           (4 (fr128 (if boom 0 2) 0.5 "e" boom)) (else (roots 20 "f" boom)))))))
+
+;; Number of cases.
+(def cases () -> i64 14)
+
+;; Bytes by which the stack of case i has to grow: its frames, less the 64 KiB that a new stack may have at most. The
+;; last two cases run out of a stack of 256 KiB instead: one frame of case 12 is too large for that, so nothing has to be
+;; added, while the small frames of case 13 fill it down to the 64 KiB that the runtime keeps.
+(def need ((i i64)) -> i64
+  (cond ((fx= i 12) 0) ((fx= i 13) 65536)
+    (t (fx- (fx* 4096 (case (mod i 6) (0 41) (1 42) (2 48) (3 128) (4 (if (fx= i 4) 384 128)) (else 42))) 65536))))
+
+;; Result of case i: eight times its value, or a negative fingerprint of its error.
+(def run ((i i64)) -> i64 !try
+  (if (fx< i 6) (f64->int (f64* 8.0 (frame-case i)))
+    (let* ((r (xa-try (lambda () -> f64 (frame-case i)))) (e (if (eq (at r 0) 'err) (at r 1) "no error")))
+      (fx- -1 (bytes-crc32c e 0 (len e))))))
+
+;; Ten arguments of alternating kinds, each weighted by its position.
+(def mixed ((a i64) (b f64) (c i64) (d f64) (e i64) (f f64) (g i64) (h f64) (i i64) (j f64)) -> f64
+  (f64+ (f64 (fx+ a (fx+ (fx* 3 c) (fx+ (fx* 5 e) (fx+ (fx* 7 g) (fx* 9 i))))))
+        (f64+ (f64* 2.0 b) (f64+ (f64* 4.0 d) (f64+ (f64* 6.0 f) (f64+ (f64* 8.0 h) (f64* 10.0 j)))))))
+
+;; Keep more floats live across a call than Windows has registers for.
+(def clobber ((k i64) (x f64)) -> f64
+  (if (fx<= k 0) x
+    (let* ((a (f64+ x 1.0)) (b (f64+ a 1.0)) (c (f64+ b 1.0)) (d (f64+ c 1.0)) (e (f64+ d 1.0)) (f (f64+ e 1.0)) (g (f64+ f 1.0))
+           (h (f64+ g 1.0)) (i (f64+ h 1.0)) (j (f64+ i 1.0)) (l (f64+ j 1.0)) (m (f64+ l 1.0)) (n (f64+ m 1.0))
+           (below (clobber (fx- k 1) n)))
+      (f64+ below (f64+ (f64* a b) (f64+ (f64* c d) (f64+ (f64* e f) (f64+ (f64* g h) (f64+ (f64* i j) (f64* l (f64* m n)))))))))))

@@ -1,0 +1,306 @@
+;;; tests/multi_target/fixtures/win64_gc_exc_stack.aln
+;;; Program that win64_gc_exc_stack_stress_test.aln builds for Linux and Windows x64; both must print the same text.
+;;; It mixes collections with exceptions, cleanups, closures, bignums, weak tables, long argument lists and tail calls.
+;;; The test appends `(def mem-kb ...)`, the memory this process uses in KiB, and `(def gc-report ...)`, which writes the
+;;; number of collections and the nursery size to the error output. Each platform does both its own way.
+;;; Every section prints one line, so a section that fails does not hide the ones after it.
+
+;; ---- Values that are cheap to rebuild and compare ----
+
+;; Text of at least n bytes made of copies of p.
+(def- tile ((p str) (n i64)) -> str (if (fx>= (len p) n) p (tile (cat p p) n)))
+
+;; The integers k down to 1, each plus b.
+(def- ints ((k i64) (b i64) (acc (list i64))) -> (list i64)
+  (if (fx<= k 0) acc (ints (fx- k 1) b (cons (fx+ k b) acc))))
+
+;; Product of acc and the integers up to k.
+(def- fact ((k i64) (acc int)) -> int (if (fx<= k 1) acc (fact (fx- k 1) (* acc k))))
+
+;; Closure over a string, a bignum and a float; its result depends on all three.
+(def- closure-of ((s str) (b int) (x f64)) -> (fn (i64) i64)
+  (lambda ((k i64)) -> i64 (fx+ (len s) (fx+ (mod (+ b k) 1000003) (f64->int (f64* x (f64 k)))))))
+
+;; Hash map with n string keys, whose values are lists.
+(def- table ((n i64) (seed i64) (m (map str (list any)))) -> (map str (list any))
+  (if (fx<= n 0) m (table (fx- n 1) seed (put m (cat "k" (str n)) (list n (fx* n seed) (str (fx+ n seed)))))))
+
+;; One of eight kinds of object, described fully by k. Kinds 6 and 7 are too large for the nursery.
+(def- make-obj ((k i64)) -> any
+  (case (mod k 8)
+    (0 (cat (str k) (tile "text-" (fx+ 16 (mod (fx* k 37) 900)))))
+    (1 (vec k (str k) (list k (fx* k k)) (f64 k)))
+    (2 (table (fx+ 3 (mod k 40)) k (make-map)))
+    (3 (fact (fx+ 20 (mod k 60)) (fx+ k 1)))
+    (4 (ints (fx+ 5 (mod k 90)) k nil))
+    (5 (closure-of (str (fx* k 7)) (fact 30 k) 1.5))
+    (6 (i64-vec-make (fx+ 5000 (mod k 3000)) k))
+    (else (cat (str k) (tile "large-text-" 70000)))))
+
+;; Whether o still is what make-obj returns for k. Closures compare by what they return.
+(def- same-obj ((k i64) (o any)) -> bool
+  (if (fx= (mod k 8) 5)
+    (let* (((f (fn (i64) i64)) o) ((g (fn (i64) i64)) (make-obj k))) (fx= (f 11) (g 11)))
+    (equal o (make-obj k))))
+
+;; Allocate and drop n short objects, with an odd survivor to promote; the result keeps the work alive.
+(def- churn ((n i64) (keep (list any)) (acc i64)) -> i64
+  (if (fx<= n 0) (fx+ acc (len keep))
+    (let* ((s (cat "junk-" (str n))) (v (vec n s (list n n) (fx+ n acc))))
+      (churn (fx- n 1) (cond ((fx= (mod n 64) 0) nil) ((fx= (mod n 9) 0) (cons v keep)) (t keep))
+             (fx+ acc (fx+ (len s) (len v)))))))
+
+;; Print the name of a section and its result or error.
+(def- (section !e) ((name str) (f (fn () any !e))) -> any (!io !try !e)
+  (print (cat name ": " (format-sexp (xa-try f)))))
+
+;; ---- Exceptions and cleanups ----
+
+;; Take n messages, oldest first. Cleanups send themselves messages, which records the order they ran in.
+(def- drain ((n i64) (acc (list any))) -> (list any) !actors
+  (let ((m (if (fx<= n 0) nil (recv-timeout 0))))
+    (if (null m) (reverse acc) (drain (fx- n 1) (cons (cdr m) acc)))))
+
+;; Whether each event of es is the one that want returns for its position, starting at k.
+(def- in-order ((es (list any)) (want (fn (i64) any)) (k i64)) -> bool
+  (or (null es) (and (equal (car es) (want k)) (in-order (cdr es) want (fx+ k 1)))))
+
+;; How many events there were, and whether they are exactly those of positions 0, 1, 2 and so on.
+(def- events ((want (fn (i64) any))) -> (list any) !actors
+  (let ((es (drain 100000 nil))) (list (len es) (in-order es want 0))))
+
+;; k frames that each hold a string, a bignum, a vector, a map and a closure across the call below and check them in
+;; their cleanup, after a collection has moved them. The last frame raises.
+(def- dive ((k i64) (me pid)) -> i64 (!try !actors)
+  (let* ((s (cat (str k) (tile "frame-" 80))) (b (fact 25 (fx+ k 1))) (v (vec k s b)) (m (put (make-map) s v))
+         (f (closure-of s b 0.5)) (want (f k)))
+    (unwind-protect
+      (if (fx<= k 0) (progn (churn 3000 nil 0) (error "bottom" (* b b) s))
+        (fx+ 1 (dive (fx- k 1) me)))
+      (churn 400 nil 0)
+      (send me (list k (fx= (f k) want) (equal (get m s) (vec k s (fact 25 (fx+ k 1)))) (at v 1) (at v 2))))))
+
+;; What the cleanup of frame k reports when nothing was damaged.
+(def- dive-event ((k i64)) -> any (list k t t (cat (str k) (tile "frame-" 80)) (fact 25 (fx+ k 1))))
+
+;; k handlers inside each other. Each catches the error below it, collects, and raises one of its own.
+(def- rethrow ((k i64) (me pid)) -> i64 (!try !actors)
+  (let* ((live (make-obj k)) (r (xa-try (lambda () -> i64
+                                   (if (fx<= k 0) (progn (churn 2000 nil 0) (error "origin" (fact 30 1))) (rethrow (fx- k 1) me))))))
+    (churn 300 nil 0)
+    (send me (list k (same-obj k live) (at r 0) (len (str (at r 1)))))
+    (error "level" k (fact 22 (fx+ k 1)))))
+
+;; What handler k reports: its object is intact and it caught the error raised below it.
+(def- rethrow-event ((k i64)) -> any
+  (list k t 'err (len (if (fx= k 0) (cat "origin " (str (fact 30 1))) (cat "level " (str (fx- k 1)) " " (str (fact 22 k)))))))
+
+;; Cleanups that raise: the newest error wins and the outer cleanups still run once each.
+(def- bad-cleanup ((k i64) (me pid)) -> i64 (!try !actors)
+  (unwind-protect
+    (if (fx<= k 0) (error "first" k) (bad-cleanup (fx- k 1) me))
+    (progn (churn 200 nil 0) (send me k) (if (fx= (mod k 3) 0) (error "cleanup" (str k) (fact 21 1)) k))))
+
+;; Deferred cleanups of one scope run newest first, and only those reached.
+(def- deferred ((n i64) (me pid)) -> i64 (!try !actors)
+  (defer (send me (list "outer" (churn 100 nil n))))
+  (defer (send me (list "middle" (fact 24 n))))
+  (if (fx> n 2) (error "early" n) nil)
+  (defer (send me "inner"))
+  (fx* n 10))
+
+;; Leave k cleanups through return-val.
+(def- escape-from ((k i64) (me pid)) -> i64 (!try !actors)
+  (unwind-protect (if (fx<= k 0) (return-val (list "escaped" (fact 26 1))) (fx+ 1 (escape-from (fx- k 1) me)))
+    (send me (cat "leave " (str k) (sub (tile "xy" (churn 60 nil 0)) 0 3)))))
+
+;; k frames above a runtime trap, whose message must be the same on both platforms.
+(def- trap-at ((k i64) (kind i64) (x any)) -> any !try
+  (if (fx> k 0) (list (trap-at (fx- k 1) kind x) k)
+    (case kind (0 (/ 1 (len x))) (1 (car x)) (2 (vec-ref (vec 1 2) 9)) (3 (+ 1 x)) (4 (byte "ab" 7)) (else (mod (fact 30 1) (len x))))))
+
+;; What each kind of trap from k down to 0 reports.
+(def- all-traps ((k i64) (acc (list any))) -> (list any) !try
+  (if (fx< k 0) acc (all-traps (fx- k 1) (cons (xa-try (lambda () (trap-at 80 k ""))) acc))))
+
+;; Raise and catch n times. A handler, cleanup or root that stays behind runs into the limit of 1,709 handlers.
+(def- cycles ((n i64) (ok i64) (me pid)) -> i64 (!try !actors)
+  (if (fx<= n 0) ok
+    (let* ((live (list n (str n) (* 99999999999999 n)))
+           (r (xa-try (lambda () -> i64 (unwind-protect (if (fx= (mod n 2) 0) (error "cycle" n) n) (cons n live)))))
+           (good (and (eq (at r 0) (if (fx= (mod n 2) 0) 'err 'ok)) (equal live (list n (str n) (* 99999999999999 n))))))
+      (cycles (fx- n 1) (if good (fx+ ok 1) ok) me))))
+
+;; Recursion without end, which must raise and leave the program usable.
+(def- endless ((k i64) (s str)) -> i64 (fx+ 1 (fx+ (len s) (endless (fx+ k 1) (cat "e" (str k))))))
+
+(def- exceptions () -> any (!io !try !actors)
+  (let ((me (self)))
+    (section "dive" (lambda () (let ((r (xa-try (lambda () (dive 150 me))))) (list r (events dive-event)))))
+    (section "rethrow" (lambda () (let ((r (xa-try (lambda () (rethrow 96 me))))) (list r (events rethrow-event)))))
+    (section "bad cleanup" (lambda () (let ((r (xa-try (lambda () (bad-cleanup 70 me))))) (list r (drain 1000 nil)))))
+    (section "defer" (lambda () (let* ((a (deferred 2 me)) (r (xa-try (lambda () (deferred 3 me))))) (list a r (drain 100 nil)))))
+    (section "escape" (lambda () (let ((r (catch-return (escape-from 90 me))))
+                         (list r (events (lambda ((k i64)) -> any (cat "leave " (str k) "xyx")))))))
+    (section "traps" (lambda () (all-traps 5 nil)))
+    (section "cycles" (lambda () (cycles 20000 0 me)))
+    (section "stack overflow" (lambda () (let* ((o (make-obj 13)) (r (xa-try (lambda () (endless 0 "")))) (r2 (xa-try (lambda () (endless 0 "")))))
+                                 (list r (equal r r2) (same-obj 13 o) (churn 5000 nil 0)))))
+    (section "mailbox left" (lambda () (events (lambda ((k i64)) -> any nil))))))
+
+;; ---- Collections ----
+
+;; Whether slot i of the live objects, a pair of a number and its object, is intact.
+(def- slot-ok ((live &vec) (i i64)) -> bool
+  (let ((o (vec-ref live i))) (or (null o) (same-obj (car o) (cdr o)))))
+
+;; Damaged objects from slot i on, added to bad.
+(def- damaged ((live &vec) (i i64) (bad i64)) -> i64
+  (if (fx>= i (len live)) bad (damaged live (fx+ i 1) (if (slot-ok live i) bad (fx+ bad 1)))))
+
+;; Check one live object, then store a new one over it, n times. The vector is updated in place once it is old, so
+;; each new object is reachable only through an old one.
+(def- turnover ((i i64) (n i64) (live !vec) (bad i64)) -> i64
+  (if (fx>= i n) (damaged live 0 bad)
+    (let* ((slot (mod (fx* i 13) 97)) (ok (slot-ok live slot)))
+      (turnover (fx+ i 1) n (vec-set live slot (cons i (make-obj i))) (if ok bad (fx+ bad 1))))))
+
+;; Grow and drop a persistent vector and a map of n entries, and read them back through a long list.
+(def- structures ((n i64) (v (pvec any)) (m map) (xs (list any))) -> (list any)
+  (if (fx> n 0)
+    (structures (fx- n 1) (pvec-push v (str n)) (put m n (list n)) (cons n xs))
+    (list (pvec-len v) (len m) (len xs) (pvec-ref v 0) (get m 777) (car xs))))
+
+;; Bignums that outgrow each other: x is multiplied up and divided back down while garbage piles up.
+(def- big-rounds ((n i64) (x int) (acc int)) -> int
+  (if (fx<= n 0) acc
+    (let* ((p (fact 90 x)) (q (/ p (fact 88 1))) (r (mod p 1000000007)))
+      (big-rounds (fx- n 1) (+ x r) (+ acc (- q (* r r)))))))
+
+;; A list of n vectors of 4 MiB, each full of its own number.
+(def- hold ((n i64) (acc (list any))) -> (list any)
+  (if (fx<= n 0) acc (hold (fx- n 1) (cons (i64-vec-make 524288 n) acc))))
+
+;; Sum of the first and last elements of those vectors.
+(def- held-sum ((xs (list any)) (acc i64)) -> i64
+  (if (null xs) acc (held-sum (cdr xs) (fx+ acc (fx+ (i64-vec-ref (car xs) 0) (i64-vec-ref (car xs) 524287))))))
+
+;; Hold 160 MiB, use it, and drop it, n times; the result is the largest memory seen while holding it, or -1 when a vector
+;; was damaged or the memory could not be read in any round.
+(def- holds ((n i64) (peak i64)) -> i64 (!fs-ro !ffi)
+  (if (or (fx<= n 0) (fx< peak 0)) peak
+    (let* ((xs (hold 40 nil)) (now (mem-kb)) (sum (held-sum xs 0)))
+      (holds (fx- n 1) (if (and (fx= sum 1640) (fx> now 0)) (if (fx> now peak) now peak) -1)))))
+
+;; Drop n large strings, none of which survives. This makes the collector release what holds left behind.
+(def- sweep ((n i64) (acc i64)) -> i64
+  (if (fx<= n 0) acc (sweep (fx- n 1) (fx+ acc (len (tile "sweep---" 1000000))))))
+
+;; ---- Weak tables ----
+
+;; Intern n names. Symbols nothing else holds leave the weak symbol table, and the kept ones must stay the same.
+(def- names ((n i64) (kept (list pair)) (acc i64)) -> (pair i64 (list pair))
+  (if (fx<= n 0) (cons acc kept)
+    (let ((y (string-to-symbol (cat "name-" (str n)))))
+      (names (fx- n 1) (if (fx= (mod n 500) 0) (cons (cons (str n) y) kept) kept) (fx+ acc (len (symbol-to-string y)))))))
+
+;; Kept symbols that interning again returns unchanged.
+(def- same-names ((kept (list pair)) (n i64)) -> i64
+  (if (null kept) n
+    (same-names (cdr kept) (if (eq (string-to-symbol (cat "name-" (car (car kept)))) (cdr (car kept))) (fx+ n 1) n))))
+
+;; Create n futures and force one in seven. The others are dropped, so only the weak table still knows them.
+(def- futures ((n i64) (kept (list any)) (acc i64)) -> i64
+  (if (fx<= n 0) (force-all kept acc)
+    (let ((f (future (len (tile (str n) 3000)))))
+      (futures (fx- n 1) (if (fx= (mod n 7) 0) (cons f kept) kept) (fx+ acc 1)))))
+
+;; Sum of what the futures return, added to acc.
+(def- force-all ((fs (list any)) (acc i64)) -> i64
+  (if (null fs) acc (force-all (cdr fs) (fx+ acc (force (car fs))))))
+
+(def- collections () -> any (!io !try !actors)
+  (section "turnover" (lambda () (turnover 0 24000 (vec-make 97 nil) 0)))
+  (section "structures" (lambda () (list (structures 20000 (pvec-empty) (make-map) nil) (structures 1000 (pvec-empty) (make-map) nil))))
+  (section "bignums" (lambda () (big-rounds 3000 7 0)))
+  (section "symbols" (lambda () (let ((r (names 60000 nil 0))) (list (car r) (len (cdr r)) (churn 200000 nil 0) (same-names (cdr r) 0)))))
+  (section "futures" (lambda () (futures 4000 nil 0))))
+
+;; KiB that hold keeps alive (40 vectors of 4 MiB), and KiB of freed blocks the runtime may keep for reuse (72 MiB).
+(def- held-kb () -> i64 163840)
+(def- pool-kb () -> i64 73728)
+
+;; Whether memory was held and given back. m0 is the size before, once the peak of one round, often the peak of twelve
+;; more, and m1 the size at the end.
+;; 1. One round adds what it holds, less what the reuse pool already had.
+;; 2. Twelve rounds need no more than one, two dropped rounds that wait for a collection, and a full pool. If nothing were
+;;    freed, they would add twelve rounds.
+;; 3. In the end the held memory is gone from the first peak, but the pool may be full.
+(def- returned ((m0 i64) (once i64) (often i64) (m1 i64)) -> bool
+  (and (fx> m0 0) (fx> once 0) (fx> often 0) (fx> m1 0)
+       (fx>= once (fx- (fx+ m0 (held-kb)) (pool-kb)))
+       (fx<= often (fx+ once (fx+ (fx* 2 (held-kb)) (pool-kb))))
+       (fx<= m1 (fx+ (fx- once (held-kb)) (pool-kb)))))
+
+;; Memory before, during and after holding 160 MiB. gc-trim! drops the reuse pool on Linux and does nothing on Windows, so
+;; there the collector has to release enough on its own.
+(def- memory () -> any (!io !try !actors !fs-ro !ffi)
+  (section "memory" (lambda ()
+    (let* ((m0 (mem-kb)) (once (holds 1 0)) (often (holds 12 0)) (n (sweep 400 0)) (z (gc-trim!)) (m1 (mem-kb)))
+      (if (returned m0 once often m1) (list n z "held and returned") (list n z m0 once often m1))))))
+
+;; ---- Calls ----
+
+;; Eleven arguments of three kinds. Windows passes four in registers, so seven travel on the stack above the 32 bytes
+;; it reserves, and the position of each one changes the result.
+(def- many ((a i64) (b f64) (c str) (d int) (e i64) (f f64) (g (list i64)) (h i64) (i f64) (j str) (k i64)) -> (list any)
+  (if (fx> k 0)
+    (many (fx+ a 1) (f64+ b 0.5) (tile j 3) (* d 3) h i g (fx+ e k) f c (fx- k 1))
+    (list a b c d e f g h i j)))
+
+;; Frames of every size modulo 16 around a call into the system and a collection: a misaligned stack faults there.
+(def- pad1 ((a i64)) -> i64 (!io !try !actors) (progn (churn 200 nil 0) (sys-time-ns) (fx+ a (len (str a)))))
+(def- pad2 ((a i64) (b i64)) -> i64 (!io !try !actors) (let* ((x (pad1 a)) (y (pad1 b))) (fx+ (fx* 3 x) y)))
+(def- pad3 ((a i64) (b i64) (c i64)) -> i64 (!io !try !actors) (let* ((x (pad2 a b)) (y (pad1 c)) (z (pad2 c a))) (fx+ x (fx+ (fx* 5 y) z))))
+(def- pad5 ((a i64) (b i64) (c i64) (d i64) (e i64)) -> i64 (!io !try !actors)
+  (let* ((x (pad3 a b c)) (y (pad2 d e)) (z (pad1 a)) (w (pad3 e d c)) (f (f64->int (f64* (f64 x) 0.5)))) (fx+ (fx+ x f) (fx+ (fx* 7 y) (fx+ z w)))))
+(def- pad8 ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64)) -> i64 (!io !try !actors)
+  (fx+ (pad5 h g f e d) (fx+ (fx* 11 (pad3 a b c)) (pad5 a c e g b))))
+
+;; Several results at once, from below a recursion that allocates.
+(def- several ((k i64) (n i64)) -> (values i64 f64 str int (list i64) i64)
+  (if (fx<= k 0) (values n (f64/ (f64 n) 3.0) (tile (str n) 20) (fact 22 n) (ints 3 n nil) (fx- 0 n))
+    (progn (churn 20 nil 0) (several (fx- k 1) (fx+ n 1)))))
+
+;; Any number of arguments after the second.
+(def- rest-sum ((a i64) (b f64) &rest (xs (list any))) -> (list any)
+  (list a b (len xs) (xor-all xs 0)))
+
+;; Combine the integers of xs, with their positions.
+(def- xor-all ((xs (list any)) (acc i64)) -> i64
+  (if (null xs) acc (xor-all (cdr xs) (fxand (fx+ (fx* acc 31) (car xs)) 1073741823))))
+
+;; Tail calls between functions of 3, 9 and 6 arguments. A tail call that needs more stack arguments than its caller
+;; was given has to move the frame, and one that leaves anything behind overflows long before k reaches zero.
+(def- hop3 ((k i64) (acc i64) (s str)) -> (list any)
+  (if (fx<= k 0) (list acc s) (hop9 (fx- k 1) s (fx+ acc 1) 2 0.5 4 s 6 acc)))
+(def- hop9 ((k i64) (s str) (a i64) (b i64) (c f64) (d i64) (u str) (e i64) (f i64)) -> (list any)
+  (if (fx<= k 0) (list a s u f) (hop6 (fx- k 1) (fx- (fx+ a b) d) e u (f64+ c 0.5) (if (fx= (mod k 1000) 0) (cat "t" (str k)) s))))
+(def- hop6 ((k i64) (a i64) (b i64) (s str) (c f64) (u str)) -> (list any)
+  (if (fx<= k 0) (list a b c u) (hop3 (fx- k 1) (fxand (fx+ a b) 1073741823) (if (f64> c 0.75) u s))))
+
+;; Tail calls through closures, each made by the one before it.
+(def- bounce ((k i64) (acc i64) (f (fn (i64) i64))) -> i64
+  (if (fx<= k 0) (f acc)
+    (let ((x (f acc))) (bounce (fx- k 1) (fxand x 1048575) (lambda ((y i64)) -> i64 (fx+ (fx+ y x) k))))))
+
+(def- calls () -> any (!io !try !actors)
+  (section "arguments" (lambda () (many 1 1.25 "c" 123456789012345678901234567890 5 6.5 (list 7 8) 8 9.75 "jj" 9)))
+  (section "alignment" (lambda () (list (pad1 1) (pad2 1 2) (pad3 1 2 3) (pad5 1 2 3 4 5) (pad8 1 2 3 4 5 6 7 8))))
+  (section "results" (lambda () (bind (a b c d e f) (several 500 7) (list a b c d e f))))
+  (section "rest" (lambda () (list (rest-sum 1 2.5) (rest-sum 1 2.5 3 4 5 6 7 8 9 10 11 12) (apply rest-sum (cons 1 (cons 0.5 (ints 900 5 nil)))))))
+  (section "tail calls" (lambda () (list (hop3 3000000 0 "s") (hop3 3000001 0 "s") (hop3 3000002 0 "s"))))
+  (section "closure tail calls" (lambda () (bounce 400000 1 (lambda ((y i64)) -> i64 (fx+ y 1))))))
+
+(def xa-cli-main () -> i64 (!io !try !actors !fs-ro !ffi)
+  (progn (print "begin") (exceptions) (collections) (memory) (calls) (exceptions) (print "done") (gc-report) 0))
