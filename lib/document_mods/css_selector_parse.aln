@@ -79,9 +79,8 @@
          (if (u64= w (swar8-u64 32))
            (skip-ws-run s (fx+ i 8) n)
            (let* ((l (u64-and w (swar8-u64 127)))
-                  (asc (u64-and (u64-not w) (swar8-u64 128)))
                   (ctl (u64-and (swar8-range7 l 9 13) (u64+ (u64-xor l (swar8-u64 11)) (swar8-u64 127))))
-                  (bad (u64-xor (u64-and (u64-or (swar8-eq7 l 32) ctl) asc) (swar8-u64 128))))
+                  (bad (u64-and (u64-or w (u64-not (u64-or (swar8-eq7 l 32) ctl))) (swar8-u64 128))))
              (if (u64= bad 0) (skip-ws-run s (fx+ i 8) n) (fx+ i (fxshr (i64-ctz bad) 3)))))))
       ((and (fx< i n) (ws? (byte s i))) (skip-ws-run s (fx+ i 1) n))
       (t i)))
@@ -127,12 +126,14 @@
       (ident-bytes s i n n)
       (let* ((w (bytes-u64-at s i))
              (l (u64-and w (swar8-u64 127)))
-             (wl (u64-or l (swar8-u64 32)))
-             (ok (u64-or (u64-or w (swar8-range7 wl 97 122)) (swar8-range7 l 48 57)))
-             (nd (u64+ (u64-xor l (swar8-u64 45)) (swar8-u64 127)))
-             (nu (u64+ (u64-xor l (swar8-u64 95)) (swar8-u64 127)))
-             (bad (u64-and (u64-and (u64-not ok) (u64-and nd nu)) (swar8-u64 128))))
-        (if (u64= bad 0) (ident-swar s (fx+ i 8) n) (fx+ i (fxshr (i64-ctz bad) 3))))))
+             (letters (u64-or w (swar8-range7 (u64-and w (swar8-u64 95)) 65 90)))
+             (hi (swar8-u64 128)))
+        (if (u64= (u64-and letters hi) hi) (ident-swar s (fx+ i 8) n)
+          (let* ((ok (u64-or letters (swar8-range7 l 48 57)))
+                 (nd (u64+ (u64-xor l (swar8-u64 45)) (swar8-u64 127)))
+                 (nu (u64+ (u64-xor l (swar8-u64 95)) (swar8-u64 127)))
+                 (bad (u64-and (u64-and (u64-not ok) (u64-and nd nu)) hi)))
+            (if (u64= bad 0) (ident-swar s (fx+ i 8) n) (fx+ i (fxshr (i64-ctz bad) 3))))))))
 
   ;; Reads up to six hex digits from i, returning (values value end).
   (def- hex-run ((s str) (i i64) (n i64) (k i64) (acc i64)) -> (values i64 i64)
@@ -398,25 +399,16 @@
           (bind (v e) (digits s k n 0)
             (if (fx= e k) (values 0 i nil) (values (clamp32 (if neg (fx- 0 v) v)) e t)))))))
 
-  ;; True when byte b matches lowercase ASCII letter lc (a..z) case-insensitively.
-  (def- ci-letter? ((b i64) (lc i64)) -> bool
-    (fx= (fxor b 32) lc))
-
-  ;; Parses An+B (odd, even, [+-]?[digits]n[+-digits], or an integer), returning (values a b end err).
+  ;; Parses An+B (odd, even, [+-]?[digits]n[+-digits], or an integer), returning (values a b end err). The keyword
+  ;; tests fold case on whole loads: 25700 is "dd" and 1852143205 is "even".
   (def- parse-anb ((s str) (i i64) (n i64)) -> (values i64 i64 i64 str)
-    (let ((j (skip-ws s i n)))
+    (let* ((j (skip-ws s i n)) (c (if (fx< j n) (byte s j) 0)))
       (cond
-        ((and (fx<= 3 (fx- n j))
-              (ci-letter? (byte s j) 111) (ci-letter? (byte s (fx+ j 1)) 100) (ci-letter? (byte s (fx+ j 2)) 100)
-              (not (ident-more? s (fx+ j 3) n)))
+        ((and (fx= (fxor c 32) 111) (fx<= 3 (fx- n j)) (fx= (fxor (bytes-u16-at s (fx+ j 1)) 8224) 25700) (not (ident-more? s (fx+ j 3) n)))
          (values 2 1 (fx+ j 3) ""))
-        ((and (fx<= 4 (fx- n j))
-              (ci-letter? (byte s j) 101) (ci-letter? (byte s (fx+ j 1)) 118)
-              (ci-letter? (byte s (fx+ j 2)) 101) (ci-letter? (byte s (fx+ j 3)) 110)
-              (not (ident-more? s (fx+ j 4) n)))
+        ((and (fx<= 4 (fx- n j)) (fx= (fxor (bytes-u32-at s j) 538976288) 1852143205) (not (ident-more? s (fx+ j 4) n)))
          (values 2 0 (fx+ j 4) ""))
-        (t (let* ((neg (and (fx< j n) (fx= (byte s j) 45)))
-                  (k (if (and (fx< j n) (or (fx= (byte s j) 43) (fx= (byte s j) 45))) (fx+ j 1) j)))
+        (t (let* ((neg (fx= c 45)) (k (if (or neg (fx= c 43)) (fx+ j 1) j)))
              (bind (v e) (digits s k n 0)
                (let ((nn (and (fx< e n) (fx= (fxor (byte s e) 32) 110))))
                  (cond
@@ -436,7 +428,8 @@
     (tag i64) (x CssSimple) (st i64) (lead i64) (pcnt i64)
     (list-acc (list CssComplex)) (parts (list (list CssSimple))) (combs (list i64)) (sub-acc (list CssSimple)))
 
-  ;; Parses :nth-*(...) after '(', returning (tag x next err): tag 0/1=leaf(fl=tag), 6=nth-of(x=SNth), -1=err.
+  ;; Parses :nth-*(...) after '(', returning (tag x next err): tag 0/1=leaf(fl=tag), 6=nth-of(x=SNth), -1=err. The
+  ;; case-folded word 26223 is "of".
   (def- parse-nth-step ((s str) (i i64) (n i64) (kind i64)) -> (values i64 CssSimple i64 str)
     (bind (a b e err) (parse-anb s i n)
       (if (fx> (len err) 0)
@@ -445,8 +438,7 @@
           (cond
             ((and (fx< j n) (fx= (byte s j) 41))
              (values (if (fx>= kind 2) 1 0) (SNth kind a b nil) (fx+ j 1) ""))
-            ((and (fx< kind 2) (fx> j e) (fx<= 2 (fx- n j))
-                  (ci-letter? (byte s j) 111) (ci-letter? (byte s (fx+ j 1)) 102)
+            ((and (fx< kind 2) (fx> j e) (fx<= 2 (fx- n j)) (fx= (fxor (bytes-u16-at s j) 8224) 26223)
                   (not (or (ident-more? s (fx+ j 2) n) (escape-at? s (fx+ j 2) n))))
              (values 6 (SNth kind a b nil) (fx+ j 2) ""))
             (t (values -1 (SUniversal) 0 "css: expected ) after An+B")))))))
@@ -690,7 +682,8 @@
        (let ((ips (csscomplex-parts (car sels))))
          (if (and (null (cdr sels)) (null (cdr ips)))
            (spec-vm nil (car ips) (if (null xs) ps (cons xs ps)) a b c stk)
-           (spec-vm nil nil ips 0 0 0 (cons (SFMax (cdr sels) 0 0 0) (cons (SFAdd xs ps a b c) stk))))))
+           (let ((stk2 (cons (SFAdd xs ps a b c) stk)))
+             (spec-vm nil nil ips 0 0 0 (if (null (cdr sels)) stk2 (cons (SFMax (cdr sels) 0 0 0) stk2)))))))
       ((pairp xs)
        (let ((rxs (cdr xs)))
          (match (car xs)
