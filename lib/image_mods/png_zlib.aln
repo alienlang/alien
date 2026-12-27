@@ -26,7 +26,7 @@
       (crc32-ieee-str (fxand crc 4294967295) s a (fx- b a))))
 
   ;; Continues a running RFC 1950 Adler-32 over the first n bytes of u8-vec v using hardware-accelerated adler32-update.
-  (def adler32-update-u8 ((adler i64) (v u8-vec) (n i64)) -> i64
+  (def adler32-update-u8 ((adler i64) (v &u8-vec) (n i64)) -> i64
     (let* ((vl (u8-vec-len v)) (k (cond ((fx< n 0) 0) ((fx> n vl) vl) (t n)))
            (a0 (fxand adler 4294967295))
            (s0 (fxor (fxshl (fxmod (fxshr a0 16) 65521) 16) (fxmod (fxand a0 65535) 65521))))
@@ -403,11 +403,11 @@
       (cond
         ((fx= mode 3)
          (if (fx> po (i64-vec-ref st 6)) (zstr-ret z st si pos bb bc pg olen po 3)
-           (let* ((ad0 (i64-vec-ref st 12)) (ad (if (fx> po 0) (adler32-update-u8 ad0 (freeze-u8 pg) po) ad0))
+           (let* ((ad0 (i64-vec-ref st 12)) (ad (if (fx> po 0) (adler32-update-u8 ad0 pg po) ad0))
                   ((st1 !i64-vec) (i64-vec-set st 12 ad)))
              (bind ((rc i64) (s3 i64) (p3 i64) (b3 i64) (c3 i64) (em str)) (zlib-check-trailer src cx si pos bb bc ad)
                (if (fx< rc 0) (zstr-fail rc em)
-                 (zstr-ret z st1 s3 p3 b3 c3 (u8-vec-make 0 0) olen po 5))))))
+                 (zstr-ret z st1 s3 p3 b3 c3 pg olen po 5))))))
         ((fx= mode 0)
          (if (fx>= (zstr-in-dist cx (i64-vec-ref st 1) (i64-vec-ref st 2) si pos) (i64-vec-ref st 14))
            (zstr-ret z st si pos bb bc pg olen po 0)
@@ -559,8 +559,7 @@
           ((fx= code 1)
            (let ((olen (i64-vec-ref (zstr-st zst1) 5)))
              (if (not (fx= olen expected)) (err-r "png: decompressed scanline byte count mismatch")
-               (let ((lst (reverse done1)))
-                 (res/Ok (PngInfChunks olen (if (null lst) (vec) (apply vec lst))))))))
+               (res/Ok (PngInfChunks olen (apply vec (reverse done1)))))))
           (t (err-r (zstr-err zst1)))))))
 
   ;; Zero-copy 32 KiB u8-vec chunked zlib inflate across validated non-empty IDAT slices with explicit packed-span cap.
@@ -1220,7 +1219,7 @@
 
   ;; True iff bpp is a valid R5 PNG unfilter pixel stride (1, 2, 3, 4, 6, or 8 bytes).
   (def- valid-stream-bpp? ((bpp i64)) -> bool
-    (or (fx= bpp 1) (fx= bpp 2) (fx= bpp 3) (fx= bpp 4) (fx= bpp 6) (fx= bpp 8)))
+    (and (fx>= bpp 1) (fx<= bpp 8) (not (fx= bpp 5)) (not (fx= bpp 7))))
 
   ;; True iff every one of the nr scanlines starting at win[rpos..] has filter type 0 (None).
   (def- stream-all-ft0? ((win &u8-vec) (rpos i64) (rstep i64) (k i64) (nr i64)) -> bool
@@ -1241,22 +1240,6 @@
                                 (u8-vec-png-unfilter-row 8 4 dst (fx* y (fxshl rb 2)) win si ptab 0 rb)
                                 (fx+ y 1) y-end rb ptab pn)))))
 
-  ;; Unfilters nr pal8 scanlines from win[rpos..] into ubuf[rb..rb+nr*rb), using ubuf[0..rb) as prev for k=0.
-  ;; Returns empty u8-vec on any invalid filter byte (> 4); otherwise copies last unfiltered row to ubuf[0..rb).
-  (def- stream-unfilt-pal8-buf ((win &u8-vec) (rpos i64) (ubuf !u8-vec) (y i64) (k i64) (nr i64) (rb i64)) -> !u8-vec
-    (if (fx>= k nr)
-      (u8-vec-copy ubuf 0 ubuf (fx* nr rb) rb)
-      (let ((ft (u8-vec-ref win rpos)))
-        (if (fx> ft 4)
-          (u8-vec-make 0 0)
-          (let* ((has-prev (fx> (fx+ y k) 0))
-                 (flt (cond ((fx= ft 0) 0) ((fx= ft 1) 1) ((fx= ft 2) (if has-prev 2 0))
-                            ((fx= ft 3) (if has-prev 3 5)) (t (if has-prev 4 6))))
-                 (cur-off (fx* (fx+ k 1) rb))
-                 (prev-off (if has-prev (fx* k rb) 0))
-                 ((u1 !u8-vec) (u8-vec-png-unfilter-row flt 1 ubuf cur-off win (fx+ rpos 1) ubuf prev-off rb)))
-            (stream-unfilt-pal8-buf win (fx+ (fx+ rpos 1) rb) u1 y (fx+ k 1) nr rb))))))
-
   ;; Prepares reusable pal8 row buffer ubuf lazily (allocates 0 B on final ft=0 flush, rb B on mid ft=0, wcap+rb only on filtered rows).
   (def- stream-prep-pal8 ((win &u8-vec) (rpos i64) (ubuf !u8-vec) (y i64) (y1 i64) (h i64)
                           (nr i64) (rb i64) (pal-ch i64) (wcap i64) (all0 bool)) -> !u8-vec
@@ -1273,8 +1256,10 @@
                   (if (fx< (u8-vec-len ubuf) need)
                     (let (((nu !u8-vec) (u8-vec-make need 0)))
                       (if (and (fx> y 0) (fx>= (u8-vec-len ubuf) rb)) (u8-vec-copy nu 0 ubuf 0 rb) nu))
-                    ubuf)))
-            (stream-unfilt-pal8-buf win rpos u0 y 0 nr rb))))))
+                    ubuf))
+                 ;; ubuf[0..rb) holds the previous row (all zero before row 0, which equals no previous row); keep the last one.
+                 ((u1 !u8-vec) (stream-unfilt-direct win rpos u0 1 (fx+ nr 1) rb 1)))
+            (if (fx= (u8-vec-len u1) 0) u1 (u8-vec-copy u1 0 u1 (fx* nr rb) rb)))))))
 
   ;; Unfilters nr complete direct 8/16-bit scanlines from win[rpos..] straight into dst.
   (def- stream-unfilt-direct ((win &u8-vec) (rpos i64) (dst !u8-vec) (y i64) (y-end i64)
@@ -1286,8 +1271,8 @@
           (u8-vec-make 0 0)
           (let* ((row-off (fx* y rb))
                  (has-prev (fx> y 0))
-                 (flt (cond ((fx= ft 0) 0) ((fx= ft 1) 1) ((fx= ft 2) (if has-prev 2 0))
-                            ((fx= ft 3) (if has-prev 3 5)) (t (if has-prev 4 6))))
+                 ;; R5 filter code; a `case` proves it in 0..6, so the call links only the PNG kernels of the shared leaf.
+                 (flt (case (if has-prev ft (fx+ ft 100)) (1 1) (2 2) (3 3) (4 4) (101 1) (103 5) (104 6) (else 0)))
                  (poff (if has-prev (fx- row-off rb) 0))
                  ((d1 !u8-vec) (u8-vec-png-unfilter-row flt bpp dst row-off win (fx+ rpos 1) dst poff rb)))
             (stream-unfilt-direct win (fx+ (fx+ rpos 1) rb) d1 (fx+ y 1) y-end rb bpp))))))
@@ -1518,40 +1503,31 @@
     (let* ((src (streamspec-src sp))
            (end (streamspec-end sp))
            (p (fx- pos (fxshr bc 3)))
-           (nw (fx- olen adpos))
-           (tot1 (fx+ tot nw)))
+           (tot1 (fx+ tot (fx- olen adpos))))
       (if (or (not (fx= tot1 (streamspec-expected sp))) (not (fx= (fx+ p 4) end)))
         (R5InfFallback)
-        (let ((ad1 (if (fx> nw 0) (adler32-update adler win adpos nw) adler))
-              (want (be32 src p)))
-          (if (not (fx= want ad1))
+        (bind ((ad1 i64) (nr i64) (y1 i64) (_rp1 i64) (rem i64) (_keep i64) (all0 bool))
+              (stream-flush-calc sp win olen adpos rpos y adler)
+          (if (or (not (fx= (be32 src p) ad1)) (not (fx= y1 (streamspec-h sp))) (not (fx= rem 0)))
             (R5InfFallback)
-            (let* ((rb (streamspec-rb sp))
-                   (h (streamspec-h sp))
-                   (rstep (fx+ rb 1))
-                   (rem-h (fx- h y))
-                   (want-bytes (fx* rem-h rstep)))
-              (if (not (fx= (fx- olen rpos) want-bytes))
-                (R5InfFallback)
-                (let* ((pal-ch (streamspec-pal-ch sp))
-                       (all0 (and (fx> pal-ch 0) (fx> rem-h 0) (stream-all-ft0? win rpos rstep 0 rem-h)))
-                       ((u1 !u8-vec) (stream-prep-pal8 win rpos ubuf y h h rem-h rb pal-ch (streamspec-win-cap sp) all0))
-                       ((d1 !u8-vec) (stream-flush-dst sp win rpos u1 dst y h rem-h all0)))
-                  (if (fx= (u8-vec-len d1) 0) (R5InfFallback) (R5InfOk (freeze-u8 d1)))))))))))
+            (let* (((u1 !u8-vec) (stream-prep-pal8 win rpos ubuf y y1 y1 nr (streamspec-rb sp) (streamspec-pal-ch sp)
+                                                   (streamspec-win-cap sp) all0))
+                   ((d1 !u8-vec) (stream-flush-dst sp win rpos u1 dst y y1 nr all0)))
+              (if (fx= (u8-vec-len d1) 0) (R5InfFallback) (R5InfOk (freeze-u8 d1)))))))))
 
-  ;; Internal 256 KiB streaming zlib inflate + direct unfilter (or pal8 RGB24/RGBA32 expansion when pal-ch in {3,4}).
-  (def- zlib-inflate-stream-core ((src str) (slices (list (pair i64 i64))) (tot-idat i64)
-                                  (w i64) (h i64) (bpp i64) (ptab u8-vec) (pal-ch i64) (pal-pn i64)
-                                  (out-bytes i64) (min-exp i64)) -> (res/Result u8-vec str)
-    (if (or (fx<= w 0) (fx<= h 0) (not (valid-stream-bpp? bpp)) (fx> w 32767)
-            (fx> tot-idat 67108864) (fx< tot-idat 14) (fx<= out-bytes 0) (fx> out-bytes 67108864))
+  ;; Internal 256 KiB streaming zlib inflate + direct unfilter (pal-ch = 0) or pal8 RGB24/RGBA32 expansion (pal-ch in {3,4}).
+  (def- zlib-inflate-stream-core ((src str) (slices (list (pair i64 i64))) (tot-idat i64) (w i64) (h i64) (bpp i64)
+                                  (ptab u8-vec) (pal-ch i64) (pal-pn i64)) -> (res/Result u8-vec str)
+    (if (or (fx<= w 0) (fx> w 32767) (fx<= h 0) (fx> h 67108864) (not (valid-stream-bpp? bpp))
+            (fx> tot-idat 67108864) (fx< tot-idat 14))
       (err-r "")
       (let* ((rb (fx* w bpp))
-             (rstep (fx+ rb 1)))
-        (if (or (fx> rstep 32768) (fx> h (fx/ 67108864 rstep)))
+             (rstep (fx+ rb 1))
+             (out-bytes (fx* h (if (fx> pal-ch 0) (fx* w pal-ch) rb))))
+        (if (or (fx> rstep 32768) (fx> h (fx/ 67108864 rstep)) (fx> out-bytes 67108864))
           (err-r "")
           (let ((expected (fx* h rstep)))
-            (if (or (fx<= expected min-exp) (fx> expected (fx* 1032 (fx- tot-idat 6))))
+            (if (or (fx<= expected (if (fx> pal-ch 0) 65536 524288)) (fx> expected (fx* 1032 (fx- tot-idat 6))))
               (err-r "")
               (let ((ne (scan-slices slices (len src) tot-idat 0 0)))
                 (if (fx<= ne 0)
@@ -1593,24 +1569,19 @@
   ;; Returns (Ok pix) on success or (Err "") to signal caller to use standard inflate-idats fallback cleanly.
   (def zlib-inflate-direct-stream ((src str) (slices (list (pair i64 i64))) (tot-idat i64)
                                    (w i64) (h i64) (bpp i64)) -> (res/Result u8-vec str)
-    (if (or (fx<= w 0) (fx<= h 0) (fx> h 67108864) (not (valid-stream-bpp? bpp)) (fx> w (fx/ 67108864 (fx* h bpp))))
-      (err-r "")
-      (zlib-inflate-stream-core src slices tot-idat w h bpp (u8-vec-make 0 0) 0 0 (fx* h (fx* w bpp)) 524288)))
+    (zlib-inflate-stream-core src slices tot-idat w h bpp (u8-vec-make 0 0) 0 0))
 
   ;; Single-pass streaming zlib inflate + direct pal8 RGB24 unfilter & LUT expansion (all filters 0..4, zero raw buffer).
   (def zlib-inflate-direct-pal8 ((src str) (slices (list (pair i64 i64))) (tot-idat i64)
                                  (w i64) (h i64) (ptab u8-vec)) -> (res/Result u8-vec str)
-    (if (or (not (fx= (u8-vec-len ptab) 1024)) (fx<= w 0) (fx<= h 0) (fx> h 67108864) (fx> w (fx/ 67108864 (fx* h 3))))
-      (err-r "")
-      (zlib-inflate-stream-core src slices tot-idat w h 1 ptab 3 256 (fx* h (fx* w 3)) 65536)))
+    (if (not (fx= (u8-vec-len ptab) 1024)) (err-r "")
+      (zlib-inflate-stream-core src slices tot-idat w h 1 ptab 3 256)))
 
   ;; Single-pass streaming zlib inflate + direct pal8+tRNS RGBA32 unfilter & LUT expansion (all filters 0..4).
   (def zlib-inflate-direct-pal8-rgba ((src str) (slices (list (pair i64 i64))) (tot-idat i64)
                                       (w i64) (h i64) (ptab u8-vec) (pn i64)) -> (res/Result u8-vec str)
-    (if (or (not (fx= (u8-vec-len ptab) 1024)) (fx<= w 0) (fx<= h 0) (fx> h 67108864) (fx< pn 1) (fx> pn 256)
-            (fx> w (fx/ 67108864 (fx* h 4))))
-      (err-r "")
-      (zlib-inflate-stream-core src slices tot-idat w h 1 ptab 4 pn (fx* h (fx* w 4)) 65536)))
+    (if (or (not (fx= (u8-vec-len ptab) 1024)) (fx< pn 1) (fx> pn 256)) (err-r "")
+      (zlib-inflate-stream-core src slices tot-idat w h 1 ptab 4 pn)))
 
   ;; Inflates a single contiguous zlib range s[st..en) on the one-shot <= 64 MiB path (R5 direct with internal chunked fallback).
   (def- zlib-inflate-oneshot ((s str) (st i64) (en i64) (expected i64)) -> (res/Result PngInflated str)
@@ -1690,15 +1661,23 @@
            ((z2 !strbuf) (strbuf-push-byte! (strbuf-push-byte! z1 (fxand nlen 255)) (fxshr nlen 8))))
       (strbuf-to-str (push-be32-sb (strbuf-push-str! (strbuf-push-str! z2 payload) suf) ad))))
 
-  ;; Builds a deterministic zlib stream: stored block (prefix) + fixed-Huffman match (len=258, dist=3, EOB).
-  (def- make-dist3-len258-zlib ((prefix str) (b0 i64) (b1 i64) (b2 i64)) -> (pair str str)
-    (let* ((pat (cat (bytes-byte b0) (bytes-byte b1) (bytes-byte b2)))
-           (want (strbuf-to-str (push-rep-str (strbuf-push-str! (strbuf-new (fx+ (len prefix) 258)) prefix) pat 86))))
-      (cons (wrap-stored-zlib prefix want 0 (cat (bytes-byte 27) (bytes-byte 69) (bytes-byte 0))) want)))
+  ;; Expands prefix by 258 more bytes of its final 3-byte period.
+  (def- dist3-want ((prefix str)) -> str
+    (let ((n (len prefix)))
+      (strbuf-to-str (push-rep-str (strbuf-push-str! (strbuf-new (fx+ n 258)) prefix) (sub prefix (fx- n 3) n) 86))))
 
-  ;; Verifies a selftest Result is Ok and matches want bytes and chunked flag.
-  (def- st-ok? ((r (res/Result PngInflated str)) (want str) (want-chunks bool)) -> bool
-    (match r ((res/Ok v) (selftest-match? v want want-chunks)) ((res/Err _) nil)))
+  ;; Inflates z over slices sp (nil: all of z) to the size of want with one-shot cap `cap` and a packed-span cap of 4.
+  (def- st-run ((z str) (sp (list (pair i64 i64))) (want str) (cap i64)) -> (res/Result PngInflated str)
+    (zlib-inflate-png-slices-with z (if (null sp) (list (cons 0 (len z))) sp) (len z) (len want) cap 4))
+
+  ;; Verifies the stored block (prefix) + fixed-Huffman match (len=258, dist=3, EOB) stream against its page layout.
+  (def- st-dist3? ((prefix str) (np i64) (nl i64)) -> bool
+    (let* ((want (dist3-want prefix)) (suf (cat (bytes-byte 27) (bytes-byte 69) (bytes-byte 0))))
+      (st-lay? (st-run (wrap-stored-zlib prefix want 0 suf) nil want 4) want np nl)))
+
+  ;; Verifies that st-run succeeds, matches want bytes, and takes the chunked or flat route.
+  (def- st-ok? ((z str) (sp (list (pair i64 i64))) (want str) (cap i64) (want-chunks bool)) -> bool
+    (match (st-run z sp want cap) ((res/Ok v) (selftest-match? v want want-chunks)) ((res/Err _) nil)))
 
   ;; Verifies a selftest Result is Ok chunked with exact page count and final page size.
   (def- st-lay? ((r (res/Result PngInflated str)) (want str) (np i64) (nl i64)) -> bool
@@ -1726,30 +1705,23 @@
            (rep-p "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
            (rep-z (cat (bytes-byte 120) (bytes-byte 1) (bytes-byte 75) (bytes-byte 164) (bytes-byte 16)
                        (bytes-byte 0) (bytes-byte 0) (bytes-byte 20) (bytes-byte 141) (bytes-byte 24) (bytes-byte 65)))
-           (c8 (make-dist3-len258-zlib "ABC" 65 66 67))
-           (c9 (make-dist3-len258-zlib (cat (bytes-from-tvec (u8-vec-make 32765 65) 0 32765) "XYZ") 88 89 90))
-           (c10 (make-dist3-len258-zlib (cat (bytes-from-tvec (u8-vec-make 32764 66) 0 32764) "XYZ") 88 89 90))
-           (bcap (if (fx> plen zlen) plen zlen))
-           (r1 (zlib-inflate-png-slices-with zbytes sp-empty zlen plen 4 4))
-           (r2 (zlib-inflate-png-slices-with zbytes sp-four zlen plen 4 4))
-           (r3 (zlib-inflate-png-slices-with zbytes sp-five zlen plen 4 4))
-           (r4 (zlib-inflate-png-slices-with zbytes sp-five zlen plen 65536 4))
-           (r5 (zlib-inflate-png-slices-with zbytes (list (cons 0 zlen)) zlen plen bcap 4))
-           (r6 (zlib-inflate-png-slices-with small-z (list (cons 0 (len small-z))) (len small-z) (len small-p) (len small-p) 4))
-           (r7 (zlib-inflate-png-slices-with rep-z (list (cons 0 (len rep-z))) (len rep-z) (len rep-p) (len rep-z) 4))
-           (r8 (zlib-inflate-png-slices-with (car c8) (list (cons 0 (len (car c8)))) (len (car c8)) (len (cdr c8)) 4 4))
-           (r9 (zlib-inflate-png-slices-with (car c9) (list (cons 0 (len (car c9)))) (len (car c9)) (len (cdr c9)) 4 4))
-           (r10 (zlib-inflate-png-slices-with (car c10) (list (cons 0 (len (car c10)))) (len (car c10)) (len (cdr c10)) 4 4)))
+           (bcap (if (fx> plen zlen) plen zlen)))
       (cond
-        ((not (st-ok? r1 payload t)) (err-r "selftest: empty-padded spans within packed-span cap failed"))
-        ((not (st-ok? r2 payload t)) (err-r "selftest: exact span-cap non-empty spans failed"))
-        ((not (match r3 ((res/Ok _) nil) ((res/Err e) (equal e "png: IDAT packed-span limit exceeded"))))
+        ((not (st-ok? zbytes sp-empty payload 4 t)) (err-r "selftest: empty-padded spans within packed-span cap failed"))
+        ((not (st-ok? zbytes sp-four payload 4 t)) (err-r "selftest: exact span-cap non-empty spans failed"))
+        ((not (match (st-run zbytes sp-five payload 4)
+                ((res/Ok _) nil) ((res/Err e) (equal e "png: IDAT packed-span limit exceeded"))))
          (err-r "selftest: over-cap non-empty spans did not return packed-span limit error"))
-        ((not (st-ok? r4 payload nil)) (err-r "selftest: over-cap spans on one-shot route failed"))
-        ((not (st-ok? r5 payload nil)) (err-r "selftest: at-threshold route did not return flat PngInfStr"))
-        ((not (st-ok? r6 small-p t)) (err-r "selftest: tot-idat-only over threshold did not route to PngInfChunks"))
-        ((not (st-ok? r7 rep-p t)) (err-r "selftest: expected-only over threshold did not route to PngInfChunks"))
-        ((not (st-lay? r8 (cdr c8) 1 261)) (err-r "selftest: in-page overlapping period-3 match failed"))
-        ((not (st-lay? r9 (cdr c9) 2 258)) (err-r "selftest: cross-page overlapping period-3 match failed"))
-        ((not (st-lay? r10 (cdr c10) 2 257)) (err-r "selftest: destination page-boundary split match failed"))
+        ((not (st-ok? zbytes sp-five payload 65536 nil)) (err-r "selftest: over-cap spans on one-shot route failed"))
+        ((not (st-ok? zbytes nil payload bcap nil))
+         (err-r "selftest: at-threshold route did not return flat PngInfStr"))
+        ((not (st-ok? small-z nil small-p (len small-p) t))
+         (err-r "selftest: tot-idat-only over threshold did not route to PngInfChunks"))
+        ((not (st-ok? rep-z nil rep-p (len rep-z) t))
+         (err-r "selftest: expected-only over threshold did not route to PngInfChunks"))
+        ((not (st-dist3? "ABC" 1 261)) (err-r "selftest: in-page overlapping period-3 match failed"))
+        ((not (st-dist3? (cat (bytes-from-tvec (u8-vec-make 32765 65) 0 32765) "XYZ") 2 258))
+         (err-r "selftest: cross-page overlapping period-3 match failed"))
+        ((not (st-dist3? (cat (bytes-from-tvec (u8-vec-make 32764 66) 0 32764) "XYZ") 2 257))
+         (err-r "selftest: destination page-boundary split match failed"))
         (t (res/Ok 10))))))

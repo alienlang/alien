@@ -11,6 +11,7 @@
 
   (import result :as res)
   (import image :as img)
+  (import common_util :as _cu)
   (import image_codec :as c)
   (import gif_lzw :as lzw)
   (import gif_geom :as gg)
@@ -22,35 +23,25 @@
   (struct GifAnimation (frames (list GifFrame)) (loop-count i64))
 
   ;; Validated stream information shared by all image and extension blocks.
-  (struct Header (s str) (end i64) (width i64) (height i64) (bytes i64) (colors i64) (ptab u8-vec)
+  (struct Header (s str) (width i64) (height i64) (bytes i64) (colors i64) (ptab u8-vec)
                  (background i64) (bg-index i64) (first i64) (fold-budget i64) (limits c/CodecLimits))
 
-  ;; Pending graphic control. A transparent index of -1 means all indices are opaque.
-  (struct Control (delay i64) (disposal i64) (trans i64))
+  ;; Image rectangle and its RGBA word for disposal-2 clearing: transparent [0,0,0,0] when the frame's transparent index is
+  ;; the logical screen background index, else the background color.
+  (struct Tile (left i64) (top i64) (width i64) (height i64) (clear i64))
 
-  ;; Image rectangle, with optional four-pass interlacing.
-  (struct Tile (left i64) (top i64) (width i64) (height i64) (interlace bool))
+  ;; Transparent index of a pending graphic control word `delay | disposal << 16 | (transparent index + 1) << 19`, or -1
+  ;; when all indices are opaque. The word 0 means no pending control.
+  (def- ctl-trans ((ctl i64)) -> i64
+    (fx- (fxshr ctl 19) 1))
 
-  ;; Deferred disposal-2 rectangle and resolved RGBA clear word from the disposed frame's GCE.
-  (struct PendingClear (tile Tile) (color i64))
+  ;; Non-acyclic, ret-sroa-opaque Result Err builder (prevents -Os inlining and caller ret-sroa cloning).
+  (def- (err-r a) ((msg str)) -> (res/Result a str)
+    (let ((r (res/Err msg)))
+      (if (fx< (len msg) 0) (err-r msg) r)))
 
   ;; Freezes a finished affine !u8-vec into an immutable u8-vec without copying.
   (def- freeze-u8 ((v !u8-vec)) -> u8-vec v)
-
-  ;; Populates a 256-entry i32-vec with opaque RGBA32 words (alpha=0xFF -> signed -16777216) for R5 flt=8.
-  (def- read-palette-i32! ((s str) (p i64) (i i64) (n i64) (tab !i32-vec)) -> !i32-vec
-    (if (fx>= i n)
-      tab
-      (let ((rgb (fxor (c/u16le s p) (fxshl (byte s (fx+ p 2)) 16))))
-        (read-palette-i32! s (fx+ p 3) (fx+ i 1) n (i32-vec-set tab i (fxor rgb -16777216))))))
-
-  ;; Materializes a 1024-byte packed RGBA32 palette u8-vec for R5 flt=8 SIMD LUT expansion.
-  (def- read-palette-u8 ((s str) (p i64) (n i64)) -> u8-vec
-    (if (fx<= n 0)
-      (u8-vec-make 0 0)
-      (let* (((ti !i32-vec) (read-palette-i32! s p 0 n (i32-vec-make 256 -16777216)))
-             (emp (u8-vec-make 0 0)))
-        (freeze-u8 (u8-vec-png-unfilter-row 12 0 (u8-vec-make 1024 0) 0 ti 0 emp 0 256)))))
 
   ;; Derives the upper-bound streaming-fold canvas byte budget from CodecLimits and input byte count (<= 4,096 B decoded RGBA per byte, clamped to [max-bytes, 64*max-bytes]; tightened by precheck-stream).
   (def- compute-fold-budget ((input-bytes i64) (lim c/CodecLimits)) -> i64
@@ -61,7 +52,8 @@
       (if (fx< lo cap) lo cap)))
 
   ;; Checks the logical screen before allocating a color table or canvas.
-  (def- read-header ((s str) (lim c/CodecLimits)) -> (res/Result Header str)
+  ;; The web/mobile transparent-bg mode drops the background color, so canvases start and clear as RGBA [0,0,0,0].
+  (def- read-header ((s str) (lim c/CodecLimits) (transparent-bg bool)) -> (res/Result Header str)
     (let ((n (len s))
           (err-scr "gif: invalid screen or truncated color table"))
       (if (or (fx< n 13) (fx> n (c/codeclimits-max-input lim))
@@ -77,51 +69,58 @@
                 (res/Err err-scr)
                 (let* ((ptab (read-palette-u8 s 13 pn))
                        (bg (byte s 11))
-                       (bg-idx (if (fx< bg pn) bg -1)))
-                  (res/Ok (make-header s n w h bytes pn ptab (if (fx>= bg-idx 0) (u8-vec-u32-at ptab (fxshl bg-idx 2)) 0)
+                       (bg-idx (if (or transparent-bg (fx>= bg pn)) -1 bg)))
+                  (res/Ok (make-header s w h bytes pn ptab (if (fx>= bg-idx 0) (u8-vec-u32-at ptab (fxshl bg-idx 2)) 0)
                                        bg-idx first (compute-fold-budget n lim) lim))))))))))
 
-  ;; Scans sub-block framing without concatenating the payload. Returns (new offset . remaining budget).
-  (def- blocks ((s str) (p i64) (end i64) (budget i64)) -> (pair i64 i64)
-    (if (or (fx>= p end) (fx<= budget 0)) (cons -1 0)
-      (let* ((n (byte s p)) (q (fx+ p 1)))
-        (if (fx= n 0) (cons q (fx- budget 1))
-          (blocks s (fx+ q n) end (fx- budget 1))))))
+  ;; Scans sub-block framing without concatenating the payload. Returns `next offset | remaining budget << 32`, or -1.
+  (def- blocks ((s str) (p i64) (end i64) (budget i64)) -> i64
+    (if (or (fx>= p end) (fx<= budget 0)) -1
+      (let ((n (byte s p)))
+        (if (fx= n 0) (fxor (fx+ p 1) (fxshl (fx- budget 1) 32))
+          (blocks s (fx+ (fx+ p 1) n) end (fx- budget 1))))))
+
+  ;; Checks the framing of the extension at p, with graphic controls parsed strictly. Returns a `blocks` word, or -1 when
+  ;; the introducer is cut, -2 for a bad graphic control, -3 for bad sub-blocks.
+  (def- ext-span ((s str) (p i64) (end i64) (budget i64)) -> i64
+    (cond
+      ((fx>= (fx+ p 1) end) -1)
+      ((fx= (byte s (fx+ p 1)) 249)
+       (if (or (fx> (fx+ p 8) end) (fx<= budget 1) (not (fx= (byte s (fx+ p 2)) 4)) (not (fx= (byte s (fx+ p 7)) 0)))
+         -2
+         (fxor (fx+ p 8) (fxshl (fx- budget 2) 32))))
+      (t (let ((r (blocks s (fx+ p 2) end budget))) (if (fx< r 0) -3 r)))))
+
+  ;; Error Result for a negative ext-span code.
+  (def- (ext-err a) ((code i64)) -> (res/Result a str)
+    (err-r (cond ((fx= code -1) "gif: truncated extension")
+                 ((fx= code -2) "gif: invalid graphic control extension")
+                 (t "gif: truncated or oversized extension"))))
 
   ;; Counts total source image descriptors against max-frames without allocating canvases or running LZW.
   (def- count-frames-ok ((s str) (p i64) (end i64) (budget i64) (count i64) (max-frames i64)) -> (res/Result i64 str)
     (if (fx>= p end)
-      (if (fx> count 0) (res/Ok count) (res/Err "gif: missing trailer"))
+      (if (fx> count 0) (res/Ok count) (err-r "gif: missing trailer"))
       (let ((tag (byte s p)))
         (cond
-          ((fx= tag 59) (if (fx= count 0) (res/Err "gif: no images") (res/Ok count)))
+          ((fx= tag 59) (if (fx= count 0) (err-r "gif: no images") (res/Ok count)))
           ((fx= tag 44)
-           (cond
-             ((fx>= count max-frames) (res/Err "gif: frame limit exceeded"))
-             ((fx>= (fx+ p 10) end) (res/Err "gif: truncated image"))
-             (t (let* ((pn (gg/gif-palette-size (byte s (fx+ p 9))))
-                       (lit (fx+ (fx+ p 10) (fx* pn 3))))
-                  (if (fx>= lit end)
-                    (res/Err "gif: truncated image")
-                    (let ((span (blocks s (fx+ lit 1) end budget)))
-                      (if (fx< (car span) 0)
-                        (res/Err "gif: truncated or oversized data blocks")
-                        (count-frames-ok s (car span) end (cdr span) (fx+ count 1) max-frames))))))))
+           (if (fx>= count max-frames)
+             (err-r "gif: frame limit exceeded")
+             (let ((lit (if (fx>= (fx+ p 10) end) end
+                          (fx+ (fx+ p 10) (fx* (gg/gif-palette-size (byte s (fx+ p 9))) 3)))))
+               (if (fx>= lit end)
+                 (err-r "gif: truncated image")
+                 (let ((span (blocks s (fx+ lit 1) end budget)))
+                   (if (fx< span 0)
+                     (err-r "gif: truncated or oversized data blocks")
+                     (count-frames-ok s (fxand span 4294967295) end (fxshr span 32) (fx+ count 1) max-frames)))))))
           ((fx= tag 33)
-           (if (fx>= (fx+ p 1) end)
-             (res/Err "gif: truncated extension")
-             (let ((ext (byte s (fx+ p 1)))
-                   (start (fx+ p 2)))
-               (if (fx= ext 249)
-                 (if (or (fx> (fx+ p 8) end) (fx<= budget 1)
-                         (not (fx= (byte s start) 4)) (not (fx= (byte s (fx+ p 7)) 0)))
-                   (res/Err "gif: invalid graphic control extension")
-                   (count-frames-ok s (fx+ p 8) end (fx- budget 2) count max-frames))
-                 (let ((span (blocks s start end budget)))
-                   (if (fx< (car span) 0)
-                     (res/Err "gif: truncated or oversized extension")
-                     (count-frames-ok s (car span) end (cdr span) count max-frames)))))))
-          (t (res/Err "gif: unknown block"))))))
+           (let ((span (ext-span s p end budget)))
+             (if (fx< span 0)
+               (ext-err span)
+               (count-frames-ok s (fxand span 4294967295) end (fxshr span 32) count max-frames))))
+          (t (err-r "gif: unknown block"))))))
 
   ;; Clones a canvas into a fresh affine buffer via native u8-vec-copy (zero intermediate strings).
   (def- copy-canvas ((src u8-vec) (n i64)) -> !u8-vec
@@ -146,6 +145,17 @@
         out
         (fill-rgba-span (put-px out 0 color) 0 4 n))))
 
+  ;; Fills the first n entries of the RGBA32 palette tab with opaque colors.
+  (def- fill-palette ((s str) (p i64) (i i64) (n i64) (tab !u8-vec)) -> !u8-vec
+    (if (fx>= i n)
+      tab
+      (fill-palette s (fx+ p 3) (fx+ i 1) n
+        (put-px tab (fxshl i 2) (fxor 4278190080 (fxor (c/u16le s p) (fxshl (byte s (fx+ p 2)) 16)))))))
+
+  ;; Materializes a 1024-byte packed RGBA32 palette u8-vec (black past n) for R5 flt=8 SIMD LUT expansion.
+  (def- read-palette-u8 ((s str) (p i64) (n i64)) -> u8-vec
+    (if (fx<= n 0) (u8-vec-make 0 0) (freeze-u8 (fill-palette s p 0 n (fresh-bg 1024 4278190080)))))
+
   ;; Paints opaque sub-rectangle rows directly into out via R5 flt=8 SIMD RGBA32 LUT expand (zero scratch alloc).
   (def- paint-opaque-rows ((raw &u8-vec) (i i64) (tw i64) (rem-rows i64) (d i64) (stride i64)
                            (ptab u8-vec) (out !u8-vec)) -> !u8-vec
@@ -161,12 +171,10 @@
     (cond
       ((fx>= pass 4) (freeze-u8 out))
       ((fx>= py nrows)
-       (let ((np (fx+ pass 1)))
-         (if (fx>= np 4)
-           (freeze-u8 out)
-           (let* ((nr (gg/gif-interlace-pass-rows th np))
-                  (nd (if (fx> nr 0) (gg/gif-pixel-offset sw tleft ttop 0 (gg/gif-interlace-dst-y np 0)) 0)))
-             (paint-tile raw i 0 tw th np 0 nr nd sw tleft ttop ptab trans out)))))
+       (let* ((np (fx+ pass 1))
+              (nr (gg/gif-interlace-pass-rows th np))
+              (nd (if (fx> nr 0) (gg/gif-pixel-offset sw tleft ttop 0 (gg/gif-interlace-dst-y np 0)) 0)))
+         (paint-tile raw i 0 tw th np 0 nr nd sw tleft ttop ptab trans out)))
       ((or (and (fx= x 0) (fx< trans 0)) (fx= x tw))
        (let* ((npy (fx+ py 1))
               (nd (if (fx< npy nrows) (gg/gif-pixel-offset sw tleft ttop 0 (gg/gif-interlace-dst-y pass npy)) 0)))
@@ -245,48 +253,22 @@
 
   ;; Clears only the pending disposal-2 rectangle directly in place using native SIMD fill/copy.
   (def- clear-tile ((out !u8-vec) (tile Tile) (stride i64) (color i64)) -> !u8-vec
-    (let* ((tw (tile-width tile)) (th (tile-height tile))
-           (rb (fxshl tw 2))
+    (let* ((th (tile-height tile))
+           (rb0 (fxshl (tile-width tile) 2))
+           (whole (fx= rb0 stride))
+           (rb (if whole (fx* th stride) rb0))
+           (rows (if whole 1 th))
            (off0 (gg/gif-pixel-offset (fxshr stride 2) (tile-left tile) (tile-top tile) 0 0)))
-      (cond
-        ((or (fx<= tw 0) (fx<= th 0)) out)
-        ((and (fx= color 0) (fx= rb stride)) (clear-rows out -1 off0 (fx* th stride) 0 1))
-        ((fx= color 0) (clear-rows out -1 off0 rb stride th))
-        ((fx= rb stride) (fill-rgba-span (put-px out off0 color) off0 4 (fx* th stride)))
-        (t (let (((o1 !u8-vec) (fill-rgba-span (put-px out off0 color) off0 4 rb)))
-             (clear-rows o1 off0 (fx+ off0 stride) rb stride (fx- th 1)))))))
+      (if (fx= color 0)
+        (clear-rows out -1 off0 rb stride rows)
+        (clear-rows (fill-rgba-span (put-px out off0 color) off0 4 rb) off0 (fx+ off0 stride) rb stride (fx- rows 1)))))
 
-  ;; Resolves the GIF89a effective background RGBA word for a frame's transparent index: when has_transparency=1 and transparent_index == logical screen bg_index, clears to transparent [0,0,0,0].
-  (defmacro bg-for-trans (h trans)
-    `(let* ((bft-h ,h) (bft-bi (header-bg-index bft-h)))
-       (if (and (fx>= bft-bi 0) (fx= ,trans bft-bi)) 0 (header-background bft-h))))
-
-  ;; One-step outcome returned by parse-image and parse-extension so parse-loop stays strictly self-tail-recursive (O(1) stack on Wasm32 --wasm-no-tail-call across arbitrary numbers of extensions and frames).
+  ;; Outcome of one image block, so parse-loop stays strictly self-tail-recursive (O(1) stack on Wasm32
+  ;; --wasm-no-tail-call across arbitrary numbers of extensions and frames). `span` is a `blocks` word.
   (data (Step a)
-    (StepCont (p i64) (budget i64) (ctl Control) (count i64) (loop-count i64)
-              (base (res/Option u8-vec)) (pending (res/Option PendingClear)) (acc a))
-    (StepDone (acc a) (loop-count i64))
+    (StepCont (span i64) (base (res/Option u8-vec)) (pending (res/Option Tile)) (acc a))
+    (StepDone (acc a))
     (StepErr (msg str)))
-
-  ;; Packages a checked raster and folds it immediately, deferring disposal-2 clearing until the next frame.
-  (def- (accept-frame a !e) ((h Header) (p i64) (budget i64) (ctl Control) (count i64) (loop-count i64)
-                        (before (res/Option u8-vec)) (after u8-vec) (tile Tile) (keep i64) (acc a)
-                        (fold (fn (a GifFrame) a !e))) -> (Step a) !e
-    (match (img/image-make (header-width h) (header-height h) 4 8 after)
-      ((res/Err e) (StepErr e))
-      ((res/Ok im)
-       (let ((next (funcall fold acc (make-gifframe im (control-delay ctl) (control-disposal ctl)
-                                                  (tile-left tile) (tile-top tile) (tile-width tile) (tile-height tile)))))
-         (if (fx= keep 1) (StepDone next loop-count)
-           (let ((d (control-disposal ctl)))
-             (cond
-               ((fx= d 3)
-                (StepCont p budget (make-control 0 0 -1) (fx+ count 1) loop-count before (res/None) next))
-               ((fx= d 2)
-                (let ((clr (bg-for-trans h (control-trans ctl))))
-                  (StepCont p budget (make-control 0 0 -1) (fx+ count 1) loop-count
-                            (res/Some after) (res/Some (make-pendingclear tile clr)) next)))
-               (t (StepCont p budget (make-control 0 0 -1) (fx+ count 1) loop-count (res/Some after) (res/None) next)))))))))
 
   ;; Fast 7-byte SWAR validation for power-of-2 palettes (< 256) when trans < pn (all valid bytes have (b & (256-pn)) == 0).
   (def- raw-indices-pow2-ok? ((raw &u8-vec) (i i64) (n i64) (m1 i64) (m7 i64)) -> bool
@@ -331,78 +313,68 @@
          (raw-indices-pow2-ok? raw 0 n m1 (fx* m1 282578800148737))))
       (t (raw-indices-byte-ok? raw 0 n pn trans))))
 
-  ;; Returns (Some clr) when the working canvas before painting is a single uniform RGBA word clr.
-  (def- uniform-canvas-bg ((h Header) (base (res/Option u8-vec)) (pending (res/Option PendingClear))
-                            (trans i64)) -> (res/Option i64)
-    (match base
-      ((res/None) (res/Some (bg-for-trans h trans)))
-      ((res/Some _)
-       (match pending
-         ((res/None) (res/None))
-         ((res/Some pc)
-          (let ((old-tile (pendingclear-tile pc)))
-            (if (and (fx= (tile-width old-tile) (header-width h)) (fx= (tile-height old-tile) (header-height h)))
-              (res/Some (pendingclear-color pc))
-              (res/None))))))))
+  ;; True when tile covers the whole logical screen.
+  (def- covers? ((h Header) (tile Tile)) -> bool
+    (and (fx= (tile-width tile) (header-width h)) (fx= (tile-height tile) (header-height h))))
 
-  ;; Lazily initializes or clones the working canvas, applies deferred disposal-2 clears in place, and paints.
-  (def- (paint-and-accept a !e) ((h Header) (q i64) (rem-budget i64) (ctl Control) (count i64) (loop-count i64)
-                              (base (res/Option u8-vec)) (pending (res/Option PendingClear))
-                              (uni-bg (res/Option i64)) (raw &u8-vec) (n i64)
-                              (ptab u8-vec) (pn i64) (tile Tile) (interlace bool) (keep i64) (acc a)
+  ;; Allocates the canvas a frame paints on: the uniform color clr when clr >= 0, else a copy of base with the pending
+  ;; disposal-2 clear applied.
+  (def- canvas ((h Header) (base (res/Option u8-vec)) (pending (res/Option Tile)) (clr i64)) -> !u8-vec
+    (let ((bytes (header-bytes h)))
+      (if (fx>= clr 0)
+        (fresh-bg bytes clr)
+        (let (((out !u8-vec) (match base ((res/None) (u8-vec-make bytes 0)) ((res/Some prev) (copy-canvas prev bytes)))))
+          (match pending
+            ((res/None) out)
+            ((res/Some tile) (clear-tile out tile (fxshl (header-width h) 2) (tile-clear tile))))))))
+
+  ;; Validates indices, paints the frame on a lazily initialized canvas (skipped for opaque full-screen frames), folds the
+  ;; snapshot immediately, and defers disposal-2 clearing until the next frame.
+  (def- (paint-and-accept a !e) ((h Header) (span i64) (ctl i64) (base (res/Option u8-vec)) (pending (res/Option Tile))
+                              (raw &u8-vec) (n i64) (ptab u8-vec) (pn i64) (tile Tile) (interlace bool) (keep i64) (acc a)
                               (fold (fn (a GifFrame) a !e))) -> (Step a) !e
-    (let* ((stride (fxshl (header-width h) 2)) (bytes (header-bytes h))
-           (trans0 (control-trans ctl))
+    (let* ((trans0 (ctl-trans ctl))
+           (disposal (fxand (fxshr ctl 16) 7))
            (has-ptab (fx= (u8-vec-len ptab) 1024))
-           (full-tile (and (fx= (tile-width tile) (header-width h)) (fx= (tile-height tile) (header-height h)))))
+           ;; Color of the canvas before painting when it is uniform, else -1.
+           (clr (match base
+                  ((res/None) (tile-clear tile))
+                  ((res/Some _)
+                   (match pending
+                     ((res/None) -1)
+                     ((res/Some old) (if (covers? h old) (tile-clear old) -1))))))
+           ;; On a uniform canvas transparent pixels can take clr from the palette, so the frame paints as opaque.
+           (fast-t (and (fx>= clr 0) (fx>= trans0 0) has-ptab (not interlace))))
       (if (not (raw-indices-ok? raw n pn trans0))
         (StepErr "gif: palette index out of range")
-        (match uni-bg
-          ((res/Some clr)
-           (let* ((fast-t (and (not interlace) (fx>= trans0 0) has-ptab))
-                  (eff-ptab (if fast-t (freeze-u8 (put-px (copy-canvas ptab 1024) (fxshl trans0 2) clr)) ptab))
-                  (eff-trans (if fast-t -1 trans0))
-                  (skip-init (and (or (fx< trans0 0) fast-t) full-tile))
-                  ((out !u8-vec) (if skip-init (u8-vec-make bytes 0) (fresh-bg bytes clr)))
-                  (after (paint-rows raw out eff-ptab eff-trans interlace tile stride))
-                  (before (if (and (fx= (control-disposal ctl) 3) (not (fx= keep 1)))
-                            (res/Some (freeze-u8 (fresh-bg bytes clr)))
-                            base)))
-             (accept-frame h q rem-budget ctl count loop-count before after tile keep acc fold)))
-          ((res/None)
-           (let* ((trans (if (and (fx>= trans0 0) has-ptab)
-                           (if (raw-has-index? raw 0 n trans0) trans0 -1)
-                           trans0))
-                  (full-opaque (and (fx< trans 0) full-tile)))
-             (match base
-               ((res/None) (StepErr "gif: internal canvas state"))
-               ((res/Some prev)
-                (match pending
-                  ((res/None)
-                   (let* (((out !u8-vec) (if full-opaque (u8-vec-make bytes 0) (copy-canvas prev bytes)))
-                          (after (paint-rows raw out ptab trans interlace tile stride)))
-                     (accept-frame h q rem-budget ctl count loop-count base after tile keep acc fold)))
-                  ((res/Some pc)
-                   (let ((old-tile (pendingclear-tile pc)) (clr (pendingclear-color pc)))
-                     (if (fx= (control-disposal ctl) 3)
-                       (let* ((cleared (freeze-u8 (clear-tile (copy-canvas prev bytes) old-tile stride clr)))
-                              ((out !u8-vec) (if full-opaque (u8-vec-make bytes 0) (copy-canvas cleared bytes)))
-                              (after (paint-rows raw out ptab trans interlace tile stride)))
-                         (accept-frame h q rem-budget ctl count loop-count (res/Some cleared) after tile keep acc fold))
-                       (let* (((out !u8-vec) (if full-opaque (u8-vec-make bytes 0)
-                                               (clear-tile (copy-canvas prev bytes) old-tile stride clr)))
-                              (after (paint-rows raw out ptab trans interlace tile stride)))
-                         (accept-frame h q rem-budget ctl count loop-count base after tile keep acc fold))))))))))))))
+        (let* ((trans (if (or fast-t (and (fx< clr 0) (fx>= trans0 0) has-ptab (not (raw-has-index? raw 0 n trans0))))
+                        -1
+                        trans0))
+               (before (if (and (fx= disposal 3) (not (fx= keep 1))
+                                (or (fx>= clr 0) (match pending ((res/None) nil) ((res/Some _) t))))
+                         (res/Some (freeze-u8 (canvas h base pending clr)))
+                         base))
+               ((out !u8-vec) (if (and (fx< trans 0) (covers? h tile))
+                                (u8-vec-make (header-bytes h) 0)
+                                (canvas h base pending clr)))
+               (after (paint-rows raw out
+                                  (if fast-t (freeze-u8 (put-px (copy-canvas ptab 1024) (fxshl trans0 2) clr)) ptab)
+                                  trans interlace tile (fxshl (header-width h) 2))))
+          (match (img/image-make (header-width h) (header-height h) 4 8 after)
+            ((res/Err e) (StepErr e))
+            ((res/Ok im)
+             (let ((next (funcall fold acc (make-gifframe im (fxand ctl 65535) disposal (tile-left tile) (tile-top tile)
+                                                          (tile-width tile) (tile-height tile)))))
+               (if (fx= keep 1)
+                 (StepDone next)
+                 (StepCont span (if (fx= disposal 3) before (res/Some after))
+                           (if (fx= disposal 2) (res/Some tile) (res/None)) next)))))))))
 
   ;; Reads and validates a frame rectangle, optional local palette, and bounded LZW sub-block stream.
-  (def- (parse-image a !e) ((h Header) (p i64) (budget i64) (ctl Control) (count i64) (loop-count i64)
-                        (base (res/Option u8-vec)) (pending (res/Option PendingClear)) (keep i64) (acc a)
-                        (fold (fn (a GifFrame) a !e))) -> (Step a) !e
-    (let ((s (header-s h))
-          (end (header-end h)))
-      (if (or (fx>= (fx+ p 10) end) (fx>= count (c/codeclimits-max-frames (header-limits h)))
-              (fx>= count (fx/ (header-fold-budget h) (header-bytes h)))
-              (and (fx< keep 0) (fx>= count (fx/ (c/codeclimits-max-bytes (header-limits h)) (header-bytes h)))))
+  (def- (parse-image a !e) ((h Header) (p i64) (budget i64) (ctl i64) (count i64) (base (res/Option u8-vec))
+                        (pending (res/Option Tile)) (keep i64) (acc a) (fold (fn (a GifFrame) a !e))) -> (Step a) !e
+    (let* ((s (header-s h)) (end (len s)))
+      (if (or (fx>= (fx+ p 10) end) (fx>= count (max-anim-frames h keep)))
         (StepErr "gif: truncated image or frame budget exhausted")
         (let* ((left (c/u16le s (fx+ p 1)))
                (top (c/u16le s (fx+ p 3)))
@@ -411,190 +383,165 @@
                (flags (byte s (fx+ p 9)))
                (pn (gg/gif-palette-size flags))
                (table (fx+ p 10))
-               (lit (fx+ table (fx* pn 3))))
+               (lit (fx+ table (fx* pn 3)))
+               (trans (ctl-trans ctl)))
           (cond
             ((or (not (gg/gif-rect-in-screen? (header-width h) (header-height h) left top w hh))
-                 (fx>= lit end) (and (fx= pn 0) (fx= (header-colors h) 0) (fx< (control-trans ctl) 0)))
+                 (fx>= lit end) (and (fx= pn 0) (fx= (header-colors h) 0) (fx< trans 0)))
              (StepErr "gif: invalid image rectangle or missing palette"))
             ((not (gg/gif-lzw-min-bits-ok? (byte s lit)))
              (StepErr "gif: invalid LZW parameters"))
             (t
-             (let* ((start (fx+ lit 1)) (span (blocks s start end budget)) (q (car span)) (n (fx* w hh)))
-               (if (fx< q 0) (StepErr "gif: truncated or oversized data blocks")
-                 (match (lzw/lzw-decode-u8 s start q n (byte s lit))
+             (let* ((start (fx+ lit 1)) (span (blocks s start end budget)) (n (fx* w hh)))
+               (if (fx< span 0) (StepErr "gif: truncated or oversized data blocks")
+                 (match (lzw/lzw-decode-u8 s start (fxand span 4294967295) n (byte s lit))
                    ((res/Err e) (StepErr e))
                    ((res/Ok raw)
                     (let* ((interlace (not (fx= (fxand flags 64) 0)))
-                           (uni-bg (uniform-canvas-bg h base pending (control-trans ctl)))
                            (eff-pn (if (fx= pn 0) (header-colors h) pn))
                            (ptab (if (fx= pn 0) (header-ptab h) (read-palette-u8 s table pn)))
-                           (tile (make-tile left top w hh interlace)))
-                      (paint-and-accept h q (cdr span) ctl count loop-count base pending uni-bg raw n ptab eff-pn
+                           (tile (make-tile left top w hh (if (fx= trans (header-bg-index h)) 0 (header-background h)))))
+                      (paint-and-accept h span ctl base pending raw n ptab eff-pn
                                         tile interlace keep acc fold))))))))))))
 
-  ;; Parses GCE strictly. Plain text consumes a pending GCE; other skipped extensions do not.
-  (def- (parse-extension a) ((h Header) (p i64) (budget i64) (ctl Control) (count i64) (loop-count i64)
-                            (base (res/Option u8-vec)) (pending (res/Option PendingClear)) (acc a)) -> (Step a)
-    (let ((s (header-s h)) (end (header-end h)))
-      (if (fx>= (fx+ p 1) end) (StepErr "gif: truncated extension")
-        (let ((tag (byte s (fx+ p 1))) (start (fx+ p 2)))
-          (if (fx= tag 249)
-            (if (or (fx> (fx+ p 8) end) (fx<= budget 1) (not (fx= (byte s start) 4)) (not (fx= (byte s (fx+ p 7)) 0)))
-              (StepErr "gif: invalid graphic control extension")
-              (let* ((f (byte s (fx+ p 3))) (d (gg/gif-disposal-from-flags f))
-                     (idx (if (fx= (fxand f 1) 0) -1 (byte s (fx+ p 6)))))
-                (StepCont (fx+ p 8) (fx- budget 2) (make-control (c/u16le s (fx+ p 4)) d idx)
-                          count loop-count base pending acc)))
-            (let* ((span (blocks s start end budget)) (q (car span)))
-              (if (fx< q 0) (StepErr "gif: truncated or oversized extension")
-                (StepCont q (cdr span) (if (fx= tag 1) (make-control 0 0 -1) ctl) count
-                          (if (and (fx= tag 255) (fx>= (fx- q start) 17) (fx= (byte s start) 11)
-                                   (string-eq-at s (fx+ start 1) "NETSCAPE2.0")
-                                   (fx= (byte s (fx+ start 12)) 3) (fx= (byte s (fx+ start 13)) 1))
-                            (c/u16le s (fx+ start 14))
-                            loop-count)
-                          base pending acc))))))))
+  ;; Control word after the framed extension at p: a graphic control replaces it, plain text consumes it, and other
+  ;; extensions keep it.
+  (def- parse-extension ((s str) (p i64) (ctl i64)) -> i64
+    (let ((tag (byte s (fx+ p 1))))
+      (cond
+        ((fx= tag 249)
+         (let* ((f (byte s (fx+ p 3))) (d (gg/gif-disposal-from-flags f)))
+           (fxor (c/u16le s (fx+ p 4))
+                 (fxor (fxshl d 16) (if (fx= (fxand f 1) 0) 0 (fxshl (fx+ (byte s (fx+ p 6)) 1) 19))))))
+        ((fx= tag 1) 0)
+        (t ctl))))
+
+  ;; Loop count after the framed extension spanning [p..q): the NETSCAPE2.0 value, else the current loops.
+  (def- ext-loops ((s str) (p i64) (q i64) (loops i64)) -> i64
+    (if (and (fx= (byte s (fx+ p 1)) 255) (fx>= (fx- q p) 19) (fx= (byte s (fx+ p 2)) 11)
+             (string-eq-at s (fx+ p 3) "NETSCAPE2.0") (fx= (c/u16le s (fx+ p 14)) 259))
+      (c/u16le s (fx+ p 16))
+      loops))
 
   ;; Dispatches the three GIF block types with a monotonic input cursor in O(1) Wasm32 stack.
-  (def- (parse-loop a !e) ((h Header) (p i64) (budget i64) (ctl Control) (count i64) (loop-count i64)
-                       (base (res/Option u8-vec)) (pending (res/Option PendingClear)) (keep i64) (acc a)
+  (def- (parse-loop a !e) ((h Header) (p i64) (budget i64) (ctl i64) (count i64) (loop-count i64)
+                       (base (res/Option u8-vec)) (pending (res/Option Tile)) (keep i64) (acc a)
                        (fold (fn (a GifFrame) a !e))) -> (res/Result (pair a i64) str) !e
-    (if (fx>= p (header-end h)) (res/Err "gif: missing trailer")
-      (let ((tag (byte (header-s h) p)))
-        (cond
-          ((fx= tag 59) (if (fx= count 0) (res/Err "gif: no images") (res/Ok (cons acc loop-count))))
-          ((or (fx= tag 44) (fx= tag 33))
-           (match (if (fx= tag 44)
-                    (parse-image h p budget ctl count loop-count base pending keep acc fold)
-                    (parse-extension h p budget ctl count loop-count base pending acc))
-             ((StepErr e) (res/Err e))
-             ((StepDone acc2 lc2) (res/Ok (cons acc2 lc2)))
-             ((StepCont p2 b2 ctl2 c2 lc2 base2 pend2 acc2)
-              (parse-loop h p2 b2 ctl2 c2 lc2 base2 pend2 keep acc2 fold))))
-          (t (res/Err "gif: unknown block"))))))
+    (let* ((s (header-s h)) (end (len s)))
+      (if (fx>= p end) (err-r "gif: missing trailer")
+        (let ((tag (byte s p)))
+          (cond
+            ((fx= tag 59) (if (fx= count 0) (err-r "gif: no images") (res/Ok (cons acc loop-count))))
+            ((fx= tag 44)
+             (match (parse-image h p budget ctl count base pending keep acc fold)
+               ((StepErr e) (err-r e))
+               ((StepDone acc2) (res/Ok (cons acc2 loop-count)))
+               ((StepCont span base2 pend2 acc2)
+                (parse-loop h (fxand span 4294967295) (fxshr span 32) 0 (fx+ count 1) loop-count base2 pend2 keep acc2 fold))))
+            ((fx= tag 33)
+             (let* ((span (ext-span s p end budget)) (q (fxand span 4294967295)))
+               (if (fx< span 0) (ext-err span)
+                 (parse-loop h q (fxshr span 32) (parse-extension s p ctl) count (ext-loops s p q loop-count)
+                             base pending keep acc fold))))
+            (t (err-r "gif: unknown block")))))))
 
-  ;; Computes the effective animation frame cap for keep <= 0 (retained animation or streaming fold).
+  ;; Computes the effective frame cap: the byte budget is stricter for a retained animation (keep < 0).
   (def- max-anim-frames ((h Header) (keep i64)) -> i64
     (let* ((lim (header-limits h)) (b (header-bytes h))
-           (mf (c/codeclimits-max-frames lim))
-           (fb (fx/ (header-fold-budget h) b))
-           (m1 (if (fx< fb mf) fb mf)))
-      (if (fx< keep 0)
-        (let ((mb (fx/ (c/codeclimits-max-bytes lim) b))) (if (fx< mb m1) mb m1))
-        m1)))
+           (m1 (_cu/imin (c/codeclimits-max-frames lim) (fx/ (header-fold-budget h) b))))
+      (if (fx< keep 0) (_cu/imin (fx/ (c/codeclimits-max-bytes lim) b) m1) m1)))
 
-  ;; Zero-allocation full-stream framing, rectangle, palette, LZW-entropy budget, and mandatory-trailer pre-check before allocating any canvas in gif-decode-frames-opts / gif-decode-fold (blocks <1 KiB 32-64 MiB OOM bombs).
-  (def- precheck-stream ((h Header) (p i64) (budget i64) (count i64) (lzw-bytes i64) (max-f i64) (has-trans bool)) -> (res/Result i64 str)
-    (let ((s (header-s h)) (end (header-end h)))
+  ;; Zero-allocation full-stream framing, rectangle, palette, LZW-entropy budget, and mandatory-trailer pre-check before
+  ;; allocating any canvas in gif-decode-frames-opts / gif-decode-fold (blocks <1 KiB 32-64 MiB OOM bombs).
+  (def- precheck-stream ((h Header) (p i64) (budget i64) (count i64) (lzw-bytes i64) (max-f i64) (ctl i64)) -> (res/Result i64 str)
+    (let* ((s (header-s h)) (end (len s)))
       (if (fx>= p end)
-        (res/Err "gif: missing trailer")
+        (err-r "gif: missing trailer")
         (let ((tag (byte s p)))
           (cond
             ((fx= tag 59)
-             (let* ((mb (c/codeclimits-max-bytes (header-limits h)))
-                    (sc (fx* lzw-bytes 4096))
-                    (eb (if (fx> sc mb) sc mb)))
-               (cond
-                 ((fx= count 0) (res/Err "gif: no images"))
-                 ((fx> count (fx/ eb (header-bytes h))) (res/Err "gif: truncated image or frame budget exhausted"))
-                 (t (res/Ok count)))))
+             (cond
+               ((fx= count 0) (err-r "gif: no images"))
+               ((fx> count (fx/ (_cu/imax (fx* lzw-bytes 4096) (c/codeclimits-max-bytes (header-limits h))) (header-bytes h)))
+                (err-r "gif: truncated image or frame budget exhausted"))
+               (t (res/Ok count))))
             ((fx= tag 44)
              (if (or (fx>= (fx+ p 10) end) (fx>= count max-f))
-               (res/Err "gif: truncated image or frame budget exhausted")
+               (err-r "gif: truncated image or frame budget exhausted")
                (let* ((left (c/u16le s (fx+ p 1))) (top (c/u16le s (fx+ p 3)))
                       (w (c/u16le s (fx+ p 5))) (hh (c/u16le s (fx+ p 7)))
                       (pn (gg/gif-palette-size (byte s (fx+ p 9)))) (lit (fx+ (fx+ p 10) (fx* pn 3))))
                  (if (or (not (gg/gif-rect-in-screen? (header-width h) (header-height h) left top w hh))
-                         (fx>= lit end) (and (fx= pn 0) (fx= (header-colors h) 0) (not has-trans)))
+                         (fx>= lit end) (and (fx= pn 0) (fx= (header-colors h) 0) (fx< (ctl-trans ctl) 0)))
                    (res/Err "gif: invalid image rectangle or missing palette")
-                   (let* ((mb (byte s lit)) (start (fx+ lit 1))
-                          (span (blocks s start end budget)) (q (car span)) (rem (cdr span)))
+                   (let* ((mb (byte s lit)) (start (fx+ lit 1)) (span (blocks s start end budget))
+                          (q (fxand span 4294967295)) (rem (fxshr span 32)))
                      (cond
-                       ((fx< q 0) (res/Err "gif: truncated or oversized data blocks"))
+                       ((fx< span 0) (err-r "gif: truncated or oversized data blocks"))
                        ((not (gg/gif-lzw-min-bits-ok? mb)) (res/Err "gif: invalid LZW parameters"))
-                       (t (let* ((pay (fx- (fx- q start) (fx- budget rem)))
-                                 (cap-pay (fx+ (fxshr (fx+ (fx* (fx* w hh) 3) 1) 1) 4))
-                                 (cred (if (fx< pay cap-pay) pay cap-pay)))
-                            (precheck-stream h q rem (fx+ count 1) (fx+ lzw-bytes cred) max-f nil)))))))))
+                       ;; Payload bytes, capped at the largest useful LZW stream for w * hh pixels.
+                       (t (precheck-stream h q rem (fx+ count 1)
+                            (fx+ lzw-bytes (_cu/imin (fx- (fx- q start) (fx- budget rem))
+                                                     (fx+ (fxshr (fx+ (fx* (fx* w hh) 3) 1) 1) 4)))
+                            max-f 0))))))))
             ((fx= tag 33)
-             (if (fx>= (fx+ p 1) end)
-               (res/Err "gif: truncated extension")
-               (let ((ext (byte s (fx+ p 1))) (start (fx+ p 2)))
-                 (if (fx= ext 249)
-                   (if (or (fx> (fx+ p 8) end) (fx<= budget 1)
-                           (not (fx= (byte s start) 4)) (not (fx= (byte s (fx+ p 7)) 0)))
-                     (res/Err "gif: invalid graphic control extension")
-                     (precheck-stream h (fx+ p 8) (fx- budget 2) count lzw-bytes max-f (not (fx= (fxand (byte s (fx+ p 3)) 1) 0))))
-                   (let ((span (blocks s start end budget)))
-                     (if (fx< (car span) 0)
-                       (res/Err "gif: truncated or oversized extension")
-                       (precheck-stream h (car span) (cdr span) count lzw-bytes max-f (if (fx= ext 1) nil has-trans))))))))
-            (t (res/Err "gif: unknown block")))))))
+             (let ((span (ext-span s p end budget)))
+               (if (fx< span 0)
+                 (ext-err span)
+                 (precheck-stream h (fxand span 4294967295) (fxshr span 32) count lzw-bytes max-f (parse-extension s p ctl)))))
+            (t (err-r "gif: unknown block")))))))
 
-  ;; Validates the logical screen and starts decoding with spec GIF89a lazy canvas initialization.
-  (def- (start-decode a !e) ((data str) (lim c/CodecLimits) (keep i64) (init a) (fold (fn (a GifFrame) a !e))) -> (res/Result (pair a i64) str) !e
-    (match (read-header data lim)
+  ;; Decodes from a validated header with spec GIF89a lazy canvas initialization.
+  (def- (run a !e) ((h Header) (keep i64) (init a) (fold (fn (a GifFrame) a !e))) -> (res/Result (pair a i64) str) !e
+    (parse-loop h (header-first h) (c/codeclimits-max-blocks (header-limits h)) 0 0 -1 (res/None) (res/None) keep init fold))
+
+  ;; Pre-checks the whole stream, then folds every frame.
+  (def- (run-all a !e) ((hr (res/Result Header str)) (keep i64) (init a) (fold (fn (a GifFrame) a !e)))
+        -> (res/Result (pair a i64) str) !e
+    (match hr
       ((res/Err e) (res/Err e))
       ((res/Ok h)
-       (if (fx> keep 0)
-         (parse-loop h (header-first h) (c/codeclimits-max-blocks lim) (make-control 0 0 -1)
-                     0 -1 (res/None) (res/None) keep init fold)
-         (match (precheck-stream h (header-first h) (c/codeclimits-max-blocks lim) 0 0 (max-anim-frames h keep) nil)
-           ((res/Err e) (res/Err e))
-           ((res/Ok _)
-            (parse-loop h (header-first h) (c/codeclimits-max-blocks lim) (make-control 0 0 -1)
-                        0 -1 (res/None) (res/None) keep init fold)))))))
+       (match (precheck-stream h (header-first h) (c/codeclimits-max-blocks (header-limits h)) 0 0 (max-anim-frames h keep) 0)
+         ((res/Err e) (res/Err e))
+         ((res/Ok _) (run h keep init fold))))))
 
   ;; Folds composited frames in order without retaining them and returns (accumulator . loop count).
   (def (gif-decode-fold a !e) ((data str) (lim c/CodecLimits) (init a) (fold (fn (a GifFrame) a !e))) -> (res/Result (pair a i64) str) !e
-    (start-decode data lim 0 init fold))
+    (run-all (read-header data lim nil) 0 init fold))
 
   ;; Prepends one frame to the bounded retained-animation accumulator.
   (def- collect ((acc (list GifFrame)) (frame GifFrame)) -> (list GifFrame)
     (cons frame acc))
 
+  ;; Retains every frame in order.
+  (def- all-frames ((hr (res/Result Header str))) -> (res/Result GifAnimation str)
+    (match (run-all hr -1 nil collect)
+      ((res/Err e) (res/Err e))
+      ((res/Ok p) (res/Ok (make-gifanimation (reverse (car p)) (cdr p))))))
+
   ;; Retains frames only while their aggregate RGBA bytes fit the configured raster byte budget.
   (def gif-decode-frames-opts ((data str) (lim c/CodecLimits)) -> (res/Result GifAnimation str)
-    (let (((empty (list GifFrame)) nil))
-      (match (start-decode data lim -1 empty collect)
-        ((res/Err e) (res/Err e))
-        ((res/Ok p) (res/Ok (make-gifanimation (reverse (car p)) (cdr p)))))))
+    (all-frames (read-header data lim nil)))
 
   ;; Decodes an entire animation with default limits; use gif-decode-fold for larger animations.
   (def gif-decode-frames ((data str)) -> (res/Result GifAnimation str)
     (gif-decode-frames-opts data (c/codec-default-limits)))
 
-  ;; Single-frame decode entrypoint (omits animation precheck-stream so single-frame builds stay lean).
-  (def- (start-decode-one a !e) ((data str) (lim c/CodecLimits) (init a) (fold (fn (a GifFrame) a !e))) -> (res/Result (pair a i64) str) !e
-    (match (read-header data lim)
-      ((res/Err e) (res/Err e))
-      ((res/Ok h)
-       (parse-loop h (header-first h) (c/codeclimits-max-blocks lim) (make-control 0 0 -1)
-                   0 -1 (res/None) (res/None) 1 init fold))))
-
   ;; Decodes only the first composited image, without validating later animation data or pulling animation precheck code.
   (def gif-decode-opts ((data str) (lim c/CodecLimits)) -> (res/Result img/Image str)
-    (let (((empty (list GifFrame)) nil))
-      (match (start-decode-one data lim empty collect)
-        ((res/Err e) (res/Err e))
-        ((res/Ok p) (if (null (car p)) (res/Err "gif: no images") (res/Ok (gifframe-image (car (car p)))))))))
+    (first-image (read-header data lim nil)))
 
   ;; Decodes the first composited image after admitting total source frame count against max-frames.
   (def gif-decode-opts-checked ((data str) (lim c/CodecLimits) (max-frames i64)) -> (res/Result img/Image str)
     (if (fx<= max-frames 0)
       (res/Err "gif: frame limit exceeded")
-      (match (read-header data lim)
-        ((res/Err e) (res/Err e))
-        ((res/Ok h)
-         (match (count-frames-ok (header-s h) (header-first h) (header-end h)
-                                 (c/codeclimits-max-blocks lim) 0 max-frames)
-           ((res/Err e) (res/Err e))
-           ((res/Ok _)
-            (let (((empty (list GifFrame)) nil))
-              (match (parse-loop h (header-first h) (c/codeclimits-max-blocks lim) (make-control 0 0 -1)
-                                 0 -1 (res/None) (res/None) 1 empty collect)
-                ((res/Err e) (res/Err e))
-                ((res/Ok p) (if (null (car p)) (res/Err "gif: no images") (res/Ok (gifframe-image (car (car p))))))))))))))
+      (let ((hr (read-header data lim nil)))
+        (match hr
+          ((res/Err e) (res/Err e))
+          ((res/Ok h)
+           (match (count-frames-ok data (header-first h) (len data) (c/codeclimits-max-blocks lim) 0 max-frames)
+             ((res/Err e) (res/Err e))
+             ((res/Ok _) (first-image hr))))))))
 
   ;; Decodes the first composited image with default limits.
   (def gif-decode ((data str)) -> (res/Result img/Image str)
@@ -607,45 +554,27 @@
   (def gif-decode-opts-make ((lim c/CodecLimits) (transparent-bg bool)) -> GifDecodeOpts
     (make-gifdecodeopts lim transparent-bg))
 
-  ;; Rebuilds Header with transparent RGBA [0,0,0,0] background when web/mobile transparent-bg mode is active.
-  (def- apply-transparent-bg ((h Header) (transparent-bg bool)) -> Header
-    (if (not transparent-bg)
-      h
-      (make-header (header-s h) (header-end h) (header-width h) (header-height h) (header-bytes h)
-                   (header-colors h) (header-ptab h) 0 -1 (header-first h) (header-fold-budget h) (header-limits h))))
-
-  ;; Runs decode with optional web/mobile transparent-bg canvas initialization and disposal-2 clearing.
-  (def- (start-decode-ex a !e) ((data str) (opts GifDecodeOpts) (keep i64) (init a)
-                             (fold (fn (a GifFrame) a !e))) -> (res/Result (pair a i64) str) !e
-    (let ((lim (gifdecodeopts-limits opts))
-          (tbg (gifdecodeopts-transparent-bg opts)))
-      (match (read-header data lim)
-        ((res/Err e) (res/Err e))
-        ((res/Ok h0)
-         (let ((h (apply-transparent-bg h0 tbg)))
-           (if (fx> keep 0)
-             (parse-loop h (header-first h) (c/codeclimits-max-blocks lim) (make-control 0 0 -1)
-                         0 -1 (res/None) (res/None) keep init fold)
-             (match (precheck-stream h (header-first h) (c/codeclimits-max-blocks lim) 0 0 (max-anim-frames h keep) nil)
-               ((res/Err e) (res/Err e))
-               ((res/Ok _)
-                (parse-loop h (header-first h) (c/codeclimits-max-blocks lim) (make-control 0 0 -1)
-                            0 -1 (res/None) (res/None) keep init fold)))))))))
+  ;; Reads the header under GifDecodeOpts.
+  (def- read-header-ex ((data str) (opts GifDecodeOpts)) -> (res/Result Header str)
+    (read-header data (gifdecodeopts-limits opts) (gifdecodeopts-transparent-bg opts)))
 
   ;; Folds composited frames with GifDecodeOpts (limits + optional web/mobile transparent-bg mode).
   (def (gif-decode-fold-ex a !e) ((data str) (opts GifDecodeOpts) (init a) (fold (fn (a GifFrame) a !e))) -> (res/Result (pair a i64) str) !e
-    (start-decode-ex data opts 0 init fold))
+    (run-all (read-header-ex data opts) 0 init fold))
 
   ;; Retains frames under GifDecodeOpts (limits + optional web/mobile transparent-bg mode).
   (def gif-decode-frames-ex ((data str) (opts GifDecodeOpts)) -> (res/Result GifAnimation str)
-    (let (((empty (list GifFrame)) nil))
-      (match (start-decode-ex data opts -1 empty collect)
-        ((res/Err e) (res/Err e))
-        ((res/Ok p) (res/Ok (make-gifanimation (reverse (car p)) (cdr p)))))))
+    (all-frames (read-header-ex data opts)))
 
   ;; Decodes only the first composited image under GifDecodeOpts (limits + optional transparent-bg mode).
   (def gif-decode-ex ((data str) (opts GifDecodeOpts)) -> (res/Result img/Image str)
-    (let (((empty (list GifFrame)) nil))
-      (match (start-decode-ex data opts 1 empty collect)
-        ((res/Err e) (res/Err e))
-        ((res/Ok p) (if (null (car p)) (res/Err "gif: no images") (res/Ok (gifframe-image (car (car p))))))))))
+    (first-image (read-header-ex data opts)))
+
+  ;; Decodes only the first image; an Ok result always holds exactly one frame.
+  (def- first-image ((hr (res/Result Header str))) -> (res/Result img/Image str)
+    (match hr
+      ((res/Err e) (res/Err e))
+      ((res/Ok h)
+       (match (run h 1 nil collect)
+         ((res/Err e) (res/Err e))
+         ((res/Ok p) (res/Ok (gifframe-image (car (car p))))))))))

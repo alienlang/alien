@@ -6,7 +6,7 @@
           pngdecoded-srgb-intent pngdecoded-interlaced pngdecoded-color-type pngdecoded-bit-depth
           png-decode png-decode-opts png-decode-image png-decode-image-opts
           png-decode-batch-opts-par png-decode-batch-par
-          png-decode-image-batch-opts-par png-decode-image-batch-par)
+          png-decode-image-batch-opts-par png-decode-image-batch-par png-batch-waves)
 
   (import result :as res)
   (import image :as img)
@@ -67,20 +67,13 @@
   ;; Output channel count for color-type and whether tRNS is present.
   (def- out-channels ((ct i64) (has-trns bool)) -> i64
     (cond
-      ((fx= ct 0) (if has-trns 2 1))
-      ((fx= ct 2) (if has-trns 4 3))
-      ((fx= ct 3) (if has-trns 4 3))
       ((fx= ct 4) 2)
-      (t 4)))
+      ((fx= ct 6) 4)
+      (t (fx+ (if (fx= ct 0) 1 3) (if has-trns 1 0)))))
 
-  ;; Output colorspace symbol for color-type and whether tRNS is present.
-  (def- out-colorspace ((ct i64) (has-trns bool)) -> sym
-    (cond
-      ((fx= ct 0) (if has-trns 'gray-alpha 'gray))
-      ((fx= ct 2) (if has-trns 'rgba 'rgb))
-      ((fx= ct 3) (if has-trns 'rgba 'rgb))
-      ((fx= ct 4) 'gray-alpha)
-      (t 'rgba)))
+  ;; Output colorspace symbol for an output channel count (1..4).
+  (def- ch-colorspace ((ch i64)) -> sym
+    (cond ((fx= ch 1) 'gray) ((fx= ch 2) 'gray-alpha) ((fx= ch 3) 'rgb) (t 'rgba)))
 
   ;; Copies n bytes of s[off .. off+n) into a fresh u8-vec (4-byte unrolled via bytes-u32-at + u8-vec-set-u32).
   (def- str-slice-u8 ((s str) (off i64) (n i64) (dst !u8-vec) (i i64)) -> u8-vec
@@ -135,9 +128,8 @@
                  (err-r "png: filtered scanline size exceeds limit"))
                 (t
                  (let* (((v0 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 14 0) 0 1) 1 w) 2 h))
-                        ((v1 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set v0 3 bd) 4 ct) 5 im))
-                        ((v2 !i64-vec) (i64-vec-set (i64-vec-set v1 10 -1) 11 -1)))
-                   (res/Ok (make-pngst v2 (pngst-plte st) (pngst-trns st) nil))))))))))))
+                        ((v1 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set v0 3 bd) 4 ct) 5 im)))
+                   (res/Ok (pngst-with-s st (i64-vec-set (i64-vec-set v1 10 -1) 11 -1)))))))))))))
 
   ;; Parses and validates a PLTE chunk payload.
   (def- handle-plte ((st PngSt) (data str) (off i64) (clen i64)) -> (res/Result PngSt str)
@@ -163,7 +155,7 @@
         ((and (fx= ct 3) (not (st-flag? st 2))) (err-r "png: tRNS before PLTE for indexed image"))
         ((and (fx= ct 3) (fx> clen pn)) (err-r "png: tRNS exceeds palette entry count"))
         ((and (fx= ct 3) (fx= clen 0))
-         (res/Ok (make-pngst (i64-vec-set s 0 (fxor fl 4)) (pngst-plte st) (pngst-trns st) (pngst-idats st))))
+         (res/Ok (pngst-with-s st (i64-vec-set s 0 (fxor fl 4)))))
         ((and (fx= ct 0) (not (fx= clen 2))) (err-r "png: invalid tRNS length for grayscale"))
         ((and (fx= ct 2) (not (fx= clen 6))) (err-r "png: invalid tRNS length for RGB"))
         (t (let ((dr (img/image-check-dims (i64-vec-ref s 1) (i64-vec-ref s 2) (out-channels ct t) od lim)))
@@ -176,25 +168,16 @@
                       (tv (if (fx= ct 3) (str-slice-u8 data off clen (u8-vec-make pn 255) 0) (pngst-trns st))))
                  (res/Ok (make-pngst s2 (pngst-plte st) tv (pngst-idats st))))))))))
 
-  ;; Parses a gAMA chunk (must appear before PLTE and IDAT, length 4).
-  (def- handle-gama ((st PngSt) (data str) (off i64) (clen i64)) -> (res/Result PngSt str)
-    (let ((s (pngst-s st)))
+  ;; Parses a gAMA (state slot 10, 4 bytes) or sRGB (slot 11, 1 byte in 0..3) chunk, which must appear before PLTE and IDAT.
+  (def- handle-meta ((st PngSt) (data str) (off i64) (clen i64) (slot i64)) -> (res/Result PngSt str)
+    (let* ((s (pngst-s st)) (g? (fx= slot 10)) (nm (if g? "gAMA" "sRGB")))
       (cond
-        ((fx>= (i64-vec-ref s 10) 0) (err-r "png: duplicate gAMA chunk"))
-        ((or (st-flag? st 2) (fx> (i64-vec-ref s 13) 0)) (err-r "png: gAMA chunk after PLTE or IDAT"))
-        ((not (fx= clen 4)) (err-r "png: invalid gAMA chunk length"))
-        (t (res/Ok (make-pngst (i64-vec-set s 10 (be32 data off)) (pngst-plte st) (pngst-trns st) (pngst-idats st)))))))
-
-  ;; Parses an sRGB chunk (must appear before PLTE and IDAT, length 1, intent in 0..3).
-  (def- handle-srgb ((st PngSt) (data str) (off i64) (clen i64)) -> (res/Result PngSt str)
-    (let ((s (pngst-s st)))
-      (cond
-        ((fx>= (i64-vec-ref s 11) 0) (err-r "png: duplicate sRGB chunk"))
-        ((or (st-flag? st 2) (fx> (i64-vec-ref s 13) 0)) (err-r "png: sRGB chunk after PLTE or IDAT"))
-        ((not (fx= clen 1)) (err-r "png: invalid sRGB chunk length"))
-        (t (let ((intent (byte data off)))
-             (if (fx> intent 3) (err-r "png: invalid sRGB rendering intent")
-               (res/Ok (make-pngst (i64-vec-set s 11 intent) (pngst-plte st) (pngst-trns st) (pngst-idats st)))))))))
+        ((fx>= (i64-vec-ref s slot) 0) (err-r (cat "png: duplicate " nm " chunk")))
+        ((or (st-flag? st 2) (fx> (i64-vec-ref s 13) 0)) (err-r (cat "png: " nm " chunk after PLTE or IDAT")))
+        ((not (fx= clen (if g? 4 1))) (err-r (cat "png: invalid " nm " chunk length")))
+        (t (let ((v (if g? (be32 data off) (byte data off))))
+             (if (and (not g?) (fx> v 3)) (err-r "png: invalid sRGB rendering intent")
+               (res/Ok (pngst-with-s st (i64-vec-set s slot v)))))))))
 
   ;; Records one IDAT chunk payload slice, enforcing consecutive IDAT and PLTE ordering.
   (def- handle-idat ((st PngSt) (off i64) (clen i64)) -> (res/Result PngSt str)
@@ -210,13 +193,13 @@
   (def- dispatch-chunk ((tag i64) (t0 i64) (st PngSt) (data str) (off i64) (clen i64)
                         (lim img/ImageLimits)) -> (res/Result PngSt str)
     (let* ((s (pngst-s st))
-           (st0 (if (fx= (i64-vec-ref s 13) 1) (make-pngst (i64-vec-set s 13 2) (pngst-plte st) (pngst-trns st) (pngst-idats st)) st)))
+           (st0 (if (fx= (i64-vec-ref s 13) 1) (pngst-with-s st (i64-vec-set s 13 2)) st)))
       (cond
         ((fx= tag 1229472850) (err-r "png: duplicate IHDR chunk"))
         ((fx= tag 1347179589) (handle-plte st0 data off clen))
         ((fx= tag 1951551059) (handle-trns st0 data off clen lim))
-        ((fx= tag 1732332865) (handle-gama st0 data off clen))
-        ((fx= tag 1934772034) (handle-srgb st0 data off clen))
+        ((fx= tag 1732332865) (handle-meta st0 data off clen 10))
+        ((fx= tag 1934772034) (handle-meta st0 data off clen 11))
         ((fx= (fxand t0 32) 0) (err-r "png: unknown critical chunk"))
         (t (res/Ok st0)))))
 
@@ -252,17 +235,16 @@
                       (if (res/err-p hr) (re-err hr) (scan-chunks data n next-pos (ok-get hr) lim)))))))))))
 
   ;; Builds a PngSpec descriptor from parsed header and chunk state for pixel decoding.
-  (def- build-spec ((st PngSt) (och i64) (od i64) (ocs sym)) -> pf/PngSpec
+  (def- build-spec ((st PngSt) (och i64) (od i64)) -> pf/PngSpec
     (let ((s (pngst-s st)))
       (pf/make-pngspec (i64-vec-ref s 1) (i64-vec-ref s 2) (i64-vec-ref s 3) (i64-vec-ref s 4) (i64-vec-ref s 5)
-                       och od ocs (pngst-plte st) (i64-vec-ref s 6) (st-flag? st 8)
+                       och od (ch-colorspace och) (pngst-plte st) (i64-vec-ref s 6) (st-flag? st 8)
                        (pngst-trns st) (i64-vec-ref s 7) (i64-vec-ref s 8) (i64-vec-ref s 9))))
 
-  ;; Wraps flat decoded pixel u8-vec into PngDecoded with exact Image validation.
-  (def- wrap-flat-decoded ((w i64) (h i64) (och i64) (od i64) (ocs sym) (pix u8-vec)
-                           (gamma i64) (srgb i64) (ct i64) (bd i64)) -> (res/Result PngDecoded str)
-    (let ((im (img/image-make-cs w h och od ocs pix)))
-      (if (res/err-p im) (re-png-err im) (res/Ok (make-pngdecoded (ok-get im) gamma srgb nil ct bd)))))
+  ;; Wraps a validated Image result into PngDecoded with its reported metadata.
+  (def- wrap-decoded ((im (res/Result img/Image str)) (gamma i64) (srgb i64) (interlaced bool) (ct i64)
+                      (bd i64)) -> (res/Result PngDecoded str)
+    (if (res/err-p im) (re-png-err im) (res/Ok (make-pngdecoded (ok-get im) gamma srgb interlaced ct bd))))
 
   ;; Zero-overhead fast path for compact 3-chunk tiny icons/thumbnails (IHDR + single IDAT + IEND, direct 8-bit, <= 128x128 RGBA8).
   ;; Returns (Err "") when layout or headers require the general chunk scanner so all error messages remain exact.
@@ -283,7 +265,7 @@
                     (not (fx= (be32 data 29) (pz/crc32-range 0 data 12 29)))
                     (not (fx= (be32 data idat-end) (pz/crc32-range 0 data 37 idat-end))))
               (err-r "")
-              (let* ((och (out-channels ct nil)) (ocs (out-colorspace ct nil)))
+              (let ((och (out-channels ct nil)))
                 (if (res/err-p (img/image-check-dims w h och 8 lim))
                   (err-r "")
                   (let ((expected (pf/png-expected-bytes w h ct 8 0)))
@@ -296,7 +278,7 @@
                                       ((pz/PngInfStr raw) (pf/png-decode-direct-str raw w h och))
                                       ((pz/PngInfChunks _ _) (err-r "")))))
                             (if (res/err-p pr) (re-err pr)
-                              (wrap-flat-decoded w h och 8 ocs (ok-get pr) -1 -1 ct 8)))))))))))))))
+                              (wrap-decoded (img/image-make-cs w h och 8 (ch-colorspace och) (ok-get pr)) -1 -1 nil ct 8)))))))))))))))
 
   ;; Decodes non-3-chunk PNGs after scan-chunks succeeds, routing streaming and general pixel reconstruction paths.
   (def- decode-scanned ((data str) (st PngSt)) -> (res/Result PngDecoded str)
@@ -305,7 +287,7 @@
            (ct (i64-vec-ref s 4)) (im (i64-vec-ref s 5)) (pn (i64-vec-ref s 6))
            (gam (i64-vec-ref s 10)) (srgb (i64-vec-ref s 11)) (itot (i64-vec-ref s 12))
            (has-t (st-flag? st 8))
-           (och (out-channels ct has-t)) (od (if (fx= bd 16) 16 8)) (ocs (out-colorspace ct has-t))
+           (och (out-channels ct has-t)) (od (if (fx= bd 16) 16 8))
            (expected (pf/png-expected-bytes w h ct bd im))
            (obpp (fx* och (fxshr od 3))) (tot (fx* (fx* w h) obpp))
            (direct-stream-ok (and (fx= im 0) (or (fx= bd 8) (fx= bd 16)) (not has-t) (not (fx= ct 3))
@@ -322,21 +304,20 @@
                       (pz/zlib-inflate-direct-pal8 data idats itot w h ptab))))
                  (t (err-r "")))))
       (if (res/ok-p sr)
-        (wrap-flat-decoded w h och od ocs (ok-get sr) gam srgb ct bd)
+        (wrap-decoded (img/image-make-cs w h och od (ch-colorspace och) (ok-get sr)) gam srgb nil ct bd)
         (let ((ir (pz/zlib-inflate-png-slices data idats itot expected)))
           (if (res/err-p ir) (re-png-err ir)
-            (let* ((sp (build-spec st och od ocs))
+            (let* ((sp (build-spec st och od))
                    (pix-r (match (ok-get ir)
                             ((pz/PngInfStr raw) (pf/png-decode-pixels-str sp raw))
                             ((pz/PngInfU8 raw raw-len) (pf/png-decode-pixels-u8 sp raw raw-len))
                             ((pz/PngInfChunks _ chunks) (pf/png-decode-pixels sp chunks)))))
               (if (res/err-p pix-r) (re-err pix-r)
-                (let* ((sto (ok-get pix-r))
-                       (image (if (fx= (vec-ref sto 2) 0)
-                                (img/image-make-cs w h och od ocs (vec-ref sto 0))
-                                (img/image-make-chunked w h och od ocs (vec-ref sto 1) (vec-ref sto 2)))))
-                  (if (res/err-p image) (re-png-err image)
-                    (res/Ok (make-pngdecoded (ok-get image) gam srgb (fx= im 1) ct bd)))))))))))
+                (let ((sto (ok-get pix-r)))
+                  (wrap-decoded (if (fx= (vec-ref sto 2) 0)
+                                  (img/image-make-cs w h och od (ch-colorspace och) (vec-ref sto 0))
+                                  (img/image-make-chunked w h och od (ch-colorspace och) (vec-ref sto 1) (vec-ref sto 2)))
+                                gam srgb (fx= im 1) ct bd)))))))))
 
   ;; Decodes PNG bytes under explicit resource limits, returning PngDecoded (Image + gAMA/sRGB metadata).
   (def png-decode-opts ((data str) (lim img/ImageLimits)) -> (res/Result PngDecoded str)
@@ -388,39 +369,33 @@
                    (c1 (if (fx> est mb) mb est)))
               (if (fx> c1 min-b) c1 min-b)))))))
 
-  ;; Collects per-item working-set estimates into a reversed list (avoids calls inside !i64-vec mutation loop).
-  (def- build-png-est-list ((datas (vec str)) (lim img/ImageLimits) (i i64) (n i64) (acc (list i64))) -> (list i64)
+  ;; Collects per-item working-set estimates of datas[i..n) into a list (keeps calls out of the !i64-vec fill loop).
+  (def- build-png-est ((datas (vec str)) (lim img/ImageLimits) (i i64) (n i64) (acc (list i64))) -> (list i64)
     (if (fx>= i n) (reverse acc)
-      (build-png-est-list datas lim (fx+ i 1) n (cons (peek-png-work-bytes (vec-ref datas i) lim) acc))))
+      (build-png-est datas lim (fx+ i 1) n (cons (peek-png-work-bytes (vec-ref datas i) lim) acc))))
 
-  ;; Copies an i64 list into an affine !i64-vec (call-free for clean PWF ownership).
+  ;; Copies an i64 list into dst from index i.
   (def- fill-png-est! ((xs (list i64)) (i i64) (dst !i64-vec)) -> i64-vec
     (if (null xs) dst (fill-png-est! (cdr xs) (fx+ i 1) (i64-vec-set dst i (car xs)))))
 
-  ;; Precomputes per-item working-set estimates into an i64-vec.
-  (def- build-png-est ((datas (vec str)) (lim img/ImageLimits) (n i64)) -> i64-vec
-    (fill-png-est! (build-png-est-list datas lim 0 n nil) 0 (i64-vec-make n 0)))
+  ;; Finds the end j of the wave at idx whose working-set bytes stay <= cap (< 2^32), packed as `acc | j << 32`.
+  (def- png-wave-end ((est i64-vec) (idx i64) (n i64) (j i64) (acc i64) (cap i64)) -> i64
+    (let ((acc1 (if (fx>= j n) 0 (fx+ acc (i64-vec-ref est j)))))
+      (if (or (fx>= j n) (and (fx> j idx) (fx> acc1 cap)))
+        (fxor acc (fxshl j 32))
+        (png-wave-end est idx n (fx+ j 1) acc1 cap))))
 
-  ;; Finds wave end index and exact cumulative weight keeping working-set bytes <= cap.
-  (def- png-wave-end ((est i64-vec) (idx i64) (n i64) (j i64) (acc i64) (cap i64)) -> (pair i64 i64)
-    (if (fx>= j n)
-      (cons j acc)
-      (let ((e (i64-vec-ref est j)))
-        (if (and (fx> j idx) (fx> (fx+ acc e) cap))
-          (cons j acc)
-          (png-wave-end est idx n (fx+ j 1) (fx+ acc e) cap)))))
-
-  ;; Splits wave [lo..hi) into up to nc work-balanced non-empty (a . b) index ranges using est weights.
+  ;; Splits wave [lo..hi) of total weight rem-tot into up to nc work-balanced non-empty (a . b) index ranges. Pads 2..3
+  ;; ranges to 4 with empty (0 . 0) ranges so rt_b_pmap_vec forks cleanly for T=2 and T=3.
   (def- png-balance-ranges ((est i64-vec) (lo i64) (hi i64) (nc i64) (ci i64) (rem-tot i64)
                             (acc (list (pair i64 i64)))) -> (vec (pair i64 i64))
     (cond
-      ((or (fx>= ci nc) (fx>= lo hi)) (apply vec (reverse acc)))
-      ((fx= (fx+ ci 1) nc) (apply vec (reverse (cons (cons lo hi) acc))))
-      (t
-       (let* ((left (fx- nc ci))
-              (max-end (fx- hi (fx- left 1)))
-              (target (fx/ rem-tot left)))
-         (png-balance-step est lo hi max-end nc ci rem-tot target (fx+ lo 1) (i64-vec-ref est lo) acc)))))
+      ((and (fx= (fx+ ci 1) nc) (fx< lo hi)) (png-balance-ranges est hi hi nc nc 0 (cons (cons lo hi) acc)))
+      ((and (fx< ci nc) (fx< lo hi))
+       (let ((left (fx- nc ci)))
+         (png-balance-step est lo hi (fx- hi (fx- left 1)) nc ci rem-tot (fx/ rem-tot left) (fx+ lo 1) (i64-vec-ref est lo) acc)))
+      ((or (fx= ci 2) (fx= ci 3)) (png-balance-ranges est hi hi nc (fx+ ci 1) 0 (cons (cons 0 0) acc)))
+      (t (apply vec (reverse acc)))))
 
   ;; Advances one balanced range boundary from j while staying close to target weight.
   (def- png-balance-step ((est i64-vec) (lo i64) (hi i64) (max-end i64) (nc i64) (ci i64)
@@ -430,113 +405,64 @@
       (png-balance-ranges est j hi nc (fx+ ci 1) (fx- rem-tot cur) (cons (cons lo j) acc))
       (png-balance-step est lo hi max-end nc ci rem-tot target (fx+ j 1) (fx+ cur (i64-vec-ref est j)) acc)))
 
-  ;; Pads 2..3 ranges to 4 with (0 . 0) no-ops so rt_b_pmap_vec forks cleanly for T=2 and T=3.
-  (def- png-dec-pad-ranges ((ranges (vec (pair i64 i64)))) -> (vec (pair i64 i64))
-    (let ((n (vec-len ranges)))
-      (cond
-        ((fx= n 2) (vec (vec-ref ranges 0) (vec-ref ranges 1) (cons 0 0) (cons 0 0)))
-        ((fx= n 3) (vec (vec-ref ranges 0) (vec-ref ranges 1) (vec-ref ranges 2) (cons 0 0)))
-        (t ranges))))
+  ;; Collects one wave's chunk results in ascending order (exact first-error order), then tail-calls png-batch-waves.
+  (def- (png-collect-wave a) ((est i64-vec) (wend i64) (max-nc i64) (chunk (fn (i64 i64 i64) (res/Result (list a) str)))
+                              (parts (vec (res/Result (list a) str))) (k i64) (acc (list a))) -> (res/Result (vec a) str)
+    (if (fx>= k (vec-len parts))
+      (png-batch-waves est wend max-nc chunk acc)
+      (match (vec-ref parts k)
+        ((res/Err e) (err-r e))
+        ((res/Ok xs) (png-collect-wave est wend max-nc chunk parts (fx+ k 1) (append xs acc))))))
 
-  ;; Decodes datas[i..hi) sequentially into reversed list, stopping at the exact first error.
-  (def- png-dec-chunk ((datas (vec str)) (lim img/ImageLimits) (i i64) (hi i64)
-                       (acc (list PngDecoded))) -> (res/Result (list PngDecoded) str)
+  ;; Runs a wave-bounded parallel batch over items idx.. of est (working-set bytes per item), keeping each wave <= 48 MiB.
+  ;; `(chunk lo hi threads)` maps items [lo..hi) sequentially to a reversed result list or their first error; a lone item gets
+  ;; all max-nc threads. acc holds the finished items in reverse order.
+  (def (png-batch-waves a) ((est i64-vec) (idx i64) (max-nc i64) (chunk (fn (i64 i64 i64) (res/Result (list a) str)))
+                            (acc (list a))) -> (res/Result (vec a) str)
+    (let ((n (i64-vec-len est)))
+      (if (fx>= idx n)
+        (res/Ok (apply vec (reverse acc)))
+        (let* ((w (if (or (fx< max-nc 2) (fx>= (i64-vec-ref est idx) 25165824)) (fxshl (fx+ idx 1) 32)
+                    (png-wave-end est idx n idx 0 50331648)))
+               (wend (fxshr w 32)) (cnt (fx- wend idx)) (nc (if (fx< max-nc cnt) max-nc cnt)))
+          (png-collect-wave est wend max-nc chunk
+                            (if (fx< nc 2)
+                              (vec (funcall chunk idx wend max-nc))
+                              (pmap-vec (lambda ((rg (pair i64 i64))) -> (res/Result (list a) str) (funcall chunk (car rg) (cdr rg) 1))
+                                        (png-balance-ranges est idx wend nc 0 (fxand w 4294967295) nil)))
+                            0 acc)))))
+
+  ;; Decodes datas[i..hi) sequentially with dec into a reversed list, stopping at the exact first error.
+  (def- (png-dec-chunk a) ((datas (vec str)) (lim img/ImageLimits) (dec (fn (str img/ImageLimits) (res/Result a str)))
+                           (i i64) (hi i64) (acc (list a))) -> (res/Result (list a) str)
     (if (fx>= i hi)
-      (res/Ok (reverse acc))
-      (match (png-decode-opts (vec-ref datas i) lim)
+      (res/Ok acc)
+      (match (funcall dec (vec-ref datas i) lim)
         ((res/Err e) (err-r e))
-        ((res/Ok d) (png-dec-chunk datas lim (fx+ i 1) hi (cons d acc))))))
+        ((res/Ok d) (png-dec-chunk datas lim dec (fx+ i 1) hi (cons d acc))))))
 
-  ;; Copies a decoded list into affine out starting at index idx.
-  (def- png-store-list! ((xs (list PngDecoded)) (idx i64) (out (!vec PngDecoded))) -> (!vec PngDecoded)
-    (if (null xs) out (png-store-list! (cdr xs) (fx+ idx 1) (vec-set out idx (car xs)))))
-
-  ;; Collects one wave's chunk results in ascending order (exact first-error order), then tail-calls png-dec-waves.
-  (def- png-dec-collect-wave ((datas (vec str)) (lim img/ImageLimits) (est i64-vec) (wend i64) (n i64) (max-nc i64)
-                              (ranges (vec (pair i64 i64))) (parts (vec (res/Result (list PngDecoded) str)))
-                              (k i64) (nk i64) (out (!vec PngDecoded))) -> (res/Result (vec PngDecoded) str)
-    (if (fx>= k nk)
-      (png-dec-waves datas lim est wend n max-nc out)
-      (let* ((rg (vec-ref ranges k)) (lo (car rg)) (hi (cdr rg)))
-        (if (fx>= lo hi)
-          (png-dec-collect-wave datas lim est wend n max-nc ranges parts (fx+ k 1) nk out)
-          (match (vec-ref parts k)
-            ((res/Err e) (err-r e))
-            ((res/Ok xs)
-             (png-dec-collect-wave datas lim est wend n max-nc ranges parts (fx+ k 1) nk
-                                   (png-store-list! xs lo out))))))))
-
-  ;; Sequential batch decode into affine out starting at i.
-  (def- png-dec-batch-seq ((datas (vec str)) (lim img/ImageLimits) (i i64) (n i64)
-                           (out (!vec PngDecoded))) -> (res/Result (vec PngDecoded) str)
-    (if (fx>= i n)
-      (res/Ok out)
-      (match (png-decode-opts (vec-ref datas i) lim)
-        ((res/Err e) (err-r e))
-        ((res/Ok d) (png-dec-batch-seq datas lim (fx+ i 1) n (vec-set out i d))))))
-
-  ;; Runs wave-bounded parallel batch PNG decode from idx..n keeping per-wave live working-set <= 48 MiB.
-  (def- png-dec-waves ((datas (vec str)) (lim img/ImageLimits) (est i64-vec) (idx i64) (n i64)
-                       (max-nc i64) (out (!vec PngDecoded))) -> (res/Result (vec PngDecoded) str)
-    (if (fx>= idx n)
-      (res/Ok out)
-      (let* ((e0 (i64-vec-ref est idx))
-             (wpr (if (fx>= e0 25165824) (cons (fx+ idx 1) e0) (png-wave-end est idx n idx 0 50331648)))
-             (wend (car wpr))
-             (wtot (cdr wpr))
-             (cnt (fx- wend idx))
-             (nc (if (fx< max-nc cnt) max-nc cnt)))
-        (if (fx< nc 2)
-          (match (png-decode-opts (vec-ref datas idx) lim)
-            ((res/Err e) (err-r e))
-            ((res/Ok d) (png-dec-waves datas lim est (fx+ idx 1) n max-nc (vec-set out idx d))))
-          (let* ((ranges (png-balance-ranges est idx wend nc 0 wtot nil))
-                 (nk (vec-len ranges))
-                 (parts (pmap-vec
-                          (lambda ((rg (pair i64 i64))) -> (res/Result (list PngDecoded) str)
-                            (let ((lo (car rg)) (hi (cdr rg)))
-                              (if (fx>= lo hi) (res/Ok nil) (png-dec-chunk datas lim lo hi nil))))
-                          (png-dec-pad-ranges ranges))))
-            (png-dec-collect-wave datas lim est wend n max-nc ranges parts 0 nk out))))))
-
-  ;; Placeholder PngDecoded value used solely to pre-size the affine output vector before filling every slot [0..n).
-  (def- empty-png-decoded () -> PngDecoded
-    (match (img/image-make 1 1 1 8 (u8-vec-make 1 0))
-      ((res/Ok im) (make-pngdecoded im -1 -1 nil 0 8))
-      ((res/Err _) (empty-png-decoded))))
+  ;; Decodes every item of datas with dec in wave-bounded parallel chunks.
+  (def- (png-dec-batch a) ((datas (vec str)) (lim img/ImageLimits) (threads i64)
+                           (dec (fn (str img/ImageLimits) (res/Result a str)))) -> (res/Result (vec a) str)
+    (if (or (fx< threads 1) (fx> threads 256))
+      (err-r "png: threads out of range (1..256)")
+      (let ((n (vec-len datas)))
+        (png-batch-waves (fill-png-est! (build-png-est datas lim 0 n nil) 0 (i64-vec-make n 0)) 0 (if (fx> threads 16) 16 threads)
+                         (lambda ((lo i64) (hi i64) (_threads i64)) -> (res/Result (list a) str)
+                           (png-dec-chunk datas lim dec lo hi nil))
+                         nil))))
 
   ;; Parallel wave-bounded batch PNG decoder under explicit ImageLimits (bit-exact, exact first-error order, <= 48 MiB/wave).
   (def png-decode-batch-opts-par ((datas (vec str)) (lim img/ImageLimits) (threads i64)) -> (res/Result (vec PngDecoded) str)
-    (let ((n (vec-len datas)))
-      (cond
-        ((or (fx< threads 1) (fx> threads 256)) (err-r "png: threads out of range (1..256)"))
-        ((fx= n 0) (res/Ok (vec)))
-        (t
-         (let* ((dummy (empty-png-decoded))
-                ((out (!vec PngDecoded)) (vec-make n dummy)))
-           (if (or (fx<= threads 1) (fx< n 2))
-             (png-dec-batch-seq datas lim 0 n out)
-             (let ((est (build-png-est datas lim n))
-                   (max-nc (if (fx> threads 16) 16 threads)))
-               (png-dec-waves datas lim est 0 n max-nc out))))))))
+    (png-dec-batch datas lim threads png-decode-opts))
 
   ;; Parallel wave-bounded batch PNG decoder under default ImageLimits.
   (def png-decode-batch-par ((datas (vec str)) (threads i64)) -> (res/Result (vec PngDecoded) str)
     (png-decode-batch-opts-par datas (img/image-default-limits) threads))
 
-  ;; Projects a vector of PngDecoded into a vector of Images.
-  (def- project-png-imgs ((ds (vec PngDecoded)) (i i64) (n i64) (out (!vec img/Image))) -> (vec img/Image)
-    (if (fx>= i n) out
-      (project-png-imgs ds (fx+ i 1) n (vec-set out i (pngdecoded-image (vec-ref ds i))))))
-
   ;; Parallel wave-bounded batch PNG decoder returning Images directly under explicit ImageLimits.
   (def png-decode-image-batch-opts-par ((datas (vec str)) (lim img/ImageLimits) (threads i64)) -> (res/Result (vec img/Image) str)
-    (match (png-decode-batch-opts-par datas lim threads)
-      ((res/Err e) (err-r e))
-      ((res/Ok ds)
-       (let ((n (vec-len ds)))
-         (if (fx= n 0) (res/Ok (vec))
-           (res/Ok (project-png-imgs ds 0 n (vec-make n (pngdecoded-image (vec-ref ds 0))))))))))
+    (png-dec-batch datas lim threads png-decode-image-opts))
 
   ;; Parallel wave-bounded batch PNG decoder returning Images directly under default ImageLimits.
   (def png-decode-image-batch-par ((datas (vec str)) (threads i64)) -> (res/Result (vec img/Image) str)
