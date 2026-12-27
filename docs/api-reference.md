@@ -3155,19 +3155,19 @@ Pure lexical path manipulation and directory confinement (`100% pure`, `--caps n
   - **Signature:** `(split-segments p)`
   - **Cap:** `pure`
   - **Description:** Split path on `'/'` into a list of non-empty segment strings.
-- **[`normalize-lexical`](../lib/path.aln#L206):**
+- **[`normalize-lexical`](../lib/path.aln#L193):**
   - **Signature:** `(normalize-lexical p)`
   - **Cap:** `pure`
   - **Description:** Canonicalize path lexically without filesystem access, collapsing `.` and `..` and preserving absolute/relative roots.
-- **[`segs-safe-p`](../lib/path.aln#L232):**
+- **[`segs-safe-p`](../lib/path.aln#L222):**
   - **Signature:** `(segs-safe-p segs depth)`
   - **Cap:** `pure`
   - **Description:** Check whether relative path segments never traverse above starting depth.
-- **[`segs-safe-root-p`](../lib/path.aln#L236):**
+- **[`segs-safe-root-p`](../lib/path.aln#L226):**
   - **Signature:** `(segs-safe-root-p segs)`
   - **Cap:** `pure`
   - **Description:** Check whether segments never escape root depth 0 (`(segs-safe-p segs 0)`).
-- **[`resolve-lexical`](../lib/path.aln#L269):**
+- **[`resolve-lexical`](../lib/path.aln#L255):**
   - **Signature:** `(resolve-lexical workspace raw-path)`
   - **Cap:** `pure`
   - **Description:** Normalize the joined path and require the result to equal or lie beneath `workspace`, returning `(cons t clean-path)` or `(cons nil err-msg)`. Rejects empty input, embedded NUL bytes, and results outside the workspace. Does not resolve symlinks.
