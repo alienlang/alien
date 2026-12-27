@@ -80,8 +80,10 @@
                         (flen (fx- p2 (fx+ p1 1))))
                    (if (or (not (fx= p2 n)) (fx= flen 0) (fx> flen 9))
                      (r/None)
-                     (let ((v (f64+ (gcore/ag-i64->f64 ival)
-                                    (f64/ (gcore/ag-i64->f64 fval) (pow10-f64 flen 1.0)))))
+                     (let* ((scale (pow10-f64 flen 1.0))
+                            ;; Clamp the integer part so the scaled numerator stays exact.
+                            (whole (gcore/ag-i64->f64 (_cu/imin ival 1000000)))
+                            (v (f64/ (f64+ (f64* whole scale) (gcore/ag-i64->f64 fval)) scale)))
                        (r/Some (gcore/ag-clean-f64 (if neg (f64- 0.0 v) v)))))))
                 (t (r/None)))))))))
 
