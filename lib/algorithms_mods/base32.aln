@@ -141,8 +141,8 @@
       (t nil)))
 
   ;; Symbols of s in upper case, without the separators '-', space and tab, and without '=' after the last symbol; nil when
-  ;; any other character occurs. Takes time proportional to the length times the symbol count, so it is meant for short
-  ;; secrets.
+  ;; any other character occurs. WARNING: takes time proportional to the length times the symbol count, and there is no limit
+  ;; here. Callers must bound the length of untrusted text first (the vault allows 256 characters).
   (def base32-strip-ct ((s str)) -> (? str) (strip-loop s 0 (len s) 0 0 0))
 
   ;; Low 51 bits of a limb, moved up by five: a 280-bit register of five 56-bit limbs takes one symbol in this way.

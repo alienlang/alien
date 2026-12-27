@@ -6,12 +6,15 @@
 ;;;   ALIEN_DESKTOP_DIST=<dir> build/alien-run --lib-dir lib tests/web/desktop_vault_e2e_test.aln
 
 (import deflate :as defl)
+(import result :as res)
 (import sjson :as j)
 (import sh :as sh)
 (import str :as s)
 (import web_bridge :as b)
 (import desktop_vault_e2e_ops :as vops)
 (import web_test_helpers :as h)
+(import crypto :as crypto)
+(import webauth :as wa)
 
 ;; True when s is exactly 6 ASCII decimal digits.
 (def- digits6-p ((s str)) -> bool (and (fx= (len s) 6) (s/digits-p s)))
@@ -220,6 +223,16 @@
     (print "  [PASS] 10. Track R2-3 Edit Entry, CSV/.aosvltbk1 live vault import, auditHead & WebAuthn+Blind SSH Lab")
     t))
 
+;; The 20-byte TOTP secret ABCDEFGHIJKLMNOPQRSTUVWXYZ234567 of test 11, written as hex so that no Base32 code is involved.
+(def- totp-key () -> str
+  (match (crypto/hex-decode "00443214c74254b635cf84653a56d7c675be77df") ((res/Ok k) k) ((res/Err e) (error e))))
+
+;; True when code is the SHA-256 TOTP code of key at now seconds or up to n 30-second steps before.
+(def- totp-within-p ((key str) (code str) (now i64) (n i64)) -> bool
+  (and (fx>= n 0)
+       (or (match (wa/totp-sha256 key now 30 6) ((res/Ok c) (equal c code)) ((res/Err e) (error e)))
+           (totp-within-p key code (fx- now 30) (fx- n 1)))))
+
 ;; Assert Test 11 (Track R3+R438 hardening) and Test 12 (desktop_vault_worker.mjs isolation).
 (def- check-tests-11-and-12 ((res (map str any))) -> bool !io
   (let* ((t11 (j/jget-map res "t11" (map))) (rt (j/jget-map t11 "revTotp" (map)))
@@ -235,6 +248,10 @@
     (h/chk-strs t11 (list (cons "e3Tgt" "https://gitlab.example") (cons "e3Path" "/login") (cons "chPath" "/login") (cons "snapAh" ah-after) (cons "prLabel" "PostRotEntry")) "t11")
     (h/chk-ints t11 (list (cons "impChCnt" 2)) "t11")
     (h/chk-bools rt (list "ok") nil "t11.rt")
+    ;; Export and import must keep the secret. Test 12 reads the clock later: 40 steps cover the 20 minutes before that, and
+    ;; one step lies ahead.
+    (h/chk (totp-within-p (totp-key) (j/jget-str (j/jget-map t11 "revBack" (map)) "value" "") (fx+ (fx/ now-wall 1000) 30) 41)
+           "t11 TOTP secret after export and import")
     (h/chk-bools ep (list "ok") nil "t11.ep")
     (h/chk-bools er (list "ok") nil "t11.er")
     (h/chk-bools prv (list "ok") nil "t11.prv")

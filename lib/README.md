@@ -257,7 +257,7 @@ Pure BIP-173 Bech32 and BIP-350 Bech32m codec (`--caps none --strict-types`, imp
 
 ### `base32` ([`algorithms_mods/base32.aln`](algorithms_mods/base32.aln))
 RFC 4648 Base32 for TOTP secrets and recovery keys (`--caps none --strict-types`, imports only `result`):
-- **API**: `base32-encode-ct data pad?`, `base32-decode-ct text symbols upper? e-char e-bits e-len` (`Err` holds the matching text), `base32-pads-ct` (trailing `=` count), `base32-strip-ct` (drops `-`, space, tab and trailing `=`), and `base32-read-kit-ct` (56-symbol recovery kits). Treated as public: text length, symbol and padding counts and the verdict.
+- **API**: `base32-encode-ct data pad?`, `base32-decode-ct text symbols upper? e-char e-bits e-len` (`Err` holds the matching text), `base32-pads-ct` (trailing `=` count), `base32-strip-ct` (drops `-`, space, tab and trailing `=`; quadratic time and no limit of its own, so bound untrusted text first), and `base32-read-kit-ct` (56-symbol recovery kits). Treated as public: text length, symbol and padding counts and the verdict.
 - **Verification**: `tests/stdlib/codec/base32_test.aln` compares every function with a plain reference. Written so that branches and memory addresses do not depend on the secret text. The static check in `tests/crypto/constant_time/secret_codec_ct_test.aln` reads compiler dumps at -O1 and -O2 for x86-64 and AArch64 of a copy with some parts replaced. That is close to but not the same as the shipped code, and -Os is not covered. This is no guarantee about timing.
 
 ### `argon2` ([`argon2.aln`](argon2.aln))
