@@ -1,0 +1,729 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; Compile the deterministic serializers and the MCP server for native Linux and stock Win64 at -O1 and -O2, then
+;;; compare the bytes both targets print, including embedded CRLF and NUL.
+;;; The Linux runs and the checks of the Win64 COFF objects need no Windows tools and always run. Linking and running
+;;; the objects needs a runner and a linker. When one is missing, those checks print [SKIP] and the exit code stays 0.
+;;; --no-skip, ALIEN_REQUIRE_WINE=1, or ALIEN_NO_SKIP=1 outside CI make the skip a failure. Hosted CI sets CI and
+;;; ALIEN_NO_SKIP=1 but has no Wine, so there it stays a skip.
+;;; Each override below must name a file that this user may execute (a value with "/" is a path without "..", else a name
+;;; on PATH). An override that is set and not empty but unusable is always a failure.
+;;; Runner: WIN64_RUN, ALIEN_WINE, WINE, then wine on PATH.
+;;; Linker: WIN64_LINK (run as OBJ EXE), LLD_LINK, then win64-link, lld-link or MinGW ld on PATH. All but the
+;;; wrappers link with WIN64_IMPORT_LIBS (space-separated readable files), else with the MinGW import libraries.
+;;; WINEPREFIX selects a prefix that this suite never stops. When it is unset or empty, the suite boots a private prefix
+;;; and stops its server (WINESERVER, else the one beside Wine, else wineserver on PATH) at the end. The private prefix is
+;;; removed only after `wineserver -w` exits with 0. Otherwise the suite fails, keeps the prefix and prints its path.
+;;; A WIN64_RUN script that starts Wine from another directory therefore needs WINESERVER too.
+;;; ALIEN_WINE, WINE and the wine on PATH are Wine under any file name and boot a private prefix with `cmd /c "exit 0"`.
+;;; WIN64_RUN may accept only programs that exist, also when it is named wine, so it starts with a compiled one instead.
+
+(import audio_rt.x64_obj_coff_dec :as coff)
+(import json :as json)
+(import result :as res)
+(import sh :as sh)
+(import str :as s)
+(import mt_test_helpers :only (mingw-import-libs rd-u16 rd-u32 tally3-check tally3-skip-reason))
+
+(type EnvPairs (list (pair str (? str))))
+(type Job (tuple str (list str) (? EnvPairs) (? str) i64))
+(type Result (tuple str i64 str str i64))
+(type Linker (fn (str str) (list str)))
+
+;; Name of a damaged output or object, its bytes, and a part of the message that must reject it.
+(type Mutant (tuple str str str))
+
+;; A program to compile for both targets.
+(struct Prog (name str) (src str) (flags (list str)))
+
+;; One run of a program. `fault` returns "" for complete output, else what is wrong with it.
+(struct Case (name str) (prog str) (args (list str)) (fault (fn (str) str)))
+
+;; Selected Windows tools. `prefix` is the private Wine prefix, or "" when the caller supplied one.
+;; `wine` is true when the runner was selected as Wine, not by WIN64_RUN, and therefore has the builtin `cmd`.
+(struct Tools (runner str) (wine bool) (link (? Linker)) (server str) (prefix str) (missing str))
+
+;; Optimization levels to compare.
+(def- levels () -> (list str) (list "-O1" "-O2"))
+
+;; Slowest program first, so that the parallel compiles end together.
+(def- programs () -> (list Prog)
+  (list (make-prog "serializer" "tests/multi_target/fixtures/win64_rpc_obs_parity.aln" (list "--caps" "io"))
+        (make-prog "mcp" "tools/scripts/alien-mcp.aln" nil)))
+
+;; Print the serializer bytes, the whole MCP catalog and one filtered catalog.
+(def- cases () -> (list Case)
+  (list (make-case "serializer" "serializer" nil serializer-fault)
+        (make-case "mcp-catalog" "mcp" (list "--search") catalog-fault)
+        (make-case "mcp-query" "mcp" (list "--search" "opt_notes") query-fault)))
+
+;; ---- Output and object checks ----
+
+;; Names and lengths of the `name length\nbytes\n` frames, last one first, or nil unless they fill `b` exactly.
+(def- frames ((b str) (i i64) (acc (list (pair str i64)))) -> (list (pair str i64))
+  (if (fx= i (len b)) acc
+    (let* ((sp (string-find b " " i)) (nl (string-find b "\n" i)))
+      (if (or (fx<= sp i) (fx<= nl sp)) nil
+        (let* ((n (s/parse-int-strict (sub b (fx+ sp 1) nl))) (end (fx+ (fx+ nl 1) (or n 0))))
+          (if (or (null n) (fx< n 0) (fx>= end (len b)) (not (fx= (byte b end) 10))) nil
+            (frames b (fx+ end 1) (cons (cons (sub b i sp) n) acc))))))))
+
+;; Every section that the serializer fixture prints, in order. The list is separate from the fixture, so a case that is
+;; dropped there fails here, although both targets would still print equal bytes.
+(def- sections () -> (list str)
+  (list "jsonrpc/request" "jsonrpc/error" "aln-rpc/frame" "rpc-service/jsonrpc" "rpc-service/grpc" "graphql/pretty"
+        "graphql/compact" "openapi/json" "openapi/typescript" "openapi/alien" "openapi/swagger" "template/text"
+        "template/html" "cli/args" "cli/error" "cli/usage" "otel/propagation" "otel/config-and-sampler" "otel/raw-span"
+        "otlp/trace-json" "otlp/trace-protobuf" "otlp/http-gzip" "otlp/unix-frame" "otlp/signal-paths" "otlp/log-json"
+        "otlp/log-protobuf" "otlp/metric-json" "otlp/metric-protobuf" "rate-limit/headers" "rate-limit/body" "complete"))
+
+;; "" when the frames have exactly these names in this order. All but the closing "complete" must hold bytes, because two
+;; empty outputs would also compare equal.
+(def- sections-fault ((fs (list (pair str i64))) (names (list str))) -> str
+  (cond ((and (null fs) (null names)) "")
+        ((null fs) (cat "section " (car names) " is missing"))
+        ((null names) (cat "section " (car (car fs)) " is unexpected"))
+        ((not (equal (car (car fs)) (car names))) (cat "section " (car names) " is missing before " (car (car fs))))
+        ((not (equal (fx= (cdr (car fs)) 0) (equal (car names) "complete")))
+         (cat "section " (car names) " has the wrong size " (str (cdr (car fs)))))
+        (t (sections-fault (cdr fs) (cdr names)))))
+
+;; The output must be exactly the expected sections.
+(def- serializer-fault ((b str)) -> str
+  (let ((fs (frames b 0 nil)))
+    (if (null fs) "output is not a whole number of frames" (sections-fault (reverse fs) (sections)))))
+
+;; Every operation of tools/scripts/alien-mcp.aln, sorted. Update the list when the server gains or loses one. The counts
+;; in its reply cannot replace the list, because they shrink together with the catalog.
+(def- mcp-ops () -> (list str)
+  (list "check" "compile" "daemon_start" "daemon_status" "daemon_stop" "eval_fast" "fmt" "lsp_index" "mutate" "opt_egraph"
+        "opt_notes" "prop" "render" "run" "status" "verify_compile" "verify_ir" "verify_lean" "verify_native"))
+
+;; Names of the catalog entries in order.
+(def- op-names ((ops (vec any)) (i i64) (acc (list str))) -> (list str)
+  (if (fx= i (len ops)) (reverse acc) (op-names ops (fx+ i 1) (cons (json/get-str (at ops i) "op" "") acc))))
+
+;; Operations in a successful --search reply whose `count` matches them, or nil. With `all`, `total` must match too.
+(def- search-ops ((raw str) (all bool)) -> (list str)
+  (let* ((parsed (json/parse-unique raw)) (data (if (car parsed) (cdr parsed) nil))
+         (ops (if (mapp data) (get-or data "ops" nil) nil)))
+    (if (and (vecp ops) (json/json-true-p (get-or data "ok" nil)) (fx= (json/get-int data "count" -1) (len ops))
+             (or (not all) (fx= (json/get-int data "total" -1) (len ops))))
+      (op-names ops 0 nil)
+      nil)))
+
+;; The reply without a query must list every operation once. The count comes first and a received name is cut, so a reply
+;; of any size is rejected quickly and with a short message.
+(def- catalog-fault ((raw str)) -> str
+  (let* ((names (search-ops raw t)) (want (mcp-ops))
+         (fault (if (fx= (len names) (len want)) (names-fault (s/sort-strings names) want)
+                  (cat (str (len names)) " valid entries, " (str (len want)) " expected"))))
+    (if (equal fault "") "" (cat "MCP reply is not the full catalog: " fault))))
+
+;; "" when two lists of equal length hold the same names, else the first difference.
+(def- names-fault ((got (list str)) (want (list str))) -> str
+  (cond ((null got) "")
+        ((equal (car got) (car want)) (names-fault (cdr got) (cdr want)))
+        (t (cat (car want) " expected, " (if (fx> (len (car got)) 64) (sub (car got) 0 64) (car got)) " received"))))
+
+;; The filtered reply must hold only the requested operation.
+(def- query-fault ((raw str)) -> str
+  (if (equal (search-ops raw nil) (list "opt_notes")) "" "MCP reply is not the single opt_notes entry"))
+
+;; Index of the first byte at which `a` and `b` differ, up to the end of the shorter one.
+(def- first-diff ((a str) (b str) (i i64)) -> i64
+  (if (or (fx>= i (len a)) (fx>= i (len b)) (not (fx= (byte a i) (byte b i)))) i (first-diff a b (fx+ i 1))))
+
+;; "" when both byte strings are identical, else where they part. Nothing is trimmed or normalized.
+(def- bytes-fault ((want str) (got str)) -> str
+  (if (equal want got) ""
+    (cat "differs from the expected bytes at offset " (str (first-diff want got 0)) " ("
+         (str (len want)) " expected, " (str (len got)) " received)")))
+
+;; Offset behind the section headers.
+(def- headers-end ((b str)) -> i64 (fx+ 20 (fx* (rd-u16 b 2) 40)))
+
+;; True when `lo` to `hi` shares no byte with any of `used`.
+(def- free-p ((lo i64) (hi i64) (used (list (pair i64 i64)))) -> bool
+  (or (null used) (and (or (fx>= lo (cdr (car used))) (fx<= hi (car (car used)))) (free-p lo hi (cdr used)))))
+
+;; True when `size` bytes at `lo` are free and lie between the headers and the symbol table. No bytes fit anywhere.
+(def- placed-p ((b str) (lo i64) (size i64) (used (list (pair i64 i64)))) -> bool
+  (or (fx= size 0)
+      (and (fx>= lo (headers-end b)) (fx<= (fx+ lo size) (rd-u32 b 8)) (free-p lo (fx+ lo size) used))))
+
+;; `used` with the `size` bytes at `lo`. An empty part covers no byte, so its offset must not block another part.
+(def- with-span ((lo i64) (size i64) (used (list (pair i64 i64)))) -> (list (pair i64 i64))
+  (if (fx= size 0) used (cons (cons lo (fx+ lo size)) used)))
+
+;; "" when the data and relocations of sections `i` and up are separate parts of the file and one section holds code.
+;; Uninitialized data (flag 0x80) has a size but no bytes. A count of 0xFFFF stands for more relocations than fit
+;; (NRELOC_OVFL), which the decoder does not support.
+(def- tables-fault ((b str) (i i64) (used (list (pair i64 i64))) (code bool)) -> str
+  (if (fx= i (rd-u16 b 2)) (if code "" "COFF object has no code section")
+    (let* ((h (fx+ 20 (fx* i 40))) (flags (rd-u32 b (fx+ h 36))) (raw (rd-u32 b (fx+ h 20)))
+           (size (if (and (fx= raw 0) (not (fx= (fxand flags 128) 0))) 0 (rd-u32 b (fx+ h 16))))
+           (rel (rd-u32 b (fx+ h 24))) (count (rd-u16 b (fx+ h 32)))
+           (used1 (with-span raw size used)))
+      (cond ((fx= count 65535) "COFF relocation count is 0xFFFF")
+            ((not (placed-p b raw size used)) "COFF section data is misplaced")
+            ((not (placed-p b rel (fx* count 10) used1)) "COFF relocation table is misplaced")
+            (t (tables-fault b (fx+ i 1) (with-span rel (fx* count 10) used1)
+                 (or code (and (fx> size 0) (not (fx= (fxand flags 32) 0))))))))))
+
+;; "" when a linker can apply the `count` relocations at `i` to a section of `size` bytes. An unwind table takes only
+;; image-relative addresses (ADDR32NB, 3). Elsewhere types 1 to 11 are usable: 0 changes nothing, and the types from 12 on
+;; are for managed code. The decoder has checked that four bytes fit, but an ADDR64 (1) needs eight.
+(def- relocations-fault ((b str) (i i64) (count i64) (size i64) (unwind bool)) -> str
+  (if (fx= count 0) ""
+    (let ((type (rd-u16 b (fx+ i 8))))
+      (cond ((if unwind (not (fx= type 3)) (or (fx< type 1) (fx> type 11))) (cat "COFF relocation type is " (str type)))
+            ((and (fx= type 1) (fx> (fx+ (rd-u32 b i) 8) size)) "COFF ADDR64 relocation leaves its section")
+            (t (relocations-fault b (fx+ i 10) (fx- count 1) size unwind))))))
+
+;; First relocation fault in the decoded sections of `b`, or "".
+(def- sections-relocation-fault ((b str) (secs (list coff/CoffDecSec))) -> str
+  (if (null secs) ""
+    (let* ((s (car secs)) (name (coff/coffdecsec-name s))
+           (fault (relocations-fault b (coff/coffdecsec-rel-ptr s) (coff/coffdecsec-nrels s) (len (coff/coffdecsec-data s))
+                    (equal name ".pdata"))))
+      (if (equal fault "") (sections-relocation-fault b (cdr secs)) (cat fault " in " name)))))
+
+;; Section `name` of a decoded object. The decoder requires .text, .rdata, .pdata and .xdata.
+(def- section ((secs (list coff/CoffDecSec)) (name str)) -> coff/CoffDecSec
+  (cond ((null secs) (error (cat "no section " name)))
+        ((equal (coff/coffdecsec-name (car secs)) name) (car secs))
+        (t (section (cdr secs) name))))
+
+;; The external symbol `main` inside section `sec`, which is where the linkers start the program, or nil.
+(def- entry-symbol ((syms (list coff/CoffDecSym)) (sec coff/CoffDecSec)) -> (? coff/CoffDecSym)
+  (if (null syms) nil
+    (let ((y (car syms)))
+      (if (and (equal (coff/coffdecsym-name y) "main") (fx= (coff/coffdecsym-sclass y) 2)
+               (fx= (coff/coffdecsym-sec-num y) (coff/coffdecsec-idx sec))
+               (fx< (coff/coffdecsym-val y) (len (coff/coffdecsec-data sec))))
+        y
+        (entry-symbol (cdr syms) sec)))))
+
+;; Relocations by the offset that they change.
+(def- by-offset ((rels (list coff/CoffDecRel)) (acc (map i64 coff/CoffDecRel))) -> (map i64 coff/CoffDecRel)
+  (if (null rels) acc (by-offset (cdr rels) (put acc (coff/coffdecrel-vaddr (car rels)) (car rels)))))
+
+;; Offset in section `sec` that the .pdata field at `off` refers to, or -1 when it refers to no such place.
+(def- unwind-target ((rels (map i64 coff/CoffDecRel)) (off i64) (sec coff/CoffDecSec)) -> i64
+  (let ((r (get-or rels off nil)))
+    (if (or (null r) (not (fx= (coff/coffdecrel-sym-sec r) (coff/coffdecsec-idx sec)))) -1
+      (fx+ (coff/coffdecrel-sym-val r) (coff/coffdecrel-in-disp r)))))
+
+;; True when the code offsets never grow and none is above `limit`. Windows undoes the prologue from its end.
+(def- codes-ordered-p ((ops (list coff/CoffUnwindOp)) (limit i64)) -> bool
+  (or (null ops)
+      (let ((off (coff/coffunwindop-code-off (car ops)))) (and (fx<= off limit) (codes-ordered-p (cdr ops) off)))))
+
+;; "" when a decoded unwind record fits a function of `size` bytes. The compiler emits version 1 without handlers.
+(def- unwind-info-fault ((u coff/CoffUnwindInfo) (size i64)) -> str
+  (cond ((not (and (fx= (coff/coffunwindinfo-version u) 1) (fx= (coff/coffunwindinfo-flags u) 0)))
+         "unwind record has a wrong version or flags")
+        ((or (fx> (coff/coffunwindinfo-prolog-sz u) size)
+             (not (codes-ordered-p (coff/coffunwindinfo-ops u) (coff/coffunwindinfo-prolog-sz u))))
+         "unwind codes do not fit the prologue")
+        (t "")))
+
+;; "" when each .pdata entry covers code in `text` and refers to a valid record in `xdata`.
+(def- unwind-fault ((recs (list coff/CoffPdataRec)) (rels (map i64 coff/CoffDecRel)) (text coff/CoffDecSec)
+                    (xdata coff/CoffDecSec)) -> str
+  (if (null recs) ""
+    (let* ((off (coff/coffpdatarec-off (car recs))) (begin (unwind-target rels off text))
+           (end (unwind-target rels (fx+ off 4) text))
+           (fault (if (not (and (fx>= begin 0) (fx< begin end) (fx<= end (len (coff/coffdecsec-data text)))))
+                    "unwind range is not in .text"
+                    (match (coff/decode-unwind-info (coff/coffdecsec-data xdata) (unwind-target rels (fx+ off 8) xdata))
+                      ((res/Ok u) (unwind-info-fault u (fx- end begin)))
+                      ((res/Err m) m)))))
+      (if (equal fault "") (unwind-fault (cdr recs) rels text xdata) (cat fault " (.pdata offset " (str off) ")")))))
+
+;; "" when the decoded object `o` of `b` can be linked, started and unwound.
+(def- object-fault ((b str) (o coff/CoffDecObj)) -> str
+  (let* ((secs (coff/coffdecobj-secs o)) (text (section secs ".text")) (recs (coff/coffdecobj-pdata-recs o))
+         (rels (coff/coffdecobj-pdata-rels o)) (fault (sections-relocation-fault b secs)))
+    (cond ((not (equal fault "")) fault)
+          ((null (entry-symbol (coff/coffdecobj-syms o) text)) "main is not defined in .text")
+          ((or (null recs) (not (fx= (len rels) (fx* 3 (len recs))))) ".pdata does not have three relocations per entry")
+          (t (unwind-fault recs (by-offset rels (make-map)) text (section secs ".xdata"))))))
+
+;; "" for a complete AMD64 COFF object. The file areas are checked here. The independent decoder then reads every section
+;; name, symbol, auxiliary record and relocation, and object-fault checks what they mean. The section limit of the decoder
+;; comes before tables-fault, whose time grows with the square of the section count.
+(def- coff-fault ((b str)) -> str
+  (if (fx< (len b) 20) "COFF header is missing"
+    (let ((strings (fx+ (rd-u32 b 8) (fx* (rd-u32 b 12) 18))))
+      (cond ((fx> (headers-end b) (len b)) "COFF section table is cut")
+            ((fx> (rd-u16 b 2) 256) "COFF object has more than 256 sections")
+            ((fx< (rd-u32 b 8) (headers-end b)) "COFF symbol table overlaps the headers")
+            ((or (fx> (fx+ strings 4) (len b)) (not (fx= (fx+ strings (rd-u32 b strings)) (len b))))
+             "COFF string table does not end the file")
+            (t
+             (let ((fault (tables-fault b 0 nil nil)))
+               (if (equal fault "") (match (coff/decode-x64-coff b) ((res/Ok o) (object-fault b o)) ((res/Err m) m))
+                 fault)))))))
+
+;; ---- Windows tools ----
+
+;; True for a regular file that this user may read (`-r`) or execute (`-x`), at a path without "..". The shell asks the
+;; kernel, so a mode that grants access only to other users does not count, and a link loop or a closed directory is no
+;; error.
+(def- access-p ((right str) (path str)) -> bool !exec
+  (and (not (member ".." (s/split-str path "/")))
+       (fx= (at (sh/exec-cmd (list "/bin/sh" "-c" "[ -f \"$2\" ] && [ \"$1\" \"$2\" ]" "sh" right path) "") 0) 0)))
+
+;; Path of the executable that `value` names, or "". A path keeps its spelling: lld picks its mode from the file name, so
+;; the target of an lld-link symlink must not replace it. Only a path that starts with "-" gets "./" in front, or `exec`
+;; and other commands would read it as an option (`exec --` is no way out, because dash does not support it).
+(def- executable ((value str)) -> str (!fs-ro !exec)
+  (if (s/contains value "/")
+    (let ((path (if (s/starts-with value "-") (cat "./" value) value))) (if (access-p "-x" path) path ""))
+    (or (sh/which value) "")))
+
+;; First of `files` that this user cannot read, or "".
+(def- unreadable-file ((files (list str))) -> str !exec
+  (cond ((null files) "") ((access-p "-r" (car files)) (unreadable-file (cdr files))) (t (car files))))
+
+;; Describe the first override that is set but unusable, or "".
+(def- bad-override ((env (map str str)) (keys (list str))) -> str (!fs-ro !exec)
+  (if (null keys)
+    (let* ((value (get-or env "WIN64_IMPORT_LIBS" "")) (libs (s/split-ws value)) (lib (unreadable-file libs)))
+      (cond ((equal value "") "")
+            ((null libs) "WIN64_IMPORT_LIBS names no file")
+            ((equal lib "") "")
+            (t (cat "WIN64_IMPORT_LIBS names an unusable file: " lib))))
+    (let ((value (get-or env (car keys) "")))
+      (if (and (not (equal value "")) (equal (executable value) ""))
+        (cat (car keys) " is not a usable executable: " value)
+        (bad-override env (cdr keys))))))
+
+;; The first override that is set, else `fallback` looked up on PATH, else "".
+(def- pick ((env (map str str)) (keys (list str)) (fallback str)) -> str (!fs-ro !exec)
+  (cond ((null keys) (if (equal fallback "") "" (executable fallback)))
+        ((equal (get-or env (car keys) "") "") (pick env (cdr keys) fallback))
+        (t (executable (get-or env (car keys) "")))))
+
+;; Link command of lld. Any lld binary other than lld-link needs the leading -flavor.
+(def- lld-linker ((lld str) (libs (list str))) -> (? Linker)
+  (if (or (equal lld "") (null libs)) nil
+    (lambda ((obj str) (exe str)) -> (list str)
+      (append (cons lld (if (s/starts-with (sh/basename lld) "lld-link") nil (list "-flavor" "link")))
+        (append (list "/nologo" "/subsystem:console" "/entry:main" "/nodefaultlib" "/stack:8388608" (cat "/out:" exe) obj)
+          libs)))))
+
+;; Link command of a wrapper that takes OBJ EXE.
+(def- wrapper-linker ((wrapper str)) -> (? Linker)
+  (if (equal wrapper "") nil (lambda ((obj str) (exe str)) -> (list str) (list wrapper obj exe))))
+
+;; Link command of MinGW ld.
+(def- mingw-linker ((ld str) (libs (list str))) -> (? Linker)
+  (if (or (equal ld "") (null libs)) nil
+    (lambda ((obj str) (exe str)) -> (list str)
+      (append (list ld "-e" "main" "--subsystem" "console" "--stack" "8388608" "-o" exe obj) libs))))
+
+;; An explicit linker is final. Without one, take the first linker on PATH that has its import libraries.
+(def- select-linker ((env (map str str))) -> (? Linker) (!fs-ro !exec)
+  (let* ((wrapper (pick env (list "WIN64_LINK") "")) (lld (pick env (list "LLD_LINK") ""))
+         (given (s/split-ws (get-or env "WIN64_IMPORT_LIBS" "")))
+         (libs (if (null given)
+                 (mingw-import-libs (executable "x86_64-w64-mingw32-gcc") (list "kernel32" "ws2_32" "bcrypt") nil)
+                 given)))
+    (cond ((not (equal wrapper "")) (wrapper-linker wrapper))
+          ((not (equal lld "")) (lld-linker lld libs))
+          (t (or (wrapper-linker (executable "win64-link")) (lld-linker (executable "lld-link") libs)
+                 (mingw-linker (executable "x86_64-w64-mingw32-ld") libs))))))
+
+;; The server beside Wine, then beside the file a Wine link leads to, then on PATH.
+(def- wineserver-for ((env (map str str)) (wine str)) -> str (!fs-ro !exec)
+  (let ((given (pick env (list "WINESERVER") ""))
+        (near (executable (cat (sh/dirname wine) "/wineserver")))
+        (real (executable (cat (sh/dirname (or (sh/realpath wine) wine)) "/wineserver"))))
+    (cond ((not (equal given "")) given) ((not (equal near "")) near) ((not (equal real "")) real)
+          (t (executable "wineserver")))))
+
+;; Resolve every tool once. A WIN64_RUN runner need not be Wine, so it may lack a server. A private prefix is created only
+;; when the Windows programs can run, and outside the scratch directory, which is always removed at the end.
+(def- select-tools ((env (map str str))) -> Tools (!fs-ro !exec)
+  (let* ((runner (pick env (list "WIN64_RUN" "ALIEN_WINE" "WINE") "wine")) (link (select-linker env))
+         (private (equal (get-or env "WINEPREFIX" "") "")) (wine (equal (get-or env "WIN64_RUN" "") ""))
+         (server (if (and private (not (equal runner ""))) (wineserver-for env runner) ""))
+         (missing
+          (cond ((equal runner "") "Wine (WIN64_RUN, ALIEN_WINE, WINE or wine on PATH)")
+                ((null link) "Win64 linker with import libraries (WIN64_LINK, or LLD_LINK and WIN64_IMPORT_LIBS)")
+                ((and private (equal server "") wine) "wineserver")
+                (t ""))))
+    (make-tools runner wine link server (if (and private (equal missing "")) (new-prefix) "") missing)))
+
+;; Absolute path of an empty private prefix.
+(def- new-prefix () -> str (!fs-ro !exec)
+  (let ((dir (sh/mktemp-dir "alien-win64-prefix")))
+    (if (stringp dir) (or (sh/abs-path dir) dir) (error "could not create a private Wine prefix"))))
+
+;; Whether a skip fails the suite, given --no-skip, ALIEN_REQUIRE_WINE, ALIEN_NO_SKIP and CI.
+(def- strict-p ((flag bool) (require str) (no-skip str) (ci str)) -> bool
+  (or flag (on-p require) (and (on-p no-skip) (not (on-p ci)))))
+
+;; True for a switch that is set to anything but 0 or false.
+(def- on-p ((value str)) -> bool (not (member value (list "" "0" "false"))))
+
+;; Environment of every Wine call. A prefix from the caller is inherited unchanged.
+(def- wine-env ((tools Tools)) -> EnvPairs
+  (cons (cons "WINEDEBUG" "-all")
+    (if (equal (tools-prefix tools) "") nil (list (cons "WINEPREFIX" (tools-prefix tools))))))
+
+;; ---- Jobs ----
+
+;; File name without extension of one target, level and program or case.
+(def- stem ((dir str) (target str) (opt str) (name str)) -> str (cat dir "/" target opt "-" name))
+
+;; Jobs that `f` makes for every level and item, in that order.
+(def- (each-level a) ((opts (list str)) (xs (list a)) (f (fn (str a) (list Job)))) -> (list Job)
+  (if (null opts) nil (append (each-item (car opts) xs f) (each-level (cdr opts) xs f))))
+
+;; Jobs that `f` makes for every item at one level.
+(def- (each-item a) ((opt str) (xs (list a)) (f (fn (str a) (list Job)))) -> (list Job)
+  (if (null xs) nil (append (funcall f opt (car xs)) (each-item opt (cdr xs) f))))
+
+;; Compile one program. The output path is the job name.
+(def- compile-job ((dir str) (target str) (opt str) (p Prog)) -> Job
+  (let ((out (cat (stem dir target opt (prog-name p)) (if (equal target "win64") ".obj" ""))))
+    (vec out
+      (append (list "build/alien" opt "--lib-dir" "lib" "--file" (prog-src p))
+        (append (prog-flags p) (if (equal target "win64") (list "--target" "win64" "--out-obj" out) (list "--bin" out))))
+      nil nil 240)))
+
+;; Send stdout and stderr to files of this job alone. Wine services outlive their client and would keep pipes open.
+(def- file-job ((out str) (cmd (list str)) (env (? EnvPairs)) (seconds i64)) -> Job
+  (vec out (append (list "/bin/sh" "-c" "out=$1; shift; exec \"$@\" >\"$out.stdout\" 2>\"$out.stderr\"" "sh" out) cmd)
+    env nil seconds))
+
+;; Run one case of a compiled program, through `runner` when it is not empty.
+(def- run-job ((dir str) (target str) (runner (list str)) (env (? EnvPairs)) (opt str) (c Case)) -> Job
+  (let ((exe (cat (stem dir target opt (case-prog c)) (if (null runner) "" ".exe"))))
+    (file-job (stem dir target opt (case-name c)) (append runner (cons exe (case-args c))) env 90)))
+
+;; First start of the runner. In a new prefix this may take minutes, so nothing else may start Wine before it ends.
+(def- warm-up-job ((dir str) (tools Tools) (cmd (list str))) -> Job
+  (file-job (cat dir "/warm-up") (cons (tools-runner tools) cmd) (wine-env tools) 180))
+
+;; Report one check and print the reason of a failure.
+(def- check ((st (list i64)) (name str) (fault str)) -> (list i64) !io
+  (if (equal fault "") nil (print-err (cat name ": " fault)))
+  (tally3-check st name (equal fault "")))
+
+;; Captured stream `ext` of a job, cut to a readable length for a failure message.
+(def- excerpt ((r Result) (ext str)) -> str (!fs-ro !try)
+  (let ((text (sh/read-file-or (cat (at r 0) ext) ""))) (if (fx> (len text) 2000) (cat (sub text 0 2000) "...\n") text)))
+
+;; "" when the job exited with 0, else its status and what it wrote.
+(def- job-fault ((r Result)) -> str (!fs-ro !try)
+  (if (fx= (at r 1) 0) ""
+    (cat "exit " (str (at r 1)) "\n" (at r 2) (at r 3) (excerpt r ".stdout") (excerpt r ".stderr"))))
+
+;; A successful job may still have written nothing, or an object that no linker accepts.
+(def- artifact-fault ((r Result)) -> str (!fs-ro !try)
+  (let ((fault (job-fault r)))
+    (cond ((not (equal fault "")) fault)
+          ((s/ends-with (at r 0) ".obj") (coff-fault (sh/read-file-or (at r 0) "")))
+          ((s/ends-with (at r 0) "/warm-up") "")
+          ((sh/file-p (at r 0)) "")
+          (t "no output file"))))
+
+;; Check what a list of compile, link or boot jobs produced.
+(def- check-artifacts ((st (list i64)) (rs (list Result))) -> (list i64) (!io !fs-ro !try)
+  (if (null rs) st
+    (check-artifacts (check st (cat "build " (sh/basename (at (car rs) 0))) (artifact-fault (car rs))) (cdr rs))))
+
+;; Check one captured output against the Linux -O1 bytes. Only a native Linux run must also leave stderr empty.
+(def- run-fault ((dir str) (r Result) (c Case) (linux bool)) -> str (!fs-ro !try)
+  (let* ((fault (job-fault r)) (out (sh/read-file-or (cat (at r 0) ".stdout") ""))
+         (err (sh/read-file-or (cat (at r 0) ".stderr") "")) (content (funcall (case-fault c) out)))
+    (cond ((not (equal fault "")) fault)
+          ((not (equal content "")) content)
+          ((and linux (not (equal err ""))) (cat "unexpected stderr\n" err))
+          (t (bytes-fault (sh/read-file-or (cat (stem dir "linux" "-O1" (case-name c)) ".stdout") "") out)))))
+
+;; Pair the results with their cases, which repeat for each level.
+(def- check-runs ((st (list i64)) (dir str) (rs (list Result)) (cs (list Case)) (linux bool)) -> (list i64) (!io !fs-ro !try)
+  (cond ((null rs) st)
+        ((null cs) (check-runs st dir rs (cases) linux))
+        (t
+         (check-runs
+           (check st (cat "run " (sh/basename (at (car rs) 0))) (run-fault dir (car rs) (car cs) linux))
+           dir (cdr rs) (cdr cs) linux))))
+
+;; Replace the bytes at `i` with `new`.
+(def- patch ((b str) (i i64) (new str)) -> str (cat (sub b 0 i) new (sub b (fx+ i (len new)) (len b))))
+
+;; Copies of the object `b`, each with one damaged table. Section 1 is .text, and its header starts at 20.
+(def- table-mutants ((b str)) -> (list Mutant)
+  (let* ((ones (bytes-u32 4294967295)) (size (len b)) (text (rd-u32 b 40)) (rel (rd-u32 b 44)) (syms (rd-u32 b 8))
+         (strings (fx+ syms (fx* (rd-u32 b 12) 18))))
+    (list (vec "ARM64" (patch b 0 (cat (bytes-byte 100) (bytes-byte 170))) "bad Machine")
+          (vec "header-only" (sub b 0 20) "section table is cut")
+          (vec "section-count" (patch b 2 (sub ones 0 2)) "section table is cut")
+          (vec "section-257" (many-sections b 257) "more than 256 sections")
+          (vec "section-16384" (many-sections b 16384) "more than 256 sections")
+          (vec "section-256" (many-sections b 256) "section data is misplaced")
+          (vec "cut-file" (sub b 0 (fx- size 1)) "string table does not end")
+          (vec "string-table-size" (patch b strings ones) "string table does not end")
+          (vec "symbols-in-headers" (patch b 8 (bytes-u32 20)) "symbol table overlaps")
+          (vec "symbols-past-end" (patch b 8 (bytes-u32 size)) "string table does not end")
+          (vec "data-in-headers" (patch b 40 (bytes-u32 20)) "section data is misplaced")
+          (vec "data-past-end" (patch b 40 (bytes-u32 size)) "section data is misplaced")
+          (vec "data-shared" (patch b 60 (sub b 20 60)) "section data is misplaced")
+          (vec "relocations-in-headers" (patch b 44 (bytes-u32 20)) "relocation table is misplaced")
+          (vec "relocations-in-data" (patch b 44 (bytes-u32 text)) "relocation table is misplaced")
+          (vec "relocations-past-end" (patch b 44 (bytes-u32 size)) "relocation table is misplaced")
+          (vec "relocation-count" (patch b 52 (sub ones 0 2)) "count is 0xFFFF")
+          (vec "relocation-overflow-flag" (patch b 59 (bytes-byte 97)) "NRELOC_OVFL")
+          (vec "relocation-address" (patch b rel ones) "vaddr out of section")
+          (vec "relocation-symbol" (patch b (fx+ rel 4) ones) "invalid symbol index")
+          (vec "no-code-flag" (patch b 56 (bytes-byte 0)) "no code section")
+          (vec "section-name-offset" (patch b 20 "/9999999") "string table offset out of range")
+          (vec "symbol-name-offset" (patch b syms (cat (bytes-u32 0) ones)) "string table offset out of range")
+          (vec "symbol-section" (patch b (fx+ syms 12) (cat (bytes-byte 255) (bytes-byte 127))) "section number OOB")
+          (vec "aux-past-end" (patch b (fx- strings 1) (bytes-byte 1)) "auxiliary symbol count overflows"))))
+
+;; An object with the machine of `b`, `n` copies of its first section header, no symbols and an empty string table.
+(def- many-sections ((b str) (n i64)) -> str
+  (cat (sub b 0 2) (sub (bytes-u32 n) 0 2) (bytes-u32 0) (bytes-u32 (fx+ 20 (fx* n 40))) (bytes-u32 0) (bytes-u32 0)
+       (s/repeat (sub b 20 60) n) (bytes-u32 4)))
+
+;; Offset of the header of section `s`.
+(def- header-of ((s coff/CoffDecSec)) -> i64 (fx- (fx* (coff/coffdecsec-idx s) 40) 20))
+
+;; Copies of the object `b`, decoded as `o`, whose tables are intact but hold one wrong relocation, entry or unwind record.
+(def- meaning-mutants ((b str) (o coff/CoffDecObj)) -> (list Mutant)
+  (let* ((secs (coff/coffdecobj-secs o)) (text (section secs ".text")) (data (section secs ".data"))
+         (pdata (section secs ".pdata")) (xdata (section secs ".xdata")) (main (entry-symbol (coff/coffdecobj-syms o) text))
+         (rel (coff/coffdecsec-rel-ptr text)) (prel (coff/coffdecsec-rel-ptr pdata)) (codes (coff/coffdecsec-raw-ptr xdata))
+         (name (fx+ (rd-u32 b 8) (fx* (if (null main) 0 (coff/coffdecsym-idx main)) 18)))
+         (last (fx+ codes (rd-u32 b (fx- (fx+ (coff/coffdecsec-raw-ptr pdata) (coff/coffdecsec-raw-sz pdata)) 4)))))
+    (list (vec "relocation-type" (patch b (fx+ rel 8) (sub (bytes-u32 65535) 0 2)) "relocation type is 65535 in .text")
+          (vec "relocation-type-0" (patch b (fx+ rel 8) (sub (bytes-u32 0) 0 2)) "relocation type is 0 in .text")
+          (vec "relocation-type-12" (patch b (fx+ rel 8) (sub (bytes-u32 12) 0 2)) "relocation type is 12 in .text")
+          (vec "relocation-width"
+            (patch b (coff/coffdecsec-rel-ptr data) (bytes-u32 (fx- (coff/coffdecsec-raw-sz data) 4)))
+            "ADDR64 relocation leaves")
+          (vec "main-renamed" (patch b name "niam") "main is not defined")
+          (vec "main-undefined" (patch b (fx+ name 12) (sub (bytes-u32 0) 0 2)) "main is not defined")
+          (vec "main-static" (patch b (fx+ name 16) (bytes-byte 3)) "main is not defined")
+          (vec "unwind-relocation-type" (patch b (fx+ prel 8) (sub (bytes-u32 4) 0 2)) "relocation type is 4 in .pdata")
+          (vec "unwind-relocation-lost" (patch b (fx+ (header-of pdata) 32) (sub (bytes-u32 1) 0 2)) "three relocations")
+          (vec "unwind-relocation-twice" (patch b (fx+ prel 10) (sub b prel (fx+ prel 4))) "unwind range is not in .text")
+          (vec "unwind-record-in-text" (patch b (fx+ prel 24) (sub b (fx+ prel 4) (fx+ prel 8))) "UNWIND_INFO offset -1")
+          (vec "unwind-opcode" (patch b (fx+ codes 5) (bytes-byte 15)) "unwind opcode 15 (.pdata offset 0)")
+          (vec "unwind-opcode-last" (patch b (fx+ last 5) (bytes-byte 15)) "unwind opcode 15")
+          (vec "unwind-version" (patch b last (bytes-byte 2)) "wrong version or flags")
+          (vec "unwind-code-offset" (patch b (fx+ last 4) (bytes-byte 255)) "do not fit the prologue"))))
+
+;; All damaged copies of the object `b`.
+(def- coff-mutants ((b str)) -> (list Mutant)
+  (match (coff/decode-x64-coff b)
+    ((res/Ok o) (append (table-mutants b) (meaning-mutants b o)))
+    ((res/Err m) (error m))))
+
+;; The object `b` with an empty section and an empty relocation table whose offsets point into the data of later sections.
+(def- empty-parts ((b str)) -> str
+  (match (coff/decode-x64-coff b)
+    ((res/Ok o)
+     (let* ((secs (coff/coffdecobj-secs o))
+            (inside (lambda ((name str)) -> str (bytes-u32 (fx+ (coff/coffdecsec-raw-ptr (section secs name)) 1)))))
+       (patch (patch b (fx+ (header-of (section secs ".rdata")) 24) (funcall inside ".data"))
+         (fx+ (header-of (section secs ".bss")) 16) (cat (bytes-u32 0) (funcall inside ".xdata")))))
+    ((res/Err m) (error m))))
+
+;; Names of the mutants that `fault-of` accepts, or rejects for another reason or with more than 256 characters.
+(def- missed ((ms (list Mutant)) (fault-of (fn (str) str))) -> str
+  (if (null ms) ""
+    (let ((fault (funcall fault-of (at (car ms) 1))))
+      (cat (if (and (not (equal fault "")) (fx<= (len fault) 256) (s/contains fault (at (car ms) 2))) ""
+             (cat " " (at (car ms) 0) " (" fault ")"))
+           (missed (cdr ms) fault-of)))))
+
+;; Captured Linux -O1 file of one case, or "".
+(def- linux-file ((dir str) (name str)) -> str (!fs-ro !try)
+  (sh/read-file-or (stem dir "linux" "-O1" name) ""))
+
+;; Damaged copies of the serializer output `out`. `crlf` is the offset of a CRLF in it.
+(def- output-mutants ((out str) (crlf i64)) -> (list Mutant)
+  (let* ((limiter (fx+ (string-find out "\nrate-limit/headers " 0) 1)) (body (fx+ (string-find out "\nrate-limit/body " 0) 1))
+         (end "complete 0\n\n"))
+    (list (vec "lost-CR" (cat (sub out 0 crlf) (sub out (fx+ crlf 1) (len out))) "whole number of frames")
+          (vec "cut-output" (sub out 0 (fx- (len out) 1)) "whole number of frames")
+          (vec "no-output" "" "whole number of frames")
+          (vec "only-completion" end "jsonrpc/request is missing")
+          (vec "lost-limiter" (cat (sub out 0 limiter) end) "rate-limit/headers is missing")
+          (vec "lost-completion" (sub out 0 (fx- (len out) (len end))) "complete is missing")
+          (vec "empty-section" (cat (sub out 0 body) "rate-limit/body 0\n\n" end) "rate-limit/body has the wrong size")
+          (vec "repeated-section" (cat (sub out 0 body) (sub out limiter (len out))) "rate-limit/body is missing")
+          (vec "extra-section" (cat out "extra 1\nx\n") "extra is unexpected"))))
+
+;; A successful catalog reply that lists the operation `name` `n` times.
+(def- catalog-of ((name str) (n i64)) -> str
+  (let ((op (cat "{\"op\":\"" name "\"}")))
+    (cat "{\"ok\":true,\"count\":" (str n) ",\"total\":" (str n) ",\"ops\":[" (s/repeat (cat op ",") (fx- n 1)) op "]}")))
+
+;; Every check must reject a damaged copy of the real output, or a match would prove nothing.
+(def- check-mutants ((st (list i64)) (dir str)) -> (list i64) (!io !fs-ro !try)
+  (let* ((out (linux-file dir "serializer.stdout")) (ops (s/rstrip-nl (linux-file dir "mcp-catalog.stdout")))
+         (obj (sh/read-file-or (stem dir "win64" "-O1" "mcp.obj") "")) (crlf (string-find out "\r\n" 0))
+         (ready (and (fx> crlf 0) (equal (serializer-fault out) "") (equal (catalog-fault ops) "")
+                     (equal (coff-fault obj) ""))))
+    (check
+      (check st "damaged outputs and objects are rejected"
+        (if (not ready) "no output to damage"
+          (cat (missed (list (vec "lost-CR" (cat (sub out 0 crlf) (sub out (fx+ crlf 1) (len out))) "differs")
+                             (vec "changed-byte" (patch out crlf (bytes-byte 0)) "differs"))
+                 (lambda ((b str)) -> str (bytes-fault out b)))
+               (missed (output-mutants out crlf) serializer-fault)
+               (missed (list (vec "cut-catalog" (sub ops 0 (fx- (len ops) 1)) "not the full catalog")
+                             (vec "filtered-catalog" (linux-file dir "mcp-query.stdout") "not the full catalog")
+                             (vec "small-catalog"
+                               "{\"ok\":true,\"count\":3,\"total\":3,\"ops\":[{\"op\":\"compile\"},{\"op\":\"opt_notes\"},{\"op\":\"status\"}]}"
+                               "not the full catalog: 3 valid entries, 19 expected")
+                             (vec "huge-catalog" (catalog-of (s/repeat "x" 256) 16384) "16384 valid entries, 19 expected")
+                             (vec "long-names" (catalog-of (s/repeat "x" 4096) 19) "check expected, xxxx"))
+                 catalog-fault)
+               (missed (list (vec "full-query" ops "not the single")) query-fault)
+               (missed (coff-mutants obj) coff-fault))))
+      "empty parts of an object block no data" (if ready (coff-fault (empty-parts obj)) "no object to change"))))
+
+;; ---- Checks of this suite ----
+
+;; "" when hosted CI alone may turn ALIEN_NO_SKIP into a visible skip.
+(def- policy-fault () -> str
+  (if (and (not (strict-p nil "" "" "")) (not (strict-p nil "" "" "true")) (not (strict-p nil "0" "0" ""))
+           (not (strict-p nil "" "1" "true")) (not (strict-p nil "" "1" "1")) (strict-p nil "" "1" "")
+           (strict-p nil "" "1" "false") (strict-p nil "1" "" "") (strict-p nil "1" "1" "true") (strict-p t "" "1" "true"))
+    "" "wrong skip policy"))
+
+;; True when `value` is accepted as WIN64_IMPORT_LIBS.
+(def- libs-ok ((value str)) -> bool (!fs-ro !exec)
+  (equal (bad-override (put (make-map) "WIN64_IMPORT_LIBS" value) nil) ""))
+
+;; "" when only usable files pass as tools and import libraries. Root may execute a file of mode 0001.
+(def- access-fault ((dir str)) -> str (!fs-ro !exec)
+  (let* ((made (sh/exec-cmd
+                 (list "/bin/sh" "-c"
+                   "cd \"$1\" && cp /bin/sh tool && cp tool other && chmod 700 tool && chmod 1 other && ln -s loop loop && id -u"
+                   "sh" dir) ""))
+         (root (equal (s/trim (at made 1)) "0")) (tool (cat dir "/tool")) (other (cat dir "/other")) (loop (cat dir "/loop"))
+         (up (cat dir "/../" (sh/basename dir) "/tool")))
+    (cond ((not (fx= (at made 0) 0)) (cat "no files to test: " (at made 2)))
+          ((not (and (equal (executable tool) tool) (libs-ok (cat " " tool " " tool)) (libs-ok "")))
+           "a usable file is rejected")
+          ((not (and (equal (executable up) "") (equal (executable loop) "") (equal (executable dir) "")
+                     (or root (equal (executable other) ""))))
+           "an unusable tool is accepted")
+          ((or (libs-ok "   ") (libs-ok up) (libs-ok loop) (libs-ok dir)
+               (and (not root) (libs-ok (cat tool " " other))))
+           "an unusable import library is accepted")
+          (t ""))))
+
+;; "" when a prefix is removed after a clean stop and kept otherwise. The servers are stand-ins with fixed exit codes.
+(def- retire-fault ((dir str)) -> str (!fs-ro !exec)
+  (let ((stopped (cat dir "/stopped")) (running (cat dir "/running")) (unknown (cat dir "/unknown")))
+    (cond ((not (fx= (at (sh/exec-cmd (list "mkdir" "-p" stopped running (cat unknown "/used")) "") 0) 0)) "no prefix to test")
+          ((or (not (equal (retire-prefix (or (sh/which "true") "") stopped) "")) (sh/exists-p stopped))
+           "the prefix of a stopped server is kept")
+          ((or (equal (retire-prefix (or (sh/which "false") "") running) "") (not (sh/dir-p running))
+               (equal (retire-prefix "" unknown) "") (not (sh/dir-p unknown)))
+           "the prefix of a server that may still run is removed")
+          (t ""))))
+
+;; Link both programs at each level and compare what they print under the runner with Linux. In a private prefix a
+;; WIN64_RUN runner first starts one of the programs, because only a file that exists is sure to be accepted.
+(def- live ((st (list i64)) (dir str) (tools Tools) (link Linker)) -> (list i64) (!io !fs-ro !exec !actors !try)
+  (let* ((linked (sh/run-parallel 4
+                   (each-level (levels) (programs)
+                     (lambda ((opt str) (p Prog)) -> (list Job)
+                       (let ((base (stem dir "win64" opt (prog-name p))))
+                         (list (vec (cat base ".exe") (funcall link (cat base ".obj") (cat base ".exe")) nil nil 60)))))))
+         (st1 (check-artifacts st linked))
+         (first (if (or (tools-wine tools) (equal (tools-prefix tools) "")) nil
+                  (list (warm-up-job dir tools (list (cat (stem dir "win64" "-O1" "mcp") ".exe") "--search" "opt_notes")))))
+         (st2 (check-artifacts st1 (sh/run-parallel 1 first))))
+    (check-runs st2 dir
+      (sh/run-parallel 4
+        (each-level (levels) (cases)
+          (lambda ((opt str) (c Case)) -> (list Job)
+            (list (run-job dir "win64" (list (tools-runner tools)) (wine-env tools) opt c)))))
+      (cases) nil)))
+
+;; Compile everything and boot the private prefix at the same time, then run the Linux programs and the Windows ones.
+;; Two compiles at once need about 4 GiB, which leaves room for the other suites on a small CI host.
+(def- suite ((dir str) (tools Tools)) -> (list i64) (!io !fs-ro !exec !actors !try)
+  (let* ((wine (equal (tools-missing tools) ""))
+         (boot (if (and wine (tools-wine tools) (not (equal (tools-prefix tools) "")))
+                 (list (warm-up-job dir tools (list "cmd" "/c" "exit 0")))
+                 nil))
+         (compiles (each-level (reverse (levels)) (programs)
+                     (lambda ((opt str) (p Prog)) -> (list Job)
+                       (list (compile-job dir "win64" opt p) (compile-job dir "linux" opt p)))))
+         (st0 (check (check (check (list 0 0 0) "skip policy" (policy-fault)) "tool and library access" (access-fault dir))
+                "private prefix removal" (retire-fault dir)))
+         (st1 (check-artifacts st0
+                (sh/run-parallel (fx+ 2 (len boot)) (append boot compiles))))
+         (st2 (check-runs st1 dir
+                (sh/run-parallel 4
+                  (each-level (levels) (cases)
+                    (lambda ((opt str) (c Case)) -> (list Job) (list (run-job dir "linux" nil nil opt c)))))
+                (cases) t))
+         (st3 (check-mutants st2 dir)) (link (tools-link tools)))
+    (if (and wine (not (null link)))
+      (live st3 dir tools link)
+      (tally3-skip-reason (tally3-skip-reason st3 "link and run win64-O1" (cat (tools-missing tools) " not found"))
+        "link and run win64-O2" (cat (tools-missing tools) " not found")))))
+
+;; Stop the server of a private prefix, wait for it in a second command, and only then remove the prefix. Returns "", else
+;; why the prefix is still there. `-k` exits with 1 when the server has already left, so only `-w` proves that none runs.
+;; Without a server to ask, a prefix that is still empty was never used, and rmdir removes no other.
+(def- retire-prefix ((server str) (prefix str)) -> str (!fs-ro !exec)
+  (if (equal server "")
+    (if (fx= (at (sh/exec-cmd (list "rmdir" "--" prefix) "") 0) 0) ""
+      (cat "no wineserver to stop the private Wine prefix, kept " prefix))
+    (let* ((env (list (cons "WINEPREFIX" prefix))) (stop (sh/exec-timeout 60 env (list server "-k") ""))
+           (wait (sh/exec-timeout 60 env (list server "-w") "")))
+      (cond ((not (and (or (fx= (at stop 0) 0) (fx= (at stop 0) 1)) (fx= (at wait 0) 0)))
+             (cat "private Wine prefix did not stop: wineserver -k exit " (str (at stop 0)) ", -w exit " (str (at wait 0))
+                  ", kept " prefix "\n" (at stop 2) (at wait 2)))
+            ((sh/rm-rf prefix) "")
+            (t (cat "could not remove the private Wine prefix " prefix))))))
+
+;; Run the suite and turn an error into a failed check, so that the private prefix is retired in every case.
+(def- guarded-suite ((dir str) (tools Tools)) -> (list i64) (!io !fs-ro !exec !actors !try)
+  (let ((r (xa-try (lambda () -> (list i64) (suite dir tools)))))
+    (if (eq (at r 0) 'ok) (at r 1) (check (list 0 0 0) "suite completes" (cat "error: " (str (at r 1)))))))
+
+;; Run the suite, retire a private prefix, and print the summary. Only `strict` turns a skip into a failure.
+(def- run-suite ((env (map str str)) (tmp str) (strict bool)) -> i64 (!io !fs-ro !exec !actors !try)
+  (let* ((dir (or (sh/abs-path tmp) tmp)) (tools (select-tools env)) (prefix (tools-prefix tools))
+         (st0 (guarded-suite dir tools))
+         (st (if (equal prefix "") st0
+               (check st0 "private Wine prefix is stopped and removed" (retire-prefix (tools-server tools) prefix))))
+         (skip (nth 2 st)) (bad (or (fx> (nth 1 st) 0) (and strict (fx> skip 0)))))
+    (if (and strict (fx> skip 0))
+      (print-err "[FAIL] --no-skip, ALIEN_REQUIRE_WINE=1 or local ALIEN_NO_SKIP=1 requires the Win64 programs to run") nil)
+    (print (cat (cond (bad "FAILED") ((fx> skip 0) "PASSED-WITH-SKIPS") (t "PASSED")) " win64_rpc_obs_parity: PASS="
+             (str (nth 0 st)) " FAIL=" (str (nth 1 st)) " SKIP=" (str skip)))
+    (if bad 1 0)))
+
+;; Validate the arguments and every override before any work.
+(def xa-cli-main () -> i64 (!io !fs-ro !exec !actors !try)
+  (let* ((argv (cdr (sys-argv))) (args (if (and (pairp argv) (equal (car argv) "--")) (cdr argv) argv))
+         (exes (list "WIN64_RUN" "ALIEN_WINE" "WINE" "WIN64_LINK" "LLD_LINK" "WINESERVER"))
+         (env (sh/getenv-many (append (list "WIN64_IMPORT_LIBS" "WINEPREFIX" "ALIEN_REQUIRE_WINE" "ALIEN_NO_SKIP" "CI") exes)))
+         (bad (bad-override env exes)))
+    (cond
+      ((not (or (null args) (equal args (list "--no-skip"))))
+       (print-err "usage: win64_rpc_obs_parity_test.aln [--no-skip]") 2)
+      ((not (equal bad "")) (print-err (cat "[FAIL] win64_rpc_obs_parity: " bad)) 1)
+      (t
+       (let ((strict (strict-p (pairp args) (get-or env "ALIEN_REQUIRE_WINE" "") (get-or env "ALIEN_NO_SKIP" "")
+                       (get-or env "CI" ""))))
+         (sh/with-temp-dir "alien-win64-rpc-obs" (lambda ((dir str)) -> i64 (run-suite env dir strict))))))))

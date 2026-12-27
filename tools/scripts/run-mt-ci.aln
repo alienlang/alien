@@ -106,6 +106,7 @@
         "macos_host_test.aln"
         "e2e_multi_target_test.aln"
         "compiler_concat_test.aln"
+        "win64_rpc_obs_parity_test.aln"
         "phase2b_apple_test.aln"
         "android_ndk_test.aln"
         "e2e_mt_harden_r15_test.aln"
