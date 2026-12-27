@@ -24,13 +24,13 @@
   ;; Internal character and string helpers
   ;; ---------------------------------------------------------------------------
 
-  ;; Scans 4 bytes per step via fixnum SWAR for ASCII NUL (0) in s[i..n), then scalar tail.
+  ;; Scans 8 bytes per step via u64 SWAR for ASCII NUL (0) in s[i..n), then scalar tail.
   (def- has-nul-loop ((s str) (i i64) (n i64)) -> bool
     (cond
-      ((fx<= (fx+ i 4) n)
-       (let ((w (bytes-u32-at s i)))
-         (if (fx= (fxand (fxand (fx- w 16843009) (fxxor w -1)) 2155905152) 0)
-           (has-nul-loop s (fx+ i 4) n)
+      ((fx<= (fx+ i 8) n)
+       (let ((w (bytes-u64-at s i)))
+         (if (u64= (u64-and (u64-and (u64- w 72340172838076673) (u64-not w)) 9259542123273814144) 0)
+           (has-nul-loop s (fx+ i 8) n)
            t)))
       ((fx>= i n) nil)
       ((fx= (char-code-at s i) 0) t)
@@ -40,23 +40,23 @@
   (def has-nul-p ((s str)) -> bool
     (has-nul-loop s 0 (len s)))
 
-  ;; Compares s[si..si+rem) against prefix[pi..pi+rem) 4 bytes per step without allocating.
-  (def- prefix-eq ((s str) (si i64) (prefix str) (pi i64) (rem i64)) -> bool
+  ;; Compares s[i..i+rem) against prefix[i..i+rem) 8 bytes per step without allocating.
+  (def- prefix-eq ((s str) (i i64) (prefix str) (rem i64)) -> bool
     (cond
-      ((fx>= rem 4)
-       (if (fx= (bytes-u32-at s si) (bytes-u32-at prefix pi))
-         (prefix-eq s (fx+ si 4) prefix (fx+ pi 4) (fx- rem 4))
+      ((fx>= rem 8)
+       (if (u64= (bytes-u64-at s i) (bytes-u64-at prefix i))
+         (prefix-eq s (fx+ i 8) prefix (fx- rem 8))
          nil))
       ((fx<= rem 0) t)
-      ((fx= (char-code-at s si) (char-code-at prefix pi))
-       (prefix-eq s (fx+ si 1) prefix (fx+ pi 1) (fx- rem 1)))
+      ((fx= (char-code-at s i) (char-code-at prefix i))
+       (prefix-eq s (fx+ i 1) prefix (fx- rem 1)))
       (t nil)))
 
   ;; Tests whether string begins with exact prefix string without copying characters.
   (def starts-with-p ((s str) (prefix str)) -> bool
     (let ((ns (len s))
           (np (len prefix)))
-      (and (fx<= np ns) (prefix-eq s 0 prefix 0 np))))
+      (and (fx<= np ns) (prefix-eq s 0 prefix np))))
 
   ;; Copies slice p[i..end) into sb 4 bytes per step via Lean-modelled bytes-u32-at/strbuf-push-u32!.
   (def- push-span! ((sb !strbuf) (p str) (i i64) (end i64)) -> !strbuf
@@ -86,14 +86,14 @@
         ""
         (strip-slash-loop p n))))
 
-  ;; Scans for '/' (47) in p[i..n) 4 bytes per step via fixnum SWAR + i64-ctz, then scalar tail.
+  ;; Scans for '/' (47) in p[i..n) 8 bytes per step via u64 SWAR + i64-ctz, then scalar tail.
   (def- segment-end ((p str) (i i64) (n i64)) -> i64
     (cond
-      ((fx<= (fx+ i 4) n)
-       (let* ((x (fxxor (bytes-u32-at p i) 791621423))
-              (m (fxand (fxand (fx- x 16843009) (fxxor x -1)) 2155905152)))
-         (if (fx= m 0)
-           (segment-end p (fx+ i 4) n)
+      ((fx<= (fx+ i 8) n)
+       (let* ((x (u64-xor (bytes-u64-at p i) 3399988123389603631))
+              (m (u64-and (u64-and (u64- x 72340172838076673) (u64-not x)) 9259542123273814144)))
+         (if (u64= m 0)
+           (segment-end p (fx+ i 8) n)
            (fx+ i (fxshr (i64-ctz m) 3)))))
       ((or (fx>= i n) (fx= (char-code-at p i) 47)) i)
       (t (segment-end p (fx+ i 1) n))))
@@ -118,26 +118,12 @@
         (cond
           ((fx= w 0) nil)
           ((and (fx= w 1) (fx= (char-code-at p start) 46)) nil)
-          ((and (fx= w 2) (fx= (char-code-at p start) 46) (fx= (char-code-at p (fx+ start 1)) 46))
+          ((and (fx= w 2) (fx= (bytes-u16-at p start) 11822))
            (if allow-dd
              (if (fx= end n) t (clean-segs-p p (fx+ end 1) n t))
              nil))
           ((fx= end n) t)
           (t (clean-segs-p p (fx+ end 1) n nil))))))
-
-  ;; True when p is already lexically canonical so normalize-lexical can return p without allocating.
-  (def- clean-path-p ((p str) (n i64) (is-abs bool)) -> bool
-    (cond
-      ((fx= n 0) nil)
-      (is-abs (or (fx= n 1) (clean-segs-p p 1 n nil)))
-      ((and (fx= n 1) (fx= (char-code-at p 0) 46)) t)
-      (t (clean-segs-p p 0 n t))))
-
-  ;; True when packed span (start << 30 | end) references the two-byte segment ".." inside p.
-  (def- span-dotdot-p ((p str) (sp i64)) -> bool
-    (let ((s (fxshr sp 30))
-          (e (fxand sp 1073741823)))
-      (and (fx= (fx- e s) 2) (fx= (char-code-at p s) 46) (fx= (char-code-at p (fx+ s 1)) 46))))
 
   ;; Collects surviving segment spans as packed 60-bit fixnums (start << 30 | end) without substring allocations.
   (def- norm-spans ((p str) (start i64) (n i64) (is-abs bool) (stack (list i64))) -> (list i64)
@@ -150,10 +136,11 @@
           ((fx= width 0) (norm-spans p next n is-abs stack))
           ((and (fx= width 1) (fx= (char-code-at p start) 46))
            (norm-spans p next n is-abs stack))
-          ((and (fx= width 2) (fx= (char-code-at p start) 46) (fx= (char-code-at p (fx+ start 1)) 46))
+          ((and (fx= width 2) (fx= (bytes-u16-at p start) 11822))
            (cond
              (is-abs (norm-spans p next n is-abs (if (null stack) stack (cdr stack))))
-             ((or (null stack) (span-dotdot-p p (car stack)))
+             ((or (null stack) (let* ((sp (car stack)) (ss (fxshr sp 30)))
+                           (and (fx= (fx- (fxand sp 1073741823) ss) 2) (fx= (bytes-u16-at p ss) 11822))))
               (norm-spans p next n is-abs (cons (fxor (fxshl start 30) end) stack)))
              (t (norm-spans p next n is-abs (cdr stack)))))
           (t (norm-spans p next n is-abs (cons (fxor (fxshl start 30) end) stack)))))))
@@ -208,7 +195,10 @@
       (if (fx= n 0)
         "."
         (let ((is-abs (fx= (char-code-at p 0) 47)))
-          (if (clean-path-p p n is-abs)
+          (if (cond
+                (is-abs (or (fx= n 1) (clean-segs-p p 1 n nil)))
+                ((and (fx= n 1) (fx= (char-code-at p 0) 46)) t)
+                (t (clean-segs-p p 0 n t)))
             p
             (render-spans p is-abs (norm-spans p (if is-abs 1 0) n is-abs nil)))))))
 
@@ -236,20 +226,16 @@
   (def segs-safe-root-p ((segs SegList)) -> bool
     (segs-safe-p segs 0))
 
-  ;; True when p starts with normalized directory prefix ws + "/" (or "/" for root) without allocating.
+  ;; True when p starts with normalized directory prefix ws + "/" without allocating; callers handle root first.
   (def- starts-with-dir-p ((p str) (ws str)) -> bool
-    (let ((np (len p))
-          (nws (len ws)))
-      (if (equal ws "/")
-        (and (fx> np 0) (fx= (char-code-at p 0) 47))
-        (and (fx> np nws) (fx= (char-code-at p nws) 47) (prefix-eq p 0 ws 0 nws)))))
+    (let ((nws (len ws)))
+      (and (fx> (len p) nws) (fx= (char-code-at p nws) 47) (prefix-eq p 0 ws nws))))
 
   ;; True when suffix p[r0..np) equals ".." or starts with "../".
   (def- rest-dotdot-p ((p str) (r0 i64) (np i64)) -> bool
     (let ((rlen (fx- np r0)))
       (and (fx>= rlen 2)
-           (fx= (char-code-at p r0) 46)
-           (fx= (char-code-at p (fx+ r0 1)) 46)
+           (fx= (bytes-u16-at p r0) 11822)
            (or (fx= rlen 2) (fx= (char-code-at p (fx+ r0 2)) 47)))))
 
   ;; Tests whether normalized path p lies inside normalized workspace ws without allocating.
