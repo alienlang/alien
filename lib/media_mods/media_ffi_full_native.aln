@@ -126,11 +126,13 @@
                    (mc/set-err-native err-ptr ecap -3 "amm: image exceeds encode limits"))
                   (t
                    (match (encode-dispatch (ffi-read-bytes pix-ptr need-bytes) wi hi ch cs df q wl)
-                     ((res/Err e) (mc/set-err-native err-ptr ecap (mc/classify-encode-err e) e))
+                     ((res/Err e)
+                      (mc/set-err-native err-ptr ecap (mc/classify-encode-err e)
+                                         (mc/encode-error-detail e "max_output_bytes" (mc/wirelimits-moutb wl))))
                      ((res/Ok encoded)
                       (let ((elen (len encoded)))
                         (if (fx> elen (mc/wirelimits-moutb wl))
-                          (mc/set-err-native err-ptr ecap -3 "amm: encoded output exceeds max_output_bytes")
+                          (mc/set-err-native err-ptr ecap -3 (mc/buffer-limit-error "max_output_bytes" elen (mc/wirelimits-moutb wl)))
                           (let ((out-ptr (host-alloc alloc-ctx elen)))
                             (if (ffi-ptr-null? out-ptr)
                               (mc/set-err-native err-ptr ecap -5 "amm: host output allocation failed")
@@ -217,7 +219,7 @@
             (cond
               ((fx< (fxor ys uvs) 0) (mc/set-err-native err-ptr ecap -1 "amm: invalid NV21 stride"))
               ((or (fx> dst-bytes 67108864) (fx< ocap dst-bytes))
-               (mc/set-err-native err-ptr ecap -3 "amm: output capacity too small for RGBA8 frame"))
+               (mc/set-err-native err-ptr ecap -3 (mc/buffer-limit-error "out_cap" dst-bytes ocap)))
               (t
                (let ((need-nv21 (fx+ (fx* sh ys) (fx+ (fx* (fx- uv-h 1) uvs) uv-row))))
                  (if (or (fx> need-nv21 268435456) (not (fx= nlen need-nv21)))

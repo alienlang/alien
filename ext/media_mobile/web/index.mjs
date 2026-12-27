@@ -51,7 +51,7 @@ export class AlienMediaError extends Error {
 
 const fail = (code, msg) => { throw new AlienMediaError(code, msg); };
 
-const checkCap = (n, cap, what) => (n > cap ? fail(AMM_ERR_LIMIT_EXCEEDED, `amm: ${what} exchange buffer`) : n);
+const checkCap = (n, cap, key = 'inCap') => n > cap ? fail(AMM_ERR_LIMIT_EXCEEDED, `amm: ${key} needs ${n} bytes (have ${cap})`) : n;
 const isErrCode = (rc) => Number.isInteger(rc) && rc < 0 && rc >= -AMM_ERR_PROFILE_DISABLED;
 
 function u8Len(data, label) {
@@ -239,7 +239,7 @@ export class AlienMediaWasm {
   }
 
   _validateInput(data) {
-    return checkCap(u8Len(data, 'data'), this._inCap, 'input exceeds');
+    return checkCap(u8Len(data, 'data'), this._inCap);
   }
 
   _sliceSpan(ptr, len, label) {
@@ -324,7 +324,7 @@ export class AlienMediaWasm {
     const w = checkInt(width, 1, U32_MAX, 'width'), h = checkInt(height, 1, U32_MAX, 'height');
     const pfmt = checkInt(pixelFormat, 1, U32_MAX, 'pixelFormat'), dfmt = checkInt(dstFormat, 1, U32_MAX, 'dstFormat');
     const q = checkInt(quality, 0, 100, 'quality');
-    checkCap(n, this._inCap, 'pixels exceed');
+    checkCap(n, this._inCap);
     const lenB = this._stage(pixels, n, encodeWireLimits(limits));
     this._callExpect1('encode', (e) => e.amm_wasm_encode(
       this._inPtr, lenB, BigInt(w), BigInt(h), BigInt(pfmt), BigInt(dfmt), BigInt(q),
@@ -339,9 +339,9 @@ export class AlienMediaWasm {
     const ys = checkInt(yStride, 1, 67108864, 'yStride'), uvs = checkInt(uvStride, 1, 67108864, 'uvStride');
     const dw = checkInt(dstW, 1, 4096, 'dstW'), dh = checkInt(dstH, 1, 4096, 'dstH');
     const pid = checkInt(presetId, 0, 5, 'presetId'), fseed = checkInt(frameSeed, 0, 2147483647, 'frameSeed');
-    checkCap(n, this._inCap, 'nv21 exceeds');
+    checkCap(n, this._inCap);
     const dstBytes = dw * dh * 4;
-    checkCap(dstBytes, this._outCap, 'RGBA output exceeds');
+    checkCap(dstBytes, this._outCap, 'outCap');
     const lenB = this._stage(nv21, n);
     this._callExpect1('cameraGrade', (e) => e.amm_wasm_camera_grade(
       this._inPtr, lenB, BigInt(sw), BigInt(sh), BigInt(ys), BigInt(uvs),

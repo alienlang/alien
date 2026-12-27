@@ -67,6 +67,10 @@
   (field-put! AmmLimits auto_orient out 0 1)
   (return 1))
 
+;; Clamp the input budget to the native SDK's hard ceiling.
+(def- amm_s_effective_input_cap ((cap i64)) -> i64
+  (return (if (u< cap 67108864) cap 67108864)))
+
 ;; Validate AmmLimits (or apply defaults when len(lim)==0) and pack 56-byte LE wire buffer. Returns effective input cap min(max_input_bytes, 64 MiB) (>= 1) on success, or 0 on invalid limits.
 (def amm_s_load_pack_limits ((lim (slice u8)) (wire (slice u8 mut))) -> i64
   (if (< (len wire) 56) (return 0))
@@ -101,7 +105,7 @@
       (put-u64! wire 40 mi)
       (put-u32! wire 48 ao)
       (put-u32! wire 52 mo)
-      (return (if (u< mi 67108864) mi 67108864)))))
+      (return (call-leaf amm_s_effective_input_cap mi)))))
 
 ;; Validate input span (non-NULL, 1..256 MiB, <= eff_cap). Returns 0=OK, 1=INVALID_ARG, 3=LIMIT_EXCEEDED.
 (def amm_s_check_in_span ((in_addr i64) (in_len i64) (eff_cap i64)) -> i64
@@ -404,7 +408,7 @@
   "1amm: invalid camera grade argument
 1amm: invalid NV21 stride
 1amm: NV21 buffer length invalid
-3amm: out_rgba capacity too small
+3amm: out_cap for out_rgba is too small
 1amm: nv21 and out_rgba must not overlap")
 (const-bytes AMM_SIMPLE_ERRORS
   "1amm: overlapping arguments
@@ -479,15 +483,51 @@
   (if (= v 0) (return 0))
   (return (call-leaf amm_s_reject err AMM_ENCODE_ERRORS v)))
 
+(const-bytes AMM_NEED_PREFIX " (need ")
+(const-bytes AMM_HAVE_PREFIX " bytes, have ")
+
+;; Append a literal to a diagnostic once its complete suffix has been bounded.
+(def- amm_s_put_error_text ((err (slice u8 mut)) (p i64) (s (slice u8))) -> i64
+  (let ((i i64 0))
+    (while (< i (len s))
+      (put! err (+ p i) (at s i))
+      (set! i (+ i 1)))
+    (return (+ p i))))
+
+;; Add the required bytes and active cap to the native diagnostic when the whole suffix fits.
+(def- amm_s_reject_need ((err (slice u8 mut)) (rows (slice u8)) (v i64) (need i64) (cap i64)) -> i64
+  (let* ((rc i64 (call-leaf amm_s_reject err rows v))
+         (last i64 (- (len err) (+ (+ (len AMM_NEED_PREFIX) (len AMM_HAVE_PREFIX)) 26)))
+         (p i64 0))
+    ;; Reserve 12 bytes per number, the closing parenthesis, and NUL.
+    (if (or (slice-null? err) (< last 0)) (return rc))
+    (while (and (<= p last) (!= (at err p) 0))
+      (set! p (+ p 1)))
+    (if (> p last) (return rc))
+    (set! p (call-leaf amm_s_put_error_text err p AMM_NEED_PREFIX))
+    (set! p (call-leaf amm_s_put_i32 err p need))
+    (set! p (call-leaf amm_s_put_error_text err p AMM_HAVE_PREFIX))
+    (set! p (call-leaf amm_s_put_i32 err p cap))
+    (put! err p 41)
+    (put! err (+ p 1) 0)
+    (return rc)))
+
 ;; Preserve all outputs on overlap. Only plain decode initializes its image before other admission errors.
-(def- amm_s_image_status ((kind i64) (v i64) (out (slice u8 mut)) (err (slice u8 mut))) -> i64
+(def- amm_s_image_status ((kind i64) (v i64) (out (slice u8 mut)) (err (slice u8 mut))
+                          (args (ptr i64)) (wire (slice u8))) -> i64
   (if (and (= kind 2) (!= v 1)) (call-leaf amm_s_zero_struct out))
   (if (= v 0) (return 0))
+  (if (= v 5)
+    (return (call-leaf amm_s_reject_need err AMM_IMAGE_ERRORS v (ptr-load-i64 args 1)
+                      (call-leaf amm_s_effective_input_cap (load-u64 wire 40)))))
   (return (call-leaf amm_s_reject err AMM_IMAGE_ERRORS v)))
 
-;; The camera worker receives the exact required extent, not the caller's potentially much larger capacity.
-(def- amm_s_camera_status ((v i64) (err (slice u8 mut))) -> i64
+;; The camera worker receives the exact required extent, independent of caller capacity.
+(def- amm_s_camera_status ((v i64) (err (slice u8 mut)) (args (ptr i64))) -> i64
   (if (>= v 0) (return v))
+  (if (= v -4)
+    (return (call-leaf amm_s_reject_need err AMM_CAMERA_ERRORS 4 (shl (* (ptr-load-i64 args 6) (ptr-load-i64 args 7)) 2)
+                      (ptr-load-i64 args 11))))
   (return (call-leaf amm_s_reject err AMM_CAMERA_ERRORS (- 0 v))))
 
 ;; The second set of three rows carries EXIF-specific diagnostics for the same validation indices.
@@ -498,10 +538,10 @@
 (def- amm_s_admit ((kind i64) (args (ptr i64)) (lim (slice u8)) (wire (slice u8 mut))
                    (out (slice u8 mut)) (olen (slice u8 mut)) (err (slice u8 mut))) -> i64
   (if (!= (call-leaf amm_s_is_image kind) 0)
-    (return (call-leaf amm_s_image_status kind (call-leaf amm_s_validate_image_op args lim wire) out err)))
+    (return (call-leaf amm_s_image_status kind (call-leaf amm_s_validate_image_op args lim wire) out err args wire)))
   (if (= kind 3)
     (return (call-leaf amm_s_encode_status (call-leaf amm_s_validate_encode_args args lim wire) out olen err)))
-  (if (= kind 4) (return (call-leaf amm_s_camera_status (call-leaf amm_s_validate_camera_nv21 args) err)))
+  (if (= kind 4) (return (call-leaf amm_s_camera_status (call-leaf amm_s_validate_camera_nv21 args) err args)))
   (let ((v i64 (call-leaf amm_s_validate_simple_op (ptr-load-i64 args 0) (ptr-load-i64 args 1)
                         (ptr-load-i64 args 2) (len out) 67108864)))
     (if (and (= kind 1) (!= v 1)) (put! out 0 1))
