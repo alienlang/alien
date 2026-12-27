@@ -1,0 +1,1054 @@
+;;; tests/multi_target/win64_diff/gen_win64_programs.aln -- Seeded generator of small, valid, terminating
+;;; programs for the Linux against Windows differential driver next to it.
+;;; A seed and a mode ("stock" or "actor") give one whole program. Stock programs mix the things the two
+;;; platforms do differently: many mixed arguments, several return values, float and SIMD values kept live
+;;; across calls, deep recursion and large frames, closures, bignums, non-ASCII strings, exceptions through
+;;; several frames, garbage collection pressure, par-let, pmap and futures, number formatting and parsing,
+;;; and maps and vectors. Actor programs run spawns, links, monitors, timeouts, large messages and kills,
+;;; and they sort or count replies from different senders, so scheduling order never reaches the output. Replies
+;;; from one sender keep their order, because that order is guaranteed.
+;;; Main prints a line before any block runs, which tells a program that crashed from one that never started.
+;;; Every block prints exactly one line through xa-try in main, which means a block that fails on one
+;;; platform does not hide the blocks after it. Blocks are also the unit the driver shrinks by, so a
+;;; program can be rebuilt from any subset of its slots.
+
+(module gen_win64_programs
+  (import str :as s)
+  (export gen-program gen-program-ending gen-block-names gen-all-blocks gen-uncaught-p gen-random)
+
+  ;; ---- Deterministic randomness ----
+  ;; Randomness comes from the seed and an index, never from threaded state. That keeps each block
+  ;; independent of the blocks around it, so dropping a block does not change the others.
+
+  ;; Scramble a 31-bit value so that every output bit depends on every input bit. Callers reduce the result
+  ;; with fxmod, which reads the low bits, and those are the weak ones in a plain linear generator.
+  (def- mix ((x i64)) -> i64
+    (let* ((a (fxand (fx* (fxxor x (fxshr x 15)) 461845907) 2147483647))
+           (b (fxand (fx* (fxxor a (fxshr a 13)) 433494437) 2147483647)))
+      (fxxor b (fxshr b 16))))
+
+  ;; The k-th random value of a seed, in [0, 2^31).
+  (def gen-random ((seed i64) (k i64)) -> i64
+    (mix (fxand (fx+ (mix (fx+ 1 (fxmod seed 2147483646))) (fx* (fx+ k 1) 298632863)) 2147483647)))
+
+  ;; A random integer in [lo, hi], both ends included.
+  (def- ri ((seed i64) (k i64) (lo i64) (hi i64)) -> i64
+    (fx+ lo (fxmod (gen-random seed k) (fx+ 1 (fx- hi lo)))))
+
+  ;; A random element of a non-empty list of integers.
+  (def- pick-i ((seed i64) (k i64) (xs (list i64))) -> i64
+    (nth (fxmod (gen-random seed k) (len xs)) xs))
+
+  ;; A random element of a non-empty list of strings.
+  (def- pick-s ((seed i64) (k i64) (xs (list str))) -> str
+    (nth (fxmod (gen-random seed k) (len xs)) xs))
+
+  ;; ---- Small string builders ----
+
+  ;; Apply (token . value) replacements to a template, left to right.
+  (def- tpl ((text str) (pairs (list (pair str str)))) -> str
+    (if (null pairs) text (tpl (s/replace-all text (car (car pairs)) (cdr (car pairs))) (cdr pairs))))
+
+  ;; A template with the block prefix and its capitalized form already filled in.
+  (def- block-tpl ((pfx str) (text str) (pairs (list (pair str str)))) -> str
+    (tpl text (append (list (cons "@P" pfx) (cons "@Q" (cat "Q" (sub pfx 1 (len pfx))))) pairs)))
+
+  ;; The strings f makes for indices 0 through n-1.
+  (def- strs ((n i64) f) -> (list str)
+    (strs-loop 0 n f nil))
+
+  ;; Worker for strs, carrying the next index and the strings so far.
+  (def- strs-loop ((i i64) (n i64) f (acc (list str))) -> (list str)
+    (if (fx>= i n) (reverse acc) (strs-loop (fx+ i 1) n f (cons (f i) acc))))
+
+  ;; The integers f makes for indices 0 through n-1.
+  (def- ints ((n i64) f) -> (list i64)
+    (ints-loop 0 n f nil))
+
+  ;; Worker for ints, carrying the next index and the integers so far.
+  (def- ints-loop ((i i64) (n i64) f (acc (list i64))) -> (list i64)
+    (if (fx>= i n) (reverse acc) (ints-loop (fx+ i 1) n f (cons (f i) acc))))
+
+  ;; A decimal string of ndigits digits, the first of them non-zero, for bignum literals.
+  (def- digits ((seed i64) (k i64) (ndigits i64)) -> str
+    (string-join (strs ndigits
+                   (lambda ((i i64)) -> str
+                     (str (if (fx= i 0) (ri seed (fx+ k i) 1 9) (ri seed (fx+ k i) 0 9))))) ""))
+
+  ;; A float literal with a short mantissa and a wide range of exponents.
+  (def- float-lit ((seed i64) (k i64)) -> str
+    (cat (pick-s seed k (list "" "-")) (str (ri seed (fx+ k 1) 1 99999)) "." (str (ri seed (fx+ k 2) 0 999))
+         (pick-s seed (fx+ k 3) (list "" "e7" "e-7" "e100" "e-100" "e300" "e-300" "e22"))))
+
+  ;; The value of one lowercase hexadecimal digit.
+  (def- hex-val ((c i64)) -> i64
+    (if (fx<= c 57) (fx- c 48) (fx- c 87)))
+
+  ;; Worker for unhex, turning pairs of digits into bytes.
+  (def- unhex-loop ((text str) (i i64) sb) -> str
+    (if (fx>= i (len text))
+      (strbuf-to-str sb)
+      (unhex-loop text (fx+ i 2)
+                  (strbuf-push-byte! sb (fx+ (fx* 16 (hex-val (byte text i))) (hex-val (byte text (fx+ i 1))))))))
+
+  ;; The bytes a hexadecimal string spells. Alien string literals have no byte escapes, and this file
+  ;; stays ASCII, so non-ASCII payloads travel as hex and become real UTF-8 here.
+  (def- unhex ((text str)) -> str
+    (unhex-loop text 0 (strbuf-new 32)))
+
+  ;; Non-ASCII strings the unicode block draws from. The generated program carries real UTF-8 in its
+  ;; literals, so the reader gets exercised too.
+  (def- unicode-pool () -> (list str)
+    (list
+          (unhex "68c3a96c6c6f2077c3b6726c64") (unhex "cea9cebcceadceb3ceb1")
+          (unhex "e697a5e69cace8aa9ee6b58be8af95") (unhex "656d6f6a6920f09f9880f09f8e8920656e64")
+          (unhex "c3bc6ec3af63c3b664c3a920c39fc384c396c39c") (unhex "636166c3a9e280946e61c3af7665c2a07370616365")
+          (unhex "d09fd180d0b8d0b2d0b5d182") (unhex "6d6978313233c3a9e697a5f09f988078797a")))
+
+  ;; ---- Arguments and return values, where the arity itself is generated ----
+  ;; A type is 0 for i64, 1 for f64 and 2 for str.
+
+  ;; The Alien name of a generated argument type.
+  (def- type-name ((t i64)) -> str
+    (cond ((fx= t 0) "i64") ((fx= t 1) "f64") (t "str")))
+
+  ;; n argument types that always include an integer, a float and a string, rotated by the seed.
+  (def- arg-types ((seed i64) (b i64) (n i64)) -> (list i64)
+    (let* ((base (ints n (lambda ((i i64)) -> i64
+                           (if (fx< i 3) i (ri seed (fx+ b (fx* 3 i)) 0 2)))))
+           (at (ri seed (fx+ b 90) 0 (fx- n 1))))
+      (append (drop at base) (take at base))))
+
+  ;; The first n integers of xs, or all of xs when it is shorter.
+  (def- take ((n i64) (xs (list i64))) -> (list i64)
+    (if (or (fx<= n 0) (null xs)) nil (cons (car xs) (take (fx- n 1) (cdr xs)))))
+
+  ;; The integers of xs after the first n.
+  (def- drop ((n i64) (xs (list i64))) -> (list i64)
+    (if (or (fx<= n 0) (null xs)) xs (drop (fx- n 1) (cdr xs))))
+
+  ;; The generated name of argument i.
+  (def- arg-name ((i i64)) -> str (cat "a" (str i)))
+
+  ;; A weighted integer sum of the integer arguments, which changes if any stack slot is misplaced.
+  (def- int-sum ((types (list i64)) (i i64)) -> str
+    (cond
+      ((null types) "0")
+      ((fx= (car types) 0)
+       (cat "(+ (* " (str (fx+ i 2)) " " (arg-name i) ") " (int-sum (cdr types) (fx+ i 1)) ")"))
+      (t (int-sum (cdr types) (fx+ i 1)))))
+
+  ;; A weighted float sum of the float arguments. The weights are inexact on purpose, so the sum also
+  ;; notices floating point values that came back through the wrong register.
+  (def- float-sum ((types (list i64)) (i i64)) -> str
+    (cond
+      ((null types) "0.0")
+      ((fx= (car types) 1)
+       (cat "(f64+ (f64* " (str (fx+ i 2)) ".375 " (arg-name i) ") " (float-sum (cdr types) (fx+ i 1)) ")"))
+      (t (float-sum (cdr types) (fx+ i 1)))))
+
+  ;; The string arguments joined with a marker, so their order is visible.
+  (def- str-sum ((types (list i64)) (i i64)) -> str
+    (cond
+      ((null types) "\"\"")
+      ((fx= (car types) 2) (cat "(cat " (arg-name i) " \"|\" " (str-sum (cdr types) (fx+ i 1)) ")"))
+      (t (str-sum (cdr types) (fx+ i 1)))))
+
+  ;; How argument i changes on each recursive step. Strings stay put, since they would only grow.
+  (def- evolved ((t i64) (i i64)) -> str
+    (cond
+      ((fx= t 0) (cat "(+ " (arg-name i) " " (str (fx+ i 1)) ")"))
+      ((fx= t 1) (cat "(f64+ " (arg-name i) " 0.375)"))
+      (t (arg-name i))))
+
+  ;; A call expression producing argument i at the first call site, so arguments are themselves calls.
+  (def- first-arg ((pfx str) (t i64) (i i64)) -> str
+    (cond
+      ((fx= t 0) (cat "(" pfx "-hi n " (str i) ")"))
+      ((fx= t 1) (cat "(" pfx "-hf n " (str i) ")"))
+      (t (cat "(" pfx "-hs n " (str i) ")"))))
+
+  ;; Many mixed arguments, well past the four register slots Windows offers. The callee recurses, which
+  ;; stops the optimizer from folding the call away, and a tail call with ten arguments rides along.
+  (def- block-args ((seed i64) (b i64) (pfx str)) -> str
+    (let* ((n (ri seed b 7 14))
+           (types (arg-types seed b n))
+           (params (string-join (strs n (lambda ((i i64)) -> str
+                                          (cat "(" (arg-name i) " " (type-name (nth i types)) ")"))) " "))
+           (next (string-join (strs n (lambda ((i i64)) -> str (evolved (nth i types) i))) " "))
+           (first (string-join (strs n (lambda ((i i64)) -> str (first-arg pfx (nth i types) i))) " ")))
+      (block-tpl pfx
+        (cat "(def- @P-hi ((n i64) (i i64)) -> i64 (+ n (* i 7)))\n"
+             "(def- @P-hf ((n i64) (i i64)) -> f64 (f64/ (f64 (+ n (* i 13))) 7.0))\n"
+             "(def- @P-hs ((n i64) (i i64)) -> str (cat \"s\" (str (+ n i)) \"-e\"))\n"
+             "(def @P-f ((k i64) @A) -> str\n"
+             "  (if (<= k 0) (format-sexp (list @B (f64->bits @C) @D)) (@P-f (- k 1) @E)))\n"
+             "(def- @P-tail ((k i64) (a i64) (b f64) (c i64) (d f64) (e i64) (f f64) (g i64) (h f64) (i i64) (j str)) -> f64\n"
+             "  (if (<= k 0) (f64+ b (f64+ d (f64+ f (f64+ h (f64 (+ a (+ c (+ e (+ g (+ i (len j)))))))))))\n"
+             "    (@P-tail (- k 1) (+ a 1) (f64+ b 0.5) c d e f g h i j)))\n"
+             "(def @P-check ((n i64)) -> str (!try !actors)\n"
+             "  (format-sexp (list (@P-f @F @G) (f64->bits (@P-tail @H n 1.25 2 2.5 3 3.75 4 4.125 5 \"tail\")))))\n")
+        (list (cons "@A" params) (cons "@B" (int-sum types 0)) (cons "@C" (float-sum types 0))
+              (cons "@D" (str-sum types 0)) (cons "@E" next)
+              (cons "@F" (str (ri seed (fx+ b 50) 2 9))) (cons "@G" first)
+              (cons "@H" (str (ri seed (fx+ b 51) 500 20000)))))))
+
+  ;; One value of a multiple-value return, built from n and its position.
+  (def- mv-value ((t i64) (i i64)) -> str
+    (cond
+      ((fx= t 0) (cat "(+ n " (str (fx* 11 (fx+ i 1))) ")"))
+      ((fx= t 1) (cat "(f64/ (f64 (+ n " (str (fx* 17 (fx+ i 1))) ")) 6.0)"))
+      (t (cat "(cat \"v" (str i) "-\" (str n))"))))
+
+  ;; How a bound multiple value is reported. Floats go out as bits, since that catches a value that
+  ;; decimal formatting would round back into agreement.
+  (def- mv-shown ((t i64) (i i64)) -> str
+    (if (fx= t 1) (cat "(f64->bits v" (str i) ")") (cat "v" (str i))))
+
+  ;; Several return values of mixed types, produced by a recursive function and bound twice.
+  (def- block-mv ((seed i64) (b i64) (pfx str)) -> str
+    (let* ((n (ri seed b 2 6))
+           (types (if (fx< n 3)
+                    (ints n (lambda ((i i64)) -> i64 (ri seed (fx+ b i) 0 2)))
+                    (arg-types seed b n))))
+      (block-tpl pfx
+        (cat "(def @P-mv ((k i64) (n i64)) -> (values @A)\n"
+             "  (if (<= k 0) (values @B) (@P-mv (- k 1) (+ n 3))))\n"
+             "(def- @P-once ((n i64)) -> str\n"
+             "  (bind (@C) (@P-mv @D n) (format-sexp (list @E))))\n"
+             "(def @P-check ((n i64)) -> str (!try !actors)\n"
+             "  (format-sexp (list (@P-once n) (@P-once (+ n @F)))))\n")
+        (list (cons "@A" (string-join (strs n (lambda ((i i64)) -> str (type-name (nth i types)))) " "))
+              (cons "@B" (string-join (strs n (lambda ((i i64)) -> str (mv-value (nth i types) i))) " "))
+              (cons "@C" (string-join (strs n (lambda ((i i64)) -> str
+                                                (cat "(v" (str i) " " (type-name (nth i types)) ")"))) " "))
+              (cons "@D" (str (ri seed (fx+ b 40) 1 40)))
+              (cons "@E" (string-join (strs n (lambda ((i i64)) -> str (mv-shown (nth i types) i))) " "))
+              (cons "@F" (str (ri seed (fx+ b 41) 5 500)))))))
+
+  ;; ---- Stock templates ----
+
+  ;; Float locals and vectors kept across a recursive clobbering call. Windows makes xmm6 through xmm15
+  ;; nonvolatile and gives the allocator fewer registers, so this is the block most likely to differ. All twelve
+  ;; floats are read after the call, two more than there are nonvolatile registers, so some have to spill.
+  (def- block-live ((seed i64) (b i64) (pfx str)) -> str
+    (block-tpl pfx
+      (cat "(def @P-clob ((k i64) (x f64)) -> f64\n"
+           "  (if (<= k 0) x\n"
+           "    (let* ((junk (list (gg-tile \"clobber-\" 300) (gg-ilist 60 k) (vec k k k k k)))\n"
+           "           (v (f64-vec-from-list (gg-flist @A k))))\n"
+           "      (f64+ (f64-vec-dot v v) (f64+ (f64 (len (car junk))) (@P-clob (- k 1) (f64+ x 1.5)))))))\n"
+           "(def- @P-round ((n i64) (k i64)) -> f64\n"
+           "  (let* ((f0 (f64/ (f64 (+ n k)) 3.0)) (f1 (f64+ f0 1.375)) (f2 (f64* f1 2.5)) (f3 (f64- f2 0.625))\n"
+           "         (f4 (f64/ f3 1.75)) (f5 (f64+ f4 9.125)) (f6 (f64* f5 0.875)) (f7 (f64- f6 3.5))\n"
+           "         (f8 (f64/ f7 2.25)) (f9 (f64+ f8 5.5)) (f10 (f64* f9 1.625)) (f11 (f64- f10 7.75))\n"
+           "         (va (f64-vec-from-list (gg-flist @B (+ n k)))) (vb (f64-vec-scale va 1.5))\n"
+           "         (s (gg-tile \"live-string-\" @C)) (lst (gg-ilist @D k))\n"
+           "         (c (@P-clob @E 0.25)))\n"
+           "    (f64+ (f64+ c (f64+ (f64-vec-dot va vb) (f64 (+ (len s) (len lst)))))\n"
+           "          (f64+ (f64- (f64+ f0 (f64* 2.0 (f64+ f1 (f64* 3.0 (f64+ f2 (f64* 4.0 f3))))))\n"
+           "                      (f64+ f4 (f64* 5.0 (f64+ f5 (f64* 6.0 (f64+ f6 (f64* 7.0 f7)))))))\n"
+           "                (f64+ f8 (f64* 8.0 (f64+ f9 (f64* 9.0 (f64+ f10 (f64* 11.0 f11))))))))))\n"
+           "(def- @P-loop ((n i64) (k i64) (acc f64)) -> f64\n"
+           "  (if (<= k 0) acc (@P-loop n (- k 1) (f64+ acc (@P-round n k)))))\n"
+           "(def @P-check ((n i64)) -> str (!try !actors)\n"
+           "  (format-sexp (list (f64->bits (@P-loop n @F 0.0)) (f64->bits (@P-round n 3)))))\n")
+      (list (cons "@A" (str (pick-i seed b (list 9 17 33 65))))
+            (cons "@B" (str (pick-i seed (fx+ b 1) (list 5 8 9 16 17 31 33 64 65 129))))
+            (cons "@C" (str (ri seed (fx+ b 2) 50 900))) (cons "@D" (str (ri seed (fx+ b 3) 10 200)))
+            (cons "@E" (str (ri seed (fx+ b 4) 3 30))) (cons "@F" (str (ri seed (fx+ b 5) 2 25))))))
+
+  ;; Packed vectors at lengths that straddle SIMD lanes, including empty and one past a power of two.
+  (def- block-vecs ((seed i64) (b i64) (pfx str)) -> str
+    (block-tpl pfx
+      (cat "(def @P-check ((n i64)) -> str (!try !actors)\n"
+           "  (let* ((a (f64-vec-from-list (gg-flist @A n))) (c (f64-vec-from-list (gg-flist @A (+ n 5))))\n"
+           "         (ia (i64-vec-from-list (gg-ilist @B n))) (i32a (i32-vec-from-list (gg-ilist @B (+ n 2))))\n"
+           "         (u8a (u8-vec-from-list (gg-blist @C n))) (f32a (f32-vec-from-list (gg-flist @C n)))\n"
+           "         (mask (i32-vec-mask-range (i32-vec-from-list (gg-ilist 17 5)) 0 17 5 5))\n"
+           "         (seventeen (f64-vec-from-list (gg-flist 17 n))))\n"
+           "    (format-sexp\n"
+           "      (list (f64->bits (f64-vec-dot a c)) (f64->bits (f64-vec-sum (f64-vec-add a c)))\n"
+           "            (f64->bits (f64-vec-sum (f64-vec-mul a c))) (f64->bits (f64-vec-sum (f64-vec-axpy @D a c)))\n"
+           "            (f64->bits (f64-vec-sum (f64-vec-mul-add1 a c 0.5))) (f64->bits (gg-fref a @E))\n"
+           "            (f64-vec-len a) (i64-vec-sum ia) (gg-iref ia @E) (i32-vec-sum i32a) (i32-vec-dot i32a i32a)\n"
+           "            (u8-vec-sum u8a) (u8-vec-find u8a @F 0) (f64->bits (f32-vec-sum f32a))\n"
+           "            (f64->bits (f32-vec-dot f32a f32a))\n"
+           "            (u8-vec-len (f64-vec-mask-filter seventeen mask 0 0 -2.0 9.0))\n"
+           "            (u8-vec-len (f64-vec-mask-filter seventeen mask 0 1 0.0 9.0))\n"
+           "            (f64->bits (f64-vec-sum (f64-vec-set (f64-vec-make @G 1.5) 0 @D)))))))\n")
+      (list (cons "@A" (str (pick-i seed b (list 0 1 3 7 8 9 15 16 17 31 33 63 65 127 129 255 257))))
+            (cons "@B" (str (pick-i seed (fx+ b 1) (list 1 4 7 8 9 16 17 32 33 100 128 129))))
+            (cons "@C" (str (pick-i seed (fx+ b 2) (list 3 8 9 15 16 17 31 32 33 64 65 200))))
+            (cons "@D" (float-lit seed (fx+ b 3))) (cons "@E" (str (ri seed (fx+ b 8) 0 300)))
+            (cons "@F" (str (ri seed (fx+ b 9) 0 255))) (cons "@G" (str (ri seed (fx+ b 10) 1 200))))))
+
+  ;; Non-tail recursion deep enough to need stack probing, mutual tail calls, and branching recursion.
+  (def- block-recursion ((seed i64) (b i64) (pfx str)) -> str
+    (block-tpl pfx
+      (cat "(def- @P-deep ((k i64) (a i64) (c i64) (d i64)) -> i64\n"
+           "  (if (<= k 0) (+ a (+ c d))\n"
+           "    (let ((s (gg-tile \"frame-\" @A)))\n"
+           "      (+ (@P-deep (- k 1) (+ a 1) c d) (+ (len s) (+ c d))))))\n"
+           "(def- @P-even ((k i64) (acc i64)) -> i64 (if (<= k 0) acc (@P-odd (- k 1) (+ acc 1))))\n"
+           "(def- @P-odd ((k i64) (acc i64)) -> i64 (if (<= k 0) (+ acc 1000) (@P-even (- k 1) (+ acc 2))))\n"
+           "(def- @P-tree ((k i64) (n i64)) -> i64\n"
+           "  (if (<= k 0) n (+ (@P-tree (- k 1) (+ n 1)) (@P-tree (- k 1) (+ n 3)))))\n"
+           "(def- @P-ack ((m i64) (n i64)) -> i64\n"
+           "  (cond ((= m 0) (+ n 1)) ((= n 0) (@P-ack (- m 1) 1)) (t (@P-ack (- m 1) (@P-ack m (- n 1))))))\n"
+           "(def @P-check ((n i64)) -> str (!try !actors)\n"
+           "  (format-sexp (list (@P-deep @B n @C @D) (@P-even @E 0) (@P-tree @F n) (@P-ack 3 @G))))\n")
+      (list (cons "@A" (str (pick-i seed b (list 8 40 200 1000))))
+            (cons "@B" (str (pick-i seed (fx+ b 1) (list 200 1000 3000 6000))))
+            (cons "@C" (str (ri seed (fx+ b 2) 1 20))) (cons "@D" (str (ri seed (fx+ b 3) 1 20)))
+            (cons "@E" (str (ri seed (fx+ b 4) 10000 300000))) (cons "@F" (str (ri seed (fx+ b 5) 10 17)))
+            (cons "@G" (str (ri seed (fx+ b 6) 2 6))))))
+
+  ;; A large frame: two dozen locals of three kinds, all of them used after a recursive call.
+  (def- block-frame ((seed i64) (b i64) (pfx str)) -> str
+    (let* ((n (ri seed b 18 42))
+           (binds (string-join
+                    (strs n (lambda ((i i64)) -> str
+                              (cond
+                                ((fx= (fxmod i 3) 0) (cat "(x" (str i) " (+ n (+ k " (str (fx* i 7)) ")))"))
+                                ((fx= (fxmod i 3) 1) (cat "(x" (str i) " (f64/ (f64 (+ n " (str i) ")) 3.0))"))
+                                (t (cat "(x" (str i) " (gg-tile \"local-\" " (str (fx+ 10 (fx* i 3))) "))"))))) " "))
+           (use (string-join
+                  (strs n (lambda ((i i64)) -> str
+                            (cond
+                              ((fx= (fxmod i 3) 0) (cat "x" (str i)))
+                              ((fx= (fxmod i 3) 1) (cat "(f64->int (f64* x" (str i) " 1000.0))"))
+                              (t (cat "(len x" (str i) ")"))))) " ")))
+      (block-tpl pfx
+        (cat "(def- @P-down ((n i64) (k i64)) -> i64\n"
+             "  (let* (@A (below (if (<= k 0) 0 (@P-down n (- k 1)))))\n"
+             "    (+ below (+ @B))))\n"
+             "(def @P-check ((n i64)) -> str (!try !actors)\n"
+             "  (format-sexp (list (@P-down n @C) (@P-down (+ n 1) 3))))\n")
+        (list (cons "@A" binds) (cons "@B" use)
+              (cons "@C" (str (pick-i seed (fx+ b 1) (list 20 100 400 900))))))))
+
+  ;; Closures that capture a lot, closures with many arguments, and higher-order calls both ways.
+  (def- block-closures ((seed i64) (b i64) (pfx str)) -> str
+    (block-tpl pfx
+      (cat "(def- @P-map ((f (fn (i64) i64)) (xs (list i64))) -> (list i64)\n"
+           "  (if (null xs) nil (cons (f (car xs)) (@P-map f (cdr xs)))))\n"
+           "(def- @P-fold ((f (fn (i64 i64) i64)) (acc i64) (xs (list i64))) -> i64\n"
+           "  (if (null xs) acc (@P-fold f (f acc (car xs)) (cdr xs))))\n"
+           "(def- @P-maker ((n i64) (a i64) (c f64) (d str) (e i64) (g f64) (h str)) -> (fn (i64 f64 i64 f64 i64 f64) str)\n"
+           "  (lambda ((p i64) (q f64) (r i64) (s f64) (t i64) (u f64)) -> str\n"
+           "    (format-sexp (list (+ n (+ a (+ e (+ p (+ r t))))) (f64->bits (f64+ c (f64+ g (f64+ q (f64+ s u)))))\n"
+           "                       (cat d h)))))\n"
+           "(def- @P-compose ((f (fn (i64) i64)) (g (fn (i64) i64))) -> (fn (i64) i64)\n"
+           "  (lambda ((x i64)) -> i64 (f (g x))))\n"
+           "(def @P-check ((n i64)) -> str (!try !actors)\n"
+           "  (let* ((k1 @A) (k2 @B) (s (gg-tile \"captured-\" @C)) (lst (gg-ilist @D n))\n"
+           "         (step (lambda ((x i64)) -> i64 (+ (* x k1) (+ k2 (len s)))))\n"
+           "         (twice (@P-compose step step)) (big (@P-maker n k1 1.5 \"left-\" k2 2.25 \"right\")))\n"
+           "    (format-sexp (list (@P-map step (gg-ilist 8 n)) (@P-fold (lambda ((x i64) (y i64)) -> i64 (+ x (* y 3))) 0 lst)\n"
+           "                       (twice n) (funcall step n) (apply step (list (+ n 2)))\n"
+           "                       (big 1 0.5 2 1.5 3 2.5) (funcall big 4 3.5 5 4.5 6 5.5)\n"
+           "                       ((lambda ((x i64) (y i64) (z i64)) -> i64 (+ x (+ y (+ z k1)))) n k2 5)))))\n")
+      (list (cons "@A" (str (ri seed b 2 19))) (cons "@B" (str (ri seed (fx+ b 1) 1 500)))
+            (cons "@C" (str (ri seed (fx+ b 2) 20 600))) (cons "@D" (str (ri seed (fx+ b 3) 10 400))))))
+
+  ;; Exact integers far past the fixnum range, with signed division and a factorial.
+  (def- block-bignum ((seed i64) (b i64) (pfx str)) -> str
+    (block-tpl pfx
+      (cat "(def- @P-fact ((k i64) (acc int)) -> int (if (<= k 1) acc (@P-fact (- k 1) (* acc k))))\n"
+           "(def- @P-pow ((x int) (k i64) (acc int)) -> int (if (<= k 0) acc (@P-pow x (- k 1) (* acc x))))\n"
+           "(def @P-check ((n i64)) -> str (!try !actors)\n"
+           "  (let* ((a (+ @A n)) (c @B) (d (- 0 @C)))\n"
+           "    (format-sexp (list (* a c) (/ a @D) (mod a @D) (/ d @E) (mod d @E) (- a c) (< d a) (= (* a c) (* c a))\n"
+           "                       (@P-fact @F 1) (@P-pow @G @H 1) (str (* a a)) (string-to-number (str a))\n"
+           "                       (parse-lisp (str c)) (+ (* a @I) (u64 (* a 2654435761))) (u64-mulhi a c)))))\n")
+      (list (cons "@A" (digits seed b (ri seed (fx+ b 60) 19 38)))
+            (cons "@B" (digits seed (fx+ b 100) (ri seed (fx+ b 61) 18 30)))
+            (cons "@C" (digits seed (fx+ b 200) (ri seed (fx+ b 62) 19 25)))
+            (cons "@D" (digits seed (fx+ b 300) (ri seed (fx+ b 63) 5 12)))
+            (cons "@E" (str (ri seed (fx+ b 64) 3 99991))) (cons "@F" (str (ri seed (fx+ b 65) 20 80)))
+            (cons "@G" (str (ri seed (fx+ b 66) 2 999))) (cons "@H" (str (ri seed (fx+ b 67) 10 90)))
+            (cons "@I" (str (ri seed (fx+ b 68) 2 9999))))))
+
+  ;; Non-ASCII strings: byte lengths, searches, case folding, joining and printing them back out.
+  (def- block-unicode ((seed i64) (b i64) (pfx str)) -> str
+    (block-tpl pfx
+      (cat "(def @P-check ((n i64)) -> str (!try !actors)\n"
+           "  (let* ((a \"@A\") (c \"@B\") (d \"@C\") (joined (cat a \" / \" c \" / \" d))\n"
+           "         (big (gg-tile a @D)))\n"
+           "    (format-sexp (list a c d (len a) (len c) (len d) (gg-bs a) (gg-bs joined) (gg-bs big) (len big)\n"
+           "                       (string-find joined c 0) (string-find joined \"absent-xyz\" 0)\n"
+           "                       (string-downcase joined) (bytes-find-non-ascii joined 0)\n"
+           "                       (string-join (list a c d) \",\") (sub joined 0 (len a))\n"
+           "                       (parse-lisp (cat \"(\\\"\" a \"\\\" \" (str n) \")\"))\n"
+           "                       (bytes-xxh64 joined 0 (len joined) n) (bytes-crc32c big 0 (len big))))))\n")
+      (list (cons "@A" (pick-s seed b (unicode-pool))) (cons "@B" (pick-s seed (fx+ b 1) (unicode-pool)))
+            (cons "@C" (pick-s seed (fx+ b 2) (unicode-pool))) (cons "@D" (str (ri seed (fx+ b 3) 100 4000))))))
+
+  ;; Exceptions raised several frames down, plus defer, unwind-protect, catch-return and runtime traps.
+  ;; Error messages are part of the output, since the two platforms ought to word them the same way.
+  (def- block-exceptions ((seed i64) (b i64) (pfx str)) -> str
+    (block-tpl pfx
+      (cat "(def- @P-boom ((k i64) (n i64)) -> i64 !try\n"
+           "  (if (<= k 0) (error \"boom\" n (list n (+ n 1)))\n"
+           "    (+ 1 (@P-boom (- k 1) n))))\n"
+           "(def- @P-thru ((k i64) (n i64) (f (fn (i64) i64 !try))) -> i64 !try\n"
+           "  (if (<= k 0) (f n) (+ 2 (@P-thru (- k 1) n f))))\n"
+           "(def- @P-cleanup ((n i64)) -> i64 !try (defer (error \"cleanup\" n)) (error \"first\" n))\n"
+           "(def- @P-deferred ((n i64)) -> i64 !try\n"
+           "  (defer (progn 1)) (unwind-protect (+ n @A) (progn 2)))\n"
+           "(def- @P-escape ((k i64) (n i64)) -> i64 !try\n"
+           "  (catch-return (if (<= k 0) (return-val (+ n @B)) (+ 1 (@P-escape-inner k n)))))\n"
+           "(def- @P-escape-inner ((k i64) (n i64)) -> i64 !try\n"
+           "  (if (<= k 0) (return-val (+ n @C)) (+ 1 (@P-escape-inner (- k 1) n))))\n"
+           "(def- @P-car (x) (car x))\n"
+           "(def @P-check ((n i64)) -> str (!try !actors)\n"
+           "  (let ((z (- n n)) (v (vec 1 2 3)))\n"
+           "    (format-sexp\n"
+           "      (list (xa-try (lambda () (@P-boom @D n)))\n"
+           "            (xa-try (lambda () (@P-thru @E n (lambda ((m i64)) -> i64 !try (@P-boom 4 m)))))\n"
+           "            (xa-try (lambda () (@P-cleanup n))) (@P-deferred n) (@P-escape @F n)\n"
+           "            (xa-try (lambda () (xa-try (lambda () (@P-boom 3 n)))))\n"
+           "            (xa-try (lambda () (/ 1 z))) (xa-try (lambda () (mod 5 z)))\n"
+           "            (xa-try (lambda () (vec-ref v (+ @G n)))) (xa-try (lambda () (@P-car n)))\n"
+           "            (xa-try (lambda () (byte \"ab\" (+ @G n))))\n"
+           "            (xa-try (lambda () (pvec-ref (pvec-empty) 3)))\n"
+           "            (xa-try (lambda () (parse-lisp \"(1 2\")))))))\n")
+      (list (cons "@A" (str (ri seed b 1 500))) (cons "@B" (str (ri seed (fx+ b 1) 1 500)))
+            (cons "@C" (str (ri seed (fx+ b 2) 1 500))) (cons "@D" (str (pick-i seed (fx+ b 3) (list 3 30 300 3000))))
+            (cons "@E" (str (ri seed (fx+ b 4) 2 200))) (cons "@F" (str (ri seed (fx+ b 5) 2 500)))
+            (cons "@G" (str (ri seed (fx+ b 6) 10 100))))))
+
+  ;; Allocation churn with some of it kept live. The driver builds programs holding this block with a
+  ;; 64 KiB nursery, so collections happen constantly and roots have to survive them.
+  (def- block-gc ((seed i64) (b i64) (pfx str)) -> str
+    (block-tpl pfx
+      (cat "(def- @P-nested ((k i64) acc) (if (<= k 0) acc (@P-nested (- k 1) (list acc k (gg-tile \"n-\" 40)))))\n"
+           "(def- @P-churn ((k i64) live (acc i64)) -> (list any)\n"
+           "  (if (<= k 0) (list live acc)\n"
+           "    (let* ((junk (list (gg-tile \"churn-string-\" @A) (gg-ilist @B k) (vec k (gg-tile \"v-\" 60) k k)\n"
+           "                       (put (put (make-map) \"k\" k) \"j\" (+ k 1)) (f64-vec-from-list (gg-flist 17 k))))\n"
+           "           (keep (if (= (mod k @C) 0) (cons (list k (len (car junk)) (gg-tile \"kept-\" @D)) live) live)))\n"
+           "      (@P-churn (- k 1) keep (+ acc (+ (len (car junk)) (len (nth 1 junk))))))))\n"
+           "(def @P-check ((n i64)) -> str (!try !actors)\n"
+           "  (let* ((r (@P-churn @E nil n)) (live (car r)) (deep (@P-nested @F n)))\n"
+           "    (format-sexp (list (len live) (nth 1 r) (car live) (equal deep (@P-nested @F n))\n"
+           "                       (len (gg-tile \"big-buffer-\" @G)) (@P-churn 20 nil 0)))))\n")
+      (list (cons "@A" (str (pick-i seed b (list 60 300 1500 5000))))
+            (cons "@B" (str (ri seed (fx+ b 1) 10 200))) (cons "@C" (str (ri seed (fx+ b 2) 7 97)))
+            (cons "@D" (str (ri seed (fx+ b 3) 20 400))) (cons "@E" (str (pick-i seed (fx+ b 4) (list 400 2000 8000 30000))))
+            (cons "@F" (str (ri seed (fx+ b 5) 50 300))) (cons "@G" (str (pick-i seed (fx+ b 6) (list 4097 65536 200000)))))))
+
+  ;; Structured parallelism. Work items allocate, so a worker thread needs a real heap of its own.
+  (def- block-par ((seed i64) (b i64) (pfx str)) -> str
+    (block-tpl pfx
+      (cat "(def- @P-work ((x i64)) -> i64\n"
+           "  (let* ((s (gg-tile \"task-\" @A)) (lst (gg-ilist @B x)))\n"
+           "    (+ (* x x) (+ (len s) (len lst)))))\n"
+           "(def- @P-fwork ((x i64)) -> f64 (f64-vec-dot (f64-vec-from-list (gg-flist @C x)) (f64-vec-from-list (gg-flist @C (+ x 1)))))\n"
+           "(def @P-check ((n i64)) -> str (!try !actors)\n"
+           "  (let* ((f1 (future (@P-work (+ n 1)))) (f2 (future (@P-fwork n))) (f3 (future (gg-ilist @D n)))\n"
+           "         (pm (pmap @P-work (gg-ilist @E n)))\n"
+           "         (pv (pmap-vec @P-work (apply vec (gg-ilist @F n))))\n"
+           "         (pf (pfold @P-work (lambda ((x i64) (y i64)) -> i64 (+ x y)) 0 (gg-ilist @G n))))\n"
+           "    (par-let ((a (@P-work (+ n 2))) (c (@P-fwork (+ n 3)))\n"
+           "              (d (par-let ((p (@P-work (+ n 4))) (q (@P-work (+ n 5)))) (+ p q))))\n"
+           "      (format-sexp (list a (f64->bits c) d (force f1) (f64->bits (force f2)) (len (force f3))\n"
+           "                         pm (len pv) (at pv 0) (at pv (- (len pv) 1)) pf)))))\n")
+      (list (cons "@A" (str (ri seed b 50 800))) (cons "@B" (str (ri seed (fx+ b 1) 10 150)))
+            (cons "@C" (str (pick-i seed (fx+ b 2) (list 17 65 200)))) (cons "@D" (str (ri seed (fx+ b 3) 50 900)))
+            (cons "@E" (str (pick-i seed (fx+ b 4) (list 4 16 64 120))))
+            (cons "@F" (str (pick-i seed (fx+ b 5) (list 8 200 3000))))
+            (cons "@G" (str (pick-i seed (fx+ b 6) (list 8 200 3000)))))))
+
+  ;; Formatting and parsing numbers, with the awkward floats included and a round trip back to bits.
+  (def- block-numfmt ((seed i64) (b i64) (pfx str)) -> str
+    (let ((lits (string-join (strs 6 (lambda ((i i64)) -> str (cat "\"" (float-lit seed (fx+ b (fx* 10 i))) "\""))) " ")))
+      (block-tpl pfx
+        (cat "(def- @P-round ((xs (list str))) -> (list any)\n"
+             "  (if (null xs) nil\n"
+             "    (let* ((x (f64 (car xs))) (text (f64->str x)))\n"
+             "      (cons (list text (f64->bits x) (f64->bits (f64 text))) (@P-round (cdr xs))))))\n"
+             "(def @P-check ((n i64)) -> str (!try !actors)\n"
+             "  (let* ((odd (list \"0.1\" \"-0.0\" \"inf\" \"-inf\" \"nan\" \"5e-324\" \"1.7976931348623157e308\"\n"
+             "                    \"2.2250738585072014e-308\" \"0.30000000000000004\" \"1e23\"))\n"
+             "         (x (f64/ (f64 n) @B)))\n"
+             "    (format-sexp (list (@P-round (list @A)) (@P-round odd)\n"
+             "                       (f64->bits (f64sqrt x)) (f64->bits (f64-floor x)) (f64->bits (f64-ceil x))\n"
+             "                       (f64->bits (f64-trunc x)) (f64->bits (f32-round x)) (f64->f32-bits x)\n"
+             "                       (parse-lisp \"(1 2.5 -0.0 1.5e300 \\\"s\\\" sym #(1 2) (a . b))\")\n"
+             "                       (format-sexp (list 0.1 -0.0 \"text\" 'sym (vec 1 2.5)))\n"
+             "                       (string-to-number \"-12345678901234567890\") (str (+ n @C))))))\n")
+        (list (cons "@A" lits) (cons "@B" (cat (str (ri seed (fx+ b 80) 3 97)) ".0"))
+              (cons "@C" (digits seed (fx+ b 100) 22))))))
+
+  ;; Maps with string and integer keys, persistent vectors, and flat vectors. Map output goes through
+  ;; map-keys, because traversal order is allowed to depend on the process.
+  (def- block-maps ((seed i64) (b i64) (pfx str)) -> str
+    (block-tpl pfx
+      (cat "(def- @P-build ((k i64) (m (map str i64))) -> (map str i64)\n"
+           "  (if (<= k 0) m (@P-build (- k 1) (put m (cat \"key-\" (str (mod (* k @A) @B))) (* k 3)))))\n"
+           "(def- @P-ibuild ((k i64) (m (map i64 str))) -> (map i64 str)\n"
+           "  (if (<= k 0) m (@P-ibuild (- k 1) (put m (* k @C) (cat \"v\" (str k))))))\n"
+           "(def- @P-pv ((k i64) pv) (if (<= k 0) pv (@P-pv (- k 1) (pvec-push pv (* k 7)))))\n"
+           "(def- @P-sum-keys ((m (map str i64)) (ks (list str)) (acc i64)) -> i64\n"
+           "  (if (null ks) acc (@P-sum-keys m (cdr ks) (+ acc (get m (car ks))))))\n"
+           "(def @P-check ((n i64)) -> str (!try !actors)\n"
+           "  (let* ((m (@P-build @D (make-map))) (ks (map-keys m)) (im (@P-ibuild @E (make-map)))\n"
+           "         (pv (pvec-set (@P-pv @F (pvec-empty)) 2 (+ n 999)))\n"
+           "         (v (vec-set (apply vec (gg-ilist @G n)) 1 n))\n"
+           "         (m2 (del (put m \"added\" n) (car ks))))\n"
+           "    (format-sexp (list (len m) (len ks) (car ks) (@P-sum-keys m ks 0) (has m \"added\") (get m2 \"added\")\n"
+           "                       (len m2) (len (map-merge m m2)) (map-keys im) (get im @C)\n"
+           "                       (pvec-len pv) (pvec-ref pv 2) (pvec-ref pv (- (pvec-len pv) 1)) (pvec-get-or pv 9999 -1)\n"
+           "                       (len v) (at v 1) (at v -1) (vec-append (vec 1 2) (vec 3 n))\n"
+           "                       (vec-sub v 0 3) (gg-sort (gg-ilist 20 n)) (reverse (gg-ilist 7 n))))))\n")
+      (list (cons "@A" (str (pick-i seed b (list 7 13 37 101)))) (cons "@B" (str (ri seed (fx+ b 1) 20 400)))
+            (cons "@C" (str (pick-i seed (fx+ b 2) (list 3 7 11)))) (cons "@D" (str (ri seed (fx+ b 3) 50 900)))
+            (cons "@E" (str (ri seed (fx+ b 4) 5 40))) (cons "@F" (str (pick-i seed (fx+ b 5) (list 10 33 100 500))))
+            (cons "@G" (str (ri seed (fx+ b 6) 5 200))))))
+
+  ;; Structs carrying floats across calls, an algebraic data type, and variadic apply.
+  (def- block-dynamic ((seed i64) (b i64) (pfx str)) -> str
+    (block-tpl pfx
+      (cat "(struct @Q-Pt (x f64) (y f64) (n i64) (s str) (z f64))\n"
+           "(data @Q-Shape (@Q-Dot (at i64)) (@Q-Box (w i64) (h f64) (label str)) (@Q-None))\n"
+           "(def- @P-mk ((n i64) (k i64)) -> @Q-Pt\n"
+           "  (if (<= k 0) (make-@Q-Pt (f64/ (f64 n) 3.0) 1.375 n \"pt-e\" 9.625) (@P-mk (+ n 2) (- k 1))))\n"
+           "(def- @P-area ((sh @Q-Shape)) -> str\n"
+           "  (match sh ((@Q-Dot a) (str a)) ((@Q-Box w h label) (cat label \":\" (f64->str (f64* (f64 w) h))))\n"
+           "            ((@Q-None) \"none\")))\n"
+           "(def- @P-shapes ((k i64) (n i64)) -> (list str)\n"
+           "  (if (<= k 0) nil\n"
+           "    (cons (@P-area (cond ((= (mod k 3) 0) (@Q-Dot (+ n k)))\n"
+           "                         ((= (mod k 3) 1) (@Q-Box k (f64/ (f64 n) 4.0) \"box\"))\n"
+           "                         (t (@Q-None))))\n"
+           "          (@P-shapes (- k 1) n))))\n"
+           "(def @P-check ((n i64)) -> str (!try !actors)\n"
+           "  (let* ((p (@P-mk n @A)) (ints (gg-ilist @B n)))\n"
+           "    (format-sexp (list (f64->bits (@Q-Pt-x p)) (f64->bits (@Q-Pt-y p)) (@Q-Pt-n p) (@Q-Pt-s p)\n"
+           "                       (f64->bits (@Q-Pt-z p)) (@P-shapes @C n)\n"
+           "                       (apply + ints) (len (apply vec ints)) (len (apply cat (list \"a\" \"bb\" \"ccc\" (str n))))\n"
+           "                       (apply list ints) (funcall (lambda ((x i64) (y i64) (z i64) (w i64) (u i64)) -> i64\n"
+           "                                                    (+ x (+ y (+ z (+ w u))))) n 1 2 3 4)))))\n")
+      (list (cons "@A" (str (ri seed b 1 200))) (cons "@B" (str (ri seed (fx+ b 1) 10 300)))
+            (cons "@C" (str (ri seed (fx+ b 2) 4 20))))))
+
+  ;; Byte scanners over long strings. These are the AVX2 kernels that have already broken once on
+  ;; Windows, because the allocator there has fewer vector registers to hand out.
+  (def- block-strings ((seed i64) (b i64) (pfx str)) -> str
+    (block-tpl pfx
+      (cat "(def @P-check ((n i64)) -> str (!try !actors)\n"
+           "  (let* ((ws (cat (gg-tile \" \\t\\n\" @A) \"x\")) (atom (cat (gg-tile \"abcdefgh0123\" @B) \"(\"))\n"
+           "         (html (cat (gg-tile \"plain-text-\" @C) \"<tag>\")) (js (cat (gg-tile \"{\\\"k\\\": 123, \" @D) \"}\"))\n"
+           "         (uni (cat (gg-tile \"ascii-only-\" @E) \"@U\")))\n"
+           "    (format-sexp (list (bytes-skip-ws ws 0) (bytes-scan-atom atom 0) (bytes-find-html-special html 0)\n"
+           "                       (bytes-find-byte html 0 60) (bytes-find-byte html 0 126) (bytes-find-non-ascii uni 0)\n"
+           "                       (bytes-skip-json-ws js 0 (len js)) (bytes-find-json-special js 1 (len js))\n"
+           "                       (bytes-xxh64 js 0 (len js) n) (bytes-xxh32 html 0 (len html) n)\n"
+           "                       (bytes-crc32c atom 0 (len atom)) (bytes-u64-at atom 3) (bytes-u32be-at atom 5)\n"
+           "                       (len (bytes-concat (list ws atom html))) (bytes-ascii-upcase \"aBc-@U-z\")\n"
+           "                       (string-eq-at html 0 \"plain\") (gg-bs (gg-tile \"repeat-me-\" @F))))))\n")
+      (list (cons "@A" (str (pick-i seed b (list 30 200 2000)))) (cons "@B" (str (pick-i seed (fx+ b 1) (list 50 400 4000))))
+            (cons "@C" (str (pick-i seed (fx+ b 2) (list 50 400 4000)))) (cons "@D" (str (ri seed (fx+ b 3) 50 2000)))
+            (cons "@E" (str (ri seed (fx+ b 4) 50 2000))) (cons "@F" (str (ri seed (fx+ b 5) 100 9000))) (cons "@U" (unhex "c3a9")))))
+
+  ;; Everything at once in one frame: floats, a vector and strings stay live over deep recursion, the
+  ;; heap churns on the way down, and an exception climbs back through frames that catch it on the way.
+  ;; Blocks alone cannot find a bug that needs two of those together.
+  (def- block-combo ((seed i64) (b i64) (pfx str)) -> str
+    (block-tpl pfx
+      (cat "(def- @P-down ((k i64) (n i64)) !try\n"
+           "  (let* ((a0 (+ n k)) (a1 (f64/ (f64 (+ n k)) 3.0)) (a2 (gg-tile \"frame-carry-\" @A))\n"
+           "         (a3 2.625) (a4 (list k n k n)) (a5 3.875) (a6 (gg-tile \"more-\" @B)) (a7 4.125)\n"
+           "         (a8 (vec k n 1 2 3)) (a9 5.5) (v (f64-vec-from-list (gg-flist @C k)))\n"
+           "         (junk (gg-ilist @D k))\n"
+           "         (below (cond ((<= k 0) (error \"deep combo\" n))\n"
+           "                      ((= (mod k @E) 0) (xa-try (lambda () (@P-down (- k 1) n))))\n"
+           "                      (t (@P-down (- k 1) n)))))\n"
+           "    (list a0 (f64->bits (f64+ a1 (f64+ a3 (f64+ a5 (f64+ a7 a9))))) (len a2) (len a6) a4 a8\n"
+           "          (f64->bits (f64-vec-dot v v)) (len junk) below)))\n"
+           "(def @P-check ((n i64)) -> str (!try !actors)\n"
+           "  (let ((text (str (xa-try (lambda () (@P-down @F n))))))\n"
+           "    (format-sexp (list (len text) (gg-bs text) (sub text 0 220)))))\n")
+      (list (cons "@A" (str (pick-i seed b (list 200 700 3000)))) (cons "@B" (str (ri seed (fx+ b 1) 50 600)))
+            (cons "@C" (str (pick-i seed (fx+ b 2) (list 17 65 129)))) (cons "@D" (str (ri seed (fx+ b 3) 20 200)))
+            (cons "@E" (str (pick-i seed (fx+ b 4) (list 7 37 101))))
+            (cons "@F" (str (pick-i seed (fx+ b 5) (list 60 250 700)))))))
+
+  ;; Stock OS-thread actors. They share the parallel pool's thread entry on some platforms and not on
+  ;; others, which is exactly why they get a block of their own next to par-let and futures.
+  (def- block-threads ((seed i64) (b i64) (pfx str)) -> str
+    (block-tpl pfx
+      (cat "(def- @P-child ((parent pid) (id i64) (n i64)) !actors\n"
+           "  (let ((m (recv))) (send parent (+ (* id 1000) (+ n m)))))\n"
+           "(def- @P-start ((me pid) (ids (list i64)) (n i64) (acc (list pid))) -> (list pid) !actors\n"
+           "  (if (null ids) acc (@P-start me (cdr ids) n (cons (spawn @P-child (list me (car ids) n)) acc))))\n"
+           "(def- @P-tell ((ps (list pid)) (v i64)) -> i64 !actors\n"
+           "  (if (null ps) 0 (progn (send (car ps) v) (@P-tell (cdr ps) (+ v 1)))))\n"
+           "(def- @P-collect ((k i64) (acc (list i64))) -> (list i64) !actors\n"
+           "  (if (<= k 0) acc\n"
+           "    (let ((m (recv-timeout 8000)))\n"
+           "      (if (pairp m) (@P-collect (- k 1) (cons (cdr m) acc)) (cons -1 acc)))))\n"
+           "(def @P-check ((n i64)) -> str (!try !actors)\n"
+           "  (let ((ps (@P-start (self) (gg-ids @A) n nil)))\n"
+           "    (@P-tell ps @B)\n"
+           "    (format-sexp (list (len ps) (gg-sort (@P-collect @A nil))))))\n")
+      (list (cons "@A" (str (pick-i seed b (list 2 5 12 30)))) (cons "@B" (str (ri seed (fx+ b 1) 1 90))))))
+
+  ;; ---- Actor templates ----
+  ;; Actor blocks hand results back through the mailbox of main, and each one drains everything it
+  ;; caused. A stray down message would otherwise surface in a later block and look like a difference.
+
+  ;; Several workers answering in whatever order the scheduler picks, sorted before printing.
+  (def- block-spawn ((seed i64) (b i64) (pfx str)) -> str
+    (block-tpl pfx
+      (cat "(def- @P-worker ((p pid) (id i64) (n i64)) !actors\n"
+           "  (let* ((m (recv)) (s (gg-tile \"worker-\" @A)))\n"
+           "    (send p (list 'res id (+ (* id 1000) (+ n (+ m (len s))))))))\n"
+           "(def- @P-start ((me pid) (ids (list i64)) (n i64) (acc (list pid))) -> (list pid) !actors\n"
+           "  (if (null ids) acc (@P-start me (cdr ids) n (cons (spawn @P-worker (list me (car ids) n)) acc))))\n"
+           "(def- @P-tell ((ps (list pid)) (v i64)) -> i64 !actors\n"
+           "  (if (null ps) 0 (progn (send (car ps) v) (@P-tell (cdr ps) (+ v 1)))))\n"
+           "(def- @P-collect ((k i64) (acc (list i64))) -> (list i64) !actors\n"
+           "  (if (<= k 0) acc\n"
+           "    (recv-match ((list 'res _id v) (@P-collect (- k 1) (cons v acc)))\n"
+           "                ((:after 8000) (cons -1 acc)))))\n"
+           "(def @P-check ((n i64)) -> str (!io !try !actors)\n"
+           "  (let* ((me (self)) (ps (@P-start me (gg-ids @B) n nil)))\n"
+           "    (@P-tell ps @C)\n"
+           "    (format-sexp (list (len ps) (gg-sort (@P-collect @B nil))))))\n")
+      (list (cons "@A" (str (ri seed b 50 2000))) (cons "@B" (str (pick-i seed (fx+ b 1) (list 3 6 12 25 60))))
+            (cons "@C" (str (ri seed (fx+ b 2) 1 90))))))
+
+  ;; Links with exit trapping, in a sub-actor so the trapping does not leak into later blocks, plus an
+  ;; unlink that has to stop a crash from spreading.
+  (def- block-links ((seed i64) (b i64) (pfx str)) -> str
+    (block-tpl pfx
+      (cat "(def- @P-crash ((how i64)) !actors\n"
+           "  (recv)\n"
+           "  (cond ((= how 0) (error \"linked-boom\")) ((= how 1) 'fine) (t (/ 1 (- how how)))))\n"
+           "(def- @P-reasons ((k i64) (errs i64) (norms i64)) -> (list i64) !actors\n"
+           "  (if (<= k 0) (list errs norms)\n"
+           "    (recv-match ((list 'exit _p r)\n"
+           "                 (if (eq r 'normal) (@P-reasons (- k 1) errs (+ norms 1)) (@P-reasons (- k 1) (+ errs 1) norms)))\n"
+           "                ((:after 8000) (list -1 -1)))))\n"
+           "(def- @P-trapper ((parent pid) (k i64)) !actors\n"
+           "  (sup/trap-exit t)\n"
+           "  (@P-link-all k)\n"
+           "  (send parent (list 'trapped (@P-reasons k 0 0))))\n"
+           "(def- @P-link-all ((k i64)) -> i64 !actors\n"
+           "  (if (<= k 0) 0\n"
+           "    (let ((c (spawn @P-crash (list (mod k 3)))))\n"
+           "      (sup/link c) (send c 'go) (@P-link-all (- k 1)))))\n"
+           "(def- @P-unlinker ((parent pid)) !actors\n"
+           "  (let ((c (spawn @P-crash (list 0))))\n"
+           "    (sup/link c) (sup/unlink c) (monitor c) (send c 'go)\n"
+           "    (let ((d (recv-match ((list 'down _p r) r) ((:after 8000) 'timeout))))\n"
+           "      (send parent (list 'unlinked d)))))\n"
+           "(def @P-check ((n i64)) -> str (!io !try !actors)\n"
+           "  (spawn @P-trapper (list (self) @A))\n"
+           "  (spawn @P-unlinker (list (self)))\n"
+           "  (let* ((t (recv-match ((list 'trapped v) v) ((:after 8000) 'timeout)))\n"
+           "         (u (recv-match ((list 'unlinked v) v) ((:after 8000) 'timeout))))\n"
+           "    (format-sexp (list n t u))))\n")
+      (list (cons "@A" (str (pick-i seed b (list 3 6 9 15 30)))))))
+
+  ;; Monitors covering normal exits, crashes, division by zero and a process that is already gone.
+  (def- block-monitors ((seed i64) (b i64) (pfx str)) -> str
+    (block-tpl pfx
+      (cat "(def- @P-exit ((how i64)) !actors\n"
+           "  (recv)\n"
+           "  (cond ((= how 0) 'done) ((= how 1) (error \"monitor-boom\")) (t (/ 1 (- how how)))))\n"
+           "(def- @P-downs ((k i64) (errs i64) (norms i64) (gone i64)) -> (list i64) !actors\n"
+           "  (if (<= k 0) (list errs norms gone)\n"
+           "    (recv-match ((list 'down _p r)\n"
+           "                 (cond ((eq r 'normal) (@P-downs (- k 1) errs (+ norms 1) gone))\n"
+           "                       ((eq r 'noproc) (@P-downs (- k 1) errs norms (+ gone 1)))\n"
+           "                       (t (@P-downs (- k 1) (+ errs 1) norms gone))))\n"
+           "                ((:after 8000) (list -1 -1 -1)))))\n"
+           "(def- @P-start ((k i64) (acc (list pid))) -> (list pid) !actors\n"
+           "  (if (<= k 0) acc\n"
+           "    (let ((p (spawn @P-exit (list (mod k 3)))))\n"
+           "      (monitor p) (send p 'go) (@P-start (- k 1) (cons p acc)))))\n"
+           "(def @P-check ((n i64)) -> str (!io !try !actors)\n"
+           "  (let* ((ps (@P-start @A nil)) (first (@P-downs @A 0 0 0)))\n"
+           "    (monitor (car ps)) (monitor (car (cdr ps)))\n"
+           "    (format-sexp (list n first (@P-downs 2 0 0 0)))))\n")
+      (list (cons "@A" (str (pick-i seed b (list 3 6 12 24)))))))
+
+  ;; Timeouts that must fire, a delayed reply that must arrive, and selective receive over stashed mail.
+  (def- block-timeouts ((seed i64) (b i64) (pfx str)) -> str
+    (block-tpl pfx
+      (cat "(def- @P-slow ((parent pid) (ms i64) (v i64)) !actors\n"
+           "  (recv-timeout ms)\n"
+           "  (send parent (list 'slow v)))\n"
+           "(def @P-check ((n i64)) -> str (!io !try !actors)\n"
+           "  (let* ((me (self)) (none (recv-timeout @A))\n"
+           "         (missed (recv-match ((list 'never v) v) ((:after @B) 'timed-out))))\n"
+           "    (spawn @P-slow (list me @C (+ n 7)))\n"
+           "    (send me (list 'first 1)) (send me (list 'second 2)) (send me (list 'third 3))\n"
+           "    (let* ((c (recv-match ((list 'third v) v) ((:after 8000) -1)))\n"
+           "           (a (recv-match ((list 'first v) v) ((:after 8000) -1)))\n"
+           "           (d (recv-match ((list 'second v) v) ((:after 8000) -1)))\n"
+           "           (slow (recv-match ((list 'slow v) v) ((:after 8000) -1)))\n"
+           "           (empty (recv-timeout @A)))\n"
+           "      (format-sexp (list none missed c a d slow empty)))))\n")
+      (list (cons "@A" (str (pick-i seed b (list 5 20 60)))) (cons "@B" (str (pick-i seed (fx+ b 1) (list 5 25 80))))
+            (cons "@C" (str (pick-i seed (fx+ b 2) (list 10 40 120)))))))
+
+  ;; Large messages both ways, at sizes around page boundaries, checksummed by the receiver. Strings,
+  ;; a long list, a vector and a map all make the trip.
+  (def- block-bigmsg ((seed i64) (b i64) (pfx str)) -> str
+    (block-tpl pfx
+      (cat "(def- @P-echo ((parent pid) (id i64)) !actors\n"
+           "  (let ((m (recv)))\n"
+           "    (send parent (list 'echo id (len m) (gg-bs m) (byte m 0) (byte m (- (len m) 1))))))\n"
+           "(def- @P-shapes ((parent pid)) !actors\n"
+           "  (let* ((a (recv)) (c (recv)) (d (recv)))\n"
+           "    (send parent (list 'shapes (len a) (car a) (len c) (at c 1) (len d) (get d \"k\") (map-keys d)))))\n"
+           "(def- @P-collect ((k i64) (acc (list any))) -> (list any) !actors\n"
+           "  (if (<= k 0) acc\n"
+           "    (recv-match ((list 'echo id len- sum first last) (@P-collect (- k 1) (cons (list id len- sum first last) acc)))\n"
+           "                ((:after 8000) (cons 'timeout acc)))))\n"
+           "(def @P-check ((n i64)) -> str (!io !try !actors)\n"
+           "  (let* ((me (self)) (p1 (spawn @P-echo (list me 1))) (p2 (spawn @P-echo (list me 2)))\n"
+           "         (p3 (spawn @P-echo (list me 3))) (sh (spawn @P-shapes (list me))))\n"
+           "    (send p1 (gg-tile \"abcdefghij\" @A)) (send p2 (gg-tile \"XYZ-\" @B)) (send p3 (gg-tile \"0123456789abcdef\" @C))\n"
+           "    (send sh (gg-ilist @D n)) (send sh (apply vec (gg-ilist @E n)))\n"
+           "    (send sh (put (put (put (make-map) \"k\" n) \"a\" 1) \"z\" 2))\n"
+           "    (let* ((echoes (@P-collect 3 nil))\n"
+           "           (shapes (recv-match ((list 'shapes a c d e f g h) (list a c d e f g h)) ((:after 8000) 'timeout))))\n"
+           "      (format-sexp (list (gg-sort-by-id echoes) shapes)))))\n")
+      (list (cons "@A" (str (pick-i seed b (list 4095 4096 4097 8192 65535 65536 65537))))
+            (cons "@B" (str (pick-i seed (fx+ b 1) (list 1000 4097 16384 100000 262144))))
+            (cons "@C" (str (pick-i seed (fx+ b 2) (list 63 4096 32768 131072))))
+            (cons "@D" (str (ri seed (fx+ b 3) 100 4000))) (cons "@E" (str (ri seed (fx+ b 4) 100 2000))))))
+
+  ;; Kills aimed at an actor parked in recv, one waiting with a timeout, one spinning and one allocating, plus
+  ;; exit signals carrying reasons to a trapping actor. Every victim reports in first and then gets a moment to
+  ;; settle, so a kill never lands on an actor that has not started.
+  (def- block-kills ((seed i64) (b i64) (pfx str)) -> str
+    (block-tpl pfx
+      (cat "(def- @P-parked ((up pid)) !actors (send up (list 'up 1)) (recv) 'woke)\n"
+           "(def- @P-timed ((up pid)) !actors (send up (list 'up 2)) (recv-timeout 60000) 'woke)\n"
+           "(def- @P-busy ((k i64)) -> i64 !actors (@P-busy (+ k 1)))\n"
+           "(def- @P-busy-alloc ((k i64)) -> i64 !actors\n"
+           "  (let ((junk (gg-ilist @A k))) (@P-busy-alloc (+ k (len junk)))))\n"
+           "(def- @P-spin ((up pid)) !actors (send up (list 'up 3)) (@P-busy 0))\n"
+           "(def- @P-churn ((up pid)) !actors (send up (list 'up 4)) (@P-busy-alloc 0))\n"
+           "(def- @P-ups ((k i64) (acc i64)) -> i64 !actors\n"
+           "  (if (<= k 0) acc\n"
+           "    (recv-match ((list 'up v) (@P-ups (- k 1) (+ acc v))) ((:after 8000) -1))))\n"
+           "(def- @P-downs ((k i64) (errs i64) (other i64)) -> (list i64) !actors\n"
+           "  (if (<= k 0) (list errs other)\n"
+           "    (recv-match ((list 'down _p r)\n"
+           "                 (if (eq r 'error) (@P-downs (- k 1) (+ errs 1) other) (@P-downs (- k 1) errs (+ other 1))))\n"
+           "                ((:after 8000) (list -1 -1)))))\n"
+           "(def- @P-trapper ((parent pid)) !actors\n"
+           "  (sup/trap-exit t)\n"
+           "  (send parent (list 'ready (self)))\n"
+           "  (let* ((a (recv-match ((list 'exit _p r) r) ((:after 8000) 'timeout)))\n"
+           "         (c (recv-match ((list 'exit _p r) r) ((:after 8000) 'timeout))))\n"
+           "    (send parent (list 'reasons (gg-sort (list (gg-tag a) (gg-tag c)))))))\n"
+           "(def @P-check ((n i64)) -> str (!io !try !actors)\n"
+           "  (let* ((me (self)) (victims (list (spawn @P-parked (list me)) (spawn @P-timed (list me))\n"
+           "                                    (spawn @P-spin (list me)) (spawn @P-churn (list me))))\n"
+           "         (_w (@P-watch victims)) (ups (@P-ups 4 0))\n"
+           "         (_s (recv-match ((list 'never v) v) ((:after 20) 0))))\n"
+           "    (spawn @P-trapper (list me))\n"
+           "    (let ((tr (recv-match ((list 'ready p) p) ((:after 8000) me))))\n"
+           "      (sup/exit-actor tr 'shutdown) (sup/exit-actor tr 'custom)\n"
+           "      (let* ((reasons (recv-match ((list 'reasons v) v) ((:after 8000) 'timeout)))\n"
+           "             (_k (@P-kill-all victims)))\n"
+           "        (format-sexp (list n ups reasons (@P-downs 4 0 0)))))))\n"
+           "(def- @P-watch ((ps (list pid))) -> i64 !actors\n"
+           "  (if (null ps) 0 (progn (monitor (car ps)) (@P-watch (cdr ps)))))\n"
+           "(def- @P-kill-all ((ps (list pid))) -> i64 !actors\n"
+           "  (if (null ps) 0 (progn (sup/exit-actor (car ps) 'kill) (@P-kill-all (cdr ps)))))\n")
+      (list (cons "@A" (str (ri seed b 10 200))))))
+
+  ;; A pipeline of actors, each adding its own share, with many values pushed through it. Every link has one
+  ;; sender, so the values must arrive in the order they went in, and they are printed that way.
+  (def- block-pingpong ((seed i64) (b i64) (pfx str)) -> str
+    (block-tpl pfx
+      (cat "(def- @P-stage ((next pid) (add i64) (left i64)) !actors\n"
+           "  (if (<= left 0) 'done\n"
+           "    (let ((m (recv)))\n"
+           "      (send next (+ m add))\n"
+           "      (@P-stage next add (- left 1)))))\n"
+           "(def- @P-build ((tail pid) (k i64) (count i64)) -> pid !actors\n"
+           "  (if (<= k 0) tail (@P-build (spawn @P-stage (list tail k count)) (- k 1) count)))\n"
+           "(def- @P-feed ((p pid) (k i64) (n i64)) -> i64 !actors\n"
+           "  (if (<= k 0) 0 (progn (send p (+ n k)) (@P-feed p (- k 1) n))))\n"
+           "(def- @P-drain ((k i64) (acc (list i64))) -> (list i64) !actors\n"
+           "  (if (<= k 0) acc\n"
+           "    (let ((m (recv-timeout 8000)))\n"
+           "      (if (pairp m) (@P-drain (- k 1) (cons (cdr m) acc)) (cons -1 acc)))))\n"
+           "(def @P-check ((n i64)) -> str (!io !try !actors)\n"
+           "  (let ((head (@P-build (self) @A @B)))\n"
+           "    (@P-feed head @B n)\n"
+           "    (format-sexp (list (reverse (@P-drain @B nil))))))\n")
+      (list (cons "@A" (str (pick-i seed b (list 2 5 12 30)))) (cons "@B" (str (pick-i seed (fx+ b 1) (list 5 40 300 2000)))))))
+
+  ;; Structured parallelism on green actors, both in main and inside a worker.
+  (def- block-apar ((seed i64) (b i64) (pfx str)) -> str
+    (block-tpl pfx
+      (cat "(def- @P-work ((x i64)) -> i64\n"
+           "  (let* ((s (gg-tile \"green-task-\" @A)) (lst (gg-ilist @B x)))\n"
+           "    (+ (* x x) (+ (len s) (len lst)))))\n"
+           "(def- @P-inside ((parent pid) (n i64)) !actors\n"
+           "  (par-let ((a (@P-work n)) (c (@P-work (+ n 1))))\n"
+           "    (send parent (list 'inside (+ a c) (force (future (@P-work (+ n 2))))))))\n"
+           "(def @P-check ((n i64)) -> str (!io !try !actors)\n"
+           "  (spawn @P-inside (list (self) n))\n"
+           "  (let* ((f1 (future (@P-work (+ n 3)))) (pm (pmap @P-work (gg-ilist @C n)))\n"
+           "         (pv (pmap-vec @P-work (apply vec (gg-ilist @D n))))\n"
+           "         (pf (pfold @P-work (lambda ((x i64) (y i64)) -> i64 (+ x y)) 0 (gg-ilist @E n))))\n"
+           "    (par-let ((a (@P-work n)) (c (@P-work (+ n 1))))\n"
+           "      (let ((inside (recv-match ((list 'inside x y) (list x y)) ((:after 8000) 'timeout))))\n"
+           "        (format-sexp (list a c (force f1) pm (len pv) (at pv 0) pf inside))))))\n")
+      (list (cons "@A" (str (ri seed b 50 600))) (cons "@B" (str (ri seed (fx+ b 1) 10 120)))
+            (cons "@C" (str (pick-i seed (fx+ b 2) (list 4 16 80)))) (cons "@D" (str (pick-i seed (fx+ b 3) (list 8 200 2000))))
+            (cons "@E" (str (pick-i seed (fx+ b 4) (list 8 200 2000)))))))
+
+  ;; Real computation inside actors: recursion on a green stack, allocation, SIMD and a caught exception.
+  (def- block-awork ((seed i64) (b i64) (pfx str)) -> str
+    (block-tpl pfx
+      (cat "(def- @P-deep ((k i64) (a i64)) -> i64\n"
+           "  (if (<= k 0) a (+ (@P-deep (- k 1) (+ a 1)) 3)))\n"
+           "(def- @P-boom ((k i64)) -> i64 !try (if (<= k 0) (error \"actor-boom\" k) (+ 1 (@P-boom (- k 1)))))\n"
+           "(def- @P-churn ((k i64) (acc i64)) -> i64\n"
+           "  (if (<= k 0) acc\n"
+           "    (let ((junk (list (gg-tile \"actor-churn-\" @A) (gg-ilist @B k))))\n"
+           "      (@P-churn (- k 1) (+ acc (len (car junk)))))))\n"
+           "(def- @P-worker ((parent pid) (id i64) (n i64)) (!try !actors)\n"
+           "  (let* ((v (f64-vec-from-list (gg-flist @C (+ n id))))\n"
+           "         (caught (xa-try (lambda () (@P-boom @D)))))\n"
+           "    (send parent (list 'done id (@P-deep @E n) (@P-churn @F 0) (f64->bits (f64-vec-dot v v)) caught))))\n"
+           "(def- @P-start ((me pid) (ids (list i64)) (n i64)) -> i64 (!try !actors)\n"
+           "  (if (null ids) 0 (progn (spawn @P-worker (list me (car ids) n)) (@P-start me (cdr ids) n))))\n"
+           "(def- @P-collect ((k i64) (acc (list any))) -> (list any) !actors\n"
+           "  (if (<= k 0) acc\n"
+           "    (recv-match ((list 'done id a c d e) (@P-collect (- k 1) (cons (list id a c d e) acc)))\n"
+           "                ((:after 8000) (cons 'timeout acc)))))\n"
+           "(def @P-check ((n i64)) -> str (!io !try !actors)\n"
+           "  (@P-start (self) (gg-ids @G) n)\n"
+           "  (format-sexp (list (gg-sort-by-id (@P-collect @G nil)))))\n")
+      (list (cons "@A" (str (pick-i seed b (list 100 900 4000)))) (cons "@B" (str (ri seed (fx+ b 1) 10 150)))
+            (cons "@C" (str (pick-i seed (fx+ b 2) (list 17 65 257)))) (cons "@D" (str (ri seed (fx+ b 3) 3 300)))
+            (cons "@E" (str (pick-i seed (fx+ b 4) (list 100 800 3000))))
+            (cons "@F" (str (pick-i seed (fx+ b 5) (list 100 1000 6000))))
+            (cons "@G" (str (pick-i seed (fx+ b 6) (list 2 5 12)))))))
+
+  ;; Selective receive with guards, taking a mailbox full of tagged values in a fixed order.
+  (def- block-selective ((seed i64) (b i64) (pfx str)) -> str
+    (block-tpl pfx
+      (cat "(def- @P-sender ((parent pid) (k i64) (n i64)) !actors\n"
+           "  (if (<= k 0) 'sent\n"
+           "    (progn (send parent (list 'item (mod k @A) (+ n k))) (@P-sender parent (- k 1) n))))\n"
+           "(def- @P-take ((tag i64) (k i64) (acc i64)) -> i64 !actors\n"
+           "  (if (<= k 0) acc\n"
+           "    (recv-match ((list 'item tg v) :when (= tg tag) (@P-take tag (- k 1) (+ acc v)))\n"
+           "                ((:after 8000) -1))))\n"
+           "(def- @P-counts ((total i64) (tag i64) (acc (list i64))) -> (list i64) !actors\n"
+           "  (if (>= tag @A) (reverse acc)\n"
+           "    (@P-counts total (+ tag 1) (cons (@P-take tag (gg-per-tag total tag @A) 0) acc))))\n"
+           "(def @P-check ((n i64)) -> str (!io !try !actors)\n"
+           "  (spawn @P-sender (list (self) @B n))\n"
+           "  (format-sexp (list (@P-counts @B 0 nil) (recv-timeout 20))))\n")
+      (list (cons "@A" (str (pick-i seed b (list 3 5 8)))) (cons "@B" (str (pick-i seed (fx+ b 1) (list 24 100 600)))))))
+
+  ;; Actor work that mixes the hard parts: a large message in, allocation and deep recursion while
+  ;; holding it, a caught exception, and a monitor watching the whole thing finish.
+  (def- block-acombo ((seed i64) (b i64) (pfx str)) -> str
+    (block-tpl pfx
+      (cat "(def- @P-deep ((k i64) (a i64)) -> i64 !try\n"
+           "  (let ((s (gg-tile \"green-frame-\" @A)))\n"
+           "    (if (<= k 0) (error \"combo actor\" a) (+ (len s) (@P-deep (- k 1) (+ a 1))))))\n"
+           "(def- @P-worker ((parent pid) (id i64)) (!try !actors)\n"
+           "  (let* ((m (recv)) (v (f64-vec-from-list (gg-flist @B id)))\n"
+           "         (caught (xa-try (lambda () (@P-deep @C id))))\n"
+           "         (junk (gg-ilist @D id)))\n"
+           "    (send parent (list 'combo id (len m) (gg-bs m) (f64->bits (f64-vec-dot v v)) caught (len junk)))))\n"
+           "(def- @P-start ((me pid) (ids (list i64)) (acc (list pid))) -> (list pid) (!try !actors)\n"
+           "  (if (null ids) acc\n"
+           "    (let ((p (spawn @P-worker (list me (car ids)))))\n"
+           "      (monitor p) (@P-start me (cdr ids) (cons p acc)))))\n"
+           "(def- @P-feed ((ps (list pid)) (size i64)) -> i64 !actors\n"
+           "  (if (null ps) 0 (progn (send (car ps) (gg-tile \"payload-\" size)) (@P-feed (cdr ps) (+ size @E)))))\n"
+           "(def- @P-collect ((k i64) (acc (list any))) -> (list any) !actors\n"
+           "  (if (<= k 0) acc\n"
+           "    (recv-match ((list 'combo id a c d e f) (@P-collect (- k 1) (cons (list id a c d e f) acc)))\n"
+           "                ((:after 8000) (cons 'timeout acc)))))\n"
+           "(def- @P-downs ((k i64) (norms i64)) -> i64 !actors\n"
+           "  (if (<= k 0) norms\n"
+           "    (recv-match ((list 'down _p r) (@P-downs (- k 1) (+ norms (if (eq r 'normal) 1 0))))\n"
+           "                ((:after 8000) -1))))\n"
+           "(def @P-check ((n i64)) -> str (!io !try !actors)\n"
+           "  (let ((ps (@P-start (self) (gg-ids @F) nil)))\n"
+           "    (@P-feed ps @G)\n"
+           "    (let ((got (@P-collect @F nil)))\n"
+           "      (format-sexp (list n (gg-sort-by-id got) (@P-downs @F 0))))))\n")
+      (list (cons "@A" (str (pick-i seed b (list 100 600 2000)))) (cons "@B" (str (pick-i seed (fx+ b 1) (list 17 65 200))))
+            (cons "@C" (str (pick-i seed (fx+ b 2) (list 40 300 1200)))) (cons "@D" (str (ri seed (fx+ b 3) 50 600)))
+            (cons "@E" (str (pick-i seed (fx+ b 4) (list 1 4093 65521)))) (cons "@F" (str (pick-i seed (fx+ b 5) (list 2 5 10))))
+            (cons "@G" (str (pick-i seed (fx+ b 6) (list 4097 65536 150000)))))))
+
+  ;; ---- Program assembly ----
+
+  ;; Stock block names, in the order the category numbers use.
+  (def- stock-cats () -> (list str)
+    (list "args" "mv" "live" "vecs" "recursion" "frame" "closures" "bignum"
+          "unicode" "exceptions" "gc" "par" "numfmt" "maps" "dynamic" "strings" "combo" "threads"))
+
+  ;; Actor block names, in the order the category numbers use.
+  (def- actor-cats () -> (list str)
+    (list "spawn" "links" "monitors" "timeouts" "bigmsg" "kills" "pingpong" "apar" "awork" "selective" "acombo"))
+
+  ;; The block names of a mode.
+  (def- cats-of ((mode str)) -> (list str)
+    (if (equal mode "actor") (actor-cats) (stock-cats)))
+
+  ;; Every block name a mode can use.
+  (def gen-all-blocks ((mode str)) -> (list str) (cats-of mode))
+
+  ;; How many blocks a seed puts in one program. Actor programs stay smaller, because building one
+  ;; costs far more than building a stock program.
+  (def- block-count ((seed i64) (mode str)) -> i64
+    (if (equal mode "actor") (ri seed 11 2 3) (ri seed 11 2 4)))
+
+  ;; The names in xs other than x.
+  (def- without ((x str) (xs (list str)) (acc (list str))) -> (list str)
+    (cond
+      ((null xs) (reverse acc))
+      ((equal (car xs) x) (without x (cdr xs) acc))
+      (t (without x (cdr xs) (cons (car xs) acc)))))
+
+  ;; Draw n names from pool without replacement. A program never repeats a block, and any two can meet.
+  (def- draw ((seed i64) (n i64) (pool (list str)) (acc (list str))) -> (list str)
+    (if (or (fx<= n 0) (null pool))
+      (reverse acc)
+      (let ((name (pick-s seed (fx+ 30 n) pool)))
+        (draw seed (fx- n 1) (without name pool nil) (cons name acc)))))
+
+  ;; The block name of every slot of a program, in slot order.
+  (def gen-block-names ((seed i64) (mode str)) -> (list str)
+    (draw seed (block-count seed mode) (cats-of mode) nil))
+
+  ;; The source of one block, chosen by name.
+  (def- block-src ((seed i64) (name str) (slot i64)) -> str
+    (let* ((b (fx+ 100 (fx* slot 997))) (pfx (cat "g" (str slot))))
+      (cond
+        ((equal name "args") (block-args seed b pfx))
+        ((equal name "mv") (block-mv seed b pfx))
+        ((equal name "live") (block-live seed b pfx))
+        ((equal name "vecs") (block-vecs seed b pfx))
+        ((equal name "recursion") (block-recursion seed b pfx))
+        ((equal name "frame") (block-frame seed b pfx))
+        ((equal name "closures") (block-closures seed b pfx))
+        ((equal name "bignum") (block-bignum seed b pfx))
+        ((equal name "unicode") (block-unicode seed b pfx))
+        ((equal name "exceptions") (block-exceptions seed b pfx))
+        ((equal name "gc") (block-gc seed b pfx))
+        ((equal name "par") (block-par seed b pfx))
+        ((equal name "numfmt") (block-numfmt seed b pfx))
+        ((equal name "maps") (block-maps seed b pfx))
+        ((equal name "dynamic") (block-dynamic seed b pfx))
+        ((equal name "strings") (block-strings seed b pfx))
+        ((equal name "combo") (block-combo seed b pfx))
+        ((equal name "threads") (block-threads seed b pfx))
+        ((equal name "spawn") (block-spawn seed b pfx))
+        ((equal name "links") (block-links seed b pfx))
+        ((equal name "monitors") (block-monitors seed b pfx))
+        ((equal name "timeouts") (block-timeouts seed b pfx))
+        ((equal name "bigmsg") (block-bigmsg seed b pfx))
+        ((equal name "kills") (block-kills seed b pfx))
+        ((equal name "pingpong") (block-pingpong seed b pfx))
+        ((equal name "apar") (block-apar seed b pfx))
+        ((equal name "awork") (block-awork seed b pfx))
+        ((equal name "selective") (block-selective seed b pfx))
+        (t (block-acombo seed b pfx)))))
+
+  ;; Helpers every generated program carries. Sorting lives here rather than in the blocks, because it
+  ;; is what makes actor output independent of the order messages arrive in.
+  (def- prelude ((mode str)) -> str
+    (cat (if (equal mode "actor") "(import acr_supervisor :as sup)\n" "")
+         "(def- gg-bs-loop ((s str) (i i64) (acc i64)) -> i64\n"
+         "  (if (>= i (len s)) acc (gg-bs-loop s (+ i 1) (+ acc (* (+ i 1) (byte s i))))))\n"
+         "(def- gg-bs ((s str)) -> i64 (gg-bs-loop s 0 0))\n"
+         "(def- gg-dbl ((s str) (n i64)) -> str (if (>= (len s) n) s (gg-dbl (cat s s) n)))\n"
+         "(def- gg-tile ((s str) (n i64)) -> str (if (<= n 0) \"\" (sub (gg-dbl s n) 0 n)))\n"
+         "(def- gg-ilist-loop ((k i64) (a i64) (acc (list i64))) -> (list i64)\n"
+         "  (if (<= k 0) acc (gg-ilist-loop (- k 1) a (cons (- (mod (* (+ a k) 37) 91) 45) acc))))\n"
+         "(def- gg-ilist ((k i64) (a i64)) -> (list i64) (gg-ilist-loop k a nil))\n"
+         "(def- gg-blist ((k i64) (a i64)) -> (list i64)\n"
+         "  (if (<= k 0) nil (cons (mod (* (+ a k) 53) 256) (gg-blist (- k 1) a))))\n"
+         "(def- gg-flist ((k i64) (a i64)) -> (list f64)\n"
+         "  (if (<= k 0) nil (cons (f64/ (f64 (- (mod (* (+ a k) 37) 91) 45)) 7.0) (gg-flist (- k 1) a))))\n"
+         "(def- gg-ids ((k i64)) -> (list i64) (if (<= k 0) nil (cons k (gg-ids (- k 1)))))\n"
+         "(def- gg-fref ((v f64-vec) (i i64)) -> f64\n"
+         "  (if (= (f64-vec-len v) 0) 0.0 (f64-vec-ref v (mod i (f64-vec-len v)))))\n"
+         "(def- gg-iref ((v i64-vec) (i i64)) -> i64\n"
+         "  (if (= (i64-vec-len v) 0) 0 (i64-vec-ref v (mod i (i64-vec-len v)))))\n"
+         "(def- gg-ins ((x i64) (xs (list i64))) -> (list i64)\n"
+         "  (cond ((null xs) (list x)) ((<= x (car xs)) (cons x xs)) (t (cons (car xs) (gg-ins x (cdr xs))))))\n"
+         "(def- gg-sort ((xs (list i64))) -> (list i64)\n"
+         "  (if (null xs) nil (gg-ins (car xs) (gg-sort (cdr xs)))))\n"
+         "(def- gg-ins-id (x xs)\n"
+         "  (cond ((null xs) (list x)) ((<= (car x) (car (car xs))) (cons x xs))\n"
+         "        (t (cons (car xs) (gg-ins-id x (cdr xs))))))\n"
+         "(def- gg-sort-by-id (xs) (if (null xs) nil (gg-ins-id (car xs) (gg-sort-by-id (cdr xs)))))\n"
+         "(def- gg-tag ((r sym)) -> i64 (cond ((eq r 'normal) 1) ((eq r 'shutdown) 2) ((eq r 'custom) 3) (t 4)))\n"
+         "(def- gg-boom ((k i64) (n i64)) -> i64 (if (<= k 0) (error \"generated uncaught\" n) (+ 1 (gg-boom (- k 1) n))))\n"
+         "(def- gg-per-tag ((total i64) (tag i64) (tags i64)) -> i64\n"
+         "  (+ (/ total tags) (if (and (> tag 0) (<= tag (mod total tags))) 1 0)))\n"))
+
+  ;; The slots of a whole program, in order.
+  (def- all-slots ((seed i64) (mode str)) -> (list i64)
+    (ints (block-count seed mode) (lambda ((i i64)) -> i64 i)))
+
+  ;; One printed line per slot, with the block name in it so a difference names its own category.
+  (def- main-lines ((names (list str)) (slots (list i64))) -> str
+    (if (null slots)
+      ""
+      (let ((slot (car slots)))
+        (cat "  (print (cat \"b" (str slot) "-" (nth slot names)
+             " \" (str (xa-try (lambda () (g" (str slot) "-check n))))))\n"
+             (main-lines names (cdr slots))))))
+
+  ;; The block sources of the chosen slots.
+  (def- blocks-src ((seed i64) (names (list str)) (slots (list i64))) -> str
+    (if (null slots)
+      ""
+      (cat (block-src seed (nth (car slots) names) (car slots)) (blocks-src seed names (cdr slots)))))
+
+  ;; A program built from some of the slots of a seed. The driver shrinks a failing case by calling this with
+  ;; fewer slots. The runtime input n comes from parsing text, so the optimizer cannot fold the whole program into
+  ;; a constant. A false uncaught forbids the uncaught ending, for a platform with a known difference there.
+  (def gen-program-ending ((seed i64) (mode str) (slots (list i64)) (uncaught bool)) -> str
+    (let ((names (gen-block-names seed mode)))
+      (cat ";;; Generated by tests/multi_target/win64_diff/gen_win64_programs.aln: mode " mode
+           ", seed " (str seed) ", blocks " (string-join names ",") ".\n"
+           (prelude mode)
+           (blocks-src seed names slots)
+           "(def xa-cli-main () -> i64 (!io !try !actors)\n"
+           "  (let ((n (+ 5 (mod (string-to-number \"" (str (ri seed 17 1000 99999)) "\") 83))))\n"
+           "  (print \"start\")\n"
+           (main-lines names slots)
+           "    " (ending seed uncaught) "))\n")))
+
+  ;; Whether a seed ends with an uncaught error. About one in eight does.
+  (def gen-uncaught-p ((seed i64)) -> bool (fx= (ri seed 19 0 7) 0))
+
+  ;; How a program ends. Most return a seed-chosen status and the rest raise, so the uncaught error text and its
+  ;; backtrace get compared as well as ordinary output. No status equals the low byte of a common Windows exception
+  ;; code, such as 5 for an access violation, because Wine reports only that byte.
+  (def- ending ((seed i64) (uncaught bool)) -> str
+    (if (and uncaught (gen-uncaught-p seed))
+      (cat "(gg-boom " (str (ri seed 20 2 40)) " n)")
+      (str (pick-i seed 21 (list 0 41 42 43 44 45)))))
+
+  ;; The whole program for a seed and a mode.
+  (def gen-program ((seed i64) (mode str)) -> str
+    (gen-program-ending seed mode (all-slots seed mode) t)))

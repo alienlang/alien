@@ -1,0 +1,426 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; tests/multi_target/win64_diff/win64_diff_driver_test.aln -- Check that the generator reaches what it promises
+;;; and that the driver cannot pass by accident.
+;;; Usage, from the checkout root:
+;;;   build/alien-run --lib-dir lib tests/multi_target/win64_diff/win64_diff_driver_test.aln
+;;; It needs neither Wine nor a mingw linker. Scripts stand in for them, and the stand-in for Wine runs the Linux
+;;; program of the same case with one fault added, so each rule about which differences count is tested on any
+;;; Linux host, whether Wine is installed there or not.
+
+(import gen_win64_programs :as gen)
+(import sh :as sh)
+(import str :as s)
+
+;; Print one verdict and return how many failures it adds.
+(def- check ((name str) ok (detail str)) -> i64 !io
+  (if ok
+    (progn (print (cat "  [PASS] " name)) 0)
+    (progn (print (cat "  [FAIL] " name ": " (s/trunc (s/trim detail) 1500 "..."))) 1)))
+
+;; ---- What the generator reaches ----
+
+;; Record every unordered pair of a name list in m.
+(def- add-pairs ((names (list str)) (m (map str bool))) -> (map str bool)
+  (if (null names) m (add-pairs (cdr names) (add-pairs-with (car names) (cdr names) m))))
+
+;; Record the pairs one name forms with others.
+(def- add-pairs-with ((x str) (others (list str)) (m (map str bool))) -> (map str bool)
+  (if (null others)
+    m
+    (add-pairs-with x (cdr others)
+                    (put m (string-join (s/sort-strings (list x (car others))) "+") t))))
+
+;; How many block pairs the seeds from seed through last put into one program.
+(def- pairs-seen ((mode str) (seed i64) (last i64) (m (map str bool))) -> i64
+  (if (fx> seed last) (len m) (pairs-seen mode (fx+ seed 1) last (add-pairs (gen/gen-block-names seed mode) m))))
+
+;; Every pair of blocks has to meet in some program, because some bugs need two of them.
+(def- check-pairs ((mode str)) -> i64 !io
+  (let* ((n (len (gen/gen-all-blocks mode))) (want (/ (* n (- n 1)) 2)) (got (pairs-seen mode 1 1500 (make-map))))
+    (check (cat mode " block pairs in 1500 seeds: " (str got) "/" (str want)) (= got want) "a pair never occurs")))
+
+;; How many of the 64 combinations of two neighboring random values modulo 8 the seeds from seed down to 1 reach.
+(def- neighbors-seen ((seed i64) (m (map i64 bool))) -> i64
+  (if (fx<= seed 0)
+    (len m)
+    (neighbors-seen (fx- seed 1)
+                    (put m (fx+ (fx* 8 (fxmod (gen/gen-random seed 100) 8)) (fxmod (gen/gen-random seed 101) 8)) t))))
+
+;; Neighboring values have to be independent in their low bits, which are the ones a choice uses. In a plain linear
+;; generator one value fixes the low bits of the next, so only 8 of the 64 combinations occur.
+(def- check-random () -> i64 !io
+  (let ((got (neighbors-seen 1500 (make-map))))
+    (check (cat "neighboring random values are independent modulo 8: " (str got) "/64") (= got 64) "a combination never occurs")))
+
+;; The slot of a block in a name list, or -1.
+(def- slot-of ((names (list str)) (block str) (i i64)) -> i64
+  (cond ((null names) -1) ((equal (car names) block) i) (t (slot-of (cdr names) block (fx+ i 1)))))
+
+;; The first seed whose program has text in the named block, or 0.
+(def- seed-with ((mode str) (block str) (text str) (seed i64) (last i64)) -> i64
+  (if (fx> seed last)
+    0
+    (let ((slot (slot-of (gen/gen-block-names seed mode) block 0)))
+      (if (and (fx>= slot 0) (s/contains (gen/gen-program-ending seed mode (list slot) nil) text))
+        seed
+        (seed-with mode block text (fx+ seed 1) last)))))
+
+;; Sizes and exponents that weak low bits in the generator once made unreachable, as (block text).
+(def- rare-texts () -> (list (list str))
+  (list (list "recursion" "(gg-tile \"frame-\" 1000)") (list "recursion" "-deep 6000 n") (list "gc" "-churn 30000 nil n)")
+        (list "gc" "\"churn-string-\" 5000)") (list "exceptions" "-boom 3000 n)") (list "frame" "-down n 900)")
+        (list "live" "(gg-flist 17 k))))\n") (list "live" "(gg-flist 65 k))))\n") (list "numfmt" "e-7\"")
+        (list "numfmt" "e-100\"") (list "numfmt" "e-300\"")))
+
+;; Check that each rare text occurs.
+(def- check-rare ((texts (list (list str))) (fails i64)) -> i64 !io
+  (if (null texts)
+    fails
+    (let* ((block (nth 0 (car texts))) (text (nth 1 (car texts))) (seed (seed-with "stock" block text 1 1500)))
+      (check-rare (cdr texts)
+                  (fx+ fails (check (cat "stock " block " reaches " (s/trim text) " (seed " (str seed) ")") (fx> seed 0)
+                                    "not in 1500 seeds"))))))
+
+;; ---- Stand-in tools ----
+
+;; Write an executable script.
+(def- write-script ((path str) (body str)) -> i64 (!fs !exec)
+  (write-file path (cat "#!/bin/sh\n" body))
+  (sh/chmod 493 path)
+  0)
+
+;; What the stand-in for Wine does instead of starting a Windows program. $lin is the Linux build of the case, and
+;; $first is 1 during the first run only. Each entry is (name body wanted-status wanted-output).
+(def- faults () -> (list (list any))
+  (list
+    (list "agreement passes" "exec \"$lin\"" 0 "pass=1 differences=0")
+    (list "CRLF line endings pass"
+          "\"$lin\" >\"$o\" 2>\"$e\"; r=$?; sed 's/$/\\r/' \"$o\"; sed 's/$/\\r/' \"$e\" >&2; exit $r" 0 "pass=1")
+    (list "a silent startup crash is repeated and reported" "[ $first = 0 ] || exit 5; exec \"$lin\"" 0 "[WINE-RETRY]")
+    (list "a startup crash that stays is a failure" "exit 5" 1 "stock startup ")
+    (list "wrong output with status 0 is never repeated"
+          "[ $first = 0 ] || { echo start; exit 0; }; exec \"$lin\"" 1 "wine-startup-repeats=0")
+    (list "silence with status 0 is never repeated" "[ $first = 0 ] || exit 0; exec \"$lin\"" 1 "wine-startup-repeats=0")
+    (list "a crash after output is never repeated"
+          "[ $first = 0 ] || { echo start; exit 5; }; exec \"$lin\"" 1 "wine-startup-repeats=0")
+    (list "a crash with an error message is never repeated"
+          "[ $first = 0 ] || { echo fault >&2; exit 5; }; exec \"$lin\"" 1 "wine-startup-repeats=0")
+    (list "a timeout is a failure" "sleep 60" 1 "stock timeout ")
+    (list "death by a signal is a failure" "echo start; kill -SEGV $$" 1 "stock crash ")
+    (list "silent death by a signal is never repeated" "[ $first = 0 ] || kill -TERM $$; exec \"$lin\"" 1 "stock crash ")
+    (list "a lone carriage return is a difference"
+          "\"$lin\" >\"$o\" 2>\"$e\"; r=$?; sed 's/start/st\\rart/' \"$o\"; cat \"$e\" >&2; exit $r" 1 "stock output start")
+    (list "an error message on the wrong stream is a difference" "exec \"$lin\" 2>&1" 1 "stderr:")
+    (list "a lost error message is a difference" "exec \"$lin\" 2>/dev/null" 1 "stock output stderr:")
+    (list "a different status is a difference" "\"$lin\"; exit 9" 1 "rc=windows-9")))
+
+;; The stand-in for Wine: it makes the prefix, answers the warm-up program and then adds its fault.
+(def- wine-script ((state str) (warm-up str) (body str)) -> str
+  (cat "mkdir -p \"$WINEPREFIX\"\n"
+       "case \"$1\" in */probe.exe) " warm-up ";; esac\n"
+       "lin=\"${1%.exe}.lin\"; o=\"$1.o\"; e=\"$1.e\"; first=0\n"
+       "[ -e '" state "' ] || { first=1; : > '" state "'; }\n"
+       body "\n"))
+
+;; Environment that points the driver at the stand-ins in dir. The directory name holds an equals sign on purpose.
+(def- stand-ins ((tools str)) -> (list (pair str (? str)))
+  (list (cons "ALIEN_WINE" (cat tools "/wine")) (cons "WINE" "/nonexistent/wine") (cons "WINESERVER" nil)
+        (cons "WIN64_LD" (cat tools "/../ld")) (cons "WIN64_GCC" (cat tools "/../gcc"))))
+
+;; The driver command with some arguments.
+(def- driver ((repo str) (args (list str))) -> (list str)
+  (append (list (cat repo "/build/alien-run") "--lib-dir" "lib" "tests/multi_target/win64_diff/win64_diff_driver.aln") args))
+
+;; Jobs that run one program under every fault. Each fault gets its own tools and all share one scratch directory.
+(def- fault-jobs ((repo str) (dir str) (seed str) (cases (list (list any))) (i i64) (acc (list any))) -> (list any) (!fs !exec)
+  (if (null cases)
+    (reverse acc)
+    (let* ((f (car cases)) (tools (cat dir "/t=" (str i))))
+      (sh/mkdir-p tools)
+      (write-script (cat tools "/wine") (wine-script (cat tools "/ran") "echo 42; exit 0" (nth 1 f)))
+      (write-script (cat tools "/wineserver") (cat "[ -d \"$WINEPREFIX\" ] && echo \"$1\" >> '" tools "/stopped'\n"))
+      (fault-jobs repo dir seed (cdr cases) (fx+ i 1)
+                  (cons (vec (nth 0 f)
+                             (driver repo (list "--stock" seed "--stock-opts" "-O1" "--no-shrink" "--timeout" "10"
+                                                "--scratch" (cat dir "/scratch") "--out" (cat tools "/out")))
+                             (stand-ins tools) repo 200)
+                        acc)))))
+
+;; Check the outcome of every fault, and that the driver stopped Wine while its prefix still existed.
+(def- check-faults ((dir str) (cases (list (list any))) (results (list any)) (i i64) (fails i64)) -> i64 (!io !fs-ro !try)
+  (if (null cases)
+    fails
+    (let* ((f (car cases)) (r (car results)) (said (cat (at r 2) (at r 3)))
+           (table (sh/read-file-or (cat dir "/t=" (str i) "/out/failures.tsv") ""))
+           (stopped (sh/read-file-or (cat dir "/t=" (str i) "/stopped") "")))
+      (check-faults dir (cdr cases) (cdr results) (fx+ i 1)
+                    (fx+ fails
+                         (check (nth 0 f)
+                                (and (fx= (at r 1) (nth 2 f)) (s/contains (cat said table) (nth 3 f))
+                                     (equal stopped "-k\n-w\n") (not (s/contains said "[SKIP]")))
+                                (cat "exit " (str (at r 1)) " stopped=" stopped " " said table)))))))
+
+;; ---- Tools and options that must not be excused ----
+
+;; Command lines that are wrong, each behind what the refusal has to say.
+(def- wrong-usage () -> (list (list str))
+  (list
+    (list "no seeds given") (list "empty seed range" "--stock" "5-1") (list "bad seed: 'x'" "--stock" "x")
+    (list "bad seed: ''" "--stock" "1,") (list "for --timeout: 0" "--stock" "1" "--timeout" "0")
+    (list "for --batch: 0" "--stock" "1" "--batch" "0") (list "at most 16" "--stock" "1" "--jobs" "17")
+    (list "unknown block" "--stock" "1" "--drop" "nosuch") (list "unknown block" "--stock" "1" "--drop" "actor:threads")
+    (list "bad stock tier list" "--stock" "1" "--stock-opts" "-O3") (list "unexpected argument" "--stock" "1" "extra")
+    (list "bad actor tier list" "--actor" "1" "--actor-opts" "-O0")
+    (list "bad actor tier list" "--actor" "1" "--actor-opts" "-O1,-Os")
+    (list "repeated seed: 1" "--stock" "1,1") (list "repeated seed: 2" "--stock" "1-3,02")
+    (list "repeated seed: 0" "--actor" "0,5,0") (list "repeated seed: 5" "--stock" "5-9,1-6")
+    ;; Expanding these ranges before looking for the mistake would need far more memory than check-usage allows.
+    (list "repeated seed: 1" "--stock" "1,01,2-999999999") (list "repeated seed: 7" "--stock" "0-999999999,7")
+    (list "repeated seed: 1" "--stock" "2-999999999" "--actor" "1,01")
+    (list "repeated stock tier: -O1" "--stock" "1-999999999" "--stock-opts" "-O1,-O1")
+    (list "at most 16" "--stock" "1-999999999" "--jobs" "17")
+    (list "repeated stock tier: -O1" "--stock" "1" "--stock-opts" "-O1,-O2,-O1")
+    (list "repeated actor tier: -O2" "--actor" "1" "--actor-opts" "-O2,-O2")
+    (list "at most 9 digits" "--print" "stock" "1234567890")))
+
+;; Check that each wrong command line exits 2 and says why, within 4 GB of address space.
+(def- check-usage ((repo str) (lines (list (list str))) (fails i64)) -> i64 (!io !fs-ro !exec)
+  (if (null lines)
+    fails
+    (let* ((args (cdr (car lines))) (limited (list "/bin/sh" "-c" "ulimit -v 4000000 && exec \"$@\"" "sh"))
+           (r (sh/exec-timeout 120 nil (append limited (driver repo args)) "")) (said (cat (at r 1) (at r 2))))
+      (check-usage repo (cdr lines)
+                   (fx+ fails (check (cat "refused: " (string-join (cons "driver" args) " "))
+                                     (and (fx= (at r 0) 2) (s/contains said (car (car lines))))
+                                     (cat "exit " (str (at r 0)) " " said)))))))
+
+;; Check that one run of the driver exits with a status and says something, and that it skips only when asked.
+(def- check-run ((repo str) (name str) env (args (list str)) (status i64) (text str)) -> i64 (!io !fs-ro !exec)
+  (let* ((r (sh/exec-timeout 200 env (driver repo args) "")) (said (cat (at r 1) (at r 2))))
+    (check name (and (fx= (at r 0) status) (s/contains said text) (equal (s/contains said "[SKIP]") (s/contains text "[SKIP]")))
+           (cat "exit " (str (at r 0)) " " said))))
+
+;; All the numbers of a list added up.
+(def- sum ((xs (list i64)) (acc i64)) -> i64
+  (if (null xs) acc (sum (cdr xs) (fx+ (car xs) acc))))
+
+;; A stand-in compiler whose Linux programs are all the same script. Its Windows objects do not exist, which the
+;; stand-in linker does not notice.
+(def- compiler-script ((program str)) -> str
+  (cat "while [ $# -gt 1 ]; do [ \"$1\" = --bin ] && b=\"$2\"; shift; done\n[ -n \"$b\" ] || exit 0\n"
+       "cat > \"$b\" <<'END'\n#!/bin/sh\n" program "\nEND\nchmod +x \"$b\"\n"))
+
+;; Make a directory of stand-ins for one run and return the environment that selects them. The program is what every
+;; Linux build becomes, or "" to compile for real. The server is what the stand-in for wineserver does.
+(def- make-tools ((dir str) (name str) (warm-up str) (wine str) (server str) (program str)) -> (list (pair str (? str))) (!fs !exec)
+  (let ((tools (cat dir "/t=" name)))
+    (sh/mkdir-p tools)
+    (write-script (cat tools "/wine") (wine-script (cat tools "/ran") warm-up wine))
+    (write-script (cat tools "/wineserver") (cat server "\n"))
+    (if (equal program "")
+      (stand-ins tools)
+      (progn
+        (write-script (cat tools "/alien") (compiler-script program))
+        (cons (cons "ALIEN" (cat tools "/alien")) (stand-ins tools))))))
+
+;; What a Wine server does when it is told to stop. Every program agrees, so only the shutdown decides. Each entry is
+;; (name body wanted-status wanted-output).
+(def- server-faults () -> (list (list any))
+  (list
+    (list "a wineserver -k that fails is a failure" "[ $1 = -w ] || exit 3" 1 "wineserver -k exited 3")
+    (list "a wineserver -k that exits 1 and says why is a failure"
+          "[ $1 = -w ] || { echo denied >&2; exit 1; }" 1 "wineserver -k exited 1: denied")
+    (list "a wineserver -w that fails is a failure" "[ $1 = -k ] || exit 4" 1 "wineserver -w exited 4")
+    (list "a server that wineserver -w does not confirm gone is a failure"
+          "[ $1 = -k ] && exit 1; exit 4" 1 "wineserver -w exited 4")
+    (list "no server left to stop is fine" "[ $1 = -w ] || exit 1" 0 "pass=1 differences=0")))
+
+;; The entries of a directory in order.
+(def- entries ((dir str)) -> (list str) !fs-ro (s/sort-strings (drop-dots (sys-readdir dir))))
+
+;; Run --stop-wine on a directory with a stand-in wineserver that records what it is asked. WINESERVER names it and
+;; ALIEN_WINE says that Wine is missing, so this also checks that a named server is enough. The result is
+;; (exit-status output record).
+(def- stop-recorded ((repo str) (dir str) (left str)) -> (list any) (!fs !fs-ro !exec !try)
+  (let* ((server (cat dir "/recorder")) (record (cat dir "/record"))
+         (_w (progn (write-file record "") (write-script server (cat "echo \"$1 $WINEPREFIX\" >> '" record "'\n"))))
+         (env (list (cons "WINESERVER" server) (cons "ALIEN_WINE" "") (cons "WINE" "")))
+         (r (sh/exec-timeout 200 env (driver repo (list "--stop-wine" left)) "")))
+    (list (at r 0) (cat (at r 1) (at r 2)) (sh/read-file-or record "no record"))))
+
+;; What the recording server has to be asked for one prefix.
+(def- stops ((prefix str)) -> str (cat "-k " prefix "\n-w " prefix "\n"))
+
+;; After a run whose Wine did not stop: the prefix is still there, the driver said where, and --stop-wine reaches it.
+;; After any other run nothing is left.
+(def- check-kept ((repo str) (dir str) (scratch str) (name str) (failed bool) (said str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((left (entries scratch)))
+    (if (not failed)
+      (check (cat name ", and nothing is left") (null left) (string-join left " "))
+      (let* ((prefix (cat scratch "/" (if (null left) "nothing" (car left)) "/wineprefix")) (r (stop-recorded repo dir scratch)))
+        (fx+ (check (cat name ", and its prefix stays") (and (fx= (len left) 1) (sh/dir-p prefix) (s/contains said (cat "kept " prefix)))
+                    (cat (string-join left " ") ": " said))
+             (check (cat name ", and --stop-wine can try again") (and (fx= (nth 0 r) 0) (equal (nth 2 r) (stops prefix)))
+                    (cat "exit " (str (nth 0 r)) " " (nth 1 r) (nth 2 r))))))))
+
+;; Check the driver against every server fault, each in a scratch directory of its own.
+(def- check-servers ((repo str) (dir str) (args (list str)) (cases (list (list any))) (i i64) (fails i64)) -> i64
+  (!io !fs !fs-ro !exec !try)
+  (if (null cases)
+    fails
+    (let* ((f (car cases)) (env (make-tools dir (cat "server" (str i)) "echo 42; exit 0" "exec \"$lin\"" (nth 1 f) ""))
+           (scratch (cat dir "/server-scratch" (str i)))
+           (r (sh/exec-timeout 200 env (driver repo (append args (list "--scratch" scratch))) "")) (said (cat (at r 1) (at r 2)))
+           (bad (check (nth 0 f) (and (fx= (at r 0) (nth 2 f)) (s/contains said (nth 3 f))) (cat "exit " (str (at r 0)) " " said))))
+      (check-servers repo dir args (cdr cases) (fx+ i 1)
+                     (fx+ (fx+ fails bad) (check-kept repo dir scratch (nth 0 f) (fx= (nth 2 f) 1) said))))))
+
+;; What the fixed seed test may leave in its temporary directory: its own scratch directories, by name.
+(def- scratches ((names (list str)) (acc (list str))) -> (list str)
+  (cond
+    ((null names) (reverse acc))
+    ((s/starts-with (car names) "win64-diff-test.") (scratches (cdr names) (cons (car names) acc)))
+    (t (scratches (cdr names) acc))))
+
+;; Run the fixed seed test with stand-ins for every tool. All its programs agree, so the server decides. The result is
+;; (exit-status output temporary-directory scratch-directories-left).
+(def- run-fixed ((repo str) (dir str) (name str) (server str)) -> (list any) (!fs !fs-ro !exec)
+  (let* ((tmp (cat dir "/tmp-" name)) (_m (sh/mkdir-p tmp))
+         (env (cons (cons "TMPDIR" tmp) (make-tools dir name "echo 42; exit 0" "exec \"$lin\"" server "echo start")))
+         (r (sh/exec-timeout 200 env
+              (list (cat repo "/build/alien-run") "--lib-dir" "lib" "--lib-dir" "tests/multi_target"
+                    "tests/multi_target/win64_diff/win64_diff_test.aln" "--no-skip")
+              "")))
+    (list (at r 0) (cat (at r 1) (at r 2)) tmp (scratches (entries tmp) nil))))
+
+;; The fixed seed test makes the scratch directory the driver works in, so it must not remove a prefix that the driver
+;; kept. It has to say where the prefix is, and --stop-wine has to reach it there. Once Wine has stopped, at the first
+;; or the second attempt, nothing is left.
+(def- check-fixed ((repo str) (dir str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((once (cat dir "/failed-once"))
+         (good (run-fixed repo dir "fixed-good" "exit 0")) (stuck (run-fixed repo dir "fixed-stuck" "exit 4"))
+         (late (run-fixed repo dir "fixed-late" (cat "[ -e '" once "' ] || { : > '" once "'; exit 4; }")))
+         (left (nth 3 stuck)) (scratch (cat (nth 2 stuck) "/" (if (null left) "nothing" (car left))))
+         (inside (if (sh/dir-p scratch) (entries scratch) nil))
+         (prefix (cat scratch "/" (if (null inside) "nothing" (car inside)) "/wineprefix"))
+         (again (if (null left) (list 1 "nothing to stop" "") (stop-recorded repo dir scratch)))
+         (said (lambda (r) -> str (cat "exit " (str (nth 0 r)) " left " (string-join (nth 3 r) " ") ": " (nth 1 r)))))
+    (sum
+      (list
+        (check "the fixed seed test passes and leaves nothing when Wine stops"
+               (and (fx= (nth 0 good) 0) (s/contains (nth 1 good) "PASSED win64_diff_test") (null (nth 3 good))) (said good))
+        (check "the fixed seed test fails and keeps the prefix when Wine does not stop"
+               (and (fx= (nth 0 stuck) 1) (fx= (len left) 1) (fx= (len inside) 1) (sh/dir-p prefix)
+                    (s/contains (nth 1 stuck) (cat "kept " scratch ", to try again run ")))
+               (said stuck))
+        (check "--stop-wine reaches the prefix the fixed seed test kept"
+               (and (fx= (nth 0 again) 0) (equal (nth 2 again) (stops prefix)))
+               (cat "exit " (str (nth 0 again)) " " (nth 1 again) (nth 2 again)))
+        (check "the fixed seed test fails but leaves nothing when Wine stops at the second attempt"
+               (and (fx= (nth 0 late) 1) (s/contains (nth 1 late) "exited 4") (null (nth 3 late))) (said late)))
+      0)))
+
+;; A symbolic link below a scratch directory may lead to the prefix somebody works in, so --stop-wine has to name it,
+;; fail and leave that prefix alone, and still stop the servers of real prefixes.
+(def- check-links ((repo str) (dir str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((left (cat dir "/links")) (mine (cat dir "/mine")) (real (cat left "/win64-diff.real/wineprefix"))
+         (link (lambda ((target str) (path str)) (at (sh/exec-timeout 60 nil (list "ln" "-s" target path) "") 0)))
+         (_m (progn (sh/mkdir-p (cat mine "/wineprefix")) (sh/mkdir-p real) (sh/mkdir-p (cat left "/win64-diff.prefix"))))
+         (made (fx+ (link mine (cat left "/win64-diff.child"))
+                    (link (cat mine "/wineprefix") (cat left "/win64-diff.prefix/wineprefix"))))
+         (r (stop-recorded repo dir left)) (said (nth 1 r)) (detail (cat "exit " (str (nth 0 r)) " " said (nth 2 r))))
+    (sum
+      (list
+        (check "--stop-wine refuses a child that is a symbolic link"
+               (and (fx= made 0) (fx= (nth 0 r) 1) (s/contains said (cat left "/win64-diff.child is a symbolic link"))) detail)
+        (check "--stop-wine refuses a prefix that is a symbolic link"
+               (and (fx= made 0) (fx= (nth 0 r) 1) (s/contains said (cat left "/win64-diff.prefix/wineprefix is a symbolic link")))
+               detail)
+        (check "--stop-wine runs wineserver for the real prefix only" (equal (nth 2 r) (stops real)) detail))
+      0)))
+
+;; Check stopping what interrupted runs left behind.
+(def- check-leftovers ((repo str) (dir str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((left (cat dir "/left")) (stop (list "--stop-wine" left))
+         (_m (progn (sh/mkdir-p (cat left "/win64-diff.one/wineprefix")) (sh/mkdir-p (cat left "/win64-diff.two/wineprefix"))))
+         (one-fails "case \"$WINEPREFIX\" in *.one/*) exit 3;; esac"))
+    (sum
+      (list
+        (check-run repo "--stop-wine fails when one server does not stop" (make-tools dir "one" "" "" one-fails "") stop 1
+                   "win64-diff.one: ")
+        (check-run repo "--stop-wine succeeds when every server stops" (make-tools dir "both" "" "" "exit 0" "") stop 0 "")
+        (check-run repo "--stop-wine fails without a wineserver"
+                   (append (make-tools dir "none" "" "" "" "") (list (cons "WINESERVER" ""))) stop 1 "wineserver not found")
+        (check-run repo "--stop-wine fails when WINESERVER does not work, also without Wine"
+                   (list (cons "ALIEN_WINE" "") (cons "WINESERVER" "/nonexistent/wineserver")) stop 1
+                   "WINESERVER=/nonexistent/wineserver is not an executable")
+        (check-links repo dir))
+      0)))
+
+;; Broken or missing tools, a budget that runs out, and outputs that differ in many lines.
+(def- check-tools ((repo str) (dir str) (seed str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((base (list "--stock" seed "--stock-opts" "-O1" "--scratch" (cat dir "/scratch"))) (warm "echo 42; exit 0")
+         (args (append base (list "--no-shrink" "--out" (cat dir "/out")))) (same "exec \"$lin\"")
+         (with (lambda ((name str) (wine str) (program str)) (make-tools dir name warm wine "exit 0" program)))
+         ;; A compiler that knows every library but fails when asked for the last one.
+         (gcc (cat dir "/badgcc"))
+         (_g (write-script gcc "echo \"/lib/${1#-print-file-name=}\"\ncase $1 in *synchronization*) exit 3;; esac\n"))
+         (no-wine (list (cons "ALIEN_WINE" "") (cons "ALIEN_NO_SKIP" "1"))))
+    (sum
+      (list
+        (check-run repo "a Wine that runs nothing fails" (make-tools dir "broken" "echo broken; exit 1" "exit 1" "exit 0" "")
+                   args 1 "Wine does not run a trivial program")
+        (check-run repo "a named Wine that does not exist fails" (list (cons "ALIEN_WINE" "/nonexistent/wine")) args 1
+                   "ALIEN_WINE=/nonexistent/wine is not an executable")
+        (check-run repo "a WIN64_GCC that prints a path and fails is a failure"
+                   (append (with "gcc" same "") (list (cons "WIN64_GCC" gcc))) args 1
+                   "-print-file-name=libsynchronization.a exited 3")
+        (check-run repo "a spent budget fails" (make-tools dir "slow" "sleep 3; echo 42; exit 0" same "exit 0" "")
+                   (append args (list "--budget" "1")) 1 "ran 0 of 1 cases")
+        ;; Both sides time out with the same status and no output.
+        (check-run repo "a timeout on both platforms fails" (with "hung" same "sleep 20")
+                   (append args (list "--timeout" "1")) 1 "stock linux-run ")
+        (check-run repo "a signature names each block once, in order"
+                   (with "tags" "printf '1\\n2\\n3\\n4\\n'" "printf 'c 1\\na 2\\nc 3\\nb 4\\n'") args 1 "stock output c,a,b rc=same")
+        (check-run repo "a long output that differs in every line is judged in time"
+                   (with "long" "seq 200000 | sed 's/^/w/'" "seq 200000") args 1 ",199999,200000 rc=same")
+        (check-run repo "without Wine the driver skips, also under ALIEN_NO_SKIP=1" no-wine base 0
+                   "[SKIP] win64-diff: wine not found")
+        (check-run repo "without Wine --no-skip fails" no-wine (append base (list "--no-skip")) 1 "wine not found (--no-skip)")
+        (check-run repo "without a linker --no-skip fails" (append (with "nold" same "") (list (cons "WIN64_LD" "")))
+                   (append base (list "--no-skip")) 1 "x86_64-w64-mingw32-ld not found (--no-skip)")
+        (check-run repo "without a wineserver --no-skip fails" (append (with "nosrv" same "") (list (cons "WINESERVER" "")))
+                   (append base (list "--no-skip")) 1 "wineserver not found (--no-skip)")
+        (check-leftovers repo dir)
+        (check-fixed repo dir))
+      (check-servers repo dir args (server-faults) 0 0))))
+
+;; The first seed at or after seed that ends with an uncaught error, so both output streams carry something.
+(def- uncaught-seed ((seed i64)) -> i64 (if (gen/gen-uncaught-p seed) seed (uncaught-seed (fx+ seed 1))))
+
+;; Entry point: check the generator, then the driver against its stand-ins.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (sh/with-temp-dir "win64-diff-driver"
+    (lambda ((dir str)) -> i64
+      (let* ((cwd (sh/cwd)) (repo (if (null cwd) "." cwd)) (seed (str (uncaught-seed 1))) (scratch (cat dir "/scratch"))
+             (f1 (fx+ (check-random) (fx+ (check-pairs "stock") (fx+ (check-pairs "actor") (check-rare (rare-texts) 0)))))
+             (f2 (check-usage repo (wrong-usage) f1))
+             (_m (sh/mkdir-p scratch))
+             (_w (write-file (cat scratch "/sentinel") "keep me"))
+             (_l (write-script (cat dir "/ld") "exit 0\n"))
+             (_g (write-script (cat dir "/gcc") "echo \"/lib/${1#-print-file-name=}\"\n"))
+             (results (sh/run-parallel 6 (fault-jobs repo dir seed (faults) 0 nil)))
+             (f3 (check-faults dir (faults) results 0 f2))
+             (f4 (fx+ f3 (check-tools repo dir seed)))
+             (left (entries scratch))
+             (kept (and (equal (sh/read-file-or (cat scratch "/sentinel") "") "keep me") (fx= (len left) 1)))
+             (fails (fx+ f4 (check "a caller's scratch directory keeps its files and nothing else" kept (string-join left " ")))))
+        (print (cat (if (fx> fails 0) "FAILED" "PASSED") " win64_diff_driver_test: " (str fails) " failed"))
+        (if (fx> fails 0) 1 0)))))
+
+;; Directory entries without . and .. themselves.
+(def- drop-dots ((names (list str))) -> (list str)
+  (cond
+    ((null names) nil)
+    ((or (equal (car names) ".") (equal (car names) "..")) (drop-dots (cdr names)))
+    (t (cons (car names) (drop-dots (cdr names))))))
