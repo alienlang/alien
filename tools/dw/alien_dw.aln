@@ -59,19 +59,30 @@
           (res/Err "unexpected token outside parenthesized AQL form"))
          (t (split-aql-forms src (fx+ i 1) n depth start nil nil acc)))))))
 
-;; Execute a list of parsed AQL forms sequentially, printing errors to stderr.
-(def- run-forms-lp ((sess ss/DwAqlSession) (forms (list str))) -> (pair ss/DwAqlSession i64) (!io !fs !fs-ro !actors !try)
+;; Write a complete output line and return the CLI I/O error status if stdout fails.
+(def- write-output ((text str)) -> i64 (!io !try)
+  (let* ((n (len text))
+         (r (xa-try (lambda () -> bool
+                      (and (fx= (sys-fd-write-bytes 1 text 0 n) n)
+                           (fx= (sys-fd-write-bytes 1 "\n" 0 1) 1))))))
+    (if (and (eq (at r 0) 'ok) (at r 1))
+      0
+      (progn (print-err "ERROR: cannot write to stdout") 1))))
+
+;; Execute AQL forms in order, returning no session if stdout becomes unusable.
+(def- run-forms-lp ((sess ss/DwAqlSession) (forms (list str))) -> (pair (? ss/DwAqlSession) i64) (!io !fs !fs-ro !actors !try)
   (if (null forms)
     (cons sess 0)
     (match (ss/dw-aql-session-exec sess (car forms))
       ((res/Err e) (progn (print-err (cat "ERROR: " (s/dw-err-msg e))) (cons sess 1)))
       ((res/Ok pr)
-       (progn
-         (print (aql/dw-aql-format-table (cdr pr)))
-         (run-forms-lp (car pr) (cdr forms)))))))
+       (let ((rc (write-output (aql/dw-aql-format-table (cdr pr)))))
+         (if (fx= rc 0)
+           (run-forms-lp (car pr) (cdr forms))
+           (cons nil rc)))))))
 
 ;; Split and execute an AQL script string against `sess`, printing syntax/runtime errors to stderr.
-(def- run-script ((sess ss/DwAqlSession) (script str)) -> (pair ss/DwAqlSession i64) (!io !fs !fs-ro !actors !try)
+(def- run-script ((sess ss/DwAqlSession) (script str)) -> (pair (? ss/DwAqlSession) i64) (!io !fs !fs-ro !actors !try)
   (match (split-aql-forms script 0 (len script) 0 0 nil nil nil)
     ((res/Err msg) (progn (print-err (cat "ERROR: " msg)) (cons sess 1)))
     ((res/Ok forms) (run-forms-lp sess forms))))
@@ -82,11 +93,10 @@
     (cond
       ((null ln) 0)
       ((or (equal ln ".quit") (equal ln ".exit") (equal ln "\\q")) 0)
-      ((equal ln ".tables")
-       (let ((pr (run-forms-lp sess (list "(tables)")))) (repl-loop (car pr))))
       (t
-       (let ((pr (run-script sess ln)))
-         (repl-loop (car pr)))))))
+       (let* ((pr (run-script sess (if (equal ln ".tables") "(tables)" ln)))
+              (next (car pr)))
+         (if (null next) (cdr pr) (repl-loop next)))))))
 
 ;; Safely read a regular AQL script file, rejecting missing files, stat errors (EACCES/ELOOP), directories, and FIFOs.
 (def- read-aql-file ((fp str)) -> (res/Result str str) (!fs-ro !try)
@@ -114,7 +124,7 @@
         ((or (equal flag "-h") (equal flag "--help"))
          (if (not (null rest))
            (cli-usage-err (cat "unexpected trailing argument: " (car rest)))
-           (progn (print "AlienDW AlienQL (AQL) CLI/REPL -- Usage: alien-dw [-e \"(query ...)\" | -f file.aql | -h]") 0)))
+           (write-output "AlienDW AlienQL (AQL) CLI/REPL -- Usage: alien-dw [-e \"(query ...)\" | -f file.aql | -h]")))
         ((or (equal flag "-e") (equal flag "-c") (equal flag "--aql"))
          (cond
            ((null rest) (cli-usage-err (cat "missing AQL script operand for " flag)))

@@ -3817,6 +3817,19 @@
   (let ((r (sys-exec (append (list "build/alien-run" "--lib-dir" "lib" "tools/dw/alien_dw.aln") cli-args) "")))
     (and (not (null r)) (fx= (car r) want-rc))))
 
+;; Run the standalone binary with stdout closed so the launcher cannot mask its write status.
+(def- m1-cli-closed-stdout () -> bool (!io !exec)
+  (let* ((build (sys-exec (list "timeout" "120" "build/alien-run" "--lib-dir" "lib"
+                               "--build-only" "tools/dw/alien_dw.aln") ""))
+         (out (nth 1 build))
+         (nl (string-find out "\n" 0)))
+    (and (fx= (car build) 0) (fx> nl 0)
+         (let ((r (sys-exec (list "timeout" "20" "/bin/sh" "-c"
+                                 "exec \"$1\" -e '(tables)' >&-" "_" (sub out 0 nl)) "")))
+           (if (and (fx= (car r) 1) (equal (nth 2 r) "ERROR: cannot write to stdout\n"))
+             t
+             (progn (print "closed stdout result:" r) nil))))))
+
 ;; Helper: test CLI malformed AQL forms, comments, unknown flags, and missing operands.
 (def- m1-test-cli-validation () -> bool (!io !fs-ro !exec !try)
   (or (null (sys-stat "build/alien-run"))
@@ -3824,7 +3837,7 @@
            (m1-cli-rc-eq 0 "--call" "main" "--" "-e" "(tables)")
            (m1-cli-rc-eq 2 "--call") (m1-cli-rc-eq 1 "-e" "(tables") (m1-cli-rc-eq 1 "-e" "(tables))")
            (m1-cli-rc-eq 1 "-e" "(tables \"unclosed") (m1-cli-rc-eq 2 "--bogus") (m1-cli-rc-eq 2 "-e")
-           (m1-cli-rc-eq 2 "-e" "(tables)" "extra"))))
+           (m1-cli-rc-eq 2 "-e" "(tables)" "extra") (m1-cli-closed-stdout))))
 
 ;; Suite 33: Phase 1 storage/Iceberg/CLI adversarial hardening regressions (non-ACR safe; wire actor tests live in dw_dist_net_test).
 (def- test-m1-storage-net-cli-hardening ((tmp-root str)) -> i64 (!io !fs !fs-ro !actors !exec !try)
