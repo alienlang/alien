@@ -55,7 +55,6 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   `KERNEL_LOAD` checks and the whole `KERNEL_LIST` reply now come from the daemon leaves, and request parsers read the
   tokens in place instead of copying them. This removes about 320 lines of C from `ext/ml/alien_ml_rt.c`. Replies are
   unchanged, `INFO` runs about 40% fewer instructions, and the kernel verbs need about 27 KB less stack.
-||||||| parent of 3496021c (perf(compiler,deflate): keep u64 loop parameters unboxed at any parameter count)
 - `(f64 x)` on a multi-value return slot that the callee body proves to be a fixnum now converts inline at `-O1`,
   `-Os`, and `-O2` on every target, instead of calling the generic conversion that links the string-to-number parser.
   String, BigInt, mixed and unproven slots keep the full conversion. The AlienBrowser cold web module no longer links
@@ -202,6 +201,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   allocation probes resolve a thread ID without the deprecated name. The APK and Android Studio builds now pass
   `-mno-outline-atomics`, and the host leaf suite checks the compiled JNI bridge and the exact native exports of a
   freestanding AArch64 link instead of scraping Java source lines.
+- **Both AlienTouch iOS Swift packages now build in Xcode, and a Release app carries no hot reload:** the generated package gets a module map that names its own target and a bridge that imports it, the repository package drops the umbrella module that pulled include fragments into explicit-module precompiles, and `touch_cli.aln pack --ios-size-flags` opts a local package into the benchmark's `-Oz -mno-outline`. Xcode already dead strips and strips an archive, so the SwiftUI benchmark comparator now gets `-dead_strip` too.
 - The x86-64 compiler binary needs 15% less `.bss` and starts with a 34% smaller
   [init prefix](internals.md#init-prefix-and-static-quote-images). Lazy quote shards now store shared cells once when at
   least 256 cells are shared across shards, small quotes unpack from a packed image instead of 12,000 startup `cons`

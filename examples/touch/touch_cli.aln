@@ -32,7 +32,7 @@
 (def- usage ((rc i64)) -> i64 !io
   (print "Usage (from repository root):")
   (print "  touch_cli.aln init DIR [--name AppName]")
-  (print "  touch_cli.aln pack APP.aln --target ios|android|web|all --out DIR [--name AppName] [--allow-a11y-warn]")
+  (print "  touch_cli.aln pack APP.aln --target ios|android|web|all --out DIR [--name AppName] [--allow-a11y-warn] [--ios-size-flags]")
   (print "  touch_cli.aln dev APP.aln [--port N] [--ws-port N] [--host-bin PATH | --key FILE] [--web-dir DIR] [--android-out adb|PATH] [--once]")
   (print "  touch_cli.aln build APP.aln --target ambc|aot-c11|ios-arm64|ios-sim|android-arm64|android-apk|wasm|swiftui|compose|all --out DIR [--profile legacy|wave3|ui-v1] [--mode codegen|eject] [--app-name NAME] [--package PKG] [--policy-mask N] [--assets-dir DIR] [--headless] [--release] [--force] [--aot-only] [--direct-arm64] [--a11y-strict]")
   (print "  touch_cli.aln a11y-lint [--strict] APP.aln")
@@ -1564,8 +1564,48 @@
         (vec "ext/touch/core/am_reconcile_leaf_s.aln" "am_reconcile_leaf_s" nil)
         (vec "ext/touch/core/am_codec_leaf_s.aln" "am_codec_leaf_s" nil)))
 
+;; Name the generated module after its target and point it at the headers beside it. The repository map in
+;; ext/touch/ios/include does neither for this layout, so Xcode found no AlienTouchCore module at all.
+(def- ios-module-map () -> str
+  (cat "module AlienTouchCore {\n    header \"AMTouchConfig.h\"\n    header \"AMUIKitHost.h\"\n"
+       "    header \"am_ios_reconciler.h\"\n    header \"AMTouchApp.h\"\n    export *\n}\n"))
+
+;; Carry the library configuration in a public header, because a target's cSettings never reach its
+;; importers. Without it a Release app still saw the bytecode loader this AOT-only package does not link.
+(def- ios-config-header () -> str
+  (cat "#ifndef AM_TOUCH_CONFIG_H\n#define AM_TOUCH_CONFIG_H\n#ifndef ALIEN_TOUCH_RELEASE\n"
+       "#define ALIEN_TOUCH_RELEASE 1\n#endif\n#ifndef ALIEN_TOUCH_AOT_ONLY\n"
+       "#define ALIEN_TOUCH_AOT_ONLY 1\n#endif\n#endif\n"))
+
+;; Declare the app object the package ships, so Objective-C and Swift can register it after a plain
+;; module import and nobody needs a bridging header for one symbol.
+(def- ios-app-header () -> str
+  (cat "#ifndef AM_TOUCH_APP_H\n#define AM_TOUCH_APP_H\n#include \"am_ios_reconciler.h\"\n"
+       "#ifdef __cplusplus\nextern \"C\" {\n#endif\n"
+       "extern const AmAotVTable am_aot_vtable;\nconst AmAotVTable *am_aot_get_vtable(void);\n"
+       "#ifdef __cplusplus\n}\n#endif\n#endif\n"))
+
+;; Stage the SwiftUI bridge with the import that makes AMUIKitViewController visible to it. Swift imports are
+;; file-scoped, so depending on the C target is not enough on its own and the bridge did not compile.
+(def- stage-ios-bridge ((dst str)) -> bool (!fs !fs-ro !try)
+  (let ((src "ext/touch/ios/swiftui/AMSwiftUIBridge.swift"))
+    (if (not (sh/file-p src))
+      nil
+      (let ((rd (xa-try (lambda () -> str (read-file src)))))
+        (if (eq (at rd 0) 'ok)
+          (safe-write-file dst (if (s/contains (at rd 1) "\nimport AlienTouchCore\n")
+                                 (at rd 1)
+                                 (s/replace-all (at rd 1) "#if canImport(SwiftUI) && canImport(UIKit)\n"
+                                                "#if canImport(SwiftUI) && canImport(UIKit)\nimport AlienTouchCore\n")))
+          nil)))))
+
+;; Spell the opt-in Release size flags, or nothing. unsafeFlags is the only cSettings route to an optimization
+;; level and SwiftPM rejects it in a remote dependency, so this stays opt-in for a local drop-in package.
+(def- ios-size-csettings ((size-flags bool)) -> str
+  (if size-flags ", .unsafeFlags([\"-Oz\", \"-mno-outline\"], .when(configuration: .release))" ""))
+
 ;; Emit a drop-in iOS SwiftPM package (AlienTouchCore + AlienTouchSwiftUI + zero-VM ARM64 Mach-O object).
-(def- pack-ios ((source-path str) (src str) (app-name str) (dir str) (out-root str)) -> i64 (!io !fs !fs-ro !exec !try)
+(def- pack-ios ((source-path str) (src str) (app-name str) (dir str) (out-root str) (size-flags bool)) -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((ios-dir (cat out-root "/ios"))
          (core-dir (cat ios-dir "/Sources/AlienTouchCore/core"))
          (host-dir (cat ios-dir "/Sources/AlienTouchCore/ios"))
@@ -1587,8 +1627,10 @@
         (cond
           ((not (= rc-obj 0)) rc-obj)
           ((not (and (copy-files-to core-files core-dir) (copy-files-to ios-files host-dir)
-                     (safe-copy-file "ext/touch/ios/include/module.modulemap" (cat host-dir "/module.modulemap"))
-                     (safe-copy-file "ext/touch/ios/swiftui/AMSwiftUIBridge.swift" (cat sw-dir "/AMSwiftUIBridge.swift"))))
+                     (safe-write-file (cat host-dir "/module.modulemap") (ios-module-map))
+                     (safe-write-file (cat host-dir "/AMTouchConfig.h") (ios-config-header))
+                     (safe-write-file (cat host-dir "/AMTouchApp.h") (ios-app-header))
+                     (stage-ios-bridge (cat sw-dir "/AMSwiftUIBridge.swift"))))
            (fail "pack ios: failed to stage SwiftPM sources"))
           (t
            (let* ((pkg (cat "// swift-tools-version: 5.9\nimport PackageDescription\n\n"
@@ -1603,13 +1645,15 @@
                            "        .target(\n"
                            "            name: \"AlienTouchCore\",\n"
                            "            publicHeadersPath: \"ios\",\n"
-                           "            cSettings: [.headerSearchPath(\"core\"), .headerSearchPath(\"ios\"), .define(\"ALIEN_TOUCH_RELEASE\"), .define(\"ALIEN_TOUCH_AOT_ONLY\")],\n"
+                           "            cSettings: [.headerSearchPath(\"core\"), .headerSearchPath(\"ios\"), .define(\"ALIEN_TOUCH_RELEASE\"), .define(\"ALIEN_TOUCH_AOT_ONLY\")" (ios-size-csettings size-flags) "],\n"
                            "            linkerSettings: [.linkedFramework(\"UIKit\"), .linkedFramework(\"QuartzCore\"), .linkedFramework(\"CoreGraphics\")]\n"
                            "        ),\n"
                            "        .target(name: \"AlienTouchSwiftUI\", dependencies: [\"AlienTouchCore\"])\n"
                            "    ]\n)\n"))
                  (guide (cat "# " app-name " iOS SwiftPM Drop-In Package\n\n"
-                             "1. Add this `ios/` directory as a local Swift Package in Xcode.\n"
+                             "1. Add this `ios/` directory as a local Swift Package in Xcode, and link only the `AlienTouchCore` product "
+                             "unless the app registers native SwiftUI views. Xcode links a package product directly rather than as an "
+                             "archive, so an unused `AlienTouchSwiftUI` bridge and the Swift runtime references it brings stay in the app.\n"
                              "2. Link `Artifacts/" slug "_ios_arm64.o` (zero-VM Direct ARM64 Mach-O), "
                              "`Artifacts/alien_touch_runtime/am_ios_leaf_s_ios_arm64.o`, "
                              "`Artifacts/alien_touch_runtime/am_uikit_leaf_s_ios_arm64.o`, "
@@ -1630,7 +1674,18 @@
                              "aarch64-apple-ios --minos 15.0 -O2 --verify-ir`), link `am_vm_leaf_s_ios_arm64.o`, "
                              "and pass `-unexported_symbol _am_vm_s_consts -unexported_symbol _am_vm_s_verify "
                              "-unexported_symbol _am_vm_s_arith` to `ld -r`.\n"
-                             "3. Register `am_aot` via `AMUIKitViewController` and optional `AMSwiftUIBridge.register(...)`.\n"))
+                             "3. Write `@import AlienTouchCore;` in Objective-C (or `import AlienTouchCore` in Swift), then register "
+                             "`&am_aot_vtable` in Objective-C or `am_aot_get_vtable()` in Swift via `AMUIKitViewController` and the optional `AMSwiftUIBridge.register(...)`.\n\n"
+                             "Xcode already compiles this package at `-Os`, links the app with `-dead_strip` and strips an archive, "
+                             "so a Release app needs no linker settings of its own. "
+                             (if size-flags
+                               "This package already carries the benchmark's `-Oz -mno-outline` for Release, because it was packed with `--ios-size-flags`. "
+                               (cat "It does not use the benchmark's `-Oz -mno-outline`, because SwiftPM has no safe `cSettings` spelling "
+                                    "for an optimization level and a project setting does not reach package targets. Repack with "
+                                    "`touch_cli.aln pack --ios-size-flags` to add those flags to this local package, or pass "
+                                    "`GCC_OPTIMIZATION_LEVEL=z 'OTHER_CFLAGS=$(inherited) -mno-outline'` to `xcodebuild archive`. "))
+                             "Do not "
+                             "publish a package that carries the flags: SwiftPM rejects `unsafeFlags` in a remote dependency.\n"))
                  (rt-dir (cat art-dir "/alien_touch_runtime"))
                  (alien (if (sh/file-p "build/alien") "build/alien" "alien"))
                  (specs (cons (vec "lib/touch/am_ios_leaf_s.aln" "am_ios_leaf_s" nil)
@@ -1874,14 +1929,15 @@
 
 ;; Dispatch `touch_cli.aln pack APP.aln --target ios|android|web|all --out DIR [--name AppName] [--allow-a11y-warn]`.
 (def- pack-command ((path str) (args (list str))) -> i64 (!io !fs !fs-ro !exec !try)
-  (let ((opts (options args (list "--target" "--out" "--name") (list "--allow-a11y-warn") (map))))
+  (let ((opts (options args (list "--target" "--out" "--name") (list "--allow-a11y-warn" "--ios-size-flags") (map))))
     (if (or (null opts) (not (has opts "--target")) (not (has opts "--out")))
       (usage 2)
       (let* ((tgt (get opts "--target"))
              (out (trim-end-slash (get opts "--out")))
              (raw-name (get opts "--name"))
              (app-name (if (null raw-name) "AlienApp" raw-name))
-             (allow-a11y (has opts "--allow-a11y-warn")))
+             (allow-a11y (has opts "--allow-a11y-warn"))
+             (size-flags (has opts "--ios-size-flags")))
         (cond
           ((not (sh/file-p path)) (fail (cat "pack: app not found: " path)))
           ((not (valid-dir-arg? out)) (fail (cat "pack: invalid --out path: " out)))
@@ -1891,17 +1947,19 @@
            (fail (cat "pack: invalid --name (expected [A-Za-z][A-Za-z0-9_-]{0,47}, non-keyword): " app-name)))
           ((not (member tgt (list "ios" "android" "web" "all")))
            (fail (cat "pack: unsupported --target " tgt " (expected ios|android|web|all)")))
+          ((and size-flags (not (member tgt (list "ios" "all"))))
+           (fail (cat "pack: --ios-size-flags needs --target ios or all, not " tgt)))
           ((and (not allow-a11y) (not (= (a11y-lint-command (list "--strict" path)) 0))) 1)
           (t
            (let ((src (read-file path)))
              (sh/with-temp-dir "touch-pack"
                (lambda ((dir str))
                  (cond
-                   ((equal tgt "ios") (pack-ios path src app-name dir out))
+                   ((equal tgt "ios") (pack-ios path src app-name dir out size-flags))
                    ((equal tgt "android") (pack-android path src app-name dir out))
                    ((equal tgt "web") (pack-web path src app-name dir out))
                    (t
-                    (let ((r1 (pack-ios path src app-name dir out)))
+                    (let ((r1 (pack-ios path src app-name dir out size-flags)))
                       (if (not (= r1 0)) r1
                         (let ((r2 (pack-android path src app-name dir out)))
                           (if (not (= r2 0)) r2

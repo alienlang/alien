@@ -55,9 +55,87 @@ Every AlienTouch app declares one root `(struct State ...)` and three pure funct
 `touch_cli.aln pack --target all` produces self-contained drop-in directories with zero VM, reload, or dev-tape symbols compiled into release artifacts (`-DALIEN_TOUCH_RELEASE -DALIEN_TOUCH_AOT_ONLY`).
 
 - **iOS (UIKit & SwiftUI via SwiftPM `ios/`):**
-  - Add the generated `ios/` directory as a local Swift Package in Xcode (`AlienTouchCore` + `AlienTouchSwiftUI`).
-  - Link `ios/Artifacts/<slug>_ios_arm64.o` (Direct ARM64 Mach-O zero-VM AOT object) in Other Linker Flags.
-  - Mount `AMUIKitViewController` on `AM_PROFILE_UI_V1` and register optional native SwiftUI escape-hatch views via `AMSwiftUIBridge.register(on:kind:content:)` (Swift 6 strict-concurrency verified).
+  - Add the generated `ios/` directory as a local Swift Package in Xcode, and link only the `AlienTouchCore` product unless the app registers native SwiftUI views. Xcode links a package product directly rather than as an archive, so an unused `AlienTouchSwiftUI` bridge stays in the app.
+  - Link the app object and every runtime leaf named in the generated `ios/INTEGRATION.md` in Other Linker Flags. The app object alone does not link.
+  - Write `@import AlienTouchCore;` in Objective-C, or `import AlienTouchCore` in Swift. Mount `AMUIKitViewController` on `AM_PROFILE_UI_V1`, register `&am_aot_vtable` in Objective-C or `am_aot_get_vtable()` in Swift, and add optional native SwiftUI escape-hatch views via `AMSwiftUIBridge.register(on:kind:content:)`.
+  - **What Xcode already does, and what it does not.** A Release build compiles package C at `-Os`, links the app with `-dead_strip`, and strips every symbol from an archive, so the app target needs no linker settings of its own. Xcode does not use the benchmark's `-Oz -mno-outline`. SwiftPM has no safe `cSettings` spelling for an optimization level, and a project setting does not reach package targets. Pack with `--ios-size-flags` to add those flags to the local package, or pass `GCC_OPTIMIZATION_LEVEL=z 'OTHER_CFLAGS=$(inherited) -mno-outline'` to `xcodebuild archive`, which reaches every target. Do not publish a package that carries the flags, because SwiftPM rejects `unsafeFlags` in a remote dependency.
+  - **The repository package is not AOT-only.** [`ext/touch/Package.swift`](../ext/touch/Package.swift) also serves AMBC apps that load bytecode at launch, so its VM stays in every configuration. Its Release builds do drop hot reload, the gesture tape and the dev error HUD. Build Debug when you want reload back. Use the packed package above when you want no VM at all.
+
+  Both examples need the scene manifest Xcode's template creates, with `UISceneDelegateClassName` set to `SceneDelegate` in Objective-C and `$(PRODUCT_MODULE_NAME).SceneDelegate` in Swift. Remove the template's `UISceneStoryboardFile` key and its `UIMainStoryboardFile` entry, since these examples build the window in code. Recent iOS refuses to launch an app that hasn't adopted the scene lifecycle. The generated module declares the app object it ships, so registration needs no bridging header in either language. In Objective-C, `main.m` is the whole app target:
+
+  ```objc
+  #import <UIKit/UIKit.h>
+  @import AlienTouchCore;
+
+  @interface AppDelegate : UIResponder <UIApplicationDelegate>
+  @end
+  @implementation AppDelegate
+  @end
+
+  @interface SceneDelegate : UIResponder <UIWindowSceneDelegate>
+  @property(nonatomic, strong) UIWindow *window;
+  @property(nonatomic, strong) AMUIKitViewController *host;
+  @end
+
+  @implementation SceneDelegate
+  - (void)scene:(UIScene *)scene
+      willConnectToSession:(UISceneSession *)session
+                   options:(UISceneConnectionOptions *)options {
+    (void)session;
+    (void)options;
+    if (![scene isKindOfClass:UIWindowScene.class]) return;
+    self.window = [[UIWindow alloc] initWithWindowScene:(UIWindowScene *)scene];
+    self.host = [[AMUIKitViewController alloc]
+        initWithProfile:AM_PROFILE_UI_V1
+             policyMask:(AM_CAP_TIMER | AM_CAP_HAPTIC)
+             slabConfig:&AM_SLAB_FEED];
+    [self.host registerAotModule:&am_aot_vtable];
+    self.window.rootViewController = self.host;
+    [self.window makeKeyAndVisible];
+  }
+  @end
+
+  int main(int argc, char *argv[]) {
+    @autoreleasepool {
+      return UIApplicationMain(argc, argv, nil, NSStringFromClass([AppDelegate class]));
+    }
+  }
+  ```
+
+  In Swift, the same app is `AppDelegate.swift`. It can't go in `main.swift`, because Swift treats that file as top-level code and rejects `@main` there.
+
+  ```swift
+  import AlienTouchCore
+  import UIKit
+
+  @main
+  final class AppDelegate: UIResponder, UIApplicationDelegate {}
+
+  final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
+      var window: UIWindow?
+      var host: AMUIKitViewController?
+
+      func scene(_ scene: UIScene, willConnectTo session: UISceneSession,
+                 options connectionOptions: UIScene.ConnectionOptions) {
+          guard let windowScene = scene as? UIWindowScene else { return }
+          let window = UIWindow(windowScene: windowScene)
+          let host = withUnsafePointer(to: AM_SLAB_FEED) { slab in
+              AMUIKitViewController(profile: UInt32(AM_PROFILE_UI_V1.rawValue),
+                                    policyMask: UInt32(AM_CAP_TIMER | AM_CAP_HAPTIC),
+                                    slabConfig: slab)
+          }
+          guard let host else { return }
+          _ = host.registerAotModule(am_aot_get_vtable())
+          window.rootViewController = host
+          window.makeKeyAndVisible()
+          self.window = window
+          self.host = host
+      }
+  }
+  ```
+
+  Each package keeps importers honest in its own way, and calling an API the library doesn't contain is a compile error either way. The packed package carries `AMTouchConfig.h` in its public headers, and that header states its AOT-only configuration outright. The repository package sets its state explicitly in both configurations, and its public reconciler header gives module importers the Release state whenever `DEBUG` is missing or zero. Code that includes headers textually doesn't run that module check, TouchKit included, although a packed app can include `AMTouchConfig.h` itself. Other textual targets should define `ALIEN_TOUCH_RELEASE` in Release, plus `ALIEN_TOUCH_AOT_ONLY` when they link the packed package.
+
 - **Android (Views & Jetpack Compose via Gradle/AAR `android/`):**
   - Include the generated `android/` module in `settings.gradle`; `build.gradle` enables `com.android.library`, `org.jetbrains.kotlin.android`, Jetpack Compose, `minSdk 29`, `compileSdk 35`, and `arm64-v8a` with 16 KB ELF page-size alignment (`-Wl,-z,max-page-size=16384`).
   - `src/main/cpp/CMakeLists.txt` compiles the freestanding C11 core and [`am_jni_bridge.c`](../ext/touch/android/am_jni_bridge.c) against `Artifacts/<slug>_android_arm64.o`.

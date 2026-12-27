@@ -23,7 +23,8 @@
 (import sh :as sh)
 (import clean_aot_kit :only (load-u32le validate-dex-bytes push-u32le-list push-zeros wrap-dex-hdr
                              make-dex-fixture-2str ins-sorted json-str join-sep split-byte split-lines
-                             home-path env-or-home-exe sdk-exe))
+                             home-path env-or-home-exe sdk-exe canonical-linux-wall-methodology canonical-linux-perf-methodology
+                             canonical-linux-gradle-methodology canonical-macos-ios-methodology))
 
 ;; Record describing one AlienTouch workload to compile.
 (struct Workload
@@ -1406,7 +1407,7 @@
        "  \"dexdump_available\": " (if dexdump-ok "true" "false") ",\n"
        (if skip-gradle ""
          "  \"gradle_kotlin_in_process\": true,\n  \"gradle_kotlin_incremental\": false,\n")
-       "  \"methodology\": \"Cold-process clean AOT compilation (fresh execve per run, all output artifacts and Gradle build/.gradle directories deleted before each trial, zero hot reload, zero compiler daemon, zero incremental cache; C11 -O2 uses production -DALIEN_TOUCH_RELEASE -DALIEN_TOUCH_AOT_ONLY -Wl,--gc-sections; stripped ELF sizes measured via strip -s + /usr/bin/size -A .text + gzip -9 -n).\",\n"
+       "  \"methodology\": " (json-str (canonical-linux-wall-methodology)) ",\n"
        "  \"toolchains\": {\n"
        "    \"clang\": " (json-str clang-ver) ",\n"
        "    \"swiftc\": " (json-str swift-ver) ",\n"
@@ -1429,7 +1430,7 @@
        "  \"c11_core_source_count\": " (str (len (core-oracle-aot-srcs))) ",\n"
        "  \"strip_outside_timing\": true,\n"
        "  \"dexdump_available\": " (if dexdump-ok "true" "false") ",\n"
-       "  \"methodology\": \"Cold-process hardware retired user-space instructions (/usr/bin/perf stat -x , -e instructions:u directly around each compiler argv, summed across pipeline steps with zero shell wrapper, measured independently from wall-time runs so wall runs incur zero perf overhead) plus stripped ELF release sizes (strip -s + /usr/bin/size -A .text + gzip -9 -n).\",\n"
+       "  \"methodology\": " (json-str (canonical-linux-perf-methodology)) ",\n"
        "  \"toolchains\": {\n"
        "    \"clang\": " (json-str clang-ver) ",\n"
        "    \"swiftc\": " (json-str swift-ver) ",\n"
@@ -1452,7 +1453,7 @@
        "  \"strip_outside_timing\": true,\n"
        "  \"zero_vm_symbols_audit_scope\": \"final-timed-release-links-before-strip\",\n"
        "  \"cpu\": " (json-str cpu-brand) ",\n"
-       "  \"methodology\": \"Cold-process clean AOT compilation on Apple Silicon macOS targeting arm64-apple-ios17.0 (iphoneos SDK). Every trial deletes all output objects and binaries before timing; zero hot reload, zero compiler daemon, zero incremental cache. Release Alien and C11 builds use production -DALIEN_TOUCH_RELEASE -DALIEN_TOUCH_AOT_ONLY -Wl,-dead_strip (omitting am_reload.c, verified 0 VM/reload symbols pre-strip on the final timed release link via xcrun nm -U). Stripping occurs outside timing. Raw, __TEXT/__text (xcrun size -m), and gzip -9 -n sizes are measured on that stripped Mach-O executable (excluding demo assets).\",\n"
+       "  \"methodology\": " (json-str (canonical-macos-ios-methodology)) ",\n"
        "  \"toolchains\": {\n"
        "    \"xcode\": " (json-str xcode-ver) ",\n"
        "    \"swiftc\": " (json-str swift-ver) ",\n"
@@ -1476,7 +1477,7 @@
        "  \"gradle_kotlin_in_process\": true,\n"
        "  \"gradle_kotlin_incremental\": false,\n"
        "  \"dexdump_available\": " (if dexdump-ok "true" "false") ",\n"
-       "  \"methodology\": \"Cold-process clean Android SDK 35 Gradle compilation (Gradle --no-daemon --no-build-cache --no-configuration-cache --offline; Kotlin compiler in-process with incrementality disabled; app/build, .gradle and .kotlin deleted before every trial; downloaded dependencies kept warm) plus separate /usr/bin/perf stat -x , -e instructions:u retired user-space instruction counts and release APK + classes.dex (raw and gzip-9) sizes excluding demo assets.\",\n"
+       "  \"methodology\": " (json-str (canonical-linux-gradle-methodology)) ",\n"
        "  \"toolchains\": {\n"
        "    \"gradle\": " (json-str gradle-ver) ",\n"
        "    \"android_sdk\": \"Android SDK 35, build-tools 35.0.0 (d8), AGP 8.7.3, Kotlin 2.1.21, Compose BOM 2025.02.00, minSdk 26, JDK 21\"\n"
@@ -1844,13 +1845,13 @@
          (st-sw-o (measure-steps (list sw-b-rel)
                     (list (list "xcrun" "--sdk" "iphoneos" "swiftc"
                                 "-swift-version" "6" "-strict-concurrency=complete"
-                                "-target" "arm64-apple-ios17.0" "-O"
+                                "-target" "arm64-apple-ios17.0" "-O" "-Xlinker" "-dead_strip"
                                 sw-gen sw-app "-o" sw-b-rel))
                     sw-b-rel sw-w sw-n (cat id " swiftc -O")))
          (st-sw-osz (measure-ios-swift-release
                       (list "xcrun" "--sdk" "iphoneos" "swiftc"
                             "-swift-version" "6" "-strict-concurrency=complete"
-                            "-target" "arm64-apple-ios17.0" "-Osize"
+                            "-target" "arm64-apple-ios17.0" "-Osize" "-Xlinker" "-dead_strip"
                             sw-gen sw-app "-o" sw-b-osz)
                       sw-b-osz sw-w sw-n (cat id " swiftc -Osize")))
          (sz-sw-osz (macho-size sw-b-osz (cat id " swiftc -Osize stripped")))
@@ -1929,13 +1930,13 @@
          (st-hw-o (measure-steps (list hw-rel)
                     (list (list "xcrun" "--sdk" "iphoneos" "swiftc" "-parse-as-library"
                                 "-swift-version" "6" "-strict-concurrency=complete"
-                                "-target" "arm64-apple-ios17.0" "-O"
+                                "-target" "arm64-apple-ios17.0" "-O" "-Xlinker" "-dead_strip"
                                 hw-src "-o" hw-rel))
                     hw-rel hw-w hw-n "handwritten PulseFeedApp.swift -O"))
          (st-hw-osz (measure-ios-swift-release
                       (list "xcrun" "--sdk" "iphoneos" "swiftc" "-parse-as-library"
                             "-swift-version" "6" "-strict-concurrency=complete"
-                            "-target" "arm64-apple-ios17.0" "-Osize" hw-src "-o" hw-osz)
+                            "-target" "arm64-apple-ios17.0" "-Osize" "-Xlinker" "-dead_strip" hw-src "-o" hw-osz)
                       hw-osz hw-w hw-n "handwritten PulseFeedApp.swift -Osize"))
          (sz-hw-osz (macho-size hw-osz "handwritten PulseFeedApp.swift -Osize stripped"))
          (_ (print (cat "  [macos-ios handwritten PulseFeedApp.swift] swiftui(-Onone/-O/-Osize)="
