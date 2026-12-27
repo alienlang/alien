@@ -6,6 +6,8 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- Moved Android AAudio host request, buffer and fallback policy into verified Typed Alien-S leaves.
+  The NDK adapter keeps the SDK calls and callback wiring.
 - **SMP network C rival:** The SMP network suite now checks that the `gcc -O3` twin imports no leaf logic, on top
   of checking that it exports all 21 leaves. Exporting the names was never enough, since a twin that called a
   Typed Alien-S leaf for its checksum or frame walk would pass that check while the benchmark compared Alien-S

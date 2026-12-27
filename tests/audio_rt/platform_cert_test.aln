@@ -168,7 +168,7 @@
          (s1 (sh/path-join root "lib/audio_rt/adsp_native_leaf_s.aln"))
          (s2 (sh/path-join root "ext/audio_rt/native/adsp_shim_leaf_s.aln"))
          (s3 (sh/path-join root "ext/audio_rt/native/adsp_interpose_s.aln"))
-         (s4 (sh/path-join root "tests/audio_rt/a64_smoke_s.aln"))
+         (s4 (sh/path-join root "tests/audio_rt/compiler/a64_smoke_s.aln"))
          (host (sh/path-join root "ext/audio_rt/apple/adsp_coreaudio_host_leaf_s.aln"))
          (run1 (lambda ((src str) (tgt str) (extra (list str)) (out str)) -> i64
                  (let ((r (sh/exec-cmd (append (list ab "--alien-s" "--hidden" "-O2" "--verify-ir" "--target" tgt)
@@ -191,10 +191,20 @@
          (e4 (fx+ (run1 s1 "aarch64-apple-ios-sim" (list "--minos" "17.0") (sh/path-join dir "adsp_native_leaf_s_iossim.o"))
                   (fx+ (run1 s2 "aarch64-apple-ios-sim" (list "--minos" "17.0") (sh/path-join dir "adsp_shim_leaf_s_iossim.o"))
                        (run1 s4 "aarch64-apple-ios-sim" (list "--minos" "17.0") (sh/path-join dir "a64_smoke_s_iossim.o"))))))
-    (fx+ (fx+ e1 (fx+ e2 (fx+ e3 e4)))
+    (fx+ (fx+ (fx+ e1 (fx+ e2 (fx+ e3 e4))) (emit-android-host-leaf root dir))
          (fx+ (run1 host "aarch64-apple-darwin" (list "--minos" "14.0") (sh/path-join dir "adsp_coreaudio_host_leaf_macos.o"))
               (fx+ (run1 host "aarch64-apple-ios" (list "--minos" "17.0") (sh/path-join dir "adsp_coreaudio_host_leaf_ios.o"))
                    (run1 host "aarch64-apple-ios-sim" (list "--minos" "17.0") (sh/path-join dir "adsp_coreaudio_host_leaf_iossim.o")))))))
+
+;; The Android SDK shell links this hidden ABI and includes its generated declarations.
+(def- emit-android-host-leaf ((root str) (dir str)) -> i64 (!io !exec)
+  (let ((r (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--verify-ir" "--hidden" "-O2"
+                             "--target" "aarch64-linux-android" "--android-api" "29"
+                             "--file" (sh/path-join root "ext/audio_rt/android/adsp_aaudio_host_leaf_s.aln")
+                             "--out-obj" (sh/path-join dir "adsp_aaudio_host_leaf_s_android.o")
+                             "--emit-header" (sh/path-join dir "adsp_aaudio_host_leaf_s.h")) "")))
+    (if (fx= (at r 0) 0) 0
+      (progn (print-err (cat "[FAIL] Android AAudio host leaves:\n" (at r 1) (at r 2))) 1))))
 
 ;; Emit all 5 certification kernels, Typed Alien-S native leaf objects, and write `refs_fused.txt` + `w3_proc_size.txt`.
 (def- emit-all-kernels ((root str) (dir str)) -> i64 (!io !fs !exec)
@@ -237,7 +247,12 @@
         "adsp_s_ip_init_is_ready" "adsp_s_ip_depth_step" "adsp_s_ip_should_trap"
         "adsp_s_ip_open_needs_mode" "adsp_s_ip_fmt_violation"))
 
-;; Expected 9 hidden Typed Alien-S leaves in `tests/audio_rt/a64_smoke_s.aln`.
+;; Expected hidden policy ABI for the Android AAudio SDK adapter.
+(def- aaudio-host-leaf-expected-syms () -> (list str)
+  (list "adsp_s_aa_host_request_ok" "adsp_s_aa_host_handle_ok" "adsp_s_aa_host_buffer_request"
+        "adsp_s_aa_host_buffer_set_ok" "adsp_s_aa_host_retry_shared" "adsp_s_aa_host_no_stream"))
+
+;; Expected 9 hidden Typed Alien-S leaves in `tests/audio_rt/compiler/a64_smoke_s.aln`.
 (def- smoke-leaf-expected-syms () -> (list str)
   (list "adsp_s_smoke_fill" "adsp_s_smoke_plan" "adsp_s_smoke_dump" "adsp_s_smoke_energy1" "adsp_s_smoke_energy2"
         "adsp_s_smoke_w3_flag" "adsp_s_smoke_parse_u32" "adsp_s_smoke_bt_classify" "adsp_s_smoke_bt_verdict"))
@@ -370,6 +385,7 @@
                                  (sh/path-join dir "adsp_shim_leaf_s_android.o") (sh/path-join dir "a64_smoke_s_android.o")
                                  (sh/path-join root "ext/audio_rt/android/adsp_aaudio_core.c")
                                  (sh/path-join root "ext/audio_rt/android/adsp_aaudio_host.c")
+                                 (sh/path-join dir "adsp_aaudio_host_leaf_s_android.o")
                                  (sh/path-join dir "adsp_w1_gain_mix_android.o")
                                  (sh/path-join dir "adsp_w1_biquad8_android.o")
                                  (sh/path-join dir "adsp_w2_svf16_android.o")
@@ -570,7 +586,7 @@
               (obj (sh/path-join dir "a64_smoke_s_host.o"))
               (src (sh/path-join dir "a64_smoke_s_unit.c"))
               (bin (sh/path-join dir "a64_smoke_s_unit"))
-              (rl (compile-host-leaf ab root tgt "tests/audio_rt/a64_smoke_s.aln" obj))
+              (rl (compile-host-leaf ab root tgt "tests/audio_rt/compiler/a64_smoke_s.aln" obj))
               (_w (write-file src (smoke-leaf-harness-c)))
               (rb (sh/exec-cmd (list (or cc "clang") "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math"
                                      "-Wall" "-Wextra" "-Werror" (cat "-I" dir) src obj "-lm" "-o" bin) "")))
@@ -597,7 +613,7 @@
               (bin (sh/path-join dir "a64_android_smoke_host"))
               (rl (fx+ (compile-host-leaf ab root tgt "lib/audio_rt/adsp_native_leaf_s.aln" nl)
                        (fx+ (compile-host-leaf ab root tgt "ext/audio_rt/native/adsp_shim_leaf_s.aln" sl)
-                            (compile-host-leaf ab root tgt "tests/audio_rt/a64_smoke_s.aln" kl))))
+                            (compile-host-leaf ab root tgt "tests/audio_rt/compiler/a64_smoke_s.aln" kl))))
               (rb (sh/exec-cmd (list (or cc "clang") "-std=c11" "-O2" "-ffp-contract=off" "-Wall" "-Wextra" "-Werror"
                                      (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" dir)
                                      (sh/path-join root "tests/audio_rt/a64_android_smoke.c")
@@ -737,7 +753,8 @@
              (r-leaf (fx+ (fx+ (audit-a64-leaf-elf re (sh/path-join work "adsp_native_leaf_s_android.o") nil)
                                (audit-a64-leaf-elf re (sh/path-join work "adsp_shim_leaf_s_android.o") (shim-leaf-expected-syms)))
                           (fx+ (audit-a64-leaf-elf re (sh/path-join work "adsp_interpose_s_android.o") (interpose-leaf-expected-syms))
-                               (audit-a64-leaf-elf re (sh/path-join work "a64_smoke_s_android.o") (smoke-leaf-expected-syms)))))
+                               (fx+ (audit-a64-leaf-elf re (sh/path-join work "a64_smoke_s_android.o") (smoke-leaf-expected-syms))
+                                    (audit-a64-leaf-elf re (sh/path-join work "adsp_aaudio_host_leaf_s_android.o") (aaudio-host-leaf-expected-syms))))))
              (r-ndk (check-android-ndk-link root work re))
              (r-par (refs-parity-selftest (read-file (sh/path-join work "refs_fused.txt"))))
              (r-smoke (check-smoke-leaf-host root work))
