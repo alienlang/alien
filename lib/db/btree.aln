@@ -33,36 +33,47 @@
   ;; Return the total number of entries in tree tr in O(1).
   (def ord-size ((tr OrdTree)) -> i64 (sz-of tr))
 
-  ;; Compare two OrdKey records by DbVal first, then ascending primary key.
-  (def- cmp-ordkey ((a OrdKey) (b OrdKey)) -> i64
-    (let ((vc (dbt/dbval-compare (ordkey-val a) (ordkey-val b))))
+  ;; Compare a value and primary key with an existing key without boxing the target.
+  (def- cmp-key-parts ((val dbt/DbVal) (pk i64) (key OrdKey)) -> i64
+    (let ((vc (dbt/dbval-compare val (ordkey-val key))))
       (if (not (fx= vc 0))
         vc
-        (let ((pa (ordkey-pk a)) (pb (ordkey-pk b))) (cond ((fx< pa pb) -1) ((fx> pa pb) 1) (t 0))))))
+        (let ((other (ordkey-pk key))) (cond ((fx< pk other) -1) ((fx> pk other) 1) (t 0))))))
+
+  ;; Compare two ordered keys using the same order as allocation-free lookup.
+  (def- cmp-ordkey ((a OrdKey) (b OrdKey)) -> i64
+    (cmp-key-parts (ordkey-val a) (ordkey-pk a) b))
 
   ;; Smart node constructor computing height and subtree size from children.
   (def- mk-node ((k OrdKey) (l OrdTree) (r OrdTree)) -> OrdTree
     (let ((hl (h-of l)) (hr (h-of r)))
       (OrdNode (fx+ 1 (if (fx> hl hr) hl hr)) (fx+ 1 (fx+ (sz-of l) (sz-of r))) k l r)))
 
-  ;; Compute AVL balance factor (height(left) - height(right)).
-  (def- bal-factor ((tr OrdTree)) -> i64 (match tr (OrdEmpty 0) ((OrdNode _ _ _ l r) (fx- (h-of l) (h-of r)))))
+  ;; Rotate a left-heavy subtree, building only nodes that survive the rotation.
+  (def- rotate-right ((k OrdKey) (l OrdTree) (r OrdTree)) -> OrdTree
+    (match l
+      (OrdEmpty (mk-node k l r))
+      ((OrdNode _ _ x a b)
+       (match b
+         ((OrdNode h _ y bl br) :when (fx> h (h-of a)) (mk-node y (mk-node x a bl) (mk-node k br r)))
+         (_ (mk-node x a (mk-node k b r)))))))
 
-  ;; Single right rotation around a left-heavy node.
-  (def- rot-right ((tr OrdTree)) -> OrdTree
-    (match tr ((OrdNode _ _ y (OrdNode _ _ x a b) c) (mk-node x a (mk-node y b c))) (_ tr)))
-
-  ;; Single left rotation around a right-heavy node.
-  (def- rot-left ((tr OrdTree)) -> OrdTree
-    (match tr ((OrdNode _ _ x a (OrdNode _ _ y b c)) (mk-node y (mk-node x a b) c)) (_ tr)))
+  ;; Rotate a right-heavy subtree, building only nodes that survive the rotation.
+  (def- rotate-left ((k OrdKey) (l OrdTree) (r OrdTree)) -> OrdTree
+    (match r
+      (OrdEmpty (mk-node k l r))
+      ((OrdNode _ _ y b c)
+       (match b
+         ((OrdNode h _ x bl br) :when (fx> h (h-of c)) (mk-node x (mk-node k l bl) (mk-node y br c)))
+         (_ (mk-node y (mk-node k l b) c))))))
 
   ;; Restore AVL height invariant after an insertion or deletion.
   (def- rebalance ((k OrdKey) (l OrdTree) (r OrdTree)) -> OrdTree
-    (let ((bf (fx- (h-of l) (h-of r))))
+    (let* ((hl (h-of l)) (hr (h-of r)) (bf (fx- hl hr)))
       (cond
-        ((fx> bf 1) (if (fx< (bal-factor l) 0) (rot-right (mk-node k (rot-left l) r)) (rot-right (mk-node k l r))))
-        ((fx< bf -1) (if (fx> (bal-factor r) 0) (rot-left (mk-node k l (rot-right r))) (rot-left (mk-node k l r))))
-        (t (mk-node k l r)))))
+        ((fx> bf 1) (rotate-right k l r))
+        ((fx< bf -1) (rotate-left k l r))
+        (t (OrdNode (fx+ 1 (if (fx> hl hr) hl hr)) (fx+ 1 (fx+ (sz-of l) (sz-of r))) k l r)))))
 
   ;; Type tag for DbInt matching db.types/dbval-type-tag (DbNull=0, DbBool=1, DbInt=2, DbReal=3, DbText=4, DbBytes=5).
   (def- DB-INT-TAG () -> i64 2)
@@ -93,25 +104,25 @@
       ((and (not (null lo)) (fx<= (cmp-ordkey (car ks) lo) 0)) nil)
       (t (keys-asc-above-p (cdr ks) (car ks)))))
 
+  ;; Build a leaf around one already boxed key.
+  (def- ord-leaf ((key OrdKey)) -> OrdTree (OrdNode 1 1 key (OrdEmpty) (OrdEmpty)))
+
+  ;; Consume up to three keys, keeping the two-key shape right-biased in either input order.
+  (def- build-short ((ks (list OrdKey)) (n i64) (desc bool)) -> (pair OrdTree (list OrdKey))
+    (let ((first (car ks)) (tail (cdr ks)))
+      (if (or (fx= n 1) (null tail))
+        (cons (ord-leaf first) tail)
+        (let ((second (car tail)) (rest (cdr tail)))
+          (if (and (fx= n 3) (not (null rest)))
+            (let ((third (car rest)))
+              (cons (OrdNode 2 3 second (ord-leaf (if desc third first)) (ord-leaf (if desc first third))) (cdr rest)))
+            (cons (OrdNode 2 2 (if desc second first) (OrdEmpty) (ord-leaf (if desc first second))) rest))))))
+
   ;; Build a height-balanced tree from the first n keys of ascending ks, paired with the unused tail of ks.
   (def- build-asc ((ks (list OrdKey)) (n i64)) -> (pair OrdTree (list OrdKey))
     (cond
       ((or (fx<= n 0) (null ks)) (cons (OrdEmpty) ks))
-      ((fx= n 1) (cons (OrdNode 1 1 (car ks) (OrdEmpty) (OrdEmpty)) (cdr ks)))
-      ((fx= n 2)
-       (let ((t1 (cdr ks)))
-         (if (null t1)
-           (cons (OrdNode 1 1 (car ks) (OrdEmpty) (OrdEmpty)) nil)
-           (cons (OrdNode 2 2 (car ks) (OrdEmpty) (OrdNode 1 1 (car t1) (OrdEmpty) (OrdEmpty))) (cdr t1)))))
-      ((fx= n 3)
-       (let ((t1 (cdr ks)))
-         (cond
-           ((null t1) (cons (OrdNode 1 1 (car ks) (OrdEmpty) (OrdEmpty)) nil))
-           ((null (cdr t1)) (cons (OrdNode 2 2 (car ks) (OrdEmpty) (OrdNode 1 1 (car t1) (OrdEmpty) (OrdEmpty))) nil))
-           (t
-            (let ((t2 (cdr t1)))
-              (cons (OrdNode 2 3 (car t1) (OrdNode 1 1 (car ks) (OrdEmpty) (OrdEmpty))
-                      (OrdNode 1 1 (car t2) (OrdEmpty) (OrdEmpty))) (cdr t2)))))))
+      ((fx<= n 3) (build-short ks n nil))
       (t
        (let* ((nl (fxshr (fx- n 1) 1)) (lp (build-asc ks nl)) (mid (cdr lp)))
          (if (null mid)
@@ -119,27 +130,27 @@
            (let ((rp (build-asc (cdr mid) (fx- (fx- n 1) nl))))
              (cons (mk-node (car mid) (car lp) (car rp)) (cdr rp))))))))
 
+  ;; Reuse the boxed column value when populating either kind of bulk-built tree.
+  (def- row-key ((row dbt/DbRow) (col i64)) -> OrdKey
+    (make-ordkey (at (dbt/dbrow-vals row) col) (dbt/dbrow-pk row)))
+
   ;; Recursive bottom-up balanced OrdTree builder over ascending rows[lo..hi) reusing boxed column values.
   (def- build-sorted-rows-rec ((rows (vec dbt/DbRow)) (col i64) (lo i64) (hi i64) (empty OrdTree)) -> OrdTree
     (let ((sz (fx- hi lo)))
       (cond
         ((fx<= sz 0) empty)
-        ((fx= sz 1)
-         (let ((r0 (at rows lo)))
-           (OrdNode 1 1 (make-ordkey (at (dbt/dbrow-vals r0) col) (dbt/dbrow-pk r0)) empty empty)))
+        ((fx= sz 1) (OrdNode 1 1 (row-key (at rows lo) col) empty empty))
         ((fx= sz 2)
-         (let ((r0 (at rows lo)) (r1 (at rows (fx+ lo 1))))
-           (OrdNode 2 2 (make-ordkey (at (dbt/dbrow-vals r1) col) (dbt/dbrow-pk r1))
-             (OrdNode 1 1 (make-ordkey (at (dbt/dbrow-vals r0) col) (dbt/dbrow-pk r0)) empty empty) empty)))
+         (OrdNode 2 2 (row-key (at rows (fx+ lo 1)) col)
+           (OrdNode 1 1 (row-key (at rows lo) col) empty empty) empty))
         ((fx= sz 3)
-         (let ((r0 (at rows lo)) (r1 (at rows (fx+ lo 1))) (r2 (at rows (fx+ lo 2))))
-           (OrdNode 2 3 (make-ordkey (at (dbt/dbrow-vals r1) col) (dbt/dbrow-pk r1))
-             (OrdNode 1 1 (make-ordkey (at (dbt/dbrow-vals r0) col) (dbt/dbrow-pk r0)) empty empty)
-             (OrdNode 1 1 (make-ordkey (at (dbt/dbrow-vals r2) col) (dbt/dbrow-pk r2)) empty empty))))
+         (OrdNode 2 3 (row-key (at rows (fx+ lo 1)) col)
+           (OrdNode 1 1 (row-key (at rows lo) col) empty empty)
+           (OrdNode 1 1 (row-key (at rows (fx+ lo 2)) col) empty empty)))
         (t
          (let* ((mid (fxshr (fx+ lo hi) 1)) (l (build-sorted-rows-rec rows col lo mid empty))
-                (r (build-sorted-rows-rec rows col (fx+ mid 1) hi empty)) (row (at rows mid)))
-           (OrdNode (fx+ 1 (h-of l)) sz (make-ordkey (at (dbt/dbrow-vals row) col) (dbt/dbrow-pk row)) l r))))))
+                (r (build-sorted-rows-rec rows col (fx+ mid 1) hi empty)))
+           (OrdNode (fx+ 1 (h-of l)) sz (row-key (at rows mid) col) l r))))))
 
   ;; Build a balanced OrdTree in O(N) from rows already sorted by (col, pk), clamping n to [0, len(rows)].
   (def ord-from-sorted-rows ((rows (vec dbt/DbRow)) (col i64) (n i64)) -> OrdTree
@@ -151,13 +162,11 @@
     (let ((sz (fx- hi lo)))
       (cond
         ((fx<= sz 0) empty)
-        ((fx= sz 1)
-         (let ((r0 (at rows (i64-vec-ref perm lo))))
-           (OrdNode 1 1 (make-ordkey (at (dbt/dbrow-vals r0) col) (dbt/dbrow-pk r0)) empty empty)))
+        ((fx= sz 1) (OrdNode 1 1 (row-key (at rows (i64-vec-ref perm lo)) col) empty empty))
         (t
          (let* ((mid (fxshr (fx+ lo hi) 1)) (l (build-perm-rows-rec rows perm col lo mid empty))
-                (r (build-perm-rows-rec rows perm col (fx+ mid 1) hi empty)) (row (at rows (i64-vec-ref perm mid))))
-           (OrdNode (fx+ 1 (h-of l)) sz (make-ordkey (at (dbt/dbrow-vals row) col) (dbt/dbrow-pk row)) l r))))))
+                (r (build-perm-rows-rec rows perm col (fx+ mid 1) hi empty)))
+           (OrdNode (fx+ 1 (h-of l)) sz (row-key (at rows (i64-vec-ref perm mid)) col) l r))))))
 
   ;; Build a balanced OrdTree in O(N) from row ordinals permuted in ascending (col, pk) order, clamping n to perm len.
   (def ord-from-permuted-rows ((rows (vec dbt/DbRow)) (perm i64-vec) (col i64) (n i64)) -> OrdTree
@@ -168,21 +177,7 @@
   (def- build-rev ((ks (list OrdKey)) (n i64)) -> (pair OrdTree (list OrdKey))
     (cond
       ((or (fx<= n 0) (null ks)) (cons (OrdEmpty) ks))
-      ((fx= n 1) (cons (OrdNode 1 1 (car ks) (OrdEmpty) (OrdEmpty)) (cdr ks)))
-      ((fx= n 2)
-       (let ((t1 (cdr ks)))
-         (if (null t1)
-           (cons (OrdNode 1 1 (car ks) (OrdEmpty) (OrdEmpty)) nil)
-           (cons (OrdNode 2 2 (car t1) (OrdEmpty) (OrdNode 1 1 (car ks) (OrdEmpty) (OrdEmpty))) (cdr t1)))))
-      ((fx= n 3)
-       (let ((t1 (cdr ks)))
-         (cond
-           ((null t1) (cons (OrdNode 1 1 (car ks) (OrdEmpty) (OrdEmpty)) nil))
-           ((null (cdr t1)) (cons (OrdNode 2 2 (car t1) (OrdEmpty) (OrdNode 1 1 (car ks) (OrdEmpty) (OrdEmpty))) nil))
-           (t
-            (let ((t2 (cdr t1)))
-              (cons (OrdNode 2 3 (car t1) (OrdNode 1 1 (car t2) (OrdEmpty) (OrdEmpty))
-                      (OrdNode 1 1 (car ks) (OrdEmpty) (OrdEmpty))) (cdr t2)))))))
+      ((fx<= n 3) (build-short ks n t))
       (t
        (let* ((nl (fxshr (fx- n 1) 1)) (rp (build-rev ks (fx- (fx- n 1) nl))) (mid (cdr rp)))
          (if (null mid)
@@ -212,6 +207,11 @@
            (if (fx<= hl2 (fx+ hrr 1))
              (OrdNode (fx+ 1 (if (fx> hl2 hrr) hl2 hrr)) (fx+ 1 (fx+ (sz-of l2) (sz-of rr))) rk l2 rr)
              (rebalance rk l2 rr)))))))
+
+  ;; Join disjoint trees around a key by descending the taller spine.
+  (def- join-avl ((l OrdTree) (k OrdKey) (r OrdTree)) -> OrdTree
+    (let ((hl (h-of l)) (hr (h-of r)))
+      (if (fx>= hl hr) (join-right-h l k r hr) (join-left-h l k r hl))))
 
   ;; Insert every key of ks with the ordinary AVL insertion, ignoring exact duplicates.
   (def- insert-each ((tr OrdTree) (ks (list OrdKey))) -> OrdTree
@@ -244,8 +244,7 @@
        (let ((mx (ord-max-key tr)))
          (if (or (null mx) (fx> (cmp-ordkey (car ks) mx) 0)) (spine-append tr (car ks)) (ord-insert-key tr (car ks)))))
       ((keys-asc-above-p ks (ord-max-key tr))
-       (let* ((r (car (build-asc (cdr ks) (fx- (len ks) 1)))) (ht (h-of tr)) (hr (h-of r)))
-         (if (fx>= ht hr) (join-right-h tr (car ks) r hr) (join-left-h tr (car ks) r ht))))
+       (join-avl tr (car ks) (car (build-asc (cdr ks) (fx- (len ks) 1)))))
       (t (insert-each tr ks))))
 
   ;; Append n pre-validated strictly descending keys ks-rev (all strictly > ord-max-key tr) in O(n + log N)
@@ -258,10 +257,7 @@
       ((fx= n 1) (spine-append tr (car ks-rev)))
       (t
        (let* ((rp (build-rev ks-rev (fx- n 1))) (r (car rp)) (tail (cdr rp)))
-         (if (null tail)
-           tr
-           (let ((ht (h-of tr)) (hr (h-of r)))
-             (if (fx>= ht hr) (join-right-h tr (car tail) r hr) (join-left-h tr (car tail) r ht))))))))
+         (if (null tail) tr (join-avl tr (car tail) r))))))
 
   ;; Shared non-acyclic ret-sroa-opaque pair builder preventing 2x pair-SROA clones in AVL helpers.
   (def- (bt-pair a b) ((x a) (y b) (tag str)) -> (pair a b)
@@ -316,8 +312,7 @@
     (match tr
       (OrdEmpty nil)
       ((OrdNode _ _ k l r)
-       (let* ((vc (dbt/dbval-compare val (ordkey-val k)))
-              (c (if (not (fx= vc 0)) vc (let ((kp (ordkey-pk k))) (cond ((fx< pk kp) -1) ((fx> pk kp) 1) (t 0))))))
+       (let ((c (cmp-key-parts val pk k)))
          (cond ((fx< c 0) (ord-contains-loop l val pk)) ((fx> c 0) (ord-contains-loop r val pk)) (t t))))))
 
   ;; Collect primary keys with lo <= val <= hi in ascending (val, pk) order, bounded by limit (< 0 = all).

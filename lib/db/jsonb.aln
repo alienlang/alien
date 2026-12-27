@@ -487,16 +487,11 @@
            (let ((j (fx+ i 1)))
              (if (fx>= j n)
                (res/Err (dbt/DbErrSql "jsonb: truncated escape"))
-               (let ((e (byte s j)))
+               (let* ((e (byte s j))
+                      (raw (case e (34 34) (92 92) (47 47) (98 8)
+                                   (102 12) (110 10) (114 13) (116 9) (else -1))))
                  (cond
-                   ((fx= e 34) (parse-str-esc s (fx+ j 1) n (strbuf-push-byte! sb 34)))
-                   ((fx= e 92) (parse-str-esc s (fx+ j 1) n (strbuf-push-byte! sb 92)))
-                   ((fx= e 47) (parse-str-esc s (fx+ j 1) n (strbuf-push-byte! sb 47)))
-                   ((fx= e 98) (parse-str-esc s (fx+ j 1) n (strbuf-push-byte! sb 8)))
-                   ((fx= e 102) (parse-str-esc s (fx+ j 1) n (strbuf-push-byte! sb 12)))
-                   ((fx= e 110) (parse-str-esc s (fx+ j 1) n (strbuf-push-byte! sb 10)))
-                   ((fx= e 114) (parse-str-esc s (fx+ j 1) n (strbuf-push-byte! sb 13)))
-                   ((fx= e 116) (parse-str-esc s (fx+ j 1) n (strbuf-push-byte! sb 9)))
+                   ((fx>= raw 0) (parse-str-esc s (fx+ j 1) n (strbuf-push-byte! sb raw)))
                    ((fx= e 117)
                     (let ((cp (parse-hex4 s (fx+ j 1) n)))
                       (cond
@@ -695,19 +690,16 @@
       sb
       (let ((b (byte s i)))
         (cond
-          ((fx= b 34) (push-escaped-loop (strbuf-push-str! sb "\\\"") s (fx+ i 1) end))
-          ((fx= b 92) (push-escaped-loop (strbuf-push-str! sb "\\\\") s (fx+ i 1) end))
-          ((fx= b 8) (push-escaped-loop (strbuf-push-str! sb "\\b") s (fx+ i 1) end))
-          ((fx= b 12) (push-escaped-loop (strbuf-push-str! sb "\\f") s (fx+ i 1) end))
-          ((fx= b 10) (push-escaped-loop (strbuf-push-str! sb "\\n") s (fx+ i 1) end))
-          ((fx= b 13) (push-escaped-loop (strbuf-push-str! sb "\\r") s (fx+ i 1) end))
-          ((fx= b 9) (push-escaped-loop (strbuf-push-str! sb "\\t") s (fx+ i 1) end))
-          ((fx< b 32)
-           (let* ((hex "0123456789abcdef") ((sb1 !strbuf) (strbuf-push-str! sb "\\u00"))
-                  ((sb2 !strbuf) (strbuf-push-byte! sb1 (byte hex (fxshr b 4))))
-                  ((sb3 !strbuf) (strbuf-push-byte! sb2 (byte hex (fxand b 15)))))
-             (push-escaped-loop sb3 s (fx+ i 1) end)))
-          (t (push-escaped-loop (strbuf-push-byte! sb b) s (fx+ i 1) end))))))
+          ((and (fx>= b 32) (not (fx= b 34)) (not (fx= b 92)))
+           (push-escaped-loop (strbuf-push-byte! sb b) s (fx+ i 1) end))
+          (t
+           (let ((escaped (case b (34 34) (92 92) (8 98) (12 102) (10 110) (13 114) (9 116) (else -1))))
+             (if (fx>= escaped 0)
+               (push-escaped-loop (strbuf-push-byte! (strbuf-push-byte! sb 92) escaped) s (fx+ i 1) end)
+               (let* ((hex "0123456789abcdef") ((sb1 !strbuf) (strbuf-push-str! sb "\\u00"))
+                      ((sb2 !strbuf) (strbuf-push-byte! sb1 (byte hex (fxshr b 4))))
+                      ((sb3 !strbuf) (strbuf-push-byte! sb2 (byte hex (fxand b 15)))))
+                 (push-escaped-loop sb3 s (fx+ i 1) end)))))))))
 
   ;; Append quoted and escaped JSON string s[st..en) to sb.
   (def- push-json-str ((sb !strbuf) (s str) (st i64) (en i64)) -> !strbuf
