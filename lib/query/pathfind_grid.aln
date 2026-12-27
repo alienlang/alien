@@ -1376,21 +1376,22 @@
                             (key (fxor (fxshl nf 5) htie)))
                        (lim/i32h-push (i32-vec-set w1 32771 (fx+ hsz 1)) 34824 hsz key slot))))))))))))
 
-  ;; Counts reconstructed JPS path vertices directly along par_slot chain in L2 hash table ws (zero idivq via inv-s).
-  (def- jpsh-recon-count ((s i64) (inv-s i64) (pn i64) (ws &i32-vec) (slot i64) (steps i64)) -> i64
-    (let* ((o (fxshl slot 2)) (cur (i32-vec-ref ws o)) (pslot (i32-vec-ref ws (fx+ o 3))))
+  ;; Counts JPS path vertices along the parent-slot chain, carrying each jump point's coordinates.
+  (def- jpsh-recon-count ((s i64) (inv-s i64) (pn i64) (ws &i32-vec) (slot i64) (cxy i64) (steps i64)) -> i64
+    (let ((pslot (i32-vec-ref ws (fx+ (fxshl slot 2) 3))))
       (if (or (fx< pslot 0) (fx>= steps pn)) (fx+ steps 1)
         (let* ((par (i32-vec-ref ws (fxshl pslot 2)))
-               (cy (fxshr (fx* cur inv-s) 36)) (cx (fx- cur (fx* cy s)))
+               (cy (fxand cxy 1048575)) (cx (fxshr cxy 20))
                (py (fxshr (fx* par inv-s) 36)) (px (fx- par (fx* py s)))
                (adx (gabs (fx- cx px))) (ady (gabs (fx- cy py))))
-          (jpsh-recon-count s inv-s pn ws pslot (fx+ steps (if (fx> adx ady) adx ady)))))))
+          (jpsh-recon-count s inv-s pn ws pslot (fxor (fxshl px 20) py)
+            (fx+ steps (if (fx> adx ady) adx ady)))))))
 
-  ;; Fills xs and ys directly from par_slot chain in L2 hash table ws (zero idivq via inv-s).
-  (def- jpsh-recon-fill ((s i64) (inv-s i64) (ws &i32-vec) (slot i64) (idx i64) (exp i64)
+  ;; Fills xs and ys from the parent-slot chain, carrying coordinates between jump points.
+  (def- jpsh-recon-fill ((s i64) (inv-s i64) (ws &i32-vec) (slot i64) (cxy i64) (idx i64) (exp i64)
                          (ncard i64) (ndiag i64) (xs !i32-vec) (ys !i32-vec)) -> GridPath
-    (let* ((o (fxshl slot 2)) (cur (i32-vec-ref ws o)) (pslot (i32-vec-ref ws (fx+ o 3)))
-           (cy (fxshr (fx* cur inv-s) 36)) (cx (fx- cur (fx* cy s))))
+    (let* ((pslot (i32-vec-ref ws (fx+ (fxshl slot 2) 3)))
+           (cy (fxand cxy 1048575)) (cx (fxshr cxy 20)))
       (if (or (fx< pslot 0) (fx<= idx 0))
         (let* ((xs-fin (i32-vec-set xs 0 (fx- cx 1))) (ys-fin (i32-vec-set ys 0 (fx- cy 1)))
                (cost (f64+ (f64 ncard) (f64* (f64 ndiag) (f64sqrt 2.0)))))
@@ -1399,14 +1400,14 @@
                (py (fxshr (fx* par inv-s) 36)) (px (fx- par (fx* py s)))
                (adx (gabs (fx- cx px))) (ady (gabs (fx- cy py)))
                (d (if (fx> adx ady) adx ady)) (rem (if (fx> d idx) idx d))
-               (diag (and (fx> adx 0) (fx> ady 0))))
+               (diag (and (fx> adx 0) (fx> ady 0))) (pxy (fxor (fxshl px 20) py)))
           (if (fx= rem 1)
-            (jpsh-recon-fill s inv-s ws pslot (fx- idx 1) exp (if diag ncard (fx+ ncard 1)) (if diag (fx+ ndiag 1) ndiag)
+            (jpsh-recon-fill s inv-s ws pslot pxy (fx- idx 1) exp (if diag ncard (fx+ ncard 1)) (if diag (fx+ ndiag 1) ndiag)
               (i32-vec-set xs idx (fx- cx 1)) (i32-vec-set ys idx (fx- cy 1)))
             (let* ((sx (lim/i64-sign (fx- px cx))) (sy (lim/i64-sign (fx- py cy)))
                    ((xs2 !i32-vec) (fill-seg-coord xs (fx- cx 1) sx idx rem))
                    ((ys2 !i32-vec) (fill-seg-coord ys (fx- cy 1) sy idx rem)))
-              (jpsh-recon-fill s inv-s ws pslot (fx- idx rem) exp
+              (jpsh-recon-fill s inv-s ws pslot pxy (fx- idx rem) exp
                 (if diag ncard (fx+ ncard rem)) (if diag (fx+ ndiag rem) ndiag) xs2 ys2)))))))
 
   ;; 200KB L2-resident pure-integer !i32-vec O(1) JPS+ kernel (zero 4.4MB alloc, zero f64 casts, full pwfc!).
@@ -1500,8 +1501,8 @@
                       0 0 0.0 -2 0 2 0 (f64-vec-make (fxshl pn 1) 0.0) (gheap-new) out))
                    (t (let ((path (if (fx= st 0)
                                     (let* ((gsl (i32-vec-ref w2 32773))
-                                           (plen (jpsh-recon-count s inv-s pn w2 gsl 0)))
-                                      (jpsh-recon-fill s inv-s w2 gsl (fx- plen 1) exp 0 0
+                                           (plen (jpsh-recon-count s inv-s pn w2 gsl (fxor (fxshl gx 20) gy) 0)))
+                                      (jpsh-recon-fill s inv-s w2 gsl (fxor (fxshl gx 20) gy) (fx- plen 1) exp 0 0
                                         (i32-vec-make plen 0) (i32-vec-make plen 0)))
                                     (no-path exp))))
                         (jpsh-batch g pad s inv-s pn cc max-exp sxs sys gxs gys q (fx+ qi 1)
