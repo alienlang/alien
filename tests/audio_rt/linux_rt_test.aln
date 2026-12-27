@@ -707,7 +707,7 @@
          (_ (compile-aln-driver root (sh/path-join root "tests/audio_rt/periodic_probe_driver.aln") probe-obj))
          (rcb (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--allow-fp-simd" "-O2" "--verify-ir"
                                  "--target" tgt "--file" (sh/path-join root "tests/audio_rt/audio_test_cb_s.aln")
-                                 "--out-obj" cb-obj) ""))
+                                 "--out-obj" cb-obj "--emit-header" (sh/path-join tdir "audio_test_cb_s.h")) ""))
          (_ (assert-true (fx= (at rcb 0) 0) (cat "compile audio_test_cb_s.aln failed:\n" (at rcb 2))))
          (rc (sh/exec-cmd (list clang "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror" "-ffp-contract=off"
                                 (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" tdir)
@@ -784,7 +784,7 @@
         (run-periodic-oracle root clang tdir shim-obj)
         (run-periodic-probe root clang tdir shim-obj)
 
-        ;; 5. Build and run Pure-Alien linux_rt_driver.aln + thin C vtable bridge on all 4 emitted Wave 1 kernels + bracketing negative test.
+        ;; 5. Build and run Pure-Alien linux_rt_driver.aln (it builds the vtables from the hidden kernel addresses) on all 4 emitted Wave 1 kernels + bracketing negative test.
         (let* ((drv-obj (sh/path-join tdir "linux_rt_driver.o"))
                (_ (compile-aln-driver root (sh/path-join root "tests/audio_rt/linux_rt_driver.aln") drv-obj))
                (r-drv (sh/exec-cmd (list clang "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror" "-ffp-contract=off"

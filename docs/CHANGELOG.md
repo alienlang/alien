@@ -6,6 +6,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- The Linux audio RT drivers now build their kernel and fake-kernel vtables in Alien, and the periodic probe's sample loop runs as an Alien-S leaf while the driver resolves the interposer hooks itself. Plain C keeps only what the checks depend on: the fortified probes whose rewriting differs between Clang and GCC, the static-wrapper include, and the allocating callback on the audio thread. Rendered output hashes are unchanged.
 - Typed Alien-S now records why the two freestanding footprint entries and the AArch64 EL0 entry stay assembly. The
   compiler has no bare `_start`, interior-label, or stackless transfer form, and the closest leaves miss the audited
   bytes, stack, and symbols, so no check was weakened to force a conversion.

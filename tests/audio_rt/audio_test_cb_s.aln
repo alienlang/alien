@@ -236,3 +236,14 @@
           (ptr-put-u32! m 5 (- rise 1))
           (if (= rise 1) (ptr-put-u32! m 4 (bit-and (+ (ptr-load-u32 m 4) 1) 4294967295)))))
       (return take))))
+
+;; Periodic probe kernel over one channel: out[i] = 0.5f * in[i] + 0.01f, then a quiet NaN at
+;; `nan_at` when that index is inside the block. The C wrapper unpacks the channel arrays, since
+;; a leaf cannot turn a loaded address word back into a pointer.
+(def atcb_probe_proc ((in0 (ptr f32)) (o0 (ptr f32 mut)) (n i64) (nan_at i64)) -> i64
+  (let ((i i64 0))
+    (while (< i n)
+      (ptr-put-f32! o0 i (f32+ (f32* 0.5 (ptr-load-f32 in0 i)) 0.01))
+      (set! i (+ i 1))))
+  (if (and (>= nan_at 0) (< nan_at n)) (ptr-put-f32! o0 nan_at (bits->f32 2143289344)))
+  (return 0))
