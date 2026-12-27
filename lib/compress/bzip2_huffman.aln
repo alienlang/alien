@@ -2,15 +2,8 @@
 (module compress.bzip2_huffman
   (export Model model-lengths model-codes model-selectors model-groups fit)
 
-  ;; Final per-group lengths/codes and the selected table for each window of 50 symbols.
+  ;; Final per-group lengths and canonical codes, plus the selected table per 50-symbol window.
   (struct Model (lengths i32-vec) (codes i32-vec) (selectors str) (groups i64))
-
-  ;; Moves the hole toward the root in the packed (weight << 10 | node) binary min-heap (single fx< compare).
-  (def- up ((hp !i64-vec) (i i64) (entry i64)) -> !i64-vec
-    (if (fx= i 1) (i64-vec-set hp 1 entry)
-      (let* ((j (fxshr i 1)) (parent (i64-vec-ref hp j)))
-        (if (fx< entry parent) (up (i64-vec-set hp i parent) j entry)
-          (i64-vec-set hp i entry)))))
 
   ;; Moves the hole toward the lighter child in the packed (weight << 10 | node) min-heap.
   (def- down ((hp !i64-vec) (n i64) (i i64) (entry i64)) -> !i64-vec
@@ -32,12 +25,16 @@
              ((par1 !i32-vec) (i32-vec-set (i32-vec-set par (fxand ea 1023) node) (fxand eb 1023) node)))
         (join (down hp1 next 1 (fxor (fxshl sum 10) node)) par1 next (fx+ node 1)))))
 
-  ;; Inserts alpha leaves with positive weights into the packed min-heap and builds parent links.
+  ;; Restores the min-heap below i, then moves to the previous parent.
+  (def- heapify ((hp !i64-vec) (n i64) (i i64)) -> !i64-vec
+    (if (fx= i 0) hp (let ((e (i64-vec-ref hp i))) (heapify (down hp n i e) n (fx- i 1)))))
+
+  ;; Fills alpha leaves with positive weights, heapifies in place, and builds parent links.
   (def- leaves ((freq i32-vec) (base i64) (alpha i64) (i i64) (scale i64)
                 (hp !i64-vec) (par !i32-vec)) -> !i32-vec
-    (if (fx= i alpha) (join hp par alpha alpha)
+    (if (fx= i alpha) (join (heapify hp alpha (fxshr alpha 1)) par alpha alpha)
       (let ((w (fx+ 1 (fxshr (i32-vec-ref freq (fx+ base i)) scale))))
-        (leaves freq base alpha (fx+ i 1) scale (up hp (fx+ i 1) (fxor (fxshl w 10) i)) par))))
+        (leaves freq base alpha (fx+ i 1) scale (i64-vec-set hp (fx+ i 1) (fxor (fxshl w 10) i)) par))))
 
   ;; Computes all node depths top-down in one O(alpha) reverse pass; stores max depth in par[2*alpha - 1].
   (def- compute-depths ((par !i32-vec) (i i64) (max-d i64) (slot i64)) -> i32-vec
