@@ -262,7 +262,16 @@
              "--out-obj" (sh/path-join wd "at_host_whitebox_test.o"))
        nil nil 300))
 
-;; Compile job for the pure-Alien db_mobile c_store_conformance_suite.o (shared across sanitizer tiers).
+;; Compile the hosted conformance engine once across sanitizer tiers.
+(def- dbm-conf-lib-spec ((wd str)) -> any !exec
+  (vec "db_mobile c_store_conformance_engine.o build"
+       (list "build/alien" "--target" (dbm-host-target) "--strict-types" "-O2" "--lib" "--lib-prefix" "adm_conf_"
+             "--caps" "ffi,io,fs-ro,try,actors" "--lib-dir" "lib"
+             "--file" "tests/db_mobile/c_core/c_store_conformance_engine.aln"
+             "--out-obj" (sh/path-join wd "dbm_c_store_conformance_lib.o"))
+       nil nil 300))
+
+;; Compile the standalone conformance tests once across sanitizer tiers.
 (def- dbm-conf-spec ((wd str)) -> any !exec
   (vec "db_mobile c_store_conformance_suite.o build"
        (list "build/alien" "--target" (dbm-host-target) "--strict-types" "-O2" "--lib-dir" "lib"
@@ -274,7 +283,7 @@
 (def- dbm-core-srcs ((wd str)) -> (list str)
   (list "ext/db_mobile/core/adm_store_posix.c" "ext/db_mobile/core/adm_core.c"
         "tests/db_mobile/c_core/adm_test_posix_shim.c"
-        "tests/db_mobile/c_core/c_store_conformance_shim.c"
+        (sh/path-join wd "dbm_c_store_conformance_lib.o")
         (sh/path-join wd "dbm_c_store_conformance.o")
         (sh/path-join wd "host_codec_native.o")
         (sh/path-join wd "adm_core_leaf_s.o")
@@ -911,7 +920,7 @@
                                (cons (dbm-alien-s-spec wd "adm_store_posix_leaf_s"
                                    "ext/db_mobile/core/adm_store_posix_leaf_s.aln")
                                (cons (dbm-alien-s-spec wd "adm_core_s" "ext/db_mobile/core/adm_core_s.aln")
-                               (cons (dbm-conf-spec wd)
+                               (append (list (dbm-conf-spec wd) (dbm-conf-lib-spec wd))
                                (cons (mlm-fs-leaf-spec wd "ml_mobile open_native_fits.o build"
                                                        "lib/ml_mobile/open_native.aln" "xa-mlm-open-fits-src"
                                                        "mlm_open_native_fits.o")

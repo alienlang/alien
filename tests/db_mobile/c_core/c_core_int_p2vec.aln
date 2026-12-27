@@ -3,6 +3,7 @@
 
 (module c_core_int_p2vec
   (import adm_test_ffi :as tf)
+  (import c_core_int_engine :as ie)
   (import c_core_int_threads :as thr)
   (import c_core_int_helpers :as h)
   (export run-p2vec-serve-loop-child run-r2-p2-vector-host-tests)
@@ -14,7 +15,6 @@
   (extern-c c-chdir "chdir" ((p c-str)) -> i32)
   (extern-c c-getpid "getpid" () -> i32)
   (extern-c c-encode-name "adm_encode_name" ((raw c-ptr) (out c-ptr) (cap u64)) -> i32)
-  (extern-c c-sh-ops "adm_shell_create_with_ops" ((cfg c-ptr) (ops c-ptr) (out c-ptr)) -> i32)
   (extern-c c-sh-del "adm_shell_destroy" ((sh c-ptr)) -> i32)
   (extern-c c-sh-st "adm_shell_store" ((sh c-ptr)) -> c-ptr)
   (extern-c c-sh-rand "adm_shell_random_bytes" ((buf c-ptr) (n u64)) -> i32)
@@ -42,7 +42,6 @@
   (extern-c c-st-vsplit "adm_store_vec_split_and_check_parent"
             ((h c-ptr) (p c-str) (op bool) (rfds u32) (opfd c-ptr) (ol c-ptr) (lcap u64)) -> i32)
   (extern-c c-st-vcommit "adm_store_vec_export_commit" ((pfd i32) (lf c-str) (d c-ptr) (n u64)) -> i32)
-  (extern-c c-srv-ops "int_serve_loop_ops" () -> c-ptr)
 
   ;; Seed 2 rows, optional search def, and 2-vector HNSW shard on sid=2.
   (def- p2vec-seed-vec2 ((chk int) (db int) (resp int) (rcap i64) (with-search bool) (pfx str)) -> i64 (!io !ffi)
@@ -72,7 +71,7 @@
            (rsh (tf/xalloc 4)) (rlv (tf/xalloc 8)))
       (tf/chk-ok chk (tf/mkdir-700 sdir) "p2vec-srv: mkdir")
       (ffi-write-ptr cfg 0 pr) (ffi-write-ptr cfg 8 pd) (ffi-write-u64 cfg 16 67108864)
-      (tf/chk-ok chk (and (fx= (c-sh-ops cfg (c-srv-ops) osh) 0) (not (= (ffi-read-ptr osh 0) 0)))
+      (tf/chk-ok chk (and (fx= (ie/create-with-loop cfg osh) 0) (not (= (ffi-read-ptr osh 0) 0)))
                  "p2vec-srv: adm_shell_create_with_ops(adm_serve_loop) ok")
       (let* ((sh (ffi-read-ptr osh 0))
              (salt (tf/bytes-of (list 5 6 7 8 1 2 3 4)))

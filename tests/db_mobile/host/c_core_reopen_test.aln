@@ -6,6 +6,7 @@
 (import sh :as sh)
 (import str :as s)
 (import san_probe :as sp)
+(import c_core_test_engine_link :as engine)
 
 ;; Locate the Alien checkout root containing ext/db_mobile/core/adm_types.h.
 (def- find-root ((dir (? str))) -> (? str) !fs-ro
@@ -84,8 +85,8 @@
             (append (if (at v 4) (cdr san) nil)
             (append (if so (list "-fPIC" "-shared") nil)
             (append (paths core (list "adm_store_posix" "adm_core") ".c")
-            (append (if so nil (append (paths test (list "adm_test_posix_shim" "c_core_integration_shim") ".c")
-                                       (paths wd (list "suite") ".o")))
+            (append (if so nil (append (paths test (list "adm_test_posix_shim") ".c")
+                                       (append (paths wd (list "suite") ".o") (engine/engine-link (at v 3)))))
             (append objs (list "-pthread" "-lm" "-ldl" "-o" (sh/path-join wd (cat (at v 0) (if so ".so" "")))))))))))))
 
 ;; The link jobs of vs. A program under ASan loads no library.

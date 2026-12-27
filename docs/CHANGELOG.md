@@ -6,6 +6,9 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- AlienDB Mobile's native conformance tests now attach the mock engine's pthreads through hosted Alien
+  callbacks. The integration tests link directly to the engine entry points, removing 74 lines of C test shims.
+
 - **Dual-arch P1-B Batch-2E 43-Cell Core RecSys & 16-Bit SeqOps certification vs official PyTorch cu128 wheel `2.11.0+cu128`:**
   Replaced provisional `bench/ml/results/results_h100_recsys.json` in place and published the dual-arch A100-80GB
   companion `bench/ml/results/results_a100_recsys_pure_aln.json` (leaving historical `results_a100_recsys.json`

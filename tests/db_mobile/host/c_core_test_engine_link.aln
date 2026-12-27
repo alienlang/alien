@@ -1,0 +1,33 @@
+;;; GNU ELF link arguments shared by the native integration, seal and reopen executables.
+
+(module db_mobile_engine_link_args
+  (export engine-link)
+
+  ;; Use executable-specific aliases so the engine of a dlopen'ed test library keeps its own lifecycle symbols.
+  ;; --export-dynamic-symbol needs GNU ld >= 2.35, lld, or gold from binutils >= 2.41.
+  (def engine-link ((sealed bool)) -> (list str)
+    (append
+     (list "-Wl,--defsym=int_ext_reg=alien_ext_bytes_register"
+           "-Wl,--defsym=int_ext_unpin=alien_ext_bytes_unpin"
+           "-Wl,--defsym=int_ext_revoke=alien_ext_bytes_revoke"
+           "-Wl,--defsym=int_ext_set_va_cap=alien_ext_bytes_set_va_cap"
+           "-Wl,--defsym=adm_test_engine_init=alien_lib_init,--export-dynamic-symbol=adm_test_engine_init"
+           "-Wl,--defsym=adm_test_engine_detach=alien_lib_thread_detach,--export-dynamic-symbol=adm_test_engine_detach"
+           "-Wl,--defsym=adm_test_engine_error=alien_last_error,--export-dynamic-symbol=adm_test_engine_error"
+           "-Wl,--defsym=adm_test_engine_profile=adm_profile_level,--export-dynamic-symbol=adm_test_engine_profile"
+           "-Wl,--defsym=adm_test_engine_serve=adm_serve_loop,--export-dynamic-symbol=adm_test_engine_serve"
+           "-ldl")
+     (if sealed
+       (list "-Wl,--defsym=adm_test_engine_seal=adm_seal_alien_lib_init,--export-dynamic-symbol=adm_test_engine_seal")
+       nil))))
+
+;; Both runner directories resolve this file using their own module search root.
+(module host.c_core_test_engine_link
+  (import db_mobile_engine_link_args :as args)
+  (export engine-link)
+  (def engine-link ((sealed bool)) -> (list str) (args/engine-link sealed)))
+
+(module c_core_test_engine_link
+  (import db_mobile_engine_link_args :as args)
+  (export engine-link)
+  (def engine-link ((sealed bool)) -> (list str) (args/engine-link sealed)))

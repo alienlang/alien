@@ -1,9 +1,10 @@
 ;;; tests/db_mobile/c_core/c_core_integration_suite.aln -- Pure-Alien Multi-Profile Native C11 Core Integration Suite.
 ;;; Covers Profile 1 (core + fork/SIGKILL + R2 mmap + ADMS v2), Profile 2 (search + OP-OPEN-DEFS + deferred ADMF),
 ;;; Profile 3 (full + ADMH v1 + R2 P2 vector host + serve-loop child), direct R1 shell child, cross-profile
-;;; rejection (--expect-reject), and ADME v1 sealed E2E (--seal-only / -DADM_HAS_SEAL).
+;;; rejection (--expect-reject), and ADME v1 sealed E2E (--seal-only, which fails unless the seal profile is linked).
 
 (import adm_test_ffi :as tf)
+(import c_core_int_engine :as ie)
 (import adm_test_threads :as th)
 (import c_core_int_direct :as dir)
 (import c_core_int_core :as co)
@@ -20,7 +21,6 @@
 (extern-c c-db-prof "adm_db_profile_level" ((sh c-ptr)) -> i32)
 (extern-c c-db-open "adm_db_open" ((sh c-ptr) (nm c-str) (rw i32) (out c-ptr) (ow c-ptr) (od c-ptr)) -> i32)
 (extern-c c-prof-lvl "adm_profile_level" () -> i64)
-(extern-c c-has-seal "int_has_seal" () -> bool)
 
 ;; Run --expect-reject mode: assert profile_core_native fails closed on a search-indexed DB.
 (def- run-expect-reject ((dir-arg str) (db-name str) (flt-off i64)) -> i64 (!io !ffi)
@@ -76,13 +76,15 @@
           (tf/chk-ok chk (and (fx>= prof 1) (fx<= prof 3)) "valid profile level 1..3")
           (ffi-write-i32 (c-sh-st sh) flt-off 2)
           (cond
-            ((and (c-has-seal) seal-only)
-             (sl/run-sealed-e2e-tests chk sh root flt-off))
+            (seal-only
+             (if (ie/has-seal)
+               (sl/run-sealed-e2e-tests chk sh root flt-off)
+               (tf/chk-ok chk nil "--seal-only needs the seal profile, but adm_test_engine_seal is not linked")))
             ((fx= prof 1)
              (co/run-core-tests chk sh root tmpdir flt-off)
              (co/run-r2-mmap-tests chk sh flt-off)
              (co/run-r2-p2-adms-v2-tests chk sh flt-off)
-             (if (c-has-seal) (sl/run-sealed-e2e-tests chk sh root flt-off) 0))
+             (if (ie/has-seal) (sl/run-sealed-e2e-tests chk sh root flt-off) 0))
             ((fx= prof 2)
              (sf/run-search-tests chk sh root "search_e2e_db" keep-root))
             (t

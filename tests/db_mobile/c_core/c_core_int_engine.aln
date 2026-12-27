@@ -1,0 +1,34 @@
+;;; Access the exact linked engine entry points when a test forces the serve-loop path.
+
+(module c_core_int_engine
+  (import adm_test_ffi :as tf)
+  (export create-with-loop thread-detach has-seal)
+
+  (extern-c c-sym "dlsym" ((handle c-ptr) (name c-str)) -> c-ptr)
+  (extern-c c-sh-ops "adm_shell_create_with_ops" ((cfg c-ptr) (ops c-ptr) (out c-ptr)) -> i32)
+  (extern-c c-thread-detach "adm_test_engine_detach" () -> i32)
+
+  ;; Tests with the seal adapter link the seal profile and make this private alias visible.
+  (def has-seal () -> bool !ffi (not (= (c-sym 0 "adm_test_engine_seal") 0)))
+
+  ;; Detach the calling thread from the linked engine's runtime.
+  (def thread-detach () -> i64 !ffi (c-thread-detach))
+
+  ;; Pass a copyable AdmEngineOps table with actual C function addresses, including for foreign pthreads.
+  (def create-with-loop ((cfg int) (out int)) -> i64 !ffi
+    (let ((init (c-sym 0 "adm_test_engine_init"))
+          (detach (c-sym 0 "adm_test_engine_detach"))
+          (last-error (c-sym 0 "adm_test_engine_error"))
+          (profile (c-sym 0 "adm_test_engine_profile"))
+          (serve (c-sym 0 "adm_test_engine_serve")))
+      (if (or (= init 0) (= detach 0) (= last-error 0) (= profile 0) (= serve 0))
+        -1
+        (let ((ops (tf/xalloc 48)))
+          (ffi-write-ptr ops 0 init)
+          (ffi-write-ptr ops 8 detach)
+          (ffi-write-ptr ops 24 last-error)
+          (ffi-write-ptr ops 32 profile)
+          (ffi-write-ptr ops 40 serve)
+          (let ((rc (c-sh-ops cfg ops out)))
+            (tf/xfree ops)
+            rc))))))

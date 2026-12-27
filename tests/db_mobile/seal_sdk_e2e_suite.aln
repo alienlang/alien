@@ -14,6 +14,7 @@
 (import sh :as sh)
 (import str :as s)
 (import shard_plan :as shard)
+(import host.c_core_test_engine_link :as engine)
 
 ;; Locate Alien checkout root containing lib/db_mobile/profile_seal_native.aln.
 (def- find-root ((dir (? str))) -> (? str) !fs-ro
@@ -112,16 +113,14 @@
   (and (ensure-engine ctx)
        (ensure-obj ctx "c_core_integration_suite" "tests/db_mobile/c_core/c_core_integration_suite.aln"
                    (list "--strict-types" "-O2" "--lib-dir" (sh/path-join (get ctx "root") "lib")))
-       (ensure-store-objs ctx)
-       (ensure-c-obj ctx "c_core_integration_shim" "tests/db_mobile/c_core/c_core_integration_shim.c")))
+       (ensure-store-objs ctx)))
 
 ;; Build the sealed end-to-end program from one adm_core.c, the production one or a mutant.
 (def- link-e2e ((ctx (map str str)) (core str) (exe str)) -> (vec any) !exec
   (let ((o (lambda ((name str)) -> str (sh/path-join (get ctx "wd") (cat name ".o")))))
     (sh/exec-cmd (append (cc-cmd ctx)
-                         (append (list core (o "adm_store_posix") (o "adm_test_posix_shim") (o "c_core_integration_shim")
-                                       (o "c_core_integration_suite"))
-                                 (append (engine-objs ctx) (list "-pthread" "-lm" "-o" exe)))) "")))
+                         (append (list core (o "adm_store_posix") (o "adm_test_posix_shim") (o "c_core_integration_suite"))
+                                 (append (engine-objs ctx) (append (engine/engine-link t) (list "-pthread" "-lm" "-o" exe))))) "")))
 
 ;; Run the C11 sealed end-to-end suite against the production adm_core.c.
 (def- run-native-e2e ((ctx (map str str))) -> i64 (!io !exec)

@@ -1,10 +1,10 @@
 #!/usr/bin/env alien-run
 ;;; tests/db_mobile/c_core_suite.aln -- Native C11 conformance, POSIX fault-injection & multi-profile integration runner.
 ;;; Compiles and runs:
-;;; (1) tests/db_mobile/c_core/c_store_conformance_suite.aln (+ thin C shim) with strict C11 and best sanitizer.
+;;; (1) tests/db_mobile/c_core/c_store_conformance_suite.aln with hosted callbacks, strict C11 and best sanitizer.
 ;;; (2) tests/db_mobile/c_core/posix_fault_suite.aln with -DADM_TEST_FAULT_INJECT (ENOSPC, short writes, fsync EIO,
 ;;;     corrupt manifest fallback, orphan/truncated log recovery, and fork/SIGKILL crash suite).
-;;; (3) tests/db_mobile/c_core/c_core_integration_suite.aln (+ thin C shim) linked against profile_core_native.o,
+;;; (3) tests/db_mobile/c_core/c_core_integration_suite.aln linked against profile_core_native.o,
 ;;;     profile_search_native.o, and profile_full_native.o on x86-64 Linux, plus cross-profile rejection check.
 ;;;
 ;;; Run without arguments this is the whole suite, in order. The wired engine_shards/c_core_test_<k>_test.aln suites each
@@ -19,6 +19,7 @@
 (import wipe_probe_fixtures :as wipe)
 (import c_core_test_core_s_helpers :as cs)
 (import c_core_test_native_policy :as native)
+(import host.c_core_test_engine_link :as engine)
 (import c_core_test_rotation :as rot)
 
 ;;; ============================================================================
@@ -284,11 +285,23 @@
         (c11-link-run cmd env (cons drv-exe run-args)
                       (cat name " link") (cat name " run") (cat "[PASS] " name) "")))))
 
+;; Compile the conformance engine callbacks into their own hosted Alien runtime.
+(def- build-conformance ((root str) (wd str)) -> (? str) (!io !exec)
+  (let ((obj (sh/path-join wd "c_store_conformance.o")))
+    (try-cmd (sh/exec-cmd (list (sh/path-join root "build/alien") "--target" (native/host-alien-target)
+                                "--strict-types" "-O2" "--lib" "--lib-prefix" "adm_conf_" "--caps" "ffi,io,fs-ro,try,actors"
+                                "--lib-dir" (sh/path-join root "lib")
+                                "--file" (sh/path-join root "tests/db_mobile/c_core/c_store_conformance_engine.aln")
+                                "--out-obj" obj) "")
+             "hosted conformance compile" nil obj)))
+
 ;; Build and run one C11/Pure-Alien no-engine test binary with strict warnings and best available sanitizer.
 (def- run-c-unit ((root str) (wd str) (cc str) (hc-obj str) (name str) (srcs-rel (list str)) (extra-defs (list str))
                   (extra-link (list str))) -> i64 (!io !fs !fs-ro !exec)
-  (let ((unit-srcs (resolve-unit-srcs root wd name srcs-rel)))
-    (if (null unit-srcs)
+  (let* ((unit-srcs (resolve-unit-srcs root wd name srcs-rel))
+         (conf (equal name "c_store_conformance_test"))
+         (lib-obj (if conf (build-conformance root wd) nil)))
+    (if (or (null unit-srcs) (and conf (null lib-obj)))
       1
       (let* ((core-dir (sh/path-join root "ext/db_mobile/core"))
              (san (probe-san cc t))
@@ -297,7 +310,7 @@
              (exe (sh/path-join wd name))
              (inputs (append (map-root-paths root (list "ext/db_mobile/core/adm_store_posix.c"
                                                         "ext/db_mobile/core/adm_core.c") nil)
-                             (append unit-srcs (cons hc-obj (leaf-objs wd)))))
+                             (append unit-srcs (append (if (null lib-obj) nil (list lib-obj)) (cons hc-obj (leaf-objs wd))))))
              (base-fl (c11-cmd use-cc core-dir (list "-O1" "-g")
                                (cons "-DADM_NO_NATIVE_ENGINE" (append init-fl (append extra-defs san-fl)))))
              ;; Units without extra defines share one object per C source, so their link takes no compile-only flags.
@@ -325,7 +338,7 @@
                                                   "--out-obj" obj))) "")
                (cat "profile_" prof "_native.o compile") nil obj))))
 
-;; Link c_core_integration_suite.o (+ shim) against one engine profile.
+;; Link c_core_integration_suite.o against one engine profile.
 (def- build-profile-exe ((root str) (wd str) (cc str) (hc-obj str) (int-obj str) (prof str)) -> (? str)
       (!io !fs-ro !exec)
   (let* ((core-dir (sh/path-join root "ext/db_mobile/core"))
@@ -338,14 +351,13 @@
                                     (c11-cmd cc core-dir (list "-O1" "-g") (list "-DADM_ENABLE_TEST_HOOKS"))
                                     (map-root-paths root (list "ext/db_mobile/core/adm_store_posix.c"
                                                                "ext/db_mobile/core/adm_core.c"
-                                                               "tests/db_mobile/c_core/adm_test_posix_shim.c"
-                                                               "tests/db_mobile/c_core/c_core_integration_shim.c")
+                                                               "tests/db_mobile/c_core/adm_test_posix_shim.c")
                                                     nil)
                                     nil))
              (objs (append (list int-obj obj hc-obj) (leaf-objs wd))))
         (if (null c-objs)
           (progn (print-err (cat "[FAIL] c_core_integration_" prof " link: shared C objects failed")) nil)
-          (try-cmd (sh/exec-cmd (cons cc (append c-objs (append objs (list "-pthread" "-lm" "-o" exe)))) "")
+          (try-cmd (sh/exec-cmd (cons cc (append c-objs (append objs (append (engine/engine-link nil) (list "-pthread" "-lm" "-o" exe))))) "")
                    (cat "c_core_integration_" prof " link") nil exe))))))
 
 ;; Build and run the R2 POSIX mmap white-box test against an already-compiled profile_core_native.o.
@@ -1898,7 +1910,11 @@
   (if (null plants)
     bad
     (let* ((unit (at (car plants) 0)) (kind (str (at (car plants) 1))) (report (at (car plants) 2)) (exe (sh/path-join wd (cat "planted_" unit kind)))
-           (rc (sh/exec-cmd (append link (cons (cat "-DADM_PLANT=" kind) (cons (sh/path-join wd (cat unit ".o")) (append objs (list "-pthread" "-lm" "-o" exe))))) ""))
+           (suite-objs (if (equal unit "c_store_conformance_test")
+                         (list (sh/path-join wd (cat unit ".o")) (sh/path-join wd "c_store_conformance.o"))
+                         (list (sh/path-join wd (cat unit ".o")))))
+           (rc (sh/exec-cmd (append link (cons (cat "-DADM_PLANT=" kind)
+                                               (append suite-objs (append objs (list "-pthread" "-lm" "-o" exe))))) ""))
            (ran (fx= (at rc 0) 0))
            (env (list (cons "ASAN_OPTIONS" "halt_on_error=1:abort_on_error=1:detect_stack_use_after_return=1") (cons "TMPDIR" wd)))
            (rr (if ran (sh/exec-env env (append pre (list exe)) nil) rc))
@@ -1911,7 +1927,7 @@
       (!io !fs-ro !exec)
   (let* ((base (c11-cmd use-cc (sh/path-join root "ext/db_mobile/core") (list "-O1" "-g") (cons "-DADM_NO_NATIVE_ENGINE" san-fl)))
          (srcs (list "ext/db_mobile/core/adm_store_posix.c" "ext/db_mobile/core/adm_core.c" "tests/db_mobile/c_core/adm_test_posix_shim.c"
-                     "tests/db_mobile/c_core/c_store_wrap_shim.c" "tests/db_mobile/c_core/c_store_conformance_shim.c"))
+                     "tests/db_mobile/c_core/c_store_wrap_shim.c"))
          (objs (shared-c-objs wd tag base (append (map-root-paths root srcs nil) (cons hc-obj (leaf-objs wd))) nil))
          (link (append base (list "-Wl,--wrap=adm_host_cmd_ptr" "-Wl,--wrap=adm_host_wait_cmd" "-Wl,--wrap=adm_db_set_durability_lost_cb"
                                   "-Wl,--wrap=adm_wrap_hooks" "-Wl,--wrap=fstatat" "-Wl,--wrap=syscall" "-Wl,--wrap=pread"
@@ -1984,8 +2000,7 @@
   (cond
     ((equal name "c_store_conformance_test")
      (vec name nil (list "tests/db_mobile/c_core/c_store_conformance_suite.aln"
-                         "tests/db_mobile/c_core/adm_test_posix_shim.c"
-                         "tests/db_mobile/c_core/c_store_conformance_shim.c")
+                         "tests/db_mobile/c_core/adm_test_posix_shim.c")
           nil nil))
     ((equal name "c_store_wrap_test")
      (vec name t (list "tests/db_mobile/c_core/c_store_wrap_suite.aln"

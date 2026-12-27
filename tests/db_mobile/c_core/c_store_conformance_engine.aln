@@ -1,0 +1,59 @@
+;;; C-ABI mock engine for the conformance suite. Hosted callbacks can attach native shell threads.
+
+(import adm_test_ffi :as tf)
+(import adm_test_threads :as th)
+
+;; Return the native state shared with c_store_conformance_mock.aln.
+(def- mk () -> int !ffi (tf/word 1))
+
+;; Keep the shared cell lifetime visible to sanitizers before touching its words.
+(def- shared-cell ((st int)) -> int !ffi
+  (tf/will-read-field st 0 8)
+  (let ((cell (ffi-read-ptr st 0)))
+    (th/cell-alive cell)
+    cell))
+
+;; The profile and successful lifecycle stubs of the mock engine.
+(def- mock-ok () -> i64 0)
+(def- mock-profile () -> i64 1)
+
+;; Clears the error before each shell starts.
+(def- mock-init () -> i64 !ffi
+  (th/cell-put! (shared-cell (mk)) 1 0)
+  0)
+
+;; Returns the stable C string for the error recorded by the serving thread.
+(def- mock-last-error () -> int !ffi
+  (let* ((st (mk)) (err (th/cell-get (shared-cell st) 1)))
+    (cond
+      ((= err 0) 0)
+      ((= err 1) (ffi-read-ptr st 480))
+      ((= err 2) (ffi-read-ptr st 488))
+      (t (ffi-read-ptr st 496)))))
+
+;; Lends ctx to a suite thread. The hosted callback can attach the shell's native pthread.
+(def- mock-serve-loop ((ctx int)) -> i64 !ffi
+  (let ((cell (shared-cell (mk))))
+    (th/cell-lock cell)
+    (ffi-write-u64 cell 152 (+ (ffi-read-u64 cell 152) 1))
+    (th/cell-await cell 0 0 t)
+    (ffi-write-ptr cell 128 ctx)
+    (th/cell-notify cell)
+    (th/cell-await cell 2 ctx t)
+    (ffi-write-u64 cell 144 0)
+    (ffi-write-u64 cell 152 (- (ffi-read-u64 cell 152) 1))
+    (th/cell-unlock cell)
+    0))
+
+;; Fill AdmEngineOps in the state owned by the standalone suite.
+(def- engine-ops ((st int)) -> i64 !ffi
+  (tf/will-write-field st 432 48)
+  (ffi-write-ptr st 432 (ffi-callback mock-init () -> i32))
+  (ffi-write-ptr st 440 (ffi-callback mock-ok () -> i32))
+  (ffi-write-ptr st 448 (ffi-callback mock-ok () -> i32))
+  (ffi-write-ptr st 456 (ffi-callback mock-last-error () -> c-ptr))
+  (ffi-write-ptr st 464 (ffi-callback mock-profile () -> i64))
+  (ffi-write-ptr st 472 (ffi-callback mock-serve-loop ((ctx c-ptr)) -> i64))
+  0)
+
+(export-c "adm_test_conf_engine_ops" engine-ops ((state c-ptr)) -> void)
