@@ -309,7 +309,7 @@ import androidx.compose.foundation.layout.windowInsetsPadding\n")
            (has-a11y (nf/mf-has-a11y? mf)) (has-ll (nf/mf-has-vnode? mf 9))
            (has-sp (nf/mf-has-vnode? mf 11)) (has-txt (nf/mf-has-vnode? mf 4))
            (has-lay (or (nf/mf-has-overlay? mf) (nf/mf-has-flex? mf))))
-      (cat "package " pkg "\n\n"
+      (bytes-concat (list "package " pkg "\n\n"
            (if has-bg "import androidx.compose.foundation.background\nimport androidx.compose.foundation.border\n" "")
            "import androidx.compose.foundation.layout.Box\n"
            (if has-sp "import androidx.compose.foundation.layout.Spacer\n" "")
@@ -336,7 +336,7 @@ import androidx.compose.foundation.layout.height\nimport androidx.compose.founda
            (if has-txt "import androidx.compose.ui.text.TextStyle\nimport androidx.compose.ui.text.font.FontWeight\nimport androidx.compose.ui.text.style.TextAlign\n" "")
            (if has-lay "import androidx.compose.ui.unit.Constraints\n" "") "import androidx.compose.ui.unit.LayoutDirection\nimport androidx.compose.ui.unit.dp\n"
            (if has-txt "import androidx.compose.ui.unit.sp\n" "")
-           "import androidx.lifecycle.ViewModel\nimport java.util.concurrent.atomic.AtomicLong\nimport kotlinx.coroutines.flow.MutableStateFlow\nimport kotlinx.coroutines.flow.StateFlow\nimport kotlinx.coroutines.flow.asStateFlow\n")))
+           "import androidx.lifecycle.ViewModel\nimport java.util.concurrent.atomic.AtomicLong\nimport kotlinx.coroutines.flow.MutableStateFlow\nimport kotlinx.coroutines.flow.StateFlow\nimport kotlinx.coroutines.flow.asStateFlow\n"))))
   ;; Quantized viewport fields of updateViewport and the unchanged-geometry early return.
   (def kt-viewport-q4 () -> str
     "      val wQ4 = roundQ4(wDp, 0, 536870911); val hQ4 = roundQ4(hDp, 0, 536870911)

@@ -253,10 +253,7 @@ private fun " app-name "AttachGestures(\n  baseMod: Modifier,\n  vn: " app-name 
               for (ch in ev.changes) { if (ch.position != ch.previousPosition) ch.consume() }\n            }
             val evFin = awaitPointerEvent(PointerEventPass.Final)
             if (pressed > 0 && !shouldConsume && evFin.changes.any { it.isConsumed }) { cancelled = true; break }\n            if (pressed == 0) break\n          }
-        } catch (ce: CancellationException) {\n          cancelled = true; throw ce\n        } finally {\n"))
-  ;; Emit multi-touch gesture finally cleanup closing AttachGestures.
-  (def- kt-ui-compose-gestures-c ((app-name str)) -> str
-    (cat "          val endPhase = if (cancelled) 3L else 2L\n          if (pinchStarted && pinchHid != 0L) {
+        } catch (ce: CancellationException) {\n          cancelled = true; throw ce\n        } finally {\n" "          val endPhase = if (cancelled) 3L else 2L\n          if (pinchStarted && pinchHid != 0L) {
             val sQ8 = kotlin.math.floor(cumScale.toDouble() * 256.0 + 0.5).toLong().coerceIn(16L, 4096L)
             holder.dispatchUI(15, mountId, pinchHid, arg0 = sQ8, arg1 = lastCxQ4, arg2 = lastCyQ4, arg4 = endPhase,
               rowInstanceId = rowInstanceId, expectedCodeEpoch = snap.codeEpoch,
@@ -354,7 +351,7 @@ private fun " app-name "OverlayBox(\n  alignItems: Int,\n  kids: List<" app-name
         val fc = if (st == null) -1 else if (axisIsVertical) st.wQ4 else st.hQ4
         if (fc >= 0) { val cl = q4Px(fc, d).coerceIn(mnC, mxC); return Pair(cl, cl) }
 ")
-  ;; Emit pure Compose FlowBox shared Q4 per-line flex partition + linear MeasurePolicy intrinsics.
+  ;; Emit pure Compose FlowBox intrinsics and its per-line flex measure pass.
   (def- kt-ui-flow-box-a ((app-name str)) -> str
     (cat "\n@Composable
 private fun " app-name "FlowBox(\n  axisIsVertical: Boolean, gapQ4: Int, alignItems: Int, justify: Int, alignContent: Int,
@@ -418,10 +415,7 @@ private fun " app-name "FlowBox(\n  axisIsVertical: Boolean, gapQ4: Int, alignIt
       override fun IntrinsicMeasureScope.minIntrinsicHeight(measurables: List<IntrinsicMeasurable>, width: Int): Int =
         if (axisIsVertical) flowMainIntr(measurables, density.toDouble(), true) else flowCrossIntr(measurables, width, density.toDouble(), true)
       override fun IntrinsicMeasureScope.maxIntrinsicHeight(measurables: List<IntrinsicMeasurable>, width: Int): Int =
-        if (axisIsVertical) flowMainIntr(measurables, density.toDouble(), false) else flowCrossIntr(measurables, width, density.toDouble(), false)\n"))
-  ;; Emit pure Compose FlowBox measure pass with per-line flex, justify, align-content, and WRAP_REVERSE.
-  (def- kt-ui-flow-box-b ((app-name str)) -> str
-    (cat "      override fun MeasureScope.measure(measurables: List<Measurable>, constraints: Constraints): MeasureResult {
+        if (axisIsVertical) flowMainIntr(measurables, density.toDouble(), false) else flowCrossIntr(measurables, width, density.toDouble(), false)\n" "      override fun MeasureScope.measure(measurables: List<Measurable>, constraints: Constraints): MeasureResult {
         val d = density.toDouble(); val n = measurables.size; val gapPx = q4Px(gapQ4, d)
         val hasBoundM = if (axisIsVertical) constraints.hasBoundedHeight else constraints.hasBoundedWidth
         val maxM = if (axisIsVertical) constraints.maxHeight else constraints.maxWidth
@@ -482,7 +476,7 @@ private fun " app-name "FlowBox(\n  axisIsVertical: Boolean, gapQ4: Int, alignIt
               val fx = if (rtl) (outW - px - p.width).coerceAtLeast(-q4Px(padRightQ4, d)) else px\n              p.place(fx, py)
               mp += pm.toDouble() + gapPx.toDouble() + stepM\n            }\n          }\n        }\n      }\n    }\n  }
   Layout(content = content, modifier = modifier, measurePolicy = policy)\n}\n"))
-  ;; Emit AlienTouch FlexBox MeasurePolicy header and linear/width-aware intrinsic overrides.
+  ;; Emit AlienTouch FlexBox intrinsics and the first half of its measure pass.
   (def- kt-ui-flex-box-a ((app-name str)) -> str
     (cat "\n@Composable
 private fun " app-name "FlexBox(\n  axisIsVertical: Boolean,\n  gapQ4: Int,\n  alignItems: Int,\n  justify: Int,\n  kids: List<" app-name "Runtime.AlienVNode>,\n  hasExplicitMain: Boolean,\n  modifier: Modifier,\n  isScrollContent: Boolean = false,\n  rtl: Boolean = false,\n  padRightQ4: Int = 0,
@@ -530,10 +524,7 @@ private fun " app-name "FlexBox(\n  axisIsVertical: Boolean,\n  gapQ4: Int,\n  a
       override fun IntrinsicMeasureScope.minIntrinsicHeight(measurables: List<IntrinsicMeasurable>, width: Int): Int =
         if (axisIsVertical) flexIntrMain(measurables, width, density.toDouble(), true) else flexIntrCross(measurables, width, density.toDouble(), true)
       override fun IntrinsicMeasureScope.maxIntrinsicHeight(measurables: List<IntrinsicMeasurable>, width: Int): Int =
-        if (axisIsVertical) flexIntrMain(measurables, width, density.toDouble(), false) else flexIntrCross(measurables, width, density.toDouble(), false)\n"))
-  ;; Emit AlienTouch FlexBox measure pass part 1 (child-width cross resolution, natural sizing, and flexResolve).
-  (def- kt-ui-flex-box-b ((app-name str)) -> str
-    (cat "      override fun MeasureScope.measure(measurables: List<Measurable>, constraints: Constraints): MeasureResult {\n        val d = density.toDouble()
+        if (axisIsVertical) flexIntrMain(measurables, width, density.toDouble(), false) else flexIntrCross(measurables, width, density.toDouble(), false)\n" "      override fun MeasureScope.measure(measurables: List<Measurable>, constraints: Constraints): MeasureResult {\n        val d = density.toDouble()
         val n = measurables.size\n        val gapPx = q4Px(gapQ4, d)\n        val totalGap = if (n > 1) gapPx * (n - 1) else 0
         val mainMin = if (axisIsVertical) constraints.minHeight else constraints.minWidth
         val mainMax = if (axisIsVertical) constraints.maxHeight else constraints.maxWidth
@@ -861,8 +852,8 @@ private fun " app-name "RenderNode(
     (let ((has-ovr (nf/mf-has-overlay? mf)) (has-flow (nf/mf-has-flow? mf)) (has-flex (nf/mf-has-flex? mf)))
       (bytes-concat
        (list (if has-ovr (kt-ui-overlay-box app-name) "") (if has-flow (kt-ui-flow-box-a app-name) "")
-             (if has-flow (kt-ui-flow-box-b app-name) "") (if has-flex (kt-ui-flex-box-a app-name) "")
-             (if has-flex (kt-ui-flex-box-b app-name) "") (if has-flex (kt-ui-flex-box-c app-name) "")))))
+             (if has-flex (kt-ui-flex-box-a app-name) "")
+             (if has-flex (kt-ui-flex-box-c app-name) "")))))
   ;; Emit Jetpack Compose M3 view renderers and gesture helpers tailored to MirFeatures mf (scroll/lazy in aot_kotlin_ui_min).
   (def emit-kotlin-compose-views-for ((app-name str) (mf nf/MirFeatures)) -> str
     (let* ((has-gest (nf/mf-has-gestures? mf))
@@ -877,7 +868,7 @@ private fun " app-name "RenderNode(
        (list (kt-ui-compose-a app-name need-max-rep need-scroll-bound need-focus-act) (kt-ui-compose-mod app-name mf)
              (if has-gest (kt-ui-compose-gestures app-name mf) "")
              (if (and has-gest has-mt) (kt-ui-compose-gestures-b app-name) "")
-             (if (and has-gest has-mt) (kt-ui-compose-gestures-c app-name) "") (emit-kotlin-layout-boxes app-name mf)
+             (emit-kotlin-layout-boxes app-name mf)
              (kt-ui-compose-b app-name mf) (if has-cont (emit-kotlin-compose-container app-name mf) "")
              (kt-ui-compose-c app-name mf) (kt-ui-compose-d app-name mf)))))
   ;; Emit all Jetpack Compose Material 3 view renderers and gesture helpers for app-name.

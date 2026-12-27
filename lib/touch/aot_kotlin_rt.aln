@@ -7,9 +7,8 @@
 ;;; 100% pure (--caps none), --strict-types, 0 !dyn.
 
 (module touch.aot_kotlin_rt
-  (export emit-kotlin-rt-core)
-
-  ;; Emit AmStatus error constants, AlienTrap exception, and normative runtime limits.
+  (export emit-kotlin-rt-core kotlin-rt-core-parts)
+  ;; Emit AmStatus error constants, AlienTrap exception, and normative runtime limits; Emit canonical reference-identity heap boxes, AmLayoutStyle, and AlienVal hierarchy; Emit ExecCtx metering, strict RFC 3629 UTF-8 and surrogate checks, and hex decoder;
   (def- kt-rt-status () -> str
     "
   public object AmStatus {\n    public const val OK: Int = 0\n    public const val MEASURE_PENDING: Int = 1
@@ -41,11 +40,7 @@
   internal const val AMST_MAX_DEPTH: Int = 64\n  internal const val AMST_MAX_NODES: Int = 100000
   internal const val AMST_MAX_BYTES: Int = 4194304\n  internal const val EVENT_TYPE_ID: Long = 32000L
   internal const val EFFECT_TYPE_ID: Long = 32256L\n  internal const val AMST_TYPE_ID: Long = 32512L
-")
 
-  ;; Emit canonical reference-identity heap boxes, AmLayoutStyle, and AlienVal hierarchy.
-  (def- kt-rt-boxes () -> str
-    "
   public data class AmLayoutStyle(\n    public val wQ4: Int = -1,\n    public val hQ4: Int = -1,
     public val minWQ4: Int = 0,\n    public val maxWQ4: Int = 536870911,\n    public val minHQ4: Int = 0,
     public val maxHQ4: Int = 536870911,\n    public val padTopQ4: Int = 0,\n    public val padRightQ4: Int = 0,
@@ -83,11 +78,7 @@
     public class VecVal(public val v: AlienVec) : AlienVal
     public class StructVal(public val s: AlienStruct) : AlienVal
     public class VNodeVal(public val n: AlienVNode) : AlienVal\n  }
-")
 
-  ;; Emit ExecCtx metering, strict RFC 3629 UTF-8 and surrogate checks, and hex decoder.
-  (def- kt-rt-ctx-utf8 () -> str
-    "
   public class ExecCtx(\n    public val profile: Int,\n    public val effectiveCapMask: Long,
     public val strPool: Array<AlienBytes>,\n    public var fuel: Long = MAX_FUEL,
     public var work: Long = MAX_WORK\n  ) {\n    public var depth: Int = 0\n    public fun enterFn() {
@@ -123,8 +114,7 @@
   private fun hexNib(c: Char): Int = when (c) {\n    in '0'..'9' -> c.code - 48\n    in 'a'..'f' -> c.code - 87
     in 'A'..'F' -> c.code - 55\n    else -> 0\n  }
 ")
-
-  ;; Emit truthiness and checked 59-bit I_MOB arithmetic, shifts, and comparisons.
+  ;; Emit truthiness and checked 59-bit I_MOB arithmetic, shifts, and comparisons; Emit string runtime operations (mkStr, byteLen, codepoints, eq, cat, slice, fromInt); Emit pair, vec, struct, and freeze runtime operations;
   (def- kt-rt-arith () -> str
     "
   public fun isTruthy(v: AlienVal): Boolean = when (v) {\n    is AlienVal.NilVal -> false
@@ -169,11 +159,7 @@
   public fun mobCmp(op: Int, a: AlienVal, b: AlienVal): AlienVal {\n    val x = asI59(a); val y = asI59(b)
     val r = when (op) {\n      0 -> x < y\n      1 -> x <= y\n      2 -> x > y\n      else -> x >= y\n    }
     return AlienVal.BoolVal.of(r)\n  }
-")
 
-  ;; Emit string runtime operations (mkStr, byteLen, codepoints, eq, cat, slice, fromInt).
-  (def- kt-rt-str () -> str
-    "
   public fun mkStr(ctx: ExecCtx, bytes: ByteArray, cloneInput: Boolean = false): AlienVal {
     ctx.chargeWork(1L + (bytes.size / 16).toLong())\n    if (!utf8Valid(bytes)) throw AlienTrap(AmStatus.ERR_UTF8)
     return AlienVal.StrVal(AlienBytes(bytes, cloneInput))\n  }\n\n  public fun strByteLen(v: AlienVal): AlienVal {
@@ -204,11 +190,7 @@
   public fun strFromInt(ctx: ExecCtx, v: AlienVal): AlienVal {\n    val x = asI59(v)
     val bs = x.toString().toByteArray(Charsets.UTF_8)\n    ctx.chargeWork(1L + (bs.size / 16).toLong())
     return AlienVal.StrVal(AlienBytes(bs, false))\n  }
-")
 
-  ;; Emit pair, vec, struct, and freeze runtime operations.
-  (def- kt-rt-coll () -> str
-    "
   public fun mkPair(ctx: ExecCtx, a: AlienVal, b: AlienVal): AlienVal {\n    ctx.chargeWork(1L)
     return AlienVal.PairVal(AlienPair(a, b))\n  }\n\n  public fun car(v: AlienVal): AlienVal {
     val p = (v as? AlienVal.PairVal)?.p ?: throw AlienTrap(AmStatus.ERR_INVALID)\n    return p.car\n  }\n
@@ -255,8 +237,7 @@
     return AlienVal.BoolVal.of(st.tag == ((wantTid shl 16) or cid.toLong()))\n  }\n
   public fun freeze(v: AlienVal): AlienVal = v
 ")
-
-  ;; Emit iterative valEq with explicit heap stack, reference-identity shortcut, and depth 256 cap.
+  ;; Emit iterative valEq with explicit heap stack, reference-identity shortcut, and depth 256 cap; Emit protocol property/event/effect admission tables and mkEffect with LF native payload separator; Emit vnParseStyle matching ext/touch/core/am_vm.c:441-518;
   (def- kt-rt-valeq () -> str
     "
   private class EqFrame(val a: AlienVal, val b: AlienVal, val depth: Int)\n
@@ -289,11 +270,7 @@
           a = a.s.fields[0]; b = b.s.fields[0]; depth += 1\n          continue\n        }
         if (a is AlienVal.VNodeVal && b is AlienVal.VNodeVal) {\n          if (a.n === b.n) break
           return false\n        }\n        return false\n      }\n    }\n    return true\n  }
-")
 
-  ;; Emit protocol property/event/effect admission tables and mkEffect with LF native payload separator.
-  (def- kt-rt-proto () -> str
-    "
   public val propI32DefaultTable: IntArray = intArrayOf(
     0, 0, 0x000000FF, 224, 400, 0, 0, 0, 255, 0, 0, 1, 0, 0, 0, 0,
     0, 0, 0, 0, 0, 0, 0, 256, 0, 0, 0, 0, 0, 0, 0, 0, 0\n  )\n  public val propI32RangeLo: IntArray = intArrayOf(
@@ -341,11 +318,7 @@
     if (sb.raw.size > STR_MAX_BYTES) throw AlienTrap(AmStatus.ERR_INVALID)\n    if (k == 6L) {
       val rc = validateNativeEffectPayload(sb.raw)\n      if (rc != AmStatus.OK) throw AlienTrap(rc)\n    }
     return mkStruct(ctx, (EFFECT_TYPE_ID shl 16) or k, arrayOf(payVal))\n  }
-")
 
-  ;; Emit vnParseStyle matching ext/touch/core/am_vm.c:441-518.
-  (def- kt-rt-style () -> str
-    "
   public fun vnParseStyle(v: AlienVal): AmLayoutStyle {\n    if (v is AlienVal.NilVal) return AmLayoutStyle()
     val vec = (v as? AlienVal.VecVal)?.v ?: throw AlienTrap(AmStatus.ERR_INVALID)\n    val cnt = vec.items.size
     if (cnt != 17 && cnt != 18) throw AlienTrap(AmStatus.ERR_INVALID)
@@ -366,8 +339,7 @@
     return AmLayoutStyle(w, h, minW, maxW, minH, maxH, pT, pR, pB, pL, gap,
       e[11].toInt(), e[12].toInt(), basis, e[14].toInt(), e[15].toInt(), e[16].toInt(), lf)\n  }
 ")
-
-  ;; Emit first half of mkVNode: prop and bind validation helpers.
+  ;; Emit first half of mkVNode: prop and bind validation helpers; Emit mkVNode entrypoint matching ext/touch/core/am_vm.c:630-960;
   (def- kt-rt-mkvnode-a () -> str
     "
   private class ParsedProps(val props: Array<PropEntry>, val fieldId: Long)\n
@@ -409,11 +381,7 @@
       if (hid != 0L) list.add(BindEntry(ek.toInt(), hid))\n    }\n    list.sortBy { it.evKind }\n    var i = 1
     while (i < list.size) {\n      if (list[i].evKind == list[i - 1].evKind) throw AlienTrap(AmStatus.ERR_INVALID)
       i += 1\n    }\n    return list.toTypedArray()\n  }
-")
 
-  ;; Emit mkVNode entrypoint matching ext/touch/core/am_vm.c:630-960.
-  (def- kt-rt-mkvnode-b () -> str
-    "
   private val EMPTY_VALS: Array<AlienVal> = emptyArray()\n\n  public fun mkVNode(
     ctx: ExecCtx, kindVal: AlienVal, keyVal: AlienVal,\n    propsVal: AlienVal, bindsVal: AlienVal, chVal: AlienVal,
     styleVal: AlienVal, extraVal: AlienVal\n  ): AlienVal {\n    val k64 = asI59(kindVal)
@@ -452,8 +420,7 @@
     return AlienVal.VNodeVal(AlienVNode(vk, key, style, pp.props, binds, cItems,
       pp.fieldId, listId, lazyTotal, lazyItemH, lazyBov, lazyMov, hasJump, jtarget, jseq))\n  }
 ")
-
-  ;; Emit effect tracking types and collectEffects matching ext/touch/core/am_runtime.c.
+  ;; Emit effect tracking types and collectEffects matching ext/touch/core/am_runtime.c; Emit iterative layFill and recCheckDups helpers for validateViewTree;
   (def- kt-rt-effects () -> str
     "
   public class IssuedEffect(public val id: Long, public val kind: Int, payloadBytes: ByteArray) {
@@ -508,11 +475,7 @@
           val p = (cur as? AlienVal.PairVal)?.p ?: throw AlienTrap(AmStatus.ERR_INVALID)
           addOneEffect(ctx, p.car, idBox, pendingAsync, batch)\n          cur = p.cdr\n        }\n      }
       else -> throw AlienTrap(AmStatus.ERR_INVALID)\n    }\n  }
-")
 
-  ;; Emit iterative layFill and recCheckDups helpers for validateViewTree.
-  (def- kt-rt-validate-a () -> str
-    "
   private data class SibKey(val kind: Int, val key: Long, val auxId: Long)
   private data class GlobalIdKey(val kind: Int, val id: Long)
   private class WalkFrame(val node: AlienVNode, val depth: Int)\n
@@ -552,8 +515,7 @@
           val cv = (vn.children[i] as? AlienVal.VNodeVal)?.n ?: throw AlienTrap(AmStatus.ERR_INVALID)
           stack.add(WalkFrame(cv, fr.depth + 1))\n          i -= 1\n        }\n      }\n    }\n  }
 ")
-
-  ;; Emit validateViewTree entrypoint combining layFill and iterative recCheckDups.
+  ;; Emit validateViewTree entrypoint combining layFill and iterative recCheckDups; Emit pure Compose constraint tier lookup and C-matched am_flex_resolve integer solver;
   (def- kt-rt-validate-b () -> str
     "
   private fun checkDupsSubtree(root: AlienVNode, globalIds: MutableSet<GlobalIdKey>) {
@@ -596,11 +558,7 @@
     if (mainNode != null) checkDupsSubtree(mainNode, globalIds)
     for (sc in screens) checkDupsSubtree(sc.root, globalIds)
     return ValidatedViewTree(mainNode, screens, budget.expanded)\n  }
-")
 
-  ;; Emit pure Compose constraint tier lookup and C-matched am_flex_resolve integer solver.
-  (def- kt-rt-flex () -> str
-    "
   public fun maxRepHeightForWidth(w: Int): Int = when {\n    w < 8191 -> 262142\n    w < 32767 -> 65534
     w < 65535 -> 32766\n    else -> 8190\n  }\n\n  public fun flexResolve(\n    n: Int, inner: Long, totalGap: Long,
     base: LongArray, minL: LongArray, maxL: LongArray,\n    grow: LongArray, shrink: LongArray\n  ): LongArray {
@@ -649,23 +607,8 @@
           else if (rem < 0L && sizes[i] > minL[i]) { sizes[i] -= 1L; rem += 1L; prog = true }\n        }
         if (!prog) break\n      }\n    }\n    return sizes\n  }
 ")
-
-  ;; Emit the complete Kotlin core runtime member body for object <AppName>Runtime.
-  (def emit-kotlin-rt-core ((app-name str)) -> str
-    (let ((_ app-name))
-      (bytes-concat
-       (list (kt-rt-status)
-             (kt-rt-boxes)
-             (kt-rt-ctx-utf8)
-             (kt-rt-arith)
-             (kt-rt-str)
-             (kt-rt-coll)
-             (kt-rt-valeq)
-             (kt-rt-proto)
-             (kt-rt-style)
-             (kt-rt-mkvnode-a)
-             (kt-rt-mkvnode-b)
-             (kt-rt-effects)
-             (kt-rt-validate-a)
-             (kt-rt-validate-b)
-             (kt-rt-flex))))))
+  ;; The complete Kotlin core runtime member body as concat parts, so callers copy it once.
+  (def kotlin-rt-core-parts ((app-name str)) -> (list str)
+    (let ((_ app-name)) (list (kt-rt-status) (kt-rt-arith) (kt-rt-valeq) (kt-rt-mkvnode-a) (kt-rt-effects) (kt-rt-validate-b))))
+  ;; Emit the complete Kotlin core runtime member body as one string.
+  (def emit-kotlin-rt-core ((app-name str)) -> str (bytes-concat (kotlin-rt-core-parts app-name))))
