@@ -5,7 +5,7 @@
 ;;;   * ml.cuda_dlrm_train_fused (CUDA-Graph-capturable fused DLRM forward + BCE loss + backward),
 ;;;   * ml.cuda_graph (fused TBE forward + deterministic sparse RowWiseAdagrad backward),
 ;;;   * ml.cuda_optim (fused multi-tensor global L2 grad-norm clipping + decoupled AdamW),
-;;;   * ml.recsys_metrics (streaming NE & ROC-AUC, dynamic LossScaler, atomic .safetensors v1 codec).
+;;;   * ml.recsys_metrics (streaming NE & ROC-AUC, dynamic LossScaler, atomic .safetensors codec).
 ;;;
 ;;; Supports multi-epoch GPU training, no-grad evaluation, atomic .safetensors checkpoint
 ;;; save/reload with exact resume parity, and rollback-safe cleanup (0 leaked GPU handles/graphs).
@@ -73,12 +73,12 @@
     (m-h i64)
     (v-h i64))
 
-  ;; Live GPU RecSys trainer holding compiled DLRM plan, TBE state, AdamW state, and LossScaler.
+  ;; RecSys trainer state. CPU plan-based instances have no packed CUDA optimizer list.
   (struct RecSysTrainer
     (cfg RecSysTrainCfg)
     (plan-h dtf/DlrmTrainHandle)
     (params (list ParamSlot))
-    (optim-list co/OptimList)
+    (optim-list (? co/OptimList))
     (optim-state i64)
     (tbe-tables i64)
     (tbe-row-acc i64)
@@ -350,26 +350,29 @@
          "batch dt != trainer dt")
         (t nil))))
 
-  ;; Synchronizes host LossScaler fields (scale, good-steps, skipped-steps) from GPU optim-state.
-  (def- sync-scaler-from-gpu! ((sess rt/RtSession) (tr RecSysTrainer)) -> (pair sym any) (!io !net !try)
-    (let ((rr (co/optim-state-read! sess (recsystrainer-optim-state tr))))
-      (if (eq (car rr) 'err)
-        rr
-        (let* ((vals (cdr rr))
-               (ls (recsystrainer-loss-scaler tr))
-               (sc (at vals 4))
-               (gt (int (at vals 5)))
-               (sk (int (at vals 6)))
-               (ls1 (rm/make-lossscaler sc
-                                        (rm/lossscaler-growth-factor ls)
-                                        (rm/lossscaler-backoff-factor ls)
-                                        (rm/lossscaler-growth-interval ls)
-                                        gt
-                                        (rm/lossscaler-min-scale ls)
-                                        (rm/lossscaler-max-scale ls)
-                                        sk
-                                        (recsystrainer-step tr))))
-          (cons 'ok (trainer-with-progress tr ls1 (recsystrainer-step tr) (recsystrainer-epoch tr)))))))
+  ;; Rounds the lower bound upward to a normal binary32 scale with a finite reciprocal.
+  (def- native-min-scale ((lo f64)) -> f64
+    (let* ((bits (f64->f32-bits lo))
+           (rounded (f32-bits->f64 bits))
+           (up (if (f64< rounded lo) (f32-bits->f64 (fx+ bits 1)) rounded)))
+      (num/f64-max-nan up (f32-bits->f64 8388608))))
+
+  ;; Rounds the upper bound downward to keep the scale inside the original f64 limits.
+  (def- native-max-scale ((hi f64)) -> f64
+    (let* ((bits (f64->f32-bits hi))
+           (rounded (f32-bits->f64 bits)))
+      (if (f64> rounded hi) (f32-bits->f64 (fx- bits 1)) rounded)))
+
+  ;; Bounds a rounded scale before any native write, including an overflowing growth product.
+  (def- bounded-scale ((scale f64) (ls rm/LossScaler)) -> f64
+    (num/f64-min-nan (native-max-scale (rm/lossscaler-max-scale ls))
+      (num/f64-max-nan (native-min-scale (rm/lossscaler-min-scale ls)) (num/f32-round scale))))
+
+  ;; Updates native scaler telemetry without changing the host's requested factors and bounds.
+  (def- scaler-with-progress ((ls rm/LossScaler) (sc f64) (good i64) (skipped i64) (step i64)) -> rm/LossScaler
+    (rm/make-lossscaler sc (rm/lossscaler-growth-factor ls) (rm/lossscaler-backoff-factor ls)
+                        (rm/lossscaler-growth-interval ls) good
+                        (rm/lossscaler-min-scale ls) (rm/lossscaler-max-scale ls) skipped step))
 
   ;; Trainer Creation & Teardown
 
@@ -473,34 +476,45 @@
                                                            (at tv 8) (at tv 9) (at tv 10) (at tv 11)
                                                            ls0 0 0 prev-det)))))))))))))))
 
-  ;; Replaces the trainer's dynamic LossScaler and re-initializes GPU optim-state with its parameters.
+  ;; Reconfigures the scaler in place, preserving AdamW progress and bias correction.
   (def recsys-train-set-loss-scaler! ((sess rt/RtSession) (tr RecSysTrainer) (ls rm/LossScaler))
     -> (pair sym any) (!io !net !try)
-    (let ((rst (co/optim-state-new! sess (rm/lossscaler-scale ls)
-                                    (rm/lossscaler-growth-factor ls)
-                                    (rm/lossscaler-backoff-factor ls)
-                                    (rm/lossscaler-growth-interval ls))))
-      (if (eq (car rst) 'err)
-        rst
-        (let ((_fo (rt/rt-free sess (recsystrainer-optim-state tr))))
-          (cons 'ok (make-recsystrainer (recsystrainer-cfg tr) (recsystrainer-plan-h tr)
-                                        (recsystrainer-params tr) (recsystrainer-optim-list tr)
-                                        (cdr rst)
-                                        (recsystrainer-tbe-tables tr) (recsystrainer-tbe-row-acc tr)
-                                        (recsystrainer-tbe-row-offs tr) (recsystrainer-emb-h tr)
-                                        (recsystrainer-ht-keys tr) (recsystrainer-ht-slots tr)
-                                        (recsystrainer-active-rows tr) (recsystrainer-active-cnt tr)
-                                        (recsystrainer-nnz-slot tr) (recsystrainer-active-grads tr)
-                                        (recsystrainer-ht-cap tr) (recsystrainer-max-active tr)
-                                        ls (recsystrainer-step tr) (recsystrainer-epoch tr)
-                                        (recsystrainer-prev-det tr)))))))
+    (let* ((scale (rm/lossscaler-scale ls))
+           (growth (rm/lossscaler-growth-factor ls))
+           (backoff (rm/lossscaler-backoff-factor ls))
+           (interval (rm/lossscaler-growth-interval ls))
+           (lo (rm/lossscaler-min-scale ls))
+           (hi (rm/lossscaler-max-scale ls))
+           (valid (rm/loss-scaler-init scale growth backoff interval lo hi))
+           (ost (recsystrainer-optim-state tr))
+           (step (recsystrainer-step tr)))
+      (cond
+        ((eq (car valid) 'err) valid)
+        ((or (fx> interval (optim-u32-cap)) (f64> (native-min-scale lo) (native-max-scale hi)))
+         (cons 'err "recsys-train-set-loss-scaler!: invalid native scaler bounds or interval"))
+        (t
+         (match (read-optim-fields! sess ost t)
+           ((r/Err msg) (cons 'err (cat "recsys-train-set-loss-scaler!: " msg)))
+           ((r/Ok fields)
+            (let* ((skipped (s/parse-int-strict (at fields 9)))
+                   (tracker (_cu/imin (s/parse-int-strict (at fields 5)) (fx- interval 1)))
+                   (sc (bounded-scale scale ls))
+                   (next (scaler-with-progress ls sc tracker skipped step))
+                   (updated (optim-with-scaler fields next)))
+              (if (not (optim-step-matches-p (ckpt-dump-f32 (car fields)) step skipped))
+                (cons 'err "recsys-train-set-loss-scaler!: step must equal optim_step + skipped_steps")
+                (let ((rr (co/optim-state-restore! sess ost (string-join updated " "))))
+                  (if (eq (car rr) 'err)
+                    rr
+                    (cons 'ok (trainer-with-progress tr next step (recsystrainer-epoch tr)))))))))))))
 
   ;; Releases all GPU handles, compiled plans, and optimizer descriptors owned by trainer (0 leaks).
   (def recsys-train-free! ((sess rt/RtSession) (tr RecSysTrainer)) -> (pair sym any) (!io !net !try)
     (let* ((_sy (rt/rt-sync sess))
-           (rpl (dtf/dlrm-fused-train-plan-free! (lambda (pid) (rt/rt-plan-free sess pid))
-                                                 (recsystrainer-plan-h tr)))
-           (rol (co/optim-list-free! sess (recsystrainer-optim-list tr)))
+           (pid (dtf/dlrmtrainhandle-pid (recsystrainer-plan-h tr)))
+           (rpl (if (fx> pid 0) (rt/rt-plan-free sess pid) (cons 'ok t)))
+           (ol (recsystrainer-optim-list tr))
+           (rol (if (null ol) (cons 'ok t) (co/optim-list-free! sess ol)))
            (hs (append (param-slot-handles (recsystrainer-params tr) nil)
                        (list (recsystrainer-optim-state tr)
                              (recsystrainer-tbe-tables tr)
@@ -539,105 +553,196 @@
       dst
       (f32v->f64v-loop src (f64-vec-set dst i (f32-vec-ref src i)) (fx+ i 1) n)))
 
-  ;; Runs TBE backward RowWiseAdagrad update on GPU.
+  ;; Runs the native in-place TBE backward RowWiseAdagrad update.
   (def- run-tbe-bwd! ((sess rt/RtSession) (tr RecSysTrainer) (batch dl/RecSysBatch) (d-emb-h i64))
     -> (pair sym any) (!io !net !try)
     (let* ((cfg (recsystrainer-cfg tr))
            (dc (recsystraincfg-dlrm-cfg cfg)))
-      (cg/cg-tbe-bwd-adagrad!
-        sess (recsystrainer-tbe-tables tr) (recsystrainer-tbe-row-acc tr)
-        (recsystrainer-tbe-row-offs tr)
-        (dl/recsysbatch-idx-h batch) (dl/recsysbatch-off-h batch) d-emb-h
-        (recsystrainer-ht-keys tr) (recsystrainer-ht-slots tr)
-        (recsystrainer-active-rows tr) (recsystrainer-active-cnt tr)
-        (recsystrainer-nnz-slot tr) (recsystrainer-active-grads tr)
-        (dtf/dlrmtraincfg-b dc) (dtf/dlrmtraincfg-nt dc) (dtf/dlrmtraincfg-d dc)
-        (dtf/dlrmtraincfg-nt dc) 0 (recsystraincfg-mean-p cfg)
-        (recsystrainer-ht-cap tr) (recsystrainer-max-active tr)
-        (recsystraincfg-tbe-lr cfg) (recsystraincfg-eps cfg))))
+      (if (equal (rt/rtsession-backend sess) "cpu")
+        (rt/rt-tbe-bwd-adagrad sess (recsystrainer-tbe-tables tr) (recsystrainer-tbe-row-acc tr)
+          d-emb-h (recsystrainer-tbe-row-offs tr) (dl/recsysbatch-idx-h batch) (dl/recsysbatch-off-h batch)
+          nil (dtf/dlrmtraincfg-b dc) (dtf/dlrmtraincfg-nt dc) (dtf/dlrmtraincfg-d dc)
+          (recsystraincfg-tbe-lr cfg) (recsystraincfg-eps cfg) 0.0 (if (recsystraincfg-mean-p cfg) 1 0) t)
+        (cg/cg-tbe-bwd-adagrad!
+          sess (recsystrainer-tbe-tables tr) (recsystrainer-tbe-row-acc tr)
+          (recsystrainer-tbe-row-offs tr)
+          (dl/recsysbatch-idx-h batch) (dl/recsysbatch-off-h batch) d-emb-h
+          (recsystrainer-ht-keys tr) (recsystrainer-ht-slots tr)
+          (recsystrainer-active-rows tr) (recsystrainer-active-cnt tr)
+          (recsystrainer-nnz-slot tr) (recsystrainer-active-grads tr)
+          (dtf/dlrmtraincfg-b dc) (dtf/dlrmtraincfg-nt dc) (dtf/dlrmtraincfg-d dc)
+          (dtf/dlrmtraincfg-nt dc) 0 (recsystraincfg-mean-p cfg)
+          (recsystrainer-ht-cap tr) (recsystrainer-max-active tr)
+          (recsystraincfg-tbe-lr cfg) (recsystraincfg-eps cfg)))))
 
-  ;; Unified optimizer tail: computes grad-norm first, gates TBE backward on finite grads, runs GPU-side found_inf skip + scaler-update in AdamW, and downloads loss only when read-loss is t.
-  (def- step-optim! ((sess rt/RtSession) (tr RecSysTrainer) (batch dl/RecSysBatch)
-                     (d-emb-h i64) (loss-h i64) (read-loss bool)) -> (pair sym any) (!io !fs !net !try)
+  ;; References a live tensor in an optimizer plan.
+  (def- handle-ref ((h i64)) -> str (cat "h:" (str h)))
+
+  ;; Uses the same native optimizer plan ops on CPU, where packed CUDA lists are unavailable.
+  (def- run-cpu-optim-op! ((sess rt/RtSession) (line str)) -> (pair sym any) (!io !fs !net !try)
+    (let ((rp (rt/rt-plan-create sess 0 '(0) (list line))))
+      (if (eq (car rp) 'err)
+        rp
+        (let* ((pid (cdr rp))
+               (rr (rt/rt-plan-run sess pid nil nil))
+               (err (if (eq (car rr) 'ok) (free-handles-loop! sess (cdr rr) nil) nil))
+               (rf (rt/rt-plan-free sess pid)))
+          (cond ((eq (car rr) 'err) rr) ((not (null err)) (cons 'err err)) (t rf))))))
+
+  ;; Pairs gradients from a CPU training plan with the persistent AdamW slots.
+  (def- cpu-adam-refs ((ps (list ParamSlot)) (gs (list i64))) -> (list (list str))
+    (if (null ps)
+      nil
+      (let ((p (car ps)))
+        (cons (list (handle-ref (paramslot-p-h p)) (handle-ref (car gs))
+                    (handle-ref (paramslot-m-h p)) (handle-ref (paramslot-v-h p)))
+              (cpu-adam-refs (cdr ps) (cdr gs))))))
+
+  ;; Formats the gradient handles consumed by the CPU norm plan.
+  (def- grad-refs ((gs (list i64))) -> (list str)
+    (if (null gs) nil (cons (handle-ref (car gs)) (grad-refs (cdr gs)))))
+
+  ;; Computes one finalized native gradient-norm round for the batch.
+  (def- step-norm! ((sess rt/RtSession) (tr RecSysTrainer) (gs (list i64)))
+    -> (pair sym any) (!io !fs !net !try)
+    (let ((ol (recsystrainer-optim-list tr))
+          (ost (recsystrainer-optim-state tr))
+          (limit (recsystraincfg-max-grad-norm (recsystrainer-cfg tr))))
+      (if (null ol)
+        (run-cpu-optim-op! sess (co/optim-grad-norm-multi-line (handle-ref ost) limit 0 (grad-refs gs)))
+        (co/optim-grad-norm! sess ol ost limit 0))))
+
+  ;; Advances AdamW after a finite norm. CUDA can advance the tracker while scale stays fixed.
+  (def- step-adam! ((sess rt/RtSession) (tr RecSysTrainer) (gs (list i64)) (track-on-device bool))
+    -> (pair sym any) (!io !fs !net !try)
     (let* ((cfg (recsystrainer-cfg tr))
-           (ost (recsystrainer-optim-state tr))
            (ol (recsystrainer-optim-list tr))
-           (rn (co/optim-grad-norm! sess ol ost (recsystraincfg-max-grad-norm cfg)
-                                    (co/optim-norm-flags nil nil))))
-      (if (eq (car rn) 'err)
-        rn
-        (let ((rs (co/optim-state-read! sess ost)))
+           (ost (recsystrainer-optim-state tr))
+           (lr (recsystraincfg-lr cfg))
+           (b1 (recsystraincfg-beta1 cfg))
+           (b2 (recsystraincfg-beta2 cfg))
+           (eps (recsystraincfg-eps cfg))
+           (wd (recsystraincfg-wd cfg))
+           (flags (co/optim-flags (if track-on-device '(use-norm decoupled scaler-update) '(use-norm decoupled)))))
+      (if (null ol)
+        (run-cpu-optim-op! sess (co/optim-adamw-multi-line (handle-ref ost) lr b1 b2 eps wd flags
+                                                         (cpu-adam-refs (recsystrainer-params tr) gs)))
+        (co/optim-adamw! sess ol ost lr b1 b2 eps wd flags))))
+
+  ;; Publishes bounded scaler progress, consuming a finalized norm round even when AdamW was skipped.
+  (def- finish-step-scaler! ((sess rt/RtSession) (ost i64) (ls rm/LossScaler)) -> (pair sym any) (!io !net !try)
+    (let ((rd (co/optim-state-dump! sess ost)))
+      (if (eq (car rd) 'err)
+        rd
+        (let ((fields (s/split-ws (cdr rd))))
+          (if (fx= (len fields) 17)
+            (co/optim-state-restore! sess ost (string-join (optim-with-scaler fields ls) " "))
+            (cons 'err "recsys-train-step!: invalid optimizer state dump"))))))
+
+  ;; Uses native counters for every batch and applies growth or backoff before a checkpoint can be taken.
+  (def- step-optim! ((sess rt/RtSession) (tr RecSysTrainer) (batch dl/RecSysBatch)
+                     (gs (list i64)) (d-emb-h i64)) -> (pair sym any) (!io !fs !net !try)
+    (let* ((ost (recsystrainer-optim-state tr))
+           (rn (step-norm! sess tr gs))
+           (rr (if (eq (car rn) 'ok) (co/optim-state-read! sess ost) rn)))
+      (if (eq (car rr) 'err)
+        rr
+        (let* ((vals (cdr rr))
+               (tn (at vals 0))
+               (gn (if (f64> (at vals 1) 0.0) (num/f64-nan) tn))
+               (step (recsystrainer-step tr))
+               (scale (num/f32-round (at vals 4)))
+               (tracker (int (at vals 5)))
+               (skipped (int (at vals 6)))
+               (prev (scaler-with-progress (recsystrainer-loss-scaler tr) scale
+                        (if (fixnump tracker) tracker 0) (if (fixnump skipped) skipped 0) step))
+               (update (cdr (rm/loss-scaler-update prev gn)))
+               (good (car update))
+               (next (cdr update))
+               (bounded (bounded-scale (rm/lossscaler-scale next) next))
+               (ls (scaler-with-progress next bounded (rm/lossscaler-good-steps next)
+                                         (rm/lossscaler-skipped-steps next) (fx+ step 1)))
+               (track (and good (not (null (recsystrainer-optim-list tr))) (f64= bounded scale)
+                           (fx> (rm/lossscaler-good-steps ls) 0)))
+               (rb (if good (run-tbe-bwd! sess tr batch d-emb-h) (cons 'ok t)))
+               (ra (if (and (eq (car rb) 'ok) good) (step-adam! sess tr gs track) rb))
+               (rs (if (and (eq (car ra) 'ok) (not track)) (finish-step-scaler! sess ost ls) ra)))
           (if (eq (car rs) 'err)
             rs
-            (let* ((vals (cdr rs))
-                   (tn (at vals 0))
-                   (finf (at vals 1))
-                   (gn (if (or (f64> finf 0.0) (not (num/f64-finite-p tn))) (num/f64-nan) tn))
-                   (ls0 (recsystrainer-loss-scaler tr))
-                   (lu (rm/loss-scaler-update ls0 gn)))
-              (if (eq (car lu) 'err)
-                lu
-                (let* ((step-ok (car (cdr lu)))
-                       (ls1 (cdr (cdr lu)))
-                       (tbe-r (if step-ok (run-tbe-bwd! sess tr batch d-emb-h) (cons 'ok ""))))
-                  (if (eq (car tbe-r) 'err)
-                    tbe-r
-                    (let ((opt-r (if (or step-ok (f64> finf 0.0))
-                                   (co/optim-adamw! sess ol ost (recsystraincfg-lr cfg)
-                                                    (recsystraincfg-beta1 cfg) (recsystraincfg-beta2 cfg)
-                                                    (recsystraincfg-eps cfg) (recsystraincfg-wd cfg)
-                                                    (co/optim-flags (list 'use-norm 'decoupled 'scaler-update)))
-                                   (co/optim-state-set! sess ost "scale" (rm/lossscaler-scale ls1)))))
-                      (cond
-                        ((eq (car opt-r) 'err) opt-r)
-                        (read-loss
-                         (let ((dlr (rt/rt-download-f32 sess loss-h)))
-                           (if (eq (car dlr) 'err)
-                             dlr
-                             (cons 'ok (cons (f32-vec-ref (cdr dlr) 0) ls1)))))
-                        (t (cons 'ok (cons 0.0 ls1))))))))))))))
+            (cons 'ok (trainer-with-progress tr ls (fx+ step 1) (recsystrainer-epoch tr))))))))
 
-  ;; Executes one full DLRM-V2 training step on GPU: TBE fwd -> fused DLRM plan -> LossScaler/grad-norm -> TBE bwd + AdamW. Returns (ok . (step-loss . next-trainer)); validates batch dimensions and frees all transient outputs even on error.
-  (def recsys-train-step! ((sess rt/RtSession) (tr RecSysTrainer) (batch dl/RecSysBatch) (read-loss bool)) -> (pair sym any) (!io !fs !net !try)
-    (let ((berr (validate-batch-for-trainer tr batch)))
-      (if (not (null berr))
-        (cons 'err (cat "recsys-train-step!: " berr))
-        (let* ((cfg (recsystrainer-cfg tr))
-               (dc (recsystraincfg-dlrm-cfg cfg))
-               (b (dtf/dlrmtraincfg-b dc))
-               (nt (dtf/dlrmtraincfg-nt dc))
-               (d (dtf/dlrmtraincfg-d dc))
-               (rtbe (cg/cg-tbe-fwd! sess (recsystrainer-tbe-tables tr) (recsystrainer-tbe-row-offs tr)
-                                     (dl/recsysbatch-idx-h batch) (dl/recsysbatch-off-h batch)
-                                     (recsystrainer-emb-h tr) b nt d nt 0 (recsystraincfg-mean-p cfg))))
-          (if (eq (car rtbe) 'err)
-            rtbe
-            (let* ((in-hs (cons (dl/recsysbatch-x-h batch)
-                                (cons (recsystrainer-emb-h tr)
-                                      (cons (dl/recsysbatch-y-h batch)
-                                            (param-p-handles (recsystrainer-params tr) nil)))))
-                   (rrun (dtf/dlrm-fused-train-plan-run!
-                           (lambda (pid ins don) (rt/rt-plan-run sess pid ins don))
-                           (recsystrainer-plan-h tr) in-hs nil)))
-              (if (eq (car rrun) 'err)
-                rrun
-                (let* ((outs (cdr rrun))
-                       (loss-h (at outs 0))
-                       (d-emb-h (at outs 2))
-                       (grad-hs (cdr (cdr (cdr outs))))
-                       (step-res
-                         (let ((rcp (copy-grads-loop! sess grad-hs (param-g-handles (recsystrainer-params tr) nil))))
-                           (if (eq (car rcp) 'err)
-                             rcp
-                             (step-optim! sess tr batch d-emb-h loss-h read-loss))))
-                       (_fr (free-handles-loop! sess outs nil)))
-                  (if (eq (car step-res) 'err)
-                    step-res
-                    (let* ((loss-val (car (cdr step-res)))
-                           (ls1 (cdr (cdr step-res)))
-                           (tr1 (trainer-with-progress tr ls1 (fx+ (recsystrainer-step tr) 1)
-                                                       (recsystrainer-epoch tr))))
-                      (cons 'ok (cons loss-val tr1))))))))))))
+  ;; Runs embedding forward with the output layout expected by the training plan.
+  (def- train-tbe-fwd! ((sess rt/RtSession) (tr RecSysTrainer) (batch dl/RecSysBatch) (cpu bool))
+    -> (pair sym any) (!io !net !try)
+    (let* ((cfg (recsystrainer-cfg tr))
+           (dc (recsystraincfg-dlrm-cfg cfg))
+           (b (dtf/dlrmtraincfg-b dc))
+           (nt (dtf/dlrmtraincfg-nt dc))
+           (d (dtf/dlrmtraincfg-d dc))
+           (tables (recsystrainer-tbe-tables tr))
+           (rows (recsystrainer-tbe-row-offs tr))
+           (idx (dl/recsysbatch-idx-h batch))
+           (off (dl/recsysbatch-off-h batch))
+           (mean (recsystraincfg-mean-p cfg)))
+      (if cpu
+        (rt/rt-tbe-fwd sess tables rows idx off nil b nt d (if mean 1 0))
+        (let* ((emb (recsystrainer-emb-h tr))
+               (rf (cg/cg-tbe-fwd! sess tables rows idx off emb b nt d nt 0 mean)))
+          (if (eq (car rf) 'err) rf (cons 'ok emb))))))
+
+  ;; Runs a compiled plan and feeds its gradients to the optimizer, freeing every temporary.
+  (def- train-plan-step! ((sess rt/RtSession) (tr RecSysTrainer) (batch dl/RecSysBatch)
+                         (emb i64) (cpu bool) (read-loss bool)) -> (pair sym any) (!io !fs !net !try)
+    (let* ((params (recsystrainer-params tr))
+           (ins (cons (dl/recsysbatch-x-h batch) (cons emb (cons (dl/recsysbatch-y-h batch)
+                                                              (param-p-handles params nil)))))
+           (rr (rt/rt-plan-run sess (dtf/dlrmtrainhandle-pid (recsystrainer-plan-h tr)) ins nil))
+           (_free (if cpu (rt/rt-free sess emb) nil)))
+      (if (eq (car rr) 'err)
+        rr
+        (let* ((outs (cdr rr))
+               (gs (cdr (cdr (cdr outs))))
+               (rgs (cond
+                      ((not (fx= (len gs) (len params))) (cons 'err "training plan gradient count mismatch"))
+                      (cpu (cons 'ok t))
+                      (t (copy-grads-loop! sess gs (param-g-handles params nil)))))
+               (rs (if (eq (car rgs) 'err) rgs (step-optim! sess tr batch gs (at outs 2))))
+               (rl (cond
+                     ((eq (car rs) 'err) rs)
+                     (read-loss
+                      (let ((dlr (rt/rt-download-f32 sess (car outs))))
+                        (if (eq (car dlr) 'err) dlr (cons 'ok (f32-vec-ref (cdr dlr) 0)))))
+                     (t (cons 'ok 0.0))))
+               (_fr (free-handles-loop! sess outs nil)))
+          (if (eq (car rl) 'err) rl (cons 'ok (cons (cdr rl) (cdr rs))))))))
+
+  ;; The native AdamW step is an exact binary32 integer; skips use a separate u32 counter.
+  (def- adamw-step-cap () -> i64 16777216)
+
+  ;; The maximum value of the native unsigned optimizer counters.
+  (def- optim-u32-cap () -> i64 4294967295)
+
+  ;; The trainer and loader have independent epochs but use the same upper bound.
+  (def- trainer-epoch-cap () -> i64 1000000000)
+
+  ;; Executes a DLRM batch through embedding forward, the training plan, and the optimizer.
+  (def recsys-train-step! ((sess rt/RtSession) (tr RecSysTrainer) (batch dl/RecSysBatch) (read-loss bool))
+    -> (pair sym any) (!io !fs !net !try)
+    (let ((berr (validate-batch-for-trainer tr batch))
+          (cpu (equal (rt/rtsession-backend sess) "cpu"))
+          (skipped (rm/lossscaler-skipped-steps (recsystrainer-loss-scaler tr))))
+      (cond
+        ((not (null berr)) (cons 'err (cat "recsys-train-step!: " berr)))
+        ((and (not cpu) (null (recsystrainer-optim-list tr)))
+         (cons 'err "recsys-train-step!: trainer has no optimizer list"))
+        ;; Returned trainers track native skips. Either outcome must fit before the norm round starts.
+        ((fx>= skipped (optim-u32-cap))
+         (cons 'err "recsys-train-step!: skipped-step counter ceiling reached"))
+        ((fx>= (fx- (recsystrainer-step tr) skipped) (adamw-step-cap))
+         (cons 'err "recsys-train-step!: AdamW step counter ceiling reached"))
+        (t
+         (let ((rf (train-tbe-fwd! sess tr batch cpu)))
+           (if (eq (car rf) 'err) rf (train-plan-step! sess tr batch (cdr rf) cpu read-loss)))))))
 
   ;; Marks batch slot consumed on stream 0 and triggers non-blocking prefetch of batch t+1 when enabled.
   (def- post-step-prefetch! ((sess rt/RtSession) (ld dl/RecSysLoader) (sidx i64))
@@ -660,19 +765,17 @@
         (let ((batch (car (cdr nr)))
               (ld1 (cdr (cdr nr))))
           (if (null batch)
-            (let* ((_sy (rt/rt-sync sess))
-                   (rsy (sync-scaler-from-gpu! sess tr)))
-              (if (eq (car rsy) 'err)
-                rsy
-                (let* ((tr-sync (cdr rsy))
-                       (dt-ns (fx- (sys-time-ns) t0))
+            (let ((sy (rt/rt-sync sess)))
+              (if (eq (car sy) 'err)
+                sy
+                (let* ((dt-ns (fx- (sys-time-ns) t0))
                        (ms (f64/ (f64 dt-ns) 1.0e6))
                        (sps (if (f64> ms 0.0) (f64/ (f64 steps) (f64/ ms 1000.0)) 0.0))
                        (avg-l (if (fx> steps 0) (f64/ loss-sum (f64 steps)) 0.0))
-                       (rep (make-epochreport (recsystrainer-epoch tr-sync) steps avg-l ms sps))
-                       (tr1 (trainer-with-progress tr-sync (recsystrainer-loss-scaler tr-sync)
-                                                   (recsystrainer-step tr-sync)
-                                                   (fx+ (recsystrainer-epoch tr-sync) 1))))
+                       (rep (make-epochreport (recsystrainer-epoch tr) steps avg-l ms sps))
+                       (tr1 (trainer-with-progress tr (recsystrainer-loss-scaler tr)
+                                                   (recsystrainer-step tr)
+                                                   (fx+ (recsystrainer-epoch tr) 1))))
                   (cons 'ok (cons rep (cons tr1 ld1))))))
             (let ((sr (recsys-train-step! sess tr batch read-loss)))
               (if (eq (car sr) 'err)
@@ -686,13 +789,17 @@
   ;; Trains for one full epoch over loader, validating loader config fail-closed.
   (def recsys-train-epoch! ((sess rt/RtSession) (tr RecSysTrainer) (ld dl/RecSysLoader) (read-loss bool))
     -> (pair sym any) (!io !fs !net !try)
-    (let ((lerr (validate-loader-for-trainer tr ld)))
-      (if (not (null lerr))
-        (cons 'err (cat "recsys-train-epoch!: " lerr))
-        (let ((pr (if (dl/recsysloader-prefetch ld) (dl/recsys-loader-prefetch! sess ld) (cons 'ok ld))))
-          (if (eq (car pr) 'err)
-            pr
-            (train-epoch-loop! sess tr (cdr pr) read-loss 0 0.0 (sys-time-ns)))))))
+    (let ((lerr (validate-loader-for-trainer tr ld))
+          (epoch (recsystrainer-epoch tr)))
+      (cond
+        ((not (null lerr)) (cons 'err (cat "recsys-train-epoch!: " lerr)))
+        ((or (fx< epoch 0) (fx>= epoch (trainer-epoch-cap)))
+         (cons 'err "recsys-train-epoch!: trainer epoch cannot be incremented"))
+        (t
+         (let ((pr (if (dl/recsysloader-prefetch ld) (dl/recsys-loader-prefetch! sess ld) (cons 'ok ld))))
+           (if (eq (car pr) 'err)
+             pr
+             (train-epoch-loop! sess tr (cdr pr) read-loss 0 0.0 (sys-time-ns))))))))
 
   ;; Multi-epoch training driver; resets loader between epochs and returns (ok . (reports . (tr . ld))).
   (def- train-epochs-loop! ((sess rt/RtSession) (tr RecSysTrainer) (ld dl/RecSysLoader)
@@ -746,9 +853,7 @@
                                     (cons (recsystrainer-emb-h tr)
                                           (cons (dl/recsysbatch-y-h batch)
                                                 (param-p-handles (recsystrainer-params tr) nil)))))
-                       (rrun (dtf/dlrm-fused-train-plan-run!
-                               (lambda (pid ins don) (rt/rt-plan-run sess pid ins don))
-                               (recsystrainer-plan-h tr) in-hs nil)))
+                       (rrun (rt/rt-plan-run sess (dtf/dlrmtrainhandle-pid (recsystrainer-plan-h tr)) in-hs nil)))
                   (if (eq (car rrun) 'err)
                     rrun
                     (let* ((outs (cdr rrun))
@@ -808,88 +913,120 @@
                   (collect-param-entries! sess (cdr ps)
                                           (cons (cdr rv1) (cons (cdr rm1) (cons (cdr rp) acc))))))))))))
 
-  ;; Atomically saves full trainer + loader state (TBE + MLP + AdamW + LossScaler + loader cursor) as .safetensors v1.
+  ;; Records the loader inputs and optimizer settings that determine continuation.
+  (def- ckpt-config-fields ((tr RecSysTrainer) (ld dl/RecSysLoader)) -> (list (pair str str))
+    (let ((tc (recsystrainer-cfg tr))
+          (lc (dl/recsysloader-cfg ld)))
+      (list (cons "loader_seed" (str (dl/dlrmdatacfg-seed lc)))
+            (cons "loader_num_samples" (str (dl/dlrmdatacfg-num-samples lc)))
+            (cons "loader_batch_size" (str (dl/dlrmdatacfg-batch-size lc)))
+            (cons "loader_bag_len" (str (dl/dlrmdatacfg-bag-len lc)))
+            (cons "loader_shuffle" (if (dl/dlrmdatacfg-shuffle lc) "1" "0"))
+            (cons "dense_lr" (str (recsystraincfg-lr tc)))
+            (cons "tbe_lr" (str (recsystraincfg-tbe-lr tc)))
+            (cons "beta1" (str (recsystraincfg-beta1 tc)))
+            (cons "beta2" (str (recsystraincfg-beta2 tc)))
+            (cons "eps" (str (recsystraincfg-eps tc)))
+            (cons "weight_decay" (str (recsystraincfg-wd tc)))
+            (cons "max_grad_norm" (str (recsystraincfg-max-grad-norm tc)))
+            (cons "tbe_mean" (if (recsystraincfg-mean-p tc) "1" "0"))
+            (cons "loss_kind" (str (dtf/dlrmtraincfg-loss-kind (recsystraincfg-dlrm-cfg tc)))))))
+
+  ;; Adds the required continuation fields to the versioned metadata.
+  (def- ckpt-put-config ((m (map str str)) (cfg (list (pair str str)))) -> (map str str)
+    (if (null cfg)
+      m
+      (ckpt-put-config (put m (car (car cfg)) (cdr (car cfg))) (cdr cfg))))
+
+  ;; Checks each field against its canonical live value before any runtime operation.
+  (def- ckpt-config-error ((m (map str str)) (cfg (list (pair str str)))) -> (? str)
+    (if (null cfg)
+      nil
+      (let ((k (car (car cfg))))
+        (if (equal (map-get-or m k "") (cdr (car cfg)))
+          (ckpt-config-error m (cdr cfg))
+          (cat "checkpoint config mismatch for " k)))))
+
+  ;; Builds v2 metadata from native scaler telemetry and independent trainer and loader progress.
+  (def- ckpt-save-meta ((tr RecSysTrainer) (ld dl/RecSysLoader) (fields (list str))) -> (map str str)
+    (let* ((ls (recsystrainer-loss-scaler tr))
+           (m0 (put (put (make-map) "format" "pt") "ckpt_format_version" "2"))
+           (m1 (put (put m0 "step" (str (recsystrainer-step tr))) "epoch" (str (recsystrainer-epoch tr))))
+           (m2 (put (put m1 "loader_epoch" (str (dl/recsysloader-epoch ld)))
+                    "loader_cursor" (str (dl/recsysloader-cursor ld))))
+           (m3 (put (put m2 "good_steps" (at fields 5)) "skipped_steps" (at fields 9)))
+           (m4 (put (put m3 "min_scale" (str (rm/lossscaler-min-scale ls)))
+                    "max_scale" (str (rm/lossscaler-max-scale ls))))
+           (m5 (put (put m4 "loss_scale" (str (ckpt-dump-f32 (at fields 3))))
+                    "optim_state_dump" (string-join fields " "))))
+      (ckpt-put-config m5 (ckpt-config-fields tr ld))))
+
+  ;; Downloads the model and moment tensors after the checkpoint metadata has been validated.
+  (def- encode-checkpoint-tensors! ((sess rt/RtSession) (tr RecSysTrainer) (meta (map str str)))
+    -> (pair sym any) (!io !fs !net !try)
+    (let* ((cfg (recsystrainer-cfg tr))
+           (dc (recsystraincfg-dlrm-cfg cfg))
+           (rows (fx* (dtf/dlrmtraincfg-nt dc) (recsystraincfg-vocab-size cfg)))
+           (r-tbl (dl-entry! sess "tbe.tables" (list rows (dtf/dlrmtraincfg-d dc)) (recsystrainer-tbe-tables tr)))
+           (r-acc (if (eq (car r-tbl) 'ok)
+                    (dl-entry! sess "tbe.row_acc" (list rows) (recsystrainer-tbe-row-acc tr))
+                    r-tbl))
+           (r-ps (if (eq (car r-acc) 'ok) (collect-param-entries! sess (recsystrainer-params tr) nil) r-acc)))
+      (if (eq (car r-ps) 'err)
+        r-ps
+        (rm/st-encode (cons (cdr r-tbl) (cons (cdr r-acc) (cdr r-ps))) meta))))
+
+  ;; Validates the live dump and progress without writing optimizer state or tensors.
+  (def- encode-checkpoint! ((sess rt/RtSession) (tr RecSysTrainer) (ld dl/RecSysLoader))
+    -> (pair sym any) (!io !fs !net !try)
+    (let ((sy (rt/rt-sync sess)))
+      (if (eq (car sy) 'err)
+        sy
+        (match (read-optim-fields! sess (recsystrainer-optim-state tr) t)
+          ((r/Err msg) (cons 'err msg))
+          ((r/Ok fields)
+           (let* ((meta (ckpt-save-meta tr ld fields))
+                  (rm1 (parse-ckpt-meta meta fields (dl/recsysloader-num-batches ld))))
+             (if (eq (car rm1) 'err) rm1 (encode-checkpoint-tensors! sess tr meta))))))))
+
+  ;; Atomically saves the trainer and loader position in a version 2 .safetensors checkpoint.
   (def recsys-checkpoint-save! ((sess rt/RtSession) (tr RecSysTrainer) (ld dl/RecSysLoader) (path str))
     -> (pair sym any) (!io !fs !net !try)
-    (let ((lerr (validate-loader-for-trainer tr ld)))
-      (if (not (null lerr))
-        (cons 'err (cat "recsys-checkpoint-save!: " lerr))
-        (let ((sy (rt/rt-sync sess)))
-          (if (eq (car sy) 'err)
-            sy
-            (let ((rsy (sync-scaler-from-gpu! sess tr)))
-              (if (eq (car rsy) 'err)
-                rsy
-                (let* ((tr-sync (cdr rsy))
-                       (cfg (recsystrainer-cfg tr-sync))
-                       (dc (recsystraincfg-dlrm-cfg cfg))
-                       (tot-rows (fx* (dtf/dlrmtraincfg-nt dc) (recsystraincfg-vocab-size cfg)))
-                       (d (dtf/dlrmtraincfg-d dc))
-                       (r-tbl (dl-entry! sess "tbe.tables" (list tot-rows d) (recsystrainer-tbe-tables tr-sync))))
-                  (if (eq (car r-tbl) 'err)
-                    r-tbl
-                    (let ((r-acc (dl-entry! sess "tbe.row_acc" (list tot-rows) (recsystrainer-tbe-row-acc tr-sync))))
-                      (if (eq (car r-acc) 'err)
-                        r-acc
-                        (let ((r-ost (rt/rt-download-f32 sess (recsystrainer-optim-state tr-sync))))
-                          (if (eq (car r-ost) 'err)
-                            r-ost
-                            (let* ((ost-v (cdr r-ost))
-                                   (ost-ent (rm/make-stentry "optim.state" "F32" (list (f32-vec-len ost-v))
-                                                             (rm/st-pack-f32v ost-v)))
-                                   (r-ps (collect-param-entries! sess (recsystrainer-params tr-sync) nil)))
-                              (if (eq (car r-ps) 'err)
-                                r-ps
-                                (let* ((entries (cons (cdr r-tbl) (cons (cdr r-acc) (cons ost-ent (cdr r-ps)))))
-                                       (ls (recsystrainer-loss-scaler tr-sync))
-                                       (meta (put (put (put (put (put (put (put (put (make-map) "format" "pt")
-                                                                                "step" (str (recsystrainer-step tr-sync)))
-                                                                           "epoch" (str (recsystrainer-epoch tr-sync)))
-                                                                      "loader_epoch" (str (dl/recsysloader-epoch ld)))
-                                                                 "loader_cursor" (str (dl/recsysloader-cursor ld)))
-                                                            "loss_scale" (str (rm/lossscaler-scale ls)))
-                                                       "good_steps" (str (rm/lossscaler-good-steps ls)))
-                                                  "skipped_steps" (str (rm/lossscaler-skipped-steps ls))))
-                                       (enc (rm/st-encode entries meta)))
-                                  (cond
-                                    ((eq (car enc) 'err) enc)
-                                    ((sh/write-atomic path (cdr enc) 384)
-                                     (cons 'ok (len (cdr enc))))
-                                    (t
-                                     (cons 'err (cat "recsys-checkpoint-save!: atomic write failed for " path))))))))))))))))))))
+    (let* ((lerr (validate-loader-for-trainer tr ld))
+           (enc (if (null lerr) (encode-checkpoint! sess tr ld) (cons 'err lerr))))
+      (cond
+        ((eq (car enc) 'err) (cons 'err (cat "recsys-checkpoint-save!: " (str (cdr enc)))))
+        ((sh/write-atomic path (cdr enc) 384) (cons 'ok (len (cdr enc))))
+        (t (cons 'err (cat "recsys-checkpoint-save!: atomic write failed for " path))))))
 
-  ;; Validates a required F32 tensor in StFile and returns (ok . BulkTensor) or (err . msg).
-  (def- st-require-f32 ((sf rm/StFile) (nm str) (exp-shape (list i64)) (exp-numel i64)) -> (pair sym any)
+  ;; Checks a required F32 tensor and returns its upload bytes or an error string.
+  (def- st-require-f32 ((sf rm/StFile) (nm str) (exp-shape (list i64)) (exp-numel i64)) -> any
     (let ((t-opt (map-get-or (rm/stfile-tensors sf) nm nil)))
       (cond
-        ((null t-opt) (cons 'err (cat "recsys-checkpoint-load!: missing tensor " nm)))
+        ((null t-opt) (cat "missing tensor " nm))
         ((not (equal (rm/sttensor-dtype t-opt) "F32"))
-         (cons 'err (cat "recsys-checkpoint-load!: expected F32 dtype for " nm)))
+         (cat "expected F32 dtype for " nm))
         ((not (equal (rm/sttensor-shape t-opt) exp-shape))
-         (cons 'err (cat "recsys-checkpoint-load!: shape mismatch for " nm)))
-        (t (cons 'ok (rb/make-bulktensor "f32" exp-numel (slice-to-string (rm/sttensor-raw t-opt))))))))
+         (cat "shape mismatch for " nm))
+        (t (rb/make-bulktensor "f32" exp-numel (slice-to-string (rm/sttensor-raw t-opt)))))))
 
   ;; Collects upload targets and BulkTensors for all MLP params + AdamW m/v slots.
   (def- gather-param-loads ((sf rm/StFile) (ps (list ParamSlot))
-                            (ts (list i64)) (bxs (list rb/BulkTensor))) -> (pair sym any)
+                            (ts (list i64)) (bxs (list rb/BulkTensor))) -> any
     (if (null ps)
-      (cons 'ok (cons (reverse ts) (reverse bxs)))
+      (vec (reverse ts) (reverse bxs))
       (let* ((p (car ps))
              (nm (paramslot-name p))
              (sh (paramslot-shape p))
              (ne (paramslot-numel p))
-             (rp (st-require-f32 sf nm sh ne)))
-        (if (eq (car rp) 'err)
-          rp
-          (let ((rm1 (st-require-f32 sf (cat "optim.m." nm) sh ne)))
-            (if (eq (car rm1) 'err)
-              rm1
-              (let ((rv1 (st-require-f32 sf (cat "optim.v." nm) sh ne)))
-                (if (eq (car rv1) 'err)
-                  rv1
-                  (gather-param-loads sf (cdr ps)
-                                      (cons (paramslot-v-h p) (cons (paramslot-m-h p) (cons (paramslot-p-h p) ts)))
-                                      (cons (cdr rv1) (cons (cdr rm1) (cons (cdr rp) bxs))))))))))))
+             (wp (st-require-f32 sf nm sh ne))
+             (mp (if (stringp wp) wp (st-require-f32 sf (cat "optim.m." nm) sh ne)))
+             (vp (if (stringp mp) mp (st-require-f32 sf (cat "optim.v." nm) sh ne))))
+        (if (stringp vp)
+          vp
+          (gather-param-loads sf (cdr ps)
+                             (cons (paramslot-v-h p) (cons (paramslot-m-h p) (cons (paramslot-p-h p) ts)))
+                             (cons vp (cons mp (cons wp bxs))))))))
 
   ;; Scans decimal mantissa digits with at most one dot and optional exponent.
   (def- f64-mant-ok ((raw str) (i i64) (n i64) (digits bool) (dot bool)) -> bool
@@ -920,14 +1057,163 @@
   ;; Strictly parses a required non-negative integer metadata field, failing closed if missing or invalid.
   (def- require-meta-i64 ((m (map str str)) (k str)) -> (pair sym any)
     (if (not (has m k))
-      (cons 'err (cat "recsys-checkpoint-load!: missing required metadata field: " k))
+      (cons 'err (cat "missing required metadata field: " k))
       (let ((p (s/parse-int-strict (map-get-or m k ""))))
         (if (or (null p) (not (fixnump p)) (fx< p 0))
-          (cons 'err (cat "recsys-checkpoint-load!: malformed non-negative int metadata field: " k))
+          (cons 'err (cat "malformed non-negative int metadata field: " k))
           (cons 'ok p)))))
 
-  ;; Strictly parses all required checkpoint metadata fields and validates loader bounds + LossScaler range.
-  (def- parse-ckpt-meta ((m (map str str)) (ls0 rm/LossScaler) (num-batches i64)) -> (pair sym any)
+  ;; Limits the dump to the native protocol's ASCII hex, decimal and space characters.
+  (def- ckpt-dump-chars-ok ((dump str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((c (byte dump i)))
+        (and (or (fx= c 32) (and (fx>= c 48) (fx<= c 57))
+                 (and (fx>= c 65) (fx<= c 70)) (and (fx>= c 97) (fx<= c 102)))
+             (ckpt-dump-chars-ok dump (fx+ i 1) n)))))
+
+  ;; Decodes a fixed-width native dump token whose characters have already been checked.
+  (def- ckpt-hex-bits ((tok str) (i i64) (bits any)) -> any
+    (if (fx>= i (len tok))
+      bits
+      (ckpt-hex-bits tok (fx+ i 1) (u64-or (u64-shl bits 4) (_cu/hex-val (byte tok i))))))
+
+  ;; Emits exactly the requested width, including leading zeroes, for a native state field.
+  (def- optim-hex ((bits any) (width i64) (out str)) -> str
+    (if (fx= width 0)
+      out
+      (let ((digit (u64-and bits 15)))
+        (optim-hex (u64-shr bits 4) (fx- width 1) (cat (_cu/hex-digit (if (fixnump digit) digit 0)) out)))))
+
+  ;; Replaces scaler fields and closes the norm round while keeping AdamW and norm telemetry exact.
+  (def- optim-with-scaler ((fs (list str)) (ls rm/LossScaler)) -> (list str)
+    (list (at fs 0) (at fs 1) (at fs 2) (optim-hex (f64->f32-bits (rm/lossscaler-scale ls)) 8 "") (at fs 4)
+          (str (rm/lossscaler-good-steps ls)) (str (rm/lossscaler-growth-interval ls))
+          (optim-hex (f64->bits (rm/lossscaler-growth-factor ls)) 16 "")
+          (optim-hex (f64->bits (rm/lossscaler-backoff-factor ls)) 16 "") (str (rm/lossscaler-skipped-steps ls))
+          (at fs 10) (at fs 11) (at fs 12) (at fs 13) (at fs 14) (at fs 15) "0"))
+
+  ;; Widens an exact binary32 field from the native optimizer dump.
+  (def- ckpt-dump-f32 ((tok str)) -> f64 (f32-bits->f64 (ckpt-hex-bits tok 0 0)))
+
+  ;; Reads an exact binary64 field from the native optimizer dump.
+  (def- ckpt-dump-f64 ((tok str)) -> f64 (bits->f64 (ckpt-hex-bits tok 0 0)))
+
+  ;; Validates wire widths before any hex conversion. The dump scanner already checked the alphabet.
+  (def- optim-field-widths-p ((fields (list str)) (widths (list i64))) -> bool
+    (if (null widths)
+      t
+      (let ((width (car widths)))
+        (and (or (fx= width 0) (fx= (len (car fields)) width))
+             (optim-field-widths-p (cdr fields) (cdr widths))))))
+
+  ;; Parses native decimal u32 fields, using -1 for malformed or overflowing tokens.
+  (def- optim-u32 ((tok str)) -> i64
+    (let ((v (s/parse-int-strict tok)))
+      (if (and (fixnump v) (fx>= v 0) (fx<= v (optim-u32-cap))) v -1)))
+
+  ;; Validates finalized telemetry like OPTIM_STATE_RESTORE, including its flag-dependent nonfinite values.
+  (def- optim-norm-fields-ok-p ((fs (list str))) -> bool
+    (let ((sq (ckpt-dump-f32 (at fs 10)))
+          (norm (ckpt-dump-f32 (at fs 11)))
+          (fi (optim-u32 (at fs 12)))
+          (clip (ckpt-dump-f32 (at fs 13)))
+          (acc (ckpt-dump-f64 (at fs 14)))
+          (ai (optim-u32 (at fs 15))))
+      (and (or (fx= ai 1) (and (fx= ai 0) (num/f64-ge acc 0.0)))
+           (or (fx= fi 1) (and (fx= fi 0) (num/f64-ge sq 0.0) (num/f64-ge norm 0.0)
+                               (num/f64-finite-p clip) (num/f64-ge clip 0.0))))))
+
+  ;; Validates native AdamW and scaler field ranges, not beta powers recomputed from the step.
+  (def- optim-fields-error ((fs (list str))) -> (? str)
+    (let ((step (ckpt-dump-f32 (at fs 0)))
+          (b1 (ckpt-dump-f64 (at fs 1)))
+          (b2 (ckpt-dump-f64 (at fs 2)))
+          (scale (ckpt-dump-f32 (at fs 3)))
+          (lr (ckpt-dump-f64 (at fs 4)))
+          (tracker (optim-u32 (at fs 5)))
+          (interval (optim-u32 (at fs 6)))
+          (growth (ckpt-dump-f64 (at fs 7)))
+          (backoff (ckpt-dump-f64 (at fs 8))))
+      (cond
+        ((or (not (num/f64-ge step 0.0)) (not (num/f64-le step (f64 (adamw-step-cap))))
+             (not (f64= step (f64 (int step))))) "malformed optim_state_dump step")
+        ((not (and (num/f64-ge b1 0.0) (num/f64-le b1 1.0)
+                   (num/f64-ge b2 0.0) (num/f64-le b2 1.0))) "malformed optim_state_dump beta powers")
+        ((not (and (num/f64-ge scale (f32-bits->f64 8388608))
+                   (num/f64-finite-p scale))) "malformed optim_state_dump scale")
+        ((not (and (num/f64-finite-p lr) (num/f64-ge lr 0.0))) "malformed optim_state_dump learning rate")
+        ((or (fx< tracker 0) (fx<= interval 0) (fx>= tracker interval))
+         "growth_tracker must be below a positive growth_interval")
+        ((or (not (num/f64-finite-p growth)) (not (f64> growth 1.0))
+             (not (num/f64-finite-p backoff)) (not (f64> backoff 0.0)) (not (f64< backoff 1.0)))
+         "malformed optim_state_dump scaler factors")
+        ((fx< (optim-u32 (at fs 9)) 0) "malformed optim_state_dump skipped counter")
+        ((not (optim-norm-fields-ok-p fs)) "malformed optim_state_dump norm fields")
+        (t nil))))
+
+  ;; Bounds tokenization to the native formatter's maximum payload size.
+  (def- ckpt-dump-tokens ((dump str)) -> (list str)
+    (if (fx< (len dump) 256) (s/split-ws dump) nil))
+
+  ;; Checks native norm tickets; rollback can preserve rounds that checkpoints cannot store.
+  (def- optim-ticket-error ((tok str) (at-boundary bool)) -> (? str)
+    (let ((ticket (optim-u32 tok)))
+      (cond
+        ((or (fx< ticket 0) (fx> ticket 2)) "malformed optim_state_dump norm ticket")
+        ((and at-boundary (not (fx= ticket 0))) "optim_state_dump must be at a step boundary")
+        (t nil))))
+
+  ;; Checks native dump syntax and ranges, requiring a closed round for checkpoints.
+  (def- ckpt-dump-error ((dump str) (fields (list str)) (at-boundary bool)) -> (? str)
+    (cond
+      ((or (fx>= (len dump) 256) (not (ckpt-dump-chars-ok dump 0 (len dump)))) "malformed optim_state_dump")
+      ((not (fx= (len fields) 17)) "optim_state_dump must have exactly 17 fields")
+      ((not (optim-field-widths-p fields '(8 16 16 8 16 0 0 16 16 0 8 8 0 8 16 0 0)))
+       "malformed optim_state_dump field width")
+      (t (or (optim-ticket-error (at fields 16) at-boundary) (optim-fields-error fields)))))
+
+  ;; Reads native fields for a rollback snapshot or an operation that requires a step boundary.
+  (def- read-optim-fields! ((sess rt/RtSession) (ost i64) (at-boundary bool))
+    -> (r/Result (list str) str) (!io !net !try)
+    (let ((rd (co/optim-state-dump! sess ost)))
+      (if (eq (car rd) 'err)
+        (r/Err (str (cdr rd)))
+        (let* ((dump (s/trim (cdr rd)))
+               (fields (ckpt-dump-tokens dump))
+               (msg (ckpt-dump-error dump fields at-boundary)))
+          (if (null msg) (r/Ok fields) (r/Err msg))))))
+
+  ;; Counts every attempted batch, including skips, without wrapping the native step.
+  (def- optim-step-matches-p ((optim-step f64) (step i64) (skipped i64)) -> bool
+    (and (fx<= skipped step) (f64= optim-step (f64 (fx- step skipped)))))
+
+  ;; Verifies the scaler and progress against the typed dump before touching live state.
+  (def- parse-ckpt-scaler ((m (map str str)) (fields (list str)) (step i64) (good i64) (skipped i64))
+    -> (pair sym any)
+    (let* ((sc (parse-strict-f64 (map-get-or m "loss_scale" "")))
+           (lo (parse-strict-f64 (map-get-or m "min_scale" "")))
+           (hi (parse-strict-f64 (map-get-or m "max_scale" "")))
+           (native-scale (ckpt-dump-f32 (at fields 3)))
+           (optim-step (ckpt-dump-f32 (at fields 0)))
+           (tracker (s/parse-int-strict (at fields 5)))
+           (interval (s/parse-int-strict (at fields 6)))
+           (native-skipped (s/parse-int-strict (at fields 9)))
+           (growth (ckpt-dump-f64 (at fields 7)))
+           (backoff (ckpt-dump-f64 (at fields 8))))
+      (cond
+        ((or (null lo) (num/f64-le lo 0.0) (null hi) (f64< hi lo))
+         (cons 'err "malformed or out-of-range metadata fields: min_scale/max_scale"))
+        ((or (null sc) (f64< sc (native-min-scale lo)) (f64> sc (native-max-scale hi)))
+         (cons 'err "malformed or out-of-range metadata field: loss_scale"))
+        ((or (not (equal tracker good)) (not (equal native-skipped skipped)) (not (f64= native-scale sc)))
+         (cons 'err "optimizer state contradicts LossScaler metadata"))
+        ((not (optim-step-matches-p optim-step step skipped))
+         (cons 'err "step must equal optim_step + skipped_steps"))
+        (t (cons 'ok (rm/make-lossscaler sc growth backoff interval good lo hi skipped step))))))
+
+  ;; Requires the complete v2 metadata and validates loader bounds and progress.
+  (def- parse-ckpt-meta ((m (map str str)) (fields (list str)) (num-batches i64)) -> (pair sym any)
     (let ((r-step (require-meta-i64 m "step"))
           (r-ep (require-meta-i64 m "epoch"))
           (r-lep (require-meta-i64 m "loader_epoch"))
@@ -941,80 +1227,161 @@
         ((eq (car r-lcur) 'err) r-lcur)
         ((eq (car r-gs) 'err) r-gs)
         ((eq (car r-sk) 'err) r-sk)
+        ((fx> (cdr r-ep) (trainer-epoch-cap)) (cons 'err "trainer epoch out of range [0, 1000000000]"))
+        ((fx> (cdr r-lep) 1000000000) (cons 'err "loader_epoch out of range [0, 1000000000]"))
+        ((fx> (cdr r-gs) (optim-u32-cap)) (cons 'err "good_steps exceeds the optimizer counter range"))
+        ((fx> (cdr r-sk) (optim-u32-cap)) (cons 'err "skipped_steps exceeds the optimizer counter range"))
         ((fx> (cdr r-lcur) num-batches)
-         (cons 'err (cat "recsys-checkpoint-load!: loader_cursor out of range [0, " (str num-batches) "]")))
-        ((not (has m "loss_scale"))
-         (cons 'err "recsys-checkpoint-load!: missing required metadata field: loss_scale"))
+         (cons 'err (cat "loader_cursor out of range [0, " (str num-batches) "]")))
         (t
-         (let ((sc (parse-strict-f64 (map-get-or m "loss_scale" ""))))
-           (if (or (null sc)
-                   (f64< sc (rm/lossscaler-min-scale ls0))
-                   (f64> sc (rm/lossscaler-max-scale ls0)))
-             (cons 'err "recsys-checkpoint-load!: malformed or out-of-range metadata field: loss_scale")
-             (let ((ls1 (rm/make-lossscaler sc
-                                            (rm/lossscaler-growth-factor ls0)
-                                            (rm/lossscaler-backoff-factor ls0)
-                                            (rm/lossscaler-growth-interval ls0)
-                                            (cdr r-gs)
-                                            (rm/lossscaler-min-scale ls0)
-                                            (rm/lossscaler-max-scale ls0)
-                                            (cdr r-sk)
-                                            (cdr r-step))))
-               (cons 'ok (vec (cdr r-step) (cdr r-ep) (cdr r-lep) (cdr r-lcur) ls1)))))))))
+         (let ((rs (parse-ckpt-scaler m fields (cdr r-step) (cdr r-gs) (cdr r-sk))))
+           (if (eq (car rs) 'err)
+             rs
+             (cons 'ok (vec (cdr r-step) (cdr r-ep) (cdr r-lep) (cdr r-lcur) (cdr rs)))))))))
 
-  ;; Loads and strictly validates a .safetensors v1 checkpoint into trainer + loader; returns (ok . (tr1 . ld1)).
+  ;; Copies the rollback bytes only if every live tensor has the expected layout.
+  (def- ckpt-snapshot-bytes ((views (list rb/BulkView)) (bxs (list rb/BulkTensor)) (acc (list rb/BulkTensor)))
+    -> (? (list rb/BulkTensor))
+    (cond
+      ((null views) (if (null bxs) (reverse acc) nil))
+      ((null bxs) nil)
+      (t
+       (let ((v (car views)) (b (car bxs)))
+         (if (and (equal (rb/bulkview-dtype v) (rb/bulktensor-dtype b))
+                  (fx= (rb/bulkview-numel v) (rb/bulktensor-numel b)))
+           (ckpt-snapshot-bytes (cdr views) (cdr bxs)
+             (cons (rb/make-bulktensor (rb/bulkview-dtype v) (rb/bulkview-numel v)
+                                      (slice-to-string (rb/bulkview-bytes v))) acc))
+           nil)))))
+
+  ;; Fences an upload and reports failures from the upload or from the fence.
+  (def- ckpt-upload! ((sess rt/RtSession) (targets (list i64)) (bxs (list rb/BulkTensor)))
+    -> (pair sym any) (!io !fs !net !try)
+    (let ((ru (rb/rt-upload-multi-into sess targets bxs)))
+      (if (r/err-p ru)
+        (cons 'err (cat "tensor upload failed: " (r/err-err ru)))
+        (let ((rs (rt/rt-sync sess)))
+          (if (eq (car rs) 'err) (cons 'err (cat "tensor upload sync failed: " (str (cdr rs)))) rs)))))
+
+  ;; Confirms the native state was applied before sending any model bytes to the daemon.
+  (def- ckpt-apply-optim! ((sess rt/RtSession) (ost i64) (dump str) (ls rm/LossScaler))
+    -> (pair sym any) (!io !net !try)
+    (let* ((rr (co/optim-state-restore! sess ost dump))
+           (rs (if (eq (car rr) 'ok) (rt/rt-sync sess) rr))
+           (rd (if (eq (car rs) 'ok) (co/optim-state-read! sess ost) rs))
+           (vals (cdr rd)))
+      (cond
+        ((eq (car rd) 'err) rd)
+        ((and (optim-step-matches-p (at vals 3) (rm/lossscaler-total-steps ls) (rm/lossscaler-skipped-steps ls))
+              (f64= (num/f32-round (at vals 4)) (rm/lossscaler-scale ls))
+              (f64= (at vals 5) (f64 (rm/lossscaler-good-steps ls)))
+              (f64= (at vals 6) (f64 (rm/lossscaler-skipped-steps ls)))) rd)
+        (t (cons 'err "restored optimizer state contradicts LossScaler metadata")))))
+
+  ;; Attempts both restores independently and keeps every failure in the returned error.
+  (def- ckpt-rollback! ((sess rt/RtSession) (ost i64) (dump str) (msg str)
+                       (targets (list i64)) (prev (list rb/BulkTensor))) -> (pair sym any) (!io !fs !net !try)
+    (let* ((rtx (if (null prev) (cons 'ok t) (ckpt-upload! sess targets prev)))
+           (ro (co/optim-state-restore! sess ost dump))
+           (rs (rt/rt-sync sess)))
+      (cons 'err (cat "" msg
+                      (if (eq (car rtx) 'err) (cat "; tensor rollback failed: " (str (cdr rtx))) "")
+                      (if (eq (car ro) 'err) (cat "; optimizer state rollback failed: " (str (cdr ro))) "")
+                      (if (eq (car rs) 'err) (cat "; rollback sync failed: " (str (cdr rs))) "")))))
+
+  ;; Applies both images after a validated snapshot, rolling back any committed writes on failure.
+  (def- ckpt-apply! ((sess rt/RtSession) (tr RecSysTrainer) (ld dl/RecSysLoader) (dump str)
+                     (targets (list i64)) (bxs (list rb/BulkTensor)) (prev-dump str) (prev (list rb/BulkTensor)))
+    -> (pair sym any) (!io !fs !net !try)
+    (let* ((ost (recsystrainer-optim-state tr))
+           (rs (ckpt-apply-optim! sess ost dump (recsystrainer-loss-scaler tr))))
+      (if (eq (car rs) 'err)
+        (ckpt-rollback! sess ost prev-dump (cat "optimizer state restore failed: " (str (cdr rs))) nil nil)
+        (let ((ru (ckpt-upload! sess targets bxs)))
+          (if (eq (car ru) 'ok)
+            (cons 'ok (cons tr ld))
+            (ckpt-rollback! sess ost prev-dump (str (cdr ru)) targets prev))))))
+
+  ;; Validates the rollback image before seeking the loader or copying any model tensors.
+  (def- ckpt-restore! ((sess rt/RtSession) (tr RecSysTrainer) (ld dl/RecSysLoader) (mv vec) (dump str)
+                       (targets (list i64)) (bxs (list rb/BulkTensor))) -> (pair sym any) (!io !fs !net !try)
+    (let ((sy (rt/rt-sync sess)))
+      (if (eq (car sy) 'err)
+        sy
+        (match (read-optim-fields! sess (recsystrainer-optim-state tr) nil)
+          ((r/Err msg) (cons 'err (cat "invalid live optimizer state for rollback: " msg)))
+          ((r/Ok prev-fields)
+           (match (rb/rt-download-multi-bytes sess targets)
+             ((r/Err msg) (cons 'err (cat "tensor snapshot failed: " msg)))
+             ((r/Ok views)
+              (let* ((snap (ckpt-snapshot-bytes views bxs nil))
+                     (sr (if (null snap)
+                           (cons 'err "live checkpoint tensor layout mismatch")
+                           (dl/recsys-loader-seek! sess ld (at mv 2) (at mv 3)))))
+                (if (eq (car sr) 'err)
+                  sr
+                  (let ((tr1 (trainer-with-progress tr (at mv 4) (at mv 0) (at mv 1))))
+                    (ckpt-apply! sess tr1 (cdr sr) dump targets bxs (string-join prev-fields " ") snap)))))))))))
+
+  ;; Checks tensor layout and prepares the loader before mutating model or optimizer state.
+  (def- ckpt-load-tensors! ((sess rt/RtSession) (tr RecSysTrainer) (ld dl/RecSysLoader)
+                            (sf rm/StFile) (mv vec) (dump str)) -> (pair sym any) (!io !fs !fs-ro !net !try)
+    (let* ((cfg (recsystrainer-cfg tr))
+           (dc (recsystraincfg-dlrm-cfg cfg))
+           (rows (fx* (dtf/dlrmtraincfg-nt dc) (recsystraincfg-vocab-size cfg)))
+           (d (dtf/dlrmtraincfg-d dc))
+           (r-tbl (st-require-f32 sf "tbe.tables" (list rows d) (fx* rows d)))
+           (r-acc (if (stringp r-tbl) r-tbl (st-require-f32 sf "tbe.row_acc" (list rows) rows)))
+           (rg (if (stringp r-acc) r-acc (gather-param-loads sf (recsystrainer-params tr) nil nil))))
+      (cond
+        ((stringp rg) (cons 'err rg))
+        ((not (fx= (len (rm/stfile-keys sf)) (fx+ 2 (len (at rg 0)))))
+         (cons 'err "unexpected checkpoint tensor"))
+        (t
+         (let ((targets (cons (recsystrainer-tbe-tables tr)
+                              (cons (recsystrainer-tbe-row-acc tr) (at rg 0))))
+               (bxs (cons r-tbl (cons r-acc (at rg 1)))))
+           (ckpt-restore! sess tr ld mv dump targets bxs))))))
+
+  ;; Gates version 2 before interpreting checkpoint metadata or tensors.
+  (def- ckpt-load-decoded! ((sess rt/RtSession) (tr RecSysTrainer) (ld dl/RecSysLoader) (sf rm/StFile))
+    -> (pair sym any) (!io !fs !fs-ro !net !try)
+    (let* ((meta (rm/stfile-metadata sf))
+           (dump (map-get-or meta "optim_state_dump" ""))
+           (cfg (ckpt-config-fields tr ld))
+           (cfg-err (ckpt-config-error meta cfg)))
+      (cond
+        ((or (has (rm/stfile-tensors sf) "optim.state")
+             (not (equal (map-get-or meta "ckpt_format_version" "") "2"))
+             (equal (s/trim dump) ""))
+         (cons 'err "legacy or unsupported checkpoint format; expected typed version 2"))
+        ((not (equal (map-get-or meta "format" "") "pt"))
+         (cons 'err "malformed or missing metadata field: format"))
+        (t
+         (let* ((fields (ckpt-dump-tokens dump))
+                (msg (ckpt-dump-error dump fields t)))
+           (if (not (null msg))
+             (cons 'err msg)
+             (let ((pm (parse-ckpt-meta meta fields (dl/recsysloader-num-batches ld))))
+               (cond
+                 ((eq (car pm) 'err) pm)
+                 ((not (null cfg-err)) (cons 'err cfg-err))
+                 ((not (fx= (len meta) (fx+ 12 (len cfg)))) (cons 'err "unexpected checkpoint metadata key"))
+                 (t (ckpt-load-tensors! sess tr ld sf (cdr pm) dump))))))))))
+
+  ;; Reads and decodes the file before handing it to the checkpoint validators.
+  (def- read-checkpoint! ((sess rt/RtSession) (tr RecSysTrainer) (ld dl/RecSysLoader) (path str))
+    -> (pair sym any) (!io !fs !fs-ro !net !try)
+    (let ((rd (xa-try (lambda () (read-file path)))))
+      (if (not (eq (at rd 0) 'ok))
+        (cons 'err (cat "failed to read " path))
+        (let ((dec (rm/st-decode (at rd 1))))
+          (if (eq (car dec) 'err) dec (ckpt-load-decoded! sess tr ld (cdr dec)))))))
+
+  ;; Loads v2 after checking tensor layout and metadata consistency, not a payload checksum.
   (def recsys-checkpoint-load! ((sess rt/RtSession) (tr RecSysTrainer) (ld dl/RecSysLoader) (path str))
     -> (pair sym any) (!io !fs !fs-ro !net !try)
-    (let ((lerr (validate-loader-for-trainer tr ld)))
-      (if (not (null lerr))
-        (cons 'err (cat "recsys-checkpoint-load!: " lerr))
-        (let ((rd (xa-try (lambda () (read-file path)))))
-          (if (not (eq (at rd 0) 'ok))
-            (cons 'err (cat "recsys-checkpoint-load!: failed to read " path))
-            (let ((dec (rm/st-decode (at rd 1))))
-              (if (eq (car dec) 'err)
-                dec
-                (let* ((sf (cdr dec))
-                       (pm (parse-ckpt-meta (rm/stfile-metadata sf)
-                                            (recsystrainer-loss-scaler tr)
-                                            (dl/recsysloader-num-batches ld))))
-                  (if (eq (car pm) 'err)
-                    pm
-                    (let* ((mv (cdr pm))
-                           (cfg (recsystrainer-cfg tr))
-                           (dc (recsystraincfg-dlrm-cfg cfg))
-                           (tot-rows (fx* (dtf/dlrmtraincfg-nt dc) (recsystraincfg-vocab-size cfg)))
-                           (d (dtf/dlrmtraincfg-d dc))
-                           (r-tbl (st-require-f32 sf "tbe.tables" (list tot-rows d) (fx* tot-rows d)))
-                           (r-acc (if (eq (car r-tbl) 'ok)
-                                    (st-require-f32 sf "tbe.row_acc" (list tot-rows) tot-rows)
-                                    r-tbl))
-                           (r-ost (if (eq (car r-acc) 'ok)
-                                    (st-require-f32 sf "optim.state" (list 64) 64)
-                                    r-acc))
-                           (rg (if (eq (car r-ost) 'ok)
-                                 (gather-param-loads sf (recsystrainer-params tr) nil nil)
-                                 r-ost)))
-                      (if (eq (car rg) 'err)
-                        rg
-                        (let* ((targets (cons (recsystrainer-tbe-tables tr)
-                                              (cons (recsystrainer-tbe-row-acc tr)
-                                                    (cons (recsystrainer-optim-state tr) (car (cdr rg))))))
-                               (bxs (cons (cdr r-tbl)
-                                          (cons (cdr r-acc)
-                                                (cons (cdr r-ost) (cdr (cdr rg))))))
-                               (ur (rb/rt-upload-multi-into sess targets bxs)))
-                          (if (not (r/ok-p ur))
-                            (cons 'err (cat "recsys-checkpoint-load!: GPU upload failed: "
-                                            (str (r/err-err ur))))
-                            (let* ((_sy (rt/rt-sync sess))
-                                   (ls1 (at mv 4))
-                                   (sc-r (co/optim-state-set! sess (recsystrainer-optim-state tr)
-                                                              "scale" (rm/lossscaler-scale ls1))))
-                              (if (eq (car sc-r) 'err)
-                                sc-r
-                                (let ((sr (dl/recsys-loader-seek! sess ld (at mv 2) (at mv 3))))
-                                  (if (eq (car sr) 'err)
-                                    sr
-                                    (let ((tr1 (trainer-with-progress tr ls1 (at mv 0) (at mv 1))))
-                                      (cons 'ok (cons tr1 (cdr sr))))))))))))))))))))))
+    (let* ((lerr (validate-loader-for-trainer tr ld))
+           (rr (if (null lerr) (read-checkpoint! sess tr ld path) (cons 'err lerr))))
+      (if (eq (car rr) 'err) (cons 'err (cat "recsys-checkpoint-load!: " (str (cdr rr)))) rr)))
+)

@@ -3,7 +3,8 @@
 ;;; Verifies:
 ;;;   * Gate 1 (pure): --caps none + 0 !dyn on ml.recsys_metrics; exhaustive NE & ROC-AUC
 ;;;     (ties, extreme probs, streaming chunk parity, NaN/Inf/OOB fail-closed); LossScaler
-;;;     backoff/growth + grad-norm clipping; .safetensors v1 round-trip & corruption fail-closed.
+;;;     backoff/growth + grad-norm clipping; .safetensors codec round-trip and malformed input rejection.
+;;;   * CPU/SHM: v2 checkpoint round-trip, loader and AdamW resume parity, field validation, and rollback.
 ;;;   * Gate 2 (CUDA): double-buffered prefetch vs sync bit-exact parity (DLRM-V2 + Jagged HSTU);
 ;;;     multi-epoch DLRM-V2 convergence on GPU (loss decreases, NE < 0.85, ROC-AUC > 0.75);
 ;;;     atomic .safetensors checkpoint save -> fresh-session reload -> exact resume parity (<= 1e-6);
@@ -15,12 +16,13 @@
 (import sh :as sh)
 (import ml.num :as num)
 (import ml.runtime :as rt)
+(import ml.cuda_optim :as co)
 (import ml.cuda_dlrm_train_fused :as dtf)
 (import ml.recsys_metrics :as rm)
 (import ml.recsys_dataloader :as dl)
 (import ml.recsys_trainer :as tr)
-(import ml_common_helpers :only (find-daemon!))
 (import ml_recsys_perf_pure_helpers :only (f64-abs))
+(import ml_common_helpers :only (free-all! find-daemon!))
 
 ;; Asserts cond is true, raising a descriptive error otherwise.
 (def- check ((msg str) (ok bool)) -> bool
@@ -196,7 +198,7 @@
   (let ((v (map-get-or (rm/stfile-tensors sf) k nil)))
     (if (null v) (error (cat "FAIL: missing tensor " k)) v)))
 
-;; Exhaustive pure .safetensors v1 codec & corruption fail-closed tests.
+;; Exercises the pure .safetensors codec with supported layouts and malformed inputs.
 (def- gate1-safetensors! () -> bool !io
   (let* ((f32v (f32-vec-from-list (list 1.25 -2.5 3.75 0.0)))
          (e1 (rm/make-stentry "z_weights" "F32" (list 2 2) (rm/st-pack-f32v f32v)))
@@ -278,7 +280,7 @@
          (deep-hdr (cat "{\"__metadata__\":" (s/repeat "{\"a\":" 120) "1" (s/repeat "}" 120) "}"))
          (_f16 (check "reject deeply nested header JSON without stack overflow"
                       (eq (car (rm/st-decode (cat (bytes-u32 (len deep-hdr)) (bytes-u32 0) deep-hdr))) 'err))))
-    (print "  [OK] Pure .safetensors v1 codec (F32/BF16/F16/I64/I32 round-trip + zero-element + corruption fail-closed)")
+    (print "  [OK] Pure .safetensors codec (F32/BF16/F16/I64/I32, zero elements, malformed input rejection)")
     t))
 
 ;; Verifies dataloader & trainer fail-closed overflow and hyperparameter checks via CPU daemon (no GPU needed).
@@ -491,12 +493,16 @@
     (check "eval ROC-AUC climbed above 0.75" (f64> (rm/metricssummary-roc-auc sum1) 0.75))
     t))
 
+;; Uses one shared Gate 2 setup in the CPU preflight and the CUDA training runs.
+(def- gate2-scaler! () -> rm/LossScaler
+  (must "Gate 2 scaler gi=2" (rm/loss-scaler-init 1024.0 2.0 0.5 2 1.0 16777216.0)))
+
 ;; Tests read-loss=nil (non-syncing WAR-safe loop) vs read-loss=t bit-exact parity + LossScaler growth.
 (def- test-async-parity-and-scaler! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
   (let* ((tcfg (make-test-train-cfg))
          (train-dcfg (dl/make-dlrmdatacfg 1024 128 16 4 128 2 'f32 5005 t t))
          (eval-dcfg (dl/make-dlrmdatacfg 512 128 16 4 128 2 'f32 6006 nil t))
-         (ls-init (must "init scaler gi=2" (rm/loss-scaler-init 1024.0 2.0 0.5 2 1.0 16777216.0)))
+         (ls-init (gate2-scaler!))
          ;; Run A: read-loss = t (syncing)
          (tra0 (must "A set scaler" (tr/recsys-train-set-loss-scaler!
                                       sess (must "A create" (tr/recsys-train-create! sess tcfg)) ls-init)))
@@ -661,7 +667,9 @@
                           "hlen = struct.unpack('<Q', raw[:8])[0]\n"
                           "hdr = json.loads(raw[8:8+hlen].decode('utf-8'))\n"
                           "assert hdr['__metadata__']['format'] == 'pt'\n"
-                          "assert 'tbe.tables' in hdr and 'optim.state' in hdr\n"
+                          "assert hdr['__metadata__']['ckpt_format_version'] == '2'\n"
+                          "assert 'optim_state_dump' in hdr['__metadata__']\n"
+                          "assert 'tbe.tables' in hdr and 'optim.state' not in hdr\n"
                           "data = raw[8+hlen:]\n"
                           "for k, v in hdr.items():\n"
                           "  if k == '__metadata__': continue\n"
@@ -690,23 +698,7 @@
            (ld2 (must "mid-epoch mark" (dl/recsys-loader-mark-consumed! sess ld1 (dl/recsysbatch-slot-idx batch)))))
       (run-n-steps! sess tr1 ld2 (fx- k 1)))))
 
-;; Builds a checkpoint file with malformed metadata (missing loader_cursor) to verify fail-closed load.
-(def- write-bad-meta-ckpt! ((src-path str) (dst-path str)) -> bool (!io !fs !fs-ro !try)
-  (let* ((sf (must "decode src ckpt" (rm/st-decode (read-file src-path))))
-         (ents (collect-st-entries (rm/stfile-keys sf) (rm/stfile-tensors sf) nil))
-         (bad-meta (put (put (make-map) "format" "pt") "step" "1"))
-         (enc (must "encode bad-meta" (rm/st-encode ents bad-meta))))
-    (check "write bad-meta ckpt" (sh/write-atomic dst-path enc 384))))
-
-;; Builds a checkpoint file with a BigInt epoch ("99999999999999999999999") to verify fixnump guard fail-closed.
-(def- write-bigint-epoch-ckpt! ((src-path str) (dst-path str)) -> bool (!io !fs !fs-ro !try)
-  (let* ((sf (must "decode src ckpt" (rm/st-decode (read-file src-path))))
-         (ents (collect-st-entries (rm/stfile-keys sf) (rm/stfile-tensors sf) nil))
-         (big-meta (put (rm/stfile-metadata sf) "epoch" "99999999999999999999999"))
-         (enc (must "encode bigint-epoch" (rm/st-encode ents big-meta))))
-    (check "write bigint-epoch ckpt" (sh/write-atomic dst-path enc 384))))
-
-;; Re-packs decoded StTensors into StEntry list for metadata corruption testing.
+;; Re-packs decoded StTensors for fixtures with invalid checkpoint fields.
 (def- collect-st-entries ((ks (list str)) (tm (map str rm/StTensor)) (acc (list rm/StEntry))) -> (list rm/StEntry)
   (if (null ks)
     (reverse acc)
@@ -718,13 +710,755 @@
                                                    (rm/sttensor-shape t1) (slice-to-string (rm/sttensor-raw t1)))
                                   acc))))))
 
+;; Saves the live checkpoint and returns its complete serialized state for byte comparisons.
+(def- checkpoint-image! ((sess rt/RtSession) (tr tr/RecSysTrainer) (ld dl/RecSysLoader) (path str))
+  -> str (!io !fs !fs-ro !net !try)
+  (must "save checkpoint image" (tr/recsys-checkpoint-save! sess tr ld path))
+  (read-file path))
+
+;; Requires the intended failure and checks all live tensor bytes, scaler state and handles afterward.
+(def- reject-checkpoint! ((sess rt/RtSession) (tr tr/RecSysTrainer) (ld dl/RecSysLoader)
+                          (paths vec) (before str) (reason str)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((n (active-handles! sess))
+         (rr (tr/recsys-checkpoint-load! sess tr ld (at paths 0)))
+         (msg (str (cdr rr))))
+    (check (cat "reject checkpoint with " reason ": " msg)
+           (and (eq (car rr) 'err) (s/contains msg reason)
+                (not (s/contains msg "rollback failed")) (not (s/contains msg "rollback sync failed"))))
+    (check (cat "live checkpoint bytes unchanged after " reason)
+           (equal before (checkpoint-image! sess tr ld (at paths 1))))
+    (check (cat "handle count unchanged after " reason) (fx= n (active-handles! sess)))))
+
+;; Replaces one field in the native typed dump for checkpoint validation fixtures.
+(def- dump-field ((xs (list str)) (i i64) (value str)) -> (list str)
+  (if (fx= i 0)
+    (cons value (cdr xs))
+    (cons (car xs) (dump-field (cdr xs) (fx- i 1) value))))
+
+;; Encodes one malformed checkpoint and checks its rejection without any live state changes.
+(def- try-checkpoint-case! ((sess rt/RtSession) (tr tr/RecSysTrainer) (ld dl/RecSysLoader)
+                            (ctx vec) (entries (list rm/StEntry)) (meta (map str str)) (why str))
+  -> bool (!io !fs !fs-ro !net !try)
+  (let ((paths (at ctx 0)))
+    (check "write tampered checkpoint"
+           (sh/write-atomic (at paths 0) (must "encode tampered checkpoint" (rm/st-encode entries meta)) 384))
+    (reject-checkpoint! sess tr ld paths (at ctx 1) why)))
+
+;; Keeps the first n native tokens to exercise older optimizer dump formats.
+(def- dump-prefix ((fields (list str)) (n i64)) -> (list str)
+  (if (fx= n 0) nil (cons (car fields) (dump-prefix (cdr fields) (fx- n 1)))))
+
+;; Tries single-field metadata mutations against an otherwise valid checkpoint.
+(def- reject-meta-cases! ((sess rt/RtSession) (tr tr/RecSysTrainer) (ld dl/RecSysLoader)
+                          (ctx vec) (entries (list rm/StEntry)) (meta (map str str)) (cases (list (list str))))
+  -> bool (!io !fs !fs-ro !net !try)
+  (if (null cases)
+    t
+    (let* ((c (car cases))
+           (k (car c))
+           (v (at c 1))
+           (md (if (equal v "") (del meta k) (put meta k v))))
+      (try-checkpoint-case! sess tr ld ctx entries md (at c 2))
+      (reject-meta-cases! sess tr ld ctx entries meta (cdr cases)))))
+
+;; Rejects invalid encodings for each native optimizer field against an otherwise valid image.
+(def- reject-dump-cases! ((sess rt/RtSession) (tr tr/RecSysTrainer) (ld dl/RecSysLoader)
+                          (ctx vec) (entries (list rm/StEntry)) (meta (map str str)) (cases (list (list str))))
+  -> bool (!io !fs !fs-ro !net !try)
+  (if (null cases)
+    t
+    (let* ((c (car cases))
+           (fields (s/split-ws (map-get-or meta "optim_state_dump" "")))
+           (fs (dump-field fields (s/parse-int-strict (car c)) (at c 1)))
+           (md (put meta "optim_state_dump" (string-join fs " "))))
+      (try-checkpoint-case! sess tr ld ctx entries md (at c 2))
+      (reject-dump-cases! sess tr ld ctx entries meta (cdr cases)))))
+
+;; Pins the wire restrictions and cross-field validation with individually malformed checkpoints.
+(def- test-checkpoint-rejections! ((sess rt/RtSession) (tr tr/RecSysTrainer) (ld dl/RecSysLoader)
+                                   (img str) (dir str)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((sf (must "decode good checkpoint" (rm/st-decode img)))
+         (tm (rm/stfile-tensors sf))
+         (ents (collect-st-entries (rm/stfile-keys sf) tm nil))
+         (meta (rm/stfile-metadata sf))
+         (bad (sh/path-join dir "bad.safetensors"))
+         (live (sh/path-join dir "live.safetensors"))
+         (ctx (vec (vec bad live) (checkpoint-image! sess tr ld live)))
+         (row (require-st-tensor sf "tbe.row_acc"))
+         (raw (slice-to-string (rm/sttensor-raw row)))
+         (rest (collect-st-entries (map-keys (del tm "tbe.row_acc")) tm nil))
+         (dump (map-get-or meta "optim_state_dump" ""))
+         (fields (s/split-ws dump))
+         (legacy "legacy or unsupported checkpoint format")
+         (contradicts "optimizer state contradicts LossScaler metadata")
+         (bad-dump "malformed optim_state_dump")
+         (dump-count "optim_state_dump must have exactly 17 fields")
+         (boundary "optim_state_dump must be at a step boundary"))
+    (check "write corrupt checkpoint" (sh/write-atomic bad "invalid safetensors" 384))
+    (let ((rr (tr/recsys-checkpoint-load! sess tr ld bad)))
+      (check "reject corrupt checkpoint" (eq (car rr) 'err)))
+    (try-checkpoint-case! sess tr ld ctx (cons (rm/make-stentry "optim.state" "F32" '(128) raw) ents) meta legacy)
+    (try-checkpoint-case! sess tr ld ctx rest meta "missing tensor tbe.row_acc")
+    (try-checkpoint-case! sess tr ld ctx (cons (rm/make-stentry "tbe.row_acc" "I32" '(128) raw) rest)
+                          meta "expected F32 dtype for tbe.row_acc")
+    (try-checkpoint-case! sess tr ld ctx (cons (rm/make-stentry "tbe.row_acc" "F32" '(16 8) raw) rest)
+                          meta "shape mismatch for tbe.row_acc")
+    (try-checkpoint-case! sess tr ld ctx (cons (rm/make-stentry "tbe.extra" "F32" '(128) raw) ents)
+                          meta "unexpected checkpoint tensor")
+    (reject-meta-cases! sess tr ld ctx ents meta
+      (list (list "ckpt_format_version" "" legacy)
+            (list "ckpt_format_version" "1" legacy)
+            (list "ckpt_format_version" "3" legacy)
+            (list "format" "invalid" "malformed or missing metadata field: format")
+            (list "optim_state_dump" "" legacy)
+            (list "optim_state_dump" "   " legacy)
+            (list "optim_state_dump" (cat "x" (sub dump 1 (len dump))) bad-dump)
+            (list "optim_state_dump" (cat dump "	") bad-dump)
+            (list "optim_state_dump" (cat dump (s/repeat " " (fx- 256 (len dump)))) bad-dump)
+            (list "optim_state_dump" (string-join (dump-prefix fields 10) " ") dump-count)
+            (list "optim_state_dump" (string-join (dump-prefix fields 14) " ") dump-count)
+            (list "optim_state_dump" (string-join (dump-field fields 16 "1") " ") boundary)
+            (list "optim_state_dump" (string-join (dump-field fields 16 "2") " ") boundary)
+            (list "optim_state_dump" (string-join (dump-field fields 16 "3") " ") "malformed optim_state_dump norm ticket")
+            (list "loader_cursor" "" "missing required metadata field: loader_cursor")
+            (list "loader_cursor" "5" "loader_cursor out of range")
+            (list "loader_batch_size" "" "checkpoint config mismatch for loader_batch_size")
+            (list "loader_bag_len" "" "checkpoint config mismatch for loader_bag_len")
+            (list "epoch" "99999999999999999999999" "malformed non-negative int metadata field: epoch")
+            (list "epoch" "-1" "malformed non-negative int metadata field: epoch")
+            (list "epoch" "1152921504606846975" "trainer epoch out of range")
+            (list "loader_epoch" "-1" "malformed non-negative int metadata field: loader_epoch")
+            (list "loader_epoch" "1000000001" "loader_epoch out of range")
+            (list "step" "3" "step must equal optim_step + skipped_steps")
+            (list "loss_scale" "NaN" "malformed or out-of-range metadata field: loss_scale")
+            (list "loss_scale" "2" contradicts)
+            (list "min_scale" "0" "min_scale/max_scale")
+            (list "min_scale" "" "min_scale/max_scale")
+            (list "max_scale" "0.5" "min_scale/max_scale")
+            (list "max_scale" "1e999" "min_scale/max_scale")
+            (list "good_steps" "999" contradicts)
+            (list "skipped_steps" "999" contradicts)
+            (list "extra" "1" "unexpected checkpoint metadata key")))
+    (reject-dump-cases! sess tr ld ctx ents meta
+      '(("0" "3f000000" "optim_state_dump step")
+        ("0" "4b800001" "optim_state_dump step")
+        ("1" "7ff8000000000000" "optim_state_dump beta powers")
+        ("2" "3ff0000000000001" "optim_state_dump beta powers")
+        ("3" "00000000" "optim_state_dump scale")
+        ("3" "7f800000" "optim_state_dump scale")
+        ("4" "bff0000000000000" "optim_state_dump learning rate")
+        ("5" "4294967296" "growth_tracker")
+        ("6" "4294967296" "growth_tracker")
+        ("6" "0" "growth_tracker")
+        ("7" "3ff0000000000000" "optim_state_dump scaler factors")
+        ("7" "7ff0000000000000" "optim_state_dump scaler factors")
+        ("8" "7ff8000000000000" "optim_state_dump scaler factors")
+        ("8" "0000000000000000" "optim_state_dump scaler factors")
+        ("8" "3ff0000000000000" "optim_state_dump scaler factors")
+        ("8" "bfe0000000000000" "optim_state_dump scaler factors")
+        ("9" "4294967296" "optim_state_dump skipped counter")
+        ("10" "0000000" "optim_state_dump field width")
+        ("11" "000000000" "optim_state_dump field width")
+        ("10" "7fc00000" "optim_state_dump norm fields")
+        ("11" "bf800000" "optim_state_dump norm fields")
+        ("12" "2" "optim_state_dump norm fields")
+        ("13" "7f800000" "optim_state_dump norm fields")
+        ("14" "7ff8000000000000" "optim_state_dump norm fields")
+        ("15" "2" "optim_state_dump norm fields")))
+    (try-checkpoint-case! sess tr ld ctx ents
+                          (put (put (put meta "loss_scale" "32") "max_scale" "16") "optim_state_dump"
+                               (string-join (dump-field fields 3 "42000000") " "))
+                          "out-of-range metadata field: loss_scale")
+    (try-checkpoint-case! sess tr ld ctx ents
+                          (put (put meta "good_steps" "4") "optim_state_dump"
+                               (string-join (dump-field fields 5 "4") " "))
+                          "growth_tracker must be below a positive growth_interval")
+    (print "  [OK] Malformed checkpoint tensors, metadata and optimizer dumps rejected with state unchanged")
+    t))
+
+;; Makes a live tensor for the checkpoint fixture, with a distinct fill for each session state.
+(def- checkpoint-fixture-tensor! ((sess rt/RtSession) (n i64) (value f64)) -> i64 (!io !fs !net !try)
+  (must "allocate CPU fixture tensor" (rt/rt-upload-f32 sess (f32-vec-make n value))))
+
+;; Creates one live parameter and its gradient and AdamW moment tensors.
+(def- checkpoint-fixture-param! ((sess rt/RtSession) (nm str) (shape (list i64)) (n i64) (value f64))
+  -> tr/ParamSlot (!io !fs !net !try)
+  (tr/make-paramslot nm shape n (checkpoint-fixture-tensor! sess n value) (checkpoint-fixture-tensor! sess n 0.125)
+                     (checkpoint-fixture-tensor! sess n 0.0) (checkpoint-fixture-tensor! sess n 0.0)))
+
+;; Runs both one-layer MLPs and the dot interaction with a half-squared-error batch objective.
+;; Fault modes substitute an overflowing dense gradient or a scalar embedding gradient.
+(def- checkpoint-fixture-plan! ((sess rt/RtSession) (mode sym)) -> dtf/DlrmTrainHandle (!io !fs !net !try)
+  (let* ((lines '("GEMM_EPI none p:0 p:3 p:4 none 16 8 8 0 0"
+                  "INTERACT_DOT_FWD r:0 p:1 16 2 8"
+                  "GEMM_EPI none r:1 p:5 p:6 none 16 1 11 0 0"
+                  "EW_BINARY sub r:2 p:2"
+                  "EW_BINARY mul r:3 r:3"
+                  "REDUCE_AXIS sum r:4 1 16 1"
+                  "GEMM r:1 r:3 11 1 16 1 0"
+                  "REDUCE_AXIS sum r:3 1 16 1"
+                  "GEMM r:3 p:5 16 11 1 0 1"
+                  "INTERACT_DOT_BWD r:8 r:0 p:1 16 2 8"
+                  "COPY_STRIDED r:9 2 8 16,16 24,1 256 0 16,1"
+                  "COPY_STRIDED r:9 2 0 16,8 24,1 128 0 8,1"
+                  "GEMM p:0 r:11 8 8 16 1 0"
+                  "REDUCE_AXIS sum r:11 1 16 8"
+                  "FILL f32 1 0.5"
+                  "EW_BINARY mul r:5 r:14"))
+         (outs (cond ((eq mode 'overflow) '(15 2 10 16 13 6 7))
+                     ((eq mode 'bad-embedding) '(15 2 14 12 13 6 7))
+                     (t '(15 2 10 12 13 6 7))))
+         (ops (if (eq mode 'overflow) (append lines '("FILL f32 64 3.0e38")) lines))
+         (pid (must "compile CPU training plan" (rt/rt-plan-create sess 7 outs ops))))
+    (dtf/make-dlrmtrainhandle pid (dtf/make-dlrmtrainplan nil nil nil (make-map) 0) (make-map))))
+
+;; Allocates a one-layer-per-MLP trainer's live tensors and native optimizer state.
+(def- checkpoint-fixture-state! ((sess rt/RtSession) (value f64) (ls rm/LossScaler)) -> vec (!io !fs !net !try)
+  (vec (checkpoint-fixture-tensor! sess 1024 value) (checkpoint-fixture-tensor! sess 128 value)
+       (list (checkpoint-fixture-param! sess "dense_arch.0.w" '(8 8) 64 value)
+             (checkpoint-fixture-param! sess "dense_arch.0.b" '(8) 8 value)
+             (checkpoint-fixture-param! sess "over_arch.0.w" '(11 1) 11 value)
+             (checkpoint-fixture-param! sess "over_arch.0.b" '(1) 1 value))
+       (must "allocate typed optimizer state"
+             (co/optim-state-new! sess (rm/lossscaler-scale ls) (rm/lossscaler-growth-factor ls)
+                                  (rm/lossscaler-backoff-factor ls) (rm/lossscaler-growth-interval ls)))
+       ls (must "upload table row offsets" (rt/rt-upload-i64 sess (i64-vec-from-list '(0 64 128))))
+       (checkpoint-fixture-plan! sess 'normal)))
+
+;; Returns a fixture config with independently adjustable optimizer and batch settings.
+(def- checkpoint-fixture-cfg ((lr f64) (beta1 f64) (b i64) (bag i64)) -> tr/RecSysTrainCfg
+  (let ((dc (dtf/make-dlrmtraincfg 'f32 b 8 2 8 '(8) '(1) 'mse)))
+    (tr/make-recsystraincfg dc 64 bag t lr 0.01 beta1 0.999 1.0e-8 0.0 1.0 42 nil)))
+
+;; Rebinds fixture state around live slots. The CPU backend uses inline optimizer plans.
+(def- checkpoint-fixture-trainer-cfg ((cfg tr/RecSysTrainCfg) (state vec) (row-acc i64) (step i64) (epoch i64))
+  -> tr/RecSysTrainer
+  (tr/make-recsystrainer cfg (at state 6) (at state 2) nil (at state 3) (at state 0) row-acc
+                        (at state 5) 0 0 0 0 0 0 0 0 0 (at state 4) step epoch nil))
+
+;; Builds a CPU trainer around the fixture's default optimizer settings.
+(def- checkpoint-fixture-trainer ((state vec) (row-acc i64) (step i64) (epoch i64)) -> tr/RecSysTrainer
+  (checkpoint-fixture-trainer-cfg (checkpoint-fixture-cfg 0.01 0.9 16 2) state row-acc step epoch))
+
+;; Obtains live tensor bytes independently of checkpoint serialization.
+(def- live-f32-bytes! ((sess rt/RtSession) (h i64)) -> str (!io !fs !net !try)
+  (rm/st-pack-f32v (must "download live f32 tensor" (rt/rt-download-f32 sess h))))
+
+;; Reads parameters and both moment sets directly for rollback and continuation comparisons.
+(def- live-param-bytes! ((sess rt/RtSession) (ps (list tr/ParamSlot))) -> (list str) (!io !fs !net !try)
+  (if (null ps)
+    nil
+    (let ((p (car ps)))
+      (cons (live-f32-bytes! sess (tr/paramslot-p-h p))
+            (cons (live-f32-bytes! sess (tr/paramslot-m-h p))
+                  (cons (live-f32-bytes! sess (tr/paramslot-v-h p)) (live-param-bytes! sess (cdr ps))))))))
+
+;; Reads both embedding slots and all dense optimizer tensors from the daemon.
+(def- live-fixture-bytes! ((sess rt/RtSession) (state vec)) -> (list str) (!io !fs !net !try)
+  (cons (live-f32-bytes! sess (at state 0))
+        (cons (live-f32-bytes! sess (at state 1)) (live-param-bytes! sess (at state 2)))))
+
+;; Advances the real trainer from a batch and checks that the loss plan completed.
+(def- checkpoint-fixture-step! ((sess rt/RtSession) (tr tr/RecSysTrainer) (batch dl/RecSysBatch))
+  -> tr/RecSysTrainer (!io !fs !net !try)
+  (let ((res (must "CPU trainer batch" (tr/recsys-train-step! sess tr batch t))))
+    (check "CPU batch has a finite nonzero loss" (and (num/f64-finite-p (car res)) (f64> (car res) 0.0)))
+    (cdr res)))
+
+;; Compares the next shuffled batch before either branch continues optimizing.
+(def- check-resumed-batch! ((sess rt/RtSession) (a dl/RecSysBatch) (b dl/RecSysBatch))
+  -> bool (!io !fs !net !try)
+  (check "next batch index and live dense bytes match"
+         (and (fx= (dl/recsysbatch-batch-idx a) (dl/recsysbatch-batch-idx b))
+              (equal (rm/st-pack-f32v (must "next dense A" (rt/rt-download-f32 sess (dl/recsysbatch-x-h a))))
+                     (rm/st-pack-f32v (must "next dense B" (rt/rt-download-f32 sess (dl/recsysbatch-x-h b))))))))
+
+;; Rejects real loader mismatches, including a sample-count change that keeps the same batch count.
+(def- reject-loader-config! ((sess rt/RtSession) (tr tr/RecSysTrainer) (paths vec) (cfg dl/DlrmDataCfg) (key str))
+  -> bool (!io !fs !fs-ro !net !try)
+  (let* ((ld (must "create mismatched loader" (dl/recsys-loader-create! sess cfg)))
+         (before (checkpoint-image! sess tr ld (at paths 1))))
+    (check "65 samples at B=16 still gives four batches"
+           (or (not (equal key "loader_num_samples")) (fx= (dl/recsysloader-num-batches ld) 4)))
+    (reject-checkpoint! sess tr ld paths before (cat "checkpoint config mismatch for " key))
+    (must "free mismatched loader" (dl/recsys-loader-free! sess ld))
+    t))
+
+;; Pairs a different loader batch layout with a matching destination trainer and unchanged tensor shapes.
+(def- reject-checkpoint-batch-layout! ((sess rt/RtSession) (state vec) (paths vec) (b i64) (bag i64) (key str))
+  -> bool (!io !fs !fs-ro !net !try)
+  (let* ((cfg (checkpoint-fixture-cfg 0.01 0.9 b bag))
+         (tr (checkpoint-fixture-trainer-cfg cfg state (at state 1) 0 0)))
+    (reject-loader-config! sess tr paths (dl/make-dlrmdatacfg 64 b 8 2 64 bag 'f32 3003 t nil) key)))
+
+;; Rejects destination optimizer and loader configuration mismatches before any live bytes change.
+(def- test-checkpoint-configs! ((sess rt/RtSession) (state vec) (tr tr/RecSysTrainer) (ld dl/RecSysLoader) (paths vec))
+  -> bool (!io !fs !fs-ro !net !try)
+  (let* ((before (live-fixture-bytes! sess state))
+         (dump (must "optimizer before config rejections" (co/optim-state-dump! sess (at state 3))))
+         (lr (checkpoint-fixture-trainer-cfg (checkpoint-fixture-cfg 0.02 0.9 16 2) state (at state 1) 0 0))
+         (beta (checkpoint-fixture-trainer-cfg (checkpoint-fixture-cfg 0.01 0.8 16 2) state (at state 1) 0 0)))
+    (reject-loader-config! sess tr paths (dl/make-dlrmdatacfg 64 16 8 2 64 2 'f32 3004 t nil) "loader_seed")
+    (reject-loader-config! sess tr paths (dl/make-dlrmdatacfg 65 16 8 2 64 2 'f32 3003 t nil) "loader_num_samples")
+    (reject-loader-config! sess tr paths (dl/make-dlrmdatacfg 64 16 8 2 64 2 'f32 3003 nil nil) "loader_shuffle")
+    (reject-checkpoint-batch-layout! sess state paths 8 2 "loader_batch_size")
+    (reject-checkpoint-batch-layout! sess state paths 32 2 "loader_batch_size")
+    (reject-checkpoint-batch-layout! sess state paths 16 3 "loader_bag_len")
+    (reject-checkpoint-batch-layout! sess state paths 16 4 "loader_bag_len")
+    (reject-checkpoint! sess lr ld paths (checkpoint-image! sess lr ld (at paths 1))
+                        "checkpoint config mismatch for dense_lr")
+    (reject-checkpoint! sess beta ld paths (checkpoint-image! sess beta ld (at paths 1))
+                        "checkpoint config mismatch for beta1")
+    (check "config rejections preserve live tensors and optimizer exactly"
+           (and (equal before (live-fixture-bytes! sess state))
+                (equal dump (must "optimizer after config rejections" (co/optim-state-dump! sess (at state 3))))))
+    (print "  [OK] Batch-size, bag-length, sample-count and other config mismatches rejected without mutation")
+    t))
+
+;; Verifies that a bad embedding gradient leaves a real finalized norm round open.
+(def- fail-checkpoint-tbe-backward! ((sess rt/RtSession) (tr tr/RecSysTrainer) (batch dl/RecSysBatch) (ost i64))
+  -> bool (!io !fs !net !try)
+  (let* ((rr (tr/recsys-train-step! sess tr batch nil))
+         (msg (str (cdr rr)))
+         (dump (must "optimizer after failed TBE backward" (co/optim-state-dump! sess ost))))
+    (check (cat "TBE backward fails after norm finalization: " msg)
+           (and (eq (car rr) 'err) (s/contains msg "TBE_BWD_ADAGRAD tensor size mismatch")
+                (equal (at (s/split-ws dump) 16) "2")))))
+
+;; Reloads a valid image into the same trainer whose TBE backward just failed.
+(def- test-checkpoint-after-failed-step! ((sess rt/RtSession) (state vec) (row vec) (paths vec) (want str))
+  -> bool (!io !fs !fs-ro !net !try)
+  (let* ((plan (checkpoint-fixture-plan! sess 'bad-embedding))
+         (tr (checkpoint-fixture-trainer (put state 6 plan) (at state 1) 0 0))
+         (ld (at row 1)))
+    (fail-checkpoint-tbe-backward! sess tr (at row 0) (at state 3))
+    (let ((bad (tr/recsys-checkpoint-save! sess tr ld (at paths 1))))
+      (check "open norm round cannot be saved as a checkpoint"
+             (and (eq (car bad) 'err) (s/contains (str (cdr bad)) "must be at a step boundary"))))
+    (let ((loaded (must "reload checkpoint after failed step" (tr/recsys-checkpoint-load! sess tr ld (at paths 0)))))
+      (check "failed-step recovery restores a saveable, byte-exact checkpoint"
+             (equal want (checkpoint-image! sess (car loaded) (cdr loaded) (at paths 1)))))
+    (must "free failed-backward fixture plan" (rt/rt-plan-free sess (dtf/dlrmtrainhandle-pid plan)))
+    (print "  [OK] Reload after a failed TBE backward with an open norm round")
+    t))
+
+;; Loads a valid boundary counter and checks that a rejected step changes no checkpoint bytes or handles.
+(def- check-step-ceiling! ((sess rt/RtSession) (tr tr/RecSysTrainer) (row vec) (path str)
+                          (entries (list rm/StEntry)) (meta (map str str)) (why str))
+  -> bool (!io !fs !fs-ro !net !try)
+  (check "write counter ceiling fixture" (sh/write-atomic path (must "encode counter ceiling"
+                                                                      (rm/st-encode entries meta)) 384))
+  (let* ((loaded (must "load counter at its ceiling" (tr/recsys-checkpoint-load! sess tr (at row 1) path)))
+         (tr1 (car loaded))
+         (ld1 (cdr loaded))
+         (before (checkpoint-image! sess tr1 ld1 path))
+         (n (active-handles! sess))
+         (rr (tr/recsys-train-step! sess tr1 (at row 0) nil))
+         (msg (str (cdr rr))))
+    (check (cat "reject batch at optimizer ceiling: " msg) (and (eq (car rr) 'err) (s/contains msg why)))
+    (check "ceiling rejection preserves saveable optimizer state and all tensor bytes"
+           (equal before (checkpoint-image! sess tr1 ld1 path)))
+    (check "ceiling rejection leaves no live handles" (fx= n (active-handles! sess)))))
+
+;; Tests both native counter ceilings on live finite and overflowing gradient plans.
+(def- test-checkpoint-step-ceilings! ((sess rt/RtSession) (state vec) (row vec) (path str) (img str))
+  -> bool (!io !fs !fs-ro !net !try)
+  (let* ((sf (must "decode seed checkpoint for counters" (rm/st-decode img)))
+         (entries (collect-st-entries (rm/stfile-keys sf) (rm/stfile-tensors sf) nil))
+         (meta (rm/stfile-metadata sf))
+         (fields (s/split-ws (map-get-or meta "optim_state_dump" "")))
+         (step-meta (put (put meta "step" "16777216") "optim_state_dump"
+                         (string-join (dump-field fields 0 "4b800000") " ")))
+         (skip-meta (put (put (put meta "step" "4294967296") "skipped_steps" "4294967295") "optim_state_dump"
+                         (string-join (dump-field fields 9 "4294967295") " ")))
+         (plan (checkpoint-fixture-plan! sess 'overflow))
+         (normal (checkpoint-fixture-trainer state (at state 1) 0 0))
+         (overflow (checkpoint-fixture-trainer (put state 6 plan) (at state 1) 0 0)))
+    (check-step-ceiling! sess normal row path entries step-meta "AdamW step counter ceiling")
+    (check-step-ceiling! sess overflow row path entries skip-meta "skipped-step counter ceiling")
+    (must "free counter ceiling overflow plan" (rt/rt-plan-free sess (dtf/dlrmtrainhandle-pid plan)))
+    (print "  [OK] AdamW and skipped-step ceilings reject before checkpoint state changes")
+    t))
+
+;; Exercises typed dump and rollback on the same live SHM transport used by the trainer.
+(def- test-live-checkpoint! ((sess rt/RtSession) (dir str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((_shm (check "checkpoint uses SHM" (fx> (rt/rtsession-shm-handle sess) 0)))
+         (dcfg (dl/make-dlrmdatacfg 64 16 8 2 64 2 'f32 3003 t nil))
+         (ld-a0 (must "loader A" (dl/recsys-loader-create! sess dcfg)))
+         (ld-b0 (must "loader B" (dl/recsys-loader-create! sess dcfg)))
+         (ld-a1 (must "advance epoch" (dl/recsys-loader-reset! sess ld-a0)))
+         (mid (must "first batch" (dl/recsys-loader-next! sess ld-a1)))
+         (ld-a (cdr mid))
+         (ls-a (must "fixture scaler A" (rm/loss-scaler-init 8.0 3.0 0.75 4 1.0 16777216.0)))
+         (ls-b (must "fixture scaler B" (rm/loss-scaler-init 4.0 2.0 0.5 2 2.0 16.0)))
+         (a (checkpoint-fixture-state! sess 0.5 ls-a))
+         (b (checkpoint-fixture-state! sess 0.25 ls-b))
+         (control (checkpoint-fixture-state! sess 0.5 ls-a))
+         (tr-control (checkpoint-fixture-step! sess (checkpoint-fixture-trainer control (at control 1) 0 0) (car mid)))
+         (tr-a (checkpoint-fixture-step! sess (checkpoint-fixture-trainer a (at a 1) 0 0) (car mid)))
+         (tr-b (checkpoint-fixture-trainer b (at b 1) 0 0))
+         (src (sh/path-join dir "live_mid.safetensors"))
+         (dst (sh/path-join dir "live_restored.safetensors"))
+         (want-dump (must "before-save typed dump" (co/optim-state-dump! sess (at a 3))))
+         (want-live (live-fixture-bytes! sess a))
+         (want (checkpoint-image! sess tr-a ld-a src))
+         (_saved (check "saving leaves source tensors unchanged" (equal want-live (live-fixture-bytes! sess a))))
+         (before (checkpoint-image! sess tr-b ld-b0 dst))
+         (_different (check "source and destination have different optimizer dumps"
+                            (not (equal want-dump (must "before-load dump"
+                                                    (co/optim-state-dump! sess (at b 3)))))))
+         (_reject (test-checkpoint-rejections! sess tr-b ld-b0 want dir))
+         (_cfg (test-checkpoint-configs! sess b tr-b ld-b0 (vec src dst)))
+         ;; A stale second target must be detected while snapshotting the destination.
+         (h-bad (checkpoint-fixture-tensor! sess 128 0.0))
+         (_free (must "free CPU target to make it stale" (rt/rt-free sess h-bad)))
+         (stale-tr (checkpoint-fixture-trainer b h-bad 0 0))
+         (invalid (tr/recsys-checkpoint-load! sess stale-tr ld-b0 (sh/path-join dir "bad.safetensors")))
+         (_early (check "invalid optimizer dump rejected before stale tensor snapshot"
+                        (and (eq (car invalid) 'err) (s/contains (str (cdr invalid)) "growth_tracker"))))
+         (stale (tr/recsys-checkpoint-load! sess stale-tr ld-b0 src))
+         (_rollback (check (cat "stale target fails before mutation: " (str (cdr stale)))
+                           (and (eq (car stale) 'err)
+                                (s/contains (str (cdr stale)) "tensor snapshot failed:")
+                                (s/contains (str (cdr stale)) "ERR_STALE_HANDLE")
+                                (not (s/contains (str (cdr stale)) "rollback failed")))))
+         (_same (check "stale target leaves optimizer and tensors unchanged"
+                       (equal before (checkpoint-image! sess tr-b ld-b0 dst))))
+         (_recover (test-checkpoint-after-failed-step! sess b (vec (car mid) ld-b0) (vec src dst) want))
+         (res (must "load mid-epoch checkpoint" (tr/recsys-checkpoint-load! sess tr-b ld-b0 src)))
+         (tr-b1 (car res))
+         (ld-b (cdr res))
+         (ls (tr/recsystrainer-loss-scaler tr-b1))
+         (_dump (check "typed optimizer state restored exactly"
+                       (equal want-dump (must "after-load dump" (co/optim-state-dump! sess (at b 3))))))
+         (_ls (check "LossScaler, trainer step, and loader cursor restored exactly"
+                     (and (f64= (rm/lossscaler-scale ls) 8.0)
+                          (f64= (rm/lossscaler-growth-factor ls) 3.0)
+                          (f64= (rm/lossscaler-backoff-factor ls) 0.75)
+                          (fx= (rm/lossscaler-growth-interval ls) 4)
+                          (fx= (rm/lossscaler-good-steps ls) 1) (fx= (rm/lossscaler-skipped-steps ls) 0)
+                          (f64= (rm/lossscaler-min-scale ls) 1.0) (f64= (rm/lossscaler-max-scale ls) 16777216.0)
+                          (fx= (rm/lossscaler-total-steps ls) 1) (fx= (tr/recsystrainer-step tr-b1) 1)
+                          (fx= (tr/recsystrainer-epoch tr-b1) 0)
+                          (fx= (dl/recsysloader-epoch ld-b) 1) (fx= (dl/recsysloader-cursor ld-b) 1))))
+         (_live (check "round-trip live embedding, accumulator, parameters and moments exact"
+                       (equal want-live (live-fixture-bytes! sess b))))
+         (_bytes (check "round-trip tensor and checkpoint bytes exact"
+                        (equal want (checkpoint-image! sess tr-b1 ld-b dst))))
+         (next-a (must "uninterrupted next batch" (dl/recsys-loader-next! sess ld-a)))
+         (next-b (must "resumed next batch" (dl/recsys-loader-next! sess ld-b))))
+    (check-resumed-batch! sess (car next-a) (car next-b))
+    (let* ((a2 (checkpoint-fixture-step! sess tr-a (car next-a)))
+           (b2 (checkpoint-fixture-step! sess tr-b1 (car next-b)))
+           (c2 (checkpoint-fixture-step! sess tr-control (car next-a)))
+           (after (live-fixture-bytes! sess a)))
+      (check "next batch updates embeddings, row accumulator and MLP weights"
+             (and (not (equal (car want-live) (car after)))
+                  (not (equal (at want-live 1) (at after 1)))
+                  (not (equal (at want-live 2) (at after 2)))
+                  (not (equal (at want-live 8) (at after 8)))))
+      (check "resumed live tensors and optimizer state are bit exact"
+             (and (equal after (live-fixture-bytes! sess b)) (equal after (live-fixture-bytes! sess control))
+                  (equal (must "resumed optimizer after next batch" (co/optim-state-dump! sess (at b 3)))
+                         (must "never-saved optimizer after next batch" (co/optim-state-dump! sess (at control 3))))
+                  (equal (tr/recsystrainer-loss-scaler b2) (tr/recsystrainer-loss-scaler c2))
+                  (equal (checkpoint-image! sess a2 (cdr next-a) dst)
+                         (checkpoint-image! sess b2 (cdr next-b) dst)))))
+    (test-checkpoint-step-ceilings! sess b (vec (car next-b) (cdr next-b)) dst want)
+    (verify-safetensors-python! src)
+    (must "free CPU trainer A" (tr/recsys-train-free! sess tr-a))
+    (must "free CPU trainer B" (tr/recsys-train-free! sess tr-b1))
+    (must "free never-saved trainer" (tr/recsys-train-free! sess tr-control))
+    (must "free CPU loader A" (dl/recsys-loader-free! sess (cdr next-a)))
+    (must "free CPU loader B" (dl/recsys-loader-free! sess (cdr next-b)))
+    (check "checkpoint 0 handle and graph leaks" (and (fx= (active-handles! sess) 0) (fx= (live-graphs! sess) 0)))
+    (print (cat "[PASS] " (rt/rtsession-backend sess)
+                "/SHM checkpoint round-trip, mid-epoch resume, stale-target rollback, and 0 leaks"))
+    t))
+
+;; Reads native scaler state and checks the exact trainer/native progress invariant after a batch.
+(def- check-step-scale! ((sess rt/RtSession) (ost i64) (tr tr/RecSysTrainer) (want f64) (skipped i64))
+  -> (list str) (!io !net !try)
+  (let* ((ls (tr/recsystrainer-loss-scaler tr))
+         (fields (s/split-ws (must "step optimizer dump" (co/optim-state-dump! sess ost))))
+         (vals (must "step optimizer read" (co/optim-state-read! sess ost))))
+    (check "native and host scale stay within bounds and match exactly"
+           (and (f64= (rm/lossscaler-scale ls) want) (f64= (num/f32-round (at vals 4)) want)
+                (f64> want 0.0) (num/f64-ge want (rm/lossscaler-min-scale ls))
+                (num/f64-le want (rm/lossscaler-max-scale ls))))
+    (check "native step boundary, tracker and skip count match returned trainer"
+           (and (equal (at fields 16) "0")
+                (fx= (s/parse-int-strict (at fields 5)) (rm/lossscaler-good-steps ls))
+                (fx= (s/parse-int-strict (at fields 9)) skipped)
+                (fx= (rm/lossscaler-skipped-steps ls) skipped)
+                (f64= (at vals 3) (f64 (fx- (tr/recsystrainer-step tr) skipped)))))
+    fields))
+
+;; Checks failed saves against native and tensor reads, including a manually seeded out-of-range scale.
+(def- test-failed-save! ((sess rt/RtSession) (state vec) (tr tr/RecSysTrainer) (ld dl/RecSysLoader) (dir str))
+  -> bool (!io !fs !net !try)
+  (let* ((ost (at state 3))
+         (tensors (live-fixture-bytes! sess state))
+         (in-bounds (must "dump valid scale" (co/optim-state-dump! sess ost)))
+         (bad-path (tr/recsys-checkpoint-save! sess tr ld dir))
+         (_same (check "failed atomic write leaves native state exact"
+                       (and (eq (car bad-path) 'err) (s/contains (str (cdr bad-path)) "atomic write failed")
+                            (equal in-bounds (must "dump after failed write" (co/optim-state-dump! sess ost))))))
+         (_seed (must "seed live scale 32" (co/optim-state-set! sess ost "scale" 32.0)))
+         (before (must "dump out-of-range scale" (co/optim-state-dump! sess ost)))
+         (rr (tr/recsys-checkpoint-save! sess tr ld (sh/path-join dir "refused.safetensors")))
+         (after (must "dump after failed save" (co/optim-state-dump! sess ost))))
+    (check "failed save leaves scale at 32 and every live byte exact"
+           (and (eq (car rr) 'err) (s/contains (str (cdr rr)) "recsys-checkpoint-save!: ")
+                (s/contains (str (cdr rr)) "out-of-range metadata field: loss_scale")
+                (equal (at (s/split-ws after) 3) "42000000")
+                (equal before after) (equal tensors (live-fixture-bytes! sess state))))
+    (must "return fixture to its prior scale" (co/optim-state-restore! sess ost in-bounds))
+    t))
+
+;; Loads a high trainer epoch independently of the exhausted loader, then advances to the cap.
+(def- test-checkpoint-epoch-ceiling! ((sess rt/RtSession) (tr tr/RecSysTrainer) (ld dl/RecSysLoader) (path str))
+  -> bool (!io !fs !fs-ro !net !try)
+  (let* ((img (checkpoint-image! sess tr ld path))
+         (sf (must "decode seed checkpoint for epoch" (rm/st-decode img)))
+         (entries (collect-st-entries (rm/stfile-keys sf) (rm/stfile-tensors sf) nil))
+         (meta (put (rm/stfile-metadata sf) "epoch" "999999999")))
+    (check "write high epoch fixture" (sh/write-atomic path (must "encode high epoch" (rm/st-encode entries meta)) 384))
+    (let* ((loaded (must "load high epoch" (tr/recsys-checkpoint-load! sess tr ld path)))
+           (e (must "increment high epoch" (tr/recsys-train-epoch! sess (car loaded) (cdr loaded) nil)))
+           (tr1 (car (cdr e)))
+           (ld1 (cdr (cdr e)))
+           (before (checkpoint-image! sess tr1 ld1 path))
+           (rr (tr/recsys-train-epoch! sess tr1 ld1 nil)))
+      (check "high trainer epoch increments without advancing the exhausted loader"
+             (and (fx= (tr/epochreport-steps (car e)) 0) (fx= (tr/recsystrainer-epoch tr1) 1000000000)
+                  (fx= (dl/recsysloader-epoch ld1) (dl/recsysloader-epoch ld))
+                  (fx= (dl/recsysloader-cursor ld1) (dl/recsysloader-cursor ld))))
+      (check "trainer epoch ceiling refuses another increment with state unchanged"
+             (and (eq (car rr) 'err) (s/contains (str (cdr rr)) "trainer epoch cannot be incremented")
+                  (equal before (checkpoint-image! sess tr1 ld1 path)))))
+    (print "  [OK] High trainer epoch increments safely and stops at its ceiling")
+    t))
+
+;; Saves an exhausted loader after two epoch calls that consume no batches, then resets before training.
+(def- test-loader-epochs! ((sess rt/RtSession) (tr tr/RecSysTrainer) (ld dl/RecSysLoader) (path str))
+  -> bool (!io !fs !fs-ro !net !try)
+  (let* ((end (must "seek to exhausted loader"
+                    (dl/recsys-loader-seek! sess ld 0 (dl/recsysloader-num-batches ld))))
+         (e1 (cdr (must "train exhausted epoch" (tr/recsys-train-epoch! sess tr end nil))))
+         (e2 (cdr (must "train exhausted epoch again" (tr/recsys-train-epoch! sess (car e1) (cdr e1) nil))))
+         (_save (checkpoint-image! sess (car e2) (cdr e2) path))
+         (exhausted (must "load exhausted position" (tr/recsys-checkpoint-load! sess tr ld path)))
+         (reset (must "reset before training" (dl/recsys-loader-reset! sess ld)))
+         (_save2 (checkpoint-image! sess tr reset path))
+         (loaded (must "load reset position" (tr/recsys-checkpoint-load! sess tr ld path))))
+    (check "exhausted loader and trainer keep independent epochs"
+           (and (fx= (tr/recsystrainer-epoch (car exhausted)) 2)
+                (fx= (dl/recsysloader-epoch (cdr exhausted)) 0)
+                (fx= (dl/recsysloader-cursor (cdr exhausted)) (dl/recsysloader-num-batches ld))))
+    (check "reset before training round-trips"
+           (and (fx= (tr/recsystrainer-epoch (car loaded)) 0)
+                (fx= (dl/recsysloader-epoch (cdr loaded)) 1)
+                (fx= (dl/recsysloader-cursor (cdr loaded)) 0)))
+    (test-checkpoint-epoch-ceiling! sess (car exhausted) (cdr exhausted) path)))
+
+;; Saves after repeated finite-gradient norm overflows and then after the next finite-norm batch.
+(def- test-overflow-recovery! ((sess rt/RtSession) (state vec) (tr tr/RecSysTrainer)
+                              (batch dl/RecSysBatch) (ld dl/RecSysLoader) (path str))
+  -> tr/RecSysTrainer (!io !fs !fs-ro !net !try)
+  (let* ((floor (f32-bits->f64 8388608))
+         (ls (must "initialize underflow fixture" (rm/loss-scaler-init 0.25 2.0 1.0e-40 2 floor 0.3)))
+         (ost (at state 3))
+         (plan (checkpoint-fixture-plan! sess 'overflow))
+         (bad-state (put state 6 plan))
+         (started (must "set tiny backoff after training" (tr/recsys-train-set-loss-scaler! sess tr ls)))
+         (tr1 (checkpoint-fixture-step! sess started batch))
+         (_tracker (check "overflow starts with a nonzero tracker"
+                           (equal (at (check-step-scale! sess ost tr1 0.25 0) 5) "1")))
+         (bad (checkpoint-fixture-trainer (put bad-state 4 (tr/recsystrainer-loss-scaler tr1))
+                                         (at state 1) (tr/recsystrainer-step tr1) (tr/recsystrainer-epoch tr1)))
+         (before (live-fixture-bytes! sess state))
+         (s1 (checkpoint-fixture-step! sess bad batch))
+         (fields (check-step-scale! sess ost s1 floor 1)))
+    (check "finite gradients overflow the norm without setting found_inf"
+           (and (equal (at fields 11) "7f800000") (equal (at fields 12) "0") (equal (at fields 5) "0")))
+    (checkpoint-image! sess s1 ld path)
+    (let* ((s2 (checkpoint-fixture-step! sess s1 batch))
+           (normal (checkpoint-fixture-trainer (put state 4 (tr/recsystrainer-loss-scaler s2))
+                                               (at state 1) (tr/recsystrainer-step s2) (tr/recsystrainer-epoch s2))))
+      (check-step-scale! sess ost s2 floor 2)
+      (check "overflow skips leave live embeddings, accumulator, weights and moments unchanged"
+             (equal before (live-fixture-bytes! sess state)))
+      (must "free overflow plan" (rt/rt-plan-free sess (dtf/dlrmtrainhandle-pid plan)))
+      (let ((good (checkpoint-fixture-step! sess normal batch)))
+        (check-step-scale! sess ost good floor 2)
+        (checkpoint-image! sess good ld path)
+        good))))
+
+;; Exercises both bounds on live CPU/SHM steps and scaler replacement after training, then resumes.
+(def- test-checkpoint-clamps! ((sess rt/RtSession) (dir str)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((dcfg (dl/make-dlrmdatacfg 64 16 8 2 64 2 'f32 3003 t nil))
+         (ld (must "create scaler test loader" (dl/recsys-loader-create! sess dcfg)))
+         (gate2 (gate2-scaler!))
+         (state (checkpoint-fixture-state! sess 0.125 gate2))
+         (tr0 (checkpoint-fixture-trainer state (at state 1) 0 0))
+         (ost (at state 3))
+         (g (must "configure Gate 2 scaler on CPU" (tr/recsys-train-set-loss-scaler! sess tr0 gate2)))
+         (_g (check-step-scale! sess ost g 1024.0 0))
+         (path (sh/path-join dir "scale.safetensors"))
+         (_ld (test-loader-epochs! sess tr0 ld path))
+         (ls (must "initialize bounded scaler" (rm/loss-scaler-init 4.0 4.0 0.5 1 2.0 16.0)))
+         (tr1 (must "set initial bounded scaler" (tr/recsys-train-set-loss-scaler! sess g ls)))
+         (row (must "read scaler test batch" (dl/recsys-loader-next! sess ld)))
+         (batch (car row))
+         (tr2 (checkpoint-fixture-step! sess tr1 batch))
+         (_first (check-step-scale! sess ost tr2 16.0 0))
+         (tr3 (checkpoint-fixture-step! sess tr2 batch))
+         (_limit (check-step-scale! sess ost tr3 16.0 0))
+         (_save (test-failed-save! sess state tr3 (cdr row) dir))
+         (reconfigured (test-overflow-recovery! sess state tr3 batch (cdr row) path))
+         (before (must "before reconfigure" (co/optim-state-dump! sess ost)))
+         (small (must "decimal scale bounds" (rm/loss-scaler-init 0.3 3.0 0.75 3 0.1 0.3)))
+         (after (must "replace scaler after good and skipped steps" (tr/recsys-train-set-loss-scaler!
+                                                                      sess reconfigured small)))
+         (round-down (f32-bits->f64 (fx- (f64->f32-bits 0.3) 1)))
+         (fields (check-step-scale! sess ost after round-down 2))
+         (a (checkpoint-image! sess after (cdr row) path))
+         (state2 (checkpoint-fixture-state! sess 0.25 gate2))
+         (tr-b (checkpoint-fixture-trainer state2 (at state2 1) 0 0))
+         (loaded (must "load reconfigured scaler checkpoint" (tr/recsys-checkpoint-load! sess tr-b ld path))))
+    (check "reconfiguring preserves AdamW step, beta powers and growth tracker"
+           (let ((prev (s/split-ws before)))
+             (and (equal (car prev) (car fields)) (equal (at prev 1) (at fields 1))
+                  (equal (at prev 2) (at fields 2)) (equal (at prev 5) (at fields 5)))))
+    (check-step-scale! sess (at state2 3) (car loaded) round-down 2)
+    (check "reconfigured checkpoint round-trips byte-exactly"
+           (equal a (checkpoint-image! sess (car loaded) (cdr loaded) path)))
+    (must "free scaler test source trainer" (tr/recsys-train-free! sess after))
+    (must "free scaler test destination trainer" (tr/recsys-train-free! sess (car loaded)))
+    (must "free scaler test loader" (dl/recsys-loader-free! sess (cdr loaded)))
+    (check "scale checkpoint 0 handle leaks" (fx= (active-handles! sess) 0))
+    (print "  [OK] Gate 2 scaler setup, independent epochs, bounded growth/backoff and read-only save failures")
+    (print "  [OK] Finite-gradient norm overflow saves, next good step saves, and scaler replacement resumes")
+    t))
+
+;; Relays to a live CPU daemon and injects one selected reply fault.
+(def- checkpoint-relay-loop! ((client i64) (daemon i64) (fault sym)) -> i64 (!io !net !try)
+  (let ((line (unix-read-line-bounded client 65536 30000)))
+    (if (null line)
+      0
+      (let* ((parts (s/split-ws line))
+             (id (at parts 1))
+             (verb (at parts 2))
+             (rep (if (equal verb "SHM_INIT")
+                    (cat "ERR " id " SHM disabled by checkpoint relay")
+                    (progn
+                      (unix-write-bounded daemon (cat (s/rstrip-nl line) "
+") 30000)
+                      (s/rstrip-nl (unix-read-line-bounded daemon 65536 30000)))))
+             (upload (and (s/starts-with verb "UPLOAD_MULTI_INTO") (s/starts-with rep "OK ")))
+             (restore (and (equal verb "OPTIM_STATE_RESTORE") (s/starts-with rep "OK ")))
+             (dump (and (equal verb "OPTIM_STATE_DUMP") (s/starts-with rep "OK ")))
+             (bad-reply (and upload (eq fault 'reply)))
+             (bad-upload-sync (and (equal verb "SYNC") (eq fault 'after-upload)))
+             (read-state (equal verb "OPTIM_STATE_READ"))
+             (bad-read (and read-state (eq fault 'after-restore)))
+             (bad-step (and read-state (eq fault 'wrong-step-next) (s/starts-with rep "OK ")))
+             (bad-dump (and dump (eq fault 'zero-next)))
+             (next (cond ((or bad-reply bad-upload-sync bad-read bad-step bad-dump) 'done)
+                         ((and upload (eq fault 'sync)) 'after-upload)
+                         ((and restore (eq fault 'read)) 'after-restore)
+                         ((and restore (eq fault 'wrong-step)) 'wrong-step-next)
+                         ((and dump (eq fault 'zero-scale)) 'zero-next)
+                         (t fault))))
+        (unix-write-bounded client
+          (cat (cond (bad-reply (cat "OK " id " bad"))
+                     (bad-upload-sync (cat "ERR " id " ERR_TEST_SYNC injected after committed tensor upload"))
+                     (bad-read (cat "ERR " id " ERR_TEST_READ injected after optimizer restore"))
+                     (bad-step (string-join (dump-field (s/split-ws rep) 5 "0") " "))
+                     (bad-dump (string-join (dump-field (s/split-ws rep) 5 "00000000") " "))
+                     (t rep))
+               "
+") 30000)
+        (if (equal verb "SHUTDOWN") 0 (checkpoint-relay-loop! client daemon next))))))
+
+;; Bridges the test socket to the configured CPU daemon until the client shuts it down.
+(def- checkpoint-relay! ((listener i64) (socket str) (fault sym)) -> i64 (!io !net !try)
+  (let* ((client (unix-accept listener))
+         (daemon (unix-connect socket))
+         (rc (checkpoint-relay-loop! client daemon fault)))
+    (unix-close client)
+    (unix-close daemon)
+    rc))
+
+;; Compares the pre-load dump and tensors after each fault, including rollback to an open norm round.
+(def- check-injected-rollback! ((sess rt/RtSession) (dir str) (fault sym) (reason str))
+  -> bool (!io !fs !fs-ro !net !try)
+  (let* ((dcfg (dl/make-dlrmdatacfg 64 16 8 2 64 2 'f32 3003 t nil))
+         (ld0 (must "create rollback loader" (dl/recsys-loader-create! sess dcfg)))
+         (ls (must "initialize rollback scaler" (rm/loss-scaler-init 4.0 2.0 0.5 2 2.0 16.0)))
+         (state (checkpoint-fixture-state! sess 0.25 ls))
+         (tr (checkpoint-fixture-trainer state (at state 1) 0 0))
+         (ld (if (eq fault 'wrong-step)
+               (let* ((plan (checkpoint-fixture-plan! sess 'bad-embedding))
+                      (bad (checkpoint-fixture-trainer (put state 6 plan) (at state 1) 0 0))
+                      (row (must "load rollback batch" (dl/recsys-loader-next! sess ld0))))
+                 (fail-checkpoint-tbe-backward! sess bad (car row) (at state 3))
+                 (must "free rollback fault plan" (rt/rt-plan-free sess (dtf/dlrmtrainhandle-pid plan)))
+                 (cdr row))
+               ld0))
+         (before (live-fixture-bytes! sess state))
+         (dump (must "native dump before injected failure" (co/optim-state-dump! sess (at state 3))))
+         (rr (tr/recsys-checkpoint-load! sess tr ld (sh/path-join dir "live_mid.safetensors")))
+         (msg (str (cdr rr))))
+    (check (cat "injected load failure: " msg)
+           (and (eq (car rr) 'err) (s/starts-with msg "recsys-checkpoint-load!: ") (s/contains msg reason)
+                (not (s/contains msg "rollback failed")) (not (s/contains msg "rollback sync failed"))))
+    (check "optimizer dump and direct tensor bytes unchanged after injected failure"
+           (and (equal dump (must "native dump after injected failure" (co/optim-state-dump! sess (at state 3))))
+                (equal before (live-fixture-bytes! sess state))))
+    (must "free rollback trainer" (tr/recsys-train-free! sess tr))
+    (must "free rollback loader" (dl/recsys-loader-free! sess ld))
+    (check "rollback checkpoint 0 handle leaks" (fx= (active-handles! sess) 0))))
+
+;; Runs a one-shot load fault with live tensors behind a socket relay.
+(def- gate-checkpoint-rollback! ((bin str) (dir str) (fault sym) (reason str))
+  -> bool (!io !fs !fs-ro !net !exec !actors !try)
+  (let* ((ph (proc-spawn (list bin "--backend" "cpu")))
+         (parts (s/split-ws (proc-read-line ph)))
+         (_ready (check "rollback daemon READY" (and (fx= (len parts) 4) (equal (car parts) "READY"))))
+         (socket (sh/path-join dir (cat (str fault) ".sock")))
+         (wrapper (sh/path-join dir "checkpoint-relay"))
+         (script (cat "#!/bin/sh
+printf 'READY %s %s cpu\n' '" socket "' '" (at parts 2) "'
+"))
+         (_wrap (check "write relay launcher" (sh/write-atomic wrapper script 448)))
+         (listener (unix-listen socket))
+         (_relay (spawn checkpoint-relay! (list listener (at parts 1) fault)))
+         (rs (rt/rt-start wrapper "cpu"))
+         (res (if (eq (car rs) 'err)
+                (vec 'err (cdr rs))
+                (let* ((sess (cdr rs))
+                       (test (xa-try (lambda () (check-injected-rollback! sess dir fault reason)))))
+                  (rt/rt-stop sess)
+                  test))))
+    (unix-close listener)
+    (proc-write ph nil)
+    (proc-wait ph)
+    (if (eq (at res 0) 'ok)
+      (progn (print (cat "  [OK] Live checkpoint state preserved after " (str fault) " failure")) t)
+      (error (str (at res 1))))))
+
+;; CPU checkpoint coverage is mandatory, with daemon cleanup even on assertion failure.
+(def- gate-cpu-checkpoint! ((bin str) (dir str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((sess (must "start CPU checkpoint daemon" (rt/rt-start bin "cpu")))
+         (res (xa-try (lambda () (test-live-checkpoint! sess dir) (test-checkpoint-clamps! sess dir)))))
+    (rt/rt-stop sess)
+    (if (eq (at res 0) 'ok) t (error (str (at res 1))))))
+
 ;; Tests mid-epoch checkpoint save -> fresh-session reload -> exact resume parity (<= 1e-6) without manual seek.
 (def- test-checkpoint-resume! ((bin str) (dir str)) -> bool (!io !fs !fs-ro !net !exec !try)
   (let* ((ckpt (sh/path-join dir "dlrm_mid_epoch_ckpt.safetensors"))
-         (bad-ckpt (sh/path-join dir "corrupt.safetensors"))
-         (bad-meta-ckpt (sh/path-join dir "bad_meta.safetensors"))
-         (bigint-epoch-ckpt (sh/path-join dir "bigint_epoch.safetensors"))
-         (_wb (check "write corrupt ckpt" (sh/write-atomic bad-ckpt "not-a-safetensors-file" 384)))
          (tcfg (make-test-train-cfg))
          (train-dcfg (dl/make-dlrmdatacfg 1024 128 16 4 128 2 'f32 3003 t t))
          (eval-dcfg (dl/make-dlrmdatacfg 512 128 16 4 128 2 'f32 4004 nil t))
@@ -767,8 +1501,6 @@
     (rt/rt-stop s-a)
     (if (not (eq (at res-a 0) 'ok)) (error (str (at res-a 1))) nil)
     (verify-safetensors-python! ckpt)
-    (write-bad-meta-ckpt! ckpt bad-meta-ckpt)
-    (write-bigint-epoch-ckpt! ckpt bigint-epoch-ckpt)
     ;; Session B (completely fresh daemon!): load mid-epoch ckpt -> resume directly WITHOUT manual advance-loader-epochs!
     (let* ((va (at res-a 1))
            (s-b (must "start session B" (rt/rt-start bin "cuda")))
@@ -778,15 +1510,13 @@
                  (let* ((tr0 (must "B set scaler" (tr/recsys-train-set-loss-scaler!
                                                     s-b (must "B create trainer" (tr/recsys-train-create! s-b tcfg)) ls-init)))
                         (tld0 (must "B create loader" (dl/recsys-loader-create! s-b train-dcfg)))
-                        (_bad1 (check "reject corrupt ckpt"
-                                      (eq (car (tr/recsys-checkpoint-load! s-b tr0 tld0 bad-ckpt)) 'err)))
-                        (_bad2 (check "reject missing-metadata ckpt"
-                                      (eq (car (tr/recsys-checkpoint-load! s-b tr0 tld0 bad-meta-ckpt)) 'err)))
-                        (_bad3 (check "reject bigint-epoch ckpt cleanly"
-                                      (eq (car (tr/recsys-checkpoint-load! s-b tr0 tld0 bigint-epoch-ckpt)) 'err)))
                         (ldd (must "B load mid-epoch ckpt" (tr/recsys-checkpoint-load! s-b tr0 tld0 ckpt)))
                         (tr-mid (car ldd))
                         (tld-mid (cdr ldd))
+                        (_bytes (check "CUDA mid-epoch re-save is bit exact"
+                                       (equal (read-file ckpt)
+                                              (checkpoint-image! s-b tr-mid tld-mid
+                                                (sh/path-join dir "cuda_restored.safetensors")))))
                         (_cm (check "restored mid-epoch cursor=3 & loader_epoch=1"
                                     (and (fx= (dl/recsysloader-epoch tld-mid) 1)
                                          (fx= (dl/recsysloader-cursor tld-mid) 3)
@@ -917,17 +1647,26 @@
           t)))))
 
 ;; Entry point: runs Gate 1, Gate 2, and Gate 3 with guaranteed xa-try temp-dir cleanup.
-(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+(def main () -> i64 (!io !fs !fs-ro !net !exec !actors !try)
   (let* ((dir (sh/mktemp-dir "alien_cr19_e2e_trainer"))
          (res (xa-try
                 (lambda ()
                   (let ((bin (find-daemon!)))
+                    (check "cached runtime daemon is executable" (and (not (equal bin "")) (sh/exec-p bin)))
                     (gate1-caps! dir)
                     (gate1-metrics!)
                     (gate1-scaler!)
                     (gate1-safetensors!)
                     (gate1-cfg-bounds! bin)
                     (print "[PASS] Gate 1: pure recsys_metrics (--caps none, 0 !dyn, NE, ROC-AUC, LossScaler, .safetensors)")
+                    (gate-cpu-checkpoint! bin dir)
+                    (gate-checkpoint-rollback! bin dir 'sync "ERR_TEST_SYNC injected after committed tensor upload")
+                    (gate-checkpoint-rollback! bin dir 'reply "tensor upload failed: invalid bulk upload handle")
+                    (gate-checkpoint-rollback! bin dir 'read "ERR_TEST_READ injected after optimizer restore")
+                    (gate-checkpoint-rollback! bin dir 'wrong-step
+                                               "restored optimizer state contradicts LossScaler metadata")
+                    (gate-checkpoint-rollback! bin dir 'zero-scale
+                                               "for rollback: malformed optim_state_dump scale")
                     (gate2-cuda! bin dir)
                     (gate3-sanitize! dir bin)
                     t)))))
