@@ -27,8 +27,8 @@
   (defmacro TL6 () `(TAB 524928))
   ;; The same at levels 8 and 9: 256 Ki buckets of two.
   (defmacro TL9 () `(TAB 2097792))
-  ;; Sentinel packed match (length 3, distance 1) indicating no candidate hit.
-  (defmacro NOHIT () `50331649)
+  ;; Sentinel packed match (length 3, distance 0) indicating no candidate hit.
+  (defmacro NOHIT () `(fxshl 3 24))
 
   ;; Level of the tables.
   (defmacro H-LEVEL () `(TAB 0))
@@ -58,6 +58,9 @@
   (defmacro H-ESQ () `(TAB 80))
   ;; Literal write cursor.
   (defmacro H-ELP () `(TAB 84))
+
+  ;; A wrapped epoch whose tables have not been used since the wrap.
+  (defmacro H-WIPE () `(TAB 88))
 
   ;; Read one 32-bit unsigned header field at byte offset `slot`.
   (defmacro hdr (c slot) `(u8-vec-u32-at ,c ,slot))
@@ -142,7 +145,7 @@
     (if (or (fx< r 0) (fx< ip 0) (fx> r (fx- (len s) 160)) (fx> ip (fx- (len s) 160))) (match-tail s ip (fx- ip r) end)
       (match-words s ip r 20 0 (match-loop s (fx+ ip 160) (fx+ r 160) end))))
 
-  ;; Compact 1-word inline match extension that falls back to `match-far`.
+  ;; Three-word inline match extension that falls back to `match-far`.
   (defmacro match-end (c s ip r)
     `(let* ((i# ,ip) (r# ,r)) (match-words ,s i# r# 3 0 (match-far ,s (fx+ i# 24) (fx+ r# 24) (hdr ,c (H-BEND))))))
 
@@ -278,44 +281,48 @@
                                   (take-l4 c3 s ip anchor lim lo ds r1 r2 sq lp dl st e0 (fx+ ds 3))))))))))))
                (t (scan-dense! c1 s (fx+ ip1 (fxshr (fx- ip anchor) 5)) anchor lim lo r1 r2 r3 sq lp dl)))))))))
 
-  ;; ---- Candidate evaluation without calls ----
+  ;; ---- Candidate evaluation ----
 
-  ;; Compares n words from byte k on without a call and returns the match length, at most k + 8 n.
-  (defmacro leaf-words (s ip r n k)
-    (if (fx= n 0) k
+  ;; Compares words from byte k through the first mismatch, or evaluates the continuation.
+  (defmacro leaf-words (s ip r n k next)
+    (if (fx= n 0) next
       `(let ((x# (u64-xor (bytes-u64-at ,s (fx+ ,ip ,k)) (bytes-u64-at ,s (fx+ ,r ,k)))))
-         (if (not (u64= x# 0)) (fx+ ,k (ctz-byte x#)) (leaf-words ,s ,ip ,r ,(fx- n 1) ,(fx+ k 8))))))
+         (if (not (u64= x# 0)) (fx+ ,k (ctz-byte x#))
+           (leaf-words ,s ,ip ,r ,(fx- n 1) ,(fx+ k 8) ,next)))))
 
-  ;; Length up to 64 of a match whose first 8 bytes are known to agree. A lower limit would make long matches look
-  ;; equal, and the search could not prefer the longest.
-  (defmacro leaf-ml (s ip r) `(leaf-words ,s ,ip ,r 7 8))
+  ;; Extends a match that has already cleared the first 24 bytes.
+  (def- leaf-long ((s str) (ip i64) (r i64)) -> i64
+    (leaf-words s ip r 5 24 64))
+
+  ;; Length up to 64 of a match whose first 8 bytes agree.
+  (defmacro leaf-ml (s ip r) `(leaf-words ,s ,ip ,r 2 8 (leaf-long ,s ,ip ,r)))
 
   ;; Length up to 64 of the match with position r.
-  (defmacro leaf-rep (s ip r)
-    `(let ((x0# (u64-xor (bytes-u64-at ,s ,ip) (bytes-u64-at ,s ,r))))
+  (defmacro leaf-rep (s ip r w)
+    `(let ((x0# (u64-xor ,w (bytes-u64-at ,s ,r))))
        (if (u64= x0# 0) (leaf-ml ,s ,ip ,r) (ctz-byte x0#))))
 
-  ;; Better of `cur` and an eight-byte hash candidate at distance d. A longer distance must pay for its offset bits.
-  (defmacro eval-l8 (s ip w mx d cur)
-    `(if (not (dist-ok? ,d ,mx)) ,cur
-       (let* ((df# (dist-fx ,d)) (r# (fx- ,ip df#)))
-         (if (not (u64= (bytes-u64-at ,s r#) ,w)) ,cur
-           (let* ((ml# (leaf-ml ,s ,ip r#)) (bml# (fxshr ,cur 24)))
-             (if (or (fx= bml# 3)
-                     (fx> (fxshl (fx- ml# bml#) 2) (fx- (lg2 df#) (lg2 (fxand ,cur 16777215)))))
-               (pack-match ml# df#) ,cur))))))
+  ;; True when the first candidate reached the comparison limit.
+  (defmacro full-match? (m) `(fx>= ,m (fxshl 64 24)))
 
-  ;; The same for a five-byte hash candidate, which may match only four bytes.
-  (defmacro eval-s5 (s ip w w4 mx d cur)
+  ;; Keeps the candidate with the higher score. Distance zero marks an empty probe.
+  (defmacro choose-match (ml d cur)
+    `(let ((len# ,ml) (bml# (fxshr ,cur 24)) (bd# (fxand ,cur 16777215)))
+       (if (or (fx= bd# 0)
+               (fx> (fxshl (fx- len# bml#) 2) (fx- (lg2 ,d) (lg2 bd#))))
+         (pack-match len# ,d) ,cur)))
+
+  ;; Better of the current match and an eight- or five-byte hash candidate. A distance already selected gives
+  ;; the same match if it appears in another bucket.
+  (defmacro eval-candidate (short s ip w mx d cur)
     `(if (not (dist-ok? ,d ,mx)) ,cur
-       (let* ((df# (dist-fx ,d)) (r# (fx- ,ip df#)))
-         (if (not (fx= (bytes-u32-at ,s r#) ,w4)) ,cur
-           (let* ((x# (u64-xor (bytes-u64-at ,s r#) ,w))
-                  (ml# (if (u64= x# 0) (leaf-ml ,s ,ip r#) (ctz-byte x#)))
-                  (bml# (fxshr ,cur 24)))
-             (if (or (fx= bml# 3)
-                     (fx> (fxshl (fx- ml# bml#) 2) (fx- (lg2 df#) (lg2 (fxand ,cur 16777215)))))
-               (pack-match ml# df#) ,cur))))))
+       (let* ((df# (dist-fx ,d)) (r# (fx- ,ip df#))
+              (x# (u64-xor (bytes-u64-at ,s r#) ,w)))
+         (if (or (not (u64= ,(if short `(u64-and x# 4294967295) `x#) 0))
+                 (fx= df# (fxand ,cur 16777215))) ,cur
+           (choose-match ,(if short `(if (u64= x# 0) (leaf-ml ,s ,ip r#) (ctz-byte x#))
+                            `(leaf-ml ,s ,ip r#))
+                         df# ,cur)))))
 
   ;; ---- Level 5 ----
 
@@ -325,18 +332,17 @@
             ((a1# !u8-vec) (u8-vec-set-u32 ,c (l1-5-slot hl#) (entry-fx (entry hl# cu#)))))
        (u64-ins2 a1# (s2-5-slot hs#) (entry hs# cu#))))
 
-  ;; Lookahead at level 5. Like the other lookaheads it calls nothing, so the scanner keeps its registers across the
-  ;; call.
+  ;; Read-only lookahead at level 5.
   (def- peek-l5 ((c &u8-vec) (s str) (p i64) (lo i64) (dl i64) (r1 i64)) -> i64
     (let* ((w (bytes-u64-at s p)) (w4 (u64-fx w 4294967295)) (q1 (fx- p r1)))
       (if (and (fx>= q1 lo) (fx= (bytes-u32-at s q1) w4))
-        (pack-match (leaf-rep s p q1) 16777212)
+        (pack-match (leaf-rep s p q1 w) 16777212)
         (let* ((cu (fx+ p dl)) (hl (hash8 w)) (vl (entry hl cu)) (mx (fx- p lo))
-               (p0 (eval-l8 s p w mx (entry-dist vl (hdr c (l1-5-slot hl))) (NOHIT))))
+               (p0 (eval-candidate nil s p w mx (entry-dist vl (hdr c (l1-5-slot hl))) (NOHIT))))
           (if (fx>= (fxshr p0 24) 16) p0
             (let* ((hs (hash5 w)) (vs (entry hs cu)) (us (u8-vec-u64-at c (s2-5-slot hs)))
-                   (p1 (eval-s5 s p w w4 mx (entry-dist vs us) p0)))
-              (if (fx>= (fxshr p1 24) 64) p1 (eval-s5 s p w w4 mx (entry-dist vs (u64-shr us 32)) p1))))))))
+                   (p1 (eval-candidate t s p w mx (entry-dist vs us) p0)))
+              (if (full-match? p1) p1 (eval-candidate t s p w mx (entry-dist vs (u64-shr us 32)) p1))))))))
 
   ;; Emits the chosen match at level 5, grown in both directions, indexes up to 2 positions of it and resumes the scan.
   (defmacro commit-l5-inline (c s st ip0 ml0 d anchor lim lo r1 r23 sqlp dl)
@@ -371,7 +377,7 @@
                   ((c2 !u8-vec) (if (fx< (fx+ ip 1) x) (ins-l5 c1 s (fx- x 1) dl) c1)))
              (scan-l5! c2 s e e lim lo r2 (fxor r1 (fxshl (fxshr r23 24) 24)) (fx+ sqlp 8) dl)))
           ((and (fx> ip anchor) (rep4? s ip w4 r1 lo))
-           (let* ((ml0 (leaf-rep s ip (fx- ip r1))))
+           (let* ((ml0 (leaf-rep s ip (fx- ip r1) w)))
              (if (or (fx>= ml0 12) (fx>= ip lim))
                (let* ((ml (if (fx= ml0 64) (ext-long c s ip r1) ml0)) (e (fx+ ip ml)) (ll (fx- ip anchor))
                       ((c1 !u8-vec) (emit c s anchor ip e (fxshr sqlp 24) (fxand sqlp 16777215) 1))
@@ -393,10 +399,10 @@
                   ((c0 !u8-vec) (u8-vec-set-u32 c ol (entry-fx vl)))
                   ((c1 !u8-vec) (u8-vec-set-u64 c0 os (u64-or vs (u64-shl us 32))))
                   (mx (fx- ip lo))
-                  (p0 (eval-l8 s ip w mx (entry-dist vl l0) (NOHIT)))
+                  (p0 (eval-candidate nil s ip w mx (entry-dist vl l0) (NOHIT)))
                   (f (if (fx>= (fxshr p0 24) 16) p0
-                       (let ((p1 (eval-s5 s ip w w4 mx (entry-dist vs us) p0)))
-                         (if (fx>= (fxshr p1 24) 64) p1 (eval-s5 s ip w w4 mx (entry-dist vs (u64-shr us 32)) p1))))))
+                       (let ((p1 (eval-candidate t s ip w mx (entry-dist vs us) p0)))
+                         (if (full-match? p1) p1 (eval-candidate t s ip w mx (entry-dist vs (u64-shr us 32)) p1))))))
              (if (fx= f (NOHIT))
                (scan-l5! c1 s (fx+ ip (fx+ 1 (fxshr (fx- ip anchor) 5))) anchor lim lo r1 r23 sqlp dl)
                (let* ((ml0 (fxshr f 24)) (d0 (fxand f 16777215)) (sc0 (score ml0 d0)))
@@ -405,7 +411,7 @@
                    (let* ((ip1 (fx+ ip 1)) (q1r (fx- ip1 r1))
                           (win (cond
                                  ((and (fx< ip lim) (fx>= q1r lo) (fx= (bytes-u32-at s q1r) (bytes-u32-at s ip1)))
-                                  (let ((rml (leaf-rep s ip1 q1r)))
+                                  (let ((rml (leaf-rep s ip1 q1r (bytes-u64-at s ip1))))
                                     (if (fx> (fxshl rml 4) (fx+ sc0 16))
                                       (fxor 274877906944 (pack-match rml 16777212))
                                       (fxor 0 f))))
@@ -420,20 +426,20 @@
 
   ;; ---- Lookahead shared by levels 6 to 9 ----
 
-  ;; Best match at p, or the one at the newest repeat offset, without changing the tables or calling a function.
+  ;; Best table match at p, or the match at the newest repeat offset, without changing the tables.
   (defmacro peek-body (lslot sslot four c s p lo dl r1)
     `(let* ((w (bytes-u64-at ,s ,p)) (w4 (u64-fx w 4294967295)) (q1 (fx- ,p ,r1)))
       (if (and (fx>= q1 ,lo) (fx= (bytes-u32-at ,s q1) w4))
-        (pack-match (leaf-rep ,s ,p q1) 16777212)
+        (pack-match (leaf-rep ,s ,p q1 w) 16777212)
         (let* ((cu (fx+ ,p ,dl)) (hl (hash8 w)) (vl (entry hl cu)) (mx (fx- ,p ,lo))
                (ul (u8-vec-u64-at ,c (,lslot hl)))
-               (q0 (eval-l8 ,s ,p w mx (entry-dist vl ul) (NOHIT)))
-               (qa (if (fx>= (fxshr q0 24) 64) q0 (eval-l8 ,s ,p w mx (entry-dist vl (u64-shr ul 32)) q0)))
+               (q0 (eval-candidate nil ,s ,p w mx (entry-dist vl ul) (NOHIT)))
+               (qa (if (full-match? q0) q0 (eval-candidate nil ,s ,p w mx (entry-dist vl (u64-shr ul 32)) q0)))
                (q1 ,(if four `(let ((um (u8-vec-u64-at ,c (fx+ (,lslot hl) 8)))) (eval-more ,s ,p w mx vl um qa)) `qa)))
-          (if (fx>= (fxshr q1 24) 64) q1
+          (if (full-match? q1) q1
             (let* ((hs (hash5 w)) (vs (entry hs cu)) (us (u8-vec-u64-at ,c (,sslot hs)))
-                   (q2 (eval-s5 ,s ,p w w4 mx (entry-dist vs us) q1)))
-              (if (fx>= (fxshr q2 24) 64) q2 (eval-s5 ,s ,p w w4 mx (entry-dist vs (u64-shr us 32)) q2))))))))
+                   (q2 (eval-candidate t ,s ,p w mx (entry-dist vs us) q1)))
+              (if (full-match? q2) q2 (eval-candidate t ,s ,p w mx (entry-dist vs (u64-shr us 32)) q2))))))))
 
   ;; ---- Levels 6 and 7 ----
 
@@ -483,7 +489,7 @@
                   ((c3 !u8-vec) (if (fx< (fx+ ip 2) x) (ins-l6 c2 s (fx- x 1) dl) c2)))
              (scan-l6! c3 s e e lim lo r2 (fxor r1 (fxshl (fxshr r23 24) 24)) (fx+ sqlp 8) dl)))
           ((and (fx> ip anchor) (rep4? s ip w4 r1 lo))
-           (let* ((ml0 (leaf-rep s ip (fx- ip r1))))
+           (let* ((ml0 (leaf-rep s ip (fx- ip r1) w)))
              (if (or (fx>= ml0 24) (fx>= ip lim))
                (let* ((ml (if (fx= ml0 64) (ext-long c s ip r1) ml0)) (e (fx+ ip ml)) (ll (fx- ip anchor))
                       ((c1 !u8-vec) (emit c s anchor ip e (fxshr sqlp 24) (fxand sqlp 16777215) 1))
@@ -506,11 +512,11 @@
                   ((c0 !u8-vec) (u8-vec-set-u64 c ol (u64-or vl (u64-shl ul 32))))
                   ((c1 !u8-vec) (u8-vec-set-u64 c0 os (u64-or vs (u64-shl us 32))))
                   (mx (fx- ip lo))
-                  (q0 (eval-l8 s ip w mx (entry-dist vl ul) (NOHIT)))
-                  (q1 (if (fx>= (fxshr q0 24) 64) q0 (eval-l8 s ip w mx (entry-dist vl (u64-shr ul 32)) q0)))
-                  (f (if (fx>= (fxshr q1 24) 64) q1
-                       (let ((q2 (eval-s5 s ip w w4 mx (entry-dist vs us) q1)))
-                         (if (fx>= (fxshr q2 24) 64) q2 (eval-s5 s ip w w4 mx (entry-dist vs (u64-shr us 32)) q2))))))
+                  (q0 (eval-candidate nil s ip w mx (entry-dist vl ul) (NOHIT)))
+                  (q1 (if (full-match? q0) q0 (eval-candidate nil s ip w mx (entry-dist vl (u64-shr ul 32)) q0)))
+                  (f (if (full-match? q1) q1
+                       (let ((q2 (eval-candidate t s ip w mx (entry-dist vs us) q1)))
+                         (if (full-match? q2) q2 (eval-candidate t s ip w mx (entry-dist vs (u64-shr us 32)) q2))))))
              (if (fx= f (NOHIT))
                (scan-l6! c1 s (fx+ ip (fx+ 1 (fxshr (fx- ip anchor) 5))) anchor lim lo r1 r23 sqlp dl)
                (let* ((ml0 (fxshr f 24)) (d0 (fxand f 16777215)) (sc0 (score ml0 d0)))
@@ -519,7 +525,7 @@
                    (let* ((ip1 (fx+ ip 1)) (q1r (fx- ip1 r1))
                           (win (cond
                                  ((and (fx< ip lim) (fx>= q1r lo) (fx= (bytes-u32-at s q1r) (bytes-u32-at s ip1)))
-                                  (let ((rml (leaf-rep s ip1 q1r)))
+                                  (let ((rml (leaf-rep s ip1 q1r (bytes-u64-at s ip1))))
                                     (if (fx> (fxshl rml 4) (fx+ sc0 16))
                                       (fxor 274877906944 (pack-match rml 16777212))
                                       (fxor 0 f))))
@@ -556,16 +562,21 @@
 
   ;; Best of `q` and the two older candidates in word um of a bucket of four.
   (defmacro eval-more (s ip w mx vl um q)
-    `(let ((qb# (if (fx>= (fxshr ,q 24) 64) ,q (eval-l8 ,s ,ip ,w ,mx (entry-dist ,vl ,um) ,q))))
-       (if (fx>= (fxshr qb# 24) 64) qb# (eval-l8 ,s ,ip ,w ,mx (entry-dist ,vl (u64-shr ,um 32)) qb#))))
+    `(let ((qb# (if (full-match? ,q) ,q (eval-candidate nil ,s ,ip ,w ,mx (entry-dist ,vl ,um) ,q))))
+       (if (full-match? qb#) qb# (eval-candidate nil ,s ,ip ,w ,mx (entry-dist ,vl (u64-shr ,um 32)) qb#))))
 
-  ;; Indexes the first 24 and last 8 positions of [p, x), or all of a short span. `four` is 1 for buckets of four.
-  (def- ins-span! ((c !u8-vec) (s str) (p i64) (x i64) (dl i64) (four i64)) -> !u8-vec
-    (if (fx<= (fx- x p) 32) (ins-all! c s p x dl four) (ins-all! (ins-all! c s p (fx+ p 24) dl four) s (fx- x 8) x dl four)))
+  ;; Indexes the first 24 and last 8 positions of [p, x), or every position of a short span.
+  (defmacro ins-span (insert c s p x dl)
+    `(if (fx<= (fx- ,x ,p) 32) (,insert ,c ,s ,p ,x ,dl)
+       (,insert (,insert ,c ,s ,p (fx+ ,p 24) ,dl) ,s (fx- ,x 8) ,x ,dl)))
 
-  ;; Indexes positions [p, x).
-  (def- ins-all! ((c !u8-vec) (s str) (p i64) (x i64) (dl i64) (four i64)) -> !u8-vec
-    (if (fx>= p x) c (ins-all! (if (fx= four 1) (deep-ins t c s p dl) (deep-ins nil c s p dl)) s (fx+ p 1) x dl four)))
+  ;; Indexes positions [p, x) in buckets of two.
+  (def- ins-all-l10! ((c !u8-vec) (s str) (p i64) (x i64) (dl i64)) -> !u8-vec
+    (if (fx>= p x) c (ins-all-l10! (deep-ins nil c s p dl) s (fx+ p 1) x dl)))
+
+  ;; Indexes positions [p, x) in buckets of four.
+  (def- ins-all-l12! ((c !u8-vec) (s str) (p i64) (x i64) (dl i64)) -> !u8-vec
+    (if (fx>= p x) c (ins-all-l12! (deep-ins t c s p dl) s (fx+ p 1) x dl)))
 
   ;; Lookahead at levels 8 to 11.
   (def- peek-l9 ((c &u8-vec) (s str) (p i64) (lo i64) (dl i64) (r1 i64)) -> i64 (peek-body l2-9-slot s2-9-slot nil c s p lo dl r1))
@@ -586,7 +597,7 @@
             (x# (if (fx> e# ,lim) (fx+ ,lim 1) e#))
             (p0# (if (fx> st2# ,ip0) st2# (fx+ st2# 1)))
             (p1# (fx+ p0# 1)) (p2# (fx+ p0# 2)) (p4# (fx+ p0# 4)) (q1# (fx- x# 1))
-            ((e6# !u8-vec) ,(if span `(ins-span! e1# ,s p0# x# ,dl ,(if four 1 0))
+            ((e6# !u8-vec) ,(if span `(ins-span ,(if four `ins-all-l12! `ins-all-l10!) e1# ,s p0# x# ,dl)
                              `(let* (((e2# !u8-vec) (if (fx< p0# x#) (deep-ins ,four e1# ,s p0# ,dl) e1#)) ((e3# !u8-vec) (if (fx< p1# x#) (deep-ins ,four e2# ,s p1# ,dl) e2#))
                                      ((e4# !u8-vec) (if (fx< p2# x#) (deep-ins ,four e3# ,s p2# ,dl) e3#)) ((e5# !u8-vec) (if (fx< p4# x#) (deep-ins ,four e4# ,s p4# ,dl) e4#)))
                                 (if (and (fx> q1# p4#) (fx< q1# x#)) (deep-ins ,four e5# ,s q1# ,dl) e5#))))
@@ -608,7 +619,7 @@
                   ((c3 !u8-vec) (if (fx< (fx+ ip 2) x) (deep-ins ,four c2 s (fx- x 1) dl) c2)))
              (,self c3 s e e lim lo r2 (fxor r1 (fxshl (fxshr r23 24) 24)) (fx+ sqlp 8) dl)))
           ((and (fx> ip anchor) (rep4? s ip w4 r1 lo))
-           (let* ((ml0 (leaf-rep s ip (fx- ip r1))))
+           (let* ((ml0 (leaf-rep s ip (fx- ip r1) w)))
              (if (or (fx>= ml0 32) (fx>= ip lim))
                (let* ((ml (if (fx= ml0 64) (ext-long c s ip r1) ml0)) (e (fx+ ip ml)) (ll (fx- ip anchor))
                       ((c1 !u8-vec) (emit c s anchor ip e (fxshr sqlp 24) (fxand sqlp 16777215) 1))
@@ -631,12 +642,12 @@
                   ((c0 !u8-vec) ,(if four `(ins4 c ol vl ul um) `(u8-vec-set-u64 c ol (u64-or vl (u64-shl ul 32)))))
                   ((c1 !u8-vec) (u8-vec-set-u64 c0 os (u64-or vs (u64-shl us 32))))
                   (mx (fx- ip lo))
-                  (q0 (eval-l8 s ip w mx (entry-dist vl ul) (NOHIT)))
-                  (qa (if (fx>= (fxshr q0 24) 64) q0 (eval-l8 s ip w mx (entry-dist vl (u64-shr ul 32)) q0)))
+                  (q0 (eval-candidate nil s ip w mx (entry-dist vl ul) (NOHIT)))
+                  (qa (if (full-match? q0) q0 (eval-candidate nil s ip w mx (entry-dist vl (u64-shr ul 32)) q0)))
                   (q1 ,(if four `(eval-more s ip w mx vl um qa) `qa))
-                  (f (if (fx>= (fxshr q1 24) 64) q1
-                       (let ((q2 (eval-s5 s ip w w4 mx (entry-dist vs us) q1)))
-                         (if (fx>= (fxshr q2 24) 64) q2 (eval-s5 s ip w w4 mx (entry-dist vs (u64-shr us 32)) q2))))))
+                  (f (if (full-match? q1) q1
+                       (let ((q2 (eval-candidate t s ip w mx (entry-dist vs us) q1)))
+                         (if (full-match? q2) q2 (eval-candidate t s ip w mx (entry-dist vs (u64-shr us 32)) q2))))))
              (if (fx= f (NOHIT))
                (,self c1 s (fx+ ip (fx+ 1 (fxshr (fx- ip anchor) 6))) anchor lim lo r1 r23 sqlp dl)
                (let* ((ml0 (fxshr f 24)) (d0 (fxand f 16777215)) (sc0 (score ml0 d0)))
@@ -645,7 +656,7 @@
                    (let* ((ip1 (fx+ ip 1)) (q1r (fx- ip1 r1))
                           (win (cond
                                  ((and (fx< ip lim) (fx>= q1r lo) (fx= (bytes-u32-at s q1r) (bytes-u32-at s ip1)))
-                                  (let ((rml (leaf-rep s ip1 q1r)))
+                                  (let ((rml (leaf-rep s ip1 q1r (bytes-u64-at s ip1))))
                                     (if (fx> (fxshl rml 4) (fx+ sc0 16))
                                       (fxor 274877906944 (pack-match rml 16777212))
                                       (fxor 0 f))))
@@ -792,11 +803,16 @@
   (def- wipe! ((c !u8-vec)) -> !u8-vec
     (let ((n (lazy-tab-bytes (hdr c (H-LEVEL)) 0))) (u8-vec-fill c (TS) (fx- (fx+ (ctx/tab-base) n) (TS)) 0)))
 
-  ;; Prepares for the frame s[lo..lo+n): resets the repeat offsets and retires earlier table entries by raising
-  ;; the epoch base. Clears the tables only when positions would pass 2^24, so results never depend on earlier frames.
+  ;; Clears entries from a wrapped epoch before the first lazy scan. A frame parsed entirely by the level 3
+  ;; scanner never needs the lazy tables.
+  (def- ensure-tables! ((c !u8-vec)) -> !u8-vec
+    (if (fx= (hdr c (H-WIPE)) 0) c (u8-vec-set-u32 (wipe! c) (H-WIPE) 0)))
+
+  ;; Resets the repeats and retires earlier entries by raising the epoch base. If the 24-bit base wraps,
+  ;; remember to clear the tables before their next use, even if that is in a later frame.
   (def lazy-begin-frame! ((c0 !u8-vec) (lo i64) (n i64)) -> !u8-vec
     (let* (((c !u8-vec) (fast/fast-begin-frame! c0 lo n)) (base (hdr c (H-BASE))) (wipe (fx> (fx+ base n) 16777215)) (b0 (if wipe 1 base))
-           ((c1 !u8-vec) (if wipe (wipe! c) c))
+           ((c1 !u8-vec) (if wipe (u8-vec-set-u32 c (H-WIPE) 1) c))
            ;; H-CUR holds the base of the current frame, and H-BASE that of the next.
            ((c2 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 c1 (H-CUR) b0) (H-BASE) (fx+ b0 n)))
            ((c3 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 c2 (H-NSEQ) 0) (H-NLIT) 131073)))
@@ -812,15 +828,16 @@
              (win (hdr c (H-WIN))) (lo (if (fx> (fx- bend win) fstart) (fx- bend win) fstart))
              (dl (fx- (hdr c (H-CUR)) fstart)) (l1 (fx- bend 20)) (l2 (fx- fend 80)) (lim (if (fx< l1 l2) l1 l2))
              ((c1 !u8-vec) (set-reps! (u8-vec-set-u32 c (H-BEND) bend) (H-OLD) r1 r2 r3)))
-        (if (or (fx<= n 512) (fx< lim pos)) (scan-tail! c1 s pos pos lo r1 r2 r3 (SEQ) (LIT) dl)
+        (if (or (fx<= n 512) (fx< lim pos)) (scan-tail! (ensure-tables! c1) s pos pos lo r1 r2 r3 (SEQ) (LIT) dl)
           (let* (((c2 !u8-vec) (pick-scanner! c1 s pos n)) (lv (hdr c2 (H-LEVEL))) (r23 (fxor r2 (fxshl r3 24))) (sqlp (fxor (SEQ) (fxshl (LIT) 24))))
             (if (fx= (hdr c2 (H-MODE)) 1) (lend-block! c2 s fstart fend pos bend r1 r2 r3)
-              (let (((c3 !u8-vec) (cond ((fx= lv 4) (scan-dense! c2 s pos pos lim lo r1 r2 r3 (SEQ) (LIT) dl))
-                                        ((fx= lv 5) (scan-l5! c2 s pos pos lim lo r1 r23 sqlp dl))
-                                        ((fx<= lv 7) (scan-l6! c2 s pos pos lim lo r1 r23 sqlp dl))
-                                        ((fx<= lv 9) (scan-l9! c2 s pos pos lim lo r1 r23 sqlp dl))
-                                        ((fx<= lv 11) (scan-l10! c2 s pos pos lim lo r1 r23 sqlp dl))
-                                        (t (scan-l12! c2 s pos pos lim lo r1 r23 sqlp dl)))))
+              (let* (((ready !u8-vec) (ensure-tables! c2))
+                     ((c3 !u8-vec) (cond ((fx= lv 4) (scan-dense! ready s pos pos lim lo r1 r2 r3 (SEQ) (LIT) dl))
+                                        ((fx= lv 5) (scan-l5! ready s pos pos lim lo r1 r23 sqlp dl))
+                                        ((fx<= lv 7) (scan-l6! ready s pos pos lim lo r1 r23 sqlp dl))
+                                        ((fx<= lv 9) (scan-l9! ready s pos pos lim lo r1 r23 sqlp dl))
+                                        ((fx<= lv 11) (scan-l10! ready s pos pos lim lo r1 r23 sqlp dl))
+                                        (t (scan-l12! ready s pos pos lim lo r1 r23 sqlp dl)))))
                 (leave-block! c3 s lo dl))))))))
 
   ;; Restores the repeat offsets from before the last block. Call it when that block is stored raw or RLE, because the

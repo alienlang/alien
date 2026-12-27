@@ -116,6 +116,14 @@
                 (let (((c5 !u8-vec) (ctx/cctx-set-op! (block-header! c4 op last 2 size) e)))
                   (if (fx= kind (kind-fresh)) (h/huff-commit-tree! c5 k) c5)))))))))
 
-  ;; Falls back to a raw block and clears cctx-end.
+  ;; Falls back to a raw block and clears cctx-end. When the parse found only literals, they are already contiguous
+  ;; in the context, so the raw payload can use the same-vector bulk copy.
   (def- reject! ((c !u8-vec) (s str) (pos i64) (end i64) (last i64)) -> !u8-vec
-    (u8-vec-set-u32 (emit-raw! (f/fse-enc-reset! c) s pos end last) (ctx/slot-end) 0)))
+    (let* ((n (fx- end pos)) (whole (and (fx= (ctx/cctx-nseq c) 0) (fx= (ctx/cctx-lit-len c) n)))
+           ((c1 !u8-vec) (f/fse-enc-reset! c))
+           ((c2 !u8-vec)
+            (if whole
+              (let* ((op (ctx/cctx-op c1)) (p (fx+ op 3)) ((raw !u8-vec) (block-header! c1 op last 0 n)))
+                (ctx/cctx-set-op! (u8-vec-copy raw p raw (ctx/lit-base) n) (fx+ p n)))
+              (emit-raw! c1 s pos end last))))
+      (u8-vec-set-u32 c2 (ctx/slot-end) 0))))
