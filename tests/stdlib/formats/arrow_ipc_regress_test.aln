@@ -2966,6 +2966,114 @@
                     (equal (z4/decompress-bucket-flat (list sp32 sp-ck-ok)) (cat p32 p16)))))
     (and ok-a ok-b ok-c)))
 
+;; Builds 32-bit offsets for rows entries of fixed width stride plus one optional tail entry of tail-len bytes.
+(def- mk-stride-offs ((i i64) (rows i64) (stride i64) (tail-len i64) (sb !strbuf)) -> str
+  (if (fx> i rows)
+    (strbuf-to-str (if (fx> tail-len 0) (strbuf-push-u32! sb (fx+ (fx* rows stride) tail-len)) sb))
+    (mk-stride-offs (fx+ i 1) rows stride tail-len (strbuf-push-u32! sb (fx* i stride)))))
+
+;; Builds a TUtf8 array of rows copies of chunk (plus optional tail-entry) inside a shared backing string with tail > span.
+(def- mk-shared-utf8-col ((chunk str) (rows i64) (tail-entry str)) -> m/Array
+  (let* ((clen (len chunk)) (tlen (len tail-entry))
+         (body0 (th/rep-strbuf chunk rows (strbuf-new (fx* rows clen))))
+         (body (if (fx> tlen 0) (cat body0 tail-entry) body0))
+         (span (len body))
+         (pad (bytes-from-tvec (u8-vec-make (fx+ span 4096) 65) 0 (fx+ span 4096)))
+         (backing (cat "HDR01234" body pad))
+         (tot-rows (if (fx> tlen 0) (fx+ rows 1) rows))
+         (offs (mk-stride-offs 0 rows clen tlen (strbuf-new (fx* (fx+ tot-rows 1) 4)))))
+    (m/make-array (m/TUtf8) tot-rows 0 (m/empty-buf) (m/make-buf offs 0 (len offs))
+                  (m/make-buf backing 8 span) (vec) nil)))
+
+;; Verifies H1 shared-backing UTF-8 validation (tail > span >= 4096) across clean ASCII, >8 sparse specials,
+;; realistic UTF-8 JSON/TSV, and hostile interleaved (64 quotes + 2-byte UTF-8) * N, plus invalid byte rejection.
+(def- r5-h1-utf8-shared-check? () -> bool
+  (let* ((e-ac (bytes-of (list 195 169) (strbuf-new 2)))
+         (u-um (bytes-of (list 195 188) (strbuf-new 2)))
+         (bad-ff (bytes-of (list 97 255) (strbuf-new 2)))
+         (bad-ov (bytes-of (list 192 175) (strbuf-new 2)))
+         ;; 1. Clean ASCII (0 specials -> single SIMD call) and sparse specials (>= 512B apart, > 8 budget -> SWAR fallback).
+         (a-clean (mk-shared-utf8-col "alpha1234567890_beta1234567890__" 256 ""))
+         (sp513 (cat (bytes-from-tvec (u8-vec-make 512 97) 0 512) "\""))
+         (a-sp-ok (mk-shared-utf8-col sp513 12 ""))
+         (a-sp-bad (mk-shared-utf8-col sp513 12 bad-ff))
+         ;; 2. Realistic UTF-8 JSON/TSV (tabs, quotes, newlines + UTF-8 runes) valid and invalid trailing byte.
+         (tsv-row (cat "{\"id\":123,\"name\":\"caf" e-ac "\"}\t\"M" u-um "nchen\"\n"))
+         (a-tsv-ok (mk-shared-utf8-col tsv-row 256 ""))
+         (a-tsv-bad (mk-shared-utf8-col tsv-row 256 bad-ff))
+         ;; 3. Hostile valid (64 quotes + 2-byte UTF-8) * 512 and invalid trailing overlong sequence.
+         (q64-utf8 (cat (th/rep-strbuf "\"" 64 (strbuf-new 64)) e-ac))
+         (a-host-ok (mk-shared-utf8-col q64-utf8 512 ""))
+         (a-host-bad (mk-shared-utf8-col q64-utf8 512 bad-ov))
+         ;; 4. Straddling 2-byte UTF-8 across entry boundary after hostile prefix must be rejected.
+         (p-body (cat (th/rep-strbuf q64-utf8 128 (strbuf-new (fx* 128 66))) e-ac))
+         (p-span (len p-body))
+         (p-back (cat "HDR01234" p-body (bytes-from-tvec (u8-vec-make (fx+ p-span 4096) 65) 0 (fx+ p-span 4096))))
+         (p-off0 (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-new 16) 0) (fx* 128 66)) (fx+ (fx* 128 66) 1)))
+         (p-offs (strbuf-to-str (strbuf-push-u32! p-off0 p-span)))
+         (a-strad (m/make-array (m/TUtf8) 3 0 (m/empty-buf) (m/make-buf p-offs 0 16) (m/make-buf p-back 8 p-span) (vec) nil)))
+    (and (r/ok-p (rd/validate-array-full a-clean))
+         (r/ok-p (rd/validate-array-full a-sp-ok))
+         (r/err-p (rd/validate-array-full a-sp-bad))
+         (r/ok-p (rd/validate-array-full a-tsv-ok))
+         (r/err-p (rd/validate-array-full a-tsv-bad))
+         (r/ok-p (rd/validate-array-full a-host-ok))
+         (r/err-p (rd/validate-array-full a-host-bad))
+         (r/err-p (rd/validate-array-full a-strad)))))
+
+;; True when any string in ps has exact length target-len.
+(def- has-part-len? ((ps (list str)) (target-len i64)) -> bool
+  (and (pairp ps) (or (fx= (len (car ps)) target-len) (has-part-len? (cdr ps) target-len))))
+
+;; Verifies M1 unbalanced writes: an oversized non-whole slice (> 4 MiB) plus small slices in both the serial
+;; emit regime (< 8 MiB small slices) and the parallel pmap-vec regime (>= 8 MiB small slices + whole string).
+(def- r5-m1-unbalanced-write-check? () -> bool
+  (let* ((sc (w/schema (list (w/field "x" (m/TInt 64 t) nil nil)) nil))
+         (o (w/make-options -1 8 nil 67108864))
+         (big-sz 5242880)
+         (big-rows (fx/ big-sz 8))
+         (big-src (bytes-from-tvec (u8-vec-make (fx+ big-sz 16) 65) 0 (fx+ big-sz 16)))
+         (a-big (m/make-array (m/TInt 64 t) big-rows 0 (m/empty-buf) (m/make-buf big-src 8 big-sz) (m/empty-buf) (vec) nil))
+         ;; Regime 1: 5 MiB oversized non-whole slice + 4x 256 KiB non-whole slices (< 8 MiB -> serial emit).
+         (sm-sz 262144)
+         (sm-rows (fx/ sm-sz 8))
+         (sm-src (bytes-from-tvec (u8-vec-make (fx+ sm-sz 16) 66) 0 (fx+ sm-sz 16)))
+         (a-sm (m/make-array (m/TInt 64 t) sm-rows 0 (m/empty-buf) (m/make-buf sm-src 8 sm-sz) (m/empty-buf) (vec) nil))
+         (bs1 (list (w/batch big-rows (list a-big)) (w/batch sm-rows (list a-sm)) (w/batch sm-rows (list a-sm))
+                    (w/batch sm-rows (list a-sm)) (w/batch sm-rows (list a-sm))))
+         (wf1 (th/ok-or-raise (w/write-file sc bs1 o)))
+         (ws1 (th/ok-or-raise (w/write-stream sc bs1 o)))
+         (pf1 (th/ok-or-raise (w/write-file-parts sc bs1 o)))
+         (ps1 (th/ok-or-raise (w/write-stream-parts sc bs1 o)))
+         (ok1 (and (has-part-len? pf1 big-sz) (has-part-len? ps1 big-sz)
+                   (equal (join-parts pf1) wf1) (equal (join-parts ps1) ws1)
+                   (match (a/read-ipc wf1) ((r/Ok tb) (fx= (len (a/table-batches tb)) 5)) (_ nil))))
+         ;; Regime 2: 5 MiB oversized non-whole slice + 4x 2.1 MiB non-whole slices (>= 8 MiB -> pmap-vec) + 1 MiB whole.
+         (md-sz 2202008)
+         (md-rows (fx/ md-sz 8))
+         (md-src (bytes-from-tvec (u8-vec-make (fx+ md-sz 16) 67) 0 (fx+ md-sz 16)))
+         (a-md (m/make-array (m/TInt 64 t) md-rows 0 (m/empty-buf) (m/make-buf md-src 8 md-sz) (m/empty-buf) (vec) nil))
+         (wh-sz 1048576)
+         (wh-rows (fx/ wh-sz 8))
+         (wh-str (bytes-from-tvec (u8-vec-make wh-sz 68) 0 wh-sz))
+         (a-wh (m/make-array (m/TInt 64 t) wh-rows 0 (m/empty-buf) (m/make-buf wh-str 0 wh-sz) (m/empty-buf) (vec) nil))
+         (bs2 (list (w/batch big-rows (list a-big)) (w/batch wh-rows (list a-wh))
+                    (w/batch md-rows (list a-md)) (w/batch md-rows (list a-md))
+                    (w/batch md-rows (list a-md)) (w/batch md-rows (list a-md))))
+         (wf2 (th/ok-or-raise (w/write-file sc bs2 o)))
+         (ws2 (th/ok-or-raise (w/write-stream sc bs2 o)))
+         (pf2 (th/ok-or-raise (w/write-file-parts sc bs2 o)))
+         (ps2 (th/ok-or-raise (w/write-stream-parts sc bs2 o)))
+         (ok2 (and (has-part-len? pf2 big-sz) (has-part-len? ps2 big-sz)
+                   (has-eq-part? pf2 wh-str) (has-eq-part? ps2 wh-str)
+                   (equal (join-parts pf2) wf2) (equal (join-parts ps2) ws2)
+                   (match (a/read-ipc wf2)
+                     ((r/Ok tb)
+                      (and (fx= (len (a/table-batches tb)) 6)
+                           (fx= (m/batch-length (car (a/table-batches tb))) big-rows)))
+                     (_ nil)))))
+    (and ok1 ok2)))
+
 ;; Entry point.
 (def main () -> str (!io !try)
   (let* ((pure (run-all (list (cons "H2a nested dictionary replacement" (lambda () (nested-replacement?)))
@@ -3018,7 +3126,9 @@
                               (cons "W3E-4 R4 List<Utf8> file-vs-stream exact validation order (Opus M1)" (lambda () (w3e4-r4-list-utf8-file-vs-stream-check?)))
                               (cons "W3E-4 R4 run-jobs prefix reuse, bad-0B boundary & >4MiB job0 (Opus/GPT M2)" (lambda () (w3e4-r4-prefix-reuse-and-job0-check?)))
                               (cons "W3E-4 R5/R6 1-batch uncompressed read-ipc mixed-error column order (GPT/Opus M1)" (lambda () (w3e4-r5-mixed-error-col-order-check?)))
-                              (cons "W3E-4 R6 L1 mutants (raw ZSTD decl mismatch, >128MiB window, dec-flat-loop short)" (lambda () (w3e4-r6-l1-mutant-kills-check?))))
+                              (cons "W3E-4 R6 L1 mutants (raw ZSTD decl mismatch, >128MiB window, dec-flat-loop short)" (lambda () (w3e4-r6-l1-mutant-kills-check?)))
+                              (cons "R5 H1 shared-backing UTF-8 validation (ASCII, sparse, JSON/TSV, hostile 64q+UTF-8)" (lambda () (r5-h1-utf8-shared-check?)))
+                              (cons "R5 M1 unbalanced oversized non-whole slice + small slices write-parts" (lambda () (r5-m1-unbalanced-write-check?))))
                         t))
          (h6 (report "H6 builder raises" (builder-raises?))) (h7 (report "H7 vector shapes" (vector-shapes?)))
          (m2 (report "M2 decimal precision" (decimal-precision?))) (m3 (report "M3 list offsets" (list-offsets?))))

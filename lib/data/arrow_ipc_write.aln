@@ -916,7 +916,8 @@
   (def- freeze-sb ((sb !strbuf)) -> str
     (strbuf-to-str sb))
 
-  ;; Planned output part: either a zero-copy whole/oversized Buf (n <= 0) or a list of slices to pack into an n-byte strbuf.
+  ;; Planned output part: either a main-thread Buf with n = 0 (a zero-copy whole string >= big, or an oversized
+  ;; non-whole slice > cap copied directly via raw-of) or a list of slices to pack into an n-byte strbuf (n <= cap).
   (struct PartPlan (n i64) (raw (? m/Buf)) (slices (list m/Buf)))
 
   ;; Packs slice list xs into pre-sized !strbuf b and freezes zero-copy via freeze-sb.
@@ -944,7 +945,9 @@
           (splice-parts (cdr ps) rs k (cons (if (whole? rw) (m/buf-src rw) (raw-of rw)) acc))
           (splice-parts (cdr ps) rs (fx+ k 1) (cons (at rs k) acc))))))
 
-  ;; Partitions pieces into <= cap byte PartPlans (keeping >= big whole strings zero-copy), returning (plans, copy-count, copy-bytes).
+  ;; Partitions pieces into <= cap byte copy PartPlans while keeping >= big whole strings (zero-copy) and > cap
+  ;; oversized non-whole slices (direct raw-of copy) as main-thread raw plans (n = 0, excluded from pmap-vec),
+  ;; returning (plans, copy-count, copy-bytes).
   (def- plan-parts ((ps (list m/Buf)) (cap i64) (big i64) (cur-n i64) (cur (list m/Buf))
                     (acc (list PartPlan)) (ccnt i64) (cbytes i64)) -> (tuple (list PartPlan) i64 i64)
     (if (null ps)
@@ -965,18 +968,21 @@
            (plan-parts ps cap big 0 nil (cons (make-partplan cur-n nil (reverse cur)) acc)
                        (fx+ ccnt 1) (fx+ cbytes cur-n)))))))
 
-  ;; Emits pieces into <= 8 MiB slab-pooled parts (parallelizing copy parts via pmap-vec when >= 4 copy parts
-  ;; total >= 8 MiB); whole strings >= 1 MiB pass through zero-copy on the main thread with pointer identity preserved.
+  ;; Emits pieces into slab-pooled parts of at most 4 MiB, parallelizing copy plans via pmap-vec when >= 4
+  ;; copy parts total >= 8 MiB. The 4 MiB cap doubles the copy lanes on a 100 MiB table against 8 MiB parts.
+  ;; Whole strings >= 1 MiB pass through zero-copy on the main thread with pointer identity preserved, and
+  ;; oversized non-whole slices > 4 MiB stay as direct main-thread copies (excluded from pmap-vec) so they
+  ;; never strand parallel workers or inflate peak RSS.
   (def- to-parts ((ps (r/Result (list m/Buf) str)) (o Options)) -> (r/Result (list str) str)
     (let-result ((xs ps))
       (if (fx> (pieces-size xs 0) (options-limit o)) (r/Err "arrow: output exceeds the size limit")
-        (let* ((pl (plan-parts xs 8388608 1048576 0 nil nil 0 0))
+        (let* ((pl (plan-parts xs 4194304 1048576 0 nil nil 0 0))
                (plans (at pl 0)) (ccnt (at pl 1)) (cbytes (at pl 2)))
           (if (and (fx>= ccnt 4) (fx>= cbytes 8388608))
             (let* ((cps (collect-copy-plans plans nil))
                    (rs (pmap-vec pack-part-plan (apply vec cps))))
               (r/Ok (splice-parts plans rs 0 nil)))
-            (r/Ok (emit xs 8388608 1048576 nil)))))))
+            (r/Ok (emit xs 4194304 1048576 nil)))))))
 
   ;; Emits pieces as one string (at most 64 MiB and the size limit).
   (def- to-string ((ps (r/Result (list m/Buf) str)) (o Options)) -> (r/Result str str)

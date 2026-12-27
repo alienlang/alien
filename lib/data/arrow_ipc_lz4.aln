@@ -126,9 +126,8 @@
   (defmacro enc-put-seq8! (out op tok s p lit off)
     `(let* ((o# ,op) (l# ,lit) (p# ,p)
             ((b0# !u8-vec) (u8-vec-set ,out o# (fxand ,tok 255)))
-            ((b1# !u8-vec) (u8-vec-set-u32 b0# (fx+ o# 1) (bytes-u32-at ,s p#)))
-            ((b2# !u8-vec) (u8-vec-set-u32 b1# (fx+ o# 5) (bytes-u32-at ,s (fx+ p# 4)))))
-       (u8-vec-set-u16 b2# (fx+ (fx+ o# 1) l#) ,off)))
+            ((b1# !u8-vec) (u8-vec-set-u64 b0# (fx+ o# 1) (bytes-u64-at ,s p#))))
+       (u8-vec-set-u16 b1# (fx+ (fx+ o# 1) l#) ,off)))
 
   ;; Non-recursive cold match emitter: stores updated (en, op2) in out[u-8..u) and returns o2 so enc-scan stays 100%
   ;; self-tail-recursive (O(1) stack on Wasm32 --wasm-no-tail-call --wasm-compact!) while keeping enc-scan < 64 blocks.

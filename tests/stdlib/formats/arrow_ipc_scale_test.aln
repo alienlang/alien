@@ -253,17 +253,53 @@
          (ok (and (fx= (len rs) 40) (check-alt-res rs 0 40 sz 65 66))))
     (if (and ok (fx< dt 5000)) (str dt) "")))
 
+;; Builds 32-bit offsets 0, stride, 2*stride, ..., n*stride.
+(def- mk-u32-stride-offs ((i i64) (n i64) (stride i64) (sb !strbuf)) -> str
+  (if (fx> i n) (strbuf-to-str sb) (mk-u32-stride-offs (fx+ i 1) n stride (strbuf-push-u32! sb (fx* i stride)))))
+
+;; Builds a TUtf8 array of rows copies of chunk inside a shared backing string with tail > span >= 4096.
+(def- mk-shared-utf8-scale ((chunk str) (rows i64)) -> m/Array
+  (let* ((clen (len chunk)) (span (fx* rows clen))
+         (body (th/rep-strbuf chunk rows (strbuf-new span)))
+         (pad (bytes-from-tvec (u8-vec-make (fx+ span 4096) 65) 0 (fx+ span 4096)))
+         (backing (cat "HDR01234" body pad))
+         (offs (mk-u32-stride-offs 0 rows clen (strbuf-new (fx* (fx+ rows 1) 4)))))
+    (m/make-array (m/TUtf8) rows 0 (m/empty-buf) (m/make-buf offs 0 (len offs))
+                  (m/make-buf backing 8 span) (vec) nil)))
+
+;; Times validate-array-full on arr (returns ms, or -1 on error).
+(def- time-utf8-val-ms ((arr m/Array)) -> i64 !io
+  (let* ((t0 (sys-time-ns)) (res (rd/validate-array-full arr)) (dt (ms t0)))
+    (if (r/ok-p res) dt -1)))
+
+;; Verifies linear scaling of shared-backing UTF-8 validation on realistic UTF-8 JSON/TSV and hostile
+;; interleaved (64 quotes + 2-byte UTF-8) * N (tail > span >= 4096).
+(def- utf8-shared-linear () -> str !io
+  (let* ((e-ac (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 2) 195) 169)))
+         (u-um (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 2) 195) 188)))
+         (tsv (cat "{\"id\":123,\"name\":\"caf" e-ac "\"}\t\"M" u-um "nchen\"\n"))
+         (q64 (cat (th/rep-strbuf "\"" 64 (strbuf-new 64)) e-ac))
+         (t-tsv1 (time-utf8-val-ms (mk-shared-utf8-scale tsv 32768)))
+         (t-tsv2 (time-utf8-val-ms (mk-shared-utf8-scale tsv 65536)))
+         (t-hos1 (time-utf8-val-ms (mk-shared-utf8-scale q64 16384)))
+         (t-hos2 (time-utf8-val-ms (mk-shared-utf8-scale q64 32768))))
+    (if (and (fx>= t-tsv1 0) (fx>= t-tsv2 0) (fx>= t-hos1 0) (fx>= t-hos2 0)
+             (fx< t-tsv2 1000) (fx<= t-tsv2 (fx+ (fx* 3 t-tsv1) 50))
+             (fx< t-hos2 1000) (fx<= t-hos2 (fx+ (fx* 3 t-hos1) 50)))
+      (cat (str t-tsv1) "/" (str t-tsv2) "/" (str t-hos1) "/" (str t-hos2))
+      "")))
+
 ;; Runs the gates and prints their timings.
 (def main () -> str !io
   (let* ((tb (table 1000000)) (sc (car tb)) (b (cdr tb))
          (sp (cycle sc b nil -1 2000 1000)) (fp (cycle sc b t -1 2000 1000)) (sl (cycle sc b nil 0 6000 2000)) (fl (cycle sc b t 0 6000 2000))
          (mb (many-batches)) (cb (compressed-batches)) (dl (deltas)) (dm (dict-many-batches)) (bm (bomb)) (tr (traps))
-         (b17 (big-lz4-17m)) (ov40 (ov-raw-40x5m)))
+         (b17 (big-lz4-17m)) (ov40 (ov-raw-40x5m)) (u8l (utf8-shared-linear)))
     (if (or (equal sp "") (equal fp "") (equal sl "") (equal fl "") (equal mb "") (equal cb "") (equal dl "") (equal dm "")
-            (equal bm "") (equal tr "") (equal b17 "") (equal ov40 ""))
+            (equal bm "") (equal tr "") (equal b17 "") (equal ov40 "") (equal u8l ""))
       (cat "FAIL: arrow scale stream=" sp " file=" fp " stream-lz4=" sl " file-lz4=" fl " batches=" mb " lz4-batches=" cb " deltas=" dl
-           " dict-20k=" dm " bomb=" bm " traps=" tr " lz4-12x17m=" b17 " ov-40x5m=" ov40)
+           " dict-20k=" dm " bomb=" bm " traps=" tr " lz4-12x17m=" b17 " ov-40x5m=" ov40 " utf8-lin=" u8l)
       (cat "ARROW_SCALE_OK rows=1000000 write/read-ms stream=" sp " file=" fp " stream-lz4=" sl " file-lz4=" fl
            " 20k-batches-ms=" mb " 16k-lz4-batches-ms(read-stream/cursor)=" cb " 4096-deltas-ms=" dl
            " dict-4096x20k-ms(4096/1)=" dm " lz4-bomb-ms(full/refused/frame-bytes)=" bm
-           " traps=" tr " lz4-12x17m-ms=" b17 " ov-40x5m-ms=" ov40))))
+           " traps=" tr " lz4-12x17m-ms=" b17 " ov-40x5m-ms=" ov40 " utf8-lin=" u8l))))

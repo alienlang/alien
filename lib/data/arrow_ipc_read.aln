@@ -991,14 +991,38 @@
                            (fxand (bytes-u56-at s (fx+ p 21)) 36170086419038336)))))
         (if (fx= m 0) (find-na-28 s (fx+ p 28) stop end) (find-na-7 s p end)))))
 
-  ;; Finds the first non-ASCII byte in s[p..end), returning a position >= end when pure ASCII. Uses AVX2
-  ;; bytes-find-non-ascii only when tail <= span (work <= 2*span, never O(B*|s|) on shared backing strings).
+  ;; Finds the first non-ASCII byte in s[p..end) using the bounded SIMD special-byte scan (invoked only for
+  ;; the initial column scan na0, at most k + 1 calls total). Falls back immediately to SWAR find-na-28 if an
+  ;; ASCII special (control, quote, or backslash) occurs within 512 bytes or once k reaches 0, keeping both
+  ;; runtime and sandbox fuel strictly O(span) on JSON/TSV and hostile special-dense inputs.
+  (def- find-na-simd ((s str) (p i64) (end i64) (k i64)) -> i64
+    (let ((q (bytes-find-json-special s p end)))
+      (cond
+        ((fx>= q end) end)
+        ((fx>= (byte s q) 128) q)
+        ((or (fx<= k 0) (fx< (fx- q p) 512)) (find-na-28 s (fx+ q 1) (fx- end 28) end))
+        (t (find-na-simd s (fx+ q 1) end (fx- k 1))))))
+
+  ;; Finds the first non-ASCII byte in s[p..end), returning a position >= end when pure ASCII. Uses
+  ;; bytes-find-non-ascii when span >= 4096 and tail <= span (scanning at most 2 * span bytes), else SWAR
+  ;; find-na-28 strictly within [p..end) so follow-up cursor scans stay O(span) without re-arming find-na-simd.
   (def- find-na-slice ((s str) (p i64) (end i64)) -> i64
     (if (fx>= p end) end
-      (let ((span (fx- end p)) (tail (fx- (len s) end)))
-        (if (and (fx>= span 4096) (fx<= tail span))
+      (let ((span (fx- end p)))
+        (if (and (fx>= span 4096) (fx<= (fx- (len s) end) span))
           (bytes-find-non-ascii s p)
           (find-na-28 s p (fx- end 28) end)))))
+
+  ;; Initial column-wide scan for the first non-ASCII byte in s[p..end), returning >= end when pure ASCII.
+  ;; Uses bytes-find-non-ascii when tail <= span (<= 2 * span bytes scanned), bounded find-na-simd (budget k=8,
+  ;; stride >= 512) when tail > span >= 4096, and SWAR find-na-28 for spans < 4096.
+  (def- find-na-init ((s str) (p i64) (end i64)) -> i64
+    (if (fx>= p end) end
+      (let ((span (fx- end p)))
+        (cond
+          ((fx< span 4096) (find-na-28 s p (fx- end 28) end))
+          ((fx<= (fx- (len s) end) span) (bytes-find-non-ascii s p))
+          (t (find-na-simd s p end 8))))))
 
   ;; Validates UTF-8 strictly inside entry s[i..e1) using monotonic non-ASCII cursor na (invariant: na >= i and
   ;; s[i..na) is pure ASCII), bounded by column end-all. Returns updated monotonic cursor na' >= e1, or -1 on error.
@@ -1078,7 +1102,7 @@
                (start-all (fx+ base a0)) (end-all (fx+ base an)))
           (if (fx= a0 an)
             (r/Ok t)
-            (let ((na0 (find-na-slice s start-all end-all)))
+            (let ((na0 (find-na-init s start-all end-all)))
               (cond
                 ((fx>= na0 end-all) (r/Ok t))
                 ((utf8-entries-ok? s base o w (m/array-validity a) nulls 0 n a0 end-all na0) (r/Ok t))
